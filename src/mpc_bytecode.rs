@@ -34,8 +34,8 @@ pub const MAX_OPS: usize = 2_048;
 /// Maximum serialized authenticated bytecode payload size in bytes.
 pub const MAX_BYTECODE_BYTES: usize = 65_536;
 
-/// Maximum bit width for `AssertRangeBits` (`2^126 < PRIME_P = 2^127 - 1`).
-pub const MAX_RANGE_BITS: u8 = 126;
+/// Maximum bit width for `AssertRangeBits` (aligned with `mpc_vm::MAX_RANGE_BITS = 64`).
+pub const MAX_RANGE_BITS: u8 = 64;
 
 /// Wire magic prefix for Vernam Circuit Code v1 (`VRNMCC01`).
 pub const BYTECODE_MAGIC: &[u8; 8] = b"VRNMCC01";
@@ -98,6 +98,8 @@ pub enum BytecodeError {
         bit_start: u8,
         bit_end: u8,
     },
+    /// Circuit contains zero instructions (aligned with `mpc_vm::MpcVmError::EmptyCircuit`).
+    EmptyCircuit,
     /// Instruction count exceeds `MAX_OPS`.
     TooManyOps { count: usize, max: usize },
     /// Serialized bytecode exceeds `MAX_BYTECODE_BYTES`.
@@ -150,6 +152,7 @@ impl fmt::Display for BytecodeError {
                 f,
                 "invalid bit range r{bit_start}..r{bit_end} at instruction {op_index}"
             ),
+            BytecodeError::EmptyCircuit => write!(f, "circuit contains zero instructions"),
             BytecodeError::TooManyOps { count, max } => {
                 write!(f, "circuit has {count} ops, exceeding maximum {max}")
             }
@@ -257,9 +260,11 @@ impl BytecodeMacKey {
         tag_val.to_be_bytes()
     }
 
-    /// Compute a prefix-collision-free 128-bit Carter-Wegman MAC over `payload`.
-    pub fn compute_tag(&self, payload: &[u8]) -> [u8; MAC_TAG_BYTES] {
-        Self::eval_tag_raw(self.r, self.s, payload)
+    /// Compute a prefix-collision-free 128-bit Carter-Wegman MAC over `payload`, enforcing
+    /// single-use key consumption (`Err(MacKeyReused)` on any second call; H-18).
+    pub fn compute_tag(&self, payload: &[u8]) -> Result<[u8; MAC_TAG_BYTES], BytecodeError> {
+        self.claim_sign_once()?;
+        Ok(Self::eval_tag_raw(self.r, self.s, payload))
     }
 
     /// Verify a 128-bit CW-MAC tag in constant time via `crate::field::ct_eq_16`.
@@ -409,6 +414,9 @@ pub struct CompiledCircuit {
 impl CompiledCircuit {
     /// Validate a sequence of `BytecodeOp`s as a static acyclic register DAG and compute metadata.
     pub fn from_ops(ops: Vec<BytecodeOp>) -> Result<Self, BytecodeError> {
+        if ops.is_empty() {
+            return Err(BytecodeError::EmptyCircuit);
+        }
         if ops.len() > MAX_OPS {
             return Err(BytecodeError::TooManyOps {
                 count: ops.len(),
@@ -534,8 +542,18 @@ impl CompiledCircuit {
             }
         }
 
-        let num_regs_used = touched.iter().filter(|&&b| b).count() as u16;
-        let num_inputs = input_indices.len() as u16;
+        // H-18: Compute required register & input buffer sizes as (max_index + 1) rather than
+        // distinct touched counts so sparse circuits (e.g., r200, input 50) never OOB-panic loaders!
+        let num_regs_used = touched
+            .iter()
+            .rposition(|&b| b)
+            .map(|idx| (idx + 1) as u16)
+            .unwrap_or(0);
+        let num_inputs = input_indices
+            .iter()
+            .next_back()
+            .map(|&idx| idx.saturating_add(1))
+            .unwrap_or(0);
         let num_state_slots = state_slots.len() as u32;
 
         Ok(Self {
@@ -583,20 +601,36 @@ pub fn estimate_cost_with_triple_fee(
     let mut beaver_triples: u64 = 0;
     let mut beaver_squares: u64 = 0;
     let mut state_writes: u64 = 0;
+    let mut has_assertions = false;
 
     for &op in &circuit.ops {
         match op {
-            BytecodeOp::Mul { .. } | BytecodeOp::Mux { .. } => {
+            BytecodeOp::Mul { .. } => {
                 beaver_triples = beaver_triples.saturating_add(1);
             }
-            BytecodeOp::Square { .. } | BytecodeOp::AssertBool { .. } => {
+            BytecodeOp::Mux { .. } => {
+                // M-09: Mux consumes 1 Beaver triple + 1 Beaver square (cond boolean check)
+                // and emits 1 algebraic assertion folded into the final RLC.
+                beaver_triples = beaver_triples.saturating_add(1);
                 beaver_squares = beaver_squares.saturating_add(1);
+                has_assertions = true;
+            }
+            BytecodeOp::Square { .. } => {
+                beaver_squares = beaver_squares.saturating_add(1);
+            }
+            BytecodeOp::AssertBool { .. } => {
+                beaver_squares = beaver_squares.saturating_add(1);
+                has_assertions = true;
+            }
+            BytecodeOp::AssertZero { .. } => {
+                has_assertions = true;
             }
             BytecodeOp::AssertRangeBits {
                 bit_start, bit_end, ..
             } => {
                 let bits = (bit_end.saturating_sub(bit_start) as u64).saturating_add(1);
                 beaver_squares = beaver_squares.saturating_add(bits);
+                has_assertions = true;
             }
             BytecodeOp::StoreState { .. } => {
                 state_writes = state_writes.saturating_add(1);
@@ -607,9 +641,12 @@ pub fn estimate_cost_with_triple_fee(
             | BytecodeOp::Add { .. }
             | BytecodeOp::Sub { .. }
             | BytecodeOp::MulConst { .. }
-            | BytecodeOp::AssertZero { .. }
             | BytecodeOp::RevealOutput { .. } => {}
         }
+    }
+    if has_assertions {
+        // M-09: Final blinded `[rho] * [Z]` Schwartz-Zippel RLC requires 1 Beaver triple.
+        beaver_triples = beaver_triples.saturating_add(1);
     }
 
     let square_fee = (triple_fee_vern / 2).max(DEFAULT_SQUARE_FEE_VERN.min(triple_fee_vern));
@@ -1125,8 +1162,7 @@ pub fn encode_authenticated(
         });
     }
 
-    key.claim_sign_once()?;
-    let tag = key.compute_tag(&out);
+    let tag = key.compute_tag(&out)?;
     out.extend_from_slice(&tag);
     Ok(out)
 }
@@ -1405,18 +1441,18 @@ mod tests {
         assert_eq!(compiled.num_inputs, 18);
         assert_eq!(compiled.num_state_slots, 1);
         assert_eq!(compiled.num_outputs, 1);
-        assert_eq!(compiled.num_regs_used, 27);
+        assert_eq!(compiled.num_regs_used, 36);
 
         let cost = estimate_cost(&compiled);
-        assert_eq!(cost.beaver_triples, 2); // MUL + MUX
-        assert_eq!(cost.beaver_squares, 18); // SQUARE + ASSERT_BOOL + 16-bit ASSERT_RANGE
+        assert_eq!(cost.beaver_triples, 3); // MUL + MUX + final RLC blinding triple
+        assert_eq!(cost.beaver_squares, 19); // SQUARE + MUX cond bool + ASSERT_BOOL + 16-bit ASSERT_RANGE
         assert_eq!(cost.state_writes, 1); // STORE_STATE
         assert_eq!(
             cost.fee_vern,
             DEFAULT_CIRCUIT_BASE_FEE_VERN
                 + 32 * DEFAULT_PER_OP_FEE_VERN
-                + 2 * DEFAULT_TRIPLE_FEE_VERN
-                + 18 * DEFAULT_SQUARE_FEE_VERN
+                + 3 * DEFAULT_TRIPLE_FEE_VERN
+                + 19 * DEFAULT_SQUARE_FEE_VERN
                 + DEFAULT_STATE_WRITE_FEE_VERN
         );
 
@@ -1527,7 +1563,7 @@ mod tests {
             Err(BytecodeError::ParseError { line: 1, .. })
         ));
 
-        // 4. Invalid bit range (reversed or > 126 bits).
+        // 4. Invalid bit range (reversed or > 64 bits).
         let reversed_range = "LOAD_IN r0, 0\nLOAD_IN r5, 1\nASSERT_RANGE r0, r6..r5\n";
         assert_eq!(
             compile_vca(reversed_range),
@@ -1539,15 +1575,15 @@ mod tests {
         );
 
         let mut wide_range_src = String::from("LOAD_IN r0, 0\n");
-        for r in 10u16..=136 {
+        for r in 10u16..=74 {
             wide_range_src.push_str(&format!("LOAD_IN r{r}, {r}\n"));
         }
-        wide_range_src.push_str("ASSERT_RANGE r0, r10..r136\n"); // 127 bits > MAX_RANGE_BITS (126)
+        wide_range_src.push_str("ASSERT_RANGE r0, r10..r74\n"); // 65 bits > MAX_RANGE_BITS (64)
         assert!(matches!(
             compile_vca(&wide_range_src),
             Err(BytecodeError::InvalidBitRange {
                 bit_start: 10,
-                bit_end: 136,
+                bit_end: 74,
                 ..
             })
         ));
@@ -1616,7 +1652,7 @@ mod tests {
         // Authenticated payload with extra trailing bytes must be rejected by strict decoder.
         let mut with_trailing = wire[..wire.len() - MAC_TAG_BYTES].to_vec();
         with_trailing.push(0x99);
-        let forged_tag = key.compute_tag(&with_trailing);
+        let forged_tag = BytecodeMacKey::eval_tag_raw(key.r, key.s, &with_trailing);
         with_trailing.extend_from_slice(&forged_tag);
         assert_eq!(
             decode_authenticated(&with_trailing, &key),
@@ -1626,7 +1662,7 @@ mod tests {
         // Authenticated payload with invalid magic must be rejected after MAC passes.
         let mut bad_magic = wire[..wire.len() - MAC_TAG_BYTES].to_vec();
         bad_magic[0] ^= 0xFF;
-        let bad_magic_tag = key.compute_tag(&bad_magic);
+        let bad_magic_tag = BytecodeMacKey::eval_tag_raw(key.r, key.s, &bad_magic);
         bad_magic.extend_from_slice(&bad_magic_tag);
         assert_eq!(
             decode_authenticated(&bad_magic, &key),
@@ -1641,7 +1677,7 @@ mod tests {
         bad_const.push(TAG_LOAD_CONST);
         bad_const.push(0u8);
         bad_const.extend_from_slice(&PRIME_P.to_be_bytes());
-        let bad_const_tag = key.compute_tag(&bad_const);
+        let bad_const_tag = BytecodeMacKey::eval_tag_raw(key.r, key.s, &bad_const);
         bad_const.extend_from_slice(&bad_const_tag);
         assert_eq!(
             decode_authenticated(&bad_const, &key),
@@ -1653,9 +1689,9 @@ mod tests {
 
         // Prefix-collision freedom: payload vs payload || [0x00] must produce distinct MACs.
         let mut extended = b"VRNMCC01\x00\x01\x00\x00".to_vec();
-        let tag_a = key.compute_tag(&extended);
+        let tag_a = BytecodeMacKey::eval_tag_raw(key.r, key.s, &extended);
         extended.push(0x00);
-        let tag_b = key.compute_tag(&extended);
+        let tag_b = BytecodeMacKey::eval_tag_raw(key.r, key.s, &extended);
         assert!(!ct_eq_16(&tag_a, &tag_b));
 
         // Deterministic adversarial fuzzing of both `compile_vca` and `decode_authenticated`:
@@ -1685,7 +1721,7 @@ mod tests {
                 for _ in 0..len {
                     blob.push(rng.next_u8());
                 }
-                let t = key.compute_tag(&blob);
+                let t = BytecodeMacKey::eval_tag_raw(key.r, key.s, &blob);
                 blob.extend_from_slice(&t);
             } else {
                 for _ in 0..len {
@@ -1698,5 +1734,22 @@ mod tests {
                 assert_eq!(compile_vca(&text).unwrap(), decoded);
             }
         }
+    }
+
+    #[test]
+    fn test_h18_and_m09_single_use_compute_tag_sparse_indices_and_empty_circuit() {
+        // H-18: BytecodeMacKey::compute_tag enforces single-use `sign_used`!
+        let k = BytecodeMacKey::generate();
+        assert!(k.compute_tag(b"payload-1").is_ok());
+        assert_eq!(k.compute_tag(b"payload-2"), Err(BytecodeError::MacKeyReused));
+
+        // H-18: Sparse register & input indices report (max_index + 1), never distinct count.
+        let sparse = compile_vca("LOAD_IN r200, 50\nREVEAL r200\n").unwrap();
+        assert_eq!(sparse.num_regs_used, 201);
+        assert_eq!(sparse.num_inputs, 51);
+
+        // M-09: Empty circuit is rejected (aligned with mpc_vm).
+        assert_eq!(CompiledCircuit::from_ops(Vec::new()), Err(BytecodeError::EmptyCircuit));
+        assert_eq!(compile_vca("   # only comment\n"), Err(BytecodeError::EmptyCircuit));
     }
 }

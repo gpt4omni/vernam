@@ -354,8 +354,13 @@ pub fn carter_wegman_mac(data: &[u8], r: u128, s: u128) -> [u8; MAC_TAG_BYTES] {
 }
 
 /// Constant-time verification of a Carter-Wegman MAC tag using `ct_eq_16`.
+///
+/// Strictly rejects degenerate `reduce(r) == 0` (H-02).
 #[inline]
 pub fn verify_mac(data: &[u8], r: u128, s: u128, tag: &[u8; MAC_TAG_BYTES]) -> bool {
+    if reduce(r) == 0 {
+        return false;
+    }
     let mut expected = carter_wegman_mac(data, r, s);
     let ok = ct_eq_16(&expected, tag);
     zeroize_slice(&mut expected);
@@ -413,11 +418,15 @@ pub fn unpack_frame(frame: &[u8]) -> Result<Vec<u8>, OtpError> {
 /// Encrypt-then-MAC helper for a single `FRAME_BYTES` frame using a `PadPage`.
 ///
 /// The MAC authenticates `page.page_id.to_be_bytes() || ciphertext` so neither the ciphertext
-/// nor the associated page ID can be altered without detection.
+/// nor the associated page ID can be altered without detection. Rejects `mac_r == 0` (H-02).
+/// Prefer [`seal_frame_consuming`] to statically enforce single-use consumption by value (L-03).
 pub fn seal_frame(
     page: &PadPage,
     payload: &[u8],
 ) -> Result<([u8; FRAME_BYTES], [u8; MAC_TAG_BYTES]), OtpError> {
+    if reduce(page.mac_r()) == 0 {
+        return Err(OtpError::DegenerateMacKey);
+    }
     let mut frame = pack_frame(payload)?;
     if let Err(err) = otp_xor_in_place(&mut frame, page.enc_key()) {
         zeroize_slice(&mut frame);
@@ -431,15 +440,26 @@ pub fn seal_frame(
     Ok((frame, tag))
 }
 
+/// Move-only single-use `seal_frame` consuming and zeroizing `page` on exit (L-03).
+pub fn seal_frame_consuming(
+    page: PadPage,
+    payload: &[u8],
+) -> Result<([u8; FRAME_BYTES], [u8; MAC_TAG_BYTES]), OtpError> {
+    seal_frame(&page, payload)
+}
+
 /// Verify-then-decrypt helper matching `seal_frame`.
 ///
-/// Verifies the Carter-Wegman MAC in constant time BEFORE decrypting and zeroizes temporary
-/// plaintext frame bytes before returning.
+/// Verifies the Carter-Wegman MAC in constant time BEFORE decrypting, rejects `mac_r == 0`
+/// (H-02), and zeroizes temporary plaintext frame bytes before returning.
 pub fn open_frame(
     page: &PadPage,
     ciphertext: &[u8],
     tag: &[u8; MAC_TAG_BYTES],
 ) -> Result<Vec<u8>, OtpError> {
+    if reduce(page.mac_r()) == 0 {
+        return Err(OtpError::DegenerateMacKey);
+    }
     if ciphertext.len() != FRAME_BYTES {
         return Err(OtpError::InvalidFrameSize {
             actual: ciphertext.len(),
@@ -460,6 +480,15 @@ pub fn open_frame(
         .and_then(|()| unpack_frame(&plaintext_frame));
     zeroize_slice(&mut plaintext_frame);
     res
+}
+
+/// Move-only single-use `open_frame` consuming and zeroizing `page` on exit (L-03).
+pub fn open_frame_consuming(
+    page: PadPage,
+    ciphertext: &[u8],
+    tag: &[u8; MAC_TAG_BYTES],
+) -> Result<Vec<u8>, OtpError> {
+    open_frame(&page, ciphertext, tag)
 }
 
 /// Common interface implemented by both `MemPadBook` and `WalPadBook`.
@@ -602,6 +631,9 @@ impl MemPadBook {
         // Validate entire batch before mutating state.
         let mut seen = BTreeSet::new();
         for page in &pages {
+            if reduce(page.mac_r()) == 0 {
+                return Err(OtpError::DegenerateMacKey);
+            }
             if page.enc_key_len() != self.enc_key_bytes {
                 return Err(OtpError::KeyLengthMismatch {
                     expected: self.enc_key_bytes,
@@ -739,6 +771,12 @@ impl WalPadBook {
         }
 
         let mut data_file = open_secret_file(&data_path, true)?;
+        data_file.try_lock().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "WalPadBook data file is exclusively locked by another active instance",
+            )
+        })?;
         let mut wal_file = open_secret_file(&wal_path, true)?;
 
         // Write fixed 24-byte data header.
@@ -802,6 +840,13 @@ impl WalPadBook {
         let wal_path = Self::wal_path_for(&data_path);
 
         let mut data_file = open_secret_file(&data_path, false)?;
+        // Acquire kernel-managed exclusive advisory lock to prevent concurrent two-time-pad (H-09).
+        data_file.try_lock().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "WalPadBook data file is exclusively locked by another active instance",
+            )
+        })?;
         let data_len = data_file.metadata()?.len();
         if data_len < PAD_HEADER_LEN {
             return Err(OtpError::CorruptStorage(
@@ -894,13 +939,13 @@ impl WalPadBook {
                     }
                     let mac_r = u128::from_be_bytes(rec_buf[9..25].try_into().unwrap());
                     let mac_s = u128::from_be_bytes(rec_buf[25..41].try_into().unwrap());
-                    if mac_r >= PRIME_P || mac_s >= PRIME_P {
+                    if mac_r == 0 || mac_r >= PRIME_P || mac_s >= PRIME_P {
                         return Err(OtpError::CorruptStorage(format!(
-                            "non-canonical MAC key scalar at slot {slot_idx}"
+                            "degenerate or non-canonical MAC key scalar at slot {slot_idx}"
                         )));
                     }
                     let enc_key = rec_buf[41..41 + enc_key_bytes].to_vec();
-                    let page = PadPage::from_raw(page_id, enc_key, mac_r, mac_s);
+                    let page = PadPage::from_raw_checked(page_id, enc_key, mac_r, mac_s)?;
                     pages.insert(page_id, page);
                     slot_map.insert(page_id, slot_idx);
                 }
@@ -957,7 +1002,6 @@ impl WalPadBook {
 
             let wal_body = wal_len - WAL_HEADER_LEN;
             let num_wal_recs = wal_body / WAL_RECORD_LEN as u64;
-            let has_trailing_partial = wal_body % (WAL_RECORD_LEN as u64) != 0;
             let mut valid_wal_end = WAL_HEADER_LEN;
             let mut wal_rec = [0u8; WAL_RECORD_LEN];
 
@@ -969,16 +1013,16 @@ impl WalPadBook {
                 if op == WAL_OP_BURN && pid_inv == !pid {
                     wal_burned.insert(pid);
                     valid_wal_end = WAL_HEADER_LEN + (i + 1) * WAL_RECORD_LEN as u64;
-                } else if i + 1 == num_wal_recs && !has_trailing_partial {
-                    // Only tolerate a torn tail at the very last WAL record when no bytes follow it.
-                    break;
                 } else {
+                    // Fail closed on ANY corrupted full-length WAL record; silently truncating
+                    // a full record could un-burn a spent pad page and cause a two-time-pad.
                     return Err(OtpError::CorruptStorage(format!(
-                        "corrupt mid-WAL record at index {i} of {num_wal_recs}"
+                        "corrupt full-length WAL record at index {i} of {num_wal_recs}"
                     )));
                 }
             }
 
+            // Truncate ONLY strictly partial trailing bytes (< WAL_RECORD_LEN) after all full records validate.
             if valid_wal_end != wal_len {
                 wal_file.set_len(valid_wal_end)?;
                 wal_file.sync_all()?;
@@ -1156,6 +1200,9 @@ impl WalPadBook {
         // Validate batch before touching disk or state.
         let mut seen = BTreeSet::new();
         for page in &pages {
+            if reduce(page.mac_r()) == 0 {
+                return Err(OtpError::DegenerateMacKey);
+            }
             if page.enc_key_len() != self.enc_key_bytes {
                 return Err(OtpError::KeyLengthMismatch {
                     expected: self.enc_key_bytes,
@@ -1201,6 +1248,16 @@ impl WalPadBook {
         zeroize_slice(&mut buf);
         if let Err(err) = write_res {
             let committed_len = PAD_HEADER_LEN + self.total_slots * record_size as u64;
+            // Zero-overwrite any partially written key bytes on disk before truncating (L-03).
+            if let Ok(meta) = self.data_file.metadata()
+                && meta.len() > committed_len
+            {
+                let partial_len = (meta.len() - committed_len) as usize;
+                let zeros = vec![0u8; partial_len.min(buf_len)];
+                let _ = self.data_file.seek(SeekFrom::Start(committed_len));
+                let _ = self.data_file.write_all(&zeros);
+                let _ = self.data_file.sync_all();
+            }
             let _ = self.data_file.set_len(committed_len);
             let _ = self.data_file.sync_all();
             return Err(err.into());
@@ -1797,5 +1854,37 @@ mod tests {
             let p = PadPage::generate(i, 32);
             assert_ne!(p.mac_r(), 0, "PadPage::generate must never emit mac_r == 0");
         }
+
+        // H-02 regression: degenerate mac_r == 0 must be rejected everywhere.
+        let bad_page = PadPage::from_raw(9, vec![0xAA; FRAME_BYTES], 0, 123);
+        assert!(matches!(seal_frame(&bad_page, b"hi"), Err(OtpError::DegenerateMacKey)));
+        let fake_tag = carter_wegman_mac(b"hello", 0, 123);
+        assert!(!verify_mac(b"hello", 0, 123, &fake_tag));
+        assert!(!verify_mac(b"hello", PRIME_P, 123, &fake_tag));
+        let mut mem = MemPadBook::new(FRAME_BYTES);
+        assert!(matches!(
+            mem.append_pages(vec![bad_page]),
+            Err(OtpError::DegenerateMacKey)
+        ));
+
+        // H-09 regression: concurrent WalPadBook::open on the same file fails closed with WouldBlock.
+        let lock_path = unique_temp_path("flock_test");
+        cleanup_wal_files(&lock_path);
+        {
+            let _book1 = WalPadBook::create(
+                &lock_path,
+                FRAME_BYTES,
+                vec![PadPage::generate(0, FRAME_BYTES)],
+            )
+            .unwrap();
+            let second = WalPadBook::open(&lock_path);
+            assert!(
+                matches!(second, Err(OtpError::Io(ref e)) if e.kind() == io::ErrorKind::WouldBlock),
+                "H-09 regression: concurrent WalPadBook::open must be blocked by exclusive flock"
+            );
+        }
+        // After dropping _book1, reopening succeeds.
+        assert!(WalPadBook::open(&lock_path).is_ok());
+        cleanup_wal_files(&lock_path);
     }
 }

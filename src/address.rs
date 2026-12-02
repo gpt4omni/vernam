@@ -218,6 +218,28 @@ impl VernamAddress {
         out
     }
 
+    /// Decode a Bech32m address and enforce that its network HRP matches `expected` (closes L-04).
+    pub fn from_bech32m_for_network(s: &str, expected: Network) -> Result<Self, AddressError> {
+        let (net, addr) = Self::from_bech32m(s)?;
+        if net != expected {
+            return Err(AddressError::UnknownHrp(format!(
+                "expected network {expected} ({}), got {net} ({})",
+                expected.hrp(),
+                net.hrp()
+            )));
+        }
+        Ok(addr)
+    }
+
+    /// Parse either Bech32m (strictly enforcing `expected` network HRP) or raw 64-char hex (L-04).
+    pub fn parse_for_network(s: &str, expected: Network) -> Result<Self, AddressError> {
+        let trimmed = s.trim();
+        if trimmed.contains('1') && !trimmed.starts_with("0x") && !trimmed.starts_with("0X") {
+            return Self::from_bech32m_for_network(trimmed, expected);
+        }
+        Self::from_hex(trimmed)
+    }
+
     /// Decode from a 64-character hex string (accepting optional `"0x"` prefix).
     pub fn from_hex(s: &str) -> Result<Self, AddressError> {
         let trimmed = s.trim();

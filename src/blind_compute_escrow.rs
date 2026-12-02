@@ -24,8 +24,8 @@
 
 use std::fmt;
 
-use crate::ct_hardening::ct_eq_u128;
-use crate::field::random_nonzero_field_elem;
+use crate::ct_hardening::{ct_eq_u128, ct_nonzero_or_one};
+use crate::field::{mul_mod, random_field_elem, random_nonzero_field_elem, zeroize_u128};
 use crate::spdz_mpc::{
     AuthBeaverTriple, AuthValue, BlameCertificate, SpdzCommitmentScheme, SpdzError,
     SpdzProtocolEngine,
@@ -39,6 +39,7 @@ pub enum EscrowState {
     RefundedInvalidCompute,
     RefundedTimeout,
     AbortedMacTamper,
+    RefundedMacTamper,
 }
 
 /// Final settlement outcome of a [`BlindComputeEscrow`].
@@ -95,10 +96,16 @@ pub struct BlindComputeEscrow {
     pub deadline_epoch: u64,
     pub state: EscrowState,
     buyer_inputs: Vec<AuthValue>,
+    committed_weights: Option<Vec<AuthValue>>,
+    committed_bias: Option<AuthValue>,
 }
 
 impl BlindComputeEscrow {
     /// Lock `payment_amount` and secret-shared buyer inputs `[x_0..x_{k-1}]` in escrow.
+    ///
+    /// Rejects `deadline_epoch == 0` or `deadline_epoch == u64::MAX` (L-05: prevents unreachable
+    /// timeout refund). Prefer [`Self::lock_with_model_commitment`] (or call [`Self::commit_model`])
+    /// to bind the exact contracted provider weights and bias before execution (C-27).
     pub fn lock(
         escrow_id: u64,
         buyer_addr: [u8; 32],
@@ -112,6 +119,11 @@ impl BlindComputeEscrow {
                 "payment_amount must be > 0 and buyer_inputs non-empty",
             ));
         }
+        if deadline_epoch == 0 || deadline_epoch == u64::MAX {
+            return Err(BlindEscrowError::InvalidParameters(
+                "deadline_epoch must be in 1..u64::MAX",
+            ));
+        }
         Ok(Self {
             escrow_id,
             buyer_addr,
@@ -120,7 +132,64 @@ impl BlindComputeEscrow {
             deadline_epoch,
             state: EscrowState::Locked,
             buyer_inputs,
+            committed_weights: None,
+            committed_bias: None,
         })
+    }
+
+    /// Lock escrow with a binding cryptographic commitment to the provider's SPDZ-shared model
+    /// weights and bias (C-27: prevents zero-weight theft and arbitrary model substitution).
+    #[allow(clippy::too_many_arguments)]
+    pub fn lock_with_model_commitment(
+        escrow_id: u64,
+        buyer_addr: [u8; 32],
+        provider_addr: [u8; 32],
+        payment_amount: u64,
+        deadline_epoch: u64,
+        buyer_inputs: Vec<AuthValue>,
+        committed_weights: Vec<AuthValue>,
+        committed_bias: AuthValue,
+    ) -> Result<Self, BlindEscrowError> {
+        if committed_weights.len() != buyer_inputs.len() {
+            return Err(BlindEscrowError::InvalidParameters(
+                "committed_weights dimension mismatch",
+            ));
+        }
+        let mut esc = Self::lock(
+            escrow_id,
+            buyer_addr,
+            provider_addr,
+            payment_amount,
+            deadline_epoch,
+            buyer_inputs,
+        )?;
+        esc.committed_weights = Some(committed_weights);
+        esc.committed_bias = Some(committed_bias);
+        Ok(esc)
+    }
+
+    /// Bind an immutable model commitment to an already-locked escrow prior to settlement.
+    pub fn commit_model(
+        &mut self,
+        committed_weights: Vec<AuthValue>,
+        committed_bias: AuthValue,
+    ) -> Result<(), BlindEscrowError> {
+        if self.state != EscrowState::Locked {
+            return Err(BlindEscrowError::AlreadySettled(self.state));
+        }
+        if self.committed_weights.is_some() {
+            return Err(BlindEscrowError::InvalidParameters(
+                "model commitment already bound",
+            ));
+        }
+        if committed_weights.len() != self.buyer_inputs.len() {
+            return Err(BlindEscrowError::InvalidParameters(
+                "committed_weights dimension mismatch",
+            ));
+        }
+        self.committed_weights = Some(committed_weights);
+        self.committed_bias = Some(committed_bias);
+        Ok(())
     }
 
     #[inline]
@@ -132,15 +201,14 @@ impl BlindComputeEscrow {
     ///   `[y_actual] = [bias] + sum_{j=0}^{k-1} [weights[j]] * [buyer_inputs[j]] (mod P)`
     ///   `[err]      = [rho] * ([claimed_output] - [y_actual])` (where `rho != 0` is fresh random)
     ///
-    /// Consumes `k + 1` sacrificed [`AuthBeaverTriple`]s (`k` for the dot product, `1` for
-    /// `[rho]`-blinding so `N - 1` validators learn **0 bits** about the residual magnitude when
-    /// `claimed != actual`!).
-    ///
-    /// - If `err == 0` with valid SPDZ MACs -> releases `payment_amount` to provider + returns
-    ///   verified `claimed_output` shares to buyer.
-    /// - If `err != 0` with valid SPDZ MACs -> refunds `payment_amount` 100% to buyer.
-    /// - If ANY validator tampers with ANY share/MAC -> transitions to `AbortedMacTamper` and
-    ///   returns `Err(BlindEscrowError::Blame(cert))`.
+    /// Security invariants enforced (C-27, H-22):
+    /// - Verifies bound model commitment (`provider_weights == committed_weights` and
+    ///   `provider_bias == committed_bias`) via zero-leak RLC when committed; rejects degenerate
+    ///   all-zero models (`all weights == 0 && bias == 0`) unconditionally.
+    /// - Runs independent zero-leak blinded SPDZ MAC checks on BOTH `provider_bias` and
+    ///   `claimed_output` to eliminate additive MAC cancellation attacks!
+    /// - On `AbortedMacTamper`, buyer can reclaim 100% of `payment_amount` via
+    ///   [`Self::refund_after_abort`] or [`Self::claim_timeout_refund`].
     #[allow(clippy::too_many_arguments)]
     pub fn execute_and_settle<C: SpdzCommitmentScheme>(
         &mut self,
@@ -176,9 +244,134 @@ impl BlindComputeEscrow {
             });
         }
 
+        let mut sid = session_id;
+
+        // 0a. C-27 #2: Independent zero-leak blinded SPDZ MAC checks on `provider_bias` and
+        //     `claimed_output` BEFORE subtraction so additive MAC cancellation `(dv, dm)` on
+        //     `(provider_bias, claimed_output)` ALWAYS aborts with GlobalMacCheckAbort!
+        for target in [provider_bias, &claimed_output] {
+            let mut r_mask = random_field_elem();
+            let r_auth = engine.deal_secret(r_mask)?;
+            zeroize_u128(&mut r_mask);
+            let masked = target.add(&r_auth)?;
+            if let Err(cert) = engine.open_and_mac_check(sid, &masked, commit_scheme) {
+                self.state = EscrowState::AbortedMacTamper;
+                return Err(BlindEscrowError::Blame(cert));
+            }
+            sid = sid.wrapping_add(4);
+        }
+
+        // 0b. C-27 #1: Verify cryptographic model commitment if bound at lock time.
+        if let (Some(cw), Some(cb)) = (&self.committed_weights, &self.committed_bias) {
+            let rands: Vec<u128> = (0..engine.num_parties())
+                .map(|_| random_field_elem())
+                .collect();
+            let gamma = ct_nonzero_or_one(match engine.joint_coin_flip(sid, &rands, commit_scheme) {
+                Ok(g) => g,
+                Err(cert) => {
+                    self.state = EscrowState::AbortedMacTamper;
+                    return Err(BlindEscrowError::Blame(cert));
+                }
+            });
+            sid = sid.wrapping_add(4);
+
+            let mut model_diff = provider_bias.sub(cb)?;
+            let mut g_pow = gamma;
+            for j in 0..k {
+                let d_w = provider_weights[j].sub(&cw[j])?;
+                let term = d_w.scale(g_pow)?;
+                model_diff = model_diff.add(&term)?;
+                g_pow = mul_mod(g_pow, gamma);
+            }
+            // Blind model_diff with fresh random non-zero rho so mismatch leaks 0 bits of weights!
+            let mut rho_m = random_nonzero_field_elem();
+            let rho_m_auth = engine.deal_secret(rho_m)?;
+            zeroize_u128(&mut rho_m);
+            let m_triple = engine.generate_beaver_triple()?;
+            let blinded_m = match engine.mul_auth(sid, &rho_m_auth, &model_diff, m_triple, commit_scheme) {
+                Ok(v) => v,
+                Err(SpdzError::Blame(cert)) => {
+                    self.state = EscrowState::AbortedMacTamper;
+                    return Err(BlindEscrowError::Blame(cert));
+                }
+                Err(e) => return Err(e.into()),
+            };
+            sid = sid.wrapping_add(4);
+            let m_open = match engine.open_and_mac_check(sid, &blinded_m, commit_scheme) {
+                Ok(v) => v,
+                Err(cert) => {
+                    self.state = EscrowState::AbortedMacTamper;
+                    return Err(BlindEscrowError::Blame(cert));
+                }
+            };
+            sid = sid.wrapping_add(4);
+            if !ct_eq_u128(m_open, 0) {
+                self.state = EscrowState::RefundedInvalidCompute;
+                return Ok(BlindEscrowOutcome {
+                    escrow_id: self.escrow_id,
+                    state: EscrowState::RefundedInvalidCompute,
+                    provider_payout: 0,
+                    buyer_refund: self.payment_amount,
+                    verified_output_shares: None,
+                });
+            }
+        } else {
+            // Even without an explicit pre-committed model, reject the C-27 zero-weight theft
+            // vector (`w_0 == ... == w_{k-1} == bias == 0`) via zero-leak blinded RLC!
+            let rands: Vec<u128> = (0..engine.num_parties())
+                .map(|_| random_field_elem())
+                .collect();
+            let gamma = ct_nonzero_or_one(match engine.joint_coin_flip(sid, &rands, commit_scheme) {
+                Ok(g) => g,
+                Err(cert) => {
+                    self.state = EscrowState::AbortedMacTamper;
+                    return Err(BlindEscrowError::Blame(cert));
+                }
+            });
+            sid = sid.wrapping_add(4);
+
+            let mut model_rlc = provider_bias.clone();
+            let mut g_pow = gamma;
+            for w in provider_weights {
+                let term = w.scale(g_pow)?;
+                model_rlc = model_rlc.add(&term)?;
+                g_pow = mul_mod(g_pow, gamma);
+            }
+            let mut rho_z = random_nonzero_field_elem();
+            let rho_z_auth = engine.deal_secret(rho_z)?;
+            zeroize_u128(&mut rho_z);
+            let z_triple = engine.generate_beaver_triple()?;
+            let blinded_z = match engine.mul_auth(sid, &rho_z_auth, &model_rlc, z_triple, commit_scheme) {
+                Ok(v) => v,
+                Err(SpdzError::Blame(cert)) => {
+                    self.state = EscrowState::AbortedMacTamper;
+                    return Err(BlindEscrowError::Blame(cert));
+                }
+                Err(e) => return Err(e.into()),
+            };
+            sid = sid.wrapping_add(4);
+            let z_open = match engine.open_and_mac_check(sid, &blinded_z, commit_scheme) {
+                Ok(v) => v,
+                Err(cert) => {
+                    self.state = EscrowState::AbortedMacTamper;
+                    return Err(BlindEscrowError::Blame(cert));
+                }
+            };
+            sid = sid.wrapping_add(4);
+            if ct_eq_u128(z_open, 0) {
+                self.state = EscrowState::RefundedInvalidCompute;
+                return Ok(BlindEscrowOutcome {
+                    escrow_id: self.escrow_id,
+                    state: EscrowState::RefundedInvalidCompute,
+                    provider_payout: 0,
+                    buyer_refund: self.payment_amount,
+                    verified_output_shares: None,
+                });
+            }
+        }
+
         // 1. Oblivious SPDZ dot product `[y_actual] = [bias] + sum_j [w_j] * [x_j]`.
         let mut y_actual = provider_bias.clone();
-        let mut sid = session_id;
         for j in 0..k {
             let triple = beaver_triples.pop().unwrap();
             let prod = match engine.mul_auth(
@@ -203,7 +396,7 @@ impl BlindComputeEscrow {
         let diff = claimed_output.sub(&y_actual)?;
         let mut rho_plain = random_nonzero_field_elem();
         let rho_auth = engine.deal_secret(rho_plain)?;
-        crate::field::zeroize_u128(&mut rho_plain);
+        zeroize_u128(&mut rho_plain);
 
         let blind_triple = beaver_triples.pop().unwrap();
         let blinded_err = match engine.mul_auth(sid, &rho_auth, &diff, blind_triple, commit_scheme) {
@@ -245,12 +438,31 @@ impl BlindComputeEscrow {
         }
     }
 
-    /// Deterministic L1 timeout refund: if `current_epoch > deadline_epoch`, buyer reclaims
-    /// 100% of locked escrow funds regardless of provider liveness.
+    /// H-22: Immediate 100% buyer refund after `EscrowState::AbortedMacTamper` so a malicious
+    /// provider or corrupt validator cannot permanently burn buyer funds by triggering a MAC abort.
+    pub fn refund_after_abort(&mut self) -> Result<BlindEscrowOutcome, BlindEscrowError> {
+        if self.state != EscrowState::AbortedMacTamper {
+            return Err(BlindEscrowError::AlreadySettled(self.state));
+        }
+        self.state = EscrowState::RefundedMacTamper;
+        Ok(BlindEscrowOutcome {
+            escrow_id: self.escrow_id,
+            state: EscrowState::RefundedMacTamper,
+            provider_payout: 0,
+            buyer_refund: self.payment_amount,
+            verified_output_shares: None,
+        })
+    }
+
+    /// Deterministic L1 timeout refund: if `current_epoch > deadline_epoch` (or if the escrow
+    /// previously aborted due to MAC tampering; H-22), buyer reclaims 100% of locked escrow funds.
     pub fn claim_timeout_refund(
         &mut self,
         current_epoch: u64,
     ) -> Result<BlindEscrowOutcome, BlindEscrowError> {
+        if self.state == EscrowState::AbortedMacTamper {
+            return self.refund_after_abort();
+        }
         if self.state != EscrowState::Locked {
             return Err(BlindEscrowError::AlreadySettled(self.state));
         }
@@ -395,5 +607,113 @@ mod tests {
             })
         ));
         assert_eq!(esc_tamper.state, EscrowState::AbortedMacTamper);
+
+        // H-22: Buyer MUST be able to reclaim 100% of funds after AbortedMacTamper!
+        let abort_refund = esc_tamper.claim_timeout_refund(51).unwrap();
+        assert_eq!(abort_refund.state, EscrowState::RefundedMacTamper);
+        assert_eq!(abort_refund.buyer_refund, 50_000);
+        assert_eq!(abort_refund.provider_payout, 0);
+        // Terminal state: second refund attempt rejected.
+        assert!(matches!(
+            esc_tamper.refund_after_abort(),
+            Err(BlindEscrowError::AlreadySettled(EscrowState::RefundedMacTamper))
+        ));
+    }
+
+    #[test]
+    fn test_c27_h22_l05_model_commitment_additive_mac_cancellation_and_deadline_bounds() {
+        let cfg = SpdzCommitteeConfig::default_for_parties(4).unwrap();
+        let engine = SpdzProtocolEngine::new(cfg).unwrap();
+        let commit = ItCwCommitmentScheme::new_random();
+
+        let xs = [3u128, 7];
+        let ws = [5u128, 2];
+        let bias_plain = 9u128;
+        let expected_y = 3 * 5 + 7 * 2 + 9; // 38
+        let enc_x = || -> Vec<AuthValue> { xs.iter().map(|&v| engine.deal_secret(v).unwrap()).collect() };
+        let enc_w = || -> Vec<AuthValue> { ws.iter().map(|&v| engine.deal_secret(v).unwrap()).collect() };
+
+        // L-05: Reject deadline_epoch == 0 and deadline_epoch == u64::MAX!
+        assert!(matches!(
+            BlindComputeEscrow::lock(10, [1; 32], [2; 32], 1_000, 0, enc_x()),
+            Err(BlindEscrowError::InvalidParameters(_))
+        ));
+        assert!(matches!(
+            BlindComputeEscrow::lock(11, [1; 32], [2; 32], 1_000, u64::MAX, enc_x()),
+            Err(BlindEscrowError::InvalidParameters(_))
+        ));
+
+        // C-27 #1a: Degenerate all-zero weight theft (w=[0,0], bias=0, y=0) MUST refund buyer!
+        let mut esc_zero =
+            BlindComputeEscrow::lock(12, [1; 32], [2; 32], 10_000, 50, enc_x()).unwrap();
+        let zero_w = vec![engine.deal_secret(0).unwrap(), engine.deal_secret(0).unwrap()];
+        let zero_b = engine.deal_secret(0).unwrap();
+        let zero_y = engine.deal_secret(0).unwrap();
+        let out_zero = esc_zero
+            .execute_and_settle(4000, 10, &engine, &zero_w, &zero_b, zero_y, make_triples(&engine, 3, &commit), &commit)
+            .unwrap();
+        assert_eq!(out_zero.state, EscrowState::RefundedInvalidCompute);
+        assert_eq!(out_zero.buyer_refund, 10_000);
+        assert_eq!(out_zero.provider_payout, 0);
+
+        // C-27 #1b: Model commitment catches substituting a DIFFERENT non-zero model ([1,1], bias=1, y=11)!
+        let committed_w = enc_w();
+        let committed_b = engine.deal_secret(bias_plain).unwrap();
+        let mut esc_bound = BlindComputeEscrow::lock_with_model_commitment(
+            13,
+            [1; 32],
+            [2; 32],
+            10_000,
+            50,
+            enc_x(),
+            committed_w.clone(),
+            committed_b.clone(),
+        )
+        .unwrap();
+        let bogus_w = vec![engine.deal_secret(1).unwrap(), engine.deal_secret(1).unwrap()];
+        let bogus_b = engine.deal_secret(1).unwrap();
+        let bogus_y = engine.deal_secret(11).unwrap(); // 3*1 + 7*1 + 1 = 11
+        let out_sub = esc_bound
+            .execute_and_settle(4100, 10, &engine, &bogus_w, &bogus_b, bogus_y, make_triples(&engine, 3, &commit), &commit)
+            .unwrap();
+        assert_eq!(out_sub.state, EscrowState::RefundedInvalidCompute);
+        assert_eq!(out_sub.buyer_refund, 10_000);
+
+        // C-27 #2: Additive MAC cancellation attack! Provider adds the EXACT SAME corrupt offset
+        // (+1234, +5678) to BOTH `provider_bias.shares[0]` AND `claimed_output.shares[0]`.
+        // Previously this cancelled in `claimed_output - y_actual`; now independent blinded MAC
+        // audit catches it with GlobalMacCheckAbort!
+        let mut esc_cancel = BlindComputeEscrow::lock_with_model_commitment(
+            14,
+            [1; 32],
+            [2; 32],
+            10_000,
+            50,
+            enc_x(),
+            committed_w.clone(),
+            committed_b.clone(),
+        )
+        .unwrap();
+        let mut bad_bias = committed_b;
+        let mut bad_out = engine.deal_secret(expected_y).unwrap();
+        bad_bias.shares_mut()[0].value = add_mod(bad_bias.shares()[0].value, 1234);
+        bad_bias.shares_mut()[0].mac = add_mod(bad_bias.shares()[0].mac, 5678);
+        bad_out.shares_mut()[0].value = add_mod(bad_out.shares()[0].value, 1234);
+        bad_out.shares_mut()[0].mac = add_mod(bad_out.shares()[0].mac, 5678);
+
+        let err_cancel = esc_cancel
+            .execute_and_settle(4200, 10, &engine, &committed_w, &bad_bias, bad_out, make_triples(&engine, 3, &commit), &commit)
+            .expect_err("additive MAC cancellation MUST abort with GlobalMacCheckAbort");
+        assert!(matches!(
+            err_cancel,
+            BlindEscrowError::Blame(BlameCertificate {
+                reason: CheaterReason::GlobalMacCheckAbort,
+                ..
+            })
+        ));
+        assert_eq!(esc_cancel.state, EscrowState::AbortedMacTamper);
+        let refunded = esc_cancel.refund_after_abort().unwrap();
+        assert_eq!(refunded.state, EscrowState::RefundedMacTamper);
+        assert_eq!(refunded.buyer_refund, 10_000);
     }
 }

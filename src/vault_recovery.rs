@@ -427,20 +427,12 @@ impl SingleShareVault {
 
         let chain_store = CrashSafeChainStore::open(&chain_dir)?;
 
-        let pad_book = if pad_path.exists() {
-            WalPadBook::open(&pad_path)?
-        } else {
-            let mut initial_pages = Vec::with_capacity(initial_pad_pages);
-            for i in 0..initial_pad_pages {
-                initial_pages.push(PadPage::generate(i as u64, pad_enc_key_bytes));
-            }
-            WalPadBook::create(&pad_path, pad_enc_key_bytes, initial_pages)?
-        };
-
         let (snapshot_opt, wal_events) = chain_store.load_latest()?;
         let mut pss_epoch: u64 = 0;
         let mut slots: BTreeMap<(u32, u32), u128> = BTreeMap::new();
 
+        // Validate validator_x ownership BEFORE opening/locking WalPadBook so mismatched
+        // validator_x attempts fail immediately with SingleShareInvariantViolation.
         if let Some(snap) = snapshot_opt {
             if !snap.validators.is_empty() {
                 if snap.validators.len() != 1 || snap.validators[0].validator_id != validator_x {
@@ -476,6 +468,16 @@ impl SingleShareVault {
                 }
             }
         }
+
+        let pad_book = if pad_path.exists() {
+            WalPadBook::open(&pad_path)?
+        } else {
+            let mut initial_pages = Vec::with_capacity(initial_pad_pages);
+            for i in 0..initial_pad_pages {
+                initial_pages.push(PadPage::generate(i as u64, pad_enc_key_bytes));
+            }
+            WalPadBook::create(&pad_path, pad_enc_key_bytes, initial_pages)?
+        };
 
         Ok(Self {
             vault_dir,

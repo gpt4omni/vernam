@@ -24,7 +24,7 @@
 use std::fmt;
 
 use crate::ct_hardening::{ZeroizeU128Vec, ct_eq_u128, ct_nonzero_or_one};
-use crate::field::{PRIME_P, add_mod, mul_mod, random_field_elem, sub_mod};
+use crate::field::{PRIME_P, add_mod, mul_mod, random_field_elem, random_nonzero_field_elem, sub_mod};
 use crate::spdz_mpc::{
     AuthValue, BlameCertificate, CheaterReason, SpdzCommitmentScheme, SpdzError,
     SpdzProtocolEngine,
@@ -53,9 +53,9 @@ pub fn active_simd_backend() -> &'static str {
 #[repr(C, align(64))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SpdzField8x {
-    pub l0: [u64; 8],
-    pub l1: [u64; 8],
-    pub l2: [u64; 8],
+    pub(crate) l0: [u64; 8],
+    pub(crate) l1: [u64; 8],
+    pub(crate) l2: [u64; 8],
 }
 
 impl SpdzField8x {
@@ -88,9 +88,9 @@ impl SpdzField8x {
     pub fn to_u128x8(&self) -> [u128; 8] {
         let mut out = [0u128; 8];
         for i in 0..8 {
-            let v = (self.l0[i] as u128)
-                | ((self.l1[i] as u128) << 52)
-                | ((self.l2[i] as u128) << 104);
+            let v = ((self.l0[i] & MASK52) as u128)
+                | (((self.l1[i] & MASK52) as u128) << 52)
+                | (((self.l2[i] & MASK23) as u128) << 104);
             out[i] = crate::field::reduce(v);
         }
         out
@@ -598,7 +598,15 @@ impl SpdzSimdBatchVerifier {
         commit_scheme: &C,
     ) -> Result<(), BlameCertificate> {
         let n = self.party_alphas.len();
-        if batch.num_parties != n || gamma == 0 || gamma >= PRIME_P {
+        if batch.num_parties != n
+            || batch.party_mac_chunks.len() != n
+            || batch
+                .party_mac_chunks
+                .iter()
+                .any(|c| c.len() != batch.opened_chunks.len())
+            || gamma == 0
+            || gamma >= PRIME_P
+        {
             return Err(BlameCertificate::new(
                 session_id,
                 None,
@@ -649,6 +657,9 @@ impl SpdzSimdBatchVerifier {
         party_mac_chunks: &[SpdzField8x],
         gamma: u128,
     ) -> Option<u128> {
+        if gamma == 0 || gamma >= PRIME_P || opened_chunks.len() != party_mac_chunks.len() {
+            return None;
+        }
         let alpha_i = *self.party_alphas.get(party_id)?;
         let x_rlc = rlc_packed_8x(opened_chunks, gamma);
         let m_rlc = rlc_packed_8x(party_mac_chunks, gamma);
@@ -750,6 +761,12 @@ pub enum OrderSide {
     Sell,
 }
 
+/// Maximum bit-width per dark-pool order quantity (`0 < qty < 2^48`) so
+/// `MAX_DARK_POOL_ORDERS * (2^48 - 1) < u64::MAX` (zero modular/u64 overflow).
+pub const DARK_POOL_QTY_BITS: usize = 48;
+/// Maximum blind orders allowed in a single dark-pool batch.
+pub const MAX_DARK_POOL_ORDERS: usize = 65_535;
+
 /// Encrypted / SPDZ-shared limit order on a discrete price grid `0..num_price_levels`.
 ///
 /// For each price level `p`:
@@ -758,13 +775,17 @@ pub enum OrderSide {
 /// - A `Sell` order with limit index `L` and quantity `q` sets `sell_supply_curve[p] = [q]` for
 ///   `p >= L` and `[0]` for `p < L` (`buy_demand_curve[p] = [0]`).
 ///
-/// Under `(N - 1)`-of-`N` SPDZ additive sharing, up to `N - 1` colluding validators observe ONLY
-/// uniform random field elements — learning **0 bits** about whether the order is Buy or Sell,
-/// its limit price `L`, or its size `q`!
+/// Carries authenticated SPDZ witness shares (`qty_bits`, `buy_active`, `sell_active`) so
+/// `seal_and_clear` proves range (`0 <= q < 2^48`), curve consistency (`buy[p] == q * buy_active[p]`),
+/// mutual exclusion (`buy_active * sell_active == 0`), and monotonicity (`buy[p] >= buy[p+1]`,
+/// `sell[p+1] >= sell[p]`) BEFORE aggregation with 0 order-flow leakage.
 pub struct BlindDarkPoolOrder {
     pub trader_id: [u8; 32],
     pub buy_demand_curve: Vec<AuthValue>,
     pub sell_supply_curve: Vec<AuthValue>,
+    qty_bits: Vec<AuthValue>,
+    buy_active: Vec<AuthValue>,
+    sell_active: Vec<AuthValue>,
 }
 
 /// Publicly settled fill for one trader at the single uniform clearing price `clearing_price`.
@@ -839,7 +860,8 @@ impl AntiMevDarkPoolBatch {
         self.orders.len()
     }
 
-    /// Encode a trader's private limit order into `(N - 1)`-of-`N` SPDZ shares.
+    /// Encode a trader's private limit order into `(N - 1)`-of-`N` SPDZ shares with range,
+    /// monotonicity, and mutual-exclusion witnesses.
     pub fn encrypt_order(
         engine: &SpdzProtocolEngine,
         trader_id: [u8; 32],
@@ -848,31 +870,37 @@ impl AntiMevDarkPoolBatch {
         quantity: u64,
         num_levels: usize,
     ) -> Result<BlindDarkPoolOrder, SpdzError> {
-        if limit_level >= num_levels || quantity == 0 {
+        let max_qty = (1u64 << DARK_POOL_QTY_BITS) - 1;
+        if limit_level >= num_levels || quantity == 0 || quantity > max_qty {
             return Err(SpdzError::InvalidParameters(
-                "invalid limit_level or zero quantity",
+                "invalid limit_level, zero quantity, or quantity exceeds 2^48 - 1",
             ));
+        }
+        let mut qty_bits = Vec::with_capacity(DARK_POOL_QTY_BITS);
+        for j in 0..DARK_POOL_QTY_BITS {
+            qty_bits.push(engine.deal_secret(((quantity >> j) & 1) as u128)?);
         }
         let mut buy_demand_curve = Vec::with_capacity(num_levels);
         let mut sell_supply_curve = Vec::with_capacity(num_levels);
+        let mut buy_active = Vec::with_capacity(num_levels);
+        let mut sell_active = Vec::with_capacity(num_levels);
         for lvl in 0..num_levels {
-            let bq = if side == OrderSide::Buy && lvl <= limit_level {
-                quantity as u128
-            } else {
-                0u128
-            };
-            let sq = if side == OrderSide::Sell && lvl >= limit_level {
-                quantity as u128
-            } else {
-                0u128
-            };
+            let b_on = side == OrderSide::Buy && lvl <= limit_level;
+            let s_on = side == OrderSide::Sell && lvl >= limit_level;
+            let bq = if b_on { quantity as u128 } else { 0u128 };
+            let sq = if s_on { quantity as u128 } else { 0u128 };
             buy_demand_curve.push(engine.deal_secret(bq)?);
             sell_supply_curve.push(engine.deal_secret(sq)?);
+            buy_active.push(engine.deal_secret(if b_on { 1 } else { 0 })?);
+            sell_active.push(engine.deal_secret(if s_on { 1 } else { 0 })?);
         }
         Ok(BlindDarkPoolOrder {
             trader_id,
             buy_demand_curve,
             sell_supply_curve,
+            qty_bits,
+            buy_active,
+            sell_active,
         })
     }
 
@@ -881,10 +909,19 @@ impl AntiMevDarkPoolBatch {
         if self.sealed {
             return Err(SpdzError::InvalidParameters("batch already sealed"));
         }
-        if order.buy_demand_curve.len() != self.price_grid.len()
-            || order.sell_supply_curve.len() != self.price_grid.len()
+        if self.orders.len() >= MAX_DARK_POOL_ORDERS {
+            return Err(SpdzError::InvalidParameters("dark-pool batch full"));
+        }
+        let k = self.price_grid.len();
+        if order.buy_demand_curve.len() != k
+            || order.sell_supply_curve.len() != k
+            || order.buy_active.len() != k
+            || order.sell_active.len() != k
+            || order.qty_bits.len() != DARK_POOL_QTY_BITS
         {
-            return Err(SpdzError::InvalidParameters("order grid size mismatch"));
+            return Err(SpdzError::InvalidParameters(
+                "order grid size or range-witness length mismatch",
+            ));
         }
         self.orders.push(order);
         Ok(())
@@ -914,6 +951,156 @@ impl AntiMevDarkPoolBatch {
         }
         self.sealed = true;
         let k = self.price_grid.len();
+
+        // 0. C-05: Zero-leak SPDZ range, curve-consistency, mutual-exclusion, and monotonicity
+        //    proofs over EVERY submitted blind order BEFORE homomorphic aggregation!
+        //    Prevents modular negative-demand attacks (`PRIME_P - Q`) and curve spoofing.
+        if !self.orders.is_empty() {
+            let mut sub_sess = session_id.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
+            let one_auth = engine.deal_secret(1)?;
+            let mut residuals: Vec<AuthValue> = Vec::new();
+
+            for ord in &self.orders {
+                if ord.qty_bits.len() != DARK_POOL_QTY_BITS
+                    || ord.buy_active.len() != k
+                    || ord.sell_active.len() != k
+                    || ord.buy_demand_curve.len() != k
+                    || ord.sell_supply_curve.len() != k
+                {
+                    return Err(BlameCertificate::new(
+                        session_id,
+                        None,
+                        None,
+                        CheaterReason::RangeProofFailed,
+                        Vec::new(),
+                    )
+                    .into());
+                }
+
+                // (a) Boolean checks on quantity bits (0 <= q < 2^48) and active level flags.
+                for bit in ord
+                    .qty_bits
+                    .iter()
+                    .chain(ord.buy_active.iter())
+                    .chain(ord.sell_active.iter())
+                {
+                    let sq = engine.generate_beaver_square()?;
+                    residuals.push(engine.bool_check_auth(sub_sess, bit, sq, commit_scheme)?);
+                    sub_sess = sub_sess.wrapping_add(1);
+                }
+
+                // (b) Recompose [q] and bind buy_demand_curve[lvl] == [q]*[buy_active[lvl]],
+                //     sell_supply_curve[lvl] == [q]*[sell_active[lvl]], plus per-level mutual
+                //     exclusion [buy_active[lvl]] * [sell_active[lvl]] == 0.
+                let q_auth = engine.compose_bits(&ord.qty_bits)?;
+                for lvl in 0..k {
+                    let tr_b = engine.generate_beaver_triple()?;
+                    let q_buy = engine.mul_auth(
+                        sub_sess,
+                        &q_auth,
+                        &ord.buy_active[lvl],
+                        tr_b,
+                        commit_scheme,
+                    )?;
+                    sub_sess = sub_sess.wrapping_add(2);
+                    residuals.push(ord.buy_demand_curve[lvl].sub(&q_buy)?);
+
+                    let tr_s = engine.generate_beaver_triple()?;
+                    let q_sell = engine.mul_auth(
+                        sub_sess,
+                        &q_auth,
+                        &ord.sell_active[lvl],
+                        tr_s,
+                        commit_scheme,
+                    )?;
+                    sub_sess = sub_sess.wrapping_add(2);
+                    residuals.push(ord.sell_supply_curve[lvl].sub(&q_sell)?);
+
+                    let tr_m = engine.generate_beaver_triple()?;
+                    let both = engine.mul_auth(
+                        sub_sess,
+                        &ord.buy_active[lvl],
+                        &ord.sell_active[lvl],
+                        tr_m,
+                        commit_scheme,
+                    )?;
+                    sub_sess = sub_sess.wrapping_add(2);
+                    residuals.push(both);
+                }
+
+                // (c) Whole-order side mutual exclusion: buy_active[0] * sell_active[k-1] == 0.
+                let tr_side = engine.generate_beaver_triple()?;
+                let both_sides = engine.mul_auth(
+                    sub_sess,
+                    &ord.buy_active[0],
+                    &ord.sell_active[k - 1],
+                    tr_side,
+                    commit_scheme,
+                )?;
+                sub_sess = sub_sess.wrapping_add(2);
+                residuals.push(both_sides);
+
+                // (d) Monotonicity: buy[lvl] >= buy[lvl+1] and sell[lvl+1] >= sell[lvl].
+                for lvl in 0..k.saturating_sub(1) {
+                    let one_minus_b = one_auth.sub(&ord.buy_active[lvl])?;
+                    let tr_mb = engine.generate_beaver_triple()?;
+                    let mono_b = engine.mul_auth(
+                        sub_sess,
+                        &one_minus_b,
+                        &ord.buy_active[lvl + 1],
+                        tr_mb,
+                        commit_scheme,
+                    )?;
+                    sub_sess = sub_sess.wrapping_add(2);
+                    residuals.push(mono_b);
+
+                    let one_minus_s = one_auth.sub(&ord.sell_active[lvl + 1])?;
+                    let tr_ms = engine.generate_beaver_triple()?;
+                    let mono_s = engine.mul_auth(
+                        sub_sess,
+                        &one_minus_s,
+                        &ord.sell_active[lvl],
+                        tr_ms,
+                        commit_scheme,
+                    )?;
+                    sub_sess = sub_sess.wrapping_add(2);
+                    residuals.push(mono_s);
+                }
+            }
+
+            // Fold all order-validity residuals under a fresh post-input commit-then-reveal
+            // challenge `order_gamma` and verify `[rho] * [Z] == 0` with zero leakage.
+            let rands_ord: Vec<u128> = (0..engine.num_parties())
+                .map(|_| random_field_elem())
+                .collect();
+            let order_gamma =
+                engine.joint_coin_flip(sub_sess, &rands_ord, commit_scheme)?;
+            sub_sess = sub_sess.wrapping_add(1);
+
+            let mut z_ord = residuals[0].clone();
+            let mut g_pow = order_gamma;
+            for res in &residuals[1..] {
+                let term = res.scale(g_pow)?;
+                z_ord = z_ord.add(&term)?;
+                g_pow = mul_mod(g_pow, order_gamma);
+            }
+            let rho_plain = random_nonzero_field_elem();
+            let rho_auth = engine.deal_secret(rho_plain)?;
+            let blind_tr = engine.generate_beaver_triple()?;
+            let blinded = engine.mul_auth(sub_sess, &rho_auth, &z_ord, blind_tr, commit_scheme)?;
+            sub_sess = sub_sess.wrapping_add(2);
+            let blinded_open = engine.open_and_mac_check(sub_sess, &blinded, commit_scheme)?;
+            if !ct_eq_u128(blinded_open, 0) {
+                return Err(BlameCertificate::new(
+                    session_id,
+                    None,
+                    None,
+                    CheaterReason::RangeProofFailed,
+                    blinded_open.to_le_bytes().to_vec(),
+                )
+                .into());
+            }
+        }
 
         // 1. Homomorphically sum all orders' buy demand and sell supply per price level inside SPDZ.
         let mut agg_buy: Vec<AuthValue> = (0..k)
@@ -1000,8 +1187,33 @@ impl AntiMevDarkPoolBatch {
             raw_orders.push((ord.trader_id, bq as u64, sq as u64));
         }
 
-        let gamma2 = ct_nonzero_or_one(mul_mod(gamma, gamma));
-        fill_queue.flush_and_verify(session_id.wrapping_add(2), &verifier, gamma2, commit_scheme)?;
+        // C-06: Sample a fresh post-opening `gamma2` via commit-then-reveal `joint_coin_flip`
+        // AFTER all Step-4 order openings are fixed so no single validator can run LLL against
+        // a known deterministic `gamma^2`!
+        let party_rands_2: Vec<u128> = (0..engine.num_parties())
+            .map(|_| random_field_elem())
+            .collect();
+        let gamma2 = engine.joint_coin_flip(
+            session_id.wrapping_add(2),
+            &party_rands_2,
+            commit_scheme,
+        )?;
+        fill_queue.flush_and_verify(session_id.wrapping_add(3), &verifier, gamma2, commit_scheme)?;
+
+        // C-06: Verify exact sum equality between individual opened orders at `best_lvl` and
+        // the aggregate curves opened in Step 2 (eliminating any cross-step opening discrepancy).
+        let sum_opened_buy: u128 = raw_orders.iter().map(|x| x.1 as u128).sum();
+        let sum_opened_sell: u128 = raw_orders.iter().map(|x| x.2 as u128).sum();
+        if sum_opened_buy != buy_totals[best_lvl] || sum_opened_sell != sell_totals[best_lvl] {
+            return Err(BlameCertificate::new(
+                session_id,
+                None,
+                None,
+                CheaterReason::GlobalMacCheckAbort,
+                Vec::new(),
+            )
+            .into());
+        }
 
         // Sort canonically by `trader_id` so submission ordering cannot influence pro-rata dust.
         raw_orders.sort_by_key(|x| x.0);
@@ -1009,57 +1221,87 @@ impl AntiMevDarkPoolBatch {
         let total_buy_at_p = buy_totals[best_lvl] as u64;
         let total_sell_at_p = sell_totals[best_lvl] as u64;
 
-        let mut fills = Vec::new();
-        let mut rem_buy = best_vol;
-        let mut rem_sell = best_vol;
+        // H-13: Deterministic Largest Remainder (Hamilton) apportionment guaranteeing exact
+        // conservation (`sum fill_i == best_vol`) and `fill_i <= qty_i` for every trader without
+        // ever overflowing or dropping dust onto a tiny final order!
+        let apportion_hamilton = |side_orders: &[([u8; 32], u64)],
+                                  total_side: u64,
+                                  target_vol: u64,
+                                  side: OrderSide|
+         -> Vec<DarkPoolFill> {
+            if target_vol == 0 || side_orders.is_empty() || total_side == 0 {
+                return Vec::new();
+            }
+            let m = side_orders.len();
+            let mut allocated = vec![0u64; m];
+            let mut rem_num = vec![0u128; m];
+            let mut base_sum = 0u64;
+            for (i, &(_tid, qty)) in side_orders.iter().enumerate() {
+                let prod = (qty as u128) * (target_vol as u128);
+                let base = (prod / (total_side as u128)) as u64;
+                let rem = prod % (total_side as u128);
+                allocated[i] = base.min(qty);
+                rem_num[i] = rem;
+                base_sum = base_sum.saturating_add(allocated[i]);
+            }
+            let mut dust = target_vol.saturating_sub(base_sum);
+            if dust > 0 {
+                let mut order_idx: Vec<usize> = (0..m).collect();
+                // Deterministic tie-break: largest remainder DESC, then trader_id ASC.
+                order_idx.sort_by(|&a, &b| {
+                    rem_num[b]
+                        .cmp(&rem_num[a])
+                        .then_with(|| side_orders[a].0.cmp(&side_orders[b].0))
+                });
+                while dust > 0 {
+                    let mut progressed = false;
+                    for &idx in &order_idx {
+                        if dust == 0 {
+                            break;
+                        }
+                        if allocated[idx] < side_orders[idx].1 {
+                            allocated[idx] += 1;
+                            dust -= 1;
+                            progressed = true;
+                        }
+                    }
+                    if !progressed {
+                        break;
+                    }
+                }
+            }
+            let mut out = Vec::with_capacity(m);
+            for (i, &(tid, _qty)) in side_orders.iter().enumerate() {
+                if allocated[i] > 0 {
+                    out.push(DarkPoolFill {
+                        trader_id: tid,
+                        side,
+                        filled_qty: allocated[i],
+                        clearing_price,
+                    });
+                }
+            }
+            out
+        };
 
-        // Pro-rata exact conservation pass for buyers.
         let buyers: Vec<([u8; 32], u64)> = raw_orders
             .iter()
             .filter(|x| x.1 > 0)
             .map(|x| (x.0, x.1))
             .collect();
-        for (idx, &(tid, qty)) in buyers.iter().enumerate() {
-            let alloc = if idx + 1 == buyers.len() {
-                rem_buy.min(qty)
-            } else {
-                (((qty as u128) * (best_vol as u128)) / (total_buy_at_p as u128)) as u64
-            };
-            let fill = alloc.min(rem_buy);
-            rem_buy -= fill;
-            if fill > 0 {
-                fills.push(DarkPoolFill {
-                    trader_id: tid,
-                    side: OrderSide::Buy,
-                    filled_qty: fill,
-                    clearing_price,
-                });
-            }
-        }
-
-        // Pro-rata exact conservation pass for sellers.
         let sellers: Vec<([u8; 32], u64)> = raw_orders
             .iter()
             .filter(|x| x.2 > 0)
             .map(|x| (x.0, x.2))
             .collect();
-        for (idx, &(tid, qty)) in sellers.iter().enumerate() {
-            let alloc = if idx + 1 == sellers.len() {
-                rem_sell.min(qty)
-            } else {
-                (((qty as u128) * (best_vol as u128)) / (total_sell_at_p as u128)) as u64
-            };
-            let fill = alloc.min(rem_sell);
-            rem_sell -= fill;
-            if fill > 0 {
-                fills.push(DarkPoolFill {
-                    trader_id: tid,
-                    side: OrderSide::Sell,
-                    filled_qty: fill,
-                    clearing_price,
-                });
-            }
-        }
+
+        let mut fills = apportion_hamilton(&buyers, total_buy_at_p, best_vol, OrderSide::Buy);
+        fills.extend(apportion_hamilton(
+            &sellers,
+            total_sell_at_p,
+            best_vol,
+            OrderSide::Sell,
+        ));
 
         let bought_sum: u64 = fills
             .iter()
@@ -1071,8 +1313,11 @@ impl AntiMevDarkPoolBatch {
             .filter(|f| f.side == OrderSide::Sell)
             .map(|f| f.filled_qty)
             .sum();
-        debug_assert_eq!(bought_sum, sold_sum);
-        debug_assert_eq!(bought_sum, best_vol);
+        if bought_sum != sold_sum || bought_sum != best_vol {
+            return Err(SpdzError::InvalidParameters(
+                "dark-pool settlement conservation violated",
+            ));
+        }
 
         Ok(DarkPoolSettlement {
             batch_id: self.batch_id,
@@ -1315,5 +1560,139 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn test_c05_dark_pool_rejects_negative_modular_demand_and_non_monotonic_curves() {
+        // C-05 regression: a malicious trader submitting a valid-MAC order with negative
+        // modular demand (`PRIME_P - 50`) at a non-clearing price level MUST be caught by
+        // Step 0 range/consistency proofs BEFORE aggregation!
+        let cfg = SpdzCommitteeConfig::default_for_parties(4).unwrap();
+        let engine = SpdzProtocolEngine::new(cfg).unwrap();
+        let commit = ItCwCommitmentScheme::new_random();
+        let grid = vec![90, 95, 100, 105, 110];
+
+        let mut batch = AntiMevDarkPoolBatch::new(10, grid.clone()).unwrap();
+        let honest_buy =
+            AntiMevDarkPoolBatch::encrypt_order(&engine, [1u8; 32], OrderSide::Buy, 3, 100, 5)
+                .unwrap();
+        let honest_sell =
+            AntiMevDarkPoolBatch::encrypt_order(&engine, [2u8; 32], OrderSide::Sell, 1, 100, 5)
+                .unwrap();
+        let mut evil =
+            AntiMevDarkPoolBatch::encrypt_order(&engine, [3u8; 32], OrderSide::Buy, 0, 10, 5)
+                .unwrap();
+        // Inject valid-MAC negative modular demand `PRIME_P - 50` at level 2!
+        evil.buy_demand_curve[2] = engine.deal_secret(PRIME_P - 50).unwrap();
+
+        batch.submit_blind_order(honest_buy).unwrap();
+        batch.submit_blind_order(honest_sell).unwrap();
+        batch.submit_blind_order(evil).unwrap();
+
+        let err = batch
+            .seal_and_clear(600, &engine, &commit)
+            .expect_err("negative modular demand MUST abort with RangeProofFailed");
+        assert!(matches!(
+            err,
+            SpdzError::Blame(BlameCertificate {
+                reason: CheaterReason::RangeProofFailed,
+                ..
+            })
+        ));
+
+        // Non-monotonic buy curve (active at level 3 but inactive at level 2) MUST also abort!
+        let mut batch2 = AntiMevDarkPoolBatch::new(11, grid.clone()).unwrap();
+        let mut non_mono =
+            AntiMevDarkPoolBatch::encrypt_order(&engine, [4u8; 32], OrderSide::Buy, 3, 50, 5)
+                .unwrap();
+        non_mono.buy_active[2] = engine.deal_secret(0).unwrap();
+        non_mono.buy_demand_curve[2] = engine.deal_secret(0).unwrap();
+        batch2.submit_blind_order(non_mono).unwrap();
+        let err2 = batch2
+            .seal_and_clear(610, &engine, &commit)
+            .expect_err("non-monotonic buy curve MUST abort");
+        assert!(matches!(
+            err2,
+            SpdzError::Blame(BlameCertificate {
+                reason: CheaterReason::RangeProofFailed,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn test_h13_hamilton_pro_rata_conservation_and_l01_sigma_validation() {
+        // H-13 regression: buyers [33, 33, 35, 1] (last trader qty=1, trader_id=0xFF) vs
+        // seller 100 -> best_vol = 100. Naive last-trader dust dumping produced sum=99 != 100;
+        // Hamilton Largest Remainder apportionment MUST conserve bought_sum == sold_sum == 100
+        // and fill_i <= qty_i for every trader!
+        let cfg = SpdzCommitteeConfig::default_for_parties(4).unwrap();
+        let engine = SpdzProtocolEngine::new(cfg).unwrap();
+        let commit = ItCwCommitmentScheme::new_random();
+        let grid = vec![100];
+
+        let mut batch = AntiMevDarkPoolBatch::new(12, grid.clone()).unwrap();
+        let buyer_specs = [
+            ([0x01u8; 32], 33u64),
+            ([0x02u8; 32], 33u64),
+            ([0x03u8; 32], 35u64),
+            ([0xFFu8; 32], 1u64),
+        ];
+        for &(tid, qty) in &buyer_specs {
+            batch
+                .submit_blind_order(
+                    AntiMevDarkPoolBatch::encrypt_order(&engine, tid, OrderSide::Buy, 0, qty, 1)
+                        .unwrap(),
+                )
+                .unwrap();
+        }
+        batch
+            .submit_blind_order(
+                AntiMevDarkPoolBatch::encrypt_order(
+                    &engine,
+                    [0x10u8; 32],
+                    OrderSide::Sell,
+                    0,
+                    100,
+                    1,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+
+        let res = batch.seal_and_clear(700, &engine, &commit).unwrap();
+        assert_eq!(res.matched_volume, 100);
+        let bought: u64 = res
+            .fills
+            .iter()
+            .filter(|f| f.side == OrderSide::Buy)
+            .map(|f| f.filled_qty)
+            .sum();
+        let sold: u64 = res
+            .fills
+            .iter()
+            .filter(|f| f.side == OrderSide::Sell)
+            .map(|f| f.filled_qty)
+            .sum();
+        assert_eq!(bought, 100);
+        assert_eq!(sold, 100);
+        for fill in res.fills.iter().filter(|f| f.side == OrderSide::Buy) {
+            let max_q = buyer_specs
+                .iter()
+                .find(|(t, _)| *t == fill.trader_id)
+                .unwrap()
+                .1;
+            assert!(fill.filled_qty <= max_q);
+        }
+
+        // L-01 regression: compute_party_sigma_simd rejects gamma == 0, gamma >= PRIME_P, and
+        // mismatched chunk slice lengths.
+        let verifier = SpdzSimdBatchVerifier::from_engine(&engine);
+        let c1 = vec![SpdzField8x::splat(7)];
+        let c2 = vec![SpdzField8x::splat(7), SpdzField8x::splat(9)];
+        assert!(verifier.compute_party_sigma_simd(0, &c1, &c1, 0).is_none());
+        assert!(verifier.compute_party_sigma_simd(0, &c1, &c1, PRIME_P).is_none());
+        assert!(verifier.compute_party_sigma_simd(0, &c1, &c2, 5).is_none());
+        assert!(verifier.compute_party_sigma_simd(0, &c1, &c1, 5).is_some());
     }
 }

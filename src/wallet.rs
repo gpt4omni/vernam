@@ -606,9 +606,8 @@ fn sync_parent_dir(path: &Path) -> io::Result<()> {
         } else {
             parent
         };
-        if let Ok(d) = File::open(dir) {
-            d.sync_all()?;
-        }
+        let d = File::open(dir)?;
+        d.sync_all()?;
     }
     Ok(())
 }
@@ -686,6 +685,15 @@ fn save_auth_keys_atomic(path: &Path, keys: &VecDeque<WalletAuthKey>) -> Result<
     }
 
     let tmp_path = temp_metadata_path(path);
+    // H-09: Hold a write descriptor to any existing `auth_keys.bin` inode BEFORE atomic rename so
+    // we can physically zero-overwrite the old unlinked inode's disk blocks after swap.
+    let old_inode = OpenOptions::new().write(true).open(path).ok();
+    let old_len = old_inode
+        .as_ref()
+        .and_then(|f| f.metadata().ok())
+        .map(|m| m.len())
+        .unwrap_or(0);
+
     let write_res: io::Result<()> = (|| {
         let mut file = open_owner_only_write(&tmp_path)?;
         file.write_all(&buf)?;
@@ -699,6 +707,24 @@ fn save_auth_keys_atomic(path: &Path, keys: &VecDeque<WalletAuthKey>) -> Result<
     if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp_path);
         return Err(WalletError::Io(err));
+    }
+
+    if let Some(mut old_f) = old_inode
+        && old_len > 0
+    {
+        use std::io::{Seek, SeekFrom};
+        let zeros = vec![0u8; (old_len as usize).min(1024 * 1024)];
+        if old_f.seek(SeekFrom::Start(0)).is_ok() {
+            let mut rem = old_len as usize;
+            while rem > 0 {
+                let n = rem.min(zeros.len());
+                if old_f.write_all(&zeros[..n]).is_err() {
+                    break;
+                }
+                rem -= n;
+            }
+            let _ = old_f.sync_all();
+        }
     }
 
     #[cfg(unix)]
@@ -779,6 +805,27 @@ pub struct VernamWallet {
     metadata: WalletMetadata,
     pad_books: Vec<WalPadBook>,
     auth_keys: VecDeque<WalletAuthKey>,
+    _lock: File,
+}
+
+fn acquire_wallet_lock(dir: &Path) -> Result<File, WalletError> {
+    fs::create_dir_all(dir)?;
+    let lock_path = dir.join(".wallet.lock");
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let file = opts.open(&lock_path)?;
+    file.try_lock().map_err(|_| {
+        WalletError::Io(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!(
+                "wallet lock {} is already held by another active process",
+                lock_path.display()
+            ),
+        ))
+    })?;
+    Ok(file)
 }
 
 impl VernamWallet {
@@ -839,6 +886,7 @@ impl VernamWallet {
         {
             fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
         }
+        let lock = acquire_wallet_lock(dir)?;
 
         let mut pad_books = Vec::with_capacity(num_validators);
         for v in 0..num_validators {
@@ -872,6 +920,7 @@ impl VernamWallet {
             metadata,
             pad_books,
             auth_keys: VecDeque::new(),
+            _lock: lock,
         })
     }
 
@@ -884,6 +933,7 @@ impl VernamWallet {
 
     /// Reopen an existing `VernamWallet` from disk with custom [`WalletConfig`] parameters.
     pub fn open_with_config(dir: &Path, config: WalletConfig) -> Result<Self, WalletError> {
+        let lock = acquire_wallet_lock(dir)?;
         let metadata = WalletMetadata::load(&Self::metadata_path(dir))?;
         let mut pad_books = Vec::with_capacity(metadata.num_validators);
 
@@ -907,6 +957,7 @@ impl VernamWallet {
             metadata,
             pad_books,
             auth_keys,
+            _lock: lock,
         })
     }
 
@@ -1456,11 +1507,19 @@ impl WalletRpcClient {
     }
 
     /// `POST /account/register` — provision `count` fresh one-time Carter-Wegman auth keys for `account_id`.
+    ///
+    /// Refuses plaintext `http://` transmission to non-loopback hosts (H-12).
     pub fn register_account_auth(
         &self,
         account_id: u32,
         count: usize,
     ) -> Result<String, WalletError> {
+        if !is_loopback_host(&self.host) {
+            return Err(WalletError::InvalidConfig(format!(
+                "refusing to transmit secret auth keys over plaintext http:// to remote host '{}'; use a loopback TLS/QKD/OTP tunnel",
+                self.host
+            )));
+        }
         let body = format!("{{\"account_id\":{account_id},\"count\":{count}}}");
         self.request("POST", "/account/register", Some(&body))
     }
@@ -1542,6 +1601,7 @@ impl WalletRpcClient {
     /// (`owner_pubkey` + `owner_sig` over `uss_share_enrollment_message`).
     ///
     /// NEVER send this through a multi-broadcast relay or shared RPC gateway!
+    /// Refuses plaintext `http://` transmission to non-loopback hosts (H-12).
     pub fn submit_uss_verifier_share(
         &self,
         account: &VernamAddress,
@@ -1549,6 +1609,12 @@ impl WalletRpcClient {
         owner_pubkey: &OtsPublicKey,
         owner_sig: &OtsSignature,
     ) -> Result<String, WalletError> {
+        if !is_loopback_host(&self.host) {
+            return Err(WalletError::InvalidConfig(format!(
+                "refusing to transmit secret UssVerifierShare over plaintext http:// to remote host '{}'; use a loopback TLS/QKD/OTP tunnel",
+                self.host
+            )));
+        }
         let acct_hex = account.to_hex();
         let share_hex = bytes_to_hex(&share.to_bytes());
         let pk_hex = bytes_to_hex(&owner_pubkey.to_bytes());
@@ -1783,6 +1849,14 @@ fn parse_http_endpoint(raw_url: &str) -> Result<(String, u16, String), WalletErr
     Ok((host, port, base_path))
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
 fn parse_http_response(raw: &[u8]) -> Result<String, WalletError> {
     let (header_bytes, body_bytes) = if let Some(pos) = find_subslice(raw, b"\r\n\r\n") {
         (&raw[..pos], &raw[pos + 4..])
@@ -1825,7 +1899,7 @@ fn parse_http_response(raw: &[u8]) -> Result<String, WalletError> {
         .map_err(|_| WalletError::RpcError(format!("invalid HTTP status in '{status_line}'")))?;
 
     let mut is_chunked = false;
-    let mut seen_content_length = false;
+    let mut expected_content_length: Option<usize> = None;
     let mut seen_transfer_encoding = false;
     let mut header_count: usize = 0;
     for line in lines {
@@ -1850,21 +1924,21 @@ fn parse_http_response(raw: &[u8]) -> Result<String, WalletError> {
         };
         let key = k.trim();
         if key.eq_ignore_ascii_case("content-length") {
-            if seen_content_length {
+            if expected_content_length.is_some() {
                 return Err(WalletError::RpcError(
                     "duplicate Content-Length header in HTTP response".into(),
                 ));
             }
-            seen_content_length = true;
             let trimmed = v.trim();
-            if trimmed.is_empty()
-                || !trimmed.bytes().all(|b| b.is_ascii_digit())
-                || trimmed.parse::<usize>().is_err()
-            {
+            if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(WalletError::RpcError(
                     "invalid Content-Length header in HTTP response".into(),
                 ));
             }
+            let parsed_cl = trimmed.parse::<usize>().map_err(|_| {
+                WalletError::RpcError("invalid Content-Length header in HTTP response".into())
+            })?;
+            expected_content_length = Some(parsed_cl);
         } else if key.eq_ignore_ascii_case("transfer-encoding") {
             seen_transfer_encoding = true;
             if v.to_ascii_lowercase().contains("chunked") {
@@ -1872,7 +1946,7 @@ fn parse_http_response(raw: &[u8]) -> Result<String, WalletError> {
             }
         }
     }
-    if seen_transfer_encoding && seen_content_length {
+    if seen_transfer_encoding && expected_content_length.is_some() {
         return Err(WalletError::RpcError(
             "conflicting Transfer-Encoding and Content-Length in HTTP response".into(),
         ));
@@ -1881,6 +1955,15 @@ fn parse_http_response(raw: &[u8]) -> Result<String, WalletError> {
     let decoded_body = if is_chunked {
         decode_chunked_body(body_bytes)?
     } else {
+        // L-04: Enforce exact `body.len() == Content-Length` when Content-Length is declared.
+        if let Some(cl) = expected_content_length
+            && body_bytes.len() != cl
+        {
+            return Err(WalletError::RpcError(format!(
+                "HTTP response body length {} != Content-Length {cl}",
+                body_bytes.len()
+            )));
+        }
         body_bytes.to_vec()
     };
 
@@ -2489,6 +2572,10 @@ mod tests {
         ));
         assert_eq!(wallet.metadata().local_shielded_balance, 7_250);
 
+        // H-09 regression: concurrent VernamWallet::open while live handle holds lock MUST fail!
+        assert!(VernamWallet::open(tmp.path()).is_err());
+        drop(wallet);
+
         // Reopen from disk and confirm updated shielded balance persisted.
         let reopened = VernamWallet::open(tmp.path()).expect("reopen shielded wallet");
         assert_eq!(reopened.metadata().local_shielded_balance, 7_250);
@@ -2511,6 +2598,8 @@ mod tests {
             .expect("replenish 3 pages via BB84 QKD");
         assert_eq!(added, 3);
         assert_eq!(wallet.remaining_pages(), 4);
+
+        drop(wallet);
 
         // Reopen from disk to confirm replenished QKD pages were fsynced durably.
         let mut reopened = VernamWallet::open(tmp.path()).expect("reopen after QKD");

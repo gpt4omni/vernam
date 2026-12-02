@@ -671,65 +671,75 @@ pub trait SpdzCommitmentScheme {
     ) -> Result<u128, BlameCertificate>;
 }
 
-/// Pure Information-Theoretic (`P = NP`-proof) Carter-Wegman + OTP commitment over `F_(2^127 - 1)`.
+/// Cryptographically hiding and binding commitment scheme for dishonest-majority SPDZ
+/// commit-then-reveal rounds (closes C-01 0-bit hiding / static-key reuse break).
 ///
-/// Uses a fresh per-commitment masking pad `r_mask` and session-bound Carter-Wegman polynomial tag
-/// (`commit_val = value + r_mask mod P`, `cw_tag = P(session, party, value, r_mask; k_r) + k_s`).
-/// Unconditionally hiding before `r_mask` is revealed, and unconditionally binding once `k_r` is
-/// verified (forgery probability `<= 4 / (2^127 - 1)` even against computationally unbounded
-/// adversaries).
+/// Non-interactive unconditionally hiding AND unconditionally binding commitments are
+/// information-theoretically impossible. This scheme uses domain-separated `SHA3-256` with
+/// fresh 256-bit OS entropy salt per commitment (`salt: [u8; 32]`) and per-instance domain key
+/// (`domain_key: [u8; 32]`), ensuring:
+/// - **Zero Phase-1 leakage**: Even a rushing adversary holding the scheme instance and observing
+///   all prior openings learns 0 bits about `value` in Phase 1 (preventing `joint_coin_flip`
+///   bias and global SPDZ MAC residual forgery).
+/// - **256-bit collision-resistant binding**: A committer cannot open a commitment to `v' != v`.
+/// - **Safe multi-party / multi-round reuse**: Every commitment draws independent 256-bit salt.
 #[derive(Clone)]
 pub struct ItCwCommitmentScheme {
-    verifier_r: u128,
-    verifier_s: u128,
+    domain_key: [u8; 32],
 }
 
 impl ItCwCommitmentScheme {
-    /// Sample a fresh session commitment key from OS entropy.
+    /// Sample a fresh session commitment domain key from OS/hardware entropy.
     pub fn new_random() -> Self {
-        Self {
-            verifier_r: random_nonzero_field_elem(),
-            verifier_s: random_field_elem(),
-        }
+        let mut domain_key = [0u8; 32];
+        crate::field::fill_os_random(&mut domain_key);
+        Self { domain_key }
     }
 
-    fn eval_cw(&self, session_id: u64, party_id: u16, value: u128, mask: u128) -> u128 {
-        let r = self.verifier_r;
-        let mut acc = add_mod(mul_mod(0x5350_445Au128, r), session_id as u128);
-        acc = add_mod(mul_mod(acc, r), party_id as u128);
-        acc = add_mod(mul_mod(acc, r), value);
-        acc = add_mod(mul_mod(acc, r), mask);
-        add_mod(mul_mod(acc, r), self.verifier_s)
+    fn eval_digest(&self, session_id: u64, party_id: u16, value: u128, salt: &[u8; 32]) -> [u8; 32] {
+        let mut h = crate::keccak::Sha3_256::new();
+        h.update(b"VRNM_SPDZ_COMMIT_V2");
+        h.update(&self.domain_key);
+        h.update(&session_id.to_le_bytes());
+        h.update(&party_id.to_le_bytes());
+        h.update(&value.to_le_bytes());
+        h.update(salt);
+        h.finalize()
     }
 }
 
 impl Drop for ItCwCommitmentScheme {
     fn drop(&mut self) {
-        zeroize_u128(&mut self.verifier_r);
-        zeroize_u128(&mut self.verifier_s);
+        crate::field::zeroize_slice(&mut self.domain_key);
     }
 }
 
 impl fmt::Debug for ItCwCommitmentScheme {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ItCwCommitmentScheme")
-            .field("keys", &"<redacted>")
+            .field("domain_key", &"<redacted>")
             .finish()
     }
 }
 
-/// Commitment artifact produced by [`ItCwCommitmentScheme`].
+/// Hiding 256-bit commitment digest produced by [`ItCwCommitmentScheme`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ItCwCommitment {
-    pub masked_value: u128,
-    pub cw_tag: u128,
+    pub digest: [u8; 32],
 }
 
 /// Opening payload for [`ItCwCommitmentScheme`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ItCwOpening {
     pub value: u128,
-    pub mask: u128,
+    pub salt: [u8; 32],
+}
+
+impl Drop for ItCwOpening {
+    fn drop(&mut self) {
+        zeroize_u128(&mut self.value);
+        crate::field::zeroize_slice(&mut self.salt);
+    }
 }
 
 impl SpdzCommitmentScheme for ItCwCommitmentScheme {
@@ -737,15 +747,12 @@ impl SpdzCommitmentScheme for ItCwCommitmentScheme {
     type Opening = ItCwOpening;
 
     fn commit(&self, session_id: u64, party_id: u16, value: u128) -> (Self::Commitment, Self::Opening) {
-        let mask = random_field_elem();
-        let masked_value = add_mod(value, mask);
-        let cw_tag = self.eval_cw(session_id, party_id, value, mask);
+        let mut salt = [0u8; 32];
+        crate::field::fill_os_random(&mut salt);
+        let digest = self.eval_digest(session_id, party_id, value, &salt);
         (
-            ItCwCommitment {
-                masked_value,
-                cw_tag,
-            },
-            ItCwOpening { value, mask },
+            ItCwCommitment { digest },
+            ItCwOpening { value, salt },
         )
     }
 
@@ -756,7 +763,7 @@ impl SpdzCommitmentScheme for ItCwCommitmentScheme {
         commitment: &Self::Commitment,
         opening: &Self::Opening,
     ) -> Result<u128, BlameCertificate> {
-        if opening.value >= PRIME_P || opening.mask >= PRIME_P {
+        if opening.value >= PRIME_P {
             return Err(BlameCertificate::new(
                 session_id,
                 Some(party_id),
@@ -765,17 +772,14 @@ impl SpdzCommitmentScheme for ItCwCommitmentScheme {
                 opening.value.to_le_bytes().to_vec(),
             ));
         }
-        let expected_masked = add_mod(opening.value, opening.mask);
-        let expected_tag = self.eval_cw(session_id, party_id, opening.value, opening.mask);
-        if ct_eq_u128(expected_masked, commitment.masked_value)
-            && ct_eq_u128(expected_tag, commitment.cw_tag)
-        {
+        let expected = self.eval_digest(session_id, party_id, opening.value, &opening.salt);
+        if crate::keccak::ct_eq_32(&expected, &commitment.digest) {
             Ok(opening.value)
         } else {
-            let mut transcript = Vec::with_capacity(48);
-            transcript.extend_from_slice(&commitment.masked_value.to_le_bytes());
+            let mut transcript = Vec::with_capacity(80);
+            transcript.extend_from_slice(&commitment.digest);
             transcript.extend_from_slice(&opening.value.to_le_bytes());
-            transcript.extend_from_slice(&opening.mask.to_le_bytes());
+            transcript.extend_from_slice(&opening.salt);
             Err(BlameCertificate::new(
                 session_id,
                 Some(party_id),
@@ -788,7 +792,7 @@ impl SpdzCommitmentScheme for ItCwCommitmentScheme {
 }
 
 /// Minicrypt / Post-Quantum hash-based commitment adapter plugging in any 256-bit pure-Rust hash
-/// (e.g. `SHA3-256` from `crate::keccak`) for zero-setup commitment verification.
+/// (e.g. `SHA3-256` from `crate::keccak`) with 256-bit OS salt for zero-setup verification.
 #[derive(Clone, Copy)]
 pub struct HashCommitmentScheme {
     hash_fn: fn(&[u8]) -> [u8; 32],
@@ -799,13 +803,13 @@ impl HashCommitmentScheme {
         Self { hash_fn }
     }
 
-    fn compute(&self, session_id: u64, party_id: u16, value: u128, salt: &[u8; 16]) -> [u8; 32] {
-        let mut preimage = [0u8; 4 + 8 + 2 + 16 + 16];
+    fn compute(&self, session_id: u64, party_id: u16, value: u128, salt: &[u8; 32]) -> [u8; 32] {
+        let mut preimage = [0u8; 4 + 8 + 2 + 16 + 32];
         preimage[0..4].copy_from_slice(b"SPDZ");
         preimage[4..12].copy_from_slice(&session_id.to_le_bytes());
         preimage[12..14].copy_from_slice(&party_id.to_le_bytes());
         preimage[14..30].copy_from_slice(&value.to_le_bytes());
-        preimage[30..46].copy_from_slice(salt);
+        preimage[30..62].copy_from_slice(salt);
         (self.hash_fn)(&preimage)
     }
 }
@@ -814,7 +818,7 @@ impl HashCommitmentScheme {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HashOpening {
     pub value: u128,
-    pub salt: [u8; 16],
+    pub salt: [u8; 32],
 }
 
 impl SpdzCommitmentScheme for HashCommitmentScheme {
@@ -822,7 +826,7 @@ impl SpdzCommitmentScheme for HashCommitmentScheme {
     type Opening = HashOpening;
 
     fn commit(&self, session_id: u64, party_id: u16, value: u128) -> (Self::Commitment, Self::Opening) {
-        let mut salt = [0u8; 16];
+        let mut salt = [0u8; 32];
         crate::field::fill_os_random(&mut salt);
         let digest = self.compute(session_id, party_id, value, &salt);
         (digest, HashOpening { value, salt })
@@ -1390,6 +1394,9 @@ impl SpdzProtocolEngine {
         if m == 0 {
             return Ok(());
         }
+        if gamma == 0 || gamma >= PRIME_P {
+            return Err(SpdzError::InvalidParameters("gamma must be in [1, PRIME_P)"));
+        }
         if value_deltas.len() != n || mac_deltas.len() != n {
             return Err(SpdzError::PartyMismatch);
         }
@@ -1446,8 +1453,20 @@ impl SpdzProtocolEngine {
             zeroize_u128(&mut r_plain);
             masked_slots.push(s.add(&r_auth)?);
         }
+        // C-04: Sample a fresh post-delta commit-then-reveal challenge via `joint_coin_flip`
+        // AFTER all PSS deltas are staged so no party knowing `gamma` ahead of time can craft
+        // canceling PSS errors `e_0 + e_1 * gamma == 0 (mod P)`.
+        let party_rands: Vec<u128> = (0..n).map(|_| random_field_elem()).collect();
+        let joint_gamma = self.joint_coin_flip(
+            session_id ^ 0x5053_535F_4741_4D4D,
+            &party_rands,
+            commit_scheme,
+        )?;
+        let effective_gamma = crate::ct_hardening::ct_nonzero_or_one(mul_mod(gamma, joint_gamma));
+
         let refs: Vec<&AuthValue> = masked_slots.iter().collect();
-        if let Err(mut cert) = self.open_batch_and_mac_check(session_id, &refs, gamma, commit_scheme)
+        if let Err(mut cert) =
+            self.open_batch_and_mac_check(session_id, &refs, effective_gamma, commit_scheme)
         {
             cert.reason = CheaterReason::RefreshMacFailed;
             return Err(cert.into());
@@ -1562,13 +1581,26 @@ impl SpdzProtocolEngine {
         let expected_recip_new = recipient_bal.add(&v)?;
         residuals.push(expected_recip_new.sub(&recip_new)?);
 
-        // Fold all `3*W + 2` residuals into `[Z] = sum gamma^i * [res_i]`.
+        // C-04: Sample a fresh post-input commit-then-reveal `joint_gamma` AFTER all input
+        // bits and bool-check residuals are fixed so a prover knowing caller-supplied `gamma`
+        // ahead of time can NEVER forge canceling residuals `r_0 + gamma * r_1 == 0 (mod P)`!
+        let party_rands: Vec<u128> = (0..self.config.num_parties)
+            .map(|_| random_field_elem())
+            .collect();
+        let joint_gamma = self.joint_coin_flip(
+            sub_sess ^ 0x5458_5F47_414D_4D41,
+            &party_rands,
+            commit_scheme,
+        )?;
+        let effective_gamma = crate::ct_hardening::ct_nonzero_or_one(mul_mod(gamma, joint_gamma));
+
+        // Fold all `3*W + 2` residuals into `[Z] = sum effective_gamma^i * [res_i]`.
         let mut z = residuals[0].clone();
-        let mut power = gamma;
+        let mut power = effective_gamma;
         for res in &residuals[1..] {
             let term = res.scale(power)?;
             z = z.add(&term)?;
-            power = mul_mod(power, gamma);
+            power = mul_mod(power, effective_gamma);
         }
 
         // Blind `[Z_blind] = [rho] * [Z]` with uniform non-zero `[rho]` so failed checks leak 0 bits.
@@ -1850,5 +1882,79 @@ mod tests {
         assert_eq!(decoded.session_id, 99);
         assert_eq!(decoded.reason, CheaterReason::GlobalMacCheckAbort);
         assert_eq!(decoded.transcript_bytes.len(), 32);
+    }
+
+    #[test]
+    fn test_c01_it_cw_commitment_hiding_and_binding() {
+        // C-01 regression: Phase-1 commitments must hide the committed value (different random salts
+        // produce independent 32-byte digests, and identical values commit to distinct digests),
+        // and any tampered opening or value MUST fail verification!
+        let scheme = ItCwCommitmentScheme::new_random();
+        let (c1, o1) = scheme.commit(77, 0, 12345);
+        let (c2, o2) = scheme.commit(77, 0, 12345);
+        assert_eq!(c1.digest.len(), 32);
+        assert_ne!(
+            c1.digest, c2.digest,
+            "fresh per-commit salt must randomize Phase-1 digest (hiding)"
+        );
+        assert_eq!(scheme.verify_opening(77, 0, &c1, &o1).unwrap(), 12345);
+        assert_eq!(scheme.verify_opening(77, 0, &c2, &o2).unwrap(), 12345);
+
+        // Wrong value in opening must fail.
+        let mut bad_o = o1.clone();
+        bad_o.value = 12346;
+        assert!(scheme.verify_opening(77, 0, &c1, &bad_o).is_err());
+
+        // Wrong session or party must fail (domain separation).
+        assert!(scheme.verify_opening(78, 0, &c1, &o1).is_err());
+        assert!(scheme.verify_opening(77, 1, &c1, &o1).is_err());
+
+        // Swapped opening from c2 must not open c1.
+        assert!(scheme.verify_opening(77, 0, &c1, &o2).is_err());
+    }
+
+    #[test]
+    fn test_c04_post_commit_gamma_rejects_canceling_rlc_and_zero_gamma() {
+        // C-04 regression:
+        // 1. gamma == 0 is rejected in execute_verified_transfer & authenticated_pss_refresh.
+        // 2. Even if an attacker knows caller-supplied `gamma` in advance and crafts two PSS
+        //    slot deltas `e_0` and `e_1 = -e_0 * gamma^{-1} mod P` that would cancel under `gamma`,
+        //    the internal post-delta `joint_coin_flip` randomizes `effective_gamma` and catches it!
+        let cfg = SpdzCommitteeConfig::new(4, 16).unwrap();
+        let engine = SpdzProtocolEngine::new(cfg).unwrap();
+        let commit = ItCwCommitmentScheme::new_random();
+
+        let mut slots = vec![
+            engine.deal_secret(1000).unwrap(),
+            engine.deal_secret(2000).unwrap(),
+        ];
+        let (mut vd, md) = engine.generate_honest_pss_deltas(2).unwrap();
+
+        // Reject gamma == 0 directly.
+        assert!(matches!(
+            engine.authenticated_pss_refresh(500, &mut slots, &vd, &md, 0, &commit),
+            Err(SpdzError::InvalidParameters(_))
+        ));
+
+        // Craft errors canceling under known caller `gamma = 7`: e0 + 7 * e1 == 0 (mod P).
+        let known_gamma = 7u128;
+        let e0 = 700u128;
+        let e1 = sub_mod(0, mul_mod(e0, crate::field::inv_mod(known_gamma)));
+        vd[0][0][0] = add_mod(vd[0][0][0], e0);
+        vd[0][1][0] = add_mod(vd[0][1][0], e1);
+
+        let err = engine
+            .authenticated_pss_refresh(501, &mut slots, &vd, &md, known_gamma, &commit)
+            .expect_err("post-delta joint_coin_flip MUST catch canceling errors crafted for caller gamma");
+        assert!(matches!(
+            err,
+            SpdzError::Blame(BlameCertificate {
+                reason: CheaterReason::RefreshMacFailed,
+                ..
+            })
+        ));
+        // Slots remain untouched on abort.
+        assert_eq!(engine.open_and_mac_check(502, &slots[0], &commit).unwrap(), 1000);
+        assert_eq!(engine.open_and_mac_check(503, &slots[1], &commit).unwrap(), 2000);
     }
 }

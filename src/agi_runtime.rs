@@ -43,17 +43,32 @@ pub const MAX_PROGRAM_OPS: usize = 4_096;
 /// Maximum fields permitted per [`AgiObject`] (`64`).
 pub const MAX_OBJECT_FIELDS: usize = 64;
 
+/// Maximum legs permitted in a single [`AgiIntentBundle`] (M-10).
+pub const MAX_BUNDLE_LEGS: usize = 64;
+
+/// Maximum aggregate fuel permitted across all legs of a single [`AgiIntentBundle`] (M-10).
+pub const MAX_BUNDLE_FUEL: u32 = 131_072;
+
+/// Flat deterministic fuel charged for each non-VM intent leg (`Transfer`, `CreateObject`,
+/// `CreateProgramBoundObject`, `AssertMinBalance`; M-10).
+pub const NON_VM_LEG_FUEL: u32 = 10;
+
 /// Errors returned by [`AgiRuntime`] deployment, validation, or execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgiRuntimeError {
     InvalidProgram(&'static str),
     ProgramNotFound,
+    DuplicateProgramId([u8; 32]),
+    DuplicateSchemaId([u8; 32]),
     SchemaNotFound,
     ObjectNotFound(u64),
     DuplicateObjectId(u64),
     UnauthorizedOwner,
     VersionMismatch { expected: u64, actual: u64 },
     FuelExhausted { limit: u32 },
+    TooManyBundleLegs { count: usize, max: usize },
+    ArithmeticOverflow,
+    ConservationViolated,
     AssertionFailed { pc: usize },
     InsufficientBalance { have: u64, need: u64 },
     InsufficientEscrow { have: u64, need: u64 },
@@ -153,6 +168,9 @@ impl AgiSchema {
         }
         let mut h = Sha3_256::new();
         h.update(b"VRNM_AGI_SCHEMA_V2");
+        // H-19: Explicitly length-prefix `name` so `name` can never collide with
+        // `(confidential_allowed, field_names.len())` across distinct schemas.
+        h.update(&(name.len() as u32).to_le_bytes());
         h.update(name.as_bytes());
         h.update(&[u8::from(confidential_allowed)]);
         h.update(&(field_names.len() as u16).to_le_bytes());
@@ -174,6 +192,10 @@ impl AgiSchema {
 pub struct AgiObject {
     pub object_id: u64,
     pub schema_id: [u8; 32],
+    /// C-25: Immutable authorized `program_id` allowlist. Mandatory (`Some`) for ALL
+    /// `ObjectOwner::Shared` objects so arbitrary third-party programs targeting the same
+    /// `schema_id` can NEVER drain shared object escrows or corrupt fields!
+    pub authorized_program_id: Option<[u8; 32]>,
     pub owner: ObjectOwner,
     pub version: u64,
     pub fields: Vec<u128>,
@@ -284,28 +306,117 @@ pub struct AgiProgram {
 }
 
 impl AgiProgram {
-    /// Statically validate and package a new `.vca` v2 AGI program.
-    pub fn compile_and_verify(
-        name: impl Into<String>,
-        schema_id: [u8; 32],
+    /// M-10: Deterministic canonical binary encoding of a single `AgiOp` (replacing unstable
+    /// Rust `Debug` formatting for `program_id` derivation).
+    fn encode_op_canonical(out: &mut Vec<u8>, op: &AgiOp) {
+        match *op {
+            AgiOp::LoadConst { dst, val } => {
+                out.push(0x01);
+                out.push(dst);
+                out.extend_from_slice(&val.to_le_bytes());
+            }
+            AgiOp::LoadInput { dst, input_idx } => {
+                out.push(0x02);
+                out.push(dst);
+                out.push(input_idx);
+            }
+            AgiOp::LoadField { dst, field_idx } => {
+                out.push(0x03);
+                out.push(dst);
+                out.push(field_idx);
+            }
+            AgiOp::StoreField { field_idx, src } => {
+                out.push(0x04);
+                out.push(field_idx);
+                out.push(src);
+            }
+            AgiOp::Add { dst, a, b } => {
+                out.push(0x05);
+                out.extend_from_slice(&[dst, a, b]);
+            }
+            AgiOp::Sub { dst, a, b } => {
+                out.push(0x06);
+                out.extend_from_slice(&[dst, a, b]);
+            }
+            AgiOp::Mul { dst, a, b } => {
+                out.push(0x07);
+                out.extend_from_slice(&[dst, a, b]);
+            }
+            AgiOp::AddConst { dst, a, c } => {
+                out.push(0x08);
+                out.push(dst);
+                out.push(a);
+                out.extend_from_slice(&c.to_le_bytes());
+            }
+            AgiOp::Scale { dst, a, c } => {
+                out.push(0x09);
+                out.push(dst);
+                out.push(a);
+                out.extend_from_slice(&c.to_le_bytes());
+            }
+            AgiOp::Select {
+                dst,
+                cond,
+                if_nonzero,
+                if_zero,
+            } => {
+                out.push(0x0A);
+                out.extend_from_slice(&[dst, cond, if_nonzero, if_zero]);
+            }
+            AgiOp::AssertZero { reg } => {
+                out.push(0x0B);
+                out.push(reg);
+            }
+            AgiOp::AssertLtU64 { a, b } => {
+                out.push(0x0C);
+                out.extend_from_slice(&[a, b]);
+            }
+            AgiOp::EmitTransfer {
+                recipient_slot,
+                amount_reg,
+            } => {
+                out.push(0x0D);
+                out.extend_from_slice(&[recipient_slot, amount_reg]);
+            }
+            AgiOp::Halt => {
+                out.push(0x0E);
+            }
+        }
+    }
+
+    /// Compute canonical deterministic `program_id` using length-prefixed binary encoding (M-10).
+    pub fn compute_program_id(
+        name: &str,
+        schema_id: &[u8; 32],
         max_fuel: u32,
-        code: Vec<AgiOp>,
-    ) -> Result<Self, AgiRuntimeError> {
-        let name = name.into();
-        if name.is_empty() || code.is_empty() || code.len() > MAX_PROGRAM_OPS {
+        code: &[AgiOp],
+    ) -> [u8; 32] {
+        let mut raw = Vec::with_capacity(64 + code.len() * 18);
+        raw.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        raw.extend_from_slice(name.as_bytes());
+        raw.extend_from_slice(schema_id);
+        raw.extend_from_slice(&max_fuel.to_le_bytes());
+        raw.extend_from_slice(&(code.len() as u32).to_le_bytes());
+        for op in code {
+            Self::encode_op_canonical(&mut raw, op);
+        }
+        sha3_256_domain(b"VRNM_AGI_PROG_V2", &raw)
+    }
+
+    /// Re-verify bytecode invariants and `program_id` integrity (H-19: defeats direct struct
+    /// field mutation bypassing `compile_and_verify`).
+    pub fn verify_bytecode_and_id(&self) -> Result<(), AgiRuntimeError> {
+        if self.name.is_empty() || self.code.is_empty() || self.code.len() > MAX_PROGRAM_OPS {
             return Err(AgiRuntimeError::InvalidProgram(
                 "program name empty or code size out of bounds",
             ));
         }
-        if max_fuel == 0 || max_fuel > MAX_PROGRAM_FUEL {
+        if self.max_fuel == 0 || self.max_fuel > MAX_PROGRAM_FUEL {
             return Err(AgiRuntimeError::InvalidProgram(
                 "max_fuel must be in 1..=65536",
             ));
         }
-
-        // Static bytecode verifier: enforce register bounds < 64, field bounds < 64,
-        // and canonical field constants < PRIME_P so runtime execution can NEVER panic.
-        for op in &code {
+        for op in &self.code {
             match *op {
                 AgiOp::LoadConst { dst, val } => {
                     if (dst as usize) >= AGI_VM_NUM_REGS || val >= PRIME_P {
@@ -318,13 +429,15 @@ impl AgiProgram {
                     }
                 }
                 AgiOp::LoadField { dst, field_idx } => {
-                    if (dst as usize) >= AGI_VM_NUM_REGS || (field_idx as usize) >= MAX_OBJECT_FIELDS
+                    if (dst as usize) >= AGI_VM_NUM_REGS
+                        || (field_idx as usize) >= MAX_OBJECT_FIELDS
                     {
                         return Err(AgiRuntimeError::InvalidProgram("invalid LoadField"));
                     }
                 }
                 AgiOp::StoreField { field_idx, src } => {
-                    if (src as usize) >= AGI_VM_NUM_REGS || (field_idx as usize) >= MAX_OBJECT_FIELDS
+                    if (src as usize) >= AGI_VM_NUM_REGS
+                        || (field_idx as usize) >= MAX_OBJECT_FIELDS
                     {
                         return Err(AgiRuntimeError::InvalidProgram("invalid StoreField"));
                     }
@@ -377,33 +490,42 @@ impl AgiProgram {
                 AgiOp::Halt => {}
             }
         }
-
-        let mut raw = Vec::with_capacity(64 + code.len() * 16);
-        raw.extend_from_slice(name.as_bytes());
-        raw.extend_from_slice(&schema_id);
-        raw.extend_from_slice(&max_fuel.to_le_bytes());
-        raw.extend_from_slice(&(code.len() as u32).to_le_bytes());
-        for op in &code {
-            raw.extend_from_slice(format!("{op:?}").as_bytes());
+        let expected_id = Self::compute_program_id(&self.name, &self.schema_id, self.max_fuel, &self.code);
+        if self.program_id != expected_id {
+            return Err(AgiRuntimeError::InvalidProgram("program_id digest mismatch"));
         }
-        let program_id = sha3_256_domain(b"VRNM_AGI_PROG_V2", &raw);
+        Ok(())
+    }
 
-        Ok(Self {
+    /// Statically validate and package a new `.vca` v2 AGI program.
+    pub fn compile_and_verify(
+        name: impl Into<String>,
+        schema_id: [u8; 32],
+        max_fuel: u32,
+        code: Vec<AgiOp>,
+    ) -> Result<Self, AgiRuntimeError> {
+        let name = name.into();
+        let program_id = Self::compute_program_id(&name, &schema_id, max_fuel, &code);
+        let prog = Self {
             program_id,
             name,
             schema_id,
             max_fuel,
             code,
-        })
+        };
+        prog.verify_bytecode_and_id()?;
+        Ok(prog)
     }
 
     /// Count how many SPDZ Beaver triples are required to execute this program in Confidential
-    /// SPDZ mode (`1` per `Mul`, `1` per `Select`, `1` per `AssertZero` blinding).
+    /// SPDZ mode (`1` per `Mul`, `3` per `Select` [1 boolean check `cond*(cond-1)`, 1 blinded
+    /// zero-check, 1 mux multiply; C-26], `1` per `AssertZero` blinding).
     pub fn spdz_triples_required(&self) -> usize {
         self.code
             .iter()
             .map(|op| match op {
-                AgiOp::Mul { .. } | AgiOp::Select { .. } | AgiOp::AssertZero { .. } => 1,
+                AgiOp::Mul { .. } | AgiOp::AssertZero { .. } => 1,
+                AgiOp::Select { .. } => 3,
                 _ => 0,
             })
             .sum()
@@ -438,11 +560,26 @@ pub enum IntentLeg {
         to: [u8; 32],
         amount: u64,
     },
-    /// Create a new typed [`AgiObject`] funded from `creator`'s balance.
+    /// Create a new typed [`AgiObject`] funded from `creator`'s balance (Owned or Immutable).
+    ///
+    /// C-25: `ObjectOwner::Shared` objects MUST use [`IntentLeg::CreateProgramBoundObject`] so an
+    /// immutable authorized `program_id` is permanently bound to the shared object!
     CreateObject {
         creator: [u8; 32],
         object_id: u64,
         schema_id: [u8; 32],
+        owner: ObjectOwner,
+        initial_fields: Vec<u128>,
+        fund_escrow_vern: u64,
+    },
+    /// Create a typed [`AgiObject`] permanently bound to a single authorized `program_id` (C-25:
+    /// mandatory for `ObjectOwner::Shared` objects so arbitrary third-party programs cannot drain
+    /// shared object escrows or corrupt state).
+    CreateProgramBoundObject {
+        creator: [u8; 32],
+        object_id: u64,
+        schema_id: [u8; 32],
+        program_id: [u8; 32],
         owner: ObjectOwner,
         initial_fields: Vec<u128>,
         fund_escrow_vern: u64,
@@ -524,16 +661,41 @@ impl AgiRuntime {
     }
 
     /// Register a self-describing [`AgiSchema`] on the fly (zero hardforks!).
+    /// H-19: Never silently overwrites an already-registered `schema_id`.
     pub fn register_schema(&mut self, schema: AgiSchema) -> [u8; 32] {
         let id = schema.schema_id;
-        self.schemas.insert(id, schema);
+        self.schemas.entry(id).or_insert(schema);
         id
     }
 
+    /// Strictly register a new [`AgiSchema`], returning `Err(DuplicateSchemaId)` if `schema_id`
+    /// already exists (H-19).
+    pub fn try_register_schema(&mut self, schema: AgiSchema) -> Result<[u8; 32], AgiRuntimeError> {
+        let expected = AgiSchema::define(
+            schema.name.clone(),
+            schema.field_names.clone(),
+            schema.confidential_allowed,
+        )?;
+        if expected.schema_id != schema.schema_id {
+            return Err(AgiRuntimeError::InvalidProgram("schema_id digest mismatch"));
+        }
+        if self.schemas.contains_key(&schema.schema_id) {
+            return Err(AgiRuntimeError::DuplicateSchemaId(schema.schema_id));
+        }
+        let id = schema.schema_id;
+        self.schemas.insert(id, schema);
+        Ok(id)
+    }
+
     /// Deploy a statically verified `.vca` v2 [`AgiProgram`] bound to an existing schema.
+    /// H-19: Re-verifies bytecode invariants and `program_id`, and rejects duplicate deployments!
     pub fn deploy_program(&mut self, program: AgiProgram) -> Result<[u8; 32], AgiRuntimeError> {
+        program.verify_bytecode_and_id()?;
         if !self.schemas.contains_key(&program.schema_id) {
             return Err(AgiRuntimeError::SchemaNotFound);
+        }
+        if self.programs.contains_key(&program.program_id) {
+            return Err(AgiRuntimeError::DuplicateProgramId(program.program_id));
         }
         let id = program.program_id;
         self.programs.insert(id, program);
@@ -541,41 +703,93 @@ impl AgiRuntime {
     }
 
     /// Statically classify whether `bundle` can execute on the lock-free 1-RTT `OwnedFastPath`
-    /// shard lane or requires the pipelined `SharedDag` lane (`#30`).
+    /// shard lane or requires the pipelined `SharedDag` lane (`#30`, M-10).
+    ///
+    /// Routes to `SharedDag` whenever ANY leg touches a `Shared` object, references an unknown
+    /// object, or debits/mutates across > 1 distinct 256-bit owner address!
     pub fn classify_bundle_routing(&self, bundle: &AgiIntentBundle) -> BundleRoutingClass {
+        let mut primary_owner: Option<[u8; 32]> = None;
+        let mut check_owner = |addr: [u8; 32]| -> bool {
+            match primary_owner {
+                None => {
+                    primary_owner = Some(addr);
+                    true
+                }
+                Some(prev) => prev == addr,
+            }
+        };
         for leg in &bundle.legs {
             match leg {
-                IntentLeg::CreateObject { owner, .. } => {
-                    if matches!(owner, ObjectOwner::Shared) {
+                IntentLeg::Transfer { from, .. } => {
+                    if !check_owner(*from) {
                         return BundleRoutingClass::SharedDag;
+                    }
+                }
+                IntentLeg::CreateObject { creator, owner, .. }
+                | IntentLeg::CreateProgramBoundObject { creator, owner, .. } => {
+                    if !check_owner(*creator) {
+                        return BundleRoutingClass::SharedDag;
+                    }
+                    match owner {
+                        ObjectOwner::Shared => return BundleRoutingClass::SharedDag,
+                        ObjectOwner::Address(a) | ObjectOwner::Capability(a) => {
+                            if !check_owner(*a) {
+                                return BundleRoutingClass::SharedDag;
+                            }
+                        }
+                        ObjectOwner::Immutable => {}
                     }
                 }
                 IntentLeg::InvokeProgram { object_id, .. } => {
                     if let Some(obj) = self.objects.get(object_id) {
-                        if matches!(obj.access_kind(true), ObjectAccessKind::Shared { mutable: true, .. }) {
-                            return BundleRoutingClass::SharedDag;
+                        match obj.owner {
+                            ObjectOwner::Shared => return BundleRoutingClass::SharedDag,
+                            ObjectOwner::Address(a) | ObjectOwner::Capability(a) => {
+                                if !check_owner(a) {
+                                    return BundleRoutingClass::SharedDag;
+                                }
+                            }
+                            ObjectOwner::Immutable => {}
                         }
                     } else {
                         return BundleRoutingClass::SharedDag;
                     }
                 }
-                IntentLeg::Transfer { .. } | IntentLeg::AssertMinBalance { .. } => {}
+                IntentLeg::AssertMinBalance { .. } => {}
             }
         }
         BundleRoutingClass::OwnedFastPath
     }
 
     /// Execute a deployed `.vca` v2 [`AgiProgram`] in nanosecond Express mode on `object`.
+    ///
+    /// - C-25: Enforces `object.authorized_program_id == Some(program.program_id)` for ALL
+    ///   `ObjectOwner::Shared` objects and whenever an object binds an authorized program!
+    /// - H-19: Re-verifies bytecode invariants and stages ALL field/escrow mutations locally,
+    ///   committing to `object` ONLY on clean completion (zero escrow burn on abort!).
     pub fn execute_express_on_object(
         program: &AgiProgram,
         object: &mut AgiObject,
         inputs: &[u128],
         recipients: &[[u8; 32]],
     ) -> Result<ExpressExecReceipt, AgiRuntimeError> {
+        program.verify_bytecode_and_id()?;
         if object.schema_id != program.schema_id {
             return Err(AgiRuntimeError::SchemaNotFound);
         }
+        // C-25: Enforce immutable program binding on Shared objects (and any program-bound object).
+        match (object.owner, object.authorized_program_id) {
+            (ObjectOwner::Shared, Some(bound_pid)) if bound_pid == program.program_id => {}
+            (ObjectOwner::Shared, _) => return Err(AgiRuntimeError::UnauthorizedOwner),
+            (_, Some(bound_pid)) if bound_pid != program.program_id => {
+                return Err(AgiRuntimeError::UnauthorizedOwner);
+            }
+            _ => {}
+        }
+
         let mut regs = [0u128; AGI_VM_NUM_REGS];
+        let mut staged_fields = object.fields.clone();
+        let mut staged_escrow = object.escrowed_vern;
         let mut fuel_used = 0u32;
         let mut transfers = Vec::new();
 
@@ -598,15 +812,13 @@ impl AgiRuntime {
                     regs[dst as usize] = v;
                 }
                 AgiOp::LoadField { dst, field_idx } => {
-                    let v = *object
-                        .fields
+                    let v = *staged_fields
                         .get(field_idx as usize)
                         .ok_or(AgiRuntimeError::InvalidFieldValue)?;
                     regs[dst as usize] = v;
                 }
                 AgiOp::StoreField { field_idx, src } => {
-                    let slot = object
-                        .fields
+                    let slot = staged_fields
                         .get_mut(field_idx as usize)
                         .ok_or(AgiRuntimeError::InvalidFieldValue)?;
                     *slot = regs[src as usize];
@@ -663,20 +875,27 @@ impl AgiRuntime {
                         return Err(AgiRuntimeError::InvalidFieldValue);
                     }
                     let amt = amt_u128 as u64;
-                    if amt > object.escrowed_vern {
+                    if amt > staged_escrow {
                         return Err(AgiRuntimeError::InsufficientEscrow {
-                            have: object.escrowed_vern,
+                            have: staged_escrow,
                             need: amt,
                         });
                     }
-                    object.escrowed_vern -= amt;
+                    staged_escrow -= amt;
                     transfers.push((recip, amt));
                 }
                 AgiOp::Halt => break,
             }
         }
 
-        object.version = object.version.saturating_add(1);
+        let next_version = object
+            .version
+            .checked_add(1)
+            .ok_or(AgiRuntimeError::ArithmeticOverflow)?;
+        // H-19: Commit staged fields & escrow atomically ONLY after clean execution!
+        object.fields = staged_fields;
+        object.escrowed_vern = staged_escrow;
+        object.version = next_version;
         Ok(ExpressExecReceipt {
             fuel_used,
             transfers,
@@ -699,6 +918,7 @@ impl AgiRuntime {
         mut beaver_triples: Vec<AuthBeaverTriple>,
         commit_scheme: &C,
     ) -> Result<ConfidentialExecReceipt, AgiRuntimeError> {
+        program.verify_bytecode_and_id()?;
         let needed = program.spdz_triples_required();
         if beaver_triples.len() < needed {
             return Err(AgiRuntimeError::InsufficientBeaverTriples {
@@ -766,12 +986,43 @@ impl AgiRuntime {
                     if_nonzero,
                     if_zero,
                 } => {
-                    // Oblivious SPDZ mux for boolean `[cond] in {0, 1}`:
-                    // `[dst] = [if_zero] + [cond] * ([if_nonzero] - [if_zero])`
+                    // C-26: Enforce boolean constraint `[cond] * ([cond] - 1) == 0` via blinded
+                    // zero-check BEFORE computing `[dst] = [if_zero] + [cond] * ([if_nonzero] - [if_zero])`!
+                    // Prevents arbitrary affine extrapolation forgery on non-binary `cond`!
+                    let cond_minus_1 = regs[cond as usize].sub_const(1, engine.party_keys())?;
+                    let bool_triple = beaver_triples.pop().unwrap();
+                    let bool_err = engine.mul_auth(
+                        sid,
+                        &regs[cond as usize],
+                        &cond_minus_1,
+                        bool_triple,
+                        commit_scheme,
+                    )?;
+                    sid = sid.wrapping_add(4);
+
+                    let mut rho_b_plain = random_nonzero_field_elem();
+                    let rho_b = engine.deal_secret(rho_b_plain)?;
+                    crate::field::zeroize_u128(&mut rho_b_plain);
+                    let blind_b_triple = beaver_triples.pop().unwrap();
+                    let blinded_bool = engine.mul_auth(
+                        sid,
+                        &rho_b,
+                        &bool_err,
+                        blind_b_triple,
+                        commit_scheme,
+                    )?;
+                    let bool_open =
+                        engine.open_and_mac_check(sid.wrapping_add(4), &blinded_bool, commit_scheme)?;
+                    sid = sid.wrapping_add(8);
+                    if !ct_eq_u128(bool_open, 0) {
+                        return Err(AgiRuntimeError::AssertionFailed { pc });
+                    }
+
+                    // Oblivious SPDZ mux for verified boolean `[cond] in {0, 1}`:
                     let diff = regs[if_nonzero as usize].sub(&regs[if_zero as usize])?;
-                    let triple = beaver_triples.pop().unwrap();
+                    let mux_triple = beaver_triples.pop().unwrap();
                     let masked =
-                        engine.mul_auth(sid, &regs[cond as usize], &diff, triple, commit_scheme)?;
+                        engine.mul_auth(sid, &regs[cond as usize], &diff, mux_triple, commit_scheme)?;
                     sid = sid.wrapping_add(4);
                     regs[dst as usize] = regs[if_zero as usize].add(&masked)?;
                 }
@@ -815,6 +1066,12 @@ impl AgiRuntime {
         &mut self,
         bundle: &AgiIntentBundle,
     ) -> Result<BundleCommitReceipt, AgiRuntimeError> {
+        if bundle.legs.len() > MAX_BUNDLE_LEGS {
+            return Err(AgiRuntimeError::TooManyBundleLegs {
+                count: bundle.legs.len(),
+                max: MAX_BUNDLE_LEGS,
+            });
+        }
         let routing_class = self.classify_bundle_routing(bundle);
         let pre_supply = self.total_supply_in_runtime();
 
@@ -822,9 +1079,25 @@ impl AgiRuntime {
         let mut sandbox = self.clone();
         let mut total_fuel_used = 0u32;
 
+        let charge_fuel = |acc: &mut u32, delta: u32| -> Result<(), AgiRuntimeError> {
+            let next = acc
+                .checked_add(delta)
+                .ok_or(AgiRuntimeError::FuelExhausted {
+                    limit: MAX_BUNDLE_FUEL,
+                })?;
+            if next > MAX_BUNDLE_FUEL {
+                return Err(AgiRuntimeError::FuelExhausted {
+                    limit: MAX_BUNDLE_FUEL,
+                });
+            }
+            *acc = next;
+            Ok(())
+        };
+
         for leg in &bundle.legs {
             match leg {
                 IntentLeg::Transfer { from, to, amount } => {
+                    charge_fuel(&mut total_fuel_used, NON_VM_LEG_FUEL)?;
                     let have = sandbox.balance_of(from);
                     if have < *amount {
                         return Err(AgiRuntimeError::InsufficientBalance {
@@ -832,8 +1105,15 @@ impl AgiRuntime {
                             need: *amount,
                         });
                     }
-                    *sandbox.balances.entry(*from).or_insert(0) -= *amount;
-                    *sandbox.balances.entry(*to).or_insert(0) += *amount;
+                    // H-19: Checked u64 addition prevents silent wraparound / supply destruction!
+                    let to_before = sandbox.balance_of(to);
+                    if from != to {
+                        let to_after = to_before
+                            .checked_add(*amount)
+                            .ok_or(AgiRuntimeError::ArithmeticOverflow)?;
+                        *sandbox.balances.entry(*from).or_insert(0) = have - *amount;
+                        *sandbox.balances.entry(*to).or_insert(0) = to_after;
+                    }
                 }
                 IntentLeg::CreateObject {
                     creator,
@@ -843,6 +1123,12 @@ impl AgiRuntime {
                     initial_fields,
                     fund_escrow_vern,
                 } => {
+                    charge_fuel(&mut total_fuel_used, NON_VM_LEG_FUEL)?;
+                    // C-25: Shared objects MUST specify an immutable authorized `program_id` via
+                    // `IntentLeg::CreateProgramBoundObject`!
+                    if matches!(owner, ObjectOwner::Shared) {
+                        return Err(AgiRuntimeError::UnauthorizedOwner);
+                    }
                     let schema = sandbox
                         .schemas
                         .get(schema_id)
@@ -869,6 +1155,58 @@ impl AgiRuntime {
                         AgiObject {
                             object_id: *object_id,
                             schema_id: *schema_id,
+                            authorized_program_id: None,
+                            owner: *owner,
+                            version: 0,
+                            fields: initial_fields.clone(),
+                            escrowed_vern: *fund_escrow_vern,
+                        },
+                    );
+                }
+                IntentLeg::CreateProgramBoundObject {
+                    creator,
+                    object_id,
+                    schema_id,
+                    program_id,
+                    owner,
+                    initial_fields,
+                    fund_escrow_vern,
+                } => {
+                    charge_fuel(&mut total_fuel_used, NON_VM_LEG_FUEL)?;
+                    let schema = sandbox
+                        .schemas
+                        .get(schema_id)
+                        .ok_or(AgiRuntimeError::SchemaNotFound)?;
+                    let bound_prog = sandbox
+                        .programs
+                        .get(program_id)
+                        .ok_or(AgiRuntimeError::ProgramNotFound)?;
+                    if bound_prog.schema_id != *schema_id {
+                        return Err(AgiRuntimeError::SchemaNotFound);
+                    }
+                    if initial_fields.len() != schema.field_names.len() {
+                        return Err(AgiRuntimeError::InvalidFieldValue);
+                    }
+                    if initial_fields.iter().any(|&v| v >= PRIME_P) {
+                        return Err(AgiRuntimeError::InvalidFieldValue);
+                    }
+                    if sandbox.objects.contains_key(object_id) {
+                        return Err(AgiRuntimeError::DuplicateObjectId(*object_id));
+                    }
+                    let have = sandbox.balance_of(creator);
+                    if have < *fund_escrow_vern {
+                        return Err(AgiRuntimeError::InsufficientBalance {
+                            have,
+                            need: *fund_escrow_vern,
+                        });
+                    }
+                    *sandbox.balances.entry(*creator).or_insert(0) -= *fund_escrow_vern;
+                    sandbox.objects.insert(
+                        *object_id,
+                        AgiObject {
+                            object_id: *object_id,
+                            schema_id: *schema_id,
+                            authorized_program_id: Some(*program_id),
                             owner: *owner,
                             version: 0,
                             fields: initial_fields.clone(),
@@ -906,19 +1244,30 @@ impl AgiRuntime {
                             }
                         }
                         ObjectOwner::Immutable => return Err(AgiRuntimeError::UnauthorizedOwner),
-                        ObjectOwner::Shared => {}
+                        ObjectOwner::Shared => {
+                            // C-25: Shared objects ONLY allow invocation by their immutably bound
+                            // `authorized_program_id`!
+                            if obj.authorized_program_id != Some(program.program_id) {
+                                return Err(AgiRuntimeError::UnauthorizedOwner);
+                            }
+                        }
                     }
                     let receipt =
                         Self::execute_express_on_object(&program, obj, inputs, recipients)?;
-                    total_fuel_used = total_fuel_used.saturating_add(receipt.fuel_used);
+                    charge_fuel(&mut total_fuel_used, receipt.fuel_used)?;
                     for (recip, amt) in receipt.transfers {
-                        *sandbox.balances.entry(recip).or_insert(0) += amt;
+                        let cur = sandbox.balance_of(&recip);
+                        let next = cur
+                            .checked_add(amt)
+                            .ok_or(AgiRuntimeError::ArithmeticOverflow)?;
+                        *sandbox.balances.entry(recip).or_insert(0) = next;
                     }
                 }
                 IntentLeg::AssertMinBalance {
                     account,
                     min_balance,
                 } => {
+                    charge_fuel(&mut total_fuel_used, NON_VM_LEG_FUEL)?;
                     let actual = sandbox.balance_of(account);
                     if actual < *min_balance {
                         return Err(AgiRuntimeError::SlippageGuardFailed {
@@ -931,8 +1280,10 @@ impl AgiRuntime {
             }
         }
 
-        // Conservation invariant gate before committing sandbox -> self.
-        debug_assert_eq!(sandbox.total_supply_in_runtime(), pre_supply);
+        // H-19: Runtime conservation invariant gate (enforced in BOTH debug and release builds!).
+        if sandbox.total_supply_in_runtime() != pre_supply {
+            return Err(AgiRuntimeError::ConservationViolated);
+        }
         *self = sandbox;
 
         Ok(BundleCommitReceipt {
@@ -1166,7 +1517,7 @@ mod tests {
             ],
         )
         .unwrap();
-        assert_eq!(prog.spdz_triples_required(), 3);
+        assert_eq!(prog.spdz_triples_required(), 5);
 
         let secret_fields = vec![engine.deal_secret(7).unwrap(), engine.deal_secret(0).unwrap()];
         let secret_inputs = vec![
@@ -1181,7 +1532,7 @@ mod tests {
             &prog,
             &secret_fields,
             &secret_inputs,
-            make_triples(&engine, 3, &commit),
+            make_triples(&engine, 5, &commit),
             &commit,
         )
         .unwrap();
@@ -1189,6 +1540,26 @@ mod tests {
             .open_and_mac_check(8500, &receipt.output_reg0, &commit)
             .unwrap();
         assert_eq!(opened_out, 184);
+
+        // C-26 regression: Non-boolean `cond = 2` (attempting affine extrapolation forgery) MUST
+        // abort with AssertionFailed inside `AgiOp::Select`!
+        let non_bool_inputs = vec![
+            engine.deal_secret(12).unwrap(),
+            engine.deal_secret(2).unwrap(),   // NON-BOOLEAN cond = 2!
+            engine.deal_secret(284).unwrap(), // 84 + 2*(184-84) = 284 if unchecked!
+        ];
+        let bool_err = AgiRuntime::execute_confidential_spdz(
+            8550,
+            &engine,
+            &prog,
+            &secret_fields,
+            &non_bool_inputs,
+            make_triples(&engine, 5, &commit),
+            &commit,
+        )
+        .err()
+        .expect("non-boolean Select cond MUST abort");
+        assert!(matches!(bool_err, AgiRuntimeError::AssertionFailed { .. }));
 
         // Wrong expected score -> AssertZero fails cleanly!
         let bad_inputs = vec![
@@ -1202,7 +1573,7 @@ mod tests {
             &prog,
             &secret_fields,
             &bad_inputs,
-            make_triples(&engine, 3, &commit),
+            make_triples(&engine, 5, &commit),
             &commit,
         )
         .err()
@@ -1219,7 +1590,7 @@ mod tests {
             &prog,
             &tampered_fields,
             &secret_inputs,
-            make_triples(&engine, 3, &commit),
+            make_triples(&engine, 5, &commit),
             &commit,
         )
         .err()
@@ -1231,5 +1602,158 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn test_c25_h19_m10_shared_object_acl_atomic_escrow_and_overflow_guards() {
+        let mut rt = AgiRuntime::new();
+        let owner = [0x11u8; 32];
+        let attacker = [0xEEu8; 32];
+        rt.credit_account(owner, 50_000);
+        rt.credit_account(attacker, u64::MAX - 10);
+
+        let schema = AgiSchema::define("SharedPool", vec!["x".into()], false).unwrap();
+        let sid = rt.try_register_schema(schema.clone()).unwrap();
+        // H-19: Duplicate schema registration rejected.
+        assert!(matches!(
+            rt.try_register_schema(schema),
+            Err(AgiRuntimeError::DuplicateSchemaId(_))
+        ));
+
+        let legit_prog = AgiProgram::compile_and_verify(
+            "legit_pool",
+            sid,
+            100,
+            vec![
+                AgiOp::LoadInput { dst: 0, input_idx: 0 },
+                AgiOp::StoreField { field_idx: 0, src: 0 },
+                AgiOp::Halt,
+            ],
+        )
+        .unwrap();
+        let legit_pid = rt.deploy_program(legit_prog.clone()).unwrap();
+        // H-19: Duplicate program deployment rejected.
+        assert!(matches!(
+            rt.deploy_program(legit_prog),
+            Err(AgiRuntimeError::DuplicateProgramId(_))
+        ));
+
+        // Attacker deploys a 2-instruction drain program for the SAME schema_id!
+        let evil_prog = AgiProgram::compile_and_verify(
+            "drain_shared",
+            sid,
+            100,
+            vec![
+                AgiOp::LoadConst { dst: 0, val: 25_000 },
+                AgiOp::EmitTransfer { recipient_slot: 0, amount_reg: 0 },
+                AgiOp::Halt,
+            ],
+        )
+        .unwrap();
+        let evil_pid = rt.deploy_program(evil_prog).unwrap();
+
+        // C-25: Creating an unbound Shared object via CreateObject is forbidden!
+        let unbound_shared = AgiIntentBundle {
+            bundle_id: 1,
+            legs: vec![IntentLeg::CreateObject {
+                creator: owner,
+                object_id: 100,
+                schema_id: sid,
+                owner: ObjectOwner::Shared,
+                initial_fields: vec![1],
+                fund_escrow_vern: 25_000,
+            }],
+        };
+        assert_eq!(
+            rt.execute_intent_bundle(&unbound_shared),
+            Err(AgiRuntimeError::UnauthorizedOwner)
+        );
+
+        // Create a program-bound Shared object locked to `legit_pid`.
+        let bound_shared = AgiIntentBundle {
+            bundle_id: 2,
+            legs: vec![IntentLeg::CreateProgramBoundObject {
+                creator: owner,
+                object_id: 100,
+                schema_id: sid,
+                program_id: legit_pid,
+                owner: ObjectOwner::Shared,
+                initial_fields: vec![1],
+                fund_escrow_vern: 25_000,
+            }],
+        };
+        let res = rt.execute_intent_bundle(&bound_shared).unwrap();
+        assert_eq!(res.routing_class, BundleRoutingClass::SharedDag);
+
+        // C-25: Attacker invoking `evil_pid` on shared object 100 MUST fail UnauthorizedOwner!
+        let drain_bundle = AgiIntentBundle {
+            bundle_id: 3,
+            legs: vec![IntentLeg::InvokeProgram {
+                caller: attacker,
+                program_id: evil_pid,
+                object_id: 100,
+                expected_version: 0,
+                inputs: vec![],
+                recipients: vec![attacker],
+            }],
+        };
+        assert_eq!(
+            rt.execute_intent_bundle(&drain_bundle),
+            Err(AgiRuntimeError::UnauthorizedOwner)
+        );
+        assert_eq!(rt.object(100).unwrap().escrowed_vern, 25_000);
+
+        // H-19: `execute_express_on_object` stages escrow & fields so an abort NEVER burns escrow!
+        let abort_after_emit = AgiProgram::compile_and_verify(
+            "emit_then_fail",
+            sid,
+            100,
+            vec![
+                AgiOp::LoadConst { dst: 0, val: 5_000 },
+                AgiOp::EmitTransfer { recipient_slot: 0, amount_reg: 0 },
+                AgiOp::AssertZero { reg: 0 }, // fails!
+                AgiOp::Halt,
+            ],
+        )
+        .unwrap();
+        let mut obj_direct = AgiObject {
+            object_id: 200,
+            schema_id: sid,
+            authorized_program_id: None,
+            owner: ObjectOwner::Address(owner),
+            version: 0,
+            fields: vec![42],
+            escrowed_vern: 10_000,
+        };
+        assert!(matches!(
+            AgiRuntime::execute_express_on_object(&abort_after_emit, &mut obj_direct, &[], &[owner]),
+            Err(AgiRuntimeError::AssertionFailed { .. })
+        ));
+        assert_eq!(obj_direct.escrowed_vern, 10_000);
+        assert_eq!(obj_direct.version, 0);
+
+        // H-19: Transfer overflowing recipient's u64 balance MUST fail ArithmeticOverflow!
+        let overflow_bundle = AgiIntentBundle {
+            bundle_id: 4,
+            legs: vec![IntentLeg::Transfer {
+                from: owner,
+                to: attacker,
+                amount: 100,
+            }],
+        };
+        assert_eq!(
+            rt.execute_intent_bundle(&overflow_bundle),
+            Err(AgiRuntimeError::ArithmeticOverflow)
+        );
+
+        // M-10: Multi-owner transfer bundle routes to SharedDag!
+        let multi_owner = AgiIntentBundle {
+            bundle_id: 5,
+            legs: vec![
+                IntentLeg::Transfer { from: owner, to: [0x22; 32], amount: 1 },
+                IntentLeg::Transfer { from: attacker, to: [0x22; 32], amount: 1 },
+            ],
+        };
+        assert_eq!(rt.classify_bundle_routing(&multi_owner), BundleRoutingClass::SharedDag);
     }
 }

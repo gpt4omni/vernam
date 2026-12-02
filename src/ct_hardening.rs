@@ -10,7 +10,7 @@ use std::fmt;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{Ordering, compiler_fence};
 
-use crate::field::{PRIME_P, sub_mod};
+use crate::field::{PRIME_P, reduce, sub_mod};
 
 // ============================================================================
 // Branchless Constant-Time Selection, Comparison & Field Helpers
@@ -18,80 +18,87 @@ use crate::field::{PRIME_P, sub_mod};
 
 /// Convert a `bool` into a full-width `u64` mask (`0xFFFF..FFFF` if `true`, `0` if `false`)
 /// without data-dependent control flow.
-#[inline(always)]
-pub const fn ct_mask_u64(cond: bool) -> u64 {
-    0u64.wrapping_sub(cond as u64)
+#[inline(never)]
+pub fn ct_mask_u64(cond: bool) -> u64 {
+    let c = core::hint::black_box(cond as u64);
+    core::hint::black_box(0u64.wrapping_sub(c))
 }
 
 /// Convert a `bool` into a full-width `u128` mask (`0xFFFF..FFFF` if `true`, `0` if `false`)
 /// without data-dependent control flow.
-#[inline(always)]
-pub const fn ct_mask_u128(cond: bool) -> u128 {
-    0u128.wrapping_sub(cond as u128)
+#[inline(never)]
+pub fn ct_mask_u128(cond: bool) -> u128 {
+    let c = core::hint::black_box(cond as u128);
+    core::hint::black_box(0u128.wrapping_sub(c))
 }
 
 /// Branchless non-zero mask: returns `u128::MAX` iff `x != 0`, else `0`.
-#[inline(always)]
-pub const fn ct_nonzero_mask_u128(x: u128) -> u128 {
-    let nz = (x | x.wrapping_neg()) >> 127;
-    0u128.wrapping_sub(nz)
+#[inline(never)]
+pub fn ct_nonzero_mask_u128(x: u128) -> u128 {
+    let xv = core::hint::black_box(x);
+    let nz = (xv | xv.wrapping_neg()) >> 127;
+    core::hint::black_box(0u128.wrapping_sub(nz))
 }
 
 /// Branchless constant-time selection for `u8`: returns `a` if `cond != 0`, else `b`.
-#[inline(always)]
-pub const fn ct_select_u8(cond: u8, a: u8, b: u8) -> u8 {
-    let nz = (cond | cond.wrapping_neg()) >> 7;
-    let mask = 0u8.wrapping_sub(nz);
-    (a & mask) | (b & !mask)
+#[inline(never)]
+pub fn ct_select_u8(cond: u8, a: u8, b: u8) -> u8 {
+    let c = core::hint::black_box(cond);
+    let nz = (c | c.wrapping_neg()) >> 7;
+    let mask = core::hint::black_box(0u8.wrapping_sub(nz));
+    core::hint::black_box((core::hint::black_box(a) & mask) | (core::hint::black_box(b) & !mask))
 }
 
 /// Branchless constant-time selection for `u64`: returns `a` if `cond != 0`, else `b`.
-#[inline(always)]
-pub const fn ct_select_u64(cond: u64, a: u64, b: u64) -> u64 {
-    let nz = (cond | cond.wrapping_neg()) >> 63;
-    let mask = 0u64.wrapping_sub(nz);
-    (a & mask) | (b & !mask)
+#[inline(never)]
+pub fn ct_select_u64(cond: u64, a: u64, b: u64) -> u64 {
+    let c = core::hint::black_box(cond);
+    let nz = (c | c.wrapping_neg()) >> 63;
+    let mask = core::hint::black_box(0u64.wrapping_sub(nz));
+    core::hint::black_box((core::hint::black_box(a) & mask) | (core::hint::black_box(b) & !mask))
 }
 
 /// Branchless constant-time selection for `u128`: returns `a` if `cond != 0`, else `b`.
-#[inline(always)]
-pub const fn ct_select_u128(cond: u128, a: u128, b: u128) -> u128 {
+#[inline(never)]
+pub fn ct_select_u128(cond: u128, a: u128, b: u128) -> u128 {
     let mask = ct_nonzero_mask_u128(cond);
-    (a & mask) | (b & !mask)
+    core::hint::black_box((core::hint::black_box(a) & mask) | (core::hint::black_box(b) & !mask))
 }
 
 /// Branchless unsigned less-than (`a < b`): returns `1` iff `a < b`, else `0`.
-#[inline(always)]
-pub const fn ct_lt_u64(a: u64, b: u64) -> u64 {
-    // Borrow bit of (a - b) using Hacker's Delight unsigned borrow identity:
-    // borrow = ((!a & b) | ((!(a ^ b)) & (a.wrapping_sub(b)))) >> 63
-    let diff = a.wrapping_sub(b);
-    let borrow = ((!a & b) | (!(a ^ b) & diff)) >> 63;
-    borrow
+#[inline(never)]
+pub fn ct_lt_u64(a: u64, b: u64) -> u64 {
+    let av = core::hint::black_box(a);
+    let bv = core::hint::black_box(b);
+    let diff = av.wrapping_sub(bv);
+    let borrow = ((!av & bv) | (!(av ^ bv) & diff)) >> 63;
+    core::hint::black_box(borrow)
 }
 
 /// Branchless unsigned less-than (`a < b`) for `u128`: returns `1` iff `a < b`, else `0`.
-#[inline(always)]
-pub const fn ct_lt_u128(a: u128, b: u128) -> u128 {
-    let diff = a.wrapping_sub(b);
-    let borrow = ((!a & b) | (!(a ^ b) & diff)) >> 127;
-    borrow
+#[inline(never)]
+pub fn ct_lt_u128(a: u128, b: u128) -> u128 {
+    let av = core::hint::black_box(a);
+    let bv = core::hint::black_box(b);
+    let diff = av.wrapping_sub(bv);
+    let borrow = ((!av & bv) | (!(av ^ bv) & diff)) >> 127;
+    core::hint::black_box(borrow)
 }
 
 /// Branchless negation `-x mod (2^127 - 1)` returning a canonical element in `[0, PRIME_P)`.
 ///
 /// Replaces `if x == 0 { 0 } else { PRIME_P - x }` with zero secret-dependent branching.
-#[inline(always)]
-pub const fn ct_neg_mod_p(x: u128) -> u128 {
-    sub_mod(0, x)
+#[inline(never)]
+pub fn ct_neg_mod_p(x: u128) -> u128 {
+    core::hint::black_box(sub_mod(0, core::hint::black_box(x)))
 }
 
-/// Branchless map `0 -> 1`, leaving every non-zero canonical `x` unchanged.
-///
-/// Used in joint coin-flips and Fiat-Shamir challenge derivation (`gamma in F_p^*`).
-#[inline(always)]
-pub const fn ct_nonzero_or_one(x: u128) -> u128 {
-    ct_select_u128(x, x, 1)
+/// Branchless map `0 -> 1`, reducing `x mod PRIME_P` first so `PRIME_P` (which is `0 mod P`)
+/// maps to `1` rather than leaking a non-canonical zero into `F_p^*` (closes M-02).
+#[inline(never)]
+pub fn ct_nonzero_or_one(x: u128) -> u128 {
+    let xr = reduce(core::hint::black_box(x));
+    ct_select_u128(xr, xr, 1)
 }
 
 /// Constant-time equality for `u64` resistant to compiler short-circuiting.
@@ -142,9 +149,12 @@ pub fn ct_cmov_bytes(cond: u8, dst: &mut [u8], src: &[u8]) {
     let mask = 0u8.wrapping_sub(nz);
     let inv_mask = !mask;
     for (d, &s) in dst.iter_mut().zip(src.iter()) {
+        // Re-barrier `mask` and `inv_mask` inside the loop to defeat LLVM LoopUnswitch.
+        let m = core::hint::black_box(mask);
+        let im = core::hint::black_box(inv_mask);
         let dv = core::hint::black_box(*d);
         let sv = core::hint::black_box(s);
-        *d = (sv & mask) | (dv & inv_mask);
+        *d = (sv & m) | (dv & im);
     }
     compiler_fence(Ordering::SeqCst);
 }
@@ -183,10 +193,17 @@ pub fn zeroize_u128_slice(buf: &mut [u128]) {
     compiler_fence(Ordering::SeqCst);
 }
 
-/// Fixed-size stack secret buffer `[u8; N]` that redacts `Debug` and volatile-zeroizes on `Drop`.
-#[derive(Clone, PartialEq, Eq)]
+/// Fixed-size stack secret buffer `[u8; N]` that uses constant-time `PartialEq`, redacts
+/// `Debug`, and volatile-zeroizes on `Drop`.
+#[derive(Clone, Eq)]
 pub struct ZeroizeBuf<const N: usize> {
     inner: [u8; N],
+}
+
+impl<const N: usize> PartialEq for ZeroizeBuf<N> {
+    fn eq(&self, other: &Self) -> bool {
+        ct_eq_bytes(&self.inner, &other.inner)
+    }
 }
 
 impl<const N: usize> ZeroizeBuf<N> {
@@ -239,11 +256,17 @@ impl<const N: usize> Drop for ZeroizeBuf<N> {
     }
 }
 
-/// Heap-allocated byte buffer that redacts `Debug` and volatile-zeroizes on `Drop`
-/// (including early `?` error returns).
-#[derive(Clone, PartialEq, Eq, Default)]
+/// Heap-allocated byte buffer that uses constant-time `PartialEq`, redacts `Debug`,
+/// scrubs freed allocations on growth, and volatile-zeroizes `0..capacity` on `Drop`.
+#[derive(Clone, Eq, Default)]
 pub struct ZeroizeBytes {
     inner: Vec<u8>,
+}
+
+impl PartialEq for ZeroizeBytes {
+    fn eq(&self, other: &Self) -> bool {
+        ct_eq_bytes(&self.inner, &other.inner)
+    }
 }
 
 impl ZeroizeBytes {
@@ -260,6 +283,13 @@ impl ZeroizeBytes {
     }
 
     #[inline]
+    pub fn with_capacity(cap: usize) -> Self {
+        Self {
+            inner: Vec::with_capacity(cap),
+        }
+    }
+
+    #[inline]
     pub fn as_slice(&self) -> &[u8] {
         &self.inner
     }
@@ -268,10 +298,45 @@ impl ZeroizeBytes {
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
         &mut self.inner
     }
+
+    #[inline]
+    pub fn push(&mut self, val: u8) {
+        if self.inner.len() == self.inner.capacity() {
+            let new_cap = self.inner.capacity().saturating_mul(2).max(16);
+            let mut next = Vec::with_capacity(new_cap);
+            next.extend_from_slice(&self.inner);
+            self.wipe_all_capacity();
+            self.inner = next;
+        }
+        self.inner.push(val);
+    }
+
+    #[inline]
+    pub fn extend_from_slice(&mut self, slice: &[u8]) {
+        let needed = self.inner.len().saturating_add(slice.len());
+        if needed > self.inner.capacity() {
+            let new_cap = self.inner.capacity().saturating_mul(2).max(needed);
+            let mut next = Vec::with_capacity(new_cap);
+            next.extend_from_slice(&self.inner);
+            self.wipe_all_capacity();
+            self.inner = next;
+        }
+        self.inner.extend_from_slice(slice);
+    }
+
+    #[inline(never)]
+    fn wipe_all_capacity(&mut self) {
+        zeroize_bytes(&mut self.inner);
+        for slot in self.inner.spare_capacity_mut() {
+            // SAFETY: `slot.as_mut_ptr()` points into valid owned heap capacity of `self.inner`.
+            unsafe { std::ptr::write_volatile(slot.as_mut_ptr(), 0u8) };
+        }
+        compiler_fence(Ordering::SeqCst);
+    }
 }
 
 impl Deref for ZeroizeBytes {
-    type Target = Vec<u8>;
+    type Target = [u8];
 
     #[inline]
     fn deref(&self) -> &Self::Target {
@@ -294,17 +359,33 @@ impl fmt::Debug for ZeroizeBytes {
 
 impl Drop for ZeroizeBytes {
     fn drop(&mut self) {
-        zeroize_bytes(&mut self.inner);
+        self.wipe_all_capacity();
         self.inner.clear();
     }
 }
 
 /// Heap-allocated `Vec<u128>` guard for `F_(2^127 - 1)` shares, MAC accumulators, and USS
-/// polynomial buffers. Redacts `Debug` and volatile-zeroizes all elements on `Drop`
-/// (even on early `Err` / `?` exit paths).
-#[derive(Clone, PartialEq, Eq, Default)]
+/// polynomial buffers. Uses constant-time `PartialEq`, redacts `Debug`, scrubs old buffers
+/// on growth, and volatile-zeroizes `0..capacity` on `Drop`.
+#[derive(Clone, Eq, Default)]
 pub struct ZeroizeU128Vec {
     inner: Vec<u128>,
+}
+
+impl PartialEq for ZeroizeU128Vec {
+    fn eq(&self, other: &Self) -> bool {
+        if self.inner.len() != other.inner.len() {
+            return false;
+        }
+        let mut diff = 0u128;
+        for (&a, &b) in self.inner.iter().zip(other.inner.iter()) {
+            let av = core::hint::black_box(a);
+            let bv = core::hint::black_box(b);
+            diff = core::hint::black_box(diff | (av ^ bv));
+        }
+        compiler_fence(Ordering::SeqCst);
+        core::hint::black_box(diff) == 0
+    }
 }
 
 impl ZeroizeU128Vec {
@@ -337,6 +418,34 @@ impl ZeroizeU128Vec {
         &mut self.inner
     }
 
+    #[inline]
+    pub fn push(&mut self, val: u128) {
+        if self.inner.len() == self.inner.capacity() {
+            let new_cap = self.inner.capacity().saturating_mul(2).max(16);
+            let mut next = Vec::with_capacity(new_cap);
+            next.extend_from_slice(&self.inner);
+            self.wipe_all_capacity();
+            self.inner = next;
+        }
+        self.inner.push(val);
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.wipe_all_capacity();
+        self.inner.clear();
+    }
+
+    #[inline(never)]
+    fn wipe_all_capacity(&mut self) {
+        zeroize_u128_slice(&mut self.inner);
+        for slot in self.inner.spare_capacity_mut() {
+            // SAFETY: `slot.as_mut_ptr()` points into valid owned heap capacity of `self.inner`.
+            unsafe { std::ptr::write_volatile(slot.as_mut_ptr(), 0u128) };
+        }
+        compiler_fence(Ordering::SeqCst);
+    }
+
     /// Consume the guard and return the inner `Vec<u128>` when ownership transfers to another
     /// `Drop`-zeroizing owner (e.g., `UssSigningSlot`).
     #[inline]
@@ -346,7 +455,7 @@ impl ZeroizeU128Vec {
 }
 
 impl Deref for ZeroizeU128Vec {
-    type Target = Vec<u128>;
+    type Target = [u128];
 
     #[inline]
     fn deref(&self) -> &Self::Target {
@@ -369,14 +478,14 @@ impl fmt::Debug for ZeroizeU128Vec {
 
 impl Drop for ZeroizeU128Vec {
     fn drop(&mut self) {
-        zeroize_u128_slice(&mut self.inner);
+        self.wipe_all_capacity();
         self.inner.clear();
     }
 }
 
 /// Helper verifying that `x < PRIME_P` without branching on `x` (returns `1` if canonical).
-#[inline(always)]
-pub const fn ct_is_canonical_field(x: u128) -> u128 {
+#[inline(never)]
+pub fn ct_is_canonical_field(x: u128) -> u128 {
     ct_lt_u128(x, PRIME_P)
 }
 
@@ -435,6 +544,9 @@ mod tests {
         assert_eq!(ct_nonzero_or_one(1), 1);
         assert_eq!(ct_nonzero_or_one(42), 42);
         assert_eq!(ct_nonzero_or_one(PRIME_P - 1), PRIME_P - 1);
+        // M-02 regression: PRIME_P == 0 (mod P) must map to 1, never PRIME_P!
+        assert_eq!(ct_nonzero_or_one(PRIME_P), 1);
+        assert_eq!(ct_nonzero_or_one(PRIME_P + 5), 5);
     }
 
     #[test]

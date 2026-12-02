@@ -116,6 +116,11 @@ pub enum OtsError {
     },
     /// Pure-IT `AuthTier::ItUss` verification requires the verifier's [`UssVerifierKeyStore`].
     VerifierShareRequired,
+    /// Account policy or enrolled USS store rejected an `AuthTier` downgrade attempt (C-17).
+    AuthTierDowngrade {
+        required: AuthTier,
+        provided: AuthTier,
+    },
     /// Underlying Pure-IT USS error.
     Uss(UssError),
     /// Address encoding/decoding error.
@@ -173,6 +178,10 @@ impl fmt::Display for OtsError {
             Self::VerifierShareRequired => write!(
                 f,
                 "Pure-IT ItUss transaction requires verifier's UssVerifierKeyStore for verification"
+            ),
+            Self::AuthTierDowngrade { required, provided } => write!(
+                f,
+                "AuthTier downgrade rejected: account requires {required:?}, transaction provided {provided:?}"
             ),
             Self::Uss(e) => write!(f, "USS error: {e}"),
             Self::Address(e) => write!(f, "address error: {e}"),
@@ -491,8 +500,14 @@ pub struct OtsPublicKey {
 
 impl OtsPublicKey {
     /// Total one-time signatures supported by this Merkle tree (`2^tree_height`).
+    ///
+    /// Returns `0` if `tree_height` is outside `[MIN_TREE_HEIGHT, MAX_TREE_HEIGHT]` to prevent
+    /// shift overflow on untrusted public struct fields (L-04).
     #[inline]
     pub const fn max_signatures(&self) -> u32 {
+        if self.tree_height < MIN_TREE_HEIGHT || self.tree_height > MAX_TREE_HEIGHT {
+            return 0;
+        }
         1u32 << self.tree_height
     }
 
@@ -843,6 +858,26 @@ impl OtsMerkleTree {
         if !ct_eq_32(&levels[pubkey.tree_height as usize][0], &pubkey.root) {
             return Err(OtsError::CorruptKeystore("cached Merkle root mismatch".into()));
         }
+        // Authenticate every internal Merkle parent node against its children (L-04) so tampered
+        // cache nodes can never produce corrupt auth paths while passing a root-only check.
+        for level in 0..(pubkey.tree_height as usize) {
+            let parents = &levels[level + 1];
+            let children = &levels[level];
+            for (parent_idx, parent_node) in parents.iter().enumerate() {
+                let expected = merkle_parent_hash(
+                    &pubkey.pub_seed,
+                    level as u32,
+                    parent_idx as u32,
+                    &children[parent_idx * 2],
+                    &children[parent_idx * 2 + 1],
+                );
+                if !ct_eq_32(&expected, parent_node) {
+                    return Err(OtsError::CorruptKeystore(format!(
+                        "cached Merkle internal node mismatch at level {level} idx {parent_idx}"
+                    )));
+                }
+            }
+        }
         Ok(Self { pubkey, levels })
     }
 }
@@ -950,6 +985,7 @@ pub fn verify_ots_signature(
 ) -> Result<(), OtsError> {
     if sig.version != OTS_FORMAT_VERSION
         || pubkey.version != OTS_FORMAT_VERSION
+        || !(MIN_TREE_HEIGHT..=MAX_TREE_HEIGHT).contains(&pubkey.tree_height)
         || sig.tree_height != pubkey.tree_height
         || sig.auth_path.len() != pubkey.tree_height as usize
     {
@@ -1166,14 +1202,41 @@ impl UnsignedTx {
         })
     }
 
-    /// Pack `(canonical_signing_bytes || slot_id_be)` = `146` bytes strictly injectively into
-    /// [`UssMessageLimbs`] (`10` canonical `F_(2^127 - 1)` elements, ZERO hashing — `P = NP`-proof!).
-    pub fn to_uss_limbs(&self, slot_id: u64) -> UssMessageLimbs {
-        let mut raw = [0u8; UNSIGNED_TX_SIGNING_BYTES + 8];
+    /// Canonical signing bytes bound to a specific [`AuthTier`] (closes C-17 AuthTier stripping).
+    ///
+    /// - `AuthTier::OtsHash` uses the canonical 138-byte encoding.
+    /// - `AuthTier::HybridDual` prepends `b"VRNM_HYBRID_DUAL_V1"` so an attacker or relay can
+    ///   NEVER strip `uss_sig` from an in-flight `HybridDual` tx and replay the OTS signature
+    ///   as a standalone `OtsHash` transaction!
+    pub fn canonical_signing_bytes_for_tier(&self, tier: AuthTier) -> Vec<u8> {
+        let base = self.canonical_signing_bytes();
+        match tier {
+            AuthTier::HybridDual => {
+                let mut out = Vec::with_capacity(19 + UNSIGNED_TX_SIGNING_BYTES);
+                out.extend_from_slice(b"VRNM_HYBRID_DUAL_V1");
+                out.extend_from_slice(&base);
+                out
+            }
+            AuthTier::OtsHash | AuthTier::ItUss => base.to_vec(),
+        }
+    }
+
+    /// Pack `(canonical_signing_bytes || slot_id_be || auth_tier)` = `147` bytes strictly
+    /// injectively into [`UssMessageLimbs`] (`10` canonical `F_(2^127 - 1)` elements, ZERO
+    /// hashing, `P = NP`-proof!) binding `tier` so `HybridDual` cannot be downgraded to `ItUss`.
+    pub fn to_uss_limbs_for_tier(&self, slot_id: u64, tier: AuthTier) -> UssMessageLimbs {
+        let mut raw = [0u8; UNSIGNED_TX_SIGNING_BYTES + 9];
         raw[..UNSIGNED_TX_SIGNING_BYTES].copy_from_slice(&self.canonical_signing_bytes());
-        raw[UNSIGNED_TX_SIGNING_BYTES..].copy_from_slice(&slot_id.to_be_bytes());
+        raw[UNSIGNED_TX_SIGNING_BYTES..UNSIGNED_TX_SIGNING_BYTES + 8]
+            .copy_from_slice(&slot_id.to_be_bytes());
+        raw[UNSIGNED_TX_SIGNING_BYTES + 8] = tier.to_u8();
         UssMessageLimbs::pack_bytes_injective(&raw)
-            .expect("146 bytes strictly <= USS_MAX_INJECTIVE_BYTES (148)")
+            .expect("147 bytes strictly <= USS_MAX_INJECTIVE_BYTES (148)")
+    }
+
+    /// Pack `(canonical_signing_bytes || slot_id_be || AuthTier::ItUss)` into [`UssMessageLimbs`].
+    pub fn to_uss_limbs(&self, slot_id: u64) -> UssMessageLimbs {
+        self.to_uss_limbs_for_tier(slot_id, AuthTier::ItUss)
     }
 
     /// Deterministic 32-byte transaction identifier (`SHA3_256(b"VRNM_TX_V1" || signing_bytes)`).
@@ -1346,21 +1409,21 @@ impl SignedTx {
         self.check_envelope_bounds(expected_chain_id, current_height)?;
         match &self.auth {
             TxAuthProof::ItUss { .. } => Err(OtsError::VerifierShareRequired),
-            TxAuthProof::OtsHash { sender_pubkey, sig }
-            | TxAuthProof::HybridDual {
+            TxAuthProof::OtsHash { sender_pubkey, sig } => {
+                self.verify_ots_part(sender_pubkey, sig, AuthTier::OtsHash)
+            }
+            TxAuthProof::HybridDual {
                 sender_pubkey,
                 ots_sig: sig,
                 ..
-            } => self.verify_ots_part(sender_pubkey, sig),
+            } => self.verify_ots_part(sender_pubkey, sig, AuthTier::HybridDual),
         }
     }
 
     /// Full multi-tier verification enforcing:
-    /// - `chain_id` and `expiry_height` bounds,
-    /// - `OtsHash` public-key commitment + WOTS+ Merkle signature + on-chain `SpentLeafRegistry` burn
-    ///   (for `OtsHash` and `HybridDual`),
-    /// - Pure-IT `ItUss` polynomial verification + `UssVerifierKeyStore` burn (for `ItUss` and,
-    ///   when `uss_store` is supplied, `HybridDual`).
+    /// - `chain_id`, `expiry_height`, and anti-downgrade `AuthTier` policy (C-17),
+    /// - `OtsHash` public-key commitment + tier-bound WOTS+ Merkle signature + `SpentLeafRegistry` burn,
+    /// - Pure-IT `ItUss` tier-bound polynomial verification + `UssVerifierKeyStore` burn.
     pub fn verify_full(
         &self,
         expected_chain_id: u64,
@@ -1368,16 +1431,65 @@ impl SignedTx {
         uss_store: Option<&mut UssVerifierKeyStore>,
         leaf_registry: Option<&mut SpentLeafRegistry>,
     ) -> Result<(), OtsError> {
+        self.verify_full_with_policy(
+            expected_chain_id,
+            current_height,
+            None,
+            uss_store,
+            leaf_registry,
+        )
+    }
+
+    /// Full multi-tier verification with an explicit on-chain `required_tier` policy (C-17).
+    pub fn verify_full_with_policy(
+        &self,
+        expected_chain_id: u64,
+        current_height: u64,
+        required_tier: Option<AuthTier>,
+        uss_store: Option<&mut UssVerifierKeyStore>,
+        leaf_registry: Option<&mut SpentLeafRegistry>,
+    ) -> Result<(), OtsError> {
         self.check_envelope_bounds(expected_chain_id, current_height)?;
+
+        // Enforce explicit account-level required AuthTier policy (forbid downgrade on HybridDual).
+        if let Some(req) = required_tier
+            && self.auth.tier() != req
+        {
+            return Err(OtsError::AuthTierDowngrade {
+                required: req,
+                provided: self.auth.tier(),
+            });
+        }
+        // Also enforce any required tier recorded in the on-chain SpentLeafRegistry.
+        if let Some(ref reg) = leaf_registry
+            && let Some(req) = reg.required_auth_tier(&self.tx.sender)
+            && self.auth.tier() != req
+        {
+            return Err(OtsError::AuthTierDowngrade {
+                required: req,
+                provided: self.auth.tier(),
+            });
+        }
+
         match &self.auth {
             TxAuthProof::ItUss { sig } => {
                 let store = uss_store.ok_or(OtsError::VerifierShareRequired)?;
-                let limbs = self.tx.to_uss_limbs(sig.slot_id);
+                let limbs = self.tx.to_uss_limbs_for_tier(sig.slot_id, AuthTier::ItUss);
                 store.verify_and_burn(*self.tx.sender.as_bytes(), &limbs, sig)?;
                 Ok(())
             }
             TxAuthProof::OtsHash { sender_pubkey, sig } => {
-                self.verify_ots_part(sender_pubkey, sig)?;
+                // C-17: If this validator's USS store has enrolled USS shares for this account,
+                // forbid silently downgrading to OtsHash-only (which would bypass Pure-IT USS).
+                if let Some(ref store) = uss_store
+                    && store.has_enrolled_account(*self.tx.sender.as_bytes())
+                {
+                    return Err(OtsError::AuthTierDowngrade {
+                        required: AuthTier::HybridDual,
+                        provided: AuthTier::OtsHash,
+                    });
+                }
+                self.verify_ots_part(sender_pubkey, sig, AuthTier::OtsHash)?;
                 if let Some(reg) = leaf_registry {
                     reg.mark_spent(self.tx.sender, sig.leaf_index, self.tx.tx_hash())?;
                 }
@@ -1388,16 +1500,25 @@ impl SignedTx {
                 sender_pubkey,
                 ots_sig,
             } => {
-                // Step 1: Verify Minicrypt OTS signature & address binding first (no mutation yet).
-                self.verify_ots_part(sender_pubkey, ots_sig)?;
+                // Step 1: Verify Minicrypt OTS signature & address binding bound to HybridDual tier.
+                self.verify_ots_part(sender_pubkey, ots_sig, AuthTier::HybridDual)?;
                 // Step 2: Check leaf not already spent before mutating USS store.
                 if let Some(ref reg) = leaf_registry {
                     reg.check_unspent(self.tx.sender, ots_sig.leaf_index, self.tx.tx_hash())?;
                 }
-                // Step 3: Verify & burn Pure-IT USS share if this verifier holds one.
-                if let Some(store) = uss_store {
-                    let limbs = self.tx.to_uss_limbs(uss_sig.slot_id);
-                    store.verify_and_burn(*self.tx.sender.as_bytes(), &limbs, uss_sig)?;
+                // Step 3: Verify & burn Pure-IT USS share bound to HybridDual tier.
+                // If `required_tier == Some(AuthTier::HybridDual)`, a missing USS store fails closed.
+                match uss_store {
+                    Some(store) => {
+                        let limbs = self
+                            .tx
+                            .to_uss_limbs_for_tier(uss_sig.slot_id, AuthTier::HybridDual);
+                        store.verify_and_burn(*self.tx.sender.as_bytes(), &limbs, uss_sig)?;
+                    }
+                    None if required_tier == Some(AuthTier::HybridDual) => {
+                        return Err(OtsError::VerifierShareRequired);
+                    }
+                    None => {}
                 }
                 // Step 4: Mark OTS leaf permanently spent.
                 if let Some(reg) = leaf_registry {
@@ -1432,11 +1553,12 @@ impl SignedTx {
         &self,
         sender_pubkey: &OtsPublicKey,
         sig: &OtsSignature,
+        tier: AuthTier,
     ) -> Result<(), OtsError> {
         if !ct_eq_32(sender_pubkey.address().as_bytes(), self.tx.sender.as_bytes()) {
             return Err(OtsError::AddressMismatch);
         }
-        let msg = self.tx.canonical_signing_bytes();
+        let msg = self.tx.canonical_signing_bytes_for_tier(tier);
         verify_ots_signature(sender_pubkey, self.tx.domain, self.tx.chain_id, &msg, sig)
     }
 
@@ -1563,9 +1685,20 @@ impl SpentLeafBitmap {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SpentLeafRegistry {
     accounts: BTreeMap<VernamAddress, SpentLeafBitmap>,
+    /// Optional per-account minimum required [`AuthTier`] policy (prevents `HybridDual` downgrade).
+    required_tiers: BTreeMap<VernamAddress, AuthTier>,
 }
 
 impl SpentLeafRegistry {
+    /// Pin a mandatory [`AuthTier`] policy for `sender` (forbids downgrading `HybridDual` -> `OtsHash`).
+    pub fn set_required_auth_tier(&mut self, sender: VernamAddress, tier: AuthTier) {
+        self.required_tiers.insert(sender, tier);
+    }
+
+    /// Query the pinned [`AuthTier`] policy for `sender`, if any.
+    pub fn required_auth_tier(&self, sender: &VernamAddress) -> Option<AuthTier> {
+        self.required_tiers.get(sender).copied()
+    }
     /// Returns `true` if `(sender, leaf_index)` has already been permanently spent on-chain.
     pub fn is_spent(&self, sender: &VernamAddress, leaf_index: u32) -> bool {
         self.accounts
@@ -1704,7 +1837,10 @@ impl SpentLeafRegistry {
         if cursor != bytes.len() {
             return Err(OtsError::InvalidEncoding("trailing bytes in SpentLeafRegistry".into()));
         }
-        Ok(Self { accounts })
+        Ok(Self {
+            accounts,
+            required_tiers: BTreeMap::new(),
+        })
     }
 }
 
@@ -2036,10 +2172,16 @@ mod tests {
         let tx = UnsignedTx::shielded(Network::Mainnet, sender, [0xCEu8; 32], 250_000, 1, 0);
         assert_eq!(tx.amount, 0, "shielded envelope never leaks plaintext amount");
 
-        let uss_limbs = tx.to_uss_limbs(0);
+        let uss_limbs = tx.to_uss_limbs_for_tier(0, AuthTier::HybridDual);
         let uss_sig = uss_slot.sign_and_consume(&uss_limbs);
         let ots_sig = tree
-            .sign_leaf_raw(&seed, 0, tx.domain, tx.chain_id, &tx.canonical_signing_bytes())
+            .sign_leaf_raw(
+                &seed,
+                0,
+                tx.domain,
+                tx.chain_id,
+                &tx.canonical_signing_bytes_for_tier(AuthTier::HybridDual),
+            )
             .unwrap();
 
         let hybrid = SignedTx {
@@ -2052,6 +2194,41 @@ mod tests {
         };
         assert_eq!(hybrid.auth_tier(), AuthTier::HybridDual);
 
+        // C-17 regression: stripping `uss_sig` to downgrade HybridDual -> OtsHash MUST fail!
+        let stripped_ots = SignedTx {
+            tx: tx.clone(),
+            auth: TxAuthProof::OtsHash {
+                sender_pubkey: pk,
+                sig: ots_sig.clone(),
+            },
+        };
+        assert!(stripped_ots.verify_public(Network::Mainnet.chain_id(), 10).is_err());
+
+        // C-17 regression: stripping `ots_sig` to downgrade HybridDual -> ItUss MUST fail!
+        let stripped_uss = SignedTx {
+            tx: tx.clone(),
+            auth: TxAuthProof::ItUss { sig: uss_sig.clone() },
+        };
+        let mut verifier_check = MultiTierAuthVerifier::with_uss_store(honest_store);
+        assert!(verifier_check
+            .verify_signed_tx(&stripped_uss, Network::Mainnet.chain_id(), 10)
+            .is_err());
+        // Also submitting a fresh OtsHash-signed tx for an account with enrolled USS shares MUST fail!
+        let fresh_ots_sig = tree
+            .sign_leaf_raw(&seed, 2, tx.domain, tx.chain_id, &tx.canonical_signing_bytes())
+            .unwrap();
+        let downgrade_ots = SignedTx {
+            tx: tx.clone(),
+            auth: TxAuthProof::OtsHash {
+                sender_pubkey: pk,
+                sig: fresh_ots_sig,
+            },
+        };
+        assert!(matches!(
+            verifier_check.verify_signed_tx(&downgrade_ots, Network::Mainnet.chain_id(), 10),
+            Err(OtsError::AuthTierDowngrade { .. })
+        ));
+
         // Roundtrip binary serialization.
         let decoded = SignedTx::from_bytes(&hybrid.to_bytes()).expect("decode hybrid");
         assert_eq!(decoded, hybrid);
@@ -2061,7 +2238,7 @@ mod tests {
         if let TxAuthProof::HybridDual { ref mut uss_sig, .. } = bad_uss.auth {
             uss_sig.coeffs[0] ^= 1;
         }
-        let mut verifier = MultiTierAuthVerifier::with_uss_store(honest_store);
+        let mut verifier = verifier_check;
         assert!(matches!(
             verifier.verify_signed_tx(&bad_uss, Network::Mainnet.chain_id(), 10),
             Err(OtsError::Uss(UssError::VerificationFailed))
@@ -2135,11 +2312,29 @@ mod tests {
             tx: rot_tx,
             auth: TxAuthProof::OtsHash {
                 sender_pubkey: old_tree.public_key(),
-                sig: rot_sig,
+                sig: rot_sig.clone(),
             },
         };
         signed_rot
             .verify_public(Network::Mainnet.chain_id(), 100)
             .expect("key rotation cert verified");
+
+        // L-04 regression: tampered internal Merkle cache node must fail `from_cache_bytes`.
+        let mut bad_cache = old_tree.to_cache_bytes();
+        // Flip 1 byte in a leaf-level cached node (offset OTS_PUBKEY_BYTES + 1).
+        bad_cache[OTS_PUBKEY_BYTES + 1] ^= 0x01;
+        assert!(matches!(
+            OtsMerkleTree::from_cache_bytes(&bad_cache),
+            Err(OtsError::CorruptKeystore(_))
+        ));
+
+        // L-04 regression: OtsPublicKey with tree_height > MAX_TREE_HEIGHT must not panic on shift!
+        let mut bogus_pk = old_tree.public_key();
+        bogus_pk.tree_height = 64;
+        assert_eq!(bogus_pk.max_signatures(), 0);
+        assert!(matches!(
+            verify_ots_signature(&bogus_pk, TxDomain::Express, 1, b"x", &rot_sig),
+            Err(OtsError::InvalidSignature)
+        ));
     }
 }

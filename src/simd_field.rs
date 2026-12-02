@@ -41,10 +41,12 @@ pub const MASK_52: u64 = (1u64 << 52) - 1;
 /// 23-bit top-limb mask (`2^23 - 1`).
 pub const MASK_23: u64 = (1u64 << 23) - 1;
 
-/// 120-bit byte-chunk mask for Carter-Wegman MACs.
+/// 120-bit byte-chunk mask for Carter-Wegman MACs (AVX-512IFMA path).
+#[cfg(target_arch = "x86_64")]
 const MASK_120: u128 = (1u128 << 120) - 1;
 
-/// Injective `0x01` sentinel at bit 120 for full 15-byte CW chunks.
+/// Injective `0x01` sentinel at bit 120 for full 15-byte CW chunks (AVX-512IFMA path).
+#[cfg(target_arch = "x86_64")]
 const SENTINEL_120: u128 = 1u128 << 120;
 
 /// Returns the active runtime-dispatched field SIMD backend (`"avx512ifma"` or `"scalar"`).
@@ -78,12 +80,13 @@ pub fn has_avx512ifma() -> bool {
 /// Eight `F_(2^127 - 1)` elements stored in cache-line-aligned SoA `(52, 52, 23)` radix.
 ///
 /// Memory footprint: 192 bytes (3 contiguous 64-byte cache lines).
+/// Limbs are `pub(crate)` so external callers cannot construct non-canonical limbs (L-01).
 #[repr(C, align(64))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Field8x {
-    pub l0: [u64; 8],
-    pub l1: [u64; 8],
-    pub l2: [u64; 8],
+    pub(crate) l0: [u64; 8],
+    pub(crate) l1: [u64; 8],
+    pub(crate) l2: [u64; 8],
 }
 
 impl Field8x {
@@ -147,13 +150,30 @@ impl Field8x {
         let mut out = [0u128; 8];
         let mut i = 0;
         while i < 8 {
-            let v = (self.l0[i] as u128)
-                | ((self.l1[i] as u128) << 52)
-                | ((self.l2[i] as u128) << 104);
+            let v = ((self.l0[i] & MASK_52) as u128)
+                | (((self.l1[i] & MASK_52) as u128) << 52)
+                | (((self.l2[i] & MASK_23) as u128) << 104);
             out[i] = reduce(v);
             i += 1;
         }
         out
+    }
+
+    /// Returns `true` iff every limb across all 8 lanes satisfies `(l0 < 2^52, l1 < 2^52, l2 < 2^23)`
+    /// and no lane encodes the non-canonical `PRIME_P = (MASK_52, MASK_52, MASK_23)`.
+    #[inline]
+    pub const fn is_canonical_limbs(&self) -> bool {
+        let mut i = 0;
+        while i < 8 {
+            if self.l0[i] > MASK_52 || self.l1[i] > MASK_52 || self.l2[i] > MASK_23 {
+                return false;
+            }
+            if self.l0[i] == MASK_52 && self.l1[i] == MASK_52 && self.l2[i] == MASK_23 {
+                return false;
+            }
+            i += 1;
+        }
+        true
     }
 
     /// Volatile wipe of all 24 secret limb words with a trailing `SeqCst` compiler fence.
@@ -452,11 +472,13 @@ pub(crate) unsafe fn sub_mod_zmm(
 #[target_feature(enable = "avx512f", enable = "avx512ifma")]
 #[inline]
 unsafe fn load_field8x(f: &Field8x) -> (__m512i, __m512i, __m512i) {
+    let m52 = _mm512_set1_epi64(MASK_52 as i64);
+    let m23 = _mm512_set1_epi64(MASK_23 as i64);
     unsafe {
         (
-            _mm512_loadu_si512(f.l0.as_ptr().cast()),
-            _mm512_loadu_si512(f.l1.as_ptr().cast()),
-            _mm512_loadu_si512(f.l2.as_ptr().cast()),
+            _mm512_and_si512(_mm512_loadu_si512(f.l0.as_ptr().cast()), m52),
+            _mm512_and_si512(_mm512_loadu_si512(f.l1.as_ptr().cast()), m52),
+            _mm512_and_si512(_mm512_loadu_si512(f.l2.as_ptr().cast()), m23),
         )
     }
 }
@@ -472,23 +494,6 @@ unsafe fn store_field8x(r0: __m512i, r1: __m512i, r2: __m512i) -> Field8x {
         _mm512_storeu_si512(out.l2.as_mut_ptr().cast(), r2);
     }
     out
-}
-
-/// Pack 8 contiguous `(lo64, hi64)` pairs (`tags_lo`, `tags_hi` or `u128` split) into `(52, 52, 23)` ZMMs.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f", enable = "avx512ifma")]
-#[inline]
-#[allow(dead_code)]
-pub(crate) unsafe fn pack_lo_hi_to_zmm(lo: __m512i, hi: __m512i) -> (__m512i, __m512i, __m512i) {
-    let m52 = _mm512_set1_epi64(MASK_52 as i64);
-    let m23 = _mm512_set1_epi64(MASK_23 as i64);
-    let l0 = _mm512_and_si512(lo, m52);
-    let l1 = _mm512_and_si512(
-        _mm512_or_si512(_mm512_srli_epi64(lo, 52), _mm512_slli_epi64(hi, 12)),
-        m52,
-    );
-    let l2 = _mm512_and_si512(_mm512_srli_epi64(hi, 40), m23);
-    (l0, l1, l2)
 }
 
 /// Branchless check whether all 8 lanes match `(e0, e1, e2) == (t0, t1, t2)`.
@@ -708,6 +713,8 @@ pub fn horner_stride8_batch_f127(limbs: &[u128], r_pows_8: &[u128; 8], r8: u128)
             return unsafe { horner_stride8_batch_f127_avx512(limbs, r_pows_8, r8) };
         }
     }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = r8;
     horner_stride8_batch_f127_scalar(limbs, r_pows_8[6])
 }
 
@@ -774,12 +781,35 @@ fn horner_stride8_batch_f127_scalar(limbs: &[u128], r: u128) -> u128 {
 
 /// Runtime-dispatched AVX-512IFMA 8-way Carter-Wegman byte MAC over `F_(2^127 - 1)`.
 ///
-/// Produces output **bit-for-bit identical** to `crate::otp::carter_wegman_mac` and
-/// `crate::turbo_crypto::CwFastKey::mac_bytes` (15-byte injective chunks with `0x01` sentinel
-/// at byte 15, final `acc * r + s mod PRIME_P`).
+/// Rejects degenerate `reduce(r) == 0` (H-02). Produces output **bit-for-bit identical** to
+/// `crate::otp::carter_wegman_mac` and `crate::turbo_crypto::CwFastKey::mac_bytes`.
+pub fn cw_mac_bytes_simd_checked(r: u128, s: u128, data: &[u8]) -> Result<[u8; 16], &'static str> {
+    let r = reduce(r);
+    if r == 0 {
+        return Err("degenerate Carter-Wegman key: r == 0 mod PRIME_P");
+    }
+    let s = reduce(s);
+    #[cfg(target_arch = "x86_64")]
+    {
+        if data.len() >= 240 && has_avx512ifma() {
+            // SAFETY: AVX-512F + AVX-512IFMA checked at runtime.
+            return Ok(unsafe { cw_mac_bytes_avx512(r, s, data) });
+        }
+    }
+    Ok(cw_mac_bytes_scalar(r, s, data))
+}
+
+/// Runtime-dispatched AVX-512IFMA 8-way Carter-Wegman byte MAC over `F_(2^127 - 1)`.
+///
+/// For security-critical authentication, prefer [`cw_mac_bytes_simd_checked`], which rejects
+/// degenerate `reduce(r) == 0` (H-02). This unchecked helper preserves exact mathematical parity
+/// with `crate::otp::carter_wegman_mac` across all canonical inputs including edge-case tests.
 pub fn cw_mac_bytes_simd(r: u128, s: u128, data: &[u8]) -> [u8; 16] {
     let r = reduce(r);
     let s = reduce(s);
+    if r == 0 {
+        return cw_mac_bytes_scalar(0, s, data);
+    }
     #[cfg(target_arch = "x86_64")]
     {
         if data.len() >= 240 && has_avx512ifma() {
@@ -794,8 +824,8 @@ pub fn cw_mac_bytes_simd(r: u128, s: u128, data: &[u8]) -> [u8; 16] {
 #[target_feature(enable = "avx512f", enable = "avx512ifma")]
 unsafe fn cw_mac_bytes_avx512(r: u128, s: u128, data: &[u8]) -> [u8; 16] {
     // 8 x 15-byte chunks = 120 bytes per AVX-512IFMA step.
-    let (r_pows, r8) = precompute_r_pows_8(r);
-    let r8_f = Field8x::splat(r8);
+    let (mut r_pows, r8) = precompute_r_pows_8(r);
+    let mut r8_f = Field8x::splat(r8);
     let (y0, y1, y2) = unsafe { load_field8x(&r8_f) };
     let y2_s = _mm512_slli_epi64(y2, 29);
 
@@ -848,6 +878,10 @@ unsafe fn cw_mac_bytes_avx512(r: u128, s: u128, data: &[u8]) -> [u8; 16] {
         acc = mul_mod(acc, r);
     }
 
+    // Scrub secret key powers from stack (M-02).
+    r8_f.zeroize();
+    crate::ct_hardening::zeroize_u128_slice(&mut r_pows);
+
     let rem = &data[safe_full_blocks * 120..];
     for chunk in rem.chunks(15) {
         let mut buf = [0u8; 16];
@@ -896,6 +930,10 @@ pub fn verify_wc_tx_batch_8x(
 
     let r1 = reduce(r1);
     let r2 = reduce(r2);
+    // Reject degenerate zero polynomial keys (H-02).
+    if r1 == 0 || r2 == 0 {
+        return Err(0);
+    }
 
     #[cfg(target_arch = "x86_64")]
     {
@@ -917,8 +955,8 @@ unsafe fn verify_wc_tx_batch_avx512(
     pads_s: &[u128],
     tags: &[u128],
 ) -> Result<(), usize> {
-    let r1_f = Field8x::splat(r1);
-    let r2_f = Field8x::splat(r2);
+    let mut r1_f = Field8x::splat(r1);
+    let mut r2_f = Field8x::splat(r2);
     let (r1_0, r1_1, r1_2) = unsafe { load_field8x(&r1_f) };
     let (r2_0, r2_1, r2_2) = unsafe { load_field8x(&r2_f) };
     let r1_2s = _mm512_slli_epi64(r1_2, 29);
@@ -926,6 +964,7 @@ unsafe fn verify_wc_tx_batch_avx512(
 
     let n = w0.len();
     let mut i = 0usize;
+    let mut res = Ok(());
     while i + 8 <= n {
         let mut a0 = [0u64; 8];
         let mut a1 = [0u64; 8];
@@ -995,12 +1034,23 @@ unsafe fn verify_wc_tx_batch_avx512(
             )
         } | non_canon_mask;
 
+        // Scrub per-batch one-time pad limbs from stack (M-02).
+        crate::ct_hardening::zeroize_u64_slice(&mut s0);
+        crate::ct_hardening::zeroize_u64_slice(&mut s1);
+        crate::ct_hardening::zeroize_u64_slice(&mut s2);
+
         if mismatch != 0 {
-            return Err(i + (mismatch.trailing_zeros() as usize));
+            res = Err(i + (mismatch.trailing_zeros() as usize));
+            break;
         }
         i += 8;
     }
 
+    // Scrub key limbs from stack before returning (M-02).
+    r1_f.zeroize();
+    r2_f.zeroize();
+
+    res?;
     if i < n {
         if let Err(rel) =
             verify_wc_tx_batch_scalar(r1, r2, &w0[i..], &w1[i..], &pads_s[i..], &tags[i..])
@@ -1020,26 +1070,57 @@ fn verify_wc_tx_batch_scalar(
     tags: &[u128],
 ) -> Result<(), usize> {
     for i in 0..w0.len() {
-        if w0[i] >= PRIME_P || w1[i] >= PRIME_P || pads_s[i] >= PRIME_P || tags[i] >= PRIME_P {
+        // Match AVX-512 domain exactly (`w1[i] < 2^104`) to prevent consensus divergence (H-04).
+        if w0[i] >= PRIME_P || w1[i] >= (1u128 << 104) || pads_s[i] >= PRIME_P || tags[i] >= PRIME_P
+        {
             return Err(i);
         }
         let expected = add_mod(add_mod(mul_mod(w0[i], r1), mul_mod(w1[i], r2)), pads_s[i]);
-        if expected != tags[i] {
+        if !crate::ct_hardening::ct_eq_u128(expected, tags[i]) {
             return Err(i);
         }
     }
     Ok(())
 }
 
-/// 8-way AVX-512IFMA Schwartz-Zippel Random Linear Combination (RLC) for SPDZ batch MAC checks:
+/// Checked 8-way AVX-512IFMA Schwartz-Zippel RLC rejecting `gamma == 0 mod P`, length mismatch,
+/// or non-canonical elements `>= PRIME_P` (H-03).
+pub fn mac_rlc_8x_checked(
+    values: &[u128],
+    macs: &[u128],
+    gamma: u128,
+) -> Result<(u128, u128), &'static str> {
+    if values.len() != macs.len() {
+        return Err("mac_rlc_8x: values/macs length mismatch");
+    }
+    let gamma = reduce(gamma);
+    if gamma == 0 {
+        return Err("mac_rlc_8x: degenerate gamma == 0 mod PRIME_P");
+    }
+    for (&v, &m) in values.iter().zip(macs.iter()) {
+        if v >= PRIME_P || m >= PRIME_P {
+            return Err("mac_rlc_8x: non-canonical field element >= PRIME_P");
+        }
+    }
+    if values.is_empty() {
+        return Ok((0, 0));
+    }
+    let (g_pows, g8) = precompute_r_pows_8(gamma);
+    let acc_val = horner_stride8_batch_f127(values, &g_pows, g8);
+    let acc_mac = horner_stride8_batch_f127(macs, &g_pows, g8);
+    Ok((acc_val, acc_mac))
+}
+
+/// 8-way AVX-512IFMA Schwartz-Zippel Random Linear Combination (RLC) for SPDZ batch MAC checks.
 ///
-/// Computes:
-/// - `acc_val = sum_{i=0}^{n-1} values[i] * gamma^(n - 1 - i) mod (2^127 - 1)`
-/// - `acc_mac = sum_{i=0}^{n-1} macs[i]   * gamma^(n - 1 - i) mod (2^127 - 1)`
-///
-/// Bit-for-bit identical to scalar Horner evaluation over `values` and `macs` at `gamma`.
+/// Panics if `reduce(gamma) == 0` to prevent RLC soundness collapse (H-03).
 pub fn mac_rlc_8x(values: &[u128], macs: &[u128], gamma: u128) -> (u128, u128) {
     assert_eq!(values.len(), macs.len());
+    let gamma = reduce(gamma);
+    assert!(
+        gamma != 0,
+        "mac_rlc_8x: degenerate gamma == 0 mod PRIME_P collapses RLC soundness"
+    );
     if values.is_empty() {
         return (0, 0);
     }
@@ -1210,5 +1291,30 @@ mod tests {
             );
             tags[bad] ^= 1;
         }
+
+        // H-04 regression: scalar and AVX-512 paths MUST both reject w1 >= 2^104 identically.
+        let mut w1_oob = w1.clone();
+        w1_oob[130] = 1u128 << 104; // tail lane (hits scalar path even on AVX-512 CPUs)
+        let mut tags_oob = tags.clone();
+        tags_oob[130] = add_mod(add_mod(mul_mod(w0[130], r1), mul_mod(w1_oob[130], r2)), pads[130]);
+        assert_eq!(
+            verify_wc_tx_batch_8x(r1, r2, &w0, &w1_oob, &pads, &tags_oob),
+            Err(130)
+        );
+        assert_eq!(
+            verify_wc_tx_batch_scalar(r1, r2, &w0[..4], &[1u128 << 104, 0, 0, 0], &pads[..4], &tags[..4]),
+            Err(0)
+        );
+
+        // H-02 regression: reject degenerate r1 == 0 or r2 == 0 (or PRIME_P).
+        assert_eq!(verify_wc_tx_batch_8x(0, r2, &w0, &w1, &pads, &tags), Err(0));
+        assert_eq!(verify_wc_tx_batch_8x(r1, PRIME_P, &w0, &w1, &pads, &tags), Err(0));
+        assert!(cw_mac_bytes_simd_checked(0, 1, b"test").is_err());
+        assert!(cw_mac_bytes_simd_checked(PRIME_P, 1, b"test").is_err());
+
+        // H-03 regression: mac_rlc_8x_checked rejects gamma == 0 / PRIME_P and non-canonical inputs.
+        assert!(mac_rlc_8x_checked(&[1, 2], &[3, 4], 0).is_err());
+        assert!(mac_rlc_8x_checked(&[1, 2], &[3, 4], PRIME_P).is_err());
+        assert!(mac_rlc_8x_checked(&[PRIME_P], &[1], 7).is_err());
     }
 }

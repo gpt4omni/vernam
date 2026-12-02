@@ -13,17 +13,23 @@ pub enum CwMacError {
     NonCanonicalKey,
     /// Provided tag decoded to a value `>= PRIME_P`.
     NonCanonicalTag,
+    /// A message domain or field element was outside canonical `[0, PRIME_P)`.
+    NonCanonicalInput,
     /// Constant-time tag verification failed.
     InvalidTag,
 }
 
 /// Evaluate an injective, domain-separated universal polynomial hash over arbitrary bytes.
 ///
-/// Packs `msg` into lossless 15-byte little-endian limbs (`< 2^120 < PRIME_P`) and explicitly
-/// binds both `domain` and `msg.len()` so trailing zero bytes or differing lengths never collide.
+/// Uses a leading monic sentinel `1` before absorbing `domain`, `msg.len()`, and lossless
+/// 15-byte little-endian limbs (`< 2^120 < PRIME_P`) so `domain == 0` can never collapse or
+/// shift degrees into another domain/length.
 pub fn poly_hash_bytes(r: u128, domain: u128, msg: &[u8]) -> u128 {
     let r = reduce(r);
-    let mut acc = reduce(domain);
+    // Monic sentinel `1` prevents `domain == 0` from vanishing and shifting `len` into the
+    // leading term (fixes H-01 probability-1 cross-domain / length-shift collision).
+    let mut acc = 1u128;
+    acc = add_mod(mul_mod(acc, r), reduce(domain));
     acc = add_mod(mul_mod(acc, r), reduce(msg.len() as u128));
 
     let mut offset = 0usize;
@@ -40,10 +46,25 @@ pub fn poly_hash_bytes(r: u128, domain: u128, msg: &[u8]) -> u128 {
     mul_mod(acc, r)
 }
 
+/// Checked variant of [`poly_hash_bytes`] rejecting degenerate `r == 0` and non-canonical inputs.
+pub fn poly_hash_bytes_checked(r: u128, domain: u128, msg: &[u8]) -> Result<u128, CwMacError> {
+    if r == 0 || !is_canonical(r) {
+        return Err(CwMacError::NonCanonicalKey);
+    }
+    if !is_canonical(domain) {
+        return Err(CwMacError::NonCanonicalInput);
+    }
+    Ok(poly_hash_bytes(r, domain, msg))
+}
+
 /// Evaluate a domain-separated universal polynomial hash over a slice of field elements.
+///
+/// Uses a leading monic sentinel `1` before absorbing `domain`, `elems.len()`, and each element
+/// so `domain == 0` can never collide with non-zero domains.
 pub fn poly_hash_elems(r: u128, domain: u128, elems: &[u128]) -> u128 {
     let r = reduce(r);
-    let mut acc = reduce(domain);
+    let mut acc = 1u128;
+    acc = add_mod(mul_mod(acc, r), reduce(domain));
     acc = add_mod(mul_mod(acc, r), reduce(elems.len() as u128));
     let mut i = 0usize;
     while i < elems.len() {
@@ -51,6 +72,24 @@ pub fn poly_hash_elems(r: u128, domain: u128, elems: &[u128]) -> u128 {
         i += 1;
     }
     mul_mod(acc, r)
+}
+
+/// Checked variant of [`poly_hash_elems`] rejecting degenerate `r == 0` and non-canonical inputs.
+pub fn poly_hash_elems_checked(r: u128, domain: u128, elems: &[u128]) -> Result<u128, CwMacError> {
+    if r == 0 || !is_canonical(r) {
+        return Err(CwMacError::NonCanonicalKey);
+    }
+    if !is_canonical(domain) {
+        return Err(CwMacError::NonCanonicalInput);
+    }
+    let mut i = 0usize;
+    while i < elems.len() {
+        if !is_canonical(elems[i]) {
+            return Err(CwMacError::NonCanonicalInput);
+        }
+        i += 1;
+    }
+    Ok(poly_hash_elems(r, domain, elems))
 }
 
 /// Affine move-only one-time Carter-Wegman MAC key `(r, s)` in `F_(2^127 - 1)`.
@@ -85,6 +124,9 @@ impl OneTimeCwKey {
         msg: &[u8],
         tag: &[u8; 16],
     ) -> Result<(), CwMacError> {
+        if !is_canonical(domain) {
+            return Err(CwMacError::NonCanonicalInput);
+        }
         let raw_tag = u128::from_le_bytes(*tag);
         if raw_tag >= PRIME_P {
             return Err(CwMacError::NonCanonicalTag);
@@ -109,6 +151,16 @@ impl OneTimeCwKey {
         elems: &[u128],
         tag: u128,
     ) -> Result<(), CwMacError> {
+        if !is_canonical(domain) {
+            return Err(CwMacError::NonCanonicalInput);
+        }
+        let mut i = 0usize;
+        while i < elems.len() {
+            if !is_canonical(elems[i]) {
+                return Err(CwMacError::NonCanonicalInput);
+            }
+            i += 1;
+        }
         if tag >= PRIME_P {
             return Err(CwMacError::NonCanonicalTag);
         }
@@ -123,8 +175,9 @@ impl OneTimeCwKey {
 
 impl Drop for OneTimeCwKey {
     fn drop(&mut self) {
-        self.r = black_box(0);
-        self.s = black_box(0);
+        self.r = 0;
+        self.s = 0;
+        let _ = black_box(&*self);
         compiler_fence(Ordering::SeqCst);
     }
 }
@@ -178,6 +231,31 @@ mod tests {
         assert!(ke_v.verify_elems(7, &[10, 20, 30], etag).is_ok());
         let ke_bad = OneTimeCwKey::new(r, s).unwrap();
         assert_eq!(ke_bad.verify_elems(7, &[10, 21, 30], etag), Err(CwMacError::InvalidTag));
+
+        // Regression test (H-01): domain == 0 must never collide with non-zero domain/length shift.
+        assert_ne!(
+            poly_hash_bytes(r, 0, &[0x00]),
+            poly_hash_bytes(r, 1, &[]),
+            "H-01 regression: domain==0 collided with domain==1 empty msg"
+        );
+        assert_ne!(
+            poly_hash_elems(r, 0, &[2, 99, 100]),
+            poly_hash_elems(r, 3, &[99, 100]),
+            "H-01 regression: domain==0 elem hash collided with length-shifted domain==3"
+        );
+        assert_eq!(
+            poly_hash_bytes_checked(0, 1, b"abc"),
+            Err(CwMacError::NonCanonicalKey)
+        );
+        assert_eq!(
+            poly_hash_elems_checked(r, 1, &[PRIME_P]),
+            Err(CwMacError::NonCanonicalInput)
+        );
+        let ke_nc = OneTimeCwKey::new(r, s).unwrap();
+        assert_eq!(
+            ke_nc.verify_elems(1, &[PRIME_P], 0),
+            Err(CwMacError::NonCanonicalInput)
+        );
     }
 }
 

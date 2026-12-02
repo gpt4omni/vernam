@@ -64,19 +64,24 @@ pub const DIST_NUM_VALIDATORS: usize = 4;
 /// Reconstruction threshold `t = 3` (`< 3` colluding validators learn 0 bits).
 pub const DIST_THRESHOLD: usize = 3;
 
-/// Confidential amount / remainder bit width (`0 <= v < 2^16`).
-pub const DIST_RANGE_BITS: usize = 16;
+/// Confidential amount / remainder bit width (`0 <= v < 2^52`, covering the full 21M VRNM supply).
+pub const DIST_RANGE_BITS: usize = 52;
+
+/// Maximum total ledger supply representable in `DIST_RANGE_BITS` (`2^52 - 1 = 4_503_599_627_370_495`).
+/// Enforcing `total_minted_supply <= MAX_DIST_SUPPLY` guarantees `B_recipient + v <= total_minted_supply < 2^52`
+/// across every conserved transfer without leaking private recipient balances to senders.
+pub const MAX_DIST_SUPPLY: u64 = (1u64 << DIST_RANGE_BITS) - 1;
 
 /// Anonymity bucket size (`K = 16` slots blindly credited on every transfer).
 pub const DIST_BUCKET_SIZE: usize = 16;
 
-/// Single-use Beaver Square pairs consumed per transfer (`16 v + 16 r + 16 s = 48`).
+/// Single-use Beaver Square pairs consumed per transfer (`52 v + 52 r + 16 s = 120`).
 pub const DIST_SQUARES_PER_TX: usize = 2 * DIST_RANGE_BITS + DIST_BUCKET_SIZE;
 
-/// Total invariant checks folded into the Schwartz-Zippel RLC (`48 bits + balance + sum(s)`).
+/// Total invariant checks folded into the Schwartz-Zippel RLC (`120 bits + balance + sum(s)`).
 pub const DIST_CHECKS_PER_TX: usize = DIST_SQUARES_PER_TX + 2;
 
-/// Number of batched openings exchanged in Network RTT #1 (`48 d + 1 beta + 16 alpha_k = 65`).
+/// Number of batched openings exchanged in Network RTT #1 (`120 d + 1 beta + 16 alpha_k = 137`).
 pub const DIST_RTT1_OPENINGS: usize = DIST_SQUARES_PER_TX + 1 + DIST_BUCKET_SIZE;
 
 /// Binary wire frame magic bytes.
@@ -98,8 +103,8 @@ const INITIAL_FRAME_ALLOC_CAP: usize = 8192;
 /// Maximum accepted payload length on unauthenticated initial handshake frames.
 const MAX_HANDSHAKE_PAYLOAD_BYTES: usize = 64;
 
-/// Maximum accepted payload length on authenticated client request frames.
-const MAX_CLIENT_PAYLOAD_BYTES: usize = 1024;
+/// Maximum accepted payload length on authenticated client request frames (`13 + 120 * 16 = 1933 B`).
+const MAX_CLIENT_PAYLOAD_BYTES: usize = 4096;
 
 /// Maximum accepted payload length on daemon-to-client reply frames.
 const MAX_DAEMON_REPLY_PAYLOAD_BYTES: usize = 64;
@@ -133,6 +138,9 @@ const MSG_PEER_PSS_DELTA: u8 = 0x14;
 const MSG_PEER_PSS_CHAL: u8 = 0x15;
 const MSG_PEER_PSS_VERIFY: u8 = 0x16;
 const MSG_PEER_GAMMA_REVEAL: u8 = 0x17;
+const MSG_PEER_PSS_COMMIT: u8 = 0x18;
+const MSG_PEER_PSS_ECHO: u8 = 0x19;
+const MSG_PEER_TX_ECHO: u8 = 0x1A;
 const MSG_CLIENT_MINT: u8 = 0x20;
 const MSG_CLIENT_TRANSFER: u8 = 0x21;
 const MSG_CLIENT_QUERY_BALANCE: u8 = 0x22;
@@ -150,6 +158,9 @@ const ROUND_RTT2B: u8 = 3;
 const ROUND_GAMMA_REVEAL: u8 = 4;
 const ROUND_PSS_CHAL: u8 = 5;
 const ROUND_PSS_VERIFY: u8 = 6;
+const ROUND_PSS_COMMIT: u8 = 7;
+const ROUND_PSS_ECHO: u8 = 8;
+const ROUND_TX_ECHO: u8 = 9;
 
 // Reply status codes for `MSG_DAEMON_TX_REPLY`.
 const TX_STATUS_COMMITTED: u8 = 0;
@@ -533,6 +544,18 @@ impl OtpPadTape {
         self.mac_keys.len().saturating_sub(self.mac_pos)
     }
 
+    /// Peek at the next single-use MAC key pair `(r, s)` WITHOUT consuming or mutating tape state
+    /// (H-17: prevents unauthenticated forged frames from burning/desyncing pairwise link tapes).
+    fn peek_mac_key(&self) -> Result<(u128, u128), DistributedMpcError> {
+        if self.remaining_mac_keys() == 0 {
+            return Err(DistributedMpcError::OtpPadExhausted {
+                needed: 1,
+                available: 0,
+            });
+        }
+        Ok(self.mac_keys[self.mac_pos])
+    }
+
     /// Consume the next single-use MAC key pair `(r, s)` and volatile-zeroize its slot.
     fn consume_mac_key(&mut self) -> Result<(u128, u128), DistributedMpcError> {
         let avail = self.remaining_mac_keys();
@@ -570,19 +593,6 @@ impl OtpPadTape {
         Ok(())
     }
 
-    /// Burn `len` single-use OTP bytes in place via volatile zeroization with ZERO heap allocation.
-    fn burn_pad_bytes(&mut self, len: usize) {
-        let avail = self.remaining_pad_bytes();
-        let to_burn = len.min(avail);
-        if to_burn == 0 {
-            return;
-        }
-        let start = self.pad_pos;
-        let end = start + to_burn;
-        zeroize_slice(&mut self.pad_bytes[start..end]);
-        self.pad_pos = end;
-    }
-
     /// Allocate the next monotonic frame sequence number (sender side).
     fn next_send_seq(&mut self) -> u64 {
         let seq = self.next_seq;
@@ -590,16 +600,20 @@ impl OtpPadTape {
         seq
     }
 
-    /// Verify monotonic frame sequence number (receiver side, prevents replay/reordering).
-    fn verify_and_advance_recv_seq(&mut self, seq: u64) -> Result<(), DistributedMpcError> {
+    /// Verify monotonic frame sequence number WITHOUT advancing (receiver side).
+    fn peek_recv_seq(&self, seq: u64) -> Result<(), DistributedMpcError> {
         if seq != self.next_seq {
             return Err(DistributedMpcError::ProtocolError(format!(
                 "out-of-sequence OTP frame: expected {}, got {}",
                 self.next_seq, seq
             )));
         }
-        self.next_seq += 1;
         Ok(())
+    }
+
+    /// Advance receiver sequence number ONLY after MAC verification succeeds.
+    fn advance_recv_seq(&mut self) {
+        self.next_seq += 1;
     }
 }
 
@@ -635,8 +649,11 @@ fn max_payload_for_msg_type(msg_type: u8) -> Result<usize, DistributedMpcError> 
         MSG_PEER_RTT2B => Ok(Rtt2bPayload::BYTE_LEN),
         MSG_PEER_ABORT => Ok(16),
         MSG_PEER_PSS_DELTA => Ok(MAX_FRAME_PAYLOAD_BYTES),
+        MSG_PEER_PSS_COMMIT => Ok(PssCommitPayload::BYTE_LEN),
         MSG_PEER_PSS_CHAL => Ok(PssChalPayload::BYTE_LEN),
         MSG_PEER_PSS_VERIFY => Ok(PssVerifyPayload::BYTE_LEN),
+        MSG_PEER_PSS_ECHO => Ok(PssEchoPayload::BYTE_LEN),
+        MSG_PEER_TX_ECHO => Ok(TxEchoPayload::BYTE_LEN),
         MSG_PEER_GAMMA_REVEAL => Ok(GammaRevealPayload::BYTE_LEN),
         MSG_CLIENT_MINT => Ok(64),
         MSG_CLIENT_TRANSFER => Ok(MAX_CLIENT_PAYLOAD_BYTES),
@@ -775,23 +792,9 @@ pub fn verify_and_decrypt_frame(
         });
     }
 
-    tape.verify_and_advance_recv_seq(header.seq_id)?;
-
-    let mut received_tag = [0u8; FRAME_MAC_LEN];
-    received_tag.copy_from_slice(&raw_frame[body_end..expected_total]);
-
-    // Consume MAC key and verify in constant time BEFORE allocating or decrypting (Encrypt-then-MAC).
-    let (mut mac_r, mut mac_s) = tape.consume_mac_key()?;
-    let computed_tag = carter_wegman_mac(mac_r, mac_s, &raw_frame[..body_end]);
-    zeroize_u128(&mut mac_r);
-    zeroize_u128(&mut mac_s);
-
-    if !ct_eq_16(&computed_tag, &received_tag) {
-        // Burn the corresponding pad bytes in place (zero heap allocation) so a failed frame
-        // can never desync or reuse pad material.
-        tape.burn_pad_bytes(payload_len);
-        return Err(DistributedMpcError::MacVerificationFailed);
-    }
+    // H-17: Peek sequence number and MAC key WITHOUT mutating tape state before constant-time
+    // MAC verification succeeds so spoofed/corrupted frames can NEVER burn or desync a live link.
+    tape.peek_recv_seq(header.seq_id)?;
 
     let avail = tape.remaining_pad_bytes();
     if payload_len > avail {
@@ -800,6 +803,24 @@ pub fn verify_and_decrypt_frame(
             available: avail,
         });
     }
+
+    let mut received_tag = [0u8; FRAME_MAC_LEN];
+    received_tag.copy_from_slice(&raw_frame[body_end..expected_total]);
+
+    let (mut mac_r, mut mac_s) = tape.peek_mac_key()?;
+    let computed_tag = carter_wegman_mac(mac_r, mac_s, &raw_frame[..body_end]);
+    zeroize_u128(&mut mac_r);
+    zeroize_u128(&mut mac_s);
+
+    if !ct_eq_16(&computed_tag, &received_tag) {
+        return Err(DistributedMpcError::MacVerificationFailed);
+    }
+
+    // MAC verified! Now atomically advance recv_seq, consume+zeroize MAC key, and decrypt+burn pad.
+    tape.advance_recv_seq();
+    let (mut consumed_r, mut consumed_s) = tape.consume_mac_key()?;
+    zeroize_u128(&mut consumed_r);
+    zeroize_u128(&mut consumed_s);
 
     let mut payload = raw_frame[FRAME_HEADER_LEN..body_end].to_vec();
     tape.apply_and_burn_pad(&mut payload)?;
@@ -1410,19 +1431,69 @@ impl GammaRevealPayload {
     }
 }
 
-/// Post-delta joint challenge contribution for PSS zero-polynomial RLC verification.
+/// Binding 256-bit salted commitment for a validator's PSS challenge contribution (C-09).
+fn compute_pss_gamma_commit(
+    refresh_id: u64,
+    validator_id: usize,
+    gamma_contrib: u128,
+    salt: u128,
+) -> [u8; 32] {
+    let mut pre = [0u8; 8 + 1 + 16 + 16];
+    pre[0..8].copy_from_slice(&refresh_id.to_le_bytes());
+    pre[8] = validator_id as u8;
+    pre[9..25].copy_from_slice(&gamma_contrib.to_le_bytes());
+    pre[25..41].copy_from_slice(&salt.to_le_bytes());
+    DefaultFieldSpongeHash256::hash(b"VRNM-DIST-PSS-GAMMA-COMMIT", &pre)
+}
+
+/// Phase-1 binding commitment to a validator's PSS challenge contribution (C-09).
+struct PssCommitPayload {
+    refresh_id: u64,
+    gamma_commit: [u8; 32],
+}
+
+impl PssCommitPayload {
+    const BYTE_LEN: usize = 8 + 32;
+
+    fn encode(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(Self::BYTE_LEN);
+        push_u64(&mut buf, self.refresh_id);
+        buf.extend_from_slice(&self.gamma_commit);
+        buf
+    }
+
+    fn decode(data: &[u8]) -> Result<Self, DistributedMpcError> {
+        if data.len() != Self::BYTE_LEN {
+            return Err(DistributedMpcError::ProtocolError(
+                "invalid PSS_COMMIT payload length".to_string(),
+            ));
+        }
+        let mut off = 0usize;
+        let refresh_id = read_u64(data, &mut off)?;
+        let mut gamma_commit = [0u8; 32];
+        gamma_commit.copy_from_slice(&data[off..off + 32]);
+        Ok(Self {
+            refresh_id,
+            gamma_commit,
+        })
+    }
+}
+
+/// Phase-2 post-commitment reveal of a validator's PSS challenge contribution and salt (C-09).
 struct PssChalPayload {
     refresh_id: u64,
     gamma_contrib: u128,
+    gamma_salt: u128,
 }
 
 impl PssChalPayload {
-    const BYTE_LEN: usize = 8 + 16;
+    const BYTE_LEN: usize = 8 + 16 + 16;
 
     fn encode(&self) -> Vec<u8> {
         let mut buf = Vec::with_capacity(Self::BYTE_LEN);
         push_u64(&mut buf, self.refresh_id);
         push_u128(&mut buf, self.gamma_contrib);
+        push_u128(&mut buf, self.gamma_salt);
         buf
     }
 
@@ -1436,6 +1507,99 @@ impl PssChalPayload {
         Ok(Self {
             refresh_id: read_u64(data, &mut off)?,
             gamma_contrib: read_u128(data, &mut off)?,
+            gamma_salt: read_u128(data, &mut off)?,
+        })
+    }
+}
+
+/// H-17: Authenticated 2PC echo digest for PSS verification agreement (prevents equivocation splits).
+fn compute_pss_decision_digest(
+    refresh_id: u64,
+    all_rlc_evals: &[[u128; DIST_NUM_VALIDATORS]; DIST_NUM_VALIDATORS],
+) -> [u8; 32] {
+    let mut pre = Vec::with_capacity(8 + DIST_NUM_VALIDATORS * DIST_NUM_VALIDATORS * 16);
+    push_u64(&mut pre, refresh_id);
+    for row in all_rlc_evals {
+        for &v in row {
+            push_u128(&mut pre, v);
+        }
+    }
+    DefaultFieldSpongeHash256::hash(b"VRNM-DIST-PSS-DECISION-V1", &pre)
+}
+
+struct PssEchoPayload {
+    refresh_id: u64,
+    decision_digest: [u8; 32],
+}
+
+impl PssEchoPayload {
+    const BYTE_LEN: usize = 8 + 32;
+
+    fn encode(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(Self::BYTE_LEN);
+        push_u64(&mut buf, self.refresh_id);
+        buf.extend_from_slice(&self.decision_digest);
+        buf
+    }
+
+    fn decode(data: &[u8]) -> Result<Self, DistributedMpcError> {
+        if data.len() != Self::BYTE_LEN {
+            return Err(DistributedMpcError::ProtocolError(
+                "invalid PSS_ECHO payload length".to_string(),
+            ));
+        }
+        let mut off = 0usize;
+        let refresh_id = read_u64(data, &mut off)?;
+        let mut decision_digest = [0u8; 32];
+        decision_digest.copy_from_slice(&data[off..off + 32]);
+        Ok(Self {
+            refresh_id,
+            decision_digest,
+        })
+    }
+}
+
+/// H-17: Authenticated 2PC echo digest for RTT #2b transfer commit agreement.
+fn compute_tx_decision_digest(
+    tx_id: u64,
+    z_blind_shares: &[u128; DIST_NUM_VALIDATORS],
+) -> [u8; 32] {
+    let mut pre = [0u8; 8 + DIST_NUM_VALIDATORS * 16];
+    pre[0..8].copy_from_slice(&tx_id.to_le_bytes());
+    for (i, &z) in z_blind_shares.iter().enumerate() {
+        pre[8 + i * 16..8 + (i + 1) * 16].copy_from_slice(&z.to_le_bytes());
+    }
+    DefaultFieldSpongeHash256::hash(b"VRNM-DIST-TX-DECISION-V1", &pre)
+}
+
+struct TxEchoPayload {
+    tx_id: u64,
+    decision_digest: [u8; 32],
+}
+
+impl TxEchoPayload {
+    const BYTE_LEN: usize = 8 + 32;
+
+    fn encode(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(Self::BYTE_LEN);
+        push_u64(&mut buf, self.tx_id);
+        buf.extend_from_slice(&self.decision_digest);
+        buf
+    }
+
+    fn decode(data: &[u8]) -> Result<Self, DistributedMpcError> {
+        if data.len() != Self::BYTE_LEN {
+            return Err(DistributedMpcError::ProtocolError(
+                "invalid TX_ECHO payload length".to_string(),
+            ));
+        }
+        let mut off = 0usize;
+        let tx_id = read_u64(data, &mut off)?;
+        let mut decision_digest = [0u8; 32];
+        decision_digest.copy_from_slice(&data[off..off + 32]);
+        Ok(Self {
+            tx_id,
+            decision_digest,
         })
     }
 }
@@ -1594,19 +1758,23 @@ enum PeerRoundMsg {
     GammaReveal(GammaRevealPayload),
     Rtt2a(Rtt2aPayload),
     Rtt2b(Rtt2bPayload),
+    TxEcho(TxEchoPayload),
+    PssCommit(PssCommitPayload),
     PssChal(PssChalPayload),
     PssVerify(PssVerifyPayload),
+    PssEcho(PssEchoPayload),
     Abort(u8),
 }
 
 /// Authorization & anti-abuse policy enforced by each independent [`MpcValidatorDaemon`].
 ///
 /// In strict production mode (`DaemonSecurityPolicy::strict`), disables permissionless client
-/// minting and requires `client_id` to own `(bucket_id, slot)` before querying balances or
-/// initiating transfers.
+/// minting and PSS refreshes, and requires `client_id` to own `(bucket_id, slot)` before querying
+/// balances or initiating transfers.
 #[derive(Debug, Clone)]
 pub struct DaemonSecurityPolicy {
     pub allow_client_mint: bool,
+    pub allow_client_pss_refresh: bool,
     pub enforce_slot_ownership: bool,
     pub slot_owners: HashMap<(usize, usize), usize>,
 }
@@ -1616,15 +1784,18 @@ impl DaemonSecurityPolicy {
     pub fn permissive() -> Self {
         Self {
             allow_client_mint: true,
+            allow_client_pss_refresh: true,
             enforce_slot_ownership: false,
             slot_owners: HashMap::new(),
         }
     }
 
-    /// Strict production security policy: disables client minting and enforces slot ownership.
+    /// Strict production security policy: disables permissionless client minting and PSS refreshes,
+    /// and enforces per-slot ownership.
     pub fn strict(slot_owners: HashMap<(usize, usize), usize>) -> Self {
         Self {
             allow_client_mint: false,
+            allow_client_pss_refresh: false,
             enforce_slot_ownership: true,
             slot_owners,
         }
@@ -1710,6 +1881,11 @@ struct DaemonInner {
     shutdown: AtomicBool,
     security_policy: Mutex<DaemonSecurityPolicy>,
     spent_tx_ids: Mutex<HashSet<u64>>,
+    spent_refresh_ids: Mutex<HashSet<u64>>,
+    active_tx_ids: Mutex<HashSet<u64>>,
+    active_peers_in: [AtomicBool; DIST_NUM_VALIDATORS],
+    active_client_ids: Vec<AtomicBool>,
+    total_minted_supply: AtomicU64,
 }
 
 struct PeerOutLink {
@@ -1783,12 +1959,14 @@ impl MpcValidatorDaemon {
             out3.map(|tape| Mutex::new(PeerOutLink { tape, stream: None })),
         ];
 
+        let num_clients = config.client_in_tapes.len();
         let client_in_tapes = config.client_in_tapes.into_iter().map(Mutex::new).collect();
         let client_out_tapes = config
             .client_out_tapes
             .into_iter()
             .map(Mutex::new)
             .collect();
+        let active_client_ids = (0..num_clients).map(|_| AtomicBool::new(false)).collect();
 
         let inner = Arc::new(DaemonInner {
             validator_id: config.validator_id,
@@ -1816,6 +1994,11 @@ impl MpcValidatorDaemon {
             shutdown: AtomicBool::new(false),
             security_policy: Mutex::new(DaemonSecurityPolicy::permissive()),
             spent_tx_ids: Mutex::new(HashSet::new()),
+            spent_refresh_ids: Mutex::new(HashSet::new()),
+            active_tx_ids: Mutex::new(HashSet::new()),
+            active_peers_in: std::array::from_fn(|_| AtomicBool::new(false)),
+            active_client_ids,
+            total_minted_supply: AtomicU64::new(0),
         });
 
         let worker_handles = Arc::new(Mutex::new(Vec::<JoinHandle<()>>::new()));
@@ -2124,6 +2307,22 @@ fn handle_incoming_connection(mut stream: TcpStream, inner: Arc<DaemonInner>) {
             if peer_id >= DIST_NUM_VALIDATORS || peer_id == inner.validator_id {
                 return;
             }
+            // H-17: Reject duplicate active HELLO for an already-connected peer_id BEFORE touching
+            // the pairwise tape so spoofed connections cannot interfere with a live link.
+            if inner.active_peers_in[peer_id]
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return;
+            }
+            struct PeerActiveGuard<'a>(&'a AtomicBool);
+            impl Drop for PeerActiveGuard<'_> {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+            let _peer_guard = PeerActiveGuard(&inner.active_peers_in[peer_id]);
+
             let Some(tape_mu) = inner.peer_in_tapes[peer_id].as_ref() else {
                 return;
             };
@@ -2147,13 +2346,28 @@ fn handle_incoming_connection(mut stream: TcpStream, inner: Arc<DaemonInner>) {
                 inner.peers_ready_cv.notify_all();
             }
 
-            run_peer_reader_loop(stream, inner, peer_id);
+            run_peer_reader_loop(stream, Arc::clone(&inner), peer_id);
         }
         MSG_CLIENT_HELLO => {
             let client_id = hdr.flags as usize;
             if client_id >= inner.client_in_tapes.len() {
                 return;
             }
+            // H-17: Reject duplicate active HELLO for an already-connected client_id.
+            if inner.active_client_ids[client_id]
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return;
+            }
+            struct ClientActiveGuard<'a>(&'a AtomicBool);
+            impl Drop for ClientActiveGuard<'_> {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+            let _client_guard = ClientActiveGuard(&inner.active_client_ids[client_id]);
+
             // Enforce bounded concurrent client sessions.
             let prev = inner.active_clients.fetch_add(1, Ordering::AcqRel);
             if prev >= MAX_CONCURRENT_CLIENTS {
@@ -2230,6 +2444,18 @@ fn run_peer_reader_loop(mut stream: TcpStream, inner: Arc<DaemonInner>, peer_id:
                     );
                 }
             }
+            MSG_PEER_PSS_COMMIT => {
+                if let Ok(msg) = PssCommitPayload::decode(&payload) {
+                    let refresh_id = msg.refresh_id;
+                    deposit_peer_round_msg(
+                        &inner,
+                        refresh_id,
+                        ROUND_PSS_COMMIT,
+                        peer_id,
+                        PeerRoundMsg::PssCommit(msg),
+                    );
+                }
+            }
             MSG_PEER_PSS_CHAL => {
                 if let Ok(msg) = PssChalPayload::decode(&payload) {
                     let refresh_id = msg.refresh_id;
@@ -2251,6 +2477,18 @@ fn run_peer_reader_loop(mut stream: TcpStream, inner: Arc<DaemonInner>, peer_id:
                         ROUND_PSS_VERIFY,
                         peer_id,
                         PeerRoundMsg::PssVerify(msg),
+                    );
+                }
+            }
+            MSG_PEER_PSS_ECHO => {
+                if let Ok(msg) = PssEchoPayload::decode(&payload) {
+                    let refresh_id = msg.refresh_id;
+                    deposit_peer_round_msg(
+                        &inner,
+                        refresh_id,
+                        ROUND_PSS_ECHO,
+                        peer_id,
+                        PeerRoundMsg::PssEcho(msg),
                     );
                 }
             }
@@ -2278,6 +2516,18 @@ fn run_peer_reader_loop(mut stream: TcpStream, inner: Arc<DaemonInner>, peer_id:
                     );
                 }
             }
+            MSG_PEER_TX_ECHO => {
+                if let Ok(msg) = TxEchoPayload::decode(&payload) {
+                    let tx_id = msg.tx_id;
+                    deposit_peer_round_msg(
+                        &inner,
+                        tx_id,
+                        ROUND_TX_ECHO,
+                        peer_id,
+                        PeerRoundMsg::TxEcho(msg),
+                    );
+                }
+            }
             MSG_PEER_ABORT => {
                 if payload.len() >= 10 {
                     let mut off = 0usize;
@@ -2286,13 +2536,22 @@ fn run_peer_reader_loop(mut stream: TcpStream, inner: Arc<DaemonInner>, peer_id:
                         read_u8(&payload, &mut off),
                         read_u8(&payload, &mut off),
                     ) {
-                        deposit_peer_round_msg(
-                            &inner,
-                            tx_id,
-                            round,
-                            peer_id,
-                            PeerRoundMsg::Abort(code),
-                        );
+                        // M-09: Only honor MSG_PEER_ABORT for an actively executing tx_id so a
+                        // single Byzantine peer can NEVER pre-poison future tx_id mailboxes!
+                        let is_active = inner
+                            .active_tx_ids
+                            .lock()
+                            .expect("active_tx_ids poisoned")
+                            .contains(&tx_id);
+                        if is_active {
+                            deposit_peer_round_msg(
+                                &inner,
+                                tx_id,
+                                round,
+                                peer_id,
+                                PeerRoundMsg::Abort(code),
+                            );
+                        }
                     }
                 }
             }
@@ -2548,6 +2807,17 @@ fn handle_client_mint(
     let bucket_id = read_u32(payload, &mut off)? as usize;
     let slot = read_u8(payload, &mut off)? as usize;
     let mut share_i = read_u128(payload, &mut off)?;
+    let public_amount = if off + 8 <= payload.len() {
+        read_u64(payload, &mut off)?
+    } else {
+        zeroize_u128(&mut share_i);
+        return send_client_error(
+            stream,
+            inner,
+            client_id,
+            &DistributedMpcError::ProtocolError("mint payload missing public_amount".to_string()),
+        );
+    };
     if bucket_id >= inner.num_buckets {
         zeroize_u128(&mut share_i);
         return send_client_error(
@@ -2574,6 +2844,38 @@ fn handle_client_mint(
             client_id,
             &DistributedMpcError::FieldElementOutOfRange,
         );
+    }
+    // H-14: Enforce total minted ledger supply <= MAX_DIST_SUPPLY (2^52 - 1) so no recipient
+    // balance B_recipient + v can ever exceed 2^52 - 1 under conserved transfers!
+    let mut cur_supply = inner.total_minted_supply.load(Ordering::Acquire);
+    loop {
+        let Some(next_supply) = cur_supply.checked_add(public_amount) else {
+            zeroize_u128(&mut share_i);
+            return send_client_error(
+                stream,
+                inner,
+                client_id,
+                &DistributedMpcError::InvalidParameters("mint exceeds MAX_DIST_SUPPLY"),
+            );
+        };
+        if next_supply > MAX_DIST_SUPPLY {
+            zeroize_u128(&mut share_i);
+            return send_client_error(
+                stream,
+                inner,
+                client_id,
+                &DistributedMpcError::InvalidParameters("mint exceeds MAX_DIST_SUPPLY"),
+            );
+        }
+        match inner.total_minted_supply.compare_exchange_weak(
+            cur_supply,
+            next_supply,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => break,
+            Err(obs) => cur_supply = obs,
+        }
     }
 
     {
@@ -2732,6 +3034,27 @@ fn execute_daemon_transfer(
     let tx_id = sub.tx_id;
     let my_id = inner.validator_id;
 
+    // M-09: Register tx_id as active for MSG_PEER_ABORT validation and clean up on exit.
+    {
+        inner
+            .active_tx_ids
+            .lock()
+            .expect("active_tx_ids poisoned")
+            .insert(tx_id);
+    }
+    struct ActiveTxGuard<'a> {
+        inner: &'a DaemonInner,
+        tx_id: u64,
+    }
+    impl Drop for ActiveTxGuard<'_> {
+        fn drop(&mut self) {
+            if let Ok(mut set) = self.inner.active_tx_ids.lock() {
+                set.remove(&self.tx_id);
+            }
+        }
+    }
+    let _active_tx_guard = ActiveTxGuard { inner, tx_id };
+
     if sub.bucket_id >= inner.num_buckets {
         broadcast_peer_abort(inner, tx_id, ROUND_RTT1, TX_STATUS_INVALID_BUCKET);
         return Err(DistributedMpcError::InvalidBucket {
@@ -2784,25 +3107,27 @@ fn execute_daemon_transfer(
         r_i = add_mod(add_mod(r_i, r_i), sub.r_bits_i[j]);
     }
 
-    // Compute local 65 opening shares for Network RTT #1:
-    // [0..16]: v_bits - sq.a
-    // [16..32]: r_bits - sq.a
-    // [32..48]: selector - sq.a
-    // [48]: beta = v - star.b_v
-    // [49..65]: alpha_k = selector_k - star.a_k
+    // Compute local RTT #1 opening shares:
+    // [0..DIST_RANGE_BITS]: v_bits - sq.a
+    // [DIST_RANGE_BITS..2*DIST_RANGE_BITS]: r_bits - sq.a
+    // [2*DIST_RANGE_BITS..DIST_SQUARES_PER_TX]: selector - sq.a
+    // [DIST_SQUARES_PER_TX]: beta = v - star.b_v
+    // [DIST_SQUARES_PER_TX + 1..DIST_RTT1_OPENINGS]: alpha_k = selector_k - star.a_k
     let mut my_rtt1 = [0u128; DIST_RTT1_OPENINGS];
     for j in 0..DIST_RANGE_BITS {
         my_rtt1[j] = sub_mod(sub.v_bits_i[j], bundle.squares[j].a_i);
     }
     for j in 0..DIST_RANGE_BITS {
-        my_rtt1[16 + j] = sub_mod(sub.r_bits_i[j], bundle.squares[16 + j].a_i);
+        my_rtt1[DIST_RANGE_BITS + j] =
+            sub_mod(sub.r_bits_i[j], bundle.squares[DIST_RANGE_BITS + j].a_i);
     }
     for k in 0..DIST_BUCKET_SIZE {
-        my_rtt1[32 + k] = sub_mod(sub.selector_i[k], bundle.squares[32 + k].a_i);
+        my_rtt1[2 * DIST_RANGE_BITS + k] =
+            sub_mod(sub.selector_i[k], bundle.squares[2 * DIST_RANGE_BITS + k].a_i);
     }
-    my_rtt1[48] = sub_mod(v_i, bundle.star.b_v_i);
+    my_rtt1[DIST_SQUARES_PER_TX] = sub_mod(v_i, bundle.star.b_v_i);
     for k in 0..DIST_BUCKET_SIZE {
-        my_rtt1[49 + k] = sub_mod(sub.selector_i[k], bundle.star.a_i[k]);
+        my_rtt1[DIST_SQUARES_PER_TX + 1 + k] = sub_mod(sub.selector_i[k], bundle.star.a_i[k]);
     }
 
     let my_gamma_contrib = random_field_elem_fast();
@@ -3062,12 +3387,39 @@ fn execute_daemon_transfer(
         });
     }
 
+    // ---- H-17: Authenticated 2PC Echo Agreement before mutating local balance shares ----
+    // Prevents a single Byzantine validator from sending valid RTT #2b shares to some peers
+    // and corrupt shares to others to split cluster state.
+    let my_tx_digest = compute_tx_decision_digest(tx_id, &z_blind_shares);
+    let tx_echo_pkt = TxEchoPayload {
+        tx_id,
+        decision_digest: my_tx_digest,
+    };
+    let mut tx_echo_bytes = tx_echo_pkt.encode();
+    broadcast_to_peers(inner, MSG_PEER_TX_ECHO, &tx_echo_bytes)?;
+    zeroize_slice(&mut tx_echo_bytes);
+
+    let mut tx_echo_mb = wait_for_peer_round(inner, tx_id, ROUND_TX_ECHO)?;
+    for peer_id in 0..DIST_NUM_VALIDATORS {
+        if peer_id == my_id {
+            continue;
+        }
+        match tx_echo_mb.received[peer_id].take() {
+            Some(PeerRoundMsg::TxEcho(p)) if p.decision_digest == my_tx_digest => {}
+            _ => {
+                zeroize_u128(&mut v_i);
+                zeroize_u128_slice(&mut opened);
+                return Err(DistributedMpcError::InconsistentShares);
+            }
+        }
+    }
+
     // ---- Atomic local balance update (ONLY validator `i`'s shares!) ----
-    let beta = opened[48];
+    let beta = opened[DIST_SQUARES_PER_TX];
     bucket.shares[sub.sender_slot] = sub_mod(bucket.shares[sub.sender_slot], v_i);
 
     for k in 0..DIST_BUCKET_SIZE {
-        let alpha_k = opened[49 + k];
+        let alpha_k = opened[DIST_SQUARES_PER_TX + 1 + k];
         let credit_k_i = add_mod(
             add_mod(
                 bundle.star.c_i[k],
@@ -3098,8 +3450,45 @@ fn handle_client_pss_refresh(
     client_id: usize,
     payload: &[u8],
 ) -> Result<(), DistributedMpcError> {
+    // M-09: Enforce operator authorization on MSG_CLIENT_PSS_REFRESH.
+    {
+        let policy = inner
+            .security_policy
+            .lock()
+            .expect("security_policy poisoned");
+        if !policy.allow_client_pss_refresh {
+            return send_client_error(
+                stream,
+                inner,
+                client_id,
+                &DistributedMpcError::ProtocolError(
+                    "client PSS refresh disabled by daemon security policy".to_string(),
+                ),
+            );
+        }
+    }
+
     let mut off = 0usize;
     let refresh_id = read_u64(payload, &mut off)?;
+
+    // M-09: Reject replayed refresh_id values!
+    {
+        let mut spent = inner
+            .spent_refresh_ids
+            .lock()
+            .expect("spent_refresh_ids poisoned");
+        if !spent.insert(refresh_id) {
+            return send_client_error(
+                stream,
+                inner,
+                client_id,
+                &DistributedMpcError::ProtocolError(format!(
+                    "replayed PSS refresh_id {refresh_id}"
+                )),
+            );
+        }
+    }
+
     let my_id = inner.validator_id;
     let total_accounts = inner.num_buckets * DIST_BUCKET_SIZE;
 
@@ -3195,13 +3584,48 @@ fn handle_client_pss_refresh(
         }
     };
 
-    // ---- PSS Zero-Polynomial Verification (prevents silent inflation by even 1 corrupt peer!) ----
-    // Step 1: Exchange post-delta random challenge contributions `gamma_pss_i` AFTER all deltas
-    // are frozen in `mb` so no peer can tailor malicious deltas to `gamma_pss`.
+    // ---- C-09: Commit-then-Reveal PSS Zero-Polynomial Challenge (prevents 1-of-4 rushing bias!) ----
+    // Step 1a: Commit to `(my_pss_gamma, my_pss_salt)` via binding 256-bit sponge digest AFTER all
+    // peer delta vectors are frozen in `mb`, and wait for all 3 peer commitments before revealing.
     let my_pss_gamma = random_field_elem_fast();
+    let my_pss_salt = random_field_elem_fast();
+    let my_pss_commit = compute_pss_gamma_commit(refresh_id, my_id, my_pss_gamma, my_pss_salt);
+    let commit_pkt = PssCommitPayload {
+        refresh_id,
+        gamma_commit: my_pss_commit,
+    };
+    let mut commit_bytes = commit_pkt.encode();
+    broadcast_to_peers(inner, MSG_PEER_PSS_COMMIT, &commit_bytes)?;
+    zeroize_slice(&mut commit_bytes);
+
+    let mut commit_mb = wait_for_peer_round(inner, refresh_id, ROUND_PSS_COMMIT)?;
+    let mut pss_commits = [[0u8; 32]; DIST_NUM_VALIDATORS];
+    pss_commits[my_id] = my_pss_commit;
+    for peer_id in 0..DIST_NUM_VALIDATORS {
+        if peer_id == my_id {
+            continue;
+        }
+        match commit_mb.received[peer_id].take() {
+            Some(PeerRoundMsg::PssCommit(p)) => {
+                pss_commits[peer_id] = p.gamma_commit;
+            }
+            _ => {
+                zeroize_u128_slice(&mut my_self_deltas);
+                return send_client_error(
+                    stream,
+                    inner,
+                    client_id,
+                    &DistributedMpcError::ProtocolError("missing peer PSS_COMMIT".to_string()),
+                );
+            }
+        }
+    }
+
+    // Step 1b: Reveal `(my_pss_gamma, my_pss_salt)` and verify every peer's commitment opening!
     let chal_pkt = PssChalPayload {
         refresh_id,
         gamma_contrib: my_pss_gamma,
+        gamma_salt: my_pss_salt,
     };
     let mut chal_bytes = chal_pkt.encode();
     broadcast_to_peers(inner, MSG_PEER_PSS_CHAL, &chal_bytes)?;
@@ -3214,7 +3638,22 @@ fn handle_client_pss_refresh(
             continue;
         }
         match chal_mb.received[peer_id].take() {
-            Some(PeerRoundMsg::PssChal(p)) if p.gamma_contrib < PRIME_P => {
+            Some(PeerRoundMsg::PssChal(p))
+                if p.gamma_contrib < PRIME_P && p.gamma_salt < PRIME_P =>
+            {
+                let expected =
+                    compute_pss_gamma_commit(refresh_id, peer_id, p.gamma_contrib, p.gamma_salt);
+                if expected != pss_commits[peer_id] {
+                    zeroize_u128_slice(&mut my_self_deltas);
+                    return send_client_error(
+                        stream,
+                        inner,
+                        client_id,
+                        &DistributedMpcError::ProtocolError(format!(
+                            "validator {peer_id} violated PSS gamma commitment opening"
+                        )),
+                    );
+                }
                 pss_gamma = add_mod(pss_gamma, p.gamma_contrib);
             }
             _ => {
@@ -3290,6 +3729,36 @@ fn handle_client_pss_refresh(
         ];
         match reconstruct_4_verified(&shares) {
             Ok(0) => {}
+            _ => {
+                zeroize_u128_slice(&mut my_self_deltas);
+                return send_client_error(
+                    stream,
+                    inner,
+                    client_id,
+                    &DistributedMpcError::InconsistentShares,
+                );
+            }
+        }
+    }
+
+    // Step 4 (H-17): Authenticated 2PC Echo Agreement over verified `all_rlc_evals` so 1 Byzantine
+    // peer equivocating during PSS_VERIFY can never split cluster state!
+    let my_pss_digest = compute_pss_decision_digest(refresh_id, &all_rlc_evals);
+    let pss_echo_pkt = PssEchoPayload {
+        refresh_id,
+        decision_digest: my_pss_digest,
+    };
+    let mut pss_echo_bytes = pss_echo_pkt.encode();
+    broadcast_to_peers(inner, MSG_PEER_PSS_ECHO, &pss_echo_bytes)?;
+    zeroize_slice(&mut pss_echo_bytes);
+
+    let mut pss_echo_mb = wait_for_peer_round(inner, refresh_id, ROUND_PSS_ECHO)?;
+    for peer_id in 0..DIST_NUM_VALIDATORS {
+        if peer_id == my_id {
+            continue;
+        }
+        match pss_echo_mb.received[peer_id].take() {
+            Some(PeerRoundMsg::PssEcho(p)) if p.decision_digest == my_pss_digest => {}
             _ => {
                 zeroize_u128_slice(&mut my_self_deltas);
                 return send_client_error(
@@ -3525,13 +3994,19 @@ impl DistributedWalletClient {
         if slot >= DIST_BUCKET_SIZE {
             return Err(DistributedMpcError::InvalidSlot { slot });
         }
+        if amount > MAX_DIST_SUPPLY as u128 {
+            return Err(DistributedMpcError::InvalidParameters(
+                "mint amount exceeds MAX_DIST_SUPPLY (2^52 - 1)",
+            ));
+        }
         let mut shares = split_secret_3_of_4(amount)?;
 
         for i in 0..DIST_NUM_VALIDATORS {
-            let mut payload = Vec::with_capacity(21);
+            let mut payload = Vec::with_capacity(29);
             push_u32(&mut payload, bucket_id as u32);
             payload.push(slot as u8);
             push_u128(&mut payload, shares[i]);
+            push_u64(&mut payload, amount as u64);
             let link = &mut self.links[i];
             let frame = encrypt_and_mac_frame(
                 &mut link.out_tape,
@@ -3586,7 +4061,7 @@ impl DistributedWalletClient {
         let max_val = (1u128 << DIST_RANGE_BITS) - 1;
         if amount > max_val || sender_balance < amount || (sender_balance - amount) > max_val {
             return Err(DistributedMpcError::InvalidParameters(
-                "amount or remainder outside [0, 2^16)",
+                "amount or remainder outside [0, 2^52)",
             ));
         }
 
@@ -4034,15 +4509,16 @@ impl DistributedMpcCluster {
         let banks = [bank0, bank1, bank2, bank3];
 
         // Provision 12 directional pairwise inter-validator OTP+MAC tapes (i -> j for i != j).
-        let peer_mac_keys = 128 + config.beaver_tx_capacity * 5 + 96;
-        let peer_pad_bytes = 8192
+        let peer_mac_keys = 192 + config.beaver_tx_capacity * 6 + 192;
+        let peer_pad_bytes = 16384
             + config.beaver_tx_capacity
                 * (Rtt1Payload::BYTE_LEN
                     + GammaRevealPayload::BYTE_LEN
                     + Rtt2aPayload::BYTE_LEN
                     + Rtt2bPayload::BYTE_LEN
+                    + TxEchoPayload::BYTE_LEN
                     + 64)
-            + 32 * (config.num_buckets * DIST_BUCKET_SIZE * 16 + 256);
+            + 32 * (config.num_buckets * DIST_BUCKET_SIZE * 16 + 512);
 
         let mut peer_out: [[Option<OtpPadTape>; DIST_NUM_VALIDATORS]; DIST_NUM_VALIDATORS] =
             std::array::from_fn(|_| [None, None, None, None]);
@@ -4063,7 +4539,7 @@ impl DistributedMpcCluster {
 
         // Provision client <-> validator directional OTP+MAC tapes.
         let client_mac_keys = 128 + config.beaver_tx_capacity * 4;
-        let client_to_daemon_bytes = 4096 + config.beaver_tx_capacity * 1024;
+        let client_to_daemon_bytes = 8192 + config.beaver_tx_capacity * 2560;
         let daemon_to_client_bytes = 4096 + config.beaver_tx_capacity * 128;
 
         let mut daemon_client_in: [Vec<OtpPadTape>; DIST_NUM_VALIDATORS] =
@@ -4911,12 +5387,17 @@ mod tests {
         let mut forged = valid.clone();
         forged[FRAME_HEADER_LEN] ^= 0xFF;
         let pad_before = rx_tape.remaining_pad_bytes();
+        let macs_before = rx_tape.remaining_mac_keys();
         assert_eq!(
             verify_and_decrypt_frame(&mut rx_tape, &forged),
             Err(DistributedMpcError::MacVerificationFailed)
         );
-        // Zero-allocation in-place pad burn consumed exactly 21 bytes on MAC failure.
-        assert_eq!(rx_tape.remaining_pad_bytes(), pad_before - 21);
+        // H-17: Forged frame MUST NOT consume/burn OTP pad bytes, MAC keys, or recv_seq!
+        assert_eq!(rx_tape.remaining_pad_bytes(), pad_before);
+        assert_eq!(rx_tape.remaining_mac_keys(), macs_before);
+        // Authentic frame still decrypts cleanly after spoofed frame rejection!
+        let (_, plain) = verify_and_decrypt_frame(&mut rx_tape, &valid).unwrap();
+        assert_eq!(plain, &[1u8; 21]);
 
         // 3. Live 4-daemon cluster survives raw hostile TCP attacks (oversized header, bad magic,
         //    truncated frame, stalled Slowloris partial header) without crashing, OOMing, or hanging.
@@ -5053,6 +5534,69 @@ mod tests {
         assert_eq!(rcpt.committed_validators, 4);
         assert_eq!(clients[0].query_balance(0, 0).unwrap(), 600);
         assert_eq!(clients[1].query_balance(0, 1).unwrap(), 400);
+
+        // M-09: Unauthorized PSS refresh MUST be rejected under strict policy!
+        assert!(clients[2].trigger_distributed_pss_refresh().is_err());
+
+        cluster.stop_all();
+    }
+
+    #[test]
+    fn test_c09_h14_h17_pss_commit_52bit_supply_cap_and_duplicate_hello_protection() {
+        // C-09: PSS gamma commitment is binding to (refresh_id, validator_id, gamma, salt).
+        let c1 = compute_pss_gamma_commit(1, 0, 12345, 67890);
+        assert_ne!(c1, compute_pss_gamma_commit(1, 0, 12346, 67890));
+        assert_ne!(c1, compute_pss_gamma_commit(1, 1, 12345, 67890));
+        assert_ne!(c1, compute_pss_gamma_commit(2, 0, 12345, 67890));
+
+        // H-14 + H-17: 52-bit shielded transfers (> 2^16) succeed, minting beyond MAX_DIST_SUPPLY
+        // is rejected, and spoofed duplicate HELLO frames do not kill live peer/client links!
+        let config = DistributedClusterConfig {
+            num_buckets: 1,
+            beaver_tx_capacity: 8,
+            num_clients: 1,
+            io_timeout: Duration::from_secs(3),
+        };
+        let (cluster, mut clients) = DistributedMpcCluster::spawn(config).unwrap();
+        let v0_addr = cluster.peer_addrs()[0];
+
+        // H-17: Send spoofed MSG_PEER_HELLO and MSG_CLIENT_HELLO with bogus MAC to live daemon V0.
+        for &(mtype, sid, flags) in &[(MSG_PEER_HELLO, 1u8, 0u16), (MSG_CLIENT_HELLO, 0xFFu8, 0u16)] {
+            let mut s = TcpStream::connect(v0_addr).unwrap();
+            let hdr = WireFrameHeader {
+                msg_type: mtype,
+                sender_id: sid,
+                flags,
+                seq_id: 0,
+                payload_len: 2,
+            }
+            .encode();
+            let _ = s.write_all(&hdr);
+            let _ = s.write_all(&[1, 0]);
+            let _ = s.write_all(&[0xDE; FRAME_MAC_LEN]);
+            let _ = s.flush();
+        }
+
+        // H-14: 52-bit amount (10_000 VRNM = 1_000_000_000_000 vern >> 65_535) works cleanly!
+        let large_bal: u128 = 1_000_000_000_000;
+        let large_amt: u128 = 400_000_000_000;
+        clients[0].mint_split_shares(0, 0, large_bal).unwrap();
+        let rcpt = clients[0]
+            .send_shielded(0, 0, large_bal, 2, large_amt)
+            .unwrap();
+        assert_eq!(rcpt.committed_validators, 4);
+        assert_eq!(clients[0].query_balance(0, 0).unwrap(), large_bal - large_amt);
+        assert_eq!(clients[0].query_balance(0, 2).unwrap(), large_amt);
+
+        // C-09: Live commit-then-reveal + 2PC-echo PSS refresh succeeds and preserves 52-bit balances.
+        let pss = clients[0].trigger_distributed_pss_refresh().unwrap();
+        assert_eq!(pss.new_epoch, 2);
+        assert_eq!(clients[0].query_balance(0, 0).unwrap(), large_bal - large_amt);
+        assert_eq!(clients[0].query_balance(0, 2).unwrap(), large_amt);
+
+        // H-14: Attempting to mint past MAX_DIST_SUPPLY (2^52 - 1) MUST be rejected!
+        let excess = (MAX_DIST_SUPPLY as u128) - large_bal + 1;
+        assert!(clients[0].mint_split_shares(0, 1, excess).is_err());
 
         cluster.stop_all();
     }

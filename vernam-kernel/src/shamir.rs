@@ -37,6 +37,10 @@ pub enum ShamirError {
     TooManyShares,
     ZeroDenominator,
     LengthMismatch,
+    /// Provided shares beyond `threshold` did not lie on the degree `< threshold` polynomial.
+    InconsistentShares,
+    /// PSS zero-polynomial degree exceeded `threshold - 1` (or `shares.len() - 1`).
+    DegreeExceedsThreshold,
 }
 
 /// Fixed-stack Horner polynomial evaluation `sum_{k=0..d} coeffs[k] * x^k mod PRIME_P`.
@@ -118,13 +122,20 @@ pub fn lagrange_eval_at(shares: &[Share], target_x: u128) -> Result<u128, Shamir
     Ok(acc)
 }
 
-/// Reconstruct the secret `f(0)` from the first `threshold` shares via Lagrange interpolation.
+/// Reconstruct the secret `f(0)` from `shares` via Lagrange interpolation.
+///
+/// Validates ALL provided shares and, when `shares.len() > threshold`, verifies that every
+/// additional share lies on the unique degree `< threshold` polynomial (closing L-02).
 pub fn reconstruct_at_zero(shares: &[Share], threshold: usize) -> Result<u128, ShamirError> {
     if threshold == 0 {
         return Err(ShamirError::InvalidThreshold);
     }
     if shares.len() < threshold {
         return Err(ShamirError::InsufficientShares);
+    }
+    validate_shares(shares)?;
+    if shares.len() > threshold && !verify_degree_consistency(shares, threshold)? {
+        return Err(ShamirError::InconsistentShares);
     }
     lagrange_eval_at(&shares[..threshold], 0)
 }
@@ -152,12 +163,32 @@ pub fn verify_degree_consistency(shares: &[Share], threshold: usize) -> Result<b
 ///
 /// `zero_poly_higher_coeffs` supplies `[c_1, c_2, ..., c_{t-1}]` for `z(x) = sum_{k=1}^{t-1} c_k x^k`,
 /// guaranteeing `z(0) == 0` so the reconstructed secret is preserved while every share is rotated.
+/// Enforces `zero_poly_higher_coeffs.len() < shares.len()` (or use [`pss_refresh_zero_poly_with_threshold`]
+/// for explicit `< threshold` degree capping).
 pub fn pss_refresh_zero_poly(
     shares: &[Share],
     zero_poly_higher_coeffs: &[u128],
     out: &mut [Share],
 ) -> Result<(), ShamirError> {
+    pss_refresh_zero_poly_with_threshold(shares, zero_poly_higher_coeffs, shares.len(), out)
+}
+
+/// Zero-polynomial PSS refresh with explicit threshold degree bound:
+/// enforces `zero_poly_higher_coeffs.len() <= threshold - 1` so refreshing never raises the
+/// sharing polynomial degree above `threshold - 1` (closing L-02).
+pub fn pss_refresh_zero_poly_with_threshold(
+    shares: &[Share],
+    zero_poly_higher_coeffs: &[u128],
+    threshold: usize,
+    out: &mut [Share],
+) -> Result<(), ShamirError> {
     validate_shares(shares)?;
+    if threshold == 0 || threshold > shares.len() {
+        return Err(ShamirError::InvalidThreshold);
+    }
+    if zero_poly_higher_coeffs.len() >= threshold {
+        return Err(ShamirError::DegreeExceedsThreshold);
+    }
     if out.len() != shares.len() {
         return Err(ShamirError::LengthMismatch);
     }
@@ -231,6 +262,16 @@ mod tests {
         let dup = [shares[0], shares[0], shares[2]];
         assert_eq!(reconstruct_at_zero(&dup, 3), Err(ShamirError::DuplicateCoordinate));
         assert_eq!(Share::new(1, PRIME_P), Err(ShamirError::NonCanonicalElement));
+
+        // L-02 regression: reconstruct_at_zero rejects inconsistent trailing shares & degree overflow.
+        assert_eq!(
+            reconstruct_at_zero(&corrupted, 3),
+            Err(ShamirError::InconsistentShares)
+        );
+        assert_eq!(
+            pss_refresh_zero_poly_with_threshold(&shares, &[1, 2, 3], 3, &mut refreshed),
+            Err(ShamirError::DegreeExceedsThreshold)
+        );
     }
 }
 
