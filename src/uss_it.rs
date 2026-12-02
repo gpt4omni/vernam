@@ -1462,6 +1462,9 @@ impl UssWalBook {
             let mac = compute_uss_slot_mac(&self.wal_mac_key, &rec_slice[..mac_off]);
             rec_slice[mac_off..].copy_from_slice(&mac);
         }
+        // M-01: Record pre-write file length and truncate back (after zeroing partial secret bytes)
+        // on any write/fsync failure so fixed-stride records never misalign on live handles!
+        let prev_len = self.data_file.metadata()?.len();
         let res = (|| -> io::Result<()> {
             self.data_file.seek(SeekFrom::End(0))?;
             self.data_file.write_all(buf.as_slice())?;
@@ -1469,7 +1472,20 @@ impl UssWalBook {
             Ok(())
         })();
         drop(buf);
-        res?;
+        if let Err(e) = res {
+            if let Ok(meta) = self.data_file.metadata()
+                && meta.len() > prev_len
+            {
+                let written = (meta.len() - prev_len) as usize;
+                let zeros = vec![0u8; written];
+                let _ = self.data_file.seek(SeekFrom::Start(prev_len));
+                let _ = self.data_file.write_all(&zeros);
+                let _ = self.data_file.sync_all();
+            }
+            let _ = self.data_file.set_len(prev_len);
+            let _ = self.data_file.sync_all();
+            return Err(e.into());
+        }
 
         for slot in new_slots {
             let rec_idx = self.total_records;
@@ -1523,9 +1539,19 @@ impl UssWalBook {
         let body: [u8; 17] = wal_rec[..17].try_into().unwrap();
         let mac = compute_uss_wal_record_mac(&self.wal_mac_key, &body);
         wal_rec[17..49].copy_from_slice(&mac);
-        self.wal_file.seek(SeekFrom::End(0))?;
-        self.wal_file.write_all(&wal_rec)?;
-        self.wal_file.sync_all()?;
+        // M-01: Restore WAL length on partial write/fsync failure so fixed-stride records never misalign.
+        let prev_wal_len = self.wal_file.metadata()?.len();
+        let wal_res = (|| -> io::Result<()> {
+            self.wal_file.seek(SeekFrom::End(0))?;
+            self.wal_file.write_all(&wal_rec)?;
+            self.wal_file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = wal_res {
+            let _ = self.wal_file.set_len(prev_wal_len);
+            let _ = self.wal_file.sync_all();
+            return Err(e.into());
+        }
 
         // Immediately retire from RAM before wiping disk.
         self.slot_offsets.remove(&slot_id);

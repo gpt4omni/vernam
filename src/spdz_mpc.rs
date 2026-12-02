@@ -822,10 +822,18 @@ impl HashCommitmentScheme {
 }
 
 /// Opening payload for [`HashCommitmentScheme`].
+/// L-05: Volatile-zeroizes secret value and salt on drop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HashOpening {
     pub value: u128,
     pub salt: [u8; 32],
+}
+
+impl Drop for HashOpening {
+    fn drop(&mut self) {
+        zeroize_u128(&mut self.value);
+        crate::field::zeroize_slice(&mut self.salt);
+    }
 }
 
 impl SpdzCommitmentScheme for HashCommitmentScheme {

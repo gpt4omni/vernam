@@ -227,21 +227,25 @@ impl AgentCapabilityCert {
     }
 }
 
-/// Root-signed revocation certificate immediately killing a compromised agent's capability cert.
+/// Root-signed revocation certificate immediately killing a compromised agent's capability cert
+/// starting at `effective_epoch` (closing H-10: causal epoch ordering prevents revoking a cert at
+/// epoch `E` from retroactively framing historical honest spends from epochs `< E`!).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapabilityRevocation {
     pub cert_id: [u8; 32],
     pub revocation_nonce: u64,
+    pub effective_epoch: u64,
     pub owner_pubkey: OtsPublicKey,
     pub owner_sig: OtsSignature,
 }
 
 impl CapabilityRevocation {
-    fn preimage(cert_id: &[u8; 32], revocation_nonce: u64) -> [u8; 56] {
-        let mut out = [0u8; 56];
-        out[0..16].copy_from_slice(b"VRNM_CAP_REVOKE1");
+    fn preimage(cert_id: &[u8; 32], revocation_nonce: u64, effective_epoch: u64) -> [u8; 64] {
+        let mut out = [0u8; 64];
+        out[0..16].copy_from_slice(b"VRNM_CAP_REVOKE2");
         out[16..48].copy_from_slice(cert_id);
         out[48..56].copy_from_slice(&revocation_nonce.to_le_bytes());
+        out[56..64].copy_from_slice(&effective_epoch.to_le_bytes());
         out
     }
 
@@ -252,8 +256,9 @@ impl CapabilityRevocation {
         chain_id: u64,
         cert_id: [u8; 32],
         revocation_nonce: u64,
+        effective_epoch: u64,
     ) -> Result<Self, OtsError> {
-        let msg = Self::preimage(&cert_id, revocation_nonce);
+        let msg = Self::preimage(&cert_id, revocation_nonce, effective_epoch);
         let owner_sig = owner_tree.sign_leaf_raw(
             owner_seed,
             owner_leaf_index,
@@ -264,6 +269,7 @@ impl CapabilityRevocation {
         Ok(Self {
             cert_id,
             revocation_nonce,
+            effective_epoch,
             owner_pubkey: owner_tree.public_key(),
             owner_sig,
         })
@@ -273,7 +279,7 @@ impl CapabilityRevocation {
         if self.owner_pubkey != *expected_owner {
             return Err(OtsError::AddressMismatch);
         }
-        let msg = Self::preimage(&self.cert_id, self.revocation_nonce);
+        let msg = Self::preimage(&self.cert_id, self.revocation_nonce, self.effective_epoch);
         verify_ots_signature(
             &self.owner_pubkey,
             TxDomain::KeyRotate,
@@ -636,7 +642,12 @@ impl CapabilityBreachProof {
         }
         match (self.breach_kind, witness) {
             (CapabilityBreachKind::RevokedCert, CapabilityBreachWitness::Revocation(rev)) => {
-                ct_eq_32(&rev.cert_id, &cert.cert_id)
+                // H-10: Stateless revocation proofs MUST strictly satisfy `req.epoch > rev.effective_epoch`
+                // so revoking a cert at epoch `E` can NEVER retroactively frame historical honest spends
+                // from epochs `< E` (or earlier honest spends in epoch `E`; same-epoch revocations MUST
+                // use `AuthenticatedLedgerState` proving leaf non-membership at revocation time!).
+                req.epoch > rev.effective_epoch
+                    && ct_eq_32(&rev.cert_id, &cert.cert_id)
                     && rev.revocation_nonce == cert.revocation_nonce
                     && rev.verify(&cert.owner_pubkey, chain_id).is_ok()
             }
@@ -770,15 +781,25 @@ impl CapabilityBreachProof {
                     state_auth_key,
                 },
             ) => {
+                // H-09 & H-10: Require exact pre-mutation binding to `(rejected_leaf_index,
+                // rejected_request_digest)` so an already-settled honest spend can NEVER be
+                // double-counted under a post-spend state commitment!
                 if !commitment.verify(state_auth_key)
                     || commitment.chain_id != chain_id
                     || !ct_eq_32(&commitment.cert_id, &cert.cert_id)
                     || commitment.epoch != req.epoch
+                    || commitment.rejected_leaf_index != req.agent_sig.leaf_index
+                    || !ct_eq_32(&commitment.rejected_request_digest, &self.request_digest)
                 {
                     return false;
                 }
                 match self.breach_kind {
-                    CapabilityBreachKind::RevokedCert => commitment.revoked,
+                    CapabilityBreachKind::RevokedCert => {
+                        commitment.revoked
+                            && commitment
+                                .revoked_at_epoch
+                                .is_some_and(|rev_ep| req.epoch >= rev_ep)
+                    }
                     CapabilityBreachKind::PerEpochCapExceeded => {
                         commitment.epoch_spent == self.observed_epoch_spent
                             && commitment
@@ -801,37 +822,49 @@ impl CapabilityBreachProof {
     }
 }
 
-/// Keyed authenticated snapshot of a capability's consensus ledger state (H-07).
+/// Keyed authenticated pre-mutation snapshot of a capability's consensus ledger state bound to
+/// a specific rejected `(rejected_leaf_index, rejected_request_digest)` (closing H-07, H-09, H-10).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapabilityLedgerStateCommitment {
     pub chain_id: u64,
     pub cert_id: [u8; 32],
     pub epoch: u64,
     pub revoked: bool,
+    pub revoked_at_epoch: Option<u64>,
     pub total_spent: u64,
     pub epoch_spent: u64,
+    pub rejected_leaf_index: u32,
+    pub rejected_request_digest: [u8; 32],
     pub auth_mac: [u8; 32],
 }
 
 impl CapabilityLedgerStateCommitment {
+    #[allow(clippy::too_many_arguments)]
     fn compute_mac(
         chain_id: u64,
         cert_id: &[u8; 32],
         epoch: u64,
         revoked: bool,
+        revoked_at_epoch: Option<u64>,
         total_spent: u64,
         epoch_spent: u64,
+        rejected_leaf_index: u32,
+        rejected_request_digest: &[u8; 32],
         state_auth_key: &[u8; 32],
     ) -> [u8; 32] {
         let mut sh = Sha3_256::new();
-        sh.update(b"VRNM_CAP_STATE_COMMIT_V1");
+        sh.update(b"VRNM_CAP_STATE_COMMIT_V2");
         sh.update(state_auth_key);
         sh.update(&chain_id.to_le_bytes());
         sh.update(cert_id);
         sh.update(&epoch.to_le_bytes());
         sh.update(&[u8::from(revoked)]);
+        sh.update(&[u8::from(revoked_at_epoch.is_some())]);
+        sh.update(&revoked_at_epoch.unwrap_or(0).to_le_bytes());
         sh.update(&total_spent.to_le_bytes());
         sh.update(&epoch_spent.to_le_bytes());
+        sh.update(&rejected_leaf_index.to_le_bytes());
+        sh.update(rejected_request_digest);
         sh.finalize()
     }
 
@@ -841,8 +874,11 @@ impl CapabilityLedgerStateCommitment {
             &self.cert_id,
             self.epoch,
             self.revoked,
+            self.revoked_at_epoch,
             self.total_spent,
             self.epoch_spent,
+            self.rejected_leaf_index,
+            &self.rejected_request_digest,
             state_auth_key,
         );
         ct_eq_32(&self.auth_mac, &expected)
@@ -883,6 +919,7 @@ impl std::error::Error for CapabilityBreachProof {}
 struct TrackedCapability {
     cert: AgentCapabilityCert,
     revoked: bool,
+    revoked_at_epoch: Option<u64>,
     total_spent: u64,
     epoch_spent: BTreeMap<u64, u64>,
     spent_agent_leaves: BTreeSet<u32>,
@@ -942,6 +979,7 @@ impl CapabilityLedgerTracker {
             TrackedCapability {
                 cert,
                 revoked: false,
+                revoked_at_epoch: None,
                 total_spent: 0,
                 epoch_spent: BTreeMap::new(),
                 spent_agent_leaves: BTreeSet::new(),
@@ -950,7 +988,8 @@ impl CapabilityLedgerTracker {
         Ok(())
     }
 
-    /// Immediately revoke a capability cert using a root-signed [`CapabilityRevocation`].
+    /// Immediately revoke a capability cert starting at `rev.effective_epoch` using a root-signed
+    /// [`CapabilityRevocation`] (H-10).
     pub fn apply_revocation(&mut self, rev: &CapabilityRevocation) -> Result<(), OtsError> {
         let Some(entry) = self.certs.get_mut(&rev.cert_id) else {
             return Err(OtsError::InvalidSignature);
@@ -965,6 +1004,10 @@ impl CapabilityLedgerTracker {
         }
         self.spent_owner_leaves.insert(owner_key);
         entry.revoked = true;
+        entry.revoked_at_epoch = Some(match entry.revoked_at_epoch {
+            Some(prev) => prev.min(rev.effective_epoch),
+            None => rev.effective_epoch,
+        });
         Ok(())
     }
 
@@ -1063,8 +1106,12 @@ impl CapabilityLedgerTracker {
             ));
         }
 
-        // 2. Revocation check.
-        if entry.revoked {
+        // 2. Causal revocation check (H-10): only active for epochs >= revoked_at_epoch.
+        if entry.revoked
+            && entry
+                .revoked_at_epoch
+                .is_none_or(|rev_ep| current_epoch >= rev_ep)
+        {
             return Err(Self::build_breach(
                 hdr,
                 req,
@@ -1198,34 +1245,156 @@ impl CapabilityLedgerTracker {
         self.certs.get(cert_id).map(|e| &e.cert)
     }
 
-    /// Produce a consensus-authenticated [`CapabilityLedgerStateCommitment`] for `(cert_id, epoch)`
-    /// usable with [`CapabilityBreachProof::verify_with_witness`] (H-07).
+    /// Produce a consensus-authenticated pre-mutation [`CapabilityLedgerStateCommitment`] bound
+    /// strictly to a rejected `req` (closing H-07 & H-09).
+    ///
+    /// Returns `None` if `req.agent_sig.leaf_index` is ALREADY in `spent_agent_leaves`, making it
+    /// mathematically impossible to double-count an already-settled honest spend under a post-spend
+    /// state commitment!
     pub fn sign_state_commitment(
         &self,
-        cert_id: &[u8; 32],
+        rejected_req: &DelegatedSpendRequest,
         epoch: u64,
         state_auth_key: &[u8; 32],
     ) -> Option<CapabilityLedgerStateCommitment> {
-        let entry = self.certs.get(cert_id)?;
+        let entry = self.certs.get(&rejected_req.cert_id)?;
+        // H-09: NEVER sign a breach state commitment for a leaf already settled honestly!
+        if entry
+            .spent_agent_leaves
+            .contains(&rejected_req.agent_sig.leaf_index)
+        {
+            return None;
+        }
+        let pre = DelegatedSpendRequest::signing_bytes(
+            &rejected_req.cert_id,
+            rejected_req.epoch,
+            rejected_req.domain_bit,
+            &rejected_req.recipient,
+            rejected_req.amount,
+            &rejected_req.memo_hash,
+        );
+        let rejected_request_digest = sha3_256_domain(b"VRNM_CAP_REQ_V1", &pre);
         let epoch_spent = entry.epoch_spent.get(&epoch).copied().unwrap_or(0);
         let auth_mac = CapabilityLedgerStateCommitment::compute_mac(
             self.chain_id,
-            cert_id,
+            &rejected_req.cert_id,
             epoch,
             entry.revoked,
+            entry.revoked_at_epoch,
             entry.total_spent,
             epoch_spent,
+            rejected_req.agent_sig.leaf_index,
+            &rejected_request_digest,
             state_auth_key,
         );
         Some(CapabilityLedgerStateCommitment {
             chain_id: self.chain_id,
-            cert_id: *cert_id,
+            cert_id: rejected_req.cert_id,
             epoch,
             revoked: entry.revoked,
+            revoked_at_epoch: entry.revoked_at_epoch,
             total_spent: entry.total_spent,
             epoch_spent,
+            rejected_leaf_index: rejected_req.agent_sig.leaf_index,
+            rejected_request_digest,
             auth_mac,
         })
+    }
+
+    /// M-08 / M-09: Pure read-only validation of a capability runtime action taking an explicit
+    /// `prior_bundle_outflow` (aggregated across earlier legs of the same atomic `AgiIntentBundle`),
+    /// returning the new cumulative `bundle_outflow` without cloning or mutating tracker state!
+    pub fn validate_runtime_action_with_bundle_outflow(
+        &self,
+        cert_id: &[u8; 32],
+        current_epoch: u64,
+        domain_bit: u8,
+        transfers: &[([u8; 32], u64)],
+        prior_bundle_outflow: u64,
+    ) -> Result<u64, CapabilityBreachKind> {
+        let Some(entry) = self.certs.get(cert_id) else {
+            return Err(CapabilityBreachKind::UnknownCert);
+        };
+        if entry.revoked
+            && entry
+                .revoked_at_epoch
+                .is_none_or(|rev_ep| current_epoch >= rev_ep)
+        {
+            return Err(CapabilityBreachKind::RevokedCert);
+        }
+        let hdr = entry.cert.header;
+        if current_epoch < hdr.epoch_start || current_epoch > hdr.epoch_end {
+            return Err(CapabilityBreachKind::EpochOutOfWindow);
+        }
+        if !domain_bit.is_power_of_two() || (domain_bit & !hdr.allowed_lane) != 0 {
+            return Err(CapabilityBreachKind::DisallowedDomain);
+        }
+        let mut leg_outflow: u64 = 0;
+        for (recip, amt) in transfers {
+            if !entry.cert.allowed_recipients.is_empty()
+                && entry.cert.allowed_recipients.binary_search(recip).is_err()
+            {
+                return Err(CapabilityBreachKind::DisallowedRecipient);
+            }
+            if *amt > entry.cert.max_per_tx {
+                return Err(CapabilityBreachKind::PerTxCapExceeded);
+            }
+            leg_outflow = leg_outflow
+                .checked_add(*amt)
+                .ok_or(CapabilityBreachKind::PerTxCapExceeded)?;
+        }
+        // M-08: Enforce `prior_bundle_outflow + leg_outflow <= cert.max_per_tx` across the ENTIRE
+        // atomic bundle so splitting outflows across multiple InvokeProgram legs cannot bypass max_per_tx!
+        let next_bundle_outflow = prior_bundle_outflow
+            .checked_add(leg_outflow)
+            .ok_or(CapabilityBreachKind::PerTxCapExceeded)?;
+        if next_bundle_outflow > entry.cert.max_per_tx {
+            return Err(CapabilityBreachKind::PerTxCapExceeded);
+        }
+        let cur_epoch_spent = entry.epoch_spent.get(&current_epoch).copied().unwrap_or(0);
+        let next_epoch_spent = cur_epoch_spent
+            .checked_add(next_bundle_outflow)
+            .ok_or(CapabilityBreachKind::PerEpochCapExceeded)?;
+        if next_epoch_spent > entry.cert.max_per_epoch {
+            return Err(CapabilityBreachKind::PerEpochCapExceeded);
+        }
+        let next_total_spent = entry
+            .total_spent
+            .checked_add(next_bundle_outflow)
+            .ok_or(CapabilityBreachKind::TotalBudgetExceeded)?;
+        if next_total_spent > hdr.max_spend_cap {
+            return Err(CapabilityBreachKind::TotalBudgetExceeded);
+        }
+        Ok(next_bundle_outflow)
+    }
+
+    /// M-09: Commit pre-validated aggregated bundle outflow for `cert_id` at `current_epoch`.
+    pub fn commit_runtime_outflow(
+        &mut self,
+        cert_id: &[u8; 32],
+        current_epoch: u64,
+        total_bundle_outflow: u64,
+    ) -> Result<(), CapabilityBreachKind> {
+        let Some(entry) = self.certs.get_mut(cert_id) else {
+            return Err(CapabilityBreachKind::UnknownCert);
+        };
+        let cur_epoch_spent = entry.epoch_spent.get(&current_epoch).copied().unwrap_or(0);
+        let next_epoch_spent = cur_epoch_spent
+            .checked_add(total_bundle_outflow)
+            .ok_or(CapabilityBreachKind::PerEpochCapExceeded)?;
+        let next_total_spent = entry
+            .total_spent
+            .checked_add(total_bundle_outflow)
+            .ok_or(CapabilityBreachKind::TotalBudgetExceeded)?;
+        if next_epoch_spent > entry.cert.max_per_epoch {
+            return Err(CapabilityBreachKind::PerEpochCapExceeded);
+        }
+        if next_total_spent > entry.cert.header.max_spend_cap {
+            return Err(CapabilityBreachKind::TotalBudgetExceeded);
+        }
+        entry.total_spent = next_total_spent;
+        entry.epoch_spent.insert(current_epoch, next_epoch_spent);
+        Ok(())
     }
 
     /// Enforce capability policy for an `ObjectOwner::Capability(cert_id)` runtime invocation
@@ -1239,53 +1408,14 @@ impl CapabilityLedgerTracker {
         domain_bit: u8,
         transfers: &[([u8; 32], u64)],
     ) -> Result<(), CapabilityBreachKind> {
-        let Some(entry) = self.certs.get_mut(cert_id) else {
-            return Err(CapabilityBreachKind::UnknownCert);
-        };
-        if entry.revoked {
-            return Err(CapabilityBreachKind::RevokedCert);
-        }
-        let hdr = entry.cert.header;
-        if current_epoch < hdr.epoch_start || current_epoch > hdr.epoch_end {
-            return Err(CapabilityBreachKind::EpochOutOfWindow);
-        }
-        if !domain_bit.is_power_of_two() || (domain_bit & !hdr.allowed_lane) != 0 {
-            return Err(CapabilityBreachKind::DisallowedDomain);
-        }
-        let mut total_outflow: u64 = 0;
-        for (recip, amt) in transfers {
-            if !entry.cert.allowed_recipients.is_empty()
-                && entry.cert.allowed_recipients.binary_search(recip).is_err()
-            {
-                return Err(CapabilityBreachKind::DisallowedRecipient);
-            }
-            if *amt > entry.cert.max_per_tx {
-                return Err(CapabilityBreachKind::PerTxCapExceeded);
-            }
-            total_outflow = total_outflow
-                .checked_add(*amt)
-                .ok_or(CapabilityBreachKind::PerTxCapExceeded)?;
-        }
-        if total_outflow > entry.cert.max_per_tx {
-            return Err(CapabilityBreachKind::PerTxCapExceeded);
-        }
-        let cur_epoch_spent = entry.epoch_spent.get(&current_epoch).copied().unwrap_or(0);
-        let next_epoch_spent = cur_epoch_spent
-            .checked_add(total_outflow)
-            .ok_or(CapabilityBreachKind::PerEpochCapExceeded)?;
-        if next_epoch_spent > entry.cert.max_per_epoch {
-            return Err(CapabilityBreachKind::PerEpochCapExceeded);
-        }
-        let next_total_spent = entry
-            .total_spent
-            .checked_add(total_outflow)
-            .ok_or(CapabilityBreachKind::TotalBudgetExceeded)?;
-        if next_total_spent > hdr.max_spend_cap {
-            return Err(CapabilityBreachKind::TotalBudgetExceeded);
-        }
-        entry.total_spent = next_total_spent;
-        entry.epoch_spent.insert(current_epoch, next_epoch_spent);
-        Ok(())
+        let total_outflow = self.validate_runtime_action_with_bundle_outflow(
+            cert_id,
+            current_epoch,
+            domain_bit,
+            transfers,
+            0,
+        )?;
+        self.commit_runtime_outflow(cert_id, current_epoch, total_outflow)
     }
 }
 
@@ -1415,9 +1545,19 @@ mod tests {
             CapabilityBreachWitness::PriorSignedSpends(&[req1.clone(), req2.clone()]),
         ));
 
-        // Breach 8: Owner revokes capability -> even a tiny 1-vern spend is immediately blocked!
-        let rev = CapabilityRevocation::sign(&owner_tree, &owner_seed, 1, chain_id, cert.cert_id, 99)
-            .unwrap();
+        // Breach 8: Owner revokes capability effective at epoch 11 -> epoch 12 spend is blocked
+        // AND proves statelessly via `req.epoch (12) > rev.effective_epoch (11)`, while historical
+        // honest spends from epochs 10 and 11 CANNOT be retroactively framed (H-10)!
+        let rev = CapabilityRevocation::sign(
+            &owner_tree,
+            &owner_seed,
+            1,
+            chain_id,
+            cert.cert_id,
+            99,
+            11,
+        )
+        .unwrap();
         tracker.apply_revocation(&rev).unwrap();
         let r_rev = wallet
             .sign_spend(12, CAP_DOMAIN_EXPRESS, vendor_a, 1, [9u8; 32])
@@ -1433,6 +1573,32 @@ mod tests {
             chain_id,
             CapabilityBreachWitness::Revocation(&rev),
         ));
+        // H-10 regression: historical honest spend `req1` (epoch 10 < effective_epoch 11) MUST NOT
+        // verify as RevokedCert under `rev`!
+        let fake_retro_rev = CapabilityLedgerTracker::build_breach(
+            cert.header,
+            &req1,
+            CapabilityBreachKind::RevokedCert,
+            800,
+            400,
+        );
+        assert!(
+            !fake_retro_rev.verify_with_witness(
+                &cert,
+                &req1,
+                chain_id,
+                CapabilityBreachWitness::Revocation(&rev),
+            ),
+            "H-10 regression: revocation at epoch 11 MUST NOT retroactively frame honest epoch-10 spend"
+        );
+        // H-09 regression: tracker MUST refuse to sign a state commitment for already-settled leaf `req1`!
+        let auth_key = [0x44u8; 32];
+        assert!(
+            tracker
+                .sign_state_commitment(&req1, 10, &auth_key)
+                .is_none(),
+            "H-09 regression: sign_state_commitment MUST return None for already-settled leaf"
+        );
 
         // Total spent NEVER exceeded the authorized 800 vern across all 8 attack vectors!
         assert_eq!(tracker.total_spent(&cert.cert_id), Some(800));
@@ -1532,11 +1698,14 @@ mod tests {
             &cert,
             &huge2,
             chain_id,
-            CapabilityBreachWitness::PriorSignedSpends(&[huge1]),
+            CapabilityBreachWitness::PriorSignedSpends(&[huge1.clone()]),
         ));
         let auth_key = [0x99u8; 32];
+        // H-09 regression: tracker refuses to sign a state commitment for already-settled `huge1`,
+        // and signs a pre-mutation commitment strictly bound to rejected `huge2`!
+        assert!(tracker.sign_state_commitment(&huge1, 10, &auth_key).is_none());
         let commit = tracker
-            .sign_state_commitment(&cert.cert_id, 10, &auth_key)
+            .sign_state_commitment(&huge2, 10, &auth_key)
             .unwrap();
         assert!(bp_ovf.verify_with_witness(
             &cert,
@@ -1547,6 +1716,26 @@ mod tests {
                 state_auth_key: &auth_key,
             },
         ));
+        // Reusing `commit` (bound to `huge2`) to frame already-settled `huge1` MUST FAIL (H-09)!
+        let framed_huge1 = CapabilityLedgerTracker::build_breach(
+            cert.header,
+            &huge1,
+            CapabilityBreachKind::PerEpochCapExceeded,
+            u64::MAX - 5,
+            u64::MAX - 5,
+        );
+        assert!(
+            !framed_huge1.verify_with_witness(
+                &cert,
+                &huge1,
+                chain_id,
+                CapabilityBreachWitness::AuthenticatedLedgerState {
+                    commitment: &commit,
+                    state_auth_key: &auth_key,
+                },
+            ),
+            "H-09 regression: state commitment for rejected req2 MUST NOT frame settled honest req1"
+        );
     }
 
     #[test]
@@ -1681,7 +1870,7 @@ mod tests {
         let mut tracker = CapabilityLedgerTracker::new(chain_id);
         tracker.register_cert(cert1.clone()).unwrap();
         let bogus_commit = tracker
-            .sign_state_commitment(&cert1.cert_id, 10, &wrong_key)
+            .sign_state_commitment(&honest_req, 10, &wrong_key)
             .unwrap();
         assert!(!fake_epoch_cap.verify_with_witness(
             &cert1,

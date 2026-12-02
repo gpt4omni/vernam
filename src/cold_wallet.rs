@@ -270,6 +270,50 @@ fn json_get_u64(map: &std::collections::BTreeMap<String, JsonVal>, key: &str) ->
     }
 }
 
+/// M-02: Strict type-checked optional string extractor that FAILS CLOSED if `key` is present with
+/// a non-string JSON type (preventing JSON type-confusion bypass of human-readable cross-checks!).
+fn json_opt_str_strict(
+    map: &std::collections::BTreeMap<String, JsonVal>,
+    key: &str,
+) -> Result<Option<String>, OtsError> {
+    match map.get(key) {
+        None => Ok(None),
+        Some(JsonVal::Str(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(OtsError::InvalidEncoding(format!(
+            "JSON field '{key}' has wrong type (expected string)"
+        ))),
+    }
+}
+
+/// M-02: Strict type-checked optional `u64` extractor that FAILS CLOSED if `key` is present with
+/// a non-integer JSON type (e.g. `"amount": "10"` or `"fee": null`).
+fn json_opt_u64_strict(
+    map: &std::collections::BTreeMap<String, JsonVal>,
+    key: &str,
+) -> Result<Option<u64>, OtsError> {
+    match map.get(key) {
+        None => Ok(None),
+        Some(JsonVal::U64(n)) => Ok(Some(*n)),
+        Some(_) => Err(OtsError::InvalidEncoding(format!(
+            "JSON field '{key}' has wrong type (expected unsigned integer)"
+        ))),
+    }
+}
+
+/// M-02: Strict type-checked optional nullable string extractor (for `note`: string or `null`).
+fn json_opt_nullable_str_strict(
+    map: &std::collections::BTreeMap<String, JsonVal>,
+    key: &str,
+) -> Result<Option<String>, OtsError> {
+    match map.get(key) {
+        None | Some(JsonVal::Null) => Ok(None),
+        Some(JsonVal::Str(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(OtsError::InvalidEncoding(format!(
+            "JSON field '{key}' has wrong type (expected string or null)"
+        ))),
+    }
+}
+
 fn sync_dir_strict(dir: &Path) -> Result<(), OtsError> {
     #[cfg(unix)]
     {
@@ -444,6 +488,8 @@ impl WatchOnlyWallet {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnsignedTxFile {
     pub tx: UnsignedTx,
+    /// Required signing [`AuthTier`] declared by the watch-only wallet header (H-02).
+    pub auth_tier: AuthTier,
     /// On-chain `min_unused_leaf` observed by the online watch node (backup-restore safety guard).
     pub min_unused_leaf: u32,
     pub note: Option<String>,
@@ -464,6 +510,7 @@ impl UnsignedTxFile {
             concat!(
                 "{{\n",
                 "  \"format\": \"vernam-unsigned-tx-v1\",\n",
+                "  \"auth_tier\": {},\n",
                 "  \"chain_id\": {},\n",
                 "  \"domain\": {},\n",
                 "  \"sender\": \"{}\",\n",
@@ -477,6 +524,7 @@ impl UnsignedTxFile {
                 "  \"note\": {}\n",
                 "}}\n"
             ),
+            self.auth_tier.to_u8(),
             self.tx.chain_id,
             self.tx.domain.to_u8(),
             self.tx.sender.to_bech32m(net),
@@ -493,52 +541,60 @@ impl UnsignedTxFile {
 
     pub fn from_json_str(json: &str) -> Result<Self, OtsError> {
         let map = parse_json_object(json)?;
-        let tx_hex = json_get_str(&map, "tx_hex")
+        let tx_hex = json_opt_str_strict(&map, "tx_hex")?
             .ok_or_else(|| OtsError::InvalidEncoding("missing 'tx_hex'".into()))?;
         let raw = hex_to_bytes(&tx_hex)?;
         let tx = UnsignedTx::from_signing_bytes(&raw)?;
-        let min_unused_raw = json_get_u64(&map, "min_unused_leaf")
+        let min_unused_raw = json_opt_u64_strict(&map, "min_unused_leaf")?
             .ok_or_else(|| OtsError::InvalidEncoding("missing 'min_unused_leaf'".into()))?;
         // H-08: Never silently truncate `u64 as u32` (prevents 2^32 -> 0 backup-guard bypass!).
         let min_unused_leaf = u32::try_from(min_unused_raw).map_err(|_| {
             OtsError::InvalidEncoding("min_unused_leaf exceeds u32::MAX".into())
         })?;
+        // H-02 & M-02: Parse & strictly type-check `auth_tier` (defaults to OtsHash only if absent).
+        let auth_tier = match json_opt_u64_strict(&map, "auth_tier")? {
+            Some(t) => AuthTier::from_u8(u8::try_from(t).map_err(|_| {
+                OtsError::InvalidEncoding("JSON 'auth_tier' out of range".into())
+            })?)
+            .ok_or_else(|| OtsError::InvalidEncoding("invalid JSON 'auth_tier'".into()))?,
+            None => AuthTier::OtsHash,
+        };
 
-        // M-04: Cross-validate ALL human-readable JSON fields against decoded `UnsignedTx` so
-        // a compromised online host cannot display benign fields while embedding a different `tx_hex`.
-        if let Some(cid) = json_get_u64(&map, "chain_id")
+        // M-02 / M-04: Strictly type-check and cross-validate ALL human-readable JSON fields
+        // against decoded `UnsignedTx` so wrong-typed deceptive values NEVER slip past validation!
+        if let Some(cid) = json_opt_u64_strict(&map, "chain_id")?
             && cid != tx.chain_id
         {
             return Err(OtsError::InvalidEncoding("JSON 'chain_id' mismatches 'tx_hex'".into()));
         }
-        if let Some(dom) = json_get_u64(&map, "domain")
+        if let Some(dom) = json_opt_u64_strict(&map, "domain")?
             && dom != tx.domain.to_u8() as u64
         {
             return Err(OtsError::InvalidEncoding("JSON 'domain' mismatches 'tx_hex'".into()));
         }
-        if let Some(amt) = json_get_u64(&map, "amount")
+        if let Some(amt) = json_opt_u64_strict(&map, "amount")?
             && amt != tx.amount
         {
             return Err(OtsError::InvalidEncoding("JSON 'amount' mismatches 'tx_hex'".into()));
         }
-        if let Some(fee) = json_get_u64(&map, "fee")
+        if let Some(fee) = json_opt_u64_strict(&map, "fee")?
             && fee != tx.fee
         {
             return Err(OtsError::InvalidEncoding("JSON 'fee' mismatches 'tx_hex'".into()));
         }
-        if let Some(nonce) = json_get_u64(&map, "nonce")
+        if let Some(nonce) = json_opt_u64_strict(&map, "nonce")?
             && nonce != tx.nonce
         {
             return Err(OtsError::InvalidEncoding("JSON 'nonce' mismatches 'tx_hex'".into()));
         }
-        if let Some(exp) = json_get_u64(&map, "expiry_height")
+        if let Some(exp) = json_opt_u64_strict(&map, "expiry_height")?
             && exp != tx.expiry_height
         {
             return Err(OtsError::InvalidEncoding(
                 "JSON 'expiry_height' mismatches 'tx_hex'".into(),
             ));
         }
-        if let Some(sender_s) = json_get_str(&map, "sender") {
+        if let Some(sender_s) = json_opt_str_strict(&map, "sender")? {
             let (s_net, s_addr) = VernamAddress::from_bech32m(&sender_s)?;
             if s_net.chain_id() != tx.chain_id {
                 return Err(OtsError::InvalidEncoding(
@@ -549,7 +605,7 @@ impl UnsignedTxFile {
                 return Err(OtsError::InvalidEncoding("JSON 'sender' mismatches 'tx_hex'".into()));
             }
         }
-        if let Some(recip_s) = json_get_str(&map, "recipient") {
+        if let Some(recip_s) = json_opt_str_strict(&map, "recipient")? {
             let (r_net, r_addr) = VernamAddress::from_bech32m(&recip_s)?;
             if r_net.chain_id() != tx.chain_id {
                 return Err(OtsError::InvalidEncoding(
@@ -563,9 +619,10 @@ impl UnsignedTxFile {
             }
         }
 
-        let note = json_get_str(&map, "note");
+        let note = json_opt_nullable_str_strict(&map, "note")?;
         Ok(Self {
             tx,
+            auth_tier,
             min_unused_leaf,
             note,
         })
@@ -656,26 +713,26 @@ impl SignedTxFile {
 
     pub fn from_json_str(json: &str) -> Result<Self, OtsError> {
         let map = parse_json_object(json)?;
-        let hex = json_get_str(&map, "signed_tx_hex")
+        let hex = json_opt_str_strict(&map, "signed_tx_hex")?
             .ok_or_else(|| OtsError::InvalidEncoding("missing 'signed_tx_hex'".into()))?;
         let raw = hex_to_bytes(&hex)?;
         let signed_tx = SignedTx::from_bytes(&raw)?;
-        // M-04: Cross-validate optional JSON metadata fields against decoded SignedTx.
-        if let Some(tier) = json_get_u64(&map, "auth_tier")
+        // M-02 / M-04: Strictly type-check and cross-validate JSON metadata fields against SignedTx.
+        if let Some(tier) = json_opt_u64_strict(&map, "auth_tier")?
             && tier != signed_tx.auth_tier().to_u8() as u64
         {
             return Err(OtsError::InvalidEncoding(
                 "JSON 'auth_tier' mismatches 'signed_tx_hex'".into(),
             ));
         }
-        if let Some(tx_hash_s) = json_get_str(&map, "tx_hash")
+        if let Some(tx_hash_s) = json_opt_str_strict(&map, "tx_hash")?
             && tx_hash_s.to_ascii_lowercase() != bytes_to_hex(&signed_tx.tx_hash())
         {
             return Err(OtsError::InvalidEncoding(
                 "JSON 'tx_hash' mismatches 'signed_tx_hex'".into(),
             ));
         }
-        if let Some(sender_s) = json_get_str(&map, "sender") {
+        if let Some(sender_s) = json_opt_str_strict(&map, "sender")? {
             let (s_net, s_addr) = VernamAddress::from_bech32m(&sender_s)?;
             if s_net.chain_id() != signed_tx.tx.chain_id || s_addr != signed_tx.tx.sender {
                 return Err(OtsError::InvalidEncoding(
@@ -683,7 +740,7 @@ impl SignedTxFile {
                 ));
             }
         }
-        if let Some(recip_s) = json_get_str(&map, "recipient") {
+        if let Some(recip_s) = json_opt_str_strict(&map, "recipient")? {
             let (r_net, r_addr) = VernamAddress::from_bech32m(&recip_s)?;
             if r_net.chain_id() != signed_tx.tx.chain_id || r_addr != signed_tx.tx.recipient {
                 return Err(OtsError::InvalidEncoding(
@@ -691,14 +748,14 @@ impl SignedTxFile {
                 ));
             }
         }
-        if let Some(amt) = json_get_u64(&map, "amount")
+        if let Some(amt) = json_opt_u64_strict(&map, "amount")?
             && amt != signed_tx.tx.amount
         {
             return Err(OtsError::InvalidEncoding(
                 "JSON 'amount' mismatches 'signed_tx_hex'".into(),
             ));
         }
-        if let Some(fee) = json_get_u64(&map, "fee")
+        if let Some(fee) = json_opt_u64_strict(&map, "fee")?
             && fee != signed_tx.tx.fee
         {
             return Err(OtsError::InvalidEncoding(
@@ -815,7 +872,13 @@ pub fn airgapped_keygen_ots(
     include_view_key_in_watch: bool,
 ) -> Result<(WatchOnlyWallet, PathBuf), OtsError> {
     let cold_dir = cold_dir.as_ref();
-    let ks = OtsKeystoreWal::create_offline(cold_dir, network, tree_height, passphrase)?;
+    let ks = OtsKeystoreWal::create_offline_with_tier(
+        cold_dir,
+        network,
+        tree_height,
+        AuthTier::OtsHash,
+        passphrase,
+    )?;
     let export = ks.export_watch_only(include_view_key_in_watch);
     let watch = WatchOnlyWallet {
         name: name.to_string(),
@@ -845,7 +908,15 @@ pub fn airgapped_keygen_hybrid(
     include_view_key_in_watch: bool,
 ) -> Result<(WatchOnlyWallet, PathBuf, UssVerifierExportBundle), OtsError> {
     let cold_dir = cold_dir.as_ref();
-    let ks = OtsKeystoreWal::create_offline(cold_dir, network, tree_height, passphrase)?;
+    // H-02: Persist `AuthTier::HybridDual` inside the MAC-authenticated header of `ots_keystore.bin`
+    // so even a restored backup missing `uss_slots.bin` can NEVER silently downgrade to `OtsHash`!
+    let ks = OtsKeystoreWal::create_offline_with_tier(
+        cold_dir,
+        network,
+        tree_height,
+        AuthTier::HybridDual,
+        passphrase,
+    )?;
     let export = ks.export_watch_only(include_view_key_in_watch);
 
     let uss_book_path = cold_dir.join("uss_slots.bin");
@@ -902,6 +973,7 @@ pub fn online_prepare_unsigned_tx(
     );
     let env = UnsignedTxFile {
         tx,
+        auth_tier: watch.auth_tier,
         min_unused_leaf,
         note,
     };
@@ -911,8 +983,11 @@ pub fn online_prepare_unsigned_tx(
 
 /// Step 3A (Air-Gapped): Sign an `UnsignedTxFile` offline (`AuthTier::OtsHash`) with WAL burn-before-sign.
 ///
-/// Fails closed with `AuthTierDowngrade` if `cold_dir` contains a `HybridDual` `uss_slots.bin`
-/// keystore so a HybridDual cold vault can never be downgraded to `OtsHash` (closing C-02).
+/// Fails closed with `AuthTierDowngrade` if:
+/// - `cold_dir` contains `uss_slots.bin`, OR
+/// - `ots_keystore.bin`'s MAC-authenticated header declares `AuthTier::HybridDual` (even if
+///   `uss_slots.bin` is missing after backup restore, closing H-02), OR
+/// - `UnsignedTxFile.auth_tier` requests `AuthTier::HybridDual` (closing H-02).
 pub fn airgapped_sign_tx_file(
     cold_dir: impl AsRef<Path>,
     passphrase: Option<&[u8]>,
@@ -927,7 +1002,19 @@ pub fn airgapped_sign_tx_file(
         });
     }
     let unsigned = UnsignedTxFile::load_json(unsigned_path)?;
+    if unsigned.auth_tier == AuthTier::HybridDual {
+        return Err(OtsError::AuthTierDowngrade {
+            required: AuthTier::HybridDual,
+            provided: AuthTier::OtsHash,
+        });
+    }
     let mut ks = OtsKeystoreWal::open(cold_dir, passphrase)?;
+    if ks.auth_tier() == AuthTier::HybridDual {
+        return Err(OtsError::AuthTierDowngrade {
+            required: AuthTier::HybridDual,
+            provided: AuthTier::OtsHash,
+        });
+    }
     let signed_tx = ks.sign_tx_crash_safe(&unsigned.tx, Some(unsigned.min_unused_leaf))?;
     let file = SignedTxFile { signed_tx };
     file.save_json(signed_out_path)?;
@@ -943,6 +1030,12 @@ pub fn airgapped_sign_hybrid_tx_file(
 ) -> Result<SignedTxFile, OtsError> {
     let cold_dir = cold_dir.as_ref();
     let unsigned = UnsignedTxFile::load_json(unsigned_path)?;
+    if unsigned.auth_tier == AuthTier::ItUss {
+        return Err(OtsError::AuthTierDowngrade {
+            required: unsigned.auth_tier,
+            provided: AuthTier::HybridDual,
+        });
+    }
     let mut ks = OtsKeystoreWal::open(cold_dir, passphrase)?;
     let mut uss_book = UssWalBook::open_encrypted(cold_dir.join("uss_slots.bin"), passphrase)?;
     let signed_tx =
@@ -996,62 +1089,62 @@ impl SessionDelegationFile {
 
     pub fn from_json_str(json: &str) -> Result<Self, OtsError> {
         let map = parse_json_object(json)?;
-        let hex = json_get_str(&map, "cert_hex")
+        let hex = json_opt_str_strict(&map, "cert_hex")?
             .ok_or_else(|| OtsError::InvalidEncoding("missing 'cert_hex'".into()))?;
         let raw = hex_to_bytes(&hex)?;
         let cert = SessionDelegationCert::from_bytes(&raw)
             .map_err(|e| OtsError::InvalidEncoding(e.to_string()))?;
-        // M-04: Cross-validate optional JSON metadata fields against decoded SessionDelegationCert.
-        if let Some(cid) = json_get_u64(&map, "chain_id")
+        // M-02 / M-04: Strictly type-check and cross-validate JSON metadata fields against cert.
+        if let Some(cid) = json_opt_u64_strict(&map, "chain_id")?
             && cid != cert.header.chain_id
         {
             return Err(OtsError::InvalidEncoding(
                 "JSON 'chain_id' mismatches 'cert_hex'".into(),
             ));
         }
-        if let Some(sid) = json_get_u64(&map, "shard_id")
+        if let Some(sid) = json_opt_u64_strict(&map, "shard_id")?
             && sid != cert.header.shard_id as u64
         {
             return Err(OtsError::InvalidEncoding(
                 "JSON 'shard_id' mismatches 'cert_hex'".into(),
             ));
         }
-        if let Some(es) = json_get_u64(&map, "epoch_start")
+        if let Some(es) = json_opt_u64_strict(&map, "epoch_start")?
             && es != cert.header.epoch_start
         {
             return Err(OtsError::InvalidEncoding(
                 "JSON 'epoch_start' mismatches 'cert_hex'".into(),
             ));
         }
-        if let Some(ee) = json_get_u64(&map, "epoch_end")
+        if let Some(ee) = json_opt_u64_strict(&map, "epoch_end")?
             && ee != cert.header.epoch_end
         {
             return Err(OtsError::InvalidEncoding(
                 "JSON 'epoch_end' mismatches 'cert_hex'".into(),
             ));
         }
-        if let Some(cap) = json_get_u64(&map, "max_spend_cap")
+        if let Some(cap) = json_opt_u64_strict(&map, "max_spend_cap")?
             && cap != cert.header.max_spend_cap
         {
             return Err(OtsError::InvalidEncoding(
                 "JSON 'max_spend_cap' mismatches 'cert_hex'".into(),
             ));
         }
-        if let Some(mseq) = json_get_u64(&map, "max_seq")
+        if let Some(mseq) = json_opt_u64_strict(&map, "max_seq")?
             && mseq != cert.header.max_seq
         {
             return Err(OtsError::InvalidEncoding(
                 "JSON 'max_seq' mismatches 'cert_hex'".into(),
             ));
         }
-        if let Some(lane) = json_get_u64(&map, "allowed_lane")
+        if let Some(lane) = json_opt_u64_strict(&map, "allowed_lane")?
             && lane != cert.header.allowed_lane.to_u8() as u64
         {
             return Err(OtsError::InvalidEncoding(
                 "JSON 'allowed_lane' mismatches 'cert_hex'".into(),
             ));
         }
-        if let Some(owner_s) = json_get_str(&map, "owner") {
+        if let Some(owner_s) = json_opt_str_strict(&map, "owner")? {
             let (o_net, o_addr) = VernamAddress::from_bech32m(&owner_s)?;
             if o_net.chain_id() != cert.header.chain_id || o_addr != cert.header.owner_address {
                 return Err(OtsError::InvalidEncoding(
@@ -1059,7 +1152,7 @@ impl SessionDelegationFile {
                 ));
             }
         }
-        if let Some(cert_id_s) = json_get_str(&map, "cert_id")
+        if let Some(cert_id_s) = json_opt_str_strict(&map, "cert_id")?
             && cert_id_s.to_ascii_lowercase() != bytes_to_hex(&cert.cert_id())
         {
             return Err(OtsError::InvalidEncoding(
@@ -1268,5 +1361,59 @@ mod tests {
             .cert
             .verify_offline(Network::Mainnet.chain_id(), 201)
             .is_err());
+    }
+
+    #[test]
+    fn test_h02_m02_cold_wallet_hybrid_downgrade_block_and_strict_json_types() {
+        let cold = TempDir::new("h02_cold");
+        let xfer = TempDir::new("h02_xfer");
+        let pw = b"hybrid-cold-pw";
+
+        let (watch, _wp, _uss_bundle) = airgapped_keygen_hybrid(
+            cold.path(),
+            "hyb_cold",
+            Network::Mainnet,
+            4,
+            UssParams::new(4, 3).unwrap(),
+            2,
+            Some(pw),
+            false,
+        )
+        .expect("hybrid keygen");
+
+        // Even if `uss_slots.bin` is deleted from a stale backup, `ots_keystore.bin` still pins
+        // AuthTier::HybridDual so `airgapped_sign_tx_file` MUST refuse to downgrade to OtsHash!
+        let _ = fs::remove_file(cold.path().join("uss_slots.bin"));
+
+        let recip = VernamAddress::from_bytes([0x88u8; 32]);
+        let uns_path = xfer.path().join("unsigned.json");
+        let sig_path = xfer.path().join("signed.json");
+        let uns = online_prepare_unsigned_tx(
+            &watch,
+            recip,
+            100,
+            10,
+            0,
+            500,
+            0,
+            None,
+            &uns_path,
+        )
+        .expect("prepare unsigned");
+        assert_eq!(uns.auth_tier, AuthTier::HybridDual);
+
+        assert!(matches!(
+            airgapped_sign_tx_file(cold.path(), Some(pw), &uns_path, &sig_path),
+            Err(OtsError::AuthTierDowngrade { .. })
+        ));
+
+        // M-02: JSON type confusion (string where integer expected) MUST fail closed!
+        let raw_json = fs::read_to_string(&uns_path).unwrap();
+        let confused_json = raw_json.replace("\"amount\": 100", "\"amount\": \"100\"");
+        assert_ne!(raw_json, confused_json);
+        assert!(matches!(
+            UnsignedTxFile::from_json_str(&confused_json),
+            Err(OtsError::InvalidEncoding(_))
+        ));
     }
 }

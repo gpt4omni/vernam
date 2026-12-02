@@ -100,6 +100,7 @@ impl SpdzWire8x {
     /// Local authenticated addition `[x] + [y]` across all `N` parties (0 communication).
     #[inline]
     pub fn add_in_place(&mut self, rhs: &Self) {
+        assert_eq!(self.val.len(), self.mac.len(), "SpdzWire8x self val/mac length mismatch");
         assert_eq!(self.val.len(), rhs.val.len(), "SpdzWire8x party count mismatch");
         assert_eq!(self.mac.len(), rhs.mac.len(), "SpdzWire8x mac count mismatch");
         for p in 0..self.val.len() {
@@ -111,12 +112,19 @@ impl SpdzWire8x {
     /// Local authenticated subtraction `[x] - [y]` across all `N` parties (0 communication).
     #[inline]
     pub fn sub_in_place(&mut self, rhs: &Self) {
+        assert_eq!(self.val.len(), self.mac.len(), "SpdzWire8x self val/mac length mismatch");
         assert_eq!(self.val.len(), rhs.val.len(), "SpdzWire8x party count mismatch");
         assert_eq!(self.mac.len(), rhs.mac.len(), "SpdzWire8x mac count mismatch");
         for p in 0..self.val.len() {
             self.val[p] = sub_mod_8x(&self.val[p], &rhs.val[p]);
             self.mac[p] = sub_mod_8x(&self.mac[p], &rhs.mac[p]);
         }
+    }
+
+    /// Returns `true` iff BOTH `val.len() == n` AND `mac.len() == n` (closing L-03).
+    #[inline]
+    pub fn is_valid_for_parties(&self, n: usize) -> bool {
+        self.val.len() == n && self.mac.len() == n
     }
 }
 
@@ -248,6 +256,7 @@ fn commit_reveal_joint_coin(domain: &[u8], num_parties: usize) -> Result<u128, T
     }
 
     let mut acc = 0u128;
+    let mut ok = true;
     for p in 0..num_parties {
         let (r, salt) = openings[p];
         let mut h = Sha3_256::new();
@@ -257,9 +266,18 @@ fn commit_reveal_joint_coin(domain: &[u8], num_parties: usize) -> Result<u128, T
         h.update(&r.to_le_bytes());
         h.update(&salt);
         if !ct_eq_32(&h.finalize(), &commits[p]) {
-            return Err(TurboSpdzError::GlobalMacCheckFailed);
+            ok = false;
+            break;
         }
         acc = add_mod(acc, r);
+    }
+    // L-05: Zeroize all temporary opening values and salts before returning.
+    for (r, salt) in &mut openings {
+        zeroize_u128(r);
+        zeroize_slice(salt);
+    }
+    if !ok {
+        return Err(TurboSpdzError::GlobalMacCheckFailed);
     }
     Ok(ct_nonzero_or_one(acc))
 }
@@ -293,6 +311,7 @@ fn commit_and_verify_mac_residuals_8x(
 
     // Phase 2: Verify every commitment opening and sum residuals in constant time.
     let mut residual = Field8x::ZERO;
+    let mut ok = true;
     for (p, sigma) in sigma_per_party.iter().enumerate() {
         let arr = sigma.to_u128_array();
         let mut h = Sha3_256::new();
@@ -304,9 +323,17 @@ fn commit_and_verify_mac_residuals_8x(
         }
         h.update(&salts[p]);
         if !ct_eq_32(&h.finalize(), &commits[p]) {
-            return Err(TurboSpdzError::GlobalMacCheckFailed);
+            ok = false;
+            break;
         }
         residual = add_mod_8x(&residual, sigma);
+    }
+    // L-05: Zeroize all temporary commitment salts before returning.
+    for salt in &mut salts {
+        zeroize_slice(salt);
+    }
+    if !ok {
+        return Err(TurboSpdzError::GlobalMacCheckFailed);
     }
 
     for &r in &residual.to_u128_array() {
@@ -456,10 +483,10 @@ impl TurboSpdzCommittee {
             return Err(TurboSpdzError::InvalidParameters("sacrifice challenge t == 0"));
         }
         let n = self.num_parties;
-        if target.a.num_parties() != n
-            || target.a_sq.num_parties() != n
-            || sac.a.num_parties() != n
-            || sac.a_sq.num_parties() != n
+        if !target.a.is_valid_for_parties(n)
+            || !target.a_sq.is_valid_for_parties(n)
+            || !sac.a.is_valid_for_parties(n)
+            || !sac.a_sq.is_valid_for_parties(n)
         {
             return Err(TurboSpdzError::InvalidParameters("square party count mismatch"));
         }
@@ -522,12 +549,12 @@ impl TurboSpdzCommittee {
             return Err(TurboSpdzError::InvalidParameters("sacrifice challenge t == 0"));
         }
         let n = self.num_parties;
-        if target.a.num_parties() != n
-            || target.b.num_parties() != n
-            || target.c.num_parties() != n
-            || sac.a.num_parties() != n
-            || sac.b.num_parties() != n
-            || sac.c.num_parties() != n
+        if !target.a.is_valid_for_parties(n)
+            || !target.b.is_valid_for_parties(n)
+            || !target.c.is_valid_for_parties(n)
+            || !sac.a.is_valid_for_parties(n)
+            || !sac.b.is_valid_for_parties(n)
+            || !sac.c.is_valid_for_parties(n)
         {
             return Err(TurboSpdzError::InvalidParameters("triple party count mismatch"));
         }
@@ -813,14 +840,12 @@ pub fn verify_and_apply_spdz_group8x(
             "mismatched bit width or square slice (requires 3*range_bits squares)",
         ));
     }
-    // M-09: Upfront party-count validation to eliminate OOB panics on malformed wires.
-    if sender_bal.num_parties() != n
-        || sender_bal.mac.len() != n
-        || recipient_bal.num_parties() != n
-        || recipient_bal.mac.len() != n
-        || blind_triple.a.num_parties() != n
-        || blind_triple.b.num_parties() != n
-        || blind_triple.c.num_parties() != n
+    // M-09 & L-03: Upfront `val.len() == n && mac.len() == n` validation on ALL wire inputs.
+    if !sender_bal.is_valid_for_parties(n)
+        || !recipient_bal.is_valid_for_parties(n)
+        || !blind_triple.a.is_valid_for_parties(n)
+        || !blind_triple.b.is_valid_for_parties(n)
+        || !blind_triple.c.is_valid_for_parties(n)
     {
         return Err(TurboSpdzError::InvalidParameters("wire party count mismatch"));
     }
@@ -830,12 +855,12 @@ pub fn verify_and_apply_spdz_group8x(
         .chain(group.r_bits.iter())
         .chain(group.recip_new_bits.iter())
     {
-        if bit.num_parties() != n || bit.mac.len() != n {
+        if !bit.is_valid_for_parties(n) {
             return Err(TurboSpdzError::InvalidParameters("bit wire party count mismatch"));
         }
     }
     for sq in &squares[..3 * w] {
-        if sq.a.num_parties() != n || sq.a_sq.num_parties() != n {
+        if !sq.a.is_valid_for_parties(n) || !sq.a_sq.is_valid_for_parties(n) {
             return Err(TurboSpdzError::InvalidParameters("beaver square party count mismatch"));
         }
     }
@@ -1541,15 +1566,20 @@ pub fn execute_parallel_spdz_transfers(
     }
     let w = committee.range_bits;
     let n = committee.num_parties;
-    // L-10: Validate ALL group & wire preconditions BEFORE reserving single-use Beaver cursors!
+    // L-10 & L-03: Validate ALL group & bit-wire preconditions (`val.len() == n && mac.len() == n`)
+    // BEFORE reserving any single-use Beaver cursors!
     for i in 0..g_count {
-        if sender_bals[i].num_parties() != n
-            || sender_bals[i].mac.len() != n
-            || recipient_bals[i].num_parties() != n
-            || recipient_bals[i].mac.len() != n
+        if !sender_bals[i].is_valid_for_parties(n)
+            || !recipient_bals[i].is_valid_for_parties(n)
             || groups[i].v_bits.len() != w
             || groups[i].r_bits.len() != w
             || groups[i].recip_new_bits.len() != w
+            || groups[i]
+                .v_bits
+                .iter()
+                .chain(groups[i].r_bits.iter())
+                .chain(groups[i].recip_new_bits.iter())
+                .any(|bit| !bit.is_valid_for_parties(n))
         {
             return Err(TurboSpdzError::InvalidParameters(
                 "parallel SPDZ group wire length or party count mismatch",
@@ -2017,5 +2047,33 @@ mod tests {
             Err(TurboSpdzError::GlobalMacCheckFailed),
             "C-01 regression: fresh post-opening mac_chi MUST catch 1-of-N corrupt validator forgery"
         );
+    }
+
+    #[test]
+    fn test_l03_malformed_wire_lengths_return_err_without_panic_or_cursor_advance() {
+        let committee = TurboSpdzCommittee::new(4, 16).unwrap();
+        let reservoir = SpdzBeaverReservoir::generate_for_tx_groups(&committee, 1);
+        let init_s = [1_000u64; 8];
+        let amts = [100u64; 8];
+        let mut s_bal = vec![committee.deal_wire8x(&Field8x::from_u128_array(init_s.map(|x| x as u128)))];
+        let mut r_bal = vec![committee.deal_wire8x(&Field8x::ZERO)];
+        let mut malformed_grp = SpdzTransferGroup8x::prepare(&committee, amts, init_s);
+        // Truncate `mac` slice so `mac.len() < val.len()`!
+        malformed_grp.v_bits[0].mac.pop();
+
+        assert!(matches!(
+            execute_parallel_spdz_transfers(
+                &committee,
+                &reservoir,
+                &mut s_bal,
+                &mut r_bal,
+                &[malformed_grp],
+                7,
+            ),
+            Err(TurboSpdzError::InvalidParameters(_))
+        ));
+        // Cursors MUST NOT advance on malformed wire rejection!
+        assert_eq!(reservoir.sq_cursor.load(Ordering::Relaxed), 0);
+        assert_eq!(reservoir.tr_cursor.load(Ordering::Relaxed), 0);
     }
 }

@@ -1,17 +1,53 @@
-//! Checked-math 21M `VRNM` hard supply cap, halving curve, and conservation invariant kernel
-//! (`no_std`, zero `unsafe`, panic-free).
+//! Checked-math `VRNM` smooth continuous decay curve, perpetual tail emission floor,
+//! 20% permanent fee burn, and exact conservation invariant kernel (`no_std`, zero `unsafe`,
+//! panic-free).
+//!
+//! Aligned bit-for-bit with `src/tokenomics.rs` (H-27):
+//! - Initial epoch subsidy: `50 VRNM` (`5_000_000_000 vern`)
+//! - Smooth per-epoch decay: `r_{e+1} = r_e * (1 - 2^-14)` via Q60 integer exponentiation
+//! - Perpetual security budget floor: `0.5 VRNM` (`50_000_000 vern`) (`TAIL_EMISSION_FLOOR`)
+//! - Permanent 20% fee burn (`DEFAULT_FEE_BURN_BPS = 2_000` / `10_000`)
+//! - Exact conservation across every transition:
+//!   `circulating_supply + total_burned == total_minted`
+//!   `liquid_supply + total_bonded == circulating_supply`
 
 /// Base unit subdivision: `1 VRNM = 100,000,000 vern`.
 pub const VERN_PER_VRNM: u64 = 100_000_000;
 
-/// Absolute hard supply cap: 21,000,000 VRNM (`2_100_000_000_000_000 vern`).
+/// Initial emission reference scale: 21,000,000 VRNM (`2_100_000_000_000_000 vern`).
 pub const MAX_SUPPLY: u64 = 21_000_000 * VERN_PER_VRNM;
 
-/// Epochs per halving era (`210,000`).
+/// Alias documenting `MAX_SUPPLY` as the initial emission reference scale.
+pub const INITIAL_EMISSION_REFERENCE: u64 = MAX_SUPPLY;
+
+/// Legacy halving era length retained as a reference constant.
 pub const EPOCHS_PER_HALVING: u64 = 210_000;
 
 /// Initial epoch subsidy: 50 VRNM (`5_000_000_000 vern`).
 pub const INITIAL_EPOCH_REWARD: u64 = 50 * VERN_PER_VRNM;
+
+/// Perpetual tail emission floor: 0.5 VRNM (`50_000_000 vern`) per epoch.
+pub const TAIL_EMISSION_FLOOR: u64 = 50_000_000;
+
+/// Integer fixed-point per-epoch smooth decay shift (`r_{e+1} = r_e * (1 - 2^-14)`).
+pub const SMOOTH_DECAY_SHIFT: u32 = 14;
+
+/// Fixed-point Q60 scale (`2^60`) used for overflow-free deterministic integer exponentiation.
+const SMOOTH_DECAY_Q60_SCALE: u128 = 1u128 << 60;
+
+/// Single-epoch Q60 decay multiplier (`1 - 2^-14` in Q60).
+const SMOOTH_DECAY_Q60_STEP: u128 =
+    SMOOTH_DECAY_Q60_SCALE - (SMOOTH_DECAY_Q60_SCALE >> SMOOTH_DECAY_SHIFT);
+
+/// Epoch beyond which `(1 - 2^-14)^epoch * INITIAL_EPOCH_REWARD` is guaranteed below
+/// `TAIL_EMISSION_FLOOR` (`ln(100) * 2^14 ~= 75_451` epochs).
+pub const SMOOTH_TAIL_REACHED_EPOCH: u64 = 80_000;
+
+/// Basis-point denominator (100% = 10,000 bps).
+pub const BPS_DENOMINATOR: u16 = 10_000;
+
+/// Default fee burn ratio: 20% permanently burned (`2_000` bps), 80% distributed to validators.
+pub const DEFAULT_FEE_BURN_BPS: u16 = 2_000;
 
 /// Errors produced by supply accounting transitions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,38 +59,88 @@ pub enum SupplyError {
     ConservationViolation,
 }
 
-/// Deterministic halving curve subsidy in `vern` for `epoch`.
+/// Deterministic integer-only Q60 exponentiation `(1 - 2^-14)^exp` (zero floating point,
+/// zero overflow, O(log exp) worst-case, O(1) once tail floor is reached).
 #[inline]
-pub const fn epoch_reward(epoch: u64) -> u64 {
-    let halvings = epoch / EPOCHS_PER_HALVING;
-    if halvings >= 64 {
-        0
+const fn smooth_decay_factor_q60(epoch: u64) -> u128 {
+    if epoch == 0 {
+        return SMOOTH_DECAY_Q60_SCALE;
+    }
+    if epoch >= SMOOTH_TAIL_REACHED_EPOCH {
+        return 0;
+    }
+    let mut acc: u128 = SMOOTH_DECAY_Q60_SCALE;
+    let mut base: u128 = SMOOTH_DECAY_Q60_STEP;
+    let mut exp: u64 = epoch;
+    while exp > 0 {
+        if (exp & 1) == 1 {
+            acc = (acc * base) >> 60;
+        }
+        base = (base * base) >> 60;
+        exp >>= 1;
+    }
+    acc
+}
+
+/// Deterministic integer-only smooth continuous decay epoch reward with perpetual
+/// `0.5 VRNM` (`TAIL_EMISSION_FLOOR`) security budget floor.
+#[inline]
+pub const fn smooth_epoch_reward(epoch: u64) -> u64 {
+    if epoch == 0 {
+        return INITIAL_EPOCH_REWARD;
+    }
+    if epoch >= SMOOTH_TAIL_REACHED_EPOCH {
+        return TAIL_EMISSION_FLOOR;
+    }
+    let factor = smooth_decay_factor_q60(epoch);
+    let decayed = (((INITIAL_EPOCH_REWARD as u128) * factor) >> 60) as u64;
+    if decayed < TAIL_EMISSION_FLOOR {
+        TAIL_EMISSION_FLOOR
     } else {
-        INITIAL_EPOCH_REWARD >> halvings
+        decayed
     }
 }
 
-/// Exact total scheduled issuance across all halving eras (strictly `< MAX_SUPPLY`).
+/// Canonical epoch issuance in `vern`: delegates directly to [`smooth_epoch_reward`].
+#[inline]
+pub const fn epoch_reward(epoch: u64) -> u64 {
+    smooth_epoch_reward(epoch)
+}
+
+/// Cumulative smooth-decay issuance over the initial transition window
+/// `0..SMOOTH_TAIL_REACHED_EPOCH` before steady-state perpetual `TAIL_EMISSION_FLOOR`.
 pub const fn total_scheduled_issuance() -> u64 {
-    let mut total = 0u64;
-    let mut era = 0u64;
-    while era < 64 {
-        let per_epoch = INITIAL_EPOCH_REWARD >> era;
-        if per_epoch == 0 {
-            break;
-        }
-        total += per_epoch * EPOCHS_PER_HALVING;
-        era += 1;
+    let mut total: u64 = 0;
+    let mut ep: u64 = 0;
+    while ep < SMOOTH_TAIL_REACHED_EPOCH {
+        total = total.saturating_add(smooth_epoch_reward(ep));
+        ep += 1;
     }
     total
+}
+
+/// Upper bound on cumulative minted supply at `epoch` (`MAX_SUPPLY` initial reference plus
+/// perpetual `TAIL_EMISSION_FLOOR` allowance per elapsed epoch).
+#[inline]
+pub const fn max_cumulative_supply_at_epoch(epoch: u64) -> u64 {
+    MAX_SUPPLY.saturating_add(epoch.saturating_mul(TAIL_EMISSION_FLOOR))
+}
+
+/// Split a transaction fee into `(burned_amount, validator_reward_amount)` using the canonical
+/// permanent 20% fee burn (`DEFAULT_FEE_BURN_BPS = 2_000` / `10_000`).
+#[inline]
+pub const fn split_fee_burn(fee_amount: u64) -> (u64, u64) {
+    let burned = (((fee_amount as u128) * (DEFAULT_FEE_BURN_BPS as u128))
+        / (BPS_DENOMINATOR as u128)) as u64;
+    (burned, fee_amount - burned)
 }
 
 /// Pure checked-math VRNM supply conservation state.
 ///
 /// Invariants preserved across every transition:
-/// 1. `total_minted <= MAX_SUPPLY`
-/// 2. `circulating_supply + total_burned == total_minted`
-/// 3. `liquid_supply + total_bonded == circulating_supply`
+/// 1. `circulating_supply + total_burned == total_minted`
+/// 2. `liquid_supply + total_bonded == circulating_supply`
+/// 3. `total_minted <= max_cumulative_supply_at_epoch(epoch)` on epoch-bound mints
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SupplyLedger {
     pub total_minted: u64,
@@ -76,11 +162,8 @@ impl SupplyLedger {
         }
     }
 
-    /// Explicitly verify all three supply conservation invariants.
+    /// Explicitly verify exact supply conservation invariants.
     pub const fn check_invariants(&self) -> Result<(), SupplyError> {
-        if self.total_minted > MAX_SUPPLY {
-            return Err(SupplyError::SupplyCapExceeded);
-        }
         let Some(minted_check) = self.circulating_supply.checked_add(self.total_burned) else {
             return Err(SupplyError::ArithmeticOverflow);
         };
@@ -96,14 +179,23 @@ impl SupplyLedger {
         Ok(())
     }
 
-    /// Mint the halving-schedule epoch subsidy into `liquid_supply`, enforcing `<= MAX_SUPPLY`.
+    /// Explicitly verify exact conservation AND the epoch-indexed cumulative supply ceiling.
+    pub const fn check_invariants_at_epoch(&self, epoch: u64) -> Result<(), SupplyError> {
+        if self.total_minted > max_cumulative_supply_at_epoch(epoch) {
+            return Err(SupplyError::SupplyCapExceeded);
+        }
+        self.check_invariants()
+    }
+
+    /// Mint the smooth-decay epoch subsidy (with permanent `TAIL_EMISSION_FLOOR`) into
+    /// `liquid_supply`, enforcing `<= max_cumulative_supply_at_epoch(epoch)` and exact conservation.
     pub fn mint_epoch(&mut self, epoch: u64) -> Result<u64, SupplyError> {
         let subsidy = epoch_reward(epoch);
         let new_minted = self
             .total_minted
             .checked_add(subsidy)
             .ok_or(SupplyError::ArithmeticOverflow)?;
-        if new_minted > MAX_SUPPLY {
+        if new_minted > max_cumulative_supply_at_epoch(epoch) {
             return Err(SupplyError::SupplyCapExceeded);
         }
         let new_circ = self
@@ -118,8 +210,19 @@ impl SupplyLedger {
         self.total_minted = new_minted;
         self.circulating_supply = new_circ;
         self.liquid_supply = new_liquid;
-        self.check_invariants()?;
+        self.check_invariants_at_epoch(epoch)?;
         Ok(subsidy)
+    }
+
+    /// Apply a transaction fee from `liquid_supply`, permanently burning 20% and returning
+    /// `(burned, validator_share)` while preserving exact `circulating + burned == minted`.
+    pub fn apply_fee_burn(&mut self, fee_amount: u64) -> Result<(u64, u64), SupplyError> {
+        if self.liquid_supply < fee_amount {
+            return Err(SupplyError::InsufficientLiquidSupply);
+        }
+        let (burned, validator_share) = split_fee_burn(fee_amount);
+        self.burn_from_liquid(burned)?;
+        Ok((burned, validator_share))
     }
 
     /// Lock `amount` vern from `liquid_supply` into `total_bonded`.
@@ -204,19 +307,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_halving_curve_hard_cap_and_conservation() {
+    fn test_smooth_decay_tail_floor_fee_burn_and_conservation() {
         assert_eq!(epoch_reward(0), 50 * VERN_PER_VRNM);
-        assert_eq!(epoch_reward(EPOCHS_PER_HALVING), 25 * VERN_PER_VRNM);
-        assert_eq!(epoch_reward(EPOCHS_PER_HALVING * 2), (25 * VERN_PER_VRNM) / 2);
-        assert_eq!(epoch_reward(EPOCHS_PER_HALVING * 64), 0);
-        assert!(total_scheduled_issuance() <= MAX_SUPPLY);
-        assert!(total_scheduled_issuance() > 20_999_999 * VERN_PER_VRNM);
+        // Smooth decay starts immediately at epoch 1 (matching src/tokenomics.rs bit-for-bit).
+        let ep1 = epoch_reward(1);
+        assert!(ep1 < INITIAL_EPOCH_REWARD);
+        assert!(ep1 > 49_9900_0000);
+        // Strictly monotonic non-increasing down to permanent 0.5 VRNM TAIL_EMISSION_FLOOR.
+        let ep1000 = epoch_reward(1_000);
+        let ep10000 = epoch_reward(10_000);
+        assert!(ep1000 < ep1);
+        assert!(ep10000 < ep1000);
+        assert_eq!(epoch_reward(SMOOTH_TAIL_REACHED_EPOCH), TAIL_EMISSION_FLOOR);
+        assert_eq!(epoch_reward(EPOCHS_PER_HALVING * 64), TAIL_EMISSION_FLOOR);
+        assert!(total_scheduled_issuance() > 0);
 
         let mut ledger = SupplyLedger::new();
         let minted = ledger.mint_epoch(0).unwrap();
         assert_eq!(minted, 50 * VERN_PER_VRNM);
         ledger.bond(20 * VERN_PER_VRNM).unwrap();
-        ledger.burn_from_liquid(5 * VERN_PER_VRNM).unwrap();
+        // Permanent 20% fee burn check.
+        let (burned_fee, val_fee) = ledger.apply_fee_burn(10 * VERN_PER_VRNM).unwrap();
+        assert_eq!(burned_fee, 2 * VERN_PER_VRNM);
+        assert_eq!(val_fee, 8 * VERN_PER_VRNM);
+        ledger.burn_from_liquid(3 * VERN_PER_VRNM).unwrap();
         ledger.slash_and_burn_bond(10 * VERN_PER_VRNM).unwrap();
         ledger.unbond(10 * VERN_PER_VRNM).unwrap();
 
@@ -226,8 +340,9 @@ mod tests {
         assert_eq!(ledger.total_bonded, 0);
         assert_eq!(ledger.liquid_supply, 35 * VERN_PER_VRNM);
         assert!(ledger.check_invariants().is_ok());
+        assert!(ledger.check_invariants_at_epoch(0).is_ok());
 
-        // Attempting to exceed MAX_SUPPLY fails cleanly without mutating state.
+        // Attempting to exceed epoch-indexed cumulative supply ceiling fails cleanly without mutating state.
         let mut near_cap = SupplyLedger {
             total_minted: MAX_SUPPLY - 1,
             circulating_supply: MAX_SUPPLY - 1,
@@ -237,6 +352,20 @@ mod tests {
         };
         assert_eq!(near_cap.mint_epoch(0), Err(SupplyError::SupplyCapExceeded));
         assert_eq!(near_cap.total_minted, MAX_SUPPLY - 1);
+
+        // At epoch >= 1, perpetual tail emission allowance raises the epoch ceiling smoothly.
+        let mut tail_ledger = SupplyLedger {
+            total_minted: MAX_SUPPLY,
+            circulating_supply: MAX_SUPPLY,
+            total_burned: 0,
+            total_bonded: 0,
+            liquid_supply: MAX_SUPPLY,
+        };
+        let tail_minted = tail_ledger.mint_epoch(SMOOTH_TAIL_REACHED_EPOCH).unwrap();
+        assert_eq!(tail_minted, TAIL_EMISSION_FLOOR);
+        assert!(tail_ledger
+            .check_invariants_at_epoch(SMOOTH_TAIL_REACHED_EPOCH)
+            .is_ok());
     }
 }
 
@@ -249,11 +378,13 @@ mod proofs {
         let mut ledger = SupplyLedger::new();
         let epoch: u64 = kani::any();
         let bond_amt: u64 = kani::any();
+        let fee_amt: u64 = kani::any();
         let burn_amt: u64 = kani::any();
         let slash_amt: u64 = kani::any();
 
         let _ = ledger.mint_epoch(epoch);
         let _ = ledger.bond(bond_amt);
+        let _ = ledger.apply_fee_burn(fee_amt);
         let _ = ledger.burn_from_liquid(burn_amt);
         let _ = ledger.slash_and_burn_bond(slash_amt);
         assert!(ledger.check_invariants().is_ok());

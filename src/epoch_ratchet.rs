@@ -25,6 +25,7 @@
 //!
 //! Zero external crates.
 
+use std::borrow::Borrow;
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -93,6 +94,33 @@ pub struct RatchetedSpdzEpoch {
     pub receipt: EpochRatchetReceipt,
 }
 
+/// Non-destructive abort result returned by `try_ratchet_*` / `try_handover_*` (closing H-06):
+/// returns full ownership of the untouched live `old_engine` and `old_slots` so an aborted
+/// ratchet or handover NEVER destroys live balances or MAC keys!
+pub struct RatchetAbort {
+    pub error: RatchetError,
+    pub old_engine: SpdzProtocolEngine,
+    pub old_slots: Vec<AuthValue>,
+}
+
+impl fmt::Debug for RatchetAbort {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RatchetAbort")
+            .field("error", &self.error)
+            .field("old_num_parties", &self.old_engine.num_parties())
+            .field("old_slots_len", &self.old_slots.len())
+            .finish()
+    }
+}
+
+impl fmt::Display for RatchetAbort {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "RatchetAbort({})", self.error)
+    }
+}
+
+impl std::error::Error for RatchetAbort {}
+
 /// Stateful Epoch Ratchet Coordinator managing mobile-adversary SPDZ key/share rotation.
 pub struct EpochRatchetEngine {
     current_epoch: u64,
@@ -140,19 +168,33 @@ impl EpochRatchetEngine {
     /// - Verifies BOTH `new_slots` under `new_engine` AND cross-epoch conservation against
     ///   `old_engine`/`slots` via a single `[rho]`-blinded Schwartz-Zippel RLC BEFORE dropping
     ///   `old_engine` and `slots` (H-16: no premature state wipe on abort!).
-    /// M-07: Execute a full epoch ratchet (`e -> e + 1`) on **epoch-bound** slots dealt via
-    /// [`Self::deal_epoch_bound_slot`], automatically shifting every slot plaintext by
-    /// `delta_beta = epoch_binding_offset(e + 1) - epoch_binding_offset(e) (mod P)` and updating
-    /// MAC shares by `alpha_{e+1, i} * delta_beta`, then verifying exact shifted cross-epoch
-    /// equivalence so even zero-value slots remain permanently non-replayable across epochs!
-    pub fn ratchet_epoch_bound_spdz_epoch<C: SpdzCommitmentScheme>(
+    /// Explicitly retire and volatile-zeroize a superseded epoch's `SpdzProtocolEngine` and
+    /// `AuthValue` slots ONLY AFTER durable commit of the replacement epoch (H-06).
+    #[inline]
+    pub fn retire_old_epoch(old_engine: SpdzProtocolEngine, old_slots: Vec<AuthValue>) {
+        drop(old_slots);
+        drop(old_engine);
+    }
+
+    /// M-07 / H-06: Execute a non-destructive epoch ratchet (`e -> e + 1`) on **epoch-bound**
+    /// slots dealt via [`Self::deal_epoch_bound_slot`].
+    ///
+    /// Accepts borrowed `&SpdzProtocolEngine` / `&[AuthValue]` (via `Borrow`/`AsRef`) so ANY
+    /// abort (`GlobalMacCheckAbort`, short triples, etc.) leaves live balances and MAC keys
+    /// 100% intact! Call [`Self::retire_old_epoch`] explicitly only after durable commit.
+    pub fn ratchet_epoch_bound_spdz_epoch<C, E, S>(
         &mut self,
         session_id: u64,
-        old_engine: SpdzProtocolEngine,
-        slots: Vec<AuthValue>,
+        old_engine: E,
+        slots: S,
         beaver_triples: Vec<AuthBeaverTriple>,
         commit_scheme: &C,
-    ) -> Result<RatchetedSpdzEpoch, RatchetError> {
+    ) -> Result<RatchetedSpdzEpoch, RatchetError>
+    where
+        C: SpdzCommitmentScheme,
+        E: Borrow<SpdzProtocolEngine>,
+        S: AsRef<[AuthValue]>,
+    {
         let old_epoch = self.current_epoch;
         let new_epoch = old_epoch
             .checked_add(1)
@@ -163,19 +205,48 @@ impl EpochRatchetEngine {
         );
         self.ratchet_spdz_epoch_inner(
             session_id,
-            old_engine,
-            slots,
+            old_engine.borrow(),
+            slots.as_ref(),
             beaver_triples,
             delta_beta,
             commit_scheme,
         )
     }
 
-    fn ratchet_spdz_epoch_inner<C: SpdzCommitmentScheme>(
+    /// Ownership-preserving epoch-bound ratchet (H-06): returns untouched `(old_engine, slots)`
+    /// inside [`RatchetAbort`] on ANY error, and zeroizes old state ONLY on `Ok`.
+    pub fn try_ratchet_epoch_bound_spdz_epoch<C: SpdzCommitmentScheme>(
         &mut self,
         session_id: u64,
         old_engine: SpdzProtocolEngine,
         slots: Vec<AuthValue>,
+        beaver_triples: Vec<AuthBeaverTriple>,
+        commit_scheme: &C,
+    ) -> Result<RatchetedSpdzEpoch, Box<RatchetAbort>> {
+        match self.ratchet_epoch_bound_spdz_epoch(
+            session_id,
+            &old_engine,
+            &slots,
+            beaver_triples,
+            commit_scheme,
+        ) {
+            Ok(ratcheted) => {
+                Self::retire_old_epoch(old_engine, slots);
+                Ok(ratcheted)
+            }
+            Err(error) => Err(Box::new(RatchetAbort {
+                error,
+                old_engine,
+                old_slots: slots,
+            })),
+        }
+    }
+
+    fn ratchet_spdz_epoch_inner<C: SpdzCommitmentScheme>(
+        &mut self,
+        session_id: u64,
+        old_engine: &SpdzProtocolEngine,
+        slots: &[AuthValue],
         mut beaver_triples: Vec<AuthBeaverTriple>,
         slot_shift: u128,
         commit_scheme: &C,
@@ -281,11 +352,11 @@ impl EpochRatchetEngine {
         }
 
         // 3. Verify BOTH `new_slots` under `new_engine` AND exact shifted cross-epoch blinded RLC
-        //    equivalence against `old_engine`/`slots` BEFORE dropping/zeroizing old state!
+        //    equivalence against `old_engine`/`slots` BEFORE committing the epoch transition!
         Self::verify_cross_epoch_equivalence_with_shift(
             sid,
-            &old_engine,
-            &slots,
+            old_engine,
+            slots,
             &new_engine,
             &new_slots,
             slot_shift,
@@ -294,8 +365,6 @@ impl EpochRatchetEngine {
 
         drop(delta_alpha_auth);
         drop(beaver_triples);
-        drop(slots);
-        drop(old_engine);
 
         self.current_epoch = new_epoch;
         let slots_ratcheted = new_slots.len();
@@ -314,28 +383,69 @@ impl EpochRatchetEngine {
         })
     }
 
-    pub fn ratchet_spdz_epoch<C: SpdzCommitmentScheme>(
+    /// Non-destructive SPDZ epoch ratchet (H-06): accepts `&SpdzProtocolEngine` / `&[AuthValue]`
+    /// (via `Borrow`/`AsRef`) so any abort leaves live balances and MAC keys 100% intact!
+    pub fn ratchet_spdz_epoch<C, E, S>(
+        &mut self,
+        session_id: u64,
+        old_engine: E,
+        slots: S,
+        beaver_triples: Vec<AuthBeaverTriple>,
+        commit_scheme: &C,
+    ) -> Result<RatchetedSpdzEpoch, RatchetError>
+    where
+        C: SpdzCommitmentScheme,
+        E: Borrow<SpdzProtocolEngine>,
+        S: AsRef<[AuthValue]>,
+    {
+        self.ratchet_spdz_epoch_inner(
+            session_id,
+            old_engine.borrow(),
+            slots.as_ref(),
+            beaver_triples,
+            0,
+            commit_scheme,
+        )
+    }
+
+    /// Ownership-preserving SPDZ epoch ratchet (H-06): returns untouched `(old_engine, slots)`
+    /// inside [`RatchetAbort`] on ANY error, and zeroizes old state ONLY on `Ok`.
+    pub fn try_ratchet_spdz_epoch<C: SpdzCommitmentScheme>(
         &mut self,
         session_id: u64,
         old_engine: SpdzProtocolEngine,
         slots: Vec<AuthValue>,
         beaver_triples: Vec<AuthBeaverTriple>,
         commit_scheme: &C,
-    ) -> Result<RatchetedSpdzEpoch, RatchetError> {
-        self.ratchet_spdz_epoch_inner(session_id, old_engine, slots, beaver_triples, 0, commit_scheme)
+    ) -> Result<RatchetedSpdzEpoch, Box<RatchetAbort>> {
+        match self.ratchet_spdz_epoch(session_id, &old_engine, &slots, beaver_triples, commit_scheme)
+        {
+            Ok(ratcheted) => {
+                Self::retire_old_epoch(old_engine, slots);
+                Ok(ratcheted)
+            }
+            Err(error) => Err(Box::new(RatchetAbort {
+                error,
+                old_engine,
+                old_slots: slots,
+            })),
+        }
     }
 
-    /// M-07: Glass-Break committee handover for **epoch-bound** slots dealt via
-    /// [`Self::deal_epoch_bound_slot`], applying the `beta_{e+1} - beta_e` epoch shift and
-    /// verifying shifted cross-epoch conservation.
-    pub fn handover_epoch_bound_spdz_committee<C: SpdzCommitmentScheme>(
+    /// M-07 / H-06: Non-destructive Glass-Break committee handover for **epoch-bound** slots.
+    pub fn handover_epoch_bound_spdz_committee<C, E, S>(
         &mut self,
         session_id: u64,
-        old_engine: SpdzProtocolEngine,
-        old_slots: Vec<AuthValue>,
+        old_engine: E,
+        old_slots: S,
         new_num_parties: usize,
         commit_scheme: &C,
-    ) -> Result<RatchetedSpdzEpoch, RatchetError> {
+    ) -> Result<RatchetedSpdzEpoch, RatchetError>
+    where
+        C: SpdzCommitmentScheme,
+        E: Borrow<SpdzProtocolEngine>,
+        S: AsRef<[AuthValue]>,
+    {
         let old_epoch = self.current_epoch;
         let new_epoch = old_epoch
             .checked_add(1)
@@ -346,19 +456,48 @@ impl EpochRatchetEngine {
         );
         self.handover_spdz_committee_inner(
             session_id,
-            old_engine,
-            old_slots,
+            old_engine.borrow(),
+            old_slots.as_ref(),
             new_num_parties,
             delta_beta,
             commit_scheme,
         )
     }
 
-    fn handover_spdz_committee_inner<C: SpdzCommitmentScheme>(
+    /// Ownership-preserving epoch-bound committee handover (H-06): returns untouched
+    /// `(old_engine, old_slots)` inside [`RatchetAbort`] on ANY error.
+    pub fn try_handover_epoch_bound_spdz_committee<C: SpdzCommitmentScheme>(
         &mut self,
         session_id: u64,
         old_engine: SpdzProtocolEngine,
         old_slots: Vec<AuthValue>,
+        new_num_parties: usize,
+        commit_scheme: &C,
+    ) -> Result<RatchetedSpdzEpoch, Box<RatchetAbort>> {
+        match self.handover_epoch_bound_spdz_committee(
+            session_id,
+            &old_engine,
+            &old_slots,
+            new_num_parties,
+            commit_scheme,
+        ) {
+            Ok(ratcheted) => {
+                Self::retire_old_epoch(old_engine, old_slots);
+                Ok(ratcheted)
+            }
+            Err(error) => Err(Box::new(RatchetAbort {
+                error,
+                old_engine,
+                old_slots,
+            })),
+        }
+    }
+
+    fn handover_spdz_committee_inner<C: SpdzCommitmentScheme>(
+        &mut self,
+        session_id: u64,
+        old_engine: &SpdzProtocolEngine,
+        old_slots: &[AuthValue],
         new_num_parties: usize,
         slot_shift: u128,
         commit_scheme: &C,
@@ -372,13 +511,13 @@ impl EpochRatchetEngine {
             return Err(RatchetError::EmptyCommittee);
         }
 
-        Self::verify_blinded_rlc_under_engine(session_id, &old_engine, &old_slots, commit_scheme)?;
+        Self::verify_blinded_rlc_under_engine(session_id, old_engine, old_slots, commit_scheme)?;
 
         let new_cfg = SpdzCommitteeConfig::new(new_num_parties, old_engine.config().range_bits)?;
         let new_engine = SpdzProtocolEngine::new(new_cfg)?;
 
         let mut new_slots = Vec::with_capacity(old_slots.len());
-        for slot in &old_slots {
+        for slot in old_slots {
             if slot.len() != old_n {
                 return Err(RatchetError::Spdz(SpdzError::PartyMismatch));
             }
@@ -392,16 +531,13 @@ impl EpochRatchetEngine {
 
         Self::verify_cross_epoch_equivalence_with_shift(
             session_id.wrapping_add(100),
-            &old_engine,
-            &old_slots,
+            old_engine,
+            old_slots,
             &new_engine,
             &new_slots,
             slot_shift,
             commit_scheme,
         )?;
-
-        drop(old_slots);
-        drop(old_engine);
 
         self.current_epoch = new_epoch;
         let slots_ratcheted = new_slots.len();
@@ -420,22 +556,59 @@ impl EpochRatchetEngine {
         })
     }
 
-    pub fn handover_spdz_committee<C: SpdzCommitmentScheme>(
+    /// Non-destructive Glass-Break SPDZ committee handover (H-06): accepts `&SpdzProtocolEngine`
+    /// and `&[AuthValue]` (via `Borrow`/`AsRef`) so any abort leaves live state 100% intact!
+    pub fn handover_spdz_committee<C, E, S>(
+        &mut self,
+        session_id: u64,
+        old_engine: E,
+        old_slots: S,
+        new_num_parties: usize,
+        commit_scheme: &C,
+    ) -> Result<RatchetedSpdzEpoch, RatchetError>
+    where
+        C: SpdzCommitmentScheme,
+        E: Borrow<SpdzProtocolEngine>,
+        S: AsRef<[AuthValue]>,
+    {
+        self.handover_spdz_committee_inner(
+            session_id,
+            old_engine.borrow(),
+            old_slots.as_ref(),
+            new_num_parties,
+            0,
+            commit_scheme,
+        )
+    }
+
+    /// Ownership-preserving Glass-Break SPDZ committee handover (H-06): returns untouched
+    /// `(old_engine, old_slots)` inside [`RatchetAbort`] on ANY error, and zeroizes old state
+    /// ONLY on `Ok`.
+    pub fn try_handover_spdz_committee<C: SpdzCommitmentScheme>(
         &mut self,
         session_id: u64,
         old_engine: SpdzProtocolEngine,
         old_slots: Vec<AuthValue>,
         new_num_parties: usize,
         commit_scheme: &C,
-    ) -> Result<RatchetedSpdzEpoch, RatchetError> {
-        self.handover_spdz_committee_inner(
+    ) -> Result<RatchetedSpdzEpoch, Box<RatchetAbort>> {
+        match self.handover_spdz_committee(
             session_id,
-            old_engine,
-            old_slots,
+            &old_engine,
+            &old_slots,
             new_num_parties,
-            0,
             commit_scheme,
-        )
+        ) {
+            Ok(ratcheted) => {
+                Self::retire_old_epoch(old_engine, old_slots);
+                Ok(ratcheted)
+            }
+            Err(error) => Err(Box::new(RatchetAbort {
+                error,
+                old_engine,
+                old_slots,
+            })),
+        }
     }
 
     /// H-16 / M-07: Zero-leak cross-epoch blinded RLC equivalence check proving BOTH that every
@@ -957,6 +1130,67 @@ mod tests {
             EpochRatchetEngine::verify_epoch_bound_slot(3211, 3, &r_e3.engine, &r_e3.slots[1], &commit)
                 .unwrap(),
             12_345
+        );
+    }
+
+    #[test]
+    fn test_h06_aborted_ratchet_and_handover_preserve_live_balances_and_mac_keys() {
+        let cfg = SpdzCommitteeConfig::default_for_parties(4).unwrap();
+        let old_engine = SpdzProtocolEngine::new(cfg).unwrap();
+        let commit = ItCwCommitmentScheme::new_random();
+        let old_slots = vec![
+            old_engine.deal_secret(42_000).unwrap(),
+            old_engine.deal_secret(13_370).unwrap(),
+        ];
+
+        // 1. Aborted `ratchet_spdz_epoch` (corrupt Beaver triple c != a*b) using borrowed
+        // `&old_engine, &old_slots` MUST leave `old_engine` and `old_slots` 100% intact!
+        let mut bad_triples = vec![
+            old_engine.generate_beaver_triple().unwrap(),
+            old_engine.generate_beaver_triple().unwrap(),
+        ];
+        bad_triples[0].c.shares_mut()[1].value =
+            crate::field::add_mod(bad_triples[0].c.shares()[1].value, 999);
+
+        let mut ratchet = EpochRatchetEngine::new(7);
+        let err = match ratchet.ratchet_spdz_epoch(4000, &old_engine, &old_slots, bad_triples, &commit) {
+            Ok(_) => panic!("corrupt triple must abort ratchet"),
+            Err(e) => e,
+        };
+        assert!(matches!(err, RatchetError::Blame(_)));
+        assert_eq!(ratchet.current_epoch(), 7);
+
+        // Live balances & MAC keys MUST still open & verify cleanly!
+        assert_eq!(
+            old_engine.open_and_mac_check(4010, &old_slots[0], &commit).unwrap(),
+            42_000
+        );
+        assert_eq!(
+            old_engine.open_and_mac_check(4011, &old_slots[1], &commit).unwrap(),
+            13_370
+        );
+
+        // 2. Aborted `try_handover_spdz_committee` returns `RatchetAbort` with untouched `old_engine`
+        // and `old_slots` intact!
+        let abort = match ratchet.try_handover_spdz_committee(4020, old_engine, old_slots, 1, &commit) {
+            Ok(_) => panic!("1-party handover must abort"),
+            Err(a) => a,
+        };
+        assert!(matches!(abort.error, RatchetError::EmptyCommittee));
+        assert_eq!(ratchet.current_epoch(), 7);
+        assert_eq!(
+            abort
+                .old_engine
+                .open_and_mac_check(4030, &abort.old_slots[0], &commit)
+                .unwrap(),
+            42_000
+        );
+        assert_eq!(
+            abort
+                .old_engine
+                .open_and_mac_check(4031, &abort.old_slots[1], &commit)
+                .unwrap(),
+            13_370
         );
     }
 }

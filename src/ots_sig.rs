@@ -1507,30 +1507,19 @@ impl SignedTx {
                 if let Some(ref reg) = leaf_registry {
                     reg.check_unspent(self.tx.sender, ots_sig.leaf_index, self.tx.tx_hash())?;
                 }
-                // Step 3: Verify & burn Pure-IT USS share bound to HybridDual tier.
-                // H-03: Derive effective policy from BOTH explicit `required_tier` AND
-                // `leaf_registry.required_auth_tier(&self.tx.sender)` so missing `uss_store`
-                // fails closed whenever HybridDual is mandatory!
-                let effective_required_hybrid = required_tier == Some(AuthTier::HybridDual)
-                    || leaf_registry
-                        .as_deref()
-                        .and_then(|r| r.required_auth_tier(&self.tx.sender))
-                        == Some(AuthTier::HybridDual);
-                match uss_store {
-                    Some(store) => {
-                        let limbs = self
-                            .tx
-                            .to_uss_limbs_for_tier(uss_sig.slot_id, AuthTier::HybridDual);
-                        store.verify_and_burn(*self.tx.sender.as_bytes(), &limbs, uss_sig)?;
-                    }
-                    None if effective_required_hybrid => {
-                        return Err(OtsError::VerifierShareRequired);
-                    }
-                    None => {}
-                }
-                // Step 4: Mark OTS leaf permanently spent.
+                // Step 3: Strictly FAIL CLOSED when `uss_store` is `None` (closing H-02: a
+                // `HybridDual` transaction MUST ALWAYS verify its Pure-IT USS share, never fall
+                // back silently to OTS-only!).
+                let store = uss_store.ok_or(OtsError::VerifierShareRequired)?;
+                let limbs = self
+                    .tx
+                    .to_uss_limbs_for_tier(uss_sig.slot_id, AuthTier::HybridDual);
+                store.verify_and_burn(*self.tx.sender.as_bytes(), &limbs, uss_sig)?;
+                // Step 4: Mark OTS leaf permanently spent AND pin `HybridDual` in `leaf_registry`
+                // so post-exhaustion `HybridDual -> OtsHash` downgrade is permanently blocked (H-02).
                 if let Some(reg) = leaf_registry {
                     reg.mark_spent(self.tx.sender, ots_sig.leaf_index, self.tx.tx_hash())?;
+                    reg.set_required_auth_tier(self.tx.sender, AuthTier::HybridDual);
                 }
                 Ok(())
             }
@@ -2297,7 +2286,15 @@ mod tests {
         assert!(verifier.leaf_registry.is_spent(&sender, 0));
         assert!(verifier.uss_store.as_ref().unwrap().is_burned(*sender.as_bytes(), 0));
 
-        // Pure-IT `AuthTier::ItUss` standalone test (zero SHA-3 in verification!).
+        // H-02 regression #1: HybridDual with `uss_store == None` MUST fail closed (never fall back to OtsHash)!
+        let mut no_uss_verifier = MultiTierAuthVerifier::public_ots_only();
+        assert!(matches!(
+            no_uss_verifier.verify_signed_tx(&decoded, Network::Mainnet.chain_id(), 10),
+            Err(OtsError::VerifierShareRequired)
+        ));
+
+        // H-02 regression #2: After HybridDual verifies, `sender` is pinned to `AuthTier::HybridDual`,
+        // so downgrading to `OtsHash` OR `ItUss` on `sender` MUST fail with `AuthTierDowngrade`!
         let uss_slot2 = UssSigningSlot::generate(1, params).unwrap();
         let share2 = uss_slot2.derive_verifier_share(3).unwrap();
         verifier
@@ -2306,8 +2303,61 @@ mod tests {
             .unwrap()
             .install_share(*sender.as_bytes(), share2)
             .unwrap();
-        let tx_it = UnsignedTx::express(Network::Mainnet, sender, recipient, 777, 10_000, 2, 0);
-        let sig_it = uss_slot2.sign_and_consume(&tx_it.to_uss_limbs(1));
+        let tx_downgrade_it =
+            UnsignedTx::express(Network::Mainnet, sender, recipient, 777, 10_000, 2, 0);
+        let sig_downgrade_it = uss_slot2.sign_and_consume(&tx_downgrade_it.to_uss_limbs(1));
+        let signed_downgrade_it = SignedTx {
+            tx: tx_downgrade_it,
+            auth: TxAuthProof::ItUss {
+                sig: sig_downgrade_it,
+            },
+        };
+        assert!(matches!(
+            verifier.verify_signed_tx(&signed_downgrade_it, Network::Mainnet.chain_id(), 10),
+            Err(OtsError::AuthTierDowngrade {
+                required: AuthTier::HybridDual,
+                provided: AuthTier::ItUss,
+            })
+        ));
+        let tx_downgrade_ots =
+            UnsignedTx::express(Network::Mainnet, sender, recipient, 777, 10_000, 3, 0);
+        let ots_downgrade_sig = tree
+            .sign_leaf_raw(
+                &seed,
+                1,
+                tx_downgrade_ots.domain,
+                tx_downgrade_ots.chain_id,
+                &tx_downgrade_ots.canonical_signing_bytes(),
+            )
+            .unwrap();
+        let sig_downgrade_ots = SignedTx {
+            tx: tx_downgrade_ots,
+            auth: TxAuthProof::OtsHash {
+                sender_pubkey: pk,
+                sig: ots_downgrade_sig,
+            },
+        };
+        assert!(matches!(
+            verifier.verify_signed_tx(&sig_downgrade_ots, Network::Mainnet.chain_id(), 10),
+            Err(OtsError::AuthTierDowngrade {
+                required: AuthTier::HybridDual,
+                provided: AuthTier::OtsHash,
+            })
+        ));
+
+        // Pure-IT `AuthTier::ItUss` standalone test on a fresh account (zero SHA-3 in verification!).
+        let it_sender = VernamAddress::from_bytes([0xC3u8; 32]);
+        let uss_slot3 = UssSigningSlot::generate(0, params).unwrap();
+        let share3 = uss_slot3.derive_verifier_share(3).unwrap();
+        verifier
+            .uss_store
+            .as_mut()
+            .unwrap()
+            .install_share(*it_sender.as_bytes(), share3)
+            .unwrap();
+        let tx_it =
+            UnsignedTx::express(Network::Mainnet, it_sender, recipient, 777, 10_000, 1, 0);
+        let sig_it = uss_slot3.sign_and_consume(&tx_it.to_uss_limbs(0));
         let signed_it = SignedTx {
             tx: tx_it,
             auth: TxAuthProof::ItUss { sig: sig_it },

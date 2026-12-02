@@ -690,16 +690,21 @@ impl PipelinedSpdzMacQueue {
     }
 
     /// Enqueue an opened `AuthValue` into the pipelined MAC check queue.
+    ///
+    /// M-07: Validates every share canonically BEFORE mutating any internal vector so an error
+    /// never desynchronizes `party_macs` lengths and bricks the queue.
     pub fn enqueue(&mut self, val: &AuthValue) -> Result<u128, SpdzError> {
         if val.len() != self.num_parties {
             return Err(SpdzError::PartyMismatch);
         }
         let mut sum_v = 0u128;
-        for (i, s) in val.shares().iter().enumerate() {
+        for s in val.shares() {
             if s.value >= PRIME_P || s.mac >= PRIME_P {
                 return Err(SpdzError::FieldElementOutOfRange);
             }
             sum_v = add_mod(sum_v, s.value);
+        }
+        for (i, s) in val.shares().iter().enumerate() {
             self.party_macs[i].push(s.mac);
         }
         self.opened.push(sum_v);
@@ -707,7 +712,7 @@ impl PipelinedSpdzMacQueue {
     }
 
     /// Flush and verify all queued openings in ONE SIMD RLC MAC check, volatile-zeroizing
-    /// internal MAC buffers afterward.
+    /// internal MAC buffers afterward (even on malformed-batch error, M-07).
     pub fn flush_and_verify<C: SpdzCommitmentScheme>(
         &mut self,
         session_id: u64,
@@ -719,15 +724,20 @@ impl PipelinedSpdzMacQueue {
         if count == 0 {
             return Ok(0);
         }
-        let batch = SoaSpdzBatch::from_slices(&self.opened, &self.party_macs).map_err(|_| {
-            BlameCertificate::new(
-                session_id,
-                None,
-                None,
-                CheaterReason::NonCanonicalElement,
-                Vec::new(),
-            )
-        })?;
+        let batch_res = SoaSpdzBatch::from_slices(&self.opened, &self.party_macs);
+        let batch = match batch_res {
+            Ok(b) => b,
+            Err(_) => {
+                self.clear_and_zeroize();
+                return Err(BlameCertificate::new(
+                    session_id,
+                    None,
+                    None,
+                    CheaterReason::NonCanonicalElement,
+                    Vec::new(),
+                ));
+            }
+        };
         let res = verifier.verify_soa_batch(session_id, &batch, gamma, commit_scheme);
         self.clear_and_zeroize();
         res?;
@@ -1099,8 +1109,9 @@ impl AntiMevDarkPoolBatch {
                 z_ord = z_ord.add(&term)?;
                 g_pow = mul_mod(g_pow, order_gamma);
             }
-            let rho_plain = random_nonzero_field_elem();
+            let mut rho_plain = random_nonzero_field_elem();
             let rho_auth = engine.deal_secret(rho_plain)?;
+            crate::field::zeroize_u128(&mut rho_plain);
             let blind_tr = sacrificed_triple(&mut sub_sess)?;
             let blinded = engine.mul_auth(sub_sess, &rho_auth, &z_ord, blind_tr, commit_scheme)?;
             sub_sess = sub_sess.wrapping_add(2);
@@ -1711,5 +1722,30 @@ mod tests {
         assert!(verifier.compute_party_sigma_simd(0, &c1, &c1, PRIME_P).is_none());
         assert!(verifier.compute_party_sigma_simd(0, &c1, &c2, 5).is_none());
         assert!(verifier.compute_party_sigma_simd(0, &c1, &c1, 5).is_some());
+    }
+
+    #[test]
+    fn test_m07_pipelined_mac_queue_atomic_enqueue_and_error_cleanup() {
+        let cfg = SpdzCommitteeConfig::default_for_parties(4).unwrap();
+        let engine = SpdzProtocolEngine::new(cfg).unwrap();
+        let verifier = SpdzSimdBatchVerifier::from_engine(&engine);
+        let commit = ItCwCommitmentScheme::new_random();
+        let mut queue = PipelinedSpdzMacQueue::new(4);
+
+        let good_av = engine.deal_secret(42).unwrap();
+
+        // Non-canonical share inside `AuthValue` MUST be rejected atomically without mutating queue!
+        let mut bad_av = good_av.clone();
+        bad_av.shares_mut()[2].mac = PRIME_P;
+        assert!(queue.enqueue(&bad_av).is_err());
+        assert_eq!(queue.pending_len(), 0);
+
+        // Subsequent valid enqueue + flush MUST succeed cleanly!
+        let opened = queue.enqueue(&good_av).unwrap();
+        assert_eq!(opened, 42);
+        assert_eq!(queue.pending_len(), 1);
+        let verified = queue.flush_and_verify(901, &verifier, 7, &commit).unwrap();
+        assert_eq!(verified, 1);
+        assert_eq!(queue.pending_len(), 0);
     }
 }

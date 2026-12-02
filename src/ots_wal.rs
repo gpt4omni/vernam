@@ -131,6 +131,8 @@ pub struct OtsKeystoreWal {
     dir: PathBuf,
     _lock: OtsLockGuard,
     network: Network,
+    /// MAC-authenticated minimum required [`AuthTier`] persisted in `ots_keystore.bin` (H-02).
+    auth_tier: AuthTier,
     seed: OtsSecretSeed,
     tree: OtsMerkleTree,
     wal_mac_key: [u8; 32],
@@ -149,8 +151,28 @@ impl OtsKeystoreWal {
         tree_height: u8,
         passphrase: Option<&[u8]>,
     ) -> Result<Self, OtsError> {
+        Self::create_offline_with_tier(dir, network, tree_height, AuthTier::OtsHash, passphrase)
+    }
+
+    /// Create a brand-new `OtsKeystoreWal` **100% offline** with an explicit MAC-authenticated
+    /// [`AuthTier`] persisted inside `ots_keystore.bin` (closing H-02).
+    pub fn create_offline_with_tier(
+        dir: impl AsRef<Path>,
+        network: Network,
+        tree_height: u8,
+        auth_tier: AuthTier,
+        passphrase: Option<&[u8]>,
+    ) -> Result<Self, OtsError> {
         let seed = OtsSecretSeed::generate_offline();
-        Self::create_from_seed_with_kdf(dir, seed, network, tree_height, passphrase, DEFAULT_KDF_ROUNDS)
+        Self::create_from_seed_with_kdf_and_tier(
+            dir,
+            seed,
+            network,
+            tree_height,
+            auth_tier,
+            passphrase,
+            DEFAULT_KDF_ROUNDS,
+        )
     }
 
     /// Deterministically create/recover an `OtsKeystoreWal` offline from a 32-byte recovery seed.
@@ -162,7 +184,15 @@ impl OtsKeystoreWal {
         passphrase: Option<&[u8]>,
     ) -> Result<Self, OtsError> {
         let seed = OtsSecretSeed::from_master_seed(master_seed);
-        Self::create_from_seed_with_kdf(dir, seed, network, tree_height, passphrase, DEFAULT_KDF_ROUNDS)
+        Self::create_from_seed_with_kdf_and_tier(
+            dir,
+            seed,
+            network,
+            tree_height,
+            AuthTier::OtsHash,
+            passphrase,
+            DEFAULT_KDF_ROUNDS,
+        )
     }
 
     /// Create a keystore from an explicit [`OtsSecretSeed`] and configurable KDF iteration count.
@@ -174,6 +204,28 @@ impl OtsKeystoreWal {
         seed: OtsSecretSeed,
         network: Network,
         tree_height: u8,
+        passphrase: Option<&[u8]>,
+        kdf_rounds: u32,
+    ) -> Result<Self, OtsError> {
+        Self::create_from_seed_with_kdf_and_tier(
+            dir,
+            seed,
+            network,
+            tree_height,
+            AuthTier::OtsHash,
+            passphrase,
+            kdf_rounds,
+        )
+    }
+
+    /// Create a keystore from an explicit [`OtsSecretSeed`], KDF rounds, and MAC-authenticated
+    /// [`AuthTier`] persisted in `ots_keystore.bin` (closing H-02).
+    pub fn create_from_seed_with_kdf_and_tier(
+        dir: impl AsRef<Path>,
+        seed: OtsSecretSeed,
+        network: Network,
+        tree_height: u8,
+        auth_tier: AuthTier,
         passphrase: Option<&[u8]>,
         kdf_rounds: u32,
     ) -> Result<Self, OtsError> {
@@ -210,7 +262,7 @@ impl OtsKeystoreWal {
         }
 
         let mut ks_bytes =
-            encode_keystore_file(&seed, &pk, network, &salt, passphrase, kdf_rounds);
+            encode_keystore_file(&seed, &pk, network, auth_tier, &salt, passphrase, kdf_rounds);
         let ks_write_res = write_atomic_owner_file(&ks_path, &ks_bytes);
         zeroize_slice(&mut ks_bytes);
         ks_write_res?;
@@ -231,6 +283,7 @@ impl OtsKeystoreWal {
             dir,
             _lock: lock,
             network,
+            auth_tier,
             seed,
             tree,
             wal_mac_key,
@@ -252,7 +305,7 @@ impl OtsKeystoreWal {
         let mut ks_raw = fs::read(&ks_path)?;
         let decoded = decode_keystore_file(&ks_raw, passphrase);
         zeroize_slice(&mut ks_raw);
-        let (seed, pk, network) = decoded?;
+        let (seed, pk, network, auth_tier) = decoded?;
 
         // Companion WAL MUST exist for an existing keystore (missing WAL risks leaf reuse!).
         let wal_path = dir.join(WAL_FILENAME);
@@ -355,6 +408,7 @@ impl OtsKeystoreWal {
             dir,
             _lock: lock,
             network,
+            auth_tier,
             seed,
             tree,
             wal_mac_key,
@@ -375,6 +429,12 @@ impl OtsKeystoreWal {
     #[inline]
     pub fn network(&self) -> Network {
         self.network
+    }
+
+    /// MAC-authenticated minimum required [`AuthTier`] persisted in `ots_keystore.bin` (H-02).
+    #[inline]
+    pub fn auth_tier(&self) -> AuthTier {
+        self.auth_tier
     }
 
     /// 66-byte public key of this Merkle tree.
@@ -428,14 +488,20 @@ impl OtsKeystoreWal {
     /// Backup-restore guard: durably advance the monotonic WAL high-water mark to at least
     /// `min_unused_leaf` (`fsync`ed) so restored backups never reuse leaves already spent on-chain.
     ///
-    /// Reserves the final leaf (`max_leaves - 1`) for emergency key-rotation/sweep so an untrusted
-    /// RPC returning `min_unused_leaf == max_leaves` can never silently brick the wallet (H-08).
+    /// H-04: Strictly reserves the final leaf (`max_leaves - 1`, whenever `max_leaves >= 2`)
+    /// exclusively for `TxDomain::KeyRotate` emergency key rotation/sweep so an untrusted online
+    /// watch node passing `min_unused_leaf = max_leaves - 1` can NEVER brick the cold wallet!
     pub fn fast_forward_to(&mut self, min_unused_leaf: u32) -> Result<(), OtsError> {
         if min_unused_leaf <= self.next_leaf_index {
             return Ok(());
         }
         let max_leaves = self.tree.public_key().max_signatures();
-        if min_unused_leaf >= max_leaves {
+        let regular_limit = if max_leaves >= 2 {
+            max_leaves - 1
+        } else {
+            max_leaves
+        };
+        if min_unused_leaf >= regular_limit {
             return Err(OtsError::TreeExhausted);
         }
         let target_burned = min_unused_leaf - 1;
@@ -445,9 +511,23 @@ impl OtsKeystoreWal {
         Ok(())
     }
 
+    /// Check leaf availability, reserving leaf `max_leaves - 1` (for trees with `>= 2` leaves)
+    /// EXCLUSIVELY for `TxDomain::KeyRotate` emergency key rotation/sweep (closing H-04).
+    #[inline]
+    fn leaf_limit_for_domain(&self, domain: TxDomain) -> u32 {
+        let max_leaves = self.tree.public_key().max_signatures();
+        if domain == TxDomain::KeyRotate || max_leaves < 2 {
+            max_leaves
+        } else {
+            max_leaves - 1
+        }
+    }
+
     /// Crash-safe burn-before-sign for an [`UnsignedTx`] (`AuthTier::OtsHash`).
     ///
-    /// - Fast-forwards WAL if `min_onchain_leaf > self.next_leaf_index`.
+    /// - Refuses to downgrade a `HybridDual` keystore (closing H-02).
+    /// - Fast-forwards WAL if `min_onchain_leaf > self.next_leaf_index` (reserving leaf
+    ///   `max_leaves - 1` for `TxDomain::KeyRotate`, closing H-04).
     /// - Re-emits the bit-identical deterministic signature on crash-retry of the exact same `tx_hash`.
     /// - Otherwise `fsync`s the WAL burn record BEFORE computing any WOTS+ chain!
     pub fn sign_tx_crash_safe(
@@ -455,6 +535,13 @@ impl OtsKeystoreWal {
         tx: &UnsignedTx,
         min_onchain_leaf: Option<u32>,
     ) -> Result<SignedTx, OtsError> {
+        // H-02: Never allow a MAC-authenticated HybridDual keystore to downgrade to OtsHash!
+        if self.auth_tier == AuthTier::HybridDual {
+            return Err(OtsError::AuthTierDowngrade {
+                required: AuthTier::HybridDual,
+                provided: AuthTier::OtsHash,
+            });
+        }
         if tx.sender != self.address() {
             return Err(OtsError::AddressMismatch);
         }
@@ -481,8 +568,8 @@ impl OtsKeystoreWal {
         {
             prev_leaf
         } else {
-            let max_leaves = self.tree.public_key().max_signatures();
-            if self.next_leaf_index >= max_leaves {
+            let leaf_limit = self.leaf_limit_for_domain(tx.domain);
+            if self.next_leaf_index >= leaf_limit {
                 return Err(OtsError::TreeExhausted);
             }
             let leaf = self.next_leaf_index;
@@ -528,8 +615,9 @@ impl OtsKeystoreWal {
         if let Some(min_leaf) = min_onchain_leaf {
             self.fast_forward_to(min_leaf)?;
         }
-        let max_leaves = self.tree.public_key().max_signatures();
-        if self.next_leaf_index >= max_leaves {
+        // H-04: Reserve final leaf exclusively for `TxDomain::KeyRotate`.
+        let leaf_limit = self.leaf_limit_for_domain(tx.domain);
+        if self.next_leaf_index >= leaf_limit {
             return Err(OtsError::TreeExhausted);
         }
         let Some(uss_slot_id) = uss_book.peek_next_slot_id() else {
@@ -572,8 +660,16 @@ impl OtsKeystoreWal {
         chain_id: u64,
         msg: &[u8],
     ) -> Result<OtsSignature, OtsError> {
-        let max_leaves = self.tree.public_key().max_signatures();
-        if self.next_leaf_index >= max_leaves {
+        // L-01: Enforce keystore network chain_id binding before burning any WOTS+ leaf.
+        if chain_id != self.network.chain_id() {
+            return Err(OtsError::ChainIdMismatch {
+                expected: self.network.chain_id(),
+                got: chain_id,
+            });
+        }
+        // H-04: Reserve final leaf exclusively for `TxDomain::KeyRotate`.
+        let leaf_limit = self.leaf_limit_for_domain(domain);
+        if self.next_leaf_index >= leaf_limit {
             return Err(OtsError::TreeExhausted);
         }
         let mut h = Sha3_256::new();
@@ -614,9 +710,20 @@ impl OtsKeystoreWal {
     ) -> Result<(), OtsError> {
         let seq = self.next_wal_seq;
         let rec = encode_wal_record(op, leaf_index, seq, &tx_hash, &self.wal_mac_key);
-        self.wal_file.seek(SeekFrom::End(0))?;
-        self.wal_file.write_all(&rec)?;
-        self.wal_file.sync_all()?;
+        // M-01: Save pre-write WAL length and truncate back on any write/fsync failure so
+        // fixed-stride records never misalign on a live handle!
+        let prev_len = self.wal_file.metadata()?.len();
+        let write_res = (|| -> io::Result<()> {
+            self.wal_file.seek(SeekFrom::End(0))?;
+            self.wal_file.write_all(&rec)?;
+            self.wal_file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = self.wal_file.set_len(prev_len);
+            let _ = self.wal_file.sync_all();
+            return Err(e.into());
+        }
         self.next_wal_seq = seq.saturating_add(1);
         Ok(())
     }
@@ -624,7 +731,7 @@ impl OtsKeystoreWal {
 
 impl VernamSigner for OtsKeystoreWal {
     fn auth_tier(&self) -> AuthTier {
-        AuthTier::OtsHash
+        self.auth_tier
     }
 
     fn address(&self) -> VernamAddress {
@@ -745,6 +852,7 @@ fn encode_keystore_file(
     seed: &OtsSecretSeed,
     pk: &OtsPublicKey,
     network: Network,
+    auth_tier: AuthTier,
     salt: &[u8; 32],
     passphrase: Option<&[u8]>,
     kdf_rounds: u32,
@@ -784,6 +892,9 @@ fn encode_keystore_file(
     out[16..20].copy_from_slice(&rounds.to_be_bytes());
     out[20] = network.to_u8();
     out[21] = pk.tree_height;
+    // H-02: Persist AuthTier inside the MAC-authenticated header (byte 22) so restored backups
+    // missing `uss_slots.bin` can NEVER silently downgrade HybridDual -> OtsHash!
+    out[22] = auth_tier.to_u8();
     out[24..56].copy_from_slice(salt);
     out[56..88].copy_from_slice(&pk.pub_seed);
     out[88..120].copy_from_slice(&pk.root);
@@ -803,7 +914,7 @@ fn encode_keystore_file(
 fn decode_keystore_file(
     raw: &[u8],
     passphrase: Option<&[u8]>,
-) -> Result<(OtsSecretSeed, OtsPublicKey, Network), OtsError> {
+) -> Result<(OtsSecretSeed, OtsPublicKey, Network, AuthTier), OtsError> {
     if raw.len() != KEYSTORE_LEN || &raw[0..8] != KEYSTORE_MAGIC {
         return Err(OtsError::CorruptKeystore("invalid ots_keystore.bin header or length".into()));
     }
@@ -822,6 +933,13 @@ fn decode_keystore_file(
     let network = Network::from_u8(raw[20])
         .ok_or_else(|| OtsError::CorruptKeystore("invalid network tag in keystore".into()))?;
     let tree_height = raw[21];
+    // H-02: Decode MAC-authenticated AuthTier from byte 22 (`0` = legacy v1 OtsHash default).
+    let auth_tier = if raw[22] == 0 {
+        AuthTier::OtsHash
+    } else {
+        AuthTier::from_u8(raw[22])
+            .ok_or_else(|| OtsError::CorruptKeystore("invalid auth_tier tag in keystore".into()))?
+    };
 
     let encrypted = (flags & FLAG_ENCRYPTED) != 0;
     if encrypted && passphrase.is_none() {
@@ -893,7 +1011,7 @@ fn decode_keystore_file(
     let seed = OtsSecretSeed::from_parts(sk_seed, sk_prf);
     zeroize_slice(&mut sk_seed);
     zeroize_slice(&mut sk_prf);
-    Ok((seed, pk, network))
+    Ok((seed, pk, network, auth_tier))
 }
 
 fn encode_wal_record(
@@ -1312,5 +1430,109 @@ mod tests {
             leaf_after_reopen, 3,
             "C-02 regression: reopened WAL after HybridDual must never reuse leaf 2"
         );
+    }
+
+    #[test]
+    fn test_h02_h04_l01_auth_tier_pin_emergency_leaf_reserve_and_chain_id_check() {
+        // H-02: HybridDual keystore MUST persist auth_tier inside MAC-authenticated ots_keystore.bin
+        // and refuse OtsHash downgrade even when reopened with no USS book present!
+        let tmp_hyb = TempDir::new("h02_hybrid_pin");
+        let recip = VernamAddress::from_bytes([0x66u8; 32]);
+        {
+            let mut ks_hyb = OtsKeystoreWal::create_offline_with_tier(
+                tmp_hyb.path(),
+                Network::Mainnet,
+                4,
+                AuthTier::HybridDual,
+                None,
+            )
+            .expect("create hybrid keystore");
+            assert_eq!(ks_hyb.auth_tier(), AuthTier::HybridDual);
+            let tx = UnsignedTx::express(Network::Mainnet, ks_hyb.address(), recip, 100, 10, 0, 0);
+            assert!(matches!(
+                ks_hyb.sign_tx_crash_safe(&tx, None),
+                Err(OtsError::AuthTierDowngrade {
+                    required: AuthTier::HybridDual,
+                    provided: AuthTier::OtsHash,
+                })
+            ));
+            assert_eq!(ks_hyb.next_leaf_index(), 0);
+        }
+        let mut ks_hyb_reopened = OtsKeystoreWal::open(tmp_hyb.path(), None).expect("reopen");
+        assert_eq!(ks_hyb_reopened.auth_tier(), AuthTier::HybridDual);
+        let tx_re = UnsignedTx::express(
+            Network::Mainnet,
+            ks_hyb_reopened.address(),
+            recip,
+            100,
+            10,
+            0,
+            0,
+        );
+        assert!(matches!(
+            ks_hyb_reopened.sign_tx_crash_safe(&tx_re, None),
+            Err(OtsError::AuthTierDowngrade {
+                required: AuthTier::HybridDual,
+                provided: AuthTier::OtsHash,
+            })
+        ));
+
+        // H-04: fast_forward_to(max_leaves - 1) MUST fail, and leaf `max_leaves - 1` MUST be
+        // strictly reserved for TxDomain::KeyRotate!
+        let tmp_h04 = TempDir::new("h04_emergency_leaf");
+        let mut ks = OtsKeystoreWal::create_offline(tmp_h04.path(), Network::Mainnet, 4, None)
+            .expect("create height-4 keystore");
+        assert_eq!(ks.remaining_signatures(), 16);
+
+        // L-01: sign_message_crash_safe MUST reject mismatched chain_id before burning any leaf!
+        assert!(matches!(
+            ks.sign_message_crash_safe(TxDomain::RegisterLegacy, Network::Testnet.chain_id(), b"bad"),
+            Err(OtsError::ChainIdMismatch { .. })
+        ));
+        assert_eq!(ks.next_leaf_index(), 0);
+
+        // Attempting to fast-forward onto the reserved final leaf (15) MUST fail closed!
+        assert!(matches!(
+            ks.fast_forward_to(15),
+            Err(OtsError::TreeExhausted)
+        ));
+        assert_eq!(ks.next_leaf_index(), 0);
+
+        // Fast-forwarding to 14 is permitted; leaf 14 signs a normal Express tx, leaving leaf 15
+        // exclusively for KeyRotate!
+        ks.fast_forward_to(14).expect("fast forward to 14");
+        let tx_last_normal =
+            UnsignedTx::express(Network::Mainnet, ks.address(), recip, 50, 10, 14, 0);
+        ks.sign_tx_crash_safe(&tx_last_normal, None)
+            .expect("leaf 14 normal express tx");
+        assert_eq!(ks.next_leaf_index(), 15);
+
+        let tx_blocked =
+            UnsignedTx::express(Network::Mainnet, ks.address(), recip, 50, 10, 15, 0);
+        assert!(matches!(
+            ks.sign_tx_crash_safe(&tx_blocked, None),
+            Err(OtsError::TreeExhausted)
+        ));
+        assert_eq!(ks.next_leaf_index(), 15);
+
+        // KeyRotate on leaf 15 succeeds cleanly!
+        let new_seed = OtsSecretSeed::from_master_seed(&[0x99u8; 32]);
+        let new_tree =
+            OtsMerkleTree::from_seed(&new_seed, new_seed.derive_pub_seed(), 4).unwrap();
+        let rot_tx = UnsignedTx::key_rotate(
+            Network::Mainnet,
+            ks.address(),
+            &new_tree.public_key(),
+            10,
+            15,
+            0,
+        );
+        let signed_rot = ks
+            .sign_tx_crash_safe(&rot_tx, None)
+            .expect("emergency KeyRotate on leaf 15");
+        signed_rot
+            .verify_public(Network::Mainnet.chain_id(), 0)
+            .expect("emergency KeyRotate verifies");
+        assert_eq!(ks.next_leaf_index(), 16);
     }
 }

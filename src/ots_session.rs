@@ -43,10 +43,10 @@ use std::fmt;
 
 use crate::address::VernamAddress;
 use crate::field::{
-    PRIME_P, add_mod, ct_eq_u128, mul_mod, random_field_elem, random_nonzero_field_elem, sub_mod,
-    zeroize_u128,
+    PRIME_P, add_mod, ct_eq_u128, fill_os_random, mul_mod, random_field_elem,
+    random_nonzero_field_elem, sub_mod, zeroize_slice, zeroize_u128,
 };
-use crate::keccak::{Sha3_256, ct_eq_32};
+use crate::keccak::{Sha3_256, ct_eq_32, sha3_256_domain};
 use crate::ots_sig::{
     OTS_PUBKEY_BYTES, OtsError, OtsPublicKey, OtsSignature, TxDomain, verify_ots_signature,
 };
@@ -88,6 +88,8 @@ pub enum SessionError {
     MissingVerifierKey,
     BatchAuthFailed { verifier_idx: usize },
     FraudProofTooLarge { len: usize, max: usize },
+    InvalidSessionSignature,
+    UnauthenticatedStateWitness,
 }
 
 impl fmt::Display for SessionError {
@@ -285,7 +287,8 @@ pub struct SessionDelegationCert {
 
 impl SessionDelegationCert {
     /// Sign a [`SessionDelegationHeader`] offline on an air-gapped [`OtsKeystoreWal`],
-    /// permanently WAL-burning one OTS leaf under `TxDomain::KeyRotate`.
+    /// enforcing keystore `chain_id` binding (L-01) and permanently WAL-burning one OTS leaf
+    /// under `TxDomain::KeyRotate`.
     pub fn sign_offline(
         ks: &mut OtsKeystoreWal,
         header: SessionDelegationHeader,
@@ -294,6 +297,14 @@ impl SessionDelegationCert {
             return Err(SessionError::InvalidParameters(
                 "keystore address does not match SessionDelegationHeader.owner_address",
             ));
+        }
+        // L-01: Enforce keystore network chain_id binding before burning any WOTS+ leaf.
+        let expected_chain_id = ks.network().chain_id();
+        if header.chain_id != expected_chain_id {
+            return Err(SessionError::ChainIdMismatch {
+                expected: expected_chain_id,
+                got: header.chain_id,
+            });
         }
         let msg = header.signing_bytes();
         let owner_sig =
@@ -386,6 +397,365 @@ impl SessionDelegationCert {
 // 2. Delegation Spend-Cap / Epoch-Expiry Breach Fraud Proof (<= 3.5 KB)
 // ============================================================================
 
+/// Compact 128-bit (`n = 16 B`, `w = 16`) Winternitz WOTS+ parameters for hot-session spend
+/// authentication committed by `SessionDelegationHeader.session_key_root` (closing H-03).
+const HOT_SESS_WOTS_LEN: usize = 35;
+const HOT_SESS_OTS_HEIGHT: usize = 6; // 64 hot leaves per compact session tree
+const HOT_SESS_OTS_LEAVES: usize = 1 << HOT_SESS_OTS_HEIGHT;
+const HOT_SESS_SIG_BYTES: usize = 2 + HOT_SESS_WOTS_LEN * 16 + HOT_SESS_OTS_HEIGHT * 16; // 658 B
+
+#[inline]
+fn hot_sess_chain_step(leaf_idx: u16, chain_idx: u8, step: u8, val: &[u8; 16]) -> [u8; 16] {
+    let mut pre = [0u8; 2 + 1 + 1 + 16];
+    pre[0..2].copy_from_slice(&leaf_idx.to_le_bytes());
+    pre[2] = chain_idx;
+    pre[3] = step;
+    pre[4..20].copy_from_slice(val);
+    let d = sha3_256_domain(b"VRNM_HOTSESS_WOTS_F", &pre);
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&d[0..16]);
+    out
+}
+
+#[inline]
+fn hot_sess_sk_elem(seed: &[u8; 32], leaf_idx: u16, chain_idx: u8) -> [u8; 16] {
+    let mut pre = [0u8; 32 + 2 + 1];
+    pre[0..32].copy_from_slice(seed);
+    pre[32..34].copy_from_slice(&leaf_idx.to_le_bytes());
+    pre[34] = chain_idx;
+    let d = sha3_256_domain(b"VRNM_HOTSESS_WOTS_SK", &pre);
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&d[0..16]);
+    out
+}
+
+#[inline]
+fn hot_sess_leaf_pk(leaf_idx: u16, endpoints: &[[u8; 16]; HOT_SESS_WOTS_LEN]) -> [u8; 16] {
+    let mut h = Sha3_256::new();
+    h.update(b"VRNM_HOTSESS_WOTS_PK");
+    h.update(&leaf_idx.to_le_bytes());
+    for ep in endpoints {
+        h.update(ep);
+    }
+    let d = h.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&d[0..16]);
+    out
+}
+
+#[inline]
+fn hot_sess_merkle_parent(level: u8, left: &[u8; 16], right: &[u8; 16]) -> [u8; 16] {
+    let mut pre = [0u8; 1 + 16 + 16];
+    pre[0] = level;
+    pre[1..17].copy_from_slice(left);
+    pre[17..33].copy_from_slice(right);
+    let d = sha3_256_domain(b"VRNM_HOTSESS_MT_NODE", &pre);
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&d[0..16]);
+    out
+}
+
+#[inline]
+fn hot_sess_nibbles(msg16: &[u8; 16]) -> [u8; HOT_SESS_WOTS_LEN] {
+    let mut out = [0u8; HOT_SESS_WOTS_LEN];
+    let mut csum: u16 = 0;
+    for i in 0..16 {
+        let hi = (msg16[i] >> 4) & 0x0F;
+        let lo = msg16[i] & 0x0F;
+        out[2 * i] = hi;
+        out[2 * i + 1] = lo;
+        csum += (15 - hi as u16) + (15 - lo as u16);
+    }
+    out[32] = ((csum >> 8) & 0x0F) as u8;
+    out[33] = ((csum >> 4) & 0x0F) as u8;
+    out[34] = (csum & 0x0F) as u8;
+    out
+}
+
+#[inline]
+fn hot_sess_root_commitment(root_16: &[u8; 16]) -> [u8; 32] {
+    sha3_256_domain(b"VRNM_HOT_SESS_ROOT_V1", root_16)
+}
+
+#[inline]
+fn hot_sess_spend_msg16(
+    cert_id: &[u8; 32],
+    lane: SessionLane,
+    shard_id: u16,
+    epoch: u64,
+    amount: u64,
+    seq: u64,
+    tx_bytes: &[u8],
+) -> [u8; 16] {
+    let tx_digest = sha3_256_domain(b"VRNM_HOTSESS_TX_V1", tx_bytes);
+    let mut h = Sha3_256::new();
+    h.update(b"VRNM_HOTSESS_SPEND_V1");
+    h.update(cert_id);
+    h.update(&[lane.to_u8()]);
+    h.update(&shard_id.to_be_bytes());
+    h.update(&epoch.to_be_bytes());
+    h.update(&amount.to_be_bytes());
+    h.update(&seq.to_be_bytes());
+    h.update(&tx_digest);
+    let d = h.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&d[0..16]);
+    out
+}
+
+/// Compact 128-bit WOTS+ Merkle signature emitted by the delegated hot session key committed in
+/// `SessionDelegationHeader.session_key_root`, cryptographically binding `(cert_id, lane,
+/// shard_id, epoch, amount, seq, offending_tx_bytes)` (closing H-03).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct HotSessionSpendSig {
+    pub leaf_index: u16,
+    pub wots_sig: [[u8; 16]; HOT_SESS_WOTS_LEN],
+    pub merkle_path: [[u8; 16]; HOT_SESS_OTS_HEIGHT],
+}
+
+impl fmt::Debug for HotSessionSpendSig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HotSessionSpendSig")
+            .field("leaf_index", &self.leaf_index)
+            .finish()
+    }
+}
+
+impl HotSessionSpendSig {
+    /// Verify this hot-session spend signature strictly against `expected_session_key_root`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify(
+        &self,
+        expected_session_key_root: &[u8; 32],
+        cert_id: &[u8; 32],
+        lane: SessionLane,
+        shard_id: u16,
+        epoch: u64,
+        amount: u64,
+        seq: u64,
+        tx_bytes: &[u8],
+    ) -> bool {
+        if (self.leaf_index as usize) >= HOT_SESS_OTS_LEAVES || tx_bytes.is_empty() {
+            return false;
+        }
+        let msg16 = hot_sess_spend_msg16(cert_id, lane, shard_id, epoch, amount, seq, tx_bytes);
+        let nibbles = hot_sess_nibbles(&msg16);
+        let mut endpoints = [[0u8; 16]; HOT_SESS_WOTS_LEN];
+        for c in 0..HOT_SESS_WOTS_LEN {
+            let mut cur = self.wots_sig[c];
+            let start = nibbles[c];
+            for step in start..15 {
+                cur = hot_sess_chain_step(self.leaf_index, c as u8, step, &cur);
+            }
+            endpoints[c] = cur;
+        }
+        let mut node = hot_sess_leaf_pk(self.leaf_index, &endpoints);
+        let mut idx = self.leaf_index as usize;
+        for (level, sib) in self.merkle_path.iter().enumerate() {
+            node = if (idx & 1) == 0 {
+                hot_sess_merkle_parent(level as u8, &node, sib)
+            } else {
+                hot_sess_merkle_parent(level as u8, sib, &node)
+            };
+            idx >>= 1;
+        }
+        let derived_root = hot_sess_root_commitment(&node);
+        ct_eq_32(&derived_root, expected_session_key_root)
+    }
+
+    fn encode_into(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.leaf_index.to_le_bytes());
+        for s in &self.wots_sig {
+            out.extend_from_slice(s);
+        }
+        for p in &self.merkle_path {
+            out.extend_from_slice(p);
+        }
+    }
+
+    fn decode_from(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != HOT_SESS_SIG_BYTES {
+            return None;
+        }
+        let mut off = 0usize;
+        let leaf_index = u16::from_le_bytes(bytes[off..off + 2].try_into().ok()?);
+        off += 2;
+        let mut wots_sig = [[0u8; 16]; HOT_SESS_WOTS_LEN];
+        for slot in &mut wots_sig {
+            slot.copy_from_slice(&bytes[off..off + 16]);
+            off += 16;
+        }
+        let mut merkle_path = [[0u8; 16]; HOT_SESS_OTS_HEIGHT];
+        for slot in &mut merkle_path {
+            slot.copy_from_slice(&bytes[off..off + 16]);
+            off += 16;
+        }
+        Some(Self {
+            leaf_index,
+            wots_sig,
+            merkle_path,
+        })
+    }
+}
+
+/// Delegated hot-session WOTS+ Merkle signer committed into `SessionDelegationHeader.session_key_root`.
+pub struct HotSessionOtsTree {
+    seed: [u8; 32],
+    layers: Vec<Vec<[u8; 16]>>,
+    next_leaf: u16,
+}
+
+impl HotSessionOtsTree {
+    /// Generate a fresh hot-session WOTS+ Merkle signer using OS entropy.
+    pub fn generate() -> Self {
+        let mut seed = [0u8; 32];
+        fill_os_random(&mut seed);
+        let tree = Self::from_seed(seed);
+        zeroize_slice(&mut seed);
+        tree
+    }
+
+    /// Deterministically derive a hot-session WOTS+ Merkle signer from a 32-byte seed.
+    pub fn from_seed(seed: [u8; 32]) -> Self {
+        let mut leaves = Vec::with_capacity(HOT_SESS_OTS_LEAVES);
+        for leaf in 0..HOT_SESS_OTS_LEAVES {
+            let mut endpoints = [[0u8; 16]; HOT_SESS_WOTS_LEN];
+            for c in 0..HOT_SESS_WOTS_LEN {
+                let mut cur = hot_sess_sk_elem(&seed, leaf as u16, c as u8);
+                for step in 0..15u8 {
+                    cur = hot_sess_chain_step(leaf as u16, c as u8, step, &cur);
+                }
+                endpoints[c] = cur;
+            }
+            leaves.push(hot_sess_leaf_pk(leaf as u16, &endpoints));
+        }
+        let mut layers = Vec::with_capacity(HOT_SESS_OTS_HEIGHT + 1);
+        layers.push(leaves);
+        for level in 0..HOT_SESS_OTS_HEIGHT {
+            let prev = &layers[level];
+            let mut next = Vec::with_capacity(prev.len() / 2);
+            for pair in prev.chunks_exact(2) {
+                next.push(hot_sess_merkle_parent(level as u8, &pair[0], &pair[1]));
+            }
+            layers.push(next);
+        }
+        Self {
+            seed,
+            layers,
+            next_leaf: 0,
+        }
+    }
+
+    /// 32-byte commitment stored in `SessionDelegationHeader.session_key_root`.
+    #[inline]
+    pub fn session_key_root(&self) -> [u8; 32] {
+        hot_sess_root_commitment(&self.layers[HOT_SESS_OTS_HEIGHT][0])
+    }
+
+    /// Sign a fast-path session spend request, consuming one single-use leaf.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_spend(
+        &mut self,
+        cert_id: &[u8; 32],
+        lane: SessionLane,
+        shard_id: u16,
+        epoch: u64,
+        amount: u64,
+        seq: u64,
+        tx_bytes: &[u8],
+    ) -> Result<HotSessionSpendSig, SessionError> {
+        if tx_bytes.is_empty() {
+            return Err(SessionError::InvalidParameters("tx_bytes cannot be empty"));
+        }
+        if (self.next_leaf as usize) >= HOT_SESS_OTS_LEAVES {
+            return Err(SessionError::PadAlreadyBurned);
+        }
+        let leaf_index = self.next_leaf;
+        self.next_leaf += 1;
+        let msg16 = hot_sess_spend_msg16(cert_id, lane, shard_id, epoch, amount, seq, tx_bytes);
+        let nibbles = hot_sess_nibbles(&msg16);
+        let mut wots_sig = [[0u8; 16]; HOT_SESS_WOTS_LEN];
+        for c in 0..HOT_SESS_WOTS_LEN {
+            let mut cur = hot_sess_sk_elem(&self.seed, leaf_index, c as u8);
+            for step in 0..nibbles[c] {
+                cur = hot_sess_chain_step(leaf_index, c as u8, step, &cur);
+            }
+            wots_sig[c] = cur;
+        }
+        let mut merkle_path = [[0u8; 16]; HOT_SESS_OTS_HEIGHT];
+        let mut idx = leaf_index as usize;
+        for (level, slot) in merkle_path.iter_mut().enumerate() {
+            *slot = self.layers[level][idx ^ 1];
+            idx >>= 1;
+        }
+        Ok(HotSessionSpendSig {
+            leaf_index,
+            wots_sig,
+            merkle_path,
+        })
+    }
+}
+
+impl Drop for HotSessionOtsTree {
+    fn drop(&mut self) {
+        zeroize_slice(&mut self.seed);
+    }
+}
+
+/// Consensus-authenticated pre-spend ledger state snapshot for stateful [`DelegationCapBreachProof`]
+/// verification (cumulative spend cap, sequence replay, and session revocation, closing H-03).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionStateCommitment {
+    pub chain_id: u64,
+    pub cert_id: [u8; 32],
+    pub revoked: bool,
+    pub cumulative_spent: u64,
+    pub last_seq: u64,
+    pub rejected_leaf_index: u16,
+    pub rejected_tx_digest: [u8; 32],
+    pub auth_mac: [u8; 32],
+}
+
+impl SessionStateCommitment {
+    #[allow(clippy::too_many_arguments)]
+    fn compute_mac(
+        chain_id: u64,
+        cert_id: &[u8; 32],
+        revoked: bool,
+        cumulative_spent: u64,
+        last_seq: u64,
+        rejected_leaf_index: u16,
+        rejected_tx_digest: &[u8; 32],
+        state_auth_key: &[u8; 32],
+    ) -> [u8; 32] {
+        let mut h = Sha3_256::new();
+        h.update(b"VRNM_SESS_STATE_COMMIT_V1");
+        h.update(state_auth_key);
+        h.update(&chain_id.to_be_bytes());
+        h.update(cert_id);
+        h.update(&[u8::from(revoked)]);
+        h.update(&cumulative_spent.to_be_bytes());
+        h.update(&last_seq.to_be_bytes());
+        h.update(&rejected_leaf_index.to_le_bytes());
+        h.update(rejected_tx_digest);
+        h.finalize()
+    }
+
+    pub fn verify(&self, state_auth_key: &[u8; 32]) -> bool {
+        let expected = Self::compute_mac(
+            self.chain_id,
+            &self.cert_id,
+            self.revoked,
+            self.cumulative_spent,
+            self.last_seq,
+            self.rejected_leaf_index,
+            &self.rejected_tx_digest,
+            state_auth_key,
+        );
+        ct_eq_32(&self.auth_mac, &expected)
+    }
+}
+
 /// Specific violation proven by [`DelegationCapBreachProof`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -394,6 +764,9 @@ pub enum DelegationBreachKind {
     EpochExpired = 2,
     ShardMismatch = 3,
     SeqLimitExceeded = 4,
+    LaneMismatch = 5,
+    SessionRevoked = 6,
+    TxAmountMismatch = 7,
 }
 
 impl DelegationBreachKind {
@@ -409,15 +782,47 @@ impl DelegationBreachKind {
             2 => Some(Self::EpochExpired),
             3 => Some(Self::ShardMismatch),
             4 => Some(Self::SeqLimitExceeded),
+            5 => Some(Self::LaneMismatch),
+            6 => Some(Self::SessionRevoked),
+            7 => Some(Self::TxAmountMismatch),
             _ => None,
         }
     }
 }
 
-/// Compact, self-verifying fraud proof (`<= 3.5 KB`) emitted whenever a hot session or shard
-/// violates its offline-signed [`SessionDelegationHeader`] spend cap, epoch window, shard binding,
-/// or sequence limit. Embeds the owner's offline WOTS+ signature (`owner_pubkey` + `owner_sig`)
-/// so any verifier can cryptographically authenticate the delegation header before slashing (C-19).
+/// Error returned by [`SessionCapTracker::check_and_record_spend`]: distinguishes unauthenticated
+/// submissions (rejected without slashing) from cryptographically authenticated delegation breaches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionSpendError {
+    /// Hot-session signature failed verification against `header.session_key_root` (non-slashable).
+    InvalidSessionSignature,
+    /// Authenticated policy breach carrying a self-consistent [`DelegationCapBreachProof`].
+    Breach(Box<DelegationCapBreachProof>),
+}
+
+impl SessionSpendError {
+    pub fn into_breach(self) -> Option<DelegationCapBreachProof> {
+        match self {
+            Self::Breach(b) => Some(*b),
+            Self::InvalidSessionSignature => None,
+        }
+    }
+}
+
+impl fmt::Display for SessionSpendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl std::error::Error for SessionSpendError {}
+
+/// Compact, self-verifying fraud proof (`<= 3.5 KB`) emitted whenever a hot session violates its
+/// offline-signed [`SessionDelegationHeader`]. Embeds BOTH:
+/// 1. The owner's offline WOTS+ signature (`owner_pubkey` + `owner_sig`) over `header` (C-19), AND
+/// 2. The hot session's 128-bit WOTS+ Merkle signature (`session_sig`) over
+///    `(cert_id, claimed_lane, claimed_shard_id, claimed_epoch, claimed_amount, claimed_seq,
+///    offending_tx_bytes)` anchored to `header.session_key_root` (closing H-03!).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DelegationCapBreachProof {
     pub header: SessionDelegationHeader,
@@ -429,13 +834,19 @@ pub struct DelegationCapBreachProof {
     pub limit_value: u64,
     pub prior_cumulative_spent: u64,
     pub prior_last_seq: u64,
+    pub claimed_lane: SessionLane,
+    pub claimed_shard_id: u16,
+    pub claimed_epoch: u64,
+    pub claimed_amount: u64,
+    pub claimed_seq: u64,
     pub offending_tx_bytes: Vec<u8>,
+    pub session_sig: HotSessionSpendSig,
 }
 
 impl DelegationCapBreachProof {
-    /// Independently and cryptographically verify that this compact fraud proof actually proves
-    /// a genuine breach of an owner-signed delegation header (C-19).
-    pub fn verify(&self) -> Result<(), SessionError> {
+    /// Verify cryptographic authenticity of BOTH `owner_sig` (over `header`) AND `session_sig`
+    /// (over the offending spend parameters & `offending_tx_bytes` under `header.session_key_root`).
+    fn verify_signatures(&self) -> Result<(), SessionError> {
         if !ct_eq_32(&self.cert_id, &self.header.cert_id()) {
             return Err(SessionError::InvalidEncoding("cert_id mismatch".into()));
         }
@@ -445,7 +856,6 @@ impl DelegationCapBreachProof {
         ) {
             return Err(SessionError::Ots(OtsError::AddressMismatch.to_string()));
         }
-        // Cryptographically authenticate the owner's offline WOTS+ signature on `self.header`.
         verify_ots_signature(
             &self.owner_pubkey,
             TxDomain::KeyRotate,
@@ -458,45 +868,167 @@ impl DelegationCapBreachProof {
                 "offending_tx_bytes cannot be empty in DelegationCapBreachProof",
             ));
         }
+        // H-03: Cryptographically verify that the delegated hot session key committed in
+        // `header.session_key_root` actually signed this exact offending spend attempt!
+        if !self.session_sig.verify(
+            &self.header.session_key_root,
+            &self.cert_id,
+            self.claimed_lane,
+            self.claimed_shard_id,
+            self.claimed_epoch,
+            self.claimed_amount,
+            self.claimed_seq,
+            &self.offending_tx_bytes,
+        ) {
+            return Err(SessionError::InvalidSessionSignature);
+        }
+        Ok(())
+    }
+
+    /// Independently and cryptographically verify a stateless breach proof (closing C-19 & H-03).
+    ///
+    /// - Strictly requires valid `owner_sig` over `header` AND valid `session_sig` under
+    ///   `header.session_key_root`.
+    /// - Strictly rejects stateful breach claims (`SpendCapExceeded` requiring prior spend `> 0`,
+    ///   `SeqLimitExceeded` requiring `prior_last_seq`, and `SessionRevoked`) unless authenticated
+    ///   via [`Self::verify_with_state_commitment`], so an attacker cannot fabricate prior state!
+    pub fn verify(&self) -> Result<(), SessionError> {
+        self.verify_signatures()?;
         let violated = match self.breach_kind {
             DelegationBreachKind::SpendCapExceeded => {
-                // Verify offending tx bytes decode cleanly if 20-byte CompactFastTx and confirm
-                // `prior_cumulative_spent + amount > max_spend_cap` (or overflows u64).
-                let tx_ok = if self.offending_tx_bytes.len() == COMPACT_FAST_TX_BYTES {
+                // Statelessly provable ONLY when this single signed spend by itself exceeds
+                // `max_spend_cap` (with `prior_cumulative_spent == 0`). Stateful cumulative
+                // breaches MUST use `verify_with_state_commitment`.
+                if self.prior_cumulative_spent != 0 {
+                    return Err(SessionError::UnauthenticatedStateWitness);
+                }
+                let effective_amt = if self.offending_tx_bytes.len() == COMPACT_FAST_TX_BYTES {
                     let arr: [u8; COMPACT_FAST_TX_BYTES] =
                         self.offending_tx_bytes.as_slice().try_into().unwrap();
                     let tx = CompactFastTx::from_bytes(&arr);
-                    match self.prior_cumulative_spent.checked_add(tx.amount) {
-                        Some(sum) => {
-                            sum == self.observed_value && sum > self.header.max_spend_cap
-                        }
-                        None => self.observed_value == u64::MAX,
+                    if tx.amount != self.claimed_amount {
+                        return Err(SessionError::InvalidParameters(
+                            "CompactFastTx amount mismatches claimed_amount",
+                        ));
                     }
+                    tx.amount
                 } else {
-                    self.observed_value > self.header.max_spend_cap
-                        || (self.header.max_spend_cap == u64::MAX
-                            && self.prior_cumulative_spent > 0
-                            && self.observed_value == u64::MAX)
+                    self.claimed_amount
                 };
-                self.limit_value == self.header.max_spend_cap && tx_ok
+                self.limit_value == self.header.max_spend_cap
+                    && self.observed_value == effective_amt
+                    && effective_amt > self.header.max_spend_cap
             }
             DelegationBreachKind::EpochExpired => {
-                self.observed_value < self.header.epoch_start
-                    || self.observed_value > self.header.epoch_end
+                self.observed_value == self.claimed_epoch
+                    && self.limit_value == self.header.epoch_end
+                    && (self.claimed_epoch < self.header.epoch_start
+                        || self.claimed_epoch > self.header.epoch_end)
             }
             DelegationBreachKind::ShardMismatch => {
-                self.observed_value != self.header.shard_id as u64
+                self.observed_value == self.claimed_shard_id as u64
+                    && self.limit_value == self.header.shard_id as u64
+                    && self.claimed_shard_id != self.header.shard_id
+            }
+            DelegationBreachKind::LaneMismatch => {
+                self.observed_value == self.claimed_lane.to_u8() as u64
+                    && self.limit_value == self.header.allowed_lane.to_u8() as u64
+                    && self.claimed_lane != self.header.allowed_lane
             }
             DelegationBreachKind::SeqLimitExceeded => {
-                self.limit_value == self.header.max_seq
-                    && (self.observed_value == 0
-                        || self.observed_value > self.header.max_seq
-                        || self.observed_value <= self.prior_last_seq)
+                if self.claimed_seq == 0 || self.claimed_seq > self.header.max_seq {
+                    self.observed_value == self.claimed_seq
+                        && self.limit_value == self.header.max_seq
+                } else {
+                    // Non-monotonic replay (`1 <= seq <= prior_last_seq`) depends on ledger state!
+                    return Err(SessionError::UnauthenticatedStateWitness);
+                }
+            }
+            DelegationBreachKind::TxAmountMismatch => {
+                if self.offending_tx_bytes.len() != COMPACT_FAST_TX_BYTES {
+                    return Err(SessionError::InvalidParameters(
+                        "TxAmountMismatch requires 20-byte CompactFastTx",
+                    ));
+                }
+                let arr: [u8; COMPACT_FAST_TX_BYTES] =
+                    self.offending_tx_bytes.as_slice().try_into().unwrap();
+                let decoded = CompactFastTx::from_bytes(&arr);
+                self.observed_value == self.claimed_amount
+                    && self.limit_value == decoded.amount
+                    && decoded.amount != self.claimed_amount
+            }
+            DelegationBreachKind::SessionRevoked => {
+                return Err(SessionError::UnauthenticatedStateWitness);
             }
         };
         if !violated {
             return Err(SessionError::InvalidParameters(
                 "claimed delegation breach does not hold",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Cryptographically verify ANY breach proof (both stateless and stateful: cumulative
+    /// `SpendCapExceeded`, `SeqLimitExceeded` replay, or `SessionRevoked`) against a
+    /// consensus-authenticated [`SessionStateCommitment`] bound to the exact rejected request!
+    pub fn verify_with_state_commitment(
+        &self,
+        commitment: &SessionStateCommitment,
+        state_auth_key: &[u8; 32],
+    ) -> Result<(), SessionError> {
+        self.verify_signatures()?;
+        let tx_digest = sha3_256_domain(b"VRNM_HOTSESS_TX_V1", &self.offending_tx_bytes);
+        if !commitment.verify(state_auth_key)
+            || commitment.chain_id != self.header.chain_id
+            || !ct_eq_32(&commitment.cert_id, &self.cert_id)
+            || commitment.rejected_leaf_index != self.session_sig.leaf_index
+            || !ct_eq_32(&commitment.rejected_tx_digest, &tx_digest)
+        {
+            return Err(SessionError::UnauthenticatedStateWitness);
+        }
+        let violated = match self.breach_kind {
+            DelegationBreachKind::SpendCapExceeded => {
+                let effective_amt = if self.offending_tx_bytes.len() == COMPACT_FAST_TX_BYTES {
+                    let arr: [u8; COMPACT_FAST_TX_BYTES] =
+                        self.offending_tx_bytes.as_slice().try_into().unwrap();
+                    let tx = CompactFastTx::from_bytes(&arr);
+                    if tx.amount != self.claimed_amount {
+                        return Err(SessionError::InvalidParameters(
+                            "CompactFastTx amount mismatches claimed_amount",
+                        ));
+                    }
+                    tx.amount
+                } else {
+                    self.claimed_amount
+                };
+                if commitment.cumulative_spent != self.prior_cumulative_spent {
+                    return Err(SessionError::UnauthenticatedStateWitness);
+                }
+                let sum_exceeds = match commitment.cumulative_spent.checked_add(effective_amt) {
+                    Some(sum) => sum == self.observed_value && sum > self.header.max_spend_cap,
+                    None => self.observed_value == u64::MAX,
+                };
+                self.limit_value == self.header.max_spend_cap && sum_exceeds
+            }
+            DelegationBreachKind::SeqLimitExceeded => {
+                if commitment.last_seq != self.prior_last_seq {
+                    return Err(SessionError::UnauthenticatedStateWitness);
+                }
+                self.observed_value == self.claimed_seq
+                    && self.limit_value == self.header.max_seq
+                    && (self.claimed_seq == 0
+                        || self.claimed_seq > self.header.max_seq
+                        || self.claimed_seq <= commitment.last_seq)
+            }
+            DelegationBreachKind::SessionRevoked => {
+                commitment.revoked && self.observed_value == self.claimed_epoch
+            }
+            _ => return self.verify(),
+        };
+        if !violated {
+            return Err(SessionError::InvalidParameters(
+                "claimed stateful delegation breach does not hold",
             ));
         }
         Ok(())
@@ -508,15 +1040,19 @@ impl DelegationCapBreachProof {
         let mut out = Vec::with_capacity(
             8 + SESSION_HEADER_BYTES
                 + 32
-                + crate::ots_sig::OTS_PUBKEY_BYTES
+                + OTS_PUBKEY_BYTES
                 + 2
                 + sig_bytes.len()
                 + 1
                 + 32
+                + 1
                 + 2
-                + self.offending_tx_bytes.len(),
+                + 24
+                + 2
+                + self.offending_tx_bytes.len()
+                + HOT_SESS_SIG_BYTES,
         );
-        out.extend_from_slice(b"VRNMDBP2");
+        out.extend_from_slice(b"VRNMDBP3");
         out.extend_from_slice(&self.header.to_bytes());
         out.extend_from_slice(&self.cert_id);
         out.extend_from_slice(&self.owner_pubkey.to_bytes());
@@ -533,6 +1069,11 @@ impl DelegationCapBreachProof {
         out.extend_from_slice(&self.limit_value.to_be_bytes());
         out.extend_from_slice(&self.prior_cumulative_spent.to_be_bytes());
         out.extend_from_slice(&self.prior_last_seq.to_be_bytes());
+        out.push(self.claimed_lane.to_u8());
+        out.extend_from_slice(&self.claimed_shard_id.to_be_bytes());
+        out.extend_from_slice(&self.claimed_epoch.to_be_bytes());
+        out.extend_from_slice(&self.claimed_amount.to_be_bytes());
+        out.extend_from_slice(&self.claimed_seq.to_be_bytes());
         let tx_len = u16::try_from(self.offending_tx_bytes.len()).map_err(|_| {
             SessionError::FraudProofTooLarge {
                 len: self.offending_tx_bytes.len(),
@@ -541,6 +1082,7 @@ impl DelegationCapBreachProof {
         })?;
         out.extend_from_slice(&tx_len.to_be_bytes());
         out.extend_from_slice(&self.offending_tx_bytes);
+        self.session_sig.encode_into(&mut out);
         if out.len() > MAX_COMPACT_FRAUD_PROOF_BYTES {
             return Err(SessionError::FraudProofTooLarge {
                 len: out.len(),
@@ -552,14 +1094,24 @@ impl DelegationCapBreachProof {
 
     /// Deserialize from bytes produced by [`Self::to_compact_fraud_bytes`].
     pub fn from_compact_fraud_bytes(bytes: &[u8]) -> Result<Self, SessionError> {
-        let min_fixed =
-            8 + SESSION_HEADER_BYTES + 32 + crate::ots_sig::OTS_PUBKEY_BYTES + 2 + 1 + 32 + 2;
+        let min_fixed = 8
+            + SESSION_HEADER_BYTES
+            + 32
+            + OTS_PUBKEY_BYTES
+            + 2
+            + 1
+            + 32
+            + 1
+            + 2
+            + 24
+            + 2
+            + HOT_SESS_SIG_BYTES;
         if bytes.len() < min_fixed || bytes.len() > MAX_COMPACT_FRAUD_PROOF_BYTES {
             return Err(SessionError::InvalidEncoding(
                 "DelegationCapBreachProof invalid length".into(),
             ));
         }
-        if &bytes[0..8] != b"VRNMDBP2" {
+        if &bytes[0..8] != b"VRNMDBP3" {
             return Err(SessionError::InvalidEncoding(
                 "invalid DelegationCapBreachProof magic".into(),
             ));
@@ -570,12 +1122,11 @@ impl DelegationCapBreachProof {
         let mut cert_id = [0u8; 32];
         cert_id.copy_from_slice(&bytes[c..c + 32]);
         c += 32;
-        let owner_pubkey =
-            OtsPublicKey::from_bytes(&bytes[c..c + crate::ots_sig::OTS_PUBKEY_BYTES])?;
-        c += crate::ots_sig::OTS_PUBKEY_BYTES;
+        let owner_pubkey = OtsPublicKey::from_bytes(&bytes[c..c + OTS_PUBKEY_BYTES])?;
+        c += OTS_PUBKEY_BYTES;
         let sig_len = u16::from_be_bytes(bytes[c..c + 2].try_into().unwrap()) as usize;
         c += 2;
-        if c + sig_len + 1 + 32 + 2 > bytes.len() {
+        if c + sig_len + 1 + 32 + 1 + 2 + 24 + 2 + HOT_SESS_SIG_BYTES > bytes.len() {
             return Err(SessionError::InvalidEncoding(
                 "DelegationCapBreachProof truncated owner_sig".into(),
             ));
@@ -593,14 +1144,29 @@ impl DelegationCapBreachProof {
         c += 8;
         let prior_last_seq = u64::from_be_bytes(bytes[c..c + 8].try_into().unwrap());
         c += 8;
+        let claimed_lane = SessionLane::from_u8(bytes[c])
+            .ok_or_else(|| SessionError::InvalidEncoding("invalid claimed_lane".into()))?;
+        c += 1;
+        let claimed_shard_id = u16::from_be_bytes(bytes[c..c + 2].try_into().unwrap());
+        c += 2;
+        let claimed_epoch = u64::from_be_bytes(bytes[c..c + 8].try_into().unwrap());
+        c += 8;
+        let claimed_amount = u64::from_be_bytes(bytes[c..c + 8].try_into().unwrap());
+        c += 8;
+        let claimed_seq = u64::from_be_bytes(bytes[c..c + 8].try_into().unwrap());
+        c += 8;
         let tx_len = u16::from_be_bytes(bytes[c..c + 2].try_into().unwrap()) as usize;
         c += 2;
-        if bytes.len() != c + tx_len {
+        if bytes.len() != c + tx_len + HOT_SESS_SIG_BYTES {
             return Err(SessionError::InvalidEncoding(
-                "DelegationCapBreachProof trailing/truncated tx bytes".into(),
+                "DelegationCapBreachProof trailing/truncated tx or session_sig bytes".into(),
             ));
         }
         let offending_tx_bytes = bytes[c..c + tx_len].to_vec();
+        c += tx_len;
+        let session_sig = HotSessionSpendSig::decode_from(&bytes[c..]).ok_or_else(|| {
+            SessionError::InvalidEncoding("malformed HotSessionSpendSig".into())
+        })?;
         Ok(Self {
             header,
             cert_id,
@@ -611,13 +1177,19 @@ impl DelegationCapBreachProof {
             limit_value,
             prior_cumulative_spent,
             prior_last_seq,
+            claimed_lane,
+            claimed_shard_id,
+            claimed_epoch,
+            claimed_amount,
+            claimed_seq,
             offending_tx_bytes,
+            session_sig,
         })
     }
 }
 
-/// Per-session spend-cap, epoch-window, lane, revocation, and shard tracker that emits a
-/// cryptographically self-verifying [`DelegationCapBreachProof`] on any policy violation.
+/// Per-session spend-cap, epoch-window, lane, revocation, and shard tracker that authenticates
+/// hot-session spend signatures and emits self-consistent [`DelegationCapBreachProof`]s (H-03).
 #[derive(Debug, Clone)]
 pub struct SessionCapTracker {
     pub header: SessionDelegationHeader,
@@ -626,6 +1198,7 @@ pub struct SessionCapTracker {
     pub cumulative_spent: u64,
     pub last_seq: u64,
     pub revoked: bool,
+    spent_hot_leaves: BTreeSet<u16>,
 }
 
 impl SessionCapTracker {
@@ -637,6 +1210,7 @@ impl SessionCapTracker {
             cumulative_spent: 0,
             last_seq: 0,
             revoked: false,
+            spent_hot_leaves: BTreeSet::new(),
         }
     }
 
@@ -651,9 +1225,50 @@ impl SessionCapTracker {
         self.revoked
     }
 
-    /// Record a fast-path spend, returning `Err(DelegationCapBreachProof)` without mutating state
-    /// if the session is revoked, or if the shard, epoch window, sequence limit, `tx_bytes`
-    /// amount, or cumulative spend cap is violated.
+    /// Produce a consensus-authenticated [`SessionStateCommitment`] bound to a specific rejected
+    /// breach proof so stateful breaches (`SpendCapExceeded` with prior spend, `SeqLimitExceeded`
+    /// replay, `SessionRevoked`) verify non-repudiably without double-counting settled leaves!
+    pub fn sign_state_commitment_for_breach(
+        &self,
+        breach: &DelegationCapBreachProof,
+        state_auth_key: &[u8; 32],
+    ) -> Option<SessionStateCommitment> {
+        // Never sign a commitment for a leaf that was ALREADY settled honestly!
+        if self.spent_hot_leaves.contains(&breach.session_sig.leaf_index) {
+            return None;
+        }
+        let cert_id = self.header.cert_id();
+        if !ct_eq_32(&cert_id, &breach.cert_id) {
+            return None;
+        }
+        let rejected_tx_digest =
+            sha3_256_domain(b"VRNM_HOTSESS_TX_V1", &breach.offending_tx_bytes);
+        let auth_mac = SessionStateCommitment::compute_mac(
+            self.header.chain_id,
+            &cert_id,
+            self.revoked,
+            self.cumulative_spent,
+            self.last_seq,
+            breach.session_sig.leaf_index,
+            &rejected_tx_digest,
+            state_auth_key,
+        );
+        Some(SessionStateCommitment {
+            chain_id: self.header.chain_id,
+            cert_id,
+            revoked: self.revoked,
+            cumulative_spent: self.cumulative_spent,
+            last_seq: self.last_seq,
+            rejected_leaf_index: breach.session_sig.leaf_index,
+            rejected_tx_digest,
+            auth_mac,
+        })
+    }
+
+    /// Record an authenticated fast-path spend, verifying `session_sig` against
+    /// `header.session_key_root` FIRST (so unauthenticated callers cannot trigger false breaches),
+    /// and emitting a self-consistent [`DelegationCapBreachProof`] on any policy violation.
+    #[allow(clippy::too_many_arguments)]
     pub fn check_and_record_spend(
         &mut self,
         shard_id: u16,
@@ -661,7 +1276,8 @@ impl SessionCapTracker {
         amount: u64,
         seq: u64,
         tx_bytes: &[u8],
-    ) -> Result<(), DelegationCapBreachProof> {
+        session_sig: &HotSessionSpendSig,
+    ) -> Result<(), SessionSpendError> {
         self.check_and_record_spend_with_lane(
             self.header.allowed_lane,
             shard_id,
@@ -669,12 +1285,12 @@ impl SessionCapTracker {
             amount,
             seq,
             tx_bytes,
+            session_sig,
         )
     }
 
-    /// Lane-enforced fast-path spend validation (closing L-07): enforces `revoked == false`,
-    /// `lane == header.allowed_lane`, `CompactFastTx` `tx_bytes` amount cross-checking, shard,
-    /// epoch window, monotonic seq, and `checked_add` cumulative spend cap.
+    /// Lane-enforced authenticated fast-path spend validation (closing H-03 & L-07).
+    #[allow(clippy::too_many_arguments)]
     pub fn check_and_record_spend_with_lane(
         &mut self,
         lane: SessionLane,
@@ -683,11 +1299,28 @@ impl SessionCapTracker {
         amount: u64,
         seq: u64,
         tx_bytes: &[u8],
-    ) -> Result<(), DelegationCapBreachProof> {
+        session_sig: &HotSessionSpendSig,
+    ) -> Result<(), SessionSpendError> {
+        let cert_id = self.header.cert_id();
+        // H-03: Authenticate `session_sig` against `header.session_key_root` FIRST!
+        // Unauthenticated requests are rejected without emitting a slashable breach proof.
+        if !session_sig.verify(
+            &self.header.session_key_root,
+            &cert_id,
+            lane,
+            shard_id,
+            current_epoch,
+            amount,
+            seq,
+            tx_bytes,
+        ) {
+            return Err(SessionSpendError::InvalidSessionSignature);
+        }
+
         let build_proof = |breach_kind, observed_value, limit_value, prior, prior_seq| {
-            DelegationCapBreachProof {
+            SessionSpendError::Breach(Box::new(DelegationCapBreachProof {
                 header: self.header,
-                cert_id: self.header.cert_id(),
+                cert_id,
                 owner_pubkey: self.owner_pubkey,
                 owner_sig: self.owner_sig.clone(),
                 breach_kind,
@@ -695,14 +1328,20 @@ impl SessionCapTracker {
                 limit_value,
                 prior_cumulative_spent: prior,
                 prior_last_seq: prior_seq,
+                claimed_lane: lane,
+                claimed_shard_id: shard_id,
+                claimed_epoch: current_epoch,
+                claimed_amount: amount,
+                claimed_seq: seq,
                 offending_tx_bytes: tx_bytes.to_vec(),
-            }
+                session_sig: *session_sig,
+            }))
         };
 
         if self.revoked {
             return Err(build_proof(
-                DelegationBreachKind::EpochExpired,
-                u64::MAX,
+                DelegationBreachKind::SessionRevoked,
+                current_epoch,
                 self.header.epoch_end,
                 self.cumulative_spent,
                 self.last_seq,
@@ -710,7 +1349,7 @@ impl SessionCapTracker {
         }
         if lane != self.header.allowed_lane {
             return Err(build_proof(
-                DelegationBreachKind::ShardMismatch,
+                DelegationBreachKind::LaneMismatch,
                 lane.to_u8() as u64,
                 self.header.allowed_lane.to_u8() as u64,
                 self.cumulative_spent,
@@ -735,15 +1374,15 @@ impl SessionCapTracker {
                 self.last_seq,
             ));
         }
-        // L-07: Cross-check `tx_bytes` against `amount` when a 20-byte CompactFastTx is supplied.
+        // H-03 / L-07: Cross-check `tx_bytes` against `amount` and emit distinct `TxAmountMismatch`.
         if tx_bytes.len() == COMPACT_FAST_TX_BYTES {
             let arr: [u8; COMPACT_FAST_TX_BYTES] = tx_bytes.try_into().unwrap();
             let decoded = CompactFastTx::from_bytes(&arr);
             if decoded.amount != amount {
                 return Err(build_proof(
-                    DelegationBreachKind::SpendCapExceeded,
+                    DelegationBreachKind::TxAmountMismatch,
+                    amount,
                     decoded.amount,
-                    self.header.max_spend_cap,
                     self.cumulative_spent,
                     self.last_seq,
                 ));
@@ -776,6 +1415,7 @@ impl SessionCapTracker {
                 self.last_seq,
             ));
         }
+        self.spent_hot_leaves.insert(session_sig.leaf_index);
         self.cumulative_spent = new_total;
         self.last_seq = seq;
         Ok(())
@@ -1125,7 +1765,31 @@ impl ModeAFoldedBatchProof {
     }
 }
 
-/// Sign one sender's burst of `(w0, w1)` limbs for `N` verifiers using Mode A Stride-8 Poly-CW.
+/// Deterministic ordered payload digest committing the exact Mode A sender bursts BEFORE
+/// deriving post-commit `gamma` (closing H-01: never trust an unverified caller-supplied digest!).
+pub fn mode_a_bursts_payload_digest(
+    ordered_sender_bursts: &[(ModeAPadContext, Vec<(u128, u128)>)],
+) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(b"VRNM_MODE_A_BURSTS_V1");
+    h.update(&(ordered_sender_bursts.len() as u64).to_be_bytes());
+    for (ctx, tx_limbs) in ordered_sender_bursts {
+        h.update(&ctx.sender_idx.to_be_bytes());
+        h.update(&ctx.shard_id.to_be_bytes());
+        h.update(&ctx.epoch.to_be_bytes());
+        h.update(&ctx.batch_seq.to_be_bytes());
+        h.update(&ctx.start_page.to_be_bytes());
+        h.update(&(tx_limbs.len() as u64).to_be_bytes());
+        for &(w0, w1) in tx_limbs {
+            h.update(&w0.to_le_bytes());
+            h.update(&w1.to_le_bytes());
+        }
+    }
+    h.finalize()
+}
+
+/// Sign one sender's burst of `(w0, w1)` limbs for `N` verifiers using Mode A Stride-8 Poly-CW,
+/// enforcing `sender_idx` and `start_page` continuity on every limb (closing H-01).
 pub fn mode_a_sign_sender_burst(
     ctx: ModeAPadContext,
     tx_limbs: &[(u128, u128)],
@@ -1137,7 +1801,29 @@ pub fn mode_a_sign_sender_burst(
         ));
     }
     let mut flat = Vec::with_capacity(tx_limbs.len() * 2);
-    for &(w0, w1) in tx_limbs {
+    for (offset, &(w0, w1)) in tx_limbs.iter().enumerate() {
+        if w0 >= PRIME_P || w1 >= PRIME_P {
+            return Err(SessionError::InvalidParameters(
+                "non-canonical Mode A tx limb >= PRIME_P",
+            ));
+        }
+        let limb_sender = (w0 & 0xFFFF_FFFF) as u32;
+        if limb_sender != ctx.sender_idx {
+            return Err(SessionError::InvalidParameters(
+                "Mode A limb sender_idx does not match ModeAPadContext.sender_idx",
+            ));
+        }
+        let expected_page = ctx
+            .start_page
+            .checked_add(offset as u64)
+            .ok_or(SessionError::InvalidParameters("Mode A start_page overflow"))?;
+        if w1 != expected_page as u128 {
+            return Err(SessionError::ImplicitSeqMismatch {
+                sender: ctx.sender_idx,
+                expected: expected_page,
+                got: w1 as u64,
+            });
+        }
         flat.push(w0);
         flat.push(w1);
     }
@@ -1197,6 +1883,16 @@ pub struct ModeAVerifierState {
     burned_contexts: BTreeSet<ModeAPadContext>,
 }
 
+impl Drop for ModeAVerifierState {
+    fn drop(&mut self) {
+        for (r, s) in self.active_keys.values_mut() {
+            zeroize_u128(r);
+            zeroize_u128(s);
+        }
+        self.active_keys.clear();
+    }
+}
+
 impl ModeAVerifierState {
     pub fn new(verifier_idx: usize) -> Self {
         Self {
@@ -1217,16 +1913,19 @@ impl ModeAVerifierState {
                 "Mode A key must satisfy 0 < r < PRIME_P and s_batch < PRIME_P",
             ));
         }
-        if self.burned_contexts.contains(&ctx) {
+        // H-01: Reject BOTH burned contexts AND duplicate unburned keys so active pads can never
+        // be silently overwritten.
+        if self.burned_contexts.contains(&ctx) || self.active_keys.contains_key(&ctx) {
             return Err(SessionError::PadAlreadyBurned);
         }
         self.active_keys.insert(ctx, (r, s_batch));
         Ok(())
     }
 
-    /// Verify a folded Mode A batch proof on verifier `h` in constant time, rejecting `gamma == 0`,
-    /// `gamma >= PRIME_P`, non-canonical limbs/tags, empty bursts, and duplicate/burned contexts,
-    /// and burning every consumed one-time `s_{u,batch,h}` pad atomically upon acceptance (C-16).
+    /// Verify a folded Mode A batch proof on verifier `h` in constant time, enforcing BOTH
+    /// `sender_idx` AND `start_page` sequence continuity on every limb (closing H-01), rejecting
+    /// `gamma == 0`, `gamma >= PRIME_P`, non-canonical limbs/tags, empty bursts, and
+    /// duplicate/burned contexts, and burning every consumed one-time `s_{u,batch,h}` pad atomically.
     pub fn verify_and_burn_folded(
         &mut self,
         proof: &ModeAFoldedBatchProof,
@@ -1274,11 +1973,31 @@ impl ModeAVerifierState {
                 .get(ctx)
                 .ok_or(SessionError::MissingVerifierKey)?;
             let mut flat = Vec::with_capacity(tx_limbs.len() * 2);
-            for &(w0, w1) in tx_limbs {
+            for (offset, &(w0, w1)) in tx_limbs.iter().enumerate() {
                 if w0 >= PRIME_P || w1 >= PRIME_P {
                     return Err(SessionError::InvalidParameters(
                         "non-canonical Mode A tx limb >= PRIME_P",
                     ));
+                }
+                // H-01: Bind `sender_idx` (low 32 bits of w0) strictly to `ctx.sender_idx`
+                // to prevent cross-sender impersonation!
+                let limb_sender = (w0 & 0xFFFF_FFFF) as u32;
+                if limb_sender != ctx.sender_idx {
+                    return Err(SessionError::InvalidParameters(
+                        "Mode A limb sender_idx does not match ModeAPadContext.sender_idx",
+                    ));
+                }
+                // H-01: Bind `w1` strictly to monotonic `ctx.start_page + offset`!
+                let expected_page = ctx
+                    .start_page
+                    .checked_add(offset as u64)
+                    .ok_or(SessionError::InvalidParameters("Mode A start_page overflow"))?;
+                if w1 != expected_page as u128 {
+                    return Err(SessionError::ImplicitSeqMismatch {
+                        sender: ctx.sender_idx,
+                        expected: expected_page,
+                        got: w1 as u64,
+                    });
                 }
                 flat.push(w0);
                 flat.push(w1);
@@ -1307,11 +2026,11 @@ impl ModeAVerifierState {
     }
 
     /// Verify a folded Mode A batch proof while ALSO enforcing `chain_id` and exact post-commit
-    /// Fiat-Shamir `gamma == derive_batch_gamma(...)` binding (C-16).
+    /// Fiat-Shamir `gamma == derive_batch_gamma(...)` derived DIRECTLY from `ordered_sender_bursts`
+    /// (closing C-16 & H-01: never trusts an unverified caller-supplied digest!).
     pub fn verify_and_burn_folded_bound(
         &mut self,
         expected_chain_id: u64,
-        ordered_payload_digest: &[u8; 32],
         proof: &ModeAFoldedBatchProof,
         ordered_sender_bursts: &[(ModeAPadContext, Vec<(u128, u128)>)],
     ) -> Result<(), SessionError> {
@@ -1321,12 +2040,13 @@ impl ModeAVerifierState {
                 got: proof.chain_id,
             });
         }
+        let derived_digest = mode_a_bursts_payload_digest(ordered_sender_bursts);
         let expected_gamma = derive_batch_gamma(
             proof.chain_id,
             proof.shard_id,
             proof.epoch,
             proof.batch_seq,
-            ordered_payload_digest,
+            &derived_digest,
         );
         if !ct_eq_u128(proof.gamma, expected_gamma) {
             return Err(SessionError::InvalidParameters(
@@ -1851,6 +2571,7 @@ mod tests {
         )
         .unwrap();
         let owner = ks.address();
+        let mut hot_signer = HotSessionOtsTree::from_seed([0xABu8; 32]);
         let header = SessionDelegationHeader::new(
             Network::Mainnet.chain_id(),
             7, // shard 7
@@ -1860,11 +2581,20 @@ mod tests {
             1_000,
             SessionLane::Express,
             owner,
-            [0xABu8; 32],
+            hot_signer.session_key_root(),
         )
         .unwrap();
 
+        // L-01 regression: signing a header for wrong chain_id (Testnet on Mainnet keystore) MUST fail!
+        let mut wrong_chain_hdr = header;
+        wrong_chain_hdr.chain_id = Network::Testnet.chain_id();
+        assert!(matches!(
+            SessionDelegationCert::sign_offline(&mut ks, wrong_chain_hdr),
+            Err(SessionError::ChainIdMismatch { .. })
+        ));
+
         let cert = SessionDelegationCert::sign_offline(&mut ks, header).unwrap();
+        let cert_id = cert.cert_id();
         // Offline verification passes inside epoch window [10, 20], fails outside!
         cert.verify_offline(Network::Mainnet.chain_id(), 15).unwrap();
         assert!(matches!(
@@ -1877,20 +2607,22 @@ mod tests {
 
         // Spend-cap & epoch-expiry tracking + compact <= 3.5 KB DelegationCapBreachProof!
         let mut tracker = SessionCapTracker::from_verified_cert(&cert);
-        let tx1 = CompactFastTx::new(1, 2, 60_000, 1, 0).unwrap();
-        tracker
-            .check_and_record_spend(7, 15, tx1.amount, 1, &tx1.to_bytes())
-            .unwrap();
-        assert_eq!(tracker.cumulative_spent, 60_000);
+        let state_auth_key = [0x5Au8; 32];
 
-        // Exceed spend cap (60,000 + 50,000 > 100,000) -> emits verifiable <= 3.5 KB fraud proof!
-        let tx_over = CompactFastTx::new(1, 2, 50_000, 2, 0).unwrap();
-        let cap_proof = tracker
-            .check_and_record_spend(7, 15, tx_over.amount, 2, &tx_over.to_bytes())
-            .expect_err("spend cap breach must emit DelegationCapBreachProof");
-        assert_eq!(cap_proof.breach_kind, DelegationBreachKind::SpendCapExceeded);
-        cap_proof.verify().unwrap();
-        let compact = cap_proof.to_compact_fraud_bytes().unwrap();
+        // Stateless single-tx spend cap breach (120_000 > 100_000 with prior == 0): verifies statelessly!
+        let tx_huge = CompactFastTx::new(1, 2, 120_000, 1, 0).unwrap();
+        let huge_bytes = tx_huge.to_bytes();
+        let huge_sig = hot_signer
+            .sign_spend(&cert_id, SessionLane::Express, 7, 15, tx_huge.amount, 1, &huge_bytes)
+            .unwrap();
+        let huge_proof = tracker
+            .check_and_record_spend(7, 15, tx_huge.amount, 1, &huge_bytes, &huge_sig)
+            .expect_err("single-tx spend cap breach must emit DelegationCapBreachProof")
+            .into_breach()
+            .unwrap();
+        assert_eq!(huge_proof.breach_kind, DelegationBreachKind::SpendCapExceeded);
+        huge_proof.verify().unwrap();
+        let compact = huge_proof.to_compact_fraud_bytes().unwrap();
         assert!(
             compact.len() <= MAX_COMPACT_FRAUD_PROOF_BYTES,
             "fraud proof {} B > 3500 B cap",
@@ -1898,16 +2630,109 @@ mod tests {
         );
         assert_eq!(
             DelegationCapBreachProof::from_compact_fraud_bytes(&compact).unwrap(),
-            cap_proof
+            huge_proof
         );
 
-        // Epoch expiry breach -> emits verifiable <= 3.5 KB fraud proof!
+        // H-03 exploit regression: forging a breach proof without the hot session key MUST FAIL!
+        let mut forged = huge_proof.clone();
+        forged.session_sig.wots_sig[0][0] ^= 1;
+        assert_eq!(forged.verify(), Err(SessionError::InvalidSessionSignature));
+
+        // Honest spend of 60,000 succeeds.
+        let tx1 = CompactFastTx::new(1, 2, 60_000, 1, 0).unwrap();
+        let tx1_bytes = tx1.to_bytes();
+        let tx1_sig = hot_signer
+            .sign_spend(&cert_id, SessionLane::Express, 7, 15, tx1.amount, 1, &tx1_bytes)
+            .unwrap();
+        tracker
+            .check_and_record_spend(7, 15, tx1.amount, 1, &tx1_bytes, &tx1_sig)
+            .unwrap();
+        assert_eq!(tracker.cumulative_spent, 60_000);
+
+        // Cumulative spend cap breach (60,000 + 50,000 > 100,000): stateless verify() MUST reject
+        // (cannot trust unauthenticated prior_cumulative_spent!), while verify_with_state_commitment PASSES!
+        let tx_over = CompactFastTx::new(1, 2, 50_000, 2, 0).unwrap();
+        let over_bytes = tx_over.to_bytes();
+        let over_sig = hot_signer
+            .sign_spend(&cert_id, SessionLane::Express, 7, 15, tx_over.amount, 2, &over_bytes)
+            .unwrap();
+        let cap_proof = tracker
+            .check_and_record_spend(7, 15, tx_over.amount, 2, &over_bytes, &over_sig)
+            .expect_err("cumulative spend cap breach must emit DelegationCapBreachProof")
+            .into_breach()
+            .unwrap();
+        assert_eq!(cap_proof.breach_kind, DelegationBreachKind::SpendCapExceeded);
+        assert_eq!(cap_proof.verify(), Err(SessionError::UnauthenticatedStateWitness));
+        let state_commit = tracker
+            .sign_state_commitment_for_breach(&cap_proof, &state_auth_key)
+            .unwrap();
+        cap_proof
+            .verify_with_state_commitment(&state_commit, &state_auth_key)
+            .unwrap();
+
+        // Epoch expiry breach -> stateless verify() succeeds!
+        let exp_sig = hot_signer
+            .sign_spend(&cert_id, SessionLane::Express, 7, 25, 1_000, 2, &tx1_bytes)
+            .unwrap();
         let exp_proof = tracker
-            .check_and_record_spend(7, 25, 1_000, 2, &tx1.to_bytes())
-            .expect_err("expired epoch must emit DelegationCapBreachProof");
+            .check_and_record_spend(7, 25, 1_000, 2, &tx1_bytes, &exp_sig)
+            .expect_err("expired epoch must emit DelegationCapBreachProof")
+            .into_breach()
+            .unwrap();
         assert_eq!(exp_proof.breach_kind, DelegationBreachKind::EpochExpired);
         exp_proof.verify().unwrap();
         assert!(exp_proof.to_compact_fraud_bytes().unwrap().len() <= MAX_COMPACT_FRAUD_PROOF_BYTES);
+
+        // H-03 consistency regressions: LaneMismatch, TxAmountMismatch, and SessionRevoked
+        // ALL emit distinct, self-consistent breach proofs that verify cleanly!
+        let lane_sig = hot_signer
+            .sign_spend(&cert_id, SessionLane::Shielded, 7, 15, tx1.amount, 2, &tx1_bytes)
+            .unwrap();
+        let lane_proof = tracker
+            .check_and_record_spend_with_lane(
+                SessionLane::Shielded,
+                7,
+                15,
+                tx1.amount,
+                2,
+                &tx1_bytes,
+                &lane_sig,
+            )
+            .expect_err("lane escape must emit LaneMismatch")
+            .into_breach()
+            .unwrap();
+        assert_eq!(lane_proof.breach_kind, DelegationBreachKind::LaneMismatch);
+        lane_proof.verify().unwrap();
+
+        let amt_mismatch_sig = hot_signer
+            .sign_spend(&cert_id, SessionLane::Express, 7, 15, 1_000, 2, &tx1_bytes)
+            .unwrap();
+        let amt_proof = tracker
+            .check_and_record_spend(7, 15, 1_000, 2, &tx1_bytes, &amt_mismatch_sig)
+            .expect_err("amount mismatch must emit TxAmountMismatch")
+            .into_breach()
+            .unwrap();
+        assert_eq!(amt_proof.breach_kind, DelegationBreachKind::TxAmountMismatch);
+        amt_proof.verify().unwrap();
+
+        // Revocation breach: emits SessionRevoked and verifies under authenticated state commitment.
+        tracker.revoke();
+        let rev_sig = hot_signer
+            .sign_spend(&cert_id, SessionLane::Express, 7, 15, tx1.amount, 2, &tx1_bytes)
+            .unwrap();
+        let rev_proof = tracker
+            .check_and_record_spend(7, 15, tx1.amount, 2, &tx1_bytes, &rev_sig)
+            .expect_err("revoked session must emit SessionRevoked")
+            .into_breach()
+            .unwrap();
+        assert_eq!(rev_proof.breach_kind, DelegationBreachKind::SessionRevoked);
+        assert_eq!(rev_proof.verify(), Err(SessionError::UnauthenticatedStateWitness));
+        let rev_commit = tracker
+            .sign_state_commitment_for_breach(&rev_proof, &state_auth_key)
+            .unwrap();
+        rev_proof
+            .verify_with_state_commitment(&rev_commit, &state_auth_key)
+            .unwrap();
 
         // State untouched after rejected breaches!
         assert_eq!(tracker.cumulative_spent, 60_000);
@@ -1971,12 +2796,26 @@ mod tests {
         // Exact 16 * N = 64 bytes total across ALL 16,384 transactions!
         assert_eq!(folded.vector_wire_bytes(), NUM_VERIFIERS * 16);
 
-        // 1. Tampering 1 bit in tx #9,999 (inside sender burst) MUST FAIL verification!
+        // 1. Tampering 1 bit in tx #9,999 amount (bit 64) MUST FAIL MAC verification!
         let mut tampered_inputs = ordered_inputs.clone();
-        tampered_inputs[7].1[500].0 ^= 1;
+        tampered_inputs[7].1[500].0 ^= 1u128 << 64;
         assert!(matches!(
             verifiers[0].verify_and_burn_folded(&folded, &tampered_inputs),
             Err(SessionError::BatchAuthFailed { verifier_idx: 0 })
+        ));
+
+        // 1b. H-01 regression: cross-sender impersonation (limb sender_idx != ctx.sender_idx)
+        // MUST be rejected even if the malicious sender signs with their own valid Mode A key!
+        let mut imp_inputs = ordered_inputs.clone();
+        imp_inputs[0].1[0].0 ^= 1; // changes low-32-bit sender_idx from 0 to 1
+        assert!(matches!(
+            verifiers[0].verify_and_burn_folded(&folded, &imp_inputs),
+            Err(SessionError::InvalidParameters(_))
+        ));
+        // Duplicate install_key for an active unburned context MUST also be rejected (H-01)!
+        assert!(matches!(
+            verifiers[0].install_key(ordered_inputs[0].0, 1, 2),
+            Err(SessionError::PadAlreadyBurned)
         ));
 
         // 2. Reordering two txs of the same sender alters implicit w1 page_ids -> MUST FAIL!
@@ -1984,16 +2823,21 @@ mod tests {
         reordered_inputs[0].1.swap(10, 11);
         assert!(matches!(
             verifiers[0].verify_and_burn_folded(&folded, &reordered_inputs),
-            Err(SessionError::BatchAuthFailed { verifier_idx: 0 })
+            Err(SessionError::ImplicitSeqMismatch { .. })
         ));
 
-        // 3. Honest verification succeeds on all 4 verifiers and burns pads permanently!
+        // 3. Honest bound verification derives payload digest directly from ordered_inputs
+        // (H-01: never trusts caller-supplied digest!) and burns pads permanently!
+        let bound_digest = mode_a_bursts_payload_digest(&ordered_inputs);
+        let bound_gamma = derive_batch_gamma(1, 3, 5, 42, &bound_digest);
+        let bound_folded = mode_a_fold_batch(1, 3, 5, 42, bound_gamma, &sender_bursts).unwrap();
         for v in &mut verifiers {
-            v.verify_and_burn_folded(&folded, &ordered_inputs).unwrap();
+            v.verify_and_burn_folded_bound(1, &bound_folded, &ordered_inputs)
+                .unwrap();
         }
         // Replay of the exact same batch MUST fail with PadAlreadyBurned!
         assert!(matches!(
-            verifiers[0].verify_and_burn_folded(&folded, &ordered_inputs),
+            verifiers[0].verify_and_burn_folded_bound(1, &bound_folded, &ordered_inputs),
             Err(SessionError::PadAlreadyBurned)
         ));
 

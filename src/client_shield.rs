@@ -756,6 +756,33 @@ impl ClientBlindedVault {
                 &note.amount_bits,
                 commit_scheme,
             )?;
+            // M-03: Also enforce out-of-band `expected_sender_key` authentication in the
+            // `(N + 1)`-share branch (including all 1-validator vaults!) via zero-leak masked opening.
+            if let Some(key) = expected_sender_key {
+                let Some(ref tag) = note.sender_auth_tag else {
+                    return Err(VaultError::InvalidNoteCommitment);
+                };
+                let mut r_mask = random_field_elem();
+                let r_vault = vault_engine.deal_secret(r_mask)?;
+                let masked_vault = note.amount_shares.add(&r_vault)?;
+                let u_open = vault_engine
+                    .open_and_mac_check(session_id.wrapping_add(200), &masked_vault, commit_scheme)
+                    .map_err(VaultError::ValidatorTamperingDetected)?;
+                let mut v_plain = sub_mod(u_open, r_mask);
+                zeroize_u128(&mut r_mask);
+                let expected_tag = compute_sender_note_auth_tag(
+                    key,
+                    &note.note_id,
+                    &note.sender_addr,
+                    &note.recipient_addr,
+                    &note.nonce,
+                    v_plain,
+                );
+                zeroize_u128(&mut v_plain);
+                if !ct_eq_32(tag, &expected_tag) {
+                    return Err(VaultError::InvalidNoteCommitment);
+                }
+            }
             note.amount_shares.clone()
         } else {
             return Err(VaultError::Spdz(SpdzError::PartyMismatch));
@@ -1121,5 +1148,44 @@ mod tests {
         bob.absorb_deposit_note_with_sender_auth(222, &auth_note, &shared_secret, &commit)
             .unwrap();
         assert_eq!(bob.verify_and_reconstruct_balance(223, &commit).unwrap(), 63_000);
+    }
+
+    #[test]
+    fn test_m03_same_vault_note_branch_enforces_sender_auth_tag() {
+        let commit = ItCwCommitmentScheme::new_random();
+        let owner = [0x91u8; 32];
+        let mut vault = ClientBlindedVault::open_vault(owner, 4, 16, 1_000).unwrap();
+        let note = vault.create_deposit_note(500).unwrap();
+        let secret = [0x44u8; 32];
+
+        // Same-vault (N+1)-share note without sender_auth_tag MUST fail when sender_auth is required!
+        assert_eq!(
+            vault.absorb_deposit_note_with_sender_auth(300, &note, &secret, &commit),
+            Err(VaultError::InvalidNoteCommitment)
+        );
+
+        // Wrong tag on (N+1)-share note MUST also fail!
+        let mut bad_tag_note = note.clone();
+        bad_tag_note.sender_auth_tag = Some([0xAAu8; 32]);
+        assert_eq!(
+            vault.absorb_deposit_note_with_sender_auth(301, &bad_tag_note, &secret, &commit),
+            Err(VaultError::InvalidNoteCommitment)
+        );
+        assert_eq!(vault.verify_and_reconstruct_balance(302, &commit).unwrap(), 1_000);
+
+        // Valid sender_auth_tag over (note_id, sender, recipient, nonce, amount) succeeds cleanly!
+        let mut auth_note = note;
+        auth_note.sender_auth_tag = Some(compute_sender_note_auth_tag(
+            &secret,
+            &auth_note.note_id,
+            &auth_note.sender_addr,
+            &auth_note.recipient_addr,
+            &auth_note.nonce,
+            500,
+        ));
+        vault
+            .absorb_deposit_note_with_sender_auth(303, &auth_note, &secret, &commit)
+            .unwrap();
+        assert_eq!(vault.verify_and_reconstruct_balance(304, &commit).unwrap(), 1_500);
     }
 }

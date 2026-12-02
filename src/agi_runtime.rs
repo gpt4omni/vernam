@@ -23,7 +23,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use crate::agent_capability::{CAP_DOMAIN_EXPRESS, CapabilityLedgerTracker};
+use crate::agent_capability::{CAP_DOMAIN_AGI_PROGRAM, CapabilityLedgerTracker};
 use crate::ct_hardening::{ct_eq_u128, ct_select_u128};
 use crate::field::{PRIME_P, add_mod, mul_mod, random_nonzero_field_elem, sub_mod};
 use crate::keccak::{Sha3_256, sha3_256_domain};
@@ -43,6 +43,10 @@ pub const MAX_PROGRAM_OPS: usize = 4_096;
 
 /// Maximum fields permitted per [`AgiObject`] (`64`).
 pub const MAX_OBJECT_FIELDS: usize = 64;
+
+/// Maximum byte length permitted for schema, field, and program identifiers (`256 B`, closing L-07
+/// `u16` length truncation hash collisions).
+pub const MAX_IDENTIFIER_BYTES: usize = 256;
 
 /// Maximum legs permitted in a single [`AgiIntentBundle`] (M-10).
 pub const MAX_BUNDLE_LEGS: usize = 64;
@@ -162,9 +166,15 @@ impl AgiSchema {
         confidential_allowed: bool,
     ) -> Result<Self, AgiRuntimeError> {
         let name = name.into();
-        if name.is_empty() || field_names.len() > MAX_OBJECT_FIELDS {
+        if name.is_empty()
+            || name.len() > MAX_IDENTIFIER_BYTES
+            || field_names.len() > MAX_OBJECT_FIELDS
+            || field_names
+                .iter()
+                .any(|f| f.is_empty() || f.len() > MAX_IDENTIFIER_BYTES)
+        {
             return Err(AgiRuntimeError::InvalidProgram(
-                "schema name empty or > MAX_OBJECT_FIELDS",
+                "schema/field identifier length out of 1..=256 or > MAX_OBJECT_FIELDS",
             ));
         }
         let mut h = Sha3_256::new();
@@ -407,9 +417,13 @@ impl AgiProgram {
     /// Re-verify bytecode invariants and `program_id` integrity (H-19: defeats direct struct
     /// field mutation bypassing `compile_and_verify`).
     pub fn verify_bytecode_and_id(&self) -> Result<(), AgiRuntimeError> {
-        if self.name.is_empty() || self.code.is_empty() || self.code.len() > MAX_PROGRAM_OPS {
+        if self.name.is_empty()
+            || self.name.len() > MAX_IDENTIFIER_BYTES
+            || self.code.is_empty()
+            || self.code.len() > MAX_PROGRAM_OPS
+        {
             return Err(AgiRuntimeError::InvalidProgram(
-                "program name empty or code size out of bounds",
+                "program name length out of 1..=256 or code size out of bounds",
             ));
         }
         if self.max_fuel == 0 || self.max_fuel > MAX_PROGRAM_FUEL {
@@ -831,8 +845,9 @@ impl AgiRuntime {
         if object.schema_id != program.schema_id {
             return Err(AgiRuntimeError::SchemaNotFound);
         }
-        // C-25: Enforce immutable program binding on Shared objects (and any program-bound object).
+        // C-25 & L-06: Enforce immutability AND program binding on Shared/program-bound objects!
         match (object.owner, object.authorized_program_id) {
+            (ObjectOwner::Immutable, _) => return Err(AgiRuntimeError::UnauthorizedOwner),
             (ObjectOwner::Shared, Some(bound_pid)) if bound_pid == program.program_id => {}
             (ObjectOwner::Shared, _) => return Err(AgiRuntimeError::UnauthorizedOwner),
             (_, Some(bound_pid)) if bound_pid != program.program_id => {
@@ -1127,15 +1142,23 @@ impl AgiRuntime {
         res
     }
 
-    /// Execute an [`AgiIntentBundle`] with **100% atomic all-or-nothing rollback**!
+    /// Execute an [`AgiIntentBundle`] with **100% atomic all-or-nothing rollback** using a sparse
+    /// transactional write overlay (closing M-09: zero full-state `self.clone()`, O(touched keys)!).
     ///
-    /// If ANY leg fails (insufficient funds, version mismatch, fuel exhaustion, `AssertZero`,
-    /// or slippage/MEV `AssertMinBalance` guard), the runtime snapshot is untouched (`self` is
-    /// not mutated) and total supply remains bit-for-bit identical.
+    /// - Rejects empty bundles and bundles exceeding `MAX_BUNDLE_LEGS` upfront.
+    /// - Enforces `CAP_DOMAIN_AGI_PROGRAM` (`0x10`) on capability-owned program invocations (H-11).
+    /// - Aggregates capability outflows per `cert_id` across ALL `InvokeProgram` legs in the bundle
+    ///   against `cert.max_per_tx` (M-08).
+    /// - Verifies exact supply conservation over all touched accounts and objects before committing.
     pub fn execute_intent_bundle(
         &mut self,
         bundle: &AgiIntentBundle,
     ) -> Result<BundleCommitReceipt, AgiRuntimeError> {
+        if bundle.legs.is_empty() {
+            return Err(AgiRuntimeError::InvalidProgram(
+                "intent bundle must contain at least one leg",
+            ));
+        }
         if bundle.legs.len() > MAX_BUNDLE_LEGS {
             return Err(AgiRuntimeError::TooManyBundleLegs {
                 count: bundle.legs.len(),
@@ -1143,10 +1166,13 @@ impl AgiRuntime {
             });
         }
         let routing_class = self.classify_bundle_routing(bundle);
-        let pre_supply = self.total_supply_in_runtime();
 
-        // Clone-on-write transactional sandbox: commits ONLY if all legs succeed!
-        let mut sandbox = self.clone();
+        // M-09: Sparse transactional write overlay (touches ONLY modified balances, objects, and
+        // capability outflows; NEVER deep-clones `schemas`, `programs`, or untouched state!).
+        let mut overlay_balances: BTreeMap<[u8; 32], u64> = BTreeMap::new();
+        let mut overlay_objects: BTreeMap<u64, AgiObject> = BTreeMap::new();
+        // M-08: Cumulative per-cert outflow aggregated across all `InvokeProgram` legs in this bundle.
+        let mut bundle_cap_outflows: BTreeMap<[u8; 32], u64> = BTreeMap::new();
         let mut total_fuel_used = 0u32;
 
         let charge_fuel = |acc: &mut u32, delta: u32| -> Result<(), AgiRuntimeError> {
@@ -1168,7 +1194,10 @@ impl AgiRuntime {
             match leg {
                 IntentLeg::Transfer { from, to, amount } => {
                     charge_fuel(&mut total_fuel_used, NON_VM_LEG_FUEL)?;
-                    let have = sandbox.balance_of(from);
+                    let have = overlay_balances
+                        .get(from)
+                        .copied()
+                        .unwrap_or_else(|| self.balance_of(from));
                     if have < *amount {
                         return Err(AgiRuntimeError::InsufficientBalance {
                             have,
@@ -1176,13 +1205,16 @@ impl AgiRuntime {
                         });
                     }
                     // H-19: Checked u64 addition prevents silent wraparound / supply destruction!
-                    let to_before = sandbox.balance_of(to);
+                    let to_before = overlay_balances
+                        .get(to)
+                        .copied()
+                        .unwrap_or_else(|| self.balance_of(to));
                     if from != to {
                         let to_after = to_before
                             .checked_add(*amount)
                             .ok_or(AgiRuntimeError::ArithmeticOverflow)?;
-                        *sandbox.balances.entry(*from).or_insert(0) = have - *amount;
-                        *sandbox.balances.entry(*to).or_insert(0) = to_after;
+                        overlay_balances.insert(*from, have - *amount);
+                        overlay_balances.insert(*to, to_after);
                     }
                 }
                 IntentLeg::CreateObject {
@@ -1199,7 +1231,7 @@ impl AgiRuntime {
                     if matches!(owner, ObjectOwner::Shared) {
                         return Err(AgiRuntimeError::UnauthorizedOwner);
                     }
-                    let schema = sandbox
+                    let schema = self
                         .schemas
                         .get(schema_id)
                         .ok_or(AgiRuntimeError::SchemaNotFound)?;
@@ -1209,18 +1241,23 @@ impl AgiRuntime {
                     if initial_fields.iter().any(|&v| v >= PRIME_P) {
                         return Err(AgiRuntimeError::InvalidFieldValue);
                     }
-                    if sandbox.objects.contains_key(object_id) {
+                    if overlay_objects.contains_key(object_id)
+                        || self.objects.contains_key(object_id)
+                    {
                         return Err(AgiRuntimeError::DuplicateObjectId(*object_id));
                     }
-                    let have = sandbox.balance_of(creator);
+                    let have = overlay_balances
+                        .get(creator)
+                        .copied()
+                        .unwrap_or_else(|| self.balance_of(creator));
                     if have < *fund_escrow_vern {
                         return Err(AgiRuntimeError::InsufficientBalance {
                             have,
                             need: *fund_escrow_vern,
                         });
                     }
-                    *sandbox.balances.entry(*creator).or_insert(0) -= *fund_escrow_vern;
-                    sandbox.objects.insert(
+                    overlay_balances.insert(*creator, have - *fund_escrow_vern);
+                    overlay_objects.insert(
                         *object_id,
                         AgiObject {
                             object_id: *object_id,
@@ -1243,11 +1280,11 @@ impl AgiRuntime {
                     fund_escrow_vern,
                 } => {
                     charge_fuel(&mut total_fuel_used, NON_VM_LEG_FUEL)?;
-                    let schema = sandbox
+                    let schema = self
                         .schemas
                         .get(schema_id)
                         .ok_or(AgiRuntimeError::SchemaNotFound)?;
-                    let bound_prog = sandbox
+                    let bound_prog = self
                         .programs
                         .get(program_id)
                         .ok_or(AgiRuntimeError::ProgramNotFound)?;
@@ -1260,18 +1297,23 @@ impl AgiRuntime {
                     if initial_fields.iter().any(|&v| v >= PRIME_P) {
                         return Err(AgiRuntimeError::InvalidFieldValue);
                     }
-                    if sandbox.objects.contains_key(object_id) {
+                    if overlay_objects.contains_key(object_id)
+                        || self.objects.contains_key(object_id)
+                    {
                         return Err(AgiRuntimeError::DuplicateObjectId(*object_id));
                     }
-                    let have = sandbox.balance_of(creator);
+                    let have = overlay_balances
+                        .get(creator)
+                        .copied()
+                        .unwrap_or_else(|| self.balance_of(creator));
                     if have < *fund_escrow_vern {
                         return Err(AgiRuntimeError::InsufficientBalance {
                             have,
                             need: *fund_escrow_vern,
                         });
                     }
-                    *sandbox.balances.entry(*creator).or_insert(0) -= *fund_escrow_vern;
-                    sandbox.objects.insert(
+                    overlay_balances.insert(*creator, have - *fund_escrow_vern);
+                    overlay_objects.insert(
                         *object_id,
                         AgiObject {
                             object_id: *object_id,
@@ -1292,15 +1334,20 @@ impl AgiRuntime {
                     inputs,
                     recipients,
                 } => {
-                    let program = sandbox
+                    let program = self
                         .programs
                         .get(program_id)
-                        .ok_or(AgiRuntimeError::ProgramNotFound)?
-                        .clone();
-                    let obj = sandbox
-                        .objects
+                        .ok_or(AgiRuntimeError::ProgramNotFound)?;
+                    if !overlay_objects.contains_key(object_id) {
+                        let orig = self
+                            .objects
+                            .get(object_id)
+                            .ok_or(AgiRuntimeError::ObjectNotFound(*object_id))?;
+                        overlay_objects.insert(*object_id, orig.clone());
+                    }
+                    let obj = overlay_objects
                         .get_mut(object_id)
-                        .ok_or(AgiRuntimeError::ObjectNotFound(*object_id))?;
+                        .expect("object just staged into overlay");
                     if obj.version != *expected_version {
                         return Err(AgiRuntimeError::VersionMismatch {
                             expected: *expected_version,
@@ -1318,7 +1365,7 @@ impl AgiRuntime {
                             // M-09: Capability-owned objects MUST be backed by an attached
                             // CapabilityLedgerTracker with a registered, unrevoked cert whose
                             // cert_id or agent_pubkey.root matches `caller`!
-                            let Some(tracker) = sandbox.capability_tracker.as_ref() else {
+                            let Some(tracker) = self.capability_tracker.as_ref() else {
                                 return Err(AgiRuntimeError::UnauthorizedOwner);
                             };
                             let Some(cert) = tracker.cert(&cert_id) else {
@@ -1340,30 +1387,37 @@ impl AgiRuntime {
                         }
                     };
                     let receipt =
-                        Self::execute_express_on_object(&program, obj, inputs, recipients)?;
+                        Self::execute_express_on_object(program, obj, inputs, recipients)?;
                     if let Some(cert_id) = capability_cert_id {
-                        // M-09: Enforce revocation, epoch window, domain bit, recipient allowlist,
-                        // per-tx/per-epoch/total spend caps on EVERY capability object invocation!
-                        let tracker = sandbox
+                        // H-11 & M-08: Enforce `CAP_DOMAIN_AGI_PROGRAM` (`0x10`) AND aggregate
+                        // outflows per `cert_id` across ALL legs of this atomic bundle against
+                        // `cert.max_per_tx`, `cert.max_per_epoch`, and `cert.header.max_spend_cap`!
+                        let tracker = self
                             .capability_tracker
-                            .as_mut()
+                            .as_ref()
                             .ok_or(AgiRuntimeError::UnauthorizedOwner)?;
-                        tracker
-                            .authorize_and_record_runtime_action(
+                        let prior_outflow = bundle_cap_outflows.get(&cert_id).copied().unwrap_or(0);
+                        let next_outflow = tracker
+                            .validate_runtime_action_with_bundle_outflow(
                                 &cert_id,
-                                sandbox.current_epoch,
-                                CAP_DOMAIN_EXPRESS,
+                                self.current_epoch,
+                                CAP_DOMAIN_AGI_PROGRAM,
                                 &receipt.transfers,
+                                prior_outflow,
                             )
                             .map_err(|_| AgiRuntimeError::UnauthorizedOwner)?;
+                        bundle_cap_outflows.insert(cert_id, next_outflow);
                     }
                     charge_fuel(&mut total_fuel_used, receipt.fuel_used)?;
                     for (recip, amt) in receipt.transfers {
-                        let cur = sandbox.balance_of(&recip);
+                        let cur = overlay_balances
+                            .get(&recip)
+                            .copied()
+                            .unwrap_or_else(|| self.balance_of(&recip));
                         let next = cur
                             .checked_add(amt)
                             .ok_or(AgiRuntimeError::ArithmeticOverflow)?;
-                        *sandbox.balances.entry(recip).or_insert(0) = next;
+                        overlay_balances.insert(recip, next);
                     }
                 }
                 IntentLeg::AssertMinBalance {
@@ -1371,7 +1425,10 @@ impl AgiRuntime {
                     min_balance,
                 } => {
                     charge_fuel(&mut total_fuel_used, NON_VM_LEG_FUEL)?;
-                    let actual = sandbox.balance_of(account);
+                    let actual = overlay_balances
+                        .get(account)
+                        .copied()
+                        .unwrap_or_else(|| self.balance_of(account));
                     if actual < *min_balance {
                         return Err(AgiRuntimeError::SlippageGuardFailed {
                             account: *account,
@@ -1383,11 +1440,42 @@ impl AgiRuntime {
             }
         }
 
-        // H-19: Runtime conservation invariant gate (enforced in BOTH debug and release builds!).
-        if sandbox.total_supply_in_runtime() != pre_supply {
+        // H-19 & M-09: Verify exact conservation over all touched accounts and objects (O(touched)).
+        let mut pre_touched: u128 = 0;
+        let mut post_touched: u128 = 0;
+        for (addr, &post_bal) in &overlay_balances {
+            pre_touched += self.balance_of(addr) as u128;
+            post_touched += post_bal as u128;
+        }
+        for (oid, post_obj) in &overlay_objects {
+            pre_touched += self
+                .objects
+                .get(oid)
+                .map_or(0u128, |o| o.escrowed_vern as u128);
+            post_touched += post_obj.escrowed_vern as u128;
+        }
+        if pre_touched != post_touched {
             return Err(AgiRuntimeError::ConservationViolated);
         }
-        *self = sandbox;
+
+        // Commit sparse overlay atomically into `self`.
+        for (addr, bal) in overlay_balances {
+            self.balances.insert(addr, bal);
+        }
+        for (oid, obj) in overlay_objects {
+            self.objects.insert(oid, obj);
+        }
+        if !bundle_cap_outflows.is_empty() {
+            let tracker = self
+                .capability_tracker
+                .as_mut()
+                .ok_or(AgiRuntimeError::UnauthorizedOwner)?;
+            for (cert_id, total_outflow) in bundle_cap_outflows {
+                tracker
+                    .commit_runtime_outflow(&cert_id, self.current_epoch, total_outflow)
+                    .map_err(|_| AgiRuntimeError::UnauthorizedOwner)?;
+            }
+        }
 
         Ok(BundleCommitReceipt {
             bundle_id: bundle.bundle_id,
@@ -1944,6 +2032,47 @@ mod tests {
         let allowed_vendor = [0xAAu8; 32];
         let evil_vendor = [0xEEu8; 32];
 
+        // L-07 regression: oversized field name (> 256 bytes, avoiding u16 truncation collision) MUST fail!
+        assert!(
+            AgiSchema::define("big_field", vec!["a".repeat(MAX_IDENTIFIER_BYTES + 1)], false)
+                .is_err()
+        );
+        // L-06 regression: direct execute_express_on_object on ObjectOwner::Immutable MUST fail!
+        let mut imm_obj = AgiObject {
+            object_id: 999,
+            schema_id: sid,
+            authorized_program_id: None,
+            owner: ObjectOwner::Immutable,
+            version: 0,
+            fields: vec![0],
+            escrowed_vern: 1_000,
+        };
+        let imm_prog = rt.programs.get(&pid).unwrap().clone();
+        assert_eq!(
+            AgiRuntime::execute_express_on_object(&imm_prog, &mut imm_obj, &[10], &[allowed_vendor]),
+            Err(AgiRuntimeError::UnauthorizedOwner)
+        );
+
+        // H-11 regression: a cert scoped ONLY to `CAP_DOMAIN_EXPRESS` MUST BE DENIED AGI program execution!
+        let express_only_cert = AgentCapabilityCert::issue_signed(
+            &owner_tree,
+            &owner_seed,
+            2,
+            agent_tree.public_key(),
+            chain_id,
+            0,
+            10,
+            15,
+            500,
+            300,
+            400,
+            crate::agent_capability::CAP_DOMAIN_EXPRESS,
+            vec![allowed_vendor],
+            88,
+        )
+        .unwrap();
+        let express_only_id = express_only_cert.cert_id;
+
         let cert = AgentCapabilityCert::issue_signed(
             &owner_tree,
             &owner_seed,
@@ -1956,7 +2085,7 @@ mod tests {
             500,   // max_total_budget
             300,   // max_per_tx
             400,   // max_per_epoch
-            CAP_DOMAIN_EXPRESS,
+            CAP_DOMAIN_AGI_PROGRAM,
             vec![allowed_vendor],
             77,
         )
@@ -1964,16 +2093,34 @@ mod tests {
         let cert_id = cert.cert_id;
 
         rt.credit_account(funder, 10_000);
+        // M-09 regression: empty bundle MUST be rejected upfront!
+        assert!(rt
+            .execute_intent_bundle(&AgiIntentBundle {
+                bundle_id: 99,
+                legs: vec![],
+            })
+            .is_err());
+
         let create = AgiIntentBundle {
             bundle_id: 100,
-            legs: vec![IntentLeg::CreateObject {
-                creator: funder,
-                object_id: 500,
-                schema_id: sid,
-                owner: ObjectOwner::Capability(cert_id),
-                initial_fields: vec![0],
-                fund_escrow_vern: 2_000,
-            }],
+            legs: vec![
+                IntentLeg::CreateObject {
+                    creator: funder,
+                    object_id: 500,
+                    schema_id: sid,
+                    owner: ObjectOwner::Capability(cert_id),
+                    initial_fields: vec![0],
+                    fund_escrow_vern: 2_000,
+                },
+                IntentLeg::CreateObject {
+                    creator: funder,
+                    object_id: 501,
+                    schema_id: sid,
+                    owner: ObjectOwner::Capability(express_only_id),
+                    initial_fields: vec![0],
+                    fund_escrow_vern: 2_000,
+                },
+            ],
         };
         rt.execute_intent_bundle(&create).unwrap();
 
@@ -1997,7 +2144,55 @@ mod tests {
 
         let mut tracker = CapabilityLedgerTracker::new(chain_id);
         tracker.register_cert(cert.clone()).unwrap();
+        tracker.register_cert(express_only_cert).unwrap();
         rt.attach_capability_tracker(tracker);
+
+        // H-11 regression: invoking program on object 501 (Express-only cert) MUST fail!
+        let express_bundle = AgiIntentBundle {
+            bundle_id: 1011,
+            legs: vec![IntentLeg::InvokeProgram {
+                caller: express_only_id,
+                program_id: pid,
+                object_id: 501,
+                expected_version: 0,
+                inputs: vec![50],
+                recipients: vec![allowed_vendor],
+            }],
+        };
+        assert_eq!(
+            rt.execute_intent_bundle_at_epoch(&express_bundle, 10),
+            Err(AgiRuntimeError::UnauthorizedOwner),
+            "H-11 regression: CAP_DOMAIN_EXPRESS cert MUST NOT execute AGI programs"
+        );
+
+        // M-08 regression: splitting 200 + 200 = 400 (> max_per_tx 300) across two InvokeProgram
+        // legs inside ONE atomic bundle MUST FAIL!
+        let split_bundle = AgiIntentBundle {
+            bundle_id: 1012,
+            legs: vec![
+                IntentLeg::InvokeProgram {
+                    caller: cert_id,
+                    program_id: pid,
+                    object_id: 500,
+                    expected_version: 0,
+                    inputs: vec![200],
+                    recipients: vec![allowed_vendor],
+                },
+                IntentLeg::InvokeProgram {
+                    caller: cert_id,
+                    program_id: pid,
+                    object_id: 500,
+                    expected_version: 1,
+                    inputs: vec![200],
+                    recipients: vec![allowed_vendor],
+                },
+            ],
+        };
+        assert_eq!(
+            rt.execute_intent_bundle_at_epoch(&split_bundle, 10),
+            Err(AgiRuntimeError::UnauthorizedOwner),
+            "M-08 regression: multi-leg bundle MUST aggregate outflow against cert.max_per_tx"
+        );
 
         // M-09 #2b: Out-of-window epoch (epoch 9 < 10) MUST fail!
         assert_eq!(
@@ -2028,9 +2223,17 @@ mod tests {
             Err(AgiRuntimeError::UnauthorizedOwner)
         );
 
-        // M-09 #2f: Revocation immediately blocks all further invocations!
-        let rev = CapabilityRevocation::sign(&owner_tree, &owner_seed, 1, chain_id, cert_id, 77)
-            .unwrap();
+        // M-09 #2f: Revocation effective at epoch 11 immediately blocks all invocations at epoch >= 11!
+        let rev = CapabilityRevocation::sign(
+            &owner_tree,
+            &owner_seed,
+            1,
+            chain_id,
+            cert_id,
+            77,
+            11,
+        )
+        .unwrap();
         rt.capability_tracker_mut()
             .unwrap()
             .apply_revocation(&rev)

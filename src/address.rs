@@ -493,11 +493,19 @@ pub fn convert_bits(
     to_bits: u32,
     pad: bool,
 ) -> Result<Vec<u8>, AddressError> {
+    // L-02: Validate bit-width parameters strictly before shifting or dividing.
+    if !(1..=8).contains(&from_bits) || !(1..=8).contains(&to_bits) {
+        return Err(AddressError::InvalidPadding);
+    }
     let mut acc: u32 = 0;
     let mut bits: u32 = 0;
     let maxv: u32 = (1u32 << to_bits) - 1;
     let max_acc: u32 = (1u32 << (from_bits + to_bits - 1)) - 1;
-    let mut ret = Vec::with_capacity((data.len() * from_bits as usize).div_ceil(to_bits as usize));
+    let total_bits = data
+        .len()
+        .checked_mul(from_bits as usize)
+        .ok_or(AddressError::InvalidPadding)?;
+    let mut ret = Vec::with_capacity(total_bits.div_ceil(to_bits as usize));
 
     for &value in data {
         let v = value as u32;
@@ -626,5 +634,14 @@ mod tests {
         assert_eq!(hex_s.len(), 64);
         assert_eq!(VernamAddress::from_hex(&hex_s).unwrap(), addr);
         assert_eq!(main_s.parse::<VernamAddress>().unwrap(), addr);
+    }
+
+    #[test]
+    fn test_l02_convert_bits_rejects_out_of_range_bit_widths() {
+        assert_eq!(convert_bits(&[0x12], 0, 5, true), Err(AddressError::InvalidPadding));
+        assert_eq!(convert_bits(&[0x12], 8, 0, true), Err(AddressError::InvalidPadding));
+        assert_eq!(convert_bits(&[0x12], 9, 5, true), Err(AddressError::InvalidPadding));
+        assert_eq!(convert_bits(&[0x12], 5, 9, false), Err(AddressError::InvalidPadding));
+        assert!(convert_bits(&[0xAB, 0xCD], 8, 5, true).is_ok());
     }
 }

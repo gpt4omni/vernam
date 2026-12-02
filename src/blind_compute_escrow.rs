@@ -39,6 +39,10 @@ pub enum EscrowState {
     RefundedInvalidCompute,
     RefundedTimeout,
     AbortedMacTamper,
+    /// M-10: `buyer_inputs` failed blinded SPDZ MAC verification BEFORE provider triples were
+    /// consumed (distinguished from provider/committee abort so malicious buyers cannot grief
+    /// providers and claim immediate penalty-free refunds).
+    AbortedBuyerInputTamper,
     RefundedMacTamper,
 }
 
@@ -135,6 +139,41 @@ impl BlindComputeEscrow {
             committed_weights: None,
             committed_bias: None,
         })
+    }
+
+    /// Lock escrow AND immediately execute zero-leak blinded SPDZ MAC verification on all
+    /// `buyer_inputs` at lock time so malformed/tampered buyer inputs are rejected upfront
+    /// before any provider engages (closing M-10).
+    #[allow(clippy::too_many_arguments)]
+    pub fn lock_verified<C: SpdzCommitmentScheme>(
+        escrow_id: u64,
+        session_id: u64,
+        buyer_addr: [u8; 32],
+        provider_addr: [u8; 32],
+        payment_amount: u64,
+        deadline_epoch: u64,
+        buyer_inputs: Vec<AuthValue>,
+        engine: &SpdzProtocolEngine,
+        commit_scheme: &C,
+    ) -> Result<Self, BlindEscrowError> {
+        let esc = Self::lock(
+            escrow_id,
+            buyer_addr,
+            provider_addr,
+            payment_amount,
+            deadline_epoch,
+            buyer_inputs,
+        )?;
+        let mut sid = session_id ^ escrow_id.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        for buyer_in in &esc.buyer_inputs {
+            let mut r_mask = random_field_elem();
+            let r_auth = engine.deal_secret(r_mask)?;
+            zeroize_u128(&mut r_mask);
+            let masked = buyer_in.add(&r_auth)?;
+            engine.open_and_mac_check(sid, &masked, commit_scheme)?;
+            sid = sid.wrapping_add(4);
+        }
+        Ok(esc)
     }
 
     /// Lock escrow with a binding cryptographic commitment to the provider's SPDZ-shared model
@@ -262,7 +301,25 @@ impl BlindComputeEscrow {
             });
         }
 
-        let mut sid = session_id;
+        // M-10: Mix `self.escrow_id` into the SPDZ session ID so distinct escrows never share
+        // commitment session namespaces!
+        let mut sid = session_id ^ self.escrow_id.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+
+        // 0-pre. M-10: Zero-leak blinded SPDZ MAC verification on EVERY `buyer_inputs[j]`
+        //        STRICTLY BEFORE consuming any provider Beaver triple or running `mul_auth`!
+        //        Attributes buyer-input MAC tampering to `EscrowState::AbortedBuyerInputTamper`
+        //        separately from provider/committee `AbortedMacTamper`!
+        for buyer_in in &self.buyer_inputs {
+            let mut r_mask = random_field_elem();
+            let r_auth = engine.deal_secret(r_mask)?;
+            zeroize_u128(&mut r_mask);
+            let masked = buyer_in.add(&r_auth)?;
+            if let Err(cert) = engine.open_and_mac_check(sid, &masked, commit_scheme) {
+                self.state = EscrowState::AbortedBuyerInputTamper;
+                return Err(BlindEscrowError::Blame(cert));
+            }
+            sid = sid.wrapping_add(4);
+        }
 
         // 0a. C-27 #2: Independent zero-leak blinded SPDZ MAC checks on `provider_bias` and
         //     `claimed_output` BEFORE subtraction so additive MAC cancellation `(dv, dm)` on
@@ -788,5 +845,65 @@ mod tests {
         assert_eq!(out_bound_cb.state, EscrowState::RefundedInvalidCompute);
         assert_eq!(out_bound_cb.buyer_refund, 10_000);
         assert_eq!(out_bound_cb.provider_payout, 0);
+    }
+
+    #[test]
+    fn test_m10_tampered_buyer_input_rejected_before_consuming_provider_triples() {
+        let cfg = SpdzCommitteeConfig::new(4, 16).unwrap();
+        let engine = SpdzProtocolEngine::new(cfg).unwrap();
+        let commit = ItCwCommitmentScheme::new_random();
+
+        let make_triples = |n: usize| -> Vec<AuthBeaverTriple> {
+            (0..n)
+                .map(|i| {
+                    let p = engine.generate_beaver_triple().unwrap();
+                    let s = engine.generate_beaver_triple().unwrap();
+                    engine
+                        .sacrifice_verify_triple(9_000 + i as u64, p, s, 77, &commit)
+                        .unwrap()
+                })
+                .collect()
+        };
+
+        let mut bad_inputs = vec![
+            engine.deal_secret(4).unwrap(),
+            engine.deal_secret(9).unwrap(),
+        ];
+        bad_inputs[0].shares_mut()[0].mac =
+            crate::field::add_mod(bad_inputs[0].shares()[0].mac, 123);
+
+        // `lock_verified` catches tampered buyer input immediately at escrow creation!
+        assert!(matches!(
+            BlindComputeEscrow::lock_verified(
+                20,
+                9_100,
+                [1; 32],
+                [2; 32],
+                10_000,
+                50,
+                bad_inputs.clone(),
+                &engine,
+                &commit,
+            ),
+            Err(BlindEscrowError::Blame(_))
+        ));
+
+        // Even via `lock`, `execute_and_settle` catches tampered buyer input BEFORE running
+        // provider multiplications and transitions to `AbortedBuyerInputTamper` (blocking
+        // penalty-free `refund_after_abort`)!
+        let mut esc =
+            BlindComputeEscrow::lock(21, [1; 32], [2; 32], 10_000, 50, bad_inputs).unwrap();
+        let w = vec![engine.deal_secret(3).unwrap(), engine.deal_secret(5).unwrap()];
+        let b = engine.deal_secret(2).unwrap();
+        let y = engine.deal_secret(59).unwrap();
+        let err = esc
+            .execute_and_settle(9_200, 10, &engine, &w, &b, y, make_triples(3), &commit)
+            .expect_err("tampered buyer input MUST fail MAC check");
+        assert!(matches!(err, BlindEscrowError::Blame(_)));
+        assert_eq!(esc.state, EscrowState::AbortedBuyerInputTamper);
+        assert!(matches!(
+            esc.refund_after_abort(),
+            Err(BlindEscrowError::AlreadySettled(EscrowState::AbortedBuyerInputTamper))
+        ));
     }
 }

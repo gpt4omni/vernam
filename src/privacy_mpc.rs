@@ -206,10 +206,13 @@ pub struct LagrangeCache {
 impl LagrangeCache {
     /// Precompute all Lagrange basis coefficients at `x = 0` and at redundant points
     /// `x = (threshold + 1)..=num_validators`.
+    ///
+    /// H-07: Strictly enforces `1 <= threshold < num_validators` so `verify_rows` is NEVER empty
+    /// and Shamir degree-consistency tamper checks can never be silently disabled!
     pub fn new(threshold: usize, num_validators: usize) -> Result<Self, MpcError> {
-        if threshold == 0 || threshold > num_validators {
+        if threshold == 0 || threshold >= num_validators {
             return Err(MpcError::InvalidParameters(
-                "require 1 <= threshold <= num_validators",
+                "require 1 <= threshold < num_validators (strict redundancy required for tamper detection)",
             ));
         }
 
@@ -620,7 +623,10 @@ impl BeaverPool {
         // Per triple: a_secret, b_secret, plus (t-1) random coefficients each for a, b, c.
         let deg_rands = self.threshold - 1;
         let elems_per_triple = 2 + 3 * deg_rands;
-        let mut entropy = vec![0u128; count * elems_per_triple];
+        let Some(total_elems) = count.checked_mul(elems_per_triple) else {
+            return;
+        };
+        let mut entropy = vec![0u128; total_elems];
         fill_random_field_elems(&mut entropy);
 
         let mut coeffs_a = vec![0u128; self.threshold];
@@ -1722,14 +1728,12 @@ impl fmt::Debug for CoverFrameKey {
 
 impl CoverFrameKey {
     /// Generate a matched pair of single-use keys `(sender_key, receiver_key)` from OS entropy.
+    /// L-05: Samples `mac_r` strictly from `F_p^* = [1, PRIME_P)` so `mac_r == 0` is impossible.
     pub fn generate_pair() -> (Self, Self) {
         let mut otp_pad = [0u8; COVER_FRAME_BODY_SIZE];
         fill_os_random(&mut otp_pad);
-        let mut mac_elems = [0u128; 2];
-        fill_random_field_elems(&mut mac_elems);
-        let mut mac_r = mac_elems[0];
-        let mut mac_s = mac_elems[1];
-        zeroize_u128_slice(&mut mac_elems);
+        let mut mac_r = crate::field::random_nonzero_field_elem();
+        let mut mac_s = random_field_elem();
 
         let sender = Self {
             otp_pad,
@@ -2614,5 +2618,27 @@ mod tests {
             actual_supply += bal;
         }
         assert_eq!(actual_supply, initial_supply, "total supply not conserved!");
+    }
+
+    #[test]
+    fn test_h07_rejects_zero_redundancy_threshold_equal_to_validators() {
+        assert!(matches!(
+            LagrangeCache::new(4, 4),
+            Err(MpcError::InvalidParameters(_))
+        ));
+        assert!(matches!(
+            LagrangeCache::new(5, 4),
+            Err(MpcError::InvalidParameters(_))
+        ));
+        assert!(matches!(
+            LagrangeCache::new(0, 4),
+            Err(MpcError::InvalidParameters(_))
+        ));
+        assert!(LagrangeCache::new(3, 4).is_ok());
+        assert!(matches!(
+            ShardedPrivateLedger::new(4, 2, 16, 4, 4),
+            Err(MpcError::InvalidParameters(_))
+        ));
+        assert!(ShardedPrivateLedger::new(4, 2, 16, 3, 4).is_ok());
     }
 }
