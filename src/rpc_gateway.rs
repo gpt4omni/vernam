@@ -97,6 +97,16 @@ fn decode_hex_strict_gateway(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+fn encode_hex_gateway(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
 /// Strict top-level JSON object parser that rejects duplicate keys (eliminating parser
 /// differentials vs `p2p_node.rs`, H-36) and extracts string and u64 fields cleanly.
 struct StrictTopLevelJson {
@@ -1051,16 +1061,19 @@ fn handle_gateway_conn(state: &Arc<Mutex<StatelessGatewayState>>, stream: &mut T
                     "{\"error\":\"request body must be a JSON object\"}".to_string(),
                 )
             } else if path == "/fraud/submit" {
-                // H-36: Parse top-level JSON strictly rejecting duplicate keys (closing parser
-                // differential vs p2p_node.rs) AND reconstruct/verify BOTH `proof_hex` AND
-                // `header_a_hex + header_b_hex` locally into `guard.light_client` (closing freeze bypass)!
-                let parsed_proof: Result<FraudProof, &'static str> = match parse_top_level_json_no_dups(trimmed) {
+                // H-36 & M-21: Parse top-level JSON strictly rejecting duplicate keys (closing parser
+                // differential vs p2p_node.rs), reconstruct/verify BOTH `proof_hex` AND
+                // `header_a_hex + header_b_hex` locally into `guard.light_client`, and re-serialize
+                // verified proofs via `EquivocationProof::to_compact_bytes()` into `{"proof_hex":"..."}`
+                // before relaying to upstream P2pNodes at `/p2p/fraud`.
+                let parsed_proof: Result<(FraudProof, Option<String>), &'static str> = match parse_top_level_json_no_dups(trimmed) {
                     Err(e) => Err(e),
                     Ok(obj) => {
+                        let peer_addr = obj.strings.get("peer_addr").cloned();
                         if let Some(p_hex) = obj.strings.get("proof_hex") {
                             match decode_hex_strict_gateway(p_hex) {
                                 Some(raw) => match EquivocationProof::from_compact_bytes(&raw) {
-                                    Some(ep) => Ok(FraudProof::Equivocation(ep)),
+                                    Some(ep) => Ok((FraudProof::Equivocation(ep), peer_addr)),
                                     None => Err("proof_hex is not a valid EquivocationProof"),
                                 },
                                 None => Err("invalid hex in proof_hex"),
@@ -1101,13 +1114,18 @@ fn handle_gateway_conn(state: &Arc<Mutex<StatelessGatewayState>>, stream: &mut T
                                                 .and_then(|&v| u8::try_from(v).ok())
                                                 .and_then(VotePhase::from_u8)
                                                 .unwrap_or(VotePhase::Commit);
+                                            let phase_b = obj
+                                                .u64s
+                                                .get("phase_b")
+                                                .and_then(|&v| u8::try_from(v).ok())
+                                                .and_then(VotePhase::from_u8);
                                             let ep = EquivocationProof {
                                                 validator_id: vid,
                                                 height: ha.height,
                                                 view_a: ha.view,
                                                 view_b: hb.view,
                                                 phase,
-                                                phase_b: None,
+                                                phase_b,
                                                 header_a: ha,
                                                 sig_a: ValidatorVoteSig {
                                                     validator_id: vid,
@@ -1121,7 +1139,7 @@ fn handle_gateway_conn(state: &Arc<Mutex<StatelessGatewayState>>, stream: &mut T
                                                     uss_tag: None,
                                                 },
                                             };
-                                            Ok(FraudProof::Equivocation(ep))
+                                            Ok((FraudProof::Equivocation(ep), peer_addr))
                                         }
                                         _ => Err("malformed BlockHeader in header_a_hex or header_b_hex"),
                                     }
@@ -1146,75 +1164,109 @@ fn handle_gateway_conn(state: &Arc<Mutex<StatelessGatewayState>>, stream: &mut T
                         "application/json",
                         format!("{{\"error\":\"{}\"}}", json_escape(msg)),
                     ),
-                    Ok(fp) => {
-                        let mut local_ingested = false;
-                        let mut missing_key_err = false;
-                        let mut local_err: Option<String> = None;
-                        let upstreams = {
-                            let mut guard = lock_recover(state);
-                            let has_key = match &fp {
-                                FraudProof::Equivocation(ep) => {
-                                    guard.auth_registry.has_validator(ep.validator_id)
-                                }
-                                _ => !guard.auth_registry.ots_keys.is_empty(),
-                            };
-                            // C-13: Strict fail-closed! NEVER skip LightClient verification or
-                            // blindly relay unverified fraud proofs when validator key is missing!
-                            if !has_key {
-                                missing_key_err = true;
-                            } else {
-                                let st_mut = &mut *guard;
-                                match st_mut
-                                    .light_client
-                                    .apply_fraud_proof(fp, &st_mut.auth_registry)
-                                {
-                                    Ok(_) => {
-                                        local_ingested = true;
+                    Ok((fp, peer_addr)) => {
+                        // M-21: Canonicalize verified EquivocationProof to `{"proof_hex":"..."}`
+                        // so upstream P2pNodes at `/p2p/fraud` accept expanded submissions cleanly!
+                        let relay_body_res: Result<String, String> = match &fp {
+                            FraudProof::Equivocation(ep) => ep
+                                .to_compact_bytes()
+                                .map(|compact| {
+                                    let compact_hex = encode_hex_gateway(&compact);
+                                    if let Some(ref pa) = peer_addr {
+                                        format!(
+                                            "{{\"proof_hex\":\"{}\",\"peer_addr\":\"{}\"}}",
+                                            compact_hex,
+                                            json_escape(pa)
+                                        )
+                                    } else {
+                                        format!("{{\"proof_hex\":\"{compact_hex}\"}}")
                                     }
-                                    Err(e) => {
-                                        local_err = Some(e.to_string());
-                                    }
-                                }
-                            }
-                            guard.upstream_nodes.clone()
+                                })
+                                .map_err(|e| format!("failed to encode compact EquivocationProof: {e}")),
+                            _ => Ok(body.clone()),
                         };
-
-                        if missing_key_err {
-                            (
-                                "401 Unauthorized",
-                                "application/json",
-                                "{\"error\":\"validator public key not registered in gateway auth_registry; refusing unverified fraud submission\"}"
-                                    .to_string(),
-                            )
-                        } else if let Some(err_msg) = local_err {
-                            (
+                        match relay_body_res {
+                            Err(msg) => (
                                 "400 Bad Request",
                                 "application/json",
-                                format!(
-                                    "{{\"error\":\"local light-client fraud verification failed: {}\"}}",
-                                    json_escape(&err_msg)
-                                ),
-                            )
-                        } else {
-                            let rcpt = multi_broadcast_json_nodes(&upstreams, target, &body);
-                            if rcpt.accepted_nodes > 0 || local_ingested {
-                                let mut guard = lock_recover(state);
-                                guard.fraud_relayed_count =
-                                    guard.fraud_relayed_count.saturating_add(1);
+                                format!("{{\"error\":\"{}\"}}", json_escape(&msg)),
+                            ),
+                            Ok(relay_body) => {
+                                let mut local_ingested = false;
+                                let mut missing_key_err = false;
+                                let mut local_err: Option<String> = None;
+                                let upstreams = {
+                                    let mut guard = lock_recover(state);
+                                    let has_key = match &fp {
+                                        FraudProof::Equivocation(ep) => {
+                                            guard.auth_registry.has_validator(ep.validator_id)
+                                        }
+                                        _ => !guard.auth_registry.ots_keys.is_empty(),
+                                    };
+                                    // C-13: Strict fail-closed! NEVER skip LightClient verification or
+                                    // blindly relay unverified fraud proofs when validator key is missing!
+                                    if !has_key {
+                                        missing_key_err = true;
+                                    } else {
+                                        let st_mut = &mut *guard;
+                                        match st_mut
+                                            .light_client
+                                            .apply_fraud_proof(fp, &st_mut.auth_registry)
+                                        {
+                                            Ok(_) => {
+                                                local_ingested = true;
+                                            }
+                                            Err(e) => {
+                                                local_err = Some(e.to_string());
+                                            }
+                                        }
+                                    }
+                                    guard.upstream_nodes.clone()
+                                };
+
+                                if missing_key_err {
+                                    (
+                                        "401 Unauthorized",
+                                        "application/json",
+                                        "{\"error\":\"validator public key not registered in gateway auth_registry; refusing unverified fraud submission\"}"
+                                            .to_string(),
+                                    )
+                                } else if let Some(err_msg) = local_err {
+                                    (
+                                        "400 Bad Request",
+                                        "application/json",
+                                        format!(
+                                            "{{\"error\":\"local light-client fraud verification failed: {}\"}}",
+                                            json_escape(&err_msg)
+                                        ),
+                                    )
+                                } else {
+                                    let rcpt = multi_broadcast_json_nodes(&upstreams, target, &relay_body);
+                                    if rcpt.accepted_nodes > 0 {
+                                        let mut guard = lock_recover(state);
+                                        guard.fraud_relayed_count =
+                                            guard.fraud_relayed_count.saturating_add(1);
+                                        (
+                                            "200 OK",
+                                            "application/json",
+                                            format!(
+                                                "{{\"status\":\"relayed\",\"local_light_client_verified\":{},\"attempted_nodes\":{},\"accepted_nodes\":{}}}",
+                                                local_ingested, rcpt.attempted_nodes, rcpt.accepted_nodes
+                                            ),
+                                        )
+                                    } else {
+                                        // M-21: Never falsely report 200 OK "relayed" when 0 upstreams accepted!
+                                        (
+                                            "502 Bad Gateway",
+                                            "application/json",
+                                            format!(
+                                                "{{\"error\":\"upstream relay failed: zero P2P nodes accepted fraud proof\",\"status\":\"upstream_rejected\",\"local_light_client_verified\":{},\"attempted_nodes\":{},\"accepted_nodes\":0}}",
+                                                local_ingested, rcpt.attempted_nodes
+                                            ),
+                                        )
+                                    }
+                                }
                             }
-                            let status = if rcpt.accepted_nodes > 0 || local_ingested {
-                                "200 OK"
-                            } else {
-                                "502 Bad Gateway"
-                            };
-                            (
-                                status,
-                                "application/json",
-                                format!(
-                                    "{{\"status\":\"relayed\",\"local_light_client_verified\":{},\"attempted_nodes\":{},\"accepted_nodes\":{}}}",
-                                    local_ingested, rcpt.attempted_nodes, rcpt.accepted_nodes
-                                ),
-                            )
                         }
                     }
                 }
@@ -1449,8 +1501,11 @@ mod tests {
                 &format!("{{\"proof_hex\":\"{hex_proof}\"}}"),
             )
             .unwrap();
-            assert_eq!(st_f, 200, "fraud ingest failed: {body_f}");
+            // M-21: With zero upstream P2P nodes accepting, gateway returns 502 while still
+            // locally verifying and applying the fraud proof into LightClient!
+            assert_eq!(st_f, 502, "expected 502 with zero upstreams: {body_f}");
             assert!(body_f.contains("\"local_light_client_verified\":true"));
+            assert!(body_f.contains("\"accepted_nodes\":0"));
         }
 
         let (st_tx, body_tx) = http_post_json(&gw_addr, "/tx/signed", "{\"tx\":\"dummy\"}").unwrap();
@@ -1568,8 +1623,10 @@ mod tests {
                 to_hex(&sb.ots_sig_bytes),
             );
             let (st_f, body_f) = http_post_json(&gw_addr, "/fraud/submit", &payload).unwrap();
-            assert_eq!(st_f, 200, "H-36 header_a+header_b fraud submit failed: {body_f}");
+            // M-21: Unreachable upstream (127.0.0.1:1) yields 502, while local LightClient still freezes.
+            assert_eq!(st_f, 502, "M-21 expected 502 when upstream unreachable: {body_f}");
             assert!(body_f.contains("\"local_light_client_verified\":true"));
+            assert!(body_f.contains("\"accepted_nodes\":0"));
         }
 
         for path in ["/p2p/headers", "/validators", "/account/1", "/balance/1"] {
@@ -1668,5 +1725,109 @@ mod tests {
             "C-13: unverified fraud proof must NEVER be relayed"
         );
         gw.stop();
+    }
+
+    #[test]
+    fn test_m21_expanded_fraud_reserializes_to_compact_proof_hex_and_surfaces_502_on_zero_accept() {
+        use crate::p2p_node::{P2pNode, P2pNodeConfig};
+        use crate::safety_finality::HashOtsValidatorKey;
+
+        let k0 = HashOtsValidatorKey::from_seed_with_height(0, [0xE0; 32], 4);
+        let k1 = HashOtsValidatorKey::from_seed_with_height(1, [0xE1; 32], 4);
+        let k2 = HashOtsValidatorKey::from_seed_with_height(2, [0xE2; 32], 4);
+        let k3 = HashOtsValidatorKey::from_seed_with_height(3, [0xE3; 32], 4);
+        let pks = vec![
+            k0.public_key(),
+            k1.public_key(),
+            k2.public_key(),
+            k3.public_key(),
+        ];
+
+        // Spin up a real live P2pNode upstream with matching validator public keys.
+        let p2p = P2pNode::bind(P2pNodeConfig {
+            node_id: 1,
+            bind_addr: "127.0.0.1:0".to_string(),
+            advertise_addr: String::new(),
+            seeds: Vec::new(),
+            gossip_interval_ms: 500,
+            cluster_seal_key: None,
+        })
+        .expect("bind upstream p2p");
+        p2p.state()
+            .lock()
+            .unwrap()
+            .set_validator_pubkeys(pks.clone())
+            .expect("set p2p keys");
+        p2p.start().expect("start upstream p2p");
+        let p2p_addr = p2p.local_addr().to_string();
+
+        let gw = StatelessRpcGateway::bind_with_validator_keys(
+            RpcGatewayConfig {
+                bind_addr: "127.0.0.1:0".to_string(),
+                upstream_nodes: vec![p2p_addr],
+                committee_size: 4,
+                checkpoints: Vec::new(),
+            },
+            pks,
+        )
+        .expect("bind gateway");
+        gw.start().expect("start gateway");
+        let gw_addr = gw.local_addr().to_string();
+
+        let ha = BlockHeader {
+            shard_id: 0,
+            height: 1,
+            view: 0,
+            epoch: 1,
+            proposer_id: 0,
+            timestamp_secs: 1_700_000_000,
+            prev_header_hash: [0u8; 32],
+            state_root: [0xAA; 32],
+            tx_root: [0x11; 32],
+            nullifier_root: [0x22; 32],
+            validator_set_root: [0x33; 32],
+            total_minted: 0,
+            total_burned: 0,
+            circulating_supply: 0,
+        };
+        let mut hb = ha.clone();
+        hb.state_root = [0xBB; 32];
+
+        // Submit 2 expanded header_a_hex + header_b_hex equivocation proofs (V0 & V1) through gateway.
+        for (vid, sk) in [(0u64, &k0), (1u64, &k1)] {
+            let sa = sk.sign_message(&ha.vote_sign_bytes(VotePhase::Commit));
+            let sb = sk.sign_message(&hb.vote_sign_bytes(VotePhase::Commit));
+            let payload = format!(
+                "{{\"validator_id\":{},\"phase\":3,\"header_a_hex\":\"{}\",\"header_b_hex\":\"{}\",\"sig_a_hex\":\"{}\",\"sig_b_hex\":\"{}\"}}",
+                vid,
+                encode_hex_gateway(&ha.to_bytes()),
+                encode_hex_gateway(&hb.to_bytes()),
+                encode_hex_gateway(&sa.ots_sig_bytes),
+                encode_hex_gateway(&sb.ots_sig_bytes),
+            );
+            let (st, body) = http_post_json(&gw_addr, "/fraud/submit", &payload).unwrap();
+            assert_eq!(
+                st, 200,
+                "M-21: expanded fraud proof must re-serialize to proof_hex and relay with 200 OK: {body}"
+            );
+            assert!(body.contains("\"status\":\"relayed\""));
+            assert!(body.contains("\"accepted_nodes\":1"));
+        }
+
+        // Verify the upstream P2pNode actually ingested both proofs, slashed V0 & V1, and froze!
+        {
+            let st = p2p.state();
+            let guard = st.lock().unwrap();
+            assert!(
+                guard.finality_guard.is_safety_frozen(),
+                "M-21: upstream P2pNode must enter Emergency Safety Freeze after expanded fraud relay"
+            );
+            assert!(guard.finality_guard.slashed_equivocators().contains(&0));
+            assert!(guard.finality_guard.slashed_equivocators().contains(&1));
+            assert_eq!(guard.fraud_proof_log.len(), 2);
+        }
+
+        gw.stop();
+        p2p.stop();
     }
 }

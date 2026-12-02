@@ -41,7 +41,8 @@ use crate::protocol_bridge::{compute_tx_nullifier, signed_tx_slot_index};
 use crate::qkd::{Bb84Channel, Bb84Config, OsEntropySource};
 use crate::safety_finality::{
     BlockHeader, DEFAULT_MAX_REORG_DEPTH, Digest32, EquivocationProof, FinalityGuard, FraudProof,
-    HashOtsPublicKey, QuorumCertificate, ValidatorAuthRegistry, domain_digest_256,
+    HashOtsPublicKey, QuorumCertificate, SubjectiveCheckpoint, ValidatorAuthRegistry,
+    domain_digest_256,
 };
 pub use crate::testnet_server::{DEFAULT_RATE_LIMIT_PER_SEC, IpRateLimiter, MAX_TRACKED_IPS};
 use crate::testnet_server::{
@@ -1596,7 +1597,25 @@ impl P2pNodeState {
         }
         self.data_dir = Some(dir.clone());
 
-        // 1. Reload persisted peers.json strictly verifying embedded VP2PMAC1 envelope (M-19).
+        // 1. Reload persisted address_state.bin FIRST (VP2P_AS3: height, address_balances,
+        //    spent_nullifiers, spent_leaf_registry, uss_verifier_store + USS DoS caps (M-22),
+        //    finality_guard freeze/slashed/checkpoints, fraud logs, and ban_manager (H-28)) so
+        //    banned peers in peers.json are rejected immediately on reload!
+        let addr_state_path = dir.join("address_state.bin");
+        let persisted_addr_height: Option<u64> = if addr_state_path.exists() {
+            let raw = fs::read(&addr_state_path)?;
+            let h = self.load_address_state_bytes(&raw).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("address_state.bin load failed: {e}"),
+                )
+            })?;
+            Some(h)
+        } else {
+            None
+        };
+
+        // 2. Reload persisted peers.json strictly verifying embedded VP2PMAC1 envelope (M-19).
         let peers_path = dir.join("peers.json");
         if peers_path.exists() {
             let raw_bytes = fs::read(&peers_path)?;
@@ -1617,22 +1636,6 @@ impl P2pNodeState {
                 }
             }
         }
-
-        // 2. Reload persisted address_state.bin (height, address_balances, spent_nullifiers,
-        //    spent_leaf_registry, and uss_verifier_store, M-21).
-        let addr_state_path = dir.join("address_state.bin");
-        let persisted_addr_height: Option<u64> = if addr_state_path.exists() {
-            let raw = fs::read(&addr_state_path)?;
-            let h = self.load_address_state_bytes(&raw).map_err(|e| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("address_state.bin load failed: {e}"),
-                )
-            })?;
-            Some(h)
-        } else {
-            None
-        };
 
         // 3. Reload persisted blocks.json strictly verifying embedded VP2PMAC1 envelope (M-19).
         // H-19: NEVER silently truncate/overwrite an existing corrupt or tampered blocks.json!
@@ -1855,21 +1858,45 @@ impl P2pNodeState {
     }
 
     /// Atomically persist authenticated height, address balances, spent nullifiers,
-    /// `spent_leaf_registry`, and `uss_verifier_store` (`VP2P_AS2`, M-21).
+    /// `spent_leaf_registry`, `uss_verifier_store`, Pure-IT USS DoS caps (M-22),
+    /// `finality_guard` (freeze flag, slashed equivocators, checkpoints), fraud proof logs,
+    /// and `ban_manager` (`VP2P_AS3`, M-21, H-28).
     pub fn persist_address_state(&self) {
         let Some(ref dir) = self.data_dir else {
             return;
         };
         let leaf_bytes = self.spent_leaf_registry.to_bytes();
         let uss_bytes = self.uss_verifier_store.to_bytes();
+        let fs = self.finality_guard.freeze_status();
+        let reason_bytes = fs.reason.as_deref().unwrap_or("").as_bytes();
+        let ban_bytes = self.ban_manager.to_bytes();
+
+        // Collect all finality checkpoints plus any QC-locked headers so locked finality state
+        // survives restart without re-syncing every historical QC (H-28).
+        let mut all_checkpoints: BTreeMap<u64, SubjectiveCheckpoint> =
+            self.finality_guard.checkpoints().clone();
+        for (&h, (hdr, _)) in &self.qc_headers {
+            all_checkpoints.entry(h).or_insert(SubjectiveCheckpoint {
+                height: h,
+                header_hash: hdr.header_hash(),
+                state_root: hdr.state_root,
+                validator_set_root: hdr.validator_set_root,
+            });
+        }
+
         let mut body = Vec::with_capacity(
-            40 + self.address_balances.len() * 40
+            128 + self.address_balances.len() * 40
                 + self.spent_nullifiers.len() * 32
                 + leaf_bytes.len()
                 + uss_bytes.len()
+                + self.uss_enrolled_accounts.len() * 32
+                + fs.slashed_equivocators.len() * 8
+                + all_checkpoints.len() * 104
+                + self.seen_fraud_proof_ids.len() * 32
+                + ban_bytes.len()
                 + 32,
         );
-        body.extend_from_slice(b"VP2P_AS2");
+        body.extend_from_slice(b"VP2P_AS3");
         body.extend_from_slice(&self.height.to_le_bytes());
         body.extend_from_slice(&(self.address_balances.len() as u64).to_le_bytes());
         for (addr, &bal) in &self.address_balances {
@@ -1884,25 +1911,117 @@ impl P2pNodeState {
         body.extend_from_slice(&leaf_bytes);
         body.extend_from_slice(&(uss_bytes.len() as u64).to_le_bytes());
         body.extend_from_slice(&uss_bytes);
-        let mac = self.compute_file_mac(b"VRNM_P2P_ADDRSTATE_V2", &body);
+
+        // M-22: Persist Pure-IT USS DoS accounting explicitly.
+        body.extend_from_slice(&(self.uss_enrolled_accounts.len() as u32).to_le_bytes());
+        for acct in &self.uss_enrolled_accounts {
+            body.extend_from_slice(acct);
+        }
+        body.extend_from_slice(&(self.uss_active_slots_count as u64).to_le_bytes());
+
+        // H-28: Persist FinalityGuard freeze status, slashed equivocators, checkpoints,
+        // fraud proof dedup/log, and PeerBanManager state.
+        body.push(u8::from(fs.frozen));
+        body.extend_from_slice(&(reason_bytes.len() as u32).to_le_bytes());
+        body.extend_from_slice(reason_bytes);
+        body.extend_from_slice(&(fs.slashed_equivocators.len() as u32).to_le_bytes());
+        for &vid in &fs.slashed_equivocators {
+            body.extend_from_slice(&vid.to_le_bytes());
+        }
+        body.extend_from_slice(&(all_checkpoints.len() as u32).to_le_bytes());
+        for cp in all_checkpoints.values() {
+            body.extend_from_slice(&cp.height.to_le_bytes());
+            body.extend_from_slice(&cp.header_hash);
+            body.extend_from_slice(&cp.state_root);
+            body.extend_from_slice(&cp.validator_set_root);
+        }
+        body.extend_from_slice(&(self.seen_fraud_proof_ids.len() as u32).to_le_bytes());
+        for pid in &self.seen_fraud_proof_ids {
+            body.extend_from_slice(pid);
+        }
+        body.extend_from_slice(&(self.fraud_proof_log.len() as u32).to_le_bytes());
+        for entry in &self.fraud_proof_log {
+            let eb = entry.as_bytes();
+            body.extend_from_slice(&(eb.len() as u32).to_le_bytes());
+            body.extend_from_slice(eb);
+        }
+        body.extend_from_slice(&(ban_bytes.len() as u64).to_le_bytes());
+        body.extend_from_slice(&ban_bytes);
+
+        let mac = self.compute_file_mac(b"VRNM_P2P_ADDRSTATE_V3", &body);
         body.extend_from_slice(&mac);
         let _ = Self::write_atomic_0600_fsync(dir, "address_state.bin", &body);
+    }
+
+    /// Reconstruct Pure-IT USS enrolled accounts and active slot count from serialized
+    /// `UssVerifierKeyStore` bytes (fallback for legacy `VP2P_AS2` snapshots, M-22).
+    fn extract_uss_accounting_from_bytes(
+        uss_bytes: &[u8],
+        uss_store: &UssVerifierKeyStore,
+    ) -> Result<(BTreeSet<[u8; 32]>, usize), String> {
+        if uss_bytes.len() < 24 {
+            return Err("truncated uss_verifier_store header".to_string());
+        }
+        let active_count = u32::from_be_bytes(uss_bytes[16..20].try_into().unwrap()) as usize;
+        let burned_count = u32::from_be_bytes(uss_bytes[20..24].try_into().unwrap()) as usize;
+        let active_entry_len = 32 + UssVerifierShare::BYTE_LEN;
+        let burned_entry_len = 32 + 8;
+        let min_len = 24usize
+            .checked_add(
+                active_count
+                    .checked_mul(active_entry_len)
+                    .ok_or_else(|| "uss active_count overflow".to_string())?,
+            )
+            .and_then(|v| {
+                v.checked_add(
+                    burned_count
+                        .checked_mul(burned_entry_len)
+                        .ok_or_else(|| "uss burned_count overflow".to_string())
+                        .ok()?,
+                )
+            })
+            .ok_or_else(|| "uss store size overflow".to_string())?;
+        if uss_bytes.len() < min_len {
+            return Err("truncated uss_verifier_store body".to_string());
+        }
+        let mut enrolled = BTreeSet::new();
+        let mut cursor = 24usize;
+        for _ in 0..active_count {
+            let mut acct = [0u8; 32];
+            acct.copy_from_slice(&uss_bytes[cursor..cursor + 32]);
+            enrolled.insert(acct);
+            cursor += active_entry_len;
+        }
+        for _ in 0..burned_count {
+            let mut acct = [0u8; 32];
+            acct.copy_from_slice(&uss_bytes[cursor..cursor + 32]);
+            enrolled.insert(acct);
+            cursor += burned_entry_len;
+        }
+        let active_slots: usize = enrolled
+            .iter()
+            .map(|&acct| uss_store.remaining_slots(acct))
+            .sum();
+        Ok((enrolled, active_slots.max(active_count)))
     }
 
     fn load_address_state_bytes(&mut self, bytes: &[u8]) -> Result<u64, String> {
         if bytes.len() < 48 {
             return Err("invalid address_state.bin length".to_string());
         }
+        let is_v3 = &bytes[0..8] == b"VP2P_AS3";
         let is_v2 = &bytes[0..8] == b"VP2P_AS2";
         let is_v1 = &bytes[0..8] == b"VP2P_AS1";
-        if !is_v2 && !is_v1 {
+        if !is_v3 && !is_v2 && !is_v1 {
             return Err("invalid address_state.bin magic".to_string());
         }
         let split = bytes.len() - 32;
         let payload = &bytes[..split];
         let mut got_mac = [0u8; 32];
         got_mac.copy_from_slice(&bytes[split..]);
-        let domain = if is_v2 {
+        let domain: &[u8] = if is_v3 {
+            b"VRNM_P2P_ADDRSTATE_V3"
+        } else if is_v2 {
             b"VRNM_P2P_ADDRSTATE_V2"
         } else {
             b"VRNM_P2P_ADDRSTATE_V1"
@@ -1912,7 +2031,7 @@ impl P2pNodeState {
             return Err("address_state.bin MAC verification failed".to_string());
         }
         let mut off = 8usize;
-        let saved_height = if is_v2 {
+        let saved_height = if is_v2 || is_v3 {
             if off + 8 > payload.len() {
                 return Err("truncated address_state height".to_string());
             }
@@ -1955,7 +2074,18 @@ impl P2pNodeState {
         }
         let mut new_leaves: Option<SpentLeafRegistry> = None;
         let mut new_uss: Option<UssVerifierKeyStore> = None;
-        if is_v2 {
+        let mut new_uss_enrolled: BTreeSet<[u8; 32]> = BTreeSet::new();
+        let mut new_uss_active_slots: usize = 0;
+
+        let mut restored_frozen = false;
+        let mut restored_freeze_reason: Option<String> = None;
+        let mut restored_slashed: Vec<u64> = Vec::new();
+        let mut restored_checkpoints: Vec<SubjectiveCheckpoint> = Vec::new();
+        let mut restored_seen_fraud: BTreeSet<Digest32> = BTreeSet::new();
+        let mut restored_fraud_log: Vec<String> = Vec::new();
+        let mut restored_ban_bytes: Option<&[u8]> = None;
+
+        if is_v2 || is_v3 {
             if off + 8 > payload.len() {
                 return Err("truncated spent_leaf_registry length".to_string());
             }
@@ -1977,13 +2107,155 @@ impl P2pNodeState {
             if off + uss_len > payload.len() {
                 return Err("truncated uss_verifier_store body".to_string());
             }
-            let uss = UssVerifierKeyStore::from_bytes(&payload[off..off + uss_len])
+            let uss_slice = &payload[off..off + uss_len];
+            let uss = UssVerifierKeyStore::from_bytes(uss_slice)
                 .map_err(|e| format!("invalid uss_verifier_store in address_state.bin: {e}"))?;
             off += uss_len;
+
+            if is_v2 {
+                let (enrolled, active_slots) =
+                    Self::extract_uss_accounting_from_bytes(uss_slice, &uss)?;
+                new_uss_enrolled = enrolled;
+                new_uss_active_slots = active_slots;
+            }
             new_uss = Some(uss);
         }
+
+        if is_v3 {
+            let read_u32 = |off: &mut usize| -> Result<u32, String> {
+                if *off + 4 > payload.len() {
+                    return Err("truncated VP2P_AS3 u32".to_string());
+                }
+                let v = u32::from_le_bytes(payload[*off..*off + 4].try_into().unwrap());
+                *off += 4;
+                Ok(v)
+            };
+            let read_u64 = |off: &mut usize| -> Result<u64, String> {
+                if *off + 8 > payload.len() {
+                    return Err("truncated VP2P_AS3 u64".to_string());
+                }
+                let v = u64::from_le_bytes(payload[*off..*off + 8].try_into().unwrap());
+                *off += 8;
+                Ok(v)
+            };
+
+            // M-22: Restore Pure-IT USS enrolled accounts & active slot count.
+            let enrolled_cnt = read_u32(&mut off)? as usize;
+            if enrolled_cnt > MAX_USS_ENROLLED_ACCOUNTS.saturating_mul(2) {
+                return Err("VP2P_AS3 uss_enrolled_accounts exceeds bound".to_string());
+            }
+            for _ in 0..enrolled_cnt {
+                if off + 32 > payload.len() {
+                    return Err("truncated VP2P_AS3 uss_enrolled account".to_string());
+                }
+                let mut acct = [0u8; 32];
+                acct.copy_from_slice(&payload[off..off + 32]);
+                off += 32;
+                new_uss_enrolled.insert(acct);
+            }
+            let persisted_active_slots = read_u64(&mut off)? as usize;
+            let computed_active_slots: usize = new_uss
+                .as_ref()
+                .map(|uss| {
+                    new_uss_enrolled
+                        .iter()
+                        .map(|&acct| uss.remaining_slots(acct))
+                        .sum()
+                })
+                .unwrap_or(0);
+            new_uss_active_slots = computed_active_slots.max(persisted_active_slots);
+
+            // H-28: Restore FinalityGuard freeze status, slashed equivocators, checkpoints,
+            // fraud proof dedup/log, and PeerBanManager state.
+            if off >= payload.len() {
+                return Err("truncated VP2P_AS3 safety_frozen flag".to_string());
+            }
+            restored_frozen = payload[off] != 0;
+            off += 1;
+            let reason_len = read_u32(&mut off)? as usize;
+            if reason_len > 4_096 || off + reason_len > payload.len() {
+                return Err("invalid VP2P_AS3 freeze_reason length".to_string());
+            }
+            if reason_len > 0 {
+                let s = std::str::from_utf8(&payload[off..off + reason_len])
+                    .map_err(|_| "invalid UTF-8 in VP2P_AS3 freeze_reason".to_string())?;
+                restored_freeze_reason = Some(s.to_string());
+                off += reason_len;
+            }
+            let slashed_cnt = read_u32(&mut off)? as usize;
+            if slashed_cnt > 65_536 {
+                return Err("VP2P_AS3 slashed_equivocators exceeds bound".to_string());
+            }
+            for _ in 0..slashed_cnt {
+                restored_slashed.push(read_u64(&mut off)?);
+            }
+            let cp_cnt = read_u32(&mut off)? as usize;
+            if cp_cnt > 65_536 {
+                return Err("VP2P_AS3 finality_checkpoints exceeds bound".to_string());
+            }
+            for _ in 0..cp_cnt {
+                if off + 104 > payload.len() {
+                    return Err("truncated VP2P_AS3 finality checkpoint".to_string());
+                }
+                let cp_h = u64::from_le_bytes(payload[off..off + 8].try_into().unwrap());
+                let mut hdr_hash = [0u8; 32];
+                hdr_hash.copy_from_slice(&payload[off + 8..off + 40]);
+                let mut st_root = [0u8; 32];
+                st_root.copy_from_slice(&payload[off + 40..off + 72]);
+                let mut vs_root = [0u8; 32];
+                vs_root.copy_from_slice(&payload[off + 72..off + 104]);
+                off += 104;
+                restored_checkpoints.push(SubjectiveCheckpoint {
+                    height: cp_h,
+                    header_hash: hdr_hash,
+                    state_root: st_root,
+                    validator_set_root: vs_root,
+                });
+            }
+            let seen_cnt = read_u32(&mut off)? as usize;
+            if seen_cnt > 4_096 {
+                return Err("VP2P_AS3 seen_fraud_proof_ids exceeds bound".to_string());
+            }
+            for _ in 0..seen_cnt {
+                if off + 32 > payload.len() {
+                    return Err("truncated VP2P_AS3 seen_fraud_proof_id".to_string());
+                }
+                let mut pid = [0u8; 32];
+                pid.copy_from_slice(&payload[off..off + 32]);
+                off += 32;
+                restored_seen_fraud.insert(pid);
+            }
+            let log_cnt = read_u32(&mut off)? as usize;
+            if log_cnt > 4_096 {
+                return Err("VP2P_AS3 fraud_proof_log exceeds bound".to_string());
+            }
+            for _ in 0..log_cnt {
+                let entry_len = read_u32(&mut off)? as usize;
+                if entry_len > MAX_HTTP_BODY_BYTES || off + entry_len > payload.len() {
+                    return Err("invalid VP2P_AS3 fraud_proof_log entry length".to_string());
+                }
+                let entry_str = std::str::from_utf8(&payload[off..off + entry_len])
+                    .map_err(|_| "invalid UTF-8 in VP2P_AS3 fraud_proof_log".to_string())?
+                    .to_string();
+                off += entry_len;
+                restored_fraud_log.push(entry_str);
+            }
+            let ban_len = read_u64(&mut off)? as usize;
+            if off + ban_len > payload.len() {
+                return Err("truncated VP2P_AS3 ban_manager bytes".to_string());
+            }
+            restored_ban_bytes = Some(&payload[off..off + ban_len]);
+            off += ban_len;
+        }
+
         if off != payload.len() {
             return Err("trailing bytes in address_state.bin".to_string());
+        }
+        // Validate PeerBanManager payload before mutating self (atomic fail-closed load).
+        if let Some(ban_slice) = restored_ban_bytes {
+            let mut staged_bans = self.ban_manager.clone();
+            staged_bans.load_from_bytes(ban_slice)?;
+            self.ban_manager = staged_bans;
         }
         self.address_balances = new_bals;
         self.spent_nullifiers = new_nulls;
@@ -1992,6 +2264,22 @@ impl P2pNodeState {
         }
         if let Some(uss) = new_uss {
             self.uss_verifier_store = uss;
+            self.uss_enrolled_accounts = new_uss_enrolled;
+            self.uss_active_slots_count = new_uss_active_slots;
+        }
+        if is_v3 {
+            if restored_frozen || !restored_slashed.is_empty() {
+                self.finality_guard.restore_safety_freeze(
+                    restored_slashed,
+                    restored_freeze_reason,
+                    restored_frozen,
+                );
+            }
+            for cp in restored_checkpoints {
+                self.finality_guard.restore_locked_checkpoint(cp);
+            }
+            self.seen_fraud_proof_ids = restored_seen_fraud;
+            self.fraud_proof_log = restored_fraud_log;
         }
         Ok(saved_height)
     }
@@ -2048,7 +2336,7 @@ impl P2pNodeState {
                 header.height, block.height
             ));
         }
-        {
+        let lock_res = {
             let P2pNodeState {
                 finality_guard,
                 validator_auth_registry,
@@ -2056,12 +2344,19 @@ impl P2pNodeState {
             } = self;
             finality_guard
                 .check_and_lock_header(&header, &qc, validator_auth_registry)
-                .map_err(|e| format!("QC finality verification failed: {e}"))?;
+                .map_err(|e| format!("QC finality verification failed: {e}"))
+        };
+        if let Err(err) = lock_res {
+            // H-28: Even when check_and_lock_header rejects a conflicting block, it may have
+            // extracted equivocation proofs, slashed validators, or tripped Emergency Safety Freeze!
+            self.persist_address_state();
+            return Err(err);
         }
         let outcome = self
             .apply_remote_block_with_peer_auth(block, None, None)
             .map_err(TxReject::into_string)?;
         self.qc_headers.insert(header.height, (header, qc));
+        self.persist_address_state();
         Ok(matches!(outcome, ApplyBlockOutcome::Accepted))
     }
 
@@ -2342,7 +2637,10 @@ impl P2pNodeState {
             self.peers.remove(&norm);
             self.mesh_peers.evict_banned(&norm);
             self.push_event(format!("PEER BANNED ({reason:?}): {norm}"));
+            self.persist_peers_json();
         }
+        // H-28: Durably persist updated ban scores / active peer & subnet bans across restarts.
+        self.persist_address_state();
         banned
     }
 
@@ -4311,6 +4609,9 @@ fn route_p2p_request(
                     guard.record_peer_offense(&addr, BanReason::Equivocation);
                 }
             }
+            // H-28: Atomically persist updated FinalityGuard freeze state, slashed equivocators,
+            // fraud proof log, and peer bans so restarts NEVER unfreeze or forget slashed peers!
+            guard.persist_address_state();
             HttpResponse::ok_json(format!(
                 "{{\"status\":\"accepted\",\"kind\":\"equivocation\",\"validator_id\":{},\"height\":{},\"fraud_proof_count\":{}}}",
                 offender_vid,
@@ -7943,6 +8244,282 @@ mod tests {
         assert!(
             n_tamper.enable_persistence(dir.clone()).is_err(),
             "M-19: tampered VP2PMAC1 blocks.json must fail closed"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_h28_m22_p2p_persists_safety_freeze_bans_and_uss_caps_across_restart() {
+        use crate::ots_sig::{OtsMerkleTree, OtsSecretSeed};
+        use crate::safety_finality::{HashOtsValidatorKey, VotePhase};
+        use crate::uss_it::{UssParams, UssSigningSlot};
+
+        let dir = std::env::temp_dir().join(format!(
+            "vernam_h28_m22_p2p_persist_{}_{}",
+            std::process::id(),
+            random_field_elem() as u64
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let seal_key = BlockSealKey::generate();
+        let k0 = HashOtsValidatorKey::from_seed_with_height(0, [0x40; 32], 4);
+        let k1 = HashOtsValidatorKey::from_seed_with_height(1, [0x41; 32], 4);
+        let k2 = HashOtsValidatorKey::from_seed_with_height(2, [0x42; 32], 4);
+        let k3 = HashOtsValidatorKey::from_seed_with_height(3, [0x43; 32], 4);
+        let pks = vec![
+            k0.public_key(),
+            k1.public_key(),
+            k2.public_key(),
+            k3.public_key(),
+        ];
+
+        // 1. Boot live P2pNode with persistence, enroll Pure-IT USS shares for 2 accounts (M-22),
+        //    pin a checkpoint, ban an equivocating peer, and trigger Emergency Safety Freeze (H-28).
+        let (acct_a, acct_b, bad_peer_addr): (VernamAddress, VernamAddress, String) = {
+            let node = P2pNode::bind(P2pNodeConfig {
+                node_id: 7,
+                bind_addr: "127.0.0.1:0".into(),
+                advertise_addr: String::new(),
+                seeds: Vec::new(),
+                gossip_interval_ms: 5_000,
+                cluster_seal_key: Some(seal_key.clone()),
+            })
+            .unwrap();
+            node.state()
+                .lock()
+                .unwrap()
+                .set_validator_pubkeys(pks.clone())
+                .unwrap();
+            node.enable_persistence(dir.clone()).unwrap();
+            node.start().unwrap();
+            let addr = node.local_addr().to_string();
+
+            // Enroll Pure-IT USS shares for 2 distinct Bech32m accounts via POST /uss/share.
+            let verifier_x = node.state().lock().unwrap().uss_verifier_store.verifier_x();
+            let verifier_idx = (verifier_x - 1) as usize;
+            let chain_id = node.state().lock().unwrap().chain_id;
+            let seed_a = OtsSecretSeed::from_master_seed(&[0xA1; 32]);
+            let tree_a = OtsMerkleTree::from_seed(&seed_a, seed_a.derive_pub_seed(), 4).unwrap();
+            let seed_b = OtsSecretSeed::from_master_seed(&[0xB2; 32]);
+            let tree_b = OtsMerkleTree::from_seed(&seed_b, seed_b.derive_pub_seed(), 4).unwrap();
+            let acct_a = tree_a.address();
+            let acct_b = tree_b.address();
+            let params = UssParams::full_dishonest_majority((verifier_x as usize).max(4)).unwrap();
+            for (seed, tree, slot_count) in [
+                (&seed_a, &tree_a, 2u64),
+                (&seed_b, &tree_b, 1u64),
+            ] {
+                let acct = tree.address();
+                let pk = tree.public_key();
+                for slot_id in 0..slot_count {
+                    let slot = UssSigningSlot::generate(slot_id, params).unwrap();
+                    let my_share = slot.derive_verifier_share(verifier_idx).unwrap();
+                    assert_eq!(my_share.verifier_x, verifier_x);
+                    let share_bytes = my_share.to_bytes();
+                    let enroll_msg = uss_share_enrollment_message(verifier_x, &share_bytes);
+                    let sig = tree
+                        .sign_leaf_raw(
+                            seed,
+                            slot_id as u32,
+                            crate::ots_sig::TxDomain::KeyRotate,
+                            chain_id,
+                            &enroll_msg,
+                        )
+                        .unwrap();
+                    let body = format!(
+                        "{{\"account_hex\":\"{}\",\"share_hex\":\"{}\",\"owner_pubkey_hex\":\"{}\",\"owner_sig_hex\":\"{}\"}}",
+                        acct.to_hex(),
+                        hex_encode(&share_bytes),
+                        hex_encode(&pk.to_bytes()),
+                        hex_encode(&sig.to_bytes()),
+                    );
+                    let (st, resp) = http_post_json(&addr, "/uss/share", &body).unwrap();
+                    assert_eq!(st, 200, "USS share enroll failed: {resp}");
+                }
+            }
+            {
+                let g = node.state();
+                let guard = g.lock().unwrap();
+                assert_eq!(guard.uss_enrolled_accounts.len(), 2);
+                assert_eq!(guard.uss_active_slots_count, 3);
+            }
+
+            // Register a peer whose node_id == 0 (the equivocator) and pin a checkpoint.
+            let bad_peer = "198.51.100.88:9001".to_string();
+            {
+                let g = node.state();
+                let mut guard = g.lock().unwrap();
+                guard
+                    .upsert_peer(PeerInfo {
+                        node_id: 0,
+                        addr: bad_peer.clone(),
+                        height: 1,
+                        pop_score: 100,
+                        qber: 0.01,
+                        last_seen_secs: now_secs(),
+                        healthy: true,
+                    })
+                    .unwrap();
+                guard.finality_guard.restore_locked_checkpoint(SubjectiveCheckpoint {
+                    height: 5,
+                    header_hash: [0x55; 32],
+                    state_root: [0x66; 32],
+                    validator_set_root: [0x77; 32],
+                });
+                guard.persist_peers_json();
+                guard.persist_address_state();
+            }
+
+            // Submit 2 valid equivocation proofs (V0 & V1, > f=1) via POST /p2p/fraud.
+            let ha = BlockHeader {
+                shard_id: 0,
+                height: 1,
+                view: 0,
+                epoch: 1,
+                proposer_id: 0,
+                timestamp_secs: 1_700_000_000,
+                prev_header_hash: [0u8; 32],
+                state_root: [0x11; 32],
+                tx_root: [0x22; 32],
+                nullifier_root: [0x33; 32],
+                validator_set_root: [0x44; 32],
+                total_minted: 0,
+                total_burned: 0,
+                circulating_supply: 0,
+            };
+            let mut hb = ha.clone();
+            hb.state_root = [0x99; 32];
+            for (vid, sk, maybe_peer) in [
+                (0u64, &k0, Some(bad_peer.as_str())),
+                (1u64, &k1, None),
+            ] {
+                let ep = EquivocationProof {
+                    validator_id: vid,
+                    height: 1,
+                    view_a: 0,
+                    view_b: 0,
+                    phase: VotePhase::Commit,
+                    phase_b: Some(VotePhase::Commit),
+                    sig_a: sk.sign_message(&ha.vote_sign_bytes(VotePhase::Commit)),
+                    sig_b: sk.sign_message(&hb.vote_sign_bytes(VotePhase::Commit)),
+                    header_a: ha.clone(),
+                    header_b: hb.clone(),
+                };
+                let proof_hex = hex_encode(&ep.to_compact_bytes().unwrap());
+                let payload = if let Some(pa) = maybe_peer {
+                    format!("{{\"proof_hex\":\"{proof_hex}\",\"peer_addr\":\"{pa}\"}}")
+                } else {
+                    format!("{{\"proof_hex\":\"{proof_hex}\"}}")
+                };
+                let (st, resp) = http_post_json(&addr, "/p2p/fraud", &payload).unwrap();
+                assert_eq!(st, 200, "POST /p2p/fraud failed: {resp}");
+            }
+
+            {
+                let g = node.state();
+                let guard = g.lock().unwrap();
+                assert!(guard.finality_guard.is_safety_frozen());
+                assert!(guard.ban_manager.is_banned(&bad_peer, now_secs()));
+            }
+            node.stop();
+            (acct_a, acct_b, bad_peer)
+        };
+
+        // 2. Full disk restart: node MUST stay frozen, remember slashed equivocators, checkpoints,
+        //    peer bans (H-28), AND exact Pure-IT USS enrolled accounts & active slots (M-22)!
+        {
+            let restarted = P2pNode::bind(P2pNodeConfig {
+                node_id: 7,
+                bind_addr: "127.0.0.1:0".into(),
+                advertise_addr: String::new(),
+                seeds: Vec::new(),
+                gossip_interval_ms: 5_000,
+                cluster_seal_key: Some(seal_key.clone()),
+            })
+            .unwrap();
+            restarted
+                .state()
+                .lock()
+                .unwrap()
+                .set_validator_pubkeys(pks.clone())
+                .unwrap();
+            restarted.enable_persistence(dir.clone()).unwrap();
+            restarted.start().unwrap();
+            let addr = restarted.local_addr().to_string();
+
+            {
+                let g = restarted.state();
+                let mut guard = g.lock().unwrap();
+                assert!(
+                    guard.finality_guard.is_safety_frozen(),
+                    "H-28: restarted P2pNode MUST remain in Emergency Safety Freeze"
+                );
+                assert!(guard.finality_guard.slashed_equivocators().contains(&0));
+                assert!(guard.finality_guard.slashed_equivocators().contains(&1));
+                assert!(guard.finality_guard.checkpoints().contains_key(&5));
+                assert_eq!(guard.seen_fraud_proof_ids.len(), 2);
+                assert_eq!(guard.fraud_proof_log.len(), 2);
+                assert!(
+                    guard.ban_manager.is_banned(&bad_peer_addr, now_secs()),
+                    "H-28: banned peer MUST stay banned across restart"
+                );
+                // Re-adding the banned peer MUST be rejected!
+                let re_add = guard.upsert_peer(PeerInfo {
+                    node_id: 0,
+                    addr: bad_peer_addr.clone(),
+                    height: 1,
+                    pop_score: 100,
+                    qber: 0.01,
+                    last_seen_secs: now_secs(),
+                    healthy: false,
+                });
+                assert!(re_add.is_err(), "H-28: banned peer must not re-enter after restart");
+
+                // M-22: Pure-IT USS DoS cap counters MUST be restored accurately, NOT reset to 0!
+                assert_eq!(
+                    guard.uss_enrolled_accounts.len(),
+                    2,
+                    "M-22: uss_enrolled_accounts must survive restart"
+                );
+                assert!(guard.uss_enrolled_accounts.contains(acct_a.as_bytes()));
+                assert!(guard.uss_enrolled_accounts.contains(acct_b.as_bytes()));
+                assert_eq!(
+                    guard.uss_active_slots_count, 3,
+                    "M-22: uss_active_slots_count must survive restart"
+                );
+            }
+
+            // Frozen restarted node MUST reject POST /uss/share with 503!
+            let (st_uss, _) = http_post_json(
+                &addr,
+                "/uss/share",
+                r#"{"tx_id":"t1","share_hex":"abcd"}"#,
+            )
+            .unwrap();
+            assert_eq!(st_uss, 503, "H-28: restarted frozen node must still return 503");
+
+            restarted.stop();
+        }
+
+        // 3. Flip 1 bit in address_state.bin (VP2P_AS3) -> MAC failure rejects startup fail-closed!
+        let addr_path = dir.join("address_state.bin");
+        let mut raw = fs::read(&addr_path).unwrap();
+        assert!(raw.starts_with(b"VP2P_AS3"));
+        raw[12] ^= 0x80;
+        fs::write(&addr_path, &raw).unwrap();
+        let n_bad = P2pNode::bind(P2pNodeConfig {
+            node_id: 7,
+            bind_addr: "127.0.0.1:0".into(),
+            advertise_addr: String::new(),
+            seeds: Vec::new(),
+            gossip_interval_ms: 5_000,
+            cluster_seal_key: Some(seal_key),
+        })
+        .unwrap();
+        assert!(
+            n_bad.enable_persistence(dir.clone()).is_err(),
+            "H-28: tampered VP2P_AS3 address_state.bin must fail closed"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

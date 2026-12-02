@@ -660,6 +660,179 @@ impl PeerBanManager {
         }
         self.subnet_strikes.retain(|_, &mut (_, exp)| now_secs < exp);
     }
+
+    /// Serialize ban scores, active bans, and subnet strikes into a bounded binary format (`VP2PBAN1`)
+    /// for crash-safe MAC-authenticated persistence across `P2pNode` restarts (H-28).
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(
+            64 + self.scores.len() * 32
+                + self.banned_until.len() * 32
+                + self.subnet_strikes.len() * 24,
+        );
+        out.extend_from_slice(b"VP2PBAN1");
+        out.extend_from_slice(&(self.scores.len() as u32).to_le_bytes());
+        for (k, &score) in &self.scores {
+            let kb = k.as_bytes();
+            out.extend_from_slice(&(kb.len() as u32).to_le_bytes());
+            out.extend_from_slice(kb);
+            out.extend_from_slice(&score.to_le_bytes());
+        }
+        out.extend_from_slice(&(self.last_offense_secs.len() as u32).to_le_bytes());
+        for (k, &ts) in &self.last_offense_secs {
+            let kb = k.as_bytes();
+            out.extend_from_slice(&(kb.len() as u32).to_le_bytes());
+            out.extend_from_slice(kb);
+            out.extend_from_slice(&ts.to_le_bytes());
+        }
+        out.extend_from_slice(&(self.banned_until.len() as u32).to_le_bytes());
+        for (k, &until) in &self.banned_until {
+            let kb = k.as_bytes();
+            out.extend_from_slice(&(kb.len() as u32).to_le_bytes());
+            out.extend_from_slice(kb);
+            out.extend_from_slice(&until.to_le_bytes());
+        }
+        out.extend_from_slice(&(self.subnet_strikes.len() as u32).to_le_bytes());
+        for (prefix, &(strikes, exp)) in &self.subnet_strikes {
+            match prefix {
+                FinePrefix::V4Slash24(o) => {
+                    out.push(0u8);
+                    out.extend_from_slice(o);
+                }
+                FinePrefix::V6Slash48(s) => {
+                    out.push(1u8);
+                    for seg in s {
+                        out.extend_from_slice(&seg.to_le_bytes());
+                    }
+                }
+                FinePrefix::Host(h) => {
+                    out.push(2u8);
+                    let hb = h.as_bytes();
+                    out.extend_from_slice(&(hb.len() as u32).to_le_bytes());
+                    out.extend_from_slice(hb);
+                }
+            }
+            out.extend_from_slice(&strikes.to_le_bytes());
+            out.extend_from_slice(&exp.to_le_bytes());
+        }
+        out
+    }
+
+    /// Restore ban scores, active bans, and subnet strikes from bytes produced by [`Self::to_bytes`]
+    /// (H-28). Fails closed on corrupt magic, length bounds, or trailing bytes.
+    pub fn load_from_bytes(&mut self, bytes: &[u8]) -> Result<(), String> {
+        if bytes.len() < 8 || &bytes[0..8] != b"VP2PBAN1" {
+            return Err("invalid PeerBanManager magic (expected VP2PBAN1)".to_string());
+        }
+        let mut off = 8usize;
+        let read_u32 = |off: &mut usize| -> Result<u32, String> {
+            if *off + 4 > bytes.len() {
+                return Err("truncated PeerBanManager u32".to_string());
+            }
+            let v = u32::from_le_bytes(bytes[*off..*off + 4].try_into().unwrap());
+            *off += 4;
+            Ok(v)
+        };
+        let read_u64 = |off: &mut usize| -> Result<u64, String> {
+            if *off + 8 > bytes.len() {
+                return Err("truncated PeerBanManager u64".to_string());
+            }
+            let v = u64::from_le_bytes(bytes[*off..*off + 8].try_into().unwrap());
+            *off += 8;
+            Ok(v)
+        };
+        let read_str = |off: &mut usize| -> Result<String, String> {
+            let len = read_u32(off)? as usize;
+            if len > 256 || *off + len > bytes.len() {
+                return Err("invalid PeerBanManager string length".to_string());
+            }
+            let s = std::str::from_utf8(&bytes[*off..*off + len])
+                .map_err(|_| "invalid UTF-8 in PeerBanManager".to_string())?
+                .to_string();
+            *off += len;
+            Ok(s)
+        };
+
+        let scores_cnt = read_u32(&mut off)? as usize;
+        if scores_cnt > MAX_BAN_TRACKED_PEERS {
+            return Err("PeerBanManager scores count exceeds cap".to_string());
+        }
+        let mut new_scores = BTreeMap::new();
+        for _ in 0..scores_cnt {
+            let k = read_str(&mut off)?;
+            let score = read_u32(&mut off)?;
+            new_scores.insert(k, score);
+        }
+
+        let last_cnt = read_u32(&mut off)? as usize;
+        if last_cnt > MAX_BAN_TRACKED_PEERS {
+            return Err("PeerBanManager last_offense count exceeds cap".to_string());
+        }
+        let mut new_last = BTreeMap::new();
+        for _ in 0..last_cnt {
+            let k = read_str(&mut off)?;
+            let ts = read_u64(&mut off)?;
+            new_last.insert(k, ts);
+        }
+
+        let ban_cnt = read_u32(&mut off)? as usize;
+        if ban_cnt > MAX_BAN_TRACKED_PEERS {
+            return Err("PeerBanManager banned_until count exceeds cap".to_string());
+        }
+        let mut new_banned = BTreeMap::new();
+        for _ in 0..ban_cnt {
+            let k = read_str(&mut off)?;
+            let until = read_u64(&mut off)?;
+            new_banned.insert(k, until);
+        }
+
+        let subnet_cnt = read_u32(&mut off)? as usize;
+        if subnet_cnt > MAX_BAN_TRACKED_PEERS {
+            return Err("PeerBanManager subnet_strikes count exceeds cap".to_string());
+        }
+        let mut new_subnets = BTreeMap::new();
+        for _ in 0..subnet_cnt {
+            if off >= bytes.len() {
+                return Err("truncated PeerBanManager subnet tag".to_string());
+            }
+            let tag = bytes[off];
+            off += 1;
+            let prefix = match tag {
+                0 => {
+                    if off + 3 > bytes.len() {
+                        return Err("truncated PeerBanManager V4Slash24".to_string());
+                    }
+                    let o = [bytes[off], bytes[off + 1], bytes[off + 2]];
+                    off += 3;
+                    FinePrefix::V4Slash24(o)
+                }
+                1 => {
+                    if off + 6 > bytes.len() {
+                        return Err("truncated PeerBanManager V6Slash48".to_string());
+                    }
+                    let s0 = u16::from_le_bytes([bytes[off], bytes[off + 1]]);
+                    let s1 = u16::from_le_bytes([bytes[off + 2], bytes[off + 3]]);
+                    let s2 = u16::from_le_bytes([bytes[off + 4], bytes[off + 5]]);
+                    off += 6;
+                    FinePrefix::V6Slash48([s0, s1, s2])
+                }
+                2 => FinePrefix::Host(read_str(&mut off)?),
+                _ => return Err("unknown PeerBanManager subnet tag".to_string()),
+            };
+            let strikes = read_u32(&mut off)?;
+            let exp = read_u64(&mut off)?;
+            new_subnets.insert(prefix, (strikes, exp));
+        }
+
+        if off != bytes.len() {
+            return Err("trailing bytes in PeerBanManager state".to_string());
+        }
+
+        self.scores = new_scores;
+        self.last_offense_secs = new_last;
+        self.banned_until = new_banned;
+        self.subnet_strikes = new_subnets;
+        Ok(())
+    }
 }
 
 // ============================================================================

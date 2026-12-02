@@ -116,6 +116,10 @@ const DOMAIN_SNAPSHOT: u32 = 0x5652_5331; // "VRS1"
 const DOMAIN_WAL_HEADER: u32 = 0x5652_5748; // "VRWH"
 const DOMAIN_WAL_RECORD: u32 = 0x5652_5752; // "VRWR"
 const DOMAIN_AUX_BLOB: u32 = 0x5652_4158; // "VRAX"
+/// Post-rename monotonic high-water-mark commit record for `chain.snap` (H-27).
+const DOMAIN_SNAPSHOT_COMMIT: u32 = 0x5652_5343; // "VRSC"
+/// Post-rename monotonic high-water-mark commit record for auxiliary blobs (H-27).
+const DOMAIN_AUX_COMMIT: u32 = 0x5652_4143; // "VRAC"
 
 /// Version-2 auxiliary blob magic header (uses single-use rotating CW-MAC pads).
 const AUX_BLOB_MAGIC_V2: &[u8; 4] = b"VAX2";
@@ -457,13 +461,20 @@ pub struct RotatingCwStorageKey {
     current_epoch: u64,
     current_r: u128,
     next_pad_id: u64,
+    /// Number of cryptographic `(r, s)` pad records currently represented in `mac_pads.tape`
+    /// (excluding H-27 post-rename HWM commit markers).
+    allocated_pads_count: u64,
     epoch_r: HashMap<u64, u128>,
     active_pads: HashMap<(u32, u64, u64), (u128, u128)>,
     used_s: HashSet<u128>,
-    /// Monotonic high-water mark of the latest snapshot epoch recorded in `mac_pads.tape` (H-25).
+    /// Committed monotonic high-water mark of the latest durably renamed snapshot epoch (H-25, H-27).
     max_snapshot_epoch: u64,
-    /// Monotonic per-`file_id` high-water mark of the latest aux blob sequence in `mac_pads.tape` (H-25).
+    /// Highest snapshot epoch ever allocated in `mac_pads.tape` (committed or uncommitted, H-27).
+    max_allocated_snapshot_epoch: u64,
+    /// Committed per-`file_id` high-water mark of the latest durably renamed aux blob seq (H-25, H-27).
     max_aux_seq: HashMap<u64, u64>,
+    /// Highest per-`file_id` aux blob seq ever allocated in `mac_pads.tape` (committed or uncommitted, H-27).
+    max_allocated_aux_seq: HashMap<u64, u64>,
 }
 
 impl RotatingCwStorageKey {
@@ -483,7 +494,10 @@ impl RotatingCwStorageKey {
         let mut active_pads: HashMap<(u32, u64, u64), (u128, u128)> = HashMap::new();
         let mut used_s: HashSet<u128> = HashSet::new();
         let mut max_snapshot_epoch: u64 = 0;
+        let mut max_allocated_snapshot_epoch: u64 = 0;
         let mut max_aux_seq: HashMap<u64, u64> = HashMap::new();
+        let mut max_allocated_aux_seq: HashMap<u64, u64> = HashMap::new();
+        let mut allocated_pads_count: u64 = 0;
 
         if !tape_path.exists() {
             let mut hdr = [0u8; MAC_PADS_HEADER_LEN];
@@ -501,11 +515,14 @@ impl RotatingCwStorageKey {
                 current_epoch: 0,
                 current_r: initial_r,
                 next_pad_id: 0,
+                allocated_pads_count: 0,
                 epoch_r,
                 active_pads,
                 used_s,
                 max_snapshot_epoch,
+                max_allocated_snapshot_epoch,
                 max_aux_seq,
+                max_allocated_aux_seq,
             });
         }
 
@@ -590,23 +607,43 @@ impl RotatingCwStorageKey {
                 )));
             }
 
-            if domain != DOMAIN_AUX_BLOB {
+            if domain == DOMAIN_SNAPSHOT_COMMIT {
+                if epoch > max_snapshot_epoch {
+                    max_snapshot_epoch = epoch;
+                }
+                if epoch > max_allocated_snapshot_epoch {
+                    max_allocated_snapshot_epoch = epoch;
+                }
+            } else if domain == DOMAIN_AUX_COMMIT {
+                let entry = max_aux_seq.entry(epoch).or_insert(seq);
+                if seq > *entry {
+                    *entry = seq;
+                }
+                let alloc_entry = max_allocated_aux_seq.entry(epoch).or_insert(seq);
+                if seq > *alloc_entry {
+                    *alloc_entry = seq;
+                }
+            } else if domain != DOMAIN_AUX_BLOB {
                 epoch_r.insert(epoch, r);
                 if epoch >= current_epoch {
                     current_epoch = epoch;
                     current_r = r;
                 }
-                if domain == DOMAIN_SNAPSHOT && epoch > max_snapshot_epoch {
-                    max_snapshot_epoch = epoch;
+                if domain == DOMAIN_SNAPSHOT && epoch > max_allocated_snapshot_epoch {
+                    max_allocated_snapshot_epoch = epoch;
                 }
+                active_pads.insert((domain, epoch, seq), (r, s));
+                used_s.insert(s);
+                allocated_pads_count = allocated_pads_count.saturating_add(1);
             } else {
-                let entry = max_aux_seq.entry(epoch).or_insert(seq);
-                if seq > *entry {
-                    *entry = seq;
+                let alloc_entry = max_allocated_aux_seq.entry(epoch).or_insert(seq);
+                if seq > *alloc_entry {
+                    *alloc_entry = seq;
                 }
+                active_pads.insert((domain, epoch, seq), (r, s));
+                used_s.insert(s);
+                allocated_pads_count = allocated_pads_count.saturating_add(1);
             }
-            active_pads.insert((domain, epoch, seq), (r, s));
-            used_s.insert(s);
 
             offset += MAC_PADS_RECORD_LEN as u64;
             expected_pad_id = expected_pad_id
@@ -636,21 +673,30 @@ impl RotatingCwStorageKey {
             current_epoch,
             current_r,
             next_pad_id: expected_pad_id,
+            allocated_pads_count,
             epoch_r,
             active_pads,
             used_s,
             max_snapshot_epoch,
+            max_allocated_snapshot_epoch,
             max_aux_seq,
+            max_allocated_aux_seq,
         })
     }
 
-    /// Highest snapshot epoch recorded in `mac_pads.tape` (monotonic rollback floor, H-25).
+    /// Highest committed snapshot epoch recorded in `mac_pads.tape` (monotonic rollback floor, H-25, H-27).
     #[inline]
     pub fn max_snapshot_epoch(&self) -> u64 {
         self.max_snapshot_epoch
     }
 
-    /// Highest auxiliary blob sequence recorded in `mac_pads.tape` for `file_id` (H-25).
+    /// Highest snapshot epoch allocated in `mac_pads.tape` (committed or uncommitted, H-27).
+    #[inline]
+    pub fn max_allocated_snapshot_epoch(&self) -> u64 {
+        self.max_allocated_snapshot_epoch
+    }
+
+    /// Highest committed auxiliary blob sequence recorded in `mac_pads.tape` for `file_id` (H-25, H-27).
     #[inline]
     pub fn max_aux_seq(&self, file_id: u64) -> Option<u64> {
         self.max_aux_seq.get(&file_id).copied()
@@ -662,9 +708,15 @@ impl RotatingCwStorageKey {
         &self.tape_path
     }
 
-    /// Total number of one-time additive pads allocated and persisted so far.
+    /// Total number of cryptographic one-time additive pads currently represented in `mac_pads.tape`.
     #[inline]
     pub fn allocated_pad_count(&self) -> u64 {
+        self.allocated_pads_count
+    }
+
+    /// Total number of raw records (pads + commit markers) currently in `mac_pads.tape`.
+    #[inline]
+    pub fn tape_record_count(&self) -> u64 {
         self.next_pad_id
     }
 
@@ -683,7 +735,7 @@ impl RotatingCwStorageKey {
     /// Number of dead (pruned/obsolete) pad records still sitting in `mac_pads.tape` (M-18).
     #[inline]
     pub fn dead_pad_count(&self) -> usize {
-        (self.next_pad_id as usize).saturating_sub(self.active_pads.len())
+        (self.allocated_pads_count as usize).saturating_sub(self.active_pads.len())
     }
 
     /// Volatile-zeroize and prune obsolete one-time `(r, s)` pads and old epoch evaluation
@@ -732,8 +784,14 @@ impl RotatingCwStorageKey {
             self.active_pads.iter().map(|(&k, &v)| (k, v)).collect();
         sorted.sort_by_key(|((domain, epoch, seq), _)| (*epoch, *domain, *seq));
 
+        let mut sorted_aux_hwm: Vec<(u64, u64)> =
+            self.max_aux_seq.iter().map(|(&k, &v)| (k, v)).collect();
+        sorted_aux_hwm.sort_unstable();
+        let snap_commit_cnt = usize::from(self.max_snapshot_epoch > 0);
+        let total_records = sorted.len() + snap_commit_cnt + sorted_aux_hwm.len();
+
         let mut buf = ZeroizeVec(Vec::with_capacity(
-            MAC_PADS_HEADER_LEN + sorted.len() * MAC_PADS_RECORD_LEN,
+            MAC_PADS_HEADER_LEN + total_records * MAC_PADS_RECORD_LEN,
         ));
         buf.0.extend_from_slice(MAC_PADS_MAGIC);
         buf.0.extend_from_slice(&MAC_PADS_VERSION.to_be_bytes());
@@ -751,12 +809,44 @@ impl RotatingCwStorageKey {
             buf.0.extend_from_slice(&guard.to_be_bytes());
             new_pad_id += 1;
         }
+        // H-27: Preserve committed snapshot and aux-blob high-water marks across compaction.
+        if self.max_snapshot_epoch > 0 {
+            let guard = compute_pad_record_guard(
+                new_pad_id,
+                DOMAIN_SNAPSHOT_COMMIT,
+                self.max_snapshot_epoch,
+                0,
+                1,
+                0,
+            );
+            buf.0.extend_from_slice(&new_pad_id.to_be_bytes());
+            buf.0.extend_from_slice(&DOMAIN_SNAPSHOT_COMMIT.to_be_bytes());
+            buf.0.extend_from_slice(&self.max_snapshot_epoch.to_be_bytes());
+            buf.0.extend_from_slice(&0u64.to_be_bytes());
+            buf.0.extend_from_slice(&1u128.to_be_bytes());
+            buf.0.extend_from_slice(&0u128.to_be_bytes());
+            buf.0.extend_from_slice(&guard.to_be_bytes());
+            new_pad_id += 1;
+        }
+        for &(file_id, seq) in &sorted_aux_hwm {
+            let guard =
+                compute_pad_record_guard(new_pad_id, DOMAIN_AUX_COMMIT, file_id, seq, 1, 0);
+            buf.0.extend_from_slice(&new_pad_id.to_be_bytes());
+            buf.0.extend_from_slice(&DOMAIN_AUX_COMMIT.to_be_bytes());
+            buf.0.extend_from_slice(&file_id.to_be_bytes());
+            buf.0.extend_from_slice(&seq.to_be_bytes());
+            buf.0.extend_from_slice(&1u128.to_be_bytes());
+            buf.0.extend_from_slice(&0u128.to_be_bytes());
+            buf.0.extend_from_slice(&guard.to_be_bytes());
+            new_pad_id += 1;
+        }
 
         write_file_atomic_0600(&self.tape_path, &buf.0)?;
         let mut new_file = open_secret_file(&self.tape_path, false)?;
         new_file.seek(SeekFrom::End(0))?;
         self.tape_file = new_file;
         self.next_pad_id = new_pad_id;
+        self.allocated_pads_count = sorted.len() as u64;
         Ok(sorted.len())
     }
 
@@ -830,14 +920,102 @@ impl RotatingCwStorageKey {
         }
 
         self.epoch_r.insert(epoch, r);
-        if domain == DOMAIN_SNAPSHOT && epoch > self.max_snapshot_epoch {
-            self.max_snapshot_epoch = epoch;
+        if domain == DOMAIN_SNAPSHOT && epoch > self.max_allocated_snapshot_epoch {
+            self.max_allocated_snapshot_epoch = epoch;
         }
         self.active_pads.insert((domain, epoch, seq), (r, s));
         self.used_s.insert(s);
         self.next_pad_id += 1;
+        self.allocated_pads_count += 1;
 
         Ok(compute_cw_mac_raw(r, s, domain, context, data))
+    }
+
+    /// Phase 2 (H-27): Commit the monotonic snapshot high-water mark to `mac_pads.tape` AFTER
+    /// `chain.snap` has been atomically renamed and parent-dir `fsync`ed.
+    pub fn commit_snapshot_hwm(&mut self, epoch: u64) -> Result<(), StorageError> {
+        if epoch == 0 {
+            return Ok(());
+        }
+        if (self.next_pad_id as usize) >= MAX_MAC_PAD_RECORDS {
+            return Err(StorageError::SizeLimitExceeded {
+                actual: (self.next_pad_id as usize).saturating_add(1),
+                max: MAX_MAC_PAD_RECORDS,
+            });
+        }
+        let pad_id = self.next_pad_id;
+        let guard = compute_pad_record_guard(pad_id, DOMAIN_SNAPSHOT_COMMIT, epoch, 0, 1, 0);
+        let mut rec = [0u8; MAC_PADS_RECORD_LEN];
+        rec[0..8].copy_from_slice(&pad_id.to_be_bytes());
+        rec[8..12].copy_from_slice(&DOMAIN_SNAPSHOT_COMMIT.to_be_bytes());
+        rec[12..20].copy_from_slice(&epoch.to_be_bytes());
+        rec[20..28].copy_from_slice(&0u64.to_be_bytes());
+        rec[28..44].copy_from_slice(&1u128.to_be_bytes());
+        rec[44..60].copy_from_slice(&0u128.to_be_bytes());
+        rec[60..68].copy_from_slice(&guard.to_be_bytes());
+
+        let prior_len = self.tape_file.seek(SeekFrom::End(0))?;
+        let write_res = (|| -> io::Result<()> {
+            self.tape_file.write_all(&rec)?;
+            self.tape_file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = self.tape_file.set_len(prior_len);
+            let _ = self.tape_file.sync_all();
+            return Err(err.into());
+        }
+        if epoch > self.max_snapshot_epoch {
+            self.max_snapshot_epoch = epoch;
+        }
+        if epoch > self.max_allocated_snapshot_epoch {
+            self.max_allocated_snapshot_epoch = epoch;
+        }
+        self.next_pad_id += 1;
+        Ok(())
+    }
+
+    /// Phase 2 (H-27): Commit the monotonic auxiliary-blob high-water mark to `mac_pads.tape`
+    /// AFTER the target auxiliary file has been atomically renamed and parent-dir `fsync`ed.
+    pub fn commit_aux_hwm(&mut self, file_id: u64, seq: u64) -> Result<(), StorageError> {
+        if (self.next_pad_id as usize) >= MAX_MAC_PAD_RECORDS {
+            return Err(StorageError::SizeLimitExceeded {
+                actual: (self.next_pad_id as usize).saturating_add(1),
+                max: MAX_MAC_PAD_RECORDS,
+            });
+        }
+        let pad_id = self.next_pad_id;
+        let guard = compute_pad_record_guard(pad_id, DOMAIN_AUX_COMMIT, file_id, seq, 1, 0);
+        let mut rec = [0u8; MAC_PADS_RECORD_LEN];
+        rec[0..8].copy_from_slice(&pad_id.to_be_bytes());
+        rec[8..12].copy_from_slice(&DOMAIN_AUX_COMMIT.to_be_bytes());
+        rec[12..20].copy_from_slice(&file_id.to_be_bytes());
+        rec[20..28].copy_from_slice(&seq.to_be_bytes());
+        rec[28..44].copy_from_slice(&1u128.to_be_bytes());
+        rec[44..60].copy_from_slice(&0u128.to_be_bytes());
+        rec[60..68].copy_from_slice(&guard.to_be_bytes());
+
+        let prior_len = self.tape_file.seek(SeekFrom::End(0))?;
+        let write_res = (|| -> io::Result<()> {
+            self.tape_file.write_all(&rec)?;
+            self.tape_file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = self.tape_file.set_len(prior_len);
+            let _ = self.tape_file.sync_all();
+            return Err(err.into());
+        }
+        let entry = self.max_aux_seq.entry(file_id).or_insert(seq);
+        if seq > *entry {
+            *entry = seq;
+        }
+        let alloc_entry = self.max_allocated_aux_seq.entry(file_id).or_insert(seq);
+        if seq > *alloc_entry {
+            *alloc_entry = seq;
+        }
+        self.next_pad_id += 1;
+        Ok(())
     }
 
     /// Allocate a strictly single-use `(r, s)` rotating CW-MAC pad for an auxiliary state blob
@@ -845,6 +1023,8 @@ impl RotatingCwStorageKey {
     ///
     /// Both `r` and `s` are freshly generated on every auxiliary blob rewrite so no two writes
     /// ever reuse the same Carter-Wegman key pair (eliminating static two-time-pad recovery).
+    /// Note (H-27): Does NOT advance committed `max_aux_seq`; callers MUST call
+    /// [`Self::commit_aux_hwm`] AFTER atomic rename + dir fsync completes.
     pub fn allocate_aux_mac(
         &mut self,
         file_id: u64,
@@ -858,7 +1038,7 @@ impl RotatingCwStorageKey {
             });
         }
         let seq = self
-            .max_aux_seq
+            .max_allocated_aux_seq
             .get(&file_id)
             .map(|&s| s.saturating_add(1))
             .unwrap_or(0);
@@ -898,12 +1078,13 @@ impl RotatingCwStorageKey {
         }
 
         self.active_pads.insert((DOMAIN_AUX_BLOB, file_id, seq), (r, s));
-        let entry = self.max_aux_seq.entry(file_id).or_insert(seq);
-        if seq > *entry {
-            *entry = seq;
+        let alloc_entry = self.max_allocated_aux_seq.entry(file_id).or_insert(seq);
+        if seq > *alloc_entry {
+            *alloc_entry = seq;
         }
         self.used_s.insert(s);
         self.next_pad_id += 1;
+        self.allocated_pads_count += 1;
 
         Ok((seq, compute_cw_mac_raw(r, s, DOMAIN_AUX_BLOB, context, data)))
     }
@@ -1202,7 +1383,8 @@ impl CrashSafeChainStore {
         let mut rotating_key = RotatingCwStorageKey::open_or_create(&data_dir, key.r)?;
 
         // Verify latest snapshot if present to establish the authoritative snapshot_epoch,
-        // and strictly reject any snapshot rollback or deletion below mac_pads.tape's high-water mark (H-25).
+        // and strictly reject any snapshot rollback or deletion below mac_pads.tape's committed
+        // high-water mark (H-25, H-27).
         let tape_max_snapshot_epoch = rotating_key.max_snapshot_epoch();
         let snapshot_epoch = if snapshot_path.exists() {
             let (epoch, _snap) = read_and_verify_snapshot(&snapshot_path, &rotating_key)?;
@@ -1210,6 +1392,12 @@ impl CrashSafeChainStore {
                 return Err(StorageError::CorruptFormat(format!(
                     "H-25 rollback detected: chain.snap epoch {epoch} < mac_pads.tape high-water mark {tape_max_snapshot_epoch}"
                 )));
+            }
+            // H-27: If a crash happened strictly after chain.snap atomic rename and before
+            // DOMAIN_SNAPSHOT_COMMIT was appended, finalize the commit record now so future
+            // rollbacks below `epoch` are permanently blocked.
+            if epoch > tape_max_snapshot_epoch {
+                rotating_key.commit_snapshot_hwm(epoch)?;
             }
             epoch
         } else if tape_max_snapshot_epoch > 0 {
@@ -1278,6 +1466,15 @@ impl CrashSafeChainStore {
         self.snapshot_epoch
     }
 
+    /// Next monotonic snapshot epoch that `save_snapshot` will allocate (H-27).
+    /// Skips any aborted uncommitted snapshot pad epoch after a mid-write crash.
+    pub fn next_snapshot_epoch(&self) -> Result<u64, StorageError> {
+        self.snapshot_epoch
+            .max(self.rotating_key.max_allocated_snapshot_epoch())
+            .checked_add(1)
+            .ok_or_else(|| StorageError::CorruptFormat("snapshot_epoch overflow".into()))
+    }
+
     /// Number of WAL delta records currently committed since the latest snapshot.
     #[inline]
     pub fn wal_record_count(&self) -> u64 {
@@ -1312,10 +1509,7 @@ impl CrashSafeChainStore {
             });
         }
 
-        let new_epoch = self
-            .snapshot_epoch
-            .checked_add(1)
-            .ok_or_else(|| StorageError::CorruptFormat("snapshot_epoch overflow".into()))?;
+        let new_epoch = self.next_snapshot_epoch()?;
 
         let total_len = SNAPSHOT_ENVELOPE_HEADER_LEN + body.len() + MAC_TAG_BYTES;
         let mut frame = Vec::with_capacity(total_len);
@@ -1325,36 +1519,55 @@ impl CrashSafeChainStore {
         frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
         frame.extend_from_slice(&body);
 
-        // M-18: Pre-check that mac_pads.tape has headroom for BOTH the snapshot pad and the new
-        // WAL header pad BEFORE writing chain.snap (compacting dead pads first if needed).
-        if (self.rotating_key.allocated_pad_count() as usize).saturating_add(2)
+        // M-18 & H-27: Pre-check that mac_pads.tape has headroom for the snapshot pad, post-rename
+        // HWM commit marker, AND the new WAL header pad BEFORE writing chain.snap.
+        if (self.rotating_key.tape_record_count() as usize).saturating_add(3)
             > MAX_MAC_PAD_RECORDS
         {
             if self.rotating_key.dead_pad_count() > 0 {
                 self.rotating_key.compact_pad_tape()?;
             }
-            if (self.rotating_key.allocated_pad_count() as usize).saturating_add(2)
+            if (self.rotating_key.tape_record_count() as usize).saturating_add(3)
                 > MAX_MAC_PAD_RECORDS
             {
                 return Err(StorageError::SizeLimitExceeded {
-                    actual: (self.rotating_key.allocated_pad_count() as usize).saturating_add(2),
+                    actual: (self.rotating_key.tape_record_count() as usize).saturating_add(3),
                     max: MAX_MAC_PAD_RECORDS,
                 });
             }
         }
 
-        // Rotate `r` on every snapshot/compaction and consume a fresh one-time additive pad `s`.
+        // Phase 1 (H-27): Rotate `r` and allocate a fresh one-time additive pad `s` WITHOUT
+        // advancing committed `max_snapshot_epoch`.
+        let prev_epoch = self.rotating_key.current_epoch;
+        let prev_r = self.rotating_key.current_r;
         self.rotating_key.rotate_epoch_r(new_epoch);
-        let tag = self.rotating_key.allocate_and_compute_mac(
+        let tag = match self.rotating_key.allocate_and_compute_mac(
             DOMAIN_SNAPSHOT,
             new_epoch,
             0,
             new_epoch,
             &frame,
-        )?;
+        ) {
+            Ok(t) => t,
+            Err(err) => {
+                self.rotating_key.current_epoch = prev_epoch;
+                self.rotating_key.current_r = prev_r;
+                return Err(err);
+            }
+        };
         frame.extend_from_slice(&tag);
 
-        write_file_atomic_0600(&self.snapshot_path, &frame)?;
+        if let Err(err) = write_file_atomic_0600(&self.snapshot_path, &frame) {
+            // Roll back in-memory current_epoch/current_r; mac_pads.tape has NO commit marker
+            // for `new_epoch`, so recovery cleanly resumes from `self.snapshot_epoch`!
+            self.rotating_key.current_epoch = prev_epoch;
+            self.rotating_key.current_r = prev_r;
+            return Err(err.into());
+        }
+
+        // Phase 2 (H-27): Commit monotonic snapshot high-water mark ONLY AFTER atomic rename + dir fsync!
+        self.rotating_key.commit_snapshot_hwm(new_epoch)?;
 
         // M-18: Do NOT advance `self.snapshot_epoch` until `create_fresh_wal_atomic` succeeds;
         // if WAL creation fails after chain.snap is committed, poison the WAL handle fail-closed
@@ -1523,6 +1736,23 @@ impl CrashSafeChainStore {
         }
         let file_id = aux_blob_file_id(filename);
         let auth_input = build_aux_blob_auth_input(filename, payload);
+        // H-27: Ensure headroom for both the aux pad record and its post-rename HWM commit marker.
+        if (self.rotating_key.tape_record_count() as usize).saturating_add(2)
+            > MAX_MAC_PAD_RECORDS
+        {
+            if self.rotating_key.dead_pad_count() > 0 {
+                self.rotating_key.compact_pad_tape()?;
+            }
+            if (self.rotating_key.tape_record_count() as usize).saturating_add(2)
+                > MAX_MAC_PAD_RECORDS
+            {
+                return Err(StorageError::SizeLimitExceeded {
+                    actual: (self.rotating_key.tape_record_count() as usize).saturating_add(2),
+                    max: MAX_MAC_PAD_RECORDS,
+                });
+            }
+        }
+        // Phase 1 (H-27): Allocate & fsync fresh pad WITHOUT advancing committed max_aux_seq.
         let (seq, mac) = self
             .rotating_key
             .allocate_aux_mac(file_id, payload.len() as u64, &auth_input)?;
@@ -1535,7 +1765,9 @@ impl CrashSafeChainStore {
         frame.extend_from_slice(&mac);
         let dst = self.data_dir.join(filename);
         write_file_atomic_0600(&dst, &frame)?;
-        // Prune superseded pads for this filename after atomic rename succeeds.
+        // Phase 2 (H-27): Commit monotonic aux high-water mark ONLY AFTER atomic rename + dir fsync!
+        self.rotating_key.commit_aux_hwm(file_id, seq)?;
+        // Prune superseded pads for this filename after commit succeeds.
         self.rotating_key.prune_old_aux_pads(file_id, seq);
         // M-18: Compact mac_pads.tape based on dead pad count (avoiding O(N^2) rewrites when
         // active_pads >= PAD_TAPE_COMPACT_THRESHOLD).
@@ -1589,9 +1821,11 @@ impl CrashSafeChainStore {
         if stored_file_id != expected_file_id {
             return Err(StorageError::CorruptIntegrityMac);
         }
-        if tape_max_seq != Some(seq) {
+        if let Some(hwm) = tape_max_seq
+            && seq < hwm
+        {
             return Err(StorageError::CorruptFormat(format!(
-                "H-25 rollback detected in auxiliary blob {filename}: seq {seq} != mac_pads.tape high-water mark {tape_max_seq:?}"
+                "H-25 rollback detected in auxiliary blob {filename}: seq {seq} < mac_pads.tape high-water mark {hwm}"
             )));
         }
         let len = u32::from_le_bytes(raw[20..24].try_into().unwrap()) as usize;
@@ -3557,15 +3791,20 @@ mod tests {
         reopened.append_wal(&ev).unwrap();
         assert_eq!(reopened.mac_pad_count(), 11);
 
-        // Inspect every single pad persisted in `mac_pads.tape`.
+        // Inspect every single record persisted in `mac_pads.tape` (11 pads + 2 snapshot HWM commits).
         let records = RotatingCwStorageKey::read_all_tape_records(reopened.pad_tape_path()).unwrap();
-        assert_eq!(records.len(), 11);
+        assert_eq!(records.len(), 13);
 
         let mut distinct_s: HashSet<u128> = HashSet::new();
         let mut epoch_rs: HashMap<u64, u128> = HashMap::new();
+        let mut pad_records = 0usize;
 
-        for (idx, &(pad_id, _domain, epoch, _seq, r, s)) in records.iter().enumerate() {
+        for (idx, &(pad_id, domain, epoch, _seq, r, s)) in records.iter().enumerate() {
             assert_eq!(pad_id, idx as u64, "pad_id must be strictly sequential");
+            if domain == DOMAIN_SNAPSHOT_COMMIT || domain == DOMAIN_AUX_COMMIT {
+                continue;
+            }
+            pad_records += 1;
             assert!(r > 0 && r < PRIME_P, "evaluation scalar r must be canonical non-zero");
             assert!(s < PRIME_P, "additive pad s must be canonical < PRIME_P");
             assert!(
@@ -3578,6 +3817,7 @@ mod tests {
                 epoch_rs.insert(epoch, r);
             }
         }
+        assert_eq!(pad_records, 11);
         assert_eq!(distinct_s.len(), 11);
 
         // Verify evaluation scalar `r` strictly rotated across snapshot compactions (epochs 0, 1, 2).
@@ -3891,6 +4131,145 @@ mod tests {
         assert_eq!(
             store.load_aux_blob("aux_state.bin").unwrap(),
             Some(b"aux_seq_2".to_vec())
+        );
+    }
+
+    #[test]
+    fn test_h27_crash_and_enospc_never_brick_while_committed_rollback_fails_closed() {
+        let dir = TempDirGuard::new("h27_crash_and_enospc_recovery");
+        let snap1 = sample_snapshot();
+        let mut snap2 = snap1.clone();
+        snap2.blocks_finalized += 100;
+        let mut snap3 = snap2.clone();
+        snap3.blocks_finalized += 100;
+
+        // 1. Simulated crash / ENOSPC on VERY FIRST snapshot & aux blob AFTER pad allocation
+        //    and BEFORE atomic rename (neither chain.snap nor aux_state.bin exists yet).
+        {
+            let mut store = CrashSafeChainStore::open(dir.path()).unwrap();
+            let ep1 = store.next_snapshot_epoch().unwrap();
+            assert_eq!(ep1, 1);
+            store.rotating_key.rotate_epoch_r(ep1);
+            let _uncommitted_snap_tag = store
+                .rotating_key
+                .allocate_and_compute_mac(DOMAIN_SNAPSHOT, ep1, 0, ep1, b"aborted-snap")
+                .unwrap();
+            let fid = aux_blob_file_id("aux_state.bin");
+            let (_seq0, _uncommitted_aux_tag) = store
+                .rotating_key
+                .allocate_aux_mac(fid, 12, b"aborted-aux0")
+                .unwrap();
+            // Simulate process crash / ENOSPC prior to write_file_atomic_0600!
+        }
+
+        // Reopen MUST succeed cleanly (no H-25 bricking!) with epoch 0 and None aux.
+        {
+            let mut store = CrashSafeChainStore::open(dir.path()).unwrap();
+            assert_eq!(store.snapshot_epoch(), 0);
+            assert_eq!(store.load_latest().unwrap().0, None);
+            assert_eq!(store.load_aux_blob("aux_state.bin").unwrap(), None);
+
+            // Subsequent real save_snapshot & save_aux_blob skip the aborted uncommitted ids cleanly.
+            store.save_snapshot(&snap1).unwrap();
+            assert_eq!(store.snapshot_epoch(), 2);
+            store.save_aux_blob("aux_state.bin", b"committed-v1").unwrap();
+        }
+
+        let snap1_bytes = fs::read(dir.path().join(SNAPSHOT_FILENAME)).unwrap();
+        let aux1_bytes = fs::read(dir.path().join("aux_state.bin")).unwrap();
+
+        // 2. Simulated crash / ENOSPC on SECOND snapshot & aux blob AFTER pad allocation
+        //    and BEFORE atomic rename (old files remain on disk at committed HWM).
+        {
+            let mut store = CrashSafeChainStore::open(dir.path()).unwrap();
+            let aborted_ep = store.next_snapshot_epoch().unwrap();
+            assert_eq!(aborted_ep, 3);
+            store.rotating_key.rotate_epoch_r(aborted_ep);
+            let _ = store
+                .rotating_key
+                .allocate_and_compute_mac(DOMAIN_SNAPSHOT, aborted_ep, 0, aborted_ep, b"enospc")
+                .unwrap();
+            let fid = aux_blob_file_id("aux_state.bin");
+            let _ = store
+                .rotating_key
+                .allocate_aux_mac(fid, 6, b"enospc")
+                .unwrap();
+        }
+
+        // Reopen MUST recover committed snap1 (epoch 2) and committed-v1 without bricking!
+        {
+            let mut store = CrashSafeChainStore::open(dir.path()).unwrap();
+            assert_eq!(store.snapshot_epoch(), 2);
+            assert_eq!(store.load_latest().unwrap().0, Some(snap1.clone()));
+            assert_eq!(
+                store.load_aux_blob("aux_state.bin").unwrap(),
+                Some(b"committed-v1".to_vec())
+            );
+
+            // 3. Simulated crash AFTER atomic rename of chain.snap and BEFORE commit_snapshot_hwm!
+            let next_ep = store.next_snapshot_epoch().unwrap();
+            assert_eq!(next_ep, 4);
+            let body = encode_snapshot_body(&snap2).unwrap();
+            let mut frame = Vec::new();
+            frame.extend_from_slice(SNAPSHOT_MAGIC);
+            frame.extend_from_slice(&SNAPSHOT_FORMAT_VERSION.to_be_bytes());
+            frame.extend_from_slice(&next_ep.to_be_bytes());
+            frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            frame.extend_from_slice(&body);
+            store.rotating_key.rotate_epoch_r(next_ep);
+            let tag = store
+                .rotating_key
+                .allocate_and_compute_mac(DOMAIN_SNAPSHOT, next_ep, 0, next_ep, &frame)
+                .unwrap();
+            frame.extend_from_slice(&tag);
+            write_file_atomic_0600(store.snapshot_path(), &frame).unwrap();
+            // Crash BEFORE commit_snapshot_hwm(4)!
+        }
+
+        // Reopen recovers snap2 (epoch 4) AND finalizes DOMAIN_SNAPSHOT_COMMIT(4) so rolling back
+        // to snap1 (epoch 2) fails closed!
+        let snap2_bytes = fs::read(dir.path().join(SNAPSHOT_FILENAME)).unwrap();
+        {
+            let mut store = CrashSafeChainStore::open(dir.path()).unwrap();
+            assert_eq!(store.snapshot_epoch(), 4);
+            assert_eq!(store.load_latest().unwrap().0, Some(snap2.clone()));
+
+            // Also commit snap3 & aux v2, then compact mac_pads.tape and verify rollback still fails!
+            store.save_snapshot(&snap3).unwrap();
+            store.save_aux_blob("aux_state.bin", b"committed-v2").unwrap();
+            store.rotating_key.compact_pad_tape().unwrap();
+        }
+
+        let snap3_bytes = fs::read(dir.path().join(SNAPSHOT_FILENAME)).unwrap();
+        let aux2_bytes = fs::read(dir.path().join("aux_state.bin")).unwrap();
+
+        // Rollback chain.snap to unpruned previous epoch 4 after compaction -> MUST fail closed
+        // specifically via preserved DOMAIN_SNAPSHOT_COMMIT(5) HWM!
+        fs::write(dir.path().join(SNAPSHOT_FILENAME), &snap2_bytes).unwrap();
+        assert!(matches!(
+            CrashSafeChainStore::open(dir.path()),
+            Err(StorageError::CorruptFormat(_))
+        ));
+        // Rollback chain.snap to pruned epoch 2 after compaction -> MUST also fail closed!
+        fs::write(dir.path().join(SNAPSHOT_FILENAME), &snap1_bytes).unwrap();
+        assert!(CrashSafeChainStore::open(dir.path()).is_err());
+        fs::write(dir.path().join(SNAPSHOT_FILENAME), &snap3_bytes).unwrap();
+
+        // Rollback aux_state.bin after compaction -> MUST fail closed!
+        fs::write(dir.path().join("aux_state.bin"), &aux1_bytes).unwrap();
+        {
+            let store = CrashSafeChainStore::open(dir.path()).unwrap();
+            assert!(matches!(
+                store.load_aux_blob("aux_state.bin"),
+                Err(StorageError::CorruptFormat(_))
+            ));
+        }
+        fs::write(dir.path().join("aux_state.bin"), &aux2_bytes).unwrap();
+        let final_store = CrashSafeChainStore::open(dir.path()).unwrap();
+        assert_eq!(final_store.load_latest().unwrap().0, Some(snap3));
+        assert_eq!(
+            final_store.load_aux_blob("aux_state.bin").unwrap(),
+            Some(b"committed-v2".to_vec())
         );
     }
 }
