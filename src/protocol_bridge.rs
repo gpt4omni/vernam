@@ -136,12 +136,83 @@ pub fn signed_tx_to_validated_tx(signed: &SignedTx) -> Result<ValidatedTx, OtsEr
     })
 }
 
+/// Wire magic for authenticated `TxKind::ShieldWithdraw` payloads carrying both the user's
+/// `SignedTx` AND a quorum-certified SPDZ/MPC committee withdrawal authorization (C-10).
+pub const SHIELD_WITHDRAW_AUTH_MAGIC: &[u8; 4] = b"VSW2";
+
+/// Encode a `TxKind::ShieldWithdraw` authorization payload wrapping `signed_tx` and committee
+/// quorum `ValidatorVoteSig`s bound to `(chain_id, block_height, sender, recipient, amount, fee, leaf)`.
+pub fn encode_shield_withdraw_auth_payload(
+    signed: &SignedTx,
+    committee_sigs: &[crate::safety_finality::ValidatorVoteSig],
+) -> Vec<u8> {
+    let signed_bytes = signed.to_bytes();
+    let mut out = Vec::with_capacity(12 + signed_bytes.len() + committee_sigs.len() * 64);
+    out.extend_from_slice(SHIELD_WITHDRAW_AUTH_MAGIC);
+    out.extend_from_slice(&(signed_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&signed_bytes);
+    out.extend_from_slice(&(committee_sigs.len() as u32).to_le_bytes());
+    for s in committee_sigs {
+        out.extend_from_slice(&s.validator_id.to_le_bytes());
+        out.extend_from_slice(&(s.ots_sig_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&s.ots_sig_bytes);
+    }
+    out
+}
+
+/// Decode a `VSW2` authenticated `ShieldWithdraw` payload into `(SignedTx, Vec<ValidatorVoteSig>)`.
+pub fn decode_shield_withdraw_auth_payload(
+    payload: &[u8],
+) -> Option<(SignedTx, Vec<crate::safety_finality::ValidatorVoteSig>)> {
+    if payload.len() < 12 || &payload[0..4] != SHIELD_WITHDRAW_AUTH_MAGIC {
+        return None;
+    }
+    let stx_len = u32::from_le_bytes(payload[4..8].try_into().ok()?) as usize;
+    let stx_end = 8usize.checked_add(stx_len)?;
+    if stx_end + 4 > payload.len() {
+        return None;
+    }
+    let signed = SignedTx::from_bytes(&payload[8..stx_end]).ok()?;
+    let sig_count = u32::from_le_bytes(payload[stx_end..stx_end + 4].try_into().ok()?) as usize;
+    if sig_count == 0 || sig_count > 1_024 {
+        return None;
+    }
+    let mut off = stx_end + 4;
+    let mut sigs = Vec::with_capacity(sig_count);
+    for _ in 0..sig_count {
+        if off + 12 > payload.len() {
+            return None;
+        }
+        let validator_id = u64::from_le_bytes(payload[off..off + 8].try_into().ok()?);
+        let sig_len = u32::from_le_bytes(payload[off + 8..off + 12].try_into().ok()?) as usize;
+        off += 12;
+        if sig_len == 0 || sig_len > 16_384 || off + sig_len > payload.len() {
+            return None;
+        }
+        let ots_sig_bytes = payload[off..off + sig_len].to_vec();
+        off += sig_len;
+        sigs.push(crate::safety_finality::ValidatorVoteSig {
+            validator_id,
+            ots_sig_bytes,
+            uss_tag: None,
+        });
+    }
+    if off != payload.len() {
+        return None;
+    }
+    Some((signed, sigs))
+}
+
 /// Thread-safe unified transaction authorization verifier bridging `ots_sig` + `uss_it` into BOTH
 /// `state_validity::TxAuthVerifier` and `safety_finality::TxAuthVerifier`.
 pub struct UnifiedTxAuthVerifier {
     pub chain_id: u64,
     pub current_height: u64,
     uss_store: Option<Mutex<UssVerifierKeyStore>>,
+    shield_withdraw_committee: Option<(
+        BTreeSet<ValidatorId>,
+        std::sync::Arc<dyn ConsensusAuthVerifier>,
+    )>,
 }
 
 impl UnifiedTxAuthVerifier {
@@ -151,6 +222,7 @@ impl UnifiedTxAuthVerifier {
             chain_id,
             current_height,
             uss_store: None,
+            shield_withdraw_committee: None,
         }
     }
 
@@ -165,7 +237,19 @@ impl UnifiedTxAuthVerifier {
             chain_id,
             current_height,
             uss_store: Some(Mutex::new(uss_store)),
+            shield_withdraw_committee: None,
         }
+    }
+
+    /// Attach the active SPDZ/MPC withdrawal committee verifier so `TxKind::ShieldWithdraw`
+    /// transactions can verify quorum withdrawal certificates (C-10).
+    pub fn with_shield_withdraw_committee(
+        mut self,
+        committee: BTreeSet<ValidatorId>,
+        verifier: std::sync::Arc<dyn ConsensusAuthVerifier>,
+    ) -> Self {
+        self.shield_withdraw_committee = Some((committee, verifier));
+        self
     }
 
     fn verify_signed_inner(&self, signed: &SignedTx) -> Result<u64, OtsError> {
@@ -188,7 +272,15 @@ impl StateTxAuthVerifier for UnifiedTxAuthVerifier {
         if tx.auth_payload.is_empty() {
             return Err(TxAuthError::MissingPayload);
         }
-        let signed = SignedTx::from_bytes(&tx.auth_payload).map_err(|_| TxAuthError::MalformedAuth)?;
+        let signed = if tx.kind == TxKind::ShieldWithdraw
+            && tx.auth_payload.starts_with(SHIELD_WITHDRAW_AUTH_MAGIC)
+        {
+            decode_shield_withdraw_auth_payload(&tx.auth_payload)
+                .ok_or(TxAuthError::MalformedAuth)?
+                .0
+        } else {
+            SignedTx::from_bytes(&tx.auth_payload).map_err(|_| TxAuthError::MalformedAuth)?
+        };
 
         // Strictly bind `ValidatedTx::kind` to `UnsignedTx::domain` to block cross-lane replay
         // (e.g. replaying an Express tx as ShieldWithdraw or MintSubsidy).
@@ -223,6 +315,46 @@ impl StateTxAuthVerifier for UnifiedTxAuthVerifier {
             _ => TxAuthError::InvalidSignature,
         })?;
         Ok((tx.sender_addr, slot))
+    }
+
+    fn verify_shield_withdraw_auth(
+        &self,
+        tx: &ValidatedTx,
+        block_height: u64,
+    ) -> Result<(), TxAuthError> {
+        // C-10: Plain user-signed ShieldWithdraw without a VSW2 committee quorum cert ALWAYS fails!
+        let Some((_signed, sigs)) = decode_shield_withdraw_auth_payload(&tx.auth_payload) else {
+            return Err(TxAuthError::InvalidSignature);
+        };
+        let Some((committee, verifier)) = &self.shield_withdraw_committee else {
+            return Err(TxAuthError::InvalidSignature);
+        };
+        if committee.len() < 4 {
+            return Err(TxAuthError::InvalidSignature);
+        }
+        let quorum = crate::safety_finality::bft_quorum_size(committee.len());
+        let msg = crate::state_validity::shield_withdraw_auth_sign_bytes(
+            self.chain_id,
+            block_height,
+            &tx.sender_addr,
+            &tx.recipient_addr,
+            tx.amount,
+            tx.fee_burn,
+            tx.ots_leaf_index,
+        );
+        let mut valid_signers = BTreeSet::new();
+        for s in &sigs {
+            if committee.contains(&s.validator_id)
+                && verifier.verify_validator_vote_non_repudiable(s.validator_id, &msg, s)
+            {
+                valid_signers.insert(s.validator_id);
+            }
+        }
+        if valid_signers.len() >= quorum {
+            Ok(())
+        } else {
+            Err(TxAuthError::InvalidSignature)
+        }
     }
 }
 
@@ -480,9 +612,13 @@ pub fn bridge_state_fraud_to_safety_fraud<V: StateTxAuthVerifier>(
     offending_header: BlockHeader,
     offending_qc: QuorumCertificate,
 ) -> Result<FraudProof, FraudProofVerifyError> {
+    // C-09: SpdzMacCheaterBlame MUST NEVER pass through InvalidStateFraudProof.
+    if state_proof.kind == FraudProofKind::SpdzMacCheaterBlame {
+        return Err(FraudProofVerifyError::ProofDoesNotDemonstrateFraud);
+    }
     // 1. Independently verify the underlying 1-honest-node state fraud proof!
     verify_state_fraud_proof::<Sha3StateHash256, V>(state_proof, tx_verifier)?;
-    // 2. Enforce exact header field equality between state_proof and consensus BlockHeaders (H-23).
+    // 2. Enforce exact header field equality between state_proof and consensus BlockHeaders (H-23, C-09).
     if state_proof.offending_height != offending_header.height
         || state_proof.bad_header.height != offending_header.height
         || !ct_eq_32(&state_proof.bad_header.tx_root, &offending_header.tx_root)
@@ -491,12 +627,18 @@ pub fn bridge_state_fraud_to_safety_fraud<V: StateTxAuthVerifier>(
             &state_proof.bad_header.nullifier_root,
             &offending_header.nullifier_root,
         )
+        || state_proof.bad_header.supply.total_minted != offending_header.total_minted
+        || state_proof.bad_header.supply.total_burned != offending_header.total_burned
+        || state_proof.bad_header.supply.circulating_supply != offending_header.circulating_supply
         || state_proof.prev_header.height != parent_header.height
         || !ct_eq_32(&state_proof.prev_header.state_root, &parent_header.state_root)
         || !ct_eq_32(
             &state_proof.prev_header.nullifier_root,
             &parent_header.nullifier_root,
         )
+        || state_proof.prev_header.supply.total_minted != parent_header.total_minted
+        || state_proof.prev_header.supply.total_burned != parent_header.total_burned
+        || state_proof.prev_header.supply.circulating_supply != parent_header.circulating_supply
     {
         return Err(FraudProofVerifyError::HeaderHashMismatch);
     }
@@ -641,6 +783,9 @@ pub fn bridge_spdz_blame_to_universal_cert(
     })?;
     let inner = blame.to_compact_fraud_bytes();
     let attest_msg = spdz_blame_sign_bytes(shard_id, epoch, blame.session_id, culprit, &inner);
+    // H-24: Require non-repudiable cryptographic signature from `culprit` itself so a malicious
+    // committee cartel can NEVER frame honest survivors.
+    let mut culprit_signed = false;
     for s in attestation_sigs {
         if !consensus_verifier.verify_validator_vote_non_repudiable(s.validator_id, &attest_msg, s)
         {
@@ -648,6 +793,14 @@ pub fn bridge_spdz_blame_to_universal_cert(
                 "SpdzBlame attestation signature failed verification".into(),
             ));
         }
+        if s.validator_id == culprit {
+            culprit_signed = true;
+        }
+    }
+    if !culprit_signed {
+        return Err(GlassBreakError::InvalidProof(
+            "SpdzBlame requires non-repudiable cryptographic signature from culprit".into(),
+        ));
     }
     let evidence = encode_authenticated_evidence(
         b"SPBQ",
@@ -820,8 +973,16 @@ pub fn bridge_shard_delta_fraud_to_universal_cert(
     offender_sigs: &[ValidatorVoteSig],
     consensus_verifier: &dyn ConsensusAuthVerifier,
 ) -> Result<UniversalFraudCert, GlassBreakError> {
+    // C-05: Always bind `gamma` deterministically to the committed ShardCheckpointHeader transcript!
+    let derived_gamma = crate::fractal_wan_mesh::derive_shard_rlc_gamma(&proof.bad_header);
+    if rlc_gamma != derived_gamma {
+        return Err(GlassBreakError::InvalidProof(
+            "ShardDeltaFraud rlc_gamma does not match deterministic committed header transcript"
+                .into(),
+        ));
+    }
     proof
-        .verify_fraud(rlc_gamma)
+        .verify_fraud(derived_gamma)
         .map_err(|e| GlassBreakError::InvalidProof(e.to_string()))?;
     let hdr_bytes = proof.bad_header.to_bytes();
     let sign_msg = shard_delta_sign_bytes(proof.bad_header.shard_id, proof.bad_header.epoch, &hdr_bytes);
@@ -837,7 +998,7 @@ pub fn bridge_shard_delta_fraud_to_universal_cert(
     let raw_sdfp = proof.to_compact_fraud_bytes();
     let evidence = encode_authenticated_evidence(
         b"SDFQ",
-        &rlc_gamma.to_le_bytes(),
+        &derived_gamma.to_le_bytes(),
         &raw_sdfp,
         offender_sigs,
     )?;
@@ -888,8 +1049,7 @@ pub fn handover_spdz_for_glass_break_plan<C: SpdzCommitmentScheme>(
     if new_set.len() < 4 {
         return Err(RatchetError::EmptyCommittee);
     }
-    let f_new = (new_set.len() - 1) / 3;
-    let q_new = 2 * f_new + 1;
+    let q_new = crate::safety_finality::bft_quorum_size(new_set.len());
     let msg = recovery_header.sign_bytes();
     let mut valid_signers = BTreeSet::new();
     for sig in &recovery_header.signatures {

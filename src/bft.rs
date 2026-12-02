@@ -889,9 +889,20 @@ impl LedgerState {
         }
     }
 
-    /// Bind an `account_id` to its cryptographic public key bytes (`H-15`).
-    pub fn register_account_pubkey(&mut self, account_id: u32, pk: Vec<u8>) {
+    /// Bind an `account_id` to its cryptographic public key bytes (`H-15`, `H-21`).
+    /// Enforces bijective `account_id <-> pk` ownership so one key cannot bind multiple accounts
+    /// or overwrite an existing owner.
+    pub fn register_account_pubkey(&mut self, account_id: u32, pk: Vec<u8>) -> bool {
+        if let Some(existing) = self.account_pubkeys.get(&account_id) {
+            return crate::ct_hardening::ct_eq_bytes(existing, &pk);
+        }
+        if self.account_pubkeys.iter().any(|(&other_id, other_pk)| {
+            other_id != account_id && crate::ct_hardening::ct_eq_bytes(other_pk, &pk)
+        }) {
+            return false;
+        }
         self.account_pubkeys.insert(account_id, pk);
+        true
     }
 
     /// Look up the registered cryptographic public key bytes for `account_id` (`H-15`).
@@ -1061,10 +1072,10 @@ impl BftConfig {
         (self.num_validators - 1) / 3
     }
 
-    /// Unweighted quorum threshold (`2f + 1` distinct validators, 1 validator = 1 equal vote).
+    /// Unweighted quorum threshold guaranteeing `2q - N >= f + 1` overlap for all `N >= 1` (C-07).
     #[inline]
     pub const fn quorum(&self) -> usize {
-        2 * self.max_faults() + 1
+        crate::safety_finality::bft_quorum_size(self.num_validators)
     }
 
     /// Deterministic leader rotation: `leader = (height + view) % N`.
@@ -1229,6 +1240,8 @@ struct RoundState {
     commit_voter_tag: BTreeMap<u32, [u8; 16]>,
     prepared_tag: Option<[u8; 16]>,
     view_change_votes: BTreeMap<u64, BTreeMap<u32, Option<ViewChangeLock>>>,
+    /// Cryptographically verified Prepare QC locks received for `target_view` (M-16).
+    certified_view_change_locks: BTreeMap<u64, Vec<ViewChangeLock>>,
 }
 
 impl RoundState {
@@ -1240,6 +1253,7 @@ impl RoundState {
         self.commit_voter_tag.clear();
         self.prepared_tag = None;
         self.view_change_votes.clear();
+        self.certified_view_change_locks.clear();
     }
 }
 
@@ -1457,42 +1471,21 @@ impl BftValidator {
         }
         let mut staged_nullifiers: Vec<Digest32> = Vec::with_capacity(txs.len());
         let mut batch_seen: BTreeSet<Digest32> = BTreeSet::new();
-        let mut batch_bindings: BTreeMap<u32, &[u8]> = BTreeMap::new();
 
         for (idx, (tx, &(pk, sig))) in txs.iter().zip(auth_proofs.iter()).enumerate() {
-            // H-15: Enforce cryptographic binding between `tx.sender_id` and signer `pk`!
-            if let Some(expected_pk) = self.ledger.account_pubkey(tx.sender_id) {
-                if !crate::ct_hardening::ct_eq_bytes(expected_pk, pk) {
-                    return Err(BftError::InvalidTransaction {
-                        index: idx,
-                        reason: "signer public key does not match registered tx.sender_id owner",
-                    });
-                }
-            } else {
-                // Reject if `pk` is already bound to a DIFFERENT account_id (prevents draining victim accounts!).
-                if self
-                    .ledger
-                    .account_pubkeys
-                    .iter()
-                    .any(|(&other_id, other_pk)| {
-                        other_id != tx.sender_id
-                            && crate::ct_hardening::ct_eq_bytes(other_pk, pk)
-                    })
-                {
-                    return Err(BftError::InvalidTransaction {
-                        index: idx,
-                        reason: "signer public key belongs to a different account_id",
-                    });
-                }
-                if let Some(&prev_pk) = batch_bindings.get(&tx.sender_id)
-                    && !crate::ct_hardening::ct_eq_bytes(prev_pk, pk)
-                {
-                    return Err(BftError::InvalidTransaction {
-                        index: idx,
-                        reason: "conflicting signer public keys for same tx.sender_id in batch",
-                    });
-                }
-                batch_bindings.insert(tx.sender_id, pk);
+            // H-15 & H-21: Fail closed on unregistered accounts (blocks FCFS account takeover
+            // and single-key multi-account batch drain!).
+            let Some(expected_pk) = self.ledger.account_pubkey(tx.sender_id) else {
+                return Err(BftError::InvalidTransaction {
+                    index: idx,
+                    reason: "tx.sender_id has no registered owner public key",
+                });
+            };
+            if !crate::ct_hardening::ct_eq_bytes(expected_pk, pk) {
+                return Err(BftError::InvalidTransaction {
+                    index: idx,
+                    reason: "signer public key does not match registered tx.sender_id owner",
+                });
             }
 
             let raw = tx.to_bytes();
@@ -1969,9 +1962,53 @@ impl BftValidator {
         Ok(())
     }
 
-    /// Advance to `target_view` (`> self.current_view`) if `>= 2f + 1` equal `ViewChange` votes
+    /// Attach a cryptographically verified `VotePhase::Prepare` [`QuorumCertificate`] (`>= quorum`
+    /// distinct active committee signatures) backing a lone validator's ViewChange lock claim for
+    /// `target_view` (M-16). Because the Prepare QC is independently verifiable, even a single
+    /// honest locked validator can safely transfer its lock during ViewChange without requiring
+    /// `f + 1` simultaneous locked peers.
+    pub fn on_certified_view_change_lock(
+        &mut self,
+        target_view: u64,
+        block_tag: [u8; 16],
+        content_digest: Option<[u8; 32]>,
+        prepared_header: &crate::safety_finality::BlockHeader,
+        prepare_qc: &QuorumCertificate,
+        verifier: &dyn crate::safety_finality::ConsensusAuthVerifier,
+    ) -> Result<(), BftError> {
+        if !self.online {
+            return Err(BftError::ValidatorOffline(self.id));
+        }
+        if target_view <= self.current_view
+            || prepared_header.height != self.next_height()
+            || prepared_header.view >= target_view
+            || prepare_qc.phase != VotePhase::Prepare
+        {
+            return Err(BftError::InvalidEncoding(
+                "invalid Prepare QC metadata for ViewChange lock",
+            ));
+        }
+        let committee: BTreeSet<u64> = (0..self.config.num_validators as u64).collect();
+        prepare_qc
+            .verify(
+                prepared_header,
+                self.config.quorum(),
+                Some(&committee),
+                &BTreeSet::new(),
+                verifier,
+            )
+            .map_err(|_| BftError::InvalidEncoding("ViewChange Prepare QC failed verification"))?;
+        self.round
+            .certified_view_change_locks
+            .entry(target_view)
+            .or_default()
+            .push((prepared_header.view, block_tag, content_digest));
+        Ok(())
+    }
+
+    /// Advance to `target_view` (`> self.current_view`) if `>= quorum` equal `ViewChange` votes
     /// have been verified, preserving `(locked_view, locked_block_tag, locked_content_digest)`
-    /// atomically across the view transition (H-11).
+    /// atomically across the view transition (H-11, M-16).
     pub fn try_complete_view_change(&mut self, target_view: u64) -> Result<(), BftError> {
         if target_view <= self.current_view {
             return Err(BftError::InvalidEncoding(
@@ -1989,8 +2026,19 @@ impl BftValidator {
                 quorum: self.config.quorum(),
             });
         }
-        // Preserve highest-view lock strictly below target_view attested by >= f + 1 distinct
-        // validators in the ViewChange quorum, updating `locked_content_digest` atomically (H-11)!
+        // M-16: Accept the highest-view cryptographically verified Prepare QC from ANY single
+        // validator (prevents liveness deadlock when f honest peers already committed and only
+        // 1 honest locked validator remains in the ViewChange quorum).
+        if let Some(cert_locks) = self.round.certified_view_change_locks.get(&target_view) {
+            for &(lv, tag, digest_opt) in cert_locks {
+                if lv < target_view && self.locked_view.is_none_or(|cur| lv > cur) {
+                    self.locked_view = Some(lv);
+                    self.locked_block_tag = Some(tag);
+                    self.locked_content_digest = digest_opt;
+                }
+            }
+        }
+        // Also honor pairwise OTP+CW lock claims attested by >= f + 1 distinct validators.
         let min_honest_attestations = self.config.max_faults() + 1;
         if let Some(map) = votes {
             let mut lock_counts: BTreeMap<ViewChangeLock, usize> = BTreeMap::new();
@@ -2068,13 +2116,9 @@ pub fn sync_validator_from_quorum(
     let config = validators[idx].config;
     let quorum = config.quorum();
 
-    // Bring validator back online and clear any stale round state.
+    // H-20: Bring validator online WITHOUT wiping BFT lock state! Locks are only cleared
+    // strictly inside the sync loop AFTER a verified higher certified block advances height.
     validators[idx].online = true;
-    validators[idx].current_view = 0;
-    validators[idx].locked_view = None;
-    validators[idx].locked_block_tag = None;
-    validators[idx].locked_content_digest = None;
-    validators[idx].round.clear();
 
     let max_peer_height = validators
         .iter()
@@ -2202,7 +2246,26 @@ pub fn sync_validator_from_quorum(
 
         // Step 5: Atomically apply the verified block and store the quorum certificate.
         validators[idx].ledger.apply_committed_block(&block)?;
+        // H-20: Clear prior-height lock/view/round state ONLY after advancing ledger height.
+        validators[idx].current_view = 0;
+        validators[idx].locked_view = None;
+        validators[idx].locked_block_tag = None;
+        validators[idx].locked_content_digest = None;
+        validators[idx].round.clear();
         validators[idx].verified_seals.retain(|&(sh, _), _| sh > h);
+        // H-21: Synchronize quorum-attested account_pubkeys (>= f + 1 attesting peers agree)
+        // so rejoined validators never diverge from online peers on account ownership.
+        let mut pk_tallies: BTreeMap<(u32, Vec<u8>), usize> = BTreeMap::new();
+        for &peer_id in &attesting_peers {
+            for (&acct_id, pk) in &validators[peer_id as usize].ledger.account_pubkeys {
+                *pk_tallies.entry((acct_id, pk.clone())).or_insert(0) += 1;
+            }
+        }
+        for ((acct_id, pk), cnt) in pk_tallies {
+            if cnt >= required_body_matches {
+                validators[idx].ledger.register_account_pubkey(acct_id, pk);
+            }
+        }
         let cert = BlockCertificate {
             height: block.height,
             view: block.view,
@@ -2230,6 +2293,10 @@ pub fn sync_validator_from_quorum(
 pub struct BftCluster {
     pub config: BftConfig,
     pub validators: Vec<BftValidator>,
+    /// Tracks every `(height, view)` seal slot ever provisioned across the cluster so
+    /// `ensure_epoch_keys_provisioned` never re-provisions a slot already consumed by online
+    /// validators and desynchronizes offline catch-up validators (M-15).
+    provisioned_seals: BTreeSet<(u64, u64)>,
 }
 
 impl BftCluster {
@@ -2244,6 +2311,12 @@ impl BftCluster {
     ) -> Self {
         let n = config.num_validators;
         let mut seal_decks = BlockSealDeck::create_committee_decks(n, max_heights, max_views);
+        let mut provisioned_seals = BTreeSet::new();
+        for h in 1..=max_heights {
+            for v in 0..max_views {
+                provisioned_seals.insert((h, v));
+            }
+        }
 
         let mut outbound_all: Vec<BTreeMap<u32, OtpLinkDeck>> =
             (0..n).map(|_| BTreeMap::new()).collect();
@@ -2287,7 +2360,11 @@ impl BftCluster {
         }
         validators.reverse();
 
-        Self { config, validators }
+        Self {
+            config,
+            validators,
+            provisioned_seals,
+        }
     }
 
     /// Return the IDs of all currently online validators.
@@ -2319,8 +2396,9 @@ impl BftCluster {
         let n = self.validators.len();
         let view_end = min_view.saturating_add(4);
         for v in min_view..view_end {
-            let needs_seal = self.validators.iter().any(|val| !val.seal_deck.contains(height, v));
-            if needs_seal {
+            // M-15: Never re-provision a `(height, view)` slot that was already provisioned and
+            // consumed by online validators, or offline validators will hold a stale key!
+            if self.provisioned_seals.insert((height, v)) {
                 let master = CwKey::generate();
                 for val in &mut self.validators {
                     if !val.seal_deck.contains(height, v) {
@@ -3890,6 +3968,7 @@ mod tests {
         let sk1 = HashOtsValidatorKey::from_seed(1, [0x11; 32]);
         let pk1 = sk1.public_key();
         let pk1_root = pk1.key_root();
+        cluster.register_account_pubkey(1, pk1_root.to_vec());
         let mut keys = BTreeMap::new();
         keys.insert(pk1_root, pk1);
         let verifier = SimpleOtsTxVerifier { keys };

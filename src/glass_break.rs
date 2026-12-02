@@ -88,6 +88,9 @@ impl Default for UniversalFraudVerifyContext<'_> {
     }
 }
 
+/// Maximum number of stored consensus fraud certs / non-consensus dispute hashes per shard (M-17).
+pub const MAX_STORED_FRAUD_CERTS: usize = 4_096;
+
 /// Canonical signing payload binding offenders to a `StateFraud` header hash (C-06).
 pub fn state_fraud_sign_bytes(
     chain_id: u64,
@@ -642,6 +645,14 @@ impl UniversalFraudCert {
                         > {
                             self.0.verify_tx_auth(tx)
                         }
+
+                        fn verify_shield_withdraw_auth(
+                            &self,
+                            tx: &crate::state_validity::ValidatedTx,
+                            block_height: u64,
+                        ) -> Result<(), crate::state_validity::TxAuthError> {
+                            self.0.verify_shield_withdraw_auth(tx, block_height)
+                        }
                     }
                     crate::state_validity::verify_state_fraud_proof::<
                         crate::protocol_bridge::Sha3StateHash256,
@@ -662,8 +673,10 @@ impl UniversalFraudCert {
                 Ok(())
             }
             UniversalFraudKind::SpdzBlame => {
-                // C-06: Require authenticated SPBQ envelope binding culprit via either culprit's
-                // own signature over the bad share transcript OR >= 2f+1 active committee witnesses!
+                // C-09 & H-24: Under Glass-Break's dishonest-majority threat model (> 1/3 up to
+                // 99.9% malicious committee), SpdzBlame MUST require non-repudiable evidence
+                // cryptographically signed by `culprit_vid` itself! Committee-vote Path 2 is
+                // permanently removed so a malicious cartel can NEVER frame honest survivors.
                 let (prefix, inner, sigs) =
                     decode_authenticated_evidence(&self.evidence_bytes, b"SPBQ", 8)?;
                 let culprit_vid = u64::from_le_bytes(prefix.try_into().unwrap());
@@ -696,7 +709,6 @@ impl UniversalFraudCert {
                     culprit_vid,
                     inner,
                 );
-                // Path 1: Culprit itself signed the malformed share/transcript.
                 let culprit_signed = sigs.iter().any(|s| {
                     s.validator_id == culprit_vid
                         && verifier.verify_validator_vote_non_repudiable(
@@ -706,46 +718,33 @@ impl UniversalFraudCert {
                         )
                 });
                 if !culprit_signed {
-                    // Path 2: >= 2f+1 distinct active committee validators attested the blame transcript.
-                    let committee = ctx.active_committee.ok_or_else(|| {
-                        GlassBreakError::InvalidProof(
-                            "SpdzBlame without culprit signature requires active_committee quorum attestation"
-                                .into(),
-                        )
-                    })?;
-                    let f = committee.len().saturating_sub(1) / 3;
-                    let quorum = (2 * f + 1).min(committee.len()).max(1);
-                    let mut witnesses = BTreeSet::new();
-                    for s in &sigs {
-                        if committee.contains(&s.validator_id)
-                            && verifier.verify_validator_vote_non_repudiable(
-                                s.validator_id,
-                                &attest_msg,
-                                s,
-                            )
-                        {
-                            witnesses.insert(s.validator_id);
-                        }
-                    }
-                    if witnesses.len() < quorum {
-                        return Err(GlassBreakError::InvalidProof(format!(
-                            "SpdzBlame has {} verified committee witnesses, need >= {quorum}",
-                            witnesses.len()
-                        )));
-                    }
+                    return Err(GlassBreakError::InvalidProof(
+                        "SpdzBlame requires non-repudiable cryptographic signature from culprit_vid"
+                            .into(),
+                    ));
                 }
                 Ok(())
             }
             UniversalFraudKind::ShardDeltaFraud => {
-                // C-06: Require authenticated SDFQ envelope binding every offender via signature!
+                // C-05 & C-06: Require authenticated SDFQ envelope binding every offender via
+                // signature AND derive `gamma` deterministically from the committed header
+                // transcript (NEVER trust an arbitrary attacker-supplied `gamma`!).
                 let (prefix, sdfp_bytes, sigs) =
                     decode_authenticated_evidence(&self.evidence_bytes, b"SDFQ", 16)?;
-                let gamma = u128::from_le_bytes(prefix.try_into().unwrap());
+                let prefix_gamma = u128::from_le_bytes(prefix.try_into().unwrap());
                 let sdfp =
                     crate::fractal_wan_mesh::ShardDeltaFraudProof::from_compact_fraud_bytes(
                         sdfp_bytes,
                     )
                     .map_err(|e| GlassBreakError::InvalidProof(e.to_string()))?;
+                let derived_gamma =
+                    crate::fractal_wan_mesh::derive_shard_rlc_gamma(&sdfp.bad_header);
+                if prefix_gamma != derived_gamma {
+                    return Err(GlassBreakError::InvalidProof(
+                        "ShardDeltaFraud gamma does not match deterministic committed transcript"
+                            .into(),
+                    ));
+                }
                 let hdr_bytes = sdfp.bad_header.to_bytes();
                 if sdfp.bad_header.shard_id != self.shard_id
                     || sdfp.bad_header.epoch != self.epoch
@@ -757,7 +756,7 @@ impl UniversalFraudCert {
                 }
                 let sign_msg = shard_delta_sign_bytes(self.shard_id, self.epoch, &hdr_bytes);
                 verify_exact_offender_sigs(&sign_msg, &sigs)?;
-                sdfp.verify_fraud(gamma)
+                sdfp.verify_fraud(derived_gamma)
                     .map_err(|e| GlassBreakError::InvalidProof(e.to_string()))?;
                 Ok(())
             }
@@ -1147,6 +1146,11 @@ pub struct GlassBreakCoordinator {
     state: GlassBreakState,
     proven_offenders: BTreeSet<ValidatorId>,
     fraud_certs: BTreeMap<Digest32, UniversalFraudCert>,
+    /// Deduplication set for non-consensus disputes (`DelegationCapBreach`, `ChannelDispute`)
+    /// kept strictly separate from `fraud_certs` so they never pollute `fraud_bundle_root` (M-17).
+    seen_non_consensus_disputes: BTreeSet<Digest32>,
+    /// Finalized parent header hashes anchored for `StateFraud` verification (C-11).
+    known_parent_hashes: BTreeSet<Digest32>,
     channel_anchors: BTreeMap<u64, ChannelAnchorRecord>,
     registered_session_certs: BTreeSet<Digest32>,
 }
@@ -1168,6 +1172,8 @@ impl GlassBreakCoordinator {
                 need: 4,
             });
         }
+        let mut known_parent_hashes = BTreeSet::new();
+        known_parent_hashes.insert(last_safe_checkpoint.header_hash);
         Ok(Self {
             chain_id: 1,
             shard_id,
@@ -1178,9 +1184,16 @@ impl GlassBreakCoordinator {
             state: GlassBreakState::Normal,
             proven_offenders: BTreeSet::new(),
             fraud_certs: BTreeMap::new(),
+            seen_non_consensus_disputes: BTreeSet::new(),
+            known_parent_hashes,
             channel_anchors: BTreeMap::new(),
             registered_session_certs: BTreeSet::new(),
         })
+    }
+
+    /// Record an on-chain finalized parent header hash for `StateFraud` anchoring (C-11).
+    pub fn record_known_parent_hash(&mut self, parent_hash: Digest32) {
+        self.known_parent_hashes.insert(parent_hash);
     }
 
     /// Configure the chain ID used when verifying `StateFraud` proofs (C-07).
@@ -1229,6 +1242,7 @@ impl GlassBreakCoordinator {
         if matches!(self.state, GlassBreakState::Normal | GlassBreakState::Recovered { .. })
             && cp.height >= self.last_safe_checkpoint.height
         {
+            self.known_parent_hashes.insert(cp.header_hash);
             self.last_safe_checkpoint = cp;
         }
     }
@@ -1258,11 +1272,11 @@ impl GlassBreakCoordinator {
                 cert.shard_id, self.shard_id
             )));
         }
-        // MANDATORY full cryptographic & context-anchored verification BEFORE slashing or freezing (C-06, C-07)!
+        // MANDATORY full cryptographic & context-anchored verification BEFORE slashing or freezing (C-06, C-07, C-11)!
         let ctx = UniversalFraudVerifyContext {
             chain_id: self.chain_id,
             active_committee: Some(&self.active_committee),
-            known_parent_hashes: None,
+            known_parent_hashes: Some(&self.known_parent_hashes),
             tx_verifier: None,
             registered_session_certs: if self.registered_session_certs.is_empty() {
                 None
@@ -1273,13 +1287,11 @@ impl GlassBreakCoordinator {
         };
         cert.verify_with_context(verifier, &ctx)?;
         let hash = cert.cert_hash();
-        if self.fraud_certs.contains_key(&hash) {
-            return Ok((0, self.is_frozen()));
-        }
 
-        // C-06: Strictly separate consensus-validator slashing proofs from non-validator
-        // user/agent/channel disputes (`DelegationCapBreach`, `ChannelDispute`), which NEVER
-        // slash consensus validator bonds or trigger shard freeze!
+        // C-06 & M-17: Strictly separate consensus-validator slashing proofs from non-validator
+        // user/agent/channel disputes (`DelegationCapBreach`, `ChannelDispute`). Non-consensus
+        // disputes NEVER slash validator bonds, NEVER trigger shard freeze, and NEVER enter
+        // `self.fraud_certs` / `fraud_bundle_root`!
         let is_validator_consensus_fraud = matches!(
             cert.kind,
             UniversalFraudKind::Equivocation
@@ -1288,20 +1300,38 @@ impl GlassBreakCoordinator {
                 | UniversalFraudKind::ShardDeltaFraud
         );
 
+        if !is_validator_consensus_fraud {
+            if self.seen_non_consensus_disputes.len() < MAX_STORED_FRAUD_CERTS {
+                self.seen_non_consensus_disputes.insert(hash);
+            }
+            return Ok((0, self.is_frozen()));
+        }
+
+        if self.fraud_certs.contains_key(&hash) {
+            return Ok((0, self.is_frozen()));
+        }
+        if self.fraud_certs.len() >= MAX_STORED_FRAUD_CERTS {
+            return Err(GlassBreakError::InvalidProof(
+                "fraud_certs storage capacity reached".into(),
+            ));
+        }
+
+        // C-11: Only count offenders who are CURRENT members of `self.active_committee` and NOT
+        // already proven/ejected toward triggering a new safety freeze! Non-committee outsiders
+        // or already-ejected 0-bond validators can NEVER freeze any shard.
+        let mut newly_proven_active_offenders = 0usize;
         let mut total_slashed = 0u64;
-        if is_validator_consensus_fraud {
-            for &vid in &cert.offenders {
-                self.proven_offenders.insert(vid);
-                if let Ok(rcpt) = tokenomics.slash_validator(vid, SlashingOffense::Equivocation) {
-                    total_slashed = total_slashed.saturating_add(rcpt.slashed_amount);
-                }
+        for &vid in &cert.offenders {
+            let was_already_proven = !self.proven_offenders.insert(vid);
+            if self.active_committee.contains(&vid) && !was_already_proven {
+                newly_proven_active_offenders += 1;
+            }
+            if let Ok(rcpt) = tokenomics.slash_validator(vid, SlashingOffense::Equivocation) {
+                total_slashed = total_slashed.saturating_add(rcpt.slashed_amount);
             }
         }
 
-        let is_state_or_shard_fraud = matches!(
-            cert.kind,
-            UniversalFraudKind::StateFraud | UniversalFraudKind::ShardDeltaFraud
-        );
+        let cert_epoch = cert.epoch;
         self.fraud_certs.insert(hash, cert);
 
         let active_offenders = self
@@ -1310,8 +1340,11 @@ impl GlassBreakCoordinator {
             .filter(|vid| self.active_committee.contains(vid))
             .count();
 
-        let should_freeze =
-            is_validator_consensus_fraud && (is_state_or_shard_fraud || active_offenders > self.max_faults());
+        // C-11: Freeze ONLY when > f active-committee, un-ejected validators in the current
+        // active epoch window are proven faulty (NEVER on single non-committee or ejected keys!).
+        let should_freeze = newly_proven_active_offenders > 0
+            && cert_epoch >= self.current_epoch
+            && active_offenders > self.max_faults();
         // Allow re-freezing from BOTH Normal AND Recovered states (H-26: fixes one-shot freeze!).
         if should_freeze
             && matches!(
@@ -1518,7 +1551,9 @@ impl GlassBreakCoordinator {
 
         self.current_epoch = header.recovery_epoch;
         self.active_committee = new_set;
-        self.last_safe_checkpoint = header.to_subjective_checkpoint();
+        let rec_cp = header.to_subjective_checkpoint();
+        self.known_parent_hashes.insert(rec_cp.header_hash);
+        self.last_safe_checkpoint = rec_cp;
         self.state = GlassBreakState::Recovered {
             recovery_header: header.clone(),
             new_committee: plan.reconstituted_committee,

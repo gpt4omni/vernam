@@ -482,7 +482,10 @@ impl SingleShareExtendedState {
     }
 
     fn increment_pss_epoch(&self) -> u64 {
-        let mut g = self.pss_epoch.lock().expect("pss_epoch mutex poisoned");
+        let mut g = self
+            .pss_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         *g = g.saturating_add(1);
         *g
     }

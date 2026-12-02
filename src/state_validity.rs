@@ -92,82 +92,13 @@ impl CwStateDigest {
     }
 }
 
-/// Self-contained zero-dependency pure-Rust 256-bit sponge hash (Keccak-like 4x64 ARX/field
-/// permutation) used as a default `StateHash256` in standalone tests before Wave 2B wires
-/// NIST FIPS 202 `SHA3-256`.
+/// Default 256-bit collision-resistant hash for `StateHash256` backed by NIST FIPS 202 `SHA3-256`
+/// (replaces the earlier 128-bit-capacity custom sponge, M-05).
 pub struct DefaultFieldSpongeHash256;
-
-impl DefaultFieldSpongeHash256 {
-    #[inline]
-    fn mix(state: &mut [u64; 4]) {
-        const RC: [u64; 12] = [
-            0x243F_6A88_85A3_08D3,
-            0x1319_8A2E_0370_7344,
-            0xA409_3822_299F_31D0,
-            0x082E_FA98_EC4E_6C89,
-            0x4528_21E6_38D0_1377,
-            0xBE54_66CF_34E9_0C6C,
-            0xC0AC_29B7_C97C_50DD,
-            0x3F84_D5B5_B547_0917,
-            0x9216_D5D9_8979_FB1B,
-            0xD131_0BA6_98DF_B5AC,
-            0x2FFD_72DB_D01A_DFB7,
-            0xB8E1_AFED_6A26_7E96,
-        ];
-        for &c in &RC {
-            state[0] = state[0].wrapping_add(state[1]).wrapping_add(c);
-            state[3] = (state[3] ^ state[0]).rotate_right(32);
-            state[2] = state[2].wrapping_add(state[3]);
-            state[1] = (state[1] ^ state[2]).rotate_right(24);
-            state[0] = state[0].wrapping_add(state[1]);
-            state[3] = (state[3] ^ state[0]).rotate_right(16);
-            state[2] = state[2].wrapping_add(state[3]);
-            state[1] = (state[1] ^ state[2]).rotate_right(63);
-
-            // Cross-lane field diffusion over F_(2^127 - 1).
-            let lo = ((state[1] as u128) << 64) | (state[0] as u128);
-            let hi = ((state[3] as u128) << 64) | (state[2] as u128);
-            let prod = mul_mod(reduce(lo ^ 0x9E37_79B9_7F4A_7C15), reduce(hi | 1));
-            state[0] ^= prod as u64;
-            state[2] ^= (prod >> 64) as u64;
-            state.rotate_left(1);
-        }
-    }
-}
 
 impl StateHash256 for DefaultFieldSpongeHash256 {
     fn hash(domain: &[u8], data: &[u8]) -> [u8; 32] {
-        let mut st = [
-            0x6A09_E667_F3BC_C908u64,
-            0xBB67_AE85_84CA_A73B,
-            0x3C6E_F372_FE94_F82B,
-            0xA54F_F53A_5F1D_36F1,
-        ];
-        let absorb = |st: &mut [u64; 4], bytes: &[u8]| {
-            st[0] ^= bytes.len() as u64;
-            Self::mix(st);
-            for chunk in bytes.chunks(16) {
-                let mut b0 = [0u8; 8];
-                let mut b1 = [0u8; 8];
-                let n0 = chunk.len().min(8);
-                b0[..n0].copy_from_slice(&chunk[..n0]);
-                if chunk.len() > 8 {
-                    let n1 = chunk.len() - 8;
-                    b1[..n1].copy_from_slice(&chunk[8..8 + n1]);
-                }
-                st[0] ^= u64::from_le_bytes(b0);
-                st[1] ^= u64::from_le_bytes(b1);
-                Self::mix(st);
-            }
-        };
-        absorb(&mut st, domain);
-        absorb(&mut st, data);
-        Self::mix(&mut st);
-        let mut out = [0u8; 32];
-        for (i, &w) in st.iter().enumerate() {
-            out[i * 8..(i + 1) * 8].copy_from_slice(&w.to_le_bytes());
-        }
-        out
+        crate::keccak::sha3_256_domain(domain, data)
     }
 }
 
@@ -185,10 +116,45 @@ pub enum TxAuthError {
     UnverifiableStatelessly,
 }
 
+/// Canonical signing preimage for SPDZ/MPC committee quorum withdrawal authorizations (C-10).
+pub fn shield_withdraw_auth_sign_bytes(
+    chain_id: u64,
+    block_height: u64,
+    sender_addr: &[u8; 32],
+    recipient_addr: &[u8; 32],
+    amount: u64,
+    fee_burn: u64,
+    ots_leaf_index: u64,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(128);
+    out.extend_from_slice(b"VRNM_SHIELD_WITHDRAW_AUTH_V1");
+    out.extend_from_slice(&chain_id.to_le_bytes());
+    out.extend_from_slice(&block_height.to_le_bytes());
+    out.extend_from_slice(sender_addr);
+    out.extend_from_slice(recipient_addr);
+    out.extend_from_slice(&amount.to_le_bytes());
+    out.extend_from_slice(&fee_burn.to_le_bytes());
+    out.extend_from_slice(&ots_leaf_index.to_le_bytes());
+    out
+}
+
 /// Pluggable transaction authorization verifier (plugs into `crypto-architect`'s USS / OTS /
 /// Hybrid-Dual signature verifier in Wave 2B).
 pub trait TxAuthVerifier {
     fn verify_tx_auth(&self, tx: &ValidatedTx) -> Result<NullifierKey, TxAuthError>;
+
+    /// Verify cryptographic committee quorum authorization / shielded spend proof binding a
+    /// `TxKind::ShieldWithdraw` transaction to `shielded_pool_locked` (C-10).
+    ///
+    /// Fails CLOSED by default so a zero-balance user holding only a plain OTS/USS keypair
+    /// can NEVER drain `shielded_pool_locked`!
+    fn verify_shield_withdraw_auth(
+        &self,
+        _tx: &ValidatedTx,
+        _block_height: u64,
+    ) -> Result<(), TxAuthError> {
+        Err(TxAuthError::InvalidSignature)
+    }
 }
 
 // ============================================================================
@@ -1195,6 +1161,11 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
                     let nkey = verifier
                         .verify_tx_auth(tx)
                         .map_err(|_| (FraudProofKind::InvalidSignature, idx))?;
+                    // C-10: Require cryptographic committee quorum / shielded-note withdrawal
+                    // authorization bound to `shielded_pool_locked` before any pool debit!
+                    verifier
+                        .verify_shield_withdraw_auth(tx, height)
+                        .map_err(|_| (FraudProofKind::InvalidSignature, idx))?;
                     if nullifiers.contains(&nkey) {
                         return Err((FraudProofKind::SpentNullifierReplay, idx));
                     }
@@ -1346,6 +1317,13 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
                 let mut pre_state_balance = None;
                 let mut pre_state_witness = None;
                 let mut nullifier_witness = None;
+                let mut pre_state_accounts = None;
+                let mut pre_nullifiers = None;
+                let mut need_block_txs = idx > 0
+                    && matches!(
+                        kind,
+                        FraudProofKind::InsufficientBalance | FraudProofKind::ShieldedPoolOverdraw
+                    );
 
                 if kind == FraudProofKind::InsufficientBalance {
                     let acct_leaves = Self::account_leaves(&self.balances);
@@ -1357,6 +1335,12 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
                     {
                         pre_state_balance = Some(bal);
                         pre_state_witness = build_merkle_witness::<H>(&acct_leaves, pos);
+                    } else {
+                        // H-22: Absent unfunded sender -> prove balance == 0 via pre_state_accounts
+                        // matching prev_header.state_root!
+                        pre_state_balance = Some(0);
+                        pre_state_accounts =
+                            Some(self.balances.iter().map(|(&a, &b)| (a, b)).collect());
                     }
                 } else if kind == FraudProofKind::SpentNullifierReplay {
                     let key = (tx.sender_addr, tx.ots_leaf_index);
@@ -1368,14 +1352,19 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
                         .find(|(_, k)| **k == key)
                     {
                         nullifier_witness = build_merkle_witness::<H>(&null_leaves, pos);
+                    } else {
+                        // H-22: Intra-block duplicate nullifier replay -> attach full block_txs so
+                        // stateless light clients verify both tx[j] and tx[idx] under bad_header.tx_root.
+                        need_block_txs = true;
                     }
+                } else if kind == FraudProofKind::SupplyInflation {
+                    // H-22: Attach full pre-state & block_txs for duplicate MintSubsidy or
+                    // supply-simulation mismatches so light clients can verify Case C cleanly.
+                    pre_state_accounts =
+                        Some(self.balances.iter().map(|(&a, &b)| (a, b)).collect());
+                    pre_nullifiers = Some(self.spent_nullifiers.iter().copied().collect());
+                    need_block_txs = true;
                 }
-
-                let need_block_txs = idx > 0
-                    && matches!(
-                        kind,
-                        FraudProofKind::InsufficientBalance | FraudProofKind::ShieldedPoolOverdraw
-                    );
 
                 Err(StateFraudProof {
                     offending_height: bad_header.height,
@@ -1389,8 +1378,8 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
                     pre_state_balance,
                     pre_state_witness,
                     nullifier_witness,
-                    pre_state_accounts: None,
-                    pre_nullifiers: None,
+                    pre_state_accounts,
+                    pre_nullifiers,
                     block_txs: if need_block_txs {
                         Some(txs.to_vec())
                     } else {
@@ -1513,6 +1502,51 @@ pub fn verify_spdz_blame_transcript(
     }
 }
 
+/// Canonical signing preimage for non-repudiable SPDZ culprit blame attribution (C-09, H-24).
+pub fn spdz_blame_culprit_sign_bytes(
+    bad_header_hash: &[u8; 32],
+    culprit_vid: u64,
+    transcript_bytes: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(64 + transcript_bytes.len());
+    out.extend_from_slice(b"VRNM_SPDZ_CULPRIT_BLAME_V2");
+    out.extend_from_slice(bad_header_hash);
+    out.extend_from_slice(&culprit_vid.to_le_bytes());
+    out.extend_from_slice(&(transcript_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(transcript_bytes);
+    out
+}
+
+/// Cryptographically verify a `StateFraudProof` of kind `SpdzMacCheaterBlame` by validating BOTH
+/// the algebraic BDOZ/SNOC transcript AND a non-repudiable culprit signature (C-09, H-24).
+pub fn verify_authenticated_spdz_blame_proof<H: StateHash256>(
+    proof: &StateFraudProof,
+    culprit_vid: u64,
+    culprit_sig: &crate::safety_finality::ValidatorVoteSig,
+    verifier: &dyn crate::safety_finality::ConsensusAuthVerifier,
+) -> Result<(), FraudProofVerifyError> {
+    if proof.kind != FraudProofKind::SpdzMacCheaterBlame {
+        return Err(FraudProofVerifyError::ProofDoesNotDemonstrateFraud);
+    }
+    let bad_hash = proof.bad_header.header_hash::<H>();
+    if bad_hash != proof.offending_block_hash || proof.bad_header.height != proof.offending_height {
+        return Err(FraudProofVerifyError::HeaderHashMismatch);
+    }
+    let cert = proof
+        .blame_cert
+        .as_ref()
+        .ok_or(FraudProofVerifyError::MissingWitness)?;
+    verify_spdz_blame_transcript(cert, Some(&bad_hash))?;
+    if culprit_sig.validator_id != culprit_vid {
+        return Err(FraudProofVerifyError::ProofDoesNotDemonstrateFraud);
+    }
+    let msg = spdz_blame_culprit_sign_bytes(&bad_hash, culprit_vid, &cert.transcript_bytes);
+    if !verifier.verify_validator_vote_non_repudiable(culprit_vid, &msg, culprit_sig) {
+        return Err(FraudProofVerifyError::ProofDoesNotDemonstrateFraud);
+    }
+    Ok(())
+}
+
 /// **Stateless Light-Client Fraud Proof Verifier (1-of-N Honest Verifier Security).**
 ///
 /// Independently verifies any [`StateFraudProof`] without trusting validator signatures and
@@ -1552,7 +1586,8 @@ pub fn verify_state_fraud_proof<H: StateHash256, V: TxAuthVerifier>(
             {
                 return Ok(());
             }
-            // Case B: offending MintSubsidy tx committed in tx_root exceeds schedule.
+            // Case B: offending MintSubsidy tx committed in tx_root violates subsidy rules
+            // (including H-22 fee_burn > 0 check).
             if let (Some(tx), Some(tx_w)) = (&proof.tx, &proof.tx_witness) {
                 if tx_w.leaf_hash != tx.leaf_hash::<H>()
                     || !verify_merkle_witness::<H>(tx_w, &proof.bad_header.tx_root)
@@ -1561,6 +1596,7 @@ pub fn verify_state_fraud_proof<H: StateHash256, V: TxAuthVerifier>(
                 }
                 if tx.kind == TxKind::MintSubsidy
                     && (tx.sender_addr != [0u8; 32]
+                        || tx.fee_burn > 0
                         || tx.amount > epoch_reward(proof.bad_header.height)
                         || proof
                             .prev_header
@@ -1574,6 +1610,51 @@ pub fn verify_state_fraud_proof<H: StateHash256, V: TxAuthVerifier>(
                             }))
                 {
                     return Ok(());
+                }
+            }
+            // Case C (H-22): Full-block supply re-execution proving forged bad_header.supply !=
+            // next_supply (e.g., shifting Express into shielded_pool_locked, unbacked minting
+            // without MintSubsidy, or duplicate MintSubsidy in one block).
+            if let (Some(accounts), Some(pre_nulls), Some(txs)) = (
+                &proof.pre_state_accounts,
+                &proof.pre_nullifiers,
+                &proof.block_txs,
+            ) {
+                let mut bal_map = BTreeMap::new();
+                for &(addr, bal) in accounts {
+                    bal_map.insert(addr, bal);
+                }
+                if DeterministicStateEngine::<H>::compute_state_root_from(&bal_map)
+                    != proof.prev_header.state_root
+                {
+                    return Err(FraudProofVerifyError::InvalidMerkleWitness);
+                }
+                let mut null_set = BTreeSet::new();
+                for &nk in pre_nulls {
+                    null_set.insert(nk);
+                }
+                if DeterministicStateEngine::<H>::compute_nullifier_root_from(&null_set)
+                    != proof.prev_header.nullifier_root
+                {
+                    return Err(FraudProofVerifyError::InvalidMerkleWitness);
+                }
+                let tx_leaves: Vec<[u8; 32]> = txs.iter().map(ValidatedTx::leaf_hash::<H>).collect();
+                if compute_merkle_root::<H>(&tx_leaves) != proof.bad_header.tx_root {
+                    return Err(FraudProofVerifyError::InvalidMerkleWitness);
+                }
+                match DeterministicStateEngine::<H>::simulate_block(
+                    &bal_map,
+                    &null_set,
+                    proof.prev_header.supply,
+                    proof.bad_header.height,
+                    txs,
+                    verifier,
+                ) {
+                    Err((FraudProofKind::SupplyInflation, _)) => return Ok(()),
+                    Ok((_, _, post_supply)) if post_supply != proof.bad_header.supply => {
+                        return Ok(());
+                    }
+                    _ => {}
                 }
             }
             Err(FraudProofVerifyError::ProofDoesNotDemonstrateFraud)
@@ -1596,7 +1677,19 @@ pub fn verify_state_fraud_proof<H: StateHash256, V: TxAuthVerifier>(
             // C-07: Private-share `ItUss` transactions return `UnverifiableStatelessly` when
             // verified without a USS verifier store and MUST NOT trigger false-fraud slashing!
             match verifier.verify_tx_auth(tx) {
-                Ok(_) => Err(FraudProofVerifyError::ProofDoesNotDemonstrateFraud),
+                Ok(_) => {
+                    if tx.kind == TxKind::ShieldWithdraw {
+                        match verifier.verify_shield_withdraw_auth(tx, proof.bad_header.height) {
+                            Ok(()) => Err(FraudProofVerifyError::ProofDoesNotDemonstrateFraud),
+                            Err(TxAuthError::UnverifiableStatelessly) => {
+                                Err(FraudProofVerifyError::MissingWitness)
+                            }
+                            Err(_) => Ok(()),
+                        }
+                    } else {
+                        Err(FraudProofVerifyError::ProofDoesNotDemonstrateFraud)
+                    }
+                }
                 Err(TxAuthError::UnverifiableStatelessly) => {
                     Err(FraudProofVerifyError::MissingWitness)
                 }
@@ -1613,24 +1706,44 @@ pub fn verify_state_fraud_proof<H: StateHash256, V: TxAuthVerifier>(
                 .tx_witness
                 .as_ref()
                 .ok_or(FraudProofVerifyError::MissingWitness)?;
-            let null_w = proof
-                .nullifier_witness
-                .as_ref()
-                .ok_or(FraudProofVerifyError::MissingWitness)?;
             if tx_w.leaf_index != proof.tx_index as u64
                 || tx_w.leaf_hash != tx.leaf_hash::<H>()
                 || !verify_merkle_witness::<H>(tx_w, &proof.bad_header.tx_root)
             {
                 return Err(FraudProofVerifyError::InvalidMerkleWitness);
             }
-            let expected_null_leaf =
-                hash_nullifier_leaf::<H>(&(tx.sender_addr, tx.ots_leaf_index));
-            if null_w.leaf_hash != expected_null_leaf
-                || !verify_merkle_witness::<H>(null_w, &proof.prev_header.nullifier_root)
+            if let Some(null_w) = proof.nullifier_witness.as_ref() {
+                let expected_null_leaf =
+                    hash_nullifier_leaf::<H>(&(tx.sender_addr, tx.ots_leaf_index));
+                if null_w.leaf_hash != expected_null_leaf
+                    || !verify_merkle_witness::<H>(null_w, &proof.prev_header.nullifier_root)
+                {
+                    return Err(FraudProofVerifyError::InvalidMerkleWitness);
+                }
+                return Ok(());
+            }
+            // H-22: Intra-block duplicate nullifier replay check using committed block_txs.
+            let txs = proof
+                .block_txs
+                .as_ref()
+                .ok_or(FraudProofVerifyError::MissingWitness)?;
+            let tx_leaves: Vec<[u8; 32]> = txs.iter().map(ValidatedTx::leaf_hash::<H>).collect();
+            if compute_merkle_root::<H>(&tx_leaves) != proof.bad_header.tx_root
+                || (proof.tx_index as usize) >= txs.len()
+                || txs[proof.tx_index as usize] != *tx
             {
                 return Err(FraudProofVerifyError::InvalidMerkleWitness);
             }
-            Ok(())
+            let has_earlier_same_nullifier = txs[..(proof.tx_index as usize)].iter().any(|prior| {
+                prior.kind != TxKind::MintSubsidy
+                    && prior.sender_addr == tx.sender_addr
+                    && prior.ots_leaf_index == tx.ots_leaf_index
+            });
+            if has_earlier_same_nullifier {
+                Ok(())
+            } else {
+                Err(FraudProofVerifyError::ProofDoesNotDemonstrateFraud)
+            }
         }
         FraudProofKind::InsufficientBalance => {
             let tx = proof.tx.as_ref().ok_or(FraudProofVerifyError::MissingWitness)?;
@@ -1645,20 +1758,36 @@ pub fn verify_state_fraud_proof<H: StateHash256, V: TxAuthVerifier>(
             let pre_bal = proof
                 .pre_state_balance
                 .ok_or(FraudProofVerifyError::MissingWitness)?;
-            let pre_w = proof
-                .pre_state_witness
-                .as_ref()
-                .ok_or(FraudProofVerifyError::MissingWitness)?;
             if tx_w.leaf_index != proof.tx_index as u64
                 || tx_w.leaf_hash != tx.leaf_hash::<H>()
                 || !verify_merkle_witness::<H>(tx_w, &proof.bad_header.tx_root)
             {
                 return Err(FraudProofVerifyError::InvalidMerkleWitness);
             }
-            if pre_w.leaf_hash != hash_account_leaf::<H>(&tx.sender_addr, pre_bal)
-                || !verify_merkle_witness::<H>(pre_w, &proof.prev_header.state_root)
-            {
-                return Err(FraudProofVerifyError::InvalidMerkleWitness);
+            if let Some(pre_w) = proof.pre_state_witness.as_ref() {
+                if pre_w.leaf_hash != hash_account_leaf::<H>(&tx.sender_addr, pre_bal)
+                    || !verify_merkle_witness::<H>(pre_w, &proof.prev_header.state_root)
+                {
+                    return Err(FraudProofVerifyError::InvalidMerkleWitness);
+                }
+            } else if pre_bal == 0 {
+                // H-22: Cryptographically verify unfunded sender absence against prev_header.state_root!
+                let accounts = proof
+                    .pre_state_accounts
+                    .as_ref()
+                    .ok_or(FraudProofVerifyError::MissingWitness)?;
+                let mut bal_map = BTreeMap::new();
+                for &(addr, bal) in accounts {
+                    bal_map.insert(addr, bal);
+                }
+                if DeterministicStateEngine::<H>::compute_state_root_from(&bal_map)
+                    != proof.prev_header.state_root
+                    || bal_map.contains_key(&tx.sender_addr)
+                {
+                    return Err(FraudProofVerifyError::InvalidMerkleWitness);
+                }
+            } else {
+                return Err(FraudProofVerifyError::MissingWitness);
             }
 
             // Account for all intra-block credits/debits prior to tx_index (C-23).
@@ -1798,8 +1927,9 @@ pub fn verify_state_fraud_proof<H: StateHash256, V: TxAuthVerifier>(
                 false
             };
 
-            // Re-execute deterministically and confirm post-state root or post-nullifier root disagrees.
-            let (post_bal, post_nulls, _) = DeterministicStateEngine::<H>::simulate_block(
+            // Re-execute deterministically and confirm post-state root, post-nullifier root,
+            // or post-supply snapshot disagrees (H-22).
+            let (post_bal, post_nulls, post_supply) = DeterministicStateEngine::<H>::simulate_block(
                 &bal_map,
                 &null_set,
                 proof.prev_header.supply,
@@ -1814,6 +1944,7 @@ pub fn verify_state_fraud_proof<H: StateHash256, V: TxAuthVerifier>(
                 DeterministicStateEngine::<H>::compute_nullifier_root_from(&post_nulls);
             if expected_post_root != proof.bad_header.state_root
                 || (check_nullifier_root && expected_post_null_root != proof.bad_header.nullifier_root)
+                || post_supply != proof.bad_header.supply
             {
                 Ok(())
             } else {
@@ -1821,12 +1952,10 @@ pub fn verify_state_fraud_proof<H: StateHash256, V: TxAuthVerifier>(
             }
         }
         FraudProofKind::SpdzMacCheaterBlame => {
-            let cert = proof
-                .blame_cert
-                .as_ref()
-                .ok_or(FraudProofVerifyError::MissingWitness)?;
-            let bad_hash = proof.bad_header.header_hash::<H>();
-            verify_spdz_blame_transcript(cert, Some(&bad_hash))
+            // C-09: Unauthenticated SPDZ blame transcripts MUST NOT pass stateless
+            // verify_state_fraud_proof (prevents zero-key slashing of honest committees).
+            // Call `verify_authenticated_spdz_blame_proof` with a non-repudiable culprit signature!
+            Err(FraudProofVerifyError::MissingWitness)
         }
     }
 }
@@ -1858,8 +1987,25 @@ mod tests {
             if tx.auth_payload.is_empty() {
                 return Err(TxAuthError::MissingPayload);
             }
-            if tx.auth_payload == Self::sign(tx) {
+            let base = if tx.auth_payload.ends_with(b"SWOK") && tx.auth_payload.len() >= 36 {
+                &tx.auth_payload[..tx.auth_payload.len() - 4]
+            } else {
+                &tx.auth_payload[..]
+            };
+            if base == Self::sign(tx).as_slice() {
                 Ok((tx.sender_addr, tx.ots_leaf_index))
+            } else {
+                Err(TxAuthError::InvalidSignature)
+            }
+        }
+
+        fn verify_shield_withdraw_auth(
+            &self,
+            tx: &ValidatedTx,
+            _block_height: u64,
+        ) -> Result<(), TxAuthError> {
+            if tx.auth_payload.ends_with(b"SWOK") {
+                Ok(())
             } else {
                 Err(TxAuthError::InvalidSignature)
             }
@@ -1987,8 +2133,8 @@ mod tests {
         assert_eq!(fp_bal.kind, FraudProofKind::InsufficientBalance);
         assert!(verify_state_fraud_proof::<DefaultFieldSpongeHash256, _>(&fp_bal, &verifier).is_ok());
 
-        // 5. FraudProofKind::ShieldedPoolOverdraw (withdraw 10 VRNM + 1 vern > 10 VRNM locked!)
-        let overdraw = signed_tx(
+        // 5. FraudProofKind::ShieldedPoolOverdraw (authorized withdraw 10 VRNM + 1 vern > 10 VRNM locked!)
+        let mut overdraw = signed_tx(
             TxKind::ShieldWithdraw,
             alice,
             bob,
@@ -1996,12 +2142,38 @@ mod tests {
             0,
             2,
         );
+        overdraw.auth_payload.extend_from_slice(b"SWOK");
         let bad_hdr_pool = make_bad_header(&[overdraw.clone()], hdr1.supply, hdr1.state_root);
         let fp_pool = engine
             .audit_proposed_block(&bad_hdr_pool, &[overdraw], &verifier)
             .unwrap_err();
         assert_eq!(fp_pool.kind, FraudProofKind::ShieldedPoolOverdraw);
         assert!(verify_state_fraud_proof::<DefaultFieldSpongeHash256, _>(&fp_pool, &verifier).is_ok());
+
+        // 5b. C-10 Regression: Unauthenticated ShieldWithdraw (no committee withdrawal auth) MUST
+        // be rejected as InvalidSignature even when shielded_pool_locked has sufficient funds!
+        let charlie = [0x33u8; 32];
+        let unauthorized_withdraw = signed_tx(
+            TxKind::ShieldWithdraw,
+            charlie,
+            charlie,
+            5 * VERN_PER_VRNM,
+            0,
+            0,
+        );
+        let bad_hdr_unauth_w = make_bad_header(
+            &[unauthorized_withdraw.clone()],
+            hdr1.supply,
+            hdr1.state_root,
+        );
+        let fp_unauth_w = engine
+            .audit_proposed_block(&bad_hdr_unauth_w, &[unauthorized_withdraw], &verifier)
+            .unwrap_err();
+        assert_eq!(fp_unauth_w.kind, FraudProofKind::InvalidSignature);
+        assert!(
+            verify_state_fraud_proof::<DefaultFieldSpongeHash256, _>(&fp_unauth_w, &verifier)
+                .is_ok()
+        );
 
         // 6. FraudProofKind::InvalidStateRoot (valid tx, but 99.9% validators lie about post state_root!)
         let valid_tx = signed_tx(TxKind::ExpressTransfer, bob, alice, 1_000, 0, 0);
@@ -2014,19 +2186,21 @@ mod tests {
         assert_eq!(fp_root.kind, FraudProofKind::InvalidStateRoot);
         assert!(verify_state_fraud_proof::<DefaultFieldSpongeHash256, _>(&fp_root, &verifier).is_ok());
 
-        // 7. FraudProofKind::SpdzMacCheaterBlame (cryptographically verified BDOZ blame transcript!)
+        // 7. FraudProofKind::SpdzMacCheaterBlame (C-09: unauthenticated stateless verify MUST FAIL;
+        // culprit-signed verify_authenticated_spdz_blame_proof MUST SUCCEED!)
         let bad_hash = bad_hdr_root.header_hash::<DefaultFieldSpongeHash256>();
         let k = 0x1234_5678_9ABC_DEF1u128;
         let s = 0xFEDC_BA98_7654_3210u128;
         let x_i = 42u128;
         let valid_tag = crate::field::add_mod(crate::field::mul_mod(k, x_i), s);
         let bad_tag = crate::field::add_mod(valid_tag, 1);
+        let tb = encode_verifiable_spdz_bdoz_blame_transcript(bad_hash, k, s, x_i, bad_tag);
         let blame = BlameCertificate::new(
             77,
             Some(9),
             Some(15),
             CheaterReason::PairwiseItMacMismatch,
-            encode_verifiable_spdz_bdoz_blame_transcript(bad_hash, k, s, x_i, bad_tag),
+            tb.clone(),
         );
         let fp_spdz = DeterministicStateEngine::<DefaultFieldSpongeHash256>::build_spdz_blame_fraud_proof(
             hdr1.clone(),
@@ -2034,7 +2208,72 @@ mod tests {
             blame,
         );
         assert_eq!(fp_spdz.kind, FraudProofKind::SpdzMacCheaterBlame);
-        assert!(verify_state_fraud_proof::<DefaultFieldSpongeHash256, _>(&fp_spdz, &verifier).is_ok());
+        // C-09: Stateless unauthenticated verification MUST reject!
+        assert!(verify_state_fraud_proof::<DefaultFieldSpongeHash256, _>(&fp_spdz, &verifier).is_err());
+        // Culprit-signed verification MUST succeed!
+        let culprit_key = crate::safety_finality::HashOtsValidatorKey::from_seed_with_height(
+            9,
+            [0x99; 32],
+            4,
+        );
+        let mut auth_reg = crate::safety_finality::ValidatorAuthRegistry::new();
+        auth_reg.register_public_key(culprit_key.public_key());
+        let blame_msg = spdz_blame_culprit_sign_bytes(&bad_hash, 9, &tb);
+        let culprit_sig = culprit_key.sign_message(&blame_msg);
+        assert!(
+            verify_authenticated_spdz_blame_proof::<DefaultFieldSpongeHash256>(
+                &fp_spdz,
+                9,
+                &culprit_sig,
+                &auth_reg,
+            )
+            .is_ok()
+        );
+
+        // H-22 Regressions: (a) absent unfunded sender InsufficientBalance,
+        // (b) intra-block duplicate nullifier SpentNullifierReplay,
+        // (c) forged bad_header.supply != next_supply.
+        let unfunded_tx = signed_tx(TxKind::ExpressTransfer, charlie, bob, 100, 0, 0);
+        let bad_hdr_unfunded =
+            make_bad_header(&[unfunded_tx.clone()], hdr1.supply, hdr1.state_root);
+        let fp_unfunded = engine
+            .audit_proposed_block(&bad_hdr_unfunded, &[unfunded_tx], &verifier)
+            .unwrap_err();
+        assert_eq!(fp_unfunded.kind, FraudProofKind::InsufficientBalance);
+        assert!(
+            verify_state_fraud_proof::<DefaultFieldSpongeHash256, _>(&fp_unfunded, &verifier)
+                .is_ok(),
+            "H-22(a): unfunded absent-sender InsufficientBalance must verify statelessly"
+        );
+
+        let dup_a = signed_tx(TxKind::ExpressTransfer, bob, alice, 100, 0, 55);
+        let dup_b = signed_tx(TxKind::ExpressTransfer, bob, alice, 100, 0, 55);
+        let bad_hdr_dup =
+            make_bad_header(&[dup_a.clone(), dup_b.clone()], hdr1.supply, hdr1.state_root);
+        let fp_dup = engine
+            .audit_proposed_block(&bad_hdr_dup, &[dup_a, dup_b], &verifier)
+            .unwrap_err();
+        assert_eq!(fp_dup.kind, FraudProofKind::SpentNullifierReplay);
+        assert!(
+            verify_state_fraud_proof::<DefaultFieldSpongeHash256, _>(&fp_dup, &verifier).is_ok(),
+            "H-22(b): intra-block duplicate nullifier replay must verify statelessly"
+        );
+
+        let ok_tx = signed_tx(TxKind::ExpressTransfer, bob, alice, 100, 0, 77);
+        let mut forged_supply = hdr1.supply;
+        forged_supply.express_balances_sum -= 1_000;
+        forged_supply.shielded_pool_locked += 1_000;
+        let bad_hdr_forged_sup =
+            make_bad_header(&[ok_tx.clone()], forged_supply, hdr1.state_root);
+        let fp_forged_sup = engine
+            .audit_proposed_block(&bad_hdr_forged_sup, &[ok_tx], &verifier)
+            .unwrap_err();
+        assert_eq!(fp_forged_sup.kind, FraudProofKind::SupplyInflation);
+        assert!(
+            verify_state_fraud_proof::<DefaultFieldSpongeHash256, _>(&fp_forged_sup, &verifier)
+                .is_ok(),
+            "H-22(c): forged header supply shifting Express to Shielded must verify statelessly"
+        );
 
         // C-23 Regression: arbitrary garbage transcript or matching (honest) tag MUST be rejected!
         let fake_blame = BlameCertificate::new(

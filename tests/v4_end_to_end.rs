@@ -292,8 +292,7 @@ fn test_v4_all_compact_fraud_proofs_bridge_to_universal_cert_under_4096b() {
     assert_eq!(UniversalFraudCert::from_bytes(&b5).unwrap(), c5);
     assert!(c5.verify(&auth).is_ok());
 
-    // 6. FractalShardMesh ShardDeltaFraudProof -> UniversalFraudCert (C-06: offender-signed SDFQ!)
-    let rlc_gamma = 0x1234_5678_9ABC_DEF1u128;
+    // 6. FractalShardMesh ShardDeltaFraudProof -> UniversalFraudCert (C-05/C-06: offender-signed SDFQ!)
     let bad_deltas = vec![
         vernam_rs::fractal_wan_mesh::AccountNetDelta {
             account_id: 1,
@@ -304,13 +303,8 @@ fn test_v4_all_compact_fraud_proofs_bridge_to_universal_cert_under_4096b() {
             net_delta: -400, // +100 supply inflation!
         },
     ];
-    let mut bad_limbs = Vec::new();
-    for d in &bad_deltas {
-        bad_limbs.push(d.account_id as u128);
-        bad_limbs.push(HomomorphicDeltaNetter::signed_to_field(d.net_delta));
-    }
-    let (pows, g8) = vernam_rs::simd_field::precompute_r_pows_8(vernam_rs::field::reduce(rlc_gamma));
-    let bad_digest = vernam_rs::simd_field::horner_stride8_batch_f127(&bad_limbs, &pows, g8);
+    let bad_digest = HomomorphicDeltaNetter::compute_deltas_digest(&bad_deltas);
+    let bad_state_root = HomomorphicDeltaNetter::compute_state_commit(&[0u8; 32], &bad_digest);
     let bad_shard_hdr = vernam_rs::fractal_wan_mesh::ShardCheckpointHeader {
         shard_id: 7,
         flags: 1,
@@ -319,13 +313,14 @@ fn test_v4_all_compact_fraud_proofs_bridge_to_universal_cert_under_4096b() {
         net_delta_count: 2,
         da_k: 8,
         da_n: 12,
-        prev_root: [0u8; 16],
-        new_root: bad_digest.to_le_bytes(),
-        delta_cw_digest: bad_digest.to_le_bytes(),
+        prev_root: [0u8; 32],
+        new_root: bad_state_root,
+        delta_cw_digest: bad_digest,
         rlc_proof_tag: [0u8; 16],
         da_root: [0u8; 32],
         supply_zero_tag: [0u8; 8],
     };
+    let derived_gamma = vernam_rs::fractal_wan_mesh::derive_shard_rlc_gamma(&bad_shard_hdr);
     let shard_fp = ShardDeltaFraudProof {
         bad_header: bad_shard_hdr,
         claimed_supply_sum_mod_p: 100,
@@ -336,7 +331,7 @@ fn test_v4_all_compact_fraud_proofs_bridge_to_universal_cert_under_4096b() {
         vkeys[&10].sign_message(&sd_msg),
         vkeys[&11].sign_message(&sd_msg),
     ];
-    let c6 = bridge_shard_delta_fraud_to_universal_cert(&shard_fp, rlc_gamma, &sd_sigs, &auth)
+    let c6 = bridge_shard_delta_fraud_to_universal_cert(&shard_fp, derived_gamma, &sd_sigs, &auth)
         .unwrap();
     let b6 = c6.to_bytes().unwrap();
     assert_eq!(c6.kind, UniversalFraudKind::ShardDeltaFraud);
@@ -417,10 +412,18 @@ fn test_v4_glass_break_plan_to_epoch_ratchet_spdz_handover() {
 #[test]
 fn test_v4_fractal_mesh_rs_da_and_per_shard_1_vern_fee_market() {
     // 1. FractalShardMesh + HomomorphicDeltaNetter + RsErasureDa (8, 12) exact recovery.
+    // B-02: Honest 3x proposer fanout + client ingress + 1,024-shard DAS accounting:
+    // 1,000,000 TPS/shard across 1,024 shards honestly exceeds a 1 Gbps VPS NIC, whereas
+    // a 128-shard / 100k TPS/shard deployment fits comfortably inside 1 Gbps.
     let mesh = FractalShardMesh::new(1_024, 8, 12).unwrap();
-    let budget = mesh.evaluate_wan_budget(1_000_000.0, 16.0);
+    let budget = mesh.evaluate_wan_budget(1_000_000.0, 48.0);
     assert!(budget.projected_global_wan_tps >= 1_000_000_000.0);
-    assert!(budget.fits_1gbps_commodity_vps);
+    assert!(budget.das_sampling_mbps > 500.0);
+    assert!(!budget.fits_1gbps_commodity_vps);
+
+    let mesh_1g = FractalShardMesh::new(128, 8, 12).unwrap();
+    let budget_1g = mesh_1g.evaluate_wan_budget(100_000.0, 48.0);
+    assert!(budget_1g.fits_1gbps_commodity_vps);
 
     let da = RsErasureDa::new(8, 12).unwrap();
     let data = b"Vernam v4.0 Fractal WAN Reed-Solomon Data Availability Shred Payload!".repeat(8);

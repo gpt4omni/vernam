@@ -694,6 +694,10 @@ pub struct TestnetState {
     persisted_uss_shares: BTreeMap<([u8; 32], u64), Vec<u8>>,
     /// Crash-safe set of burned USS slots persisted in `aux_state.bin` (H-21).
     persisted_burned_uss: BTreeSet<([u8; 32], u64)>,
+    /// Anti-replay set of authenticated `/pop/commit` signing digests (C-02, persisted in `aux_state.bin`).
+    used_pop_commit_digests: BTreeSet<[u8; 32]>,
+    /// Anti-replay set of authenticated `/pop/submit` signing digests (C-02, persisted in `aux_state.bin`).
+    used_pop_submit_digests: BTreeSet<[u8; 32]>,
     /// Most recent storage persistence error, if any (H-21: never silently swallow errors).
     pub last_persist_error: Option<String>,
 }
@@ -863,14 +867,18 @@ impl TestnetState {
         let mut restored_spent_leaves: Vec<(VernamAddress, u32, [u8; 32])> = Vec::new();
         let mut restored_uss_shares: BTreeMap<([u8; 32], u64), Vec<u8>> = BTreeMap::new();
         let mut restored_burned_uss: BTreeSet<([u8; 32], u64)> = BTreeSet::new();
+        let mut restored_pop_replay = PopReplayRegistry::default();
+        let mut restored_used_commit_digests: BTreeSet<[u8; 32]> = BTreeSet::new();
+        let mut restored_used_submit_digests: BTreeSet<[u8; 32]> = BTreeSet::new();
         let mut spent_leaf_registry = SpentLeafRegistry::default();
         let mut uss_verifier_store =
             UssVerifierKeyStore::new(1).expect("valid verifier_x = 1 for TestnetState");
         let mut difficulty_controller = NetworkDifficultyController::testnet_default();
 
-        // H-21: Restore full MAC-authenticated auxiliary state (TokenomicsEngine, LWMA-1 difficulty,
-        // Emergency Safety Freeze + slashed equivocators, address_balances, spent_leaf_registry,
-        // and uss_verifier_store) from `CrashSafeChainStore`'s `aux_state.bin`!
+        // H-21 & M-21: Restore full MAC-authenticated auxiliary state (TokenomicsEngine, LWMA-1
+        // difficulty, Emergency Safety Freeze + slashed equivocators, address_balances,
+        // spent_leaf_registry, uss_verifier_store, pop_replay_registry, and PoP replay digests)
+        // from `CrashSafeChainStore`'s `aux_state.bin`!
         if let Some(ref aux_bytes) = loaded_aux_opt {
             let aux = decode_testnet_aux_state(aux_bytes)?;
             tokenomics = aux.tokenomics;
@@ -896,6 +904,11 @@ impl TestnetState {
             }
             restored_uss_shares = aux.uss_shares;
             restored_burned_uss = aux.burned_uss;
+            if let Some(reg) = aux.pop_replay_registry {
+                restored_pop_replay = reg;
+            }
+            restored_used_commit_digests = aux.used_pop_commit_digests;
+            restored_used_submit_digests = aux.used_pop_submit_digests;
         }
 
         // H-21: Reconcile any uncompacted WAL delta events after the latest snapshot.
@@ -946,7 +959,7 @@ impl TestnetState {
             beaver_pool,
             qkd_channel,
             tokenomics,
-            pop_replay_registry: PopReplayRegistry::default(),
+            pop_replay_registry: restored_pop_replay,
             wot_registry,
             auth_keys: AccountAuthKeyBook::default(),
             pending_pop_commits: BTreeMap::new(),
@@ -980,6 +993,8 @@ impl TestnetState {
             persisted_spent_leaves: restored_spent_leaves,
             persisted_uss_shares: restored_uss_shares,
             persisted_burned_uss: restored_burned_uss,
+            used_pop_commit_digests: restored_used_commit_digests,
+            used_pop_submit_digests: restored_used_submit_digests,
             last_persist_error: None,
         };
 
@@ -1140,15 +1155,18 @@ impl TestnetState {
     fn encode_aux_state(&self) -> Vec<u8> {
         let tok_bytes = self.tokenomics.to_bytes();
         let diff_bytes = self.difficulty_controller.to_bytes();
+        let pop_replay_bytes = self.pop_replay_registry.to_bytes();
         let fs = self.finality_guard.freeze_status();
         let reason_bytes = fs.reason.as_deref().unwrap_or("").as_bytes();
         let mut out = Vec::with_capacity(
-            64 + tok_bytes.len()
+            96 + tok_bytes.len()
                 + diff_bytes.len()
+                + pop_replay_bytes.len()
                 + self.address_balances.len() * 40
-                + self.persisted_spent_leaves.len() * 68,
+                + self.persisted_spent_leaves.len() * 68
+                + (self.used_pop_commit_digests.len() + self.used_pop_submit_digests.len()) * 32,
         );
-        out.extend_from_slice(b"VTNAUX01");
+        out.extend_from_slice(b"VTNAUX02");
         out.extend_from_slice(&(tok_bytes.len() as u32).to_le_bytes());
         out.extend_from_slice(&tok_bytes);
         out.extend_from_slice(&(diff_bytes.len() as u32).to_le_bytes());
@@ -1182,6 +1200,16 @@ impl TestnetState {
         for (acct, slot_id) in &self.persisted_burned_uss {
             out.extend_from_slice(acct);
             out.extend_from_slice(&slot_id.to_le_bytes());
+        }
+        out.extend_from_slice(&(pop_replay_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&pop_replay_bytes);
+        out.extend_from_slice(&(self.used_pop_commit_digests.len() as u32).to_le_bytes());
+        for d in &self.used_pop_commit_digests {
+            out.extend_from_slice(d);
+        }
+        out.extend_from_slice(&(self.used_pop_submit_digests.len() as u32).to_le_bytes());
+        for d in &self.used_pop_submit_digests {
+            out.extend_from_slice(d);
         }
         out
     }
@@ -2476,11 +2504,116 @@ fn is_ssrf_blocked_host(host: &str) -> bool {
     false
 }
 
-/// Extract a `/24` (IPv4) or `/48` (IPv6) eclipse-defense subnet key for `addr`, returning `None`
-/// for loopback addresses (`127.0.0.0/8`, `::1`, `localhost`) so local multi-node tests stay unaffected.
+/// Canonical SHA3-256 signing digest for `POST /pop/commit` (`VRNM_HTTP_POP_COMMIT_V2`, C-02).
+/// Cryptographically binds `validator_id`, `epoch`, `pad_pages_mined`, `beaver_triples_mined`,
+/// `commit_r`, `commit_s`, `batch_commitment`, and `beaver_commitment`.
+#[allow(clippy::too_many_arguments)]
+pub fn pop_http_commit_sign_bytes(
+    validator_id: u64,
+    epoch: u64,
+    pad_pages_mined: usize,
+    beaver_triples_mined: usize,
+    commit_r: u128,
+    commit_s: u128,
+    batch_commitment: &[u8; 16],
+    beaver_commitment: &[u8; 16],
+) -> [u8; 32] {
+    domain_digest_256(
+        b"VRNM_HTTP_POP_COMMIT_V2",
+        &[
+            &validator_id.to_le_bytes(),
+            &epoch.to_le_bytes(),
+            &(pad_pages_mined as u64).to_le_bytes(),
+            &(beaver_triples_mined as u64).to_le_bytes(),
+            &commit_r.to_le_bytes(),
+            &commit_s.to_le_bytes(),
+            batch_commitment,
+            beaver_commitment,
+        ],
+    )
+}
+
+/// Canonical SHA3-256 signing digest for `POST /pop/submit` (`VRNM_HTTP_POP_SUBMIT_V2`, C-02, H-29).
+/// Cryptographically binds EVERY field of the PoP submission including `pad_pages_mined`,
+/// `beaver_triples_mined`, `payout_address`, `difficulty_nonce`, all audited pad samples,
+/// sacrificed Beaver triple, QKD telemetry, and counterparty receipt MAC.
+#[allow(clippy::too_many_arguments)]
+pub fn pop_http_submit_sign_bytes(
+    validator_id: u64,
+    epoch: u64,
+    pad_pages_mined: usize,
+    beaver_triples_mined: usize,
+    audited_pad_index: u64,
+    audited_triple_index: u64,
+    raw_samples: &[Vec<u8>],
+    sacrificed_a: u128,
+    sacrificed_b: u128,
+    sacrificed_c: u128,
+    page_digests: &[u128],
+    batch_commitment: &[u8; 16],
+    sample_commitment_tag: &[u8; 16],
+    challenged_slots_tag: &[u8; 16],
+    qber_bits: u64,
+    sifted_bits: u64,
+    decoy_ratio_bits: u64,
+    y1_bits: u64,
+    counterparty_id: u64,
+    pages_commitment_digest: u128,
+    counterparty_mac: &[u8; 16],
+    blocks_finalized: u64,
+    pss_refreshes_completed: u64,
+    raw_payout_str: &str,
+    diff_nonce_opt: Option<u64>,
+) -> [u8; 32] {
+    let mut submit_preimage = Vec::with_capacity(560);
+    submit_preimage.extend_from_slice(b"VRNM_HTTP_POP_SUBMIT_V2");
+    submit_preimage.extend_from_slice(&validator_id.to_le_bytes());
+    submit_preimage.extend_from_slice(&epoch.to_le_bytes());
+    submit_preimage.extend_from_slice(&(pad_pages_mined as u64).to_le_bytes());
+    submit_preimage.extend_from_slice(&(beaver_triples_mined as u64).to_le_bytes());
+    submit_preimage.extend_from_slice(&audited_pad_index.to_le_bytes());
+    submit_preimage.extend_from_slice(&audited_triple_index.to_le_bytes());
+    submit_preimage.extend_from_slice(&(raw_samples.len() as u64).to_le_bytes());
+    for s in raw_samples {
+        submit_preimage.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        submit_preimage.extend_from_slice(s);
+    }
+    submit_preimage.extend_from_slice(&sacrificed_a.to_le_bytes());
+    submit_preimage.extend_from_slice(&sacrificed_b.to_le_bytes());
+    submit_preimage.extend_from_slice(&sacrificed_c.to_le_bytes());
+    submit_preimage.extend_from_slice(&(page_digests.len() as u64).to_le_bytes());
+    for d in page_digests {
+        submit_preimage.extend_from_slice(&d.to_le_bytes());
+    }
+    submit_preimage.extend_from_slice(batch_commitment);
+    submit_preimage.extend_from_slice(sample_commitment_tag);
+    submit_preimage.extend_from_slice(challenged_slots_tag);
+    submit_preimage.extend_from_slice(&qber_bits.to_le_bytes());
+    submit_preimage.extend_from_slice(&sifted_bits.to_le_bytes());
+    submit_preimage.extend_from_slice(&decoy_ratio_bits.to_le_bytes());
+    submit_preimage.extend_from_slice(&y1_bits.to_le_bytes());
+    submit_preimage.extend_from_slice(&counterparty_id.to_le_bytes());
+    submit_preimage.extend_from_slice(&pages_commitment_digest.to_le_bytes());
+    submit_preimage.extend_from_slice(counterparty_mac);
+    submit_preimage.extend_from_slice(&blocks_finalized.to_le_bytes());
+    submit_preimage.extend_from_slice(&pss_refreshes_completed.to_le_bytes());
+    submit_preimage.extend_from_slice(&(raw_payout_str.len() as u64).to_le_bytes());
+    submit_preimage.extend_from_slice(raw_payout_str.as_bytes());
+    submit_preimage.extend_from_slice(&diff_nonce_opt.unwrap_or(0).to_le_bytes());
+    submit_preimage.push(u8::from(diff_nonce_opt.is_some()));
+    crate::keccak::sha3_256(&submit_preimage)
+}
+
+/// Extract a `/24` (IPv4) or `/48` (IPv6) eclipse-defense subnet key for `addr`, resolving DNS
+/// hostnames to canonical IPs before bucketing (H-31) and returning `None` for loopback.
 fn peer_subnet_key(addr: &str) -> Option<PeerSubnetKey> {
     let (host, _) = parse_peer_host_port(addr).ok()?;
-    if let Ok(ip) = host.parse::<IpAddr>() {
+    if let Some(ip) = host
+        .parse::<IpAddr>()
+        .ok()
+        .map(crate::p2p_mesh::canonicalize_ip)
+        .or_else(|| crate::p2p_mesh::resolve_peer_ip(addr))
+    {
         return match ip {
             IpAddr::V4(v4) => {
                 if v4.is_loopback() {
@@ -2493,13 +2626,6 @@ fn peer_subnet_key(addr: &str) -> Option<PeerSubnetKey> {
             IpAddr::V6(v6) => {
                 if v6.is_loopback() {
                     None
-                } else if let Some(mapped) = v6.to_ipv4_mapped() {
-                    if mapped.is_loopback() {
-                        None
-                    } else {
-                        let o = mapped.octets();
-                        Some(PeerSubnetKey::V4([o[0], o[1], o[2]]))
-                    }
                 } else {
                     let s = v6.segments();
                     Some(PeerSubnetKey::V6([s[0], s[1], s[2]]))
@@ -2628,11 +2754,19 @@ struct DecodedTestnetAuxState {
     spent_leaves: Vec<(VernamAddress, u32, [u8; 32])>,
     uss_shares: BTreeMap<([u8; 32], u64), Vec<u8>>,
     burned_uss: BTreeSet<([u8; 32], u64)>,
+    pop_replay_registry: Option<PopReplayRegistry>,
+    used_pop_commit_digests: BTreeSet<[u8; 32]>,
+    used_pop_submit_digests: BTreeSet<[u8; 32]>,
 }
 
 fn decode_testnet_aux_state(bytes: &[u8]) -> Result<DecodedTestnetAuxState, String> {
-    if bytes.len() < 16 || &bytes[0..8] != b"VTNAUX01" {
-        return Err("invalid aux_state.bin magic/length".to_string());
+    if bytes.len() < 16 {
+        return Err("invalid aux_state.bin length".to_string());
+    }
+    let is_v2 = &bytes[0..8] == b"VTNAUX02";
+    let is_v1 = &bytes[0..8] == b"VTNAUX01";
+    if !is_v2 && !is_v1 {
+        return Err("invalid aux_state.bin magic".to_string());
     }
     let mut off = 8usize;
     let read_u32 = |o: &mut usize| -> Result<u32, String> {
@@ -2731,6 +2865,30 @@ fn decode_testnet_aux_state(bytes: &[u8]) -> Result<DecodedTestnetAuxState, Stri
         burned_uss.insert((acct, slot_id));
     }
 
+    let mut pop_replay_registry = None;
+    let mut used_pop_commit_digests = BTreeSet::new();
+    let mut used_pop_submit_digests = BTreeSet::new();
+    if is_v2 {
+        let replay_len = read_u32(&mut off)? as usize;
+        let replay_slice = read_slice(&mut off, replay_len)?;
+        pop_replay_registry = Some(
+            PopReplayRegistry::from_bytes(replay_slice)
+                .map_err(|e| format!("failed to restore PopReplayRegistry: {e}"))?,
+        );
+        let commit_cnt = read_u32(&mut off)? as usize;
+        for _ in 0..commit_cnt {
+            let mut d = [0u8; 32];
+            d.copy_from_slice(read_slice(&mut off, 32)?);
+            used_pop_commit_digests.insert(d);
+        }
+        let submit_cnt = read_u32(&mut off)? as usize;
+        for _ in 0..submit_cnt {
+            let mut d = [0u8; 32];
+            d.copy_from_slice(read_slice(&mut off, 32)?);
+            used_pop_submit_digests.insert(d);
+        }
+    }
+
     if off != bytes.len() {
         return Err("trailing bytes in aux_state.bin".to_string());
     }
@@ -2744,6 +2902,9 @@ fn decode_testnet_aux_state(bytes: &[u8]) -> Result<DecodedTestnetAuxState, Stri
         spent_leaves,
         uss_shares,
         burned_uss,
+        pop_replay_registry,
+        used_pop_commit_digests,
+        used_pop_submit_digests,
     })
 }
 
@@ -3109,7 +3270,7 @@ impl TestnetServer {
     pub fn set_rate_limit(&self, max_requests_per_sec: u32) {
         self.rate_limiter
             .lock()
-            .expect("rate limiter mutex poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .set_limit(max_requests_per_sec);
     }
 
@@ -3130,7 +3291,7 @@ impl TestnetServer {
             Ok(sa) => self
                 .rate_limiter
                 .lock()
-                .expect("rate limiter mutex poisoned")
+                .unwrap_or_else(|e| e.into_inner())
                 .allow(sa.ip()),
             Err(_) => true,
         };
@@ -3271,6 +3432,32 @@ impl TestnetServer {
                 let height = parse_json_u64(&req.body, "height").unwrap_or(0);
                 let pop_score = parse_json_u64(&req.body, "pop_score").unwrap_or(100);
                 let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                // H-31: In hardened mode, resolve hostnames via DNS and block RFC1918 / ULA /
+                // loopback / metadata IPs BEFORE peer admission and subnet-diversity checks!
+                if guard.hardened_mode {
+                    if let Ok(ip) = host.parse::<IpAddr>() {
+                        if crate::p2p_node::is_ssrf_blocked_ip_with_policy(ip, true) {
+                            return HttpResponse::err_json(
+                                400,
+                                "Bad Request",
+                                "SSRF protection: private/loopback/metadata IP blocked in hardened mode",
+                            );
+                        }
+                    } else if let Err(msg) =
+                        crate::p2p_node::resolve_seed_addrs_with_policy(trimmed, true)
+                    {
+                        return HttpResponse::err_json(400, "Bad Request", &msg);
+                    }
+                } else if host.parse::<IpAddr>().is_err()
+                    && let Some(resolved_ip) = crate::p2p_mesh::resolve_peer_ip(trimmed)
+                    && crate::p2p_node::is_ssrf_blocked_ip(resolved_ip)
+                {
+                    return HttpResponse::err_json(
+                        400,
+                        "Bad Request",
+                        "SSRF protection: hostname resolved to blocked metadata/link-local IP",
+                    );
+                }
                 let self_adv = std::env::var("VRNM_ADVERTISE")
                     .ok()
                     .filter(|s| !s.is_empty())
@@ -3752,12 +3939,31 @@ impl TestnetServer {
                 };
 
                 let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.finality_guard.is_safety_frozen() {
+                    return HttpResponse::err_json(
+                        503,
+                        "Service Unavailable",
+                        "chain halted under Emergency Safety Freeze; /pop/commit suspended",
+                    );
+                }
                 let current_epoch = guard.tokenomics.current_epoch();
                 if current_epoch != epoch {
                     return HttpResponse::err_json(
                         400,
                         "Bad Request",
                         "epoch advanced during beacon round; retry POST /pop/commit",
+                    );
+                }
+                // C-02: Prevent replaying or overwriting an already-pending PoP commitment session
+                // for the same `(validator_id, epoch)`.
+                if let Some((pending_ep, _, _, _, _, _)) =
+                    guard.pending_pop_commits.get(&validator_id)
+                    && *pending_ep == epoch
+                {
+                    return HttpResponse::err_json(
+                        409,
+                        "Conflict",
+                        "pending PoP commitment already exists for validator in active epoch",
                     );
                 }
                 let beacon_gamma = match guard.current_epoch_beacon {
@@ -3842,22 +4048,29 @@ impl TestnetServer {
                     beaver_commitment,
                 };
 
-                // C-12 & H-20: Bind `epoch` + `beaver_commitment` into validator_sig_hex whenever
-                // hardened_mode OR validator has a registered OTS key, AND NEVER leak `peer_key_r`/`peer_key_s`!
+                // C-02 & H-20: Bind `epoch`, `pad_pages_mined`, `beaver_triples_mined`,
+                // `commit_r`, `commit_s`, `batch_commitment`, and `beaver_commitment` into
+                // `validator_sig_hex`, reject replayed commit digests, and NEVER leak peer keys!
                 let require_pop_auth = guard.hardened_mode
                     || guard.validator_auth_registry.has_validator(validator_id);
                 if require_pop_auth {
-                    let commit_msg = domain_digest_256(
-                        b"VRNM_HTTP_POP_COMMIT_V2",
-                        &[
-                            &validator_id.to_le_bytes(),
-                            &epoch.to_le_bytes(),
-                            &commit_r.to_le_bytes(),
-                            &commit_s.to_le_bytes(),
-                            &batch_commitment,
-                            &beaver_commitment,
-                        ],
+                    let commit_msg = pop_http_commit_sign_bytes(
+                        validator_id,
+                        epoch,
+                        pad_pages_mined,
+                        beaver_triples_mined,
+                        commit_r,
+                        commit_s,
+                        &batch_commitment,
+                        &beaver_commitment,
                     );
+                    if guard.used_pop_commit_digests.contains(&commit_msg) {
+                        return HttpResponse::err_json(
+                            401,
+                            "Unauthorized",
+                            "replayed /pop/commit signature rejected",
+                        );
+                    }
                     let sig_ok = parse_json_str(&req.body, "validator_sig_hex")
                         .and_then(|s| decode_hex_bytes(&s))
                         .is_some_and(|sig_bytes| {
@@ -3877,6 +4090,7 @@ impl TestnetServer {
                             "missing or invalid validator signature ('validator_sig_hex') on /pop/commit",
                         );
                     }
+                    guard.used_pop_commit_digests.insert(commit_msg);
                 }
 
                 let current_diff = guard.difficulty_controller.current_difficulty();
@@ -4232,48 +4446,73 @@ impl TestnetServer {
                 let diff_nonce_opt = parse_json_u64(&req.body, "difficulty_nonce");
 
                 let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                // C-12 & H-20: Bind EVERY submission field (including payout_address,
-                // difficulty_nonce, sacrificed_triple, ALL audited_pad_samples, QKD telemetry,
-                // and counterparty_mac) into validator_sig_hex BEFORE removing session or slashing!
+                // M-20: Block PoP settlement while Emergency Safety Freeze is active!
+                if guard.finality_guard.is_safety_frozen() {
+                    return HttpResponse::err_json(
+                        503,
+                        "Service Unavailable",
+                        "chain halted under Emergency Safety Freeze; /pop/submit suspended",
+                    );
+                }
+                let Some((committed_pages, committed_triples)) = guard
+                    .pending_pop_commits
+                    .get(&validator_id)
+                    .map(|(_, _, _, c, _, _)| (c.pad_pages_mined, c.beaver_triples_mined))
+                else {
+                    return HttpResponse::err_json(
+                        400,
+                        "Bad Request",
+                        "no pending PoP commitment session for validator_id; call POST /pop/commit first",
+                    );
+                };
+                let pad_pages_mined = parse_json_u64(&req.body, "pad_pages_mined")
+                    .map(|v| v as usize)
+                    .unwrap_or(committed_pages);
+                let beaver_triples_mined = parse_json_u64(&req.body, "beaver_triples_mined")
+                    .map(|v| v as usize)
+                    .unwrap_or(committed_triples);
+
+                // C-02 & H-29: Bind EVERY submission field (including pad_pages_mined,
+                // beaver_triples_mined, payout_address, difficulty_nonce, sacrificed_triple,
+                // ALL audited_pad_samples, QKD telemetry, and counterparty_mac) into
+                // validator_sig_hex BEFORE removing session or slashing!
                 let require_pop_auth = guard.hardened_mode
                     || guard.validator_auth_registry.has_validator(validator_id);
                 if require_pop_auth {
-                    let mut submit_preimage = Vec::with_capacity(512);
-                    submit_preimage.extend_from_slice(b"VRNM_HTTP_POP_SUBMIT_V2");
-                    submit_preimage.extend_from_slice(&validator_id.to_le_bytes());
-                    submit_preimage.extend_from_slice(&epoch.to_le_bytes());
-                    submit_preimage.extend_from_slice(&audited_pad_index_u64.to_le_bytes());
-                    submit_preimage.extend_from_slice(&audited_triple_index_u64.to_le_bytes());
-                    submit_preimage.extend_from_slice(&(raw_samples.len() as u64).to_le_bytes());
-                    for s in &raw_samples {
-                        submit_preimage.extend_from_slice(&(s.len() as u64).to_le_bytes());
-                        submit_preimage.extend_from_slice(s);
+                    let submit_msg = pop_http_submit_sign_bytes(
+                        validator_id,
+                        epoch,
+                        pad_pages_mined,
+                        beaver_triples_mined,
+                        audited_pad_index_u64,
+                        audited_triple_index_u64,
+                        &raw_samples,
+                        sacrificed_a,
+                        sacrificed_b,
+                        sacrificed_c,
+                        &page_digests,
+                        &batch_commitment,
+                        &sample_commitment_tag,
+                        &challenged_slots_tag,
+                        qber_bits,
+                        sifted_bits_u64,
+                        decoy_ratio_bits,
+                        y1_bits,
+                        counterparty_id,
+                        pages_commitment_digest,
+                        &counterparty_mac,
+                        blocks_finalized,
+                        pss_refreshes_completed,
+                        &raw_payout_str,
+                        diff_nonce_opt,
+                    );
+                    if guard.used_pop_submit_digests.contains(&submit_msg) {
+                        return HttpResponse::err_json(
+                            401,
+                            "Unauthorized",
+                            "replayed /pop/submit signature rejected without slashing",
+                        );
                     }
-                    submit_preimage.extend_from_slice(&sacrificed_a.to_le_bytes());
-                    submit_preimage.extend_from_slice(&sacrificed_b.to_le_bytes());
-                    submit_preimage.extend_from_slice(&sacrificed_c.to_le_bytes());
-                    submit_preimage.extend_from_slice(&(page_digests.len() as u64).to_le_bytes());
-                    for d in &page_digests {
-                        submit_preimage.extend_from_slice(&d.to_le_bytes());
-                    }
-                    submit_preimage.extend_from_slice(&batch_commitment);
-                    submit_preimage.extend_from_slice(&sample_commitment_tag);
-                    submit_preimage.extend_from_slice(&challenged_slots_tag);
-                    submit_preimage.extend_from_slice(&qber_bits.to_le_bytes());
-                    submit_preimage.extend_from_slice(&sifted_bits_u64.to_le_bytes());
-                    submit_preimage.extend_from_slice(&decoy_ratio_bits.to_le_bytes());
-                    submit_preimage.extend_from_slice(&y1_bits.to_le_bytes());
-                    submit_preimage.extend_from_slice(&counterparty_id.to_le_bytes());
-                    submit_preimage.extend_from_slice(&pages_commitment_digest.to_le_bytes());
-                    submit_preimage.extend_from_slice(&counterparty_mac);
-                    submit_preimage.extend_from_slice(&blocks_finalized.to_le_bytes());
-                    submit_preimage.extend_from_slice(&pss_refreshes_completed.to_le_bytes());
-                    submit_preimage.extend_from_slice(&(raw_payout_str.len() as u64).to_le_bytes());
-                    submit_preimage.extend_from_slice(raw_payout_str.as_bytes());
-                    submit_preimage.extend_from_slice(&diff_nonce_opt.unwrap_or(0).to_le_bytes());
-                    submit_preimage.push(u8::from(diff_nonce_opt.is_some()));
-                    let submit_msg = crate::keccak::sha3_256(&submit_preimage);
-
                     let sig_ok = parse_json_str(&req.body, "validator_sig_hex")
                         .and_then(|s| decode_hex_bytes(&s))
                         .is_some_and(|sig_bytes| {
@@ -4293,6 +4532,7 @@ impl TestnetServer {
                             "missing or invalid validator signature ('validator_sig_hex') on /pop/submit (rejected without slashing)",
                         );
                     }
+                    guard.used_pop_submit_digests.insert(submit_msg);
                 }
                 let Some((
                     session_epoch,
@@ -4335,13 +4575,6 @@ impl TestnetServer {
                         );
                     }
                 };
-
-                let pad_pages_mined = parse_json_u64(&req.body, "pad_pages_mined")
-                    .map(|v| v as usize)
-                    .unwrap_or(commitment.pad_pages_mined);
-                let beaver_triples_mined = parse_json_u64(&req.body, "beaver_triples_mined")
-                    .map(|v| v as usize)
-                    .unwrap_or(commitment.beaver_triples_mined);
 
                 let resolved_slots = challenge.resolve_pad_indices(commitment.pad_pages_mined);
                 let mut audited_pad_samples = Vec::with_capacity(raw_samples.len());
@@ -4514,9 +4747,12 @@ impl TestnetServer {
                             .pending_pop_commits
                             .retain(|_, (ep, _, _, _, _, _)| *ep > settlement.epoch);
 
-                        // Update LWMA-1 network difficulty on every verified PoP round.
-                        let next_difficulty =
-                            guard.difficulty_controller.record_solve(now_unix_secs());
+                        // Update LWMA-1 network difficulty on every verified PoP round (H-28).
+                        let now_ts = now_unix_secs();
+                        let next_difficulty = guard
+                            .difficulty_controller
+                            .record_solve_validated(now_ts, now_ts)
+                            .unwrap_or_else(|_| guard.difficulty_controller.current_difficulty());
 
                         // C-12 & L-21: Credit ONLY this settled epoch's earned reward (never sweeping
                         // unrelated prior validator reward balances!), using checked_add.
@@ -4863,16 +5099,22 @@ impl TestnetServer {
                 if let Err(resp) = check_api_auth(req) {
                     return resp;
                 }
-                if !state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .allow_dev_epoch_refresh
                 {
-                    return HttpResponse::err_json(
-                        403,
-                        "Forbidden",
-                        "manual /epoch/refresh is disabled in hardened mode; epochs advance autonomously via verified consensus/PoP",
-                    );
+                    let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.finality_guard.is_safety_frozen() {
+                        return HttpResponse::err_json(
+                            503,
+                            "Service Unavailable",
+                            "chain halted under Emergency Safety Freeze; /epoch/refresh suspended",
+                        );
+                    }
+                    if !guard.allow_dev_epoch_refresh {
+                        return HttpResponse::err_json(
+                            403,
+                            "Forbidden",
+                            "manual /epoch/refresh is disabled in hardened mode; epochs advance autonomously via verified consensus/PoP",
+                        );
+                    }
                 }
                 // Run the live BB84 + Decoy-State QKD link check OUTSIDE the state mutex so
                 // concurrent /health and /status probes never stall.
@@ -5176,21 +5418,14 @@ impl TestnetServer {
                             spent_leaf_registry,
                             ..
                         } = &mut *guard;
-                        // C-17: HybridDual and ItUss MUST NEVER downgrade when USS slots are absent!
-                        let uss_opt = if uss_verifier_store
-                            .remaining_slots(*signed.tx.sender.as_bytes())
-                            > 0
-                            || matches!(
-                                signed.auth_tier(),
-                                crate::ots_sig::AuthTier::ItUss
-                                    | crate::ots_sig::AuthTier::HybridDual
-                            )
-                        {
-                            Some(uss_verifier_store)
-                        } else {
-                            None
-                        };
-                        signed.verify_full(chain_id, height, uss_opt, Some(spent_leaf_registry))
+                        // H-02: Always pass `Some(uss_verifier_store)` unconditionally so enrolled
+                        // HybridDual/ItUss accounts can NEVER silently downgrade to OtsHash!
+                        signed.verify_full(
+                            chain_id,
+                            height,
+                            Some(uss_verifier_store),
+                            Some(spent_leaf_registry),
+                        )
                     };
                     if let Err(e) = verify_res {
                         return HttpResponse::err_json(
@@ -7489,16 +7724,15 @@ mod tests {
         );
         assert_eq!(r_anon_commit.status_code, 401, "unauthenticated /pop/commit must return 401");
 
-        let commit_msg = domain_digest_256(
-            b"VRNM_HTTP_POP_COMMIT_V2",
-            &[
-                &0u64.to_le_bytes(),
-                &0u64.to_le_bytes(),
-                &commit_r.to_le_bytes(),
-                &commit_s.to_le_bytes(),
-                &commit0.batch_commitment,
-                &commit0.beaver_commitment,
-            ],
+        let commit_msg = pop_http_commit_sign_bytes(
+            0,
+            0,
+            commit0.pad_pages_mined,
+            commit0.beaver_triples_mined,
+            commit_r,
+            commit_s,
+            &commit0.batch_commitment,
+            &commit0.beaver_commitment,
         );
         let sig_commit = k0.sign_message(&commit_msg);
         let sig_commit_hex: String = sig_commit
@@ -8054,5 +8288,150 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_c02_pop_duplicate_commit_and_pad_pages_tamper_zero_slash() {
+        let mut st = TestnetState::new(TestnetConfig::default()).unwrap();
+        st.enable_hardened_mode();
+        let k0 = crate::safety_finality::HashOtsValidatorKey::from_seed_with_height(0, [0x71; 32], 5);
+        st.validator_auth_registry.register_public_key(k0.public_key());
+        let state = Arc::new(Mutex::new(st));
+
+        let mut batch0 = PopMiner::mine_pad_batch(0, 8, 8).unwrap();
+        let commit_r = random_nonzero_field_elem();
+        let commit_s = random_field_elem();
+        let commit0 = PopMiner::commit_batch(&batch0, commit_r, commit_s);
+        let commit_msg = pop_http_commit_sign_bytes(
+            0,
+            0,
+            commit0.pad_pages_mined,
+            commit0.beaver_triples_mined,
+            commit_r,
+            commit_s,
+            &commit0.batch_commitment,
+            &commit0.beaver_commitment,
+        );
+        let sig_commit = k0.sign_message(&commit_msg);
+        let sig_hex: String = sig_commit
+            .ots_sig_bytes
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let base_commit = format_pop_commit_body(&commit0);
+        let signed_commit = format!(
+            "{},\"validator_sig_hex\":\"{}\"}}",
+            &base_commit[..base_commit.len() - 1],
+            sig_hex
+        );
+
+        let r1 = TestnetServer::route_request(
+            &state,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/pop/commit".into(),
+                body: signed_commit.clone(),
+                auth_header: None,
+            },
+        );
+        assert_eq!(r1.status_code, 200, "first signed /pop/commit failed: {}", r1.body);
+
+        // C-02: Replaying or overwriting an already-pending /pop/commit in the active epoch MUST return 409!
+        let r_dup = TestnetServer::route_request(
+            &state,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/pop/commit".into(),
+                body: signed_commit,
+                auth_header: None,
+            },
+        );
+        assert_eq!(
+            r_dup.status_code, 409,
+            "C-02: duplicate /pop/commit must return 409 Conflict: {}",
+            r_dup.body
+        );
+
+        // C-02: Tampering `pad_pages_mined` on a signed `/pop/submit` MUST return 401 with ZERO slashing!
+        let bond_before = state.lock().unwrap().tokenomics.vault(0).unwrap().bond;
+        let challenge = {
+            let g = state.lock().unwrap();
+            g.pending_pop_commits.get(&0).unwrap().4.clone()
+        };
+        let proof = PopMiner::answer_challenge(&mut batch0, &challenge);
+        let rcpt = BilateralDeliveryReceipt::issue_from_peer_pages(
+            0,
+            1,
+            0,
+            &batch0.pad_pages,
+            8,
+            commit_r,
+            batch0.qkd_telemetry,
+            &PeerReceiptKey::generate(),
+        );
+        let raw_samples: Vec<Vec<u8>> = proof
+            .audited_pad_samples
+            .iter()
+            .map(|(_, s)| s.clone())
+            .collect();
+        let submit_msg = pop_http_submit_sign_bytes(
+            proof.validator_id,
+            proof.epoch,
+            proof.pad_pages_mined,
+            proof.beaver_triples_mined,
+            proof.audited_pad_index as u64,
+            proof.audited_triple_index as u64,
+            &raw_samples,
+            proof.sacrificed_triple.a,
+            proof.sacrificed_triple.b,
+            proof.sacrificed_triple.c,
+            &proof.page_digests,
+            &proof.batch_commitment,
+            &proof.sample_commitment_tag,
+            &proof.challenged_slots_tag,
+            proof.qkd_telemetry.qber.to_bits(),
+            proof.qkd_telemetry.sifted_bits as u64,
+            proof.qkd_telemetry.decoy_yield_ratio.to_bits(),
+            proof.qkd_telemetry.single_photon_yield_lower_bound.to_bits(),
+            rcpt.counterparty_id,
+            rcpt.pages_commitment_digest,
+            &rcpt.counterparty_mac,
+            1,
+            1,
+            "",
+            Some(0),
+        );
+        let sig_submit = k0.sign_message(&submit_msg);
+        let sig_submit_hex: String = sig_submit
+            .ots_sig_bytes
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let base_submit = format_pop_submit_body(&proof, &rcpt);
+        // Third-party attacker injects forged `pad_pages_mined: 999` while keeping V0's valid signature!
+        let tampered_submit = format!(
+            "{},\"pad_pages_mined\":999,\"difficulty_nonce\":0,\"validator_sig_hex\":\"{}\"}}",
+            &base_submit[..base_submit.len() - 1],
+            sig_submit_hex
+        );
+        let r_tamper = TestnetServer::route_request(
+            &state,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/pop/submit".into(),
+                body: tampered_submit,
+                auth_header: None,
+            },
+        );
+        assert_eq!(
+            r_tamper.status_code, 401,
+            "C-02: tampered pad_pages_mined must fail signature check with 401: {}",
+            r_tamper.body
+        );
+        assert_eq!(
+            state.lock().unwrap().tokenomics.vault(0).unwrap().bond,
+            bond_before,
+            "C-02: honest validator must NEVER be slashed when attacker tampers pad_pages_mined"
+        );
     }
 }
