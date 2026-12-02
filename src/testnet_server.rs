@@ -27,6 +27,7 @@ use crate::field::{
     PRIME_P, add_mod, ct_eq_16, mul_mod, random_field_elem, random_nonzero_field_elem, reduce,
     zeroize_slice, zeroize_u128,
 };
+use crate::keccak::{ct_eq_32, sha3_256};
 use crate::ots_sig::{
     OtsPublicKey, OtsSignature, SignedTx, SpentLeafRegistry, TxDomain,
     uss_share_enrollment_message, verify_ots_signature,
@@ -34,7 +35,7 @@ use crate::ots_sig::{
 use crate::pop_mining::{
     BeaconPairingSchedule, BeaverTriple, BilateralDeliveryReceipt, DEFAULT_CHALLENGE_SLOT_COUNT,
     PeerReceiptKey, PopAuditor, PopChallenge, PopCommitment, PopProof, PopReplayRegistry,
-    QkdTelemetry, compute_batch_commitment_tag, compute_beaver_commitment_tag, cw_poly_digest,
+    QkdTelemetry, compute_beaver_sha3_root, compute_pages_sha3_root, sha3_page_digest,
     verify_pop_difficulty,
 };
 use crate::privacy_mpc::{
@@ -520,6 +521,96 @@ impl AccountAuthKeyBook {
         Ok(())
     }
 
+    /// Serialize `AccountAuthKeyBook` (active keys, burned pad IDs, next_pad_id, and locked
+    /// account IDs) for durable persistence inside MAC-authenticated `aux_state.bin` (C-24).
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(12 + self.accounts.len() * 64);
+        out.extend_from_slice(b"VAKB01");
+        out.extend_from_slice(&(self.accounts.len() as u32).to_le_bytes());
+        for (&acct_id, entry) in &self.accounts {
+            out.extend_from_slice(&acct_id.to_le_bytes());
+            out.extend_from_slice(&entry.next_pad_id.to_le_bytes());
+            out.extend_from_slice(&(entry.active_keys.len() as u32).to_le_bytes());
+            for (&pad_id, key) in &entry.active_keys {
+                out.extend_from_slice(&pad_id.to_le_bytes());
+                out.extend_from_slice(&key.r.to_le_bytes());
+                out.extend_from_slice(&key.s.to_le_bytes());
+            }
+            out.extend_from_slice(&(entry.burned_pad_ids.len() as u32).to_le_bytes());
+            for &burned_id in &entry.burned_pad_ids {
+                out.extend_from_slice(&burned_id.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    /// Restore `AccountAuthKeyBook` from bytes produced by [`Self::to_bytes`] (C-24).
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() < 10 || &bytes[0..6] != b"VAKB01" {
+            return Err("invalid AccountAuthKeyBook header".to_string());
+        }
+        let mut off = 6usize;
+        let read_u32 = |o: &mut usize| -> Result<u32, String> {
+            if *o + 4 > bytes.len() {
+                return Err("truncated AccountAuthKeyBook u32".to_string());
+            }
+            let v = u32::from_le_bytes(bytes[*o..*o + 4].try_into().unwrap());
+            *o += 4;
+            Ok(v)
+        };
+        let read_u64 = |o: &mut usize| -> Result<u64, String> {
+            if *o + 8 > bytes.len() {
+                return Err("truncated AccountAuthKeyBook u64".to_string());
+            }
+            let v = u64::from_le_bytes(bytes[*o..*o + 8].try_into().unwrap());
+            *o += 8;
+            Ok(v)
+        };
+        let read_u128 = |o: &mut usize| -> Result<u128, String> {
+            if *o + 16 > bytes.len() {
+                return Err("truncated AccountAuthKeyBook u128".to_string());
+            }
+            let v = u128::from_le_bytes(bytes[*o..*o + 16].try_into().unwrap());
+            *o += 16;
+            Ok(v)
+        };
+        let acct_cnt = read_u32(&mut off)? as usize;
+        let mut accounts = BTreeMap::new();
+        for _ in 0..acct_cnt {
+            let acct_id = read_u32(&mut off)?;
+            let next_pad_id = read_u64(&mut off)?;
+            let active_cnt = read_u32(&mut off)? as usize;
+            if active_cnt > MAX_AUTH_KEYS_PER_ACCOUNT {
+                return Err("AccountAuthKeyBook active_cnt exceeds cap".to_string());
+            }
+            let mut active_keys = BTreeMap::new();
+            for _ in 0..active_cnt {
+                let pad_id = read_u64(&mut off)?;
+                let r = read_u128(&mut off)?;
+                let s = read_u128(&mut off)?;
+                Self::validate_key_scalars(r, s)?;
+                active_keys.insert(pad_id, OneTimeAccountAuthKey { r, s });
+            }
+            let burned_cnt = read_u32(&mut off)? as usize;
+            let mut burned_pad_ids = BTreeSet::new();
+            for _ in 0..burned_cnt {
+                burned_pad_ids.insert(read_u64(&mut off)?);
+            }
+            accounts.insert(
+                acct_id,
+                AccountAuthEntry {
+                    active_keys,
+                    burned_pad_ids,
+                    next_pad_id,
+                },
+            );
+        }
+        if off != bytes.len() {
+            return Err("trailing bytes in AccountAuthKeyBook".to_string());
+        }
+        Ok(Self { accounts })
+    }
+
     /// Verify `(domain, account_id, arg1, arg2, arg3, pad_id)` against `account_id`'s registered
     /// single-use key in constant time (`ct_eq_16`), IMMEDIATELY burning and volatile-zeroizing
     /// that key on success so it can never be replayed.
@@ -868,6 +959,7 @@ impl TestnetState {
         let mut restored_uss_shares: BTreeMap<([u8; 32], u64), Vec<u8>> = BTreeMap::new();
         let mut restored_burned_uss: BTreeSet<([u8; 32], u64)> = BTreeSet::new();
         let mut restored_pop_replay = PopReplayRegistry::default();
+        let mut restored_auth_keys = AccountAuthKeyBook::default();
         let mut restored_used_commit_digests: BTreeSet<[u8; 32]> = BTreeSet::new();
         let mut restored_used_submit_digests: BTreeSet<[u8; 32]> = BTreeSet::new();
         let mut spent_leaf_registry = SpentLeafRegistry::default();
@@ -906,6 +998,9 @@ impl TestnetState {
             restored_burned_uss = aux.burned_uss;
             if let Some(reg) = aux.pop_replay_registry {
                 restored_pop_replay = reg;
+            }
+            if let Some(ak) = aux.auth_keys {
+                restored_auth_keys = ak;
             }
             restored_used_commit_digests = aux.used_pop_commit_digests;
             restored_used_submit_digests = aux.used_pop_submit_digests;
@@ -961,7 +1056,7 @@ impl TestnetState {
             tokenomics,
             pop_replay_registry: restored_pop_replay,
             wot_registry,
-            auth_keys: AccountAuthKeyBook::default(),
+            auth_keys: restored_auth_keys,
             pending_pop_commits: BTreeMap::new(),
             faucet_treasury_remaining_vern,
             current_epoch_beacon: None,
@@ -1156,17 +1251,19 @@ impl TestnetState {
         let tok_bytes = self.tokenomics.to_bytes();
         let diff_bytes = self.difficulty_controller.to_bytes();
         let pop_replay_bytes = self.pop_replay_registry.to_bytes();
+        let auth_keys_bytes = self.auth_keys.to_bytes();
         let fs = self.finality_guard.freeze_status();
         let reason_bytes = fs.reason.as_deref().unwrap_or("").as_bytes();
         let mut out = Vec::with_capacity(
-            96 + tok_bytes.len()
+            100 + tok_bytes.len()
                 + diff_bytes.len()
                 + pop_replay_bytes.len()
+                + auth_keys_bytes.len()
                 + self.address_balances.len() * 40
                 + self.persisted_spent_leaves.len() * 68
                 + (self.used_pop_commit_digests.len() + self.used_pop_submit_digests.len()) * 32,
         );
-        out.extend_from_slice(b"VTNAUX02");
+        out.extend_from_slice(b"VTNAUX03");
         out.extend_from_slice(&(tok_bytes.len() as u32).to_le_bytes());
         out.extend_from_slice(&tok_bytes);
         out.extend_from_slice(&(diff_bytes.len() as u32).to_le_bytes());
@@ -1211,6 +1308,8 @@ impl TestnetState {
         for d in &self.used_pop_submit_digests {
             out.extend_from_slice(d);
         }
+        out.extend_from_slice(&(auth_keys_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&auth_keys_bytes);
         out
     }
 
@@ -1481,10 +1580,19 @@ impl TestnetState {
             return Err("self-transfer forbidden".to_string());
         }
 
+        let fee_preview = self
+            .tokenomics
+            .config()
+            .fee_schedule
+            .breakdown(FeeLane::Express);
+        let total_debit = amount
+            .checked_add(fee_preview.total_fee)
+            .ok_or_else(|| "express transfer amount + fee overflow".to_string())?;
         let sender_bal = self.bft.validators[0].ledger.balance_of(sender);
-        if sender_bal < amount {
+        if sender_bal < total_debit {
             return Err(format!(
-                "insufficient express balance: account #{sender} has {sender_bal}, needs {amount}"
+                "insufficient express balance: account #{sender} has {sender_bal}, needs {total_debit} ({amount} + {} fee)",
+                fee_preview.total_fee
             ));
         }
         // L-21: Check recipient overflow before mutating ledger/fee state.
@@ -1492,21 +1600,40 @@ impl TestnetState {
         if recip_bal.checked_add(amount).is_none() {
             return Err("recipient express balance overflow".to_string());
         }
+        if self.tokenomics.liquid_supply() < fee_preview.total_fee {
+            return Err(format!(
+                "tokenomics Express fee collection failed: insufficient liquid supply (need {}, have {})",
+                fee_preview.total_fee,
+                self.tokenomics.liquid_supply()
+            ));
+        }
 
-        // H-25: Collect fee BEFORE mutating BFT ledger state so failed fee collection
-        // can NEVER settle a free/unpaid transfer!
+        let (page_id, nonce) = self.alloc_page_and_nonce(sender);
+        let tx = BinaryTx::new(sender, recipient, amount, page_id, nonce);
+        // H-34: Actually debit Express fee from sender in the same BFT block so validator
+        // fee rewards can NEVER be farmed at zero cost or drain global liquid_supply!
+        let mut batch = vec![tx];
+        if fee_preview.total_fee > 0 {
+            let (fee_page_id, fee_nonce) = self.alloc_page_and_nonce(sender);
+            batch.push(BinaryTx::new(
+                sender,
+                TREASURY_ACCOUNT_ID,
+                fee_preview.total_fee,
+                fee_page_id,
+                fee_nonce,
+            ));
+        }
+
+        let cert = self
+            .bft
+            .propose_and_finalize_batch(batch)
+            .map_err(|e| format!("BFT consensus failed: {e}"))?;
+
+        // H-34: Commit tokenomics fee ONLY after BFT execution succeeds.
         let fee = self
             .tokenomics
             .collect_fee(FeeLane::Express)
             .map_err(|e| format!("tokenomics Express fee collection failed: {e}"))?;
-
-        let (page_id, nonce) = self.alloc_page_and_nonce(sender);
-        let tx = BinaryTx::new(sender, recipient, amount, page_id, nonce);
-
-        let cert = self
-            .bft
-            .propose_and_finalize_batch(vec![tx])
-            .map_err(|e| format!("BFT consensus failed: {e}"))?;
 
         self.record_online_validators_contribution(EpochContribution {
             pad_pages_supplied: 1,
@@ -1611,6 +1738,28 @@ impl TestnetState {
             self.beaver_pool.refill(refill_batch);
         }
 
+        let fee_preview = self
+            .tokenomics
+            .config()
+            .fee_schedule
+            .breakdown(FeeLane::Shielded);
+        let sender_u32 = u32::try_from(sender)
+            .map_err(|_| "sender exceeds u32".to_string())?;
+        let sender_express_bal = self.bft.validators[0].ledger.balance_of(sender_u32);
+        if sender_express_bal < fee_preview.total_fee {
+            return Err(format!(
+                "insufficient express gas balance for shielded fee: account #{sender} has {sender_express_bal}, needs {}",
+                fee_preview.total_fee
+            ));
+        }
+        if self.tokenomics.liquid_supply() < fee_preview.total_fee {
+            return Err(format!(
+                "tokenomics Shielded fee collection failed: insufficient liquid supply (need {}, have {})",
+                fee_preview.total_fee,
+                self.tokenomics.liquid_supply()
+            ));
+        }
+
         let req = ConfidentialTransferRequest::new(
             sender,
             sender_balance,
@@ -1624,16 +1773,28 @@ impl TestnetState {
         )
         .map_err(|e| format!("failed to construct confidential transfer proof: {e}"))?;
 
-        // H-25: Collect Shielded lane fee BEFORE mutating MPC ledger state so failed fee
-        // collection can NEVER leave a mutated unpaid shielded transfer!
+        self.shielded_ledger
+            .execute_sharded_transfer(&req, &mut self.beaver_pool)
+            .map_err(|e| format!("IT-MPC shielded transfer failed: {e}"))?;
+
+        // H-34: Actually debit the Shielded fee from sender's Express gas balance across all BFT
+        // validators and commit collect_fee ONLY after MPC execution succeeds!
+        if fee_preview.total_fee > 0 {
+            for v in &mut self.bft.validators {
+                let sb = v.ledger.balance_of(sender_u32);
+                v.ledger
+                    .balances
+                    .insert(sender_u32, sb.saturating_sub(fee_preview.total_fee));
+                let tb = v.ledger.balance_of(TREASURY_ACCOUNT_ID);
+                v.ledger
+                    .balances
+                    .insert(TREASURY_ACCOUNT_ID, tb.saturating_add(fee_preview.total_fee));
+            }
+        }
         let fee = self
             .tokenomics
             .collect_fee(FeeLane::Shielded)
             .map_err(|e| format!("tokenomics Shielded fee collection failed: {e}"))?;
-
-        self.shielded_ledger
-            .execute_sharded_transfer(&req, &mut self.beaver_pool)
-            .map_err(|e| format!("IT-MPC shielded transfer failed: {e}"))?;
 
         self.record_online_validators_contribution(EpochContribution {
             pad_pages_supplied: 2,
@@ -2282,6 +2443,26 @@ pub fn parse_hex_16(s: &str) -> Option<[u8; 16]> {
     Some(out)
 }
 
+/// Parse a 64-char hex string (with optional `0x` prefix) into `[u8; 32]`.
+pub fn parse_hex_32(s: &str) -> Option<[u8; 32]> {
+    let trimmed = s.trim();
+    let hex = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    let bytes = hex.as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        let hi = hex_nibble(bytes[i * 2])?;
+        let lo = hex_nibble(bytes[i * 2 + 1])?;
+        out[i] = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
 /// Parse an even-length hex byte string (accepting optional `"0x"` prefix).
 fn parse_hex_bytes(s: &str) -> Option<Vec<u8>> {
     let trimmed = s.trim();
@@ -2504,39 +2685,48 @@ fn is_ssrf_blocked_host(host: &str) -> bool {
     false
 }
 
-/// Canonical SHA3-256 signing digest for `POST /pop/commit` (`VRNM_HTTP_POP_COMMIT_V2`, C-02).
+/// Canonical SHA3-256 signing digest for `POST /pop/commit` (`VRNM_HTTP_POP_COMMIT_V3`, C-04, C-06).
 /// Cryptographically binds `validator_id`, `epoch`, `pad_pages_mined`, `beaver_triples_mined`,
-/// `commit_r`, `commit_s`, `batch_commitment`, and `beaver_commitment`.
+/// EVERY `page_digest`, `batch_commitment`, EVERY `beaver_triple_digest`, and `beaver_commitment`,
+/// eliminating zero-key polynomial collision MITM auto-slashing.
 #[allow(clippy::too_many_arguments)]
 pub fn pop_http_commit_sign_bytes(
     validator_id: u64,
     epoch: u64,
     pad_pages_mined: usize,
     beaver_triples_mined: usize,
-    commit_r: u128,
-    commit_s: u128,
-    batch_commitment: &[u8; 16],
-    beaver_commitment: &[u8; 16],
+    page_digests: &[[u8; 32]],
+    batch_commitment: &[u8; 32],
+    beaver_triple_digests: &[[u8; 32]],
+    beaver_commitment: &[u8; 32],
 ) -> [u8; 32] {
+    let mut digest_buf = Vec::with_capacity(
+        16 + (page_digests.len() + beaver_triple_digests.len()) * 32,
+    );
+    digest_buf.extend_from_slice(&(page_digests.len() as u64).to_le_bytes());
+    for d in page_digests {
+        digest_buf.extend_from_slice(d);
+    }
+    digest_buf.extend_from_slice(&(beaver_triple_digests.len() as u64).to_le_bytes());
+    for d in beaver_triple_digests {
+        digest_buf.extend_from_slice(d);
+    }
+    let digests_hash = sha3_256(&digest_buf);
     domain_digest_256(
-        b"VRNM_HTTP_POP_COMMIT_V2",
+        b"VRNM_HTTP_POP_COMMIT_V3",
         &[
             &validator_id.to_le_bytes(),
             &epoch.to_le_bytes(),
             &(pad_pages_mined as u64).to_le_bytes(),
             &(beaver_triples_mined as u64).to_le_bytes(),
-            &commit_r.to_le_bytes(),
-            &commit_s.to_le_bytes(),
             batch_commitment,
             beaver_commitment,
+            &digests_hash,
         ],
     )
 }
 
-/// Canonical SHA3-256 signing digest for `POST /pop/submit` (`VRNM_HTTP_POP_SUBMIT_V2`, C-02, H-29).
-/// Cryptographically binds EVERY field of the PoP submission including `pad_pages_mined`,
-/// `beaver_triples_mined`, `payout_address`, `difficulty_nonce`, all audited pad samples,
-/// sacrificed Beaver triple, QKD telemetry, and counterparty receipt MAC.
+/// Canonical SHA3-256 signing digest for `POST /pop/submit` (`VRNM_HTTP_POP_SUBMIT_V3`, C-04, C-05, C-06).
 #[allow(clippy::too_many_arguments)]
 pub fn pop_http_submit_sign_bytes(
     validator_id: u64,
@@ -2558,15 +2748,16 @@ pub fn pop_http_submit_sign_bytes(
     decoy_ratio_bits: u64,
     y1_bits: u64,
     counterparty_id: u64,
-    pages_commitment_digest: u128,
+    pages_commitment_root: &[u8; 32],
+    beaver_commitment_root: &[u8; 32],
     counterparty_mac: &[u8; 16],
     blocks_finalized: u64,
     pss_refreshes_completed: u64,
     raw_payout_str: &str,
     diff_nonce_opt: Option<u64>,
 ) -> [u8; 32] {
-    let mut submit_preimage = Vec::with_capacity(560);
-    submit_preimage.extend_from_slice(b"VRNM_HTTP_POP_SUBMIT_V2");
+    let mut submit_preimage = Vec::with_capacity(608);
+    submit_preimage.extend_from_slice(b"VRNM_HTTP_POP_SUBMIT_V3");
     submit_preimage.extend_from_slice(&validator_id.to_le_bytes());
     submit_preimage.extend_from_slice(&epoch.to_le_bytes());
     submit_preimage.extend_from_slice(&(pad_pages_mined as u64).to_le_bytes());
@@ -2593,7 +2784,8 @@ pub fn pop_http_submit_sign_bytes(
     submit_preimage.extend_from_slice(&decoy_ratio_bits.to_le_bytes());
     submit_preimage.extend_from_slice(&y1_bits.to_le_bytes());
     submit_preimage.extend_from_slice(&counterparty_id.to_le_bytes());
-    submit_preimage.extend_from_slice(&pages_commitment_digest.to_le_bytes());
+    submit_preimage.extend_from_slice(pages_commitment_root);
+    submit_preimage.extend_from_slice(beaver_commitment_root);
     submit_preimage.extend_from_slice(counterparty_mac);
     submit_preimage.extend_from_slice(&blocks_finalized.to_le_bytes());
     submit_preimage.extend_from_slice(&pss_refreshes_completed.to_le_bytes());
@@ -2601,19 +2793,15 @@ pub fn pop_http_submit_sign_bytes(
     submit_preimage.extend_from_slice(raw_payout_str.as_bytes());
     submit_preimage.extend_from_slice(&diff_nonce_opt.unwrap_or(0).to_le_bytes());
     submit_preimage.push(u8::from(diff_nonce_opt.is_some()));
-    crate::keccak::sha3_256(&submit_preimage)
+    sha3_256(&submit_preimage)
 }
 
 /// Extract a `/24` (IPv4) or `/48` (IPv6) eclipse-defense subnet key for `addr`, resolving DNS
 /// hostnames to canonical IPs before bucketing (H-31) and returning `None` for loopback.
 fn peer_subnet_key(addr: &str) -> Option<PeerSubnetKey> {
     let (host, _) = parse_peer_host_port(addr).ok()?;
-    if let Some(ip) = host
-        .parse::<IpAddr>()
-        .ok()
-        .map(crate::p2p_mesh::canonicalize_ip)
-        .or_else(|| crate::p2p_mesh::resolve_peer_ip(addr))
-    {
+    // M-15: Non-blocking literal/cached IP lookup (never block on DNS inside global state lock).
+    if let Some(ip) = crate::p2p_mesh::cached_or_literal_peer_ip(addr) {
         return match ip {
             IpAddr::V4(v4) => {
                 if v4.is_loopback() {
@@ -2651,6 +2839,40 @@ pub struct HttpRequest {
     pub path: String,
     pub body: String,
     pub auth_header: Option<String>,
+    pub content_type: Option<String>,
+    pub host: Option<String>,
+    pub origin: Option<String>,
+    pub sec_fetch_site: Option<String>,
+}
+
+impl HttpRequest {
+    /// Construct a JSON POST request (helper for programmatic/test callers).
+    pub fn post_json(path: impl Into<String>, body: impl Into<String>) -> Self {
+        Self {
+            method: "POST".to_string(),
+            path: path.into(),
+            body: body.into(),
+            auth_header: None,
+            content_type: Some("application/json".to_string()),
+            host: None,
+            origin: None,
+            sec_fetch_site: None,
+        }
+    }
+
+    /// Construct a GET request (helper for programmatic/test callers).
+    pub fn get(path: impl Into<String>) -> Self {
+        Self {
+            method: "GET".to_string(),
+            path: path.into(),
+            body: String::new(),
+            auth_header: None,
+            content_type: None,
+            host: None,
+            origin: None,
+            sec_fetch_site: None,
+        }
+    }
 }
 
 /// Serialized HTTP/1.1 response.
@@ -2757,15 +2979,17 @@ struct DecodedTestnetAuxState {
     pop_replay_registry: Option<PopReplayRegistry>,
     used_pop_commit_digests: BTreeSet<[u8; 32]>,
     used_pop_submit_digests: BTreeSet<[u8; 32]>,
+    auth_keys: Option<AccountAuthKeyBook>,
 }
 
 fn decode_testnet_aux_state(bytes: &[u8]) -> Result<DecodedTestnetAuxState, String> {
     if bytes.len() < 16 {
         return Err("invalid aux_state.bin length".to_string());
     }
+    let is_v3 = &bytes[0..8] == b"VTNAUX03";
     let is_v2 = &bytes[0..8] == b"VTNAUX02";
     let is_v1 = &bytes[0..8] == b"VTNAUX01";
-    if !is_v2 && !is_v1 {
+    if !is_v3 && !is_v2 && !is_v1 {
         return Err("invalid aux_state.bin magic".to_string());
     }
     let mut off = 8usize;
@@ -2868,7 +3092,8 @@ fn decode_testnet_aux_state(bytes: &[u8]) -> Result<DecodedTestnetAuxState, Stri
     let mut pop_replay_registry = None;
     let mut used_pop_commit_digests = BTreeSet::new();
     let mut used_pop_submit_digests = BTreeSet::new();
-    if is_v2 {
+    let mut auth_keys = None;
+    if is_v2 || is_v3 {
         let replay_len = read_u32(&mut off)? as usize;
         let replay_slice = read_slice(&mut off, replay_len)?;
         pop_replay_registry = Some(
@@ -2888,6 +3113,14 @@ fn decode_testnet_aux_state(bytes: &[u8]) -> Result<DecodedTestnetAuxState, Stri
             used_pop_submit_digests.insert(d);
         }
     }
+    if is_v3 {
+        let ak_len = read_u32(&mut off)? as usize;
+        let ak_slice = read_slice(&mut off, ak_len)?;
+        auth_keys = Some(
+            AccountAuthKeyBook::from_bytes(ak_slice)
+                .map_err(|e| format!("failed to restore AccountAuthKeyBook: {e}"))?,
+        );
+    }
 
     if off != bytes.len() {
         return Err("trailing bytes in aux_state.bin".to_string());
@@ -2905,6 +3138,7 @@ fn decode_testnet_aux_state(bytes: &[u8]) -> Result<DecodedTestnetAuxState, Stri
         pop_replay_registry,
         used_pop_commit_digests,
         used_pop_submit_digests,
+        auth_keys,
     })
 }
 
@@ -3119,6 +3353,10 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
     let mut seen_transfer_encoding = false;
     let mut header_count: usize = 0;
     let mut auth_header: Option<String> = None;
+    let mut content_type: Option<String> = None;
+    let mut host: Option<String> = None;
+    let mut origin: Option<String> = None;
+    let mut sec_fetch_site: Option<String> = None;
     for line in lines {
         header_count += 1;
         if header_count > MAX_HTTP_HEADERS {
@@ -3152,6 +3390,14 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
             seen_transfer_encoding = true;
         } else if name.eq_ignore_ascii_case("authorization") {
             auth_header = Some(val.trim().to_string());
+        } else if name.eq_ignore_ascii_case("content-type") {
+            content_type = Some(val.trim().to_string());
+        } else if name.eq_ignore_ascii_case("host") {
+            host = Some(val.trim().to_string());
+        } else if name.eq_ignore_ascii_case("origin") {
+            origin = Some(val.trim().to_string());
+        } else if name.eq_ignore_ascii_case("sec-fetch-site") {
+            sec_fetch_site = Some(val.trim().to_string());
         }
     }
     if seen_transfer_encoding && seen_content_length {
@@ -3198,6 +3444,10 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
         path,
         body,
         auth_header,
+        content_type,
+        host,
+        origin,
+        sec_fetch_site,
     })
 }
 
@@ -3275,15 +3525,11 @@ impl TestnetServer {
     }
 
     fn write_early_error_and_close(tcp: &mut TcpStream, resp: &[u8]) {
-        let _ = tcp.set_write_timeout(Some(Duration::from_millis(500)));
+        // M-15: Never block the single accept thread waiting on a 20 ms `tcp.read()` drain!
+        let _ = tcp.set_write_timeout(Some(Duration::from_millis(50)));
         let _ = tcp.write_all(resp);
         let _ = tcp.flush();
-        let _ = tcp.shutdown(Shutdown::Write);
-        // Drain a small bounded amount of buffered client request bytes so the OS sends a clean
-        // FIN instead of TCP RST when closing early (ensuring clients reliably read HTTP 429/503).
-        let _ = tcp.set_read_timeout(Some(Duration::from_millis(20)));
-        let mut drain = [0u8; 2048];
-        let _ = tcp.read(&mut drain);
+        let _ = tcp.shutdown(Shutdown::Both);
     }
 
     fn check_rate_limit(&self, tcp: &mut TcpStream) -> bool {
@@ -3390,10 +3636,61 @@ impl TestnetServer {
         arr
     }
 
+    /// Enforce browser CSRF defenses on all mutating HTTP `POST` routes (H-36).
+    fn check_post_csrf(req: &HttpRequest) -> Option<HttpResponse> {
+        if req.method != "POST" {
+            return None;
+        }
+        if let Some(ref sfs) = req.sec_fetch_site
+            && sfs.trim().eq_ignore_ascii_case("cross-site")
+        {
+            return Some(HttpResponse::err_json(
+                403,
+                "Forbidden",
+                "cross-site POST request rejected (Sec-Fetch-Site: cross-site)",
+            ));
+        }
+        if let Some(ref origin) = req.origin {
+            let orig = origin.trim();
+            if !orig.is_empty() {
+                let allowed_env = std::env::var("VRNM_CORS_ORIGIN").ok();
+                let env_match = allowed_env.as_deref().is_some_and(|a| a == orig);
+                let same_host = req.host.as_deref().is_some_and(|h| {
+                    let h = h.trim();
+                    orig.eq_ignore_ascii_case(&format!("http://{h}"))
+                        || orig.eq_ignore_ascii_case(&format!("https://{h}"))
+                });
+                if !env_match && !same_host {
+                    return Some(HttpResponse::err_json(
+                        403,
+                        "Forbidden",
+                        "cross-origin POST request rejected",
+                    ));
+                }
+            }
+        }
+        let ct_media = req
+            .content_type
+            .as_deref()
+            .and_then(|ct| ct.split(';').next())
+            .map(|m| m.trim().to_ascii_lowercase());
+        if ct_media.as_deref() != Some("application/json") {
+            return Some(HttpResponse::err_json(
+                415,
+                "Unsupported Media Type",
+                "POST requests require Content-Type: application/json",
+            ));
+        }
+        None
+    }
+
     /// Route a parsed [`HttpRequest`] against `state` and produce an [`HttpResponse`].
     pub fn route_request(state: &Arc<Mutex<TestnetState>>, req: &HttpRequest) -> HttpResponse {
         if req.method == "OPTIONS" {
             return HttpResponse::no_content();
+        }
+        if let Some(csrf_err) = Self::check_post_csrf(req) {
+            return csrf_err;
         }
 
         match (req.method.as_str(), req.path.as_str()) {
@@ -3431,26 +3728,31 @@ impl TestnetServer {
                 let node_id = parse_json_u64(&req.body, "node_id").unwrap_or(100);
                 let height = parse_json_u64(&req.body, "height").unwrap_or(0);
                 let pop_score = parse_json_u64(&req.body, "pop_score").unwrap_or(100);
+                // M-15: Resolve and cache DNS IP OUTSIDE global state Mutex lock so slow/malicious
+                // DNS lookups can NEVER stall the entire node!
+                let pre_resolved_ip = host
+                    .parse::<IpAddr>()
+                    .ok()
+                    .map(crate::p2p_mesh::canonicalize_ip)
+                    .or_else(|| crate::p2p_mesh::resolve_peer_ip(trimmed));
                 let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                // H-31: In hardened mode, resolve hostnames via DNS and block RFC1918 / ULA /
-                // loopback / metadata IPs BEFORE peer admission and subnet-diversity checks!
                 if guard.hardened_mode {
-                    if let Ok(ip) = host.parse::<IpAddr>() {
-                        if crate::p2p_node::is_ssrf_blocked_ip_with_policy(ip, true) {
-                            return HttpResponse::err_json(
-                                400,
-                                "Bad Request",
-                                "SSRF protection: private/loopback/metadata IP blocked in hardened mode",
-                            );
-                        }
-                    } else if let Err(msg) =
-                        crate::p2p_node::resolve_seed_addrs_with_policy(trimmed, true)
-                    {
-                        return HttpResponse::err_json(400, "Bad Request", &msg);
+                    let Some(ip) = pre_resolved_ip else {
+                        return HttpResponse::err_json(
+                            400,
+                            "Bad Request",
+                            "SSRF protection: failed to resolve peer hostname in hardened mode",
+                        );
+                    };
+                    if crate::p2p_node::is_ssrf_blocked_ip_with_policy(ip, true) {
+                        return HttpResponse::err_json(
+                            400,
+                            "Bad Request",
+                            "SSRF protection: private/loopback/metadata IP blocked in hardened mode",
+                        );
                     }
-                } else if host.parse::<IpAddr>().is_err()
-                    && let Some(resolved_ip) = crate::p2p_mesh::resolve_peer_ip(trimmed)
-                    && crate::p2p_node::is_ssrf_blocked_ip(resolved_ip)
+                } else if let Some(ip) = pre_resolved_ip
+                    && crate::p2p_node::is_ssrf_blocked_ip(ip)
                 {
                     return HttpResponse::err_json(
                         400,
@@ -3566,7 +3868,45 @@ impl TestnetServer {
                     ));
                 }
 
+                // C-24: In hardened mode, ALL legacy CW-MAC registration (both server-generated
+                // `count` AND client-supplied explicit `(pad_id, r, s)`) is strictly forbidden!
+                if guard.hardened_mode {
+                    return HttpResponse::err_json(
+                        403,
+                        "Forbidden",
+                        "legacy CW-MAC account registration is disabled in hardened mode; submit non-custodial 'ots_root' commitment or POST /tx/signed",
+                    );
+                }
+
+                // C-24: Reject CW-MAC registration if account_id already has a non-custodial
+                // `ots_root` commitment in `auth_commitments`.
+                if guard.auth_commitments.contains_key(&account_id) {
+                    return HttpResponse::err_json(
+                        409,
+                        "Conflict",
+                        "account_id already has a registered non-custodial ots_root commitment; CW-MAC registration forbidden",
+                    );
+                }
+
                 let already_registered = guard.auth_keys.is_registered(account_id);
+                if !already_registered {
+                    // C-24: Reject unauthenticated initial CW-MAC claim on an already-funded or
+                    // previously active account (non-zero balance or nonce).
+                    let has_express = guard.bft.validators[0].ledger.balance_of(account_id) > 0;
+                    let has_shielded = guard
+                        .shielded_ledger
+                        .reconstruct_balance(account_id as usize)
+                        .unwrap_or(0)
+                        > 0;
+                    let has_nonce = guard.sender_nonces.get(&account_id).copied().unwrap_or(0) > 0;
+                    if has_express || has_shielded || has_nonce {
+                        return HttpResponse::err_json(
+                            409,
+                            "Conflict",
+                            "cannot claim initial CW-MAC keys for an account with existing balance or nonce",
+                        );
+                    }
+                }
                 let refill_auth = if already_registered {
                     if auth_pad_opt.is_none() && auth_tag_str_opt.is_none() {
                         return HttpResponse::err_json(
@@ -3602,13 +3942,6 @@ impl TestnetServer {
                 };
 
                 if let Some(count_u64) = count_opt {
-                    if guard.hardened_mode {
-                        return HttpResponse::err_json(
-                            403,
-                            "Forbidden",
-                            "custodial server-side keygen is disabled in hardened mode; generate OTS/USS keys offline and submit public 'ots_root' commitment or POST /tx/signed",
-                        );
-                    }
                     let Ok(count) = usize::try_from(count_u64) else {
                         return HttpResponse::err_json(400, "Bad Request", "invalid 'count'");
                     };
@@ -3623,6 +3956,8 @@ impl TestnetServer {
                     };
                     match result {
                         Ok(keys) => {
+                            // C-24: Durably persist updated auth_keys into aux_state.bin!
+                            guard.persist_snapshot();
                             let mut keys_json = String::from("[");
                             for (i, &(pad_id, r, s)) in keys.iter().enumerate() {
                                 if i > 0 {
@@ -3670,12 +4005,16 @@ impl TestnetServer {
                             .map_err(AuthenticatedOpError::BadRequest),
                     };
                     match result {
-                        Ok(()) => HttpResponse::ok_json(format!(
-                            "{{\"status\":\"registered\",\"account_id\":{},\"pad_id\":{},\"active_keys\":{}}}",
-                            account_id,
-                            pad_id,
-                            guard.auth_keys.active_key_count(account_id),
-                        )),
+                        Ok(()) => {
+                            // C-24: Durably persist updated auth_keys into aux_state.bin!
+                            guard.persist_snapshot();
+                            HttpResponse::ok_json(format!(
+                                "{{\"status\":\"registered\",\"account_id\":{},\"pad_id\":{},\"active_keys\":{}}}",
+                                account_id,
+                                pad_id,
+                                guard.auth_keys.active_key_count(account_id),
+                            ))
+                        }
                         Err(AuthenticatedOpError::Unauthorized(msg)) => {
                             HttpResponse::err_json(401, "Unauthorized", &msg)
                         }
@@ -3746,32 +4085,6 @@ impl TestnetServer {
                         "beaver_triples_mined must be in 1..=4096",
                     );
                 }
-                let Some(commit_r_str) = parse_json_str(&req.body, "commit_r") else {
-                    return HttpResponse::err_json(400, "Bad Request", "missing hex field 'commit_r'");
-                };
-                let Some(commit_s_str) = parse_json_str(&req.body, "commit_s") else {
-                    return HttpResponse::err_json(400, "Bad Request", "missing hex field 'commit_s'");
-                };
-                let Some(commit_r) = parse_hex_u128(&commit_r_str) else {
-                    return HttpResponse::err_json(400, "Bad Request", "invalid hex field 'commit_r'");
-                };
-                let Some(commit_s) = parse_hex_u128(&commit_s_str) else {
-                    return HttpResponse::err_json(400, "Bad Request", "invalid hex field 'commit_s'");
-                };
-                if commit_r == 0 || commit_r >= PRIME_P {
-                    return HttpResponse::err_json(
-                        400,
-                        "Bad Request",
-                        "commit_r must satisfy 0 < commit_r < PRIME_P",
-                    );
-                }
-                if commit_s >= PRIME_P {
-                    return HttpResponse::err_json(
-                        400,
-                        "Bad Request",
-                        "commit_s must satisfy commit_s < PRIME_P",
-                    );
-                }
                 let Some(digest_strs) =
                     parse_json_str_array(&req.body, "page_digests", MAX_REMOTE_POP_PAD_PAGES)
                 else {
@@ -3790,20 +4103,13 @@ impl TestnetServer {
                 }
                 let mut page_digests = Vec::with_capacity(pad_pages_mined);
                 for ds in &digest_strs {
-                    let Some(d) = parse_hex_u128(ds) else {
+                    let Some(d) = parse_hex_32(ds) else {
                         return HttpResponse::err_json(
                             400,
                             "Bad Request",
-                            "invalid hex scalar in 'page_digests'",
+                            "invalid 64-char SHA3-256 hex digest in 'page_digests'",
                         );
                     };
-                    if d >= PRIME_P {
-                        return HttpResponse::err_json(
-                            400,
-                            "Bad Request",
-                            "non-canonical page_digest >= PRIME_P",
-                        );
-                    }
                     page_digests.push(d);
                 }
                 let Some(batch_commit_str) = parse_json_str(&req.body, "batch_commitment") else {
@@ -3813,15 +4119,15 @@ impl TestnetServer {
                         "missing hex field 'batch_commitment'",
                     );
                 };
-                let Some(batch_commitment) = parse_hex_16(&batch_commit_str) else {
+                let Some(batch_commitment) = parse_hex_32(&batch_commit_str) else {
                     return HttpResponse::err_json(
                         400,
                         "Bad Request",
-                        "invalid 32-char hex 'batch_commitment'",
+                        "invalid 64-char hex 'batch_commitment'",
                     );
                 };
 
-                // H-20: Require pre-challenge Beaver triple commitment (`beaver_triple_digests` + `beaver_commitment`)!
+                // C-04 & C-05: Require collision-resistant SHA3-256 Beaver triple commitment!
                 let Some(beaver_digest_strs) = parse_json_str_array(
                     &req.body,
                     "beaver_triple_digests",
@@ -3842,60 +4148,52 @@ impl TestnetServer {
                 }
                 let mut beaver_triple_digests = Vec::with_capacity(beaver_triples_mined);
                 for ds in &beaver_digest_strs {
-                    let Some(d) = parse_hex_u128(ds) else {
+                    let Some(d) = parse_hex_32(ds) else {
                         return HttpResponse::err_json(
                             400,
                             "Bad Request",
-                            "invalid hex scalar in 'beaver_triple_digests'",
+                            "invalid 64-char SHA3-256 hex digest in 'beaver_triple_digests'",
                         );
                     };
-                    if d >= PRIME_P {
-                        return HttpResponse::err_json(
-                            400,
-                            "Bad Request",
-                            "non-canonical beaver_triple_digest >= PRIME_P",
-                        );
-                    }
                     beaver_triple_digests.push(d);
                 }
                 let Some(beaver_commitment) = parse_json_str(&req.body, "beaver_commitment")
-                    .and_then(|s| parse_hex_16(&s))
+                    .and_then(|s| parse_hex_32(&s))
                 else {
                     return HttpResponse::err_json(
                         400,
                         "Bad Request",
-                        "missing or invalid 32-char hex 'beaver_commitment'",
+                        "missing or invalid 64-char hex 'beaver_commitment'",
                     );
                 };
-                let commit_epoch_claimed = parse_json_u64(&req.body, "epoch").unwrap_or(0);
-
-                // Constant-time verification of BOTH pre-challenge commitment tags (pads + Beaver triples).
-                let expected_pre_commit = compute_batch_commitment_tag(
-                    validator_id,
-                    commit_epoch_claimed,
-                    &page_digests,
-                    commit_r,
-                    commit_s,
-                );
-                if !ct_eq_16(&expected_pre_commit, &batch_commitment) {
+                let Some(commit_epoch_claimed) = parse_json_u64(&req.body, "epoch") else {
                     return HttpResponse::err_json(
                         400,
                         "Bad Request",
-                        "pre-commitment batch_commitment tag verification failed",
+                        "missing integer field 'epoch'",
+                    );
+                };
+
+                // Constant-time verification of BOTH SHA3-256 pre-challenge commitment roots (C-04).
+                let expected_pre_commit =
+                    compute_pages_sha3_root(validator_id, commit_epoch_claimed, &page_digests);
+                if !ct_eq_32(&expected_pre_commit, &batch_commitment) {
+                    return HttpResponse::err_json(
+                        400,
+                        "Bad Request",
+                        "pre-commitment batch_commitment root verification failed",
                     );
                 }
-                let expected_beaver_commit = compute_beaver_commitment_tag(
+                let expected_beaver_commit = compute_beaver_sha3_root(
                     validator_id,
                     commit_epoch_claimed,
                     &beaver_triple_digests,
-                    commit_r,
-                    commit_s,
                 );
-                if !ct_eq_16(&expected_beaver_commit, &beaver_commitment) {
+                if !ct_eq_32(&expected_beaver_commit, &beaver_commitment) {
                     return HttpResponse::err_json(
                         400,
                         "Bad Request",
-                        "pre-commitment beaver_commitment tag verification failed",
+                        "pre-commitment beaver_commitment root verification failed",
                     );
                 }
 
@@ -4027,7 +4325,8 @@ impl TestnetServer {
                 }
                 slots_json.push(']');
 
-                if commit_epoch_claimed != 0 && commit_epoch_claimed != epoch {
+                // C-06: Remove `commit_epoch_claimed != 0` exemption; epoch MUST match active epoch!
+                if commit_epoch_claimed != epoch {
                     return HttpResponse::err_json(
                         400,
                         "Bad Request",
@@ -4035,22 +4334,8 @@ impl TestnetServer {
                     );
                 }
 
-                let commitment = PopCommitment {
-                    validator_id,
-                    epoch: commit_epoch_claimed,
-                    pad_pages_mined,
-                    beaver_triples_mined,
-                    commit_r,
-                    commit_s,
-                    page_digests,
-                    batch_commitment,
-                    beaver_triple_digests,
-                    beaver_commitment,
-                };
-
-                // C-02 & H-20: Bind `epoch`, `pad_pages_mined`, `beaver_triples_mined`,
-                // `commit_r`, `commit_s`, `batch_commitment`, and `beaver_commitment` into
-                // `validator_sig_hex`, reject replayed commit digests, and NEVER leak peer keys!
+                // C-06: Bind full `page_digests` AND `beaver_triple_digests` directly into
+                // `pop_http_commit_sign_bytes`, rejecting any MITM digest substitution!
                 let require_pop_auth = guard.hardened_mode
                     || guard.validator_auth_registry.has_validator(validator_id);
                 if require_pop_auth {
@@ -4059,9 +4344,9 @@ impl TestnetServer {
                         epoch,
                         pad_pages_mined,
                         beaver_triples_mined,
-                        commit_r,
-                        commit_s,
+                        &page_digests,
                         &batch_commitment,
+                        &beaver_triple_digests,
                         &beaver_commitment,
                     );
                     if guard.used_pop_commit_digests.contains(&commit_msg) {
@@ -4092,6 +4377,17 @@ impl TestnetServer {
                     }
                     guard.used_pop_commit_digests.insert(commit_msg);
                 }
+
+                let commitment = PopCommitment {
+                    validator_id,
+                    epoch: commit_epoch_claimed,
+                    pad_pages_mined,
+                    beaver_triples_mined,
+                    page_digests,
+                    batch_commitment,
+                    beaver_triple_digests,
+                    beaver_commitment,
+                };
 
                 let current_diff = guard.difficulty_controller.current_difficulty();
                 guard.pending_pop_commits.insert(
@@ -4211,14 +4507,14 @@ impl TestnetServer {
                         "delivered pad_pages_hex count does not match committed pad_pages_mined",
                     );
                 }
-                // Counterparty verifies every delivered page matches the pre-committed digest!
+                // Counterparty verifies every delivered page matches the SHA3-256 pre-committed digest!
                 for (i, page) in delivered_pages.iter().enumerate() {
-                    let d = cw_poly_digest(page, commitment.commit_r);
-                    if d != commitment.page_digests[i] {
+                    let d = sha3_page_digest(page);
+                    if !ct_eq_32(&d, &commitment.page_digests[i]) {
                         return HttpResponse::err_json(
                             400,
                             "Bad Request",
-                            "delivered pad page does not match pre-committed page_digest",
+                            "delivered pad page does not match pre-committed SHA3-256 page_digest",
                         );
                     }
                 }
@@ -4231,22 +4527,32 @@ impl TestnetServer {
                     decoy_yield_ratio: f64::from_bits(decoy_ratio_bits),
                     single_photon_yield_lower_bound: f64::from_bits(y1_bits),
                 };
-                let rcpt = BilateralDeliveryReceipt::issue_from_peer_pages(
+                let rcpt = match BilateralDeliveryReceipt::issue_from_peer_pages(
                     validator_id,
                     *expected_counterparty,
                     epoch,
                     &delivered_pages,
                     commitment.beaver_triples_mined,
-                    commitment.commit_r,
+                    commitment.beaver_commitment,
                     observed_qkd,
                     peer_key,
-                );
+                ) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        return HttpResponse::err_json(
+                            400,
+                            "Bad Request",
+                            &format!("bilateral cosign audit rejected: {e}"),
+                        );
+                    }
+                };
                 HttpResponse::ok_json(format!(
-                    "{{\"status\":\"cosigned\",\"validator_id\":{},\"counterparty_id\":{},\"epoch\":{},\"pages_commitment_digest\":\"0x{:032x}\",\"counterparty_mac\":\"{}\"}}",
+                    "{{\"status\":\"cosigned\",\"validator_id\":{},\"counterparty_id\":{},\"epoch\":{},\"pages_commitment_root\":\"{}\",\"beaver_commitment_root\":\"{}\",\"counterparty_mac\":\"{}\"}}",
                     validator_id,
                     rcpt.counterparty_id,
                     epoch,
-                    rcpt.pages_commitment_digest,
+                    hex_encode(&rcpt.pages_commitment_root),
+                    hex_encode(&rcpt.beaver_commitment_root),
                     hex_encode(&rcpt.counterparty_mac),
                 ))
             }
@@ -4418,14 +4724,24 @@ impl TestnetServer {
                         "missing or invalid integer field 'counterparty_id'",
                     );
                 };
-                let Some(pages_commitment_digest) =
-                    parse_json_str(&req.body, "pages_commitment_digest")
-                        .and_then(|s| parse_hex_u128(&s))
+                let Some(pages_commitment_root) =
+                    parse_json_str(&req.body, "pages_commitment_root")
+                        .and_then(|s| parse_hex_32(&s))
                 else {
                     return HttpResponse::err_json(
                         400,
                         "Bad Request",
-                        "missing or invalid hex field 'pages_commitment_digest'",
+                        "missing or invalid 64-char hex field 'pages_commitment_root'",
+                    );
+                };
+                let Some(beaver_commitment_root) =
+                    parse_json_str(&req.body, "beaver_commitment_root")
+                        .and_then(|s| parse_hex_32(&s))
+                else {
+                    return HttpResponse::err_json(
+                        400,
+                        "Bad Request",
+                        "missing or invalid 64-char hex field 'beaver_commitment_root'",
                     );
                 };
                 let Some(counterparty_mac) = parse_json_str(&req.body, "counterparty_mac")
@@ -4499,7 +4815,8 @@ impl TestnetServer {
                         decoy_ratio_bits,
                         y1_bits,
                         counterparty_id,
-                        pages_commitment_digest,
+                        &pages_commitment_root,
+                        &beaver_commitment_root,
                         &counterparty_mac,
                         blocks_finalized,
                         pss_refreshes_completed,
@@ -4626,8 +4943,8 @@ impl TestnetServer {
                     epoch,
                     pad_pages_delivered: commitment.pad_pages_mined,
                     beaver_triples_delivered: commitment.beaver_triples_mined,
-                    commit_r: commitment.commit_r,
-                    pages_commitment_digest,
+                    pages_commitment_root,
+                    beaver_commitment_root,
                     observed_qkd: qkd_telemetry,
                     counterparty_mac,
                 };
@@ -4907,13 +5224,13 @@ impl TestnetServer {
                             Some(h) => h.to_string(),
                             None => "null".to_string(),
                         };
+                        // M-15: Redact plaintext shielded_balance in unauthenticated POST /faucet!
                         HttpResponse::ok_json(format!(
-                            "{{\"status\":\"credited\",\"account_id\":{},\"express_credited\":{},\"shielded_credited\":{},\"express_balance\":{},\"shielded_balance\":{},\"block_height\":{},\"pss_epoch\":{},\"faucet_treasury_remaining_vern\":{}}}",
+                            "{{\"status\":\"credited\",\"account_id\":{},\"express_credited\":{},\"shielded_credited\":{},\"express_balance\":{},\"shielded_balance\":\"REDACTED\",\"block_height\":{},\"pss_epoch\":{},\"faucet_treasury_remaining_vern\":{}}}",
                             rcpt.account_id,
                             rcpt.express_credited,
                             rcpt.shielded_credited,
                             rcpt.express_balance,
-                            rcpt.shielded_balance,
                             bh,
                             rcpt.pss_epoch,
                             guard.faucet_treasury_remaining_vern,
@@ -4980,6 +5297,13 @@ impl TestnetServer {
                         503,
                         "Service Unavailable",
                         "EMERGENCY SAFETY FREEZE active: refusing POST /tx/express",
+                    );
+                }
+                if guard.hardened_mode {
+                    return HttpResponse::err_json(
+                        403,
+                        "Forbidden",
+                        "legacy CW-MAC POST /tx/express is disabled in hardened mode; submit cryptographic SignedTx via POST /tx/signed",
                     );
                 }
                 match guard.express_transfer_authenticated(
@@ -5066,6 +5390,13 @@ impl TestnetServer {
                         503,
                         "Service Unavailable",
                         "EMERGENCY SAFETY FREEZE active: refusing POST /tx/shielded",
+                    );
+                }
+                if guard.hardened_mode {
+                    return HttpResponse::err_json(
+                        403,
+                        "Forbidden",
+                        "legacy CW-MAC POST /tx/shielded is disabled in hardened mode; submit cryptographic SignedTx via POST /tx/signed",
                     );
                 }
                 match guard.shielded_transfer_authenticated(
@@ -5186,16 +5517,26 @@ impl TestnetServer {
                 };
 
                 let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.hardened_mode {
+                    return HttpResponse::err_json(
+                        403,
+                        "Forbidden",
+                        "legacy CW-MAC POST /balance/private is disabled in hardened mode",
+                    );
+                }
                 match guard.private_account_balance(account_id, auth_pad_id, &auth_tag) {
-                    Ok(snap) => HttpResponse::ok_json(format!(
-                        "{{\"account_id\":{},\"express_balance\":{},\"shielded_balance\":{},\"bucket_id\":{},\"slot_in_bucket\":{},\"epoch\":{},\"shares_redacted\":true}}",
-                        snap.account_id,
-                        snap.express_balance,
-                        snap.shielded_balance,
-                        snap.bucket_id,
-                        snap.slot_in_bucket,
-                        snap.epoch,
-                    )),
+                    Ok(snap) => {
+                        guard.persist_snapshot();
+                        HttpResponse::ok_json(format!(
+                            "{{\"account_id\":{},\"express_balance\":{},\"shielded_balance\":{},\"bucket_id\":{},\"slot_in_bucket\":{},\"epoch\":{},\"shares_redacted\":true}}",
+                            snap.account_id,
+                            snap.express_balance,
+                            snap.shielded_balance,
+                            snap.bucket_id,
+                            snap.slot_in_bucket,
+                            snap.epoch,
+                        ))
+                    }
                     Err(AuthenticatedOpError::Unauthorized(e)) => {
                         HttpResponse::err_json(401, "Unauthorized", &e)
                     }
@@ -5569,6 +5910,13 @@ impl TestnetServer {
                         "EMERGENCY SAFETY FREEZE active: refusing POST /tx/signed",
                     );
                 }
+                if guard.hardened_mode {
+                    return HttpResponse::err_json(
+                        403,
+                        "Forbidden",
+                        "legacy CW-MAC POST /tx/signed Path B is disabled in hardened mode; submit cryptographic 'signed_tx_hex'",
+                    );
+                }
                 if guard.spent_nullifiers.contains_key(&nullifier) {
                     return HttpResponse::err_json(
                         401,
@@ -5742,7 +6090,8 @@ impl TestnetServer {
                     ));
                 }
 
-                // Path B: Legacy `tx_id` share envelope collection (API-authenticated & bounded, M-14).
+                // Path B: Legacy `tx_id` share envelope collection (disabled in hardened mode;
+                // strictly length-bounded BEFORE any hex decoding or heap storage, H-34).
                 if let Err(resp) = check_api_auth(req) {
                     return resp;
                 }
@@ -5753,10 +6102,35 @@ impl TestnetServer {
                         "missing string 'tx_id' or 'account_hex'",
                     );
                 };
+                if tx_id.is_empty() || tx_id.len() > 128 {
+                    return HttpResponse::err_json(
+                        400,
+                        "Bad Request",
+                        "tx_id length must be in 1..=128 bytes",
+                    );
+                }
                 let Some(share_hex) = parse_json_str(&req.body, "share_hex") else {
                     return HttpResponse::err_json(400, "Bad Request", "missing string 'share_hex'");
                 };
+                if share_hex.is_empty()
+                    || share_hex.len() > 512
+                    || share_hex.len() % 2 != 0
+                    || !share_hex.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    return HttpResponse::err_json(
+                        400,
+                        "Bad Request",
+                        "share_hex must be valid ASCII hex in 2..=512 characters",
+                    );
+                }
                 let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.hardened_mode {
+                    return HttpResponse::err_json(
+                        403,
+                        "Forbidden",
+                        "legacy Path B POST /uss/share is disabled in hardened mode",
+                    );
+                }
                 if guard.uss_shares.len() >= 4_096 && !guard.uss_shares.contains_key(&tx_id) {
                     if let Some(oldest) = guard.uss_shares.keys().next().cloned() {
                         guard.uss_shares.remove(&oldest);
@@ -6001,7 +6375,7 @@ fn decode_hex_bytes(s: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pop_mining::{PopMiner, compute_pages_commitment_digest};
+    use crate::pop_mining::{PopMiner, compute_pages_sha3_root};
     use crate::tokenomics::{DEFAULT_REQUIRED_BOND, MAX_SUPPLY};
 
     /// Send a raw HTTP/1.1 request over TCP and return `(status_code, raw_headers, body)`.
@@ -6071,29 +6445,31 @@ mod tests {
 
     fn format_pop_commit_body(commit: &PopCommitment) -> String {
         let mut digests_json = String::from("[");
-        for (i, &d) in commit.page_digests.iter().enumerate() {
+        for (i, d) in commit.page_digests.iter().enumerate() {
             if i > 0 {
                 digests_json.push(',');
             }
-            digests_json.push_str(&format!("\"0x{:032x}\"", d));
+            digests_json.push('"');
+            digests_json.push_str(&hex_encode(d));
+            digests_json.push('"');
         }
         digests_json.push(']');
         let mut beaver_digests_json = String::from("[");
-        for (i, &d) in commit.beaver_triple_digests.iter().enumerate() {
+        for (i, d) in commit.beaver_triple_digests.iter().enumerate() {
             if i > 0 {
                 beaver_digests_json.push(',');
             }
-            beaver_digests_json.push_str(&format!("\"0x{:032x}\"", d));
+            beaver_digests_json.push('"');
+            beaver_digests_json.push_str(&hex_encode(d));
+            beaver_digests_json.push('"');
         }
         beaver_digests_json.push(']');
         format!(
-            "{{\"validator_id\":{},\"epoch\":{},\"pad_pages_mined\":{},\"beaver_triples_mined\":{},\"commit_r\":\"0x{:032x}\",\"commit_s\":\"0x{:032x}\",\"page_digests\":{},\"batch_commitment\":\"{}\",\"beaver_triple_digests\":{},\"beaver_commitment\":\"{}\"}}",
+            "{{\"validator_id\":{},\"epoch\":{},\"pad_pages_mined\":{},\"beaver_triples_mined\":{},\"page_digests\":{},\"batch_commitment\":\"{}\",\"beaver_triple_digests\":{},\"beaver_commitment\":\"{}\"}}",
             commit.validator_id,
             commit.epoch,
             commit.pad_pages_mined,
             commit.beaver_triples_mined,
-            commit.commit_r,
-            commit.commit_s,
             digests_json,
             hex_encode(&commit.batch_commitment),
             beaver_digests_json,
@@ -6157,7 +6533,6 @@ mod tests {
         state: &Arc<Mutex<TestnetState>>,
         validator_id: u64,
         epoch: u64,
-        commit_r: u128,
         batch: &crate::pop_mining::MinedPadBatch,
     ) -> BilateralDeliveryReceipt {
         let mut pages_json = String::from("[");
@@ -6180,21 +6555,17 @@ mod tests {
             batch.qkd_telemetry.decoy_yield_ratio.to_bits(),
             batch.qkd_telemetry.single_photon_yield_lower_bound.to_bits(),
         );
-        let resp = TestnetServer::route_request(
-            state,
-            &HttpRequest {
-                method: "POST".to_string(),
-                path: "/pop/cosign".to_string(),
-                body,
-                auth_header: None,
-            },
-        );
+        let resp = TestnetServer::route_request(state, &HttpRequest::post_json("/pop/cosign", body));
         assert_eq!(resp.status_code, 200, "devnet /pop/cosign failed: {}", resp.body);
         let counterparty_id = parse_json_u64(&resp.body, "counterparty_id").expect("counterparty_id");
-        let pages_commitment_digest = parse_hex_u128(
-            &parse_json_str(&resp.body, "pages_commitment_digest").expect("pages_commitment_digest"),
+        let pages_commitment_root = parse_hex_32(
+            &parse_json_str(&resp.body, "pages_commitment_root").expect("pages_commitment_root"),
         )
-        .expect("digest hex");
+        .expect("pages_commitment_root hex");
+        let beaver_commitment_root = parse_hex_32(
+            &parse_json_str(&resp.body, "beaver_commitment_root").expect("beaver_commitment_root"),
+        )
+        .expect("beaver_commitment_root hex");
         let counterparty_mac = parse_hex_16(
             &parse_json_str(&resp.body, "counterparty_mac").expect("counterparty_mac"),
         )
@@ -6205,8 +6576,8 @@ mod tests {
             epoch,
             pad_pages_delivered: batch.pad_pages.len(),
             beaver_triples_delivered: batch.beaver_triples.len(),
-            commit_r,
-            pages_commitment_digest,
+            pages_commitment_root,
+            beaver_commitment_root,
             observed_qkd: batch.qkd_telemetry,
             counterparty_mac,
         }
@@ -6262,7 +6633,8 @@ mod tests {
                 "\"decoy_ratio_bits\":{},",
                 "\"y1_bits\":{},",
                 "\"counterparty_id\":{},",
-                "\"pages_commitment_digest\":\"0x{:032x}\",",
+                "\"pages_commitment_root\":\"{}\",",
+                "\"beaver_commitment_root\":\"{}\",",
                 "\"counterparty_mac\":\"{}\"{}",
                 "}}"
             ),
@@ -6283,7 +6655,8 @@ mod tests {
             proof.qkd_telemetry.decoy_yield_ratio.to_bits(),
             proof.qkd_telemetry.single_photon_yield_lower_bound.to_bits(),
             receipt.counterparty_id,
-            receipt.pages_commitment_digest,
+            hex_encode(&receipt.pages_commitment_root),
+            hex_encode(&receipt.beaver_commitment_root),
             hex_encode(&receipt.counterparty_mac),
             nonce_part,
         )
@@ -6316,9 +6689,9 @@ mod tests {
         let addr = server.local_addr().expect("local_addr");
         let state_handle = server.state();
 
-        // Total HTTP requests sent in this end-to-end test: 18.
+        // Total HTTP requests sent in this end-to-end test: 20.
         let handle = thread::spawn(move || {
-            server.serve_n_requests(18);
+            server.serve_n_requests(20);
         });
 
         // 1. GET /health
@@ -6369,22 +6742,41 @@ mod tests {
         let acct2_keys = parse_registered_keys(&body);
         assert_eq!(acct2_keys.len(), 4);
 
-        // 6. POST /faucet for account 1 (1000 express + 500 shielded)
+        // 6. POST /faucet for account 1 (300,000 express across 3 faucet calls + 500 shielded)
+        //    to cover real Express (10,000 vern) + Shielded (250,000 vern) sender fees (H-34).
         let (code, _, body) = send_raw_http(
             addr,
             "POST",
             "/faucet",
-            r#"{"account_id":1,"express":1000,"shielded":500}"#,
+            r#"{"account_id":1,"express":100000,"shielded":500}"#,
         );
         assert_eq!(code, 200, "faucet failed: {body}");
         assert_eq!(parse_json_u64(&body, "account_id"), Some(1));
-        assert_eq!(parse_json_u64(&body, "express_balance"), Some(1000));
-        assert_eq!(parse_json_u64(&body, "shielded_balance"), Some(500));
+        assert_eq!(parse_json_u64(&body, "express_balance"), Some(100_000));
+        // M-15: POST /faucet MUST redact shielded_balance!
+        assert_eq!(
+            parse_json_str(&body, "shielded_balance").as_deref(),
+            Some("REDACTED")
+        );
         assert_eq!(parse_json_u64(&body, "block_height"), Some(1));
         assert_eq!(
             parse_json_u64(&body, "faucet_treasury_remaining_vern"),
-            Some(GENESIS_FAUCET_TREASURY_VERN - 1500)
+            Some(GENESIS_FAUCET_TREASURY_VERN - 100_500)
         );
+        let (code, _, body) = send_raw_http(
+            addr,
+            "POST",
+            "/faucet",
+            r#"{"account_id":1,"express":100000,"shielded":0}"#,
+        );
+        assert_eq!(code, 200, "faucet #2 failed: {body}");
+        let (code, _, body) = send_raw_http(
+            addr,
+            "POST",
+            "/faucet",
+            r#"{"account_id":1,"express":100000,"shielded":0}"#,
+        );
+        assert_eq!(code, 200, "faucet #3 failed: {body}");
 
         // 7. Unauthenticated POST /tx/express MUST return 401 Unauthorized (zero coins moved)
         let (code, _, _) = send_raw_http(
@@ -6395,7 +6787,7 @@ mod tests {
         );
         assert_eq!(code, 401);
 
-        // 8. Authenticated POST /tx/express (1 -> 2, amount 50)
+        // 8. Authenticated POST /tx/express (1 -> 2, amount 50 + 10,000 vern fee debited from sender)
         let (pid1, r1, s1) = acct1_keys[0];
         let tag_exp = compute_account_auth_tag(AUTH_DOMAIN_EXPRESS, 1, 2, 50, 0, pid1, r1, s1);
         let express_body = format!(
@@ -6406,8 +6798,8 @@ mod tests {
         let (code, _, body) = send_raw_http(addr, "POST", "/tx/express", &express_body);
         assert_eq!(code, 200, "express tx failed: {body}");
         assert_eq!(parse_json_str(&body, "status").as_deref(), Some("finalized"));
-        assert_eq!(parse_json_u64(&body, "block_height"), Some(2));
-        assert_eq!(parse_json_u64(&body, "sender_balance"), Some(950));
+        assert_eq!(parse_json_u64(&body, "block_height"), Some(4));
+        assert_eq!(parse_json_u64(&body, "sender_balance"), Some(300_000 - 50 - 10_000));
         assert_eq!(parse_json_u64(&body, "recipient_balance"), Some(50));
         assert_eq!(parse_json_u64(&body, "burned_vern"), Some(2_000));
 
@@ -6504,10 +6896,10 @@ mod tests {
         assert_ne!(v0_before, v0_after, "PSS must rotate V0's Shamir share");
         assert_ne!(v1_before, v1_after, "PSS must rotate V1's Shamir share");
 
-        // 15. GET /status — verify aggregated telemetry across all engines
+        // 15. GET /status: verify aggregated telemetry across all engines
         let (code, _, body) = send_raw_http(addr, "GET", "/status", "");
         assert_eq!(code, 200, "status failed: {body}");
-        assert_eq!(parse_json_u64(&body, "blocks_finalized"), Some(2));
+        assert_eq!(parse_json_u64(&body, "blocks_finalized"), Some(4));
         assert_eq!(parse_json_u64(&body, "express_txs"), Some(1));
         assert_eq!(parse_json_u64(&body, "shielded_txs"), Some(1));
         assert_eq!(parse_json_u64(&body, "pss_epoch"), Some(2));
@@ -6516,7 +6908,7 @@ mod tests {
         assert_eq!(parse_json_u64(&body, "verified_humans"), Some(4));
         assert_eq!(
             parse_json_u64(&body, "faucet_treasury_remaining_vern"),
-            Some(GENESIS_FAUCET_TREASURY_VERN - 1500)
+            Some(GENESIS_FAUCET_TREASURY_VERN - 300_500)
         );
         assert!(body.contains("recent_events"));
 
@@ -6561,14 +6953,18 @@ mod tests {
         let mut state = TestnetState::new(config).expect("init TestnetState");
 
         // Account 0 must work via Treasury u32::MAX -> 0 BFT transfer without self-transfer error.
-        let f0 = state.faucet(0, 500, 1000).expect("faucet account 0");
-        assert_eq!(f0.express_balance, 500);
+        let f0 = state.faucet(0, 100_000, 1000).expect("faucet account 0");
+        assert_eq!(f0.express_balance, 100_000);
         assert_eq!(f0.shielded_balance, 1000);
         assert_eq!(f0.block_height, Some(1));
         assert_eq!(
             state.faucet_treasury_remaining_vern,
-            GENESIS_FAUCET_TREASURY_VERN - 1500
+            GENESIS_FAUCET_TREASURY_VERN - 101_000
         );
+        // Fund enough Express balance for 10 shielded transfer fees (10 * 250,000 = 2,500,000 vern).
+        for _ in 0..24 {
+            state.faucet(0, 100_000, 0).expect("fund shielded gas");
+        }
 
         // Run 10 shielded transfers (10 * 65 = 650 triples > INITIAL_BEAVER_POOL_SIZE 512)
         // to prove automatic BeaverPool replenishment and exact balance conservation.
@@ -6579,6 +6975,7 @@ mod tests {
             assert_eq!(rcpt.triples_consumed, 65);
         }
         assert_eq!(state.shielded_txs, 10);
+        assert_eq!(state.account_balance(0).unwrap().express_balance, 0);
         assert_eq!(state.account_balance(0).unwrap().shielded_balance, 900);
         // Bucket 1, slot 3 == account 1 * 16 + 3 = 19.
         assert_eq!(state.account_balance(19).unwrap().shielded_balance, 100);
@@ -6640,12 +7037,7 @@ mod tests {
         let long_addr = format!("{}:8080", "a".repeat(130));
         let resp_long = TestnetServer::route_request(
             &state,
-            &HttpRequest {
-                method: "POST".to_string(),
-                path: "/p2p/announce".to_string(),
-                body: format!("{{\"addr\":\"{long_addr}\",\"node_id\":1}}"),
-                auth_header: None,
-            },
+            &HttpRequest::post_json("/p2p/announce", format!("{{\"addr\":\"{long_addr}\",\"node_id\":1}}")),
         );
         assert_eq!(resp_long.status_code, 400);
 
@@ -6654,38 +7046,26 @@ mod tests {
             let host_octet = (i % MAX_PEERS_PER_SUBNET) + 1;
             let resp = TestnetServer::route_request(
                 &state,
-                &HttpRequest {
-                    method: "POST".to_string(),
-                    path: "/p2p/announce".to_string(),
-                    body: format!(
+                &HttpRequest::post_json(
+                    "/p2p/announce",
+                    format!(
                         "{{\"addr\":\"10.0.{subnet}.{host_octet}:{}\",\"node_id\":{i}}}",
                         9000 + i
                     ),
-                    auth_header: None,
-                },
+                ),
             );
             assert_eq!(resp.status_code, 200, "peer {i} rejected: {}", resp.body);
         }
         let resp_overflow = TestnetServer::route_request(
             &state,
-            &HttpRequest {
-                method: "POST".to_string(),
-                path: "/p2p/announce".to_string(),
-                body: "{\"addr\":\"10.0.99.1:9999\",\"node_id\":999}".to_string(),
-                auth_header: None,
-            },
+            &HttpRequest::post_json("/p2p/announce", "{\"addr\":\"10.0.99.1:9999\",\"node_id\":999}"),
         );
         assert_eq!(resp_overflow.status_code, 400);
 
         // /pop/mine server-side self-mining theater is strictly disabled -> 400 Bad Request.
         let resp_pop = TestnetServer::route_request(
             &state,
-            &HttpRequest {
-                method: "POST".to_string(),
-                path: "/pop/mine".to_string(),
-                body: "{}".to_string(),
-                auth_header: None,
-            },
+            &HttpRequest::post_json("/pop/mine", "{}"),
         );
         assert_eq!(resp_pop.status_code, 400);
         assert!(resp_pop.body.contains("server-side self-mining disabled"));
@@ -6702,7 +7082,6 @@ mod tests {
             data_dir: None,
         };
         let state = Arc::new(Mutex::new(TestnetState::new(config).expect("init state")));
-        state.lock().unwrap().faucet(5, 5_000, 2_000).unwrap();
 
         // 1. Unregistered account: express, shielded, and private balance MUST return 401.
         for (path, body) in [
@@ -6719,46 +7098,39 @@ mod tests {
                 r#"{"account_id":5,"auth_pad_id":1,"auth_tag":"00000000000000000000000000000000"}"#,
             ),
         ] {
-            let resp = TestnetServer::route_request(
-                &state,
-                &HttpRequest {
-                    method: "POST".to_string(),
-                    path: path.to_string(),
-                    body: body.to_string(),
-                    auth_header: None,
-                },
-            );
+            let resp = TestnetServer::route_request(&state, &HttpRequest::post_json(path, body));
             assert_eq!(resp.status_code, 401, "{path} must reject unregistered account");
         }
-        assert_eq!(state.lock().unwrap().account_balance(5).unwrap().express_balance, 5_000);
-        assert_eq!(state.lock().unwrap().account_balance(5).unwrap().shielded_balance, 2_000);
 
-        // 2. Client-supplied key registration succeeds for unregistered account 5.
+        // 2. Client-supplied key registration succeeds for fresh unregistered account 5 (before funding).
         let r_client = random_nonzero_field_elem();
         let s_client = random_field_elem();
         let reg_resp = TestnetServer::route_request(
             &state,
-            &HttpRequest {
-                method: "POST".to_string(),
-                path: "/account/register".to_string(),
-                body: format!(
+            &HttpRequest::post_json(
+                "/account/register",
+                format!(
                     "{{\"account_id\":5,\"pad_id\":100,\"r\":\"0x{:032x}\",\"s\":\"0x{:032x}\"}}",
                     r_client, s_client
                 ),
-                auth_header: None,
-            },
+            ),
         );
         assert_eq!(reg_resp.status_code, 200, "explicit register failed: {}", reg_resp.body);
+
+        // Fund account 5 with Express (300,000 for fees) + Shielded (2,000) after registration.
+        {
+            let mut g = state.lock().unwrap();
+            g.faucet(5, 100_000, 2_000).unwrap();
+            g.faucet(5, 100_000, 0).unwrap();
+            g.faucet(5, 100_000, 0).unwrap();
+        }
+        assert_eq!(state.lock().unwrap().account_balance(5).unwrap().express_balance, 300_000);
+        assert_eq!(state.lock().unwrap().account_balance(5).unwrap().shielded_balance, 2_000);
 
         // 3. Re-registering account 5 without auth -> 409 Conflict.
         let conflict = TestnetServer::route_request(
             &state,
-            &HttpRequest {
-                method: "POST".to_string(),
-                path: "/account/register".to_string(),
-                body: r#"{"account_id":5,"count":2}"#.to_string(),
-                auth_header: None,
-            },
+            &HttpRequest::post_json("/account/register", r#"{"account_id":5,"count":2}"#),
         );
         assert_eq!(conflict.status_code, 409);
 
@@ -6769,63 +7141,55 @@ mod tests {
         forged[0] ^= 0x01;
         let forged_resp = TestnetServer::route_request(
             &state,
-            &HttpRequest {
-                method: "POST".to_string(),
-                path: "/tx/express".to_string(),
-                body: format!(
+            &HttpRequest::post_json(
+                "/tx/express",
+                format!(
                     "{{\"sender\":5,\"recipient\":6,\"amount\":100,\"auth_pad_id\":100,\"auth_tag\":\"{}\"}}",
                     hex_encode(&forged)
                 ),
-                auth_header: None,
-            },
+            ),
         );
         assert_eq!(forged_resp.status_code, 401);
 
         // Tampering amount 100 -> 5000 with tag signed for 100 -> 401 Unauthorized.
         let tampered_resp = TestnetServer::route_request(
             &state,
-            &HttpRequest {
-                method: "POST".to_string(),
-                path: "/tx/express".to_string(),
-                body: format!(
+            &HttpRequest::post_json(
+                "/tx/express",
+                format!(
                     "{{\"sender\":5,\"recipient\":6,\"amount\":5000,\"auth_pad_id\":100,\"auth_tag\":\"{}\"}}",
                     hex_encode(&valid_tag_for_100)
                 ),
-                auth_header: None,
-            },
+            ),
         );
         assert_eq!(tampered_resp.status_code, 401);
 
         // Cross-domain replay: trying to use an EXPRESS tag on /balance/private -> 401.
         let cross_dom = TestnetServer::route_request(
             &state,
-            &HttpRequest {
-                method: "POST".to_string(),
-                path: "/balance/private".to_string(),
-                body: format!(
+            &HttpRequest::post_json(
+                "/balance/private",
+                format!(
                     "{{\"account_id\":5,\"auth_pad_id\":100,\"auth_tag\":\"{}\"}}",
                     hex_encode(&valid_tag_for_100)
                 ),
-                auth_header: None,
-            },
+            ),
         );
         assert_eq!(cross_dom.status_code, 401);
-        assert_eq!(state.lock().unwrap().account_balance(5).unwrap().express_balance, 5_000);
+        assert_eq!(state.lock().unwrap().account_balance(5).unwrap().express_balance, 300_000);
 
         // 5. Authenticated key refill using pad_id 100 (AUTH_DOMAIN_REGISTER, arg1 = count = 4).
         let refill_tag =
             compute_account_auth_tag(AUTH_DOMAIN_REGISTER, 5, 4, 0, 0, 100, r_client, s_client);
         let refill_resp = TestnetServer::route_request(
             &state,
-            &HttpRequest {
-                method: "POST".to_string(),
-                path: "/account/register".to_string(),
-                body: format!(
+            &HttpRequest::post_json(
+                "/account/register",
+                format!(
                     "{{\"account_id\":5,\"count\":4,\"auth_pad_id\":100,\"auth_tag\":\"{}\"}}",
                     hex_encode(&refill_tag)
                 ),
-                auth_header: None,
-            },
+            ),
         );
         assert_eq!(refill_resp.status_code, 200, "refill failed: {}", refill_resp.body);
         assert!(state.lock().unwrap().auth_keys.is_pad_burned(5, 100));
@@ -6835,15 +7199,13 @@ mod tests {
         // 6. Reusing burned pad_id 100 MUST fail with 401 Unauthorized.
         let replay_100 = TestnetServer::route_request(
             &state,
-            &HttpRequest {
-                method: "POST".to_string(),
-                path: "/tx/express".to_string(),
-                body: format!(
+            &HttpRequest::post_json(
+                "/tx/express",
+                format!(
                     "{{\"sender\":5,\"recipient\":6,\"amount\":100,\"auth_pad_id\":100,\"auth_tag\":\"{}\"}}",
                     hex_encode(&valid_tag_for_100)
                 ),
-                auth_header: None,
-            },
+            ),
         );
         assert_eq!(replay_100.status_code, 401);
 
@@ -6852,34 +7214,31 @@ mod tests {
         let sh_tag = compute_account_auth_tag(AUTH_DOMAIN_SHIELDED, 5, 0, 6, 400, spid, sr, ss);
         let sh_ok = TestnetServer::route_request(
             &state,
-            &HttpRequest {
-                method: "POST".to_string(),
-                path: "/tx/shielded".to_string(),
-                body: format!(
+            &HttpRequest::post_json(
+                "/tx/shielded",
+                format!(
                     "{{\"sender\":5,\"recipient_bucket\":0,\"recipient_slot\":6,\"amount\":400,\"auth_pad_id\":{},\"auth_tag\":\"{}\"}}",
                     spid,
                     hex_encode(&sh_tag)
                 ),
-                auth_header: None,
-            },
+            ),
         );
         assert_eq!(sh_ok.status_code, 200, "shielded auth failed: {}", sh_ok.body);
         assert_eq!(state.lock().unwrap().account_balance(5).unwrap().shielded_balance, 1_600);
         assert_eq!(state.lock().unwrap().account_balance(6).unwrap().shielded_balance, 400);
+        assert_eq!(state.lock().unwrap().account_balance(5).unwrap().express_balance, 50_000);
 
         // Replaying the same shielded auth key -> 401 Unauthorized (zero extra coins moved).
         let sh_replay = TestnetServer::route_request(
             &state,
-            &HttpRequest {
-                method: "POST".to_string(),
-                path: "/tx/shielded".to_string(),
-                body: format!(
+            &HttpRequest::post_json(
+                "/tx/shielded",
+                format!(
                     "{{\"sender\":5,\"recipient_bucket\":0,\"recipient_slot\":6,\"amount\":400,\"auth_pad_id\":{},\"auth_tag\":\"{}\"}}",
                     spid,
                     hex_encode(&sh_tag)
                 ),
-                auth_header: None,
-            },
+            ),
         );
         assert_eq!(sh_replay.status_code, 401);
         assert_eq!(state.lock().unwrap().account_balance(5).unwrap().shielded_balance, 1_600);
@@ -6894,43 +7253,26 @@ mod tests {
             data_dir: None,
         };
         let state = Arc::new(Mutex::new(TestnetState::new(config).expect("init state")));
-        state.lock().unwrap().faucet(7, 1_234, 9_876).unwrap();
 
-        // Register keys for account 7 and account 8.
+        // Register keys for account 7 and account 8 BEFORE funding (C-24).
         let reg7 = TestnetServer::route_request(
             &state,
-            &HttpRequest {
-                method: "POST".to_string(),
-                path: "/account/register".to_string(),
-                body: r#"{"account_id":7,"count":2}"#.to_string(),
-                auth_header: None,
-            },
+            &HttpRequest::post_json("/account/register", r#"{"account_id":7,"count":2}"#),
         );
         assert_eq!(reg7.status_code, 200);
         let keys7 = parse_registered_keys(&reg7.body);
 
         let reg8 = TestnetServer::route_request(
             &state,
-            &HttpRequest {
-                method: "POST".to_string(),
-                path: "/account/register".to_string(),
-                body: r#"{"account_id":8,"count":2}"#.to_string(),
-                auth_header: None,
-            },
+            &HttpRequest::post_json("/account/register", r#"{"account_id":8,"count":2}"#),
         );
         assert_eq!(reg8.status_code, 200);
         let keys8 = parse_registered_keys(&reg8.body);
 
+        state.lock().unwrap().faucet(7, 1_234, 9_876).unwrap();
+
         // Public GET /balance/7 MUST redact shielded balance and all 4 Shamir shares.
-        let pub_resp = TestnetServer::route_request(
-            &state,
-            &HttpRequest {
-                method: "GET".to_string(),
-                path: "/balance/7".to_string(),
-                body: String::new(),
-                auth_header: None,
-            },
-        );
+        let pub_resp = TestnetServer::route_request(&state, &HttpRequest::get("/balance/7"));
         assert_eq!(pub_resp.status_code, 200);
         assert_eq!(parse_json_u64(&pub_resp.body, "express_balance"), Some(1_234));
         assert_eq!(
@@ -6946,28 +7288,21 @@ mod tests {
         let thief_tag = compute_account_auth_tag(AUTH_DOMAIN_BALANCE, 7, 0, 0, 0, p8, r8, s8);
         let thief_resp = TestnetServer::route_request(
             &state,
-            &HttpRequest {
-                method: "POST".to_string(),
-                path: "/balance/private".to_string(),
-                body: format!(
+            &HttpRequest::post_json(
+                "/balance/private",
+                format!(
                     "{{\"account_id\":7,\"auth_pad_id\":{},\"auth_tag\":\"{}\"}}",
                     p8,
                     hex_encode(&thief_tag)
                 ),
-                auth_header: None,
-            },
+            ),
         );
         assert_eq!(thief_resp.status_code, 401);
 
         // Missing auth -> 401.
         let no_auth = TestnetServer::route_request(
             &state,
-            &HttpRequest {
-                method: "POST".to_string(),
-                path: "/balance/private".to_string(),
-                body: r#"{"account_id":7}"#.to_string(),
-                auth_header: None,
-            },
+            &HttpRequest::post_json("/balance/private", r#"{"account_id":7}"#),
         );
         assert_eq!(no_auth.status_code, 401);
 
@@ -6981,12 +7316,7 @@ mod tests {
         );
         let owner_resp = TestnetServer::route_request(
             &state,
-            &HttpRequest {
-                method: "POST".to_string(),
-                path: "/balance/private".to_string(),
-                body: owner_body.clone(),
-                auth_header: None,
-            },
+            &HttpRequest::post_json("/balance/private", owner_body.clone()),
         );
         assert_eq!(owner_resp.status_code, 200, "private balance failed: {}", owner_resp.body);
         assert_eq!(parse_json_u64(&owner_resp.body, "express_balance"), Some(1_234));
@@ -6997,12 +7327,7 @@ mod tests {
         // Replaying the consumed balance auth key -> 401.
         let replay_resp = TestnetServer::route_request(
             &state,
-            &HttpRequest {
-                method: "POST".to_string(),
-                path: "/balance/private".to_string(),
-                body: owner_body,
-                auth_header: None,
-            },
+            &HttpRequest::post_json("/balance/private", owner_body),
         );
         assert_eq!(replay_resp.status_code, 401);
     }
@@ -7024,18 +7349,11 @@ mod tests {
         // Keep a copy of the mined raw pages so we can also simulate a cross-epoch replay attack later!
         let cloned_pages_for_replay = honest_batch.pad_pages.clone();
         let cloned_qkd_for_replay = honest_batch.qkd_telemetry;
-        let commit_r = random_nonzero_field_elem();
-        let commit_s = random_field_elem();
-        let commit = PopMiner::commit_batch(&honest_batch, commit_r, commit_s);
+        let commit = PopMiner::commit_batch(&honest_batch);
 
         let commit_resp = TestnetServer::route_request(
             &state,
-            &HttpRequest {
-                method: "POST".to_string(),
-                path: "/pop/commit".to_string(),
-                body: format_pop_commit_body(&commit),
-                auth_header: None,
-            },
+            &HttpRequest::post_json("/pop/commit", format_pop_commit_body(&commit)),
         );
         assert_eq!(commit_resp.status_code, 200, "pop commit failed: {}", commit_resp.body);
         let (epoch0, _gamma0, counterparty0, challenge0, diff0) =
@@ -7043,19 +7361,13 @@ mod tests {
         assert_eq!(epoch0, 0);
         assert_ne!(counterparty0, 0);
 
-        let peer_receipt0 =
-            request_devnet_cosign(&state, 0, epoch0, commit.commit_r, &honest_batch);
+        let peer_receipt0 = request_devnet_cosign(&state, 0, epoch0, &honest_batch);
         let proof0 = PopMiner::answer_challenge(&mut honest_batch, &challenge0).with_liveness(1, 1);
 
         // C-12: Even without payout_address, omitting difficulty_nonce MUST be rejected (400)!
         let missing_diff_resp = TestnetServer::route_request(
             &state,
-            &HttpRequest {
-                method: "POST".to_string(),
-                path: "/pop/submit".to_string(),
-                body: format_pop_submit_body(&proof0, &peer_receipt0),
-                auth_header: None,
-            },
+            &HttpRequest::post_json("/pop/submit", format_pop_submit_body(&proof0, &peer_receipt0)),
         );
         assert_eq!(missing_diff_resp.status_code, 400);
 
@@ -7070,12 +7382,10 @@ mod tests {
         .expect("grind diff0");
         let submit_resp = TestnetServer::route_request(
             &state,
-            &HttpRequest {
-                method: "POST".to_string(),
-                path: "/pop/submit".to_string(),
-                body: format_pop_submit_body_opt_nonce(&proof0, &peer_receipt0, Some(nonce0)),
-                auth_header: None,
-            },
+            &HttpRequest::post_json(
+                "/pop/submit",
+                format_pop_submit_body_opt_nonce(&proof0, &peer_receipt0, Some(nonce0)),
+            ),
         );
         assert_eq!(submit_resp.status_code, 200, "honest pop submit failed: {}", submit_resp.body);
         assert_eq!(parse_json_str(&submit_resp.body, "status").as_deref(), Some("verified"));
@@ -7086,40 +7396,29 @@ mod tests {
         // Re-submitting without a new /pop/commit fails with 400.
         let dup_submit = TestnetServer::route_request(
             &state,
-            &HttpRequest {
-                method: "POST".to_string(),
-                path: "/pop/submit".to_string(),
-                body: format_pop_submit_body_opt_nonce(&proof0, &peer_receipt0, Some(nonce0)),
-                auth_header: None,
-            },
+            &HttpRequest::post_json(
+                "/pop/submit",
+                format_pop_submit_body_opt_nonce(&proof0, &peer_receipt0, Some(nonce0)),
+            ),
         );
         assert_eq!(dup_submit.status_code, 400);
 
         // --- Case 2: Forged proof (corrupted Beaver triple) slashes V1 50% and returns 400 ---
         let mut cheater_batch = PopMiner::mine_pad_batch(1, 8, 8).expect("mine v1 batch");
-        let c1_r = random_nonzero_field_elem();
-        let c1_s = random_field_elem();
-        let c1 = PopMiner::commit_batch(&cheater_batch, c1_r, c1_s);
+        let c1 = PopMiner::commit_batch_for_epoch(&cheater_batch, 1);
         let commit_resp1 = TestnetServer::route_request(
             &state,
-            &HttpRequest {
-                method: "POST".to_string(),
-                path: "/pop/commit".to_string(),
-                body: format_pop_commit_body(&c1),
-                auth_header: None,
-            },
+            &HttpRequest::post_json("/pop/commit", format_pop_commit_body(&c1)),
         );
-        assert_eq!(commit_resp1.status_code, 200);
+        assert_eq!(commit_resp1.status_code, 200, "commit1 failed: {}", commit_resp1.body);
         let (epoch1, _gamma1, _counterparty1, challenge1, diff1) =
             parse_challenge_only(1, &commit_resp1.body);
         assert_eq!(epoch1, 1);
-        let peer_receipt1 =
-            request_devnet_cosign(&state, 1, epoch1, c1.commit_r, &cheater_batch);
+        let peer_receipt1 = request_devnet_cosign(&state, 1, epoch1, &cheater_batch);
         let mut forged_proof1 =
             PopMiner::answer_challenge(&mut cheater_batch, &challenge1).with_liveness(1, 1);
         // Corrupt the sacrificed Beaver triple: c != a * b mod P!
-        forged_proof1.sacrificed_triple.c =
-            add_mod(forged_proof1.sacrificed_triple.c, 1);
+        forged_proof1.sacrificed_triple.c = add_mod(forged_proof1.sacrificed_triple.c, 1);
         let (nonce1, _) = grind_pop_difficulty_nonce(
             challenge1.challenge_r,
             &c1.batch_commitment,
@@ -7134,12 +7433,10 @@ mod tests {
         assert_eq!(bond_before_v1, DEFAULT_REQUIRED_BOND);
         let slash_resp1 = TestnetServer::route_request(
             &state,
-            &HttpRequest {
-                method: "POST".to_string(),
-                path: "/pop/submit".to_string(),
-                body: format_pop_submit_body_opt_nonce(&forged_proof1, &peer_receipt1, Some(nonce1)),
-                auth_header: None,
-            },
+            &HttpRequest::post_json(
+                "/pop/submit",
+                format_pop_submit_body_opt_nonce(&forged_proof1, &peer_receipt1, Some(nonce1)),
+            ),
         );
         assert_eq!(slash_resp1.status_code, 400);
         assert!(slash_resp1.body.contains("\"slashed\":true"));
@@ -7159,23 +7456,15 @@ mod tests {
             replay_triples,
             cloned_qkd_for_replay,
         );
-        let c2_r = random_nonzero_field_elem();
-        let c2_s = random_field_elem();
-        let c2 = PopMiner::commit_batch(&replay_batch, c2_r, c2_s);
+        let c2 = PopMiner::commit_batch_for_epoch(&replay_batch, 1);
         let commit_resp2 = TestnetServer::route_request(
             &state,
-            &HttpRequest {
-                method: "POST".to_string(),
-                path: "/pop/commit".to_string(),
-                body: format_pop_commit_body(&c2),
-                auth_header: None,
-            },
+            &HttpRequest::post_json("/pop/commit", format_pop_commit_body(&c2)),
         );
-        assert_eq!(commit_resp2.status_code, 200);
+        assert_eq!(commit_resp2.status_code, 200, "commit2 failed: {}", commit_resp2.body);
         let (epoch2, _gamma2, _counterparty2, challenge2, diff2) =
             parse_challenge_only(2, &commit_resp2.body);
-        let peer_receipt2 =
-            request_devnet_cosign(&state, 2, epoch2, c2.commit_r, &replay_batch);
+        let peer_receipt2 = request_devnet_cosign(&state, 2, epoch2, &replay_batch);
         let mut proof2 = PopMiner::answer_challenge(&mut replay_batch, &challenge2).with_liveness(1, 1);
         let (nonce2, _) = grind_pop_difficulty_nonce(
             challenge2.challenge_r,
@@ -7195,30 +7484,26 @@ mod tests {
             bad_receipt.counterparty_mac[0] ^= 0xff;
             let slash_resp2 = TestnetServer::route_request(
                 &state,
-                &HttpRequest {
-                    method: "POST".to_string(),
-                    path: "/pop/submit".to_string(),
-                    body: format_pop_submit_body_opt_nonce(&proof2, &bad_receipt, Some(nonce2)),
-                    auth_header: None,
-                },
+                &HttpRequest::post_json(
+                    "/pop/submit",
+                    format_pop_submit_body_opt_nonce(&proof2, &bad_receipt, Some(nonce2)),
+                ),
             );
             assert_eq!(slash_resp2.status_code, 400);
             assert!(slash_resp2.body.contains("\"slashed\":true"));
         } else {
             let slash_resp2 = TestnetServer::route_request(
                 &state,
-                &HttpRequest {
-                    method: "POST".to_string(),
-                    path: "/pop/submit".to_string(),
-                    body: format_pop_submit_body_opt_nonce(&proof2, &peer_receipt2, Some(nonce2)),
-                    auth_header: None,
-                },
+                &HttpRequest::post_json(
+                    "/pop/submit",
+                    format_pop_submit_body_opt_nonce(&proof2, &peer_receipt2, Some(nonce2)),
+                ),
             );
             assert_eq!(slash_resp2.status_code, 400);
             assert!(slash_resp2.body.contains("\"slashed\":true"));
             assert!(slash_resp2.body.contains("replay"));
         }
-        let _ = compute_pages_commitment_digest(&c2.page_digests, c2.commit_r);
+        let _ = compute_pages_sha3_root(2, 1, &c2.page_digests);
         let _ = &mut proof2;
         assert_eq!(
             state.lock().unwrap().tokenomics.vault(2).unwrap().bond,
@@ -7482,24 +7767,20 @@ mod tests {
         for i in 1..=MAX_PEERS_PER_SUBNET {
             let resp = TestnetServer::route_request(
                 &state,
-                &HttpRequest {
-                    method: "POST".to_string(),
-                    path: "/p2p/announce".to_string(),
-                    body: format!("{{\"addr\":\"198.51.100.{i}:8080\",\"node_id\":{i}}}"),
-                    auth_header: None,
-                },
+                &HttpRequest::post_json(
+                    "/p2p/announce",
+                    format!("{{\"addr\":\"198.51.100.{i}:8080\",\"node_id\":{i}}}"),
+                ),
             );
             assert_eq!(resp.status_code, 200);
         }
         // 5th peer in same /24 subnet MUST be rejected (eclipse defense).
         let resp_eclipse = TestnetServer::route_request(
             &state,
-            &HttpRequest {
-                method: "POST".to_string(),
-                path: "/p2p/announce".to_string(),
-                body: "{\"addr\":\"198.51.100.5:8080\",\"node_id\":5}".to_string(),
-                auth_header: None,
-            },
+            &HttpRequest::post_json(
+                "/p2p/announce",
+                "{\"addr\":\"198.51.100.5:8080\",\"node_id\":5}",
+            ),
         );
         assert_eq!(resp_eclipse.status_code, 400);
         assert!(resp_eclipse.body.contains("eclipse"));
@@ -7507,24 +7788,20 @@ mod tests {
         // IPv4-mapped IPv6 in the same /24 must also be rejected (cannot bypass /24 cap).
         let resp_mapped = TestnetServer::route_request(
             &state,
-            &HttpRequest {
-                method: "POST".to_string(),
-                path: "/p2p/announce".to_string(),
-                body: "{\"addr\":\"[::ffff:198.51.100.6]:8080\",\"node_id\":6}".to_string(),
-                auth_header: None,
-            },
+            &HttpRequest::post_json(
+                "/p2p/announce",
+                "{\"addr\":\"[::ffff:198.51.100.6]:8080\",\"node_id\":6}",
+            ),
         );
         assert_eq!(resp_mapped.status_code, 400);
 
         // Different /24 subnet succeeds.
         let resp_other = TestnetServer::route_request(
             &state,
-            &HttpRequest {
-                method: "POST".to_string(),
-                path: "/p2p/announce".to_string(),
-                body: "{\"addr\":\"198.51.101.1:8080\",\"node_id\":10}".to_string(),
-                auth_header: None,
-            },
+            &HttpRequest::post_json(
+                "/p2p/announce",
+                "{\"addr\":\"198.51.101.1:8080\",\"node_id\":10}",
+            ),
         );
         assert_eq!(resp_other.status_code, 200);
 
@@ -7532,12 +7809,10 @@ mod tests {
         for port in 19001..=19006 {
             let resp = TestnetServer::route_request(
                 &state,
-                &HttpRequest {
-                    method: "POST".to_string(),
-                    path: "/p2p/announce".to_string(),
-                    body: format!("{{\"addr\":\"127.0.0.1:{port}\",\"node_id\":{port}}}"),
-                    auth_header: None,
-                },
+                &HttpRequest::post_json(
+                    "/p2p/announce",
+                    format!("{{\"addr\":\"127.0.0.1:{port}\",\"node_id\":{port}}}"),
+                ),
             );
             assert_eq!(resp.status_code, 200);
         }
@@ -7545,12 +7820,10 @@ mod tests {
         // SSRF metadata IP rejected.
         let resp_ssrf = TestnetServer::route_request(
             &state,
-            &HttpRequest {
-                method: "POST".to_string(),
-                path: "/p2p/announce".to_string(),
-                body: "{\"addr\":\"169.254.169.254:80\",\"node_id\":99}".to_string(),
-                auth_header: None,
-            },
+            &HttpRequest::post_json(
+                "/p2p/announce",
+                "{\"addr\":\"169.254.169.254:80\",\"node_id\":99}",
+            ),
         );
         assert_eq!(resp_ssrf.status_code, 400);
     }
@@ -7575,27 +7848,30 @@ mod tests {
         let (v0_share_before, v1_share_before) = {
             let mut st = TestnetState::new(cfg.clone()).expect("init persistent testnet");
             assert!(st.status_json().contains("\"persistence_enabled\":true"));
-            st.faucet(1, 1000, 500).expect("faucet acct 1");
-            st.express_transfer(1, 2, 250).expect("express 1->2");
+            st.faucet(1, 100_000, 500).expect("faucet acct 1 #1");
+            st.faucet(1, 100_000, 0).expect("faucet acct 1 #2");
+            st.faucet(1, 100_000, 0).expect("faucet acct 1 #3");
+            st.express_transfer(1, 2, 20_000).expect("express 1->2");
             st.shielded_transfer(1, 0, 2, 120).expect("shielded 1->2");
             st.refresh_epoch().expect("refresh epoch");
             let snap2 = st.account_balance(2).unwrap();
-            assert_eq!(snap2.express_balance, 250);
+            assert_eq!(snap2.express_balance, 20_000);
             assert_eq!(snap2.shielded_balance, 120);
             assert_eq!(snap2.epoch, 2);
             (snap2.v0_shamir_share, snap2.v1_shamir_share)
         }; // Simulated full server crash / process exit!
 
-        // Reopen from disk — balances, Shamir shares, heights, and PSS epoch MUST survive!
+        // Reopen from disk: balances, Shamir shares, heights, and PSS epoch MUST survive!
         let mut recovered = TestnetState::new(cfg).expect("recover persistent testnet");
-        assert_eq!(recovered.blocks_finalized, 2);
+        assert_eq!(recovered.blocks_finalized, 4);
         assert_eq!(recovered.express_txs, 1);
         assert_eq!(recovered.shielded_txs, 1);
         let acct1 = recovered.account_balance(1).unwrap();
         let acct2 = recovered.account_balance(2).unwrap();
-        assert_eq!(acct1.express_balance, 750);
+        // 300,000 - (20,000 + 10,000 express fee) - 250,000 shielded fee = 20,000
+        assert_eq!(acct1.express_balance, 20_000);
         assert_eq!(acct1.shielded_balance, 380);
-        assert_eq!(acct2.express_balance, 250);
+        assert_eq!(acct2.express_balance, 20_000);
         assert_eq!(acct2.shielded_balance, 120);
         assert_eq!(acct2.epoch, 2);
         assert_eq!(acct2.v0_shamir_share, v0_share_before);
@@ -7605,7 +7881,7 @@ mod tests {
         let tx = recovered
             .express_transfer(2, 3, 50)
             .expect("post-recovery express tx");
-        assert_eq!(tx.block_height, 3);
+        assert_eq!(tx.block_height, 5);
         assert_eq!(recovered.account_balance(3).unwrap().express_balance, 50);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -7647,34 +7923,19 @@ mod tests {
         // 1. Hardened mode MUST block devnet /faucet, manual /epoch/refresh, and custodial keygen!
         let r_faucet = TestnetServer::route_request(
             &state,
-            &HttpRequest {
-                method: "POST".into(),
-                path: "/faucet".into(),
-                body: r#"{"account_id":1,"express":1000}"#.into(),
-                auth_header: None,
-            },
+            &HttpRequest::post_json("/faucet", r#"{"account_id":1,"express":1000}"#),
         );
         assert_eq!(r_faucet.status_code, 403, "hardened /faucet must return 403");
 
         let r_epoch = TestnetServer::route_request(
             &state,
-            &HttpRequest {
-                method: "POST".into(),
-                path: "/epoch/refresh".into(),
-                body: "{}".into(),
-                auth_header: None,
-            },
+            &HttpRequest::post_json("/epoch/refresh", "{}"),
         );
         assert_eq!(r_epoch.status_code, 403, "hardened /epoch/refresh must return 403");
 
         let r_custodial = TestnetServer::route_request(
             &state,
-            &HttpRequest {
-                method: "POST".into(),
-                path: "/account/register".into(),
-                body: r#"{"account_id":1,"count":4}"#.into(),
-                auth_header: None,
-            },
+            &HttpRequest::post_json("/account/register", r#"{"account_id":1,"count":4}"#),
         );
         assert_eq!(
             r_custodial.status_code, 403,
@@ -7685,42 +7946,25 @@ mod tests {
         let ots_root_hex = "ab".repeat(32);
         let r_ots = TestnetServer::route_request(
             &state,
-            &HttpRequest {
-                method: "POST".into(),
-                path: "/account/register".into(),
-                body: format!("{{\"account_id\":1,\"ots_root\":\"{ots_root_hex}\"}}"),
-                auth_header: None,
-            },
+            &HttpRequest::post_json(
+                "/account/register",
+                format!("{{\"account_id\":1,\"ots_root\":\"{ots_root_hex}\"}}"),
+            ),
         );
         assert_eq!(r_ots.status_code, 200, "public ots_root registration failed: {}", r_ots.body);
-        let r_acc = TestnetServer::route_request(
-            &state,
-            &HttpRequest {
-                method: "GET".into(),
-                path: "/account/1".into(),
-                body: String::new(),
-                auth_header: None,
-            },
-        );
+        let r_acc = TestnetServer::route_request(&state, &HttpRequest::get("/account/1"));
         assert_eq!(r_acc.status_code, 200);
         assert!(r_acc.body.contains(&ots_root_hex));
 
         // 3. Anonymous /pop/commit is rejected (401); authenticated /pop/commit succeeds AND
         //    NEVER leaks peer_key_r or peer_key_s!
         let mut batch0 = PopMiner::mine_pad_batch(0, 8, 8).expect("mine v0 batch");
-        let commit_r = random_nonzero_field_elem();
-        let commit_s = random_field_elem();
-        let commit0 = PopMiner::commit_batch(&batch0, commit_r, commit_s);
+        let commit0 = PopMiner::commit_batch(&batch0);
         let base_commit_body = format_pop_commit_body(&commit0);
 
         let r_anon_commit = TestnetServer::route_request(
             &state,
-            &HttpRequest {
-                method: "POST".into(),
-                path: "/pop/commit".into(),
-                body: base_commit_body.clone(),
-                auth_header: None,
-            },
+            &HttpRequest::post_json("/pop/commit", base_commit_body.clone()),
         );
         assert_eq!(r_anon_commit.status_code, 401, "unauthenticated /pop/commit must return 401");
 
@@ -7729,9 +7973,9 @@ mod tests {
             0,
             commit0.pad_pages_mined,
             commit0.beaver_triples_mined,
-            commit_r,
-            commit_s,
+            &commit0.page_digests,
             &commit0.batch_commitment,
+            &commit0.beaver_triple_digests,
             &commit0.beaver_commitment,
         );
         let sig_commit = k0.sign_message(&commit_msg);
@@ -7747,12 +7991,7 @@ mod tests {
         );
         let r_ok_commit = TestnetServer::route_request(
             &state,
-            &HttpRequest {
-                method: "POST".into(),
-                path: "/pop/commit".into(),
-                body: signed_commit_body,
-                auth_header: None,
-            },
+            &HttpRequest::post_json("/pop/commit", signed_commit_body),
         );
         assert_eq!(r_ok_commit.status_code, 200, "signed /pop/commit failed: {}", r_ok_commit.body);
         assert!(
@@ -7774,18 +8013,14 @@ mod tests {
             0,
             &batch0.pad_pages,
             8,
-            commit0.commit_r,
+            commit0.beaver_commitment,
             batch0.qkd_telemetry,
             &PeerReceiptKey::generate(),
-        );
+        )
+        .unwrap();
         let r_anon_slash = TestnetServer::route_request(
             &state,
-            &HttpRequest {
-                method: "POST".into(),
-                path: "/pop/submit".into(),
-                body: format_pop_submit_body(&fake_proof, &fake_rcpt),
-                auth_header: None,
-            },
+            &HttpRequest::post_json("/pop/submit", format_pop_submit_body(&fake_proof, &fake_rcpt)),
         );
         assert_eq!(r_anon_slash.status_code, 401, "anonymous /pop/submit must return 401");
         assert_eq!(
@@ -7829,15 +8064,13 @@ mod tests {
         };
         let r_bad_fraud = TestnetServer::route_request(
             &state,
-            &HttpRequest {
-                method: "POST".into(),
-                path: "/fraud/submit".into(),
-                body: format!(
+            &HttpRequest::post_json(
+                "/fraud/submit",
+                format!(
                     "{{\"proof_hex\":\"{}\"}}",
                     to_hex(&fake_eq.to_compact_bytes().unwrap())
                 ),
-                auth_header: None,
-            },
+            ),
         );
         assert_eq!(
             r_bad_fraud.status_code, 401,
@@ -7866,12 +8099,7 @@ mod tests {
         let real_eq_hex = to_hex(&real_eq.to_compact_bytes().unwrap());
         let r_fraud = TestnetServer::route_request(
             &state,
-            &HttpRequest {
-                method: "POST".into(),
-                path: "/fraud/submit".into(),
-                body: format!("{{\"proof_hex\":\"{real_eq_hex}\"}}"),
-                auth_header: None,
-            },
+            &HttpRequest::post_json("/fraud/submit", format!("{{\"proof_hex\":\"{real_eq_hex}\"}}")),
         );
         assert_eq!(r_fraud.status_code, 200, "fraud/submit failed: {}", r_fraud.body);
         assert_eq!(state.lock().unwrap().tokenomics.vault(0).unwrap().bond, 0);
@@ -7879,12 +8107,7 @@ mod tests {
         // 5c. Duplicate replay of same EquivocationProof is deduplicated cleanly!
         let r_fraud_dup = TestnetServer::route_request(
             &state,
-            &HttpRequest {
-                method: "POST".into(),
-                path: "/fraud/submit".into(),
-                body: format!("{{\"proof_hex\":\"{real_eq_hex}\"}}"),
-                auth_header: None,
-            },
+            &HttpRequest::post_json("/fraud/submit", format!("{{\"proof_hex\":\"{real_eq_hex}\"}}")),
         );
         assert_eq!(r_fraud_dup.status_code, 200);
         assert!(r_fraud_dup.body.contains("\"status\":\"duplicate\""));
@@ -7892,24 +8115,14 @@ mod tests {
         // 5d. H-28: Unauthenticated ots_root overwrite on already-registered account 1 MUST be 409!
         let r_hijack = TestnetServer::route_request(
             &state,
-            &HttpRequest {
-                method: "POST".into(),
-                path: "/account/register".into(),
-                body: format!("{{\"account_id\":1,\"ots_root\":\"{}\"}}", "bb".repeat(32)),
-                auth_header: None,
-            },
+            &HttpRequest::post_json(
+                "/account/register",
+                format!("{{\"account_id\":1,\"ots_root\":\"{}\"}}", "bb".repeat(32)),
+            ),
         );
         assert_eq!(r_hijack.status_code, 409, "ots_root overwrite must be 409 Conflict");
 
-        let r_fin = TestnetServer::route_request(
-            &state,
-            &HttpRequest {
-                method: "GET".into(),
-                path: "/finality/status".into(),
-                body: String::new(),
-                auth_header: None,
-            },
-        );
+        let r_fin = TestnetServer::route_request(&state, &HttpRequest::get("/finality/status"));
         assert_eq!(r_fin.status_code, 200);
         assert!(r_fin.body.contains("\"equivocation_count\":1"));
         assert!(r_fin.body.contains("\"hardened_mode\":true"));
@@ -7948,17 +8161,10 @@ mod tests {
 
         // 1. Mine real pad batch & commit via POST /pop/commit.
         let mut batch = PopMiner::mine_pad_batch(0, 6, 4).expect("mine batch");
-        let commit_r = random_nonzero_field_elem();
-        let commit_s = random_field_elem();
-        let commitment = PopMiner::commit_batch(&batch, commit_r, commit_s);
+        let commitment = PopMiner::commit_batch(&batch);
         let r_commit = TestnetServer::route_request(
             &state,
-            &HttpRequest {
-                method: "POST".into(),
-                path: "/pop/commit".into(),
-                body: format_pop_commit_body(&commitment),
-                auth_header: None,
-            },
+            &HttpRequest::post_json("/pop/commit", format_pop_commit_body(&commitment)),
         );
         assert_eq!(r_commit.status_code, 200, "commit failed: {}", r_commit.body);
         let net_diff = parse_json_u64(&r_commit.body, "network_difficulty")
@@ -7967,7 +8173,7 @@ mod tests {
 
         let (epoch0, _gamma0, _counterparty_id, challenge, _net_diff2) =
             parse_challenge_only(0, &r_commit.body);
-        let receipt = request_devnet_cosign(&state, 0, epoch0, commitment.commit_r, &batch);
+        let receipt = request_devnet_cosign(&state, 0, epoch0, &batch);
         let proof = PopMiner::answer_challenge(&mut batch, &challenge).with_liveness(1, 1);
 
         // 2. Submitting with payout_address WITHOUT valid difficulty_nonce is rejected with 0 payout!
@@ -7976,12 +8182,7 @@ mod tests {
         let missing_nonce_body = format!("{base_body},\"payout_address\":\"{payout_bech32}\"}}");
         let r_no_nonce = TestnetServer::route_request(
             &state,
-            &HttpRequest {
-                method: "POST".into(),
-                path: "/pop/submit".into(),
-                body: missing_nonce_body,
-                auth_header: None,
-            },
+            &HttpRequest::post_json("/pop/submit", missing_nonce_body),
         );
         assert_eq!(r_no_nonce.status_code, 400);
         assert!(r_no_nonce.body.contains("\"payout_vern\":0"));
@@ -7989,12 +8190,7 @@ mod tests {
         // Balance before valid submit MUST be 0!
         let r_acct0 = TestnetServer::route_request(
             &state,
-            &HttpRequest {
-                method: "GET".into(),
-                path: format!("/account/{payout_bech32}"),
-                body: String::new(),
-                auth_header: None,
-            },
+            &HttpRequest::get(format!("/account/{payout_bech32}")),
         );
         assert_eq!(r_acct0.status_code, 200);
         assert_eq!(parse_json_u64(&r_acct0.body, "balance"), Some(0));
@@ -8014,12 +8210,7 @@ mod tests {
         );
         let r_ok = TestnetServer::route_request(
             &state,
-            &HttpRequest {
-                method: "POST".into(),
-                path: "/pop/submit".into(),
-                body: valid_body,
-                auth_header: None,
-            },
+            &HttpRequest::post_json("/pop/submit", valid_body),
         );
         assert_eq!(r_ok.status_code, 200, "valid PoP payout failed: {}", r_ok.body);
         let payout_vern = parse_json_u64(&r_ok.body, "payout_vern").unwrap();
@@ -8029,12 +8220,7 @@ mod tests {
         // Verify GET /account/<vrnm1...> immediately reflects exact payout!
         let r_acct1 = TestnetServer::route_request(
             &state,
-            &HttpRequest {
-                method: "GET".into(),
-                path: format!("/account/{payout_bech32}"),
-                body: String::new(),
-                auth_header: None,
-            },
+            &HttpRequest::get(format!("/account/{payout_bech32}")),
         );
         assert_eq!(r_acct1.status_code, 200);
         assert_eq!(parse_json_u64(&r_acct1.body, "balance"), Some(payout_vern));
@@ -8070,19 +8256,11 @@ mod tests {
             ("/tx/signed", r#"{"sender":1,"recipient":2,"amount":1,"nullifier":"€€€€€€€€€€€€€€€€€€€€€€","auth_pad_id":1,"auth_tag":"00000000000000000000000000000000"}"#),
             ("/account/register", r#"{"account_id":1,"ots_root":"a🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀b"}"#),
             ("/uss/share", r#"{"account_hex":"0000000000000000000000000000000000000000000000000000000000000001","share_hex":"aébc"}"#),
-            ("/pop/commit", r#"{"validator_id":0,"pad_pages_mined":1,"beaver_triples_mined":1,"commit_r":"0x01","commit_s":"0x01","page_digests":["0x01"],"batch_commitment":"aééééééééééééééé","beaver_triple_digests":["0x01"],"beaver_commitment":"00000000000000000000000000000000"}"#),
+            ("/pop/commit", r#"{"validator_id":0,"pad_pages_mined":1,"beaver_triples_mined":1,"page_digests":["aééé"],"batch_commitment":"aééééééééééééééé","beaver_triple_digests":["00"],"beaver_commitment":"0000000000000000000000000000000000000000000000000000000000000000"}"#),
             ("/fraud/submit", r#"{"proof_hex":"aééé"}"#),
         ];
         for (path, body) in cases {
-            let resp = TestnetServer::route_request(
-                &state,
-                &HttpRequest {
-                    method: "POST".to_string(),
-                    path: path.to_string(),
-                    body: body.to_string(),
-                    auth_header: None,
-                },
-            );
+            let resp = TestnetServer::route_request(&state, &HttpRequest::post_json(path, body));
             assert!(
                 resp.status_code == 400 || resp.status_code == 401,
                 "UTF-8 hex on {path} must return 400/401, got {}: {}",
@@ -8151,24 +8329,14 @@ mod tests {
             let stx_hex = hex_encode(&signed.to_bytes());
             let r_tx = TestnetServer::route_request(
                 &state,
-                &HttpRequest {
-                    method: "POST".into(),
-                    path: "/tx/signed".into(),
-                    body: format!("{{\"signed_tx_hex\":\"{stx_hex}\"}}"),
-                    auth_header: None,
-                },
+                &HttpRequest::post_json("/tx/signed", format!("{{\"signed_tx_hex\":\"{stx_hex}\"}}")),
             );
             assert_eq!(r_tx.status_code, 200, "signed tx failed: {}", r_tx.body);
 
             // Check GET /account/<addr> exposes next_nonce and spent_leaves == 1.
             let r_acct = TestnetServer::route_request(
                 &state,
-                &HttpRequest {
-                    method: "GET".into(),
-                    path: format!("/account/{}", sender_addr.to_bech32m(Network::Testnet)),
-                    body: String::new(),
-                    auth_header: None,
-                },
+                &HttpRequest::get(format!("/account/{}", sender_addr.to_bech32m(Network::Testnet))),
             );
             assert_eq!(r_acct.status_code, 200);
             assert_eq!(parse_json_u64(&r_acct.body, "next_nonce"), Some(1));
@@ -8195,12 +8363,10 @@ mod tests {
             // Hardened /pop/cosign MUST return 403!
             let r_cosign = TestnetServer::route_request(
                 &state,
-                &HttpRequest {
-                    method: "POST".into(),
-                    path: "/pop/cosign".into(),
-                    body: r#"{"validator_id":0,"epoch":0,"pad_pages_hex":["00"],"qber_bits":0,"sifted_bits":1000,"decoy_ratio_bits":0,"y1_bits":0}"#.into(),
-                    auth_header: None,
-                },
+                &HttpRequest::post_json(
+                    "/pop/cosign",
+                    r#"{"validator_id":0,"epoch":0,"pad_pages_hex":["00"],"qber_bits":0,"sifted_bits":1000,"decoy_ratio_bits":0,"y1_bits":0}"#,
+                ),
             );
             assert_eq!(r_cosign.status_code, 403);
 
@@ -8216,15 +8382,7 @@ mod tests {
                 ("/tx/shielded", r#"{"sender":1,"recipient_bucket":0,"recipient_slot":2,"amount":10,"auth_pad_id":1,"auth_tag":"00000000000000000000000000000000"}"#),
                 ("/tx/signed", r#"{"sender":1,"recipient":2,"amount":10,"nullifier":"0000000000000000000000000000000000000000000000000000000000000001","auth_pad_id":1,"auth_tag":"00000000000000000000000000000000"}"#),
             ] {
-                let r = TestnetServer::route_request(
-                    &state,
-                    &HttpRequest {
-                        method: "POST".into(),
-                        path: path.into(),
-                        body: body.into(),
-                        auth_header: None,
-                    },
-                );
+                let r = TestnetServer::route_request(&state, &HttpRequest::post_json(path, body));
                 assert_eq!(r.status_code, 503, "{path} must return 503 while frozen: {}", r.body);
             }
             let _ = grind_pop_difficulty_nonce;
@@ -8262,12 +8420,7 @@ mod tests {
         let state2 = Arc::new(Mutex::new(recovered_mut));
         let r_replay = TestnetServer::route_request(
             &state2,
-            &HttpRequest {
-                method: "POST".into(),
-                path: "/tx/signed".into(),
-                body: format!("{{\"signed_tx_hex\":\"{signed_tx_hex}\"}}"),
-                auth_header: None,
-            },
+            &HttpRequest::post_json("/tx/signed", format!("{{\"signed_tx_hex\":\"{signed_tx_hex}\"}}")),
         );
         assert_eq!(
             r_replay.status_code, 401,
@@ -8299,17 +8452,15 @@ mod tests {
         let state = Arc::new(Mutex::new(st));
 
         let mut batch0 = PopMiner::mine_pad_batch(0, 8, 8).unwrap();
-        let commit_r = random_nonzero_field_elem();
-        let commit_s = random_field_elem();
-        let commit0 = PopMiner::commit_batch(&batch0, commit_r, commit_s);
+        let commit0 = PopMiner::commit_batch(&batch0);
         let commit_msg = pop_http_commit_sign_bytes(
             0,
             0,
             commit0.pad_pages_mined,
             commit0.beaver_triples_mined,
-            commit_r,
-            commit_s,
+            &commit0.page_digests,
             &commit0.batch_commitment,
+            &commit0.beaver_triple_digests,
             &commit0.beaver_commitment,
         );
         let sig_commit = k0.sign_message(&commit_msg);
@@ -8327,24 +8478,14 @@ mod tests {
 
         let r1 = TestnetServer::route_request(
             &state,
-            &HttpRequest {
-                method: "POST".into(),
-                path: "/pop/commit".into(),
-                body: signed_commit.clone(),
-                auth_header: None,
-            },
+            &HttpRequest::post_json("/pop/commit", signed_commit.clone()),
         );
         assert_eq!(r1.status_code, 200, "first signed /pop/commit failed: {}", r1.body);
 
         // C-02: Replaying or overwriting an already-pending /pop/commit in the active epoch MUST return 409!
         let r_dup = TestnetServer::route_request(
             &state,
-            &HttpRequest {
-                method: "POST".into(),
-                path: "/pop/commit".into(),
-                body: signed_commit,
-                auth_header: None,
-            },
+            &HttpRequest::post_json("/pop/commit", signed_commit),
         );
         assert_eq!(
             r_dup.status_code, 409,
@@ -8365,10 +8506,11 @@ mod tests {
             0,
             &batch0.pad_pages,
             8,
-            commit_r,
+            commit0.beaver_commitment,
             batch0.qkd_telemetry,
             &PeerReceiptKey::generate(),
-        );
+        )
+        .unwrap();
         let raw_samples: Vec<Vec<u8>> = proof
             .audited_pad_samples
             .iter()
@@ -8394,7 +8536,8 @@ mod tests {
             proof.qkd_telemetry.decoy_yield_ratio.to_bits(),
             proof.qkd_telemetry.single_photon_yield_lower_bound.to_bits(),
             rcpt.counterparty_id,
-            rcpt.pages_commitment_digest,
+            &rcpt.pages_commitment_root,
+            &rcpt.beaver_commitment_root,
             &rcpt.counterparty_mac,
             1,
             1,
@@ -8416,12 +8559,7 @@ mod tests {
         );
         let r_tamper = TestnetServer::route_request(
             &state,
-            &HttpRequest {
-                method: "POST".into(),
-                path: "/pop/submit".into(),
-                body: tampered_submit,
-                auth_header: None,
-            },
+            &HttpRequest::post_json("/pop/submit", tampered_submit),
         );
         assert_eq!(
             r_tamper.status_code, 401,
@@ -8433,5 +8571,285 @@ mod tests {
             bond_before,
             "C-02: honest validator must NEVER be slashed when attacker tampers pad_pages_mined"
         );
+    }
+
+    #[test]
+    fn test_c06_pop_commit_mitm_digest_tamper_and_epoch_zero_rejected_without_slashing() {
+        let mut st = TestnetState::new(TestnetConfig::default()).unwrap();
+        st.enable_hardened_mode();
+        // Advance tokenomics epoch 0 -> 1 so active epoch is 1!
+        let _ = st.tokenomics.settle_epoch();
+        assert_eq!(st.tokenomics.current_epoch(), 1);
+        let k0 = crate::safety_finality::HashOtsValidatorKey::from_seed_with_height(0, [0x77; 32], 5);
+        st.validator_auth_registry.register_public_key(k0.public_key());
+        let state = Arc::new(Mutex::new(st));
+
+        let batch = PopMiner::mine_pad_batch(0, 6, 6).unwrap();
+        let commit_ep1 = PopMiner::commit_batch_for_epoch(&batch, 1);
+
+        // 1. C-06: Submitting epoch: 0 when active epoch is 1 MUST be rejected (400), no exemption!
+        let commit_ep0 = PopMiner::commit_batch_for_epoch(&batch, 0);
+        let msg0 = pop_http_commit_sign_bytes(
+            0,
+            0,
+            commit_ep0.pad_pages_mined,
+            commit_ep0.beaver_triples_mined,
+            &commit_ep0.page_digests,
+            &commit_ep0.batch_commitment,
+            &commit_ep0.beaver_triple_digests,
+            &commit_ep0.beaver_commitment,
+        );
+        let sig0_hex = hex_encode(&k0.sign_message(&msg0).ots_sig_bytes);
+        let base0 = format_pop_commit_body(&commit_ep0);
+        let body0 = format!("{},\"validator_sig_hex\":\"{}\"}}", &base0[..base0.len() - 1], sig0_hex);
+        let r_ep0 = TestnetServer::route_request(&state, &HttpRequest::post_json("/pop/commit", body0));
+        assert_eq!(r_ep0.status_code, 400, "C-06: epoch=0 on active epoch=1 must return 400");
+
+        // 2. C-06: Sign honest epoch-1 commitment, then have MITM mutate one entry of page_digests
+        //    (keeping batch_commitment & signature unchanged) -> MUST fail with 400/401 & ZERO slash!
+        let msg1 = pop_http_commit_sign_bytes(
+            0,
+            1,
+            commit_ep1.pad_pages_mined,
+            commit_ep1.beaver_triples_mined,
+            &commit_ep1.page_digests,
+            &commit_ep1.batch_commitment,
+            &commit_ep1.beaver_triple_digests,
+            &commit_ep1.beaver_commitment,
+        );
+        let sig1_hex = hex_encode(&k0.sign_message(&msg1).ots_sig_bytes);
+        let mut tampered_commit = commit_ep1.clone();
+        tampered_commit.page_digests[0][0] ^= 0xff;
+        let base_tamper = format_pop_commit_body(&tampered_commit);
+        let body_tamper = format!(
+            "{},\"validator_sig_hex\":\"{}\"}}",
+            &base_tamper[..base_tamper.len() - 1],
+            sig1_hex
+        );
+        let bond_before = state.lock().unwrap().tokenomics.vault(0).unwrap().bond;
+        let r_mitm =
+            TestnetServer::route_request(&state, &HttpRequest::post_json("/pop/commit", body_tamper));
+        assert!(
+            r_mitm.status_code == 400 || r_mitm.status_code == 401,
+            "C-06: MITM tampered page_digests must fail closed: {} {}",
+            r_mitm.status_code,
+            r_mitm.body
+        );
+        assert_eq!(
+            state.lock().unwrap().tokenomics.vault(0).unwrap().bond,
+            bond_before,
+            "C-06: MITM tamper must never slash honest validator"
+        );
+    }
+
+    #[test]
+    fn test_c24_hardened_blocks_explicit_cw_mac_and_persists_auth_keys_across_restart() {
+        let dir = std::env::temp_dir().join(format!(
+            "vernam_c24_persist_{}_{}",
+            std::process::id(),
+            random_field_elem() as u64
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = TestnetConfig {
+            bind_addr: "127.0.0.1:0".to_string(),
+            num_buckets: 4,
+            max_accounts: 64,
+            data_dir: Some(dir.clone()),
+        };
+
+        // 1. Hardened mode MUST block explicit (pad_id, r, s) registration AND legacy CW-MAC routes!
+        let mut hard = TestnetState::new(TestnetConfig::default()).unwrap();
+        hard.enable_hardened_mode();
+        let hard_arc = Arc::new(Mutex::new(hard));
+        let r_val = random_nonzero_field_elem();
+        let s_val = random_field_elem();
+        let r_explicit = TestnetServer::route_request(
+            &hard_arc,
+            &HttpRequest::post_json(
+                "/account/register",
+                format!(
+                    "{{\"account_id\":1,\"pad_id\":1,\"r\":\"0x{:032x}\",\"s\":\"0x{:032x}\"}}",
+                    r_val, s_val
+                ),
+            ),
+        );
+        assert_eq!(
+            r_explicit.status_code, 403,
+            "C-24: hardened mode must forbid explicit (pad_id, r, s) registration: {}",
+            r_explicit.body
+        );
+        for (path, body) in [
+            ("/tx/express", r#"{"sender":1,"recipient":2,"amount":10,"auth_pad_id":1,"auth_tag":"00000000000000000000000000000000"}"#),
+            ("/tx/shielded", r#"{"sender":1,"recipient_bucket":0,"recipient_slot":2,"amount":10,"auth_pad_id":1,"auth_tag":"00000000000000000000000000000000"}"#),
+            ("/balance/private", r#"{"account_id":1,"auth_pad_id":1,"auth_tag":"00000000000000000000000000000000"}"#),
+            ("/tx/signed", r#"{"sender":1,"recipient":2,"amount":10,"nullifier":"0000000000000000000000000000000000000000000000000000000000000001","auth_pad_id":1,"auth_tag":"00000000000000000000000000000000"}"#),
+        ] {
+            let resp = TestnetServer::route_request(&hard_arc, &HttpRequest::post_json(path, body));
+            assert_eq!(
+                resp.status_code, 403,
+                "C-24: hardened mode must disable legacy CW-MAC route {path}: {}",
+                resp.body
+            );
+        }
+
+        // 2. Dev mode with persistence: register account 1 BEFORE funding, verify already-funded
+        //    account 9 cannot be claimed via CW-MAC (409), then restart from disk and prove
+        //    auth_keys survived intact!
+        let acct1_keys = {
+            let st = Arc::new(Mutex::new(TestnetState::new(cfg.clone()).unwrap()));
+            let r_reg = TestnetServer::route_request(
+                &st,
+                &HttpRequest::post_json("/account/register", r#"{"account_id":1,"count":3}"#),
+            );
+            assert_eq!(r_reg.status_code, 200);
+            let keys = parse_registered_keys(&r_reg.body);
+            st.lock().unwrap().faucet(1, 50_000, 0).unwrap();
+
+            // Account 9 funded without registration MUST reject CW-MAC claim with 409!
+            st.lock().unwrap().faucet(9, 10_000, 0).unwrap();
+            let r_claim_funded = TestnetServer::route_request(
+                &st,
+                &HttpRequest::post_json("/account/register", r#"{"account_id":9,"count":2}"#),
+            );
+            assert_eq!(
+                r_claim_funded.status_code, 409,
+                "C-24: registering CW-MAC on already-funded account must fail with 409"
+            );
+            keys
+        };
+
+        // Reopen from disk after simulated restart: auth_keys MUST survive!
+        let recovered = Arc::new(Mutex::new(TestnetState::new(cfg).unwrap()));
+        // Attacker trying to hijack account 1 after restart MUST get 409 Conflict!
+        let r_hijack = TestnetServer::route_request(
+            &recovered,
+            &HttpRequest::post_json("/account/register", r#"{"account_id":1,"count":2}"#),
+        );
+        assert_eq!(
+            r_hijack.status_code, 409,
+            "C-24: account 1 auth_keys must survive restart and block re-registration"
+        );
+        // Legitimate owner with pre-restart key can spend immediately!
+        let (pid, r, s) = acct1_keys[0];
+        let tag = compute_account_auth_tag(AUTH_DOMAIN_EXPRESS, 1, 2, 1_000, 0, pid, r, s);
+        let r_spend = TestnetServer::route_request(
+            &recovered,
+            &HttpRequest::post_json(
+                "/tx/express",
+                format!(
+                    "{{\"sender\":1,\"recipient\":2,\"amount\":1000,\"auth_pad_id\":{},\"auth_tag\":\"{}\"}}",
+                    pid,
+                    hex_encode(&tag)
+                ),
+            ),
+        );
+        assert_eq!(r_spend.status_code, 200, "C-24: pre-restart auth key must work: {}", r_spend.body);
+        assert_eq!(recovered.lock().unwrap().account_balance(2).unwrap().express_balance, 1_000);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_h34_uss_share_size_bounds_and_real_express_shielded_fee_debit() {
+        let mut st = TestnetState::new(TestnetConfig::default()).unwrap();
+        // Fund account 1 with 10,000 Express (less than 100 + 10,000 Express fee) and 500 Shielded.
+        st.faucet(1, 10_000, 500).unwrap();
+        // Express transfer requiring 100 + 10,000 = 10,100 MUST fail without moving funds!
+        assert!(
+            st.express_transfer(1, 2, 100).is_err(),
+            "H-34: express_transfer must require balance >= amount + fee"
+        );
+        assert_eq!(st.account_balance(1).unwrap().express_balance, 10_000);
+        // Shielded transfer requiring 250,000 Express fee MUST fail without moving shielded funds!
+        assert!(
+            st.shielded_transfer(1, 0, 2, 100).is_err(),
+            "H-34: shielded_transfer must require Express balance >= 250,000 fee"
+        );
+        assert_eq!(st.account_balance(1).unwrap().shielded_balance, 500);
+        assert_eq!(st.account_balance(2).unwrap().shielded_balance, 0);
+
+        let state = Arc::new(Mutex::new(st));
+        // H-34: Oversized share_hex (> 512 chars) and tx_id (> 128 chars) on /uss/share -> 400!
+        let huge_share = "aa".repeat(400);
+        let r_big_share = TestnetServer::route_request(
+            &state,
+            &HttpRequest::post_json(
+                "/uss/share",
+                format!("{{\"tx_id\":\"t1\",\"share_hex\":\"{huge_share}\"}}"),
+            ),
+        );
+        assert_eq!(r_big_share.status_code, 400, "H-34: oversized share_hex must return 400");
+        let huge_tx_id = "x".repeat(200);
+        let r_big_tx = TestnetServer::route_request(
+            &state,
+            &HttpRequest::post_json(
+                "/uss/share",
+                format!("{{\"tx_id\":\"{huge_tx_id}\",\"share_hex\":\"abcd\"}}"),
+            ),
+        );
+        assert_eq!(r_big_tx.status_code, 400, "H-34: oversized tx_id must return 400");
+
+        // In hardened mode, legacy /uss/share Path B returns 403!
+        state.lock().unwrap().enable_hardened_mode();
+        let r_hard_uss = TestnetServer::route_request(
+            &state,
+            &HttpRequest::post_json("/uss/share", r#"{"tx_id":"t1","share_hex":"abcd"}"#),
+        );
+        assert_eq!(r_hard_uss.status_code, 403, "H-34: hardened /uss/share Path B must return 403");
+    }
+
+    #[test]
+    fn test_h36_m15_testnet_csrf_rejection_and_faucet_shielded_redaction() {
+        let server = TestnetServer::bind(TestnetConfig {
+            bind_addr: "127.0.0.1:0".to_string(),
+            num_buckets: 4,
+            max_accounts: 64,
+            data_dir: None,
+        })
+        .expect("bind server");
+        let addr = server.local_addr().expect("local_addr");
+        server.state().lock().unwrap().faucet(1, 0, 5000).unwrap();
+        let handle = thread::spawn(move || server.serve_n_requests(4));
+
+        // 1. H-36: text/plain POST MUST return 415 Unsupported Media Type!
+        let (c_plain, _) = send_raw_bytes(
+            addr,
+            b"POST /faucet HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\nContent-Length: 29\r\n\r\n{\"account_id\":1,\"express\":10}",
+        );
+        assert_eq!(c_plain, 415, "H-36: text/plain POST must be rejected with 415");
+
+        // 2. H-36: Sec-Fetch-Site: cross-site MUST return 403 Forbidden!
+        let (c_sec, _) = send_raw_bytes(
+            addr,
+            b"POST /faucet HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nSec-Fetch-Site: cross-site\r\nContent-Length: 29\r\n\r\n{\"account_id\":1,\"express\":10}",
+        );
+        assert_eq!(c_sec, 403, "H-36: cross-site Sec-Fetch-Site must return 403");
+
+        // 3. H-36: Foreign Origin MUST return 403 Forbidden!
+        let (c_orig, _) = send_raw_bytes(
+            addr,
+            b"POST /faucet HTTP/1.1\r\nHost: localhost\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\nContent-Length: 29\r\n\r\n{\"account_id\":1,\"express\":10}",
+        );
+        assert_eq!(c_orig, 403, "H-36: foreign Origin must return 403");
+
+        // 4. M-15: Legitimate JSON POST /faucet succeeds and redacts shielded_balance
+        //    (defeating the 1-vern balance-oracle probe)!
+        let (c_ok, _, body_ok) = send_raw_http(
+            addr,
+            "POST",
+            "/faucet",
+            r#"{"account_id":1,"express":100,"shielded":1}"#,
+        );
+        assert_eq!(c_ok, 200);
+        assert_eq!(
+            parse_json_str(&body_ok, "shielded_balance").as_deref(),
+            Some("REDACTED")
+        );
+        assert!(
+            !body_ok.contains("5001"),
+            "M-15: POST /faucet must NEVER leak victim's total shielded_balance (5001): {body_ok}"
+        );
+
+        handle.join().expect("server exited cleanly");
     }
 }

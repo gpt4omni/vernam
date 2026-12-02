@@ -17,6 +17,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::{IpAddr, ToSocketAddrs};
+use std::sync::{Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::safety_finality::{
     ConsensusAuthVerifier, Digest32, ValidatorVoteSig, ct_eq_32, domain_digest_256,
@@ -85,7 +87,18 @@ impl Default for SubnetDiversityPolicy {
             max_tried_per_v4_16: 2,
             max_outbound_per_v6_32: 1,
             max_inbound_per_v6_48: 2,
+            // M-15: Fail-closed in production (default false); local devnets opt in explicitly.
+            allow_loopback_multi: false,
+        }
+    }
+}
+
+impl SubnetDiversityPolicy {
+    /// Local multi-node loopback policy for devnets and integration tests.
+    pub fn loopback_dev() -> Self {
+        Self {
             allow_loopback_multi: true,
+            ..Self::default()
         }
     }
 }
@@ -124,9 +137,44 @@ pub fn canonicalize_ip(ip: IpAddr) -> IpAddr {
     }
 }
 
-/// Resolve a `host:port` peer address to its canonical `IpAddr` (H-31).
-/// Parses literal IPs without blocking; for DNS hostnames, resolves via `ToSocketAddrs`.
-pub fn resolve_peer_ip(addr: &str) -> Option<IpAddr> {
+const PEER_IP_CACHE_MAX_ENTRIES: usize = 4_096;
+const PEER_IP_CACHE_TTL_SECS: u64 = 300;
+
+fn peer_ip_cache_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn peer_ip_cache() -> &'static Mutex<BTreeMap<String, (IpAddr, u64)>> {
+    static CACHE: OnceLock<Mutex<BTreeMap<String, (IpAddr, u64)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// Cache a pre-resolved canonical `IpAddr` for `host` (called OUTSIDE global state locks, M-15).
+pub fn cache_resolved_peer_ip(addr: &str, ip: IpAddr) {
+    let Some(host) = extract_host(addr) else {
+        return;
+    };
+    let key = host.to_ascii_lowercase();
+    let now = peer_ip_cache_now();
+    let mut cache = peer_ip_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= PEER_IP_CACHE_MAX_ENTRIES && !cache.contains_key(&key) {
+        let cutoff = now.saturating_sub(PEER_IP_CACHE_TTL_SECS);
+        cache.retain(|_, &mut (_, ts)| ts >= cutoff);
+        if cache.len() >= PEER_IP_CACHE_MAX_ENTRIES
+            && let Some(first_key) = cache.keys().next().cloned()
+        {
+            cache.remove(&first_key);
+        }
+    }
+    cache.insert(key, (canonicalize_ip(ip), now));
+}
+
+/// Non-blocking IP lookup: parses literal IPs or consults the pre-resolved IP cache without
+/// EVER blocking on DNS inside a global state `Mutex` lock (M-15).
+pub fn cached_or_literal_peer_ip(addr: &str) -> Option<IpAddr> {
     let host = extract_host(addr)?;
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Some(canonicalize_ip(ip));
@@ -134,13 +182,36 @@ pub fn resolve_peer_ip(addr: &str) -> Option<IpAddr> {
     if host.eq_ignore_ascii_case("localhost") {
         return Some(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
     }
-    addr.trim()
-        .to_socket_addrs()
-        .ok()
-        .and_then(|mut iter| iter.next().map(|sa| canonicalize_ip(sa.ip())))
+    let key = host.to_ascii_lowercase();
+    let now = peer_ip_cache_now();
+    let cache = peer_ip_cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache.get(&key).and_then(|&(ip, ts)| {
+        if now.saturating_sub(ts) <= PEER_IP_CACHE_TTL_SECS {
+            Some(ip)
+        } else {
+            None
+        }
+    })
 }
 
-/// Returns `true` if `addr` resolves syntactically or via DNS to a loopback host.
+/// Resolve a `host:port` peer address to its canonical `IpAddr` and populate the non-blocking
+/// IP cache. Call this OUTSIDE global state `Mutex` locks before admitting DNS peers (M-15).
+pub fn resolve_peer_ip(addr: &str) -> Option<IpAddr> {
+    if let Some(ip) = cached_or_literal_peer_ip(addr) {
+        return Some(ip);
+    }
+    let resolved = addr
+        .trim()
+        .to_socket_addrs()
+        .ok()
+        .and_then(|mut iter| iter.next().map(|sa| canonicalize_ip(sa.ip())));
+    if let Some(ip) = resolved {
+        cache_resolved_peer_ip(addr, ip);
+    }
+    resolved
+}
+
+/// Returns `true` if `addr` is syntactically or cached-resolved to a loopback host (non-blocking).
 pub fn is_loopback_addr(addr: &str) -> bool {
     let Some(host) = extract_host(addr) else {
         return false;
@@ -148,25 +219,17 @@ pub fn is_loopback_addr(addr: &str) -> bool {
     if host.eq_ignore_ascii_case("localhost") {
         return true;
     }
-    match host.parse::<IpAddr>() {
-        Ok(ip) => canonicalize_ip(ip).is_loopback(),
-        Err(_) => resolve_peer_ip(addr).is_some_and(|ip| ip.is_loopback()),
-    }
+    cached_or_literal_peer_ip(addr).is_some_and(|ip| ip.is_loopback())
 }
 
 /// Extract coarse subnet prefix (`/16` for IPv4, `/32` for IPv6) for outbound/tried diversity.
-/// Resolves DNS hostnames to their canonical IP before computing the prefix (H-31).
+/// Uses literal IP or cached pre-resolved IP (never blocks on DNS inside locks, M-15).
 pub fn coarse_prefix_of(addr: &str, allow_loopback_multi: bool) -> Option<CoarsePrefix> {
     if allow_loopback_multi && is_loopback_addr(addr) {
         return None;
     }
     let host = extract_host(addr)?;
-    if let Some(ip) = host
-        .parse::<IpAddr>()
-        .ok()
-        .map(canonicalize_ip)
-        .or_else(|| resolve_peer_ip(addr))
-    {
+    if let Some(ip) = cached_or_literal_peer_ip(addr) {
         return match ip {
             IpAddr::V4(v4) => {
                 let o = v4.octets();
@@ -182,18 +245,13 @@ pub fn coarse_prefix_of(addr: &str, allow_loopback_multi: bool) -> Option<Coarse
 }
 
 /// Extract fine subnet prefix (`/24` for IPv4, `/48` for IPv6) for inbound diversity & ban cooldown.
-/// Resolves DNS hostnames to their canonical IP before computing the prefix (H-31).
+/// Uses literal IP or cached pre-resolved IP (never blocks on DNS inside locks, M-15).
 pub fn fine_prefix_of(addr: &str, allow_loopback_multi: bool) -> Option<FinePrefix> {
     if allow_loopback_multi && is_loopback_addr(addr) {
         return None;
     }
     let host = extract_host(addr)?;
-    if let Some(ip) = host
-        .parse::<IpAddr>()
-        .ok()
-        .map(canonicalize_ip)
-        .or_else(|| resolve_peer_ip(addr))
-    {
+    if let Some(ip) = cached_or_literal_peer_ip(addr) {
         return match ip {
             IpAddr::V4(v4) => {
                 let o = v4.octets();
@@ -430,7 +488,8 @@ fn normalize_ban_key(peer_addr: &str, allow_loopback_multi: bool) -> String {
     if allow_loopback_multi && is_loopback_addr(peer_addr) {
         return peer_addr.trim().to_ascii_lowercase();
     }
-    if let Some(ip) = resolve_peer_ip(peer_addr) {
+    // M-15: Use literal IP or pre-resolved cache (never block on DNS inside global locks).
+    if let Some(ip) = cached_or_literal_peer_ip(peer_addr) {
         return ip.to_string();
     }
     if let Some(host) = extract_host(peer_addr) {
@@ -456,7 +515,7 @@ pub struct PeerBanManager {
 
 impl Default for PeerBanManager {
     fn default() -> Self {
-        Self::new(DEFAULT_BAN_THRESHOLD, DEFAULT_BAN_DURATION_SECS, true)
+        Self::new(DEFAULT_BAN_THRESHOLD, DEFAULT_BAN_DURATION_SECS, false)
     }
 }
 
@@ -471,6 +530,11 @@ impl PeerBanManager {
             subnet_strikes: BTreeMap::new(),
             allow_loopback_multi,
         }
+    }
+
+    /// Update loopback multi-peer policy (M-15).
+    pub fn set_allow_loopback_multi(&mut self, allow: bool) {
+        self.allow_loopback_multi = allow;
     }
 
     /// Record a misbehavior offense for `peer_addr`. Returns `true` if the peer is now banned.
@@ -919,14 +983,68 @@ impl AntiEclipsePeerTable {
         chosen
     }
 
-    /// Remove a banned peer from every non-anchor table immediately.
+    /// Remove a banned peer AND any non-anchor entries sharing its resolved IP or fine subnet
+    /// prefix from every table immediately (M-15).
     pub fn evict_banned(&mut self, addr: &str) {
-        self.new_table.remove(addr);
-        self.inbound.remove(addr);
-        if !self.anchors.contains(addr) {
-            self.outbound.remove(addr);
-            self.remove_from_tried(addr);
+        let target_ip = cached_or_literal_peer_ip(addr);
+        let target_fine = fine_prefix_of(addr, self.policy.allow_loopback_multi);
+        let matches = |candidate: &str| -> bool {
+            if candidate == addr {
+                return true;
+            }
+            if let Some(tip) = target_ip
+                && cached_or_literal_peer_ip(candidate) == Some(tip)
+            {
+                return true;
+            }
+            if let Some(ref tf) = target_fine
+                && fine_prefix_of(candidate, self.policy.allow_loopback_multi).as_ref() == Some(tf)
+            {
+                return true;
+            }
+            false
+        };
+        let new_drop: Vec<String> = self
+            .new_table
+            .keys()
+            .filter(|a| matches(a))
+            .cloned()
+            .collect();
+        for a in new_drop {
+            self.new_table.remove(&a);
         }
+        let in_drop: Vec<String> = self
+            .inbound
+            .keys()
+            .filter(|a| matches(a))
+            .cloned()
+            .collect();
+        for a in in_drop {
+            self.inbound.remove(&a);
+        }
+        let out_drop: Vec<String> = self
+            .outbound
+            .keys()
+            .filter(|a| !self.anchors.contains(*a) && matches(a))
+            .cloned()
+            .collect();
+        for a in out_drop {
+            self.outbound.remove(&a);
+        }
+        let tried_drop: Vec<String> = self
+            .tried
+            .keys()
+            .filter(|a| !self.anchors.contains(*a) && matches(a))
+            .cloned()
+            .collect();
+        for a in tried_drop {
+            self.remove_from_tried(&a);
+        }
+    }
+
+    /// Update the table's loopback multi-peer policy (M-15).
+    pub fn set_allow_loopback_multi(&mut self, allow: bool) {
+        self.policy.allow_loopback_multi = allow;
     }
 
     pub fn outbound_peers(&self) -> Vec<&MeshPeer> {
@@ -1367,5 +1485,52 @@ mod tests {
         );
         // Legacy unauthenticated `verify()` still rejects orphan vote_sig without validator_id.
         assert!(hs_resp.verify(&ch, None).is_err());
+    }
+
+    #[test]
+    fn test_m15_default_disallows_loopback_multi_and_evict_banned_purges_subnet() {
+        let def_pol = SubnetDiversityPolicy::default();
+        assert!(
+            !def_pol.allow_loopback_multi,
+            "M-15: production SubnetDiversityPolicy::default must disallow loopback multi-peer"
+        );
+        let def_bans = PeerBanManager::default();
+        assert!(
+            !def_bans.allow_loopback_multi,
+            "M-15: production PeerBanManager::default must disallow loopback multi-peer"
+        );
+
+        let now = 1_700_000_000u64;
+        let self_id = derive_node_id(b"m15-self", 0);
+        let mut pol = SubnetDiversityPolicy::default();
+        pol.max_inbound_per_v4_24 = 4;
+        pol.max_outbound_per_v4_16 = 4;
+        let mut tbl = AntiEclipsePeerTable::new(self_id, pol);
+        let mut bans = PeerBanManager::default();
+
+        // Add two peers in the same /24 subnet + one peer in another /24.
+        let p_a = make_peer(1, "198.51.100.10:8080");
+        let p_b = make_peer(2, "198.51.100.11:8080");
+        let p_c = make_peer(3, "203.0.113.20:8080");
+        tbl.promote_verified_dialback(p_a, &bans, now).unwrap();
+        tbl.promote_verified_dialback(p_b, &bans, now).unwrap();
+        tbl.promote_verified_dialback(p_c, &bans, now).unwrap();
+
+        // Ban peer A -> evict_banned MUST purge BOTH peer A and same-subnet peer B, keeping peer C!
+        bans.record_offense("198.51.100.10:8080", BanReason::Equivocation, now);
+        assert!(bans.is_banned("198.51.100.10:8080", now));
+        tbl.evict_banned("198.51.100.10:8080");
+        assert!(
+            !tbl.tried.contains_key("198.51.100.10:8080"),
+            "banned peer must be evicted"
+        );
+        assert!(
+            !tbl.tried.contains_key("198.51.100.11:8080"),
+            "M-15: evict_banned must purge matching /24 subnet alias"
+        );
+        assert!(
+            tbl.tried.contains_key("203.0.113.20:8080"),
+            "unrelated /24 peer must remain"
+        );
     }
 }
