@@ -662,7 +662,12 @@ pub fn bridge_channel_dispute_to_universal_cert(
     if dispute.newer_seq <= dispute.stale_seq
         || dispute.newer_cumulative <= dispute.stale_cumulative
         || dispute.revealed_r == 0
-        || !dispute.verify_dispute(dispute.revealed_r, dispute.revealed_newer_pad)
+        || dispute.payer_hash_anchor == [0u8; 32]
+        || !dispute.verify_dispute(
+            dispute.revealed_r,
+            dispute.revealed_newer_pad,
+            &dispute.payer_hash_anchor,
+        )
     {
         return Err(GlassBreakError::InvalidProof(
             "ChannelDisputeProof failed cryptographic verification".into(),

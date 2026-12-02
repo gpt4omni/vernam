@@ -432,7 +432,12 @@ impl UniversalFraudCert {
                     || disp.newer_seq <= disp.stale_seq
                     || disp.newer_cumulative <= disp.stale_cumulative
                     || disp.revealed_r == 0
-                    || !disp.verify_dispute(disp.revealed_r, disp.revealed_newer_pad)
+                    || disp.payer_hash_anchor == [0u8; 32]
+                    || !disp.verify_dispute(
+                        disp.revealed_r,
+                        disp.revealed_newer_pad,
+                        &disp.payer_hash_anchor,
+                    )
                 {
                     return Err(GlassBreakError::InvalidProof(
                         "ChannelDisputeProof failed cryptographic verification".into(),

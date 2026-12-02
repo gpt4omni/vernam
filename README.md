@@ -6,7 +6,7 @@
 
 <p align="center">
   Zero-dependency Rust ledger built on information theory over F<sub>2<sup>127</sup>-1</sub>.<br/>
-  <code>0 external crates</code> · <code>21M cap</code> · <code>1 vern</code> min fee · <code>MIT</code>
+  <code>0 external crates</code> · <code>0.5 VRNM</code> tail emission + <code>20%</code> fee burn · <code>1 vern</code> min fee · <code>MIT</code>
 </p>
 
 ---
@@ -15,24 +15,26 @@
 
 - **Information-theoretic core:** One-time pads, Carter-Wegman MACs, split-verifier USS, and full-threshold `(N-1)`-of-`N` SPDZ MPC over `F_{2^127-1}`. No elliptic curves.
 - **Offline wallets:** Air-gapped `vrnm1...` key generation and burn-before-sign WOTS+ Merkle one-time signatures with zero server registration.
-- **Dishonest-majority safety:** User-blinded vaults leak 0 bits even if all validators collude. Any single honest node can emit a `< 4 KB` fraud proof to slash a malicious cartel and trigger deterministic Glass-Break committee recovery.
+- **Dishonest-majority safety:** User-blinded vaults leak 0 bits even if all validators collude. Any single honest node can emit a `< 4 KB` verified fraud proof to slash a malicious cartel and trigger deterministic Glass-Break committee recovery.
+- **Monetary policy & mining:** Smooth continuous integer decay from `50 VRNM` to a permanent `0.5 VRNM` tail emission floor, offset by `20%` permanent fee burn. Clamped LWMA-1 network difficulty with SHA3-256 Proof-of-Pad payouts (`--payout <vrnm1...>`).
 - **Programmable agent primitives:** Sandboxed `.vca` v2 VM (express and private SPDZ modes), spending-capped delegated agent wallets, private compute escrow, and feeless L2 streaming payment channels.
 - **Zero dependencies:** Pure `std` Rust (`0` crates in `Cargo.toml`). Builds offline.
 
 ---
 
-## Benchmarks
+## Benchmarks (`v4.1.0`)
 
-Intel i9-11900 (8 AVX-512IFMA cores, `cargo run --release -- bench --hyper`). Every transaction runs real authentication, state updates, and replay checks.
+Intel i9-11900 (8 AVX-512IFMA cores, `cargo run --release -- bench --hyper`). All numbers report real wall-clock execution with honest scope labels.
 
-| Layer | Result (`v4.0.0`) | Scope |
+| Layer | Result (`v4.1.0`) | Scope |
 | :--- | :--- | :--- |
-| L1 sharded execution | **2.05B TPS** | In-process (8 AVX-512 shards) |
-| 4-daemon TCP consensus | **101.1M TPS** (`0.11 ms` p50) | Real TCP sockets (loopback) |
-| 4-daemon TCP (`100 ms` WAN) | **7.52M TPS** (`16 B/tx`) | Real TCP + 100 ms delay (`1.024B` across 1,024 shards at `225 Mbps`/node) |
-| Shielded `(N-1)`-of-`N` SPDZ | **1.99M TPS** (`1.76B/s` MACs) | In-process private transfers |
-| Owned-object fast path | **19M to 79M TPS** | Lock-free 1-round execution |
-| L2 streaming channels | **43 ns/tick** (`461M ticks/s`) | Feeless off-chain CW streams |
+| L1 per-sender auth execution | **8.80M TPS** | In-process (8 shards, per-tx CW tag + batch MAC) |
+| L1 proposer-batch-sealed execution | **1.23B TPS** | In-process (8 shards, batch MAC only, no per-sender sigs) |
+| 4-daemon TCP consensus (loopback) | **91.69M TPS** (`0.13 ms` p50) | Real TCP sockets over `127.0.0.1` (`16.02 B/tx`, batch-sealed) |
+| 4-daemon TCP (`100 ms` delay queue) | **4.99M TPS** | Real TCP over loopback + 100 ms user-space delay queue |
+| Shielded `(N-1)`-of-`N` SPDZ (52-bit) | **322k TPS** (`722M/s` MACs) | In-process shared-mem full 52-bit range proofs |
+| Owned-object fast path | **41.15M TPS** (`398 us`) | In-process distinct per-shard keys, 64-bit auth |
+| L2 streaming channels | **448 ns/tick** (`475M ticks/s`) | Feeless off-chain SHAKE256 + CW streams |
 
 ---
 
@@ -46,7 +48,7 @@ cd vernam
 cargo build --release --offline
 ```
 
-Verify and benchmark:
+Verify, benchmark, and install the desktop GUI wallet:
 
 ```bash
 ./target/release/vernam-rs security-check
@@ -54,14 +56,16 @@ Verify and benchmark:
 ./target/release/vernam-rs bench --wan-sol
 ./target/release/vernam-rs agi-demo
 ./target/release/vernam-rs localnet-chaos
+./target/release/vernam-rs install-gui
 RUSTFLAGS="-D warnings" cargo test --workspace --release
 ```
 
-Air-gapped offline wallet:
+Air-gapped offline wallet & CPU mining with payout:
 
 ```bash
 ./target/release/vernam-rs wallet keygen --name alice
 ./target/release/vernam-rs wallet sign-offline --name alice --in unsigned.json --out signed.json
+./target/release/vernam-rs miner --id 0 --cores 4 --node http://127.0.0.1:8080 --payout vrnm1...
 ```
 
 ---
@@ -69,7 +73,7 @@ Air-gapped offline wallet:
 ## Notes & Limits
 
 - **Unaudited research testnet.** MIT licensed ([LICENSE](LICENSE)). Do not use for real value. `VRNM` is not for sale.
-- **Crypto model:** SPDZ MPC, client-blinded vaults, split-verifier USS, and L2 streams are information-theoretically secure given physical entropy/QKD. Zero-contact offline `vrnm1...` OTS addresses rely on `SHA3-256` (post-quantum hash-based).
-- **Consensus limit:** Under a `> 1/3` Byzantine cartel, no protocol guarantees automatic liveness. Vernam halts finality safely, slashes offenders via `< 4 KB` proofs, and recovers via deterministic Glass-Break fork choice.
+- **Crypto model:** SPDZ MPC, client-blinded vaults, split-verifier USS, and L2 streams are information-theoretically secure given physical entropy/QKD. Zero-contact offline `vrnm1...` OTS addresses and LWMA-1 PoP difficulty rely on `SHA3-256` (post-quantum hash-based).
+- **Consensus limit:** Under a `> 1/3` Byzantine cartel, no protocol guarantees automatic liveness. Vernam halts finality safely, slashes offenders via `< 4 KB` verified proofs, and recovers via deterministic Glass-Break fork choice.
 
 Architecture notes: [VERNAM_V1_ARCHITECTURE.md](VERNAM_V1_ARCHITECTURE.md)

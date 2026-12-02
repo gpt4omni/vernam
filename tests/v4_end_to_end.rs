@@ -156,11 +156,19 @@ fn test_v4_all_compact_fraud_proofs_bridge_to_universal_cert_under_4096b() {
     .unwrap();
     let mut cap_tracker = CapabilityLedgerTracker::new(chain_id);
     cap_tracker.register_cert(cap_cert.clone()).unwrap();
-    let mut wallet = DelegatedAgentWallet::new(cap_cert, agent_seed, agent_tree).unwrap();
-    let bad_req = wallet
+    let mut wallet = DelegatedAgentWallet::new(cap_cert.clone(), agent_seed, agent_tree).unwrap();
+    // Stateful breach (disallowed recipient) verifies with full cert context, not statelessly.
+    let bad_recip_req = wallet
         .sign_spend(2, CAP_DOMAIN_EXPRESS, attacker, 100, [1u8; 32])
         .unwrap();
-    let cap_breach = cap_tracker.authorize_and_record_spend(&bad_req, 2).unwrap_err();
+    let recip_breach = cap_tracker.authorize_and_record_spend(&bad_recip_req, 2).unwrap_err();
+    assert!(!recip_breach.verify_stateless());
+    assert!(recip_breach.verify_with_cert(&cap_cert, &bad_recip_req, chain_id));
+    // Statelessly verifiable breach (disallowed domain) bridges cleanly into UniversalFraudCert.
+    let bad_domain_req = wallet
+        .sign_spend(2, vernam_rs::agent_capability::CAP_DOMAIN_SHIELDED, vendor, 100, [2u8; 32])
+        .unwrap();
+    let cap_breach = cap_tracker.authorize_and_record_spend(&bad_domain_req, 2).unwrap_err();
     let c3 = bridge_capability_breach_to_universal_cert(&cap_breach, 2, 9).unwrap();
     let b3 = c3.to_bytes().unwrap();
     assert_eq!(c3.kind, UniversalFraudKind::DelegationCapBreach);
