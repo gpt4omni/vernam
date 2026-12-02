@@ -60,8 +60,11 @@ const WAL_OP_SIGN_BURN: u8 = 0xD1;
 const WAL_OP_FAST_FORWARD: u8 = 0xD2;
 const WAL_RECORD_LEN: usize = 1 + 4 + 4 + 4 + 32 + 32; // 77 bytes
 
-/// Default iterated `SHA3-256` KDF rounds for passphrase-protected keystores (~25 ms in release).
+/// Default memory-hard `SHA3-256` KDF rounds for passphrase-protected keystores.
 pub const DEFAULT_KDF_ROUNDS: u32 = 50_000;
+
+/// Hard upper cap on untrusted `kdf_rounds` read from keystore headers before MAC check (M-05).
+pub const MAX_KDF_ROUNDS: u32 = 1_000_000;
 
 /// Public watch-only export emitted during offline keygen (holds ZERO spend secrets!).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,8 +77,10 @@ pub struct WatchOnlyExport {
     pub total_leaves: u32,
 }
 
+/// Kernel-managed exclusive advisory file lock (`File::try_lock` / `flock`), automatically
+/// released by the OS on drop or `SIGKILL` (eliminating stale-lock deadlocks, M-06).
 struct OtsLockGuard {
-    path: PathBuf,
+    _file: File,
 }
 
 impl OtsLockGuard {
@@ -85,28 +90,17 @@ impl OtsLockGuard {
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
         let path = dir.join(LOCK_FILENAME);
         let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
+        opts.read(true).write(true).create(true);
         #[cfg(unix)]
         opts.mode(0o600);
-        let mut f = opts.open(&path).map_err(|e| {
-            if e.kind() == io::ErrorKind::AlreadyExists {
-                OtsError::LockContention(format!(
-                    "keystore lock {} is already held by another process",
-                    path.display()
-                ))
-            } else {
-                OtsError::Io(e)
-            }
+        let file = opts.open(&path)?;
+        file.try_lock().map_err(|_| {
+            OtsError::LockContention(format!(
+                "keystore lock {} is already held by another process",
+                path.display()
+            ))
         })?;
-        let _ = writeln!(f, "pid={}", std::process::id());
-        let _ = f.sync_all();
-        Ok(Self { path })
-    }
-}
-
-impl Drop for OtsLockGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        Ok(Self { _file: file })
     }
 }
 
@@ -150,6 +144,9 @@ impl OtsKeystoreWal {
     }
 
     /// Create a keystore from an explicit [`OtsSecretSeed`] and configurable KDF iteration count.
+    ///
+    /// Fails closed if `ots_keystore.bin` or `ots_state.wal` already exists in `dir` so re-running
+    /// keygen or deterministic recovery can NEVER silently reset `next_leaf_index` to 0 (M-03).
     pub fn create_from_seed_with_kdf(
         dir: impl AsRef<Path>,
         seed: OtsSecretSeed,
@@ -158,8 +155,22 @@ impl OtsKeystoreWal {
         passphrase: Option<&[u8]>,
         kdf_rounds: u32,
     ) -> Result<Self, OtsError> {
+        if kdf_rounds > MAX_KDF_ROUNDS {
+            return Err(OtsError::InvalidEncoding(format!(
+                "kdf_rounds {kdf_rounds} exceeds MAX_KDF_ROUNDS ({MAX_KDF_ROUNDS})"
+            )));
+        }
         let dir = dir.as_ref().to_path_buf();
         let lock = OtsLockGuard::acquire(&dir)?;
+
+        let ks_path = dir.join(KEYSTORE_FILENAME);
+        let wal_path = dir.join(WAL_FILENAME);
+        if ks_path.exists() || wal_path.exists() {
+            return Err(OtsError::CorruptKeystore(format!(
+                "keystore or WAL already exists in {} (refusing to overwrite and risk WOTS+ leaf reuse)",
+                dir.display()
+            )));
+        }
 
         let pub_seed = seed.derive_pub_seed();
         let tree = OtsMerkleTree::from_seed(&seed, pub_seed, tree_height)?;
@@ -171,12 +182,14 @@ impl OtsKeystoreWal {
             crate::field::fill_os_random(&mut salt);
         }
 
-        let ks_bytes = encode_keystore_file(&seed, &pk, network, &salt, passphrase, kdf_rounds);
-        write_atomic_owner_file(&dir.join(KEYSTORE_FILENAME), &ks_bytes)?;
+        let mut ks_bytes =
+            encode_keystore_file(&seed, &pk, network, &salt, passphrase, kdf_rounds);
+        let ks_write_res = write_atomic_owner_file(&ks_path, &ks_bytes);
+        zeroize_slice(&mut ks_bytes);
+        ks_write_res?;
 
-        // Initialize companion append-only WAL file (`0600`) with magic header + fsync.
-        let wal_path = dir.join(WAL_FILENAME);
-        let mut wal_file = open_owner_rw(&wal_path, true)?;
+        // Initialize companion append-only WAL file (`0600`, create_new) with magic header + fsync.
+        let mut wal_file = open_owner_create_new(&wal_path)?;
         wal_file.write_all(WAL_MAGIC)?;
         wal_file.sync_all()?;
         sync_dir(&dir)?;
@@ -237,7 +250,6 @@ impl OtsKeystoreWal {
 
         let wal_body = wal_len - WAL_HEADER_LEN;
         let num_recs = wal_body / WAL_RECORD_LEN as u64;
-        let has_partial_tail = wal_body % (WAL_RECORD_LEN as u64) != 0;
         let mut valid_end = WAL_HEADER_LEN;
         let mut rec_buf = [0u8; WAL_RECORD_LEN];
 
@@ -246,8 +258,12 @@ impl OtsKeystoreWal {
         let mut last_signed: Option<(u32, [u8; 32])> = None;
 
         for i in 0..num_recs {
-            wal_file.read_exact(&mut rec_buf)?;
+            if let Err(e) = wal_file.read_exact(&mut rec_buf) {
+                zeroize_slice(&mut rec_buf);
+                return Err(e.into());
+            }
             let parsed = parse_and_verify_wal_record(&rec_buf, &wal_mac_key, next_wal_seq);
+            zeroize_slice(&mut rec_buf);
             match parsed {
                 Ok((op, leaf_idx, tx_hash)) => {
                     if leaf_idx >= pk.max_signatures() {
@@ -268,18 +284,18 @@ impl OtsKeystoreWal {
                     next_wal_seq = next_wal_seq.saturating_add(1);
                     valid_end = WAL_HEADER_LEN + (i + 1) * WAL_RECORD_LEN as u64;
                 }
-                Err(_) if i + 1 == num_recs && !has_partial_tail => {
-                    // Only tolerate an interrupted torn write at the very last record.
-                    break;
-                }
                 Err(msg) => {
+                    // C-18: NEVER silently truncate a corrupted full-length WAL record!
+                    // Doing so would roll back `next_leaf_index` and guarantee WOTS+ key reuse.
                     return Err(OtsError::CorruptKeystore(format!(
-                        "corrupt mid-WAL record #{i}: {msg}"
+                        "corrupt full-length WAL record #{i}: {msg} (refusing to roll back leaf index)"
                     )));
                 }
             }
         }
 
+        // Truncate ONLY strictly partial trailing bytes (`wal_body % WAL_RECORD_LEN != 0`)
+        // after every full-length WAL record has authenticated cleanly.
         if valid_end != wal_len {
             wal_file.set_len(valid_end)?;
             wal_file.sync_all()?;
@@ -380,12 +396,15 @@ impl OtsKeystoreWal {
 
     /// Backup-restore guard: durably advance the monotonic WAL high-water mark to at least
     /// `min_unused_leaf` (`fsync`ed) so restored backups never reuse leaves already spent on-chain.
+    ///
+    /// Reserves the final leaf (`max_leaves - 1`) for emergency key-rotation/sweep so an untrusted
+    /// RPC returning `min_unused_leaf == max_leaves` can never silently brick the wallet (H-08).
     pub fn fast_forward_to(&mut self, min_unused_leaf: u32) -> Result<(), OtsError> {
         if min_unused_leaf <= self.next_leaf_index {
             return Ok(());
         }
         let max_leaves = self.tree.public_key().max_signatures();
-        if min_unused_leaf > max_leaves {
+        if min_unused_leaf >= max_leaves {
             return Err(OtsError::TreeExhausted);
         }
         let target_burned = min_unused_leaf - 1;
@@ -470,11 +489,11 @@ impl OtsKeystoreWal {
             return Err(OtsError::Uss(crate::uss_it::UssError::SlotsExhausted));
         };
 
-        // Step 1: Burn Pure-IT USS slot (WAL fsync + disk zero-wipe) and compute UssSignature.
-        let uss_limbs = tx.to_uss_limbs(uss_slot_id);
+        // Step 1: Burn Pure-IT USS slot (WAL fsync + disk zero-wipe) and compute tier-bound UssSignature.
+        let uss_limbs = tx.to_uss_limbs_for_tier(uss_slot_id, AuthTier::HybridDual);
         let uss_sig = uss_book.sign_slot_crash_safe(uss_slot_id, &uss_limbs)?;
 
-        // Step 2: Burn OTS leaf (WAL fsync) and compute WOTS+ Merkle signature.
+        // Step 2: Burn OTS leaf (WAL fsync) and compute tier-bound WOTS+ Merkle signature (C-17).
         let tx_hash = tx.tx_hash();
         let leaf = self.next_leaf_index;
         self.append_wal_record_fsync(WAL_OP_SIGN_BURN, leaf, tx_hash)?;
@@ -486,7 +505,7 @@ impl OtsKeystoreWal {
             leaf,
             tx.domain,
             tx.chain_id,
-            &tx.canonical_signing_bytes(),
+            &tx.canonical_signing_bytes_for_tier(AuthTier::HybridDual),
         )?;
 
         Ok(SignedTx {
@@ -610,15 +629,17 @@ fn derive_wal_mac_key(seed: &OtsSecretSeed) -> [u8; 32] {
     h.finalize()
 }
 
-fn derive_keystore_keys(
+/// Pure-Rust memory-hard Balloon-style SHA3-256 KDF shared by `OtsKeystoreWal` and `UssWalBook`
+/// (closes M-05 weak non-memory-hard KDF & enforces `MAX_KDF_ROUNDS` DoS bound).
+pub(crate) fn derive_keystore_keys(
     passphrase: Option<&[u8]>,
     salt: &[u8; 32],
     kdf_rounds: u32,
 ) -> ([u8; 32], [u8; 32]) {
-    let rounds = kdf_rounds.max(1);
+    let rounds = kdf_rounds.clamp(1, MAX_KDF_ROUNDS);
     let mut state = {
         let mut h = Sha3_256::new();
-        h.update(b"VRNM_KS_KDF_V1");
+        h.update(b"VRNM_KS_MEMKDF_V2");
         h.update(salt);
         if let Some(pw) = passphrase {
             h.update(&[1u8]);
@@ -629,13 +650,36 @@ fn derive_keystore_keys(
         h.finalize()
     };
     if passphrase.is_some() {
-        for r in 0..rounds {
+        // Memory-hard Balloon expansion + mixing over `M` 32-byte blocks (`1 MiB` at default 50k rounds).
+        let num_blocks = (rounds as usize).clamp(256, 32_768);
+        let mut mem = crate::ct_hardening::ZeroizeBytes::zeroed(num_blocks * 32);
+        // Phase 1: Sequential hash-chain expansion filling the full RAM buffer.
+        for i in 0..num_blocks {
             let mut h = Sha3_256::new();
+            h.update(b"VRNM_KS_EXP_V2");
             h.update(&state);
             h.update(salt);
-            h.update(&r.to_be_bytes());
+            h.update(&(i as u32).to_be_bytes());
             state = h.finalize();
+            mem.as_mut_slice()[i * 32..(i + 1) * 32].copy_from_slice(&state);
         }
+        // Phase 2: Data-dependent & stride mixing passes across `rounds` steps.
+        let mut step_idx = 0u64;
+        for r in 0..rounds {
+            let target = (r as usize) % num_blocks;
+            let prev = if target == 0 { num_blocks - 1 } else { target - 1 };
+            let idx_raw = u64::from_le_bytes(state[0..8].try_into().unwrap());
+            let rand_blk = (idx_raw as usize) % num_blocks;
+            step_idx = step_idx.wrapping_add(1);
+            let mut h = Sha3_256::new();
+            h.update(&mem.as_slice()[prev * 32..(prev + 1) * 32]);
+            h.update(&mem.as_slice()[rand_blk * 32..(rand_blk + 1) * 32]);
+            h.update(&mem.as_slice()[target * 32..(target + 1) * 32]);
+            h.update(&step_idx.to_be_bytes());
+            state = h.finalize();
+            mem.as_mut_slice()[target * 32..(target + 1) * 32].copy_from_slice(&state);
+        }
+        // `mem` (`ZeroizeBytes`) volatile-zeroizes all 0..capacity bytes on drop.
     }
     let mut enc_h = Sha3_256::new();
     enc_h.update(b"VRNM_KS_ENC_V1");
@@ -719,6 +763,12 @@ fn decode_keystore_file(
     }
     let flags = u32::from_be_bytes(raw[12..16].try_into().unwrap());
     let rounds = u32::from_be_bytes(raw[16..20].try_into().unwrap());
+    // M-05: Cap attacker-controlled `rounds` BEFORE executing KDF to prevent u32::MAX CPU DoS.
+    if rounds > MAX_KDF_ROUNDS {
+        return Err(OtsError::CorruptKeystore(format!(
+            "keystore kdf_rounds {rounds} exceeds MAX_KDF_ROUNDS ({MAX_KDF_ROUNDS})"
+        )));
+    }
     let network = Network::from_u8(raw[20])
         .ok_or_else(|| OtsError::CorruptKeystore("invalid network tag in keystore".into()))?;
     let tree_height = raw[21];
@@ -789,7 +839,10 @@ fn decode_keystore_file(
         b
     })?;
 
-    Ok((OtsSecretSeed::from_parts(sk_seed, sk_prf), pk, network))
+    let seed = OtsSecretSeed::from_parts(sk_seed, sk_prf);
+    zeroize_slice(&mut sk_seed);
+    zeroize_slice(&mut sk_prf);
+    Ok((seed, pk, network))
 }
 
 fn encode_wal_record(
@@ -863,12 +916,33 @@ fn open_owner_rw(path: &Path, create_trunc: bool) -> io::Result<File> {
     Ok(f)
 }
 
+fn open_owner_create_new(path: &Path) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let f = opts.open(path)?;
+    #[cfg(unix)]
+    f.set_permissions(fs::Permissions::from_mode(0o600))?;
+    Ok(f)
+}
+
 fn write_atomic_owner_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    let mut f = open_owner_rw(&tmp, true)?;
-    f.write_all(bytes)?;
-    f.sync_all()?;
+    let mut nonce = [0u8; 8];
+    crate::field::fill_os_random(&mut nonce);
+    let rand_u64 = u64::from_le_bytes(nonce);
+    let tmp = path.with_extension(format!("tmp.{}.{rand_u64:016x}", std::process::id()));
+    let mut f = open_owner_create_new(&tmp)?;
+    let write_res = (|| -> io::Result<()> {
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
     drop(f);
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
     fs::rename(&tmp, path)?;
     #[cfg(unix)]
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
@@ -881,9 +955,13 @@ fn write_atomic_owner_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
 fn sync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
-        if let Ok(d) = File::open(dir) {
-            d.sync_all()?;
-        }
+        let target = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        };
+        let d = File::open(target)?;
+        d.sync_all()?;
     }
     #[cfg(not(unix))]
     let _ = dir;
@@ -1052,8 +1130,48 @@ mod tests {
 
         // Restoring authentic WAL reopens cleanly at leaf 3.
         fs::write(&wal_path, &backup).unwrap();
-        let reopened = OtsKeystoreWal::open(tmp.path(), None).unwrap();
+        let mut reopened = OtsKeystoreWal::open(tmp.path(), None).unwrap();
         assert_eq!(reopened.next_leaf_index(), 3);
+
+        // H-08 regression: fast_forward_to(max_leaves) must fail closed (reserves emergency leaf).
+        assert!(matches!(
+            reopened.fast_forward_to(16),
+            Err(OtsError::TreeExhausted)
+        ));
+        drop(reopened);
+
+        // C-18 regression: 1-bit flip in the LAST full-length WAL record MUST fail closed
+        // (never silently truncate and roll back next_leaf_index from 3 to 2!).
+        let mut bad_last = backup.clone();
+        let last_byte = bad_last.len() - 1;
+        bad_last[last_byte] ^= 0x01;
+        fs::write(&wal_path, &bad_last).unwrap();
+        assert!(matches!(
+            OtsKeystoreWal::open(tmp.path(), None),
+            Err(OtsError::CorruptKeystore(_))
+        ));
+
+        // M-03 regression: attempting to create a new keystore in an existing directory fails closed!
+        assert!(matches!(
+            OtsKeystoreWal::create_from_seed_with_kdf(
+                tmp.path(),
+                OtsSecretSeed::from_master_seed(&[0xABu8; 32]),
+                Network::Testnet,
+                4,
+                None,
+                0,
+            ),
+            Err(OtsError::CorruptKeystore(_))
+        ));
+
+        // M-05 regression: tampered kdf_rounds == u32::MAX in keystore header fails immediately!
+        let ks_path = tmp.path().join(KEYSTORE_FILENAME);
+        let mut ks_raw = fs::read(&ks_path).unwrap();
+        ks_raw[16..20].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(matches!(
+            decode_keystore_file(&ks_raw, None),
+            Err(OtsError::CorruptKeystore(_))
+        ));
     }
 
     #[test]

@@ -27,13 +27,16 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
+use crate::ct_hardening::ct_eq_u128;
 use crate::field::{
     PRIME_P, add_mod, fill_os_random, mul_mod, random_field_elem, random_nonzero_field_elem,
-    sub_mod, zeroize_u128,
+    reduce, sub_mod, zeroize_u128,
 };
+use crate::keccak::{Sha3_256, ct_eq_32};
 use crate::spdz_mpc::{
-    AuthValue, BlameCertificate, ItCwCommitmentScheme, SpdzCommitteeConfig, SpdzCommitmentScheme,
-    SpdzError, SpdzPartyKey, SpdzProtocolEngine, SpdzShare, split_additive_raw,
+    AuthValue, BlameCertificate, CheaterReason, ItCwCommitmentScheme, SpdzCommitteeConfig,
+    SpdzCommitmentScheme, SpdzError, SpdzPartyKey, SpdzProtocolEngine, SpdzShare,
+    split_additive_raw,
 };
 
 /// Errors returned by [`ClientBlindedVault`] operations.
@@ -42,6 +45,7 @@ pub enum VaultError {
     Spdz(SpdzError),
     InvalidParameters(&'static str),
     RecipientMismatch,
+    InvalidNoteCommitment,
     NoteAlreadyClaimed { note_id: [u8; 32] },
     InsufficientBalance,
     ValidatorTamperingDetected(BlameCertificate),
@@ -123,20 +127,73 @@ impl Drop for ClientVaultShare {
     }
 }
 
-/// Claimable deposit note enabling offline receiving into a [`ClientBlindedVault`].
+/// Deterministically derive a canonical 256-bit note commitment binding `(sender_addr,
+/// recipient_addr, nonce, amount_shares)` so flipping ANY byte of `note_id`, `recipient_addr`,
+/// or `nonce` invalidates the note (C-07).
+fn derive_note_id(
+    sender_addr: &[u8; 32],
+    recipient_addr: &[u8; 32],
+    nonce: &[u8; 32],
+    amount_shares: &AuthValue,
+) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(b"VRNM_SHIELD_NOTE_ID_V2");
+    h.update(sender_addr);
+    h.update(recipient_addr);
+    h.update(nonce);
+    h.update(&(amount_shares.len() as u32).to_le_bytes());
+    for s in amount_shares.shares() {
+        h.update(&s.party_id.to_le_bytes());
+        h.update(&s.value.to_le_bytes());
+        h.update(&s.mac.to_le_bytes());
+    }
+    h.finalize()
+}
+
+/// Derive a canonical field scalar `< PRIME_P` binding `(note_id, sender_addr, recipient_addr,
+/// nonce)` authenticated inside `ShieldedDepositNote::meta_tag_auth` under the SPDZ committee key.
+fn derive_note_meta_scalar(
+    note_id: &[u8; 32],
+    sender_addr: &[u8; 32],
+    recipient_addr: &[u8; 32],
+    nonce: &[u8; 32],
+) -> u128 {
+    let mut h = Sha3_256::new();
+    h.update(b"VRNM_SHIELD_NOTE_META_V2");
+    h.update(note_id);
+    h.update(sender_addr);
+    h.update(recipient_addr);
+    h.update(nonce);
+    let digest = h.finalize();
+    let lo = u128::from_le_bytes(digest[0..16].try_into().expect("16 bytes"));
+    let sc = reduce(lo);
+    if sc == 0 { 1 } else { sc }
+}
+
+/// Claimable deposit note enabling offline receiving and cross-vault transfers into a
+/// [`ClientBlindedVault`].
 #[derive(Clone)]
 pub struct ShieldedDepositNote {
     pub note_id: [u8; 32],
+    pub sender_addr: [u8; 32],
     pub recipient_addr: [u8; 32],
-    /// Authenticated `(N + 1)`-party shares of the deposited note amount (`Party 0` starts at
-    /// `0` or a recipient-blinding offset so validators cannot see final vault balances once absorbed).
+    pub nonce: [u8; 32],
+    /// Authenticated SPDZ shares of the deposited note amount:
+    /// - `N` shares under the validator committee key `alpha_net` for cross-vault notes (H-15), or
+    /// - `(N + 1)` shares under the vault key for single-validator (`N == 1`) vaults.
     pub amount_shares: AuthValue,
+    /// Authenticated bit decomposition of `amount` (`range_bits` bits) for C-08 range verification.
+    amount_bits: Vec<AuthValue>,
+    /// Committee-authenticated SPDZ share of `derive_note_meta_scalar(note_id, sender, recipient, nonce)`
+    /// preventing any unauthenticated mutation of `note_id`, `recipient_addr`, or `nonce` (C-07).
+    meta_tag_auth: AuthValue,
 }
 
 impl fmt::Debug for ShieldedDepositNote {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ShieldedDepositNote")
             .field("note_id", &self.note_id)
+            .field("sender_addr", &self.sender_addr)
             .field("recipient_addr", &self.recipient_addr)
             .field("amount_shares", &"<redacted>")
             .finish()
@@ -262,14 +319,197 @@ impl ClientBlindedVault {
         })
     }
 
+    /// Open a new `(N + 1)`-party vault for `owner_addr` bound to an existing `N`-validator network
+    /// committee (`committee_keys`, `N >= 2`), while generating a completely independent secret
+    /// client MAC key `alpha_0` isolated to this user (H-15: enables cross-vault shielded transfers!).
+    pub fn open_vault_with_committee(
+        owner_addr: [u8; 32],
+        committee_keys: Vec<SpdzPartyKey>,
+        range_bits: usize,
+        initial_balance: u128,
+    ) -> Result<Self, VaultError> {
+        let num_validators = committee_keys.len();
+        if num_validators < 2 {
+            return Err(VaultError::InvalidParameters(
+                "committee_keys must have >= 2 validators",
+            ));
+        }
+        let total_parties = num_validators
+            .checked_add(1)
+            .ok_or(VaultError::InvalidParameters("num_validators overflow"))?;
+        let cfg = SpdzCommitteeConfig::new(total_parties, range_bits)?;
+        let max_val = if range_bits == 64 {
+            u64::MAX as u128
+        } else {
+            (1u128 << range_bits) - 1
+        };
+        if initial_balance > max_val {
+            return Err(VaultError::InvalidParameters(
+                "initial_balance exceeds 2^range_bits - 1",
+            ));
+        }
+
+        let mut net_alpha_sum = 0u128;
+        for k in &committee_keys {
+            net_alpha_sum = add_mod(net_alpha_sum, k.alpha_share());
+        }
+        let mut alpha_0 = random_nonzero_field_elem();
+        while add_mod(net_alpha_sum, alpha_0) == 0 {
+            alpha_0 = random_nonzero_field_elem();
+        }
+        zeroize_u128(&mut net_alpha_sum);
+
+        let mut all_keys = Vec::with_capacity(total_parties);
+        all_keys.push(SpdzPartyKey::new(0, alpha_0)?);
+        for (idx, k) in committee_keys.iter().enumerate() {
+            all_keys.push(SpdzPartyKey::new((idx + 1) as u16, k.alpha_share())?);
+        }
+        zeroize_u128(&mut alpha_0);
+
+        let engine = SpdzProtocolEngine::from_party_keys(cfg, all_keys)?;
+        let auth_bal = engine.deal_secret(initial_balance)?;
+        let keys = engine.party_keys();
+
+        let client = ClientVaultShare {
+            owner_addr,
+            value_0: auth_bal.shares()[0].value,
+            mac_0: auth_bal.shares()[0].mac,
+            alpha_0: keys[0].alpha_share(),
+        };
+        let validators = ValidatorVaultShares {
+            owner_addr,
+            validator_shares: auth_bal.shares()[1..].to_vec(),
+            validator_alpha_keys: keys[1..].to_vec(),
+        };
+
+        Ok(Self {
+            num_validators,
+            range_bits,
+            client,
+            validators,
+            claimed_notes: BTreeSet::new(),
+        })
+    }
+
+    fn max_range_value(&self) -> u128 {
+        if self.range_bits == 64 {
+            u64::MAX as u128
+        } else {
+            (1u128 << self.range_bits) - 1
+        }
+    }
+
     fn build_engine(&self) -> Result<SpdzProtocolEngine, VaultError> {
         let cfg = SpdzCommitteeConfig::new(self.num_validators + 1, self.range_bits)?;
         let mut keys = Vec::with_capacity(self.num_validators + 1);
         keys.push(SpdzPartyKey::new(0, self.client.alpha_0)?);
-        for k in &self.validators.validator_alpha_keys {
-            keys.push(k.clone());
+        for (idx, k) in self.validators.validator_alpha_keys.iter().enumerate() {
+            keys.push(SpdzPartyKey::new((idx + 1) as u16, k.alpha_share())?);
         }
         Ok(SpdzProtocolEngine::from_party_keys(cfg, keys)?)
+    }
+
+    /// Build the `N`-party validator-only SPDZ engine holding `alpha_net = sum_{i=1}^N alpha_i`
+    /// (used for inter-vault `ShieldedDepositNote` authentication; H-15).
+    fn build_network_engine(&self) -> Result<SpdzProtocolEngine, VaultError> {
+        let cfg = SpdzCommitteeConfig::new(self.num_validators, self.range_bits)?;
+        let mut keys = Vec::with_capacity(self.num_validators);
+        for (idx, k) in self.validators.validator_alpha_keys.iter().enumerate() {
+            keys.push(SpdzPartyKey::new(idx as u16, k.alpha_share())?);
+        }
+        Ok(SpdzProtocolEngine::from_party_keys(cfg, keys)?)
+    }
+
+    /// Verify a zero-leak `range_bits`-bit SPDZ range proof on `value_auth` using `bit_auths`
+    /// under `engine` (`bool_check_auth` on every bit + `value_auth == compose_bits(bit_auths)`).
+    fn verify_spdz_range_proof<C: SpdzCommitmentScheme>(
+        session_id: u64,
+        engine: &SpdzProtocolEngine,
+        value_auth: &AuthValue,
+        bit_auths: &[AuthValue],
+        commit_scheme: &C,
+    ) -> Result<(), VaultError> {
+        let w = engine.config().range_bits;
+        if bit_auths.len() != w {
+            return Err(VaultError::ValidatorTamperingDetected(
+                BlameCertificate::new(
+                    session_id,
+                    None,
+                    None,
+                    CheaterReason::RangeProofFailed,
+                    Vec::new(),
+                ),
+            ));
+        }
+        let mut residuals = Vec::with_capacity(w + 1);
+        let mut sid = session_id;
+        for bit in bit_auths {
+            let sq = engine.generate_beaver_square()?;
+            residuals.push(engine.bool_check_auth(sid, bit, sq, commit_scheme)?);
+            sid = sid.wrapping_add(2);
+        }
+        let recomposed = engine.compose_bits(bit_auths)?;
+        residuals.push(value_auth.sub(&recomposed)?);
+
+        let rands: Vec<u128> = (0..engine.num_parties())
+            .map(|_| random_field_elem())
+            .collect();
+        let gamma = engine
+            .joint_coin_flip(sid, &rands, commit_scheme)
+            .map_err(VaultError::ValidatorTamperingDetected)?;
+        sid = sid.wrapping_add(2);
+
+        let mut z = residuals[0].clone();
+        let mut g_pow = gamma;
+        for res in &residuals[1..] {
+            let term = res.scale(g_pow)?;
+            z = z.add(&term)?;
+            g_pow = mul_mod(g_pow, gamma);
+        }
+        let mut rho_plain = random_nonzero_field_elem();
+        let rho_auth = engine.deal_secret(rho_plain)?;
+        zeroize_u128(&mut rho_plain);
+        let blind_tr = engine.generate_beaver_triple()?;
+        let blinded = engine.mul_auth(sid, &rho_auth, &z, blind_tr, commit_scheme)?;
+        let opened = engine
+            .open_and_mac_check(sid.wrapping_add(2), &blinded, commit_scheme)
+            .map_err(VaultError::ValidatorTamperingDetected)?;
+        if !ct_eq_u128(opened, 0) {
+            return Err(VaultError::ValidatorTamperingDetected(
+                BlameCertificate::new(
+                    session_id,
+                    None,
+                    None,
+                    CheaterReason::RangeProofFailed,
+                    opened.to_le_bytes().to_vec(),
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn build_authenticated_note(
+        note_engine: &SpdzProtocolEngine,
+        sender_addr: [u8; 32],
+        recipient_addr: [u8; 32],
+        amount: u128,
+    ) -> Result<ShieldedDepositNote, VaultError> {
+        let amount_shares = note_engine.deal_secret(amount)?;
+        let amount_bits = note_engine.deal_bits(amount)?;
+        let mut nonce = [0u8; 32];
+        fill_os_random(&mut nonce);
+        let note_id = derive_note_id(&sender_addr, &recipient_addr, &nonce, &amount_shares);
+        let meta_scalar = derive_note_meta_scalar(&note_id, &sender_addr, &recipient_addr, &nonce);
+        let meta_tag_auth = note_engine.deal_secret(meta_scalar)?;
+        Ok(ShieldedDepositNote {
+            note_id,
+            sender_addr,
+            recipient_addr,
+            nonce,
+            amount_shares,
+            amount_bits,
+            meta_tag_auth,
+        })
     }
 
     fn assembled_balance(&self) -> Result<AuthValue, VaultError> {
@@ -304,21 +544,34 @@ impl ClientBlindedVault {
     }
 
     /// Create an authenticated claimable [`ShieldedDepositNote`] destined for `self.client.owner_addr`
-    /// while the user is offline.
+    /// while the user is offline (C-07, C-08, H-15).
     pub fn create_deposit_note(&self, amount: u128) -> Result<ShieldedDepositNote, VaultError> {
-        let engine = self.build_engine()?;
-        let amount_shares = engine.deal_secret(amount)?;
-        let mut note_id = [0u8; 32];
-        fill_os_random(&mut note_id);
-        Ok(ShieldedDepositNote {
-            note_id,
-            recipient_addr: self.client.owner_addr,
-            amount_shares,
-        })
+        // C-08: Enforce `0 <= amount <= 2^range_bits - 1` at note creation time!
+        if amount > self.max_range_value() {
+            return Err(VaultError::InvalidParameters(
+                "deposit note amount exceeds 2^range_bits - 1",
+            ));
+        }
+        let note_engine = if self.num_validators >= 2 {
+            self.build_network_engine()?
+        } else {
+            self.build_engine()?
+        };
+        Self::build_authenticated_note(
+            &note_engine,
+            self.client.owner_addr,
+            self.client.owner_addr,
+            amount,
+        )
     }
 
-    /// Absorb an offline-received [`ShieldedDepositNote`] into the `(N + 1)`-party vault with
-    /// zero-sum client re-blinding so validators learn 0 bits about the updated balance.
+    /// Absorb an offline-received or cross-vault [`ShieldedDepositNote`] into the `(N + 1)`-party
+    /// vault with:
+    /// 1. Deterministic `note_id` & committee-authenticated `meta_tag_auth` verification (C-07),
+    /// 2. Full `range_bits`-bit SPDZ range proofs on BOTH `note.amount_shares` and
+    ///    `candidate = cur + note` (C-08),
+    /// 3. Verified `alpha_net -> alpha_vault` key-conversion lift for cross-vault notes (H-15),
+    /// 4. Zero-sum client re-blinding so validators learn 0 bits about the updated balance.
     pub fn absorb_deposit_note<C: SpdzCommitmentScheme>(
         &mut self,
         session_id: u64,
@@ -328,31 +581,147 @@ impl ClientBlindedVault {
         if note.recipient_addr != self.client.owner_addr {
             return Err(VaultError::RecipientMismatch);
         }
+        // C-07: Deterministically verify `note_id` binds `(sender_addr, recipient_addr, nonce, amount_shares)`.
+        let expected_note_id = derive_note_id(
+            &note.sender_addr,
+            &note.recipient_addr,
+            &note.nonce,
+            &note.amount_shares,
+        );
+        if !ct_eq_32(&note.note_id, &expected_note_id) {
+            return Err(VaultError::InvalidNoteCommitment);
+        }
         if self.claimed_notes.contains(&note.note_id) {
             return Err(VaultError::NoteAlreadyClaimed {
                 note_id: note.note_id,
             });
         }
 
-        let engine = self.build_engine()?;
-        let cur = self.assembled_balance()?;
-        let candidate = cur.add(&note.amount_shares)?;
+        let expected_meta = derive_note_meta_scalar(
+            &note.note_id,
+            &note.sender_addr,
+            &note.recipient_addr,
+            &note.nonce,
+        );
 
-        // Zero-leak SPDZ MAC audit on `candidate + fresh_random` before committing.
-        let mut mask_plain = random_field_elem();
-        let mask_auth = engine.deal_secret(mask_plain)?;
-        zeroize_u128(&mut mask_plain);
-        let masked = candidate.add(&mask_auth)?;
-        engine
-            .open_and_mac_check(session_id, &masked, commit_scheme)
+        let vault_engine = self.build_engine()?;
+        let cur = self.assembled_balance()?;
+
+        // H-15: Support BOTH cross-vault `N`-party `alpha_net` notes AND single-validator `(N+1)`-party notes.
+        let lifted_note: AuthValue = if self.num_validators >= 2
+            && note.amount_shares.len() == self.num_validators
+        {
+            let net_engine = self.build_network_engine()?;
+
+            // C-07: Verify committee-authenticated `meta_tag_auth == expected_meta` under `alpha_net`.
+            let meta_diff = note
+                .meta_tag_auth
+                .sub_const(expected_meta, net_engine.party_keys())?;
+            let meta_open = net_engine
+                .open_and_mac_check(session_id, &meta_diff, commit_scheme)
+                .map_err(VaultError::ValidatorTamperingDetected)?;
+            if !ct_eq_u128(meta_open, 0) {
+                return Err(VaultError::InvalidNoteCommitment);
+            }
+
+            // C-08: Verify `range_bits` SPDZ range proof on `note.amount_shares` under `alpha_net`.
+            Self::verify_spdz_range_proof(
+                session_id.wrapping_add(10),
+                &net_engine,
+                &note.amount_shares,
+                &note.amount_bits,
+                commit_scheme,
+            )?;
+
+            // H-15: Zero-leak verified key conversion `alpha_net -> alpha_vault = alpha_0 + alpha_net`.
+            // Party 0 blinds `note.amount_shares` with a fresh uniform mask `r`, opens `u = v + r`
+            // with full `alpha_net` MAC verification (0 bits leaked to validators!), recovers
+            // `v = u - r` locally on Party 0, and computes `m_0 = alpha_0 * v` so
+            // `m_0 + sum(m_1..N) = (alpha_0 + alpha_net) * v = alpha_vault * v`!
+            let mut r_mask = random_field_elem();
+            let r_net = net_engine.deal_secret(r_mask)?;
+            let masked_net = note.amount_shares.add(&r_net)?;
+            let u_open = net_engine
+                .open_and_mac_check(session_id.wrapping_add(200), &masked_net, commit_scheme)
+                .map_err(VaultError::ValidatorTamperingDetected)?;
+            let mut v_plain = sub_mod(u_open, r_mask);
+            zeroize_u128(&mut r_mask);
+            let m0 = mul_mod(self.client.alpha_0, v_plain);
+            zeroize_u128(&mut v_plain);
+
+            let mut lifted_shares = Vec::with_capacity(self.num_validators + 1);
+            lifted_shares.push(SpdzShare::new(0, 0, m0)?);
+            for (idx, s) in note.amount_shares.shares().iter().enumerate() {
+                lifted_shares.push(SpdzShare::new((idx + 1) as u16, s.value, s.mac)?);
+            }
+            AuthValue::from_shares(lifted_shares)?
+        } else if note.amount_shares.len() == self.num_validators + 1 {
+            // C-07: Verify `meta_tag_auth == expected_meta` under `vault_engine`.
+            let meta_diff = note
+                .meta_tag_auth
+                .sub_const(expected_meta, vault_engine.party_keys())?;
+            let meta_open = vault_engine
+                .open_and_mac_check(session_id, &meta_diff, commit_scheme)
+                .map_err(VaultError::ValidatorTamperingDetected)?;
+            if !ct_eq_u128(meta_open, 0) {
+                return Err(VaultError::InvalidNoteCommitment);
+            }
+
+            // C-08: Verify `range_bits` SPDZ range proof on `note.amount_shares` under `vault_engine`.
+            Self::verify_spdz_range_proof(
+                session_id.wrapping_add(10),
+                &vault_engine,
+                &note.amount_shares,
+                &note.amount_bits,
+                commit_scheme,
+            )?;
+            note.amount_shares.clone()
+        } else {
+            return Err(VaultError::Spdz(SpdzError::PartyMismatch));
+        };
+
+        let candidate = cur.add(&lifted_note)?;
+
+        // C-08: Verify `0 <= candidate = cur + note < 2^range_bits` via full zero-leak SPDZ range
+        // proof (prevents vault overflow lockup!). Party 0 opens `candidate + r` locally to obtain
+        // `cand_plain` without revealing 1 bit to validators, deals `cand_bits`, and proves
+        // `candidate == compose_bits(cand_bits)` inside SPDZ!
+        let mut r_cand = random_field_elem();
+        let r_cand_auth = vault_engine.deal_secret(r_cand)?;
+        let masked_cand = candidate.add(&r_cand_auth)?;
+        let cand_u = vault_engine
+            .open_and_mac_check(session_id.wrapping_add(300), &masked_cand, commit_scheme)
             .map_err(VaultError::ValidatorTamperingDetected)?;
+        let mut cand_plain = sub_mod(cand_u, r_cand);
+        zeroize_u128(&mut r_cand);
+        if cand_plain > self.max_range_value() {
+            zeroize_u128(&mut cand_plain);
+            return Err(VaultError::ValidatorTamperingDetected(
+                BlameCertificate::new(
+                    session_id,
+                    None,
+                    None,
+                    CheaterReason::RangeProofFailed,
+                    Vec::new(),
+                ),
+            ));
+        }
+        let cand_bits = vault_engine.deal_bits(cand_plain)?;
+        zeroize_u128(&mut cand_plain);
+        Self::verify_spdz_range_proof(
+            session_id.wrapping_add(400),
+            &vault_engine,
+            &candidate,
+            &cand_bits,
+            commit_scheme,
+        )?;
 
         // Re-blind with a fresh zero-sum additive mask so validators cannot correlate pre/post shares.
         let mut slots = [candidate];
-        let (vd, md) = engine.generate_honest_pss_deltas(1)?;
+        let (vd, md) = vault_engine.generate_honest_pss_deltas(1)?;
         let gamma = random_nonzero_field_elem();
-        engine.authenticated_pss_refresh(
-            session_id.wrapping_add(1),
+        vault_engine.authenticated_pss_refresh(
+            session_id.wrapping_add(700),
             &mut slots,
             &vd,
             &md,
@@ -372,7 +741,9 @@ impl ClientBlindedVault {
     /// - `0 <= amount < 2^range_bits`
     /// - `0 <= B_sender - amount < 2^range_bits` (no overdraft / underflow)
     /// - Full `(N + 1)`-party SPDZ MAC verification (neither 100% colluding validators NOR a
-    ///   malicious client alone can forge or inflate funds!).
+    ///   malicious client alone can forge or inflate funds!)
+    /// - Emits a cross-vault `alpha_net`-authenticated note (H-15) with committee-authenticated
+    ///   `note_id` commitment (C-07) and `range_bits` range witnesses (C-08).
     pub fn execute_cosigned_spend(
         &mut self,
         session_id: u64,
@@ -412,13 +783,16 @@ impl ClientBlindedVault {
         )?;
 
         self.write_back_balance(&sender_bal);
-        let mut note_id = [0u8; 32];
-        fill_os_random(&mut note_id);
-        Ok(ShieldedDepositNote {
-            note_id,
-            recipient_addr,
-            amount_shares: note_out,
-        })
+
+        // H-15: Emit cross-vault note authenticated under the `N`-party validator committee key
+        // `alpha_net` (when N >= 2) so ANY recipient vault sharing the validator committee can
+        // absorb it with zero shared user secrets!
+        let note_engine = if self.num_validators >= 2 {
+            self.build_network_engine()?
+        } else {
+            engine
+        };
+        Self::build_authenticated_note(&note_engine, self.client.owner_addr, recipient_addr, amount)
     }
 
     /// Verify that a standalone blinding split `B = B_client_mask + B_network` preserves zero
@@ -529,5 +903,92 @@ mod tests {
             vault.execute_cosigned_spend(23, bob, 500_000, 1_045_000),
             Err(VaultError::ValidatorTamperingDetected(_))
         ));
+    }
+
+    #[test]
+    fn test_c07_c08_h15_note_id_replay_range_proof_and_cross_vault_transfer() {
+        // H-15: Alice and Bob open separate vaults sharing a 4-validator committee (`alpha_net`)
+        // with completely independent client MAC keys `alpha_0_Alice != alpha_0_Bob`!
+        let cfg = SpdzCommitteeConfig::new(4, 16).unwrap();
+        let committee = SpdzProtocolEngine::new(cfg).unwrap();
+        let committee_keys: Vec<SpdzPartyKey> = committee.party_keys().to_vec();
+        let commit = ItCwCommitmentScheme::new_random();
+
+        let alice_addr = [0xA1u8; 32];
+        let bob_addr = [0xB2u8; 32];
+        let mut alice = ClientBlindedVault::open_vault_with_committee(
+            alice_addr,
+            committee_keys.clone(),
+            16,
+            10_000,
+        )
+        .unwrap();
+        let mut bob = ClientBlindedVault::open_vault_with_committee(
+            bob_addr,
+            committee_keys,
+            16,
+            60_000,
+        )
+        .unwrap();
+        assert_ne!(alice.client.alpha_share(), bob.client.alpha_share());
+
+        // H-15: Cross-vault transfer Alice -> Bob succeeds cleanly!
+        let note = alice
+            .execute_cosigned_spend(100, bob_addr, 2_000, 10_000)
+            .unwrap();
+        assert_eq!(alice.verify_and_reconstruct_balance(101, &commit).unwrap(), 8_000);
+
+        // C-07: Flipping 1 byte in `note_id` MUST fail InvalidNoteCommitment (no infinite replay!).
+        let mut flipped = note.clone();
+        flipped.note_id[0] ^= 0x01;
+        assert_eq!(
+            bob.absorb_deposit_note(110, &flipped, &commit),
+            Err(VaultError::InvalidNoteCommitment)
+        );
+
+        // C-07: Mutating `nonce` AND recomputing `note_id` MUST STILL fail `meta_tag_auth`!
+        let mut rehashed = note.clone();
+        rehashed.nonce[0] ^= 0xFF;
+        rehashed.note_id = derive_note_id(
+            &rehashed.sender_addr,
+            &rehashed.recipient_addr,
+            &rehashed.nonce,
+            &rehashed.amount_shares,
+        );
+        assert_eq!(
+            bob.absorb_deposit_note(111, &rehashed, &commit),
+            Err(VaultError::InvalidNoteCommitment)
+        );
+
+        // Genuine absorption succeeds once and rejects replay!
+        bob.absorb_deposit_note(120, &note, &commit).unwrap();
+        assert_eq!(bob.verify_and_reconstruct_balance(121, &commit).unwrap(), 62_000);
+        assert!(matches!(
+            bob.absorb_deposit_note(122, &note, &commit),
+            Err(VaultError::NoteAlreadyClaimed { .. })
+        ));
+
+        // C-08: `create_deposit_note` rejects negative/overflow amount (`PRIME_P - 10` > 2^16 - 1).
+        assert!(matches!(
+            bob.create_deposit_note(PRIME_P - 10),
+            Err(VaultError::InvalidParameters(_))
+        ));
+
+        // C-08: Absorbing a note that would overflow Bob's 16-bit balance (`62_000 + 5_000 = 67_000 >= 65_536`)
+        // MUST abort with RangeProofFailed and leave Bob's balance untouched!
+        let overflow_note = alice
+            .execute_cosigned_spend(200, bob_addr, 5_000, 8_000)
+            .unwrap();
+        let err = bob
+            .absorb_deposit_note(210, &overflow_note, &commit)
+            .expect_err("vault overflow note MUST abort");
+        assert!(matches!(
+            err,
+            VaultError::ValidatorTamperingDetected(BlameCertificate {
+                reason: CheaterReason::RangeProofFailed,
+                ..
+            })
+        ));
+        assert_eq!(bob.verify_and_reconstruct_balance(211, &commit).unwrap(), 62_000);
     }
 }

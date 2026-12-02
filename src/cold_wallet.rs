@@ -91,47 +91,199 @@ fn escape_json(s: &str) -> String {
     out
 }
 
-fn extract_json_str(json: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let pos = json.find(&needle)?;
-    let rest = json[pos + needle.len()..].trim_start();
-    let rest = rest.strip_prefix(':')?.trim_start();
-    let rest = rest.strip_prefix('"')?;
-    let mut out = String::new();
-    let mut chars = rest.chars();
-    while let Some(c) = chars.next() {
-        if c == '"' {
-            return Some(out);
-        }
-        if c == '\\' {
-            match chars.next()? {
-                '"' => out.push('"'),
-                '\\' => out.push('\\'),
-                'n' => out.push('\n'),
-                'r' => out.push('\r'),
-                't' => out.push('\t'),
-                other => out.push(other),
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    None
+#[derive(Debug, Clone)]
+enum JsonVal {
+    Str(String),
+    U64(u64),
+    Null,
+    Bool,
 }
 
-fn extract_json_u64(json: &str, key: &str) -> Option<u64> {
-    let needle = format!("\"{key}\"");
-    let pos = json.find(&needle)?;
-    let rest = json[pos + needle.len()..].trim_start();
-    let rest = rest.strip_prefix(':')?.trim_start();
-    let end = rest
-        .bytes()
-        .take_while(|b| b.is_ascii_digit())
-        .count();
-    if end == 0 {
-        return None;
+/// Structural pure-std JSON object parser (no substring `.find()` spoofing, M-04).
+fn parse_json_object(json: &str) -> Result<std::collections::BTreeMap<String, JsonVal>, OtsError> {
+    let bytes = json.as_bytes();
+    let mut pos = 0usize;
+
+    let skip_ws = |p: &mut usize| {
+        while *p < bytes.len() && bytes[*p].is_ascii_whitespace() {
+            *p += 1;
+        }
+    };
+
+    let parse_string = |p: &mut usize| -> Result<String, OtsError> {
+        if *p >= bytes.len() || bytes[*p] != b'"' {
+            return Err(OtsError::InvalidEncoding("expected JSON string".into()));
+        }
+        *p += 1;
+        let mut out = String::new();
+        while *p < bytes.len() {
+            let b = bytes[*p];
+            if b == b'"' {
+                *p += 1;
+                return Ok(out);
+            }
+            if b == b'\\' {
+                *p += 1;
+                if *p >= bytes.len() {
+                    return Err(OtsError::InvalidEncoding("unterminated JSON escape".into()));
+                }
+                match bytes[*p] {
+                    b'"' => {
+                        out.push('"');
+                        *p += 1;
+                    }
+                    b'\\' => {
+                        out.push('\\');
+                        *p += 1;
+                    }
+                    b'/' => {
+                        out.push('/');
+                        *p += 1;
+                    }
+                    b'n' => {
+                        out.push('\n');
+                        *p += 1;
+                    }
+                    b'r' => {
+                        out.push('\r');
+                        *p += 1;
+                    }
+                    b't' => {
+                        out.push('\t');
+                        *p += 1;
+                    }
+                    b'u' => {
+                        if *p + 5 > bytes.len() {
+                            return Err(OtsError::InvalidEncoding("truncated \\u escape".into()));
+                        }
+                        let hex_str = std::str::from_utf8(&bytes[*p + 1..*p + 5])
+                            .map_err(|_| OtsError::InvalidEncoding("invalid utf8 in \\u".into()))?;
+                        let code = u32::from_str_radix(hex_str, 16)
+                            .map_err(|_| OtsError::InvalidEncoding("invalid hex in \\u".into()))?;
+                        let ch = char::from_u32(code)
+                            .ok_or_else(|| OtsError::InvalidEncoding("invalid unicode scalar".into()))?;
+                        out.push(ch);
+                        *p += 5;
+                    }
+                    _ => return Err(OtsError::InvalidEncoding("unknown JSON escape".into())),
+                }
+            } else {
+                let s = std::str::from_utf8(&bytes[*p..])
+                    .map_err(|_| OtsError::InvalidEncoding("invalid UTF-8 in JSON".into()))?;
+                let ch = s.chars().next().unwrap();
+                out.push(ch);
+                *p += ch.len_utf8();
+            }
+        }
+        Err(OtsError::InvalidEncoding("unterminated JSON string".into()))
+    };
+
+    skip_ws(&mut pos);
+    if pos >= bytes.len() || bytes[pos] != b'{' {
+        return Err(OtsError::InvalidEncoding("expected JSON object '{'".into()));
     }
-    rest[..end].parse::<u64>().ok()
+    pos += 1;
+    let mut map = std::collections::BTreeMap::new();
+    skip_ws(&mut pos);
+    if pos < bytes.len() && bytes[pos] == b'}' {
+        pos += 1;
+        skip_ws(&mut pos);
+        if pos != bytes.len() {
+            return Err(OtsError::InvalidEncoding("trailing data after JSON object".into()));
+        }
+        return Ok(map);
+    }
+
+    loop {
+        skip_ws(&mut pos);
+        let key = parse_string(&mut pos)?;
+        skip_ws(&mut pos);
+        if pos >= bytes.len() || bytes[pos] != b':' {
+            return Err(OtsError::InvalidEncoding("expected ':' in JSON object".into()));
+        }
+        pos += 1;
+        skip_ws(&mut pos);
+        if pos >= bytes.len() {
+            return Err(OtsError::InvalidEncoding("unexpected EOF in JSON value".into()));
+        }
+        let val = match bytes[pos] {
+            b'"' => JsonVal::Str(parse_string(&mut pos)?),
+            b'0'..=b'9' => {
+                let start = pos;
+                while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+                    pos += 1;
+                }
+                let s = std::str::from_utf8(&bytes[start..pos]).unwrap();
+                let n = s
+                    .parse::<u64>()
+                    .map_err(|_| OtsError::InvalidEncoding("JSON u64 overflow".into()))?;
+                JsonVal::U64(n)
+            }
+            b'n' if bytes[pos..].starts_with(b"null") => {
+                pos += 4;
+                JsonVal::Null
+            }
+            b't' if bytes[pos..].starts_with(b"true") => {
+                pos += 4;
+                JsonVal::Bool
+            }
+            b'f' if bytes[pos..].starts_with(b"false") => {
+                pos += 5;
+                JsonVal::Bool
+            }
+            _ => return Err(OtsError::InvalidEncoding("unsupported JSON value token".into())),
+        };
+        if map.insert(key, val).is_some() {
+            return Err(OtsError::InvalidEncoding("duplicate JSON object key".into()));
+        }
+        skip_ws(&mut pos);
+        if pos >= bytes.len() {
+            return Err(OtsError::InvalidEncoding("unterminated JSON object".into()));
+        }
+        match bytes[pos] {
+            b',' => pos += 1,
+            b'}' => {
+                pos += 1;
+                break;
+            }
+            _ => return Err(OtsError::InvalidEncoding("expected ',' or '}' in JSON".into())),
+        }
+    }
+    skip_ws(&mut pos);
+    if pos != bytes.len() {
+        return Err(OtsError::InvalidEncoding("trailing data after JSON object".into()));
+    }
+    Ok(map)
+}
+
+fn json_get_str(map: &std::collections::BTreeMap<String, JsonVal>, key: &str) -> Option<String> {
+    match map.get(key) {
+        Some(JsonVal::Str(s)) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+fn json_get_u64(map: &std::collections::BTreeMap<String, JsonVal>, key: &str) -> Option<u64> {
+    match map.get(key) {
+        Some(JsonVal::U64(n)) => Some(*n),
+        _ => None,
+    }
+}
+
+fn sync_dir_strict(dir: &Path) -> Result<(), OtsError> {
+    #[cfg(unix)]
+    {
+        let target = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        };
+        let d = fs::File::open(target)?;
+        d.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
 }
 
 fn write_file_atomic(path: &Path, content: &[u8], owner_only: bool) -> Result<(), OtsError> {
@@ -140,19 +292,32 @@ fn write_file_atomic(path: &Path, content: &[u8], owner_only: bool) -> Result<()
     {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let mut nonce = [0u8; 8];
+    crate::field::fill_os_random(&mut nonce);
+    let rand_u64 = u64::from_le_bytes(nonce);
+    let tmp = path.with_extension(format!("tmp.{}.{rand_u64:016x}", std::process::id()));
     let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     opts.mode(if owner_only { 0o600 } else { 0o644 });
     let mut f = opts.open(&tmp)?;
-    f.write_all(content)?;
-    f.sync_all()?;
+    let write_res = (|| -> std::io::Result<()> {
+        f.write_all(content)?;
+        f.sync_all()?;
+        Ok(())
+    })();
     drop(f);
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     fs::rename(&tmp, path)?;
     #[cfg(unix)]
     if owner_only {
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    if let Some(parent) = path.parent() {
+        sync_dir_strict(parent)?;
     }
     Ok(())
 }
@@ -214,22 +379,25 @@ impl WatchOnlyWallet {
 
     /// Parse and cryptographically verify that `pubkey_hex` hashes to `address`.
     pub fn from_json_str(json: &str) -> Result<Self, OtsError> {
-        let name = extract_json_str(json, "name")
+        let map = parse_json_object(json)?;
+        let name = json_get_str(&map, "name")
             .ok_or_else(|| OtsError::InvalidEncoding("missing 'name'".into()))?;
-        let addr_str = extract_json_str(json, "address")
+        let addr_str = json_get_str(&map, "address")
             .ok_or_else(|| OtsError::InvalidEncoding("missing 'address'".into()))?;
         let (network, address) = VernamAddress::from_bech32m(&addr_str)?;
-        let pk_hex = extract_json_str(json, "pubkey_hex")
+        let pk_hex = json_get_str(&map, "pubkey_hex")
             .ok_or_else(|| OtsError::InvalidEncoding("missing 'pubkey_hex'".into()))?;
         let pk_bytes = hex_to_bytes(&pk_hex)?;
         let pubkey = OtsPublicKey::from_bytes(&pk_bytes)?;
         if pubkey.address() != address {
             return Err(OtsError::AddressMismatch);
         }
-        let tier_u8 = extract_json_u64(json, "auth_tier").unwrap_or(AuthTier::OtsHash as u64) as u8;
+        let tier_raw = json_get_u64(&map, "auth_tier").unwrap_or(AuthTier::OtsHash as u64);
+        let tier_u8 = u8::try_from(tier_raw)
+            .map_err(|_| OtsError::InvalidEncoding("out-of-range 'auth_tier'".into()))?;
         let auth_tier = AuthTier::from_u8(tier_u8)
             .ok_or_else(|| OtsError::InvalidEncoding("invalid 'auth_tier'".into()))?;
-        let view_key = match extract_json_str(json, "view_key_hex") {
+        let view_key = match json_get_str(&map, "view_key_hex") {
             Some(hex) if !hex.is_empty() => {
                 let raw = hex_to_bytes(&hex)?;
                 if raw.len() != 32 {
@@ -241,7 +409,7 @@ impl WatchOnlyWallet {
             }
             _ => None,
         };
-        let node_url = extract_json_str(json, "node_url")
+        let node_url = json_get_str(&map, "node_url")
             .unwrap_or_else(|| "http://127.0.0.1:8080".to_string());
         Ok(Self {
             name,
@@ -324,14 +492,68 @@ impl UnsignedTxFile {
     }
 
     pub fn from_json_str(json: &str) -> Result<Self, OtsError> {
-        let tx_hex = extract_json_str(json, "tx_hex")
+        let map = parse_json_object(json)?;
+        let tx_hex = json_get_str(&map, "tx_hex")
             .ok_or_else(|| OtsError::InvalidEncoding("missing 'tx_hex'".into()))?;
         let raw = hex_to_bytes(&tx_hex)?;
         let tx = UnsignedTx::from_signing_bytes(&raw)?;
-        let min_unused_leaf = extract_json_u64(json, "min_unused_leaf")
-            .ok_or_else(|| OtsError::InvalidEncoding("missing 'min_unused_leaf'".into()))?
-            as u32;
-        let note = extract_json_str(json, "note");
+        let min_unused_raw = json_get_u64(&map, "min_unused_leaf")
+            .ok_or_else(|| OtsError::InvalidEncoding("missing 'min_unused_leaf'".into()))?;
+        // H-08: Never silently truncate `u64 as u32` (prevents 2^32 -> 0 backup-guard bypass!).
+        let min_unused_leaf = u32::try_from(min_unused_raw).map_err(|_| {
+            OtsError::InvalidEncoding("min_unused_leaf exceeds u32::MAX".into())
+        })?;
+
+        // M-04: Cross-validate ALL human-readable JSON fields against decoded `UnsignedTx` so
+        // a compromised online host cannot display benign fields while embedding a different `tx_hex`.
+        if let Some(cid) = json_get_u64(&map, "chain_id")
+            && cid != tx.chain_id
+        {
+            return Err(OtsError::InvalidEncoding("JSON 'chain_id' mismatches 'tx_hex'".into()));
+        }
+        if let Some(dom) = json_get_u64(&map, "domain")
+            && dom != tx.domain.to_u8() as u64
+        {
+            return Err(OtsError::InvalidEncoding("JSON 'domain' mismatches 'tx_hex'".into()));
+        }
+        if let Some(amt) = json_get_u64(&map, "amount")
+            && amt != tx.amount
+        {
+            return Err(OtsError::InvalidEncoding("JSON 'amount' mismatches 'tx_hex'".into()));
+        }
+        if let Some(fee) = json_get_u64(&map, "fee")
+            && fee != tx.fee
+        {
+            return Err(OtsError::InvalidEncoding("JSON 'fee' mismatches 'tx_hex'".into()));
+        }
+        if let Some(nonce) = json_get_u64(&map, "nonce")
+            && nonce != tx.nonce
+        {
+            return Err(OtsError::InvalidEncoding("JSON 'nonce' mismatches 'tx_hex'".into()));
+        }
+        if let Some(exp) = json_get_u64(&map, "expiry_height")
+            && exp != tx.expiry_height
+        {
+            return Err(OtsError::InvalidEncoding(
+                "JSON 'expiry_height' mismatches 'tx_hex'".into(),
+            ));
+        }
+        if let Some(sender_s) = json_get_str(&map, "sender") {
+            let (_, s_addr) = VernamAddress::from_bech32m(&sender_s)?;
+            if s_addr != tx.sender {
+                return Err(OtsError::InvalidEncoding("JSON 'sender' mismatches 'tx_hex'".into()));
+            }
+        }
+        if let Some(recip_s) = json_get_str(&map, "recipient") {
+            let (_, r_addr) = VernamAddress::from_bech32m(&recip_s)?;
+            if r_addr != tx.recipient {
+                return Err(OtsError::InvalidEncoding(
+                    "JSON 'recipient' mismatches 'tx_hex'".into(),
+                ));
+            }
+        }
+
+        let note = json_get_str(&map, "note");
         Ok(Self {
             tx,
             min_unused_leaf,
@@ -421,7 +643,8 @@ impl SignedTxFile {
     }
 
     pub fn from_json_str(json: &str) -> Result<Self, OtsError> {
-        let hex = extract_json_str(json, "signed_tx_hex")
+        let map = parse_json_object(json)?;
+        let hex = json_get_str(&map, "signed_tx_hex")
             .ok_or_else(|| OtsError::InvalidEncoding("missing 'signed_tx_hex'".into()))?;
         let raw = hex_to_bytes(&hex)?;
         let signed_tx = SignedTx::from_bytes(&raw)?;
@@ -461,17 +684,22 @@ impl UssVerifierExportBundle {
     ) -> Result<Self, OtsError> {
         let out_dir = out_dir.as_ref();
         fs::create_dir_all(out_dir)?;
+        // M-05: Enforce owner-only 0o700 permissions on exported secret verifier share directory.
+        #[cfg(unix)]
+        fs::set_permissions(out_dir, fs::Permissions::from_mode(0o700))?;
         let mut verifier_files = Vec::with_capacity(per_verifier_shares.len());
 
         for (vid, shares) in per_verifier_shares.iter().enumerate() {
-            let mut buf = Vec::with_capacity(36 + shares.len() * UssVerifierShare::BYTE_LEN);
+            let mut buf = crate::ct_hardening::ZeroizeBytes::with_capacity(
+                36 + shares.len() * UssVerifierShare::BYTE_LEN,
+            );
             buf.extend_from_slice(account.as_bytes());
             buf.extend_from_slice(&(shares.len() as u32).to_be_bytes());
             for s in shares {
                 buf.extend_from_slice(&s.to_bytes());
             }
             let file_path = out_dir.join(format!("uss_vk_v{vid}.bin"));
-            write_file_atomic(&file_path, &buf, true)?;
+            write_file_atomic(&file_path, buf.as_slice(), true)?;
             verifier_files.push((vid, file_path));
         }
         Ok(Self {
@@ -484,25 +712,32 @@ impl UssVerifierExportBundle {
     pub fn load_verifier_file(
         path: impl AsRef<Path>,
     ) -> Result<(VernamAddress, Vec<UssVerifierShare>), OtsError> {
-        let raw = fs::read(path)?;
-        if raw.len() < 36 {
+        let raw = crate::ct_hardening::ZeroizeBytes::new(fs::read(path)?);
+        let raw_slice = raw.as_slice();
+        if raw_slice.len() < 36 {
             return Err(OtsError::InvalidEncoding("truncated USS verifier export file".into()));
         }
         let mut acct_bytes = [0u8; 32];
-        acct_bytes.copy_from_slice(&raw[..32]);
-        let count = u32::from_be_bytes(raw[32..36].try_into().unwrap()) as usize;
-        let expected = 36 + count * UssVerifierShare::BYTE_LEN;
-        if raw.len() != expected {
+        acct_bytes.copy_from_slice(&raw_slice[..32]);
+        let count = u32::from_be_bytes(raw_slice[32..36].try_into().unwrap()) as usize;
+        let expected = 36usize
+            .checked_add(
+                count
+                    .checked_mul(UssVerifierShare::BYTE_LEN)
+                    .ok_or_else(|| OtsError::InvalidEncoding("USS share count overflow".into()))?,
+            )
+            .ok_or_else(|| OtsError::InvalidEncoding("USS share file size overflow".into()))?;
+        if raw_slice.len() != expected {
             return Err(OtsError::InvalidEncoding(format!(
                 "USS verifier export len {} != expected {expected}",
-                raw.len()
+                raw_slice.len()
             )));
         }
         let mut shares = Vec::with_capacity(count);
         for i in 0..count {
             let start = 36 + i * UssVerifierShare::BYTE_LEN;
             shares.push(UssVerifierShare::from_bytes(
-                &raw[start..start + UssVerifierShare::BYTE_LEN],
+                &raw_slice[start..start + UssVerifierShare::BYTE_LEN],
             )?);
         }
         Ok((VernamAddress::from_bytes(acct_bytes), shares))
@@ -557,8 +792,14 @@ pub fn airgapped_keygen_hybrid(
     let export = ks.export_watch_only(include_view_key_in_watch);
 
     let uss_book_path = cold_dir.join("uss_slots.bin");
-    let (_uss_book, per_verifier) =
-        UssWalBook::create_offline(&uss_book_path, uss_params, uss_slot_count)?;
+    // C-17: Encrypt `uss_slots.bin` under the same passphrase KDF as `ots_keystore.bin`!
+    let (_uss_book, per_verifier) = UssWalBook::create_offline_encrypted(
+        &uss_book_path,
+        uss_params,
+        uss_slot_count,
+        passphrase,
+        crate::ots_wal::DEFAULT_KDF_ROUNDS,
+    )?;
 
     let uss_bundle = UssVerifierExportBundle::export_split_files(
         export.address,
@@ -636,7 +877,7 @@ pub fn airgapped_sign_hybrid_tx_file(
     let cold_dir = cold_dir.as_ref();
     let unsigned = UnsignedTxFile::load_json(unsigned_path)?;
     let mut ks = OtsKeystoreWal::open(cold_dir, passphrase)?;
-    let mut uss_book = UssWalBook::open(cold_dir.join("uss_slots.bin"))?;
+    let mut uss_book = UssWalBook::open_encrypted(cold_dir.join("uss_slots.bin"), passphrase)?;
     let signed_tx =
         ks.sign_hybrid_tx_crash_safe(&unsigned.tx, &mut uss_book, Some(unsigned.min_unused_leaf))?;
     let file = SignedTxFile { signed_tx };
@@ -687,7 +928,8 @@ impl SessionDelegationFile {
     }
 
     pub fn from_json_str(json: &str) -> Result<Self, OtsError> {
-        let hex = extract_json_str(json, "cert_hex")
+        let map = parse_json_object(json)?;
+        let hex = json_get_str(&map, "cert_hex")
             .ok_or_else(|| OtsError::InvalidEncoding("missing 'cert_hex'".into()))?;
         let raw = hex_to_bytes(&hex)?;
         let cert = SessionDelegationCert::from_bytes(&raw)

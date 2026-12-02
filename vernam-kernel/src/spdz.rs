@@ -50,12 +50,22 @@ pub enum SpdzKernelError {
 /// - `sum_i value_i == x (mod PRIME_P)`
 /// - `sum_i mac_i   == alpha * x (mod PRIME_P)` where `alpha = sum_i alpha_i (mod PRIME_P)`.
 ///
-/// Redacts `Debug` output and scrubs secret scalars on `Drop` without `unsafe`.
-#[derive(PartialEq, Eq)]
+/// Uses constant-time equality, redacts `Debug` output, and scrubs secret scalars on `Drop`
+/// without `unsafe` (using `black_box(&*self)` to defeat LLVM dead-store elimination).
+#[derive(Eq)]
 pub struct SpdzShare {
     pub party_id: u16,
     pub value: u128,
     pub mac: u128,
+}
+
+impl PartialEq for SpdzShare {
+    fn eq(&self, other: &Self) -> bool {
+        let same_party = self.party_id == other.party_id;
+        let same_val = ct_eq_u128(self.value, other.value);
+        let same_mac = ct_eq_u128(self.mac, other.mac);
+        same_party & same_val & same_mac
+    }
 }
 
 impl SpdzShare {
@@ -81,11 +91,12 @@ impl SpdzShare {
         }
     }
 
-    /// Scrub secret fields in place without `unsafe`.
+    /// Scrub secret fields in place without `unsafe`, preventing LLVM DSE via `black_box(&*self)`.
     #[inline(never)]
     pub fn scrub(&mut self) {
-        self.value = black_box(0);
-        self.mac = black_box(0);
+        self.value = 0;
+        self.mac = 0;
+        let _ = black_box(&*self);
         compiler_fence(Ordering::SeqCst);
     }
 }
@@ -269,8 +280,9 @@ impl PairwiseItMacKey {
 
 impl Drop for PairwiseItMacKey {
     fn drop(&mut self) {
-        self.k = black_box(0);
-        self.s = black_box(0);
+        self.k = 0;
+        self.s = 0;
+        let _ = black_box(&*self);
         compiler_fence(Ordering::SeqCst);
     }
 }
@@ -477,14 +489,13 @@ pub fn verify_mac_residuals_sum_zero(residuals: &[u128]) -> Result<(), SpdzKerne
 /// `[z] = t * [c] - [c'] - sigma * [a'] - rho * [b'] - rho * sigma`
 /// where `rho = open(t * [a] - [a'])` and `sigma = open([b] - [b'])`.
 ///
+/// Consumes and scrubs the single-use sacrificed triple `sac` by value so it can never be reused.
 /// For any valid pair `(a*b == c, a'*b' == c')`, `z == 0` identically; any invalid primary
 /// triple fails with probability `>= 1 - 1 / (PRIME_P - 1)` for uniform non-zero `t_chal`.
 #[allow(clippy::too_many_arguments)]
 pub fn spdz_sacrifice_residual_share(
     primary_c: &SpdzShare,
-    sac_a: &SpdzShare,
-    sac_b: &SpdzShare,
-    sac_c: &SpdzShare,
+    sac: SpdzBeaverTriple,
     t_chal: u128,
     rho_open: u128,
     sigma_open: u128,
@@ -501,10 +512,10 @@ pub fn spdz_sacrifice_residual_share(
         return Err(SpdzKernelError::NonCanonicalElement);
     }
     let tc = spdz_scale(primary_c, t_chal)?;
-    let d1 = spdz_sub(&tc, sac_c)?;
-    let sig_a = spdz_scale(sac_a, sigma_open)?;
+    let d1 = spdz_sub(&tc, &sac.c)?;
+    let sig_a = spdz_scale(&sac.a, sigma_open)?;
     let d2 = spdz_sub(&d1, &sig_a)?;
-    let rho_b = spdz_scale(sac_b, rho_open)?;
+    let rho_b = spdz_scale(&sac.b, rho_open)?;
     let d3 = spdz_sub(&d2, &rho_b)?;
     let rho_sig = mul_mod(rho_open, sigma_open);
     spdz_sub_const(&d3, rho_sig, alpha_i)
@@ -638,9 +649,33 @@ mod tests {
         let sig = open_and_check_3(&sig_s, alpha).unwrap();
 
         let z_good = [
-            spdz_sacrifice_residual_share(&p_c_good[0], &s_a[0], &s_b[0], &s_c[0], t_chal, rho, sig, alpha[0]).unwrap(),
-            spdz_sacrifice_residual_share(&p_c_good[1], &s_a[1], &s_b[1], &s_c[1], t_chal, rho, sig, alpha[1]).unwrap(),
-            spdz_sacrifice_residual_share(&p_c_good[2], &s_a[2], &s_b[2], &s_c[2], t_chal, rho, sig, alpha[2]).unwrap(),
+            spdz_sacrifice_residual_share(
+                &p_c_good[0],
+                SpdzBeaverTriple::new(s_a[0].duplicate(), s_b[0].duplicate(), s_c[0].duplicate()).unwrap(),
+                t_chal,
+                rho,
+                sig,
+                alpha[0],
+            )
+            .unwrap(),
+            spdz_sacrifice_residual_share(
+                &p_c_good[1],
+                SpdzBeaverTriple::new(s_a[1].duplicate(), s_b[1].duplicate(), s_c[1].duplicate()).unwrap(),
+                t_chal,
+                rho,
+                sig,
+                alpha[1],
+            )
+            .unwrap(),
+            spdz_sacrifice_residual_share(
+                &p_c_good[2],
+                SpdzBeaverTriple::new(s_a[2].duplicate(), s_b[2].duplicate(), s_c[2].duplicate()).unwrap(),
+                t_chal,
+                rho,
+                sig,
+                alpha[2],
+            )
+            .unwrap(),
         ];
         let z_good_open = open_and_check_3(&z_good, alpha).unwrap();
         let good_res = [
@@ -650,10 +685,37 @@ mod tests {
         ];
         assert!(verify_sacrifice_openings(z_good_open, &good_res).is_ok());
 
+        let [sa0, sa1, sa2] = s_a;
+        let [sb0, sb1, sb2] = s_b;
+        let [sc0, sc1, sc2] = s_c;
         let z_bad = [
-            spdz_sacrifice_residual_share(&p_c_bad[0], &s_a[0], &s_b[0], &s_c[0], t_chal, rho, sig, alpha[0]).unwrap(),
-            spdz_sacrifice_residual_share(&p_c_bad[1], &s_a[1], &s_b[1], &s_c[1], t_chal, rho, sig, alpha[1]).unwrap(),
-            spdz_sacrifice_residual_share(&p_c_bad[2], &s_a[2], &s_b[2], &s_c[2], t_chal, rho, sig, alpha[2]).unwrap(),
+            spdz_sacrifice_residual_share(
+                &p_c_bad[0],
+                SpdzBeaverTriple::new(sa0, sb0, sc0).unwrap(),
+                t_chal,
+                rho,
+                sig,
+                alpha[0],
+            )
+            .unwrap(),
+            spdz_sacrifice_residual_share(
+                &p_c_bad[1],
+                SpdzBeaverTriple::new(sa1, sb1, sc1).unwrap(),
+                t_chal,
+                rho,
+                sig,
+                alpha[1],
+            )
+            .unwrap(),
+            spdz_sacrifice_residual_share(
+                &p_c_bad[2],
+                SpdzBeaverTriple::new(sa2, sb2, sc2).unwrap(),
+                t_chal,
+                rho,
+                sig,
+                alpha[2],
+            )
+            .unwrap(),
         ];
         let z_bad_open = open_and_check_3(&z_bad, alpha).unwrap();
         let bad_res = [

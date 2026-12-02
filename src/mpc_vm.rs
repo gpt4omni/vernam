@@ -805,7 +805,14 @@ impl Default for MpcVmEngine {
 
 impl MpcVmEngine {
     /// Create a new VM engine for a `(threshold, num_validators)` Shamir validator committee.
+    /// Enforces `1 <= threshold < num_validators` (M-09) so Lagrange degree-`(t - 1)` consistency
+    /// checks ALWAYS have at least 1 redundant parity share!
     pub fn new(threshold: usize, num_validators: usize) -> Result<Self, MpcVmError> {
+        if threshold == 0 || threshold >= num_validators {
+            return Err(MpcVmError::Mpc(MpcError::InvalidParameters(
+                "require 1 <= threshold < num_validators for Lagrange parity verification",
+            )));
+        }
         let cache = LagrangeCache::new(threshold, num_validators)?;
         Ok(Self {
             cache,
@@ -1921,5 +1928,15 @@ mod tests {
                 .unwrap(),
             2_277
         );
+    }
+
+    #[test]
+    fn test_m09_vm_rejects_threshold_eq_num_validators() {
+        // M-09 regression: threshold == num_validators (t == n) disables Lagrange degree parity
+        // checks and MUST be rejected by MpcVmEngine::new.
+        assert!(MpcVmEngine::new(0, 4).is_err());
+        assert!(MpcVmEngine::new(4, 4).is_err());
+        assert!(MpcVmEngine::new(5, 4).is_err());
+        assert!(MpcVmEngine::new(3, 4).is_ok());
     }
 }

@@ -60,17 +60,19 @@ pub const USS_MAX_INJECTIVE_BYTES: usize = USS_MSG_LIMBS * 15 - 2;
 /// Maximum verifier committee size supported by `ItUss` (DoS / memory guard).
 pub const USS_MAX_VERIFIERS: usize = 1_024;
 
-// Binary storage constants for `UssWalBook`.
+// Binary storage constants for `UssWalBook` v2 (authenticated + optional passphrase encryption).
 const USS_DATA_MAGIC: &[u8; 8] = b"VRNMUSS1";
-const USS_DATA_VERSION: u32 = 1;
-const USS_DATA_HEADER_LEN: u64 = 24; // 8 magic + 4 version + 4 num_verifiers + 4 degree_k + 4 reserved
+const USS_DATA_VERSION: u32 = 2;
+const USS_FLAG_ENCRYPTED: u32 = 0x0000_0001;
+// magic(8) + ver(4) + num_v(4) + k(4) + flags(4) + rounds(4) + salt(32) + wal_mac_key_box(32) + hdr_mac(32)
+const USS_DATA_HEADER_LEN: u64 = 124;
 const USS_SLOT_BURNED: u8 = 0x00;
 const USS_SLOT_ACTIVE: u8 = 0x01;
 
-const USS_WAL_MAGIC: &[u8; 8] = b"VRNMUW01";
+const USS_WAL_MAGIC: &[u8; 8] = b"VRNMUW02";
 const USS_WAL_HEADER_LEN: u64 = 8;
 const USS_WAL_OP_BURN: u8 = 0xC1;
-const USS_WAL_RECORD_LEN: usize = 1 + 8 + 8; // op + slot_id + !slot_id
+const USS_WAL_RECORD_LEN: usize = 1 + 8 + 8 + 32; // op + slot_id + !slot_id + SHA3-256 record MAC
 
 const USS_STORE_MAGIC: &[u8; 8] = b"VRNMUV01";
 
@@ -716,6 +718,13 @@ impl UssVerifierKeyStore {
             .count()
     }
 
+    /// Returns `true` if `account_id` has ANY enrolled (active or previously burned) USS share
+    /// in this verifier store (used to forbid `HybridDual -> OtsHash` AuthTier downgrades, C-17).
+    pub fn has_enrolled_account(&self, account_id: [u8; 32]) -> bool {
+        self.active_shares.keys().any(|(acct, _)| *acct == account_id)
+            || self.burned_slots.iter().any(|(acct, _)| *acct == account_id)
+    }
+
     /// Serialize entire verifier store (active shares + burned set) for crash-safe persistence.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
@@ -799,9 +808,10 @@ impl fmt::Debug for UssVerifierKeyStore {
     }
 }
 
-/// Exclusive pure-std advisory lockfile guard (`create_new(true)`), automatically removed on `Drop`.
+/// Kernel-managed exclusive advisory lock guard (`File::try_lock` / `flock`), automatically
+/// released by the OS on drop or `SIGKILL` (eliminating stale-lock deadlocks, M-06).
 struct ExclusiveLockGuard {
-    path: PathBuf,
+    _file: File,
 }
 
 impl ExclusiveLockGuard {
@@ -812,33 +822,52 @@ impl ExclusiveLockGuard {
             fs::create_dir_all(parent)?;
         }
         let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
+        opts.read(true).write(true).create(true);
         #[cfg(unix)]
         opts.mode(0o600);
-        let mut file = opts.open(&path).map_err(|e| {
-            if e.kind() == io::ErrorKind::AlreadyExists {
-                UssError::LockContention(format!(
-                    "lockfile {} already held by another process",
-                    path.display()
-                ))
-            } else {
-                UssError::Io(e)
-            }
+        let file = opts.open(&path)?;
+        file.try_lock().map_err(|_| {
+            UssError::LockContention(format!(
+                "lockfile {} already held by another process",
+                path.display()
+            ))
         })?;
-        let _ = writeln!(file, "pid={}", std::process::id());
-        let _ = file.sync_all();
-        Ok(Self { path })
+        Ok(Self { _file: file })
     }
 }
 
-impl Drop for ExclusiveLockGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+fn xor_uss_stream(domain: &[u8], enc_key: &[u8; 32], salt: &[u8; 32], tweak: &[u8], buf: &mut [u8]) {
+    let mut seed = crate::ct_hardening::ZeroizeBytes::with_capacity(domain.len() + 64 + tweak.len());
+    seed.extend_from_slice(domain);
+    seed.extend_from_slice(enc_key);
+    seed.extend_from_slice(salt);
+    seed.extend_from_slice(tweak);
+    let mut mask = crate::ct_hardening::ZeroizeBytes::zeroed(buf.len());
+    crate::keccak::shake256(seed.as_slice(), mask.as_mut_slice());
+    for (b, &m) in buf.iter_mut().zip(mask.as_slice().iter()) {
+        *b ^= m;
     }
+}
+
+fn compute_uss_wal_record_mac(wal_mac_key: &[u8; 32], rec_body: &[u8; 17]) -> [u8; 32] {
+    let mut h = crate::keccak::Sha3_256::new();
+    h.update(b"VRNM_USS_WAL_V2");
+    h.update(wal_mac_key);
+    h.update(rec_body);
+    h.finalize()
+}
+
+fn compute_uss_slot_mac(wal_mac_key: &[u8; 32], rec_prefix: &[u8]) -> [u8; 32] {
+    let mut h = crate::keccak::Sha3_256::new();
+    h.update(b"VRNM_USS_REC_V2");
+    h.update(wal_mac_key);
+    h.update(rec_prefix);
+    h.finalize()
 }
 
 /// Crash-safe, burn-before-sign WAL keystore for Pure-IT `UssSigningSlot`s (`0600` files,
-/// exclusive `.uss.lock`, WAL `fsync` + in-place disk zeroization BEFORE releasing any slot).
+/// kernel-managed exclusive lock, optional passphrase encryption at rest, MACed WAL `fsync` +
+/// in-place disk zeroization BEFORE releasing any slot).
 pub struct UssWalBook {
     data_path: PathBuf,
     wal_path: PathBuf,
@@ -846,11 +875,23 @@ pub struct UssWalBook {
     data_file: File,
     wal_file: File,
     params: UssParams,
+    encrypted: bool,
+    salt: [u8; 32],
+    enc_key: [u8; 32],
+    wal_mac_key: [u8; 32],
     slots: BTreeMap<u64, UssSigningSlot>,
     slot_offsets: BTreeMap<u64, u64>,
     burned: BTreeSet<u64>,
     total_records: u64,
     next_slot_id: u64,
+}
+
+impl Drop for UssWalBook {
+    fn drop(&mut self) {
+        zeroize_slice(&mut self.enc_key);
+        zeroize_slice(&mut self.wal_mac_key);
+        zeroize_slice(&mut self.salt);
+    }
 }
 
 impl UssWalBook {
@@ -870,18 +911,35 @@ impl UssWalBook {
 
     #[inline]
     fn record_bytes_for(params: UssParams) -> usize {
-        // slot_id(8) + state(1) + USS_NUM_POLYS * (k + 1) * 16
-        9 + USS_NUM_POLYS * params.poly_len() * 16
+        // slot_id(8) + state(1) + USS_NUM_POLYS * (k + 1) * 16 + record_mac(32)
+        9 + USS_NUM_POLYS * params.poly_len() * 16 + 32
     }
 
-    /// Create a fresh crash-safe `UssWalBook` with `num_slots` offline-generated one-time slots,
-    /// returning `(book, per_verifier_shares)` where `per_verifier_shares[v]` holds ONLY verifier
-    /// `v`'s independent shares across all `num_slots` slots.
+    /// Create a fresh crash-safe `UssWalBook` with `num_slots` offline-generated one-time slots
+    /// (unencrypted; use [`Self::create_offline_encrypted`] when a passphrase is present).
     pub fn create_offline(
         path: impl AsRef<Path>,
         params: UssParams,
         num_slots: usize,
     ) -> Result<(Self, Vec<Vec<UssVerifierShare>>), UssError> {
+        Self::create_offline_encrypted(path, params, num_slots, None, 0)
+    }
+
+    /// Create a fresh crash-safe `UssWalBook`, encrypting all polynomial slots and the WAL MAC key
+    /// at rest under the shared memory-hard passphrase KDF when `passphrase.is_some()` (C-17).
+    /// Fails closed if `path` or `<path>.wal` already exists (M-03).
+    pub fn create_offline_encrypted(
+        path: impl AsRef<Path>,
+        params: UssParams,
+        num_slots: usize,
+        passphrase: Option<&[u8]>,
+        kdf_rounds: u32,
+    ) -> Result<(Self, Vec<Vec<UssVerifierShare>>), UssError> {
+        if kdf_rounds > crate::ots_wal::MAX_KDF_ROUNDS {
+            return Err(UssError::InvalidParams(format!(
+                "kdf_rounds {kdf_rounds} exceeds MAX_KDF_ROUNDS"
+            )));
+        }
         let data_path = path.as_ref().to_path_buf();
         let wal_path = Self::wal_path_for(&data_path);
         let lock_path = Self::lock_path_for(&data_path);
@@ -891,18 +949,65 @@ impl UssWalBook {
         {
             fs::create_dir_all(parent)?;
             #[cfg(unix)]
-            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
         }
         let lock = ExclusiveLockGuard::acquire(lock_path)?;
 
-        let mut data_file = open_owner_file(&data_path, true)?;
-        let mut wal_file = open_owner_file(&wal_path, true)?;
+        // M-03: Never silently overwrite an existing USS slot book or WAL!
+        if data_path.exists() || wal_path.exists() {
+            return Err(UssError::CorruptStorage(format!(
+                "USS slot book or WAL already exists at {} (refusing to overwrite)",
+                data_path.display()
+            )));
+        }
+
+        let mut salt = [0u8; 32];
+        let mut wal_mac_key = [0u8; 32];
+        let mut ent = discover_best_entropy_source();
+        if ent.fill_random(&mut salt).is_err() {
+            crate::field::fill_os_random(&mut salt);
+        }
+        if ent.fill_random(&mut wal_mac_key).is_err() {
+            crate::field::fill_os_random(&mut wal_mac_key);
+        }
+
+        let encrypted = passphrase.is_some();
+        let flags = if encrypted { USS_FLAG_ENCRYPTED } else { 0 };
+        let rounds = if encrypted {
+            kdf_rounds.max(1)
+        } else {
+            0
+        };
+        let (enc_key, mut hdr_mac_key) =
+            crate::ots_wal::derive_keystore_keys(passphrase, &salt, rounds);
+
+        let mut wal_mac_key_box = wal_mac_key;
+        if encrypted {
+            xor_uss_stream(b"VRNM_USS_WMK_V2", &enc_key, &salt, &[], &mut wal_mac_key_box);
+        }
+
+        let mut data_file = open_owner_file_create_new(&data_path)?;
+        let mut wal_file = open_owner_file_create_new(&wal_path)?;
 
         let mut hdr = [0u8; USS_DATA_HEADER_LEN as usize];
         hdr[0..8].copy_from_slice(USS_DATA_MAGIC);
         hdr[8..12].copy_from_slice(&USS_DATA_VERSION.to_be_bytes());
         hdr[12..16].copy_from_slice(&(params.num_verifiers as u32).to_be_bytes());
         hdr[16..20].copy_from_slice(&(params.collusion_threshold_k as u32).to_be_bytes());
+        hdr[20..24].copy_from_slice(&flags.to_be_bytes());
+        hdr[24..28].copy_from_slice(&rounds.to_be_bytes());
+        hdr[28..60].copy_from_slice(&salt);
+        hdr[60..92].copy_from_slice(&wal_mac_key_box);
+        let hdr_mac = {
+            let mut h = crate::keccak::Sha3_256::new();
+            h.update(b"VRNM_USS_HDR_V2");
+            h.update(&hdr_mac_key);
+            h.update(&hdr[..92]);
+            h.finalize()
+        };
+        zeroize_slice(&mut hdr_mac_key);
+        hdr[92..124].copy_from_slice(&hdr_mac);
+
         data_file.write_all(&hdr)?;
         data_file.sync_all()?;
 
@@ -917,6 +1022,10 @@ impl UssWalBook {
             data_file,
             wal_file,
             params,
+            encrypted,
+            salt,
+            enc_key,
+            wal_mac_key,
             slots: BTreeMap::new(),
             slot_offsets: BTreeMap::new(),
             burned: BTreeSet::new(),
@@ -939,9 +1048,18 @@ impl UssWalBook {
         Ok((book, per_verifier))
     }
 
-    /// Open and crash-recover an existing `UssWalBook`, replaying `.wal` and zeroing any
-    /// interrupted burn slots on disk before returning.
+    /// Open and crash-recover an unencrypted `UssWalBook` from disk.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, UssError> {
+        Self::open_encrypted(path, None)
+    }
+
+    /// Open and crash-recover an existing `UssWalBook` (encrypted or unencrypted), authenticating
+    /// the header MAC, every slot MAC, and every full-length WAL record MAC (failing closed on
+    /// ANY corrupted full-length WAL record, C-18).
+    pub fn open_encrypted(
+        path: impl AsRef<Path>,
+        passphrase: Option<&[u8]>,
+    ) -> Result<Self, UssError> {
         let data_path = path.as_ref().to_path_buf();
         let wal_path = Self::wal_path_for(&data_path);
         let lock = ExclusiveLockGuard::acquire(Self::lock_path_for(&data_path))?;
@@ -964,7 +1082,53 @@ impl UssWalBook {
         }
         let num_verifiers = u32::from_be_bytes(hdr[12..16].try_into().unwrap()) as usize;
         let degree_k = u32::from_be_bytes(hdr[16..20].try_into().unwrap()) as usize;
+        let flags = u32::from_be_bytes(hdr[20..24].try_into().unwrap());
+        let rounds = u32::from_be_bytes(hdr[24..28].try_into().unwrap());
+        if rounds > crate::ots_wal::MAX_KDF_ROUNDS {
+            return Err(UssError::CorruptStorage(format!(
+                "USS keystore kdf_rounds {rounds} exceeds MAX_KDF_ROUNDS"
+            )));
+        }
+        let encrypted = (flags & USS_FLAG_ENCRYPTED) != 0;
+        if encrypted && passphrase.is_none() {
+            return Err(UssError::CorruptStorage(
+                "USS slot keystore is passphrase-encrypted".into(),
+            ));
+        }
+        if !encrypted && passphrase.is_some() {
+            return Err(UssError::CorruptStorage(
+                "passphrase supplied for unencrypted USS slot keystore".into(),
+            ));
+        }
         let params = UssParams::new(num_verifiers, degree_k)?;
+
+        let mut salt = [0u8; 32];
+        let mut wal_mac_key = [0u8; 32];
+        let mut stored_hdr_mac = [0u8; 32];
+        salt.copy_from_slice(&hdr[28..60]);
+        wal_mac_key.copy_from_slice(&hdr[60..92]);
+        stored_hdr_mac.copy_from_slice(&hdr[92..124]);
+
+        let (mut enc_key, mut hdr_mac_key) =
+            crate::ots_wal::derive_keystore_keys(passphrase, &salt, rounds);
+        let expected_hdr_mac = {
+            let mut h = crate::keccak::Sha3_256::new();
+            h.update(b"VRNM_USS_HDR_V2");
+            h.update(&hdr_mac_key);
+            h.update(&hdr[..92]);
+            h.finalize()
+        };
+        zeroize_slice(&mut hdr_mac_key);
+        if !crate::keccak::ct_eq_32(&expected_hdr_mac, &stored_hdr_mac) {
+            zeroize_slice(&mut enc_key);
+            zeroize_slice(&mut wal_mac_key);
+            return Err(UssError::CorruptStorage(
+                "USS keystore header MAC failed (wrong passphrase or corrupted file)".into(),
+            ));
+        }
+        if encrypted {
+            xor_uss_stream(b"VRNM_USS_WMK_V2", &enc_key, &salt, &[], &mut wal_mac_key);
+        }
 
         let rec_bytes = Self::record_bytes_for(params);
         let body_len = data_len - USS_DATA_HEADER_LEN;
@@ -986,13 +1150,14 @@ impl UssWalBook {
         let mut burned = BTreeSet::new();
         let mut next_slot_id: u64 = 0;
         let mut wipe_indices: Vec<u64> = Vec::new();
-        let mut rec_buf = vec![0u8; rec_bytes];
+        let mut rec_buf = crate::ct_hardening::ZeroizeBytes::zeroed(rec_bytes);
 
         data_file.seek(SeekFrom::Start(USS_DATA_HEADER_LEN))?;
         for rec_idx in 0..total_records {
-            data_file.read_exact(&mut rec_buf)?;
-            let slot_id = u64::from_be_bytes(rec_buf[0..8].try_into().unwrap());
-            let state = rec_buf[8];
+            data_file.read_exact(rec_buf.as_mut_slice())?;
+            let buf_ref = rec_buf.as_slice();
+            let slot_id = u64::from_be_bytes(buf_ref[0..8].try_into().unwrap());
+            let state = buf_ref[8];
             let next = slot_id.saturating_add(1);
             if next > next_slot_id {
                 next_slot_id = next;
@@ -1000,38 +1165,58 @@ impl UssWalBook {
             match state {
                 USS_SLOT_BURNED => {
                     if burned.contains(&slot_id) || slots.contains_key(&slot_id) {
-                        zeroize_slice(&mut rec_buf);
                         return Err(UssError::CorruptStorage(format!("duplicate slot_id {slot_id}")));
                     }
                     burned.insert(slot_id);
-                    if rec_buf[9..].iter().any(|&b| b != 0) {
+                    if buf_ref[9..].iter().any(|&b| b != 0) {
                         wipe_indices.push(rec_idx);
                     }
                 }
                 USS_SLOT_ACTIVE => {
                     if burned.contains(&slot_id) || slots.contains_key(&slot_id) {
-                        zeroize_slice(&mut rec_buf);
                         return Err(UssError::CorruptStorage(format!("duplicate slot_id {slot_id}")));
                     }
-                    let coeff_count = USS_NUM_POLYS * params.poly_len();
-                    let mut coeffs = Vec::with_capacity(coeff_count);
-                    for i in 0..coeff_count {
-                        let off = 9 + i * 16;
-                        coeffs.push(u128::from_be_bytes(rec_buf[off..off + 16].try_into().unwrap()));
+                    let mac_off = rec_bytes - 32;
+                    let expected_mac = compute_uss_slot_mac(&wal_mac_key, &buf_ref[..mac_off]);
+                    let mut stored_mac = [0u8; 32];
+                    stored_mac.copy_from_slice(&buf_ref[mac_off..]);
+                    if !crate::keccak::ct_eq_32(&expected_mac, &stored_mac) {
+                        return Err(UssError::CorruptStorage(format!(
+                            "USS slot {slot_id} record MAC verification failed"
+                        )));
                     }
-                    let slot = UssSigningSlot::from_raw(slot_id, params, coeffs)?;
+                    let poly_len_bytes = mac_off - 9;
+                    let mut poly_bytes = crate::ct_hardening::ZeroizeBytes::zeroed(poly_len_bytes);
+                    poly_bytes.as_mut_slice().copy_from_slice(&buf_ref[9..mac_off]);
+                    if encrypted {
+                        xor_uss_stream(
+                            b"VRNM_USS_SLOT_V2",
+                            &enc_key,
+                            &salt,
+                            &slot_id.to_be_bytes(),
+                            poly_bytes.as_mut_slice(),
+                        );
+                    }
+                    let coeff_count = USS_NUM_POLYS * params.poly_len();
+                    let mut coeffs = crate::ct_hardening::ZeroizeU128Vec::with_capacity(coeff_count);
+                    for i in 0..coeff_count {
+                        let off = i * 16;
+                        coeffs.push(u128::from_be_bytes(
+                            poly_bytes.as_slice()[off..off + 16].try_into().unwrap(),
+                        ));
+                    }
+                    let slot = UssSigningSlot::from_raw(slot_id, params, coeffs.into_inner())?;
                     slots.insert(slot_id, slot);
                     slot_offsets.insert(slot_id, rec_idx);
                 }
                 other => {
-                    zeroize_slice(&mut rec_buf);
                     return Err(UssError::CorruptStorage(format!(
                         "invalid USS slot state 0x{other:02x}"
                     )));
                 }
             }
         }
-        zeroize_slice(&mut rec_buf);
+        drop(rec_buf);
 
         // Fail closed if companion WAL is missing for a non-empty book.
         let mut wal_file = if wal_path.exists() {
@@ -1042,7 +1227,7 @@ impl UssWalBook {
                     .into(),
             ));
         } else {
-            let mut f = open_owner_file(&wal_path, true)?;
+            let mut f = open_owner_file_create_new(&wal_path)?;
             f.write_all(USS_WAL_MAGIC)?;
             f.sync_all()?;
             sync_parent_dir(&wal_path)?;
@@ -1063,7 +1248,6 @@ impl UssWalBook {
 
         let wal_body = wal_len - USS_WAL_HEADER_LEN;
         let num_wal_recs = wal_body / USS_WAL_RECORD_LEN as u64;
-        let has_partial = wal_body % (USS_WAL_RECORD_LEN as u64) != 0;
         let mut valid_wal_end = USS_WAL_HEADER_LEN;
         let mut wal_rec = [0u8; USS_WAL_RECORD_LEN];
 
@@ -1072,18 +1256,24 @@ impl UssWalBook {
             let op = wal_rec[0];
             let sid = u64::from_be_bytes(wal_rec[1..9].try_into().unwrap());
             let sid_inv = u64::from_be_bytes(wal_rec[9..17].try_into().unwrap());
-            if op == USS_WAL_OP_BURN && sid_inv == !sid {
+            let body: [u8; 17] = wal_rec[..17].try_into().unwrap();
+            let stored_mac: [u8; 32] = wal_rec[17..49].try_into().unwrap();
+            let expected_mac = compute_uss_wal_record_mac(&wal_mac_key, &body);
+            if op == USS_WAL_OP_BURN
+                && sid_inv == !sid
+                && crate::keccak::ct_eq_32(&expected_mac, &stored_mac)
+            {
                 wal_burned.insert(sid);
                 valid_wal_end = USS_WAL_HEADER_LEN + (i + 1) * USS_WAL_RECORD_LEN as u64;
-            } else if i + 1 == num_wal_recs && !has_partial {
-                break;
             } else {
+                // C-18: NEVER silently truncate a corrupted full-length WAL record!
                 return Err(UssError::CorruptStorage(format!(
-                    "corrupt mid-WAL USS record at index {i}"
+                    "corrupt full-length USS WAL record at index {i} (refusing to roll back burned slots)"
                 )));
             }
         }
 
+        // Truncate ONLY strictly partial trailing bytes (`wal_body % USS_WAL_RECORD_LEN != 0`).
         if valid_wal_end != wal_len {
             wal_file.set_len(valid_wal_end)?;
             wal_file.sync_all()?;
@@ -1122,6 +1312,10 @@ impl UssWalBook {
             data_file,
             wal_file,
             params,
+            encrypted,
+            salt,
+            enc_key,
+            wal_mac_key,
             slots,
             slot_offsets,
             burned,
@@ -1190,23 +1384,36 @@ impl UssWalBook {
             }
         }
         let rec_bytes = Self::record_bytes_for(self.params);
-        let mut buf = vec![0u8; rec_bytes * new_slots.len()];
+        let mac_off = rec_bytes - 32;
+        let mut buf = crate::ct_hardening::ZeroizeBytes::zeroed(rec_bytes * new_slots.len());
         for (i, slot) in new_slots.iter().enumerate() {
             let base = i * rec_bytes;
-            buf[base..base + 8].copy_from_slice(&slot.slot_id.to_be_bytes());
-            buf[base + 8] = USS_SLOT_ACTIVE;
+            let rec_slice = &mut buf.as_mut_slice()[base..base + rec_bytes];
+            rec_slice[0..8].copy_from_slice(&slot.slot_id.to_be_bytes());
+            rec_slice[8] = USS_SLOT_ACTIVE;
             for (j, &c) in slot.raw_coeffs().iter().enumerate() {
-                let off = base + 9 + j * 16;
-                buf[off..off + 16].copy_from_slice(&c.to_be_bytes());
+                let off = 9 + j * 16;
+                rec_slice[off..off + 16].copy_from_slice(&c.to_be_bytes());
             }
+            if self.encrypted {
+                xor_uss_stream(
+                    b"VRNM_USS_SLOT_V2",
+                    &self.enc_key,
+                    &self.salt,
+                    &slot.slot_id.to_be_bytes(),
+                    &mut rec_slice[9..mac_off],
+                );
+            }
+            let mac = compute_uss_slot_mac(&self.wal_mac_key, &rec_slice[..mac_off]);
+            rec_slice[mac_off..].copy_from_slice(&mac);
         }
         let res = (|| -> io::Result<()> {
             self.data_file.seek(SeekFrom::End(0))?;
-            self.data_file.write_all(&buf)?;
+            self.data_file.write_all(buf.as_slice())?;
             self.data_file.sync_all()?;
             Ok(())
         })();
-        zeroize_slice(&mut buf);
+        drop(buf);
         res?;
 
         for slot in new_slots {
@@ -1253,11 +1460,14 @@ impl UssWalBook {
             return Err(UssError::SlotNotFound(slot_id));
         };
 
-        // Step 1: WAL burn + fsync FIRST!
+        // Step 1: MAC-authenticated WAL burn + fsync FIRST!
         let mut wal_rec = [0u8; USS_WAL_RECORD_LEN];
         wal_rec[0] = USS_WAL_OP_BURN;
         wal_rec[1..9].copy_from_slice(&slot_id.to_be_bytes());
         wal_rec[9..17].copy_from_slice(&(!slot_id).to_be_bytes());
+        let body: [u8; 17] = wal_rec[..17].try_into().unwrap();
+        let mac = compute_uss_wal_record_mac(&self.wal_mac_key, &body);
+        wal_rec[17..49].copy_from_slice(&mac);
         self.wal_file.seek(SeekFrom::End(0))?;
         self.wal_file.write_all(&wal_rec)?;
         self.wal_file.sync_all()?;
@@ -1304,6 +1514,17 @@ fn open_owner_file(path: &Path, create_new_trunc: bool) -> io::Result<File> {
     Ok(file)
 }
 
+fn open_owner_file_create_new(path: &Path) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let file = opts.open(path)?;
+    #[cfg(unix)]
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    Ok(file)
+}
+
 fn sync_parent_dir(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -1313,9 +1534,8 @@ fn sync_parent_dir(path: &Path) -> io::Result<()> {
             } else {
                 parent
             };
-            if let Ok(d) = File::open(dir) {
-                d.sync_all()?;
-            }
+            let d = File::open(dir)?;
+            d.sync_all()?;
         }
     }
     #[cfg(not(unix))]
@@ -1492,11 +1712,11 @@ mod tests {
         cleanup_book(&path);
 
         let params = UssParams::full_dishonest_majority(4).unwrap();
-        let shares = {
+        let (shares, wal_mac_key) = {
             let (mut book, per_v) = UssWalBook::create_offline(&path, params, 3).expect("create");
             assert_eq!(book.remaining(), 3);
 
-            // Second concurrent open must fail closed due to exclusive .lock file.
+            // Second concurrent open must fail closed due to exclusive kernel lock.
             assert!(matches!(
                 UssWalBook::open(&path),
                 Err(UssError::LockContention(_))
@@ -1510,11 +1730,11 @@ mod tests {
             }
             assert!(book.is_burned(0));
             assert_eq!(book.remaining(), 2);
-            per_v
+            (per_v, book.wal_mac_key)
         };
 
-        // Simulate crash AFTER WAL burn record for slot 1 was fsynced BEFORE disk slot 1 was wiped,
-        // plus torn trailing garbage bytes in WAL!
+        // Simulate crash AFTER authenticated WAL burn record for slot 1 was fsynced BEFORE
+        // disk slot 1 was wiped, plus torn partial trailing garbage bytes (< 49B) in WAL!
         {
             let wal_path = UssWalBook::wal_path_for(&path);
             let mut wf = OpenOptions::new().append(true).open(&wal_path).unwrap();
@@ -1522,8 +1742,11 @@ mod tests {
             rec[0] = USS_WAL_OP_BURN;
             rec[1..9].copy_from_slice(&1u64.to_be_bytes());
             rec[9..17].copy_from_slice(&(!1u64).to_be_bytes());
+            let body: [u8; 17] = rec[..17].try_into().unwrap();
+            let mac = compute_uss_wal_record_mac(&wal_mac_key, &body);
+            rec[17..49].copy_from_slice(&mac);
             wf.write_all(&rec).unwrap();
-            wf.write_all(&[0xDE, 0xAD, 0xBE]).unwrap(); // torn tail
+            wf.write_all(&[0xDE, 0xAD, 0xBE]).unwrap(); // strictly partial torn tail
             wf.sync_all().unwrap();
         }
 
@@ -1543,7 +1766,43 @@ mod tests {
         ));
 
         drop(reopened);
+
+        // C-18 regression: corrupting 1 bit of the LAST full-length WAL record MUST fail closed!
+        {
+            let wal_path = UssWalBook::wal_path_for(&path);
+            let mut wal_raw = fs::read(&wal_path).unwrap();
+            let last = wal_raw.len() - 1;
+            wal_raw[last] ^= 0x01;
+            fs::write(&wal_path, &wal_raw).unwrap();
+        }
+        assert!(matches!(
+            UssWalBook::open(&path),
+            Err(UssError::CorruptStorage(_))
+        ));
+
         cleanup_book(&path);
+
+        // C-17 regression: encrypted UssWalBook encrypts polynomials on disk & rejects wrong/missing passphrase!
+        let enc_path = temp_path("enc_uss");
+        cleanup_book(&enc_path);
+        let pw = b"hybrid-passphrase-123";
+        let (enc_book, _) =
+            UssWalBook::create_offline_encrypted(&enc_path, params, 2, Some(pw), 500)
+                .expect("create encrypted UssWalBook");
+        drop(enc_book);
+        assert!(matches!(
+            UssWalBook::open(&enc_path),
+            Err(UssError::CorruptStorage(_))
+        ));
+        assert!(matches!(
+            UssWalBook::open_encrypted(&enc_path, Some(b"wrong-pass")),
+            Err(UssError::CorruptStorage(_))
+        ));
+        let reopened_enc =
+            UssWalBook::open_encrypted(&enc_path, Some(pw)).expect("open with right passphrase");
+        assert_eq!(reopened_enc.remaining(), 2);
+        drop(reopened_enc);
+        cleanup_book(&enc_path);
     }
 
     #[test]
