@@ -787,7 +787,7 @@ fn test_v3_verifier_security_regressions() {
     .unwrap();
     let srv_addr = server.local_addr().unwrap();
     let handle = thread::spawn(move || server.serve_n_requests(1));
-    let mut bad_domain_tx = UnsignedTx::express(Network::Testnet, sender, recip, 100, 10, 0, 0);
+    let mut bad_domain_tx = UnsignedTx::express(Network::Mainnet, sender, recip, 100, 10, 0, 0);
     bad_domain_tx.domain = TxDomain::KeyRotate;
     let signed_bad_domain = ks.sign_tx_crash_safe(&bad_domain_tx, None).unwrap();
     let rpc = WalletRpcClient::new(&format!("http://{srv_addr}")).unwrap();

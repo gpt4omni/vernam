@@ -15,26 +15,26 @@
 
 - **Information-theoretic core:** One-time pads, Carter-Wegman MACs, split-verifier USS, and full-threshold `(N-1)`-of-`N` SPDZ MPC over `F_{2^127-1}`. No elliptic curves.
 - **Offline wallets:** Air-gapped `vrnm1...` key generation and burn-before-sign WOTS+ Merkle one-time signatures with zero server registration.
-- **Dishonest-majority safety:** User-blinded vaults leak 0 bits even if all validators collude. Any single honest node can emit a `< 4 KB` verified fraud proof to slash a malicious cartel and trigger deterministic Glass-Break committee recovery.
-- **Monetary policy & mining:** Smooth continuous integer decay from `50 VRNM` to a permanent `0.5 VRNM` tail emission floor, offset by `20%` permanent fee burn. Clamped LWMA-1 network difficulty with SHA3-256 Proof-of-Pad payouts (`--payout <vrnm1...>`).
-- **Programmable agent primitives:** Sandboxed `.vca` v2 VM (express and private SPDZ modes), spending-capped delegated agent wallets, private compute escrow, and feeless L2 streaming payment channels.
+- **Dishonest-majority safety:** User-blinded vaults leak 0 bits even if all validators collude (for same-vault notes). Any single honest node can emit a cryptographically verified fraud proof to slash a malicious cartel and trigger deterministic Glass-Break committee recovery.
+- **Monetary policy & mining:** Smooth continuous integer decay from `50 VRNM` to a permanent `0.5 VRNM` tail emission floor, offset by `20%` permanent fee burn. Monotonic LWMA-1 network difficulty with SHA3-256 Proof-of-Pad payouts (`--payout <vrnm1...>`).
+- **Programmable agent primitives:** Sandboxed `.vca` v2 VM (express and private SPDZ modes), spending-capped delegated agent wallets, private compute escrow, and feeless L2 streaming payment channels with payer-signed WOTS+ Merkle checkpoints.
 - **Zero dependencies:** Pure `std` Rust (`0` crates in `Cargo.toml`). Builds offline.
 
 ---
 
-## Benchmarks (`v4.1.0`)
+## Benchmarks (`v4.2.0`)
 
-Intel i9-11900 (8 AVX-512IFMA cores, `cargo run --release -- bench --hyper`). All numbers report real wall-clock execution with honest scope labels.
+Intel i9-11900 (8 AVX-512IFMA cores, `cargo run --release -- bench --hyper`). Every row reports real wall-clock measurements with exact scope and prep costs.
 
-| Layer | Result (`v4.1.0`) | Scope |
+| Layer | Result (`v4.2.0`) | Exact Scope |
 | :--- | :--- | :--- |
-| L1 per-sender auth execution | **8.80M TPS** | In-process (8 shards, per-tx CW tag + batch MAC) |
-| L1 proposer-batch-sealed execution | **1.23B TPS** | In-process (8 shards, batch MAC only, no per-sender sigs) |
-| 4-daemon TCP consensus (loopback) | **91.69M TPS** (`0.13 ms` p50) | Real TCP sockets over `127.0.0.1` (`16.02 B/tx`, batch-sealed) |
-| 4-daemon TCP (`100 ms` delay queue) | **4.99M TPS** | Real TCP over loopback + 100 ms user-space delay queue |
-| Shielded `(N-1)`-of-`N` SPDZ (52-bit) | **322k TPS** (`722M/s` MACs) | In-process shared-mem full 52-bit range proofs |
-| Owned-object fast path | **41.15M TPS** (`398 us`) | In-process distinct per-shard keys, 64-bit auth |
-| L2 streaming channels | **448 ns/tick** (`475M ticks/s`) | Feeless off-chain SHAKE256 + CW streams |
+| L1 per-sender CW execution | **8.10M TPS** (`prep 0.13 s`) | In-process 8 shards, CSPRNG per-tx CW tag + batch MAC (not WOTS+/USS) |
+| L1 proposer-batch-sealed | **993M TPS** (`prep 0.03 s`) | In-process 8 shards, registered batch MAC only (no per-sender sigs) |
+| 4-thread 1-hop TCP replication | **29.60M TPS** (`0.07 ms` p50) | Single-process `127.0.0.1` sockets, online framing+MAC, 3x fanout `48 B/tx` (not 2-phase BFT) |
+| 4-thread TCP (`100 ms` delay) | **4.37M TPS** (`100.3 ms` p50) | Single-process loopback + 100 ms user-space delay queue (1-hop, not real WAN TCP) |
+| Shielded `(3-of-4)` SPDZ (52-bit) | **217k TPS** (`prep 0.90 s`) | In-process shared-mem, post-opening commit-reveal MAC, simulated trusted-dealer triples |
+| Owned-object fast path | **6.83M TPS** (`2.40 ms`) | In-process registered single-use per-shard keys, 64-bit auth |
+| L2 streaming channels (full tick) | **570 ns/tick** (`1.76M ticks/s` 1T) | Feeless off-chain real SHA3-256 + CW-MAC + pad burn + WOTS+ checkpointing |
 
 ---
 
@@ -73,7 +73,7 @@ Air-gapped offline wallet & CPU mining with payout:
 ## Notes & Limits
 
 - **Unaudited research testnet.** MIT licensed ([LICENSE](LICENSE)). Do not use for real value. `VRNM` is not for sale.
-- **Crypto model:** SPDZ MPC, client-blinded vaults, split-verifier USS, and L2 streams are information-theoretically secure given physical entropy/QKD. Zero-contact offline `vrnm1...` OTS addresses and LWMA-1 PoP difficulty rely on `SHA3-256` (post-quantum hash-based).
-- **Consensus limit:** Under a `> 1/3` Byzantine cartel, no protocol guarantees automatic liveness. Vernam halts finality safely, slashes offenders via `< 4 KB` verified proofs, and recovers via deterministic Glass-Break fork choice.
+- **Crypto model:** SPDZ MPC, client-blinded vaults, split-verifier USS, and L2 streams are information-theoretically secure given physical entropy/QKD and distributed offline Beaver preprocessing (local benchmarks simulate offline triple dealing in-process). Zero-contact offline `vrnm1...` OTS addresses, L2 channel amount checkpoints, and LWMA-1 PoP difficulty rely on `SHA3-256` (post-quantum hash-based).
+- **Consensus limit:** Under a `> 1/3` Byzantine cartel, no protocol guarantees automatic liveness. Vernam halts finality safely, slashes offenders via verified proofs, and recovers via deterministic Glass-Break fork choice.
 
 Architecture notes: [VERNAM_V1_ARCHITECTURE.md](VERNAM_V1_ARCHITECTURE.md)
