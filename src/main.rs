@@ -80,11 +80,13 @@ use vernam_rs::ots_sig::{
 };
 use vernam_rs::ots_wal::OtsKeystoreWal;
 use vernam_rs::p2p_node::{BlockSealKey, P2pNode, P2pNodeConfig, discover_network_peers};
+#[cfg(test)]
+use vernam_rs::pop_mining::{DEFAULT_CHALLENGE_SLOT_COUNT, PopAuditor};
 use vernam_rs::pop_mining::{
     AuthenticatedBeaconPopSubmission, AuthenticatedPopCommitment, AuthenticatedPopSubmission,
-    BeaconPairingSchedule, BilateralDeliveryReceipt, DEFAULT_CHALLENGE_SLOT_COUNT, PeerReceiptKey,
-    PopAuditPolicy, PopAuditor, PopChallenge, PopCommitment, PopEpochCoordinator, PopMiner,
-    PopProof, PopReplayRegistry, PopTransportProvenance, audit_pad_entropy_extended,
+    BeaconPairingSchedule, BilateralDeliveryReceipt, PeerReceiptKey, PopAuditPolicy, PopChallenge,
+    PopCommitment, PopEpochCoordinator, PopMiner, PopPreBeaconCommitWindow, PopProof,
+    PopReplayRegistry, PopTransportProvenance, audit_pad_entropy_extended,
 };
 use vernam_rs::privacy_mpc::{
     BeaverPool, ConfidentialTransferRequest, ShardedPrivateLedger,
@@ -303,14 +305,15 @@ fn resolve_passphrase(args: &[String]) -> Result<Option<String>, String> {
 /// Live Wallet Repeat-Send Nonce UX Fix:
 /// Compute a strictly monotonically increasing unique `nonce` so back-to-back sends of the
 /// same amount to the same recipient NEVER produce an identical `tx_hash` or trigger WAL
-/// crash-retry leaf-0 replay! Persists `next_nonce` atomically to `<wallet_dir>/tx_nonce.seq`
-/// (or `~/.vernam/nonce_<addr16>.seq`).
+/// crash-retry leaf-0 replay! Persists `next_nonce` atomically (`0600` + `sync_all` + atomic
+/// rename + parent-dir `fsync`, M-30) to `<wallet_dir>/tx_nonce.seq` (or
+/// `~/.vernam/nonce_<addr16>.seq`).
 fn resolve_auto_nonce(
     wallet_dir_opt: Option<&Path>,
     addr: &VernamAddress,
     onchain_next_nonce: Option<u64>,
     explicit_nonce: Option<u64>,
-) -> u64 {
+) -> Result<u64, String> {
     let seq_path = match wallet_dir_opt {
         Some(d) => d.join("tx_nonce.seq"),
         None => wallet_base_dir().join(format!("nonce_{}.seq", &addr.to_hex()[..16])),
@@ -324,14 +327,9 @@ fn resolve_auto_nonce(
         None => onchain_next_nonce.unwrap_or(0).max(local_next),
     };
     let next_to_store = chosen.saturating_add(1).max(local_next);
-    if let Some(parent) = seq_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let tmp = seq_path.with_extension("seq.tmp");
-    if fs::write(&tmp, format!("{next_to_store}\n")).is_ok() {
-        let _ = fs::rename(&tmp, &seq_path);
-    }
-    chosen
+    write_file_atomic_0600(&seq_path, format!("{next_to_store}\n").as_bytes())
+        .map_err(|e| format!("M-30: failed to durably persist auto-nonce '{}': {e}", seq_path.display()))?;
+    Ok(chosen)
 }
 
 /// Maximum automatic leaf fast-forward accepted from an untrusted RPC node without `--min-leaf` (M-17).
@@ -395,19 +393,33 @@ fn resolve_prepare_tx_min_leaf(
     Ok((resolved, seq_path))
 }
 
-fn persist_prepare_tx_leaf_floor(seq_path: &Path, used_or_min_leaf: u32) {
+/// Require `uss_slots.bin` to exist when `--hybrid` is requested, failing closed rather than
+/// silently downgrading to OTS-only (M-32).
+fn require_uss_book_for_hybrid(wallet_dir: &Path) -> Result<PathBuf, String> {
+    let uss_path = wallet_dir.join("uss_slots.bin");
+    if !uss_path.is_file() {
+        return Err(format!(
+            "M-32: --hybrid requested but USS slot book '{}' does not exist; refusing silent downgrade to OTS-only",
+            uss_path.display()
+        ));
+    }
+    Ok(uss_path)
+}
+
+/// Durably persist the watch-only leaf floor with `0600` atomic write + `fsync`, propagating
+/// I/O errors fail-closed (M-30).
+fn persist_prepare_tx_leaf_floor(seq_path: &Path, used_or_min_leaf: u32) -> Result<(), String> {
     let cur: u32 = fs::read_to_string(seq_path)
         .ok()
         .and_then(|s| s.trim().parse::<u32>().ok())
         .unwrap_or(0);
     let next = used_or_min_leaf.max(cur).saturating_add(1);
-    if let Some(parent) = seq_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let tmp = seq_path.with_extension("seq.tmp");
-    if fs::write(&tmp, format!("{next}\n")).is_ok() {
-        let _ = fs::rename(&tmp, seq_path);
-    }
+    write_file_atomic_0600(seq_path, format!("{next}\n").as_bytes()).map_err(|e| {
+        format!(
+            "M-30: failed to durably persist prepare-tx leaf floor '{}': {e}",
+            seq_path.display()
+        )
+    })
 }
 
 /// Resolve validator public keys for live CLI servers (`vrnm testnet`, `vrnm node`, `vrnm gateway`, C-13).
@@ -434,6 +446,16 @@ fn resolve_server_validator_keys(
 
     let (keys, is_explicit) = if let Some(path_str) = explicit_path {
         let loaded = load_validator_pubkeys_file(Path::new(&path_str))?;
+        if hardened {
+            for pk in &loaded {
+                if vernam_rs::testnet_server::is_devnet_genesis_validator_pubkey(pk) {
+                    return Err(format!(
+                        "H-31: {server_name} --hardened rejects publicly derivable devnet genesis validator key for validator_id {} in '{}'",
+                        pk.validator_id, path_str
+                    ));
+                }
+            }
+        }
         (loaded, true)
     } else if hardened {
         return Err(format!(
@@ -1734,23 +1756,23 @@ fn cmd_pop_mine() -> Result<(), String> {
         val_keys.insert(vid, vk);
     }
 
-    let mut submissions = Vec::with_capacity(4);
+    // C-14: Strict commit-before-beacon ordering!
+    // Phase 1: Mine bilateral batches and register/lock signed commitments BEFORE challenge beacon reveal.
+    let mut commit_window =
+        PopPreBeaconCommitWindow::open(epoch, beacon_gamma).map_err(|e| format!("{e}"))?;
+    let mut peer_keys = std::collections::BTreeMap::new();
+    let mut verified_liveness = std::collections::BTreeMap::new();
+    let mut pending_batches = Vec::with_capacity(4);
     for &vid in &active_validators {
         let counterparty = schedule
             .expected_counterparty(vid)
             .ok_or_else(|| format!("missing beacon counterparty for V{vid}"))?;
         let peer_key = PeerReceiptKey::generate();
-        let (mut batch, commit, peer_receipt) =
+        let (batch, commit, peer_receipt) =
             PopMiner::mine_bilateral_pad_batch(vid, counterparty, epoch, 8, 8, &peer_key)
                 .map_err(|e| format!("{e}"))?;
-        let challenge = PopAuditor::issue_beacon_challenge(
-            vid,
-            epoch,
-            beacon_gamma,
-            DEFAULT_CHALLENGE_SLOT_COUNT,
-        )
-        .map_err(|e| format!("{e}"))?;
-        let proof = PopMiner::answer_challenge(&mut batch, &challenge).with_liveness(1, 1);
+        peer_keys.insert((vid, counterparty), peer_key);
+        verified_liveness.insert(vid, (1u64, 1u64));
         let placeholder = vernam_rs::safety_finality::ValidatorVoteSig {
             validator_id: vid,
             ots_sig_bytes: Vec::new(),
@@ -1758,9 +1780,38 @@ fn cmd_pop_mine() -> Result<(), String> {
         };
         let mut auth_commit = AuthenticatedPopCommitment {
             commitment: commit,
-            validator_sig: placeholder.clone(),
+            validator_sig: placeholder,
         };
         auth_commit.validator_sig = val_keys[&vid].sign_message(&auth_commit.canonical_sign_bytes());
+        commit_window
+            .register_commitment(auth_commit.clone(), &auth_reg)
+            .map_err(|e| format!("{e}"))?;
+        pending_batches.push((vid, counterparty, batch, auth_commit, peer_receipt));
+    }
+
+    // Phase 2: Reveal fresh post-commit challenge beacon strictly AFTER all commitments are locked.
+    let challenge_gamma = loop {
+        let g = vernam_rs::field::random_nonzero_field_elem();
+        if g != beacon_gamma {
+            break g;
+        }
+    };
+    commit_window
+        .seal_with_challenge_beacon(challenge_gamma)
+        .map_err(|e| format!("{e}"))?;
+
+    // Phase 3: Answer commitment-bound challenges and sign proofs.
+    let mut submissions = Vec::with_capacity(4);
+    for (vid, counterparty, mut batch, auth_commit, peer_receipt) in pending_batches {
+        let challenge = commit_window
+            .issue_challenge_for(vid)
+            .map_err(|e| format!("{e}"))?;
+        let proof = PopMiner::answer_challenge(&mut batch, &challenge);
+        let placeholder = vernam_rs::safety_finality::ValidatorVoteSig {
+            validator_id: vid,
+            ots_sig_bytes: Vec::new(),
+            uss_tag: None,
+        };
         let mut auth_sub = AuthenticatedPopSubmission {
             authenticated_commitment: auth_commit,
             proof,
@@ -1775,12 +1826,13 @@ fn cmd_pop_mine() -> Result<(), String> {
         submissions.push(AuthenticatedBeaconPopSubmission {
             submission: auth_sub,
             challenge,
-            peer_key: Some(peer_key),
         });
     }
     let report = PopEpochCoordinator::run_authenticated_beacon_bilateral_audited_epoch(
-        beacon_gamma,
+        &commit_window,
         &active_validators,
+        &peer_keys,
+        &verified_liveness,
         &mut tok,
         &mut replay,
         &submissions,
@@ -2049,6 +2101,7 @@ fn grind_difficulty_multithreaded(
     )
 }
 
+#[derive(Debug)]
 struct RemotePopRoundResult {
     qber: f64,
     json: String,
@@ -2058,8 +2111,9 @@ struct RemotePopRoundResult {
     payout_vern: u64,
 }
 
-/// Atomically write `content` with `0600` permissions (on Unix), `sync_all()`, atomic `rename()`,
-/// and parent-directory `fsync` (H-31, M-17).
+/// Atomically write `content` with `0600` permissions (on Unix), `create_new(true)` (`O_EXCL`
+/// anti-symlink defense) + unpredictable OS-random suffix, explicit `set_permissions(0o600)`,
+/// `sync_all()`, atomic `rename()`, and parent-directory `fsync` (H-31, M-17, M-30).
 fn write_file_atomic_0600(path: &Path, content: &[u8]) -> Result<(), String> {
     use std::io::Write;
     let parent = path
@@ -2068,84 +2122,177 @@ fn write_file_atomic_0600(path: &Path, content: &[u8]) -> Result<(), String> {
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)
         .map_err(|e| format!("create_dir_all '{}': {e}", parent.display()))?;
+
+    let mut rand_bytes = [0u8; 8];
+    vernam_rs::field::fill_os_random(&mut rand_bytes);
+    let rand_suffix = u64::from_le_bytes(rand_bytes);
     let mut tmp_os = path.as_os_str().to_os_string();
-    tmp_os.push(format!(".tmp.{}", process::id()));
+    tmp_os.push(format!(".tmp.{}.{:016x}", process::id(), rand_suffix));
     let tmp_path = PathBuf::from(tmp_os);
 
+    // M-30: create_new(true) (O_EXCL | O_CREAT) refuses to follow pre-created symlinks or reuse
+    // pre-existing files with loose permissions!
     #[cfg(unix)]
     let mut f = {
-        use std::os::unix::fs::OpenOptionsExt;
-        fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let file = fs::OpenOptions::new()
+            .create_new(true)
             .write(true)
             .mode(0o600)
             .open(&tmp_path)
-            .map_err(|e| format!("open temp '{}': {e}", tmp_path.display()))?
+            .map_err(|e| format!("open temp '{}': {e}", tmp_path.display()))?;
+        if let Err(e) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)) {
+            drop(file);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("chmod 0600 '{}': {e}", tmp_path.display()));
+        }
+        file
     };
     #[cfg(not(unix))]
     let mut f = fs::OpenOptions::new()
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .write(true)
         .open(&tmp_path)
         .map_err(|e| format!("open temp '{}': {e}", tmp_path.display()))?;
 
-    f.write_all(content)
-        .map_err(|e| format!("write temp '{}': {e}", tmp_path.display()))?;
-    f.sync_all()
-        .map_err(|e| format!("fsync temp '{}': {e}", tmp_path.display()))?;
+    if let Err(e) = f.write_all(content) {
+        drop(f);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("write temp '{}': {e}", tmp_path.display()));
+    }
+    if let Err(e) = f.sync_all() {
+        drop(f);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("fsync temp '{}': {e}", tmp_path.display()));
+    }
     drop(f);
-    fs::rename(&tmp_path, path)
-        .map_err(|e| format!("atomic rename '{}' -> '{}': {e}", tmp_path.display(), path.display()))?;
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "atomic rename '{}' -> '{}': {e}",
+            tmp_path.display(),
+            path.display()
+        ));
+    }
     if let Ok(dir_f) = fs::File::open(parent) {
         let _ = dir_f.sync_all();
     }
     Ok(())
 }
 
-/// Load an optional persistent `HashOtsValidatorKey` for authenticated PoP mining (`H-29`, `H-31`).
+/// Load an optional persistent `HashOtsValidatorKey` for authenticated PoP mining (`H-29`, `H-31`, `M-32`).
 ///
-/// Strict fail-closed persistence rules (H-31):
-/// - Every validator signing mode (`--validator-keystore`, `--validator-key-seed`, or
-///   `VRNM_VALIDATOR_KEY_SEED`) MUST have an explicit persistent leaf WAL file (`<keystore>.leaf`
-///   or `--validator-leaf-wal <path>`) so restarting can NEVER reset to leaf 0 and cause 100%
-///   Equivocation slashing.
-/// - If the leaf WAL file exists, read or parse errors fail closed (NEVER resetting to 0).
+/// Strict fail-closed persistence & key-hygiene rules (H-31, M-32):
+/// - Raw `--validator-key-seed` CLI argument is REJECTED fail-closed because CLI argv leaks into
+///   `/proc/<pid>/cmdline` and shell history; use `--validator-keystore <0600-file>` instead.
+/// - Every validator signing mode MUST have an explicit persistent leaf WAL file (`<keystore>.leaf`
+///   or `--validator-leaf-wal <path>`) so restarting can NEVER reset to leaf 0.
+/// - Heap buffers holding hex seeds are volatile-zeroized immediately after decoding.
 fn load_miner_validator_key(
     args: &[String],
     validator_id: u64,
 ) -> Result<(Option<vernam_rs::safety_finality::HashOtsValidatorKey>, Option<PathBuf>), String> {
+    if get_flag(args, "--validator-key-seed").is_some() {
+        return Err(
+            "M-32: --validator-key-seed is disabled because CLI arguments expose raw validator master seeds in /proc/<pid>/cmdline; store the hex seed in a 0600 file and pass --validator-keystore <path>"
+                .to_string(),
+        );
+    }
     let keystore_path = get_flag(args, "--validator-keystore").map(PathBuf::from);
     let explicit_leaf_wal = get_flag(args, "--validator-leaf-wal").map(PathBuf::from);
-    let seed_hex_opt = if let Some(ref kp) = keystore_path {
-        let raw = fs::read_to_string(kp)
+    let seed_hex_opt: Option<Vec<u8>> = if let Some(ref kp) = keystore_path {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let meta = fs::symlink_metadata(kp).map_err(|e| {
+                format!("failed to stat --validator-keystore '{}': {e}", kp.display())
+            })?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(format!(
+                    "M-32: --validator-keystore '{}' must be a regular file (not a symlink)",
+                    kp.display()
+                ));
+            }
+            if meta.permissions().mode() & 0o077 != 0 {
+                return Err(format!(
+                    "M-32: --validator-keystore '{}' has overly permissive mode {:o}; chmod 0600 required",
+                    kp.display(),
+                    meta.permissions().mode() & 0o777
+                ));
+            }
+        }
+        let mut raw = fs::read(kp)
             .map_err(|e| format!("failed to read --validator-keystore '{}': {e}", kp.display()))?;
-        Some(raw.trim().to_string())
-    } else if let Some(s) = get_flag(args, "--validator-key-seed") {
-        Some(s)
+        let trimmed = raw
+            .iter()
+            .copied()
+            .skip_while(|b| b.is_ascii_whitespace())
+            .collect::<Vec<u8>>();
+        vernam_rs::field::zeroize_slice(&mut raw);
+        let mut end = trimmed.len();
+        while end > 0 && trimmed[end - 1].is_ascii_whitespace() {
+            end -= 1;
+        }
+        let mut out = trimmed;
+        let tail_start = end;
+        if tail_start < out.len() {
+            vernam_rs::field::zeroize_slice(&mut out[tail_start..]);
+            out.truncate(tail_start);
+        }
+        Some(out)
     } else {
         env::var("VRNM_VALIDATOR_KEY_SEED")
             .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
+            .map(|s| {
+                let mut raw = s.into_bytes();
+                let mut start = 0usize;
+                while start < raw.len() && raw[start].is_ascii_whitespace() {
+                    start += 1;
+                }
+                let mut end = raw.len();
+                while end > start && raw[end - 1].is_ascii_whitespace() {
+                    end -= 1;
+                }
+                let out = raw[start..end].to_vec();
+                vernam_rs::field::zeroize_slice(&mut raw);
+                out
+            })
+            .filter(|b| !b.is_empty())
     };
-    let Some(seed_hex) = seed_hex_opt else {
+    let Some(mut seed_hex_bytes) = seed_hex_opt else {
         return Ok((None, None));
     };
-    let clean = seed_hex
-        .strip_prefix("0x")
-        .or_else(|| seed_hex.strip_prefix("0X"))
-        .unwrap_or(&seed_hex);
-    if clean.len() != 64 || !clean.is_ascii() {
+    let clean_slice: &[u8] = if seed_hex_bytes.starts_with(b"0x")
+        || seed_hex_bytes.starts_with(b"0X")
+    {
+        &seed_hex_bytes[2..]
+    } else {
+        &seed_hex_bytes[..]
+    };
+    if clean_slice.len() != 64 || !clean_slice.is_ascii() {
+        vernam_rs::field::zeroize_slice(&mut seed_hex_bytes);
         return Err(
             "validator key seed must be a 64-character hex string (32 bytes)".to_string(),
         );
     }
     let mut seed = [0u8; 32];
-    for (i, chunk) in clean.as_bytes().chunks_exact(2).enumerate() {
-        let s = std::str::from_utf8(chunk).map_err(|_| "invalid hex in validator key seed")?;
-        seed[i] = u8::from_str_radix(s, 16).map_err(|_| "invalid hex in validator key seed")?;
+    let mut decode_err: Option<&'static str> = None;
+    for (i, chunk) in clean_slice.chunks_exact(2).enumerate() {
+        match std::str::from_utf8(chunk)
+            .ok()
+            .and_then(|s| u8::from_str_radix(s, 16).ok())
+        {
+            Some(byte) => seed[i] = byte,
+            None => {
+                decode_err = Some("invalid hex in validator key seed");
+                break;
+            }
+        }
+    }
+    vernam_rs::field::zeroize_slice(&mut seed_hex_bytes);
+    if let Some(err) = decode_err {
+        vernam_rs::field::zeroize_slice(&mut seed);
+        return Err(err.to_string());
     }
     let leaf_file = match (explicit_leaf_wal, keystore_path) {
         (Some(lf), _) => lf,
@@ -2155,8 +2302,9 @@ fn load_miner_validator_key(
             PathBuf::from(os)
         }
         (None, None) => {
+            vernam_rs::field::zeroize_slice(&mut seed);
             return Err(
-                "H-31: --validator-key-seed / VRNM_VALIDATOR_KEY_SEED requires explicit --validator-leaf-wal <path> to prevent WOTS+ leaf reuse on restart"
+                "H-31: VRNM_VALIDATOR_KEY_SEED requires explicit --validator-leaf-wal <path> to prevent WOTS+ leaf reuse on restart"
                     .to_string(),
             );
         }
@@ -2227,11 +2375,18 @@ fn submit_remote_pop_round(
     let mut batch = PopMiner::mine_pad_batch(validator_id, pages, triples)
         .map_err(|e| format!("local PoP mine failed: {e}"))?;
     let qber = batch.qkd_telemetry.qber;
-    let active_epoch = rpc
-        .status()
-        .ok()
-        .and_then(|st| parse_json_u64(&st, "tokenomics_epoch"))
-        .unwrap_or(0);
+    // M-32: Fail closed on RPC /status error or missing tokenomics_epoch (NEVER default to 0,
+    // which causes epoch-boundary ChallengeMismatch self-slashing!).
+    let status_json = rpc.status().map_err(|e| {
+        format!(
+            "M-32: failed to query node /status for active epoch (refusing to default to epoch 0): {e}"
+        )
+    })?;
+    let active_epoch = parse_json_u64(&status_json, "tokenomics_epoch").ok_or_else(|| {
+        format!(
+            "M-32: missing 'tokenomics_epoch' in /status response (refusing to default to epoch 0): {status_json}"
+        )
+    })?;
     let commit = PopMiner::commit_batch_for_epoch(&batch, active_epoch);
 
     let commit_sig_hex: Option<String> = if let Some(vk) = validator_key {
@@ -2262,6 +2417,13 @@ fn submit_remote_pop_round(
 
     let epoch = parse_json_u64(&commit_resp, "epoch")
         .ok_or_else(|| format!("missing 'epoch' in /pop/commit response: {commit_resp}"))?;
+    // M-32: Abort BEFORE signing /pop/submit if an epoch boundary occurred between /status and
+    // /pop/commit so the miner can never self-slash with a stale-epoch proof!
+    if epoch != active_epoch {
+        return Err(format!(
+            "M-32: epoch boundary mismatch (/pop/commit returned epoch {epoch}, expected active_epoch {active_epoch}); aborting before signing /pop/submit"
+        ));
+    }
     let expected_counterparty = parse_json_u64(&commit_resp, "expected_counterparty")
         .ok_or_else(|| "missing 'expected_counterparty' in /pop/commit response".to_string())?;
     let network_difficulty = parse_json_u64(&commit_resp, "network_difficulty").unwrap_or(1);
@@ -2542,6 +2704,68 @@ fn cmd_miner(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Verify that a GUI installer script path is a regular non-symlink file owned by the current user
+/// (or root) and that neither the script nor its parent directories are world-writable (L-12).
+fn validate_install_script_path(script_path: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(script_path).map_err(|e| {
+        format!(
+            "L-12: failed to stat GUI installer '{}': {e}",
+            script_path.display()
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(format!(
+            "L-12: GUI installer '{}' must be a regular file (symlinks rejected)",
+            script_path.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if meta.permissions().mode() & 0o002 != 0 {
+            return Err(format!(
+                "L-12: refusing to execute world-writable GUI installer '{}'",
+                script_path.display()
+            ));
+        }
+        let current_uid = fs::metadata("/proc/self").ok().map(|m| m.uid());
+        if let Some(uid) = current_uid
+            && meta.uid() != 0
+            && meta.uid() != uid
+        {
+            return Err(format!(
+                "L-12: refusing to execute GUI installer '{}' owned by unexpected uid {} (expected {} or root)",
+                script_path.display(),
+                meta.uid(),
+                uid
+            ));
+        }
+        if let Some(bin_dir) = script_path.parent() {
+            for check_dir in [Some(bin_dir), bin_dir.parent()].into_iter().flatten() {
+                if let Ok(dmeta) = fs::symlink_metadata(check_dir) {
+                    if dmeta.permissions().mode() & 0o002 != 0 {
+                        return Err(format!(
+                            "L-12: refusing to execute GUI installer inside world-writable directory '{}'",
+                            check_dir.display()
+                        ));
+                    }
+                    if let Some(uid) = current_uid
+                        && dmeta.uid() != 0
+                        && dmeta.uid() != uid
+                    {
+                        return Err(format!(
+                            "L-12: refusing to execute GUI installer inside directory '{}' owned by unexpected uid {}",
+                            check_dir.display(),
+                            dmeta.uid()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn cmd_install_gui(args: &[String]) -> Result<(), String> {
     let want_system = has_flag(args, "--system");
     let script_name = if want_system { "install" } else { "install-local" };
@@ -2577,6 +2801,7 @@ fn cmd_install_gui(args: &[String]) -> Result<(), String> {
         })?;
 
     let script_path = gui_dir.join("bin").join(script_name);
+    validate_install_script_path(&script_path)?;
     let current_exe = env::current_exe()
         .map_err(|e| format!("failed to resolve current vernam-rs binary path: {e}"))?;
 
@@ -2584,7 +2809,9 @@ fn cmd_install_gui(args: &[String]) -> Result<(), String> {
     println!("  Backend binary : {}", current_exe.display());
     println!("  Installer      : {}", script_path.display());
 
+    // L-12: Pass `--` before the positional script path so leading-dash paths are never parsed as flags.
     let status = process::Command::new("sh")
+        .arg("--")
         .arg(&script_path)
         .env("VERNAM_RS_BIN", &current_exe)
         .status()
@@ -2874,7 +3101,7 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
                 &watch.address,
                 onchain_next_nonce,
                 explicit_nonce,
-            );
+            )?;
             let out_path = get_flag(rest, "--out").unwrap_or_else(|| "unsigned_tx.json".to_string());
             let note = get_flag(rest, "--note");
             let env = online_prepare_unsigned_tx(
@@ -2889,7 +3116,7 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
                 &out_path,
             )
             .map_err(|e| format!("prepare-tx failed: {e}"))?;
-            persist_prepare_tx_leaf_floor(&leaf_seq_path, min_unused_leaf);
+            persist_prepare_tx_leaf_floor(&leaf_seq_path, min_unused_leaf)?;
             println!("{}", env.human_summary());
             println!("Saved unsigned transaction envelope to {out_path} (nonce={nonce})");
             Ok(())
@@ -3158,7 +3385,7 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
                     &ks.address(),
                     onchain_next_nonce,
                     explicit_nonce,
-                );
+                )?;
                 let unsigned = UnsignedTx::express(
                     ks.network(),
                     ks.address(),
@@ -3168,8 +3395,11 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
                     nonce,
                     0,
                 );
-                let signed = if has_flag(rest, "--hybrid") && dir.join("uss_slots.bin").exists() {
-                    let mut uss = UssWalBook::open(dir.join("uss_slots.bin"))
+                // M-32: Fail closed when --hybrid is requested without uss_slots.bin (NEVER silently
+                // downgrade to OTS-only!).
+                let signed = if has_flag(rest, "--hybrid") {
+                    let uss_path = require_uss_book_for_hybrid(&dir)?;
+                    let mut uss = UssWalBook::open(uss_path)
                         .map_err(|e| format!("open USS book: {e}"))?;
                     ks.sign_hybrid_tx_crash_safe(&unsigned, &mut uss, min_leaf)
                         .map_err(|e| format!("sign hybrid tx: {e}"))?
@@ -3294,7 +3524,7 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
                     &ks.address(),
                     onchain_next_nonce,
                     explicit_nonce,
-                );
+                )?;
                 let unsigned = UnsignedTx::shielded(
                     ks.network(),
                     ks.address(),
@@ -3314,9 +3544,11 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
                     &payload_hash,
                     &note,
                 )?;
-                // M-17: Wire `--hybrid` dual-auth signing in `vrnm wallet send-private`!
-                let signed = if has_flag(rest, "--hybrid") && dir.join("uss_slots.bin").exists() {
-                    let mut uss = UssWalBook::open(dir.join("uss_slots.bin"))
+                // M-17 & M-32: Wire `--hybrid` dual-auth signing in `vrnm wallet send-private`,
+                // failing closed if `uss_slots.bin` is missing (never silently downgrading to OTS!).
+                let signed = if has_flag(rest, "--hybrid") {
+                    let uss_path = require_uss_book_for_hybrid(&dir)?;
+                    let mut uss = UssWalBook::open(uss_path)
                         .map_err(|e| format!("open USS book: {e}"))?;
                     ks.sign_hybrid_tx_crash_safe(&unsigned, &mut uss, min_leaf)
                         .map_err(|e| format!("sign shielded hybrid tx: {e}"))?
@@ -4280,10 +4512,10 @@ mod cli_tests {
 
         // Two consecutive 50 VRNM sends to the exact same recipient without --nonce
         // MUST receive strictly increasing nonces (0, 1) and distinct tx_hash values!
-        let n0 = resolve_auto_nonce(Some(&dir), &sender, Some(0), None);
-        let n1 = resolve_auto_nonce(Some(&dir), &sender, Some(0), None);
-        let n2 = resolve_auto_nonce(Some(&dir), &sender, Some(5), None);
-        let n3 = resolve_auto_nonce(Some(&dir), &sender, None, None);
+        let n0 = resolve_auto_nonce(Some(&dir), &sender, Some(0), None).unwrap();
+        let n1 = resolve_auto_nonce(Some(&dir), &sender, Some(0), None).unwrap();
+        let n2 = resolve_auto_nonce(Some(&dir), &sender, Some(5), None).unwrap();
+        let n3 = resolve_auto_nonce(Some(&dir), &sender, None, None).unwrap();
         assert_eq!(n0, 0);
         assert_eq!(n1, 1);
         assert_eq!(n2, 5);
@@ -4326,7 +4558,8 @@ mod cli_tests {
         let cj = format_pop_commit_json(&commit, None);
         assert!(cj.contains("\"beaver_triple_digests\":"));
         assert!(cj.contains("\"beaver_commitment\":"));
-        let ch = PopAuditor::issue_beacon_challenge(0, 0, 12345u128, 2).unwrap();
+        let ch = PopAuditor::issue_beacon_challenge(0, 0, 12345u128, DEFAULT_CHALLENGE_SLOT_COUNT)
+            .unwrap();
         let raw_pages = batch.pad_pages.clone();
         let proof = PopMiner::answer_challenge(&mut batch, &ch);
         let rcpt = BilateralDeliveryReceipt::issue_from_peer_pages(
@@ -4366,17 +4599,21 @@ mod cli_tests {
                 .contains("non-loopback")
         );
         let seed_hex = "11".repeat(32);
+        // M-32: Raw --validator-key-seed CLI argument MUST be rejected fail-closed!
         let seed_only_args = vec!["--validator-key-seed".to_string(), seed_hex.clone()];
         assert!(
             load_miner_validator_key(&seed_only_args, 0)
                 .unwrap_err()
-                .contains("--validator-leaf-wal")
+                .contains("M-32")
         );
+        // M-32 & H-31: --validator-keystore 0600 file with corrupted leaf WAL MUST fail closed!
+        let ks_file = dir.join("validator.key");
+        write_file_atomic_0600(&ks_file, seed_hex.as_bytes()).unwrap();
         let bad_leaf_wal = dir.join("corrupt.leaf");
         fs::write(&bad_leaf_wal, "not-a-number\n").unwrap();
         let bad_wal_args = vec![
-            "--validator-key-seed".to_string(),
-            seed_hex.clone(),
+            "--validator-keystore".to_string(),
+            ks_file.to_string_lossy().into_owned(),
             "--validator-leaf-wal".to_string(),
             bad_leaf_wal.to_string_lossy().into_owned(),
         ];
@@ -4387,8 +4624,8 @@ mod cli_tests {
         );
         let good_leaf_wal = dir.join("good.leaf");
         let good_wal_args = vec![
-            "--validator-key-seed".to_string(),
-            seed_hex,
+            "--validator-keystore".to_string(),
+            ks_file.to_string_lossy().into_owned(),
             "--validator-leaf-wal".to_string(),
             good_leaf_wal.to_string_lossy().into_owned(),
         ];
@@ -4431,7 +4668,7 @@ mod cli_tests {
         )
         .unwrap();
         assert_eq!(leaf_ok, 12);
-        persist_prepare_tx_leaf_floor(&seq_p, leaf_ok);
+        persist_prepare_tx_leaf_floor(&seq_p, leaf_ok).unwrap();
         // Now local floor is 13, so 13 + 16 = 29 is allowed while 30 is rejected!
         assert_eq!(
             resolve_prepare_tx_min_leaf(&[], Some(&watch_dir), &watch_addr, Some("{\"min_unused_leaf\":29}"))
@@ -4474,10 +4711,38 @@ mod cli_tests {
         assert!(!is_exp);
         assert_eq!(dev_keys.len(), 4);
         assert!(export_file.exists());
+        // H-31: Passing publicly derivable devnet keys with hardened=true MUST fail closed!
+        assert!(
+            resolve_server_validator_keys(
+                &[
+                    "--validator-keys".to_string(),
+                    export_file.to_string_lossy().into_owned(),
+                ],
+                true,
+                4,
+                "vrnm gateway",
+            )
+            .unwrap_err()
+            .contains("H-31")
+        );
+        // Fresh non-devnet operator keys succeed in hardened mode!
+        let op_keys: Vec<vernam_rs::safety_finality::HashOtsPublicKey> = (0..4u64)
+            .map(|vid| {
+                vernam_rs::safety_finality::HashOtsValidatorKey::from_seed_with_height(
+                    vid,
+                    [0x90 + vid as u8; 32],
+                    4,
+                )
+                .public_key()
+            })
+            .collect();
+        let op_file = dir.join("operator_keys.json");
+        write_file_atomic_0600(&op_file, format_validator_pubkeys_json(&op_keys).as_bytes())
+            .unwrap();
         let (loaded_keys, is_exp2) = resolve_server_validator_keys(
             &[
                 "--validator-keys".to_string(),
-                export_file.to_string_lossy().into_owned(),
+                op_file.to_string_lossy().into_owned(),
             ],
             true,
             4,
@@ -4485,7 +4750,97 @@ mod cli_tests {
         )
         .unwrap();
         assert!(is_exp2);
-        assert_eq!(loaded_keys, dev_keys);
+        assert_eq!(loaded_keys, op_keys);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_r7_m30_m32_l12_cli_hardening_regressions() {
+        let dir = env::temp_dir().join(format!(
+            "vernam_r7_cli_hardening_{}_{}",
+            process::id(),
+            random_field_elem() as u64
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. M-30: write_file_atomic_0600 uses random O_EXCL temp file with strict 0600 permissions,
+        //    and persists prepare-tx leaf floor atomically with 0600 mode (propagating I/O errors)!
+        let secret_file = dir.join("secret_note.json");
+        write_file_atomic_0600(&secret_file, b"{\"secret\":true}\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&secret_file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "M-30: write_file_atomic_0600 must enforce 0600 mode");
+        }
+        // Attempting to write leaf floor onto a directory path must propagate Err!
+        let bad_seq_dir = dir.join("not_a_file_dir");
+        fs::create_dir_all(&bad_seq_dir).unwrap();
+        assert!(
+            persist_prepare_tx_leaf_floor(&bad_seq_dir, 5).is_err(),
+            "M-30: persist_prepare_tx_leaf_floor must propagate I/O errors fail-closed"
+        );
+
+        // 2. M-32: --hybrid MUST fail closed when uss_slots.bin is missing (no silent OTS downgrade)!
+        let missing_uss = require_uss_book_for_hybrid(&dir).unwrap_err();
+        assert!(
+            missing_uss.contains("M-32"),
+            "M-32: missing uss_slots.bin must fail closed: {missing_uss}"
+        );
+        // M-32: submit_remote_pop_round MUST fail closed when /status is unreachable (never defaulting epoch=0)!
+        let dead_rpc = WalletRpcClient::new("http://127.0.0.1:1").unwrap();
+        let err_status = submit_remote_pop_round(
+            &dead_rpc,
+            "http://127.0.0.1:1",
+            0,
+            4,
+            4,
+            1,
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err_status.contains("M-32"),
+            "M-32: unreachable /status must fail closed instead of defaulting epoch=0: {err_status}"
+        );
+
+        // 3. L-12: validate_install_script_path rejects world-writable scripts and symlinks!
+        let gui_bin = dir.join("gui").join("bin");
+        fs::create_dir_all(&gui_bin).unwrap();
+        let script = gui_bin.join("install-local");
+        fs::write(&script, "#!/bin/sh\necho ok\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            fs::set_permissions(&gui_bin, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(dir.join("gui"), fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+            validate_install_script_path(&script).expect("clean owned 0755 script should pass");
+
+            // World-writable script MUST be rejected!
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o777)).unwrap();
+            assert!(
+                validate_install_script_path(&script)
+                    .unwrap_err()
+                    .contains("world-writable"),
+                "L-12: world-writable install script must be rejected"
+            );
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+            // Symlink install script MUST be rejected!
+            let link = gui_bin.join("install-link");
+            symlink(&script, &link).unwrap();
+            assert!(
+                validate_install_script_path(&link)
+                    .unwrap_err()
+                    .contains("symlink"),
+                "L-12: symlink install script must be rejected"
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -1387,8 +1387,16 @@ impl PeerTcpPool {
                         || lo.contains("would block")
                         || lo.contains("resource temporarily unavailable")
                 });
+                let is_clean_eof_before_header = matches!(
+                    &err,
+                    WireError::Io(msg) if msg == "unexpected EOF before frame header"
+                );
                 if is_idle_zero_byte_timeout {
                     // M-20: Benign 0-byte idle timeout leaves TCP stream synchronized; do NOT drop or ban.
+                } else if is_clean_eof_before_header {
+                    // L-10: Clean 0-byte TCP EOF before byte 0 of frame header is a normal peer disconnect;
+                    // drop the closed stream so the next send reconnects, WITHOUT penalizing ban score.
+                    self.conns.remove(&key);
                 } else if is_timeout_io {
                     // M-20: Mid-frame partial timeout desynchronizes the stream! Drop connection
                     // cleanly so the next send reconnects, WITHOUT banning the peer.
@@ -2100,5 +2108,43 @@ mod tests {
             elapsed < Duration::from_millis(500),
             "M-19: Slowloris frame must abort near 80 ms deadline, took {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn test_l10_clean_eof_before_frame_header_does_not_ban_peer() {
+        let key = WireLinkKey::generate();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind eof listener");
+        let peer_addr = listener.local_addr().unwrap();
+
+        // Peer accepts 12 clean connections and immediately closes them cleanly at byte 0.
+        let server = thread::spawn(move || {
+            for _ in 0..12 {
+                if let Ok((stream, _)) = listener.accept() {
+                    drop(stream);
+                }
+            }
+        });
+
+        let mut pool = PeerTcpPool::new(
+            PeerPoolConfig {
+                local_sender_id: 1,
+                io_timeout: Duration::from_millis(500),
+                ..PeerPoolConfig::default()
+            },
+            key,
+        );
+
+        for _ in 0..12 {
+            pool.connect_peer(peer_addr).expect("connect peer");
+            let err = pool
+                .recv_frame(peer_addr)
+                .expect_err("clean EOF should return WireError::Io");
+            assert!(matches!(err, WireError::Io(_)));
+            assert!(
+                !pool.bans.is_banned(&peer_addr.to_string(), now_secs()),
+                "L-10: clean 0-byte EOF before frame header must NOT ban peer"
+            );
+        }
+        let _ = server.join();
     }
 }

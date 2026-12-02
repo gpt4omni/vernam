@@ -259,12 +259,25 @@ fn test_v3_live_p2p_node_and_stateless_gateway_signed_tx_and_uss_share_roundtrip
     node.start().expect("start P2pNode");
 
     // Start StatelessRpcGateway (zero keys!) pointing at the P2pNode.
-    let gw = StatelessRpcGateway::bind(RpcGatewayConfig {
-        bind_addr: "127.0.0.1:0".to_string(),
-        upstream_nodes: vec![node_addr.clone()],
-        committee_size: 4,
-        checkpoints: Vec::new(),
-    })
+    let gw_pks: Vec<vernam_rs::safety_finality::HashOtsPublicKey> = (0..4u64)
+        .map(|vid| {
+            vernam_rs::safety_finality::HashOtsValidatorKey::from_seed_with_height(
+                vid,
+                [0x61 + vid as u8; 32],
+                4,
+            )
+            .public_key()
+        })
+        .collect();
+    let gw = StatelessRpcGateway::bind(
+        RpcGatewayConfig {
+            bind_addr: "127.0.0.1:0".to_string(),
+            upstream_nodes: vec![node_addr.clone()],
+            committee_size: 4,
+            checkpoints: Vec::new(),
+        },
+        gw_pks,
+    )
     .expect("bind StatelessRpcGateway");
     assert!(!gw.state().lock().unwrap().holds_any_secret_keys());
     gw.start().expect("start gateway");
@@ -537,6 +550,7 @@ fn test_v3_anti_eclipse_16x_slash24_sybil_defense_and_wots_equivocation_freeze()
     let make_peer = |id_num: u64, addr: &str| MeshPeer {
         node_id: derive_node_id(addr.as_bytes(), id_num),
         addr: addr.to_string(),
+        resolved_ip: None,
         validator_id: None,
         verified_height: 0,
         verified_tip_hash: [0u8; 32],
@@ -587,12 +601,25 @@ fn test_v3_anti_eclipse_16x_slash24_sybil_defense_and_wots_equivocation_freeze()
     cons_verifier.register_validator(0, ks0.public_key());
     cons_verifier.register_validator(1, ks1.public_key());
 
-    let gw = StatelessRpcGateway::bind(RpcGatewayConfig {
-        bind_addr: "127.0.0.1:0".to_string(),
-        upstream_nodes: Vec::new(),
-        committee_size: 4, // f = 1
-        checkpoints: Vec::new(),
-    })
+    let gw_pks2: Vec<vernam_rs::safety_finality::HashOtsPublicKey> = (0..4u64)
+        .map(|vid| {
+            vernam_rs::safety_finality::HashOtsValidatorKey::from_seed_with_height(
+                vid,
+                [0x71 + vid as u8; 32],
+                4,
+            )
+            .public_key()
+        })
+        .collect();
+    let gw = StatelessRpcGateway::bind(
+        RpcGatewayConfig {
+            bind_addr: "127.0.0.1:0".to_string(),
+            upstream_nodes: Vec::new(),
+            committee_size: 4, // f = 1
+            checkpoints: Vec::new(),
+        },
+        gw_pks2,
+    )
     .unwrap();
 
     let hdr_a = BlockHeader {

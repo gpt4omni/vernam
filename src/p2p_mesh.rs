@@ -222,48 +222,92 @@ pub fn is_loopback_addr(addr: &str) -> bool {
     cached_or_literal_peer_ip(addr).is_some_and(|ip| ip.is_loopback())
 }
 
-/// Extract coarse subnet prefix (`/16` for IPv4, `/32` for IPv6) for outbound/tried diversity.
-/// Uses literal IP or cached pre-resolved IP (never blocks on DNS inside locks, M-15).
-pub fn coarse_prefix_of(addr: &str, allow_loopback_multi: bool) -> Option<CoarsePrefix> {
+/// Extract coarse subnet prefix (`/16` for IPv4, `/32` for IPv6) directly from a canonical `IpAddr` (H-29).
+pub fn coarse_prefix_for_ip(ip: IpAddr, allow_loopback_multi: bool) -> Option<CoarsePrefix> {
+    let ip = canonicalize_ip(ip);
+    if allow_loopback_multi && ip.is_loopback() {
+        return None;
+    }
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            Some(CoarsePrefix::V4Slash16([o[0], o[1]]))
+        }
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            Some(CoarsePrefix::V6Slash32([s[0], s[1]]))
+        }
+    }
+}
+
+/// Extract fine subnet prefix (`/24` for IPv4, `/48` for IPv6) directly from a canonical `IpAddr` (H-29).
+pub fn fine_prefix_for_ip(ip: IpAddr, allow_loopback_multi: bool) -> Option<FinePrefix> {
+    let ip = canonicalize_ip(ip);
+    if allow_loopback_multi && ip.is_loopback() {
+        return None;
+    }
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            Some(FinePrefix::V4Slash24([o[0], o[1], o[2]]))
+        }
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            Some(FinePrefix::V6Slash48([s[0], s[1], s[2]]))
+        }
+    }
+}
+
+/// Extract coarse subnet prefix (`/16` for IPv4, `/32` for IPv6), preferring a permanently stored
+/// `resolved_ip` over `peer_ip_cache` so TTL expiry or cache eviction never bypasses diversity (H-29).
+pub fn coarse_prefix_of_peer(
+    addr: &str,
+    resolved_ip: Option<IpAddr>,
+    allow_loopback_multi: bool,
+) -> Option<CoarsePrefix> {
+    if let Some(ip) = resolved_ip {
+        return coarse_prefix_for_ip(ip, allow_loopback_multi);
+    }
     if allow_loopback_multi && is_loopback_addr(addr) {
         return None;
     }
     let host = extract_host(addr)?;
     if let Some(ip) = cached_or_literal_peer_ip(addr) {
-        return match ip {
-            IpAddr::V4(v4) => {
-                let o = v4.octets();
-                Some(CoarsePrefix::V4Slash16([o[0], o[1]]))
-            }
-            IpAddr::V6(v6) => {
-                let s = v6.segments();
-                Some(CoarsePrefix::V6Slash32([s[0], s[1]]))
-            }
-        };
+        return coarse_prefix_for_ip(ip, allow_loopback_multi);
     }
     Some(CoarsePrefix::Host(host.to_ascii_lowercase()))
+}
+
+/// Extract fine subnet prefix (`/24` for IPv4, `/48` for IPv6), preferring a permanently stored
+/// `resolved_ip` over `peer_ip_cache` so TTL expiry or cache eviction never bypasses diversity (H-29).
+pub fn fine_prefix_of_peer(
+    addr: &str,
+    resolved_ip: Option<IpAddr>,
+    allow_loopback_multi: bool,
+) -> Option<FinePrefix> {
+    if let Some(ip) = resolved_ip {
+        return fine_prefix_for_ip(ip, allow_loopback_multi);
+    }
+    if allow_loopback_multi && is_loopback_addr(addr) {
+        return None;
+    }
+    let host = extract_host(addr)?;
+    if let Some(ip) = cached_or_literal_peer_ip(addr) {
+        return fine_prefix_for_ip(ip, allow_loopback_multi);
+    }
+    Some(FinePrefix::Host(host.to_ascii_lowercase()))
+}
+
+/// Extract coarse subnet prefix (`/16` for IPv4, `/32` for IPv6) for outbound/tried diversity.
+/// Uses literal IP or cached pre-resolved IP (never blocks on DNS inside locks, M-15).
+pub fn coarse_prefix_of(addr: &str, allow_loopback_multi: bool) -> Option<CoarsePrefix> {
+    coarse_prefix_of_peer(addr, None, allow_loopback_multi)
 }
 
 /// Extract fine subnet prefix (`/24` for IPv4, `/48` for IPv6) for inbound diversity & ban cooldown.
 /// Uses literal IP or cached pre-resolved IP (never blocks on DNS inside locks, M-15).
 pub fn fine_prefix_of(addr: &str, allow_loopback_multi: bool) -> Option<FinePrefix> {
-    if allow_loopback_multi && is_loopback_addr(addr) {
-        return None;
-    }
-    let host = extract_host(addr)?;
-    if let Some(ip) = cached_or_literal_peer_ip(addr) {
-        return match ip {
-            IpAddr::V4(v4) => {
-                let o = v4.octets();
-                Some(FinePrefix::V4Slash24([o[0], o[1], o[2]]))
-            }
-            IpAddr::V6(v6) => {
-                let s = v6.segments();
-                Some(FinePrefix::V6Slash48([s[0], s[1], s[2]]))
-            }
-        };
-    }
-    Some(FinePrefix::Host(host.to_ascii_lowercase()))
+    fine_prefix_of_peer(addr, None, allow_loopback_multi)
 }
 
 /// Compute Kademlia XOR distance bucket index (`0..=255`, where `0` = MSB differs, `255` = identical).
@@ -480,22 +524,32 @@ pub const MAX_BAN_TRACKED_PEERS: usize = 16_384;
 /// entire subnet is automatically blocked (M-14).
 pub const SUBNET_BAN_STRIKE_THRESHOLD: u32 = 4;
 
-/// Normalize a peer address into a canonical ban key.
-/// For non-loopback hosts, strips the ephemeral port so an attacker cannot evade bans by
-/// rotating client source ports; for loopback when `allow_loopback_multi` is enabled, preserves
-/// `host:port` so independent local test nodes on `127.0.0.1` do not cross-ban one another.
-fn normalize_ban_key(peer_addr: &str, allow_loopback_multi: bool) -> String {
-    if allow_loopback_multi && is_loopback_addr(peer_addr) {
+/// Normalize a peer address into a canonical ban key, preferring a permanently stored `resolved_ip`
+/// over the transient `peer_ip_cache` (H-29).
+fn normalize_ban_key_with_ip(
+    peer_addr: &str,
+    resolved_ip: Option<IpAddr>,
+    allow_loopback_multi: bool,
+) -> String {
+    let eff_ip = resolved_ip
+        .map(canonicalize_ip)
+        .or_else(|| cached_or_literal_peer_ip(peer_addr));
+    if allow_loopback_multi
+        && (eff_ip.is_some_and(|ip| ip.is_loopback()) || is_loopback_addr(peer_addr))
+    {
         return peer_addr.trim().to_ascii_lowercase();
     }
-    // M-15: Use literal IP or pre-resolved cache (never block on DNS inside global locks).
-    if let Some(ip) = cached_or_literal_peer_ip(peer_addr) {
+    if let Some(ip) = eff_ip {
         return ip.to_string();
     }
     if let Some(host) = extract_host(peer_addr) {
         return host.to_ascii_lowercase();
     }
     peer_addr.trim().to_ascii_lowercase()
+}
+
+fn normalize_ban_key(peer_addr: &str, allow_loopback_multi: bool) -> String {
+    normalize_ban_key_with_ip(peer_addr, None, allow_loopback_multi)
 }
 
 /// Deterministic per-peer and per-subnet ban manager with bounded memory, expiring subnet
@@ -539,7 +593,18 @@ impl PeerBanManager {
 
     /// Record a misbehavior offense for `peer_addr`. Returns `true` if the peer is now banned.
     pub fn record_offense(&mut self, peer_addr: &str, reason: BanReason, now_secs: u64) -> bool {
-        let key = normalize_ban_key(peer_addr, self.allow_loopback_multi);
+        self.record_offense_with_ip(peer_addr, None, reason, now_secs)
+    }
+
+    /// Record a misbehavior offense using a permanently stored `resolved_ip` (H-29).
+    pub fn record_offense_with_ip(
+        &mut self,
+        peer_addr: &str,
+        resolved_ip: Option<IpAddr>,
+        reason: BanReason,
+        now_secs: u64,
+    ) -> bool {
+        let key = normalize_ban_key_with_ip(peer_addr, resolved_ip, self.allow_loopback_multi);
         if self.scores.len() >= MAX_BAN_TRACKED_PEERS && !self.scores.contains_key(&key) {
             self.prune_expired(now_secs);
             if self.scores.len() >= MAX_BAN_TRACKED_PEERS {
@@ -575,7 +640,9 @@ impl PeerBanManager {
             let expiry = now_secs.saturating_add(self.ban_duration_secs);
             self.banned_until.insert(key, expiry);
             if !was_banned {
-                if let Some(prefix) = fine_prefix_of(peer_addr, self.allow_loopback_multi) {
+                if let Some(prefix) =
+                    fine_prefix_of_peer(peer_addr, resolved_ip, self.allow_loopback_multi)
+                {
                     if self.subnet_strikes.len() >= MAX_BAN_TRACKED_PEERS
                         && !self.subnet_strikes.contains_key(&prefix)
                     {
@@ -605,7 +672,18 @@ impl PeerBanManager {
 
     /// True if `peer_addr` (by IP/normalized key) or its fine subnet (`>= 4` unexpired strikes) is banned.
     pub fn is_banned(&self, peer_addr: &str, now_secs: u64) -> bool {
-        let key = normalize_ban_key(peer_addr, self.allow_loopback_multi);
+        self.is_banned_with_ip(peer_addr, None, now_secs)
+    }
+
+    /// Check ban status using a permanently stored `resolved_ip` so `peer_ip_cache` eviction
+    /// cannot bypass IP or subnet bans on DNS peers (H-29).
+    pub fn is_banned_with_ip(
+        &self,
+        peer_addr: &str,
+        resolved_ip: Option<IpAddr>,
+        now_secs: u64,
+    ) -> bool {
+        let key = normalize_ban_key_with_ip(peer_addr, resolved_ip, self.allow_loopback_multi);
         if self
             .banned_until
             .get(&key)
@@ -613,7 +691,8 @@ impl PeerBanManager {
         {
             return true;
         }
-        if let Some(prefix) = fine_prefix_of(peer_addr, self.allow_loopback_multi)
+        if let Some(prefix) =
+            fine_prefix_of_peer(peer_addr, resolved_ip, self.allow_loopback_multi)
             && self
                 .subnet_strikes
                 .get(&prefix)
@@ -844,6 +923,9 @@ impl PeerBanManager {
 pub struct MeshPeer {
     pub node_id: NodeId,
     pub addr: String,
+    /// Permanently stored canonical resolved `IpAddr` for this peer so subnet diversity and IP
+    /// bans never fall back to raw hostnames on `peer_ip_cache` TTL expiry or eviction (H-29).
+    pub resolved_ip: Option<IpAddr>,
     pub validator_id: Option<ValidatorId>,
     pub verified_height: u64,
     pub verified_tip_hash: Digest32,
@@ -910,6 +992,9 @@ impl AntiEclipsePeerTable {
 
     /// Pin an anchor peer (survives gossip floods and restart rotation).
     pub fn pin_anchor(&mut self, mut peer: MeshPeer) {
+        if peer.resolved_ip.is_none() {
+            peer.resolved_ip = cached_or_literal_peer_ip(&peer.addr);
+        }
         peer.is_anchor = true;
         peer.dialback_verified = true;
         let addr = peer.addr.clone();
@@ -927,7 +1012,10 @@ impl AntiEclipsePeerTable {
         bans: &PeerBanManager,
         now_secs: u64,
     ) -> Result<bool, String> {
-        if bans.is_banned(&peer.addr, now_secs) {
+        if peer.resolved_ip.is_none() {
+            peer.resolved_ip = cached_or_literal_peer_ip(&peer.addr);
+        }
+        if bans.is_banned_with_ip(&peer.addr, peer.resolved_ip, now_secs) {
             return Err("peer is banned".to_string());
         }
         if ct_eq_32(&peer.node_id, &self.self_id) {
@@ -939,18 +1027,22 @@ impl AntiEclipsePeerTable {
         peer.dialback_verified = false;
         peer.is_anchor = false;
 
-        // Enforce fine subnet cap even inside NewTable (dispatching IPv6 /48 vs IPv4 /24, L-19).
+        // Enforce fine subnet cap even inside NewTable using permanently stored resolved_ip (H-29, L-19).
         if !self.new_table.contains_key(&peer.addr) {
-            if let Some(fine) = fine_prefix_of(&peer.addr, self.policy.allow_loopback_multi) {
+            if let Some(fine) =
+                fine_prefix_of_peer(&peer.addr, peer.resolved_ip, self.policy.allow_loopback_multi)
+            {
                 let cap = match fine {
                     FinePrefix::V6Slash48(_) => self.policy.max_inbound_per_v6_48,
                     _ => self.policy.max_inbound_per_v4_24,
                 };
                 let same_fine = self
                     .new_table
-                    .keys()
-                    .filter(|a| {
-                        fine_prefix_of(a, self.policy.allow_loopback_multi).as_ref() == Some(&fine)
+                    .iter()
+                    .filter(|(a, p)| {
+                        fine_prefix_of_peer(a, p.resolved_ip, self.policy.allow_loopback_multi)
+                            .as_ref()
+                            == Some(&fine)
                     })
                     .count();
                 if same_fine >= cap {
@@ -980,7 +1072,15 @@ impl AntiEclipsePeerTable {
         bans: &PeerBanManager,
         now_secs: u64,
     ) -> Result<bool, String> {
-        if bans.is_banned(&peer.addr, now_secs) {
+        if peer.resolved_ip.is_none() {
+            peer.resolved_ip = self
+                .new_table
+                .get(&peer.addr)
+                .and_then(|p| p.resolved_ip)
+                .or_else(|| self.tried.get(&peer.addr).and_then(|p| p.resolved_ip))
+                .or_else(|| cached_or_literal_peer_ip(&peer.addr));
+        }
+        if bans.is_banned_with_ip(&peer.addr, peer.resolved_ip, now_secs) {
             return Err("peer is banned".to_string());
         }
         if ct_eq_32(&peer.node_id, &self.self_id) {
@@ -1009,12 +1109,17 @@ impl AntiEclipsePeerTable {
                 self.remove_from_tried(&peer.addr);
             }
         } else {
-            if let Some(coarse) = coarse_prefix_of(&peer.addr, self.policy.allow_loopback_multi) {
+            if let Some(coarse) = coarse_prefix_of_peer(
+                &peer.addr,
+                peer.resolved_ip,
+                self.policy.allow_loopback_multi,
+            ) {
                 let same_16 = self
                     .tried
-                    .keys()
-                    .filter(|a| {
-                        coarse_prefix_of(a, self.policy.allow_loopback_multi).as_ref()
+                    .iter()
+                    .filter(|(a, p)| {
+                        coarse_prefix_of_peer(a, p.resolved_ip, self.policy.allow_loopback_multi)
+                            .as_ref()
                             == Some(&coarse)
                     })
                     .count();
@@ -1061,26 +1166,35 @@ impl AntiEclipsePeerTable {
     /// NEVER affects `outbound` or `anchors`.
     pub fn admit_inbound(
         &mut self,
-        peer: MeshPeer,
+        mut peer: MeshPeer,
         bans: &PeerBanManager,
         now_secs: u64,
     ) -> Result<(), String> {
-        if bans.is_banned(&peer.addr, now_secs) {
+        if peer.resolved_ip.is_none() {
+            peer.resolved_ip = cached_or_literal_peer_ip(&peer.addr);
+        }
+        if bans.is_banned_with_ip(&peer.addr, peer.resolved_ip, now_secs) {
             return Err("inbound peer is banned".to_string());
         }
         if self.inbound.contains_key(&peer.addr) {
             self.inbound.insert(peer.addr.clone(), peer);
             return Ok(());
         }
-        if let Some(fine) = fine_prefix_of(&peer.addr, self.policy.allow_loopback_multi) {
+        if let Some(fine) =
+            fine_prefix_of_peer(&peer.addr, peer.resolved_ip, self.policy.allow_loopback_multi)
+        {
             let cap = match fine {
                 FinePrefix::V6Slash48(_) => self.policy.max_inbound_per_v6_48,
                 _ => self.policy.max_inbound_per_v4_24,
             };
             let same_subnet = self
                 .inbound
-                .keys()
-                .filter(|a| fine_prefix_of(a, self.policy.allow_loopback_multi).as_ref() == Some(&fine))
+                .iter()
+                .filter(|(a, p)| {
+                    fine_prefix_of_peer(a, p.resolved_ip, self.policy.allow_loopback_multi)
+                        .as_ref()
+                        == Some(&fine)
+                })
                 .count();
             if same_subnet >= cap {
                 return Err(format!(
@@ -1107,16 +1221,20 @@ impl AntiEclipsePeerTable {
         if self.outbound.len() >= self.max_outbound {
             return Err("outbound peer slots full".to_string());
         }
-        if let Some(coarse) = coarse_prefix_of(addr, self.policy.allow_loopback_multi) {
+        if let Some(coarse) =
+            coarse_prefix_of_peer(addr, peer.resolved_ip, self.policy.allow_loopback_multi)
+        {
             let cap = match coarse {
                 CoarsePrefix::V6Slash32(_) => self.policy.max_outbound_per_v6_32,
                 _ => self.policy.max_outbound_per_v4_16,
             };
             let same_coarse = self
                 .outbound
-                .keys()
-                .filter(|a| {
-                    coarse_prefix_of(a, self.policy.allow_loopback_multi).as_ref() == Some(&coarse)
+                .iter()
+                .filter(|(a, p)| {
+                    coarse_prefix_of_peer(a, p.resolved_ip, self.policy.allow_loopback_multi)
+                        .as_ref()
+                        == Some(&coarse)
                 })
                 .count();
             if same_coarse >= cap {
@@ -1146,7 +1264,8 @@ impl AntiEclipsePeerTable {
             if chosen.len() >= limit {
                 break;
             }
-            if let Some(c) = coarse_prefix_of(&p.addr, self.policy.allow_loopback_multi)
+            if let Some(c) =
+                coarse_prefix_of_peer(&p.addr, p.resolved_ip, self.policy.allow_loopback_multi)
                 && !seen_coarse.insert(c)
             {
                 continue;
@@ -1156,22 +1275,38 @@ impl AntiEclipsePeerTable {
         chosen
     }
 
+    /// Remove ONLY a single stale unverified address from `new_table` without touching `tried`,
+    /// `outbound`, `inbound`, or other honest peers in the same `/24` or `/48` subnet (H-32).
+    pub fn remove_unverified_addr(&mut self, addr: &str) {
+        self.new_table.remove(addr);
+    }
+
     /// Remove a banned peer AND any non-anchor entries sharing its resolved IP or fine subnet
-    /// prefix from every table immediately (M-15).
+    /// prefix from every table immediately (M-15, H-29).
     pub fn evict_banned(&mut self, addr: &str) {
-        let target_ip = cached_or_literal_peer_ip(addr);
-        let target_fine = fine_prefix_of(addr, self.policy.allow_loopback_multi);
-        let matches = |candidate: &str| -> bool {
+        let target_ip = self
+            .new_table
+            .get(addr)
+            .or_else(|| self.tried.get(addr))
+            .or_else(|| self.inbound.get(addr))
+            .or_else(|| self.outbound.get(addr))
+            .and_then(|p| p.resolved_ip)
+            .or_else(|| cached_or_literal_peer_ip(addr));
+        let target_fine = fine_prefix_of_peer(addr, target_ip, self.policy.allow_loopback_multi);
+        let matches = |candidate: &str, cand_ip: Option<IpAddr>| -> bool {
             if candidate == addr {
                 return true;
             }
+            let eff_cand_ip = cand_ip.or_else(|| cached_or_literal_peer_ip(candidate));
             if let Some(tip) = target_ip
-                && cached_or_literal_peer_ip(candidate) == Some(tip)
+                && eff_cand_ip == Some(tip)
             {
                 return true;
             }
             if let Some(ref tf) = target_fine
-                && fine_prefix_of(candidate, self.policy.allow_loopback_multi).as_ref() == Some(tf)
+                && fine_prefix_of_peer(candidate, eff_cand_ip, self.policy.allow_loopback_multi)
+                    .as_ref()
+                    == Some(tf)
             {
                 return true;
             }
@@ -1179,36 +1314,36 @@ impl AntiEclipsePeerTable {
         };
         let new_drop: Vec<String> = self
             .new_table
-            .keys()
-            .filter(|a| matches(a))
-            .cloned()
+            .iter()
+            .filter(|(a, p)| matches(a, p.resolved_ip))
+            .map(|(a, _)| a.clone())
             .collect();
         for a in new_drop {
             self.new_table.remove(&a);
         }
         let in_drop: Vec<String> = self
             .inbound
-            .keys()
-            .filter(|a| matches(a))
-            .cloned()
+            .iter()
+            .filter(|(a, p)| matches(a, p.resolved_ip))
+            .map(|(a, _)| a.clone())
             .collect();
         for a in in_drop {
             self.inbound.remove(&a);
         }
         let out_drop: Vec<String> = self
             .outbound
-            .keys()
-            .filter(|a| !self.anchors.contains(*a) && matches(a))
-            .cloned()
+            .iter()
+            .filter(|(a, p)| !self.anchors.contains(*a) && matches(a, p.resolved_ip))
+            .map(|(a, _)| a.clone())
             .collect();
         for a in out_drop {
             self.outbound.remove(&a);
         }
         let tried_drop: Vec<String> = self
             .tried
-            .keys()
-            .filter(|a| !self.anchors.contains(*a) && matches(a))
-            .cloned()
+            .iter()
+            .filter(|(a, p)| !self.anchors.contains(*a) && matches(a, p.resolved_ip))
+            .map(|(a, _)| a.clone())
             .collect();
         for a in tried_drop {
             self.remove_from_tried(&a);
@@ -1425,6 +1560,7 @@ mod tests {
         MeshPeer {
             node_id: derive_node_id(addr.as_bytes(), id_num),
             addr: addr.to_string(),
+            resolved_ip: cached_or_literal_peer_ip(addr),
             validator_id: None,
             verified_height: 0,
             verified_tip_hash: [0u8; 32],
@@ -1704,6 +1840,52 @@ mod tests {
         assert!(
             tbl.tried.contains_key("203.0.113.20:8080"),
             "unrelated /24 peer must remain"
+        );
+    }
+
+    #[test]
+    fn test_h29_stored_resolved_ip_survives_peer_ip_cache_eviction_and_h32_targeted_removal() {
+        let self_id = derive_node_id(b"h29-node", 0);
+        let mut tbl = AntiEclipsePeerTable::new(self_id, SubnetDiversityPolicy::default());
+        let bans = PeerBanManager::default();
+        let now = 1_700_000_000u64;
+        let shared_ip: IpAddr = "45.77.1.10".parse().unwrap();
+
+        // Admit 2 DNS peers backed by the same /24 IP into new_table (cap = 2 per /24).
+        for i in 0..2u64 {
+            let host = format!("h{i}.h29-test.example:8080");
+            cache_resolved_peer_ip(&host, shared_ip);
+            let p = make_peer(i + 1, &host);
+            assert_eq!(p.resolved_ip, Some(shared_ip));
+            tbl.insert_unverified(p, &bans, now).unwrap();
+        }
+        // Evict peer_ip_cache completely!
+        peer_ip_cache().lock().unwrap().clear();
+
+        // A 3rd DNS alias resolving to the same /24 MUST STILL be blocked even though the earlier
+        // hostnames are no longer in peer_ip_cache (H-29)!
+        let host3 = "h2.h29-test.example:8080";
+        let mut p3 = make_peer(3, host3);
+        p3.resolved_ip = Some(shared_ip);
+        assert!(
+            tbl.insert_unverified(p3, &bans, now).is_err(),
+            "H-29: /24 diversity cap must hold after peer_ip_cache eviction"
+        );
+
+        // H-32: Removing a single unverified peer via remove_unverified_addr MUST NOT evict an
+        // honest verified peer in the same /24 from tried or outbound!
+        let honest_addr = "198.51.100.50:8080";
+        let bogus_addr = "198.51.100.99:8080";
+        tbl.promote_verified_dialback(make_peer(50, honest_addr), &bans, now)
+            .unwrap();
+        tbl.connect_outbound(honest_addr).unwrap();
+        tbl.insert_unverified(make_peer(99, bogus_addr), &bans, now)
+            .unwrap();
+        tbl.remove_unverified_addr(bogus_addr);
+        assert!(!tbl.new_table.contains_key(bogus_addr));
+        assert!(
+            tbl.tried.contains_key(honest_addr) && tbl.outbound.contains_key(honest_addr),
+            "H-32: remove_unverified_addr must never purge honest peers in the same /24"
         );
     }
 }

@@ -29,7 +29,7 @@ use crate::safety_finality::{
     ValidatorAuthRegistry, ValidatorVoteSig, VotePhase,
 };
 use crate::testnet_server::{
-    DEFAULT_RATE_LIMIT_PER_SEC, IpRateLimiter, devnet_genesis_validator_pubkeys, json_escape,
+    DEFAULT_RATE_LIMIT_PER_SEC, IpRateLimiter, is_devnet_genesis_validator_pubkey, json_escape,
 };
 
 /// Hard cap on simultaneous inbound HTTP connections accepted by [`StatelessRpcGateway`].
@@ -318,13 +318,10 @@ impl StatelessGatewayState {
                 upstream_nodes.push(norm);
             }
         }
-        // C-13: Auto-bootstrap deterministic devnet genesis validator public keys so the
-        // gateway's LightClient NEVER boots with an empty ValidatorAuthRegistry. Production
-        // deployments replace these via `set_validator_pubkeys` / `--validator-keys`.
-        let mut auth_registry = ValidatorAuthRegistry::new();
-        for pk in devnet_genesis_validator_pubkeys(config.committee_size) {
-            auth_registry.register_public_key(pk);
-        }
+        // H-31: NEVER auto-bootstrap publicly derivable devnet validator keys! Start with an empty
+        // fail-closed registry until explicit operator validator public keys are installed via
+        // `set_validator_pubkeys` / `StatelessRpcGateway::bind`.
+        let auth_registry = ValidatorAuthRegistry::new();
         Ok(Self {
             upstream_nodes,
             light_client,
@@ -334,14 +331,37 @@ impl StatelessGatewayState {
         })
     }
 
-    /// Replace the gateway's validator public-key registry with explicit operator keys (`C-13`).
+    /// Replace the gateway's validator public-key registry with explicit operator keys (`C-13`),
+    /// and resize/re-initialize the embedded [`LightClient`] whenever `N >= 4` distinct validator
+    /// keys are installed while preserving pinned checkpoints and fraud state (`H-30`).
     pub fn set_validator_pubkeys(&mut self, keys: Vec<HashOtsPublicKey>) -> Result<(), String> {
         if keys.is_empty() {
             return Err("gateway validator public key registry must not be empty".to_string());
         }
         let mut reg = ValidatorAuthRegistry::new();
+        let mut committee_ids = BTreeSet::new();
         for pk in keys {
+            committee_ids.insert(pk.validator_id);
             reg.register_public_key(pk);
+        }
+        if committee_ids.len() >= 4 {
+            let old_checkpoints: Vec<SubjectiveCheckpoint> = self
+                .light_client
+                .guard()
+                .checkpoints()
+                .values()
+                .cloned()
+                .collect();
+            let old_fraud_log: Vec<FraudProof> = self.light_client.guard().fraud_log().to_vec();
+            let mut new_lc = LightClient::new_with_committee(committee_ids)
+                .map_err(|e| format!("failed to resize LightClient committee: {e}"))?;
+            for cp in old_checkpoints {
+                let _ = new_lc.pin_checkpoint(cp);
+            }
+            for fp in old_fraud_log {
+                let _ = new_lc.apply_fraud_proof(fp, &reg);
+            }
+            self.light_client = new_lc;
         }
         self.auth_registry = reg;
         Ok(())
@@ -538,8 +558,30 @@ fn try_acquire_gateway_slot(active: &Arc<AtomicUsize>) -> Option<GatewayConnSlot
 }
 
 impl StatelessRpcGateway {
-    pub fn bind(config: RpcGatewayConfig) -> io::Result<Self> {
-        let gw_state = StatelessGatewayState::new(&config)
+    /// Bind a hardened [`StatelessRpcGateway`] requiring explicit non-empty operator validator
+    /// public keys (strictly rejecting publicly derivable devnet genesis keys per H-31, and
+    /// sizing the embedded `LightClient` to the exact committee size per H-30).
+    pub fn bind(mut config: RpcGatewayConfig, keys: Vec<HashOtsPublicKey>) -> io::Result<Self> {
+        if keys.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "H-31: StatelessRpcGateway::bind requires non-empty explicit validator public keys",
+            ));
+        }
+        if keys.iter().any(is_devnet_genesis_validator_pubkey) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "H-31: publicly derivable devnet genesis validator keys are forbidden in StatelessRpcGateway::bind",
+            ));
+        }
+        let unique_vids: BTreeSet<u64> = keys.iter().map(|pk| pk.validator_id).collect();
+        if unique_vids.len() >= 4 {
+            config.committee_size = unique_vids.len();
+        }
+        let mut gw_state = StatelessGatewayState::new(&config)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        gw_state
+            .set_validator_pubkeys(keys)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let listener = TcpListener::bind(&config.bind_addr)?;
         listener.set_nonblocking(true)?;
@@ -571,26 +613,17 @@ impl StatelessRpcGateway {
         lock_recover(&self.state).register_validator_pubkey(pk);
     }
 
-    /// Replace the gateway's validator public-key registry with explicit operator keys (`C-13`).
+    /// Replace the gateway's validator public-key registry with explicit operator keys (`C-13`, `H-30`).
     pub fn set_validator_pubkeys(&self, keys: Vec<HashOtsPublicKey>) -> Result<(), String> {
         lock_recover(&self.state).set_validator_pubkeys(keys)
     }
 
-    /// Bind a gateway requiring non-empty explicit operator validator public keys (`C-13`).
+    /// Bind a gateway requiring non-empty explicit operator validator public keys (`C-13`, `H-30`, `H-31`).
     pub fn bind_with_validator_keys(
         config: RpcGatewayConfig,
         keys: Vec<HashOtsPublicKey>,
     ) -> io::Result<Self> {
-        if keys.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "C-13: StatelessRpcGateway requires non-empty explicit validator public keys",
-            ));
-        }
-        let gw = Self::bind(config)?;
-        gw.set_validator_pubkeys(keys)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        Ok(gw)
+        Self::bind(config, keys)
     }
 
     /// Pull upstream `/p2p/headers` and verify headers/QCs into the embedded [`LightClient`] (H-24).
@@ -1346,12 +1379,25 @@ mod tests {
         .expect("bind p2p");
         p2p.start_server().expect("start p2p");
 
-        let gw = StatelessRpcGateway::bind(RpcGatewayConfig {
-            bind_addr: "127.0.0.1:0".into(),
-            upstream_nodes: vec![p2p.local_addr().to_string()],
-            committee_size: 4,
-            checkpoints: Vec::new(),
-        })
+        let gw_keys: Vec<HashOtsPublicKey> = (0..4u64)
+            .map(|vid| {
+                crate::safety_finality::HashOtsValidatorKey::from_seed_with_height(
+                    vid,
+                    [0x70 + vid as u8; 32],
+                    4,
+                )
+                .public_key()
+            })
+            .collect();
+        let gw = StatelessRpcGateway::bind(
+            RpcGatewayConfig {
+                bind_addr: "127.0.0.1:0".into(),
+                upstream_nodes: vec![p2p.local_addr().to_string()],
+                committee_size: 4,
+                checkpoints: Vec::new(),
+            },
+            gw_keys,
+        )
         .expect("bind gateway");
         assert!(!gw.state().lock().unwrap().holds_any_secret_keys());
         gw.start().expect("start gateway");
@@ -1430,18 +1476,25 @@ mod tests {
     fn test_h24_m24_gateway_fraud_freeze_and_strict_json_validation() {
         use crate::safety_finality::{HashOtsValidatorKey, VotePhase};
 
-        let gw = StatelessRpcGateway::bind(RpcGatewayConfig {
-            bind_addr: "127.0.0.1:0".into(),
-            upstream_nodes: Vec::new(),
-            committee_size: 4,
-            checkpoints: Vec::new(),
-        })
-        .expect("bind gateway");
-
         let k0 = HashOtsValidatorKey::from_seed_with_height(0, [0xA0; 32], 4);
         let k1 = HashOtsValidatorKey::from_seed_with_height(1, [0xA1; 32], 4);
-        gw.register_validator_pubkey(k0.public_key());
-        gw.register_validator_pubkey(k1.public_key());
+        let k2 = HashOtsValidatorKey::from_seed_with_height(2, [0xA2; 32], 4);
+        let k3 = HashOtsValidatorKey::from_seed_with_height(3, [0xA3; 32], 4);
+        let gw = StatelessRpcGateway::bind(
+            RpcGatewayConfig {
+                bind_addr: "127.0.0.1:0".into(),
+                upstream_nodes: Vec::new(),
+                committee_size: 4,
+                checkpoints: Vec::new(),
+            },
+            vec![
+                k0.public_key(),
+                k1.public_key(),
+                k2.public_key(),
+                k3.public_key(),
+            ],
+        )
+        .expect("bind gateway");
         gw.start().expect("start gateway");
         let gw_addr = gw.local_addr().to_string();
 
@@ -1519,21 +1572,25 @@ mod tests {
     fn test_h36_gateway_csrf_wrapped_headers_sync_fraud_freeze_and_read_503() {
         use crate::safety_finality::HashOtsValidatorKey;
 
-        let gw = StatelessRpcGateway::bind(RpcGatewayConfig {
-            bind_addr: "127.0.0.1:0".to_string(),
-            upstream_nodes: vec!["127.0.0.1:1".to_string()],
-            committee_size: 4,
-            checkpoints: Vec::new(),
-        })
-        .expect("bind gateway");
-
         let k0 = HashOtsValidatorKey::from_seed_with_height(0, [0xD0; 32], 4);
         let k1 = HashOtsValidatorKey::from_seed_with_height(1, [0xD1; 32], 4);
         let k2 = HashOtsValidatorKey::from_seed_with_height(2, [0xD2; 32], 4);
         let k3 = HashOtsValidatorKey::from_seed_with_height(3, [0xD3; 32], 4);
-        for pk in [k0.public_key(), k1.public_key(), k2.public_key(), k3.public_key()] {
-            gw.register_validator_pubkey(pk);
-        }
+        let gw = StatelessRpcGateway::bind(
+            RpcGatewayConfig {
+                bind_addr: "127.0.0.1:0".to_string(),
+                upstream_nodes: vec!["127.0.0.1:1".to_string()],
+                committee_size: 4,
+                checkpoints: Vec::new(),
+            },
+            vec![
+                k0.public_key(),
+                k1.public_key(),
+                k2.public_key(),
+                k3.public_key(),
+            ],
+        )
+        .expect("bind gateway");
 
         // 1. H-36: sync_headers_from_json must parse wrapped {"headers":[...]} JSON objects!
         let h1 = BlockHeader {
@@ -1644,23 +1701,37 @@ mod tests {
     fn test_c13_gateway_never_boots_empty_and_rejects_unregistered_fraud_401() {
         use crate::safety_finality::HashOtsValidatorKey;
 
-        // 1. bind_with_validator_keys MUST reject empty key list fail-closed!
+        // 1. bind / bind_with_validator_keys MUST reject empty keys AND publicly derivable devnet keys (H-31)!
         let err_empty = StatelessRpcGateway::bind_with_validator_keys(
             RpcGatewayConfig::default(),
             Vec::new(),
         );
         assert!(
             err_empty.is_err(),
-            "C-13: gateway bind_with_validator_keys must fail closed on empty keys"
+            "C-13/H-31: gateway bind must fail closed on empty keys"
+        );
+        let err_devnet = StatelessRpcGateway::bind(
+            RpcGatewayConfig::default(),
+            crate::testnet_server::devnet_genesis_validator_pubkeys(4),
+        );
+        assert!(
+            err_devnet.is_err(),
+            "H-31: gateway bind must reject publicly derivable devnet validator keys"
         );
 
-        // 2. Default bind auto-bootstraps non-empty devnet validator registry (4 validators).
-        let gw = StatelessRpcGateway::bind(RpcGatewayConfig {
-            bind_addr: "127.0.0.1:0".into(),
-            upstream_nodes: Vec::new(),
-            committee_size: 4,
-            checkpoints: Vec::new(),
-        })
+        // 2. Explicit operator validator keys bind cleanly (4 validators).
+        let op_keys: Vec<HashOtsPublicKey> = (0..4u64)
+            .map(|vid| HashOtsValidatorKey::from_seed_with_height(vid, [0xB0 + vid as u8; 32], 4).public_key())
+            .collect();
+        let gw = StatelessRpcGateway::bind(
+            RpcGatewayConfig {
+                bind_addr: "127.0.0.1:0".into(),
+                upstream_nodes: Vec::new(),
+                committee_size: 4,
+                checkpoints: Vec::new(),
+            },
+            op_keys,
+        )
         .expect("bind gateway");
         assert_eq!(
             gw.state().lock().unwrap().auth_registry.ots_keys.len(),
@@ -1829,5 +1900,146 @@ mod tests {
 
         gw.stop();
         p2p.stop();
+    }
+
+    #[test]
+    fn test_h30_light_client_resizes_on_10_validator_committee_and_m26_failover() {
+        use crate::safety_finality::HashOtsValidatorKey;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        // 1. H-30: Binding with 4 keys then upgrading to 10 validator keys via set_validator_pubkeys
+        //    MUST resize LightClient quorum from 3-of-4 to 7-of-10!
+        let ten_keys: Vec<HashOtsValidatorKey> = (0..10u64)
+            .map(|vid| HashOtsValidatorKey::from_seed_with_height(vid, [0x40 + vid as u8; 32], 4))
+            .collect();
+        let four_pks: Vec<HashOtsPublicKey> = ten_keys[..4].iter().map(|k| k.public_key()).collect();
+        let ten_pks: Vec<HashOtsPublicKey> = ten_keys.iter().map(|k| k.public_key()).collect();
+
+        // Spawn two raw upstream HTTP servers for M-26:
+        // Upstream #1 truncates response body before Content-Length; Upstream #2 returns valid JSON.
+        let servers_running = Arc::new(AtomicBool::new(true));
+        let bad_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        bad_listener.set_nonblocking(true).unwrap();
+        let bad_addr = bad_listener.local_addr().unwrap().to_string();
+        let bad_flag = Arc::clone(&servers_running);
+        let bad_handle = std::thread::spawn(move || {
+            while bad_flag.load(Ordering::Relaxed) {
+                match bad_listener.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+                        let mut buf = [0u8; 512];
+                        let _ = s.read(&mut buf);
+                        let _ = s.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 40\r\n\r\n{\"truncated\":1",
+                        );
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let good_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        good_listener.set_nonblocking(true).unwrap();
+        let good_addr = good_listener.local_addr().unwrap().to_string();
+        let good_flag = Arc::clone(&servers_running);
+        let good_handle = std::thread::spawn(move || {
+            while good_flag.load(Ordering::Relaxed) {
+                match good_listener.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+                        let mut buf = [0u8; 512];
+                        let _ = s.read(&mut buf);
+                        let body = r#"{"account_id":7,"balance":1234}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = s.write_all(resp.as_bytes());
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let gw = StatelessRpcGateway::bind(
+            RpcGatewayConfig {
+                bind_addr: "127.0.0.1:0".into(),
+                upstream_nodes: vec![bad_addr, good_addr],
+                committee_size: 4,
+                checkpoints: Vec::new(),
+            },
+            four_pks,
+        )
+        .expect("bind gateway");
+
+        // Upgrade validator set to N=10 and prove 3-of-10 QC fails while 7-of-10 succeeds!
+        {
+            let st_arc = gw.state();
+            let mut st = st_arc.lock().unwrap();
+            st.set_validator_pubkeys(ten_pks).expect("set 10 pubkeys");
+            let h1 = BlockHeader {
+                shard_id: 0,
+                height: 1,
+                view: 0,
+                epoch: 1,
+                proposer_id: 0,
+                timestamp_secs: 1_700_000_000,
+                prev_header_hash: [0u8; 32],
+                state_root: [0x11; 32],
+                tx_root: [0x22; 32],
+                nullifier_root: [0x33; 32],
+                validator_set_root: [0x44; 32],
+                total_minted: 0,
+                total_burned: 0,
+                circulating_supply: 0,
+            };
+            let msg = h1.vote_sign_bytes(VotePhase::Commit);
+            let qc_3 = QuorumCertificate {
+                height: 1,
+                view: 0,
+                phase: VotePhase::Commit,
+                header_hash: h1.header_hash(),
+                signatures: (0..3).map(|i| ten_keys[i].sign_message(&msg)).collect(),
+            };
+            let StatelessGatewayState {
+                light_client,
+                auth_registry,
+                ..
+            } = &mut *st;
+            assert!(
+                light_client.verify_and_accept_header(&h1, &qc_3, auth_registry).is_err(),
+                "H-30: 3-of-10 QC must fail after LightClient resizes to N=10"
+            );
+            let qc_7 = QuorumCertificate {
+                height: 1,
+                view: 0,
+                phase: VotePhase::Commit,
+                header_hash: h1.header_hash(),
+                signatures: (0..7).map(|i| ten_keys[i].sign_message(&msg)).collect(),
+            };
+            light_client
+                .verify_and_accept_header(&h1, &qc_7, auth_registry)
+                .expect("H-30: 7-of-10 QC must succeed on N=10 LightClient");
+        }
+
+        // 2. M-26: Gateway /balance/7 must reject truncated upstream #1 and fail over to upstream #2!
+        gw.start().expect("start gateway");
+        let gw_addr = gw.local_addr().to_string();
+        let (status, body) = http_get(&gw_addr, "/balance/7").unwrap();
+        assert_eq!(status, 200, "M-26: gateway must fail over from truncated upstream #1 to healthy #2: {body}");
+        assert!(body.contains("1234"), "M-26: expected body from upstream #2, got: {body}");
+
+        gw.stop();
+        servers_running.store(false, Ordering::Relaxed);
+        let _ = bad_handle.join();
+        let _ = good_handle.join();
     }
 }
