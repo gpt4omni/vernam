@@ -32,8 +32,10 @@ use crate::ots_sig::{
     OtsPublicKey, OtsSignature, SignedTx, SpentLeafRegistry, TxDomain,
     uss_share_enrollment_message, verify_ots_signature,
 };
+#[cfg(test)]
+use crate::pop_mining::DEFAULT_CHALLENGE_SLOT_COUNT;
 use crate::pop_mining::{
-    BeaconPairingSchedule, BeaverTriple, BilateralDeliveryReceipt, DEFAULT_CHALLENGE_SLOT_COUNT,
+    BeaconPairingSchedule, BeaverTriple, BilateralDeliveryReceipt,
     PeerReceiptKey, PopAuditor, PopChallenge, PopCommitment, PopProof, PopReplayRegistry,
     QkdTelemetry, compute_beaver_sha3_root, compute_pages_sha3_root, sha3_page_digest,
     verify_pop_difficulty,
@@ -169,6 +171,15 @@ pub fn devnet_genesis_validator_pubkeys(num_validators: usize) -> Vec<HashOtsPub
     (0..num_validators as u64)
         .map(|vid| devnet_genesis_validator_key(vid).public_key())
         .collect()
+}
+
+/// Returns `true` if `pk` matches the publicly derivable devnet genesis validator key for its
+/// `validator_id` (H-31: strictly rejected in hardened mainnet modes).
+pub fn is_devnet_genesis_validator_pubkey(pk: &HashOtsPublicKey) -> bool {
+    let dev_pk = devnet_genesis_validator_key(pk.validator_id).public_key();
+    pk.tree_height == dev_pk.tree_height
+        && pk.pub_seed == dev_pk.pub_seed
+        && pk.merkle_root == dev_pk.merkle_root
 }
 
 /// Canonical 41-byte (82 lowercase hex chars) encoding of a [`HashOtsPublicKey`]:
@@ -1152,7 +1163,7 @@ impl AccountAuthKeyBook {
 // 2. Thread-Safe Testnet State Orchestrating All Vernam Engines
 // ============================================================================
 
-/// Metadata tracked for an external peer announced to [`TestnetServer`] (M-23).
+/// Metadata tracked for an external peer announced to [`TestnetServer`] (M-23, H-29).
 #[derive(Debug, Clone)]
 pub struct ExternalPeerRecord {
     pub node_id: u64,
@@ -1161,6 +1172,9 @@ pub struct ExternalPeerRecord {
     pub qber: f64,
     /// `false` until outbound reachability verification succeeds (mirrors `P2pNode` H-22).
     pub verified_healthy: bool,
+    /// Permanently stored canonical resolved `IpAddr` so subnet diversity checks never fall back
+    /// to raw hostname strings on `peer_ip_cache` expiry or eviction (H-29).
+    pub resolved_ip: Option<IpAddr>,
 }
 
 /// Live state for a Vernam (`VRNM`) testnet node holding all information-theoretically secure
@@ -1184,9 +1198,9 @@ pub struct TestnetState {
     /// Per-account single-use Carter-Wegman authentication key book (`F_(2^127 - 1)`).
     pub auth_keys: AccountAuthKeyBook,
     /// Pending remote PoP commit/challenge sessions keyed by `validator_id`:
-    /// `(epoch, beacon_gamma, expected_counterparty, commitment, challenge, peer_key)`.
+    /// `(epoch, pairing_gamma, challenge_beacon_gamma, expected_counterparty, commitment, challenge, peer_key)` (C-14).
     pub pending_pop_commits:
-        BTreeMap<u64, (u64, u128, u64, PopCommitment, PopChallenge, PeerReceiptKey)>,
+        BTreeMap<u64, (u64, u128, u128, u64, PopCommitment, PopChallenge, PeerReceiptKey)>,
     /// Remaining faucet treasury budget in `vern`, initialized strictly from genesis supply
     /// minted inside `TokenomicsEngine` and decremented by BOTH Express and Shielded faucet mints.
     pub faucet_treasury_remaining_vern: u64,
@@ -1516,6 +1530,7 @@ impl TestnetState {
         let mut restored_auth_keys = AccountAuthKeyBook::default();
         let mut restored_used_commit_digests: BTreeSet<[u8; 32]> = BTreeSet::new();
         let mut restored_used_submit_digests: BTreeSet<[u8; 32]> = BTreeSet::new();
+        let mut restored_seen_fraud_proof_ids: BTreeSet<Digest32> = BTreeSet::new();
         let mut spent_leaf_registry = SpentLeafRegistry::default();
         let mut uss_verifier_store =
             UssVerifierKeyStore::new(1).expect("valid verifier_x = 1 for TestnetState");
@@ -1555,6 +1570,7 @@ impl TestnetState {
             }
             restored_used_commit_digests = aux.used_pop_commit_digests;
             restored_used_submit_digests = aux.used_pop_submit_digests;
+            restored_seen_fraud_proof_ids = aux.seen_fraud_proof_ids;
         }
 
         // H-21 & M-19: Complete WAL delta replay after the latest snapshot (balances, nonces,
@@ -1751,7 +1767,7 @@ impl TestnetState {
             address_balances: restored_address_balances,
             chain_id: Network::Testnet.chain_id(),
             persisted_equivocations: restored_equivocations,
-            seen_fraud_proof_ids: BTreeSet::new(),
+            seen_fraud_proof_ids: restored_seen_fraud_proof_ids,
             difficulty_controller,
             persisted_spent_leaves: restored_spent_leaves,
             persisted_uss_shares: restored_uss_shares,
@@ -1883,41 +1899,93 @@ impl TestnetState {
         }
     }
 
-    /// Replace the validator public-key registry with explicit operator-provided keys (`C-13`).
+    /// Replace the validator public-key registry with explicit operator-provided keys (`C-13`, `H-30`, `H-31`).
     pub fn set_validator_pubkeys(&mut self, keys: Vec<HashOtsPublicKey>) -> Result<(), String> {
         if keys.is_empty() {
             return Err("validator public key registry must not be empty".to_string());
         }
+        if self.hardened_mode {
+            for pk in &keys {
+                if is_devnet_genesis_validator_pubkey(pk) {
+                    return Err(format!(
+                        "H-31: hardened mode forbids publicly derivable devnet genesis validator key for validator_id {}",
+                        pk.validator_id
+                    ));
+                }
+            }
+        }
         let mut reg = ValidatorAuthRegistry::new();
         for pk in keys {
             reg.register_public_key(pk);
+        }
+        let committee_ids: BTreeSet<u64> = reg.ots_keys.keys().copied().collect();
+        // H-30: Resize FinalityGuard to the actual committee size whenever N >= 4 so BFT quorum
+        // (2f + 1) and safety-freeze threshold (>f) match the configured validator set!
+        if committee_ids.len() >= 4 {
+            let old_checkpoints: Vec<SubjectiveCheckpoint> =
+                self.finality_guard.checkpoints().values().cloned().collect();
+            let old_freeze = self.finality_guard.freeze_status();
+            let mut resized = FinalityGuard::new(committee_ids.len(), DEFAULT_MAX_REORG_DEPTH)
+                .map_err(|e| format!("H-30: failed to resize FinalityGuard to N={}: {e}", committee_ids.len()))?;
+            resized.set_chain_id(self.chain_id);
+            resized.set_active_committee(committee_ids);
+            for cp in old_checkpoints {
+                resized.restore_locked_checkpoint(cp);
+            }
+            if old_freeze.frozen || !old_freeze.slashed_equivocators.is_empty() {
+                resized.restore_safety_freeze(
+                    old_freeze.slashed_equivocators,
+                    old_freeze.reason,
+                    old_freeze.frozen,
+                );
+            }
+            self.finality_guard = resized;
+        } else {
+            self.finality_guard.set_active_committee(committee_ids);
         }
         self.validator_auth_registry = reg;
         self.validator_keys_explicit = true;
         Ok(())
     }
 
-    /// Enable hardened production decentralization mode on this node state:
-    /// disables custodial server-side keygen, devnet `/faucet`, manual `/epoch/refresh`,
+    /// Enable hardened production decentralization mode on this node state (`H-31`):
+    /// fails closed unless explicit non-devnet operator validator public keys were installed via
+    /// `set_validator_pubkeys`, clearing any publicly derivable devnet genesis keys on failure.
+    /// Disables custodial server-side keygen, devnet `/faucet`, manual `/epoch/refresh`,
     /// hides `peer_key_r`/`peer_key_s` in `/pop/commit`, and requires authenticated validator
     /// signatures before any PoP submission or slashing can occur.
-    pub fn enable_hardened_mode(&mut self) {
-        self.hardened_mode = true;
-        self.allow_dev_faucet = false;
-        self.allow_dev_epoch_refresh = false;
-    }
-
-    /// Strict fail-closed hardened startup gate (C-13): refuses to activate hardened mode unless
-    /// explicit operator validator public keys were loaded via `set_validator_pubkeys`.
-    pub fn enable_hardened_mode_strict(&mut self) -> Result<(), String> {
+    pub fn enable_hardened_mode(&mut self) -> Result<(), String> {
         if !self.validator_keys_explicit || self.validator_auth_registry.ots_keys.is_empty() {
+            // H-31: Never leave publicly derivable devnet keys active when hardening is requested.
+            self.validator_auth_registry = ValidatorAuthRegistry::new();
             return Err(
-                "C-13: hardened mode requires explicit validator public keys (--validator-keys / VRNM_VALIDATOR_KEYS_FILE)"
+                "H-31: hardened mode requires explicit non-devnet validator public keys (--validator-keys / set_validator_pubkeys)"
                     .to_string(),
             );
         }
-        self.enable_hardened_mode();
+        let offending_devnet_vid = self
+            .validator_auth_registry
+            .ots_keys
+            .values()
+            .find(|pk| is_devnet_genesis_validator_pubkey(pk))
+            .map(|pk| pk.validator_id);
+        if let Some(vid) = offending_devnet_vid {
+            self.validator_auth_registry = ValidatorAuthRegistry::new();
+            self.validator_keys_explicit = false;
+            return Err(format!(
+                "H-31: hardened mode rejects publicly derivable devnet genesis validator key for validator_id {vid}"
+            ));
+        }
+        self.hardened_mode = true;
+        self.allow_dev_faucet = false;
+        self.allow_dev_epoch_refresh = false;
         Ok(())
+    }
+
+    /// Strict fail-closed hardened startup gate (C-13, H-31): delegates directly to
+    /// [`Self::enable_hardened_mode`].
+    pub fn enable_hardened_mode_strict(&mut self) -> Result<(), String> {
+        self.enable_hardened_mode()
     }
 
     /// Persist the current node state crash-atomically across `chain.snap` and `aux_state.bin`
@@ -1988,9 +2056,12 @@ impl TestnetState {
                 + auth_keys_bytes.len()
                 + self.address_balances.len() * 40
                 + self.persisted_spent_leaves.len() * 68
-                + (self.used_pop_commit_digests.len() + self.used_pop_submit_digests.len()) * 32,
+                + (self.used_pop_commit_digests.len()
+                    + self.used_pop_submit_digests.len()
+                    + self.seen_fraud_proof_ids.len())
+                    * 32,
         );
-        out.extend_from_slice(b"VTNAUX04");
+        out.extend_from_slice(b"VTNAUX05");
         out.extend_from_slice(&bound_snapshot_epoch.to_le_bytes());
         out.extend_from_slice(&bound_blocks_finalized.to_le_bytes());
         out.extend_from_slice(&bound_snapshot_commitment);
@@ -2040,6 +2111,12 @@ impl TestnetState {
         }
         out.extend_from_slice(&(auth_keys_bytes.len() as u32).to_le_bytes());
         out.extend_from_slice(&auth_keys_bytes);
+        // M-23: Persist seen_fraud_proof_ids inside MAC-authenticated aux_state.bin so replaying
+        // historical EquivocationProofs after restart can never repeatedly slash a validator.
+        out.extend_from_slice(&(self.seen_fraud_proof_ids.len() as u32).to_le_bytes());
+        for pid in &self.seen_fraud_proof_ids {
+            out.extend_from_slice(pid);
+        }
         out
     }
 
@@ -3526,12 +3603,15 @@ pub fn pop_http_submit_sign_bytes(
     sha3_256(&submit_preimage)
 }
 
-/// Extract a `/24` (IPv4) or `/48` (IPv6) eclipse-defense subnet key for `addr`, resolving DNS
-/// hostnames to canonical IPs before bucketing (H-31) and returning `None` for loopback.
-fn peer_subnet_key(addr: &str) -> Option<PeerSubnetKey> {
+/// Extract a `/24` (IPv4) or `/48` (IPv6) eclipse-defense subnet key for `addr`, preferring the
+/// permanently stored `resolved_ip` (H-29) so `peer_ip_cache` TTL expiry or eviction can never
+/// downgrade a peer to a raw hostname string.
+fn peer_subnet_key_with_ip(addr: &str, resolved_ip: Option<IpAddr>) -> Option<PeerSubnetKey> {
     let (host, _) = parse_peer_host_port(addr).ok()?;
-    // M-15: Non-blocking literal/cached IP lookup (never block on DNS inside global state lock).
-    if let Some(ip) = crate::p2p_mesh::cached_or_literal_peer_ip(addr) {
+    let ip_opt = resolved_ip
+        .map(crate::p2p_mesh::canonicalize_ip)
+        .or_else(|| crate::p2p_mesh::cached_or_literal_peer_ip(addr));
+    if let Some(ip) = ip_opt {
         return match ip {
             IpAddr::V4(v4) => {
                 if v4.is_loopback() {
@@ -3733,16 +3813,23 @@ struct DecodedTestnetAuxState {
     used_pop_commit_digests: BTreeSet<[u8; 32]>,
     used_pop_submit_digests: BTreeSet<[u8; 32]>,
     auth_keys: Option<AccountAuthKeyBook>,
+    seen_fraud_proof_ids: BTreeSet<Digest32>,
 }
 
 fn decode_testnet_aux_state(bytes: &[u8]) -> Result<DecodedTestnetAuxState, String> {
     if bytes.len() < 8 + 8 + 8 + 32 {
         return Err("invalid aux_state.bin length".to_string());
     }
-    // M-19: Strict fail-closed sequence-bound VTNAUX04 format only (no unsequenced legacy bypass).
-    if &bytes[0..8] != b"VTNAUX04" {
-        return Err("invalid aux_state.bin magic (expected sequence-bound VTNAUX04)".to_string());
-    }
+    // M-19 & M-23: Strict fail-closed sequence-bound VTNAUX05/VTNAUX04 format only.
+    let has_seen_fraud_ids = match &bytes[0..8] {
+        b"VTNAUX05" => true,
+        b"VTNAUX04" => false,
+        _ => {
+            return Err(
+                "invalid aux_state.bin magic (expected sequence-bound VTNAUX05)".to_string(),
+            );
+        }
+    };
     let mut off = 8usize;
     let read_u32 = |o: &mut usize| -> Result<u32, String> {
         if *o + 4 > bytes.len() {
@@ -3871,6 +3958,18 @@ fn decode_testnet_aux_state(bytes: &[u8]) -> Result<DecodedTestnetAuxState, Stri
         AccountAuthKeyBook::from_bytes(ak_slice)
             .map_err(|e| format!("failed to restore AccountAuthKeyBook: {e}"))?,
     );
+    let mut seen_fraud_proof_ids = BTreeSet::new();
+    if has_seen_fraud_ids {
+        let fraud_cnt = read_u32(&mut off)? as usize;
+        if fraud_cnt > 16_384 {
+            return Err("aux_state.bin seen_fraud_proof_ids exceeds cap".to_string());
+        }
+        for _ in 0..fraud_cnt {
+            let mut pid = [0u8; 32];
+            pid.copy_from_slice(read_slice(&mut off, 32)?);
+            seen_fraud_proof_ids.insert(pid);
+        }
+    }
 
     if off != bytes.len() {
         return Err("trailing bytes in aux_state.bin".to_string());
@@ -3892,6 +3991,7 @@ fn decode_testnet_aux_state(bytes: &[u8]) -> Result<DecodedTestnetAuxState, Stri
         used_pop_commit_digests,
         used_pop_submit_digests,
         auth_keys,
+        seen_fraud_proof_ids,
     })
 }
 
@@ -4560,36 +4660,41 @@ impl TestnetServer {
                 let node_id = parse_json_u64(&req.body, "node_id").unwrap_or(100);
                 let height = parse_json_u64(&req.body, "height").unwrap_or(0);
                 let pop_score = parse_json_u64(&req.body, "pop_score").unwrap_or(100);
-                // M-15: Resolve and cache DNS IP OUTSIDE global state Mutex lock so slow/malicious
-                // DNS lookups can NEVER stall the entire node!
+                // H-35: NEVER call blocking `to_socket_addrs()` on an HTTP worker thread!
+                // Accept literal IPs, non-hardened `localhost`, or already-cached DNS entries only.
                 let pre_resolved_ip = host
                     .parse::<IpAddr>()
                     .ok()
                     .map(crate::p2p_mesh::canonicalize_ip)
-                    .or_else(|| crate::p2p_mesh::resolve_peer_ip(trimmed));
+                    .or_else(|| crate::p2p_mesh::cached_or_literal_peer_ip(trimmed))
+                    .or_else(|| {
+                        if host.eq_ignore_ascii_case("localhost") {
+                            Some(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
+                        } else {
+                            None
+                        }
+                    });
+                let Some(resolved_ip) = pre_resolved_ip else {
+                    return HttpResponse::err_json(
+                        400,
+                        "Bad Request",
+                        "H-35: /p2p/announce requires a literal IP address or pre-resolved cached host (blocking DNS disabled on HTTP worker thread)",
+                    );
+                };
                 let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
                 if guard.hardened_mode {
-                    let Some(ip) = pre_resolved_ip else {
-                        return HttpResponse::err_json(
-                            400,
-                            "Bad Request",
-                            "SSRF protection: failed to resolve peer hostname in hardened mode",
-                        );
-                    };
-                    if crate::p2p_node::is_ssrf_blocked_ip_with_policy(ip, true) {
+                    if crate::p2p_node::is_ssrf_blocked_ip_with_policy(resolved_ip, true) {
                         return HttpResponse::err_json(
                             400,
                             "Bad Request",
                             "SSRF protection: private/loopback/metadata IP blocked in hardened mode",
                         );
                     }
-                } else if let Some(ip) = pre_resolved_ip
-                    && crate::p2p_node::is_ssrf_blocked_ip(ip)
-                {
+                } else if crate::p2p_node::is_ssrf_blocked_ip(resolved_ip) {
                     return HttpResponse::err_json(
                         400,
                         "Bad Request",
-                        "SSRF protection: hostname resolved to blocked metadata/link-local IP",
+                        "SSRF protection: peer resolved to blocked metadata/link-local IP",
                     );
                 }
                 let self_adv = std::env::var("VRNM_ADVERTISE")
@@ -4612,11 +4717,16 @@ impl TestnetServer {
                             "external peer table full",
                         );
                     }
-                    if let Some(subnet) = peer_subnet_key(&norm_key) {
+                    // H-29: Derive subnet diversity keys from each peer's permanently stored
+                    // `resolved_ip` so peer_ip_cache TTL expiry/eviction can never bypass caps!
+                    if let Some(subnet) = peer_subnet_key_with_ip(&norm_key, Some(resolved_ip)) {
                         let same_subnet_count = guard
                             .external_peers
-                            .keys()
-                            .filter(|k| peer_subnet_key(k).as_ref() == Some(&subnet))
+                            .iter()
+                            .filter(|(k, rec)| {
+                                peer_subnet_key_with_ip(k, rec.resolved_ip).as_ref()
+                                    == Some(&subnet)
+                            })
                             .count();
                         if same_subnet_count >= MAX_PEERS_PER_SUBNET {
                             return HttpResponse::err_json(
@@ -4636,6 +4746,7 @@ impl TestnetServer {
                             pop_score,
                             qber: 0.0,
                             verified_healthy: false,
+                            resolved_ip: Some(resolved_ip),
                         },
                     );
                     guard.push_event(format!("P2P PEER JOINED (unverified): node #{node_id} ({trimmed})"));
@@ -4667,18 +4778,51 @@ impl TestnetServer {
                 let auth_tag_str_opt = parse_json_str(&req.body, "auth_tag");
 
                 let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                // H-34: Enforce Emergency Safety Freeze FIRST on ALL /account/register paths.
+                if guard.finality_guard.is_safety_frozen() {
+                    return HttpResponse::err_json(
+                        503,
+                        "Service Unavailable",
+                        "EMERGENCY SAFETY FREEZE active: refusing POST /account/register",
+                    );
+                }
                 if let Err(e) = guard.validate_account_id(account_id) {
                     return HttpResponse::err_json(400, "Bad Request", &e);
                 }
 
+                let already_registered = guard.auth_keys.is_registered(account_id);
+                let has_express = guard.bft.validators[0].ledger.balance_of(account_id) > 0;
+                let has_shielded = guard
+                    .shielded_ledger
+                    .reconstruct_balance(account_id as usize)
+                    .unwrap_or(0)
+                    > 0;
+                let has_nonce = guard.sender_nonces.get(&account_id).copied().unwrap_or(0) > 0;
+
                 // Non-custodial offline keygen commitment registration (zero secret keys sent to node).
-                // H-28: Reject unauthenticated `ots_root` overwrite on an already-registered account!
+                // H-28 & H-34: Execute strictly AFTER safety-freeze, existing CW-MAC registration,
+                // and existing balance/nonce checks so unauthenticated callers can NEVER squat on
+                // funded accounts or lock out active CW-MAC accounts!
                 if let Some(ots_root_hex) = ots_root_opt {
                     if guard.auth_commitments.contains_key(&account_id) {
                         return HttpResponse::err_json(
                             409,
                             "Conflict",
                             "account_id already has a registered ots_root commitment; unauthenticated overwrite forbidden",
+                        );
+                    }
+                    if already_registered {
+                        return HttpResponse::err_json(
+                            409,
+                            "Conflict",
+                            "H-34: account_id already has registered CW-MAC keys; unauthenticated ots_root lockout forbidden",
+                        );
+                    }
+                    if has_express || has_shielded || has_nonce {
+                        return HttpResponse::err_json(
+                            409,
+                            "Conflict",
+                            "H-34: cannot claim unauthenticated ots_root on an account with existing balance or nonce",
                         );
                     }
                     // L-21: Strict 64-char ASCII hex validation (no `.filter_map` silent drop!).
@@ -4732,17 +4876,9 @@ impl TestnetServer {
                     );
                 }
 
-                let already_registered = guard.auth_keys.is_registered(account_id);
                 if !already_registered {
                     // C-24: Reject unauthenticated initial CW-MAC claim on an already-funded or
                     // previously active account (non-zero balance or nonce).
-                    let has_express = guard.bft.validators[0].ledger.balance_of(account_id) > 0;
-                    let has_shielded = guard
-                        .shielded_ledger
-                        .reconstruct_balance(account_id as usize)
-                        .unwrap_or(0)
-                        > 0;
-                    let has_nonce = guard.sender_nonces.get(&account_id).copied().unwrap_or(0) > 0;
                     if has_express || has_shielded || has_nonce {
                         return HttpResponse::err_json(
                             409,
@@ -5098,7 +5234,7 @@ impl TestnetServer {
                 }
                 // C-02: Prevent replaying or overwriting an already-pending PoP commitment session
                 // for the same `(validator_id, epoch)`.
-                if let Some((pending_ep, _, _, _, _, _)) =
+                if let Some((pending_ep, _, _, _, _, _, _)) =
                     guard.pending_pop_commits.get(&validator_id)
                     && *pending_ep == epoch
                 {
@@ -5139,36 +5275,6 @@ impl TestnetServer {
                     );
                 };
 
-                let challenge = match PopAuditor::issue_beacon_challenge(
-                    validator_id,
-                    epoch,
-                    beacon_gamma,
-                    DEFAULT_CHALLENGE_SLOT_COUNT,
-                ) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        return HttpResponse::err_json(
-                            500,
-                            "Internal Server Error",
-                            &format!("failed to issue beacon PoP challenge: {e}"),
-                        );
-                    }
-                };
-                let peer_key = PeerReceiptKey::generate();
-                let challenge_r = challenge.challenge_r;
-                let sample_mask_s = challenge.sample_mask_s;
-                let batch_mask_s = challenge.batch_mask_s;
-                let slots_mask_s = challenge.slots_mask_s;
-                let beaver_slot_index = challenge.beaver_slot_index;
-                let mut slots_json = String::from("[");
-                for (i, &idx) in challenge.pad_slot_indices.iter().enumerate() {
-                    if i > 0 {
-                        slots_json.push(',');
-                    }
-                    slots_json.push_str(&(idx as u64).to_string());
-                }
-                slots_json.push(']');
-
                 // C-06: Remove `commit_epoch_claimed != 0` exemption; epoch MUST match active epoch!
                 if commit_epoch_claimed != epoch {
                     return HttpResponse::err_json(
@@ -5178,8 +5284,8 @@ impl TestnetServer {
                     );
                 }
 
-                // C-06 & C-13: ALWAYS cryptographically authenticate /pop/commit against
-                // `validator_auth_registry` (strict fail-closed; zero unauthenticated bypass!).
+                // C-06, C-13 & C-14: ALWAYS cryptographically authenticate /pop/commit BEFORE
+                // revealing the post-commit challenge beacon randomness!
                 {
                     let commit_msg = pop_http_commit_sign_bytes(
                         validator_id,
@@ -5231,12 +5337,50 @@ impl TestnetServer {
                     beaver_commitment,
                 };
 
+                // C-14: Generate fresh post-commit `challenge_beacon_gamma != beacon_gamma` STRICTLY
+                // AFTER the signed `PopCommitment` is authenticated and locked, and bind `PopChallenge`
+                // deterministically to BOTH `challenge_beacon_gamma` AND `commitment`!
+                let challenge_beacon_gamma = loop {
+                    let g = crate::field::random_nonzero_field_elem();
+                    if g != beacon_gamma {
+                        break g;
+                    }
+                };
+                let challenge = match PopAuditor::issue_beacon_challenge_for_commitment(
+                    &commitment,
+                    challenge_beacon_gamma,
+                ) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        return HttpResponse::err_json(
+                            500,
+                            "Internal Server Error",
+                            &format!("failed to issue commitment-bound PoP challenge: {e}"),
+                        );
+                    }
+                };
+                let peer_key = PeerReceiptKey::generate();
+                let challenge_r = challenge.challenge_r;
+                let sample_mask_s = challenge.sample_mask_s;
+                let batch_mask_s = challenge.batch_mask_s;
+                let slots_mask_s = challenge.slots_mask_s;
+                let beaver_slot_index = challenge.beaver_slot_index;
+                let mut slots_json = String::from("[");
+                for (i, &idx) in challenge.pad_slot_indices.iter().enumerate() {
+                    if i > 0 {
+                        slots_json.push(',');
+                    }
+                    slots_json.push_str(&(idx as u64).to_string());
+                }
+                slots_json.push(']');
+
                 let current_diff = guard.difficulty_controller.current_difficulty();
                 guard.pending_pop_commits.insert(
                     validator_id,
                     (
                         epoch,
                         beacon_gamma,
+                        challenge_beacon_gamma,
                         expected_counterparty,
                         commitment,
                         challenge,
@@ -5327,6 +5471,7 @@ impl TestnetServer {
                 let Some((
                     session_epoch,
                     _gamma,
+                    _challenge_gamma,
                     expected_counterparty,
                     commitment,
                     _challenge,
@@ -5615,7 +5760,7 @@ impl TestnetServer {
                 let Some((committed_pages, committed_triples)) = guard
                     .pending_pop_commits
                     .get(&validator_id)
-                    .map(|(_, _, _, c, _, _)| (c.pad_pages_mined, c.beaver_triples_mined))
+                    .map(|(_, _, _, _, c, _, _)| (c.pad_pages_mined, c.beaver_triples_mined))
                 else {
                     return HttpResponse::err_json(
                         400,
@@ -5692,6 +5837,7 @@ impl TestnetServer {
                 let Some((
                     session_epoch,
                     beacon_gamma,
+                    challenge_beacon_gamma,
                     expected_counterparty,
                     commitment,
                     challenge,
@@ -5799,6 +5945,7 @@ impl TestnetServer {
                             (
                                 session_epoch,
                                 beacon_gamma,
+                                challenge_beacon_gamma,
                                 expected_counterparty,
                                 commitment,
                                 challenge,
@@ -5822,6 +5969,7 @@ impl TestnetServer {
                         (
                             session_epoch,
                             beacon_gamma,
+                            challenge_beacon_gamma,
                             expected_counterparty,
                             commitment,
                             challenge,
@@ -5849,6 +5997,7 @@ impl TestnetServer {
                         (
                             session_epoch,
                             beacon_gamma,
+                            challenge_beacon_gamma,
                             expected_counterparty,
                             commitment,
                             challenge,
@@ -5872,9 +6021,13 @@ impl TestnetServer {
                     Some(&peer_receipt),
                     Some(&peer_key),
                     &schedule,
+                    challenge_beacon_gamma,
                     &mut guard.pop_replay_registry,
                 ) {
-                    Ok(receipt) => {
+                    Ok(mut receipt) => {
+                        // H-41: Populate liveness strictly from server-verified epoch state.
+                        receipt.contribution.blocks_finalized = guard.express_txs.max(1);
+                        receipt.contribution.pss_refreshes_completed = 1;
                         let reward_before = guard
                             .tokenomics
                             .vault(receipt.validator_id)
@@ -5900,7 +6053,7 @@ impl TestnetServer {
                         guard.current_epoch_beacon = None;
                         guard
                             .pending_pop_commits
-                            .retain(|_, (ep, _, _, _, _, _)| *ep > settlement.epoch);
+                            .retain(|_, (ep, _, _, _, _, _, _)| *ep > settlement.epoch);
 
                         // Update LWMA-1 network difficulty on every verified PoP round (H-28).
                         let now_ts = now_unix_secs();
@@ -6305,6 +6458,22 @@ impl TestnetServer {
                 zeroize_slice(&mut qkd_res.bob_key);
 
                 let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                // L-11: Re-check safety freeze and allow_dev_epoch_refresh after re-acquiring the
+                // mutex (a concurrent fraud proof or hardening transition may have occurred during QKD).
+                if guard.finality_guard.is_safety_frozen() {
+                    return HttpResponse::err_json(
+                        503,
+                        "Service Unavailable",
+                        "chain halted under Emergency Safety Freeze; /epoch/refresh suspended",
+                    );
+                }
+                if !guard.allow_dev_epoch_refresh {
+                    return HttpResponse::err_json(
+                        403,
+                        "Forbidden",
+                        "manual /epoch/refresh is disabled in hardened mode; epochs advance autonomously via verified consensus/PoP",
+                    );
+                }
                 match guard.apply_epoch_refresh_with_qkd(qber, qkd_sifted_bits, decoy_yield_ratio)
                 {
                     Ok(rcpt) => HttpResponse::ok_json(format!(
@@ -6744,6 +6913,10 @@ impl TestnetServer {
                 }
 
                 // Path B: Legacy u32 self-verifying envelope with persisted nullifier replay check.
+                // M-27: Enforce Bearer API auth on legacy CW-MAC Path B (matching /tx/express & /tx/shielded).
+                if let Err(resp) = check_api_auth(req) {
+                    return resp;
+                }
                 let Some(sender_u64) = parse_json_u64(&req.body, "sender") else {
                     return HttpResponse::err_json(400, "Bad Request", "missing 'signed_tx_hex' or integer 'sender'");
                 };
@@ -8921,9 +9094,18 @@ mod tests {
         };
 
         let mut st = TestnetState::new(cfg.clone()).expect("init hardened testnet");
-        st.enable_hardened_mode();
-        let k0 = HashOtsValidatorKey::from_seed(0, [0xA0; 32]);
-        st.validator_auth_registry.register_public_key(k0.public_key());
+        let k0 = HashOtsValidatorKey::from_seed_with_height(0, [0xA0; 32], 5);
+        let k1 = HashOtsValidatorKey::from_seed_with_height(1, [0xA1; 32], 4);
+        let k2 = HashOtsValidatorKey::from_seed_with_height(2, [0xA2; 32], 4);
+        let k3 = HashOtsValidatorKey::from_seed_with_height(3, [0xA3; 32], 4);
+        st.set_validator_pubkeys(vec![
+            k0.public_key(),
+            k1.public_key(),
+            k2.public_key(),
+            k3.public_key(),
+        ])
+        .expect("set explicit 4-validator operator committee");
+        st.enable_hardened_mode().expect("enable hardened mode");
         st.finality_guard
             .pin_checkpoint(SubjectiveCheckpoint {
                 height: 10,
@@ -9019,7 +9201,9 @@ mod tests {
         // 4. Anonymous attacker attempting to slash honest V0 via forged /pop/submit gets 401
         //    with ZERO vern slashed from V0's bond!
         let bond_before = state.lock().unwrap().tokenomics.vault(0).unwrap().bond;
-        let fake_challenge = PopAuditor::issue_beacon_challenge(0, 0, 12345u128, 2).unwrap();
+        let fake_challenge =
+            PopAuditor::issue_beacon_challenge(0, 0, 12345u128, DEFAULT_CHALLENGE_SLOT_COUNT)
+                .unwrap();
         let fake_proof = PopMiner::answer_challenge(&mut batch0, &fake_challenge);
         let fake_rcpt = BilateralDeliveryReceipt::issue_from_peer_pages(
             0,
@@ -9365,8 +9549,8 @@ mod tests {
             {
                 let mut g = state.lock().unwrap();
                 let k0 = HashOtsValidatorKey::from_seed(0, [0xB1; 32]);
-                g.validator_auth_registry.register_public_key(k0.public_key());
-                g.enable_hardened_mode();
+                g.set_validator_pubkeys(vec![k0.public_key()]).expect("set explicit k0");
+                g.enable_hardened_mode().expect("enable hardened mode");
                 // Trigger slash on validator 1 and trigger Emergency Safety Freeze!
                 let _ = g
                     .tokenomics
@@ -9469,9 +9653,9 @@ mod tests {
     #[test]
     fn test_c02_pop_duplicate_commit_and_pad_pages_tamper_zero_slash() {
         let mut st = TestnetState::new(TestnetConfig::default()).unwrap();
-        st.enable_hardened_mode();
         let k0 = crate::safety_finality::HashOtsValidatorKey::from_seed_with_height(0, [0x71; 32], 5);
-        st.validator_auth_registry.register_public_key(k0.public_key());
+        st.set_validator_pubkeys(vec![k0.public_key()]).expect("set explicit k0");
+        st.enable_hardened_mode().expect("enable hardened mode");
         let state = Arc::new(Mutex::new(st));
 
         let mut batch0 = PopMiner::mine_pad_batch(0, 8, 8).unwrap();
@@ -9520,7 +9704,7 @@ mod tests {
         let bond_before = state.lock().unwrap().tokenomics.vault(0).unwrap().bond;
         let challenge = {
             let g = state.lock().unwrap();
-            g.pending_pop_commits.get(&0).unwrap().4.clone()
+            g.pending_pop_commits.get(&0).unwrap().5.clone()
         };
         let proof = PopMiner::answer_challenge(&mut batch0, &challenge);
         let rcpt = BilateralDeliveryReceipt::issue_from_peer_pages(
@@ -9599,12 +9783,12 @@ mod tests {
     #[test]
     fn test_c06_pop_commit_mitm_digest_tamper_and_epoch_zero_rejected_without_slashing() {
         let mut st = TestnetState::new(TestnetConfig::default()).unwrap();
-        st.enable_hardened_mode();
         // Advance tokenomics epoch 0 -> 1 so active epoch is 1!
         let _ = st.tokenomics.settle_epoch();
         assert_eq!(st.tokenomics.current_epoch(), 1);
         let k0 = crate::safety_finality::HashOtsValidatorKey::from_seed_with_height(0, [0x77; 32], 5);
-        st.validator_auth_registry.register_public_key(k0.public_key());
+        st.set_validator_pubkeys(vec![k0.public_key()]).expect("set explicit k0");
+        st.enable_hardened_mode().expect("enable hardened mode");
         let state = Arc::new(Mutex::new(st));
 
         let batch = PopMiner::mine_pad_batch(0, 6, 6).unwrap();
@@ -9682,7 +9866,9 @@ mod tests {
 
         // 1. Hardened mode MUST block explicit (pad_id, r, s) registration AND legacy CW-MAC routes!
         let mut hard = TestnetState::new(TestnetConfig::default()).unwrap();
-        hard.enable_hardened_mode();
+        let k_hard = crate::safety_finality::HashOtsValidatorKey::from_seed_with_height(0, [0xC4; 32], 4);
+        hard.set_validator_pubkeys(vec![k_hard.public_key()]).unwrap();
+        hard.enable_hardened_mode().unwrap();
         let hard_arc = Arc::new(Mutex::new(hard));
         let r_val = random_nonzero_field_elem();
         let s_val = random_field_elem();
@@ -9813,7 +9999,12 @@ mod tests {
         assert_eq!(r_big_tx.status_code, 400, "H-34: oversized tx_id must return 400");
 
         // In hardened mode, legacy /uss/share Path B returns 403!
-        state.lock().unwrap().enable_hardened_mode();
+        {
+            let mut g = state.lock().unwrap();
+            let k_uss = crate::safety_finality::HashOtsValidatorKey::from_seed_with_height(0, [0xD4; 32], 4);
+            g.set_validator_pubkeys(vec![k_uss.public_key()]).unwrap();
+            g.enable_hardened_mode().unwrap();
+        }
         let r_hard_uss = TestnetServer::route_request(
             &state,
             &HttpRequest::post_json("/uss/share", r#"{"tx_id":"t1","share_hex":"abcd"}"#),
@@ -9914,14 +10105,28 @@ mod tests {
         );
         assert!(
             st_c13.enable_hardened_mode_strict().is_err(),
-            "C-13: hardened mode must fail closed unless explicit validator keys are loaded"
+            "C-13/H-31: hardened mode must fail closed unless explicit non-devnet validator keys are loaded"
         );
+        // H-31: Publicly derivable devnet genesis keys MUST also be rejected in hardened mode!
         st_c13
             .set_validator_pubkeys(dev_keys.clone())
-            .expect("set explicit keys");
+            .expect("set dev keys in non-hardened mode");
+        assert!(
+            st_c13.enable_hardened_mode().is_err(),
+            "H-31: hardened mode must reject publicly derivable devnet genesis keys"
+        );
+        let op_keys: Vec<HashOtsPublicKey> = (0..4u64)
+            .map(|vid| {
+                HashOtsValidatorKey::from_seed_with_height(vid, [0xC0 + vid as u8; 32], 4)
+                    .public_key()
+            })
+            .collect();
+        st_c13
+            .set_validator_pubkeys(op_keys)
+            .expect("set explicit non-devnet operator keys");
         st_c13
             .enable_hardened_mode_strict()
-            .expect("hardened mode succeeds once explicit keys are loaded");
+            .expect("hardened mode succeeds once explicit non-devnet keys are loaded");
 
         // --- 2. H-26: POST /tx/signed rejects amount == 0 and fee < min_fee, applies 20% burn,
         //              and POST /uss/share enforces 503 freeze + caps + burned-share pruning ---
@@ -10360,5 +10565,270 @@ mod tests {
             g.tokenomics.total_minted(),
             "L-14: exact supply conservation invariant must hold"
         );
+    }
+
+    #[test]
+    fn test_r7_h29_h30_h31_h34_h35_m23_l11_testnet_regressions() {
+        use crate::safety_finality::{
+            BlockHeader, EquivocationProof, HashOtsValidatorKey, QuorumCertificate, VotePhase,
+        };
+
+        // 1. H-30: Installing 10 validator pubkeys resizes FinalityGuard to N=10 (3-of-10 QC fails!).
+        let ten_keys: Vec<HashOtsValidatorKey> = (0..10u64)
+            .map(|vid| HashOtsValidatorKey::from_seed_with_height(vid, [0x60 + vid as u8; 32], 4))
+            .collect();
+        let ten_pks: Vec<HashOtsPublicKey> = ten_keys.iter().map(|k| k.public_key()).collect();
+        {
+            let mut st = TestnetState::new(TestnetConfig::default()).unwrap();
+            st.set_validator_pubkeys(ten_pks.clone()).unwrap();
+            let h1 = BlockHeader {
+                shard_id: 0,
+                height: 1,
+                view: 0,
+                epoch: 1,
+                proposer_id: 0,
+                timestamp_secs: 1_700_000_000,
+                prev_header_hash: [0u8; 32],
+                state_root: [0x11; 32],
+                tx_root: [0x22; 32],
+                nullifier_root: [0x33; 32],
+                validator_set_root: [0x44; 32],
+                total_minted: 0,
+                total_burned: 0,
+                circulating_supply: 0,
+            };
+            let msg = h1.vote_sign_bytes(VotePhase::Commit);
+            let qc_3 = QuorumCertificate {
+                height: 1,
+                view: 0,
+                phase: VotePhase::Commit,
+                header_hash: h1.header_hash(),
+                signatures: (0..3).map(|i| ten_keys[i].sign_message(&msg)).collect(),
+            };
+            let TestnetState {
+                finality_guard,
+                validator_auth_registry,
+                ..
+            } = &mut st;
+            assert!(
+                finality_guard
+                    .check_and_lock_header(&h1, &qc_3, validator_auth_registry)
+                    .is_err(),
+                "H-30: 3-of-10 QC must fail after FinalityGuard resizes to N=10"
+            );
+        }
+
+        // 2. H-31: enable_hardened_mode rejects both implicit devnet keys AND explicitly passed devnet keys!
+        {
+            let mut st = TestnetState::new(TestnetConfig::default()).unwrap();
+            assert!(st.enable_hardened_mode().is_err(), "H-31: default devnet keys must be rejected");
+            assert!(
+                st.validator_auth_registry.ots_keys.is_empty(),
+                "H-31: failed enable_hardened_mode must clear devnet keys"
+            );
+            st.set_validator_pubkeys(devnet_genesis_validator_pubkeys(4))
+                .unwrap();
+            assert!(
+                st.enable_hardened_mode().is_err(),
+                "H-31: explicit devnet genesis keys must also be rejected in hardened mode"
+            );
+        }
+
+        // 3. H-34: POST /account/register ots_root MUST reject funded accounts, already CW-MAC-registered
+        //    accounts, AND safety-frozen nodes!
+        {
+            let state = Arc::new(Mutex::new(TestnetState::new(TestnetConfig::default()).unwrap()));
+            // Fund account 2 without registering it.
+            state.lock().unwrap().faucet(2, 500, 0).unwrap();
+            let ots_hex = "cd".repeat(32);
+            let r_funded = TestnetServer::route_request(
+                &state,
+                &HttpRequest::post_json(
+                    "/account/register",
+                    format!("{{\"account_id\":2,\"ots_root\":\"{ots_hex}\"}}"),
+                ),
+            );
+            assert_eq!(
+                r_funded.status_code, 409,
+                "H-34: ots_root squatting on funded account must return 409: {}",
+                r_funded.body
+            );
+            // Register account 3 with CW-MAC first, then attempt ots_root lockout -> 409!
+            let r_cw = TestnetServer::route_request(
+                &state,
+                &HttpRequest::post_json("/account/register", r#"{"account_id":3,"count":2}"#),
+            );
+            assert_eq!(r_cw.status_code, 200);
+            let r_lockout = TestnetServer::route_request(
+                &state,
+                &HttpRequest::post_json(
+                    "/account/register",
+                    format!("{{\"account_id\":3,\"ots_root\":\"{ots_hex}\"}}"),
+                ),
+            );
+            assert_eq!(
+                r_lockout.status_code, 409,
+                "H-34: ots_root lockout on CW-MAC registered account must return 409: {}",
+                r_lockout.body
+            );
+            // Freeze node -> ots_root on fresh account 4 must return 503!
+            state.lock().unwrap().finality_guard.restore_safety_freeze(
+                [0u64, 1u64],
+                Some("H-34 freeze test".to_string()),
+                true,
+            );
+            let r_frozen = TestnetServer::route_request(
+                &state,
+                &HttpRequest::post_json(
+                    "/account/register",
+                    format!("{{\"account_id\":4,\"ots_root\":\"{ots_hex}\"}}"),
+                ),
+            );
+            assert_eq!(
+                r_frozen.status_code, 503,
+                "H-34: ots_root registration under safety freeze must return 503: {}",
+                r_frozen.body
+            );
+        }
+
+        // 4. H-29 & H-35: Uncached DNS hostname rejected immediately without blocking DNS,
+        //    and permanently stored resolved_ip enforces /24 eclipse cap!
+        {
+            let state = Arc::new(Mutex::new(TestnetState::new(TestnetConfig::default()).unwrap()));
+            let r_dns = TestnetServer::route_request(
+                &state,
+                &HttpRequest::post_json(
+                    "/p2p/announce",
+                    r#"{"addr":"nonexistent-r7-h35.invalid:8080","node_id":77}"#,
+                ),
+            );
+            assert_eq!(
+                r_dns.status_code, 400,
+                "H-35: uncached DNS hostname must be rejected non-blockingly with 400: {}",
+                r_dns.body
+            );
+            // Insert 4 peers in 203.0.113.0/24 under hostname keys with permanently stored resolved_ip,
+            // then announce a 5th peer in 203.0.113.0/24 -> MUST hit eclipse cap even with empty cache!
+            {
+                let mut g = state.lock().unwrap();
+                for i in 1..=MAX_PEERS_PER_SUBNET {
+                    g.external_peers.insert(
+                        format!("peer{i}.example.net:8080"),
+                        ExternalPeerRecord {
+                            node_id: i as u64,
+                            height: 0,
+                            pop_score: 100,
+                            qber: 0.0,
+                            verified_healthy: false,
+                            resolved_ip: Some(IpAddr::V4(std::net::Ipv4Addr::new(
+                                203, 0, 113, i as u8,
+                            ))),
+                        },
+                    );
+                }
+            }
+            let r_cap = TestnetServer::route_request(
+                &state,
+                &HttpRequest::post_json(
+                    "/p2p/announce",
+                    r#"{"addr":"203.0.113.99:8080","node_id":99}"#,
+                ),
+            );
+            assert_eq!(
+                r_cap.status_code, 400,
+                "H-29: permanently stored resolved_ip must enforce /24 eclipse cap: {}",
+                r_cap.body
+            );
+        }
+
+        // 5. M-23: seen_fraud_proof_ids persists across restart in aux_state.bin so replaying an
+        //    historical EquivocationProof returns duplicate and NEVER slashes validator again!
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "vernam_m23_fraud_persist_{}_{}",
+                std::process::id(),
+                random_field_elem() as u64
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let cfg = TestnetConfig {
+                bind_addr: "127.0.0.1:0".to_string(),
+                num_buckets: 4,
+                max_accounts: 64,
+                data_dir: Some(dir.clone()),
+            };
+            let op_keys: Vec<HashOtsValidatorKey> = (0..4u64)
+                .map(|vid| HashOtsValidatorKey::from_seed_with_height(vid, [0x70 + vid as u8; 32], 4))
+                .collect();
+            let op_pks: Vec<HashOtsPublicKey> = op_keys.iter().map(|k| k.public_key()).collect();
+
+            let ha = BlockHeader {
+                shard_id: 0,
+                height: 1,
+                view: 0,
+                epoch: 1,
+                proposer_id: 0,
+                timestamp_secs: 1_700_000_000,
+                prev_header_hash: [0u8; 32],
+                state_root: [0xAA; 32],
+                tx_root: [0x11; 32],
+                nullifier_root: [0x22; 32],
+                validator_set_root: [0x33; 32],
+                total_minted: 0,
+                total_burned: 0,
+                circulating_supply: 0,
+            };
+            let mut hb = ha.clone();
+            hb.state_root = [0xBB; 32];
+            let proof = EquivocationProof {
+                validator_id: 0,
+                height: 1,
+                view_a: 0,
+                view_b: 0,
+                phase: VotePhase::Commit,
+                phase_b: Some(VotePhase::Commit),
+                sig_a: op_keys[0].sign_message(&ha.vote_sign_bytes(VotePhase::Commit)),
+                sig_b: op_keys[0].sign_message(&hb.vote_sign_bytes(VotePhase::Commit)),
+                header_a: ha,
+                header_b: hb,
+            };
+            let proof_hex = hex_encode(&proof.to_compact_bytes().unwrap());
+            let body = format!("{{\"proof_hex\":\"{proof_hex}\"}}");
+
+            let bond_after_first = {
+                let mut st = TestnetState::new(cfg.clone()).unwrap();
+                st.set_validator_pubkeys(op_pks.clone()).unwrap();
+                let st_arc = Arc::new(Mutex::new(st));
+                let r1 = TestnetServer::route_request(
+                    &st_arc,
+                    &HttpRequest::post_json("/fraud/submit", body.clone()),
+                );
+                assert_eq!(r1.status_code, 200, "first fraud submit must succeed: {}", r1.body);
+                assert!(r1.body.contains("verified_and_slashed") || r1.body.contains("slashed"));
+                st_arc.lock().unwrap().tokenomics.vault(0).unwrap().bond
+            };
+
+            // Restart from disk and replay the exact same EquivocationProof -> MUST return duplicate!
+            {
+                let mut st2 = TestnetState::new(cfg).unwrap();
+                st2.set_validator_pubkeys(op_pks).unwrap();
+                let st2_arc = Arc::new(Mutex::new(st2));
+                let r2 = TestnetServer::route_request(
+                    &st2_arc,
+                    &HttpRequest::post_json("/fraud/submit", body),
+                );
+                assert_eq!(r2.status_code, 200, "replayed fraud submit: {}", r2.body);
+                assert!(
+                    r2.body.contains("\"status\":\"duplicate\""),
+                    "M-23: replayed fraud proof after restart must be deduplicated: {}",
+                    r2.body
+                );
+                assert_eq!(
+                    st2_arc.lock().unwrap().tokenomics.vault(0).unwrap().bond,
+                    bond_after_first,
+                    "M-23: replayed fraud proof after restart must NOT re-slash validator"
+                );
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

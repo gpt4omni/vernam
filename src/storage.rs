@@ -120,6 +120,8 @@ const DOMAIN_AUX_BLOB: u32 = 0x5652_4158; // "VRAX"
 const DOMAIN_SNAPSHOT_COMMIT: u32 = 0x5652_5343; // "VRSC"
 /// Post-rename monotonic high-water-mark commit record for auxiliary blobs (H-27).
 const DOMAIN_AUX_COMMIT: u32 = 0x5652_4143; // "VRAC"
+/// Post-fsync monotonic high-water-mark commit record for `chain.wal` (H-40).
+const DOMAIN_WAL_COMMIT: u32 = 0x5652_5743; // "VRWC"
 
 /// Version-2 auxiliary blob magic header (uses single-use rotating CW-MAC pads).
 const AUX_BLOB_MAGIC_V2: &[u8; 4] = b"VAX2";
@@ -263,36 +265,68 @@ impl StorageIntegrityKey {
 
     /// Load and verify an existing integrity keyfile from disk.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, StorageError> {
-        let mut raw = ZeroizeVec(fs::read(path.as_ref())?);
-        if raw.0.len() >= 8 && &raw.0[0..8] != KEYFILE_MAGIC {
-            return Err(StorageError::CorruptMagic);
+        let path = path.as_ref();
+        // L-12: Bound on-disk file length BEFORE reading into memory to prevent OOM on corrupted keyfiles.
+        let meta_len = fs::metadata(path)?.len();
+        if meta_len > KEYFILE_LEN as u64 {
+            return Err(StorageError::SizeLimitExceeded {
+                actual: meta_len.min(usize::MAX as u64) as usize,
+                max: KEYFILE_LEN,
+            });
         }
-        if raw.0.len() < KEYFILE_LEN {
+        if meta_len != KEYFILE_LEN as u64 {
+            // Read the small prefix (< KEYFILE_LEN) so wrong-magic files still report CorruptMagic.
+            let mut partial = ZeroizeVec(vec![0u8; meta_len as usize]);
+            let mut f = File::open(path)?;
+            let n = f.read(&mut partial.0)?;
+            if n >= 8 && &partial.0[0..8] != KEYFILE_MAGIC {
+                return Err(StorageError::CorruptMagic);
+            }
             return Err(StorageError::TruncatedRecord);
         }
-        if raw.0.len() > KEYFILE_LEN {
-            return Err(StorageError::CorruptFormat(format!(
-                "unexpected keyfile length {} (expected {KEYFILE_LEN})",
-                raw.0.len()
-            )));
+
+        let mut file = File::open(path)?;
+        let mut raw = [0u8; KEYFILE_LEN];
+        if let Err(err) = file.read_exact(&mut raw) {
+            zeroize_slice(&mut raw);
+            if err.kind() == io::ErrorKind::UnexpectedEof {
+                return Err(StorageError::TruncatedRecord);
+            }
+            return Err(err.into());
+        }
+        // Reject concurrent TOCTOU growth past KEYFILE_LEN.
+        let mut trailing = [0u8; 1];
+        if file.read(&mut trailing)? != 0 {
+            zeroize_slice(&mut raw);
+            return Err(StorageError::SizeLimitExceeded {
+                actual: KEYFILE_LEN + 1,
+                max: KEYFILE_LEN,
+            });
         }
 
-        let version = u32::from_be_bytes([raw.0[8], raw.0[9], raw.0[10], raw.0[11]]);
+        if &raw[0..8] != KEYFILE_MAGIC {
+            zeroize_slice(&mut raw);
+            return Err(StorageError::CorruptMagic);
+        }
+
+        let version = u32::from_be_bytes([raw[8], raw[9], raw[10], raw[11]]);
         if version != KEYFILE_VERSION {
+            zeroize_slice(&mut raw);
             return Err(StorageError::CorruptFormat(format!(
                 "unsupported keyfile version {version}"
             )));
         }
 
-        let r = u128::from_be_bytes(raw.0[12..28].try_into().unwrap());
-        let s = u128::from_be_bytes(raw.0[28..44].try_into().unwrap());
-        let stored_tag: [u8; MAC_TAG_BYTES] = raw.0[44..60].try_into().unwrap();
+        let r = u128::from_be_bytes(raw[12..28].try_into().unwrap());
+        let s = u128::from_be_bytes(raw[28..44].try_into().unwrap());
+        let stored_tag: [u8; MAC_TAG_BYTES] = raw[44..60].try_into().unwrap();
+        let header_slice: [u8; 12] = raw[0..12].try_into().unwrap();
+        zeroize_slice(&mut raw);
 
         let key = Self::from_parts(r, s)?;
-        if !key.verify_mac(DOMAIN_KEYFILE, version as u64, &raw.0[0..12], &stored_tag) {
+        if !key.verify_mac(DOMAIN_KEYFILE, version as u64, &header_slice, &stored_tag) {
             return Err(StorageError::CorruptIntegrityMac);
         }
-        zeroize_slice(&mut raw.0);
         Ok(key)
     }
 
@@ -475,6 +509,8 @@ pub struct RotatingCwStorageKey {
     max_aux_seq: HashMap<u64, u64>,
     /// Highest per-`file_id` aux blob seq ever allocated in `mac_pads.tape` (committed or uncommitted, H-27).
     max_allocated_aux_seq: HashMap<u64, u64>,
+    /// Committed per-`snapshot_epoch` WAL record count high-water mark (`seq + 1`, H-40).
+    max_wal_committed_count: HashMap<u64, u64>,
 }
 
 impl RotatingCwStorageKey {
@@ -497,6 +533,7 @@ impl RotatingCwStorageKey {
         let mut max_allocated_snapshot_epoch: u64 = 0;
         let mut max_aux_seq: HashMap<u64, u64> = HashMap::new();
         let mut max_allocated_aux_seq: HashMap<u64, u64> = HashMap::new();
+        let mut max_wal_committed_count: HashMap<u64, u64> = HashMap::new();
         let mut allocated_pads_count: u64 = 0;
 
         if !tape_path.exists() {
@@ -523,6 +560,7 @@ impl RotatingCwStorageKey {
                 max_allocated_snapshot_epoch,
                 max_aux_seq,
                 max_allocated_aux_seq,
+                max_wal_committed_count,
             });
         }
 
@@ -623,6 +661,11 @@ impl RotatingCwStorageKey {
                 if seq > *alloc_entry {
                     *alloc_entry = seq;
                 }
+            } else if domain == DOMAIN_WAL_COMMIT {
+                let entry = max_wal_committed_count.entry(epoch).or_insert(seq);
+                if seq > *entry {
+                    *entry = seq;
+                }
             } else if domain != DOMAIN_AUX_BLOB {
                 epoch_r.insert(epoch, r);
                 if epoch >= current_epoch {
@@ -681,6 +724,7 @@ impl RotatingCwStorageKey {
             max_allocated_snapshot_epoch,
             max_aux_seq,
             max_allocated_aux_seq,
+            max_wal_committed_count,
         })
     }
 
@@ -700,6 +744,12 @@ impl RotatingCwStorageKey {
     #[inline]
     pub fn max_aux_seq(&self, file_id: u64) -> Option<u64> {
         self.max_aux_seq.get(&file_id).copied()
+    }
+
+    /// Highest committed WAL record count (`next_wal_seq`) recorded in `mac_pads.tape` for `epoch` (H-40).
+    #[inline]
+    pub fn committed_wal_hwm(&self, epoch: u64) -> u64 {
+        self.max_wal_committed_count.get(&epoch).copied().unwrap_or(0)
     }
 
     /// Path to the `0600` pad tape file (`mac_pads.tape`).
@@ -771,6 +821,8 @@ impl RotatingCwStorageKey {
                 zeroize_u128(&mut r);
             }
         }
+        self.max_wal_committed_count
+            .retain(|&ep, _| ep >= keep_from_epoch);
         pruned
     }
 
@@ -787,8 +839,16 @@ impl RotatingCwStorageKey {
         let mut sorted_aux_hwm: Vec<(u64, u64)> =
             self.max_aux_seq.iter().map(|(&k, &v)| (k, v)).collect();
         sorted_aux_hwm.sort_unstable();
+        let mut sorted_wal_hwm: Vec<(u64, u64)> = self
+            .max_wal_committed_count
+            .iter()
+            .filter(|&(&ep, &cnt)| cnt > 0 && ep >= self.max_snapshot_epoch)
+            .map(|(&k, &v)| (k, v))
+            .collect();
+        sorted_wal_hwm.sort_unstable();
         let snap_commit_cnt = usize::from(self.max_snapshot_epoch > 0);
-        let total_records = sorted.len() + snap_commit_cnt + sorted_aux_hwm.len();
+        let total_records =
+            sorted.len() + snap_commit_cnt + sorted_aux_hwm.len() + sorted_wal_hwm.len();
 
         let mut buf = ZeroizeVec(Vec::with_capacity(
             MAC_PADS_HEADER_LEN + total_records * MAC_PADS_RECORD_LEN,
@@ -835,6 +895,25 @@ impl RotatingCwStorageKey {
             buf.0.extend_from_slice(&DOMAIN_AUX_COMMIT.to_be_bytes());
             buf.0.extend_from_slice(&file_id.to_be_bytes());
             buf.0.extend_from_slice(&seq.to_be_bytes());
+            buf.0.extend_from_slice(&1u128.to_be_bytes());
+            buf.0.extend_from_slice(&0u128.to_be_bytes());
+            buf.0.extend_from_slice(&guard.to_be_bytes());
+            new_pad_id += 1;
+        }
+        // H-40: Preserve committed WAL high-water marks across compaction.
+        for &(epoch, committed_count) in &sorted_wal_hwm {
+            let guard = compute_pad_record_guard(
+                new_pad_id,
+                DOMAIN_WAL_COMMIT,
+                epoch,
+                committed_count,
+                1,
+                0,
+            );
+            buf.0.extend_from_slice(&new_pad_id.to_be_bytes());
+            buf.0.extend_from_slice(&DOMAIN_WAL_COMMIT.to_be_bytes());
+            buf.0.extend_from_slice(&epoch.to_be_bytes());
+            buf.0.extend_from_slice(&committed_count.to_be_bytes());
             buf.0.extend_from_slice(&1u128.to_be_bytes());
             buf.0.extend_from_slice(&0u128.to_be_bytes());
             buf.0.extend_from_slice(&guard.to_be_bytes());
@@ -1013,6 +1092,56 @@ impl RotatingCwStorageKey {
         let alloc_entry = self.max_allocated_aux_seq.entry(file_id).or_insert(seq);
         if seq > *alloc_entry {
             *alloc_entry = seq;
+        }
+        self.next_pad_id += 1;
+        Ok(())
+    }
+
+    /// Phase 2 (H-40): Commit the monotonic WAL record-count high-water mark to `mac_pads.tape`
+    /// AFTER `chain.wal` has been written and `sync_all()`ed.
+    pub fn commit_wal_hwm(
+        &mut self,
+        epoch: u64,
+        committed_count: u64,
+    ) -> Result<(), StorageError> {
+        if committed_count == 0 {
+            return Ok(());
+        }
+        if (self.next_pad_id as usize) >= MAX_MAC_PAD_RECORDS {
+            return Err(StorageError::SizeLimitExceeded {
+                actual: (self.next_pad_id as usize).saturating_add(1),
+                max: MAX_MAC_PAD_RECORDS,
+            });
+        }
+        let pad_id = self.next_pad_id;
+        let guard =
+            compute_pad_record_guard(pad_id, DOMAIN_WAL_COMMIT, epoch, committed_count, 1, 0);
+        let mut rec = [0u8; MAC_PADS_RECORD_LEN];
+        rec[0..8].copy_from_slice(&pad_id.to_be_bytes());
+        rec[8..12].copy_from_slice(&DOMAIN_WAL_COMMIT.to_be_bytes());
+        rec[12..20].copy_from_slice(&epoch.to_be_bytes());
+        rec[20..28].copy_from_slice(&committed_count.to_be_bytes());
+        rec[28..44].copy_from_slice(&1u128.to_be_bytes());
+        rec[44..60].copy_from_slice(&0u128.to_be_bytes());
+        rec[60..68].copy_from_slice(&guard.to_be_bytes());
+
+        let prior_len = self.tape_file.seek(SeekFrom::End(0))?;
+        let write_res = (|| -> io::Result<()> {
+            self.tape_file.write_all(&rec)?;
+            self.tape_file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = self.tape_file.set_len(prior_len);
+            let _ = self.tape_file.sync_all();
+            return Err(err.into());
+        }
+        let entry = self
+            .max_wal_committed_count
+            .entry(epoch)
+            .or_insert(committed_count);
+        if committed_count > *entry {
+            *entry = committed_count;
         }
         self.next_pad_id += 1;
         Ok(())
@@ -1408,9 +1537,15 @@ impl CrashSafeChainStore {
             0
         };
 
-        // Recover or initialize companion WAL.
+        // Recover or initialize companion WAL, rejecting rollback/deletion against
+        // mac_pads.tape's committed WAL high-water mark (H-40).
+        let committed_wal_hwm = rotating_key.committed_wal_hwm(snapshot_epoch);
         let (wal_file, next_wal_seq) = if wal_path.exists() {
             recover_wal(&wal_path, &mut rotating_key, snapshot_epoch)?
+        } else if committed_wal_hwm > 0 {
+            return Err(StorageError::CorruptFormat(format!(
+                "H-40 rollback detected: chain.wal missing while mac_pads.tape records {committed_wal_hwm} committed WAL record(s) for snapshot epoch {snapshot_epoch}"
+            )));
         } else {
             let f = create_fresh_wal_atomic(&wal_path, &mut rotating_key, snapshot_epoch)?;
             (f, 0)
@@ -1637,6 +1772,23 @@ impl CrashSafeChainStore {
         rec.extend_from_slice(&guard.to_be_bytes());
         rec.extend_from_slice(&payload);
 
+        // H-40: Ensure headroom for both the WAL record pad and post-fsync WAL HWM commit marker.
+        if (self.rotating_key.tape_record_count() as usize).saturating_add(2)
+            > MAX_MAC_PAD_RECORDS
+        {
+            if self.rotating_key.dead_pad_count() > 0 {
+                self.rotating_key.compact_pad_tape()?;
+            }
+            if (self.rotating_key.tape_record_count() as usize).saturating_add(2)
+                > MAX_MAC_PAD_RECORDS
+            {
+                return Err(StorageError::SizeLimitExceeded {
+                    actual: (self.rotating_key.tape_record_count() as usize).saturating_add(2),
+                    max: MAX_MAC_PAD_RECORDS,
+                });
+            }
+        }
+
         let tag = allocate_wal_record_mac(
             &mut self.rotating_key,
             self.snapshot_epoch,
@@ -1659,6 +1811,9 @@ impl CrashSafeChainStore {
             return Err(err.into());
         }
 
+        // Phase 2 (H-40): Persist monotonic WAL high-water mark AFTER wal_file.sync_all() succeeds.
+        self.rotating_key
+            .commit_wal_hwm(self.snapshot_epoch, seq + 1)?;
         self.next_wal_seq += 1;
         Ok(())
     }
@@ -1688,8 +1843,20 @@ impl CrashSafeChainStore {
             (None, 0)
         };
 
+        let committed_wal_hwm = self.rotating_key.committed_wal_hwm(expected_epoch);
         let events = if self.wal_path.exists() {
-            read_and_verify_wal_strict(&self.wal_path, &self.rotating_key, expected_epoch)?
+            let ev = read_and_verify_wal_strict(&self.wal_path, &self.rotating_key, expected_epoch)?;
+            if (ev.len() as u64) < committed_wal_hwm {
+                return Err(StorageError::CorruptFormat(format!(
+                    "H-40 rollback detected: chain.wal has {} record(s) < mac_pads.tape high-water mark {committed_wal_hwm} for snapshot epoch {expected_epoch}",
+                    ev.len()
+                )));
+            }
+            ev
+        } else if committed_wal_hwm > 0 {
+            return Err(StorageError::CorruptFormat(format!(
+                "H-40 rollback detected: chain.wal missing while mac_pads.tape records {committed_wal_hwm} committed WAL record(s) for snapshot epoch {expected_epoch}"
+            )));
         } else {
             Vec::new()
         };
@@ -1718,16 +1885,7 @@ impl CrashSafeChainStore {
     /// single-use rotating Carter-Wegman `(r, s)` pad (`self.rotating_key`, never reusing static
     /// `self.key`) with `0600` permissions and parent-dir `fsync` (H-30).
     pub fn save_aux_blob(&mut self, filename: &str, payload: &[u8]) -> Result<(), StorageError> {
-        if filename.is_empty()
-            || filename.len() > 255
-            || filename.contains('/')
-            || filename.contains('\\')
-            || filename.contains("..")
-        {
-            return Err(StorageError::CorruptFormat(
-                "invalid auxiliary blob filename".to_string(),
-            ));
-        }
+        validate_aux_blob_filename(filename)?;
         if payload.len() > MAX_SNAPSHOT_BYTES {
             return Err(StorageError::SizeLimitExceeded {
                 actual: payload.len(),
@@ -1780,16 +1938,7 @@ impl CrashSafeChainStore {
     /// Load and constant-time MAC-verify an auxiliary state blob from `data_dir` (H-30, L-10).
     /// Returns `Ok(None)` if the file does not exist yet; returns `Err` on tampering/corruption!
     pub fn load_aux_blob(&self, filename: &str) -> Result<Option<Vec<u8>>, StorageError> {
-        if filename.is_empty()
-            || filename.len() > 255
-            || filename.contains('/')
-            || filename.contains('\\')
-            || filename.contains("..")
-        {
-            return Err(StorageError::CorruptFormat(
-                "invalid auxiliary blob filename".to_string(),
-            ));
-        }
+        validate_aux_blob_filename(filename)?;
         let expected_file_id = aux_blob_file_id(filename);
         let tape_max_seq = self.rotating_key.max_aux_seq(expected_file_id);
         let path = self.data_dir.join(filename);
@@ -1878,6 +2027,37 @@ impl Drop for ZeroizeVec {
     fn drop(&mut self) {
         zeroize_slice(&mut self.0);
     }
+}
+
+/// Validate auxiliary blob filename against path traversal, `"."`, and reserved core store filenames (L-12).
+fn validate_aux_blob_filename(filename: &str) -> Result<(), StorageError> {
+    if filename.is_empty()
+        || filename.len() > 255
+        || filename == "."
+        || filename == ".."
+        || filename.contains('/')
+        || filename.contains('\\')
+        || filename.contains("..")
+        || filename.contains('\0')
+    {
+        return Err(StorageError::CorruptFormat(
+            "invalid auxiliary blob filename".to_string(),
+        ));
+    }
+    let reserved = [
+        KEY_FILENAME,
+        MAC_PADS_FILENAME,
+        SNAPSHOT_FILENAME,
+        WAL_FILENAME,
+    ];
+    for core in reserved {
+        if filename == core || filename.starts_with(&format!("{core}.tmp.")) {
+            return Err(StorageError::CorruptFormat(format!(
+                "auxiliary blob filename '{filename}' collides with reserved core store file '{core}'"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Deterministic 64-bit file identifier for auxiliary blobs (FNV-1a 64-bit, collision-resistant
@@ -2779,6 +2959,14 @@ fn recover_wal(
     let wal_epoch = verify_wal_header(&hdr_buf, key)?;
 
     if wal_epoch < snapshot_epoch {
+        // H-40: Only treat stale pre-snapshot WAL as a benign post-snapshot crash if NO WAL
+        // records have yet been committed for `snapshot_epoch` in `mac_pads.tape`.
+        let committed_hwm = key.committed_wal_hwm(snapshot_epoch);
+        if committed_hwm > 0 {
+            return Err(StorageError::CorruptFormat(format!(
+                "H-40 rollback detected: WAL epoch {wal_epoch} < snapshot epoch {snapshot_epoch} while mac_pads.tape records {committed_hwm} committed WAL record(s)"
+            )));
+        }
         // Crash occurred after atomic snapshot rename and before WAL reset; safely replace stale WAL.
         drop(file);
         let fresh = create_fresh_wal_atomic(wal_path, key, snapshot_epoch)?;
@@ -2875,6 +3063,20 @@ fn recover_wal(
     if let Some(valid_end) = torn_tail_offset {
         // Safely zero torn trailing bytes on disk before truncating and fsyncing.
         zero_and_truncate_tail(&mut file, valid_end, file_len)?;
+    }
+
+    // H-40: Verify recovered WAL sequence against mac_pads.tape committed WAL high-water mark.
+    // Clean record-boundary truncation below committed HWM MUST fail closed!
+    let committed_hwm = key.committed_wal_hwm(snapshot_epoch);
+    if expected_seq < committed_hwm {
+        return Err(StorageError::CorruptFormat(format!(
+            "H-40 rollback detected: chain.wal truncated to {expected_seq} record(s) < mac_pads.tape high-water mark {committed_hwm} for snapshot epoch {snapshot_epoch}"
+        )));
+    }
+    // If a crash occurred strictly after wal_file.sync_all() and before DOMAIN_WAL_COMMIT was
+    // written, finalize the monotonic HWM now so future rollbacks below `expected_seq` fail closed.
+    if expected_seq > committed_hwm {
+        key.commit_wal_hwm(snapshot_epoch, expected_seq)?;
     }
 
     file.seek(SeekFrom::End(0))?;
@@ -3512,10 +3714,13 @@ mod tests {
             next_page_id: 101,
         };
 
+        let tape_path = dir.path().join(MAC_PADS_FILENAME);
+        let tape_after_ev1;
         {
             let mut store = CrashSafeChainStore::open(dir.path()).unwrap();
             store.append_wal(&ev0).unwrap();
             store.append_wal(&ev1).unwrap();
+            tape_after_ev1 = fs::read(&tape_path).unwrap();
             store.append_wal(&ev2).unwrap();
         }
 
@@ -3539,8 +3744,10 @@ mod tests {
             );
         }
 
-        // Case B: Torn trailing record cut mid-payload (leaving header + partial payload of ev2).
+        // Case B: Torn trailing record cut mid-payload during an uncommitted write of ev2
+        // (mac_pads.tape has NOT yet written DOMAIN_WAL_COMMIT(0, 3) because ev2 crashed before sync).
         {
+            fs::write(&tape_path, &tape_after_ev1).unwrap();
             let torn = &full_wal[..rec2_start + WAL_RECORD_PREFIX_LEN + 7];
             fs::write(&wal_path, torn).unwrap();
 
@@ -3557,8 +3764,9 @@ mod tests {
             assert_eq!(after_append, vec![ev0.clone(), ev1.clone(), ev2.clone()]);
         }
 
-        // Case C: Torn trailing record cut mid-prefix (only 5 bytes of ev2 written).
+        // Case C: Torn trailing record cut mid-prefix (only 5 bytes of uncommitted ev2 written).
         {
+            fs::write(&tape_path, &tape_after_ev1).unwrap();
             let torn = &full_wal[..rec2_start + 5];
             fs::write(&wal_path, torn).unwrap();
 
@@ -3569,8 +3777,9 @@ mod tests {
             assert_eq!(recovered, vec![ev0.clone(), ev1.clone()]);
         }
 
-        // Case D: Zero-filled preallocated crash tail at EOF.
+        // Case D: Zero-filled preallocated crash tail at EOF before ev2 commits.
         {
+            fs::write(&tape_path, &tape_after_ev1).unwrap();
             let mut with_zeros = full_wal[..rec2_start].to_vec();
             with_zeros.extend_from_slice(&[0u8; 64]);
             fs::write(&wal_path, &with_zeros).unwrap();
@@ -3791,9 +4000,10 @@ mod tests {
         reopened.append_wal(&ev).unwrap();
         assert_eq!(reopened.mac_pad_count(), 11);
 
-        // Inspect every single record persisted in `mac_pads.tape` (11 pads + 2 snapshot HWM commits).
+        // Inspect every single record persisted in `mac_pads.tape`
+        // (11 pads + 2 snapshot HWM commits + 6 WAL HWM commits).
         let records = RotatingCwStorageKey::read_all_tape_records(reopened.pad_tape_path()).unwrap();
-        assert_eq!(records.len(), 13);
+        assert_eq!(records.len(), 19);
 
         let mut distinct_s: HashSet<u128> = HashSet::new();
         let mut epoch_rs: HashMap<u64, u128> = HashMap::new();
@@ -3801,7 +4011,10 @@ mod tests {
 
         for (idx, &(pad_id, domain, epoch, _seq, r, s)) in records.iter().enumerate() {
             assert_eq!(pad_id, idx as u64, "pad_id must be strictly sequential");
-            if domain == DOMAIN_SNAPSHOT_COMMIT || domain == DOMAIN_AUX_COMMIT {
+            if domain == DOMAIN_SNAPSHOT_COMMIT
+                || domain == DOMAIN_AUX_COMMIT
+                || domain == DOMAIN_WAL_COMMIT
+            {
                 continue;
             }
             pad_records += 1;
@@ -4270,6 +4483,126 @@ mod tests {
         assert_eq!(
             final_store.load_aux_blob("aux_state.bin").unwrap(),
             Some(b"committed-v2".to_vec())
+        );
+    }
+
+    #[test]
+    fn test_h40_wal_deletion_and_record_boundary_truncation_rejected() {
+        let dir = TempDirGuard::new("h40_wal_rollback");
+        let mut store = CrashSafeChainStore::open(dir.path()).unwrap();
+        let ev0 = WalDeltaEvent::FaucetCredit {
+            account_id: 1,
+            express_amount: 500,
+            shielded_amount: 0,
+            block_height: Some(1),
+            next_page_id: 1,
+        };
+        let ev1 = WalDeltaEvent::FaucetCredit {
+            account_id: 2,
+            express_amount: 700,
+            shielded_amount: 0,
+            block_height: Some(2),
+            next_page_id: 2,
+        };
+        store.append_wal(&ev0).unwrap();
+        let wal_after_1 = fs::read(store.wal_path()).unwrap();
+        store.append_wal(&ev1).unwrap();
+        let wal_after_2 = fs::read(store.wal_path()).unwrap();
+        drop(store);
+
+        // 1. Deleting chain.wal after 2 committed WAL records must fail closed on open().
+        fs::remove_file(dir.path().join(WAL_FILENAME)).unwrap();
+        assert!(
+            matches!(
+                CrashSafeChainStore::open(dir.path()),
+                Err(StorageError::CorruptFormat(_))
+            ),
+            "H-40: deleting chain.wal must fail closed"
+        );
+
+        // 2. Clean record-boundary truncation back to 1 record must fail closed on open() AND load_latest().
+        fs::write(dir.path().join(WAL_FILENAME), &wal_after_1).unwrap();
+        assert!(
+            matches!(
+                CrashSafeChainStore::open(dir.path()),
+                Err(StorageError::CorruptFormat(_))
+            ),
+            "H-40: clean record-boundary WAL truncation must fail closed"
+        );
+
+        // 3. Restoring full WAL succeeds and survives compact_pad_tape().
+        fs::write(dir.path().join(WAL_FILENAME), &wal_after_2).unwrap();
+        let mut reopened = CrashSafeChainStore::open(dir.path()).unwrap();
+        assert_eq!(reopened.wal_record_count(), 2);
+        reopened.rotating_key.compact_pad_tape().unwrap();
+        drop(reopened);
+
+        // Even after pad tape compaction, truncating back to 1 record still fails closed!
+        fs::write(dir.path().join(WAL_FILENAME), &wal_after_1).unwrap();
+        assert!(matches!(
+            CrashSafeChainStore::open(dir.path()),
+            Err(StorageError::CorruptFormat(_))
+        ));
+
+        // Restore and verify load_latest also rejects in-flight deletion/truncation.
+        fs::write(dir.path().join(WAL_FILENAME), &wal_after_2).unwrap();
+        let reopened2 = CrashSafeChainStore::open(dir.path()).unwrap();
+        assert_eq!(reopened2.load_latest().unwrap().1.len(), 2);
+        fs::write(dir.path().join(WAL_FILENAME), &wal_after_1).unwrap();
+        assert!(matches!(
+            reopened2.load_latest(),
+            Err(StorageError::CorruptFormat(_))
+        ));
+        fs::remove_file(dir.path().join(WAL_FILENAME)).unwrap();
+        assert!(matches!(
+            reopened2.load_latest(),
+            Err(StorageError::CorruptFormat(_))
+        ));
+    }
+
+    #[test]
+    fn test_l12_keyfile_size_bound_and_aux_reserved_filenames() {
+        let dir = TempDirGuard::new("l12_bounds");
+        let mut store = CrashSafeChainStore::open(dir.path()).unwrap();
+
+        // Reserved core filenames and "." must be rejected in save_aux_blob and load_aux_blob.
+        for bad in [
+            ".",
+            "..",
+            "integrity.key",
+            "mac_pads.tape",
+            "chain.snap",
+            "chain.wal",
+            "chain.snap.tmp.1",
+        ] {
+            assert!(
+                matches!(
+                    store.save_aux_blob(bad, b"evil"),
+                    Err(StorageError::CorruptFormat(_))
+                ),
+                "L-12: save_aux_blob must reject '{bad}'"
+            );
+            assert!(
+                matches!(
+                    store.load_aux_blob(bad),
+                    Err(StorageError::CorruptFormat(_))
+                ),
+                "L-12: load_aux_blob must reject '{bad}'"
+            );
+        }
+
+        // Oversized keyfile must fail via metadata length bound before reading full file.
+        let big_key_path = dir.path().join("oversized.key");
+        fs::write(&big_key_path, vec![0xAAu8; KEYFILE_LEN + 64]).unwrap();
+        assert!(
+            matches!(
+                StorageIntegrityKey::load(&big_key_path),
+                Err(StorageError::SizeLimitExceeded {
+                    actual,
+                    max: KEYFILE_LEN
+                }) if actual == KEYFILE_LEN + 64
+            ),
+            "L-12: oversized keyfile must return SizeLimitExceeded"
         );
     }
 }

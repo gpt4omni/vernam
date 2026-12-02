@@ -38,7 +38,9 @@ use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(test)]
+use std::time::Instant;
 
 use crate::bft::{BftCluster, BftConfig, BinaryTx, BlockCertificate};
 use crate::distributed_mpc::{
@@ -47,16 +49,20 @@ use crate::distributed_mpc::{
     OtpPadTape, PssRefreshReport, TransferReceipt, ValidatorDaemonConfig as MpcDaemonConfig,
     reconstruct_4_verified, reconstruct_any_3,
 };
-use crate::dynamic_quorum::{Share, reconstruct_secret, split_secret, verify_committee_shares};
+#[cfg(test)]
+use crate::dynamic_quorum::split_secret;
+use crate::dynamic_quorum::{Share, reconstruct_secret, verify_committee_shares};
 use crate::entropy_beacon::{
     AutonomousEpochClock, BeaconConfig, EpochBeaconOutput, EpochPipelineStage, OtpChannelKey,
     VernamBeacon, lagrange_interpolate_at, validator_eval_x,
 };
-use crate::field::{PRIME_P, add_mod, random_field_elem, sub_mod, zeroize_u128};
+#[cfg(test)]
+use crate::field::{PRIME_P, sub_mod, zeroize_u128};
+use crate::field::{add_mod, random_field_elem};
 use crate::pop_mining::{
     AuthenticatedBeaconPopSubmission, AuthenticatedPopCommitment, AuthenticatedPopSubmission,
-    BeaconPairingSchedule, DEFAULT_CHALLENGE_SLOT_COUNT, PeerReceiptKey, PopAuditor,
-    PopEpochCoordinator, PopEpochReport, PopMiner, PopReplayRegistry, PopTransportProvenance,
+    BeaconPairingSchedule, PeerReceiptKey, PopAuditor, PopEpochCoordinator, PopEpochReport,
+    PopMiner, PopPreBeaconCommitWindow, PopReplayRegistry, PopTransportProvenance,
 };
 use crate::safety_finality::{
     ConsensusAuthVerifier, DEFAULT_MAX_REORG_DEPTH, FinalityGuard, FraudAction, FraudProof,
@@ -101,6 +107,7 @@ const MPC_IO_TIMEOUT: Duration = Duration::from_secs(10);
 const HTTP_IO_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Poll interval for clean daemon shutdown checks.
+#[cfg(test)]
 const DAEMON_ACCEPT_POLL: Duration = Duration::from_millis(25);
 
 // ============================================================================
@@ -373,6 +380,9 @@ fn handle_http_monitor_request(
 
 /// Strictly single-validator balance share store for extended committees (`5..=16`).
 /// Holds ONLY this server's `u128` share per `(bucket, slot)` and zeroizes all shares on `Drop`.
+/// M-31: Gated strictly under `#[cfg(test)]` so production builds can NEVER run the
+/// single-host plaintext-reconstruction extended-committee simulation.
+#[cfg(test)]
 struct SingleShareExtendedState {
     listen_addr: SocketAddr,
     shutdown: Arc<AtomicBool>,
@@ -382,6 +392,7 @@ struct SingleShareExtendedState {
     pss_epoch: Mutex<u64>,
 }
 
+#[cfg(test)]
 impl SingleShareExtendedState {
     fn spawn(validator_id: u32, bind_addr: SocketAddr, num_buckets: usize) -> Result<Self, String> {
         let listener = TcpListener::bind(bind_addr)
@@ -500,6 +511,7 @@ impl SingleShareExtendedState {
     }
 }
 
+#[cfg(test)]
 impl Drop for SingleShareExtendedState {
     fn drop(&mut self) {
         self.stop();
@@ -523,7 +535,8 @@ enum MpcBackend {
     /// Cluster-attached single-share server whose `MpcValidatorDaemon` lives in the
     /// orchestrator's `DistributedMpcCluster` so `DistributedWalletClient` communicates over TCP.
     ClusterAttached { listen_addr: SocketAddr },
-    /// Extended-committee (`5..=16`) single-share TCP server.
+    /// Extended-committee (`5..=16`) single-host test simulation backend (M-31: test-only).
+    #[cfg(test)]
     Extended(SingleShareExtendedState),
 }
 
@@ -589,77 +602,72 @@ impl ValidatorDaemon {
         let epoch_clock = AutonomousEpochClock::new(config.epoch_block_interval)
             .map_err(|e| format!("epoch clock: {e}"))?;
 
-        let (backend, actual_mpc_addr, counterparty_tapes) =
-            if (config.validator_id as usize) < DIST_NUM_VALIDATORS
-                && config.committee_size == DIST_NUM_VALIDATORS
-            {
-                // Provision strictly ONLY this validator's single-share LocalBeaverBank;
-                // all other 3 banks are dropped & volatile-zeroized immediately.
-                let mut split_banks =
-                    LocalBeaverBank::generate_split_banks(DEFAULT_CLUSTER_BEAVER_CAPACITY)
-                        .into_iter()
-                        .map(Some)
-                        .collect::<Vec<_>>();
-                let my_bank = split_banks[config.validator_id as usize]
-                    .take()
-                    .ok_or_else(|| "failed to take single-validator Beaver bank".to_string())?;
-                drop(split_banks);
+        if (config.validator_id as usize) >= DIST_NUM_VALIDATORS
+            || config.committee_size != DIST_NUM_VALIDATORS
+        {
+            return Err(format!(
+                "M-31: real multi-node TCP IT-MPC requires committee_size == {DIST_NUM_VALIDATORS} (got {}); extended 5..=16 committee simulation is disabled outside test simulation APIs",
+                config.committee_size
+            ));
+        }
+        let (backend, actual_mpc_addr, counterparty_tapes) = {
+            // Provision strictly ONLY this validator's single-share LocalBeaverBank;
+            // all other 3 banks are dropped & volatile-zeroized immediately.
+            let mut split_banks =
+                LocalBeaverBank::generate_split_banks(DEFAULT_CLUSTER_BEAVER_CAPACITY)
+                    .into_iter()
+                    .map(Some)
+                    .collect::<Vec<_>>();
+            let my_bank = split_banks[config.validator_id as usize]
+                .take()
+                .ok_or_else(|| "failed to take single-validator Beaver bank".to_string())?;
+            drop(split_banks);
 
-                let my_id = config.validator_id as usize;
-                let mut peer_in_tapes: [Option<OtpPadTape>; DIST_NUM_VALIDATORS] =
-                    [None, None, None, None];
-                let mut peer_out_tapes: [Option<OtpPadTape>; DIST_NUM_VALIDATORS] =
-                    [None, None, None, None];
-                let mut peer_remote_out_tapes: [Option<OtpPadTape>; DIST_NUM_VALIDATORS] =
-                    [None, None, None, None];
-                let mut peer_remote_in_tapes: [Option<OtpPadTape>; DIST_NUM_VALIDATORS] =
-                    [None, None, None, None];
-                for peer_id in 0..DIST_NUM_VALIDATORS {
-                    if peer_id == my_id {
-                        continue;
-                    }
-                    // H-32: Preserve counterparty OTP tape halves instead of discarding them!
-                    let (in_tape, remote_out_tape) = OtpPadTape::generate_pair(64 * 1024, 512);
-                    let (out_tape, remote_in_tape) = OtpPadTape::generate_pair(64 * 1024, 512);
-                    peer_in_tapes[peer_id] = Some(in_tape);
-                    peer_out_tapes[peer_id] = Some(out_tape);
-                    peer_remote_out_tapes[peer_id] = Some(remote_out_tape);
-                    peer_remote_in_tapes[peer_id] = Some(remote_in_tape);
+            let my_id = config.validator_id as usize;
+            let mut peer_in_tapes: [Option<OtpPadTape>; DIST_NUM_VALIDATORS] =
+                [None, None, None, None];
+            let mut peer_out_tapes: [Option<OtpPadTape>; DIST_NUM_VALIDATORS] =
+                [None, None, None, None];
+            let mut peer_remote_out_tapes: [Option<OtpPadTape>; DIST_NUM_VALIDATORS] =
+                [None, None, None, None];
+            let mut peer_remote_in_tapes: [Option<OtpPadTape>; DIST_NUM_VALIDATORS] =
+                [None, None, None, None];
+            for peer_id in 0..DIST_NUM_VALIDATORS {
+                if peer_id == my_id {
+                    continue;
                 }
-                let (client_in, client_remote_out_tape) =
-                    OtpPadTape::generate_pair(64 * 1024, 512);
-                let (client_out, client_remote_in_tape) =
-                    OtpPadTape::generate_pair(64 * 1024, 512);
+                // H-32: Preserve counterparty OTP tape halves instead of discarding them!
+                let (in_tape, remote_out_tape) = OtpPadTape::generate_pair(64 * 1024, 512);
+                let (out_tape, remote_in_tape) = OtpPadTape::generate_pair(64 * 1024, 512);
+                peer_in_tapes[peer_id] = Some(in_tape);
+                peer_out_tapes[peer_id] = Some(out_tape);
+                peer_remote_out_tapes[peer_id] = Some(remote_out_tape);
+                peer_remote_in_tapes[peer_id] = Some(remote_in_tape);
+            }
+            let (client_in, client_remote_out_tape) = OtpPadTape::generate_pair(64 * 1024, 512);
+            let (client_out, client_remote_in_tape) = OtpPadTape::generate_pair(64 * 1024, 512);
 
-                let mpc = MpcValidatorDaemon::spawn(MpcDaemonConfig {
-                    validator_id: my_id,
-                    bind_addr,
-                    num_buckets: config.num_buckets,
-                    beaver_bank: my_bank,
-                    peer_in_tapes,
-                    peer_out_tapes,
-                    client_in_tapes: vec![client_in],
-                    client_out_tapes: vec![client_out],
-                    io_timeout: MPC_IO_TIMEOUT,
-                })
-                .map_err(|e| format!("failed to spawn single-share MpcValidatorDaemon: {e}"))?;
-                let addr = mpc.listen_addr();
-                let bundle = CounterpartyTapeBundle {
-                    peer_remote_out_tapes,
-                    peer_remote_in_tapes,
-                    client_remote_out_tape,
-                    client_remote_in_tape,
-                };
-                (MpcBackend::Owned(mpc), addr, Some(bundle))
-            } else {
-                let ext = SingleShareExtendedState::spawn(
-                    config.validator_id,
-                    bind_addr,
-                    config.num_buckets,
-                )?;
-                let addr = ext.listen_addr;
-                (MpcBackend::Extended(ext), addr, None)
+            let mpc = MpcValidatorDaemon::spawn(MpcDaemonConfig {
+                validator_id: my_id,
+                bind_addr,
+                num_buckets: config.num_buckets,
+                beaver_bank: my_bank,
+                peer_in_tapes,
+                peer_out_tapes,
+                client_in_tapes: vec![client_in],
+                client_out_tapes: vec![client_out],
+                io_timeout: MPC_IO_TIMEOUT,
+            })
+            .map_err(|e| format!("failed to spawn single-share MpcValidatorDaemon: {e}"))?;
+            let addr = mpc.listen_addr();
+            let bundle = CounterpartyTapeBundle {
+                peer_remote_out_tapes,
+                peer_remote_in_tapes,
+                client_remote_out_tape,
+                client_remote_in_tape,
             };
+            (MpcBackend::Owned(mpc), addr, Some(bundle))
+        };
 
         let metrics = Arc::new(Mutex::new(ValidatorDaemonMetrics {
             validator_id: config.validator_id,
@@ -703,6 +711,61 @@ impl ValidatorDaemon {
     /// Extract the preserved counterparty OTP tape halves generated by [`Self::start`] (H-32).
     pub fn take_counterparty_tapes(&mut self) -> Option<CounterpartyTapeBundle> {
         self.counterparty_tapes.take()
+    }
+
+    /// Test-only single-host extended-committee (`5..=16`) daemon simulator (M-31).
+    #[cfg(test)]
+    fn start_extended_simulation(config: ValidatorDaemonConfig) -> Result<Self, String> {
+        config.validate()?;
+        let bind_addr: SocketAddr = config
+            .mpc_bind_addr
+            .parse()
+            .map_err(|e| format!("invalid mpc_bind_addr: {e}"))?;
+        let beacon_config =
+            BeaconConfig::bft(config.committee_size).map_err(|e| format!("beacon config: {e}"))?;
+        let epoch_clock = AutonomousEpochClock::new(config.epoch_block_interval)
+            .map_err(|e| format!("epoch clock: {e}"))?;
+        let ext = SingleShareExtendedState::spawn(
+            config.validator_id,
+            bind_addr,
+            config.num_buckets,
+        )?;
+        let actual_mpc_addr = ext.listen_addr;
+        let metrics = Arc::new(Mutex::new(ValidatorDaemonMetrics {
+            validator_id: config.validator_id,
+            mpc_addr: actual_mpc_addr.to_string(),
+            current_epoch: epoch_clock.current_epoch(),
+            pss_epoch: 1,
+            blocks_finalized: 0,
+            shielded_txs_processed: 0,
+            last_beacon_gamma: None,
+            last_assigned_counterparty: None,
+            bilateral_pop_passes: 0,
+            anti_replay_tracked_pads: 0,
+        }));
+        let http_server = if let Some(ref http_addr_str) = config.http_bind_addr {
+            let http_addr: SocketAddr = http_addr_str
+                .parse()
+                .map_err(|e| format!("invalid http_bind_addr: {e}"))?;
+            Some(HttpMonitorServer::spawn(
+                config.validator_id,
+                http_addr,
+                Arc::clone(&metrics),
+            )?)
+        } else {
+            None
+        };
+        Ok(Self {
+            config,
+            beacon_config,
+            epoch_clock,
+            replay_registry: PopReplayRegistry::default(),
+            metrics,
+            backend: MpcBackend::Extended(ext),
+            counterparty_tapes: None,
+            http_server,
+            stopped: false,
+        })
     }
 
     /// Start a single-share [`ValidatorDaemon`] wired with externally provisioned pairwise
@@ -843,6 +906,7 @@ impl ValidatorDaemon {
         match &self.backend {
             MpcBackend::Owned(mpc) => mpc.listen_addr(),
             MpcBackend::ClusterAttached { listen_addr } => *listen_addr,
+            #[cfg(test)]
             MpcBackend::Extended(ext) => ext.listen_addr,
         }
     }
@@ -891,6 +955,7 @@ impl ValidatorDaemon {
                 .lock()
                 .map(|m| m.pss_epoch)
                 .unwrap_or(1),
+            #[cfg(test)]
             MpcBackend::Extended(ext) => ext.pss_epoch(),
         }
     }
@@ -901,6 +966,7 @@ impl ValidatorDaemon {
             MpcBackend::Owned(mpc) => mpc
                 .local_balance_share(bucket_id, slot)
                 .map_err(|e| format!("failed to read local balance share: {e}")),
+            #[cfg(test)]
             MpcBackend::Extended(ext) => ext.local_share(bucket_id, slot),
             MpcBackend::ClusterAttached { .. } => Err(
                 "query local share via ValidatorClusterOrchestrator::daemon_balance_share"
@@ -940,11 +1006,16 @@ impl ValidatorDaemon {
             .map(|m| m.clone())
             .expect("metrics lock poisoned");
         snap.current_epoch = self.epoch_clock.current_epoch();
-        if let MpcBackend::Owned(ref mpc) = self.backend {
-            snap.pss_epoch = mpc.epoch();
-            snap.shielded_txs_processed = mpc.committed_txs();
-        } else if let MpcBackend::Extended(ref ext) = self.backend {
-            snap.pss_epoch = ext.pss_epoch();
+        match &self.backend {
+            MpcBackend::Owned(mpc) => {
+                snap.pss_epoch = mpc.epoch();
+                snap.shielded_txs_processed = mpc.committed_txs();
+            }
+            #[cfg(test)]
+            MpcBackend::Extended(ext) => {
+                snap.pss_epoch = ext.pss_epoch();
+            }
+            MpcBackend::ClusterAttached { .. } => {}
         }
         snap
     }
@@ -965,6 +1036,7 @@ impl ValidatorDaemon {
         }
         match &mut self.backend {
             MpcBackend::Owned(mpc) => mpc.stop(),
+            #[cfg(test)]
             MpcBackend::Extended(ext) => ext.stop(),
             MpcBackend::ClusterAttached { .. } => {}
         }
@@ -1057,8 +1129,10 @@ pub struct ValidatorClusterOrchestrator {
     finality_guard: FinalityGuard,
     /// Monotonic chain height across finalized blocks.
     chain_height: u64,
-    /// Monotonic counter for extended-committee shielded transfer IDs & PSS refresh IDs.
+    /// Monotonic counter for test-only extended-committee shielded transfer IDs & PSS refresh IDs.
+    #[cfg(test)]
     next_extended_tx_id: u64,
+    #[cfg(test)]
     next_extended_refresh_id: u64,
 }
 
@@ -1093,7 +1167,43 @@ impl ValidatorClusterOrchestrator {
 
     /// Spawn a local multi-port TCP validator cluster with custom epoch block interval and
     /// optional per-daemon HTTP monitoring listeners.
+    ///
+    /// M-31: Production multi-node TCP IT-MPC requires `num_validators == DIST_NUM_VALIDATORS` (4)
+    /// and fails closed on extended `5..=16` committees (which lack real `(t, N)` TCP MPC).
     pub fn spawn_local_tcp_cluster_with_options(
+        num_validators: usize,
+        num_buckets: usize,
+        epoch_block_interval: u64,
+        enable_http_monitors: bool,
+    ) -> Result<Self, String> {
+        if num_validators != DIST_NUM_VALIDATORS {
+            return Err(format!(
+                "M-31: real TCP IT-MPC cluster requires num_validators == {DIST_NUM_VALIDATORS} (got {num_validators}); extended 5..=16 plaintext-reconstruction simulation is disabled on production APIs"
+            ));
+        }
+        Self::spawn_cluster_internal(
+            num_validators,
+            num_buckets,
+            epoch_block_interval,
+            enable_http_monitors,
+        )
+    }
+
+    /// Test-only helper for spawning a single-host extended-committee (`5..=16`) simulation cluster (M-31).
+    #[cfg(test)]
+    pub fn spawn_extended_simulation_cluster(
+        num_validators: usize,
+        num_buckets: usize,
+    ) -> Result<Self, String> {
+        Self::spawn_cluster_internal(
+            num_validators,
+            num_buckets,
+            DEFAULT_EPOCH_BLOCK_INTERVAL,
+            false,
+        )
+    }
+
+    fn spawn_cluster_internal(
         num_validators: usize,
         num_buckets: usize,
         epoch_block_interval: u64,
@@ -1143,31 +1253,40 @@ impl ValidatorClusterOrchestrator {
             }
             (daemons, Some(cluster), Some(wallet))
         } else {
-            // Extended committee (5..=16): each validator binds its own independent TCP listener
-            // and holds strictly ONLY its single `(t, N)` Shamir share per account.
-            let mut daemons = Vec::with_capacity(num_validators);
-            for i in 0..num_validators {
-                let cfg = ValidatorDaemonConfig {
-                    validator_id: i as u32,
-                    committee_size: num_validators,
-                    mpc_bind_addr: "127.0.0.1:0".to_string(),
-                    http_bind_addr: enable_http_monitors.then(|| "127.0.0.1:0".to_string()),
-                    peer_mpc_addrs: Vec::new(),
-                    num_buckets,
-                    epoch_block_interval,
-                };
-                daemons.push(ValidatorDaemon::start(cfg)?);
+            #[cfg(test)]
+            {
+                // Test-only extended committee (5..=16) simulation.
+                let mut daemons = Vec::with_capacity(num_validators);
+                for i in 0..num_validators {
+                    let cfg = ValidatorDaemonConfig {
+                        validator_id: i as u32,
+                        committee_size: num_validators,
+                        mpc_bind_addr: "127.0.0.1:0".to_string(),
+                        http_bind_addr: enable_http_monitors.then(|| "127.0.0.1:0".to_string()),
+                        peer_mpc_addrs: Vec::new(),
+                        num_buckets,
+                        epoch_block_interval,
+                    };
+                    daemons.push(ValidatorDaemon::start_extended_simulation(cfg)?);
+                }
+                let bound_addrs: Vec<SocketAddr> =
+                    daemons.iter().map(ValidatorDaemon::mpc_addr).collect();
+                for (i, d) in daemons.iter_mut().enumerate() {
+                    d.config.peer_mpc_addrs = bound_addrs
+                        .iter()
+                        .enumerate()
+                        .filter(|&(j, _)| j != i)
+                        .map(|(j, addr)| (j as u32, addr.to_string()))
+                        .collect();
+                }
+                (daemons, None, None)
             }
-            let bound_addrs: Vec<SocketAddr> = daemons.iter().map(ValidatorDaemon::mpc_addr).collect();
-            for (i, d) in daemons.iter_mut().enumerate() {
-                d.config.peer_mpc_addrs = bound_addrs
-                    .iter()
-                    .enumerate()
-                    .filter(|&(j, _)| j != i)
-                    .map(|(j, addr)| (j as u32, addr.to_string()))
-                    .collect();
+            #[cfg(not(test))]
+            {
+                return Err(format!(
+                    "M-31: extended committee size {num_validators} is unsupported in production builds"
+                ));
             }
-            (daemons, None, None)
         };
 
         // Initialize Express BFT cluster whenever N = 3f + 1 (4, 7, 10, 13, 16).
@@ -1224,7 +1343,9 @@ impl ValidatorClusterOrchestrator {
             auth_registry,
             finality_guard,
             chain_height: 0,
+            #[cfg(test)]
             next_extended_tx_id: 0,
+            #[cfg(test)]
             next_extended_refresh_id: 1,
         })
     }
@@ -1256,16 +1377,24 @@ impl ValidatorClusterOrchestrator {
                 .mint_split_shares(bucket_id, slot, amount)
                 .map_err(|e| format!("TCP mint_split_shares failed: {e}"))
         } else {
-            let threshold = self.daemons[0].beacon_config().threshold;
-            let xs: Vec<u64> = (1..=self.num_validators as u64).collect();
-            let shares = split_secret(amount, threshold, &xs)
-                .map_err(|e| format!("failed to split secret for extended committee: {e}"))?;
-            for (d, share) in self.daemons.iter().zip(shares.iter()) {
-                if let MpcBackend::Extended(ref ext) = d.backend {
-                    ext.add_local_share(bucket_id, slot, share.y())?;
+            #[cfg(test)]
+            {
+                let threshold = self.daemons[0].beacon_config().threshold;
+                let xs: Vec<u64> = (1..=self.num_validators as u64).collect();
+                let shares = split_secret(amount, threshold, &xs)
+                    .map_err(|e| format!("failed to split secret for extended committee: {e}"))?;
+                for (d, share) in self.daemons.iter().zip(shares.iter()) {
+                    if let MpcBackend::Extended(ref ext) = d.backend {
+                        ext.add_local_share(bucket_id, slot, share.y())?;
+                    }
                 }
+                Ok(())
             }
-            Ok(())
+            #[cfg(not(test))]
+            {
+                Err("M-31: extended-committee simulation mint is disabled in production builds"
+                    .to_string())
+            }
         }
     }
 
@@ -1380,104 +1509,116 @@ impl ValidatorClusterOrchestrator {
                 .map_err(|e| format!("shielded fee collection failed: {e}"))?;
             r
         } else {
-            // H-32: Extended-committee (5..=16) path MUST NOT trust caller-supplied
-            // `sender_balance`! Derive the real authenticated ledger balance from verified
-            // degree-(t-1) Shamir shares, enforce balance sufficiency and 64-bit range bounds
-            // (defeating field wraparound to PRIME_P - amount), and collect fee fail-closed
-            // BEFORE mutating shares!
-            let start = Instant::now();
-            let threshold = self.daemons[0].beacon_config().threshold;
-            let mut sender_shares = Vec::with_capacity(self.num_validators);
-            let mut recip_shares = Vec::with_capacity(self.num_validators);
-            for d in &self.daemons {
-                let sy = d.local_balance_share(bucket_id, sender_slot)?;
-                let ry = d.local_balance_share(bucket_id, recipient_slot)?;
-                sender_shares.push(
-                    Share::new((d.validator_id() as u64) + 1, sy)
-                        .map_err(|e| format!("invalid sender share: {e}"))?,
-                );
-                recip_shares.push(
-                    Share::new((d.validator_id() as u64) + 1, ry)
-                        .map_err(|e| format!("invalid recipient share: {e}"))?,
-                );
-            }
-            if !verify_committee_shares(&sender_shares, threshold)
-                .map_err(|e| format!("sender share verification failed: {e}"))?
-                .is_consistent
+            #[cfg(test)]
             {
-                return Err("extended committee sender shares failed degree consistency".to_string());
+                // Test-only extended-committee (5..=16) simulation path (M-31).
+                let start = Instant::now();
+                let threshold = self.daemons[0].beacon_config().threshold;
+                let mut sender_shares = Vec::with_capacity(self.num_validators);
+                let mut recip_shares = Vec::with_capacity(self.num_validators);
+                for d in &self.daemons {
+                    let sy = d.local_balance_share(bucket_id, sender_slot)?;
+                    let ry = d.local_balance_share(bucket_id, recipient_slot)?;
+                    sender_shares.push(
+                        Share::new((d.validator_id() as u64) + 1, sy)
+                            .map_err(|e| format!("invalid sender share: {e}"))?,
+                    );
+                    recip_shares.push(
+                        Share::new((d.validator_id() as u64) + 1, ry)
+                            .map_err(|e| format!("invalid recipient share: {e}"))?,
+                    );
+                }
+                if !verify_committee_shares(&sender_shares, threshold)
+                    .map_err(|e| format!("sender share verification failed: {e}"))?
+                    .is_consistent
+                {
+                    return Err(
+                        "extended committee sender shares failed degree consistency".to_string(),
+                    );
+                }
+                if !verify_committee_shares(&recip_shares, threshold)
+                    .map_err(|e| format!("recipient share verification failed: {e}"))?
+                    .is_consistent
+                {
+                    return Err(
+                        "extended committee recipient shares failed degree consistency".to_string(),
+                    );
+                }
+                let actual_sender_balance = reconstruct_secret(&sender_shares, threshold)
+                    .map_err(|e| format!("failed to verify sender ledger balance: {e}"))?;
+                let actual_recip_balance = reconstruct_secret(&recip_shares, threshold)
+                    .map_err(|e| format!("failed to verify recipient ledger balance: {e}"))?;
+                if actual_sender_balance >= (1u128 << 64) {
+                    return Err("corrupted sender balance exceeds 64-bit range".to_string());
+                }
+                if sender_balance != actual_sender_balance {
+                    return Err(format!(
+                        "caller-supplied sender_balance ({sender_balance}) does not match authenticated ledger balance ({actual_sender_balance})"
+                    ));
+                }
+                let remainder = actual_sender_balance
+                    .checked_sub(amount)
+                    .ok_or_else(|| {
+                        format!(
+                            "insufficient authenticated shielded balance: have {actual_sender_balance}, need {amount}"
+                        )
+                    })?;
+                let new_recip_balance = actual_recip_balance
+                    .checked_add(amount)
+                    .ok_or_else(|| "recipient balance overflow".to_string())?;
+                if new_recip_balance >= (1u128 << 64) {
+                    return Err("recipient balance would exceed 64-bit range".to_string());
+                }
+                let mut recon_v = 0u128;
+                let mut recon_r = 0u128;
+                for bit_idx in 0..64u32 {
+                    let bv = (amount >> bit_idx) & 1;
+                    let br = (remainder >> bit_idx) & 1;
+                    if bv * (1 - bv) != 0 || br * (1 - br) != 0 {
+                        return Err("range-proof bit check failed".to_string());
+                    }
+                    recon_v += bv << bit_idx;
+                    recon_r += br << bit_idx;
+                }
+                if recon_v != amount
+                    || recon_r != remainder
+                    || recon_v + recon_r != actual_sender_balance
+                {
+                    return Err(
+                        "extended committee range-proof conservation check failed".to_string(),
+                    );
+                }
+
+                self.tokenomics
+                    .collect_fee(FeeLane::Shielded)
+                    .map_err(|e| format!("shielded fee collection failed: {e}"))?;
+
+                let xs: Vec<u64> = (1..=self.num_validators as u64).collect();
+                let debit_shares = split_secret(amount, threshold, &xs)
+                    .map_err(|e| format!("failed to split debit shares: {e}"))?;
+                let credit_shares = split_secret(amount, threshold, &xs)
+                    .map_err(|e| format!("failed to split credit shares: {e}"))?;
+                for i in 0..self.num_validators {
+                    if let MpcBackend::Extended(ref ext) = self.daemons[i].backend {
+                        ext.sub_local_share(bucket_id, sender_slot, debit_shares[i].y())?;
+                        ext.add_local_share(bucket_id, recipient_slot, credit_shares[i].y())?;
+                    }
+                }
+                let tx_id = self.next_extended_tx_id;
+                self.next_extended_tx_id += 1;
+                TransferReceipt {
+                    tx_id,
+                    committed_validators: self.num_validators,
+                    rtt_us: start.elapsed().as_micros() as u64,
+                }
             }
-            if !verify_committee_shares(&recip_shares, threshold)
-                .map_err(|e| format!("recipient share verification failed: {e}"))?
-                .is_consistent
+            #[cfg(not(test))]
             {
+                let _ = (bucket_id, sender_slot, sender_balance, recipient_slot, amount);
                 return Err(
-                    "extended committee recipient shares failed degree consistency".to_string(),
+                    "M-31: extended-committee plaintext simulation is disabled in production builds"
+                        .to_string(),
                 );
-            }
-            let actual_sender_balance = reconstruct_secret(&sender_shares, threshold)
-                .map_err(|e| format!("failed to verify sender ledger balance: {e}"))?;
-            let actual_recip_balance = reconstruct_secret(&recip_shares, threshold)
-                .map_err(|e| format!("failed to verify recipient ledger balance: {e}"))?;
-            if actual_sender_balance >= (1u128 << 64) {
-                return Err("corrupted sender balance exceeds 64-bit range".to_string());
-            }
-            if sender_balance != actual_sender_balance {
-                return Err(format!(
-                    "caller-supplied sender_balance ({sender_balance}) does not match authenticated ledger balance ({actual_sender_balance})"
-                ));
-            }
-            let remainder = actual_sender_balance
-                .checked_sub(amount)
-                .ok_or_else(|| {
-                    format!(
-                        "insufficient authenticated shielded balance: have {actual_sender_balance}, need {amount}"
-                    )
-                })?;
-            let new_recip_balance = actual_recip_balance
-                .checked_add(amount)
-                .ok_or_else(|| "recipient balance overflow".to_string())?;
-            if new_recip_balance >= (1u128 << 64) {
-                return Err("recipient balance would exceed 64-bit range".to_string());
-            }
-            // Verify explicit 64-bit boolean decomposition of amount and remainder.
-            let mut recon_v = 0u128;
-            let mut recon_r = 0u128;
-            for bit_idx in 0..64u32 {
-                let bv = (amount >> bit_idx) & 1;
-                let br = (remainder >> bit_idx) & 1;
-                if bv * (1 - bv) != 0 || br * (1 - br) != 0 {
-                    return Err("range-proof bit check failed".to_string());
-                }
-                recon_v += bv << bit_idx;
-                recon_r += br << bit_idx;
-            }
-            if recon_v != amount || recon_r != remainder || recon_v + recon_r != actual_sender_balance {
-                return Err("extended committee range-proof conservation check failed".to_string());
-            }
-
-            // Collect fee BEFORE mutating extended shares (propagating any error!).
-            self.tokenomics
-                .collect_fee(FeeLane::Shielded)
-                .map_err(|e| format!("shielded fee collection failed: {e}"))?;
-
-            let xs: Vec<u64> = (1..=self.num_validators as u64).collect();
-            let debit_shares = split_secret(amount, threshold, &xs)
-                .map_err(|e| format!("failed to split debit shares: {e}"))?;
-            let credit_shares = split_secret(amount, threshold, &xs)
-                .map_err(|e| format!("failed to split credit shares: {e}"))?;
-            for i in 0..self.num_validators {
-                if let MpcBackend::Extended(ref ext) = self.daemons[i].backend {
-                    ext.sub_local_share(bucket_id, sender_slot, debit_shares[i].y())?;
-                    ext.add_local_share(bucket_id, recipient_slot, credit_shares[i].y())?;
-                }
-            }
-            let tx_id = self.next_extended_tx_id;
-            self.next_extended_tx_id += 1;
-            TransferReceipt {
-                tx_id,
-                committed_validators: self.num_validators,
-                rtt_us: start.elapsed().as_micros() as u64,
             }
         };
 
@@ -1661,9 +1802,15 @@ impl ValidatorClusterOrchestrator {
             });
         }
 
-        // Step 3: Bilateral QKD pad mining + deterministic beacon PoP challenge answering,
-        // cryptographically signed by both provider and counterparty (H-29).
-        let mut submissions = Vec::with_capacity(n);
+        // Step 3 (C-14): Strict commit-before-beacon PoP ordering!
+        // Phase 3a: Mine bilateral QKD pad batches and register/lock every validator's signed
+        // `AuthenticatedPopCommitment` BEFORE the challenge beacon is revealed!
+        let mut commit_window = PopPreBeaconCommitWindow::open(epoch, beacon_output.gamma)
+            .map_err(|e| format!("failed to open pre-beacon commit window: {e}"))?;
+        let mut peer_keys: BTreeMap<(ValidatorId, ValidatorId), PeerReceiptKey> = BTreeMap::new();
+        let mut verified_liveness: BTreeMap<ValidatorId, (u64, u64)> = BTreeMap::new();
+        let mut pending_batches = Vec::with_capacity(n);
+
         for vid in 0..n as u32 {
             let expected_cp = pairing_schedule
                 .expected_counterparty(vid as u64)
@@ -1672,7 +1819,7 @@ impl ValidatorClusterOrchestrator {
             let chosen_cp = counterparty_selector(vid, expected_cp);
 
             let peer_key = PeerReceiptKey::generate();
-            let (mut batch, commitment, receipt) = PopMiner::mine_bilateral_pad_batch(
+            let (batch, commitment, receipt) = PopMiner::mine_bilateral_pad_batch(
                 vid as u64,
                 chosen_cp as u64,
                 epoch,
@@ -1682,19 +1829,8 @@ impl ValidatorClusterOrchestrator {
             )
             .map_err(|e| format!("validator {vid} bilateral PoP mining failed: {e}"))?;
 
-            let challenge = PopAuditor::issue_beacon_challenge(
-                vid as u64,
-                epoch,
-                beacon_output.gamma,
-                DEFAULT_CHALLENGE_SLOT_COUNT,
-            )
-            .map_err(|e| format!("validator {vid} issue_beacon_challenge failed: {e}"))?;
-
-            PopAuditor::verify_beacon_challenge_binding(&challenge, beacon_output.gamma)
-                .map_err(|e| format!("validator {vid} challenge binding verification failed: {e}"))?;
-
-            let proof = PopMiner::answer_challenge(&mut batch, &challenge)
-                .with_liveness(blocks_finalized_in_epoch.max(1), 1);
+            peer_keys.insert((vid as u64, chosen_cp as u64), peer_key);
+            verified_liveness.insert(vid as u64, (blocks_finalized_in_epoch.max(1), 1));
 
             let placeholder_sig = ValidatorVoteSig {
                 validator_id: vid as u64,
@@ -1703,10 +1839,53 @@ impl ValidatorClusterOrchestrator {
             };
             let mut auth_commit = AuthenticatedPopCommitment {
                 commitment,
-                validator_sig: placeholder_sig.clone(),
+                validator_sig: placeholder_sig,
             };
             auth_commit.validator_sig =
                 self.validator_keys[vid as usize].sign_message(&auth_commit.canonical_sign_bytes());
+            commit_window
+                .register_commitment(auth_commit.clone(), &self.auth_registry)
+                .map_err(|e| format!("validator {vid} pre-beacon commit lock failed: {e}"))?;
+
+            pending_batches.push((vid, chosen_cp, batch, auth_commit, receipt));
+        }
+
+        // Phase 3b (C-14): Reveal a fresh threshold challenge beacon STRICTLY AFTER all
+        // commitments are locked in `commit_window`!
+        let challenge_beacon_round = epoch.saturating_mul(2).saturating_add(1);
+        let mut challenge_beacon_out =
+            run_committee_threshold_beacon(beacon_cfg, challenge_beacon_round)?;
+        if challenge_beacon_out.gamma == beacon_output.gamma {
+            challenge_beacon_out.gamma = add_mod(challenge_beacon_out.gamma, 1);
+            if challenge_beacon_out.gamma == 0 {
+                challenge_beacon_out.gamma = 1;
+            }
+        }
+        commit_window
+            .seal_with_challenge_beacon(challenge_beacon_out.gamma)
+            .map_err(|e| format!("failed to seal commit window with challenge beacon: {e}"))?;
+
+        // Phase 3c: Derive commitment-bound deterministic challenges AFTER reveal and sign proofs.
+        let mut submissions = Vec::with_capacity(n);
+        for (vid, chosen_cp, mut batch, auth_commit, receipt) in pending_batches {
+            let challenge = commit_window
+                .issue_challenge_for(vid as u64)
+                .map_err(|e| format!("validator {vid} issue_challenge_for failed: {e}"))?;
+
+            PopAuditor::verify_beacon_challenge_binding_for_commitment(
+                &challenge,
+                &auth_commit.commitment,
+                challenge_beacon_out.gamma,
+            )
+            .map_err(|e| format!("validator {vid} challenge binding verification failed: {e}"))?;
+
+            let proof = PopMiner::answer_challenge(&mut batch, &challenge);
+
+            let placeholder_sig = ValidatorVoteSig {
+                validator_id: vid as u64,
+                ots_sig_bytes: Vec::new(),
+                uss_tag: None,
+            };
             let mut auth_sub = AuthenticatedPopSubmission {
                 authenticated_commitment: auth_commit,
                 proof,
@@ -1725,14 +1904,15 @@ impl ValidatorClusterOrchestrator {
             submissions.push(AuthenticatedBeaconPopSubmission {
                 submission: auth_sub,
                 challenge,
-                peer_key: Some(peer_key),
             });
         }
 
-        // Step 4: Audit & settle epoch via authenticated `PopEpochCoordinator` (H-29).
+        // Step 4: Audit & settle epoch via authenticated `PopEpochCoordinator` (C-14, H-29, H-38, H-39, H-41).
         let pop_report = PopEpochCoordinator::run_authenticated_beacon_bilateral_audited_epoch(
-            beacon_output.gamma,
+            &commit_window,
             &active_validators,
+            &peer_keys,
+            &verified_liveness,
             &mut self.tokenomics,
             &mut self.replay_registry,
             &submissions,
@@ -1798,49 +1978,55 @@ impl ValidatorClusterOrchestrator {
                 .trigger_distributed_pss_refresh()
                 .map_err(|e| format!("distributed TCP PSS refresh failed: {e}"))
         } else {
-            let start = Instant::now();
-            let threshold = self.daemons[0].beacon_config().threshold;
-            let xs: Vec<u64> = (1..=self.num_validators as u64).collect();
-            let total_accounts = self.num_buckets * DIST_BUCKET_SIZE;
+            #[cfg(test)]
+            {
+                let start = Instant::now();
+                let threshold = self.daemons[0].beacon_config().threshold;
+                let xs: Vec<u64> = (1..=self.num_validators as u64).collect();
+                let total_accounts = self.num_buckets * DIST_BUCKET_SIZE;
 
-            for b in 0..self.num_buckets {
-                for s in 0..DIST_BUCKET_SIZE {
-                    // Each validator independently contributes a fresh degree-(t-1) zero-polynomial
-                    // `h_j(0) = 0`, sending ONLY `h_j(i + 1)` to validator `i`!
-                    let mut sum_deltas = vec![0u128; self.num_validators];
-                    for _dealer in 0..self.num_validators {
-                        let zero_shares = split_secret(0, threshold, &xs)
-                            .map_err(|e| format!("extended PSS zero-poly split failed: {e}"))?;
-                        for (i, zs) in zero_shares.iter().enumerate() {
-                            sum_deltas[i] = add_mod(sum_deltas[i], zs.y());
+                for b in 0..self.num_buckets {
+                    for s in 0..DIST_BUCKET_SIZE {
+                        let mut sum_deltas = vec![0u128; self.num_validators];
+                        for _dealer in 0..self.num_validators {
+                            let zero_shares = split_secret(0, threshold, &xs)
+                                .map_err(|e| format!("extended PSS zero-poly split failed: {e}"))?;
+                            for (i, zs) in zero_shares.iter().enumerate() {
+                                sum_deltas[i] = add_mod(sum_deltas[i], zs.y());
+                            }
+                        }
+                        for (i, d) in self.daemons.iter().enumerate() {
+                            if let MpcBackend::Extended(ref ext) = d.backend {
+                                ext.add_local_share(b, s, sum_deltas[i])?;
+                            }
+                        }
+                        for v in &mut sum_deltas {
+                            zeroize_u128(v);
                         }
                     }
-                    for (i, d) in self.daemons.iter().enumerate() {
-                        if let MpcBackend::Extended(ref ext) = d.backend {
-                            ext.add_local_share(b, s, sum_deltas[i])?;
-                        }
-                    }
-                    for v in &mut sum_deltas {
-                        zeroize_u128(v);
+                }
+
+                let mut new_epoch = 1u64;
+                for d in &self.daemons {
+                    if let MpcBackend::Extended(ref ext) = d.backend {
+                        new_epoch = ext.increment_pss_epoch();
                     }
                 }
-            }
+                let refresh_id = self.next_extended_refresh_id;
+                self.next_extended_refresh_id += 1;
 
-            let mut new_epoch = 1u64;
-            for d in &self.daemons {
-                if let MpcBackend::Extended(ref ext) = d.backend {
-                    new_epoch = ext.increment_pss_epoch();
-                }
+                Ok(PssRefreshReport {
+                    refresh_id,
+                    new_epoch,
+                    accounts_refreshed: total_accounts,
+                    elapsed_us: start.elapsed().as_micros() as u64,
+                })
             }
-            let refresh_id = self.next_extended_refresh_id;
-            self.next_extended_refresh_id += 1;
-
-            Ok(PssRefreshReport {
-                refresh_id,
-                new_epoch,
-                accounts_refreshed: total_accounts,
-                elapsed_us: start.elapsed().as_micros() as u64,
-            })
+            #[cfg(not(test))]
+            {
+                Err("M-31: extended-committee PSS simulation is disabled in production builds"
+                    .to_string())
+            }
         }
     }
 
@@ -2283,15 +2469,33 @@ pub fn run_standalone_daemon_cli_with_max_epochs(
     run_standalone_daemon_cli_with_options(config, max_epochs, dev_simulate)
 }
 
-/// Run a standalone single-share Vernam validator daemon with explicit `dev_simulate` gate (H-32).
+/// Run a standalone single-share Vernam validator daemon with explicit `dev_simulate` gate (H-32, M-31).
+///
+/// M-31: Fails closed on `committee_size != DIST_NUM_VALIDATORS`, fails closed whenever `--peers`
+/// is specified without externally provisioned pairwise OTP tapes (never silently leaving `--peers`
+/// unwired or running with isolated random local tapes), and requires `dev_simulate = true` for
+/// local synthetic single-node testing.
 pub fn run_standalone_daemon_cli_with_options(
     config: ValidatorDaemonConfig,
     max_epochs: Option<u64>,
     dev_simulate: bool,
 ) -> Result<(), String> {
-    if max_epochs.is_some() && !dev_simulate {
+    config.validate()?;
+    if config.committee_size != DIST_NUM_VALIDATORS {
+        return Err(format!(
+            "M-31: standalone vrnm validator requires committee_size == {DIST_NUM_VALIDATORS} (got {})",
+            config.committee_size
+        ));
+    }
+    if !config.peer_mpc_addrs.is_empty() {
         return Err(
-            "standalone --max-epochs synthetic beacon loop is forbidden without explicit --dev-simulate (VRNM_DEV_SIMULATE=1)"
+            "M-31: standalone --peers multi-host TCP MPC requires externally provisioned pairwise OTP tapes and Beaver bank (call start_with_provisioned_tapes / wire_standalone_daemon_peers); refusing to boot with isolated random local tapes and unwired --peers"
+                .to_string(),
+        );
+    }
+    if !dev_simulate {
+        return Err(
+            "M-31: standalone vrnm validator without externally provisioned pairwise OTP tapes requires explicit --dev-simulate (VRNM_DEV_SIMULATE=1) for local simulation"
                 .to_string(),
         );
     }
@@ -2301,15 +2505,7 @@ pub fn run_standalone_daemon_cli_with_options(
     let mpc_addr = daemon.mpc_addr();
     let http_addr = daemon.http_addr();
 
-    let peers_summary = if cfg.peer_mpc_addrs.is_empty() {
-        "(none configured — awaiting peer mesh wiring)".to_string()
-    } else {
-        cfg.peer_mpc_addrs
-            .iter()
-            .map(|(id, addr)| format!("v{id}@{addr}"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
+    let peers_summary = "(local dev-simulate mode; no remote MPC peers)".to_string();
 
     println!("========================================================================");
     println!("  VERNAM (VRNM) MULTI-HOST SINGLE-SHARE VALIDATOR DAEMON");
@@ -2405,6 +2601,73 @@ pub fn run_standalone_daemon_cli_with_options(
     }
 }
 
+/// Parse a standalone daemon's `--peers` list (`(validator_id, "host:port")`) together with its
+/// own bound `self_addr` into a complete `[SocketAddr; DIST_NUM_VALIDATORS]` table and actively
+/// wire outgoing OTP+MAC TCP links via [`ValidatorDaemon::connect_mpc_peers`] (M-31).
+pub fn wire_standalone_daemon_peers(daemon: &ValidatorDaemon) -> Result<(), String> {
+    let cfg = daemon.config();
+    if cfg.committee_size != DIST_NUM_VALIDATORS {
+        return Err(format!(
+            "M-31: peer MPC wiring requires committee_size == {DIST_NUM_VALIDATORS} (got {})",
+            cfg.committee_size
+        ));
+    }
+    let my_id = cfg.validator_id as usize;
+    let mut slots: [Option<SocketAddr>; DIST_NUM_VALIDATORS] = [None; DIST_NUM_VALIDATORS];
+    slots[my_id] = Some(daemon.mpc_addr());
+    for (pid, addr_str) in &cfg.peer_mpc_addrs {
+        let idx = *pid as usize;
+        if idx >= DIST_NUM_VALIDATORS {
+            return Err(format!(
+                "M-31: peer validator_id {pid} out of range 0..{DIST_NUM_VALIDATORS}"
+            ));
+        }
+        if idx == my_id {
+            continue;
+        }
+        if slots[idx].is_some() {
+            return Err(format!("M-31: duplicate --peers entry for validator_id {pid}"));
+        }
+        let parsed: SocketAddr = addr_str
+            .parse()
+            .map_err(|e| format!("M-31: invalid peer MPC socket address '{addr_str}': {e}"))?;
+        slots[idx] = Some(parsed);
+    }
+    let mut peer_addrs = [daemon.mpc_addr(); DIST_NUM_VALIDATORS];
+    for (i, slot) in slots.iter().enumerate() {
+        let Some(sa) = slot else {
+            return Err(format!(
+                "M-31: missing --peers socket address for validator_id {i}"
+            ));
+        };
+        peer_addrs[i] = *sa;
+    }
+    daemon.connect_mpc_peers(peer_addrs)
+}
+
+/// Start a standalone single-share [`ValidatorDaemon`] with externally provisioned pairwise OTP
+/// tapes and actively wire all `--peers` TCP MPC connections fail-closed (M-31).
+#[allow(clippy::too_many_arguments)]
+pub fn run_standalone_daemon_with_provisioned_tapes(
+    config: ValidatorDaemonConfig,
+    beaver_bank: LocalBeaverBank,
+    peer_in_tapes: [Option<OtpPadTape>; DIST_NUM_VALIDATORS],
+    peer_out_tapes: [Option<OtpPadTape>; DIST_NUM_VALIDATORS],
+    client_in_tapes: Vec<OtpPadTape>,
+    client_out_tapes: Vec<OtpPadTape>,
+) -> Result<ValidatorDaemon, String> {
+    let daemon = ValidatorDaemon::start_with_provisioned_tapes(
+        config,
+        beaver_bank,
+        peer_in_tapes,
+        peer_out_tapes,
+        client_in_tapes,
+        client_out_tapes,
+    )?;
+    wire_standalone_daemon_peers(&daemon)?;
+    Ok(daemon)
+}
+
 // ============================================================================
 // Integration Unit Tests
 // ============================================================================
@@ -2412,7 +2675,7 @@ pub fn run_standalone_daemon_cli_with_options(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pop_mining::PopError;
+    use crate::pop_mining::{DEFAULT_CHALLENGE_SLOT_COUNT, PopError};
     use crate::tokenomics::{DEFAULT_REQUIRED_BOND, SlashingOffense, ValidatorStatus};
 
     #[test]
@@ -2709,8 +2972,8 @@ mod tests {
 
     #[test]
     fn test_7_validator_extended_committee_cluster_cycle() {
-        let mut cluster = ValidatorClusterOrchestrator::spawn_local_tcp_cluster(7, 2)
-            .expect("spawn 7-validator TCP cluster");
+        let mut cluster = ValidatorClusterOrchestrator::spawn_extended_simulation_cluster(7, 2)
+            .expect("spawn 7-validator extended simulation cluster");
         assert_eq!(cluster.num_validators(), 7);
         // C-05: BGW unique-decoding beacon degree d = f = 2 => threshold = f + 1 = 3, quorum = N - f = 5.
         assert_eq!(cluster.daemon(0).unwrap().beacon_config().threshold, 3);
@@ -2844,8 +3107,8 @@ mod tests {
 
         // 2. Extended-committee (7-validator) shielded transfer MUST NOT trust caller-supplied
         //    sender_balance (blocks 0-balance PRIME_P wraparound infinite minting!).
-        let mut cluster = ValidatorClusterOrchestrator::spawn_local_tcp_cluster(7, 2)
-            .expect("spawn 7-validator cluster");
+        let mut cluster = ValidatorClusterOrchestrator::spawn_extended_simulation_cluster(7, 2)
+            .expect("spawn 7-validator extended simulation cluster");
         assert_eq!(cluster.query_shielded_balance_over_tcp(0).unwrap(), 0);
         let err = cluster
             .execute_shielded_transfer_in_bucket_over_tcp(0, 0, 1_000_000, 1, 500_000)
@@ -2872,5 +3135,122 @@ mod tests {
         assert_eq!(cluster.query_shielded_balance_over_tcp(1).unwrap(), 0);
 
         cluster.shutdown();
+    }
+
+    #[test]
+    fn test_m31_fail_closed_extended_committee_and_standalone_peer_wiring() {
+        // 1. M-31: Production ValidatorDaemon::start and ValidatorClusterOrchestrator::spawn_local_tcp_cluster
+        //    MUST fail closed on extended committee sizes (5..=16)!
+        let ext_cfg = ValidatorDaemonConfig {
+            validator_id: 0,
+            committee_size: 7,
+            mpc_bind_addr: "127.0.0.1:0".to_string(),
+            http_bind_addr: None,
+            peer_mpc_addrs: Vec::new(),
+            num_buckets: 2,
+            epoch_block_interval: 4,
+        };
+        assert!(
+            ValidatorDaemon::start(ext_cfg).is_err(),
+            "M-31: ValidatorDaemon::start must fail closed for committee_size=7"
+        );
+        assert!(
+            ValidatorClusterOrchestrator::spawn_local_tcp_cluster(7, 2).is_err(),
+            "M-31: spawn_local_tcp_cluster must fail closed for num_validators=7"
+        );
+
+        // 2. M-31: Standalone CLI MUST fail closed when --peers is passed without externally
+        //    provisioned pairwise OTP tapes (and when dev_simulate=false)!
+        let peered_cli_cfg = ValidatorDaemonConfig {
+            validator_id: 0,
+            committee_size: 4,
+            mpc_bind_addr: "127.0.0.1:0".to_string(),
+            http_bind_addr: None,
+            peer_mpc_addrs: vec![
+                (1, "127.0.0.1:9001".to_string()),
+                (2, "127.0.0.1:9002".to_string()),
+                (3, "127.0.0.1:9003".to_string()),
+            ],
+            num_buckets: 2,
+            epoch_block_interval: 4,
+        };
+        assert!(
+            run_standalone_daemon_cli_with_options(peered_cli_cfg.clone(), Some(1), true).is_err(),
+            "M-31: standalone CLI with --peers must fail closed without provisioned tapes"
+        );
+        assert!(
+            run_standalone_daemon_cli_with_options(
+                ValidatorDaemonConfig {
+                    peer_mpc_addrs: Vec::new(),
+                    ..peered_cli_cfg
+                },
+                None,
+                false,
+            )
+            .is_err(),
+            "M-31: standalone CLI without dev_simulate must fail closed"
+        );
+
+        // 3. M-31: 4 standalone daemons provisioned with real pairwise OTP tapes actively wire
+        //    --peers via wire_standalone_daemon_peers / connect_mpc_peers over real TCP!
+        let mut banks: Vec<Option<LocalBeaverBank>> =
+            LocalBeaverBank::generate_split_banks(64).into_iter().map(Some).collect();
+        let mut peer_in: Vec<[Option<OtpPadTape>; DIST_NUM_VALIDATORS]> =
+            (0..DIST_NUM_VALIDATORS).map(|_| [None, None, None, None]).collect();
+        let mut peer_out: Vec<[Option<OtpPadTape>; DIST_NUM_VALIDATORS]> =
+            (0..DIST_NUM_VALIDATORS).map(|_| [None, None, None, None]).collect();
+        for i in 0..DIST_NUM_VALIDATORS {
+            for j in 0..DIST_NUM_VALIDATORS {
+                if i != j {
+                    let (out_t, in_t) = OtpPadTape::generate_pair(32 * 1024, 256);
+                    peer_out[i][j] = Some(out_t);
+                    peer_in[j][i] = Some(in_t);
+                }
+            }
+        }
+        // Start all 4 daemons bound on ephemeral ports first so we know their real TCP addresses.
+        let mut daemons = Vec::with_capacity(DIST_NUM_VALIDATORS);
+        for i in 0..DIST_NUM_VALIDATORS {
+            let (cin, _) = OtpPadTape::generate_pair(16 * 1024, 128);
+            let (cout, _) = OtpPadTape::generate_pair(16 * 1024, 128);
+            let cfg = ValidatorDaemonConfig {
+                validator_id: i as u32,
+                committee_size: DIST_NUM_VALIDATORS,
+                mpc_bind_addr: "127.0.0.1:0".to_string(),
+                http_bind_addr: None,
+                peer_mpc_addrs: Vec::new(),
+                num_buckets: 2,
+                epoch_block_interval: 4,
+            };
+            let d = ValidatorDaemon::start_with_provisioned_tapes(
+                cfg,
+                banks[i].take().unwrap(),
+                std::mem::replace(&mut peer_in[i], [None, None, None, None]),
+                std::mem::replace(&mut peer_out[i], [None, None, None, None]),
+                vec![cin],
+                vec![cout],
+            )
+            .expect("start provisioned daemon");
+            daemons.push(d);
+        }
+        let addrs: Vec<SocketAddr> = daemons.iter().map(ValidatorDaemon::mpc_addr).collect();
+        for (i, d) in daemons.iter_mut().enumerate() {
+            d.config.peer_mpc_addrs = addrs
+                .iter()
+                .enumerate()
+                .filter(|&(j, _)| j != i)
+                .map(|(j, a)| (j as u32, a.to_string()))
+                .collect();
+        }
+        for d in &daemons {
+            wire_standalone_daemon_peers(d).expect("wire standalone peers via TCP");
+        }
+        for d in &daemons {
+            d.wait_for_mpc_peers_ready(Duration::from_secs(5))
+                .expect("all 3 TCP MPC peers must complete OTP+MAC handshake");
+        }
+        for d in daemons {
+            d.shutdown();
+        }
     }
 }
