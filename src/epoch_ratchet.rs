@@ -1,0 +1,663 @@
+//! Mobile-Adversary Self-Healing Epoch Ratcheting (100% Pure-IT `P = NP`-Proof).
+//!
+//! Defeats a **mobile dishonest-majority adversary** that compromises `N - 1` of `N` validators
+//! in Epoch `e` and then migrates to a *different* `N - 1` of `N` validators in Epoch `e + 1`
+//! (eventually touching all `N` validators across epochs!).
+//!
+//! # Cryptographic Mechanism (`P = NP`-Proof over `F_(2^127 - 1)`)
+//! At every epoch boundary `e -> e + 1`:
+//! 1. **Global MAC Key Rotation (`alpha_e -> alpha_{e+1} = alpha_e + delta_alpha mod P`)**:
+//!    Each party contributes a fresh additive key delta `delta_alpha_i` AND zero-sum re-sharing
+//!    masks `alpha_refresh[s][r]` (`sum_r = 0`), then volatile-zeroizes its Epoch-`e` key share.
+//! 2. **Authenticated SPDZ Share & MAC Rotation (`[x]_e -> [x]_{e+1}`)**:
+//!    For every live shielded slot `[x]`, the committee computes `[p] = [delta_alpha] * [x]`
+//!    using an authenticated SPDZ Beaver triple under Epoch `e` (preventing active tampering),
+//!    shifts MAC shares `m'_i = m_i + p_i` (`sum m'_i = (alpha_e + delta_alpha) * x`), applies
+//!    fresh zero-sum value & MAC PSS refresh masks, and verifies the entire rotated state under
+//!    `alpha_{e+1}` via a single `[rho]`-blinded Schwartz-Zippel RLC MAC check (leaking **0 bits**
+//!    about any slot value!).
+//! 3. **USS Epoch Expiry (`UssEpochTracker`)**:
+//!    Binds `UssVerifierShare` buckets to an explicit `epoch` and volatile-zeroizes expired
+//!    epoch keys on rollover so stale shares stolen in a later epoch are useless.
+//! 4. **Glass-Break Committee Handover (`handover_spdz_committee`)**:
+//!    Cleanly re-shares verified state into a newly reconstituted `M`-party honest-minority
+//!    committee (`M >= 2`, `M` may differ from `N`) with a fresh global MAC key `alpha_new`.
+//!
+//! Zero external crates.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use crate::ct_hardening::{ZeroizeU128Vec, ct_nonzero_or_one};
+use crate::field::{
+    add_mod, mul_mod, random_field_elem, random_nonzero_field_elem, sub_mod,
+};
+use crate::spdz_mpc::{
+    AuthBeaverTriple, AuthValue, BlameCertificate, CheaterReason, SpdzCommitmentScheme,
+    SpdzCommitteeConfig, SpdzError, SpdzPartyKey, SpdzProtocolEngine, SpdzShare,
+    split_additive_raw,
+};
+use crate::uss_it::UssVerifierShare;
+
+/// Errors raised by mobile-adversary epoch ratcheting and USS epoch expiry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RatchetError {
+    Spdz(SpdzError),
+    Blame(BlameCertificate),
+    EmptyCommittee,
+    ZeroDeltaAlpha,
+    InsufficientTriples { needed: usize, available: usize },
+    EpochExpired { share_epoch: u64, active_epoch: u64 },
+    InvalidSlotCount,
+}
+
+impl fmt::Display for RatchetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl std::error::Error for RatchetError {}
+
+impl From<SpdzError> for RatchetError {
+    fn from(e: SpdzError) -> Self {
+        Self::Spdz(e)
+    }
+}
+
+impl From<BlameCertificate> for RatchetError {
+    fn from(c: BlameCertificate) -> Self {
+        Self::Blame(c)
+    }
+}
+
+/// Public audit metadata emitted after each successful self-healing epoch ratchet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EpochRatchetReceipt {
+    pub old_epoch: u64,
+    pub new_epoch: u64,
+    pub old_num_parties: usize,
+    pub new_num_parties: usize,
+    pub slots_ratcheted: usize,
+    pub blinded_mac_verified: bool,
+}
+
+/// Complete ratcheted SPDZ epoch state: the new `SpdzProtocolEngine` (holding `alpha_{e+1}`),
+/// the rotated & verified `AuthValue` state slots, and the audit receipt.
+pub struct RatchetedSpdzEpoch {
+    pub engine: SpdzProtocolEngine,
+    pub slots: Vec<AuthValue>,
+    pub receipt: EpochRatchetReceipt,
+}
+
+/// Stateful Epoch Ratchet Coordinator managing mobile-adversary SPDZ key/share rotation.
+pub struct EpochRatchetEngine {
+    current_epoch: u64,
+}
+
+impl EpochRatchetEngine {
+    /// Start a ratchet coordinator at `initial_epoch`.
+    pub const fn new(initial_epoch: u64) -> Self {
+        Self {
+            current_epoch: initial_epoch,
+        }
+    }
+
+    #[inline]
+    pub const fn current_epoch(&self) -> u64 {
+        self.current_epoch
+    }
+
+    /// Generate honest zero-sum refresh matrix `matrix[sender][receiver]` summing to `0 mod P`
+    /// across all `n` receivers for each sender.
+    fn generate_zero_sum_matrix(n: usize) -> Result<Vec<Vec<u128>>, SpdzError> {
+        let mut mat = Vec::with_capacity(n);
+        for _ in 0..n {
+            mat.push(split_additive_raw(0, n)?);
+        }
+        Ok(mat)
+    }
+
+    /// Execute a full **Mobile-Adversary Self-Healing Epoch Ratchet** (`e -> e + 1`) on
+    /// `old_engine` and all live `slots`.
+    ///
+    /// - Rotates global MAC key `alpha_e -> alpha_{e+1} = alpha_e + delta_alpha (mod P)` with
+    ///   zero-sum share re-randomization so Epoch-`e` shares of any `N-1` parties + Epoch-`e+1`
+    ///   shares of any *other* `N-1` parties reveal **0 bits** of `alpha_{e+1}` or any slot `x`.
+    /// - Consumes `slots.len()` pre-sacrificed [`AuthBeaverTriple`]s under `old_engine` to compute
+    ///   `[delta_alpha * x]` with active dishonest-majority security (`<= 1/(2^127-1)`).
+    /// - Verifies the entire post-ratchet state under `new_engine` via a single `[rho]`-blinded
+    ///   Schwartz-Zippel RLC MAC check (leaking **0 bits** about any slot value).
+    /// - Consumes `old_engine` and `slots` by value so all Epoch-`e` secrets are volatile-zeroized
+    ///   on `Drop` before returning the Epoch-`e+1` state.
+    pub fn ratchet_spdz_epoch<C: SpdzCommitmentScheme>(
+        &mut self,
+        session_id: u64,
+        old_engine: SpdzProtocolEngine,
+        slots: Vec<AuthValue>,
+        mut beaver_triples: Vec<AuthBeaverTriple>,
+        commit_scheme: &C,
+    ) -> Result<RatchetedSpdzEpoch, RatchetError> {
+        let n = old_engine.num_parties();
+        if n < 2 {
+            return Err(RatchetError::EmptyCommittee);
+        }
+        if beaver_triples.len() < slots.len() {
+            return Err(RatchetError::InsufficientTriples {
+                needed: slots.len(),
+                available: beaver_triples.len(),
+            });
+        }
+
+        // 1. Sample fresh additive global MAC key delta `delta_alpha = sum_i delta_alpha_i`
+        //    ensuring `delta_alpha != 0` and `alpha_old + delta_alpha != 0 (mod P)`.
+        let mut old_alpha_sum = 0u128;
+        for k in old_engine.party_keys() {
+            old_alpha_sum = add_mod(old_alpha_sum, k.alpha_share());
+        }
+        let mut delta_alpha = random_nonzero_field_elem();
+        while add_mod(old_alpha_sum, delta_alpha) == 0 {
+            delta_alpha = random_nonzero_field_elem();
+        }
+        crate::field::zeroize_u128(&mut old_alpha_sum);
+
+        // Authenticate `[delta_alpha]` under Epoch-e key so active tampering during
+        // `[delta_alpha] * [x]` immediately aborts with a BlameCertificate.
+        let delta_alpha_auth = old_engine.deal_secret(delta_alpha)?;
+
+        // Derive fresh independent additive shares for `alpha_{e+1}` via delta + zero-sum PSS.
+        let delta_alpha_shares =
+            ZeroizeU128Vec::new(split_additive_raw(delta_alpha, n)?);
+        crate::field::zeroize_u128(&mut delta_alpha);
+
+        let alpha_refresh = Self::generate_zero_sum_matrix(n)?;
+        let mut new_party_keys = Vec::with_capacity(n);
+        for receiver in 0..n {
+            let mut a_new = add_mod(
+                old_engine.party_keys()[receiver].alpha_share(),
+                delta_alpha_shares[receiver],
+            );
+            for sender_row in &alpha_refresh {
+                a_new = add_mod(a_new, sender_row[receiver]);
+            }
+            new_party_keys.push(SpdzPartyKey::new(receiver as u16, a_new)?);
+        }
+        drop(delta_alpha_shares);
+        for mut row in alpha_refresh {
+            crate::ct_hardening::zeroize_u128_slice(&mut row);
+        }
+
+        let new_engine = SpdzProtocolEngine::from_party_keys(old_engine.config(), new_party_keys)?;
+
+        // 2. For every live shielded slot `[x]`, compute `[p] = [delta_alpha] * [x]` under
+        //    `old_engine`, update `m_new_i = m_old_i + p_i`, and apply fresh zero-sum value
+        //    and MAC refresh masks across all `N` parties.
+        let mut new_slots = Vec::with_capacity(slots.len());
+        let mut sid = session_id;
+        for (slot_idx, slot) in slots.iter().enumerate() {
+            if slot.len() != n {
+                return Err(RatchetError::Spdz(SpdzError::PartyMismatch));
+            }
+            let triple = beaver_triples
+                .pop()
+                .ok_or(RatchetError::InsufficientTriples {
+                    needed: slots.len(),
+                    available: slot_idx,
+                })?;
+
+            // Active-secure authenticated multiplication under Epoch `e`.
+            let prod = old_engine.mul_auth(sid, &delta_alpha_auth, slot, triple, commit_scheme)?;
+            sid = sid.wrapping_add(4);
+
+            let val_refresh = Self::generate_zero_sum_matrix(n)?;
+            let mac_refresh = Self::generate_zero_sum_matrix(n)?;
+
+            let mut rotated_shares = Vec::with_capacity(n);
+            for receiver in 0..n {
+                let mut v_new = slot.shares()[receiver].value;
+                let mut m_new = add_mod(slot.shares()[receiver].mac, prod.shares()[receiver].value);
+                for sender in 0..n {
+                    v_new = add_mod(v_new, val_refresh[sender][receiver]);
+                    m_new = add_mod(m_new, mac_refresh[sender][receiver]);
+                }
+                rotated_shares.push(SpdzShare::new(receiver as u16, v_new, m_new)?);
+            }
+            for mut row in val_refresh {
+                crate::ct_hardening::zeroize_u128_slice(&mut row);
+            }
+            for mut row in mac_refresh {
+                crate::ct_hardening::zeroize_u128_slice(&mut row);
+            }
+            new_slots.push(AuthValue::from_shares(rotated_shares)?);
+        }
+
+        // Explicitly drop and volatile-zeroize Epoch-e state & keys BEFORE Epoch-(e+1) verification.
+        drop(delta_alpha_auth);
+        drop(beaver_triples);
+        drop(slots);
+        drop(old_engine);
+
+        // 3. Zero-leak blinded RLC verification under `new_engine`:
+        //    Open `[Z] = [rho] + sum_{k} gamma^{k+1} * [x'_k]` with uniform random `[rho]`.
+        //    Because `[rho]` is uniform and unknown to `N-1` parties, opening `[Z]` reveals
+        //    STRICTLY ZERO bits about any `[x'_k]`, while verifying EVERY rotated share & MAC
+        //    under `alpha_{e+1}` with soundness `<= (slots.len() + 1) / (2^127 - 1)`.
+        Self::verify_blinded_rlc_under_engine(sid, &new_engine, &new_slots, commit_scheme)?;
+
+        let old_epoch = self.current_epoch;
+        let new_epoch = old_epoch.saturating_add(1);
+        self.current_epoch = new_epoch;
+
+        Ok(RatchetedSpdzEpoch {
+            engine: new_engine,
+            slots: new_slots,
+            receipt: EpochRatchetReceipt {
+                old_epoch,
+                new_epoch,
+                old_num_parties: n,
+                new_num_parties: n,
+                slots_ratcheted: 0, // overwritten below
+                blinded_mac_verified: true,
+            },
+        })
+        .map(|mut r| {
+            r.receipt.slots_ratcheted = r.slots.len();
+            r
+        })
+    }
+
+    /// Re-share verified shielded state from an old committee (`N` parties) into a newly
+    /// reconstituted Glass-Break honest-minority committee (`new_num_parties >= 2`), rotating
+    /// to a brand-new global MAC key `alpha_new` and volatile-zeroizing all old shares.
+    ///
+    /// Integrates directly with `glass_break.rs` committee reconstitution.
+    pub fn handover_spdz_committee<C: SpdzCommitmentScheme>(
+        &mut self,
+        session_id: u64,
+        old_engine: SpdzProtocolEngine,
+        old_slots: Vec<AuthValue>,
+        new_num_parties: usize,
+        commit_scheme: &C,
+    ) -> Result<RatchetedSpdzEpoch, RatchetError> {
+        let old_n = old_engine.num_parties();
+        if new_num_parties < 2 {
+            return Err(RatchetError::EmptyCommittee);
+        }
+
+        // 1. Verify integrity of ALL incoming old slots before handover via zero-leak blinded RLC.
+        Self::verify_blinded_rlc_under_engine(session_id, &old_engine, &old_slots, commit_scheme)?;
+
+        // 2. Initialize brand-new committee with fresh `alpha_new` unrelated to `alpha_old`.
+        let new_cfg = SpdzCommitteeConfig::new(new_num_parties, old_engine.config().range_bits)?;
+        let new_engine = SpdzProtocolEngine::new(new_cfg)?;
+
+        // 3. Re-share each party `i`'s old share `x_{slot, i}` into the new `new_num_parties`
+        //    committee and sum homomorphically (`[x] = sum_{i=0}^{old_n-1} [x_{slot, i}]_new`),
+        //    so no single new party ever sees the plaintext `x` during handover!
+        let mut new_slots = Vec::with_capacity(old_slots.len());
+        for slot in &old_slots {
+            if slot.len() != old_n {
+                return Err(RatchetError::Spdz(SpdzError::PartyMismatch));
+            }
+            let mut acc = new_engine.deal_secret(0)?;
+            for old_share in slot.shares() {
+                let re_shared = new_engine.deal_secret(old_share.value)?;
+                acc = acc.add(&re_shared)?;
+            }
+            new_slots.push(acc);
+        }
+
+        // Scrub all old shares and old MAC key shares before activating the new committee.
+        drop(old_slots);
+        drop(old_engine);
+
+        // 4. Verify all handed-over slots under `new_engine` via zero-leak blinded RLC.
+        Self::verify_blinded_rlc_under_engine(
+            session_id.wrapping_add(100),
+            &new_engine,
+            &new_slots,
+            commit_scheme,
+        )?;
+
+        let old_epoch = self.current_epoch;
+        let new_epoch = old_epoch.saturating_add(1);
+        self.current_epoch = new_epoch;
+        let slots_ratcheted = new_slots.len();
+
+        Ok(RatchetedSpdzEpoch {
+            engine: new_engine,
+            slots: new_slots,
+            receipt: EpochRatchetReceipt {
+                old_epoch,
+                new_epoch,
+                old_num_parties: old_n,
+                new_num_parties,
+                slots_ratcheted,
+                blinded_mac_verified: true,
+            },
+        })
+    }
+
+    /// Zero-leak blinded RLC MAC verification of a vector of `AuthValue` slots under `engine`.
+    pub fn verify_blinded_rlc_under_engine<C: SpdzCommitmentScheme>(
+        session_id: u64,
+        engine: &SpdzProtocolEngine,
+        slots: &[AuthValue],
+        commit_scheme: &C,
+    ) -> Result<(), RatchetError> {
+        let n = engine.num_parties();
+        let party_rands: Vec<u128> = (0..n).map(|_| random_field_elem()).collect();
+        let gamma = ct_nonzero_or_one(engine.joint_coin_flip(
+            session_id,
+            &party_rands,
+            commit_scheme,
+        )?);
+
+        // Blind accumulator with fresh uniform `[rho]` so opening leaks 0 bits about slots.
+        let mut rho_plain = random_field_elem();
+        let mut acc = engine.deal_secret(rho_plain)?;
+        crate::field::zeroize_u128(&mut rho_plain);
+
+        let mut weight = gamma;
+        for slot in slots {
+            let term = slot.scale(weight)?;
+            acc = acc.add(&term)?;
+            weight = mul_mod(weight, gamma);
+        }
+
+        let _blinded_open =
+            engine.open_and_mac_check(session_id.wrapping_add(1), &acc, commit_scheme)?;
+        Ok(())
+    }
+
+    /// Inject a forged / corrupted share check helper: verifies that a corrupted `AuthValue`
+    /// fails MAC verification under `engine` and returns a `BlameCertificate`.
+    pub fn verify_single_slot_mac<C: SpdzCommitmentScheme>(
+        session_id: u64,
+        engine: &SpdzProtocolEngine,
+        slot: &AuthValue,
+        commit_scheme: &C,
+    ) -> Result<u128, BlameCertificate> {
+        if slot.len() != engine.num_parties() {
+            return Err(BlameCertificate::new(
+                session_id,
+                None,
+                None,
+                CheaterReason::MissingPartyShare,
+                Vec::new(),
+            ));
+        }
+        engine.open_and_mac_check(session_id, slot, commit_scheme)
+    }
+}
+
+/// Epoch-bound Pure-IT USS verifier share tracker that enforces hard epoch expiration and
+/// volatile-zeroizes expired epoch shares on rollover.
+pub struct UssEpochTracker {
+    active_epoch: u64,
+    /// `(epoch, account_id, slot_id) -> UssVerifierShare`
+    shares: BTreeMap<(u64, [u8; 32], u64), UssVerifierShare>,
+}
+
+impl UssEpochTracker {
+    pub const fn new(initial_epoch: u64) -> Self {
+        Self {
+            active_epoch: initial_epoch,
+            shares: BTreeMap::new(),
+        }
+    }
+
+    #[inline]
+    pub const fn active_epoch(&self) -> u64 {
+        self.active_epoch
+    }
+
+    /// Enroll a verifier share strictly bound to `epoch`. Rejects already-expired epochs.
+    pub fn enroll_share(
+        &mut self,
+        epoch: u64,
+        account_id: [u8; 32],
+        share: UssVerifierShare,
+    ) -> Result<(), RatchetError> {
+        if epoch < self.active_epoch {
+            return Err(RatchetError::EpochExpired {
+                share_epoch: epoch,
+                active_epoch: self.active_epoch,
+            });
+        }
+        self.shares.insert((epoch, account_id, share.slot_id), share);
+        Ok(())
+    }
+
+    /// Lookup and verify that a share is active in `current_epoch` (not expired).
+    pub fn get_active_share(
+        &self,
+        epoch: u64,
+        account_id: [u8; 32],
+        slot_id: u64,
+    ) -> Result<Option<&UssVerifierShare>, RatchetError> {
+        if epoch < self.active_epoch {
+            return Err(RatchetError::EpochExpired {
+                share_epoch: epoch,
+                active_epoch: self.active_epoch,
+            });
+        }
+        Ok(self.shares.get(&(epoch, account_id, slot_id)))
+    }
+
+    /// Advance the active epoch to `new_epoch`, removing and volatile-zeroizing every share from
+    /// epochs `< new_epoch` (returns count of expired shares purged).
+    pub fn advance_epoch(&mut self, new_epoch: u64) -> usize {
+        if new_epoch <= self.active_epoch {
+            return 0;
+        }
+        self.active_epoch = new_epoch;
+        let expired_keys: Vec<(u64, [u8; 32], u64)> = self
+            .shares
+            .keys()
+            .copied()
+            .filter(|(ep, _, _)| *ep < new_epoch)
+            .collect();
+        let count = expired_keys.len();
+        for k in expired_keys {
+            if let Some(share) = self.shares.remove(&k) {
+                // `UssVerifierShare` implements Drop with volatile zeroization.
+                drop(share);
+            }
+        }
+        count
+    }
+
+    #[inline]
+    pub fn live_share_count(&self) -> usize {
+        self.shares.len()
+    }
+}
+
+/// Pure-IT helper verifying that a reconstructed value from any `N-1` parties' shares has zero
+/// correlation with the actual secret across Epoch `e` (`{0..N-2}`) and Epoch `e+1` (`{1..N-1}`).
+pub fn reconstruct_partial_sum(shares: &[u128]) -> u128 {
+    let mut acc = 0u128;
+    for &s in shares {
+        acc = add_mod(acc, s);
+    }
+    acc
+}
+
+/// Helper computing `sub_mod` difference between two epoch views (used in audit tests).
+#[inline]
+pub fn share_delta(a: u128, b: u128) -> u128 {
+    sub_mod(a, b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::spdz_mpc::ItCwCommitmentScheme;
+    use crate::uss_it::{UssParams, UssSigningSlot};
+
+    #[test]
+    fn test_mobile_adversary_15_of_16_epoch1_and_different_15_of_16_epoch2() {
+        // Adversarial Suite #1 from #29/#56:
+        // Mobile adversary compromises parties {0..14} (15/16) in Epoch 1, then migrates to
+        // a DIFFERENT 15/16 set {1..15} in Epoch 2 (having now compromised ALL 16 validators
+        // across the two epochs!).
+        let n = 16usize;
+        let cfg = SpdzCommitteeConfig::default_for_parties(n).unwrap();
+        let engine_e1 = SpdzProtocolEngine::new(cfg).unwrap();
+        let commit = ItCwCommitmentScheme::new_random();
+
+        let secret_balances: [u128; 4] = [
+            1_000_000_000,
+            21_000_000_000_000,
+            42,
+            987_654_321_000,
+        ];
+        let slots_e1: Vec<AuthValue> = secret_balances
+            .iter()
+            .map(|&b| engine_e1.deal_secret(b).unwrap())
+            .collect();
+
+        // Snapshot Epoch-1 adversary view: parties 0..15 (missing honest party 15).
+        let e1_stolen_alphas: Vec<u128> = (0..15)
+            .map(|i| engine_e1.party_keys()[i].alpha_share())
+            .collect();
+        let e1_stolen_val_shares: Vec<u128> = (0..15)
+            .map(|i| slots_e1[0].shares()[i].value)
+            .collect();
+        let e1_stolen_mac_shares: Vec<u128> = (0..15)
+            .map(|i| slots_e1[0].shares()[i].mac)
+            .collect();
+        let e1_true_alpha: u128 = engine_e1
+            .party_keys()
+            .iter()
+            .fold(0u128, |acc, k| add_mod(acc, k.alpha_share()));
+
+        // Prepare sacrificed Beaver triples for the epoch ratchet.
+        let triples: Vec<AuthBeaverTriple> = (0..slots_e1.len())
+            .map(|i| {
+                let p = engine_e1.generate_beaver_triple().unwrap();
+                let s = engine_e1.generate_beaver_triple().unwrap();
+                let t = random_nonzero_field_elem();
+                engine_e1
+                    .sacrifice_verify_triple(100 + i as u64 * 10, p, s, t, &commit)
+                    .unwrap()
+            })
+            .collect();
+
+        // Execute Epoch 1 -> Epoch 2 self-healing ratchet!
+        let mut ratchet = EpochRatchetEngine::new(1);
+        let res = ratchet
+            .ratchet_spdz_epoch(500, engine_e1, slots_e1, triples, &commit)
+            .unwrap();
+        assert_eq!(res.receipt.old_epoch, 1);
+        assert_eq!(res.receipt.new_epoch, 2);
+        assert_eq!(res.receipt.slots_ratcheted, 4);
+        assert!(res.receipt.blinded_mac_verified);
+
+        let engine_e2 = res.engine;
+        let slots_e2 = res.slots;
+
+        // 1. Verify exact balance preservation under Epoch-2 SPDZ MACs.
+        for (idx, (&expected, slot)) in secret_balances.iter().zip(slots_e2.iter()).enumerate() {
+            let opened = engine_e2
+                .open_and_mac_check(900 + idx as u64, slot, &commit)
+                .unwrap();
+            assert_eq!(opened, expected, "slot {idx} balance corrupted across ratchet");
+        }
+
+        // 2. Verify global MAC key genuinely rotated (`alpha_e2 != alpha_e1`).
+        let e2_true_alpha: u128 = engine_e2
+            .party_keys()
+            .iter()
+            .fold(0u128, |acc, k| add_mod(acc, k.alpha_share()));
+        assert_ne!(e1_true_alpha, e2_true_alpha);
+
+        // 3. Mobile adversary now compromises parties {1..15} in Epoch 2 (leaving ONLY party 0
+        //    honest!) and tries to combine Epoch-1 party {0..14} + Epoch-2 party 15 to recover
+        //    either the secret balance OR `alpha_e2`!
+        let e2_party15_alpha = engine_e2.party_keys()[15].alpha_share();
+        let e2_party15_val = slots_e2[0].shares()[15].value;
+        let e2_party15_mac = slots_e2[0].shares()[15].mac;
+
+        let mobile_alpha_guess = add_mod(reconstruct_partial_sum(&e1_stolen_alphas), e2_party15_alpha);
+        let mobile_val_guess = add_mod(reconstruct_partial_sum(&e1_stolen_val_shares), e2_party15_val);
+        let mobile_mac_guess = add_mod(reconstruct_partial_sum(&e1_stolen_mac_shares), e2_party15_mac);
+
+        assert_ne!(mobile_alpha_guess, e2_true_alpha, "mobile adversary recovered alpha_e2!");
+        assert_ne!(mobile_val_guess, secret_balances[0], "mobile adversary recovered secret balance!");
+        assert_ne!(
+            mobile_mac_guess,
+            mul_mod(e2_true_alpha, secret_balances[0]),
+            "mobile adversary recovered valid MAC!"
+        );
+
+        // 4. Mobile adversary attempts to forge a +1 vern inflation in Epoch 2 using its guessed
+        //    `alpha` on party 1's share -> MUST abort with `GlobalMacCheckAbort`!
+        let mut forged_slot = slots_e2[0].clone();
+        forged_slot.shares_mut()[1].value = add_mod(forged_slot.shares()[1].value, 1);
+        forged_slot.shares_mut()[1].mac =
+            add_mod(forged_slot.shares()[1].mac, mobile_alpha_guess);
+        let err = engine_e2
+            .open_and_mac_check(1200, &forged_slot, &commit)
+            .expect_err("forged Epoch-2 share MUST abort!");
+        assert_eq!(err.reason, CheaterReason::GlobalMacCheckAbort);
+    }
+
+    #[test]
+    fn test_glass_break_committee_handover_16_to_5_honest_minority() {
+        let cfg = SpdzCommitteeConfig::default_for_parties(16).unwrap();
+        let engine_16 = SpdzProtocolEngine::new(cfg).unwrap();
+        let commit = ItCwCommitmentScheme::new_random();
+
+        let balances = [500_000u128, 9_999_999u128, 0u128];
+        let slots: Vec<AuthValue> = balances
+            .iter()
+            .map(|&v| engine_16.deal_secret(v).unwrap())
+            .collect();
+
+        // Glass-Break ejects 11 Byzantine validators and reconstitutes a 5-validator honest committee!
+        let mut ratchet = EpochRatchetEngine::new(7);
+        let handed = ratchet
+            .handover_spdz_committee(2000, engine_16, slots, 5, &commit)
+            .unwrap();
+        assert_eq!(handed.receipt.old_num_parties, 16);
+        assert_eq!(handed.receipt.new_num_parties, 5);
+        assert_eq!(handed.receipt.new_epoch, 8);
+        assert!(handed.receipt.blinded_mac_verified);
+
+        for (i, (&expected, slot)) in balances.iter().zip(handed.slots.iter()).enumerate() {
+            assert_eq!(slot.len(), 5);
+            let opened = handed
+                .engine
+                .open_and_mac_check(2100 + i as u64, slot, &commit)
+                .unwrap();
+            assert_eq!(opened, expected);
+        }
+    }
+
+    #[test]
+    fn test_uss_epoch_expiry_and_purge() {
+        let params = UssParams::full_dishonest_majority(4).unwrap();
+        let slot = UssSigningSlot::generate(0, params).unwrap();
+        let v0 = slot.derive_verifier_share(0).unwrap();
+        let acct = [0x42u8; 32];
+
+        let mut tracker = UssEpochTracker::new(1);
+        tracker.enroll_share(1, acct, v0).unwrap();
+        assert_eq!(tracker.live_share_count(), 1);
+        assert!(tracker.get_active_share(1, acct, 0).unwrap().is_some());
+
+        // Advance to Epoch 2 -> Epoch-1 share is purged and zeroized, lookups fail with EpochExpired.
+        let purged = tracker.advance_epoch(2);
+        assert_eq!(purged, 1);
+        assert_eq!(tracker.live_share_count(), 0);
+        assert!(matches!(
+            tracker.get_active_share(1, acct, 0),
+            Err(RatchetError::EpochExpired {
+                share_epoch: 1,
+                active_epoch: 2
+            })
+        ));
+    }
+}

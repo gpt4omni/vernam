@@ -17,7 +17,7 @@ use core::fmt;
 use core::hint::black_box;
 use core::sync::atomic::{Ordering, compiler_fence};
 
-use crate::field::{PRIME_P, add_mod, ct_eq_u128, is_canonical, mul_mod, sub_mod};
+use crate::field::{add_mod, ct_eq_u128, is_canonical, mul_mod, sub_mod};
 
 /// Default bit width covering the full `21,000,000 VRNM` (`2.1e15 < 2^51` vern) supply cap.
 pub const DEFAULT_SPDZ_RANGE_BITS: usize = 52;
@@ -375,11 +375,7 @@ pub fn spdz_sub_const(
     if !is_canonical(constant) {
         return Err(SpdzKernelError::NonCanonicalElement);
     }
-    let neg_c = if constant == 0 {
-        0
-    } else {
-        PRIME_P - constant
-    };
+    let neg_c = sub_mod(0, constant);
     spdz_add_const(x, neg_c, alpha_i)
 }
 
