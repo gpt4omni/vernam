@@ -100,7 +100,8 @@ pub const VERNAM_EXPLORER_HTML: &str = r##"<!DOCTYPE html>
     border-radius: 50%;
     display: grid;
     place-items: center;
-    box-shadow: 0 0 24px rgba(6, 182, 212, 0.35);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
     flex-shrink: 0;
   }
   .logo svg { width: 50px; height: 50px; display: block; }
@@ -817,7 +818,7 @@ pub const VERNAM_EXPLORER_HTML: &str = r##"<!DOCTYPE html>
   <!-- Top Status Banner -->
   <header class="banner">
     <div class="brand">
-      <div class="logo" aria-label="Vernam VRNM"><svg viewBox="0 0 512 512" width="50" height="50"><defs><linearGradient id="vrnmAz" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#06B6D4"/><stop offset="100%" stop-color="#2563EB"/></linearGradient></defs><circle cx="256" cy="256" r="244" fill="#05070D"/><circle cx="256" cy="256" r="218" fill="none" stroke="#1E293B" stroke-width="6"/><path d="M 256 38 A 218 218 0 0 1 445 365" fill="none" stroke="url(#vrnmAz)" stroke-width="10" stroke-linecap="round"/><path d="M 256 474 A 218 218 0 0 1 67 147" fill="none" stroke="#F8FAFC" stroke-width="10" stroke-linecap="round"/><path d="M 142 152 L 200 152 L 256 306 L 312 152 L 370 152 L 278 386 L 234 386 Z" fill="#F8FAFC"/><circle cx="256" cy="184" r="30" fill="none" stroke="url(#vrnmAz)" stroke-width="8"/><line x1="256" y1="154" x2="256" y2="214" stroke="#0EA5E9" stroke-width="7" stroke-linecap="round"/><line x1="226" y1="184" x2="286" y2="184" stroke="#06B6D4" stroke-width="7" stroke-linecap="round"/></svg></div>
+      <div class="logo" aria-label="Vernam VRNM"><svg viewBox="0 0 512 512" width="50" height="50" role="img" aria-label="Vernam Coin Seal"><circle cx="256" cy="256" r="248" fill="#000000"/><path d="M 126 136 L 182 136 L 256 318 L 330 136 L 386 136 L 282 392 L 230 392 Z" fill="#FFFFFF"/><rect x="116" y="196" width="280" height="28" fill="#FFFFFF"/><rect x="142" y="254" width="228" height="28" fill="#FFFFFF"/></svg></div>
       <div>
         <div class="brand-title">
           <h1>Vernam (VRNM) Testnet v2.2</h1>
