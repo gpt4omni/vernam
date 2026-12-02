@@ -1749,6 +1749,20 @@ impl VernamAuthVerifier for MultiTierAuthVerifier {
     }
 }
 
+/// Canonical domain-separated message bytes signed by an account owner (`TxDomain::KeyRotate`)
+/// to cryptographically authorize installing a Pure-IT [`crate::uss_it::UssVerifierShare`] on
+/// target verifier `verifier_x`.
+///
+/// Prevents unauthenticated `POST /uss/share` hijacking or slot-squatting DoS against any
+/// `vrnm1...` address.
+pub fn uss_share_enrollment_message(verifier_x: u64, share_bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(18 + 8 + share_bytes.len());
+    out.extend_from_slice(b"VRNM_USS_ENROLL_V1");
+    out.extend_from_slice(&verifier_x.to_be_bytes());
+    out.extend_from_slice(share_bytes);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

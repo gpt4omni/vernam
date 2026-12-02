@@ -25,7 +25,7 @@ use crate::field::{
 use crate::otp::{
     FRAME_BYTES, MAC_TAG_BYTES, OtpError, PadPage, WalPadBook, open_frame, seal_frame,
 };
-use crate::ots_sig::SignedTx;
+use crate::ots_sig::{OtsPublicKey, OtsSignature, SignedTx};
 use crate::privacy_mpc::{
     ConfidentialTransferRequest, DEFAULT_BUCKET_SIZE, DEFAULT_RANGE_BITS, DEFAULT_THRESHOLD,
     MpcError,
@@ -1537,18 +1537,25 @@ impl WalletRpcClient {
         self.request("GET", &format!("/account/{encoded}"), None)
     }
 
-    /// `POST /uss/share` — deliver ONE verifier's independent Pure-IT [`UssVerifierShare`] to that
-    /// specific validator (zero central custodian; no other verifier ever receives this share).
+    /// `POST /uss/share` — deliver ONE verifier's independent Pure-IT [`UssVerifierShare`] directly
+    /// pairwise to that specific validator, authenticated by the account owner's OTS signature
+    /// (`owner_pubkey` + `owner_sig` over `uss_share_enrollment_message`).
+    ///
+    /// NEVER send this through a multi-broadcast relay or shared RPC gateway!
     pub fn submit_uss_verifier_share(
         &self,
         account: &VernamAddress,
         share: &UssVerifierShare,
+        owner_pubkey: &OtsPublicKey,
+        owner_sig: &OtsSignature,
     ) -> Result<String, WalletError> {
         let acct_hex = account.to_hex();
         let share_hex = bytes_to_hex(&share.to_bytes());
+        let pk_hex = bytes_to_hex(&owner_pubkey.to_bytes());
+        let sig_hex = bytes_to_hex(&owner_sig.to_bytes());
         let body = format!(
-            "{{\"account_hex\":\"{}\",\"verifier_x\":{},\"slot_id\":{},\"share_hex\":\"{}\"}}",
-            acct_hex, share.verifier_x, share.slot_id, share_hex
+            "{{\"account_hex\":\"{}\",\"verifier_x\":{},\"slot_id\":{},\"share_hex\":\"{}\",\"owner_pubkey_hex\":\"{}\",\"owner_sig_hex\":\"{}\"}}",
+            acct_hex, share.verifier_x, share.slot_id, share_hex, pk_hex, sig_hex
         );
         self.request("POST", "/uss/share", Some(&body))
     }
@@ -3033,6 +3040,20 @@ mod tests {
         let uss_params = UssParams::full_dishonest_majority(4).unwrap();
         let uss_slot = UssSigningSlot::generate(0, uss_params).unwrap();
         let uss_share = uss_slot.derive_verifier_share(0).unwrap();
+        let enroll_msg = crate::ots_sig::uss_share_enrollment_message(
+            uss_share.verifier_x,
+            &uss_share.to_bytes(),
+        );
+        let enroll_sig = tree
+            .sign_leaf_raw(
+                &seed,
+                1,
+                crate::ots_sig::TxDomain::KeyRotate,
+                Network::Testnet.chain_id(),
+                &enroll_msg,
+            )
+            .unwrap();
+        let owner_pk = tree.public_key();
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -3083,6 +3104,8 @@ mod tests {
                 } else if first_line.starts_with("POST /uss/share ") {
                     assert!(body_part.contains("\"verifier_x\":1"));
                     assert!(body_part.contains("\"slot_id\":0"));
+                    assert!(body_part.contains("\"owner_pubkey_hex\":\""));
+                    assert!(body_part.contains("\"owner_sig_hex\":\""));
                     ("HTTP/1.1 200 OK", "{\"installed\":true}".to_string())
                 } else {
                     ("HTTP/1.1 404 Not Found", "{\"error\":\"unexpected\"}".to_string())
@@ -3104,7 +3127,7 @@ mod tests {
                 .contains("\"min_unused_leaf\":1")
         );
         assert!(
-            rpc.submit_uss_verifier_share(&sender, &uss_share)
+            rpc.submit_uss_verifier_share(&sender, &uss_share, &owner_pk, &enroll_sig)
                 .unwrap()
                 .contains("\"installed\":true")
         );

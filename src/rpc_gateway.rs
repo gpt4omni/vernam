@@ -321,7 +321,13 @@ fn handle_gateway_conn(state: &Arc<Mutex<StatelessGatewayState>>, stream: &mut T
                 ),
             }
         }
-        ("POST", "/tx/signed") | ("POST", "/fraud/submit") | ("POST", "/uss/share") => {
+        ("POST", "/uss/share") => (
+            "403 Forbidden",
+            "application/json",
+            "{\"error\":\"StatelessRpcGateway refuses POST /uss/share: Pure-IT USS verifier shares are verifier-private and must be delivered directly pairwise to the target validator, never broadcast via a shared relay\"}"
+                .to_string(),
+        ),
+        ("POST", "/tx/signed") | ("POST", "/fraud/submit") => {
             let target = match path {
                 "/fraud/submit" => "/p2p/fraud",
                 other => other,

@@ -39,10 +39,10 @@ use crate::hw_entropy::discover_best_entropy_source;
 use crate::keccak::{Sha3_256, ct_eq_32, shake256};
 use crate::ots_sig::{
     AuthTier, OtsError, OtsMerkleTree, OtsPublicKey, OtsSecretSeed, OtsSignature, SignedTx,
-    TxAuthProof, TxDomain, UnsignedTx, VernamSigner,
+    TxAuthProof, TxDomain, UnsignedTx, VernamSigner, uss_share_enrollment_message,
 };
 use crate::qkd::EntropySource;
-use crate::uss_it::UssWalBook;
+use crate::uss_it::{UssVerifierShare, UssWalBook};
 
 const KEYSTORE_FILENAME: &str = "ots_keystore.bin";
 const WAL_FILENAME: &str = "ots_state.wal";
@@ -525,6 +525,20 @@ impl OtsKeystoreWal {
 
         self.tree
             .sign_leaf_raw(&self.seed, leaf, domain, chain_id, msg)
+    }
+
+    /// Crash-safely sign a cryptographic owner-authorization proof (`TxDomain::KeyRotate`) for
+    /// enrolling a Pure-IT [`UssVerifierShare`] on its target validator (`POST /uss/share`).
+    ///
+    /// Permanently burns one OTS leaf in the WAL before returning `(owner_pubkey, owner_sig)`.
+    pub fn sign_uss_share_enrollment(
+        &mut self,
+        chain_id: u64,
+        share: &UssVerifierShare,
+    ) -> Result<(OtsPublicKey, OtsSignature), OtsError> {
+        let msg = uss_share_enrollment_message(share.verifier_x, &share.to_bytes());
+        let sig = self.sign_message_crash_safe(TxDomain::KeyRotate, chain_id, &msg)?;
+        Ok((self.public_key(), sig))
     }
 
     fn append_wal_record_fsync(

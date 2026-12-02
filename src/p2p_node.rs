@@ -29,7 +29,10 @@ use crate::field::{
     PRIME_P, add_mod, ct_eq_16, ct_eq_u128, mul_mod, random_field_elem, reduce, zeroize_slice,
     zeroize_u128,
 };
-use crate::ots_sig::{AuthTier, SignedTx, SpentLeafRegistry};
+use crate::ots_sig::{
+    AuthTier, OtsPublicKey, OtsSignature, SignedTx, SpentLeafRegistry, TxDomain,
+    uss_share_enrollment_message, verify_ots_signature,
+};
 use crate::p2p_mesh::{
     AntiEclipsePeerTable, BanReason, DEFAULT_BAN_DURATION_SECS, DEFAULT_BAN_THRESHOLD, MeshPeer,
     PeerBanManager, SubnetDiversityPolicy, derive_node_id,
@@ -2955,6 +2958,29 @@ fn route_p2p_request(
                         );
                     }
                 };
+                // Enforce strict transaction domain separation on balance-transfer ingress.
+                match signed.tx.domain {
+                    TxDomain::Express | TxDomain::P2pTx => {}
+                    TxDomain::Shielded => {
+                        if signed.tx.amount != 0 {
+                            return HttpResponse::err_json(
+                                400,
+                                "Bad Request",
+                                "Shielded SignedTx must carry amount == 0 (plaintext amount forbidden)",
+                            );
+                        }
+                    }
+                    other => {
+                        return HttpResponse::err_json(
+                            400,
+                            "Bad Request",
+                            &format!(
+                                "invalid TxDomain {:?} for POST /tx/signed balance transfer",
+                                other
+                            ),
+                        );
+                    }
+                }
                 let mut guard = state.lock().expect("node state mutex poisoned");
                 if guard.finality_guard.is_safety_frozen() {
                     return HttpResponse::err_json(
@@ -3021,13 +3047,22 @@ fn route_p2p_request(
 
                 let new_sender_bal = sender_bal - total_debit;
                 guard.address_balances.insert(signed.tx.sender, new_sender_bal);
-                let new_recip_bal = guard
-                    .address_balances
-                    .get(&signed.tx.recipient)
-                    .copied()
-                    .unwrap_or(0)
-                    .saturating_add(signed.tx.amount);
-                guard.address_balances.insert(signed.tx.recipient, new_recip_bal);
+                let new_recip_bal = if signed.tx.domain == TxDomain::Shielded {
+                    guard
+                        .address_balances
+                        .get(&signed.tx.recipient)
+                        .copied()
+                        .unwrap_or(0)
+                } else {
+                    let bal = guard
+                        .address_balances
+                        .get(&signed.tx.recipient)
+                        .copied()
+                        .unwrap_or(0)
+                        .saturating_add(signed.tx.amount);
+                    guard.address_balances.insert(signed.tx.recipient, bal);
+                    bal
+                };
                 guard.height = guard.height.saturating_add(1);
                 guard.tx_count = guard.tx_count.saturating_add(1);
                 guard.spent_nullifiers.insert(nullifier);
@@ -3168,9 +3203,84 @@ fn route_p2p_request(
                         );
                     }
                 };
+                // Mandatory cryptographic owner authorization: prevents any unauthenticated
+                // attacker from installing malicious USS shares under a victim's vrnm1... address!
+                let (Some(pk_hex), Some(sig_hex)) = (
+                    json.get_str("owner_pubkey_hex"),
+                    json.get_str("owner_sig_hex"),
+                ) else {
+                    return HttpResponse::err_json(
+                        401,
+                        "Unauthorized",
+                        "POST /uss/share requires owner authorization ('owner_pubkey_hex' and 'owner_sig_hex')",
+                    );
+                };
+                let decode_hex = |h: &str| -> Option<Vec<u8>> {
+                    if !h.len().is_multiple_of(2) {
+                        return None;
+                    }
+                    (0..h.len())
+                        .step_by(2)
+                        .map(|i| u8::from_str_radix(&h[i..i + 2], 16).ok())
+                        .collect()
+                };
+                let Some(pk_raw) = decode_hex(pk_hex) else {
+                    return HttpResponse::err_json(401, "Unauthorized", "invalid hex 'owner_pubkey_hex'");
+                };
+                let Some(sig_raw) = decode_hex(sig_hex) else {
+                    return HttpResponse::err_json(401, "Unauthorized", "invalid hex 'owner_sig_hex'");
+                };
+                let Ok(owner_pk) = OtsPublicKey::from_bytes(&pk_raw) else {
+                    return HttpResponse::err_json(401, "Unauthorized", "malformed 'owner_pubkey_hex'");
+                };
+                let Ok(owner_sig) = OtsSignature::from_bytes(&sig_raw) else {
+                    return HttpResponse::err_json(401, "Unauthorized", "malformed 'owner_sig_hex'");
+                };
+                if owner_pk.address() != acct {
+                    return HttpResponse::err_json(
+                        401,
+                        "Unauthorized",
+                        "owner_pubkey address does not match account_hex",
+                    );
+                }
                 let verifier_x = share.verifier_x;
                 let slot_id = share.slot_id;
+                let enroll_msg = uss_share_enrollment_message(verifier_x, &raw);
                 let mut guard = state.lock().expect("node state mutex poisoned");
+                if verifier_x != guard.uss_verifier_store.verifier_x() {
+                    return HttpResponse::err_json(
+                        400,
+                        "Bad Request",
+                        &format!(
+                            "share verifier_x {verifier_x} != node verifier_x {}",
+                            guard.uss_verifier_store.verifier_x()
+                        ),
+                    );
+                }
+                if let Err(e) = verify_ots_signature(
+                    &owner_pk,
+                    TxDomain::KeyRotate,
+                    guard.chain_id,
+                    &enroll_msg,
+                    &owner_sig,
+                ) {
+                    return HttpResponse::err_json(
+                        401,
+                        "Unauthorized",
+                        &format!("invalid USS enrollment owner signature: {e}"),
+                    );
+                }
+                let enroll_hash = crate::keccak::sha3_256(&enroll_msg);
+                if let Err(e) = guard
+                    .spent_leaf_registry
+                    .mark_spent(acct, owner_sig.leaf_index, enroll_hash)
+                {
+                    return HttpResponse::err_json(
+                        401,
+                        "Unauthorized",
+                        &format!("USS enrollment OTS leaf replay rejected: {e}"),
+                    );
+                }
                 if let Err(e) = guard
                     .uss_verifier_store
                     .install_share(*acct.as_bytes(), share)

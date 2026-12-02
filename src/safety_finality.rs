@@ -29,8 +29,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
+use std::sync::Mutex;
 
-use crate::field::{PRIME_P, add_mod, ct_eq_16, mul_mod, reduce};
+use crate::field::{PRIME_P, add_mod, ct_eq_16, mul_mod, reduce, zeroize_u128};
 use crate::tokenomics::{MAX_SUPPLY, ValidatorId};
 
 /// Canonical 32-byte digest used for header commitments, state roots, and nullifiers.
@@ -506,13 +507,24 @@ impl HashOtsPublicKey {
 }
 
 /// Registry-backed [`ConsensusAuthVerifier`] verifying non-repudiable public validator signatures
-/// AND optional P=NP-proof split-verifier IT Carter-Wegman shares.
-#[derive(Debug, Default, Clone)]
+/// AND optional P=NP-proof split-verifier single-use IT Carter-Wegman shares.
+///
+/// # Single-Use IT Share Invariant
+/// Each registered `(r, s)` pair is **permanently burned & zeroized on first verification** of a
+/// message (only idempotent re-verification of the exact same `(validator_id, msg_hash)` is
+/// permitted). No `(r, s)` pair can ever verify two distinct messages, eliminating algebraic
+/// key recovery across votes. Furthermore, OTS verification is ALWAYS required (`ots_ok` when
+/// `!require_hybrid_dual`; `ots_ok && it_ok` when `require_hybrid_dual`) — an IT share alone can
+/// never bypass OTS verification.
+#[derive(Debug, Default)]
 pub struct ValidatorAuthRegistry {
     pub ots_keys: BTreeMap<ValidatorId, HashOtsPublicKey>,
-    /// Optional per-validator single-use IT verifier shares `(r, s)` held exclusively by THIS node.
-    pub local_it_shares: BTreeMap<ValidatorId, (u128, u128)>,
-    /// If true, require BOTH valid OTS public signature AND local IT USS tag (Hybrid-Dual).
+    /// Strictly single-use per-validator IT verifier shares `(r, s)` held exclusively by THIS node.
+    local_it_shares: Mutex<BTreeMap<ValidatorId, Vec<(u128, u128)>>>,
+    /// Verified `(validator_id, msg_hash) -> tag` cache for idempotent re-verification of the
+    /// exact same message after its one-time `(r, s)` share has been burned.
+    verified_it_msgs: Mutex<BTreeMap<(ValidatorId, Digest32), [u8; 16]>>,
+    /// If true, require BOTH valid OTS public signature AND single-use local IT USS tag (Hybrid-Dual).
     pub require_hybrid_dual: bool,
 }
 
@@ -530,6 +542,8 @@ impl ValidatorAuthRegistry {
         self.ots_keys.contains_key(&validator_id)
     }
 
+    /// Enroll one fresh single-use Pure-IT Carter-Wegman verifier share `(r, s)` for `validator_id`.
+    /// Burned and zeroized permanently upon verifying a message.
     pub fn register_local_it_share(
         &mut self,
         validator_id: ValidatorId,
@@ -541,8 +555,22 @@ impl ValidatorAuthRegistry {
                 "IT verifier share must satisfy 0 < r < PRIME_P and s < PRIME_P",
             ));
         }
-        self.local_it_shares.insert(validator_id, (r, s));
+        self.local_it_shares
+            .lock()
+            .expect("local_it_shares mutex poisoned")
+            .entry(validator_id)
+            .or_default()
+            .push((r, s));
         Ok(())
+    }
+
+    /// Number of unburned single-use IT verifier shares remaining for `validator_id`.
+    pub fn remaining_local_it_shares(&self, validator_id: ValidatorId) -> usize {
+        self.local_it_shares
+            .lock()
+            .expect("local_it_shares mutex poisoned")
+            .get(&validator_id)
+            .map_or(0, Vec::len)
     }
 }
 
@@ -560,14 +588,47 @@ impl ConsensusAuthVerifier for ValidatorAuthRegistry {
             .ots_keys
             .get(&validator_id)
             .is_some_and(|pk| pk.verify(msg, sig));
-        let it_ok = match (self.local_it_shares.get(&validator_id), sig.uss_tag.as_ref()) {
-            (Some(&(r, s)), Some(tag)) => ct_eq_16(&cw_vote_tag_it(r, s, msg), tag),
-            _ => false,
+        if !ots_ok {
+            return false;
+        }
+        if !self.require_hybrid_dual {
+            return true;
+        }
+        let Some(tag) = sig.uss_tag.as_ref() else {
+            return false;
         };
-        if self.require_hybrid_dual {
-            ots_ok && it_ok
+        let msg_hash = domain_digest_256(b"VRNM_IT_VOTE_MSG_V1", &[msg]);
+        {
+            let verified = self
+                .verified_it_msgs
+                .lock()
+                .expect("verified_it_msgs mutex poisoned");
+            if let Some(cached) = verified.get(&(validator_id, msg_hash)) {
+                return ct_eq_16(cached, tag);
+            }
+        }
+        let mut pool_guard = self
+            .local_it_shares
+            .lock()
+            .expect("local_it_shares mutex poisoned");
+        let Some(shares) = pool_guard.get_mut(&validator_id) else {
+            return false;
+        };
+        if let Some(idx) = shares
+            .iter()
+            .position(|&(r, s)| ct_eq_16(&cw_vote_tag_it(r, s, msg), tag))
+        {
+            let (mut burned_r, mut burned_s) = shares.swap_remove(idx);
+            zeroize_u128(&mut burned_r);
+            zeroize_u128(&mut burned_s);
+            drop(pool_guard);
+            self.verified_it_msgs
+                .lock()
+                .expect("verified_it_msgs mutex poisoned")
+                .insert((validator_id, msg_hash), *tag);
+            true
         } else {
-            ots_ok || it_ok
+            false
         }
     }
 }

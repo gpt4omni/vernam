@@ -256,7 +256,7 @@ fn test_v3_live_p2p_node_and_stateless_gateway_signed_tx_and_uss_share_roundtrip
     // Start StatelessRpcGateway (zero keys!) pointing at the P2pNode.
     let gw = StatelessRpcGateway::bind(RpcGatewayConfig {
         bind_addr: "127.0.0.1:0".to_string(),
-        upstream_nodes: vec![node_addr],
+        upstream_nodes: vec![node_addr.clone()],
         committee_size: 4,
         checkpoints: Vec::new(),
     })
@@ -264,7 +264,9 @@ fn test_v3_live_p2p_node_and_stateless_gateway_signed_tx_and_uss_share_roundtrip
     assert!(!gw.state().lock().unwrap().holds_any_secret_keys());
     gw.start().expect("start gateway");
     let gw_url = format!("http://{}", gw.local_addr());
-    let rpc = WalletRpcClient::new(&gw_url).expect("rpc client");
+    let gw_rpc = WalletRpcClient::new(&gw_url).expect("gateway rpc client");
+    let direct_node_rpc =
+        WalletRpcClient::new(&format!("http://{node_addr}")).expect("direct node rpc client");
 
     // Generate HybridDual offline wallet on Testnet (matches P2pNode's default Testnet chain_id).
     let uss_params = UssParams::full_dishonest_majority(4).unwrap();
@@ -287,49 +289,89 @@ fn test_v3_live_p2p_node_and_stateless_gateway_signed_tx_and_uss_share_roundtrip
         .address_balances
         .insert(watch.address, 50_000);
 
-    // 1. Deliver verifier #0's independent USS share (verifier_x=1) through gateway -> P2pNode!
     let (_acct, v0_shares) =
         UssVerifierExportBundle::load_verifier_file(&bundle.verifier_files[0].1).unwrap();
-    let uss_resp = rpc
-        .submit_uss_verifier_share(&watch.address, &v0_shares[0])
-        .expect("POST /uss/share through gateway");
-    assert!(uss_resp.contains("\"accepted_nodes\":1"));
 
-    // 2. Query GET /account/<tvrnm1...> through gateway!
-    let acct_resp = rpc
+    // Sign cryptographic owner-authorization enrollment proof (burns OTS leaf #0).
+    let mut cold_ks = OtsKeystoreWal::open(&cold_dir, None).expect("open cold keystore");
+    let (owner_pk, enroll_sig) = cold_ks
+        .sign_uss_share_enrollment(Network::Testnet.chain_id(), &v0_shares[0])
+        .expect("sign USS share enrollment");
+    drop(cold_ks);
+
+    // 1a. Security Regression: StatelessRpcGateway MUST refuse POST /uss/share (403 Forbidden)
+    //     so private Pure-IT verifier shares are NEVER multi-broadcast to all upstream nodes!
+    let gw_uss_err = gw_rpc
+        .submit_uss_verifier_share(&watch.address, &v0_shares[0], &owner_pk, &enroll_sig)
+        .expect_err("gateway must refuse POST /uss/share with 403");
+    assert!(
+        gw_uss_err.to_string().contains("403"),
+        "expected HTTP 403 from gateway, got: {gw_uss_err}"
+    );
+
+    // 1b. Security Regression: Anonymous attacker calling POST /uss/share directly on P2pNode
+    //     without Alice's owner OTS signature MUST be rejected (401 Unauthorized)!
+    let attacker_share_hex: String = v0_shares[0]
+        .to_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let anon_body = format!(
+        "{{\"account_hex\":\"{}\",\"share_hex\":\"{}\"}}",
+        watch.address.to_hex(),
+        attacker_share_hex
+    );
+    let (anon_status, _) =
+        vernam_rs::p2p_node::http_post_json(&node_addr, "/uss/share", &anon_body)
+            .expect("raw POST /uss/share");
+    assert_eq!(anon_status, 401, "unauthenticated POST /uss/share must return 401");
+
+    // 1c. Deliver verifier #0's owner-authenticated USS share directly pairwise to P2pNode!
+    let uss_resp = direct_node_rpc
+        .submit_uss_verifier_share(&watch.address, &v0_shares[0], &owner_pk, &enroll_sig)
+        .expect("direct pairwise POST /uss/share to target P2pNode");
+    assert!(uss_resp.contains("\"status\":\"installed\""));
+
+    // 1d. Replaying the exact same enrollment proof MUST be rejected (401 leaf replay)!
+    let replay_enroll = direct_node_rpc
+        .submit_uss_verifier_share(&watch.address, &v0_shares[0], &owner_pk, &enroll_sig);
+    assert!(replay_enroll.is_err(), "replayed USS enrollment must fail");
+
+    // 2. Query GET /account/<tvrnm1...> through gateway (leaf #0 was burned by enrollment)!
+    let acct_resp = gw_rpc
         .get_account_state(&watch.address, Network::Testnet)
         .expect("GET /account/<tvrnm1...> through gateway");
     assert_eq!(parse_json_u64(&acct_resp, "balance"), Some(50_000));
-    assert_eq!(parse_json_u64(&acct_resp, "min_unused_leaf"), Some(0));
+    assert_eq!(parse_json_u64(&acct_resp, "min_unused_leaf"), Some(1));
     assert_eq!(parse_json_u64(&acct_resp, "uss_slots_installed"), Some(1));
 
-    // 3. Prepare & sign offline HybridDual tx, broadcast through gateway -> P2pNode!
+    // 3. Prepare & sign offline HybridDual tx (leaf #1), broadcast through gateway -> P2pNode!
     let recip = VernamAddress::from_bytes([0x99u8; 32]);
     let u_path = tmp.join("u_gw.json");
     let s_path = tmp.join("s_gw.json");
-    online_prepare_unsigned_tx(&watch, recip, 500, 10, 0, 100_000, 0, None, &u_path).unwrap();
+    online_prepare_unsigned_tx(&watch, recip, 500, 10, 0, 100_000, 1, None, &u_path).unwrap();
     let signed_file = airgapped_sign_hybrid_tx_file(&cold_dir, None, &u_path, &s_path).unwrap();
 
-    let tx_resp = rpc
+    let tx_resp = gw_rpc
         .submit_signed_tx(&signed_file.signed_tx)
         .expect("POST /tx/signed through gateway");
     assert!(tx_resp.contains("\"accepted_nodes\":1"));
 
     // Verify balances & leaf burn updated on-chain via gateway query.
-    let acct_after = rpc
+    let acct_after = gw_rpc
         .get_account_state(&watch.address, Network::Testnet)
         .expect("GET /account after spend");
     assert_eq!(parse_json_u64(&acct_after, "balance"), Some(49_490));
-    assert_eq!(parse_json_u64(&acct_after, "min_unused_leaf"), Some(1));
+    assert_eq!(parse_json_u64(&acct_after, "min_unused_leaf"), Some(2));
 
     // 4. Replay of the exact same HybridDual SignedTx MUST be rejected by P2pNode!
-    let replay_res = rpc.submit_signed_tx(&signed_file.signed_tx);
+    let replay_res = gw_rpc.submit_signed_tx(&signed_file.signed_tx);
     assert!(replay_res.is_err(), "replayed SignedTx must be rejected");
 
     // 5. Tampering with amount by +1 MUST be rejected by P2pNode!
     let mut tampered = signed_file.signed_tx.clone();
     tampered.tx.amount += 1;
-    let tamper_res = rpc.submit_signed_tx(&tampered);
+    let tamper_res = gw_rpc.submit_signed_tx(&tampered);
     assert!(tamper_res.is_err(), "tampered SignedTx must be rejected");
 
     gw.stop();
@@ -614,6 +656,142 @@ fn test_v3_anti_eclipse_16x_slash24_sybil_defense_and_wots_equivocation_freeze()
     assert!(matches!(action1, FraudAction::SlashAndSafetyFreeze { .. }));
     assert!(gw.state().lock().unwrap().freeze_status().frozen);
     assert_eq!(gw.state().lock().unwrap().freeze_status().slashed_equivocators.len(), 2);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_v3_verifier_security_regressions() {
+    use vernam_rs::ots_sig::{TxDomain, UnsignedTx};
+    use vernam_rs::safety_finality::{
+        ConsensusAuthVerifier, HashOtsValidatorKey, TxAuthVerifier as SafetyTxAuthVerifier,
+        ValidatorAuthRegistry, ValidatorVoteSig, cw_vote_tag_it,
+    };
+    use vernam_rs::state_validity::TxAuthVerifier as StateTxAuthVerifier;
+
+    let tmp = fresh_temp_dir("verifier_regressions");
+    let chain_id = Network::Mainnet.chain_id();
+
+    // 1. Cross-lane domain confusion & fail-closed checks in UnifiedTxAuthVerifier.
+    let mut ks = OtsKeystoreWal::create_from_seed_with_kdf(
+        tmp.join("alice"),
+        OtsSecretSeed::from_master_seed(&[0x55u8; 32]),
+        Network::Mainnet,
+        4,
+        None,
+        0,
+    )
+    .unwrap();
+    let sender = ks.address();
+    let recip = VernamAddress::from_bytes([0x66u8; 32]);
+    let express_tx = UnsignedTx::express(Network::Mainnet, sender, recip, 1_000, 10, 0, 100);
+    let signed_express = ks.sign_tx_crash_safe(&express_tx, None).unwrap();
+    let pub_verifier = UnifiedTxAuthVerifier::public_ots(chain_id, 1);
+
+    // Valid as ExpressTransfer...
+    let mut vtx = signed_tx_to_validated_tx(&signed_express).unwrap();
+    assert!(StateTxAuthVerifier::verify_tx_auth(&pub_verifier, &vtx).is_ok());
+    // ...MUST FAIL if replayed as ShieldWithdraw, ShieldDeposit, or MintSubsidy!
+    for bad_kind in [TxKind::ShieldWithdraw, TxKind::ShieldDeposit, TxKind::MintSubsidy] {
+        vtx.kind = bad_kind;
+        assert!(
+            StateTxAuthVerifier::verify_tx_auth(&pub_verifier, &vtx).is_err(),
+            "Express SignedTx must NEVER verify under {bad_kind:?}"
+        );
+    }
+
+    // SafetyTxAuthVerifier MUST fail closed on empty tx_bytes or wrong sender length!
+    let proof_bytes = signed_express.to_bytes();
+    assert!(
+        SafetyTxAuthVerifier::verify_tx_auth(&pub_verifier, &[], sender.as_bytes(), &proof_bytes)
+            .is_err(),
+        "empty tx_bytes must fail closed"
+    );
+    assert!(
+        SafetyTxAuthVerifier::verify_tx_auth(
+            &pub_verifier,
+            &express_tx.canonical_signing_bytes(),
+            &[0u8; 16],
+            &proof_bytes
+        )
+        .is_err(),
+        "non-32-byte sender must fail closed"
+    );
+
+    // 2. Single-use IT consensus shares + zero `ots_ok || it_ok` bypass in BOTH
+    //    WotsConsensusAuthVerifier AND ValidatorAuthRegistry.
+    let r = 0x1122_3344_5566_7788u128;
+    let s = 0x8877_6655_4433_2211u128;
+    let msg1 = b"vote_height_1_block_A";
+    let msg2 = b"vote_height_2_block_B";
+
+    // (a) WotsConsensusAuthVerifier
+    let mut wots_reg = WotsConsensusAuthVerifier::new(chain_id);
+    wots_reg.register_validator(0, ks.public_key());
+    wots_reg.register_local_it_share(0, r, s).unwrap();
+    let forged_it_only = ValidatorVoteSig {
+        validator_id: 0,
+        ots_sig_bytes: Vec::new(), // invalid/empty OTS!
+        uss_tag: Some(cw_vote_tag_it(r, s, msg1)),
+    };
+    assert!(
+        !wots_reg.verify_validator_vote(0, msg1, &forged_it_only),
+        "IT tag alone must NEVER bypass OTS check even when require_hybrid_dual == false"
+    );
+    wots_reg.require_hybrid_dual = true;
+    let valid_h1 = WotsConsensusAuthVerifier::sign_vote_hybrid(&mut ks, 0, chain_id, msg1, r, s)
+        .unwrap();
+    assert!(wots_reg.verify_validator_vote(0, msg1, &valid_h1));
+    assert_eq!(wots_reg.remaining_local_it_shares(0), 0, "IT share must burn on first use");
+    // Idempotent re-check of exact same msg1 passes...
+    assert!(wots_reg.verify_validator_vote(0, msg1, &valid_h1));
+    // ...but reusing the SAME (r, s) on a second distinct msg2 MUST FAIL!
+    let reuse_h2 = WotsConsensusAuthVerifier::sign_vote_hybrid(&mut ks, 0, chain_id, msg2, r, s)
+        .unwrap();
+    assert!(
+        !wots_reg.verify_validator_vote(0, msg2, &reuse_h2),
+        "static (r, s) reuse on distinct msg2 must fail"
+    );
+
+    // (b) ValidatorAuthRegistry
+    let hk = HashOtsValidatorKey::from_seed(0, [0x99u8; 32]);
+    let mut reg = ValidatorAuthRegistry::new();
+    reg.register_public_key(hk.public_key());
+    reg.register_local_it_share(0, r, s).unwrap();
+    assert!(
+        !reg.verify_validator_vote(0, msg1, &forged_it_only),
+        "ValidatorAuthRegistry must never allow IT-only bypass of OTS"
+    );
+    reg.require_hybrid_dual = true;
+    let mut hv1 = hk.sign_message(msg1);
+    hv1.uss_tag = Some(cw_vote_tag_it(r, s, msg1));
+    assert!(reg.verify_validator_vote(0, msg1, &hv1));
+    assert_eq!(reg.remaining_local_it_shares(0), 0);
+    let mut hv2 = hk.sign_message(msg2);
+    hv2.uss_tag = Some(cw_vote_tag_it(r, s, msg2));
+    assert!(
+        !reg.verify_validator_vote(0, msg2, &hv2),
+        "ValidatorAuthRegistry must reject (r, s) reuse on distinct msg2"
+    );
+
+    // 3. Invalid TxDomain (KeyRotate) on POST /tx/signed rejected with 400 Bad Request!
+    let server = TestnetServer::bind(TestnetConfig {
+        bind_addr: "127.0.0.1:0".to_string(),
+        data_dir: None,
+        ..TestnetConfig::default()
+    })
+    .unwrap();
+    let srv_addr = server.local_addr().unwrap();
+    let handle = thread::spawn(move || server.serve_n_requests(1));
+    let mut bad_domain_tx = UnsignedTx::express(Network::Testnet, sender, recip, 100, 10, 0, 0);
+    bad_domain_tx.domain = TxDomain::KeyRotate;
+    let signed_bad_domain = ks.sign_tx_crash_safe(&bad_domain_tx, None).unwrap();
+    let rpc = WalletRpcClient::new(&format!("http://{srv_addr}")).unwrap();
+    let err = rpc
+        .submit_signed_tx(&signed_bad_domain)
+        .expect_err("KeyRotate domain must be rejected on POST /tx/signed");
+    assert!(err.to_string().contains("400"), "expected 400 Bad Request, got: {err}");
+    handle.join().unwrap();
 
     let _ = fs::remove_dir_all(&tmp);
 }

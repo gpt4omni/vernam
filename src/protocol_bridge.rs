@@ -23,7 +23,7 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-use crate::field::{PRIME_P, ct_eq_16};
+use crate::field::{PRIME_P, ct_eq_16, zeroize_u128};
 use crate::keccak::{Sha3_256, ct_eq_32};
 use crate::ots_sig::{
     OtsError, OtsPublicKey, OtsSignature, SignedTx, TxAuthProof, TxDomain, verify_ots_signature,
@@ -159,6 +159,25 @@ impl StateTxAuthVerifier for UnifiedTxAuthVerifier {
             return Err(TxAuthError::MissingPayload);
         }
         let signed = SignedTx::from_bytes(&tx.auth_payload).map_err(|_| TxAuthError::MalformedAuth)?;
+
+        // Strictly bind `ValidatedTx::kind` to `UnsignedTx::domain` to block cross-lane replay
+        // (e.g. replaying an Express tx as ShieldWithdraw or MintSubsidy).
+        let domain_ok = match tx.kind {
+            TxKind::ExpressTransfer => {
+                matches!(signed.tx.domain, TxDomain::Express | TxDomain::P2pTx)
+            }
+            TxKind::ShieldDeposit => {
+                signed.tx.domain == TxDomain::Shielded && tx.recipient_addr == [0u8; 32]
+            }
+            TxKind::ShieldWithdraw => {
+                signed.tx.domain == TxDomain::Shielded && tx.recipient_addr != [0u8; 32]
+            }
+            TxKind::MintSubsidy => false,
+        };
+        if !domain_ok {
+            return Err(TxAuthError::InvalidSignature);
+        }
+
         if !ct_eq_32(signed.tx.sender.as_bytes(), &tx.sender_addr)
             || !ct_eq_32(signed.tx.recipient.as_bytes(), &tx.recipient_addr)
             || signed.tx.amount != tx.amount
@@ -183,17 +202,25 @@ impl SafetyTxAuthVerifier for UnifiedTxAuthVerifier {
         sender: &[u8],
         auth_proof: &[u8],
     ) -> Result<Digest32, String> {
+        // Fail closed: caller MUST provide canonical tx_bytes and exact 32-byte sender address.
+        if tx_bytes.is_empty() {
+            return Err("empty tx_bytes rejected (fail-closed)".to_string());
+        }
+        if sender.len() != 32 {
+            return Err(format!(
+                "invalid sender length {} (expected 32 bytes, fail-closed)",
+                sender.len()
+            ));
+        }
         let signed = SignedTx::from_bytes(auth_proof)
             .map_err(|e| format!("malformed SignedTx envelope: {e}"))?;
-        if !tx_bytes.is_empty() && tx_bytes != signed.tx.canonical_signing_bytes().as_slice() {
+        if tx_bytes != signed.tx.canonical_signing_bytes().as_slice() {
             return Err("tx_bytes mismatch against SignedTx canonical signing bytes".to_string());
         }
-        if sender.len() == 32 {
-            let mut expected = [0u8; 32];
-            expected.copy_from_slice(sender);
-            if !ct_eq_32(&expected, signed.tx.sender.as_bytes()) {
-                return Err("sender mismatch against SignedTx".to_string());
-            }
+        let mut expected = [0u8; 32];
+        expected.copy_from_slice(sender);
+        if !ct_eq_32(&expected, signed.tx.sender.as_bytes()) {
+            return Err("sender mismatch against SignedTx".to_string());
         }
         let slot = self
             .verify_signed_inner(&signed)
@@ -207,13 +234,18 @@ impl SafetyTxAuthVerifier for UnifiedTxAuthVerifier {
 // ============================================================================
 
 /// Production [`ConsensusAuthVerifier`] verifying validator BFT votes & equivocation proofs
-/// with real RFC 8391-style WOTS+ Merkle public keys (`OtsPublicKey`) and optional Pure-IT
-/// split-verifier Carter-Wegman shares (`HybridDual` consensus).
-#[derive(Debug, Clone)]
+/// with real RFC 8391-style WOTS+ Merkle public keys (`OtsPublicKey`) and optional single-use
+/// Pure-IT split-verifier Carter-Wegman shares (`HybridDual` consensus).
+///
+/// Each registered `(r, s)` IT share is **burned & zeroized on first message verification**
+/// (never reused across two distinct messages), and OTS verification is always mandatory
+/// (`ots_ok` when `!require_hybrid_dual`; `ots_ok && it_ok` when `require_hybrid_dual`).
+#[derive(Debug)]
 pub struct WotsConsensusAuthVerifier {
     pub chain_id: u64,
     pub validator_pubkeys: BTreeMap<ValidatorId, OtsPublicKey>,
-    pub local_it_shares: BTreeMap<ValidatorId, (u128, u128)>,
+    local_it_shares: Mutex<BTreeMap<ValidatorId, Vec<(u128, u128)>>>,
+    verified_it_msgs: Mutex<BTreeMap<(ValidatorId, Digest32), [u8; 16]>>,
     pub require_hybrid_dual: bool,
 }
 
@@ -222,7 +254,8 @@ impl WotsConsensusAuthVerifier {
         Self {
             chain_id,
             validator_pubkeys: BTreeMap::new(),
-            local_it_shares: BTreeMap::new(),
+            local_it_shares: Mutex::new(BTreeMap::new()),
+            verified_it_msgs: Mutex::new(BTreeMap::new()),
             require_hybrid_dual: false,
         }
     }
@@ -231,6 +264,8 @@ impl WotsConsensusAuthVerifier {
         self.validator_pubkeys.insert(validator_id, pubkey);
     }
 
+    /// Enroll one fresh single-use Pure-IT Carter-Wegman share `(r, s)` for `validator_id`.
+    /// Permanently burned and zeroized upon verifying a message.
     pub fn register_local_it_share(
         &mut self,
         validator_id: ValidatorId,
@@ -242,8 +277,22 @@ impl WotsConsensusAuthVerifier {
                 "IT share must satisfy 0 < r < PRIME_P and s < PRIME_P",
             ));
         }
-        self.local_it_shares.insert(validator_id, (r, s));
+        self.local_it_shares
+            .lock()
+            .expect("local_it_shares mutex poisoned")
+            .entry(validator_id)
+            .or_default()
+            .push((r, s));
         Ok(())
+    }
+
+    /// Number of unburned single-use IT shares remaining for `validator_id`.
+    pub fn remaining_local_it_shares(&self, validator_id: ValidatorId) -> usize {
+        self.local_it_shares
+            .lock()
+            .expect("local_it_shares mutex poisoned")
+            .get(&validator_id)
+            .map_or(0, Vec::len)
     }
 
     /// Sign a canonical consensus vote message using a crash-safe burn-before-sign [`OtsKeystoreWal`].
@@ -261,7 +310,7 @@ impl WotsConsensusAuthVerifier {
         })
     }
 
-    /// Sign a canonical consensus vote with Hybrid-Dual (WOTS+ Merkle + Pure-IT CW tag).
+    /// Sign a canonical consensus vote with Hybrid-Dual (WOTS+ Merkle + single-use Pure-IT CW tag).
     pub fn sign_vote_hybrid(
         ks: &mut OtsKeystoreWal,
         validator_id: ValidatorId,
@@ -292,14 +341,47 @@ impl ConsensusAuthVerifier for WotsConsensusAuthVerifier {
                     .is_ok()
             })
         });
-        let it_ok = match (self.local_it_shares.get(&validator_id), sig.uss_tag.as_ref()) {
-            (Some(&(r, s)), Some(tag)) => ct_eq_16(&cw_vote_tag_it(r, s, msg), tag),
-            _ => false,
+        if !ots_ok {
+            return false;
+        }
+        if !self.require_hybrid_dual {
+            return true;
+        }
+        let Some(tag) = sig.uss_tag.as_ref() else {
+            return false;
         };
-        if self.require_hybrid_dual {
-            ots_ok && it_ok
+        let msg_hash = domain_digest_256(b"VRNM_IT_VOTE_MSG_V1", &[msg]);
+        {
+            let verified = self
+                .verified_it_msgs
+                .lock()
+                .expect("verified_it_msgs mutex poisoned");
+            if let Some(cached) = verified.get(&(validator_id, msg_hash)) {
+                return ct_eq_16(cached, tag);
+            }
+        }
+        let mut pool_guard = self
+            .local_it_shares
+            .lock()
+            .expect("local_it_shares mutex poisoned");
+        let Some(shares) = pool_guard.get_mut(&validator_id) else {
+            return false;
+        };
+        if let Some(idx) = shares
+            .iter()
+            .position(|&(r, s)| ct_eq_16(&cw_vote_tag_it(r, s, msg), tag))
+        {
+            let (mut burned_r, mut burned_s) = shares.swap_remove(idx);
+            zeroize_u128(&mut burned_r);
+            zeroize_u128(&mut burned_s);
+            drop(pool_guard);
+            self.verified_it_msgs
+                .lock()
+                .expect("verified_it_msgs mutex poisoned")
+                .insert((validator_id, msg_hash), *tag);
+            true
         } else {
-            ots_ok || it_ok
+            false
         }
     }
 }

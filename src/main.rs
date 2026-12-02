@@ -367,7 +367,7 @@ fn cmd_gateway(args: &[String]) -> Result<(), String> {
     println!("  Custodial Keys  : 0 (zero user secrets, zero validator shares)");
     println!("  Upstream Nodes  : {}", upstreams.join(", "));
     println!("  Light Client    : Embedded 1-of-N accountable-safety verifier (committee={committee_size})");
-    println!("  Endpoints       : /, /health, /status, /finality/status, /account/<addr>, /tx/signed, /uss/share, /fraud/submit");
+    println!("  Endpoints       : /, /health, /status, /finality/status, /account/<addr>, /tx/signed, /fraud/submit (POST /uss/share intentionally blocked -> deliver pairwise)");
     println!("========================================================================");
     loop {
         std::thread::sleep(Duration::from_secs(60));

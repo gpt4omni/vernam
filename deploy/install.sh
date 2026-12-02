@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Vernam (VRNM) v2.2.0 — User-Space Zero-Dependency Installer (No sudo)
+# Vernam (VRNM) v3.0.0 — User-Space Zero-Dependency Installer (No sudo)
 #
 # Recommended inspect-first usage:
 #   git clone https://github.com/gpt4omni/vernam.git
@@ -22,7 +22,7 @@ VRNM_REPO_URL="${VRNM_REPO_URL:-https://github.com/gpt4omni/vernam.git}"
 VRNM_BRANCH="${VRNM_BRANCH:-main}"
 VRNM_SRC_DIR="${VRNM_SRC_DIR:-${HOME}/.local/src/vernam}"
 VRNM_INSTALL_DIR="${VRNM_INSTALL_DIR:-${HOME}/.local/bin}"
-VRNM_TESTNET_SEED="88.216.62.115:8080"
+VRNM_TESTNET_SEED="${VRNM_TESTNET_SEED:-127.0.0.1:8080}"
 VRNM_TESTNET_URL="http://${VRNM_TESTNET_SEED}"
 
 log()  { printf '\033[1;32m[vernam]\033[0m %s\n' "$*"; }
@@ -152,28 +152,28 @@ NOTE: ${VRNM_INSTALL_DIR} is not currently in your PATH. Add it with:
     cat <<EOF
 ${path_note}
 ========================================================================
-  Vernam (VRNM) v2.2.0 installed in user-space!
-  MIT License | Experimental Research Testnet | Zero External Crates
-  Live Testnet Explorer : ${VRNM_TESTNET_URL}/
+  Vernam (VRNM) v3.0.0 installed in user-space!
+  MIT License | Experimental Research Software | Zero External Crates
+  Default Local Node    : ${VRNM_TESTNET_URL}/
 ========================================================================
 
 Quick-Start Commands:
 
-  1. Connect to the live public testnet & create a crash-safe wallet:
-     export VRNM_NODE="${VRNM_TESTNET_URL}"
-     vrnm wallet create --name alice --node "\$VRNM_NODE"
-     vrnm wallet faucet --name alice --node "\$VRNM_NODE"
-     vrnm wallet balance --name alice --node "\$VRNM_NODE"
+  1. Run the live 5-pillar v3.0 security self-audit:
+     vrnm security-check
 
-  2. Send a CW-MAC authenticated Shielded IT-MPC transfer:
-     vrnm wallet create --name bob --node "\$VRNM_NODE"
-     vrnm wallet send-private --from alice --to bob --amount 25 --node "\$VRNM_NODE"
+  2. Generate an air-gapped offline vrnm1... OTS wallet (zero network required!):
+     vrnm wallet keygen --name alice
+     vrnm wallet prepare-tx --from alice --to <vrnm1...> --amount 100000 --out unsigned.json
+     vrnm wallet sign-offline --name alice --in unsigned.json --out signed.json
+     vrnm wallet verify-tx --in signed.json
 
-  3. Join the decentralized P2P validator mesh (auto-discovers peers):
-     vrnm node --bind 0.0.0.0:8080 --advertise <YOUR_PUBLIC_IP>:8080 --seed ${VRNM_TESTNET_SEED}
+  3. Start an independent P2P validator node & replaceable Stateless RPC Gateway:
+     vrnm node --id 0 --bind 127.0.0.1:8080 --advertise 127.0.0.1:8080
+     vrnm gateway --bind 127.0.0.1:8081 --upstream 127.0.0.1:8080 --committee 4
 
   4. Run an interactive Proof-of-Pad miner (POST /pop/commit -> POST /pop/submit):
-     vrnm miner --cores 1 --node "\$VRNM_NODE"
+     vrnm miner --cores 1 --node "${VRNM_TESTNET_URL}"
 
   5. Explore local standalone testnet, Confidential Circuits VM & benchmarks:
      vrnm testnet --bind 127.0.0.1:8080
