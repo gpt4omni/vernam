@@ -194,6 +194,171 @@ pub struct NettedEpochPackage {
 /// Homomorphic Algebraic State-Delta Netter over `F_(2^127 - 1)` and exact integer Z.
 pub struct HomomorphicDeltaNetter;
 
+/// Internal/leaf node of the canonical ordered Merkle Sum Tree committing to `AccountNetDelta`s
+/// (C-28: enables O(log N) `< 2 KB` fraud proofs for ANY `net_delta_count`, including `>= 759`!).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeltaSumNode {
+    pub hash: [u8; 32],
+    pub sum: i128,
+    pub min_acct: u32,
+    pub max_acct: u32,
+    pub count: u32,
+}
+
+impl DeltaSumNode {
+    pub const WIRE_LEN: usize = 60;
+
+    pub fn to_bytes(&self) -> [u8; Self::WIRE_LEN] {
+        let mut out = [0u8; Self::WIRE_LEN];
+        out[0..32].copy_from_slice(&self.hash);
+        out[32..48].copy_from_slice(&self.sum.to_le_bytes());
+        out[48..52].copy_from_slice(&self.min_acct.to_le_bytes());
+        out[52..56].copy_from_slice(&self.max_acct.to_le_bytes());
+        out[56..60].copy_from_slice(&self.count.to_le_bytes());
+        out
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Result<Self, FractalMeshError> {
+        if b.len() != Self::WIRE_LEN {
+            return Err(FractalMeshError::InvalidCheckpointHeader(
+                "invalid DeltaSumNode byte length",
+            ));
+        }
+        let mut hash = [0u8; 32];
+        hash.copy_from_slice(&b[0..32]);
+        Ok(Self {
+            hash,
+            sum: i128::from_le_bytes(b[32..48].try_into().unwrap()),
+            min_acct: u32::from_le_bytes(b[48..52].try_into().unwrap()),
+            max_acct: u32::from_le_bytes(b[52..56].try_into().unwrap()),
+            count: u32::from_le_bytes(b[56..60].try_into().unwrap()),
+        })
+    }
+}
+
+fn hash_delta_sum_leaf(leaf_index: u32, account_id: u32, net_delta: i128) -> [u8; 32] {
+    let mut buf = [0u8; 24];
+    buf[0..4].copy_from_slice(&leaf_index.to_le_bytes());
+    buf[4..8].copy_from_slice(&account_id.to_le_bytes());
+    buf[8..24].copy_from_slice(&net_delta.to_le_bytes());
+    sha3_256_domain(b"VRNM_DELTA_SUM_LEAF_V3", &buf)
+}
+
+fn hash_delta_sum_internal(left: &DeltaSumNode, right: &DeltaSumNode) -> [u8; 32] {
+    let mut buf = [0u8; DeltaSumNode::WIRE_LEN * 2];
+    buf[0..DeltaSumNode::WIRE_LEN].copy_from_slice(&left.to_bytes());
+    buf[DeltaSumNode::WIRE_LEN..].copy_from_slice(&right.to_bytes());
+    sha3_256_domain(b"VRNM_DELTA_SUM_NODE_V3", &buf)
+}
+
+fn hash_delta_sum_root(root: &DeltaSumNode) -> [u8; 32] {
+    sha3_256_domain(b"VRNM_DELTA_SUM_ROOT_V3", &root.to_bytes())
+}
+
+fn combine_delta_sum_nodes(left: &DeltaSumNode, right: &DeltaSumNode) -> DeltaSumNode {
+    DeltaSumNode {
+        hash: hash_delta_sum_internal(left, right),
+        sum: left.sum.wrapping_add(right.sum),
+        min_acct: left.min_acct,
+        max_acct: right.max_acct,
+        count: left.count.saturating_add(right.count),
+    }
+}
+
+fn build_delta_sum_tree_levels(deltas: &[AccountNetDelta]) -> Vec<Vec<DeltaSumNode>> {
+    if deltas.is_empty() {
+        return Vec::new();
+    }
+    let mut levels: Vec<Vec<DeltaSumNode>> = Vec::new();
+    let leaves: Vec<DeltaSumNode> = deltas
+        .iter()
+        .enumerate()
+        .map(|(i, d)| DeltaSumNode {
+            hash: hash_delta_sum_leaf(i as u32, d.account_id, d.net_delta),
+            sum: d.net_delta,
+            min_acct: d.account_id,
+            max_acct: d.account_id,
+            count: 1,
+        })
+        .collect();
+    levels.push(leaves);
+    while levels.last().unwrap().len() > 1 {
+        let prev = levels.last().unwrap();
+        let mut next = Vec::with_capacity(prev.len().div_ceil(2));
+        let mut idx = 0usize;
+        while idx < prev.len() {
+            if idx + 1 < prev.len() {
+                next.push(combine_delta_sum_nodes(&prev[idx], &prev[idx + 1]));
+            } else {
+                // Canonical odd-node promotion (no fake zero leaves; exact count & account range).
+                next.push(prev[idx]);
+            }
+            idx += 2;
+        }
+        levels.push(next);
+    }
+    levels
+}
+
+fn extract_delta_sum_merkle_path(
+    levels: &[Vec<DeltaSumNode>],
+    start_level: usize,
+    mut pos: usize,
+) -> Vec<(bool, DeltaSumNode)> {
+    let mut path = Vec::new();
+    for level in &levels[start_level..levels.len().saturating_sub(1)] {
+        if pos % 2 == 0 {
+            if pos + 1 < level.len() {
+                // Sibling is on the right (`is_right_sibling = true`).
+                path.push((true, level[pos + 1]));
+            }
+        } else {
+            // Sibling is on the left (`is_right_sibling = false`).
+            path.push((false, level[pos - 1]));
+        }
+        pos /= 2;
+    }
+    path
+}
+
+/// Compact O(log N) Merkle Sum Tree fraud witness proving a fraudulent `ShardCheckpointHeader`
+/// of ANY `net_delta_count` (including `>= 759` accounts, e.g. `1,024` or `100,000`, C-28)
+/// in `< 2 KB` (`<< MAX_COMPACT_SHARD_FRAUD_BYTES = 15_360`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeltaSumMerkleFraud {
+    /// Root sum is non-zero (`root.sum != 0`) or committed count mismatches `net_delta_count` (261 B total!).
+    RootViolation { root: DeltaSumNode },
+    /// A single leaf violates `net_delta != 0` or `|net_delta| <= MAX_ABS_NET_DELTA` (O(log N) path).
+    LeafViolation {
+        leaf_index: u32,
+        leaf: AccountNetDelta,
+        path: Vec<(bool, DeltaSumNode)>,
+    },
+    /// Two sibling subtrees violate strictly increasing `account_id` order (`left.max_acct >= right.min_acct`).
+    OrderViolation {
+        left: DeltaSumNode,
+        right: DeltaSumNode,
+        path: Vec<(bool, DeltaSumNode)>,
+    },
+    /// An internal node's claimed sum disagrees with `left.sum + right.sum` (or overflows `i128`).
+    InternalSumViolation {
+        claimed_parent: DeltaSumNode,
+        left: DeltaSumNode,
+        right: DeltaSumNode,
+        path: Vec<(bool, DeltaSumNode)>,
+    },
+}
+
+/// Compute the canonical 32-byte Merkle Sum Tree root over `deltas` (C-28).
+fn compute_deltas_merkle_sum_root(deltas: &[AccountNetDelta]) -> [u8; 32] {
+    if deltas.is_empty() {
+        return sha3_256_domain(b"VRNM_DELTA_SUM_EMPTY_V3", &[]);
+    }
+    let levels = build_delta_sum_tree_levels(deltas);
+    let root = levels.last().unwrap()[0];
+    hash_delta_sum_root(&root)
+}
+
 impl HomomorphicDeltaNetter {
     /// Checked conversion of a signed `i128` delta into canonical `F_(2^127 - 1)` rejecting
     /// `|delta| >= PRIME_P` (C-05: eliminates `i128::MAX == PRIME_P` equivalence!).
@@ -221,16 +386,11 @@ impl HomomorphicDeltaNetter {
         }
     }
 
-    /// Collision-resistant 32-byte `SHA3-256` commitment over exact canonical signed `i128`
-    /// `(account_id, net_delta)` encodings (C-05: replaces unkeyed linear Horner digest!).
+    /// Collision-resistant 32-byte Merkle Sum Tree root over exact canonical signed `i128`
+    /// `(account_id, net_delta)` encodings (C-05, C-28: enables O(log N) `< 2 KB` compact fraud
+    /// proofs for checkpoints touching ANY number of accounts, including `>= 759`!).
     pub fn compute_deltas_digest(deltas: &[AccountNetDelta]) -> [u8; 32] {
-        let mut buf = Vec::with_capacity(8 + deltas.len() * ACCOUNT_NET_DELTA_WIRE_LEN);
-        buf.extend_from_slice(&(deltas.len() as u64).to_le_bytes());
-        for d in deltas {
-            buf.extend_from_slice(&d.account_id.to_le_bytes());
-            buf.extend_from_slice(&d.net_delta.to_le_bytes());
-        }
-        sha3_256_domain(b"VRNM_SHARD_DELTAS_SHA3_V3", &buf)
+        compute_deltas_merkle_sum_root(deltas)
     }
 
     /// Deterministic 32-byte shard `state_commit` chaining `prev_root` and `delta_digest` (H-16).
@@ -557,17 +717,19 @@ impl HomomorphicDeltaNetter {
     }
 
     /// Verify netted deltas AND recompute exact 1-to-1 per-account net deltas from the raw
-    /// transaction batch (enforcing `amounts[i] > 0`, `senders[i] != recipients[i]`, exact
-    /// element-wise equivalence with `deltas`, and deterministic `rlc_proof_tag` match, C-05, C-10).
-    pub fn verify_netted_deltas_with_raw_batch(
+    /// transaction batch against an explicit `outbox_root` (H-06: works on epochs emitting `>= 1`
+    /// cross-shard teleport as well as empty-outbox epochs!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_netted_deltas_with_raw_batch_and_outbox(
         header: &ShardCheckpointHeader,
         deltas: &[AccountNetDelta],
+        outbox_root: &[u8; 32],
         senders: &[u32],
         recipients: &[u32],
         amounts: &[u64],
         _legacy_gamma_unused: u128,
     ) -> Result<(), FractalMeshError> {
-        Self::verify_netted_deltas(header, deltas, 0)?;
+        Self::verify_netted_deltas_with_outbox(header, deltas, outbox_root)?;
         let n = senders.len();
         if recipients.len() != n || amounts.len() != n || n != header.tx_count as usize {
             return Err(FractalMeshError::InvalidCheckpointHeader(
@@ -624,6 +786,26 @@ impl HomomorphicDeltaNetter {
             ));
         }
         Ok(())
+    }
+
+    /// Verify netted deltas AND raw transaction batch assuming the canonical empty outbox root.
+    pub fn verify_netted_deltas_with_raw_batch(
+        header: &ShardCheckpointHeader,
+        deltas: &[AccountNetDelta],
+        senders: &[u32],
+        recipients: &[u32],
+        amounts: &[u64],
+        legacy_gamma_unused: u128,
+    ) -> Result<(), FractalMeshError> {
+        Self::verify_netted_deltas_with_raw_batch_and_outbox(
+            header,
+            deltas,
+            &Self::empty_outbox_root(),
+            senders,
+            recipients,
+            amounts,
+            legacy_gamma_unused,
+        )
     }
 
     /// Verify a validator quorum (`>= quorum` unique committee members) signed `header`.
@@ -785,7 +967,9 @@ impl RsErasureDa {
         })
     }
 
-    /// Checked encoder enforcing `data.len() <= MAX_DA_PAYLOAD_BYTES` (M-13).
+    /// Checked fallible encoder enforcing `data.len() <= MAX_DA_PAYLOAD_BYTES` (M-12 / M-13).
+    /// Encodes arbitrary byte data into `n` systematic + parity [`RsDaShred`]s with per-shred
+    /// SHA3-256 Merkle proofs and the full 32-byte SHA3-256 `da_root`.
     pub fn try_encode_bytes_merkle(
         &self,
         data: &[u8],
@@ -795,16 +979,6 @@ impl RsErasureDa {
                 "DA payload exceeds MAX_DA_PAYLOAD_BYTES",
             ));
         }
-        Ok(self.encode_bytes_merkle(data))
-    }
-
-    /// Encode arbitrary byte data into `n` systematic + parity [`RsDaShred`]s with per-shred
-    /// SHA3-256 Merkle proofs and the full 32-byte SHA3-256 `da_root`.
-    pub fn encode_bytes_merkle(&self, data: &[u8]) -> (Vec<RsDaShred>, [u8; 32]) {
-        assert!(
-            data.len() <= MAX_DA_PAYLOAD_BYTES,
-            "DA payload exceeds MAX_DA_PAYLOAD_BYTES"
-        );
         let mut symbols = Vec::with_capacity(data.len().div_ceil(15) + 1 + self.k);
         symbols.push(data.len() as u128);
         for chunk in data.chunks(15) {
@@ -854,17 +1028,7 @@ impl RsErasureDa {
         for (sh, proof) in shreds.iter_mut().zip(proofs.into_iter()) {
             sh.merkle_proof = proof;
         }
-        (shreds, root_32)
-    }
-
-    /// Encode arbitrary byte data into `n` systematic + parity [`RsDaShred`]s and return the
-    /// 16-byte header-compatible prefix of the SHA3-256 Merkle `da_root`.
-    /// (Note: `commit_r` is kept for API compatibility; the commitment uses SHA3-256 Merkle hashing.)
-    pub fn encode_bytes(&self, data: &[u8], _commit_r: u128) -> (Vec<RsDaShred>, [u8; 16]) {
-        let (shreds, root_32) = self.encode_bytes_merkle(data);
-        let mut root_16 = [0u8; 16];
-        root_16.copy_from_slice(&root_32[0..16]);
-        (shreds, root_16)
+        Ok((shreds, root_32))
     }
 
     /// Verify a single shred's SHA3-256 Merkle inclusion proof against a 32-byte `da_root`
@@ -1028,6 +1192,14 @@ impl RsErasureDa {
             ));
         }
         let orig_len = symbols[0] as usize;
+        // M-12: Enforce exact canonical column count so 1-byte payloads cannot be padded with
+        // megabytes of trailing zero columns into distinct bloated `da_root` commitments!
+        let expected_cols = (orig_len.div_ceil(15) + 1).div_ceil(self.k);
+        if cols != expected_cols {
+            return Err(FractalMeshError::InvalidDaProof(
+                "non-canonical RS-DA column count (trailing zero-column padding forbidden)",
+            ));
+        }
 
         let mut out = Vec::with_capacity(orig_len);
         for &sym in &symbols[1..] {
@@ -1116,42 +1288,6 @@ impl RsErasureDa {
         Ok(out)
     }
 
-    /// Reconstruct the payload and verify full codeword re-encoding against a 16-byte header `da_root`.
-    pub fn decode_bytes_verified_16(
-        &self,
-        shreds: &[RsDaShred],
-        expected_da_root_16: &[u8; 16],
-    ) -> Result<Vec<u8>, FractalMeshError> {
-        let (systematic_rows, out) = self.decode_internal(shreds)?;
-        let cols = if systematic_rows.is_empty() {
-            0
-        } else {
-            systematic_rows[0].len()
-        };
-        let mut leaves = Vec::with_capacity(self.n);
-        for j in 0..self.k {
-            leaves.push(hash_shred_leaf(j + 1, &systematic_rows[j]));
-        }
-        for (p_idx, basis) in self.parity_matrix.iter().enumerate() {
-            let mut row = vec![0u128; cols];
-            for c in 0..cols {
-                let mut acc = 0u128;
-                for j in 0..self.k {
-                    acc = add_mod(acc, mul_mod(basis[j], systematic_rows[j][c]));
-                }
-                row[c] = acc;
-            }
-            leaves.push(hash_shred_leaf(self.k + 1 + p_idx, &row));
-        }
-        let (recomputed_root, _) = build_da_merkle_tree(&leaves);
-        if !ct_eq_bytes(&recomputed_root[0..16], expected_da_root_16) {
-            return Err(FractalMeshError::InvalidDaProof(
-                "re-encoded codeword Merkle root prefix does not match header da_root",
-            ));
-        }
-        Ok(out)
-    }
-
     /// Calculate theoretical DAS withholding-evasion probability `(k / n)^num_samples`
     /// when a malicious committee hides more than `(n - k)` shreds (M-13: clamps exponent safely).
     pub fn das_evasion_probability(&self, num_samples: usize) -> f64 {
@@ -1161,19 +1297,239 @@ impl RsErasureDa {
 }
 
 /// Compact shard-delta fraud artifact emitted by an honest DAS watcher catching a fraudulent
-/// shard checkpoint (supply inflation or bad delta digest). Strictly `<= 3,584 B` (`<= 3.5 KB`)
-/// so it embeds directly inside `<= 4 KB` `UniversalFraudCert`.
+/// shard checkpoint (supply inflation, non-canonical order, or bad delta bounds).
+///
+/// C-28: Supports BOTH full-delta small batches (`SDFP`, `<= 758` accounts) AND O(log N)
+/// Merkle Sum Tree compact proofs (`SDFM`, `< 2 KB` for ANY `net_delta_count` including `1,024`
+/// or `1,000,000` accounts!), always fitting strictly inside `MAX_COMPACT_SHARD_FRAUD_BYTES`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShardDeltaFraudProof {
     pub bad_header: ShardCheckpointHeader,
     pub claimed_supply_sum_mod_p: u128,
     pub sample_deltas: Vec<AccountNetDelta>,
+    /// Compact O(log N) Merkle Sum Tree fraud witness for checkpoints of ANY size (C-28).
+    pub merkle_sum_proof: Option<DeltaSumMerkleFraud>,
+}
+
+fn encode_merkle_path(path: &[(bool, DeltaSumNode)], out: &mut Vec<u8>) {
+    out.extend_from_slice(&(path.len() as u16).to_le_bytes());
+    for (is_right, node) in path {
+        out.push(if *is_right { 1 } else { 0 });
+        out.extend_from_slice(&node.to_bytes());
+    }
+}
+
+fn decode_merkle_path(
+    bytes: &[u8],
+    off: &mut usize,
+) -> Result<Vec<(bool, DeltaSumNode)>, FractalMeshError> {
+    if *off + 2 > bytes.len() {
+        return Err(FractalMeshError::InvalidCheckpointHeader(
+            "truncated DeltaSumMerkleFraud path len",
+        ));
+    }
+    let path_len = u16::from_le_bytes(bytes[*off..*off + 2].try_into().unwrap()) as usize;
+    *off += 2;
+    if path_len > 32 {
+        return Err(FractalMeshError::InvalidCheckpointHeader(
+            "DeltaSumMerkleFraud path depth exceeds 32",
+        ));
+    }
+    let needed = path_len * (1 + DeltaSumNode::WIRE_LEN);
+    if *off + needed > bytes.len() {
+        return Err(FractalMeshError::InvalidCheckpointHeader(
+            "truncated DeltaSumMerkleFraud path nodes",
+        ));
+    }
+    let mut path = Vec::with_capacity(path_len);
+    for _ in 0..path_len {
+        let dir = bytes[*off];
+        if dir > 1 {
+            return Err(FractalMeshError::InvalidCheckpointHeader(
+                "invalid DeltaSumMerkleFraud path direction bit",
+            ));
+        }
+        *off += 1;
+        let node = DeltaSumNode::from_bytes(&bytes[*off..*off + DeltaSumNode::WIRE_LEN])?;
+        *off += DeltaSumNode::WIRE_LEN;
+        path.push((dir == 1, node));
+    }
+    Ok(path)
+}
+
+fn walk_delta_sum_path(
+    mut cur: DeltaSumNode,
+    path: &[(bool, DeltaSumNode)],
+) -> (DeltaSumNode, bool) {
+    let mut overflowed = false;
+    for &(is_right_sib, sib) in path {
+        let (left, right) = if is_right_sib {
+            (cur, sib)
+        } else {
+            (sib, cur)
+        };
+        if left.sum.checked_add(right.sum).is_none() {
+            overflowed = true;
+        }
+        cur = combine_delta_sum_nodes(&left, &right);
+    }
+    (cur, overflowed)
 }
 
 impl ShardDeltaFraudProof {
-    /// Losslessly serialize into wire bytes up to `MAX_COMPACT_SHARD_FRAUD_BYTES` (`15,360 B`, H-10).
-    /// Returns `Err` instead of silently truncating `sample_deltas` if it exceeds the wire cap!
+    /// Construct an O(log N) `< 2 KB` compact Merkle Sum Tree fraud proof from a fraudulent
+    /// `bad_header` and its full `deltas` list of ANY length (including `>= 759` accounts, C-28).
+    pub fn build_compact_merkle_fraud_proof(
+        bad_header: ShardCheckpointHeader,
+        deltas: &[AccountNetDelta],
+    ) -> Result<Self, FractalMeshError> {
+        let digest = HomomorphicDeltaNetter::compute_deltas_digest(deltas);
+        if !ct_eq_bytes(&digest, &bad_header.delta_cw_digest) {
+            return Err(FractalMeshError::InvalidCheckpointHeader(
+                "deltas do not match bad_header.delta_cw_digest",
+            ));
+        }
+        if deltas.is_empty() {
+            if bad_header.net_delta_count == 0 {
+                return Err(FractalMeshError::InvalidCheckpointHeader(
+                    "empty deltas with net_delta_count == 0 demonstrate no fraud",
+                ));
+            }
+            return Err(FractalMeshError::InvalidCheckpointHeader(
+                "empty deltas mismatch non-zero net_delta_count",
+            ));
+        }
+
+        let levels = build_delta_sum_tree_levels(deltas);
+        let root = levels.last().unwrap()[0];
+
+        // 1. First check O(1) root-level violation (non-zero sum or count mismatch -> 261 bytes!).
+        if root.sum != 0 || root.count != bad_header.net_delta_count {
+            return Ok(Self {
+                bad_header,
+                claimed_supply_sum_mod_p: HomomorphicDeltaNetter::signed_to_field(root.sum),
+                sample_deltas: Vec::new(),
+                merkle_sum_proof: Some(DeltaSumMerkleFraud::RootViolation { root }),
+            });
+        }
+
+        // 2. Check for any invalid leaf (zero delta or out-of-bounds |net_delta| > MAX_ABS_NET_DELTA).
+        for (i, d) in deltas.iter().enumerate() {
+            if d.net_delta == 0
+                || d.net_delta.unsigned_abs() > (MAX_ABS_NET_DELTA as u128)
+                || d.net_delta.unsigned_abs() >= PRIME_P
+            {
+                let path = extract_delta_sum_merkle_path(&levels, 0, i);
+                return Ok(Self {
+                    bad_header,
+                    claimed_supply_sum_mod_p: HomomorphicDeltaNetter::signed_to_field(d.net_delta),
+                    sample_deltas: Vec::new(),
+                    merkle_sum_proof: Some(DeltaSumMerkleFraud::LeafViolation {
+                        leaf_index: i as u32,
+                        leaf: *d,
+                        path,
+                    }),
+                });
+            }
+        }
+
+        // 3. Check for any internal node with non-canonical account order OR i128 sum overflow!
+        for lvl in 0..levels.len().saturating_sub(1) {
+            let level = &levels[lvl];
+            let mut idx = 0usize;
+            while idx + 1 < level.len() {
+                let left = level[idx];
+                let right = level[idx + 1];
+                let parent_pos = idx / 2;
+                let parent = levels[lvl + 1][parent_pos];
+                let path = extract_delta_sum_merkle_path(&levels, lvl + 1, parent_pos);
+                if left.max_acct >= right.min_acct {
+                    return Ok(Self {
+                        bad_header,
+                        claimed_supply_sum_mod_p: 0,
+                        sample_deltas: Vec::new(),
+                        merkle_sum_proof: Some(DeltaSumMerkleFraud::OrderViolation {
+                            left,
+                            right,
+                            path,
+                        }),
+                    });
+                }
+                if left.sum.checked_add(right.sum) != Some(parent.sum) {
+                    return Ok(Self {
+                        bad_header,
+                        claimed_supply_sum_mod_p: u128::MAX,
+                        sample_deltas: Vec::new(),
+                        merkle_sum_proof: Some(DeltaSumMerkleFraud::InternalSumViolation {
+                            claimed_parent: parent,
+                            left,
+                            right,
+                            path,
+                        }),
+                    });
+                }
+                idx += 2;
+            }
+        }
+
+        Err(FractalMeshError::InvalidCheckpointHeader(
+            "deltas satisfy exact conservation and canonical invariants; no fraud to prove",
+        ))
+    }
+
+    /// Losslessly serialize into wire bytes up to `MAX_COMPACT_SHARD_FRAUD_BYTES` (`15,360 B`).
+    /// Uses `"SDFM"` compact Merkle Sum Tree format whenever `merkle_sum_proof` is present (C-28),
+    /// or `"SDFP"` full-delta format for small batches `<= 758`.
     pub fn try_to_compact_fraud_bytes(&self) -> Result<Vec<u8>, FractalMeshError> {
+        if let Some(ref mp) = self.merkle_sum_proof {
+            let mut out = Vec::with_capacity(512);
+            out.extend_from_slice(b"SDFM"); // 4B magic for Merkle Sum Tree compact fraud proof
+            out.extend_from_slice(&0u32.to_le_bytes()); // reserved flags
+            out.extend_from_slice(&self.claimed_supply_sum_mod_p.to_le_bytes()); // 16B
+            out.extend_from_slice(&self.bad_header.to_bytes()); // 176B
+            match mp {
+                DeltaSumMerkleFraud::RootViolation { root } => {
+                    out.push(0);
+                    out.extend_from_slice(&root.to_bytes());
+                }
+                DeltaSumMerkleFraud::LeafViolation {
+                    leaf_index,
+                    leaf,
+                    path,
+                } => {
+                    out.push(1);
+                    out.extend_from_slice(&leaf_index.to_le_bytes());
+                    out.extend_from_slice(&leaf.account_id.to_le_bytes());
+                    out.extend_from_slice(&leaf.net_delta.to_le_bytes());
+                    encode_merkle_path(path, &mut out);
+                }
+                DeltaSumMerkleFraud::OrderViolation { left, right, path } => {
+                    out.push(2);
+                    out.extend_from_slice(&left.to_bytes());
+                    out.extend_from_slice(&right.to_bytes());
+                    encode_merkle_path(path, &mut out);
+                }
+                DeltaSumMerkleFraud::InternalSumViolation {
+                    claimed_parent,
+                    left,
+                    right,
+                    path,
+                } => {
+                    out.push(3);
+                    out.extend_from_slice(&claimed_parent.to_bytes());
+                    out.extend_from_slice(&left.to_bytes());
+                    out.extend_from_slice(&right.to_bytes());
+                    encode_merkle_path(path, &mut out);
+                }
+            }
+            if out.len() > MAX_COMPACT_SHARD_FRAUD_BYTES {
+                return Err(FractalMeshError::InvalidCheckpointHeader(
+                    "ShardDeltaFraudProof exceeds MAX_COMPACT_SHARD_FRAUD_BYTES",
+                ));
+            }
+            return Ok(out);
+        }
+
         let count = self.sample_deltas.len();
         let total = SHARD_CHECKPOINT_HEADER_LEN
             .checked_add(24)
@@ -1181,14 +1537,14 @@ impl ShardDeltaFraudProof {
             .ok_or(FractalMeshError::InvalidCheckpointHeader("fraud proof length overflow"))?;
         if total > MAX_COMPACT_SHARD_FRAUD_BYTES {
             return Err(FractalMeshError::InvalidCheckpointHeader(
-                "ShardDeltaFraudProof exceeds MAX_COMPACT_SHARD_FRAUD_BYTES",
+                "ShardDeltaFraudProof exceeds MAX_COMPACT_SHARD_FRAUD_BYTES (use build_compact_merkle_fraud_proof)",
             ));
         }
         let mut out = Vec::with_capacity(total);
         out.extend_from_slice(b"SDFP"); // 4B tag
         out.extend_from_slice(&(count as u32).to_le_bytes()); // 4B count
         out.extend_from_slice(&self.claimed_supply_sum_mod_p.to_le_bytes()); // 16B
-        out.extend_from_slice(&self.bad_header.to_bytes()); // 128B
+        out.extend_from_slice(&self.bad_header.to_bytes()); // 176B
         for d in &self.sample_deltas {
             out.extend_from_slice(&d.account_id.to_le_bytes());
             out.extend_from_slice(&d.net_delta.to_le_bytes());
@@ -1201,7 +1557,8 @@ impl ShardDeltaFraudProof {
         self.try_to_compact_fraud_bytes().unwrap_or_default()
     }
 
-    /// Decode a compact `ShardDeltaFraudProof` from wire bytes.
+    /// Decode a compact `ShardDeltaFraudProof` (`SDFM` Merkle Sum Tree or `SDFP` small-batch)
+    /// from wire bytes.
     pub fn from_compact_fraud_bytes(bytes: &[u8]) -> Result<Self, FractalMeshError> {
         let min_len = 24 + SHARD_CHECKPOINT_HEADER_LEN;
         if bytes.len() < min_len || bytes.len() > MAX_COMPACT_SHARD_FRAUD_BYTES {
@@ -1209,9 +1566,115 @@ impl ShardDeltaFraudProof {
                 "invalid compact ShardDeltaFraudProof length",
             ));
         }
+        let claimed_supply_sum_mod_p = u128::from_le_bytes(bytes[8..24].try_into().unwrap());
+        let bad_header =
+            ShardCheckpointHeader::from_bytes(&bytes[24..24 + SHARD_CHECKPOINT_HEADER_LEN])?;
+
+        if &bytes[0..4] == b"SDFM" {
+            let mut off = min_len;
+            if off >= bytes.len() {
+                return Err(FractalMeshError::InvalidCheckpointHeader(
+                    "truncated SDFM variant tag",
+                ));
+            }
+            let variant = bytes[off];
+            off += 1;
+            let mp = match variant {
+                0 => {
+                    if off + DeltaSumNode::WIRE_LEN != bytes.len() {
+                        return Err(FractalMeshError::InvalidCheckpointHeader(
+                            "invalid SDFM RootViolation length",
+                        ));
+                    }
+                    let root = DeltaSumNode::from_bytes(&bytes[off..off + DeltaSumNode::WIRE_LEN])?;
+                    DeltaSumMerkleFraud::RootViolation { root }
+                }
+                1 => {
+                    if off + 24 > bytes.len() {
+                        return Err(FractalMeshError::InvalidCheckpointHeader(
+                            "truncated SDFM LeafViolation",
+                        ));
+                    }
+                    let leaf_index = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+                    let account_id = u32::from_le_bytes(bytes[off + 4..off + 8].try_into().unwrap());
+                    let net_delta = i128::from_le_bytes(bytes[off + 8..off + 24].try_into().unwrap());
+                    off += 24;
+                    let path = decode_merkle_path(bytes, &mut off)?;
+                    if off != bytes.len() {
+                        return Err(FractalMeshError::InvalidCheckpointHeader(
+                            "trailing bytes in SDFM LeafViolation",
+                        ));
+                    }
+                    DeltaSumMerkleFraud::LeafViolation {
+                        leaf_index,
+                        leaf: AccountNetDelta {
+                            account_id,
+                            net_delta,
+                        },
+                        path,
+                    }
+                }
+                2 => {
+                    if off + DeltaSumNode::WIRE_LEN * 2 > bytes.len() {
+                        return Err(FractalMeshError::InvalidCheckpointHeader(
+                            "truncated SDFM OrderViolation",
+                        ));
+                    }
+                    let left = DeltaSumNode::from_bytes(&bytes[off..off + DeltaSumNode::WIRE_LEN])?;
+                    off += DeltaSumNode::WIRE_LEN;
+                    let right = DeltaSumNode::from_bytes(&bytes[off..off + DeltaSumNode::WIRE_LEN])?;
+                    off += DeltaSumNode::WIRE_LEN;
+                    let path = decode_merkle_path(bytes, &mut off)?;
+                    if off != bytes.len() {
+                        return Err(FractalMeshError::InvalidCheckpointHeader(
+                            "trailing bytes in SDFM OrderViolation",
+                        ));
+                    }
+                    DeltaSumMerkleFraud::OrderViolation { left, right, path }
+                }
+                3 => {
+                    if off + DeltaSumNode::WIRE_LEN * 3 > bytes.len() {
+                        return Err(FractalMeshError::InvalidCheckpointHeader(
+                            "truncated SDFM InternalSumViolation",
+                        ));
+                    }
+                    let claimed_parent =
+                        DeltaSumNode::from_bytes(&bytes[off..off + DeltaSumNode::WIRE_LEN])?;
+                    off += DeltaSumNode::WIRE_LEN;
+                    let left = DeltaSumNode::from_bytes(&bytes[off..off + DeltaSumNode::WIRE_LEN])?;
+                    off += DeltaSumNode::WIRE_LEN;
+                    let right = DeltaSumNode::from_bytes(&bytes[off..off + DeltaSumNode::WIRE_LEN])?;
+                    off += DeltaSumNode::WIRE_LEN;
+                    let path = decode_merkle_path(bytes, &mut off)?;
+                    if off != bytes.len() {
+                        return Err(FractalMeshError::InvalidCheckpointHeader(
+                            "trailing bytes in SDFM InternalSumViolation",
+                        ));
+                    }
+                    DeltaSumMerkleFraud::InternalSumViolation {
+                        claimed_parent,
+                        left,
+                        right,
+                        path,
+                    }
+                }
+                _ => {
+                    return Err(FractalMeshError::InvalidCheckpointHeader(
+                        "unknown SDFM variant tag",
+                    ));
+                }
+            };
+            return Ok(Self {
+                bad_header,
+                claimed_supply_sum_mod_p,
+                sample_deltas: Vec::new(),
+                merkle_sum_proof: Some(mp),
+            });
+        }
+
         if &bytes[0..4] != b"SDFP" {
             return Err(FractalMeshError::InvalidCheckpointHeader(
-                "missing SDFP magic",
+                "missing SDFP/SDFM magic",
             ));
         }
         let count = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
@@ -1223,8 +1686,6 @@ impl ShardDeltaFraudProof {
                 "compact ShardDeltaFraudProof length mismatch",
             ));
         }
-        let claimed_supply_sum_mod_p = u128::from_le_bytes(bytes[8..24].try_into().unwrap());
-        let bad_header = ShardCheckpointHeader::from_bytes(&bytes[24..24 + SHARD_CHECKPOINT_HEADER_LEN])?;
         let mut sample_deltas = Vec::with_capacity(count);
         let mut off = min_len;
         for _ in 0..count {
@@ -1240,13 +1701,14 @@ impl ShardDeltaFraudProof {
             bad_header,
             claimed_supply_sum_mod_p,
             sample_deltas,
+            merkle_sum_proof: None,
         })
     }
 
-    /// Cryptographically verify that `bad_header` genuinely commits to `sample_deltas`
-    /// via full 32-byte collision-resistant SHA3-256 `delta_cw_digest` (C-05: eliminates both
-    /// `i128::MAX == PRIME_P` equivalence and unkeyed Horner preimage forgery!) AND that
-    /// `sample_deltas` violates exact integer zero-sum conservation or delta bounds!
+    /// Cryptographically verify that `bad_header` commits to fraudulent shard deltas via either:
+    /// - O(log N) Merkle Sum Tree proof (`merkle_sum_proof: Some(_)`, works for ANY `net_delta_count`
+    ///   including `>= 759`, C-28), OR
+    /// - Full small-batch delta list (`sample_deltas`, `<= 758`).
     pub fn verify_fraud(&self, rlc_gamma: u128) -> Result<(), FractalMeshError> {
         let derived_gamma = derive_shard_rlc_gamma(&self.bad_header);
         let gamma = reduce(rlc_gamma);
@@ -1255,6 +1717,94 @@ impl ShardDeltaFraudProof {
                 "rlc_gamma does not match deterministic committed header transcript",
             ));
         }
+
+        if let Some(ref mp) = self.merkle_sum_proof {
+            return match mp {
+                DeltaSumMerkleFraud::RootViolation { root } => {
+                    let digest = hash_delta_sum_root(root);
+                    if !ct_eq_bytes(&digest, &self.bad_header.delta_cw_digest) {
+                        return Err(FractalMeshError::InvalidCheckpointHeader(
+                            "SDFM RootViolation does not match bad_header.delta_cw_digest",
+                        ));
+                    }
+                    if root.sum == 0 && root.count == self.bad_header.net_delta_count {
+                        return Err(FractalMeshError::InvalidCheckpointHeader(
+                            "SDFM RootViolation demonstrates no fraud",
+                        ));
+                    }
+                    Ok(())
+                }
+                DeltaSumMerkleFraud::LeafViolation {
+                    leaf_index,
+                    leaf,
+                    path,
+                } => {
+                    let leaf_node = DeltaSumNode {
+                        hash: hash_delta_sum_leaf(*leaf_index, leaf.account_id, leaf.net_delta),
+                        sum: leaf.net_delta,
+                        min_acct: leaf.account_id,
+                        max_acct: leaf.account_id,
+                        count: 1,
+                    };
+                    let (root, _ovf) = walk_delta_sum_path(leaf_node, path);
+                    if !ct_eq_bytes(&hash_delta_sum_root(&root), &self.bad_header.delta_cw_digest) {
+                        return Err(FractalMeshError::InvalidCheckpointHeader(
+                            "SDFM LeafViolation Merkle path does not match bad_header.delta_cw_digest",
+                        ));
+                    }
+                    let bad_leaf = leaf.net_delta == 0
+                        || leaf.net_delta.unsigned_abs() > (MAX_ABS_NET_DELTA as u128)
+                        || leaf.net_delta.unsigned_abs() >= PRIME_P;
+                    if !bad_leaf {
+                        return Err(FractalMeshError::InvalidCheckpointHeader(
+                            "SDFM LeafViolation leaf is valid; no fraud proven",
+                        ));
+                    }
+                    Ok(())
+                }
+                DeltaSumMerkleFraud::OrderViolation { left, right, path } => {
+                    let parent = combine_delta_sum_nodes(left, right);
+                    let (root, _ovf) = walk_delta_sum_path(parent, path);
+                    if !ct_eq_bytes(&hash_delta_sum_root(&root), &self.bad_header.delta_cw_digest) {
+                        return Err(FractalMeshError::InvalidCheckpointHeader(
+                            "SDFM OrderViolation Merkle path does not match bad_header.delta_cw_digest",
+                        ));
+                    }
+                    if left.max_acct < right.min_acct {
+                        return Err(FractalMeshError::InvalidCheckpointHeader(
+                            "SDFM OrderViolation order is canonical; no fraud proven",
+                        ));
+                    }
+                    Ok(())
+                }
+                DeltaSumMerkleFraud::InternalSumViolation {
+                    claimed_parent,
+                    left,
+                    right,
+                    path,
+                } => {
+                    let expected_hash = hash_delta_sum_internal(left, right);
+                    if !ct_eq_bytes(&expected_hash, &claimed_parent.hash) {
+                        return Err(FractalMeshError::InvalidCheckpointHeader(
+                            "SDFM InternalSumViolation children do not match claimed_parent.hash",
+                        ));
+                    }
+                    let (root, _ovf) = walk_delta_sum_path(*claimed_parent, path);
+                    if !ct_eq_bytes(&hash_delta_sum_root(&root), &self.bad_header.delta_cw_digest) {
+                        return Err(FractalMeshError::InvalidCheckpointHeader(
+                            "SDFM InternalSumViolation path does not match bad_header.delta_cw_digest",
+                        ));
+                    }
+                    if left.sum.checked_add(right.sum) == Some(claimed_parent.sum) {
+                        return Err(FractalMeshError::InvalidCheckpointHeader(
+                            "SDFM InternalSumViolation sum matches; no fraud proven",
+                        ));
+                    }
+                    Ok(())
+                }
+            };
+        }
+
         if self.sample_deltas.len() != self.bad_header.net_delta_count as usize {
             return Err(FractalMeshError::InvalidCheckpointHeader(
                 "fraud proof must supply all deltas committed by bad_header.net_delta_count",
@@ -1263,7 +1813,7 @@ impl ShardDeltaFraudProof {
         let digest = HomomorphicDeltaNetter::compute_deltas_digest(&self.sample_deltas);
         if !ct_eq_bytes(&digest, &self.bad_header.delta_cw_digest) {
             return Err(FractalMeshError::InvalidCheckpointHeader(
-                "fraud proof sample_deltas do not match SHA3-256 bad_header.delta_cw_digest",
+                "fraud proof sample_deltas do not match bad_header.delta_cw_digest",
             ));
         }
         let mut exact_sum: i128 = 0;
@@ -1734,7 +2284,10 @@ impl AtomicShardTeleportNode {
     }
 
     /// Sync a global beacon checkpoint verified strictly by a `>= 2f+1` validator quorum signature
-    /// set (C-11). Rejects conflicting overwrites of an already synced `(shard_id, epoch)`.
+    /// set (C-11, H-06). Accepts checkpoints whose teleports can still be unexpired
+    /// (`header.epoch + MAX_TELEPORT_TTL >= min_accepted_epoch`) so destination nodes syncing
+    /// across an epoch boundary can still claim valid unexpired teleports. Rejects conflicting
+    /// overwrites of an already synced `(shard_id, epoch)`.
     pub fn ingest_quorum_checkpoint(
         &mut self,
         header: ShardCheckpointHeader,
@@ -1742,9 +2295,9 @@ impl AtomicShardTeleportNode {
         committee: &BTreeSet<ValidatorId>,
         verifier: &dyn ConsensusAuthVerifier,
     ) -> Result<(), FractalMeshError> {
-        if header.epoch < self.min_accepted_epoch {
+        if header.epoch.saturating_add(MAX_TELEPORT_TTL) < self.min_accepted_epoch {
             return Err(FractalMeshError::InvalidCheckpointHeader(
-                "checkpoint epoch below min_accepted_epoch",
+                "checkpoint epoch is past MAX_TELEPORT_TTL retention window",
             ));
         }
         HomomorphicDeltaNetter::verify_checkpoint_quorum(&header, votes, committee, verifier)?;
@@ -1936,9 +2489,70 @@ impl AtomicShardTeleportNode {
         Ok(())
     }
 
+    /// Canonical signing bytes for a destination-shard `>= 2f+1` claim settlement certificate
+    /// allowing the source shard to immediately prune a settled `pending_out_teleports` entry (H-06).
+    pub fn claim_settlement_signing_bytes(
+        src_shard: u16,
+        dst_shard: u16,
+        nullifier: &[u8; 32],
+        dst_claim_epoch: u64,
+    ) -> Vec<u8> {
+        let mut msg = Vec::with_capacity(72);
+        msg.extend_from_slice(b"VRNM_TELEPORT_CLAIMED_SETTLED_V1");
+        msg.extend_from_slice(&src_shard.to_le_bytes());
+        msg.extend_from_slice(&dst_shard.to_le_bytes());
+        msg.extend_from_slice(nullifier);
+        msg.extend_from_slice(&dst_claim_epoch.to_le_bytes());
+        msg
+    }
+
+    /// Source-shard settlement pruning (H-06): remove a `pending_out_teleports` entry once a
+    /// `>= quorum` destination-shard validator quorum attests that `nullifier` was claimed on
+    /// `dst_shard`.
+    pub fn settle_claimed_out_teleport(
+        &mut self,
+        nullifier: [u8; 32],
+        dst_claim_epoch: u64,
+        dst_claim_sigs: &[(ValidatorId, ValidatorVoteSig)],
+        dst_committee: &BTreeSet<ValidatorId>,
+        verifier: &dyn ConsensusAuthVerifier,
+    ) -> Result<(), FractalMeshError> {
+        if dst_committee.len() < 4 {
+            return Err(FractalMeshError::InvalidTeleportProof);
+        }
+        let Some(pending) = self.pending_out_teleports.get(&nullifier).copied() else {
+            return Err(FractalMeshError::InvalidTeleportProof);
+        };
+        if dst_claim_epoch < pending.src_epoch || dst_claim_epoch > pending.expiry_epoch {
+            return Err(FractalMeshError::InvalidTeleportProof);
+        }
+        let msg = Self::claim_settlement_signing_bytes(
+            self.shard_id,
+            pending.dst_shard,
+            &nullifier,
+            dst_claim_epoch,
+        );
+        let quorum = crate::safety_finality::bft_quorum_size(dst_committee.len());
+        let mut valid_signers: BTreeSet<ValidatorId> = BTreeSet::new();
+        for (vid, sig) in dst_claim_sigs {
+            if !dst_committee.contains(vid) {
+                continue;
+            }
+            if verifier.verify_validator_vote(*vid, &msg, sig) {
+                valid_signers.insert(*vid);
+            }
+        }
+        if valid_signers.len() < quorum {
+            return Err(FractalMeshError::InvalidTeleportProof);
+        }
+        self.pending_out_teleports.remove(&nullifier);
+        Ok(())
+    }
+
     /// Advance `min_accepted_epoch` and safely prune ONLY expired nullifiers (`expiry_epoch < min_epoch`),
-    /// outbound nonces, sealed outboxes, and expired checkpoints (`ep + MAX_TELEPORT_TTL < min_epoch`),
-    /// eliminating both cross-shard double-spend and premature claim DoS (C-06, M-13, M-14).
+    /// outbound nonces, sealed outboxes, settled/past-grace `pending_out_teleports` (H-06), and
+    /// expired checkpoints (`ep + MAX_TELEPORT_TTL < min_epoch`), eliminating both cross-shard
+    /// double-spend, premature claim DoS, and unbounded outbound teleport memory growth (C-06, H-06).
     pub fn prune_before_epoch(&mut self, min_epoch: u64) {
         if min_epoch <= self.min_accepted_epoch {
             return;
@@ -1953,6 +2567,10 @@ impl AtomicShardTeleportNode {
             .retain(|&(_, ep), _| ep.saturating_add(MAX_TELEPORT_TTL) >= min_epoch);
         self.outbox_nullifiers.retain(|&ep, _| ep >= min_epoch);
         self.finalized_outbox_epochs.retain(|&ep| ep >= min_epoch);
+        // H-06: Prune long-expired outbound pending entries once past expiry + MAX_TELEPORT_TTL
+        // reclaim grace window so `pending_out_teleports` never leaks unbounded memory.
+        self.pending_out_teleports
+            .retain(|_, p| p.expiry_epoch.saturating_add(MAX_TELEPORT_TTL) >= min_epoch);
     }
 }
 
@@ -2009,17 +2627,19 @@ impl FractalShardMesh {
         })
     }
 
-    /// Compute honest per-validator NIC bandwidth & calculated linear multi-shard WAN scaling
+    /// Compute honest per-validator NIC bandwidth & calculated linear multi-shard scaling
     /// from an empirically measured single-shard TCP TPS (`measured_per_shard_tcp_tps`) and
-    /// full proposer-egress `wire_bytes_per_tx` (3x proposer fanout, B-02).
+    /// full proposer-egress `wire_bytes_per_tx` (3x proposer fanout, B-01).
     ///
     /// Honestly accounts for:
     /// 1. Full proposer fanout + RS erasure overhead (`per_validator_shard_mbps`),
     /// 2. Client tx ingress + 16B per-sender auth tag + 10% BFT vote/TCP/IP control overhead
     ///    (`bft_fanout_and_tcp_overhead_mbps`),
     /// 3. Global beacon header sync (`num_shards * 176 B * beacon_hz`), and
-    /// 4. `num_shards`-scaled cross-shard DAS sampling (16 random 512 B cell+proof samples per
-    ///    shard across ALL `num_shards` shards at `beacon_hz`, B-02).
+    /// 4. Actual implemented `RsErasureDa` shred-leaf DAS sampling bandwidth (B-01): because
+    ///    `RsErasureDa` hashes entire `cols * 16 B` shreds as Merkle leaves (not 512 B cells),
+    ///    sampling `min(16, da_n)` shreds per shard across all `num_shards` shards at `beacon_hz`
+    ///    costs `num_shards * samples * (cols * 16 + merkle_depth * 32) * beacon_hz * 8 / 1e6` Mbps.
     pub fn evaluate_wan_budget(
         &self,
         measured_per_shard_tcp_tps: f64,
@@ -2045,13 +2665,20 @@ impl FractalShardMesh {
             (self.num_shards as f64) * (SHARD_CHECKPOINT_HEADER_LEN as f64) * self.beacon_hz * 8.0
                 / 1e6;
 
-        // Honest `num_shards`-scaled DAS sampling across ALL shards: 16 random 512-byte
-        // (cell + SHA3-256 Merkle proof) samples per shard per epoch at `beacon_hz` (B-02).
-        const DAS_SAMPLES_PER_SHARD_PER_EPOCH: f64 = 16.0;
-        const DAS_BYTES_PER_SAMPLE_WITH_PROOF: f64 = 512.0;
+        // B-01: Compute DAS bytes directly from actual implemented `RsErasureDa` shred sizes!
+        // Each epoch payload of `(measured_per_shard_tcp_tps / beacon_hz) * per_link_bptx` bytes
+        // encodes into `cols = ceil((ceil(payload / 15) + 1) / da_k)` field elements (16 B each)
+        // per shred leaf, plus `ceil(log2(da_n)) * 32 B` SHA3-256 Merkle inclusion proof.
+        let das_samples_per_shard_per_epoch = 16.0_f64.min(self.da_n as f64);
+        let epoch_payload_bytes =
+            (measured_per_shard_tcp_tps / self.beacon_hz.max(1e-9)) * per_link_bptx;
+        let total_symbols = (epoch_payload_bytes / 15.0).ceil() + 1.0;
+        let cols_per_shred = (total_symbols / (self.da_k as f64)).ceil().max(1.0);
+        let merkle_depth = (self.da_n.next_power_of_two().trailing_zeros() as f64).max(1.0);
+        let actual_shred_bytes_with_proof = cols_per_shred * 16.0 + merkle_depth * 32.0;
         let das_sampling_mbps = (self.num_shards as f64)
-            * DAS_SAMPLES_PER_SHARD_PER_EPOCH
-            * DAS_BYTES_PER_SAMPLE_WITH_PROOF
+            * das_samples_per_shard_per_epoch
+            * actual_shred_bytes_with_proof
             * self.beacon_hz
             * 8.0
             / 1e6;
@@ -2143,6 +2770,7 @@ mod tests {
                 bad_header: pkg.header,
                 claimed_supply_sum_mod_p: 0,
                 sample_deltas: equiv_deltas,
+                merkle_sum_proof: None,
             };
             let derived_g = derive_shard_rlc_gamma(&pkg.header);
             assert!(
@@ -2227,6 +2855,7 @@ mod tests {
             bad_header: pkg.header,
             claimed_supply_sum_mod_p: 1,
             sample_deltas: inflated,
+            merkle_sum_proof: None,
         };
         let fraud_bytes = fraud.try_to_compact_fraud_bytes().unwrap();
         assert!(fraud_bytes.len() <= MAX_COMPACT_SHARD_FRAUD_BYTES);
@@ -2287,6 +2916,7 @@ mod tests {
             bad_header,
             claimed_supply_sum_mod_p: 0,
             sample_deltas: malicious_deltas,
+            merkle_sum_proof: None,
         };
         fp.verify_fraud(derived_g).unwrap();
 
@@ -2352,7 +2982,7 @@ mod tests {
     fn test_rs_erasure_da_systematic_encode_and_any_k_of_n_recovery() {
         let da = RsErasureDa::new(8, 12).unwrap();
         let payload: Vec<u8> = (0..4_096).map(|i| ((i * 73 + 19) & 0xFF) as u8).collect();
-        let (shreds, da_root_32) = da.encode_bytes_merkle(&payload);
+        let (shreds, da_root_32) = da.try_encode_bytes_merkle(&payload).unwrap();
         assert_eq!(shreds.len(), 12);
         assert_ne!(da_root_32, [0u8; 32]);
 
@@ -2403,7 +3033,7 @@ mod tests {
         // 2. Parity poisoning attack: flip 1 parity shred and recompute fake Merkle tree ->
         //    decode_bytes_verified MUST catch parity disagreement when re-encoding all n shreds!
         let payload = b"honest shard block payload for RS-DA poisoning test";
-        let (mut shreds, _) = da.encode_bytes_merkle(payload);
+        let (mut shreds, _) = da.try_encode_bytes_merkle(payload).unwrap();
         // Poison parity shred 5 (index 6):
         shreds[5].symbols[0] = add_mod(shreds[5].symbols[0], 1);
         // Recompute Merkle tree over the poisoned (inconsistent) codeword:
@@ -2715,14 +3345,266 @@ mod tests {
         let budget = mesh.evaluate_wan_budget(1_000_000.0, 48.0);
         assert!(budget.is_calculated_linear_scaling);
         assert!(budget.projected_global_wan_tps >= 1_000_000_000.0);
-        // B-02: 1,024 shards * 176 B * 10 Hz * 8 bits = 14.42 Mbps global beacon headers,
-        // plus honest 3x proposer fanout, client ingress + auth, and 1,024-shard DAS sampling!
+        // B-01: 1,024 shards * 176 B * 10 Hz * 8 bits = 14.42 Mbps global beacon headers,
+        // plus honest 3x proposer fanout, client ingress + auth, and ACTUAL RsErasureDa
+        // shred-leaf DAS bandwidth (which exceeds both 1 Gbps and 10 Gbps NICs at 1,024 shards).
         assert!(budget.global_beacon_mbps_at_10hz > 14.0 && budget.global_beacon_mbps_at_10hz < 15.0);
-        assert!(budget.das_sampling_mbps > 600.0);
+        assert!(
+            budget.das_sampling_mbps > 10_000.0,
+            "B-01: actual RsErasureDa shred-leaf DAS across 1,024 shards must exceed 10 Gbps, got {:.1} Mbps",
+            budget.das_sampling_mbps
+        );
         assert!(
             !budget.fits_1gbps_commodity_vps,
-            "B-02: honest 1B TPS / 1,024-shard WAN NIC budget exceeds 1 Gbps"
+            "B-01: honest 1B TPS / 1,024-shard WAN NIC budget exceeds 1 Gbps"
         );
-        assert!(budget.fits_10gbps_datacenter_nic);
+        assert!(
+            !budget.fits_10gbps_datacenter_nic,
+            "B-01: full-shred DAS across 1,024 shards exceeds 10 Gbps datacenter NIC"
+        );
+    }
+
+    #[test]
+    fn test_c28_regression_large_checkpoint_1024_accounts_compact_merkle_fraud_proof() {
+        // Construct a fraudulent checkpoint touching 1,024 accounts (> 758 legacy ceiling)
+        // whose net supply sum is inflated by +1,000 vern.
+        let mut inflated_deltas: Vec<AccountNetDelta> = (0u32..1_024)
+            .map(|acct| AccountNetDelta {
+                account_id: acct,
+                net_delta: if acct % 2 == 0 { 10 } else { -10 },
+            })
+            .collect();
+        inflated_deltas[512].net_delta += 1_000;
+
+        let digest = HomomorphicDeltaNetter::compute_deltas_digest(&inflated_deltas);
+        let state_commit = HomomorphicDeltaNetter::compute_state_commit(&[0x44u8; 32], &digest);
+        let new_root = AtomicShardTeleportNode::commit_state_and_outbox(
+            &state_commit,
+            &HomomorphicDeltaNetter::empty_outbox_root(),
+        );
+        let bad_header = ShardCheckpointHeader {
+            shard_id: 3,
+            flags: 1,
+            tx_count: 4_096,
+            epoch: 9,
+            net_delta_count: inflated_deltas.len() as u32,
+            da_k: 8,
+            da_n: 12,
+            prev_root: [0x44u8; 32],
+            new_root,
+            delta_cw_digest: digest,
+            rlc_proof_tag: [0u8; 16],
+            da_root: [0u8; 32],
+            supply_zero_tag: HomomorphicDeltaNetter::compute_supply_zero_tag(
+                &new_root,
+                &[0u8; 16],
+                inflated_deltas.len() as u32,
+                4_096,
+            ),
+        };
+
+        // C-28: Compact Merkle Sum Tree fraud proof MUST succeed for >= 759 accounts,
+        // fit well inside MAX_COMPACT_SHARD_FRAUD_BYTES (< 2 KB!), round-trip cleanly,
+        // and verify against bad_header.
+        let compact_fp =
+            ShardDeltaFraudProof::build_compact_merkle_fraud_proof(bad_header, &inflated_deltas)
+                .expect("C-28: 1,024-account inflation must produce a compact Merkle sum fraud proof");
+        let wire = compact_fp.try_to_compact_fraud_bytes().unwrap();
+        assert!(
+            wire.len() < 2_048 && wire.len() <= MAX_COMPACT_SHARD_FRAUD_BYTES,
+            "C-28: compact Merkle fraud proof must be O(log N) (< 2 KB), got {} B",
+            wire.len()
+        );
+        let decoded = ShardDeltaFraudProof::from_compact_fraud_bytes(&wire).unwrap();
+        assert_eq!(decoded, compact_fp);
+        let derived_g = derive_shard_rlc_gamma(&bad_header);
+        decoded.verify_fraud(derived_g).unwrap();
+
+        // Honest 1,024-account zero-sum checkpoint MUST NOT produce a valid fraud proof!
+        inflated_deltas[512].net_delta -= 1_000;
+        let honest_digest = HomomorphicDeltaNetter::compute_deltas_digest(&inflated_deltas);
+        let honest_state =
+            HomomorphicDeltaNetter::compute_state_commit(&[0x44u8; 32], &honest_digest);
+        let honest_root = AtomicShardTeleportNode::commit_state_and_outbox(
+            &honest_state,
+            &HomomorphicDeltaNetter::empty_outbox_root(),
+        );
+        let honest_header = ShardCheckpointHeader {
+            new_root: honest_root,
+            delta_cw_digest: honest_digest,
+            supply_zero_tag: HomomorphicDeltaNetter::compute_supply_zero_tag(
+                &honest_root,
+                &[0u8; 16],
+                inflated_deltas.len() as u32,
+                4_096,
+            ),
+            ..bad_header
+        };
+        assert!(
+            ShardDeltaFraudProof::build_compact_merkle_fraud_proof(honest_header, &inflated_deltas)
+                .is_err(),
+            "C-28: honest zero-sum 1,024-account checkpoint must not be provable as fraudulent"
+        );
+    }
+
+    #[test]
+    fn test_h06_regression_teleport_checkpoint_window_outbox_verify_and_pending_prune() {
+        use crate::safety_finality::{HashOtsValidatorKey, ValidatorAuthRegistry};
+
+        // 1. H-06: verify_netted_deltas_with_raw_batch_and_outbox must verify checkpoints
+        //    carrying a non-empty outbox_root!
+        let senders = vec![1u32, 2, 3];
+        let recipients = vec![2u32, 3, 1];
+        let amounts = vec![50u64, 25, 10];
+        let pkg = HomomorphicDeltaNetter::net_epoch_batch(
+            0,
+            5,
+            [0x11u8; 32],
+            8,
+            12,
+            [0x22u8; 32],
+            &senders,
+            &recipients,
+            &amounts,
+            0,
+        )
+        .unwrap();
+        let non_empty_outbox = [0x99u8; 32];
+        let mut hdr_with_outbox = pkg.header;
+        let state_commit =
+            HomomorphicDeltaNetter::compute_state_commit(&hdr_with_outbox.prev_root, &hdr_with_outbox.delta_cw_digest);
+        hdr_with_outbox.new_root =
+            AtomicShardTeleportNode::commit_state_and_outbox(&state_commit, &non_empty_outbox);
+        hdr_with_outbox.supply_zero_tag = HomomorphicDeltaNetter::compute_supply_zero_tag(
+            &hdr_with_outbox.new_root,
+            &hdr_with_outbox.rlc_proof_tag,
+            hdr_with_outbox.net_delta_count,
+            hdr_with_outbox.tx_count,
+        );
+        // Empty-outbox verifier fails, explicit-outbox verifier succeeds:
+        assert!(HomomorphicDeltaNetter::verify_netted_deltas_with_raw_batch(
+            &hdr_with_outbox,
+            &pkg.deltas,
+            &senders,
+            &recipients,
+            &amounts,
+            0,
+        )
+        .is_err());
+        HomomorphicDeltaNetter::verify_netted_deltas_with_raw_batch_and_outbox(
+            &hdr_with_outbox,
+            &pkg.deltas,
+            &non_empty_outbox,
+            &senders,
+            &recipients,
+            &amounts,
+            0,
+        )
+        .unwrap();
+
+        // 2. H-06: Destination node with min_accepted_epoch > src_epoch (but <= src_epoch + MAX_TELEPORT_TTL)
+        //    MUST be able to sync source checkpoint and claim unexpired teleport; and source
+        //    `pending_out_teleports` must prune via settlement and prune_before_epoch!
+        let mut auth = ValidatorAuthRegistry::new();
+        let mut src_keys = BTreeMap::new();
+        let mut src_committee = BTreeSet::new();
+        for vid in 0u64..4 {
+            let sk = HashOtsValidatorKey::from_seed_with_height(vid, [0x20 + vid as u8; 32], 4);
+            auth.register_public_key(sk.public_key());
+            src_keys.insert(vid, sk);
+            src_committee.insert(vid);
+        }
+        let mut dst_keys = BTreeMap::new();
+        let mut dst_committee = BTreeSet::new();
+        for vid in 10u64..14 {
+            let sk = HashOtsValidatorKey::from_seed_with_height(vid, [0x60 + vid as u8; 32], 4);
+            auth.register_public_key(sk.public_key());
+            dst_keys.insert(vid, sk);
+            dst_committee.insert(vid);
+        }
+
+        let mut shard_a = AtomicShardTeleportNode::new(0);
+        let mut shard_b = AtomicShardTeleportNode::new(1);
+        shard_a.balances.insert(1, 5_000);
+        let r1 = shard_a
+            .burn_and_emit_teleport(1, 10, 20, 1, 1, 2, 1_000, None)
+            .unwrap();
+        let r2 = shard_a
+            .burn_and_emit_teleport(1, 10, 15, 2, 1, 3, 500, None)
+            .unwrap();
+        let mut batch = vec![r1, r2];
+        let (_outbox_root, new_root) = shard_a
+            .finalize_epoch_outbox(10, [0xAAu8; 32], &mut batch)
+            .unwrap();
+
+        let cp = ShardCheckpointHeader {
+            shard_id: 0,
+            flags: 1,
+            tx_count: 2,
+            epoch: 10,
+            net_delta_count: 2,
+            da_k: 8,
+            da_n: 12,
+            prev_root: [0u8; 32],
+            new_root,
+            delta_cw_digest: [0u8; 32],
+            rlc_proof_tag: [0u8; 16],
+            da_root: [0u8; 32],
+            supply_zero_tag: [0u8; 8],
+        };
+        let cp_msg = cp.signing_bytes();
+        let cp_votes: Vec<(ValidatorId, ValidatorVoteSig)> = (0u64..3)
+            .map(|v| (v, src_keys.get_mut(&v).unwrap().sign_message(&cp_msg)))
+            .collect();
+
+        // Advance shard_b min_accepted_epoch to 15 (> src_epoch=10, <= 10 + MAX_TELEPORT_TTL).
+        shard_b.current_epoch = 15;
+        shard_b.prune_before_epoch(15);
+        shard_b
+            .ingest_quorum_checkpoint(cp, &cp_votes, &src_committee, &auth)
+            .expect("H-06: unexpired checkpoint epoch 10 must be syncable when min_accepted_epoch=15");
+
+        let mut claim_r = batch[0].clone();
+        let q_msg = claim_r.quorum_signing_bytes(&cp.new_root);
+        claim_r.source_quorum_sigs = (0u64..3)
+            .map(|v| (v, src_keys.get_mut(&v).unwrap().sign_message(&q_msg)))
+            .collect();
+        shard_b
+            .claim_teleport(&claim_r, &src_committee, &auth)
+            .expect("H-06: claiming unexpired teleport after epoch-boundary sync must succeed");
+
+        // Settle r1 on source shard_a with destination quorum proof -> removes from pending_out_teleports.
+        assert_eq!(shard_a.pending_out_teleports.len(), 2);
+        let settle_msg =
+            AtomicShardTeleportNode::claim_settlement_signing_bytes(0, 1, &claim_r.nullifier, 15);
+        let settle_sigs: Vec<(ValidatorId, ValidatorVoteSig)> = (10u64..13)
+            .map(|v| (v, dst_keys.get_mut(&v).unwrap().sign_message(&settle_msg)))
+            .collect();
+        shard_a
+            .settle_claimed_out_teleport(claim_r.nullifier, 15, &settle_sigs, &dst_committee, &auth)
+            .unwrap();
+        assert_eq!(shard_a.pending_out_teleports.len(), 1);
+
+        // Pruning shard_a past r2.expiry_epoch + MAX_TELEPORT_TTL clears the remaining entry too.
+        shard_a.prune_before_epoch(15 + MAX_TELEPORT_TTL + 1);
+        assert!(shard_a.pending_out_teleports.is_empty());
+    }
+
+    #[test]
+    fn test_m12_regression_rs_da_canonical_cols_and_oversized_err() {
+        let da = RsErasureDa::new(4, 6).unwrap();
+        let payload = b"canonical col check";
+        let (mut shreds, _root) = da.try_encode_bytes_merkle(payload).unwrap();
+        // Append 1 trailing zero column to every shred -> non-canonical bloat MUST be rejected!
+        for sh in &mut shreds {
+            sh.symbols.push(0);
+        }
+        assert!(
+            matches!(
+                da.decode_bytes(&shreds[..4]),
+                Err(FractalMeshError::InvalidDaProof(_))
+            ),
+            "M-12: trailing zero-column padding must be rejected by decode_internal"
+        );
     }
 }

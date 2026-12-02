@@ -297,6 +297,29 @@ impl BlockHeader {
         domain_digest_256(b"VRNM_BLOCK_HEADER_V2", &[&raw])
     }
 
+    /// View-independent 256-bit content/state commitment hash covering shard, height, epoch,
+    /// parent link, tx/state/validator/nullifier roots, and supply totals while excluding
+    /// view, proposer_id, and timestamp_secs (C-19).
+    ///
+    /// Used by `EquivocationProof::verify` for cross-view `Commit`/`HeaderFinality` checks so
+    /// legitimate BFT re-commitment of the identical locked block at a higher view is never
+    /// falsely flagged as equivocation.
+    pub fn content_commitment_hash(&self) -> Digest32 {
+        let mut buf = [0u8; 202];
+        buf[0..2].copy_from_slice(&self.shard_id.to_le_bytes());
+        buf[2..10].copy_from_slice(&self.height.to_le_bytes());
+        buf[10..18].copy_from_slice(&self.epoch.to_le_bytes());
+        buf[18..50].copy_from_slice(&self.prev_header_hash);
+        buf[50..82].copy_from_slice(&self.tx_root);
+        buf[82..114].copy_from_slice(&self.state_root);
+        buf[114..146].copy_from_slice(&self.validator_set_root);
+        buf[146..178].copy_from_slice(&self.nullifier_root);
+        buf[178..186].copy_from_slice(&self.total_minted.to_le_bytes());
+        buf[186..194].copy_from_slice(&self.total_burned.to_le_bytes());
+        buf[194..202].copy_from_slice(&self.circulating_supply.to_le_bytes());
+        domain_digest_256(b"VRNM_BLOCK_CONTENT_V1", &[&buf])
+    }
+
     /// Canonical message signed by validators when voting on this header in `phase`.
     /// Binds `shard_id`, `phase`, `height`, `view`, `epoch`, and `header_hash` (M-19).
     pub fn vote_sign_bytes(&self, phase: VotePhase) -> Vec<u8> {
@@ -1217,6 +1240,19 @@ impl EquivocationProof {
                 "headers are identical - not an equivocation".to_string(),
             ));
         }
+        // C-19: When view_a != view_b (cross-view Commit / HeaderFinality), legitimate BFT lock
+        // safety requires honest validators to re-commit the exact same locked block content under
+        // a higher view and new leader. Only conflicting block/state content is cross-view equivocation!
+        if self.view_a != self.view_b {
+            let content_a = self.header_a.content_commitment_hash();
+            let content_b = self.header_b.content_commitment_hash();
+            if ct_eq_32(&content_a, &content_b) {
+                return Err(FinalityError::InvalidFraudProof(
+                    "cross-view re-commitment of identical locked block content is not equivocation"
+                        .to_string(),
+                ));
+            }
+        }
         if self.sig_a.validator_id != self.validator_id
             || self.sig_b.validator_id != self.validator_id
         {
@@ -1447,6 +1483,7 @@ impl InvalidStateFraudProof {
             }
             let headers_match = sfp.offending_height == self.offending_header.height
                 && sfp.bad_header.height == self.offending_header.height
+                && sfp.bad_header.epoch == self.offending_header.epoch
                 && ct_eq_32(&sfp.bad_header.tx_root, &self.offending_header.tx_root)
                 && ct_eq_32(&sfp.bad_header.state_root, &self.offending_header.state_root)
                 && ct_eq_32(
@@ -1458,6 +1495,7 @@ impl InvalidStateFraudProof {
                 && sfp.bad_header.supply.circulating_supply
                     == self.offending_header.circulating_supply
                 && sfp.prev_header.height == self.parent_header.height
+                && sfp.prev_header.epoch == self.parent_header.epoch
                 && ct_eq_32(&sfp.prev_header.state_root, &self.parent_header.state_root)
                 && ct_eq_32(
                     &sfp.prev_header.nullifier_root,
@@ -1657,16 +1695,29 @@ pub struct FinalityGuard {
     max_reorg_depth: u64,
     committee_size: usize,
     active_committee: Option<BTreeSet<ValidatorId>>,
+    /// Highest locked or recovered epoch tracked for monotonic progression & Glass-Break recovery (C-22/C-23).
+    current_epoch: u64,
+    /// Optional pinned shard_id bound once the first header or recovery plan is accepted (C-22/C-23).
+    shard_id: Option<u16>,
     locked_headers: BTreeMap<u64, BlockHeader>,
     locked_qcs: BTreeMap<u64, QuorumCertificate>,
     checkpoints: BTreeMap<u64, SubjectiveCheckpoint>,
+    /// Optional `(epoch, total_minted)` supply anchors for checkpoints so `cp.height + 1` enforces
+    /// exact `minted_delta` and epoch monotonicity bounds (C-22).
+    checkpoint_supply: BTreeMap<u64, (u64, u64)>,
     slashed_equivocators: BTreeSet<ValidatorId>,
     seen_fraud_ids: BTreeSet<Digest32>,
     fraud_log: Vec<FraudProof>,
     safety_frozen: bool,
     freeze_reason: Option<String>,
-    /// Optional expected `fraud_bundle_root` pinned by `GlassBreakCoordinator` (H-13).
+    /// Optional expected `fraud_bundle_root` pinned by `GlassBreakCoordinator` (H-13, C-23).
     expected_fraud_bundle_root: Option<Digest32>,
+    /// Deterministic `RecoveryCommitteePlan` root pinned by `GlassBreakCoordinator` (C-23).
+    expected_recovery_valset_root: Option<Digest32>,
+    /// Expected recovery epoch from the pinned `RecoveryCommitteePlan` (C-23).
+    expected_recovery_epoch: Option<u64>,
+    /// Expected parent checkpoint height from the pinned `RecoveryCommitteePlan` (C-23).
+    expected_recovery_parent_height: Option<u64>,
 }
 
 impl FinalityGuard {
@@ -1681,15 +1732,21 @@ impl FinalityGuard {
             max_reorg_depth,
             committee_size,
             active_committee: None,
+            current_epoch: 0,
+            shard_id: None,
             locked_headers: BTreeMap::new(),
             locked_qcs: BTreeMap::new(),
             checkpoints: BTreeMap::new(),
+            checkpoint_supply: BTreeMap::new(),
             slashed_equivocators: BTreeSet::new(),
             seen_fraud_ids: BTreeSet::new(),
             fraud_log: Vec::new(),
             safety_frozen: false,
             freeze_reason: None,
             expected_fraud_bundle_root: None,
+            expected_recovery_valset_root: None,
+            expected_recovery_epoch: None,
+            expected_recovery_parent_height: None,
         })
     }
 
@@ -1708,6 +1765,48 @@ impl FinalityGuard {
     /// so `apply_glass_break_recovery` verifies exact fraud bundle alignment (H-13).
     pub fn set_expected_fraud_bundle_root(&mut self, root: Digest32) {
         self.expected_fraud_bundle_root = Some(root);
+    }
+
+    /// Pin a deterministically derived [`crate::glass_break::RecoveryCommitteePlan`] from
+    /// `GlassBreakCoordinator` so `apply_glass_break_recovery` authenticates `new_committee`,
+    /// `recovery_epoch`, `parent_checkpoint_height`, and `fraud_bundle_root` (C-23).
+    pub fn pin_recovery_plan(&mut self, plan: &crate::glass_break::RecoveryCommitteePlan) {
+        let mut sorted: Vec<ValidatorId> = plan.reconstituted_committee.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let mut raw_ids = Vec::with_capacity(sorted.len() * 8);
+        for &vid in &sorted {
+            raw_ids.extend_from_slice(&vid.to_le_bytes());
+        }
+        let valset_root = domain_digest_256(
+            b"VRNM_RECOVERY_VALSET_ROOT_V1",
+            &[
+                &plan.shard_id.to_le_bytes(),
+                &plan.recovery_epoch.to_le_bytes(),
+                &raw_ids,
+            ],
+        );
+        self.expected_fraud_bundle_root = Some(plan.fraud_bundle_root);
+        self.expected_recovery_valset_root = Some(valset_root);
+        self.expected_recovery_epoch = Some(plan.recovery_epoch);
+        self.expected_recovery_parent_height = Some(plan.last_safe_checkpoint.height);
+    }
+
+    /// Pin a [`SubjectiveCheckpoint`] together with its verified `(epoch, total_minted)` supply
+    /// anchor so `cp.height + 1` enforces exact per-block emission and epoch monotonicity (C-22).
+    pub fn pin_checkpoint_with_supply(
+        &mut self,
+        cp: SubjectiveCheckpoint,
+        epoch: u64,
+        total_minted: u64,
+    ) -> Result<(), FinalityError> {
+        let h = cp.height;
+        self.pin_checkpoint(cp)?;
+        self.checkpoint_supply.insert(h, (epoch, total_minted));
+        if epoch > self.current_epoch {
+            self.current_epoch = epoch;
+        }
+        Ok(())
     }
 
     /// Restore safety-freeze & slashed-equivocator state directly on restart (H-21).
@@ -1747,6 +1846,8 @@ impl FinalityGuard {
                     got_hash: h,
                 });
             }
+            self.checkpoint_supply
+                .insert(cp.height, (existing.epoch, existing.total_minted));
         }
         self.checkpoints.insert(cp.height, cp);
         Ok(())
@@ -1828,7 +1929,7 @@ impl FinalityGuard {
         verifier: &dyn ConsensusAuthVerifier,
         new_committee: &[ValidatorId],
     ) -> Result<(), FinalityError> {
-        // H-13: Healthy nodes NEVER allow unauthenticated committee replacement or lock wiping!
+        // H-13 & C-23: Healthy nodes NEVER allow unauthenticated committee replacement or lock wiping!
         if !self.safety_frozen {
             return Err(FinalityError::InvalidFraudProof(
                 "apply_glass_break_recovery requires FinalityGuard to be in safety_frozen state"
@@ -1836,8 +1937,84 @@ impl FinalityGuard {
             ));
         }
 
+        // C-23: Require a deterministically derived RecoveryCommitteePlan pinned via
+        // `pin_recovery_plan` so callers cannot inject an arbitrary committee or bypass fraud roots!
+        let expected_plan_valset_root =
+            self.expected_recovery_valset_root.ok_or_else(|| {
+                FinalityError::InvalidFraudProof(
+                    "apply_glass_break_recovery requires a pinned RecoveryCommitteePlan".into(),
+                )
+            })?;
+        let expected_fbr = self.expected_fraud_bundle_root.ok_or_else(|| {
+            FinalityError::InvalidFraudProof(
+                "apply_glass_break_recovery requires a pinned fraud_bundle_root".into(),
+            )
+        })?;
+        if let Some(exp_ep) = self.expected_recovery_epoch
+            && header.recovery_epoch != exp_ep
+        {
+            return Err(FinalityError::InvalidQuorumCertificate(format!(
+                "recovery_epoch {} mismatches pinned plan epoch {exp_ep}",
+                header.recovery_epoch
+            )));
+        }
+        if let Some(exp_parent_h) = self.expected_recovery_parent_height
+            && header.parent_checkpoint_height != exp_parent_h
+        {
+            return Err(FinalityError::CheckpointMismatch {
+                height: header.parent_checkpoint_height,
+                expected_hash: [0u8; 32],
+                got_hash: header.parent_checkpoint_hash,
+            });
+        }
+
+        // C-23: Enforce monotonic recovery_epoch > current_epoch and shard_id continuity.
+        if header.recovery_epoch <= self.current_epoch {
+            return Err(FinalityError::InvalidQuorumCertificate(format!(
+                "recovery_epoch {} must be strictly greater than current_epoch {}",
+                header.recovery_epoch, self.current_epoch
+            )));
+        }
+        if let Some(sid) = self.shard_id
+            && header.shard_id != sid
+        {
+            return Err(FinalityError::InvalidQuorumCertificate(format!(
+                "RecoveryGenesisHeader shard_id {} mismatches pinned shard_id {sid}",
+                header.shard_id
+            )));
+        }
+
+        // C-23: Forbid wiping finalized history back to height 0 (GENESIS_HEADER_HASH) when
+        // higher checkpoints or finalized headers already exist!
+        let max_pinned_cp_height = self.checkpoints.keys().next_back().copied().unwrap_or(0);
+        if header.parent_checkpoint_height < max_pinned_cp_height {
+            return Err(FinalityError::CheckpointMismatch {
+                height: header.parent_checkpoint_height,
+                expected_hash: self
+                    .checkpoints
+                    .get(&max_pinned_cp_height)
+                    .map_or([0u8; 32], |c| c.header_hash),
+                got_hash: header.parent_checkpoint_hash,
+            });
+        }
+        if header.parent_checkpoint_height == 0
+            && !self.locked_headers.is_empty()
+            && !self.checkpoints.contains_key(&0)
+        {
+            return Err(FinalityError::CheckpointMismatch {
+                height: 0,
+                expected_hash: self
+                    .locked_headers
+                    .values()
+                    .next_back()
+                    .map_or(GENESIS_HEADER_HASH, BlockHeader::header_hash),
+                got_hash: header.parent_checkpoint_hash,
+            });
+        }
+
         // H-13: Verify parent_checkpoint_hash & parent_state_root against local locked history or
-        // pinned checkpoints (or genesis if parent_checkpoint_height == 0).
+        // pinned checkpoints (or genesis if parent_checkpoint_height == 0 and chain is at genesis).
+        let anchored_supply: Option<(u64, u64)>;
         if header.parent_checkpoint_height == 0 {
             if let Some(cp0) = self.checkpoints.get(&0) {
                 if !ct_eq_32(&cp0.header_hash, &header.parent_checkpoint_hash)
@@ -1849,12 +2026,15 @@ impl FinalityGuard {
                         got_hash: header.parent_checkpoint_hash,
                     });
                 }
+                anchored_supply = self.checkpoint_supply.get(&0).copied();
             } else if !ct_eq_32(&GENESIS_HEADER_HASH, &header.parent_checkpoint_hash) {
                 return Err(FinalityError::CheckpointMismatch {
                     height: 0,
                     expected_hash: GENESIS_HEADER_HASH,
                     got_hash: header.parent_checkpoint_hash,
                 });
+            } else {
+                anchored_supply = Some((0, 0));
             }
         } else if let Some(locked_p) = self.locked_headers.get(&header.parent_checkpoint_height) {
             let expected_hash = locked_p.header_hash();
@@ -1867,6 +2047,7 @@ impl FinalityGuard {
                     got_hash: header.parent_checkpoint_hash,
                 });
             }
+            anchored_supply = Some((locked_p.epoch, locked_p.total_minted));
         } else if let Some(cp) = self.checkpoints.get(&header.parent_checkpoint_height) {
             if !ct_eq_32(&cp.header_hash, &header.parent_checkpoint_hash)
                 || !ct_eq_32(&cp.state_root, &header.parent_state_root)
@@ -1877,6 +2058,10 @@ impl FinalityGuard {
                     got_hash: header.parent_checkpoint_hash,
                 });
             }
+            anchored_supply = self
+                .checkpoint_supply
+                .get(&header.parent_checkpoint_height)
+                .copied();
         } else {
             return Err(FinalityError::CheckpointMismatch {
                 height: header.parent_checkpoint_height,
@@ -1904,15 +2089,8 @@ impl FinalityGuard {
             ));
         }
 
-        // H-13: Verify fraud_bundle_root is non-zero and matches expected bundle root if pinned.
-        if header.fraud_bundle_root == [0u8; 32] {
-            return Err(FinalityError::InvalidFraudProof(
-                "RecoveryGenesisHeader fraud_bundle_root cannot be zero".into(),
-            ));
-        }
-        if let Some(expected_fbr) = self.expected_fraud_bundle_root
-            && !ct_eq_32(&expected_fbr, &header.fraud_bundle_root)
-        {
+        // H-13 & C-23: Verify fraud_bundle_root is non-zero and matches pinned bundle root.
+        if header.fraud_bundle_root == [0u8; 32] || !ct_eq_32(&expected_fbr, &header.fraud_bundle_root) {
             return Err(FinalityError::InvalidFraudProof(
                 "RecoveryGenesisHeader fraud_bundle_root mismatches pinned fraud bundle".into(),
             ));
@@ -1928,7 +2106,8 @@ impl FinalityGuard {
                 "reconstituted honest committee must contain >= 4 unslashed validators",
             ));
         }
-        // Verify new_validator_set_root matches the canonical sorted reconstituted committee (H-26).
+        // Verify new_validator_set_root matches BOTH the canonical sorted new_committee AND the
+        // deterministically pinned RecoveryCommitteePlan (H-26, C-23).
         let mut raw_ids = Vec::with_capacity(new_set.len() * 8);
         for &vid in &new_set {
             raw_ids.extend_from_slice(&vid.to_le_bytes());
@@ -1941,9 +2120,12 @@ impl FinalityGuard {
                 &raw_ids,
             ],
         );
-        if !ct_eq_32(&expected_valset_root, &header.new_validator_set_root) {
+        if !ct_eq_32(&expected_valset_root, &header.new_validator_set_root)
+            || !ct_eq_32(&expected_plan_valset_root, &expected_valset_root)
+        {
             return Err(FinalityError::InvalidQuorumCertificate(
-                "RecoveryGenesisHeader new_validator_set_root does not match new_committee".into(),
+                "RecoveryGenesisHeader new_validator_set_root does not match pinned RecoveryCommitteePlan"
+                    .into(),
             ));
         }
 
@@ -1966,13 +2148,22 @@ impl FinalityGuard {
         let cp = header.to_subjective_checkpoint();
         self.committee_size = new_set.len();
         self.active_committee = Some(new_set);
+        self.current_epoch = header.recovery_epoch;
+        self.shard_id = Some(header.shard_id);
         // Prune stale cartel headers strictly above the recovery checkpoint height (H-26).
-        self.locked_headers.retain(|&h, _| h < cp.height);
-        self.locked_qcs.retain(|&h, _| h < cp.height);
+        self.locked_headers.retain(|&h, _| h <= cp.height);
+        self.locked_qcs.retain(|&h, _| h <= cp.height);
+        if let Some((_ep, minted)) = anchored_supply {
+            self.checkpoint_supply
+                .insert(cp.height, (header.recovery_epoch, minted));
+        }
         self.checkpoints.insert(cp.height, cp);
         self.safety_frozen = false;
         self.freeze_reason = None;
         self.expected_fraud_bundle_root = None;
+        self.expected_recovery_valset_root = None;
+        self.expected_recovery_epoch = None;
+        self.expected_recovery_parent_height = None;
         Ok(())
     }
 
@@ -2001,7 +2192,21 @@ impl FinalityGuard {
             )));
         }
 
-        // 1. Supply conservation & epoch cumulative cap check (1-of-N invariant).
+        // 1. Supply conservation, epoch schedule & cumulative cap check (1-of-N invariant, C-22).
+        if header.epoch > header.height {
+            return Err(FinalityError::SupplyInvariantViolation(format!(
+                "header.epoch ({}) exceeds header.height ({})",
+                header.epoch, header.height
+            )));
+        }
+        if let Some(sid) = self.shard_id
+            && header.shard_id != sid
+        {
+            return Err(FinalityError::InvalidQuorumCertificate(format!(
+                "header.shard_id ({}) mismatches pinned shard_id ({sid})",
+                header.shard_id
+            )));
+        }
         header.check_supply_invariants()?;
 
         let incoming_hash = header.header_hash();
@@ -2062,7 +2267,7 @@ impl FinalityGuard {
             is_permitted_reorg = true;
         }
 
-        // 4. Parent hash continuity & per-block emission ceiling check (M-16).
+        // 4. Parent hash continuity, epoch monotonicity & per-block emission ceiling check (M-16, C-22).
         if header.height == 1 {
             if !ct_eq_32(&header.prev_header_hash, &GENESIS_HEADER_HASH) {
                 return Err(FinalityError::BrokenParentLink {
@@ -2070,6 +2275,14 @@ impl FinalityGuard {
                     expected_prev: GENESIS_HEADER_HASH,
                     got_prev: header.prev_header_hash,
                 });
+            }
+            // C-22: Enforce per-block emission ceiling at height 1!
+            let max_h1_mint = crate::tokenomics::smooth_epoch_reward(header.epoch);
+            if header.total_minted > max_h1_mint {
+                return Err(FinalityError::SupplyInvariantViolation(format!(
+                    "height-1 total_minted ({}) exceeds smooth_epoch_reward({}) ({max_h1_mint})",
+                    header.total_minted, header.epoch
+                )));
             }
         } else if header.height > 1 {
             let parent_h = header.height - 1;
@@ -2081,6 +2294,19 @@ impl FinalityGuard {
                         expected_prev,
                         got_prev: header.prev_header_hash,
                     });
+                }
+                if header.shard_id != parent.shard_id {
+                    return Err(FinalityError::InvalidQuorumCertificate(format!(
+                        "header.shard_id ({}) mismatches parent.shard_id ({})",
+                        header.shard_id, parent.shard_id
+                    )));
+                }
+                // C-22: Enforce monotonic epoch schedule (parent.epoch <= header.epoch <= parent.epoch + 1).
+                if header.epoch < parent.epoch || header.epoch > parent.epoch.saturating_add(1) {
+                    return Err(FinalityError::SupplyInvariantViolation(format!(
+                        "header.epoch ({}) violates monotonic schedule from parent.epoch ({})",
+                        header.epoch, parent.epoch
+                    )));
                 }
                 if header.total_minted < parent.total_minted {
                     return Err(FinalityError::SupplyInvariantViolation(
@@ -2102,6 +2328,28 @@ impl FinalityGuard {
                         expected_prev: cp.header_hash,
                         got_prev: header.prev_header_hash,
                     });
+                }
+                // C-22: Enforce epoch monotonicity and per-block minted_delta at cp.height + 1!
+                if let Some(&(cp_epoch, cp_minted)) = self.checkpoint_supply.get(&parent_h) {
+                    if header.epoch < cp_epoch || header.epoch > cp_epoch.saturating_add(1) {
+                        return Err(FinalityError::SupplyInvariantViolation(format!(
+                            "post-checkpoint header.epoch ({}) violates schedule from checkpoint epoch ({cp_epoch})",
+                            header.epoch
+                        )));
+                    }
+                    if header.total_minted < cp_minted {
+                        return Err(FinalityError::SupplyInvariantViolation(
+                            "post-checkpoint total_minted decreased below checkpoint".to_string(),
+                        ));
+                    }
+                    let minted_delta = header.total_minted - cp_minted;
+                    let max_epoch_mint = crate::tokenomics::smooth_epoch_reward(header.epoch);
+                    if minted_delta > max_epoch_mint {
+                        return Err(FinalityError::SupplyInvariantViolation(format!(
+                            "post-checkpoint total_minted delta ({minted_delta}) exceeds smooth_epoch_reward({}) ({max_epoch_mint})",
+                            header.epoch
+                        )));
+                    }
                 }
             } else if !self.checkpoints.contains_key(&header.height) {
                 // M-16: Require sequential parent presence unless header.height itself is a pinned checkpoint!
@@ -2126,6 +2374,12 @@ impl FinalityGuard {
         if is_permitted_reorg {
             self.locked_headers.retain(|&h, _| h < header.height);
             self.locked_qcs.retain(|&h, _| h < header.height);
+        }
+        if self.shard_id.is_none() {
+            self.shard_id = Some(header.shard_id);
+        }
+        if header.epoch > self.current_epoch {
+            self.current_epoch = header.epoch;
         }
         self.locked_headers.insert(header.height, header.clone());
         self.locked_qcs.insert(header.height, qc.clone());
@@ -2305,10 +2559,32 @@ pub struct LightClient {
 }
 
 impl LightClient {
+    /// Initialize a 1-of-N [`LightClient`] with an explicitly enforced active committee
+    /// `0..committee_size` (C-23: NEVER leaves `active_committee == None`!).
     pub fn new(committee_size: usize) -> Result<Self, FinalityError> {
-        Ok(Self {
-            guard: FinalityGuard::new(committee_size, DEFAULT_MAX_REORG_DEPTH)?,
-        })
+        let mut guard = FinalityGuard::new(committee_size, DEFAULT_MAX_REORG_DEPTH)?;
+        guard.set_active_committee((0..committee_size as u64).collect());
+        Ok(Self { guard })
+    }
+
+    /// Initialize a 1-of-N [`LightClient`] with an explicit active committee validator ID set (C-23).
+    pub fn new_with_committee(
+        committee: impl IntoIterator<Item = ValidatorId>,
+    ) -> Result<Self, FinalityError> {
+        let set: BTreeSet<ValidatorId> = committee.into_iter().collect();
+        if set.is_empty() {
+            return Err(FinalityError::InvalidConfig(
+                "LightClient committee must be non-empty",
+            ));
+        }
+        let mut guard = FinalityGuard::new(set.len(), DEFAULT_MAX_REORG_DEPTH)?;
+        guard.set_active_committee(set);
+        Ok(Self { guard })
+    }
+
+    /// Update the LightClient's enforced active committee set (C-23).
+    pub fn set_active_committee(&mut self, committee: BTreeSet<ValidatorId>) {
+        self.guard.set_active_committee(committee);
     }
 
     pub fn set_chain_id(&mut self, chain_id: u64) {
@@ -2317,6 +2593,15 @@ impl LightClient {
 
     pub fn pin_checkpoint(&mut self, cp: SubjectiveCheckpoint) -> Result<(), FinalityError> {
         self.guard.pin_checkpoint(cp)
+    }
+
+    pub fn pin_checkpoint_with_supply(
+        &mut self,
+        cp: SubjectiveCheckpoint,
+        epoch: u64,
+        total_minted: u64,
+    ) -> Result<(), FinalityError> {
+        self.guard.pin_checkpoint_with_supply(cp, epoch, total_minted)
     }
 
     pub fn verify_and_accept_header(
@@ -2698,5 +2983,171 @@ mod tests {
         ));
         assert!(fg.is_safety_frozen(), "cross-phase double-finalization must trigger freeze");
         assert_eq!(fg.slashed_equivocators().len(), 3);
+    }
+
+    #[test]
+    fn test_c19_cross_view_locked_recommitment_not_equivocation() {
+        let (keys, reg) = make_committee(4);
+        let h_v0 = sample_header(5, [0x11; 32], 0x55);
+        // Same locked block content re-proposed at view 1 by a new proposer with a newer timestamp.
+        let mut h_v1_same = h_v0.clone();
+        h_v1_same.view = 1;
+        h_v1_same.proposer_id = 2;
+        h_v1_same.timestamp_secs += 3;
+        assert_ne!(h_v0.header_hash(), h_v1_same.header_hash());
+        assert_eq!(
+            h_v0.content_commitment_hash(),
+            h_v1_same.content_commitment_hash()
+        );
+
+        let false_eq = EquivocationProof {
+            validator_id: 0,
+            height: 5,
+            view_a: 0,
+            view_b: 1,
+            phase: VotePhase::Commit,
+            phase_b: Some(VotePhase::Commit),
+            sig_a: keys[0].sign_message(&h_v0.vote_sign_bytes(VotePhase::Commit)),
+            header_a: h_v0.clone(),
+            sig_b: keys[0].sign_message(&h_v1_same.vote_sign_bytes(VotePhase::Commit)),
+            header_b: h_v1_same,
+        };
+        assert!(
+            false_eq.verify(&reg).is_err(),
+            "C-19: legitimate cross-view re-commitment of identical locked block must NEVER slash"
+        );
+
+        // True cross-view conflict (different state_root at same height) MUST still slash!
+        let mut h_v1_conflict = h_v0.clone();
+        h_v1_conflict.view = 1;
+        h_v1_conflict.state_root = [0xEE; 32];
+        let real_eq = EquivocationProof {
+            validator_id: 0,
+            height: 5,
+            view_a: 0,
+            view_b: 1,
+            phase: VotePhase::Commit,
+            phase_b: Some(VotePhase::Commit),
+            sig_a: keys[0].sign_message(&h_v0.vote_sign_bytes(VotePhase::Commit)),
+            header_a: h_v0,
+            sig_b: keys[0].sign_message(&h_v1_conflict.vote_sign_bytes(VotePhase::Commit)),
+            header_b: h_v1_conflict,
+        };
+        assert!(
+            real_eq.verify(&reg).is_ok(),
+            "C-19: conflicting cross-view commit MUST still be slashable equivocation"
+        );
+    }
+
+    #[test]
+    fn test_c22_and_c23_epoch_supply_bounds_recovery_hijack_and_light_client_committee() {
+        let (keys, mut reg) = make_committee(4);
+        let all_refs: Vec<&HashOtsValidatorKey> = keys.iter().collect();
+        let mut lc = LightClient::new(4).unwrap();
+
+        // C-22: Height-1 u64::MAX epoch & supply inflation MUST be rejected!
+        let mut bad_h1 = sample_header(1, GENESIS_HEADER_HASH, 0x01);
+        bad_h1.epoch = u64::MAX;
+        bad_h1.total_minted = u64::MAX;
+        bad_h1.total_burned = 0;
+        bad_h1.circulating_supply = u64::MAX;
+        let bad_qc1 = sign_header(&bad_h1, VotePhase::Commit, &all_refs);
+        assert!(lc.verify_and_accept_header(&bad_h1, &bad_qc1, &reg).is_err());
+
+        // C-22: Height-1 over-minting beyond smooth_epoch_reward(0) MUST be rejected!
+        let mut over_h1 = sample_header(1, GENESIS_HEADER_HASH, 0x02);
+        over_h1.epoch = 0;
+        over_h1.total_minted = crate::tokenomics::smooth_epoch_reward(0) + 1;
+        over_h1.total_burned = 0;
+        over_h1.circulating_supply = over_h1.total_minted;
+        let over_qc1 = sign_header(&over_h1, VotePhase::Commit, &all_refs);
+        assert!(lc.verify_and_accept_header(&over_h1, &over_qc1, &reg).is_err());
+
+        // Lock honest height 1 (epoch 0) and height 2 (epoch 1), then reject epoch regression back to 0!
+        let mut h1 = sample_header(1, GENESIS_HEADER_HASH, 0x10);
+        h1.epoch = 0;
+        lc.verify_and_accept_header(&h1, &sign_header(&h1, VotePhase::Commit, &all_refs), &reg)
+            .unwrap();
+        let mut h2 = sample_header(2, h1.header_hash(), 0x20);
+        h2.epoch = 1;
+        lc.verify_and_accept_header(&h2, &sign_header(&h2, VotePhase::Commit, &all_refs), &reg)
+            .unwrap();
+        let mut h3_regress = sample_header(3, h2.header_hash(), 0x30);
+        h3_regress.epoch = 0;
+        assert!(
+            lc.verify_and_accept_header(
+                &h3_regress,
+                &sign_header(&h3_regress, VotePhase::Commit, &all_refs),
+                &reg
+            )
+            .is_err(),
+            "C-22: non-monotonic epoch regression must be rejected"
+        );
+
+        // C-23: LightClient MUST reject QCs signed by non-committee outsiders registered in reg!
+        let mut outsider_keys = Vec::new();
+        for id in 10..14u64 {
+            let k = HashOtsValidatorKey::from_seed_with_height(id, [id as u8; 32], 4);
+            reg.register_public_key(k.public_key());
+            outsider_keys.push(k);
+        }
+        let outsider_refs: Vec<&HashOtsValidatorKey> = outsider_keys.iter().collect();
+        let mut h3 = sample_header(3, h2.header_hash(), 0x31);
+        h3.epoch = 1;
+        let outsider_qc = sign_header(&h3, VotePhase::Commit, &outsider_refs);
+        assert!(
+            lc.verify_and_accept_header(&h3, &outsider_qc, &reg).is_err(),
+            "C-23: LightClient must enforce active_committee and reject non-committee QCs"
+        );
+
+        // C-23: FinalityGuard::apply_glass_break_recovery MUST reject unpinned arbitrary committees
+        // AND reject wiping finalized history back to parent_checkpoint_height = 0!
+        let mut fg = FinalityGuard::new(4, 0).unwrap();
+        fg.set_active_committee((0..4).collect());
+        fg.check_and_lock_header(&h1, &sign_header(&h1, VotePhase::Commit, &all_refs), &reg)
+            .unwrap();
+        fg.check_and_lock_header(&h2, &sign_header(&h2, VotePhase::Commit, &all_refs), &reg)
+            .unwrap();
+        // Trigger safety freeze via 2 equivocators (0 and 1).
+        let mut h2_evil = h2.clone();
+        h2_evil.state_root = [0xFF; 32];
+        let _ = fg.check_and_lock_header(
+            &h2_evil,
+            &sign_header(&h2_evil, VotePhase::Commit, &all_refs[0..3]),
+            &reg,
+        );
+        assert!(fg.is_safety_frozen());
+
+        // Attempt hijack back to genesis height 0 with outsider keys (no pinned RecoveryCommitteePlan):
+        let mut raw_ids = Vec::new();
+        for id in 10..14u64 {
+            raw_ids.extend_from_slice(&id.to_le_bytes());
+        }
+        let hijack_valset_root = domain_digest_256(
+            b"VRNM_RECOVERY_VALSET_ROOT_V1",
+            &[&0u16.to_le_bytes(), &2u64.to_le_bytes(), &raw_ids],
+        );
+        let mut off_raw = Vec::new();
+        for &vid in fg.slashed_equivocators() {
+            off_raw.extend_from_slice(&vid.to_le_bytes());
+        }
+        let mut hijack_rec = crate::glass_break::RecoveryGenesisHeader {
+            shard_id: 0,
+            recovery_epoch: 2,
+            parent_checkpoint_height: 0,
+            parent_checkpoint_hash: GENESIS_HEADER_HASH,
+            parent_state_root: [0u8; 32],
+            slashed_offenders_root: domain_digest_256(b"VRNM_SLASHED_OFFENDERS_V1", &[&off_raw]),
+            new_validator_set_root: hijack_valset_root,
+            fraud_bundle_root: [0x77; 32],
+            signatures: Vec::new(),
+        };
+        let msg = hijack_rec.sign_bytes();
+        hijack_rec.signatures = outsider_keys.iter().map(|k| k.sign_message(&msg)).collect();
+        assert!(
+            fg.apply_glass_break_recovery(&hijack_rec, &reg, &[10, 11, 12, 13])
+                .is_err(),
+            "C-23: arbitrary unpinned committee & height-0 history wipe MUST be rejected"
+        );
     }
 }

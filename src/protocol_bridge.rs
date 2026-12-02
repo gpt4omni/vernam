@@ -24,17 +24,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 use crate::agent_capability::{
-    CAP_DOMAIN_AGI_PROGRAM, CAP_DOMAIN_EXPRESS, CAP_DOMAIN_SHIELDED, CAP_DOMAIN_STREAM_CHANNEL,
-    CapabilityBreachProof, SessionDelegationHeader as AgentSessionHeader,
+    AgentCapabilityCert, CAP_DOMAIN_AGI_PROGRAM, CAP_DOMAIN_EXPRESS, CAP_DOMAIN_SHIELDED,
+    CAP_DOMAIN_STREAM_CHANNEL, CapabilityBreachProof, DelegatedSpendRequest,
+    SessionDelegationHeader as AgentSessionHeader,
 };
 use crate::epoch_ratchet::{EpochRatchetEngine, RatchetError, RatchetedSpdzEpoch};
 use crate::field::{PRIME_P, ct_eq_16, zeroize_u128};
 use crate::fractal_wan_mesh::ShardDeltaFraudProof;
 use crate::glass_break::{
     ChannelAnchorRecord, GlassBreakError, MAX_UNIVERSAL_FRAUD_CERT_BYTES, RecoveryCommitteePlan,
-    RecoveryGenesisHeader, UniversalFraudCert, UniversalFraudKind, channel_dispute_sign_bytes,
-    delegation_breach_sign_bytes, encode_authenticated_evidence, shard_delta_sign_bytes,
-    spdz_blame_sign_bytes, state_fraud_sign_bytes,
+    RecoveryGenesisHeader, UniversalFraudCert, UniversalFraudKind, encode_authenticated_evidence,
+    encode_dcbq_evidence, encode_delegated_spend_request, shard_delta_sign_bytes,
+    unilateral_close_claim_sign_bytes,
 };
 use crate::it_stream_channel::ChannelDisputeProof;
 use crate::keccak::{Sha3_256, ct_eq_32};
@@ -48,13 +49,14 @@ use crate::ots_wal::OtsKeystoreWal;
 use crate::safety_finality::{
     BlockHeader, ConsensusAuthVerifier, Digest32, FinalityError, FraudProof,
     InvalidStateFraudProof, QuorumCertificate, StateViolationKind,
-    TxAuthVerifier as SafetyTxAuthVerifier, ValidatorVoteSig, cw_vote_tag_it, domain_digest_256,
+    TxAuthVerifier as SafetyTxAuthVerifier, ValidatorVoteSig, VotePhase, cw_vote_tag_it,
+    domain_digest_256,
 };
 use crate::spdz_mpc::{AuthValue, BlameCertificate, SpdzCommitmentScheme, SpdzProtocolEngine};
 use crate::state_validity::{
     FraudProofKind, FraudProofVerifyError, NullifierKey, StateFraudProof, StateHash256,
     TxAuthError, TxAuthVerifier as StateTxAuthVerifier, TxKind, ValidatedTx,
-    verify_spdz_blame_transcript, verify_state_fraud_proof,
+    spdz_blame_culprit_sign_bytes, verify_spdz_blame_transcript, verify_state_fraud_proof,
 };
 use crate::tokenomics::ValidatorId;
 use crate::uss_it::UssVerifierKeyStore;
@@ -327,7 +329,11 @@ impl StateTxAuthVerifier for UnifiedTxAuthVerifier {
             return Err(TxAuthError::InvalidSignature);
         };
         let Some((committee, verifier)) = &self.shield_withdraw_committee else {
-            return Err(TxAuthError::InvalidSignature);
+            // C-17: Once a valid VSW2 payload decoded cleanly, lack of a locally configured
+            // committee verifier makes withdrawal auth unverifiable statelessly (NOT proven
+            // invalid!), preventing zero-stake false slashing of honest ShieldWithdraw blocks
+            // while keeping `simulate_block` strictly fail-closed!
+            return Err(TxAuthError::UnverifiableStatelessly);
         };
         if committee.len() < 4 {
             return Err(TxAuthError::InvalidSignature);
@@ -702,27 +708,46 @@ impl From<OtsSessionHeader> for AgentSessionHeader {
 
 /// Verify and bridge a lossless `state_validity::StateFraudProof` into a cryptographically
 /// offender-bound [`UniversalFraudCert`] consumable by `GlassBreakCoordinator` (C-06, C-07, H-10).
+/// Verify and bridge a `StateFraudProof` into a cryptographically offender-bound
+/// [`UniversalFraudCert`] (`SFAQ`, H-25).
 ///
-/// Every validator listed in `offender_sigs` must have signed [`state_fraud_sign_bytes`] for this
-/// offending block hash; `cert.offenders` is derived exclusively from those verified signers.
+/// Authenticates offenders directly via their ORIGINAL BFT consensus vote signatures on
+/// `offending_header.vote_sign_bytes(vote_phase)` (no voluntary post-hoc offender signature!).
 #[allow(clippy::too_many_arguments)]
 pub fn bridge_state_fraud_to_universal_cert(
     proof: &StateFraudProof,
+    offending_header: &BlockHeader,
+    vote_phase: VotePhase,
     chain_id: u64,
-    shard_id: u16,
-    epoch: u64,
-    offender_sigs: &[ValidatorVoteSig],
+    offender_vote_sigs: &[ValidatorVoteSig],
     consensus_verifier: &dyn ConsensusAuthVerifier,
 ) -> Result<UniversalFraudCert, GlassBreakError> {
     let tx_v = UnifiedTxAuthVerifier::public_ots(chain_id, proof.offending_height);
     verify_state_fraud_proof::<Sha3StateHash256, _>(proof, &tx_v)
         .map_err(|e| GlassBreakError::InvalidProof(format!("StateFraudProof invalid: {e:?}")))?;
-    let sign_msg = state_fraud_sign_bytes(chain_id, shard_id, epoch, &proof.offending_block_hash);
-    let mut offenders = Vec::with_capacity(offender_sigs.len());
-    for s in offender_sigs {
-        if !consensus_verifier.verify_validator_vote_non_repudiable(s.validator_id, &sign_msg, s) {
+    if proof.offending_height != offending_header.height
+        || proof.bad_header.height != offending_header.height
+        || proof.bad_header.epoch != offending_header.epoch
+        || !ct_eq_32(&proof.bad_header.tx_root, &offending_header.tx_root)
+        || !ct_eq_32(&proof.bad_header.state_root, &offending_header.state_root)
+        || !ct_eq_32(
+            &proof.bad_header.nullifier_root,
+            &offending_header.nullifier_root,
+        )
+        || proof.bad_header.supply.total_minted != offending_header.total_minted
+        || proof.bad_header.supply.total_burned != offending_header.total_burned
+        || proof.bad_header.supply.circulating_supply != offending_header.circulating_supply
+    {
+        return Err(GlassBreakError::InvalidProof(
+            "StateFraudProof bad_header mismatches offending BlockHeader".into(),
+        ));
+    }
+    let vote_msg = offending_header.vote_sign_bytes(vote_phase);
+    let mut offenders = Vec::with_capacity(offender_vote_sigs.len());
+    for s in offender_vote_sigs {
+        if !consensus_verifier.verify_validator_vote_non_repudiable(s.validator_id, &vote_msg, s) {
             return Err(GlassBreakError::InvalidProof(
-                "StateFraud offender signature failed verification".into(),
+                "StateFraud offender BFT vote signature failed verification".into(),
             ));
         }
         offenders.push(s.validator_id);
@@ -730,12 +755,11 @@ pub fn bridge_state_fraud_to_universal_cert(
     let sfp_bytes = proof
         .try_to_compact_fraud_bytes()
         .map_err(|e| GlassBreakError::InvalidProof(format!("StateFraudProof too large: {e:?}")))?;
-    let evidence = encode_authenticated_evidence(
-        b"SFAQ",
-        &chain_id.to_le_bytes(),
-        &sfp_bytes,
-        offender_sigs,
-    )?;
+    let mut prefix = Vec::with_capacity(8 + 1 + crate::safety_finality::BLOCK_HEADER_BYTES);
+    prefix.extend_from_slice(&chain_id.to_le_bytes());
+    prefix.push(vote_phase as u8);
+    prefix.extend_from_slice(&offending_header.to_bytes());
+    let evidence = encode_authenticated_evidence(b"SFAQ", &prefix, &sfp_bytes, offender_vote_sigs)?;
     let digest_a = proof.prev_header.header_hash::<Sha3StateHash256>();
     let mut digest_b = proof.offending_block_hash;
     if ct_eq_32(&digest_a, &digest_b) {
@@ -743,8 +767,8 @@ pub fn bridge_state_fraud_to_universal_cert(
     }
     let cert = UniversalFraudCert::new(
         UniversalFraudKind::StateFraud,
-        shard_id,
-        epoch,
+        offending_header.shard_id,
+        offending_header.epoch,
         proof.offending_height,
         offenders,
         digest_a,
@@ -756,17 +780,18 @@ pub fn bridge_state_fraud_to_universal_cert(
 }
 
 /// Verify and bridge a dishonest-majority SPDZ [`BlameCertificate`] into a cryptographically
-/// authenticated [`UniversalFraudCert`] (`SPBQ`, C-06).
+/// authenticated [`UniversalFraudCert`] (`SPBQ`, H-25).
 ///
-/// Requires `attestation_sigs` containing either the attributed culprit's own signature over
-/// [`spdz_blame_sign_bytes`] OR `>= 2f+1` committee witness signatures.
+/// Authenticates `culprit` via its ORIGINAL pre-opening SPDZ broadcast signature
+/// (`spdz_blame_culprit_sign_bytes`, covering ONLY the culprit's broadcast share & tag and
+/// NEVER containing victim `(k, s)` secrets!).
 #[allow(clippy::too_many_arguments)]
 pub fn bridge_spdz_blame_to_universal_cert(
     blame: &BlameCertificate,
     shard_id: u16,
     epoch: u64,
     committee_map: &[ValidatorId],
-    attestation_sigs: &[ValidatorVoteSig],
+    culprit_pre_opening_sig: &ValidatorVoteSig,
     consensus_verifier: &dyn ConsensusAuthVerifier,
 ) -> Result<UniversalFraudCert, GlassBreakError> {
     verify_spdz_blame_transcript(blame, None).map_err(|e| {
@@ -781,32 +806,34 @@ pub fn bridge_spdz_blame_to_universal_cert(
             committee_map.len()
         ))
     })?;
-    let inner = blame.to_compact_fraud_bytes();
-    let attest_msg = spdz_blame_sign_bytes(shard_id, epoch, blame.session_id, culprit, &inner);
-    // H-24: Require non-repudiable cryptographic signature from `culprit` itself so a malicious
-    // committee cartel can NEVER frame honest survivors.
-    let mut culprit_signed = false;
-    for s in attestation_sigs {
-        if !consensus_verifier.verify_validator_vote_non_repudiable(s.validator_id, &attest_msg, s)
-        {
-            return Err(GlassBreakError::InvalidProof(
-                "SpdzBlame attestation signature failed verification".into(),
-            ));
-        }
-        if s.validator_id == culprit {
-            culprit_signed = true;
-        }
-    }
-    if !culprit_signed {
+    if culprit_pre_opening_sig.validator_id != culprit {
         return Err(GlassBreakError::InvalidProof(
-            "SpdzBlame requires non-repudiable cryptographic signature from culprit".into(),
+            "SpdzBlame pre-opening signature validator_id mismatches attributed culprit".into(),
         ));
     }
+    if blame.transcript_bytes.len() < 36 {
+        return Err(GlassBreakError::InvalidProof(
+            "SPDZ blame transcript truncated".into(),
+        ));
+    }
+    let ctx_hash: [u8; 32] = blame.transcript_bytes[4..36].try_into().unwrap();
+    let pre_open_msg = spdz_blame_culprit_sign_bytes(&ctx_hash, culprit, &blame.transcript_bytes)
+        .map_err(|e| GlassBreakError::InvalidProof(format!("{e:?}")))?;
+    if !consensus_verifier.verify_validator_vote_non_repudiable(
+        culprit,
+        &pre_open_msg,
+        culprit_pre_opening_sig,
+    ) {
+        return Err(GlassBreakError::InvalidProof(
+            "SpdzBlame culprit pre-opening SPDZ broadcast signature failed verification".into(),
+        ));
+    }
+    let inner = blame.to_compact_fraud_bytes();
     let evidence = encode_authenticated_evidence(
         b"SPBQ",
         &culprit.to_le_bytes(),
         &inner,
-        attestation_sigs,
+        std::slice::from_ref(culprit_pre_opening_sig),
     )?;
     let digest_a = domain_digest_256(b"VRNM_SPDZ_SESSION_V4", &[&blame.session_id.to_le_bytes()]);
     let digest_b = domain_digest_256(b"VRNM_SPDZ_BLAME_V4", &[&evidence]);
@@ -823,30 +850,37 @@ pub fn bridge_spdz_blame_to_universal_cert(
 }
 
 /// Verify and bridge an AGI prompt-injection [`CapabilityBreachProof`] into a cryptographically
-/// authenticated [`UniversalFraudCert`] (`DCBQ`, C-06).
+/// verified [`UniversalFraudCert`] (`DCBQ` / `CAP2`, M-02, H-25).
+///
+/// Verifies `breach.verify_with_cert(registered_cert, offending_request, chain_id)` (NEVER
+/// `verify_stateless()`!) using the agent's ORIGINAL signed spend request with zero post-hoc
+/// offender signature required.
 pub fn bridge_capability_breach_to_universal_cert(
     breach: &CapabilityBreachProof,
+    registered_cert: &AgentCapabilityCert,
+    offending_request: &DelegatedSpendRequest,
+    owner_vid: ValidatorId,
+    chain_id: u64,
     epoch: u64,
-    offender_sigs: &[ValidatorVoteSig],
-    consensus_verifier: &dyn ConsensusAuthVerifier,
 ) -> Result<UniversalFraudCert, GlassBreakError> {
-    if breach.sig_digest == [0u8; 32] || !breach.verify_stateless() {
+    if !breach.verify_with_cert(registered_cert, offending_request, chain_id) {
         return Err(GlassBreakError::InvalidProof(
-            "CapabilityBreachProof failed verification".into(),
+            "CapabilityBreachProof failed cryptographic verify_with_cert".into(),
         ));
     }
-    let inner = breach.to_compact_fraud_bytes();
-    let sign_msg = delegation_breach_sign_bytes(breach.header.shard_id, epoch, &breach.cert_id, &inner);
-    let mut offenders = Vec::with_capacity(offender_sigs.len());
-    for s in offender_sigs {
-        if !consensus_verifier.verify_validator_vote_non_repudiable(s.validator_id, &sign_msg, s) {
-            return Err(GlassBreakError::InvalidProof(
-                "CapabilityBreach signature failed verification".into(),
-            ));
-        }
-        offenders.push(s.validator_id);
-    }
-    let evidence = encode_authenticated_evidence(b"DCBQ", &[], &inner, offender_sigs)?;
+    let cap_bytes = breach.to_compact_fraud_bytes();
+    let req_bytes = encode_delegated_spend_request(offending_request)?;
+    let cap_len = u16::try_from(cap_bytes.len())
+        .map_err(|_| GlassBreakError::InvalidProof("CAPB bytes exceed u16".into()))?;
+    let req_len = u16::try_from(req_bytes.len())
+        .map_err(|_| GlassBreakError::InvalidProof("DelegatedSpendRequest exceeds u16".into()))?;
+    let mut inner = Vec::with_capacity(8 + cap_bytes.len() + req_bytes.len());
+    inner.extend_from_slice(b"CAP2");
+    inner.extend_from_slice(&cap_len.to_le_bytes());
+    inner.extend_from_slice(&cap_bytes);
+    inner.extend_from_slice(&req_len.to_le_bytes());
+    inner.extend_from_slice(&req_bytes);
+    let evidence = encode_dcbq_evidence(&inner)?;
     let digest_a = breach.cert_id;
     let digest_b = domain_digest_256(b"VRNM_CAP_BREACH_V4", &[&evidence]);
     UniversalFraudCert::new(
@@ -854,7 +888,7 @@ pub fn bridge_capability_breach_to_universal_cert(
         breach.header.shard_id,
         epoch,
         breach.attempted_amount,
-        offenders,
+        vec![owner_vid],
         digest_a,
         digest_b,
         evidence,
@@ -862,19 +896,24 @@ pub fn bridge_capability_breach_to_universal_cert(
 }
 
 /// Verify and bridge a stale-state `ItStreamChannel` [`ChannelDisputeProof`] against an anchored
-/// [`ChannelAnchorRecord`] into a cryptographically authenticated [`UniversalFraudCert`] (`CHDQ`, C-06).
+/// [`ChannelAnchorRecord`] into a cryptographically authenticated [`UniversalFraudCert`] (`CHDQ`, H-25, C-11).
+///
+/// Verifies the cheating payer's ORIGINAL `UnilateralCloseClaim` signature (signed on-chain to
+/// attempt the stale close) rather than demanding a voluntary post-hoc signature over the dispute.
 #[allow(clippy::too_many_arguments)]
 pub fn bridge_channel_dispute_to_universal_cert(
     dispute: &ChannelDisputeProof,
     anchor: &ChannelAnchorRecord,
     shard_id: u16,
     epoch: u64,
-    counterparty_sigs: &[ValidatorVoteSig],
+    payer_close_claim_sig: &ValidatorVoteSig,
     consensus_verifier: &dyn ConsensusAuthVerifier,
 ) -> Result<UniversalFraudCert, GlassBreakError> {
+    let is_stale_dispute = dispute.newer_cumulative > dispute.stale_cumulative
+        || (dispute.newer_seq > dispute.stale_seq
+            && dispute.newer_cumulative >= dispute.stale_cumulative);
     if dispute.channel_id != anchor.channel_id
-        || dispute.newer_seq <= dispute.stale_seq
-        || dispute.newer_cumulative <= dispute.stale_cumulative
+        || !is_stale_dispute
         || anchor.expected_r == 0
         || anchor.payer_hash_anchor == [0u8; 32]
         || !dispute.verify_dispute(
@@ -887,23 +926,33 @@ pub fn bridge_channel_dispute_to_universal_cert(
             "ChannelDisputeProof failed anchored cryptographic verification".into(),
         ));
     }
-    let inner = dispute.to_compact_fraud_bytes();
-    let sign_msg = channel_dispute_sign_bytes(shard_id, epoch, dispute.channel_id, &inner);
-    if counterparty_sigs.len() != 1 || counterparty_sigs[0].validator_id != anchor.counterparty_id {
+    let claim_msg = unilateral_close_claim_sign_bytes(
+        shard_id,
+        dispute.channel_id,
+        dispute.stale_seq,
+        dispute.stale_cumulative,
+    );
+    if payer_close_claim_sig.validator_id != anchor.counterparty_id {
         return Err(GlassBreakError::InvalidProof(
-            "ChannelDispute requires exact anchored counterparty signature".into(),
+            "ChannelDispute requires anchored counterparty unilateral-close claim signature".into(),
         ));
     }
     if !consensus_verifier.verify_validator_vote_non_repudiable(
         anchor.counterparty_id,
-        &sign_msg,
-        &counterparty_sigs[0],
+        &claim_msg,
+        payer_close_claim_sig,
     ) {
         return Err(GlassBreakError::InvalidProof(
-            "ChannelDispute counterparty signature failed verification".into(),
+            "ChannelDispute payer unilateral-close claim signature failed verification".into(),
         ));
     }
-    let evidence = encode_authenticated_evidence(b"CHDQ", &[], &inner, counterparty_sigs)?;
+    let inner = dispute.to_compact_fraud_bytes();
+    let evidence = encode_authenticated_evidence(
+        b"CHDQ",
+        &[],
+        &inner,
+        std::slice::from_ref(payer_close_claim_sig),
+    )?;
     let digest_a = domain_digest_256(
         b"VRNM_CHAN_STALE_V4",
         &[&dispute.channel_id.to_le_bytes(), &dispute.stale_seq.to_le_bytes()],
@@ -922,12 +971,14 @@ pub fn bridge_channel_dispute_to_universal_cert(
 }
 
 /// Verify and bridge an offline-delegated OTS session [`DelegationCapBreachProof`] into a
-/// cryptographically authenticated [`UniversalFraudCert`] (`DCBQ`, C-06).
+/// self-authenticating [`UniversalFraudCert`] (`DCBQ`, H-25).
+///
+/// Embedded cold-wallet delegation WOTS+ sig and hot-session offending tx WOTS+ sig are
+/// verified directly by `breach.verify()` with zero voluntary post-hoc offender signature required.
 pub fn bridge_delegation_breach_to_universal_cert(
     breach: &DelegationCapBreachProof,
+    owner_vid: ValidatorId,
     epoch: u64,
-    offender_sigs: &[ValidatorVoteSig],
-    consensus_verifier: &dyn ConsensusAuthVerifier,
 ) -> Result<UniversalFraudCert, GlassBreakError> {
     if breach.offending_tx_bytes.is_empty() {
         return Err(GlassBreakError::InvalidProof(
@@ -940,17 +991,7 @@ pub fn bridge_delegation_breach_to_universal_cert(
     let inner = breach
         .to_compact_fraud_bytes()
         .map_err(|e| GlassBreakError::InvalidProof(e.to_string()))?;
-    let sign_msg = delegation_breach_sign_bytes(breach.header.shard_id, epoch, &breach.cert_id, &inner);
-    let mut offenders = Vec::with_capacity(offender_sigs.len());
-    for s in offender_sigs {
-        if !consensus_verifier.verify_validator_vote_non_repudiable(s.validator_id, &sign_msg, s) {
-            return Err(GlassBreakError::InvalidProof(
-                "DelegationCapBreach signature failed verification".into(),
-            ));
-        }
-        offenders.push(s.validator_id);
-    }
-    let evidence = encode_authenticated_evidence(b"DCBQ", &[], &inner, offender_sigs)?;
+    let evidence = encode_dcbq_evidence(&inner)?;
     let digest_a = breach.cert_id;
     let digest_b = domain_digest_256(b"VRNM_OTS_DELEG_BREACH_V4", &[&evidence]);
     UniversalFraudCert::new(
@@ -958,7 +999,7 @@ pub fn bridge_delegation_breach_to_universal_cert(
         breach.header.shard_id,
         epoch,
         breach.observed_value,
-        offenders,
+        vec![owner_vid],
         digest_a,
         digest_b,
         evidence,
@@ -1312,6 +1353,259 @@ mod tests {
         assert_eq!(
             tp_lane & (CAP_DOMAIN_EXPRESS | CAP_DOMAIN_SHIELDED | CAP_DOMAIN_STREAM_CHANNEL | CAP_DOMAIN_AGI_PROGRAM),
             0
+        );
+    }
+
+    #[test]
+    fn test_c17_h25_m02_shield_withdraw_stateless_and_non_cooperative_fraud_slashing() {
+        use crate::agent_capability::{CapabilityBreachKind, CapabilityBreachProof};
+        use crate::glass_break::UniversalFraudVerifyContext;
+        use crate::ots_sig::UnsignedTx;
+        use crate::safety_finality::{HashOtsValidatorKey, ValidatorAuthRegistry};
+        use crate::spdz_mpc::CheaterReason;
+        use crate::state_validity::{
+            BlockValidityHeader, FraudProofKind, MerkleWitness, SupplySnapshot,
+            encode_verifiable_spdz_bdoz_blame_transcript, shield_withdraw_auth_sign_bytes,
+            spdz_pre_opening_bdoz_sign_bytes,
+        };
+
+        // 1. C-17: Valid VSW2 ShieldWithdraw tx with unconfigured shield_withdraw_committee MUST
+        //    return UnverifiableStatelessly (NEVER InvalidSignature -> NEVER false fraud!).
+        let chain_id = Network::Mainnet.chain_id();
+        let d_c17 = temp_dir("c17_sw");
+        let mut ks_user = OtsKeystoreWal::create_from_seed_with_kdf(
+            &d_c17,
+            OtsSecretSeed::from_master_seed(&[0x51; 32]),
+            Network::Mainnet,
+            4,
+            None,
+            0,
+        )
+        .unwrap();
+        let user_addr = ks_user.address();
+        let recip_addr = VernamAddress::from_bytes([0x66; 32]);
+        let mut unsigned_w = UnsignedTx::shielded(
+            Network::Mainnet,
+            user_addr,
+            *recip_addr.as_bytes(),
+            10,
+            0,
+            500,
+        );
+        unsigned_w.recipient = recip_addr;
+        unsigned_w.amount = 500;
+        let signed_w = ks_user.sign_tx_crash_safe(&unsigned_w, None).unwrap();
+        let _ = fs::remove_dir_all(&d_c17);
+        let mut auth_reg = ValidatorAuthRegistry::new();
+        let mut val_keys = Vec::new();
+        for vid in 0..4u64 {
+            let k = HashOtsValidatorKey::from_seed_with_height(vid, [(vid + 1) as u8; 32], 4);
+            auth_reg.register_public_key(k.public_key());
+            val_keys.push(k);
+        }
+        let w_msg = shield_withdraw_auth_sign_bytes(
+            chain_id,
+            1,
+            user_addr.as_bytes(),
+            recip_addr.as_bytes(),
+            500,
+            10,
+            0,
+        );
+        let quorum_sigs: Vec<_> = (0..3usize).map(|i| val_keys[i].sign_message(&w_msg)).collect();
+        let vsw2_payload = encode_shield_withdraw_auth_payload(&signed_w, &quorum_sigs);
+        let vtx_w = ValidatedTx {
+            kind: TxKind::ShieldWithdraw,
+            sender_addr: *user_addr.as_bytes(),
+            recipient_addr: *recip_addr.as_bytes(),
+            amount: 500,
+            fee_burn: 10,
+            ots_leaf_index: 0,
+            auth_payload: vsw2_payload,
+        };
+        let pub_v = UnifiedTxAuthVerifier::public_ots(chain_id, 1);
+        assert_eq!(
+            StateTxAuthVerifier::verify_shield_withdraw_auth(&pub_v, &vtx_w, 1),
+            Err(TxAuthError::UnverifiableStatelessly),
+            "C-17: unconfigured shield_withdraw_committee MUST return UnverifiableStatelessly"
+        );
+        // Verify verify_state_fraud_proof refuses to falsely slash this honest ShieldWithdraw block!
+        let prev_vhdr = BlockValidityHeader {
+            height: 0,
+            epoch: 0,
+            prev_block_hash: [0u8; 32],
+            state_root: [0x11; 32],
+            tx_root: [0x22; 32],
+            nullifier_root: [0x33; 32],
+            supply: SupplySnapshot {
+                total_minted: 1_000,
+                circulating_supply: 1_000,
+                total_burned: 0,
+                total_bonded: 0,
+                liquid_supply: 1_000,
+                shielded_pool_locked: 1_000,
+                express_balances_sum: 0,
+            },
+        };
+        let tx_leaf = vtx_w.leaf_hash::<Sha3StateHash256>();
+        let tx_root = crate::state_validity::compute_merkle_root::<Sha3StateHash256>(&[tx_leaf]);
+        let bad_vhdr = BlockValidityHeader {
+            height: 1,
+            epoch: 0,
+            prev_block_hash: prev_vhdr.header_hash::<Sha3StateHash256>(),
+            state_root: [0x11; 32],
+            tx_root,
+            nullifier_root: [0x33; 32],
+            supply: prev_vhdr.supply,
+        };
+        let false_sfp = StateFraudProof {
+            offending_height: 1,
+            offending_block_hash: bad_vhdr.header_hash::<Sha3StateHash256>(),
+            prev_header: prev_vhdr.clone(),
+            bad_header: bad_vhdr,
+            kind: FraudProofKind::InvalidSignature,
+            tx_index: 0,
+            tx: Some(vtx_w),
+            tx_witness: Some(MerkleWitness {
+                leaf_index: 0,
+                leaf_hash: tx_leaf,
+                siblings: Vec::new(),
+            }),
+            pre_state_balance: None,
+            pre_state_witness: None,
+            nullifier_witness: None,
+            pre_state_accounts: None,
+            pre_nullifiers: None,
+            block_txs: None,
+            blame_cert: None,
+        };
+        assert!(
+            verify_state_fraud_proof::<Sha3StateHash256, _>(&false_sfp, &pub_v).is_err(),
+            "C-17: honest ShieldWithdraw block must NEVER verify as InvalidSignature fraud statelessly"
+        );
+
+        // 2. H-25: StateFraud UniversalFraudCert verifies with ORIGINAL BFT VotePhase::Commit sigs!
+        let mut inflated_sup = prev_vhdr.supply;
+        inflated_sup.total_minted += 100_000_000_000;
+        inflated_sup.circulating_supply += 100_000_000_000;
+        inflated_sup.liquid_supply += 100_000_000_000;
+        inflated_sup.express_balances_sum += 100_000_000_000;
+        let bad_inf_vhdr = BlockValidityHeader {
+            height: 1,
+            epoch: 0,
+            prev_block_hash: prev_vhdr.header_hash::<Sha3StateHash256>(),
+            state_root: [0x11; 32],
+            tx_root: [0x22; 32],
+            nullifier_root: [0x33; 32],
+            supply: inflated_sup,
+        };
+        let sfp_inf = StateFraudProof {
+            offending_height: 1,
+            offending_block_hash: bad_inf_vhdr.header_hash::<Sha3StateHash256>(),
+            prev_header: prev_vhdr,
+            bad_header: bad_inf_vhdr.clone(),
+            kind: FraudProofKind::SupplyInflation,
+            tx_index: 0,
+            tx: None,
+            tx_witness: None,
+            pre_state_balance: None,
+            pre_state_witness: None,
+            nullifier_witness: None,
+            pre_state_accounts: None,
+            pre_nullifiers: None,
+            block_txs: None,
+            blame_cert: None,
+        };
+        let off_hdr = BlockHeader {
+            shard_id: 0,
+            height: 1,
+            epoch: 0,
+            view: 0,
+            proposer_id: 0,
+            prev_header_hash: [0u8; 32],
+            tx_root: bad_inf_vhdr.tx_root,
+            state_root: bad_inf_vhdr.state_root,
+            validator_set_root: [0x44; 32],
+            nullifier_root: bad_inf_vhdr.nullifier_root,
+            total_minted: inflated_sup.total_minted,
+            total_burned: inflated_sup.total_burned,
+            circulating_supply: inflated_sup.circulating_supply,
+            timestamp_secs: 1_700_000_001,
+        };
+        let commit_sig_0 = val_keys[0].sign_message(&off_hdr.vote_sign_bytes(VotePhase::Commit));
+        let sf_cert = bridge_state_fraud_to_universal_cert(
+            &sfp_inf,
+            &off_hdr,
+            VotePhase::Commit,
+            chain_id,
+            &[commit_sig_0],
+            &auth_reg,
+        )
+        .unwrap();
+        let ctx_sf = UniversalFraudVerifyContext {
+            chain_id,
+            ..Default::default()
+        };
+        assert!(sf_cert.verify_with_context(&auth_reg, &ctx_sf).is_ok());
+
+        // 3. H-25: SpdzBlame UniversalFraudCert verifies with culprit's pre-opening SPDZ broadcast sig!
+        let ctx_hash = [0xAB; 32];
+        let k = 0x12345u128;
+        let s = 0x67890u128;
+        let x_i = 42u128;
+        let bad_tag = crate::field::add_mod(crate::field::add_mod(crate::field::mul_mod(k, x_i), s), 1);
+        let tb = encode_verifiable_spdz_bdoz_blame_transcript(ctx_hash, k, s, x_i, bad_tag);
+        let blame = BlameCertificate::new(9, Some(1), Some(0), CheaterReason::PairwiseItMacMismatch, tb);
+        let pre_open_sig = val_keys[1].sign_message(&spdz_pre_opening_bdoz_sign_bytes(&ctx_hash, 1, x_i, bad_tag));
+        let spdz_cert = bridge_spdz_blame_to_universal_cert(
+            &blame,
+            0,
+            1,
+            &[0, 1, 2, 3],
+            &pre_open_sig,
+            &auth_reg,
+        )
+        .unwrap();
+        assert!(spdz_cert.verify(&auth_reg).is_ok());
+
+        // 4. M-02: Zero-crypto stateless CAPB fabrication MUST be rejected; genuine CAP2 with registered cert passes!
+        let fake_cap = CapabilityBreachProof {
+            cert_id: [0x99; 32],
+            header: AgentSessionHeader {
+                chain_id,
+                shard_id: 0,
+                epoch_start: 1,
+                epoch_end: 10,
+                max_spend_cap: 100,
+                allowed_lane: CAP_DOMAIN_EXPRESS,
+                session_key_root: [0x11; 32],
+            },
+            breach_kind: CapabilityBreachKind::TotalBudgetExceeded,
+            attempted_epoch: 2,
+            attempted_domain: CAP_DOMAIN_EXPRESS,
+            attempted_recipient: [0x22; 32],
+            attempted_amount: 999,
+            observed_epoch_spent: 0,
+            observed_total_spent: 0,
+            agent_leaf_index: 0,
+            request_digest: [0x33; 32],
+            sig_digest: [0x44; 32],
+        };
+        let raw_stateless_dcbq = encode_dcbq_evidence(&fake_cap.to_compact_fraud_bytes()).unwrap();
+        let fake_cap_cert = UniversalFraudCert::new(
+            UniversalFraudKind::DelegationCapBreach,
+            0,
+            2,
+            999,
+            vec![0],
+            fake_cap.cert_id,
+            [0x55; 32],
+            raw_stateless_dcbq,
+        )
+        .unwrap();
+        assert!(
+            fake_cap_cert.verify(&auth_reg).is_err(),
+            "M-02: stateless CAPB proof without registered cert/request must be rejected"
         );
     }
 }

@@ -147,7 +147,7 @@ impl AdaptiveParams {
     /// Return `(f, t)` BFT fault tolerance and threshold `(f = (N - 1)/3, t = 2f + 1)`
     /// for `target_committee_size`.
     pub const fn bft_parameters(&self) -> (usize, usize) {
-        let f = (self.target_committee_size - 1) / 3;
+        let f = self.target_committee_size.saturating_sub(1) / 3;
         let t = 2 * f + 1;
         (f, t)
     }
@@ -268,7 +268,20 @@ impl AdaptiveProtocolController {
     }
 
     /// Advance the controller by one finalized epoch using pure deterministic integer math.
-    pub fn step_epoch(&mut self, telemetry: &EpochTelemetryInput) -> AdaptiveTransitionReport {
+    /// Enforces strict monotonic `telemetry.epoch == prev + 1` progression (M-11).
+    pub fn step_epoch(
+        &mut self,
+        telemetry: &EpochTelemetryInput,
+    ) -> Result<AdaptiveTransitionReport, &'static str> {
+        self.check_bounds_invariants()?;
+        if let Some(prev_epoch) = self.last_epoch {
+            let expected = prev_epoch
+                .checked_add(1)
+                .ok_or("epoch counter overflow in AdaptiveProtocolController")?;
+            if telemetry.epoch != expected {
+                return Err("telemetry epoch must strictly equal last_epoch + 1");
+            }
+        }
         let previous = self.params;
 
         // Defensively saturate basis-point inputs at 10_000 so adversarial telemetry cannot
@@ -357,7 +370,7 @@ impl AdaptiveProtocolController {
 
         debug_assert!(self.check_bounds_invariants().is_ok());
 
-        AdaptiveTransitionReport {
+        Ok(AdaptiveTransitionReport {
             epoch: telemetry.epoch,
             previous,
             updated,
@@ -369,7 +382,7 @@ impl AdaptiveProtocolController {
             clean_epoch_streak: self.clean_epoch_streak,
             scale_up_streak: self.scale_up_streak,
             scale_down_streak: self.scale_down_streak,
-        }
+        })
     }
 
     fn step_committee_size(
@@ -385,6 +398,18 @@ impl AdaptiveProtocolController {
             .position(|&s| s == current_size)
             .unwrap_or(0);
 
+        // M-11: Immediate emergency scale-down when verified candidate pool drops below
+        // current_size so an understaffed committee does not stall for HYSTERESIS_EPOCHS.
+        if tier_idx > 0 && verified_candidate_pool < current_size {
+            self.scale_up_streak = 0;
+            self.scale_down_streak = 0;
+            let mut next_idx = tier_idx - 1;
+            while next_idx > 0 && verified_candidate_pool < VALID_COMMITTEE_SIZES[next_idx] {
+                next_idx -= 1;
+            }
+            return (VALID_COMMITTEE_SIZES[next_idx], -1);
+        }
+
         let high_load = express_util >= COMMITTEE_SCALE_UP_LOAD_BPS
             || shielded_util >= COMMITTEE_SCALE_UP_LOAD_BPS;
         let low_load = express_util <= COMMITTEE_SCALE_DOWN_LOAD_BPS
@@ -396,8 +421,7 @@ impl AdaptiveProtocolController {
             high_load && verified_candidate_pool >= required_candidates && slashing_events == 0
         };
 
-        let should_scale_down = tier_idx > 0
-            && (low_load || verified_candidate_pool < current_size);
+        let should_scale_down = tier_idx > 0 && low_load;
 
         if can_scale_up {
             self.scale_up_streak = self.scale_up_streak.saturating_add(1);
@@ -561,7 +585,7 @@ mod tests {
                 verified_candidate_pool: 4,
                 slashing_events_in_epoch: 0,
             };
-            let report = ctrl.step_epoch(&t);
+            let report = ctrl.step_epoch(&t).unwrap();
             ctrl.check_bounds_invariants().unwrap();
 
             assert!(report.updated.express_fee_vern >= prev.express_fee_vern);
@@ -599,7 +623,7 @@ mod tests {
                 verified_candidate_pool: 4,
                 slashing_events_in_epoch: 0,
             };
-            let report = ctrl.step_epoch(&t);
+            let report = ctrl.step_epoch(&t).unwrap();
             ctrl.check_bounds_invariants().unwrap();
 
             assert!(report.updated.express_fee_vern <= prev.express_fee_vern);
@@ -619,7 +643,7 @@ mod tests {
 
         // 3. Exact equilibrium at 50% utilization & 50% Beaver pool fill yields zero drift.
         let snapshot = *ctrl.params();
-        let eq_report = ctrl.step_epoch(&base_telemetry(161));
+        let eq_report = ctrl.step_epoch(&base_telemetry(161)).unwrap();
         assert_eq!(eq_report.updated, snapshot);
     }
 
@@ -631,7 +655,7 @@ mod tests {
         // Moderate QBER spike (5.50% = 550 bps) halves PSS interval: 120 -> 60s.
         let mut t = base_telemetry(1);
         t.observed_qber_bps = 550;
-        let r1 = ctrl.step_epoch(&t);
+        let r1 = ctrl.step_epoch(&t).unwrap();
         assert!(r1.threat_alert);
         assert!(!r1.critical_qber_alert);
         assert!(r1.pss_tightened);
@@ -640,7 +664,7 @@ mod tests {
         // Slashing event tightens further: 60 -> 30s.
         let mut t2 = base_telemetry(2);
         t2.slashing_events_in_epoch = 1;
-        let r2 = ctrl.step_epoch(&t2);
+        let r2 = ctrl.step_epoch(&t2).unwrap();
         assert!(r2.threat_alert);
         assert!(r2.pss_tightened);
         assert_eq!(r2.updated.pss_refresh_interval_secs, 30);
@@ -648,35 +672,35 @@ mod tests {
         // Critical QBER danger (>= 700 bps) snaps down to hard floor 15s.
         let mut t3 = base_telemetry(3);
         t3.observed_qber_bps = 750;
-        let r3 = ctrl.step_epoch(&t3);
+        let r3 = ctrl.step_epoch(&t3).unwrap();
         assert!(r3.threat_alert);
         assert!(r3.critical_qber_alert);
         assert_eq!(r3.updated.pss_refresh_interval_secs, MIN_PSS_INTERVAL_SECS);
 
         // First (PSS_RECOVERY_CLEAN_EPOCHS - 1) clean epochs MUST NOT relax yet.
         for e in 4..4 + (PSS_RECOVERY_CLEAN_EPOCHS as u64 - 1) {
-            let r = ctrl.step_epoch(&base_telemetry(e));
+            let r = ctrl.step_epoch(&base_telemetry(e)).unwrap();
             assert!(!r.threat_alert);
             assert!(!r.pss_relaxed);
             assert_eq!(r.updated.pss_refresh_interval_secs, MIN_PSS_INTERVAL_SECS);
         }
 
         // The 5th consecutive clean epoch begins slow relaxation (+5s: 15 -> 20s).
-        let r_start = ctrl.step_epoch(&base_telemetry(8));
+        let r_start = ctrl.step_epoch(&base_telemetry(8)).unwrap();
         assert!(r_start.pss_relaxed);
         assert_eq!(r_start.updated.pss_refresh_interval_secs, 20);
 
         // A single slashing event immediately cancels recovery and drops back to 15s.
         let mut relapse = base_telemetry(9);
         relapse.slashing_events_in_epoch = 1;
-        let r_relapse = ctrl.step_epoch(&relapse);
+        let r_relapse = ctrl.step_epoch(&relapse).unwrap();
         assert!(r_relapse.pss_tightened);
         assert_eq!(r_relapse.clean_epoch_streak, 0);
         assert_eq!(r_relapse.updated.pss_refresh_interval_secs, MIN_PSS_INTERVAL_SECS);
 
         // Sustained clean epochs eventually recover all the way back to baseline (120s), never higher.
         for e in 10..60 {
-            let _ = ctrl.step_epoch(&base_telemetry(e));
+            let _ = ctrl.step_epoch(&base_telemetry(e)).unwrap();
             assert!(ctrl.params().pss_refresh_interval_secs <= DEFAULT_PSS_INTERVAL_SECS);
         }
         assert_eq!(
@@ -703,7 +727,7 @@ mod tests {
                 verified_candidate_pool: 25,
                 slashing_events_in_epoch: 0,
             };
-            let report = ctrl.step_epoch(&t);
+            let report = ctrl.step_epoch(&t).unwrap();
             assert_eq!(report.committee_scaled, 0);
             assert_eq!(report.updated.target_committee_size, 4);
         }
@@ -722,7 +746,7 @@ mod tests {
                     verified_candidate_pool: 20,
                     slashing_events_in_epoch: 0,
                 };
-                let report = ctrl.step_epoch(&t);
+                let report = ctrl.step_epoch(&t).unwrap();
                 if step < HYSTERESIS_EPOCHS {
                     assert_eq!(report.committee_scaled, 0);
                 } else {
@@ -746,15 +770,49 @@ mod tests {
                 shielded_utilization_bps: 500,
                 beaver_pool_fill_bps: 5_000,
                 observed_qber_bps: 100,
-                verified_candidate_pool: 0,
+                verified_candidate_pool: 20,
                 slashing_events_in_epoch: 0,
             };
-            let report = ctrl.step_epoch(&t);
+            let report = ctrl.step_epoch(&t).unwrap();
             assert!(VALID_COMMITTEE_SIZES.contains(&report.updated.target_committee_size));
             assert!(report.updated.target_committee_size >= 4);
             epoch += 1;
         }
         assert_eq!(ctrl.params().target_committee_size, 4);
+    }
+
+    #[test]
+    fn test_m11_monotonic_epoch_emergency_scaledown_and_zero_committee_no_underflow() {
+        // 1. target_committee_size == 0 must not underflow in bft_parameters().
+        let mut zero_p = AdaptiveParams::default();
+        zero_p.target_committee_size = 0;
+        assert_eq!(zero_p.bft_parameters(), (0, 1));
+
+        // 2. Strict epoch == prev + 1 enforcement.
+        let mut ctrl = AdaptiveProtocolController::default();
+        ctrl.step_epoch(&base_telemetry(1)).unwrap();
+        assert!(ctrl.step_epoch(&base_telemetry(1)).is_err(), "duplicate epoch must fail");
+        assert!(ctrl.step_epoch(&base_telemetry(0)).is_err(), "regressing epoch must fail");
+        assert!(ctrl.step_epoch(&base_telemetry(3)).is_err(), "skipped epoch must fail");
+        ctrl.step_epoch(&base_telemetry(2)).unwrap();
+
+        // 3. Immediate emergency scale-down when verified_candidate_pool < current_size.
+        let mut p16 = AdaptiveParams::default();
+        p16.target_committee_size = 16;
+        let mut ctrl16 = AdaptiveProtocolController::new(p16).unwrap();
+        let rep = ctrl16
+            .step_epoch(&EpochTelemetryInput {
+                epoch: 1,
+                express_utilization_bps: 9_000,
+                shielded_utilization_bps: 9_000,
+                beaver_pool_fill_bps: 5_000,
+                observed_qber_bps: 100,
+                verified_candidate_pool: 8,
+                slashing_events_in_epoch: 0,
+            })
+            .unwrap();
+        assert_eq!(rep.committee_scaled, -1);
+        assert_eq!(rep.updated.target_committee_size, 7);
     }
 
     #[test]
@@ -772,7 +830,7 @@ mod tests {
             // Mix extreme boundary/overflow-bait values with pseudo-random adversarial inputs.
             let t = match epoch % 10 {
                 0 => EpochTelemetryInput {
-                    epoch: u64::MAX,
+                    epoch,
                     express_utilization_bps: u32::MAX,
                     shielded_utilization_bps: u32::MAX,
                     beaver_pool_fill_bps: u32::MAX,
@@ -801,8 +859,8 @@ mod tests {
             };
 
             let prev = *ctrl_a.params();
-            let rep_a = ctrl_a.step_epoch(&t);
-            let rep_b = ctrl_b.step_epoch(&t);
+            let rep_a = ctrl_a.step_epoch(&t).unwrap();
+            let rep_b = ctrl_b.step_epoch(&t).unwrap();
 
             // Exact bit-for-bit BFT determinism across independent controller instances.
             assert_eq!(rep_a, rep_b);
