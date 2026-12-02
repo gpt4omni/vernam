@@ -497,6 +497,9 @@ impl CwFastKey {
     pub fn mac(&self, data: &[u8]) -> [u8; 16] {
         #[cfg(target_arch = "x86_64")]
         {
+            if data.len() >= 240 && crate::simd_field::has_avx512ifma() {
+                return crate::simd_field::cw_mac_bytes_simd(self.r, self.s, data);
+            }
             if std::arch::is_x86_feature_detected!("bmi2")
                 && std::arch::is_x86_feature_detected!("adx")
             {
