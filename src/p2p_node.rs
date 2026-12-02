@@ -41,10 +41,16 @@ use crate::protocol_bridge::{compute_tx_nullifier, signed_tx_slot_index};
 use crate::qkd::{Bb84Channel, Bb84Config, OsEntropySource};
 use crate::safety_finality::{
     BlockHeader, DEFAULT_MAX_REORG_DEPTH, Digest32, EquivocationProof, FinalityGuard, FraudProof,
-    QuorumCertificate, ValidatorAuthRegistry, domain_digest_256,
+    HashOtsPublicKey, QuorumCertificate, ValidatorAuthRegistry, domain_digest_256,
 };
 pub use crate::testnet_server::{DEFAULT_RATE_LIMIT_PER_SEC, IpRateLimiter, MAX_TRACKED_IPS};
-use crate::tokenomics::MAX_SUPPLY;
+use crate::testnet_server::{
+    MAX_USS_ENROLLED_ACCOUNTS, MAX_USS_SLOTS_PER_ACCOUNT, MAX_USS_TOTAL_SLOTS,
+    devnet_genesis_validator_pubkeys,
+};
+use crate::tokenomics::{
+    BPS_DENOMINATOR, DEFAULT_EXPRESS_FEE, DEFAULT_FEE_BURN_BPS, DEFAULT_SHIELDED_FEE, MAX_SUPPLY,
+};
 use crate::uss_it::{UssVerifierKeyStore, UssVerifierShare};
 
 /// Dedicated treasury account ID used by `/faucet` so faucet credits flow through
@@ -1258,6 +1264,8 @@ pub struct P2pNodeState {
     faucet_seq: u64,
     /// Whether the devnet `/faucet` endpoint is enabled (MUST be `false` on hardened mainnet nodes).
     pub allow_dev_faucet: bool,
+    /// Hardened production mode flag (`true` under `bind_hardened`).
+    pub hardened_mode: bool,
     /// Kademlia-style anti-eclipse peer table enforcing `/16` coarse & `/24` fine diversity and
     /// `NewTable` vs `TriedTable` isolation.
     pub mesh_peers: AntiEclipsePeerTable,
@@ -1265,8 +1273,18 @@ pub struct P2pNodeState {
     pub ban_manager: PeerBanManager,
     /// Client-side finality lock, max-reorg depth cap, and Emergency Safety Freeze guard.
     pub finality_guard: FinalityGuard,
-    /// Validator public keys for cryptographic QC & fraud proof verification (C-29).
+    /// Validator public keys for cryptographic QC & fraud proof verification (C-29, C-13).
     pub validator_auth_registry: ValidatorAuthRegistry,
+    /// `true` once explicit operator validator keys were installed via `set_validator_pubkeys`.
+    pub validator_keys_explicit: bool,
+    /// Cumulative 20% permanently burned fees from cryptographic `SignedTx`s (H-26).
+    pub total_fees_burned: u64,
+    /// Cumulative 80% validator fee rewards from cryptographic `SignedTx`s (H-26).
+    pub total_fees_rewarded: u64,
+    /// Distinct Bech32m accounts with enrolled Pure-IT USS shares (H-26 global cap).
+    uss_enrolled_accounts: BTreeSet<[u8; 32]>,
+    /// Total active unburned Pure-IT USS verifier slots across all accounts (H-26 global cap).
+    uss_active_slots_count: usize,
     /// Deduplication set of already-processed fraud proof IDs (bounded at 4,096, C-29).
     seen_fraud_proof_ids: BTreeSet<Digest32>,
     /// Verified certified block headers + quorum certificates by height.
@@ -1402,6 +1420,14 @@ impl P2pNodeState {
         let uss_verifier_store = UssVerifierKeyStore::new(verifier_x)
             .map_err(|e| format!("failed to init UssVerifierKeyStore: {e}"))?;
 
+        // C-13: Auto-bootstrap deterministic devnet genesis validator public keys (V0..V3)
+        // so P2pNodeState NEVER starts with an empty ValidatorAuthRegistry!
+        // Hardened CLI startup replaces these with explicit `--validator-keys` and fails closed if missing.
+        let mut validator_auth_registry = ValidatorAuthRegistry::new();
+        for pk in devnet_genesis_validator_pubkeys(4) {
+            validator_auth_registry.register_public_key(pk);
+        }
+
         let mut state = Self {
             config,
             local_addr,
@@ -1422,10 +1448,16 @@ impl P2pNodeState {
             qkd_channel,
             faucet_seq: 1,
             allow_dev_faucet: true,
+            hardened_mode: false,
             mesh_peers,
             ban_manager,
             finality_guard,
-            validator_auth_registry: ValidatorAuthRegistry::new(),
+            validator_auth_registry,
+            validator_keys_explicit: false,
+            total_fees_burned: 0,
+            total_fees_rewarded: 0,
+            uss_enrolled_accounts: BTreeSet::new(),
+            uss_active_slots_count: 0,
             seen_fraud_proof_ids: BTreeSet::new(),
             qc_headers: BTreeMap::new(),
             data_dir: None,
@@ -1453,7 +1485,21 @@ impl P2pNodeState {
         Ok(state)
     }
 
-    /// Compute a keyed SHA3-256 MAC authenticating persisted P2P state files (`L-20`).
+    /// Replace validator public-key registry with explicit operator keys (`C-13`).
+    pub fn set_validator_pubkeys(&mut self, keys: Vec<HashOtsPublicKey>) -> Result<(), String> {
+        if keys.is_empty() {
+            return Err("validator public key registry must not be empty".to_string());
+        }
+        let mut reg = ValidatorAuthRegistry::new();
+        for pk in keys {
+            reg.register_public_key(pk);
+        }
+        self.validator_auth_registry = reg;
+        self.validator_keys_explicit = true;
+        Ok(())
+    }
+
+    /// Compute a keyed SHA3-256 MAC authenticating persisted P2P state files (`L-20`, `M-19`).
     fn compute_file_mac(&self, domain: &[u8], content: &[u8]) -> [u8; 32] {
         let mut buf = Vec::with_capacity(domain.len() + 32 + content.len());
         buf.extend_from_slice(domain);
@@ -1461,6 +1507,57 @@ impl P2pNodeState {
         buf.extend_from_slice(&self.seal_key.s().to_le_bytes());
         buf.extend_from_slice(content);
         crate::keccak::sha3_256(&buf)
+    }
+
+    /// Wrap a JSON payload inside a single self-authenticating `VP2PMAC1` envelope (M-19):
+    /// `b"VP2PMAC1" (8 B) || mac (32 B) || payload_len (4 B LE) || payload`.
+    fn encode_mac_envelope(&self, domain: &[u8], payload: &[u8]) -> Vec<u8> {
+        let mac = self.compute_file_mac(domain, payload);
+        let mut out = Vec::with_capacity(8 + 32 + 4 + payload.len());
+        out.extend_from_slice(b"VP2PMAC1");
+        out.extend_from_slice(&mac);
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    /// Strictly verify and unwrap a single-file `VP2PMAC1` authenticated envelope (M-19).
+    /// Fails closed on missing magic (plain unauthenticated JSON), length mismatch, or bad MAC!
+    fn decode_mac_envelope(
+        &self,
+        domain: &[u8],
+        raw: &[u8],
+        filename: &str,
+    ) -> io::Result<String> {
+        if raw.len() < 44 || &raw[0..8] != b"VP2PMAC1" {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{filename} missing mandatory VP2PMAC1 authenticated envelope (refusing unauthenticated file)"),
+            ));
+        }
+        let mut stored_mac = [0u8; 32];
+        stored_mac.copy_from_slice(&raw[8..40]);
+        let payload_len = u32::from_le_bytes(raw[40..44].try_into().unwrap()) as usize;
+        if raw.len() != 44 + payload_len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{filename} VP2PMAC1 length mismatch (truncated or trailing bytes)"),
+            ));
+        }
+        let payload = &raw[44..];
+        let expected = self.compute_file_mac(domain, payload);
+        if !crate::safety_finality::ct_eq_32(&expected, &stored_mac) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{filename} MAC verification failed (tampered persistence file)"),
+            ));
+        }
+        String::from_utf8(payload.to_vec()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{filename} payload is not valid UTF-8"),
+            )
+        })
     }
 
     fn write_atomic_0600_fsync(dir: &Path, filename: &str, bytes: &[u8]) -> io::Result<()> {
@@ -1489,8 +1586,8 @@ impl P2pNodeState {
     }
 
     /// Enable crash-safe authenticated on-disk persistence (`peers.json`, `blocks.json`, and
-    /// `address_state.bin` with `0600` perms, keyed MAC, and parent-dir fsync, H-19 & L-20).
-    /// NEVER truncates or overwrites a corrupt/tampered `blocks.json` on startup!
+    /// `address_state.bin` with `0600` perms, embedded `VP2PMAC1` keyed MAC, and parent-dir fsync,
+    /// H-19, L-20 & M-19). NEVER truncates or overwrites a corrupt/tampered file on startup!
     pub fn enable_persistence(&mut self, dir: PathBuf) -> io::Result<()> {
         fs::create_dir_all(&dir)?;
         #[cfg(unix)]
@@ -1499,33 +1596,24 @@ impl P2pNodeState {
         }
         self.data_dir = Some(dir.clone());
 
-        // 1. Reload persisted peers.json (verifying optional keyed .mac sidecar if present).
+        // 1. Reload persisted peers.json strictly verifying embedded VP2PMAC1 envelope (M-19).
         let peers_path = dir.join("peers.json");
         if peers_path.exists() {
-            let raw = fs::read_to_string(&peers_path)?;
-            let mac_path = dir.join("peers.json.mac");
-            if mac_path.exists() {
-                let mac_bytes = fs::read(&mac_path)?;
-                let expected = self.compute_file_mac(b"VRNM_P2P_PEERS_V1", raw.as_bytes());
-                if mac_bytes.len() != 32 || !crate::safety_finality::ct_eq_32(
-                    &expected,
-                    &<[u8; 32]>::try_from(mac_bytes.as_slice()).unwrap_or([0u8; 32]),
-                ) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "peers.json MAC verification failed (tampered persistence file)",
-                    ));
-                }
-            }
-            if let Ok(peers) = parse_peers_json(&raw) {
-                for p in peers {
-                    let addr = p.addr.clone();
-                    if self.upsert_peer(p).is_ok()
-                        && !self.config.seeds.contains(&addr)
-                        && !self.is_self(None, &addr)
-                    {
-                        self.config.seeds.push(addr);
-                    }
+            let raw_bytes = fs::read(&peers_path)?;
+            let raw = self.decode_mac_envelope(b"VRNM_P2P_PEERS_V2", &raw_bytes, "peers.json")?;
+            let peers = parse_peers_json(&raw).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("peers.json parse failed: {e}"),
+                )
+            })?;
+            for p in peers {
+                let addr = p.addr.clone();
+                if self.upsert_peer(p).is_ok()
+                    && !self.config.seeds.contains(&addr)
+                    && !self.is_self(None, &addr)
+                {
+                    self.config.seeds.push(addr);
                 }
             }
         }
@@ -1546,25 +1634,13 @@ impl P2pNodeState {
             None
         };
 
-        // 3. Reload persisted blocks.json and replay cleanly onto genesis state.
+        // 3. Reload persisted blocks.json strictly verifying embedded VP2PMAC1 envelope (M-19).
         // H-19: NEVER silently truncate/overwrite an existing corrupt or tampered blocks.json!
         let blocks_path = dir.join("blocks.json");
         if blocks_path.exists() {
-            let raw = fs::read_to_string(&blocks_path)?;
-            let mac_path = dir.join("blocks.json.mac");
-            if mac_path.exists() {
-                let mac_bytes = fs::read(&mac_path)?;
-                let expected = self.compute_file_mac(b"VRNM_P2P_BLOCKS_V1", raw.as_bytes());
-                if mac_bytes.len() != 32 || !crate::safety_finality::ct_eq_32(
-                    &expected,
-                    &<[u8; 32]>::try_from(mac_bytes.as_slice()).unwrap_or([0u8; 32]),
-                ) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "blocks.json MAC verification failed (refusing to truncate)",
-                    ));
-                }
-            }
+            let raw_bytes = fs::read(&blocks_path)?;
+            let raw =
+                self.decode_mac_envelope(b"VRNM_P2P_BLOCKS_V2", &raw_bytes, "blocks.json")?;
             let mut saved_blocks = parse_blocks_json(&raw).map_err(|e| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -1610,6 +1686,9 @@ impl P2pNodeState {
             .map_err(|e| {
                 TxReject::BadRequest(format!("internal uss_verifier_store clone failed: {e}"))
             })?;
+        let mut staged_burned = self.total_fees_burned;
+        let mut staged_rewarded = self.total_fees_rewarded;
+        let mut staged_uss_slots = self.uss_active_slots_count;
         let chain_id = self.chain_id;
         let height = self.height;
 
@@ -1621,21 +1700,33 @@ impl P2pNodeState {
             };
             let signed = SignedTx::from_bytes(&raw)
                 .map_err(|e| TxReject::BadRequest(format!("malformed SignedTx in block: {e}")))?;
-            match signed.tx.domain {
+            let min_fee = match signed.tx.domain {
                 TxDomain::Express | TxDomain::P2pTx => {
+                    if signed.tx.amount == 0 {
+                        return Err(TxReject::BadRequest(
+                            "amount must be > 0 in block signed_txs".to_string(),
+                        ));
+                    }
                     // C-01: Forbid self-transfer (eliminates balance-doubling class outright).
                     if signed.tx.sender == signed.tx.recipient {
                         return Err(TxReject::BadRequest(
                             "self-transfer forbidden in block signed_txs".to_string(),
                         ));
                     }
+                    DEFAULT_EXPRESS_FEE
                 }
-                TxDomain::Shielded if signed.tx.amount == 0 => {}
+                TxDomain::Shielded if signed.tx.amount == 0 => DEFAULT_SHIELDED_FEE,
                 _ => {
                     return Err(TxReject::BadRequest(
                         "invalid TxDomain in block signed_txs".to_string(),
                     ));
                 }
+            };
+            if signed.tx.fee < min_fee {
+                return Err(TxReject::BadRequest(format!(
+                    "insufficient fee in block signed_txs: got {}, minimum is {min_fee}",
+                    signed.tx.fee
+                )));
             }
             let slot_idx = signed_tx_slot_index(&signed);
             let nullifier = compute_tx_nullifier(signed.tx.sender.as_bytes(), slot_idx);
@@ -1655,7 +1746,7 @@ impl P2pNodeState {
                 .get(&signed.tx.sender)
                 .copied()
                 .unwrap_or(0);
-            if total_debit > 0 && sender_bal < total_debit {
+            if sender_bal < total_debit {
                 return Err(TxReject::BadRequest(format!(
                     "insufficient sender balance for block signed_tx: have {sender_bal}, need {total_debit}"
                 )));
@@ -1668,6 +1759,19 @@ impl P2pNodeState {
                 .map_err(|e| {
                     TxReject::Unauthorized(format!("block SignedTx verify failed: {e}"))
                 })?;
+
+            if matches!(
+                signed.auth,
+                crate::ots_sig::TxAuthProof::ItUss { .. }
+                    | crate::ots_sig::TxAuthProof::HybridDual { .. }
+            ) {
+                staged_uss_slots = staged_uss_slots.saturating_sub(1);
+            }
+            let burn_share = ((signed.tx.fee as u128 * DEFAULT_FEE_BURN_BPS as u128)
+                / BPS_DENOMINATOR as u128) as u64;
+            let reward_share = signed.tx.fee.saturating_sub(burn_share);
+            staged_burned = staged_burned.saturating_add(burn_share);
+            staged_rewarded = staged_rewarded.saturating_add(reward_share);
 
             // C-01 defense-in-depth: debit sender BEFORE reading recipient balance.
             staged_balances.insert(signed.tx.sender, sender_bal - total_debit);
@@ -1689,6 +1793,9 @@ impl P2pNodeState {
         self.spent_nullifiers = staged_nullifiers;
         self.spent_leaf_registry = staged_leaves;
         self.uss_verifier_store = staged_uss;
+        self.total_fees_burned = staged_burned;
+        self.total_fees_rewarded = staged_rewarded;
+        self.uss_active_slots_count = staged_uss_slots;
         Ok(())
     }
 
@@ -1889,29 +1996,27 @@ impl P2pNodeState {
         Ok(saved_height)
     }
 
-    /// Atomically persist known peers to `<data_dir>/peers.json` with `0600` perms, keyed MAC,
-    /// and parent-dir fsync (`L-20`).
+    /// Atomically persist known peers to `<data_dir>/peers.json` as a single self-authenticating
+    /// `VP2PMAC1` file with `0600` perms and parent-dir fsync (`L-20`, `M-19`).
     pub fn persist_peers_json(&self) {
         let Some(ref dir) = self.data_dir else {
             return;
         };
         let peers: Vec<PeerInfo> = self.peers.values().cloned().collect();
         let json = peers_to_json(&peers);
-        let mac = self.compute_file_mac(b"VRNM_P2P_PEERS_V1", json.as_bytes());
-        let _ = Self::write_atomic_0600_fsync(dir, "peers.json", json.as_bytes());
-        let _ = Self::write_atomic_0600_fsync(dir, "peers.json.mac", &mac);
+        let env = self.encode_mac_envelope(b"VRNM_P2P_PEERS_V2", json.as_bytes());
+        let _ = Self::write_atomic_0600_fsync(dir, "peers.json", &env);
     }
 
-    /// Atomically persist finalized blocks to `<data_dir>/blocks.json` with `0600` perms, keyed
-    /// MAC, and parent-dir fsync (`L-20`).
+    /// Atomically persist finalized blocks to `<data_dir>/blocks.json` as a single
+    /// self-authenticating `VP2PMAC1` file with `0600` perms and parent-dir fsync (`L-20`, `M-19`).
     pub fn persist_blocks_json(&self) {
         let Some(ref dir) = self.data_dir else {
             return;
         };
         let json = blocks_to_json(&self.blocks);
-        let mac = self.compute_file_mac(b"VRNM_P2P_BLOCKS_V1", json.as_bytes());
-        let _ = Self::write_atomic_0600_fsync(dir, "blocks.json", json.as_bytes());
-        let _ = Self::write_atomic_0600_fsync(dir, "blocks.json.mac", &mac);
+        let env = self.encode_mac_envelope(b"VRNM_P2P_BLOCKS_V2", json.as_bytes());
+        let _ = Self::write_atomic_0600_fsync(dir, "blocks.json", &env);
     }
 
     /// Check if `addr` is currently isolated by the deterministic partition blocklist.
@@ -3008,6 +3113,29 @@ impl P2pNode {
         Ok(node)
     }
 
+    /// Bind a hardened P2P node with explicit operator validator public keys (`C-13`),
+    /// failing closed if `keys` is empty!
+    pub fn bind_hardened_with_validator_keys(
+        config: P2pNodeConfig,
+        keys: Vec<HashOtsPublicKey>,
+    ) -> io::Result<Self> {
+        if keys.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "C-13: hardened P2pNode requires non-empty explicit validator public keys",
+            ));
+        }
+        let node = Self::bind_hardened(config)?;
+        node.set_validator_pubkeys(keys)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        Ok(node)
+    }
+
+    /// Replace the node's validator public-key registry with explicit operator keys (`C-13`).
+    pub fn set_validator_pubkeys(&self, keys: Vec<HashOtsPublicKey>) -> Result<(), String> {
+        lock_or_recover(&self.state).set_validator_pubkeys(keys)
+    }
+
     /// Enable crash-safe on-disk persistence (`peers.json` + `blocks.json`) for this node.
     pub fn enable_persistence(&self, dir: PathBuf) -> io::Result<()> {
         lock_or_recover(&self.state).enable_persistence(dir)
@@ -3024,6 +3152,7 @@ impl P2pNode {
     pub fn set_dev_faucet_enabled(&self, enabled: bool) {
         let mut guard = lock_or_recover(&self.state);
         guard.allow_dev_faucet = enabled;
+        guard.hardened_mode = !enabled;
         guard.mesh_peers.set_allow_loopback_multi(enabled);
         guard.ban_manager.set_allow_loopback_multi(enabled);
         if !enabled && guard.height == 0 {
@@ -4216,9 +4345,18 @@ fn route_p2p_request(
                         );
                     }
                 };
-                // Enforce strict transaction domain separation on balance-transfer ingress.
-                match signed.tx.domain {
-                    TxDomain::Express | TxDomain::P2pTx => {}
+                // Enforce strict transaction domain separation, non-zero amount, and minimum fee (H-26).
+                let min_fee = match signed.tx.domain {
+                    TxDomain::Express | TxDomain::P2pTx => {
+                        if signed.tx.amount == 0 {
+                            return HttpResponse::err_json(
+                                400,
+                                "Bad Request",
+                                "Express/P2pTx SignedTx must carry amount > 0",
+                            );
+                        }
+                        DEFAULT_EXPRESS_FEE
+                    }
                     TxDomain::Shielded => {
                         if signed.tx.amount != 0 {
                             return HttpResponse::err_json(
@@ -4227,6 +4365,7 @@ fn route_p2p_request(
                                 "Shielded SignedTx must carry amount == 0 (plaintext amount forbidden)",
                             );
                         }
+                        DEFAULT_SHIELDED_FEE
                     }
                     other => {
                         return HttpResponse::err_json(
@@ -4238,6 +4377,16 @@ fn route_p2p_request(
                             ),
                         );
                     }
+                };
+                if signed.tx.fee < min_fee {
+                    return HttpResponse::err_json(
+                        400,
+                        "Bad Request",
+                        &format!(
+                            "insufficient fee: got {} vern, minimum lane fee is {min_fee} vern",
+                            signed.tx.fee
+                        ),
+                    );
                 }
                 let mut guard = lock_or_recover(state.as_ref());
                 if guard.finality_guard.is_safety_frozen() {
@@ -4277,7 +4426,7 @@ fn route_p2p_request(
                     .get(&signed.tx.sender)
                     .copied()
                     .unwrap_or(0);
-                if total_debit > 0 && sender_bal < total_debit {
+                if sender_bal < total_debit {
                     return HttpResponse::err_json(
                         400,
                         "Bad Request",
@@ -4338,6 +4487,20 @@ fn route_p2p_request(
                     );
                 }
 
+                if matches!(
+                    signed.auth,
+                    crate::ots_sig::TxAuthProof::ItUss { .. }
+                        | crate::ots_sig::TxAuthProof::HybridDual { .. }
+                ) {
+                    guard.uss_active_slots_count = guard.uss_active_slots_count.saturating_sub(1);
+                }
+                // H-26: Real 20% permanent fee burn + 80% validator fee reward accounting!
+                let burn_share = ((signed.tx.fee as u128 * DEFAULT_FEE_BURN_BPS as u128)
+                    / BPS_DENOMINATOR as u128) as u64;
+                let reward_share = signed.tx.fee.saturating_sub(burn_share);
+                guard.total_fees_burned = guard.total_fees_burned.saturating_add(burn_share);
+                guard.total_fees_rewarded = guard.total_fees_rewarded.saturating_add(reward_share);
+
                 guard.address_balances.insert(signed.tx.sender, new_sender_bal);
                 if signed.tx.domain != TxDomain::Shielded {
                     guard.address_balances.insert(signed.tx.recipient, new_recip_bal);
@@ -4375,11 +4538,12 @@ fn route_p2p_request(
                 let p_cnt = guard.healthy_peer_count();
                 let h = guard.height;
                 guard.push_event(format!(
-                    "SIGNED TX ({:?}) H#{h}: {} -> {} ({} vern)",
+                    "SIGNED TX ({:?}) H#{h}: {} -> {} ({} vern, burned {} vern)",
                     signed.auth_tier(),
                     signed.tx.sender.to_bech32m(net),
                     signed.tx.recipient.to_bech32m(net),
-                    signed.tx.amount
+                    signed.tx.amount,
+                    burn_share,
                 ));
                 drop(guard);
                 queue.push(GossipJob::BroadcastBlock {
@@ -4387,7 +4551,7 @@ fn route_p2p_request(
                     exclude_proposer_id: None,
                 });
                 return HttpResponse::ok_json(format!(
-                    "{{\"status\":\"committed\",\"mode\":\"cryptographic_signed_tx\",\"auth_tier\":{},\"tx_hash\":\"{}\",\"block_height\":{},\"sender\":\"{}\",\"recipient\":\"{}\",\"amount\":{},\"fee\":{},\"sender_balance\":{},\"recipient_balance\":{},\"min_unused_leaf\":{},\"peers_notified\":{}}}",
+                    "{{\"status\":\"committed\",\"mode\":\"cryptographic_signed_tx\",\"auth_tier\":{},\"tx_hash\":\"{}\",\"block_height\":{},\"sender\":\"{}\",\"recipient\":\"{}\",\"amount\":{},\"fee\":{},\"burned_vern\":{},\"validator_reward_vern\":{},\"sender_balance\":{},\"recipient_balance\":{},\"min_unused_leaf\":{},\"peers_notified\":{}}}",
                     signed.auth_tier().to_u8(),
                     tx_hash_hex,
                     h,
@@ -4395,6 +4559,8 @@ fn route_p2p_request(
                     signed.tx.recipient.to_bech32m(net),
                     signed.tx.amount,
                     signed.tx.fee,
+                    burn_share,
+                    reward_share,
                     new_sender_bal,
                     new_recip_bal,
                     min_unused_leaf,
@@ -4539,6 +4705,14 @@ fn route_p2p_request(
                 let slot_id = share.slot_id;
                 let enroll_msg = uss_share_enrollment_message(verifier_x, &raw);
                 let mut guard = lock_or_recover(state.as_ref());
+                // H-26: Refuse USS share enrollment while Emergency Safety Freeze is active!
+                if guard.finality_guard.is_safety_frozen() {
+                    return HttpResponse::err_json(
+                        503,
+                        "Service Unavailable",
+                        "EMERGENCY SAFETY FREEZE active: refusing POST /uss/share",
+                    );
+                }
                 if verifier_x != guard.uss_verifier_store.verifier_x() {
                     return HttpResponse::err_json(
                         400,
@@ -4547,6 +4721,32 @@ fn route_p2p_request(
                             "share verifier_x {verifier_x} != node verifier_x {}",
                             guard.uss_verifier_store.verifier_x()
                         ),
+                    );
+                }
+                // H-26: Enforce global slot/account cardinality caps BEFORE burning OTS leaf!
+                let acct_bytes = *acct.as_bytes();
+                if guard.uss_verifier_store.remaining_slots(acct_bytes) >= MAX_USS_SLOTS_PER_ACCOUNT
+                {
+                    return HttpResponse::err_json(
+                        429,
+                        "Too Many Requests",
+                        "per-account Pure-IT USS slot capacity reached",
+                    );
+                }
+                if guard.uss_active_slots_count >= MAX_USS_TOTAL_SLOTS {
+                    return HttpResponse::err_json(
+                        429,
+                        "Too Many Requests",
+                        "global Pure-IT USS slot capacity reached",
+                    );
+                }
+                if !guard.uss_verifier_store.has_enrolled_account(acct_bytes)
+                    && guard.uss_enrolled_accounts.len() >= MAX_USS_ENROLLED_ACCOUNTS
+                {
+                    return HttpResponse::err_json(
+                        429,
+                        "Too Many Requests",
+                        "global Pure-IT USS enrolled account capacity reached",
                     );
                 }
                 if let Err(e) = verify_ots_signature(
@@ -4575,12 +4775,14 @@ fn route_p2p_request(
                 }
                 if let Err(e) = guard
                     .uss_verifier_store
-                    .install_share(*acct.as_bytes(), share)
+                    .install_share(acct_bytes, share)
                 {
                     return HttpResponse::err_json(400, "Bad Request", &e.to_string());
                 }
+                guard.uss_enrolled_accounts.insert(acct_bytes);
+                guard.uss_active_slots_count = guard.uss_active_slots_count.saturating_add(1);
                 guard.persist_address_state();
-                let remaining = guard.uss_verifier_store.remaining_slots(*acct.as_bytes());
+                let remaining = guard.uss_verifier_store.remaining_slots(acct_bytes);
                 return HttpResponse::ok_json(format!(
                     "{{\"status\":\"installed\",\"verifier_x\":{},\"slot_id\":{},\"remaining_slots\":{}}}",
                     verifier_x, slot_id, remaining
@@ -4610,6 +4812,21 @@ fn route_p2p_request(
                 );
             }
             let mut guard = lock_or_recover(state.as_ref());
+            // H-26: Reject Path B under Emergency Safety Freeze (503) and disable in hardened mode (403)!
+            if guard.finality_guard.is_safety_frozen() {
+                return HttpResponse::err_json(
+                    503,
+                    "Service Unavailable",
+                    "EMERGENCY SAFETY FREEZE active: refusing POST /uss/share",
+                );
+            }
+            if guard.hardened_mode || !guard.allow_dev_faucet {
+                return HttpResponse::err_json(
+                    403,
+                    "Forbidden",
+                    "legacy Path B POST /uss/share is disabled in hardened mode",
+                );
+            }
             if !guard.uss_shares.contains_key(tx_id)
                 && guard.uss_shares.len() >= MAX_USS_SHARE_TX_ENTRIES
             {
@@ -7086,14 +7303,14 @@ mod tests {
         assert_eq!(st_acc, 200);
         assert!(body_acc.contains("\"account_id\":1"));
 
+        // H-26: Legacy Path B POST /uss/share is strictly disabled in hardened mode (403)!
         let (st_uss, body_uss) = http_post_json(
             &addr,
             "/uss/share",
             r#"{"tx_id":"tx-it-001","share_hex":"deadbeef"}"#,
         )
         .expect("uss share");
-        assert_eq!(st_uss, 200);
-        assert!(body_uss.contains("\"shares_received\":1"));
+        assert_eq!(st_uss, 403, "H-26: hardened node must reject legacy Path B /uss/share: {body_uss}");
 
         node.stop();
     }
@@ -7218,7 +7435,7 @@ mod tests {
         let state = node.state();
         {
             let mut g = lock_or_recover(state.as_ref());
-            g.address_balances.insert(addr_a, 1_000);
+            g.address_balances.insert(addr_a, 50_000);
         }
 
         let make_signed = |recipient: VernamAddress, amount: u64, leaf_idx: u32| -> SignedTx {
@@ -7227,7 +7444,7 @@ mod tests {
                 addr_a,
                 recipient,
                 amount,
-                0,
+                DEFAULT_EXPRESS_FEE,
                 leaf_idx as u64,
                 1_000,
             );
@@ -7258,13 +7475,13 @@ mod tests {
                 .address_balances
                 .get(&addr_a)
                 .copied(),
-            Some(1_000),
+            Some(50_000),
             "C-01: sender balance must not double"
         );
 
         // 2. H-26: Multi-SignedTx remote block where tx #2 fails MUST atomically roll back tx #1!
         let signed1 = make_signed(addr_b, 300, 1);
-        let signed2 = make_signed(addr_b, 5_000, 2);
+        let signed2 = make_signed(addr_b, 50_000, 2);
         let bad_multi_blk = P2pBlock::seal_with_signed_txs(
             1,
             2,
@@ -7277,7 +7494,7 @@ mod tests {
         {
             let mut g = lock_or_recover(state.as_ref());
             assert!(g.apply_remote_block(bad_multi_blk).is_err());
-            assert_eq!(g.address_balances.get(&addr_a).copied(), Some(1_000));
+            assert_eq!(g.address_balances.get(&addr_a).copied(), Some(50_000));
             assert_eq!(g.address_balances.get(&addr_b).copied(), None);
             assert!(g.spent_nullifiers.is_empty());
             assert_eq!(g.spent_leaf_registry.min_unused_leaf(&addr_a), 0);
@@ -7300,8 +7517,10 @@ mod tests {
                 .expect("H-25: SignedTx-only remote block must succeed");
             assert_eq!(outcome, ApplyBlockOutcome::Accepted);
             assert_eq!(g.height, 1);
-            assert_eq!(g.address_balances.get(&addr_a).copied(), Some(700));
+            assert_eq!(g.address_balances.get(&addr_a).copied(), Some(39_700));
             assert_eq!(g.address_balances.get(&addr_b).copied(), Some(300));
+            assert_eq!(g.total_fees_burned, 2_000);
+            assert_eq!(g.total_fees_rewarded, 8_000);
         }
 
         node.stop();
@@ -7549,6 +7768,182 @@ mod tests {
             "L-05: hardened node must reject TREASURY_ACCOUNT_ID txs"
         );
         hard_node.stop();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_r5_c13_h26_m19_p2p_security_regressions() {
+        use crate::ots_sig::{AuthTier, OtsMerkleTree, OtsSecretSeed, SignedTx, TxAuthProof, UnsignedTx};
+        use crate::uss_it::{UssParams, UssSigningSlot};
+
+        let dir = std::env::temp_dir().join(format!(
+            "vernam_p2p_r5_regs_{}_{}",
+            std::process::id(),
+            crate::field::random_field_elem() as u64
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let seal_key = BlockSealKey::generate();
+
+        // --- 1. C-13: Hardened startup rejects empty validator keys; valid keys succeed ---
+        let err_empty = P2pNode::bind_hardened_with_validator_keys(
+            P2pNodeConfig {
+                node_id: 1,
+                bind_addr: "127.0.0.1:0".into(),
+                advertise_addr: "127.0.0.1:0".into(),
+                seeds: Vec::new(),
+                gossip_interval_ms: 5_000,
+                cluster_seal_key: Some(seal_key.clone()),
+            },
+            Vec::new(),
+        );
+        assert!(err_empty.is_err(), "C-13: hardened P2pNode must reject empty validator keys");
+
+        let dev_keys = devnet_genesis_validator_pubkeys(4);
+        let node = P2pNode::bind_hardened_with_validator_keys(
+            P2pNodeConfig {
+                node_id: 1,
+                bind_addr: "127.0.0.1:0".into(),
+                advertise_addr: "127.0.0.1:0".into(),
+                seeds: Vec::new(),
+                gossip_interval_ms: 5_000,
+                cluster_seal_key: Some(seal_key.clone()),
+            },
+            dev_keys,
+        )
+        .expect("bind hardened with explicit keys");
+        assert!(
+            !node.state().lock().unwrap().validator_auth_registry.ots_keys.is_empty(),
+            "C-13: validator_auth_registry must be populated"
+        );
+        node.enable_persistence(dir.clone()).expect("enable persistence");
+        node.start_server().expect("start");
+        let addr = node.local_addr().to_string();
+
+        // --- 2. H-26: Reject amount == 0, fee == 0, legacy Path B in hardened mode, and frozen /uss/share ---
+        let seed_a = OtsSecretSeed::from_master_seed(&[0xC1u8; 32]);
+        let tree_a = OtsMerkleTree::from_seed(&seed_a, seed_a.derive_pub_seed(), 4).unwrap();
+        let pk_a = tree_a.public_key();
+        let addr_a = tree_a.address();
+        let addr_b = VernamAddress::from_bytes([0xD2u8; 32]);
+        node.state().lock().unwrap().address_balances.insert(addr_a, 100_000);
+
+        let sign_tx = |u: UnsignedTx, leaf: u32| -> String {
+            let msg = u.canonical_signing_bytes_for_tier(AuthTier::OtsHash);
+            let sig = tree_a
+                .sign_leaf_raw(&seed_a, leaf, u.domain, u.chain_id, &msg)
+                .unwrap();
+            let s = SignedTx {
+                tx: u,
+                auth: TxAuthProof::OtsHash {
+                    sender_pubkey: pk_a.clone(),
+                    sig,
+                },
+            };
+            hex_encode(&s.to_bytes())
+        };
+
+        let zero_amt = sign_tx(
+            UnsignedTx::express(Network::Testnet, addr_a, addr_b, 0, DEFAULT_EXPRESS_FEE, 0, 100),
+            0,
+        );
+        let (st_za, _) = http_post_json(
+            &addr,
+            "/tx/signed",
+            &format!("{{\"signed_tx_hex\":\"{zero_amt}\"}}"),
+        )
+        .unwrap();
+        assert_eq!(st_za, 400, "H-26: amount==0 on P2pNode /tx/signed must return 400");
+
+        let zero_fee = sign_tx(
+            UnsignedTx::express(Network::Testnet, addr_a, addr_b, 500, 0, 1, 100),
+            1,
+        );
+        let (st_zf, _) = http_post_json(
+            &addr,
+            "/tx/signed",
+            &format!("{{\"signed_tx_hex\":\"{zero_fee}\"}}"),
+        )
+        .unwrap();
+        assert_eq!(st_zf, 400, "H-26: fee==0 on P2pNode /tx/signed must return 400");
+
+        // Legacy Path B POST /uss/share MUST return 403 in hardened mode!
+        let (st_b, _) = http_post_json(
+            &addr,
+            "/uss/share",
+            r#"{"tx_id":"legacy_1","share_hex":"aabbccdd"}"#,
+        )
+        .unwrap();
+        assert_eq!(st_b, 403, "H-26: hardened P2pNode must reject legacy Path B /uss/share with 403");
+
+        // Frozen node MUST return 503 on POST /uss/share Path A!
+        let params = UssParams::full_dishonest_majority(4).unwrap();
+        let slot = UssSigningSlot::generate(0, params).unwrap();
+        // node_id = 1 -> verifier_x = 2 -> verifier_id = 1
+        let v_share = slot.derive_verifier_share(1).unwrap();
+        let share_raw = v_share.to_bytes();
+        let enroll_msg = uss_share_enrollment_message(v_share.verifier_x, &share_raw);
+        let enroll_sig = tree_a
+            .sign_leaf_raw(&seed_a, 2, TxDomain::KeyRotate, Network::Testnet.chain_id(), &enroll_msg)
+            .unwrap();
+        let uss_body = format!(
+            "{{\"account_hex\":\"{}\",\"share_hex\":\"{}\",\"owner_pubkey_hex\":\"{}\",\"owner_sig_hex\":\"{}\"}}",
+            addr_a.to_hex(),
+            hex_encode(&share_raw),
+            hex_encode(&pk_a.to_bytes()),
+            hex_encode(&enroll_sig.to_bytes()),
+        );
+        node.state()
+            .lock()
+            .unwrap()
+            .finality_guard
+            .restore_safety_freeze([0u64], Some("frozen".into()), true);
+        let (st_fz, _) = http_post_json(&addr, "/uss/share", &uss_body).unwrap();
+        assert_eq!(st_fz, 503, "H-26: frozen P2pNode /uss/share Path A must return 503");
+
+        node.stop();
+
+        // --- 3. M-19: Single-file VP2PMAC1 persistence (no .mac sidecar; fails closed on raw JSON or tamper) ---
+        assert!(!dir.join("peers.json.mac").exists(), "M-19: no .mac sidecar file for peers.json");
+        assert!(!dir.join("blocks.json.mac").exists(), "M-19: no .mac sidecar file for blocks.json");
+        let saved_peers = fs::read(dir.join("peers.json")).unwrap();
+        assert!(saved_peers.starts_with(b"VP2PMAC1"), "M-19: peers.json must use VP2PMAC1 envelope");
+
+        // Overwriting peers.json with plain unauthenticated JSON MUST fail closed!
+        fs::write(dir.join("peers.json"), b"[]").unwrap();
+        let n_plain = P2pNode::bind(P2pNodeConfig {
+            node_id: 1,
+            bind_addr: "127.0.0.1:0".into(),
+            advertise_addr: "127.0.0.1:0".into(),
+            seeds: Vec::new(),
+            gossip_interval_ms: 5_000,
+            cluster_seal_key: Some(seal_key.clone()),
+        })
+        .unwrap();
+        assert!(
+            n_plain.enable_persistence(dir.clone()).is_err(),
+            "M-19: plain unauthenticated peers.json must fail closed"
+        );
+
+        // Restore valid peers.json and flip 1 byte inside blocks.json -> MUST fail closed!
+        fs::write(dir.join("peers.json"), &saved_peers).unwrap();
+        let mut bad_blocks = fs::read(dir.join("blocks.json")).unwrap();
+        let last = bad_blocks.len() - 1;
+        bad_blocks[last] ^= 0x01;
+        fs::write(dir.join("blocks.json"), &bad_blocks).unwrap();
+        let n_tamper = P2pNode::bind(P2pNodeConfig {
+            node_id: 1,
+            bind_addr: "127.0.0.1:0".into(),
+            advertise_addr: "127.0.0.1:0".into(),
+            seeds: Vec::new(),
+            gossip_interval_ms: 5_000,
+            cluster_seal_key: Some(seal_key),
+        })
+        .unwrap();
+        assert!(
+            n_tamper.enable_persistence(dir.clone()).is_err(),
+            "M-19: tampered VP2PMAC1 blocks.json must fail closed"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
