@@ -37,7 +37,7 @@ use crate::field::{
     PRIME_P, add_mod, ct_eq_16, fill_os_random, mul_mod, random_field_elem,
     random_nonzero_field_elem, reduce, zeroize_slice, zeroize_u128,
 };
-use crate::keccak::sha3_256;
+use crate::keccak::{ct_eq_32, sha3_256};
 
 // ============================================================================
 // Constants & Compile-Time Layout Assertions
@@ -53,11 +53,11 @@ pub const MAX_TURBO_MEMPOOL_TXS: usize = 131_072;
 const MAX_TURBO_SHORT_ID_BUCKET_DEPTH: usize = 8;
 
 /// Fixed wire header size of a [`TurboCompactBatch`]:
-/// `height (8) + view (8) + leader_id (4) + short_count (4) + prev_tag (16) + block_tag (16) = 56 bytes`.
-pub const TURBO_COMPACT_HEADER_SIZE: usize = 56;
+/// `height (8) + view (8) + leader_id (4) + short_count (4) + prev_tag (32) + block_tag (32) = 88 bytes`.
+pub const TURBO_COMPACT_HEADER_SIZE: usize = 88;
 
-/// Genesis chain integrity tag (height 0).
-pub const TURBO_GENESIS_TAG: [u8; 16] = [0u8; 16];
+/// Genesis chain integrity tag (height 0, full 256-bit SHA3-256 digest space, H-23).
+pub const TURBO_GENESIS_TAG: [u8; 32] = [0u8; 32];
 
 /// Fixed validator count for the 4-validator (`N = 4, f = 1`) BFT pool.
 pub const TURBO_NUM_VALIDATORS: usize = 4;
@@ -66,8 +66,8 @@ pub const TURBO_NUM_VALIDATORS: usize = 4;
 pub const TURBO_QUORUM: usize = 3;
 
 /// Fixed plaintext/ciphertext length of a pairwise OTP+CW BFT vote payload:
-/// `kind (1) + pad (3) + voter_id (4) + height (8) + view (8) + block_tag (16) = 40 bytes`.
-const VOTE_PAYLOAD_LEN: usize = 40;
+/// `kind (1) + pad (3) + voter_id (4) + height (8) + view (8) + block_tag (32) = 56 bytes`.
+const VOTE_PAYLOAD_LEN: usize = 56;
 
 /// Initial views pre-provisioned per height; higher views are provisioned dynamically on demand (H-07).
 const INITIAL_VIEWS_PER_HEIGHT: usize = 4;
@@ -207,12 +207,9 @@ const fn fma_mod_p(a: u128, b0: u128, b1: u128, w: u128) -> u128 {
 }
 
 // ============================================================================
-// 1. Ultra-Compact 24-Byte Transaction (`TurboTx`)
+// 1. Compact 88-Byte Signed Transaction (`TurboTx`: 24B body + 64B split auth)
 // ============================================================================
 
-/// Ultra-compact 24-byte `#[repr(C)]` transaction for Vernam's Turbo Express lane.
-///
-/// Wire layout (little-endian):
 /// Zero-allocation stack-only 1-permutation `SHA3-256` per-validator sender auth tag (C-26).
 /// Fits inside a single 136-byte SHA3-256 rate block (68 bytes total) for maximum throughput
 /// while giving every validator strictly independent per-account verifier keys.
@@ -239,18 +236,18 @@ pub fn compute_turbo_tx_validator_auth(
     tag
 }
 
-/// Compute the deterministic public 16-byte block commitment tag over `(prev_tag, height, view,
-/// leader_id, txs)` so all 4 validators vote on the exact same `block_tag` while verifying
-/// independent directed `(leader -> follower)` CW seals (C-26).
+/// Compute the deterministic public 256-bit (`SHA3-256`) block commitment tag over `(prev_tag,
+/// height, view, leader_id, txs)` so all 4 validators vote on the exact same collision-resistant
+/// 256-bit `block_tag` (H-23) while verifying independent directed `(leader -> follower)` CW seals.
 pub fn compute_turbo_public_block_tag(
-    prev_tag: &[u8; 16],
+    prev_tag: &[u8; 32],
     height: u64,
     view: u64,
     leader_id: u32,
     txs: &[TurboTx],
-) -> [u8; 16] {
-    let mut raw = Vec::with_capacity(56 + txs.len() * TURBO_TX_SIZE);
-    raw.extend_from_slice(b"VRNM_TB_TAG2");
+) -> [u8; 32] {
+    let mut raw = Vec::with_capacity(72 + txs.len() * TURBO_TX_SIZE);
+    raw.extend_from_slice(b"VRNM_TB_TAG3");
     raw.extend_from_slice(prev_tag);
     raw.extend_from_slice(&height.to_le_bytes());
     raw.extend_from_slice(&view.to_le_bytes());
@@ -259,12 +256,12 @@ pub fn compute_turbo_public_block_tag(
     for tx in txs {
         raw.extend_from_slice(&tx.to_bytes());
     }
-    let digest = sha3_256(&raw);
-    let mut out = [0u8; 16];
-    out.copy_from_slice(&digest[..16]);
-    out
+    sha3_256(&raw)
 }
 
+/// 88-byte `#[repr(C)]` transaction for Vernam's Turbo Express lane (`24B body + 64B split auth`).
+///
+/// Wire layout (little-endian):
 /// - `[0..4]`   `sender_id: u32`
 /// - `[4..8]`   `recipient_id: u32`
 /// - `[8..16]`  `amount: u64`
@@ -464,10 +461,11 @@ impl TurboCwKey {
 
     /// Consume this single-use key to seal `prev_tag || height || view || leader_id || len || txs`
     /// using 8-lane pipelined Carter-Wegman evaluation with mandatory trailing `* r` before `+ s`
-    /// (C-01). Output is bit-for-bit identical to serial Horner evaluation and AVX-512IFMA stride-8.
+    /// (C-01, H-23: binds all 32 bytes of `prev_tag`). Output is bit-for-bit identical to serial
+    /// Horner evaluation and AVX-512IFMA stride-8.
     pub fn seal_tx_batch_4way(
         self,
-        prev_tag: &[u8; 16],
+        prev_tag: &[u8; 32],
         height: u64,
         view: u64,
         leader_id: u32,
@@ -483,11 +481,15 @@ impl TurboCwKey {
         let r_lo = r & 0xFFFF_FFFF_FFFF_FFFF;
         let r_hi = r >> 64;
 
-        let prev_lo = u64::from_le_bytes(prev_tag[0..8].try_into().unwrap()) as u128;
-        let prev_hi = u64::from_le_bytes(prev_tag[8..16].try_into().unwrap()) as u128;
+        let p0 = u64::from_le_bytes(prev_tag[0..8].try_into().unwrap()) as u128;
+        let p1 = u64::from_le_bytes(prev_tag[8..16].try_into().unwrap()) as u128;
+        let p2 = u64::from_le_bytes(prev_tag[16..24].try_into().unwrap()) as u128;
+        let p3 = u64::from_le_bytes(prev_tag[24..32].try_into().unwrap()) as u128;
 
-        // Fold fixed header words: prev_lo, prev_hi, height, view, leader_id, txs.len().
-        let mut header_acc = fma_mod_p(prev_lo, r_lo, r_hi, prev_hi);
+        // Fold fixed header words: prev_tag[0..32] (4 words), height, view, leader_id, txs.len().
+        let mut header_acc = fma_mod_p(p0, r_lo, r_hi, p1);
+        header_acc = fma_mod_p(header_acc, r_lo, r_hi, p2);
+        header_acc = fma_mod_p(header_acc, r_lo, r_hi, p3);
         header_acc = fma_mod_p(header_acc, r_lo, r_hi, height as u128);
         header_acc = fma_mod_p(header_acc, r_lo, r_hi, view as u128);
         header_acc = fma_mod_p(header_acc, r_lo, r_hi, leader_id as u128);
@@ -576,7 +578,7 @@ impl TurboCwKey {
         tag.to_le_bytes()
     }
 
-    /// Consume this single-use key to authenticate a 40-byte BFT vote frame header + ciphertext
+    /// Consume this single-use key to authenticate a 56-byte BFT vote frame header + ciphertext
     /// with mandatory trailing `* r` before `+ s` (C-01).
     fn mac_vote_consume(
         self,
@@ -602,14 +604,18 @@ impl TurboCwKey {
         let w2 = u64::from_le_bytes(ct[16..24].try_into().unwrap()) as u128;
         let w3 = u64::from_le_bytes(ct[24..32].try_into().unwrap()) as u128;
         let w4 = u64::from_le_bytes(ct[32..40].try_into().unwrap()) as u128;
+        let w5 = u64::from_le_bytes(ct[40..48].try_into().unwrap()) as u128;
+        let w6 = u64::from_le_bytes(ct[48..56].try_into().unwrap()) as u128;
 
-        // Fold (hdr_lo, hdr_hi, w0) then 4-way fold (w1, w2, w3, w4) using (r, r2, r3, r4),
+        // Fold (hdr_lo, hdr_hi, w0, w1, w2) then 4-way fold (w3, w4, w5, w6) using (r, r2, r3, r4),
         // followed by mandatory trailing `* r` before `+ s` (C-01).
         let acc0 = fma_mod_p(hdr_lo, r_lo, r_hi, hdr_hi);
         let acc1 = fma_mod_p(acc0, r_lo, r_hi, w0);
+        let acc2 = fma_mod_p(acc1, r_lo, r_hi, w1);
+        let acc3 = fma_mod_p(acc2, r_lo, r_hi, w2);
         let poly = add_mod(
-            add_mod(mul_mod(acc1, r4), mul_mod(w1, r3)),
-            add_mod(mul_mod(w2, r2), add_mod(mul_mod(w3, r), w4)),
+            add_mod(mul_mod(reduce(acc3), r4), mul_mod(w3, r3)),
+            add_mod(mul_mod(w4, r2), add_mod(mul_mod(w5, r), w6)),
         );
         let tag = add_mod(mul_mod(poly, r), s);
 
@@ -638,7 +644,7 @@ impl Drop for TurboCwKey {
 #[inline]
 pub fn seal_tx_batch_4way(
     key: TurboCwKey,
-    prev_tag: &[u8; 16],
+    prev_tag: &[u8; 32],
     height: u64,
     view: u64,
     leader_id: u32,
@@ -656,7 +662,7 @@ pub fn seal_tx_batch_4way(
 #[cfg(target_arch = "x86_64")]
 fn seal_tx_batch_avx512_exact(
     key: TurboCwKey,
-    prev_tag: &[u8; 16],
+    prev_tag: &[u8; 32],
     height: u64,
     view: u64,
     leader_id: u32,
@@ -666,12 +672,16 @@ fn seal_tx_batch_avx512_exact(
     let mut s = key.s;
     drop(key);
 
-    let prev_lo = u64::from_le_bytes(prev_tag[0..8].try_into().unwrap()) as u128;
-    let prev_hi = u64::from_le_bytes(prev_tag[8..16].try_into().unwrap()) as u128;
+    let p0 = u64::from_le_bytes(prev_tag[0..8].try_into().unwrap()) as u128;
+    let p1 = u64::from_le_bytes(prev_tag[8..16].try_into().unwrap()) as u128;
+    let p2 = u64::from_le_bytes(prev_tag[16..24].try_into().unwrap()) as u128;
+    let p3 = u64::from_le_bytes(prev_tag[24..32].try_into().unwrap()) as u128;
 
-    let mut words = Vec::with_capacity(6 + txs.len() * 10);
-    words.push(prev_lo);
-    words.push(prev_hi);
+    let mut words = Vec::with_capacity(8 + txs.len() * 10);
+    words.push(p0);
+    words.push(p1);
+    words.push(p2);
+    words.push(p3);
     words.push(height as u128);
     words.push(view as u128);
     words.push(leader_id as u128);
@@ -750,14 +760,15 @@ impl Drop for TurboShortIdKey {
 }
 
 /// BIP-152-inspired compact block proposal transmitting 8-byte Carter-Wegman `short_ids` instead
-/// of 24-byte full [`TurboTx`] bodies (~3x wire bandwidth reduction on mempool hits).
+/// of 88-byte full [`TurboTx`] entries (~11x wire bandwidth reduction on mempool hits for signed
+/// transactions; 24B body + 64B split-verifier sender auth).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurboCompactBatch {
     pub height: u64,
     pub view: u64,
     pub leader_id: u32,
-    pub prev_tag: [u8; 16],
-    pub block_tag: [u8; 16],
+    pub prev_tag: [u8; 32],
+    pub block_tag: [u8; 32],
     pub short_ids: Vec<u64>,
     pub prefilled_txs: Vec<(u32, TurboTx)>,
 }
@@ -778,7 +789,7 @@ impl TurboCompactBatch {
             .saturating_add(self.prefilled_txs.len().saturating_mul(4 + TURBO_TX_SIZE))
     }
 
-    /// Wire byte length of the equivalent full (non-compact) batch of 24-byte [`TurboTx`]s.
+    /// Wire byte length of the equivalent full (non-compact) batch of 88-byte signed [`TurboTx`]s.
     #[inline]
     pub const fn full_block_wire_bytes(tx_count: usize) -> usize {
         TURBO_COMPACT_HEADER_SIZE + tx_count * TURBO_TX_SIZE
@@ -823,11 +834,11 @@ impl TurboCompactBatch {
         let view = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
         let leader_id = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
         let short_count = u32::from_le_bytes(bytes[20..24].try_into().unwrap()) as usize;
-        let mut prev_tag = [0u8; 16];
-        prev_tag.copy_from_slice(&bytes[24..40]);
-        let mut block_tag = [0u8; 16];
-        block_tag.copy_from_slice(&bytes[40..56]);
-        let prefilled_count = u32::from_le_bytes(bytes[56..60].try_into().unwrap()) as usize;
+        let mut prev_tag = [0u8; 32];
+        prev_tag.copy_from_slice(&bytes[24..56]);
+        let mut block_tag = [0u8; 32];
+        block_tag.copy_from_slice(&bytes[56..88]);
+        let prefilled_count = u32::from_le_bytes(bytes[88..92].try_into().unwrap()) as usize;
 
         let short_bytes = short_count
             .checked_mul(8)
@@ -851,7 +862,7 @@ impl TurboCompactBatch {
             ));
         }
 
-        let mut offset = 60;
+        let mut offset = TURBO_COMPACT_HEADER_SIZE + 4;
         let mut short_ids = Vec::with_capacity(short_count);
         for _ in 0..short_count {
             short_ids.push(u64::from_le_bytes(
@@ -1029,17 +1040,17 @@ impl TurboMempool {
         }
     }
 
-    /// Build a [`TurboCompactBatch`] sealed with 4-way pipelined Carter-Wegman MAC and 8-byte
-    /// universal-hash short IDs.
+    /// Build a [`TurboCompactBatch`] with a full 256-bit `SHA3-256` `block_tag` (H-23) alongside
+    /// a 4-way pipelined Carter-Wegman seal tag and 8-byte universal-hash short IDs.
     pub fn build_compact_batch(
         &self,
         height: u64,
         view: u64,
         leader_id: u32,
-        prev_tag: [u8; 16],
+        prev_tag: [u8; 32],
         txs: &[TurboTx],
         seal_key: TurboCwKey,
-    ) -> TurboCompactBatch {
+    ) -> (TurboCompactBatch, [u8; 16]) {
         build_compact_batch(
             &self.round_key,
             height,
@@ -1080,31 +1091,35 @@ impl TurboMempool {
     }
 }
 
-/// Build a BIP-152 [`TurboCompactBatch`] with 8-byte Carter-Wegman short IDs and a 4-way
-/// pipelined single-use Carter-Wegman block seal binding `leader_id` (C-01).
+/// Build a BIP-152 [`TurboCompactBatch`] with a full 256-bit `SHA3-256` `block_tag` (H-23),
+/// 8-byte Carter-Wegman short IDs, and a 4-way pipelined single-use CW block seal (C-01).
 pub fn build_compact_batch(
     short_id_key: &TurboShortIdKey,
     height: u64,
     view: u64,
     leader_id: u32,
-    prev_tag: [u8; 16],
+    prev_tag: [u8; 32],
     txs: &[TurboTx],
     seal_key: TurboCwKey,
-) -> TurboCompactBatch {
-    let block_tag = seal_tx_batch_4way(seal_key, &prev_tag, height, view, leader_id, txs);
+) -> (TurboCompactBatch, [u8; 16]) {
+    let block_tag = compute_turbo_public_block_tag(&prev_tag, height, view, leader_id, txs);
+    let cw_seal = seal_tx_batch_4way(seal_key, &prev_tag, height, view, leader_id, txs);
     let mut short_ids = Vec::with_capacity(txs.len());
     for tx in txs {
         short_ids.push(short_id_key.short_id(tx));
     }
-    TurboCompactBatch {
-        height,
-        view,
-        leader_id,
-        prev_tag,
-        block_tag,
-        short_ids,
-        prefilled_txs: Vec::new(),
-    }
+    (
+        TurboCompactBatch {
+            height,
+            view,
+            leader_id,
+            prev_tag,
+            block_tag,
+            short_ids,
+            prefilled_txs: Vec::new(),
+        },
+        cw_seal,
+    )
 }
 
 /// Reconstruct a full transaction batch from a BIP-152 [`TurboCompactBatch`] against a
@@ -1203,7 +1218,7 @@ pub fn reconstruct_batch(
 #[derive(Debug, Clone)]
 pub struct TurboLedger {
     pub height: u64,
-    pub tip_tag: [u8; 16],
+    pub tip_tag: [u8; 32],
     verifier_id: usize,
     balances: Vec<u64>,
     last_pages: Vec<u64>,
@@ -1343,7 +1358,7 @@ impl TurboLedger {
     pub fn stage_batch(
         &mut self,
         height: u64,
-        prev_tag: &[u8; 16],
+        prev_tag: &[u8; 32],
         txs: &[TurboTx],
     ) -> Result<(), TurboExpressError> {
         if self.undo_len != 0 {
@@ -1358,7 +1373,7 @@ impl TurboLedger {
                 expected_height: u64::MAX,
                 got_height: height,
             })?;
-        if height != expected_height || !ct_eq_16(prev_tag, &self.tip_tag) {
+        if height != expected_height || !ct_eq_32(prev_tag, &self.tip_tag) {
             return Err(TurboExpressError::ChainLinkMismatch {
                 expected_height,
                 got_height: height,
@@ -1475,7 +1490,7 @@ impl TurboLedger {
 
     /// Finalize the currently staged batch in O(1), advancing `height` and `tip_tag`.
     #[inline]
-    pub fn commit_staged(&mut self, height: u64, block_tag: [u8; 16]) {
+    pub fn commit_staged(&mut self, height: u64, block_tag: [u8; 32]) {
         self.height = height;
         self.tip_tag = block_tag;
         self.undo_len = 0;
@@ -1492,7 +1507,7 @@ impl TurboLedger {
 // 5. Flat Pairwise OTP+CW Vote Decks (`TurboLinkDeck`)
 // ============================================================================
 
-/// Fixed-size 40-byte single-use OTP pad volatile-zeroized on `Drop`.
+/// Fixed-size 56-byte single-use OTP pad volatile-zeroized on `Drop`.
 struct TurboOtpPad([u8; VOTE_PAYLOAD_LEN]);
 
 impl Drop for TurboOtpPad {
@@ -1654,14 +1669,14 @@ fn encode_vote(
     voter_id: u32,
     height: u64,
     view: u64,
-    block_tag: &[u8; 16],
+    block_tag: &[u8; 32],
 ) -> [u8; VOTE_PAYLOAD_LEN] {
     let mut buf = [0u8; VOTE_PAYLOAD_LEN];
     buf[0] = kind as u8;
     buf[4..8].copy_from_slice(&voter_id.to_le_bytes());
     buf[8..16].copy_from_slice(&height.to_le_bytes());
     buf[16..24].copy_from_slice(&view.to_le_bytes());
-    buf[24..40].copy_from_slice(block_tag);
+    buf[24..56].copy_from_slice(block_tag);
     buf
 }
 
@@ -1672,7 +1687,7 @@ fn decode_and_check_vote(
     expected_voter: u32,
     expected_height: u64,
     expected_view: u64,
-    expected_tag: &[u8; 16],
+    expected_tag: &[u8; 32],
 ) -> bool {
     if buf[0] != expected_kind as u8 {
         return false;
@@ -1680,12 +1695,12 @@ fn decode_and_check_vote(
     let voter = u32::from_le_bytes(buf[4..8].try_into().unwrap());
     let height = u64::from_le_bytes(buf[8..16].try_into().unwrap());
     let view = u64::from_le_bytes(buf[16..24].try_into().unwrap());
-    let mut tag = [0u8; 16];
-    tag.copy_from_slice(&buf[24..40]);
+    let mut tag = [0u8; 32];
+    tag.copy_from_slice(&buf[24..56]);
     voter == expected_voter
         && height == expected_height
         && view == expected_view
-        && ct_eq_16(&tag, expected_tag)
+        && ct_eq_32(&tag, expected_tag)
 }
 
 // ============================================================================
@@ -1698,8 +1713,8 @@ pub struct TurboBlockCert {
     pub height: u64,
     pub view: u64,
     pub leader_id: u32,
-    pub prev_tag: [u8; 16],
-    pub block_tag: [u8; 16],
+    pub prev_tag: [u8; 32],
+    pub block_tag: [u8; 32],
     pub tx_count: usize,
     pub commit_voters: [bool; TURBO_NUM_VALIDATORS],
     pub commit_quorum: usize,
@@ -1710,7 +1725,7 @@ pub struct TurboBlockCert {
 pub struct TurboValidatorSnapshot {
     pub validator_id: u32,
     pub height: u64,
-    pub tip_tag: [u8; 16],
+    pub tip_tag: [u8; 32],
     pub balances: Vec<u64>,
     pub last_pages: Vec<u64>,
 }
@@ -1827,10 +1842,10 @@ struct RoundJob {
     height: u64,
     view: u64,
     leader_id: usize,
-    prev_tag: [u8; 16],
+    prev_tag: [u8; 32],
     batch: Arc<[TurboTx]>,
-    /// Optional Byzantine forged block seal for adversarial testing.
-    forced_block_tag: Option<[u8; 16]>,
+    /// Optional Byzantine forged block commitment tag for adversarial testing.
+    forced_block_tag: Option<[u8; 32]>,
 }
 
 /// Per-validator key replenishment payload for dynamic view changes & vote deck refills (H-07/C-26).
@@ -1858,8 +1873,8 @@ struct ClusterShared {
     /// Current command payload (disjoint write/read via `cmd_gen` & `worker_done`).
     cmd: SyncSlot<ClusterCommand>,
 
-    /// Published deterministic public block commitment tag for the current generation.
-    leader_tag: SyncSlot<[u8; 16]>,
+    /// Published deterministic public 256-bit block commitment tag for the current generation (H-23).
+    leader_tag: SyncSlot<[u8; 32]>,
     /// Published per-follower directed CW seals `[peer]` computed by the designated leader (C-26).
     leader_peer_seals: SyncSlot<[[u8; 16]; TURBO_NUM_VALIDATORS]>,
     /// `1` if leader successfully published `leader_tag`, `0` if leader errored before sealing.
@@ -1893,7 +1908,7 @@ impl ClusterShared {
         Self {
             cmd_gen: AlignedAtomicU64::new(0),
             cmd: SyncSlot::new(ClusterCommand::Idle),
-            leader_tag: SyncSlot::new([0u8; 16]),
+            leader_tag: SyncSlot::new([0u8; 32]),
             leader_peer_seals: SyncSlot::new([[0u8; 16]; TURBO_NUM_VALIDATORS]),
             leader_tag_ok: AlignedAtomicU32::new(0),
             leader_tag_gen: AlignedAtomicU64::new(0),
@@ -2012,7 +2027,7 @@ impl PersistentValidator {
 
         let mut local_err: Option<TurboExpressError> = None;
         let mut staged = false;
-        let mut proposed_tag = [0u8; 16];
+        let mut proposed_tag = [0u8; 32];
         let mut prepare_out = [None; TURBO_NUM_VALIDATORS];
 
         // --------------------------------------------------------------------
@@ -2033,7 +2048,9 @@ impl PersistentValidator {
                     let mut peer_seals = [[0u8; 16]; TURBO_NUM_VALIDATORS];
                     if let Some(forged) = job.forced_block_tag {
                         proposed_tag = forged;
-                        peer_seals = [forged; TURBO_NUM_VALIDATORS];
+                        let mut forged_seal = [0u8; 16];
+                        forged_seal.copy_from_slice(&forged[..16]);
+                        peer_seals = [forged_seal; TURBO_NUM_VALIDATORS];
                     } else {
                         proposed_tag = public_tag;
                         for (peer, key_opt) in out_keys.into_iter().enumerate() {
@@ -2122,7 +2139,7 @@ impl PersistentValidator {
                         proposed_tag = unsafe { *shared.leader_tag.0.get() };
                         let my_peer_seal = unsafe { (*shared.leader_peer_seals.0.get())[me] };
                         if !ct_eq_16(&computed_seal, &my_peer_seal)
-                            || !ct_eq_16(&expected_public_tag, &proposed_tag)
+                            || !ct_eq_32(&expected_public_tag, &proposed_tag)
                         {
                             if staged {
                                 self.ledger.abort_staged();
@@ -2337,7 +2354,7 @@ pub struct TurboExpressCluster {
     handles: Vec<JoinHandle<()>>,
     next_gen: u64,
     height: u64,
-    tip_tag: [u8; 16],
+    tip_tag: [u8; 32],
     current_view: u64,
     provisioned_blocks: usize,
     /// Per-validator independent sender verifier keys kept in client-signing keyring so
@@ -2561,9 +2578,9 @@ impl TurboExpressCluster {
         self.height
     }
 
-    /// Current finalized chain integrity tip tag.
+    /// Current finalized chain integrity tip tag (full 256-bit SHA3-256 digest, H-23).
     #[inline]
-    pub fn tip_tag(&self) -> [u8; 16] {
+    pub fn tip_tag(&self) -> [u8; 32] {
         self.tip_tag
     }
 
@@ -2633,7 +2650,7 @@ impl TurboExpressCluster {
     pub fn commit_batch_with_forged_seal(
         &mut self,
         batch: Arc<[TurboTx]>,
-        forged_tag: [u8; 16],
+        forged_tag: [u8; 32],
     ) -> Result<TurboBlockCert, TurboExpressError> {
         self.commit_batch_internal(batch, Some(forged_tag))
     }
@@ -2641,7 +2658,7 @@ impl TurboExpressCluster {
     fn commit_batch_internal(
         &mut self,
         batch: Arc<[TurboTx]>,
-        forced_block_tag: Option<[u8; 16]>,
+        forced_block_tag: Option<[u8; 32]>,
     ) -> Result<TurboBlockCert, TurboExpressError> {
         if self.handles.is_empty() {
             return Err(TurboExpressError::ClusterShutdown);
@@ -2815,13 +2832,17 @@ impl Drop for TurboExpressCluster {
 /// Real measured throughput metrics from [`run_turbo_express_bench`].
 #[derive(Debug, Clone)]
 pub struct TurboExpressBench {
-    /// Finalized 4-validator 2-phase BFT throughput in transactions per second.
+    /// Finalized 4-validator 2-phase BFT execution throughput in tx/s (excl. batch prep/signing).
     pub express_tps: f64,
+    /// Combined throughput including batch creation + split-verifier signing prep (B-02).
+    pub combined_prep_exec_tps: f64,
+    /// Wall-clock duration of batch creation + per-sender split-verifier signing prep in seconds.
+    pub prep_secs: f64,
     /// Total transactions finalized across all 4 persistent BFT validators.
     pub total_txs: usize,
     /// Total BFT blocks finalized.
     pub blocks: usize,
-    /// Wall-clock duration in seconds.
+    /// Wall-clock duration of the timed execution loop in seconds.
     pub elapsed_secs: f64,
     /// Average wall-clock finality latency per block in milliseconds.
     pub ms_per_block: f64,
@@ -2831,15 +2852,23 @@ impl fmt::Display for TurboExpressBench {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "TurboExpress 4-Val In-Process Shared-Memory BFT Microbench (zero TCP/disk; per-sender auth + directed CW seals): {:.0} tx/s ({} txs across {} blocks in {:.4}s, {:.3} ms/block)",
-            self.express_tps, self.total_txs, self.blocks, self.elapsed_secs, self.ms_per_block
+            "TurboExpress 4-Val In-Process Shared-Memory BFT Microbench (zero TCP/disk; 88B signed txs + directed CW seals): {:.0} tx/s exec-only ({} txs across {} blocks in {:.4}s, {:.3} ms/block) | {:.0} tx/s prep+exec (prep {:.4}s)",
+            self.express_tps,
+            self.total_txs,
+            self.blocks,
+            self.elapsed_secs,
+            self.ms_per_block,
+            self.combined_prep_exec_tps,
+            self.prep_secs
         )
     }
 }
 
 /// Run an in-process shared-memory microbenchmark (B-06: zero TCP sockets, zero disk persistence)
-/// finalizing 50 blocks x 10,000 signed txs = 500,000 txs across 4 persistent validator threads
-/// with per-sender split-verifier auth, directed CW block seals, and 24 pairwise OTP+CW votes/block.
+/// reporting BOTH execution-only and combined `prep + exec` throughput (B-02), finalizing
+/// 50 blocks x 10,000 signed txs = 500,000 txs across 4 persistent validator threads
+/// with per-sender split-verifier auth, directed CW block seals, full 256-bit block tags,
+/// and 24 pairwise OTP+CW votes/block.
 pub fn run_turbo_express_bench() -> TurboExpressBench {
     let num_accounts = 2_000usize;
     let blocks = 50usize;
@@ -2849,7 +2878,8 @@ pub fn run_turbo_express_bench() -> TurboExpressBench {
     let initial_balances = vec![10_000_000u64; num_accounts];
     let mut cluster = TurboExpressCluster::new(initial_balances, blocks + 4);
 
-    // Pre-build 50 valid signed zero-copy Arc<[TurboTx]> batches with strictly monotonic page_ids.
+    // Pre-build 50 valid signed zero-copy Arc<[TurboTx]> batches with strictly monotonic page_ids (timed for B-02).
+    let prep_start = Instant::now();
     let mut next_page = vec![1u64; num_accounts];
     let mut batches: Vec<Arc<[TurboTx]>> = Vec::with_capacity(blocks);
     for b in 0..blocks {
@@ -2865,6 +2895,7 @@ pub fn run_turbo_express_bench() -> TurboExpressBench {
         }
         batches.push(Arc::from(txs));
     }
+    let prep_secs = prep_start.elapsed().as_secs_f64().max(1e-9);
 
     // Warm up the 4 persistent OS validator threads so they are scheduled on physical cores.
     let _ = cluster.all_validator_snapshots();
@@ -2878,12 +2909,15 @@ pub fn run_turbo_express_bench() -> TurboExpressBench {
     }
     let elapsed_secs = start.elapsed().as_secs_f64().max(1e-9);
     let express_tps = (total_txs as f64) / elapsed_secs;
+    let combined_prep_exec_tps = (total_txs as f64) / (prep_secs + elapsed_secs);
     let ms_per_block = (elapsed_secs * 1_000.0) / (blocks as f64);
 
     assert_eq!(cluster.height(), blocks as u64);
 
     TurboExpressBench {
         express_tps,
+        combined_prep_exec_tps,
+        prep_secs,
         total_txs,
         blocks,
         elapsed_secs,
@@ -2903,15 +2937,19 @@ mod tests {
     fn reference_horner_seal(
         r: u128,
         s: u128,
-        prev_tag: &[u8; 16],
+        prev_tag: &[u8; 32],
         height: u64,
         view: u64,
         leader_id: u32,
         txs: &[TurboTx],
     ) -> [u8; 16] {
-        let prev_lo = u64::from_le_bytes(prev_tag[0..8].try_into().unwrap()) as u128;
-        let prev_hi = u64::from_le_bytes(prev_tag[8..16].try_into().unwrap()) as u128;
-        let mut acc = add_mod(mul_mod(prev_lo, r), prev_hi);
+        let p0 = u64::from_le_bytes(prev_tag[0..8].try_into().unwrap()) as u128;
+        let p1 = u64::from_le_bytes(prev_tag[8..16].try_into().unwrap()) as u128;
+        let p2 = u64::from_le_bytes(prev_tag[16..24].try_into().unwrap()) as u128;
+        let p3 = u64::from_le_bytes(prev_tag[24..32].try_into().unwrap()) as u128;
+        let mut acc = add_mod(mul_mod(p0, r), p1);
+        acc = add_mod(mul_mod(acc, r), p2);
+        acc = add_mod(mul_mod(acc, r), p3);
         acc = add_mod(mul_mod(acc, r), height as u128);
         acc = add_mod(mul_mod(acc, r), view as u128);
         acc = add_mod(mul_mod(acc, r), leader_id as u128);
@@ -2952,7 +2990,7 @@ mod tests {
 
         // Verify 4-way & AVX-512IFMA 8-way CW block seals match textbook serial Horner bit-for-bit
         // across every remainder class (0..3 mod 4) and large batches.
-        let prev_tag = [0xABu8; 16];
+        let prev_tag = [0xABu8; 32];
         for len in [0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 63, 64, 65, 257] {
             let txs: Vec<TurboTx> = (0..len as u32)
                 .map(|i| {
@@ -2990,7 +3028,8 @@ mod tests {
         follower_mp.insert_batch(&txs[..997]).unwrap();
 
         let (seal_key, verify_key) = TurboCwKey::generate_directed_pair();
-        let compact = leader_mp.build_compact_batch(1, 0, 1, TURBO_GENESIS_TAG, &txs, seal_key);
+        let (compact, cw_seal) =
+            leader_mp.build_compact_batch(1, 0, 1, TURBO_GENESIS_TAG, &txs, seal_key);
 
         // Wire roundtrip & bandwidth reduction.
         let wire = compact.to_bytes();
@@ -3002,7 +3041,7 @@ mod tests {
             decoded.bandwidth_ratio()
         );
 
-        // 3 mempool misses reported cleanly -> patched -> 4-way CW seal matches!
+        // 3 mempool misses reported cleanly -> patched -> 256-bit block tag & 4-way CW seal match!
         let mut reconstructed = Vec::new();
         let missing = follower_mp
             .reconstruct_batch(&decoded, &mut reconstructed)
@@ -3017,9 +3056,12 @@ mod tests {
             .unwrap();
         assert_eq!(reconstructed, txs);
 
+        let expected_public =
+            compute_turbo_public_block_tag(&TURBO_GENESIS_TAG, 1, 0, 1, &reconstructed);
+        assert!(ct_eq_32(&expected_public, &decoded.block_tag));
         let computed =
             seal_tx_batch_4way(verify_key, &TURBO_GENESIS_TAG, 1, 0, 1, &reconstructed);
-        assert!(ct_eq_16(&computed, &decoded.block_tag));
+        assert!(ct_eq_16(&computed, &cw_seal));
 
         // 100% mempool hit succeeds immediately.
         let mut full_hit = Vec::new();
@@ -3193,11 +3235,11 @@ mod tests {
         assert_eq!(cert1.height, 1);
         let pre_snaps = cluster.all_validator_snapshots();
 
-        // Byzantine leader proposes a valid transaction batch paired with a FORGED 16-byte CW seal!
+        // Byzantine leader proposes a valid transaction batch paired with a FORGED 32-byte block tag / CW seal!
         let mut b2_arr = [TurboTx::new(0, 1, 50, 2), TurboTx::new(4, 5, 75, 1)];
         cluster.sign_txs(&mut b2_arr).unwrap();
         let b2 = Arc::from(b2_arr);
-        let forged_tag = [0xDEu8; 16];
+        let forged_tag = [0xDEu8; 32];
         let err = cluster
             .commit_batch_with_forged_seal(Arc::clone(&b2), forged_tag)
             .expect_err("forged Carter-Wegman block seal must be rejected");
@@ -3229,6 +3271,8 @@ mod tests {
         assert_eq!(bench.blocks, 50);
         assert_eq!(bench.total_txs, 500_000);
         assert!(bench.express_tps > 200_000.0);
+        assert!(bench.combined_prep_exec_tps > 0.0 && bench.combined_prep_exec_tps <= bench.express_tps);
+        assert!(bench.prep_secs > 0.0);
         assert!(bench.elapsed_secs > 0.0);
         assert!(bench.ms_per_block > 0.0);
     }
@@ -3256,7 +3300,7 @@ mod tests {
             view: 0,
             leader_id: 0,
             prev_tag: TURBO_GENESIS_TAG,
-            block_tag: [0u8; 16],
+            block_tag: [0u8; 32],
             short_ids: vec![],
             prefilled_txs: vec![(99, TurboTx::new(0, 1, 10, 1))],
         };
@@ -3267,7 +3311,7 @@ mod tests {
             view: 0,
             leader_id: 0,
             prev_tag: TURBO_GENESIS_TAG,
-            block_tag: [0u8; 16],
+            block_tag: [0u8; 32],
             short_ids: vec![],
             prefilled_txs: vec![
                 (0, TurboTx::new(0, 1, 10, 1)),
@@ -3282,7 +3326,8 @@ mod tests {
         // 1. Crafted overflowing compact batch counts must return InvalidEncoding without panic.
         let mut malformed = vec![0u8; TURBO_COMPACT_HEADER_SIZE + 4];
         malformed[20..24].copy_from_slice(&u32::MAX.to_le_bytes());
-        malformed[56..60].copy_from_slice(&u32::MAX.to_le_bytes());
+        malformed[TURBO_COMPACT_HEADER_SIZE..TURBO_COMPACT_HEADER_SIZE + 4]
+            .copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(matches!(
             TurboCompactBatch::from_bytes(&malformed),
             Err(TurboExpressError::InvalidEncoding(_))
@@ -3301,7 +3346,7 @@ mod tests {
             view: 0,
             leader_id: 0,
             prev_tag: TURBO_GENESIS_TAG,
-            block_tag: [0u8; 16],
+            block_tag: [0u8; 32],
             short_ids: vec![key.short_id(&tx1), key.short_id(&tx2)],
             prefilled_txs: vec![(0, tx0)],
         };
@@ -3329,7 +3374,7 @@ mod tests {
                 cluster.sign_txs(&mut fb).unwrap();
                 let forged_batch = Arc::from(fb);
                 assert_eq!(
-                    cluster.commit_batch_with_forged_seal(forged_batch, [0xAAu8; 16]),
+                    cluster.commit_batch_with_forged_seal(forged_batch, [0xAAu8; 32]),
                     Err(TurboExpressError::InvalidBlockSeal { height: h })
                 );
             }
@@ -3384,14 +3429,14 @@ mod tests {
         let recomputed = seal_tx_batch_4way(k_verify, &TURBO_GENESIS_TAG, 1, 0, 1, &[forged_tx]);
         assert!(!ct_eq_16(&recomputed, &forged_tag));
 
-        // C-01: Zero-key encrypted vote MAC forgery on last 8 bytes ct[32..40] MUST fail!
+        // C-01: Zero-key encrypted vote MAC forgery on last 8 bytes ct[48..56] MUST fail!
         let (mut out_d, mut in_d) = TurboLinkDeck::create_pair(4);
-        let pt = encode_vote(TurboVoteKind::Prepare, 0, 1, 0, &[0x22; 16]);
+        let pt = encode_vote(TurboVoteKind::Prepare, 0, 1, 0, &[0x22; 32]);
         let mut frame = out_d.seal_vote(0, 1, &pt).unwrap();
-        let w4_old = u64::from_le_bytes(frame.ciphertext[32..40].try_into().unwrap()) as u128;
-        frame.ciphertext[32] ^= 1;
-        let w4_new = u64::from_le_bytes(frame.ciphertext[32..40].try_into().unwrap()) as u128;
-        let delta_v = crate::field::sub_mod(w4_new, w4_old);
+        let w_last_old = u64::from_le_bytes(frame.ciphertext[48..56].try_into().unwrap()) as u128;
+        frame.ciphertext[48] ^= 1;
+        let w_last_new = u64::from_le_bytes(frame.ciphertext[48..56].try_into().unwrap()) as u128;
+        let delta_v = crate::field::sub_mod(w_last_new, w_last_old);
         frame.tag = add_mod(u128::from_le_bytes(frame.tag), delta_v).to_le_bytes();
         assert_eq!(
             in_d.open_vote(&frame, 0, 1),
@@ -3431,7 +3476,7 @@ mod tests {
         for _ in 0..8 {
             assert!(
                 cluster
-                    .commit_batch_with_forged_seal(Arc::clone(&good_arc), [0xCC; 16])
+                    .commit_batch_with_forged_seal(Arc::clone(&good_arc), [0xCC; 32])
                     .is_err()
             );
         }
@@ -3440,6 +3485,8 @@ mod tests {
             .commit_batch(good_arc)
             .expect("H-07: TurboExpressCluster must remain live after > 4 failed views");
         assert_eq!(cert.height, 1);
+        assert_eq!(cert.block_tag.len(), 32);
+        assert_ne!(cert.block_tag[16..32], [0u8; 16]);
         assert_eq!(cluster.validator_snapshot(0).balances[1], 10_050);
     }
 }

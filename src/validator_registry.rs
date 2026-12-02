@@ -425,10 +425,15 @@ impl ValidatorRegistry {
             )));
         }
 
-        // H-23: Register in TokenomicsEngine with Probation status (0 voting power & 0 rewards
-        // until promoted to ActiveCore!).
+        // H-23 / H-27: Register in TokenomicsEngine with Probation status (0 voting power & 0
+        // rewards until promoted to ActiveCore!) and exact probation_end_epoch matching policy.
         tokenomics
-            .register_validator_probation(vid, tx.bond_amount)
+            .register_validator_probation_at_epoch(
+                vid,
+                tx.bond_amount,
+                self.current_epoch,
+                self.bond_policy.outer_pool_probation_epochs,
+            )
             .map_err(|e| RegistryError::TokenomicsError(e.to_string()))?;
 
         self.records.insert(
@@ -843,7 +848,7 @@ impl ValidatorRegistry {
             staged.rotate_epoch_committee_internal(beacon, locked_prev_header_hash, Some(tokenomics))?;
         for &vid in &receipt.promoted_to_core {
             tokenomics
-                .promote_validator_from_probation(vid)
+                .promote_validator_from_probation_at_epoch(vid, receipt.epoch)
                 .map_err(|e| RegistryError::TokenomicsError(e.to_string()))?;
         }
         *self = staged;
@@ -939,8 +944,14 @@ impl ValidatorRegistry {
         }
         let mut activated = Vec::with_capacity(plan.reconstituted_committee.len());
         for &vid in &plan.reconstituted_committee {
+            let eff_epoch = recovery_epoch.max(
+                tokenomics
+                    .vault(vid)
+                    .map(|v| v.probation_end_epoch)
+                    .unwrap_or(0),
+            );
             tokenomics
-                .promote_validator_from_probation(vid)
+                .promote_validator_from_probation_at_epoch(vid, eff_epoch)
                 .map_err(|e| RegistryError::TokenomicsError(e.to_string()))?;
             if let Some(rec) = self.records.get_mut(&vid) {
                 rec.lifecycle = ValidatorLifecycle::ActiveCore {

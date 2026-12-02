@@ -328,10 +328,12 @@ fn extract_delta_sum_merkle_path(
 pub enum DeltaSumMerkleFraud {
     /// Root sum is non-zero (`root.sum != 0`) or committed count mismatches `net_delta_count` (261 B total!).
     RootViolation { root: DeltaSumNode },
-    /// A single leaf violates `net_delta != 0` or `|net_delta| <= MAX_ABS_NET_DELTA` (O(log N) path).
+    /// A single leaf violates `net_delta != 0`, `|net_delta| <= MAX_ABS_NET_DELTA`, OR its
+    /// committed `claimed_leaf` metadata (`sum`, `min_acct`, `max_acct`, `count`) disagrees with `leaf` (C-06).
     LeafViolation {
         leaf_index: u32,
         leaf: AccountNetDelta,
+        claimed_leaf: DeltaSumNode,
         path: Vec<(bool, DeltaSumNode)>,
     },
     /// Two sibling subtrees violate strictly increasing `account_id` order (`left.max_acct >= right.min_acct`).
@@ -340,13 +342,16 @@ pub enum DeltaSumMerkleFraud {
         right: DeltaSumNode,
         path: Vec<(bool, DeltaSumNode)>,
     },
-    /// An internal node's claimed sum disagrees with `left.sum + right.sum` (or overflows `i128`).
-    InternalSumViolation {
+    /// An internal node's claimed metadata (`sum`, `min_acct`, `max_acct`, `count`, or strict
+    /// account ordering `left.max_acct < right.min_acct`) disagrees with `(left, right)` (C-06).
+    InternalNodeViolation {
         claimed_parent: DeltaSumNode,
         left: DeltaSumNode,
         right: DeltaSumNode,
         path: Vec<(bool, DeltaSumNode)>,
     },
+    /// Header commits to `VRNM_DELTA_SUM_EMPTY_V3` while claiming `net_delta_count != 0` (C-06).
+    EmptyCountMismatch,
 }
 
 /// Compute the canonical 32-byte Merkle Sum Tree root over `deltas` (C-28).
@@ -1368,7 +1373,9 @@ fn walk_delta_sum_path(
         } else {
             (sib, cur)
         };
-        if left.sum.checked_add(right.sum).is_none() {
+        if left.sum.checked_add(right.sum).is_none()
+            || left.count.checked_add(right.count).is_none()
+        {
             overflowed = true;
         }
         cur = combine_delta_sum_nodes(&left, &right);
@@ -1395,9 +1402,12 @@ impl ShardDeltaFraudProof {
                     "empty deltas with net_delta_count == 0 demonstrate no fraud",
                 ));
             }
-            return Err(FractalMeshError::InvalidCheckpointHeader(
-                "empty deltas mismatch non-zero net_delta_count",
-            ));
+            return Ok(Self {
+                bad_header,
+                claimed_supply_sum_mod_p: 0,
+                sample_deltas: Vec::new(),
+                merkle_sum_proof: Some(DeltaSumMerkleFraud::EmptyCountMismatch),
+            });
         }
 
         let levels = build_delta_sum_tree_levels(deltas);
@@ -1413,7 +1423,40 @@ impl ShardDeltaFraudProof {
             });
         }
 
-        // 2. Check for any invalid leaf (zero delta or out-of-bounds |net_delta| > MAX_ABS_NET_DELTA).
+        // 2. Check for any internal node with non-canonical account order OR metadata violation
+        // (checked top-down so the highest violating node always has an honest ancestor path, C-06).
+        for lvl in (0..levels.len().saturating_sub(1)).rev() {
+            let level = &levels[lvl];
+            let mut idx = 0usize;
+            while idx + 1 < level.len() {
+                let left = level[idx];
+                let right = level[idx + 1];
+                let parent_pos = idx / 2;
+                let parent = levels[lvl + 1][parent_pos];
+                let path = extract_delta_sum_merkle_path(&levels, lvl + 1, parent_pos);
+                let bad_internal = left.sum.checked_add(right.sum) != Some(parent.sum)
+                    || parent.min_acct != left.min_acct
+                    || parent.max_acct != right.max_acct
+                    || left.count.checked_add(right.count) != Some(parent.count)
+                    || left.max_acct >= right.min_acct;
+                if bad_internal {
+                    return Ok(Self {
+                        bad_header,
+                        claimed_supply_sum_mod_p: 0,
+                        sample_deltas: Vec::new(),
+                        merkle_sum_proof: Some(DeltaSumMerkleFraud::InternalNodeViolation {
+                            claimed_parent: parent,
+                            left,
+                            right,
+                            path,
+                        }),
+                    });
+                }
+                idx += 2;
+            }
+        }
+
+        // 3. Check for any invalid leaf (zero delta or out-of-bounds |net_delta| > MAX_ABS_NET_DELTA).
         for (i, d) in deltas.iter().enumerate() {
             if d.net_delta == 0
                 || d.net_delta.unsigned_abs() > (MAX_ABS_NET_DELTA as u128)
@@ -1427,48 +1470,10 @@ impl ShardDeltaFraudProof {
                     merkle_sum_proof: Some(DeltaSumMerkleFraud::LeafViolation {
                         leaf_index: i as u32,
                         leaf: *d,
+                        claimed_leaf: levels[0][i],
                         path,
                     }),
                 });
-            }
-        }
-
-        // 3. Check for any internal node with non-canonical account order OR i128 sum overflow!
-        for lvl in 0..levels.len().saturating_sub(1) {
-            let level = &levels[lvl];
-            let mut idx = 0usize;
-            while idx + 1 < level.len() {
-                let left = level[idx];
-                let right = level[idx + 1];
-                let parent_pos = idx / 2;
-                let parent = levels[lvl + 1][parent_pos];
-                let path = extract_delta_sum_merkle_path(&levels, lvl + 1, parent_pos);
-                if left.max_acct >= right.min_acct {
-                    return Ok(Self {
-                        bad_header,
-                        claimed_supply_sum_mod_p: 0,
-                        sample_deltas: Vec::new(),
-                        merkle_sum_proof: Some(DeltaSumMerkleFraud::OrderViolation {
-                            left,
-                            right,
-                            path,
-                        }),
-                    });
-                }
-                if left.sum.checked_add(right.sum) != Some(parent.sum) {
-                    return Ok(Self {
-                        bad_header,
-                        claimed_supply_sum_mod_p: u128::MAX,
-                        sample_deltas: Vec::new(),
-                        merkle_sum_proof: Some(DeltaSumMerkleFraud::InternalSumViolation {
-                            claimed_parent: parent,
-                            left,
-                            right,
-                            path,
-                        }),
-                    });
-                }
-                idx += 2;
             }
         }
 
@@ -1495,12 +1500,14 @@ impl ShardDeltaFraudProof {
                 DeltaSumMerkleFraud::LeafViolation {
                     leaf_index,
                     leaf,
+                    claimed_leaf,
                     path,
                 } => {
                     out.push(1);
                     out.extend_from_slice(&leaf_index.to_le_bytes());
                     out.extend_from_slice(&leaf.account_id.to_le_bytes());
                     out.extend_from_slice(&leaf.net_delta.to_le_bytes());
+                    out.extend_from_slice(&claimed_leaf.to_bytes());
                     encode_merkle_path(path, &mut out);
                 }
                 DeltaSumMerkleFraud::OrderViolation { left, right, path } => {
@@ -1509,7 +1516,7 @@ impl ShardDeltaFraudProof {
                     out.extend_from_slice(&right.to_bytes());
                     encode_merkle_path(path, &mut out);
                 }
-                DeltaSumMerkleFraud::InternalSumViolation {
+                DeltaSumMerkleFraud::InternalNodeViolation {
                     claimed_parent,
                     left,
                     right,
@@ -1520,6 +1527,9 @@ impl ShardDeltaFraudProof {
                     out.extend_from_slice(&left.to_bytes());
                     out.extend_from_slice(&right.to_bytes());
                     encode_merkle_path(path, &mut out);
+                }
+                DeltaSumMerkleFraud::EmptyCountMismatch => {
+                    out.push(4);
                 }
             }
             if out.len() > MAX_COMPACT_SHARD_FRAUD_BYTES {
@@ -1590,7 +1600,7 @@ impl ShardDeltaFraudProof {
                     DeltaSumMerkleFraud::RootViolation { root }
                 }
                 1 => {
-                    if off + 24 > bytes.len() {
+                    if off + 24 + DeltaSumNode::WIRE_LEN > bytes.len() {
                         return Err(FractalMeshError::InvalidCheckpointHeader(
                             "truncated SDFM LeafViolation",
                         ));
@@ -1599,6 +1609,9 @@ impl ShardDeltaFraudProof {
                     let account_id = u32::from_le_bytes(bytes[off + 4..off + 8].try_into().unwrap());
                     let net_delta = i128::from_le_bytes(bytes[off + 8..off + 24].try_into().unwrap());
                     off += 24;
+                    let claimed_leaf =
+                        DeltaSumNode::from_bytes(&bytes[off..off + DeltaSumNode::WIRE_LEN])?;
+                    off += DeltaSumNode::WIRE_LEN;
                     let path = decode_merkle_path(bytes, &mut off)?;
                     if off != bytes.len() {
                         return Err(FractalMeshError::InvalidCheckpointHeader(
@@ -1611,6 +1624,7 @@ impl ShardDeltaFraudProof {
                             account_id,
                             net_delta,
                         },
+                        claimed_leaf,
                         path,
                     }
                 }
@@ -1635,7 +1649,7 @@ impl ShardDeltaFraudProof {
                 3 => {
                     if off + DeltaSumNode::WIRE_LEN * 3 > bytes.len() {
                         return Err(FractalMeshError::InvalidCheckpointHeader(
-                            "truncated SDFM InternalSumViolation",
+                            "truncated SDFM InternalNodeViolation",
                         ));
                     }
                     let claimed_parent =
@@ -1648,15 +1662,23 @@ impl ShardDeltaFraudProof {
                     let path = decode_merkle_path(bytes, &mut off)?;
                     if off != bytes.len() {
                         return Err(FractalMeshError::InvalidCheckpointHeader(
-                            "trailing bytes in SDFM InternalSumViolation",
+                            "trailing bytes in SDFM InternalNodeViolation",
                         ));
                     }
-                    DeltaSumMerkleFraud::InternalSumViolation {
+                    DeltaSumMerkleFraud::InternalNodeViolation {
                         claimed_parent,
                         left,
                         right,
                         path,
                     }
+                }
+                4 => {
+                    if off != bytes.len() {
+                        return Err(FractalMeshError::InvalidCheckpointHeader(
+                            "trailing bytes in SDFM EmptyCountMismatch",
+                        ));
+                    }
+                    DeltaSumMerkleFraud::EmptyCountMismatch
                 }
                 _ => {
                     return Err(FractalMeshError::InvalidCheckpointHeader(
@@ -1737,17 +1759,20 @@ impl ShardDeltaFraudProof {
                 DeltaSumMerkleFraud::LeafViolation {
                     leaf_index,
                     leaf,
+                    claimed_leaf,
                     path,
                 } => {
-                    let leaf_node = DeltaSumNode {
-                        hash: hash_delta_sum_leaf(*leaf_index, leaf.account_id, leaf.net_delta),
-                        sum: leaf.net_delta,
-                        min_acct: leaf.account_id,
-                        max_acct: leaf.account_id,
-                        count: 1,
-                    };
-                    let (root, _ovf) = walk_delta_sum_path(leaf_node, path);
-                    if !ct_eq_bytes(&hash_delta_sum_root(&root), &self.bad_header.delta_cw_digest) {
+                    let expected_leaf_hash =
+                        hash_delta_sum_leaf(*leaf_index, leaf.account_id, leaf.net_delta);
+                    if !ct_eq_bytes(&expected_leaf_hash, &claimed_leaf.hash) {
+                        return Err(FractalMeshError::InvalidCheckpointHeader(
+                            "SDFM LeafViolation claimed_leaf.hash mismatches leaf preimage",
+                        ));
+                    }
+                    let (root, ovf) = walk_delta_sum_path(*claimed_leaf, path);
+                    if ovf
+                        || !ct_eq_bytes(&hash_delta_sum_root(&root), &self.bad_header.delta_cw_digest)
+                    {
                         return Err(FractalMeshError::InvalidCheckpointHeader(
                             "SDFM LeafViolation Merkle path does not match bad_header.delta_cw_digest",
                         ));
@@ -1755,17 +1780,30 @@ impl ShardDeltaFraudProof {
                     let bad_leaf = leaf.net_delta == 0
                         || leaf.net_delta.unsigned_abs() > (MAX_ABS_NET_DELTA as u128)
                         || leaf.net_delta.unsigned_abs() >= PRIME_P;
-                    if !bad_leaf {
+                    let bad_metadata = claimed_leaf.sum != leaf.net_delta
+                        || claimed_leaf.min_acct != leaf.account_id
+                        || claimed_leaf.max_acct != leaf.account_id
+                        || claimed_leaf.count != 1;
+                    if !bad_leaf && !bad_metadata {
                         return Err(FractalMeshError::InvalidCheckpointHeader(
-                            "SDFM LeafViolation leaf is valid; no fraud proven",
+                            "SDFM LeafViolation leaf and metadata are valid; no fraud proven",
                         ));
                     }
                     Ok(())
                 }
                 DeltaSumMerkleFraud::OrderViolation { left, right, path } => {
+                    if left.sum.checked_add(right.sum).is_none()
+                        || left.count.checked_add(right.count).is_none()
+                    {
+                        return Err(FractalMeshError::InvalidCheckpointHeader(
+                            "SDFM OrderViolation parent overflows (use InternalNodeViolation)",
+                        ));
+                    }
                     let parent = combine_delta_sum_nodes(left, right);
-                    let (root, _ovf) = walk_delta_sum_path(parent, path);
-                    if !ct_eq_bytes(&hash_delta_sum_root(&root), &self.bad_header.delta_cw_digest) {
+                    let (root, ovf) = walk_delta_sum_path(parent, path);
+                    if ovf
+                        || !ct_eq_bytes(&hash_delta_sum_root(&root), &self.bad_header.delta_cw_digest)
+                    {
                         return Err(FractalMeshError::InvalidCheckpointHeader(
                             "SDFM OrderViolation Merkle path does not match bad_header.delta_cw_digest",
                         ));
@@ -1777,7 +1815,7 @@ impl ShardDeltaFraudProof {
                     }
                     Ok(())
                 }
-                DeltaSumMerkleFraud::InternalSumViolation {
+                DeltaSumMerkleFraud::InternalNodeViolation {
                     claimed_parent,
                     left,
                     right,
@@ -1786,18 +1824,37 @@ impl ShardDeltaFraudProof {
                     let expected_hash = hash_delta_sum_internal(left, right);
                     if !ct_eq_bytes(&expected_hash, &claimed_parent.hash) {
                         return Err(FractalMeshError::InvalidCheckpointHeader(
-                            "SDFM InternalSumViolation children do not match claimed_parent.hash",
+                            "SDFM InternalNodeViolation children do not match claimed_parent.hash",
                         ));
                     }
-                    let (root, _ovf) = walk_delta_sum_path(*claimed_parent, path);
-                    if !ct_eq_bytes(&hash_delta_sum_root(&root), &self.bad_header.delta_cw_digest) {
+                    let (root, ovf) = walk_delta_sum_path(*claimed_parent, path);
+                    if ovf
+                        || !ct_eq_bytes(&hash_delta_sum_root(&root), &self.bad_header.delta_cw_digest)
+                    {
                         return Err(FractalMeshError::InvalidCheckpointHeader(
-                            "SDFM InternalSumViolation path does not match bad_header.delta_cw_digest",
+                            "SDFM InternalNodeViolation path does not match bad_header.delta_cw_digest",
                         ));
                     }
-                    if left.sum.checked_add(right.sum) == Some(claimed_parent.sum) {
+                    let sum_bad = left.sum.checked_add(right.sum) != Some(claimed_parent.sum);
+                    let range_bad = claimed_parent.min_acct != left.min_acct
+                        || claimed_parent.max_acct != right.max_acct;
+                    let count_bad =
+                        left.count.checked_add(right.count) != Some(claimed_parent.count);
+                    let order_bad = left.max_acct >= right.min_acct;
+                    if !sum_bad && !range_bad && !count_bad && !order_bad {
                         return Err(FractalMeshError::InvalidCheckpointHeader(
-                            "SDFM InternalSumViolation sum matches; no fraud proven",
+                            "SDFM InternalNodeViolation metadata is honest; no fraud proven",
+                        ));
+                    }
+                    Ok(())
+                }
+                DeltaSumMerkleFraud::EmptyCountMismatch => {
+                    let empty_digest = sha3_256_domain(b"VRNM_DELTA_SUM_EMPTY_V3", &[]);
+                    if !ct_eq_bytes(&empty_digest, &self.bad_header.delta_cw_digest)
+                        || self.bad_header.net_delta_count == 0
+                    {
+                        return Err(FractalMeshError::InvalidCheckpointHeader(
+                            "SDFM EmptyCountMismatch does not demonstrate fraud",
                         ));
                     }
                     Ok(())
@@ -3606,5 +3663,94 @@ mod tests {
             ),
             "M-12: trailing zero-column padding must be rejected by decode_internal"
         );
+    }
+
+    #[test]
+    fn test_c06_merkle_sum_tree_fraud_catches_metadata_lies_leaf_lies_and_empty_count_mismatch() {
+        let make_hdr = |digest: [u8; 32], count: u32| ShardCheckpointHeader {
+            shard_id: 7,
+            epoch: 12,
+            tx_count: 100,
+            net_delta_count: count,
+            da_k: 4,
+            da_n: 6,
+            flags: 0,
+            prev_root: [0x11; 32],
+            new_root: [0x22; 32],
+            delta_cw_digest: digest,
+            rlc_proof_tag: [0x33; 16],
+            da_root: [0x44; 32],
+            supply_zero_tag: [0u8; 8],
+        };
+
+        // Vector 1: Malicious proposer lies on root.min_acct = 999 while keeping root.sum = 0 & count = 2.
+        let l0 = DeltaSumNode {
+            hash: hash_delta_sum_leaf(0, 1, 1_000_000),
+            sum: 0, // lied leaf sum!
+            min_acct: 1,
+            max_acct: 1,
+            count: 1,
+        };
+        let l1 = DeltaSumNode {
+            hash: hash_delta_sum_leaf(1, 2, 0),
+            sum: 0,
+            min_acct: 2,
+            max_acct: 2,
+            count: 1,
+        };
+        let bad_root = DeltaSumNode {
+            hash: hash_delta_sum_internal(&l0, &l1),
+            sum: 0,
+            min_acct: 999, // lied min_acct!
+            max_acct: 2,
+            count: 2,
+        };
+        let hdr1 = make_hdr(hash_delta_sum_root(&bad_root), 2);
+        let gamma1 = derive_shard_rlc_gamma(&hdr1);
+        let fp1 = ShardDeltaFraudProof {
+            bad_header: hdr1,
+            claimed_supply_sum_mod_p: 0,
+            sample_deltas: Vec::new(),
+            merkle_sum_proof: Some(DeltaSumMerkleFraud::InternalNodeViolation {
+                claimed_parent: bad_root,
+                left: l0,
+                right: l1,
+                path: Vec::new(),
+            }),
+        };
+        let raw1 = fp1.try_to_compact_fraud_bytes().unwrap();
+        let dec1 = ShardDeltaFraudProof::from_compact_fraud_bytes(&raw1).unwrap();
+        assert!(dec1.verify_fraud(gamma1).is_ok(), "C-06: lied internal min_acct MUST be provable");
+
+        // Vector 2: Honest ancestors + lied leaf metadata (hash commits +1_000_000, node claims sum = 0).
+        let honest_root_v2 = combine_delta_sum_nodes(&l0, &l1);
+        let hdr2 = make_hdr(hash_delta_sum_root(&honest_root_v2), 2);
+        let gamma2 = derive_shard_rlc_gamma(&hdr2);
+        let fp2 = ShardDeltaFraudProof {
+            bad_header: hdr2,
+            claimed_supply_sum_mod_p: 0,
+            sample_deltas: Vec::new(),
+            merkle_sum_proof: Some(DeltaSumMerkleFraud::LeafViolation {
+                leaf_index: 0,
+                leaf: AccountNetDelta {
+                    account_id: 1,
+                    net_delta: 1_000_000,
+                },
+                claimed_leaf: l0,
+                path: vec![(true, l1)],
+            }),
+        };
+        let raw2 = fp2.try_to_compact_fraud_bytes().unwrap();
+        let dec2 = ShardDeltaFraudProof::from_compact_fraud_bytes(&raw2).unwrap();
+        assert!(dec2.verify_fraud(gamma2).is_ok(), "C-06: lied leaf metadata sum=0 MUST be provable");
+
+        // Vector 3: Empty-tree digest with net_delta_count > 0 -> EmptyCountMismatch!
+        let empty_digest = sha3_256_domain(b"VRNM_DELTA_SUM_EMPTY_V3", &[]);
+        let hdr3 = make_hdr(empty_digest, 5);
+        let gamma3 = derive_shard_rlc_gamma(&hdr3);
+        let fp3 = ShardDeltaFraudProof::build_compact_merkle_fraud_proof(hdr3, &[]).unwrap();
+        let raw3 = fp3.try_to_compact_fraud_bytes().unwrap();
+        let dec3 = ShardDeltaFraudProof::from_compact_fraud_bytes(&raw3).unwrap();
+        assert!(dec3.verify_fraud(gamma3).is_ok(), "C-06: empty tree with net_delta_count > 0 MUST be provable");
     }
 }

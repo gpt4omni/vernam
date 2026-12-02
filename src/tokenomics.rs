@@ -475,6 +475,9 @@ impl SlashingOffense {
     }
 }
 
+/// Default minimum probation duration in epochs before a probation validator may promote (H-27).
+pub const DEFAULT_PROBATION_EPOCHS: u64 = 1;
+
 /// Bonded validator vault holding a flat, equal security bond (non-plutocratic).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidatorVault {
@@ -496,6 +499,11 @@ pub struct ValidatorVault {
     /// Epoch at which an unbonding validator's bond may be released back to liquid supply.
     /// While `Some(unlock_epoch)`, the bond remains locked in `total_bonded` and 100% slashable.
     pub unbonding_unlock_epoch: Option<u64>,
+    /// True iff this validator was admitted directly as core/genesis or explicitly promoted via
+    /// `promote_validator_from_probation` (H-27: blocks Probation -> Offline/Jailed -> Active bypass).
+    pub promoted_to_core: bool,
+    /// Earliest epoch at which this validator's probation window expires (H-27).
+    pub probation_end_epoch: u64,
 }
 
 impl ValidatorVault {
@@ -785,12 +793,34 @@ impl TokenomicsEngine {
         self.register_validator_with_status(validator_id, bond, ValidatorStatus::Active)
     }
 
-    /// Register a probation validator with zero voting power and zero epoch rewards until promoted (H-23).
+    /// Register a probation validator with zero voting power and zero epoch rewards until promoted (H-23, H-27).
     /// Accepts `bond >= self.config.required_bond` to support `CoreBondPolicy::demand_scaled_bond`.
     pub fn register_validator_probation(
         &mut self,
         validator_id: ValidatorId,
         bond: u64,
+    ) -> Result<&ValidatorVault, TokenomicsError> {
+        self.register_validator_probation_with_duration(validator_id, bond, DEFAULT_PROBATION_EPOCHS)
+    }
+
+    /// Register a probation validator with an explicit probation duration in epochs (H-27).
+    pub fn register_validator_probation_with_duration(
+        &mut self,
+        validator_id: ValidatorId,
+        bond: u64,
+        probation_epochs: u64,
+    ) -> Result<&ValidatorVault, TokenomicsError> {
+        let base_epoch = self.current_epoch;
+        self.register_validator_probation_at_epoch(validator_id, bond, base_epoch, probation_epochs)
+    }
+
+    /// Register a probation validator with an explicit starting epoch and probation duration (H-27).
+    pub fn register_validator_probation_at_epoch(
+        &mut self,
+        validator_id: ValidatorId,
+        bond: u64,
+        effective_epoch: u64,
+        probation_epochs: u64,
     ) -> Result<&ValidatorVault, TokenomicsError> {
         if self.vaults.contains_key(&validator_id) {
             return Err(TokenomicsError::ValidatorAlreadyExists(validator_id));
@@ -816,6 +846,7 @@ impl TokenomicsEngine {
             .checked_sub(bond)
             .ok_or(TokenomicsError::InvariantViolation("liquid_supply underflow"))?;
         self.total_bonded = new_bonded;
+        let base_epoch = effective_epoch.max(self.current_epoch);
         let vault = ValidatorVault {
             validator_id,
             bond,
@@ -826,6 +857,8 @@ impl TokenomicsEngine {
             total_slashed: 0,
             forfeited_current_epoch: false,
             unbonding_unlock_epoch: None,
+            promoted_to_core: false,
+            probation_end_epoch: base_epoch.saturating_add(probation_epochs),
         };
         self.vaults.insert(validator_id, vault);
         Ok(self.vaults.get(&validator_id).expect("just inserted"))
@@ -861,6 +894,7 @@ impl TokenomicsEngine {
             .checked_sub(bond)
             .ok_or(TokenomicsError::InvariantViolation("liquid_supply underflow"))?;
         self.total_bonded = new_bonded;
+        let is_core = initial_status == ValidatorStatus::Active;
         let vault = ValidatorVault {
             validator_id,
             bond,
@@ -871,16 +905,35 @@ impl TokenomicsEngine {
             total_slashed: 0,
             forfeited_current_epoch: false,
             unbonding_unlock_epoch: None,
+            promoted_to_core: is_core,
+            probation_end_epoch: if is_core {
+                0
+            } else {
+                self.current_epoch.saturating_add(DEFAULT_PROBATION_EPOCHS)
+            },
         };
         self.vaults.insert(validator_id, vault);
         Ok(self.vaults.get(&validator_id).expect("just inserted"))
     }
 
-    /// Promote a fully bonded `Probation` validator into `Active` consensus participation (H-23).
+    /// Promote a fully bonded `Probation` validator into `Active` consensus participation (H-23, H-27).
     pub fn promote_validator_from_probation(
         &mut self,
         validator_id: ValidatorId,
     ) -> Result<(), TokenomicsError> {
+        let current_epoch = self.current_epoch;
+        self.promote_validator_from_probation_at_epoch(validator_id, current_epoch)
+    }
+
+    /// Promote a fully bonded `Probation` validator at an explicitly verified consensus `effective_epoch`
+    /// (used by `ValidatorRegistry` epoch rotation where beacon epoch may advance independently of
+    /// `settle_epoch`, while still strictly enforcing `effective_epoch >= vault.probation_end_epoch`, H-27).
+    pub fn promote_validator_from_probation_at_epoch(
+        &mut self,
+        validator_id: ValidatorId,
+        effective_epoch: u64,
+    ) -> Result<(), TokenomicsError> {
+        let current_epoch = effective_epoch.max(self.current_epoch);
         let vault = self
             .vaults
             .get_mut(&validator_id)
@@ -899,6 +952,13 @@ impl TokenomicsEngine {
                 "validator is not eligible for promotion from probation",
             ));
         }
+        if !vault.promoted_to_core && current_epoch < vault.probation_end_epoch {
+            return Err(TokenomicsError::InvalidConfig(
+                "probation period has not elapsed yet",
+            ));
+        }
+        vault.promoted_to_core = true;
+        vault.probation_end_epoch = 0;
         vault.status = ValidatorStatus::Active;
         Ok(())
     }
@@ -908,6 +968,7 @@ impl TokenomicsEngine {
         &mut self,
         validator_id: ValidatorId,
     ) -> Result<(), TokenomicsError> {
+        let current_epoch = self.current_epoch;
         let vault = self
             .vaults
             .get_mut(&validator_id)
@@ -917,6 +978,8 @@ impl TokenomicsEngine {
         }
         if vault.status == ValidatorStatus::Active {
             vault.status = ValidatorStatus::Probation;
+            vault.promoted_to_core = false;
+            vault.probation_end_epoch = current_epoch.saturating_add(DEFAULT_PROBATION_EPOCHS);
         }
         Ok(())
     }
@@ -1000,9 +1063,16 @@ impl TokenomicsEngine {
             .checked_sub(top_up)
             .ok_or(TokenomicsError::InvariantViolation("liquid_supply underflow"))?;
         self.total_bonded = new_bonded;
+        let current_epoch = self.current_epoch;
         let vault = self.vaults.get_mut(&validator_id).expect("checked above");
         vault.bond = new_vault_bond;
-        vault.status = ValidatorStatus::Active;
+        // H-27: Never allow an unpromoted probation validator (or one with current_epoch <
+        // probation_end_epoch) to skip straight to Active via Probation -> Offline/Jailed -> top_up!
+        vault.status = if !vault.promoted_to_core || current_epoch < vault.probation_end_epoch {
+            ValidatorStatus::Probation
+        } else {
+            ValidatorStatus::Active
+        };
         vault.unbonding_unlock_epoch = None;
         Ok(())
     }
@@ -1627,10 +1697,10 @@ impl TokenomicsEngine {
             .fold(0u64, |acc, v| acc.saturating_add(v.voting_power()))
     }
 
-    /// Deterministic binary serialization of the full `TokenomicsEngine` state (H-21).
+    /// Deterministic binary serialization of the full `TokenomicsEngine` state (H-21, H-27).
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(256 + self.vaults.len() * 64);
-        out.extend_from_slice(b"VTOK01");
+        let mut out = Vec::with_capacity(256 + self.vaults.len() * 73);
+        out.extend_from_slice(b"VTOK02");
         out.extend_from_slice(&self.config.required_bond.to_le_bytes());
         out.extend_from_slice(&self.config.fee_schedule.express_fee.to_le_bytes());
         out.extend_from_slice(&self.config.fee_schedule.shielded_fee.to_le_bytes());
@@ -1682,6 +1752,8 @@ impl TokenomicsEngine {
                 }
                 None => out.push(0),
             }
+            out.push(u8::from(v.promoted_to_core));
+            out.extend_from_slice(&v.probation_end_epoch.to_le_bytes());
         }
         out.extend_from_slice(&(self.epoch_contributions.len() as u32).to_le_bytes());
         for (&vid, c) in &self.epoch_contributions {
@@ -1724,9 +1796,12 @@ impl TokenomicsEngine {
             Ok(read_exact(p, 1)?[0])
         };
 
-        if read_exact(&mut pos, 6)? != b"VTOK01" {
-            return Err(TokenomicsError::InvalidConfig("invalid tokenomics magic"));
-        }
+        let magic = read_exact(&mut pos, 6)?;
+        let is_v2 = match magic {
+            b"VTOK02" => true,
+            b"VTOK01" => false,
+            _ => return Err(TokenomicsError::InvalidConfig("invalid tokenomics magic")),
+        };
         let required_bond = read_u64(&mut pos)?;
         let express_fee = read_u64(&mut pos)?;
         let shielded_fee = read_u64(&mut pos)?;
@@ -1800,6 +1875,22 @@ impl TokenomicsEngine {
                 1 => Some(read_u64(&mut pos)?),
                 _ => return Err(TokenomicsError::InvalidConfig("invalid unbonding tag")),
             };
+            let (promoted_to_core, probation_end_epoch) = if is_v2 {
+                let p = match read_u8(&mut pos)? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(TokenomicsError::InvalidConfig("invalid promoted_to_core flag")),
+                };
+                let end_ep = read_u64(&mut pos)?;
+                (p, end_ep)
+            } else {
+                (status != ValidatorStatus::Probation, 0)
+            };
+            if status == ValidatorStatus::Active && !promoted_to_core {
+                return Err(TokenomicsError::InvalidConfig(
+                    "active vault cannot have promoted_to_core == false",
+                ));
+            }
             // M-16: Enforce full vault invariants on deserialization.
             if vaults.contains_key(&validator_id) {
                 return Err(TokenomicsError::InvalidConfig(
@@ -1846,6 +1937,8 @@ impl TokenomicsEngine {
                     total_slashed,
                     forfeited_current_epoch,
                     unbonding_unlock_epoch,
+                    promoted_to_core,
+                    probation_end_epoch,
                 },
             );
         }
@@ -3174,5 +3267,65 @@ mod tests {
         }
         let raw_nonzero_ejected = tampered_ejected.to_bytes();
         assert!(TokenomicsEngine::from_bytes(&raw_nonzero_ejected).is_err());
+    }
+
+    #[test]
+    fn test_h27_probation_offline_jailed_reactivation_never_skips_to_active() {
+        let mut engine = TokenomicsEngine::with_defaults();
+        engine.mint_genesis_supply(200_000 * VERN_PER_VRNM).unwrap();
+        engine.register_validator(1, DEFAULT_REQUIRED_BOND).unwrap();
+        // Register probation validators with 5-epoch probation window.
+        engine
+            .register_validator_probation_with_duration(2, DEFAULT_REQUIRED_BOND, 5)
+            .unwrap();
+        engine
+            .register_validator_probation_with_duration(3, DEFAULT_REQUIRED_BOND, 5)
+            .unwrap();
+
+        // Bypass attempt 1: Probation -> set_validator_offline -> top_up_bond_and_reactivate(0).
+        // MUST restore Probation (NOT Active!), keeping voting_power() == 0!
+        engine.set_validator_offline(2).unwrap();
+        assert_eq!(engine.vault(2).unwrap().status, ValidatorStatus::Offline);
+        engine.top_up_bond_and_reactivate(2, 0).unwrap();
+        assert_eq!(
+            engine.vault(2).unwrap().status,
+            ValidatorStatus::Probation,
+            "H-27: Probation -> Offline -> reactivate MUST restore Probation, NOT Active"
+        );
+        assert_eq!(engine.vault(2).unwrap().voting_power(), 0);
+        assert!(!engine.vault(2).unwrap().promoted_to_core);
+
+        // Bypass attempt 2: Probation -> slash(InconsistentMpcShare -> Jailed) -> top_up_bond_and_reactivate.
+        let slash_rec = engine
+            .slash_validator(3, SlashingOffense::InconsistentMpcShare)
+            .unwrap();
+        assert_eq!(slash_rec.new_status, ValidatorStatus::Jailed);
+        engine
+            .top_up_bond_and_reactivate(3, slash_rec.slashed_amount)
+            .unwrap();
+        assert_eq!(
+            engine.vault(3).unwrap().status,
+            ValidatorStatus::Probation,
+            "H-27: Probation -> Jailed -> top_up MUST restore Probation, NOT Active"
+        );
+        assert_eq!(engine.vault(3).unwrap().voting_power(), 0);
+
+        // Premature promotion before probation_end_epoch (5) MUST be rejected!
+        assert!(engine.promote_validator_from_probation(2).is_err());
+
+        // Roundtrip persistence preserves promoted_to_core == false & probation_end_epoch == 5!
+        let restored = TokenomicsEngine::from_bytes(&engine.to_bytes()).unwrap();
+        assert!(!restored.vault(2).unwrap().promoted_to_core);
+        assert_eq!(restored.vault(2).unwrap().probation_end_epoch, 5);
+        assert_eq!(restored.vault(2).unwrap().status, ValidatorStatus::Probation);
+
+        // Once current_epoch reaches probation_end_epoch (5), explicit promotion succeeds!
+        for _ in 0..5 {
+            let _ = engine.settle_epoch();
+        }
+        engine.promote_validator_from_probation(2).unwrap();
+        assert_eq!(engine.vault(2).unwrap().status, ValidatorStatus::Active);
+        assert!(engine.vault(2).unwrap().promoted_to_core);
+        assert_eq!(engine.vault(2).unwrap().voting_power(), 1);
     }
 }

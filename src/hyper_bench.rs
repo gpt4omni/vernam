@@ -108,8 +108,12 @@ impl HyperBenchmarkReport {
         let own_combined_tps = self.owned_fast_tps
             * (self.owned_fast_batch_us
                 / (self.owned_fast_batch_us + self.owned_fast_sign_us).max(1e-9));
+        let c1_batch = self.tcp_loopback.total_txs_committed
+            / self.tcp_loopback.total_waves_committed.max(1);
+        let c2_batch = self.tcp_wan_100ms.total_txs_committed
+            / self.tcp_wan_100ms.total_waves_committed.max(1);
         format!(
-            "=== VERNAM (VRNM) v4.4 HONEST BENCHMARK (0 External Crates | SIMD: {} | {} Threads) ===\n\
+            "=== VERNAM (VRNM) v4.5 HONEST BENCHMARK (0 External Crates | SIMD: {} | {} Threads) ===\n\
              [A1] L1 Per-Sender Keyed SHA3-256 Auth Execution (In-Memory Microbench, {} Shards, 32 KiB/shard L1d-hot; NOT WOTS+/USS):\n\
              \x20    Per-Sender TPS  : {:>15.0} TPS exec | {:>12.0} TPS prep+exec (in-memory) ({} txs in {:.4} s; aligned prep/sign: {:.4} s; no network/disk/Merkle)\n\
              [A2] L1 Proposer-Batch-Sealed Execution (In-Memory Microbench, {} Shards, 32 KiB/shard L1d-hot, Registered Batch MAC Only):\n\
@@ -117,10 +121,10 @@ impl HyperBenchmarkReport {
              [B]  L1 Shielded Dishonest-Majority ({}-of-{}) SPDZ IT-MPC (In-Process Shared-Mem, {}-bit Amount-Only Privacy, No Recipient Bucket/Sender Auth):\n\
              \x20    Shielded SPDZ   : {:>15.0} TPS online-only | {:>10.0} TPS prep+online (simulated dealer prep: {:.4} s; 0 network RTTs)\n\
              \x20    SPDZ MAC Checks : {:>15.0} checks/s (L1/L2-cached repeated wave MAC loop, not fresh wire stream)\n\
-             [C1] 4-Thread Single-Process Multi-Socket 2-Phase Pipelined TCP (127.0.0.1, Per-Sender Auth + Prepare/Commit QC):\n\
-             \x20    Honest Wall TPS : {:>15.0} TPS | p50 commit: {:.3} ms | {:.2} B/tx total wire ({:.2} B/tx per-link) | {:.1} Mbps agg\n\
-             [C2] 4-Thread Single-Process 2-Phase TCP + 100ms User-Space Delay Queue (W={}, {} waves >= 4*W; Loopback Delay Queue, Not Real WAN TCP/netem):\n\
-             \x20    Honest Wall TPS : {:>15.0} TPS | delay RTT: {} ms | p50 commit: {:.2} ms | {:.2} B/tx total wire | {:.1} Mbps agg\n\
+             [C1] 4-Thread Single-Process Multi-Socket 2-Phase BFT Pipelined TCP (127.0.0.1, B={}, W={}, {} waves, Prepare+Commit QC + Follower Commit ACK):\n\
+             \x20    Honest Wall TPS : {:>15.0} TPS | p50 finality: {:.3} ms | {:.2} B/tx total wire ({:.2} B/tx per-link) | {:.1} Mbps agg\n\
+             [C2] 4-Thread Single-Process 2-Phase BFT TCP + 100ms User-Space Delay Queue (B={}, W={}, {} waves, Matched Config; Loopback Delay Queue, Not Real WAN TCP/netem):\n\
+             \x20    Honest Wall TPS : {:>15.0} TPS | delay RTT: {} ms | p50 finality: {:.2} ms (full 2-phase + follower ACK) | {:.2} B/tx total wire | {:.1} Mbps agg\n\
              [D]  Parallel Owned-Object Fast Path (Single-Node In-Memory, Non-Consensus, Multi-Round Zero-Sum Transfers, Isolated Owner Keys):\n\
              \x20    Fast-Path TPS   : {:>15.0} TPS exec | {:>12.0} TPS pre-sign+exec | exec: {:.1} us (pre-sign: {:.1} us; 0 consensus/network)\n\
              [E]  Fractal Geo-Shard Mesh (1,024-Acct Netting + RS(8,12) Merkle DA + Analytical NIC Budget Calculator):\n\
@@ -150,11 +154,15 @@ impl HyperBenchmarkReport {
             spdz_combined_tps,
             self.spdz_offline_prep_secs,
             self.spdz_wave_mac_checks_per_sec,
+            c1_batch,
+            self.tcp_loopback.pipeline_window,
+            self.tcp_loopback.total_waves_committed,
             self.tcp_loopback.wall_tps,
             self.tcp_loopback.p50_finality_ms,
             self.tcp_loopback.wire_bytes_per_tx,
             self.tcp_loopback.per_link_bytes_per_tx,
             self.tcp_loopback.wire_mbps,
+            c2_batch,
             self.tcp_wan_100ms.pipeline_window,
             self.tcp_wan_100ms.total_waves_committed,
             self.tcp_wan_100ms.wall_tps,
@@ -185,7 +193,7 @@ impl HyperBenchmarkReport {
 }
 
 /// Measure Track (A1): Per-Sender Authenticated L1 Execution (every tx verifies a per-sender
-/// single-use CSPRNG CW tag + registered single-use batch Mode A MAC + balance debit/credit + anti-replay).
+/// keyed SHA3-256 PRF tag + registered single-use batch Mode A MAC + balance debit/credit + anti-replay, B-05).
 pub fn bench_l1_per_sender_authenticated(
     num_shards: usize,
     txs_per_shard_per_round: usize,
@@ -473,23 +481,25 @@ pub fn bench_spdz_dishonest_majority(num_parties: usize, range_bits: usize) -> (
     (offline_prep_secs, transfer_tps, mac_checks_per_sec)
 }
 
-/// Run the honest 4-daemon pipelined TCP benchmark (`0 ms` loopback + `100 ms` user-space delay queue).
+/// Run the honest 4-daemon 2-phase BFT pipelined TCP benchmark (`0 ms` loopback + `100 ms`
+/// user-space FIFO delay queue) using identical matched `(batch_size, total_waves, pipeline_window)`
+/// configs so Track C1 and Track C2 are apples-to-apples comparable (B-01 / B-02).
 pub fn run_wan_sol_benchmark() -> (PipelinedTcpReport, PipelinedTcpReport) {
     let loopback = run_pipelined_tcp_consensus(PipelinedTcpConfig {
-        batch_size: 4_096,
-        total_waves: 32,
-        pipeline_window: 4,
+        batch_size: 8_192,
+        total_waves: 64,
+        pipeline_window: 16,
         wan_one_way_ms: 0,
         num_accounts: 2_048,
     })
     .expect("loopback pipelined TCP benchmark failed");
 
-    // B-01: Run 128 waves with pipeline_window=32 (`total_waves >= 4 * pipeline_window`)
-    // so Track C2 sustains genuine multi-window pipelining across multiple 100 ms RTTs!
+    // B-01 / B-02: Matched config (`batch_size=8_192, total_waves=64 == 4 * pipeline_window=16`)
+    // so Track C1 and C2 compare identical workloads across 0 ms loopback vs 100 ms delay pipe!
     let wan_100ms = run_pipelined_tcp_consensus(PipelinedTcpConfig {
-        batch_size: 16_384,
-        total_waves: 128,
-        pipeline_window: 32,
+        batch_size: 8_192,
+        total_waves: 64,
+        pipeline_window: 16,
         wan_one_way_ms: 50,
         num_accounts: 2_048,
     })
@@ -498,7 +508,7 @@ pub fn run_wan_sol_benchmark() -> (PipelinedTcpReport, PipelinedTcpReport) {
     (loopback, wan_100ms)
 }
 
-/// Run the complete unified honest Vernam v4.3 Benchmark Suite (`vrnm bench --hyper`).
+/// Run the complete unified honest Vernam v4.5 Benchmark Suite (`vrnm bench --hyper`).
 pub fn run_hyper_benchmark() -> HyperBenchmarkReport {
     let host_threads = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -514,7 +524,7 @@ pub fn run_hyper_benchmark() -> HyperBenchmarkReport {
     // (B) Dishonest-Majority (3-of-4) SPDZ Shielded with HONEST 52-bit range proofs (B-06)!
     let (spdz_prep_secs, spdz_tx_tps, spdz_mac_tps) = bench_spdz_dishonest_majority(4, 52);
 
-    // (C) Real Multi-Socket 1-Hop Pipelined TCP Replication (Loopback + 100 ms User-Space Delay Queue)
+    // (C) Real Multi-Socket 2-Phase BFT Pipelined TCP Consensus (Loopback + 100 ms User-Space Delay Queue)
     let (tcp_loopback, tcp_wan_100ms) = run_wan_sol_benchmark();
 
     // (D) Parallel Owned-Object Fast Path (C-27, H-05, B-05):

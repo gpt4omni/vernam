@@ -65,18 +65,22 @@ pub struct ChannelAnchorRecord {
     pub counterparty_id: ValidatorId,
 }
 
-/// Canonical verification context anchoring [`UniversalFraudCert`] checks to chain state (C-06, C-07, M-02).
+/// Canonical verification context anchoring [`UniversalFraudCert`] checks to chain state (C-02, C-03, C-06, C-07, M-02, M-04).
 pub struct UniversalFraudVerifyContext<'a> {
     pub chain_id: u64,
     pub active_committee: Option<&'a BTreeSet<ValidatorId>>,
-    pub known_parent_hashes: Option<&'a BTreeSet<Digest32>>,
+    /// Authenticated finalized parent `BlockHeader`s keyed by `parent.header_hash()` (C-02).
+    pub known_parent_headers: Option<&'a BTreeMap<Digest32, crate::safety_finality::BlockHeader>>,
     pub tx_verifier: Option<&'a dyn crate::state_validity::TxAuthVerifier>,
-    pub registered_session_certs: Option<&'a BTreeSet<Digest32>>,
+    /// Registered on-chain OTS session delegation certificates (`cert_id -> owner_vid`, M-04).
+    pub registered_session_certs: Option<&'a BTreeMap<Digest32, ValidatorId>>,
     /// Registered on-chain `AgentCapabilityCert` map (`cert_id -> (owner_vid, cert)`) required to
     /// cryptographically verify `CAPB` proofs without stateless bypasses (M-02, H-25).
     pub registered_cap_certs:
         Option<&'a BTreeMap<Digest32, (ValidatorId, crate::agent_capability::AgentCapabilityCert)>>,
     pub channel_anchors: Option<&'a BTreeMap<u64, ChannelAnchorRecord>>,
+    /// Anchored pre-opening BDOZ `(k, s)` commitments `(session_id, victim_vid, culprit_vid) -> digest` (C-03).
+    pub bdoz_key_commitments: Option<&'a crate::state_validity::BdozKeyCommitmentMap>,
 }
 
 impl Default for UniversalFraudVerifyContext<'_> {
@@ -84,11 +88,12 @@ impl Default for UniversalFraudVerifyContext<'_> {
         Self {
             chain_id: 1,
             active_committee: None,
-            known_parent_hashes: None,
+            known_parent_headers: None,
             tx_verifier: None,
             registered_session_certs: None,
             registered_cap_certs: None,
             channel_anchors: None,
+            bdoz_key_commitments: None,
         }
     }
 }
@@ -742,14 +747,24 @@ impl UniversalFraudCert {
                     .ok_or_else(|| {
                         GlassBreakError::InvalidProof("malformed StateFraudProof evidence".into())
                     })?;
+                if sfp.kind == crate::state_validity::FraudProofKind::SpdzMacCheaterBlame {
+                    return Err(GlassBreakError::InvalidProof(
+                        "SpdzMacCheaterBlame cannot be submitted as StateFraud".into(),
+                    ));
+                }
                 let prev_hash = sfp
                     .prev_header
                     .header_hash::<crate::protocol_bridge::Sha3StateHash256>();
+                // C-02: Cryptographically bind ALL 7 SupplySnapshot fields into offending_header.state_root!
+                let expected_bad_state_root = crate::state_validity::bind_state_and_supply_root(
+                    &sfp.bad_header.state_root,
+                    &sfp.bad_header.supply,
+                );
                 if sfp.offending_height != self.height_or_round
                     || sfp.bad_header.height != offending_header.height
                     || sfp.bad_header.epoch != offending_header.epoch
                     || !ct_eq_32(&sfp.bad_header.tx_root, &offending_header.tx_root)
-                    || !ct_eq_32(&sfp.bad_header.state_root, &offending_header.state_root)
+                    || !ct_eq_32(&expected_bad_state_root, &offending_header.state_root)
                     || !ct_eq_32(
                         &sfp.bad_header.nullifier_root,
                         &offending_header.nullifier_root,
@@ -764,19 +779,64 @@ impl UniversalFraudCert {
                         "StateFraudProof metadata mismatches offending BlockHeader or cert".into(),
                     ));
                 }
-                if let Some(known_parents) = ctx.known_parent_hashes
-                    && !known_parents.contains(&prev_hash)
-                    && !known_parents.contains(&offending_header.prev_header_hash)
+                // C-02: Unconditionally anchor ALL fields of sfp.prev_header against an
+                // authenticated parent BlockHeader (no `&&` bypass!) or canonical empty genesis
+                // at height 1.
+                if let Some(parent_hdr) = ctx
+                    .known_parent_headers
+                    .and_then(|m| m.get(&offending_header.prev_header_hash))
                 {
+                    let expected_prev_state_root =
+                        crate::state_validity::bind_state_and_supply_root(
+                            &sfp.prev_header.state_root,
+                            &sfp.prev_header.supply,
+                        );
+                    if offending_header.height != parent_hdr.height.saturating_add(1)
+                        || sfp.prev_header.height != parent_hdr.height
+                        || sfp.prev_header.epoch != parent_hdr.epoch
+                        || !ct_eq_32(&expected_prev_state_root, &parent_hdr.state_root)
+                        || !ct_eq_32(&sfp.prev_header.nullifier_root, &parent_hdr.nullifier_root)
+                        || sfp.prev_header.supply.total_minted != parent_hdr.total_minted
+                        || sfp.prev_header.supply.total_burned != parent_hdr.total_burned
+                        || sfp.prev_header.supply.circulating_supply
+                            != parent_hdr.circulating_supply
+                    {
+                        return Err(GlassBreakError::InvalidProof(
+                            "StateFraudProof prev_header mismatches authenticated parent BlockHeader"
+                                .into(),
+                        ));
+                    }
+                } else if offending_header.height == 1
+                    && ct_eq_32(
+                        &offending_header.prev_header_hash,
+                        &crate::safety_finality::GENESIS_HEADER_HASH,
+                    )
+                {
+                    let empty_genesis_root = crate::state_validity::compute_merkle_root::<
+                        crate::protocol_bridge::Sha3StateHash256,
+                    >(&[]);
+                    if sfp.prev_header.height != 0
+                        || sfp.prev_header.epoch != 0
+                        || sfp.prev_header.supply != crate::state_validity::SupplySnapshot::default()
+                        || !ct_eq_32(&sfp.prev_header.state_root, &empty_genesis_root)
+                        || !ct_eq_32(&sfp.prev_header.nullifier_root, &empty_genesis_root)
+                    {
+                        return Err(GlassBreakError::InvalidProof(
+                            "height-1 StateFraudProof prev_header must match canonical empty genesis"
+                                .into(),
+                        ));
+                    }
+                } else {
                     return Err(GlassBreakError::InvalidProof(
-                        "StateFraudProof prev_header is not anchored on-chain".into(),
+                        "StateFraudProof prev_header is not anchored to an authenticated parent BlockHeader"
+                            .into(),
                     ));
                 }
                 // H-25: Verify offenders' original BFT consensus vote signatures directly!
                 let vote_msg = offending_header.vote_sign_bytes(vote_phase);
                 verify_exact_offender_sigs(&vote_msg, &sigs)?;
 
-                // C-07 & C-17: Verify using configured chain_id / custom TxAuthVerifier.
+                // C-07, C-17 & H-08: Verify using configured chain_id / custom TxAuthVerifier / active_committee.
                 if let Some(custom_tx_v) = ctx.tx_verifier {
                     struct DynTxAuthRef<'a>(&'a dyn crate::state_validity::TxAuthVerifier);
                     impl crate::state_validity::TxAuthVerifier for DynTxAuthRef<'_> {
@@ -804,9 +864,10 @@ impl UniversalFraudCert {
                     >(&sfp, &DynTxAuthRef(custom_tx_v))
                     .map_err(|e| GlassBreakError::InvalidProof(format!("{e:?}")))?;
                 } else {
-                    let tx_v = crate::protocol_bridge::UnifiedTxAuthVerifier::public_ots(
+                    let tx_v = crate::protocol_bridge::BorrowedPublicTxAuthVerifier::new(
                         ctx.chain_id,
                         sfp.offending_height,
+                        ctx.active_committee.map(|c| (c, verifier)),
                     );
                     crate::state_validity::verify_state_fraud_proof::<
                         crate::protocol_bridge::Sha3StateHash256,
@@ -817,9 +878,8 @@ impl UniversalFraudCert {
                 Ok(())
             }
             UniversalFraudKind::SpdzBlame => {
-                // H-25: Verify the culprit's ORIGINAL pre-opening SPDZ broadcast signature
-                // `(context_hash, culprit_vid, x_i, bad_tag)` (or `raw_elem` for SNOC), which the
-                // culprit signed BEFORE opening verification and NEVER contains victim `(k, s)`.
+                // H-25 & C-03: Verify BOTH the pre-opening anchored BDOZ (k, s) commitment AND
+                // the culprit's ORIGINAL pre-opening SPDZ broadcast signature!
                 let (prefix, inner, sigs) =
                     decode_authenticated_evidence(&self.evidence_bytes, b"SPBQ", 8)?;
                 let culprit_vid = u64::from_le_bytes(prefix.try_into().unwrap());
@@ -842,8 +902,13 @@ impl UniversalFraudCert {
                         "SPDZ BlameCertificate metadata mismatch".into(),
                     ));
                 }
-                crate::state_validity::verify_spdz_blame_transcript(&blame, None)
-                    .map_err(|e| GlassBreakError::InvalidProof(format!("{e:?}")))?;
+                crate::state_validity::verify_spdz_blame_transcript(
+                    &blame,
+                    None,
+                    culprit_vid,
+                    ctx.bdoz_key_commitments,
+                )
+                .map_err(|e| GlassBreakError::InvalidProof(format!("{e:?}")))?;
                 if blame.transcript_bytes.len() < 36 {
                     return Err(GlassBreakError::InvalidProof(
                         "SPDZ BlameCertificate transcript truncated".into(),
@@ -912,7 +977,7 @@ impl UniversalFraudCert {
                 // and NEVER call zero-crypto `verify_stateless()` on `CAPB` proofs!
                 let inner = decode_dcbq_evidence(&self.evidence_bytes)?;
                 if let Some(certs) = ctx.registered_session_certs
-                    && !certs.contains(&self.digest_a)
+                    && !certs.contains_key(&self.digest_a)
                 {
                     return Err(GlassBreakError::InvalidProof(
                         "DelegationCapBreach cert_id is not registered on-chain".into(),
@@ -977,8 +1042,29 @@ impl UniversalFraudCert {
                 } else if let Ok(deleg) =
                     crate::ots_session::DelegationCapBreachProof::from_compact_fraud_bytes(inner)
                 {
+                    // M-04: Fail closed unless (owner_vid, cert_id) is anchored in
+                    // registered_session_certs AND offenders == [owner_vid]!
+                    let reg_sessions = ctx.registered_session_certs.ok_or_else(|| {
+                        GlassBreakError::InvalidProof(
+                            "OTS DelegationCapBreach requires registered_session_certs owner anchor"
+                                .into(),
+                        )
+                    })?;
+                    let owner_vid = reg_sessions.get(&deleg.cert_id).ok_or_else(|| {
+                        GlassBreakError::InvalidProof(
+                            "OTS DelegationCapBreach cert_id is not anchored in registered_session_certs"
+                                .into(),
+                        )
+                    })?;
+                    if self.offenders.len() != 1 || self.offenders[0] != *owner_vid {
+                        return Err(GlassBreakError::InvalidProof(
+                            "OTS DelegationCapBreach offender must match registered session owner"
+                                .into(),
+                        ));
+                    }
                     if deleg.cert_id != self.digest_a
                         || deleg.header.shard_id != self.shard_id
+                        || deleg.header.chain_id != ctx.chain_id
                         || deleg.offending_tx_bytes.is_empty()
                     {
                         return Err(GlassBreakError::InvalidProof(
@@ -1334,12 +1420,15 @@ pub struct GlassBreakCoordinator {
     /// Deduplication set for non-consensus disputes (`DelegationCapBreach`, `ChannelDispute`)
     /// kept strictly separate from `fraud_certs` so they never pollute `fraud_bundle_root` (M-17).
     seen_non_consensus_disputes: BTreeSet<Digest32>,
-    /// Finalized parent header hashes anchored for `StateFraud` verification (C-11).
-    known_parent_hashes: BTreeSet<Digest32>,
+    /// Authenticated finalized parent `BlockHeader`s anchored for `StateFraud` verification (C-02).
+    known_parent_headers: BTreeMap<Digest32, crate::safety_finality::BlockHeader>,
     channel_anchors: BTreeMap<u64, ChannelAnchorRecord>,
-    registered_session_certs: BTreeSet<Digest32>,
+    /// Registered on-chain OTS session delegation certificates (`cert_id -> owner_vid`, M-04).
+    registered_session_certs: BTreeMap<Digest32, ValidatorId>,
     registered_cap_certs:
         BTreeMap<Digest32, (ValidatorId, crate::agent_capability::AgentCapabilityCert)>,
+    /// Pre-opening BDOZ `(k, s)` commitments `(session_id, victim_vid, culprit_vid) -> digest` (C-03).
+    bdoz_key_commitments: crate::state_validity::BdozKeyCommitmentMap,
 }
 
 impl GlassBreakCoordinator {
@@ -1359,8 +1448,6 @@ impl GlassBreakCoordinator {
                 need: 4,
             });
         }
-        let mut known_parent_hashes = BTreeSet::new();
-        known_parent_hashes.insert(last_safe_checkpoint.header_hash);
         Ok(Self {
             chain_id: 1,
             shard_id,
@@ -1372,16 +1459,18 @@ impl GlassBreakCoordinator {
             proven_offenders: BTreeSet::new(),
             fraud_certs: BTreeMap::new(),
             seen_non_consensus_disputes: BTreeSet::new(),
-            known_parent_hashes,
+            known_parent_headers: BTreeMap::new(),
             channel_anchors: BTreeMap::new(),
-            registered_session_certs: BTreeSet::new(),
+            registered_session_certs: BTreeMap::new(),
             registered_cap_certs: BTreeMap::new(),
+            bdoz_key_commitments: BTreeMap::new(),
         })
     }
 
-    /// Record an on-chain finalized parent header hash for `StateFraud` anchoring (C-11).
-    pub fn record_known_parent_hash(&mut self, parent_hash: Digest32) {
-        self.known_parent_hashes.insert(parent_hash);
+    /// Record an authenticated finalized parent `BlockHeader` for `StateFraud` anchoring (C-02).
+    pub fn record_known_parent_header(&mut self, parent_header: crate::safety_finality::BlockHeader) {
+        self.known_parent_headers
+            .insert(parent_header.header_hash(), parent_header);
     }
 
     /// Configure the chain ID used when verifying `StateFraud` proofs (C-07).
@@ -1394,9 +1483,21 @@ impl GlassBreakCoordinator {
         self.channel_anchors.insert(anchor.channel_id, anchor);
     }
 
-    /// Register an on-chain delegated session certificate ID for `DelegationCapBreach` verification (C-06).
-    pub fn register_session_cert(&mut self, cert_id: Digest32) {
-        self.registered_session_certs.insert(cert_id);
+    /// Register an on-chain delegated session certificate ID and its owner for `DelegationCapBreach` verification (M-04).
+    pub fn register_session_cert(&mut self, owner_vid: ValidatorId, cert_id: Digest32) {
+        self.registered_session_certs.insert(cert_id, owner_vid);
+    }
+
+    /// Register a pre-opening BDOZ `(k, s)` commitment for `(session_id, victim_vid, culprit_vid)` (C-03).
+    pub fn register_bdoz_key_commitment(
+        &mut self,
+        session_id: u64,
+        victim_vid: ValidatorId,
+        culprit_vid: ValidatorId,
+        commitment: Digest32,
+    ) {
+        self.bdoz_key_commitments
+            .insert((session_id, victim_vid, culprit_vid), commitment);
     }
 
     /// Register an on-chain `AgentCapabilityCert` and its owning `ValidatorId` for `CAP2` fraud verification (M-02).
@@ -1405,7 +1506,7 @@ impl GlassBreakCoordinator {
         owner_vid: ValidatorId,
         cert: crate::agent_capability::AgentCapabilityCert,
     ) {
-        self.registered_session_certs.insert(cert.cert_id);
+        self.registered_session_certs.insert(cert.cert_id, owner_vid);
         self.registered_cap_certs
             .insert(cert.cert_id, (owner_vid, cert));
     }
@@ -1441,7 +1542,6 @@ impl GlassBreakCoordinator {
         if matches!(self.state, GlassBreakState::Normal | GlassBreakState::Recovered { .. })
             && cp.height >= self.last_safe_checkpoint.height
         {
-            self.known_parent_hashes.insert(cp.header_hash);
             self.last_safe_checkpoint = cp;
         }
     }
@@ -1471,19 +1571,16 @@ impl GlassBreakCoordinator {
                 cert.shard_id, self.shard_id
             )));
         }
-        // MANDATORY full cryptographic & context-anchored verification BEFORE slashing or freezing (C-06, C-07, C-11)!
+        // MANDATORY full cryptographic & context-anchored verification BEFORE slashing or freezing (C-02, C-03, C-06, C-07, C-11, H-08, M-04)!
         let ctx = UniversalFraudVerifyContext {
             chain_id: self.chain_id,
             active_committee: Some(&self.active_committee),
-            known_parent_hashes: Some(&self.known_parent_hashes),
+            known_parent_headers: Some(&self.known_parent_headers),
             tx_verifier: None,
-            registered_session_certs: if self.registered_session_certs.is_empty() {
-                None
-            } else {
-                Some(&self.registered_session_certs)
-            },
+            registered_session_certs: Some(&self.registered_session_certs),
             registered_cap_certs: Some(&self.registered_cap_certs),
             channel_anchors: Some(&self.channel_anchors),
+            bdoz_key_commitments: Some(&self.bdoz_key_commitments),
         };
         cert.verify_with_context(verifier, &ctx)?;
         let hash = cert.cert_hash();
@@ -1792,7 +1889,6 @@ impl GlassBreakCoordinator {
         self.current_epoch = header.recovery_epoch;
         self.active_committee = new_set;
         let rec_cp = header.to_subjective_checkpoint();
-        self.known_parent_hashes.insert(rec_cp.header_hash);
         self.last_safe_checkpoint = rec_cp;
         self.state = GlassBreakState::Recovered {
             recovery_header: header.clone(),
@@ -1801,9 +1897,10 @@ impl GlassBreakCoordinator {
         Ok(header)
     }
 
-    /// Honest fork-choice rule: if a competing branch (even one with higher height/weight!) was
-    /// signed by ANY validator proven in `self.proven_offenders`, a verified fraud-backed
-    /// `RecoveryGenesisHeader` ALWAYS wins unconditionally.
+    /// Honest fork-choice rule (M-04): once in `Recovered` state, a competing branch MUST BOTH
+    /// contain zero `self.proven_offenders` AND include a deduplicated `>= quorum` subset of the
+    /// NEW `self.active_committee` before `ExistingBranch` is preferred; otherwise the verified
+    /// fraud-backed `RecoveryGenesisHeader` (`RecoveryBranch`) wins unconditionally.
     pub fn choose_canonical_fork(
         &self,
         competing_branch_signers: &[ValidatorId],
@@ -1814,6 +1911,16 @@ impl GlassBreakCoordinator {
                 .iter()
                 .any(|vid| self.proven_offenders.contains(vid));
             if tainted_by_slashed_cartel {
+                return ForkChoiceWinner::RecoveryBranch;
+            }
+            let valid_new_committee_signers: BTreeSet<ValidatorId> = competing_branch_signers
+                .iter()
+                .copied()
+                .filter(|vid| self.active_committee.contains(vid))
+                .collect();
+            let required_quorum =
+                crate::safety_finality::bft_quorum_size(self.active_committee.len());
+            if valid_new_committee_signers.len() < required_quorum {
                 return ForkChoiceWinner::RecoveryBranch;
             }
         }
@@ -2032,11 +2139,23 @@ mod tests {
         assert_eq!(activated.recovery_epoch, 6);
         assert!(matches!(shard1.state(), GlassBreakState::Recovered { .. }));
 
-        // Fork-choice: even if the 90% cartel mined 1,000,000 blocks ahead, honest nodes strictly
-        // pick the fraud-backed RecoveryBranch!
+        // Fork-choice (M-04): even if the 90% cartel mined 1,000,000 blocks ahead, honest nodes
+        // strictly pick the fraud-backed RecoveryBranch; AND a competing branch lacking a quorum
+        // of the NEW active_committee [9, 10, 11, 12] (even with zero proven offenders!) MUST
+        // also lose to RecoveryBranch; only a >= quorum (3 of 4) clean NEW-committee branch wins!
         assert_eq!(
             shard1.choose_canonical_fork(&[0, 1, 2, 3, 4, 5, 6, 7, 8], 1_000_000),
             ForkChoiceWinner::RecoveryBranch
+        );
+        assert_eq!(
+            shard1.choose_canonical_fork(&[9, 99, 100], 1_000_000),
+            ForkChoiceWinner::RecoveryBranch,
+            "M-04: unslashed non-quorum old-committee branch MUST NOT beat RecoveryBranch"
+        );
+        assert_eq!(
+            shard1.choose_canonical_fork(&[9, 10, 11], 105),
+            ForkChoiceWinner::ExistingBranch,
+            "M-04: clean >= quorum of NEW active_committee may win ExistingBranch"
         );
     }
 
