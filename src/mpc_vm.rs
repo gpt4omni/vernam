@@ -1307,17 +1307,20 @@ pub fn build_private_escrow_circuit() -> CircuitProgram {
 }
 
 /// Build the standard **Confidential Private Token Transfer** circuit (ERC-20 style) with
-/// `bit_width`-bit [`MpcOp::AssertRangeBits`] overdraft protection (`1 <= bit_width <= 64`).
+/// `bit_width`-bit [`MpcOp::AssertRangeBits`] overdraft AND recipient-overflow protection
+/// (`1 <= bit_width <= 64`).
 ///
 /// Storage layout:
 /// - Key `0` ([`TOKEN_KEY_SENDER_BAL`]): sender confidential balance.
 /// - Key `1` ([`TOKEN_KEY_RECIPIENT_BAL`]): recipient confidential balance.
 ///
-/// Inputs (`1 + 2 * bit_width` total):
+/// Inputs (`1 + 3 * bit_width` total):
 /// - Input `0`: secret-shared transfer `amount`.
 /// - Inputs `1 .. 1 + bit_width`: secret-shared bits `amount_0 .. amount_{W-1}`.
-/// - Inputs `1 + bit_width .. 1 + 2 * bit_width`: secret-shared bits of post-transfer remainder
-///   `sender_bal - amount`.
+/// - Inputs `1 + bit_width .. 1 + 2 * bit_width`: secret-shared bits of post-transfer sender
+///   remainder `sender_bal - amount`.
+/// - Inputs `1 + 2 * bit_width .. 1 + 3 * bit_width`: secret-shared bits of post-transfer
+///   recipient balance `recipient_bal + amount` (prevents recipient overflow & fund lockup!).
 pub fn build_private_token_transfer_circuit(bit_width: usize) -> Result<CircuitProgram, MpcVmError> {
     if bit_width == 0 || bit_width > MAX_RANGE_BITS {
         return Err(MpcVmError::InvalidRangeBitWidth { width: bit_width });
@@ -1342,6 +1345,12 @@ pub fn build_private_token_transfer_circuit(bit_width: usize) -> Result<CircuitP
     b.assert_range_bits(new_sender_bal, rem_bits);
 
     let new_recipient_bal = b.add(recipient_bal, amount);
+    let mut recip_bits = Vec::with_capacity(bit_width);
+    for j in 0..bit_width {
+        recip_bits.push(b.load_input((1 + 2 * bit_width + j) as u16));
+    }
+    b.assert_range_bits(new_recipient_bal, recip_bits);
+
     b.store_state(TOKEN_KEY_SENDER_BAL, new_sender_bal)
         .store_state(TOKEN_KEY_RECIPIENT_BAL, new_recipient_bal);
 
@@ -1429,14 +1438,17 @@ mod tests {
 
     fn token_transfer_inputs(
         sender_bal: u128,
+        recipient_bal: u128,
         amount: u128,
         bit_width: usize,
     ) -> Vec<Vec<u128>> {
-        let mut inputs = Vec::with_capacity(1 + 2 * bit_width);
+        let mut inputs = Vec::with_capacity(1 + 3 * bit_width);
         inputs.push(share(amount));
         inputs.extend(share_bits(amount, bit_width));
         let rem = sender_bal.saturating_sub(amount);
         inputs.extend(share_bits(rem, bit_width));
+        let new_recip = recipient_bal.wrapping_add(amount);
+        inputs.extend(share_bits(new_recip, bit_width));
         inputs
     }
 
@@ -1552,7 +1564,7 @@ mod tests {
         let mut pool = BeaverPool::new_3_of_4(cost.beaver_triples * 4);
 
         // 1. Valid confidential transfer of 375.
-        let inputs = token_transfer_inputs(1_000, 375, bit_width);
+        let inputs = token_transfer_inputs(1_000, 250, 375, bit_width);
         let receipt = vm.execute_contract(cid, &inputs, &mut pool).unwrap();
         assert_eq!(receipt.triples_consumed, cost.beaver_triples);
         assert_eq!(receipt.state_writes, 2);
@@ -1582,7 +1594,7 @@ mod tests {
             .to_vec();
 
         // 2. Overdraft attempt (700 > 625) must fail blinded RLC and leave storage untouched.
-        let overdraft_inputs = token_transfer_inputs(625, 700, bit_width);
+        let overdraft_inputs = token_transfer_inputs(625, 625, 700, bit_width);
         let err = vm
             .execute_contract(cid, &overdraft_inputs, &mut pool)
             .unwrap_err();
@@ -1613,7 +1625,7 @@ mod tests {
         );
 
         // 3. Forged non-binary bit (bit_0 = 2) with matching recomposed sum must still fail!
-        let mut forged_inputs = token_transfer_inputs(625, 2, bit_width);
+        let mut forged_inputs = token_transfer_inputs(625, 625, 2, bit_width);
         forged_inputs[1] = share(2); // bit 0 forged as 2
         forged_inputs[2] = share(0); // bit 1 forged as 0 -> sum is still 2, but bit_0 not bool!
         let err = vm
@@ -1624,6 +1636,23 @@ mod tests {
             vm.reconstruct_contract_state(cid, TOKEN_KEY_SENDER_BAL)
                 .unwrap(),
             625
+        );
+
+        // 4. Recipient overflow attempt (`65_530 + 10 = 65_540 >= 2^16`) must fail and roll back!
+        let prog2 = build_private_token_transfer_circuit(bit_width).unwrap();
+        let mut overflow_state = BTreeMap::new();
+        overflow_state.insert(TOKEN_KEY_SENDER_BAL, share(100));
+        overflow_state.insert(TOKEN_KEY_RECIPIENT_BAL, share(65_530));
+        let cid_ov = vm.deploy_contract(prog2, overflow_state).unwrap();
+        let ov_inputs = token_transfer_inputs(100, 65_530, 10, bit_width);
+        let ov_err = vm
+            .execute_contract(cid_ov, &ov_inputs, &mut pool)
+            .unwrap_err();
+        assert_eq!(ov_err, MpcVmError::AssertionFailed);
+        assert_eq!(
+            vm.reconstruct_contract_state(cid_ov, TOKEN_KEY_RECIPIENT_BAL)
+                .unwrap(),
+            65_530
         );
     }
 

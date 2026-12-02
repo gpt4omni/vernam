@@ -61,8 +61,9 @@ pub const FAST_RANGE_BITS: usize = 16;
 pub const FAST_BUCKET_SIZE: usize = 16;
 
 /// Exact number of single-use Beaver triples consumed per 16-bit shielded transfer
-/// (`16` amount bits + `16` remainder bits + `16` selector bits + `16` blinded credits = `64`).
-pub const TRIPLES_PER_SHIELDED_TX: usize = 2 * FAST_RANGE_BITS + 2 * FAST_BUCKET_SIZE;
+/// (`16` amount bits + `16` remainder bits + `16` selector bits + `16` blinded credits + `3`
+/// multiplicative `[rho]` blinding triples for zero-leak range, balance, and selector checks = `67`).
+pub const TRIPLES_PER_SHIELDED_TX: usize = 2 * FAST_RANGE_BITS + 2 * FAST_BUCKET_SIZE + 3;
 
 /// Fixed-size stack-allocated `(3, 4)` Shamir share tuple `[P(1), P(2), P(3), P(4)]`.
 pub type Share4 = [u128; FAST_NUM_VALIDATORS];
@@ -2264,19 +2265,56 @@ impl Drop for FastAnonymityBucket {
     }
 }
 
-/// Verify a single bit share satisfies `b * (b - 1) == 0` in `(3, 4)` MPC without revealing `b`.
+/// Sample a fresh uniform non-zero `(3, 4)` Shamir blinder `[rho]` (`rho in [1, PRIME_P)`).
+#[inline]
+fn random_nonzero_share4() -> Share4 {
+    let mut r = [0u128; 3];
+    fill_random_field_elems(&mut r);
+    while r[0] == 0 {
+        r[0] = random_field_elem();
+    }
+    let out = Lagrange3Of4::eval_poly(r[0], r[1], r[2]);
+    zeroize_u128_slice(&mut r);
+    out
+}
+
+/// Sample a fresh uniform non-zero RLC challenge `gamma in [1, PRIME_P)`.
+#[inline]
+fn random_nonzero_gamma() -> u128 {
+    loop {
+        let g = random_field_elem();
+        if g != 0 {
+            return g;
+        }
+    }
+}
+
+/// Compute `[b * (b - 1)]` without opening the residual unblinded.
 #[inline(always)]
-fn verify_bit_3_of_4_in_place(
+fn bit_check_share_3_of_4_in_place(
     bit: &Share4,
     triple: &mut FastBeaverTriple,
-    fail_err: FastEngineError,
-) -> Result<(), FastEngineError> {
+) -> Result<Share4, FastEngineError> {
     let mut bit_minus_one = share4_sub_one(bit);
     let prod_res = mpc_mul_3_of_4_in_place(bit, &bit_minus_one, triple);
     zeroize_share4(&mut bit_minus_one);
-    let mut prod = prod_res?;
-    let opened = Lagrange3Of4::reconstruct_and_verify(&prod);
-    zeroize_share4(&mut prod);
+    prod_res
+}
+
+/// Blind a secret-shared residual `[z]` with a fresh uniform non-zero `[rho]` via one Beaver triple
+/// (`[rho * z]`) before opening so failed checks leak ZERO bits about balances or bits.
+#[inline]
+fn verify_blinded_zero_3_of_4(
+    z: &Share4,
+    blind_triple: &mut FastBeaverTriple,
+    fail_err: FastEngineError,
+) -> Result<(), FastEngineError> {
+    let mut rho = random_nonzero_share4();
+    let blinded_res = mpc_mul_3_of_4_in_place(&rho, z, blind_triple);
+    zeroize_share4(&mut rho);
+    let mut blinded = blinded_res?;
+    let opened = Lagrange3Of4::reconstruct_and_verify(&blinded);
+    zeroize_share4(&mut blinded);
     if opened? != 0 {
         return Err(fail_err);
     }
@@ -2284,16 +2322,15 @@ fn verify_bit_3_of_4_in_place(
 }
 
 /// Execute and verify a single confidential transfer against a mutable stack copy of one bucket's
-/// 16 balance shares, consuming exactly `TRIPLES_PER_SHIELDED_TX = 64` single-use Beaver triples
-/// zero-copy directly from `triples[0..64]`.
+/// 16 balance shares, consuming exactly `TRIPLES_PER_SHIELDED_TX = 67` single-use Beaver triples
+/// zero-copy directly from `triples[0..67]`.
 ///
-/// Enforces:
-/// 1. `v_j * (v_j - 1) == 0` for all 16 amount bits (rejects negative / out-of-range bits).
-/// 2. `r_j * (r_j - 1) == 0` for all 16 remainder bits.
-/// 3. `B_sender - v - r == 0` (rejects overdrafts with zero modulo wraparound).
-/// 4. `s_k * (s_k - 1) == 0` and `sum(s_k) == 1` (rejects double-recipient inflation & coin burn).
-/// 5. Degree-2 Lagrange consistency across all 4 validators on every opening.
-/// 6. Blinded credit `+[s_k * v]` applied to EVERY slot in the bucket to hide the recipient.
+/// Enforces (with multiplicative `[rho]` blinding on EVERY opened check -> 0-bit leakage!):
+/// 1. `v_j * (v_j - 1) == 0` and `r_j * (r_j - 1) == 0` via blinded `[rho_1 * Z_range] == 0`.
+/// 2. `B_sender - v - r == 0` via blinded `[rho_2 * (B_sender - v - r)] == 0`.
+/// 3. `s_k * (s_k - 1) == 0` and `sum(s_k) - 1 == 0` via blinded `[rho_3 * Z_sel] == 0`.
+/// 4. Degree-2 Lagrange consistency across all 4 validators on every opening.
+/// 5. Blinded credit `+[s_k * v]` applied to EVERY slot in the bucket to hide the recipient.
 fn execute_transfer_on_bucket_state(
     balances: &mut [Share4; FAST_BUCKET_SIZE],
     req: &FastTransferRequest,
@@ -2312,51 +2349,87 @@ fn execute_transfer_on_bucket_state(
     }
 
     let mut t_idx = 0usize;
+    let gamma = random_nonzero_gamma();
 
-    // 1. 16-bit amount range proof: v_j * (v_j - 1) == 0.
-    for bit in &req.v_bits {
-        verify_bit_3_of_4_in_place(bit, &mut triples[t_idx], FastEngineError::RangeProofFailed)?;
+    // 1 & 2. 16-bit amount & remainder range proofs folded into ONE blinded `[rho_1 * Z_range]`.
+    let mut z_range = [0u128; 4];
+    let mut power = 1u128;
+    for bit in req.v_bits.iter().chain(req.r_bits.iter()) {
+        let mut chk = bit_check_share_3_of_4_in_place(bit, &mut triples[t_idx])?;
         t_idx += 1;
+        for i in 0..4 {
+            z_range[i] = add_mod(z_range[i], mul_mod(chk[i], power));
+        }
+        zeroize_share4(&mut chk);
+        power = mul_mod(power, gamma);
     }
+    let range_res = verify_blinded_zero_3_of_4(
+        &z_range,
+        &mut triples[t_idx],
+        FastEngineError::RangeProofFailed,
+    );
+    t_idx += 1;
+    zeroize_share4(&mut z_range);
+    range_res?;
 
-    // 2. 16-bit remainder range proof: r_j * (r_j - 1) == 0.
-    for bit in &req.r_bits {
-        verify_bit_3_of_4_in_place(bit, &mut triples[t_idx], FastEngineError::RangeProofFailed)?;
-        t_idx += 1;
-    }
-
-    // 3. Recompose [v], [r] with zero `mul_mod` and verify B_sender - v - r == 0.
+    // 3. Recompose [v], [r] with zero `mul_mod` and verify `[rho_2 * (B_sender - v - r)] == 0`.
     let mut v_shares = compose_bits_16(&req.v_bits);
     let mut r_shares = compose_bits_16(&req.r_bits);
     let mut diff = share4_sub(&balances[req.sender_slot], &v_shares);
     let mut eq_check = share4_sub(&diff, &r_shares);
-    let opened_eq = Lagrange3Of4::reconstruct_and_verify(&eq_check);
+    let eq_res = verify_blinded_zero_3_of_4(
+        &eq_check,
+        &mut triples[t_idx],
+        FastEngineError::BalanceCheckFailed,
+    );
+    t_idx += 1;
     zeroize_share4(&mut r_shares);
     zeroize_share4(&mut diff);
     zeroize_share4(&mut eq_check);
-    if opened_eq? != 0 {
+    if let Err(e) = eq_res {
         zeroize_share4(&mut v_shares);
-        return Err(FastEngineError::BalanceCheckFailed);
+        return Err(e);
     }
 
-    // 4. Blinded one-hot recipient selector check: s_k in {0, 1} and sum(s_k) == 1.
+    // 4. Blinded one-hot recipient selector check: fold all 16 bit checks + `(sum(s_k) - 1)` into
+    //    ONE blinded `[rho_3 * Z_sel] == 0`.
     let mut sum_s = [0u128; 4];
+    let mut z_sel = [0u128; 4];
+    let mut sel_power = 1u128;
     for s_k in &req.selector_shares {
-        if let Err(e) =
-            verify_bit_3_of_4_in_place(s_k, &mut triples[t_idx], FastEngineError::SelectorCheckFailed)
-        {
-            zeroize_share4(&mut v_shares);
-            zeroize_share4(&mut sum_s);
-            return Err(e);
-        }
+        let mut chk = match bit_check_share_3_of_4_in_place(s_k, &mut triples[t_idx]) {
+            Ok(c) => c,
+            Err(e) => {
+                zeroize_share4(&mut v_shares);
+                zeroize_share4(&mut sum_s);
+                zeroize_share4(&mut z_sel);
+                return Err(e);
+            }
+        };
         t_idx += 1;
+        for i in 0..4 {
+            z_sel[i] = add_mod(z_sel[i], mul_mod(chk[i], sel_power));
+        }
+        zeroize_share4(&mut chk);
+        sel_power = mul_mod(sel_power, gamma);
         sum_s = share4_add(&sum_s, s_k);
     }
-    let opened_sum = Lagrange3Of4::reconstruct_and_verify(&sum_s);
+    let mut sum_m1 = share4_sub_one(&sum_s);
+    for i in 0..4 {
+        z_sel[i] = add_mod(z_sel[i], mul_mod(sum_m1[i], sel_power));
+    }
     zeroize_share4(&mut sum_s);
-    if opened_sum? != 1 {
+    zeroize_share4(&mut sum_m1);
+    let sel_res = verify_blinded_zero_3_of_4(
+        &z_sel,
+        &mut triples[t_idx],
+        FastEngineError::SelectorCheckFailed,
+    );
+    t_idx += 1;
+    zeroize_share4(&mut z_sel);
+    if let Err(e) = sel_res {
         zeroize_share4(&mut v_shares);
-        return Err(FastEngineError::SelectorCheckFailed);
+        return Err(e);
     }
 
     // 5. Compute blinded credits [s_k * v] for EVERY slot in the anonymity bucket.

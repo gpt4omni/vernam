@@ -5,6 +5,7 @@
 
 pub mod adaptive_tuner;
 pub mod bft;
+pub mod client_shield;
 pub mod distributed_mpc;
 pub mod dynamic_quorum;
 pub mod entropy_beacon;
@@ -24,6 +25,8 @@ pub mod p2p_node;
 pub mod pop_mining;
 pub mod privacy_mpc;
 pub mod qkd;
+pub mod spdz_mpc;
+pub mod state_validity;
 pub mod storage;
 pub mod testnet_server;
 pub mod tokenomics;

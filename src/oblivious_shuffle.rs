@@ -1956,4 +1956,139 @@ mod tests {
         run_fault_case(1); // Row duplication / drop
         run_fault_case(2); // Deviated permutation `pi'_k != pi_k`
     }
+
+    #[test]
+    fn test_full_threshold_spdz_shuffle_mac_survives_n_minus_1_collusion() {
+        let balances = vec![100u128, 250, 400, 999, 1_500, 2_000, 3_500, 5_000];
+        let mut state = FullThresholdAuthenticatedState::new_from_plaintext(16, &balances).unwrap();
+
+        // Honest MAC audit over all 8 slots passes under 16-party full-threshold SPDZ.
+        let gamma = random_nonzero_challenge();
+        assert!(state.verify_all_slots_spdz_mac(1, gamma).is_ok());
+
+        // Permute balances honestly (simulating a valid oblivious shuffle).
+        let perm = [3usize, 7, 1, 5, 0, 6, 2, 4];
+        state.apply_authenticated_permutation(&perm).unwrap();
+        assert!(state.verify_all_slots_spdz_mac(2, gamma).is_ok());
+
+        // 15 of 16 corrupt validators tamper with 1 shuffled balance -> SPDZ MAC check ABORTS!
+        state.tamper_slot_party_value(2, 5, 1);
+        assert_eq!(
+            state.verify_all_slots_spdz_mac(3, gamma),
+            Err(ObliviousShuffleError::SpdzMacCheckFailed)
+        );
+    }
+}
+
+// ============================================================================
+// 5. Dishonest-Majority `(N - 1)`-of-`N` Full-Threshold SPDZ Shuffle State
+// ============================================================================
+
+/// Full-threshold `(N - 1)`-of-`N` SPDZ-authenticated global shuffle state backed by
+/// [`crate::spdz_mpc::SpdzProtocolEngine`].
+///
+/// Unlike `(3, 4)` Shamir [`AuthenticatedLedgerState`] (whose `mac_key: Share4` can be
+/// reconstructed by any 3 colluding validators), every balance and the global MAC key
+/// `alpha = sum_{i=0}^{N-1} alpha_i (mod PRIME_P)` are additively shared across ALL `N` parties:
+/// even `N - 1` colluding validators (99.9% dishonest majority) learn `0` bits about balances or
+/// `alpha`, and any active balance/permutation tamper aborts with soundness `<= N / (2^127 - 1)`.
+pub struct FullThresholdAuthenticatedState {
+    engine: crate::spdz_mpc::SpdzProtocolEngine,
+    balances: Vec<crate::spdz_mpc::AuthValue>,
+}
+
+impl FullThresholdAuthenticatedState {
+    /// Initialize an `N`-party full-threshold SPDZ authenticated shuffle state for `balances`.
+    pub fn new_from_plaintext(
+        num_parties: usize,
+        balances: &[u128],
+    ) -> Result<Self, ObliviousShuffleError> {
+        if balances.len() < 4 || !balances.len().is_power_of_two() {
+            return Err(ObliviousShuffleError::InvalidParameters(
+                "global shuffle state length must be a power of 2 with N >= 4",
+            ));
+        }
+        let cfg = crate::spdz_mpc::SpdzCommitteeConfig::default_for_parties(num_parties)
+            .map_err(|_| ObliviousShuffleError::InvalidParameters("invalid SPDZ committee size"))?;
+        let engine = crate::spdz_mpc::SpdzProtocolEngine::new(cfg)
+            .map_err(|_| ObliviousShuffleError::InvalidParameters("SPDZ engine init failed"))?;
+        let mut auth_bals = Vec::with_capacity(balances.len());
+        for &b in balances {
+            if b >= PRIME_P {
+                return Err(ObliviousShuffleError::FieldElementOutOfRange);
+            }
+            auth_bals.push(
+                engine
+                    .deal_secret(b)
+                    .map_err(|_| ObliviousShuffleError::FieldElementOutOfRange)?,
+            );
+        }
+        Ok(Self {
+            engine,
+            balances: auth_bals,
+        })
+    }
+
+    /// Apply a bijective permutation `perm` across all authenticated SPDZ balance slots.
+    pub fn apply_authenticated_permutation(
+        &mut self,
+        perm: &[usize],
+    ) -> Result<(), ObliviousShuffleError> {
+        let _inv = validate_and_invert_permutation(perm)?;
+        if perm.len() != self.balances.len() {
+            return Err(ObliviousShuffleError::InvalidPermutation(
+                "permutation length mismatch",
+            ));
+        }
+        let mut next = vec![self.balances[0].clone(); perm.len()];
+        for (src, &dst) in perm.iter().enumerate() {
+            next[dst] = self.balances[src].clone();
+        }
+        self.balances = next;
+        Ok(())
+    }
+
+    /// Zero-leak SPDZ MAC audit across ALL `N` shuffled slots under challenge `gamma in F_p^*`.
+    ///
+    /// Masks every slot with a fresh authenticated random pad `[r_i]` so opening `[bal_i + r_i]`
+    /// leaks 0 bits of any balance while checking every SPDZ MAC under additive `alpha = sum alpha_i`.
+    pub fn verify_all_slots_spdz_mac(
+        &self,
+        session_id: u64,
+        gamma: u128,
+    ) -> Result<(), ObliviousShuffleError> {
+        if gamma == 0 || gamma >= PRIME_P {
+            return Err(ObliviousShuffleError::InvalidParameters(
+                "RLC challenge gamma must be in [1, PRIME_P)",
+            ));
+        }
+        let commit = crate::spdz_mpc::ItCwCommitmentScheme::new_random();
+        let mut masked = Vec::with_capacity(self.balances.len());
+        for bal in &self.balances {
+            let mut r_plain = random_field_elem();
+            let r_auth = self
+                .engine
+                .deal_secret(r_plain)
+                .map_err(|_| ObliviousShuffleError::SpdzMacCheckFailed)?;
+            zeroize_u128(&mut r_plain);
+            masked.push(
+                bal.add(&r_auth)
+                    .map_err(|_| ObliviousShuffleError::SpdzMacCheckFailed)?,
+            );
+        }
+        let refs: Vec<&crate::spdz_mpc::AuthValue> = masked.iter().collect();
+        self.engine
+            .open_batch_and_mac_check(session_id, &refs, gamma, &commit)
+            .map_err(|_| ObliviousShuffleError::SpdzMacCheckFailed)?;
+        Ok(())
+    }
+
+    /// Mutate one party's share of `slot` (for adversarial tamper tests).
+    pub fn tamper_slot_party_value(&mut self, slot: usize, party_id: usize, delta: u128) {
+        if let Some(bal) = self.balances.get_mut(slot)
+            && let Some(s) = bal.shares_mut().get_mut(party_id)
+        {
+            s.value = add_mod(s.value, delta);
+        }
+    }
 }

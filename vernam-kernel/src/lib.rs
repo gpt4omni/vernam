@@ -17,4 +17,6 @@ pub mod cw_mac;
 pub mod field;
 pub mod mpc_checks;
 pub mod shamir;
+pub mod spdz;
+pub mod state_transition;
 pub mod supply;
