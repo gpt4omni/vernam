@@ -18,23 +18,23 @@
 - **Dishonest-majority safety:** User-blinded vaults leak 0 bits even if all validators collude (for same-vault notes). Any single honest node can emit a cryptographically verified fraud proof to slash a malicious cartel and trigger deterministic Glass-Break committee recovery.
 - **Monetary policy & mining:** Smooth continuous integer decay from `50 VRNM` to a permanent `0.5 VRNM` tail emission floor, offset by `20%` permanent fee burn. Monotonic LWMA-1 network difficulty with SHA3-256 Proof-of-Pad payouts (`--payout <vrnm1...>`).
 - **Programmable agent primitives:** Sandboxed `.vca` v2 VM (express and private SPDZ modes), spending-capped delegated agent wallets, private compute escrow, and feeless L2 streaming payment channels with payer-signed WOTS+ Merkle checkpoints.
-- **Zero dependencies:** Pure `std` Rust (`0` crates in `Cargo.toml`). Builds offline.
+- **Zero dependencies:** Pure `std` Rust (`0` external crates; links only workspace-local `vernam-kernel`). Builds offline.
 
 ---
 
-## Benchmarks (`v4.3.0`)
+## Benchmarks (`v4.4.0`)
 
 Intel i9-11900 (8 AVX-512IFMA cores, `cargo run --release -- bench --hyper`). Every row reports real wall-clock measurements with exact scope and prep costs.
 
-| Layer | Result (`v4.3.0`) | Exact Scope |
+| Layer | Result (`v4.4.0`) | Exact Scope |
 | :--- | :--- | :--- |
-| L1 per-sender CW execution | **7.34M TPS exec** / **1.14M TPS e2e** (`prep 0.39 s`) | In-process 8 shards, OS-CSPRNG per-tx CW tag + registered batch MAC (not WOTS+/USS) |
-| L1 proposer-batch-sealed | **110.2M TPS exec** / **25.3M TPS e2e** (`prep 0.05 s`) | In-process 8 shards, registered OS-CSPRNG batch MAC only (no per-sender sigs) |
-| 4-thread 1-hop TCP replication | **5.30M TPS** (`0.32 ms` p50) | Single-process `127.0.0.1` sockets, online framing+MAC, 3x fanout `48.05 B/tx` (not 2-phase BFT) |
-| 4-thread TCP (`100 ms` delay) | **4.21M TPS** (`101.2 ms` p50) | Single-process loopback + 100 ms delay queue, `W=32`, `128 waves` (1-hop, not real WAN TCP) |
-| Shielded `(3-of-4)` SPDZ (52-bit) | **210k TPS** (`prep 1.10 s`) | In-process shared-mem, post-opening commit-reveal MAC, simulated trusted-dealer triples |
-| Owned-object fast path | **2.16M TPS** (`7.59 ms` exec, `33.8 ms` pre-sign) | In-process OS-CSPRNG registered per-shard + per-owner auth, 64-bit state |
-| L2 streaming channels (full tick) | **988 ns/tick** (`1.01M ticks/s` 1T, `60.4 ms` setup) | Feeless off-chain real SHA3-256 + CW-MAC + pad burn + WOTS+ checkpointing |
+| L1 per-sender keyed SHA3-256 auth | **4.53M TPS exec** / **1.24M TPS prep+exec** (`prep 0.31 s`) | In-memory 8 shards (`32 KiB/shard` L1d-hot), per-tx keyed SHA3-256 + batch MAC (not WOTS+/USS, no network/disk) |
+| L1 proposer-batch-sealed | **16.7M TPS exec** / **12.2M TPS prep+exec** (`prep 0.04 s`) | In-memory 8 shards (`32 KiB/shard` L1d-hot), registered batch MAC only (no per-sender sigs) |
+| 4-thread 2-phase TCP replication | **481k TPS** (`5.38 ms` p50 commit) | Single-process `127.0.0.1` sockets, per-sender auth + Prepare/Commit QC, `96.2 B/tx` total wire |
+| 4-thread 2-phase TCP (`100 ms` delay) | **501k TPS** (`119.0 ms` p50 commit) | Loopback + 100 ms user-space FIFO delay queue, `W=32`, `128 waves` (not real WAN TCP/`tc netem`) |
+| Shielded `(3-of-4)` SPDZ (52-bit) | **142k TPS online** / **1,766 TPS prep+online** (`prep 1.15 s`) | In-process shared-mem, 52-bit amount-only privacy (no sender auth/recipient bucket), simulated dealer triples |
+| Owned-object fast path | **2.90M TPS exec** / **559k TPS pre-sign+exec** | Single-node in-memory non-consensus multi-round zero-sum transfers, isolated owner keys |
+| L2 streaming channels (full tick) | **879 ns/tick** (`1.14M ticks/s` 1T, `53.6 ms` setup) | Feeless off-chain real SHA3-256 + CW-MAC + pad burn + WOTS+ checkpointing |
 
 ---
 

@@ -3183,6 +3183,23 @@ fn run_testnet_beacon_round(epoch: u64) -> Result<u128, String> {
     for node in &mut nodes {
         node.lock_commit_phase().map_err(|e| format!("{e}"))?;
     }
+    // C-07: Exchange committee recovery shares before full-committee degree-(t-1) reveal checks.
+    let mut rec_shares = Vec::new();
+    for d in 0..4u32 {
+        for holder in &nodes {
+            rec_shares.push(
+                holder
+                    .generate_recovery_share(d)
+                    .map_err(|e| format!("{e}"))?,
+            );
+        }
+    }
+    for node in &mut nodes {
+        for rs in &rec_shares {
+            node.receive_recovery_share(rs)
+                .map_err(|e| format!("{e}"))?;
+        }
+    }
     let mut reveals = Vec::with_capacity(4);
     for node in &mut nodes {
         reveals.push(node.generate_reveal().map_err(|e| format!("{e}"))?);

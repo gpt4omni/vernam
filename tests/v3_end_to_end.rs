@@ -80,10 +80,14 @@ fn test_v3_airgapped_cold_wallet_to_state_engine_and_bridged_fraud_freeze() {
     assert!(watch.address.to_bech32m(Network::Mainnet).starts_with("vrnm1"));
     assert_eq!(bundle.verifier_files.len(), 4);
 
-    // Load honest verifier #3's split USS share file independently.
-    let (share_acct, v3_shares) =
-        UssVerifierExportBundle::load_verifier_file(&bundle.verifier_files[3].1)
-            .expect("load verifier 3 USS share file");
+    // Load honest verifier #3's encrypted split USS share file independently (C-08).
+    let v3_key = bundle.verifier_key(bundle.verifier_files[3].0).expect("v3 key");
+    let (share_acct, v3_shares) = UssVerifierExportBundle::load_verifier_file_encrypted(
+        &bundle.verifier_files[3].1,
+        &v3_key,
+        Some(b"airgap-pass"),
+    )
+    .expect("load verifier 3 USS share file");
     assert_eq!(share_acct, watch.address);
     let mut v3_store = UssVerifierKeyStore::new(4).unwrap();
     for s in v3_shares {
@@ -290,13 +294,18 @@ fn test_v3_live_p2p_node_and_stateless_gateway_signed_tx_and_uss_share_roundtrip
         .address_balances
         .insert(watch.address, 50_000);
 
-    let (_acct, v0_shares) =
-        UssVerifierExportBundle::load_verifier_file(&bundle.verifier_files[0].1).unwrap();
+    let v0_key = bundle.verifier_key(bundle.verifier_files[0].0).expect("v0 key");
+    let (_acct, v0_shares) = UssVerifierExportBundle::load_verifier_file_encrypted(
+        &bundle.verifier_files[0].1,
+        &v0_key,
+        None,
+    )
+    .unwrap();
 
     // Sign cryptographic owner-authorization enrollment proof (burns OTS leaf #0).
     let mut cold_ks = OtsKeystoreWal::open(&cold_dir, None).expect("open cold keystore");
     let (owner_pk, enroll_sig) = cold_ks
-        .sign_uss_share_enrollment(Network::Testnet.chain_id(), &v0_shares[0])
+        .sign_uss_share_enrollment(Network::Testnet.chain_id(), &v0_shares[0], None)
         .expect("sign USS share enrollment");
     drop(cold_ks);
 

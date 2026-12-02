@@ -5199,6 +5199,18 @@ mod tests {
         for node in &mut nodes {
             assert_eq!(node.lock_commit_phase().unwrap().len(), n);
         }
+        // C-07: Exchange IC-MAC-authenticated committee recovery shares before reveal verification.
+        let mut committee_rec_shares = Vec::new();
+        for d in 0..n {
+            for holder in &nodes {
+                committee_rec_shares.push(holder.generate_recovery_share(d as u32).unwrap());
+            }
+        }
+        for node in &mut nodes {
+            for rs in &committee_rec_shares {
+                assert!(node.receive_recovery_share(rs).unwrap());
+            }
+        }
         let reveals: Vec<_> = nodes.iter().map(|node| node.generate_reveal().unwrap()).collect();
         let mut beacon_outputs = Vec::with_capacity(n);
         for node in &mut nodes {

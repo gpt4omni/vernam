@@ -35,8 +35,7 @@ use vernam_rs::fractal_wan_mesh::{
 use vernam_rs::glass_break::{
     ChannelAnchorRecord, MAX_UNIVERSAL_FRAUD_CERT_BYTES, RecoveryCommitteePlan,
     UniversalFraudCert, UniversalFraudKind, UniversalFraudVerifyContext,
-    channel_dispute_sign_bytes, delegation_breach_sign_bytes, shard_delta_sign_bytes,
-    spdz_blame_sign_bytes, state_fraud_sign_bytes,
+    shard_delta_sign_bytes, unilateral_close_claim_sign_bytes,
 };
 use vernam_rs::it_stream_channel::ItStreamChannel;
 use vernam_rs::ots_session::{
@@ -111,12 +110,36 @@ fn test_v4_all_compact_fraud_proofs_bridge_to_universal_cert_under_4096b() {
     let state_fp = state_eng
         .audit_proposed_block(&bad_hdr, &[bad_mint], &pub_tx_v)
         .expect_err("over-mint emits StateFraudProof");
-    let sf_msg = state_fraud_sign_bytes(chain_id, 0, 1, &state_fp.offending_block_hash);
+    let offending_bft_hdr = vernam_rs::safety_finality::BlockHeader {
+        shard_id: 0,
+        height: 1,
+        epoch: bad_hdr.epoch,
+        view: 0,
+        proposer_id: 0,
+        prev_header_hash: state_fp.prev_header.header_hash::<Sha3StateHash256>(),
+        tx_root: bad_hdr.tx_root,
+        state_root: bad_hdr.state_root,
+        validator_set_root: [0x20u8; 32],
+        nullifier_root: bad_hdr.nullifier_root,
+        total_minted: bad_hdr.supply.total_minted,
+        total_burned: bad_hdr.supply.total_burned,
+        circulating_supply: bad_hdr.supply.circulating_supply,
+        timestamp_secs: 1,
+    };
+    let sf_msg = offending_bft_hdr.vote_sign_bytes(vernam_rs::safety_finality::VotePhase::Commit);
     let sf_sigs = vec![
         vkeys[&0].sign_message(&sf_msg),
         vkeys[&1].sign_message(&sf_msg),
     ];
-    let c1 = bridge_state_fraud_to_universal_cert(&state_fp, chain_id, 0, 1, &sf_sigs, &auth).unwrap();
+    let c1 = bridge_state_fraud_to_universal_cert(
+        &state_fp,
+        &offending_bft_hdr,
+        vernam_rs::safety_finality::VotePhase::Commit,
+        chain_id,
+        &sf_sigs,
+        &auth,
+    )
+    .unwrap();
     let b1 = c1.to_bytes().unwrap();
     assert!(b1.len() <= MAX_UNIVERSAL_FRAUD_CERT_BYTES);
     assert_eq!(UniversalFraudCert::from_bytes(&b1).unwrap(), c1);
@@ -126,7 +149,7 @@ fn test_v4_all_compact_fraud_proofs_bridge_to_universal_cert_under_4096b() {
     c1_forged.offenders.push(2);
     assert!(c1_forged.verify(&auth).is_err());
 
-    // 2. SPDZ BlameCertificate -> UniversalFraudCert (C-06: authenticated SPBQ envelope)
+    // 2. SPDZ BlameCertificate -> UniversalFraudCert (H-25: culprit pre-opening SPDZ sig!)
     let spdz_k = 0x1122_3344_5566_7789u128;
     let spdz_s = 0x99AA_BBCC_DDEE_FF01u128;
     let spdz_x = 123u128;
@@ -134,13 +157,14 @@ fn test_v4_all_compact_fraud_proofs_bridge_to_universal_cert_under_4096b() {
         vernam_rs::field::add_mod(vernam_rs::field::mul_mod(spdz_k, spdz_x), spdz_s),
         1,
     );
+    let spdz_ctx = [0xBB; 32];
     let blame = BlameCertificate::new(
         99,
         Some(3),
         Some(0),
         CheaterReason::PairwiseItMacMismatch,
         vernam_rs::state_validity::encode_verifiable_spdz_bdoz_blame_transcript(
-            [0xBB; 32],
+            spdz_ctx,
             spdz_k,
             spdz_s,
             spdz_x,
@@ -148,10 +172,14 @@ fn test_v4_all_compact_fraud_proofs_bridge_to_universal_cert_under_4096b() {
         ),
     );
     let committee_map = [10u64, 11, 12, 13];
-    let blame_inner = blame.to_compact_fraud_bytes();
-    let spdz_msg = spdz_blame_sign_bytes(2, 5, 99, 13, &blame_inner);
-    let spdz_sigs = vec![vkeys[&13].sign_message(&spdz_msg)];
-    let c2 = bridge_spdz_blame_to_universal_cert(&blame, 2, 5, &committee_map, &spdz_sigs, &auth)
+    let spdz_msg = vernam_rs::state_validity::spdz_blame_culprit_sign_bytes(
+        &spdz_ctx,
+        13,
+        &blame.transcript_bytes,
+    )
+    .unwrap();
+    let spdz_sig = vkeys[&13].sign_message(&spdz_msg);
+    let c2 = bridge_spdz_blame_to_universal_cert(&blame, 2, 5, &committee_map, &spdz_sig, &auth)
         .unwrap();
     let b2 = c2.to_bytes().unwrap();
     assert_eq!(c2.kind, UniversalFraudKind::SpdzBlame);
@@ -160,7 +188,7 @@ fn test_v4_all_compact_fraud_proofs_bridge_to_universal_cert_under_4096b() {
     assert_eq!(UniversalFraudCert::from_bytes(&b2).unwrap(), c2);
     assert!(c2.verify(&auth).is_ok());
 
-    // 3. Agent CapabilityBreachProof -> UniversalFraudCert (C-06: authenticated DCBQ envelope)
+    // 3. Agent CapabilityBreachProof -> UniversalFraudCert (M-02/H-25: verified against registered cert!)
     let owner_seed = OtsSecretSeed::from_parts([0x11u8; 32], [0x22u8; 32]);
     let owner_tree = OtsMerkleTree::from_seed(&owner_seed, owner_seed.derive_pub_seed(), 4).unwrap();
     let agent_seed = OtsSecretSeed::from_parts([0x33u8; 32], [0x44u8; 32]);
@@ -197,17 +225,31 @@ fn test_v4_all_compact_fraud_proofs_bridge_to_universal_cert_under_4096b() {
         .sign_spend(2, vernam_rs::agent_capability::CAP_DOMAIN_SHIELDED, vendor, 100, [2u8; 32])
         .unwrap();
     let cap_breach = cap_tracker.authorize_and_record_spend(&bad_domain_req, 2).unwrap_err();
-    let cap_inner = cap_breach.to_compact_fraud_bytes();
-    let cap_msg = delegation_breach_sign_bytes(cap_breach.header.shard_id, 2, &cap_breach.cert_id, &cap_inner);
-    let cap_sigs = vec![vkeys[&9].sign_message(&cap_msg)];
-    let c3 = bridge_capability_breach_to_universal_cert(&cap_breach, 2, &cap_sigs, &auth).unwrap();
+    let c3 = bridge_capability_breach_to_universal_cert(
+        &cap_breach,
+        &cap_cert,
+        &bad_domain_req,
+        9,
+        chain_id,
+        2,
+    )
+    .unwrap();
     let b3 = c3.to_bytes().unwrap();
     assert_eq!(c3.kind, UniversalFraudKind::DelegationCapBreach);
     assert!(b3.len() <= MAX_UNIVERSAL_FRAUD_CERT_BYTES);
     assert_eq!(UniversalFraudCert::from_bytes(&b3).unwrap(), c3);
-    assert!(c3.verify(&auth).is_ok());
+    // M-02: Must fail without registered_cap_certs and pass with registered cert context!
+    assert!(c3.verify(&auth).is_err());
+    let mut reg_caps = std::collections::BTreeMap::new();
+    reg_caps.insert(cap_cert.cert_id, (9u64, cap_cert.clone()));
+    let ctx_cap = UniversalFraudVerifyContext {
+        chain_id,
+        registered_cap_certs: Some(&reg_caps),
+        ..Default::default()
+    };
+    assert!(c3.verify_with_context(&auth, &ctx_cap).is_ok());
 
-    // 4. ItStreamChannel ChannelDisputeProof -> UniversalFraudCert (C-06: anchored CHDQ envelope)
+    // 4. ItStreamChannel ChannelDisputeProof -> UniversalFraudCert (H-25: payer's original unilateral-close claim sig!)
     let ots_hdr = SessionDelegationHeader::new(
         chain_id,
         3,
@@ -237,10 +279,14 @@ fn test_v4_all_compact_fraud_proofs_bridge_to_universal_cert_under_4096b() {
         payer_hash_anchor: dispute.payer_hash_anchor,
         counterparty_id: 7,
     };
-    let disp_inner = dispute.to_compact_fraud_bytes();
-    let disp_msg = channel_dispute_sign_bytes(3, 2, dispute.channel_id, &disp_inner);
-    let disp_sigs = vec![vkeys[&7].sign_message(&disp_msg)];
-    let c4 = bridge_channel_dispute_to_universal_cert(&dispute, &anchor, 3, 2, &disp_sigs, &auth)
+    let disp_msg = unilateral_close_claim_sign_bytes(
+        3,
+        dispute.channel_id,
+        dispute.stale_seq,
+        dispute.stale_cumulative,
+    );
+    let disp_sig = vkeys[&7].sign_message(&disp_msg);
+    let c4 = bridge_channel_dispute_to_universal_cert(&dispute, &anchor, 3, 2, &disp_sig, &auth)
         .unwrap();
     let b4 = c4.to_bytes().unwrap();
     assert!(b4.len() <= MAX_UNIVERSAL_FRAUD_CERT_BYTES);
@@ -256,7 +302,7 @@ fn test_v4_all_compact_fraud_proofs_bridge_to_universal_cert_under_4096b() {
     };
     assert!(c4.verify_with_context(&auth, &ctx_ch).is_ok());
 
-    // 5. OTS DelegationCapBreachProof -> UniversalFraudCert (C-06: authenticated DCBQ envelope)
+    // 5. OTS DelegationCapBreachProof -> UniversalFraudCert (H-25: self-authenticating DCBQ!)
     let mut ks = OtsKeystoreWal::create_from_seed_with_kdf(
         tmp.join("cold"),
         OtsSecretSeed::from_master_seed(&[0x77u8; 32]),
@@ -279,7 +325,7 @@ fn test_v4_all_compact_fraud_proofs_bridge_to_universal_cert_under_4096b() {
         d_hot.session_key_root(),
     )
     .unwrap();
-    let d_cert = SessionDelegationCert::sign_offline(&mut ks, d_hdr).unwrap();
+    let d_cert = SessionDelegationCert::sign_offline(&mut ks, d_hdr, None).unwrap();
     let mut d_tracker = SessionCapTracker::from_verified_cert(&d_cert);
     let over_tx = CompactFastTx::new(1, 2, 60_000, 1, 0).unwrap();
     let over_tx_bytes = over_tx.to_bytes();
@@ -299,17 +345,14 @@ fn test_v4_all_compact_fraud_proofs_bridge_to_universal_cert_under_4096b() {
         .unwrap_err()
         .into_breach()
         .unwrap();
-    let d_inner = d_breach.to_compact_fraud_bytes().unwrap();
-    let d_msg = delegation_breach_sign_bytes(d_breach.header.shard_id, 5, &d_breach.cert_id, &d_inner);
-    let d_sigs = vec![vkeys[&4].sign_message(&d_msg)];
-    let c5 = bridge_delegation_breach_to_universal_cert(&d_breach, 5, &d_sigs, &auth).unwrap();
+    let c5 = bridge_delegation_breach_to_universal_cert(&d_breach, 4, 5).unwrap();
     let b5 = c5.to_bytes().unwrap();
     assert_eq!(c5.kind, UniversalFraudKind::DelegationCapBreach);
     assert!(b5.len() <= MAX_UNIVERSAL_FRAUD_CERT_BYTES);
     assert_eq!(UniversalFraudCert::from_bytes(&b5).unwrap(), c5);
     assert!(c5.verify(&auth).is_ok());
 
-    // 6. FractalShardMesh ShardDeltaFraudProof -> UniversalFraudCert (C-05/C-06: offender-signed SDFQ!)
+    // 6. FractalShardMesh ShardDeltaFraudProof -> UniversalFraudCert (C-05/C-06/C-28: offender-signed SDFQ!)
     let bad_deltas = vec![
         vernam_rs::fractal_wan_mesh::AccountNetDelta {
             account_id: 1,
@@ -342,6 +385,7 @@ fn test_v4_all_compact_fraud_proofs_bridge_to_universal_cert_under_4096b() {
         bad_header: bad_shard_hdr,
         claimed_supply_sum_mod_p: 100,
         sample_deltas: bad_deltas,
+        merkle_sum_proof: None,
     };
     let sd_msg = shard_delta_sign_bytes(7, 12, &shard_fp.bad_header.to_bytes());
     let sd_sigs = vec![
@@ -365,8 +409,8 @@ fn test_v4_glass_break_plan_to_epoch_ratchet_spdz_handover() {
     let old_cfg = SpdzCommitteeConfig::default_for_parties(10).unwrap();
     let old_engine = SpdzProtocolEngine::new(old_cfg).unwrap();
     let old_slots = vec![
-        old_engine.deal_secret(42_000_000).unwrap(),
-        old_engine.deal_secret(9_999_999).unwrap(),
+        EpochRatchetEngine::deal_epoch_bound_slot(10, &old_engine, 42_000_000).unwrap(),
+        EpochRatchetEngine::deal_epoch_bound_slot(10, &old_engine, 9_999_999).unwrap(),
     ];
 
     // Simulate a 90% cartel Glass-Break RecoveryCommitteePlan shrinking 10 -> 5 honest survivors+standby!
@@ -417,11 +461,11 @@ fn test_v4_glass_break_plan_to_epoch_ratchet_spdz_handover() {
     assert_eq!(handed.receipt.new_num_parties, 5);
     assert!(handed.receipt.blinded_mac_verified);
     assert_eq!(
-        handed.engine.open_and_mac_check(5001, &handed.slots[0], &commit).unwrap(),
+        EpochRatchetEngine::verify_epoch_bound_slot(5001, 11, &handed.engine, &handed.slots[0], &commit).unwrap(),
         42_000_000
     );
     assert_eq!(
-        handed.engine.open_and_mac_check(5002, &handed.slots[1], &commit).unwrap(),
+        EpochRatchetEngine::verify_epoch_bound_slot(5002, 11, &handed.engine, &handed.slots[1], &commit).unwrap(),
         9_999_999
     );
 }
@@ -429,24 +473,25 @@ fn test_v4_glass_break_plan_to_epoch_ratchet_spdz_handover() {
 #[test]
 fn test_v4_fractal_mesh_rs_da_and_per_shard_1_vern_fee_market() {
     // 1. FractalShardMesh + HomomorphicDeltaNetter + RsErasureDa (8, 12) exact recovery.
-    // B-02: Honest 3x proposer fanout + client ingress + 1,024-shard DAS accounting:
-    // 1,000,000 TPS/shard across 1,024 shards honestly exceeds a 1 Gbps VPS NIC, whereas
-    // a 128-shard / 100k TPS/shard deployment fits comfortably inside 1 Gbps.
+    // B-01/B-02: Honest 3x proposer fanout + client ingress + full RsErasureDa shred DAS accounting:
+    // 1,000,000 TPS/shard across 1,024 shards honestly exceeds even a 10 Gbps NIC, whereas a
+    // 16-shard / 10k TPS/shard deployment fits comfortably inside a 1 Gbps commodity VPS NIC.
     let mesh = FractalShardMesh::new(1_024, 8, 12).unwrap();
     let budget = mesh.evaluate_wan_budget(1_000_000.0, 48.0);
     assert!(budget.projected_global_wan_tps >= 1_000_000_000.0);
-    assert!(budget.das_sampling_mbps > 500.0);
+    assert!(budget.das_sampling_mbps > 10_000.0);
     assert!(!budget.fits_1gbps_commodity_vps);
+    assert!(!budget.fits_10gbps_datacenter_nic);
 
-    let mesh_1g = FractalShardMesh::new(128, 8, 12).unwrap();
-    let budget_1g = mesh_1g.evaluate_wan_budget(100_000.0, 48.0);
+    let mesh_1g = FractalShardMesh::new(16, 8, 12).unwrap();
+    let budget_1g = mesh_1g.evaluate_wan_budget(10_000.0, 48.0);
     assert!(budget_1g.fits_1gbps_commodity_vps);
 
     let da = RsErasureDa::new(8, 12).unwrap();
     let data = b"Vernam v4.0 Fractal WAN Reed-Solomon Data Availability Shred Payload!".repeat(8);
-    let (shreds, _root) = da.encode_bytes(&data, 0x1122_3344_5566_7788u128);
+    let (shreds, root) = da.try_encode_bytes_merkle(&data).unwrap();
     // Drop 4 of 12 shreds -> exact Lagrange reconstruction from remaining 8!
-    let recovered = da.decode_bytes(&shreds[4..12]).unwrap();
+    let recovered = da.decode_bytes_verified(&shreds[4..12], &root).unwrap();
     assert_eq!(&recovered[..data.len()], data.as_slice());
 
     // 2. Per-Shard Dynamic 1-Vern Micro-Fee Market: spam on Shard 7 leaves Shard 0 at 1 vern!
@@ -501,7 +546,7 @@ fn test_v4_agi_runtime_dark_pool_and_blind_compute_escrow_integration() {
     let enc_w: Vec<_> = [5u128, 7].iter().map(|&v| spdz.deal_secret(v).unwrap()).collect();
     let bias = spdz.deal_secret(3).unwrap(); // 4*5 + 6*7 + 3 = 65
     let make_triples = |base: u64| {
-        (0..3u64)
+        (0..5u64)
             .map(|i| {
                 let p = spdz.generate_beaver_triple().unwrap();
                 let s = spdz.generate_beaver_triple().unwrap();
@@ -510,7 +555,17 @@ fn test_v4_agi_runtime_dark_pool_and_blind_compute_escrow_integration() {
             })
             .collect::<Vec<_>>()
     };
-    let mut esc_ok = BlindComputeEscrow::lock(1, [1; 32], [2; 32], 10_000, 100, enc_x.clone()).unwrap();
+    let mut esc_ok = BlindComputeEscrow::lock_with_model_commitment(
+        1,
+        [1; 32],
+        [2; 32],
+        10_000,
+        100,
+        enc_x.clone(),
+        enc_w.clone(),
+        bias.clone(),
+    )
+    .unwrap();
     let settled = esc_ok
         .execute_and_settle(
             300,
@@ -526,7 +581,17 @@ fn test_v4_agi_runtime_dark_pool_and_blind_compute_escrow_integration() {
     assert_eq!(settled.state, EscrowState::ReleasedToProvider);
     assert_eq!(settled.provider_payout, 10_000);
 
-    let mut esc_bad = BlindComputeEscrow::lock(2, [1; 32], [2; 32], 10_000, 100, enc_x).unwrap();
+    let mut esc_bad = BlindComputeEscrow::lock_with_model_commitment(
+        2,
+        [1; 32],
+        [2; 32],
+        10_000,
+        100,
+        enc_x,
+        enc_w.clone(),
+        bias.clone(),
+    )
+    .unwrap();
     let refunded = esc_bad
         .execute_and_settle(
             500,

@@ -953,8 +953,10 @@ fn cmd_security_check() -> Result<(), String> {
         .iter()
         .fold(0u128, |acc, k| add_mod(acc, k.alpha_share()));
     let slots_e1 = vec![
-        engine_e1.deal_secret(123_456).map_err(|e| format!("{e}"))?,
-        engine_e1.deal_secret(987_654).map_err(|e| format!("{e}"))?,
+        EpochRatchetEngine::deal_epoch_bound_slot(1, &engine_e1, 123_456)
+            .map_err(|e| format!("{e}"))?,
+        EpochRatchetEngine::deal_epoch_bound_slot(1, &engine_e1, 987_654)
+            .map_err(|e| format!("{e}"))?,
     ];
     let triples: Vec<_> = (0..slots_e1.len())
         .map(|i| {
@@ -975,10 +977,14 @@ fn cmd_security_check() -> Result<(), String> {
         .party_keys()
         .iter()
         .fold(0u128, |acc, k| add_mod(acc, k.alpha_share()));
-    let bal0 = ratcheted
-        .engine
-        .open_and_mac_check(900, &ratcheted.slots[0], &commit)
-        .map_err(|e| format!("open ratcheted slot 0: {e:?}"))?;
+    let bal0 = EpochRatchetEngine::verify_epoch_bound_slot(
+        900,
+        2,
+        &ratcheted.engine,
+        &ratcheted.slots[0],
+        &commit,
+    )
+    .map_err(|e| format!("open ratcheted slot 0: {e:?}"))?;
     if e1_alpha == e2_alpha || bal0 != 123_456 || !ratcheted.receipt.blinded_mac_verified {
         let _ = fs::remove_dir_all(&base_tmp);
         return Err("FAIL: epoch ratchet invariant failed!".to_string());
@@ -1056,7 +1062,7 @@ fn cmd_security_check() -> Result<(), String> {
         hot_sess.session_key_root(),
     )
     .map_err(|e| format!("{e}"))?;
-    let sess_cert = SessionDelegationCert::sign_offline(&mut ks0, sess_hdr)
+    let sess_cert = SessionDelegationCert::sign_offline(&mut ks0, sess_hdr, None)
         .map_err(|e| format!("{e}"))?;
     sess_cert
         .verify_offline(chain_id, 5)
@@ -1377,12 +1383,22 @@ fn cmd_agi_demo() -> Result<(), String> {
     let enc_w: Vec<_> = [10u128, 20].iter().map(|&v| spdz4.deal_secret(v).unwrap()).collect();
     let bias = spdz4.deal_secret(7).unwrap(); // 3*10 + 5*20 + 7 = 137
     let mut esc_triples = Vec::new();
-    for i in 0..3u64 {
+    for i in 0..5u64 {
         let p = spdz4.generate_beaver_triple().unwrap();
         let s = spdz4.generate_beaver_triple().unwrap();
         esc_triples.push(spdz4.sacrifice_verify_triple(500 + i * 10, p, s, random_nonzero_field_elem(), &commit).unwrap());
     }
-    let mut esc = BlindComputeEscrow::lock(1, treasury, vendor, 50_000, 100, enc_x).map_err(|e| format!("{e}"))?;
+    let mut esc = BlindComputeEscrow::lock_with_model_commitment(
+        1,
+        treasury,
+        vendor,
+        50_000,
+        100,
+        enc_x,
+        enc_w.clone(),
+        bias.clone(),
+    )
+    .map_err(|e| format!("{e}"))?;
     let esc_res = esc
         .execute_and_settle(600, 50, &spdz4, &enc_w, &bias, spdz4.deal_secret(137).unwrap(), esc_triples, &commit)
         .map_err(|e| format!("{e}"))?;
@@ -1529,6 +1545,22 @@ fn cmd_pop_mine() -> Result<(), String> {
     }
     for node in &mut nodes {
         node.lock_commit_phase().map_err(|e| format!("{e}"))?;
+    }
+    let mut rec_shares = Vec::new();
+    for d in 0..4u32 {
+        for holder in &nodes {
+            rec_shares.push(
+                holder
+                    .generate_recovery_share(d)
+                    .map_err(|e| format!("{e}"))?,
+            );
+        }
+    }
+    for node in &mut nodes {
+        for rs in &rec_shares {
+            node.receive_recovery_share(rs)
+                .map_err(|e| format!("{e}"))?;
+        }
     }
     let mut reveals = Vec::with_capacity(4);
     for node in &mut nodes {
@@ -3590,15 +3622,17 @@ fn cmd_circuits_demo() -> Result<(), String> {
     // 5. Deterministic Pure-Integer Adaptive Protocol Controller
     println!("[5/5] Deterministic Bounded Self-Tuning Protocol Controller (Zero Float / Zero AI Oracle)");
     let mut tuner = AdaptiveProtocolController::default();
-    let r = tuner.step_epoch(&EpochTelemetryInput {
-        epoch: 1,
-        express_utilization_bps: 9_000,
-        shielded_utilization_bps: 8_500,
-        beaver_pool_fill_bps: 1_500,
-        observed_qber_bps: 750, // 7.5% QBER spike -> immediate PSS tightening!
-        verified_candidate_pool: 12,
-        slashing_events_in_epoch: 1,
-    });
+    let r = tuner
+        .step_epoch(&EpochTelemetryInput {
+            epoch: 1,
+            express_utilization_bps: 9_000,
+            shielded_utilization_bps: 8_500,
+            beaver_pool_fill_bps: 1_500,
+            observed_qber_bps: 750, // 7.5% QBER spike -> immediate PSS tightening!
+            verified_candidate_pool: 12,
+            slashing_events_in_epoch: 1,
+        })
+        .map_err(|e| e.to_string())?;
     println!(
         "  Under congestion+threat: express_fee={} -> {} vern | PSS interval={}s -> {}s | beaver_target={}",
         r.previous.express_fee_vern,
@@ -3692,18 +3726,30 @@ fn cmd_v2_demo() -> Result<(), String> {
     let shares = split_secret(secret, 3, &[1, 2, 3, 4]).map_err(|e| format!("{e}"))?;
     let target_x = 4u64; // Validator 4 crashed!
     let helper_xs = [1u64, 2, 3];
-    let mut incoming: [Vec<u128>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-    for _ in 0..3 {
-        let blinds = prepare_recovery_blinding(target_x, &helper_xs, 3)
-            .map_err(|e| format!("{e}"))?;
-        for (idx, &(_, b)) in blinds.iter().enumerate() {
-            incoming[idx].push(b);
-        }
+    let mut dealer_rows = Vec::with_capacity(3);
+    for &dx in &helper_xs {
+        dealer_rows.push(
+            prepare_recovery_blinding(dx, target_x, &helper_xs, 3)
+                .map_err(|e| format!("{e}"))?,
+        );
     }
+    let verified_blinds = vernam_rs::vault_recovery::verify_bivariate_blinding_round(
+        target_x,
+        &helper_xs,
+        3,
+        &dealer_rows,
+    )
+    .map_err(|e| format!("{e}"))?;
     let mut blinded_helpers = Vec::with_capacity(3);
     for (idx, &hx) in helper_xs.iter().enumerate() {
-        let bs = compute_blinded_helper_share(shares[idx].y(), &incoming[idx])
-            .map_err(|e| format!("{e}"))?;
+        let bs = compute_blinded_helper_share(
+            hx,
+            shares[idx].y(),
+            target_x,
+            3,
+            &verified_blinds.per_helper_rows[idx],
+        )
+        .map_err(|e| format!("{e}"))?;
         blinded_helpers.push((hx, bs));
     }
     let recovered_share4 = recover_single_share_at_x(target_x, &blinded_helpers, 3)
@@ -3783,6 +3829,25 @@ fn cmd_v1_demo() -> Result<(), String> {
     for i in 0..4usize {
         nodes[i].lock_commit_phase().map_err(|e| format!("{e}"))?;
     }
+    // Exchange committee recovery shares from honest holders V0..V2 for all 4 dealers (C-07),
+    // verifying V0..V2 reveals across the committee AND forcibly reconstructing V3's aborted secret!
+    let mut all_rec_shares = Vec::new();
+    for d in 0..4u32 {
+        for holder in 0..3usize {
+            all_rec_shares.push(
+                nodes[holder]
+                    .generate_recovery_share(d)
+                    .map_err(|e| format!("{e}"))?,
+            );
+        }
+    }
+    for rs in &all_rec_shares {
+        for i in 0..3usize {
+            nodes[i]
+                .receive_recovery_share(rs)
+                .map_err(|e| format!("{e}"))?;
+        }
+    }
     // Only V0, V1, V2 reveal; V3 ABORTS to try to bias the beacon!
     let mut reveals = Vec::new();
     for i in 0..3usize {
@@ -3791,22 +3856,6 @@ fn cmd_v1_demo() -> Result<(), String> {
     for r in &reveals {
         for i in 0..3usize {
             nodes[i].receive_reveal(r).map_err(|e| format!("{e}"))?;
-        }
-    }
-    // V0, V1, V2 forcibly reconstruct V3's aborted secret via Lagrange recovery shares!
-    let mut rec_shares = Vec::new();
-    for holder in 0..3usize {
-        rec_shares.push(
-            nodes[holder]
-                .generate_recovery_share(3)
-                .map_err(|e| format!("{e}"))?,
-        );
-    }
-    for rs in &rec_shares {
-        for i in 0..3usize {
-            nodes[i]
-                .receive_recovery_share(rs)
-                .map_err(|e| format!("{e}"))?;
         }
     }
     let out0 = nodes[0].finalize_epoch().map_err(|e| format!("{e}"))?;

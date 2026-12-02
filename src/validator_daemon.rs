@@ -2197,7 +2197,27 @@ fn run_committee_threshold_beacon(
         }
     }
 
-    // Phase 2: Direct reveals & deterministic consensus output.
+    // Phase 2: Exchange committee recovery shares (C-07) + direct reveals & consensus output.
+    let mut rec_shares = Vec::with_capacity(n * n);
+    for d in 0..n {
+        for holder in &nodes {
+            rec_shares.push(
+                holder
+                    .generate_recovery_share(d as u32)
+                    .map_err(|e| format!("generate_recovery_share failed: {e}"))?,
+            );
+        }
+    }
+    for node in &mut nodes {
+        for rs in &rec_shares {
+            let ok = node
+                .receive_recovery_share(rs)
+                .map_err(|e| format!("receive_recovery_share failed on v{}: {e}", node.validator_id()))?;
+            if !ok {
+                return Err(format!("invalid beacon recovery share from holder {}", rs.holder_id));
+            }
+        }
+    }
     let reveals: Vec<_> = nodes
         .iter()
         .map(|node| {

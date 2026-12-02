@@ -8,4 +8,7 @@ version = "1.0.0"
 
 [[package]]
 name = "vernam-rs"
-version = "4.2.0"
+version = "4.4.0"
+dependencies = [
+ "vernam-kernel",
+]

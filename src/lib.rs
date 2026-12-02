@@ -1,10 +1,13 @@
-//! Vernam (VRNM) v4.0 — Zero-dependency, 1B+ TPS AVX-512IFMA sharded OTP ledger,
+//! Vernam (VRNM) v4.4: Zero-dependency AVX-512IFMA sharded OTP ledger,
 //! dishonest-majority SPDZ IT-MPC, offline OTS/USS session wallet, Glass-Break accountable-safety
 //! DAG, Fractal WAN mesh, and Adaptive AGI Runtime.
 //!
-//! Zero external crates (`std`-only). Separates its Pure Information-Theoretic (`P = NP`-proof)
-//! core over `F_(2^127 - 1)` from its explicitly labeled Minicrypt post-quantum hash layer
-//! (`keccak` / `address` / `ots_sig`) for zero-setup air-gapped offline keygen.
+//! Zero external crates (`std`-only; links only workspace-local `vernam-kernel`). Separates its
+//! Pure Information-Theoretic (`P = NP`-proof) core over `F_(2^127 - 1)` from its explicitly
+//! labeled Minicrypt post-quantum hash layer (`keccak` / `address` / `ots_sig`) for zero-setup
+//! air-gapped offline keygen.
+
+pub use vernam_kernel;
 
 pub mod adaptive_tuner;
 pub mod address;
