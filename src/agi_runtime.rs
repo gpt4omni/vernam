@@ -886,6 +886,30 @@ impl AgiRuntime {
         }
     }
 
+    /// Construct an [`AgiRuntime`] seeded strictly from an immutable genesis balance allocation.
+    /// Production builds have ZERO post-construction unauthenticated minting (`credit_account`
+    /// is compiled only under `test` or `feature = "bench-sim"`).
+    pub fn from_genesis_balances(
+        chain_id: u64,
+        genesis_balances: &[([u8; 32], u64)],
+    ) -> Result<Self, AgiRuntimeError> {
+        let mut rt = Self::new_for_chain(chain_id);
+        let mut total: u64 = 0;
+        for &(account, amount) in genesis_balances {
+            total = total
+                .checked_add(amount)
+                .ok_or(AgiRuntimeError::ArithmeticOverflow)?;
+            if total > crate::tokenomics::MAX_SUPPLY {
+                return Err(AgiRuntimeError::ConservationViolated);
+            }
+            let entry = rt.balances.entry(account).or_insert(0);
+            *entry = entry
+                .checked_add(amount)
+                .ok_or(AgiRuntimeError::ArithmeticOverflow)?;
+        }
+        Ok(rt)
+    }
+
     #[inline]
     pub const fn chain_id(&self) -> u64 {
         self.chain_id
@@ -932,7 +956,10 @@ impl AgiRuntime {
         self.current_epoch
     }
 
-    /// Credit initial genesis/faucet balance for an account.
+    /// Credit test/simulation balance for an account.
+    /// Restricted strictly to `#[cfg(any(test, feature = "bench-sim"))]` so production builds
+    /// have ZERO unauthenticated runtime minting; use [`Self::from_genesis_balances`] instead.
+    #[cfg(any(test, feature = "bench-sim"))]
     pub fn credit_account(&mut self, account: [u8; 32], amount: u64) {
         let entry = self.balances.entry(account).or_insert(0);
         *entry = entry.saturating_add(amount);

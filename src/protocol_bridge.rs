@@ -50,7 +50,7 @@ use crate::safety_finality::{
     BlockHeader, ConsensusAuthVerifier, Digest32, FinalityError, FraudProof,
     InvalidStateFraudProof, QuorumCertificate, StateViolationKind,
     TxAuthVerifier as SafetyTxAuthVerifier, ValidatorVoteSig, VotePhase, cw_vote_tag_it,
-    domain_digest_256,
+    domain_digest_256, verify_cw_vote_tag_it,
 };
 use crate::spdz_mpc::{AuthValue, BlameCertificate, SpdzCommitmentScheme, SpdzProtocolEngine};
 use crate::state_validity::{
@@ -630,7 +630,7 @@ impl ConsensusAuthVerifier for WotsConsensusAuthVerifier {
         };
         if let Some(idx) = shares
             .iter()
-            .position(|&(r, s)| ct_eq_16(&cw_vote_tag_it(r, s, msg), tag))
+            .position(|&(r, s)| verify_cw_vote_tag_it(r, s, msg, tag))
         {
             let (mut burned_r, mut burned_s) = shares.swap_remove(idx);
             zeroize_u128(&mut burned_r);

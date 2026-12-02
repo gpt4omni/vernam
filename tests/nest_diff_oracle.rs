@@ -1,7 +1,7 @@
 //! Ring 3: Bit-Exact Differential Oracle Matrix (`tests/nest_diff_oracle.rs`).
 //!
 //! Verifies bit-exact equivalence across all accelerated SIMD / runtime-dispatched
-//! cryptographic and execution backends against the pure scalar `vernam_kernel`
+//! cryptographic and execution backends against the pure scalar `vernam_primitives`
 //! reference implementations and an independent minimal ledger oracle.
 //!
 //! Supports `VRNM_FUZZ_ITERS` env var (default 10_000 for field SIMD fuzzing,
@@ -10,10 +10,10 @@
 
 use std::collections::BTreeMap;
 
-use vernam_kernel::cw_mac::OneTimeCwKey;
-use vernam_kernel::field::{self as kfield, PRIME_P};
-use vernam_kernel::spdz as kspdz;
-use vernam_kernel::supply::{self as ksupply, DEFAULT_FEE_BURN_BPS, BPS_DENOMINATOR};
+use vernam_primitives::cw_mac::OneTimeCwKey;
+use vernam_primitives::field::{self as kfield, PRIME_P};
+use vernam_primitives::spdz as kspdz;
+use vernam_primitives::supply::{self as ksupply, DEFAULT_FEE_BURN_BPS, BPS_DENOMINATOR};
 
 use vernam_rs::fast_engine::{CompactTx, FastExpressCluster};
 use vernam_rs::simd_field::{
@@ -160,7 +160,7 @@ fn scalar_cw_mac_u128_stream(words: &[u128], r: u128, s: u128) -> [u8; 16] {
 }
 
 // ============================================================================
-// 1. SIMD Field8x vs. Scalar vernam_kernel::field
+// 1. SIMD Field8x vs. Scalar vernam_primitives::field
 // ============================================================================
 
 #[test]
@@ -378,7 +378,7 @@ fn oracle_simd_horner_cw_mac_and_mac_rlc() {
 }
 
 // ============================================================================
-// 2. SpdzSimdBatchVerifier vs. Scalar vernam_kernel::spdz
+// 2. SpdzSimdBatchVerifier vs. Scalar vernam_primitives::spdz
 // ============================================================================
 
 #[test]
@@ -386,7 +386,7 @@ fn oracle_spdz_simd_batch_vs_kernel_spdz() {
     let iters = scaled_iters(400, 25, 40);
     let mut rng = SplitMix64::new(0xD1FF_59D2_0000_0003);
 
-    // First verify SpdzField8x arithmetic & rlc_packed_8x against vernam_kernel::field.
+    // First verify SpdzField8x arithmetic & rlc_packed_8x against vernam_primitives::field.
     for iter in 0..iters {
         let a_arr = rng.next_field_8();
         let b_arr = rng.next_field_8();
@@ -429,7 +429,7 @@ fn oracle_spdz_simd_batch_vs_kernel_spdz() {
         assert_eq!(rlc_got, rlc_exp, "rlc_packed_8x mismatch iter={iter}");
     }
 
-    // Now fuzz SpdzSimdBatchVerifier vs vernam_kernel::spdz residuals across N = 4..=16.
+    // Now fuzz SpdzSimdBatchVerifier vs vernam_primitives::spdz residuals across N = 4..=16.
     let commit = ItCwCommitmentScheme::new_random();
     let party_counts = [4usize, 7, 10, 16];
     let batch_iters = scaled_iters(64, 160, 12);
@@ -461,7 +461,7 @@ fn oracle_spdz_simd_batch_vs_kernel_spdz() {
 
         let gamma = rng.next_nonzero_field();
 
-        // Honest case: both SpdzSimdBatchVerifier and vernam_kernel::spdz MUST accept!
+        // Honest case: both SpdzSimdBatchVerifier and vernam_primitives::spdz MUST accept!
         let honest_batch = SoaSpdzBatch::from_auth_values(&auth_items).expect("honest SoaSpdzBatch");
         assert!(
             verifier
@@ -769,7 +769,7 @@ fn oracle_turbo_spdz_vs_scalar_spdz_protocol_engine() {
 }
 
 // ============================================================================
-// 4. turbo_crypto.rs vs. vernam_kernel::{field, cw_mac}
+// 4. turbo_crypto.rs vs. vernam_primitives::{field, cw_mac}
 // ============================================================================
 
 #[test]
@@ -981,7 +981,7 @@ fn oracle_express_execution_conservation_and_fee_burn() {
     );
     assert_eq!(turbo_cluster.validator_snapshot(0).balances.as_slice(), ref_bals.as_slice());
 
-    // 5b. DeterministicStateEngine + vernam_kernel::supply 20%/80% fee-burn conservation oracle.
+    // 5b. DeterministicStateEngine + vernam_primitives::supply 20%/80% fee-burn conservation oracle.
     let mut engine = DeterministicStateEngine::<DefaultFieldSpongeHash256>::genesis();
     let mut ref_map: BTreeMap<[u8; 32], u64> = BTreeMap::new();
     let mut ref_minted: u64 = 0;

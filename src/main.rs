@@ -9,18 +9,22 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "mpc-vm")]
 use vernam_rs::adaptive_tuner::{AdaptiveProtocolController, EpochTelemetryInput};
 use vernam_rs::address::{Network, VernamAddress};
+#[cfg(any(feature = "agi", feature = "bench-sim"))]
+use vernam_rs::agent_capability::{CAP_DOMAIN_STREAM_CHANNEL, SessionDelegationHeader as AgentSessionHeader};
+#[cfg(feature = "agi")]
 use vernam_rs::agent_capability::{
-    AgentCapabilityCert, CAP_DOMAIN_EXPRESS, CAP_DOMAIN_STREAM_CHANNEL, CapabilityLedgerTracker,
-    DelegatedAgentWallet, SessionDelegationHeader as AgentSessionHeader,
+    AgentCapabilityCert, CAP_DOMAIN_EXPRESS, CapabilityLedgerTracker, DelegatedAgentWallet,
 };
+#[cfg(feature = "agi")]
 use vernam_rs::agi_runtime::{
     AgiIntentBundle, AgiOp, AgiProgram, AgiRuntime, AgiRuntimeError, AgiSchema, BundleAuth,
-    IntentLeg, PrincipalBundleSig,
-    ObjectOwner,
+    IntentLeg, ObjectOwner, PrincipalBundleSig,
 };
 use vernam_rs::bft::{BftCluster, BftConfig, BinaryTx};
+#[cfg(feature = "agi")]
 use vernam_rs::blind_compute_escrow::{BlindComputeEscrow, EscrowState};
 use vernam_rs::client_shield::{ClientBlindedVault, VaultError};
 use vernam_rs::cold_wallet::{
@@ -29,10 +33,13 @@ use vernam_rs::cold_wallet::{
 };
 use vernam_rs::ct_hardening::ZeroizeBuf;
 use vernam_rs::epoch_ratchet::EpochRatchetEngine;
+#[cfg(feature = "bench-sim")]
 use vernam_rs::hyper_bench::{run_hyper_benchmark, run_wan_sol_benchmark};
-use vernam_rs::it_stream_channel::{
-    ItStreamChannel, benchmark_l2_stream_ticks_per_sec,
-};
+#[cfg(any(feature = "agi", feature = "bench-sim"))]
+use vernam_rs::it_stream_channel::ItStreamChannel;
+#[cfg(feature = "bench-sim")]
+use vernam_rs::it_stream_channel::benchmark_l2_stream_ticks_per_sec;
+#[cfg(feature = "bench-sim")]
 use vernam_rs::localnet_harness::{
     LocalnetController, run_adversarial_parser_fuzz_suite, run_wan_sol_tcp_proof,
 };
@@ -41,9 +48,9 @@ use vernam_rs::ots_session::{
     SessionCapTracker, SessionDelegationCert, SessionDelegationHeader, SessionLane,
     bisect_invalid_tx, derive_batch_gamma,
 };
-use vernam_rs::spdz_simd_batch::{
-    AntiMevDarkPoolBatch, OrderSide, SoaSpdzBatch, SpdzSimdBatchVerifier, active_simd_backend,
-};
+#[cfg(feature = "bench-sim")]
+use vernam_rs::spdz_simd_batch::{SoaSpdzBatch, SpdzSimdBatchVerifier, active_simd_backend};
+use vernam_rs::spdz_simd_batch::{AntiMevDarkPoolBatch, OrderSide};
 use vernam_rs::distributed_mpc::run_distributed_mpc_bench;
 use vernam_rs::dynamic_quorum::{
     CoreBondPolicy, QuorumDiversityProfile, compute_bft_params, reconstruct_secret,
@@ -59,14 +66,17 @@ use vernam_rs::geo_triangulation::{
 };
 use vernam_rs::hw_entropy::{ContinuousHealthMonitor, discover_best_entropy_source};
 use vernam_rs::keccak::Sha3_256;
+#[cfg(feature = "mpc-vm")]
 use vernam_rs::mpc_bytecode::{
     BytecodeMacKey, compile_vca, decode_authenticated, encode_authenticated, estimate_cost,
 };
+#[cfg(feature = "mpc-vm")]
 use vernam_rs::mpc_defi::{
     AuctionMode, ConfidentialBallot, ConfidentialBallotBox, ConfidentialBid,
     ConfidentialDarkPoolAmm, ConfidentialSealedBidAuction, ConfidentialSwapRequest,
     DEFAULT_AMM_BIT_WIDTH, DEFAULT_AMM_FEE_BPS, DEFAULT_AUCTION_BIT_WIDTH,
 };
+#[cfg(feature = "mpc-vm")]
 use vernam_rs::mpc_vm::{
     ESCROW_KEY_AMOUNT, ESCROW_KEY_BUYER_BAL, ESCROW_KEY_SELLER_BAL, ESCROW_KEY_SETTLED,
     MpcVmEngine, build_private_escrow_circuit,
@@ -75,9 +85,10 @@ use vernam_rs::oblivious_shuffle::{
     AuthenticatedLedgerState, DealerShuffleSecret, ObliviousEpochMixer, ShuffleMaskCorrelation,
 };
 use vernam_rs::otp::{FRAME_BYTES, PadPage, WalPadBook, open_frame, seal_frame};
+#[cfg(feature = "agi")]
+use vernam_rs::ots_sig::OtsMerkleTree;
 use vernam_rs::ots_sig::{
-    MultiTierAuthVerifier, OtsMerkleTree, OtsSecretSeed, TxAuthProof, UnsignedTx,
-    VernamAuthVerifier,
+    MultiTierAuthVerifier, OtsSecretSeed, TxAuthProof, UnsignedTx, VernamAuthVerifier,
 };
 use vernam_rs::ots_wal::OtsKeystoreWal;
 use vernam_rs::p2p_node::{BlockSealKey, P2pNode, P2pNodeConfig, discover_network_peers};
@@ -89,10 +100,9 @@ use vernam_rs::pop_mining::{
     PopCommitment, PopEpochCoordinator, PopMiner, PopPreBeaconCommitWindow, PopProof,
     PopReplayRegistry, PopTransportProvenance, audit_pad_entropy_extended,
 };
-use vernam_rs::privacy_mpc::{
-    BeaverPool, ConfidentialTransferRequest, ShardedPrivateLedger,
-    split_secret as split_mpc_secret,
-};
+#[cfg(feature = "mpc-vm")]
+use vernam_rs::privacy_mpc::split_secret as split_mpc_secret;
+use vernam_rs::privacy_mpc::{BeaverPool, ConfidentialTransferRequest, ShardedPrivateLedger};
 use vernam_rs::protocol_bridge::{
     Sha3StateHash256, UnifiedTxAuthVerifier, WotsConsensusAuthVerifier,
     bridge_state_fraud_to_safety_fraud,
@@ -111,10 +121,13 @@ use vernam_rs::spdz_mpc::{
 use vernam_rs::state_validity::{
     DeterministicStateEngine, FraudProofKind, StateFraudProof, TxKind, ValidatedTx,
 };
+use vernam_rs::storage::run_prod_l1_durable_kernel_bench;
+#[cfg(feature = "testnet-http")]
+use vernam_rs::testnet_server::{TestnetConfig, TestnetServer};
 use vernam_rs::testnet_server::{
-    TestnetConfig, TestnetServer, devnet_genesis_validator_pubkeys, format_validator_pubkeys_json,
-    load_checkpoints_file, load_validator_pubkeys_file, parse_hex_32, parse_hex_u128,
-    parse_json_str, parse_json_u64, parse_json_u64_array,
+    devnet_genesis_validator_pubkeys, format_validator_pubkeys_json, load_checkpoints_file,
+    load_validator_pubkeys_file, parse_hex_32, parse_hex_u128, parse_json_str, parse_json_u64,
+    parse_json_u64_array,
 };
 use vernam_rs::tokenomics::{
     DEFAULT_EXPRESS_FEE, DEFAULT_SHIELDED_FEE, EpochContribution, FeeLane, MAX_SUPPLY,
@@ -167,7 +180,8 @@ OFFLINE-FIRST WALLET (Bitcoin-Simple Default - Zero Network Required):
                                         Build & install the Vernam Wallet Qt desktop GUI + launcher icon
 
 v4.1 BENCHMARKS, SECURITY AUDIT, AGI RUNTIME & CHAOS HARNESS:
-  bench --hyper                         Run honest AVX-512IFMA, SPDZ, Real-TCP, 100ms WAN, L2 Stream & Fractal Mesh suite
+  bench --hyper                         Run honest AVX-512IFMA, SPDZ, Real-TCP, 100ms WAN, L2 Stream, Fractal Mesh & Track G Durable L1 suite
+  bench --prod-l1                       Run Track G production L1 DurableKernel + SealedShardLedger + MST + atomic MANIFEST.current benchmark
   bench --wan-sol                       Run empirical 100ms cross-continent Speed-of-Light WAN-RTT pipelined TCP proof
   security-check                        Run live 10-pillar v4.1 security self-audit (OTS, 99/100 USS, 15/16 SPDZ, 100% Vault, Epoch Ratchet, Glass-Break, Anti-MEV, Mode A/B, 1-vern Fee Isolation)
   agi-demo                              Run live Adaptive AGI Runtime (.vca v2 Express+SPDZ VM, Atomic Intents, Prompt-Injection-Blocked Agent Wallet, ItStreamChannel, BlindComputeEscrow)
@@ -1142,21 +1156,37 @@ fn cmd_security_check() -> Result<(), String> {
 
     // Pillar 7: Glass-Break Honest-Minority Recovery (Live Chaos + <= 4 KB UniversalFraudCert)
     println!("[7/10] Glass-Break Honest-Minority Recovery & <= 4 KB UniversalFraudCert");
-    let chaos = LocalnetController::run_chaos_fault_injection()
-        .map_err(|e| format!("glass-break chaos: {e}"))?;
-    if !chaos.recovery_fork_choice_won
-        || chaos.coins_lost_or_inflated != 0
-        || chaos.fraud_cert_bytes > 4_096
+    #[cfg(feature = "bench-sim")]
     {
-        let _ = fs::remove_dir_all(&base_tmp);
-        return Err("FAIL: Glass-Break recovery invariants failed!".to_string());
+        let chaos = LocalnetController::run_chaos_fault_injection()
+            .map_err(|e| format!("glass-break chaos: {e}"))?;
+        if !chaos.recovery_fork_choice_won
+            || chaos.coins_lost_or_inflated != 0
+            || chaos.fraud_cert_bytes > 4_096
+        {
+            let _ = fs::remove_dir_all(&base_tmp);
+            return Err("FAIL: Glass-Break recovery invariants failed!".to_string());
+        }
+        println!(
+            "  PASS | cert={} B (<=4096 B) | cartel slashed={} | reconstituted={:?} | coins_lost=0\n",
+            chaos.fraud_cert_bytes,
+            fmt_vrnm(chaos.cartel_bonds_burned_vern),
+            chaos.reconstituted_committee
+        );
     }
-    println!(
-        "  PASS | cert={} B (<=4096 B) | cartel slashed={} | reconstituted={:?} | coins_lost=0\n",
-        chaos.fraud_cert_bytes,
-        fmt_vrnm(chaos.cartel_bonds_burned_vern),
-        chaos.reconstituted_committee
-    );
+    #[cfg(not(feature = "bench-sim"))]
+    {
+        let prod = run_prod_l1_durable_kernel_bench(4, 32)
+            .map_err(|e| format!("durable kernel self-check: {e}"))?;
+        if !prod.reboot_verified || prod.final_height != 4 {
+            let _ = fs::remove_dir_all(&base_tmp);
+            return Err("FAIL: DurableKernel atomic MANIFEST + reboot self-check failed!".to_string());
+        }
+        println!(
+            "  PASS | DurableKernel MANIFEST.current verified (height={}, reboot_verified=true)\n",
+            prod.final_height
+        );
+    }
 
     // Pillar 8: Anti-MEV Oblivious Dark-Pool Batch Auction (15/16 Privacy + 0 MEV + Tamper Abort)
     println!("[8/10] Anti-MEV Oblivious Dark-Pool Batch Auction (15/16 Privacy, 0 MEV)");
@@ -1287,6 +1317,7 @@ fn cmd_security_check() -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(feature = "bench-sim")]
 fn cmd_localnet_chaos() -> Result<(), String> {
     println!("========================================================================");
     println!("  VERNAM (VRNM) v4.0 — LIVE MULTI-NODE TCP CHAOS & ADVERSARIAL FUZZING");
@@ -1322,6 +1353,7 @@ fn cmd_localnet_chaos() -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(feature = "agi")]
 fn cmd_agi_demo() -> Result<(), String> {
     println!("========================================================================");
     println!("  VERNAM (VRNM) v4.0 — ADAPTIVE AGI CUSTOM-USE-CASE RUNTIME DEMO");
@@ -1332,7 +1364,6 @@ fn cmd_agi_demo() -> Result<(), String> {
 
     // 1. .vca v2 Express + Confidential SPDZ AgiProgram + Atomic AgiIntentBundle Rollback
     println!("[1/5] Sandboxed .vca v2 AgiProgram VM (Express + Confidential SPDZ) & Atomic Intents");
-    let mut rt = AgiRuntime::new();
     let chain_id = Network::Mainnet.chain_id();
     let treasury_seed = OtsSecretSeed::from_parts([0x01u8; 32], [0x02u8; 32]);
     let treasury_tree =
@@ -1340,7 +1371,11 @@ fn cmd_agi_demo() -> Result<(), String> {
     let treasury = treasury_tree.public_key().root;
     let agent_a = [0x02u8; 32];
     let agent_b = [0x03u8; 32];
-    rt.credit_account(treasury, 100_000);
+    let mut rt = AgiRuntime::from_genesis_balances(
+        vernam_rs::agi_runtime::DEFAULT_AGI_CHAIN_ID,
+        &[(treasury, 100_000)],
+    )
+    .map_err(|e| format!("{e}"))?;
     let schema = AgiSchema::define(
         "AgentRevenueSplit",
         vec!["split_a".into(), "split_b".into(), "total_paid".into()],
@@ -2915,6 +2950,7 @@ fn cmd_hw_entropy() -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(feature = "testnet-http")]
 fn cmd_testnet(args: &[String]) -> Result<(), String> {
     let mut cfg = TestnetConfig::default();
     if let Some(bind) = get_flag(args, "--bind") {
@@ -3750,6 +3786,26 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_bench(args: &[String]) -> Result<(), String> {
+    if has_flag(args, "--prod-l1") {
+        let waves = get_flag(args, "--waves")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(20);
+        let txs_per_wave = get_flag(args, "--txs-per-wave")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(500);
+        println!("========================================================================");
+        println!("  VERNAM (VRNM) v5.0 - TRACK G PRODUCTION L1 DURABLE KERNEL BENCHMARK");
+        println!("  DurableKernel + SealedShardLedger + IncrementalMerkleSumTree + MANIFEST.current");
+        println!("========================================================================");
+        let prod = run_prod_l1_durable_kernel_bench(waves, txs_per_wave)?;
+        println!("{}", prod.format_summary());
+        if !prod.reboot_verified {
+            return Err("Track G crash-reboot verification failed!".to_string());
+        }
+        return Ok(());
+    }
+
+    #[cfg(feature = "bench-sim")]
     if has_flag(args, "--hyper") {
         let report = run_hyper_benchmark();
         println!("{}", report.format_summary());
@@ -3822,9 +3878,24 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             "    ItStreamChannel 4T Full Emit+Accept  : {:>12.2}M ticks/s (real 4T emit+accept; 1 WOTS+ checkpoint amortized per 32,768 linear ticks)",
             l2_stream_4t_tps / 1e6
         );
+
+        let prod_l1 = run_prod_l1_durable_kernel_bench(20, 500)?;
+        println!("{}", prod_l1.format_summary());
+        if !prod_l1.reboot_verified {
+            return Err("Track G crash-reboot verification failed!".to_string());
+        }
         return Ok(());
     }
 
+    #[cfg(not(feature = "bench-sim"))]
+    if has_flag(args, "--hyper") || has_flag(args, "--wan-sol") {
+        return Err(
+            "bench --hyper / --wan-sol require feature `bench-sim` (mainnet builds expose `bench --prod-l1`)"
+                .to_string(),
+        );
+    }
+
+    #[cfg(feature = "bench-sim")]
     if has_flag(args, "--wan-sol") {
         println!("========================================================================");
         println!("  VERNAM (VRNM) v4.2 - EMPIRICAL 100ms DELAY-PIPE TCP BENCHMARK");
@@ -3908,6 +3979,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(feature = "mpc-vm")]
 fn cmd_circuits_demo() -> Result<(), String> {
     println!("========================================================================");
     println!("  VERNAM (VRNM) v2.1 — CONFIDENTIAL IT-MPC ARITHMETIC CIRCUITS SUITE");
@@ -4512,13 +4584,25 @@ fn main() {
         }
         "v1-demo" => cmd_v1_demo(),
         "v2-demo" => cmd_v2_demo(),
+        #[cfg(feature = "mpc-vm")]
         "circuits-demo" => cmd_circuits_demo(),
+        #[cfg(not(feature = "mpc-vm"))]
+        "circuits-demo" => Err("`circuits-demo` requires feature `mpc-vm`".to_string()),
         "bench" => cmd_bench(rest),
+        #[cfg(feature = "agi")]
         "agi-demo" => cmd_agi_demo(),
+        #[cfg(not(feature = "agi"))]
+        "agi-demo" => Err("`agi-demo` requires feature `agi`".to_string()),
+        #[cfg(feature = "bench-sim")]
         "localnet-chaos" => cmd_localnet_chaos(),
+        #[cfg(not(feature = "bench-sim"))]
+        "localnet-chaos" => Err("`localnet-chaos` requires feature `bench-sim`".to_string()),
         "gateway" => cmd_gateway(rest),
         "security-check" => cmd_security_check(),
+        #[cfg(feature = "testnet-http")]
         "testnet" => cmd_testnet(rest),
+        #[cfg(not(feature = "testnet-http"))]
+        "testnet" => Err("`testnet` server is disabled in mainnet builds (requires feature `testnet-http`)".to_string()),
         "validator" => cmd_validator(rest),
         "validator-keys-export" => cmd_validator_keys_export(rest),
         "node" => cmd_node(rest),

@@ -178,6 +178,8 @@ pub enum WireError {
     PayloadTooLarge { actual: usize, max: usize },
     /// Frame buffer truncated before full header/payload/MAC arrived.
     TruncatedFrame { expected: usize, actual: usize },
+    /// Frame buffer contained unauthenticated trailing bytes after the 16-byte CW-MAC tag.
+    TrailingBytes { expected: usize, actual: usize },
     /// Trailing 16-byte Carter-Wegman MAC verification failed in constant time.
     InvalidMac,
     /// Replayed or expired `seq_no` on a directed link.
@@ -566,8 +568,14 @@ impl WireFrameV3 {
                 actual: usize::MAX,
                 max: MAX_WIRE_PAYLOAD,
             })?;
-        if bytes.len() < expected_total {
-            return Err(WireError::TruncatedFrame {
+        if bytes.len() != expected_total {
+            if bytes.len() < expected_total {
+                return Err(WireError::TruncatedFrame {
+                    expected: expected_total,
+                    actual: bytes.len(),
+                });
+            }
+            return Err(WireError::TrailingBytes {
                 expected: expected_total,
                 actual: bytes.len(),
             });
@@ -1408,7 +1416,8 @@ impl PeerTcpPool {
                         WireError::InvalidMac => BanReason::AuthFailure,
                         WireError::PayloadTooLarge { .. }
                         | WireError::InvalidMagic(_)
-                        | WireError::UnknownOpcode(_) => BanReason::MalformedMessage,
+                        | WireError::UnknownOpcode(_)
+                        | WireError::TrailingBytes { .. } => BanReason::MalformedMessage,
                         _ => BanReason::MalformedMessage,
                     };
                     self.bans.record_offense(&key, reason, now_secs());

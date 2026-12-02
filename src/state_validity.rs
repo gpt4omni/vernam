@@ -21,26 +21,41 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::marker::PhantomData;
 
-use crate::field::{add_mod, mul_mod, reduce};
+use crate::field::{add_mod, reduce};
 use crate::spdz_mpc::BlameCertificate;
+use vernam_primitives::cw_mac::{CwMacError, OneTimeCwKey};
 
 /// Base unit subdivision: `1 VRNM = 100,000,000 vern`.
-pub const VERN_PER_VRNM: u64 = 100_000_000;
+pub const VERN_PER_VRNM: u64 = vernam_primitives::supply::VERN_PER_VRNM;
 
 /// Absolute hard supply cap: `21,000,000 VRNM` (`2_100_000_000_000_000 vern`).
-pub const MAX_SUPPLY: u64 = 21_000_000 * VERN_PER_VRNM;
+pub const MAX_SUPPLY: u64 = vernam_primitives::supply::MAX_SUPPLY;
 
 /// Epochs per halving era (`210,000`).
-pub const EPOCHS_PER_HALVING: u64 = 210_000;
+pub const EPOCHS_PER_HALVING: u64 = vernam_primitives::supply::EPOCHS_PER_HALVING;
 
 /// Initial epoch subsidy: `50 VRNM`.
-pub const INITIAL_EPOCH_REWARD: u64 = 50 * VERN_PER_VRNM;
+pub const INITIAL_EPOCH_REWARD: u64 = vernam_primitives::supply::INITIAL_EPOCH_REWARD;
 
 /// Deterministic smooth continuous decay subsidy in `vern` for `epoch` with `0.5 VRNM`
-/// perpetual tail emission floor (exact parity with `crate::tokenomics::smooth_epoch_reward`).
+/// perpetual tail emission floor (delegates strictly to `vernam_primitives::supply`).
 #[inline]
 pub const fn epoch_reward(epoch: u64) -> u64 {
-    crate::tokenomics::smooth_epoch_reward(epoch)
+    vernam_primitives::supply::smooth_epoch_reward(epoch)
+}
+
+/// Upper bound on cumulative minted supply at `epoch` (delegates strictly to
+/// `vernam_primitives::supply::max_cumulative_supply_at_epoch`).
+#[inline]
+pub const fn max_cumulative_supply_at_epoch(epoch: u64) -> u64 {
+    vernam_primitives::supply::max_cumulative_supply_at_epoch(epoch)
+}
+
+/// Split a transaction fee into `(burned_amount, validator_reward_amount)` using the canonical
+/// 20% permanent fee burn (delegates strictly to `vernam_primitives::supply::split_fee_burn`).
+#[inline]
+pub const fn split_fee_burn(fee_amount: u64) -> (u64, u64) {
+    vernam_primitives::supply::split_fee_burn(fee_amount)
 }
 
 // ============================================================================
@@ -64,8 +79,27 @@ pub struct CwStateDigest {
 }
 
 impl CwStateDigest {
+    /// Strict checked evaluation delegating directly to Ring 0
+    /// `vernam_primitives::cw_mac::OneTimeCwKey` (single monic-sentinel polynomial MAC,
+    /// strictly enforcing `0 < r < PRIME_P` and `s, domain < PRIME_P`).
+    pub fn try_compute(
+        r1: u128,
+        s1: u128,
+        r2: u128,
+        s2: u128,
+        domain: u128,
+        data: &[u8],
+    ) -> Result<Self, CwMacError> {
+        let dom_lo = domain;
+        let dom_hi = add_mod(domain, 1);
+        let lo_tag = OneTimeCwKey::new(r1, s1)?.mac_bytes(dom_lo, data)?;
+        let hi_tag = OneTimeCwKey::new(r2, s2)?.mac_bytes(dom_hi, data)?;
+        Ok(Self { lo_tag, hi_tag })
+    }
+
     /// Evaluate a length-bound, domain-separated 256-bit Carter-Wegman digest over `data` using
     /// single-use canonical keys `(r1, s1, r2, s2)` in `F_(2^127 - 1)`.
+    /// Delegates directly to Ring 0 `vernam_primitives::cw_mac::OneTimeCwKey`.
     pub fn compute(
         r1: u128,
         s1: u128,
@@ -74,21 +108,13 @@ impl CwStateDigest {
         domain: u128,
         data: &[u8],
     ) -> Self {
-        let eval_one = |r: u128, s: u128, dom: u128| -> [u8; 16] {
-            let r = reduce(r);
-            let mut acc = add_mod(mul_mod(reduce(dom), r), reduce(data.len() as u128));
-            for chunk in data.chunks(15) {
-                let mut limb = [0u8; 16];
-                limb[..chunk.len()].copy_from_slice(chunk);
-                limb[chunk.len()] = 0x01;
-                acc = add_mod(mul_mod(acc, r), u128::from_le_bytes(limb));
-            }
-            add_mod(mul_mod(acc, r), reduce(s)).to_le_bytes()
+        let canon_r = |r: u128| {
+            let rr = reduce(r);
+            if rr == 0 { 1 } else { rr }
         };
-        Self {
-            lo_tag: eval_one(r1, s1, domain),
-            hi_tag: eval_one(r2, s2, add_mod(domain, 1)),
-        }
+        let dom = reduce(domain);
+        Self::try_compute(canon_r(r1), reduce(s1), canon_r(r2), reduce(s2), dom, data)
+            .expect("canonical non-zero keys and reduced domain always succeed")
     }
 }
 

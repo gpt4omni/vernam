@@ -1106,16 +1106,34 @@ impl BftConfig {
         })
     }
 
-    /// Maximum number of Byzantine faults tolerated (`f = (N - 1) / 3`).
+    /// Maximum number of Byzantine faults tolerated (`f = (N - 1) / 3`), delegated strictly
+    /// to Ring 0 `vernam_primitives::bft_sm::compute_bft_params`.
     #[inline]
     pub const fn max_faults(&self) -> usize {
-        (self.num_validators - 1) / 3
+        match vernam_primitives::bft_sm::compute_bft_params(self.num_validators) {
+            Ok(p) => p.max_faults,
+            Err(_) => self.num_validators.saturating_sub(1) / 3,
+        }
     }
 
-    /// Unweighted quorum threshold guaranteeing `2q - N >= f + 1` overlap for all `N >= 1` (C-07).
+    /// Unweighted quorum threshold guaranteeing `2q - N >= f + 1` overlap for all `N >= 1` (C-07),
+    /// delegated strictly to Ring 0 `vernam_primitives::bft_sm::compute_bft_params`.
     #[inline]
     pub const fn quorum(&self) -> usize {
-        crate::safety_finality::bft_quorum_size(self.num_validators)
+        match vernam_primitives::bft_sm::compute_bft_params(self.num_validators) {
+            Ok(p) => p.threshold,
+            Err(_) => self.num_validators,
+        }
+    }
+
+    /// Verify honest quorum intersection (`q1 + q2 >= N + f + 1`) via Ring 0
+    /// `vernam_primitives::bft_sm::quorums_intersect_honestly`.
+    #[inline]
+    pub const fn quorums_intersect_honestly(&self, q1: usize, q2: usize) -> bool {
+        match vernam_primitives::bft_sm::compute_bft_params(self.num_validators) {
+            Ok(p) => vernam_primitives::bft_sm::quorums_intersect_honestly(p, q1, q2),
+            Err(_) => false,
+        }
     }
 
     /// Deterministic leader rotation: `leader = (height + view) % N`.

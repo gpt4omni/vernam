@@ -18,8 +18,8 @@ use std::error::Error;
 use std::fmt;
 
 use crate::field::{
-    PRIME_P, add_mod, ct_eq_16, inv_mod, mul_mod, random_field_elem, random_nonzero_field_elem,
-    reduce, sub_mod, zeroize_slice, zeroize_u128,
+    PRIME_P, add_mod, ct_eq_16, mul_mod, random_field_elem, random_nonzero_field_elem, reduce,
+    sub_mod, try_inv_mod, zeroize_slice, zeroize_u128,
 };
 
 /// Unique non-zero validator identifier and Shamir x-coordinate in `F_(2^127 - 1)`.
@@ -903,7 +903,8 @@ pub fn lagrange_coeffs_at_zero(xs: &[ValidatorId]) -> Result<Vec<u128>, DynamicQ
             num = mul_mod(num, xk);
             den = mul_mod(den, sub_mod(xk, xi));
         }
-        lambdas.push(mul_mod(num, inv_mod(den)));
+        let inv_den = try_inv_mod(den).ok_or(DynamicQuorumError::DuplicateValidatorCoordinate(xs[i]))?;
+        lambdas.push(mul_mod(num, inv_den));
     }
     Ok(lambdas)
 }
@@ -941,7 +942,8 @@ fn lagrange_eval_at(points: &[Share], target_x: u128) -> Result<u128, DynamicQuo
             num = mul_mod(num, sub_mod(target, xk));
             den = mul_mod(den, sub_mod(xi, xk));
         }
-        let li = mul_mod(num, inv_mod(den));
+        let inv_den = try_inv_mod(den).ok_or(DynamicQuorumError::DuplicateValidatorCoordinate(points[i].x))?;
+        let li = mul_mod(num, inv_den);
         acc = add_mod(acc, mul_mod(li, points[i].y));
     }
     Ok(acc)
@@ -1594,7 +1596,8 @@ impl BftParams {
     }
 }
 
-/// Automatically compute BFT-safe `(t, N)` parameters for any `N >= 4`:
+/// Automatically compute BFT-safe `(t, N)` parameters for any `N >= 4` by delegating strictly
+/// to Ring 0 `vernam_primitives::bft_sm::compute_bft_params`:
 /// - `f = (N - 1) / 3` (maximum Byzantine faults tolerated, guaranteeing `N >= 3f + 1`),
 /// - `t = ((N + f) / 2) + 1` (minimum strict BFT + Shamir quorum guaranteeing `t >= 2f + 1`,
 ///   `t > N / 2`, `2t - N >= f + 1` honest quorum intersection, and `t <= N - f` liveness).
@@ -1605,30 +1608,29 @@ impl BftParams {
 /// - `N = 7` -> `f = 2, t = 5`
 /// - `N = 10` -> `f = 3, t = 7`
 pub fn compute_bft_params(committee_size: usize) -> Result<BftParams, DynamicQuorumError> {
-    if committee_size < MIN_BFT_COMMITTEE_SIZE {
-        return Err(DynamicQuorumError::InvalidCommitteeSize {
-            size: committee_size,
-            min_required: MIN_BFT_COMMITTEE_SIZE,
-        });
-    }
-    let max_faults = (committee_size - 1) / 3;
-    // Use u128 to prevent overflow even for extreme committee_size values.
-    let threshold_u128 = ((committee_size as u128) + (max_faults as u128)) / 2 + 1;
-    let threshold = usize::try_from(threshold_u128).map_err(|_| {
+    let p = vernam_primitives::bft_sm::compute_bft_params(committee_size).map_err(|_| {
         DynamicQuorumError::InvalidCommitteeSize {
             size: committee_size,
             min_required: MIN_BFT_COMMITTEE_SIZE,
         }
     })?;
-    debug_assert!(committee_size >= 3 * max_faults + 1);
-    debug_assert!(threshold >= 2 * max_faults + 1);
-    debug_assert!(threshold > committee_size / 2);
-    debug_assert!(threshold <= committee_size - max_faults);
     Ok(BftParams {
-        committee_size,
-        max_faults,
-        threshold,
+        committee_size: p.committee_size,
+        max_faults: p.max_faults,
+        threshold: p.threshold,
     })
+}
+
+/// Verify honest quorum intersection (`q1 + q2 >= N + f + 1`) by delegating strictly to
+/// Ring 0 `vernam_primitives::bft_sm::quorums_intersect_honestly`.
+#[inline]
+pub const fn quorums_intersect_honestly(bft: BftParams, q1: usize, q2: usize) -> bool {
+    let prim = vernam_primitives::bft_sm::BftParams {
+        committee_size: bft.committee_size,
+        max_faults: bft.max_faults,
+        threshold: bft.threshold,
+    };
+    vernam_primitives::bft_sm::quorums_intersect_honestly(prim, q1, q2)
 }
 
 /// Strict per-epoch validator churn limit (`f_old.max(1)`) for committee replacements/ejections.

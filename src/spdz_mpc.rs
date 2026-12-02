@@ -1250,11 +1250,11 @@ impl SpdzProtocolEngine {
         }
 
         // 2. Phase 1 (Commit): each party computes `sigma_i = m_i - alpha_i * opened (mod P)`
-        // via `vernam_kernel::spdz::spdz_mac_residual` (H-01 runtime wiring).
+        // via `vernam_primitives::spdz::spdz_mac_residual` (H-01 runtime wiring).
         let mut commits = Vec::with_capacity(n);
         let mut openings = Vec::with_capacity(n);
         for i in 0..n {
-            let sigma_i = vernam_kernel::spdz::spdz_mac_residual(
+            let sigma_i = vernam_primitives::spdz::spdz_mac_residual(
                 val.shares()[i].mac,
                 self.party_keys[i].alpha_i,
                 opened,
@@ -1274,7 +1274,7 @@ impl SpdzProtocolEngine {
         }
 
         // 3. Phase 2 (Reveal & Verify): verify every commitment opening and sum `sigma_i == 0`
-        // via `vernam_kernel::spdz::verify_mac_residuals_sum_zero` (H-01 runtime wiring).
+        // via `vernam_primitives::spdz::verify_mac_residuals_sum_zero` (H-01 runtime wiring).
         // H-04: ANY Phase-2 opening failure AFTER honest parties have revealed `sigma_0` MUST
         // permanently taint this SPDZ MAC key epoch BEFORE returning `Err(cert)`.
         let mut revealed_sigmas = crate::ct_hardening::ZeroizeU128Vec::with_capacity(n);
@@ -1297,7 +1297,7 @@ impl SpdzProtocolEngine {
             residual_sum = add_mod(residual_sum, sigma_i);
         }
 
-        if vernam_kernel::spdz::verify_mac_residuals_sum_zero(revealed_sigmas.as_slice()).is_err() {
+        if vernam_primitives::spdz::verify_mac_residuals_sum_zero(revealed_sigmas.as_slice()).is_err() {
             // C-01: Permanently poison this MAC key epoch on ANY MAC check abort and NEVER place
             // raw `residual_sum` (which equals `-alpha * e mod p`) in `BlameCertificate`.
             self.mark_tainted();
@@ -1366,7 +1366,7 @@ impl SpdzProtocolEngine {
     /// 2. Phase 2: Sample post-opening `effective_gamma` via `joint_coin_flip` STRICTLY AFTER all
     ///    value openings are fixed (preventing 1-of-N canceling offsets `e_1 = -e_0 * gamma^-1`).
     /// 3. Phase 3: Fold the fixed `opened_vals` and `s.mac` by `effective_gamma^1..k` and run the
-    ///    2-phase commit-then-reveal SPDZ MAC residual check via `vernam_kernel::spdz`.
+    ///    2-phase commit-then-reveal SPDZ MAC residual check via `vernam_primitives::spdz`.
     pub fn open_batch_and_mac_check<C: SpdzCommitmentScheme>(
         &self,
         session_id: u64,
@@ -1468,7 +1468,7 @@ impl SpdzProtocolEngine {
         let mut commits = Vec::with_capacity(n);
         let mut openings = Vec::with_capacity(n);
         for i in 0..n {
-            let sigma_i = vernam_kernel::spdz::spdz_mac_residual(
+            let sigma_i = vernam_primitives::spdz::spdz_mac_residual(
                 combined_macs[i],
                 self.party_keys[i].alpha_i,
                 combined_opened,
@@ -1509,7 +1509,7 @@ impl SpdzProtocolEngine {
         }
         drop(combined_macs);
 
-        if vernam_kernel::spdz::verify_mac_residuals_sum_zero(revealed_sigmas.as_slice()).is_err() {
+        if vernam_primitives::spdz::verify_mac_residuals_sum_zero(revealed_sigmas.as_slice()).is_err() {
             // C-01: Poison MAC key epoch immediately and commit-hash residual instead of leaking it.
             self.mark_tainted();
             let mut h = Sha3_256::new();
@@ -2325,7 +2325,7 @@ mod tests {
         // Craft errors canceling under known caller `gamma = 7`: e0 + 7 * e1 == 0 (mod P).
         let known_gamma = 7u128;
         let e0 = 700u128;
-        let e1 = sub_mod(0, mul_mod(e0, crate::field::inv_mod(known_gamma)));
+        let e1 = sub_mod(0, mul_mod(e0, crate::field::try_inv_mod(known_gamma).unwrap()));
         vd[0][0][0] = add_mod(vd[0][0][0], e0);
         vd[0][1][0] = add_mod(vd[0][1][0], e1);
 
@@ -2450,7 +2450,7 @@ mod tests {
         let mut forged0 = x0.clone();
         let mut forged1 = x1.clone();
         let e0 = 555u128;
-        let e1 = sub_mod(0, mul_mod(e0, crate::field::inv_mod(7)));
+        let e1 = sub_mod(0, mul_mod(e0, crate::field::try_inv_mod(7).unwrap()));
         forged0.shares_mut()[0].value = add_mod(forged0.shares()[0].value, e0);
         forged1.shares_mut()[0].value = add_mod(forged1.shares()[0].value, e1);
         let err = engine

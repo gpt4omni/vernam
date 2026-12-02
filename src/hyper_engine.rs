@@ -3267,7 +3267,7 @@ mod tests {
         let t_own_2 = compute_per_owner_object_tag(v0_own, 0, 42, 5, 0, 11);
         let diff_t = crate::field::sub_mod(t_own_1, t_own_2);
         let diff_w = crate::field::sub_mod(10u128 << 64, 11u128 << 64);
-        let recovered = mul_mod(diff_t, crate::field::inv_mod(diff_w));
+        let recovered = mul_mod(diff_t, crate::field::try_inv_mod(diff_w).unwrap());
         assert_ne!(recovered, v0_own, "C-27: 1-inversion key recovery MUST fail");
 
         // 2. H-05(2): Two honest validators with completely DIFFERENT private Mode A keys MUST

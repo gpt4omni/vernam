@@ -19,7 +19,7 @@ use crate::field::{
     PRIME_P, fill_os_random, random_field_elem, random_nonzero_field_elem, reduce, zeroize_slice,
     zeroize_u128,
 };
-pub use vernam_kernel::cw_mac::{CwMacError, OneTimeCwKey};
+pub use vernam_primitives::cw_mac::{CwMacError, OneTimeCwKey};
 
 /// Fixed frame size in bytes (hides plaintext length up to `MAX_PAYLOAD_BYTES`).
 pub const FRAME_BYTES: usize = 256;
@@ -317,7 +317,7 @@ pub fn otp_xor(data: &[u8], key: &[u8]) -> Result<Vec<u8>, OtpError> {
 }
 
 /// Checked Carter-Wegman One-Time MAC over `F_(2^127 - 1)`, delegating directly to
-/// `vernam_kernel::cw_mac::OneTimeCwKey::mac_wire_bytes` (`H-01`) and rejecting degenerate
+/// `vernam_primitives::cw_mac::OneTimeCwKey::mac_wire_bytes` (`H-01`) and rejecting degenerate
 /// `reduce(r) == 0` with `Err(OtpError::DegenerateMacKey)`.
 #[inline]
 pub fn carter_wegman_mac_checked(
@@ -345,7 +345,7 @@ pub fn carter_wegman_mac(data: &[u8], r: u128, s: u128) -> [u8; MAC_TAG_BYTES] {
         .expect("carter_wegman_mac: degenerate mac_r === 0 (mod PRIME_P) rejected")
 }
 
-/// Constant-time verification of a Carter-Wegman MAC tag via `vernam_kernel::cw_mac::OneTimeCwKey`
+/// Constant-time verification of a Carter-Wegman MAC tag via `vernam_primitives::cw_mac::OneTimeCwKey`
 /// (`H-01`). Strictly rejects degenerate `reduce(r) == 0` and non-canonical tags `>= PRIME_P`.
 #[inline]
 pub fn verify_mac(data: &[u8], r: u128, s: u128, tag: &[u8; MAC_TAG_BYTES]) -> bool {
@@ -2047,7 +2047,7 @@ mod tests {
 
     #[test]
     fn test_m01_torn_wipe_on_wal_burned_pad_slot_recovers_cleanly_and_h01_kernel_parity() {
-        // H-01 regression: otp::carter_wegman_mac matches vernam_kernel::cw_mac::OneTimeCwKey bit-for-bit.
+        // H-01 regression: otp::carter_wegman_mac matches vernam_primitives::cw_mac::OneTimeCwKey bit-for-bit.
         let r = 0x1122_3344_5566_7788_99AA_BBCC_DDEE_0011u128 & PRIME_P;
         let s = 0x0F0E_0D0C_0B0A_0908_0706_0504_0302_0100u128 & PRIME_P;
         let msg = b"vernam-kernel-cw-mac-runtime-parity-check";

@@ -2025,7 +2025,7 @@ impl ConfidentialBallotBox {
 mod tests {
     use super::*;
     use crate::field::{PRIME_P, sub_mod};
-    use crate::field::inv_mod;
+    use crate::field::try_inv_mod;
 
     /// Construct a valid degree-`(t - 1)` polynomial passing through `(0, fake_secret)` and the
     /// first `t - 1` real validator shares `(1, shares[0]), ..., (t - 1, shares[t - 2])`, proving
@@ -2059,7 +2059,7 @@ mod tests {
                     num = mul_mod(num, sub_mod(target, xs[m]));
                     den = mul_mod(den, sub_mod(xs[i], xs[m]));
                 }
-                acc = add_mod(acc, mul_mod(ys[i], mul_mod(num, inv_mod(den))));
+                acc = add_mod(acc, mul_mod(ys[i], mul_mod(num, try_inv_mod(den).unwrap())));
             }
             acc
         };

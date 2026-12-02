@@ -1848,7 +1848,7 @@ fn sync_parent_dir(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::field::{inv_mod, sub_mod};
+    use crate::field::{sub_mod, try_inv_mod};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1932,7 +1932,7 @@ mod tests {
                 }
                 basis = next;
             }
-            let scale = mul_mod(yi, inv_mod(denom));
+            let scale = mul_mod(yi, try_inv_mod(denom).unwrap());
             for (d, &c) in basis.iter().enumerate() {
                 forged_coeffs[d] = add_mod(forged_coeffs[d], mul_mod(c, scale));
             }

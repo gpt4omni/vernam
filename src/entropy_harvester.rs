@@ -43,12 +43,19 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use crate::field::{add_mod, mul_mod, reduce, zeroize_slice, zeroize_u128};
+use crate::field::{SecretField, add_mod, mul_mod, reduce, zeroize_slice, zeroize_u128};
 use crate::hw_entropy::{
     ContinuousHealthMonitor, DEFAULT_HWRNG_PATH, DEFAULT_MAX_Z_SCORE, Etsi014QkdClient,
     HealthCheckReport, HealthMonitorConfig, HwEntropyError, LinuxHwrngSource, VRNM_QRNG_DEVICE_ENV,
 };
 use crate::qkd::{EntropySource, OsEntropySource, QkdError};
+
+pub use vernam_primitives::randomness::{
+    BILINEAR_TOEPLITZ_D, BILINEAR_TOEPLITZ_L, CertifiedEntropyBudget, ChshSettingCounts,
+    ChshTranscript, EntropyTier, MAX_ENTROPY_RETRIES, RandomnessError, VerifiedChshReceipt,
+    extract_bilinear_toeplitz, extract_bilinear_toeplitz_default, mix_1_of_m_sources,
+    verify_chsh_rational,
+};
 
 /// Default number of output elements in `F_(2^127 - 1)` per extracted block.
 /// `17 * 127 = 2,159` bits cleanly packs into a 256-byte (2,048-bit) OTP page with zero padding bias.
@@ -76,46 +83,23 @@ const MIN_STAGE_BYTES: usize = 512;
 /// 99% two-sided normal quantile (`z_0.995`) used by NIST SP 800-90B Section 6.3 estimators.
 const NIST_Z_995: f64 = 2.5758293035489004;
 
-/// Volatile-zeroize a slice of `u128` field elements.
-#[inline(never)]
+/// Volatile-zeroize a slice of `u128` field elements via `vernam_mem`.
+#[inline(always)]
 fn zeroize_u128_slice(buf: &mut [u128]) {
-    for v in buf.iter_mut() {
-        zeroize_u128(v);
-    }
+    vernam_mem::volatile_zero_u128_slice(buf);
 }
 
-/// Read the highest-resolution unprivileged CPU hardware counter available on this architecture.
-///
-/// - `x86_64`: `RDTSC` via `core::arch::x86_64::_rdtsc()`.
-/// - `aarch64`: architectural virtual timer `CNTVCT_EL0` via inline assembly.
-/// - Other targets: monotonic nanosecond timestamp via `std::time::Instant`.
+/// Read the highest-resolution unprivileged CPU hardware counter via `vernam_rdtsc`
+/// (`RDTSC` on `x86_64`, `CNTVCT_EL0` on `aarch64`, atomic fallback elsewhere).
 #[inline(always)]
-fn read_hw_counter() -> u64 {
-    #[cfg(target_arch = "x86_64")]
-    {
-        // SAFETY: `RDTSC` is an unprivileged architectural instruction on all x86_64 processors.
-        unsafe { core::arch::x86_64::_rdtsc() }
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        let cnt: u64;
-        // SAFETY: `cntvct_el0` is readable from EL0 on AArch64 Linux without privilege escalation.
-        unsafe {
-            core::arch::asm!(
-                "mrs {cnt}, cntvct_el0",
-                cnt = out(reg) cnt,
-                options(nomem, nostack, preserves_flags),
-            );
-        }
-        cnt
-    }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    {
-        use std::sync::OnceLock;
-        static EPOCH: OnceLock<Instant> = OnceLock::new();
-        let origin = EPOCH.get_or_init(Instant::now);
-        origin.elapsed().as_nanos() as u64
-    }
+pub fn read_hw_counter() -> u64 {
+    vernam_rdtsc::read_hw_counter()
+}
+
+/// Attempt to read 64 bits of hardware-conditioned entropy via `vernam_rdtsc::rdseed64`.
+#[inline(always)]
+pub fn read_hw_rdseed64() -> Option<u64> {
+    vernam_rdtsc::rdseed64()
 }
 
 // ============================================================================
@@ -1549,8 +1533,35 @@ impl MultiSourceExtractor {
         }
     }
 
+    /// Build a Ring 4 [`CertifiedEntropyBudget`] from the current live Stage-1 health snapshot.
+    pub fn certified_entropy_budget(
+        &self,
+        hypervisor_advisory: bool,
+    ) -> Result<CertifiedEntropyBudget, RandomnessError> {
+        let snap = self.health_snapshot();
+        let healthy_u8 = snap.healthy_sources.min(u8::MAX as usize) as u8;
+        let est_bits = (snap.healthy_physical_sources as u32)
+            .saturating_mul(256)
+            .max(if healthy_u8 > 0 { 256 } else { 0 });
+        CertifiedEntropyBudget::new_commodity_tier1(healthy_u8, est_bits, hypervisor_advisory)
+    }
+
+    /// Verify a rational Bell/CHSH transcript via Ring 4 [`verify_chsh_rational`] (zero floats)
+    /// and apply the certified min-entropy boost to `budget`.
+    pub fn verify_and_apply_chsh_boost(
+        budget: &mut CertifiedEntropyBudget,
+        transcript: &ChshTranscript,
+        threshold_num: u128,
+        threshold_den: u128,
+    ) -> Result<VerifiedChshReceipt, RandomnessError> {
+        let receipt = verify_chsh_rational(transcript, threshold_num, threshold_den)?;
+        budget.apply_chsh_boost(&receipt);
+        Ok(receipt)
+    }
+
     /// Extract one block of `L = config.out_elems_l` uniform elements in `F_(2^127 - 1)` via the
-    /// Hybrid Additive + Bilinear-Toeplitz multi-source formula.
+    /// Hybrid Additive + Chor-Goldreich Bilinear-Toeplitz 2-source extractor backed by Ring 4
+    /// `vernam_primitives::randomness` (`mix_1_of_m_sources` + `extract_bilinear_toeplitz`).
     ///
     /// Volatile-zeroizes ALL intermediate raw byte and field-element staging buffers before
     /// returning (including on every error path).
@@ -1636,30 +1647,63 @@ impl MultiSourceExtractor {
             )));
         }
 
-        // Compute:
-        //   Z_r = Σ_{j=0..M-1} X^(j)_{lin, r}
-        //       + Σ_{0 <= a < b < M} Σ_{c=0..d-1} X^(a)_{ext, L - 1 - r + c} · X^(b)_{ext, c} (mod P)
+        // Compute via Ring 4 `vernam_primitives::randomness`:
+        //   Z = mix_1_of_m_sources(X_lin) + sum_{0 <= a < b < M} extract_bilinear_toeplitz(X_ext[a], X_ext[b]) (mod P)
         let m = x_lin_all.len();
         let mut z = vec![0u128; l];
 
-        for r in 0..l {
-            let mut acc = 0u128;
-            for x_lin in x_lin_all.iter() {
-                acc = add_mod(acc, x_lin[r]);
-            }
-            let row_offset = (l - 1) - r;
+        if l <= d {
+            let lin_sec: Vec<Vec<SecretField>> = x_lin_all
+                .iter()
+                .map(|v| v.iter().map(|&x| SecretField::reduce_from(x)).collect())
+                .collect();
+            let lin_refs: Vec<&[SecretField]> = lin_sec.iter().map(|v| v.as_slice()).collect();
+            let mut z_sec: Vec<SecretField> = (0..l).map(|_| SecretField::ZERO).collect();
+            mix_1_of_m_sources(&lin_refs, &mut z_sec).map_err(|e| {
+                HwEntropyError::InvalidResponse(format!("Ring 4 1-of-M mix failed: {e:?}"))
+            })?;
+
+            let ext_sec: Vec<Vec<SecretField>> = x_ext_all
+                .iter()
+                .map(|v| v[..d].iter().map(|&x| SecretField::reduce_from(x)).collect())
+                .collect();
+            let mut pair_out: Vec<SecretField> = (0..l).map(|_| SecretField::ZERO).collect();
             for a in 0..m {
-                let xa_row = &x_ext_all[a][row_offset..row_offset + d];
                 for b in (a + 1)..m {
-                    let xb = &x_ext_all[b];
-                    for c in 0..d {
-                        let prod = mul_mod(xa_row[c], xb[c]);
-                        acc = add_mod(acc, prod);
+                    extract_bilinear_toeplitz(&ext_sec[a], &ext_sec[b], &[], &mut pair_out)
+                        .map_err(|e| {
+                            HwEntropyError::InvalidResponse(format!(
+                                "Ring 4 bilinear-Toeplitz extractor failed: {e:?}"
+                            ))
+                        })?;
+                    for r in 0..l {
+                        z_sec[r] = z_sec[r].add(&pair_out[r]);
                     }
                 }
             }
-            z[r] = acc;
-            zeroize_u128(&mut acc);
+            for r in 0..l {
+                z[r] = z_sec[r].declassify_public().as_u128();
+            }
+        } else {
+            for r in 0..l {
+                let mut acc = 0u128;
+                for x_lin in x_lin_all.iter() {
+                    acc = add_mod(acc, x_lin[r]);
+                }
+                let row_offset = (l - 1) - r;
+                for a in 0..m {
+                    let xa_row = &x_ext_all[a][row_offset..row_offset + d];
+                    for b in (a + 1)..m {
+                        let xb = &x_ext_all[b];
+                        for c in 0..d {
+                            let prod = mul_mod(xa_row[c], xb[c]);
+                            acc = add_mod(acc, prod);
+                        }
+                    }
+                }
+                z[r] = acc;
+                zeroize_u128(&mut acc);
+            }
         }
 
         wipe_staging(&mut x_lin_all, &mut x_ext_all);

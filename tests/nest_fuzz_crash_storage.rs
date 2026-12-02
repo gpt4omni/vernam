@@ -437,6 +437,7 @@ fn fuzz_crash_storage_ots_keystore_wal_monotonic_and_fault_injection() {
 
     let orig_ks = fs::read(base_dir.path().join("ots_keystore.bin")).expect("read ots_keystore");
     let orig_wal = fs::read(base_dir.path().join("ots_state.wal")).expect("read ots_state.wal");
+    let orig_hwm = fs::read(base_dir.path().join("ots_hwm.bin")).expect("read ots_hwm.bin");
 
     // 2a. Simulated crash BETWEEN burn and sign (mid-WAL record truncation / partial ENOSPC write):
     //     Reopening MUST NEVER re-issue leaf 0, 1, or 2; either fail closed OR advance past all burned leaves!
@@ -525,14 +526,50 @@ fn fuzz_crash_storage_ots_keystore_wal_monotonic_and_fault_injection() {
         );
     }
 
-    // Truncating ots_state.wal header (< 8 bytes) MUST fail closed!
-    for &cut in &[0usize, 1, 4, 7] {
-        let work = TempDirGuard::new("ots_wal_hdr_trunc");
+    // Truncating ots_state.wal header (< 8 bytes) OR rolling back committed records
+    // (truncating back to byte 8, record 1, or record 2 after leaves 0..=2 were burned)
+    // MUST 100% fail closed against the MAC-authenticated ots_hwm.bin anchor!
+    for &cut in &[
+        0usize,
+        1,
+        4,
+        7,
+        wal_header_len,
+        wal_header_len + wal_rec_len,
+        wal_header_len + 2 * wal_rec_len,
+    ] {
+        let work = TempDirGuard::new("ots_wal_trunc_rollback");
         copy_dir_files(base_dir.path(), work.path());
         fs::write(work.path().join("ots_state.wal"), &orig_wal[..cut]).unwrap();
         assert!(
             OtsKeystoreWal::open(work.path(), Some(b"nest-crash-pass")).is_err(),
-            "truncated ots_state.wal header at {cut} MUST fail closed"
+            "truncated/rolled-back ots_state.wal at byte {cut} MUST fail closed against ots_hwm.bin"
+        );
+    }
+
+    // Replacing ots_state.wal with stale snapshot after leaf 1 MUST fail closed against ots_hwm.bin!
+    {
+        let work = TempDirGuard::new("ots_wal_stale_copy");
+        copy_dir_files(base_dir.path(), work.path());
+        fs::copy(
+            stale_after_1.path().join("ots_state.wal"),
+            work.path().join("ots_state.wal"),
+        )
+        .unwrap();
+        assert!(
+            OtsKeystoreWal::open(work.path(), Some(b"nest-crash-pass")).is_err(),
+            "stale ots_state.wal copy MUST fail closed against ots_hwm.bin anchor"
+        );
+    }
+
+    // Deleting ots_hwm.bin MUST fail closed!
+    {
+        let work = TempDirGuard::new("ots_hwm_del");
+        copy_dir_files(base_dir.path(), work.path());
+        fs::remove_file(work.path().join("ots_hwm.bin")).unwrap();
+        assert!(
+            OtsKeystoreWal::open(work.path(), Some(b"nest-crash-pass")).is_err(),
+            "deleted ots_hwm.bin MUST fail closed"
         );
     }
 
@@ -560,16 +597,15 @@ fn fuzz_crash_storage_ots_keystore_wal_monotonic_and_fault_injection() {
         );
     }
 
-    // 2c. Single-bit flips across ots_keystore.bin and ots_state.wal -> NEVER return corrupt state or reuse leaves!
+    // 2c. Single-bit flips across ots_keystore.bin, ots_state.wal, and ots_hwm.bin -> NEVER return corrupt state or reuse leaves!
     for iter in 0..iters {
-        let flip_ks = iter % 2 == 0;
         let work = TempDirGuard::new("ots_bitflip");
         copy_dir_files(base_dir.path(), work.path());
 
-        let (fname, orig) = if flip_ks {
-            ("ots_keystore.bin", &orig_ks)
-        } else {
-            ("ots_state.wal", &orig_wal)
+        let (fname, orig) = match iter % 3 {
+            0 => ("ots_keystore.bin", &orig_ks),
+            1 => ("ots_state.wal", &orig_wal),
+            _ => ("ots_hwm.bin", &orig_hwm),
         };
         let byte_idx = rng.next_usize(orig.len());
         let mask = 1u8 << (rng.next_usize(8) as u8);

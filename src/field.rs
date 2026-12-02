@@ -1,190 +1,51 @@
 //! Ultra-fast Mersenne prime field F_(2^127 - 1), OS entropy, and memory zeroization.
 //!
 //! Zero external crates, zero computational crypto (no SHA-256/RSA/ECDSA/AES).
+//! All core field arithmetic, constant-time comparisons, and volatile memory zeroization
+//! delegate directly to Ring 0 `vernam_primitives::field` and `vernam_mem`.
 
 use std::fs::File;
 use std::io::Read;
 use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{Ordering, compiler_fence};
 
-/// Mersenne prime p = 2^127 - 1.
-pub const PRIME_P: u128 = (1u128 << 127) - 1;
+pub use vernam_primitives::field::{
+    FieldError, NonZeroPublicField, NonZeroSecretField, PRIME_P, PublicField, SecretField, add_mod,
+    ct_eq_16, ct_eq_u128, ct_pow_mod, mul_mod, pow_mod, reduce, sub_mod,
+};
 
-/// Reduce any `u128` value modulo `PRIME_P = 2^127 - 1` into canonical `[0, PRIME_P)`.
-///
-/// Completely branchless and division-free across all `u128` inputs (`0..=u128::MAX`).
+/// Branchless constant-time selection with register barrier: returns `a` if `cond != 0`,
+/// otherwise `b` (delegates directly to `vernam_primitives::field::ct_select_u128_barrier`).
 #[inline(always)]
-pub const fn reduce(x: u128) -> u128 {
-    // x = (x & P) + (x >> 127) * 2^127 === (x & P) + (x >> 127) (mod P).
-    // Maximum value of `r` is (2^127 - 1) + 1 = 2^127.
-    let r = (x & PRIME_P) + (x >> 127);
-    // `carry` is 1 iff r >= PRIME_P (i.e. r == 2^127 - 1 or r == 2^127), else 0.
-    let carry = (r + 1) >> 127;
-    (r + carry) & PRIME_P
-}
-
-/// Branchless `(a + b) mod PRIME_P` returning a canonical element in `[0, PRIME_P)`.
-///
-/// Exact and overflow-free across all `u128` inputs (`0..=u128::MAX`).
-#[inline(always)]
-pub const fn add_mod(a: u128, b: u128) -> u128 {
-    // Actual sum is `s + c * 2^128 === (s & P) + (s >> 127) + 2 * c (mod P)`.
-    // Maximum value of `r` is (2^127 - 1) + 1 + 2 = 2^127 + 2 < 2 * PRIME_P.
-    let (s, c) = a.overflowing_add(b);
-    let r = (s & PRIME_P) + (s >> 127) + ((c as u128) << 1);
-    let carry = (r + 1) >> 127;
-    (r + carry) & PRIME_P
-}
-
-/// Branchless `(a - b) mod PRIME_P` returning a canonical element in `[0, PRIME_P)`.
-///
-/// Exact and underflow-free across all `u128` inputs (`0..=u128::MAX`).
-#[inline(always)]
-pub const fn sub_mod(a: u128, b: u128) -> u128 {
-    let a = reduce(a);
-    let b = reduce(b);
-    // Since 0 <= a, b < PRIME_P: `r = a + (PRIME_P - b)` lies in [1, 2 * PRIME_P - 1]
-    // with zero overflow and zero borrow.
-    let r = a + (PRIME_P - b);
-    let carry = (r + 1) >> 127;
-    (r + carry) & PRIME_P
-}
-
-/// Branchless exact `(a * b) mod (2^127 - 1)` without overflow or division.
-///
-/// Exact across all `u128` inputs (`0..=u128::MAX`).
-#[inline(always)]
-pub const fn mul_mod(a: u128, b: u128) -> u128 {
-    let a = reduce(a);
-    let b = reduce(b);
-
-    let a0 = a & 0xFFFF_FFFF_FFFF_FFFF;
-    let a1 = a >> 64; // <= 63 bits
-    let b0 = b & 0xFFFF_FFFF_FFFF_FFFF;
-    let b1 = b >> 64; // <= 63 bits
-
-    let lo = a0 * b0; // <= 2^128 - 2^65 + 1
-    let hi = a1 * b1; // <= 2^126 - 2^64 + 1 -> hi * 2^128 === hi << 1 (mod P)
-    let mid = (a1 * b0) + (a0 * b1); // <= 2^128 - 3*2^64 + 2 (no overflow)
-
-    let s1 = (lo & PRIME_P) + (hi << 1); // <= 2^128 - 2^65 + 1 < 2^128
-    let s2 = ((mid & ((1u128 << 63) - 1)) << 64) + (mid >> 63) + (lo >> 127); // <= 2^127 + 2^64 - 5
-
-    // Guaranteed u <= 2^128 - 2 in all cases.
-    let u = (s1 & PRIME_P) + (s2 & PRIME_P) + (s1 >> 127) + (s2 >> 127);
-    reduce(u)
-}
-
-/// `const`-compatible branchless selection helper used inside `const fn pow_mod`.
-#[inline(always)]
-const fn ct_select_u128_const(cond: u128, a: u128, b: u128) -> u128 {
-    let is_nonzero = (cond | cond.wrapping_neg()) >> 127;
-    let mask = 0u128.wrapping_sub(is_nonzero);
-    (a & mask) | (b & !mask)
-}
-
-/// Branchless constant-time selection with `black_box` barrier: returns `a` if `cond != 0`,
-/// otherwise `b` (closing L-02).
-#[inline(never)]
 pub fn ct_select_u128(cond: u128, a: u128, b: u128) -> u128 {
-    crate::ct_hardening::ct_select_u128(cond, a, b)
+    vernam_primitives::field::ct_select_u128_barrier(cond, a, b)
 }
 
-/// Constant-time equality comparison for two `u128` values.
-#[inline(never)]
-pub fn ct_eq_u128(a: u128, b: u128) -> bool {
-    let diff = core::hint::black_box(core::hint::black_box(a) ^ core::hint::black_box(b));
-    let is_nonzero = (diff | diff.wrapping_neg()) >> 127;
-    compiler_fence(Ordering::SeqCst);
-    core::hint::black_box(is_nonzero) == 0
-}
-
-/// Const-compatible modular exponentiation `base^exp mod PRIME_P` for PUBLIC exponents only
-/// (e.g., `checked_inv_mod` with `PRIME_P - 2`). Because `const fn` cannot use `black_box`,
-/// LLVM may branch on `exp & 1`; for secret exponents use [`ct_pow_mod`] (L-04).
-pub const fn pow_mod(mut base: u128, mut exp: u128) -> u128 {
-    let mut result = 1u128;
-    base = reduce(base);
-    let mut i = 0u32;
-    while i < 128 {
-        let prod = mul_mod(result, base);
-        result = ct_select_u128_const(exp & 1, prod, result);
-        base = mul_mod(base, base);
-        exp >>= 1;
-        i += 1;
-    }
-    result
-}
-
-/// Barrier-hardened constant-time modular exponentiation `base^exp mod PRIME_P` safe for
-/// secret exponents (fixed 128-step ladder backed by `ct_hardening::ct_select_u128`, closing L-04).
-#[inline(never)]
-pub fn ct_pow_mod(base: u128, exp: u128) -> u128 {
-    let mut result = 1u128;
-    let mut b = core::hint::black_box(reduce(base));
-    let mut e = core::hint::black_box(exp);
-    let mut i = 0u32;
-    while i < 128 {
-        let prod = mul_mod(result, b);
-        result = ct_select_u128(e & 1, prod, result);
-        b = mul_mod(b, b);
-        e = core::hint::black_box(e >> 1);
-        i += 1;
-    }
-    compiler_fence(Ordering::SeqCst);
-    core::hint::black_box(result)
-}
-
-/// Non-panicking multiplicative inverse `a^(-1) mod PRIME_P` via Fermat's Little Theorem (M-03).
+/// Panic-free multiplicative inverse `a^(-1) mod PRIME_P` via Fermat's Little Theorem.
 /// Returns `None` iff `reduce(a) == 0`.
-#[inline]
-pub const fn checked_inv_mod(a: u128) -> Option<u128> {
-    let r = reduce(a);
-    if r == 0 {
-        return None;
-    }
-    Some(pow_mod(r, PRIME_P - 2))
+#[inline(always)]
+pub const fn try_inv_mod(a: u128) -> Option<u128> {
+    vernam_primitives::field::inv_mod(a)
 }
 
-/// Multiplicative inverse `a^(-1) mod PRIME_P` via Fermat's Little Theorem.
-/// Prefer [`checked_inv_mod`] for untrusted inputs where `a == 0` must not panic.
-#[inline]
-pub const fn inv_mod(a: u128) -> u128 {
-    match checked_inv_mod(a) {
-        Some(inv) => inv,
-        None => panic!("cannot invert 0 in F_p"),
-    }
+/// Alias for [`try_inv_mod`] (M-03): panic-free multiplicative inverse `a^(-1) mod PRIME_P`.
+/// Returns `None` iff `reduce(a) == 0`.
+#[inline(always)]
+pub const fn checked_inv_mod(a: u128) -> Option<u128> {
+    vernam_primitives::field::inv_mod(a)
 }
 
 /// Volatile memory wipe preventing the compiler from optimizing away key zeroing.
-#[inline(never)]
+/// Delegates directly to `vernam_mem::volatile_zero_bytes`.
+#[inline(always)]
 pub fn zeroize_slice(buf: &mut [u8]) {
-    for b in buf.iter_mut() {
-        // SAFETY: b is a valid mutable reference to an initialized byte.
-        unsafe { std::ptr::write_volatile(b, 0u8) };
-    }
-    compiler_fence(Ordering::SeqCst);
+    vernam_mem::volatile_zero_bytes(buf);
 }
 
 /// Volatile wipe for a u128 secret.
-#[inline(never)]
+/// Delegates directly to `vernam_mem::volatile_zero_u128`.
+#[inline(always)]
 pub fn zeroize_u128(val: &mut u128) {
-    // SAFETY: val is a valid mutable reference.
-    unsafe { std::ptr::write_volatile(val, 0u128) };
-    compiler_fence(Ordering::SeqCst);
-}
-
-/// Constant-time 16-byte tag comparison resistant to LLVM short-circuiting.
-#[inline(never)]
-pub fn ct_eq_16(a: &[u8; 16], b: &[u8; 16]) -> bool {
-    let mut diff: u8 = 0;
-    for i in 0..16 {
-        let av = core::hint::black_box(a[i]);
-        let bv = core::hint::black_box(b[i]);
-        diff = core::hint::black_box(diff | (av ^ bv));
-    }
-    compiler_fence(Ordering::SeqCst);
-    core::hint::black_box(diff) == 0
+    vernam_mem::volatile_zero_u128(val);
 }
 
 /// Fill buffer with OS cryptographic randomness using a cached `/dev/urandom` handle so
@@ -261,7 +122,7 @@ mod tests {
             if a == 0 {
                 continue;
             }
-            let inv = inv_mod(a);
+            let inv = try_inv_mod(a).expect("non-zero element must invert");
             assert_eq!(mul_mod(a, inv), 1);
         }
     }
@@ -363,9 +224,11 @@ mod tests {
             assert!(r < PRIME_P, "reduce({a:#x}) not canonical");
             assert_eq!(r, ref_reduce_u128(a), "reduce mismatch for {a:#x}");
             if r != 0 {
-                let inv = inv_mod(a);
+                let inv = try_inv_mod(a).expect("non-zero boundary must invert");
                 assert!(inv < PRIME_P);
-                assert_eq!(mul_mod(a, inv), 1, "inv_mod failed for {a:#x}");
+                assert_eq!(mul_mod(a, inv), 1, "try_inv_mod failed for {a:#x}");
+            } else {
+                assert_eq!(try_inv_mod(a), None);
             }
 
             for &b in &boundaries {

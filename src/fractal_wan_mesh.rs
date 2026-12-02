@@ -25,7 +25,9 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 
 use crate::ct_hardening::ct_eq_bytes;
-use crate::field::{add_mod, ct_eq_16, ct_eq_u128, inv_mod, mul_mod, reduce, sub_mod, PRIME_P};
+use crate::field::{
+    PRIME_P, add_mod, ct_eq_16, ct_eq_u128, mul_mod, reduce, sub_mod, try_inv_mod,
+};
 use crate::keccak::sha3_256_domain;
 use crate::safety_finality::{ConsensusAuthVerifier, ValidatorVoteSig};
 use crate::simd_field::{horner_stride8_batch_f127, precompute_r_pows_8};
@@ -961,7 +963,9 @@ impl RsErasureDa {
                     num = mul_mod(num, sub_mod(x, xm));
                     den = mul_mod(den, sub_mod(xj, xm));
                 }
-                row.push(mul_mod(num, inv_mod(den)));
+                let inv_den = try_inv_mod(den)
+                    .ok_or(FractalMeshError::InvalidParameters("zero RS-DA Lagrange denominator"))?;
+                row.push(mul_mod(num, inv_den));
             }
             parity_matrix.push(row);
         }
@@ -1136,7 +1140,9 @@ impl RsErasureDa {
                     num = mul_mod(num, sub_mod(xt, xm));
                     den = mul_mod(den, sub_mod(xi, xm));
                 }
-                row.push(mul_mod(num, inv_mod(den)));
+                let inv_den = try_inv_mod(den)
+                    .ok_or(FractalMeshError::InvalidParameters("zero RS-DA Lagrange denominator"))?;
+                row.push(mul_mod(num, inv_den));
             }
             rec_matrix.push(row);
         }

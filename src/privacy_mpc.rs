@@ -27,8 +27,8 @@
 use std::fmt;
 
 use crate::field::{
-    PRIME_P, add_mod, ct_eq_16, ct_eq_u128, fill_os_random, inv_mod, mul_mod, random_field_elem,
-    sub_mod, zeroize_slice, zeroize_u128,
+    PRIME_P, add_mod, ct_eq_16, ct_eq_u128, fill_os_random, mul_mod, random_field_elem, sub_mod,
+    try_inv_mod, zeroize_slice, zeroize_u128,
 };
 
 /// Default Shamir threshold `t = 2` for `N = 4` (`f = 1` honest majority, `N >= 2*t - 1`).
@@ -268,7 +268,8 @@ impl LagrangeCache {
                 num = mul_mod(num, sub_mod(target_x, xm));
                 den = mul_mod(den, sub_mod(xj, xm));
             }
-            coeffs.push(mul_mod(num, inv_mod(den)));
+            let inv_den = try_inv_mod(den).unwrap_or(0);
+            coeffs.push(mul_mod(num, inv_den));
         }
         coeffs
     }
@@ -2106,7 +2107,7 @@ mod tests {
         // => 2*a2 = (y2 - s) - 2*(y1 - s)
         let d1 = sub_mod(y1, candidate_secret);
         let d2 = sub_mod(y2, candidate_secret);
-        let inv2 = inv_mod(2);
+        let inv2 = try_inv_mod(2).unwrap();
         let a2 = mul_mod(sub_mod(d2, mul_mod(2, d1)), inv2);
         let a1 = sub_mod(d1, a2);
 

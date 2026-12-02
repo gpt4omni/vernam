@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use vernam_kernel::field as kfield;
+use vernam_primitives::field as kfield;
 
 use vernam_rs::bft::{BftCluster, BftConfig, BinaryTx};
 use vernam_rs::dynamic_quorum::{

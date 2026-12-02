@@ -4566,7 +4566,7 @@ mod tests {
             "H-02: re-folding raw individual sigma under another chain/shard/epoch must fail"
         );
         // Attempt reversed-batch forgery with gamma' = gamma^-1:
-        let g_inv = crate::field::inv_mod(g);
+        let g_inv = crate::field::try_inv_mod(g).unwrap();
         let forged_reversed = ModeBFoldedUssProof {
             num_verifiers: n,
             batch_len: 2,

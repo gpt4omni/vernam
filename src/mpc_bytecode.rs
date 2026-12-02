@@ -53,20 +53,20 @@ const HEADER_BYTES: usize = 8 + 2 + 2;
 const DOMAIN_BYTECODE_MAC: u128 = 0x5652_4E4D_4343_3031;
 
 /// Default base fee (in `vern`) for executing a confidential circuit (unified with
-/// `vernam_kernel::circuit::BASE_CIRCUIT_FEE_VERN` and `mpc_vm.rs`, closing `L-08`/`H-01`).
-pub const DEFAULT_CIRCUIT_BASE_FEE_VERN: u64 = vernam_kernel::circuit::BASE_CIRCUIT_FEE_VERN;
+/// `vernam_primitives::circuit::BASE_CIRCUIT_FEE_VERN` and `mpc_vm.rs`, closing `L-08`/`H-01`).
+pub const DEFAULT_CIRCUIT_BASE_FEE_VERN: u64 = vernam_primitives::circuit::BASE_CIRCUIT_FEE_VERN;
 
-/// Default metering fee (in `vern`) per bytecode instruction (unified with `vernam_kernel::circuit`).
-pub const DEFAULT_PER_OP_FEE_VERN: u64 = vernam_kernel::circuit::FEE_PER_OP_VERN;
+/// Default metering fee (in `vern`) per bytecode instruction (unified with `vernam_primitives::circuit`).
+pub const DEFAULT_PER_OP_FEE_VERN: u64 = vernam_primitives::circuit::FEE_PER_OP_VERN;
 
-/// Default fee (in `vern`) per consumed Beaver multiplication triple (unified with `vernam_kernel::circuit`).
-pub const DEFAULT_TRIPLE_FEE_VERN: u64 = vernam_kernel::circuit::FEE_PER_TRIPLE_VERN;
+/// Default fee (in `vern`) per consumed Beaver multiplication triple (unified with `vernam_primitives::circuit`).
+pub const DEFAULT_TRIPLE_FEE_VERN: u64 = vernam_primitives::circuit::FEE_PER_TRIPLE_VERN;
 
-/// Default fee (in `vern`) per consumed Beaver squaring tuple (unified with `vernam_kernel::circuit`).
-pub const DEFAULT_SQUARE_FEE_VERN: u64 = vernam_kernel::circuit::FEE_PER_TRIPLE_VERN;
+/// Default fee (in `vern`) per consumed Beaver squaring tuple (unified with `vernam_primitives::circuit`).
+pub const DEFAULT_SQUARE_FEE_VERN: u64 = vernam_primitives::circuit::FEE_PER_TRIPLE_VERN;
 
-/// Default fee (in `vern`) per confidential state slot write (unified with `vernam_kernel::circuit`).
-pub const DEFAULT_STATE_WRITE_FEE_VERN: u64 = vernam_kernel::circuit::FEE_PER_STATE_WRITE_VERN;
+/// Default fee (in `vern`) per confidential state slot write (unified with `vernam_primitives::circuit`).
+pub const DEFAULT_STATE_WRITE_FEE_VERN: u64 = vernam_primitives::circuit::FEE_PER_STATE_WRITE_VERN;
 
 // Wire opcode tags (14 non-Turing-complete opcodes).
 const TAG_LOAD_STATE: u8 = 0x01;
@@ -1845,11 +1845,11 @@ mod tests {
             !k.verify_tag(b"payload-1", &tag),
             "L-08: second verify_tag call on same BytecodeMacKey must fail closed"
         );
-        // L-08 / H-01: Fee constants match vernam_kernel::circuit verbatim!
-        assert_eq!(DEFAULT_CIRCUIT_BASE_FEE_VERN, vernam_kernel::circuit::BASE_CIRCUIT_FEE_VERN);
-        assert_eq!(DEFAULT_PER_OP_FEE_VERN, vernam_kernel::circuit::FEE_PER_OP_VERN);
-        assert_eq!(DEFAULT_TRIPLE_FEE_VERN, vernam_kernel::circuit::FEE_PER_TRIPLE_VERN);
-        assert_eq!(DEFAULT_STATE_WRITE_FEE_VERN, vernam_kernel::circuit::FEE_PER_STATE_WRITE_VERN);
+        // L-08 / H-01: Fee constants match vernam_primitives::circuit verbatim!
+        assert_eq!(DEFAULT_CIRCUIT_BASE_FEE_VERN, vernam_primitives::circuit::BASE_CIRCUIT_FEE_VERN);
+        assert_eq!(DEFAULT_PER_OP_FEE_VERN, vernam_primitives::circuit::FEE_PER_OP_VERN);
+        assert_eq!(DEFAULT_TRIPLE_FEE_VERN, vernam_primitives::circuit::FEE_PER_TRIPLE_VERN);
+        assert_eq!(DEFAULT_STATE_WRITE_FEE_VERN, vernam_primitives::circuit::FEE_PER_STATE_WRITE_VERN);
 
         // H-18: Sparse register & input indices report (max_index + 1), never distinct count.
         let sparse = compile_vca("LOAD_IN r200, 50\nREVEAL r200\n").unwrap();

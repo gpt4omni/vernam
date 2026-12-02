@@ -30,8 +30,8 @@ use std::fmt;
 use std::sync::atomic::{Ordering, compiler_fence};
 
 use crate::field::{
-    PRIME_P, add_mod, ct_eq_16, fill_os_random, inv_mod, mul_mod, random_field_elem,
-    random_nonzero_field_elem, reduce, sub_mod, zeroize_slice, zeroize_u128,
+    PRIME_P, add_mod, ct_eq_16, fill_os_random, mul_mod, random_field_elem,
+    random_nonzero_field_elem, reduce, sub_mod, try_inv_mod, zeroize_slice, zeroize_u128,
 };
 use crate::otp::{FRAME_BYTES, MAC_TAG_BYTES, OtpError, PadBook, PadPage, WalPadBook};
 use crate::pop_mining::PopTransportProvenance;
@@ -955,7 +955,8 @@ fn lagrange_eval_weights(xs: &[u128], target_x: u128) -> Vec<u128> {
             num = mul_mod(num, sub_mod(target_x, xj));
             den = mul_mod(den, sub_mod(xi, xj));
         }
-        weights.push(mul_mod(num, inv_mod(den)));
+        let inv_den = try_inv_mod(den).unwrap_or(0);
+        weights.push(mul_mod(num, inv_den));
     }
     weights
 }

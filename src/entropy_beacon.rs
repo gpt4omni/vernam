@@ -34,8 +34,8 @@ use std::error::Error;
 use std::fmt;
 
 use crate::field::{
-    PRIME_P, add_mod, ct_eq_16, fill_os_random, inv_mod, mul_mod, random_field_elem,
-    random_nonzero_field_elem, reduce, sub_mod, zeroize_slice, zeroize_u128,
+    PRIME_P, add_mod, ct_eq_16, fill_os_random, mul_mod, random_field_elem,
+    random_nonzero_field_elem, reduce, sub_mod, try_inv_mod, zeroize_slice, zeroize_u128,
 };
 
 // ============================================================================
@@ -363,7 +363,12 @@ pub fn lagrange_interpolate_at(
             den = mul_mod(den, sub_mod(xi, xj));
         }
 
-        let lambda_i = mul_mod(num, inv_mod(den));
+        let inv_den = try_inv_mod(den).ok_or_else(|| {
+            BeaconError::InvalidEvaluationPoint(
+                "duplicate evaluation coordinate produced zero Lagrange denominator".to_string(),
+            )
+        })?;
+        let lambda_i = mul_mod(num, inv_den);
         result = add_mod(result, mul_mod(yi, lambda_i));
     }
 
@@ -4985,9 +4990,9 @@ mod tests {
         // Solve g*(y) = c0 + c1*y + c2*y^2 with c0 = fake_y0, g*(x2) = g2_at_x0, g*(x3) = g3_at_x0:
         // d2 = (g2_at_x0 - c0) / x2 = c1 + c2*x2
         // d3 = (g3_at_x0 - c0) / x3 = c1 + c2*x3
-        let d2 = mul_mod(sub_mod(g2_at_x0, fake_y0), inv_mod(x2));
-        let d3 = mul_mod(sub_mod(g3_at_x0, fake_y0), inv_mod(x3));
-        let c2 = mul_mod(sub_mod(d3, d2), inv_mod(sub_mod(x3, x2)));
+        let d2 = mul_mod(sub_mod(g2_at_x0, fake_y0), try_inv_mod(x2).unwrap());
+        let d3 = mul_mod(sub_mod(g3_at_x0, fake_y0), try_inv_mod(x3).unwrap());
+        let c2 = mul_mod(sub_mod(d3, d2), try_inv_mod(sub_mod(x3, x2)).unwrap());
         let c1 = sub_mod(d2, mul_mod(c2, x2));
         let forged_row = vec![fake_y0, c1, c2];
         assert_eq!(eval_poly(&forged_row, 0), fake_y0);

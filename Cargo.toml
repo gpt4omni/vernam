@@ -15,8 +15,21 @@ version = "4.7.0"
 edition = "2024"
 description = "Vernam (VRNM) v4.7: Zero-dependency AVX-512IFMA sharded OTP coin, dishonest-majority SPDZ IT-MPC, offline OTS/USS session wallet, Glass-Break DAG, Fractal WAN mesh & Adaptive AGI Runtime"
 
+[features]
+default = ["simd", "agi", "mpc-vm", "testnet-http", "bench-sim"]
+mainnet = []
+simd = ["dep:vernam-simd"]
+agi = []
+mpc-vm = []
+testnet-http = []
+bench-sim = []
+
 [dependencies]
-vernam-kernel = { path = "vernam-kernel" }
+vernam-primitives = { path = "vernam-primitives" }
+vernam-persist = { path = "vernam-persist" }
+vernam-mem = { path = "vernam-mem" }
+vernam-rdtsc = { path = "vernam-rdtsc" }
+vernam-simd = { path = "vernam-simd", optional = true }
 
 [profile.release]
 opt-level = 3

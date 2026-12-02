@@ -3,9 +3,7 @@
 //!
 //! Security boundary:
 //! - Depends ONLY on `vernam-primitives` and `vernam-mem` (zero external crates).
-//! - Designed to be a private dependency ONLY of `vernam-persist` in production.
-//! - Retains backwards-compatible re-exports of Ring 0 primitive modules during Phase 1
-//!   until Phase 2 wires `vernam-rs` directly to `vernam-primitives` + `vernam-persist`.
+//! - Strictly a private dependency of `vernam-persist` ONLY (`CRIT-R2-01`).
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -16,9 +14,3 @@ pub mod commit_gate;
 pub mod shard_ledger;
 pub mod state_transition;
 pub mod turnstile_registry;
-
-// Backwards-compatible Ring 0 re-exports for vernam-rs until Phase 2 rewiring.
-pub use vernam_primitives::{
-    bft_sm, circuit, cw_mac, domains, field, keccak256, mpc_checks, otp_token, proof_tokens,
-    randomness, shamir, spdz, supply, turnstile,
-};

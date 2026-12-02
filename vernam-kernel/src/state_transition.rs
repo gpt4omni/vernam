@@ -10,7 +10,7 @@
 //! 5. Shielded withdrawals can NEVER exceed `shielded_pool_locked`.
 //! 6. Every spent OTS leaf index is permanently burned in a monotonic nullifier bitmap.
 
-use crate::supply::{MAX_SUPPLY, SupplyError, SupplyLedger, epoch_reward, max_cumulative_supply_at_epoch};
+use vernam_primitives::supply::{MAX_SUPPLY, SupplyError, SupplyLedger, epoch_reward, max_cumulative_supply_at_epoch};
 
 /// Errors returned by deterministic kernel state-transition checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -384,7 +384,7 @@ pub const fn spend_nullifier_bit(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::supply::{MAX_SUPPLY, VERN_PER_VRNM};
+    use vernam_primitives::supply::{MAX_SUPPLY, VERN_PER_VRNM};
 
     #[test]
     fn test_conservation_and_shielded_pool_overdraw_rejection() {
@@ -445,7 +445,7 @@ mod tests {
 
     #[test]
     fn test_mint_epoch_checked_allows_tail_emission_and_enforces_epoch_ceiling() {
-        use crate::supply::{SMOOTH_TAIL_REACHED_EPOCH, TAIL_EMISSION_FLOOR};
+        use vernam_primitives::supply::{SMOOTH_TAIL_REACHED_EPOCH, TAIL_EMISSION_FLOOR};
         // Start right at MAX_SUPPLY immediately before SMOOTH_TAIL_REACHED_EPOCH.
         let base_supply = SupplyLedger {
             total_minted: MAX_SUPPLY,

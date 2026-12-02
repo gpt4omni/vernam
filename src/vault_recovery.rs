@@ -30,7 +30,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use crate::field::{
-    PRIME_P, add_mod, inv_mod, mul_mod, random_field_elem, sub_mod, zeroize_u128,
+    PRIME_P, add_mod, mul_mod, random_field_elem, sub_mod, try_inv_mod, zeroize_u128,
 };
 use crate::otp::{FRAME_BYTES, OtpError, PadPage, WalPadBook};
 use crate::storage::{
@@ -1600,7 +1600,8 @@ fn lagrange_eval_at(points: &[(u64, u128)], eval_x: u128) -> u128 {
             num = mul_mod(num, sub_mod(eval_x, xj));
             den = mul_mod(den, sub_mod(xi, xj));
         }
-        let basis = mul_mod(num, inv_mod(den));
+        let inv_den = try_inv_mod(den).unwrap_or(0);
+        let basis = mul_mod(num, inv_den);
         acc = add_mod(acc, mul_mod(yi, basis));
     }
     acc
@@ -1656,7 +1657,9 @@ pub(crate) fn berlekamp_welch_decode(points: &[(u64, u128)], k: usize, e: usize)
             continue;
         };
         mat.swap(row, pr);
-        let inv_p = inv_mod(mat[row][col]);
+        let Some(inv_p) = try_inv_mod(mat[row][col]) else {
+            continue;
+        };
         for c in col..=num_vars {
             mat[row][c] = mul_mod(mat[row][c], inv_p);
         }
@@ -1744,7 +1747,7 @@ fn poly_div_exact(num: &[u128], den: &[u128]) -> Option<(Vec<u128>, Vec<u128>)> 
     if d_deg == 0 {
         return None;
     }
-    let den_lead_inv = inv_mod(den[d_deg - 1]);
+    let den_lead_inv = try_inv_mod(den[d_deg - 1])?;
     let mut rem = num.to_vec();
     let mut r_deg = rem.len();
     while r_deg > 0 && rem[r_deg - 1] == 0 {
@@ -2495,7 +2498,7 @@ mod tests {
         let expected_share = all_shares[0].1;
 
         let c_offset = 123_456u128;
-        let slope = sub_mod(0, mul_mod(c_offset, inv_mod(target_x as u128)));
+        let slope = sub_mod(0, mul_mod(c_offset, try_inv_mod(target_x as u128).unwrap()));
         let evil_d2: Vec<BivariateBlindingRow> = helper_xs
             .iter()
             .map(|&hx| BivariateBlindingRow {

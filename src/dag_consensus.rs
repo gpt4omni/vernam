@@ -767,12 +767,28 @@ impl MysticetiDagEngine {
 
     #[inline]
     pub fn max_faults(&self) -> usize {
-        self.committee.len().saturating_sub(1) / 3
+        match vernam_primitives::bft_sm::compute_bft_params(self.committee.len()) {
+            Ok(p) => p.max_faults,
+            Err(_) => self.committee.len().saturating_sub(1) / 3,
+        }
     }
 
     #[inline]
     pub fn quorum(&self) -> usize {
-        crate::safety_finality::bft_quorum_size(self.committee.len())
+        match vernam_primitives::bft_sm::compute_bft_params(self.committee.len()) {
+            Ok(p) => p.threshold,
+            Err(_) => self.committee.len(),
+        }
+    }
+
+    /// Verify honest quorum intersection (`q1 + q2 >= N + f + 1`) via Ring 0
+    /// `vernam_primitives::bft_sm::quorums_intersect_honestly`.
+    #[inline]
+    pub fn quorums_intersect_honestly(&self, q1: usize, q2: usize) -> bool {
+        match vernam_primitives::bft_sm::compute_bft_params(self.committee.len()) {
+            Ok(p) => vernam_primitives::bft_sm::quorums_intersect_honestly(p, q1, q2),
+            Err(_) => false,
+        }
     }
 
     /// Deterministic anchor leader for wave round `r` (spaced by `DAG_ANCHOR_WAVE_STEP`).

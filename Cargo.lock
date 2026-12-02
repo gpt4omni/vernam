@@ -38,7 +38,11 @@ version = "0.1.0"
 name = "vernam-rs"
 version = "4.7.0"
 dependencies = [
- "vernam-kernel",
+ "vernam-mem",
+ "vernam-persist",
+ "vernam-primitives",
+ "vernam-rdtsc",
+ "vernam-simd",
 ]
 
 [[package]]

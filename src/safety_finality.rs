@@ -33,10 +33,11 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::ct_hardening::ct_eq_bytes;
-use crate::field::{PRIME_P, add_mod, ct_eq_16, mul_mod, reduce, zeroize_u128};
+use crate::field::{PRIME_P, ct_eq_16, reduce, zeroize_u128};
 use crate::tokenomics::ValidatorId;
 #[cfg(test)]
 use crate::tokenomics::MAX_SUPPLY;
+use vernam_primitives::cw_mac::{CwMacError, OneTimeCwKey};
 
 /// Maximum entries cached in `ValidatorAuthRegistry::verified_it_msgs` (DoS cap, M-14).
 const MAX_VERIFIED_IT_MSGS: usize = 65_536;
@@ -87,18 +88,36 @@ pub fn ct_eq_32(a: &Digest32, b: &Digest32) -> bool {
     crate::keccak::ct_eq_32(a, b)
 }
 
+/// Domain separator in `F_(2^127 - 1)` for Pure-IT consensus vote CW-MAC tags (`"VRNMVOTE"`).
+pub const DOMAIN_CW_VOTE_TAG_IT: u128 = 0x5652_4E4D_564F_5445;
+
+/// Strict checked Pure-IT Carter-Wegman 128-bit consensus vote tag over `F_(2^127 - 1)`
+/// delegating directly to Ring 0 `vernam_primitives::cw_mac::OneTimeCwKey`
+/// (single monic-sentinel polynomial MAC, `r != 0`, canonical `< PRIME_P`).
+pub fn try_cw_vote_tag_it(r: u128, s: u128, msg: &[u8]) -> Result<[u8; 16], CwMacError> {
+    OneTimeCwKey::new(r, s)?.mac_bytes(DOMAIN_CW_VOTE_TAG_IT, msg)
+}
+
 /// Pure information-theoretic Carter-Wegman 128-bit digest over `F_(2^127 - 1)` for a one-time
 /// key `(r, s)` (used by the P=NP-proof USS consensus vote tag path).
+/// Delegates directly to Ring 0 `vernam_primitives::cw_mac::OneTimeCwKey`.
 pub fn cw_vote_tag_it(r: u128, s: u128, msg: &[u8]) -> [u8; 16] {
-    let r = reduce(r);
-    let mut acc = mul_mod(reduce(msg.len() as u128), r);
-    for chunk in msg.chunks(15) {
-        let mut buf = [0u8; 16];
-        buf[..chunk.len()].copy_from_slice(chunk);
-        buf[chunk.len()] = 0x01;
-        acc = mul_mod(add_mod(acc, u128::from_le_bytes(buf)), r);
-    }
-    add_mod(acc, reduce(s)).to_le_bytes()
+    let r_canon = {
+        let rr = reduce(r);
+        if rr == 0 { 1 } else { rr }
+    };
+    let s_canon = reduce(s);
+    try_cw_vote_tag_it(r_canon, s_canon, msg)
+        .expect("canonical non-zero key and domain always succeed")
+}
+
+/// Constant-time verification of a Pure-IT consensus vote CW-MAC tag delegating directly to
+/// Ring 0 `vernam_primitives::cw_mac::OneTimeCwKey::verify_bytes` (rejects `r == 0`,
+/// non-canonical keys, and non-canonical tags `>= PRIME_P`).
+pub fn verify_cw_vote_tag_it(r: u128, s: u128, msg: &[u8], tag: &[u8; 16]) -> bool {
+    OneTimeCwKey::new(r, s)
+        .and_then(|k| k.verify_bytes(DOMAIN_CW_VOTE_TAG_IT, msg, tag))
+        .is_ok()
 }
 
 // ============================================================================
@@ -168,17 +187,26 @@ impl Error for FinalityError {}
 
 /// Canonical BFT quorum threshold for any committee size `N` (C-07):
 /// - For `N < 4`: unanimous (`N`),
-/// - For `N >= 4`: `f = (N - 1) / 3`, `q = ((N + f) / 2) + 1`, matching
-///   `dynamic_quorum::compute_bft_params` and `vernam-kernel::bft_sm`.
+/// - For `N >= 4`: delegates strictly to `vernam_primitives::bft_sm::compute_bft_params`
+///   (`f = (N - 1) / 3`, `q = ((N + f) / 2) + 1`).
 /// Strictly guarantees `2 * q - N >= f + 1` (honest quorum intersection) AND `q <= N - f`
 /// (liveness under `f` faults) for EVERY `N >= 1`.
 #[inline]
 pub const fn bft_quorum_size(committee_size: usize) -> usize {
-    if committee_size < 4 {
-        return committee_size;
+    match vernam_primitives::bft_sm::compute_bft_params(committee_size) {
+        Ok(p) => p.threshold,
+        Err(_) => committee_size,
     }
-    let f = (committee_size - 1) / 3;
-    ((committee_size + f) / 2) + 1
+}
+
+/// Verify honest quorum intersection (`q1 + q2 >= N + f + 1`) for `committee_size >= 4`,
+/// delegating strictly to `vernam_primitives::bft_sm::quorums_intersect_honestly`.
+#[inline]
+pub const fn quorums_intersect_honestly(committee_size: usize, q1: usize, q2: usize) -> bool {
+    match vernam_primitives::bft_sm::compute_bft_params(committee_size) {
+        Ok(params) => vernam_primitives::bft_sm::quorums_intersect_honestly(params, q1, q2),
+        Err(_) => false,
+    }
 }
 
 /// BFT voting phase bound into every consensus signature and equivocation proof.
@@ -1149,7 +1177,7 @@ impl ConsensusAuthVerifier for ValidatorAuthRegistry {
         let matched_idx = st.local_it_shares.get(&validator_id).and_then(|shares| {
             shares
                 .iter()
-                .position(|&(r, s)| ct_eq_16(&cw_vote_tag_it(r, s, msg), tag))
+                .position(|&(r, s)| verify_cw_vote_tag_it(r, s, msg, tag))
         });
         if let Some(idx) = matched_idx {
             if let Some(shares) = st.local_it_shares.get_mut(&validator_id) {

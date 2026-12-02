@@ -2,16 +2,21 @@
 //! dishonest-majority SPDZ IT-MPC, offline OTS/USS session wallet, Glass-Break accountable-safety
 //! DAG, Fractal WAN mesh, and Adaptive AGI Runtime.
 //!
-//! Zero external crates (`std`-only; links only workspace-local `vernam-kernel`). Separates its
+//! Zero external crates (`std`-only; links only workspace-local `vernam-primitives`,
+//! `vernam-persist`, `vernam-mem`, `vernam-rdtsc`, and optional `vernam-simd`). Separates its
 //! Pure Information-Theoretic (`P = NP`-proof) core over `F_(2^127 - 1)` from its explicitly
 //! labeled Minicrypt post-quantum hash layer (`keccak` / `address` / `ots_sig`) for zero-setup
 //! air-gapped offline keygen.
 
-pub use vernam_kernel;
+pub use vernam_persist;
+pub use vernam_primitives;
+#[cfg(feature = "simd")]
+pub use vernam_simd;
 
 pub mod adaptive_tuner;
 pub mod address;
 pub mod agent_capability;
+#[cfg(feature = "agi")]
 pub mod agi_runtime;
 pub mod bft;
 pub mod blind_compute_escrow;
@@ -31,14 +36,18 @@ pub mod fractal_wan_mesh;
 pub mod geo_triangulation;
 pub mod glass_break;
 pub mod hw_entropy;
+#[cfg(feature = "bench-sim")]
 pub mod hyper_bench;
 pub mod hyper_engine;
 pub mod it_stream_channel;
 pub mod keccak;
 pub mod key_transport;
+#[cfg(feature = "bench-sim")]
 pub mod localnet_harness;
+#[cfg(feature = "mpc-vm")]
 pub mod mpc_bytecode;
 pub mod mpc_defi;
+#[cfg(feature = "mpc-vm")]
 pub mod mpc_vm;
 pub mod oblivious_shuffle;
 pub mod otp;

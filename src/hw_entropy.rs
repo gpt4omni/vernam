@@ -37,6 +37,25 @@ use std::time::Duration;
 use crate::field::zeroize_slice;
 use crate::qkd::{EntropySource, OsEntropySource, QkdError, QkdKeyProvider, QkdLinkStatus};
 
+pub use vernam_primitives::randomness::{
+    BILINEAR_TOEPLITZ_D, BILINEAR_TOEPLITZ_L, CertifiedEntropyBudget, ChshSettingCounts,
+    ChshTranscript, EntropyTier, MAX_ENTROPY_RETRIES, RandomnessError, VerifiedChshReceipt,
+    extract_bilinear_toeplitz, extract_bilinear_toeplitz_default, mix_1_of_m_sources,
+    verify_chsh_rational,
+};
+
+/// Read 64 bits of hardware-conditioned CPU entropy via `vernam_rdtsc::rdseed64` when supported.
+#[inline(always)]
+pub fn read_hw_rdseed64() -> Option<u64> {
+    vernam_rdtsc::rdseed64()
+}
+
+/// Read the hardware monotonic cycle counter via `vernam_rdtsc::read_hw_counter`.
+#[inline(always)]
+pub fn read_hw_cycle_counter() -> u64 {
+    vernam_rdtsc::read_hw_counter()
+}
+
 /// Maximum HTTP response size accepted from an ETSI GS QKD 014 KME server (64 KiB).
 /// Protects against memory-exhaustion attacks from malicious or compromised KME endpoints.
 pub const MAX_ETSI_RESPONSE_BYTES: usize = 65_536;
@@ -2651,6 +2670,37 @@ impl DiscoveredEntropySource {
     /// Returns `true` if a live, health-verified hardware QRNG is backing this source.
     pub fn is_hardware_backed(&self) -> bool {
         matches!(self, DiscoveredEntropySource::HardwareMixed { .. })
+    }
+
+    /// Build a Ring 4 [`CertifiedEntropyBudget`] reflecting the discovered entropy tier.
+    pub fn certified_entropy_budget(
+        &self,
+        hypervisor_advisory: bool,
+    ) -> Result<CertifiedEntropyBudget, RandomnessError> {
+        let (sources, est_bits) = match self {
+            DiscoveredEntropySource::HardwareMixed { .. } => (2u8, 512u32),
+            DiscoveredEntropySource::OsFallback { .. } => {
+                if read_hw_rdseed64().is_some() {
+                    (2u8, 384u32)
+                } else {
+                    (1u8, 256u32)
+                }
+            }
+        };
+        CertifiedEntropyBudget::new_commodity_tier1(sources, est_bits, hypervisor_advisory)
+    }
+
+    /// Verify a raw Bell/CHSH hardware transcript using Ring 4 integer-only rational arithmetic
+    /// (`verify_chsh_rational`, zero floating-point math) and apply the Tier-2 boost to `budget`.
+    pub fn verify_chsh_hardware_receipt(
+        budget: &mut CertifiedEntropyBudget,
+        transcript: &ChshTranscript,
+        threshold_num: u128,
+        threshold_den: u128,
+    ) -> Result<VerifiedChshReceipt, RandomnessError> {
+        let receipt = verify_chsh_rational(transcript, threshold_num, threshold_den)?;
+        budget.apply_chsh_boost(&receipt);
+        Ok(receipt)
     }
 
     /// Human-readable diagnostic summary describing the selected entropy source.

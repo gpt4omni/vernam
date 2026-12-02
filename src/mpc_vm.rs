@@ -33,8 +33,8 @@ use crate::privacy_mpc::{
 
 /// Maximum number of secret-shared registers addressable by a single circuit.
 /// Re-exported canonical circuit limits and deterministic execution fee constants from
-/// `vernam_kernel::circuit` (single source of truth across kernel, VM, and bytecode; `H-01`/`L-08`).
-pub use vernam_kernel::circuit::{
+/// `vernam_primitives::circuit` (single source of truth across primitives, VM, and bytecode; `H-01`/`L-08`).
+pub use vernam_primitives::circuit::{
     BASE_CIRCUIT_FEE_VERN, FEE_PER_OP_VERN, FEE_PER_STATE_WRITE_VERN, FEE_PER_TRIPLE_VERN,
     MAX_CIRCUIT_OPS, MAX_CIRCUIT_REGS, MAX_RANGE_BITS, MAX_STATE_KEYS,
 };

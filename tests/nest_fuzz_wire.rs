@@ -15,7 +15,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use vernam_kernel::field::PRIME_P;
+use vernam_primitives::field::PRIME_P;
 
 use vernam_rs::address::{Network, VernamAddress};
 use vernam_rs::agent_capability::{
@@ -649,14 +649,18 @@ fn fuzz_wire_mpc_bytecode_vca_and_vrm3_transport_frames() {
     let mut vrm3_flip = vrm3_bytes.clone();
     vrm3_flip[WIRE_HEADER_LEN] ^= 0x01;
     assert!(WireFrameV3::decode_and_verify(&vrm3_flip, &link_key).is_err());
-    // Note: in v4.7.0, WireFrameV3::decode_and_verify checks `bytes.len() < expected_total`
-    // (not `!=`), so trailing bytes beyond expected_total are ignored rather than rejected.
-    // Assert that decoding a frame with trailing bytes never corrupts the decoded frame.
+    // Trailing unauthenticated garbage bytes after the 16-byte CW-MAC tag MUST be 100% rejected!
     let mut vrm3_trail = vrm3_bytes.clone();
     vrm3_trail.push(0xAB);
-    if let Ok(decoded_trail) = WireFrameV3::decode_and_verify(&vrm3_trail, &link_key) {
-        assert_eq!(decoded_trail, frame);
-    }
+    assert!(
+        WireFrameV3::decode_and_verify(&vrm3_trail, &link_key).is_err(),
+        "WireFrameV3::decode_and_verify MUST reject trailing garbage after MAC tag"
+    );
+    vrm3_trail.extend_from_slice(&[0x00, 0xFF, 0x42, 0x99]);
+    assert!(
+        WireFrameV3::decode_and_verify(&vrm3_trail, &link_key).is_err(),
+        "WireFrameV3::decode_and_verify MUST reject multi-byte trailing garbage"
+    );
 
     let vca_payload_len = vca_bytes.len() - 16;
 

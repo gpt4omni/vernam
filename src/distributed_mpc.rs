@@ -55,7 +55,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::field::{
-    PRIME_P, add_mod, ct_eq_16, inv_mod, mul_mod, sub_mod, zeroize_slice, zeroize_u128,
+    NonZeroPublicField, PRIME_P, add_mod, ct_eq_16, mul_mod, sub_mod, zeroize_slice, zeroize_u128,
 };
 use crate::keccak::{ct_eq_32, sha3_256_domain};
 
@@ -134,7 +134,10 @@ const MAX_PENDING_MAILBOXES: usize = 1024;
 const SOCKET_POLL_TIMEOUT: Duration = Duration::from_millis(25);
 
 /// Compile-time multiplicative inverse of 3 modulo `PRIME_P = 2^127 - 1`.
-const INV_3: u128 = inv_mod(3);
+const INV_3: u128 = match NonZeroPublicField::new(3) {
+    Ok(v) => v.inv().as_u128(),
+    Err(_) => 0,
+};
 
 /// Compile-time `8 / 3 mod PRIME_P` for 3-of-4 Lagrange subset `{1, 2, 4}`.
 const EIGHT_THIRDS: u128 = mul_mod(8, INV_3);
@@ -6395,7 +6398,10 @@ mod tests {
         // (xb * y_a - xa * y_b) / (xb - xa) mod PRIME_P
         let num = sub_mod(mul_mod(xb, y_a), mul_mod(xa, y_b));
         let den = sub_mod(xb, xa);
-        mul_mod(num, inv_mod(den))
+        mul_mod(
+            num,
+            crate::field::try_inv_mod(den).expect("distinct x coordinates have non-zero denominator"),
+        )
     }
 
     /// Helper: build raw validator submissions from arbitrary field elements (for attack tests).

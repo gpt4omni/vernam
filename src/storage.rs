@@ -3303,6 +3303,263 @@ fn sync_parent_dir(_path: &Path) -> io::Result<()> {
 }
 
 // =============================================================================
+// Track G: Production L1 DurableKernel + SealedShardLedger + MST + MANIFEST.current
+// =============================================================================
+
+/// Honest wall-clock benchmark report for Track G (`vrnm bench --prod-l1` and `--hyper`):
+/// real `vernam_persist::DurableKernel` + `SealedShardLedger` + `IncrementalMerkleSumTree`
+/// + 3-of-4 BFT QC verification + atomic `MANIFEST.current` (`tmp + sync_all + rename + dir sync_all`
+/// + read-back verify + crash-reboot verification).
+#[derive(Debug, Clone)]
+pub struct ProdL1BenchReport {
+    pub num_accounts: usize,
+    pub waves_committed: usize,
+    pub txs_per_wave: usize,
+    pub total_txs: usize,
+    pub total_wall_secs: f64,
+    pub durable_tps: f64,
+    pub avg_wave_ms: f64,
+    pub p50_wave_ms: f64,
+    pub p95_wave_ms: f64,
+    pub final_height: u64,
+    pub final_manifest_seq: u64,
+    pub total_burned_vern: u64,
+    pub reboot_verified: bool,
+}
+
+impl ProdL1BenchReport {
+    /// Format a clear, honest Track G summary line block (zero em/en dashes).
+    pub fn format_summary(&self) -> String {
+        format!(
+            "[G]  Production L1 DurableKernel (SealedShardLedger + IncrementalMerkleSumTree + Atomic MANIFEST.current fsync + 3/4 BFT QC):\n\
+             \x20    Durable L1 TPS  : {:>15.0} TPS ({} txs across {} waves x {} txs, {} accts, {:.4} s wall)\n\
+             \x20    Wave Finality   : avg {:.3} ms | p50 {:.3} ms | p95 {:.3} ms (real delta+hwm+MANIFEST sync_all+rename+readback)\n\
+             \x20    State Proof     : height={} | manifest_seq={} | burned={} vern | crash_reboot_verified={}",
+            self.durable_tps,
+            self.total_txs,
+            self.waves_committed,
+            self.txs_per_wave,
+            self.num_accounts,
+            self.total_wall_secs,
+            self.avg_wave_ms,
+            self.p50_wave_ms,
+            self.p95_wave_ms,
+            self.final_height,
+            self.final_manifest_seq,
+            self.total_burned_vern,
+            self.reboot_verified,
+        )
+    }
+}
+
+/// Run Track G (`vrnm bench --prod-l1`): measures real end-to-end production L1 commits through
+/// `vernam_persist::DurableKernel` including `SealedShardLedger`, `IncrementalMerkleSumTree`,
+/// 3-of-4 `VerifiedQuorumCert<PhaseHeaderFinality>`, atomic `MANIFEST.current` durability, and a
+/// full crash-reboot read-back verification.
+pub fn run_prod_l1_durable_kernel_bench(
+    waves: usize,
+    txs_per_wave: usize,
+) -> Result<ProdL1BenchReport, String> {
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+    use vernam_persist::{AccountId, DurableKernel, ExpressTx, WaveProposal};
+    use vernam_primitives::bft_sm::compute_bft_params;
+    use vernam_primitives::domains::{DomainTag, ReplayContext};
+    use vernam_primitives::proof_tokens::{
+        PhaseHeaderFinality, QuorumVoteInput, VerifiedQuorumCert, compute_qc_vote_tag,
+    };
+    use vernam_primitives::supply::MIN_BASE_FEE_VERN;
+
+    let waves = waves.max(1);
+    let txs_per_wave = txs_per_wave.max(1);
+    let num_accounts = 1_024usize;
+    let chain_id: u64 = 1;
+    let comm_root = [0xA5u8; 32];
+    let manifest_seed = [0x5Au8; 32];
+    let val_keys: [[u8; 32]; 4] = [[0x11; 32], [0x22; 32], [0x33; 32], [0x44; 32]];
+    let bft_params = compute_bft_params(4).map_err(|e| format!("bft params: {e:?}"))?;
+    let qc_ctx = ReplayContext::new(chain_id, 0, 0, 0, DomainTag::BftHeaderFinality);
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "vernam_track_g_prod_l1_{}_{}",
+        std::process::id(),
+        nanos
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).map_err(|e| format!("create Track G temp dir: {e}"))?;
+
+    let genesis_accounts: Vec<([u8; 32], u64)> = (0..num_accounts)
+        .map(|i| {
+            let mut addr = [0u8; 32];
+            addr[0..8].copy_from_slice(&(i as u64 + 1).to_le_bytes());
+            addr[8..16].copy_from_slice(b"TRKGACCT");
+            (addr, 1_000_000_000u64)
+        })
+        .collect();
+
+    let run_res = (|| -> Result<ProdL1BenchReport, String> {
+        let mut dk = DurableKernel::open_or_genesis(
+            &dir,
+            chain_id,
+            comm_root,
+            manifest_seed,
+            [0u8; 32],
+            &genesis_accounts,
+        )
+        .map_err(|e| format!("DurableKernel genesis: {e:?}"))?;
+        dk.try_reserve_for_wave(0, txs_per_wave)
+            .map_err(|e| format!("DurableKernel reserve: {e:?}"))?;
+
+        let mut next_leaf = vec![1u64; num_accounts];
+        let mut wave_latencies_ms = Vec::with_capacity(waves);
+        let t_total = Instant::now();
+
+        for w in 0..waves {
+            let new_height = (w as u64) + 1;
+            let mut batch = Vec::with_capacity(txs_per_wave);
+            for i in 0..txs_per_wave {
+                let s_idx = (w * txs_per_wave + i) % num_accounts;
+                let r_idx = (s_idx + 17) % num_accounts;
+                let leaf = next_leaf[s_idx];
+                next_leaf[s_idx] = leaf + 1;
+                batch.push(ExpressTx {
+                    sender_id: AccountId(s_idx as u32),
+                    recipient_id: AccountId(r_idx as u32),
+                    amount: 100,
+                    fee: MIN_BASE_FEE_VERN,
+                    ots_leaf: leaf,
+                });
+            }
+
+            let t_wave = Instant::now();
+            let mut proposal = WaveProposal {
+                proposed_header_hash: [0u8; 32],
+                new_height,
+                new_view: 0,
+                slash_bond_amount: 0,
+                unbond_amount: 0,
+                unbond_recipient: None,
+                bond_amount: 0,
+                bond_sender: None,
+                mint_epoch: None,
+                express_txs: &batch,
+                create_and_fund_txs: &[],
+                fee_recipient: AccountId(0),
+                shield_deposits: &[],
+                shield_withdrawals: &[],
+                spdz_solvency_anomalies: &[],
+                spdz_f1_rotations: &[],
+                pop_submission: None,
+                circuit_ops: None,
+                commit_checkpoint_mst: true,
+                epoch_barrier: None,
+            };
+            let candidate = dk
+                .preview_candidate_header(&proposal)
+                .map_err(|e| format!("preview wave {new_height}: {e:?}"))?;
+            let digest = candidate.compute_header_hash();
+            proposal.proposed_header_hash = digest;
+
+            let votes = [
+                QuorumVoteInput {
+                    validator_id: 0,
+                    tag: compute_qc_vote_tag(
+                        &val_keys[0],
+                        &qc_ctx,
+                        new_height,
+                        0,
+                        &digest,
+                        &comm_root,
+                    ),
+                },
+                QuorumVoteInput {
+                    validator_id: 1,
+                    tag: compute_qc_vote_tag(
+                        &val_keys[1],
+                        &qc_ctx,
+                        new_height,
+                        0,
+                        &digest,
+                        &comm_root,
+                    ),
+                },
+                QuorumVoteInput {
+                    validator_id: 2,
+                    tag: compute_qc_vote_tag(
+                        &val_keys[2],
+                        &qc_ctx,
+                        new_height,
+                        0,
+                        &digest,
+                        &comm_root,
+                    ),
+                },
+            ];
+            let qc: VerifiedQuorumCert<PhaseHeaderFinality> = VerifiedQuorumCert::verify_and_mint(
+                qc_ctx, new_height, 0, digest, comm_root, bft_params, &val_keys, &votes,
+            )
+            .map_err(|e| format!("mint QC wave {new_height}: {e:?}"))?;
+
+            dk.commit_wave(&proposal, &qc)
+                .map_err(|e| format!("commit wave {new_height}: {e:?}"))?;
+            wave_latencies_ms.push(t_wave.elapsed().as_secs_f64() * 1e3);
+        }
+
+        let total_wall_secs = t_total.elapsed().as_secs_f64().max(1e-9);
+        let final_height = dk.header().height();
+        let final_manifest_seq = dk.header().manifest_seq();
+        let final_mst_root = dk.header().mst_root();
+        let total_burned_vern = dk.header().supply().total_burned;
+        drop(dk);
+
+        // Full crash-reboot read-back verification from MANIFEST.current + delta + hwm.
+        let dk_reboot = DurableKernel::open_or_genesis(
+            &dir,
+            chain_id,
+            comm_root,
+            manifest_seed,
+            [0x77u8; 32],
+            &genesis_accounts,
+        )
+        .map_err(|e| format!("DurableKernel reboot verify: {e:?}"))?;
+        let reboot_verified = dk_reboot.header().height() == final_height
+            && dk_reboot.header().manifest_seq() == final_manifest_seq
+            && dk_reboot.header().mst_root() == final_mst_root
+            && dk_reboot.header().supply().total_burned == total_burned_vern;
+
+        let total_txs = waves * txs_per_wave;
+        let durable_tps = (total_txs as f64) / total_wall_secs;
+        let avg_wave_ms =
+            wave_latencies_ms.iter().sum::<f64>() / (wave_latencies_ms.len() as f64);
+        wave_latencies_ms.sort_by(|a, b| a.total_cmp(b));
+        let p50_idx = wave_latencies_ms.len() / 2;
+        let p95_idx = ((wave_latencies_ms.len() * 95) / 100).min(wave_latencies_ms.len() - 1);
+
+        Ok(ProdL1BenchReport {
+            num_accounts,
+            waves_committed: waves,
+            txs_per_wave,
+            total_txs,
+            total_wall_secs,
+            durable_tps,
+            avg_wave_ms,
+            p50_wave_ms: wave_latencies_ms[p50_idx],
+            p95_wave_ms: wave_latencies_ms[p95_idx],
+            final_height,
+            final_manifest_seq,
+            total_burned_vern,
+            reboot_verified,
+        })
+    })();
+
+    let _ = fs::remove_dir_all(&dir);
+    run_res
+}
+
+// =============================================================================
 // Unit Tests
 // =============================================================================
 

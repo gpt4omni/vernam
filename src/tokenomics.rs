@@ -20,49 +20,42 @@ use std::fmt;
 use crate::field::{PRIME_P, add_mod, ct_eq_16, mul_mod, random_field_elem, zeroize_u128};
 
 /// Base unit subdivision: `1 VRNM = 100_000_000 vern` (8 decimal places).
-pub const VERN_PER_VRNM: u64 = 100_000_000;
+pub const VERN_PER_VRNM: u64 = vernam_primitives::supply::VERN_PER_VRNM;
 
 /// Initial emission reference scale: 21,000,000 VRNM (`2_100_000_000_000_000 vern`).
 ///
 /// Retained as `MAX_SUPPLY` for genesis/reference compatibility across modules while v4.1
 /// monetary policy uses smooth continuous decay down to perpetual [`TAIL_EMISSION_FLOOR`]
 /// offset by permanent 20% fee burn (`DEFAULT_FEE_BURN_BPS = 2_000`).
-pub const MAX_SUPPLY: u64 = 21_000_000 * VERN_PER_VRNM;
+pub const MAX_SUPPLY: u64 = vernam_primitives::supply::MAX_SUPPLY;
 
 /// Alias documenting `MAX_SUPPLY` as the initial emission reference scale.
-pub const INITIAL_EMISSION_REFERENCE: u64 = MAX_SUPPLY;
+pub const INITIAL_EMISSION_REFERENCE: u64 = vernam_primitives::supply::INITIAL_EMISSION_REFERENCE;
 
 /// Legacy halving era length retained as a reference constant.
-pub const EPOCHS_PER_HALVING: u64 = 210_000;
+pub const EPOCHS_PER_HALVING: u64 = vernam_primitives::supply::EPOCHS_PER_HALVING;
 
 /// Initial epoch block subsidy: 50 VRNM (`5_000_000_000 vern`).
-pub const INITIAL_EPOCH_REWARD: u64 = 50 * VERN_PER_VRNM;
+pub const INITIAL_EPOCH_REWARD: u64 = vernam_primitives::supply::INITIAL_EPOCH_REWARD;
 
 /// Perpetual tail emission floor: 0.5 VRNM (`50_000_000 vern`) per epoch.
 ///
 /// Replaces Bitcoin's zero-subsidy halving cliff with a permanent validator security budget
 /// automatically balanced (or turned net deflationary) by permanent 20% fee burn.
-pub const TAIL_EMISSION_FLOOR: u64 = 50_000_000;
+pub const TAIL_EMISSION_FLOOR: u64 = vernam_primitives::supply::TAIL_EMISSION_FLOOR;
 
 /// Integer fixed-point per-epoch smooth decay shift (`r_{e+1} = r_e * (1 - 2^-14)`).
-pub const SMOOTH_DECAY_SHIFT: u32 = 14;
-
-/// Fixed-point Q60 scale (`2^60`) used for overflow-free deterministic integer exponentiation.
-const SMOOTH_DECAY_Q60_SCALE: u128 = 1u128 << 60;
-
-/// Single-epoch Q60 decay multiplier (`1 - 2^-14` in Q60).
-const SMOOTH_DECAY_Q60_STEP: u128 =
-    SMOOTH_DECAY_Q60_SCALE - (SMOOTH_DECAY_Q60_SCALE >> SMOOTH_DECAY_SHIFT);
+pub const SMOOTH_DECAY_SHIFT: u32 = vernam_primitives::supply::SMOOTH_DECAY_SHIFT;
 
 /// Epoch beyond which `(1 - 2^-14)^epoch * INITIAL_EPOCH_REWARD` is guaranteed below
 /// [`TAIL_EMISSION_FLOOR`] (`ln(100) * 2^14 ~= 75_451` epochs).
-pub const SMOOTH_TAIL_REACHED_EPOCH: u64 = 80_000;
+pub const SMOOTH_TAIL_REACHED_EPOCH: u64 = vernam_primitives::supply::SMOOTH_TAIL_REACHED_EPOCH;
 
 /// Basis-point denominator (100% = 10,000 bps).
-pub const BPS_DENOMINATOR: u16 = 10_000;
+pub const BPS_DENOMINATOR: u16 = vernam_primitives::supply::BPS_DENOMINATOR;
 
 /// Default fee burn ratio: 20% permanently burned (`2_000` bps), 80% distributed to validators.
-pub const DEFAULT_FEE_BURN_BPS: u16 = 2_000;
+pub const DEFAULT_FEE_BURN_BPS: u16 = vernam_primitives::supply::DEFAULT_FEE_BURN_BPS;
 
 /// Default flat validator bond: 10,000 VRNM per seat (equal for all validators).
 pub const DEFAULT_REQUIRED_BOND: u64 = 10_000 * VERN_PER_VRNM;
@@ -94,75 +87,41 @@ pub type ValidatorId = u64;
 /// 128-bit information-theoretic Carter-Wegman MAC tag over F_(2^127 - 1).
 pub type AuditTag = [u8; 16];
 
-/// Deterministic integer-only Q60 exponentiation `(1 - 2^-14)^exp` (zero floating point,
-/// zero overflow, O(log exp) worst-case, O(1) once tail floor is reached).
-#[inline]
-const fn smooth_decay_factor_q60(epoch: u64) -> u128 {
-    if epoch == 0 {
-        return SMOOTH_DECAY_Q60_SCALE;
-    }
-    if epoch >= SMOOTH_TAIL_REACHED_EPOCH {
-        return 0;
-    }
-    let mut acc: u128 = SMOOTH_DECAY_Q60_SCALE;
-    let mut base: u128 = SMOOTH_DECAY_Q60_STEP;
-    let mut exp: u64 = epoch;
-    while exp > 0 {
-        if (exp & 1) == 1 {
-            acc = (acc * base) >> 60;
-        }
-        base = (base * base) >> 60;
-        exp >>= 1;
-    }
-    acc
-}
-
 /// Deterministic integer-only smooth continuous decay epoch reward with perpetual
 /// `0.5 VRNM` ([`TAIL_EMISSION_FLOOR`]) security budget floor.
-///
-/// Decays smoothly every epoch from `50 VRNM` (`5_000_000_000 vern`) by factor `(1 - 2^-14)`
-/// with zero 50% halving cliff drops and converges permanently to `0.5 VRNM` (`50_000_000 vern`).
+/// Delegates strictly to Ring 0 `vernam_primitives::supply::smooth_epoch_reward`.
 #[inline]
 pub const fn smooth_epoch_reward(epoch: u64) -> u64 {
-    if epoch == 0 {
-        return INITIAL_EPOCH_REWARD;
-    }
-    if epoch >= SMOOTH_TAIL_REACHED_EPOCH {
-        return TAIL_EMISSION_FLOOR;
-    }
-    let factor = smooth_decay_factor_q60(epoch);
-    let decayed = (((INITIAL_EPOCH_REWARD as u128) * factor) >> 60) as u64;
-    if decayed < TAIL_EMISSION_FLOOR {
-        TAIL_EMISSION_FLOOR
-    } else {
-        decayed
-    }
+    vernam_primitives::supply::smooth_epoch_reward(epoch)
 }
 
 /// Canonical epoch issuance in `vern`: delegates directly to [`smooth_epoch_reward`].
 #[inline]
 pub const fn epoch_reward(epoch: u64) -> u64 {
-    smooth_epoch_reward(epoch)
+    vernam_primitives::supply::epoch_reward(epoch)
 }
 
 /// Cumulative smooth-decay issuance over the initial transition window `0..SMOOTH_TAIL_REACHED_EPOCH`
 /// before steady-state perpetual `TAIL_EMISSION_FLOOR` (`0.5 VRNM` / epoch).
+/// Delegates strictly to Ring 0 `vernam_primitives::supply::total_scheduled_issuance`.
 pub const fn total_scheduled_issuance() -> u64 {
-    let mut total: u64 = 0;
-    let mut ep: u64 = 0;
-    while ep < SMOOTH_TAIL_REACHED_EPOCH {
-        total = total.saturating_add(smooth_epoch_reward(ep));
-        ep += 1;
-    }
-    total
+    vernam_primitives::supply::total_scheduled_issuance()
 }
 
-/// Upper bound on cumulative minted supply at `epoch` (genesis reference `MAX_SUPPLY` plus
-/// perpetual tail emission allowance per elapsed epoch). Used for standalone header checks
-/// while per-epoch transitions enforce the exact 1-vern `smooth_epoch_reward(epoch)` ceiling.
+/// Upper bound on cumulative minted supply at `epoch`.
+/// Delegates strictly to Ring 0 `vernam_primitives::supply::max_cumulative_supply_at_epoch`
+/// (`MAX_SUPPLY` for `epoch < SMOOTH_TAIL_REACHED_EPOCH`, plus perpetual tail emission afterwards).
 #[inline]
 pub const fn max_cumulative_supply_at_epoch(epoch: u64) -> u64 {
-    MAX_SUPPLY.saturating_add(epoch.saturating_mul(TAIL_EMISSION_FLOOR))
+    vernam_primitives::supply::max_cumulative_supply_at_epoch(epoch)
+}
+
+/// Split a transaction fee into `(burned_amount, validator_reward_amount)` using the canonical
+/// permanent 20% fee burn (`DEFAULT_FEE_BURN_BPS = 2_000` / `10_000`).
+/// Delegates strictly to Ring 0 `vernam_primitives::supply::split_fee_burn`.
+#[inline]
+pub const fn split_fee_burn(fee_amount: u64) -> (u64, u64) {
+    vernam_primitives::supply::split_fee_burn(fee_amount)
 }
 
 /// Errors returned by the Vernam tokenomics engine.
@@ -281,9 +240,13 @@ impl FeeSchedule {
             ),
         };
         let effective_burn_bps = self.burn_bps.min(BPS_DENOMINATOR);
-        let burn_share =
-            ((total_fee as u128 * effective_burn_bps as u128) / BPS_DENOMINATOR as u128) as u64;
-        let validator_reward_share = total_fee - burn_share;
+        let (burn_share, validator_reward_share) = if effective_burn_bps == DEFAULT_FEE_BURN_BPS {
+            split_fee_burn(total_fee)
+        } else {
+            let burn =
+                ((total_fee as u128 * effective_burn_bps as u128) / BPS_DENOMINATOR as u128) as u64;
+            (burn, total_fee - burn)
+        };
         FeeBreakdown {
             lane,
             total_fee,

@@ -46,8 +46,12 @@ use crate::uss_it::{UssVerifierShare, UssWalBook};
 
 const KEYSTORE_FILENAME: &str = "ots_keystore.bin";
 const WAL_FILENAME: &str = "ots_state.wal";
+const HWM_FILENAME: &str = "ots_hwm.bin";
 const CACHE_FILENAME: &str = "ots_tree.cache";
 const LOCK_FILENAME: &str = ".ots.lock";
+
+const HWM_MAGIC: &[u8; 8] = b"VRNMHW01";
+const HWM_RECORD_LEN: usize = 8 + 4 + 4 + 4 + 4 + 32; // 56 bytes
 
 const KEYSTORE_MAGIC: &[u8; 8] = b"VRNMOTS1";
 const KEYSTORE_VERSION: u32 = 1;
@@ -244,9 +248,10 @@ impl OtsKeystoreWal {
 
         let ks_path = dir.join(KEYSTORE_FILENAME);
         let wal_path = dir.join(WAL_FILENAME);
-        if ks_path.exists() || wal_path.exists() {
+        let hwm_path = dir.join(HWM_FILENAME);
+        if ks_path.exists() || wal_path.exists() || hwm_path.exists() {
             return Err(OtsError::CorruptKeystore(format!(
-                "keystore or WAL already exists in {} (refusing to overwrite and risk WOTS+ leaf reuse)",
+                "keystore, WAL, or HWM anchor already exists in {} (refusing to overwrite and risk WOTS+ leaf reuse)",
                 dir.display()
             )));
         }
@@ -273,11 +278,14 @@ impl OtsKeystoreWal {
         wal_file.sync_all()?;
         sync_dir(&dir)?;
 
+        let wal_mac_key = derive_wal_mac_key(&seed);
+        // Initialize companion MAC-authenticated monotonic HWM anchor atomically
+        // (tmp + sync_all + rename + dir sync_all) so WAL truncation rollback fails closed.
+        persist_hwm_anchor(&dir, 0, 0, &wal_mac_key)?;
+
         // Persist public Merkle tree cache so subsequent opens/signs are instant (< 1 ms).
         let cache_bytes = tree.to_cache_bytes();
         let _ = write_atomic_owner_file(&dir.join(CACHE_FILENAME), &cache_bytes);
-
-        let wal_mac_key = derive_wal_mac_key(&seed);
 
         Ok(Self {
             dir,
@@ -307,15 +315,26 @@ impl OtsKeystoreWal {
         zeroize_slice(&mut ks_raw);
         let (seed, pk, network, auth_tier) = decoded?;
 
-        // Companion WAL MUST exist for an existing keystore (missing WAL risks leaf reuse!).
+        // Companion WAL and HWM anchor MUST exist for an existing keystore (missing WAL or anchor
+        // risks silent leaf reuse via truncation rollback!).
         let wal_path = dir.join(WAL_FILENAME);
         if !wal_path.exists() {
             return Err(OtsError::CorruptKeystore(
                 "ots_state.wal missing for existing keystore (refusing to risk leaf reuse)".into(),
             ));
         }
+        let hwm_path = dir.join(HWM_FILENAME);
+        if !hwm_path.exists() {
+            return Err(OtsError::CorruptKeystore(
+                "ots_hwm.bin missing for existing keystore (refusing to risk WAL truncation rollback)"
+                    .into(),
+            ));
+        }
 
         let wal_mac_key_guard = crate::ct_hardening::ZeroizeBuf::new(derive_wal_mac_key(&seed));
+        let hwm_raw = fs::read(&hwm_path)?;
+        let (anchor_next_leaf, anchor_next_seq) =
+            parse_and_verify_hwm_anchor(&hwm_raw, wal_mac_key_guard.as_bytes())?;
         let mut wal_file = open_owner_rw(&wal_path, false)?;
         let wal_len = wal_file.metadata()?.len();
         if wal_len < WAL_HEADER_LEN {
@@ -380,6 +399,24 @@ impl OtsKeystoreWal {
         if valid_end != wal_len {
             wal_file.set_len(valid_end)?;
             wal_file.sync_all()?;
+        }
+
+        // Cross-check replayed WAL state against the MAC-authenticated monotonic HWM anchor.
+        // Any truncation or rollback of `ots_state.wal` (e.g., truncating back to byte 8 after
+        // leaves were burned) MUST fail closed instead of resetting `next_leaf_index`!
+        if next_leaf_index < anchor_next_leaf || next_wal_seq < anchor_next_seq {
+            return Err(OtsError::CorruptKeystore(format!(
+                "ots_state.wal truncation/rollback detected: WAL (next_leaf={next_leaf_index}, seq={next_wal_seq}) lags authenticated ots_hwm.bin anchor (next_leaf={anchor_next_leaf}, seq={anchor_next_seq})"
+            )));
+        }
+        // Forward-heal anchor if a crash happened strictly between WAL sync_all and HWM rename.
+        if next_leaf_index > anchor_next_leaf || next_wal_seq > anchor_next_seq {
+            persist_hwm_anchor(
+                &dir,
+                next_leaf_index,
+                next_wal_seq,
+                wal_mac_key_guard.as_bytes(),
+            )?;
         }
 
         // Load public Merkle tree cache if valid, else deterministically rebuild from `seed`.
@@ -783,7 +820,12 @@ impl OtsKeystoreWal {
             let _ = self.wal_file.sync_all();
             return Err(e.into());
         }
-        self.next_wal_seq = seq.saturating_add(1);
+        let new_next_seq = seq.saturating_add(1);
+        let new_next_leaf = self.next_leaf_index.max(leaf_index.saturating_add(1));
+        // Atomically advance the companion MAC-authenticated HWM anchor
+        // (tmp + sync_all + rename + dir sync_all) strictly before returning to sign!
+        persist_hwm_anchor(&self.dir, new_next_leaf, new_next_seq, &self.wal_mac_key)?;
+        self.next_wal_seq = new_next_seq;
         Ok(())
     }
 }
@@ -1153,6 +1195,79 @@ fn parse_and_verify_wal_record(
         return Err("WAL record MAC verification failed");
     }
     Ok((op, leaf_idx, tx_hash))
+}
+
+fn encode_hwm_anchor(
+    next_leaf_index: u32,
+    next_wal_seq: u32,
+    wal_mac_key: &[u8; 32],
+) -> [u8; HWM_RECORD_LEN] {
+    let mut buf = [0u8; HWM_RECORD_LEN];
+    buf[0..8].copy_from_slice(HWM_MAGIC);
+    buf[8..12].copy_from_slice(&next_leaf_index.to_be_bytes());
+    buf[12..16].copy_from_slice(&(!next_leaf_index).to_be_bytes());
+    buf[16..20].copy_from_slice(&next_wal_seq.to_be_bytes());
+    buf[20..24].copy_from_slice(&(!next_wal_seq).to_be_bytes());
+
+    let mut h = Sha3_256::new();
+    h.update(b"VRNM_OTS_HWM_V1");
+    h.update(wal_mac_key);
+    h.update(&buf[0..24]);
+    let mac = h.finalize();
+    buf[24..56].copy_from_slice(&mac);
+    buf
+}
+
+fn parse_and_verify_hwm_anchor(
+    raw: &[u8],
+    wal_mac_key: &[u8; 32],
+) -> Result<(u32, u32), OtsError> {
+    if raw.len() != HWM_RECORD_LEN || &raw[0..8] != HWM_MAGIC {
+        return Err(OtsError::CorruptKeystore(
+            "invalid ots_hwm.bin magic or length".into(),
+        ));
+    }
+    let next_leaf = u32::from_be_bytes(raw[8..12].try_into().unwrap());
+    let next_leaf_inv = u32::from_be_bytes(raw[12..16].try_into().unwrap());
+    if next_leaf_inv != !next_leaf {
+        return Err(OtsError::CorruptKeystore(
+            "ots_hwm.bin next_leaf_index complement mismatch".into(),
+        ));
+    }
+    let next_seq = u32::from_be_bytes(raw[16..20].try_into().unwrap());
+    let next_seq_inv = u32::from_be_bytes(raw[20..24].try_into().unwrap());
+    if next_seq_inv != !next_seq {
+        return Err(OtsError::CorruptKeystore(
+            "ots_hwm.bin next_wal_seq complement mismatch".into(),
+        ));
+    }
+    let mut stored_mac = [0u8; 32];
+    stored_mac.copy_from_slice(&raw[24..56]);
+
+    let mut h = Sha3_256::new();
+    h.update(b"VRNM_OTS_HWM_V1");
+    h.update(wal_mac_key);
+    h.update(&raw[0..24]);
+    let expected_mac = h.finalize();
+    if !ct_eq_32(&expected_mac, &stored_mac) {
+        return Err(OtsError::CorruptKeystore(
+            "ots_hwm.bin MAC verification failed".into(),
+        ));
+    }
+    Ok((next_leaf, next_seq))
+}
+
+fn persist_hwm_anchor(
+    dir: &Path,
+    next_leaf_index: u32,
+    next_wal_seq: u32,
+    wal_mac_key: &[u8; 32],
+) -> Result<(), OtsError> {
+    let mut rec = encode_hwm_anchor(next_leaf_index, next_wal_seq, wal_mac_key);
+    let res = write_atomic_owner_file(&dir.join(HWM_FILENAME), &rec);
+    zeroize_slice(&mut rec);
+    res?;
+    Ok(())
 }
 
 fn open_owner_rw(path: &Path, create_trunc: bool) -> io::Result<File> {
