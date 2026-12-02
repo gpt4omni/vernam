@@ -23,8 +23,21 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
+use crate::agent_capability::{
+    CapabilityBreachProof, SessionDelegationHeader as AgentSessionHeader,
+};
+use crate::epoch_ratchet::{EpochRatchetEngine, RatchetError, RatchetedSpdzEpoch};
 use crate::field::{PRIME_P, ct_eq_16, zeroize_u128};
+use crate::fractal_wan_mesh::ShardDeltaFraudProof;
+use crate::glass_break::{
+    GlassBreakError, MAX_UNIVERSAL_FRAUD_CERT_BYTES, RecoveryCommitteePlan, UniversalFraudCert,
+    UniversalFraudKind,
+};
+use crate::it_stream_channel::ChannelDisputeProof;
 use crate::keccak::{Sha3_256, ct_eq_32};
+use crate::ots_session::{
+    DelegationCapBreachProof, SessionDelegationHeader as OtsSessionHeader,
+};
 use crate::ots_sig::{
     OtsError, OtsPublicKey, OtsSignature, SignedTx, TxAuthProof, TxDomain, verify_ots_signature,
 };
@@ -34,6 +47,7 @@ use crate::safety_finality::{
     InvalidStateFraudProof, QuorumCertificate, StateViolationKind,
     TxAuthVerifier as SafetyTxAuthVerifier, ValidatorVoteSig, cw_vote_tag_it, domain_digest_256,
 };
+use crate::spdz_mpc::{AuthValue, BlameCertificate, SpdzCommitmentScheme, SpdzProtocolEngine};
 use crate::state_validity::{
     FraudProofKind, FraudProofVerifyError, NullifierKey, StateFraudProof, StateHash256,
     TxAuthError, TxAuthVerifier as StateTxAuthVerifier, TxKind, ValidatedTx,
@@ -452,6 +466,203 @@ pub fn bridge_state_fraud_to_safety_fraud<V: StateTxAuthVerifier>(
         details,
         witness_bytes,
     }))
+}
+
+// ============================================================================
+// 5. v4.0 Compact Fraud Proofs -> Glass-Break UniversalFraudCert (<= 4,096 B)
+// ============================================================================
+
+/// Zero-copy conversion from [`OtsSessionHeader`] (`ots_session`) to [`AgentSessionHeader`]
+/// (`agent_capability`) so cold-signed root delegations unify cleanly across all lanes.
+impl From<&OtsSessionHeader> for AgentSessionHeader {
+    #[inline]
+    fn from(h: &OtsSessionHeader) -> Self {
+        Self {
+            chain_id: h.chain_id,
+            shard_id: h.shard_id,
+            epoch_start: h.epoch_start,
+            epoch_end: h.epoch_end,
+            max_spend_cap: h.max_spend_cap,
+            allowed_lane: h.allowed_lane.to_u8(),
+            session_key_root: h.session_key_root,
+        }
+    }
+}
+
+impl From<OtsSessionHeader> for AgentSessionHeader {
+    #[inline]
+    fn from(h: OtsSessionHeader) -> Self {
+        Self::from(&h)
+    }
+}
+
+/// Bridge a compact `state_validity::StateFraudProof` (`<= 3,584 B`) into a `<= 4,096 B`
+/// [`UniversalFraudCert`] consumable by `GlassBreakCoordinator`.
+pub fn bridge_state_fraud_to_universal_cert(
+    proof: &StateFraudProof,
+    shard_id: u16,
+    epoch: u64,
+    offenders: Vec<ValidatorId>,
+) -> Result<UniversalFraudCert, GlassBreakError> {
+    let evidence = proof.to_compact_fraud_bytes();
+    let digest_a = proof.prev_header.header_hash::<Sha3StateHash256>();
+    let mut digest_b = proof.offending_block_hash;
+    if ct_eq_32(&digest_a, &digest_b) {
+        digest_b = domain_digest_256(b"VRNM_STATE_FRAUD_BAD_V4", &[&evidence]);
+    }
+    let cert = UniversalFraudCert::new(
+        UniversalFraudKind::StateFraud,
+        shard_id,
+        epoch,
+        proof.offending_height,
+        offenders,
+        digest_a,
+        digest_b,
+        evidence,
+    )?;
+    debug_assert!(cert.to_bytes()?.len() <= MAX_UNIVERSAL_FRAUD_CERT_BYTES);
+    Ok(cert)
+}
+
+/// Bridge a dishonest-majority SPDZ [`BlameCertificate`] (`<= 160 B`) into a `<= 4,096 B`
+/// [`UniversalFraudCert`] for 100% culprit slashing & Glass-Break recovery.
+pub fn bridge_spdz_blame_to_universal_cert(
+    blame: &BlameCertificate,
+    shard_id: u16,
+    epoch: u64,
+    fallback_offender: ValidatorId,
+) -> Result<UniversalFraudCert, GlassBreakError> {
+    let evidence = blame.to_compact_fraud_bytes();
+    let culprit = blame
+        .culprit_party
+        .map(|p| p as ValidatorId)
+        .unwrap_or(fallback_offender);
+    let digest_a = domain_digest_256(b"VRNM_SPDZ_SESSION_V4", &[&blame.session_id.to_le_bytes()]);
+    let digest_b = domain_digest_256(b"VRNM_SPDZ_BLAME_V4", &[&evidence]);
+    UniversalFraudCert::new(
+        UniversalFraudKind::SpdzBlame,
+        shard_id,
+        epoch,
+        blame.session_id,
+        vec![culprit],
+        digest_a,
+        digest_b,
+        evidence,
+    )
+}
+
+/// Bridge an AGI prompt-injection [`CapabilityBreachProof`] (`<= 640 B`) into a `<= 4,096 B`
+/// [`UniversalFraudCert`].
+pub fn bridge_capability_breach_to_universal_cert(
+    breach: &CapabilityBreachProof,
+    epoch: u64,
+    offender_id: ValidatorId,
+) -> Result<UniversalFraudCert, GlassBreakError> {
+    let evidence = breach.to_compact_fraud_bytes();
+    let digest_a = breach.cert_id;
+    let digest_b = domain_digest_256(b"VRNM_CAP_BREACH_V4", &[&evidence]);
+    UniversalFraudCert::new(
+        UniversalFraudKind::DelegationCapBreach,
+        breach.header.shard_id,
+        epoch,
+        breach.attempted_amount,
+        vec![offender_id],
+        digest_a,
+        digest_b,
+        evidence,
+    )
+}
+
+/// Bridge a stale-state `ItStreamChannel` [`ChannelDisputeProof`] (`<= 256 B`) into a `<= 4,096 B`
+/// [`UniversalFraudCert`] slashing the cheating channel counterparty 100%.
+pub fn bridge_channel_dispute_to_universal_cert(
+    dispute: &ChannelDisputeProof,
+    shard_id: u16,
+    epoch: u64,
+    offender_id: ValidatorId,
+) -> Result<UniversalFraudCert, GlassBreakError> {
+    let evidence = dispute.to_compact_fraud_bytes();
+    let digest_a = domain_digest_256(
+        b"VRNM_CHAN_STALE_V4",
+        &[&dispute.channel_id.to_le_bytes(), &dispute.stale_seq.to_le_bytes()],
+    );
+    let digest_b = domain_digest_256(b"VRNM_CHAN_NEWER_V4", &[&evidence]);
+    UniversalFraudCert::new(
+        UniversalFraudKind::StateFraud,
+        shard_id,
+        epoch,
+        dispute.newer_seq,
+        vec![offender_id],
+        digest_a,
+        digest_b,
+        evidence,
+    )
+}
+
+/// Bridge an offline-delegated OTS session [`DelegationCapBreachProof`] (`<= 3,500 B`) into a
+/// `<= 4,096 B` [`UniversalFraudCert`].
+pub fn bridge_delegation_breach_to_universal_cert(
+    breach: &DelegationCapBreachProof,
+    epoch: u64,
+    offender_id: ValidatorId,
+) -> Result<UniversalFraudCert, GlassBreakError> {
+    let evidence = breach
+        .to_compact_fraud_bytes()
+        .map_err(|e| GlassBreakError::InvalidProof(e.to_string()))?;
+    let digest_a = breach.cert_id;
+    let digest_b = domain_digest_256(b"VRNM_OTS_DELEG_BREACH_V4", &[&evidence]);
+    UniversalFraudCert::new(
+        UniversalFraudKind::DelegationCapBreach,
+        breach.header.shard_id,
+        epoch,
+        breach.observed_value,
+        vec![offender_id],
+        digest_a,
+        digest_b,
+        evidence,
+    )
+}
+
+/// Bridge a Fractal WAN Mesh [`ShardDeltaFraudProof`] (`<= 3,500 B`) emitted by any 1 honest DAS
+/// watcher into a `<= 4,096 B` [`UniversalFraudCert`] isolating & slashing ONLY that shard!
+pub fn bridge_shard_delta_fraud_to_universal_cert(
+    proof: &ShardDeltaFraudProof,
+    offenders: Vec<ValidatorId>,
+) -> Result<UniversalFraudCert, GlassBreakError> {
+    let evidence = proof.to_compact_fraud_bytes();
+    let digest_a = domain_digest_256(b"VRNM_SHARD_HDR_V4", &[&proof.bad_header.to_bytes()]);
+    let digest_b = domain_digest_256(b"VRNM_SHARD_DELTA_FRAUD_V4", &[&evidence]);
+    UniversalFraudCert::new(
+        UniversalFraudKind::ShardDeltaFraud,
+        proof.bad_header.shard_id,
+        proof.bad_header.epoch,
+        proof.bad_header.epoch,
+        offenders,
+        digest_a,
+        digest_b,
+        evidence,
+    )
+}
+
+/// Bridge [`GlassBreakCoordinator`]'s deterministic [`RecoveryCommitteePlan`] directly into
+/// [`EpochRatchetEngine::handover_spdz_committee`], cleanly reconstituting the shard's SPDZ
+/// shielded ledger under a brand-new global MAC key `alpha_new` across the exact surviving +
+/// promoted honest-minority committee size (`plan.reconstituted_committee.len()`).
+pub fn handover_spdz_for_glass_break_plan<C: SpdzCommitmentScheme>(
+    ratchet: &mut EpochRatchetEngine,
+    plan: &RecoveryCommitteePlan,
+    session_id: u64,
+    old_engine: SpdzProtocolEngine,
+    old_slots: Vec<AuthValue>,
+    commit_scheme: &C,
+) -> Result<RatchetedSpdzEpoch, RatchetError> {
+    ratchet.handover_spdz_committee(
+        session_id,
+        old_engine,
+        old_slots,
+        plan.reconstituted_committee.len(),
+        commit_scheme,
+    )
 }
 
 #[cfg(test)]

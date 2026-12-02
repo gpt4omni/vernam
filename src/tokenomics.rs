@@ -1310,6 +1310,166 @@ impl TokenomicsEngine {
     }
 }
 
+// ============================================================================
+// v4.0 Per-Shard Dynamic 1-Vern Micro-Fee Market (Anti-Spam Congestion Ramp)
+// ============================================================================
+
+/// v4.0 Express / Owned Fast-Path micro-fee floor: `1 vern` (`10^-8 VRNM`).
+pub const SHARD_EXPRESS_FEE_FLOOR_VERN: u64 = 1;
+
+/// v4.0 Shielded SPDZ micro-fee floor: `25 vern` (`2.5 * 10^-7 VRNM`).
+pub const SHARD_SHIELDED_FEE_FLOOR_VERN: u64 = 25;
+
+/// Utilization threshold above which a shard's fee multiplier ramps exponentially (`5,000 bps = 50%`).
+pub const SHARD_CONGESTION_THRESHOLD_BPS: u16 = 5_000;
+
+/// Maximum per-shard fee multiplier (`1_000_000x` -> `10^6 vern = 0.01 VRNM` ceiling under extreme spam)
+/// preventing `u64` overflow while making sustained DoS spam economically prohibitive.
+pub const SHARD_MAX_FEE_MULTIPLIER: u64 = 1_000_000;
+
+/// Per-shard dynamic fee state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShardFeeState {
+    pub shard_id: u16,
+    /// Current integer congestion multiplier (`1` at idle up to `SHARD_MAX_FEE_MULTIPLIER`).
+    pub multiplier: u64,
+    /// Last observed shard utilization in basis points (`0..=10_000`).
+    pub last_utilization_bps: u16,
+    /// Cumulative fees permanently burned on this shard (`20%` of collected fees).
+    pub total_burned_vern: u64,
+    /// Cumulative fees routed to honest active validators on this shard (`80%` of collected fees).
+    pub total_validator_rewards_vern: u64,
+}
+
+impl ShardFeeState {
+    pub const fn new(shard_id: u16) -> Self {
+        Self {
+            shard_id,
+            multiplier: 1,
+            last_utilization_bps: 0,
+            total_burned_vern: 0,
+            total_validator_rewards_vern: 0,
+        }
+    }
+}
+
+/// Receipt emitted by [`ShardDynamicFeeMarket::collect_shard_fee`] with exact `20% / 80%` conservation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShardFeeReceipt {
+    pub shard_id: u16,
+    pub lane: FeeLane,
+    pub total_fee_vern: u64,
+    pub burned_vern: u64,
+    pub validator_reward_vern: u64,
+    pub active_multiplier: u64,
+}
+
+/// Per-shard dynamic micro-fee market (`1 vern` Express/Owned floor, `25 vern` Shielded floor,
+/// `20%` permanent burn / `80%` honest validator reward).
+///
+/// Spamming one shard ramps ONLY that congested shard's fee multiplier exponentially while every
+/// other healthy shard remains strictly at `1 vern` (`10^-8 VRNM`), and L2 `ItStreamChannel`
+/// off-chain ticks stay `0 vern` (feeless!).
+#[derive(Debug, Clone)]
+pub struct ShardDynamicFeeMarket {
+    pub express_floor_vern: u64,
+    pub shielded_floor_vern: u64,
+    pub burn_bps: u16,
+    pub congestion_threshold_bps: u16,
+    pub max_multiplier: u64,
+    shards: BTreeMap<u16, ShardFeeState>,
+}
+
+impl Default for ShardDynamicFeeMarket {
+    fn default() -> Self {
+        Self {
+            express_floor_vern: SHARD_EXPRESS_FEE_FLOOR_VERN,
+            shielded_floor_vern: SHARD_SHIELDED_FEE_FLOOR_VERN,
+            burn_bps: DEFAULT_FEE_BURN_BPS,
+            congestion_threshold_bps: SHARD_CONGESTION_THRESHOLD_BPS,
+            max_multiplier: SHARD_MAX_FEE_MULTIPLIER,
+            shards: BTreeMap::new(),
+        }
+    }
+}
+
+impl ShardDynamicFeeMarket {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Inspect current per-shard fee state (returns default idle `1x` state if untouched).
+    pub fn shard_state(&self, shard_id: u16) -> ShardFeeState {
+        self.shards
+            .get(&shard_id)
+            .copied()
+            .unwrap_or_else(|| ShardFeeState::new(shard_id))
+    }
+
+    /// Quote the exact current fee (in `vern`) for `shard_id` and `lane`.
+    #[inline]
+    pub fn quote_fee(&self, shard_id: u16, lane: FeeLane) -> u64 {
+        let base = match lane {
+            FeeLane::Express => self.express_floor_vern,
+            FeeLane::Shielded => self.shielded_floor_vern,
+        };
+        let mult = self.shard_state(shard_id).multiplier.max(1);
+        base.saturating_mul(mult)
+    }
+
+    /// Update ONE shard's congestion multiplier from its observed utilization (`0..=10_000` bps)
+    /// without affecting any other shard!
+    ///
+    /// - `utilization_bps > 5000` (50%): exponential ramp (`2x` per step above 50%, `4x` above 85%),
+    ///   capped safely at `max_multiplier` (zero overflow).
+    /// - `utilization_bps <= 5000`: exponential decay (`multiplier / 2`, floor `1`) back to `1 vern`.
+    pub fn update_shard_utilization(&mut self, shard_id: u16, utilization_bps: u16) -> u64 {
+        let clamped_util = utilization_bps.min(BPS_DENOMINATOR);
+        let entry = self
+            .shards
+            .entry(shard_id)
+            .or_insert_with(|| ShardFeeState::new(shard_id));
+        entry.last_utilization_bps = clamped_util;
+        if clamped_util > 8_500 {
+            entry.multiplier = entry
+                .multiplier
+                .saturating_mul(4)
+                .clamp(1, self.max_multiplier);
+        } else if clamped_util > self.congestion_threshold_bps {
+            entry.multiplier = entry
+                .multiplier
+                .saturating_mul(2)
+                .clamp(1, self.max_multiplier);
+        } else {
+            entry.multiplier = (entry.multiplier / 2).max(1);
+        }
+        entry.multiplier
+    }
+
+    /// Collect and split a fee on `shard_id` with exact conservation
+    /// (`burned_vern + validator_reward_vern == total_fee_vern`, targeting `20%` burn / `80%` reward).
+    pub fn collect_shard_fee(&mut self, shard_id: u16, lane: FeeLane) -> ShardFeeReceipt {
+        let total = self.quote_fee(shard_id, lane);
+        let burned = ((total as u128 * self.burn_bps as u128) / BPS_DENOMINATOR as u128) as u64;
+        let reward = total - burned; // Exact conservation: burned + reward == total!
+        let entry = self
+            .shards
+            .entry(shard_id)
+            .or_insert_with(|| ShardFeeState::new(shard_id));
+        entry.total_burned_vern = entry.total_burned_vern.saturating_add(burned);
+        entry.total_validator_rewards_vern =
+            entry.total_validator_rewards_vern.saturating_add(reward);
+        ShardFeeReceipt {
+            shard_id,
+            lane,
+            total_fee_vern: total,
+            burned_vern: burned,
+            validator_reward_vern: reward,
+            active_multiplier: entry.multiplier,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1819,5 +1979,43 @@ mod tests {
         assert!(zero_val_settlement.payouts.is_empty());
         assert_eq!(engine.pending_fee_rewards(), pending_before);
         engine.check_invariants().unwrap();
+    }
+
+    #[test]
+    fn test_v4_shard_dynamic_fee_market_1_vern_floor_isolation_spam_ramp_and_conservation() {
+        let mut mkt = ShardDynamicFeeMarket::new();
+        assert_eq!(mkt.quote_fee(0, FeeLane::Express), 1);
+        assert_eq!(mkt.quote_fee(0, FeeLane::Shielded), 25);
+        assert_eq!(mkt.quote_fee(7, FeeLane::Express), 1);
+
+        // Sustained spam (> 85% utilization) on Shard 7 exponentially ramps ONLY Shard 7!
+        for _ in 0..8 {
+            mkt.update_shard_utilization(7, 9_500);
+        }
+        assert!(mkt.quote_fee(7, FeeLane::Express) >= 65_536);
+        assert_eq!(
+            mkt.quote_fee(0, FeeLane::Express),
+            1,
+            "Healthy Shard 0 must remain strictly at 1 vern while Shard 7 is spammed!"
+        );
+        assert_eq!(mkt.quote_fee(0, FeeLane::Shielded), 25);
+
+        // Verify exact 20% burn / 80% validator reward conservation & zero overflow at ceiling.
+        for _ in 0..20 {
+            mkt.update_shard_utilization(7, 10_000);
+        }
+        assert_eq!(mkt.shard_state(7).multiplier, SHARD_MAX_FEE_MULTIPLIER);
+        let rcpt = mkt.collect_shard_fee(7, FeeLane::Express);
+        assert_eq!(rcpt.total_fee_vern, SHARD_MAX_FEE_MULTIPLIER);
+        assert_eq!(rcpt.burned_vern, SHARD_MAX_FEE_MULTIPLIER / 5); // exact 20%
+        assert_eq!(rcpt.validator_reward_vern, (SHARD_MAX_FEE_MULTIPLIER * 4) / 5); // exact 80%
+        assert_eq!(rcpt.burned_vern + rcpt.validator_reward_vern, rcpt.total_fee_vern);
+
+        // When spam stops on Shard 7 (<= 50% utilization), fee smoothly relaxes back to 1 vern!
+        for _ in 0..30 {
+            mkt.update_shard_utilization(7, 2_000);
+        }
+        assert_eq!(mkt.quote_fee(7, FeeLane::Express), 1);
+        assert_eq!(mkt.quote_fee(7, FeeLane::Shielded), 25);
     }
 }
