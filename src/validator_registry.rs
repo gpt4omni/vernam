@@ -1016,6 +1016,12 @@ impl ValidatorRegistry {
                 "Glass-Break recovery_epoch {recovery_epoch} must equal current_epoch + 1 ({expected_next_epoch})"
             )));
         }
+        if plan.compromised_epoch != self.current_epoch {
+            return Err(RegistryError::InvalidLifecycleTransition(format!(
+                "Glass-Break compromised_epoch {} must equal current_epoch ({})",
+                plan.compromised_epoch, self.current_epoch
+            )));
+        }
         let offender_set: std::collections::BTreeSet<ValidatorId> =
             plan.slashed_offenders.iter().copied().collect();
         let target_set: std::collections::BTreeSet<ValidatorId> =
@@ -1084,8 +1090,61 @@ impl ValidatorRegistry {
             ));
         }
 
-        // H-26: Verify RecoveryGenesisHeader matches plan deterministically AND carries a valid
-        // >= 2f_new + 1 quorum of signatures from distinct non-offender members of `target_set`.
+        // CRIT-09: Verify deterministic, ungrindable `VRNM_GLASS_BREAK_V2` recovery_seed matching
+        // `GlassBreakCoordinator::propose_reconstitution`.
+        let sorted_offenders: Vec<ValidatorId> = proven_offenders.iter().copied().collect();
+        let mut off_raw = Vec::with_capacity(sorted_offenders.len() * 8);
+        for &vid in &sorted_offenders {
+            off_raw.extend_from_slice(&vid.to_le_bytes());
+        }
+        let expected_recovery_seed = crate::safety_finality::domain_digest_256(
+            b"VRNM_GLASS_BREAK_V2",
+            &[
+                &plan.shard_id.to_le_bytes()[..],
+                &plan.compromised_epoch.to_le_bytes()[..],
+                &plan.last_safe_checkpoint.height.to_le_bytes()[..],
+                &plan.last_safe_checkpoint.header_hash[..],
+                &plan.last_safe_checkpoint.state_root[..],
+                &off_raw[..],
+            ],
+        );
+        if !crate::keccak::ct_eq_32(&expected_recovery_seed, &plan.recovery_seed) {
+            return Err(RegistryError::InvalidSignature(
+                "plan.recovery_seed does not match deterministic VRNM_GLASS_BREAK_V2 derivation"
+                    .into(),
+            ));
+        }
+
+        // CRIT-09: Identify all surviving honest bonded ActiveCore validators.
+        // Outer Pool Sybils can NEVER evict surviving honest ActiveCore validators!
+        let required_bond = tokenomics.config().required_bond;
+        let has_valid_bond = |vid: ValidatorId, rec: &ValidatorRecord| -> bool {
+            rec.bond_locked >= required_bond
+                && tokenomics.vault(vid).is_some_and(|v| {
+                    v.bond >= required_bond
+                        && v.bond == v.required_bond
+                        && matches!(
+                            v.status,
+                            crate::tokenomics::ValidatorStatus::Active
+                                | crate::tokenomics::ValidatorStatus::Probation
+                        )
+                })
+        };
+        let surviving_honest_core: BTreeSet<ValidatorId> = active_core
+            .iter()
+            .copied()
+            .filter(|vid| {
+                !offender_set.contains(vid)
+                    && self
+                        .records
+                        .get(vid)
+                        .is_some_and(|rec| has_valid_bond(*vid, rec))
+            })
+            .collect();
+
+        // H-26 & CRIT-09: Verify RecoveryGenesisHeader matches plan deterministically, carries a
+        // valid >= 2f_new + 1 quorum of signatures from distinct non-offender members of
+        // `target_set`, AND is cryptographically anchored to surviving honest ActiveCore!
         let expected_genesis = plan.build_genesis_header();
         if recovery_header.shard_id != expected_genesis.shard_id
             || recovery_header.recovery_epoch != expected_genesis.recovery_epoch
@@ -1104,12 +1163,16 @@ impl ValidatorRegistry {
         let required_quorum = crate::safety_finality::bft_quorum_size(target_set.len());
         let header_msg = recovery_header.sign_bytes();
         let mut valid_signers = BTreeSet::new();
+        let mut valid_surviving_core_signers = BTreeSet::new();
         for sig in &recovery_header.signatures {
             if !target_set.contains(&sig.validator_id) || offender_set.contains(&sig.validator_id) {
                 continue;
             }
             if verifier.verify_validator_vote(sig.validator_id, &header_msg, sig) {
                 valid_signers.insert(sig.validator_id);
+                if surviving_honest_core.contains(&sig.validator_id) {
+                    valid_surviving_core_signers.insert(sig.validator_id);
+                }
             }
         }
         if valid_signers.len() < required_quorum {
@@ -1118,10 +1181,16 @@ impl ValidatorRegistry {
                 valid_signers.len()
             )));
         }
+        let min_core_anchors = surviving_honest_core.len().div_ceil(2);
+        if valid_surviving_core_signers.len() < min_core_anchors {
+            return Err(RegistryError::InvalidSignature(format!(
+                "CRIT-09: RecoveryGenesisHeader has {} surviving honest ActiveCore endorsements, need >= {min_core_anchors}",
+                valid_surviving_core_signers.len()
+            )));
+        }
 
-        // C-06, H-23 & H-26: Pre-validate EVERY member of `plan.reconstituted_committee`,
+        // C-06, H-23, H-26 & CRIT-09: Pre-validate EVERY member of `plan.reconstituted_committee`,
         // PoP eligibility for Outer Pool promotions, full demand-scaled bonds, and 4D diversity!
-        let required_bond = tokenomics.config().required_bond;
         let mut target_profiles = Vec::with_capacity(plan.reconstituted_committee.len());
         for &vid in &plan.reconstituted_committee {
             if offender_set.contains(&vid) {
@@ -1148,17 +1217,7 @@ impl ValidatorRegistry {
                     )));
                 }
             }
-            let vault_ok = rec.bond_locked >= required_bond
-                && tokenomics.vault(vid).is_some_and(|v| {
-                    v.bond >= required_bond
-                        && v.bond == v.required_bond
-                        && matches!(
-                            v.status,
-                            crate::tokenomics::ValidatorStatus::Active
-                                | crate::tokenomics::ValidatorStatus::Probation
-                        )
-                });
-            if !vault_ok {
+            if !has_valid_bond(vid, rec) {
                 return Err(RegistryError::TokenomicsError(format!(
                     "reconstituted validator {vid} lacks full demand-scaled bond in TokenomicsEngine"
                 )));
@@ -1171,7 +1230,120 @@ impl ValidatorRegistry {
             .validate(&target_profiles, target_bft)
             .map_err(|e| RegistryError::DiversityViolation(e.to_string()))?;
 
-        // All pre-checks passed; apply reconstitution atomically.
+        // CRIT-09: Enforce surviving honest ActiveCore retention AND canonical deterministic
+        // `VRNM_GB_RANK_V1` selection matching `GlassBreakCoordinator::propose_reconstitution`!
+        for &survivor_id in &surviving_honest_core {
+            if !target_set.contains(&survivor_id) {
+                return Err(RegistryError::InvalidLifecycleTransition(format!(
+                    "CRIT-09: surviving honest ActiveCore validator {survivor_id} cannot be evicted by reconstitution"
+                )));
+            }
+        }
+        let mut eligible: Vec<(ValidatorId, bool, QuorumDiversityProfile)> = self
+            .records
+            .iter()
+            .filter_map(|(&vid, rec)| {
+                if offender_set.contains(&vid) || !has_valid_bond(vid, rec) {
+                    return None;
+                }
+                match rec.lifecycle {
+                    ValidatorLifecycle::ActiveCore { .. } => {
+                        Some((vid, true, rec.identity.diversity))
+                    }
+                    ValidatorLifecycle::OuterPoolProbation { .. }
+                        if rec.verified_pop_epochs >= 1 =>
+                    {
+                        Some((vid, false, rec.identity.diversity))
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
+        eligible.sort_by(|a, b| {
+            b.1.cmp(&a.1).then_with(|| {
+                let ka = crate::safety_finality::domain_digest_256(
+                    b"VRNM_GB_RANK_V1",
+                    &[&expected_recovery_seed[..], &a.0.to_le_bytes()[..]],
+                );
+                let kb = crate::safety_finality::domain_digest_256(
+                    b"VRNM_GB_RANK_V1",
+                    &[&expected_recovery_seed[..], &b.0.to_le_bytes()[..]],
+                );
+                ka.cmp(&kb)
+            })
+        });
+        let max_os = self
+            .diversity_policy
+            .max_per_os_family
+            .unwrap_or(target_bft.max_faults)
+            .min(target_bft.max_faults)
+            .max(1);
+        let max_isa = self
+            .diversity_policy
+            .max_per_cpu_isa
+            .unwrap_or(target_bft.max_faults)
+            .min(target_bft.max_faults)
+            .max(1);
+        let max_comp = self
+            .diversity_policy
+            .max_per_compiler_lineage
+            .unwrap_or(target_bft.max_faults)
+            .min(target_bft.max_faults)
+            .max(1);
+        let max_asn = self.diversity_policy.max_per_asn.max(1);
+        let max_geo = self.diversity_policy.max_per_geo_cell;
+
+        let mut canonical_set = BTreeSet::new();
+        let mut canonical_profiles: Vec<QuorumDiversityProfile> =
+            Vec::with_capacity(target_set.len());
+        for (vid, _is_core, d) in &eligible {
+            if canonical_set.len() >= target_set.len() {
+                break;
+            }
+            let os_cnt = canonical_profiles
+                .iter()
+                .filter(|p| p.os_family == d.os_family)
+                .count();
+            let isa_cnt = canonical_profiles
+                .iter()
+                .filter(|p| p.cpu_isa == d.cpu_isa)
+                .count();
+            let comp_cnt = canonical_profiles
+                .iter()
+                .filter(|p| p.compiler_lineage == d.compiler_lineage)
+                .count();
+            let asn_cnt = canonical_profiles
+                .iter()
+                .filter(|p| p.asn == d.asn)
+                .count();
+            if os_cnt >= max_os
+                || isa_cnt >= max_isa
+                || comp_cnt >= max_comp
+                || asn_cnt >= max_asn
+            {
+                continue;
+            }
+            if let Some(mg) = max_geo {
+                let geo_cnt = canonical_profiles
+                    .iter()
+                    .filter(|p| p.geo_cell_id == d.geo_cell_id)
+                    .count();
+                if geo_cnt >= mg {
+                    continue;
+                }
+            }
+            canonical_profiles.push(*d);
+            canonical_set.insert(*vid);
+        }
+        if canonical_set != target_set {
+            return Err(RegistryError::InvalidLifecycleTransition(format!(
+                "CRIT-09: reconstituted_committee {:?} does not match canonical deterministic VRNM_GB_RANK_V1 committee {:?}",
+                target_set, canonical_set
+            )));
+        }
+
+        // All pre-checks passed; apply reconstitution atomically (surviving honest ActiveCore
+        // members are NEVER demoted; only slashed offenders are ejected).
         for &offender in &plan.slashed_offenders {
             let _ = tokenomics.slash_validator(offender, SlashingOffense::Equivocation);
             if let Some(rec) = self.records.get_mut(&offender) {
@@ -1180,16 +1352,6 @@ impl ValidatorRegistry {
                 rec.lifecycle = ValidatorLifecycle::Ejected {
                     slashed_epoch: recovery_epoch,
                 };
-            }
-        }
-        for (&vid, rec) in self.records.iter_mut() {
-            if matches!(rec.lifecycle, ValidatorLifecycle::ActiveCore { .. })
-                && !target_set.contains(&vid)
-            {
-                rec.lifecycle = ValidatorLifecycle::OuterPoolProbation {
-                    joined_epoch: recovery_epoch,
-                };
-                let _ = tokenomics.demote_validator_to_probation(vid);
             }
         }
         let mut activated = Vec::with_capacity(plan.reconstituted_committee.len());
@@ -1702,19 +1864,35 @@ mod tests {
         let fraud_ctx = crate::glass_break::UniversalFraudVerifyContext::default();
 
         // (a) Unsigned RecoveryGenesisHeader MUST be rejected!
+        let last_safe_checkpoint = crate::safety_finality::SubjectiveCheckpoint {
+            height: 5,
+            header_hash: [0x11; 32],
+            state_root: [0x22; 32],
+            validator_set_root: [0x33; 32],
+        };
+        let mut off_raw = Vec::new();
+        for vid in [0u64, 1u64] {
+            off_raw.extend_from_slice(&vid.to_le_bytes());
+        }
+        let expected_recovery_seed = crate::safety_finality::domain_digest_256(
+            b"VRNM_GLASS_BREAK_V2",
+            &[
+                &0u16.to_le_bytes()[..],
+                &0u64.to_le_bytes()[..],
+                &last_safe_checkpoint.height.to_le_bytes()[..],
+                &last_safe_checkpoint.header_hash[..],
+                &last_safe_checkpoint.state_root[..],
+                &off_raw[..],
+            ],
+        );
         let valid_plan = crate::glass_break::RecoveryCommitteePlan {
             shard_id: 0,
             compromised_epoch: 0,
             recovery_epoch: 1,
-            last_safe_checkpoint: crate::safety_finality::SubjectiveCheckpoint {
-                height: 5,
-                header_hash: [0x11; 32],
-                state_root: [0x22; 32],
-                validator_set_root: [0x33; 32],
-            },
+            last_safe_checkpoint,
             slashed_offenders: vec![0, 1],
             reconstituted_committee: vec![2, 3, 4, 5],
-            recovery_seed: [0x44; 32],
+            recovery_seed: expected_recovery_seed,
             fraud_bundle_root: verified_fbr,
         };
         let unsigned_hdr = valid_plan.build_genesis_header();
@@ -1821,6 +1999,51 @@ mod tests {
                 Err(RegistryError::DiversityViolation(_))
             ),
             "H-26: reconstituted committee violating 4D diversity MUST be rejected"
+        );
+
+        // (b2) CRIT-09 Attack: 4 self-signing Outer Pool Sybils trying to evict honest Core
+        // survivors V2 & V3 MUST be rejected even with valid fraud certs and 3-of-4 self-signatures!
+        let mut sybil_evict_plan = valid_plan.clone();
+        sybil_evict_plan.reconstituted_committee = vec![4, 5, 6, 7];
+        let mut sybil_evict_hdr = sybil_evict_plan.build_genesis_header();
+        let evict_msg = sybil_evict_hdr.sign_bytes();
+        sybil_evict_hdr.signatures = [4usize, 5, 6]
+            .iter()
+            .map(|&i| keys[i].sign_message(&evict_msg))
+            .collect();
+        assert!(
+            reg.reconstitute_after_glass_break(
+                &sybil_evict_plan,
+                &sybil_evict_hdr,
+                &verified_certs,
+                &fraud_ctx,
+                &auth,
+                &mut tok,
+            )
+            .is_err(),
+            "CRIT-09: Outer Pool Sybils MUST NEVER evict surviving honest ActiveCore validators"
+        );
+
+        // (b3) CRIT-09 Attack: Forged/grinded recovery_seed MUST be rejected!
+        let mut bad_seed_plan = valid_plan.clone();
+        bad_seed_plan.recovery_seed = [0x44; 32];
+        let mut bad_seed_hdr = bad_seed_plan.build_genesis_header();
+        let bad_seed_msg = bad_seed_hdr.sign_bytes();
+        bad_seed_hdr.signatures = [2usize, 3, 4]
+            .iter()
+            .map(|&i| keys[i].sign_message(&bad_seed_msg))
+            .collect();
+        assert!(
+            reg.reconstitute_after_glass_break(
+                &bad_seed_plan,
+                &bad_seed_hdr,
+                &verified_certs,
+                &fraud_ctx,
+                &auth,
+                &mut tok,
+            )
+            .is_err(),
+            "CRIT-09: mismatched recovery_seed MUST be rejected"
         );
 
         // (c) Properly quorum-signed, fraud-verified, AND 4D-diverse plan {2, 3, 4, 5} succeeds!

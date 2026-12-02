@@ -1431,6 +1431,50 @@ pub struct InvalidStateFraudProof {
     pub witness_bytes: Vec<u8>,
 }
 
+/// Compute the total VERN already minted in `target_epoch` across contiguous locked ancestor blocks
+/// ending at `parent_height` (HIGH-03: closes multi-block same-epoch inflation bypass!).
+fn compute_prior_minted_in_epoch(
+    target_epoch: u64,
+    parent_height: u64,
+    parent_epoch: u64,
+    parent_total_minted: u64,
+    locked_headers: &BTreeMap<u64, BlockHeader>,
+    checkpoint_supply: Option<&BTreeMap<u64, (u64, u64)>>,
+) -> u64 {
+    if parent_epoch != target_epoch || parent_height == 0 {
+        return 0;
+    }
+    let mut earliest_same_epoch_h = parent_height;
+    while earliest_same_epoch_h > 1 {
+        let prev_h = earliest_same_epoch_h - 1;
+        match locked_headers.get(&prev_h) {
+            Some(prev_hdr) if prev_hdr.epoch == target_epoch => {
+                earliest_same_epoch_h = prev_h;
+            }
+            _ => break,
+        }
+    }
+    let base_h = earliest_same_epoch_h - 1;
+    let epoch_base_minted = if base_h == 0 {
+        checkpoint_supply
+            .and_then(|m| m.get(&0).map(|&(_, minted)| minted))
+            .or_else(|| locked_headers.get(&0).map(|h| h.total_minted))
+            .unwrap_or(0)
+    } else if let Some(prev_epoch_hdr) = locked_headers.get(&base_h) {
+        prev_epoch_hdr.total_minted
+    } else if let Some(&(_, cp_minted)) = checkpoint_supply.and_then(|m| m.get(&base_h)) {
+        cp_minted
+    } else {
+        // Without an earlier anchor, fall back to the earliest observed same-epoch block's parent
+        // (conservatively treating all minted supply before `earliest_same_epoch_h` as prior epoch).
+        locked_headers
+            .get(&earliest_same_epoch_h)
+            .map(|h| h.total_minted)
+            .unwrap_or(parent_total_minted)
+    };
+    parent_total_minted.saturating_sub(epoch_base_minted)
+}
+
 impl InvalidStateFraudProof {
     /// Independently verify that `offending_header` truly violates the claimed protocol rule
     /// AND was signed by at least 1 active committee validator in `offending_qc`, authenticating
@@ -1615,14 +1659,28 @@ impl InvalidStateFraudProof {
 
         let rule_violated = match self.violation {
             StateViolationKind::SupplyInflation => {
+                let prior_epoch_minted = if parent_linked {
+                    compute_prior_minted_in_epoch(
+                        self.offending_header.epoch,
+                        self.parent_header.height,
+                        self.parent_header.epoch,
+                        self.parent_header.total_minted,
+                        locked_headers,
+                        None,
+                    )
+                } else {
+                    0
+                };
+                let minted_delta = self
+                    .offending_header
+                    .total_minted
+                    .saturating_sub(self.parent_header.total_minted);
+                let cumulative_epoch_minted = prior_epoch_minted.saturating_add(minted_delta);
                 if self.offending_header.check_supply_invariants().is_err() {
                     true
                 } else if parent_linked
                     && (self.offending_header.total_minted < self.parent_header.total_minted
-                        || self
-                            .offending_header
-                            .total_minted
-                            .saturating_sub(self.parent_header.total_minted)
+                        || cumulative_epoch_minted
                             > crate::tokenomics::smooth_epoch_reward(
                                 self.offending_header.epoch,
                             ))
@@ -2377,7 +2435,12 @@ impl FinalityGuard {
 
             let tip = self.locked_tip_height();
             let depth = tip.saturating_sub(header.height);
-            if depth >= self.max_reorg_depth {
+            // HIGH-13: Never allow a permitted reorg at or below ANY pinned SubjectiveCheckpoint!
+            // Reorging below a pinned checkpoint would wipe its locked ancestor chain and brick
+            // the node at the checkpoint height.
+            if depth >= self.max_reorg_depth
+                || self.checkpoints.range(header.height..).next().is_some()
+            {
                 return Err(FinalityError::FinalityLockViolation {
                     height: header.height,
                     locked_hash,
@@ -2475,11 +2538,26 @@ impl FinalityGuard {
                     ));
                 }
                 let minted_delta = header.total_minted - parent.total_minted;
+                let prior_epoch_minted = compute_prior_minted_in_epoch(
+                    header.epoch,
+                    parent_h,
+                    parent.epoch,
+                    parent.total_minted,
+                    &self.locked_headers,
+                    Some(&self.checkpoint_supply),
+                );
+                let cumulative_epoch_minted = prior_epoch_minted
+                    .checked_add(minted_delta)
+                    .ok_or_else(|| {
+                        FinalityError::SupplyInvariantViolation(
+                            "cumulative epoch minted overflow".to_string(),
+                        )
+                    })?;
                 let max_epoch_mint = crate::tokenomics::smooth_epoch_reward(header.epoch);
-                if minted_delta > max_epoch_mint {
+                if cumulative_epoch_minted > max_epoch_mint {
                     return Err(FinalityError::SupplyInvariantViolation(format!(
-                        "per-block total_minted delta ({minted_delta}) exceeds smooth_epoch_reward({}) ({max_epoch_mint})",
-                        header.epoch
+                        "cumulative epoch-{} minted ({cumulative_epoch_minted} = prior {prior_epoch_minted} + delta {minted_delta}) exceeds smooth_epoch_reward({}) ({max_epoch_mint})",
+                        header.epoch, header.epoch
                     )));
                 }
             } else if let Some(cp) = self.checkpoints.get(&parent_h) {

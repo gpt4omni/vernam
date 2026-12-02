@@ -1898,13 +1898,17 @@ impl AgiRuntime {
                             if !authenticated_principals.contains(&cert.agent_pubkey.root) {
                                 return Err(AgiRuntimeError::UnauthorizedOwner);
                             }
+                            // LOW-01: Prior outflow legs in this bundle have ALREADY been recorded
+                            // in `tracker.epoch_spent` and `tracker.total_spent` via
+                            // `authorize_and_record_spend`; pass `0` here so `prior_outflow` is
+                            // never double-counted on subsequent zero-outflow capability legs!
                             tracker
                                 .validate_runtime_action_with_bundle_outflow(
                                     &cert_id,
                                     self.current_epoch,
                                     CAP_DOMAIN_AGI_PROGRAM,
                                     &[],
-                                    prior_outflow,
+                                    0,
                                 )
                                 .map_err(|_| AgiRuntimeError::UnauthorizedOwner)?;
                         }

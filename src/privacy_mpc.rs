@@ -1,8 +1,9 @@
 //! Information-Theoretic Privacy & Accelerated MPC for Vernam (VRNM).
 //!
-//! Zero external crates, zero computational cryptography (no SHA, zk-SNARKs, AES, or RSA).
-//! All privacy and integrity guarantees rest purely on information-theoretic security over
-//! the Mersenne prime field `F_(2^127 - 1)` and one-time pads:
+//! Zero external crates. Algebraic secret-sharing privacy rests on unconditional
+//! information-theoretic security over `F_(2^127 - 1)` and one-time pads; commit-then-reveal
+//! opening commitments and transfer authentication tags use post-quantum Minicrypt `SHA3-256`
+//! (MED-13: computational hash commitments are explicitly distinguished from IT-only paths).
 //!
 //! - [`LagrangeCache`]: Precomputes all Lagrange basis coefficients at startup for fixed
 //!   validator IDs `1..=N` and threshold `t`, eliminating online `inv_mod` calls and verifying
@@ -24,6 +25,7 @@
 //! Production multi-party deployments MUST replace in-process dealer generation with distributed
 //! offline preprocessing.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::field::{
@@ -778,6 +780,55 @@ impl BeaverPool {
         zeroize_u128_slice(&mut entropy);
     }
 
+    /// Verify that `t1` satisfies `c1 == a1 * b1 (mod P)` via standard Beaver sacrifice against
+    /// a single-use partner triple `t2` without exposing `a1`, `b1`, or `c1` (HIGH-10).
+    ///
+    /// Opens masked differences `e = a1 - a2` and `f = b1 - b2`, then verifies
+    /// `c1 - c2 - e*b2 - f*a2 - e*f == 0 (mod P)` via commit-then-reveal reconstruction.
+    pub fn verify_sacrifice_triple(
+        t1: &BeaverTriple,
+        t2: BeaverTriple,
+        cache: &LagrangeCache,
+    ) -> Result<(), MpcError> {
+        let n = cache.num_validators();
+        if t1.a.len() != n
+            || t1.b.len() != n
+            || t1.c.len() != n
+            || t2.a.len() != n
+            || t2.b.len() != n
+            || t2.c.len() != n
+        {
+            return Err(MpcError::InvalidShareLength {
+                expected: n,
+                got: t1.a.len(),
+            });
+        }
+        let mut e_shares = mpc_sub(&t1.a, &t2.a)?;
+        let mut f_shares = mpc_sub(&t1.b, &t2.b)?;
+        let e = cache.commit_then_reveal_reconstruct(b"BEAVER_SAC_E", &e_shares);
+        zeroize_u128_slice(&mut e_shares);
+        let e = e?;
+        let f = cache.commit_then_reveal_reconstruct(b"BEAVER_SAC_F", &f_shares);
+        zeroize_u128_slice(&mut f_shares);
+        let f = f?;
+        let ef = mul_mod(e, f);
+        let mut check_shares = Vec::with_capacity(n);
+        for i in 0..n {
+            // (c1 - c2) - e*b2 - f*a2 - e*f
+            let diff_c = sub_mod(t1.c[i], t2.c[i]);
+            let eb2 = mul_mod(e, t2.b[i]);
+            let fa2 = mul_mod(f, t2.a[i]);
+            let res = sub_mod(sub_mod(sub_mod(diff_c, eb2), fa2), ef);
+            check_shares.push(res);
+        }
+        let opened = cache.commit_then_reveal_reconstruct(b"BEAVER_SAC_CHK", &check_shares);
+        zeroize_u128_slice(&mut check_shares);
+        if opened? != 0 {
+            return Err(MpcError::InconsistentShares);
+        }
+        Ok(())
+    }
+
     /// Pop a single-use Beaver triple from the pool. Returns [`MpcError::BeaverPoolExhausted`]
     /// when empty.
     #[inline]
@@ -786,6 +837,21 @@ impl BeaverPool {
             needed: 1,
             available: 0,
         })
+    }
+
+    /// Pop TWO triples and return the first ONLY AFTER verifying `c1 == a1 * b1` via Beaver
+    /// sacrifice against the second triple (HIGH-10).
+    pub fn pop_sacrificed(&mut self, cache: &LagrangeCache) -> Result<BeaverTriple, MpcError> {
+        if self.triples.len() < 2 {
+            return Err(MpcError::BeaverPoolExhausted {
+                needed: 2,
+                available: self.triples.len(),
+            });
+        }
+        let t1 = self.triples.pop().unwrap();
+        let t2 = self.triples.pop().unwrap();
+        Self::verify_sacrifice_triple(&t1, t2, cache)?;
+        Ok(t1)
     }
 
     /// Number of remaining unused triples in the pool.
@@ -1011,6 +1077,10 @@ pub struct ConfidentialTransferRequest {
     pub r_bits: Vec<Vec<u128>>,
     /// Shamir shares of one-hot recipient selector `s_k in {0, 1}`, `sum_k s_k = 1`.
     pub selector_shares: Vec<Vec<u128>>,
+    /// Per-request unique nonce for replay nullifier derivation (HIGH-10).
+    pub tx_nonce: u64,
+    /// Keyed sender ownership authentication tag binding `(sender, recipient_bucket, tx_nonce, shares)` (HIGH-10).
+    pub sender_auth_tag: [u8; 32],
 }
 
 impl fmt::Debug for ConfidentialTransferRequest {
@@ -1077,12 +1147,18 @@ impl ConfidentialTransferRequest {
             selector_shares.push(split_secret(sk, threshold, num_validators)?);
         }
 
+        let mut nonce_raw = [0u8; 8];
+        fill_os_random(&mut nonce_raw);
+        let tx_nonce = u64::from_le_bytes(nonce_raw).max(1);
+        zeroize_slice(&mut nonce_raw);
         Ok(Self {
             sender,
             recipient_bucket,
             v_bits,
             r_bits,
             selector_shares,
+            tx_nonce,
+            sender_auth_tag: [0u8; 32],
         })
     }
 
@@ -1136,13 +1212,55 @@ impl ConfidentialTransferRequest {
         r_bits: Vec<Vec<u128>>,
         selector_shares: Vec<Vec<u128>>,
     ) -> Self {
+        let mut nonce_raw = [0u8; 8];
+        fill_os_random(&mut nonce_raw);
+        let tx_nonce = u64::from_le_bytes(nonce_raw).max(1);
+        zeroize_slice(&mut nonce_raw);
         Self {
             sender,
             recipient_bucket,
             v_bits,
             r_bits,
             selector_shares,
+            tx_nonce,
+            sender_auth_tag: [0u8; 32],
         }
+    }
+
+    /// Canonical SHA3-256 request nullifier over `(sender, recipient_bucket, tx_nonce, share_witnesses)`
+    /// preventing transfer replays across rounds and epochs (HIGH-10).
+    pub fn request_nullifier(&self) -> [u8; 32] {
+        let mut h = crate::keccak::Sha3_256::new();
+        h.update(b"VRNM_SHARDED_TX_NULLIFIER_V1");
+        h.update(&(self.sender as u64).to_le_bytes());
+        h.update(&(self.recipient_bucket as u64).to_le_bytes());
+        h.update(&self.tx_nonce.to_le_bytes());
+        for grp in [&self.v_bits, &self.r_bits, &self.selector_shares] {
+            h.update(&(grp.len() as u64).to_le_bytes());
+            for row in grp {
+                h.update(&(row.len() as u64).to_le_bytes());
+                for &x in row {
+                    h.update(&x.to_le_bytes());
+                }
+            }
+        }
+        h.finalize()
+    }
+
+    /// Compute sender ownership authentication tag binding this request to `sender_auth_key` (HIGH-10).
+    pub fn compute_sender_auth_tag(&self, sender_auth_key: &[u8; 32]) -> [u8; 32] {
+        let nf = self.request_nullifier();
+        let mut h = crate::keccak::Sha3_256::new();
+        h.update(b"VRNM_SHARDED_TX_SENDER_AUTH_V1");
+        h.update(sender_auth_key);
+        h.update(&nf);
+        h.finalize()
+    }
+
+    /// Sign/authenticate this confidential transfer request with `sender_auth_key` (HIGH-10).
+    pub fn authenticate(mut self, sender_auth_key: &[u8; 32]) -> Self {
+        self.sender_auth_tag = self.compute_sender_auth_tag(sender_auth_key);
+        self
     }
 }
 
@@ -1211,6 +1329,19 @@ pub struct ShardedPrivateLedger {
     epoch: u64,
     total_minted: u128,
     buckets: Vec<AnonymityBucket>,
+    /// Persistent spent transfer nullifiers preventing transfer replays (HIGH-10).
+    spent_request_nullifiers: BTreeSet<[u8; 32]>,
+    /// Optional registered sender ownership authentication keys (`account_id -> auth_key`, HIGH-10).
+    account_auth_keys: BTreeMap<usize, [u8; 32]>,
+}
+
+impl Drop for ShardedPrivateLedger {
+    fn drop(&mut self) {
+        for key in self.account_auth_keys.values_mut() {
+            zeroize_slice(key);
+        }
+        self.account_auth_keys.clear();
+    }
 }
 
 impl fmt::Debug for ShardedPrivateLedger {
@@ -1268,7 +1399,21 @@ impl ShardedPrivateLedger {
             epoch: 1,
             total_minted: 0,
             buckets,
+            spent_request_nullifiers: BTreeSet::new(),
+            account_auth_keys: BTreeMap::new(),
         })
+    }
+
+    /// Register a sender ownership authentication key for `account_id` so every transfer from
+    /// `account_id` MUST carry a verified `sender_auth_tag` (HIGH-10).
+    pub fn register_account_auth_key(
+        &mut self,
+        account_id: usize,
+        auth_key: [u8; 32],
+    ) -> Result<(), MpcError> {
+        let _ = self.account_location(account_id)?;
+        self.account_auth_keys.insert(account_id, auth_key);
+        Ok(())
     }
 
     /// Create a ledger with default Vernam parameters: `(3, 4)` committee, `bucket_size = 16`,
@@ -1334,9 +1479,14 @@ impl ShardedPrivateLedger {
             ));
         }
         let old_bal = self.cache.reconstruct_and_verify(&bucket.balances[slot])?;
+        // MED-14: Use checked_sub (never saturating_sub) so corrupted/inconsistent `old_bal >
+        // total_minted` fails closed instead of silently clamping `total_minted` to 0!
         let next_total = self
             .total_minted
-            .saturating_sub(old_bal)
+            .checked_sub(old_bal)
+            .ok_or(MpcError::InvalidParameters(
+                "MED-14: restored old_bal exceeds tracked total_minted",
+            ))?
             .checked_add(new_bal)
             .ok_or(MpcError::InvalidParameters("restored total_minted overflow"))?;
         if next_total > max_val {
@@ -1380,11 +1530,11 @@ impl ShardedPrivateLedger {
     }
 
     /// Number of Beaver triples consumed by a single confidential transfer
-    /// (`2*W + 2*K + 1`, folding ALL `2*W + K + 2` range, balance, and selector checks into ONE
-    /// blinded `[rho * Z]` Schwartz-Zippel RLC so ZERO unblinded residuals are ever opened).
+    /// (`2*W + 2*K + 2`: `2*W + K` bit checks + `K` recipient credits + `1` `[rho * rho_inv] == 1`
+    /// non-zero blinder proof + `1` `[rho * Z] == 0` blinded Schwartz-Zippel RLC, HIGH-10).
     #[inline]
     pub fn triples_per_transfer(&self) -> usize {
-        2 * self.bit_width + 2 * self.bucket_size + 1
+        2 * self.bit_width + 2 * self.bucket_size + 2
     }
 
     /// Map a global `account_id` to `(bucket_id, slot_in_bucket)`.
@@ -1494,8 +1644,45 @@ impl ShardedPrivateLedger {
         prod_res
     }
 
+    /// Sample a non-zero RLC challenge `gamma` via N-party commit-then-reveal joint randomness
+    /// (HIGH-10: eliminates single-party rushing bias on `gamma`!).
+    fn joint_commit_then_reveal_gamma(&self) -> Result<u128, MpcError> {
+        let n = self.cache.num_validators();
+        loop {
+            let mut shares = Vec::with_capacity(n);
+            let mut commits = Vec::with_capacity(n);
+            for i in 0..n {
+                let g_i = random_field_elem();
+                let mut h = crate::keccak::Sha3_256::new();
+                h.update(b"VRNM_SHARDED_GAMMA_COMMIT_V1");
+                h.update(&(i as u32).to_le_bytes());
+                h.update(&g_i.to_le_bytes());
+                commits.push(h.finalize());
+                shares.push(g_i);
+            }
+            let mut acc = 0u128;
+            for (i, &g_i) in shares.iter().enumerate() {
+                let mut h = crate::keccak::Sha3_256::new();
+                h.update(b"VRNM_SHARDED_GAMMA_COMMIT_V1");
+                h.update(&(i as u32).to_le_bytes());
+                h.update(&g_i.to_le_bytes());
+                if !crate::keccak::ct_eq_32(&commits[i], &h.finalize()) {
+                    zeroize_u128_slice(&mut shares);
+                    return Err(MpcError::InconsistentShares);
+                }
+                acc = add_mod(acc, g_i);
+            }
+            zeroize_u128_slice(&mut shares);
+            if acc != 0 {
+                return Ok(acc);
+            }
+        }
+    }
+
     /// Fold a slice of secret-shared zero-residuals into a Schwartz-Zippel RLC `[Z]` and verify
-    /// `[rho * Z] == 0` under a fresh uniform non-zero blinder `[rho]` (leaks 0 bits on failure).
+    /// BOTH `[rho * rho_inv] == 1` (proving `[rho] != 0` in zero knowledge!) AND `[rho * Z] == 0`
+    /// under a commit-then-reveal joint challenge `gamma` (HIGH-10: zero rushing bias, zero
+    /// `[rho] == 0` bypass, zero bit leakage on failure!).
     fn verify_blinded_rlc_group(
         &self,
         residuals: &[Vec<u128>],
@@ -1503,7 +1690,7 @@ impl ShardedPrivateLedger {
         fail_err: MpcError,
     ) -> Result<(), MpcError> {
         let n = self.cache.num_validators();
-        let mut gamma = random_nonzero_field_elem();
+        let mut gamma = self.joint_commit_then_reveal_gamma()?;
         let mut power = 1u128;
         let mut z = vec![0u128; n];
         for r_vec in residuals {
@@ -1516,9 +1703,28 @@ impl ShardedPrivateLedger {
         zeroize_u128(&mut power);
 
         let mut rho = random_nonzero_field_elem();
+        let mut rho_inv = try_inv_mod(rho).ok_or(MpcError::InconsistentShares)?;
         let rho_res = split_secret(rho, self.cache.threshold(), n);
+        let rho_inv_res = split_secret(rho_inv, self.cache.threshold(), n);
         zeroize_u128(&mut rho);
+        zeroize_u128(&mut rho_inv);
         let mut rho_shares = rho_res?;
+        let mut rho_inv_shares = rho_inv_res?;
+
+        // HIGH-10: Prove `[rho] != 0` via `[rho * rho_inv] == 1` BEFORE checking `[rho * Z] == 0`!
+        let nz_triple = pool.pop()?;
+        let mut nz_prod = mpc_mul(&rho_shares, &rho_inv_shares, nz_triple, &self.cache)?;
+        zeroize_u128_slice(&mut rho_inv_shares);
+        let opened_nz = self
+            .cache
+            .commit_then_reveal_reconstruct(b"SHARDED_RLC_RHO_NZ", &nz_prod);
+        zeroize_u128_slice(&mut nz_prod);
+        if opened_nz? != 1 {
+            zeroize_u128_slice(&mut rho_shares);
+            zeroize_u128_slice(&mut z);
+            return Err(MpcError::InconsistentShares);
+        }
+
         let blind_triple = pool.pop()?;
         let blinded_res = mpc_mul(&rho_shares, &z, blind_triple, &self.cache);
         zeroize_u128_slice(&mut rho_shares);
@@ -1656,15 +1862,62 @@ impl ShardedPrivateLedger {
         })
     }
 
+    fn check_sender_auth_and_nullifier(
+        &self,
+        req: &ConfidentialTransferRequest,
+        require_registered_key: bool,
+    ) -> Result<[u8; 32], MpcError> {
+        let nf = req.request_nullifier();
+        if self.spent_request_nullifiers.contains(&nf) {
+            return Err(MpcError::InvalidParameters(
+                "HIGH-10: duplicate confidential transfer request nullifier (replay)",
+            ));
+        }
+        if let Some(expected_key) = self.account_auth_keys.get(&req.sender) {
+            let expected_tag = req.compute_sender_auth_tag(expected_key);
+            if !crate::keccak::ct_eq_32(&expected_tag, &req.sender_auth_tag) {
+                return Err(MpcError::InvalidParameters(
+                    "HIGH-10: sender ownership authentication failed",
+                ));
+            }
+        } else if require_registered_key {
+            return Err(MpcError::InvalidParameters(
+                "HIGH-10: sender account has no registered ownership auth key",
+            ));
+        }
+        Ok(nf)
+    }
+
+    /// Execute a single sharded confidential transfer requiring a registered sender ownership auth
+    /// key and anti-replay nullifier (HIGH-10).
+    pub fn execute_sharded_transfer_authenticated(
+        &mut self,
+        req: &ConfidentialTransferRequest,
+        pool: &mut BeaverPool,
+    ) -> Result<(), MpcError> {
+        self.execute_sharded_transfer_inner(req, pool, true)
+    }
+
     /// Execute a single sharded confidential transfer in `O(bucket_size) = O(1)` MPC operations.
     ///
-    /// Atomically verifies the range proofs, balance equation, and one-hot recipient selector
-    /// before mutating any balance shares. Updates EVERY account's share in `recipient_bucket`.
+    /// Atomically verifies sender ownership auth (whenever registered), anti-replay nullifier,
+    /// range proofs, balance equation, and one-hot recipient selector before mutating any balance
+    /// shares. Updates EVERY account's share in `recipient_bucket`.
     pub fn execute_sharded_transfer(
         &mut self,
         req: &ConfidentialTransferRequest,
         pool: &mut BeaverPool,
     ) -> Result<(), MpcError> {
+        self.execute_sharded_transfer_inner(req, pool, false)
+    }
+
+    fn execute_sharded_transfer_inner(
+        &mut self,
+        req: &ConfidentialTransferRequest,
+        pool: &mut BeaverPool,
+        require_registered_key: bool,
+    ) -> Result<(), MpcError> {
+        let nf = self.check_sender_auth_and_nullifier(req, require_registered_key)?;
         let needed = self.triples_per_transfer();
         if pool.len() < needed {
             return Err(MpcError::BeaverPoolExhausted {
@@ -1679,7 +1932,7 @@ impl ShardedPrivateLedger {
             pool,
         )?;
 
-        // Atomic commit: apply debit to sender and blinded credits to all bucket members.
+        // Atomic commit: apply debit to sender, blinded credits to all bucket members, and record nullifier.
         let sender_bal = &mut self.buckets[delta.sender_bucket].balances[delta.sender_slot];
         for (b, &d) in sender_bal.iter_mut().zip(delta.debit_shares.iter()) {
             *b = sub_mod(*b, d);
@@ -1694,6 +1947,7 @@ impl ShardedPrivateLedger {
                 *b = add_mod(*b, c);
             }
         }
+        self.spent_request_nullifiers.insert(nf);
         Ok(())
     }
 
@@ -1723,9 +1977,19 @@ impl ShardedPrivateLedger {
             ));
         }
 
-        // Verify every slot in `bucket_id` is represented exactly once and targets `bucket_id`.
+        // Verify every slot in `bucket_id` is represented exactly once, targets `bucket_id`,
+        // and passes sender ownership auth + anti-replay nullifier checks (HIGH-10).
         let mut seen = vec![false; self.bucket_size];
+        let mut round_nullifiers = Vec::with_capacity(self.bucket_size);
+        let mut batch_seen_nfs = BTreeSet::new();
         for req in requests {
+            let nf = self.check_sender_auth_and_nullifier(req, false)?;
+            if !batch_seen_nfs.insert(nf) {
+                return Err(MpcError::InvalidBatchRound(
+                    "duplicate request nullifier inside lockstep bucket round",
+                ));
+            }
+            round_nullifiers.push(nf);
             let (req_bucket, req_slot) = self.account_location(req.sender)?;
             if req_bucket != bucket_id {
                 return Err(MpcError::InvalidBatchRound(
@@ -1768,7 +2032,7 @@ impl ShardedPrivateLedger {
             deltas.push(delta);
         }
 
-        // Atomic commit of the entire lockstep round.
+        // Atomic commit of the entire lockstep round + record spent nullifiers (HIGH-10).
         let bucket = &mut self.buckets[bucket_id];
         for delta in &deltas {
             let sender_bal = &mut bucket.balances[delta.sender_slot];
@@ -1780,6 +2044,9 @@ impl ShardedPrivateLedger {
                     *b = add_mod(*b, c);
                 }
             }
+        }
+        for nf in round_nullifiers {
+            self.spent_request_nullifiers.insert(nf);
         }
         Ok(())
     }

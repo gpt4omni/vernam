@@ -420,6 +420,30 @@ impl fmt::Debug for ValidatorVaultShares {
     }
 }
 
+/// Quorum-signed L1 turnstile deposit receipt required to mint a fresh vault deposit note
+/// (HIGH-12: closes unbacked `create_deposit_note` inflation entrypoint!).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct L1TurnstileDepositReceipt {
+    pub epoch: u64,
+    pub deposit_nonce: [u8; 32],
+    pub recipient_addr: [u8; 32],
+    pub amount: u128,
+    pub quorum_signatures: Vec<crate::safety_finality::ValidatorVoteSig>,
+}
+
+impl L1TurnstileDepositReceipt {
+    /// Canonical domain-separated bytes signed by the L1 committee.
+    pub fn sign_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(24 + 8 + 32 + 32 + 16);
+        out.extend_from_slice(b"VRNM_L1_TURNSTILE_DEP_V1");
+        out.extend_from_slice(&self.epoch.to_le_bytes());
+        out.extend_from_slice(&self.deposit_nonce);
+        out.extend_from_slice(&self.recipient_addr);
+        out.extend_from_slice(&self.amount.to_le_bytes());
+        out
+    }
+}
+
 /// Complete `(N + 1)`-party Client-Blinded Shielded Vault coordinator pairing Party `0`
 /// (user's local device) with Parties `1..=N` (network validators).
 ///
@@ -431,6 +455,7 @@ pub struct ClientBlindedVault {
     pub client: ClientVaultShare,
     pub validators: ValidatorVaultShares,
     claimed_notes: BTreeSet<[u8; 32]>,
+    claimed_l1_deposits: BTreeSet<[u8; 32]>,
     tainted: AtomicBool,
     /// Shared committee-wide taint latch across all vaults using the same `alpha_net` (`C-04`).
     network_tainted: Arc<AtomicBool>,
@@ -487,6 +512,7 @@ impl ClientBlindedVault {
             client,
             validators,
             claimed_notes: BTreeSet::new(),
+            claimed_l1_deposits: BTreeSet::new(),
             tainted: AtomicBool::new(false),
             network_tainted,
         })
@@ -607,6 +633,7 @@ impl ClientBlindedVault {
             client,
             validators,
             claimed_notes: BTreeSet::new(),
+            claimed_l1_deposits: BTreeSet::new(),
             tainted: AtomicBool::new(false),
             network_tainted,
         })
@@ -944,18 +971,73 @@ impl ClientBlindedVault {
         Ok(balance)
     }
 
-    /// Create an authenticated claimable [`ShieldedDepositNote`] destined for `self.client.owner_addr`
-    /// under the full `(N + 1)`-party vault key (`alpha_0 + alpha_net`), preserving **100%
-    /// (`N`-of-`N`) colluding-validator privacy and unforgeability** (closing H-09).
-    pub fn create_deposit_note(&self, amount: u128) -> Result<ShieldedDepositNote, VaultError> {
-        // C-08: Enforce `0 <= amount <= 2^range_bits - 1` at note creation time!
+    /// **HIGH-12 Security Gate:** Unbacked arbitrary deposit note minting is disabled in production.
+    /// Use [`Self::create_deposit_note_from_l1_receipt`] with a quorum-signed L1 turnstile deposit
+    /// receipt so vault balance can NEVER be inflated without debiting a verified L1 deposit!
+    pub fn create_deposit_note(&self, _amount: u128) -> Result<ShieldedDepositNote, VaultError> {
+        Err(VaultError::InvalidParameters(
+            "HIGH-12: unbacked create_deposit_note is disabled; use create_deposit_note_from_l1_receipt",
+        ))
+    }
+
+    /// Mint a same-vault `(N + 1)`-party [`ShieldedDepositNote`] ONLY after verifying a quorum
+    /// (`>= 2f + 1`) of L1 committee signatures on [`L1TurnstileDepositReceipt`] and rejecting
+    /// replayed `deposit_nonce`s (HIGH-12).
+    pub fn create_deposit_note_from_l1_receipt(
+        &mut self,
+        receipt: &L1TurnstileDepositReceipt,
+        committee: &BTreeSet<u64>,
+        verifier: &dyn crate::safety_finality::ConsensusAuthVerifier,
+    ) -> Result<ShieldedDepositNote, VaultError> {
+        if receipt.recipient_addr != self.client.owner_addr {
+            return Err(VaultError::RecipientMismatch);
+        }
+        if receipt.amount == 0 || receipt.amount > self.max_range_value() {
+            return Err(VaultError::InvalidParameters(
+                "deposit note amount must be in 1..=2^range_bits - 1",
+            ));
+        }
+        if committee.len() < 4 {
+            return Err(VaultError::InvalidParameters(
+                "L1 deposit verification requires committee.len() >= 4",
+            ));
+        }
+        if self.claimed_l1_deposits.contains(&receipt.deposit_nonce) {
+            return Err(VaultError::NoteAlreadyClaimed {
+                note_id: receipt.deposit_nonce,
+            });
+        }
+        let quorum = crate::safety_finality::bft_quorum_size(committee.len());
+        let msg = receipt.sign_bytes();
+        let mut valid_signers = BTreeSet::new();
+        for sig in &receipt.quorum_signatures {
+            if committee.contains(&sig.validator_id)
+                && verifier.verify_validator_vote(sig.validator_id, &msg, sig)
+            {
+                valid_signers.insert(sig.validator_id);
+            }
+        }
+        if valid_signers.len() < quorum {
+            return Err(VaultError::InvalidNoteCommitment);
+        }
+        let note_engine = self.build_engine()?;
+        let note = Self::build_authenticated_note(
+            &note_engine,
+            self.client.owner_addr,
+            self.client.owner_addr,
+            receipt.amount,
+        )?;
+        self.claimed_l1_deposits.insert(receipt.deposit_nonce);
+        Ok(note)
+    }
+
+    #[cfg(test)]
+    fn create_deposit_note_for_test(&self, amount: u128) -> Result<ShieldedDepositNote, VaultError> {
         if amount > self.max_range_value() {
             return Err(VaultError::InvalidParameters(
                 "deposit note amount exceeds 2^range_bits - 1",
             ));
         }
-        // H-09: Keep Party-0 (`value_0`, `alpha_0`) inside same-vault notes so 100% (`N`-of-`N`)
-        // colluding validators learn 0 bits and cannot forge notes into this vault!
         let note_engine = self.build_engine()?;
         Self::build_authenticated_note(
             &note_engine,
@@ -1023,6 +1105,15 @@ impl ClientBlindedVault {
                 note_id: note.note_id,
             });
         }
+        // HIGH-12: Cross-vault notes (`sender_addr != owner_addr` or `N`-party `alpha_net` notes)
+        // MUST carry a verified `expected_sender_key` + `sender_auth_tag` outside `alpha_net` so
+        // even 100% (`N`-of-`N`) colluding validators can NEVER forge cross-vault deposit notes!
+        let is_cross_vault_note = note.sender_addr != self.client.owner_addr
+            || (self.num_validators >= 2 && note.amount_shares.len() == self.num_validators);
+        if is_cross_vault_note && expected_sender_key.is_none() {
+            return Err(VaultError::InvalidNoteCommitment);
+        }
+
         // H-02: Verify out-of-band `sender_auth_tag` STRICTLY BEFORE any tainting SPDZ MAC check
         // so an unauthenticated attacker or MitM flipping bits can NEVER brick/taint the vault!
         if let Some(key) = expected_sender_key {
@@ -1240,7 +1331,28 @@ impl ClientBlindedVault {
     ///   malicious client alone can forge or inflate funds!)
     /// - Emits a cross-vault `alpha_net`-authenticated note (H-15) with committee-authenticated
     ///   `note_id` commitment (C-07) and `range_bits` range witnesses (C-08).
+    /// Co-sign a same-vault spend.
+    ///
+    /// **HIGH-12 Security Gate:** Cross-vault spends (`recipient_addr != self.client.owner_addr`)
+    /// MUST use [`Self::execute_cosigned_spend_authenticated`] with an out-of-band
+    /// `recipient_shared_key` so even `N`-of-`N` colluding validators cannot forge cross-vault
+    /// deposit notes into the recipient's vault.
     pub fn execute_cosigned_spend(
+        &mut self,
+        session_id: u64,
+        recipient_addr: [u8; 32],
+        amount: u128,
+        claimed_sender_balance: u128,
+    ) -> Result<ShieldedDepositNote, VaultError> {
+        if recipient_addr != self.client.owner_addr {
+            return Err(VaultError::InvalidParameters(
+                "HIGH-12: cross-vault spend requires execute_cosigned_spend_authenticated with recipient_shared_key",
+            ));
+        }
+        self.execute_cosigned_spend_inner(session_id, recipient_addr, amount, claimed_sender_balance)
+    }
+
+    fn execute_cosigned_spend_inner(
         &mut self,
         session_id: u64,
         recipient_addr: [u8; 32],
@@ -1291,9 +1403,10 @@ impl ClientBlindedVault {
             return Err(err.into());
         }
 
-        // H-12: Construct the full authenticated note STRICTLY BEFORE debiting the live vault
-        // balance so any error leaves the vault balance 100% atomic and untouched!
-        let note_engine = if self.num_validators >= 2 {
+        // H-12 & HIGH-12: For same-vault notes keep Party-0 (`alpha_0 + alpha_net`) so N-of-N
+        // colluding validators learn 0 bits; for cross-vault handoff notes under `alpha_net`
+        // (1..=N), `execute_cosigned_spend_authenticated` ALWAYS binds `sender_auth_tag`.
+        let note_engine = if self.num_validators >= 2 && recipient_addr != self.client.owner_addr {
             self.build_network_engine()?
         } else {
             engine
@@ -1306,9 +1419,9 @@ impl ClientBlindedVault {
     }
 
     /// Co-sign and execute a full `(N + 1)`-party SPDZ confidential spend into a cross-vault
-    /// [`ShieldedDepositNote`] carrying an out-of-band `sender_auth_tag` bound under
+    /// [`ShieldedDepositNote`] carrying a mandatory out-of-band `sender_auth_tag` bound under
     /// `recipient_shared_key`, preventing even 100% (`N`-of-`N`) colluding validators from forging
-    /// a note into the recipient's vault (closing H-09).
+    /// a note into the recipient's vault (closing H-09 and HIGH-12).
     pub fn execute_cosigned_spend_authenticated(
         &mut self,
         session_id: u64,
@@ -1317,7 +1430,7 @@ impl ClientBlindedVault {
         claimed_sender_balance: u128,
         recipient_shared_key: &[u8; 32],
     ) -> Result<ShieldedDepositNote, VaultError> {
-        let mut note = self.execute_cosigned_spend(
+        let mut note = self.execute_cosigned_spend_inner(
             session_id,
             recipient_addr,
             amount,
@@ -1412,8 +1525,46 @@ mod tests {
         let commit = ItCwCommitmentScheme::new_random();
         let mut vault = ClientBlindedVault::open_vault(owner, 8, 52, 50_000).unwrap();
 
-        // Offline note deposit + absorption + replay rejection.
-        let note = vault.create_deposit_note(25_000).unwrap();
+        // HIGH-12: Unbacked `create_deposit_note` MUST fail closed in production!
+        assert!(matches!(
+            vault.create_deposit_note(25_000),
+            Err(VaultError::InvalidParameters(_))
+        ));
+
+        // Offline note deposit + absorption + replay rejection (via verified L1 receipt!).
+        let mut auth = crate::safety_finality::ValidatorAuthRegistry::new();
+        let mut keys = Vec::new();
+        let mut committee = BTreeSet::new();
+        for vid in 0..4u64 {
+            let k = crate::safety_finality::HashOtsValidatorKey::from_seed_with_height(
+                vid,
+                [(vid + 50) as u8; 32],
+                4,
+            );
+            auth.register_public_key(k.public_key());
+            committee.insert(vid);
+            keys.push(k);
+        }
+        let mut receipt = L1TurnstileDepositReceipt {
+            epoch: 1,
+            deposit_nonce: [0x12u8; 32],
+            recipient_addr: owner,
+            amount: 25_000,
+            quorum_signatures: Vec::new(),
+        };
+        let rmsg = receipt.sign_bytes();
+        receipt.quorum_signatures = [0usize, 1, 2]
+            .iter()
+            .map(|&i| keys[i].sign_message(&rmsg))
+            .collect();
+        let note = vault
+            .create_deposit_note_from_l1_receipt(&receipt, &committee, &auth)
+            .unwrap();
+        // Replaying the same L1 deposit receipt MUST be rejected!
+        assert!(matches!(
+            vault.create_deposit_note_from_l1_receipt(&receipt, &committee, &auth),
+            Err(VaultError::NoteAlreadyClaimed { .. })
+        ));
         vault.absorb_deposit_note(10, &note, &commit).unwrap();
         assert_eq!(
             vault.verify_and_reconstruct_balance(11, &commit).unwrap(),
@@ -1424,8 +1575,17 @@ mod tests {
             Err(VaultError::NoteAlreadyClaimed { .. })
         ));
 
-        // Legitimate co-signed spend of 30,000 leaves 45,000.
-        let _out_note = vault.execute_cosigned_spend(20, bob, 30_000, 75_000).unwrap();
+        // HIGH-12: Unauthenticated cross-vault `execute_cosigned_spend` MUST fail closed!
+        assert!(matches!(
+            vault.execute_cosigned_spend(19, bob, 30_000, 75_000),
+            Err(VaultError::InvalidParameters(_))
+        ));
+
+        // Legitimate authenticated cross-vault spend of 30,000 leaves 45,000.
+        let bob_shared_key = [0x99u8; 32];
+        let _out_note = vault
+            .execute_cosigned_spend_authenticated(20, bob, 30_000, 75_000, &bob_shared_key)
+            .unwrap();
         assert_eq!(
             vault.verify_and_reconstruct_balance(21, &commit).unwrap(),
             45_000
@@ -1438,7 +1598,7 @@ mod tests {
             Err(VaultError::ValidatorTamperingDetected(_))
         ));
         assert!(matches!(
-            vault.execute_cosigned_spend(23, bob, 500_000, 1_045_000),
+            vault.execute_cosigned_spend_authenticated(23, bob, 500_000, 1_045_000, &bob_shared_key),
             Err(VaultError::ValidatorTamperingDetected(_))
         ));
     }
@@ -1470,21 +1630,29 @@ mod tests {
         .unwrap();
         assert_ne!(alice.client.alpha_share(), bob.client.alpha_share());
 
-        // H-15: Cross-vault transfer Alice -> Bob succeeds cleanly!
+        // H-15 & HIGH-12: Cross-vault transfer Alice -> Bob requires `execute_cosigned_spend_authenticated`
+        // + `absorb_deposit_note_with_sender_auth`!
+        let shared_secret = [0x77u8; 32];
         let note = alice
-            .execute_cosigned_spend(100, bob_addr, 2_000, 10_000)
+            .execute_cosigned_spend_authenticated(100, bob_addr, 2_000, 10_000, &shared_secret)
             .unwrap();
         assert_eq!(alice.verify_and_reconstruct_balance(101, &commit).unwrap(), 8_000);
+
+        // HIGH-12: Unauthenticated `absorb_deposit_note` MUST reject cross-vault notes!
+        assert_eq!(
+            bob.absorb_deposit_note(109, &note, &commit),
+            Err(VaultError::InvalidNoteCommitment)
+        );
 
         // C-07: Flipping 1 byte in `note_id` MUST fail InvalidNoteCommitment (no infinite replay!).
         let mut flipped = note.clone();
         flipped.note_id[0] ^= 0x01;
         assert_eq!(
-            bob.absorb_deposit_note(110, &flipped, &commit),
+            bob.absorb_deposit_note_with_sender_auth(110, &flipped, &shared_secret, &commit),
             Err(VaultError::InvalidNoteCommitment)
         );
 
-        // C-07: Mutating `nonce` AND recomputing `note_id` MUST STILL fail `meta_tag_auth`!
+        // C-07: Mutating `nonce` AND recomputing `note_id` MUST STILL fail `sender_auth_tag` / `meta_tag_auth`!
         let mut rehashed = note.clone();
         rehashed.nonce[0] ^= 0xFF;
         let (_, rehashed_id) = derive_note_id(
@@ -1497,31 +1665,32 @@ mod tests {
         );
         rehashed.note_id = rehashed_id;
         assert_eq!(
-            bob.absorb_deposit_note(111, &rehashed, &commit),
+            bob.absorb_deposit_note_with_sender_auth(111, &rehashed, &shared_secret, &commit),
             Err(VaultError::InvalidNoteCommitment)
         );
 
         // Genuine absorption succeeds once and rejects replay!
-        bob.absorb_deposit_note(120, &note, &commit).unwrap();
+        bob.absorb_deposit_note_with_sender_auth(120, &note, &shared_secret, &commit)
+            .unwrap();
         assert_eq!(bob.verify_and_reconstruct_balance(121, &commit).unwrap(), 62_000);
         assert!(matches!(
-            bob.absorb_deposit_note(122, &note, &commit),
+            bob.absorb_deposit_note_with_sender_auth(122, &note, &shared_secret, &commit),
             Err(VaultError::NoteAlreadyClaimed { .. })
         ));
 
-        // C-08: `create_deposit_note` rejects negative/overflow amount (`PRIME_P - 10` > 2^16 - 1).
+        // C-08: `create_deposit_note_for_test` rejects negative/overflow amount (`PRIME_P - 10` > 2^16 - 1).
         assert!(matches!(
-            bob.create_deposit_note(PRIME_P - 10),
+            bob.create_deposit_note_for_test(PRIME_P - 10),
             Err(VaultError::InvalidParameters(_))
         ));
 
         // C-08: Absorbing a note that would overflow Bob's 16-bit balance (`62_000 + 5_000 = 67_000 >= 65_536`)
         // MUST abort with RangeProofFailed and leave Bob's balance untouched!
         let overflow_note = alice
-            .execute_cosigned_spend(200, bob_addr, 5_000, 8_000)
+            .execute_cosigned_spend_authenticated(200, bob_addr, 5_000, 8_000, &shared_secret)
             .unwrap();
         let err = bob
-            .absorb_deposit_note(210, &overflow_note, &commit)
+            .absorb_deposit_note_with_sender_auth(210, &overflow_note, &shared_secret, &commit)
             .expect_err("vault overflow note MUST abort");
         assert!(matches!(
             err,
@@ -1535,7 +1704,6 @@ mod tests {
         // H-09 regression: With `execute_cosigned_spend_authenticated` +
         // `absorb_deposit_note_with_sender_auth`, even 100% (N-of-N) colluding validators holding
         // `alpha_net` CANNOT forge a valid cross-vault deposit note into Bob's vault!
-        let shared_secret = [0x77u8; 32];
         let auth_note = alice
             .execute_cosigned_spend_authenticated(220, bob_addr, 1_000, 3_000, &shared_secret)
             .unwrap();
@@ -1558,7 +1726,7 @@ mod tests {
         let commit = ItCwCommitmentScheme::new_random();
         let owner = [0x91u8; 32];
         let mut vault = ClientBlindedVault::open_vault(owner, 4, 16, 1_000).unwrap();
-        let note = vault.create_deposit_note(500).unwrap();
+        let note = vault.create_deposit_note_for_test(500).unwrap();
         let secret = [0x44u8; 32];
 
         // Same-vault (N+1)-share note without sender_auth_tag MUST fail when sender_auth is required!
@@ -1713,8 +1881,9 @@ mod tests {
 
         // C-04 regression: N-1 corrupt validators aborting net_engine on throwaway `dummy` vault
         // MUST immediately taint `alpha_net` across ALL vaults (alice, bob, dummy, and epoch)!
+        let dummy_key = [0x66u8; 32];
         let mut dummy_probe = alice
-            .execute_cosigned_spend(500, dummy_addr, 500, 9_800)
+            .execute_cosigned_spend_authenticated(500, dummy_addr, 500, 9_800, &dummy_key)
             .unwrap();
         dummy_probe.meta_tag_auth.shares_mut()[0].value =
             add_mod(dummy_probe.meta_tag_auth.shares()[0].value, 1);
@@ -1727,9 +1896,18 @@ mod tests {
             &dummy_probe.meta_tag_auth,
         );
         dummy_probe.note_id = dummy_recomputed_id;
+        dummy_probe.sender_auth_tag = Some(compute_sender_note_auth_tag(
+            &dummy_key,
+            &dummy_probe.note_id,
+            &dummy_probe.sender_addr,
+            &dummy_probe.recipient_addr,
+            &dummy_probe.nonce,
+        ));
 
         assert!(
-            dummy.absorb_deposit_note(501, &dummy_probe, &commit).is_err(),
+            dummy
+                .absorb_deposit_note_with_sender_auth(501, &dummy_probe, &dummy_key, &commit)
+                .is_err(),
             "C-04: tampered cross-vault note on throwaway vault must abort"
         );
         assert!(dummy.is_tainted(), "C-04: throwaway vault must be tainted");
@@ -1738,7 +1916,10 @@ mod tests {
             bob.is_tainted() && alice.is_tainted(),
             "C-04: ALL vaults sharing alpha_net MUST be immediately tainted on throwaway abort"
         );
-        assert!(bob.absorb_deposit_note(503, &honest_auth_note, &commit).is_err());
+        assert!(
+            bob.absorb_deposit_note_with_sender_auth(503, &honest_auth_note, &shared_key, &commit)
+                .is_err()
+        );
         assert!(bob.verify_and_reconstruct_balance(504, &commit).is_err());
         assert!(ClientBlindedVault::open_vault_with_committee([0x44u8; 32], keys, 16, 100).is_err());
     }

@@ -2993,6 +2993,22 @@ pub struct BalanceTransfer {
     pub amount: u128,
 }
 
+/// Cryptographically authenticated balance transfer for [`PrunedCheckpointLedger`] (MED-04).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthenticatedTransfer {
+    pub transfer: BalanceTransfer,
+    pub auth_proof: Vec<u8>,
+}
+
+/// Pluggable sender transfer authenticator returning a unique anti-replay nullifier (MED-04).
+pub trait TransferAuthVerifier {
+    fn verify_transfer(
+        &self,
+        tx: &BalanceTransfer,
+        auth_proof: &[u8],
+    ) -> Result<[u8; 32], &'static str>;
+}
+
 /// A finalized ledger block whose `body_bytes` will be pruned after `retention_epochs`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LedgerBlock {
@@ -3026,8 +3042,10 @@ pub struct EpochCheckpoint {
     pub committee: Vec<ValidatorId>,
     pub threshold: usize,
     pub active_accounts: usize,
-    /// At least `threshold` distinct committee validators authenticating this checkpoint.
+    /// At least `threshold` distinct committee validators authenticating this checkpoint via CW-MAC.
     pub threshold_macs: Vec<CheckpointMacShare>,
+    /// External distributed BFT committee signatures authenticating this checkpoint (MED-04).
+    pub quorum_signatures: Vec<crate::safety_finality::ValidatorVoteSig>,
 }
 
 impl EpochCheckpoint {
@@ -3046,6 +3064,18 @@ impl EpochCheckpoint {
             elems.push(vid as u128);
         }
         elems
+    }
+
+    /// Domain-separated canonical bytes signed by external committee validators (MED-04).
+    pub fn sign_bytes(&self) -> Vec<u8> {
+        let payload = self.mac_payload();
+        let mut out = Vec::with_capacity(28 + payload.len() * 16);
+        out.extend_from_slice(b"VRNM_PRUNED_CHECKPOINT_V1");
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        for elem in payload {
+            out.extend_from_slice(&elem.to_le_bytes());
+        }
+        out
     }
 }
 
@@ -3141,6 +3171,8 @@ pub struct PrunedCheckpointLedger {
     /// Verifier-side one-time Carter-Wegman MAC keys per `(epoch, validator_id)`.
     /// Volatile-zeroized automatically on `Drop`.
     checkpoint_verifier_keys: BTreeMap<(u64, ValidatorId), CwMacKey>,
+    /// Anti-replay nullifier set for authenticated balance transfers (MED-04).
+    spent_transfer_nullifiers: BTreeSet<[u8; 32]>,
     pruned_blocks: u64,
 }
 
@@ -3211,6 +3243,7 @@ impl PrunedCheckpointLedger {
             retained_blocks: BTreeMap::new(),
             checkpoints: Vec::new(),
             checkpoint_verifier_keys: BTreeMap::new(),
+            spent_transfer_nullifiers: BTreeSet::new(),
             pruned_blocks: 0,
         })
     }
@@ -3228,21 +3261,114 @@ impl PrunedCheckpointLedger {
         Ok(bft)
     }
 
-    /// Finalize the next block, apply transfers to active balances, and on epoch boundaries
-    /// emit a Carter-Wegman threshold-authenticated checkpoint + prune expired block bodies.
-    pub fn finalize_block(
+    /// Compute the deterministic unsigned [`EpochCheckpoint`] for the next block if
+    /// `self.current_height + 1` is an epoch boundary, allowing external committee validators to
+    /// produce genuine distributed BFT attestations BEFORE calling [`Self::finalize_block_authenticated`]
+    /// (MED-04).
+    pub fn preview_next_checkpoint(
+        &self,
+        transfers: &[BalanceTransfer],
+    ) -> Result<Option<EpochCheckpoint>, DynamicQuorumError> {
+        let height = self
+            .current_height
+            .checked_add(1)
+            .ok_or(DynamicQuorumError::InvalidConfig("block height overflow"))?;
+        if height % self.blocks_per_epoch != 0 {
+            return Ok(None);
+        }
+        let mut preview_balances = self.active_balances.clone();
+        for tx in transfers {
+            let from_bal = *preview_balances.get(&tx.from).unwrap_or(&0);
+            if from_bal < tx.amount {
+                return Err(DynamicQuorumError::InsufficientBalance {
+                    account: tx.from,
+                    available: from_bal,
+                    requested: tx.amount,
+                });
+            }
+            preview_balances.insert(tx.from, from_bal - tx.amount);
+            let to_bal = *preview_balances.get(&tx.to).unwrap_or(&0);
+            let new_to = to_bal
+                .checked_add(tx.amount)
+                .filter(|&v| v < PRIME_P)
+                .ok_or(DynamicQuorumError::InvalidConfig(
+                    "balance overflow modulo PRIME_P",
+                ))?;
+            preview_balances.insert(tx.to, new_to);
+        }
+        let epoch = (height - 1) / self.blocks_per_epoch;
+        let start_height = epoch
+            .checked_mul(self.blocks_per_epoch)
+            .and_then(|v| v.checked_add(1))
+            .ok_or(DynamicQuorumError::InvalidConfig(
+                "checkpoint start_height overflow",
+            ))?;
+        let prev_checkpoint_root = self
+            .checkpoints
+            .last()
+            .map(|c| c.state_root)
+            .unwrap_or(self.genesis_root);
+        let state_root_r = derive_next_epoch_beacon(
+            add_mod(prev_checkpoint_root, height as u128),
+            epoch,
+            &self.committee,
+        );
+        let cp_state_root = compute_checkpoint_state_root(
+            state_root_r,
+            epoch,
+            start_height,
+            height,
+            prev_checkpoint_root,
+            &self.committee,
+            self.bft.threshold,
+            &preview_balances,
+        );
+        Ok(Some(EpochCheckpoint {
+            epoch,
+            start_height,
+            end_height: height,
+            prev_checkpoint_root,
+            state_root_r,
+            state_root: cp_state_root,
+            committee: self.committee.clone(),
+            threshold: self.bft.threshold,
+            active_accounts: preview_balances.len(),
+            threshold_macs: Vec::new(),
+            quorum_signatures: Vec::new(),
+        }))
+    }
+
+    /// Finalize the next block with cryptographic sender authentication on every transfer AND
+    /// external distributed committee signatures on epoch checkpoints (MED-04: zero unsigned
+    /// transfers, zero self-generated local ephemeral MAC keys!).
+    pub fn finalize_block_authenticated(
         &mut self,
         proposer: ValidatorId,
-        transfers: &[BalanceTransfer],
+        transfers: &[AuthenticatedTransfer],
         body_bytes: Vec<u8>,
+        tx_verifier: &dyn TransferAuthVerifier,
+        checkpoint_sigs: &[crate::safety_finality::ValidatorVoteSig],
+        committee_verifier: &dyn crate::safety_finality::ConsensusAuthVerifier,
     ) -> Result<BlockFinalizationResult, DynamicQuorumError> {
         if !self.committee.contains(&proposer) {
             return Err(DynamicQuorumError::ValidatorNotActive(proposer));
         }
 
-        // Validate transfers on a staged balance snapshot first so errors never mutate state.
+        // MED-04: Cryptographically verify EVERY transfer + anti-replay nullifier BEFORE mutating state.
+        let mut batch_nullifiers = BTreeSet::new();
         let mut staged: BTreeMap<AccountId, u128> = BTreeMap::new();
-        for tx in transfers {
+        for atx in transfers {
+            let nullifier = tx_verifier
+                .verify_transfer(&atx.transfer, &atx.auth_proof)
+                .map_err(DynamicQuorumError::CheckpointVerificationFailed)?;
+            if self.spent_transfer_nullifiers.contains(&nullifier)
+                || !batch_nullifiers.insert(nullifier)
+            {
+                return Err(DynamicQuorumError::CheckpointVerificationFailed(
+                    "duplicate transfer auth nullifier (replay)",
+                ));
+            }
+            let tx = &atx.transfer;
             let from_bal = *staged
                 .entry(tx.from)
                 .or_insert_with(|| *self.active_balances.get(&tx.from).unwrap_or(&0));
@@ -3274,16 +3400,89 @@ impl PrunedCheckpointLedger {
             .ok_or(DynamicQuorumError::InvalidConfig("block height overflow"))?;
         let tx_count = u32::try_from(transfers.len())
             .map_err(|_| DynamicQuorumError::InvalidConfig("transfer count exceeds u32::MAX"))?;
+        let epoch = (height - 1) / self.blocks_per_epoch;
 
-        // Commit staged balances only after all pre-checks (including height/tx_count) succeed.
+        // Pre-verify external committee checkpoint quorum signatures BEFORE committing any state!
+        let verified_checkpoint = if height % self.blocks_per_epoch == 0 {
+            let start_height = epoch
+                .checked_mul(self.blocks_per_epoch)
+                .and_then(|v| v.checked_add(1))
+                .ok_or(DynamicQuorumError::InvalidConfig(
+                    "checkpoint start_height overflow",
+                ))?;
+            let end_height = height;
+            let prev_checkpoint_root = self
+                .checkpoints
+                .last()
+                .map(|c| c.state_root)
+                .unwrap_or(self.genesis_root);
+            let mut next_balances = self.active_balances.clone();
+            for (&acct, &bal) in &staged {
+                next_balances.insert(acct, bal);
+            }
+            let state_root_r = derive_next_epoch_beacon(
+                add_mod(prev_checkpoint_root, end_height as u128),
+                epoch,
+                &self.committee,
+            );
+            let cp_state_root = compute_checkpoint_state_root(
+                state_root_r,
+                epoch,
+                start_height,
+                end_height,
+                prev_checkpoint_root,
+                &self.committee,
+                self.bft.threshold,
+                &next_balances,
+            );
+            let mut checkpoint = EpochCheckpoint {
+                epoch,
+                start_height,
+                end_height,
+                prev_checkpoint_root,
+                state_root_r,
+                state_root: cp_state_root,
+                committee: self.committee.clone(),
+                threshold: self.bft.threshold,
+                active_accounts: next_balances.len(),
+                threshold_macs: Vec::new(),
+                quorum_signatures: Vec::new(),
+            };
+            let msg = checkpoint.sign_bytes();
+            let mut valid_signers = BTreeSet::new();
+            let mut kept_sigs = Vec::with_capacity(self.bft.threshold);
+            for sig in checkpoint_sigs {
+                if !self.committee.contains(&sig.validator_id) {
+                    continue;
+                }
+                if valid_signers.contains(&sig.validator_id) {
+                    continue;
+                }
+                if committee_verifier.verify_validator_vote(sig.validator_id, &msg, sig) {
+                    valid_signers.insert(sig.validator_id);
+                    kept_sigs.push(sig.clone());
+                }
+            }
+            if valid_signers.len() < self.bft.threshold {
+                return Err(DynamicQuorumError::CheckpointVerificationFailed(
+                    "MED-04: epoch checkpoint lacks external >= threshold committee signatures",
+                ));
+            }
+            checkpoint.quorum_signatures = kept_sigs;
+            Some(checkpoint)
+        } else {
+            None
+        };
+
+        // Commit staged balances & spent nullifiers atomically after ALL checks pass.
         for (acct, bal) in staged {
             self.active_balances.insert(acct, bal);
         }
+        for nf in batch_nullifiers {
+            self.spent_transfer_nullifiers.insert(nf);
+        }
 
-        let epoch = (height - 1) / self.blocks_per_epoch;
         let prev_state_root = self.last_state_root;
-        // M-14: Hash block body and header fields with collision-resistant SHA3-256 instead of
-        // a public-key universal polynomial hash (which allowed O(1) block-body collisions).
         let mut block_hasher = crate::keccak::Sha3_256::new();
         block_hasher.update(b"VRNM_PRUNED_BLOCK_STATE_V2");
         block_hasher.update(&DOMAIN_BLOCK_STATE_ROOT.to_le_bytes());
@@ -3315,65 +3514,9 @@ impl PrunedCheckpointLedger {
 
         let mut checkpoint_created = None;
         let mut blocks_pruned_this_step = 0u64;
-
-        if height % self.blocks_per_epoch == 0 {
-            let start_height = epoch
-                .checked_mul(self.blocks_per_epoch)
-                .and_then(|v| v.checked_add(1))
-                .ok_or(DynamicQuorumError::InvalidConfig(
-                    "checkpoint start_height overflow",
-                ))?;
-            let end_height = height;
-            let prev_checkpoint_root = self
-                .checkpoints
-                .last()
-                .map(|c| c.state_root)
-                .unwrap_or(self.genesis_root);
-            // H-10: Deterministic checkpoint state_root challenge scalar (ZERO local OS RNG!).
-            let state_root_r = derive_next_epoch_beacon(
-                add_mod(prev_checkpoint_root, end_height as u128),
-                epoch,
-                &self.committee,
-            );
-            let cp_state_root = compute_checkpoint_state_root(
-                state_root_r,
-                epoch,
-                start_height,
-                end_height,
-                prev_checkpoint_root,
-                &self.committee,
-                self.bft.threshold,
-                &self.active_balances,
-            );
-
-            let mut checkpoint = EpochCheckpoint {
-                epoch,
-                start_height,
-                end_height,
-                prev_checkpoint_root,
-                state_root_r,
-                state_root: cp_state_root,
-                committee: self.committee.clone(),
-                threshold: self.bft.threshold,
-                active_accounts: self.active_balances.len(),
-                threshold_macs: Vec::with_capacity(self.bft.threshold),
-            };
-
-            let payload = checkpoint.mac_payload();
-            for &vid in self.committee.iter().take(self.bft.threshold) {
-                let (signer_key, verifier_key) = CwMacKey::generate_pair();
-                let cw_tag = signer_key.mac_elems(DOMAIN_CHECKPOINT_MAC, &payload);
-                checkpoint.threshold_macs.push(CheckpointMacShare {
-                    validator_id: vid,
-                    cw_tag,
-                });
-                self.checkpoint_verifier_keys.insert((epoch, vid), verifier_key);
-            }
-
+        if let Some(checkpoint) = verified_checkpoint {
             self.checkpoints.push(checkpoint.clone());
             checkpoint_created = Some(checkpoint);
-
-            // Automatic history pruning: retain only blocks from the latest `retention_epochs` epochs.
             let cutoff_epoch = epoch.saturating_add(1).saturating_sub(self.retention_epochs);
             let expired_heights: Vec<u64> = self
                 .retained_blocks
@@ -3397,6 +3540,49 @@ impl PrunedCheckpointLedger {
         })
     }
 
+    /// Legacy unauthenticated block entrypoint: fails closed on any non-empty transfer batch or
+    /// epoch checkpoint boundary (MED-04: use [`Self::finalize_block_authenticated`]!).
+    pub fn finalize_block(
+        &mut self,
+        proposer: ValidatorId,
+        transfers: &[BalanceTransfer],
+        body_bytes: Vec<u8>,
+    ) -> Result<BlockFinalizationResult, DynamicQuorumError> {
+        if !transfers.is_empty() {
+            return Err(DynamicQuorumError::CheckpointVerificationFailed(
+                "MED-04: unauthenticated BalanceTransfer rejected; use finalize_block_authenticated",
+            ));
+        }
+        let next_height = self
+            .current_height
+            .checked_add(1)
+            .ok_or(DynamicQuorumError::InvalidConfig("block height overflow"))?;
+        if next_height % self.blocks_per_epoch == 0 {
+            return Err(DynamicQuorumError::CheckpointVerificationFailed(
+                "MED-04: epoch checkpoint requires external committee signatures via finalize_block_authenticated",
+            ));
+        }
+        struct NoopTxVerifier;
+        impl TransferAuthVerifier for NoopTxVerifier {
+            fn verify_transfer(
+                &self,
+                _tx: &BalanceTransfer,
+                _auth_proof: &[u8],
+            ) -> Result<[u8; 32], &'static str> {
+                Err("no transfers permitted")
+            }
+        }
+        let empty_auth = crate::safety_finality::ValidatorAuthRegistry::new();
+        self.finalize_block_authenticated(
+            proposer,
+            &[],
+            body_bytes,
+            &NoopTxVerifier,
+            &[],
+            &empty_auth,
+        )
+    }
+
     /// Read an active account's current balance.
     pub fn balance_of(&self, account: AccountId) -> u128 {
         *self.active_balances.get(&account).unwrap_or(&0)
@@ -3415,6 +3601,81 @@ impl PrunedCheckpointLedger {
     /// Immutable view of the compact epoch checkpoint chain.
     pub fn checkpoints(&self) -> &[EpochCheckpoint] {
         &self.checkpoints
+    }
+
+    /// Verify the entire checkpoint chain from genesis to tip using external committee
+    /// `ConsensusAuthVerifier` (MED-04: verifies genuine distributed committee signatures!).
+    pub fn verify_checkpoint_chain_with_verifier(
+        &self,
+        committee_verifier: &dyn crate::safety_finality::ConsensusAuthVerifier,
+    ) -> Result<(), DynamicQuorumError> {
+        let mut expected_prev_root = self.genesis_root;
+        for (idx, cp) in self.checkpoints.iter().enumerate() {
+            let expected_epoch = idx as u64;
+            if cp.epoch != expected_epoch {
+                return Err(DynamicQuorumError::CheckpointVerificationFailed(
+                    "non-sequential checkpoint epoch",
+                ));
+            }
+            let expected_start = expected_epoch
+                .checked_mul(self.blocks_per_epoch)
+                .and_then(|v| v.checked_add(1))
+                .ok_or(DynamicQuorumError::CheckpointVerificationFailed(
+                    "checkpoint start height overflow",
+                ))?;
+            let expected_end = expected_epoch
+                .checked_add(1)
+                .and_then(|e| e.checked_mul(self.blocks_per_epoch))
+                .ok_or(DynamicQuorumError::CheckpointVerificationFailed(
+                    "checkpoint end height overflow",
+                ))?;
+            if cp.start_height != expected_start || cp.end_height != expected_end {
+                return Err(DynamicQuorumError::CheckpointVerificationFailed(
+                    "checkpoint height span mismatch",
+                ));
+            }
+            if cp.prev_checkpoint_root >= PRIME_P
+                || cp.state_root_r >= PRIME_P
+                || cp.state_root >= PRIME_P
+            {
+                return Err(DynamicQuorumError::CheckpointVerificationFailed(
+                    "non-canonical field element in checkpoint",
+                ));
+            }
+            if cp.prev_checkpoint_root != expected_prev_root {
+                return Err(DynamicQuorumError::CheckpointVerificationFailed(
+                    "broken checkpoint chain link",
+                ));
+            }
+            validate_coordinates(&cp.committee)?;
+            let bft = compute_bft_params(cp.committee.len())?;
+            if cp.threshold < bft.threshold || cp.threshold > cp.committee.len() {
+                return Err(DynamicQuorumError::CheckpointVerificationFailed(
+                    "checkpoint threshold below BFT safety bound",
+                ));
+            }
+
+            let msg = cp.sign_bytes();
+            let mut valid_signers = BTreeSet::new();
+            for sig in &cp.quorum_signatures {
+                if !cp.committee.contains(&sig.validator_id) {
+                    return Err(DynamicQuorumError::CheckpointVerificationFailed(
+                        "checkpoint quorum signer not in epoch committee",
+                    ));
+                }
+                if committee_verifier.verify_validator_vote(sig.validator_id, &msg, sig) {
+                    valid_signers.insert(sig.validator_id);
+                }
+            }
+            if valid_signers.len() < cp.threshold {
+                return Err(DynamicQuorumError::CheckpointVerificationFailed(
+                    "insufficient valid external committee signatures on checkpoint",
+                ));
+            }
+
+            expected_prev_root = cp.state_root;
+        }
+        Ok(())
     }
 
     /// Verify the entire checkpoint chain from genesis to tip, including:
@@ -3921,6 +4182,80 @@ mod tests {
         let mut ledger = PrunedCheckpointLedger::new(50, 1, committee.clone(), initial_balances)
             .expect("ledger init");
 
+        // MED-04: External committee OTS keys + cryptographic sender transfer authenticator.
+        let mut committee_auth = crate::safety_finality::ValidatorAuthRegistry::new();
+        let mut committee_keys = BTreeMap::new();
+        for &vid in &committee {
+            let k = crate::safety_finality::HashOtsValidatorKey::from_seed_with_height(
+                vid,
+                [(vid + 41) as u8; 32],
+                4,
+            );
+            committee_auth.register_public_key(k.public_key());
+            committee_keys.insert(vid, k);
+        }
+        struct TestTransferAuth;
+        impl TransferAuthVerifier for TestTransferAuth {
+            fn verify_transfer(
+                &self,
+                tx: &BalanceTransfer,
+                auth_proof: &[u8],
+            ) -> Result<[u8; 32], &'static str> {
+                if auth_proof.len() != 40 {
+                    return Err("invalid auth proof length");
+                }
+                let nonce = u64::from_le_bytes(auth_proof[0..8].try_into().unwrap());
+                let expected = crate::safety_finality::domain_digest_256(
+                    b"VRNM_TEST_PRUNED_TX_V1",
+                    &[
+                        &tx.from.to_le_bytes()[..],
+                        &tx.to.to_le_bytes()[..],
+                        &tx.amount.to_le_bytes()[..],
+                        &nonce.to_le_bytes()[..],
+                    ],
+                );
+                if crate::keccak::ct_eq_32(&expected, &auth_proof[8..40].try_into().unwrap()) {
+                    Ok(expected)
+                } else {
+                    Err("invalid transfer auth tag")
+                }
+            }
+        }
+        let sign_tx = |tx: BalanceTransfer, nonce: u64| -> AuthenticatedTransfer {
+            let tag = crate::safety_finality::domain_digest_256(
+                b"VRNM_TEST_PRUNED_TX_V1",
+                &[
+                    &tx.from.to_le_bytes()[..],
+                    &tx.to.to_le_bytes()[..],
+                    &tx.amount.to_le_bytes()[..],
+                    &nonce.to_le_bytes()[..],
+                ],
+            );
+            let mut proof = Vec::with_capacity(40);
+            proof.extend_from_slice(&nonce.to_le_bytes());
+            proof.extend_from_slice(&tag);
+            AuthenticatedTransfer {
+                transfer: tx,
+                auth_proof: proof,
+            }
+        };
+
+        // MED-04 negative check: unsigned transfer via legacy `finalize_block` MUST be rejected!
+        assert!(
+            ledger
+                .finalize_block(
+                    committee[0],
+                    &[BalanceTransfer {
+                        from: 1,
+                        to: 2,
+                        amount: 10,
+                    }],
+                    vec![0u8; 8],
+                )
+                .is_err(),
+            "MED-04: unsigned transfers must be rejected"
+        );
+
         // Maintain independent ground-truth balance tracker to verify 100% exactness after pruning.
         let mut expected_balances: BTreeMap<AccountId, u128> =
             (1..=32u64).map(|a| (a, 1_000_000u128)).collect();
@@ -3931,6 +4266,7 @@ mod tests {
             let to = (h % 32) + 1;
             let amount = (h as u128) * 10 + 7;
             let tx = BalanceTransfer { from, to, amount };
+            let atx = sign_tx(tx, h);
 
             *expected_balances.get_mut(&from).unwrap() -= amount;
             *expected_balances.get_mut(&to).unwrap() += amount;
@@ -3939,7 +4275,27 @@ mod tests {
             let body = vec![(h & 0xFF) as u8; 8 * 1024];
             let proposer = committee[((h - 1) as usize) % committee.len()];
 
-            let res = ledger.finalize_block(proposer, &[tx], body).unwrap();
+            let cp_sigs = if let Some(preview_cp) = ledger.preview_next_checkpoint(&[tx]).unwrap() {
+                let msg = preview_cp.sign_bytes();
+                committee
+                    .iter()
+                    .take(preview_cp.threshold)
+                    .map(|vid| committee_keys[vid].sign_message(&msg))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+            let res = ledger
+                .finalize_block_authenticated(
+                    proposer,
+                    &[atx],
+                    body,
+                    &TestTransferAuth,
+                    &cp_sigs,
+                    &committee_auth,
+                )
+                .unwrap();
             assert_eq!(res.height, h);
             if res.checkpoint_created.is_some() {
                 checkpoints_seen += 1;
@@ -3973,10 +4329,10 @@ mod tests {
             assert_eq!(ledger.balance_of(acct), expected);
         }
 
-        // Verify the entire 5-epoch checkpoint chain + Carter-Wegman threshold MACs + live state root!
+        // Verify the entire 5-epoch checkpoint chain + external committee signatures + live state root!
         ledger
-            .verify_checkpoint_chain()
-            .expect("all 5 epoch checkpoints and CW threshold MACs must verify");
+            .verify_checkpoint_chain_with_verifier(&committee_auth)
+            .expect("all 5 epoch checkpoints and external committee signatures must verify");
         ledger
             .verify_active_state_against_latest_checkpoint()
             .expect("live active state must match epoch 4 checkpoint root");
@@ -4662,8 +5018,44 @@ mod tests {
         let fa1 = cp_a.finalize_block(1, &[], b"b1".to_vec()).unwrap();
         let fb1 = cp_b.finalize_block(1, &[], b"b1".to_vec()).unwrap();
         assert_eq!(fa1.state_root, fb1.state_root);
-        let fa2 = cp_a.finalize_block(2, &[], b"b2".to_vec()).unwrap();
-        let fb2 = cp_b.finalize_block(2, &[], b"b2".to_vec()).unwrap();
+
+        // MED-04: Epoch-boundary checkpoint requires external committee signatures!
+        assert!(cp_a.finalize_block(2, &[], b"b2".to_vec()).is_err());
+        let mut cp_auth = crate::safety_finality::ValidatorAuthRegistry::new();
+        let mut cp_keys = BTreeMap::new();
+        for vid in 1..=4u64 {
+            let k = crate::safety_finality::HashOtsValidatorKey::from_seed_with_height(
+                vid,
+                [(vid + 90) as u8; 32],
+                4,
+            );
+            cp_auth.register_public_key(k.public_key());
+            cp_keys.insert(vid, k);
+        }
+        struct EmptyTxAuth;
+        impl TransferAuthVerifier for EmptyTxAuth {
+            fn verify_transfer(
+                &self,
+                _tx: &BalanceTransfer,
+                _auth_proof: &[u8],
+            ) -> Result<[u8; 32], &'static str> {
+                Err("empty")
+            }
+        }
+        let prev_a = cp_a.preview_next_checkpoint(&[]).unwrap().unwrap();
+        let prev_b = cp_b.preview_next_checkpoint(&[]).unwrap().unwrap();
+        assert_eq!(prev_a.state_root, prev_b.state_root);
+        let msg = prev_a.sign_bytes();
+        let sigs: Vec<_> = [1u64, 2, 3]
+            .iter()
+            .map(|vid| cp_keys[vid].sign_message(&msg))
+            .collect();
+        let fa2 = cp_a
+            .finalize_block_authenticated(2, &[], b"b2".to_vec(), &EmptyTxAuth, &sigs, &cp_auth)
+            .unwrap();
+        let fb2 = cp_b
+            .finalize_block_authenticated(2, &[], b"b2".to_vec(), &EmptyTxAuth, &sigs, &cp_auth)
+            .unwrap();
         assert_eq!(
             fa2.checkpoint_created.unwrap().state_root,
             fb2.checkpoint_created.unwrap().state_root,

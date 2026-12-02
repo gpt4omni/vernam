@@ -2679,13 +2679,9 @@ impl DiscoveredEntropySource {
     ) -> Result<CertifiedEntropyBudget, RandomnessError> {
         let (sources, est_bits) = match self {
             DiscoveredEntropySource::HardwareMixed { .. } => (2u8, 512u32),
-            DiscoveredEntropySource::OsFallback { .. } => {
-                if read_hw_rdseed64().is_some() {
-                    (2u8, 384u32)
-                } else {
-                    (1u8, 256u32)
-                }
-            }
+            // MED-11: OsFallback samples ONLY OS `/dev/urandom` inside `fill_random()` (it does
+            // NOT sample or mix `RDSEED`), so certify strictly 1 independent source (256 bits).
+            DiscoveredEntropySource::OsFallback { .. } => (1u8, 256u32),
         };
         CertifiedEntropyBudget::new_commodity_tier1(sources, est_bits, hypervisor_advisory)
     }

@@ -20,11 +20,11 @@
 //!    verified via a single blinded RLC enforcing binary one-hot constraints, while tally
 //!    accumulation is 100% linear (`mpc_add` / `mpc_scale`, 0 Beaver triples per tally addition).
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
-use crate::field::{add_mod, mul_mod, random_nonzero_field_elem, zeroize_u128};
-use crate::keccak::Sha3_256;
+use crate::field::{add_mod, mul_mod, random_nonzero_field_elem, zeroize_slice, zeroize_u128};
+use crate::keccak::{Sha3_256, ct_eq_32};
 use crate::privacy_mpc::{
     BeaverPool, DEFAULT_NUM_VALIDATORS, DEFAULT_THRESHOLD, LagrangeCache, MpcError, mpc_add,
     mpc_add_const, mpc_mul, mpc_scale, mpc_sub, mpc_sub_const, proactive_refresh_epoch_batch,
@@ -360,6 +360,12 @@ pub struct ConfidentialSwapRequest {
     pub expiry_epoch: u64,
     /// Shamir shares binding `swap_nonce` into the blinded RLC zero-check (H-17).
     pub swap_nonce_shares: Vec<u128>,
+    /// Target AMM pool identifier bound into `sender_auth_tag` (HIGH-08).
+    pub pool_id: [u8; 32],
+    /// Registered sender identifier whose key authenticates `(pool_id, swap_nonce, expiry_epoch, shares)` (HIGH-08).
+    pub sender_id: [u8; 32],
+    /// Sender cryptographic authentication tag over `(pool_id, sender_id, swap_nonce, expiry_epoch, witness_digest)` (HIGH-08).
+    pub sender_auth_tag: [u8; 32],
 }
 
 impl fmt::Debug for ConfidentialSwapRequest {
@@ -589,10 +595,15 @@ impl ConfidentialSwapRequest {
             swap_nonce,
             expiry_epoch: u64::MAX,
             swap_nonce_shares,
+            pool_id: [0u8; 32],
+            sender_id: [0u8; 32],
+            sender_auth_tag: [0u8; 32],
         })
     }
 
     /// Bind an explicit non-zero `swap_nonce` and `expiry_epoch` to this swap request (H-17).
+    /// Note: call [`Self::authenticate`] AFTER `with_replay_guard` so `sender_auth_tag` binds
+    /// the final `(pool_id, swap_nonce, expiry_epoch, swap_nonce_shares)` (HIGH-08).
     pub fn with_replay_guard(
         mut self,
         swap_nonce: u64,
@@ -612,11 +623,11 @@ impl ConfidentialSwapRequest {
         Ok(self)
     }
 
-    /// Canonical SHA3-256 nullifier over the witness shares of this swap request (H-17).
-    /// Prevents replaying a captured share payload even if `swap_nonce` is mutated.
-    pub fn request_nullifier(&self) -> [u8; 32] {
+    /// Canonical SHA3-256 digest over ALL secret-shared swap witness coordinates (including
+    /// `swap_nonce_shares`) bound under `sender_auth_tag` (HIGH-08).
+    pub fn witness_commitment(&self) -> [u8; 32] {
         let mut h = Sha3_256::new();
-        h.update(b"VRNM_AMM_SWAP_NULLIFIER_V1");
+        h.update(b"VRNM_AMM_SWAP_WITNESS_V2");
         let feed_vec = |h: &mut Sha3_256, v: &[u128]| {
             h.update(&(v.len() as u64).to_le_bytes());
             for &x in v {
@@ -627,6 +638,7 @@ impl ConfidentialSwapRequest {
         feed_vec(&mut h, &self.amount_in);
         feed_vec(&mut h, &self.amount_out);
         feed_vec(&mut h, &self.min_amount_out);
+        feed_vec(&mut h, &self.swap_nonce_shares);
         for grp in [
             &self.amount_in_minus_1_bits,
             &self.amount_out_bits,
@@ -643,6 +655,54 @@ impl ConfidentialSwapRequest {
         }
         h.finalize()
     }
+
+    /// Compute the keyed sender authentication tag binding `(pool_id, sender_id, swap_nonce,
+    /// expiry_epoch, witness_commitment)` (HIGH-08: prevents mutating `expiry_epoch`, `swap_nonce`,
+    /// `swap_nonce_shares`, or adding zero-secret shares to `direction_bit` to bypass replay!).
+    pub fn compute_sender_auth_tag(
+        &self,
+        pool_id: &[u8; 32],
+        sender_id: &[u8; 32],
+        sender_auth_key: &[u8; 32],
+    ) -> [u8; 32] {
+        let w_commit = self.witness_commitment();
+        let mut h = Sha3_256::new();
+        h.update(b"VRNM_AMM_SWAP_AUTH_V2");
+        h.update(sender_auth_key);
+        h.update(pool_id);
+        h.update(sender_id);
+        h.update(&self.swap_nonce.to_le_bytes());
+        h.update(&self.expiry_epoch.to_le_bytes());
+        h.update(&w_commit);
+        h.finalize()
+    }
+
+    /// Authenticate this swap request for `(pool_id, sender_id)` using `sender_auth_key` (HIGH-08).
+    pub fn authenticate(
+        mut self,
+        pool_id: [u8; 32],
+        sender_id: [u8; 32],
+        sender_auth_key: &[u8; 32],
+    ) -> Self {
+        self.pool_id = pool_id;
+        self.sender_id = sender_id;
+        self.sender_auth_tag = self.compute_sender_auth_tag(&pool_id, &sender_id, sender_auth_key);
+        self
+    }
+
+    /// Immutable canonical replay nullifier bound to the authenticated request commitment
+    /// `(pool_id, sender_id, swap_nonce, expiry_epoch, sender_auth_tag)` rather than malleable raw
+    /// Shamir share coordinates (HIGH-08).
+    pub fn request_nullifier(&self) -> [u8; 32] {
+        let mut h = Sha3_256::new();
+        h.update(b"VRNM_AMM_SWAP_NULLIFIER_V2");
+        h.update(&self.pool_id);
+        h.update(&self.sender_id);
+        h.update(&self.swap_nonce.to_le_bytes());
+        h.update(&self.expiry_epoch.to_le_bytes());
+        h.update(&self.sender_auth_tag);
+        h.finalize()
+    }
 }
 
 /// MEV-proof, front-run-proof dark-pool constant-product AMM over Shamir secret shares.
@@ -651,6 +711,7 @@ impl ConfidentialSwapRequest {
 /// Swaps are verified obliviously in constant-product form with trading fees and rotated every
 /// epoch via Proactive Secret Sharing.
 pub struct ConfidentialDarkPoolAmm {
+    pool_id: [u8; 32],
     cache: LagrangeCache,
     reserve_a: Vec<u128>,
     reserve_b: Vec<u128>,
@@ -658,9 +719,11 @@ pub struct ConfidentialDarkPoolAmm {
     bit_width: usize,
     pss_epoch: u64,
     swaps_executed: u64,
+    /// Registered sender authentication keys (`sender_id -> auth_key`) verified on every swap (HIGH-08).
+    registered_senders: BTreeMap<[u8; 32], [u8; 32]>,
     /// Executed swap nonces (H-17 anti-replay across swaps and PSS epochs).
     seen_swap_nonces: HashSet<u64>,
-    /// Executed witness share nullifiers (H-17 anti-replay even under nonce mutation).
+    /// Executed immutable authenticated swap nullifiers (HIGH-08).
     seen_request_digests: HashSet<[u8; 32]>,
 }
 
@@ -674,6 +737,7 @@ impl fmt::Debug for ConfidentialDarkPoolAmm {
             .field("pss_epoch", &self.pss_epoch)
             .field("swaps_executed", &self.swaps_executed)
             .field("reserves", &"<redacted>")
+            .field("registered_senders", &self.registered_senders.len())
             .finish()
     }
 }
@@ -682,6 +746,10 @@ impl Drop for ConfidentialDarkPoolAmm {
     fn drop(&mut self) {
         zeroize_u128_slice(&mut self.reserve_a);
         zeroize_u128_slice(&mut self.reserve_b);
+        for key in self.registered_senders.values_mut() {
+            zeroize_slice(key);
+        }
+        self.registered_senders.clear();
     }
 }
 
@@ -723,7 +791,13 @@ impl ConfidentialDarkPoolAmm {
         let reserve_a = split_secret(initial_a, threshold, num_validators)?;
         let reserve_b = split_secret(initial_b, threshold, num_validators)?;
 
+        let mut pool_id = [0u8; 32];
+        let p_lo = random_nonzero_field_elem();
+        let p_hi = random_nonzero_field_elem();
+        pool_id[0..16].copy_from_slice(&p_lo.to_le_bytes());
+        pool_id[16..32].copy_from_slice(&p_hi.to_le_bytes());
         Ok(Self {
+            pool_id,
             cache,
             reserve_a,
             reserve_b,
@@ -731,9 +805,22 @@ impl ConfidentialDarkPoolAmm {
             bit_width,
             pss_epoch: 1,
             swaps_executed: 0,
+            registered_senders: BTreeMap::new(),
             seen_swap_nonces: HashSet::new(),
             seen_request_digests: HashSet::new(),
         })
+    }
+
+    /// Unique pool identifier bound into authenticated [`ConfidentialSwapRequest`]s (HIGH-08).
+    #[inline]
+    pub fn pool_id(&self) -> [u8; 32] {
+        self.pool_id
+    }
+
+    /// Register a trader's secret authentication key (`sender_id -> auth_key`) so `execute_swap`
+    /// cryptographically verifies `(pool_id, swap_nonce, expiry_epoch, witness_shares)` (HIGH-08).
+    pub fn register_sender_key(&mut self, sender_id: [u8; 32], auth_key: [u8; 32]) {
+        self.registered_senders.insert(sender_id, auth_key);
     }
 
     /// Convenience constructor using default Vernam parameters: `(3, 4)` committee, `30 bps` fee,
@@ -893,8 +980,30 @@ impl ConfidentialDarkPoolAmm {
         req: &ConfidentialSwapRequest,
         pool: &mut BeaverPool,
     ) -> Result<(), MpcDefiError> {
-        // H-17: Reject zero nonce, expired swaps, replayed swap nonces, and replayed share
-        // payloads BEFORE verifying shares or consuming ANY Beaver triples.
+        // HIGH-08: Cryptographically authenticate `(pool_id, sender_id, swap_nonce, expiry_epoch,
+        // witness_shares)` against a registered sender key BEFORE checking expiry/replay or
+        // consuming ANY Beaver triples! Defeats plaintext `expiry_epoch = u64::MAX`,
+        // mutated `swap_nonce_shares`, and zero-secret re-randomization bypasses!
+        if !ct_eq_32(&req.pool_id, &self.pool_id) {
+            return Err(MpcDefiError::InvalidParameters(
+                "HIGH-08: swap request pool_id mismatch or unauthenticated request",
+            ));
+        }
+        let Some(sender_key) = self.registered_senders.get(&req.sender_id) else {
+            return Err(MpcDefiError::InvalidParameters(
+                "HIGH-08: unregistered swap sender_id; call register_sender_key + authenticate",
+            ));
+        };
+        let expected_auth =
+            req.compute_sender_auth_tag(&self.pool_id, &req.sender_id, sender_key);
+        if !ct_eq_32(&expected_auth, &req.sender_auth_tag) {
+            return Err(MpcDefiError::InvalidParameters(
+                "HIGH-08: swap sender authentication tag verification failed (tampered expiry/nonce/shares)",
+            ));
+        }
+
+        // H-17: Reject zero nonce, expired swaps, replayed swap nonces, and replayed authenticated
+        // request nullifiers BEFORE verifying shares or consuming ANY Beaver triples.
         if req.swap_nonce == 0 {
             return Err(MpcDefiError::InvalidParameters(
                 "swap_nonce must be non-zero",
@@ -2072,6 +2181,9 @@ mod tests {
     #[test]
     fn test_dark_pool_amm_both_directions_mev_proof_and_pss_refresh() {
         let mut amm = ConfidentialDarkPoolAmm::new_default(1_000_000, 2_000_000).unwrap();
+        let trader_id = [0x11u8; 32];
+        let trader_key = [0x22u8; 32];
+        amm.register_sender_key(trader_id, trader_key);
         let mut pool = BeaverPool::new_3_of_4(amm.triples_per_swap() * 4);
 
         // Verify redacted Debug never leaks reserve values.
@@ -2093,6 +2205,7 @@ mod tests {
             amm.cache().num_validators(),
         )
         .unwrap();
+        let swap_ab = swap_ab.authenticate(amm.pool_id(), trader_id, &trader_key);
 
         // Redacted Debug on swap request.
         let dbg_req = format!("{swap_ab:?}");
@@ -2145,6 +2258,7 @@ mod tests {
             amm.cache().num_validators(),
         )
         .unwrap();
+        let swap_ba = swap_ba.authenticate(amm.pool_id(), trader_id, &trader_key);
 
         assert_perfect_secrecy_below_threshold(&swap_ba.direction_bit, t, 0);
         amm.execute_swap(&swap_ba, &mut pool).unwrap();
@@ -2163,6 +2277,9 @@ mod tests {
         let mut amm =
             ConfidentialDarkPoolAmm::new(init_a, init_b, 30, 24, DEFAULT_THRESHOLD, DEFAULT_NUM_VALIDATORS)
                 .unwrap();
+        let trader_id = [0x33u8; 32];
+        let trader_key = [0x44u8; 32];
+        amm.register_sender_key(trader_id, trader_key);
         let mut pool = BeaverPool::new_3_of_4(amm.triples_per_swap() * 6);
         let t = amm.cache().threshold();
         let n = amm.cache().num_validators();
@@ -2179,6 +2296,7 @@ mod tests {
             n,
         )
         .unwrap();
+        let honest_req = honest_req.authenticate(amm.pool_id(), trader_id, &trader_key);
 
         // Attack 1: Underpaid swap (attacker claims quoted_out + 1, violating constant product).
         let cheated_out = quoted_out + 1;
@@ -2197,7 +2315,11 @@ mod tests {
             swap_nonce: 101,
             expiry_epoch: u64::MAX,
             swap_nonce_shares: split_secret(101, t, n).unwrap(),
-        };
+            pool_id: [0u8; 32],
+            sender_id: [0u8; 32],
+            sender_auth_tag: [0u8; 32],
+        }
+        .authenticate(amm.pool_id(), trader_id, &trader_key);
         assert!(matches!(
             amm.execute_swap(&underpaid, &mut pool),
             Err(MpcDefiError::InvariantViolation(_))
@@ -2221,7 +2343,11 @@ mod tests {
             swap_nonce: 102,
             expiry_epoch: u64::MAX,
             swap_nonce_shares: split_secret(102, t, n).unwrap(),
-        };
+            pool_id: [0u8; 32],
+            sender_id: [0u8; 32],
+            sender_auth_tag: [0u8; 32],
+        }
+        .authenticate(amm.pool_id(), trader_id, &trader_key);
         assert!(matches!(
             amm.execute_swap(&drain_req, &mut pool),
             Err(MpcDefiError::InvariantViolation(_))
@@ -2230,6 +2356,7 @@ mod tests {
 
         // Attack 3: Non-binary direction bit (direction_bit = 2).
         underpaid.direction_bit = split_secret(2, t, n).unwrap();
+        let underpaid = underpaid.authenticate(amm.pool_id(), trader_id, &trader_key);
         assert!(matches!(
             amm.execute_swap(&underpaid, &mut pool),
             Err(MpcDefiError::InvariantViolation(_))
@@ -2252,6 +2379,7 @@ mod tests {
         .unwrap();
         bad_slippage.min_amount_out = split_secret(quoted_out + 5, t, n).unwrap();
         bad_slippage.min_amount_out_bits = split_bits(quoted_out + 5, 24, t, n).unwrap();
+        let bad_slippage = bad_slippage.authenticate(amm.pool_id(), trader_id, &trader_key);
         assert!(matches!(
             amm.execute_swap(&bad_slippage, &mut pool),
             Err(MpcDefiError::InvariantViolation(_))
@@ -2589,8 +2717,11 @@ mod tests {
         assert!(ConfidentialDarkPoolAmm::new(10_000, 10_000, 30, 24, 2, 4).is_ok());
         assert!(ConfidentialDarkPoolAmm::new(10_000, 10_000, 30, 24, 3, 5).is_ok());
 
-        // H-17: Swap replay across PSS epochs & opposing swaps, mutated-nonce share replay, and expiry!
+        // H-17 & HIGH-08: Swap replay across PSS epochs, mutated-nonce/expiry/zero-share bypasses!
         let mut amm = ConfidentialDarkPoolAmm::new_default(1_000_000, 2_000_000).unwrap();
+        let trader_id = [0x55u8; 32];
+        let trader_key = [0x66u8; 32];
+        amm.register_sender_key(trader_id, trader_key);
         let mut pool = BeaverPool::new_3_of_4(amm.triples_per_swap() * 3);
         let t = amm.cache().threshold();
         let n = amm.cache().num_validators();
@@ -2607,7 +2738,10 @@ mod tests {
             n,
         )
         .unwrap();
-        let swap1 = swap1.with_replay_guard(42_001, 2, t, n).unwrap();
+        let swap1 = swap1
+            .with_replay_guard(42_001, 2, t, n)
+            .unwrap()
+            .authenticate(amm.pool_id(), trader_id, &trader_key);
         amm.execute_swap(&swap1, &mut pool).unwrap();
 
         // Rotate PSS epoch and try to replay the exact swap1 -> rejected BEFORE touching pool!
@@ -2619,16 +2753,25 @@ mod tests {
         );
         assert_eq!(pool.len(), pool_before);
 
-        // Even mutating swap_nonce + swap_nonce_shares on the captured share payload is blocked
-        // by request_nullifier BEFORE consuming Beaver triples!
-        let swap1_mutated = swap1.with_replay_guard(42_002, 5, t, n).unwrap();
-        assert_eq!(
-            amm.execute_swap(&swap1_mutated, &mut pool),
-            Err(MpcDefiError::SwapReplayDetected { swap_nonce: 42_002 })
+        // HIGH-08 Attack: Attacker captures `swap1`, mutates `expiry_epoch = u64::MAX`, picks a
+        // fresh `swap_nonce` + `swap_nonce_shares`, AND adds a zero-secret sharing `split_secret(0)`
+        // to `direction_bit` to attempt bypassing expiry, nonce, and nullifier guards -> REJECTED!
+        let mut forged_replay = swap1.with_replay_guard(42_002, u64::MAX, t, n).unwrap();
+        let zero_mask = split_secret(0, t, n).unwrap();
+        for (dst, &m) in forged_replay.direction_bit.iter_mut().zip(zero_mask.iter()) {
+            *dst = add_mod(*dst, m);
+        }
+        assert!(
+            matches!(
+                amm.execute_swap(&forged_replay, &mut pool),
+                Err(MpcDefiError::InvalidParameters(_))
+            ),
+            "HIGH-08: tampered expiry/nonce/zero-share replay MUST fail sender authentication"
         );
         assert_eq!(pool.len(), pool_before);
 
-        // Expired swap (expiry_epoch < current pss_epoch = 2) is rejected BEFORE consuming triples!
+        // Expired swap (expiry_epoch < current pss_epoch = 2) is rejected BEFORE consuming triples,
+        // and mutating its `expiry_epoch` to `u64::MAX` ALSO fails sender auth (HIGH-08)!
         let (ra, rb) = amm.reconstruct_reserves().unwrap();
         let (expired_swap, _) = ConfidentialSwapRequest::build_honest(
             ra,
@@ -2642,13 +2785,24 @@ mod tests {
             n,
         )
         .unwrap();
-        let expired_swap = expired_swap.with_replay_guard(42_003, 1, t, n).unwrap();
+        let mut expired_swap = expired_swap
+            .with_replay_guard(42_003, 1, t, n)
+            .unwrap()
+            .authenticate(amm.pool_id(), trader_id, &trader_key);
         assert_eq!(
             amm.execute_swap(&expired_swap, &mut pool),
             Err(MpcDefiError::SwapExpired {
                 current_epoch: 2,
                 expiry_epoch: 1
             })
+        );
+        expired_swap.expiry_epoch = u64::MAX;
+        assert!(
+            matches!(
+                amm.execute_swap(&expired_swap, &mut pool),
+                Err(MpcDefiError::InvalidParameters(_))
+            ),
+            "HIGH-08: mutating plaintext expiry_epoch on an expired swap MUST fail sender auth"
         );
         assert_eq!(pool.len(), pool_before);
     }

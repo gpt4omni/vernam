@@ -53,7 +53,7 @@ use crate::qkd::{EntropySource, OsEntropySource, QkdError};
 pub use vernam_primitives::randomness::{
     BILINEAR_TOEPLITZ_D, BILINEAR_TOEPLITZ_L, CertifiedEntropyBudget, ChshSettingCounts,
     ChshTranscript, EntropyTier, MAX_ENTROPY_RETRIES, RandomnessError, VerifiedChshReceipt,
-    extract_bilinear_toeplitz, extract_bilinear_toeplitz_default, mix_1_of_m_sources,
+    extract_bilinear_toeplitz_default, mix_1_of_m_sources,
     verify_chsh_rational,
 };
 
@@ -1620,21 +1620,33 @@ impl MultiSourceExtractor {
         }
         let contributing_physical = contributing_physical_kinds.len();
 
-        let wipe_staging = |lin: &mut Vec<Vec<u128>>, ext: &mut Vec<Vec<u128>>| {
-            for v in lin.iter_mut() {
-                zeroize_u128_slice(v);
+        struct StagingWipeGuard {
+            lin: Vec<Vec<u128>>,
+            ext: Vec<Vec<u128>>,
+        }
+        impl Drop for StagingWipeGuard {
+            fn drop(&mut self) {
+                for v in self.lin.iter_mut() {
+                    zeroize_u128_slice(v);
+                }
+                for v in self.ext.iter_mut() {
+                    zeroize_u128_slice(v);
+                }
+                self.lin.clear();
+                self.ext.clear();
             }
-            for v in ext.iter_mut() {
-                zeroize_u128_slice(v);
-            }
-            lin.clear();
-            ext.clear();
+        }
+        // HIGH-18: RAII drop guard guarantees raw harvested staging buffers are ALWAYS
+        // volatile-zeroized on EVERY return path (including early errors and unwinds).
+        let staging = StagingWipeGuard {
+            lin: x_lin_all,
+            ext: x_ext_all,
         };
 
         if contributing_total < self.config.min_healthy_sources
             || contributing_physical < self.config.min_physical_sources
         {
-            wipe_staging(&mut x_lin_all, &mut x_ext_all);
+            drop(staging);
             let detail = if failures.is_empty() {
                 "insufficient registered sources".to_string()
             } else {
@@ -1647,66 +1659,41 @@ impl MultiSourceExtractor {
             )));
         }
 
-        // Compute via Ring 4 `vernam_primitives::randomness`:
-        //   Z = mix_1_of_m_sources(X_lin) + sum_{0 <= a < b < M} extract_bilinear_toeplitz(X_ext[a], X_ext[b]) (mod P)
-        let m = x_lin_all.len();
+        // HIGH-18: Compute FULL-RANK non-cyclic bilinear-Toeplitz extractor over ALL `ext_len = d + L - 1`
+        // harvested elements (NEVER slicing `v[..d]` and NEVER substituting rank-deficient circulant
+        // shifts!):
+        //   Z[r] = sum_i X_lin[i][r] + sum_{0 <= a < b < M} sum_{c=0}^{d-1} X_ext[a][(L - 1 - r) + c] * X_ext[b][c] (mod P)
+        let m = staging.lin.len();
         let mut z = vec![0u128; l];
 
-        if l <= d {
-            let lin_sec: Vec<Vec<SecretField>> = x_lin_all
-                .iter()
-                .map(|v| v.iter().map(|&x| SecretField::reduce_from(x)).collect())
-                .collect();
-            let lin_refs: Vec<&[SecretField]> = lin_sec.iter().map(|v| v.as_slice()).collect();
-            let mut z_sec: Vec<SecretField> = (0..l).map(|_| SecretField::ZERO).collect();
-            mix_1_of_m_sources(&lin_refs, &mut z_sec).map_err(|e| {
-                HwEntropyError::InvalidResponse(format!("Ring 4 1-of-M mix failed: {e:?}"))
-            })?;
-
-            let ext_sec: Vec<Vec<SecretField>> = x_ext_all
-                .iter()
-                .map(|v| v[..d].iter().map(|&x| SecretField::reduce_from(x)).collect())
-                .collect();
-            let mut pair_out: Vec<SecretField> = (0..l).map(|_| SecretField::ZERO).collect();
+        let lin_sec: Vec<Vec<SecretField>> = staging
+            .lin
+            .iter()
+            .map(|v| v.iter().map(|&x| SecretField::reduce_from(x)).collect())
+            .collect();
+        let lin_refs: Vec<&[SecretField]> = lin_sec.iter().map(|v| v.as_slice()).collect();
+        let mut z_sec: Vec<SecretField> = (0..l).map(|_| SecretField::ZERO).collect();
+        mix_1_of_m_sources(&lin_refs, &mut z_sec).map_err(|e| {
+            HwEntropyError::InvalidResponse(format!("Ring 4 1-of-M mix failed: {e:?}"))
+        })?;
+        for r in 0..l {
+            let mut acc = z_sec[r].declassify_public().as_u128();
+            let row_offset = (l - 1) - r;
             for a in 0..m {
+                let xa_row = &staging.ext[a][row_offset..row_offset + d];
                 for b in (a + 1)..m {
-                    extract_bilinear_toeplitz(&ext_sec[a], &ext_sec[b], &[], &mut pair_out)
-                        .map_err(|e| {
-                            HwEntropyError::InvalidResponse(format!(
-                                "Ring 4 bilinear-Toeplitz extractor failed: {e:?}"
-                            ))
-                        })?;
-                    for r in 0..l {
-                        z_sec[r] = z_sec[r].add(&pair_out[r]);
+                    let xb = &staging.ext[b][..d];
+                    for c in 0..d {
+                        let prod = mul_mod(xa_row[c], xb[c]);
+                        acc = add_mod(acc, prod);
                     }
                 }
             }
-            for r in 0..l {
-                z[r] = z_sec[r].declassify_public().as_u128();
-            }
-        } else {
-            for r in 0..l {
-                let mut acc = 0u128;
-                for x_lin in x_lin_all.iter() {
-                    acc = add_mod(acc, x_lin[r]);
-                }
-                let row_offset = (l - 1) - r;
-                for a in 0..m {
-                    let xa_row = &x_ext_all[a][row_offset..row_offset + d];
-                    for b in (a + 1)..m {
-                        let xb = &x_ext_all[b];
-                        for c in 0..d {
-                            let prod = mul_mod(xa_row[c], xb[c]);
-                            acc = add_mod(acc, prod);
-                        }
-                    }
-                }
-                z[r] = acc;
-                zeroize_u128(&mut acc);
-            }
+            z[r] = acc;
+            zeroize_u128(&mut acc);
         }
 
-        wipe_staging(&mut x_lin_all, &mut x_ext_all);
+        drop(staging);
         self.total_blocks_extracted = self.total_blocks_extracted.saturating_add(1);
         Ok(z)
     }

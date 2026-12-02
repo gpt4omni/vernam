@@ -722,13 +722,18 @@ impl TokenomicsEngine {
         Self::new(TokenomicsConfig::default()).expect("default config is always valid")
     }
 
-    /// Mint genesis liquid supply (strictly bounded by `MAX_SUPPLY`).
+    /// Mint genesis liquid supply (strictly restricted to epoch 0 before any epoch minting,
+    /// and strictly bounded by `max_cumulative_supply_at_epoch(0)` / `MAX_SUPPLY`, HIGH-04).
     pub fn mint_genesis_supply(&mut self, amount: u64) -> Result<(), TokenomicsError> {
+        if self.current_epoch != 0 || self.minted_in_current_epoch > 0 {
+            return Err(TokenomicsError::SupplyCapExceeded);
+        }
+        let cap = max_cumulative_supply_at_epoch(self.current_epoch).min(MAX_SUPPLY);
         let new_minted = self
             .total_minted
             .checked_add(amount)
             .ok_or(TokenomicsError::SupplyCapExceeded)?;
-        if new_minted > MAX_SUPPLY {
+        if new_minted > cap {
             return Err(TokenomicsError::SupplyCapExceeded);
         }
         let new_circ = self
@@ -1221,10 +1226,14 @@ impl TokenomicsEngine {
         if requested_amount == 0 || requested_amount > remaining_epoch_budget {
             return Err(TokenomicsError::SupplyCapExceeded);
         }
+        let cap = max_cumulative_supply_at_epoch(self.current_epoch);
         let new_minted = self
             .total_minted
             .checked_add(requested_amount)
             .ok_or(TokenomicsError::SupplyCapExceeded)?;
+        if new_minted > cap {
+            return Err(TokenomicsError::SupplyCapExceeded);
+        }
         let new_circ = self
             .circulating_supply
             .checked_add(requested_amount)
@@ -1450,6 +1459,8 @@ impl TokenomicsEngine {
 
         if !eligible.is_empty() {
             let scheduled = smooth_epoch_reward(epoch).saturating_sub(self.minted_in_current_epoch);
+            let supply_cap = max_cumulative_supply_at_epoch(epoch);
+            let supply_headroom = supply_cap.saturating_sub(self.total_minted);
             let remaining_u64_headroom = u64::MAX.saturating_sub(self.total_minted);
             let circ_headroom = u64::MAX.saturating_sub(self.circulating_supply);
             let fee_headroom = u64::MAX.saturating_sub(self.pending_fee_rewards);
@@ -1457,6 +1468,7 @@ impl TokenomicsEngine {
                 .saturating_sub(self.total_validator_rewards)
                 .saturating_sub(self.pending_fee_rewards);
             subsidy_minted = scheduled
+                .min(supply_headroom)
                 .min(remaining_u64_headroom)
                 .min(circ_headroom)
                 .min(fee_headroom)
@@ -2544,10 +2556,22 @@ mod tests {
             )
             .unwrap();
 
-        // Epoch 0 mints exact smooth_epoch_reward(0) = 50 VRNM with exact conservation!
+        // HIGH-04: Epoch 0 has only 10 VRNM headroom below MAX_SUPPLY, so settle_epoch MUST clamp
+        // subsidy_minted to 10 VRNM (never exceeding max_cumulative_supply_at_epoch(0) == MAX_SUPPLY!).
         let settlement = engine.settle_epoch();
-        assert_eq!(settlement.subsidy_minted, INITIAL_EPOCH_REWARD);
+        assert_eq!(settlement.subsidy_minted, 10 * VERN_PER_VRNM);
+        assert_eq!(engine.total_minted(), MAX_SUPPLY);
         engine.check_invariants().unwrap();
+        // Genesis minting after epoch 0 MUST be rejected (HIGH-04)!
+        assert_eq!(
+            engine.mint_genesis_supply(1),
+            Err(TokenomicsError::SupplyCapExceeded)
+        );
+        // PoP mining payout exceeding max_cumulative_supply_at_epoch MUST be rejected (HIGH-04)!
+        assert_eq!(
+            engine.mint_pop_mining_payout(1),
+            Err(TokenomicsError::SupplyCapExceeded)
+        );
 
         // Advance to tail era: perpetual 0.5 VRNM tail emission continues cleanly.
         engine.current_epoch = SMOOTH_TAIL_REACHED_EPOCH;

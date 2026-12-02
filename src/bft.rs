@@ -1294,6 +1294,9 @@ struct RoundState {
     proposed_block: Option<TxBatchBlock>,
     prepare_votes: BTreeMap<[u8; 16], BTreeSet<u32>>,
     prepare_voter_tag: BTreeMap<u32, [u8; 16]>,
+    /// Verified transferable `VotePhase::Prepare` signatures collected per `block_tag` so
+    /// standalone `BftValidator::try_enter_commit` mints a genuine `locked_prepare_qc` (MED-03).
+    prepare_qc_sigs: BTreeMap<[u8; 16], BTreeMap<u32, crate::safety_finality::ValidatorVoteSig>>,
     commit_votes: BTreeMap<[u8; 16], BTreeSet<u32>>,
     commit_voter_tag: BTreeMap<u32, [u8; 16]>,
     prepared_tag: Option<[u8; 16]>,
@@ -1314,6 +1317,7 @@ impl RoundState {
         self.proposed_block = None;
         self.prepare_votes.clear();
         self.prepare_voter_tag.clear();
+        self.prepare_qc_sigs.clear();
         self.commit_votes.clear();
         self.commit_voter_tag.clear();
         self.prepared_tag = None;
@@ -1681,6 +1685,14 @@ impl BftValidator {
         }
         if let Some((auth_proofs, verifier, spent_nullifiers)) = tx_auth {
             self.verify_batch_tx_auth(&block.txs, auth_proofs, verifier, spent_nullifiers)?;
+        } else if !block.txs.is_empty() {
+            // HIGH-14: Never execute non-empty unauthenticated BinaryTx batches on public
+            // `on_pre_prepare`; callers MUST supply cryptographic sender proofs via
+            // `on_pre_prepare_authenticated`!
+            return Err(BftError::InvalidTransaction {
+                index: 0,
+                reason: "HIGH-14: unauthenticated BinaryTx batch rejected; use on_pre_prepare_authenticated",
+            });
         }
         if !self.seal_deck.verify_and_consume_block_seal(height, view, &block)? {
             return Err(BftError::InvalidBlockSeal { height, view });
@@ -1776,8 +1788,78 @@ impl BftValidator {
         })
     }
 
+    /// Construct the canonical `VotePhase::Prepare` [`BlockHeader`] for `block` used in
+    /// transferable Prepare QCs (MED-03: shared between standalone `BftValidator` and `BftCluster`).
+    pub fn build_prepare_qc_header(block: &TxBatchBlock) -> crate::safety_finality::BlockHeader {
+        let mut prev_header_hash = [0u8; 32];
+        prev_header_hash[..16].copy_from_slice(&block.prev_tag);
+        crate::safety_finality::BlockHeader {
+            shard_id: 0,
+            height: block.height,
+            epoch: 0,
+            view: block.view,
+            proposer_id: block.leader_id as u64,
+            prev_header_hash,
+            tx_root: block.content_digest(),
+            state_root: [0u8; 32],
+            validator_set_root: [0u8; 32],
+            nullifier_root: [0u8; 32],
+            total_minted: 0,
+            total_burned: 0,
+            circulating_supply: 0,
+            timestamp_secs: block.height,
+        }
+    }
+
+    /// Sign a transferable `VotePhase::Prepare` vote for `block` using `key` (MED-03).
+    pub fn sign_prepare_qc_vote(
+        block: &TxBatchBlock,
+        key: &crate::safety_finality::HashOtsValidatorKey,
+    ) -> Result<crate::safety_finality::ValidatorVoteSig, BftError> {
+        let hdr = Self::build_prepare_qc_header(block);
+        let msg = hdr.vote_sign_bytes(VotePhase::Prepare);
+        key.try_sign_message(&msg)
+            .map_err(|_| BftError::InvalidEncoding("Prepare QC OTS signing key exhausted"))
+    }
+
+    /// Verify and record a peer's transferable `VotePhase::Prepare` signature for `block` so
+    /// standalone `BftValidator::try_enter_commit` automatically assembles `locked_prepare_qc`
+    /// without needing an external test harness (MED-03).
+    pub fn on_prepare_qc_signature(
+        &mut self,
+        block: &TxBatchBlock,
+        sig: crate::safety_finality::ValidatorVoteSig,
+        verifier: &dyn crate::safety_finality::ConsensusAuthVerifier,
+    ) -> Result<(), BftError> {
+        if !self.online {
+            return Err(BftError::ValidatorOffline(self.id));
+        }
+        if block.height != self.next_height() || block.view != self.current_view {
+            return Err(BftError::InvalidEncoding(
+                "Prepare QC signature height/view mismatch",
+            ));
+        }
+        let voter_u32 = u32::try_from(sig.validator_id)
+            .map_err(|_| BftError::UnknownValidator(u32::MAX))?;
+        if (voter_u32 as usize) >= self.config.num_validators {
+            return Err(BftError::UnknownValidator(voter_u32));
+        }
+        let hdr = Self::build_prepare_qc_header(block);
+        let msg = hdr.vote_sign_bytes(VotePhase::Prepare);
+        if !verifier.verify_validator_vote(sig.validator_id, &msg, &sig) {
+            return Err(BftError::InvalidMac);
+        }
+        self.round
+            .prepare_qc_sigs
+            .entry(block.block_tag)
+            .or_default()
+            .insert(voter_u32, sig);
+        Ok(())
+    }
+
     /// Check if this validator has collected `>= 2f + 1` equal `Prepare` votes for its locked
-    /// proposal; if so, transition to Prepared and broadcast pairwise authenticated `Commit` frames.
+    /// proposal; if so, transition to Prepared, automatically assemble a transferable Prepare QC
+    /// if `>= 2f + 1` Prepare signatures were received (MED-03), and broadcast `Commit` frames.
     pub fn try_enter_commit(&mut self, online_peers: &[u32]) -> Result<Vec<WireFrame>, BftError> {
         if !self.online {
             return Err(BftError::ValidatorOffline(self.id));
@@ -1820,6 +1902,21 @@ impl BftValidator {
         self.locked_block_tag = Some(tag);
         if let Some(ref prop) = self.round.proposed_block {
             self.locked_content_digest = Some(prop.content_digest());
+            // MED-03: Automatically assemble transferable Prepare QC inside standalone BftValidator
+            // whenever >= quorum verified Prepare signatures have been collected!
+            if let Some(sig_map) = self.round.prepare_qc_sigs.get(&tag)
+                && sig_map.len() >= self.config.quorum()
+            {
+                let prep_hdr = Self::build_prepare_qc_header(prop);
+                let prep_qc = QuorumCertificate {
+                    height: prep_hdr.height,
+                    view: prep_hdr.view,
+                    header_hash: prep_hdr.header_hash(),
+                    phase: VotePhase::Prepare,
+                    signatures: sig_map.values().cloned().collect(),
+                };
+                self.locked_prepare_qc = Some((prep_hdr, prep_qc));
+            }
         }
         self.round
             .commit_votes
@@ -2759,15 +2856,23 @@ impl BftCluster {
         Ok(())
     }
 
-    /// Run a complete 2-phase BFT round (`PrePrepare -> Prepare -> Commit`) for a batch of
-    /// [`BinaryTx`] transactions across all online validators.
+    /// Run a complete 2-phase BFT round (`PrePrepare -> Prepare -> Commit`) for an empty heartbeat
+    /// batch across all online validators.
     ///
-    /// If the scheduled leader `leader = (height + view) % N` is offline, automatically runs
-    /// authenticated `ViewChange` rounds to rotate to the next online leader!
+    /// **HIGH-14 Security Gate:** Non-empty `BinaryTx` batches MUST carry per-transaction
+    /// cryptographic sender authentication via [`Self::propose_and_finalize_authenticated_batch`].
+    /// Calling `propose_and_finalize_batch` with `!txs.is_empty()` fails closed with
+    /// `BftError::InvalidTransaction`.
     pub fn propose_and_finalize_batch(
         &mut self,
         txs: Vec<BinaryTx>,
     ) -> Result<BlockCertificate, BftError> {
+        if !txs.is_empty() {
+            return Err(BftError::InvalidTransaction {
+                index: 0,
+                reason: "HIGH-14: unauthenticated propose_and_finalize_batch rejected for non-empty batches; use propose_and_finalize_authenticated_batch",
+            });
+        }
         let online = self.online_ids();
         if online.len() < self.config.quorum() {
             return Err(BftError::QuorumNotReached {
@@ -3071,6 +3176,54 @@ impl BftCluster {
                 .insert(leader_id);
         }
 
+        #[cfg(test)]
+        struct EquivTestTxVerifier;
+        #[cfg(test)]
+        impl TxAuthVerifier for EquivTestTxVerifier {
+            fn verify_tx_auth(
+                &self,
+                tx_bytes: &[u8],
+                pk: &[u8],
+                sig: &[u8],
+            ) -> Result<Digest32, String> {
+                let expected = crate::safety_finality::domain_digest_256(
+                    b"VRNM_TEST_BFT_AUTH_V1",
+                    &[pk, tx_bytes],
+                );
+                if sig.len() == 32 && crate::keccak::ct_eq_32(&expected, &sig.try_into().unwrap()) {
+                    Ok(expected)
+                } else {
+                    Err("invalid test auth sig".to_string())
+                }
+            }
+        }
+        let sign_equiv_batch = |cluster: &mut BftCluster, txs: &[BinaryTx]| -> Vec<(Vec<u8>, Vec<u8>)> {
+            let mut out = Vec::with_capacity(txs.len());
+            for tx in txs {
+                let pk = tx.sender_id.to_le_bytes().to_vec();
+                cluster.register_account_pubkey(tx.sender_id, pk.clone());
+                let raw = tx.to_bytes();
+                let sig = crate::safety_finality::domain_digest_256(
+                    b"VRNM_TEST_BFT_AUTH_V1",
+                    &[&pk[..], &raw[..]],
+                )
+                .to_vec();
+                out.push((pk, sig));
+            }
+            out
+        };
+        let owned_a = sign_equiv_batch(self, &block_a.txs);
+        let owned_b = sign_equiv_batch(self, &block_b.txs);
+        let proofs_a: Vec<(&[u8], &[u8])> = owned_a
+            .iter()
+            .map(|(p, s)| (p.as_slice(), s.as_slice()))
+            .collect();
+        let proofs_b: Vec<(&[u8], &[u8])> = owned_b
+            .iter()
+            .map(|(p, s)| (p.as_slice(), s.as_slice()))
+            .collect();
+        let empty_nulls = BTreeSet::new();
+
         for &target in group_a {
             if target == leader_id {
                 continue;
@@ -3096,8 +3249,14 @@ impl BftCluster {
             )?;
             prepare_frames.push(leader_prep);
 
-            let follower_preps = self.validators[target as usize]
-                .on_pre_prepare(&pp_frame, block_a.clone(), &online)?;
+            let follower_preps = self.validators[target as usize].on_pre_prepare_authenticated(
+                &pp_frame,
+                block_a.clone(),
+                &proofs_a,
+                &EquivTestTxVerifier,
+                &empty_nulls,
+                &online,
+            )?;
             prepare_frames.extend(follower_preps);
         }
 
@@ -3126,8 +3285,14 @@ impl BftCluster {
             )?;
             prepare_frames.push(leader_prep);
 
-            let follower_preps = self.validators[target as usize]
-                .on_pre_prepare(&pp_frame, block_b.clone(), &online)?;
+            let follower_preps = self.validators[target as usize].on_pre_prepare_authenticated(
+                &pp_frame,
+                block_b.clone(),
+                &proofs_b,
+                &EquivTestTxVerifier,
+                &empty_nulls,
+                &online,
+            )?;
             prepare_frames.extend(follower_preps);
         }
 
@@ -3498,6 +3663,83 @@ mod tests {
         balances
     }
 
+    struct DeterministicTestTxAuth;
+    impl TxAuthVerifier for DeterministicTestTxAuth {
+        fn verify_tx_auth(
+            &self,
+            tx_bytes: &[u8],
+            pk: &[u8],
+            sig: &[u8],
+        ) -> Result<Digest32, String> {
+            let expected = crate::safety_finality::domain_digest_256(
+                b"VRNM_TEST_BFT_AUTH_V1",
+                &[pk, tx_bytes],
+            );
+            if sig.len() == 32 && crate::keccak::ct_eq_32(&expected, &sig.try_into().unwrap()) {
+                Ok(expected)
+            } else {
+                Err("invalid test tx auth".to_string())
+            }
+        }
+    }
+
+    fn sign_test_txs(cluster: &mut BftCluster, txs: &[BinaryTx]) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut out = Vec::with_capacity(txs.len());
+        for tx in txs {
+            let pk = tx.sender_id.to_le_bytes().to_vec();
+            cluster.register_account_pubkey(tx.sender_id, pk.clone());
+            let raw = tx.to_bytes();
+            let sig = crate::safety_finality::domain_digest_256(
+                b"VRNM_TEST_BFT_AUTH_V1",
+                &[&pk[..], &raw[..]],
+            )
+            .to_vec();
+            out.push((pk, sig));
+        }
+        out
+    }
+
+    fn propose_auth_test_batch(
+        cluster: &mut BftCluster,
+        txs: Vec<BinaryTx>,
+    ) -> Result<BlockCertificate, BftError> {
+        let owned = sign_test_txs(cluster, &txs);
+        let refs: Vec<(&[u8], &[u8])> = owned
+            .iter()
+            .map(|(p, s)| (p.as_slice(), s.as_slice()))
+            .collect();
+        let mut spent = BTreeSet::new();
+        cluster.propose_and_finalize_authenticated_batch(
+            txs,
+            &refs,
+            &DeterministicTestTxAuth,
+            &mut spent,
+        )
+    }
+
+    fn on_pre_prepare_auth_test(
+        cluster: &mut BftCluster,
+        target: usize,
+        frame: &WireFrame,
+        block: TxBatchBlock,
+        online: &[u32],
+    ) -> Result<Vec<WireFrame>, BftError> {
+        let owned = sign_test_txs(cluster, &block.txs);
+        let refs: Vec<(&[u8], &[u8])> = owned
+            .iter()
+            .map(|(p, s)| (p.as_slice(), s.as_slice()))
+            .collect();
+        let spent = BTreeSet::new();
+        cluster.validators[target].on_pre_prepare_authenticated(
+            frame,
+            block,
+            &refs,
+            &DeterministicTestTxAuth,
+            &spent,
+            online,
+        )
+    }
+
     #[test]
     fn test_binary_tx_roundtrip_and_cw_streaming_equivalence() {
         let tx = BinaryTx::new(7, 42, 123_456_789_012, 999, 55);
@@ -3598,7 +3840,7 @@ mod tests {
         }
         let total_moved: u64 = batch.iter().map(|tx| tx.amount).sum();
 
-        let cert = cluster.propose_and_finalize_batch(batch).unwrap();
+        let cert = propose_auth_test_batch(&mut cluster, batch).unwrap();
         assert_eq!(cert.height, 1);
         assert_eq!(cert.view, 0);
         assert_eq!(cert.leader_id, 1); // leader = height % 4 = 1
@@ -3653,13 +3895,13 @@ mod tests {
         cluster.execute_view_change(1).unwrap();
         let conflicting_batch = vec![BinaryTx::new(0, 3, 25_000, 10, 10)];
         assert!(matches!(
-            cluster.propose_and_finalize_batch(conflicting_batch),
+            propose_auth_test_batch(&mut cluster, conflicting_batch),
             Err(BftError::ConflictingPrePrepare { height: 1, view: 1 })
         ));
 
         // Re-proposing the locked `batch_b` at view 1 finalizes cleanly with 100% safety!
         let locked_batch_b = vec![BinaryTx::new(0, 2, 50_000, 1, 1)];
-        let cert = cluster.propose_and_finalize_batch(locked_batch_b).unwrap();
+        let cert = propose_auth_test_batch(&mut cluster, locked_batch_b).unwrap();
         assert_eq!(cert.height, 1);
         assert_eq!(cert.view, 1);
         assert_eq!(cert.leader_id, 2);
@@ -3683,7 +3925,7 @@ mod tests {
             BinaryTx::new(0, 1, 1_000, 1, 1),
             BinaryTx::new(2, 3, 2_500, 1, 1),
         ];
-        let c1 = cluster.propose_and_finalize_batch(b1).unwrap();
+        let c1 = propose_auth_test_batch(&mut cluster, b1).unwrap();
         assert_eq!(c1.height, 1);
         assert_eq!(c1.view, 0);
         assert_eq!(c1.commit_voters, vec![0, 1, 2]);
@@ -3692,13 +3934,13 @@ mod tests {
             BinaryTx::new(1, 4, 3_000, 2, 2),
             BinaryTx::new(5, 6, 4_000, 2, 2),
         ];
-        let c2 = cluster.propose_and_finalize_batch(b2).unwrap();
+        let c2 = propose_auth_test_batch(&mut cluster, b2).unwrap();
         assert_eq!(c2.height, 2);
         assert_eq!(c2.view, 0);
         assert_eq!(c2.commit_voters, vec![0, 1, 2]);
 
         let b3 = vec![BinaryTx::new(4, 7, 500, 3, 3)];
-        let c3 = cluster.propose_and_finalize_batch(b3).unwrap();
+        let c3 = propose_auth_test_batch(&mut cluster, b3).unwrap();
         assert_eq!(c3.height, 3);
         assert_eq!(c3.view, 1); // Rotated automatically past offline leader V3!
         assert_eq!(c3.leader_id, 0);
@@ -3721,7 +3963,7 @@ mod tests {
 
         // V3 can immediately participate in block 4 as a full equal validator!
         let b4 = vec![BinaryTx::new(7, 0, 500, 4, 4)];
-        let c4 = cluster.propose_and_finalize_batch(b4).unwrap();
+        let c4 = propose_auth_test_batch(&mut cluster, b4).unwrap();
         assert_eq!(c4.height, 4);
         assert_eq!(c4.commit_voters, vec![0, 1, 2, 3]);
         assert_eq!(cluster.validators[3].ledger, cluster.validators[0].ledger);
@@ -3739,7 +3981,7 @@ mod tests {
         cluster.set_online(6, false).unwrap();
 
         let txs = vec![BinaryTx::new(0, 1, 7_777, 1, 1)];
-        let cert = cluster.propose_and_finalize_batch(txs).unwrap();
+        let cert = propose_auth_test_batch(&mut cluster, txs).unwrap();
         assert_eq!(cert.height, 1);
         assert_eq!(cert.commit_voters.len(), 5);
 
@@ -3915,8 +4157,7 @@ mod tests {
             .leader_propose(batch_locked.clone(), &online)
             .unwrap();
         for f in &pp_frames {
-            let fp = cluster.validators[f.to as usize]
-                .on_pre_prepare(f, block0.clone(), &online)
+            let fp = on_pre_prepare_auth_test(&mut cluster, f.to as usize, f, block0.clone(), &online)
                 .unwrap();
             prep_frames.extend(fp);
         }
@@ -4017,12 +4258,12 @@ mod tests {
             page_id: 0,
         }];
         assert!(matches!(
-            cluster.propose_and_finalize_batch(conflicting_batch),
+            propose_auth_test_batch(&mut cluster, conflicting_batch),
             Err(BftError::ConflictingPrePrepare { height: 1, view: 4 })
         ));
 
         // Proposing the EXACT locked batch at view 4 commits cleanly!
-        let cert = cluster.propose_and_finalize_batch(batch_locked).unwrap();
+        let cert = propose_auth_test_batch(&mut cluster, batch_locked).unwrap();
         assert_eq!(cert.height, 1);
         assert_eq!(cert.view, 4);
         cluster.sync_validator_from_quorum(3).unwrap();
@@ -4148,8 +4389,7 @@ mod tests {
                     } else {
                         tx_b
                     };
-                    let locked_cert = cluster
-                        .propose_and_finalize_batch(locked_txs)
+                    let locked_cert = propose_auth_test_batch(&mut cluster, locked_txs)
                         .expect("locked batch from equivocation round must finalize safely");
                     expected_height += 1;
                     next_page_nonce[0] += 1;
@@ -4237,8 +4477,7 @@ mod tests {
             }
 
             let view_before = cluster.validators[ref_id].current_view;
-            let cert = cluster
-                .propose_and_finalize_batch(batch)
+            let cert = propose_auth_test_batch(&mut cluster, batch)
                 .expect("honest quorum must finalize batch even under leader crashes/attacks");
 
             // Invariant (c): strictly monotonic height, valid view progression.
@@ -4301,8 +4540,7 @@ mod tests {
         let mut cluster = BftCluster::new(config, balances, 32, 16, 4);
         for h in 1..=550u64 {
             let tx = BinaryTx::new(1, 2, 10, h, h);
-            let cert = cluster
-                .propose_and_finalize_batch(vec![tx])
+            let cert = propose_auth_test_batch(&mut cluster, vec![tx])
                 .expect("epoch-renewable BFT must never halt past block 512");
             assert_eq!(cert.height, h);
         }
@@ -4697,14 +4935,12 @@ mod tests {
         for f in &pp_frames {
             if f.to == 1 {
                 prep_frames.extend(
-                    cluster.validators[1]
-                        .on_pre_prepare(f, block_b.clone(), &online_init)
+                    on_pre_prepare_auth_test(&mut cluster, 1, f, block_b.clone(), &online_init)
                         .unwrap(),
                 );
             } else if f.to == 0 {
                 prep_frames.extend(
-                    cluster.validators[0]
-                        .on_pre_prepare(f, block_b.clone(), &online_init)
+                    on_pre_prepare_auth_test(&mut cluster, 0, f, block_b.clone(), &online_init)
                         .unwrap(),
                 );
             }
@@ -4735,7 +4971,7 @@ mod tests {
             "H-11: unlocked leader V2 MUST adopt V1's lock via transferable Prepare QC"
         );
         // Now cluster finalizes B cleanly in view 1 without deadlock!
-        let cert = cluster.propose_and_finalize_batch(vec![tx_b]).unwrap();
+        let cert = propose_auth_test_batch(&mut cluster, vec![tx_b]).unwrap();
         assert_eq!(cert.height, 1);
 
         // 2. H-11: WebOfTrustRegistry admission_quorum MUST scale dynamically with verified_humans.len()
@@ -4834,8 +5070,7 @@ mod tests {
         for f in &pp_frames {
             if f.to == 1 {
                 prep_frames.extend(
-                    cluster.validators[1]
-                        .on_pre_prepare(f, block_b.clone(), &online_all)
+                    on_pre_prepare_auth_test(&mut cluster, 1, f, block_b.clone(), &online_all)
                         .unwrap(),
                 );
             }
@@ -4875,7 +5110,7 @@ mod tests {
 
         // Finalize block 1 on {0, 2, 3} while V1 is offline, then sync V1 from quorum and verify
         // V1's stale height-1 `locked_prepare_qc` is cleared on sync!
-        cluster.propose_and_finalize_batch(vec![tx]).unwrap();
+        propose_auth_test_batch(&mut cluster, vec![tx]).unwrap();
         assert!(cluster.validators[1].locked_prepare_qc().is_some());
         cluster.validators[1].online = true;
         let synced = cluster.sync_validator_from_quorum(1).unwrap();
@@ -4903,7 +5138,7 @@ mod tests {
             nonce: 1,
             page_id: 1,
         };
-        cluster.propose_and_finalize_batch(vec![tx]).unwrap();
+        propose_auth_test_batch(&mut cluster, vec![tx]).unwrap();
         // Byzantine peer V0 lies about its height (u64::MAX), and V5 has exhausted outbound deck to V6.
         cluster.validators[0].ledger.height = u64::MAX;
         if let Some(deck) = cluster.validators[5].outbound_links.get_mut(&6) {
@@ -4959,6 +5194,62 @@ mod tests {
             counter.0.load(Ordering::SeqCst),
             0,
             "M-19: forged leader WireFrame MUST NOT invoke TxAuthVerifier or burn USS shares"
+        );
+    }
+
+    #[test]
+    fn test_high14_and_med03_unauthenticated_entrypoints_rejected_and_standalone_prepare_qc() {
+        // HIGH-14: Public `propose_and_finalize_batch` and `on_pre_prepare` MUST fail closed on
+        // non-empty unauthenticated BinaryTx batches!
+        let mut cluster = BftCluster::new(BftConfig::default(), initial_test_balances(), 64, 8, 8);
+        let tx = BinaryTx::new(0, 1, 5_000, 1, 1);
+        assert!(matches!(
+            cluster.propose_and_finalize_batch(vec![tx]),
+            Err(BftError::InvalidTransaction { index: 0, .. })
+        ));
+        let online = vec![0u32, 1, 2, 3];
+        let leader = cluster.config.leader_for(1, 0);
+        let (block, pp_frames, _) = cluster.validators[leader as usize]
+            .leader_propose(vec![tx], &online)
+            .unwrap();
+        let f_target = pp_frames.iter().find(|f| f.to != leader).unwrap();
+        assert!(matches!(
+            cluster.validators[f_target.to as usize].on_pre_prepare(f_target, block.clone(), &online),
+            Err(BftError::InvalidTransaction { index: 0, .. })
+        ));
+
+        // MED-03: Standalone `BftValidator::try_enter_commit` MUST automatically mint and attach
+        // `locked_prepare_qc` once >= 2f + 1 Prepare signatures are received via
+        // `on_prepare_qc_signature`, preventing ViewChange lock-transfer deadlock under f faults!
+        let mut cluster2 = BftCluster::new(BftConfig::default(), initial_test_balances(), 64, 8, 8);
+        let leader2 = cluster2.config.leader_for(1, 0);
+        let (block2, pp2, mut prep2) = cluster2.validators[leader2 as usize]
+            .leader_propose(vec![tx], &online)
+            .unwrap();
+        for f in &pp2 {
+            prep2.extend(
+                on_pre_prepare_auth_test(&mut cluster2, f.to as usize, f, block2.clone(), &online)
+                    .unwrap(),
+            );
+        }
+        for f in &prep2 {
+            let _ = cluster2.validators[f.to as usize].on_prepare_frame(f);
+        }
+        // Distribute 3 (= 2f + 1) genuine Prepare QC signatures to standalone V0.
+        let sigs: Vec<_> = [0usize, 1, 2]
+            .iter()
+            .map(|&i| BftValidator::sign_prepare_qc_vote(&block2, &cluster2.consensus_keys[i]).unwrap())
+            .collect();
+        for sig in sigs {
+            cluster2.validators[0]
+                .on_prepare_qc_signature(&block2, sig, &cluster2.consensus_auth)
+                .unwrap();
+        }
+        assert!(cluster2.validators[0].locked_prepare_qc().is_none());
+        let _ = cluster2.validators[0].try_enter_commit(&online).unwrap();
+        assert!(
+            cluster2.validators[0].locked_prepare_qc().is_some(),
+            "MED-03: standalone try_enter_commit MUST automatically build locked_prepare_qc"
         );
     }
 }
