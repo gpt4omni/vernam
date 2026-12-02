@@ -31,8 +31,9 @@ use crate::safety_finality::{ConsensusAuthVerifier, ValidatorVoteSig};
 use crate::simd_field::{horner_stride8_batch_f127, precompute_r_pows_8};
 use crate::tokenomics::ValidatorId;
 
-/// Exact wire size of a [`ShardCheckpointHeader`] (128 bytes with full 32-byte `da_root`, M-12).
-pub const SHARD_CHECKPOINT_HEADER_LEN: usize = 128;
+/// Exact wire size of a [`ShardCheckpointHeader`] (176 bytes with full 32-byte `prev_root`,
+/// `new_root`, `delta_cw_digest`, and `da_root`, C-05, H-16).
+pub const SHARD_CHECKPOINT_HEADER_LEN: usize = 176;
 
 /// Exact wire size of one [`AccountNetDelta`] (`4 B account_id + 16 B i128 = 20 B`).
 pub const ACCOUNT_NET_DELTA_WIRE_LEN: usize = 20;
@@ -45,6 +46,12 @@ pub const MAX_ABS_NET_DELTA: i128 = 1i128 << 100;
 
 /// Maximum permitted RS-DA payload size in bytes (16 MiB) to prevent allocation DoS.
 pub const MAX_DA_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum teleport time-to-live in epochs (`expiry_epoch <= src_epoch + MAX_TELEPORT_TTL`, C-06).
+pub const MAX_TELEPORT_TTL: u64 = 128;
+
+/// Maximum outbox Merkle proof depth for teleport receipts (M-14).
+pub const MAX_TELEPORT_MERKLE_DEPTH: usize = 32;
 
 /// Errors returned by the Fractal WAN Mesh, Homomorphic Netter, RS-DA, and Teleport layer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,8 +85,9 @@ impl std::error::Error for FractalMeshError {}
 // 1. Exact 112-Byte `ShardCheckpointHeader` & `HomomorphicDeltaNetter`
 // ============================================================================
 
-/// Compact **128-byte** global beacon checkpoint emitted by an autonomous shard after netting
-/// an epoch burst (full 32-byte collision-resistant SHA3-256 `da_root`, M-12).
+/// Compact **176-byte** global beacon checkpoint emitted by an autonomous shard after netting
+/// an epoch burst (full 32-byte collision-resistant SHA3-256 `prev_root`, `new_root`,
+/// `delta_cw_digest`, and `da_root`, C-05, H-16).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ShardCheckpointHeader {
     pub shard_id: u16,
@@ -89,16 +97,16 @@ pub struct ShardCheckpointHeader {
     pub net_delta_count: u32,
     pub da_k: u16,
     pub da_n: u16,
-    pub prev_root: [u8; 16],
-    pub new_root: [u8; 16],
-    pub delta_cw_digest: [u8; 16],
+    pub prev_root: [u8; 32],
+    pub new_root: [u8; 32],
+    pub delta_cw_digest: [u8; 32],
     pub rlc_proof_tag: [u8; 16],
     pub da_root: [u8; 32],
     pub supply_zero_tag: [u8; 8],
 }
 
 impl ShardCheckpointHeader {
-    /// Zero-allocation exact 128-byte little-endian serialization.
+    /// Zero-allocation exact 176-byte little-endian serialization.
     pub fn to_bytes(&self) -> [u8; SHARD_CHECKPOINT_HEADER_LEN] {
         let mut out = [0u8; SHARD_CHECKPOINT_HEADER_LEN];
         out[0..2].copy_from_slice(&self.shard_id.to_le_bytes());
@@ -108,25 +116,25 @@ impl ShardCheckpointHeader {
         out[16..20].copy_from_slice(&self.net_delta_count.to_le_bytes());
         out[20..22].copy_from_slice(&self.da_k.to_le_bytes());
         out[22..24].copy_from_slice(&self.da_n.to_le_bytes());
-        out[24..40].copy_from_slice(&self.prev_root);
-        out[40..56].copy_from_slice(&self.new_root);
-        out[56..72].copy_from_slice(&self.delta_cw_digest);
-        out[72..88].copy_from_slice(&self.rlc_proof_tag);
-        out[88..120].copy_from_slice(&self.da_root);
-        out[120..128].copy_from_slice(&self.supply_zero_tag);
+        out[24..56].copy_from_slice(&self.prev_root);
+        out[56..88].copy_from_slice(&self.new_root);
+        out[88..120].copy_from_slice(&self.delta_cw_digest);
+        out[120..136].copy_from_slice(&self.rlc_proof_tag);
+        out[136..168].copy_from_slice(&self.da_root);
+        out[168..176].copy_from_slice(&self.supply_zero_tag);
         out
     }
 
     /// Domain-separated signing message for validator quorum attestation of this checkpoint.
     pub fn signing_bytes(&self) -> [u8; 32] {
-        sha3_256_domain(b"VRNM_SHARD_CHECKPOINT_V3", &self.to_bytes())
+        sha3_256_domain(b"VRNM_SHARD_CHECKPOINT_V4", &self.to_bytes())
     }
 
-    /// Decode from an exact 128-byte slice.
+    /// Decode from an exact 176-byte slice.
     pub fn from_bytes(b: &[u8]) -> Result<Self, FractalMeshError> {
         if b.len() != SHARD_CHECKPOINT_HEADER_LEN {
             return Err(FractalMeshError::InvalidCheckpointHeader(
-                "expected exact 128-byte ShardCheckpointHeader",
+                "expected exact 176-byte ShardCheckpointHeader",
             ));
         }
         Ok(Self {
@@ -137,14 +145,30 @@ impl ShardCheckpointHeader {
             net_delta_count: u32::from_le_bytes(b[16..20].try_into().unwrap()),
             da_k: u16::from_le_bytes(b[20..22].try_into().unwrap()),
             da_n: u16::from_le_bytes(b[22..24].try_into().unwrap()),
-            prev_root: b[24..40].try_into().unwrap(),
-            new_root: b[40..56].try_into().unwrap(),
-            delta_cw_digest: b[56..72].try_into().unwrap(),
-            rlc_proof_tag: b[72..88].try_into().unwrap(),
-            da_root: b[88..120].try_into().unwrap(),
-            supply_zero_tag: b[120..128].try_into().unwrap(),
+            prev_root: b[24..56].try_into().unwrap(),
+            new_root: b[56..88].try_into().unwrap(),
+            delta_cw_digest: b[88..120].try_into().unwrap(),
+            rlc_proof_tag: b[120..136].try_into().unwrap(),
+            da_root: b[136..168].try_into().unwrap(),
+            supply_zero_tag: b[168..176].try_into().unwrap(),
         })
     }
+}
+
+/// Deterministically derive the post-commit RLC challenge `gamma in [2, PRIME_P - 1]` from a
+/// committed [`ShardCheckpointHeader`] transcript (C-05: never trust an unbound attacker `gamma`!).
+pub fn derive_shard_rlc_gamma(header: &ShardCheckpointHeader) -> u128 {
+    let mut buf = Vec::with_capacity(120);
+    buf.extend_from_slice(&header.shard_id.to_le_bytes());
+    buf.extend_from_slice(&header.epoch.to_le_bytes());
+    buf.extend_from_slice(&header.tx_count.to_le_bytes());
+    buf.extend_from_slice(&header.net_delta_count.to_le_bytes());
+    buf.extend_from_slice(&header.prev_root);
+    buf.extend_from_slice(&header.delta_cw_digest);
+    buf.extend_from_slice(&header.da_root);
+    let h = sha3_256_domain(b"VRNM_SHARD_RLC_GAMMA_V3", &buf);
+    let g = reduce(u128::from_le_bytes(h[0..16].try_into().unwrap()) & ((1u128 << 127) - 1));
+    if g < 2 { 2 } else { g }
 }
 
 /// Net state change for one active account after homomorphic epoch netting.
@@ -171,6 +195,22 @@ pub struct NettedEpochPackage {
 pub struct HomomorphicDeltaNetter;
 
 impl HomomorphicDeltaNetter {
+    /// Checked conversion of a signed `i128` delta into canonical `F_(2^127 - 1)` rejecting
+    /// `|delta| >= PRIME_P` (C-05: eliminates `i128::MAX == PRIME_P` equivalence!).
+    #[inline]
+    pub fn signed_to_field_checked(delta: i128) -> Result<u128, FractalMeshError> {
+        if delta.unsigned_abs() >= PRIME_P {
+            return Err(FractalMeshError::SupplyConservationViolation {
+                net_sum_mod_p: reduce(delta.unsigned_abs()),
+            });
+        }
+        if delta >= 0 {
+            Ok(delta as u128)
+        } else {
+            Ok(sub_mod(0, delta.unsigned_abs()))
+        }
+    }
+
     /// Convert a signed `i128` delta into canonical `F_(2^127 - 1)`.
     #[inline]
     pub fn signed_to_field(delta: i128) -> u128 {
@@ -181,14 +221,37 @@ impl HomomorphicDeltaNetter {
         }
     }
 
+    /// Collision-resistant 32-byte `SHA3-256` commitment over exact canonical signed `i128`
+    /// `(account_id, net_delta)` encodings (C-05: replaces unkeyed linear Horner digest!).
+    pub fn compute_deltas_digest(deltas: &[AccountNetDelta]) -> [u8; 32] {
+        let mut buf = Vec::with_capacity(8 + deltas.len() * ACCOUNT_NET_DELTA_WIRE_LEN);
+        buf.extend_from_slice(&(deltas.len() as u64).to_le_bytes());
+        for d in deltas {
+            buf.extend_from_slice(&d.account_id.to_le_bytes());
+            buf.extend_from_slice(&d.net_delta.to_le_bytes());
+        }
+        sha3_256_domain(b"VRNM_SHARD_DELTAS_SHA3_V3", &buf)
+    }
+
+    /// Deterministic 32-byte shard `state_commit` chaining `prev_root` and `delta_digest` (H-16).
+    pub fn compute_state_commit(prev_root: &[u8; 32], delta_digest: &[u8; 32]) -> [u8; 32] {
+        let mut buf = [0u8; 64];
+        buf[0..32].copy_from_slice(prev_root);
+        buf[32..64].copy_from_slice(delta_digest);
+        sha3_256_domain(b"VRNM_SHARD_STATE_COMMIT_V3", &buf)
+    }
+
+    /// Empty teleport outbox Merkle root (used when an epoch emits zero outgoing teleports, H-16).
+    pub fn empty_outbox_root() -> [u8; 32] {
+        build_teleport_merkle_tree(&[]).0
+    }
+
     /// Encode full 64-bit `(sender, recipient, amount)` tuples into canonical `< PRIME_P` limbs
     /// without dropping any bits of `amounts[i]`.
     fn encode_raw_batch_limbs(senders: &[u32], recipients: &[u32], amounts: &[u64]) -> Vec<u128> {
         let n = senders.len();
         let mut raw_limbs = Vec::with_capacity(n * 2);
         for i in 0..n {
-            // w0 packs sender (32b) | recipient (32b) = 64 bits (< 2^64 < PRIME_P).
-            // w1 packs full 64-bit amount = 64 bits (< 2^64 < PRIME_P).
             let w0 = (senders[i] as u128) | ((recipients[i] as u128) << 32);
             let w1 = amounts[i] as u128;
             raw_limbs.push(w0);
@@ -197,39 +260,41 @@ impl HomomorphicDeltaNetter {
         raw_limbs
     }
 
-    /// Compute the deterministic 8-byte `supply_zero_tag` binding `new_root`, `rlc_proof_tag`,
-    /// `net_delta_count`, and `tx_count`.
+    /// Compute the deterministic 8-byte `supply_zero_tag` binding full 32-byte `new_root`,
+    /// `rlc_proof_tag`, `net_delta_count`, and `tx_count`.
     fn compute_supply_zero_tag(
-        new_root: &[u8; 16],
+        new_root: &[u8; 32],
         rlc_proof_tag: &[u8; 16],
         net_delta_count: u32,
         tx_count: u32,
     ) -> [u8; 8] {
-        let mut msg = [0u8; 40];
-        msg[0..16].copy_from_slice(new_root);
-        msg[16..32].copy_from_slice(rlc_proof_tag);
-        msg[32..36].copy_from_slice(&net_delta_count.to_le_bytes());
-        msg[36..40].copy_from_slice(&tx_count.to_le_bytes());
-        let d = sha3_256_domain(b"VRNM_SHARD_SUPPLY_ZERO_V2", &msg);
+        let mut msg = [0u8; 56];
+        msg[0..32].copy_from_slice(new_root);
+        msg[32..48].copy_from_slice(rlc_proof_tag);
+        msg[48..52].copy_from_slice(&net_delta_count.to_le_bytes());
+        msg[52..56].copy_from_slice(&tx_count.to_le_bytes());
+        let d = sha3_256_domain(b"VRNM_SHARD_SUPPLY_ZERO_V3", &msg);
         let mut tag = [0u8; 8];
         tag.copy_from_slice(&d[0..8]);
         tag
     }
 
     /// Fold `(senders, recipients, amounts)` into a verified zero-sum [`NettedEpochPackage`]
-    /// with a 128-byte [`ShardCheckpointHeader`]. Enforces `amounts[i] > 0` and
-    /// `senders[i] != recipients[i]` (C-10).
-    pub fn net_epoch_batch(
+    /// with a 176-byte [`ShardCheckpointHeader`] unified with `AtomicShardTeleportNode` via
+    /// `outbox_root` (C-05, H-16).
+    #[allow(clippy::too_many_arguments)]
+    pub fn net_epoch_batch_with_outbox(
         shard_id: u16,
         epoch: u64,
-        prev_root: [u8; 16],
+        prev_root: [u8; 32],
+        outbox_root: [u8; 32],
         da_k: u16,
         da_n: u16,
         da_root: [u8; 32],
         senders: &[u32],
         recipients: &[u32],
         amounts: &[u64],
-        rlc_gamma: u128,
+        _legacy_gamma_unused: u128,
     ) -> Result<NettedEpochPackage, FractalMeshError> {
         let n = senders.len();
         if recipients.len() != n || amounts.len() != n {
@@ -240,12 +305,6 @@ impl HomomorphicDeltaNetter {
         let tx_count_u32 = u32::try_from(n).map_err(|_| {
             FractalMeshError::InvalidParameters("tx_count exceeds u32::MAX")
         })?;
-        let gamma = reduce(rlc_gamma);
-        if gamma == 0 {
-            return Err(FractalMeshError::InvalidParameters(
-                "rlc_gamma must be non-zero mod PRIME_P",
-            ));
-        }
 
         let mut net_map: BTreeMap<u32, i128> = BTreeMap::new();
         for i in 0..n {
@@ -276,7 +335,6 @@ impl HomomorphicDeltaNetter {
 
         // Drop zero-net accounts and verify BOTH exact integer zero-sum in Z and mod PRIME_P.
         let mut deltas = Vec::with_capacity(net_map.len());
-        let mut delta_limbs = Vec::with_capacity(net_map.len() * 2);
         let mut supply_sum_f = 0u128;
         let mut exact_int_sum: i128 = 0;
 
@@ -284,7 +342,7 @@ impl HomomorphicDeltaNetter {
             if d == 0 {
                 continue;
             }
-            if d.unsigned_abs() > (MAX_ABS_NET_DELTA as u128) {
+            if d.unsigned_abs() > (MAX_ABS_NET_DELTA as u128) || d.unsigned_abs() >= PRIME_P {
                 return Err(FractalMeshError::SupplyConservationViolation {
                     net_sum_mod_p: Self::signed_to_field(d),
                 });
@@ -292,14 +350,12 @@ impl HomomorphicDeltaNetter {
             exact_int_sum = exact_int_sum
                 .checked_add(d)
                 .ok_or(FractalMeshError::ArithmeticOverflow("exact net delta sum overflow"))?;
-            let df = Self::signed_to_field(d);
+            let df = Self::signed_to_field_checked(d)?;
             supply_sum_f = add_mod(supply_sum_f, df);
             deltas.push(AccountNetDelta {
                 account_id: acct,
                 net_delta: d,
             });
-            delta_limbs.push(acct as u128);
-            delta_limbs.push(df);
         }
 
         if exact_int_sum != 0 || !ct_eq_u128(supply_sum_f, 0) {
@@ -316,23 +372,13 @@ impl HomomorphicDeltaNetter {
             FractalMeshError::InvalidParameters("net_delta_count exceeds u32::MAX")
         })?;
 
-        let (pows, g8) = precompute_r_pows_8(gamma);
-        let raw_rlc = horner_stride8_batch_f127(&raw_limbs, &pows, g8);
-        let delta_digest = horner_stride8_batch_f127(&delta_limbs, &pows, g8);
+        // C-05 & H-16: Collision-resistant 32-byte SHA3-256 delta digest + unified 32-byte
+        // `new_root = commit_state_and_outbox(compute_state_commit(prev_root, delta_digest), outbox_root)`!
+        let delta_digest = Self::compute_deltas_digest(&deltas);
+        let state_commit = Self::compute_state_commit(&prev_root, &delta_digest);
+        let new_root = AtomicShardTeleportNode::commit_state_and_outbox(&state_commit, &outbox_root);
 
-        let prev_f = reduce(u128::from_le_bytes(prev_root));
-        let new_root_f = add_mod(mul_mod(prev_f, gamma), delta_digest);
-        let rlc_proof = add_mod(mul_mod(raw_rlc, gamma), delta_digest);
-        let new_root_bytes = new_root_f.to_le_bytes();
-        let rlc_proof_bytes = rlc_proof.to_le_bytes();
-        let supply_zero_tag = Self::compute_supply_zero_tag(
-            &new_root_bytes,
-            &rlc_proof_bytes,
-            net_delta_count_u32,
-            tx_count_u32,
-        );
-
-        let header = ShardCheckpointHeader {
+        let mut header = ShardCheckpointHeader {
             shard_id,
             flags: 1,
             tx_count: tx_count_u32,
@@ -341,12 +387,27 @@ impl HomomorphicDeltaNetter {
             da_k,
             da_n,
             prev_root,
-            new_root: new_root_bytes,
-            delta_cw_digest: delta_digest.to_le_bytes(),
-            rlc_proof_tag: rlc_proof_bytes,
+            new_root,
+            delta_cw_digest: delta_digest,
+            rlc_proof_tag: [0u8; 16],
             da_root,
-            supply_zero_tag,
+            supply_zero_tag: [0u8; 8],
         };
+        // C-05: Deterministically derive `gamma` from the committed header transcript!
+        let gamma = derive_shard_rlc_gamma(&header);
+        let (pows, g8) = precompute_r_pows_8(gamma);
+        let raw_rlc = horner_stride8_batch_f127(&raw_limbs, &pows, g8);
+        let digest_f = reduce(u128::from_le_bytes(delta_digest[0..16].try_into().unwrap()));
+        let rlc_proof = add_mod(mul_mod(raw_rlc, gamma), digest_f);
+        let rlc_proof_bytes = rlc_proof.to_le_bytes();
+        let supply_zero_tag = Self::compute_supply_zero_tag(
+            &new_root,
+            &rlc_proof_bytes,
+            net_delta_count_u32,
+            tx_count_u32,
+        );
+        header.rlc_proof_tag = rlc_proof_bytes;
+        header.supply_zero_tag = supply_zero_tag;
 
         let raw_tx_bytes = n * 16;
         let netted_delta_bytes =
@@ -366,22 +427,46 @@ impl HomomorphicDeltaNetter {
         })
     }
 
-    /// Verify that a received [`ShardCheckpointHeader`] + `deltas` satisfies:
+    /// Fold `(senders, recipients, amounts)` into a verified zero-sum [`NettedEpochPackage`]
+    /// using the canonical empty outbox root.
+    #[allow(clippy::too_many_arguments)]
+    pub fn net_epoch_batch(
+        shard_id: u16,
+        epoch: u64,
+        prev_root: [u8; 32],
+        da_k: u16,
+        da_n: u16,
+        da_root: [u8; 32],
+        senders: &[u32],
+        recipients: &[u32],
+        amounts: &[u64],
+        rlc_gamma: u128,
+    ) -> Result<NettedEpochPackage, FractalMeshError> {
+        Self::net_epoch_batch_with_outbox(
+            shard_id,
+            epoch,
+            prev_root,
+            Self::empty_outbox_root(),
+            da_k,
+            da_n,
+            da_root,
+            senders,
+            recipients,
+            amounts,
+            rlc_gamma,
+        )
+    }
+
+    /// Verify that a received [`ShardCheckpointHeader`] + `deltas` + `outbox_root` satisfies:
     /// 1. Exact count match (`deltas.len() == header.net_delta_count`).
     /// 2. Strictly sorted unique `account_id`s with non-zero bounded `|net_delta| <= MAX_ABS_NET_DELTA`.
     /// 3. Exact signed integer zero-sum conservation in Z (`exact_int_sum == 0`, preventing mod-P wraparound).
-    /// 4. Exact `delta_cw_digest`, `new_root`, and `supply_zero_tag` commitment match.
-    pub fn verify_netted_deltas(
+    /// 4. Exact 32-byte SHA3-256 `delta_cw_digest`, unified 32-byte `new_root`, and `supply_zero_tag`.
+    pub fn verify_netted_deltas_with_outbox(
         header: &ShardCheckpointHeader,
         deltas: &[AccountNetDelta],
-        rlc_gamma: u128,
+        outbox_root: &[u8; 32],
     ) -> Result<(), FractalMeshError> {
-        let gamma = reduce(rlc_gamma);
-        if gamma == 0 {
-            return Err(FractalMeshError::InvalidParameters(
-                "rlc_gamma must be non-zero mod PRIME_P",
-            ));
-        }
         if deltas.len() != header.net_delta_count as usize {
             return Err(FractalMeshError::InvalidCheckpointHeader(
                 "deltas length does not match header.net_delta_count",
@@ -390,7 +475,6 @@ impl HomomorphicDeltaNetter {
 
         let mut supply_sum = 0u128;
         let mut exact_int_sum: i128 = 0;
-        let mut limbs = Vec::with_capacity(deltas.len() * 2);
         let mut prev_acct: Option<u32> = None;
 
         for d in deltas {
@@ -408,7 +492,9 @@ impl HomomorphicDeltaNetter {
                     "zero net_delta entry is not canonical",
                 ));
             }
-            if d.net_delta.unsigned_abs() > (MAX_ABS_NET_DELTA as u128) {
+            if d.net_delta.unsigned_abs() > (MAX_ABS_NET_DELTA as u128)
+                || d.net_delta.unsigned_abs() >= PRIME_P
+            {
                 return Err(FractalMeshError::SupplyConservationViolation {
                     net_sum_mod_p: Self::signed_to_field(d.net_delta),
                 });
@@ -419,10 +505,8 @@ impl HomomorphicDeltaNetter {
                 },
             )?;
 
-            let df = Self::signed_to_field(d.net_delta);
+            let df = Self::signed_to_field_checked(d.net_delta)?;
             supply_sum = add_mod(supply_sum, df);
-            limbs.push(d.account_id as u128);
-            limbs.push(df);
         }
 
         if exact_int_sum != 0 || !ct_eq_u128(supply_sum, 0) {
@@ -435,16 +519,16 @@ impl HomomorphicDeltaNetter {
             });
         }
 
-        let (pows, g8) = precompute_r_pows_8(gamma);
-        let digest = horner_stride8_batch_f127(&limbs, &pows, g8);
-        if !ct_eq_16(&digest.to_le_bytes(), &header.delta_cw_digest) {
+        let digest = Self::compute_deltas_digest(deltas);
+        if !ct_eq_bytes(&digest, &header.delta_cw_digest) {
             return Err(FractalMeshError::InvalidCheckpointHeader(
                 "delta_cw_digest mismatch",
             ));
         }
-        let prev_f = reduce(u128::from_le_bytes(header.prev_root));
-        let expected_root = add_mod(mul_mod(prev_f, gamma), digest).to_le_bytes();
-        if !ct_eq_16(&expected_root, &header.new_root) {
+        let state_commit = Self::compute_state_commit(&header.prev_root, &digest);
+        let expected_root =
+            AtomicShardTeleportNode::commit_state_and_outbox(&state_commit, outbox_root);
+        if !ct_eq_bytes(&expected_root, &header.new_root) {
             return Err(FractalMeshError::InvalidCheckpointHeader(
                 "new_root chain mismatch",
             ));
@@ -463,26 +547,33 @@ impl HomomorphicDeltaNetter {
         Ok(())
     }
 
+    /// Verify netted deltas assuming the canonical empty outbox root.
+    pub fn verify_netted_deltas(
+        header: &ShardCheckpointHeader,
+        deltas: &[AccountNetDelta],
+        _legacy_gamma_unused: u128,
+    ) -> Result<(), FractalMeshError> {
+        Self::verify_netted_deltas_with_outbox(header, deltas, &Self::empty_outbox_root())
+    }
+
     /// Verify netted deltas AND recompute exact 1-to-1 per-account net deltas from the raw
     /// transaction batch (enforcing `amounts[i] > 0`, `senders[i] != recipients[i]`, exact
-    /// element-wise equivalence with `deltas`, and `rlc_proof_tag` match, C-10).
+    /// element-wise equivalence with `deltas`, and deterministic `rlc_proof_tag` match, C-05, C-10).
     pub fn verify_netted_deltas_with_raw_batch(
         header: &ShardCheckpointHeader,
         deltas: &[AccountNetDelta],
         senders: &[u32],
         recipients: &[u32],
         amounts: &[u64],
-        rlc_gamma: u128,
+        _legacy_gamma_unused: u128,
     ) -> Result<(), FractalMeshError> {
-        Self::verify_netted_deltas(header, deltas, rlc_gamma)?;
+        Self::verify_netted_deltas(header, deltas, 0)?;
         let n = senders.len();
         if recipients.len() != n || amounts.len() != n || n != header.tx_count as usize {
             return Err(FractalMeshError::InvalidCheckpointHeader(
                 "raw batch length mismatch",
             ));
         }
-        // C-10: Deterministically re-aggregate raw transactions into a sorted BTreeMap and verify
-        // exact 1-to-1 equality with `deltas` (blocks balance-stealing zero-sum delta forgery!).
         let mut net_map: BTreeMap<u32, i128> = BTreeMap::new();
         for i in 0..n {
             if amounts[i] == 0 {
@@ -519,12 +610,14 @@ impl HomomorphicDeltaNetter {
             ));
         }
 
-        let gamma = reduce(rlc_gamma);
+        let gamma = derive_shard_rlc_gamma(header);
         let (pows, g8) = precompute_r_pows_8(gamma);
         let raw_limbs = Self::encode_raw_batch_limbs(senders, recipients, amounts);
         let raw_rlc = horner_stride8_batch_f127(&raw_limbs, &pows, g8);
-        let digest = reduce(u128::from_le_bytes(header.delta_cw_digest));
-        let expected_rlc_proof = add_mod(mul_mod(raw_rlc, gamma), digest).to_le_bytes();
+        let digest_f = reduce(u128::from_le_bytes(
+            header.delta_cw_digest[0..16].try_into().unwrap(),
+        ));
+        let expected_rlc_proof = add_mod(mul_mod(raw_rlc, gamma), digest_f).to_le_bytes();
         if !ct_eq_16(&expected_rlc_proof, &header.rlc_proof_tag) {
             return Err(FractalMeshError::InvalidCheckpointHeader(
                 "rlc_proof_tag mismatch against raw batch",
@@ -533,19 +626,19 @@ impl HomomorphicDeltaNetter {
         Ok(())
     }
 
-    /// Verify a validator quorum (`>= 2f+1` unique committee members) signed `header`.
+    /// Verify a validator quorum (`>= quorum` unique committee members) signed `header`.
     pub fn verify_checkpoint_quorum(
         header: &ShardCheckpointHeader,
         votes: &[(ValidatorId, ValidatorVoteSig)],
         committee: &BTreeSet<ValidatorId>,
         verifier: &dyn ConsensusAuthVerifier,
     ) -> Result<(), FractalMeshError> {
-        if committee.is_empty() {
+        if committee.len() < 4 {
             return Err(FractalMeshError::InvalidCheckpointHeader(
-                "empty validator committee",
+                "validator committee must contain >= 4 distinct validators",
             ));
         }
-        let quorum = (2 * committee.len()) / 3 + 1;
+        let quorum = crate::safety_finality::bft_quorum_size(committee.len());
         let msg = header.signing_bytes();
         let mut valid_signers: BTreeSet<ValidatorId> = BTreeSet::new();
         for (vid, sig) in votes {
@@ -692,10 +785,27 @@ impl RsErasureDa {
         })
     }
 
+    /// Checked encoder enforcing `data.len() <= MAX_DA_PAYLOAD_BYTES` (M-13).
+    pub fn try_encode_bytes_merkle(
+        &self,
+        data: &[u8],
+    ) -> Result<(Vec<RsDaShred>, [u8; 32]), FractalMeshError> {
+        if data.len() > MAX_DA_PAYLOAD_BYTES {
+            return Err(FractalMeshError::InvalidParameters(
+                "DA payload exceeds MAX_DA_PAYLOAD_BYTES",
+            ));
+        }
+        Ok(self.encode_bytes_merkle(data))
+    }
+
     /// Encode arbitrary byte data into `n` systematic + parity [`RsDaShred`]s with per-shred
     /// SHA3-256 Merkle proofs and the full 32-byte SHA3-256 `da_root`.
     pub fn encode_bytes_merkle(&self, data: &[u8]) -> (Vec<RsDaShred>, [u8; 32]) {
-        let mut symbols = Vec::with_capacity((data.len() + 14) / 15 + self.k);
+        assert!(
+            data.len() <= MAX_DA_PAYLOAD_BYTES,
+            "DA payload exceeds MAX_DA_PAYLOAD_BYTES"
+        );
+        let mut symbols = Vec::with_capacity(data.len().div_ceil(15) + 1 + self.k);
         symbols.push(data.len() as u128);
         for chunk in data.chunks(15) {
             let mut buf = [0u8; 16];
@@ -759,8 +869,23 @@ impl RsErasureDa {
 
     /// Verify a single shred's SHA3-256 Merkle inclusion proof against a 32-byte `da_root`
     /// (O(log n) DAS light-client verification).
+    /// M-13: Enforces non-empty columns (`cols > 0`), `MAX_DA_PAYLOAD_BYTES` column bound BEFORE
+    /// allocating/hashing, and strict canonical `< PRIME_P` symbols so light clients and full
+    /// nodes agree 100%!
     pub fn verify_shred_inclusion(&self, shred: &RsDaShred, expected_da_root: &[u8; 32]) -> bool {
-        if shred.index == 0 || shred.index > self.n {
+        if shred.index == 0 || shred.index > self.n || shred.symbols.is_empty() {
+            return false;
+        }
+        let max_allowed_symbols = (MAX_DA_PAYLOAD_BYTES / 15) + self.k + 2;
+        if shred
+            .symbols
+            .len()
+            .checked_mul(self.k)
+            .is_none_or(|tot| tot > max_allowed_symbols)
+        {
+            return false;
+        }
+        if shred.symbols.iter().any(|&s| s >= PRIME_P) {
             return false;
         }
         let expected_depth = self.n.next_power_of_two().trailing_zeros() as usize;
@@ -784,6 +909,12 @@ impl RsErasureDa {
             });
         }
         let cols = shreds[0].symbols.len();
+        // M-13: Reject cols == 0 (eliminates dual empty encoding!) and bound total_symbols upfront.
+        if cols == 0 {
+            return Err(FractalMeshError::InvalidDaProof(
+                "shred symbols cannot be empty (cols == 0)",
+            ));
+        }
         // M-12: Bound total_symbols BEFORE allocating Lagrange matrices / systematic_rows / symbols
         // so oversized untrusted shreds cannot trigger OOM/CPU DoS before MAX_DA_PAYLOAD_BYTES check!
         let total_symbols = cols
@@ -1022,9 +1153,10 @@ impl RsErasureDa {
     }
 
     /// Calculate theoretical DAS withholding-evasion probability `(k / n)^num_samples`
-    /// when a malicious committee hides more than `(n - k)` shreds.
+    /// when a malicious committee hides more than `(n - k)` shreds (M-13: clamps exponent safely).
     pub fn das_evasion_probability(&self, num_samples: usize) -> f64 {
-        ((self.k as f64) / (self.n as f64)).powi(num_samples as i32)
+        let exp = num_samples.min(i32::MAX as usize) as i32;
+        ((self.k as f64) / (self.n as f64)).powi(exp)
     }
 }
 
@@ -1112,14 +1244,15 @@ impl ShardDeltaFraudProof {
     }
 
     /// Cryptographically verify that `bad_header` genuinely commits to `sample_deltas`
-    /// (matching `delta_cw_digest` and `net_delta_count`) AND that `sample_deltas` violates
-    /// exact integer zero-sum conservation! This prevents an attacker from submitting forged
-    /// `sample_deltas` against an honest `ShardCheckpointHeader`.
+    /// via full 32-byte collision-resistant SHA3-256 `delta_cw_digest` (C-05: eliminates both
+    /// `i128::MAX == PRIME_P` equivalence and unkeyed Horner preimage forgery!) AND that
+    /// `sample_deltas` violates exact integer zero-sum conservation or delta bounds!
     pub fn verify_fraud(&self, rlc_gamma: u128) -> Result<(), FractalMeshError> {
+        let derived_gamma = derive_shard_rlc_gamma(&self.bad_header);
         let gamma = reduce(rlc_gamma);
-        if gamma == 0 {
+        if gamma != derived_gamma {
             return Err(FractalMeshError::InvalidParameters(
-                "rlc_gamma must be non-zero mod PRIME_P",
+                "rlc_gamma does not match deterministic committed header transcript",
             ));
         }
         if self.sample_deltas.len() != self.bad_header.net_delta_count as usize {
@@ -1127,13 +1260,29 @@ impl ShardDeltaFraudProof {
                 "fraud proof must supply all deltas committed by bad_header.net_delta_count",
             ));
         }
-        let mut limbs = Vec::with_capacity(self.sample_deltas.len() * 2);
+        let digest = HomomorphicDeltaNetter::compute_deltas_digest(&self.sample_deltas);
+        if !ct_eq_bytes(&digest, &self.bad_header.delta_cw_digest) {
+            return Err(FractalMeshError::InvalidCheckpointHeader(
+                "fraud proof sample_deltas do not match SHA3-256 bad_header.delta_cw_digest",
+            ));
+        }
         let mut exact_sum: i128 = 0;
         let mut overflowed = false;
         let mut out_of_bound = false;
         let mut supply_sum_f = 0u128;
+        let mut prev_acct: Option<u32> = None;
+        let mut non_canonical_order = false;
         for d in &self.sample_deltas {
-            if d.net_delta.unsigned_abs() > (MAX_ABS_NET_DELTA as u128) {
+            if let Some(prev) = prev_acct {
+                if d.account_id <= prev {
+                    non_canonical_order = true;
+                }
+            }
+            prev_acct = Some(d.account_id);
+            if d.net_delta == 0
+                || d.net_delta.unsigned_abs() > (MAX_ABS_NET_DELTA as u128)
+                || d.net_delta.unsigned_abs() >= PRIME_P
+            {
                 out_of_bound = true;
             }
             match exact_sum.checked_add(d.net_delta) {
@@ -1142,17 +1291,13 @@ impl ShardDeltaFraudProof {
             }
             let df = HomomorphicDeltaNetter::signed_to_field(d.net_delta);
             supply_sum_f = add_mod(supply_sum_f, df);
-            limbs.push(d.account_id as u128);
-            limbs.push(df);
         }
-        let (pows, g8) = precompute_r_pows_8(gamma);
-        let digest = horner_stride8_batch_f127(&limbs, &pows, g8);
-        if !ct_eq_16(&digest.to_le_bytes(), &self.bad_header.delta_cw_digest) {
-            return Err(FractalMeshError::InvalidCheckpointHeader(
-                "fraud proof sample_deltas do not match bad_header.delta_cw_digest",
-            ));
-        }
-        if exact_sum == 0 && !overflowed && !out_of_bound && supply_sum_f == 0 {
+        if exact_sum == 0
+            && !overflowed
+            && !out_of_bound
+            && !non_canonical_order
+            && supply_sum_f == 0
+        {
             return Err(FractalMeshError::InvalidCheckpointHeader(
                 "deltas satisfy exact conservation; no shard fraud proven",
             ));
@@ -1194,9 +1339,9 @@ pub struct TeleportReceipt {
 }
 
 impl TeleportReceipt {
-    /// Canonical signing payload over which source-shard `>= 2f+1` validators attest to this
-    /// receipt and its inclusion inside `cp_new_root`.
-    pub fn quorum_signing_bytes(&self, cp_new_root: &[u8; 16]) -> Vec<u8> {
+    /// Canonical signing payload over which source-shard `>= quorum` validators attest to this
+    /// receipt and its inclusion inside full 32-byte `cp_new_root` (H-16).
+    pub fn quorum_signing_bytes(&self, cp_new_root: &[u8; 32]) -> Vec<u8> {
         let canon = AtomicShardTeleportNode::canonical_receipt_bytes(
             self.src_shard,
             self.dst_shard,
@@ -1208,8 +1353,8 @@ impl TeleportReceipt {
             self.amount,
             self.owned_object_id,
         );
-        let mut msg = Vec::with_capacity(32 + canon.len() + 32 + 32 + 16 + 8);
-        msg.extend_from_slice(b"VRNM_TELEPORT_QUORUM_RECEIPT_V2!");
+        let mut msg = Vec::with_capacity(32 + canon.len() + 32 + 32 + 32 + 8);
+        msg.extend_from_slice(b"VRNM_TELEPORT_QUORUM_RECEIPT_V3!");
         msg.extend_from_slice(&canon);
         msg.extend_from_slice(&self.nullifier);
         msg.extend_from_slice(&self.outbox_root);
@@ -1285,6 +1430,10 @@ fn verify_teleport_merkle_proof(
     proof: &[[u8; 32]],
     expected_root: &[u8; 32],
 ) -> bool {
+    // M-14: Cap outbox_merkle_proof depth strictly to <= MAX_TELEPORT_MERKLE_DEPTH (32).
+    if proof.len() > MAX_TELEPORT_MERKLE_DEPTH {
+        return false;
+    }
     let mut cur = leaf_hash;
     let mut idx = leaf_idx;
     for sib in proof {
@@ -1298,18 +1447,7 @@ fn verify_teleport_merkle_proof(
     idx == 0 && ct_eq_bytes(&cur, expected_root)
 }
 
-/// Autonomous shard state participating in 1-hop lock-free cross-shard teleportation (C-11, M-13).
-///
-/// Security properties:
-/// - ZERO cluster-wide shared symmetric secrets! Every checkpoint and every teleport receipt
-///   requires a real `>= 2f+1` source-shard validator quorum certificate (`ConsensusAuthVerifier`)
-///   AND a SHA3-256 Merkle inclusion proof into `outbox_root` bound inside `cp.new_root`.
-/// - Read-only `.get()` balance checks execute BEFORE mutating `balances`, preventing zero-balance
-///   map bloat from invalid/unfunded burn attempts (M-13).
-/// - Strict `(dst_shard, src_epoch, nonce)` uniqueness and `src_epoch >= min_accepted_epoch`
-///   enforcement allow safe epoch-bounded pruning of `spent_nullifiers` and `used_out_nonces` (M-13).
-/// - Authenticated expiry/reclaim (`reclaim_expired_teleport`) refunds stranded source burns once
-///   a destination-shard `>= 2f+1` quorum certifies `dst_epoch > expiry_epoch` without claim (M-13).
+/// Autonomous shard state participating in 1-hop lock-free cross-shard teleportation (C-06, H-16, M-14).
 pub struct AtomicShardTeleportNode {
     pub shard_id: u16,
     pub current_epoch: u64,
@@ -1317,10 +1455,13 @@ pub struct AtomicShardTeleportNode {
     pub balances: BTreeMap<u32, u64>,
     pub owned_objects: BTreeMap<u64, u32>, // object_id -> owner_id
     pub trusted_checkpoints: BTreeMap<(u16, u64), ShardCheckpointHeader>,
-    /// Map of `nullifier -> src_epoch` enabling safe epoch-bounded pruning (M-13).
+    /// Map of `nullifier -> expiry_epoch` (NEVER `src_epoch`!) so claimed nullifiers are NEVER
+    /// pruned before `min_epoch > expiry_epoch` (fixes C-06 cross-shard double-spend!).
     pub spent_nullifiers: BTreeMap<[u8; 32], u64>,
     used_out_nonces: HashSet<(u16, u64, u64)>, // (dst_shard, src_epoch, nonce)
     outbox_nullifiers: BTreeMap<u64, Vec<[u8; 32]>>, // src_epoch -> ordered emitted nullifiers
+    /// Epochs whose outbox has been finalized and sealed against post-finalization mutation (M-14).
+    finalized_outbox_epochs: BTreeSet<u64>,
     pub pending_out_teleports: BTreeMap<[u8; 32], PendingOutTeleport>,
 }
 
@@ -1337,20 +1478,26 @@ impl AtomicShardTeleportNode {
             spent_nullifiers: BTreeMap::new(),
             used_out_nonces: HashSet::new(),
             outbox_nullifiers: BTreeMap::new(),
+            finalized_outbox_epochs: BTreeSet::new(),
             pending_out_teleports: BTreeMap::new(),
         }
     }
 
-    /// Deterministically bind a shard's `state_commit` and teleport `outbox_root` into the
-    /// 16-byte `ShardCheckpointHeader.new_root` (C-11).
-    pub fn commit_state_and_outbox(state_commit: &[u8; 32], outbox_root: &[u8; 32]) -> [u8; 16] {
+    /// Deterministically bind a shard's 32-byte `state_commit` and teleport `outbox_root` into the
+    /// full 32-byte `ShardCheckpointHeader.new_root` (H-16: eliminates 128-bit truncation!).
+    pub fn commit_state_and_outbox(state_commit: &[u8; 32], outbox_root: &[u8; 32]) -> [u8; 32] {
         let mut buf = [0u8; 64];
         buf[0..32].copy_from_slice(state_commit);
         buf[32..64].copy_from_slice(outbox_root);
-        let h = sha3_256_domain(b"VRNM_SHARD_STATE_OUTBOX_ROOT_V2", &buf);
-        let mut out = [0u8; 16];
-        out.copy_from_slice(&h[0..16]);
-        out
+        sha3_256_domain(b"VRNM_SHARD_STATE_OUTBOX_ROOT_V3", &buf)
+    }
+
+    /// Check whether this destination shard can safely attest non-claim for `(nullifier, expiry_epoch)`
+    /// (C-06: refuses attestation if unexpired, already spent, or below the unpruned horizon!).
+    pub fn can_attest_non_claim(&self, nullifier: &[u8; 32], expiry_epoch: u64) -> bool {
+        self.current_epoch > expiry_epoch
+            && expiry_epoch >= self.min_accepted_epoch
+            && !self.spent_nullifiers.contains_key(nullifier)
     }
 
     /// Canonical injective byte encoding of receipt metadata (distinguishing `None` vs `Some(0)`
@@ -1459,9 +1606,16 @@ impl AtomicShardTeleportNode {
                 "src_epoch is below min_accepted_epoch",
             ));
         }
-        if expiry_epoch < src_epoch {
+        // M-14: Refuse emitting new teleports into an already finalized epoch outbox!
+        if self.finalized_outbox_epochs.contains(&src_epoch) {
             return Err(FractalMeshError::InvalidParameters(
-                "expiry_epoch must be >= src_epoch",
+                "src_epoch outbox is already finalized and sealed",
+            ));
+        }
+        // C-06: Enforce bounded TTL `src_epoch <= expiry_epoch <= src_epoch + MAX_TELEPORT_TTL`.
+        if expiry_epoch < src_epoch || expiry_epoch > src_epoch.saturating_add(MAX_TELEPORT_TTL) {
+            return Err(FractalMeshError::InvalidParameters(
+                "expiry_epoch must satisfy src_epoch <= expiry_epoch <= src_epoch + MAX_TELEPORT_TTL",
             ));
         }
         if amount == 0 && owned_object_id.is_none() {
@@ -1544,15 +1698,15 @@ impl AtomicShardTeleportNode {
         })
     }
 
-    /// Finalize `src_epoch`'s outbox Merkle tree, bind `(state_commit, outbox_root)` into the
-    /// 16-byte checkpoint `new_root`, and populate Merkle inclusion proofs on all `receipts`
-    /// emitted in `src_epoch` (C-11).
+    /// Finalize and SEAL `src_epoch`'s outbox Merkle tree, bind `(state_commit, outbox_root)` into
+    /// the full 32-byte checkpoint `new_root`, and populate Merkle inclusion proofs on all
+    /// `receipts` emitted in `src_epoch` (C-11, H-16, M-14).
     pub fn finalize_epoch_outbox(
-        &self,
+        &mut self,
         src_epoch: u64,
         state_commit: [u8; 32],
         receipts: &mut [TeleportReceipt],
-    ) -> Result<([u8; 32], [u8; 16]), FractalMeshError> {
+    ) -> Result<([u8; 32], [u8; 32]), FractalMeshError> {
         let nullifiers = self
             .outbox_nullifiers
             .get(&src_epoch)
@@ -1574,6 +1728,8 @@ impl AtomicShardTeleportNode {
             r.outbox_root = outbox_root;
             r.state_commit = state_commit;
         }
+        // M-14: Seal `src_epoch` so subsequent burns can never mutate this finalized outbox!
+        self.finalized_outbox_epochs.insert(src_epoch);
         Ok((outbox_root, new_root))
     }
 
@@ -1621,10 +1777,16 @@ impl AtomicShardTeleportNode {
         if receipt.dst_shard != self.shard_id || receipt.src_shard == self.shard_id {
             return Err(FractalMeshError::ShardOutOfRange(receipt.dst_shard));
         }
-        if src_committee.is_empty() {
+        if src_committee.len() < 4 {
             return Err(FractalMeshError::InvalidTeleportProof);
         }
-        if receipt.src_epoch < self.min_accepted_epoch || self.current_epoch > receipt.expiry_epoch {
+        // C-06: Enforce bounded TTL & expiry-horizon freshness (allows claiming unexpired teleports
+        // even when min_accepted_epoch > src_epoch while blocking expired/pruned receipts!).
+        if receipt.expiry_epoch < receipt.src_epoch
+            || receipt.expiry_epoch > receipt.src_epoch.saturating_add(MAX_TELEPORT_TTL)
+            || receipt.expiry_epoch < self.min_accepted_epoch
+            || self.current_epoch > receipt.expiry_epoch
+        {
             return Err(FractalMeshError::InvalidTeleportProof);
         }
         if self.spent_nullifiers.contains_key(&receipt.nullifier) {
@@ -1655,14 +1817,14 @@ impl AtomicShardTeleportNode {
             return Err(FractalMeshError::InvalidTeleportProof);
         }
 
-        // 2. Verify `outbox_root` is cryptographically bound into `cp.new_root`.
+        // 2. Verify `outbox_root` is cryptographically bound into full 32-byte `cp.new_root` (H-16).
         let expected_new_root =
             Self::commit_state_and_outbox(&receipt.state_commit, &receipt.outbox_root);
-        if !ct_eq_16(&expected_new_root, &cp.new_root) {
+        if !ct_eq_bytes(&expected_new_root, &cp.new_root) {
             return Err(FractalMeshError::InvalidTeleportProof);
         }
 
-        // 3. Verify SHA3-256 Merkle inclusion proof into `outbox_root`.
+        // 3. Verify SHA3-256 Merkle inclusion proof into `outbox_root` (depth <= 32, M-14).
         let leaf = hash_teleport_leaf(&receipt.nullifier);
         if !verify_teleport_merkle_proof(
             receipt.leaf_index,
@@ -1673,8 +1835,8 @@ impl AtomicShardTeleportNode {
             return Err(FractalMeshError::InvalidTeleportProof);
         }
 
-        // 4. Verify `>= 2f+1` distinct source-shard committee signatures over the receipt.
-        let quorum = (2 * src_committee.len()) / 3 + 1;
+        // 4. Verify `>= quorum` distinct source-shard committee signatures over the receipt.
+        let quorum = crate::safety_finality::bft_quorum_size(src_committee.len());
         let q_msg = receipt.quorum_signing_bytes(&cp.new_root);
         let mut valid_signers: BTreeSet<ValidatorId> = BTreeSet::new();
         for (vid, sig) in &receipt.source_quorum_sigs {
@@ -1700,8 +1862,10 @@ impl AtomicShardTeleportNode {
             }
         }
 
+        // C-06: Key `spent_nullifiers` strictly by `receipt.expiry_epoch` (NEVER `src_epoch`!) so
+        // pruning can NEVER evict a spent nullifier before `min_epoch > expiry_epoch`!
         self.spent_nullifiers
-            .insert(receipt.nullifier, receipt.src_epoch);
+            .insert(receipt.nullifier, receipt.expiry_epoch);
         if new_bal > 0 {
             self.balances.insert(receipt.recipient_id, new_bal);
         }
@@ -1712,7 +1876,7 @@ impl AtomicShardTeleportNode {
     }
 
     /// Source-shard authenticated expiry/reclaim (M-13): refund an unclaimed outgoing teleport once
-    /// a `>= 2f+1` destination-shard validator quorum attests that `dst_epoch > expiry_epoch` and
+    /// a `>= quorum` destination-shard validator quorum attests that `dst_epoch > expiry_epoch` and
     /// `nullifier` was never claimed on `dst_shard`.
     pub fn reclaim_expired_teleport(
         &mut self,
@@ -1722,7 +1886,7 @@ impl AtomicShardTeleportNode {
         dst_committee: &BTreeSet<ValidatorId>,
         verifier: &dyn ConsensusAuthVerifier,
     ) -> Result<(), FractalMeshError> {
-        if dst_committee.is_empty() {
+        if dst_committee.len() < 4 {
             return Err(FractalMeshError::InvalidTeleportProof);
         }
         let Some(pending) = self.pending_out_teleports.get(&nullifier).copied() else {
@@ -1738,7 +1902,7 @@ impl AtomicShardTeleportNode {
             pending.expiry_epoch,
             dst_epoch,
         );
-        let quorum = (2 * dst_committee.len()) / 3 + 1;
+        let quorum = crate::safety_finality::bft_quorum_size(dst_committee.len());
         let mut valid_signers: BTreeSet<ValidatorId> = BTreeSet::new();
         for (vid, sig) in dst_non_claim_sigs {
             if !dst_committee.contains(vid) {
@@ -1772,17 +1936,23 @@ impl AtomicShardTeleportNode {
         Ok(())
     }
 
-    /// Advance `min_accepted_epoch` and prune old nullifiers, outbound nonces, outboxes, and
-    /// checkpoints from epochs `< min_epoch` to prevent unbounded state growth (M-13).
+    /// Advance `min_accepted_epoch` and safely prune ONLY expired nullifiers (`expiry_epoch < min_epoch`),
+    /// outbound nonces, sealed outboxes, and expired checkpoints (`ep + MAX_TELEPORT_TTL < min_epoch`),
+    /// eliminating both cross-shard double-spend and premature claim DoS (C-06, M-13, M-14).
     pub fn prune_before_epoch(&mut self, min_epoch: u64) {
         if min_epoch <= self.min_accepted_epoch {
             return;
         }
         self.min_accepted_epoch = min_epoch;
-        self.spent_nullifiers.retain(|_, ep| *ep >= min_epoch);
+        // C-06: Retain spent nullifiers strictly until min_epoch > expiry_epoch!
+        self.spent_nullifiers
+            .retain(|_, expiry_ep| *expiry_ep >= min_epoch);
         self.used_out_nonces.retain(|&(_, ep, _)| ep >= min_epoch);
-        self.trusted_checkpoints.retain(|&(_, ep), _| ep >= min_epoch);
+        // C-06: Retain trusted checkpoints while any teleport from `ep` could still be unexpired!
+        self.trusted_checkpoints
+            .retain(|&(_, ep), _| ep.saturating_add(MAX_TELEPORT_TTL) >= min_epoch);
         self.outbox_nullifiers.retain(|&ep, _| ep >= min_epoch);
+        self.finalized_outbox_epochs.retain(|&ep| ep >= min_epoch);
     }
 }
 
@@ -1840,30 +2010,51 @@ impl FractalShardMesh {
     }
 
     /// Compute honest per-validator NIC bandwidth & calculated linear multi-shard WAN scaling
-    /// from an empirically measured single-shard TCP TPS (`measured_per_shard_tcp_tps`).
+    /// from an empirically measured single-shard TCP TPS (`measured_per_shard_tcp_tps`) and
+    /// full proposer-egress `wire_bytes_per_tx` (3x proposer fanout, B-02).
     ///
-    /// Includes RS erasure overhead, TCP/IP framing + BFT vote fanout overhead (~10% of shard
-    /// data plane), global beacon header sync (`num_shards * 112 B * beacon_hz`), and uncapped
-    /// per-validator DAS sampling (`per_validator_shard_mbps / da_k`).
+    /// Honestly accounts for:
+    /// 1. Full proposer fanout + RS erasure overhead (`per_validator_shard_mbps`),
+    /// 2. Client tx ingress + 16B per-sender auth tag + 10% BFT vote/TCP/IP control overhead
+    ///    (`bft_fanout_and_tcp_overhead_mbps`),
+    /// 3. Global beacon header sync (`num_shards * 176 B * beacon_hz`), and
+    /// 4. `num_shards`-scaled cross-shard DAS sampling (16 random 512 B cell+proof samples per
+    ///    shard across ALL `num_shards` shards at `beacon_hz`, B-02).
     pub fn evaluate_wan_budget(
         &self,
         measured_per_shard_tcp_tps: f64,
         wire_bytes_per_tx: f64,
     ) -> FractalWanScalingBudget {
         let rs_overhead = (self.da_n as f64) / (self.da_k as f64);
+        // wire_bytes_per_tx represents total proposer fanout egress bytes/tx (e.g. 3x per-link).
+        // Enforce a 3x minimum fanout floor if caller passes single-link 16B/tx directly.
+        let effective_proposer_bptx = wire_bytes_per_tx.max(48.0);
+        let per_link_bptx = effective_proposer_bptx / 3.0;
         let per_validator_shard_mbps =
-            (measured_per_shard_tcp_tps * wire_bytes_per_tx * rs_overhead * 8.0) / 1e6;
+            (measured_per_shard_tcp_tps * effective_proposer_bptx * rs_overhead * 8.0) / 1e6;
 
-        // Account for TCP/IP headers (~4%) + BFT vote/proposal control fanout (~6%).
-        let bft_fanout_and_tcp_overhead_mbps = per_validator_shard_mbps * 0.10;
+        // Honest client ingress (per-link payload + 16 B per-sender auth) + 10% BFT/TCP control.
+        let client_ingress_and_auth_mbps =
+            (measured_per_shard_tcp_tps * (per_link_bptx + 16.0) * 8.0) / 1e6;
+        let control_and_tcp_mbps =
+            (per_validator_shard_mbps + client_ingress_and_auth_mbps) * 0.10;
+        let bft_fanout_and_tcp_overhead_mbps = client_ingress_and_auth_mbps + control_and_tcp_mbps;
 
-        // Global beacon sync: `num_shards * 112 B * beacon_hz * 8 bits`.
+        // Global beacon sync: `num_shards * 176 B * beacon_hz * 8 bits`.
         let global_beacon_mbps_at_10hz =
             (self.num_shards as f64) * (SHARD_CHECKPOINT_HEADER_LEN as f64) * self.beacon_hz * 8.0
                 / 1e6;
 
-        // Honest uncapped DAS random sampling budget (sampling 1/k shred fraction per epoch).
-        let das_sampling_mbps = per_validator_shard_mbps / (self.da_k as f64);
+        // Honest `num_shards`-scaled DAS sampling across ALL shards: 16 random 512-byte
+        // (cell + SHA3-256 Merkle proof) samples per shard per epoch at `beacon_hz` (B-02).
+        const DAS_SAMPLES_PER_SHARD_PER_EPOCH: f64 = 16.0;
+        const DAS_BYTES_PER_SAMPLE_WITH_PROOF: f64 = 512.0;
+        let das_sampling_mbps = (self.num_shards as f64)
+            * DAS_SAMPLES_PER_SHARD_PER_EPOCH
+            * DAS_BYTES_PER_SAMPLE_WITH_PROOF
+            * self.beacon_hz
+            * 8.0
+            / 1e6;
 
         let total_validator_nic_mbps = per_validator_shard_mbps
             + bft_fanout_and_tcp_overhead_mbps
@@ -1875,7 +2066,7 @@ impl FractalShardMesh {
             measured_per_shard_tcp_tps,
             projected_global_wan_tps: measured_per_shard_tcp_tps * (self.num_shards as f64),
             is_calculated_linear_scaling: true,
-            wire_bytes_per_tx,
+            wire_bytes_per_tx: effective_proposer_bptx,
             rs_overhead_factor: rs_overhead,
             per_validator_shard_mbps,
             bft_fanout_and_tcp_overhead_mbps,
@@ -1907,7 +2098,7 @@ mod tests {
         let pkg = HomomorphicDeltaNetter::net_epoch_batch(
             7,
             42,
-            [0x11u8; 16],
+            [0x11u8; 32],
             8,
             12,
             [0x22u8; 32],
@@ -1943,6 +2134,23 @@ mod tests {
         )
         .unwrap();
 
+        // C-05 Regression: Replacing negative delta -x with i128::MAX - x MUST NOT pass verify_fraud!
+        if let Some(neg_idx) = pkg.deltas.iter().position(|d| d.net_delta < 0) {
+            let mut equiv_deltas = pkg.deltas.clone();
+            let x = equiv_deltas[neg_idx].net_delta.unsigned_abs();
+            equiv_deltas[neg_idx].net_delta = (i128::MAX as u128 - x) as i128;
+            let fake_fp = ShardDeltaFraudProof {
+                bad_header: pkg.header,
+                claimed_supply_sum_mod_p: 0,
+                sample_deltas: equiv_deltas,
+            };
+            let derived_g = derive_shard_rlc_gamma(&pkg.header);
+            assert!(
+                fake_fp.verify_fraud(derived_g).is_err(),
+                "C-05: i128::MAX == PRIME_P substitution MUST NOT forge fraud against honest header!"
+            );
+        }
+
         // C-10: Crafted zero-sum balance-stealing deltas with matching digest & rlc_proof_tag
         // MUST be rejected by verify_netted_deltas_with_raw_batch!
         let steal_deltas = vec![
@@ -1955,18 +2163,13 @@ mod tests {
                 net_delta: -50_000,
             },
         ];
-        let mut s_limbs = Vec::new();
-        for d in &steal_deltas {
-            s_limbs.push(d.account_id as u128);
-            s_limbs.push(HomomorphicDeltaNetter::signed_to_field(d.net_delta));
-        }
-        let (pows, g8) = precompute_r_pows_8(reduce(gamma));
-        let steal_digest = horner_stride8_batch_f127(&s_limbs, &pows, g8);
-        let raw_limbs = HomomorphicDeltaNetter::encode_raw_batch_limbs(&[1], &[2], &[100]);
-        let raw_rlc = horner_stride8_batch_f127(&raw_limbs, &pows, g8);
-        let steal_rlc = add_mod(mul_mod(raw_rlc, reduce(gamma)), steal_digest).to_le_bytes();
-        let steal_new_root = add_mod(mul_mod(0, reduce(gamma)), steal_digest).to_le_bytes();
-        let steal_hdr = ShardCheckpointHeader {
+        let steal_digest = HomomorphicDeltaNetter::compute_deltas_digest(&steal_deltas);
+        let steal_state = HomomorphicDeltaNetter::compute_state_commit(&[0u8; 32], &steal_digest);
+        let steal_new_root = AtomicShardTeleportNode::commit_state_and_outbox(
+            &steal_state,
+            &HomomorphicDeltaNetter::empty_outbox_root(),
+        );
+        let mut steal_hdr = ShardCheckpointHeader {
             shard_id: 7,
             flags: 1,
             tx_count: 1,
@@ -1974,18 +2177,26 @@ mod tests {
             net_delta_count: 2,
             da_k: 8,
             da_n: 12,
-            prev_root: [0u8; 16],
+            prev_root: [0u8; 32],
             new_root: steal_new_root,
-            delta_cw_digest: steal_digest.to_le_bytes(),
-            rlc_proof_tag: steal_rlc,
+            delta_cw_digest: steal_digest,
+            rlc_proof_tag: [0u8; 16],
             da_root: [0u8; 32],
-            supply_zero_tag: HomomorphicDeltaNetter::compute_supply_zero_tag(
-                &steal_new_root,
-                &steal_rlc,
-                1,
-                2,
-            ),
+            supply_zero_tag: [0u8; 8],
         };
+        let sg = derive_shard_rlc_gamma(&steal_hdr);
+        let (pows, g8) = precompute_r_pows_8(sg);
+        let raw_limbs = HomomorphicDeltaNetter::encode_raw_batch_limbs(&[1], &[2], &[100]);
+        let raw_rlc = horner_stride8_batch_f127(&raw_limbs, &pows, g8);
+        let digest_f = reduce(u128::from_le_bytes(steal_digest[0..16].try_into().unwrap()));
+        let steal_rlc = add_mod(mul_mod(raw_rlc, sg), digest_f).to_le_bytes();
+        steal_hdr.rlc_proof_tag = steal_rlc;
+        steal_hdr.supply_zero_tag = HomomorphicDeltaNetter::compute_supply_zero_tag(
+            &steal_new_root,
+            &steal_rlc,
+            2,
+            1,
+        );
         assert!(
             HomomorphicDeltaNetter::verify_netted_deltas_with_raw_batch(
                 &steal_hdr,
@@ -1993,7 +2204,7 @@ mod tests {
                 &[1],
                 &[2],
                 &[100],
-                gamma
+                sg
             )
             .is_err(),
             "C-10: zero-sum balance-theft deltas MUST be rejected against raw batch"
@@ -2039,15 +2250,13 @@ mod tests {
                 net_delta: (1i128 << 126) - 1,
             },
         ];
-        // Build matching header digest for the malicious deltas so only conservation catches it.
-        let mut limbs = Vec::new();
-        for d in &malicious_deltas {
-            limbs.push(d.account_id as u128);
-            limbs.push(HomomorphicDeltaNetter::signed_to_field(d.net_delta));
-        }
-        let (pows, g8) = precompute_r_pows_8(reduce(gamma));
-        let digest = horner_stride8_batch_f127(&limbs, &pows, g8);
-        let new_root = add_mod(mul_mod(0, reduce(gamma)), digest).to_le_bytes();
+        // Build matching SHA3-256 header digest for the malicious deltas so only conservation catches it.
+        let digest = HomomorphicDeltaNetter::compute_deltas_digest(&malicious_deltas);
+        let state_commit = HomomorphicDeltaNetter::compute_state_commit(&[0u8; 32], &digest);
+        let new_root = AtomicShardTeleportNode::commit_state_and_outbox(
+            &state_commit,
+            &HomomorphicDeltaNetter::empty_outbox_root(),
+        );
         let bad_header = ShardCheckpointHeader {
             shard_id: 0,
             flags: 1,
@@ -2056,9 +2265,9 @@ mod tests {
             net_delta_count: 2,
             da_k: 8,
             da_n: 12,
-            prev_root: [0u8; 16],
+            prev_root: [0u8; 32],
             new_root,
-            delta_cw_digest: digest.to_le_bytes(),
+            delta_cw_digest: digest,
             rlc_proof_tag: [0u8; 16],
             da_root: [0u8; 32],
             supply_zero_tag: HomomorphicDeltaNetter::compute_supply_zero_tag(
@@ -2072,19 +2281,20 @@ mod tests {
             HomomorphicDeltaNetter::verify_netted_deltas(&bad_header, &malicious_deltas, gamma),
             Err(FractalMeshError::SupplyConservationViolation { .. })
         ));
-        // Fraud proof verifying the bad header + malicious deltas MUST succeed!
+        // Fraud proof verifying the bad header + malicious deltas under derived gamma MUST succeed!
+        let derived_g = derive_shard_rlc_gamma(&bad_header);
         let fp = ShardDeltaFraudProof {
             bad_header,
             claimed_supply_sum_mod_p: 0,
             sample_deltas: malicious_deltas,
         };
-        fp.verify_fraud(gamma).unwrap();
+        fp.verify_fraud(derived_g).unwrap();
 
         // 2. Full 64-bit amount preservation: top 8 bits of amounts[i] MUST affect rlc_proof_tag.
         let pkg_a = HomomorphicDeltaNetter::net_epoch_batch(
             0,
             1,
-            [0u8; 16],
+            [0u8; 32],
             8,
             12,
             [0u8; 32],
@@ -2097,7 +2307,7 @@ mod tests {
         let pkg_b = HomomorphicDeltaNetter::net_epoch_batch(
             0,
             1,
-            [0u8; 16],
+            [0u8; 32],
             8,
             12,
             [0u8; 32],
@@ -2290,9 +2500,9 @@ mod tests {
             net_delta_count: 10,
             da_k: 8,
             da_n: 12,
-            prev_root: [0u8; 16],
+            prev_root: [0u8; 32],
             new_root,
-            delta_cw_digest: [0xCDu8; 16],
+            delta_cw_digest: [0xCDu8; 32],
             rlc_proof_tag: [0xEFu8; 16],
             da_root: [0x12u8; 32],
             supply_zero_tag: [0u8; 8],
@@ -2376,13 +2586,25 @@ mod tests {
         // Exact global supply conservation: 3,500 + 1,500 == 5,000!
         assert_eq!(shard_a.balances[&10] + shard_b.balances[&20], 5_000);
 
-        // M-13: Epoch-bounded nullifier pruning cleans old epochs and rejects stale receipts!
+        // C-06 Regression: Pruning at min_epoch = 2 while receipt.expiry_epoch == 5 MUST RETAIN
+        // `spent_nullifiers` so cross-shard double-spend / false non-claim reclaim is impossible!
         shard_b.prune_before_epoch(2);
+        assert!(
+            shard_b.spent_nullifiers.contains_key(&receipt.nullifier),
+            "C-06: spent nullifier must remain until min_epoch > expiry_epoch"
+        );
+        assert!(!shard_b.can_attest_non_claim(&receipt.nullifier, receipt.expiry_epoch));
+        // Only after min_epoch > expiry_epoch (e.g. 6 > 5) is the expired nullifier pruned!
+        shard_b.prune_before_epoch(6);
         assert!(shard_b.spent_nullifiers.is_empty());
         assert_eq!(
             shard_b.claim_teleport(&receipt, &src_committee, &auth),
             Err(FractalMeshError::InvalidTeleportProof)
         );
+        // M-14: Post-finalization burn into already finalized src_epoch == 1 MUST be rejected!
+        assert!(shard_a
+            .burn_and_emit_teleport(1, 1, 5, 999, 10, 20, 10, None)
+            .is_err());
     }
 
     #[test]
@@ -2423,9 +2645,9 @@ mod tests {
             net_delta_count: 2,
             da_k: 8,
             da_n: 12,
-            prev_root: [0u8; 16],
+            prev_root: [0u8; 32],
             new_root,
-            delta_cw_digest: [0u8; 16],
+            delta_cw_digest: [0u8; 32],
             rlc_proof_tag: [0u8; 16],
             da_root: [0u8; 32],
             supply_zero_tag: [0u8; 8],
@@ -2488,13 +2710,19 @@ mod tests {
     }
 
     #[test]
-    fn test_fractal_wan_mesh_1024_shards_fits_1gbps_vps_at_1b_wan_tps() {
+    fn test_fractal_wan_mesh_1024_shards_honest_nic_budget_at_1b_wan_tps() {
         let mesh = FractalShardMesh::new(1_024, 8, 12).unwrap();
-        let budget = mesh.evaluate_wan_budget(1_000_000.0, 16.0);
+        let budget = mesh.evaluate_wan_budget(1_000_000.0, 48.0);
         assert!(budget.is_calculated_linear_scaling);
         assert!(budget.projected_global_wan_tps >= 1_000_000_000.0);
-        // 1,024 shards * 128 B (full 32B SHA3-256 da_root, M-12) * 10 Hz * 8 bits = 10.49 Mbps < 11 Mbps.
-        assert!(budget.global_beacon_mbps_at_10hz < 11.0);
-        assert!(budget.fits_1gbps_commodity_vps);
+        // B-02: 1,024 shards * 176 B * 10 Hz * 8 bits = 14.42 Mbps global beacon headers,
+        // plus honest 3x proposer fanout, client ingress + auth, and 1,024-shard DAS sampling!
+        assert!(budget.global_beacon_mbps_at_10hz > 14.0 && budget.global_beacon_mbps_at_10hz < 15.0);
+        assert!(budget.das_sampling_mbps > 600.0);
+        assert!(
+            !budget.fits_1gbps_commodity_vps,
+            "B-02: honest 1B TPS / 1,024-shard WAN NIC budget exceeds 1 Gbps"
+        );
+        assert!(budget.fits_10gbps_datacenter_nic);
     }
 }

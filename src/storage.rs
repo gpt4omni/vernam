@@ -115,6 +115,11 @@ const DOMAIN_KEYFILE: u32 = 0x5652_4B31; // "VRK1"
 const DOMAIN_SNAPSHOT: u32 = 0x5652_5331; // "VRS1"
 const DOMAIN_WAL_HEADER: u32 = 0x5652_5748; // "VRWH"
 const DOMAIN_WAL_RECORD: u32 = 0x5652_5752; // "VRWR"
+const DOMAIN_AUX_BLOB: u32 = 0x5652_4158; // "VRAX"
+
+/// Version-2 auxiliary blob magic header (uses single-use rotating CW-MAC pads).
+const AUX_BLOB_MAGIC_V2: &[u8; 4] = b"VAX2";
+const AUX_BLOB_HEADER_V2_LEN: usize = 4 + 8 + 8 + 4; // magic(4) + seq(8) + file_id(8) + len(4) = 24 bytes
 
 // Fixed binary layout sizes.
 const KEYFILE_VERSION: u32 = 1;
@@ -577,13 +582,15 @@ impl RotatingCwStorageKey {
                 )));
             }
 
-            epoch_r.insert(epoch, r);
+            if domain != DOMAIN_AUX_BLOB {
+                epoch_r.insert(epoch, r);
+                if epoch >= current_epoch {
+                    current_epoch = epoch;
+                    current_r = r;
+                }
+            }
             active_pads.insert((domain, epoch, seq), (r, s));
             used_s.insert(s);
-            if epoch >= current_epoch {
-                current_epoch = epoch;
-                current_r = r;
-            }
 
             offset += MAC_PADS_RECORD_LEN as u64;
             expected_pad_id = expected_pad_id
@@ -654,7 +661,7 @@ impl RotatingCwStorageKey {
             .active_pads
             .keys()
             .copied()
-            .filter(|&(_, ep, _)| ep < keep_from_epoch)
+            .filter(|&(domain, ep, _)| domain != DOMAIN_AUX_BLOB && ep < keep_from_epoch)
             .collect();
         for key in stale_keys {
             if let Some((mut r, mut s)) = self.active_pads.remove(&key) {
@@ -792,6 +799,89 @@ impl RotatingCwStorageKey {
         self.next_pad_id += 1;
 
         Ok(compute_cw_mac_raw(r, s, domain, context, data))
+    }
+
+    /// Allocate a strictly single-use `(r, s)` rotating CW-MAC pad for an auxiliary state blob
+    /// identified by `file_id`, `fsync`ing it to `mac_pads.tape` BEFORE returning (H-30).
+    ///
+    /// Both `r` and `s` are freshly generated on every auxiliary blob rewrite so no two writes
+    /// ever reuse the same Carter-Wegman key pair (eliminating static two-time-pad recovery).
+    pub fn allocate_aux_mac(
+        &mut self,
+        file_id: u64,
+        context: u64,
+        data: &[u8],
+    ) -> Result<(u64, [u8; MAC_TAG_BYTES]), StorageError> {
+        if (self.next_pad_id as usize) >= MAX_MAC_PAD_RECORDS {
+            return Err(StorageError::SizeLimitExceeded {
+                actual: (self.next_pad_id as usize).saturating_add(1),
+                max: MAX_MAC_PAD_RECORDS,
+            });
+        }
+        let seq = self
+            .active_pads
+            .keys()
+            .filter(|&&(d, ep, _)| d == DOMAIN_AUX_BLOB && ep == file_id)
+            .map(|&(_, _, s)| s.saturating_add(1))
+            .max()
+            .unwrap_or(0);
+
+        let r = random_nonzero_field_elem();
+        let s = loop {
+            let candidate = random_field_elem();
+            if !self.used_s.contains(&candidate) {
+                break candidate;
+            }
+        };
+
+        let pad_id = self.next_pad_id;
+        let guard = compute_pad_record_guard(pad_id, DOMAIN_AUX_BLOB, file_id, seq, r, s);
+
+        let mut rec = [0u8; MAC_PADS_RECORD_LEN];
+        rec[0..8].copy_from_slice(&pad_id.to_be_bytes());
+        rec[8..12].copy_from_slice(&DOMAIN_AUX_BLOB.to_be_bytes());
+        rec[12..20].copy_from_slice(&file_id.to_be_bytes());
+        rec[20..28].copy_from_slice(&seq.to_be_bytes());
+        rec[28..44].copy_from_slice(&r.to_be_bytes());
+        rec[44..60].copy_from_slice(&s.to_be_bytes());
+        rec[60..68].copy_from_slice(&guard.to_be_bytes());
+
+        let prior_len = self.tape_file.seek(SeekFrom::End(0))?;
+        let write_res = (|| -> io::Result<()> {
+            self.tape_file.write_all(&rec)?;
+            self.tape_file.sync_all()?;
+            Ok(())
+        })();
+        zeroize_slice(&mut rec);
+
+        if let Err(err) = write_res {
+            let _ = self.tape_file.set_len(prior_len);
+            let _ = self.tape_file.sync_all();
+            return Err(err.into());
+        }
+
+        self.active_pads.insert((DOMAIN_AUX_BLOB, file_id, seq), (r, s));
+        self.used_s.insert(s);
+        self.next_pad_id += 1;
+
+        Ok((seq, compute_cw_mac_raw(r, s, DOMAIN_AUX_BLOB, context, data)))
+    }
+
+    /// Volatile-zeroize and prune superseded auxiliary-blob pads strictly older than `keep_seq`.
+    pub fn prune_old_aux_pads(&mut self, file_id: u64, keep_seq: u64) {
+        let stale: Vec<(u32, u64, u64)> = self
+            .active_pads
+            .keys()
+            .copied()
+            .filter(|&(d, ep, seq)| d == DOMAIN_AUX_BLOB && ep == file_id && seq < keep_seq)
+            .collect();
+        for key in stale {
+            if let Some((mut r, mut s)) = self.active_pads.remove(&key) {
+                self.used_s.remove(&s);
+                zeroize_u128(&mut r);
+                zeroize_u128(&mut s);
+            }
+        }
     }
 
     /// Verify a 128-bit Carter-Wegman MAC in constant time (`ct_eq_16`) using the dedicated
@@ -1311,10 +1401,12 @@ impl CrashSafeChainStore {
         }
     }
 
-    /// Atomically persist an auxiliary state blob inside `data_dir` authenticated by
-    /// `self.key` (`StorageIntegrityKey`) with `0600` permissions and parent-dir `fsync` (H-21).
+    /// Atomically persist an auxiliary state blob inside `data_dir` authenticated by a strictly
+    /// single-use rotating Carter-Wegman `(r, s)` pad (`self.rotating_key`, never reusing static
+    /// `self.key`) with `0600` permissions and parent-dir `fsync` (H-30).
     pub fn save_aux_blob(&mut self, filename: &str, payload: &[u8]) -> Result<(), StorageError> {
         if filename.is_empty()
+            || filename.len() > 255
             || filename.contains('/')
             || filename.contains('\\')
             || filename.contains("..")
@@ -1323,21 +1415,39 @@ impl CrashSafeChainStore {
                 "invalid auxiliary blob filename".to_string(),
             ));
         }
-        let mac = self.key.compute_mac(0x4155_5831, payload.len() as u64, payload);
-        let mut frame = Vec::with_capacity(8 + payload.len() + MAC_TAG_BYTES);
-        frame.extend_from_slice(b"VAUX");
+        if payload.len() > MAX_SNAPSHOT_BYTES {
+            return Err(StorageError::SizeLimitExceeded {
+                actual: payload.len(),
+                max: MAX_SNAPSHOT_BYTES,
+            });
+        }
+        let file_id = aux_blob_file_id(filename);
+        let auth_input = build_aux_blob_auth_input(filename, payload);
+        let (seq, mac) = self
+            .rotating_key
+            .allocate_aux_mac(file_id, payload.len() as u64, &auth_input)?;
+        let mut frame = Vec::with_capacity(AUX_BLOB_HEADER_V2_LEN + payload.len() + MAC_TAG_BYTES);
+        frame.extend_from_slice(AUX_BLOB_MAGIC_V2);
+        frame.extend_from_slice(&seq.to_le_bytes());
+        frame.extend_from_slice(&file_id.to_le_bytes());
         frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         frame.extend_from_slice(payload);
         frame.extend_from_slice(&mac);
         let dst = self.data_dir.join(filename);
         write_file_atomic_0600(&dst, &frame)?;
+        // Prune superseded pads for this filename after atomic rename succeeds.
+        self.rotating_key.prune_old_aux_pads(file_id, seq);
+        if (self.rotating_key.allocated_pad_count() as usize) >= PAD_TAPE_COMPACT_THRESHOLD {
+            self.rotating_key.compact_pad_tape()?;
+        }
         Ok(())
     }
 
-    /// Load and constant-time MAC-verify an auxiliary state blob from `data_dir` (H-21).
+    /// Load and constant-time MAC-verify an auxiliary state blob from `data_dir` (H-30, L-10).
     /// Returns `Ok(None)` if the file does not exist yet; returns `Err` on tampering/corruption!
     pub fn load_aux_blob(&self, filename: &str) -> Result<Option<Vec<u8>>, StorageError> {
         if filename.is_empty()
+            || filename.len() > 255
             || filename.contains('/')
             || filename.contains('\\')
             || filename.contains("..")
@@ -1350,22 +1460,49 @@ impl CrashSafeChainStore {
         if !path.exists() {
             return Ok(None);
         }
+        // L-10: Bound on-disk file size BEFORE reading into RAM to prevent OOM on corrupted files.
+        let max_file_len = (MAX_SNAPSHOT_BYTES + AUX_BLOB_HEADER_V2_LEN + MAC_TAG_BYTES) as u64;
+        let meta_len = fs::metadata(&path)?.len();
+        if meta_len > max_file_len {
+            return Err(StorageError::SizeLimitExceeded {
+                actual: meta_len as usize,
+                max: max_file_len as usize,
+            });
+        }
         let raw = fs::read(&path)?;
-        if raw.len() < 8 + MAC_TAG_BYTES || &raw[0..4] != b"VAUX" {
+        if raw.len() < AUX_BLOB_HEADER_V2_LEN + MAC_TAG_BYTES || &raw[0..4] != AUX_BLOB_MAGIC_V2 {
             return Err(StorageError::CorruptFormat(format!(
                 "corrupted auxiliary blob header in {filename}"
             )));
         }
-        let len = u32::from_le_bytes(raw[4..8].try_into().unwrap()) as usize;
-        if raw.len() != 8 + len + MAC_TAG_BYTES {
+        let seq = u64::from_le_bytes(raw[4..12].try_into().unwrap());
+        let stored_file_id = u64::from_le_bytes(raw[12..20].try_into().unwrap());
+        let expected_file_id = aux_blob_file_id(filename);
+        if stored_file_id != expected_file_id {
+            return Err(StorageError::CorruptIntegrityMac);
+        }
+        let len = u32::from_le_bytes(raw[20..24].try_into().unwrap()) as usize;
+        let expected_total = AUX_BLOB_HEADER_V2_LEN
+            .checked_add(len)
+            .and_then(|v| v.checked_add(MAC_TAG_BYTES))
+            .ok_or_else(|| StorageError::CorruptFormat("auxiliary blob length overflow".into()))?;
+        if raw.len() != expected_total {
             return Err(StorageError::CorruptFormat(format!(
                 "auxiliary blob length mismatch in {filename}"
             )));
         }
-        let payload = &raw[8..8 + len];
+        let payload = &raw[AUX_BLOB_HEADER_V2_LEN..AUX_BLOB_HEADER_V2_LEN + len];
         let mut tag = [0u8; MAC_TAG_BYTES];
-        tag.copy_from_slice(&raw[8 + len..]);
-        if !self.key.verify_mac(0x4155_5831, len as u64, payload, &tag) {
+        tag.copy_from_slice(&raw[AUX_BLOB_HEADER_V2_LEN + len..]);
+        let auth_input = build_aux_blob_auth_input(filename, payload);
+        if !self.rotating_key.verify_mac(
+            DOMAIN_AUX_BLOB,
+            expected_file_id,
+            seq,
+            len as u64,
+            &auth_input,
+            &tag,
+        ) {
             return Err(StorageError::CorruptIntegrityMac);
         }
         Ok(Some(payload.to_vec()))
@@ -1394,6 +1531,28 @@ impl Drop for ZeroizeVec {
     fn drop(&mut self) {
         zeroize_slice(&mut self.0);
     }
+}
+
+/// Deterministic 64-bit file identifier for auxiliary blobs (FNV-1a 64-bit, collision-resistant
+/// for distinct local filenames inside `data_dir`, plus exact filename bytes are bound into MAC).
+#[inline]
+fn aux_blob_file_id(filename: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in filename.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+/// Canonical MAC input binding exact `filename` and `payload` bytes so renaming an aux blob fails MAC.
+fn build_aux_blob_auth_input(filename: &str, payload: &[u8]) -> Vec<u8> {
+    let name_bytes = filename.as_bytes();
+    let mut out = Vec::with_capacity(4 + name_bytes.len() + payload.len());
+    out.extend_from_slice(&(name_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(name_bytes);
+    out.extend_from_slice(payload);
+    out
 }
 
 struct ByteReader<'a> {
@@ -3400,5 +3559,59 @@ mod tests {
         assert_eq!(loaded.spent_nullifiers, snap.spent_nullifiers);
         assert_eq!(loaded.finality_checkpoints, snap.finality_checkpoints);
         assert_eq!(loaded.equivocation_records, snap.equivocation_records);
+    }
+
+    #[test]
+    fn test_h30_aux_blob_rotating_pad_no_key_reuse_and_tamper_rejected() {
+        let dir = TempDirGuard::new("h30_aux_blob_rotating_pad");
+        let mut store = CrashSafeChainStore::open(dir.path()).unwrap();
+
+        let payload1 = b"state-version-1".to_vec();
+        let payload2 = b"state-version-2-updated".to_vec();
+        store.save_aux_blob("testnet_aux.bin", &payload1).unwrap();
+        let raw1 = fs::read(dir.path().join("testnet_aux.bin")).unwrap();
+        store.save_aux_blob("testnet_aux.bin", &payload2).unwrap();
+        let raw2 = fs::read(dir.path().join("testnet_aux.bin")).unwrap();
+
+        // Sequence number must strictly advance so no (r, s) pad is ever reused across rewrites.
+        let seq1 = u64::from_le_bytes(raw1[4..12].try_into().unwrap());
+        let seq2 = u64::from_le_bytes(raw2[4..12].try_into().unwrap());
+        assert_eq!(seq1, 0);
+        assert_eq!(seq2, 1);
+
+        // Survives multiple snapshot compactions and full reopen.
+        let snap = sample_snapshot();
+        for i in 1..=5u64 {
+            let mut s = snap.clone();
+            s.blocks_finalized = 100 + i;
+            store.save_snapshot(&s).unwrap();
+        }
+        drop(store);
+
+        let reopened = CrashSafeChainStore::open(dir.path()).unwrap();
+        assert_eq!(
+            reopened.load_aux_blob("testnet_aux.bin").unwrap(),
+            Some(payload2.clone())
+        );
+
+        // Renaming an aux blob to a different filename must fail MAC verification.
+        fs::copy(
+            dir.path().join("testnet_aux.bin"),
+            dir.path().join("other_aux.bin"),
+        )
+        .unwrap();
+        assert!(matches!(
+            reopened.load_aux_blob("other_aux.bin"),
+            Err(StorageError::CorruptIntegrityMac)
+        ));
+
+        // Flipping 1 bit in payload must fail MAC verification.
+        let mut tampered = raw2.clone();
+        tampered[AUX_BLOB_HEADER_V2_LEN] ^= 0x01;
+        fs::write(dir.path().join("testnet_aux.bin"), &tampered).unwrap();
+        assert!(matches!(
+            reopened.load_aux_blob("testnet_aux.bin"),
+            Err(StorageError::CorruptIntegrityMac)
+        ));
     }
 }

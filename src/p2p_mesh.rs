@@ -16,7 +16,7 @@
 //!   [`GossipTopic::FraudProof`] lane bypasses normal transaction throttling.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::net::IpAddr;
+use std::net::{IpAddr, ToSocketAddrs};
 
 use crate::safety_finality::{
     ConsensusAuthVerifier, Digest32, ValidatorVoteSig, ct_eq_32, domain_digest_256,
@@ -115,7 +115,32 @@ pub fn extract_host(addr: &str) -> Option<&str> {
     }
 }
 
-/// Returns `true` if `addr` resolves syntactically to a loopback host.
+/// Canonicalize an IP address (unwrapping IPv4-mapped IPv6 addresses to IPv4).
+#[inline]
+pub fn canonicalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+    }
+}
+
+/// Resolve a `host:port` peer address to its canonical `IpAddr` (H-31).
+/// Parses literal IPs without blocking; for DNS hostnames, resolves via `ToSocketAddrs`.
+pub fn resolve_peer_ip(addr: &str) -> Option<IpAddr> {
+    let host = extract_host(addr)?;
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Some(canonicalize_ip(ip));
+    }
+    if host.eq_ignore_ascii_case("localhost") {
+        return Some(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    }
+    addr.trim()
+        .to_socket_addrs()
+        .ok()
+        .and_then(|mut iter| iter.next().map(|sa| canonicalize_ip(sa.ip())))
+}
+
+/// Returns `true` if `addr` resolves syntactically or via DNS to a loopback host.
 pub fn is_loopback_addr(addr: &str) -> bool {
     let Some(host) = extract_host(addr) else {
         return false;
@@ -124,34 +149,32 @@ pub fn is_loopback_addr(addr: &str) -> bool {
         return true;
     }
     match host.parse::<IpAddr>() {
-        Ok(IpAddr::V4(v4)) => v4.is_loopback(),
-        Ok(IpAddr::V6(v6)) => {
-            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
-        }
-        Err(_) => false,
+        Ok(ip) => canonicalize_ip(ip).is_loopback(),
+        Err(_) => resolve_peer_ip(addr).is_some_and(|ip| ip.is_loopback()),
     }
 }
 
 /// Extract coarse subnet prefix (`/16` for IPv4, `/32` for IPv6) for outbound/tried diversity.
+/// Resolves DNS hostnames to their canonical IP before computing the prefix (H-31).
 pub fn coarse_prefix_of(addr: &str, allow_loopback_multi: bool) -> Option<CoarsePrefix> {
     if allow_loopback_multi && is_loopback_addr(addr) {
         return None;
     }
     let host = extract_host(addr)?;
-    if let Ok(ip) = host.parse::<IpAddr>() {
+    if let Some(ip) = host
+        .parse::<IpAddr>()
+        .ok()
+        .map(canonicalize_ip)
+        .or_else(|| resolve_peer_ip(addr))
+    {
         return match ip {
             IpAddr::V4(v4) => {
                 let o = v4.octets();
                 Some(CoarsePrefix::V4Slash16([o[0], o[1]]))
             }
             IpAddr::V6(v6) => {
-                if let Some(m) = v6.to_ipv4_mapped() {
-                    let o = m.octets();
-                    Some(CoarsePrefix::V4Slash16([o[0], o[1]]))
-                } else {
-                    let s = v6.segments();
-                    Some(CoarsePrefix::V6Slash32([s[0], s[1]]))
-                }
+                let s = v6.segments();
+                Some(CoarsePrefix::V6Slash32([s[0], s[1]]))
             }
         };
     }
@@ -159,25 +182,26 @@ pub fn coarse_prefix_of(addr: &str, allow_loopback_multi: bool) -> Option<Coarse
 }
 
 /// Extract fine subnet prefix (`/24` for IPv4, `/48` for IPv6) for inbound diversity & ban cooldown.
+/// Resolves DNS hostnames to their canonical IP before computing the prefix (H-31).
 pub fn fine_prefix_of(addr: &str, allow_loopback_multi: bool) -> Option<FinePrefix> {
     if allow_loopback_multi && is_loopback_addr(addr) {
         return None;
     }
     let host = extract_host(addr)?;
-    if let Ok(ip) = host.parse::<IpAddr>() {
+    if let Some(ip) = host
+        .parse::<IpAddr>()
+        .ok()
+        .map(canonicalize_ip)
+        .or_else(|| resolve_peer_ip(addr))
+    {
         return match ip {
             IpAddr::V4(v4) => {
                 let o = v4.octets();
                 Some(FinePrefix::V4Slash24([o[0], o[1], o[2]]))
             }
             IpAddr::V6(v6) => {
-                if let Some(m) = v6.to_ipv4_mapped() {
-                    let o = m.octets();
-                    Some(FinePrefix::V4Slash24([o[0], o[1], o[2]]))
-                } else {
-                    let s = v6.segments();
-                    Some(FinePrefix::V6Slash48([s[0], s[1], s[2]]))
-                }
+                let s = v6.segments();
+                Some(FinePrefix::V6Slash48([s[0], s[1], s[2]]))
             }
         };
     }
@@ -255,46 +279,13 @@ impl HandshakeResponse {
         self.verify(challenge, verifier)
     }
 
-    /// Verify a peer's handshake response against `challenge` AND enforce cryptographic identity
-    /// proof (`validator_id + vote_sig` verified by `ConsensusAuthVerifier` OR self-authenticated
-    /// `HashOtsPublicKey` whose `derive_node_id(&pk.merkle_root, pk.validator_id) == responder_id`, M-22).
-    pub fn verify_authenticated_peer(
+    /// Shared nonce, digest, and validator-signature verification core (M-22).
+    fn verify_core(
         &self,
         challenge: &HandshakeChallenge,
         verifier: Option<&dyn ConsensusAuthVerifier>,
-        peer_ots_pk: Option<&crate::safety_finality::HashOtsPublicKey>,
-        now_secs: u64,
-        max_age_secs: u64,
-    ) -> Result<(), String> {
-        self.verify_with_freshness(challenge, verifier, now_secs, max_age_secs)?;
-        if self.validator_id.is_some() {
-            return Ok(());
-        }
-        let Some(pk) = peer_ots_pk else {
-            return Err("non-validator handshake requires peer OTS public key".to_string());
-        };
-        let expected_id = derive_node_id(&pk.merkle_root, pk.validator_id);
-        if !ct_eq_32(&self.responder_id, &expected_id) {
-            return Err("responder_id does not match peer OTS public key".to_string());
-        }
-        let Some(sig) = self.vote_sig.as_ref() else {
-            return Err("non-validator handshake missing peer OTS signature".to_string());
-        };
-        let msg = challenge.canonical_bytes(&self.responder_id, &self.advertise_addr);
-        let mut reg = crate::safety_finality::ValidatorAuthRegistry::new();
-        reg.register_public_key(pk.clone());
-        if !reg.verify_validator_vote(pk.validator_id, &msg, sig) {
-            return Err("peer OTS handshake signature verification failed".to_string());
-        }
-        Ok(())
-    }
-
-    /// Verify a peer's handshake response against `challenge` (and `verifier` if validator-backed).
-    pub fn verify(
-        &self,
-        challenge: &HandshakeChallenge,
-        verifier: Option<&dyn ConsensusAuthVerifier>,
-    ) -> Result<(), String> {
+        allow_non_validator_sig: bool,
+    ) -> Result<Vec<u8>, String> {
         if !ct_eq_32(&self.challenge_nonce, &challenge.nonce) {
             return Err("handshake nonce mismatch".to_string());
         }
@@ -314,9 +305,55 @@ impl HandshakeResponse {
             if !v.verify_validator_vote(vid, &msg, sig) {
                 return Err(format!("validator {vid} failed handshake signature check"));
             }
-        } else if self.vote_sig.is_some() {
+        } else if !allow_non_validator_sig && self.vote_sig.is_some() {
             return Err("handshake provided vote_sig without validator_id".to_string());
         }
+        Ok(msg)
+    }
+
+    /// Verify a peer's handshake response against `challenge` AND enforce cryptographic identity
+    /// proof (`validator_id + vote_sig` verified by `ConsensusAuthVerifier` OR self-authenticated
+    /// `HashOtsPublicKey` whose `derive_node_id(&pk.merkle_root, pk.validator_id) == responder_id`, M-22).
+    pub fn verify_authenticated_peer(
+        &self,
+        challenge: &HandshakeChallenge,
+        verifier: Option<&dyn ConsensusAuthVerifier>,
+        peer_ots_pk: Option<&crate::safety_finality::HashOtsPublicKey>,
+        now_secs: u64,
+        max_age_secs: u64,
+    ) -> Result<(), String> {
+        if now_secs.abs_diff(challenge.timestamp_secs) > max_age_secs {
+            return Err("handshake challenge timestamp expired or skewed".to_string());
+        }
+        let msg = self.verify_core(challenge, verifier, true)?;
+        if self.validator_id.is_some() {
+            return Ok(());
+        }
+        let Some(pk) = peer_ots_pk else {
+            return Err("non-validator handshake requires peer OTS public key".to_string());
+        };
+        let expected_id = derive_node_id(&pk.merkle_root, pk.validator_id);
+        if !ct_eq_32(&self.responder_id, &expected_id) {
+            return Err("responder_id does not match peer OTS public key".to_string());
+        }
+        let Some(sig) = self.vote_sig.as_ref() else {
+            return Err("non-validator handshake missing peer OTS signature".to_string());
+        };
+        let mut reg = crate::safety_finality::ValidatorAuthRegistry::new();
+        reg.register_public_key(pk.clone());
+        if !reg.verify_validator_vote(pk.validator_id, &msg, sig) {
+            return Err("peer OTS handshake signature verification failed".to_string());
+        }
+        Ok(())
+    }
+
+    /// Verify a peer's handshake response against `challenge` (and `verifier` if validator-backed).
+    pub fn verify(
+        &self,
+        challenge: &HandshakeChallenge,
+        verifier: Option<&dyn ConsensusAuthVerifier>,
+    ) -> Result<(), String> {
+        self.verify_core(challenge, verifier, false)?;
         Ok(())
     }
 
@@ -393,19 +430,10 @@ fn normalize_ban_key(peer_addr: &str, allow_loopback_multi: bool) -> String {
     if allow_loopback_multi && is_loopback_addr(peer_addr) {
         return peer_addr.trim().to_ascii_lowercase();
     }
+    if let Some(ip) = resolve_peer_ip(peer_addr) {
+        return ip.to_string();
+    }
     if let Some(host) = extract_host(peer_addr) {
-        if let Ok(ip) = host.parse::<IpAddr>() {
-            return match ip {
-                IpAddr::V6(v6) => {
-                    if let Some(m) = v6.to_ipv4_mapped() {
-                        m.to_string()
-                    } else {
-                        v6.to_string()
-                    }
-                }
-                IpAddr::V4(v4) => v4.to_string(),
-            };
-        }
         return host.to_ascii_lowercase();
     }
     peer_addr.trim().to_ascii_lowercase()
@@ -1311,5 +1339,33 @@ mod tests {
                 .is_err(),
             "L-19: insert_unverified must enforce max_inbound_per_v6_48 on IPv6 /48 peers"
         );
+
+        // M-22: Non-validator peer handshake MUST succeed under verify_authenticated_peer with OTS key.
+        let peer_kp =
+            crate::safety_finality::HashOtsValidatorKey::from_seed_with_height(42, [0x42u8; 32], 3);
+        let peer_pk = peer_kp.public_key();
+        let peer_node_id = derive_node_id(&peer_pk.merkle_root, peer_pk.validator_id);
+        let ch = HandshakeChallenge {
+            challenger_id: self_id,
+            nonce: [0x5Au8; 32],
+            timestamp_secs: now,
+        };
+        let hs_msg = ch.canonical_bytes(&peer_node_id, "203.0.113.99:9000");
+        let hs_sig = peer_kp.sign_message(&hs_msg);
+        let hs_resp = HandshakeResponse::build(
+            &ch,
+            peer_node_id,
+            "203.0.113.99:9000".to_string(),
+            None,
+            Some(hs_sig),
+        );
+        assert!(
+            hs_resp
+                .verify_authenticated_peer(&ch, None, Some(&peer_pk), now + 5, 60)
+                .is_ok(),
+            "M-22: valid non-validator OTS handshake must pass verify_authenticated_peer"
+        );
+        // Legacy unauthenticated `verify()` still rejects orphan vote_sig without validator_id.
+        assert!(hs_resp.verify(&ch, None).is_err());
     }
 }

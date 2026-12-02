@@ -355,8 +355,10 @@ fn http_post_json(base_url: &str, path: &str, body: &str) -> Result<String, Stri
     stream
         .write_all(req.as_bytes())
         .map_err(|e| format!("write {path} failed: {e}"))?;
+    // L-10: Bound HTTP response read to 16 MiB so a malicious peer cannot OOM the CLI.
     let mut raw = Vec::new();
     stream
+        .take(16 * 1024 * 1024)
         .read_to_end(&mut raw)
         .map_err(|e| format!("read {path} response failed: {e}"))?;
     let text = String::from_utf8_lossy(&raw).into_owned();
@@ -1515,7 +1517,7 @@ fn parse_registered_auth_keys(body: &str) -> Result<Vec<(u64, u128, u128)>, Stri
     Ok(keys)
 }
 
-fn format_pop_commit_json(commit: &PopCommitment) -> String {
+fn format_pop_commit_json(commit: &PopCommitment, validator_sig_hex: Option<&str>) -> String {
     let mut digests_json = String::from("[");
     for (i, &d) in commit.page_digests.iter().enumerate() {
         if i > 0 {
@@ -1532,8 +1534,12 @@ fn format_pop_commit_json(commit: &PopCommitment) -> String {
         beaver_digests_json.push_str(&format!("\"0x{:032x}\"", d));
     }
     beaver_digests_json.push(']');
+    let sig_extra = match validator_sig_hex {
+        Some(hex) => format!(",\"validator_sig_hex\":\"{hex}\""),
+        None => String::new(),
+    };
     format!(
-        "{{\"validator_id\":{},\"epoch\":{},\"pad_pages_mined\":{},\"beaver_triples_mined\":{},\"commit_r\":\"0x{:032x}\",\"commit_s\":\"0x{:032x}\",\"page_digests\":{},\"batch_commitment\":\"{}\",\"beaver_triple_digests\":{},\"beaver_commitment\":\"{}\"}}",
+        "{{\"validator_id\":{},\"epoch\":{},\"pad_pages_mined\":{},\"beaver_triples_mined\":{},\"commit_r\":\"0x{:032x}\",\"commit_s\":\"0x{:032x}\",\"page_digests\":{},\"batch_commitment\":\"{}\",\"beaver_triple_digests\":{},\"beaver_commitment\":\"{}\"{}}}",
         commit.validator_id,
         commit.epoch,
         commit.pad_pages_mined,
@@ -1544,6 +1550,7 @@ fn format_pop_commit_json(commit: &PopCommitment) -> String {
         hex_encode_bytes(&commit.batch_commitment),
         beaver_digests_json,
         hex_encode_bytes(&commit.beaver_commitment),
+        sig_extra,
     )
 }
 
@@ -1552,6 +1559,7 @@ fn format_pop_submit_json(
     receipt: &BilateralDeliveryReceipt,
     payout_addr_opt: Option<&str>,
     difficulty_nonce: u64,
+    validator_sig_hex: Option<&str>,
 ) -> String {
     let mut samples_json = String::from("[");
     for (i, (_, sample)) in proof.audited_pad_samples.iter().enumerate() {
@@ -1573,18 +1581,23 @@ fn format_pop_submit_json(
     }
     digests_json.push(']');
 
-    let payout_extra = match payout_addr_opt {
+    let mut extra = match payout_addr_opt {
         Some(addr) => {
             format!(",\"payout_address\":\"{addr}\",\"difficulty_nonce\":{difficulty_nonce}")
         }
         None => format!(",\"difficulty_nonce\":{difficulty_nonce}"),
     };
+    if let Some(hex) = validator_sig_hex {
+        extra.push_str(&format!(",\"validator_sig_hex\":\"{hex}\""));
+    }
 
     format!(
         concat!(
             "{{",
             "\"validator_id\":{},",
             "\"epoch\":{},",
+            "\"pad_pages_mined\":{},",
+            "\"beaver_triples_mined\":{},",
             "\"audited_pad_index\":{},",
             "\"audited_triple_index\":{},",
             "\"audited_pad_samples\":{},",
@@ -1601,11 +1614,15 @@ fn format_pop_submit_json(
             "\"y1_bits\":{},",
             "\"counterparty_id\":{},",
             "\"pages_commitment_digest\":\"0x{:032x}\",",
-            "\"counterparty_mac\":\"{}\"{}",
+            "\"counterparty_mac\":\"{}\",",
+            "\"blocks_finalized\":{},",
+            "\"pss_refreshes_completed\":{}{}",
             "}}"
         ),
         proof.validator_id,
         proof.epoch,
+        proof.pad_pages_mined,
+        proof.beaver_triples_mined,
         proof.audited_pad_index,
         proof.audited_triple_index,
         samples_json,
@@ -1623,7 +1640,9 @@ fn format_pop_submit_json(
         receipt.counterparty_id,
         receipt.pages_commitment_digest,
         hex_encode_bytes(&receipt.counterparty_mac),
-        payout_extra,
+        proof.blocks_finalized,
+        proof.pss_refreshes_completed,
+        extra,
     )
 }
 
@@ -1696,13 +1715,82 @@ struct RemotePopRoundResult {
     payout_vern: u64,
 }
 
+/// Load an optional persistent `HashOtsValidatorKey` for authenticated PoP mining (`H-29`),
+/// reading `--validator-key-seed <64-hex>` or `--validator-keystore <path>` (or env
+/// `VRNM_VALIDATOR_KEY_SEED`) and advancing its leaf counter from `<keystore>.leaf` so one-time
+/// validator WOTS+ leaves are never reused across restarts.
+fn load_miner_validator_key(
+    args: &[String],
+    validator_id: u64,
+) -> Result<(Option<vernam_rs::safety_finality::HashOtsValidatorKey>, Option<PathBuf>), String> {
+    let keystore_path = get_flag(args, "--validator-keystore").map(PathBuf::from);
+    let seed_hex_opt = if let Some(ref kp) = keystore_path {
+        let raw = fs::read_to_string(kp)
+            .map_err(|e| format!("failed to read --validator-keystore '{}': {e}", kp.display()))?;
+        Some(raw.trim().to_string())
+    } else if let Some(s) = get_flag(args, "--validator-key-seed") {
+        Some(s)
+    } else {
+        env::var("VRNM_VALIDATOR_KEY_SEED")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let Some(seed_hex) = seed_hex_opt else {
+        return Ok((None, None));
+    };
+    let clean = seed_hex
+        .strip_prefix("0x")
+        .or_else(|| seed_hex.strip_prefix("0X"))
+        .unwrap_or(&seed_hex);
+    if clean.len() != 64 || !clean.is_ascii() {
+        return Err(
+            "validator key seed must be a 64-character hex string (32 bytes)".to_string(),
+        );
+    }
+    let mut seed = [0u8; 32];
+    for (i, chunk) in clean.as_bytes().chunks_exact(2).enumerate() {
+        let s = std::str::from_utf8(chunk).map_err(|_| "invalid hex in validator key seed")?;
+        seed[i] = u8::from_str_radix(s, 16).map_err(|_| "invalid hex in validator key seed")?;
+    }
+    let key = vernam_rs::safety_finality::HashOtsValidatorKey::from_seed_with_height(
+        validator_id,
+        seed,
+        10,
+    );
+    let leaf_file = keystore_path.map(|p| {
+        let mut os = p.into_os_string();
+        os.push(".leaf");
+        PathBuf::from(os)
+    });
+    if let Some(ref lf) = leaf_file
+        && let Ok(txt) = fs::read_to_string(lf)
+        && let Ok(min_leaf) = txt.trim().parse::<u32>()
+    {
+        key.advance_next_leaf_to(min_leaf);
+    }
+    Ok((Some(key), leaf_file))
+}
+
+fn persist_miner_validator_leaf(
+    key: &vernam_rs::safety_finality::HashOtsValidatorKey,
+    leaf_file: Option<&Path>,
+) {
+    if let Some(lf) = leaf_file {
+        let _ = fs::write(lf, format!("{}\n", key.next_leaf_index()));
+    }
+}
+
 /// Execute a real interactive remote Proof-of-Pad round against a Vernam testnet node:
 /// 1. Mine fresh OTP pages + Beaver triples locally (`PopMiner::mine_pad_batch`).
-/// 2. Pre-commit page & Beaver digests to `POST /pop/commit` and read `network_difficulty`.
+/// 2. Pre-commit page & Beaver digests to `POST /pop/commit` (signed with `validator_key` when
+///    provided, H-29) and read `network_difficulty`.
 /// 3. Deliver pad pages to counterparty `POST /pop/cosign` to obtain a `BilateralDeliveryReceipt`
 ///    (zero secret `peer_key_r`/`peer_key_s` exposure, C-12 / L-18).
 /// 4. ALWAYS grind LWMA-1 `difficulty_nonce` across `cores` threads (even when payout is omitted!).
-/// 5. Open ONLY the challenged slots + sacrificed Beaver triple and submit to `POST /pop/submit`.
+/// 5. Open ONLY the challenged slots + sacrificed Beaver triple and submit to `POST /pop/submit`
+///    (signed with `validator_key` binding `payout_address`, `difficulty_nonce`, and all proof fields).
+#[allow(clippy::too_many_arguments)]
 fn submit_remote_pop_round(
     rpc: &WalletRpcClient,
     cosign_url: &str,
@@ -1711,6 +1799,8 @@ fn submit_remote_pop_round(
     triples: usize,
     cores: usize,
     payout_address: Option<&str>,
+    validator_key: Option<&vernam_rs::safety_finality::HashOtsValidatorKey>,
+    leaf_file: Option<&Path>,
 ) -> Result<RemotePopRoundResult, String> {
     let mut batch = PopMiner::mine_pad_batch(validator_id, pages, triples)
         .map_err(|e| format!("local PoP mine failed: {e}"))?;
@@ -1719,7 +1809,32 @@ fn submit_remote_pop_round(
     let commit_s = random_field_elem();
     let commit = PopMiner::commit_batch(&batch, commit_r, commit_s);
 
-    let commit_body = format_pop_commit_json(&commit);
+    let commit_sig_hex: Option<String> = if let Some(vk) = validator_key {
+        let active_epoch = rpc
+            .status()
+            .ok()
+            .and_then(|st| parse_json_u64(&st, "tokenomics_epoch"))
+            .unwrap_or(commit.epoch);
+        let commit_msg = vernam_rs::testnet_server::pop_http_commit_sign_bytes(
+            validator_id,
+            active_epoch,
+            commit.pad_pages_mined,
+            commit.beaver_triples_mined,
+            commit.commit_r,
+            commit.commit_s,
+            &commit.batch_commitment,
+            &commit.beaver_commitment,
+        );
+        let sig = vk
+            .try_sign_message(&commit_msg)
+            .map_err(|e| format!("validator commit signing failed: {e}"))?;
+        persist_miner_validator_leaf(vk, leaf_file);
+        Some(hex_encode_bytes(&sig.ots_sig_bytes))
+    } else {
+        None
+    };
+
+    let commit_body = format_pop_commit_json(&commit, commit_sig_hex.as_deref());
     let commit_resp = rpc
         .pop_commit(&commit_body)
         .map_err(|e| format!("POST /pop/commit failed: {e}"))?;
@@ -1822,7 +1937,57 @@ fn submit_remote_pop_round(
     );
     let hashrate_hps = hashes_tried as f64 / secs;
 
-    let submit_body = format_pop_submit_json(&proof, &peer_receipt, payout_address, nonce);
+    // H-29: Authenticate the entire `/pop/submit` payload (including `--payout` and `difficulty_nonce`)
+    // with the validator's Merkle WOTS+ key so no third party can hijack payouts or frame the validator.
+    let submit_sig_hex: Option<String> = if let Some(vk) = validator_key {
+        let raw_samples: Vec<Vec<u8>> = proof
+            .audited_pad_samples
+            .iter()
+            .map(|(_, s)| s.clone())
+            .collect();
+        let submit_msg = vernam_rs::testnet_server::pop_http_submit_sign_bytes(
+            proof.validator_id,
+            proof.epoch,
+            proof.pad_pages_mined,
+            proof.beaver_triples_mined,
+            proof.audited_pad_index as u64,
+            proof.audited_triple_index as u64,
+            &raw_samples,
+            proof.sacrificed_triple.a,
+            proof.sacrificed_triple.b,
+            proof.sacrificed_triple.c,
+            &proof.page_digests,
+            &proof.batch_commitment,
+            &proof.sample_commitment_tag,
+            &proof.challenged_slots_tag,
+            proof.qkd_telemetry.qber.to_bits(),
+            proof.qkd_telemetry.sifted_bits as u64,
+            proof.qkd_telemetry.decoy_yield_ratio.to_bits(),
+            proof.qkd_telemetry.single_photon_yield_lower_bound.to_bits(),
+            peer_receipt.counterparty_id,
+            peer_receipt.pages_commitment_digest,
+            &peer_receipt.counterparty_mac,
+            proof.blocks_finalized,
+            proof.pss_refreshes_completed,
+            payout_bind,
+            Some(nonce),
+        );
+        let sig = vk
+            .try_sign_message(&submit_msg)
+            .map_err(|e| format!("validator submit signing failed: {e}"))?;
+        persist_miner_validator_leaf(vk, leaf_file);
+        Some(hex_encode_bytes(&sig.ots_sig_bytes))
+    } else {
+        None
+    };
+
+    let submit_body = format_pop_submit_json(
+        &proof,
+        &peer_receipt,
+        payout_address,
+        nonce,
+        submit_sig_hex.as_deref(),
+    );
     let submit_resp = rpc
         .pop_submit(&submit_body)
         .map_err(|e| format!("POST /pop/submit failed: {e}"))?;
@@ -1879,12 +2044,18 @@ fn cmd_miner(args: &[String]) -> Result<(), String> {
     };
     let node_url = resolve_node_url(args, None);
     let cosign_url = get_flag(args, "--counterparty-url").unwrap_or_else(|| node_url.clone());
+    let (validator_key, leaf_file) = load_miner_validator_key(args, validator_id)?;
     let rpc = WalletRpcClient::new(&node_url).map_err(|e| format!("rpc: {e}"))?;
 
     println!("========================================================================");
-    println!("  VERNAM (VRNM) v4.2 INTERACTIVE PROOF-OF-PAD (PoP) ENTROPY MINER");
+    println!("  VERNAM (VRNM) v4.3 INTERACTIVE PROOF-OF-PAD (PoP) ENTROPY MINER");
     println!("  Validator ID : V{validator_id} | Worker Cores : {cores}");
     println!("  Target Node  : {node_url} (POST /pop/commit -> /pop/cosign -> /pop/submit)");
+    if validator_key.is_some() {
+        println!("  Validator Sig: ENABLED (HashOtsValidatorKey WOTS+ bound to payout + proof)");
+    } else {
+        println!("  Validator Sig: UNSIGNED (devnet only; pass --validator-keystore <path> on hardened nodes)");
+    }
     if let Some(ref addr) = payout_address {
         println!("  Payout Addr  : {addr} (Bech32m verified)");
     }
@@ -1906,6 +2077,8 @@ fn cmd_miner(args: &[String]) -> Result<(), String> {
             triples,
             cores,
             payout_address.as_deref(),
+            validator_key.as_ref(),
+            leaf_file.as_deref(),
         );
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1_000.0;
         let pads_per_sec = pages as f64 / (elapsed_ms / 1_000.0).max(1e-6);
@@ -2850,6 +3023,7 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
             let cosign_url =
                 get_flag(rest, "--counterparty-url").unwrap_or_else(|| node_url.clone());
             let rpc = WalletRpcClient::new(&node_url).map_err(|e| format!("rpc: {e}"))?;
+            let (validator_key, leaf_file) = load_miner_validator_key(rest, validator_id)?;
             let out = submit_remote_pop_round(
                 &rpc,
                 &cosign_url,
@@ -2858,6 +3032,8 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
                 triples,
                 1,
                 payout_address.as_deref(),
+                validator_key.as_ref(),
+                leaf_file.as_deref(),
             )?;
             println!(
                 "Verified Remote Proof-of-Pad (PoP) Epoch Mined @ {node_url} (V{validator_id}, diff={}, QBER={:.2}%):",
@@ -2916,8 +3092,10 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             allowed_lane: CAP_DOMAIN_STREAM_CHANNEL,
             session_key_root: [0x11u8; 32],
         };
+        let t_open = Instant::now();
         let mut ch = ItStreamChannel::open(1, deleg, [1u8; 32], [2u8; 32], 10_000_000, 1_000_000, 10_000)
             .map_err(|e| format!("{e}"))?;
+        let channel_open_us = t_open.elapsed().as_secs_f64() * 1e6;
         let t_tick = Instant::now();
         for seq in 1..=10_000u64 {
             let tk = ch.emit_tick(seq, seq * 10).map_err(|e| format!("{e}"))?;
@@ -2925,7 +3103,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         }
         let tick_ns = t_tick.elapsed().as_nanos() as f64 / 10_000.0;
         let full_tick_tps = 1e9 / tick_ns.max(1.0);
-        let l2_stream_cw_only_tps = benchmark_l2_stream_ticks_per_sec(4, 200_000);
+        let l2_stream_4t_tps = benchmark_l2_stream_ticks_per_sec(4, 200_000);
 
         println!("[F] AVX-512IFMA SPDZ SIMD Batch & Pure-IT L2 Streaming Payment Channels:");
         println!(
@@ -2934,13 +3112,17 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             spdz_simd_cps / 1e6
         );
         println!(
+            "    ItStreamChannel Setup (10k ticks)    : {:>12.1} us (one-time channel open + pad allocation)",
+            channel_open_us
+        );
+        println!(
             "    ItStreamChannel 1T Full Tick         : {:>12.1} ns/tick ({:.2}M ticks/s; real SHA3-256 + CW-MAC + pad burn)",
             tick_ns,
             full_tick_tps / 1e6
         );
         println!(
-            "    ItStreamChannel 4T CW-MAC Microbench : {:>12.2}M ticks/s (in-register CW-MAC only; zero SHAKE256/SHA3/pad-burn)",
-            l2_stream_cw_only_tps / 1e6
+            "    ItStreamChannel 4T Full Emit+Accept  : {:>12.2}M ticks/s (real 4T emit+accept; 1 WOTS+ checkpoint amortized per 32,768 linear ticks)",
+            l2_stream_4t_tps / 1e6
         );
         return Ok(());
     }
@@ -3695,7 +3877,7 @@ mod cli_tests {
             random_nonzero_field_elem(),
             random_field_elem(),
         );
-        let cj = format_pop_commit_json(&commit);
+        let cj = format_pop_commit_json(&commit, None);
         assert!(cj.contains("\"beaver_triple_digests\":"));
         assert!(cj.contains("\"beaver_commitment\":"));
         let ch = PopAuditor::issue_beacon_challenge(0, 0, 12345u128, 2).unwrap();
@@ -3710,7 +3892,7 @@ mod cli_tests {
             batch.qkd_telemetry,
             &PeerReceiptKey::generate(),
         );
-        let sj = format_pop_submit_json(&proof, &rcpt, None, 42);
+        let sj = format_pop_submit_json(&proof, &rcpt, None, 42, None);
         assert!(
             sj.contains("\"difficulty_nonce\":42"),
             "difficulty_nonce must always be emitted even when payout_address is omitted"

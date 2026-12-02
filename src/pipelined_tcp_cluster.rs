@@ -204,10 +204,23 @@ pub fn read_and_verify_vrm3_frame<R: Read>(
     buf: &mut Vec<u8>,
 ) -> Result<Option<Vrm3Header>, PipelinedTcpError> {
     let mut hdr = [0u8; VRM3_HEADER_LEN];
-    match reader.read_exact(&mut hdr) {
+    // M-12: Read byte 0 first so clean EOF (0 bytes) returns Ok(None), while a truncated
+    // partial header (1..23 bytes) returns Err(InvalidFrame) instead of silent Ok(None)!
+    loop {
+        match reader.read(&mut hdr[0..1]) {
+            Ok(0) => return Ok(None),
+            Ok(1) => break,
+            Ok(_) => unreachable!(),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::ConnectionReset => return Ok(None),
+            Err(e) => return Err(PipelinedTcpError::Io(e.to_string())),
+        }
+    }
+    match reader.read_exact(&mut hdr[1..]) {
         Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) if e.kind() == io::ErrorKind::ConnectionReset => return Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+            return Err(PipelinedTcpError::InvalidFrame("truncated VRM3 header"));
+        }
         Err(e) => return Err(PipelinedTcpError::Io(e.to_string())),
     }
 
@@ -325,6 +338,42 @@ enum AvxVerifyOutcome {
     InvalidMac,
 }
 
+/// Compute the canonical 32-byte `SHA3-256` batch content digest over `(tx_count, shard_id,
+/// wave_id, senders, recipients, amounts)` excluding the per-validator 16-byte folded tag slot
+/// `[16..32]` so all 4 validators compute the identical digest to bind into `KIND_DAG_VOTE` (M-11).
+pub fn compute_soa_batch_content_digest(payload: &[u8]) -> Result<[u8; 32], PipelinedTcpError> {
+    if payload.len() < 32 {
+        return Err(PipelinedTcpError::InvalidFrame("truncated DagBatchPayload"));
+    }
+    let mut raw = Vec::with_capacity(payload.len() - 16);
+    raw.extend_from_slice(&payload[0..16]);
+    raw.extend_from_slice(&payload[32..]);
+    Ok(crate::keccak::sha3_256_domain(
+        b"VRNM_TCP_BATCH_DIGEST_V1",
+        &raw,
+    ))
+}
+
+/// Verify and execute a received `auth_mode = 2` SoA `DagBatchPayload` on a validator's isolated
+/// ledger (`accounts: &mut [AccountSlot]`), enforcing `shard_id == expected_shard_id` (M-11),
+/// 100% of balance/anti-replay invariants, and the validator's private Mode A Stride-8 Poly-CW tag.
+pub fn verify_and_execute_wire_soa_batch_for_shard(
+    payload: &[u8],
+    expected_shard_id: u32,
+    accounts: &mut [AccountSlot],
+    r_batch: u128,
+    s_batch: u128,
+) -> Result<(u64, usize), PipelinedTcpError> {
+    if payload.len() < 32 {
+        return Err(PipelinedTcpError::InvalidFrame("truncated DagBatchPayload"));
+    }
+    let shard_id = u32::from_le_bytes(payload[4..8].try_into().unwrap());
+    if shard_id != expected_shard_id {
+        return Err(PipelinedTcpError::InvalidFrame("DagBatchPayload shard_id mismatch"));
+    }
+    verify_and_execute_wire_soa_batch(payload, accounts, r_batch, s_batch)
+}
+
 /// Verify and execute a received `auth_mode = 2` SoA `DagBatchPayload` on a validator's isolated
 /// ledger (`accounts: &mut [AccountSlot]`), checking 100% of balance/anti-replay invariants AND
 /// verifying the 127-bit Mode A Stride-8 Poly-CW folded batch tag via AVX-512IFMA!
@@ -420,8 +469,8 @@ pub fn verify_and_execute_wire_soa_batch(
             | ((r as u128) << 32)
             | (((amt & 0x00FF_FFFF_FFFF_FFFF) as u128) << 64);
         let w1 = ((amt >> 56) as u128) | ((page as u128) << 8);
-        acc0 = add_mod(mul_mod(acc0, key.r_sq), w0);
-        acc1 = add_mod(mul_mod(acc1, key.r_sq), w1);
+        acc0 = add_mod(mul_mod(acc0, key.r_sq()), w0);
+        acc1 = add_mod(mul_mod(acc1, key.r_sq()), w1);
     }
 
     let computed = key.finalize_tag(acc0, acc1);
@@ -448,7 +497,7 @@ unsafe fn verify_wire_soa_avx512(
         _mm512_loadu_si512, _mm512_setzero_si512, _mm512_slli_epi64, _mm512_storeu_si512,
     };
 
-    let step8_f = Field8x::splat(key.r_sq_8);
+    let step8_f = Field8x::splat(key.r_sq_8());
     let (y0, y1, y2, y2_s) = unsafe {
         let y0 = _mm512_loadu_si512(step8_f.l0.as_ptr().cast());
         let y1 = _mm512_loadu_si512(step8_f.l1.as_ptr().cast());
@@ -544,9 +593,10 @@ unsafe fn verify_wire_soa_avx512(
 
     let mut acc0 = 0u128;
     let mut acc1 = 0u128;
+    let pows8 = key.r_sq_pows8();
     for lane in 0..8 {
-        acc0 = add_mod(acc0, mul_mod(lanes0[lane], key.r_sq_pows8[lane]));
-        acc1 = add_mod(acc1, mul_mod(lanes1[lane], key.r_sq_pows8[lane]));
+        acc0 = add_mod(acc0, mul_mod(lanes0[lane], pows8[lane]));
+        acc1 = add_mod(acc1, mul_mod(lanes1[lane], pows8[lane]));
     }
 
     while i < n {
@@ -573,8 +623,8 @@ unsafe fn verify_wire_soa_avx512(
             | ((r_u32 as u128) << 32)
             | (((amt & 0x00FF_FFFF_FFFF_FFFF) as u128) << 64);
         let w1 = ((amt >> 56) as u128) | ((page as u128) << 8);
-        acc0 = add_mod(mul_mod(acc0, key.r_sq), w0);
-        acc1 = add_mod(mul_mod(acc1, key.r_sq), w1);
+        acc0 = add_mod(mul_mod(acc0, key.r_sq()), w0);
+        acc1 = add_mod(mul_mod(acc1, key.r_sq()), w1);
         i += 1;
     }
 
@@ -755,25 +805,91 @@ impl FiberDelaySender {
     }
 }
 
+/// Bounded non-blocking accept helper preventing indefinite hang in `run_pipelined_tcp_consensus` (H-15).
+fn accept_with_timeout(
+    listener: &TcpListener,
+    timeout: Duration,
+    shutdown: &AtomicBool,
+) -> Result<TcpStream, PipelinedTcpError> {
+    listener.set_nonblocking(true)?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        if shutdown.load(Ordering::Acquire) {
+            return Err(PipelinedTcpError::Timeout);
+        }
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let _ = stream.set_nonblocking(false);
+                return Ok(stream);
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    return Err(PipelinedTcpError::Timeout);
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(e) => return Err(PipelinedTcpError::Io(e.to_string())),
+        }
+    }
+}
+
+/// RAII cleanup guard ensuring every spawned thread and socket is unconditionally shut down and
+/// joined on ANY early error or timeout return (H-15).
+struct ClusterCleanupGuard {
+    shutdown: Arc<AtomicBool>,
+    peer_senders: Vec<FiberDelaySender>,
+    follower_handles: Vec<JoinHandle<()>>,
+    vote_addrs: Vec<SocketAddr>,
+    vote_readers: Vec<JoinHandle<()>>,
+}
+
+impl Drop for ClusterCleanupGuard {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        for peer in self.peer_senders.drain(..) {
+            peer.close();
+        }
+        for va in &self.vote_addrs {
+            let _ = TcpStream::connect(va).map(|s| s.shutdown(Shutdown::Both));
+        }
+        for h in self.follower_handles.drain(..) {
+            let _ = h.join();
+        }
+        for h in self.vote_readers.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
 /// Run a real 4-validator (`N = 4, f = 1, quorum = 3`) 1-hop pipelined binary TCP replication
 /// cluster across 4 independent `TcpListener` daemons (each owning its own isolated `AccountSlot`
-/// ledger and verifying 100% of frame Carter-Wegman MACs + 100% of SoA transaction proofs &
-/// balances, with OS-CSPRNG session keys and online frame/MAC construction inside the timer, H-16).
+/// ledger, independent per-validator Mode A batch secret, shard_id check, 32-byte SHA3-256
+/// batch-digest-bound votes, bounded timeouts, and RAII thread/socket cleanup: H-15, M-11, M-12).
 pub fn run_pipelined_tcp_consensus(
     cfg: PipelinedTcpConfig,
 ) -> Result<PipelinedTcpReport, PipelinedTcpError> {
-    if cfg.batch_size < 8 || cfg.total_waves == 0 || cfg.pipeline_window == 0 {
+    // M-12: Reject num_accounts < 2 to prevent `% 0` division-by-zero panic and self-transfer failure.
+    if cfg.batch_size < 8
+        || cfg.total_waves == 0
+        || cfg.pipeline_window == 0
+        || cfg.num_accounts < 2
+    {
         return Err(PipelinedTcpError::InvalidParameters(
-            "invalid pipelined TCP config",
+            "invalid pipelined TCP config (require batch_size >= 8, total_waves >= 1, pipeline_window >= 1, num_accounts >= 2)",
         ));
     }
 
     let one_way = Duration::from_millis(cfg.wan_one_way_ms);
-    // H-16: Fresh OS-CSPRNG per-session keys (never hardcoded constants!).
+    let expected_shard_id = 0u32;
+    // H-16 & M-11: Fresh OS-CSPRNG per-session keys AND independent per-validator Mode A secrets!
     let r_link: u128 = random_nonzero_field_elem();
     let s_link: u128 = random_field_elem();
-    let r_batch: u128 = random_nonzero_field_elem();
-    let s_batch: u128 = random_field_elem();
+    let per_validator_batch_keys: [(u128, u128); 4] = [
+        (random_nonzero_field_elem(), random_field_elem()),
+        (random_nonzero_field_elem(), random_field_elem()),
+        (random_nonzero_field_elem(), random_field_elem()),
+        (random_nonzero_field_elem(), random_field_elem()),
+    ];
 
     // 1. Bind 3 real follower validator TCP listeners on independent OS ports (proposer = V0,
     //    followers = V1, V2, V3; quorum = V0 self-vote + >= 2 distinct follower ACKs = 3-of-4).
@@ -793,31 +909,46 @@ pub fn run_pipelined_tcp_consensus(
 
     let shutdown = Arc::new(AtomicBool::new(false));
     let committed_waves = Arc::new(AtomicUsize::new(0));
+    let active_vote_readers = Arc::new(AtomicUsize::new(3));
+    let commit_cv = Arc::new((Mutex::new(0usize), Condvar::new()));
     // Per-wave deduplicated validator bitmask (bit 0 = proposer V0 self-vote; kills vote stuffing, C-15!).
     let vote_masks: Arc<Vec<AtomicU64>> = Arc::new(
         (0..cfg.total_waves)
             .map(|_| AtomicU64::new(1u64 << 0))
             .collect(),
     );
+    // M-11: Expected 32-byte SHA3-256 batch digest per wave so votes cannot endorse equivocating batches!
+    let wave_expected_digests: Arc<Mutex<Vec<Option<[u8; 32]>>>> =
+        Arc::new(Mutex::new(vec![None; cfg.total_waves]));
     let wave_send_times: Arc<Mutex<Vec<Option<Instant>>>> =
         Arc::new(Mutex::new(vec![None; cfg.total_waves]));
     let wave_finality_us: Arc<Mutex<Vec<u64>>> =
         Arc::new(Mutex::new(Vec::with_capacity(cfg.total_waves)));
 
-    // 2. Spawn 3 independent follower validator TCP daemons (distinct pairwise directed keys, C-15!).
-    let mut follower_handles = Vec::with_capacity(3);
+    let mut cleanup = ClusterCleanupGuard {
+        shutdown: Arc::clone(&shutdown),
+        peer_senders: Vec::with_capacity(3),
+        follower_handles: Vec::with_capacity(3),
+        vote_addrs: vote_addrs.clone(),
+        vote_readers: Vec::with_capacity(3),
+    };
+
+    // 2. Spawn 3 independent follower validator TCP daemons (distinct pairwise directed keys +
+    //    independent per-validator Mode A batch secret, C-15, M-11!).
     for (idx, listener) in listeners.into_iter().enumerate() {
         let validator_id = (idx + 1) as u32;
         let my_vote_addr = vote_addrs[idx];
         let (r_in, s_in) = derive_pairwise_link_root(r_link, s_link, 0, validator_id);
         let (r_out, s_out) = derive_pairwise_link_root(r_link, s_link, validator_id, 0);
+        let (r_batch_v, s_batch_v) = per_validator_batch_keys[validator_id as usize];
         let n_accts = cfg.num_accounts;
         let sd = Arc::clone(&shutdown);
-        follower_handles.push(
+        cleanup.follower_handles.push(
             thread::Builder::new()
                 .name(format!("vrnm-tcp-val-{validator_id}"))
                 .spawn(move || {
-                    let Ok((stream, _)) = listener.accept() else {
+                    let Ok(stream) = accept_with_timeout(&listener, Duration::from_secs(10), &sd)
+                    else {
                         return;
                     };
                     let _ = stream.set_nodelay(true);
@@ -862,21 +993,33 @@ pub fn run_pipelined_tcp_consensus(
                                 if peeked_wave != next_expected_wave {
                                     break;
                                 }
-                                if let Ok((wave_id, _txs)) = verify_and_execute_wire_soa_batch(
-                                    payload,
-                                    &mut accounts,
-                                    r_batch,
-                                    s_batch,
-                                ) {
+                                let Ok(batch_digest) = compute_soa_batch_content_digest(payload)
+                                else {
+                                    break;
+                                };
+                                // M-11: Enforce expected_shard_id AND per-validator private batch key!
+                                if let Ok((wave_id, _txs)) =
+                                    verify_and_execute_wire_soa_batch_for_shard(
+                                        payload,
+                                        expected_shard_id,
+                                        &mut accounts,
+                                        r_batch_v,
+                                        s_batch_v,
+                                    )
+                                {
                                     next_expected_wave = wave_id.saturating_add(1);
                                     vote_seq += 1;
-                                    let mut vf = Vec::with_capacity(64);
+                                    // M-11: Bind 32-byte SHA3-256 batch_digest into KIND_DAG_VOTE (40 bytes)!
+                                    let mut vote_payload = [0u8; 40];
+                                    vote_payload[0..8].copy_from_slice(&wave_id.to_le_bytes());
+                                    vote_payload[8..40].copy_from_slice(&batch_digest);
+                                    let mut vf = Vec::with_capacity(96);
                                     if encode_vrm3_frame(
                                         KIND_DAG_VOTE,
                                         0,
                                         validator_id,
                                         vote_seq,
-                                        &wave_id.to_le_bytes(),
+                                        &vote_payload,
                                         r_out,
                                         s_out,
                                         &mut vf,
@@ -898,29 +1041,31 @@ pub fn run_pipelined_tcp_consensus(
     }
 
     // 3. Connect proposer V0's 3 persistent TCP peer streams + spawn per-validator vote readers.
-    let mut peer_senders = Vec::with_capacity(3);
     for addr in &addrs {
         let stream = TcpStream::connect(addr)?;
         let _ = stream.set_nodelay(true);
         let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-        peer_senders.push(FiberDelaySender::spawn(stream));
+        cleanup.peer_senders.push(FiberDelaySender::spawn(stream));
     }
 
-    let mut vote_readers = Vec::with_capacity(3);
     for (idx, vl) in vote_listeners.into_iter().enumerate() {
         let expected_peer_id = (idx + 1) as u32;
         let (r_vote_in, s_vote_in) = derive_pairwise_link_root(r_link, s_link, expected_peer_id, 0);
-        let (vstream, _) = vl.accept()?;
+        // H-15: Bounded accept timeout (never blocks indefinitely if a follower fails to connect).
+        let vstream = accept_with_timeout(&vl, Duration::from_secs(10), &shutdown)?;
         let _ = vstream.set_nodelay(true);
         let _ = vstream.set_read_timeout(Some(Duration::from_secs(10)));
         let vm = Arc::clone(&vote_masks);
         let cw = Arc::clone(&committed_waves);
+        let avr = Arc::clone(&active_vote_readers);
+        let cv = Arc::clone(&commit_cv);
+        let exp_digests = Arc::clone(&wave_expected_digests);
         let st_times = Arc::clone(&wave_send_times);
         let fin_us = Arc::clone(&wave_finality_us);
         let total_w = cfg.total_waves;
         let sd = Arc::clone(&shutdown);
 
-        vote_readers.push(
+        cleanup.vote_readers.push(
             thread::Builder::new()
                 .name(format!("vrnm-tcp-vote-rx-{expected_peer_id}"))
                 .spawn(move || {
@@ -930,15 +1075,25 @@ pub fn run_pipelined_tcp_consensus(
                     while !sd.load(Ordering::Acquire) {
                         match read_and_verify_vrm3_frame(&mut reader, r_vote_in, s_vote_in, &mut buf)
                         {
-                            Ok(Some(hdr)) if hdr.kind == KIND_DAG_VOTE && hdr.payload_len == 8 => {
+                            Ok(Some(hdr)) if hdr.kind == KIND_DAG_VOTE && hdr.payload_len == 40 => {
                                 // Enforce exact bound peer sender_id + monotonic seq_no (C-15).
                                 if hdr.sender_id != expected_peer_id || hdr.seq_no <= last_vote_seq {
                                     break;
                                 }
                                 last_vote_seq = hdr.seq_no;
-                                let p = &buf[VRM3_HEADER_LEN..VRM3_HEADER_LEN + 8];
-                                let wave_id = u64::from_le_bytes(p.try_into().unwrap()) as usize;
+                                let p = &buf[VRM3_HEADER_LEN..VRM3_HEADER_LEN + 40];
+                                let wave_id = u64::from_le_bytes(p[0..8].try_into().unwrap()) as usize;
+                                let mut vote_digest = [0u8; 32];
+                                vote_digest.copy_from_slice(&p[8..40]);
                                 if wave_id < total_w {
+                                    // M-11: Verify vote endorses the exact 32-byte batch digest!
+                                    let digest_matches = exp_digests
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())[wave_id]
+                                        .is_some_and(|exp| crate::keccak::ct_eq_32(&exp, &vote_digest));
+                                    if !digest_matches {
+                                        break;
+                                    }
                                     // Deduplicated bitmask quorum (2f + 1 = 3 distinct validators, C-15)!
                                     let bit = 1u64 << expected_peer_id;
                                     let prev_mask = vm[wave_id].fetch_or(bit, Ordering::AcqRel);
@@ -958,7 +1113,10 @@ pub fn run_pipelined_tcp_consensus(
                                                 .unwrap_or_else(|e| e.into_inner())
                                                 .push(us);
                                         }
-                                        cw.fetch_add(1, Ordering::AcqRel);
+                                        let new_cw = cw.fetch_add(1, Ordering::AcqRel) + 1;
+                                        let mut g = cv.0.lock().unwrap_or_else(|e| e.into_inner());
+                                        *g = new_cw;
+                                        cv.1.notify_all();
                                     }
                                 }
                             }
@@ -966,6 +1124,9 @@ pub fn run_pipelined_tcp_consensus(
                             Ok(None) | Err(_) => break,
                         }
                     }
+                    avr.fetch_sub(1, Ordering::AcqRel);
+                    let _g = cv.0.lock().unwrap_or_else(|e| e.into_inner());
+                    cv.1.notify_all();
                 })
                 .expect("failed to spawn vote reader"),
         );
@@ -1003,114 +1164,153 @@ pub fn run_pipelined_tcp_consensus(
     ];
     let mut payload_buf = Vec::with_capacity(32 + n * 16);
 
-    // 5. TIMED PIPELINED BDP STREAMING RUN over real TCP sockets (H-16: includes online
-    //    batch folding, SoA serialization, 3x directed VRM3 CW-MAC frame encoding, execution & ACKs)!
+    // 5. TIMED PIPELINED BDP STREAMING RUN over real TCP sockets (H-15: bounded deadline BEFORE
+    //    wave loop + Condvar wait checking deadline & live vote-reader count!).
     let t0 = Instant::now();
+    let deadline = t0 + Duration::from_secs(30);
     let mut total_wire_bytes = 0u64;
     let mut per_link_wire_bytes = 0u64;
 
     for w in 0..cfg.total_waves {
-        while w.saturating_sub(committed_waves.load(Ordering::Acquire)) >= cfg.pipeline_window {
-            std::hint::spin_loop();
+        // H-15: Bounded Condvar wait (zero 100%-CPU busy-spin deadlock; aborts cleanly on timeout or <2 peers).
+        {
+            let mut guard = commit_cv.0.lock().unwrap_or_else(|e| e.into_inner());
+            while w.saturating_sub(committed_waves.load(Ordering::Acquire)) >= cfg.pipeline_window {
+                if active_vote_readers.load(Ordering::Acquire) < 2 {
+                    return Err(PipelinedTcpError::Timeout);
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(PipelinedTcpError::Timeout);
+                }
+                let wait_dur = deadline.saturating_duration_since(now).min(Duration::from_millis(5));
+                let (next_g, _) = commit_cv
+                    .1
+                    .wait_timeout(guard, wait_dur)
+                    .unwrap_or_else(|e| e.into_inner());
+                guard = next_g;
+            }
         }
 
-        let (r_wave, s_wave) = derive_wave_batch_cw_key(r_batch, s_batch, 0, w as u64);
-        let wave_key = ModeAVerifierKey::new(0, r_wave, s_wave);
+        // B-01: Vary amounts slightly per wave so every wave has a unique payload & batch digest!
+        let wave_bump = (w as u64 % 3) + 1;
+        for (i, a) in amounts.iter_mut().enumerate() {
+            *a = wave_bump + (i as u64 % 5);
+        }
         for i in 0..n {
             let s = senders[i] as usize;
             sim_pages[s] += 1;
             pages_scratch[i] = sim_pages[s];
         }
-        let (acc0, acc1) = compute_batch_poly_words_scalar(
+
+        // M-11: Compute each validator's OWN independent Mode A folded batch tag!
+        let (r0_w, s0_w) = derive_wave_batch_cw_key(
+            per_validator_batch_keys[0].0,
+            per_validator_batch_keys[0].1,
+            expected_shard_id,
+            w as u64,
+        );
+        let k0 = ModeAVerifierKey::new(0, r0_w, s0_w);
+        let (a0_0, a1_0) = compute_batch_poly_words_scalar(
             &senders,
             &recipients,
             &amounts,
             &pages_scratch,
-            wave_key.r_sq,
+            k0.r_sq(),
         );
-        let folded_tag = wave_key.finalize_tag(acc0, acc1);
+        let tag0 = k0.finalize_tag(a0_0, a1_0);
         encode_soa_dag_batch_payload(
-            0,
+            expected_shard_id,
             w as u64,
-            folded_tag,
+            tag0,
             &senders,
             &recipients,
             &amounts,
             &mut payload_buf,
         )?;
+        let batch_digest = compute_soa_batch_content_digest(&payload_buf)?;
+        wave_expected_digests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())[w] = Some(batch_digest);
 
-        // Proposer V0 verifies & executes locally before broadcasting!
-        verify_and_execute_wire_soa_batch(&payload_buf, &mut proposer_accounts, r_batch, s_batch)?;
-
-        let mut f0 = Vec::with_capacity(VRM3_HEADER_LEN + payload_buf.len() + VRM3_MAC_LEN);
-        let mut f1 = Vec::with_capacity(VRM3_HEADER_LEN + payload_buf.len() + VRM3_MAC_LEN);
-        let mut f2 = Vec::with_capacity(VRM3_HEADER_LEN + payload_buf.len() + VRM3_MAC_LEN);
-        encode_vrm3_frame(
-            KIND_DAG_BATCH,
-            2,
-            0,
-            (w + 1) as u64,
+        // Proposer V0 verifies & executes locally with its own private batch key before broadcasting!
+        verify_and_execute_wire_soa_batch_for_shard(
             &payload_buf,
-            peer_out_keys[0].0,
-            peer_out_keys[0].1,
-            &mut f0,
-        )?;
-        encode_vrm3_frame(
-            KIND_DAG_BATCH,
-            2,
-            0,
-            (w + 1) as u64,
-            &payload_buf,
-            peer_out_keys[1].0,
-            peer_out_keys[1].1,
-            &mut f1,
-        )?;
-        encode_vrm3_frame(
-            KIND_DAG_BATCH,
-            2,
-            0,
-            (w + 1) as u64,
-            &payload_buf,
-            peer_out_keys[2].0,
-            peer_out_keys[2].1,
-            &mut f2,
+            expected_shard_id,
+            &mut proposer_accounts,
+            per_validator_batch_keys[0].0,
+            per_validator_batch_keys[0].1,
         )?;
 
-        let frame_bytes = f0.len() as u64;
+        let mut peer_frames: [Vec<u8>; 3] = [
+            Vec::with_capacity(VRM3_HEADER_LEN + payload_buf.len() + VRM3_MAC_LEN),
+            Vec::with_capacity(VRM3_HEADER_LEN + payload_buf.len() + VRM3_MAC_LEN),
+            Vec::with_capacity(VRM3_HEADER_LEN + payload_buf.len() + VRM3_MAC_LEN),
+        ];
+        for peer_idx in 0..3usize {
+            let vid = (peer_idx + 1) as u32;
+            let (rv_w, sv_w) = derive_wave_batch_cw_key(
+                per_validator_batch_keys[vid as usize].0,
+                per_validator_batch_keys[vid as usize].1,
+                expected_shard_id,
+                w as u64,
+            );
+            let kv = ModeAVerifierKey::new(vid as usize, rv_w, sv_w);
+            let (av0, av1) = compute_batch_poly_words_scalar(
+                &senders,
+                &recipients,
+                &amounts,
+                &pages_scratch,
+                kv.r_sq(),
+            );
+            let tag_v = kv.finalize_tag(av0, av1);
+            payload_buf[16..32].copy_from_slice(&tag_v.to_le_bytes());
+            encode_vrm3_frame(
+                KIND_DAG_BATCH,
+                2,
+                0,
+                (w + 1) as u64,
+                &payload_buf,
+                peer_out_keys[peer_idx].0,
+                peer_out_keys[peer_idx].1,
+                &mut peer_frames[peer_idx],
+            )?;
+        }
+
+        let frame_bytes = peer_frames[0].len() as u64;
         wave_send_times.lock().unwrap_or_else(|e| e.into_inner())[w] = Some(Instant::now());
         // H-16: Count honest 3x proposer fanout egress bytes across all 3 real TCP connections!
         per_link_wire_bytes += frame_bytes;
-        total_wire_bytes += frame_bytes * (peer_senders.len() as u64);
-        peer_senders[0].send(f0, one_way);
-        peer_senders[1].send(f1, one_way);
-        peer_senders[2].send(f2, one_way);
+        total_wire_bytes += frame_bytes * (cleanup.peer_senders.len() as u64);
+        let [f0, f1, f2] = peer_frames;
+        cleanup.peer_senders[0].send(f0, one_way);
+        cleanup.peer_senders[1].send(f1, one_way);
+        cleanup.peer_senders[2].send(f2, one_way);
     }
 
-    // Wait for all waves to collect >= 2f + 1 = 3 distinct real TCP vote ACKs!
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while committed_waves.load(Ordering::Acquire) < cfg.total_waves {
-        if Instant::now() > deadline {
-            shutdown.store(true, Ordering::Release);
-            return Err(PipelinedTcpError::Timeout);
+    // Wait for all waves to collect >= 2f + 1 = 3 distinct batch-digest-bound real TCP vote ACKs!
+    {
+        let mut guard = commit_cv.0.lock().unwrap_or_else(|e| e.into_inner());
+        while committed_waves.load(Ordering::Acquire) < cfg.total_waves {
+            if active_vote_readers.load(Ordering::Acquire) < 2 {
+                return Err(PipelinedTcpError::Timeout);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(PipelinedTcpError::Timeout);
+            }
+            let wait_dur = deadline.saturating_duration_since(now).min(Duration::from_millis(5));
+            let (next_g, _) = commit_cv
+                .1
+                .wait_timeout(guard, wait_dur)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next_g;
         }
-        thread::sleep(Duration::from_micros(50));
     }
     let t_end = Instant::now();
 
-    // Clean shutdown of all real TCP connections & threads.
-    shutdown.store(true, Ordering::Release);
-    for peer in peer_senders {
-        peer.close();
-    }
-    for h in follower_handles {
-        let _ = h.join();
-    }
-    for va in &vote_addrs {
-        let _ = TcpStream::connect(va).map(|s| s.shutdown(Shutdown::Both));
-    }
-    for h in vote_readers {
-        let _ = h.join();
-    }
+    // Clean shutdown of all real TCP connections & threads via RAII guard!
+    drop(cleanup);
 
     // Strictly honest wall-clock Little's Law TPS (NEVER subtracts fill_secs while counting
     // pre-sent waves, B-03!).
@@ -1278,7 +1478,7 @@ mod tests {
             let (r_w, s_w) = derive_wave_batch_cw_key(r_root, s_root, 0, 7);
             let wk = ModeAVerifierKey::new(0, r_w, s_w);
             let (acc0, acc1) =
-                compute_batch_poly_words_scalar(&senders, &recipients, &amounts, &pages, wk.r_sq);
+                compute_batch_poly_words_scalar(&senders, &recipients, &amounts, &pages, wk.r_sq());
             let valid_tag = wk.finalize_tag(acc0, acc1);
 
             // Case 1: 1-bit tampered folded_tag MUST fail AND restore accounts bit-for-bit!
@@ -1311,7 +1511,7 @@ mod tests {
                 &recipients,
                 &overdraft_amounts,
                 &pages,
-                wk.r_sq,
+                wk.r_sq(),
             );
             let overdraft_tag = wk.finalize_tag(oa0, oa1);
             let mut bad_tx_payload = Vec::new();

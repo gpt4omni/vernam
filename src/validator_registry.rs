@@ -159,6 +159,7 @@ pub struct ValidatorRecord {
 /// Signed permissionless transaction to bond and enter `OuterPoolProbation`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BondValidatorTx {
+    pub chain_id: String,
     pub identity: ValidatorIdentity,
     pub bond_amount: u64,
     pub epoch: u64,
@@ -167,8 +168,10 @@ pub struct BondValidatorTx {
 
 impl BondValidatorTx {
     pub fn sign_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(96);
-        out.extend_from_slice(b"VRNM_BOND_VAL_V1");
+        let mut out = Vec::with_capacity(112 + self.chain_id.len());
+        out.extend_from_slice(b"VRNM_BOND_VAL_V2");
+        out.extend_from_slice(&(self.chain_id.len() as u32).to_le_bytes());
+        out.extend_from_slice(self.chain_id.as_bytes());
         out.extend_from_slice(&self.identity.validator_id.to_le_bytes());
         out.extend_from_slice(&self.identity.node_id);
         out.extend_from_slice(&self.identity.ots_merkle_root);
@@ -186,6 +189,7 @@ impl BondValidatorTx {
 /// Signed permissionless transaction for an active validator to exit Core into `Unbonding`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnbondValidatorTx {
+    pub chain_id: String,
     pub validator_id: ValidatorId,
     pub epoch: u64,
     pub sig: ValidatorVoteSig,
@@ -193,8 +197,10 @@ pub struct UnbondValidatorTx {
 
 impl UnbondValidatorTx {
     pub fn sign_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(32);
-        out.extend_from_slice(b"VRNM_UNBOND_VAL_V1");
+        let mut out = Vec::with_capacity(48 + self.chain_id.len());
+        out.extend_from_slice(b"VRNM_UNBOND_VAL_V2");
+        out.extend_from_slice(&(self.chain_id.len() as u32).to_le_bytes());
+        out.extend_from_slice(self.chain_id.as_bytes());
         out.extend_from_slice(&self.validator_id.to_le_bytes());
         out.extend_from_slice(&self.epoch.to_le_bytes());
         out
@@ -360,6 +366,12 @@ impl ValidatorRegistry {
         if self.records.contains_key(&vid) {
             return Err(RegistryError::ValidatorAlreadyRegistered(vid));
         }
+        if tx.chain_id != self.chain_id {
+            return Err(RegistryError::InvalidSignature(format!(
+                "BondValidatorTx chain_id '{}' does not match registry chain_id '{}'",
+                tx.chain_id, self.chain_id
+            )));
+        }
         if tx.epoch != self.current_epoch {
             return Err(RegistryError::InvalidLifecycleTransition(format!(
                 "BondValidatorTx epoch {} does not match current_epoch {}",
@@ -497,6 +509,12 @@ impl ValidatorRegistry {
         verifier: &dyn ConsensusAuthVerifier,
         tokenomics: &mut TokenomicsEngine,
     ) -> Result<u64, RegistryError> {
+        if tx.chain_id != self.chain_id {
+            return Err(RegistryError::InvalidSignature(format!(
+                "UnbondValidatorTx chain_id '{}' does not match registry chain_id '{}'",
+                tx.chain_id, self.chain_id
+            )));
+        }
         let msg = tx.sign_bytes();
         if !verifier.verify_validator_vote(tx.validator_id, &msg, &tx.sig) {
             return Err(RegistryError::InvalidSignature(format!(
@@ -597,15 +615,24 @@ impl ValidatorRegistry {
         if matches!(rec.lifecycle, ValidatorLifecycle::Ejected { .. }) {
             return Ok(0);
         }
-        let slash_rcpt = tokenomics
-            .slash_validator(vid, SlashingOffense::Equivocation)
-            .map_err(|e| RegistryError::TokenomicsError(e.to_string()))?;
-        rec.bond_locked = slash_rcpt.remaining_bond;
+        // M-18: Handle AlreadyEjected cleanly so registry and tokenomics never desync if
+        // tokenomics already ejected the validator via another fraud path!
+        let slashed_amount = match tokenomics.slash_validator(vid, SlashingOffense::Equivocation) {
+            Ok(slash_rcpt) => {
+                rec.bond_locked = slash_rcpt.remaining_bond;
+                slash_rcpt.slashed_amount
+            }
+            Err(crate::tokenomics::TokenomicsError::AlreadyEjected(_)) => {
+                rec.bond_locked = 0;
+                0
+            }
+            Err(e) => return Err(RegistryError::TokenomicsError(e.to_string())),
+        };
         rec.slashing_count = rec.slashing_count.saturating_add(1);
         rec.lifecycle = ValidatorLifecycle::Ejected {
             slashed_epoch: self.current_epoch,
         };
-        Ok(slash_rcpt.slashed_amount)
+        Ok(slashed_amount)
     }
 
     /// Deterministically advance to `next_epoch` and promote probation-complete, PoP-verified,
@@ -616,7 +643,15 @@ impl ValidatorRegistry {
         beacon: &EpochBeaconOutput,
         locked_prev_header_hash: Digest32,
     ) -> Result<CommitteeRotationReceipt, RegistryError> {
-        self.current_epoch = self.current_epoch.saturating_add(1);
+        let next_epoch = self.current_epoch.saturating_add(1);
+        // M-18: Enforce exact beacon.epoch binding before advancing current_epoch!
+        if beacon.epoch != next_epoch {
+            return Err(RegistryError::InvalidLifecycleTransition(format!(
+                "rotate_epoch_committee beacon.epoch {} does not match next_epoch {next_epoch}",
+                beacon.epoch
+            )));
+        }
+        self.current_epoch = next_epoch;
         let epoch = self.current_epoch;
 
         // Mix threshold beacon gamma with finality-locked header hash so even a biased beacon
@@ -709,26 +744,46 @@ impl ValidatorRegistry {
     }
 
     /// Deterministically advance to `next_epoch`, promote eligible `OuterPoolProbation` candidates
-    /// into `ActiveCore`, AND synchronize their `Active` status in `tokenomics` (H-23).
+    /// into `ActiveCore`, AND synchronize their `Active` status in `tokenomics` atomically (H-23, M-18).
     pub fn rotate_epoch_committee_with_tokenomics(
         &mut self,
         beacon: &EpochBeaconOutput,
         locked_prev_header_hash: Digest32,
         tokenomics: &mut TokenomicsEngine,
     ) -> Result<CommitteeRotationReceipt, RegistryError> {
-        let receipt = self.rotate_epoch_committee(beacon, locked_prev_header_hash)?;
+        // M-18: Stage rotation on a clone first and pre-validate every candidate in tokenomics
+        // BEFORE committing mutations to `self` or `tokenomics`!
+        let mut staged = self.clone();
+        let receipt = staged.rotate_epoch_committee(beacon, locked_prev_header_hash)?;
+        for &vid in &receipt.promoted_to_core {
+            let valid_in_tok = tokenomics.vault(vid).is_some_and(|v| {
+                v.bond >= v.required_bond
+                    && matches!(
+                        v.status,
+                        crate::tokenomics::ValidatorStatus::Probation
+                            | crate::tokenomics::ValidatorStatus::Active
+                    )
+            });
+            if !valid_in_tok {
+                return Err(RegistryError::TokenomicsError(format!(
+                    "candidate validator {vid} is not eligible for promotion in TokenomicsEngine"
+                )));
+            }
+        }
         for &vid in &receipt.promoted_to_core {
             tokenomics
                 .promote_validator_from_probation(vid)
                 .map_err(|e| RegistryError::TokenomicsError(e.to_string()))?;
         }
+        *self = staged;
         Ok(receipt)
     }
 
     /// Execute deterministic Glass-Break Honest-Minority committee reconstitution:
     /// permanently ejects 100% of `plan.slashed_offenders`, enforces `recovery_epoch >= current_epoch`,
-    /// demotes excluded `ActiveCore` members in both registry and `tokenomics`, and activates ONLY
-    /// fully bonded `ActiveCore`/`OuterPoolProbation` validators (NEVER `Exited`/`Unbonding`/`Jailed`/`Ejected`, H-23).
+    /// atomically pre-validates EVERY reconstituted member (preserving demand-scaled Outer Pool
+    /// bonds `v.bond >= required_bond && v.bond == v.required_bond`) and `>= 4` active seats
+    /// BEFORE mutating `self.records`, `tokenomics`, or `self.current_epoch` (H-23).
     pub fn reconstitute_after_glass_break(
         &mut self,
         plan: &crate::glass_break::RecoveryCommitteePlan,
@@ -741,6 +796,56 @@ impl ValidatorRegistry {
                 self.current_epoch
             )));
         }
+        let offender_set: std::collections::BTreeSet<ValidatorId> =
+            plan.slashed_offenders.iter().copied().collect();
+        let target_set: std::collections::BTreeSet<ValidatorId> =
+            plan.reconstituted_committee.iter().copied().collect();
+        if target_set.len() != plan.reconstituted_committee.len() || target_set.len() < 4 {
+            return Err(RegistryError::InvalidLifecycleTransition(format!(
+                "reconstituted committee must have >= 4 distinct validators (got {})",
+                target_set.len()
+            )));
+        }
+        // H-23: Pre-validate EVERY member of `plan.reconstituted_committee` atomically BEFORE any
+        // mutation so ActiveCore can NEVER drop below 4 seats or silently skip demand-scaled bonds!
+        let required_bond = tokenomics.config().required_bond;
+        for &vid in &plan.reconstituted_committee {
+            if offender_set.contains(&vid) {
+                return Err(RegistryError::InvalidLifecycleTransition(format!(
+                    "slashed offender {vid} cannot appear in reconstituted_committee"
+                )));
+            }
+            let Some(rec) = self.records.get(&vid) else {
+                return Err(RegistryError::ValidatorNotFound(vid));
+            };
+            if !matches!(
+                rec.lifecycle,
+                ValidatorLifecycle::ActiveCore { .. }
+                    | ValidatorLifecycle::OuterPoolProbation { .. }
+            ) {
+                return Err(RegistryError::InvalidLifecycleTransition(format!(
+                    "reconstituted validator {vid} has ineligible lifecycle {:?}",
+                    rec.lifecycle
+                )));
+            }
+            let vault_ok = rec.bond_locked >= required_bond
+                && tokenomics.vault(vid).is_some_and(|v| {
+                    v.bond >= required_bond
+                        && v.bond == v.required_bond
+                        && matches!(
+                            v.status,
+                            crate::tokenomics::ValidatorStatus::Active
+                                | crate::tokenomics::ValidatorStatus::Probation
+                        )
+                });
+            if !vault_ok {
+                return Err(RegistryError::TokenomicsError(format!(
+                    "reconstituted validator {vid} lacks full demand-scaled bond in TokenomicsEngine"
+                )));
+            }
+        }
+
+        // All pre-checks passed; apply reconstitution atomically.
         for &offender in &plan.slashed_offenders {
             let _ = tokenomics.slash_validator(offender, SlashingOffense::Equivocation);
             if let Some(rec) = self.records.get_mut(&offender) {
@@ -751,10 +856,6 @@ impl ValidatorRegistry {
                 };
             }
         }
-        let target_set: std::collections::BTreeSet<ValidatorId> =
-            plan.reconstituted_committee.iter().copied().collect();
-        // Demote any unslashed ActiveCore validator excluded from the reconstituted committee
-        // back to OuterPoolProbation so cartel sleepers cannot linger in ActiveCore (H-26, H-23).
         for (&vid, rec) in self.records.iter_mut() {
             if matches!(rec.lifecycle, ValidatorLifecycle::ActiveCore { .. })
                 && !target_set.contains(&vid)
@@ -765,33 +866,17 @@ impl ValidatorRegistry {
                 let _ = tokenomics.demote_validator_to_probation(vid);
             }
         }
-        let required_bond = tokenomics.config().required_bond;
-        let mut activated = Vec::new();
+        let mut activated = Vec::with_capacity(plan.reconstituted_committee.len());
         for &vid in &plan.reconstituted_committee {
-            if let Some(rec) = self.records.get_mut(&vid)
-                && matches!(
-                    rec.lifecycle,
-                    ValidatorLifecycle::ActiveCore { .. }
-                        | ValidatorLifecycle::OuterPoolProbation { .. }
-                )
-                && rec.bond_locked >= required_bond
-                && tokenomics.vault(vid).is_some_and(|v| {
-                    v.bond == required_bond
-                        && matches!(
-                            v.status,
-                            crate::tokenomics::ValidatorStatus::Active
-                                | crate::tokenomics::ValidatorStatus::Probation
-                        )
-                })
-            {
-                tokenomics
-                    .promote_validator_from_probation(vid)
-                    .map_err(|e| RegistryError::TokenomicsError(e.to_string()))?;
+            tokenomics
+                .promote_validator_from_probation(vid)
+                .map_err(|e| RegistryError::TokenomicsError(e.to_string()))?;
+            if let Some(rec) = self.records.get_mut(&vid) {
                 rec.lifecycle = ValidatorLifecycle::ActiveCore {
                     admitted_epoch: recovery_epoch,
                 };
-                activated.push(vid);
             }
+            activated.push(vid);
         }
         self.current_epoch = recovery_epoch;
         Ok(activated)
@@ -898,6 +983,7 @@ mod tests {
         auth.register_public_key(k4.public_key());
         let id4 = make_identity(4, &k4);
         let mut bond_tx = BondValidatorTx {
+            chain_id: "vernam-mainnet-1".to_string(),
             identity: id4,
             bond_amount: DEFAULT_REQUIRED_BOND,
             epoch: 0,
@@ -922,7 +1008,7 @@ mod tests {
         reg.record_verified_pop(4, 0, PopTransportProvenance::Tier1EtsiQkd)
             .unwrap();
 
-        let beacon = EpochBeaconOutput {
+        let mut beacon = EpochBeaconOutput {
             epoch: 1,
             gamma: 0x1234_5678_9ABC_DEF1u128,
             qualified_validators: vec![0, 1, 2, 3],
@@ -938,6 +1024,7 @@ mod tests {
         assert_eq!(tok.vault(4).unwrap().voting_power(), 0);
 
         // Epoch 2: probation complete -> V4 promoted to ActiveCore & Tokenomics Active!
+        beacon.epoch = 2;
         let r2 = reg
             .rotate_epoch_committee_with_tokenomics(&beacon, [0x22; 32], &mut tok)
             .unwrap();
@@ -949,6 +1036,7 @@ mod tests {
         let k5 = HashOtsValidatorKey::from_seed(5, [0x55; 32]);
         auth.register_public_key(k5.public_key());
         let mut bond_tx5 = BondValidatorTx {
+            chain_id: "vernam-mainnet-1".to_string(),
             identity: make_identity(5, &k5),
             bond_amount: DEFAULT_REQUIRED_BOND,
             epoch: 2,
@@ -961,6 +1049,7 @@ mod tests {
         bond_tx5.sig = k5.sign_message(&bond_tx5.sign_bytes());
         reg.submit_bond_tx(&bond_tx5, &auth, &mut tok).unwrap();
         let mut unbond_tx5 = UnbondValidatorTx {
+            chain_id: "vernam-mainnet-1".to_string(),
             validator_id: 5,
             epoch: 2,
             sig: ValidatorVoteSig {
@@ -974,6 +1063,7 @@ mod tests {
 
         // V4 initiates permissionless unbonding (locked for 3 epochs).
         let mut unbond_tx = UnbondValidatorTx {
+            chain_id: "vernam-mainnet-1".to_string(),
             validator_id: 4,
             epoch: 2,
             sig: ValidatorVoteSig {

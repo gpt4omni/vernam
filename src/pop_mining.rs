@@ -219,6 +219,9 @@ pub enum PopError {
     SimulatedProvenanceForbidden,
     /// Tokenomics engine rejected recording a contribution or slashing.
     TokenomicsFailure(String),
+    /// Non-slashable authentication failure (invalid validator/counterparty signature or
+    /// mismatched submission epoch before fault attribution). Never triggers slashing (C-02).
+    UnauthenticatedSubmission(String),
     /// Non-slashable coordinator rejection (e.g., stale epoch challenge or duplicate submission).
     CoordinatorRejected(String),
     /// Invalid configuration or argument.
@@ -254,6 +257,7 @@ impl PopError {
             | Self::EmptyBatch(_) => Some(SlashingOffense::ExtendedDowntime),
             Self::QkdChannelError(_)
             | Self::TokenomicsFailure(_)
+            | Self::UnauthenticatedSubmission(_)
             | Self::CoordinatorRejected(_)
             | Self::InvalidParameter(_) => None,
         }
@@ -342,6 +346,9 @@ impl fmt::Display for PopError {
                 "simulated/devnet transport provenance is forbidden on mainnet (weight = 0 bps)"
             ),
             Self::TokenomicsFailure(msg) => write!(f, "tokenomics integration error: {msg}"),
+            Self::UnauthenticatedSubmission(msg) => {
+                write!(f, "unauthenticated PoP submission (non-slashable): {msg}")
+            }
             Self::CoordinatorRejected(msg) => write!(f, "PoP coordinator rejected submission: {msg}"),
             Self::InvalidParameter(msg) => write!(f, "invalid PoP parameter: {msg}"),
         }
@@ -1462,6 +1469,123 @@ impl PopReplayRegistry {
         }
 
         Ok(())
+    }
+
+    /// Serialize anti-replay registry state for crash-safe persistence across restarts (M-21).
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(
+            52 + self.seen_pad_fingerprints.len() * 48
+                + self.seen_batch_commitments.len() * 32
+                + self.seen_receipt_macs.len() * 32,
+        );
+        out.extend_from_slice(b"VPOPRP01");
+        out.extend_from_slice(&self.max_history_epochs.to_le_bytes());
+        out.extend_from_slice(&self.fingerprint_r1.to_le_bytes());
+        out.extend_from_slice(&self.fingerprint_r2.to_le_bytes());
+        out.extend_from_slice(&(self.seen_pad_fingerprints.len() as u32).to_le_bytes());
+        for (&(fp1, fp2), &(vid, ep)) in &self.seen_pad_fingerprints {
+            out.extend_from_slice(&fp1.to_le_bytes());
+            out.extend_from_slice(&fp2.to_le_bytes());
+            out.extend_from_slice(&vid.to_le_bytes());
+            out.extend_from_slice(&ep.to_le_bytes());
+        }
+        out.extend_from_slice(&(self.seen_batch_commitments.len() as u32).to_le_bytes());
+        for (tag, &(vid, ep)) in &self.seen_batch_commitments {
+            out.extend_from_slice(tag);
+            out.extend_from_slice(&vid.to_le_bytes());
+            out.extend_from_slice(&ep.to_le_bytes());
+        }
+        out.extend_from_slice(&(self.seen_receipt_macs.len() as u32).to_le_bytes());
+        for (tag, &(vid, ep)) in &self.seen_receipt_macs {
+            out.extend_from_slice(tag);
+            out.extend_from_slice(&vid.to_le_bytes());
+            out.extend_from_slice(&ep.to_le_bytes());
+        }
+        out
+    }
+
+    /// Restore anti-replay registry state from bytes produced by [`Self::to_bytes`] (M-21).
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() < 52 || &bytes[0..8] != b"VPOPRP01" {
+            return Err("invalid PopReplayRegistry header".to_string());
+        }
+        let mut off = 8usize;
+        let max_history_epochs =
+            u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap()).max(1);
+        off += 8;
+        let fingerprint_r1 = u128::from_le_bytes(bytes[off..off + 16].try_into().unwrap());
+        off += 16;
+        let fingerprint_r2 = u128::from_le_bytes(bytes[off..off + 16].try_into().unwrap());
+        off += 16;
+        if fingerprint_r1 == 0
+            || fingerprint_r1 >= PRIME_P
+            || fingerprint_r2 == 0
+            || fingerprint_r2 >= PRIME_P
+        {
+            return Err("non-canonical PopReplayRegistry fingerprint scalar".to_string());
+        }
+        if off + 4 > bytes.len() {
+            return Err("truncated PopReplayRegistry pad count".to_string());
+        }
+        let pad_cnt = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as usize;
+        off += 4;
+        let mut seen_pad_fingerprints = BTreeMap::new();
+        for _ in 0..pad_cnt {
+            if off + 48 > bytes.len() {
+                return Err("truncated PopReplayRegistry pad entry".to_string());
+            }
+            let fp1 = u128::from_le_bytes(bytes[off..off + 16].try_into().unwrap());
+            let fp2 = u128::from_le_bytes(bytes[off + 16..off + 32].try_into().unwrap());
+            let vid = u64::from_le_bytes(bytes[off + 32..off + 40].try_into().unwrap());
+            let ep = u64::from_le_bytes(bytes[off + 40..off + 48].try_into().unwrap());
+            off += 48;
+            seen_pad_fingerprints.insert((fp1, fp2), (vid, ep));
+        }
+        if off + 4 > bytes.len() {
+            return Err("truncated PopReplayRegistry batch count".to_string());
+        }
+        let batch_cnt = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as usize;
+        off += 4;
+        let mut seen_batch_commitments = BTreeMap::new();
+        for _ in 0..batch_cnt {
+            if off + 32 > bytes.len() {
+                return Err("truncated PopReplayRegistry batch entry".to_string());
+            }
+            let mut tag = [0u8; 16];
+            tag.copy_from_slice(&bytes[off..off + 16]);
+            let vid = u64::from_le_bytes(bytes[off + 16..off + 24].try_into().unwrap());
+            let ep = u64::from_le_bytes(bytes[off + 24..off + 32].try_into().unwrap());
+            off += 32;
+            seen_batch_commitments.insert(tag, (vid, ep));
+        }
+        if off + 4 > bytes.len() {
+            return Err("truncated PopReplayRegistry receipt count".to_string());
+        }
+        let rcpt_cnt = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as usize;
+        off += 4;
+        let mut seen_receipt_macs = BTreeMap::new();
+        for _ in 0..rcpt_cnt {
+            if off + 32 > bytes.len() {
+                return Err("truncated PopReplayRegistry receipt entry".to_string());
+            }
+            let mut tag = [0u8; 16];
+            tag.copy_from_slice(&bytes[off..off + 16]);
+            let vid = u64::from_le_bytes(bytes[off + 16..off + 24].try_into().unwrap());
+            let ep = u64::from_le_bytes(bytes[off + 24..off + 32].try_into().unwrap());
+            off += 32;
+            seen_receipt_macs.insert(tag, (vid, ep));
+        }
+        if off != bytes.len() {
+            return Err("trailing bytes in PopReplayRegistry".to_string());
+        }
+        Ok(Self {
+            max_history_epochs,
+            fingerprint_r1,
+            fingerprint_r2,
+            seen_pad_fingerprints,
+            seen_batch_commitments,
+            seen_receipt_macs,
+        })
     }
 }
 
@@ -3059,19 +3183,9 @@ impl PopAuditor {
         verifier: &dyn crate::safety_finality::ConsensusAuthVerifier,
         allow_simulated_provenance: bool,
     ) -> Result<PopVerificationReceipt, PopError> {
-        // 1. Enforce mainnet transport provenance policy first (SimulatedDevnet forbidden on mainnet).
-        submission
-            .provenance
-            .verify_mainnet_provenance(allow_simulated_provenance)?;
-
-        // 2. Authenticate validator identity on commitment & proof BEFORE attributing any fault!
-        // H-20: Authenticated commitments MUST bind the exact target epoch (`commitment.epoch == challenge.epoch`).
-        if submission.authenticated_commitment.commitment.epoch != challenge.epoch {
-            return Err(PopError::ChallengeMismatch(format!(
-                "authenticated PoP commitment epoch mismatch: challenge={}, commitment={}",
-                challenge.epoch, submission.authenticated_commitment.commitment.epoch
-            )));
-        }
+        // 1. Authenticate validator identity on commitment & proof FIRST, BEFORE checking
+        //    provenance or any slashable fault (C-02). All authentication failures return
+        //    non-slashable `PopError::UnauthenticatedSubmission` (`slashing_offense() == None`).
         let vid = submission.authenticated_commitment.commitment.validator_id;
         let commit_msg = submission.authenticated_commitment.canonical_sign_bytes();
         if !verifier.verify_validator_vote(
@@ -3079,31 +3193,43 @@ impl PopAuditor {
             &commit_msg,
             &submission.authenticated_commitment.validator_sig,
         ) {
-            return Err(PopError::ChallengeMismatch(format!(
-                "unauthenticated PoP commitment for validator {vid} (rejected without slashing)"
+            return Err(PopError::UnauthenticatedSubmission(format!(
+                "invalid validator signature on PoP commitment for validator {vid}"
             )));
         }
         let proof_msg = submission.proof_sign_bytes();
         if !verifier.verify_validator_vote(vid, &proof_msg, &submission.proof_sig) {
-            return Err(PopError::ChallengeMismatch(format!(
-                "unauthenticated PoP proof for validator {vid} (rejected without slashing)"
+            return Err(PopError::UnauthenticatedSubmission(format!(
+                "invalid validator signature on PoP proof for validator {vid}"
             )));
         }
 
-        // 3. Authenticate independent counterparty signature on BilateralDeliveryReceipt.
+        // 2. Reject stale/replayed authenticated commitments from a different epoch without slashing.
+        if submission.authenticated_commitment.commitment.epoch != challenge.epoch {
+            return Err(PopError::UnauthenticatedSubmission(format!(
+                "authenticated PoP commitment epoch mismatch: challenge={}, commitment={}",
+                challenge.epoch, submission.authenticated_commitment.commitment.epoch
+            )));
+        }
+
+        // 3. Enforce mainnet transport provenance policy now that `provenance` is validator-signed.
+        submission
+            .provenance
+            .verify_mainnet_provenance(allow_simulated_provenance)?;
+
+        // 4. Authenticate independent counterparty signature on BilateralDeliveryReceipt.
         let cp = submission.peer_receipt.counterparty_id;
         if cp == vid {
             return Err(PopError::SelfCoSignForbidden(vid));
         }
         let rcpt_msg = submission.receipt_sign_bytes();
         if !verifier.verify_validator_vote(cp, &rcpt_msg, &submission.counterparty_sig) {
-            return Err(PopError::InvalidPeerReceiptMac {
-                provider_id: vid,
-                counterparty_id: cp,
-            });
+            return Err(PopError::UnauthenticatedSubmission(format!(
+                "invalid counterparty signature from validator {cp} for provider {vid}"
+            )));
         }
 
-        // 4. Delegate to full beacon-paired bilateral PoP verification.
+        // 5. Delegate to full beacon-paired bilateral PoP verification.
         Self::verify_beacon_bilateral_proof_with_policy(
             &submission.authenticated_commitment.commitment,
             challenge,
@@ -3173,11 +3299,11 @@ pub struct AuthenticatedPopSubmission {
 impl AuthenticatedPopSubmission {
     /// Canonical byte representation signed by `proof.validator_id`, cryptographically binding
     /// EVERY field of `PopProof` (including `sacrificed_triple`, ALL `audited_pad_samples`,
-    /// `challenged_slots_tag`, `qkd_telemetry`, liveness counts, and `provenance`) so a third party
-    /// CANNOT tamper any field to induce 50% slashing against an honest validator (H-20).
+    /// `challenged_slots_tag`, `qkd_telemetry`, liveness counts, `provenance`, AND `peer_receipt`)
+    /// so a third party CANNOT tamper any field to induce 50% slashing against an honest validator (C-02).
     pub fn proof_sign_bytes(&self) -> Vec<u8> {
-        let mut body = Vec::with_capacity(512);
-        body.extend_from_slice(b"VRNM_POP_PROOF_V2");
+        let mut body = Vec::with_capacity(576);
+        body.extend_from_slice(b"VRNM_POP_PROOF_V3");
         body.extend_from_slice(&self.proof.validator_id.to_le_bytes());
         body.extend_from_slice(&self.proof.epoch.to_le_bytes());
         body.extend_from_slice(&(self.proof.pad_pages_mined as u64).to_le_bytes());
@@ -3233,18 +3359,66 @@ impl AuthenticatedPopSubmission {
             PopTransportProvenance::SimulatedDevnet => 0,
         };
         body.push(prov_tag);
+        let receipt_hash = crate::keccak::sha3_256(&self.receipt_sign_bytes());
+        body.extend_from_slice(&receipt_hash);
         crate::keccak::sha3_256(&body).to_vec()
     }
 
-    /// Canonical byte representation signed independently by `peer_receipt.counterparty_id`.
+    /// Canonical byte representation signed independently by `peer_receipt.counterparty_id`,
+    /// binding ALL fields of `BilateralDeliveryReceipt` including Beaver triples, `commit_r`,
+    /// and counterparty-observed QKD telemetry (C-02).
     pub fn receipt_sign_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(96);
-        out.extend_from_slice(b"VRNM_POP_RECEIPT_V1");
+        let mut out = Vec::with_capacity(200);
+        out.extend_from_slice(b"VRNM_POP_RECEIPT_V2");
         out.extend_from_slice(&self.peer_receipt.provider_id.to_le_bytes());
         out.extend_from_slice(&self.peer_receipt.counterparty_id.to_le_bytes());
         out.extend_from_slice(&self.peer_receipt.epoch.to_le_bytes());
         out.extend_from_slice(&(self.peer_receipt.pad_pages_delivered as u64).to_le_bytes());
+        out.extend_from_slice(&(self.peer_receipt.beaver_triples_delivered as u64).to_le_bytes());
+        out.extend_from_slice(&self.peer_receipt.commit_r.to_le_bytes());
         out.extend_from_slice(&self.peer_receipt.pages_commitment_digest.to_le_bytes());
+        out.extend_from_slice(&self.peer_receipt.observed_qkd.qber.to_bits().to_le_bytes());
+        out.extend_from_slice(&(self.peer_receipt.observed_qkd.sifted_bits as u64).to_le_bytes());
+        out.extend_from_slice(
+            &self
+                .peer_receipt
+                .observed_qkd
+                .signal_yield
+                .to_bits()
+                .to_le_bytes(),
+        );
+        out.extend_from_slice(
+            &self
+                .peer_receipt
+                .observed_qkd
+                .decoy_yield
+                .to_bits()
+                .to_le_bytes(),
+        );
+        out.extend_from_slice(
+            &self
+                .peer_receipt
+                .observed_qkd
+                .vacuum_yield
+                .to_bits()
+                .to_le_bytes(),
+        );
+        out.extend_from_slice(
+            &self
+                .peer_receipt
+                .observed_qkd
+                .decoy_yield_ratio
+                .to_bits()
+                .to_le_bytes(),
+        );
+        out.extend_from_slice(
+            &self
+                .peer_receipt
+                .observed_qkd
+                .single_photon_yield_lower_bound
+                .to_bits()
+                .to_le_bytes(),
+        );
         out.extend_from_slice(&self.peer_receipt.counterparty_mac);
         out
     }
@@ -4993,9 +5167,31 @@ mod tests {
         let mut replay = PopReplayRegistry::default();
         let policy = PopAuditPolicy::default();
 
-        // 1. Mainnet rejects SimulatedDevnet provenance.
+        // 1a. Unsigned third-party tamper of provenance to SimulatedDevnet MUST be rejected as
+        //     non-slashable `UnauthenticatedSubmission` (C-02).
+        let mut unsigned_sim_sub = sub.clone();
+        unsigned_sim_sub.provenance = PopTransportProvenance::SimulatedDevnet;
+        let err_unsigned_sim = PopAuditor::verify_authenticated_beacon_bilateral_proof(
+            &unsigned_sim_sub,
+            &challenge,
+            Some(&peer_key),
+            &schedule,
+            &mut replay,
+            &policy,
+            &auth,
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err_unsigned_sim,
+            PopError::UnauthenticatedSubmission(_)
+        ));
+        assert_eq!(err_unsigned_sim.slashing_offense(), None);
+
+        // 1b. Validator-signed SimulatedDevnet provenance IS rejected on mainnet as slashable.
         let mut sim_sub = sub.clone();
         sim_sub.provenance = PopTransportProvenance::SimulatedDevnet;
+        sim_sub.proof_sig = k0.sign_message(&sim_sub.proof_sign_bytes());
         let err_sim = PopAuditor::verify_authenticated_beacon_bilateral_proof(
             &sim_sub,
             &challenge,
@@ -5009,7 +5205,7 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err_sim, PopError::SimulatedProvenanceForbidden));
 
-        // 2. Anonymous attacker with invalid validator signature is rejected BEFORE slashing!
+        // 2. Anonymous attacker with invalid validator signature is rejected WITHOUT slashing!
         let mut anon_sub = sub.clone();
         anon_sub.proof_sig = dummy_sig.clone();
         let err_anon = PopAuditor::verify_authenticated_beacon_bilateral_proof(
@@ -5023,9 +5219,10 @@ mod tests {
             false,
         )
         .unwrap_err();
-        assert!(matches!(err_anon, PopError::ChallengeMismatch(_)));
+        assert!(matches!(err_anon, PopError::UnauthenticatedSubmission(_)));
+        assert_eq!(err_anon.slashing_offense(), None);
 
-        // 3. Miner forging counterparty signature with its own key k0 is rejected!
+        // 3. Invalid counterparty signature is rejected WITHOUT slashing provider!
         let mut self_signed_sub = sub.clone();
         self_signed_sub.counterparty_sig = k0.sign_message(&self_signed_sub.receipt_sign_bytes());
         let err_self = PopAuditor::verify_authenticated_beacon_bilateral_proof(
@@ -5039,17 +5236,36 @@ mod tests {
             false,
         )
         .unwrap_err();
-        assert!(matches!(err_self, PopError::InvalidPeerReceiptMac { .. }));
+        assert!(matches!(err_self, PopError::UnauthenticatedSubmission(_)));
+        assert_eq!(err_self.slashing_offense(), None);
 
-        // 3b. H-20: Third-party tampering of sacrificed_triple, secondary audited_pad_samples,
-        //     or qkd_telemetry MUST fail proof_sig authentication (non-slashable ChallengeMismatch),
-        //     blocking 50% slashing framing attacks against honest validators!
+        // 3b. C-02: Third-party tampering of sacrificed_triple, secondary audited_pad_samples,
+        //     or peer_receipt.observed_qkd MUST fail proof_sig authentication with non-slashable
+        //     UnauthenticatedSubmission, blocking 50% slashing framing attacks!
         let mut tampered_triple = sub.clone();
         tampered_triple.proof.sacrificed_triple.c =
             add_mod(tampered_triple.proof.sacrificed_triple.c, 1);
+        let err_tampered_triple = PopAuditor::verify_authenticated_beacon_bilateral_proof(
+            &tampered_triple,
+            &challenge,
+            Some(&peer_key),
+            &schedule,
+            &mut replay,
+            &policy,
+            &auth,
+            false,
+        )
+        .unwrap_err();
         assert!(matches!(
-            PopAuditor::verify_authenticated_beacon_bilateral_proof(
-                &tampered_triple,
+            err_tampered_triple,
+            PopError::UnauthenticatedSubmission(_)
+        ));
+        assert_eq!(err_tampered_triple.slashing_offense(), None);
+        let mut tampered_pad2 = sub.clone();
+        if tampered_pad2.proof.audited_pad_samples.len() > 1 {
+            tampered_pad2.proof.audited_pad_samples[1].1[0] ^= 0xFF;
+            let err_tampered_pad2 = PopAuditor::verify_authenticated_beacon_bilateral_proof(
+                &tampered_pad2,
                 &challenge,
                 Some(&peer_key),
                 &schedule,
@@ -5057,26 +5273,32 @@ mod tests {
                 &policy,
                 &auth,
                 false,
-            ),
-            Err(PopError::ChallengeMismatch(_))
-        ));
-        let mut tampered_pad2 = sub.clone();
-        if tampered_pad2.proof.audited_pad_samples.len() > 1 {
-            tampered_pad2.proof.audited_pad_samples[1].1[0] ^= 0xFF;
+            )
+            .unwrap_err();
             assert!(matches!(
-                PopAuditor::verify_authenticated_beacon_bilateral_proof(
-                    &tampered_pad2,
-                    &challenge,
-                    Some(&peer_key),
-                    &schedule,
-                    &mut replay,
-                    &policy,
-                    &auth,
-                    false,
-                ),
-                Err(PopError::ChallengeMismatch(_))
+                err_tampered_pad2,
+                PopError::UnauthenticatedSubmission(_)
             ));
+            assert_eq!(err_tampered_pad2.slashing_offense(), None);
         }
+        let mut tampered_rcpt = sub.clone();
+        tampered_rcpt.peer_receipt.observed_qkd.qber = 0.25;
+        let err_tampered_rcpt = PopAuditor::verify_authenticated_beacon_bilateral_proof(
+            &tampered_rcpt,
+            &challenge,
+            Some(&peer_key),
+            &schedule,
+            &mut replay,
+            &policy,
+            &auth,
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err_tampered_rcpt,
+            PopError::UnauthenticatedSubmission(_)
+        ));
+        assert_eq!(err_tampered_rcpt.slashing_offense(), None);
         // H-20: Swapping in a post-challenge freshly fabricated Beaver triple MUST fail
         // pre_committed_beaver_triple verification even when re-signed by the miner!
         let mut fabricated_triple_sub = sub.clone();

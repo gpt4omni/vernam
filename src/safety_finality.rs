@@ -166,6 +166,21 @@ impl Error for FinalityError {}
 // Consensus Headers, Quorum Certificates & Verifier Traits
 // ============================================================================
 
+/// Canonical BFT quorum threshold for any committee size `N` (C-07):
+/// - For `N < 4`: unanimous (`N`),
+/// - For `N >= 4`: `f = (N - 1) / 3`, `q = ((N + f) / 2) + 1`, matching
+///   `dynamic_quorum::compute_bft_params` and `vernam-kernel::bft_sm`.
+/// Strictly guarantees `2 * q - N >= f + 1` (honest quorum intersection) AND `q <= N - f`
+/// (liveness under `f` faults) for EVERY `N >= 1`.
+#[inline]
+pub const fn bft_quorum_size(committee_size: usize) -> usize {
+    if committee_size < 4 {
+        return committee_size;
+    }
+    let f = (committee_size - 1) / 3;
+    ((committee_size + f) / 2) + 1
+}
+
 /// BFT voting phase bound into every consensus signature and equivocation proof.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -372,13 +387,8 @@ impl QuorumCertificate {
         let view = u64::from_le_bytes(bytes[12..20].try_into().ok()?);
         let mut header_hash = [0u8; 32];
         header_hash.copy_from_slice(&bytes[20..52]);
-        let phase = match bytes[52] {
-            0 => VotePhase::PrePrepare,
-            1 => VotePhase::Prepare,
-            2 => VotePhase::Commit,
-            3 => VotePhase::HeaderFinality,
-            _ => return None,
-        };
+        // H-17: Decode exact 1..=4 VotePhase discriminant matching to_bytes().
+        let phase = VotePhase::from_u8(bytes[52])?;
         let sig_count = u32::from_le_bytes(bytes[53..57].try_into().ok()?) as usize;
         if sig_count > 1_024 {
             return None;
@@ -459,8 +469,16 @@ impl QuorumCertificate {
         }
 
         let vote_msg = header.vote_sign_bytes(self.phase);
+        let mut seen_ids = BTreeSet::new();
         let mut valid_signers = BTreeSet::new();
         for sig in &self.signatures {
+            // H-18: Reject duplicate validator_id entries so trailing dummy sigs cannot poison QC storage.
+            if !seen_ids.insert(sig.validator_id) {
+                return Err(FinalityError::InvalidQuorumCertificate(format!(
+                    "duplicate validator_id {} in QuorumCertificate",
+                    sig.validator_id
+                )));
+            }
             if excluded_validators.contains(&sig.validator_id) {
                 continue;
             }
@@ -760,6 +778,19 @@ impl HashOtsValidatorKey {
     pub fn remaining_signatures(&self) -> u32 {
         let max_leaves = 1u32 << self.tree_height;
         max_leaves.saturating_sub(self.next_leaf.load(Ordering::Acquire))
+    }
+
+    /// Monotonically advance the next leaf counter (used when restoring persisted leaf state
+    /// across CLI restarts so one-time WOTS+ leaves are never reused).
+    pub fn advance_next_leaf_to(&self, min_leaf: u32) {
+        let max_leaves = 1u32 << self.tree_height;
+        let clamped = min_leaf.min(max_leaves);
+        self.next_leaf.fetch_max(clamped, Ordering::AcqRel);
+    }
+
+    /// Return the current next-leaf index to persist after signing.
+    pub fn next_leaf_index(&self) -> u32 {
+        self.next_leaf.load(Ordering::Acquire)
     }
 
     /// Atomically burn the next WOTS+ leaf and sign `msg`, returning `Err` if exhausted.
@@ -1359,9 +1390,31 @@ impl InvalidStateFraudProof {
         )?;
 
         let parent_hash = self.parent_header.header_hash();
+        let empty_genesis_root = crate::state_validity::compute_merkle_root::<
+            crate::protocol_bridge::Sha3StateHash256,
+        >(&[]);
+        // C-09: Authenticate height-1 parent_header strictly against pinned checkpoint[0],
+        // locked_headers[0], or canonical empty-genesis roots/zero-supply (never accept arbitrary
+        // fabricated height-0 parent headers).
         let parent_authenticated = if self.offending_header.height == 1 {
-            self.parent_header.height == 0
-                && ct_eq_32(&parent_hash, &GENESIS_HEADER_HASH)
+            if let Some(cp0) = checkpoints.get(&0) {
+                self.parent_header.height == 0
+                    && ct_eq_32(&cp0.header_hash, &parent_hash)
+                    && ct_eq_32(&cp0.state_root, &self.parent_header.state_root)
+            } else if let Some(locked0) = locked_headers.get(&0) {
+                self.parent_header.height == 0
+                    && ct_eq_32(&locked0.header_hash(), &parent_hash)
+                    && ct_eq_32(&locked0.state_root, &self.parent_header.state_root)
+                    && locked0.total_minted == self.parent_header.total_minted
+            } else {
+                self.parent_header.height == 0
+                    && ct_eq_32(&self.parent_header.prev_header_hash, &GENESIS_HEADER_HASH)
+                    && self.parent_header.total_minted == 0
+                    && self.parent_header.total_burned == 0
+                    && self.parent_header.circulating_supply == 0
+                    && ct_eq_32(&self.parent_header.state_root, &empty_genesis_root)
+                    && ct_eq_32(&self.parent_header.nullifier_root, &empty_genesis_root)
+            }
         } else if let Some(locked_p) = locked_headers.get(&self.parent_header.height) {
             ct_eq_32(&locked_p.header_hash(), &parent_hash)
                 && ct_eq_32(&locked_p.state_root, &self.parent_header.state_root)
@@ -1373,23 +1426,110 @@ impl InvalidStateFraudProof {
             false
         };
 
+        let parent_linked = parent_authenticated
+            && if self.offending_header.height == 1 {
+                ct_eq_32(&self.offending_header.prev_header_hash, &GENESIS_HEADER_HASH)
+                    || ct_eq_32(&self.offending_header.prev_header_hash, &parent_hash)
+            } else {
+                self.offending_header.height == self.parent_header.height.saturating_add(1)
+                    && ct_eq_32(&self.offending_header.prev_header_hash, &parent_hash)
+            };
+
+        let verify_compact_sfp = |expected_violation: StateViolationKind| -> bool {
+            let Some(sfp) = crate::state_validity::StateFraudProof::from_compact_fraud_bytes(
+                &self.witness_bytes,
+            ) else {
+                return false;
+            };
+            // C-09: SpdzMacCheaterBlame MUST NEVER pass through InvalidStateFraudProof.
+            if sfp.kind == crate::state_validity::FraudProofKind::SpdzMacCheaterBlame {
+                return false;
+            }
+            let headers_match = sfp.offending_height == self.offending_header.height
+                && sfp.bad_header.height == self.offending_header.height
+                && ct_eq_32(&sfp.bad_header.tx_root, &self.offending_header.tx_root)
+                && ct_eq_32(&sfp.bad_header.state_root, &self.offending_header.state_root)
+                && ct_eq_32(
+                    &sfp.bad_header.nullifier_root,
+                    &self.offending_header.nullifier_root,
+                )
+                && sfp.bad_header.supply.total_minted == self.offending_header.total_minted
+                && sfp.bad_header.supply.total_burned == self.offending_header.total_burned
+                && sfp.bad_header.supply.circulating_supply
+                    == self.offending_header.circulating_supply
+                && sfp.prev_header.height == self.parent_header.height
+                && ct_eq_32(&sfp.prev_header.state_root, &self.parent_header.state_root)
+                && ct_eq_32(
+                    &sfp.prev_header.nullifier_root,
+                    &self.parent_header.nullifier_root,
+                )
+                && sfp.prev_header.supply.total_minted == self.parent_header.total_minted
+                && sfp.prev_header.supply.total_burned == self.parent_header.total_burned
+                && sfp.prev_header.supply.circulating_supply
+                    == self.parent_header.circulating_supply
+                && crate::protocol_bridge::map_fraud_kind(sfp.kind) == expected_violation;
+
+            if !headers_match {
+                return false;
+            }
+            if let Some(custom_tx_v) = tx_verifier {
+                struct DynTxAuthRef<'a>(&'a dyn crate::state_validity::TxAuthVerifier);
+                impl crate::state_validity::TxAuthVerifier for DynTxAuthRef<'_> {
+                    fn verify_tx_auth(
+                        &self,
+                        tx: &crate::state_validity::ValidatedTx,
+                    ) -> Result<
+                        crate::state_validity::NullifierKey,
+                        crate::state_validity::TxAuthError,
+                    > {
+                        self.0.verify_tx_auth(tx)
+                    }
+
+                    fn verify_shield_withdraw_auth(
+                        &self,
+                        tx: &crate::state_validity::ValidatedTx,
+                        block_height: u64,
+                    ) -> Result<(), crate::state_validity::TxAuthError> {
+                        self.0.verify_shield_withdraw_auth(tx, block_height)
+                    }
+                }
+                crate::state_validity::verify_state_fraud_proof::<
+                    crate::protocol_bridge::Sha3StateHash256,
+                    _,
+                >(&sfp, &DynTxAuthRef(custom_tx_v))
+                .is_ok()
+            } else {
+                let tx_v = crate::protocol_bridge::UnifiedTxAuthVerifier::public_ots(
+                    chain_id,
+                    self.offending_header.height,
+                );
+                crate::state_validity::verify_state_fraud_proof::<
+                    crate::protocol_bridge::Sha3StateHash256,
+                    _,
+                >(&sfp, &tx_v)
+                .is_ok()
+            }
+        };
+
         let rule_violated = match self.violation {
             StateViolationKind::SupplyInflation => {
                 if self.offending_header.check_supply_invariants().is_err() {
                     true
+                } else if parent_linked
+                    && (self.offending_header.total_minted < self.parent_header.total_minted
+                        || self
+                            .offending_header
+                            .total_minted
+                            .saturating_sub(self.parent_header.total_minted)
+                            > crate::tokenomics::smooth_epoch_reward(
+                                self.offending_header.epoch,
+                            ))
+                {
+                    true
+                } else if parent_linked && !self.witness_bytes.is_empty() {
+                    verify_compact_sfp(StateViolationKind::SupplyInflation)
                 } else {
-                    parent_authenticated
-                        && self.offending_header.height
-                            == self.parent_header.height.saturating_add(1)
-                        && ct_eq_32(&self.offending_header.prev_header_hash, &parent_hash)
-                        && (self.offending_header.total_minted < self.parent_header.total_minted
-                            || self
-                                .offending_header
-                                .total_minted
-                                .saturating_sub(self.parent_header.total_minted)
-                                > crate::tokenomics::smooth_epoch_reward(
-                                    self.offending_header.epoch,
-                                ))
+                    false
                 }
             }
             StateViolationKind::BrokenChainLink => {
@@ -1406,74 +1546,7 @@ impl InvalidStateFraudProof {
             StateViolationKind::UnauthorizedSpend
             | StateViolationKind::SpentNullifierReplay
             | StateViolationKind::InvalidStateRoot => {
-                let parent_linked = self.offending_header.height == 1
-                    && ct_eq_32(&self.offending_header.prev_header_hash, &GENESIS_HEADER_HASH)
-                    || (self.offending_header.height
-                        == self.parent_header.height.saturating_add(1)
-                        && ct_eq_32(&self.offending_header.prev_header_hash, &parent_hash)
-                        && (parent_authenticated
-                            || (locked_headers.is_empty() && checkpoints.is_empty())));
-
-                if !parent_linked {
-                    false
-                } else if let Some(sfp) =
-                    crate::state_validity::StateFraudProof::from_compact_fraud_bytes(
-                        &self.witness_bytes,
-                    )
-                {
-                    let headers_match = sfp.offending_height == self.offending_header.height
-                        && sfp.bad_header.height == self.offending_header.height
-                        && ct_eq_32(&sfp.bad_header.tx_root, &self.offending_header.tx_root)
-                        && ct_eq_32(&sfp.bad_header.state_root, &self.offending_header.state_root)
-                        && ct_eq_32(
-                            &sfp.bad_header.nullifier_root,
-                            &self.offending_header.nullifier_root,
-                        )
-                        && sfp.prev_header.height == self.parent_header.height
-                        && ct_eq_32(&sfp.prev_header.state_root, &self.parent_header.state_root)
-                        && ct_eq_32(
-                            &sfp.prev_header.nullifier_root,
-                            &self.parent_header.nullifier_root,
-                        )
-                        && crate::protocol_bridge::map_fraud_kind(sfp.kind) == self.violation;
-
-                    if !headers_match {
-                        false
-                    } else if let Some(custom_tx_v) = tx_verifier {
-                        struct DynTxAuthRef<'a>(&'a dyn crate::state_validity::TxAuthVerifier);
-                        impl crate::state_validity::TxAuthVerifier for DynTxAuthRef<'_> {
-                            fn verify_tx_auth(
-                                &self,
-                                tx: &crate::state_validity::ValidatedTx,
-                            ) -> Result<
-                                crate::state_validity::NullifierKey,
-                                crate::state_validity::TxAuthError,
-                            > {
-                                self.0.verify_tx_auth(tx)
-                            }
-                        }
-                        crate::state_validity::verify_state_fraud_proof::<
-                            crate::protocol_bridge::Sha3StateHash256,
-                            _,
-                        >(&sfp, &DynTxAuthRef(custom_tx_v))
-                        .is_ok()
-                    } else {
-                        // C-07: Use real configured `chain_id` (not hardcoded 1); `UnifiedTxAuthVerifier`
-                        // returns `UnverifiableStatelessly` for private-share `ItUss` txs so honest
-                        // `ItUss` txs never trigger false-fraud slashing!
-                        let tx_v = crate::protocol_bridge::UnifiedTxAuthVerifier::public_ots(
-                            chain_id,
-                            self.offending_header.height,
-                        );
-                        crate::state_validity::verify_state_fraud_proof::<
-                            crate::protocol_bridge::Sha3StateHash256,
-                            _,
-                        >(&sfp, &tx_v)
-                        .is_ok()
-                    }
-                } else {
-                    false
-                }
+                parent_linked && verify_compact_sfp(self.violation)
             }
         };
 
@@ -1685,15 +1758,10 @@ impl FinalityGuard {
         self.committee_size.saturating_sub(1) / 3
     }
 
-    /// BFT quorum threshold `2f + 1` (clamped to `committee_size` for small dev committees).
+    /// BFT quorum threshold guaranteeing strict `2q - N >= f + 1` overlap for all `N >= 1` (C-07).
     #[inline]
     pub const fn quorum(&self) -> usize {
-        let q = 2 * self.max_faults() + 1;
-        if q > self.committee_size {
-            self.committee_size
-        } else {
-            q
-        }
+        bft_quorum_size(self.committee_size)
     }
 
     /// Highest finalized & locked block height (`0` at genesis).
@@ -1879,8 +1947,7 @@ impl FinalityGuard {
             ));
         }
 
-        let f_new = (new_set.len() - 1) / 3;
-        let q_new = 2 * f_new + 1;
+        let q_new = bft_quorum_size(new_set.len());
         let msg = header.sign_bytes();
         let mut valid_signers = BTreeSet::new();
         for sig in &header.signatures {
@@ -1952,6 +2019,7 @@ impl FinalityGuard {
         }
 
         // 3. Finality lock & max_reorg_depth hard-cap check.
+        let mut is_permitted_reorg = false;
         if let Some(existing) = self.locked_headers.get(&header.height).cloned() {
             let locked_hash = existing.header_hash();
             if ct_eq_32(&locked_hash, &incoming_hash) {
@@ -1981,6 +2049,17 @@ impl FinalityGuard {
                     incoming_hash,
                 });
             }
+            // M-19: Re-check safety_frozen immediately before permitting any reorg so a
+            // >f equivocation event halts even when max_reorg_depth > 0!
+            if self.safety_frozen {
+                return Err(FinalityError::SafetyFrozen {
+                    reason: self
+                        .freeze_reason
+                        .clone()
+                        .unwrap_or_else(|| "safety freeze triggered by equivocation".to_string()),
+                });
+            }
+            is_permitted_reorg = true;
         }
 
         // 4. Parent hash continuity & per-block emission ceiling check (M-16).
@@ -2043,6 +2122,11 @@ impl FinalityGuard {
             verifier,
         )?;
 
+        // M-19: On any permitted reorg, invalidate stale descendant headers/QCs referencing the old parent.
+        if is_permitted_reorg {
+            self.locked_headers.retain(|&h, _| h < header.height);
+            self.locked_qcs.retain(|&h, _| h < header.height);
+        }
         self.locked_headers.insert(header.height, header.clone());
         self.locked_qcs.insert(header.height, qc.clone());
         Ok(())
@@ -2170,14 +2254,28 @@ pub fn extract_equivocation_proofs(
         return Vec::new();
     }
 
+    // H-18: Verify signatures BEFORE indexing so trailing invalid dummy signatures for the same
+    // validator_id can never overwrite a valid signature and evade equivocation detection.
+    let msg_a = header_a.vote_sign_bytes(qc_a.phase);
+    let msg_b = header_b.vote_sign_bytes(qc_b.phase);
     let mut sigs_a: BTreeMap<ValidatorId, &ValidatorVoteSig> = BTreeMap::new();
     for s in &qc_a.signatures {
-        sigs_a.insert(s.validator_id, s);
+        if !sigs_a.contains_key(&s.validator_id)
+            && verifier.verify_validator_vote_non_repudiable(s.validator_id, &msg_a, s)
+        {
+            sigs_a.insert(s.validator_id, s);
+        }
     }
 
+    let mut emitted_vids = BTreeSet::new();
     let mut proofs = Vec::new();
     for sig_b in &qc_b.signatures {
-        if let Some(&sig_a) = sigs_a.get(&sig_b.validator_id) {
+        if emitted_vids.contains(&sig_b.validator_id) {
+            continue;
+        }
+        if let Some(&sig_a) = sigs_a.get(&sig_b.validator_id)
+            && verifier.verify_validator_vote_non_repudiable(sig_b.validator_id, &msg_b, sig_b)
+        {
             let candidate = EquivocationProof {
                 validator_id: sig_b.validator_id,
                 height: header_a.height,
@@ -2191,6 +2289,7 @@ pub fn extract_equivocation_proofs(
                 sig_b: sig_b.clone(),
             };
             if candidate.verify(verifier).is_ok() {
+                emitted_vids.insert(sig_b.validator_id);
                 proofs.push(candidate);
             }
         }

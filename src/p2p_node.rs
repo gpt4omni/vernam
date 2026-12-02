@@ -30,7 +30,7 @@ use crate::field::{
     zeroize_u128,
 };
 use crate::ots_sig::{
-    AuthTier, OtsPublicKey, OtsSignature, SignedTx, SpentLeafRegistry, TxDomain,
+    OtsPublicKey, OtsSignature, SignedTx, SpentLeafRegistry, TxDomain,
     uss_share_enrollment_message, verify_ots_signature,
 };
 use crate::p2p_mesh::{
@@ -1101,13 +1101,17 @@ fn reject_ssrf_literal_host(host: &str) -> Result<(), String> {
     reject_ssrf_literal_host_with_policy(host, false)
 }
 
-/// Resolve a Bitcoin Core-style DNS seed (e.g., `seed.vernam.network:8080`, `localhost:8080`)
-/// or plain `ip:port` seed into one or more deduplicated [`SocketAddr`] targets using
-/// `std::net::ToSocketAddrs`, filtering out SSRF-blocked metadata/link-local/multicast IPs.
-pub fn resolve_seed_addrs(seed: &str) -> Result<Vec<SocketAddr>, String> {
+/// Resolve a Bitcoin Core-style DNS seed or `host:port` peer address into one or more
+/// deduplicated [`SocketAddr`] targets using `std::net::ToSocketAddrs`, filtering out SSRF-blocked
+/// metadata/link-local/multicast IPs and (when `block_private_and_loopback` is true) private
+/// RFC1918 / CGNAT / ULA / loopback IPs (H-31).
+pub fn resolve_seed_addrs_with_policy(
+    seed: &str,
+    block_private_and_loopback: bool,
+) -> Result<Vec<SocketAddr>, String> {
     let normalized = normalize_addr(seed)?;
     let (host, port) = parse_host_port(&normalized)?;
-    reject_ssrf_literal_host(&host)?;
+    reject_ssrf_literal_host_with_policy(&host, block_private_and_loopback)?;
     let iter = (host.as_str(), port)
         .to_socket_addrs()
         .map_err(|e| format!("DNS/socket resolution failed for '{normalized}': {e}"))?;
@@ -1115,7 +1119,7 @@ pub fn resolve_seed_addrs(seed: &str) -> Result<Vec<SocketAddr>, String> {
     let mut addrs = Vec::new();
     let mut saw_blocked = false;
     for sa in iter {
-        if is_ssrf_blocked_ip(sa.ip()) {
+        if is_ssrf_blocked_ip_with_policy(sa.ip(), block_private_and_loopback) {
             saw_blocked = true;
             continue;
         }
@@ -1126,12 +1130,19 @@ pub fn resolve_seed_addrs(seed: &str) -> Result<Vec<SocketAddr>, String> {
     if addrs.is_empty() {
         if saw_blocked {
             return Err(format!(
-                "SSRF protection: seed '{normalized}' resolved only to blocked metadata/link-local/multicast IPs"
+                "SSRF protection: seed '{normalized}' resolved only to blocked metadata/link-local/private/loopback/multicast IPs"
             ));
         }
         return Err(format!("seed '{normalized}' resolved to zero addresses"));
     }
     Ok(addrs)
+}
+
+/// Resolve a Bitcoin Core-style DNS seed (e.g., `seed.vernam.network:8080`, `localhost:8080`)
+/// or plain `ip:port` seed into one or more deduplicated [`SocketAddr`] targets using
+/// `std::net::ToSocketAddrs`, filtering out SSRF-blocked metadata/link-local/multicast IPs.
+pub fn resolve_seed_addrs(seed: &str) -> Result<Vec<SocketAddr>, String> {
+    resolve_seed_addrs_with_policy(seed, false)
 }
 
 // ============================================================================
@@ -1244,11 +1255,16 @@ enum PeerSubnetKey {
 }
 
 /// Extract a `/24` IPv4 (or `/48` IPv6 / lowercase hostname) eclipse-defense subnet key for
-/// `norm_addr`, returning `None` for loopback (`127.0.0.0/8`, `::1`, `localhost`) so local
-/// multi-node deployments and tests remain unaffected.
+/// `norm_addr`, resolving DNS hostnames to their canonical IP before bucketing (H-31) and
+/// returning `None` for loopback (`127.0.0.0/8`, `::1`, `localhost`) so local multi-node tests work.
 fn peer_subnet_key(norm_addr: &str) -> Option<PeerSubnetKey> {
     let (host, _) = parse_host_port(norm_addr).ok()?;
-    if let Ok(ip) = host.parse::<IpAddr>() {
+    if let Some(ip) = host
+        .parse::<IpAddr>()
+        .ok()
+        .map(crate::p2p_mesh::canonicalize_ip)
+        .or_else(|| crate::p2p_mesh::resolve_peer_ip(norm_addr))
+    {
         return match ip {
             IpAddr::V4(v4) => {
                 if v4.is_loopback() {
@@ -1261,13 +1277,6 @@ fn peer_subnet_key(norm_addr: &str) -> Option<PeerSubnetKey> {
             IpAddr::V6(v6) => {
                 if v6.is_loopback() {
                     None
-                } else if let Some(mapped) = v6.to_ipv4_mapped() {
-                    if mapped.is_loopback() {
-                        None
-                    } else {
-                        let o = mapped.octets();
-                        Some(PeerSubnetKey::V4([o[0], o[1], o[2]]))
-                    }
                 } else {
                     let s = v6.segments();
                     Some(PeerSubnetKey::V6([s[0], s[1], s[2]]))
@@ -1463,19 +1472,20 @@ impl P2pNodeState {
             }
         }
 
-        // 2. Reload persisted address_state.bin (address_balances & spent_nullifiers, H-19).
+        // 2. Reload persisted address_state.bin (height, address_balances, spent_nullifiers,
+        //    spent_leaf_registry, and uss_verifier_store, M-21).
         let addr_state_path = dir.join("address_state.bin");
-        let loaded_addr_state = if addr_state_path.exists() {
+        let persisted_addr_height: Option<u64> = if addr_state_path.exists() {
             let raw = fs::read(&addr_state_path)?;
-            self.load_address_state_bytes(&raw).map_err(|e| {
+            let h = self.load_address_state_bytes(&raw).map_err(|e| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("address_state.bin load failed: {e}"),
                 )
             })?;
-            true
+            Some(h)
         } else {
-            false
+            None
         };
 
         // 3. Reload persisted blocks.json and replay cleanly onto genesis state.
@@ -1506,7 +1516,14 @@ impl P2pNodeState {
             saved_blocks.sort_by_key(|b| b.height);
             for blk in saved_blocks {
                 if blk.height == self.height + 1 {
-                    self.apply_persisted_block(blk, !loaded_addr_state)
+                    let replay_signed = match persisted_addr_height {
+                        None => true,
+                        // Legacy VP2P_AS1 did not record height (returns u64::MAX); VP2P_AS2
+                        // records exact persisted height so tail SignedTx blocks after crash replay cleanly.
+                        Some(u64::MAX) => false,
+                        Some(saved_h) => blk.height > saved_h,
+                    };
+                    self.apply_persisted_block(blk, replay_signed)
                         .map_err(|e| {
                             io::Error::new(
                                 io::ErrorKind::InvalidData,
@@ -1523,14 +1540,38 @@ impl P2pNodeState {
     }
 
     fn apply_signed_tx_list(&mut self, signed_txs: &[String]) -> Result<(), TxReject> {
+        // C-01, H-26, H-02: Stage ALL mutations (balances, nullifiers, spent OTS leaves, USS store)
+        // on isolated clones and commit atomically ONLY if EVERY SignedTx in the block succeeds.
+        let mut staged_balances = self.address_balances.clone();
+        let mut staged_nullifiers = self.spent_nullifiers.clone();
+        let mut staged_leaves = SpentLeafRegistry::from_bytes(&self.spent_leaf_registry.to_bytes())
+            .map_err(|e| {
+                TxReject::BadRequest(format!("internal spent_leaf_registry clone failed: {e}"))
+            })?;
+        let mut staged_uss = UssVerifierKeyStore::from_bytes(&self.uss_verifier_store.to_bytes())
+            .map_err(|e| {
+                TxReject::BadRequest(format!("internal uss_verifier_store clone failed: {e}"))
+            })?;
+        let chain_id = self.chain_id;
+        let height = self.height;
+
         for stx_hex in signed_txs {
             let Some(raw) = decode_hex_strict(stx_hex) else {
-                return Err(TxReject::BadRequest("invalid hex in block signed_txs".to_string()));
+                return Err(TxReject::BadRequest(
+                    "invalid hex in block signed_txs".to_string(),
+                ));
             };
             let signed = SignedTx::from_bytes(&raw)
                 .map_err(|e| TxReject::BadRequest(format!("malformed SignedTx in block: {e}")))?;
             match signed.tx.domain {
-                TxDomain::Express | TxDomain::P2pTx => {}
+                TxDomain::Express | TxDomain::P2pTx => {
+                    // C-01: Forbid self-transfer (eliminates balance-doubling class outright).
+                    if signed.tx.sender == signed.tx.recipient {
+                        return Err(TxReject::BadRequest(
+                            "self-transfer forbidden in block signed_txs".to_string(),
+                        ));
+                    }
+                }
                 TxDomain::Shielded if signed.tx.amount == 0 => {}
                 _ => {
                     return Err(TxReject::BadRequest(
@@ -1540,7 +1581,7 @@ impl P2pNodeState {
             }
             let slot_idx = signed_tx_slot_index(&signed);
             let nullifier = compute_tx_nullifier(signed.tx.sender.as_bytes(), slot_idx);
-            if self.spent_nullifiers.contains(&nullifier) {
+            if staged_nullifiers.contains(&nullifier) {
                 return Err(TxReject::Unauthorized(
                     "replay detected in block signed_txs: nullifier already spent".to_string(),
                 ));
@@ -1549,57 +1590,47 @@ impl P2pNodeState {
                 .tx
                 .amount
                 .checked_add(signed.tx.fee)
-                .ok_or_else(|| TxReject::BadRequest("signed_tx amount + fee overflow".to_string()))?;
-            let sender_bal = self.address_balances.get(&signed.tx.sender).copied().unwrap_or(0);
+                .ok_or_else(|| {
+                    TxReject::BadRequest("signed_tx amount + fee overflow".to_string())
+                })?;
+            let sender_bal = staged_balances
+                .get(&signed.tx.sender)
+                .copied()
+                .unwrap_or(0);
             if total_debit > 0 && sender_bal < total_debit {
                 return Err(TxReject::BadRequest(format!(
                     "insufficient sender balance for block signed_tx: have {sender_bal}, need {total_debit}"
                 )));
             }
-            let new_recip_bal = if signed.tx.domain == TxDomain::Shielded {
-                self.address_balances
-                    .get(&signed.tx.recipient)
-                    .copied()
-                    .unwrap_or(0)
-            } else {
-                let cur = self
-                    .address_balances
+
+            // H-02: Always pass `Some(&mut staged_uss)` unconditionally so enrolled HybridDual/ItUss
+            // accounts can NEVER silently downgrade to OtsHash when remaining_slots reaches 0.
+            signed
+                .verify_full(chain_id, height, Some(&mut staged_uss), Some(&mut staged_leaves))
+                .map_err(|e| {
+                    TxReject::Unauthorized(format!("block SignedTx verify failed: {e}"))
+                })?;
+
+            // C-01 defense-in-depth: debit sender BEFORE reading recipient balance.
+            staged_balances.insert(signed.tx.sender, sender_bal - total_debit);
+            if signed.tx.domain != TxDomain::Shielded {
+                let cur_recip = staged_balances
                     .get(&signed.tx.recipient)
                     .copied()
                     .unwrap_or(0);
-                cur.checked_add(signed.tx.amount).ok_or_else(|| {
+                let new_recip_bal = cur_recip.checked_add(signed.tx.amount).ok_or_else(|| {
                     TxReject::BadRequest("recipient balance overflow in block signed_tx".to_string())
-                })?
-            };
-            let chain_id = self.chain_id;
-            let height = self.height;
-            {
-                let P2pNodeState {
-                    uss_verifier_store,
-                    spent_leaf_registry,
-                    ..
-                } = self;
-                let uss_opt = if uss_verifier_store.remaining_slots(*signed.tx.sender.as_bytes()) > 0
-                    || matches!(signed.auth_tier(), AuthTier::ItUss | AuthTier::HybridDual)
-                {
-                    Some(uss_verifier_store)
-                } else {
-                    None
-                };
-                signed
-                    .verify_full(chain_id, height, uss_opt, Some(spent_leaf_registry))
-                    .map_err(|e| {
-                        TxReject::Unauthorized(format!("block SignedTx verify failed: {e}"))
-                    })?;
+                })?;
+                staged_balances.insert(signed.tx.recipient, new_recip_bal);
             }
-            self.address_balances
-                .insert(signed.tx.sender, sender_bal - total_debit);
-            if signed.tx.domain != TxDomain::Shielded {
-                self.address_balances
-                    .insert(signed.tx.recipient, new_recip_bal);
-            }
-            self.spent_nullifiers.insert(nullifier);
+            staged_nullifiers.insert(nullifier);
         }
+
+        // Atomic commit: every SignedTx in the block succeeded.
+        self.address_balances = staged_balances;
+        self.spent_nullifiers = staged_nullifiers;
+        self.spent_leaf_registry = staged_leaves;
+        self.uss_verifier_store = staged_uss;
         Ok(())
     }
 
@@ -1609,9 +1640,20 @@ impl P2pNodeState {
         if block.prev_tag_hex != expected_prev {
             return Err("persisted block prev_tag mismatch".to_string());
         }
-        let (next_balances, next_pages, next_faucet_minted) = self
-            .validate_ledger_txs(&block.txs)
-            .map_err(TxReject::into_string)?;
+        // H-25: Allow valid SignedTx-only blocks (`txs.is_empty() && !signed_txs.is_empty()`).
+        if block.txs.is_empty() && block.signed_txs.is_empty() {
+            return Err("block must contain at least one transaction".to_string());
+        }
+        let (next_balances, next_pages, next_faucet_minted) = if block.txs.is_empty() {
+            (
+                self.balances.clone(),
+                self.used_pages.clone(),
+                self.total_faucet_minted,
+            )
+        } else {
+            self.validate_ledger_txs(&block.txs)
+                .map_err(TxReject::into_string)?
+        };
         if replay_signed && !block.signed_txs.is_empty() {
             self.apply_signed_tx_list(&block.signed_txs)
                 .map_err(TxReject::into_string)?;
@@ -1629,15 +1671,23 @@ impl P2pNodeState {
         Ok(())
     }
 
-    /// Atomically persist authenticated address balances and spent nullifiers (`H-19`, `L-20`).
+    /// Atomically persist authenticated height, address balances, spent nullifiers,
+    /// `spent_leaf_registry`, and `uss_verifier_store` (`VP2P_AS2`, M-21).
     pub fn persist_address_state(&self) {
         let Some(ref dir) = self.data_dir else {
             return;
         };
+        let leaf_bytes = self.spent_leaf_registry.to_bytes();
+        let uss_bytes = self.uss_verifier_store.to_bytes();
         let mut body = Vec::with_capacity(
-            16 + self.address_balances.len() * 40 + self.spent_nullifiers.len() * 32,
+            40 + self.address_balances.len() * 40
+                + self.spent_nullifiers.len() * 32
+                + leaf_bytes.len()
+                + uss_bytes.len()
+                + 32,
         );
-        body.extend_from_slice(b"VP2P_AS1");
+        body.extend_from_slice(b"VP2P_AS2");
+        body.extend_from_slice(&self.height.to_le_bytes());
         body.extend_from_slice(&(self.address_balances.len() as u64).to_le_bytes());
         for (addr, &bal) in &self.address_balances {
             body.extend_from_slice(addr.as_bytes());
@@ -1647,24 +1697,48 @@ impl P2pNodeState {
         for n in &self.spent_nullifiers {
             body.extend_from_slice(n);
         }
-        let mac = self.compute_file_mac(b"VRNM_P2P_ADDRSTATE_V1", &body);
+        body.extend_from_slice(&(leaf_bytes.len() as u64).to_le_bytes());
+        body.extend_from_slice(&leaf_bytes);
+        body.extend_from_slice(&(uss_bytes.len() as u64).to_le_bytes());
+        body.extend_from_slice(&uss_bytes);
+        let mac = self.compute_file_mac(b"VRNM_P2P_ADDRSTATE_V2", &body);
         body.extend_from_slice(&mac);
         let _ = Self::write_atomic_0600_fsync(dir, "address_state.bin", &body);
     }
 
-    fn load_address_state_bytes(&mut self, bytes: &[u8]) -> Result<(), String> {
-        if bytes.len() < 48 || &bytes[0..8] != b"VP2P_AS1" {
-            return Err("invalid address_state.bin magic/length".to_string());
+    fn load_address_state_bytes(&mut self, bytes: &[u8]) -> Result<u64, String> {
+        if bytes.len() < 48 {
+            return Err("invalid address_state.bin length".to_string());
+        }
+        let is_v2 = &bytes[0..8] == b"VP2P_AS2";
+        let is_v1 = &bytes[0..8] == b"VP2P_AS1";
+        if !is_v2 && !is_v1 {
+            return Err("invalid address_state.bin magic".to_string());
         }
         let split = bytes.len() - 32;
         let payload = &bytes[..split];
         let mut got_mac = [0u8; 32];
         got_mac.copy_from_slice(&bytes[split..]);
-        let exp_mac = self.compute_file_mac(b"VRNM_P2P_ADDRSTATE_V1", payload);
+        let domain = if is_v2 {
+            b"VRNM_P2P_ADDRSTATE_V2"
+        } else {
+            b"VRNM_P2P_ADDRSTATE_V1"
+        };
+        let exp_mac = self.compute_file_mac(domain, payload);
         if !crate::safety_finality::ct_eq_32(&exp_mac, &got_mac) {
             return Err("address_state.bin MAC verification failed".to_string());
         }
         let mut off = 8usize;
+        let saved_height = if is_v2 {
+            if off + 8 > payload.len() {
+                return Err("truncated address_state height".to_string());
+            }
+            let h = u64::from_le_bytes(payload[off..off + 8].try_into().unwrap());
+            off += 8;
+            h
+        } else {
+            u64::MAX
+        };
         if off + 8 > payload.len() {
             return Err("truncated address count".to_string());
         }
@@ -1696,12 +1770,47 @@ impl P2pNodeState {
             off += 32;
             new_nulls.insert(n);
         }
+        let mut new_leaves: Option<SpentLeafRegistry> = None;
+        let mut new_uss: Option<UssVerifierKeyStore> = None;
+        if is_v2 {
+            if off + 8 > payload.len() {
+                return Err("truncated spent_leaf_registry length".to_string());
+            }
+            let leaf_len = u64::from_le_bytes(payload[off..off + 8].try_into().unwrap()) as usize;
+            off += 8;
+            if off + leaf_len > payload.len() {
+                return Err("truncated spent_leaf_registry body".to_string());
+            }
+            let reg = SpentLeafRegistry::from_bytes(&payload[off..off + leaf_len])
+                .map_err(|e| format!("invalid spent_leaf_registry in address_state.bin: {e}"))?;
+            off += leaf_len;
+            new_leaves = Some(reg);
+
+            if off + 8 > payload.len() {
+                return Err("truncated uss_verifier_store length".to_string());
+            }
+            let uss_len = u64::from_le_bytes(payload[off..off + 8].try_into().unwrap()) as usize;
+            off += 8;
+            if off + uss_len > payload.len() {
+                return Err("truncated uss_verifier_store body".to_string());
+            }
+            let uss = UssVerifierKeyStore::from_bytes(&payload[off..off + uss_len])
+                .map_err(|e| format!("invalid uss_verifier_store in address_state.bin: {e}"))?;
+            off += uss_len;
+            new_uss = Some(uss);
+        }
         if off != payload.len() {
             return Err("trailing bytes in address_state.bin".to_string());
         }
         self.address_balances = new_bals;
         self.spent_nullifiers = new_nulls;
-        Ok(())
+        if let Some(reg) = new_leaves {
+            self.spent_leaf_registry = reg;
+        }
+        if let Some(uss) = new_uss {
+            self.uss_verifier_store = uss;
+        }
+        Ok(saved_height)
     }
 
     /// Atomically persist known peers to `<data_dir>/peers.json` with `0600` perms, keyed MAC,
@@ -1934,8 +2043,13 @@ impl P2pNodeState {
     pub fn upsert_peer(&mut self, mut info: PeerInfo) -> Result<bool, String> {
         let norm_addr = normalize_addr(&info.addr)?;
         let (host, _) = parse_host_port(&norm_addr)?;
-        // H-22: Block RFC1918/CGNAT/ULA/loopback in hardened mode (`!self.allow_dev_faucet`).
-        reject_ssrf_literal_host_with_policy(&host, !self.allow_dev_faucet)?;
+        // H-22 & H-31: Block RFC1918/CGNAT/ULA/loopback literals AND resolve DNS hostnames
+        // BEFORE subnet/ban admission checks in hardened mode (`!self.allow_dev_faucet`).
+        let hardened = !self.allow_dev_faucet;
+        reject_ssrf_literal_host_with_policy(&host, hardened)?;
+        if hardened && host.parse::<IpAddr>().is_err() {
+            resolve_seed_addrs_with_policy(&norm_addr, true)?;
+        }
         let now = now_secs();
         if self.ban_manager.is_banned(&norm_addr, now) {
             return Err(format!("peer {norm_addr} is banned due to prior misbehavior"));
@@ -2527,11 +2641,25 @@ impl P2pNodeState {
             }
         }
 
-        // Validate all transactions atomically before mutating state.
-        let (next_balances, next_pages, next_faucet_minted) =
-            self.validate_ledger_txs(&block.txs)?;
+        // H-25: Allow valid SignedTx-only blocks (`txs.is_empty() && !signed_txs.is_empty()`).
+        if block.txs.is_empty() && block.signed_txs.is_empty() {
+            return Err(TxReject::BadRequest(
+                "block must contain at least one transaction".to_string(),
+            ));
+        }
 
-        // H-19: Validate & apply any cryptographic `SignedTx` entries carried in the block!
+        // Validate all legacy ledger transactions atomically before mutating state.
+        let (next_balances, next_pages, next_faucet_minted) = if block.txs.is_empty() {
+            (
+                self.balances.clone(),
+                self.used_pages.clone(),
+                self.total_faucet_minted,
+            )
+        } else {
+            self.validate_ledger_txs(&block.txs)?
+        };
+
+        // H-19 & H-26: Atomically validate & apply any cryptographic `SignedTx` entries in the block!
         if !block.signed_txs.is_empty() {
             self.apply_signed_tx_list(&block.signed_txs)?;
         }
@@ -2769,11 +2897,7 @@ impl P2pNode {
 
     /// Return this node's numeric validator ID.
     pub fn node_id(&self) -> u64 {
-        self.state
-            .lock()
-            .expect("node state mutex poisoned")
-            .config
-            .node_id
+        lock_or_recover(&self.state).config.node_id
     }
 
     /// Clone a handle to the shared thread-safe [`P2pNodeState`].
@@ -2808,7 +2932,7 @@ impl P2pNode {
                         let (g, _) = queue
                             .cv
                             .wait_timeout(guard, Duration::from_millis(25))
-                            .expect("gossip condvar poisoned");
+                            .unwrap_or_else(|e| e.into_inner());
                         guard = g;
                     }
                     if shutdown.load(Ordering::Acquire) {
@@ -2832,18 +2956,23 @@ impl P2pNode {
                         let _ = run_announce_and_sync(&state, &shutdown);
                     }
                     GossipJob::VerifyPeerDialback { addr } => {
-                        let blocked = {
+                        let (blocked, hardened) = {
                             let guard = lock_or_recover(state.as_ref());
-                            guard.is_self(None, &addr) || guard.is_partition_blocked(&addr)
+                            (
+                                guard.is_self(None, &addr) || guard.is_partition_blocked(&addr),
+                                !guard.allow_dev_faucet,
+                            )
                         };
                         if !blocked {
-                            let ok = http_request(
+                            let ok = http_request_with_headers_and_policy(
                                 &addr,
                                 "GET",
                                 "/health",
                                 None,
                                 None,
+                                &[],
                                 Duration::from_millis(800),
+                                hardened,
                             )
                             .is_ok_and(|(st, _)| st == 200);
                             if ok {
@@ -2857,7 +2986,7 @@ impl P2pNode {
 
         self.threads
             .lock()
-            .expect("threads mutex poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .push(handle);
     }
 
@@ -2868,7 +2997,7 @@ impl P2pNode {
         let listener = self
             .listener
             .lock()
-            .expect("listener mutex poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .take()
             .ok_or_else(|| io::Error::new(io::ErrorKind::AlreadyExists, "server already started"))?;
 
@@ -2883,7 +3012,7 @@ impl P2pNode {
 
         self.threads
             .lock()
-            .expect("threads mutex poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .push(handle);
         Ok(())
     }
@@ -2902,10 +3031,7 @@ impl P2pNode {
             return;
         }
 
-        let interval_ms = self
-            .state
-            .lock()
-            .expect("node state mutex poisoned")
+        let interval_ms = lock_or_recover(&self.state)
             .config
             .gossip_interval_ms
             .max(20);
@@ -2928,7 +3054,7 @@ impl P2pNode {
 
         self.threads
             .lock()
-            .expect("threads mutex poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .push(handle);
     }
 
@@ -2946,7 +3072,7 @@ impl P2pNode {
         let listener = self
             .listener
             .lock()
-            .expect("listener mutex poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .take()
             .ok_or_else(|| io::Error::new(io::ErrorKind::AlreadyExists, "server already started"))?;
         serve_accept_loop(
@@ -3408,11 +3534,7 @@ fn route_p2p_request(
         }
 
         ("POST", "/faucet") => {
-            if !state
-                .lock()
-                .expect("node state mutex poisoned")
-                .allow_dev_faucet
-            {
+            if !lock_or_recover(state.as_ref()).allow_dev_faucet {
                 return HttpResponse::err_json(
                     403,
                     "Forbidden",
@@ -3734,6 +3856,14 @@ fn route_p2p_request(
                         "replay detected: OTS/USS nullifier already spent",
                     );
                 }
+                if signed.tx.domain != TxDomain::Shielded && signed.tx.sender == signed.tx.recipient
+                {
+                    return HttpResponse::err_json(
+                        400,
+                        "Bad Request",
+                        "self-transfer forbidden",
+                    );
+                }
                 let total_debit = match signed.tx.amount.checked_add(signed.tx.fee) {
                     Some(v) => v,
                     None => {
@@ -3754,7 +3884,8 @@ fn route_p2p_request(
                         ),
                     );
                 }
-                // L-21: Check recipient overflow with `checked_add` BEFORE verifying/burning leaf!
+                let new_sender_bal = sender_bal - total_debit;
+                // C-01 & L-21: Check recipient overflow using post-debit balance BEFORE burning leaf!
                 let new_recip_bal = if signed.tx.domain == TxDomain::Shielded {
                     guard
                         .address_balances
@@ -3762,11 +3893,15 @@ fn route_p2p_request(
                         .copied()
                         .unwrap_or(0)
                 } else {
-                    let cur_recip = guard
-                        .address_balances
-                        .get(&signed.tx.recipient)
-                        .copied()
-                        .unwrap_or(0);
+                    let cur_recip = if signed.tx.recipient == signed.tx.sender {
+                        new_sender_bal
+                    } else {
+                        guard
+                            .address_balances
+                            .get(&signed.tx.recipient)
+                            .copied()
+                            .unwrap_or(0)
+                    };
                     match cur_recip.checked_add(signed.tx.amount) {
                         Some(v) => v,
                         None => {
@@ -3784,17 +3919,14 @@ fn route_p2p_request(
                         spent_leaf_registry,
                         ..
                     } = &mut *guard;
-                    // C-17: HybridDual and ItUss MUST NEVER downgrade when USS slots are absent!
-                    let uss_opt = if uss_verifier_store
-                        .remaining_slots(*signed.tx.sender.as_bytes())
-                        > 0
-                        || matches!(signed.auth_tier(), AuthTier::ItUss | AuthTier::HybridDual)
-                    {
-                        Some(uss_verifier_store)
-                    } else {
-                        None
-                    };
-                    signed.verify_full(chain_id, height, uss_opt, Some(spent_leaf_registry))
+                    // H-02: Always pass `Some(uss_verifier_store)` unconditionally so enrolled
+                    // HybridDual/ItUss accounts can NEVER silently downgrade to OtsHash!
+                    signed.verify_full(
+                        chain_id,
+                        height,
+                        Some(uss_verifier_store),
+                        Some(spent_leaf_registry),
+                    )
                 };
                 if let Err(e) = verify_res {
                     return HttpResponse::err_json(
@@ -3804,7 +3936,6 @@ fn route_p2p_request(
                     );
                 }
 
-                let new_sender_bal = sender_bal - total_debit;
                 guard.address_balances.insert(signed.tx.sender, new_sender_bal);
                 if signed.tx.domain != TxDomain::Shielded {
                     guard.address_balances.insert(signed.tx.recipient, new_recip_bal);
@@ -4175,6 +4306,7 @@ fn run_announce_and_sync(
 
     let mut newly_discovered: Vec<String> = Vec::new();
 
+    let hardened = !lock_or_recover(state.as_ref()).allow_dev_faucet;
     // Pass 1: announce to all seeds and currently known peers.
     for (target, is_seed) in targets {
         if shutdown.load(Ordering::Acquire) {
@@ -4188,7 +4320,12 @@ fn run_announce_and_sync(
             continue;
         }
 
-        match announce_single_peer(&target, &announce_body, DEFAULT_PEER_TIMEOUT) {
+        match announce_single_peer_with_policy(
+            &target,
+            &announce_body,
+            DEFAULT_PEER_TIMEOUT,
+            hardened,
+        ) {
             Ok(returned_peers) => {
                 if is_seed {
                     report.seeds_contacted += 1;
@@ -4227,9 +4364,12 @@ fn run_announce_and_sync(
             if shutdown.load(Ordering::Acquire) {
                 return report;
             }
-            if let Ok(returned_peers) =
-                announce_single_peer(&target, &fresh_announce, DEFAULT_PEER_TIMEOUT)
-            {
+            if let Ok(returned_peers) = announce_single_peer_with_policy(
+                &target,
+                &fresh_announce,
+                DEFAULT_PEER_TIMEOUT,
+                hardened,
+            ) {
                 report.peers_contacted += 1;
                 let mut guard = lock_or_recover(state.as_ref());
                 guard.set_peer_health(&target, true);
@@ -4257,13 +4397,15 @@ fn run_announce_and_sync(
         if shutdown.load(Ordering::Acquire) {
             break;
         }
-        if let Ok((200, body)) = http_request(
+        if let Ok((200, body)) = http_request_with_headers_and_policy(
             &pex_peer,
             "GET",
             "/p2p/peers",
             None,
             None,
+            &[],
             DEFAULT_PEER_TIMEOUT,
+            hardened,
         ) && let Ok(pulled) = parse_peers_json(&body)
         {
             let mut guard = lock_or_recover(state.as_ref());
@@ -4308,13 +4450,15 @@ fn run_announce_and_sync(
                 "/p2p/blocks?from={}&limit={MAX_BLOCKS_PER_PAGE}",
                 local_h + 1
             );
-            let Ok((status, body)) = http_request(
+            let Ok((status, body)) = http_request_with_headers_and_policy(
                 &peer_addr,
                 "GET",
                 &target_path,
                 None,
                 None,
+                &[],
                 DEFAULT_PEER_TIMEOUT,
+                hardened,
             ) else {
                 break;
             };
@@ -4358,18 +4502,21 @@ fn run_announce_and_sync(
     report
 }
 
-fn announce_single_peer(
+fn announce_single_peer_with_policy(
     addr: &str,
     announce_body: &str,
     timeout: Duration,
+    block_private_and_loopback: bool,
 ) -> Result<Vec<PeerInfo>, String> {
-    let (status, resp_body) = http_request(
+    let (status, resp_body) = http_request_with_headers_and_policy(
         addr,
         "POST",
         "/p2p/announce",
         Some(announce_body.as_bytes()),
         Some("application/json"),
+        &[],
         timeout,
+        block_private_and_loopback,
     )?;
     if status != 200 {
         return Err(format!("peer {addr} rejected announce with HTTP {status}"));
@@ -4388,9 +4535,10 @@ fn gossip_block_to_peers(
     exclude_proposer_id: Option<u64>,
 ) {
     let prev_tag = hex_decode_16(&block.prev_tag_hex).unwrap_or([0u8; 16]);
-    let (self_addr, targets): (String, Vec<(String, Option<String>)>) = {
+    let (self_addr, hardened, targets): (String, bool, Vec<(String, Option<String>)>) = {
         let guard = lock_or_recover(state.as_ref());
         let adv = guard.config.advertise_addr.clone();
+        let hard = !guard.allow_dev_faucet;
         let list = guard
             .peers
             .values()
@@ -4415,7 +4563,7 @@ fn gossip_block_to_peers(
                 (p.addr.clone(), mac_hdr)
             })
             .collect();
-        (adv, list)
+        (adv, hard, list)
     };
 
     if targets.is_empty() {
@@ -4434,7 +4582,7 @@ fn gossip_block_to_peers(
             ],
             None => Vec::new(),
         };
-        let _ = http_request_with_headers(
+        let _ = http_request_with_headers_and_policy(
             &addr,
             "POST",
             "/p2p/block",
@@ -4442,6 +4590,7 @@ fn gossip_block_to_peers(
             Some("application/json"),
             &extra_headers,
             DEFAULT_PEER_TIMEOUT,
+            hardened,
         );
     }
 }
@@ -4520,8 +4669,31 @@ fn http_request_with_headers(
     extra_headers: &[(&str, &str)],
     timeout: Duration,
 ) -> Result<(u16, String), String> {
+    http_request_with_headers_and_policy(
+        addr,
+        method,
+        target,
+        body,
+        content_type,
+        extra_headers,
+        timeout,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn http_request_with_headers_and_policy(
+    addr: &str,
+    method: &str,
+    target: &str,
+    body: Option<&[u8]>,
+    content_type: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    timeout: Duration,
+    block_private_and_loopback: bool,
+) -> Result<(u16, String), String> {
     let host_header = normalize_addr(addr)?;
-    let resolved = resolve_seed_addrs(&host_header)?;
+    let resolved = resolve_seed_addrs_with_policy(&host_header, block_private_and_loopback)?;
 
     let mut last_err = String::from("no resolved socket addresses");
     let mut stream_opt = None;
@@ -6569,6 +6741,120 @@ mod tests {
             !body_ann.contains("198.51.100.77:9999"),
             "H-22: unverified announced peer must not immediately be advertised as healthy"
         );
+
+        node.stop();
+    }
+
+    #[test]
+    fn test_c01_h25_h26_self_transfer_signed_only_block_and_atomic_rollback() {
+        use crate::ots_sig::{AuthTier, OtsMerkleTree, OtsSecretSeed, TxAuthProof, UnsignedTx};
+
+        let seal_key = BlockSealKey::generate();
+        let node = P2pNode::bind(P2pNodeConfig {
+            node_id: 1,
+            bind_addr: "127.0.0.1:0".into(),
+            advertise_addr: "127.0.0.1:0".into(),
+            seeds: Vec::new(),
+            gossip_interval_ms: 5_000,
+            cluster_seal_key: Some(seal_key.clone()),
+        })
+        .expect("bind");
+        node.start_server().expect("start");
+        let addr = node.local_addr().to_string();
+
+        let seed_a = OtsSecretSeed::from_master_seed(&[0xA1u8; 32]);
+        let tree_a = OtsMerkleTree::from_seed(&seed_a, seed_a.derive_pub_seed(), 4).unwrap();
+        let pk_a = tree_a.public_key();
+        let addr_a = tree_a.address();
+        let addr_b = VernamAddress::from_bytes([0xB2u8; 32]);
+        let state = node.state();
+        {
+            let mut g = lock_or_recover(state.as_ref());
+            g.address_balances.insert(addr_a, 1_000);
+        }
+
+        let make_signed = |recipient: VernamAddress, amount: u64, leaf_idx: u32| -> SignedTx {
+            let unsigned = UnsignedTx::express(
+                Network::Testnet,
+                addr_a,
+                recipient,
+                amount,
+                0,
+                leaf_idx as u64,
+                1_000,
+            );
+            let msg = unsigned.canonical_signing_bytes_for_tier(AuthTier::OtsHash);
+            let sig = tree_a
+                .sign_leaf_raw(&seed_a, leaf_idx, unsigned.domain, unsigned.chain_id, &msg)
+                .unwrap();
+            SignedTx {
+                tx: unsigned,
+                auth: TxAuthProof::OtsHash {
+                    sender_pubkey: pk_a.clone(),
+                    sig,
+                },
+            }
+        };
+
+        // 1. C-01: Self-transfer SignedTx MUST be rejected (no balance doubling!).
+        let signed_self = make_signed(addr_a, 1_000, 0);
+        let (st_self, body_self) = http_post_json(
+            &addr,
+            "/tx/signed",
+            &format!("{{\"signed_tx_hex\":\"{}\"}}", hex_encode(&signed_self.to_bytes())),
+        )
+        .unwrap();
+        assert_eq!(st_self, 400, "C-01: self-transfer must be rejected: {body_self}");
+        assert_eq!(
+            lock_or_recover(state.as_ref())
+                .address_balances
+                .get(&addr_a)
+                .copied(),
+            Some(1_000),
+            "C-01: sender balance must not double"
+        );
+
+        // 2. H-26: Multi-SignedTx remote block where tx #2 fails MUST atomically roll back tx #1!
+        let signed1 = make_signed(addr_b, 300, 1);
+        let signed2 = make_signed(addr_b, 5_000, 2);
+        let bad_multi_blk = P2pBlock::seal_with_signed_txs(
+            1,
+            2,
+            &[0u8; 16],
+            now_secs(),
+            Vec::new(),
+            vec![hex_encode(&signed1.to_bytes()), hex_encode(&signed2.to_bytes())],
+            &seal_key,
+        );
+        {
+            let mut g = lock_or_recover(state.as_ref());
+            assert!(g.apply_remote_block(bad_multi_blk).is_err());
+            assert_eq!(g.address_balances.get(&addr_a).copied(), Some(1_000));
+            assert_eq!(g.address_balances.get(&addr_b).copied(), None);
+            assert!(g.spent_nullifiers.is_empty());
+            assert_eq!(g.spent_leaf_registry.min_unused_leaf(&addr_a), 0);
+        }
+
+        // 3. H-25: Valid SignedTx-only remote block (empty `block.txs`) MUST be accepted cleanly!
+        let good_signed_only_blk = P2pBlock::seal_with_signed_txs(
+            1,
+            2,
+            &[0u8; 16],
+            now_secs(),
+            Vec::new(),
+            vec![hex_encode(&signed1.to_bytes())],
+            &seal_key,
+        );
+        {
+            let mut g = lock_or_recover(state.as_ref());
+            let outcome = g
+                .apply_remote_block(good_signed_only_blk)
+                .expect("H-25: SignedTx-only remote block must succeed");
+            assert_eq!(outcome, ApplyBlockOutcome::Accepted);
+            assert_eq!(g.height, 1);
+            assert_eq!(g.address_balances.get(&addr_a).copied(), Some(700));
+            assert_eq!(g.address_balances.get(&addr_b).copied(), Some(300));
+        }
 
         node.stop();
     }

@@ -5,7 +5,9 @@
 //! polynomial MACs over the Mersenne prime field F_(2^127 - 1) from `crate::field`.
 //!
 //! # Core Economic Invariants
-//! - **Hard Supply Cap**: `total_minted <= MAX_SUPPLY` (`21_000_000 VRNM`, `1 VRNM = 10^8 vern`).
+//! - **Smooth Continuous Decay + Perpetual Tail Emission**: Starts at `50 VRNM` per epoch,
+//!   decays smoothly by `(1 - 2^-14)` per epoch down to perpetual `0.5 VRNM` (`TAIL_EMISSION_FLOOR`)
+//!   with permanent 20% fee burn and exact `circulating + burned == minted` conservation.
 //! - **Exact Conservation**: `circulating_supply + total_burned == total_minted`.
 //! - **Sub-Ledger Balance**: `liquid_supply + total_bonded + pending_fee_rewards + total_validator_rewards == circulating_supply`.
 //! - **Anti-Plutocracy**: Every active validator posts the exact same flat bond (`1 seat = 1 vote`);
@@ -168,7 +170,7 @@ pub const fn max_cumulative_supply_at_epoch(epoch: u64) -> u64 {
 pub enum TokenomicsError {
     /// Invalid configuration parameter.
     InvalidConfig(&'static str),
-    /// Minting would exceed `MAX_SUPPLY`.
+    /// Minting would exceed the allowed per-epoch or genesis emission cap.
     SupplyCapExceeded,
     /// Validator already registered.
     ValidatorAlreadyExists(ValidatorId),
@@ -192,7 +194,10 @@ impl fmt::Display for TokenomicsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidConfig(msg) => write!(f, "invalid tokenomics config: {msg}"),
-            Self::SupplyCapExceeded => write!(f, "minting would exceed MAX_SUPPLY ({MAX_SUPPLY} vern)"),
+            Self::SupplyCapExceeded => write!(
+                f,
+                "minting would exceed allowed per-epoch or genesis emission cap"
+            ),
             Self::ValidatorAlreadyExists(id) => write!(f, "validator {id} already registered"),
             Self::ValidatorNotFound(id) => write!(f, "validator {id} not found"),
             Self::InvalidBondAmount { expected, provided } => {
@@ -1329,7 +1334,8 @@ impl TokenomicsEngine {
     /// Settle the current Proof-of-Pad epoch:
     /// 1. Identifies all qualifying active honest validators (active + full flat bond +
     ///    unslashed in this epoch + meets BFT/PSS liveness thresholds).
-    /// 2. Mints the halving epoch subsidy (clamped strictly to `MAX_SUPPLY`) only when at
+    /// 2. Mints the remaining smooth-decay epoch subsidy (`smooth_epoch_reward(epoch)` with
+    ///    perpetual `0.5 VRNM` tail emission floor) only when at least one active validator qualified.
     ///    least one qualifying validator exists.
     /// 3. Distributes `subsidy + pending_fee_rewards` via anti-plutocracy weighting:
     ///    - Equal active honest participation tranche (`equal_participation_bps`, default 70%),
@@ -1369,10 +1375,14 @@ impl TokenomicsEngine {
             let remaining_u64_headroom = u64::MAX.saturating_sub(self.total_minted);
             let circ_headroom = u64::MAX.saturating_sub(self.circulating_supply);
             let fee_headroom = u64::MAX.saturating_sub(self.pending_fee_rewards);
+            let reward_headroom = u64::MAX
+                .saturating_sub(self.total_validator_rewards)
+                .saturating_sub(self.pending_fee_rewards);
             subsidy_minted = scheduled
                 .min(remaining_u64_headroom)
                 .min(circ_headroom)
-                .min(fee_headroom);
+                .min(fee_headroom)
+                .min(reward_headroom);
 
             self.total_minted = self
                 .total_minted
@@ -1418,11 +1428,11 @@ impl TokenomicsEngine {
                 vault.reward_balance = vault
                     .reward_balance
                     .checked_add(total_reward)
-                    .expect("bounded by MAX_SUPPLY");
+                    .expect("bounded by reward_headroom");
                 self.total_validator_rewards = self
                     .total_validator_rewards
                     .checked_add(total_reward)
-                    .expect("bounded by MAX_SUPPLY");
+                    .expect("bounded by reward_headroom");
 
                 payouts.push(ValidatorPayout {
                     validator_id: id,
@@ -2056,6 +2066,12 @@ impl Default for NetworkDifficultyController {
     }
 }
 
+/// Maximum permitted future timestamp drift beyond local wall clock for LWMA-1 solves (H-28).
+pub const MAX_FUTURE_DRIFT_SECS: u64 = 120;
+
+/// Rolling Median-Time-Past (MTP) window size (last 11 solves, H-28).
+const LWMA_MTP_WINDOW: usize = 11;
+
 impl NetworkDifficultyController {
     /// Create a new LWMA-1 difficulty controller with explicit parameters.
     pub fn new(window: usize, target_interval_secs: u64, initial_difficulty: u64) -> Self {
@@ -2106,15 +2122,64 @@ impl NetworkDifficultyController {
         self.timestamps.len()
     }
 
+    /// Rolling Median-Time-Past (MTP) over the most recent `min(len, 11)` solve timestamps (H-28).
+    /// Returns `0` if no solves have been recorded yet.
+    pub fn median_time_past(&self) -> u64 {
+        if self.timestamps.is_empty() {
+            return 0;
+        }
+        let take = self.timestamps.len().min(LWMA_MTP_WINDOW);
+        let start = self.timestamps.len() - take;
+        let mut recent: Vec<u64> = self.timestamps.iter().skip(start).copied().collect();
+        recent.sort_unstable();
+        recent[recent.len() / 2]
+    }
+
+    /// Validate `timestamp_secs` strictly against BOTH rolling Median-Time-Past (`>= MTP`) AND
+    /// wall-clock future drift (`<= wall_clock_secs + MAX_FUTURE_DRIFT_SECS`) BEFORE recording
+    /// the solve into LWMA-1 (H-28: blocks both far-future lockup and `+6*T` time-warp collapse!).
+    pub fn record_solve_validated(
+        &mut self,
+        timestamp_secs: u64,
+        wall_clock_secs: u64,
+    ) -> Result<u64, TokenomicsError> {
+        let max_allowed_future = wall_clock_secs.saturating_add(MAX_FUTURE_DRIFT_SECS);
+        if timestamp_secs > max_allowed_future {
+            return Err(TokenomicsError::InvalidConfig(
+                "solve timestamp exceeds wall_clock + MAX_FUTURE_DRIFT_SECS",
+            ));
+        }
+        if !self.timestamps.is_empty() && timestamp_secs < self.median_time_past() {
+            return Err(TokenomicsError::InvalidConfig(
+                "solve timestamp is older than rolling Median-Time-Past (MTP)",
+            ));
+        }
+        Ok(self.record_solve(timestamp_secs))
+    }
+
     /// Record a newly verified PoP round solved at `timestamp_secs` and compute the next
     /// clamped LWMA-1 difficulty. Returns the updated `current_difficulty`.
+    ///
+    /// H-28 Hardening:
+    /// - Bounds stored timestamps relative to `[MTP, last_ts + 6*T]` so a single far-future
+    ///   timestamp can NEVER pin `prev_t` for 60 rounds and lock up the chain,
+    /// - Clamps per-round difficulty change strictly to `[0.5x, 2.0x]` within `[min, max]`.
     pub fn record_solve(&mut self, timestamp_secs: u64) -> u64 {
         let solved_diff = self.current_difficulty;
+        let max_dt = self.target_interval_secs.saturating_mul(6).max(1);
+        let stored_ts = if let Some(&last_ts) = self.timestamps.back() {
+            let mtp = self.median_time_past();
+            let upper = last_ts.saturating_add(max_dt);
+            timestamp_secs.clamp(mtp, upper)
+        } else {
+            timestamp_secs
+        };
+
         if self.timestamps.len() >= self.window + 1 {
             self.timestamps.pop_front();
             self.difficulties.pop_front();
         }
-        self.timestamps.push_back(timestamp_secs);
+        self.timestamps.push_back(stored_ts);
         self.difficulties.push_back(solved_diff);
 
         let len = self.timestamps.len();
@@ -2122,7 +2187,6 @@ impl NetworkDifficultyController {
             return self.current_difficulty;
         }
 
-        let max_dt = self.target_interval_secs.saturating_mul(6).max(1);
         let mut weighted_solvetimes: u128 = 0;
         let mut sum_difficulties: u128 = 0;
         let mut sum_weights: u128 = 0;
@@ -2153,8 +2217,11 @@ impl NetworkDifficultyController {
             .saturating_add(rem_d.saturating_mul(expected_weighted) / k);
         let denom = weighted_solvetimes.max(1);
         let raw_next = numerator / denom;
-        let next = raw_next.min(self.max_difficulty as u128) as u64;
-        self.current_difficulty = next.max(self.min_difficulty);
+        // H-28: Clamp per-round difficulty adjustment strictly to [0.5x, 2.0x] of solved_diff!
+        let step_floor = (solved_diff / 2).max(self.min_difficulty);
+        let step_ceil = solved_diff.saturating_mul(2).min(self.max_difficulty);
+        let next = raw_next.clamp(step_floor as u128, step_ceil as u128) as u64;
+        self.current_difficulty = next.clamp(self.min_difficulty, self.max_difficulty);
         self.current_difficulty
     }
 
