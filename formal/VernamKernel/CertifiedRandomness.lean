@@ -57,18 +57,23 @@ def ChshCounts.isWellFormed (c : ChshCounts) : Bool :=
   c.w00 ≤ c.n00 && c.w01 ≤ c.n01 && c.w10 ≤ c.n10 && c.w11 ≤ c.n11
 
 /-- Pure integer-rational Bell/CHSH verifier (zero floats, zero division truncation):
-    CHSH score is `S = 2 * (W_num / D) - 4`.
+    CHSH score is `S = 2 * (W_num / D) - 4 = (2 * W_num - 4 * D) / D`.
     Classical Bell inequality is `S <= 2`, equivalently `2 * W_num <= 6 * D` (`W_num <= 3 * D`).
     With rational statistical margin `marginNum / marginDen`, `S > 2 + marginNum / marginDen`
     holds iff `2 * W_num * marginDen > (6 * marginDen + marginNum) * D`.
+    Physical quantum Tsirelson ceiling is `S^2 <= 8`, equivalently
+    `(2 * W_num - 4 * D)^2 <= 8 * D^2` (`MED-01`, aligned with Rust `verify_chsh_rational`).
     Returns the certified rational min-entropy numerator `excess` (over denominator
-    `2 * D * marginDen` bits per round), or `0` if classical or malformed. -/
+    `2 * D * marginDen` bits per round), or `0` if classical, super-Tsirelson, or malformed. -/
 def verifyChshRational (c : ChshCounts) (marginNum marginDen : Nat) : Nat :=
   if !c.isWellFormed || marginDen == 0 then 0
   else
     let lhs := 2 * c.winSumNum * marginDen
     let rhs := (6 * marginDen + marginNum) * c.denom
-    if lhs > rhs then lhs - rhs else 0
+    if lhs > rhs then
+      let sNum := 2 * c.winSumNum - 4 * c.denom
+      if sNum * sNum ≤ 8 * c.denom * c.denom then lhs - rhs else 0
+    else 0
 
 /-- Theorem (`chsh_classical_bound_rejected`):
     Whenever the observed CHSH score satisfies the classical Bell bound `S <= 2`
@@ -92,27 +97,51 @@ theorem chsh_classical_bound_rejected (c : ChshCounts) (marginNum marginDen : Na
     have hnot : ¬(2 * c.winSumNum * marginDen > (6 * marginDen + marginNum) * c.denom) := by omega
     simp [hnot]
 
+/-- Theorem (`chsh_tsirelson_bound_rejected`):
+    Whenever the observed CHSH score exceeds the quantum Tsirelson ceiling `S^2 > 8`
+    (i.e. `(2 * c.winSumNum - 4 * c.denom)^2 > 8 * c.denom^2`), `verifyChshRational`
+    ALWAYS returns `0` (rejecting tampered super-quantum transcripts) (`MED-01`). -/
+theorem chsh_tsirelson_bound_rejected (c : ChshCounts) (marginNum marginDen : Nat)
+    (htampered : (2 * c.winSumNum - 4 * c.denom) * (2 * c.winSumNum - 4 * c.denom) >
+      8 * c.denom * c.denom) :
+    verifyChshRational c marginNum marginDen = 0 := by
+  unfold verifyChshRational
+  split
+  · rfl
+  · dsimp only
+    split
+    · have hnot : ¬((2 * c.winSumNum - 4 * c.denom) * (2 * c.winSumNum - 4 * c.denom) ≤
+          8 * c.denom * c.denom) := by omega
+      simp [hnot]
+    · rfl
+
 /-- Theorem (`chsh_superclassical_positive_min_entropy` / `chsh_rational_min_entropy_bound`):
-    Whenever CHSH counts are well-formed (`n_xy > 0, w_xy <= n_xy`), `marginDen > 0`, and
-    the observed Bell violation exceeds `2 + marginNum / marginDen`, `verifyChshRational`
-    certifies a strictly positive exact rational min-entropy lower bound! -/
+    Whenever CHSH counts are well-formed (`n_xy > 0, w_xy <= n_xy`), `marginDen > 0`,
+    the observed Bell violation exceeds `2 + marginNum / marginDen`, AND satisfies the
+    physical Tsirelson ceiling `S^2 <= 8`, `verifyChshRational` certifies a strictly
+    positive exact rational min-entropy lower bound! -/
 theorem chsh_superclassical_positive_min_entropy (c : ChshCounts) (marginNum marginDen : Nat)
     (hwf : c.isWellFormed = true) (hden : 0 < marginDen)
-    (hsuper : 2 * c.winSumNum * marginDen > (6 * marginDen + marginNum) * c.denom) :
+    (hsuper : 2 * c.winSumNum * marginDen > (6 * marginDen + marginNum) * c.denom)
+    (htsirelson : (2 * c.winSumNum - 4 * c.denom) * (2 * c.winSumNum - 4 * c.denom) ≤
+      8 * c.denom * c.denom) :
     verifyChshRational c marginNum marginDen > 0 ∧
     (6 * marginDen + marginNum) * c.denom + verifyChshRational c marginNum marginDen =
       2 * c.winSumNum * marginDen := by
   unfold verifyChshRational
   have hden_ne : (marginDen == 0) = false := beq_false_of_ne (by omega)
-  simp only [hwf, Bool.not_true, hden_ne, Bool.or_self, Bool.false_eq_true, ↓reduceIte, hsuper]
+  simp only [hwf, Bool.not_true, hden_ne, Bool.or_self, Bool.false_eq_true, ↓reduceIte,
+    hsuper, htsirelson]
   omega
 
 /-- Alias matching Blueprint v3 Section 3.2 theorem name. -/
 theorem chsh_rational_min_entropy_bound (c : ChshCounts) (marginNum marginDen : Nat)
     (hwf : c.isWellFormed = true) (hden : 0 < marginDen)
-    (hsuper : 2 * c.winSumNum * marginDen > (6 * marginDen + marginNum) * c.denom) :
+    (hsuper : 2 * c.winSumNum * marginDen > (6 * marginDen + marginNum) * c.denom)
+    (htsirelson : (2 * c.winSumNum - 4 * c.denom) * (2 * c.winSumNum - 4 * c.denom) ≤
+      8 * c.denom * c.denom) :
     verifyChshRational c marginNum marginDen > 0 :=
-  (chsh_superclassical_positive_min_entropy c marginNum marginDen hwf hden hsuper).1
+  (chsh_superclassical_positive_min_entropy c marginNum marginDen hwf hden hsuper htsirelson).1
 
 -- ============================================================================
 -- 2. Multi-Source 1-of-M Uniform Survival Combiner over F_(2^127 - 1)

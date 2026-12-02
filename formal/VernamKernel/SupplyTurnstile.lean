@@ -392,12 +392,12 @@ def ShieldedPoolTurnstile.epochWithdrawLimit (p : ShieldedPoolTurnstile) : Nat :
 
 def ShieldedPoolTurnstile.Valid (p : ShieldedPoolTurnstile) : Prop :=
   p.totalWithdrawn + p.locked = p.totalDeposited ∧
-  p.totalDeposited ≤ p.supplyCap ∧
+  p.locked ≤ p.supplyCap ∧
   p.drainOnly = false
 
 def DrainingPoolEntry.Valid (d : DrainingPoolEntry) : Prop :=
   d.totalWithdrawn + d.locked = d.totalDeposited ∧
-  d.totalDeposited ≤ d.supplyCap
+  d.locked ≤ d.supplyCap
 
 def sumActiveLocked : List ShieldedPoolTurnstile → Nat
   | [] => 0
@@ -637,7 +637,7 @@ def stepLedger (st : LedgerState) (act : LedgerAction) : Option LedgerState :=
     | some p =>
       let burned := (splitFeeBurn feeAmount).1
       if amount = 0 ∨ p.drainOnly = true then none
-      else if p.totalDeposited + amount > p.supplyCap then none
+      else if p.locked + amount > p.supplyCap then none
       else if amount + burned > st.expressBalancesSum ∨ burned > st.supply.liquidSupply ∨
               burned > st.supply.circulatingSupply then none
       else
@@ -843,7 +843,7 @@ theorem stepLedger_preserves_invariant (st st' : LedgerState) (act : LedgerActio
               · rw [updateAt_length]; exact hlen
               · intro q hq
                 rcases mem_updateAt _ _ _ _ hq with rfl | hold
-                · exact ⟨by dsimp only [p', debit]; omega, hp_cap, hp_drain⟩
+                · exact ⟨by dsimp only [p', debit]; omega, by dsimp only [p', debit]; omega, hp_drain⟩
                 · exact hact q hold
   | rotateSpdzEpochOnF1Abort poolIdx =>
     simp only [stepLedger] at hstep
@@ -900,7 +900,7 @@ theorem stepLedger_preserves_invariant (st st' : LedgerState) (act : LedgerActio
           refine ⟨⟨⟨by dsimp only; omega, by dsimp only; omega⟩, hcap⟩, hlen, by dsimp only [d', debit] at *; omega, hact, ?_⟩
           intro q hq
           rcases mem_updateAt _ _ _ _ hq with rfl | hold
-          · exact ⟨by dsimp only [d', debit]; omega, hd_cap⟩
+          · exact ⟨by dsimp only [d', debit]; omega, by dsimp only [d', debit]; omega⟩
           · exact hdrain q hold
   | advanceEpoch =>
     simp only [stepLedger] at hstep
@@ -1164,7 +1164,8 @@ private theorem draining_pool_monotone_step (st st' : LedgerState) (act : Ledger
 /-- Ironwood Theorem: across ANY finite trace of transitions (and for any `drain_only` pool),
     1. Zero deposits or internal mints ever enter any `drain_only` pool (`totalDeposited` constant,
        `locked` monotonically non-increasing).
-    2. Every `drain_only` pool strictly obeys `totalWithdrawn ≤ totalDeposited ≤ supplyCap`.
+    2. Every `drain_only` pool strictly obeys `totalWithdrawn <= totalDeposited` and
+       `locked <= supplyCap` (`MED-01`, aligned with Rust `turnstile.rs`).
     3. Any non-mint trace (arbitrary shielded deposits/withdrawals/drains/migrations/transfers)
        causes ZERO net global inflation (`totalMinted` unchanged, `circulatingSupply` non-increasing). -/
 theorem drain_only_zero_escape_inflation
@@ -1175,7 +1176,7 @@ theorem drain_only_zero_escape_inflation
     ValidInvariant st' ∧
     st'.supply.totalMinted = st.supply.totalMinted ∧
     st'.supply.circulatingSupply ≤ st.supply.circulatingSupply ∧
-    (∀ d ∈ st'.drainingPools, d.totalWithdrawn ≤ d.totalDeposited ∧ d.totalDeposited ≤ d.supplyCap) ∧
+    (∀ d ∈ st'.drainingPools, d.totalWithdrawn ≤ d.totalDeposited ∧ d.locked ≤ d.supplyCap) ∧
     (∀ d ∈ st.drainingPools, ∃ d' ∈ st'.drainingPools,
       d'.poolId = d.poolId ∧ d'.totalDeposited = d.totalDeposited ∧
       d'.locked ≤ d.locked ∧ d.totalWithdrawn ≤ d'.totalWithdrawn) := by

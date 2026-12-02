@@ -1,8 +1,12 @@
 //! Ring 4 permissionless Shielded Pool Turnstile primitives: unbounded `ShieldedPoolId`,
 //! `MAX_ACTIVE_POOLS = 4`, deterministic 10%/epoch velocity cap with `MIN_EPOCH_WITHDRAW_FLOOR`,
-//! `DrainingPoolEntry`, and `VerifiedMacReceipt`-backed `TurnstileSolvencyAnomaly` (`LOW-R3-02`).
+//! `DrainingPoolEntry`, and quorum-authenticated `VerifiedMacReceipt`-backed
+//! `TurnstileSolvencyAnomaly` (`LOW-R3-02`, `CRIT-03`).
 
+use crate::domains::DomainTag;
 use crate::field::PublicField;
+use crate::keccak256::{Sha3_256, ct_eq_32};
+use crate::proof_tokens::{PhaseTurnstileAudit, VerifiedQuorumCert};
 use crate::spdz::VerifiedMacReceipt;
 use crate::supply::VERN_PER_VRNM;
 
@@ -14,6 +18,12 @@ pub const MAX_ACTIVE_POOLS: usize = 4;
 /// Minimum single-epoch withdrawal floor (`1 VRNM` = `100_000_000 vern`) preventing
 /// rounding-to-zero dust lockout when `locked_at_epoch_start < 10` (`HIGH-R2-02`).
 pub const MIN_EPOCH_WITHDRAW_FLOOR: u64 = VERN_PER_VRNM;
+
+/// Exact canonical serialized byte length of an active [`ShieldedPoolTurnstile`].
+pub const ACTIVE_POOL_BYTES: usize = 65;
+
+/// Exact canonical serialized byte length of a [`DrainingPoolEntry`].
+pub const DRAINING_POOL_BYTES: usize = 56;
 
 /// Monotonic unbounded shielded pool identifier.
 #[repr(transparent)]
@@ -37,51 +47,132 @@ pub enum TurnstileError {
     ArithmeticOverflow,
     /// Attempted to construct `TurnstileSolvencyAnomaly` with `delta_solvency == 0`.
     ZeroAnomalyDelta,
-    /// Anomaly proof was targeted at a different `ShieldedPoolId`.
+    /// Anomaly proof was targeted at a different `ShieldedPoolId`, `spdz_epoch`, or committee.
     PoolIdMismatch,
+    /// Anomaly proof failed quorum-authenticated opening transcript verification (`CRIT-03`).
+    InvalidAuditQuorum,
     /// Active pool slots are full (`MAX_ACTIVE_POOLS = 4`).
     ActivePoolSlotsFull,
     /// Requested pool ID was not found in active or draining registries.
     PoolNotFound,
+    /// Persisted pool bytes failed canonical decoding or invariant verification.
+    CorruptPoolState,
 }
 
-/// Objective, permissionless proof that an epoch-boundary SPDZ conservation sum audit
-/// (`open([sum bal_i] - pool[k].locked)`) yielded a non-zero residual (`LOW-R3-02`).
+/// Compute the canonical SHA3-256 opening transcript digest bound into
+/// `VerifiedQuorumCert<PhaseTurnstileAudit>` and [`TurnstileSolvencyAnomaly`] (`CRIT-03`).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_turnstile_audit_transcript_digest(
+    chain_id: u64,
+    shard_id: u16,
+    audit_epoch: u64,
+    spdz_epoch: u64,
+    pool_id: ShieldedPoolId,
+    opening_seq: u64,
+    committee_root: &[u8; 32],
+    delta_solvency: PublicField,
+    residual_count: usize,
+    residuals_digest: &[u8; 32],
+) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(b"VRNM-TURNSTILE-AUDIT-V1");
+    h.update(&chain_id.to_le_bytes());
+    h.update(&shard_id.to_le_bytes());
+    h.update(&audit_epoch.to_le_bytes());
+    h.update(&spdz_epoch.to_le_bytes());
+    h.update(&pool_id.0.to_le_bytes());
+    h.update(&opening_seq.to_le_bytes());
+    h.update(committee_root);
+    h.update(&delta_solvency.as_u128().to_le_bytes());
+    h.update(&(residual_count as u64).to_le_bytes());
+    h.update(residuals_digest);
+    h.finalize()
+}
+
+/// Objective, quorum-authenticated proof that an epoch-boundary SPDZ conservation sum audit
+/// (`open([sum bal_i] - pool[k].locked)`) yielded a non-zero residual (`LOW-R3-02`, `CRIT-03`).
 ///
-/// Can ONLY be minted from an authenticated [`VerifiedMacReceipt<'a>`] produced inside
-/// `EpochTaintLatch::with_exclusive_opening` AND strictly non-zero `delta_solvency`.
-/// Therefore, an `f = 1` Byzantine `MacCheckFailed` can NEVER produce a
-/// `TurnstileSolvencyAnomaly` (it routes strictly to `BlameCertificate` + `spdz_epoch + 1`).
+/// Can ONLY be minted from BOTH:
+/// 1. An authenticated [`VerifiedMacReceipt<'a>`] produced inside
+///    `EpochTaintLatch::with_exclusive_opening` covering all `committee_size` party residuals, AND
+/// 2. A [`VerifiedQuorumCert<PhaseTurnstileAudit>`] signed by `>= 2f + 1` active committee
+///    validators over the exact opening transcript digest bound to
+///    `(chain_id, shard_id, audit_epoch, spdz_epoch, pool_id, committee_root, delta_solvency)`.
+///
+/// Therefore, neither an `f = 1` Byzantine `MacCheckFailed` nor a throwaway local
+/// `EpochTaintLatch` can ever fabricate a `TurnstileSolvencyAnomaly`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TurnstileSolvencyAnomaly {
+    chain_id: u64,
     pool_id: ShieldedPoolId,
     shard_id: u16,
     spdz_epoch: u64,
     opening_seq: u64,
     audit_epoch: u64,
+    committee_root: [u8; 32],
+    transcript_digest: [u8; 32],
     delta_solvency: PublicField,
 }
 
 impl TurnstileSolvencyAnomaly {
-    /// Mint an objective [`TurnstileSolvencyAnomaly`] backed by an authenticated
-    /// [`VerifiedMacReceipt<'a>`] from the epoch-boundary SPDZ sum audit (`LOW-R3-02`).
+    /// Mint an objective, quorum-authenticated [`TurnstileSolvencyAnomaly`] backed by both
+    /// a [`VerifiedMacReceipt<'a>`] and a [`VerifiedQuorumCert<PhaseTurnstileAudit>`] (`CRIT-03`).
     pub fn from_verified_audit<'a>(
         pool_id: ShieldedPoolId,
         audit_epoch: u64,
         delta_solvency: PublicField,
         receipt: &VerifiedMacReceipt<'a>,
+        audit_qc: &VerifiedQuorumCert<PhaseTurnstileAudit>,
     ) -> Result<Self, TurnstileError> {
         if delta_solvency.is_zero() {
             return Err(TurnstileError::ZeroAnomalyDelta);
         }
+        let ctx = audit_qc.context();
+        if ctx.domain != DomainTag::FraudCertTurnstile
+            || ctx.shard_id != receipt.shard_id()
+            || ctx.epoch != audit_epoch
+            || ctx.pool_id != pool_id.0
+        {
+            return Err(TurnstileError::InvalidAuditQuorum);
+        }
+        // Forbid trivial 1-element throwaway residual slices: the opening MUST cover the
+        // full committee's SPDZ MAC residuals (`residual_count == committee_size >= 4`).
+        if receipt.residual_count() != audit_qc.bft_params().committee_size {
+            return Err(TurnstileError::InvalidAuditQuorum);
+        }
+        let committee_root = audit_qc.committee_root();
+        let residuals_digest = receipt.residuals_digest();
+        let expected_transcript = compute_turnstile_audit_transcript_digest(
+            ctx.chain_id,
+            receipt.shard_id(),
+            audit_epoch,
+            receipt.epoch_id(),
+            pool_id,
+            receipt.opening_seq(),
+            &committee_root,
+            delta_solvency,
+            receipt.residual_count(),
+            &residuals_digest,
+        );
+        if !ct_eq_32(&audit_qc.digest(), &expected_transcript) {
+            return Err(TurnstileError::InvalidAuditQuorum);
+        }
         Ok(Self {
+            chain_id: ctx.chain_id,
             pool_id,
             shard_id: receipt.shard_id(),
             spdz_epoch: receipt.epoch_id(),
             opening_seq: receipt.opening_seq(),
             audit_epoch,
+            committee_root,
+            transcript_digest: expected_transcript,
             delta_solvency,
         })
+    }
+
+    #[inline(always)]
+    pub const fn chain_id(&self) -> u64 {
+        self.chain_id
     }
 
     #[inline(always)]
@@ -110,6 +201,16 @@ impl TurnstileSolvencyAnomaly {
     }
 
     #[inline(always)]
+    pub const fn committee_root(&self) -> [u8; 32] {
+        self.committee_root
+    }
+
+    #[inline(always)]
+    pub const fn transcript_digest(&self) -> [u8; 32] {
+        self.transcript_digest
+    }
+
+    #[inline(always)]
     pub const fn delta_solvency(&self) -> PublicField {
         self.delta_solvency
     }
@@ -117,7 +218,7 @@ impl TurnstileSolvencyAnomaly {
 
 /// Sealed per-pool shielded turnstile enforcing:
 /// - Exact locked balance accounting (`locked + total_withdrawn == total_deposited`)
-/// - Supply cap on deposits
+/// - Instantaneous supply cap on deposits (`locked + amount <= supply_cap`)
 /// - Deterministic 10%/epoch withdrawal velocity cap (`max(MIN_EPOCH_WITHDRAW_FLOOR, locked_at_epoch_start / 10)`)
 /// - Zero subjective committee kill-switches: `drain_only` flips ONLY on objective
 ///   [`TurnstileSolvencyAnomaly`]!
@@ -148,6 +249,86 @@ impl ShieldedPoolTurnstile {
             spdz_epoch: 0,
             drain_only: false,
         }
+    }
+
+    /// Fixed 65-byte canonical little-endian serialization for durable state persistence (`CRIT-02`).
+    pub const fn to_canonical_bytes(&self) -> [u8; ACTIVE_POOL_BYTES] {
+        let mut out = [0u8; ACTIVE_POOL_BYTES];
+        let b0 = self.id.0.to_le_bytes();
+        let b1 = self.locked.to_le_bytes();
+        let b2 = self.locked_at_epoch_start.to_le_bytes();
+        let b3 = self.withdrawn_this_epoch.to_le_bytes();
+        let b4 = self.total_deposited.to_le_bytes();
+        let b5 = self.total_withdrawn.to_le_bytes();
+        let b6 = self.supply_cap.to_le_bytes();
+        let b7 = self.spdz_epoch.to_le_bytes();
+        let mut i = 0usize;
+        while i < 8 {
+            out[i] = b0[i];
+            out[8 + i] = b1[i];
+            out[16 + i] = b2[i];
+            out[24 + i] = b3[i];
+            out[32 + i] = b4[i];
+            out[40 + i] = b5[i];
+            out[48 + i] = b6[i];
+            out[56 + i] = b7[i];
+            i += 1;
+        }
+        out[64] = if self.drain_only { 1 } else { 0 };
+        out
+    }
+
+    /// Strictly decode and re-verify all turnstile invariants from 65 canonical bytes (`CRIT-02`).
+    pub const fn from_verified_bytes(bytes: &[u8; ACTIVE_POOL_BYTES]) -> Result<Self, TurnstileError> {
+        let id = ShieldedPoolId(u64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]));
+        let locked = u64::from_le_bytes([
+            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+        ]);
+        let locked_at_epoch_start = u64::from_le_bytes([
+            bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23],
+        ]);
+        let withdrawn_this_epoch = u64::from_le_bytes([
+            bytes[24], bytes[25], bytes[26], bytes[27], bytes[28], bytes[29], bytes[30], bytes[31],
+        ]);
+        let total_deposited = u64::from_le_bytes([
+            bytes[32], bytes[33], bytes[34], bytes[35], bytes[36], bytes[37], bytes[38], bytes[39],
+        ]);
+        let total_withdrawn = u64::from_le_bytes([
+            bytes[40], bytes[41], bytes[42], bytes[43], bytes[44], bytes[45], bytes[46], bytes[47],
+        ]);
+        let supply_cap = u64::from_le_bytes([
+            bytes[48], bytes[49], bytes[50], bytes[51], bytes[52], bytes[53], bytes[54], bytes[55],
+        ]);
+        let spdz_epoch = u64::from_le_bytes([
+            bytes[56], bytes[57], bytes[58], bytes[59], bytes[60], bytes[61], bytes[62], bytes[63],
+        ]);
+        let drain_only = match bytes[64] {
+            0 => false,
+            1 => true,
+            _ => return Err(TurnstileError::CorruptPoolState),
+        };
+        if id.0 == 0 || locked > supply_cap {
+            return Err(TurnstileError::CorruptPoolState);
+        }
+        let Some(sum) = locked.checked_add(total_withdrawn) else {
+            return Err(TurnstileError::CorruptPoolState);
+        };
+        if sum != total_deposited || withdrawn_this_epoch > total_withdrawn {
+            return Err(TurnstileError::CorruptPoolState);
+        }
+        Ok(Self {
+            id,
+            locked,
+            locked_at_epoch_start,
+            withdrawn_this_epoch,
+            total_deposited,
+            total_withdrawn,
+            supply_cap,
+            spdz_epoch,
+            drain_only,
+        })
     }
 
     #[inline(always)]
@@ -280,7 +461,7 @@ impl ShieldedPoolTurnstile {
         &mut self,
         anomaly: &TurnstileSolvencyAnomaly,
     ) -> Result<DrainingPoolEntry, TurnstileError> {
-        if anomaly.pool_id != self.id {
+        if anomaly.pool_id != self.id || anomaly.spdz_epoch != self.spdz_epoch {
             return Err(TurnstileError::PoolIdMismatch);
         }
         self.drain_only = true;
@@ -307,9 +488,9 @@ pub struct DrainingPoolEntry {
 }
 
 impl DrainingPoolEntry {
-    /// Fixed 56-byte canonical little-endian serialization for Merkle leaf hashing.
-    pub const fn to_canonical_bytes(&self) -> [u8; 56] {
-        let mut out = [0u8; 56];
+    /// Fixed 56-byte canonical little-endian serialization for Merkle leaf hashing & persistence.
+    pub const fn to_canonical_bytes(&self) -> [u8; DRAINING_POOL_BYTES] {
+        let mut out = [0u8; DRAINING_POOL_BYTES];
         let b0 = self.id.0.to_le_bytes();
         let b1 = self.locked.to_le_bytes();
         let b2 = self.total_deposited.to_le_bytes();
@@ -334,6 +515,48 @@ impl DrainingPoolEntry {
         out
     }
 
+    /// Strictly decode and re-verify invariants from 56 canonical bytes (`CRIT-02`).
+    pub const fn from_verified_bytes(
+        bytes: &[u8; DRAINING_POOL_BYTES],
+    ) -> Result<Self, TurnstileError> {
+        let id = ShieldedPoolId(u64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]));
+        let locked = u64::from_le_bytes([
+            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+        ]);
+        let total_deposited = u64::from_le_bytes([
+            bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23],
+        ]);
+        let total_withdrawn = u64::from_le_bytes([
+            bytes[24], bytes[25], bytes[26], bytes[27], bytes[28], bytes[29], bytes[30], bytes[31],
+        ]);
+        let anomaly_delta = u128::from_le_bytes([
+            bytes[32], bytes[33], bytes[34], bytes[35], bytes[36], bytes[37], bytes[38], bytes[39],
+            bytes[40], bytes[41], bytes[42], bytes[43], bytes[44], bytes[45], bytes[46], bytes[47],
+        ]);
+        let frozen_at_epoch = u64::from_le_bytes([
+            bytes[48], bytes[49], bytes[50], bytes[51], bytes[52], bytes[53], bytes[54], bytes[55],
+        ]);
+        if id.0 == 0 || anomaly_delta == 0 {
+            return Err(TurnstileError::CorruptPoolState);
+        }
+        let Some(sum) = locked.checked_add(total_withdrawn) else {
+            return Err(TurnstileError::CorruptPoolState);
+        };
+        if sum != total_deposited {
+            return Err(TurnstileError::CorruptPoolState);
+        }
+        Ok(Self {
+            id,
+            locked,
+            total_deposited,
+            total_withdrawn,
+            anomaly_delta,
+            frozen_at_epoch,
+        })
+    }
+
     /// Withdraw up to `locked` from a draining pool without allowing overdraw.
     pub fn withdraw(&mut self, amount: u64) -> Result<(), TurnstileError> {
         if amount == 0 {
@@ -355,7 +578,12 @@ impl DrainingPoolEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bft_sm::compute_bft_params;
+    use crate::domains::{DomainTag, ReplayContext};
     use crate::field::SecretField;
+    use crate::proof_tokens::{
+        QuorumVoteInput, compute_committee_root, compute_qc_vote_tag,
+    };
     use crate::spdz::{EpochTaintLatch, SpdzKernelError, verify_mac_residuals_with_token};
 
     #[test]
@@ -372,20 +600,118 @@ mod tests {
         pool.withdraw(10 * VERN_PER_VRNM).unwrap();
         assert_eq!(pool.locked(), 90 * VERN_PER_VRNM);
 
+        // Roundtrip canonical serialization of active pool.
+        let pool_bytes = pool.to_canonical_bytes();
+        assert_eq!(
+            ShieldedPoolTurnstile::from_verified_bytes(&pool_bytes).unwrap(),
+            pool
+        );
+
         // f=1 SPDZ abort rotates spdz_epoch without triggering drain_only.
         assert_eq!(pool.rotate_spdz_epoch().unwrap(), 1);
         assert!(!pool.is_drain_only());
 
-        // Objective anomaly requires VerifiedMacReceipt + delta != 0.
+        // Objective anomaly requires full-committee VerifiedMacReceipt + quorum-signed audit QC!
+        let params = compute_bft_params(4).unwrap();
+        let keys = [[1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32]];
+        let comm_root = compute_committee_root(&keys);
         let latch = EpochTaintLatch::new(0, 1);
-        let anomaly = latch
+        let delta = PublicField::from_u64(1);
+
+        // 1-element throwaway residual slice MUST be rejected even with a QC!
+        let throwaway_err = latch
             .with_exclusive_opening(|tok| {
                 let receipt = verify_mac_residuals_with_token(tok, &[SecretField::ZERO])?;
+                let transcript = compute_turnstile_audit_transcript_digest(
+                    1,
+                    0,
+                    5,
+                    1,
+                    ShieldedPoolId(1),
+                    receipt.opening_seq(),
+                    &comm_root,
+                    delta,
+                    receipt.residual_count(),
+                    &receipt.residuals_digest(),
+                );
+                let ctx = ReplayContext::new(1, 0, 5, 1, DomainTag::FraudCertTurnstile);
+                let votes = [
+                    QuorumVoteInput {
+                        validator_id: 0,
+                        tag: compute_qc_vote_tag(&keys[0], &ctx, 5, 0, &transcript, &comm_root),
+                    },
+                    QuorumVoteInput {
+                        validator_id: 1,
+                        tag: compute_qc_vote_tag(&keys[1], &ctx, 5, 0, &transcript, &comm_root),
+                    },
+                    QuorumVoteInput {
+                        validator_id: 2,
+                        tag: compute_qc_vote_tag(&keys[2], &ctx, 5, 0, &transcript, &comm_root),
+                    },
+                ];
+                let qc = VerifiedQuorumCert::<PhaseTurnstileAudit>::verify_and_mint(
+                    ctx, 5, 0, transcript, comm_root, params, &keys, &votes,
+                )
+                .unwrap();
+                let res = TurnstileSolvencyAnomaly::from_verified_audit(
+                    ShieldedPoolId(1),
+                    5,
+                    delta,
+                    &receipt,
+                    &qc,
+                );
+                Ok::<_, SpdzKernelError>((res, receipt))
+            })
+            .unwrap();
+        assert_eq!(throwaway_err, Err(TurnstileError::InvalidAuditQuorum));
+
+        // Full 4-party committee opening + valid quorum QC succeeds!
+        let residuals = [
+            SecretField::ZERO,
+            SecretField::ZERO,
+            SecretField::ZERO,
+            SecretField::ZERO,
+        ];
+        let anomaly = latch
+            .with_exclusive_opening(|tok| {
+                let receipt = verify_mac_residuals_with_token(tok, &residuals)?;
+                let transcript = compute_turnstile_audit_transcript_digest(
+                    1,
+                    0,
+                    5,
+                    1,
+                    ShieldedPoolId(1),
+                    receipt.opening_seq(),
+                    &comm_root,
+                    delta,
+                    receipt.residual_count(),
+                    &receipt.residuals_digest(),
+                );
+                let ctx = ReplayContext::new(1, 0, 5, 1, DomainTag::FraudCertTurnstile);
+                let votes = [
+                    QuorumVoteInput {
+                        validator_id: 0,
+                        tag: compute_qc_vote_tag(&keys[0], &ctx, 5, 0, &transcript, &comm_root),
+                    },
+                    QuorumVoteInput {
+                        validator_id: 1,
+                        tag: compute_qc_vote_tag(&keys[1], &ctx, 5, 0, &transcript, &comm_root),
+                    },
+                    QuorumVoteInput {
+                        validator_id: 2,
+                        tag: compute_qc_vote_tag(&keys[2], &ctx, 5, 0, &transcript, &comm_root),
+                    },
+                ];
+                let qc = VerifiedQuorumCert::<PhaseTurnstileAudit>::verify_and_mint(
+                    ctx, 5, 0, transcript, comm_root, params, &keys, &votes,
+                )
+                .unwrap();
                 let a = TurnstileSolvencyAnomaly::from_verified_audit(
                     ShieldedPoolId(1),
                     5,
-                    PublicField::from_u64(1),
+                    delta,
                     &receipt,
+                    &qc,
                 )
                 .unwrap();
                 Ok::<_, SpdzKernelError>((a, receipt))
@@ -396,6 +722,11 @@ mod tests {
         assert!(pool.is_drain_only());
         assert_eq!(pool.deposit(1), Err(TurnstileError::PoolDrainOnly));
         assert_eq!(draining.locked, 90 * VERN_PER_VRNM);
+        let draining_bytes = draining.to_canonical_bytes();
+        assert_eq!(
+            DrainingPoolEntry::from_verified_bytes(&draining_bytes).unwrap(),
+            draining
+        );
         draining.withdraw(90 * VERN_PER_VRNM).unwrap();
         assert_eq!(draining.locked, 0);
         assert_eq!(draining.withdraw(1), Err(TurnstileError::PoolOverdraw));

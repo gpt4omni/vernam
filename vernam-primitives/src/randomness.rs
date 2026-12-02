@@ -8,11 +8,14 @@
 
 use crate::field::{PublicField, SecretField, add_mod, mul_mod, reduce};
 
-/// Default bilinear-Toeplitz input dimension `d = 64` field elements per source.
+/// Default bilinear-Toeplitz input dimension `d = 64` field elements for source `u`.
 pub const BILINEAR_TOEPLITZ_D: usize = 64;
 
 /// Default bilinear-Toeplitz output length `L = 17` extracted field elements.
 pub const BILINEAR_TOEPLITZ_L: usize = 17;
+
+/// Default bilinear-Toeplitz full-rank non-cyclic source `v` length `d + L - 1 = 80`.
+pub const BILINEAR_TOEPLITZ_V_LEN: usize = BILINEAR_TOEPLITZ_D + BILINEAR_TOEPLITZ_L - 1;
 
 /// Bounded retry count on transient NIST SP 800-90B health-check alerts (`HIGH-04`).
 pub const MAX_ENTROPY_RETRIES: u8 = 3;
@@ -124,7 +127,13 @@ pub const fn verify_chsh_rational(
     threshold_num: u128,
     threshold_den: u128,
 ) -> Result<VerifiedChshReceipt, RandomnessError> {
-    if threshold_den == 0 || threshold_num < 2 * threshold_den {
+    if threshold_den == 0 {
+        return Err(RandomnessError::ChshViolationBelowThreshold);
+    }
+    let Some(two_threshold_den) = threshold_den.checked_mul(2) else {
+        return Err(RandomnessError::ArithmeticOverflow);
+    };
+    if threshold_num < two_threshold_den {
         return Err(RandomnessError::ChshViolationBelowThreshold);
     }
 
@@ -199,7 +208,12 @@ pub const fn verify_chsh_rational(
     // Conservative integer lower bound:
     // For S in (2, 2*sqrt(2)], min-entropy h_min(S) >= 1000 * (|S| - 2) / 1 = 1000 * (s_abs_num - 2*s_den) / s_den
     // scaled conservatively by 1/2 (guaranteed strictly below the exact concave Pironio-Acin curve!).
-    let excess_num = s_abs_num - 2 * s_den;
+    let Some(two_s_den) = s_den.checked_mul(2) else {
+        return Err(RandomnessError::ArithmeticOverflow);
+    };
+    let Some(excess_num) = s_abs_num.checked_sub(two_s_den) else {
+        return Err(RandomnessError::ChshViolationBelowThreshold);
+    };
     let millibits = match excess_num.checked_mul(500) {
         Some(v) => {
             let mb = v / s_den;
@@ -262,9 +276,10 @@ impl CertifiedEntropyBudget {
 
     /// Upgrade to Tier 2 using an independently verified rational Bell/CHSH receipt.
     pub fn apply_chsh_boost(&mut self, receipt: &VerifiedChshReceipt) {
-        let bonus_bits = ((receipt.total_trials as u128)
+        let bonus_u128 = (receipt.total_trials as u128)
             .saturating_mul(receipt.certified_millibits_per_trial as u128)
-            / 1_000) as u32;
+            / 1_000;
+        let bonus_bits = u32::try_from(bonus_u128).unwrap_or(u32::MAX);
         self.estimated_min_entropy_bits = self.estimated_min_entropy_bits.saturating_add(bonus_bits);
         self.tier = EntropyTier::BellChshBoostedTier2;
     }
@@ -308,39 +323,50 @@ impl CertifiedEntropyBudget {
     }
 }
 
-/// General Chor-Goldreich / Dodis bilinear-Toeplitz 2-source extractor over `F_(2^127 - 1)`.
+/// General Chor-Goldreich / Dodis full-rank non-cyclic bilinear-Toeplitz 2-source extractor
+/// over `F_(2^127 - 1)` (`HIGH-18`).
 ///
-/// For independent sources `x: &[SecretField]` of length `d` and `y: &[SecretField]` of
-/// length `d`, and optional public Toeplitz seed offsets `toeplitz_seed` of length `>= d + l - 1`
-/// (or empty for the canonical pure Chor-Goldreich Hankel shift `x[(i + k) % d] * y[i]`):
-/// computes `out[k] = sum_{i=0..d} x[i] * y[(i + k) % d] + seed_mix` in `F_(2^127 - 1)`.
+/// For independent sources `u: &[SecretField]` of length `d` and `v: &[SecretField]` of
+/// length `d + l - 1`, and optional public Toeplitz seed `public_seed` of length `>= d + l - 1`
+/// (or empty for pure 2-source bilinear-Toeplitz extraction):
+/// computes `out[k] = sum_{i=0..d} u[i] * v[(l - 1 - k) + i] + seed_mix` in `F_(2^127 - 1)`.
+///
+/// Every non-zero linear combination of the `l` shift matrices has full rank `d` over
+/// `F_(2^127 - 1)` (eliminating the rank-drop flaw of cyclic circulant shifts).
 pub fn extract_bilinear_toeplitz(
-    x: &[SecretField],
-    y: &[SecretField],
+    u: &[SecretField],
+    v: &[SecretField],
     public_seed: &[PublicField],
     out: &mut [SecretField],
 ) -> Result<(), RandomnessError> {
-    let d = x.len();
+    let d = u.len();
     let l = out.len();
-    if d == 0 || l == 0 || y.len() != d || l > d {
+    if d == 0 || l == 0 {
         return Err(RandomnessError::InvalidExtractorDimensions);
     }
-    if !public_seed.is_empty() && public_seed.len() < d + l - 1 {
+    let Some(expected_v_len) = d.checked_add(l - 1) else {
+        return Err(RandomnessError::InvalidExtractorDimensions);
+    };
+    if v.len() != expected_v_len {
+        return Err(RandomnessError::InvalidExtractorDimensions);
+    }
+    if !public_seed.is_empty() && public_seed.len() < expected_v_len {
         return Err(RandomnessError::InvalidExtractorDimensions);
     }
 
     let mut k = 0usize;
     while k < l {
+        let row_offset = (l - 1) - k;
         let mut acc = 0u128;
         let mut i = 0usize;
         while i < d {
-            let y_idx = (i + k) % d;
-            let prod = mul_mod(x[i].raw_internal(), y[y_idx].raw_internal());
+            let v_idx = row_offset + i;
+            let prod = mul_mod(u[i].raw_internal(), v[v_idx].raw_internal());
             if public_seed.is_empty() {
                 acc = add_mod(acc, prod);
             } else {
-                let s = public_seed[i + k].as_u128();
-                acc = add_mod(acc, add_mod(prod, mul_mod(s, x[i].raw_internal())));
+                let s = public_seed[v_idx].as_u128();
+                acc = add_mod(acc, add_mod(prod, mul_mod(s, u[i].raw_internal())));
             }
             i += 1;
         }
@@ -351,15 +377,15 @@ pub fn extract_bilinear_toeplitz(
 }
 
 /// Fixed-dimension default Chor-Goldreich / Dodis bilinear-Toeplitz 2-source extractor
-/// (`d = 64, L = 17` over `F_(2^127 - 1)`).
+/// (`d = 64, L = 17, |v| = 80` over `F_(2^127 - 1)`).
 pub fn extract_bilinear_toeplitz_default(
-    x: &[SecretField; BILINEAR_TOEPLITZ_D],
-    y: &[SecretField; BILINEAR_TOEPLITZ_D],
+    u: &[SecretField; BILINEAR_TOEPLITZ_D],
+    v: &[SecretField; BILINEAR_TOEPLITZ_V_LEN],
     public_seed: &[PublicField],
 ) -> Result<[SecretField; BILINEAR_TOEPLITZ_L], RandomnessError> {
     let mut out: [SecretField; BILINEAR_TOEPLITZ_L] =
         [const { SecretField::ZERO }; BILINEAR_TOEPLITZ_L];
-    extract_bilinear_toeplitz(x, y, public_seed, &mut out)?;
+    extract_bilinear_toeplitz(u, v, public_seed, &mut out)?;
     Ok(out)
 }
 
@@ -438,24 +464,68 @@ mod tests {
             verify_chsh_rational(&super_quantum, 2, 1),
             Err(RandomnessError::ChshExceedsTsirelsonBound)
         );
+        // HIGH-02: Overflowing threshold_den >= 2^127 MUST return ArithmeticOverflow,
+        // never wrap `2 * threshold_den` to 0 and certify classical transcripts!
+        assert_eq!(
+            verify_chsh_rational(&classical, 1, 1u128 << 127),
+            Err(RandomnessError::ArithmeticOverflow)
+        );
+        assert_eq!(
+            verify_chsh_rational(&good, u128::MAX, u128::MAX),
+            Err(RandomnessError::ArithmeticOverflow)
+        );
     }
 
     #[test]
     fn test_bilinear_toeplitz_default_d64_l17_and_budget() {
-        let mut x: [SecretField; BILINEAR_TOEPLITZ_D] =
+        let mut u: [SecretField; BILINEAR_TOEPLITZ_D] =
             [const { SecretField::ZERO }; BILINEAR_TOEPLITZ_D];
-        let mut y: [SecretField; BILINEAR_TOEPLITZ_D] =
-            [const { SecretField::ZERO }; BILINEAR_TOEPLITZ_D];
+        let mut v: [SecretField; BILINEAR_TOEPLITZ_V_LEN] =
+            [const { SecretField::ZERO }; BILINEAR_TOEPLITZ_V_LEN];
         for i in 0..BILINEAR_TOEPLITZ_D {
-            x[i] = SecretField::new((i as u128) * 17 + 3).unwrap();
-            y[i] = SecretField::new((i as u128) * 31 + 11).unwrap();
+            u[i] = SecretField::new((i as u128) * 17 + 3).unwrap();
         }
-        let extracted = extract_bilinear_toeplitz_default(&x, &y, &[]).unwrap();
+        for i in 0..BILINEAR_TOEPLITZ_V_LEN {
+            v[i] = SecretField::new((i as u128) * 31 + 11).unwrap();
+        }
+        let extracted = extract_bilinear_toeplitz_default(&u, &v, &[]).unwrap();
         assert!(!extracted[0].ct_eq(&extracted[1]));
+
+        // Truncated v of length d (instead of d + L - 1) MUST be rejected!
+        let mut short_out: [SecretField; BILINEAR_TOEPLITZ_L] =
+            [const { SecretField::ZERO }; BILINEAR_TOEPLITZ_L];
+        assert_eq!(
+            extract_bilinear_toeplitz(&u, &v[..BILINEAR_TOEPLITZ_D], &[], &mut short_out),
+            Err(RandomnessError::InvalidExtractorDimensions)
+        );
+
+        // Verify non-cyclic full-rank Toeplitz shift: altering v[d + L - 2] changes out[0]
+        // without changing out[L - 1] (proving tail elements are used and not cyclically wrapped).
+        let mut v2: [SecretField; BILINEAR_TOEPLITZ_V_LEN] =
+            [const { SecretField::ZERO }; BILINEAR_TOEPLITZ_V_LEN];
+        for i in 0..BILINEAR_TOEPLITZ_V_LEN {
+            v2[i] = v[i].duplicate();
+        }
+        v2[BILINEAR_TOEPLITZ_V_LEN - 1] =
+            v2[BILINEAR_TOEPLITZ_V_LEN - 1].add_public(PublicField::from_u64(1));
+        let extracted2 = extract_bilinear_toeplitz_default(&u, &v2, &[]).unwrap();
+        assert!(!extracted[0].ct_eq(&extracted2[0]));
+        assert!(extracted[BILINEAR_TOEPLITZ_L - 1].ct_eq(&extracted2[BILINEAR_TOEPLITZ_L - 1]));
 
         let mut budget = CertifiedEntropyBudget::new_commodity_tier1(2, 256, true).unwrap();
         assert_eq!(budget.tier(), EntropyTier::CommodityVpsTier1);
         assert!(budget.hypervisor_advisory());
+        // HIGH-02: Huge trial count saturates bonus_bits cleanly to u32::MAX (no wrap truncation).
+        let huge_receipt = VerifiedChshReceipt {
+            s_abs_num: 14,
+            s_den: 5,
+            total_trials: u64::MAX,
+            certified_millibits_per_trial: 400,
+        };
+        budget.apply_chsh_boost(&huge_receipt);
+        assert_eq!(budget.estimated_min_entropy_bits(), u32::MAX);
+        assert_eq!(budget.tier(), EntropyTier::BellChshBoostedTier2);
+
         // Bounded K=3 retries degrade 1 source without halting while 1 healthy source remains.
         budget.record_source_alert().unwrap();
         budget.record_source_alert().unwrap();

@@ -347,7 +347,9 @@ inductive LatchAction where
   | ensureUntainted
   deriving Repr, DecidableEq
 
-/-- Single atomic transition of `EpochTaintLatch` matching `vernam-primitives/src/spdz_latch.rs`. -/
+/-- Single atomic transition of `EpochTaintLatch` matching `vernam-primitives/src/spdz.rs`
+    (including `CRIT-04` CAS release `STATE_OPENING_IN_FLIGHT -> STATE_IDLE` which fails
+    whenever a concurrent thread transitioned the latch to `STATE_TAINTED`). -/
 def stepLatch (l : SpdzLatch) (act : LatchAction) : Option SpdzLatch :=
   match act with
   | .beginOpening =>
@@ -419,6 +421,24 @@ theorem abort_taints_epoch_permanently (l l' : SpdzLatch) (trace : List LatchAct
     · cases habort; rfl
     · cases habort; rfl
   exact ⟨ht, (taint_latch_irreversible l' trace ht).1⟩
+
+/-- Theorem (`concurrent_taint_blocks_finish_opening`, `CRIT-04`):
+    If an opening is in flight (`l.state = .openingInFlight`) and a concurrent thread taints
+    the latch via `.abortOrDropBomb`, a subsequent `.finishOpeningOk` (even with matching
+    `(l.shardId, l.epochId)`) ALWAYS returns `none` and leaves the latch permanently `.tainted`
+    (matching Rust's `compare_exchange(STATE_OPENING_IN_FLIGHT, STATE_IDLE)`). -/
+theorem concurrent_taint_blocks_finish_opening (l l_tainted : SpdzLatch)
+    (hinflight : l.state = .openingInFlight)
+    (htaint : stepLatch l .abortOrDropBomb = some l_tainted) :
+    l_tainted.state = .tainted ∧
+    stepLatch l_tainted (.finishOpeningOk l.shardId l.epochId) = none ∧
+    (runLatchTrace l_tainted [.finishOpeningOk l.shardId l.epochId]).state = .tainted := by
+  have ht : l_tainted.state = .tainted := by
+    simp [stepLatch, hinflight] at htaint
+    cases htaint; rfl
+  refine ⟨ht, ?_, ?_⟩
+  · simp [stepLatch, ht]
+  · exact (taint_latch_irreversible l_tainted [.finishOpeningOk l.shardId l.epochId] ht).1
 
 /-- Invariant linking `abortQueries` and `state`. -/
 def LatchInvariant (l : SpdzLatch) : Prop :=

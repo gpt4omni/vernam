@@ -1,8 +1,13 @@
 //! Fsync-gated monotonic One-Time Signature (OTS) WAL store and crate-sealed
-//! [`OneTimeOtsLeaf`] (`CRIT-R2-01`, `#![forbid(unsafe_code)]`).
+//! [`OneTimeOtsLeaf`] (`CRIT-R2-01`, `HIGH-01`, `#![forbid(unsafe_code)]`).
+//!
+//! Uses distinct filenames (`nest_ots_wal.bin` + companion MAC-authenticated HWM anchor
+//! `nest_ots_hwm.bin` + exclusive lockfile `.nest_ots_wal.lock`) so it NEVER collides with
+//! legacy `ots_state.wal`, prevents concurrent multi-handle leaf reuse, and fails closed
+//! if either WAL or HWM anchor is deleted.
 
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -13,9 +18,44 @@ use vernam_primitives::field::{NonZeroSecretField, PRIME_P, SecretField, reduce}
 use vernam_primitives::keccak256::{Sha3_256, ct_eq_32};
 
 use crate::durable_kernel::PersistError;
+use crate::fs_guard::{DirLockGuard, open_0600_write_truncate};
+
+/// Primary Nest OTS WAL filename (distinct from legacy `src/ots_wal.rs` `ots_state.wal`).
+pub const NEST_OTS_WAL_FILE: &str = "nest_ots_wal.bin";
+
+/// Companion MAC-authenticated high-water-mark anchor filename (`HIGH-01`).
+pub const NEST_OTS_HWM_FILE: &str = "nest_ots_hwm.bin";
+
+const NEST_OTS_LOCK_FILE: &str = ".nest_ots_wal.lock";
 
 const OTS_WAL_MAGIC: [u8; 8] = *b"VRNMOTS1";
 const OTS_WAL_RECORD_LEN: usize = 8 + 8 + 32 + 1 + 16; // magic(8) + next_leaf(8) + digest(32) + tier(1) + mac(16) = 65
+
+const OTS_HWM_MAGIC: [u8; 8] = *b"VRNMOHW1";
+const OTS_HWM_RECORD_LEN: usize = 8 + 8 + 16; // magic(8) + hwm_next_leaf(8) + mac(16) = 32
+
+fn read_u64_le(bytes: &[u8], off: usize) -> Result<u64, PersistError> {
+    if bytes.len() < off + 8 {
+        return Err(PersistError::CorruptWal);
+    }
+    Ok(u64::from_le_bytes([
+        bytes[off],
+        bytes[off + 1],
+        bytes[off + 2],
+        bytes[off + 3],
+        bytes[off + 4],
+        bytes[off + 5],
+        bytes[off + 6],
+        bytes[off + 7],
+    ]))
+}
+
+fn read_u128_le_16(bytes: &[u8; 32]) -> u128 {
+    u128::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7], bytes[8],
+        bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+    ])
+}
 
 /// Linear move-only OTS signing capability minted ONLY by [`OtsWalStore::burn_leaf_and_fsync`]
 /// strictly AFTER durable `fsync` + atomic `rename` + parent-directory `fsync` (`CRIT-R2-01`).
@@ -77,24 +117,29 @@ impl fmt::Debug for OneTimeOtsLeaf {
     }
 }
 
-fn derive_ots_wal_cw_key(seed: &[u8; 32], seq: u64) -> Result<OneTimeCwKey, PersistError> {
+fn derive_ots_wal_cw_key(
+    seed: &[u8; 32],
+    seq: u64,
+    label_r: &[u8],
+    label_s: &[u8],
+) -> Result<OneTimeCwKey, PersistError> {
     let mut h1 = Sha3_256::new();
-    h1.update(b"VRNM-OTS-WAL-KEY-R-V1");
+    h1.update(label_r);
     h1.update(seed);
     h1.update(&seq.to_le_bytes());
     let mut r_bytes = h1.finalize();
 
     let mut h2 = Sha3_256::new();
-    h2.update(b"VRNM-OTS-WAL-KEY-S-V1");
+    h2.update(label_s);
     h2.update(seed);
     h2.update(&seq.to_le_bytes());
     let mut s_bytes = h2.finalize();
 
-    let mut r_raw = reduce(u128::from_le_bytes(r_bytes[..16].try_into().unwrap()));
+    let mut r_raw = reduce(read_u128_le_16(&r_bytes));
     if r_raw == 0 {
         r_raw = 1;
     }
-    let s_raw = reduce(u128::from_le_bytes(s_bytes[..16].try_into().unwrap()));
+    let s_raw = reduce(read_u128_le_16(&s_bytes));
     volatile_zero_bytes(&mut r_bytes);
     volatile_zero_bytes(&mut s_bytes);
 
@@ -107,39 +152,130 @@ fn ots_wal_context(chain_id: u64, seq: u64) -> ReplayContext {
     ReplayContext::new(chain_id, 0, seq, 0, DomainTag::OtsWalRecordMac)
 }
 
-/// Durable, MAC-authenticated monotonic OTS burn WAL (`ots_state.wal`).
+fn ots_hwm_context(chain_id: u64, seq: u64) -> ReplayContext {
+    ReplayContext::new(chain_id, 1, seq, 0, DomainTag::OtsWalRecordMac)
+}
+
+fn has_ots_tmp_residue(dir: &Path) -> Result<bool, PersistError> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if let Some(name) = entry.file_name().to_str() {
+            if name.starts_with("nest_ots_wal.bin.tmp.")
+                || name.starts_with("nest_ots_hwm.bin.tmp.")
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Durable, exclusively locked, MAC-authenticated monotonic OTS burn WAL (`nest_ots_wal.bin` +
+/// companion HWM anchor `nest_ots_hwm.bin`) (`HIGH-01`).
 ///
 /// Guarantees a leaf index is durably `fsync`ed + atomically renamed + directory-synced
-/// BEFORE a [`OneTimeOtsLeaf`] can ever exist in memory.
+/// BEFORE a [`OneTimeOtsLeaf`] can ever exist in memory, forbids concurrent handles via
+/// exclusive lockfile `.nest_ots_wal.lock`, and fails closed if either WAL or HWM is missing.
 pub struct OtsWalStore {
     dir: PathBuf,
     chain_id: u64,
     key_seed: [u8; 32],
     next_leaf_index: u64,
+    _lock_guard: DirLockGuard,
 }
 
 impl OtsWalStore {
-    /// Open an existing `ots_state.wal` (verifying its rotating CW-MAC) or initialize at leaf 0.
+    /// Open an existing `nest_ots_wal.bin` + `nest_ots_hwm.bin` pair (verifying rotating
+    /// CW-MACs and monotonicity) or initialize a brand-new genesis store at leaf 0.
+    ///
+    /// Fails closed with [`PersistError::MissingWalOrManifest`] if one companion file or
+    /// temporary residue exists while the other is missing, and fails closed with
+    /// [`PersistError::LockContention`] if another handle holds `.nest_ots_wal.lock`.
     pub fn open(dir: impl AsRef<Path>, chain_id: u64, key_seed: [u8; 32]) -> Result<Self, PersistError> {
         let dir = dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir)?;
-        let wal_path = dir.join("ots_state.wal");
-        if !wal_path.exists() {
+        let lock_guard = DirLockGuard::acquire(&dir, NEST_OTS_LOCK_FILE)?;
+
+        let wal_path = dir.join(NEST_OTS_WAL_FILE);
+        let hwm_path = dir.join(NEST_OTS_HWM_FILE);
+        let wal_exists = wal_path.exists();
+        let hwm_exists = hwm_path.exists();
+
+        if !wal_exists && !hwm_exists {
+            if has_ots_tmp_residue(&dir)? {
+                return Err(PersistError::MissingWalOrManifest);
+            }
+            // Initialize both WAL and companion HWM anchor at leaf 0 atomically so
+            // subsequent deletion of nest_ots_wal.bin is ALWAYS detected fail-closed!
+            Self::write_and_verify_wal_record(&dir, chain_id, &key_seed, 0, [0u8; 32], 0)?;
+            Self::write_and_verify_hwm_record(&dir, chain_id, &key_seed, 0)?;
             return Ok(Self {
                 dir,
                 chain_id,
                 key_seed,
                 next_leaf_index: 0,
+                _lock_guard: lock_guard,
             });
         }
 
-        let bytes = fs::read(&wal_path)?;
-        let (next_leaf_index, _, _) = Self::verify_wal_bytes(&bytes, chain_id, &key_seed)?;
+        if !wal_exists || !hwm_exists {
+            return Err(PersistError::MissingWalOrManifest);
+        }
+
+        Self::open_verified_existing(dir, chain_id, key_seed, lock_guard)
+    }
+
+    /// Reopen an existing OTS WAL store strictly, failing closed with
+    /// [`PersistError::MissingWalOrManifest`] if either `nest_ots_wal.bin` or
+    /// `nest_ots_hwm.bin` is absent (never initializing genesis).
+    pub fn open_existing(
+        dir: impl AsRef<Path>,
+        chain_id: u64,
+        key_seed: [u8; 32],
+    ) -> Result<Self, PersistError> {
+        let dir = dir.as_ref().to_path_buf();
+        if !dir.exists() {
+            return Err(PersistError::MissingWalOrManifest);
+        }
+        let lock_guard = DirLockGuard::acquire(&dir, NEST_OTS_LOCK_FILE)?;
+        let wal_path = dir.join(NEST_OTS_WAL_FILE);
+        let hwm_path = dir.join(NEST_OTS_HWM_FILE);
+        if !wal_path.exists() || !hwm_path.exists() {
+            return Err(PersistError::MissingWalOrManifest);
+        }
+        Self::open_verified_existing(dir, chain_id, key_seed, lock_guard)
+    }
+
+    fn open_verified_existing(
+        dir: PathBuf,
+        chain_id: u64,
+        key_seed: [u8; 32],
+        lock_guard: DirLockGuard,
+    ) -> Result<Self, PersistError> {
+        let wal_bytes = fs::read(dir.join(NEST_OTS_WAL_FILE))?;
+        let hwm_bytes = fs::read(dir.join(NEST_OTS_HWM_FILE))?;
+        let (wal_next, _, _) = Self::verify_wal_bytes(&wal_bytes, chain_id, &key_seed)?;
+        let hwm_next = Self::verify_hwm_bytes(&hwm_bytes, chain_id, &key_seed)?;
+
+        // WAL rollback below HWM anchor is strictly rejected (prevents leaf reuse!).
+        if wal_next < hwm_next {
+            return Err(PersistError::CorruptWal);
+        }
+        // Crash recovery window: WAL advanced by 1 before HWM rename completed.
+        // Monotonically advance HWM to wal_next so burned leaf is never reused.
+        if wal_next > hwm_next {
+            if wal_next != hwm_next.saturating_add(1) {
+                return Err(PersistError::CorruptWal);
+            }
+            Self::write_and_verify_hwm_record(&dir, chain_id, &key_seed, wal_next)?;
+        }
+
         Ok(Self {
             dir,
             chain_id,
             key_seed,
-            next_leaf_index,
+            next_leaf_index: wal_next,
+            _lock_guard: lock_guard,
         })
     }
 
@@ -151,22 +287,141 @@ impl OtsWalStore {
         if bytes.len() != OTS_WAL_RECORD_LEN || bytes[..8] != OTS_WAL_MAGIC {
             return Err(PersistError::CorruptWal);
         }
-        let next_leaf = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+        let next_leaf = read_u64_le(bytes, 8)?;
         let mut digest = [0u8; 32];
         digest.copy_from_slice(&bytes[16..48]);
         let tier = bytes[48];
         let mut mac = [0u8; 16];
         mac.copy_from_slice(&bytes[49..65]);
 
-        let key = derive_ots_wal_cw_key(key_seed, next_leaf)?;
+        let key = derive_ots_wal_cw_key(
+            key_seed,
+            next_leaf,
+            b"VRNM-OTS-WAL-KEY-R-V1",
+            b"VRNM-OTS-WAL-KEY-S-V1",
+        )?;
         let ctx = ots_wal_context(chain_id, next_leaf);
         key.verify_context_bytes(&ctx, &bytes[..49], &mac)
             .map_err(|_| PersistError::MacVerificationFailed)?;
         Ok((next_leaf, digest, tier))
     }
 
+    fn verify_hwm_bytes(
+        bytes: &[u8],
+        chain_id: u64,
+        key_seed: &[u8; 32],
+    ) -> Result<u64, PersistError> {
+        if bytes.len() != OTS_HWM_RECORD_LEN || bytes[..8] != OTS_HWM_MAGIC {
+            return Err(PersistError::CorruptWal);
+        }
+        let hwm_next = read_u64_le(bytes, 8)?;
+        let mut mac = [0u8; 16];
+        mac.copy_from_slice(&bytes[16..32]);
+
+        let key = derive_ots_wal_cw_key(
+            key_seed,
+            hwm_next,
+            b"VRNM-OTS-HWM-KEY-R-V1",
+            b"VRNM-OTS-HWM-KEY-S-V1",
+        )?;
+        let ctx = ots_hwm_context(chain_id, hwm_next);
+        key.verify_context_bytes(&ctx, &bytes[..16], &mac)
+            .map_err(|_| PersistError::MacVerificationFailed)?;
+        Ok(hwm_next)
+    }
+
+    fn write_and_verify_wal_record(
+        dir: &Path,
+        chain_id: u64,
+        key_seed: &[u8; 32],
+        next_leaf: u64,
+        msg_digest: [u8; 32],
+        tier: u8,
+    ) -> Result<(), PersistError> {
+        let mut body = [0u8; 49];
+        body[..8].copy_from_slice(&OTS_WAL_MAGIC);
+        body[8..16].copy_from_slice(&next_leaf.to_le_bytes());
+        body[16..48].copy_from_slice(&msg_digest);
+        body[48] = tier;
+
+        let key = derive_ots_wal_cw_key(
+            key_seed,
+            next_leaf,
+            b"VRNM-OTS-WAL-KEY-R-V1",
+            b"VRNM-OTS-WAL-KEY-S-V1",
+        )?;
+        let ctx = ots_wal_context(chain_id, next_leaf);
+        let mac = key
+            .mac_context_bytes(&ctx, &body)
+            .map_err(|_| PersistError::CorruptWal)?;
+
+        let mut record = [0u8; OTS_WAL_RECORD_LEN];
+        record[..49].copy_from_slice(&body);
+        record[49..65].copy_from_slice(&mac);
+
+        let tmp_path = dir.join(format!("nest_ots_wal.bin.tmp.{next_leaf}"));
+        let final_path = dir.join(NEST_OTS_WAL_FILE);
+        {
+            let mut f = open_0600_write_truncate(&tmp_path)?;
+            f.write_all(&record)?;
+            f.sync_all()?;
+        }
+        fs::rename(&tmp_path, &final_path)?;
+        File::open(dir)?.sync_all()?;
+
+        let read_back = fs::read(&final_path)?;
+        let (rb_next, rb_digest, rb_tier) = Self::verify_wal_bytes(&read_back, chain_id, key_seed)?;
+        if rb_next != next_leaf || !ct_eq_32(&rb_digest, &msg_digest) || rb_tier != tier {
+            return Err(PersistError::ReadBackMismatch);
+        }
+        Ok(())
+    }
+
+    fn write_and_verify_hwm_record(
+        dir: &Path,
+        chain_id: u64,
+        key_seed: &[u8; 32],
+        hwm_next: u64,
+    ) -> Result<(), PersistError> {
+        let mut body = [0u8; 16];
+        body[..8].copy_from_slice(&OTS_HWM_MAGIC);
+        body[8..16].copy_from_slice(&hwm_next.to_le_bytes());
+
+        let key = derive_ots_wal_cw_key(
+            key_seed,
+            hwm_next,
+            b"VRNM-OTS-HWM-KEY-R-V1",
+            b"VRNM-OTS-HWM-KEY-S-V1",
+        )?;
+        let ctx = ots_hwm_context(chain_id, hwm_next);
+        let mac = key
+            .mac_context_bytes(&ctx, &body)
+            .map_err(|_| PersistError::CorruptWal)?;
+
+        let mut record = [0u8; OTS_HWM_RECORD_LEN];
+        record[..16].copy_from_slice(&body);
+        record[16..32].copy_from_slice(&mac);
+
+        let tmp_path = dir.join(format!("nest_ots_hwm.bin.tmp.{hwm_next}"));
+        let final_path = dir.join(NEST_OTS_HWM_FILE);
+        {
+            let mut f = open_0600_write_truncate(&tmp_path)?;
+            f.write_all(&record)?;
+            f.sync_all()?;
+        }
+        fs::rename(&tmp_path, &final_path)?;
+        File::open(dir)?.sync_all()?;
+
+        let read_back = fs::read(&final_path)?;
+        let rb_hwm = Self::verify_hwm_bytes(&read_back, chain_id, key_seed)?;
+        if rb_hwm != hwm_next {
+            return Err(PersistError::ReadBackMismatch);
+        }
+        Ok(())
+    }
+
     /// Monotonically burn the next OTS leaf index to disk (`tmp -> sync_all -> rename ->
-    /// dir sync_all -> read-back verify`) and ONLY THEN mint [`OneTimeOtsLeaf`].
+    /// dir sync_all -> HWM anchor -> read-back verify`) and ONLY THEN mint [`OneTimeOtsLeaf`].
     pub fn burn_leaf_and_fsync(
         &mut self,
         msg_digest: [u8; 32],
@@ -177,43 +432,15 @@ impl OtsWalStore {
             .checked_add(1)
             .ok_or(PersistError::SequenceOverflow)?;
 
-        let mut body = [0u8; 49];
-        body[..8].copy_from_slice(&OTS_WAL_MAGIC);
-        body[8..16].copy_from_slice(&next_leaf.to_le_bytes());
-        body[16..48].copy_from_slice(&msg_digest);
-        body[48] = tier;
-
-        let key = derive_ots_wal_cw_key(&self.key_seed, next_leaf)?;
-        let ctx = ots_wal_context(self.chain_id, next_leaf);
-        let mac = key
-            .mac_context_bytes(&ctx, &body)
-            .map_err(|_| PersistError::CorruptWal)?;
-
-        let mut record = [0u8; OTS_WAL_RECORD_LEN];
-        record[..49].copy_from_slice(&body);
-        record[49..65].copy_from_slice(&mac);
-
-        let tmp_path = self.dir.join(format!("ots_state.wal.tmp.{next_leaf}"));
-        let final_path = self.dir.join("ots_state.wal");
-        {
-            let mut f = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&tmp_path)?;
-            f.write_all(&record)?;
-            f.sync_all()?;
-        }
-        fs::rename(&tmp_path, &final_path)?;
-        File::open(&self.dir)?.sync_all()?;
-
-        // Read-back verification BEFORE minting OneTimeOtsLeaf!
-        let read_back = fs::read(&final_path)?;
-        let (rb_next, rb_digest, rb_tier) =
-            Self::verify_wal_bytes(&read_back, self.chain_id, &self.key_seed)?;
-        if rb_next != next_leaf || !ct_eq_32(&rb_digest, &msg_digest) || rb_tier != tier {
-            return Err(PersistError::ReadBackMismatch);
-        }
+        Self::write_and_verify_wal_record(
+            &self.dir,
+            self.chain_id,
+            &self.key_seed,
+            next_leaf,
+            msg_digest,
+            tier,
+        )?;
+        Self::write_and_verify_hwm_record(&self.dir, self.chain_id, &self.key_seed, next_leaf)?;
 
         self.next_leaf_index = next_leaf;
         Ok(OneTimeOtsLeaf::mint_after_fsync(burned_leaf, msg_digest, tier))

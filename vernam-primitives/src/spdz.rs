@@ -11,6 +11,7 @@ use vernam_mem::{ZeroizeSlot, volatile_zero_u128};
 use crate::field::{
     PublicField, SecretField, add_mod, ct_eq_u128, is_canonical, mul_mod, sub_mod,
 };
+use crate::keccak256::Sha3_256;
 
 /// Default bit width covering the full `21,000,000 VRNM` (`2.1e15 < 2^51` vern) supply cap.
 pub const DEFAULT_SPDZ_RANGE_BITS: usize = 52;
@@ -120,6 +121,7 @@ pub struct VerifiedMacReceipt<'a> {
     epoch_id: u64,
     opening_seq: u64,
     residual_count: usize,
+    residuals_digest: [u8; 32],
     _invariant: PhantomData<&'a mut &'a ()>,
 }
 
@@ -143,6 +145,11 @@ impl<'a> VerifiedMacReceipt<'a> {
     pub const fn residual_count(&self) -> usize {
         self.residual_count
     }
+
+    #[inline(always)]
+    pub const fn residuals_digest(&self) -> [u8; 32] {
+        self.residuals_digest
+    }
 }
 
 /// Verify that all opened SPDZ MAC residuals sum to `0 (mod PRIME_P)` in constant time
@@ -156,17 +163,24 @@ pub fn verify_mac_residuals_with_token<'a>(
         return Err(SpdzKernelError::EmptyResiduals);
     }
     let mut sum = 0u128;
+    let mut h = Sha3_256::new();
+    h.update(b"VRNM-SPDZ-RESIDUALS-V1");
+    h.update(&(residuals.len() as u64).to_le_bytes());
     let mut i = 0usize;
     while i < residuals.len() {
-        sum = add_mod(sum, residuals[i].raw_internal());
+        let raw = residuals[i].raw_internal();
+        sum = add_mod(sum, raw);
+        h.update(&raw.to_le_bytes());
         i += 1;
     }
+    let residuals_digest = h.finalize();
     if ct_eq_u128(sum, 0) {
         Ok(VerifiedMacReceipt {
             shard_id: token.shard_id,
             epoch_id: token.epoch_id,
             opening_seq: token.opening_seq,
             residual_count: residuals.len(),
+            residuals_digest,
             _invariant: PhantomData,
         })
     } else {
@@ -311,8 +325,25 @@ impl EpochTaintLatch {
         {
             return Err(SpdzOpeningError::ReceiptMismatch);
         }
+        // CRIT-04: Use CAS so a concurrent taint() call to STATE_TAINTED is NEVER
+        // clobbered back to STATE_IDLE (matching Lean 4 taint_latch_irreversible).
+        // Keep DropBomb armed until after this CAS succeeds.
+        if self
+            .state
+            .compare_exchange(
+                STATE_OPENING_IN_FLIGHT,
+                STATE_IDLE,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return Err(SpdzOpeningError::EpochTainted {
+                shard_id: self.shard_id,
+                epoch_id: self.epoch_id,
+            });
+        }
         bomb.armed = false;
-        self.state.store(STATE_IDLE, Ordering::Release);
         Ok(result)
     }
 }
@@ -1196,5 +1227,49 @@ mod tests {
                 Ok::<_, SpdzKernelError>(((), receipt))
             })
             .unwrap();
+    }
+
+    #[test]
+    fn test_epoch_taint_latch_concurrent_taint_is_never_clobbered() {
+        extern crate std;
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let latch = Arc::new(EpochTaintLatch::new(7, 99));
+        let entered = Arc::new(Barrier::new(2));
+        let tainted = Arc::new(Barrier::new(2));
+
+        let latch_b = Arc::clone(&latch);
+        let entered_b = Arc::clone(&entered);
+        let tainted_b = Arc::clone(&tainted);
+        let t_b = thread::spawn(move || {
+            entered_b.wait();
+            latch_b.taint();
+            tainted_b.wait();
+        });
+
+        let res = latch.with_exclusive_opening(|tok| {
+            entered.wait();
+            tainted.wait();
+            let receipt = verify_mac_residuals_with_token(tok, &[SecretField::ZERO])?;
+            Ok::<_, SpdzKernelError>((123u64, receipt))
+        });
+
+        t_b.join().unwrap();
+        assert_eq!(
+            res,
+            Err(SpdzOpeningError::EpochTainted {
+                shard_id: 7,
+                epoch_id: 99,
+            })
+        );
+        assert!(latch.is_tainted());
+        assert_eq!(
+            latch.ensure_share_untainted(),
+            Err(SpdzKernelError::EpochTainted {
+                shard_id: 7,
+                epoch_id: 99,
+            })
+        );
     }
 }

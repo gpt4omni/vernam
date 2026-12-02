@@ -52,6 +52,7 @@ Verified by `formal/scripts/verify_axioms.sh` to confirm:
 #print axioms VernamKernel.SpdzMac.post_opening_challenge_c01
 #print axioms VernamKernel.SpdzMac.taint_latch_irreversible
 #print axioms VernamKernel.SpdzMac.abort_taints_epoch_permanently
+#print axioms VernamKernel.SpdzMac.concurrent_taint_blocks_finish_opening
 #print axioms VernamKernel.SpdzMac.exclusive_opening_single_query_bound
 #print axioms VernamKernel.SpdzMac.atomic_u8_single_query_abort
 
@@ -64,6 +65,7 @@ Verified by `formal/scripts/verify_axioms.sh` to confirm:
 
 -- CertifiedRandomness + Rational CHSH + 1-of-M + Chor-Goldreich
 #print axioms VernamKernel.CertifiedRandomness.chsh_classical_bound_rejected
+#print axioms VernamKernel.CertifiedRandomness.chsh_tsirelson_bound_rejected
 #print axioms VernamKernel.CertifiedRandomness.chsh_superclassical_positive_min_entropy
 #print axioms VernamKernel.CertifiedRandomness.chsh_rational_min_entropy_bound
 #print axioms VernamKernel.CertifiedRandomness.multi_source_one_honest_uniform_survival
@@ -82,4 +84,6 @@ Verified by `formal/scripts/verify_axioms.sh` to confirm:
 #print axioms VernamKernel.CommitGate.slash_before_unbond_sound
 #print axioms VernamKernel.CommitGate.slash_strictly_precedes_unbond
 #print axioms VernamKernel.CommitGate.epoch_barrier_atomicity
+#print axioms VernamKernel.CommitGate.boot_encode_decode_roundtrip
 #print axioms VernamKernel.CommitGate.boot_deserialization_soundness
+#print axioms VernamKernel.CommitGate.wiped_turnstile_boot_rejected

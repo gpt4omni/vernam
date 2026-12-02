@@ -1,20 +1,22 @@
 //! Ring 4 Kernel `TurnstileRegistry` + unbounded `DrainingPoolsMerkleMap` (`HIGH-R2-01`,
-//! `HIGH-R2-02`, `LOW-R3-02`, `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`).
+//! `HIGH-R2-02`, `LOW-R3-02`, `CRIT-02`, `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`).
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use vernam_primitives::keccak256::{Sha3_256, sha3_256};
 use vernam_primitives::turnstile::{
-    DrainingPoolEntry, MAX_ACTIVE_POOLS, ShieldedPoolId, ShieldedPoolTurnstile, TurnstileError,
-    TurnstileSolvencyAnomaly,
+    ACTIVE_POOL_BYTES, DRAINING_POOL_BYTES, DrainingPoolEntry, MAX_ACTIVE_POOLS, ShieldedPoolId,
+    ShieldedPoolTurnstile, TurnstileError, TurnstileSolvencyAnomaly,
 };
+
+const TURNSTILE_REGISTRY_MAGIC: [u8; 8] = *b"VRNMTRN1";
 
 /// Unbounded kernel-owned Merkle map of all `drain_only` shielded pools (`HIGH-R2-01`).
 ///
 /// Immediately absorbs any frozen active pool so abandoned 1-vern dust NEVER wedges
 /// an inline active pool slot (`MAX_ACTIVE_POOLS = 4`).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DrainingPoolsMerkleMap {
     entries: BTreeMap<u64, DrainingPoolEntry>,
     total_locked: u64,
@@ -30,6 +32,9 @@ impl DrainingPoolsMerkleMap {
 
     /// Insert a newly frozen pool entry migrated out of the active inline window.
     pub fn insert_draining(&mut self, entry: DrainingPoolEntry) -> Result<(), TurnstileError> {
+        if self.entries.contains_key(&entry.id.0) {
+            return Err(TurnstileError::CorruptPoolState);
+        }
         let new_total = self
             .total_locked
             .checked_add(entry.locked)
@@ -106,7 +111,7 @@ impl DrainingPoolsMerkleMap {
 
 /// Kernel registry managing `MAX_ACTIVE_POOLS = 4` inline deposit-accepting shielded pools
 /// plus an unbounded [`DrainingPoolsMerkleMap`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnstileRegistry {
     active_pools: [Option<ShieldedPoolTurnstile>; MAX_ACTIVE_POOLS],
     next_pool_id: u64,
@@ -120,6 +125,148 @@ impl TurnstileRegistry {
             next_pool_id: 1,
             draining_map: DrainingPoolsMerkleMap::new(),
         }
+    }
+
+    /// Canonical little-endian encoding of all active pools, `next_pool_id`, and draining pools
+    /// for durable persistence in `vernam-persist` (`CRIT-02`).
+    pub fn encode_canonical_bytes(&self) -> Vec<u8> {
+        let active_count = self.active_pool_count();
+        let cap = 8
+            + 8
+            + MAX_ACTIVE_POOLS
+            + active_count * ACTIVE_POOL_BYTES
+            + 4
+            + self.draining_map.len() * DRAINING_POOL_BYTES;
+        let mut out = Vec::with_capacity(cap);
+        out.extend_from_slice(&TURNSTILE_REGISTRY_MAGIC);
+        out.extend_from_slice(&self.next_pool_id.to_le_bytes());
+        for slot in &self.active_pools {
+            match slot {
+                None => out.push(0u8),
+                Some(pool) => {
+                    out.push(1u8);
+                    out.extend_from_slice(&pool.to_canonical_bytes());
+                }
+            }
+        }
+        let draining_count = self.draining_map.len() as u32;
+        out.extend_from_slice(&draining_count.to_le_bytes());
+        for entry in self.draining_map.entries.values() {
+            out.extend_from_slice(&entry.to_canonical_bytes());
+        }
+        out
+    }
+
+    /// Strictly decode and re-verify a persisted [`TurnstileRegistry`] (`CRIT-02`).
+    ///
+    /// Rejects trailing bytes, duplicate or non-ascending draining pool IDs, active pools
+    /// marked `drain_only`, pool IDs `>= next_pool_id`, and any conservation/cap violation.
+    pub fn from_verified_bytes(bytes: &[u8]) -> Result<Self, TurnstileError> {
+        if bytes.len() < 16 || bytes[..8] != TURNSTILE_REGISTRY_MAGIC {
+            return Err(TurnstileError::CorruptPoolState);
+        }
+        let mut off = 8usize;
+        let next_pool_id = u64::from_le_bytes([
+            bytes[off],
+            bytes[off + 1],
+            bytes[off + 2],
+            bytes[off + 3],
+            bytes[off + 4],
+            bytes[off + 5],
+            bytes[off + 6],
+            bytes[off + 7],
+        ]);
+        off += 8;
+        if next_pool_id == 0 {
+            return Err(TurnstileError::CorruptPoolState);
+        }
+
+        let mut active_pools: [Option<ShieldedPoolTurnstile>; MAX_ACTIVE_POOLS] =
+            [None; MAX_ACTIVE_POOLS];
+        let mut seen_active_ids: [u64; MAX_ACTIVE_POOLS] = [0u64; MAX_ACTIVE_POOLS];
+        let mut seen_active_len = 0usize;
+
+        for slot in &mut active_pools {
+            if off >= bytes.len() {
+                return Err(TurnstileError::CorruptPoolState);
+            }
+            let tag = bytes[off];
+            off += 1;
+            match tag {
+                0 => {}
+                1 => {
+                    if bytes.len() - off < ACTIVE_POOL_BYTES {
+                        return Err(TurnstileError::CorruptPoolState);
+                    }
+                    let mut raw = [0u8; ACTIVE_POOL_BYTES];
+                    raw.copy_from_slice(&bytes[off..off + ACTIVE_POOL_BYTES]);
+                    off += ACTIVE_POOL_BYTES;
+                    let pool = ShieldedPoolTurnstile::from_verified_bytes(&raw)?;
+                    if pool.is_drain_only() || pool.id().0 >= next_pool_id {
+                        return Err(TurnstileError::CorruptPoolState);
+                    }
+                    let mut i = 0usize;
+                    while i < seen_active_len {
+                        if seen_active_ids[i] == pool.id().0 {
+                            return Err(TurnstileError::CorruptPoolState);
+                        }
+                        i += 1;
+                    }
+                    seen_active_ids[seen_active_len] = pool.id().0;
+                    seen_active_len += 1;
+                    *slot = Some(pool);
+                }
+                _ => return Err(TurnstileError::CorruptPoolState),
+            }
+        }
+
+        if bytes.len() - off < 4 {
+            return Err(TurnstileError::CorruptPoolState);
+        }
+        let draining_count = u32::from_le_bytes([
+            bytes[off],
+            bytes[off + 1],
+            bytes[off + 2],
+            bytes[off + 3],
+        ]) as usize;
+        off += 4;
+
+        let expected_draining_bytes = draining_count
+            .checked_mul(DRAINING_POOL_BYTES)
+            .ok_or(TurnstileError::CorruptPoolState)?;
+        if bytes.len() - off != expected_draining_bytes {
+            return Err(TurnstileError::CorruptPoolState);
+        }
+
+        let mut draining_map = DrainingPoolsMerkleMap::new();
+        let mut prev_id = 0u64;
+        for idx in 0..draining_count {
+            let mut raw = [0u8; DRAINING_POOL_BYTES];
+            raw.copy_from_slice(&bytes[off..off + DRAINING_POOL_BYTES]);
+            off += DRAINING_POOL_BYTES;
+            let entry = DrainingPoolEntry::from_verified_bytes(&raw)?;
+            if entry.id.0 >= next_pool_id || (idx > 0 && entry.id.0 <= prev_id) {
+                return Err(TurnstileError::CorruptPoolState);
+            }
+            let mut i = 0usize;
+            while i < seen_active_len {
+                if seen_active_ids[i] == entry.id.0 {
+                    return Err(TurnstileError::CorruptPoolState);
+                }
+                i += 1;
+            }
+            prev_id = entry.id.0;
+            draining_map.insert_draining(entry)?;
+        }
+
+        let reg = Self {
+            active_pools,
+            next_pool_id,
+            draining_map,
+        };
+        // Ensure total_locked across active + draining does not overflow u64.
+        let _ = reg.total_locked()?;
+        Ok(reg)
     }
 
     /// Open a new active shielded pool if a slot in `MAX_ACTIVE_POOLS = 4` is free.
@@ -175,8 +322,8 @@ impl TurnstileRegistry {
     }
 
     /// Immediately migrate an active pool into the unbounded `DrainingPoolsMerkleMap` upon
-    /// an objective, `VerifiedMacReceipt`-backed [`TurnstileSolvencyAnomaly`] (`HIGH-R2-01`,
-    /// `LOW-R3-02`), freeing its active inline slot immediately!
+    /// an objective, quorum-authenticated [`TurnstileSolvencyAnomaly`] (`HIGH-R2-01`,
+    /// `LOW-R3-02`, `CRIT-03`), freeing its active inline slot immediately!
     pub fn freeze_pool_on_anomaly(
         &mut self,
         anomaly: &TurnstileSolvencyAnomaly,
@@ -242,26 +389,71 @@ impl Default for TurnstileRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vernam_primitives::bft_sm::compute_bft_params;
+    use vernam_primitives::domains::{DomainTag, ReplayContext};
     use vernam_primitives::field::{PublicField, SecretField};
+    use vernam_primitives::proof_tokens::{
+        PhaseTurnstileAudit, QuorumVoteInput, VerifiedQuorumCert, compute_committee_root,
+        compute_qc_vote_tag,
+    };
     use vernam_primitives::spdz::{EpochTaintLatch, SpdzKernelError, verify_mac_residuals_with_token};
+    use vernam_primitives::turnstile::compute_turnstile_audit_transcript_digest;
 
     #[test]
-    fn test_unbounded_draining_migration_prevents_dust_wedging() {
+    fn test_unbounded_draining_migration_prevents_dust_wedging_and_roundtrips() {
         let mut reg = TurnstileRegistry::new();
-        let latch = EpochTaintLatch::new(0, 1);
+        let latch = EpochTaintLatch::new(0, 0);
+        let params = compute_bft_params(4).unwrap();
+        let keys = [[1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32]];
+        let comm_root = compute_committee_root(&keys);
+        let residuals = [
+            SecretField::ZERO,
+            SecretField::ZERO,
+            SecretField::ZERO,
+            SecretField::ZERO,
+        ];
 
         // Open, deposit 1-vern dust, and freeze 10 pools sequentially (exceeding MAX_ACTIVE_POOLS=4!)
         for i in 0..10u64 {
             let pid = reg.open_pool(10_000).unwrap();
             reg.deposit(pid, 1).unwrap();
+            let delta = PublicField::from_u64(1);
             let anomaly = latch
                 .with_exclusive_opening(|tok| {
-                    let receipt = verify_mac_residuals_with_token(tok, &[SecretField::ZERO])?;
-                    let a = TurnstileSolvencyAnomaly::from_verified_audit(
-                        pid,
+                    let receipt = verify_mac_residuals_with_token(tok, &residuals)?;
+                    let transcript = compute_turnstile_audit_transcript_digest(
+                        1,
+                        0,
                         i,
-                        PublicField::from_u64(1),
-                        &receipt,
+                        0,
+                        pid,
+                        receipt.opening_seq(),
+                        &comm_root,
+                        delta,
+                        receipt.residual_count(),
+                        &receipt.residuals_digest(),
+                    );
+                    let ctx = ReplayContext::new(1, 0, i, pid.0, DomainTag::FraudCertTurnstile);
+                    let votes = [
+                        QuorumVoteInput {
+                            validator_id: 0,
+                            tag: compute_qc_vote_tag(&keys[0], &ctx, i, 0, &transcript, &comm_root),
+                        },
+                        QuorumVoteInput {
+                            validator_id: 1,
+                            tag: compute_qc_vote_tag(&keys[1], &ctx, i, 0, &transcript, &comm_root),
+                        },
+                        QuorumVoteInput {
+                            validator_id: 2,
+                            tag: compute_qc_vote_tag(&keys[2], &ctx, i, 0, &transcript, &comm_root),
+                        },
+                    ];
+                    let qc = VerifiedQuorumCert::<PhaseTurnstileAudit>::verify_and_mint(
+                        ctx, i, 0, transcript, comm_root, params, &keys, &votes,
+                    )
+                    .unwrap();
+                    let a = TurnstileSolvencyAnomaly::from_verified_audit(
+                        pid, i, delta, &receipt, &qc,
                     )
                     .unwrap();
                     Ok::<_, SpdzKernelError>((a, receipt))
@@ -273,7 +465,22 @@ mod tests {
         assert_eq!(reg.draining_pool_count(), 10);
         assert_eq!(reg.draining_pools_total_locked(), 10);
         assert_eq!(reg.total_locked().unwrap(), 10);
-        // Active slots remain 100% free!
-        assert!(reg.open_pool(10_000).is_ok());
+
+        // Open an active pool with deposit and verify full TurnstileRegistry encode/decode roundtrip!
+        let active_pid = reg.open_pool(10_000).unwrap();
+        reg.deposit(active_pid, 500).unwrap();
+        let encoded = reg.encode_canonical_bytes();
+        let decoded = TurnstileRegistry::from_verified_bytes(&encoded).unwrap();
+        assert_eq!(decoded, reg);
+        assert_eq!(decoded.total_locked().unwrap(), 510);
+        assert_eq!(decoded.draining_pools_root(), reg.draining_pools_root());
+
+        // Trailing bytes rejected!
+        let mut with_trailing = encoded.clone();
+        with_trailing.push(0x00);
+        assert_eq!(
+            TurnstileRegistry::from_verified_bytes(&with_trailing),
+            Err(TurnstileError::CorruptPoolState)
+        );
     }
 }

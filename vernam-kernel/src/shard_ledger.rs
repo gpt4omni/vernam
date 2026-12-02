@@ -9,6 +9,7 @@ use alloc::vec::Vec;
 use core::mem::size_of;
 
 use vernam_primitives::keccak256::{Sha3_256, sha3_256};
+use vernam_primitives::proof_tokens::CanonicalAuthPayload;
 use vernam_primitives::supply::{MIN_ACCOUNT_RESERVE_VERN, MIN_BASE_FEE_VERN, split_fee_burn};
 
 /// Maximum forward OTS leaf jump allowed per transaction (`HIGH-R2-06`).
@@ -71,6 +72,19 @@ pub struct ExpressTx {
     pub ots_leaf: u64,
 }
 
+impl CanonicalAuthPayload for ExpressTx {
+    fn canonical_payload_digest(&self) -> [u8; 32] {
+        let mut h = Sha3_256::new();
+        h.update(b"VRNM-EXPRESS-TX-V1");
+        h.update(&self.sender_id.0.to_le_bytes());
+        h.update(&self.recipient_id.0.to_le_bytes());
+        h.update(&self.amount.to_le_bytes());
+        h.update(&self.fee.to_le_bytes());
+        h.update(&self.ots_leaf.to_le_bytes());
+        h.finalize()
+    }
+}
+
 /// Cold-path atomic first-time recipient onboarding (`LOW-R3-01`).
 ///
 /// Debits `sender_id` by `amount + fee` (requiring `amount >= MIN_ACCOUNT_RESERVE_VERN` and
@@ -83,6 +97,19 @@ pub struct CreateAndFundAccount {
     pub amount: u64,
     pub fee: u64,
     pub ots_leaf: u64,
+}
+
+impl CanonicalAuthPayload for CreateAndFundAccount {
+    fn canonical_payload_digest(&self) -> [u8; 32] {
+        let mut h = Sha3_256::new();
+        h.update(b"VRNM-CREATE-FUND-TX-V1");
+        h.update(&self.sender_id.0.to_le_bytes());
+        h.update(&self.recipient_addr);
+        h.update(&self.amount.to_le_bytes());
+        h.update(&self.fee.to_le_bytes());
+        h.update(&self.ots_leaf.to_le_bytes());
+        h.finalize()
+    }
 }
 
 /// Summary emitted by [`SealedShardLedger::execute_wave_hot`].
@@ -818,26 +845,41 @@ impl SealedShardLedger {
             .checked_sub(burned)
             .ok_or(LedgerError::BalanceOverflow)?;
 
+        // MED-15: Validate fee_recipient balance addition BEFORE mutating ANY state so
+        // apply_create_and_fund_account is 100% transactional with zero partial mutation!
+        let s_new_bal = s_prev_bal - total_debit;
+        let f_new_bal_opt = if val_share > 0 {
+            let f_base_bal = if f_idx == s_idx {
+                s_new_bal
+            } else {
+                self.slots[f_idx].balance
+            };
+            Some(
+                f_base_bal
+                    .checked_add(val_share)
+                    .ok_or(LedgerError::BalanceOverflow)?,
+            )
+        } else {
+            None
+        };
+
         self.try_reserve(1, 2)?;
         let new_idx = self.active_accounts;
         let new_id = AccountId(u32::try_from(new_idx).map_err(|_| LedgerError::CapacityExhausted)?);
 
-        // Record undo before mutating.
+        // From here on every operation is infallible. Record undo before mutating.
         self.undo_journal.push(UndoEntry::SlotMut {
             slot_idx: s_idx,
             prev_balance: s_prev_bal,
             prev_ots_hwm: self.slots[s_idx].ots_hwm,
             prev_ots_window: self.ots_window_64[s_idx],
         });
-        self.slots[s_idx].balance = s_prev_bal - total_debit;
+        self.slots[s_idx].balance = s_new_bal;
         self.slots[s_idx].ots_hwm = next_hwm;
         self.ots_window_64[s_idx] = next_win;
 
-        if val_share > 0 {
+        if let Some(f_new_bal) = f_new_bal_opt {
             let f_prev_bal = self.slots[f_idx].balance;
-            let f_new_bal = f_prev_bal
-                .checked_add(val_share)
-                .ok_or(LedgerError::BalanceOverflow)?;
             self.undo_journal.push(UndoEntry::SlotMut {
                 slot_idx: f_idx,
                 prev_balance: f_prev_bal,
@@ -1303,5 +1345,40 @@ mod tests {
         let (mst_root, mst_sum) = ledger.commit_checkpoint_mst().unwrap();
         assert_eq!(mst_sum, ledger.express_balances_sum());
         assert_eq!((mst_root, mst_sum), naive_mst_root_and_sum(&ledger));
+    }
+
+    #[test]
+    fn test_apply_create_and_fund_account_transactional_on_fee_overflow() {
+        let mut ledger = SealedShardLedger::new(16).unwrap();
+        let sender = ledger.register_account([1u8; 32], 10_000).unwrap();
+        let fee_recip = ledger.register_account([2u8; 32], 0).unwrap();
+        // Force fee_recip balance near u64::MAX without overflowing express_balances_sum
+        // by mutating the slot directly inside unit test to exercise the overflow path.
+        ledger.slots[fee_recip.0 as usize].balance = u64::MAX - 5;
+
+        let prev_sender_bal = ledger.balance_of(sender).unwrap();
+        let prev_hwm = ledger.slots[sender.0 as usize].ots_hwm;
+        let prev_win = ledger.ots_window_64[sender.0 as usize];
+        let prev_accounts = ledger.active_accounts();
+        let prev_sum = ledger.express_balances_sum();
+
+        let res = ledger.apply_create_and_fund_account(
+            &CreateAndFundAccount {
+                sender_id: sender,
+                recipient_addr: [9u8; 32],
+                amount: 2_000,
+                fee: 100, // val_share = 80 -> overflows u64::MAX - 5
+                ots_leaf: 0,
+            },
+            fee_recip,
+        );
+        assert_eq!(res, Err(LedgerError::BalanceOverflow));
+        // MED-15: Zero partial mutation to sender balance, OTS state, accounts, or sum!
+        assert_eq!(ledger.balance_of(sender), Some(prev_sender_bal));
+        assert_eq!(ledger.slots[sender.0 as usize].ots_hwm, prev_hwm);
+        assert_eq!(ledger.ots_window_64[sender.0 as usize], prev_win);
+        assert_eq!(ledger.active_accounts(), prev_accounts);
+        assert_eq!(ledger.express_balances_sum(), prev_sum);
+        assert_eq!(ledger.lookup_addr(&[9u8; 32]), None);
     }
 }

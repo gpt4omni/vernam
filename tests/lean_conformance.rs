@@ -23,7 +23,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use vernam_primitives::ots_window::{MAX_OTS_JUMP, check_and_mark_ots_leaf};
 use vernam_primitives::{
-    bft_sm, circuit, field, mpc_checks, randomness, shamir, spdz, supply, turnstile,
+    bft_sm, circuit, domains, field, mpc_checks, proof_tokens, randomness, shamir, spdz, supply,
+    turnstile,
 };
 use vernam_rs::simd_field::{Field8x, mul_mod_8x};
 
@@ -654,16 +655,85 @@ fn verify_supply_and_turnstile_vectors(vectors: &[JsonVal]) -> usize {
     assert_eq!(pool.rotate_spdz_epoch().expect("spdz epoch rotate"), 1);
     assert!(!pool.is_drain_only());
 
-    // Objective TurnstileSolvencyAnomaly requires VerifiedMacReceipt and non-zero delta.
+    // Objective TurnstileSolvencyAnomaly requires full-committee VerifiedMacReceipt,
+    // quorum-signed PhaseTurnstileAudit QC, and non-zero delta (CRIT-03).
+    let params = bft_sm::compute_bft_params(4).expect("bft params");
+    let comm_keys = [[1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32]];
+    let comm_root = proof_tokens::compute_committee_root(&comm_keys);
+    let residuals = [
+        field::SecretField::ZERO,
+        field::SecretField::ZERO,
+        field::SecretField::ZERO,
+        field::SecretField::ZERO,
+    ];
     let latch = spdz::EpochTaintLatch::new(0, 1);
     let zero_delta_err = latch
         .with_exclusive_opening(|tok| {
-            let receipt = spdz::verify_mac_residuals_with_token(tok, &[field::SecretField::ZERO])?;
+            let receipt = spdz::verify_mac_residuals_with_token(tok, &residuals)?;
+            let transcript = turnstile::compute_turnstile_audit_transcript_digest(
+                1,
+                0,
+                42,
+                1,
+                turnstile::ShieldedPoolId(7),
+                receipt.opening_seq(),
+                &comm_root,
+                field::PublicField::ZERO,
+                receipt.residual_count(),
+                &receipt.residuals_digest(),
+            );
+            let ctx = domains::ReplayContext::new(
+                1,
+                0,
+                42,
+                7,
+                domains::DomainTag::FraudCertTurnstile,
+            );
+            let votes = [
+                proof_tokens::QuorumVoteInput {
+                    validator_id: 0,
+                    tag: proof_tokens::compute_qc_vote_tag(
+                        &comm_keys[0],
+                        &ctx,
+                        42,
+                        0,
+                        &transcript,
+                        &comm_root,
+                    ),
+                },
+                proof_tokens::QuorumVoteInput {
+                    validator_id: 1,
+                    tag: proof_tokens::compute_qc_vote_tag(
+                        &comm_keys[1],
+                        &ctx,
+                        42,
+                        0,
+                        &transcript,
+                        &comm_root,
+                    ),
+                },
+                proof_tokens::QuorumVoteInput {
+                    validator_id: 2,
+                    tag: proof_tokens::compute_qc_vote_tag(
+                        &comm_keys[2],
+                        &ctx,
+                        42,
+                        0,
+                        &transcript,
+                        &comm_root,
+                    ),
+                },
+            ];
+            let audit_qc = proof_tokens::VerifiedQuorumCert::<proof_tokens::PhaseTurnstileAudit>::verify_and_mint(
+                ctx, 42, 0, transcript, comm_root, params, &comm_keys, &votes,
+            )
+            .expect("audit qc");
             let res = turnstile::TurnstileSolvencyAnomaly::from_verified_audit(
                 turnstile::ShieldedPoolId(7),
                 42,
                 field::PublicField::ZERO,
                 &receipt,
+                &audit_qc,
             );
             Ok::<_, spdz::SpdzKernelError>((res, receipt))
         })
@@ -673,14 +743,74 @@ fn verify_supply_and_turnstile_vectors(vectors: &[JsonVal]) -> usize {
         Err(turnstile::TurnstileError::ZeroAnomalyDelta)
     );
 
+    let delta = field::PublicField::from_u64(13);
     let anomaly = latch
         .with_exclusive_opening(|tok| {
-            let receipt = spdz::verify_mac_residuals_with_token(tok, &[field::SecretField::ZERO])?;
+            let receipt = spdz::verify_mac_residuals_with_token(tok, &residuals)?;
+            let transcript = turnstile::compute_turnstile_audit_transcript_digest(
+                1,
+                0,
+                42,
+                1,
+                turnstile::ShieldedPoolId(7),
+                receipt.opening_seq(),
+                &comm_root,
+                delta,
+                receipt.residual_count(),
+                &receipt.residuals_digest(),
+            );
+            let ctx = domains::ReplayContext::new(
+                1,
+                0,
+                42,
+                7,
+                domains::DomainTag::FraudCertTurnstile,
+            );
+            let votes = [
+                proof_tokens::QuorumVoteInput {
+                    validator_id: 0,
+                    tag: proof_tokens::compute_qc_vote_tag(
+                        &comm_keys[0],
+                        &ctx,
+                        42,
+                        0,
+                        &transcript,
+                        &comm_root,
+                    ),
+                },
+                proof_tokens::QuorumVoteInput {
+                    validator_id: 1,
+                    tag: proof_tokens::compute_qc_vote_tag(
+                        &comm_keys[1],
+                        &ctx,
+                        42,
+                        0,
+                        &transcript,
+                        &comm_root,
+                    ),
+                },
+                proof_tokens::QuorumVoteInput {
+                    validator_id: 2,
+                    tag: proof_tokens::compute_qc_vote_tag(
+                        &comm_keys[2],
+                        &ctx,
+                        42,
+                        0,
+                        &transcript,
+                        &comm_root,
+                    ),
+                },
+            ];
+            let audit_qc = proof_tokens::VerifiedQuorumCert::<proof_tokens::PhaseTurnstileAudit>::verify_and_mint(
+                ctx, 42, 0, transcript, comm_root, params, &comm_keys, &votes,
+            )
+            .expect("audit qc");
             let a = turnstile::TurnstileSolvencyAnomaly::from_verified_audit(
                 turnstile::ShieldedPoolId(7),
                 42,
-                field::PublicField::from_u64(13),
+                delta,
                 &receipt,
+                &audit_qc,
             )
             .expect("non-zero solvency delta");
             Ok::<_, spdz::SpdzKernelError>((a, receipt))
@@ -970,17 +1100,17 @@ fn verify_certified_randomness_vectors(vectors: &[JsonVal]) -> (usize, usize) {
         let exceeds_tsirelson = s_abs * s_abs > 8 * denom * denom;
 
         if exceeds_tsirelson {
-            // Note: Lean `verifyChshRational` checks only the lower Bell bound `S > 2 + margin`
-            // without enforcing the upper Tsirelson bound `S^2 <= 8`, whereas Rust enforces both.
+            // MED-01: BOTH Lean `verifyChshRational` AND Rust `verify_chsh_rational` enforce
+            // the physical Tsirelson ceiling `S^2 <= 8` in exact lockstep!
             assert_eq!(
                 rust_res,
                 Err(randomness::RandomnessError::ChshExceedsTsirelsonBound),
                 "certified_randomness[{}] expected Tsirelson rejection in Rust",
                 idx
             );
-            assert!(
-                exp_excess > 0,
-                "certified_randomness[{}] super-Tsirelson vector should have positive Lean excess",
+            assert_eq!(
+                exp_excess, 0,
+                "certified_randomness[{}] super-Tsirelson vector must return 0 in Lean",
                 idx
             );
             super_tsirelson_count += 1;
@@ -1317,56 +1447,21 @@ fn test_spec_constants_json_parity() {
     assert_eq!(r.get("CHSH_MARGIN_SCALE").as_u64(), 1_000_000);
     assert_eq!(r.get("CHSH_DEFAULT_MARGIN_NUM").as_u64(), 10_000);
 
-    // 9. Pre-reconciliation economic constants:
-    // Tracked parity drift between `formal/spec_constants.json` and `vernam-primitives/src/`.
-    // Once reconciled, both branches match strictly; setting `VRNM_STRICT_SPEC_CONSTANTS=1`
-    // turns any remaining drift into a hard test failure immediately.
-    let strict = env::var("VRNM_STRICT_SPEC_CONSTANTS").as_deref() == Ok("1");
+    // 9. Reconciled economic constants: unconditionally strict parity with formal/spec_constants.json (MED-01).
     let cg = spec.get("commit_gate");
-    let tracked_drifts: [(&str, u64, u64, u64, u64); 3] = [
-        (
-            "MIN_EPOCH_WITHDRAW_FLOOR",
-            turnstile::MIN_EPOCH_WITHDRAW_FLOOR,
-            t.get("MIN_EPOCH_WITHDRAW_FLOOR").as_u64(),
-            100_000_000,
-            100_000_000_000,
-        ),
-        (
-            "MIN_BASE_FEE_VERN",
-            supply::MIN_BASE_FEE_VERN,
-            cg.get("MIN_BASE_FEE_VERN").as_u64(),
-            10,
-            100,
-        ),
-        (
-            "MIN_ACCOUNT_RESERVE_VERN / ACCOUNT_CREATION_RESERVE_VERN",
-            supply::MIN_ACCOUNT_RESERVE_VERN,
-            cg.get("ACCOUNT_CREATION_RESERVE_VERN").as_u64(),
-            1_000,
-            1_000_000,
-        ),
-    ];
-
-    for (name, rust_val, spec_val, known_rust, known_spec) in tracked_drifts {
-        if rust_val == spec_val {
-            continue;
-        }
-        assert!(
-            !strict,
-            "VRNM_STRICT_SPEC_CONSTANTS=1: constant '{}' drifted (rust={}, spec={})",
-            name, rust_val, spec_val
-        );
-        assert_eq!(
-            (rust_val, spec_val),
-            (known_rust, known_spec),
-            "unexpected constant drift for '{}' (got rust={}, spec={})",
-            name,
-            rust_val,
-            spec_val
-        );
-        eprintln!(
-            "[spec-constants] KNOWN DRIFT pending reconciliation: {} (rust={} vs spec={})",
-            name, rust_val, spec_val
-        );
-    }
+    assert_eq!(
+        turnstile::MIN_EPOCH_WITHDRAW_FLOOR,
+        t.get("MIN_EPOCH_WITHDRAW_FLOOR").as_u64(),
+        "MIN_EPOCH_WITHDRAW_FLOOR must strictly match formal/spec_constants.json"
+    );
+    assert_eq!(
+        supply::MIN_BASE_FEE_VERN,
+        cg.get("MIN_BASE_FEE_VERN").as_u64(),
+        "MIN_BASE_FEE_VERN must strictly match formal/spec_constants.json"
+    );
+    assert_eq!(
+        supply::MIN_ACCOUNT_RESERVE_VERN,
+        cg.get("ACCOUNT_CREATION_RESERVE_VERN").as_u64(),
+        "MIN_ACCOUNT_RESERVE_VERN must strictly match formal/spec_constants.json"
+    );
 }

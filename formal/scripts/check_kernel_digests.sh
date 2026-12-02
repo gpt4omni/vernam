@@ -59,6 +59,8 @@ collect_targets() {
   shopt -s nullglob
   files+=(
     vernam-mem/src/*.rs
+    vernam-rdtsc/src/*.rs
+    vernam-simd/src/*.rs
     vernam-primitives/src/*.rs
     vernam-kernel/src/*.rs
     vernam-persist/src/*.rs

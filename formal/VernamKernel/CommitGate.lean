@@ -950,17 +950,543 @@ theorem epoch_barrier_atomicity (st st' : KernelStateHeader)
         rcases hphase with ⟨rfl, rfl⟩
         exact ⟨rfl, rfl, by dsimp only; omega, rfl⟩
 
-/-- Verified boot manifest deserialization soundness (Blueprint v3 §4.3):
-    a boot-deserialized `KernelStateHeader` is accepted iff it checks `expectedChainId`,
-    `minSeq`, and re-verifies `CommitGateInvariant`. -/
-def verifyBootHeader (h : KernelStateHeader) (expectedChainId minSeq : Nat) : Prop :=
-  h.chainId = expectedChainId ∧
-  minSeq ≤ h.lastCommitNonce ∧
-  CommitGateInvariant h
+-- ============================================================================
+-- 4. Canonical Durable Boot Serialization & Non-Tautological Boot Soundness
+--    (`CRIT-02`, `MED-01`, Blueprint v3 §4.3)
+-- ============================================================================
 
-theorem boot_deserialization_soundness (h : KernelStateHeader) (expectedChainId minSeq : Nat)
-    (hv : verifyBootHeader h expectedChainId minSeq) :
-    CommitGateInvariant h ∧ h.chainId = expectedChainId ∧ minSeq ≤ h.lastCommitNonce :=
-  ⟨hv.2.2, hv.1, hv.2.1⟩
+/-- Complete persisted boot state record modeling `MANIFEST.current` + `delta_<s>.bin` +
+    `state_<s>.bin` (`TurnstileRegistry` + `pop_replay_nonces` + `slashed_accounts`). -/
+structure DurableBootRecord where
+  chainId : Nat
+  shardId : Nat
+  height : Nat
+  epoch : Nat
+  view : Nat
+  epochPhase : EpochPhase
+  freezeState : SafetyFreezeState
+  supply : SupplyLedger
+  expressBalancesSum : Nat
+  shieldedTotalLocked : Nat
+  activePools : List ShieldedPoolTurnstile
+  drainingPools : List DrainingPoolEntry
+  nextPoolId : Nat
+  mstRootSum : Nat
+  bftParams : BftParams
+  otsWindow : OtsWindow
+  lastCommitNonce : Nat
+  popUsedReceipts : List Nat
+  slashedValidators : List Nat
+  unbondedValidators : List Nat
+  deriving Repr, DecidableEq
+
+private def encodeBool (b : Bool) : Nat := if b then 1 else 0
+
+private def decodeBool : Nat → Option Bool
+  | 0 => some false
+  | 1 => some true
+  | _ => none
+
+private def encodeNatList (xs : List Nat) : List Nat :=
+  xs.length :: xs
+
+private def takeExact : Nat → List Nat → Option (List Nat × List Nat)
+  | 0, rest => some ([], rest)
+  | _ + 1, [] => none
+  | n + 1, x :: rest =>
+    match takeExact n rest with
+    | none => none
+    | some (ys, tail) => some (x :: ys, tail)
+
+private def decodeNatList : List Nat → Option (List Nat × List Nat)
+  | [] => none
+  | len :: rest => takeExact len rest
+
+private theorem takeExact_append (xs rest : List Nat) :
+    takeExact xs.length (xs ++ rest) = some (xs, rest) := by
+  induction xs with
+  | nil => rfl
+  | cons x tl ih =>
+    simp only [List.length_cons, List.cons_append, takeExact, ih]
+
+private theorem decodeNatList_encodeNatList (xs rest : List Nat) :
+    decodeNatList (encodeNatList xs ++ rest) = some (xs, rest) := by
+  simp only [encodeNatList, List.cons_append, decodeNatList]
+  exact takeExact_append xs rest
+
+private def encodeActivePool (p : ShieldedPoolTurnstile) : List Nat :=
+  [ p.poolId, p.locked, p.lockedAtEpochStart, p.withdrawnThisEpoch,
+    p.totalDeposited, p.totalWithdrawn, p.supplyCap, p.spdzEpoch, encodeBool p.drainOnly ]
+
+private def decodeActivePool : List Nat → Option (ShieldedPoolTurnstile × List Nat)
+  | pid :: lck :: lStart :: wEp :: tDep :: tWd :: cap :: sEp :: dBit :: rest =>
+    match decodeBool dBit with
+    | none => none
+    | some drainOnly =>
+      some ({ poolId := pid
+              locked := lck
+              lockedAtEpochStart := lStart
+              withdrawnThisEpoch := wEp
+              totalDeposited := tDep
+              totalWithdrawn := tWd
+              supplyCap := cap
+              spdzEpoch := sEp
+              drainOnly := drainOnly }, rest)
+  | _ => none
+
+private theorem decodeActivePool_encodeActivePool (p : ShieldedPoolTurnstile) (rest : List Nat) :
+    decodeActivePool (encodeActivePool p ++ rest) = some (p, rest) := by
+  cases p with
+  | mk pid lck lStart wEp tDep tWd cap sEp dOnly =>
+    cases dOnly <;> rfl
+
+private def encodeActivePoolsBody : List ShieldedPoolTurnstile → List Nat
+  | [] => []
+  | p :: ps => encodeActivePool p ++ encodeActivePoolsBody ps
+
+private def decodeActivePoolsBody : Nat → List Nat → Option (List ShieldedPoolTurnstile × List Nat)
+  | 0, rest => some ([], rest)
+  | n + 1, bytes =>
+    match decodeActivePool bytes with
+    | none => none
+    | some (p, rest1) =>
+      match decodeActivePoolsBody n rest1 with
+      | none => none
+      | some (ps, tail) => some (p :: ps, tail)
+
+private theorem decodeActivePoolsBody_encode (ps : List ShieldedPoolTurnstile) (rest : List Nat) :
+    decodeActivePoolsBody ps.length (encodeActivePoolsBody ps ++ rest) = some (ps, rest) := by
+  induction ps with
+  | nil => rfl
+  | cons p tl ih =>
+    simp only [List.length_cons, encodeActivePoolsBody, List.append_assoc, decodeActivePoolsBody]
+    rw [decodeActivePool_encodeActivePool p (encodeActivePoolsBody tl ++ rest)]
+    simp only [ih]
+
+private def encodeActivePools (ps : List ShieldedPoolTurnstile) : List Nat :=
+  ps.length :: encodeActivePoolsBody ps
+
+private def decodeActivePools : List Nat → Option (List ShieldedPoolTurnstile × List Nat)
+  | [] => none
+  | len :: rest => decodeActivePoolsBody len rest
+
+private theorem decodeActivePools_encode (ps : List ShieldedPoolTurnstile) (rest : List Nat) :
+    decodeActivePools (encodeActivePools ps ++ rest) = some (ps, rest) := by
+  simp only [encodeActivePools, List.cons_append, decodeActivePools]
+  exact decodeActivePoolsBody_encode ps rest
+
+private def encodeDrainingPool (d : DrainingPoolEntry) : List Nat :=
+  [ d.poolId, d.locked, d.totalDeposited, d.totalWithdrawn, d.supplyCap ]
+
+private def decodeDrainingPool : List Nat → Option (DrainingPoolEntry × List Nat)
+  | pid :: lck :: tDep :: tWd :: cap :: rest =>
+    some ({ poolId := pid
+            locked := lck
+            totalDeposited := tDep
+            totalWithdrawn := tWd
+            supplyCap := cap }, rest)
+  | _ => none
+
+private def encodeDrainingPoolsBody : List DrainingPoolEntry → List Nat
+  | [] => []
+  | d :: ds => encodeDrainingPool d ++ encodeDrainingPoolsBody ds
+
+private def decodeDrainingPoolsBody : Nat → List Nat → Option (List DrainingPoolEntry × List Nat)
+  | 0, rest => some ([], rest)
+  | n + 1, bytes =>
+    match decodeDrainingPool bytes with
+    | none => none
+    | some (d, rest1) =>
+      match decodeDrainingPoolsBody n rest1 with
+      | none => none
+      | some (ds, tail) => some (d :: ds, tail)
+
+private theorem decodeDrainingPoolsBody_encode (ds : List DrainingPoolEntry) (rest : List Nat) :
+    decodeDrainingPoolsBody ds.length (encodeDrainingPoolsBody ds ++ rest) = some (ds, rest) := by
+  induction ds with
+  | nil => rfl
+  | cons d tl ih =>
+    cases d with
+    | mk pid lck tDep tWd cap =>
+      simp only [List.length_cons, encodeDrainingPoolsBody, encodeDrainingPool,
+        List.cons_append, List.nil_append, decodeDrainingPoolsBody,
+        decodeDrainingPool]
+      rw [ih]
+
+private def encodeDrainingPools (ds : List DrainingPoolEntry) : List Nat :=
+  ds.length :: encodeDrainingPoolsBody ds
+
+private def decodeDrainingPools : List Nat → Option (List DrainingPoolEntry × List Nat)
+  | [] => none
+  | len :: rest => decodeDrainingPoolsBody len rest
+
+private theorem decodeDrainingPools_encode (ds : List DrainingPoolEntry) (rest : List Nat) :
+    decodeDrainingPools (encodeDrainingPools ds ++ rest) = some (ds, rest) := by
+  simp only [encodeDrainingPools, List.cons_append, decodeDrainingPools]
+  exact decodeDrainingPoolsBody_encode ds rest
+
+private def encodeEpochPhase : EpochPhase → List Nat
+  | .active e => [0, e, 0]
+  | .resharingDrain e1 e2 => [1, e1, e2]
+
+private def decodeEpochPhase : List Nat → Option (EpochPhase × List Nat)
+  | 0 :: e :: 0 :: rest => some (.active e, rest)
+  | 1 :: e1 :: e2 :: rest => some (.resharingDrain e1 e2, rest)
+  | _ => none
+
+private def encodeFreezeState : SafetyFreezeState → List Nat
+  | .active => [0, 0]
+  | .frozen d => [1, d]
+
+private def decodeFreezeState : List Nat → Option (SafetyFreezeState × List Nat)
+  | 0 :: 0 :: rest => some (.active, rest)
+  | 1 :: d :: rest => some (.frozen d, rest)
+  | _ => none
+
+private def encodeOptNat : Option Nat → List Nat
+  | none => [0, 0]
+  | some v => [1, v]
+
+private def decodeOptNat : List Nat → Option (Option Nat × List Nat)
+  | 0 :: 0 :: rest => some (none, rest)
+  | 1 :: v :: rest => some (some v, rest)
+  | _ => none
+
+/-- Canonical deterministic encoding of a complete [`DurableBootRecord`]. -/
+def encodeBootRecord (r : DurableBootRecord) : List Nat :=
+  [ r.chainId, r.shardId, r.height, r.epoch, r.view ] ++
+  encodeEpochPhase r.epochPhase ++
+  encodeFreezeState r.freezeState ++
+  [ r.supply.totalMinted, r.supply.circulatingSupply, r.supply.totalBurned,
+    r.supply.totalBonded, r.supply.liquidSupply ] ++
+  encodeOptNat r.supply.lastMintedEpoch ++
+  [ r.expressBalancesSum, r.shieldedTotalLocked, r.nextPoolId, r.mstRootSum,
+    r.bftParams.committeeSize, r.bftParams.maxFaults, r.bftParams.threshold,
+    r.otsWindow.hwm, r.otsWindow.window, r.lastCommitNonce ] ++
+  encodeActivePools r.activePools ++
+  encodeDrainingPools r.drainingPools ++
+  encodeNatList r.popUsedReceipts ++
+  encodeNatList r.slashedValidators ++
+  encodeNatList r.unbondedValidators
+
+/-- Strict canonical decoder for [`DurableBootRecord`] that rejects truncated,
+    malformed, or trailing-byte streams (`rest ≠ []`). -/
+def decodeBootRecord (bytes : List Nat) : Option DurableBootRecord :=
+  match bytes with
+  | chainId :: shardId :: height :: epoch :: view :: r1 =>
+    match decodeEpochPhase r1 with
+    | none => none
+    | some (epPhase, r2) =>
+      match decodeFreezeState r2 with
+      | none => none
+      | some (frz, r3) =>
+        match r3 with
+        | tMint :: circ :: tBurn :: tBond :: liq :: r4 =>
+          match decodeOptNat r4 with
+          | none => none
+          | some (lastMintEp, r5) =>
+            match r5 with
+            | exprSum :: shLocked :: nextPid :: mstSum :: nComm :: fMax :: tThr ::
+              oHwm :: oWin :: commitNonce :: r6 =>
+              match decodeActivePools r6 with
+              | none => none
+              | some (actPools, r7) =>
+                match decodeDrainingPools r7 with
+                | none => none
+                | some (drPools, r8) =>
+                  match decodeNatList r8 with
+                  | none => none
+                  | some (popRecs, r9) =>
+                    match decodeNatList r9 with
+                    | none => none
+                    | some (slashed, r10) =>
+                      match decodeNatList r10 with
+                      | some (unbonded, []) =>
+                        some {
+                          chainId := chainId
+                          shardId := shardId
+                          height := height
+                          epoch := epoch
+                          view := view
+                          epochPhase := epPhase
+                          freezeState := frz
+                          supply := {
+                            totalMinted := tMint
+                            circulatingSupply := circ
+                            totalBurned := tBurn
+                            totalBonded := tBond
+                            liquidSupply := liq
+                            lastMintedEpoch := lastMintEp
+                          }
+                          expressBalancesSum := exprSum
+                          shieldedTotalLocked := shLocked
+                          activePools := actPools
+                          drainingPools := drPools
+                          nextPoolId := nextPid
+                          mstRootSum := mstSum
+                          bftParams := {
+                            committeeSize := nComm
+                            maxFaults := fMax
+                            threshold := tThr
+                          }
+                          otsWindow := { hwm := oHwm, window := oWin }
+                          lastCommitNonce := commitNonce
+                          popUsedReceipts := popRecs
+                          slashedValidators := slashed
+                          unbondedValidators := unbonded
+                        }
+                      | _ => none
+            | _ => none
+        | _ => none
+  | _ => none
+
+private theorem decodeBootRecord_encodeBootRecord_tail (r : DurableBootRecord) (extra : List Nat) :
+    decodeBootRecord (encodeBootRecord r ++ extra) =
+      if extra.isEmpty then some r else none := by
+  cases r with
+  | mk chainId shardId height epoch view epPhase frz sup exprSum shLocked actPools drPools
+       nextPid mstSum bftP otsW commitNonce popRecs slashed unbonded =>
+    cases sup with
+    | mk tMint circ tBurn tBond liq lastMintEp =>
+      cases bftP with
+      | mk nComm fMax tThr =>
+        cases otsW with
+        | mk oHwm oWin =>
+          unfold encodeBootRecord decodeBootRecord
+          cases epPhase <;> cases frz <;> cases lastMintEp <;>
+            simp only [encodeEpochPhase, encodeFreezeState, encodeOptNat,
+              List.append_assoc, List.cons_append, List.nil_append,
+              decodeEpochPhase, decodeFreezeState, decodeOptNat] <;>
+            (rw [decodeActivePools_encode]; dsimp only;
+             rw [decodeDrainingPools_encode]; dsimp only;
+             rw [decodeNatList_encodeNatList]; dsimp only;
+             rw [decodeNatList_encodeNatList]; dsimp only;
+             rw [decodeNatList_encodeNatList];
+             cases extra <;> rfl)
+
+/-- Theorem (`boot_encode_decode_roundtrip`, `MED-01`):
+    Canonical encoding and strict decoding of [`DurableBootRecord`] is an exact lossless
+    roundtrip (preserving header, active pools, draining pools, PoP replay nonces, and
+    slashed validators) AND strictly rejects ANY non-empty trailing byte suffix. -/
+theorem boot_encode_decode_roundtrip (r : DurableBootRecord) :
+    decodeBootRecord (encodeBootRecord r) = some r ∧
+    ∀ extra : List Nat, extra ≠ [] → decodeBootRecord (encodeBootRecord r ++ extra) = none := by
+  constructor
+  · have h := decodeBootRecord_encodeBootRecord_tail r []
+    simpa using h
+  · intro extra hne
+    have h := decodeBootRecord_encodeBootRecord_tail r extra
+    cases extra with
+    | nil => exact False.elim (hne rfl)
+    | cons _ _ => simpa using h
+
+private def activePoolValidBool (p : ShieldedPoolTurnstile) : Bool :=
+  (p.totalWithdrawn + p.locked == p.totalDeposited) &&
+  decide (p.locked ≤ p.supplyCap) &&
+  (p.drainOnly == false)
+
+private def drainingPoolValidBool (d : DrainingPoolEntry) : Bool :=
+  (d.totalWithdrawn + d.locked == d.totalDeposited) &&
+  decide (d.locked ≤ d.supplyCap)
+
+private def epochPhaseValidBool (ep : Nat) : EpochPhase → Bool
+  | .active e => e == ep
+  | .resharingDrain e1 e2 => (e1 == ep) && (e2 == ep + 1)
+
+/-- Executable boot restoration and invariant verifier matching Rust
+    `DurableKernel::open_or_genesis` + `KernelEngine::from_verified_boot_state` (`CRIT-02`,
+    `MED-01`).
+
+    Strictly parses canonical bytes, checks `chainId`, `minSeq`, `BftParams`, global supply
+    conservation, epoch ceiling, active & draining `TurnstileRegistry` solvency and locked
+    total equality (`sumActiveLocked + sumDrainingLocked == shieldedTotalLocked`), MST sum
+    equality, OTS window bound, epoch phase consistency, and slash-before-unbond disjointness. -/
+def restoreVerifiedBootState (raw : List Nat) (expectedChainId minSeq : Nat)
+    (otsHistory : List Nat) : Option KernelStateHeader :=
+  match decodeBootRecord raw with
+  | none => none
+  | some r =>
+    let ok :=
+      (r.chainId == expectedChainId) &&
+      decide (minSeq ≤ r.lastCommitNonce) &&
+      r.bftParams.isValid &&
+      (r.supply.circulatingSupply + r.supply.totalBurned == r.supply.totalMinted) &&
+      (r.supply.liquidSupply + r.supply.totalBonded == r.supply.circulatingSupply) &&
+      decide (r.supply.totalMinted ≤ maxCumulativeSupplyAtEpoch r.epoch) &&
+      decide (r.activePools.length ≤ MAX_ACTIVE_POOLS) &&
+      (sumActiveLocked r.activePools + sumDrainingLocked r.drainingPools == r.shieldedTotalLocked) &&
+      (r.expressBalancesSum + r.shieldedTotalLocked == r.supply.liquidSupply) &&
+      (r.mstRootSum == r.expressBalancesSum) &&
+      r.activePools.all activePoolValidBool &&
+      r.drainingPools.all drainingPoolValidBool &&
+      epochPhaseValidBool r.epoch r.epochPhase &&
+      decide (r.otsWindow.window < POW64_OTS) &&
+      r.unbondedValidators.all (fun v => !r.slashedValidators.contains v)
+    if !ok then none
+    else
+      some {
+        chainId := r.chainId
+        shardId := r.shardId
+        height := r.height
+        epoch := r.epoch
+        view := r.view
+        epochPhase := r.epochPhase
+        freezeState := r.freezeState
+        ledger := {
+          supply := r.supply
+          expressBalancesSum := r.expressBalancesSum
+          activePools := r.activePools
+          drainingPools := r.drainingPools
+          nextPoolId := r.nextPoolId
+          epoch := r.epoch
+        }
+        mstRootSum := r.mstRootSum
+        lockState := {
+          committedHeight := r.height
+          committedTag := 0
+          hasLock := false
+          lockedHeight := 0
+          lockedView := 0
+          lockedTag := 0
+        }
+        bftParams := r.bftParams
+        otsWindow := r.otsWindow
+        otsSpentHistory := otsHistory
+        lastCommitNonce := r.lastCommitNonce
+        popUsedReceipts := r.popUsedReceipts
+        slashedValidators := r.slashedValidators
+        unbondedValidators := r.unbondedValidators
+        ckptDirtyPending := false
+      }
+
+/-- Non-tautological Boot Deserialization Soundness Theorem (`CRIT-02`, `MED-01`):
+    Whenever `restoreVerifiedBootState raw expectedChainId minSeq otsHistory = some st`
+    (with tracked OTS history), the restored `KernelStateHeader` provably satisfies ALL 10
+    `CommitGateInvariant` properties, exact `expectedChainId`, `minSeq ≤ lastCommitNonce`,
+    and exact `TurnstileRegistry` + Express conservation against `supply.liquidSupply`! -/
+theorem boot_deserialization_soundness (raw : List Nat) (expectedChainId minSeq : Nat)
+    (otsHistory : List Nat) (st : KernelStateHeader)
+    (hots : st.otsWindow.Tracks otsHistory)
+    (hrest : restoreVerifiedBootState raw expectedChainId minSeq otsHistory = some st) :
+    CommitGateInvariant st ∧
+    st.chainId = expectedChainId ∧
+    minSeq ≤ st.lastCommitNonce ∧
+    sumActiveLocked st.ledger.activePools + sumDrainingLocked st.ledger.drainingPools +
+      st.ledger.expressBalancesSum = st.ledger.supply.liquidSupply := by
+  unfold restoreVerifiedBootState at hrest
+  cases hdec : decodeBootRecord raw with
+  | none => rw [hdec] at hrest; cases hrest
+  | some r =>
+    rw [hdec] at hrest
+    dsimp only at hrest
+    split at hrest
+    · cases hrest
+    · rename_i hok_not
+      injection hrest with hEq; subst hEq
+      have hok :
+          ((r.chainId == expectedChainId) &&
+            decide (minSeq ≤ r.lastCommitNonce) &&
+            r.bftParams.isValid &&
+            (r.supply.circulatingSupply + r.supply.totalBurned == r.supply.totalMinted) &&
+            (r.supply.liquidSupply + r.supply.totalBonded == r.supply.circulatingSupply) &&
+            decide (r.supply.totalMinted ≤ maxCumulativeSupplyAtEpoch r.epoch) &&
+            decide (r.activePools.length ≤ MAX_ACTIVE_POOLS) &&
+            (sumActiveLocked r.activePools + sumDrainingLocked r.drainingPools == r.shieldedTotalLocked) &&
+            (r.expressBalancesSum + r.shieldedTotalLocked == r.supply.liquidSupply) &&
+            (r.mstRootSum == r.expressBalancesSum) &&
+            r.activePools.all activePoolValidBool &&
+            r.drainingPools.all drainingPoolValidBool &&
+            epochPhaseValidBool r.epoch r.epochPhase &&
+            decide (r.otsWindow.window < POW64_OTS) &&
+            r.unbondedValidators.all (fun v => !r.slashedValidators.contains v)) = true := by
+        cases hc :
+            ((r.chainId == expectedChainId) &&
+              decide (minSeq ≤ r.lastCommitNonce) &&
+              r.bftParams.isValid &&
+              (r.supply.circulatingSupply + r.supply.totalBurned == r.supply.totalMinted) &&
+              (r.supply.liquidSupply + r.supply.totalBonded == r.supply.circulatingSupply) &&
+              decide (r.supply.totalMinted ≤ maxCumulativeSupplyAtEpoch r.epoch) &&
+              decide (r.activePools.length ≤ MAX_ACTIVE_POOLS) &&
+              (sumActiveLocked r.activePools + sumDrainingLocked r.drainingPools == r.shieldedTotalLocked) &&
+              (r.expressBalancesSum + r.shieldedTotalLocked == r.supply.liquidSupply) &&
+              (r.mstRootSum == r.expressBalancesSum) &&
+              r.activePools.all activePoolValidBool &&
+              r.drainingPools.all drainingPoolValidBool &&
+              epochPhaseValidBool r.epoch r.epochPhase &&
+              decide (r.otsWindow.window < POW64_OTS) &&
+              r.unbondedValidators.all (fun v => !r.slashedValidators.contains v))
+        · exact False.elim (hok_not (by rw [hc]; rfl))
+        · rfl
+      simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hok
+      rcases hok with
+        ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hchain, hseq⟩, hbft⟩, hcirc⟩, hliq⟩, hcap⟩, hplen⟩, hsh⟩, hcons⟩, hmst⟩,
+          hactAll⟩, hdrAll⟩, hphaseB⟩, hwin⟩, hunbAll⟩
+      have hactValid : ∀ p ∈ r.activePools, p.Valid := by
+        intro p hp
+        have hb := List.all_eq_true.mp hactAll p hp
+        unfold activePoolValidBool at hb
+        simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hb
+        exact ⟨hb.1.1, hb.1.2, hb.2⟩
+      have hdrValid : ∀ d ∈ r.drainingPools, d.Valid := by
+        intro d hd
+        have hb := List.all_eq_true.mp hdrAll d hd
+        unfold drainingPoolValidBool at hb
+        simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hb
+        exact ⟨hb.1, hb.2⟩
+      have hphaseP :
+          match r.epochPhase with
+          | .active e => e = r.epoch
+          | .resharingDrain e1 e2 => e1 = r.epoch ∧ e2 = r.epoch + 1 := by
+        cases hph : r.epochPhase with
+        | active e =>
+          rw [hph] at hphaseB
+          unfold epochPhaseValidBool at hphaseB
+          exact beq_iff_eq.mp hphaseB
+        | resharingDrain e1 e2 =>
+          rw [hph] at hphaseB
+          unfold epochPhaseValidBool at hphaseB
+          simp only [Bool.and_eq_true, beq_iff_eq] at hphaseB
+          exact hphaseB
+      have hsu : ∀ v ∈ r.unbondedValidators, v ∉ r.slashedValidators := by
+        intro v hv hvs
+        have hb := List.all_eq_true.mp hunbAll v hv
+        have hcont : r.slashedValidators.contains v = true := List.contains_iff_mem.mpr hvs
+        rw [hcont] at hb
+        cases hb
+      have hledValid : ValidInvariant {
+          supply := r.supply
+          expressBalancesSum := r.expressBalancesSum
+          activePools := r.activePools
+          drainingPools := r.drainingPools
+          nextPoolId := r.nextPoolId
+          epoch := r.epoch } :=
+        ⟨⟨⟨hcirc, hliq⟩, hcap⟩, hplen, by dsimp only; omega, hactValid, hdrValid⟩
+      have hlockValid : LockState.Valid {
+          committedHeight := r.height
+          committedTag := 0
+          hasLock := false
+          lockedHeight := 0
+          lockedView := 0
+          lockedTag := 0 } := by
+        intro hc; cases hc
+      refine ⟨⟨hledValid, hmst, rfl, hbft, hlockValid, hots, hphaseP, hsu,
+        Nat.le_refl _, hwin, fun d hd => (hdrValid d hd).1⟩, hchain, hseq, by dsimp only; omega⟩
+
+/-- Theorem (`wiped_turnstile_boot_rejected`, `CRIT-02` formal closure):
+    Any boot record whose `TurnstileRegistry` (`activePools`, `drainingPools`) was wiped to
+    empty while `shieldedTotalLocked > 0` is PROVABLY REJECTED (`none`) by
+    `restoreVerifiedBootState`! -/
+theorem wiped_turnstile_boot_rejected (r : DurableBootRecord)
+    (expectedChainId minSeq : Nat) (otsHistory : List Nat)
+    (hshielded : r.shieldedTotalLocked > 0) :
+    restoreVerifiedBootState
+      (encodeBootRecord { r with activePools := [], drainingPools := [] })
+      expectedChainId minSeq otsHistory = none := by
+  unfold restoreVerifiedBootState
+  rw [(boot_encode_decode_roundtrip { r with activePools := [], drainingPools := [] }).1]
+  have hneq : (sumActiveLocked [] + sumDrainingLocked [] == r.shieldedTotalLocked) = false := by
+    simp only [sumActiveLocked, sumDrainingLocked, Nat.add_zero]
+    exact beq_false_of_ne (by omega)
+  simp [hneq]
 
 end VernamKernel.CommitGate

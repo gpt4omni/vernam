@@ -10,14 +10,17 @@
 
 #![forbid(unsafe_code)]
 
+mod fs_guard;
+
 pub mod durable_kernel;
 pub mod ots_wal;
 
 pub use durable_kernel::{BootSyncGate, DurableKernel, PersistError, RotatingManifestKey};
-pub use ots_wal::{OneTimeOtsLeaf, OtsWalStore};
+pub use ots_wal::{NEST_OTS_HWM_FILE, NEST_OTS_WAL_FILE, OneTimeOtsLeaf, OtsWalStore};
 
 // Safe read-only / input DTO re-exports ONLY (NEVER KernelEngine or StagedKernelCommit!).
 pub use vernam_kernel::commit_gate::{
-    BootMode, EpochBarrierAction, EpochPhase, KernelStateHeader, SafetyFreezeState, WaveProposal,
+    AuthenticatedShieldWithdraw, BootMode, EpochBarrierAction, EpochPhase, KernelStateHeader,
+    SafetyFreezeState, ShieldDepositTx, ShieldWithdrawTx, WaveProposal,
 };
 pub use vernam_kernel::shard_ledger::{AccountId, CreateAndFundAccount, ExpressTx};
