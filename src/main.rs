@@ -83,6 +83,7 @@ use vernam_rs::mpc_vm::{
 };
 use vernam_rs::oblivious_shuffle::{
     AuthenticatedLedgerState, DealerShuffleSecret, ObliviousEpochMixer, ShuffleMaskCorrelation,
+    TurboBeaverBank,
 };
 use vernam_rs::otp::{FRAME_BYTES, PadPage, WalPadBook, open_frame, seal_frame};
 #[cfg(feature = "agi")]
@@ -136,10 +137,11 @@ use vernam_rs::tokenomics::{
     OneTimeAuditKey, SHARD_MAX_FEE_MULTIPLIER, ShardDynamicFeeMarket, SlashingOffense,
     TokenomicsEngine, VERN_PER_VRNM,
 };
+use vernam_rs::simd_field::Field8x;
 use vernam_rs::turbo_crypto::run_turbo_crypto_bench;
 use vernam_rs::turbo_express::run_turbo_express_bench;
-use vernam_rs::turbo_shielded::{
-    TurboBeaverBank, run_symmetric_shielded_bench, run_turbo_shielded_bench,
+use vernam_rs::turbo_spdz::{
+    SpdzBeaverReservoir, SpdzTransferGroup8x, TurboSpdzCommittee, execute_parallel_spdz_transfers,
 };
 use vernam_rs::uss_it::{UssMessageLimbs, UssParams, UssVerifierKeyStore, UssWalBook};
 use vernam_rs::validator_daemon::{
@@ -3875,12 +3877,8 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         te.express_tps, te.total_txs, te.blocks, te.elapsed_secs, te.ms_per_block
     );
 
-    let ts = run_turbo_shielded_bench();
-    println!("=== 3. Turbo Shielded Lane (Beaver Squares + Star + Schwartz-Zippel RLC) ===");
-    println!("{ts}\n");
-
     let dm = run_distributed_mpc_bench(100).expect("4-daemon real-TCP MPC bench");
-    println!("=== 4. Split-Share 4-Daemon Real-TCP Shielded IT-MPC (1 Share / Server) ===");
+    println!("=== 3. Split-Share 4-Daemon Real-TCP Shielded IT-MPC (1 Share / Server) ===");
     println!(
         "  4-Daemon TCP Shielded  : {:>9.0} tx/s (avg={:.3} ms, p50={:.3} ms, p99={:.3} ms, PSS={:.3} ms, {} B/tx)\n",
         dm.tps,
@@ -3892,8 +3890,9 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     );
 
     let report = run_speed_benchmarks();
-    println!("=== 5. Baseline Fast Engine Comparison (v0.3 BIP-152 Compact Relay) ===");
+    println!("=== 4. Baseline Fast Engine Comparison (v0.3 BIP-152 Compact Relay) ===");
     println!("{report}");
+    println!("Note: Dishonest-majority (N-1)-of-N SPDZ Track B benchmark is available via `vrnm hyper-bench`.");
     Ok(())
 }
 
@@ -4084,12 +4083,41 @@ fn cmd_v2_demo() -> Result<(), String> {
         ext.distinct_16bit_bigrams
     );
 
-    // 2. Symmetric Blinded Sender+Recipient IT-MPC (132 openings, 67 RLC checks, 2 RTTs)
-    println!("[2/5] Symmetric Blinded Sender+Recipient IT-MPC (BeaverStar32, 2 RTTs)");
-    let sym = run_symmetric_shielded_bench();
+    // 2. Dishonest-Majority (N-1)-of-N SPDZ IT-MPC Shielded Transfers (52-bit range proofs)
+    println!("[2/5] Dishonest-Majority (N-1)-of-N SPDZ IT-MPC Shielded Transfers (3-of-4, 52-bit)");
+    let spdz_committee =
+        TurboSpdzCommittee::new(4, 52).map_err(|e| format!("turbo spdz init: {e}"))?;
+    let spdz_groups = 16usize; // 16 * 8 = 128 full 52-bit SPDZ shielded transfers
+    let spdz_reservoir = SpdzBeaverReservoir::generate_for_tx_groups(&spdz_committee, spdz_groups);
+    let init_s = [50_000_000_000u64; 8];
+    let amts = [123_456_789u64; 8];
+    let mut s_bals: Vec<_> = (0..spdz_groups)
+        .map(|_| spdz_committee.deal_wire8x(&Field8x::from_u128_array(init_s.map(|x| x as u128))))
+        .collect();
+    let mut r_bals: Vec<_> = (0..spdz_groups)
+        .map(|_| spdz_committee.deal_wire8x(&Field8x::ZERO))
+        .collect();
+    let tx_groups: Vec<_> = (0..spdz_groups)
+        .map(|_| SpdzTransferGroup8x::prepare(&spdz_committee, amts, init_s))
+        .collect();
+    let spdz_gamma = random_nonzero_field_elem();
+    let t_spdz = Instant::now();
+    let spdz_done = execute_parallel_spdz_transfers(
+        &spdz_committee,
+        &spdz_reservoir,
+        &mut s_bals,
+        &mut r_bals,
+        &tx_groups,
+        spdz_gamma,
+    )
+    .map_err(|e| format!("spdz shielded transfers failed: {e}"))?;
+    let spdz_elapsed = t_spdz.elapsed().as_secs_f64().max(1e-9);
+    let spdz_tps = (spdz_done as f64) / spdz_elapsed;
+    assert_eq!(s_bals[0].open_values_unverified()[0], (init_s[0] - amts[0]) as u128);
+    assert_eq!(r_bals[0].open_values_unverified()[0], amts[0] as u128);
     println!(
-        "  Symmetric blinded TPS  : {:.0} tx/s ({} cross-bucket txs in {:.4} s; {} openings, 67 RLC checks)\n",
-        sym.symmetric_tps, sym.total_txs, sym.elapsed_secs, sym.openings_per_tx
+        "  Dishonest-maj SPDZ TPS : {:.0} tx/s ({} 52-bit 3-of-4 SPDZ txs in {:.4} s; MAC+range PASS)\n",
+        spdz_tps, spdz_done, spdz_elapsed
     );
 
     // 3. Malicious-Secure 3-Hop Waksman-Benes Global Oblivious Shuffle (64 slots)
@@ -4110,7 +4138,7 @@ fn cmd_v2_demo() -> Result<(), String> {
         inv_corrs.push(inv);
     }
     let mixer = ObliviousEpochMixer::new(n, 3).map_err(|e| format!("{e}"))?;
-    let mut bank = TurboBeaverBank::new_for_txs(16);
+    let mut bank = TurboBeaverBank::new(0, 0, 16);
     mixer
         .execute_shuffle(&mut auth_state, fwd_corrs, &dealers, &mut bank)
         .map_err(|e| format!("oblivious shuffle failed: {e}"))?;

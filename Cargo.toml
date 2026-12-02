@@ -11,9 +11,9 @@ members = [
 
 [package]
 name = "vernam-rs"
-version = "5.0.0"
+version = "5.1.0"
 edition = "2024"
-description = "Vernam (VRNM) v5.0 The Vernam Nest: Zero-dependency 5-ring Lean 4-verified microkernel, Cargo-graph sealed persistence, AVX-512IFMA sharded OTP coin, dishonest-majority SPDZ IT-MPC & Adaptive AGI Runtime"
+description = "Vernam (VRNM) v5.1 The Vernam Nest: Zero-dependency 5-ring Lean 4-verified microkernel (61 theorems), Cargo-graph sealed DurableKernel & OtsWalStore, AVX-512IFMA sharded OTP coin, dishonest-majority SPDZ IT-MPC & Adaptive AGI Runtime"
 
 [features]
 default = ["simd", "agi", "mpc-vm", "testnet-http", "bench-sim"]

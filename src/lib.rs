@@ -72,7 +72,6 @@ pub mod testnet_server;
 pub mod tokenomics;
 pub mod turbo_crypto;
 pub mod turbo_express;
-pub mod turbo_shielded;
 pub mod turbo_spdz;
 pub mod uss_it;
 pub mod validator_daemon;

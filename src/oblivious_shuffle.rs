@@ -50,10 +50,530 @@ use crate::field::{
     random_nonzero_field_elem, sub_mod, zeroize_slice, zeroize_u128,
 };
 use crate::keccak::{Sha3_256, ct_eq_32};
-use crate::turbo_shielded::{
-    BeaverSquare, BeaverTriple4, Share4, TurboBeaverBank, TurboLagrange2Of4, TurboShieldedError,
-    random_nonzero_challenge, share4_add, share4_sub,
-};
+
+// ============================================================================
+// Self-Contained (2, 4) Shamir & Beaver Correlated-Randomness Primitives
+// ============================================================================
+
+/// Stack-allocated `(2, 4)` Shamir share tuple `[P(1), P(2), P(3), P(4)]` (64 bytes = 1 cache line).
+pub type Share4 = [u128; 4];
+
+/// Errors returned by the `(2, 4)` Shamir helper and [`TurboBeaverBank`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TurboShieldedError {
+    /// Invalid configuration or protocol parameter.
+    InvalidParameters(&'static str),
+    /// Field element is outside canonical range `[0, PRIME_P)`.
+    FieldElementOutOfRange,
+    /// `(2, 4)` Shamir shares failed dual degree-1 Lagrange parity verification.
+    InconsistentShares,
+    /// Offline [`TurboBeaverBank`] lacks enough single-use [`BeaverSquare`] pairs.
+    BeaverSquaresExhausted { needed: usize, available: usize },
+    /// Offline [`TurboBeaverBank`] lacks enough single-use [`BeaverTriple4`] triples.
+    BeaverTriplesExhausted { needed: usize, available: usize },
+    /// Beaver sacrifice check failed on offline correlated randomness (`HIGH-10`).
+    BeaverSacrificeFailed,
+}
+
+impl fmt::Display for TurboShieldedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl std::error::Error for TurboShieldedError {}
+
+/// Sample one uniform non-zero challenge scalar in `[1, PRIME_P)` from OS entropy.
+#[inline]
+pub fn random_nonzero_challenge() -> u128 {
+    random_nonzero_field_elem()
+}
+
+/// Stack-only local share addition `[x] + [y]`.
+#[inline(always)]
+pub const fn share4_add(x: &Share4, y: &Share4) -> Share4 {
+    [
+        add_mod(x[0], y[0]),
+        add_mod(x[1], y[1]),
+        add_mod(x[2], y[2]),
+        add_mod(x[3], y[3]),
+    ]
+}
+
+/// Stack-only local share subtraction `[x] - [y]`.
+#[inline(always)]
+pub const fn share4_sub(x: &Share4, y: &Share4) -> Share4 {
+    [
+        sub_mod(x[0], y[0]),
+        sub_mod(x[1], y[1]),
+        sub_mod(x[2], y[2]),
+        sub_mod(x[3], y[3]),
+    ]
+}
+
+/// Stack-only `(2, 4)` Shamir evaluator, dual-parity verifier, and reconstructor over
+/// `F_(2^127 - 1)` at evaluation points `x = 1, 2, 3, 4` (`f = 1` honest-majority privacy).
+///
+/// Enforces degree-1 polynomials (`t = 2`, `N = 4`) via TWO independent parity equations:
+/// `2*y2 - y1 == y3 (mod P)` AND `2*y3 - y2 == y4 (mod P)`.
+pub struct TurboLagrange2Of4;
+
+impl TurboLagrange2Of4 {
+    /// Evaluate degree-1 Shamir polynomial `c0 + c1*x (mod P)` at `x = 1, 2, 3, 4`.
+    #[inline(always)]
+    pub const fn eval_poly_deg1(c0: u128, c1: u128) -> Share4 {
+        let y1 = add_mod(c0, c1);
+        let y2 = add_mod(y1, c1);
+        let y3 = add_mod(y2, c1);
+        let y4 = add_mod(y3, c1);
+        [y1, y2, y3, y4]
+    }
+
+    /// Split a canonical field secret in `[0, PRIME_P)` into a stack-allocated `(2, 4)` [`Share4`].
+    #[inline]
+    pub fn split_secret(secret: u128) -> Result<Share4, TurboShieldedError> {
+        if secret >= PRIME_P {
+            return Err(TurboShieldedError::FieldElementOutOfRange);
+        }
+        let mut r = [0u128; 1];
+        fill_random_field_elems(&mut r);
+        let shares = Self::eval_poly_deg1(secret, r[0]);
+        zeroize_u128_slice(&mut r);
+        Ok(shares)
+    }
+
+    /// Verify all 4 shares are `< PRIME_P` and satisfy BOTH degree-1 parity identities:
+    /// `2*y2 - y1 == y3 (mod P)` AND `2*y3 - y2 == y4 (mod P)`.
+    #[inline(always)]
+    pub const fn verify_degree1(shares: &Share4) -> Result<(), TurboShieldedError> {
+        if shares[0] >= PRIME_P
+            || shares[1] >= PRIME_P
+            || shares[2] >= PRIME_P
+            || shares[3] >= PRIME_P
+        {
+            return Err(TurboShieldedError::FieldElementOutOfRange);
+        }
+        let expected_y3 = sub_mod(add_mod(shares[1], shares[1]), shares[0]);
+        let expected_y4 = sub_mod(add_mod(shares[2], shares[2]), shares[1]);
+        if expected_y3 != shares[2] || expected_y4 != shares[3] {
+            return Err(TurboShieldedError::InconsistentShares);
+        }
+        Ok(())
+    }
+
+    /// Reconstruct `P(0) = 2*y1 - y2 (mod P)` without verifying parity.
+    #[inline(always)]
+    pub const fn reconstruct_unchecked(shares: &Share4) -> u128 {
+        sub_mod(add_mod(shares[0], shares[0]), shares[1])
+    }
+
+    /// Dual-parity verify and reconstruct `P(0)`.
+    #[inline(always)]
+    pub const fn reconstruct_and_verify(shares: &Share4) -> Result<u128, TurboShieldedError> {
+        if let Err(e) = Self::verify_degree1(shares) {
+            return Err(e);
+        }
+        Ok(Self::reconstruct_unchecked(shares))
+    }
+
+    /// Dual-parity verify and reconstruct `[x] - [a]` directly, checking canonical `< PRIME_P`
+    /// bounds on `x`.
+    #[inline(always)]
+    const fn open_diff(x: &Share4, a: &Share4) -> Result<u128, TurboShieldedError> {
+        if x[0] >= PRIME_P || x[1] >= PRIME_P || x[2] >= PRIME_P || x[3] >= PRIME_P {
+            return Err(TurboShieldedError::FieldElementOutOfRange);
+        }
+        let d0 = sub_mod(x[0], a[0]);
+        let d1 = sub_mod(x[1], a[1]);
+        let d2 = sub_mod(x[2], a[2]);
+        let d3 = sub_mod(x[3], a[3]);
+        let expected_d2 = sub_mod(add_mod(d1, d1), d0);
+        let expected_d3 = sub_mod(add_mod(d2, d2), d1);
+        if expected_d2 != d2 || expected_d3 != d3 {
+            return Err(TurboShieldedError::InconsistentShares);
+        }
+        Ok(sub_mod(add_mod(d0, d0), d1))
+    }
+}
+
+/// Strictly single-use stack-allocated `(2, 4)` **Beaver Square Pair** `([a], [a^2])`.
+///
+/// Move-only (no `Copy`/`Clone`) and volatile-zeroized on `Drop`.
+#[repr(C, align(64))]
+pub struct BeaverSquare {
+    a: Share4,
+    a_sq: Share4,
+}
+
+impl fmt::Debug for BeaverSquare {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BeaverSquare")
+            .field("shares", &"<redacted>")
+            .finish()
+    }
+}
+
+impl BeaverSquare {
+    /// Shares of uniform mask `a`.
+    #[inline(always)]
+    pub fn a(&self) -> &Share4 {
+        &self.a
+    }
+
+    /// Shares of `a^2 mod PRIME_P`.
+    #[inline(always)]
+    pub fn a_sq(&self) -> &Share4 {
+        &self.a_sq
+    }
+
+    #[inline(always)]
+    fn wipe_in_place_nofence(&mut self) {
+        zeroize_share4_nofence(&mut self.a);
+        zeroize_share4_nofence(&mut self.a_sq);
+    }
+}
+
+impl Drop for BeaverSquare {
+    fn drop(&mut self) {
+        self.wipe_in_place_nofence();
+        vernam_mem::scrub_fence();
+    }
+}
+
+/// Strictly single-use stack-allocated `(2, 4)` **Beaver Triple** `([a], [b], [c])` with
+/// `c = a * b (mod PRIME_P)`.
+///
+/// Move-only (no `Copy`/`Clone`) and volatile-zeroized on `Drop`.
+#[repr(C, align(64))]
+pub struct BeaverTriple4 {
+    a: Share4,
+    b: Share4,
+    c: Share4,
+}
+
+impl fmt::Debug for BeaverTriple4 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BeaverTriple4")
+            .field("shares", &"<redacted>")
+            .finish()
+    }
+}
+
+impl BeaverTriple4 {
+    /// Shares of `a`.
+    #[inline(always)]
+    pub fn a(&self) -> &Share4 {
+        &self.a
+    }
+
+    /// Shares of `b`.
+    #[inline(always)]
+    pub fn b(&self) -> &Share4 {
+        &self.b
+    }
+
+    /// Shares of `c = a * b mod PRIME_P`.
+    #[inline(always)]
+    pub fn c(&self) -> &Share4 {
+        &self.c
+    }
+
+    #[inline(always)]
+    fn wipe_in_place_nofence(&mut self) {
+        zeroize_share4_nofence(&mut self.a);
+        zeroize_share4_nofence(&mut self.b);
+        zeroize_share4_nofence(&mut self.c);
+    }
+}
+
+impl Drop for BeaverTriple4 {
+    fn drop(&mut self) {
+        self.wipe_in_place_nofence();
+        vernam_mem::scrub_fence();
+    }
+}
+
+/// Beaver sacrifice verification for a `(2, 4)` [`BeaverSquare`] (`HIGH-10`).
+fn verify_beaver_square_sacrifice(
+    main: &BeaverSquare,
+    mut sac: BeaverSquare,
+    alpha: u128,
+) -> Result<(), TurboShieldedError> {
+    if alpha == 0 || alpha >= PRIME_P {
+        sac.wipe_in_place_nofence();
+        vernam_mem::scrub_fence();
+        return Err(TurboShieldedError::InvalidParameters(
+            "sacrifice challenge alpha must be in [1, PRIME_P)",
+        ));
+    }
+    let scaled_a = [
+        mul_mod(alpha, main.a[0]),
+        mul_mod(alpha, main.a[1]),
+        mul_mod(alpha, main.a[2]),
+        mul_mod(alpha, main.a[3]),
+    ];
+    let d = match TurboLagrange2Of4::open_diff(&scaled_a, &sac.a) {
+        Ok(v) => v,
+        Err(e) => {
+            sac.wipe_in_place_nofence();
+            vernam_mem::scrub_fence();
+            return Err(e);
+        }
+    };
+    let alpha_sq = mul_mod(alpha, alpha);
+    let two_d = add_mod(d, d);
+    let d_sq = mul_mod(d, d);
+    let mut delta = [0u128; 4];
+    for i in 0..4 {
+        let lhs = mul_mod(alpha_sq, main.a_sq[i]);
+        let rhs = add_mod(add_mod(sac.a_sq[i], mul_mod(two_d, sac.a[i])), d_sq);
+        delta[i] = sub_mod(lhs, rhs);
+    }
+    sac.wipe_in_place_nofence();
+    vernam_mem::scrub_fence();
+    let opened = TurboLagrange2Of4::reconstruct_and_verify(&delta)?;
+    zeroize_share4(&mut delta);
+    if opened != 0 {
+        return Err(TurboShieldedError::BeaverSacrificeFailed);
+    }
+    Ok(())
+}
+
+/// Beaver sacrifice verification for a `(2, 4)` [`BeaverTriple4`] (`HIGH-10`).
+fn verify_beaver_triple_sacrifice(
+    main: &BeaverTriple4,
+    mut sac: BeaverTriple4,
+    alpha: u128,
+) -> Result<(), TurboShieldedError> {
+    if alpha == 0 || alpha >= PRIME_P {
+        sac.wipe_in_place_nofence();
+        vernam_mem::scrub_fence();
+        return Err(TurboShieldedError::InvalidParameters(
+            "sacrifice challenge alpha must be in [1, PRIME_P)",
+        ));
+    }
+    let scaled_a = [
+        mul_mod(alpha, main.a[0]),
+        mul_mod(alpha, main.a[1]),
+        mul_mod(alpha, main.a[2]),
+        mul_mod(alpha, main.a[3]),
+    ];
+    let rho = match TurboLagrange2Of4::open_diff(&scaled_a, &sac.a) {
+        Ok(v) => v,
+        Err(e) => {
+            sac.wipe_in_place_nofence();
+            vernam_mem::scrub_fence();
+            return Err(e);
+        }
+    };
+    let sigma = match TurboLagrange2Of4::open_diff(&main.b, &sac.b) {
+        Ok(v) => v,
+        Err(e) => {
+            sac.wipe_in_place_nofence();
+            vernam_mem::scrub_fence();
+            return Err(e);
+        }
+    };
+    let rho_sigma = mul_mod(rho, sigma);
+    let mut delta = [0u128; 4];
+    for i in 0..4 {
+        let lhs = mul_mod(alpha, main.c[i]);
+        let rhs = add_mod(
+            add_mod(sac.c[i], mul_mod(rho, sac.b[i])),
+            add_mod(mul_mod(sigma, sac.a[i]), rho_sigma),
+        );
+        delta[i] = sub_mod(lhs, rhs);
+    }
+    sac.wipe_in_place_nofence();
+    vernam_mem::scrub_fence();
+    let opened = TurboLagrange2Of4::reconstruct_and_verify(&delta)?;
+    zeroize_share4(&mut delta);
+    if opened != 0 {
+        return Err(TurboShieldedError::BeaverSacrificeFailed);
+    }
+    Ok(())
+}
+
+/// Generate `count` fresh Beaver-sacrificed [`BeaverSquare`] pairs into `out` using OS entropy.
+fn generate_squares_into(out: &mut Vec<BeaverSquare>, count: usize) {
+    const BATCH: usize = 512;
+    let mut entropy = [0u128; BATCH * 6];
+    let mut remaining = count;
+    while remaining > 0 {
+        let take = remaining.min(BATCH);
+        let slice = &mut entropy[..take * 6];
+        fill_random_field_elems(slice);
+        let alpha = random_nonzero_challenge();
+        for chunk in slice.chunks_exact(6) {
+            let mut a0 = chunk[0];
+            let mut sq0 = mul_mod(a0, a0);
+            let main = BeaverSquare {
+                a: TurboLagrange2Of4::eval_poly_deg1(a0, chunk[1]),
+                a_sq: TurboLagrange2Of4::eval_poly_deg1(sq0, chunk[2]),
+            };
+            zeroize_u128(&mut a0);
+            zeroize_u128(&mut sq0);
+
+            let mut sa0 = chunk[3];
+            let mut ssq0 = mul_mod(sa0, sa0);
+            let sac = BeaverSquare {
+                a: TurboLagrange2Of4::eval_poly_deg1(sa0, chunk[4]),
+                a_sq: TurboLagrange2Of4::eval_poly_deg1(ssq0, chunk[5]),
+            };
+            zeroize_u128(&mut sa0);
+            zeroize_u128(&mut ssq0);
+
+            verify_beaver_square_sacrifice(&main, sac, alpha)
+                .expect("locally generated Beaver square must pass sacrifice");
+            out.push(main);
+        }
+        remaining -= take;
+    }
+    zeroize_u128_slice(&mut entropy);
+}
+
+/// Generate `count` fresh Beaver-sacrificed [`BeaverTriple4`] triples into `out` using OS entropy.
+fn generate_triples_into(out: &mut Vec<BeaverTriple4>, count: usize) {
+    const BATCH: usize = 256;
+    let mut entropy = [0u128; BATCH * 10];
+    let mut remaining = count;
+    while remaining > 0 {
+        let take = remaining.min(BATCH);
+        let slice = &mut entropy[..take * 10];
+        fill_random_field_elems(slice);
+        let alpha = random_nonzero_challenge();
+        for chunk in slice.chunks_exact(10) {
+            let mut a0 = chunk[0];
+            let mut b0 = chunk[1];
+            let mut c0 = mul_mod(a0, b0);
+            let main = BeaverTriple4 {
+                a: TurboLagrange2Of4::eval_poly_deg1(a0, chunk[2]),
+                b: TurboLagrange2Of4::eval_poly_deg1(b0, chunk[3]),
+                c: TurboLagrange2Of4::eval_poly_deg1(c0, chunk[4]),
+            };
+            zeroize_u128(&mut a0);
+            zeroize_u128(&mut b0);
+            zeroize_u128(&mut c0);
+
+            let mut sa0 = chunk[5];
+            let mut sb0 = chunk[6];
+            let mut sc0 = mul_mod(sa0, sb0);
+            let sac = BeaverTriple4 {
+                a: TurboLagrange2Of4::eval_poly_deg1(sa0, chunk[7]),
+                b: TurboLagrange2Of4::eval_poly_deg1(sb0, chunk[8]),
+                c: TurboLagrange2Of4::eval_poly_deg1(sc0, chunk[9]),
+            };
+            zeroize_u128(&mut sa0);
+            zeroize_u128(&mut sb0);
+            zeroize_u128(&mut sc0);
+
+            verify_beaver_triple_sacrifice(&main, sac, alpha)
+                .expect("locally generated Beaver triple must pass sacrifice");
+            out.push(main);
+        }
+        remaining -= take;
+    }
+    zeroize_u128_slice(&mut entropy);
+}
+
+/// Offline correlated-randomness factory storing single-use [`BeaverSquare`] pairs and
+/// [`BeaverTriple4`] triples for the oblivious epoch shuffle.
+///
+/// Redacts all secret material in `Debug` and volatile-zeroizes all unconsumed entries on `Drop`.
+pub struct TurboBeaverBank {
+    squares: Vec<BeaverSquare>,
+    triples: Vec<BeaverTriple4>,
+}
+
+impl fmt::Debug for TurboBeaverBank {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TurboBeaverBank")
+            .field("available_squares", &self.available_squares())
+            .field("available_triples", &self.available_triples())
+            .field("material", &"<redacted>")
+            .finish()
+    }
+}
+
+impl TurboBeaverBank {
+    /// Create an empty bank.
+    pub fn empty() -> Self {
+        Self {
+            squares: Vec::new(),
+            triples: Vec::new(),
+        }
+    }
+
+    /// Pre-generate explicit counts of [`BeaverSquare`] pairs and [`BeaverTriple4`] triples.
+    pub fn new(num_squares: usize, _unused_stars: usize, num_triples: usize) -> Self {
+        let mut bank = Self::empty();
+        bank.refill_squares(num_squares);
+        bank.refill_triples(num_triples);
+        bank
+    }
+
+    /// Pre-generate `count` fresh single-use [`BeaverSquare`] pairs.
+    pub fn refill_squares(&mut self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        self.squares.reserve(count);
+        generate_squares_into(&mut self.squares, count);
+    }
+
+    /// Pre-generate `count` fresh single-use [`BeaverTriple4`] triples.
+    pub fn refill_triples(&mut self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        self.triples.reserve(count);
+        generate_triples_into(&mut self.triples, count);
+    }
+
+    /// Number of unused [`BeaverSquare`] pairs remaining.
+    #[inline]
+    pub fn available_squares(&self) -> usize {
+        self.squares.len()
+    }
+
+    /// Number of unused [`BeaverTriple4`] triples remaining.
+    #[inline]
+    pub fn available_triples(&self) -> usize {
+        self.triples.len()
+    }
+
+    /// Pop one single-use [`BeaverSquare`] from the bank.
+    pub fn pop_square(&mut self) -> Result<BeaverSquare, TurboShieldedError> {
+        self.squares
+            .pop()
+            .ok_or(TurboShieldedError::BeaverSquaresExhausted {
+                needed: 1,
+                available: 0,
+            })
+    }
+
+    /// Pop one single-use [`BeaverTriple4`] from the bank.
+    pub fn pop_triple(&mut self) -> Result<BeaverTriple4, TurboShieldedError> {
+        self.triples
+            .pop()
+            .ok_or(TurboShieldedError::BeaverTriplesExhausted {
+                needed: 1,
+                available: 0,
+            })
+    }
+}
+
+impl Drop for TurboBeaverBank {
+    fn drop(&mut self) {
+        for sq in &mut self.squares {
+            sq.wipe_in_place_nofence();
+        }
+        for tr in &mut self.triples {
+            tr.wipe_in_place_nofence();
+        }
+        vernam_mem::scrub_fence();
+    }
+}
 
 // ============================================================================
 // Errors
@@ -106,38 +626,33 @@ impl From<TurboShieldedError> for ObliviousShuffleError {
 #[inline(always)]
 fn zeroize_share4_nofence(s: &mut Share4) {
     for elem in s.iter_mut() {
-        // SAFETY: `elem` is a valid mutable reference to an initialized `u128`.
-        unsafe { std::ptr::write_volatile(elem, 0u128) };
+        vernam_mem::volatile_zero_u128_unscoped(elem);
     }
 }
 
 #[inline(always)]
 fn zeroize_share4(s: &mut Share4) {
-    zeroize_share4_nofence(s);
-    compiler_fence(Ordering::SeqCst);
+    vernam_mem::volatile_zero_u128_slice(s);
 }
 
 fn zeroize_share4_slice(slice: &mut [Share4]) {
     for s in slice.iter_mut() {
         zeroize_share4_nofence(s);
     }
-    compiler_fence(Ordering::SeqCst);
+    vernam_mem::scrub_fence();
 }
 
 fn zeroize_u128_slice(slice: &mut [u128]) {
-    for elem in slice.iter_mut() {
-        // SAFETY: `elem` is a valid mutable reference to an initialized `u128`.
-        unsafe { std::ptr::write_volatile(elem, 0u128) };
-    }
-    compiler_fence(Ordering::SeqCst);
+    vernam_mem::volatile_zero_u128_slice(slice);
 }
 
+#[inline(never)]
 fn zeroize_usize_slice(slice: &mut [usize]) {
     for elem in slice.iter_mut() {
-        // SAFETY: `elem` is a valid mutable reference to an initialized `usize`.
-        unsafe { std::ptr::write_volatile(elem, 0usize) };
+        *elem = std::hint::black_box(0usize);
     }
-    compiler_fence(Ordering::SeqCst);
+    let _ = std::hint::black_box(slice.as_ptr());
+    vernam_mem::scrub_fence();
 }
 
 fn fill_random_field_elems(out: &mut [u128]) {
