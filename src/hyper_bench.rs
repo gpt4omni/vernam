@@ -113,22 +113,22 @@ impl HyperBenchmarkReport {
         let c2_batch = self.tcp_wan_100ms.total_txs_committed
             / self.tcp_wan_100ms.total_waves_committed.max(1);
         format!(
-            "=== VERNAM (VRNM) v4.7 HONEST BENCHMARK (0 External Crates | SIMD: {} | {} Threads) ===\n\
-             [A1] L1 Per-Sender Keyed SHA3-256 Auth Execution (In-Memory Microbench, {} Shards, 32 KiB/shard L1d-hot; NOT WOTS+/USS):\n\
-             \x20    Per-Sender TPS  : {:>15.0} TPS exec | {:>12.0} TPS prep+exec (in-memory) ({} txs in {:.4} s; aligned prep/sign: {:.4} s; no network/disk/Merkle)\n\
-             [A2] L1 Proposer-Batch-Sealed Execution (In-Memory Microbench, {} Shards, 32 KiB/shard L1d-hot, Registered Batch MAC Only):\n\
-             \x20    Batch-Sealed TPS: {:>15.0} TPS exec | {:>12.0} TPS prep+exec (in-memory) ({} txs in {:.4} s; aligned prep/sign: {:.4} s; no per-sender sigs)\n\
-             [B]  L1 Shielded Dishonest-Majority ({}-of-{}) SPDZ IT-MPC (In-Process Shared-Mem, {}-bit Amount-Only Privacy, No Recipient Bucket/Sender Auth):\n\
-             \x20    Shielded SPDZ   : {:>15.0} TPS online-only | {:>10.0} TPS prep+online (simulated dealer prep: {:.4} s; 0 network RTTs)\n\
-             \x20    SPDZ MAC Checks : {:>15.0} checks/s (L1/L2-cached repeated wave MAC loop, not fresh wire stream)\n\
-             [C1] 4-Validator (13-Thread) Single-Process Multi-Socket 2-Phase BFT Pipelined TCP (127.0.0.1, B={}, W={}, {} waves, Prepare+Commit QC + Follower Commit ACK):\n\
+            "=== VERNAM (VRNM) v5.1 (The Vernam Nest) HONEST BENCHMARK (0 External Crates | SIMD: {} | {} Threads) ===\n\
+             [A1] L1 Per-Sender Keyed SHA3-256 Auth Execution (In-Memory RAM Microbench, {} Shards, 32 KiB/shard L1d-hot; Symmetric PRF, NOT WOTS+/USS):\n\
+             \x20    Per-Sender TPS  : {:>15.0} TPS exec | {:>12.0} TPS prep+exec (in-memory) ({} txs in {:.4} s; aligned prep/sign: {:.4} s; no network/disk/fsync/Merkle)\n\
+             [A2] L1 Proposer-Batch-Sealed Execution (In-Memory RAM Microbench, {} Shards, 32 KiB/shard L1d-hot; Batch Mode-A MAC Only, NOT WOTS+/USS):\n\
+             \x20    Batch-Sealed TPS: {:>15.0} TPS exec | {:>12.0} TPS prep+exec (in-memory) ({} txs in {:.4} s; aligned prep/sign: {:.4} s; no per-sender sigs/disk/fsync)\n\
+             [B]  L1 Shielded Dishonest-Majority ({}-of-{}) SPDZ MPC (In-Process Shared-Mem, Simulated Trusted Dealer, {}-bit Amount-Only Privacy, No Recipient Bucket/Sender Auth):\n\
+             \x20    Shielded SPDZ   : {:>15.0} TPS online-only | {:>10.0} TPS prep+online (simulated dealer prep: {:.4} s; 0 network RTTs, no disk/fsync)\n\
+             \x20    SPDZ MAC Checks : {:>15.0} checks/s (rotating ~16 MiB fresh buffers + distinct gamma + black_box; in-memory, 0 network RTTs)\n\
+             [C1] 4-Validator (13-Thread) Single-Process Multi-Socket 2-Phase BFT Pipelined TCP (127.0.0.1 Loopback, B={}, W={}, {} waves; Symmetric Auth, NOT WOTS+/USS, No Disk/fsync):\n\
              \x20    Honest Wall TPS : {:>15.0} TPS | p50 finality: {:.3} ms | {:.2} B/tx total wire ({:.2} B/tx per-link) | {:.1} Mbps agg\n\
-             [C2] 4-Validator (13-Thread) Single-Process 2-Phase BFT TCP + 100ms User-Space Delay Queue (B={}, W={}, {} waves, Matched Config; Loopback Delay Queue, Not Real WAN TCP/netem):\n\
+             [C2] 4-Validator (13-Thread) Single-Process 2-Phase BFT TCP + 100ms User-Space Delay Queue (B={}, W={}, {} waves, Matched Config; Emulated Loopback Delay Queue, Not Real WAN TCP/netem):\n\
              \x20    Honest Wall TPS : {:>15.0} TPS | delay RTT: {} ms | p50 finality: {:.2} ms (full 2-phase + follower ACK) | {:.2} B/tx total wire | {:.1} Mbps agg\n\
-             [D]  Parallel Owned-Object Fast Path (Single-Node In-Memory, Non-Consensus, 8 x 1-Shard Clusters, Multi-Round Zero-Sum Transfers, Isolated Owner Keys):\n\
-             \x20    Fast-Path TPS   : {:>15.0} TPS exec | {:>12.0} TPS pre-sign+exec | avg/round exec: {:.1} us (avg/round pre-sign: {:.1} us; 0 consensus/network)\n\
-             [E]  Fractal Geo-Shard Mesh (1,024-Acct Netting + RS(8,12) Merkle DA + Analytical NIC Budget Calculator):\n\
-             \x20    Homomorphic Net : {:.1}x wire compression (176B header + exact 20B/delta)\n\
+             [D]  Parallel Owned-Object Fast Path (Single-Node In-Memory RAM, Non-Consensus, 8 x 1-Shard Clusters, Multi-Round Zero-Sum Transfers; Symmetric Owner Tags, NOT WOTS+/USS):\n\
+             \x20    Fast-Path TPS   : {:>15.0} TPS exec | {:>12.0} TPS pre-sign+exec | avg/round exec: {:.1} us (avg/round pre-sign: {:.1} us; 0 consensus/network/disk/fsync)\n\
+             [E]  Fractal Geo-Shard Mesh (Synthetic Hotspot 1,024-Acct Netting + RS(8,12) Merkle DA + Analytical NIC Budget Calculator):\n\
+             \x20    Homomorphic Net : {:.1}x wire compression (synthetic hotspot: 16,384 txs over 1,024 accts; 176B header + exact 20B/delta)\n\
              \x20    RS(8,12) DA     : encode {:.1} MB/s | verified decode+re-encode {:.1} MB/s\n\
              \x20    ANALYTICAL Linear Scaling Budget (NOT MEASURED WAN TPS; {} shards x {:.0} single-shard loopback-delay 2-phase TCP TPS):\n\
              \x20      Linear Calc   : {:>15.0} TPS (analytical product only; real multi-shard WAN requires multi-host/tc netem)\n\
@@ -428,47 +428,76 @@ pub fn bench_spdz_dishonest_majority(num_parties: usize, range_bits: usize) -> (
     let gamma = random_nonzero_field_elem();
 
     let t0 = Instant::now();
-    let done = execute_parallel_spdz_transfers(
-        &committee,
-        &reservoir,
-        &mut s_bals,
-        &mut r_bals,
-        &groups,
-        gamma,
-    )
-    .expect("parallel 52-bit SPDZ transfers must verify");
+    let done = std::hint::black_box(
+        execute_parallel_spdz_transfers(
+            &committee,
+            &reservoir,
+            &mut s_bals,
+            &mut r_bals,
+            &groups,
+            gamma,
+        )
+        .expect("parallel 52-bit SPDZ transfers must verify"),
+    );
     let elapsed_tx = t0.elapsed().as_secs_f64().max(1e-9);
     let transfer_tps = (done as f64) / elapsed_tx;
 
-    let wave_groups = 1_024usize;
-    let mut vals = Vec::with_capacity(wave_groups);
-    let mut party_macs: Vec<Vec<Field8x>> = (0..num_parties)
-        .map(|_| Vec::with_capacity(wave_groups))
-        .collect();
-    for i in 0..wave_groups {
-        let v = Field8x::splat(1000 + i as u128);
-        let w = committee.deal_wire8x(&v);
-        vals.push(v);
-        for p in 0..num_parties {
-            party_macs[p].push(w.mac[p]);
+    // BENCH-03: Rotate across `num_bufs = 8` distinct buffers of `wave_groups = 2_048` Field8x
+    // entries (~15.7 MiB total for N=4, exceeding L1d and L2 caches) with fresh per-iteration
+    // `gamma` challenges and `std::hint::black_box` barriers so we measure streaming MAC
+    // verification rather than an L1/L2-hot repeated 128 KiB slice.
+    let num_bufs = 8usize;
+    let wave_groups = 2_048usize;
+    let mut val_bufs: Vec<Vec<Field8x>> = Vec::with_capacity(num_bufs);
+    let mut mac_bufs: Vec<Vec<Vec<Field8x>>> = Vec::with_capacity(num_bufs);
+    for b in 0..num_bufs {
+        let mut vals = Vec::with_capacity(wave_groups);
+        let mut party_macs: Vec<Vec<Field8x>> = (0..num_parties)
+            .map(|_| Vec::with_capacity(wave_groups))
+            .collect();
+        for i in 0..wave_groups {
+            let v = Field8x::splat(1000 + (b * wave_groups + i) as u128);
+            let w = committee.deal_wire8x(&v);
+            vals.push(v);
+            for p in 0..num_parties {
+                party_macs[p].push(w.mac[p]);
+            }
         }
+        val_bufs.push(vals);
+        mac_bufs.push(party_macs);
     }
 
     let threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
         .min(16);
-    let iters = 16usize;
+    let iters = 8usize;
+    let gammas: Vec<u128> = (0..(threads * iters))
+        .map(|_| random_nonzero_field_elem())
+        .collect();
     let t1 = Instant::now();
     let total_checks: usize = std::thread::scope(|sc| {
         let mut hs = Vec::with_capacity(threads);
-        for _ in 0..threads {
-            hs.push(sc.spawn(|| {
+        for tid in 0..threads {
+            let comm_ref = &committee;
+            let vb_ref = &val_bufs;
+            let mb_ref = &mac_bufs;
+            let g_ref = &gammas;
+            hs.push(sc.spawn(move || {
                 let mut acc = 0usize;
-                for _ in 0..iters {
-                    acc += verify_spdz_wave_macs_soa(&committee, &vals, &party_macs, gamma).unwrap();
+                for iter in 0..iters {
+                    let buf_idx = (tid + iter) % num_bufs;
+                    let g = g_ref[tid * iters + iter];
+                    let checked = verify_spdz_wave_macs_soa(
+                        comm_ref,
+                        std::hint::black_box(&vb_ref[buf_idx]),
+                        std::hint::black_box(&mb_ref[buf_idx]),
+                        std::hint::black_box(g),
+                    )
+                    .unwrap();
+                    acc += std::hint::black_box(checked);
                 }
-                acc
+                std::hint::black_box(acc)
             }));
         }
         hs.into_iter().map(|h| h.join().unwrap()).sum()
@@ -506,7 +535,7 @@ pub fn run_wan_sol_benchmark() -> (PipelinedTcpReport, PipelinedTcpReport) {
     (loopback, wan_100ms)
 }
 
-/// Run the complete unified honest Vernam v4.5 Benchmark Suite (`vrnm bench --hyper`).
+/// Run the complete unified honest Vernam v5.1 (The Vernam Nest) Benchmark Suite (`vrnm bench --hyper`).
 pub fn run_hyper_benchmark() -> HyperBenchmarkReport {
     let host_threads = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -729,12 +758,14 @@ mod tests {
         assert!((rep.tcp_wan_100ms.steady_state_tps - rep.tcp_wan_100ms.wall_tps).abs() < 1e-6);
         assert!(rep.rs_da_decode_verify_mb_per_sec > 0.0);
         assert!(rep.fractal_1024_wan_budget.is_calculated_linear_scaling);
-        assert!(summary.contains("v4.7"));
+        assert!(summary.contains("v5.1 (The Vernam Nest)"));
         assert!(summary.contains("4-Validator (13-Thread)"));
         assert!(summary.contains("ANALYTICAL Linear Scaling Budget (NOT MEASURED WAN TPS"));
         assert!(summary.contains("prep+exec (in-memory)"));
         assert!(summary.contains("prep+online"));
         assert!(summary.contains("pre-sign+exec"));
+        assert!(summary.contains("rotating ~16 MiB fresh buffers"));
+        assert!(summary.contains("synthetic hotspot"));
         assert!(!summary.contains('\u{2014}') && !summary.contains('\u{2013}'));
     }
 }

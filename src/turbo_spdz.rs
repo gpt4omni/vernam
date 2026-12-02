@@ -28,15 +28,19 @@
 //! dealer preprocessing with distributed DKG + OT/MASCOT/LowGear offline preprocessing.
 
 use std::fmt;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+use vernam_mem::{
+    ct_eq_bytes_barrier, volatile_zero_bytes, volatile_zero_u64_slice, volatile_zero_u128,
+    volatile_zero_u128_slice,
+};
+use vernam_primitives::field::{PRIME_P, add_mod, ct_eq_u128, mul_mod, reduce, sub_mod};
+use vernam_primitives::keccak256::Sha3_256;
+use vernam_primitives::spdz::EpochTaintLatch;
 
 use crate::ct_hardening::ct_nonzero_or_one;
-use crate::field::{
-    PRIME_P, add_mod, ct_eq_u128, fill_os_random, mul_mod, random_field_elem,
-    random_nonzero_field_elem, reduce, sub_mod, zeroize_slice, zeroize_u128,
-};
-use crate::keccak::{Sha3_256, ct_eq_32};
+use crate::field::{fill_os_random, random_field_elem, random_nonzero_field_elem};
 use crate::simd_field::{Field8x, add_mod_8x, fma_mod_8x, mul_mod_8x, sub_mod_8x};
 
 #[cfg(target_arch = "x86_64")]
@@ -132,6 +136,16 @@ impl SpdzWire8x {
     }
 }
 
+impl fmt::Debug for SpdzWire8x {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SpdzWire8x")
+            .field("num_parties", &self.val.len())
+            .field("val", &"<redacted>")
+            .field("mac", &"<redacted>")
+            .finish()
+    }
+}
+
 impl Drop for SpdzWire8x {
     fn drop(&mut self) {
         for v in &mut self.val {
@@ -144,23 +158,157 @@ impl Drop for SpdzWire8x {
 }
 
 /// Pre-sacrificed single-use 8-lane SPDZ Beaver Square Pair `([a], [a^2])` for 8 parallel transfers.
+///
+/// MED-14: Carries a private committee-bound `sacrifice_seal` stamped ONLY by
+/// [`TurboSpdzCommittee::sacrifice_verify_square8x`]. Unsacrificed, cross-committee, or tampered
+/// squares are rejected by [`verify_and_apply_spdz_group8x`].
 pub struct SpdzBeaverSquare8x {
     pub a: SpdzWire8x,
     pub a_sq: SpdzWire8x,
+    sacrifice_seal: OnceLock<[u8; 32]>,
+}
+
+impl SpdzBeaverSquare8x {
+    /// Construct an explicitly UNSACRIFICED 8-lane Beaver square (`is_sacrificed() == false`).
+    pub fn from_unverified(a: SpdzWire8x, a_sq: SpdzWire8x) -> Self {
+        Self {
+            a,
+            a_sq,
+            sacrifice_seal: OnceLock::new(),
+        }
+    }
+
+    /// Returns `true` iff this square carries a sacrifice seal (full tamper & committee-binding
+    /// check is enforced via [`TurboSpdzCommittee::verify_square8x_sacrificed`]).
+    #[inline]
+    pub fn is_sacrificed(&self) -> bool {
+        self.sacrifice_seal.get().is_some()
+    }
+}
+
+impl fmt::Debug for SpdzBeaverSquare8x {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SpdzBeaverSquare8x")
+            .field("num_parties", &self.a.len_parties())
+            .field("sacrificed", &self.sacrifice_seal.get().is_some())
+            .field("shares", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for SpdzBeaverSquare8x {
+    fn drop(&mut self) {
+        if let Some(seal) = self.sacrifice_seal.get_mut() {
+            volatile_zero_bytes(seal);
+        }
+    }
+}
+
+/// Sealed typestate wrapper for a sacrifice-verified [`SpdzBeaverSquare8x`] (MED-14).
+#[must_use = "SacrificedBeaverSquare8x is single-use"]
+pub struct SacrificedBeaverSquare8x {
+    inner: SpdzBeaverSquare8x,
+}
+
+impl SacrificedBeaverSquare8x {
+    #[inline]
+    pub fn into_inner(self) -> SpdzBeaverSquare8x {
+        self.inner
+    }
+}
+
+impl fmt::Debug for SacrificedBeaverSquare8x {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SacrificedBeaverSquare8x")
+            .field("num_parties", &self.inner.a.len_parties())
+            .field("shares", &"<redacted>")
+            .finish()
+    }
 }
 
 /// Pre-sacrificed single-use 8-lane SPDZ Beaver Multiplication Triple `([a], [b], [c = a*b])`.
+///
+/// MED-14: Carries a private committee-bound `sacrifice_seal` stamped ONLY by
+/// [`TurboSpdzCommittee::sacrifice_verify_triple8x`]. Unsacrificed, cross-committee, or tampered
+/// triples are rejected by [`verify_and_apply_spdz_group8x`].
 pub struct SpdzBeaverTriple8x {
     pub a: SpdzWire8x,
     pub b: SpdzWire8x,
     pub c: SpdzWire8x,
+    sacrifice_seal: OnceLock<[u8; 32]>,
+}
+
+impl SpdzBeaverTriple8x {
+    /// Construct an explicitly UNSACRIFICED 8-lane Beaver triple (`is_sacrificed() == false`).
+    pub fn from_unverified(a: SpdzWire8x, b: SpdzWire8x, c: SpdzWire8x) -> Self {
+        Self {
+            a,
+            b,
+            c,
+            sacrifice_seal: OnceLock::new(),
+        }
+    }
+
+    /// Returns `true` iff this triple carries a sacrifice seal (full tamper & committee-binding
+    /// check is enforced via [`TurboSpdzCommittee::verify_triple8x_sacrificed`]).
+    #[inline]
+    pub fn is_sacrificed(&self) -> bool {
+        self.sacrifice_seal.get().is_some()
+    }
+}
+
+impl fmt::Debug for SpdzBeaverTriple8x {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SpdzBeaverTriple8x")
+            .field("num_parties", &self.a.len_parties())
+            .field("sacrificed", &self.sacrifice_seal.get().is_some())
+            .field("shares", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for SpdzBeaverTriple8x {
+    fn drop(&mut self) {
+        if let Some(seal) = self.sacrifice_seal.get_mut() {
+            volatile_zero_bytes(seal);
+        }
+    }
+}
+
+/// Sealed typestate wrapper for a sacrifice-verified [`SpdzBeaverTriple8x`] (MED-14).
+#[must_use = "SacrificedBeaverTriple8x is single-use"]
+pub struct SacrificedBeaverTriple8x {
+    inner: SpdzBeaverTriple8x,
+}
+
+impl SacrificedBeaverTriple8x {
+    #[inline]
+    pub fn into_inner(self) -> SpdzBeaverTriple8x {
+        self.inner
+    }
+}
+
+impl fmt::Debug for SacrificedBeaverTriple8x {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SacrificedBeaverTriple8x")
+            .field("num_parties", &self.inner.a.len_parties())
+            .field("shares", &"<redacted>")
+            .finish()
+    }
+}
+
+impl SpdzWire8x {
+    #[inline]
+    fn len_parties(&self) -> usize {
+        self.val.len()
+    }
 }
 
 /// Cryptographic OS-entropy buffered CSPRNG replacing non-cryptographic `xorshift128+` (C-03).
 ///
 /// Reads 4 KiB blocks directly from OS CSPRNG (`/dev/urandom` / `getrandom`), uses unbiased
-/// rejection sampling into `[0, PRIME_P)`, and volatile-zeroizes all buffered entropy on refill
-/// and `Drop`. Eliminates 1-of-N linear PRNG state inversion completely.
+/// rejection sampling into `[0, PRIME_P)`, and volatile-zeroizes all consumed and buffered
+/// entropy immediately via `vernam_mem` on read, refill, and `Drop` (MED-15).
 struct BufferedOsCsprng {
     buf: [u8; 4096],
     pos: usize,
@@ -177,6 +325,7 @@ impl BufferedOsCsprng {
     }
 
     fn refill(&mut self) {
+        volatile_zero_bytes(&mut self.buf);
         fill_os_random(&mut self.buf);
         self.pos = 0;
     }
@@ -188,8 +337,12 @@ impl BufferedOsCsprng {
         }
         let mut bytes = [0u8; 16];
         bytes.copy_from_slice(&self.buf[self.pos..self.pos + 16]);
+        // MED-15: Volatile-zeroize both the consumed buffer slice and temporary stack copy.
+        volatile_zero_bytes(&mut self.buf[self.pos..self.pos + 16]);
         self.pos += 16;
-        u128::from_le_bytes(bytes)
+        let out = u128::from_le_bytes(bytes);
+        volatile_zero_bytes(&mut bytes);
+        out
     }
 
     /// Unbiased rejection sampling into canonical `[0, PRIME_P)`.
@@ -220,7 +373,9 @@ impl BufferedOsCsprng {
         for lane in &mut arr {
             *lane = self.next_field_elem();
         }
-        Field8x::from_u128_array(arr)
+        let out = Field8x::from_u128_array(arr);
+        volatile_zero_u128_slice(&mut arr);
+        out
     }
 
     #[inline]
@@ -229,13 +384,15 @@ impl BufferedOsCsprng {
         for lane in &mut arr {
             *lane = self.next_nonzero_field_elem();
         }
-        Field8x::from_u128_array(arr)
+        let out = Field8x::from_u128_array(arr);
+        volatile_zero_u128_slice(&mut arr);
+        out
     }
 }
 
 impl Drop for BufferedOsCsprng {
     fn drop(&mut self) {
-        zeroize_slice(&mut self.buf);
+        volatile_zero_bytes(&mut self.buf);
         self.pos = self.buf.len();
     }
 }
@@ -270,16 +427,16 @@ fn commit_reveal_joint_coin(domain: &[u8], num_parties: usize) -> Result<u128, T
         h.update(&(p as u32).to_le_bytes());
         h.update(&r.to_le_bytes());
         h.update(&salt);
-        if !ct_eq_32(&h.finalize(), &commits[p]) {
+        if !ct_eq_bytes_barrier(&h.finalize(), &commits[p]) {
             ok = false;
             break;
         }
         acc = add_mod(acc, r);
     }
-    // L-05: Zeroize all temporary opening values and salts before returning.
+    // L-05 / MED-15: Volatile-zeroize all temporary opening values and salts before returning.
     for (r, salt) in &mut openings {
-        zeroize_u128(r);
-        zeroize_slice(salt);
+        volatile_zero_u128(r);
+        volatile_zero_bytes(salt);
     }
     if !ok {
         return Err(TurboSpdzError::GlobalMacCheckFailed);
@@ -301,7 +458,7 @@ fn commit_and_verify_mac_residuals_8x(
     for (p, sigma) in sigma_per_party.iter().enumerate() {
         let mut salt = [0u8; 32];
         fill_os_random(&mut salt);
-        let arr = sigma.to_u128_array();
+        let mut arr = sigma.to_u128_array();
         let mut h = Sha3_256::new();
         h.update(b"VRNM_TSPDZ_MAC_V1");
         h.update(domain);
@@ -310,6 +467,7 @@ fn commit_and_verify_mac_residuals_8x(
             h.update(&v.to_le_bytes());
         }
         h.update(&salt);
+        volatile_zero_u128_slice(&mut arr);
         commits.push(h.finalize());
         salts.push(salt);
     }
@@ -318,7 +476,7 @@ fn commit_and_verify_mac_residuals_8x(
     let mut residual = Field8x::ZERO;
     let mut ok = true;
     for (p, sigma) in sigma_per_party.iter().enumerate() {
-        let arr = sigma.to_u128_array();
+        let mut arr = sigma.to_u128_array();
         let mut h = Sha3_256::new();
         h.update(b"VRNM_TSPDZ_MAC_V1");
         h.update(domain);
@@ -327,24 +485,33 @@ fn commit_and_verify_mac_residuals_8x(
             h.update(&v.to_le_bytes());
         }
         h.update(&salts[p]);
-        if !ct_eq_32(&h.finalize(), &commits[p]) {
+        volatile_zero_u128_slice(&mut arr);
+        if !ct_eq_bytes_barrier(&h.finalize(), &commits[p]) {
             ok = false;
             break;
         }
         residual = add_mod_8x(&residual, sigma);
     }
-    // L-05: Zeroize all temporary commitment salts before returning.
+    // L-05 / MED-15: Volatile-zeroize all temporary commitment salts before returning.
     for salt in &mut salts {
-        zeroize_slice(salt);
+        volatile_zero_bytes(salt);
     }
     if !ok {
+        residual.zeroize();
         return Err(TurboSpdzError::GlobalMacCheckFailed);
     }
 
-    for &r in &residual.to_u128_array() {
+    let mut res_arr = residual.to_u128_array();
+    residual.zeroize();
+    let mut all_zero = true;
+    for &r in &res_arr {
         if !ct_eq_u128(r, 0) {
-            return Err(TurboSpdzError::GlobalMacCheckFailed);
+            all_zero = false;
         }
+    }
+    volatile_zero_u128_slice(&mut res_arr);
+    if !all_zero {
+        return Err(TurboSpdzError::GlobalMacCheckFailed);
     }
     Ok(())
 }
@@ -353,14 +520,33 @@ fn commit_and_verify_mac_residuals_8x(
 ///
 /// L-04: Never persists plaintext `alpha_global` on the struct; reconstructs it ephemerally
 /// inside offline dealing and volatile-zeroizes immediately.
-/// C-01: Latches `tainted = true` on ANY MAC-check abort and fails closed on all subsequent
-/// openings/verifications until a fresh committee with an independent `alpha` is created.
+/// C-01 / MED-13: Delegates epoch tainting to Ring 0 `vernam_primitives::spdz::EpochTaintLatch`
+/// and fails closed on all subsequent openings/verifications after ANY MAC-check abort.
+/// MED-14: Holds a unique per-committee `seal_key` for Beaver sacrifice sealing and a monotonic
+/// `session_seq` + `domain_nonce` to eliminate commit-then-reveal session-ID collisions.
+/// MED-15: Redacts all secret MAC keys in `Debug` and volatile-zeroizes on `Drop`.
 pub struct TurboSpdzCommittee {
     pub num_parties: usize,
     pub range_bits: usize,
     alpha_shares: Vec<Field8x>,
     alpha_scalars: Vec<u128>,
-    tainted: AtomicBool,
+    latch: EpochTaintLatch,
+    seal_key: [u8; 32],
+    domain_nonce: [u8; 16],
+    session_seq: AtomicU64,
+}
+
+impl fmt::Debug for TurboSpdzCommittee {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TurboSpdzCommittee")
+            .field("num_parties", &self.num_parties)
+            .field("range_bits", &self.range_bits)
+            .field("tainted", &self.is_tainted())
+            .field("alpha_shares", &"<redacted>")
+            .field("alpha_scalars", &"<redacted>")
+            .field("seal_key", &"<redacted>")
+            .finish()
+    }
 }
 
 impl TurboSpdzCommittee {
@@ -389,40 +575,142 @@ impl TurboSpdzCommittee {
         let last = sub_mod(alpha, sum);
         alpha_scalars.push(last);
         alpha_shares.push(Field8x::splat(last));
-        zeroize_u128(&mut alpha);
+        volatile_zero_u128(&mut alpha);
+        volatile_zero_u128(&mut sum);
+
+        let mut seal_key = [0u8; 32];
+        let mut domain_nonce = [0u8; 16];
+        fill_os_random(&mut seal_key);
+        fill_os_random(&mut domain_nonce);
 
         Ok(Self {
             num_parties,
             range_bits,
             alpha_shares,
             alpha_scalars,
-            tainted: AtomicBool::new(false),
+            latch: EpochTaintLatch::new(0, 0),
+            seal_key,
+            domain_nonce,
+            session_seq: AtomicU64::new(1),
         })
+    }
+
+    /// Derive a unique, collision-free 32-byte commit-then-reveal domain transcript for each
+    /// protocol step (MED-14: eliminates static-domain collisions across calls and threads).
+    #[inline]
+    fn next_session_domain(&self, tag: &[u8]) -> [u8; 32] {
+        let seq = self.session_seq.fetch_add(1, Ordering::Relaxed);
+        let mut h = Sha3_256::new();
+        h.update(b"VRNM-TSPDZ-SID-V1");
+        h.update(&self.domain_nonce);
+        h.update(&seq.to_le_bytes());
+        h.update(tag);
+        h.finalize()
+    }
+
+    fn hash_wire8x_into(h: &mut Sha3_256, w: &SpdzWire8x) {
+        h.update(&(w.val.len() as u64).to_le_bytes());
+        for v in &w.val {
+            for &x in &v.l0 {
+                h.update(&x.to_le_bytes());
+            }
+            for &x in &v.l1 {
+                h.update(&x.to_le_bytes());
+            }
+            for &x in &v.l2 {
+                h.update(&x.to_le_bytes());
+            }
+        }
+        h.update(&(w.mac.len() as u64).to_le_bytes());
+        for m in &w.mac {
+            for &x in &m.l0 {
+                h.update(&x.to_le_bytes());
+            }
+            for &x in &m.l1 {
+                h.update(&x.to_le_bytes());
+            }
+            for &x in &m.l2 {
+                h.update(&x.to_le_bytes());
+            }
+        }
+    }
+
+    fn compute_square8x_seal(&self, sq: &SpdzBeaverSquare8x) -> [u8; 32] {
+        let mut h = Sha3_256::new();
+        h.update(b"VRNM-TSPDZ-SQ8X-SAC-SEAL-V1");
+        h.update(&self.seal_key);
+        h.update(&(self.num_parties as u64).to_le_bytes());
+        Self::hash_wire8x_into(&mut h, &sq.a);
+        Self::hash_wire8x_into(&mut h, &sq.a_sq);
+        h.finalize()
+    }
+
+    fn compute_triple8x_seal(&self, tr: &SpdzBeaverTriple8x) -> [u8; 32] {
+        let mut h = Sha3_256::new();
+        h.update(b"VRNM-TSPDZ-TR8X-SAC-SEAL-V1");
+        h.update(&self.seal_key);
+        h.update(&(self.num_parties as u64).to_le_bytes());
+        Self::hash_wire8x_into(&mut h, &tr.a);
+        Self::hash_wire8x_into(&mut h, &tr.b);
+        Self::hash_wire8x_into(&mut h, &tr.c);
+        h.finalize()
+    }
+
+    /// Verify in constant time that `sq` was sacrifice-verified under THIS committee and has
+    /// not been mutated post-sacrifice (MED-14).
+    pub fn verify_square8x_sacrificed(&self, sq: &SpdzBeaverSquare8x) -> bool {
+        let Some(seal) = sq.sacrifice_seal.get() else {
+            return false;
+        };
+        if !sq.a.is_valid_for_parties(self.num_parties)
+            || !sq.a_sq.is_valid_for_parties(self.num_parties)
+        {
+            return false;
+        }
+        let expected = self.compute_square8x_seal(sq);
+        ct_eq_bytes_barrier(seal, &expected)
+    }
+
+    /// Verify in constant time that `tr` was sacrifice-verified under THIS committee and has
+    /// not been mutated post-sacrifice (MED-14).
+    pub fn verify_triple8x_sacrificed(&self, tr: &SpdzBeaverTriple8x) -> bool {
+        let Some(seal) = tr.sacrifice_seal.get() else {
+            return false;
+        };
+        if !tr.a.is_valid_for_parties(self.num_parties)
+            || !tr.b.is_valid_for_parties(self.num_parties)
+            || !tr.c.is_valid_for_parties(self.num_parties)
+        {
+            return false;
+        }
+        let expected = self.compute_triple8x_seal(tr);
+        ct_eq_bytes_barrier(seal, &expected)
     }
 
     /// Returns `true` if this committee's MAC key epoch was poisoned by a MAC check abort (C-01).
     #[inline]
     pub fn is_tainted(&self) -> bool {
-        self.tainted.load(Ordering::Acquire)
+        self.latch.is_tainted()
     }
 
     /// Permanently invalidate this committee's MAC key epoch (C-01).
     #[inline]
     pub fn mark_tainted(&self) {
-        self.tainted.store(true, Ordering::Release);
+        self.latch.taint();
     }
 
     /// Check taint latch, run 2-phase commit-then-reveal MAC residual verification, and
     /// permanently taint this committee on ANY MAC check failure (closing C-01).
     fn verify_mac_residuals_8x(
         &self,
-        domain: &[u8],
+        domain_tag: &[u8],
         sigma_per_party: &[Field8x],
     ) -> Result<(), TurboSpdzError> {
         if self.is_tainted() {
             return Err(TurboSpdzError::GlobalMacCheckFailed);
         }
-        if let Err(e) = commit_and_verify_mac_residuals_8x(domain, sigma_per_party) {
+        let sid_domain = self.next_session_domain(domain_tag);
+        if let Err(e) = commit_and_verify_mac_residuals_8x(&sid_domain, sigma_per_party) {
             self.mark_tainted();
             return Err(e);
         }
@@ -483,51 +771,94 @@ impl TurboSpdzCommittee {
         SpdzWire8x { val, mac }
     }
 
-    /// Checked Beaver Square Pair generation failing closed if this MAC epoch is tainted (`L-05`).
+    /// Generate a raw UNSACRIFICED Beaver Square Pair `([a], [a^2])` failing closed if tainted.
+    ///
+    /// MED-14: Rejected by [`verify_and_apply_spdz_group8x`] until verified by
+    /// [`Self::sacrifice_verify_square8x`].
+    pub fn try_generate_unverified_beaver_square8x(
+        &self,
+    ) -> Result<SpdzBeaverSquare8x, TurboSpdzError> {
+        if self.is_tainted() {
+            return Err(TurboSpdzError::GlobalMacCheckFailed);
+        }
+        let mut rng = BufferedOsCsprng::from_os();
+        Ok(self.generate_unverified_beaver_square8x_with_rng(&mut rng))
+    }
+
+    /// Checked sacrifice-verified Beaver Square Pair generation failing closed if tainted (MED-14).
     pub fn try_generate_beaver_square8x(&self) -> Result<SpdzBeaverSquare8x, TurboSpdzError> {
         if self.is_tainted() {
             return Err(TurboSpdzError::GlobalMacCheckFailed);
         }
         let mut rng = BufferedOsCsprng::from_os();
-        Ok(self.generate_beaver_square8x_with_rng(&mut rng))
+        let sq = self.generate_unverified_beaver_square8x_with_rng(&mut rng);
+        let sac = self.generate_unverified_beaver_square8x_with_rng(&mut rng);
+        let chal = rng.next_nonzero_field_elem();
+        self.sacrifice_verify_square8x(&sq, sac, chal)?;
+        Ok(sq)
     }
 
-    /// Generate a fresh authenticated Beaver Square Pair `([a], [a^2])` for 8 parallel transfers.
-    /// Fails closed if this MAC epoch is tainted (`L-05`).
+    /// Generate a fresh authenticated AND sacrifice-verified Beaver Square Pair `([a], [a^2])`
+    /// for 8 parallel transfers. Fails closed if this MAC epoch is tainted (`L-05` / `MED-14`).
     pub fn generate_beaver_square8x(&self) -> SpdzBeaverSquare8x {
         self.try_generate_beaver_square8x()
             .expect("TurboSpdzCommittee::generate_beaver_square8x: tainted MAC epoch")
     }
 
-    fn generate_beaver_square8x_with_rng(&self, rng: &mut BufferedOsCsprng) -> SpdzBeaverSquare8x {
+    fn generate_unverified_beaver_square8x_with_rng(
+        &self,
+        rng: &mut BufferedOsCsprng,
+    ) -> SpdzBeaverSquare8x {
         let mut a_plain = rng.next_field8x();
         let mut a_sq_plain = mul_mod_8x(&a_plain, &a_plain);
         let sq = SpdzBeaverSquare8x {
             a: self.deal_wire8x_with_rng(&a_plain, rng),
             a_sq: self.deal_wire8x_with_rng(&a_sq_plain, rng),
+            sacrifice_seal: OnceLock::new(),
         };
         a_plain.zeroize();
         a_sq_plain.zeroize();
         sq
     }
 
-    /// Checked Beaver Triple generation failing closed if this MAC epoch is tainted (`L-05`).
+    /// Generate a raw UNSACRIFICED Beaver Triple `([a], [b], [c = a*b])` failing closed if tainted.
+    ///
+    /// MED-14: Rejected by [`verify_and_apply_spdz_group8x`] until verified by
+    /// [`Self::sacrifice_verify_triple8x`].
+    pub fn try_generate_unverified_beaver_triple8x(
+        &self,
+    ) -> Result<SpdzBeaverTriple8x, TurboSpdzError> {
+        if self.is_tainted() {
+            return Err(TurboSpdzError::GlobalMacCheckFailed);
+        }
+        let mut rng = BufferedOsCsprng::from_os();
+        Ok(self.generate_unverified_beaver_triple8x_with_rng(&mut rng))
+    }
+
+    /// Checked sacrifice-verified Beaver Triple generation failing closed if tainted (MED-14).
     pub fn try_generate_beaver_triple8x(&self) -> Result<SpdzBeaverTriple8x, TurboSpdzError> {
         if self.is_tainted() {
             return Err(TurboSpdzError::GlobalMacCheckFailed);
         }
         let mut rng = BufferedOsCsprng::from_os();
-        Ok(self.generate_beaver_triple8x_with_rng(&mut rng))
+        let tr = self.generate_unverified_beaver_triple8x_with_rng(&mut rng);
+        let sac = self.generate_unverified_beaver_triple8x_with_rng(&mut rng);
+        let chal = rng.next_nonzero_field_elem();
+        self.sacrifice_verify_triple8x(&tr, sac, chal)?;
+        Ok(tr)
     }
 
-    /// Generate a fresh authenticated Beaver Triple `([a], [b], [c = a*b])` for 8 parallel transfers.
-    /// Fails closed if this MAC epoch is tainted (`L-05`).
+    /// Generate a fresh authenticated AND sacrifice-verified Beaver Triple `([a], [b], [c = a*b])`
+    /// for 8 parallel transfers. Fails closed if this MAC epoch is tainted (`L-05` / `MED-14`).
     pub fn generate_beaver_triple8x(&self) -> SpdzBeaverTriple8x {
         self.try_generate_beaver_triple8x()
             .expect("TurboSpdzCommittee::generate_beaver_triple8x: tainted MAC epoch")
     }
 
-    fn generate_beaver_triple8x_with_rng(&self, rng: &mut BufferedOsCsprng) -> SpdzBeaverTriple8x {
+    fn generate_unverified_beaver_triple8x_with_rng(
+        &self,
+        rng: &mut BufferedOsCsprng,
+    ) -> SpdzBeaverTriple8x {
         let mut a_plain = rng.next_field8x();
         let mut b_plain = rng.next_field8x();
         let mut c_plain = mul_mod_8x(&a_plain, &b_plain);
@@ -535,6 +866,7 @@ impl TurboSpdzCommittee {
             a: self.deal_wire8x_with_rng(&a_plain, rng),
             b: self.deal_wire8x_with_rng(&b_plain, rng),
             c: self.deal_wire8x_with_rng(&c_plain, rng),
+            sacrifice_seal: OnceLock::new(),
         };
         a_plain.zeroize();
         b_plain.zeroize();
@@ -542,11 +874,12 @@ impl TurboSpdzCommittee {
         tr
     }
 
-    /// Malicious-dealer Beaver Square Sacrifice Verification over 8 lanes simultaneously (C-04).
+    /// Malicious-dealer Beaver Square Sacrifice Verification over 8 lanes simultaneously (C-04 / MED-14).
     ///
     /// Consumes a sacrifice square `sac = ([a'], [a'^2])` under challenge `t in F_p^*`:
     /// opens `rho = t*[a] - [a']`, verifies MAC via commit-then-reveal, and verifies
     /// `t^2 * [a^2] - [a'^2] - 2*rho*[a'] - rho^2 == 0` with commit-then-reveal SPDZ MAC check.
+    /// Stamps a committee-bound cryptographic `sacrifice_seal` onto `target` on success.
     pub fn sacrifice_verify_square8x(
         &self,
         target: &SpdzBeaverSquare8x,
@@ -568,8 +901,9 @@ impl TurboSpdzCommittee {
         {
             return Err(TurboSpdzError::InvalidParameters("square party count mismatch"));
         }
-        // H-10: Mix caller challenge with a fresh post-input commit-then-reveal joint coin flip.
-        let coin = commit_reveal_joint_coin(b"SAC_SQ_CHAL", n)?;
+        // H-10 / MED-14: Mix caller challenge with a collision-free post-input joint coin flip.
+        let coin_dom = self.next_session_domain(b"SAC_SQ_CHAL");
+        let coin = commit_reveal_joint_coin(&coin_dom, n)?;
         let effective_t = ct_nonzero_or_one(mul_mod(t_red, coin));
         let t_f = Field8x::splat(effective_t);
         let t2_f = mul_mod_8x(&t_f, &t_f);
@@ -582,10 +916,17 @@ impl TurboSpdzCommittee {
             rho = add_mod_8x(&rho, &rv);
             rho_mac_p.push(rm);
         }
-        let rho_sigmas: Vec<Field8x> = (0..n)
+        let mut rho_sigmas: Vec<Field8x> = (0..n)
             .map(|p| sub_mod_8x(&rho_mac_p[p], &mul_mod_8x(&self.alpha_shares[p], &rho)))
             .collect();
-        self.verify_mac_residuals_8x(b"SAC_SQ_RHO", &rho_sigmas)?;
+        for m in &mut rho_mac_p {
+            m.zeroize();
+        }
+        let rho_res = self.verify_mac_residuals_8x(b"SAC_SQ_RHO", &rho_sigmas);
+        for s in &mut rho_sigmas {
+            s.zeroize();
+        }
+        rho_res?;
 
         let two_rho = add_mod_8x(&rho, &rho);
         let rho_sq = mul_mod_8x(&rho, &rho);
@@ -603,22 +944,43 @@ impl TurboSpdzCommittee {
             z_val = add_mod_8x(&z_val, &v);
             z_mac_p.push(m);
         }
-        let z_sigmas: Vec<Field8x> = (0..n)
+        let mut z_sigmas: Vec<Field8x> = (0..n)
             .map(|p| sub_mod_8x(&z_mac_p[p], &mul_mod_8x(&self.alpha_shares[p], &z_val)))
             .collect();
-        self.verify_mac_residuals_8x(b"SAC_SQ_Z", &z_sigmas)?;
+        for m in &mut z_mac_p {
+            m.zeroize();
+        }
+        let z_res = self.verify_mac_residuals_8x(b"SAC_SQ_Z", &z_sigmas);
+        for s in &mut z_sigmas {
+            s.zeroize();
+        }
+        z_res?;
         for &z in &z_val.to_u128_array() {
             if !ct_eq_u128(z, 0) {
                 return Err(TurboSpdzError::SacrificeCheckFailed);
             }
         }
+        let seal = self.compute_square8x_seal(target);
+        let _ = target.sacrifice_seal.set(seal);
         Ok(())
+    }
+
+    /// Sealed typestate variant of [`Self::sacrifice_verify_square8x`].
+    pub fn sacrifice_verify_square8x_sealed(
+        &self,
+        target: SpdzBeaverSquare8x,
+        sac: SpdzBeaverSquare8x,
+        challenge_t: u128,
+    ) -> Result<SacrificedBeaverSquare8x, TurboSpdzError> {
+        self.sacrifice_verify_square8x(&target, sac, challenge_t)?;
+        Ok(SacrificedBeaverSquare8x { inner: target })
     }
 
     /// Malicious-dealer Beaver Triple Sacrifice Verification over 8 lanes simultaneously!
     ///
-    /// Consumes a sacrifice triple `sac = ([f], [g], [h])` with non-zero challenge `t in F_p^*`
-    /// and executes 2-phase commit-then-reveal SPDZ MAC checks on every opening (C-04).
+    /// Consumes a sacrifice triple `sac = ([f], [g], [h])` with non-zero challenge `t in F_p^*`,
+    /// executes 2-phase commit-then-reveal SPDZ MAC checks on every opening (C-04), and stamps a
+    /// committee-bound cryptographic `sacrifice_seal` onto `target` on success (MED-14).
     pub fn sacrifice_verify_triple8x(
         &self,
         target: &SpdzBeaverTriple8x,
@@ -642,8 +1004,9 @@ impl TurboSpdzCommittee {
         {
             return Err(TurboSpdzError::InvalidParameters("triple party count mismatch"));
         }
-        // H-10: Mix caller challenge with a fresh post-input commit-then-reveal joint coin flip.
-        let coin = commit_reveal_joint_coin(b"SAC_TR_CHAL", n)?;
+        // H-10 / MED-14: Mix caller challenge with a collision-free post-input joint coin flip.
+        let coin_dom = self.next_session_domain(b"SAC_TR_CHAL");
+        let coin = commit_reveal_joint_coin(&coin_dom, n)?;
         let effective_t = ct_nonzero_or_one(mul_mod(t_red, coin));
         let t_f = Field8x::splat(effective_t);
 
@@ -665,14 +1028,29 @@ impl TurboSpdzCommittee {
         }
 
         // 2-phase commit-then-reveal global SPDZ MAC check on rho and sigma (C-04 / C-01).
-        let rho_sigmas: Vec<Field8x> = (0..n)
+        let mut rho_sigmas: Vec<Field8x> = (0..n)
             .map(|p| sub_mod_8x(&rho_mac_p[p], &mul_mod_8x(&self.alpha_shares[p], &rho)))
             .collect();
-        self.verify_mac_residuals_8x(b"SAC_TR_RHO", &rho_sigmas)?;
-        let sig_sigmas: Vec<Field8x> = (0..n)
+        for m in &mut rho_mac_p {
+            m.zeroize();
+        }
+        let rho_res = self.verify_mac_residuals_8x(b"SAC_TR_RHO", &rho_sigmas);
+        for s in &mut rho_sigmas {
+            s.zeroize();
+        }
+        rho_res?;
+
+        let mut sig_sigmas: Vec<Field8x> = (0..n)
             .map(|p| sub_mod_8x(&sigma_mac_p[p], &mul_mod_8x(&self.alpha_shares[p], &sigma)))
             .collect();
-        self.verify_mac_residuals_8x(b"SAC_TR_SIG", &sig_sigmas)?;
+        for m in &mut sigma_mac_p {
+            m.zeroize();
+        }
+        let sig_res = self.verify_mac_residuals_8x(b"SAC_TR_SIG", &sig_sigmas);
+        for s in &mut sig_sigmas {
+            s.zeroize();
+        }
+        sig_res?;
 
         // Compute check = t*c - h - sigma*f - rho*g - rho*sigma (must equal 0 in all 8 lanes!).
         let rho_sigma = mul_mod_8x(&rho, &sigma);
@@ -694,17 +1072,38 @@ impl TurboSpdzCommittee {
             z_mac_p.push(m);
         }
 
-        let z_sigmas: Vec<Field8x> = (0..n)
+        let mut z_sigmas: Vec<Field8x> = (0..n)
             .map(|p| sub_mod_8x(&z_mac_p[p], &mul_mod_8x(&self.alpha_shares[p], &z_val)))
             .collect();
-        self.verify_mac_residuals_8x(b"SAC_TR_Z", &z_sigmas)
-            .map_err(|_| TurboSpdzError::SacrificeCheckFailed)?;
+        for m in &mut z_mac_p {
+            m.zeroize();
+        }
+        let z_res = self
+            .verify_mac_residuals_8x(b"SAC_TR_Z", &z_sigmas)
+            .map_err(|_| TurboSpdzError::SacrificeCheckFailed);
+        for s in &mut z_sigmas {
+            s.zeroize();
+        }
+        z_res?;
         for &z in &z_val.to_u128_array() {
             if !ct_eq_u128(z, 0) {
                 return Err(TurboSpdzError::SacrificeCheckFailed);
             }
         }
+        let seal = self.compute_triple8x_seal(target);
+        let _ = target.sacrifice_seal.set(seal);
         Ok(())
+    }
+
+    /// Sealed typestate variant of [`Self::sacrifice_verify_triple8x`].
+    pub fn sacrifice_verify_triple8x_sealed(
+        &self,
+        target: SpdzBeaverTriple8x,
+        sac: SpdzBeaverTriple8x,
+        challenge_t: u128,
+    ) -> Result<SacrificedBeaverTriple8x, TurboSpdzError> {
+        self.sacrifice_verify_triple8x(&target, sac, challenge_t)?;
+        Ok(SacrificedBeaverTriple8x { inner: target })
     }
 }
 
@@ -713,9 +1112,9 @@ impl Drop for TurboSpdzCommittee {
         for s in &mut self.alpha_shares {
             s.zeroize();
         }
-        for a in &mut self.alpha_scalars {
-            zeroize_u128(a);
-        }
+        volatile_zero_u128_slice(&mut self.alpha_scalars);
+        volatile_zero_bytes(&mut self.seal_key);
+        volatile_zero_bytes(&mut self.domain_nonce);
     }
 }
 
@@ -728,20 +1127,33 @@ pub struct SpdzBeaverReservoir {
     triples: Mutex<Vec<SpdzBeaverTriple8x>>,
 }
 
+impl fmt::Debug for SpdzBeaverReservoir {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SpdzBeaverReservoir")
+            .field("available_squares", &self.available_squares())
+            .field("available_triples", &self.available_triples())
+            .field("shares", &"<redacted>")
+            .finish()
+    }
+}
+
 impl SpdzBeaverReservoir {
-    /// Pre-generate and **actually sacrifice-verify** (C-04) offline correlated randomness for
-    /// `num_groups_of_8` x 8 shielded transfers (`3 * W` Beaver squares covering amount, sender
-    /// remainder, and recipient overflow H-14, plus 1 blinding triple per group) using OS CSPRNG.
-    pub fn generate_for_tx_groups(
+    /// Fallible, overflow-checked (MED-14) offline Beaver generation and sacrifice verification
+    /// for `num_groups_of_8` x 8 shielded transfers (`3 * W` Beaver squares + 1 blinding triple per
+    /// group) using OS CSPRNG.
+    pub fn try_generate_for_tx_groups(
         committee: &TurboSpdzCommittee,
         num_groups_of_8: usize,
-    ) -> Self {
-        assert!(
-            !committee.is_tainted(),
-            "SpdzBeaverReservoir::generate_for_tx_groups: refusing to generate Beaver material on tainted MAC epoch (L-05)"
-        );
-        let squares_per_group = 3 * committee.range_bits;
-        let total_sq = num_groups_of_8 * squares_per_group;
+    ) -> Result<Self, TurboSpdzError> {
+        if committee.is_tainted() {
+            return Err(TurboSpdzError::GlobalMacCheckFailed);
+        }
+        let squares_per_group = 3usize
+            .checked_mul(committee.range_bits)
+            .ok_or(TurboSpdzError::InvalidParameters("squares_per_group overflow"))?;
+        let total_sq = num_groups_of_8.checked_mul(squares_per_group).ok_or(
+            TurboSpdzError::InvalidParameters("num_groups_of_8 * squares_per_group overflow"),
+        )?;
         let total_tr = num_groups_of_8; // 1 blinding triple [rho * Z] per 8-tx group!
 
         let threads = std::thread::available_parallelism()
@@ -750,69 +1162,80 @@ impl SpdzBeaverReservoir {
             .min(16);
 
         let squares: Vec<SpdzBeaverSquare8x> = if total_sq >= 256 && threads > 1 {
-            let chunk = (total_sq + threads - 1) / threads;
-            let parts: Vec<Vec<SpdzBeaverSquare8x>> = std::thread::scope(|sc| {
-                let mut hs = Vec::new();
-                for t in 0..threads {
-                    let start = t * chunk;
-                    if start >= total_sq {
-                        break;
-                    }
-                    let count = (total_sq - start).min(chunk);
-                    hs.push(sc.spawn(move || {
-                        let mut rng = BufferedOsCsprng::from_os();
-                        let mut v = Vec::with_capacity(count);
-                        for _ in 0..count {
-                            let sq = committee.generate_beaver_square8x_with_rng(&mut rng);
-                            let sac = committee.generate_beaver_square8x_with_rng(&mut rng);
-                            let chal = rng.next_nonzero_field_elem();
-                            committee
-                                .sacrifice_verify_square8x(&sq, sac, chal)
-                                .expect("honest Beaver square sacrifice failed");
-                            v.push(sq);
+            let chunk = total_sq.div_ceil(threads);
+            let parts: Vec<Result<Vec<SpdzBeaverSquare8x>, TurboSpdzError>> =
+                std::thread::scope(|sc| {
+                    let mut hs = Vec::new();
+                    for t in 0..threads {
+                        let start = t * chunk;
+                        if start >= total_sq {
+                            break;
                         }
-                        v
-                    }));
-                }
-                hs.into_iter().map(|h| h.join().unwrap()).collect()
-            });
+                        let count = (total_sq - start).min(chunk);
+                        hs.push(sc.spawn(move || {
+                            let mut rng = BufferedOsCsprng::from_os();
+                            let mut v = Vec::with_capacity(count);
+                            for _ in 0..count {
+                                let sq =
+                                    committee.generate_unverified_beaver_square8x_with_rng(&mut rng);
+                                let sac =
+                                    committee.generate_unverified_beaver_square8x_with_rng(&mut rng);
+                                let chal = rng.next_nonzero_field_elem();
+                                committee.sacrifice_verify_square8x(&sq, sac, chal)?;
+                                v.push(sq);
+                            }
+                            Ok(v)
+                        }));
+                    }
+                    hs.into_iter().map(|h| h.join().unwrap()).collect()
+                });
             let mut out = Vec::with_capacity(total_sq);
-            for mut p in parts {
+            for part in parts {
+                let mut p = part?;
                 out.append(&mut p);
             }
             out
         } else {
             let mut rng = BufferedOsCsprng::from_os();
-            (0..total_sq)
-                .map(|_| {
-                    let sq = committee.generate_beaver_square8x_with_rng(&mut rng);
-                    let sac = committee.generate_beaver_square8x_with_rng(&mut rng);
-                    let chal = rng.next_nonzero_field_elem();
-                    committee
-                        .sacrifice_verify_square8x(&sq, sac, chal)
-                        .expect("honest Beaver square sacrifice failed");
-                    sq
-                })
-                .collect()
+            let mut out = Vec::with_capacity(total_sq);
+            for _ in 0..total_sq {
+                let sq = committee.generate_unverified_beaver_square8x_with_rng(&mut rng);
+                let sac = committee.generate_unverified_beaver_square8x_with_rng(&mut rng);
+                let chal = rng.next_nonzero_field_elem();
+                committee.sacrifice_verify_square8x(&sq, sac, chal)?;
+                out.push(sq);
+            }
+            out
         };
 
         let mut rng = BufferedOsCsprng::from_os();
-        let triples: Vec<SpdzBeaverTriple8x> = (0..total_tr)
-            .map(|_| {
-                let tr = committee.generate_beaver_triple8x_with_rng(&mut rng);
-                let sac = committee.generate_beaver_triple8x_with_rng(&mut rng);
-                let chal = rng.next_nonzero_field_elem();
-                committee
-                    .sacrifice_verify_triple8x(&tr, sac, chal)
-                    .expect("honest Beaver triple sacrifice failed");
-                tr
-            })
-            .collect();
+        let mut triples = Vec::with_capacity(total_tr);
+        for _ in 0..total_tr {
+            let tr = committee.generate_unverified_beaver_triple8x_with_rng(&mut rng);
+            let sac = committee.generate_unverified_beaver_triple8x_with_rng(&mut rng);
+            let chal = rng.next_nonzero_field_elem();
+            committee.sacrifice_verify_triple8x(&tr, sac, chal)?;
+            triples.push(tr);
+        }
 
-        Self {
+        Ok(Self {
             squares: Mutex::new(squares),
             triples: Mutex::new(triples),
-        }
+        })
+    }
+
+    /// Pre-generate and **actually sacrifice-verify** (C-04 / MED-14) offline correlated randomness
+    /// for `num_groups_of_8` x 8 shielded transfers (`3 * W` Beaver squares covering amount, sender
+    /// remainder, and recipient overflow H-14, plus 1 blinding triple per group) using OS CSPRNG.
+    ///
+    /// Prefer [`Self::try_generate_for_tx_groups`] for fallible callers.
+    pub fn generate_for_tx_groups(
+        committee: &TurboSpdzCommittee,
+        num_groups_of_8: usize,
+    ) -> Self {
+        Self::try_generate_for_tx_groups(committee, num_groups_of_8).expect(
+            "SpdzBeaverReservoir::generate_for_tx_groups: tainted MAC epoch, overflow, or sacrifice failure",
+        )
     }
 
     #[inline]
@@ -882,6 +1305,15 @@ pub struct SpdzTransferGroup8x {
     pub recip_new_bits: Vec<SpdzWire8x>,
 }
 
+impl fmt::Debug for SpdzTransferGroup8x {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SpdzTransferGroup8x")
+            .field("range_bits", &self.v_bits.len())
+            .field("bit_wires", &"<redacted>")
+            .finish()
+    }
+}
+
 impl SpdzTransferGroup8x {
     /// Secret-share 8 confidential transfers `(amounts, sender_balances)` assuming zero initial
     /// recipient balances (use [`Self::prepare_with_recipient`] for non-zero recipient balances).
@@ -927,7 +1359,12 @@ impl SpdzTransferGroup8x {
             r_bits.push(committee.deal_wire8x_with_rng(&Field8x::from_u128_array(rb), &mut rng));
             recip_new_bits
                 .push(committee.deal_wire8x_with_rng(&Field8x::from_u128_array(nb), &mut rng));
+            volatile_zero_u128_slice(&mut vb);
+            volatile_zero_u128_slice(&mut rb);
+            volatile_zero_u128_slice(&mut nb);
         }
+        volatile_zero_u64_slice(&mut rem);
+        volatile_zero_u64_slice(&mut recip_new);
 
         Self {
             v_bits,
@@ -999,10 +1436,22 @@ pub fn verify_and_apply_spdz_group8x(
             return Err(TurboSpdzError::InvalidParameters("beaver square party count mismatch"));
         }
     }
+    // MED-14: Enforce upfront sacrifice verification on EVERY Beaver square and the blinding
+    // triple BEFORE opening any wire shares or running any protocol round.
+    if !committee.verify_triple8x_sacrificed(&blind_triple) {
+        return Err(TurboSpdzError::SacrificeCheckFailed);
+    }
+    for sq in &squares[..3 * w] {
+        if !committee.verify_square8x_sacrificed(sq) {
+            return Err(TurboSpdzError::SacrificeCheckFailed);
+        }
+    }
 
-    // C-04: Derive a fresh post-input challenge via commit-then-reveal joint coin-flip so no
-    // prover knowing caller-supplied `gamma` ahead of time can craft canceling residuals.
-    let joint_coin = commit_reveal_joint_coin(b"GROUP_GAMMA", n)?;
+    // C-04 / MED-14: Derive a collision-free fresh post-input challenge via commit-then-reveal
+    // joint coin-flip so no prover knowing caller-supplied `gamma` ahead of time can craft
+    // canceling residuals.
+    let gamma_dom = committee.next_session_domain(b"GROUP_GAMMA");
+    let joint_coin = commit_reveal_joint_coin(&gamma_dom, n)?;
     let effective_gamma = ct_nonzero_or_one(mul_mod(gamma_red, joint_coin));
 
     // C-02: Strictly committee-generated non-zero blinding factor `[rho]` (NEVER sender-controlled!).
@@ -1140,10 +1589,10 @@ pub fn verify_and_apply_spdz_group8x(
     opened_vals.push(alpha_z);
     opened_vals.push(beta_z);
 
-    // 4b. C-02: Verify SPDZ MACs over ALL `3*W + 2` pre-reveal openings (`d_0..d_{3W-1}`, `alpha_z`,
-    // `beta_z`) STRICTLY BEFORE computing or revealing `z_blind_open`! Eliminates the deterministic
-    // 1-of-N selective-failure bit-extraction oracle.
-    let mac_chi_pre = commit_reveal_joint_coin(b"GROUP_MAC_CHI_PRE", n)?;
+    // 4b. C-02 / MED-14: Verify SPDZ MACs over ALL `3*W + 2` pre-reveal openings (`d_0..d_{3W-1}`,
+    // `alpha_z`, `beta_z`) STRICTLY BEFORE computing or revealing `z_blind_open`!
+    let chi_dom = committee.next_session_domain(b"GROUP_MAC_CHI_PRE");
+    let mac_chi_pre = commit_reveal_joint_coin(&chi_dom, n)?;
     let mac_chi_pre_f = Field8x::splat(mac_chi_pre);
     let mut rlc_open_val = Field8x::ZERO;
     for ov in &opened_vals {
@@ -1163,7 +1612,11 @@ pub fn verify_and_apply_spdz_group8x(
             f.zeroize();
         }
     }
-    committee.verify_mac_residuals_8x(b"GROUP_MAC_PRE", &sigmas_pre)?;
+    let pre_res = committee.verify_mac_residuals_8x(b"GROUP_MAC_PRE", &sigmas_pre);
+    for s in &mut sigmas_pre {
+        s.zeroize();
+    }
+    pre_res?;
 
     // 5. Only AFTER Phase 1 MAC check passes: open `z_blind_open = [committee_rho * Z]` and
     // verify its SPDZ MAC via commit-then-reveal before inspecting `z_blind_open == 0`!
@@ -1183,7 +1636,7 @@ pub fn verify_and_apply_spdz_group8x(
         z_blind_open = add_mod_8x(&z_blind_open, &zv);
         z_blind_macs.push(zm);
     }
-    let sigmas_z: Vec<Field8x> = (0..n)
+    let mut sigmas_z: Vec<Field8x> = (0..n)
         .map(|p| {
             sub_mod_8x(
                 &z_blind_macs[p],
@@ -1194,14 +1647,33 @@ pub fn verify_and_apply_spdz_group8x(
     for m in &mut z_blind_macs {
         m.zeroize();
     }
-    committee.verify_mac_residuals_8x(b"GROUP_MAC_ZBLIND", &sigmas_z)?;
+    let z_mac_res = committee.verify_mac_residuals_8x(b"GROUP_MAC_ZBLIND", &sigmas_z);
+    for s in &mut sigmas_pre {
+        s.zeroize();
+    }
+    for s in &mut sigmas_z {
+        s.zeroize();
+    }
+    z_mac_res?;
 
     // 6. Verify blinded RLC zero-check `Z_blind == 0` across all 8 transfers!
     let zb_arr = z_blind_open.to_u128_array();
+    let mut zero_ok = true;
     for &z in &zb_arr {
         if !ct_eq_u128(z, 0) {
-            return Err(TurboSpdzError::BlindedRlcZeroCheckFailed);
+            zero_ok = false;
         }
+    }
+    if !zero_ok {
+        for slice in [
+            &mut z_val, &mut z_mac, &mut v_val, &mut v_mac, &mut r_val, &mut r_mac,
+            &mut recip_val, &mut recip_mac,
+        ] {
+            for f in slice.iter_mut() {
+                f.zeroize();
+            }
+        }
+        return Err(TurboSpdzError::BlindedRlcZeroCheckFailed);
     }
 
     // 7. Commit authenticated balance updates atomically!
@@ -1210,6 +1682,14 @@ pub fn verify_and_apply_spdz_group8x(
         sender_bal.mac[p] = sub_mod_8x(&sender_bal.mac[p], &v_mac[p]);
         recipient_bal.val[p] = add_mod_8x(&recipient_bal.val[p], &v_val[p]);
         recipient_bal.mac[p] = add_mod_8x(&recipient_bal.mac[p], &v_mac[p]);
+    }
+    for slice in [
+        &mut z_val, &mut z_mac, &mut v_val, &mut v_mac, &mut r_val, &mut r_mac,
+        &mut recip_val, &mut recip_mac,
+    ] {
+        for f in slice.iter_mut() {
+            f.zeroize();
+        }
     }
     Ok(())
 }
@@ -1441,9 +1921,10 @@ unsafe fn verify_and_apply_spdz_n4_avx512(
         opened_vals.push(st(canonicalize_zmm(alpha_z.0, alpha_z.1, alpha_z.2)));
         opened_vals.push(st(canonicalize_zmm(beta_z.0, beta_z.1, beta_z.2)));
 
-        // 4b. C-02: Verify SPDZ MACs over ALL `3*W + 2` pre-reveal openings (`d_0..d_{3W-1}`,
+        // 4b. C-02 / MED-14: Verify SPDZ MACs over ALL `3*W + 2` pre-reveal openings (`d_0..d_{3W-1}`,
         // `alpha_z`, `beta_z`) STRICTLY BEFORE computing or revealing `z_blind_open`!
-        let mac_chi_pre = commit_reveal_joint_coin(b"GROUP_MAC_CHI_N4_PRE", 4)?;
+        let chi_dom = committee.next_session_domain(b"GROUP_MAC_CHI_N4_PRE");
+        let mac_chi_pre = commit_reveal_joint_coin(&chi_dom, 4)?;
         let chi_f = Field8x::splat(mac_chi_pre);
         let chi = ld(&chi_f);
         let chi2_s = _mm512_slli_epi64(chi.2, 29);
@@ -1481,7 +1962,11 @@ unsafe fn verify_and_apply_spdz_n4_avx512(
                 f.zeroize();
             }
         }
-        committee.verify_mac_residuals_8x(b"GROUP_MAC_N4_PRE", &sigmas_pre)?;
+        let pre_res = committee.verify_mac_residuals_8x(b"GROUP_MAC_N4_PRE", &sigmas_pre);
+        for s in &mut sigmas_pre {
+            s.zeroize();
+        }
+        pre_res?;
 
         // 5. Only AFTER Phase 1 MAC check passes: compute/open `z_blind_open` and verify its MAC!
         let az_2s = _mm512_slli_epi64(alpha_z.2, 29);
@@ -1519,7 +2004,11 @@ unsafe fn verify_and_apply_spdz_n4_avx512(
             sigmas_z[p] = st(sub_mod_zmm(zm.0, zm.1, zm.2, exp_p.0, exp_p.1, exp_p.2));
             z_blind_macs[p].zeroize();
         }
-        committee.verify_mac_residuals_8x(b"GROUP_MAC_N4_ZBLIND", &sigmas_z)?;
+        let z_res = committee.verify_mac_residuals_8x(b"GROUP_MAC_N4_ZBLIND", &sigmas_z);
+        for s in &mut sigmas_z {
+            s.zeroize();
+        }
+        z_res?;
 
         // 6. Blinded RLC zero-check across all 8 lanes.
         for &z in &st(zb_canon).to_u128_array() {
@@ -1577,7 +2066,8 @@ pub fn verify_spdz_wave_macs_soa(
     if gamma_red == 0 {
         return Err(TurboSpdzError::InvalidParameters("wave gamma == 0 mod PRIME_P"));
     }
-    let joint = commit_reveal_joint_coin(b"WAVE_GAMMA", n)?;
+    let wave_dom = committee.next_session_domain(b"WAVE_GAMMA");
+    let joint = commit_reveal_joint_coin(&wave_dom, n)?;
     let effective_gamma = ct_nonzero_or_one(mul_mod(gamma_red, joint));
 
     #[cfg(target_arch = "x86_64")]
@@ -1606,8 +2096,15 @@ pub fn verify_spdz_wave_macs_soa(
         sigmas.push(sub_mod_8x(&acc_m, &exp));
     }
 
-    committee.verify_mac_residuals_8x(b"WAVE_MAC", &sigmas)?;
-    Ok(m * 8)
+    let res = committee.verify_mac_residuals_8x(b"WAVE_MAC", &sigmas);
+    for s in &mut sigmas {
+        s.zeroize();
+    }
+    res?;
+    let checked_count = m
+        .checked_mul(8)
+        .ok_or(TurboSpdzError::InvalidParameters("wave check count overflow"))?;
+    Ok(checked_count)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1674,8 +2171,16 @@ unsafe fn verify_spdz_wave_macs_avx512(
         sigmas.push(sig_p);
     }
 
-    committee.verify_mac_residuals_8x(b"WAVE_MAC_AVX", &sigmas)?;
-    Ok(opened_vals.len() * 8)
+    let res = committee.verify_mac_residuals_8x(b"WAVE_MAC_AVX", &sigmas);
+    for s in &mut sigmas {
+        s.zeroize();
+    }
+    res?;
+    let checked_count = opened_vals
+        .len()
+        .checked_mul(8)
+        .ok_or(TurboSpdzError::InvalidParameters("wave check count overflow"))?;
+    Ok(checked_count)
 }
 
 /// Multi-core parallel SPDZ shielded transfer execution across disjoint account buckets,
@@ -1758,7 +2263,10 @@ pub fn execute_parallel_spdz_transfers(
             let (s_chunk, s_next) = s_rest.split_at_mut(take);
             let (r_chunk, r_next) = r_rest.split_at_mut(take);
             let g_chunk = &groups[offset..offset + take];
-            let sq_split = owned_sq.len() - take * sq_per_group;
+            let take_sq = take
+                .checked_mul(sq_per_group)
+                .expect("bounded by need_sq checked above");
+            let sq_split = owned_sq.len() - take_sq;
             let tr_split = owned_tr.len() - take;
             let mut sq_chunk = owned_sq.split_off(sq_split);
             let mut tr_chunk = owned_tr.split_off(tr_split);
@@ -1778,7 +2286,8 @@ pub fn execute_parallel_spdz_transfers(
                         gamma,
                     )?;
                 }
-                Ok(take * 8)
+                take.checked_mul(8)
+                    .ok_or(TurboSpdzError::InvalidParameters("parallel transfer count overflow"))
             }));
 
             s_rest = s_next;
@@ -2259,5 +2768,123 @@ mod tests {
         assert_eq!(r_bal.open_values_unverified(), [0u128; 8]);
         assert_eq!(reservoir.available_squares(), 0);
         assert_eq!(reservoir.available_triples(), 0);
+    }
+
+    #[test]
+    fn test_med14_unsacrificed_beaver_rejected_and_reservoir_mul_overflow_checked() {
+        let committee_a = TurboSpdzCommittee::new(4, 16).unwrap();
+        let committee_b = TurboSpdzCommittee::new(4, 16).unwrap();
+        let init_s = [1_000u64; 8];
+        let amts = [100u64; 8];
+        let mut s_bal =
+            committee_a.deal_wire8x(&Field8x::from_u128_array(init_s.map(|x| x as u128)));
+        let mut r_bal = committee_a.deal_wire8x(&Field8x::ZERO);
+        let group = SpdzTransferGroup8x::prepare(&committee_a, amts, init_s);
+        let gamma = random_nonzero_field_elem();
+
+        // 1. Unsacrificed squares MUST be rejected with SacrificeCheckFailed!
+        let unsac_squares: Vec<_> = (0..48)
+            .map(|_| committee_a.try_generate_unverified_beaver_square8x().unwrap())
+            .collect();
+        assert!(!unsac_squares[0].is_sacrificed());
+        let valid_tr = committee_a.generate_beaver_triple8x();
+        assert_eq!(
+            verify_and_apply_spdz_group8x(
+                &committee_a,
+                &mut s_bal,
+                &mut r_bal,
+                &group,
+                unsac_squares,
+                valid_tr,
+                gamma,
+            ),
+            Err(TurboSpdzError::SacrificeCheckFailed)
+        );
+
+        // 2. Unsacrificed triple MUST be rejected with SacrificeCheckFailed!
+        let valid_squares: Vec<_> = (0..48)
+            .map(|_| committee_a.generate_beaver_square8x())
+            .collect();
+        let unsac_tr = committee_a.try_generate_unverified_beaver_triple8x().unwrap();
+        assert!(!unsac_tr.is_sacrificed());
+        assert_eq!(
+            verify_and_apply_spdz_group8x(
+                &committee_a,
+                &mut s_bal,
+                &mut r_bal,
+                &group,
+                valid_squares,
+                unsac_tr,
+                gamma,
+            ),
+            Err(TurboSpdzError::SacrificeCheckFailed)
+        );
+
+        // 3. Cross-committee sacrificed triple MUST be rejected!
+        let valid_squares2: Vec<_> = (0..48)
+            .map(|_| committee_a.generate_beaver_square8x())
+            .collect();
+        let other_tr = committee_b.generate_beaver_triple8x();
+        assert_eq!(
+            verify_and_apply_spdz_group8x(
+                &committee_a,
+                &mut s_bal,
+                &mut r_bal,
+                &group,
+                valid_squares2,
+                other_tr,
+                gamma,
+            ),
+            Err(TurboSpdzError::SacrificeCheckFailed)
+        );
+
+        // 4. Post-sacrifice tampering MUST invalidate the seal and be rejected!
+        let valid_squares3: Vec<_> = (0..48)
+            .map(|_| committee_a.generate_beaver_square8x())
+            .collect();
+        let mut tampered_tr = committee_a.generate_beaver_triple8x();
+        tampered_tr.c.val[0] = add_mod_8x(&tampered_tr.c.val[0], &Field8x::ONE);
+        assert!(!committee_a.verify_triple8x_sacrificed(&tampered_tr));
+        assert_eq!(
+            verify_and_apply_spdz_group8x(
+                &committee_a,
+                &mut s_bal,
+                &mut r_bal,
+                &group,
+                valid_squares3,
+                tampered_tr,
+                gamma,
+            ),
+            Err(TurboSpdzError::SacrificeCheckFailed)
+        );
+
+        // 5. Multiplication overflow in SpdzBeaverReservoir::try_generate_for_tx_groups is caught!
+        assert!(matches!(
+            SpdzBeaverReservoir::try_generate_for_tx_groups(&committee_a, usize::MAX),
+            Err(TurboSpdzError::InvalidParameters(_))
+        ));
+    }
+
+    #[test]
+    fn test_med15_turbo_spdz_debug_redacts_secrets() {
+        let committee = TurboSpdzCommittee::new(4, 16).unwrap();
+        let wire = committee.deal_wire8x(&Field8x::splat(987_654_321));
+        let sq = committee.generate_beaver_square8x();
+        let tr = committee.generate_beaver_triple8x();
+        let grp = SpdzTransferGroup8x::prepare(&committee, [10; 8], [100; 8]);
+
+        let alpha_str = committee.alpha_scalars()[0].to_string();
+        let dbg_c = format!("{:?}", committee);
+        assert!(!dbg_c.contains(&alpha_str), "TurboSpdzCommittee Debug leaked alpha");
+        assert!(dbg_c.contains("<redacted>"));
+
+        let dbg_w = format!("{:?}", wire);
+        assert!(dbg_w.contains("<redacted>"));
+        let dbg_sq = format!("{:?}", sq);
+        assert!(dbg_sq.contains("<redacted>"));
+        let dbg_tr = format!("{:?}", tr);
+        assert!(dbg_tr.contains("<redacted>"));
+        let dbg_g = format!("{:?}", grp);
+        assert!(dbg_g.contains("<redacted>"));
     }
 }
