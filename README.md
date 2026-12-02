@@ -22,19 +22,19 @@
 
 ---
 
-## Benchmarks (`v4.5.0`)
+## Benchmarks (`v4.6.0`)
 
 Intel i9-11900 (8 AVX-512IFMA cores, `cargo run --release -- bench --hyper`). Every row reports real wall-clock measurements with exact scope and prep costs.
 
-| Layer | Result (`v4.5.0`) | Exact Scope |
+| Layer | Result (`v4.6.0`) | Exact Scope |
 | :--- | :--- | :--- |
-| L1 per-sender keyed SHA3-256 auth | **5.21M TPS exec** / **1.15M TPS prep+exec** (`prep 0.35 s`) | In-memory 8 shards (`32 KiB/shard` L1d-hot), per-tx keyed SHA3-256 + batch MAC (not WOTS+/USS, no network/disk) |
-| L1 proposer-batch-sealed | **19.4M TPS exec** / **13.6M TPS prep+exec** (`prep 0.03 s`) | In-memory 8 shards (`32 KiB/shard` L1d-hot), registered batch MAC only (no per-sender sigs) |
-| 4-thread 2-phase BFT TCP | **448k TPS** (`11.8 ms` p50 finality) | Single-process `127.0.0.1` sockets, `B=8192, W=16, 64 waves`, per-sender auth + Prepare/Commit QC + follower ACK (`96.25 B/tx`) |
-| 4-thread 2-phase BFT TCP (`100 ms` delay) | **337k TPS** (`312.2 ms` p50 finality) | Matched config (`B=8192, W=16, 64 waves`) + 100 ms user-space FIFO delay queue + follower ACK (not real WAN TCP/`tc netem`) |
-| Shielded `(3-of-4)` SPDZ (52-bit) | **134k TPS online** / **1,686 TPS prep+online** (`prep 1.20 s`) | In-process shared-mem, 52-bit amount-only privacy (no sender auth/recipient bucket), simulated dealer triples |
-| Owned-object fast path | **2.07M TPS exec** / **671k TPS pre-sign+exec** | Single-node in-memory non-consensus multi-round zero-sum transfers, isolated owner keys |
-| L2 streaming channels (full tick) | **918 ns/tick** (`1.09M ticks/s` 1T, `56.1 ms` setup) | Feeless off-chain real SHA3-256 + CW-MAC + pad burn + WOTS+ checkpointing |
+| L1 per-sender keyed SHA3-256 auth | **4.51M TPS exec** / **978k TPS prep+exec** (`prep 0.42 s`) | In-memory 8 shards (`32 KiB/shard` L1d-hot), per-tx keyed SHA3-256 + batch MAC (not WOTS+/USS, no network/disk) |
+| L1 proposer-batch-sealed | **10.5M TPS exec** / **8.33M TPS prep+exec** (`prep 0.04 s`) | In-memory 8 shards (`32 KiB/shard` L1d-hot), registered batch MAC only (no per-sender sigs) |
+| 4-thread 2-phase BFT TCP | **371k TPS** (`14.1 ms` p50 finality) | Single-process `127.0.0.1` sockets, `B=8192, W=16, 64 waves`, per-sender auth + Prepare/Commit QC + follower ACK (`96.35 B/tx`) |
+| 4-thread 2-phase BFT TCP (`100 ms` delay) | **310k TPS** (`314.3 ms` p50 finality) | Matched config (`B=8192, W=16, 64 waves`) + 100 ms user-space FIFO delay queue + follower ACK (not real WAN TCP/`tc netem`) |
+| Shielded `(3-of-4)` SPDZ (52-bit) | **113k TPS online** / **1,471 TPS prep+online** (`prep 1.37 s`) | In-process shared-mem, 52-bit amount-only privacy (no sender auth/recipient bucket), simulated dealer triples |
+| Owned-object fast path | **2.62M TPS exec** / **701k TPS pre-sign+exec** | 8 independent single-node non-consensus clusters, multi-round zero-sum transfers, per-round keygen timed in pre-sign |
+| L2 streaming channels (full tick) | **1,083 ns/tick** (`924k ticks/s` 1T, `63.5 ms` setup) | Feeless off-chain real SHA3-256 + CW-MAC + pad burn + WOTS+ checkpointing |
 
 ---
 
@@ -73,7 +73,7 @@ Air-gapped offline wallet & CPU mining with payout:
 ## Notes & Limits
 
 - **Unaudited research testnet.** MIT licensed ([LICENSE](LICENSE)). Do not use for real value. `VRNM` is not for sale.
-- **Crypto model:** SPDZ MPC, client-blinded vaults, split-verifier USS, and L2 streams are information-theoretically secure given physical entropy/QKD and distributed offline Beaver preprocessing (local benchmarks simulate offline triple dealing in-process). Zero-contact offline `vrnm1...` OTS addresses, L2 channel amount checkpoints, and LWMA-1 PoP difficulty rely on `SHA3-256` (post-quantum hash-based).
+- **Crypto model:** SPDZ arithmetic MACs (`spdz_mpc`), client-blinded vaults, split-verifier USS, and L2 CW-MAC ticks are information-theoretically secure given physical entropy/QKD and distributed offline Beaver preprocessing (local benchmarks simulate offline triple dealing in-process). Zero-contact offline `vrnm1...` OTS addresses, L2 channel amount checkpoints, `turbo_spdz` commit-then-reveal challenges, fast/hyper per-sender auth tags, and LWMA-1 PoP difficulty rely on `SHA3-256` (post-quantum hash-based).
 - **Consensus limit:** Under a `> 1/3` Byzantine cartel, no protocol guarantees automatic liveness. Vernam halts finality safely, slashes offenders via verified proofs, and recovers via deterministic Glass-Break fork choice.
 
 Architecture notes: [VERNAM_V1_ARCHITECTURE.md](VERNAM_V1_ARCHITECTURE.md)

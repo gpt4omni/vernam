@@ -2712,7 +2712,9 @@ mod tests {
         let mut cluster = ValidatorClusterOrchestrator::spawn_local_tcp_cluster(7, 2)
             .expect("spawn 7-validator TCP cluster");
         assert_eq!(cluster.num_validators(), 7);
-        assert_eq!(cluster.daemon(0).unwrap().beacon_config().threshold, 5);
+        // C-05: BGW unique-decoding beacon degree d = f = 2 => threshold = f + 1 = 3, quorum = N - f = 5.
+        assert_eq!(cluster.daemon(0).unwrap().beacon_config().threshold, 3);
+        assert_eq!(cluster.daemon(0).unwrap().beacon_config().quorum(), 5);
 
         cluster.mint_shielded_balance_over_tcp(0, 5_000).unwrap();
         cluster.execute_shielded_transfer_over_tcp(0, 3, 1_200).unwrap();
@@ -2720,7 +2722,7 @@ mod tests {
         assert_eq!(cluster.query_shielded_balance_over_tcp(3).unwrap(), 1_200);
 
         let before = cluster.verify_split_share_isolation(0).unwrap();
-        assert_eq!(before.threshold, 5);
+        assert_eq!(before.threshold, 3);
         assert_eq!(before.reconstructed_balance, 3_800);
         assert!(before.all_quorum_subsets_agree);
         assert!(before.under_threshold_zero_info_verified);
