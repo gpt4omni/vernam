@@ -6,7 +6,7 @@
 
 <p align="center">
   Zero-dependency Rust ledger built on information theory over F<sub>2<sup>127</sup>-1</sub>.<br/>
-  <code>0 external crates</code> · <code>0.5 VRNM</code> tail emission + <code>20%</code> fee burn · <code>1 vern</code> min fee · <code>MIT</code>
+  <code>0 external crates</code> · <code>0.5 VRNM</code> tail emission + <code>20%</code> fee burn · <code>10,000 vern</code> L1 Express fee · <code>MIT</code>
 </p>
 
 ---
@@ -22,19 +22,19 @@
 
 ---
 
-## Benchmarks (`v4.4.0`)
+## Benchmarks (`v4.5.0`)
 
 Intel i9-11900 (8 AVX-512IFMA cores, `cargo run --release -- bench --hyper`). Every row reports real wall-clock measurements with exact scope and prep costs.
 
-| Layer | Result (`v4.4.0`) | Exact Scope |
+| Layer | Result (`v4.5.0`) | Exact Scope |
 | :--- | :--- | :--- |
-| L1 per-sender keyed SHA3-256 auth | **4.53M TPS exec** / **1.24M TPS prep+exec** (`prep 0.31 s`) | In-memory 8 shards (`32 KiB/shard` L1d-hot), per-tx keyed SHA3-256 + batch MAC (not WOTS+/USS, no network/disk) |
-| L1 proposer-batch-sealed | **16.7M TPS exec** / **12.2M TPS prep+exec** (`prep 0.04 s`) | In-memory 8 shards (`32 KiB/shard` L1d-hot), registered batch MAC only (no per-sender sigs) |
-| 4-thread 2-phase TCP replication | **481k TPS** (`5.38 ms` p50 commit) | Single-process `127.0.0.1` sockets, per-sender auth + Prepare/Commit QC, `96.2 B/tx` total wire |
-| 4-thread 2-phase TCP (`100 ms` delay) | **501k TPS** (`119.0 ms` p50 commit) | Loopback + 100 ms user-space FIFO delay queue, `W=32`, `128 waves` (not real WAN TCP/`tc netem`) |
-| Shielded `(3-of-4)` SPDZ (52-bit) | **142k TPS online** / **1,766 TPS prep+online** (`prep 1.15 s`) | In-process shared-mem, 52-bit amount-only privacy (no sender auth/recipient bucket), simulated dealer triples |
-| Owned-object fast path | **2.90M TPS exec** / **559k TPS pre-sign+exec** | Single-node in-memory non-consensus multi-round zero-sum transfers, isolated owner keys |
-| L2 streaming channels (full tick) | **879 ns/tick** (`1.14M ticks/s` 1T, `53.6 ms` setup) | Feeless off-chain real SHA3-256 + CW-MAC + pad burn + WOTS+ checkpointing |
+| L1 per-sender keyed SHA3-256 auth | **5.21M TPS exec** / **1.15M TPS prep+exec** (`prep 0.35 s`) | In-memory 8 shards (`32 KiB/shard` L1d-hot), per-tx keyed SHA3-256 + batch MAC (not WOTS+/USS, no network/disk) |
+| L1 proposer-batch-sealed | **19.4M TPS exec** / **13.6M TPS prep+exec** (`prep 0.03 s`) | In-memory 8 shards (`32 KiB/shard` L1d-hot), registered batch MAC only (no per-sender sigs) |
+| 4-thread 2-phase BFT TCP | **448k TPS** (`11.8 ms` p50 finality) | Single-process `127.0.0.1` sockets, `B=8192, W=16, 64 waves`, per-sender auth + Prepare/Commit QC + follower ACK (`96.25 B/tx`) |
+| 4-thread 2-phase BFT TCP (`100 ms` delay) | **337k TPS** (`312.2 ms` p50 finality) | Matched config (`B=8192, W=16, 64 waves`) + 100 ms user-space FIFO delay queue + follower ACK (not real WAN TCP/`tc netem`) |
+| Shielded `(3-of-4)` SPDZ (52-bit) | **134k TPS online** / **1,686 TPS prep+online** (`prep 1.20 s`) | In-process shared-mem, 52-bit amount-only privacy (no sender auth/recipient bucket), simulated dealer triples |
+| Owned-object fast path | **2.07M TPS exec** / **671k TPS pre-sign+exec** | Single-node in-memory non-consensus multi-round zero-sum transfers, isolated owner keys |
+| L2 streaming channels (full tick) | **918 ns/tick** (`1.09M ticks/s` 1T, `56.1 ms` setup) | Feeless off-chain real SHA3-256 + CW-MAC + pad burn + WOTS+ checkpointing |
 
 ---
 

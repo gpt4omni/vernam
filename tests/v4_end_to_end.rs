@@ -116,9 +116,9 @@ fn test_v4_all_compact_fraud_proofs_bridge_to_universal_cert_under_4096b() {
         epoch: bad_hdr.epoch,
         view: 0,
         proposer_id: 0,
-        prev_header_hash: state_fp.prev_header.header_hash::<Sha3StateHash256>(),
+        prev_header_hash: vernam_rs::safety_finality::GENESIS_HEADER_HASH,
         tx_root: bad_hdr.tx_root,
-        state_root: bad_hdr.state_root,
+        state_root: bad_hdr.consensus_state_root(),
         validator_set_root: [0x20u8; 32],
         nullifier_root: bad_hdr.nullifier_root,
         total_minted: bad_hdr.supply.total_minted,
@@ -138,6 +138,7 @@ fn test_v4_all_compact_fraud_proofs_bridge_to_universal_cert_under_4096b() {
         chain_id,
         &sf_sigs,
         &auth,
+        None,
     )
     .unwrap();
     let b1 = c1.to_bytes().unwrap();
@@ -149,10 +150,11 @@ fn test_v4_all_compact_fraud_proofs_bridge_to_universal_cert_under_4096b() {
     c1_forged.offenders.push(2);
     assert!(c1_forged.verify(&auth).is_err());
 
-    // 2. SPDZ BlameCertificate -> UniversalFraudCert (H-25: culprit pre-opening SPDZ sig!)
+    // 2. SPDZ BlameCertificate -> UniversalFraudCert (C-03/H-25: pre-committed BDOZ keys + culprit pre-opening sig!)
     let spdz_k = 0x1122_3344_5566_7789u128;
     let spdz_s = 0x99AA_BBCC_DDEE_FF01u128;
     let spdz_x = 123u128;
+    let spdz_rho = [0x5Au8; 16];
     let spdz_bad_tag = vernam_rs::field::add_mod(
         vernam_rs::field::add_mod(vernam_rs::field::mul_mod(spdz_k, spdz_x), spdz_s),
         1,
@@ -165,6 +167,8 @@ fn test_v4_all_compact_fraud_proofs_bridge_to_universal_cert_under_4096b() {
         CheaterReason::PairwiseItMacMismatch,
         vernam_rs::state_validity::encode_verifiable_spdz_bdoz_blame_transcript(
             spdz_ctx,
+            10,
+            spdz_rho,
             spdz_k,
             spdz_s,
             spdz_x,
@@ -172,6 +176,11 @@ fn test_v4_all_compact_fraud_proofs_bridge_to_universal_cert_under_4096b() {
         ),
     );
     let committee_map = [10u64, 11, 12, 13];
+    let mut bdoz_commits = std::collections::BTreeMap::new();
+    bdoz_commits.insert(
+        (99u64, 10u64, 13u64),
+        vernam_rs::state_validity::compute_bdoz_key_commitment(99, 10, 13, spdz_k, spdz_s, &spdz_rho),
+    );
     let spdz_msg = vernam_rs::state_validity::spdz_blame_culprit_sign_bytes(
         &spdz_ctx,
         13,
@@ -179,14 +188,29 @@ fn test_v4_all_compact_fraud_proofs_bridge_to_universal_cert_under_4096b() {
     )
     .unwrap();
     let spdz_sig = vkeys[&13].sign_message(&spdz_msg);
-    let c2 = bridge_spdz_blame_to_universal_cert(&blame, 2, 5, &committee_map, &spdz_sig, &auth)
-        .unwrap();
+    let c2 = bridge_spdz_blame_to_universal_cert(
+        &blame,
+        2,
+        5,
+        &committee_map,
+        &spdz_sig,
+        &auth,
+        Some(&bdoz_commits),
+    )
+    .unwrap();
     let b2 = c2.to_bytes().unwrap();
     assert_eq!(c2.kind, UniversalFraudKind::SpdzBlame);
     assert_eq!(c2.offenders, vec![13]);
     assert!(b2.len() <= MAX_UNIVERSAL_FRAUD_CERT_BYTES);
     assert_eq!(UniversalFraudCert::from_bytes(&b2).unwrap(), c2);
-    assert!(c2.verify(&auth).is_ok());
+    // C-03: Must fail without pre-committed BDOZ keys and pass with registered commitment context!
+    assert!(c2.verify(&auth).is_err());
+    let ctx_spdz = UniversalFraudVerifyContext {
+        chain_id,
+        bdoz_key_commitments: Some(&bdoz_commits),
+        ..Default::default()
+    };
+    assert!(c2.verify_with_context(&auth, &ctx_spdz).is_ok());
 
     // 3. Agent CapabilityBreachProof -> UniversalFraudCert (M-02/H-25: verified against registered cert!)
     let owner_seed = OtsSecretSeed::from_parts([0x11u8; 32], [0x22u8; 32]);
@@ -350,7 +374,15 @@ fn test_v4_all_compact_fraud_proofs_bridge_to_universal_cert_under_4096b() {
     assert_eq!(c5.kind, UniversalFraudKind::DelegationCapBreach);
     assert!(b5.len() <= MAX_UNIVERSAL_FRAUD_CERT_BYTES);
     assert_eq!(UniversalFraudCert::from_bytes(&b5).unwrap(), c5);
-    assert!(c5.verify(&auth).is_ok());
+    // M-04: Must bind offenders to registered (cert_id -> owner_vid) in context!
+    let mut reg_sess = std::collections::BTreeMap::new();
+    reg_sess.insert(d_cert.cert_id(), 4u64);
+    let ctx_sess = UniversalFraudVerifyContext {
+        chain_id,
+        registered_session_certs: Some(&reg_sess),
+        ..Default::default()
+    };
+    assert!(c5.verify_with_context(&auth, &ctx_sess).is_ok());
 
     // 6. FractalShardMesh ShardDeltaFraudProof -> UniversalFraudCert (C-05/C-06/C-28: offender-signed SDFQ!)
     let bad_deltas = vec![
@@ -568,6 +600,7 @@ fn test_v4_agi_runtime_dark_pool_and_blind_compute_escrow_integration() {
     .unwrap();
     let settled = esc_ok
         .execute_and_settle(
+            &[2; 32],
             300,
             50,
             &spdz,
@@ -594,6 +627,7 @@ fn test_v4_agi_runtime_dark_pool_and_blind_compute_escrow_integration() {
     .unwrap();
     let refunded = esc_bad
         .execute_and_settle(
+            &[2; 32],
             500,
             50,
             &spdz,

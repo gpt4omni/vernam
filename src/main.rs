@@ -1026,16 +1026,18 @@ fn cmd_security_check() -> Result<(), String> {
     let tip = state_eng.tip_header();
     let mut parent_for_bridge = parent_hdr;
     parent_for_bridge.height = tip.height;
+    parent_for_bridge.epoch = tip.epoch;
     parent_for_bridge.tx_root = tip.tx_root;
-    parent_for_bridge.state_root = tip.state_root;
+    parent_for_bridge.state_root = tip.consensus_state_root();
     parent_for_bridge.nullifier_root = tip.nullifier_root;
     parent_for_bridge.total_minted = tip.supply.total_minted;
     parent_for_bridge.total_burned = tip.supply.total_burned;
     parent_for_bridge.circulating_supply = tip.supply.circulating_supply;
     let mut bad_block_hdr = hdr_a.clone();
+    bad_block_hdr.epoch = bad_hdr.epoch;
     bad_block_hdr.prev_header_hash = parent_for_bridge.header_hash();
     bad_block_hdr.tx_root = bad_hdr.tx_root;
-    bad_block_hdr.state_root = bad_hdr.state_root;
+    bad_block_hdr.state_root = bad_hdr.consensus_state_root();
     bad_block_hdr.nullifier_root = bad_hdr.nullifier_root;
     bad_block_hdr.total_minted = MAX_SUPPLY + 1;
     bad_block_hdr.circulating_supply = MAX_SUPPLY + 1;
@@ -1135,6 +1137,11 @@ fn cmd_security_check() -> Result<(), String> {
 
     // Pillar 8: Anti-MEV Oblivious Dark-Pool Batch Auction (15/16 Privacy + 0 MEV + Tamper Abort)
     println!("[8/10] Anti-MEV Oblivious Dark-Pool Batch Auction (15/16 Privacy, 0 MEV)");
+    // C-01: Pillar 3 deliberately tainted `spdz` via active tamper; spin up a fresh untainted SPDZ epoch!
+    let dp_spdz = SpdzProtocolEngine::new(
+        SpdzCommitteeConfig::default_for_parties(16).map_err(|e| format!("{e}"))?,
+    )
+    .map_err(|e| format!("{e}"))?;
     let grid = vec![90u64, 95, 100, 105, 110];
     let mut dp_a = AntiMevDarkPoolBatch::new(1, grid.clone()).map_err(|e| format!("{e}"))?;
     let mut dp_b = AntiMevDarkPoolBatch::new(1, grid.clone()).map_err(|e| format!("{e}"))?;
@@ -1146,20 +1153,20 @@ fn cmd_security_check() -> Result<(), String> {
     ];
     for &(tid, side, lvl, qty) in &specs {
         dp_a.submit_blind_order(
-            AntiMevDarkPoolBatch::encrypt_order(&spdz, tid, side, lvl, qty, grid.len())
+            AntiMevDarkPoolBatch::encrypt_order(&dp_spdz, tid, side, lvl, qty, grid.len())
                 .map_err(|e| format!("{e}"))?,
         )
         .map_err(|e| format!("{e}"))?;
     }
     for &(tid, side, lvl, qty) in specs.iter().rev() {
         dp_b.submit_blind_order(
-            AntiMevDarkPoolBatch::encrypt_order(&spdz, tid, side, lvl, qty, grid.len())
+            AntiMevDarkPoolBatch::encrypt_order(&dp_spdz, tid, side, lvl, qty, grid.len())
                 .map_err(|e| format!("{e}"))?,
         )
         .map_err(|e| format!("{e}"))?;
     }
-    let clear_a = dp_a.seal_and_clear(300, &spdz, &commit).map_err(|e| format!("{e}"))?;
-    let clear_b = dp_b.seal_and_clear(400, &spdz, &commit).map_err(|e| format!("{e}"))?;
+    let clear_a = dp_a.seal_and_clear(300, &dp_spdz, &commit).map_err(|e| format!("{e}"))?;
+    let clear_b = dp_b.seal_and_clear(400, &dp_spdz, &commit).map_err(|e| format!("{e}"))?;
     if clear_a != clear_b || clear_a.clearing_price != 100 || clear_a.matched_volume != 140 {
         let _ = fs::remove_dir_all(&base_tmp);
         return Err("FAIL: Anti-MEV dark-pool order independence failed!".to_string());
@@ -1522,7 +1529,7 @@ fn cmd_agi_demo() -> Result<(), String> {
     )
     .map_err(|e| format!("{e}"))?;
     let esc_res = esc
-        .execute_and_settle(600, 50, &spdz4, &enc_w, &bias, spdz4.deal_secret(137).unwrap(), esc_triples, &commit)
+        .execute_and_settle(&vendor, 600, 50, &spdz4, &enc_w, &bias, spdz4.deal_secret(137).unwrap(), esc_triples, &commit)
         .map_err(|e| format!("{e}"))?;
     assert_eq!(esc_res.state, EscrowState::ReleasedToProvider);
     println!(
