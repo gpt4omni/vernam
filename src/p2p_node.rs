@@ -60,8 +60,31 @@ pub const MAX_P2P_FAUCET_PER_REQUEST: u64 = 100_000;
 const _: () = assert!(TREASURY_INITIAL_BALANCE <= MAX_SUPPLY);
 
 /// Domain separator for P2P transaction sender Carter-Wegman authentication tags (`F_(2^127 - 1)`).
+/// Strictly disjoint from `AUTH_DOMAIN_P2P_TX = 5` (matches `testnet_server::AUTH_DOMAIN_REGISTER = 4`).
+pub const AUTH_DOMAIN_REGISTER: u64 = 4;
+
 /// Strictly disjoint from `testnet_server::AUTH_DOMAIN_REGISTER = 4` (matches `wallet::AUTH_DOMAIN_P2P_TX = 5`).
 pub const AUTH_DOMAIN_P2P_TX: u64 = 5;
+
+/// Compute the 128-bit Carter-Wegman authentication tag authorizing a `POST /p2p/register` refill
+/// for an already-claimed account under `AUTH_DOMAIN_REGISTER = 4` (H-33).
+pub fn compute_p2p_register_auth_tag(
+    account_id: u32,
+    auth_page_id: u64,
+    batch_digest: &[u8; 32],
+    r: u128,
+    s: u128,
+) -> [u8; 16] {
+    let r = reduce(r);
+    let mut acc = mul_mod(reduce(AUTH_DOMAIN_REGISTER as u128), r);
+    acc = mul_mod(add_mod(acc, reduce(account_id as u128)), r);
+    acc = mul_mod(add_mod(acc, reduce(auth_page_id as u128)), r);
+    let lo = u128::from_le_bytes(batch_digest[0..16].try_into().unwrap());
+    let hi = u128::from_le_bytes(batch_digest[16..32].try_into().unwrap());
+    acc = mul_mod(add_mod(acc, reduce(lo)), r);
+    acc = mul_mod(add_mod(acc, reduce(hi)), r);
+    add_mod(acc, reduce(s)).to_le_bytes()
+}
 
 /// Maximum one-time sender auth keys accepted in a single `POST /p2p/register` call.
 const MAX_REGISTER_KEYS_PER_CALL: usize = 256;
@@ -952,6 +975,41 @@ pub fn compute_block_tag_with_signed(
     acc.to_le_bytes()
 }
 
+/// Compute the pairwise Carter-Wegman block transport MAC (`X-VRNM-Peer-Mac`) binding ALL block
+/// fields INCLUDING `claimed_block_tag` (`block.block_tag_hex`) so an on-path MITM or replayer
+/// cannot mutate `block_tag` to fork honest nodes or trigger 24-hour equivocation bans (C-25).
+pub fn compute_pairwise_block_mac(
+    height: u64,
+    proposer_id: u64,
+    prev_tag: &[u8; 16],
+    claimed_block_tag: &[u8; 16],
+    timestamp_secs: u64,
+    txs: &[P2pTx],
+    signed_txs: &[String],
+    pairwise_key: &BlockSealKey,
+) -> [u8; 16] {
+    let base_tag = compute_block_tag_with_signed(
+        height,
+        proposer_id,
+        prev_tag,
+        timestamp_secs,
+        txs,
+        signed_txs,
+        pairwise_key,
+    );
+    let derived = pairwise_key.derive_height_key(height, proposer_id, prev_tag);
+    let cw_r = derived.r();
+    let cw_s = derived.s();
+    let mut acc = reduce(u128::from_le_bytes(base_tag));
+    // Domain-separate pairwise MAC and fold claimed_block_tag with trailing * cw_r + cw_s.
+    acc = mul_mod(add_mod(acc, reduce(0x5057_4D41_4331u128)), cw_r);
+    let lo8 = u64::from_le_bytes(claimed_block_tag[0..8].try_into().unwrap()) as u128;
+    let hi8 = u64::from_le_bytes(claimed_block_tag[8..16].try_into().unwrap()) as u128;
+    acc = mul_mod(add_mod(acc, lo8), cw_r);
+    acc = mul_mod(add_mod(acc, hi8), cw_r);
+    add_mod(acc, cw_s).to_le_bytes()
+}
+
 // ============================================================================
 // 2. Address Normalization & Bitcoin Core-Style DNS Seed Resolution
 // ============================================================================
@@ -1233,6 +1291,8 @@ pub struct P2pNodeState {
     pub spent_nullifiers: BTreeSet<Digest32>,
     /// Public OTS Merkle roots registered per account ID (`account_id -> 32-byte root`).
     pub ots_auth_roots: BTreeMap<u32, [u8; 32]>,
+    /// Accounts whose CW-MAC key ownership has been claimed (blocks unauthenticated takeover, H-33).
+    registered_accounts: BTreeSet<u32>,
     /// Recent human-readable P2P & consensus events.
     pub recent_events: Vec<String>,
 }
@@ -1257,17 +1317,14 @@ enum PeerSubnetKey {
 /// Extract a `/24` IPv4 (or `/48` IPv6 / lowercase hostname) eclipse-defense subnet key for
 /// `norm_addr`, resolving DNS hostnames to their canonical IP before bucketing (H-31) and
 /// returning `None` for loopback (`127.0.0.0/8`, `::1`, `localhost`) so local multi-node tests work.
-fn peer_subnet_key(norm_addr: &str) -> Option<PeerSubnetKey> {
+fn peer_subnet_key(norm_addr: &str, allow_loopback_multi: bool) -> Option<PeerSubnetKey> {
     let (host, _) = parse_host_port(norm_addr).ok()?;
-    if let Some(ip) = host
-        .parse::<IpAddr>()
-        .ok()
-        .map(crate::p2p_mesh::canonicalize_ip)
-        .or_else(|| crate::p2p_mesh::resolve_peer_ip(norm_addr))
-    {
+    // M-15: Non-blocking IP lookup (literal IP or pre-resolved cache) so global state Mutex is
+    // NEVER held across blocking DNS resolution!
+    if let Some(ip) = crate::p2p_mesh::cached_or_literal_peer_ip(norm_addr) {
         return match ip {
             IpAddr::V4(v4) => {
-                if v4.is_loopback() {
+                if allow_loopback_multi && v4.is_loopback() {
                     None
                 } else {
                     let o = v4.octets();
@@ -1275,7 +1332,7 @@ fn peer_subnet_key(norm_addr: &str) -> Option<PeerSubnetKey> {
                 }
             }
             IpAddr::V6(v6) => {
-                if v6.is_loopback() {
+                if allow_loopback_multi && v6.is_loopback() {
                     None
                 } else {
                     let s = v6.segments();
@@ -1284,7 +1341,7 @@ fn peer_subnet_key(norm_addr: &str) -> Option<PeerSubnetKey> {
             }
         };
     }
-    if host.eq_ignore_ascii_case("localhost") {
+    if allow_loopback_multi && host.eq_ignore_ascii_case("localhost") {
         None
     } else {
         Some(PeerSubnetKey::Host(host.to_ascii_lowercase()))
@@ -1332,7 +1389,7 @@ impl P2pNodeState {
         seen_block_tags.insert(GENESIS_TAG_HEX.to_string());
 
         let self_node_id = derive_node_id(b"vernam-p2p-node", config.node_id);
-        let mut mesh_policy = SubnetDiversityPolicy::default();
+        let mut mesh_policy = SubnetDiversityPolicy::loopback_dev();
         mesh_policy.max_inbound_per_v4_24 = MAX_PEERS_PER_SUBNET;
         mesh_policy.max_inbound_per_v6_48 = MAX_PEERS_PER_SUBNET;
         let mesh_peers = AntiEclipsePeerTable::new(self_node_id, mesh_policy);
@@ -1381,6 +1438,7 @@ impl P2pNodeState {
             chain_id: Network::Testnet.chain_id(),
             spent_nullifiers: BTreeSet::new(),
             ots_auth_roots: BTreeMap::new(),
+            registered_accounts: BTreeSet::new(),
             recent_events: Vec::with_capacity(MAX_RECENT_EVENTS),
         };
 
@@ -1660,6 +1718,24 @@ impl P2pNodeState {
         }
         let claimed_tag = hex_decode_16(&block.block_tag_hex)
             .ok_or_else(|| "invalid persisted block_tag".to_string())?;
+        // L-05: Restore monotonic faucet_seq from persisted treasury txs so restarting a node
+        // never collides with already-consumed treasury page_ids in `used_pages`.
+        let local_node_prefix = self.config.node_id & 0xFFFF_FFFF;
+        for tx in &block.txs {
+            if tx.sender == TREASURY_ACCOUNT_ID {
+                let seq_from_page = if (tx.page_id >> 32) == local_node_prefix {
+                    (tx.page_id & 0xFFFF_FFFF).saturating_add(1)
+                } else {
+                    0
+                };
+                self.faucet_seq = self
+                    .faucet_seq
+                    .max(seq_from_page)
+                    .max(tx.nonce.saturating_add(1));
+            } else {
+                self.registered_accounts.insert(tx.sender);
+            }
+        }
         self.balances = next_balances;
         self.total_faucet_minted = next_faucet_minted;
         self.used_pages = next_pages;
@@ -1961,6 +2037,7 @@ impl P2pNodeState {
         for &(page_id, r, s) in keys {
             self.sender_auth_keys.insert((account_id, page_id), (r, s));
         }
+        self.registered_accounts.insert(account_id);
         Ok(keys.len())
     }
 
@@ -2048,7 +2125,22 @@ impl P2pNodeState {
         let hardened = !self.allow_dev_faucet;
         reject_ssrf_literal_host_with_policy(&host, hardened)?;
         if hardened && host.parse::<IpAddr>().is_err() {
-            resolve_seed_addrs_with_policy(&norm_addr, true)?;
+            // M-15: Check cached pre-resolved IP inside the lock (NEVER execute blocking DNS
+            // while holding the global state Mutex!).
+            match crate::p2p_mesh::cached_or_literal_peer_ip(&norm_addr) {
+                Some(ip) => {
+                    if is_ssrf_blocked_ip_with_policy(ip, true) {
+                        return Err(format!(
+                            "SSRF protection: resolved IP {ip} for '{norm_addr}' is forbidden"
+                        ));
+                    }
+                }
+                None => {
+                    return Err(format!(
+                        "hardened mode requires pre-resolved IP for DNS peer '{norm_addr}'"
+                    ));
+                }
+            }
         }
         let now = now_secs();
         if self.ban_manager.is_banned(&norm_addr, now) {
@@ -2065,19 +2157,23 @@ impl P2pNodeState {
             info.qber = 0.0;
         }
         let is_new = !self.peers.contains_key(&norm_addr);
+        let allow_loopback = self.allow_dev_faucet;
         if is_new {
             // Eclipse-attack defense: cap peers per non-loopback /24 IPv4 (or /48 IPv6) subnet.
-            if let Some(subnet) = peer_subnet_key(&norm_addr) {
+            if let Some(subnet) = peer_subnet_key(&norm_addr, allow_loopback) {
                 let same_subnet_count = self
                     .peers
                     .keys()
-                    .filter(|k| peer_subnet_key(k).as_ref() == Some(&subnet))
+                    .filter(|k| peer_subnet_key(k, allow_loopback).as_ref() == Some(&subnet))
                     .count();
                 if same_subnet_count >= MAX_PEERS_PER_SUBNET {
                     let stale_in_subnet = self
                         .peers
                         .iter()
-                        .filter(|(k, p)| !p.healthy && peer_subnet_key(k).as_ref() == Some(&subnet))
+                        .filter(|(k, p)| {
+                            !p.healthy
+                                && peer_subnet_key(k, allow_loopback).as_ref() == Some(&subnet)
+                        })
                         .min_by_key(|(_, p)| p.last_seen_secs)
                         .map(|(k, _)| k.clone());
                     if let Some(evict_key) = stale_in_subnet {
@@ -2535,10 +2631,11 @@ impl P2pNodeState {
             let claimed_mac = hex_decode_16(mac_hex).ok_or_else(|| {
                 TxReject::Unauthorized("invalid 32-hex X-VRNM-Peer-Mac header".to_string())
             })?;
-            let expected_mac = compute_block_tag_with_signed(
+            let expected_mac = compute_pairwise_block_mac(
                 block.height,
                 block.proposer_id,
                 &prev_tag,
+                &claimed_block_tag,
                 block.timestamp_secs,
                 &block.txs,
                 &block.signed_txs,
@@ -2613,6 +2710,12 @@ impl P2pNodeState {
         let mut batch_user_keys: BTreeSet<(u32, u64)> = BTreeSet::new();
         for tx in &block.txs {
             if tx.sender == TREASURY_ACCOUNT_ID {
+                // L-05: Hardened mainnet nodes forbid treasury faucet transactions completely.
+                if !self.allow_dev_faucet {
+                    return Err(TxReject::Unauthorized(
+                        "treasury faucet transactions are forbidden on hardened nodes".to_string(),
+                    ));
+                }
                 if !authenticated_via_pairwise {
                     let (tx_r, tx_s) = self.seal_key.derive_treasury_tx_key(tx.page_id, tx.nonce);
                     let expected = compute_p2p_tx_auth_tag(
@@ -2776,10 +2879,17 @@ enum GossipJob {
     VerifyPeerDialback { addr: String },
 }
 
-/// Shared non-blocking gossip queue drained by a single joinable worker thread (zero thread leaks).
+const MAX_DIALBACK_QUEUE: usize = 32;
+const DIALBACK_COOLDOWN_SECS: u64 = 30;
+const DIALBACK_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Shared non-blocking gossip queue with strict isolation between block/sync gossip and
+/// unsolicited peer dial-back verification so 1 blackholed IP can NEVER starve gossip (H-33).
 struct GossipQueue {
     jobs: Mutex<VecDeque<GossipJob>>,
     cv: Condvar,
+    dialback_jobs: Mutex<(VecDeque<String>, BTreeSet<String>, BTreeMap<String, u64>)>,
+    dialback_cv: Condvar,
 }
 
 impl GossipQueue {
@@ -2787,10 +2897,16 @@ impl GossipQueue {
         Self {
             jobs: Mutex::new(VecDeque::new()),
             cv: Condvar::new(),
+            dialback_jobs: Mutex::new((VecDeque::new(), BTreeSet::new(), BTreeMap::new())),
+            dialback_cv: Condvar::new(),
         }
     }
 
     fn push(&self, job: GossipJob) {
+        if let GossipJob::VerifyPeerDialback { addr } = job {
+            self.push_dialback(addr);
+            return;
+        }
         let mut q = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
         if matches!(job, GossipJob::CatchUpSync)
             && q.iter().any(|existing| matches!(existing, GossipJob::CatchUpSync))
@@ -2804,8 +2920,35 @@ impl GossipQueue {
         self.cv.notify_one();
     }
 
+    fn push_dialback(&self, addr: String) {
+        let now = now_secs();
+        let mut guard = self.dialback_jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let (ref mut queue, ref mut in_queue, ref mut last_attempt) = *guard;
+        if in_queue.contains(&addr) || queue.len() >= MAX_DIALBACK_QUEUE {
+            return;
+        }
+        if let Some(&ts) = last_attempt.get(&addr)
+            && now.saturating_sub(ts) < DIALBACK_COOLDOWN_SECS
+        {
+            return;
+        }
+        if last_attempt.len() >= 1_024 {
+            last_attempt.retain(|_, &mut ts| now.saturating_sub(ts) < DIALBACK_COOLDOWN_SECS);
+            if last_attempt.len() >= 1_024
+                && let Some(first) = last_attempt.keys().next().cloned()
+            {
+                last_attempt.remove(&first);
+            }
+        }
+        last_attempt.insert(addr.clone(), now);
+        in_queue.insert(addr.clone());
+        queue.push_back(addr);
+        self.dialback_cv.notify_one();
+    }
+
     fn wake_all(&self) {
         self.cv.notify_all();
+        self.dialback_cv.notify_all();
     }
 }
 
@@ -2876,8 +3019,16 @@ impl P2pNode {
     }
 
     /// Enable or disable the devnet `/faucet` endpoint (`false` on hardened mainnet nodes).
+    /// Also enforces strict production loopback diversity (`allow_loopback_multi = false`, M-15)
+    /// and zeroes genesis treasury balance when disabled at height 0 (L-05).
     pub fn set_dev_faucet_enabled(&self, enabled: bool) {
-        lock_or_recover(&self.state).allow_dev_faucet = enabled;
+        let mut guard = lock_or_recover(&self.state);
+        guard.allow_dev_faucet = enabled;
+        guard.mesh_peers.set_allow_loopback_multi(enabled);
+        guard.ban_manager.set_allow_loopback_multi(enabled);
+        if !enabled && guard.height == 0 {
+            guard.balances.insert(TREASURY_ACCOUNT_ID, 0);
+        }
     }
 
     /// Configure the per-IP inbound HTTP/P2P request rate limit (requests per 1-second window).
@@ -2955,39 +3106,71 @@ impl P2pNode {
                     GossipJob::CatchUpSync => {
                         let _ = run_announce_and_sync(&state, &shutdown);
                     }
-                    GossipJob::VerifyPeerDialback { addr } => {
-                        let (blocked, hardened) = {
-                            let guard = lock_or_recover(state.as_ref());
-                            (
-                                guard.is_self(None, &addr) || guard.is_partition_blocked(&addr),
-                                !guard.allow_dev_faucet,
-                            )
-                        };
-                        if !blocked {
-                            let ok = http_request_with_headers_and_policy(
-                                &addr,
-                                "GET",
-                                "/health",
-                                None,
-                                None,
-                                &[],
-                                Duration::from_millis(800),
-                                hardened,
-                            )
-                            .is_ok_and(|(st, _)| st == 200);
-                            if ok {
-                                lock_or_recover(state.as_ref()).set_peer_health(&addr, true);
-                            }
-                        }
+                    GossipJob::VerifyPeerDialback { .. } => {}
+                }
+            }
+        });
+
+        // Dedicated isolated dial-back verification worker with short timeout so blackholed
+        // announced IPs can NEVER stall block gossip or catch-up sync (H-33).
+        let state_db = Arc::clone(&self.state);
+        let queue_db = Arc::clone(&self.gossip_queue);
+        let shutdown_db = Arc::clone(&self.shutdown);
+        let dialback_handle = thread::spawn(move || {
+            loop {
+                let addr_opt = {
+                    let mut guard = queue_db
+                        .dialback_jobs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    while guard.0.is_empty() && !shutdown_db.load(Ordering::Acquire) {
+                        let (g, _) = queue_db
+                            .dialback_cv
+                            .wait_timeout(guard, Duration::from_millis(25))
+                            .unwrap_or_else(|e| e.into_inner());
+                        guard = g;
+                    }
+                    if shutdown_db.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let popped = guard.0.pop_front();
+                    if let Some(ref a) = popped {
+                        guard.1.remove(a);
+                    }
+                    popped
+                };
+                let Some(addr) = addr_opt else {
+                    continue;
+                };
+                let (blocked, hardened) = {
+                    let guard = lock_or_recover(state_db.as_ref());
+                    (
+                        guard.is_self(None, &addr) || guard.is_partition_blocked(&addr),
+                        !guard.allow_dev_faucet,
+                    )
+                };
+                if !blocked {
+                    let ok = http_request_with_headers_and_policy(
+                        &addr,
+                        "GET",
+                        "/health",
+                        None,
+                        None,
+                        &[],
+                        DIALBACK_TIMEOUT,
+                        hardened,
+                    )
+                    .is_ok_and(|(st, _)| st == 200);
+                    if ok {
+                        lock_or_recover(state_db.as_ref()).set_peer_health(&addr, true);
                     }
                 }
             }
         });
 
-        self.threads
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(handle);
+        let mut threads = self.threads.lock().unwrap_or_else(|e| e.into_inner());
+        threads.push(handle);
+        threads.push(dialback_handle);
     }
 
     /// Start the HTTP/1.1 TCP accept loop on a background thread (and ensure the gossip worker
@@ -3146,13 +3329,12 @@ fn try_acquire_conn_slot(active: &Arc<AtomicUsize>) -> Option<ConnSlotGuard> {
 }
 
 fn write_early_error_and_close(stream: &mut TcpStream, resp: &[u8]) {
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+    // M-15: Non-blocking / short-timeout write ONLY; NEVER block the single accept thread
+    // waiting on a 20 ms `stream.read()` drain from an idle/malicious client!
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(50)));
     let _ = stream.write_all(resp);
     let _ = stream.flush();
-    let _ = stream.shutdown(Shutdown::Write);
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(20)));
-    let mut drain = [0u8; 2048];
-    let _ = stream.read(&mut drain);
+    let _ = stream.shutdown(Shutdown::Both);
 }
 
 /// Non-blocking accept loop with per-IP rate limiting and bounded concurrency (`MAX_CONCURRENT_CONNS`),
@@ -3234,6 +3416,64 @@ fn handle_http_connection(
     let _ = stream.flush();
 }
 
+/// Enforce browser CSRF defenses on all mutating HTTP `POST` routes (H-36):
+/// 1. Rejects non-JSON `Content-Type` (e.g. `text/plain`, `application/x-www-form-urlencoded`)
+///    with `415 Unsupported Media Type` (allows `application/octet-stream` only on `/p2p/tx`).
+/// 2. Rejects `Sec-Fetch-Site: cross-site` or unauthorized cross-origin `Origin` headers with `403`.
+fn check_p2p_post_csrf(req: &HttpRequest) -> Option<HttpResponse> {
+    if req.method != "POST" {
+        return None;
+    }
+    if let Some(ref sfs) = req.sec_fetch_site
+        && sfs.trim().eq_ignore_ascii_case("cross-site")
+    {
+        return Some(HttpResponse::err_json(
+            403,
+            "Forbidden",
+            "cross-site POST request rejected (Sec-Fetch-Site: cross-site)",
+        ));
+    }
+    if let Some(ref origin) = req.origin {
+        let orig = origin.trim();
+        if !orig.is_empty() {
+            let allowed_env = std::env::var("VRNM_CORS_ORIGIN").ok();
+            let env_match = allowed_env
+                .as_deref()
+                .is_some_and(|allowed| allowed == orig);
+            let same_host = req.host.as_deref().is_some_and(|h| {
+                let h = h.trim();
+                orig.eq_ignore_ascii_case(&format!("http://{h}"))
+                    || orig.eq_ignore_ascii_case(&format!("https://{h}"))
+            });
+            if !env_match && !same_host {
+                return Some(HttpResponse::err_json(
+                    403,
+                    "Forbidden",
+                    "cross-origin POST request rejected",
+                ));
+            }
+        }
+    }
+    let ct_media = req
+        .content_type
+        .as_deref()
+        .and_then(|ct| ct.split(';').next())
+        .map(|m| m.trim().to_ascii_lowercase());
+    let allowed_ct = match ct_media.as_deref() {
+        Some("application/json") => true,
+        Some("application/octet-stream") if req.path == "/p2p/tx" => true,
+        _ => false,
+    };
+    if !allowed_ct {
+        return Some(HttpResponse::err_json(
+            415,
+            "Unsupported Media Type",
+            "POST requests require Content-Type: application/json",
+        ));
+    }
+    None
+}
+
 /// Route a parsed [`HttpRequest`] against `state` and enqueue async gossip jobs as needed.
 fn route_p2p_request(
     state: &Arc<Mutex<P2pNodeState>>,
@@ -3242,6 +3482,9 @@ fn route_p2p_request(
 ) -> HttpResponse {
     if req.method == "OPTIONS" {
         return HttpResponse::no_content();
+    }
+    if let Some(csrf_err) = check_p2p_post_csrf(req) {
+        return csrf_err;
     }
 
     match (req.method.as_str(), req.path.as_str()) {
@@ -3284,23 +3527,25 @@ fn route_p2p_request(
                 Ok(n) => n,
                 Err(e) => return HttpResponse::err_json(400, "Bad Request", &e),
             };
+            // M-15: Resolve and cache DNS IP OUTSIDE global state Mutex lock!
+            let _ = crate::p2p_mesh::resolve_peer_ip(&norm_addr);
 
             let mut guard = lock_or_recover(state.as_ref());
+            // H-33: NEVER allow unauthenticated POST /p2p/announce to overwrite `node_id` or
+            // `height` of an existing peer (blocks chained /p2p/announce -> /p2p/fraud banning!).
+            if guard.peers.contains_key(&norm_addr) {
+                let peers = guard.advertised_peers();
+                return HttpResponse::ok_json(peers_to_json(&peers));
+            }
             // H-22: Unsolicited inbound announcements default to `healthy = false` until
-            // outbound dial-back succeeds (unless already verified healthy in our peer table)!
-            let already_verified = guard
-                .peers
-                .get(&norm_addr)
-                .is_some_and(|existing| existing.healthy);
-            peer.healthy = already_verified;
+            // outbound dial-back succeeds.
+            peer.healthy = false;
             if let Err(e) = guard.upsert_peer(peer) {
                 return HttpResponse::err_json(400, "Bad Request", &e);
             }
             let peers = guard.advertised_peers();
             drop(guard);
-            if !already_verified {
-                queue.push(GossipJob::VerifyPeerDialback { addr: norm_addr });
-            }
+            queue.push(GossipJob::VerifyPeerDialback { addr: norm_addr });
             HttpResponse::ok_json(peers_to_json(&peers))
         }
 
@@ -3379,6 +3624,72 @@ fn route_p2p_request(
                 }
 
                 let mut guard = lock_or_recover(state.as_ref());
+                if guard.ots_auth_roots.contains_key(&account_id) {
+                    return HttpResponse::err_json(
+                        403,
+                        "Forbidden",
+                        "account is protected by non-custodial OTS root; CW-MAC registration forbidden",
+                    );
+                }
+                let already_claimed = guard.registered_accounts.contains(&account_id)
+                    || guard.sender_auth_keys.keys().any(|&(a, _)| a == account_id)
+                    || guard.used_pages.iter().any(|&(a, _)| a == account_id);
+                if already_claimed {
+                    // H-33: Existing accounts MUST authenticate refills with AUTH_DOMAIN_REGISTER!
+                    let Some(auth_page_id) = json.get_u64("auth_page_id") else {
+                        return HttpResponse::err_json(
+                            401,
+                            "Unauthorized",
+                            "account already registered; refill requires 'auth_page_id' and 'auth_tag'",
+                        );
+                    };
+                    let Some(auth_tag_hex) = json.get_str("auth_tag") else {
+                        return HttpResponse::err_json(
+                            401,
+                            "Unauthorized",
+                            "account already registered; refill requires 'auth_page_id' and 'auth_tag'",
+                        );
+                    };
+                    let Some(claimed_tag) = hex_decode_16(auth_tag_hex) else {
+                        return HttpResponse::err_json(
+                            400,
+                            "Bad Request",
+                            "invalid 32-hex 'auth_tag'",
+                        );
+                    };
+                    let Some(&(auth_r, auth_s)) =
+                        guard.sender_auth_keys.get(&(account_id, auth_page_id))
+                    else {
+                        return HttpResponse::err_json(
+                            401,
+                            "Unauthorized",
+                            "unknown or already-consumed auth_page_id for refill",
+                        );
+                    };
+                    let mut batch_buf = Vec::with_capacity(parsed_keys.len() * 40);
+                    for &(pid, r, s) in &parsed_keys {
+                        batch_buf.extend_from_slice(&pid.to_le_bytes());
+                        batch_buf.extend_from_slice(&r.to_le_bytes());
+                        batch_buf.extend_from_slice(&s.to_le_bytes());
+                    }
+                    let batch_digest = crate::keccak::sha3_256(&batch_buf);
+                    let expected = compute_p2p_register_auth_tag(
+                        account_id,
+                        auth_page_id,
+                        &batch_digest,
+                        auth_r,
+                        auth_s,
+                    );
+                    if !ct_eq_16(&claimed_tag, &expected) {
+                        return HttpResponse::err_json(
+                            401,
+                            "Unauthorized",
+                            "invalid AUTH_DOMAIN_REGISTER tag for account refill",
+                        );
+                    }
+                    guard.burn_sender_auth_key(account_id, auth_page_id);
+                    guard.used_pages.insert((account_id, auth_page_id));
+                }
                 let registered = match guard.register_sender_auth_keys(account_id, &parsed_keys) {
                     Ok(n) => n,
                     Err(e) => return HttpResponse::err_json(400, "Bad Request", &e),
@@ -3389,6 +3700,66 @@ fn route_p2p_request(
             } else {
                 let count = json.get_u64("count").unwrap_or(16) as usize;
                 let mut guard = lock_or_recover(state.as_ref());
+                if guard.ots_auth_roots.contains_key(&account_id) {
+                    return HttpResponse::err_json(
+                        403,
+                        "Forbidden",
+                        "account is protected by non-custodial OTS root; CW-MAC registration forbidden",
+                    );
+                }
+                let already_claimed = guard.registered_accounts.contains(&account_id)
+                    || guard.sender_auth_keys.keys().any(|&(a, _)| a == account_id)
+                    || guard.used_pages.iter().any(|&(a, _)| a == account_id);
+                if already_claimed {
+                    let Some(auth_page_id) = json.get_u64("auth_page_id") else {
+                        return HttpResponse::err_json(
+                            401,
+                            "Unauthorized",
+                            "account already registered; refill requires 'auth_page_id' and 'auth_tag'",
+                        );
+                    };
+                    let Some(auth_tag_hex) = json.get_str("auth_tag") else {
+                        return HttpResponse::err_json(
+                            401,
+                            "Unauthorized",
+                            "account already registered; refill requires 'auth_page_id' and 'auth_tag'",
+                        );
+                    };
+                    let Some(claimed_tag) = hex_decode_16(auth_tag_hex) else {
+                        return HttpResponse::err_json(
+                            400,
+                            "Bad Request",
+                            "invalid 32-hex 'auth_tag'",
+                        );
+                    };
+                    let Some(&(auth_r, auth_s)) =
+                        guard.sender_auth_keys.get(&(account_id, auth_page_id))
+                    else {
+                        return HttpResponse::err_json(
+                            401,
+                            "Unauthorized",
+                            "unknown or already-consumed auth_page_id for refill",
+                        );
+                    };
+                    let batch_digest =
+                        crate::keccak::sha3_256(&(count as u64).to_le_bytes());
+                    let expected = compute_p2p_register_auth_tag(
+                        account_id,
+                        auth_page_id,
+                        &batch_digest,
+                        auth_r,
+                        auth_s,
+                    );
+                    if !ct_eq_16(&claimed_tag, &expected) {
+                        return HttpResponse::err_json(
+                            401,
+                            "Unauthorized",
+                            "invalid AUTH_DOMAIN_REGISTER tag for account refill",
+                        );
+                    }
+                    guard.burn_sender_auth_key(account_id, auth_page_id);
+                    guard.used_pages.insert((account_id, auth_page_id));
+                }
                 let start_page_id = json.get_u64("start_page_id").unwrap_or_else(|| {
                     let max_used = guard
                         .used_pages
@@ -3667,19 +4038,50 @@ fn route_p2p_request(
             let guard = lock_or_recover(state.as_ref());
             let blocks = guard.blocks_from_paginated(from_height, limit);
             let mut out = String::from("[");
-            for (i, b) in blocks.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
+            let mut emitted = 0usize;
+            if !blocks.is_empty() {
+                for b in &blocks {
+                    if emitted > 0 {
+                        out.push(',');
+                    }
+                    // H-36: Emit certified `header_hex` and `qc_hex` alongside block metadata so
+                    // `StatelessRpcGateway`'s embedded `LightClient` can cryptographically sync!
+                    let qc_fields = guard.qc_headers.get(&b.height).map(|(hdr, qc)| {
+                        format!(
+                            ",\"header_hex\":\"{}\",\"qc_hex\":\"{}\"",
+                            hex_encode(&hdr.to_bytes()),
+                            hex_encode(&qc.to_bytes())
+                        )
+                    });
+                    out.push_str(&format!(
+                        "{{\"height\":{},\"proposer_id\":{},\"prev_tag\":\"{}\",\"block_tag\":\"{}\",\"tx_count\":{},\"timestamp_secs\":{}{}}}",
+                        b.height,
+                        b.proposer_id,
+                        b.prev_tag_hex,
+                        b.block_tag_hex,
+                        b.txs.len(),
+                        b.timestamp_secs,
+                        qc_fields.as_deref().unwrap_or(""),
+                    ));
+                    emitted += 1;
                 }
-                out.push_str(&format!(
-                    "{{\"height\":{},\"proposer_id\":{},\"prev_tag\":\"{}\",\"block_tag\":\"{}\",\"tx_count\":{},\"timestamp_secs\":{}}}",
-                    b.height,
-                    b.proposer_id,
-                    b.prev_tag_hex,
-                    b.block_tag_hex,
-                    b.txs.len(),
-                    b.timestamp_secs
-                ));
+            } else {
+                for (&h, (hdr, qc)) in guard.qc_headers.range(from_height..).take(limit) {
+                    if emitted > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&format!(
+                        "{{\"height\":{},\"proposer_id\":{},\"prev_tag\":\"{}\",\"block_tag\":\"{}\",\"tx_count\":0,\"timestamp_secs\":{},\"header_hex\":\"{}\",\"qc_hex\":\"{}\"}}",
+                        h,
+                        hdr.proposer_id,
+                        hex_encode(&hdr.prev_header_hash[..16]),
+                        hex_encode(&hdr.header_hash()[..16]),
+                        hdr.timestamp_secs,
+                        hex_encode(&hdr.to_bytes()),
+                        hex_encode(&qc.to_bytes()),
+                    ));
+                    emitted += 1;
+                }
             }
             out.push(']');
             HttpResponse::ok_json(out)
@@ -4550,10 +4952,12 @@ fn gossip_block_to_peers(
             })
             .map(|p| {
                 let mac_hdr = guard.pairwise_peer_keys.get(&p.addr).map(|pk| {
-                    let mac = compute_block_tag_with_signed(
+                    let claimed_block_tag = hex_decode_16(&block.block_tag_hex).unwrap_or([0u8; 16]);
+                    let mac = compute_pairwise_block_mac(
                         block.height,
                         block.proposer_id,
                         &prev_tag,
+                        &claimed_block_tag,
                         block.timestamp_secs,
                         &block.txs,
                         &block.signed_txs,
@@ -4813,6 +5217,9 @@ struct HttpRequest {
     method: String,
     path: String,
     query: Option<String>,
+    host: Option<String>,
+    origin: Option<String>,
+    sec_fetch_site: Option<String>,
     content_type: Option<String>,
     peer_addr_header: Option<String>,
     peer_mac_header: Option<String>,
@@ -5021,6 +5428,9 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
     let mut seen_content_length = false;
     let mut seen_transfer_encoding = false;
     let mut header_count: usize = 0;
+    let mut host: Option<String> = None;
+    let mut origin: Option<String> = None;
+    let mut sec_fetch_site: Option<String> = None;
     let mut content_type: Option<String> = None;
     let mut peer_addr_header: Option<String> = None;
     let mut peer_mac_header: Option<String> = None;
@@ -5057,6 +5467,12 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
             seen_transfer_encoding = true;
         } else if name.eq_ignore_ascii_case("content-type") {
             content_type = Some(val.trim().to_string());
+        } else if name.eq_ignore_ascii_case("host") {
+            host = Some(val.trim().to_string());
+        } else if name.eq_ignore_ascii_case("origin") {
+            origin = Some(val.trim().to_string());
+        } else if name.eq_ignore_ascii_case("sec-fetch-site") {
+            sec_fetch_site = Some(val.trim().to_string());
         } else if name.eq_ignore_ascii_case("x-vrnm-peer-addr") {
             peer_addr_header = Some(val.trim().to_string());
         } else if name.eq_ignore_ascii_case("x-vrnm-peer-mac") {
@@ -5103,6 +5519,9 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
         method,
         path,
         query,
+        host,
+        origin,
+        sec_fetch_site,
         content_type,
         peer_addr_header,
         peer_mac_header,
@@ -6449,13 +6868,41 @@ mod tests {
         .expect("bad pairwise mac");
         assert_eq!(st_bad_pw, 401, "forged pairwise MAC must return 401");
 
-        // Valid pairwise CW-MAC header -> 200 OK!
-        let valid_pw_mac = hex_encode(&compute_block_tag(
+        // C-25: Legacy MAC omitting block_tag_hex MUST be rejected (401)!
+        let legacy_pw_mac = hex_encode(&compute_block_tag(
             block_a.height,
             block_a.proposer_id,
             &[0u8; 16],
             block_a.timestamp_secs,
             &block_a.txs,
+            &pairwise_ab,
+        ));
+        let (st_legacy_pw, _) = http_request_with_headers(
+            &addr_b,
+            "POST",
+            "/p2p/block",
+            Some(block_a.to_json().as_bytes()),
+            Some("application/json"),
+            &[
+                ("X-VRNM-Peer-Addr", addr_a.as_str()),
+                ("X-VRNM-Peer-Mac", legacy_pw_mac.as_str()),
+            ],
+            DEFAULT_PEER_TIMEOUT,
+        )
+        .expect("legacy pairwise mac");
+        assert_eq!(st_legacy_pw, 401, "C-25: pairwise MAC without block_tag binding must fail with 401");
+
+        // Valid C-25 pairwise CW-MAC header (binding block_a.block_tag_hex) -> 200 OK!
+        let claimed_tag_a =
+            crate::testnet_server::parse_hex_16(&block_a.block_tag_hex).expect("block_a tag hex");
+        let valid_pw_mac = hex_encode(&compute_pairwise_block_mac(
+            block_a.height,
+            block_a.proposer_id,
+            &[0u8; 16],
+            &claimed_tag_a,
+            block_a.timestamp_secs,
+            &block_a.txs,
+            &block_a.signed_txs,
             &pairwise_ab,
         ));
         let (st_ok_pw, body_ok_pw) = http_request_with_headers(
@@ -6858,5 +7305,251 @@ mod tests {
         }
 
         node.stop();
+    }
+
+    #[test]
+    fn test_c25_h33_h36_l05_p2p_security_regressions() {
+        let dir = std::env::temp_dir().join(format!(
+            "vernam_p2p_r4_regs_{}_{}",
+            std::process::id(),
+            crate::field::random_field_elem() as u64
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // --- C-25: Flipping 1 bit in block.block_tag_hex invalidates X-VRNM-Peer-Mac (401),
+        //           never forks tip_tag, and NEVER bans the honest peer! ---
+        let seal_a = BlockSealKey::generate();
+        let seal_b = BlockSealKey::generate();
+        let pairwise = BlockSealKey::generate();
+        let node_a = P2pNode::bind(P2pNodeConfig {
+            node_id: 1,
+            bind_addr: "127.0.0.1:0".to_string(),
+            advertise_addr: "127.0.0.1:0".to_string(),
+            seeds: vec![],
+            gossip_interval_ms: 5_000,
+            cluster_seal_key: Some(seal_a),
+        })
+        .unwrap();
+        let node_b = P2pNode::bind(P2pNodeConfig {
+            node_id: 2,
+            bind_addr: "127.0.0.1:0".to_string(),
+            advertise_addr: "127.0.0.1:0".to_string(),
+            seeds: vec![],
+            gossip_interval_ms: 5_000,
+            cluster_seal_key: Some(seal_b),
+        })
+        .unwrap();
+        node_a.start_server().unwrap();
+        node_b.start_server().unwrap();
+        let addr_a = node_a.local_addr().to_string();
+        let addr_b = node_b.local_addr().to_string();
+        node_b
+            .state()
+            .lock()
+            .unwrap()
+            .register_pairwise_peer_key(&addr_a, pairwise.clone())
+            .unwrap();
+        let (st_f, _) = http_post_json(&addr_a, "/faucet", r#"{"account_id":1,"amount":500}"#).unwrap();
+        assert_eq!(st_f, 200);
+        let blk1 = node_a.state().lock().unwrap().blocks[0].clone();
+        let tag1 = crate::testnet_server::parse_hex_16(&blk1.block_tag_hex).unwrap();
+        let pw_mac = hex_encode(&compute_pairwise_block_mac(
+            blk1.height,
+            blk1.proposer_id,
+            &[0u8; 16],
+            &tag1,
+            blk1.timestamp_secs,
+            &blk1.txs,
+            &blk1.signed_txs,
+            &pairwise,
+        ));
+        let mut tampered_blk = blk1.clone();
+        let mut flipped_tag = tag1;
+        flipped_tag[0] ^= 0x01;
+        tampered_blk.block_tag_hex = hex_encode(&flipped_tag);
+        let (st_c25, _) = http_request_with_headers(
+            &addr_b,
+            "POST",
+            "/p2p/block",
+            Some(tampered_blk.to_json().as_bytes()),
+            Some("application/json"),
+            &[
+                ("X-VRNM-Peer-Addr", addr_a.as_str()),
+                ("X-VRNM-Peer-Mac", pw_mac.as_str()),
+            ],
+            DEFAULT_PEER_TIMEOUT,
+        )
+        .unwrap();
+        assert_eq!(st_c25, 401, "C-25: flipped block_tag_hex must fail pairwise MAC with 401");
+        assert_eq!(node_b.state().lock().unwrap().height, 0);
+        assert!(
+            !node_b.state().lock().unwrap().ban_manager.is_banned(&addr_a, now_secs()),
+            "C-25: honest peer must not be banned on MITM block_tag tamper"
+        );
+
+        // --- H-33: POST /p2p/register cannot hijack existing account; authenticated refill works!
+        //           POST /p2p/announce cannot overwrite existing peer's node_id/height! ---
+        let (st_reg1, body_reg1) =
+            http_post_json(&addr_b, "/p2p/register", r#"{"account_id":10,"count":2}"#).unwrap();
+        assert_eq!(st_reg1, 200, "initial /p2p/register failed: {body_reg1}");
+        let (st_p2p_hijack, _) = http_post_json(
+            &addr_b,
+            "/p2p/register",
+            r#"{"account_id":10,"count":2}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            st_p2p_hijack, 401,
+            "H-33: unauthenticated /p2p/register hijack must return 401"
+        );
+        // Authenticated refill using account 10's registered page_id=1 succeeds (200)!
+        let (auth_r10, auth_s10) = {
+            let st_b = node_b.state();
+            let g = st_b.lock().unwrap();
+            *g.sender_auth_keys.get(&(10, 1)).expect("registered page 1")
+        };
+        let batch_digest = crate::keccak::sha3_256(&2u64.to_le_bytes());
+        let refill_tag = compute_p2p_register_auth_tag(10, 1, &batch_digest, auth_r10, auth_s10);
+        let (st_refill, body_refill) = http_post_json(
+            &addr_b,
+            "/p2p/register",
+            &format!(
+                "{{\"account_id\":10,\"count\":2,\"auth_page_id\":1,\"auth_tag\":\"{}\"}}",
+                hex_encode(&refill_tag)
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            st_refill, 200,
+            "H-33: authenticated /p2p/register refill must succeed: {body_refill}"
+        );
+
+        let (st_ann1, _) = http_post_json(
+            &addr_b,
+            "/p2p/announce",
+            r#"{"addr":"198.51.100.77:9001","node_id":77,"height":5}"#,
+        )
+        .unwrap();
+        assert_eq!(st_ann1, 200);
+        let (st_ann2, _) = http_post_json(
+            &addr_b,
+            "/p2p/announce",
+            r#"{"addr":"198.51.100.77:9001","node_id":999,"height":9999}"#,
+        )
+        .unwrap();
+        assert_eq!(st_ann2, 200);
+        {
+            let st_b = node_b.state();
+            let g = st_b.lock().unwrap();
+            let p = g.peers.get("198.51.100.77:9001").unwrap();
+            assert_eq!(p.node_id, 77, "H-33: unauthenticated announce must not overwrite node_id");
+            assert_eq!(p.height, 5, "H-33: unauthenticated announce must not overwrite height");
+        }
+
+        // --- H-36: Browser CSRF defense (text/plain -> 415, cross-site -> 403) + /p2p/headers schema ---
+        {
+            let mut s = TcpStream::connect(node_a.local_addr()).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let req = b"POST /faucet HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\nContent-Length: 28\r\n\r\n{\"account_id\":1,\"amount\":10}";
+            s.write_all(req).unwrap();
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp);
+            assert!(resp.starts_with("HTTP/1.1 415"), "H-36: text/plain POST must return 415: {resp}");
+        }
+        {
+            let mut s = TcpStream::connect(node_a.local_addr()).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let req = b"POST /faucet HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nSec-Fetch-Site: cross-site\r\nContent-Length: 28\r\n\r\n{\"account_id\":1,\"amount\":10}";
+            s.write_all(req).unwrap();
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp);
+            assert!(resp.starts_with("HTTP/1.1 403"), "H-36: cross-site POST must return 403: {resp}");
+        }
+        let (st_hdrs, body_hdrs) = http_get(&addr_a, "/p2p/headers").unwrap();
+        assert_eq!(st_hdrs, 200);
+        assert!(body_hdrs.starts_with('[') && body_hdrs.contains("\"height\":1"));
+
+        node_b.stop();
+        node_a.stop();
+
+        // --- L-05: Restart restores faucet_seq; bind_hardened zeroes treasury & rejects treasury txs ---
+        let persist_key = BlockSealKey::generate();
+        {
+            let n1 = P2pNode::bind(P2pNodeConfig {
+                node_id: 11,
+                bind_addr: "127.0.0.1:0".to_string(),
+                advertise_addr: "127.0.0.1:0".to_string(),
+                seeds: vec![],
+                gossip_interval_ms: 5_000,
+                cluster_seal_key: Some(persist_key.clone()),
+            })
+            .unwrap();
+            n1.enable_persistence(dir.clone()).unwrap();
+            n1.start_server().unwrap();
+            let a1 = n1.local_addr().to_string();
+            let (st1, _) = http_post_json(&a1, "/faucet", r#"{"account_id":1,"amount":100}"#).unwrap();
+            assert_eq!(st1, 200);
+            n1.stop();
+        }
+        {
+            let n2 = P2pNode::bind(P2pNodeConfig {
+                node_id: 11,
+                bind_addr: "127.0.0.1:0".to_string(),
+                advertise_addr: "127.0.0.1:0".to_string(),
+                seeds: vec![],
+                gossip_interval_ms: 5_000,
+                cluster_seal_key: Some(persist_key),
+            })
+            .unwrap();
+            n2.enable_persistence(dir.clone()).unwrap();
+            n2.start_server().unwrap();
+            let a2 = n2.local_addr().to_string();
+            assert!(
+                n2.state().lock().unwrap().faucet_seq >= 2,
+                "L-05: faucet_seq must restore past spent seq on restart"
+            );
+            let (st2, body2) = http_post_json(&a2, "/faucet", r#"{"account_id":1,"amount":100}"#).unwrap();
+            assert_eq!(st2, 200, "L-05: post-restart faucet must succeed without pad collision: {body2}");
+            assert_eq!(n2.state().lock().unwrap().balance_of(1), 200);
+            n2.stop();
+        }
+        let hard_key = BlockSealKey::generate();
+        let hard_node = P2pNode::bind_hardened(P2pNodeConfig {
+            node_id: 12,
+            bind_addr: "127.0.0.1:0".to_string(),
+            advertise_addr: "127.0.0.1:0".to_string(),
+            seeds: vec![],
+            gossip_interval_ms: 5_000,
+            cluster_seal_key: Some(hard_key.clone()),
+        })
+        .unwrap();
+        assert_eq!(
+            hard_node.state().lock().unwrap().balance_of(TREASURY_ACCOUNT_ID),
+            0,
+            "L-05: bind_hardened must initialize treasury balance to 0"
+        );
+        let forged_treasury_tx = P2pTx {
+            sender: TREASURY_ACCOUNT_ID,
+            recipient: 1,
+            amount: 500,
+            nonce: 0,
+            page_id: 0,
+            auth_tag: [0u8; 16],
+        };
+        let forged_blk = P2pBlock::seal(
+            1,
+            12,
+            &[0u8; 16],
+            now_secs(),
+            vec![forged_treasury_tx],
+            &hard_key,
+        );
+        assert!(
+            hard_node.state().lock().unwrap().apply_remote_block(forged_blk).is_err(),
+            "L-05: hardened node must reject TREASURY_ACCOUNT_ID txs"
+        );
+        hard_node.stop();
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

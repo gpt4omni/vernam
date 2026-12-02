@@ -951,6 +951,16 @@ impl PeerTcpPool {
         if self.conns.len() >= MAX_POOLED_CONNS {
             return Err(WireError::InvalidConfig("MAX_POOLED_CONNS reached"));
         }
+        // H-35: Fail closed instead of evicting existing replay windows / outbound_next_seq
+        // entries; evicting static-key state would reset seq_no back to 1 and cause OTP/CW-MAC
+        // two-time-pad reuse and full frame replay.
+        if !self.outbound_next_seq.contains_key(&key)
+            && self.outbound_next_seq.len() >= MAX_REPLAY_WINDOWS
+        {
+            return Err(WireError::InvalidConfig(
+                "MAX_REPLAY_WINDOWS reached; refusing eviction to prevent seq/OTP reuse",
+            ));
+        }
         let stream = TcpStream::connect_timeout(&peer_addr, self.config.io_timeout)?;
         let _ = stream.set_nodelay(true);
         let _ = stream.set_read_timeout(Some(self.config.io_timeout));
@@ -964,19 +974,6 @@ impl PeerTcpPool {
                 in_flight_seqs: VecDeque::with_capacity(self.config.effective_window()),
             },
         );
-        if !self.outbound_next_seq.contains_key(&key)
-            && self.outbound_next_seq.len() >= MAX_REPLAY_WINDOWS
-        {
-            if let Some(evict) = self
-                .outbound_next_seq
-                .keys()
-                .find(|k| !self.conns.contains_key(*k))
-                .cloned()
-            {
-                self.outbound_next_seq.remove(&evict);
-                self.replay_windows.remove(&evict);
-            }
-        }
         self.outbound_next_seq.entry(key.clone()).or_insert(1);
         self.replay_windows.entry(key).or_default();
         Ok(())
@@ -1143,30 +1140,46 @@ impl PeerTcpPool {
             "outbound seq_no exhausted at u64::MAX; rekey required",
         ))?;
         let link_key_ref = self.key_for_peer(&key).clone();
-        let Some(conn) = self.conns.get_mut(&key) else {
-            return Err(WireError::Io("peer connection unavailable".into()));
-        };
-        if !kind.is_priority() && conn.in_flight_seqs.len() >= max_win {
-            return Err(WireError::WindowFull {
-                in_flight: conn.in_flight_seqs.len(),
-                max: max_win,
-            });
+        {
+            let Some(conn) = self.conns.get(&key) else {
+                return Err(WireError::Io("peer connection unavailable".into()));
+            };
+            if !kind.is_priority() && conn.in_flight_seqs.len() >= max_win {
+                return Err(WireError::WindowFull {
+                    in_flight: conn.in_flight_seqs.len(),
+                    max: max_win,
+                });
+            }
         }
-        write_frame_vectored(
-            &mut conn.writer,
-            kind,
-            flags,
-            self.config.local_sender_id,
-            seq,
-            payload,
-            &link_key_ref,
-        )?;
-        if flush_now {
-            conn.writer.flush()?;
-        }
+        // H-35: Burn/advance outbound_next_seq BEFORE touching the socket so a partial write or
+        // flush error can NEVER reuse the consumed OTP keystream or CW-MAC (r_seq, s_seq) on retry.
         self.outbound_next_seq.insert(key.clone(), next_seq);
-        if !kind.is_priority() {
-            conn.in_flight_seqs.push_back(seq);
+        let write_res: Result<(), WireError> = (|| {
+            let Some(conn) = self.conns.get_mut(&key) else {
+                return Err(WireError::Io("peer connection unavailable".into()));
+            };
+            write_frame_vectored(
+                &mut conn.writer,
+                kind,
+                flags,
+                self.config.local_sender_id,
+                seq,
+                payload,
+                &link_key_ref,
+            )?;
+            if flush_now {
+                conn.writer.flush()?;
+            }
+            if !kind.is_priority() {
+                conn.in_flight_seqs.push_back(seq);
+            }
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            // H-35: Poison and close the broken stream unconditionally so unsent bytes in
+            // BufWriter can never desynchronize subsequent frames.
+            self.conns.remove(&key);
+            return Err(err);
         }
         self.total_frames_sent = self.total_frames_sent.saturating_add(1);
         self.total_bytes_sent = self
@@ -1176,10 +1189,17 @@ impl PeerTcpPool {
     }
 
     /// Flush buffered outbound frames on `peer_addr`'s persistent stream.
+    /// Drops and poisons the broken stream on flush error (H-35).
     pub fn flush_peer(&mut self, peer_addr: SocketAddr) -> Result<(), WireError> {
         let key = peer_addr.to_string();
-        if let Some(conn) = self.conns.get_mut(&key) {
-            conn.writer.flush()?;
+        let res = if let Some(conn) = self.conns.get_mut(&key) {
+            conn.writer.flush()
+        } else {
+            return Ok(());
+        };
+        if let Err(err) = res {
+            self.conns.remove(&key);
+            return Err(err.into());
         }
         Ok(())
     }
@@ -1807,5 +1827,87 @@ mod tests {
             .send_pipelined(ses_addr, WireMsgKind::SpdzBatch, 0, b"fresh-session", true)
             .unwrap();
         let _ = t_ses.join();
+    }
+
+    #[test]
+    fn test_h35_send_error_burns_seq_and_closes_stream_and_refuses_replay_eviction() {
+        let key = WireLinkKey::generate();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let key_srv = WireLinkKey::from_raw(key.master_r, key.master_s).unwrap();
+        let accept_t = thread::spawn(move || {
+            // Accept first connection and immediately close it to force write/flush failure.
+            let (s1, _) = listener.accept().unwrap();
+            drop(s1);
+            // Accept second connection and verify seq_no advanced (never reused seq = 1).
+            let (mut s2, _) = listener.accept().unwrap();
+            let f = read_frame_bounded(&mut s2, &key_srv).unwrap();
+            f.header.seq_no
+        });
+
+        let mut pool = PeerTcpPool::new(
+            PeerPoolConfig {
+                local_sender_id: 1,
+                io_timeout: Duration::from_secs(2),
+                ..PeerPoolConfig::default()
+            },
+            WireLinkKey::from_raw(key.master_r, key.master_s).unwrap(),
+        );
+        pool.connect_peer(addr).unwrap();
+        // Give the server thread a moment to drop s1 so send fails on broken pipe/reset.
+        thread::sleep(Duration::from_millis(25));
+        let mut saw_err = false;
+        let big_payload = vec![0xABu8; 64 * 1024];
+        let mut last_attempted_seq = 0u64;
+        for _ in 0..8 {
+            match pool.send_pipelined(addr, WireMsgKind::SpdzBatch, 0, &big_payload, true) {
+                Ok(s) => last_attempted_seq = s,
+                Err(_) => {
+                    saw_err = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_err, "closed peer socket must trigger write/flush error");
+        assert!(
+            !pool.conns.contains_key(&addr.to_string()),
+            "H-35: failed send_pipelined must unconditionally drop/close broken stream"
+        );
+        let next_seq_after_err = *pool.outbound_next_seq.get(&addr.to_string()).unwrap();
+        assert!(
+            next_seq_after_err > last_attempted_seq + 1,
+            "H-35: failed send must still burn its seq_no (got next={next_seq_after_err}, last_ok={last_attempted_seq})"
+        );
+
+        // Retry connects cleanly on a fresh stream with the burned/advanced seq_no!
+        let seq_retry = pool
+            .send_pipelined(addr, WireMsgKind::SpdzBatch, 0, b"after-drop", true)
+            .unwrap();
+        assert_eq!(seq_retry, next_seq_after_err);
+        let recv_seq = accept_t.join().unwrap();
+        assert_eq!(recv_seq, seq_retry);
+
+        // H-35(b): At MAX_REPLAY_WINDOWS, connect_peer MUST fail closed without evicting windows!
+        let mut full_pool = PeerTcpPool::new(
+            PeerPoolConfig {
+                local_sender_id: 1,
+                io_timeout: Duration::from_secs(1),
+                ..PeerPoolConfig::default()
+            },
+            WireLinkKey::generate(),
+        );
+        for i in 0..MAX_REPLAY_WINDOWS {
+            let fake_key = format!("10.0.{}.{}:9000", (i >> 8) & 0xFF, i & 0xFF);
+            full_pool.outbound_next_seq.insert(fake_key.clone(), 42);
+            full_pool
+                .replay_windows
+                .insert(fake_key, LinkReplayWindow::default());
+        }
+        let extra_addr: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let err = full_pool.connect_peer(extra_addr).unwrap_err();
+        assert!(matches!(err, WireError::InvalidConfig(_)));
+        assert_eq!(full_pool.outbound_next_seq.len(), MAX_REPLAY_WINDOWS);
+        assert_eq!(full_pool.outbound_next_seq.get("10.0.0.0:9000"), Some(&42));
     }
 }

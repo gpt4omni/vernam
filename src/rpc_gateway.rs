@@ -13,7 +13,7 @@
 //! 1-of-N [`LightClient`] so even if 99.9% of backend nodes lie or double-sign, the gateway
 //! independently verifies headers, enforces finality locks, and exposes fraud alerts!
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -26,7 +26,7 @@ use crate::p2p_node::{http_get, http_post_json, normalize_addr};
 use crate::safety_finality::{
     BlockHeader, ConsensusAuthVerifier, EquivocationProof, FraudAction, FraudProof,
     HashOtsPublicKey, LightClient, QuorumCertificate, SafetyFreezeStatus, SubjectiveCheckpoint,
-    ValidatorAuthRegistry,
+    ValidatorAuthRegistry, ValidatorVoteSig, VotePhase,
 };
 use crate::testnet_server::{DEFAULT_RATE_LIMIT_PER_SEC, IpRateLimiter, json_escape};
 
@@ -95,8 +95,14 @@ fn decode_hex_strict_gateway(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Strict top-level JSON string field extractor (M-24: replaces naive `.contains("\"proof_hex\"")`).
-fn extract_json_string_strict(body: &str, field: &str) -> Option<String> {
+/// Strict top-level JSON object parser that rejects duplicate keys (eliminating parser
+/// differentials vs `p2p_node.rs`, H-36) and extracts string and u64 fields cleanly.
+struct StrictTopLevelJson {
+    strings: BTreeMap<String, String>,
+    u64s: BTreeMap<String, u64>,
+}
+
+fn parse_top_level_json_no_dups(body: &str) -> Result<StrictTopLevelJson, &'static str> {
     let bytes = body.as_bytes();
     let mut i = 0usize;
     let skip_ws = |idx: &mut usize| {
@@ -104,9 +110,9 @@ fn extract_json_string_strict(body: &str, field: &str) -> Option<String> {
             *idx += 1;
         }
     };
-    let parse_str = |idx: &mut usize| -> Option<String> {
+    let parse_str = |idx: &mut usize| -> Result<String, &'static str> {
         if *idx >= bytes.len() || bytes[*idx] != b'"' {
-            return None;
+            return Err("expected JSON string");
         }
         *idx += 1;
         let mut out = String::new();
@@ -114,12 +120,12 @@ fn extract_json_string_strict(body: &str, field: &str) -> Option<String> {
             let b = bytes[*idx];
             if b == b'"' {
                 *idx += 1;
-                return Some(out);
+                return Ok(out);
             }
             if b == b'\\' {
                 *idx += 1;
                 if *idx >= bytes.len() {
-                    return None;
+                    return Err("unterminated JSON escape");
                 }
                 match bytes[*idx] {
                     b'"' => out.push('"'),
@@ -128,86 +134,109 @@ fn extract_json_string_strict(body: &str, field: &str) -> Option<String> {
                     b'n' => out.push('\n'),
                     b'r' => out.push('\r'),
                     b't' => out.push('\t'),
-                    _ => return None,
+                    _ => return Err("unsupported JSON escape"),
                 }
                 *idx += 1;
             } else if b < 0x20 {
-                return None;
+                return Err("control byte in JSON string");
             } else {
-                let ch = body[*idx..].chars().next()?;
+                let ch = body[*idx..].chars().next().ok_or("invalid UTF-8 in JSON")?;
                 out.push(ch);
                 *idx += ch.len_utf8();
             }
         }
-        None
+        Err("unterminated JSON string")
     };
 
     skip_ws(&mut i);
     if i >= bytes.len() || bytes[i] != b'{' {
-        return None;
+        return Err("expected JSON object");
     }
     i += 1;
-    let mut depth = 1usize;
-    while i < bytes.len() && depth > 0 {
+    let mut seen_keys = BTreeSet::new();
+    let mut strings = BTreeMap::new();
+    let mut u64s = BTreeMap::new();
+    let mut first = true;
+    loop {
         skip_ws(&mut i);
         if i >= bytes.len() {
-            break;
+            return Err("unterminated JSON object");
         }
         if bytes[i] == b'}' {
-            depth -= 1;
             i += 1;
-            continue;
+            break;
         }
-        if bytes[i] == b',' {
-            i += 1;
-            continue;
-        }
-        if depth == 1 && bytes[i] == b'"' {
-            let key = parse_str(&mut i)?;
-            skip_ws(&mut i);
-            if i >= bytes.len() || bytes[i] != b':' {
-                return None;
+        if !first {
+            if bytes[i] != b',' {
+                return Err("expected comma in JSON object");
             }
             i += 1;
             skip_ws(&mut i);
-            if i >= bytes.len() {
-                return None;
-            }
-            if key == field {
+        }
+        first = false;
+        let key = parse_str(&mut i)?;
+        if !seen_keys.insert(key.clone()) {
+            return Err("duplicate JSON object key rejected");
+        }
+        skip_ws(&mut i);
+        if i >= bytes.len() || bytes[i] != b':' {
+            return Err("expected colon after JSON key");
+        }
+        i += 1;
+        skip_ws(&mut i);
+        if i >= bytes.len() {
+            return Err("truncated JSON value");
+        }
+        if bytes[i] == b'"' {
+            let val = parse_str(&mut i)?;
+            strings.insert(key, val);
+        } else if bytes[i] == b'{' || bytes[i] == b'[' {
+            let mut sub = 1usize;
+            i += 1;
+            while i < bytes.len() && sub > 0 {
                 if bytes[i] == b'"' {
-                    return parse_str(&mut i);
-                }
-                return None;
-            }
-            // Skip non-matching value cleanly.
-            if bytes[i] == b'"' {
-                let _ = parse_str(&mut i)?;
-            } else if bytes[i] == b'{' || bytes[i] == b'[' {
-                let mut sub = 1usize;
-                i += 1;
-                while i < bytes.len() && sub > 0 {
-                    if bytes[i] == b'"' {
-                        let _ = parse_str(&mut i)?;
-                    } else if bytes[i] == b'{' || bytes[i] == b'[' {
-                        sub += 1;
-                        i += 1;
-                    } else if bytes[i] == b'}' || bytes[i] == b']' {
-                        sub -= 1;
-                        i += 1;
-                    } else {
-                        i += 1;
-                    }
-                }
-            } else {
-                while i < bytes.len() && !matches!(bytes[i], b',' | b'}') {
+                    let _ = parse_str(&mut i)?;
+                } else if bytes[i] == b'{' || bytes[i] == b'[' {
+                    sub += 1;
+                    i += 1;
+                } else if bytes[i] == b'}' || bytes[i] == b']' {
+                    sub -= 1;
+                    i += 1;
+                } else {
                     i += 1;
                 }
             }
+            if sub != 0 {
+                return Err("unterminated nested JSON value");
+            }
         } else {
-            i += 1;
+            let val_start = i;
+            while i < bytes.len() && !matches!(bytes[i], b',' | b'}' | b' ' | b'\t' | b'\r' | b'\n') {
+                i += 1;
+            }
+            let raw_tok = &body[val_start..i];
+            if raw_tok.is_empty() {
+                return Err("empty JSON token");
+            }
+            if raw_tok.bytes().all(|b| b.is_ascii_digit())
+                && let Ok(v) = raw_tok.parse::<u64>()
+            {
+                u64s.insert(key, v);
+            }
         }
     }
-    None
+    skip_ws(&mut i);
+    if i != bytes.len() {
+        return Err("trailing characters after JSON object");
+    }
+    Ok(StrictTopLevelJson { strings, u64s })
+}
+
+/// Extract a single top-level string field strictly (rejecting duplicate keys, H-36).
+fn extract_json_string_strict(body: &str, field: &str) -> Option<String> {
+    parse_top_level_json_no_dups(body)
+        .ok()
+        .and_then(|obj| obj.strings.get(field).cloned())
 }
 
 fn lock_recover<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -293,13 +322,29 @@ impl StatelessGatewayState {
     }
 
     /// Parse and cryptographically verify any `(header_hex, qc_hex)` objects returned by an
-    /// upstream `/p2p/headers` JSON payload into the embedded [`LightClient`] (H-24).
+    /// upstream `/p2p/headers` JSON payload (supporting BOTH raw arrays `[...]` AND wrapped
+    /// objects `{"headers":[...]}`) into the embedded [`LightClient`] (H-24, H-36).
     /// Returns the number of newly accepted verified headers.
     pub fn sync_headers_from_json(&mut self, json: &str) -> usize {
+        // H-36: If `json` is a wrapped object like `{"headers":[{...},{...}]}`, descend into
+        // the inner array rather than jumping past the entire outer `{...}` object!
+        let trimmed = json.trim();
+        let scan_slice = if trimmed.starts_with('{')
+            && extract_json_string_strict(trimmed, "header_hex").is_none()
+        {
+            if let Some(arr_start) = trimmed.find('[') {
+                &trimmed[arr_start..]
+            } else {
+                trimmed
+            }
+        } else {
+            trimmed
+        };
+
         let mut accepted = 0usize;
-        let bytes = json.as_bytes();
+        let bytes = scan_slice.as_bytes();
         let mut pos = 0usize;
-        while let Some(rel) = json[pos..].find('{') {
+        while let Some(rel) = scan_slice[pos..].find('{') {
             let start = pos + rel;
             let mut depth = 0usize;
             let mut end = None;
@@ -332,7 +377,7 @@ impl StatelessGatewayState {
             let Some(obj_end) = end else {
                 break;
             };
-            let obj = &json[start..obj_end];
+            let obj = &scan_slice[start..obj_end];
             if let (Some(h_hex), Some(q_hex)) = (
                 extract_json_string_strict(obj, "header_hex"),
                 extract_json_string_strict(obj, "qc_hex"),
@@ -729,6 +774,10 @@ fn read_gateway_http_request(stream: &mut TcpStream) -> Result<(String, String, 
         .to_string();
 
     let mut content_length: Option<usize> = None;
+    let mut content_type: Option<String> = None;
+    let mut host: Option<String> = None;
+    let mut origin: Option<String> = None;
+    let mut sec_fetch_site: Option<String> = None;
     let mut header_count = 0usize;
     for line in lines {
         if line.is_empty() {
@@ -756,6 +805,15 @@ fn read_gateway_http_request(stream: &mut TcpStream) -> Result<(String, String, 
                 "400 Bad Request",
                 "Transfer-Encoding is not supported (request smuggling prevention)",
             ));
+        }
+        if k.eq_ignore_ascii_case("content-type") {
+            content_type = Some(v.trim().to_string());
+        } else if k.eq_ignore_ascii_case("host") {
+            host = Some(v.trim().to_string());
+        } else if k.eq_ignore_ascii_case("origin") {
+            origin = Some(v.trim().to_string());
+        } else if k.eq_ignore_ascii_case("sec-fetch-site") {
+            sec_fetch_site = Some(v.trim().to_string());
         }
         if k.eq_ignore_ascii_case("content-length") {
             if content_length.is_some() {
@@ -809,6 +867,37 @@ fn read_gateway_http_request(stream: &mut TcpStream) -> Result<(String, String, 
     }
     let body = String::from_utf8(body_bytes)
         .map_err(|_| ("400 Bad Request", "non-UTF-8 HTTP body"))?;
+    // H-36: Enforce CSRF defenses on all mutating POST requests before routing!
+    if method == "POST" {
+        if let Some(ref sfs) = sec_fetch_site
+            && sfs.eq_ignore_ascii_case("cross-site")
+        {
+            return Err(("403 Forbidden", "cross-site POST request rejected"));
+        }
+        if let Some(ref orig) = origin
+            && !orig.is_empty()
+        {
+            let allowed_env = std::env::var("VRNM_CORS_ORIGIN").ok();
+            let env_match = allowed_env.as_deref().is_some_and(|a| a == orig.as_str());
+            let same_host = host.as_deref().is_some_and(|h| {
+                orig.eq_ignore_ascii_case(&format!("http://{h}"))
+                    || orig.eq_ignore_ascii_case(&format!("https://{h}"))
+            });
+            if !env_match && !same_host {
+                return Err(("403 Forbidden", "cross-origin POST request rejected"));
+            }
+        }
+        let ct_media = content_type
+            .as_deref()
+            .and_then(|ct| ct.split(';').next())
+            .map(|m| m.trim().to_ascii_lowercase());
+        if ct_media.as_deref() != Some("application/json") {
+            return Err((
+                "415 Unsupported Media Type",
+                "POST requests require Content-Type: application/json",
+            ));
+        }
+    }
     Ok((method, path, body))
 }
 
@@ -844,29 +933,59 @@ fn handle_gateway_conn(state: &Arc<Mutex<StatelessGatewayState>>, stream: &mut T
             ("200 OK", "application/json", guard.status_json())
         }
         ("GET", "/p2p/peers") | ("GET", "/p2p/headers") | ("GET", "/validators") => {
-            // H-29: Snapshot upstream_nodes and DROP Mutex BEFORE blocking TCP I/O!
-            let upstreams = lock_recover(state).upstream_nodes.clone();
-            match query_first_healthy_nodes(&upstreams, &path) {
-                Ok((200, b)) => ("200 OK", "application/json", b),
-                Ok((_, b)) => ("502 Bad Gateway", "application/json", b),
-                Err(e) => (
-                    "502 Bad Gateway",
+            // H-36: Block untrusted upstream read routes with 503 when Emergency Safety Freeze is active!
+            let (frozen, upstreams) = {
+                let guard = lock_recover(state);
+                (
+                    guard.light_client.is_safety_frozen(),
+                    guard.upstream_nodes.clone(),
+                )
+            };
+            if frozen && path != "/p2p/peers" {
+                (
+                    "503 Service Unavailable",
                     "application/json",
-                    format!("{{\"error\":\"{}\"}}", json_escape(&e)),
-                ),
+                    "{\"error\":\"EMERGENCY SAFETY FREEZE active: refusing read query\",\"safety_frozen\":true}"
+                        .to_string(),
+                )
+            } else {
+                match query_first_healthy_nodes(&upstreams, &path) {
+                    Ok((200, b)) => ("200 OK", "application/json", b),
+                    Ok((_, b)) => ("502 Bad Gateway", "application/json", b),
+                    Err(e) => (
+                        "502 Bad Gateway",
+                        "application/json",
+                        format!("{{\"error\":\"{}\"}}", json_escape(&e)),
+                    ),
+                }
             }
         }
         ("GET", p) if p.starts_with("/account/") || p.starts_with("/balance/") => {
-            // H-29: Snapshot upstream_nodes and DROP Mutex BEFORE blocking TCP I/O!
-            let upstreams = lock_recover(state).upstream_nodes.clone();
-            match query_first_healthy_nodes(&upstreams, p) {
-                Ok((200, b)) => ("200 OK", "application/json", b),
-                Ok((_, b)) => ("502 Bad Gateway", "application/json", b),
-                Err(e) => (
-                    "502 Bad Gateway",
+            // H-36: Block account/balance read queries with 503 when Emergency Safety Freeze is active!
+            let (frozen, upstreams) = {
+                let guard = lock_recover(state);
+                (
+                    guard.light_client.is_safety_frozen(),
+                    guard.upstream_nodes.clone(),
+                )
+            };
+            if frozen {
+                (
+                    "503 Service Unavailable",
                     "application/json",
-                    format!("{{\"error\":\"{}\"}}", json_escape(&e)),
-                ),
+                    "{\"error\":\"EMERGENCY SAFETY FREEZE active: refusing account/balance read\",\"safety_frozen\":true}"
+                        .to_string(),
+                )
+            } else {
+                match query_first_healthy_nodes(&upstreams, p) {
+                    Ok((200, b)) => ("200 OK", "application/json", b),
+                    Ok((_, b)) => ("502 Bad Gateway", "application/json", b),
+                    Err(e) => (
+                        "502 Bad Gateway",
+                        "application/json",
+                        format!("{{\"error\":\"{}\"}}", json_escape(&e)),
+                    ),
+                }
             }
         }
         ("POST", "/uss/share") => (
@@ -888,34 +1007,94 @@ fn handle_gateway_conn(state: &Arc<Mutex<StatelessGatewayState>>, stream: &mut T
                     "{\"error\":\"request body must be a JSON object\"}".to_string(),
                 )
             } else if path == "/fraud/submit" {
-                // M-24 & H-24: Strictly parse top-level JSON fields (never `.contains("\"proof_hex\"")`)
-                // and verify & ingest any EquivocationProof directly into `guard.light_client` so
-                // Emergency Safety Freeze actively blocks subsequent `/tx/signed` relaying!
-                let proof_hex = extract_json_string_strict(trimmed, "proof_hex");
-                let hdr_a_hex = extract_json_string_strict(trimmed, "header_a_hex");
-                let hdr_b_hex = extract_json_string_strict(trimmed, "header_b_hex");
-                let parsed_proof: Result<Option<FraudProof>, &'static str> =
-                    if let Some(p_hex) = proof_hex {
-                        match decode_hex_strict_gateway(&p_hex) {
-                            Some(raw) => match EquivocationProof::from_compact_bytes(&raw) {
-                                Some(ep) => Ok(Some(FraudProof::Equivocation(ep))),
-                                None => Err("proof_hex is not a valid EquivocationProof"),
-                            },
-                            None => Err("invalid hex in proof_hex"),
-                        }
-                    } else if let (Some(ha), Some(hb)) = (hdr_a_hex, hdr_b_hex) {
-                        if decode_hex_strict_gateway(&ha).is_none()
-                            || decode_hex_strict_gateway(&hb).is_none()
-                        {
-                            Err("invalid hex in header_a_hex or header_b_hex")
+                // H-36: Parse top-level JSON strictly rejecting duplicate keys (closing parser
+                // differential vs p2p_node.rs) AND reconstruct/verify BOTH `proof_hex` AND
+                // `header_a_hex + header_b_hex` locally into `guard.light_client` (closing freeze bypass)!
+                let parsed_proof: Result<FraudProof, &'static str> = match parse_top_level_json_no_dups(trimmed) {
+                    Err(e) => Err(e),
+                    Ok(obj) => {
+                        if let Some(p_hex) = obj.strings.get("proof_hex") {
+                            match decode_hex_strict_gateway(p_hex) {
+                                Some(raw) => match EquivocationProof::from_compact_bytes(&raw) {
+                                    Some(ep) => Ok(FraudProof::Equivocation(ep)),
+                                    None => Err("proof_hex is not a valid EquivocationProof"),
+                                },
+                                None => Err("invalid hex in proof_hex"),
+                            }
+                        } else if let (Some(ha_hex), Some(hb_hex)) = (
+                            obj.strings.get("header_a_hex"),
+                            obj.strings.get("header_b_hex"),
+                        ) {
+                            let ha_raw = decode_hex_strict_gateway(ha_hex)
+                                .ok_or("invalid hex in header_a_hex");
+                            let hb_raw = decode_hex_strict_gateway(hb_hex)
+                                .ok_or("invalid hex in header_b_hex");
+                            let vid_res = obj
+                                .u64s
+                                .get("validator_id")
+                                .copied()
+                                .ok_or("header_a_hex+header_b_hex requires integer validator_id");
+                            let sig_a_res = obj
+                                .strings
+                                .get("sig_a_hex")
+                                .and_then(|s| decode_hex_strict_gateway(s))
+                                .ok_or("header_a_hex+header_b_hex requires valid sig_a_hex");
+                            let sig_b_res = obj
+                                .strings
+                                .get("sig_b_hex")
+                                .and_then(|s| decode_hex_strict_gateway(s))
+                                .ok_or("header_a_hex+header_b_hex requires valid sig_b_hex");
+                            match (ha_raw, hb_raw, vid_res, sig_a_res, sig_b_res) {
+                                (Ok(ha_b), Ok(hb_b), Ok(vid), Ok(sa_b), Ok(sb_b)) => {
+                                    match (
+                                        BlockHeader::from_slice(&ha_b),
+                                        BlockHeader::from_slice(&hb_b),
+                                    ) {
+                                        (Some(ha), Some(hb)) => {
+                                            let phase = obj
+                                                .u64s
+                                                .get("phase")
+                                                .and_then(|&v| u8::try_from(v).ok())
+                                                .and_then(VotePhase::from_u8)
+                                                .unwrap_or(VotePhase::Commit);
+                                            let ep = EquivocationProof {
+                                                validator_id: vid,
+                                                height: ha.height,
+                                                view_a: ha.view,
+                                                view_b: hb.view,
+                                                phase,
+                                                phase_b: None,
+                                                header_a: ha,
+                                                sig_a: ValidatorVoteSig {
+                                                    validator_id: vid,
+                                                    ots_sig_bytes: sa_b,
+                                                    uss_tag: None,
+                                                },
+                                                header_b: hb,
+                                                sig_b: ValidatorVoteSig {
+                                                    validator_id: vid,
+                                                    ots_sig_bytes: sb_b,
+                                                    uss_tag: None,
+                                                },
+                                            };
+                                            Ok(FraudProof::Equivocation(ep))
+                                        }
+                                        _ => Err("malformed BlockHeader in header_a_hex or header_b_hex"),
+                                    }
+                                }
+                                (Err(e), _, _, _, _)
+                                | (_, Err(e), _, _, _)
+                                | (_, _, Err(e), _, _)
+                                | (_, _, _, Err(e), _)
+                                | (_, _, _, _, Err(e)) => Err(e),
+                            }
                         } else {
-                            Ok(None)
+                            Err(
+                                "fraud submission must include valid JSON string field proof_hex or verifiable header_a_hex+header_b_hex+sig_a_hex+sig_b_hex+validator_id",
+                            )
                         }
-                    } else {
-                        Err(
-                            "fraud submission must include valid JSON string field proof_hex or header_a_hex+header_b_hex",
-                        )
-                    };
+                    }
+                };
 
                 match parsed_proof {
                     Err(msg) => (
@@ -923,30 +1102,28 @@ fn handle_gateway_conn(state: &Arc<Mutex<StatelessGatewayState>>, stream: &mut T
                         "application/json",
                         format!("{{\"error\":\"{}\"}}", json_escape(msg)),
                     ),
-                    Ok(maybe_fp) => {
+                    Ok(fp) => {
                         let mut local_ingested = false;
                         let mut local_err: Option<String> = None;
                         let upstreams = {
                             let mut guard = lock_recover(state);
-                            if let Some(fp) = maybe_fp {
-                                let has_key = match &fp {
-                                    FraudProof::Equivocation(ep) => {
-                                        guard.auth_registry.has_validator(ep.validator_id)
+                            let has_key = match &fp {
+                                FraudProof::Equivocation(ep) => {
+                                    guard.auth_registry.has_validator(ep.validator_id)
+                                }
+                                _ => false,
+                            };
+                            if has_key {
+                                let st_mut = &mut *guard;
+                                match st_mut
+                                    .light_client
+                                    .apply_fraud_proof(fp, &st_mut.auth_registry)
+                                {
+                                    Ok(_) => {
+                                        local_ingested = true;
                                     }
-                                    _ => false,
-                                };
-                                if has_key {
-                                    let st_mut = &mut *guard;
-                                    match st_mut
-                                        .light_client
-                                        .apply_fraud_proof(fp, &st_mut.auth_registry)
-                                    {
-                                        Ok(_) => {
-                                            local_ingested = true;
-                                        }
-                                        Err(e) => {
-                                            local_err = Some(e.to_string());
-                                        }
+                                    Err(e) => {
+                                        local_err = Some(e.to_string());
                                     }
                                 }
                             }
@@ -1223,6 +1400,129 @@ mod tests {
         let (st_tx, body_tx) = http_post_json(&gw_addr, "/tx/signed", "{\"tx\":\"dummy\"}").unwrap();
         assert_eq!(st_tx, 503, "frozen gateway must refuse /tx/signed: {body_tx}");
         assert!(body_tx.contains("EMERGENCY SAFETY FREEZE"));
+
+        gw.stop();
+    }
+
+    #[test]
+    fn test_h36_gateway_csrf_wrapped_headers_sync_fraud_freeze_and_read_503() {
+        use crate::safety_finality::HashOtsValidatorKey;
+
+        let gw = StatelessRpcGateway::bind(RpcGatewayConfig {
+            bind_addr: "127.0.0.1:0".to_string(),
+            upstream_nodes: vec!["127.0.0.1:1".to_string()],
+            committee_size: 4,
+            checkpoints: Vec::new(),
+        })
+        .expect("bind gateway");
+
+        let k0 = HashOtsValidatorKey::from_seed_with_height(0, [0xD0; 32], 4);
+        let k1 = HashOtsValidatorKey::from_seed_with_height(1, [0xD1; 32], 4);
+        let k2 = HashOtsValidatorKey::from_seed_with_height(2, [0xD2; 32], 4);
+        let k3 = HashOtsValidatorKey::from_seed_with_height(3, [0xD3; 32], 4);
+        for pk in [k0.public_key(), k1.public_key(), k2.public_key(), k3.public_key()] {
+            gw.register_validator_pubkey(pk);
+        }
+
+        // 1. H-36: sync_headers_from_json must parse wrapped {"headers":[...]} JSON objects!
+        let h1 = BlockHeader {
+            shard_id: 0,
+            height: 1,
+            view: 0,
+            epoch: 0,
+            proposer_id: 0,
+            timestamp_secs: 1_700_000_000,
+            prev_header_hash: [0u8; 32],
+            state_root: [0x11; 32],
+            tx_root: [0x22; 32],
+            nullifier_root: [0x33; 32],
+            validator_set_root: [0x44; 32],
+            total_minted: 1_000,
+            total_burned: 0,
+            circulating_supply: 1_000,
+        };
+        let vote_bytes = h1.vote_sign_bytes(VotePhase::HeaderFinality);
+        let qc1 = QuorumCertificate {
+            height: 1,
+            view: 0,
+            header_hash: h1.header_hash(),
+            phase: VotePhase::HeaderFinality,
+            signatures: vec![
+                k0.sign_message(&vote_bytes),
+                k1.sign_message(&vote_bytes),
+                k2.sign_message(&vote_bytes),
+            ],
+        };
+        let to_hex = |b: &[u8]| -> String { b.iter().map(|x| format!("{x:02x}")).collect() };
+        let wrapped_json = format!(
+            "{{\"headers\":[{{\"header_hex\":\"{}\",\"qc_hex\":\"{}\"}}]}}",
+            to_hex(&h1.to_bytes()),
+            to_hex(&qc1.to_bytes()),
+        );
+        let synced = lock_recover(&gw.state).sync_headers_from_json(&wrapped_json);
+        assert_eq!(synced, 1, "H-36: wrapped headers JSON must ingest 1 verified header");
+
+        gw.start().expect("start gateway");
+        let gw_addr = gw.local_addr().to_string();
+
+        // 2. H-36: text/plain POST -> 415; Sec-Fetch-Site: cross-site -> 403.
+        {
+            let mut s = TcpStream::connect(gw.local_addr()).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            s.write_all(b"POST /fraud/submit HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\n{}")
+                .unwrap();
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp);
+            assert!(resp.starts_with("HTTP/1.1 415"), "H-36: gateway text/plain must return 415: {resp}");
+        }
+        {
+            let mut s = TcpStream::connect(gw.local_addr()).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            s.write_all(b"POST /fraud/submit HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nSec-Fetch-Site: cross-site\r\nContent-Length: 2\r\n\r\n{}")
+                .unwrap();
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp);
+            assert!(resp.starts_with("HTTP/1.1 403"), "H-36: gateway cross-site must return 403: {resp}");
+        }
+
+        // 3. H-36: Duplicate top-level JSON keys in POST /fraud/submit -> 400!
+        let (st_dup, _) = http_post_json(
+            &gw_addr,
+            "/fraud/submit",
+            r#"{"proof_hex":"00","proof_hex":"11"}"#,
+        )
+        .unwrap();
+        assert_eq!(st_dup, 400, "H-36: duplicate JSON keys must return 400");
+
+        // 4. H-36: header_a_hex + header_b_hex submission verifies locally & triggers freeze,
+        //          and ALL read routes (/p2p/headers, /validators, /account/1, /balance/1) return 503!
+        let mut h_alt = h1.clone();
+        h_alt.height = 2;
+        let mut h_conflict = h_alt.clone();
+        h_conflict.state_root = [0x99; 32];
+        for (vid, sk) in [(0u64, &k0), (1u64, &k1)] {
+            let sa = sk.sign_message(&h_alt.vote_sign_bytes(VotePhase::Commit));
+            let sb = sk.sign_message(&h_conflict.vote_sign_bytes(VotePhase::Commit));
+            let payload = format!(
+                "{{\"validator_id\":{},\"phase\":3,\"header_a_hex\":\"{}\",\"header_b_hex\":\"{}\",\"sig_a_hex\":\"{}\",\"sig_b_hex\":\"{}\"}}",
+                vid,
+                to_hex(&h_alt.to_bytes()),
+                to_hex(&h_conflict.to_bytes()),
+                to_hex(&sa.ots_sig_bytes),
+                to_hex(&sb.ots_sig_bytes),
+            );
+            let (st_f, body_f) = http_post_json(&gw_addr, "/fraud/submit", &payload).unwrap();
+            assert_eq!(st_f, 200, "H-36 header_a+header_b fraud submit failed: {body_f}");
+            assert!(body_f.contains("\"local_light_client_verified\":true"));
+        }
+
+        for path in ["/p2p/headers", "/validators", "/account/1", "/balance/1"] {
+            let (st_r, body_r) = http_get(&gw_addr, path).unwrap();
+            assert_eq!(
+                st_r, 503,
+                "H-36: frozen gateway read route {path} must return 503: {body_r}"
+            );
+        }
 
         gw.stop();
     }

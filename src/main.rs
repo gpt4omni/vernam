@@ -81,10 +81,10 @@ use vernam_rs::ots_sig::{
 use vernam_rs::ots_wal::OtsKeystoreWal;
 use vernam_rs::p2p_node::{BlockSealKey, P2pNode, P2pNodeConfig, discover_network_peers};
 use vernam_rs::pop_mining::{
-    BeaconPairingSchedule, BilateralDeliveryReceipt, BilateralPopSubmission,
-    DEFAULT_CHALLENGE_SLOT_COUNT, PeerReceiptKey, PopAuditPolicy, PopAuditor, PopChallenge,
-    PopCommitment, PopEpochCoordinator, PopMiner, PopProof, PopReplayRegistry,
-    audit_pad_entropy_extended,
+    AuthenticatedBeaconPopSubmission, AuthenticatedPopCommitment, AuthenticatedPopSubmission,
+    BeaconPairingSchedule, BilateralDeliveryReceipt, DEFAULT_CHALLENGE_SLOT_COUNT, PeerReceiptKey,
+    PopAuditPolicy, PopAuditor, PopChallenge, PopCommitment, PopEpochCoordinator, PopMiner,
+    PopProof, PopReplayRegistry, PopTransportProvenance, audit_pad_entropy_extended,
 };
 use vernam_rs::privacy_mpc::{
     BeaverPool, ConfidentialTransferRequest, ShardedPrivateLedger,
@@ -109,7 +109,7 @@ use vernam_rs::state_validity::{
     DeterministicStateEngine, FraudProofKind, StateFraudProof, TxKind, ValidatedTx,
 };
 use vernam_rs::testnet_server::{
-    TestnetConfig, TestnetServer, parse_hex_u128, parse_json_str, parse_json_u64,
+    TestnetConfig, TestnetServer, parse_hex_32, parse_hex_u128, parse_json_str, parse_json_u64,
     parse_json_u64_array,
 };
 use vernam_rs::tokenomics::{
@@ -332,18 +332,128 @@ fn resolve_auto_nonce(
     chosen
 }
 
-/// Minimal zero-dependency HTTP/1.1 JSON POST helper for `POST /pop/cosign` (C-12).
-fn http_post_json(base_url: &str, path: &str, body: &str) -> Result<String, String> {
-    use std::io::{Read, Write};
-    use std::net::TcpStream;
+/// Maximum automatic leaf fast-forward accepted from an untrusted RPC node without `--min-leaf` (M-17).
+const MAX_AUTO_RPC_LEAF_FAST_FORWARD: u32 = 16;
 
-    let stripped = base_url
-        .trim()
+/// Resolve safe `min_unused_leaf` for `vrnm wallet send` / `send-private` (M-17).
+///
+/// Caps automatic RPC fast-forwards to `local_next_leaf + 16` unless the user explicitly supplies
+/// `--min-leaf <u32>`, defeating malicious RPC nodes that attempt to exhaust 100% of WOTS+ leaves.
+fn resolve_safe_min_leaf(
+    args: &[String],
+    local_next_leaf: u32,
+    acct_json: Option<&str>,
+) -> Result<Option<u32>, String> {
+    if let Some(explicit_str) = get_flag(args, "--min-leaf") {
+        let explicit = explicit_str
+            .parse::<u32>()
+            .map_err(|_| format!("invalid --min-leaf '{explicit_str}' (expected u32)"))?;
+        return Ok(Some(explicit));
+    }
+    match acct_json.and_then(|j| parse_json_u64(j, "min_unused_leaf")) {
+        Some(v) => {
+            let rpc_leaf = u32::try_from(v).map_err(|_| {
+                format!(
+                    "untrusted node returned out-of-range min_unused_leaf ({v}); refusing to brick wallet"
+                )
+            })?;
+            let max_allowed = local_next_leaf.saturating_add(MAX_AUTO_RPC_LEAF_FAST_FORWARD);
+            if rpc_leaf > max_allowed {
+                return Err(format!(
+                    "M-17: untrusted RPC requested min_unused_leaf={rpc_leaf} exceeding local_next_leaf ({local_next_leaf}) + {MAX_AUTO_RPC_LEAF_FAST_FORWARD}; pass --min-leaf {rpc_leaf} explicitly if recovering from backup"
+                ));
+            }
+            Ok(Some(rpc_leaf))
+        }
+        None => Ok(None),
+    }
+}
+
+/// Persist a blinded `ClientBlindedVault` deposit note atomically with `0600` permissions (M-17).
+fn persist_blinded_deposit_note_0600(
+    wallet_dir: &Path,
+    note_out_override: Option<PathBuf>,
+    recipient_bech32: &str,
+    payload_hash: &[u8; 32],
+    note: &vernam_rs::client_shield::ShieldedDepositNote,
+) -> Result<PathBuf, String> {
+    let dest = match note_out_override {
+        Some(p) => p,
+        None => wallet_dir
+            .join("notes")
+            .join(format!("note_{}.json", hex_encode_bytes(&note.note_id[..8]))),
+    };
+    let mut shares_json = String::from("[");
+    for (i, sh) in note.amount_shares.shares().iter().enumerate() {
+        if i > 0 {
+            shares_json.push(',');
+        }
+        shares_json.push_str(&format!(
+            "{{\"party_id\":{},\"value\":\"0x{:032x}\",\"mac\":\"0x{:032x}\"}}",
+            sh.party_id, sh.value, sh.mac
+        ));
+    }
+    shares_json.push(']');
+    let json = format!(
+        "{{\"note_id\":\"{}\",\"recipient\":\"{}\",\"payload_hash\":\"{}\",\"amount_shares\":{}}}\n",
+        hex_encode_bytes(&note.note_id),
+        recipient_bech32,
+        hex_encode_bytes(payload_hash),
+        shares_json,
+    );
+    write_file_atomic_0600(&dest, json.as_bytes())?;
+    Ok(dest)
+}
+
+/// Minimal zero-dependency HTTP/1.1 JSON POST helper with strict H-31 transport hardening:
+/// - Rejects `https://` URLs fail-closed (NEVER silently downgrades HTTPS to plaintext HTTP).
+/// - Rejects CR/LF/NUL injection in `base_url` or `path`.
+/// - Requires the resolved target socket address to be loopback when `require_loopback` is true
+///   (mandatory for raw OTP pad delivery in devnet `/pop/cosign`, H-31).
+fn http_post_json_checked(
+    base_url: &str,
+    path: &str,
+    body: &str,
+    require_loopback: bool,
+) -> Result<String, String> {
+    use std::io::{Read, Write};
+    use std::net::{TcpStream, ToSocketAddrs};
+
+    let trimmed = base_url.trim();
+    if trimmed.contains('\r')
+        || trimmed.contains('\n')
+        || trimmed.contains('\0')
+        || path.contains('\r')
+        || path.contains('\n')
+        || path.contains('\0')
+        || !path.starts_with('/')
+    {
+        return Err("invalid URL or path (CR/LF/NUL control bytes rejected)".to_string());
+    }
+    if trimmed.to_ascii_lowercase().starts_with("https://") {
+        return Err(
+            "refusing silent https:// -> plaintext HTTP downgrade (H-31); terminate TLS locally on 127.0.0.1 or use explicit http:// on loopback"
+                .to_string(),
+        );
+    }
+    let stripped = trimmed
         .strip_prefix("http://")
-        .or_else(|| base_url.trim().strip_prefix("https://"))
-        .unwrap_or(base_url.trim());
+        .or_else(|| trimmed.strip_prefix("HTTP://"))
+        .unwrap_or(trimmed);
     let host_port = stripped.split('/').next().unwrap_or(stripped);
-    let mut stream = TcpStream::connect(host_port)
+    let mut addrs = host_port
+        .to_socket_addrs()
+        .map_err(|e| format!("resolve {host_port} for {path} failed: {e}"))?;
+    let target_sa = addrs
+        .next()
+        .ok_or_else(|| format!("no socket address resolved for {host_port}"))?;
+    if require_loopback && !target_sa.ip().is_loopback() {
+        return Err(format!(
+            "refusing plaintext HTTP transmission of sensitive OTP material to non-loopback host {host_port} ({}) (H-31)",
+            target_sa.ip()
+        ));
+    }
+    let mut stream = TcpStream::connect_timeout(&target_sa, Duration::from_secs(10))
         .map_err(|e| format!("connect {host_port} for {path} failed: {e}"))?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
@@ -1435,6 +1545,17 @@ fn cmd_pop_mine() -> Result<(), String> {
         .map_err(|e| format!("{e}"))?;
     println!("  Threshold Beacon Gamma_{epoch}: 0x{beacon_gamma:032x}");
 
+    let mut auth_reg = vernam_rs::safety_finality::ValidatorAuthRegistry::new();
+    let mut val_keys = std::collections::BTreeMap::new();
+    for &vid in &active_validators {
+        let mut seed = [0u8; 32];
+        vernam_rs::field::fill_os_random(&mut seed);
+        let vk = vernam_rs::safety_finality::HashOtsValidatorKey::from_seed(vid, seed);
+        vernam_rs::field::zeroize_slice(&mut seed);
+        auth_reg.register_public_key(vk.public_key());
+        val_keys.insert(vid, vk);
+    }
+
     let mut submissions = Vec::with_capacity(4);
     for &vid in &active_validators {
         let counterparty = schedule
@@ -1452,20 +1573,41 @@ fn cmd_pop_mine() -> Result<(), String> {
         )
         .map_err(|e| format!("{e}"))?;
         let proof = PopMiner::answer_challenge(&mut batch, &challenge).with_liveness(1, 1);
-        submissions.push(BilateralPopSubmission {
+        let placeholder = vernam_rs::safety_finality::ValidatorVoteSig {
+            validator_id: vid,
+            ots_sig_bytes: Vec::new(),
+            uss_tag: None,
+        };
+        let mut auth_commit = AuthenticatedPopCommitment {
             commitment: commit,
-            challenge,
+            validator_sig: placeholder.clone(),
+        };
+        auth_commit.validator_sig = val_keys[&vid].sign_message(&auth_commit.canonical_sign_bytes());
+        let mut auth_sub = AuthenticatedPopSubmission {
+            authenticated_commitment: auth_commit,
             proof,
-            peer_receipt: Some(peer_receipt),
+            proof_sig: placeholder.clone(),
+            peer_receipt,
+            counterparty_sig: placeholder,
+            provenance: PopTransportProvenance::Tier1EtsiQkd,
+        };
+        auth_sub.proof_sig = val_keys[&vid].sign_message(&auth_sub.proof_sign_bytes());
+        auth_sub.counterparty_sig =
+            val_keys[&counterparty].sign_message(&auth_sub.receipt_sign_bytes());
+        submissions.push(AuthenticatedBeaconPopSubmission {
+            submission: auth_sub,
+            challenge,
             peer_key: Some(peer_key),
         });
     }
-    let report = PopEpochCoordinator::run_beacon_bilateral_audited_epoch(
+    let report = PopEpochCoordinator::run_authenticated_beacon_bilateral_audited_epoch(
         beacon_gamma,
         &active_validators,
         &mut tok,
         &mut replay,
         &submissions,
+        &auth_reg,
+        false,
     )
     .map_err(|e| format!("{e}"))?;
     for rcpt in &report.accepted {
@@ -1538,19 +1680,23 @@ fn parse_registered_auth_keys(body: &str) -> Result<Vec<(u64, u128, u128)>, Stri
 
 fn format_pop_commit_json(commit: &PopCommitment, validator_sig_hex: Option<&str>) -> String {
     let mut digests_json = String::from("[");
-    for (i, &d) in commit.page_digests.iter().enumerate() {
+    for (i, d) in commit.page_digests.iter().enumerate() {
         if i > 0 {
             digests_json.push(',');
         }
-        digests_json.push_str(&format!("\"0x{:032x}\"", d));
+        digests_json.push('"');
+        digests_json.push_str(&hex_encode_bytes(d));
+        digests_json.push('"');
     }
     digests_json.push(']');
     let mut beaver_digests_json = String::from("[");
-    for (i, &d) in commit.beaver_triple_digests.iter().enumerate() {
+    for (i, d) in commit.beaver_triple_digests.iter().enumerate() {
         if i > 0 {
             beaver_digests_json.push(',');
         }
-        beaver_digests_json.push_str(&format!("\"0x{:032x}\"", d));
+        beaver_digests_json.push('"');
+        beaver_digests_json.push_str(&hex_encode_bytes(d));
+        beaver_digests_json.push('"');
     }
     beaver_digests_json.push(']');
     let sig_extra = match validator_sig_hex {
@@ -1558,13 +1704,11 @@ fn format_pop_commit_json(commit: &PopCommitment, validator_sig_hex: Option<&str
         None => String::new(),
     };
     format!(
-        "{{\"validator_id\":{},\"epoch\":{},\"pad_pages_mined\":{},\"beaver_triples_mined\":{},\"commit_r\":\"0x{:032x}\",\"commit_s\":\"0x{:032x}\",\"page_digests\":{},\"batch_commitment\":\"{}\",\"beaver_triple_digests\":{},\"beaver_commitment\":\"{}\"{}}}",
+        "{{\"validator_id\":{},\"epoch\":{},\"pad_pages_mined\":{},\"beaver_triples_mined\":{},\"page_digests\":{},\"batch_commitment\":\"{}\",\"beaver_triple_digests\":{},\"beaver_commitment\":\"{}\"{}}}",
         commit.validator_id,
         commit.epoch,
         commit.pad_pages_mined,
         commit.beaver_triples_mined,
-        commit.commit_r,
-        commit.commit_s,
         digests_json,
         hex_encode_bytes(&commit.batch_commitment),
         beaver_digests_json,
@@ -1632,7 +1776,8 @@ fn format_pop_submit_json(
             "\"decoy_ratio_bits\":{},",
             "\"y1_bits\":{},",
             "\"counterparty_id\":{},",
-            "\"pages_commitment_digest\":\"0x{:032x}\",",
+            "\"pages_commitment_root\":\"{}\",",
+            "\"beaver_commitment_root\":\"{}\",",
             "\"counterparty_mac\":\"{}\",",
             "\"blocks_finalized\":{},",
             "\"pss_refreshes_completed\":{}{}",
@@ -1657,7 +1802,8 @@ fn format_pop_submit_json(
         proof.qkd_telemetry.decoy_yield_ratio.to_bits(),
         proof.qkd_telemetry.single_photon_yield_lower_bound.to_bits(),
         receipt.counterparty_id,
-        receipt.pages_commitment_digest,
+        hex_encode_bytes(&receipt.pages_commitment_root),
+        hex_encode_bytes(&receipt.beaver_commitment_root),
         hex_encode_bytes(&receipt.counterparty_mac),
         proof.blocks_finalized,
         proof.pss_refreshes_completed,
@@ -1669,7 +1815,7 @@ fn format_pop_submit_json(
 /// Returns `(winning_nonce, total_hashes_tried, grind_secs)`.
 fn grind_difficulty_multithreaded(
     challenge_r: u128,
-    pad_commitment: [u8; 16],
+    pad_commitment: [u8; 32],
     payout_addr: &str,
     difficulty: u64,
     cores: usize,
@@ -1734,15 +1880,66 @@ struct RemotePopRoundResult {
     payout_vern: u64,
 }
 
-/// Load an optional persistent `HashOtsValidatorKey` for authenticated PoP mining (`H-29`),
-/// reading `--validator-key-seed <64-hex>` or `--validator-keystore <path>` (or env
-/// `VRNM_VALIDATOR_KEY_SEED`) and advancing its leaf counter from `<keystore>.leaf` so one-time
-/// validator WOTS+ leaves are never reused across restarts.
+/// Atomically write `content` with `0600` permissions (on Unix), `sync_all()`, atomic `rename()`,
+/// and parent-directory `fsync` (H-31, M-17).
+fn write_file_atomic_0600(path: &Path, content: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("create_dir_all '{}': {e}", parent.display()))?;
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(format!(".tmp.{}", process::id()));
+    let tmp_path = PathBuf::from(tmp_os);
+
+    #[cfg(unix)]
+    let mut f = {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp_path)
+            .map_err(|e| format!("open temp '{}': {e}", tmp_path.display()))?
+    };
+    #[cfg(not(unix))]
+    let mut f = fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(&tmp_path)
+        .map_err(|e| format!("open temp '{}': {e}", tmp_path.display()))?;
+
+    f.write_all(content)
+        .map_err(|e| format!("write temp '{}': {e}", tmp_path.display()))?;
+    f.sync_all()
+        .map_err(|e| format!("fsync temp '{}': {e}", tmp_path.display()))?;
+    drop(f);
+    fs::rename(&tmp_path, path)
+        .map_err(|e| format!("atomic rename '{}' -> '{}': {e}", tmp_path.display(), path.display()))?;
+    if let Ok(dir_f) = fs::File::open(parent) {
+        let _ = dir_f.sync_all();
+    }
+    Ok(())
+}
+
+/// Load an optional persistent `HashOtsValidatorKey` for authenticated PoP mining (`H-29`, `H-31`).
+///
+/// Strict fail-closed persistence rules (H-31):
+/// - Every validator signing mode (`--validator-keystore`, `--validator-key-seed`, or
+///   `VRNM_VALIDATOR_KEY_SEED`) MUST have an explicit persistent leaf WAL file (`<keystore>.leaf`
+///   or `--validator-leaf-wal <path>`) so restarting can NEVER reset to leaf 0 and cause 100%
+///   Equivocation slashing.
+/// - If the leaf WAL file exists, read or parse errors fail closed (NEVER resetting to 0).
 fn load_miner_validator_key(
     args: &[String],
     validator_id: u64,
 ) -> Result<(Option<vernam_rs::safety_finality::HashOtsValidatorKey>, Option<PathBuf>), String> {
     let keystore_path = get_flag(args, "--validator-keystore").map(PathBuf::from);
+    let explicit_leaf_wal = get_flag(args, "--validator-leaf-wal").map(PathBuf::from);
     let seed_hex_opt = if let Some(ref kp) = keystore_path {
         let raw = fs::read_to_string(kp)
             .map_err(|e| format!("failed to read --validator-keystore '{}': {e}", kp.display()))?;
@@ -1772,32 +1969,60 @@ fn load_miner_validator_key(
         let s = std::str::from_utf8(chunk).map_err(|_| "invalid hex in validator key seed")?;
         seed[i] = u8::from_str_radix(s, 16).map_err(|_| "invalid hex in validator key seed")?;
     }
+    let leaf_file = match (explicit_leaf_wal, keystore_path) {
+        (Some(lf), _) => lf,
+        (None, Some(kp)) => {
+            let mut os = kp.into_os_string();
+            os.push(".leaf");
+            PathBuf::from(os)
+        }
+        (None, None) => {
+            return Err(
+                "H-31: --validator-key-seed / VRNM_VALIDATOR_KEY_SEED requires explicit --validator-leaf-wal <path> to prevent WOTS+ leaf reuse on restart"
+                    .to_string(),
+            );
+        }
+    };
     let key = vernam_rs::safety_finality::HashOtsValidatorKey::from_seed_with_height(
         validator_id,
         seed,
         10,
     );
-    let leaf_file = keystore_path.map(|p| {
-        let mut os = p.into_os_string();
-        os.push(".leaf");
-        PathBuf::from(os)
-    });
-    if let Some(ref lf) = leaf_file
-        && let Ok(txt) = fs::read_to_string(lf)
-        && let Ok(min_leaf) = txt.trim().parse::<u32>()
-    {
+    vernam_rs::field::zeroize_slice(&mut seed);
+    if leaf_file.exists() {
+        let txt = fs::read_to_string(&leaf_file).map_err(|e| {
+            format!(
+                "H-31: refusing to reset WOTS+ leaf to 0; failed to read '{}': {e}",
+                leaf_file.display()
+            )
+        })?;
+        let min_leaf = txt.trim().parse::<u32>().map_err(|e| {
+            format!(
+                "H-31: refusing to reset WOTS+ leaf to 0; corrupted leaf WAL '{}': {e}",
+                leaf_file.display()
+            )
+        })?;
         key.advance_next_leaf_to(min_leaf);
     }
-    Ok((Some(key), leaf_file))
+    Ok((Some(key), Some(leaf_file)))
 }
 
-fn persist_miner_validator_leaf(
+/// Atomically reserve/burn the next WOTS+ leaf on disk (`0600` write + `sync_all` + atomic
+/// `rename` + parent-dir `fsync`) STRICTLY BEFORE signing or broadcasting (H-31).
+fn reserve_miner_validator_leaf_before_sign(
     key: &vernam_rs::safety_finality::HashOtsValidatorKey,
     leaf_file: Option<&Path>,
-) {
-    if let Some(lf) = leaf_file {
-        let _ = fs::write(lf, format!("{}\n", key.next_leaf_index()));
-    }
+) -> Result<(), String> {
+    let Some(lf) = leaf_file else {
+        return Err(
+            "H-31: refusing to sign validator PoP message without persistent leaf WAL".to_string(),
+        );
+    };
+    let next_after_sign = key
+        .next_leaf_index()
+        .checked_add(1)
+        .ok_or_else(|| "validator WOTS+ leaf index overflow".to_string())?;
+    write_file_atomic_0600(lf, format!("{next_after_sign}\n").as_bytes())
 }
 
 /// Execute a real interactive remote Proof-of-Pad round against a Vernam testnet node:
@@ -1824,30 +2049,29 @@ fn submit_remote_pop_round(
     let mut batch = PopMiner::mine_pad_batch(validator_id, pages, triples)
         .map_err(|e| format!("local PoP mine failed: {e}"))?;
     let qber = batch.qkd_telemetry.qber;
-    let commit_r = random_nonzero_field_elem();
-    let commit_s = random_field_elem();
-    let commit = PopMiner::commit_batch(&batch, commit_r, commit_s);
+    let active_epoch = rpc
+        .status()
+        .ok()
+        .and_then(|st| parse_json_u64(&st, "tokenomics_epoch"))
+        .unwrap_or(0);
+    let commit = PopMiner::commit_batch_for_epoch(&batch, active_epoch);
 
     let commit_sig_hex: Option<String> = if let Some(vk) = validator_key {
-        let active_epoch = rpc
-            .status()
-            .ok()
-            .and_then(|st| parse_json_u64(&st, "tokenomics_epoch"))
-            .unwrap_or(commit.epoch);
         let commit_msg = vernam_rs::testnet_server::pop_http_commit_sign_bytes(
             validator_id,
             active_epoch,
             commit.pad_pages_mined,
             commit.beaver_triples_mined,
-            commit.commit_r,
-            commit.commit_s,
+            &commit.page_digests,
             &commit.batch_commitment,
+            &commit.beaver_triple_digests,
             &commit.beaver_commitment,
         );
+        // H-31: Burn/persist next WOTS+ leaf atomically BEFORE signing or broadcasting!
+        reserve_miner_validator_leaf_before_sign(vk, leaf_file)?;
         let sig = vk
             .try_sign_message(&commit_msg)
             .map_err(|e| format!("validator commit signing failed: {e}"))?;
-        persist_miner_validator_leaf(vk, leaf_file);
         Some(hex_encode_bytes(&sig.ots_sig_bytes))
     } else {
         None
@@ -1915,13 +2139,18 @@ fn submit_remote_pop_round(
         batch.qkd_telemetry.decoy_yield_ratio.to_bits(),
         batch.qkd_telemetry.single_photon_yield_lower_bound.to_bits(),
     );
-    let cosign_resp = http_post_json(cosign_url, "/pop/cosign", &cosign_body)
-        .map_err(|e| format!("counterparty /pop/cosign failed (on hardened nodes pass --counterparty-url <peer>): {e}"))?;
+    // H-31: NEVER transmit raw mined OTP pad pages over unencrypted non-loopback HTTP!
+    // `http_post_json_checked(..., true)` strictly restricts local devnet `/pop/cosign` to loopback.
+    let cosign_resp = http_post_json_checked(cosign_url, "/pop/cosign", &cosign_body, true)
+        .map_err(|e| format!("counterparty /pop/cosign failed (raw OTP pads are forbidden over non-loopback plaintext HTTP; use local loopback devnet or encrypted QKD transport): {e}"))?;
     let counterparty_id =
         parse_json_u64(&cosign_resp, "counterparty_id").unwrap_or(expected_counterparty);
-    let pages_commitment_digest = parse_json_str(&cosign_resp, "pages_commitment_digest")
-        .and_then(|s| parse_hex_u128(&s))
-        .ok_or_else(|| "missing/invalid 'pages_commitment_digest' in /pop/cosign".to_string())?;
+    let pages_commitment_root = parse_json_str(&cosign_resp, "pages_commitment_root")
+        .and_then(|s| parse_hex_32(&s))
+        .ok_or_else(|| "missing/invalid 64-hex 'pages_commitment_root' in /pop/cosign".to_string())?;
+    let beaver_commitment_root = parse_json_str(&cosign_resp, "beaver_commitment_root")
+        .and_then(|s| parse_hex_32(&s))
+        .unwrap_or(commit.beaver_commitment);
     let mac_hex = parse_json_str(&cosign_resp, "counterparty_mac")
         .ok_or_else(|| "missing 'counterparty_mac' in /pop/cosign".to_string())?;
     if !mac_hex.is_ascii() || mac_hex.len() != 32 {
@@ -1938,8 +2167,8 @@ fn submit_remote_pop_round(
         epoch,
         pad_pages_delivered: batch.pad_pages.len(),
         beaver_triples_delivered: batch.beaver_triples.len(),
-        commit_r: commit.commit_r,
-        pages_commitment_digest,
+        pages_commitment_root,
+        beaver_commitment_root,
         observed_qkd: batch.qkd_telemetry,
         counterparty_mac,
     };
@@ -1956,8 +2185,7 @@ fn submit_remote_pop_round(
     );
     let hashrate_hps = hashes_tried as f64 / secs;
 
-    // H-29: Authenticate the entire `/pop/submit` payload (including `--payout` and `difficulty_nonce`)
-    // with the validator's Merkle WOTS+ key so no third party can hijack payouts or frame the validator.
+    // H-29 & H-31: Burn/persist next WOTS+ leaf atomically BEFORE signing `/pop/submit`!
     let submit_sig_hex: Option<String> = if let Some(vk) = validator_key {
         let raw_samples: Vec<Vec<u8>> = proof
             .audited_pad_samples
@@ -1984,17 +2212,18 @@ fn submit_remote_pop_round(
             proof.qkd_telemetry.decoy_yield_ratio.to_bits(),
             proof.qkd_telemetry.single_photon_yield_lower_bound.to_bits(),
             peer_receipt.counterparty_id,
-            peer_receipt.pages_commitment_digest,
+            &peer_receipt.pages_commitment_root,
+            &peer_receipt.beaver_commitment_root,
             &peer_receipt.counterparty_mac,
             proof.blocks_finalized,
             proof.pss_refreshes_completed,
             payout_bind,
             Some(nonce),
         );
+        reserve_miner_validator_leaf_before_sign(vk, leaf_file)?;
         let sig = vk
             .try_sign_message(&submit_msg)
             .map_err(|e| format!("validator submit signing failed: {e}"))?;
-        persist_miner_validator_leaf(vk, leaf_file);
         Some(hex_encode_bytes(&sig.ots_sig_bytes))
     } else {
         None
@@ -2734,17 +2963,7 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
                 let node_url = resolve_node_url(rest, None);
                 let rpc = WalletRpcClient::new(&node_url).map_err(|e| format!("rpc: {e}"))?;
                 let acct_json = rpc.get_account_state(&ks.address(), ks.network()).ok();
-                let min_leaf = match acct_json
-                    .as_deref()
-                    .and_then(|j| parse_json_u64(j, "min_unused_leaf"))
-                {
-                    Some(v) => Some(u32::try_from(v).map_err(|_| {
-                        format!(
-                            "untrusted node returned out-of-range min_unused_leaf ({v}); refusing to brick wallet"
-                        )
-                    })?),
-                    None => None,
-                };
+                let min_leaf = resolve_safe_min_leaf(rest, ks.next_leaf_index(), acct_json.as_deref())?;
                 let onchain_next_nonce = acct_json.as_deref().and_then(|j| {
                     parse_json_u64(j, "next_nonce")
                         .or_else(|| parse_json_u64(j, "spent_leaves"))
@@ -2880,17 +3099,7 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
                 let node_url = resolve_node_url(rest, None);
                 let rpc = WalletRpcClient::new(&node_url).map_err(|e| format!("rpc: {e}"))?;
                 let acct_json = rpc.get_account_state(&ks.address(), ks.network()).ok();
-                let min_leaf = match acct_json
-                    .as_deref()
-                    .and_then(|j| parse_json_u64(j, "min_unused_leaf"))
-                {
-                    Some(v) => Some(u32::try_from(v).map_err(|_| {
-                        format!(
-                            "untrusted node returned out-of-range min_unused_leaf ({v}); refusing to brick wallet"
-                        )
-                    })?),
-                    None => None,
-                };
+                let min_leaf = resolve_safe_min_leaf(rest, ks.next_leaf_index(), acct_json.as_deref())?;
                 let onchain_next_nonce = acct_json.as_deref().and_then(|j| {
                     parse_json_u64(j, "next_nonce")
                         .or_else(|| parse_json_u64(j, "spent_leaves"))
@@ -2910,17 +3119,37 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
                     nonce,
                     0,
                 );
-                let signed = ks
-                    .sign_tx_crash_safe(&unsigned, min_leaf)
-                    .map_err(|e| format!("sign shielded OTS tx: {e}"))?;
+                // M-17: Persist blinded deposit note atomically (0600) BEFORE broadcasting so the
+                // deposit note is NEVER silently dropped and permanently lost!
+                let note_out = get_flag(rest, "--note-out").map(PathBuf::from);
+                let recip_bech32 = recipient.to_bech32m(ks.network());
+                let saved_note_path = persist_blinded_deposit_note_0600(
+                    &dir,
+                    note_out,
+                    &recip_bech32,
+                    &payload_hash,
+                    &note,
+                )?;
+                // M-17: Wire `--hybrid` dual-auth signing in `vrnm wallet send-private`!
+                let signed = if has_flag(rest, "--hybrid") && dir.join("uss_slots.bin").exists() {
+                    let mut uss = UssWalBook::open(dir.join("uss_slots.bin"))
+                        .map_err(|e| format!("open USS book: {e}"))?;
+                    ks.sign_hybrid_tx_crash_safe(&unsigned, &mut uss, min_leaf)
+                        .map_err(|e| format!("sign shielded hybrid tx: {e}"))?
+                } else {
+                    ks.sign_tx_crash_safe(&unsigned, min_leaf)
+                        .map_err(|e| format!("sign shielded OTS tx: {e}"))?
+                };
                 let resp = rpc
                     .submit_signed_tx(&signed)
                     .map_err(|e| format!("submit signed shielded tx failed: {e}"))?;
                 println!(
-                    "Sent Shielded IT-MPC Blinded Transfer (v3.0 OTS, amount hidden on wire, note_id={}, payload_hash={}) -> {}:",
+                    "Sent Shielded IT-MPC Blinded Transfer (v3.0 {:?}, amount hidden on wire, note_id={}, payload_hash={}, saved_note={}) -> {}:",
+                    signed.auth.tier(),
                     hex_encode_bytes(&note.note_id[..8]),
                     hex_encode_bytes(&payload_hash[..8]),
-                    recipient.to_bech32m(ks.network()),
+                    saved_note_path.display(),
+                    recip_bech32,
                 );
                 println!("{resp}");
                 return Ok(());
@@ -3891,30 +4120,96 @@ mod cli_tests {
         );
 
         let mut batch = PopMiner::mine_pad_batch(0, 4, 4).unwrap();
-        let commit = PopMiner::commit_batch(
-            &batch,
-            random_nonzero_field_elem(),
-            random_field_elem(),
-        );
+        let commit = PopMiner::commit_batch_for_epoch(&batch, 0);
         let cj = format_pop_commit_json(&commit, None);
         assert!(cj.contains("\"beaver_triple_digests\":"));
         assert!(cj.contains("\"beaver_commitment\":"));
         let ch = PopAuditor::issue_beacon_challenge(0, 0, 12345u128, 2).unwrap();
+        let raw_pages = batch.pad_pages.clone();
         let proof = PopMiner::answer_challenge(&mut batch, &ch);
         let rcpt = BilateralDeliveryReceipt::issue_from_peer_pages(
             0,
             1,
             0,
-            &batch.pad_pages,
+            &raw_pages,
             4,
-            commit.commit_r,
+            commit.beaver_commitment,
             batch.qkd_telemetry,
             &PeerReceiptKey::generate(),
-        );
+        )
+        .unwrap();
         let sj = format_pop_submit_json(&proof, &rcpt, None, 42, None);
         assert!(
             sj.contains("\"difficulty_nonce\":42"),
             "difficulty_nonce must always be emitted even when payout_address is omitted"
+        );
+        assert!(sj.contains("\"pages_commitment_root\":"));
+        assert!(sj.contains("\"beaver_commitment_root\":"));
+
+        // H-31 regression: refuse https:// silent downgrade, CRLF injection, non-loopback raw OTP
+        // cosign, seed mode without --validator-leaf-wal, and corrupted leaf WAL!
+        assert!(
+            http_post_json_checked("https://127.0.0.1:8080", "/pop/cosign", "{}", true)
+                .unwrap_err()
+                .contains("https://")
+        );
+        assert!(
+            http_post_json_checked("http://127.0.0.1:8080", "/pop/cosign\r\nEvil: 1", "{}", true)
+                .unwrap_err()
+                .contains("CR/LF")
+        );
+        assert!(
+            http_post_json_checked("http://8.8.8.8:8080", "/pop/cosign", "{}", true)
+                .unwrap_err()
+                .contains("non-loopback")
+        );
+        let seed_hex = "11".repeat(32);
+        let seed_only_args = vec!["--validator-key-seed".to_string(), seed_hex.clone()];
+        assert!(
+            load_miner_validator_key(&seed_only_args, 0)
+                .unwrap_err()
+                .contains("--validator-leaf-wal")
+        );
+        let bad_leaf_wal = dir.join("corrupt.leaf");
+        fs::write(&bad_leaf_wal, "not-a-number\n").unwrap();
+        let bad_wal_args = vec![
+            "--validator-key-seed".to_string(),
+            seed_hex.clone(),
+            "--validator-leaf-wal".to_string(),
+            bad_leaf_wal.to_string_lossy().into_owned(),
+        ];
+        assert!(
+            load_miner_validator_key(&bad_wal_args, 0)
+                .unwrap_err()
+                .contains("refusing to reset WOTS+ leaf to 0")
+        );
+        let good_leaf_wal = dir.join("good.leaf");
+        let good_wal_args = vec![
+            "--validator-key-seed".to_string(),
+            seed_hex,
+            "--validator-leaf-wal".to_string(),
+            good_leaf_wal.to_string_lossy().into_owned(),
+        ];
+        let (vk_opt, lf_opt) = load_miner_validator_key(&good_wal_args, 0).unwrap();
+        let vk = vk_opt.unwrap();
+        reserve_miner_validator_leaf_before_sign(&vk, lf_opt.as_deref()).unwrap();
+        assert_eq!(fs::read_to_string(&good_leaf_wal).unwrap().trim(), "1");
+
+        // M-17 regression: cap automatic RPC min_unused_leaf fast-forwards to <= 16 unless --min-leaf!
+        let malicious_rpc = "{\"min_unused_leaf\":1022}";
+        assert!(
+            resolve_safe_min_leaf(&[], 0, Some(malicious_rpc))
+                .unwrap_err()
+                .contains("M-17")
+        );
+        assert_eq!(
+            resolve_safe_min_leaf(&[], 0, Some("{\"min_unused_leaf\":16}")).unwrap(),
+            Some(16)
+        );
+        let explicit_args = vec!["--min-leaf".to_string(), "500".to_string()];
+        assert_eq!(
+            resolve_safe_min_leaf(&explicit_args, 0, Some(malicious_rpc)).unwrap(),
+            Some(500)
         );
 
         let _ = fs::remove_dir_all(&dir);
