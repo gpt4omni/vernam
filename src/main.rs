@@ -4380,15 +4380,56 @@ fn cmd_demo() {
     init_bal.insert(1u32, 100_000_000u64);
     init_bal.insert(2u32, 0u64);
     let mut cluster = BftCluster::new(cfg, init_bal, 512, 64, 8);
+    let demo_sk = vernam_rs::safety_finality::HashOtsValidatorKey::from_seed_with_height(
+        1,
+        [0x42u8; 32],
+        2,
+    );
+    let demo_pk = demo_sk.public_key();
+    let demo_pk_root = demo_pk.key_root();
+    cluster.register_account_pubkey(1, demo_pk_root.to_vec());
+    struct DemoOtsAuth(vernam_rs::safety_finality::HashOtsPublicKey);
+    impl vernam_rs::safety_finality::TxAuthVerifier for DemoOtsAuth {
+        fn verify_tx_auth(
+            &self,
+            tx_bytes: &[u8],
+            sender: &[u8],
+            auth_proof: &[u8],
+        ) -> Result<vernam_rs::safety_finality::Digest32, String> {
+            if sender != self.0.key_root().as_slice() {
+                return Err("demo sender pubkey mismatch".to_string());
+            }
+            let vote_sig = vernam_rs::safety_finality::ValidatorVoteSig {
+                validator_id: self.0.validator_id,
+                ots_sig_bytes: auth_proof.to_vec(),
+                uss_tag: None,
+            };
+            if !self.0.verify(tx_bytes, &vote_sig) {
+                return Err("demo WOTS+ verification failed".to_string());
+            }
+            Ok(vernam_rs::safety_finality::domain_digest_256(
+                b"VRNM_DEMO_TX_NULL_V1",
+                &[sender, tx_bytes],
+            ))
+        }
+    }
+    let demo_tx = BinaryTx {
+        sender_id: 1,
+        recipient_id: 2,
+        amount: 500,
+        page_id: 0,
+        nonce: 0,
+    };
+    let demo_sig = demo_sk.sign_message(&demo_tx.to_bytes()).ots_sig_bytes;
+    let mut demo_spent = std::collections::BTreeSet::new();
     cluster.set_online(3, false).unwrap();
     cluster
-        .propose_and_finalize_batch(vec![BinaryTx {
-            sender_id: 1,
-            recipient_id: 2,
-            amount: 500,
-            page_id: 0,
-            nonce: 0,
-        }])
+        .propose_and_finalize_authenticated_batch(
+            vec![demo_tx],
+            &[(&demo_pk_root[..], &demo_sig[..])],
+            &DemoOtsAuth(demo_pk),
+            &mut demo_spent,
+        )
         .unwrap();
     cluster.set_online(3, true).unwrap();
     let synced = cluster.sync_validator_from_quorum(3).unwrap();

@@ -43,7 +43,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use crate::field::{SecretField, add_mod, mul_mod, reduce, zeroize_slice, zeroize_u128};
+use crate::field::{SecretField, add_mod, reduce, zeroize_slice, zeroize_u128};
 use crate::hw_entropy::{
     ContinuousHealthMonitor, DEFAULT_HWRNG_PATH, DEFAULT_MAX_Z_SCORE, Etsi014QkdClient,
     HealthCheckReport, HealthMonitorConfig, HwEntropyError, LinuxHwrngSource, VRNM_QRNG_DEVICE_ENV,
@@ -51,10 +51,10 @@ use crate::hw_entropy::{
 use crate::qkd::{EntropySource, OsEntropySource, QkdError};
 
 pub use vernam_primitives::randomness::{
-    BILINEAR_TOEPLITZ_D, BILINEAR_TOEPLITZ_L, CertifiedEntropyBudget, ChshSettingCounts,
-    ChshTranscript, EntropyTier, MAX_ENTROPY_RETRIES, RandomnessError, VerifiedChshReceipt,
-    extract_bilinear_toeplitz_default, mix_1_of_m_sources,
-    verify_chsh_rational,
+    BILINEAR_TOEPLITZ_D, BILINEAR_TOEPLITZ_L, BILINEAR_TOEPLITZ_V_LEN, CertifiedEntropyBudget,
+    ChshSettingCounts, ChshTranscript, EntropyTier, MAX_ENTROPY_RETRIES, RandomnessError,
+    VerifiedChshReceipt, extract_bilinear_toeplitz, extract_bilinear_toeplitz_default,
+    mix_1_of_m_sources, verify_chsh_rational,
 };
 
 /// Default number of output elements in `F_(2^127 - 1)` per extracted block.
@@ -1659,9 +1659,10 @@ impl MultiSourceExtractor {
             )));
         }
 
-        // HIGH-18: Compute FULL-RANK non-cyclic bilinear-Toeplitz extractor over ALL `ext_len = d + L - 1`
-        // harvested elements (NEVER slicing `v[..d]` and NEVER substituting rank-deficient circulant
-        // shifts!):
+        // HIGH-18: Compute FULL-RANK non-cyclic bilinear-Toeplitz extractor over ALL
+        // `ext_len = d + L - 1` harvested elements via Ring 4 `extract_bilinear_toeplitz`
+        // (`u` len `d`, `v` len `d + L - 1`, NEVER slicing `v[..d]` and NEVER substituting
+        // rank-deficient circulant shifts):
         //   Z[r] = sum_i X_lin[i][r] + sum_{0 <= a < b < M} sum_{c=0}^{d-1} X_ext[a][(L - 1 - r) + c] * X_ext[b][c] (mod P)
         let m = staging.lin.len();
         let mut z = vec![0u128; l];
@@ -1676,21 +1677,28 @@ impl MultiSourceExtractor {
         mix_1_of_m_sources(&lin_refs, &mut z_sec).map_err(|e| {
             HwEntropyError::InvalidResponse(format!("Ring 4 1-of-M mix failed: {e:?}"))
         })?;
-        for r in 0..l {
-            let mut acc = z_sec[r].declassify_public().as_u128();
-            let row_offset = (l - 1) - r;
-            for a in 0..m {
-                let xa_row = &staging.ext[a][row_offset..row_offset + d];
-                for b in (a + 1)..m {
-                    let xb = &staging.ext[b][..d];
-                    for c in 0..d {
-                        let prod = mul_mod(xa_row[c], xb[c]);
-                        acc = add_mod(acc, prod);
-                    }
+        for (r, zr) in z.iter_mut().enumerate() {
+            *zr = z_sec[r].declassify_public().as_u128();
+        }
+
+        let ext_sec: Vec<Vec<SecretField>> = staging
+            .ext
+            .iter()
+            .map(|v| v.iter().map(|&x| SecretField::reduce_from(x)).collect())
+            .collect();
+        let mut pair_out: Vec<SecretField> = (0..l).map(|_| SecretField::ZERO).collect();
+        for a in 0..m {
+            for b in (a + 1)..m {
+                extract_bilinear_toeplitz(&ext_sec[b][..d], &ext_sec[a], &[], &mut pair_out)
+                    .map_err(|e| {
+                        HwEntropyError::InvalidResponse(format!(
+                            "Ring 4 bilinear-Toeplitz extract failed: {e:?}"
+                        ))
+                    })?;
+                for r in 0..l {
+                    z[r] = add_mod(z[r], pair_out[r].declassify_public().as_u128());
                 }
             }
-            z[r] = acc;
-            zeroize_u128(&mut acc);
         }
 
         drop(staging);

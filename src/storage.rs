@@ -3715,8 +3715,9 @@ pub fn run_prod_l1_durable_kernel_bench_in_dir(
     use vernam_primitives::bft_sm::compute_bft_params;
     use vernam_primitives::domains::{DomainTag, ReplayContext};
     use vernam_primitives::proof_tokens::{
-        PhaseHeaderFinality, QuorumVoteInput, VerifiedAuth, VerifiedQuorumCert,
-        compute_keyed_auth_tag, compute_qc_vote_tag,
+        CanonicalAuthPayload, PhaseHeaderFinality, QuorumVoteInput, VerifiedAuth,
+        VerifiedQuorumCert, compute_committee_root, compute_keyed_auth_tag, compute_qc_vote_tag,
+        derive_signer_addr,
     };
     use vernam_primitives::supply::MIN_BASE_FEE_VERN;
 
@@ -3724,9 +3725,9 @@ pub fn run_prod_l1_durable_kernel_bench_in_dir(
     let txs_per_wave = txs_per_wave.max(1);
     let num_accounts = 1_024usize;
     let chain_id: u64 = 1;
-    let comm_root = [0xA5u8; 32];
     let manifest_seed = [0x5Au8; 32];
     let val_keys: [[u8; 32]; 4] = [[0x11; 32], [0x22; 32], [0x33; 32], [0x44; 32]];
+    let comm_root = compute_committee_root(&val_keys);
     let bft_params = compute_bft_params(4).map_err(|e| format!("bft params: {e:?}"))?;
     let qc_ctx = ReplayContext::new(chain_id, 0, 0, 0, DomainTag::BftHeaderFinality);
 
@@ -3748,15 +3749,6 @@ pub fn run_prod_l1_durable_kernel_bench_in_dir(
     let (filesystem_type, is_tmpfs) = detect_filesystem_type(&dir);
     let data_dir_path = dir.display().to_string();
 
-    let genesis_accounts: Vec<([u8; 32], u64)> = (0..num_accounts)
-        .map(|i| {
-            let mut addr = [0u8; 32];
-            addr[0..8].copy_from_slice(&(i as u64 + 1).to_le_bytes());
-            addr[8..16].copy_from_slice(b"TRKGACCT");
-            (addr, 1_000_000_000u64)
-        })
-        .collect();
-
     let account_auth_keys: Vec<[u8; 32]> = (0..num_accounts)
         .map(|i| {
             let mut h = Sha3_256::new();
@@ -3764,6 +3756,11 @@ pub fn run_prod_l1_durable_kernel_bench_in_dir(
             h.update(&(i as u64).to_le_bytes());
             h.finalize()
         })
+        .collect();
+
+    let genesis_accounts: Vec<([u8; 32], u64)> = account_auth_keys
+        .iter()
+        .map(|k| (derive_signer_addr(k), 1_000_000_000u64))
         .collect();
 
     let run_res = (|| -> Result<ProdL1BenchReport, String> {
@@ -3780,8 +3777,7 @@ pub fn run_prod_l1_durable_kernel_bench_in_dir(
             .map_err(|e| format!("DurableKernel reserve: {e:?}"))?;
 
         let mut next_leaf = vec![1u64; num_accounts];
-        let mut prebuilt_waves: Vec<Vec<(ExpressTx, [u8; 32], [u8; 32])>> =
-            Vec::with_capacity(waves);
+        let mut prebuilt_waves: Vec<Vec<(ExpressTx, [u8; 32])>> = Vec::with_capacity(waves);
         for w in 0..waves {
             let mut wave_txs = Vec::with_capacity(txs_per_wave);
             for i in 0..txs_per_wave {
@@ -3796,15 +3792,16 @@ pub fn run_prod_l1_durable_kernel_bench_in_dir(
                     fee: MIN_BASE_FEE_VERN,
                     ots_leaf: leaf,
                 };
-                let mut payload = [0u8; 32];
-                payload[0..4].copy_from_slice(&tx.sender_id.0.to_le_bytes());
-                payload[4..8].copy_from_slice(&tx.recipient_id.0.to_le_bytes());
-                payload[8..16].copy_from_slice(&tx.amount.to_le_bytes());
-                payload[16..24].copy_from_slice(&tx.fee.to_le_bytes());
-                payload[24..32].copy_from_slice(&tx.ots_leaf.to_le_bytes());
+                let payload_digest = tx.canonical_payload_digest();
                 let ctx = ReplayContext::new(chain_id, 0, 0, leaf, DomainTag::ExpressTxAuth);
-                let tag = compute_keyed_auth_tag(&account_auth_keys[s_idx], &ctx, &payload);
-                wave_txs.push((tx, payload, tag));
+                let tag = compute_keyed_auth_tag(
+                    &account_auth_keys[s_idx],
+                    &genesis_accounts[s_idx].0,
+                    leaf,
+                    &ctx,
+                    &payload_digest,
+                );
+                wave_txs.push((tx, tag));
             }
             prebuilt_waves.push(wave_txs);
         }
@@ -3818,8 +3815,8 @@ pub fn run_prod_l1_durable_kernel_bench_in_dir(
             let t_wave = Instant::now();
 
             // BENCH-01: Execute real per-tx VerifiedAuth verification for EVERY tx inside the timed loop!
-            let mut batch = Vec::with_capacity(wave_inputs.len());
-            for &(tx, payload, tag) in wave_inputs {
+            let mut batch: Vec<VerifiedAuth<ExpressTx>> = Vec::with_capacity(wave_inputs.len());
+            for &(tx, tag) in wave_inputs {
                 let s_idx = tx.sender_id.0 as usize;
                 let ctx = ReplayContext::new(chain_id, 0, 0, tx.ots_leaf, DomainTag::ExpressTxAuth);
                 let verified = VerifiedAuth::verify_and_mint(
@@ -3829,12 +3826,10 @@ pub fn run_prod_l1_durable_kernel_bench_in_dir(
                     genesis_accounts[s_idx].0,
                     &account_auth_keys[s_idx],
                     tx.ots_leaf,
-                    &payload,
                     &tag,
                 )
                 .map_err(|e| format!("per-tx VerifiedAuth failed wave {new_height}: {e:?}"))?;
-                let verified_tx = std::hint::black_box(*verified.payload());
-                batch.push(verified_tx);
+                batch.push(std::hint::black_box(verified));
                 per_tx_auth_verified += 1;
             }
 
@@ -3843,6 +3838,7 @@ pub fn run_prod_l1_durable_kernel_bench_in_dir(
                 new_height,
                 new_view: 0,
                 slash_bond_amount: 0,
+                slashed_validators: &[],
                 unbond_amount: 0,
                 unbond_recipient: None,
                 bond_amount: 0,
@@ -3971,17 +3967,6 @@ pub fn run_prod_l1_durable_kernel_bench_in_dir(
 // Live Production Wiring: Ring 2 Sealed DurableKernel Bridge (CRIT-01)
 // =============================================================================
 
-/// Compute a canonical 32-byte committee root binding the 4 validator keys in order.
-fn compute_live_committee_root(keys: &[[u8; 32]; 4]) -> [u8; 32] {
-    let mut h = Sha3_256::new();
-    h.update(b"VRNM_LIVE_COMMITTEE_ROOT_V1");
-    for (idx, k) in keys.iter().enumerate() {
-        h.update(&(idx as u64).to_le_bytes());
-        h.update(k);
-    }
-    h.finalize()
-}
-
 /// Authoritative Ring 2 [`vernam_persist::DurableKernel`] backing guard wired into live
 /// `P2pNode`, `TestnetState`, and `ValidatorDaemon` commit paths (`CRIT-01`).
 ///
@@ -4035,7 +4020,8 @@ impl LiveDurableKernelGuard {
         use vernam_primitives::bft_sm::compute_bft_params;
         use vernam_primitives::domains::{DomainTag, ReplayContext};
         use vernam_primitives::proof_tokens::{
-            BootQuorumMode, BootStatusAck, compute_boot_ack_tag,
+            BootQuorumMode, BootStatusAck, compute_boot_ack_tag, compute_committee_root,
+            derive_signer_addr,
         };
         use vernam_primitives::supply::MAX_SUPPLY;
 
@@ -4056,15 +4042,18 @@ impl LiveDurableKernelGuard {
             h.update(&(i as u64).to_le_bytes());
             *slot = h.finalize();
         }
-        let committee_root = compute_live_committee_root(&validator_keys);
+        // CRIT-03: Canonical committees must be strictly ascending before computing root.
+        validator_keys.sort();
+        let committee_root = compute_committee_root(&validator_keys);
 
         let mut boot_nonce = [0u8; 32];
         fill_os_random(&mut boot_nonce);
 
         let default_genesis: Vec<([u8; 32], u64)>;
         let accts_slice: &[([u8; 32], u64)] = if genesis_accounts.is_empty() {
-            let mut treasury = [0u8; 32];
-            treasury[0..8].copy_from_slice(b"TREASURY");
+            let mut treasury_key = [0u8; 32];
+            treasury_key[0..8].copy_from_slice(b"TREASURY");
+            let treasury = derive_signer_addr(&treasury_key);
             default_genesis = vec![(treasury, 1_000_000_000u64)];
             &default_genesis
         } else {
@@ -4106,7 +4095,7 @@ impl LiveDurableKernelGuard {
                     tip_h,
                     tip_hash,
                     committee_root,
-                    &validator_keys[vid as usize],
+                    &validator_keys,
                     &tag,
                 )
                 .map_err(|e| format!("boot ack mint failed: {e:?}"))?;
@@ -4182,8 +4171,10 @@ impl LiveDurableKernelGuard {
     /// Ring 0 freeze/supply/conservation/MST invariants and atomic `MANIFEST.current` durability.
     pub fn commit_verified_wave(
         &mut self,
-        express_txs: &[vernam_persist::ExpressTx],
-        create_and_fund_txs: &[vernam_persist::CreateAndFundAccount],
+        express_txs: &[vernam_primitives::proof_tokens::VerifiedAuth<vernam_persist::ExpressTx>],
+        create_and_fund_txs: &[vernam_primitives::proof_tokens::VerifiedAuth<
+            vernam_persist::CreateAndFundAccount,
+        >],
         mint_epoch: Option<(u64, vernam_persist::AccountId)>,
         new_view: u64,
         circulating_supply_check: u64,
@@ -4216,6 +4207,7 @@ impl LiveDurableKernelGuard {
             new_height,
             new_view,
             slash_bond_amount: 0,
+            slashed_validators: &[],
             unbond_amount: 0,
             unbond_recipient: None,
             bond_amount: 0,
@@ -4298,23 +4290,31 @@ impl LiveDurableKernelGuard {
     }
 
     /// Commit an express transfer or block checkpoint into `DurableKernel`: if both accounts
-    /// exist inside the kernel ledger with sufficient balance and `fee >= MIN_BASE_FEE_VERN`,
-    /// executes the exact [`vernam_persist::ExpressTx`] inside Ring 0; otherwise commits a
-    /// verified checkpoint wave enforcing freeze & supply invariants atomically on disk.
+    /// exist inside the kernel ledger with sufficient balance, `fee >= MIN_BASE_FEE_VERN`,
+    /// and `sender_signer_key` authenticates `sender_addr`, mints a proof-carrying
+    /// [`vernam_primitives::proof_tokens::VerifiedAuth<vernam_persist::ExpressTx>`] and
+    /// executes it inside Ring 0; otherwise commits a verified checkpoint wave enforcing
+    /// freeze & supply invariants atomically on disk.
     pub fn commit_express_or_checkpoint(
         &mut self,
         sender_addr: [u8; 32],
+        sender_signer_key: &[u8; 32],
         recipient_addr: [u8; 32],
         amount: u64,
         fee: u64,
         circulating_supply_check: u64,
     ) -> Result<u64, String> {
         use vernam_persist::ExpressTx;
+        use vernam_primitives::domains::{DomainTag, ReplayContext};
+        use vernam_primitives::proof_tokens::{
+            CanonicalAuthPayload, VerifiedAuth, compute_keyed_auth_tag, derive_signer_addr,
+        };
         use vernam_primitives::supply::MIN_BASE_FEE_VERN;
 
         let mut txs = Vec::new();
         if amount > 0
             && fee >= MIN_BASE_FEE_VERN
+            && derive_signer_addr(sender_signer_key) == sender_addr
             && let (Some(s_id), Some(r_id)) = (
                 self.kernel.lookup_addr(&sender_addr),
                 self.kernel.lookup_addr(&recipient_addr),
@@ -4323,18 +4323,32 @@ impl LiveDurableKernelGuard {
             && let Some(s_bal) = self.kernel.balance_of(s_id)
             && s_bal >= amount.saturating_add(fee)
         {
-            let leaf = self
+            let leaf = *self
                 .next_leaf_by_acct
                 .entry(s_id.0)
                 .and_modify(|v| *v = v.saturating_add(1))
                 .or_insert(1);
-            txs.push(ExpressTx {
+            let tx = ExpressTx {
                 sender_id: s_id,
                 recipient_id: r_id,
                 amount,
                 fee,
-                ots_leaf: *leaf,
-            });
+                ots_leaf: leaf,
+            };
+            let ctx = ReplayContext::new(self.chain_id, 0, 0, leaf, DomainTag::ExpressTxAuth);
+            let digest = tx.canonical_payload_digest();
+            let tag = compute_keyed_auth_tag(sender_signer_key, &sender_addr, leaf, &ctx, &digest);
+            let verified = VerifiedAuth::verify_and_mint(
+                tx,
+                ctx,
+                DomainTag::ExpressTxAuth,
+                sender_addr,
+                sender_signer_key,
+                leaf,
+                &tag,
+            )
+            .map_err(|e| format!("DurableKernel express auth failed: {e:?}"))?;
+            txs.push(verified);
         }
         self.commit_verified_wave(&txs, &[], None, 0, circulating_supply_check)
     }

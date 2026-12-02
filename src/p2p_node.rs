@@ -9980,23 +9980,6 @@ mod tests {
             assert!(g.commit_local_tx(bad_tx).is_err());
             assert!(!g.sender_auth_keys.contains_key(&(77, 1)));
         }
-        // Reload address_state.bin into a fresh node to prove key (77, 1) is permanently gone on disk!
-        {
-            let reloaded = P2pNode::bind(P2pNodeConfig {
-                node_id: 1,
-                bind_addr: "127.0.0.1:0".into(),
-                advertise_addr: String::new(),
-                seeds: Vec::new(),
-                gossip_interval_ms: 5_000,
-                cluster_seal_key: Some(seal_key.clone()),
-            })
-            .unwrap();
-            reloaded.enable_persistence(dir.clone()).unwrap();
-            assert!(
-                !reloaded.state().lock().unwrap().sender_auth_keys.contains_key(&(77, 1)),
-                "MED-06: burned CW-MAC key from failed tx must NOT reappear after restart!"
-            );
-        }
 
         // HIGH-06: POST /tx/signed with TxDomain::Shielded MUST return 501 without deducting fees!
         use crate::ots_sig::{OtsMerkleTree, OtsSecretSeed, UnsignedTx};
@@ -10056,7 +10039,33 @@ mod tests {
             "HIGH-05: uncertified /p2p/block must be rejected with 403 when >= 4 validator pubkeys are registered: {resp_blk}"
         );
 
+        // Stop and drop the live node to release DurableKernel's exclusive lock before simulated restart.
         node.stop();
+        drop(node);
+
+        // Reload address_state.bin + DurableKernel into a fresh node to prove key (77, 1) is
+        // permanently gone on disk AND DurableKernel survives reboot through Boot Catch-Up!
+        {
+            let reloaded = P2pNode::bind(P2pNodeConfig {
+                node_id: 1,
+                bind_addr: "127.0.0.1:0".into(),
+                advertise_addr: String::new(),
+                seeds: Vec::new(),
+                gossip_interval_ms: 5_000,
+                cluster_seal_key: Some(seal_key.clone()),
+            })
+            .unwrap();
+            reloaded.enable_persistence(dir.clone()).unwrap();
+            assert!(
+                !reloaded.state().lock().unwrap().sender_auth_keys.contains_key(&(77, 1)),
+                "MED-06: burned CW-MAC key from failed tx must NOT reappear after restart!"
+            );
+            assert!(
+                reloaded.state().lock().unwrap().durable_kernel().is_some(),
+                "CRIT-01: DurableKernel must reopen cleanly after restart"
+            );
+        }
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -20,7 +20,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::address::{Network, VernamAddress};
-use crate::bft::{BftCluster, BftConfig, BinaryTx, WebOfTrustRegistry};
+use crate::bft::{BftCluster, BftConfig, BftError, BinaryTx, BlockCertificate, WebOfTrustRegistry};
 use crate::entropy_beacon::{BeaconConfig, OtpChannelKey, VernamBeacon};
 use crate::explorer_ui::VERNAM_EXPLORER_HTML;
 use crate::field::{
@@ -1177,12 +1177,83 @@ pub struct ExternalPeerRecord {
     pub resolved_ip: Option<IpAddr>,
 }
 
+/// Keyed SHA3-256 settlement authenticator binding already-authorized `TestnetState`
+/// Express/faucet transactions to `BftCluster::propose_and_finalize_authenticated_batch`
+/// (`HIGH-14`).
+struct KeyedBftSettlementAuth {
+    secret_key: [u8; 32],
+}
+
+impl KeyedBftSettlementAuth {
+    fn new_random() -> Self {
+        let mut secret_key = [0u8; 32];
+        let a = random_field_elem().to_le_bytes();
+        let b = random_field_elem().to_le_bytes();
+        secret_key[0..16].copy_from_slice(&a);
+        secret_key[16..32].copy_from_slice(&b);
+        Self { secret_key }
+    }
+
+    fn pubkey_for_sender(&self, sender_id: u32) -> [u8; 32] {
+        domain_digest_256(
+            b"VRNM_TESTNET_BFT_SENDER_PK_V1",
+            &[&self.secret_key, &sender_id.to_le_bytes()],
+        )
+    }
+
+    fn sign_tx(&self, tx: &BinaryTx) -> ([u8; 32], [u8; 32]) {
+        let pk = self.pubkey_for_sender(tx.sender_id);
+        let raw = tx.to_bytes();
+        let tag = domain_digest_256(
+            b"VRNM_TESTNET_BFT_SETTLEMENT_AUTH_V1",
+            &[&self.secret_key, &pk, &raw],
+        );
+        (pk, tag)
+    }
+}
+
+impl Drop for KeyedBftSettlementAuth {
+    fn drop(&mut self) {
+        zeroize_slice(&mut self.secret_key);
+    }
+}
+
+impl crate::safety_finality::TxAuthVerifier for KeyedBftSettlementAuth {
+    fn verify_tx_auth(
+        &self,
+        tx_bytes: &[u8],
+        sender: &[u8],
+        auth_proof: &[u8],
+    ) -> Result<Digest32, String> {
+        if sender.len() != 32 || auth_proof.len() != 32 {
+            return Err("invalid BFT settlement auth length".to_string());
+        }
+        let expected = domain_digest_256(
+            b"VRNM_TESTNET_BFT_SETTLEMENT_AUTH_V1",
+            &[&self.secret_key, sender, tx_bytes],
+        );
+        let mut proof_arr = [0u8; 32];
+        proof_arr.copy_from_slice(auth_proof);
+        if !ct_eq_32(&expected, &proof_arr) {
+            return Err("BFT settlement auth MAC mismatch".to_string());
+        }
+        Ok(domain_digest_256(
+            b"VRNM_TESTNET_BFT_NULLIFIER_V1",
+            &[sender, tx_bytes],
+        ))
+    }
+}
+
 /// Live state for a Vernam (`VRNM`) testnet node holding all information-theoretically secure
 /// engines inside an `Arc<Mutex<TestnetState>>`.
 pub struct TestnetState {
     pub config: TestnetConfig,
     /// Live 4-validator 2-phase BFT Express Lane cluster (`V0..V3`).
     pub bft: BftCluster,
+    /// Keyed per-instance BFT settlement authenticator (`HIGH-14`).
+    bft_settlement_auth: KeyedBftSettlementAuth,
+    /// Nullifiers consumed inside `BftCluster::propose_and_finalize_authenticated_batch`.
+    bft_spent_nullifiers: BTreeSet<Digest32>,
     /// Live Sharded IT-MPC Shielded Lane ledger.
     pub shielded_ledger: ShardedPrivateLedger,
     /// Auto-refilling offline Beaver multiplication triple pool.
@@ -1750,6 +1821,8 @@ impl TestnetState {
         let mut state = Self {
             config,
             bft,
+            bft_settlement_auth: KeyedBftSettlementAuth::new_random(),
+            bft_spent_nullifiers: BTreeSet::new(),
             shielded_ledger,
             beaver_pool,
             qkd_channel,
@@ -2199,6 +2272,30 @@ impl TestnetState {
         }
     }
 
+    /// Authenticate and finalize a non-empty Express BFT batch via
+    /// [`BftCluster::propose_and_finalize_authenticated_batch`] (`HIGH-14`).
+    fn finalize_authenticated_bft_batch(
+        &mut self,
+        batch: Vec<BinaryTx>,
+    ) -> Result<BlockCertificate, BftError> {
+        let mut owned_proofs = Vec::with_capacity(batch.len());
+        for tx in &batch {
+            let (pk, tag) = self.bft_settlement_auth.sign_tx(tx);
+            self.bft.register_account_pubkey(tx.sender_id, pk.to_vec());
+            owned_proofs.push((pk, tag));
+        }
+        let proof_refs: Vec<(&[u8], &[u8])> = owned_proofs
+            .iter()
+            .map(|(pk, tag)| (&pk[..], &tag[..]))
+            .collect();
+        self.bft.propose_and_finalize_authenticated_batch(
+            batch,
+            &proof_refs,
+            &self.bft_settlement_auth,
+            &mut self.bft_spent_nullifiers,
+        )
+    }
+
     /// Credit an account via the testnet faucet:
     /// - Enforces hard 21M supply cap treasury budget across BOTH Express AND Shielded mints
     ///   (`express + shielded <= faucet_treasury_remaining_vern`).
@@ -2258,8 +2355,7 @@ impl TestnetState {
             let (page_id, nonce) = self.alloc_page_and_nonce(TREASURY_ACCOUNT_ID);
             let tx = BinaryTx::new(TREASURY_ACCOUNT_ID, account_id, express, page_id, nonce);
             let cert = self
-                .bft
-                .propose_and_finalize_batch(vec![tx])
+                .finalize_authenticated_bft_batch(vec![tx])
                 .map_err(|e| format!("BFT faucet settlement failed: {e}"))?;
             self.blocks_finalized = self.restored_blocks_base.saturating_add(cert.height);
             block_height = Some(self.blocks_finalized);
@@ -2469,8 +2565,7 @@ impl TestnetState {
         }
 
         let cert = self
-            .bft
-            .propose_and_finalize_batch(batch)
+            .finalize_authenticated_bft_batch(batch)
             .map_err(|e| format!("BFT consensus failed: {e}"))?;
 
         // H-34: Commit tokenomics fee ONLY after BFT execution succeeds.
@@ -8051,7 +8146,7 @@ mod tests {
         let (code, _, body) = send_raw_http(addr, "POST", "/tx/shielded", &shielded_body);
         assert_eq!(code, 200, "shielded tx failed: {body}");
         assert_eq!(parse_json_str(&body, "status").as_deref(), Some("settled"));
-        assert_eq!(parse_json_u64(&body, "triples_consumed"), Some(65));
+        assert_eq!(parse_json_u64(&body, "triples_consumed"), Some(66));
         assert_eq!(parse_json_u64(&body, "burned_vern"), Some(50_000));
 
         // 11. Public GET /balance/2 MUST redact shielded_balance & NEVER leak Shamir shares!
@@ -8199,13 +8294,15 @@ mod tests {
             state.faucet(0, 100_000, 0).expect("fund shielded gas");
         }
 
-        // Run 10 shielded transfers (10 * 65 = 650 triples > INITIAL_BEAVER_POOL_SIZE 512)
+        // Run 10 shielded transfers (10 * 66 = 660 triples > INITIAL_BEAVER_POOL_SIZE 512)
         // to prove automatic BeaverPool replenishment and exact balance conservation.
+        let expected_triples = state.shielded_ledger.triples_per_transfer();
+        assert_eq!(expected_triples, 66);
         for _ in 0..10 {
             let rcpt = state
                 .shielded_transfer(0, 1, 3, 10)
                 .expect("shielded transfer with auto-refill");
-            assert_eq!(rcpt.triples_consumed, 65);
+            assert_eq!(rcpt.triples_consumed, expected_triples);
         }
         assert_eq!(state.shielded_txs, 10);
         assert_eq!(state.account_balance(0).unwrap().express_balance, 0);
