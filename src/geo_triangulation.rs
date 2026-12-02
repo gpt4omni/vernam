@@ -798,9 +798,10 @@ impl GeoTriangulationVerifier {
         Ok(())
     }
 
-    /// Verify a candidate's [`TriangulationAttestation`], consuming the single-use
-    /// `(probe_verifier_keys, anchor_mac_verifier_keys)` paired 1-to-1 with `attestation.measurements`.
-    pub fn verify_attestation(
+    /// Internal single-attestation verification invoked after canonical registry checks (HIGH-17:
+    /// external callers MUST use [`Self::verify_attestation_against_registry`] so pairwise
+    /// distinct-cell separation and mandatory neighbor challenges cannot be bypassed).
+    pub(crate) fn verify_attestation(
         &self,
         attestation: &TriangulationAttestation,
         probe_verifier_keys: Vec<DistanceProbeKey>,
@@ -1048,16 +1049,21 @@ impl GeoTriangulationVerifier {
             .iter()
             .filter(|a| a.cell_id == claimed_cell_id)
             .collect();
-        let Some(primary_local) = local_anchors.first() else {
+        if local_anchors.is_empty() {
             return Err(TriangulationError::LocalVoronoiRttExceeded {
                 claimed_cell_id,
                 best_local_rtt_us: None,
                 max_local_rtt_us: self.local_cell_max_rtt_us,
             });
-        };
-        let local_lat = deg_to_microdeg(primary_local.lat_deg);
-        let local_lon = deg_to_microdeg(primary_local.lon_deg);
-        let mut required = vec![primary_local.anchor_id];
+        }
+        // HIGH-17: Include ALL anchors in `claimed_cell_id` and compute neighbor distances against
+        // EVERY local cell anchor (not only `local_anchors.first()`).
+        let local_coords: Vec<(i64, i64)> = local_anchors
+            .iter()
+            .map(|a| (deg_to_microdeg(a.lat_deg), deg_to_microdeg(a.lon_deg)))
+            .collect();
+        let mut required: Vec<u64> = local_anchors.iter().map(|a| a.anchor_id).collect();
+        let initial_local_count = required.len();
 
         let neighbor_horizon_m = ((2.0 * max_local_radius_km(self.local_cell_max_rtt_us)
             + (self.min_anchor_separation_km as f64))
@@ -1069,12 +1075,15 @@ impl GeoTriangulationVerifier {
             if a.cell_id == claimed_cell_id {
                 continue;
             }
-            let d = geodesic_distance_meters_deterministic(
-                local_lat,
-                local_lon,
-                deg_to_microdeg(a.lat_deg),
-                deg_to_microdeg(a.lon_deg),
-            );
+            let a_lat = deg_to_microdeg(a.lat_deg);
+            let a_lon = deg_to_microdeg(a.lon_deg);
+            let d = local_coords
+                .iter()
+                .map(|&(l_lat, l_lon)| {
+                    geodesic_distance_meters_deterministic(l_lat, l_lon, a_lat, a_lon)
+                })
+                .min()
+                .unwrap_or(u64::MAX);
             if d <= neighbor_horizon_m {
                 nearby_neighbors.push((d, a.anchor_id));
             }
@@ -1089,7 +1098,7 @@ impl GeoTriangulationVerifier {
                 required.push(aid);
             }
         }
-        if required.len() == 1
+        if required.len() == initial_local_count
             && let Some((neighbor_id, _)) = nearest_neighbor
         {
             required.push(neighbor_id);
@@ -1119,11 +1128,37 @@ impl GeoTriangulationVerifier {
             ));
         }
 
-        // Validate every submitted measurement against its canonical registry entry first.
+        // Validate every submitted measurement against its canonical registry entry first,
+        // AND enforce HIGH-17 pairwise geodesic separation > 2 * max_local_radius_km across
+        // EVERY pair of distinct-cell anchors in `anchor_registry` so no single midpoint rack
+        // can simultaneously satisfy two Voronoi cells!
         let mut reg_map = std::collections::BTreeMap::new();
         for a in anchor_registry {
             validate_geo_coords(a.lat_deg, a.lon_deg)?;
             reg_map.insert(a.anchor_id, *a);
+        }
+        let min_disjoint_ball_sep_m =
+            ((2.0 * max_local_radius_km(self.local_cell_max_rtt_us)) * 1_000.0).ceil() as u64;
+        for i in 0..anchor_registry.len() {
+            let a = &anchor_registry[i];
+            let a_lat = deg_to_microdeg(a.lat_deg);
+            let a_lon = deg_to_microdeg(a.lon_deg);
+            for b in &anchor_registry[(i + 1)..] {
+                if a.cell_id == b.cell_id {
+                    continue;
+                }
+                let d_ab = geodesic_distance_meters_deterministic(
+                    a_lat,
+                    a_lon,
+                    deg_to_microdeg(b.lat_deg),
+                    deg_to_microdeg(b.lon_deg),
+                );
+                if d_ab <= min_disjoint_ball_sep_m {
+                    return Err(TriangulationError::InvalidConfig(
+                        "HIGH-17: distinct-cell anchors in registry have overlapping local RTT balls (<= 2 * max_local_radius_km)",
+                    ));
+                }
+            }
         }
         let mut submitted_ids = std::collections::BTreeSet::new();
         let mut best_local_rtt_us: Option<u64> = None;
@@ -2011,8 +2046,56 @@ mod tests {
         let verifier = GeoTriangulationVerifier::default();
         assert!(verifier.validate_config().is_ok());
 
-        const ZURICH: (u16, f64, f64) = (50, 47.3769, 8.5417); // ~305 km from Frankfurt
-        const PARIS: (u16, f64, f64) = (60, 48.8566, 2.3522); // ~479 km from Frankfurt
+        const ZURICH: (u16, f64, f64) = (50, 47.3769, 8.5417); // ~305 km from Frankfurt (< 450 km disjoint bound!)
+        const MILAN: (u16, f64, f64) = (51, 45.4642, 9.1900); // ~518 km from Frankfurt (> 450 km!)
+        const PARIS: (u16, f64, f64) = (60, 48.8566, 2.3522); // ~479 km from Frankfurt (> 450 km!)
+        const WARSAW: (u16, f64, f64) = (61, 52.2297, 21.0122); // ~890 km from Frankfurt (> 450 km!)
+
+        // HIGH-17 regression: A registry containing Frankfurt and Zurich (~305 km apart <= 449.7 km
+        // = 2 * max_local_radius_km(1500 us)) MUST be rejected so a midpoint rack cannot spoof both!
+        let overlapping_registry = vec![
+            RegisteredGeoAnchor {
+                anchor_id: 1,
+                cell_id: FRANKFURT.0,
+                lat_deg: FRANKFURT.1,
+                lon_deg: FRANKFURT.2,
+            },
+            RegisteredGeoAnchor {
+                anchor_id: 5,
+                cell_id: ZURICH.0,
+                lat_deg: ZURICH.1,
+                lon_deg: ZURICH.2,
+            },
+            RegisteredGeoAnchor {
+                anchor_id: 3,
+                cell_id: NEW_YORK.0,
+                lat_deg: NEW_YORK.1,
+                lon_deg: NEW_YORK.2,
+            },
+        ];
+        let (mo1, po1, ko1) = build_honest_measurement(19, 776, 1, FRANKFURT, 1_490);
+        let (mo2, po2, ko2) = build_honest_measurement(19, 776, 5, ZURICH, 1_550);
+        let (mo3, po3, ko3) = build_honest_measurement(19, 776, 3, NEW_YORK, 80_000);
+        let overlap_att = TriangulationAttestation {
+            epoch: 19,
+            candidate_id: 776,
+            claimed_cell_id: FRANKFURT.0,
+            claimed_lat_deg: FRANKFURT.1,
+            claimed_lon_deg: FRANKFURT.2,
+            measurements: vec![mo1, mo2, mo3],
+        };
+        assert!(matches!(
+            verifier.verify_attestation_against_registry(
+                &overlap_att,
+                &overlapping_registry,
+                vec![po1, po2, po3],
+                vec![ko1, ko2, ko3],
+            ),
+            Err(TriangulationError::InvalidConfig(_))
+        ));
+
+        // Valid strictly disjoint registry (every distinct cell pair > 449.7 km apart!):
+        // Frankfurt <-> Milan (~518 km), Frankfurt <-> Paris (~479 km), Frankfurt <-> Warsaw (~890 km).
         let registry = vec![
             RegisteredGeoAnchor {
                 anchor_id: 1,
@@ -2022,9 +2105,9 @@ mod tests {
             },
             RegisteredGeoAnchor {
                 anchor_id: 2,
-                cell_id: LONDON.0,
-                lat_deg: LONDON.1,
-                lon_deg: LONDON.2,
+                cell_id: WARSAW.0,
+                lat_deg: WARSAW.1,
+                lon_deg: WARSAW.2,
             },
             RegisteredGeoAnchor {
                 anchor_id: 3,
@@ -2034,9 +2117,9 @@ mod tests {
             },
             RegisteredGeoAnchor {
                 anchor_id: 5,
-                cell_id: ZURICH.0,
-                lat_deg: ZURICH.1,
-                lon_deg: ZURICH.2,
+                cell_id: MILAN.0,
+                lat_deg: MILAN.1,
+                lon_deg: MILAN.2,
             },
             RegisteredGeoAnchor {
                 anchor_id: 6,
@@ -2047,74 +2130,74 @@ mod tests {
         ];
 
         // Frankfurt's mandatory challenge set must include ALL nearby European neighbors
-        // (Zurich, Paris, London), not just 1 nearest neighbor!
+        // (Milan, Paris, Warsaw), not just 1 nearest neighbor!
         let req_ids = verifier
             .required_challenge_anchor_ids(FRANKFURT.0, &registry)
             .unwrap();
         assert!(req_ids.contains(&1));
-        assert!(req_ids.contains(&5)); // Zurich
+        assert!(req_ids.contains(&5)); // Milan
         assert!(req_ids.contains(&6)); // Paris
-        assert!(req_ids.contains(&2)); // London (~638 km <= 950 km horizon)
+        assert!(req_ids.contains(&2)); // Warsaw (~890 km <= 950 km horizon)
 
-        // 3. Single datacenter physically in Frankfurt attempting to spoof Zurich (305 km away):
-        //    Physical fiber RTT from Frankfurt to Zurich is ~3,000 us (> 1,500 us max!), even if
-        //    attacker artificially sleeps 4,100 us on Frankfurt!
-        let (m_zrh, p_zrh, k_zrh) = build_honest_measurement(20, 777, 5, ZURICH, 3_500);
-        let (m_fra, p_fra, k_fra) = build_honest_measurement(20, 777, 1, FRANKFURT, 4_100);
-        let (m_par, p_par, k_par) = build_honest_measurement(20, 777, 6, PARIS, 5_500);
-        let (m_ldn, p_ldn, k_ldn) = build_honest_measurement(20, 777, 2, LONDON, 7_500);
+        // 3. Single datacenter physically in Frankfurt attempting to spoof Milan (518 km away):
+        //    Physical fiber RTT from Frankfurt to Milan is > 5,000 us (> 1,500 us max!), even if
+        //    attacker artificially sleeps 6,000 us on Frankfurt!
+        let (m_mil, p_mil, k_mil) = build_honest_measurement(20, 777, 5, MILAN, 5_500);
+        let (m_fra, p_fra, k_fra) = build_honest_measurement(20, 777, 1, FRANKFURT, 6_100);
+        let (m_par, p_par, k_par) = build_honest_measurement(20, 777, 6, PARIS, 6_500);
+        let (m_waw, p_waw, k_waw) = build_honest_measurement(20, 777, 2, WARSAW, 9_500);
         let (m_nyc, p_nyc, k_nyc) = build_honest_measurement(20, 777, 3, NEW_YORK, 80_000);
         let spoof_att = TriangulationAttestation {
             epoch: 20,
             candidate_id: 777,
-            claimed_cell_id: ZURICH.0,
-            claimed_lat_deg: ZURICH.1,
-            claimed_lon_deg: ZURICH.2,
-            measurements: vec![m_zrh, m_fra, m_par, m_ldn, m_nyc],
+            claimed_cell_id: MILAN.0,
+            claimed_lat_deg: MILAN.1,
+            claimed_lon_deg: MILAN.2,
+            measurements: vec![m_mil, m_fra, m_par, m_waw, m_nyc],
         };
         assert!(
             matches!(
                 verifier.verify_attestation_against_registry(
                     &spoof_att,
                     &registry,
-                    vec![p_zrh, p_fra, p_par, p_ldn, p_nyc],
-                    vec![k_zrh, k_fra, k_par, k_ldn, k_nyc],
+                    vec![p_mil, p_fra, p_par, p_waw, p_nyc],
+                    vec![k_mil, k_fra, k_par, k_waw, k_nyc],
                 ),
                 Err(
                     TriangulationError::LocalVoronoiRttExceeded { .. }
                         | TriangulationError::FiberStretchExceeded { .. }
                 )
             ),
-            "H-08: Frankfurt rack spoofing Zurich with 3.5 ms RTT must be rejected under default tight bounds"
+            "H-08: Frankfurt rack spoofing Milan with 5.5 ms RTT must be rejected under default tight bounds"
         );
 
         // Also verify LocalVoronoiRttExceeded triggers explicitly even if processing overhead is raised.
         let mut verifier_high_proc = GeoTriangulationVerifier::default();
-        verifier_high_proc.base_processing_overhead_us = 4_000;
-        let (m_zrh2, p_zrh2, k_zrh2) = build_honest_measurement(21, 778, 5, ZURICH, 3_500);
-        let (m_fra2, p_fra2, k_fra2) = build_honest_measurement(21, 778, 1, FRANKFURT, 4_100);
-        let (m_par2, p_par2, k_par2) = build_honest_measurement(21, 778, 6, PARIS, 5_500);
-        let (m_ldn2, p_ldn2, k_ldn2) = build_honest_measurement(21, 778, 2, LONDON, 7_500);
+        verifier_high_proc.base_processing_overhead_us = 6_000;
+        let (m_mil2, p_mil2, k_mil2) = build_honest_measurement(21, 778, 5, MILAN, 5_500);
+        let (m_fra2, p_fra2, k_fra2) = build_honest_measurement(21, 778, 1, FRANKFURT, 6_100);
+        let (m_par2, p_par2, k_par2) = build_honest_measurement(21, 778, 6, PARIS, 6_500);
+        let (m_waw2, p_waw2, k_waw2) = build_honest_measurement(21, 778, 2, WARSAW, 9_500);
         let (m_nyc2, p_nyc2, k_nyc2) = build_honest_measurement(21, 778, 3, NEW_YORK, 80_000);
         let spoof_att2 = TriangulationAttestation {
             epoch: 21,
             candidate_id: 778,
-            claimed_cell_id: ZURICH.0,
-            claimed_lat_deg: ZURICH.1,
-            claimed_lon_deg: ZURICH.2,
-            measurements: vec![m_zrh2, m_fra2, m_par2, m_ldn2, m_nyc2],
+            claimed_cell_id: MILAN.0,
+            claimed_lat_deg: MILAN.1,
+            claimed_lon_deg: MILAN.2,
+            measurements: vec![m_mil2, m_fra2, m_par2, m_waw2, m_nyc2],
         };
         assert!(
             matches!(
                 verifier_high_proc.verify_attestation_against_registry(
                     &spoof_att2,
                     &registry,
-                    vec![p_zrh2, p_fra2, p_par2, p_ldn2, p_nyc2],
-                    vec![k_zrh2, k_fra2, k_par2, k_ldn2, k_nyc2],
+                    vec![p_mil2, p_fra2, p_par2, p_waw2, p_nyc2],
+                    vec![k_mil2, k_fra2, k_par2, k_waw2, k_nyc2],
                 ),
                 Err(TriangulationError::LocalVoronoiRttExceeded { .. })
             ),
-            "H-08: Frankfurt rack spoofing Zurich with 3.5 ms RTT must fail disjoint local RTT ball"
+            "H-08: Frankfurt rack spoofing Milan with 5.5 ms RTT must fail disjoint local RTT ball"
         );
     }
 }

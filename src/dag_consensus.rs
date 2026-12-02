@@ -181,7 +181,7 @@ impl DagBatchPayload {
             &amounts,
             r_epoch,
             s_batch,
-        );
+        )?;
         Ok(Self {
             version: DAG_BATCH_VERSION,
             auth_mode: AUTH_MODE_FOLDED_RLC_16B,
@@ -202,7 +202,7 @@ impl DagBatchPayload {
         if self.auth_mode != AUTH_MODE_FOLDED_RLC_16B {
             return false;
         }
-        let expected = compute_soa_folded_rlc_tag(
+        let Ok(expected) = compute_soa_folded_rlc_tag(
             self.shard_id,
             self.epoch,
             &self.senders,
@@ -210,7 +210,9 @@ impl DagBatchPayload {
             &self.amounts,
             r_epoch,
             s_batch,
-        );
+        ) else {
+            return false;
+        };
         ct_eq_16(&expected, &self.folded_rlc_tag)
     }
 
@@ -463,6 +465,8 @@ impl DagBatchPayload {
 
 /// Pure information-theoretic Schwartz-Zippel polynomial folded RLC tag over `F_(2^127 - 1)`
 /// binding `(shard_id, epoch, tx_count)` and EVERY `(sender, recipient, amount)` in the batch.
+///
+/// Returns `Err(DagError::InvalidEncoding)` if slice lengths mismatch (LOW-02: zero OOB panic!).
 pub fn compute_soa_folded_rlc_tag(
     shard_id: u16,
     epoch: u64,
@@ -471,7 +475,12 @@ pub fn compute_soa_folded_rlc_tag(
     amounts: &[u64],
     r_epoch: u128,
     s_batch: u128,
-) -> [u8; 16] {
+) -> Result<[u8; 16], DagError> {
+    if senders.len() != recipients.len() || senders.len() != amounts.len() {
+        return Err(DagError::InvalidEncoding(
+            "compute_soa_folded_rlc_tag: senders/recipients/amounts slice length mismatch",
+        ));
+    }
     let r = {
         let rr = reduce(r_epoch);
         if rr == 0 { 1 } else { rr }
@@ -491,7 +500,7 @@ pub fn compute_soa_folded_rlc_tag(
         acc = mul_mod(add_mod(acc, w0), r);
         acc = mul_mod(add_mod(acc, w1), r);
     }
-    add_mod(acc, s).to_le_bytes()
+    Ok(add_mod(acc, s).to_le_bytes())
 }
 
 // ============================================================================
@@ -1845,6 +1854,19 @@ impl ShardTeleportVerifier {
         if self.spent_nullifiers.contains(&receipt.teleport_nullifier) {
             return Err(DagError::TeleportReplay(receipt.teleport_nullifier));
         }
+        // LOW-02: Bound signature slice to committee size (prevents CPU DoS) and enforce MAX_SUPPLY!
+        if receipt.source_signatures.len() > source_committee.len() {
+            return Err(DagError::InvalidAuth(
+                "ShardTeleportReceipt source_signatures exceeds source committee size",
+            ));
+        }
+        let next_total = self
+            .total_teleported_in
+            .checked_add(receipt.amount)
+            .filter(|&v| v <= crate::tokenomics::MAX_SUPPLY)
+            .ok_or(DagError::InvalidEncoding(
+                "ShardTeleportVerifier total_teleported_in exceeds MAX_SUPPLY",
+            ))?;
         let quorum = crate::safety_finality::bft_quorum_size(source_committee.len());
         let msg = receipt.sign_bytes();
         let mut valid_signers = BTreeSet::new();
@@ -1861,7 +1883,7 @@ impl ShardTeleportVerifier {
             ));
         }
         self.spent_nullifiers.insert(receipt.teleport_nullifier);
-        self.total_teleported_in = self.total_teleported_in.saturating_add(receipt.amount);
+        self.total_teleported_in = next_total;
         Ok(receipt.amount)
     }
 }

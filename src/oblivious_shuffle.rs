@@ -2,17 +2,19 @@
 //!
 //! Breaks the `K = 16` per-bucket anonymity ceiling by shuffling the entire global state of
 //! `N_global` accounts (any power-of-2 `N >= 4`, e.g. `16, 64, 256, 1024`) across epochs using
-//! **100% information-theoretic MPC over `F_(2^127 - 1)`** (zero external crates, zero
-//! computational cryptography — no SHA-256, RSA, ECDSA, AES, or zk-SNARKs):
+//! `(2, 4)` honest-majority Shamir IT-MPC (`f = 1` single-validator privacy) for `ObliviousEpochMixer`
+//! and `(N - 1)` dishonest-majority SPDZ for `FullThresholdAuthenticatedState` over `F_(2^127 - 1)`
+//! (zero external crates; commit-then-reveal opening transcripts use post-quantum Minicrypt `SHA3-256`,
+//! MED-13 & HIGH-09):
 //!
-//! 1. **Waksman–Beneš Switching Network ([`BenesNetwork`])**:
+//! 1. **Waksman-Benes Switching Network ([`BenesNetwork`])**:
 //!    - Decomposes ANY permutation `pi in S_N` (`N = 2^m >= 4`) into `2 * log2(N) - 1` layers of
 //!      `N / 2` binary 2-to-2 swap switches via bipartite 2-edge-coloring (the looping algorithm).
 //!    - Reversing the layer order of the exact same switch bits computes `pi^(-1)` identically.
 //!
 //! 2. **Offline Mask Correlation Preprocessing ([`ShuffleMaskCorrelation`])**:
 //!    - For dealer `V_k`'s secret permutation `pi_k`, proves every secret-shared switch bit
-//!      `[c_{l,s}] in {0, 1}` via a single blinded Schwartz–Zippel RLC over Beaver squares, then
+//!      `[c_{l,s}] in {0, 1}` via a single blinded Schwartz-Zippel RLC over Beaver squares, then
 //!      obliviously evaluates the Beneš network over fresh uniform secret-shared masks
 //!      `([a_bal_k], [a_tag_k])` (independent and unknown to `V_k`) using 2-branch shared-factor
 //!      Beaver stars to produce `([b_bal_k] = [pi_k(a_bal_k)], [b_tag_k] = [pi_k(a_tag_k)])`.
@@ -49,7 +51,7 @@ use crate::field::{
 };
 use crate::keccak::{Sha3_256, ct_eq_32};
 use crate::turbo_shielded::{
-    BeaverSquare, BeaverTriple4, Share4, TurboBeaverBank, TurboLagrange3Of4, TurboShieldedError,
+    BeaverSquare, BeaverTriple4, Share4, TurboBeaverBank, TurboLagrange2Of4, TurboShieldedError,
     random_nonzero_challenge, share4_add, share4_sub,
 };
 
@@ -158,39 +160,39 @@ fn fill_random_field_elems(out: &mut [u128]) {
     zeroize_slice(&mut raw);
 }
 
-/// Generate a fresh `(3, 4)` sharing of a uniform random element in `[0, PRIME_P)`.
+/// Generate a fresh `(2, 4)` honest-majority sharing of a uniform random element in `[0, PRIME_P)`.
 fn split_random_vector(len: usize) -> Vec<Share4> {
-    let mut rands = vec![0u128; len * 3];
+    let mut rands = vec![0u128; len * 2];
     fill_random_field_elems(&mut rands);
     let mut out = Vec::with_capacity(len);
-    for chunk in rands.chunks_exact(3) {
-        out.push(TurboLagrange3Of4::eval_poly(chunk[0], chunk[1], chunk[2]));
+    for chunk in rands.chunks_exact(2) {
+        out.push(TurboLagrange2Of4::eval_poly_deg1(chunk[0], chunk[1]));
     }
     zeroize_u128_slice(&mut rands);
     out
 }
 
-/// Generate a fresh `(3, 4)` sharing of `0` (`z(0) = 0`) for re-randomization.
+/// Generate a fresh `(2, 4)` honest-majority sharing of `0` (`z(0) = 0`) for re-randomization.
 fn split_zero_share4() -> Share4 {
-    let mut r = [0u128; 2];
+    let mut r = [0u128; 1];
     fill_random_field_elems(&mut r);
-    let out = TurboLagrange3Of4::eval_poly(0, r[0], r[1]);
+    let out = TurboLagrange2Of4::eval_poly_deg1(0, r[0]);
     zeroize_u128_slice(&mut r);
     out
 }
 
-/// Split a slice of canonical field elements into fresh `(3, 4)` Shamir shares in one entropy read.
+/// Split a slice of canonical field elements into fresh `(2, 4)` Shamir shares in one entropy read.
 fn split_vector(values: &[u128]) -> Result<Vec<Share4>, ObliviousShuffleError> {
     for &v in values {
         if v >= PRIME_P {
             return Err(ObliviousShuffleError::FieldElementOutOfRange);
         }
     }
-    let mut rands = vec![0u128; values.len() * 2];
+    let mut rands = vec![0u128; values.len()];
     fill_random_field_elems(&mut rands);
     let mut out = Vec::with_capacity(values.len());
-    for (&val, chunk) in values.iter().zip(rands.chunks_exact(2)) {
-        out.push(TurboLagrange3Of4::eval_poly(val, chunk[0], chunk[1]));
+    for (&val, &r1) in values.iter().zip(rands.iter()) {
+        out.push(TurboLagrange2Of4::eval_poly_deg1(val, r1));
     }
     zeroize_u128_slice(&mut rands);
     Ok(out)
@@ -199,9 +201,9 @@ fn split_vector(values: &[u128]) -> Result<Vec<Share4>, ObliviousShuffleError> {
 /// Sample a fresh uniform non-zero secret-shared blinding scalar `[rho]` (`rho in [1, PRIME_P)`).
 fn random_nonzero_share4() -> Share4 {
     let mut rho = random_nonzero_field_elem();
-    let mut r = [0u128; 2];
+    let mut r = [0u128; 1];
     fill_random_field_elems(&mut r);
-    let shares = TurboLagrange3Of4::eval_poly(rho, r[0], r[1]);
+    let shares = TurboLagrange2Of4::eval_poly_deg1(rho, r[0]);
     zeroize_u128(&mut rho);
     zeroize_u128_slice(&mut r);
     shares
@@ -542,7 +544,7 @@ pub fn reconstruct_share4_commit_reveal(
             return Err(ObliviousShuffleError::CommitRevealMismatch);
         }
     }
-    Ok(TurboLagrange3Of4::reconstruct_and_verify(shares)?)
+    Ok(TurboLagrange2Of4::reconstruct_and_verify(shares)?)
 }
 
 /// Execute a full 2-phase commit-then-reveal `(3, 4)` Shamir opening (C-13).
@@ -671,11 +673,11 @@ impl BeaverStar2 {
             let mut b1_0 = ch[6];
             let mut c0_0 = mul_mod(ac0, b0_0);
             let mut c1_0 = mul_mod(ac0, b1_0);
-            let a_c = TurboLagrange3Of4::eval_poly(ac0, ch[1], ch[2]);
-            let b0 = TurboLagrange3Of4::eval_poly(b0_0, ch[4], ch[5]);
-            let b1 = TurboLagrange3Of4::eval_poly(b1_0, ch[7], ch[8]);
-            let c0 = TurboLagrange3Of4::eval_poly(c0_0, ch[9], ch[10]);
-            let c1 = TurboLagrange3Of4::eval_poly(c1_0, ch[11], ch[12]);
+            let a_c = TurboLagrange2Of4::eval_poly_deg1(ac0, ch[1]);
+            let b0 = TurboLagrange2Of4::eval_poly_deg1(b0_0, ch[4]);
+            let b1 = TurboLagrange2Of4::eval_poly_deg1(b1_0, ch[7]);
+            let c0 = TurboLagrange2Of4::eval_poly_deg1(c0_0, ch[9]);
+            let c1 = TurboLagrange2Of4::eval_poly_deg1(c1_0, ch[11]);
             zeroize_u128(&mut ac0);
             zeroize_u128(&mut b0_0);
             zeroize_u128(&mut b1_0);
@@ -953,7 +955,7 @@ fn verify_switch_bits_boolean(
 
     for (layer_idx, layer) in switch_shares.iter().enumerate() {
         for (sw_idx, c) in layer.iter().enumerate() {
-            TurboLagrange3Of4::verify_degree2(c)?;
+            TurboLagrange2Of4::verify_degree1(c)?;
             let sq = sq_iter
                 .next()
                 .ok_or(ObliviousShuffleError::InvalidParameters(
@@ -1345,7 +1347,7 @@ fn verify_nonzero_mac_key_share4(mac_key: &Share4) -> Result<(), ObliviousShuffl
             "mac_key cannot be all-zero",
         ));
     }
-    TurboLagrange3Of4::verify_degree2(mac_key)?;
+    TurboLagrange2Of4::verify_degree1(mac_key)?;
     let call_nonce = random_nonzero_challenge() as u64;
     let dom_mul = build_ctr_domain(call_nonce, 0, 0, 0, b"MK_NZ___");
     let dom_open = build_ctr_domain(call_nonce, 0, 0, 1, b"MK_NZOPN");
@@ -1399,7 +1401,7 @@ impl AuthenticatedLedgerState {
             }
         }
         let mut kappa = random_nonzero_field_elem();
-        let mac_key = TurboLagrange3Of4::split_secret(kappa)?;
+        let mac_key = TurboLagrange2Of4::split_secret(kappa)?;
         let bal_shares = split_vector(balances)?;
         let mut plain_tags: Vec<u128> = balances.iter().map(|&b| mul_mod(kappa, b)).collect();
         let tag_shares = split_vector(&plain_tags)?;
@@ -1429,8 +1431,8 @@ impl AuthenticatedLedgerState {
         }
         verify_nonzero_mac_key_share4(&mac_key)?;
         for i in 0..n {
-            TurboLagrange3Of4::verify_degree2(&balances[i])?;
-            TurboLagrange3Of4::verify_degree2(&mac_tags[i])?;
+            TurboLagrange2Of4::verify_degree1(&balances[i])?;
+            TurboLagrange2Of4::verify_degree1(&mac_tags[i])?;
         }
         Ok(Self {
             balances,
@@ -1477,14 +1479,14 @@ impl AuthenticatedLedgerState {
             .ok_or(ObliviousShuffleError::InvalidParameters(
                 "slot out of range",
             ))?;
-        Ok(TurboLagrange3Of4::reconstruct_and_verify(share)?)
+        Ok(TurboLagrange2Of4::reconstruct_and_verify(share)?)
     }
 
     /// Reconstruct and degree-2-verify all `N` balances (for auditing/tests).
     pub fn reconstruct_all_balances(&self) -> Result<Vec<u128>, ObliviousShuffleError> {
         let mut out = Vec::with_capacity(self.balances.len());
         for s in &self.balances {
-            out.push(TurboLagrange3Of4::reconstruct_and_verify(s)?);
+            out.push(TurboLagrange2Of4::reconstruct_and_verify(s)?);
         }
         Ok(out)
     }
@@ -1529,8 +1531,8 @@ pub fn verify_spdz_mac_rlc(
     }
     verify_nonzero_mac_key_share4(mac_key)?;
     for i in 0..balances.len() {
-        TurboLagrange3Of4::verify_degree2(&balances[i])?;
-        TurboLagrange3Of4::verify_degree2(&mac_tags[i])?;
+        TurboLagrange2Of4::verify_degree1(&balances[i])?;
+        TurboLagrange2Of4::verify_degree1(&mac_tags[i])?;
     }
 
     // Derive post-input commit-then-reveal effective challenge mixed with caller gamma with
@@ -2217,10 +2219,10 @@ mod tests {
         let s0 = *slot_map.slot_shares(0).unwrap();
         for hypothetical in [0u128, 17, 63] {
             let c1 = sub_mod(s0[0], hypothetical);
-            let forged = TurboLagrange3Of4::eval_poly(hypothetical, c1, 0);
+            let forged = TurboLagrange2Of4::eval_poly_deg1(hypothetical, c1);
             assert_eq!(forged[0], s0[0]);
             assert_eq!(
-                TurboLagrange3Of4::reconstruct_and_verify(&forged).unwrap(),
+                TurboLagrange2Of4::reconstruct_and_verify(&forged).unwrap(),
                 hypothetical
             );
         }
@@ -2237,7 +2239,7 @@ mod tests {
                 split_vector(&bits).unwrap()
             })
             .collect();
-        bad_sw[3][7] = TurboLagrange3Of4::split_secret(2).unwrap();
+        bad_sw[3][7] = TurboLagrange2Of4::split_secret(2).unwrap();
         assert_eq!(
             ShuffleMaskCorrelation::generate_from_switch_shares(
                 0,
@@ -2395,7 +2397,7 @@ mod tests {
     fn test_c13_and_m07_commit_reveal_blocks_rushing_and_zero_mac_key_rejected() {
         // C-13: 2-of-4 rushing validators (P3, P4) try to forge opened value 0 after committing
         // to non-zero shares -> commit-then-reveal catches commitment mismatch immediately!
-        let honest = TurboLagrange3Of4::split_secret(42).unwrap();
+        let honest = TurboLagrange2Of4::split_secret(42).unwrap();
         let nonces = [11u128, 22, 33, 44];
         let commits: [[u8; 32]; 4] = std::array::from_fn(|i| {
             commit_share4_party(b"TEST_RUSH", i as u8, honest[i], nonces[i])
@@ -2414,7 +2416,7 @@ mod tests {
             add_mod(honest[3], mul_mod(3, delta)),
         ];
         assert_eq!(
-            TurboLagrange3Of4::reconstruct_and_verify(&l0_forged),
+            TurboLagrange2Of4::reconstruct_and_verify(&l0_forged),
             Err(TurboShieldedError::InconsistentShares)
         );
         assert_eq!(
@@ -2424,23 +2426,23 @@ mod tests {
 
         // C-02 + M-04: ClientSlotMap verifies per-user SPDZ MAC tag_shares and domain-separated openings.
         let mut slot_map_tampered = ClientSlotMap {
-            slot_shares: vec![TurboLagrange3Of4::split_secret(1).unwrap(); 4],
-            tag_shares: vec![TurboLagrange3Of4::split_secret(999).unwrap(); 4],
-            mac_key: TurboLagrange3Of4::split_secret(7).unwrap(),
+            slot_shares: vec![TurboLagrange2Of4::split_secret(1).unwrap(); 4],
+            tag_shares: vec![TurboLagrange2Of4::split_secret(999).unwrap(); 4],
+            mac_key: TurboLagrange2Of4::split_secret(7).unwrap(),
             epoch_id: 42,
         };
         assert_eq!(
             slot_map_tampered.reconstruct_slot_for_user(0),
             Err(ObliviousShuffleError::SpdzMacCheckFailed)
         );
-        slot_map_tampered.tag_shares[0] = TurboLagrange3Of4::split_secret(7).unwrap();
+        slot_map_tampered.tag_shares[0] = TurboLagrange2Of4::split_secret(7).unwrap();
         assert_eq!(slot_map_tampered.reconstruct_slot_for_user(0).unwrap(), 1);
 
         // M-07: All-zero mac_key or zero-sharing of kappa == 0 MUST be rejected!
-        let bals = vec![TurboLagrange3Of4::split_secret(10).unwrap(); 4];
+        let bals = vec![TurboLagrange2Of4::split_secret(10).unwrap(); 4];
         let tags = vec![[0u128; 4]; 4];
         assert!(AuthenticatedLedgerState::from_shares(bals.clone(), tags.clone(), [0u128; 4]).is_err());
-        let zero_shared_kappa = TurboLagrange3Of4::split_secret(0).unwrap();
+        let zero_shared_kappa = TurboLagrange2Of4::split_secret(0).unwrap();
         assert!(AuthenticatedLedgerState::from_shares(bals, tags, zero_shared_kappa).is_err());
     }
 }
@@ -2623,10 +2625,22 @@ impl FullThresholdAuthenticatedState {
 
         let commit = crate::spdz_mpc::ItCwCommitmentScheme::new_random();
         let mut next = self.balances.clone();
-        let base_sid = epoch_session_id.wrapping_mul(0x0001_0000);
+        // MED-14: Derive collision-free domain-separated session IDs from explicit
+        // `(domain_tag, epoch_session_id, step_id, hop_idx)` tuples instead of additive offsets
+        // so `hop_idx >= 240` or `dealers.len() >= 256` can NEVER collide with Step 5 or next epoch!
+        let derive_sid = |step_tag: &[u8], hop_idx: u64, sub_step: u32| -> u64 {
+            let mut h = Sha3_256::new();
+            h.update(b"VRNM_SHUFFLE_SID_V2");
+            h.update(step_tag);
+            h.update(&epoch_session_id.to_le_bytes());
+            h.update(&hop_idx.to_le_bytes());
+            h.update(&sub_step.to_le_bytes());
+            let d = h.finalize();
+            u64::from_le_bytes(d[0..8].try_into().unwrap())
+        };
 
         for (hop_idx, dealer) in dealers.iter().enumerate() {
-            let hop_sid = base_sid.wrapping_add((hop_idx as u64).wrapping_mul(0x0100));
+            let hop_u64 = hop_idx as u64;
             // 1. Sample uniform SPDZ-authenticated mask vector `[a_k]` and its permuted image
             //    `[b_k] = [pi_k(a_k)]`.
             let mut a_plain: Vec<u128> = (0..n).map(|_| random_field_elem()).collect();
@@ -2661,10 +2675,15 @@ impl FullThresholdAuthenticatedState {
             let open_gamma = random_nonzero_challenge();
             let mut masked_open = self
                 .engine
-                .open_batch_and_mac_check(hop_sid.wrapping_add(1), &masked_refs, open_gamma, &commit)
+                .open_batch_and_mac_check(
+                    derive_sid(b"HOP_OPEN", hop_u64, 1),
+                    &masked_refs,
+                    open_gamma,
+                    &commit,
+                )
                 .map_err(|_| ObliviousShuffleError::SpdzMacCheckFailed)?;
 
-            // 3. Dealer V_k applies its private Beneš network to the OTP-masked vector and re-shares.
+            // 3. Dealer V_k applies its private Benes network to the OTP-masked vector and re-shares.
             let mut permuted_masked = dealer.apply_forward_plaintext(&masked_open)?;
             zeroize_u128_slice(&mut masked_open);
             let mut reshared = Vec::with_capacity(n);
@@ -2692,12 +2711,12 @@ impl FullThresholdAuthenticatedState {
                 .collect();
             let refresh_gamma = ct_nonzero_or_one(
                 self.engine
-                    .joint_coin_flip(hop_sid.wrapping_add(2), &rands, &commit)
+                    .joint_coin_flip(derive_sid(b"HOP_COIN", hop_u64, 2), &rands, &commit)
                     .map_err(|_| ObliviousShuffleError::SpdzMacCheckFailed)?,
             );
             self.engine
                 .authenticated_pss_refresh(
-                    hop_sid.wrapping_add(3),
+                    derive_sid(b"HOP_PSS", hop_u64, 3),
                     &mut next,
                     &vd,
                     &md,
@@ -2707,10 +2726,10 @@ impl FullThresholdAuthenticatedState {
                 .map_err(|_| ObliviousShuffleError::SpdzMacCheckFailed)?;
         }
 
-        // 5. Verify zero-leak multiset bijection conservation under unique epoch session ID!
+        // 5. Verify zero-leak multiset bijection conservation under unique domain-separated session ID!
         Self::verify_multiset_bijection(
             &self.engine,
-            base_sid.wrapping_add(0xF000),
+            derive_sid(b"BIJECTION_FINAL", u64::MAX, 5),
             &self.balances,
             &next,
             &commit,

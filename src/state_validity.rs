@@ -439,6 +439,21 @@ pub fn verify_merkle_witness<H: StateHash256>(
     idx == 0 && acc == *expected_root
 }
 
+/// Statelessly verify that `witness` is the rightmost (last) leaf in its Merkle tree:
+/// at every tree level `k` where bit `k` of `witness.leaf_index` is `0`, the right sibling
+/// MUST equal `VRNM-MERKLE-EMPTY-PAD` (MED-02: enables `O(log N)` non-inclusion above max key).
+pub fn is_rightmost_merkle_witness<H: StateHash256>(witness: &MerkleWitness) -> bool {
+    let empty_pad = H::hash(b"VRNM-MERKLE-EMPTY-PAD", &[]);
+    let mut idx = witness.leaf_index;
+    for sib in &witness.siblings {
+        if idx % 2 == 0 && *sib != empty_pad {
+            return false;
+        }
+        idx /= 2;
+    }
+    idx == 0
+}
+
 // ============================================================================
 // Succinct Fraud Proofs & 1-Honest-Node State Validity Engine
 // ============================================================================
@@ -955,6 +970,8 @@ pub struct DeterministicStateEngine<H: StateHash256> {
     balances: BTreeMap<[u8; 32], u64>,
     spent_nullifiers: BTreeSet<NullifierKey>,
     supply: SupplySnapshot,
+    /// Cumulative VERN minted within `tip_header.epoch` across all blocks in that epoch (HIGH-03).
+    minted_in_current_epoch: u64,
     tip_header: BlockValidityHeader,
     _hash: PhantomData<H>,
 }
@@ -981,9 +998,15 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
             balances,
             spent_nullifiers,
             supply,
+            minted_in_current_epoch: 0,
             tip_header,
             _hash: PhantomData,
         }
+    }
+
+    #[inline]
+    pub fn minted_in_current_epoch(&self) -> u64 {
+        self.minted_in_current_epoch
     }
 
     #[inline]
@@ -1060,10 +1083,17 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
             .height
             .checked_add(1)
             .ok_or(FraudProofKind::InvalidStateRoot)?;
+        // HIGH-03: Carry cumulative minted total across multiple blocks in the same epoch!
+        let already_minted_in_epoch = if epoch == self.tip_header.epoch {
+            self.minted_in_current_epoch
+        } else {
+            0
+        };
         let (next_balances, next_nullifiers, next_supply) = Self::simulate_block(
             &self.balances,
             &self.spent_nullifiers,
             self.supply,
+            already_minted_in_epoch,
             next_height,
             epoch,
             txs,
@@ -1071,6 +1101,9 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
         )
         .map_err(|(kind, _)| kind)?;
 
+        let block_minted = next_supply
+            .total_minted
+            .saturating_sub(self.supply.total_minted);
         let tx_leaves: Vec<[u8; 32]> = txs.iter().map(ValidatedTx::leaf_hash::<H>).collect();
         let next_header = BlockValidityHeader {
             height: next_height,
@@ -1085,6 +1118,7 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
         self.balances = next_balances;
         self.spent_nullifiers = next_nullifiers;
         self.supply = next_supply;
+        self.minted_in_current_epoch = already_minted_in_epoch.saturating_add(block_minted);
         self.tip_header = next_header.clone();
         Ok(next_header)
     }
@@ -1103,10 +1137,132 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
         self.apply_block_verified_at_epoch(next_height, txs, verifier)
     }
 
+    /// Pure supply-only transition over `(pre_supply, epoch, txs)` independent of account/nullifier
+    /// table size (MED-02: proves `SupplyInflation` Case C in `O(|block_txs|)` bytes!).
+    fn simulate_supply_only(
+        pre_supply: SupplySnapshot,
+        already_minted_in_epoch: u64,
+        epoch: u64,
+        txs: &[ValidatedTx],
+    ) -> Result<SupplySnapshot, (FraudProofKind, usize)> {
+        let mut supply = pre_supply;
+        let mut minted_this_block = false;
+        for (idx, tx) in txs.iter().enumerate() {
+            match tx.kind {
+                TxKind::MintSubsidy => {
+                    let cumulative_epoch_minted = already_minted_in_epoch
+                        .checked_add(tx.amount)
+                        .ok_or((FraudProofKind::SupplyInflation, idx))?;
+                    if minted_this_block
+                        || tx.sender_addr != [0u8; 32]
+                        || cumulative_epoch_minted > epoch_reward(epoch)
+                        || tx.fee_burn != 0
+                    {
+                        return Err((FraudProofKind::SupplyInflation, idx));
+                    }
+                    let new_minted = supply
+                        .total_minted
+                        .checked_add(tx.amount)
+                        .ok_or((FraudProofKind::SupplyInflation, idx))?;
+                    if new_minted > crate::tokenomics::max_cumulative_supply_at_epoch(epoch) {
+                        return Err((FraudProofKind::SupplyInflation, idx));
+                    }
+                    supply.total_minted = new_minted;
+                    supply.circulating_supply = supply
+                        .circulating_supply
+                        .checked_add(tx.amount)
+                        .ok_or((FraudProofKind::SupplyInflation, idx))?;
+                    supply.liquid_supply = supply
+                        .liquid_supply
+                        .checked_add(tx.amount)
+                        .ok_or((FraudProofKind::SupplyInflation, idx))?;
+                    supply.express_balances_sum = supply
+                        .express_balances_sum
+                        .checked_add(tx.amount)
+                        .ok_or((FraudProofKind::SupplyInflation, idx))?;
+                    minted_this_block = true;
+                }
+                TxKind::ExpressTransfer => {
+                    supply.circulating_supply = supply
+                        .circulating_supply
+                        .checked_sub(tx.fee_burn)
+                        .ok_or((FraudProofKind::SupplyInflation, idx))?;
+                    supply.liquid_supply = supply
+                        .liquid_supply
+                        .checked_sub(tx.fee_burn)
+                        .ok_or((FraudProofKind::SupplyInflation, idx))?;
+                    supply.express_balances_sum = supply
+                        .express_balances_sum
+                        .checked_sub(tx.fee_burn)
+                        .ok_or((FraudProofKind::SupplyInflation, idx))?;
+                    supply.total_burned = supply
+                        .total_burned
+                        .checked_add(tx.fee_burn)
+                        .ok_or((FraudProofKind::SupplyInflation, idx))?;
+                }
+                TxKind::ShieldDeposit => {
+                    let total_debit = tx
+                        .amount
+                        .checked_add(tx.fee_burn)
+                        .ok_or((FraudProofKind::SupplyInflation, idx))?;
+                    supply.express_balances_sum = supply
+                        .express_balances_sum
+                        .checked_sub(total_debit)
+                        .ok_or((FraudProofKind::SupplyInflation, idx))?;
+                    supply.shielded_pool_locked = supply
+                        .shielded_pool_locked
+                        .checked_add(tx.amount)
+                        .ok_or((FraudProofKind::SupplyInflation, idx))?;
+                    supply.circulating_supply = supply
+                        .circulating_supply
+                        .checked_sub(tx.fee_burn)
+                        .ok_or((FraudProofKind::SupplyInflation, idx))?;
+                    supply.liquid_supply = supply
+                        .liquid_supply
+                        .checked_sub(tx.fee_burn)
+                        .ok_or((FraudProofKind::SupplyInflation, idx))?;
+                    supply.total_burned = supply
+                        .total_burned
+                        .checked_add(tx.fee_burn)
+                        .ok_or((FraudProofKind::SupplyInflation, idx))?;
+                }
+                TxKind::ShieldWithdraw => {
+                    let total_pool_debit = tx
+                        .amount
+                        .checked_add(tx.fee_burn)
+                        .ok_or((FraudProofKind::ShieldedPoolOverdraw, idx))?;
+                    supply.shielded_pool_locked = supply
+                        .shielded_pool_locked
+                        .checked_sub(total_pool_debit)
+                        .ok_or((FraudProofKind::ShieldedPoolOverdraw, idx))?;
+                    supply.express_balances_sum = supply
+                        .express_balances_sum
+                        .checked_add(tx.amount)
+                        .ok_or((FraudProofKind::SupplyInflation, idx))?;
+                    supply.circulating_supply = supply
+                        .circulating_supply
+                        .checked_sub(tx.fee_burn)
+                        .ok_or((FraudProofKind::SupplyInflation, idx))?;
+                    supply.liquid_supply = supply
+                        .liquid_supply
+                        .checked_sub(tx.fee_burn)
+                        .ok_or((FraudProofKind::SupplyInflation, idx))?;
+                    supply.total_burned = supply
+                        .total_burned
+                        .checked_add(tx.fee_burn)
+                        .ok_or((FraudProofKind::SupplyInflation, idx))?;
+                }
+            }
+        }
+        Ok(supply)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn simulate_block<V: TxAuthVerifier>(
         pre_balances: &BTreeMap<[u8; 32], u64>,
         pre_nullifiers: &BTreeSet<NullifierKey>,
         pre_supply: SupplySnapshot,
+        already_minted_in_epoch: u64,
         height: u64,
         epoch: u64,
         txs: &[ValidatedTx],
@@ -1121,11 +1277,14 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
         for (idx, tx) in txs.iter().enumerate() {
             match tx.kind {
                 TxKind::MintSubsidy => {
-                    // H-17 & C-21: Enforce MintSubsidy.sender_addr == [0u8; 32] and align per-block
-                    // subsidy & cumulative cap with `epoch` (matching BlockHeader's smooth_epoch_reward(epoch)).
+                    // H-17, C-21 & HIGH-03: Enforce MintSubsidy.sender_addr == [0u8; 32] and cap
+                    // cumulative minted supply across ALL blocks in `epoch` at `epoch_reward(epoch)`!
+                    let cumulative_epoch_minted = already_minted_in_epoch
+                        .checked_add(tx.amount)
+                        .ok_or((FraudProofKind::SupplyInflation, idx))?;
                     if minted_this_block
                         || tx.sender_addr != [0u8; 32]
-                        || tx.amount > epoch_reward(epoch)
+                        || cumulative_epoch_minted > epoch_reward(epoch)
                         || tx.fee_burn != 0
                     {
                         return Err((FraudProofKind::SupplyInflation, idx));
@@ -1305,18 +1464,24 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
         let bad_hash = bad_header.header_hash::<H>();
         let tx_leaves: Vec<[u8; 32]> = txs.iter().map(ValidatedTx::leaf_hash::<H>).collect();
 
-        // 1. Header-level supply conservation, cumulative cap & monotonic epoch check (C-21, M-21).
+        // 1. Header-level supply conservation, cumulative cap & monotonic epoch check (C-21, M-21, HIGH-03).
+        let already_minted_in_epoch = if bad_header.epoch == prev_header.epoch {
+            self.minted_in_current_epoch
+        } else {
+            0
+        };
         let minted_delta = bad_header
             .supply
             .total_minted
             .saturating_sub(prev_header.supply.total_minted);
+        let cumulative_epoch_minted = already_minted_in_epoch.saturating_add(minted_delta);
         if bad_header.epoch < prev_header.epoch
             || bad_header.epoch > prev_header.epoch.saturating_add(1)
             || bad_header.supply.check_invariants().is_err()
             || bad_header.supply.total_minted < prev_header.supply.total_minted
             || bad_header.supply.total_minted
                 > crate::tokenomics::max_cumulative_supply_at_epoch(bad_header.epoch)
-            || minted_delta > epoch_reward(bad_header.epoch)
+            || cumulative_epoch_minted > epoch_reward(bad_header.epoch)
         {
             return Err(StateFraudProof {
                 offending_height: bad_header.height,
@@ -1342,6 +1507,7 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
             &self.balances,
             &self.spent_nullifiers,
             self.supply,
+            already_minted_in_epoch,
             bad_header.height,
             bad_header.epoch,
             txs,
@@ -1352,6 +1518,9 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
                 let expected_null_root = Self::compute_nullifier_root_from(&next_nulls);
                 let expected_tx_root = compute_merkle_root::<H>(&tx_leaves);
                 if bad_header.supply != next_supply {
+                    // MED-02: Pure supply transition depends ONLY on `(prev_header.supply, block_txs)`.
+                    // Omit full `pre_state_accounts` & `pre_nullifiers` so SupplyInflation Case C stays
+                    // compact (O(|block_txs|)) even on chains with millions of accounts!
                     return Err(StateFraudProof {
                         offending_height: bad_header.height,
                         offending_block_hash: bad_hash,
@@ -1364,10 +1533,8 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
                         pre_state_balance: None,
                         pre_state_witness: None,
                         nullifier_witness: None,
-                        pre_state_accounts: Some(
-                            self.balances.iter().map(|(&a, &b)| (a, b)).collect(),
-                        ),
-                        pre_nullifiers: Some(self.spent_nullifiers.iter().copied().collect()),
+                        pre_state_accounts: None,
+                        pre_nullifiers: None,
                         block_txs: Some(txs.to_vec()),
                         blame_cert: None,
                     });
@@ -1376,6 +1543,17 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
                     || bad_header.nullifier_root != expected_null_root
                     || bad_header.tx_root != expected_tx_root
                 {
+                    // MED-02: When `txs.is_empty()`, state_root and nullifier_root MUST remain
+                    // unchanged from `prev_header`; omit full state tables so empty-block
+                    // InvalidStateRoot proofs stay O(1) for arbitrarily large state!
+                    let (pre_state_accounts, pre_nullifiers) = if txs.is_empty() {
+                        (None, None)
+                    } else {
+                        (
+                            Some(self.balances.iter().map(|(&a, &b)| (a, b)).collect()),
+                            Some(self.spent_nullifiers.iter().copied().collect()),
+                        )
+                    };
                     return Err(StateFraudProof {
                         offending_height: bad_header.height,
                         offending_block_hash: bad_hash,
@@ -1388,10 +1566,8 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
                         pre_state_balance: None,
                         pre_state_witness: None,
                         nullifier_witness: None,
-                        pre_state_accounts: Some(
-                            self.balances.iter().map(|(&a, &b)| (a, b)).collect(),
-                        ),
-                        pre_nullifiers: Some(self.spent_nullifiers.iter().copied().collect()),
+                        pre_state_accounts,
+                        pre_nullifiers,
                         block_txs: Some(txs.to_vec()),
                         blame_cert: None,
                     });
@@ -1405,7 +1581,7 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
                 let mut pre_state_witness = None;
                 let mut nullifier_witness = None;
                 let mut pre_state_accounts = None;
-                let mut pre_nullifiers = None;
+                let pre_nullifiers = None;
                 let mut need_block_txs = idx > 0
                     && matches!(
                         kind,
@@ -1423,11 +1599,30 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
                         pre_state_balance = Some(bal);
                         pre_state_witness = build_merkle_witness::<H>(&acct_leaves, pos);
                     } else {
-                        // H-22: Absent unfunded sender -> prove balance == 0 via pre_state_accounts
-                        // matching prev_header.state_root!
+                        // MED-02: O(log N) Merkle adjacency non-inclusion proof proving absent
+                        // sender has balance == 0 without serializing the entire account table!
                         pre_state_balance = Some(0);
-                        pre_state_accounts =
-                            Some(self.balances.iter().map(|(&a, &b)| (a, b)).collect());
+                        let sorted_accts: Vec<([u8; 32], u64)> =
+                            self.balances.iter().map(|(&a, &b)| (a, b)).collect();
+                        if sorted_accts.is_empty() {
+                            pre_state_accounts = Some(Vec::new());
+                        } else {
+                            let ins = sorted_accts.partition_point(|&(a, _)| a < tx.sender_addr);
+                            if ins == 0 {
+                                pre_state_accounts = Some(vec![sorted_accts[0]]);
+                                pre_state_witness = build_merkle_witness::<H>(&acct_leaves, 0);
+                            } else if ins == sorted_accts.len() {
+                                let last = sorted_accts.len() - 1;
+                                pre_state_accounts = Some(vec![sorted_accts[last]]);
+                                pre_state_witness = build_merkle_witness::<H>(&acct_leaves, last);
+                            } else {
+                                pre_state_accounts =
+                                    Some(vec![sorted_accts[ins - 1], sorted_accts[ins]]);
+                                pre_state_witness =
+                                    build_merkle_witness::<H>(&acct_leaves, ins - 1);
+                                nullifier_witness = build_merkle_witness::<H>(&acct_leaves, ins);
+                            }
+                        }
                     }
                 } else if kind == FraudProofKind::SpentNullifierReplay {
                     let key = (tx.sender_addr, tx.ots_leaf_index);
@@ -1445,11 +1640,8 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
                         need_block_txs = true;
                     }
                 } else if kind == FraudProofKind::SupplyInflation {
-                    // H-22: Attach full pre-state & block_txs for duplicate MintSubsidy or
-                    // supply-simulation mismatches so light clients can verify Case C cleanly.
-                    pre_state_accounts =
-                        Some(self.balances.iter().map(|(&a, &b)| (a, b)).collect());
-                    pre_nullifiers = Some(self.spent_nullifiers.iter().copied().collect());
+                    // MED-02: Pure supply transition needs ONLY `block_txs` (zero pre_state_accounts /
+                    // pre_nullifiers required!).
                     need_block_txs = true;
                 }
 
@@ -1750,6 +1942,16 @@ pub fn verify_state_fraud_proof<H: StateHash256, V: TxAuthVerifier>(
     proof: &StateFraudProof,
     verifier: &V,
 ) -> Result<(), FraudProofVerifyError> {
+    verify_state_fraud_proof_with_epoch_minted::<H, V>(proof, verifier, 0)
+}
+
+/// Same as [`verify_state_fraud_proof`], supplying `prior_minted_in_epoch` so light clients and
+/// `FinalityGuard` can verify multi-block same-epoch inflation violations (HIGH-03).
+pub fn verify_state_fraud_proof_with_epoch_minted<H: StateHash256, V: TxAuthVerifier>(
+    proof: &StateFraudProof,
+    verifier: &V,
+    prior_minted_in_epoch: u64,
+) -> Result<(), FraudProofVerifyError> {
     if proof.bad_header.header_hash::<H>() != proof.offending_block_hash
         || proof.bad_header.height != proof.offending_height
     {
@@ -1768,24 +1970,31 @@ pub fn verify_state_fraud_proof<H: StateHash256, V: TxAuthVerifier>(
 
     match proof.kind {
         FraudProofKind::SupplyInflation => {
-            // Case A: header-only conservation, cumulative cap, or monotonic epoch violation (C-21, M-21).
+            // Case A: header-only conservation, cumulative cap, monotonic epoch, or same-epoch
+            // cumulative subsidy overflow (C-21, M-21, HIGH-03).
             let minted_delta = proof
                 .bad_header
                 .supply
                 .total_minted
                 .saturating_sub(proof.prev_header.supply.total_minted);
+            let effective_prior = if proof.bad_header.epoch == proof.prev_header.epoch {
+                prior_minted_in_epoch
+            } else {
+                0
+            };
             if proof.bad_header.epoch < proof.prev_header.epoch
                 || proof.bad_header.epoch > proof.prev_header.epoch.saturating_add(1)
                 || proof.bad_header.supply.check_invariants().is_err()
                 || proof.bad_header.supply.total_minted < proof.prev_header.supply.total_minted
                 || proof.bad_header.supply.total_minted
                     > crate::tokenomics::max_cumulative_supply_at_epoch(proof.bad_header.epoch)
-                || minted_delta > epoch_reward(proof.bad_header.epoch)
+                || effective_prior.saturating_add(minted_delta)
+                    > epoch_reward(proof.bad_header.epoch)
             {
                 return Ok(());
             }
             // Case B: offending MintSubsidy tx committed in tx_root violates subsidy rules
-            // (including H-22 fee_burn > 0 check and C-21 epoch alignment).
+            // (including H-22 fee_burn > 0 check, C-21 epoch alignment, and HIGH-03 epoch cap).
             if let (Some(tx), Some(tx_w)) = (&proof.tx, &proof.tx_witness) {
                 if tx_w.leaf_hash != tx.leaf_hash::<H>()
                     || !verify_merkle_witness::<H>(tx_w, &proof.bad_header.tx_root)
@@ -1795,7 +2004,9 @@ pub fn verify_state_fraud_proof<H: StateHash256, V: TxAuthVerifier>(
                 if tx.kind == TxKind::MintSubsidy
                     && (tx.sender_addr != [0u8; 32]
                         || tx.fee_burn > 0
-                        || tx.amount > epoch_reward(proof.bad_header.epoch)
+                        || effective_prior
+                            .checked_add(tx.amount)
+                            .is_none_or(|m| m > epoch_reward(proof.bad_header.epoch))
                         || proof
                             .prev_header
                             .supply
@@ -1810,49 +2021,44 @@ pub fn verify_state_fraud_proof<H: StateHash256, V: TxAuthVerifier>(
                     return Ok(());
                 }
             }
-            // Case C (H-22): Full-block supply re-execution proving forged bad_header.supply !=
-            // next_supply (e.g., shifting Express into shielded_pool_locked, unbacked minting
-            // without MintSubsidy, or duplicate MintSubsidy in one block).
-            if let (Some(accounts), Some(pre_nulls), Some(txs)) = (
-                &proof.pre_state_accounts,
-                &proof.pre_nullifiers,
-                &proof.block_txs,
-            ) {
-                let mut bal_map = BTreeMap::new();
-                for &(addr, bal) in accounts {
-                    bal_map.insert(addr, bal);
-                }
-                if DeterministicStateEngine::<H>::compute_state_root_from(&bal_map)
-                    != proof.prev_header.state_root
-                {
-                    return Err(FraudProofVerifyError::InvalidMerkleWitness);
-                }
-                let mut null_set = BTreeSet::new();
-                for &nk in pre_nulls {
-                    null_set.insert(nk);
-                }
-                if DeterministicStateEngine::<H>::compute_nullifier_root_from(&null_set)
-                    != proof.prev_header.nullifier_root
-                {
-                    return Err(FraudProofVerifyError::InvalidMerkleWitness);
-                }
+            // Case C (H-22 + MED-02): Pure supply re-execution over `block_txs` (O(|block_txs|),
+            // independent of account/nullifier state size!) proving forged `bad_header.supply !=
+            // next_supply`, unbacked minting, or duplicate MintSubsidy in one block.
+            if let Some(txs) = &proof.block_txs {
                 let tx_leaves: Vec<[u8; 32]> = txs.iter().map(ValidatedTx::leaf_hash::<H>).collect();
                 if compute_merkle_root::<H>(&tx_leaves) != proof.bad_header.tx_root {
                     return Err(FraudProofVerifyError::InvalidMerkleWitness);
                 }
-                match DeterministicStateEngine::<H>::simulate_block(
-                    &bal_map,
-                    &null_set,
+                if let (Some(accounts), Some(pre_nulls)) =
+                    (&proof.pre_state_accounts, &proof.pre_nullifiers)
+                {
+                    let mut bal_map = BTreeMap::new();
+                    for &(addr, bal) in accounts {
+                        bal_map.insert(addr, bal);
+                    }
+                    if DeterministicStateEngine::<H>::compute_state_root_from(&bal_map)
+                        != proof.prev_header.state_root
+                    {
+                        return Err(FraudProofVerifyError::InvalidMerkleWitness);
+                    }
+                    let mut null_set = BTreeSet::new();
+                    for &nk in pre_nulls {
+                        null_set.insert(nk);
+                    }
+                    if DeterministicStateEngine::<H>::compute_nullifier_root_from(&null_set)
+                        != proof.prev_header.nullifier_root
+                    {
+                        return Err(FraudProofVerifyError::InvalidMerkleWitness);
+                    }
+                }
+                match DeterministicStateEngine::<H>::simulate_supply_only(
                     proof.prev_header.supply,
-                    proof.bad_header.height,
+                    effective_prior,
                     proof.bad_header.epoch,
                     txs,
-                    verifier,
                 ) {
                     Err((FraudProofKind::SupplyInflation, _)) => return Ok(()),
-                    Ok((_, _, post_supply)) if post_supply != proof.bad_header.supply => {
-                        return Ok(());
-                    }
+                    Ok(post_supply) if post_supply != proof.bad_header.supply => return Ok(()),
                     _ => {}
                 }
             }
@@ -1964,13 +2170,59 @@ pub fn verify_state_fraud_proof<H: StateHash256, V: TxAuthVerifier>(
                 return Err(FraudProofVerifyError::InvalidMerkleWitness);
             }
             if let Some(pre_w) = proof.pre_state_witness.as_ref() {
-                if pre_w.leaf_hash != hash_account_leaf::<H>(&tx.sender_addr, pre_bal)
-                    || !verify_merkle_witness::<H>(pre_w, &proof.prev_header.state_root)
-                {
+                if pre_w.leaf_hash == hash_account_leaf::<H>(&tx.sender_addr, pre_bal) {
+                    // Direct inclusion witness for existing sender account.
+                    if !verify_merkle_witness::<H>(pre_w, &proof.prev_header.state_root) {
+                        return Err(FraudProofVerifyError::InvalidMerkleWitness);
+                    }
+                } else if pre_bal == 0 {
+                    // MED-02: O(log N) Merkle adjacency non-inclusion proof proving absent sender
+                    // has balance == 0 in sorted state tree!
+                    let boundary = proof
+                        .pre_state_accounts
+                        .as_ref()
+                        .ok_or(FraudProofVerifyError::MissingWitness)?;
+                    match boundary.as_slice() {
+                        [(only_addr, only_bal)] => {
+                            if pre_w.leaf_hash != hash_account_leaf::<H>(only_addr, *only_bal)
+                                || !verify_merkle_witness::<H>(pre_w, &proof.prev_header.state_root)
+                            {
+                                return Err(FraudProofVerifyError::InvalidMerkleWitness);
+                            }
+                            let below_min =
+                                pre_w.leaf_index == 0 && tx.sender_addr < *only_addr;
+                            let above_max = is_rightmost_merkle_witness::<H>(pre_w)
+                                && *only_addr < tx.sender_addr;
+                            if !below_min && !above_max {
+                                return Err(FraudProofVerifyError::InvalidMerkleWitness);
+                            }
+                        }
+                        [(left_addr, left_bal), (right_addr, right_bal)] => {
+                            let right_w = proof
+                                .nullifier_witness
+                                .as_ref()
+                                .ok_or(FraudProofVerifyError::MissingWitness)?;
+                            if !(*left_addr < tx.sender_addr && tx.sender_addr < *right_addr)
+                                || right_w.leaf_index != pre_w.leaf_index.saturating_add(1)
+                                || pre_w.leaf_hash != hash_account_leaf::<H>(left_addr, *left_bal)
+                                || right_w.leaf_hash
+                                    != hash_account_leaf::<H>(right_addr, *right_bal)
+                                || !verify_merkle_witness::<H>(pre_w, &proof.prev_header.state_root)
+                                || !verify_merkle_witness::<H>(
+                                    right_w,
+                                    &proof.prev_header.state_root,
+                                )
+                            {
+                                return Err(FraudProofVerifyError::InvalidMerkleWitness);
+                            }
+                        }
+                        _ => return Err(FraudProofVerifyError::InvalidMerkleWitness),
+                    }
+                } else {
                     return Err(FraudProofVerifyError::InvalidMerkleWitness);
                 }
             } else if pre_bal == 0 {
-                // H-22: Cryptographically verify unfunded sender absence against prev_header.state_root!
+                // H-22: Legacy full-table or empty-tree verification of unfunded sender absence.
                 let accounts = proof
                     .pre_state_accounts
                     .as_ref()
@@ -2091,26 +2343,39 @@ pub fn verify_state_fraud_proof<H: StateHash256, V: TxAuthVerifier>(
             }
         }
         FraudProofKind::InvalidStateRoot => {
-            let accounts = proof
-                .pre_state_accounts
-                .as_ref()
-                .ok_or(FraudProofVerifyError::MissingWitness)?;
             let txs = proof
                 .block_txs
                 .as_ref()
                 .ok_or(FraudProofVerifyError::MissingWitness)?;
+            let tx_leaves: Vec<[u8; 32]> = txs.iter().map(ValidatedTx::leaf_hash::<H>).collect();
+            if compute_merkle_root::<H>(&tx_leaves) != proof.bad_header.tx_root {
+                return Err(FraudProofVerifyError::InvalidMerkleWitness);
+            }
 
-            // Verify supplied pre-state accounts commit to `prev_header.state_root` and `txs` to `bad_header.tx_root`.
+            // MED-02: Compact O(1) empty-block InvalidStateRoot verification!
+            if txs.is_empty() && proof.pre_state_accounts.is_none() {
+                if proof.bad_header.state_root != proof.prev_header.state_root
+                    || proof.bad_header.nullifier_root != proof.prev_header.nullifier_root
+                    || proof.bad_header.supply != proof.prev_header.supply
+                {
+                    return Ok(());
+                } else {
+                    return Err(FraudProofVerifyError::ProofDoesNotDemonstrateFraud);
+                }
+            }
+
+            let accounts = proof
+                .pre_state_accounts
+                .as_ref()
+                .ok_or(FraudProofVerifyError::MissingWitness)?;
+
+            // Verify supplied pre-state accounts commit to `prev_header.state_root`.
             let mut bal_map = BTreeMap::new();
             for &(addr, bal) in accounts {
                 bal_map.insert(addr, bal);
             }
             let pre_root = DeterministicStateEngine::<H>::compute_state_root_from(&bal_map);
             if pre_root != proof.prev_header.state_root {
-                return Err(FraudProofVerifyError::InvalidMerkleWitness);
-            }
-            let tx_leaves: Vec<[u8; 32]> = txs.iter().map(ValidatedTx::leaf_hash::<H>).collect();
-            if compute_merkle_root::<H>(&tx_leaves) != proof.bad_header.tx_root {
                 return Err(FraudProofVerifyError::InvalidMerkleWitness);
             }
 
@@ -2133,10 +2398,16 @@ pub fn verify_state_fraud_proof<H: StateHash256, V: TxAuthVerifier>(
 
             // Re-execute deterministically and confirm post-state root, post-nullifier root,
             // or post-supply snapshot disagrees (H-22).
+            let effective_prior = if proof.bad_header.epoch == proof.prev_header.epoch {
+                prior_minted_in_epoch
+            } else {
+                0
+            };
             let (post_bal, post_nulls, post_supply) = DeterministicStateEngine::<H>::simulate_block(
                 &bal_map,
                 &null_set,
                 proof.prev_header.supply,
+                effective_prior,
                 proof.bad_header.height,
                 proof.bad_header.epoch,
                 txs,
