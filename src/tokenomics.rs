@@ -947,21 +947,33 @@ impl TokenomicsEngine {
         Ok(())
     }
 
-    /// Top up a non-ejected validator's bond back to the flat `required_bond` and reactivate it.
+    /// Top up a non-ejected, non-probation validator's bond back to `required_bond` and reactivate it.
     pub fn top_up_bond_and_reactivate(
         &mut self,
         validator_id: ValidatorId,
         top_up: u64,
     ) -> Result<(), TokenomicsError> {
-        let (status, bond, required) = {
+        let (status, bond, required, unbonding_unlock) = {
             let v = self
                 .vaults
                 .get(&validator_id)
                 .ok_or(TokenomicsError::ValidatorNotFound(validator_id))?;
-            (v.status, v.bond, v.required_bond)
+            (v.status, v.bond, v.required_bond, v.unbonding_unlock_epoch)
         };
         if status == ValidatorStatus::Ejected {
             return Err(TokenomicsError::ValidatorEjected(validator_id));
+        }
+        // H-30: Never allow Probation validators to jump straight to Active via top_up(vid, 0).
+        if status == ValidatorStatus::Probation {
+            return Err(TokenomicsError::InvalidConfig(
+                "probation validator cannot reactivate via top_up_bond_and_reactivate",
+            ));
+        }
+        // H-30: Never allow an unbonding validator to silently cancel its slashable lockup window.
+        if unbonding_unlock.is_some() {
+            return Err(TokenomicsError::InvalidConfig(
+                "unbonding validator cannot reactivate before lockup window completes",
+            ));
         }
         let needed = required.saturating_sub(bond);
         if top_up != needed {
@@ -1004,6 +1016,7 @@ impl TokenomicsEngine {
         validator_id: ValidatorId,
         unlock_epoch: u64,
     ) -> Result<(), TokenomicsError> {
+        let current_epoch = self.current_epoch;
         let vault = self
             .vaults
             .get_mut(&validator_id)
@@ -1011,12 +1024,24 @@ impl TokenomicsEngine {
         if vault.status == ValidatorStatus::Ejected {
             return Err(TokenomicsError::ValidatorEjected(validator_id));
         }
+        // H-30: Forbid overwriting/shortening an already-active unbonding lockup window.
+        if vault.unbonding_unlock_epoch.is_some() {
+            return Err(TokenomicsError::InvalidConfig(
+                "validator is already unbonding",
+            ));
+        }
+        // H-30: Enforce strictly future unlock_epoch (> current_epoch) so lockup is non-zero.
+        if unlock_epoch <= current_epoch {
+            return Err(TokenomicsError::InvalidConfig(
+                "unlock_epoch must be strictly greater than current_epoch",
+            ));
+        }
         vault.status = ValidatorStatus::Offline;
         vault.unbonding_unlock_epoch = Some(unlock_epoch);
         Ok(())
     }
 
-    /// Finalize validator unbonding once `current_epoch >= unlock_epoch` (and not ejected).
+    /// Finalize validator unbonding once `self.current_epoch >= unlock_epoch` (and not ejected).
     ///
     /// Moves the validator's remaining locked bond from `total_bonded` back into `liquid_supply`.
     pub fn finalize_unbonding(
@@ -1037,7 +1062,8 @@ impl TokenomicsEngine {
         let unlock_epoch = unlock_epoch.ok_or(TokenomicsError::InvalidConfig(
             "validator is not currently unbonding",
         ))?;
-        if current_epoch < unlock_epoch {
+        // H-30: Enforce authoritative engine `self.current_epoch` (never trust caller alone).
+        if self.current_epoch < unlock_epoch || current_epoch < unlock_epoch {
             return Err(TokenomicsError::InvalidConfig(
                 "unbonding lockup window has not elapsed yet",
             ));
@@ -1774,6 +1800,40 @@ impl TokenomicsEngine {
                 1 => Some(read_u64(&mut pos)?),
                 _ => return Err(TokenomicsError::InvalidConfig("invalid unbonding tag")),
             };
+            // M-16: Enforce full vault invariants on deserialization.
+            if vaults.contains_key(&validator_id) {
+                return Err(TokenomicsError::InvalidConfig(
+                    "duplicate validator_id in serialized tokenomics vaults",
+                ));
+            }
+            if v_req == 0 || v_req < config.required_bond {
+                return Err(TokenomicsError::InvalidConfig(
+                    "vault required_bond below config.required_bond or zero",
+                ));
+            }
+            match status {
+                ValidatorStatus::Active | ValidatorStatus::Probation => {
+                    if bond != v_req || unbonding_unlock_epoch.is_some() {
+                        return Err(TokenomicsError::InvalidConfig(
+                            "active/probation vault must hold exact required_bond with no unbonding lockup",
+                        ));
+                    }
+                }
+                ValidatorStatus::Ejected => {
+                    if bond != 0 || unbonding_unlock_epoch.is_some() {
+                        return Err(TokenomicsError::InvalidConfig(
+                            "ejected vault must have zero bond and no unbonding lockup",
+                        ));
+                    }
+                }
+                ValidatorStatus::Offline | ValidatorStatus::Jailed => {
+                    if bond > v_req {
+                        return Err(TokenomicsError::InvalidConfig(
+                            "offline/jailed vault bond exceeds required_bond",
+                        ));
+                    }
+                }
+            }
             vaults.insert(
                 validator_id,
                 ValidatorVault {
@@ -1797,6 +1857,11 @@ impl TokenomicsEngine {
         let mut epoch_contributions = BTreeMap::new();
         for _ in 0..contrib_count {
             let vid = read_u64(&mut pos)?;
+            if epoch_contributions.contains_key(&vid) {
+                return Err(TokenomicsError::InvalidConfig(
+                    "duplicate validator_id in serialized epoch_contributions",
+                ));
+            }
             let pad_pages_supplied = read_u64(&mut pos)?;
             let beaver_triples_contributed = read_u64(&mut pos)?;
             let blocks_finalized = read_u64(&mut pos)?;
@@ -2169,7 +2234,8 @@ impl NetworkDifficultyController {
         let max_dt = self.target_interval_secs.saturating_mul(6).max(1);
         let stored_ts = if let Some(&last_ts) = self.timestamps.back() {
             let mtp = self.median_time_past();
-            let upper = last_ts.saturating_add(max_dt);
+            // M-16: Ensure upper >= mtp so clamp never panics on out-of-order deserialized samples.
+            let upper = last_ts.saturating_add(max_dt).max(mtp);
             timestamp_secs.clamp(mtp, upper)
         } else {
             timestamp_secs
@@ -2282,7 +2348,7 @@ impl NetworkDifficultyController {
             timestamps.push_back(t);
             difficulties.push_back(d);
         }
-        Ok(Self {
+        let ctrl = Self {
             window,
             target_interval_secs: target,
             min_difficulty: min_d,
@@ -2290,7 +2356,17 @@ impl NetworkDifficultyController {
             current_difficulty: cur_d,
             timestamps,
             difficulties,
-        })
+        };
+        // M-16: Reject malformed serialized timestamp windows where last_ts + 6*T < MTP.
+        if let Some(&last_ts) = ctrl.timestamps.back() {
+            let max_dt = ctrl.target_interval_secs.saturating_mul(6).max(1);
+            if last_ts.saturating_add(max_dt) < ctrl.median_time_past() {
+                return Err(TokenomicsError::InvalidConfig(
+                    "deserialized difficulty timestamps violate MTP monotonicity bound",
+                ));
+            }
+        }
+        Ok(ctrl)
     }
 }
 
@@ -3023,5 +3099,80 @@ mod tests {
         assert_eq!(restored.total_voting_power(), 2);
         assert_eq!(restored.total_minted(), engine.total_minted());
         restored.check_invariants().unwrap();
+    }
+
+    #[test]
+    fn test_h30_probation_and_unbonding_lockup_bypass_blocked() {
+        let mut engine = TokenomicsEngine::with_defaults();
+        engine.mint_genesis_supply(100_000 * VERN_PER_VRNM).unwrap();
+        engine.register_validator(1, DEFAULT_REQUIRED_BOND).unwrap();
+        engine.register_validator_probation(2, DEFAULT_REQUIRED_BOND).unwrap();
+
+        // H-30: Probation validator MUST NOT jump to Active via top_up_bond_and_reactivate(2, 0).
+        assert!(engine.top_up_bond_and_reactivate(2, 0).is_err());
+        assert_eq!(engine.vault(2).unwrap().status, ValidatorStatus::Probation);
+        assert_eq!(engine.vault(2).unwrap().voting_power(), 0);
+
+        // H-30: initiate_unbonding must reject unlock_epoch <= current_epoch (0).
+        assert!(engine.initiate_unbonding(1, 0).is_err());
+        engine.initiate_unbonding(1, 3).unwrap();
+        // Cannot overwrite/shorten active unbonding lockup window.
+        assert!(engine.initiate_unbonding(1, 1).is_err());
+        // Cannot cancel lockup via top_up_bond_and_reactivate.
+        assert!(engine.top_up_bond_and_reactivate(1, 0).is_err());
+        // Cannot finalize early by spoofing caller current_epoch >= unlock_epoch while engine epoch < 3!
+        assert!(engine.finalize_unbonding(1, 999).is_err());
+
+        // Advance authoritative engine epochs to 3 -> finalization now succeeds!
+        for _ in 0..3 {
+            let _ = engine.settle_epoch();
+        }
+        assert_eq!(engine.current_epoch(), 3);
+        let released = engine.finalize_unbonding(1, 3).unwrap();
+        assert_eq!(released, DEFAULT_REQUIRED_BOND);
+    }
+
+    #[test]
+    fn test_m16_clamp_panic_guard_and_from_bytes_vault_invariants() {
+        // 1. Out-of-order timestamps where mtp > last_ts + max_dt must not panic in record_solve
+        //    and must be rejected by from_bytes.
+        let mut bad_dif = NetworkDifficultyController::new(10, 10, 4);
+        bad_dif.timestamps.push_back(10_000);
+        bad_dif.difficulties.push_back(4);
+        bad_dif.timestamps.push_back(10_010);
+        bad_dif.difficulties.push_back(4);
+        bad_dif.timestamps.push_back(100);
+        bad_dif.difficulties.push_back(4);
+        let raw_bad_dif = bad_dif.to_bytes();
+        assert!(NetworkDifficultyController::from_bytes(&raw_bad_dif).is_err());
+        // Even if constructed directly in memory, record_solve must not panic!
+        let _ = bad_dif.record_solve(500);
+
+        // 2. TokenomicsEngine::from_bytes must reject Active vault with bond == 0 / required_bond == 0
+        //    and Ejected vault with non-zero bond.
+        let mut engine = TokenomicsEngine::with_defaults();
+        engine.mint_genesis_supply(50_000 * VERN_PER_VRNM).unwrap();
+        engine.register_validator(1, DEFAULT_REQUIRED_BOND).unwrap();
+        // Manually corrupt vault 1 to Active with 0 bond & 0 required_bond.
+        let mut tampered = engine.clone();
+        tampered.total_bonded = 0;
+        tampered.liquid_supply += DEFAULT_REQUIRED_BOND;
+        {
+            let v = tampered.vaults.get_mut(&1).unwrap();
+            v.bond = 0;
+            v.required_bond = 0;
+            v.status = ValidatorStatus::Active;
+        }
+        let raw_zero_active = tampered.to_bytes();
+        assert!(TokenomicsEngine::from_bytes(&raw_zero_active).is_err());
+
+        let mut tampered_ejected = engine.clone();
+        {
+            let v = tampered_ejected.vaults.get_mut(&1).unwrap();
+            v.status = ValidatorStatus::Ejected;
+            // bond is still DEFAULT_REQUIRED_BOND != 0
+        }
+        let raw_nonzero_ejected = tampered_ejected.to_bytes();
+        assert!(TokenomicsEngine::from_bytes(&raw_nonzero_ejected).is_err());
     }
 }

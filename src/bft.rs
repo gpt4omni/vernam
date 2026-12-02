@@ -563,6 +563,28 @@ impl BlockSealDeck {
             .ok_or(BftError::MissingBlockSealKey { height, view })
     }
 
+    /// Peek and verify a block's seal for `(height, view)` BEFORE burning the single-use key (H-23).
+    /// Only consumes and zeroizes the key if the seal is valid; invalid seals leave the key intact
+    /// so a Byzantine leader cannot brick honest validators with a corrupted proposal.
+    pub fn verify_and_consume_block_seal(
+        &mut self,
+        height: u64,
+        view: u64,
+        block: &TxBatchBlock,
+    ) -> Result<bool, BftError> {
+        let valid = {
+            let key = self
+                .keys
+                .get(&(height, view))
+                .ok_or(BftError::MissingBlockSealKey { height, view })?;
+            block.verify_seal_ref(key)
+        };
+        if valid {
+            let _ = self.keys.remove(&(height, view));
+        }
+        Ok(valid)
+    }
+
     /// Peek-duplicate a sealing key ONLY for Byzantine fault testing (simulating a malicious
     /// leader violating single-use discipline to equivocate with two conflicting batches).
     #[cfg(test)]
@@ -783,14 +805,24 @@ impl TxBatchBlock {
     /// Verify the block's single-use leader-bound Carter-Wegman chain integrity seal in constant time,
     /// consuming and zeroizing `seal_key`.
     pub fn verify_seal(&self, seal_key: CwKey) -> bool {
-        let computed = Self::compute_chain_tag_bound(
-            &self.prev_tag,
-            self.height,
-            self.view,
-            self.leader_id,
-            &self.txs,
-            seal_key,
-        );
+        let ok = self.verify_seal_ref(&seal_key);
+        drop(seal_key);
+        ok
+    }
+
+    /// Verify the block's leader-bound Carter-Wegman seal against a borrowed `CwKey` without
+    /// consuming it (used by `BlockSealDeck::verify_and_consume_block_seal`, H-23).
+    pub(crate) fn verify_seal_ref(&self, seal_key: &CwKey) -> bool {
+        let mut hasher = CwHasher::new(seal_key.r);
+        hasher.update(&self.prev_tag);
+        hasher.update(&self.height.to_le_bytes());
+        hasher.update(&self.view.to_le_bytes());
+        hasher.update(&self.leader_id.to_le_bytes());
+        for tx in &self.txs {
+            let raw = tx.to_bytes();
+            hasher.update(&raw);
+        }
+        let computed = hasher.finalize(seal_key.s);
         ct_eq_16(&computed, &self.block_tag)
     }
 
@@ -1588,15 +1620,16 @@ impl BftValidator {
             return Ok(Vec::new());
         }
 
-        let seal_key = self.seal_deck.take_key(height, view)?;
-        if !block.verify_seal(seal_key) {
+        // H-23: Validate batch semantics and peek-verify the block seal BEFORE consuming
+        // the single-use seal key so a Byzantine leader sending an invalid or forged PrePrepare
+        // can never burn the honest validator's (height, view) key.
+        self.ledger.validate_batch_readonly(&block)?;
+        if !self.seal_deck.verify_and_consume_block_seal(height, view, &block)? {
             return Err(BftError::InvalidBlockSeal { height, view });
         }
         // M-14: Cache verified (height, view) -> block_tag seal so offline-before-commit rejoin
         // succeeds in `sync_validator_from_quorum` without MissingBlockSealKey!
         self.verified_seals.insert((height, view), block.block_tag);
-
-        self.ledger.validate_batch_readonly(&block)?;
 
         let block_tag = block.block_tag;
         let prev_tag = block.prev_tag;
@@ -1964,9 +1997,12 @@ impl BftValidator {
 
     /// Attach a cryptographically verified `VotePhase::Prepare` [`QuorumCertificate`] (`>= quorum`
     /// distinct active committee signatures) backing a lone validator's ViewChange lock claim for
-    /// `target_view` (M-16). Because the Prepare QC is independently verifiable, even a single
-    /// honest locked validator can safely transfer its lock during ViewChange without requiring
-    /// `f + 1` simultaneous locked peers.
+    /// `target_view` (M-16, C-18).
+    ///
+    /// Strictly binds `(block_tag, content_digest)` to authenticated fields of `prepared_header`
+    /// (`prev_header_hash[..16] == ledger.tip_tag`, `content_digest == Some(prepared_header.tx_root)`,
+    /// and `block_tag == prepared_header.header_hash()[..16]`) so an adversary can never replay a
+    /// valid Prepare QC with a forged or `None` content digest.
     pub fn on_certified_view_change_lock(
         &mut self,
         target_view: u64,
@@ -1988,6 +2024,34 @@ impl BftValidator {
                 "invalid Prepare QC metadata for ViewChange lock",
             ));
         }
+        // C-18: Forbid content_digest == None and strictly bind prev_header_hash, block_tag,
+        // and content_digest directly to authenticated fields of prepared_header.
+        let Some(claimed_digest) = content_digest else {
+            return Err(BftError::InvalidEncoding(
+                "certified ViewChange lock requires non-empty content_digest",
+            ));
+        };
+        let prev_prefix: [u8; 16] = prepared_header.prev_header_hash[..16]
+            .try_into()
+            .expect("16-byte prefix");
+        if !ct_eq_16(&prev_prefix, &self.ledger.tip_tag) {
+            return Err(BftError::InvalidEncoding(
+                "prepared_header prev_header_hash does not match local ledger tip_tag",
+            ));
+        }
+        if !crate::keccak::ct_eq_32(&claimed_digest, &prepared_header.tx_root) {
+            return Err(BftError::InvalidEncoding(
+                "certified ViewChange content_digest does not match prepared_header.tx_root",
+            ));
+        }
+        let hdr_hash = prepared_header.header_hash();
+        let mut derived_tag = [0u8; 16];
+        derived_tag.copy_from_slice(&hdr_hash[..16]);
+        if !ct_eq_16(&block_tag, &derived_tag) {
+            return Err(BftError::InvalidEncoding(
+                "certified ViewChange block_tag does not match prepared_header digest",
+            ));
+        }
         let committee: BTreeSet<u64> = (0..self.config.num_validators as u64).collect();
         prepare_qc
             .verify(
@@ -2002,13 +2066,13 @@ impl BftValidator {
             .certified_view_change_locks
             .entry(target_view)
             .or_default()
-            .push((prepared_header.view, block_tag, content_digest));
+            .push((prepared_header.view, derived_tag, Some(prepared_header.tx_root)));
         Ok(())
     }
 
     /// Advance to `target_view` (`> self.current_view`) if `>= quorum` equal `ViewChange` votes
     /// have been verified, preserving `(locked_view, locked_block_tag, locked_content_digest)`
-    /// atomically across the view transition (H-11, M-16).
+    /// atomically across the view transition (H-11, M-16, C-18).
     pub fn try_complete_view_change(&mut self, target_view: u64) -> Result<(), BftError> {
         if target_view <= self.current_view {
             return Err(BftError::InvalidEncoding(
@@ -2026,19 +2090,8 @@ impl BftValidator {
                 quorum: self.config.quorum(),
             });
         }
-        // M-16: Accept the highest-view cryptographically verified Prepare QC from ANY single
-        // validator (prevents liveness deadlock when f honest peers already committed and only
-        // 1 honest locked validator remains in the ViewChange quorum).
-        if let Some(cert_locks) = self.round.certified_view_change_locks.get(&target_view) {
-            for &(lv, tag, digest_opt) in cert_locks {
-                if lv < target_view && self.locked_view.is_none_or(|cur| lv > cur) {
-                    self.locked_view = Some(lv);
-                    self.locked_block_tag = Some(tag);
-                    self.locked_content_digest = digest_opt;
-                }
-            }
-        }
-        // Also honor pairwise OTP+CW lock claims attested by >= f + 1 distinct validators.
+        // C-18: Evaluate genuine >= f + 1 pairwise OTP+CW ViewChange locks FIRST so a certified
+        // Prepare QC at the same view can never suppress or override an honest f + 1 lock.
         let min_honest_attestations = self.config.max_faults() + 1;
         if let Some(map) = votes {
             let mut lock_counts: BTreeMap<ViewChangeLock, usize> = BTreeMap::new();
@@ -2049,6 +2102,20 @@ impl BftValidator {
             }
             for ((lv, tag, digest_opt), cnt) in lock_counts {
                 if cnt >= min_honest_attestations && self.locked_view.is_none_or(|cur| lv > cur) {
+                    self.locked_view = Some(lv);
+                    self.locked_block_tag = Some(tag);
+                    self.locked_content_digest = digest_opt;
+                }
+            }
+        }
+        // M-16 / C-18: Also adopt strictly higher-view cryptographically verified Prepare QCs
+        // (guaranteed to carry Some(prepared_header.tx_root) bound to prepared_header).
+        if let Some(cert_locks) = self.round.certified_view_change_locks.get(&target_view) {
+            for &(lv, tag, digest_opt) in cert_locks {
+                if lv < target_view
+                    && digest_opt.is_some()
+                    && self.locked_view.is_none_or(|cur| lv > cur)
+                {
                     self.locked_view = Some(lv);
                     self.locked_block_tag = Some(tag);
                     self.locked_content_digest = digest_opt;
@@ -2228,15 +2295,18 @@ pub fn sync_validator_from_quorum(
             return Err(BftError::SyncBlockUnavailable { height: h });
         };
 
-        // M-14: If this validator already verified the block seal during `on_pre_prepare` before
-        // going offline, accept the cached verified seal instead of failing MissingBlockSealKey!
+        // M-14 / H-23: Verify the local seal key if still present; if already burned during an
+        // equivocating PrePrepare at (h, cert_view), accept the quorum-certified block backed by
+        // >= 2f + 1 pairwise-authenticated SyncCerts and >= f + 1 matching block bodies.
         let already_verified = validators[idx]
             .verified_seals
             .get(&(h, cert_view))
             .is_some_and(|cached_tag| ct_eq_16(cached_tag, &block.block_tag));
-        if !already_verified {
-            let seal_key = validators[idx].seal_deck.take_key(h, cert_view)?;
-            if !block.verify_seal(seal_key) {
+        if !already_verified && validators[idx].seal_deck.contains(h, cert_view) {
+            if !validators[idx]
+                .seal_deck
+                .verify_and_consume_block_seal(h, cert_view, &block)?
+            {
                 return Err(BftError::InvalidBlockSeal {
                     height: h,
                     view: cert_view,
@@ -4151,5 +4221,136 @@ mod tests {
             wot.submit_vouch(good_vouch),
             Ok(VouchStatus::Admitted { .. })
         ));
+    }
+
+    #[test]
+    fn test_c18_certified_view_change_lock_strictly_binds_prepared_header_and_h23_seal_key_safe() {
+        use crate::safety_finality::{
+            BlockHeader, HashOtsValidatorKey, QuorumCertificate, ValidatorAuthRegistry,
+        };
+
+        let mut init = BTreeMap::new();
+        init.insert(1u32, 10_000u64);
+        init.insert(2u32, 10_000u64);
+        let mut cluster = BftCluster::new(BftConfig::for_faults(1).unwrap(), init, 256, 16, 4);
+
+        // Build a valid Prepare QC for height 1, view 0 anchored at genesis tip_tag.
+        let mut auth = ValidatorAuthRegistry::new();
+        let mut keys = Vec::new();
+        for id in 0..4u64 {
+            let mut seed = [0u8; 32];
+            seed[0] = (id + 11) as u8;
+            let k = HashOtsValidatorKey::from_seed(id, seed);
+            auth.register_public_key(k.public_key());
+            keys.push(k);
+        }
+        let mut prev_hash = [0u8; 32];
+        prev_hash[..16].copy_from_slice(&cluster.validators[0].ledger.tip_tag);
+        let prepared_hdr = BlockHeader {
+            shard_id: 0,
+            height: 1,
+            epoch: 0,
+            view: 0,
+            proposer_id: 1,
+            prev_header_hash: prev_hash,
+            tx_root: [0x42u8; 32],
+            state_root: [0x43u8; 32],
+            validator_set_root: [0x44u8; 32],
+            nullifier_root: [0x45u8; 32],
+            total_minted: 1_000,
+            total_burned: 0,
+            circulating_supply: 1_000,
+            timestamp_secs: 1_700_000_001,
+        };
+        let sign_msg = prepared_hdr.vote_sign_bytes(VotePhase::Prepare);
+        let sigs: Vec<_> = (0..3usize).map(|i| keys[i].sign_message(&sign_msg)).collect();
+        let prepare_qc = QuorumCertificate {
+            height: 1,
+            view: 0,
+            phase: VotePhase::Prepare,
+            header_hash: prepared_hdr.header_hash(),
+            signatures: sigs,
+        };
+        let mut valid_tag = [0u8; 16];
+        valid_tag.copy_from_slice(&prepared_hdr.header_hash()[..16]);
+
+        // C-18: Reject None content_digest, mismatched content_digest, and mismatched block_tag!
+        assert!(
+            cluster.validators[0]
+                .on_certified_view_change_lock(1, valid_tag, None, &prepared_hdr, &prepare_qc, &auth)
+                .is_err()
+        );
+        assert!(
+            cluster.validators[0]
+                .on_certified_view_change_lock(
+                    1,
+                    valid_tag,
+                    Some([0xFF; 32]),
+                    &prepared_hdr,
+                    &prepare_qc,
+                    &auth,
+                )
+                .is_err()
+        );
+        assert!(
+            cluster.validators[0]
+                .on_certified_view_change_lock(
+                    1,
+                    [0x99; 16],
+                    Some(prepared_hdr.tx_root),
+                    &prepared_hdr,
+                    &prepare_qc,
+                    &auth,
+                )
+                .is_err()
+        );
+        // Properly bound Prepare QC succeeds.
+        cluster.validators[0]
+            .on_certified_view_change_lock(
+                1,
+                valid_tag,
+                Some(prepared_hdr.tx_root),
+                &prepared_hdr,
+                &prepare_qc,
+                &auth,
+            )
+            .unwrap();
+
+        // H-23: Corrupted block seal in on_pre_prepare MUST NOT burn the validator's (h, view) key!
+        let leader_id = cluster.config.leader_for(1, 0);
+        let follower_id = (leader_id + 1) % 4;
+        let txs = vec![BinaryTx::new(1, 2, 100, 1, 1)];
+        let bad_block = TxBatchBlock {
+            height: 1,
+            view: 0,
+            leader_id,
+            prev_tag: cluster.validators[follower_id as usize].ledger.tip_tag,
+            txs: txs.clone(),
+            block_tag: [0xEEu8; 16],
+        };
+        let pre_vote = ConsensusVote {
+            kind: MsgKind::PrePrepare,
+            voter_id: leader_id,
+            height: 1,
+            view: 0,
+            block_tag: bad_block.block_tag,
+            prev_tag: bad_block.prev_tag,
+            tx_count: 1,
+            locked_view: None,
+            locked_content_digest: None,
+        };
+        let bad_frame = cluster.validators[leader_id as usize]
+            .send_vote_frame(follower_id, &pre_vote)
+            .unwrap();
+        let err = cluster.validators[follower_id as usize]
+            .on_pre_prepare(&bad_frame, bad_block, &[0, 1, 2, 3])
+            .unwrap_err();
+        assert_eq!(err, BftError::InvalidBlockSeal { height: 1, view: 0 });
+        assert!(
+            cluster.validators[follower_id as usize]
+                .seal_deck
+                .contains(1, 0),
+            "H-23: invalid PrePrepare seal must NEVER burn single-use seal key"
+        );
     }
 }

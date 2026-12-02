@@ -1402,6 +1402,16 @@ pub fn redistribute_ledger_accounts(
         let shares = &old_ledger[&acct];
         let acct_xs: Vec<ValidatorId> = shares.iter().map(|s| s.x).collect();
         validate_coordinates(&acct_xs)?;
+        // H-26: Verify full-committee degree-(old_t - 1) consistency across ALL shares in
+        // `old_ledger` BEFORE resharing from `old_quorum` so 1 Byzantine validator cannot
+        // silently corrupt reshared balances.
+        let pre_report = verify_committee_shares(shares, old_quorum.len())?;
+        if !pre_report.is_consistent {
+            return Err(DynamicQuorumError::InconsistentShares {
+                failing_checks: pre_report.failing_checks,
+                suspected_validators: pre_report.suspected_validators,
+            });
+        }
         for (i, &vid) in old_quorum.iter().enumerate() {
             let found = shares
                 .iter()
@@ -2416,13 +2426,41 @@ impl DynamicCommitteeManager {
         newly_scheduled
     }
 
+    /// Canonical signing bytes for validator ejection attestations (`VRNM_DQ_EJECT_ATTEST_V1`, M-14).
+    pub fn ejection_attestation_sign_bytes(
+        epoch: u64,
+        offender: ValidatorId,
+        reason: &EjectionReason,
+    ) -> Vec<u8> {
+        let mut out = Vec::with_capacity(64);
+        out.extend_from_slice(b"VRNM_DQ_EJECT_ATTEST_V1");
+        out.extend_from_slice(&epoch.to_le_bytes());
+        out.extend_from_slice(&offender.to_le_bytes());
+        match reason {
+            EjectionReason::MissedEpochs {
+                missed,
+                max_allowed,
+            } => {
+                out.push(1);
+                out.extend_from_slice(&missed.to_le_bytes());
+                out.extend_from_slice(&max_allowed.to_le_bytes());
+            }
+            EjectionReason::Equivocation => out.push(2),
+            EjectionReason::MpcSubShareFault => out.push(3),
+            EjectionReason::FailedProofOfPadAudit => out.push(4),
+        }
+        out
+    }
+
     /// Schedule a Byzantine validator for automatic slashing and ejection when a quorum
-    /// (`>= current_threshold` distinct active validators) attests to the fault.
+    /// (`>= current_threshold` distinct active validators) submits cryptographically verified
+    /// non-repudiable attestations to the fault (M-14).
     pub fn slash_and_schedule_ejection(
         &mut self,
         offender: ValidatorId,
         reason: EjectionReason,
-        attesting_validators: &[ValidatorId],
+        attestations: &[crate::safety_finality::ValidatorVoteSig],
+        verifier: &dyn crate::safety_finality::ConsensusAuthVerifier,
     ) -> Result<(), DynamicQuorumError> {
         if !self.committee.contains(&offender) {
             return Err(DynamicQuorumError::ValidatorNotActive(offender));
@@ -2447,9 +2485,14 @@ impl DynamicCommitteeManager {
             });
         }
 
+        let sign_msg = Self::ejection_attestation_sign_bytes(self.epoch, offender, &reason);
         let mut distinct_active = BTreeSet::new();
-        for &v in attesting_validators {
-            if self.is_active_member(v) && v != offender {
+        for sig in attestations {
+            let v = sig.validator_id;
+            if self.is_active_member(v)
+                && v != offender
+                && verifier.verify_validator_vote_non_repudiable(v, &sign_msg, sig)
+            {
                 distinct_active.insert(v);
             }
         }
@@ -2532,15 +2575,15 @@ impl DynamicCommitteeManager {
             }
         }
 
-        // Anti-committee-takeover churn bound: reject ejecting > f_old.max(1) validators in one epoch.
+        // H-26: Cap per-epoch executed ejections to `max_churn` while carrying excess
+        // `ScheduledForEjection` validators forward in `surviving` (preserving their
+        // `ScheduledForEjection` status for subsequent epochs) so epoch transitions NEVER deadlock!
+        scheduled_ejections.sort_unstable();
+        let ejected_validators: Vec<ValidatorId> =
+            scheduled_ejections.iter().copied().take(max_churn).collect();
         if scheduled_ejections.len() > max_churn {
-            return Err(DynamicQuorumError::ChurnLimitExceeded {
-                attempted: scheduled_ejections.len(),
-                max_allowed: max_churn,
-            });
+            surviving.extend_from_slice(&scheduled_ejections[max_churn..]);
         }
-
-        let ejected_validators = scheduled_ejections;
         surviving.sort_unstable();
 
         // Preserve resharing liveness: at least `old_bft.threshold` old validators must remain.
@@ -2986,23 +3029,23 @@ impl PrunedCheckpointLedger {
 
         let epoch = (height - 1) / self.blocks_per_epoch;
         let prev_state_root = self.last_state_root;
-        let body_hash = poly_universal_hash_bytes(
-            if prev_state_root == 0 { 1 } else { prev_state_root },
-            DOMAIN_BLOCK_STATE_ROOT,
-            &body_bytes,
-        );
-        let state_root = poly_universal_hash(
-            if prev_state_root == 0 { 1 } else { prev_state_root },
-            DOMAIN_BLOCK_STATE_ROOT,
-            &[
-                height as u128,
-                epoch as u128,
-                proposer as u128,
-                transfers.len() as u128,
-                body_hash,
-                self.active_balances.len() as u128,
-            ],
-        );
+        // M-14: Hash block body and header fields with collision-resistant SHA3-256 instead of
+        // a public-key universal polynomial hash (which allowed O(1) block-body collisions).
+        let mut block_hasher = crate::keccak::Sha3_256::new();
+        block_hasher.update(b"VRNM_PRUNED_BLOCK_STATE_V2");
+        block_hasher.update(&DOMAIN_BLOCK_STATE_ROOT.to_le_bytes());
+        block_hasher.update(&prev_state_root.to_le_bytes());
+        block_hasher.update(&height.to_le_bytes());
+        block_hasher.update(&epoch.to_le_bytes());
+        block_hasher.update(&proposer.to_le_bytes());
+        block_hasher.update(&(transfers.len() as u64).to_le_bytes());
+        block_hasher.update(&(self.active_balances.len() as u64).to_le_bytes());
+        block_hasher.update(&(body_bytes.len() as u64).to_le_bytes());
+        block_hasher.update(&body_bytes);
+        let digest = block_hasher.finalize();
+        let raw_lo = u128::from_le_bytes(digest[0..16].try_into().unwrap());
+        let raw_hi = u128::from_le_bytes(digest[16..32].try_into().unwrap());
+        let state_root = reduce(raw_lo ^ raw_hi);
 
         let block = LedgerBlock {
             height,
@@ -3455,9 +3498,27 @@ mod tests {
         }
         assert_eq!(manager.admitted_candidates(), &[5]);
 
-        // Step 4: Quorum {1, 2, 3} slashes & schedules compromised V4 for ejection (zero admin keys!).
+        // Step 4: Quorum {1, 2, 3} slashes & schedules compromised V4 with signed attestations (M-14).
+        let mut auth = crate::safety_finality::ValidatorAuthRegistry::new();
+        let mut sign_keys = std::collections::BTreeMap::new();
+        for vid in 1..=4u64 {
+            let mut seed = [0u8; 32];
+            seed[0] = (vid + 10) as u8;
+            let k = crate::safety_finality::HashOtsValidatorKey::from_seed_with_height(vid, seed, 4);
+            auth.register_public_key(k.public_key());
+            sign_keys.insert(vid, k);
+        }
+        let eject_msg = DynamicCommitteeManager::ejection_attestation_sign_bytes(
+            manager.epoch(),
+            4,
+            &EjectionReason::Equivocation,
+        );
+        let attestations: Vec<_> = [1u64, 2, 3]
+            .iter()
+            .map(|&v| sign_keys[&v].sign_message(&eject_msg))
+            .collect();
         manager
-            .slash_and_schedule_ejection(4, EjectionReason::Equivocation, &[1, 2, 3])
+            .slash_and_schedule_ejection(4, EjectionReason::Equivocation, &attestations, &auth)
             .unwrap();
 
         // Step 5: Execute atomic epoch transition + zero-reconstruction redistribution {1,2,3} -> {1,2,3,5}.
@@ -3762,42 +3823,76 @@ mod tests {
 
     #[test]
     fn test_churn_limit_and_anti_committee_takeover_enforcement() {
+        let mut auth = crate::safety_finality::ValidatorAuthRegistry::new();
+        let mut keys = std::collections::BTreeMap::new();
+        for vid in 1..=7u64 {
+            let mut seed = [0u8; 32];
+            seed[0] = (vid + 40) as u8;
+            let k = crate::safety_finality::HashOtsValidatorKey::from_seed_with_height(vid, seed, 5);
+            auth.register_public_key(k.public_key());
+            keys.insert(vid, k);
+        }
+        let sign_eject = |epoch: u64, offender: u64, reason: &EjectionReason, voters: &[u64]| {
+            let msg = DynamicCommitteeManager::ejection_attestation_sign_bytes(epoch, offender, reason);
+            voters
+                .iter()
+                .map(|&v| keys[&v].sign_message(&msg))
+                .collect::<Vec<_>>()
+        };
+
         // 1. On N=4 (f=1, max_churn=1): scheduling 1 ejection succeeds, 2nd is rejected with ChurnLimitExceeded.
         let mut mgr4 = DynamicCommitteeManager::new(vec![1, 2, 3, 4], 2, 16).unwrap();
         assert_eq!(mgr4.max_churn_per_epoch(), 1);
-        mgr4.slash_and_schedule_ejection(4, EjectionReason::Equivocation, &[1, 2, 3])
+        let att4 = sign_eject(0, 4, &EjectionReason::Equivocation, &[1, 2, 3]);
+        mgr4.slash_and_schedule_ejection(4, EjectionReason::Equivocation, &att4, &auth)
             .unwrap();
+        let att3 = sign_eject(0, 3, &EjectionReason::Equivocation, &[1, 2, 4]);
         assert_eq!(
-            mgr4.slash_and_schedule_ejection(3, EjectionReason::Equivocation, &[1, 2, 4]),
+            mgr4.slash_and_schedule_ejection(3, EjectionReason::Equivocation, &att3, &auth),
             Err(DynamicQuorumError::ChurnLimitExceeded {
                 attempted: 2,
                 max_allowed: 1,
             })
         );
 
-        // 2. On N=6 (f=1, max_churn=1): liveness-scheduling 2 offline validators in one epoch
-        //    must be rejected by plan_next_epoch_committee with ChurnLimitExceeded!
+        // 2. H-26: On N=6 (f=1, max_churn=1), liveness-scheduling 2 offline validators MUST NOT
+        //    deadlock epoch transitions: plan_next_epoch_committee caps ejections to max_churn = 1
+        //    and carries excess scheduled_ejections cleanly forward to subsequent epochs!
         let mut mgr6 = DynamicCommitteeManager::new(vec![1, 2, 3, 4, 5, 6], 1, 16).unwrap();
         assert_eq!(mgr6.max_churn_per_epoch(), 1);
         let sched = mgr6.record_epoch_liveness(&[1, 2, 3, 4]); // 5 & 6 both miss
         assert_eq!(sched, vec![5, 6]);
-        assert_eq!(
-            mgr6.plan_next_epoch_committee(),
-            Err(DynamicQuorumError::ChurnLimitExceeded {
-                attempted: 2,
-                max_allowed: 1,
-            })
-        );
+        let plan_e1 = mgr6.plan_next_epoch_committee().unwrap();
+        assert_eq!(plan_e1.ejected_validators, vec![5]);
+        assert_eq!(plan_e1.new_committee, vec![1, 2, 3, 4, 6]);
+
+        // Execute epoch 1 and verify V6 remains ScheduledForEjection and is ejected cleanly in epoch 2!
+        let mut ledger6 = BTreeMap::new();
+        ledger6.insert(1u64, split_secret(9_999, 4, &[1, 2, 3, 4, 5, 6]).unwrap());
+        let rcpt1 = mgr6.execute_epoch_transition(&ledger6).unwrap();
+        assert_eq!(rcpt1.plan.ejected_validators, vec![5]);
+        assert!(matches!(
+            mgr6.validator_status(6),
+            Some(ValidatorStatus::ScheduledForEjection { .. })
+        ));
+        let rcpt2 = mgr6
+            .execute_epoch_transition(&rcpt1.reshare.redistributed_accounts)
+            .unwrap();
+        assert_eq!(rcpt2.plan.ejected_validators, vec![6]);
+        assert_eq!(mgr6.committee(), &[1, 2, 3, 4]);
 
         // 3. On N=7 (f=2, max_churn=2): 2 ejections allowed, 3rd rejected with ChurnLimitExceeded!
         let mut mgr7 = DynamicCommitteeManager::new(vec![1, 2, 3, 4, 5, 6, 7], 2, 16).unwrap();
         assert_eq!(mgr7.max_churn_per_epoch(), 2);
-        mgr7.slash_and_schedule_ejection(7, EjectionReason::MpcSubShareFault, &[1, 2, 3, 4, 5])
+        let att7 = sign_eject(0, 7, &EjectionReason::MpcSubShareFault, &[1, 2, 3, 4, 5]);
+        mgr7.slash_and_schedule_ejection(7, EjectionReason::MpcSubShareFault, &att7, &auth)
             .unwrap();
-        mgr7.slash_and_schedule_ejection(6, EjectionReason::MpcSubShareFault, &[1, 2, 3, 4, 5])
+        let att6 = sign_eject(0, 6, &EjectionReason::MpcSubShareFault, &[1, 2, 3, 4, 5]);
+        mgr7.slash_and_schedule_ejection(6, EjectionReason::MpcSubShareFault, &att6, &auth)
             .unwrap();
+        let att5 = sign_eject(0, 5, &EjectionReason::MpcSubShareFault, &[1, 2, 3, 4, 6]);
         assert_eq!(
-            mgr7.slash_and_schedule_ejection(5, EjectionReason::MpcSubShareFault, &[1, 2, 3, 4, 6]),
+            mgr7.slash_and_schedule_ejection(5, EjectionReason::MpcSubShareFault, &att5, &auth),
             Err(DynamicQuorumError::ChurnLimitExceeded {
                 attempted: 3,
                 max_allowed: 2,
@@ -4143,5 +4238,35 @@ mod tests {
                 reason: EjectionReason::Equivocation,
             })
         );
+    }
+
+    #[test]
+    fn test_h26_old_ledger_degree_verification_and_m14_signed_ejection_rejection() {
+        // H-26: Corrupting 1 share in old_ledger MUST be caught by full-committee degree
+        // verification BEFORE resharing from old_quorum.
+        let mut bad_shares = split_secret(50_000, 3, &[1, 2, 3, 4]).unwrap();
+        bad_shares[0] = Share::new(bad_shares[0].x, add_mod(bad_shares[0].y(), 1)).unwrap();
+        let mut bad_ledger = BTreeMap::new();
+        bad_ledger.insert(1u64, bad_shares);
+        assert!(matches!(
+            redistribute_ledger_accounts(1, &bad_ledger, &[1, 2, 3], &[1, 2, 3, 5], 3),
+            Err(DynamicQuorumError::InconsistentShares { .. })
+        ));
+
+        // M-14: Forged/empty attestations in slash_and_schedule_ejection MUST fail!
+        let mut mgr = DynamicCommitteeManager::new(vec![1, 2, 3, 4], 2, 16).unwrap();
+        let auth = crate::safety_finality::ValidatorAuthRegistry::new();
+        let fake_sigs: Vec<_> = [1u64, 2, 3]
+            .iter()
+            .map(|&v| crate::safety_finality::ValidatorVoteSig {
+                validator_id: v,
+                ots_sig_bytes: vec![0xFF; 64],
+                uss_tag: None,
+            })
+            .collect();
+        assert!(matches!(
+            mgr.slash_and_schedule_ejection(4, EjectionReason::Equivocation, &fake_sigs, &auth),
+            Err(DynamicQuorumError::InsufficientEndorsements { provided: 0, required: 3 })
+        ));
     }
 }

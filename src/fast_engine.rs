@@ -1,28 +1,33 @@
-//! High-Throughput Information-Theoretic Execution Engine for Vernam (VRNM).
+//! In-Process Shared-Memory Execution Engine Microbenchmark & Primitives for Vernam (VRNM).
 //!
-//! Adapts battle-tested systems optimizations from **Bitcoin Core** (BIP-152 Compact Block Relay,
+//! Adapts systems optimizations from **Bitcoin Core** (BIP-152 Compact Block Relay,
 //! `CCoinsViewCache` in-memory transactional state overlay, `CCheckQueue` parallel worker queues,
 //! mempool indexing, and pipelined validation) and **Solana Sealevel** (flat contiguous account
-//! arrays and parallel disjoint-lane execution) while preserving **100% pure information-theoretic
-//! security** over the Mersenne prime field `F_(2^127 - 1)` — **ZERO** SHA-256, SipHash, RSA,
-//! ECDSA, Schnorr, AES, or external crates.
+//! arrays and parallel disjoint-lane execution).
+//!
+//! **Scope & Cryptographic Clarity (B-06 / B-07):**
+//! - `FastExpressCluster` runs an **in-process shared-memory** 4-validator 2-phase BFT loop
+//!   (zero TCP sockets, zero disk persistence, fixed-size account table) and must be reported
+//!   strictly as an in-process microbenchmark rather than WAN/network consensus TPS.
+//! - Block sealing and pairwise BFT vote frames use single-use information-theoretic OTP +
+//!   Carter-Wegman MACs over `F_(2^127 - 1)` with directed leader-to-follower keys, while
+//!   per-sender split-verifier transaction auth and public block digests use computational
+//!   domain-separated `SHA3-256`.
+//! - `FastShieldedCluster` runs `(3, 4)` Shamir IT-MPC over `F_(2^127 - 1)` with per-sender
+//!   split-verifier auth and monotonic nonce replay protection checked before Beaver triple use.
 //!
 //! # Architecture Overview
-//! - [`CompactTx`]: 24-byte `#[repr(C)]` ultra-compact binary transaction with zero-alloc encode/decode.
-//! - [`FastMempool`] & [`CompactBatchProposal`]: BIP-152-inspired compact batch relay indexing
-//!   pending transactions by 64-bit Carter-Wegman universal-hash short IDs under a fresh per-round
-//!   session key (~3x bandwidth reduction vs 24-byte full batches, ~4x vs 32-byte `BinaryTx`).
+//! - [`CompactTx`]: 88-byte `#[repr(C)]` transaction carrying 24B body + 4x16B per-validator
+//!   split-verifier sender auth tags.
+//! - [`FastMempool`] & [`CompactBatchProposal`]: Bounded, collision-safe BIP-152 compact batch
+//!   relay indexing pending transactions by 64-bit Carter-Wegman universal-hash short IDs.
 //! - [`IndexedLedger`]: O(1) flat contiguous `Vec<u64>` balances + monotonic `last_page_id` arrays
-//!   with a pre-allocated undo-log rollback buffer (zero per-batch heap allocations).
-//! - [`FastExpressCluster`]: 4-validator (`N = 4, f = 1, quorum = 3`) 2-phase batched BFT cluster
-//!   combining compact relay, parallel `std::thread::scope` validation/sealing, O(1) pairwise
-//!   OTP+CW vote decks, and flat indexed ledger state.
-//! - [`Lagrange3Of4`], [`FastBeaverPool`], & [`FastShieldedCluster`]: Zero-heap-allocation stack
-//!   `[u128; 4]` `(3, 4)` Shamir IT-MPC engine with compile-time `const` Lagrange coefficients
-//!   (zero online `inv_mod`, zero `mul_mod` interpolation/parity checks), full 16-bit range proofs
-//!   (`v_j*(v_j-1)==0`, `r_j*(r_j-1)==0`, `B - v - r == 0`), blinded one-hot recipient updates
-//!   (`s_k*(s_k-1)==0`, `sum(s_k)==1`, `+[s_k * v]`), degree-2 tamper detection, and lock-free
-//!   multi-core parallel execution across disjoint anonymity buckets via `std::thread::scope`.
+//!   with per-validator independent sender auth verification and undo-log rollback.
+//! - [`FastExpressCluster`]: In-process 4-validator (`N = 4, f = 1, quorum = 3`) 2-phase BFT
+//!   engine with directed per-(leader, follower) CW block seals and replenishable view keys.
+//! - [`Lagrange3Of4`], [`FastBeaverPool`], & [`FastShieldedCluster`]: Stack `[u128; 4]` `(3, 4)`
+//!   Shamir IT-MPC engine with 16-bit range proofs, blinded one-hot recipient updates, degree-2
+//!   tamper detection, and pre-MPC sender auth + monotonic nonce checks.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -30,16 +35,23 @@ use std::sync::atomic::{Ordering, compiler_fence};
 use std::time::Instant;
 
 use crate::field::{
-    PRIME_P, add_mod, ct_eq_16, fill_os_random, mul_mod, random_field_elem, sub_mod,
-    zeroize_slice, zeroize_u128,
+    PRIME_P, add_mod, ct_eq_16, fill_os_random, mul_mod, random_field_elem,
+    random_nonzero_field_elem, reduce, sub_mod, zeroize_slice, zeroize_u128,
 };
+use crate::safety_finality::domain_digest_256;
 
 // ============================================================================
 // Constants & Type Aliases
 // ============================================================================
 
-/// Fixed serialized byte length of a [`CompactTx`].
-pub const COMPACT_TX_SIZE: usize = 24;
+/// Fixed serialized byte length of a [`CompactTx`] (24B body + 4x16B per-validator sender auth).
+pub const COMPACT_TX_SIZE: usize = 24 + FAST_NUM_VALIDATORS * 16;
+
+/// Hard cap on pending transactions in [`FastMempool`] to prevent unbounded memory growth (M-13).
+pub const MAX_FAST_MEMPOOL_TXS: usize = 131_072;
+
+/// Maximum colliding transactions stored per 64-bit short-ID bucket (M-13).
+const MAX_SHORT_ID_BUCKET_DEPTH: usize = 8;
 
 /// Fixed wire size of a [`CompactBatchProposal`] header:
 /// `height (8) + view (8) + leader_id (4) + tx_count (4) + prev_tag (16) + block_tag (16) = 56 bytes`.
@@ -197,14 +209,67 @@ fn fill_random_field_elems(out: &mut [u128]) {
 /// Ultra-compact 24-byte `#[repr(C)]` binary transaction for Vernam's Express lane.
 ///
 /// By replacing both the separate `nonce` and unbounded `used_pages` set with a strictly
-/// monotonic per-account `page_id`, wire size drops from 32 bytes (`BinaryTx`) to 24 bytes
-/// while enabling O(1) flat-array replay protection.
+/// Compute one validator's 16-byte split-verifier sender authorization tag for a [`CompactTx`].
+/// Each validator holds its own independent per-account verifier secret so compromising 1
+/// validator leaks zero key material for any other validator (C-26).
+#[inline]
+pub fn compute_compact_tx_validator_auth(
+    validator_id: u32,
+    sender_verifier_key: &[u8; 32],
+    sender_id: u32,
+    recipient_id: u32,
+    amount: u64,
+    page_id: u64,
+) -> [u8; 16] {
+    let digest = domain_digest_256(
+        b"VRNM_FAST_TX_AUTH_V2",
+        &[
+            &validator_id.to_le_bytes(),
+            sender_verifier_key,
+            &sender_id.to_le_bytes(),
+            &recipient_id.to_le_bytes(),
+            &amount.to_le_bytes(),
+            &page_id.to_le_bytes(),
+        ],
+    );
+    let mut tag = [0u8; 16];
+    tag.copy_from_slice(&digest[..16]);
+    tag
+}
+
+/// Compute the deterministic public 16-byte block commitment tag over header + batch transactions
+/// so all 4 validators vote on the exact same `block_tag` while verifying independent directed
+/// leader-to-follower Carter-Wegman seals (C-26).
+pub fn compute_fast_public_block_tag(
+    prev_tag: &[u8; 16],
+    height: u64,
+    view: u64,
+    leader_id: u32,
+    txs: &[CompactTx],
+) -> [u8; 16] {
+    let mut raw = Vec::with_capacity(44 + txs.len() * COMPACT_TX_SIZE);
+    raw.extend_from_slice(prev_tag);
+    raw.extend_from_slice(&height.to_le_bytes());
+    raw.extend_from_slice(&view.to_le_bytes());
+    raw.extend_from_slice(&leader_id.to_le_bytes());
+    raw.extend_from_slice(&(txs.len() as u64).to_le_bytes());
+    for tx in txs {
+        raw.extend_from_slice(&tx.to_bytes());
+    }
+    let digest = domain_digest_256(b"VRNM_FAST_BLOCK_COMMIT_V2", &[&raw]);
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&digest[..16]);
+    out
+}
+
+/// 88-byte transaction carrying 24B body + 4x16B per-validator split-verifier sender auth tags.
 ///
 /// Wire layout (little-endian):
 /// - `[0..4]`   `sender_id: u32`
 /// - `[4..8]`   `recipient_id: u32`
 /// - `[8..16]`  `amount: u64`
 /// - `[16..24]` `page_id: u64`
+/// - `[24..88]` `auth_tags: [[u8; 16]; 4]` (per-validator independent sender auth, C-26)
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CompactTx {
@@ -212,10 +277,13 @@ pub struct CompactTx {
     pub recipient_id: u32,
     pub amount: u64,
     pub page_id: u64,
+    pub auth_tags: [[u8; 16]; FAST_NUM_VALIDATORS],
 }
 
 impl CompactTx {
-    /// Construct a new 24-byte compact transaction.
+    /// Construct an unsigned `CompactTx` (`auth_tags = 0`).
+    /// Note: `IndexedLedger::stage_batch` strictly rejects unsigned transactions until signed
+    /// with per-validator sender auth keys (`sign_with_verifier_keys` / `cluster.sign_tx`).
     #[inline(always)]
     pub const fn new(sender_id: u32, recipient_id: u32, amount: u64, page_id: u64) -> Self {
         Self {
@@ -223,37 +291,91 @@ impl CompactTx {
             recipient_id,
             amount,
             page_id,
+            auth_tags: [[0u8; 16]; FAST_NUM_VALIDATORS],
         }
     }
 
-    /// Zero-allocation serialization into a fixed 24-byte array.
-    #[inline(always)]
-    pub const fn to_bytes(&self) -> [u8; COMPACT_TX_SIZE] {
-        let s = self.sender_id.to_le_bytes();
-        let r = self.recipient_id.to_le_bytes();
-        let a = self.amount.to_le_bytes();
-        let p = self.page_id.to_le_bytes();
-        [
-            s[0], s[1], s[2], s[3],
-            r[0], r[1], r[2], r[3],
-            a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7],
-            p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7],
-        ]
+    /// Construct a signed `CompactTx` authenticated independently to all 4 validators (C-26).
+    pub fn new_signed(
+        sender_id: u32,
+        recipient_id: u32,
+        amount: u64,
+        page_id: u64,
+        per_validator_sender_keys: &[[u8; 32]; FAST_NUM_VALIDATORS],
+    ) -> Self {
+        let mut tx = Self::new(sender_id, recipient_id, amount, page_id);
+        tx.sign_with_verifier_keys(per_validator_sender_keys);
+        tx
     }
 
-    /// Zero-allocation deserialization from a fixed 24-byte array.
+    /// Populate all 4 per-validator independent sender authorization tags (C-26).
+    pub fn sign_with_verifier_keys(
+        &mut self,
+        per_validator_sender_keys: &[[u8; 32]; FAST_NUM_VALIDATORS],
+    ) {
+        for (vid, key) in per_validator_sender_keys.iter().enumerate() {
+            self.auth_tags[vid] = compute_compact_tx_validator_auth(
+                vid as u32,
+                key,
+                self.sender_id,
+                self.recipient_id,
+                self.amount,
+                self.page_id,
+            );
+        }
+    }
+
+    /// Verify this transaction's sender authorization tag for `validator_id` in constant time.
+    #[inline]
+    pub fn verify_validator_auth(&self, validator_id: usize, sender_verifier_key: &[u8; 32]) -> bool {
+        if validator_id >= FAST_NUM_VALIDATORS {
+            return false;
+        }
+        let expected = compute_compact_tx_validator_auth(
+            validator_id as u32,
+            sender_verifier_key,
+            self.sender_id,
+            self.recipient_id,
+            self.amount,
+            self.page_id,
+        );
+        ct_eq_16(&expected, &self.auth_tags[validator_id])
+    }
+
+    /// Zero-allocation serialization into a fixed 88-byte array.
     #[inline(always)]
-    pub const fn from_bytes(b: &[u8; COMPACT_TX_SIZE]) -> Self {
+    pub fn to_bytes(&self) -> [u8; COMPACT_TX_SIZE] {
+        let mut out = [0u8; COMPACT_TX_SIZE];
+        out[0..4].copy_from_slice(&self.sender_id.to_le_bytes());
+        out[4..8].copy_from_slice(&self.recipient_id.to_le_bytes());
+        out[8..16].copy_from_slice(&self.amount.to_le_bytes());
+        out[16..24].copy_from_slice(&self.page_id.to_le_bytes());
+        for (i, tag) in self.auth_tags.iter().enumerate() {
+            let off = 24 + i * 16;
+            out[off..off + 16].copy_from_slice(tag);
+        }
+        out
+    }
+
+    /// Zero-allocation deserialization from a fixed 88-byte array.
+    #[inline(always)]
+    pub fn from_bytes(b: &[u8; COMPACT_TX_SIZE]) -> Self {
+        let mut auth_tags = [[0u8; 16]; FAST_NUM_VALIDATORS];
+        for (i, tag) in auth_tags.iter_mut().enumerate() {
+            let off = 24 + i * 16;
+            tag.copy_from_slice(&b[off..off + 16]);
+        }
         Self {
             sender_id: u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
             recipient_id: u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
             amount: u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]),
             page_id: u64::from_le_bytes([b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]]),
+            auth_tags,
         }
     }
 
-    /// Bijectively pack all 192 bits of this transaction into two canonical field elements
-    /// `(w0, w1)` strictly `< 2^120 < PRIME_P` for zero-copy Carter-Wegman polynomial hashing.
+    /// Bijectively pack all 192 body bits of this transaction into two canonical field elements
+    /// `(w0, w1)` strictly `< 2^120 < PRIME_P` for Carter-Wegman polynomial hashing.
     #[inline(always)]
     pub const fn to_field_words(&self) -> (u128, u128) {
         let w0 = (self.sender_id as u128)
@@ -262,6 +384,17 @@ impl CompactTx {
         let w1 = ((self.amount >> 56) as u128) | ((self.page_id as u128) << 8);
         (w0, w1)
     }
+
+    /// Pack all 64 bytes of `auth_tags` into eight canonical `< 2^64 < PRIME_P` field words.
+    #[inline(always)]
+    pub fn auth_field_words(&self) -> [u128; 8] {
+        let mut words = [0u128; 8];
+        for (i, tag) in self.auth_tags.iter().enumerate() {
+            words[i * 2] = u64::from_le_bytes(tag[0..8].try_into().unwrap()) as u128;
+            words[i * 2 + 1] = u64::from_le_bytes(tag[8..16].try_into().unwrap()) as u128;
+        }
+        words
+    }
 }
 
 // ============================================================================
@@ -269,31 +402,23 @@ impl CompactTx {
 // ============================================================================
 
 /// Per-round session key `(r, s)` over `F_(2^127 - 1)` for computing 64-bit BIP-152-style
-/// universal-hash transaction short IDs with **zero** SHA-256 or SipHash.
-///
-/// For any two distinct transactions, the probability that they collide under a fresh random
-/// `RoundShortIdKey` is at most `2 * 2^63 / (2^127 - 1) ~= 2^-63` (information-theoretic).
+/// universal-hash transaction short IDs.
 pub struct RoundShortIdKey {
     r: u128,
     s: u128,
 }
 
 impl RoundShortIdKey {
-    /// Sample a fresh OS-random per-round short-ID session key.
+    /// Sample a fresh OS-random per-round short-ID session key with non-zero `r` (M-13).
     pub fn generate() -> Self {
-        let mut elems = [0u128; 2];
-        fill_random_field_elems(&mut elems);
-        let key = Self {
-            r: elems[0],
-            s: elems[1],
-        };
-        zeroize_u128_slice(&mut elems);
-        key
+        let r = random_nonzero_field_elem();
+        let s = random_field_elem();
+        Self { r, s }
     }
 
-    /// Construct from raw canonical field elements `< PRIME_P`.
+    /// Construct from raw canonical field elements with `0 < r < PRIME_P` and `s < PRIME_P` (M-13).
     pub fn from_raw(r: u128, s: u128) -> Result<Self, FastEngineError> {
-        if r >= PRIME_P || s >= PRIME_P {
+        if r == 0 || r >= PRIME_P || s >= PRIME_P {
             return Err(FastEngineError::FieldElementOutOfRange);
         }
         Ok(Self { r, s })
@@ -307,13 +432,16 @@ impl RoundShortIdKey {
         }
     }
 
-    /// Compute the 64-bit Carter-Wegman universal-hash short ID for `tx` in 2 `mul_mod` calls.
+    /// Compute the 64-bit Carter-Wegman universal-hash short ID for `tx` (binding body + auth).
     #[inline(always)]
-    pub const fn short_id(&self, tx: &CompactTx) -> u64 {
+    pub fn short_id(&self, tx: &CompactTx) -> u64 {
         let (w0, w1) = tx.to_field_words();
-        let h1 = add_mod(mul_mod(w0, self.r), w1);
-        let h2 = add_mod(mul_mod(h1, self.r), self.s);
-        h2 as u64
+        let mut acc = add_mod(mul_mod(w0, self.r), w1);
+        for w in tx.auth_field_words() {
+            acc = add_mod(mul_mod(acc, self.r), w);
+        }
+        let h = add_mod(mul_mod(acc, self.r), self.s);
+        h as u64
     }
 }
 
@@ -333,19 +461,23 @@ pub struct FastCwKey {
 }
 
 impl FastCwKey {
-    /// Sample a fresh OS-random single-use Carter-Wegman key.
+    /// Sample a fresh OS-random single-use Carter-Wegman key with `r != 0` (C-01 / M-13).
     pub fn generate() -> Self {
-        let mut elems = [0u128; 2];
-        fill_random_field_elems(&mut elems);
-        let key = Self {
-            r: elems[0],
-            s: elems[1],
-        };
-        zeroize_u128_slice(&mut elems);
-        key
+        let r = random_nonzero_field_elem();
+        let s = random_field_elem();
+        Self { r, s }
     }
 
-    /// Generate `count` independent single-use keys in a single batched OS entropy read.
+    /// Construct from raw canonical field elements with `0 < r < PRIME_P` and `s < PRIME_P`.
+    pub fn from_raw(r: u128, s: u128) -> Result<Self, FastEngineError> {
+        if r == 0 || r >= PRIME_P || s >= PRIME_P {
+            return Err(FastEngineError::FieldElementOutOfRange);
+        }
+        Ok(Self { r, s })
+    }
+
+    /// Generate `count` independent single-use keys in a single batched OS entropy read,
+    /// guaranteeing every key satisfies `reduce(r) != 0` (C-01 / M-13).
     pub fn generate_batch(count: usize) -> Vec<Self> {
         let total_elems = count
             .checked_mul(2)
@@ -354,33 +486,37 @@ impl FastCwKey {
         fill_random_field_elems(&mut elems);
         let mut keys = Vec::with_capacity(count);
         for pair in elems.chunks_exact(2) {
-            keys.push(Self {
-                r: pair[0],
-                s: pair[1],
-            });
+            let r = if reduce(pair[0]) == 0 {
+                random_nonzero_field_elem()
+            } else {
+                pair[0]
+            };
+            keys.push(Self { r, s: pair[1] });
         }
         zeroize_u128_slice(&mut elems);
         keys
     }
 
-    /// Pre-share duplication strictly for trusted validator setup.
-    fn duplicate_for_preshare(&self) -> Self {
-        Self {
-            r: self.r,
-            s: self.s,
-        }
+    /// Generate one directed single-use key pair `(sender_key, receiver_key)` shared strictly
+    /// between one leader and one specific follower (C-26: never shared with other followers!).
+    pub fn generate_directed_pair() -> (Self, Self) {
+        let k = Self::generate();
+        let copy = Self { r: k.r, s: k.s };
+        (k, copy)
     }
 
-    /// Consume this single-use key to seal `prev_tag || height || view || len || txs`
-    /// with zero heap allocation and 2 `mul_mod` operations per transaction.
+    /// Consume this single-use key to seal `prev_tag || height || view || leader_id || len || txs`
+    /// with trailing `* r` before `+ s` so every message word (including the last) is blinded by `r`
+    /// (C-01).
     pub fn seal_batch_consume(
         self,
         prev_tag: &[u8; 16],
         height: u64,
         view: u64,
+        leader_id: u32,
         txs: &[CompactTx],
     ) -> [u8; 16] {
-        let r = self.r;
+        let mut r = self.r;
         let mut s = self.s;
         // Drop consumes and zeroizes `self.r` and `self.s`.
         drop(self);
@@ -391,23 +527,36 @@ impl FastCwKey {
         let mut acc = add_mod(mul_mod(prev_lo, r), prev_hi);
         acc = add_mod(mul_mod(acc, r), height as u128);
         acc = add_mod(mul_mod(acc, r), view as u128);
+        acc = add_mod(mul_mod(acc, r), leader_id as u128);
         acc = add_mod(mul_mod(acc, r), txs.len() as u128);
 
         for tx in txs {
             let (w0, w1) = tx.to_field_words();
             acc = add_mod(mul_mod(acc, r), w0);
             acc = add_mod(mul_mod(acc, r), w1);
+            for aw in tx.auth_field_words() {
+                acc = add_mod(mul_mod(acc, r), aw);
+            }
         }
 
-        let tag = add_mod(acc, s);
+        // C-01: Mandatory trailing `* r` before adding `s` prevents zero-key last-word forgery!
+        let tag = add_mod(mul_mod(acc, r), s);
+        zeroize_u128(&mut r);
         zeroize_u128(&mut acc);
         zeroize_u128(&mut s);
         tag.to_le_bytes()
     }
 
-    /// Consume this single-use key to authenticate a fixed 40-byte vote frame header + ciphertext.
-    fn mac_vote_consume(self, slot_id: u64, from: u32, to: u32, ct: &[u8; FAST_VOTE_PAYLOAD_LEN]) -> [u8; 16] {
-        let r = self.r;
+    /// Consume this single-use key to authenticate a fixed 40-byte vote frame header + ciphertext
+    /// with mandatory trailing `* r` before `+ s` (C-01).
+    fn mac_vote_consume(
+        self,
+        slot_id: u64,
+        from: u32,
+        to: u32,
+        ct: &[u8; FAST_VOTE_PAYLOAD_LEN],
+    ) -> [u8; 16] {
+        let mut r = self.r;
         let mut s = self.s;
         drop(self);
 
@@ -420,7 +569,9 @@ impl FastCwKey {
             let w = u64::from_le_bytes(chunk.try_into().unwrap()) as u128;
             acc = add_mod(mul_mod(acc, r), w);
         }
-        let tag = add_mod(acc, s);
+        // C-01: Mandatory trailing `* r` prevents zero-key ciphertext-malleability MAC forgery!
+        let tag = add_mod(mul_mod(acc, r), s);
+        zeroize_u128(&mut r);
         zeroize_u128(&mut acc);
         zeroize_u128(&mut s);
         tag.to_le_bytes()
@@ -573,40 +724,58 @@ impl CompactBatchProposal {
     }
 }
 
-/// High-speed O(1)-indexed transaction mempool supporting BIP-152-style compact batch relay
-/// using per-round Carter-Wegman universal-hash 64-bit short IDs.
+/// High-speed bounded, collision-safe mempool supporting BIP-152-style compact batch relay
+/// using per-round Carter-Wegman universal-hash 64-bit short IDs (M-13).
 pub struct FastMempool {
     round_key: RoundShortIdKey,
-    by_short_id: HashMap<u64, CompactTx>,
+    by_short_id: HashMap<u64, Vec<CompactTx>>,
+    total_txs: usize,
+    max_txs: usize,
 }
 
 impl FastMempool {
-    /// Create a new mempool indexed under `round_key`.
+    /// Create a new mempool indexed under `round_key` with default `MAX_FAST_MEMPOOL_TXS` cap.
     pub fn new(round_key: RoundShortIdKey) -> Self {
         Self {
             round_key,
             by_short_id: HashMap::new(),
+            total_txs: 0,
+            max_txs: MAX_FAST_MEMPOOL_TXS,
         }
     }
 
-    /// Create a new mempool pre-sized for `capacity` pending transactions.
+    /// Create a new mempool pre-sized for `capacity` pending transactions (capped at `MAX_FAST_MEMPOOL_TXS`).
     pub fn with_capacity(round_key: RoundShortIdKey, capacity: usize) -> Self {
+        let cap = capacity.min(MAX_FAST_MEMPOOL_TXS);
         Self {
             round_key,
-            by_short_id: HashMap::with_capacity(capacity),
+            by_short_id: HashMap::with_capacity(cap),
+            total_txs: 0,
+            max_txs: MAX_FAST_MEMPOOL_TXS,
+        }
+    }
+
+    /// Create a new mempool with an explicit maximum pending transaction cap (M-13).
+    pub fn with_max_txs(round_key: RoundShortIdKey, max_txs: usize) -> Self {
+        let cap = max_txs.max(1).min(MAX_FAST_MEMPOOL_TXS);
+        Self {
+            round_key,
+            by_short_id: HashMap::with_capacity(cap.min(4096)),
+            total_txs: 0,
+            max_txs: cap,
         }
     }
 
     /// Number of pending transactions currently indexed in the mempool.
     #[inline]
     pub fn len(&self) -> usize {
-        self.by_short_id.len()
+        self.total_txs
     }
 
     /// Whether the mempool is empty.
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.by_short_id.is_empty()
+        self.total_txs == 0
     }
 
     /// Compute the current round's 64-bit universal-hash short ID for `tx`.
@@ -615,8 +784,31 @@ impl FastMempool {
         self.round_key.short_id(tx)
     }
 
+    fn insert_bucketed(&mut self, sid: u64, tx: CompactTx) -> Result<(), FastEngineError> {
+        let bucket = self.by_short_id.entry(sid).or_default();
+        if bucket.contains(&tx) {
+            return Ok(());
+        }
+        if self.total_txs >= self.max_txs {
+            if bucket.is_empty() {
+                self.by_short_id.remove(&sid);
+            }
+            return Err(FastEngineError::InvalidParameters(
+                "fast mempool capacity exceeded",
+            ));
+        }
+        if bucket.len() >= MAX_SHORT_ID_BUCKET_DEPTH {
+            return Err(FastEngineError::InvalidParameters(
+                "fast mempool short-ID collision bucket full",
+            ));
+        }
+        bucket.push(tx);
+        self.total_txs += 1;
+        Ok(())
+    }
+
     /// Admit and index a single transaction in O(1), returning its 64-bit short ID.
-    /// Performs cheap context-free mempool admission checks (mirroring Bitcoin Core `AcceptToMemoryPool`).
+    /// Enforces `max_txs` capacity cap and collision-safe bucketing without silent overwrite (M-13).
     #[inline]
     pub fn insert(&mut self, tx: CompactTx) -> Result<u64, FastEngineError> {
         if tx.amount == 0 {
@@ -638,13 +830,14 @@ impl FastMempool {
             });
         }
         let sid = self.round_key.short_id(&tx);
-        self.by_short_id.insert(sid, tx);
+        self.insert_bucketed(sid, tx)?;
         Ok(sid)
     }
 
     /// Admit and index a slice of transactions in O(N), returning their 64-bit short IDs.
     pub fn insert_batch(&mut self, txs: &[CompactTx]) -> Result<Vec<u64>, FastEngineError> {
-        self.by_short_id.reserve(txs.len());
+        let reserve_n = txs.len().min(self.max_txs.saturating_sub(self.total_txs));
+        self.by_short_id.reserve(reserve_n);
         let mut sids = Vec::with_capacity(txs.len());
         for (i, &tx) in txs.iter().enumerate() {
             if tx.amount == 0 || tx.sender_id == tx.recipient_id || tx.page_id == 0 {
@@ -654,39 +847,62 @@ impl FastMempool {
                 });
             }
             let sid = self.round_key.short_id(&tx);
-            self.by_short_id.insert(sid, tx);
+            self.insert_bucketed(sid, tx)?;
             sids.push(sid);
         }
         Ok(sids)
     }
 
-    /// O(1) lookup by 64-bit short ID.
+    /// O(1) lookup by 64-bit short ID. Returns `Some(tx)` only when unambiguous (bucket len == 1),
+    /// preventing silent corruption on 64-bit short-ID collisions (M-13).
     #[inline(always)]
     pub fn get(&self, short_id: u64) -> Option<CompactTx> {
-        self.by_short_id.get(&short_id).copied()
+        let bucket = self.by_short_id.get(&short_id)?;
+        if bucket.len() == 1 {
+            Some(bucket[0])
+        } else {
+            None
+        }
+    }
+
+    /// Read all transactions sharing `short_id` (for collision inspection).
+    #[inline]
+    pub fn get_bucket(&self, short_id: u64) -> Option<&[CompactTx]> {
+        self.by_short_id.get(&short_id).map(Vec::as_slice)
     }
 
     /// Rotate to a fresh per-round Carter-Wegman session key, re-indexing all remaining
-    /// mempool transactions in O(M).
+    /// mempool transactions in O(M) without losing colliding entries.
     pub fn rotate_round_key(&mut self, new_key: RoundShortIdKey) {
-        let mut next_map = HashMap::with_capacity(self.by_short_id.len());
-        for (_, tx) in self.by_short_id.drain() {
-            let sid = new_key.short_id(&tx);
-            next_map.insert(sid, tx);
+        let mut next_map: HashMap<u64, Vec<CompactTx>> =
+            HashMap::with_capacity(self.by_short_id.len());
+        let mut count = 0usize;
+        for (_, bucket) in self.by_short_id.drain() {
+            for tx in bucket {
+                let sid = new_key.short_id(&tx);
+                let dst = next_map.entry(sid).or_default();
+                if !dst.contains(&tx) && dst.len() < MAX_SHORT_ID_BUCKET_DEPTH {
+                    dst.push(tx);
+                    count += 1;
+                }
+            }
         }
         self.round_key = new_key;
         self.by_short_id = next_map;
+        self.total_txs = count;
     }
 
     /// Evict committed transactions by their short IDs after block finalization.
     pub fn evict_short_ids(&mut self, short_ids: &[u64]) {
         for &sid in short_ids {
-            self.by_short_id.remove(&sid);
+            if let Some(removed) = self.by_short_id.remove(&sid) {
+                self.total_txs = self.total_txs.saturating_sub(removed.len());
+            }
         }
     }
 
     /// Build a [`CompactBatchProposal`] from an ordered transaction slice and a single-use
-    /// Carter-Wegman sealing key.
+    /// Carter-Wegman sealing key (binding `leader_id`, C-01).
     pub fn build_compact_proposal(
         &self,
         height: u64,
@@ -696,7 +912,7 @@ impl FastMempool {
         txs: &[CompactTx],
         seal_key: FastCwKey,
     ) -> CompactBatchProposal {
-        let block_tag = seal_key.seal_batch_consume(&prev_tag, height, view, txs);
+        let block_tag = seal_key.seal_batch_consume(&prev_tag, height, view, leader_id, txs);
         let mut short_ids = Vec::with_capacity(txs.len());
         for tx in txs {
             short_ids.push(self.round_key.short_id(tx));
@@ -714,8 +930,9 @@ impl FastMempool {
 
     /// Reconstruct a full transaction batch in O(N) from a [`CompactBatchProposal`].
     ///
-    /// Returns `Ok(txs)` when every short ID hits the local mempool, or `Err(missing_indices)`
-    /// listing the exact batch slots requiring a BIP-152 `getblocktxn` round-trip.
+    /// Returns `Ok(())` when every short ID resolves unambiguously in the local mempool, or
+    /// `Err(missing_indices)` listing the exact batch slots requiring a BIP-152 `getblocktxn`
+    /// round-trip (including any 64-bit short-ID collision bucket with `len > 1`, M-13).
     pub fn reconstruct_batch(
         &self,
         proposal: &CompactBatchProposal,
@@ -734,7 +951,7 @@ impl FastMempool {
         if proposal.prefilled_txs.is_empty() {
             let mut missing = Vec::new();
             for (idx, &sid) in proposal.short_ids.iter().enumerate() {
-                if let Some(&tx) = self.by_short_id.get(&sid) {
+                if let Some(tx) = self.get(sid) {
                     out.push(tx);
                 } else {
                     missing.push(idx);
@@ -763,7 +980,7 @@ impl FastMempool {
                     continue;
                 }
                 if let Some(&sid) = sid_iter.next() {
-                    if let Some(&tx) = self.by_short_id.get(&sid) {
+                    if let Some(tx) = self.get(sid) {
                         *slot = Some(tx);
                     } else {
                         missing.push(idx);
@@ -782,6 +999,28 @@ impl FastMempool {
         }
     }
 
+    /// Map a batch slot index from [`reconstruct_batch`] to its corresponding `short_id` in
+    /// `proposal.short_ids`, accounting for any `prefilled_txs` placed before `batch_idx` (M-13).
+    pub fn short_id_for_missing_batch_index(
+        proposal: &CompactBatchProposal,
+        batch_idx: usize,
+    ) -> Option<u64> {
+        let prefilled_before = proposal
+            .prefilled_txs
+            .iter()
+            .filter(|&&(pidx, _)| (pidx as usize) < batch_idx)
+            .count();
+        let is_prefilled = proposal
+            .prefilled_txs
+            .iter()
+            .any(|&(pidx, _)| (pidx as usize) == batch_idx);
+        if is_prefilled {
+            return None;
+        }
+        let sid_pos = batch_idx.checked_sub(prefilled_before)?;
+        proposal.short_ids.get(sid_pos).copied()
+    }
+
     /// Complete batch reconstruction by patching missing indices fetched via `blocktxn` fallback.
     pub fn patch_missing_txs(
         &mut self,
@@ -796,7 +1035,7 @@ impl FastMempool {
             }
             buf[idx] = tx;
             let sid = self.round_key.short_id(&tx);
-            self.by_short_id.insert(sid, tx);
+            let _ = self.insert_bucketed(sid, tx);
         }
         Ok(())
     }
@@ -806,34 +1045,84 @@ impl FastMempool {
 // 3. O(1) Flat `IndexedLedger` (Bitcoin Core CCoinsViewCache + Solana Flat Arrays)
 // ============================================================================
 
-/// O(1) flat indexed ledger state eliminating `BTreeMap` O(log N) pointer chasing and unbounded
-/// `HashSet` replay sets.
-///
-/// Uses contiguous `Vec<u64>` tables indexed directly by `account_id as usize` plus a
-/// pre-allocated undo-log rollback buffer (analogous to Bitcoin Core's `CCoinsViewCache`
-/// dirty overlay) so atomic batch validation + commit runs in a single L1-cache-hot pass
-/// with **zero heap allocations**.
+/// O(1) flat indexed ledger state with per-validator independent sender authorization keys (C-26).
 #[derive(Debug, Clone)]
 pub struct IndexedLedger {
     pub height: u64,
     pub tip_tag: [u8; 16],
+    verifier_id: usize,
     balances: Vec<u64>,
     last_page_id: Vec<u64>,
+    /// Per-account verifier secret held strictly by this validator (`verifier_id`).
+    sender_auth_keys: Vec<[u8; 32]>,
     /// Reusable LIFO undo log `(account_id, prev_balance, prev_page_id)` for atomic rollback.
     undo_log: Vec<(u32, u64, u64)>,
 }
 
 impl IndexedLedger {
-    /// Initialize a flat indexed ledger with `initial_balances[account_id]`.
+    /// Initialize a standalone flat indexed ledger (validator 0) with fresh OS-random per-account
+    /// sender auth keys.
     pub fn new(initial_balances: Vec<u64>) -> Self {
+        let n = initial_balances.len();
+        let mut keys = vec![[0u8; 32]; n];
+        let mut raw = vec![0u8; n.saturating_mul(32)];
+        if !raw.is_empty() {
+            fill_os_random(&mut raw);
+            for (i, k) in keys.iter_mut().enumerate() {
+                k.copy_from_slice(&raw[i * 32..(i + 1) * 32]);
+            }
+            zeroize_slice(&mut raw);
+        }
+        Self::new_for_validator(0, initial_balances, keys)
+    }
+
+    /// Initialize a validator-isolated flat indexed ledger with this validator's independent
+    /// per-account sender verifier keys (C-26).
+    pub fn new_for_validator(
+        verifier_id: usize,
+        initial_balances: Vec<u64>,
+        sender_auth_keys: Vec<[u8; 32]>,
+    ) -> Self {
+        assert!(
+            verifier_id < FAST_NUM_VALIDATORS,
+            "verifier_id out of range"
+        );
+        assert_eq!(
+            initial_balances.len(),
+            sender_auth_keys.len(),
+            "sender_auth_keys length must match initial_balances"
+        );
         let n = initial_balances.len();
         Self {
             height: 0,
             tip_tag: FAST_GENESIS_TAG,
+            verifier_id,
             balances: initial_balances,
             last_page_id: vec![0u64; n],
+            sender_auth_keys,
             undo_log: Vec::with_capacity(4096),
         }
+    }
+
+    /// Sign `tx` for this ledger's `verifier_id` (helper for single-ledger tests).
+    pub fn sign_tx_for_self(&self, tx: &mut CompactTx) -> Result<(), FastEngineError> {
+        let s = tx.sender_id as usize;
+        let key = self
+            .sender_auth_keys
+            .get(s)
+            .ok_or(FastEngineError::AccountOutOfRange {
+                account_id: tx.sender_id,
+                max_accounts: self.balances.len(),
+            })?;
+        tx.auth_tags[self.verifier_id] = compute_compact_tx_validator_auth(
+            self.verifier_id as u32,
+            key,
+            tx.sender_id,
+            tx.recipient_id,
+            tx.amount,
+            tx.page_id,
+        );
+        Ok(())
     }
 
     /// Total number of accounts allocated in the flat table.
@@ -943,6 +1232,15 @@ impl IndexedLedger {
                 });
             }
 
+            // C-26: Strictly verify per-sender independent authorization BEFORE state checks/mutation!
+            if !tx.verify_validator_auth(self.verifier_id, &self.sender_auth_keys[s]) {
+                self.rollback_undo_log();
+                return Err(FastEngineError::InvalidTx {
+                    index,
+                    reason: "invalid per-sender authorization",
+                });
+            }
+
             let old_s_page = self.last_page_id[s];
             if tx.page_id <= old_s_page {
                 self.rollback_undo_log();
@@ -1038,43 +1336,54 @@ struct FastLinkDeck {
 
 impl FastLinkDeck {
     fn create_pair(count: usize) -> (Self, Self) {
-        let mut out_slots = Vec::with_capacity(count);
-        let mut in_slots = Vec::with_capacity(count);
-        let cw_keys = FastCwKey::generate_batch(count);
-        let pad_bytes = count
+        let mut out_deck = Self {
+            slots: Vec::with_capacity(count),
+            next_send_idx: 0,
+        };
+        let mut in_deck = Self {
+            slots: Vec::with_capacity(count),
+            next_send_idx: 0,
+        };
+        Self::replenish_pair(&mut out_deck, &mut in_deck, count);
+        (out_deck, in_deck)
+    }
+
+    /// Replenish a directed pairwise OTP+CW vote deck pair with `extra` fresh single-use slots
+    /// (H-07: prevents vote deck exhaustion across > 4 view changes).
+    fn replenish_pair(out_deck: &mut Self, in_deck: &mut Self, extra: usize) {
+        if extra == 0 {
+            return;
+        }
+        let pad_bytes = extra
             .checked_mul(FAST_VOTE_PAYLOAD_LEN)
             .expect("FastLinkDeck pad buffer overflow");
         let mut pads = vec![0u8; pad_bytes];
         fill_os_random(&mut pads);
 
-        for (i, cw_a) in cw_keys.into_iter().enumerate() {
-            let cw_b = cw_a.duplicate_for_preshare();
+        out_deck.slots.reserve(extra);
+        in_deck.slots.reserve(extra);
+        for i in 0..extra {
+            let (cw_a, cw_b) = FastCwKey::generate_directed_pair();
             let mut pad = [0u8; FAST_VOTE_PAYLOAD_LEN];
             pad.copy_from_slice(
                 &pads[i * FAST_VOTE_PAYLOAD_LEN..(i + 1) * FAST_VOTE_PAYLOAD_LEN],
             );
-            out_slots.push(Some(FastLinkSlot {
+            out_deck.slots.push(Some(FastLinkSlot {
                 otp_pad: FastOtpPad(pad),
                 cw_key: cw_a,
             }));
-            in_slots.push(Some(FastLinkSlot {
+            in_deck.slots.push(Some(FastLinkSlot {
                 otp_pad: FastOtpPad(pad),
                 cw_key: cw_b,
             }));
             zeroize_slice(&mut pad);
         }
         zeroize_slice(&mut pads);
+    }
 
-        (
-            Self {
-                slots: out_slots,
-                next_send_idx: 0,
-            },
-            Self {
-                slots: in_slots,
-                next_send_idx: 0,
-            },
-        )
+    #[inline]
+    fn remaining_send_slots(&self) -> usize {
+        self.slots.len().saturating_sub(self.next_send_idx)
     }
 
     fn seal_vote(
@@ -1214,8 +1523,9 @@ pub struct FastBlockCert {
     pub commit_quorum: usize,
 }
 
-/// Maximum supported view changes per block height (each `(height, view)` has its own single-use seal key).
-const VIEWS_PER_HEIGHT: usize = 4;
+/// Initial pre-allocated view keys per block height; additional views are provisioned dynamically
+/// on demand so failed batches never permanently brick the cluster (H-07).
+const INITIAL_VIEWS_PER_HEIGHT: usize = 4;
 
 /// Independent validator state inside [`FastExpressCluster`].
 struct FastValidator {
@@ -1224,21 +1534,27 @@ struct FastValidator {
     mempool: FastMempool,
     /// Pre-allocated scratch buffer for compact batch reconstruction (zero per-round allocs).
     tx_scratch: Vec<CompactTx>,
-    /// Dedicated single-use Carter-Wegman block sealing keys indexed by `(height - 1) * VIEWS_PER_HEIGHT + view`.
-    seal_keys: Vec<Option<FastCwKey>>,
+    /// Directed outbound single-use CW block sealing keys `(height, view) -> [peer_key; 4]`.
+    /// ONLY the designated leader for `(height, view)` holds these keys (C-26).
+    out_seal_keys: HashMap<(u64, u64), [Option<FastCwKey>; FAST_NUM_VALIDATORS]>,
+    /// Directed inbound single-use CW block verification keys `(height, view) -> key_from_leader`.
+    /// Each follower holds ONLY its own private `(leader -> self)` key (C-26).
+    in_seal_keys: HashMap<(u64, u64), FastCwKey>,
     /// Directed pairwise outbound OTP+CW vote decks (index = peer validator id).
     outbound: [Option<FastLinkDeck>; FAST_NUM_VALIDATORS],
     /// Directed pairwise inbound OTP+CW vote decks (index = peer validator id).
     inbound: [Option<FastLinkDeck>; FAST_NUM_VALIDATORS],
 }
 
-/// High-throughput 4-validator (`N = 4, f = 1, quorum = 3`) 2-phase batched BFT cluster.
+/// In-process shared-memory 4-validator (`N = 4, f = 1, quorum = 3`) 2-phase batched BFT cluster.
 ///
 /// Combines:
-/// - **BIP-152 Compact Batch Relay** (`FastMempool` + 8-byte universal-hash short IDs),
+/// - **Per-Sender Split-Verifier Transaction Auth** (independent per-validator keys, C-26),
+/// - **Directed Per-(Leader, Follower) CW Block Seals** (zero shared `master_seals`, C-26),
+/// - **BIP-152 Compact Batch Relay** (`FastMempool` + bounded collision-safe 8-byte short IDs, M-13),
 /// - **O(1) Flat `IndexedLedger`** with zero-alloc undo-log staging/rollback,
-/// - **Parallel Multi-Core Validation & Sealing** across all 4 validators via `std::thread::scope`,
-/// - **O(1) Pairwise OTP+CW Vote Decks** for full Prepare + Commit 2-phase BFT finality.
+/// - **Replenishable View-Change Keys** (no permanent `VIEWS_PER_HEIGHT = 4` bricking, H-07),
+/// - **O(1) Pairwise OTP+CW Vote Decks** for Prepare + Commit 2-phase BFT finality.
 pub struct FastExpressCluster {
     validators: [FastValidator; FAST_NUM_VALIDATORS],
     provisioned_blocks: usize,
@@ -1246,15 +1562,17 @@ pub struct FastExpressCluster {
 }
 
 impl FastExpressCluster {
-    /// Provision a 4-validator `FastExpressCluster` with `initial_balances` and single-use key
-    /// capacity for `max_blocks` BFT heights (with up to 4 view-change keys per height).
+    /// Provision an in-process 4-validator `FastExpressCluster` with `initial_balances` and
+    /// initial single-use key capacity for `max_blocks` BFT heights.
     pub fn new(initial_balances: Vec<u64>, max_blocks: usize) -> Self {
         let round_key = RoundShortIdKey::generate();
-        let total_seal_keys = max_blocks.saturating_mul(VIEWS_PER_HEIGHT).max(VIEWS_PER_HEIGHT);
-        let master_seals = FastCwKey::generate_batch(total_seal_keys);
+        let num_accounts = initial_balances.len();
+        let total_rounds = max_blocks
+            .saturating_mul(INITIAL_VIEWS_PER_HEIGHT)
+            .max(INITIAL_VIEWS_PER_HEIGHT);
 
         // Pre-share pairwise OTP+CW vote decks (2 vote frames per peer per round: Prepare + Commit).
-        let slots_per_link = total_seal_keys.saturating_mul(2).max(16);
+        let slots_per_link = total_rounds.saturating_mul(2).max(16);
         let mut out_decks: Vec<[Option<FastLinkDeck>; FAST_NUM_VALIDATORS]> =
             (0..FAST_NUM_VALIDATORS).map(|_| [None, None, None, None]).collect();
         let mut in_decks: Vec<[Option<FastLinkDeck>; FAST_NUM_VALIDATORS]> =
@@ -1271,22 +1589,33 @@ impl FastExpressCluster {
             }
         }
 
+        // C-26: Provision strictly independent per-validator per-account sender verifier keys!
         let mut validators_vec = Vec::with_capacity(FAST_NUM_VALIDATORS);
         for (id, (outbound, inbound)) in out_decks
             .into_iter()
             .zip(in_decks.into_iter())
             .enumerate()
         {
-            let seal_keys: Vec<Option<FastCwKey>> = master_seals
-                .iter()
-                .map(|k| Some(k.duplicate_for_preshare()))
-                .collect();
+            let mut per_acct_keys = vec![[0u8; 32]; num_accounts];
+            let mut raw = vec![0u8; num_accounts.saturating_mul(32)];
+            if !raw.is_empty() {
+                fill_os_random(&mut raw);
+                for (a, dst) in per_acct_keys.iter_mut().enumerate() {
+                    dst.copy_from_slice(&raw[a * 32..(a + 1) * 32]);
+                }
+                zeroize_slice(&mut raw);
+            }
             validators_vec.push(FastValidator {
                 id: id as u32,
-                ledger: IndexedLedger::new(initial_balances.clone()),
+                ledger: IndexedLedger::new_for_validator(
+                    id,
+                    initial_balances.clone(),
+                    per_acct_keys,
+                ),
                 mempool: FastMempool::new(round_key.duplicate_for_round()),
                 tx_scratch: Vec::with_capacity(4096),
-                seal_keys,
+                out_seal_keys: HashMap::with_capacity(total_rounds / 2),
+                in_seal_keys: HashMap::with_capacity(total_rounds),
                 outbound,
                 inbound,
             });
@@ -1296,11 +1625,102 @@ impl FastExpressCluster {
             .try_into()
             .unwrap_or_else(|_| panic!("expected exactly 4 validators"));
 
-        Self {
+        let mut cluster = Self {
             validators,
             provisioned_blocks: max_blocks,
             current_view: 0,
+        };
+        for h in 1..=(max_blocks.max(1) as u64) {
+            for v in 0..(INITIAL_VIEWS_PER_HEIGHT as u64) {
+                cluster.provision_directed_round_seal_keys(h, v);
+            }
         }
+        cluster
+    }
+
+    /// Provision 3 independent directed `(leader -> follower)` CW sealing key pairs for `(height, view)`.
+    /// No follower ever receives the key for any other follower (C-26).
+    fn provision_directed_round_seal_keys(&mut self, height: u64, view: u64) {
+        let leader_id =
+            (((height as u128) + (view as u128)) % (FAST_NUM_VALIDATORS as u128)) as usize;
+        if self.validators[leader_id]
+            .out_seal_keys
+            .contains_key(&(height, view))
+        {
+            return;
+        }
+        let mut leader_out: [Option<FastCwKey>; FAST_NUM_VALIDATORS] = [None, None, None, None];
+        for peer in 0..FAST_NUM_VALIDATORS {
+            if peer == leader_id {
+                continue;
+            }
+            let (l_key, f_key) = FastCwKey::generate_directed_pair();
+            leader_out[peer] = Some(l_key);
+            self.validators[peer]
+                .in_seal_keys
+                .insert((height, view), f_key);
+        }
+        self.validators[leader_id]
+            .out_seal_keys
+            .insert((height, view), leader_out);
+    }
+
+    /// Ensure both directed block seal keys for `(height, view)` and pairwise vote deck slots are
+    /// provisioned so arbitrary view changes never brick the cluster (H-07).
+    fn ensure_keys_for_round(&mut self, height: u64, view: u64) {
+        self.provision_directed_round_seal_keys(height, view);
+        for from in 0..FAST_NUM_VALIDATORS {
+            for to in 0..FAST_NUM_VALIDATORS {
+                if from == to {
+                    continue;
+                }
+                let need_refill = self.validators[from].outbound[to]
+                    .as_ref()
+                    .is_some_and(|d| d.remaining_send_slots() < 4);
+                if need_refill {
+                    let (lo, hi) = if from < to {
+                        let (left, right) = self.validators.split_at_mut(to);
+                        (
+                            left[from].outbound[to].as_mut(),
+                            right[0].inbound[from].as_mut(),
+                        )
+                    } else {
+                        let (left, right) = self.validators.split_at_mut(from);
+                        (
+                            right[0].outbound[to].as_mut(),
+                            left[to].inbound[from].as_mut(),
+                        )
+                    };
+                    if let (Some(out_d), Some(in_d)) = (lo, hi) {
+                        FastLinkDeck::replenish_pair(out_d, in_d, 32);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Sign a `CompactTx` using the sender's per-validator independent auth keys (C-26).
+    pub fn sign_tx(&self, tx: &mut CompactTx) -> Result<(), FastEngineError> {
+        let s = tx.sender_id as usize;
+        let max_accounts = self.validators[0].ledger.num_accounts();
+        if s >= max_accounts {
+            return Err(FastEngineError::AccountOutOfRange {
+                account_id: tx.sender_id,
+                max_accounts,
+            });
+        }
+        let keys: [[u8; 32]; FAST_NUM_VALIDATORS] =
+            std::array::from_fn(|vid| self.validators[vid].ledger.sender_auth_keys[s]);
+        tx.sign_with_verifier_keys(&keys);
+        Ok(())
+    }
+
+    /// Sign a slice of `CompactTx`s with their respective per-validator sender auth keys (C-26).
+    pub fn sign_txs(&self, txs: &mut [CompactTx]) -> Result<(), FastEngineError> {
+        for tx in txs.iter_mut() {
+            self.sign_tx(tx)?;
+        }
+        Ok(())
     }
 
     /// Current committed block height (identical across all 4 honest validators).
@@ -1315,6 +1735,12 @@ impl FastExpressCluster {
         self.validators[0].ledger.tip_tag
     }
 
+    /// Current view counter for the next uncommitted height.
+    #[inline]
+    pub fn current_view(&self) -> u64 {
+        self.current_view
+    }
+
     /// Read-only view of validator `id`'s flat [`IndexedLedger`].
     #[inline]
     pub fn validator_ledger(&self, validator_id: usize) -> &IndexedLedger {
@@ -1327,7 +1753,7 @@ impl FastExpressCluster {
         &self.validators[validator_id].mempool
     }
 
-    /// Total number of blocks for which single-use sealing/vote keys were provisioned.
+    /// Total number of blocks initially provisioned.
     #[inline]
     pub fn provisioned_blocks(&self) -> usize {
         self.provisioned_blocks
@@ -1346,13 +1772,18 @@ impl FastExpressCluster {
         Ok(first_sids)
     }
 
+    /// Adversarial test helper: verify whether follower `forger_id` (`!= leader_id`) can forge a
+    /// leader block seal accepted by another honest follower `victim_id` for `(height, view)`.
+    /// Under directed per-(leader, follower) keys (C-26), `forger_id` has NO outbound key for
+    /// `(height, view)` and holds a completely independent key from `victim_id`.
+    pub fn follower_has_outbound_seal_key(&self, validator_id: usize, height: u64, view: u64) -> bool {
+        self.validators[validator_id]
+            .out_seal_keys
+            .contains_key(&(height, view))
+    }
+
     /// Execute a full 2-phase BFT round (PrePrepare -> Prepare -> Commit) for `txs` across all
     /// 4 validators in parallel via `std::thread::scope`.
-    ///
-    /// - Single-use Carter-Wegman block sealing & verification across all 4 validators.
-    /// - Atomic flat `IndexedLedger` staging with automatic rollback across all 4 validators on any
-    ///   invalid transaction (overdraft, replayed/non-monotonic `page_id`, zero amount, etc.).
-    /// - Full pairwise OTP-encrypted, Carter-Wegman-authenticated Prepare and Commit vote frames.
     pub fn commit_batch(&mut self, txs: &[CompactTx]) -> Result<FastBlockCert, FastEngineError> {
         let height = self.validators[0]
             .ledger
@@ -1363,24 +1794,40 @@ impl FastExpressCluster {
                 got_height: u64::MAX,
             })?;
         let view = self.current_view;
-        let leader_id = (((height as u128) + (view as u128)) % (FAST_NUM_VALIDATORS as u128)) as usize;
+        let leader_id =
+            (((height as u128) + (view as u128)) % (FAST_NUM_VALIDATORS as u128)) as usize;
         let prev_tag = self.validators[0].ledger.tip_tag;
-        if (view as usize) >= VIEWS_PER_HEIGHT {
-            return Err(FastEngineError::MissingBlockSealKey { height });
-        }
-        let key_idx = usize::try_from(height - 1)
-            .ok()
-            .and_then(|h| h.checked_mul(VIEWS_PER_HEIGHT))
-            .and_then(|v| v.checked_add(view as usize))
-            .ok_or(FastEngineError::MissingBlockSealKey { height })?;
 
-        // Stage 1: Leader consumes its dedicated single-use sealing key and seals the batch.
-        let leader_seal_key = self.validators[leader_id]
-            .seal_keys
-            .get_mut(key_idx)
-            .and_then(Option::take)
+        // H-07: Pre-validate locally on leader BEFORE consuming view keys/advancing view!
+        if let Err(e) = self.validators[leader_id]
+            .ledger
+            .stage_batch(height, &prev_tag, txs)
+        {
+            self.validators[leader_id].ledger.abort_staged();
+            return Err(e);
+        }
+        self.validators[leader_id].ledger.abort_staged();
+
+        // H-07: Dynamically replenish directed seal & vote keys for any `(height, view)`.
+        self.ensure_keys_for_round(height, view);
+
+        // Stage 1 (C-26): Leader computes deterministic public block_tag + 3 independent directed
+        // CW seals (one per follower) so NO follower can forge a proposal to any other follower.
+        let leader_out = self.validators[leader_id]
+            .out_seal_keys
+            .remove(&(height, view))
             .ok_or(FastEngineError::MissingBlockSealKey { height })?;
-        let block_tag = leader_seal_key.seal_batch_consume(&prev_tag, height, view, txs);
+        let block_tag =
+            compute_fast_public_block_tag(&prev_tag, height, view, leader_id as u32, txs);
+        let mut peer_seals = [[0u8; 16]; FAST_NUM_VALIDATORS];
+        for (peer, key_opt) in leader_out.into_iter().enumerate() {
+            if peer == leader_id {
+                continue;
+            }
+            let key = key_opt.ok_or(FastEngineError::MissingBlockSealKey { height })?;
+            peer_seals[peer] =
+                key.seal_batch_consume(&prev_tag, height, view, leader_id as u32, txs);
+        }
 
         let res = self.run_parallel_bft_phases(
             height,
@@ -1388,6 +1835,7 @@ impl FastExpressCluster {
             leader_id,
             prev_tag,
             block_tag,
+            peer_seals,
             None,
             Some(txs),
         );
@@ -1403,10 +1851,56 @@ impl FastExpressCluster {
         }
     }
 
-    /// Execute a full 2-phase BFT round using **BIP-152 Compact Batch Relay**:
-    /// the leader broadcasts only a [`CompactBatchProposal`] (8-byte universal-hash short IDs),
-    /// and all followers reconstruct the full `CompactTx` batch from their local [`FastMempool`]
-    /// in O(N) in parallel across CPU cores before verifying the CW seal and voting.
+    /// Adversarial helper forcing a forged directed block seal from the leader to test view-change
+    /// resilience across arbitrarily many (> 4) failed views (H-07) and seal rejection (C-01/C-26).
+    pub fn commit_batch_with_forged_seal(
+        &mut self,
+        txs: &[CompactTx],
+        forged_peer_seal: [u8; 16],
+    ) -> Result<FastBlockCert, FastEngineError> {
+        let height = self.validators[0]
+            .ledger
+            .height
+            .checked_add(1)
+            .ok_or(FastEngineError::ChainLinkMismatch {
+                expected_height: u64::MAX,
+                got_height: u64::MAX,
+            })?;
+        let view = self.current_view;
+        let leader_id =
+            (((height as u128) + (view as u128)) % (FAST_NUM_VALIDATORS as u128)) as usize;
+        let prev_tag = self.validators[0].ledger.tip_tag;
+        self.ensure_keys_for_round(height, view);
+        let _ = self.validators[leader_id]
+            .out_seal_keys
+            .remove(&(height, view));
+        let block_tag =
+            compute_fast_public_block_tag(&prev_tag, height, view, leader_id as u32, txs);
+        let peer_seals = [forged_peer_seal; FAST_NUM_VALIDATORS];
+        let res = self.run_parallel_bft_phases(
+            height,
+            view,
+            leader_id,
+            prev_tag,
+            block_tag,
+            peer_seals,
+            None,
+            Some(txs),
+        );
+        match res {
+            Ok(cert) => {
+                self.current_view = 0;
+                Ok(cert)
+            }
+            Err(e) => {
+                self.current_view = self.current_view.saturating_add(1);
+                Err(e)
+            }
+        }
+    }
+
+    /// Execute a full 2-phase BFT round using **BIP-152 Compact Batch Relay** with per-sender
+    /// transaction auth (C-26), directed leader-to-follower CW seals, and replenishable view keys.
     pub fn commit_compact_batch(
         &mut self,
         txs: &[CompactTx],
@@ -1420,30 +1914,51 @@ impl FastExpressCluster {
                 got_height: u64::MAX,
             })?;
         let view = self.current_view;
-        let leader_id = (((height as u128) + (view as u128)) % (FAST_NUM_VALIDATORS as u128)) as usize;
+        let leader_id =
+            (((height as u128) + (view as u128)) % (FAST_NUM_VALIDATORS as u128)) as usize;
         let prev_tag = self.validators[0].ledger.tip_tag;
-        if (view as usize) >= VIEWS_PER_HEIGHT {
-            return Err(FastEngineError::MissingBlockSealKey { height });
-        }
-        let key_idx = usize::try_from(height - 1)
-            .ok()
-            .and_then(|h| h.checked_mul(VIEWS_PER_HEIGHT))
-            .and_then(|v| v.checked_add(view as usize))
-            .ok_or(FastEngineError::MissingBlockSealKey { height })?;
 
-        let leader_seal_key = self.validators[leader_id]
-            .seal_keys
-            .get_mut(key_idx)
-            .and_then(Option::take)
+        // H-07: Pre-validate locally before burning round keys.
+        if let Err(e) = self.validators[leader_id]
+            .ledger
+            .stage_batch(height, &prev_tag, txs)
+        {
+            self.validators[leader_id].ledger.abort_staged();
+            return Err(e);
+        }
+        self.validators[leader_id].ledger.abort_staged();
+
+        self.ensure_keys_for_round(height, view);
+
+        let leader_out = self.validators[leader_id]
+            .out_seal_keys
+            .remove(&(height, view))
             .ok_or(FastEngineError::MissingBlockSealKey { height })?;
-        let proposal = self.validators[leader_id].mempool.build_compact_proposal(
+        let block_tag =
+            compute_fast_public_block_tag(&prev_tag, height, view, leader_id as u32, txs);
+        let mut peer_seals = [[0u8; 16]; FAST_NUM_VALIDATORS];
+        for (peer, key_opt) in leader_out.into_iter().enumerate() {
+            if peer == leader_id {
+                continue;
+            }
+            let key = key_opt.ok_or(FastEngineError::MissingBlockSealKey { height })?;
+            peer_seals[peer] =
+                key.seal_batch_consume(&prev_tag, height, view, leader_id as u32, txs);
+        }
+
+        let mut short_ids = Vec::with_capacity(txs.len());
+        for tx in txs {
+            short_ids.push(self.validators[leader_id].mempool.compute_short_id(tx));
+        }
+        let proposal = CompactBatchProposal {
             height,
             view,
-            leader_id as u32,
+            leader_id: leader_id as u32,
             prev_tag,
-            txs,
-            leader_seal_key,
-        );
+            block_tag,
+            short_ids,
+            prefilled_txs: Vec::new(),
+        };
 
         let cert = match self.run_parallel_bft_phases(
             height,
@@ -1451,6 +1966,7 @@ impl FastExpressCluster {
             leader_id,
             prev_tag,
             proposal.block_tag,
+            peer_seals,
             Some(&proposal),
             Some(txs),
         ) {
@@ -1486,19 +2002,13 @@ impl FastExpressCluster {
         leader_id: usize,
         prev_tag: [u8; 16],
         block_tag: [u8; 16],
+        peer_seals: [[u8; 16]; FAST_NUM_VALIDATORS],
         compact_proposal: Option<&CompactBatchProposal>,
         fallback_txs: Option<&[CompactTx]>,
     ) -> Result<FastBlockCert, FastEngineError> {
-        let key_idx = height
-            .checked_sub(1)
-            .and_then(|h| usize::try_from(h).ok())
-            .and_then(|h| h.checked_mul(VIEWS_PER_HEIGHT))
-            .and_then(|v| v.checked_add(view as usize))
-            .ok_or(FastEngineError::MissingBlockSealKey { height })?;
-
         // Phase 1 (Parallel across 4 validators):
-        // - Followers reconstruct compact batch (if compact mode) & verify dedicated CW block seal.
-        // - Every validator speculatively validates & stages batch into its flat IndexedLedger.
+        // - Followers reconstruct compact batch (if compact mode) & verify dedicated directed CW seal.
+        // - Every validator verifies per-sender tx auth & stages batch into its flat IndexedLedger.
         // - Every validator seals 3 outbound Prepare OTP+CW vote frames.
         let prepare_results: [Result<[Option<FastVoteFrame>; FAST_NUM_VALIDATORS], FastEngineError>;
             FAST_NUM_VALIDATORS] = std::thread::scope(|scope| {
@@ -1518,21 +2028,25 @@ impl FastExpressCluster {
                                         if idx < v.tx_scratch.len() && idx < src.len() {
                                             v.tx_scratch[idx] = src[idx];
                                         } else {
+                                            // M-13: Account for prefilled_txs before `idx`!
+                                            let sid = FastMempool::short_id_for_missing_batch_index(
+                                                prop, idx,
+                                            )
+                                            .unwrap_or(0);
                                             return Err(FastEngineError::MissingCompactTx {
-                                                short_id: prop
-                                                    .short_ids
-                                                    .get(idx)
-                                                    .copied()
-                                                    .unwrap_or(0),
+                                                short_id: sid,
                                             });
                                         }
                                     }
                                 } else {
+                                    let sid = missing
+                                        .first()
+                                        .and_then(|&idx| {
+                                            FastMempool::short_id_for_missing_batch_index(prop, idx)
+                                        })
+                                        .unwrap_or(0);
                                     return Err(FastEngineError::MissingCompactTx {
-                                        short_id: missing
-                                            .first()
-                                            .and_then(|&idx| prop.short_ids.get(idx).copied())
-                                            .unwrap_or(0),
+                                        short_id: sid,
                                     });
                                 }
                             }
@@ -1545,20 +2059,31 @@ impl FastExpressCluster {
                         v.tx_scratch.extend_from_slice(src);
                     }
 
-                    // Followers consume their dedicated single-use CW sealing key and verify seal.
+                    // Followers consume their private directed `(leader -> self)` CW sealing key
+                    // and verify both the directed CW seal and public `block_tag` (C-26).
                     if !is_leader {
                         let seal_key = v
-                            .seal_keys
-                            .get_mut(key_idx)
-                            .and_then(Option::take)
+                            .in_seal_keys
+                            .remove(&(height, view))
                             .ok_or(FastEngineError::MissingBlockSealKey { height })?;
-                        let computed = seal_key.seal_batch_consume(
+                        let computed_seal = seal_key.seal_batch_consume(
                             &prev_tag,
                             height,
                             view,
+                            leader_id as u32,
                             &v.tx_scratch,
                         );
-                        if !ct_eq_16(&computed, &block_tag) {
+                        if !ct_eq_16(&computed_seal, &peer_seals[v.id as usize]) {
+                            return Err(FastEngineError::InvalidBlockSeal { height });
+                        }
+                        let expected_public_tag = compute_fast_public_block_tag(
+                            &prev_tag,
+                            height,
+                            view,
+                            leader_id as u32,
+                            &v.tx_scratch,
+                        );
+                        if !ct_eq_16(&expected_public_tag, &block_tag) {
                             return Err(FastEngineError::InvalidBlockSeal { height });
                         }
                     }
@@ -2150,16 +2675,54 @@ pub fn mpc_mul_3_of_4(
 // 7. Multi-Core Batched Sharded IT-MPC Engine (`FastShieldedCluster`)
 // ============================================================================
 
+/// Compute one validator's 16-byte split-verifier sender authorization tag for a
+/// [`FastTransferRequest`], binding `(bucket_id, sender_slot, nonce, v_bits, r_bits, selector_shares)`.
+pub fn compute_shielded_request_validator_auth(
+    validator_id: u32,
+    sender_verifier_key: &[u8; 32],
+    bucket_id: usize,
+    sender_slot: usize,
+    nonce: u64,
+    v_bits: &[Share4; FAST_RANGE_BITS],
+    r_bits: &[Share4; FAST_RANGE_BITS],
+    selector_shares: &[Share4; FAST_BUCKET_SIZE],
+) -> [u8; 16] {
+    let vid = validator_id as usize;
+    let mut raw = Vec::with_capacity(4 + 32 + 8 + 8 + 8 + (FAST_RANGE_BITS * 2 + FAST_BUCKET_SIZE) * 16);
+    raw.extend_from_slice(&validator_id.to_le_bytes());
+    raw.extend_from_slice(sender_verifier_key);
+    raw.extend_from_slice(&(bucket_id as u64).to_le_bytes());
+    raw.extend_from_slice(&(sender_slot as u64).to_le_bytes());
+    raw.extend_from_slice(&nonce.to_le_bytes());
+    // Bind this validator's share across all 48 input polynomials (preserving < 3 privacy!).
+    for bit in v_bits {
+        raw.extend_from_slice(&bit[vid].to_le_bytes());
+    }
+    for bit in r_bits {
+        raw.extend_from_slice(&bit[vid].to_le_bytes());
+    }
+    for sel in selector_shares {
+        raw.extend_from_slice(&sel[vid].to_le_bytes());
+    }
+    let digest = domain_digest_256(b"VRNM_FAST_SHIELDED_AUTH_V2", &[&raw]);
+    let mut tag = [0u8; 16];
+    tag.copy_from_slice(&digest[..16]);
+    tag
+}
+
 /// Zero-heap-allocation confidential transfer request for [`FastShieldedCluster`].
 ///
 /// Contains stack-allocated `(3, 4)` Shamir shares of:
 /// - 16 amount bits `v_j in {0, 1}`,
 /// - 16 post-transfer remainder bits `r_j in {0, 1}` (`r = B_sender - v`),
-/// - 16 blinded one-hot recipient selector bits `s_k in {0, 1}` with `sum(s_k) == 1`.
+/// - 16 blinded one-hot recipient selector bits `s_k in {0, 1}` with `sum(s_k) == 1`,
+/// plus a strictly monotonic `nonce` and 4 independent per-validator sender auth tags (C-26).
 #[derive(Debug)]
 pub struct FastTransferRequest {
     pub bucket_id: usize,
     pub sender_slot: usize,
+    pub nonce: u64,
+    pub sender_auth_tags: [[u8; 16]; FAST_NUM_VALIDATORS],
     pub v_bits: [Share4; FAST_RANGE_BITS],
     pub r_bits: [Share4; FAST_RANGE_BITS],
     pub selector_shares: [Share4; FAST_BUCKET_SIZE],
@@ -2167,7 +2730,9 @@ pub struct FastTransferRequest {
 
 impl FastTransferRequest {
     /// Construct a valid confidential transfer inside `bucket_id` from `sender_slot` (with known
-    /// `sender_balance`) sending `amount` to `recipient_slot` using a single batched OS entropy read.
+    /// `sender_balance`) sending `amount` (`> 0`) to `recipient_slot` using a single batched OS
+    /// entropy read. Caller must sign with `cluster.sign_request(&mut req, nonce)` before execution
+    /// (C-26: unsigned or `amount == 0` transfers are rejected before Beaver triple consumption).
     pub fn new(
         bucket_id: usize,
         sender_slot: usize,
@@ -2183,10 +2748,15 @@ impl FastTransferRequest {
                 slot: recipient_slot,
             });
         }
+        if amount == 0 {
+            return Err(FastEngineError::InvalidParameters(
+                "shielded transfer amount must be >= 1",
+            ));
+        }
         let max_val = (1u128 << FAST_RANGE_BITS) - 1;
         if amount > max_val || sender_balance < amount || (sender_balance - amount) > max_val {
             return Err(FastEngineError::InvalidParameters(
-                "amount or remainder outside [0, 2^16)",
+                "amount or remainder outside [1, 2^16)",
             ));
         }
 
@@ -2221,6 +2791,8 @@ impl FastTransferRequest {
         Ok(Self {
             bucket_id,
             sender_slot,
+            nonce: 0,
+            sender_auth_tags: [[0u8; 16]; FAST_NUM_VALIDATORS],
             v_bits,
             r_bits,
             selector_shares,
@@ -2238,6 +2810,8 @@ impl FastTransferRequest {
         Self {
             bucket_id,
             sender_slot,
+            nonce: 0,
+            sender_auth_tags: [[0u8; 16]; FAST_NUM_VALIDATORS],
             v_bits,
             r_bits,
             selector_shares,
@@ -2467,11 +3041,17 @@ fn execute_transfer_on_bucket_state(
 pub struct FastShieldedCluster {
     buckets: Vec<FastAnonymityBucket>,
     bucket_minted: Vec<u128>,
+    /// Independent per-validator per-(bucket, slot) sender auth keys (C-26).
+    sender_keys: Vec<[[[u8; 32]; FAST_BUCKET_SIZE]; FAST_NUM_VALIDATORS]>,
+    /// Strictly monotonic highest seen authenticated nonce per `(bucket, slot)` (C-26: blocks
+    /// zero-amount or failed-transfer replay Beaver-triple DoS!).
+    last_seen_nonce: Vec<[u64; FAST_BUCKET_SIZE]>,
 }
 
 impl FastShieldedCluster {
     /// Initialize a shielded cluster with `num_buckets` anonymity buckets of 16 accounts each.
-    /// Every account starts with a fresh `(3, 4)` Shamir sharing of `0`.
+    /// Every account starts with a fresh `(3, 4)` Shamir sharing of `0` and independent
+    /// per-validator sender auth keys.
     pub fn new(num_buckets: usize) -> Result<Self, FastEngineError> {
         if num_buckets == 0 {
             return Err(FastEngineError::InvalidParameters("num_buckets must be >= 1"));
@@ -2495,12 +3075,99 @@ impl FastShieldedCluster {
             }
             buckets.push(FastAnonymityBucket { balances });
         }
-
         zeroize_u128_slice(&mut rands);
+
+        // Provision independent per-validator per-account auth keys.
+        let key_bytes = total_accounts
+            .checked_mul(FAST_NUM_VALIDATORS * 32)
+            .ok_or(FastEngineError::InvalidParameters("sender_keys overflow"))?;
+        let mut raw_keys = vec![0u8; key_bytes];
+        fill_os_random(&mut raw_keys);
+        let mut sender_keys =
+            vec![[[[0u8; 32]; FAST_BUCKET_SIZE]; FAST_NUM_VALIDATORS]; num_buckets];
+        let mut off = 0usize;
+        for b in sender_keys.iter_mut() {
+            for v in b.iter_mut() {
+                for slot_k in v.iter_mut() {
+                    slot_k.copy_from_slice(&raw_keys[off..off + 32]);
+                    off += 32;
+                }
+            }
+        }
+        zeroize_slice(&mut raw_keys);
+
         Ok(Self {
             buckets,
             bucket_minted: vec![0u128; num_buckets],
+            sender_keys,
+            last_seen_nonce: vec![[0u64; FAST_BUCKET_SIZE]; num_buckets],
         })
+    }
+
+    /// Sign `req` with `nonce` using the sender's 4 independent per-validator auth keys (C-26).
+    pub fn sign_request(
+        &self,
+        req: &mut FastTransferRequest,
+        nonce: u64,
+    ) -> Result<(), FastEngineError> {
+        if req.bucket_id >= self.buckets.len() {
+            return Err(FastEngineError::InvalidBucket {
+                bucket_id: req.bucket_id,
+            });
+        }
+        if req.sender_slot >= FAST_BUCKET_SIZE {
+            return Err(FastEngineError::InvalidSlot {
+                slot: req.sender_slot,
+            });
+        }
+        req.nonce = nonce;
+        for vid in 0..FAST_NUM_VALIDATORS {
+            req.sender_auth_tags[vid] = compute_shielded_request_validator_auth(
+                vid as u32,
+                &self.sender_keys[req.bucket_id][vid][req.sender_slot],
+                req.bucket_id,
+                req.sender_slot,
+                nonce,
+                &req.v_bits,
+                &req.r_bits,
+                &req.selector_shares,
+            );
+        }
+        Ok(())
+    }
+
+    /// Verify per-validator sender auth tags on `req` (every validator checks ONLY its own key
+    /// and its own share view) BEFORE any Beaver triples are consumed (C-26).
+    fn verify_request_auth(&self, req: &FastTransferRequest) -> Result<(), FastEngineError> {
+        if req.bucket_id >= self.buckets.len() {
+            return Err(FastEngineError::InvalidBucket {
+                bucket_id: req.bucket_id,
+            });
+        }
+        if req.sender_slot >= FAST_BUCKET_SIZE {
+            return Err(FastEngineError::InvalidSlot {
+                slot: req.sender_slot,
+            });
+        }
+        for vid in 0..FAST_NUM_VALIDATORS {
+            let expected = compute_shielded_request_validator_auth(
+                vid as u32,
+                &self.sender_keys[req.bucket_id][vid][req.sender_slot],
+                req.bucket_id,
+                req.sender_slot,
+                req.nonce,
+                &req.v_bits,
+                &req.r_bits,
+                &req.selector_shares,
+            );
+            if !ct_eq_16(&expected, &req.sender_auth_tags[vid]) {
+                return Err(FastEngineError::InvalidTx {
+                    index: 0,
+                    reason: "invalid shielded sender authorization",
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Number of anonymity buckets.
@@ -2585,11 +3252,20 @@ impl FastShieldedCluster {
     }
 
     /// Execute a single confidential transfer atomically (rolls back automatically on any error).
+    /// Enforces per-sender split-verifier auth AND monotonic nonce replay check BEFORE consuming
+    /// any Beaver triples (C-26: prevents unauthorized theft & 0-amount replay Beaver-triple DoS).
     pub fn execute_single_transfer(
         &mut self,
         req: &FastTransferRequest,
         pool: &mut FastBeaverPool,
     ) -> Result<(), FastEngineError> {
+        self.verify_request_auth(req)?;
+        if req.nonce == 0 || req.nonce <= self.last_seen_nonce[req.bucket_id][req.sender_slot] {
+            return Err(FastEngineError::InvalidTx {
+                index: 0,
+                reason: "non-monotonic or replayed shielded nonce",
+            });
+        }
         let bucket = self
             .buckets
             .get_mut(req.bucket_id)
@@ -2602,6 +3278,8 @@ impl FastShieldedCluster {
                 available: pool.triples.len(),
             });
         }
+        // Burn authenticated nonce BEFORE consuming triples so replaying a bad tx never drains triples.
+        self.last_seen_nonce[req.bucket_id][req.sender_slot] = req.nonce;
         let new_len = pool.triples.len() - TRIPLES_PER_SHIELDED_TX;
         let mut staged = bucket.balances;
         let res = execute_transfer_on_bucket_state(
@@ -2628,10 +3306,8 @@ impl FastShieldedCluster {
     /// across all available CPU cores via `std::thread::scope` with zero lock contention and
     /// zero Beaver-triple memory copies.
     ///
-    /// Atomicity guarantee: each worker thread executes against a stack-staged copy of its
-    /// assigned buckets; if ANY transfer in ANY bucket fails range proof, balance check, selector
-    /// check, or degree-2 share verification, **zero** balances across the entire cluster are
-    /// modified and the first error is returned.
+    /// C-26: Verifies per-sender split-verifier auth and strictly monotonic nonces across the
+    /// entire batch BEFORE consuming ANY Beaver triples.
     pub fn execute_parallel_batch(
         &mut self,
         requests: &[FastTransferRequest],
@@ -2642,9 +3318,11 @@ impl FastShieldedCluster {
         }
         let num_buckets = self.buckets.len();
 
-        // 1. Validate bucket/slot indices and partition requests by disjoint `bucket_id`.
+        // 1. Validate bucket/slot indices, per-sender auth, and strictly monotonic nonces BEFORE
+        //    consuming any Beaver triples (C-26).
+        let mut staged_nonces = self.last_seen_nonce.clone();
         let mut per_bucket: Vec<Vec<&FastTransferRequest>> = vec![Vec::new(); num_buckets];
-        for req in requests {
+        for (idx, req) in requests.iter().enumerate() {
             if req.bucket_id >= num_buckets {
                 return Err(FastEngineError::InvalidBucket {
                     bucket_id: req.bucket_id,
@@ -2655,6 +3333,17 @@ impl FastShieldedCluster {
                     slot: req.sender_slot,
                 });
             }
+            self.verify_request_auth(req).map_err(|_| FastEngineError::InvalidTx {
+                index: idx,
+                reason: "invalid shielded sender authorization",
+            })?;
+            if req.nonce == 0 || req.nonce <= staged_nonces[req.bucket_id][req.sender_slot] {
+                return Err(FastEngineError::InvalidTx {
+                    index: idx,
+                    reason: "non-monotonic or replayed shielded nonce",
+                });
+            }
+            staged_nonces[req.bucket_id][req.sender_slot] = req.nonce;
             per_bucket[req.bucket_id].push(req);
         }
 
@@ -2671,6 +3360,8 @@ impl FastShieldedCluster {
                 available: pool.triples.len(),
             });
         }
+        // Burn authenticated nonces before consuming triples so replays never drain Beaver triples.
+        self.last_seen_nonce = staged_nonces;
 
         // 3. Zero-copy slice partitioning: carve disjoint `&mut [FastBeaverTriple]` slices directly
         //    out of `pool.triples` with zero heap allocation or copying.
@@ -2777,28 +3468,35 @@ pub struct SpeedBenchmarkReport {
 
 impl fmt::Display for SpeedBenchmarkReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(f, "=== Vernam (VRNM) Fast Engine Benchmarks ({} cores) ===", self.cores_used)?;
         writeln!(
             f,
-            "  Express 4-Val BFT TPS : {:>12.0} tx/s ({} txs in {:.4}s)",
+            "=== Vernam (VRNM) Fast Engine In-Process Shared-Memory Microbenchmarks ({} cores; zero TCP/disk) ===",
+            self.cores_used
+        )?;
+        writeln!(
+            f,
+            "  Express 4-Val BFT (in-RAM) : {:>12.0} tx/s ({} txs in {:.4}s; per-sender auth + directed CW seals)",
             self.express_tps, self.express_txs_committed, self.express_elapsed_secs
         )?;
         writeln!(
             f,
-            "  Shielded IT-MPC TPS   : {:>12.0} tx/s ({} txs in {:.4}s)",
+            "  Shielded IT-MPC (in-RAM)   : {:>12.0} tx/s ({} txs in {:.4}s; online-only, excl. offline triples)",
             self.shielded_tps, self.shielded_txs_committed, self.shielded_elapsed_secs
         )?;
         write!(
             f,
-            "  Compact Relay Ratio   : {:>12.2}x ({} B full -> {} B compact)",
+            "  Compact Relay Ratio        : {:>12.2}x ({} B full -> {} B compact)",
             self.compact_relay_bandwidth_ratio, self.full_batch_bytes, self.compact_batch_bytes
         )
     }
 }
 
-/// Run end-to-end live throughput benchmarks for:
-/// 1. 4-validator 2-phase batched BFT Express lane (`FastExpressCluster` + `IndexedLedger` + BIP-152 compact relay),
-/// 2. Multi-core sharded `(3, 4)` 16-bit IT-MPC Shielded lane (`FastShieldedCluster` + `FastBeaverPool`),
+/// Run in-process shared-memory microbenchmarks (B-06: zero TCP sockets, zero disk persistence)
+/// for:
+/// 1. 4-validator in-memory 2-phase batched BFT Express lane (`FastExpressCluster` with per-sender
+///    split-verifier auth, directed CW block seals, and BIP-152 compact relay),
+/// 2. Multi-core sharded `(3, 4)` 16-bit IT-MPC Shielded lane (`FastShieldedCluster` + pre-MPC
+///    sender auth + `FastBeaverPool`),
 /// 3. BIP-152 compact relay wire bandwidth compression ratio.
 pub fn run_speed_benchmarks() -> SpeedBenchmarkReport {
     let cores_used = std::thread::available_parallelism()
@@ -2806,7 +3504,7 @@ pub fn run_speed_benchmarks() -> SpeedBenchmarkReport {
         .unwrap_or(1);
 
     // ------------------------------------------------------------------------
-    // Benchmark 1: Express Lane (4-validator parallel 2-phase BFT + Compact Relay)
+    // Benchmark 1: Express Lane (In-process shared-memory 4-validator 2-phase BFT + Compact Relay)
     // ------------------------------------------------------------------------
     let num_accounts = 2_000usize;
     let num_batches = 10usize;
@@ -2816,7 +3514,7 @@ pub fn run_speed_benchmarks() -> SpeedBenchmarkReport {
     let initial_balances = vec![1_000_000u64; num_accounts];
     let mut express = FastExpressCluster::new(initial_balances, num_batches + 2);
 
-    // Pre-build deterministic valid batches with strictly monotonic page_ids per sender.
+    // Pre-build deterministic valid signed batches with strictly monotonic page_ids per sender.
     let mut next_page = vec![1u64; num_accounts];
     let mut batches: Vec<Vec<CompactTx>> = Vec::with_capacity(num_batches);
     for b in 0..num_batches {
@@ -2826,7 +3524,9 @@ pub fn run_speed_benchmarks() -> SpeedBenchmarkReport {
             let recipient = ((sender as usize + 1) % num_accounts) as u32;
             let page_id = next_page[sender as usize];
             next_page[sender as usize] += 1;
-            txs.push(CompactTx::new(sender, recipient, 1, page_id));
+            let mut tx = CompactTx::new(sender, recipient, 1, page_id);
+            express.sign_tx(&mut tx).expect("sign_tx must succeed");
+            txs.push(tx);
         }
         // Pre-gossip batch into all 4 validators' mempools (mirrors steady-state P2P mempool sync).
         express
@@ -2854,7 +3554,7 @@ pub fn run_speed_benchmarks() -> SpeedBenchmarkReport {
     let express_tps = (total_express_txs as f64) / express_elapsed_secs;
 
     // ------------------------------------------------------------------------
-    // Benchmark 2: Shielded Lane (Multi-core parallel (3, 4) 16-bit IT-MPC)
+    // Benchmark 2: Shielded Lane (In-process multi-core parallel (3, 4) 16-bit IT-MPC)
     // ------------------------------------------------------------------------
     let num_buckets = (cores_used * 4).max(16);
     let txs_per_bucket = 64usize;
@@ -2871,17 +3571,24 @@ pub fn run_speed_benchmarks() -> SpeedBenchmarkReport {
         }
     }
 
-    // Offline client request generation + offline Beaver triple pool provisioning.
+    // Offline client request generation + signing + offline Beaver triple pool provisioning.
     let mut pool = FastBeaverPool::new(total_shielded_txs * TRIPLES_PER_SHIELDED_TX);
     let mut requests = Vec::with_capacity(total_shielded_txs);
     let mut tracked_bal = vec![[initial_bal; FAST_BUCKET_SIZE]; num_buckets];
+    let mut next_nonce = vec![[1u64; FAST_BUCKET_SIZE]; num_buckets];
     for b in 0..num_buckets {
         for i in 0..txs_per_bucket {
             let sender = i % FAST_BUCKET_SIZE;
             let recipient = (sender + 1) % FAST_BUCKET_SIZE;
             let amount = 5u128;
-            let req = FastTransferRequest::new(b, sender, tracked_bal[b][sender], recipient, amount)
-                .expect("valid request");
+            let mut req =
+                FastTransferRequest::new(b, sender, tracked_bal[b][sender], recipient, amount)
+                    .expect("valid request");
+            let nonce = next_nonce[b][sender];
+            next_nonce[b][sender] += 1;
+            shielded
+                .sign_request(&mut req, nonce)
+                .expect("sign_request must succeed");
             tracked_bal[b][sender] -= amount;
             tracked_bal[b][recipient] += amount;
             requests.push(req);
@@ -2919,8 +3626,9 @@ mod tests {
 
     #[test]
     fn test_compact_tx_roundtrip_and_size() {
-        assert_eq!(std::mem::size_of::<CompactTx>(), 24);
-        let tx = CompactTx::new(42, 999_999, 123_456_789_012_345, 77_777);
+        assert_eq!(std::mem::size_of::<CompactTx>(), COMPACT_TX_SIZE);
+        let mut tx = CompactTx::new(42, 999_999, 123_456_789_012_345, 77_777);
+        tx.auth_tags[0] = [0xA5; 16];
         let bytes = tx.to_bytes();
         assert_eq!(bytes.len(), COMPACT_TX_SIZE);
         let decoded = CompactTx::from_bytes(&bytes);
@@ -2949,8 +3657,7 @@ mod tests {
         // Follower has 998 of 1,000 txs (simulate 2 mempool misses for fallback testing).
         follower_mp.insert_batch(&txs[..998]).unwrap();
 
-        let seal_key = FastCwKey::generate();
-        let verify_key = seal_key.duplicate_for_preshare();
+        let (seal_key, verify_key) = FastCwKey::generate_directed_pair();
         let proposal = leader_mp.build_compact_proposal(
             1,
             0,
@@ -2965,11 +3672,11 @@ mod tests {
         let decoded_prop = CompactBatchProposal::from_bytes(&wire).unwrap();
         assert_eq!(decoded_prop, proposal);
 
-        // Verify ~3x bandwidth savings (24B full txs -> 8B short IDs).
+        // Verify strong bandwidth savings (88B signed full txs -> 8B short IDs).
         let ratio = proposal.bandwidth_ratio();
         assert!(
             ratio > 2.95,
-            "expected ~3x compact relay bandwidth savings, got {ratio:.2}x"
+            "expected > 2.95x compact relay bandwidth savings, got {ratio:.2}x"
         );
 
         // Reconstruct with 2 misses -> exact missing indices reported -> patch -> exact match!
@@ -2984,8 +3691,9 @@ mod tests {
             .unwrap();
         assert_eq!(reconstructed, txs);
 
-        // Verify single-use Carter-Wegman block seal on reconstructed batch.
-        let computed = verify_key.seal_batch_consume(&FAST_GENESIS_TAG, 1, 0, &reconstructed);
+        // Verify single-use Carter-Wegman block seal on reconstructed batch (binding leader_id=1).
+        let computed =
+            verify_key.seal_batch_consume(&FAST_GENESIS_TAG, 1, 0, 1, &reconstructed);
         assert!(ct_eq_16(&computed, &decoded_prop.block_tag));
 
         // Now with 100% mempool hit, reconstruction succeeds immediately with zero misses.
@@ -3002,7 +3710,7 @@ mod tests {
         let initial = vec![10_000u64; num_accounts];
         let mut cluster = FastExpressCluster::new(initial, 20);
 
-        // Commit 10,000 transactions across 4 validators (2 batches x 5,000 txs via compact relay).
+        // Commit 10,000 signed transactions across 4 validators (2 batches x 5,000 txs).
         let mut next_page = vec![1u64; num_accounts];
         let mut expected_bal = vec![10_000u64; num_accounts];
 
@@ -3016,7 +3724,9 @@ mod tests {
                 next_page[s] += 1;
                 expected_bal[s] -= amt;
                 expected_bal[r] += amt;
-                txs.push(CompactTx::new(s as u32, r as u32, amt, pid));
+                let mut tx = CompactTx::new(s as u32, r as u32, amt, pid);
+                cluster.sign_tx(&mut tx).unwrap();
+                txs.push(tx);
             }
             cluster.gossip_to_mempools(&txs).unwrap();
             let (cert, proposal) = cluster.commit_compact_batch(&txs).unwrap();
@@ -3036,8 +3746,10 @@ mod tests {
         }
 
         // Rejection 1: Overdraft attempt mid-batch must abort atomically with ZERO state mutation.
-        let valid_first = CompactTx::new(0, 1, 5, next_page[0]);
-        let overdraft_second = CompactTx::new(1, 2, expected_bal[1] + 50_000, next_page[1]);
+        let mut valid_first = CompactTx::new(0, 1, 5, next_page[0]);
+        cluster.sign_tx(&mut valid_first).unwrap();
+        let mut overdraft_second = CompactTx::new(1, 2, expected_bal[1] + 50_000, next_page[1]);
+        cluster.sign_tx(&mut overdraft_second).unwrap();
         let err = cluster
             .commit_batch(&[valid_first, overdraft_second])
             .expect_err("overdraft batch must be rejected");
@@ -3059,7 +3771,8 @@ mod tests {
         }
 
         // Rejection 2: Replayed page_id (equal to already-used page_id) must be rejected atomically.
-        let replay_tx = CompactTx::new(0, 1, 5, next_page[0] - 1);
+        let mut replay_tx = CompactTx::new(0, 1, 5, next_page[0] - 1);
+        cluster.sign_tx(&mut replay_tx).unwrap();
         let err = cluster
             .commit_batch(&[replay_tx])
             .expect_err("replayed page_id must be rejected");
@@ -3137,14 +3850,15 @@ mod tests {
             .map(|s| *cluster.balance_shares(0, s).unwrap())
             .collect();
 
-        // Build 32 parallel confidential transfers across all 8 disjoint buckets (4 per bucket).
+        // Build 32 signed parallel confidential transfers across all 8 disjoint buckets (4 per bucket).
         let mut requests = Vec::new();
+        let mut next_nonce = vec![[1u64; FAST_BUCKET_SIZE]; num_buckets];
         for b in 0..num_buckets {
             for i in 0..4 {
                 let sender = i * 2;
                 let recipient = (sender + 3) % FAST_BUCKET_SIZE;
                 let amount = 25 + (i as u128) * 7;
-                let req = FastTransferRequest::new(
+                let mut req = FastTransferRequest::new(
                     b,
                     sender,
                     expected[b][sender],
@@ -3152,6 +3866,9 @@ mod tests {
                     amount,
                 )
                 .unwrap();
+                let nonce = next_nonce[b][sender];
+                next_nonce[b][sender] += 1;
+                cluster.sign_request(&mut req, nonce).unwrap();
                 expected[b][sender] -= amount;
                 expected[b][recipient] += amount;
                 requests.push(req);
@@ -3213,7 +3930,10 @@ mod tests {
         for k in 0..FAST_BUCKET_SIZE {
             sel[k] = Lagrange3Of4::split_secret(if k == 1 { 1 } else { 0 }).unwrap();
         }
-        let overdraft_req = FastTransferRequest::new_raw(0, 0, v_bits, r_bits, sel);
+        let mut overdraft_req = FastTransferRequest::new_raw(0, 0, v_bits, r_bits, sel);
+        let n_ov = next_nonce[0][0];
+        next_nonce[0][0] += 1;
+        cluster.sign_request(&mut overdraft_req, n_ov).unwrap();
         assert_eq!(
             cluster.execute_single_transfer(&overdraft_req, &mut pool),
             Err(FastEngineError::BalanceCheckFailed)
@@ -3237,7 +3957,10 @@ mod tests {
         for k in 0..FAST_BUCKET_SIZE {
             neg_sel[k] = Lagrange3Of4::split_secret(if k == 1 { 1 } else { 0 }).unwrap();
         }
-        let neg_req = FastTransferRequest::new_raw(0, 0, neg_v_bits, neg_r_bits, neg_sel);
+        let mut neg_req = FastTransferRequest::new_raw(0, 0, neg_v_bits, neg_r_bits, neg_sel);
+        let n_neg = next_nonce[0][0];
+        next_nonce[0][0] += 1;
+        cluster.sign_request(&mut neg_req, n_neg).unwrap();
         assert_eq!(
             cluster.execute_single_transfer(&neg_req, &mut pool),
             Err(FastEngineError::RangeProofFailed)
@@ -3249,6 +3972,9 @@ mod tests {
         // --------------------------------------------------------------------
         let mut dup_req = FastTransferRequest::new(0, 0, b0_s0_bal, 1, 10).unwrap();
         dup_req.selector_shares[2] = Lagrange3Of4::split_secret(1).unwrap();
+        let n_dup = next_nonce[0][0];
+        next_nonce[0][0] += 1;
+        cluster.sign_request(&mut dup_req, n_dup).unwrap();
         assert_eq!(
             cluster.execute_single_transfer(&dup_req, &mut pool),
             Err(FastEngineError::SelectorCheckFailed)
@@ -3258,9 +3984,15 @@ mod tests {
         // --------------------------------------------------------------------
         // Adversarial Attack 4: Tampered degree-2 share in parallel batch -> full rollback
         // --------------------------------------------------------------------
-        let valid_b1 = FastTransferRequest::new(1, 0, expected[1][0], 1, 5).unwrap();
+        let mut valid_b1 = FastTransferRequest::new(1, 0, expected[1][0], 1, 5).unwrap();
+        let n_b1 = next_nonce[1][0];
+        next_nonce[1][0] += 1;
+        cluster.sign_request(&mut valid_b1, n_b1).unwrap();
         let mut tampered_b0 = FastTransferRequest::new(0, 0, b0_s0_bal, 1, 5).unwrap();
         tampered_b0.v_bits[0][3] = add_mod(tampered_b0.v_bits[0][3], 1);
+        let n_b0 = next_nonce[0][0];
+        next_nonce[0][0] += 1;
+        cluster.sign_request(&mut tampered_b0, n_b0).unwrap();
         assert_eq!(
             cluster.execute_parallel_batch(&[valid_b1, tampered_b0], &mut pool),
             Err(FastEngineError::InconsistentShares)
@@ -3318,5 +4050,125 @@ mod tests {
         assert_eq!(out[2], tx2);
         mp.patch_missing_txs(&mut out, &[(1, tx1)]).unwrap();
         assert_eq!(out, vec![tx0, tx1, tx2]);
+    }
+
+    #[test]
+    fn test_c01_c26_h07_m13_fast_engine_hardening_regressions() {
+        // 1. C-01: Zero-key last-word forgery on block seals & encrypted BFT votes MUST fail!
+        let (k_seal, k_verify) = FastCwKey::generate_directed_pair();
+        let tx = CompactTx::new(1, 2, 100, 1);
+        let orig_tag = k_seal.seal_batch_consume(&FAST_GENESIS_TAG, 1, 0, 1, &[tx]);
+        let mut forged_tx = tx;
+        forged_tx.auth_tags[3][15] ^= 1;
+        let orig_last = tx.auth_field_words()[7];
+        let new_last = forged_tx.auth_field_words()[7];
+        let delta = sub_mod(new_last, orig_last);
+        let forged_tag = add_mod(u128::from_le_bytes(orig_tag), delta).to_le_bytes();
+        let recomputed = k_verify.seal_batch_consume(&FAST_GENESIS_TAG, 1, 0, 1, &[forged_tx]);
+        assert!(
+            !ct_eq_16(&recomputed, &forged_tag),
+            "C-01: zero-key last-word block seal forgery MUST fail with trailing * r"
+        );
+
+        // C-01: leader_id binding in seal_batch_consume.
+        let (ks2, kv2) = FastCwKey::generate_directed_pair();
+        let tag_l0 = ks2.seal_batch_consume(&FAST_GENESIS_TAG, 1, 0, 0, &[tx]);
+        let tag_l1 = kv2.seal_batch_consume(&FAST_GENESIS_TAG, 1, 0, 1, &[tx]);
+        assert!(!ct_eq_16(&tag_l0, &tag_l1), "C-01: leader_id must be bound into block seal");
+
+        // C-01: Zero-key OTP-malleable vote MAC forgery on last 8 bytes ct[32..40] MUST fail!
+        let (mut out_d, mut in_d) = FastLinkDeck::create_pair(4);
+        let vote_pt = encode_vote(FastVoteKind::Prepare, 0, 1, 0, &[0x11; 16]);
+        let mut frame = out_d.seal_vote(0, 1, &vote_pt).unwrap();
+        let w4_old = u64::from_le_bytes(frame.ciphertext[32..40].try_into().unwrap()) as u128;
+        frame.ciphertext[32] ^= 0x01;
+        let w4_new = u64::from_le_bytes(frame.ciphertext[32..40].try_into().unwrap()) as u128;
+        let delta_v = sub_mod(w4_new, w4_old);
+        frame.tag = add_mod(u128::from_le_bytes(frame.tag), delta_v).to_le_bytes();
+        assert_eq!(
+            in_d.open_vote(&frame, 0, 1),
+            Err(FastEngineError::InvalidMac),
+            "C-01: zero-key encrypted BFT vote forgery MUST fail"
+        );
+
+        // M-13: Reject r == 0 in CW & short-ID key constructors.
+        assert_eq!(
+            FastCwKey::from_raw(0, 123).err(),
+            Some(FastEngineError::FieldElementOutOfRange)
+        );
+        assert_eq!(
+            RoundShortIdKey::from_raw(0, 123).err(),
+            Some(FastEngineError::FieldElementOutOfRange)
+        );
+
+        // 2. C-26: Unsigned tx rejected; directed seal keys prevent follower proposal forgery!
+        let mut cluster = FastExpressCluster::new(vec![10_000; 8], 4);
+        let unsigned_tx = CompactTx::new(0, 1, 50, 1);
+        assert!(matches!(
+            cluster.commit_batch(&[unsigned_tx]),
+            Err(FastEngineError::InvalidTx {
+                index: 0,
+                reason: "invalid per-sender authorization"
+            })
+        ));
+        // For (height=1, view=0), leader is validator 1; followers 0, 2, 3 hold ZERO outbound seal keys!
+        assert!(cluster.follower_has_outbound_seal_key(1, 1, 0));
+        assert!(!cluster.follower_has_outbound_seal_key(0, 1, 0));
+        assert!(!cluster.follower_has_outbound_seal_key(2, 1, 0));
+        assert!(!cluster.follower_has_outbound_seal_key(3, 1, 0));
+
+        // 3. H-07: > 4 consecutive failed batches (forged seals + invalid txs) MUST NOT brick cluster!
+        let mut good_tx = CompactTx::new(0, 1, 50, 1);
+        cluster.sign_tx(&mut good_tx).unwrap();
+        for _ in 0..8 {
+            assert!(cluster.commit_batch_with_forged_seal(&[good_tx], [0xEE; 16]).is_err());
+        }
+        assert!(cluster.current_view() >= 8);
+        let cert = cluster
+            .commit_batch(&[good_tx])
+            .expect("H-07: cluster MUST remain live after > 4 failed view changes");
+        assert_eq!(cert.height, 1);
+        assert_eq!(cluster.validator_ledger(0).balance_of(1), 10_050);
+
+        // 4. C-26 Shielded: Unsigned & replayed requests rejected with ZERO Beaver triples consumed!
+        let mut shielded = FastShieldedCluster::new(2).unwrap();
+        shielded.mint_balance(0, 0, 500).unwrap();
+        let mut pool = FastBeaverPool::new(TRIPLES_PER_SHIELDED_TX * 4);
+        let triples_before = pool.triples.len();
+        // Zero-amount rejected at construction.
+        assert!(FastTransferRequest::new(0, 0, 500, 1, 0).is_err());
+        // Unsigned request rejected BEFORE consuming triples.
+        let mut req = FastTransferRequest::new(0, 0, 500, 1, 10).unwrap();
+        assert!(shielded.execute_single_transfer(&req, &mut pool).is_err());
+        assert_eq!(pool.triples.len(), triples_before);
+        // Signed request succeeds once, then replay is rejected BEFORE consuming triples!
+        shielded.sign_request(&mut req, 1).unwrap();
+        shielded.execute_single_transfer(&req, &mut pool).unwrap();
+        let triples_after_ok = pool.triples.len();
+        assert!(shielded.execute_single_transfer(&req, &mut pool).is_err());
+        assert_eq!(
+            pool.triples.len(),
+            triples_after_ok,
+            "C-26: replayed shielded tx must consume ZERO Beaver triples"
+        );
+
+        // 5. M-13: Mempool cap & prefilled miss-index mapping.
+        let rkey = RoundShortIdKey::generate();
+        let mut capped = FastMempool::with_max_txs(rkey.duplicate_for_round(), 2);
+        capped.insert(CompactTx::new(0, 1, 1, 1)).unwrap();
+        capped.insert(CompactTx::new(1, 2, 1, 1)).unwrap();
+        assert!(capped.insert(CompactTx::new(2, 3, 1, 1)).is_err());
+        let prop = CompactBatchProposal {
+            height: 1,
+            view: 0,
+            leader_id: 0,
+            prev_tag: FAST_GENESIS_TAG,
+            block_tag: [0u8; 16],
+            short_ids: vec![111, 222],
+            prefilled_txs: vec![(0, CompactTx::new(0, 1, 1, 1))],
+        };
+        assert_eq!(FastMempool::short_id_for_missing_batch_index(&prop, 0), None);
+        assert_eq!(FastMempool::short_id_for_missing_batch_index(&prop, 1), Some(111));
+        assert_eq!(FastMempool::short_id_for_missing_batch_index(&prop, 2), Some(222));
     }
 }

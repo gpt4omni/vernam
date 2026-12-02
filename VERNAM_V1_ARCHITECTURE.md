@@ -9,14 +9,14 @@
 
 Every deployed cryptocurrency—including Bitcoin, Ethereum, Solana, Monero, Zcash, and NIST post-quantum hash- or lattice-based ledgers—bases its integrity, authentication, or privacy on **unproven computational hardness assumptions** (integer factoring, discrete logarithms, elliptic-curve pairings, lattice shortest-vector problems, or preimage resistance of hash functions). All such assumptions collapse if $P = NP$, if new quantum or classical algebraic attacks emerge, or under long-horizon *"Harvest Now, Decrypt Later"* adversaries.
 
-**Vernam (`VRNM`)** is a dual-lane cryptocurrency core implemented in **zero-dependency Rust** (`vernam-rs`) with **zero computational cryptography** anywhere in its stack: no SHA-256, RSA, ECDSA, Ed25519, AES, ChaCha20, SipHash, or zk-SNARKs. Instead, confidentiality, message authentication, confidential balance proofs, and key replenishment rest exclusively on **Shannon information theory** and **quantum mechanics** over the Mersenne prime field $\mathbb{F}_{2^{127}-1}$:
+**Vernam (`VRNM`)** is a dual-lane cryptocurrency core implemented in **zero-dependency Rust** (`vernam-rs`) built around **information-theoretic core primitives** over the Mersenne prime field $\mathbb{F}_{2^{127}-1}$ (OTP encryption, one-time Carter-Wegman MACs, Shamir secret sharing, and SPDZ/Beaver-triple IT-MPC), paired with clearly scoped **post-quantum hash-based and algebraic computational subsystems** where public verifiability or high-rate stream expansion is required (specifically `SHA3-256` hash-based OTS/Merkle commitments in `safety_finality.rs` and `fractal_wan_mesh.rs`, keyed `SHA3-256` PRFs / Fiat-Shamir challenges in `hyper_engine.rs` and `pipelined_tcp_cluster.rs`, and the 4-round $x^5$ algebraic PRG in `key_transport.rs::BsmStreamExpander`). No elliptic curves, RSA, pairings, or lattice assumptions are used anywhere in the stack:
 
 1. **One-Time Pad (OTP) encryption** with crash-safe Write-Ahead Log (`WalPadBook`) burn-before-transmit discipline and volatile RAM zeroization.
-2. **4-way pipelined Carter–Wegman one-time universal MACs** over $\mathbb{F}_{2^{127}-1}$ ($\Pr[\text{forgery}] \le d / (2^{127}-1)$).
-3. **Zero-Admin v1.0 Decentralization** combining an unbiasable, unabortable threshold-Shamir **Distributed Entropy Beacon** (`src/entropy_beacon.rs`), **Split-Process Networked Shielded IT-MPC** (`src/distributed_mpc.rs`) settling hidden-balance, hidden-amount, hidden-recipient transfers in 2 batched binary TCP RTTs with zero-leak `[rho] * [Z]` blinded Schwartz–Zippel verification, and **Dynamic Committee Resharing & Pruning** (`src/dynamic_quorum.rs`) scaling committees $(t, N) \to (t', N')$ without ever reconstructing user balances.
+2. **4-way pipelined Carter-Wegman one-time universal MACs** over $\mathbb{F}_{2^{127}-1}$ ($\Pr[\text{forgery}] \le d / (2^{127}-1)$) with full trailing `* r` absorption and non-zero `r` enforcement.
+3. **Zero-Admin v1.0 Decentralization** combining an unbiasable, unabortable threshold-Shamir **Distributed Entropy Beacon** (`src/entropy_beacon.rs`), **Split-Process Networked Shielded IT-MPC** (`src/distributed_mpc.rs`) settling hidden-balance, hidden-amount, hidden-recipient transfers in 2 batched binary TCP RTTs with zero-leak `[rho] * [Z]` blinded Schwartz-Zippel verification, and **Dynamic Committee Resharing & Pruning** (`src/dynamic_quorum.rs`) scaling committees $(t, N) \to (t', N')$ without ever reconstructing user balances.
 4. **Verified Proof-of-Pad (`PoP`)** entropy mining (`src/pop_mining.rs`), **BB84 + Weak/Vacuum Decoy-State QKD** (`src/qkd.rs`) with `AVX-512 VPOPCNTDQ` Toeplitz privacy amplification, and a 21,000,000 `VRNM` hard-capped anti-plutocratic tokenomics engine (`src/tokenomics.rs`).
 
-On an Intel Core i9-11900 (16 threads, AVX-512), the compiled Rust core achieves **51.0–61.29 GB/s** OTP XOR, **13.6M–15.9M ops/s** Carter–Wegman MAC, **77.6M–85.7M TPS** on the 4-validator BFT Express Lane, and **1.46M–1.66M TPS** on the Shielded IT-MPC Lane. On a live 1-vCore ARM64 VPS (`88.216.62.115`), it delivers **22.10 GB/s** OTP XOR, **5.29M Express BFT TPS**, **166k Shielded IT-MPC TPS**, and **~340 ms** cross-Atlantic finality (**+1.3 ms** server IT-MPC compute).
+For performance scoping, the `fast_engine.rs` and `turbo_express.rs` multi-million-TPS numbers (such as historical v1.0 single-host runs up to 77.6M-85.7M TPS on an Intel Core i9-11900 and 5.29M TPS on a 1-vCore ARM64 VPS) are **in-process shared-memory microbenchmarks** (zero TCP sockets, zero disk persistence, small L1-hot synthetic account rings; historical v1.0 runs also predated v4.4 per-sender authentication and directed per-validator keys). Real multi-host WAN consensus throughput is governed by per-sender authentication, 2-phase Prepare+Commit QC networking, disk persistence, and physical WAN bandwidth/RTT. On a live 1-vCore ARM64 VPS (`88.216.62.115`), cross-Atlantic client finality measures **~340 ms** (**+1.3 ms** server IT-MPC compute).
 
 ---
 
@@ -57,6 +57,9 @@ Given true uniform entropy and strictly single-use pad consumption:
    - Carter–Wegman MACs are symmetric/pairwise one-time authenticators rather than public-key signatures. Offline third-party light-client verification (e.g., Bitcoin SPV) is replaced by $2f + 1$ pairwise-authenticated BFT quorum certificates and interactive commit-then-challenge PoP audits.
 5. **Network-Layer Traffic Analysis**:
    - Uniform-size `CoverFrame` (256 B) and fixed 4096 B shielded frames defeat payload-length fingerprinting, but global passive ISP correlation over public TCP requires constant-rate link-layer cover traffic or dedicated dark-fiber validator meshes.
+6. **Separation of Pure Information-Theoretic vs. Computational Subsystems**:
+   - **Pure Information-Theoretic Core** (conditional only on true physical entropy/QKD pads and collusion thresholds): `src/otp.rs` (OTP + CW MAC), `src/turbo_crypto.rs` (SIMD OTP XOR, 4-way CW MAC, Toeplitz PA), `src/privacy_mpc.rs` / `src/turbo_shielded.rs` / `src/distributed_mpc.rs` / `src/turbo_spdz.rs` (Shamir/SPDZ IT-MPC), `src/entropy_beacon.rs` (Shamir commit-reveal), and `src/qkd.rs` (BB84 + decoy-state QKD).
+   - **Post-Quantum Computational / Hash-Based Subsystems** (rely on `SHA3-256` collision/preimage/PRF security or algebraic PRG hardness, NOT pure Shannon information theory): `src/safety_finality.rs` (WOTS+/hash-OTS public validator signatures & Merkle checkpoints), `src/fractal_wan_mesh.rs` (`SHA3-256` DA Merkle trees, Merkle Sum Tree fraud proofs, and nullifiers), `src/hyper_engine.rs` & `src/pipelined_tcp_cluster.rs` (keyed `SHA3-256` per-tx/per-owner/per-frame PRFs and Fiat-Shamir `gamma` derivation), and `src/key_transport.rs::BsmStreamExpander` (4-round $x^5$ algebraic PRG expanding a fixed 128 B seed across epochs).
 
 ---
 
@@ -255,9 +258,9 @@ Vernam adapts proven high-throughput systems engineering from Bitcoin Core and S
 | Systems Technique | Source Inspiration | Vernam (`VRNM`) Implementation (`src/fast_engine.rs`, `src/turbo_express.rs`, `src/p2p_node.rs`) | Information-Theoretic Guarantee |
 | :--- | :--- | :--- | :--- |
 | **Transitive Seed Gossip** | Bitcoin Core `getaddr`/`addr` & DNS seeds | `P2pNode`: connect to any 1 seed via `--seed`; `/p2p/peers` gossip self-organizes full mesh + tag-deduplicated block sync | Zero static IP lists; Carter–Wegman block chain tags (`p2p_block_key`) |
-| **Compact Block Relay** | Bitcoin Core BIP 152 (SipHash-2-4) | `TurboCompactBatch` / `CompactBatchProposal`: 24-byte `#[repr(C)] TurboTx` mapped via per-round CW key `(r, s)` to 8-byte short IDs | $\Pr[\text{collision}] \le 2^{-63}$ per round; **3.00×** wire reduction (**4.00×** vs 32B `BinaryTx`) |
+| **Compact Block Relay** | Bitcoin Core BIP 152 (SipHash-2-4) | `TurboCompactBatch` / `CompactBatchProposal`: 88-byte `#[repr(C)] TurboTx` (24B body + 64B 4-validator per-sender auth tags) mapped via per-round CW key `(r, s)` to 8-byte short IDs | $\Pr[\text{collision}] \le 2^{-63}$ per round; bounded bucketed mempool; strong wire compression for pre-propagated txs |
 | **Flat State + Undo Log** | Bitcoin Core `CCoinsViewCache` + Solana flat accounts | `TurboLedger` / `IndexedLedger`: contiguous `Vec<u64>` balances & monotonic `last_pages` + pre-allocated LIFO `undo_log` | Zero heap allocation per block; $O(1)$ replay protection; bit-exact rollback |
-| **Persistent BFT Thread Pool** | Bitcoin Core `CCheckQueue` | `TurboExpressCluster`: 4 persistent `#[repr(align(64))]` validator threads, lock-free `AtomicU64` barriers, zero-copy `Arc<[TurboTx]>`, 24 real OTP+CW votes/block, 4-way pipelined single-use CW block seals | Full 2-phase BFT (`PrePrepare → Prepare → Commit`) with `ct_eq_16` seal verification before any vote |
+| **Persistent In-Process BFT Thread Pool** | Bitcoin Core `CCheckQueue` | `TurboExpressCluster`: 4 persistent `#[repr(align(64))]` validator threads in shared memory (in-process microbenchmark, zero TCP/disk), lock-free `AtomicU64` barriers, zero-copy `Arc<[TurboTx]>`, directed per-(leader, follower) CW block seals, per-sender auth | Full 2-phase in-process BFT (`PrePrepare -> Prepare -> Commit`) with `ct_eq_16` seal verification before any vote |
 
 ---
 
@@ -308,30 +311,30 @@ Instead of energy-burning SHA-256 Proof-of-Work or plutocratic coin-weighted Pro
 
 ---
 
-## 5. Measured Real-World & Hardware Benchmarks
+## 5. Historical In-Process Microbenchmarks & Live VPS Measurements
 
-Every figure below is a verified empirical measurement from the `vernam-rs` release binary (`opt-level = 3`, `lto = true`, `codegen-units = 1`, zero external crates).
+Every figure below is a historical v1.0 measurement from the `vernam-rs` release binary (`opt-level = 3`, `lto = true`, `codegen-units = 1`, zero external crates). **Important Scope Note:** The `Turbo Express` and `Turbo Shielded` rows below are **in-process shared-memory microbenchmarks** (zero TCP networking, zero disk persistence, small L1-hot synthetic account rings; v1.0 runs also predated v4.4 per-sender authentication and directed per-validator sealing keys). See `src/hyper_bench.rs` (`vrnm bench --hyper`) for v4.4 hardened per-sender authenticated, 2-phase TCP, and full `prep+exec` measurements.
 
-### 5.1 Local Workstation Benchmarks — Intel Core i9-11900 (16 Threads, AVX-512)
+### 5.1 Local Workstation In-Process Microbenchmarks (Intel Core i9-11900, 16 Threads, AVX-512)
 
-| Subsystem / Benchmark | Hardware / Kernel Backend | Measured Result | Notes |
+| Subsystem / Microbenchmark | Hardware / Kernel Backend | Historical v1.0 Result | Scope & Limitations |
 | :--- | :--- | :--- | :--- |
-| **SIMD OTP XOR (`otp_xor_turbo_in_place`)** | x86_64 `avx512f` (256 B/iter) | **51.0 – 61.29 GB/s** | Peak **61.29 GB/s** (`README.md` sustained run: ~51.0 GB/s); bit-exact with scalar `otp.rs` |
-| **4-Way Pipelined Carter–Wegman MAC** | $\mathbb{F}_{2^{127}-1}$, `bmi2`/`adx` fused 4-way | **13.6M – 15.9M ops/s** (`6.09 GB/s`) | 128-bit unconditional polynomial MAC; volatile-zeroized `CwFastKey` |
-| **Toeplitz QKD Privacy Amplification** | `avx512f + avx512vpopcntdq` 8-way tiled | **177 – 271.8 Mbps** | Peak **271.8 Mbps**; 2-universal GF(2) hashing, 256 B L1-hot blocks |
-| **Turbo Express Lane (`VRNM-Fast`)** | 4 persistent validator threads, 2-phase BFT | **77.6M – 85.7M TPS** (`0.117 ms/block`) | 24 real OTP+CW votes/block + 4-way CW block seals + zero-copy `Arc<[TurboTx]>` *(12.9× over v0.3 `FastExpressCluster` 6.63M TPS)* |
-| **Turbo Shielded Lane (`VRNM-Private`)** | 16 threads, 64 disjoint buckets, IT-MPC | **1.46M – 1.66M TPS** | Full 16-bit range proofs + 16-slot blinded recipients + Schwartz–Zippel RLC + `[rho]*[Z]` blinding *(4.3× over v0.3 `FastShieldedCluster` 383k TPS)* |
-| **BIP-152 Compact Batch Relay** | 5,000-tx batch wire encoding | **3.00× bandwidth reduction** | `120,056 B` (24B `CompactTx`) → `40,060 B` (8B CW short IDs); **4.00×** vs 32B `BinaryTx` |
+| **SIMD OTP XOR (`otp_xor_turbo_in_place`)** | x86_64 `avx512f` (256 B/iter) | **51.0 - 61.29 GB/s** | In-memory buffer XOR; bit-exact with scalar `otp.rs` |
+| **4-Way Pipelined Carter-Wegman MAC** | $\mathbb{F}_{2^{127}-1}$, `bmi2`/`adx` fused 4-way | **13.6M - 15.9M ops/s** (`6.09 GB/s`) | In-memory 128-bit polynomial MAC; volatile-zeroized `CwFastKey` |
+| **Toeplitz QKD Privacy Amplification** | `avx512f + avx512vpopcntdq` 8-way tiled | **177 - 271.8 Mbps** | In-memory 2-universal GF(2) hashing, 256 B L1-hot blocks |
+| **Turbo Express Lane (`VRNM-Fast`, In-Process Microbench)** | 4 threads in shared RAM, zero TCP/disk | **77.6M - 85.7M TPS** (v1.0 unauth ring) | In-process shared-memory microbenchmark only (16 KiB L1-hot ring, zero networking/disk; predated v4.4 per-sender auth + directed keys + CW trailing `* r` fix) |
+| **Turbo Shielded Lane (`VRNM-Private`, In-Process Microbench)** | 16 threads in shared RAM, 64 buckets | **1.46M - 1.66M TPS** (v1.0 online-only) | In-process shared-memory microbenchmark (0 network RTTs, excludes offline Beaver preprocessing) |
+| **BIP-152 Compact Batch Relay** | 5,000-tx batch wire encoding | **3.00x bandwidth reduction** (v1.0 24B tx) | 8B CW short IDs per pre-propagated tx (v4.4 adds 64B per-sender auth tags to full tx wire format) |
 
-### 5.2 Live Cloud VPS Benchmarks — 1-vCore ARM64 VPS (`88.216.62.115`, Ubuntu 24.04)
+### 5.2 Live Cloud VPS Measurements (1-vCore ARM64 VPS `88.216.62.115`, Ubuntu 24.04)
 
-| Subsystem / Live Testnet Metric | Environment | Measured Result | Notes |
+| Subsystem / Live Testnet Metric | Environment | Historical v1.0 Result | Scope & Limitations |
 | :--- | :--- | :--- | :--- |
-| **OTP XOR (`scalar-u64` / ARM64 NEON)** | 1-vCore `aarch64`, Ubuntu 24.04 | **22.10 GB/s** | Portable 4× unrolled `u64` kernel auto-vectorized to NEON |
-| **4-Way Carter–Wegman MAC** | 1-vCore `aarch64`, $\mathbb{F}_{2^{127}-1}$ | **9.79M ops/s** | Portable branchless Mersenne field multiply-add |
-| **Turbo Express BFT (`VRNM-Fast`)** | 1-vCore `aarch64`, 4-validator BFT | **5.29M TPS** | Full 2-phase BFT + OTP/CW votes + single-use CW seals on 1 vCore |
-| **Turbo Shielded IT-MPC (`VRNM-Private`)** | 1-vCore `aarch64`, full 16-bit/16-slot | **166k TPS** | Complete confidential range + blinded recipient proofs on 1 vCore |
-| **Live Cross-Atlantic Finality** | Client → Live ARM64 VPS (`88.216.62.115`) | **~340 ms** end-to-end | Express & Shielded finality dominated by WAN RTT; server IT-MPC compute adds **+1.3 ms** |
+| **OTP XOR (`scalar-u64` / ARM64 NEON)** | 1-vCore `aarch64`, Ubuntu 24.04 | **22.10 GB/s** | In-memory 4x unrolled `u64` kernel auto-vectorized to NEON |
+| **4-Way Carter-Wegman MAC** | 1-vCore `aarch64`, $\mathbb{F}_{2^{127}-1}$ | **9.79M ops/s** | In-memory branchless Mersenne field multiply-add |
+| **Turbo Express (`VRNM-Fast`, In-Process Microbench)** | 1-vCore `aarch64`, 4 threads shared RAM | **5.29M TPS** (v1.0 unauth ring) | In-process shared-memory microbenchmark (zero TCP/disk; predated v4.4 per-sender auth) |
+| **Turbo Shielded (`VRNM-Private`, In-Process Microbench)** | 1-vCore `aarch64`, shared RAM | **166k TPS** (v1.0 online-only) | In-process shared-memory microbenchmark (0 network RTTs, excludes offline Beaver prep) |
+| **Live Cross-Atlantic Finality** | Client -> Live ARM64 VPS (`88.216.62.115`) | **~340 ms** end-to-end | Express & Shielded finality dominated by WAN RTT; server IT-MPC compute adds **+1.3 ms** |
 
 ---
 

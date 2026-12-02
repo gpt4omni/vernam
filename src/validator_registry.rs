@@ -231,6 +231,8 @@ pub struct ValidatorRegistry {
     records: BTreeMap<ValidatorId, ValidatorRecord>,
     /// Tracks recent Core promotions `(epoch, count)` to enforce slow-churn rotation caps.
     recent_rotations: Vec<(u64, usize)>,
+    /// Tracks recent ActiveCore unbond exits `(epoch, count)` to enforce slow-churn exit caps (H-27).
+    recent_exits: Vec<(u64, usize)>,
 }
 
 impl ValidatorRegistry {
@@ -304,6 +306,7 @@ impl ValidatorRegistry {
             max_core_seats: cfg.max_core_seats,
             records,
             recent_rotations: Vec::new(),
+            recent_exits: Vec::new(),
         })
     }
 
@@ -543,10 +546,39 @@ impl ValidatorRegistry {
                 }
             }
         };
-        if is_active_core && self.active_core_ids().len() <= 4 {
-            return Err(RegistryError::InvalidLifecycleTransition(
-                "cannot unbond when ActiveCore would drop below minimum BFT quorum (4)".into(),
-            ));
+        if is_active_core {
+            let current_core = self.active_core_ids();
+            if current_core.len() <= 4 {
+                return Err(RegistryError::InvalidLifecycleTransition(
+                    "cannot unbond when ActiveCore would drop below minimum BFT quorum (4)".into(),
+                ));
+            }
+            // H-27: Enforce slow-churn exit cap on ActiveCore unbonding.
+            let bft = compute_bft_params(current_core.len())
+                .map_err(|e| RegistryError::InvalidLifecycleTransition(e.to_string()))?;
+            let window_start = self
+                .current_epoch
+                .saturating_sub(self.bond_policy.rotation_window_epochs);
+            self.recent_exits.retain(|&(ep, _)| ep >= window_start);
+            let exits_in_window: usize = self.recent_exits.iter().map(|&(_, c)| c).sum();
+            let max_exits = max_core_rotations_per_window(bft);
+            if exits_in_window >= max_exits {
+                return Err(RegistryError::InvalidLifecycleTransition(format!(
+                    "ActiveCore unbond would exceed slow-churn exit cap ({exits_in_window}/{max_exits} in window)"
+                )));
+            }
+            // H-27: Enforce post-exit 4D QuorumDiversityPolicy so an exit can never leave
+            // ActiveCore in an invalid diversity state that blocks all future promotions.
+            let remaining_profiles: Vec<QuorumDiversityProfile> = current_core
+                .iter()
+                .filter(|&&vid| vid != tx.validator_id)
+                .filter_map(|id| self.records.get(id).map(|r| r.identity.diversity))
+                .collect();
+            let post_bft = compute_bft_params(remaining_profiles.len())
+                .map_err(|e| RegistryError::InvalidLifecycleTransition(e.to_string()))?;
+            self.diversity_policy
+                .validate(&remaining_profiles, post_bft)
+                .map_err(|e| RegistryError::DiversityViolation(e.to_string()))?;
         }
         let unlock_epoch = self
             .current_epoch
@@ -554,6 +586,9 @@ impl ValidatorRegistry {
         tokenomics
             .initiate_unbonding(tx.validator_id, unlock_epoch)
             .map_err(|e| RegistryError::TokenomicsError(e.to_string()))?;
+        if is_active_core {
+            self.recent_exits.push((self.current_epoch, 1));
+        }
         let rec = self
             .records
             .get_mut(&tx.validator_id)
@@ -643,6 +678,15 @@ impl ValidatorRegistry {
         beacon: &EpochBeaconOutput,
         locked_prev_header_hash: Digest32,
     ) -> Result<CommitteeRotationReceipt, RegistryError> {
+        self.rotate_epoch_committee_internal(beacon, locked_prev_header_hash, None)
+    }
+
+    fn rotate_epoch_committee_internal(
+        &mut self,
+        beacon: &EpochBeaconOutput,
+        locked_prev_header_hash: Digest32,
+        tokenomics: Option<&TokenomicsEngine>,
+    ) -> Result<CommitteeRotationReceipt, RegistryError> {
         let next_epoch = self.current_epoch.saturating_add(1);
         // M-18: Enforce exact beacon.epoch binding before advancing current_epoch!
         if beacon.epoch != next_epoch {
@@ -653,6 +697,34 @@ impl ValidatorRegistry {
         }
         self.current_epoch = next_epoch;
         let epoch = self.current_epoch;
+
+        // H-27: Synchronize slashed/ejected/jailed probation candidates with TokenomicsEngine
+        // BEFORE candidate selection so a slashed probation candidate is cleanly evicted/skipped
+        // instead of permanently freezing epoch advancement!
+        if let Some(tok) = tokenomics {
+            for (&vid, rec) in self.records.iter_mut() {
+                if matches!(rec.lifecycle, ValidatorLifecycle::OuterPoolProbation { .. })
+                    && let Some(v) = tok.vault(vid)
+                {
+                    match v.status {
+                        crate::tokenomics::ValidatorStatus::Ejected => {
+                            rec.bond_locked = 0;
+                            rec.slashing_count = rec.slashing_count.saturating_add(1);
+                            rec.lifecycle = ValidatorLifecycle::Ejected {
+                                slashed_epoch: epoch,
+                            };
+                        }
+                        crate::tokenomics::ValidatorStatus::Jailed => {
+                            rec.bond_locked = v.bond;
+                            rec.lifecycle = ValidatorLifecycle::Jailed {
+                                slashed_epoch: epoch,
+                            };
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
 
         // Mix threshold beacon gamma with finality-locked header hash so even a biased beacon
         // cannot grind committee selection without rewriting locked finality history!
@@ -676,7 +748,8 @@ impl ValidatorRegistry {
         let free_seats = self.max_core_seats.saturating_sub(current_core.len());
         let max_promote = remaining_churn.min(free_seats);
 
-        // Gather eligible OuterPoolProbation candidates who finished probation + >=1 verified PoP.
+        // Gather eligible OuterPoolProbation candidates who finished probation + >=1 verified PoP
+        // AND hold a valid, non-slashed Probation/Active vault in TokenomicsEngine when provided.
         let mut eligible: Vec<ValidatorId> = self
             .records
             .iter()
@@ -685,7 +758,19 @@ impl ValidatorRegistry {
                     if self.bond_policy.is_probation_complete(joined_epoch, epoch)
                         && rec.verified_pop_epochs >= 1 =>
                 {
-                    Some(id)
+                    let tok_ok = match tokenomics {
+                        Some(tok) => tok.vault(id).is_some_and(|v| {
+                            v.bond >= v.required_bond
+                                && v.bond == v.required_bond
+                                && matches!(
+                                    v.status,
+                                    crate::tokenomics::ValidatorStatus::Probation
+                                        | crate::tokenomics::ValidatorStatus::Active
+                                )
+                        }),
+                        None => true,
+                    };
+                    if tok_ok { Some(id) } else { None }
                 }
                 _ => None,
             })
@@ -744,32 +829,18 @@ impl ValidatorRegistry {
     }
 
     /// Deterministically advance to `next_epoch`, promote eligible `OuterPoolProbation` candidates
-    /// into `ActiveCore`, AND synchronize their `Active` status in `tokenomics` atomically (H-23, M-18).
+    /// into `ActiveCore`, AND synchronize their `Active` status in `tokenomics` atomically (H-23, H-27, M-18).
     pub fn rotate_epoch_committee_with_tokenomics(
         &mut self,
         beacon: &EpochBeaconOutput,
         locked_prev_header_hash: Digest32,
         tokenomics: &mut TokenomicsEngine,
     ) -> Result<CommitteeRotationReceipt, RegistryError> {
-        // M-18: Stage rotation on a clone first and pre-validate every candidate in tokenomics
-        // BEFORE committing mutations to `self` or `tokenomics`!
+        // H-27 & M-18: Stage rotation on a clone first, filtering/evicting slashed probation
+        // candidates against `tokenomics` BEFORE committing mutations!
         let mut staged = self.clone();
-        let receipt = staged.rotate_epoch_committee(beacon, locked_prev_header_hash)?;
-        for &vid in &receipt.promoted_to_core {
-            let valid_in_tok = tokenomics.vault(vid).is_some_and(|v| {
-                v.bond >= v.required_bond
-                    && matches!(
-                        v.status,
-                        crate::tokenomics::ValidatorStatus::Probation
-                            | crate::tokenomics::ValidatorStatus::Active
-                    )
-            });
-            if !valid_in_tok {
-                return Err(RegistryError::TokenomicsError(format!(
-                    "candidate validator {vid} is not eligible for promotion in TokenomicsEngine"
-                )));
-            }
-        }
+        let receipt =
+            staged.rotate_epoch_committee_internal(beacon, locked_prev_header_hash, Some(tokenomics))?;
         for &vid in &receipt.promoted_to_core {
             tokenomics
                 .promote_validator_from_probation(vid)
@@ -1112,6 +1183,153 @@ mod tests {
         assert!(matches!(
             reg.record(4).unwrap().lifecycle,
             ValidatorLifecycle::Ejected { .. }
+        ));
+    }
+
+    #[test]
+    fn test_h27_slashed_probation_candidate_skipped_and_unbond_enforces_diversity_and_churn() {
+        let mut tok = TokenomicsEngine::with_defaults();
+        tok.mint_genesis_supply(500_000 * VERN_PER_VRNM).unwrap();
+
+        let mut auth = ValidatorAuthRegistry::new();
+        let mut genesis_vals = Vec::new();
+        for id in 0..4u64 {
+            let mut seed = [0u8; 32];
+            seed[0] = (id + 10) as u8;
+            let k = HashOtsValidatorKey::from_seed(id, seed);
+            auth.register_public_key(k.public_key());
+            genesis_vals.push(make_identity(id, &k));
+        }
+
+        let mut bond_policy = CoreBondPolicy::default();
+        bond_policy.outer_pool_probation_epochs = 1;
+        bond_policy.unbonding_epochs = 3;
+        bond_policy.rotation_window_epochs = 10;
+        bond_policy.max_bond_per_seat = Some(DEFAULT_REQUIRED_BOND);
+
+        let mut reg = ValidatorRegistry::from_genesis(
+            GenesisConfig {
+                chain_id: "vernam-h27-1".into(),
+                genesis_timestamp_secs: 1_700_000_000,
+                genesis_validators: genesis_vals,
+                bond_policy,
+                diversity_policy: QuorumDiversityPolicy::default(),
+                allow_simulated_pop: false,
+                max_core_seats: 16,
+            },
+            &mut tok,
+        )
+        .unwrap();
+
+        // Register two probation candidates V4 and V5 at epoch 0.
+        let mut keys_cand = Vec::new();
+        for id in [4u64, 5u64] {
+            let mut seed = [0u8; 32];
+            seed[0] = (id + 40) as u8;
+            let k = HashOtsValidatorKey::from_seed(id, seed);
+            auth.register_public_key(k.public_key());
+            let mut btx = BondValidatorTx {
+                chain_id: "vernam-h27-1".into(),
+                identity: make_identity(id, &k),
+                bond_amount: DEFAULT_REQUIRED_BOND,
+                epoch: 0,
+                sig: ValidatorVoteSig {
+                    validator_id: id,
+                    ots_sig_bytes: Vec::new(),
+                    uss_tag: None,
+                },
+            };
+            btx.sig = k.sign_message(&btx.sign_bytes());
+            reg.submit_bond_tx(&btx, &auth, &mut tok).unwrap();
+            reg.record_verified_pop(id, 0, PopTransportProvenance::Tier1EtsiQkd)
+                .unwrap();
+            keys_cand.push(k);
+        }
+
+        // Slash & eject probation candidate V4 directly in TokenomicsEngine!
+        tok.slash_validator(4, SlashingOffense::Equivocation).unwrap();
+
+        // H-27: rotate_epoch_committee_with_tokenomics MUST skip/evict V4, advance epoch to 1,
+        // and promote honest V5 cleanly instead of freezing epoch advancement!
+        let beacon1 = EpochBeaconOutput {
+            epoch: 1,
+            gamma: 0xABCDEF1234567891u128,
+            qualified_validators: vec![0, 1, 2, 3],
+            reconstructed_validators: Vec::new(),
+            disqualified_validators: Vec::new(),
+        };
+        let r1 = reg
+            .rotate_epoch_committee_with_tokenomics(&beacon1, [0x33; 32], &mut tok)
+            .unwrap();
+        assert_eq!(r1.epoch, 1);
+        assert_eq!(r1.promoted_to_core, vec![5]);
+        assert!(matches!(
+            reg.record(4).unwrap().lifecycle,
+            ValidatorLifecycle::Ejected { .. }
+        ));
+
+        // Promote a 6th validator V6 (in epoch 11 after window) so ActiveCore has 6 seats,
+        // then prove slow-churn exit cap allows 1 exit in window and rejects a 2nd ActiveCore exit.
+        let k6 = HashOtsValidatorKey::from_seed(6, [0x66; 32]);
+        auth.register_public_key(k6.public_key());
+        let mut btx6 = BondValidatorTx {
+            chain_id: "vernam-h27-1".into(),
+            identity: make_identity(6, &k6),
+            bond_amount: DEFAULT_REQUIRED_BOND,
+            epoch: 1,
+            sig: ValidatorVoteSig {
+                validator_id: 6,
+                ots_sig_bytes: Vec::new(),
+                uss_tag: None,
+            },
+        };
+        btx6.sig = k6.sign_message(&btx6.sign_bytes());
+        reg.submit_bond_tx(&btx6, &auth, &mut tok).unwrap();
+        reg.record_verified_pop(6, 1, PopTransportProvenance::Tier1EtsiQkd)
+            .unwrap();
+
+        for ep in 2..=12u64 {
+            let b = EpochBeaconOutput {
+                epoch: ep,
+                gamma: 0x1000 + ep as u128,
+                qualified_validators: vec![0, 1, 2, 3],
+                reconstructed_validators: Vec::new(),
+                disqualified_validators: Vec::new(),
+            };
+            reg.rotate_epoch_committee_with_tokenomics(&b, [ep as u8; 32], &mut tok)
+                .unwrap();
+        }
+        assert_eq!(reg.active_core_ids().len(), 6);
+
+        // First ActiveCore exit (V5) succeeds.
+        let mut utx5 = UnbondValidatorTx {
+            chain_id: "vernam-h27-1".into(),
+            validator_id: 5,
+            epoch: 12,
+            sig: ValidatorVoteSig {
+                validator_id: 5,
+                ots_sig_bytes: Vec::new(),
+                uss_tag: None,
+            },
+        };
+        utx5.sig = keys_cand[1].sign_message(&utx5.sign_bytes());
+        reg.submit_unbond_tx(&utx5, &auth, &mut tok).unwrap();
+
+        // Second ActiveCore exit (V6) in same rotation window MUST fail slow-churn exit cap!
+        let mut utx6 = UnbondValidatorTx {
+            chain_id: "vernam-h27-1".into(),
+            validator_id: 6,
+            epoch: 12,
+            sig: ValidatorVoteSig {
+                validator_id: 6,
+                ots_sig_bytes: Vec::new(),
+                uss_tag: None,
+            },
+        };
+        utx6.sig = k6.sign_message(&utx6.sign_bytes());
+        assert!(matches!(
+            reg.submit_unbond_tx(&utx6, &auth, &mut tok),
+            Err(RegistryError::InvalidLifecycleTransition(_))
         ));
     }
 }

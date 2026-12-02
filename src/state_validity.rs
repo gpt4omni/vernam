@@ -250,10 +250,12 @@ impl SupplySnapshot {
     }
 }
 
-/// Publicly verifiable block header committing to state root, tx root, nullifier root, and supply.
+/// Publicly verifiable block header committing to height, epoch, state root, tx root, nullifier root, and supply.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlockValidityHeader {
     pub height: u64,
+    /// Protocol epoch governing `smooth_epoch_reward(epoch)` and cumulative supply cap (C-21).
+    pub epoch: u64,
     pub prev_block_hash: [u8; 32],
     pub state_root: [u8; 32],
     pub tx_root: [u8; 32],
@@ -264,8 +266,9 @@ pub struct BlockValidityHeader {
 impl BlockValidityHeader {
     /// Compute canonical 256-bit block hash.
     pub fn header_hash<H: StateHash256>(&self) -> [u8; 32] {
-        let mut buf = Vec::with_capacity(8 + 32 * 4 + 56);
+        let mut buf = Vec::with_capacity(16 + 32 * 4 + 56);
         buf.extend_from_slice(&self.height.to_le_bytes());
+        buf.extend_from_slice(&self.epoch.to_le_bytes());
         buf.extend_from_slice(&self.prev_block_hash);
         buf.extend_from_slice(&self.state_root);
         buf.extend_from_slice(&self.tx_root);
@@ -435,6 +438,7 @@ pub struct StateFraudProof {
 impl StateFraudProof {
     fn encode_header(hdr: &BlockValidityHeader, out: &mut Vec<u8>) {
         out.extend_from_slice(&hdr.height.to_le_bytes());
+        out.extend_from_slice(&hdr.epoch.to_le_bytes());
         out.extend_from_slice(&hdr.prev_block_hash);
         out.extend_from_slice(&hdr.state_root);
         out.extend_from_slice(&hdr.tx_root);
@@ -443,27 +447,29 @@ impl StateFraudProof {
     }
 
     fn decode_header(bytes: &[u8], off: &mut usize) -> Option<BlockValidityHeader> {
-        if *off + 192 > bytes.len() {
+        if *off + 200 > bytes.len() {
             return None;
         }
-        let s = &bytes[*off..*off + 192];
-        *off += 192;
+        let s = &bytes[*off..*off + 200];
+        *off += 200;
         let height = u64::from_le_bytes(s[0..8].try_into().ok()?);
-        let prev_block_hash: [u8; 32] = s[8..40].try_into().ok()?;
-        let state_root: [u8; 32] = s[40..72].try_into().ok()?;
-        let tx_root: [u8; 32] = s[72..104].try_into().ok()?;
-        let nullifier_root: [u8; 32] = s[104..136].try_into().ok()?;
+        let epoch = u64::from_le_bytes(s[8..16].try_into().ok()?);
+        let prev_block_hash: [u8; 32] = s[16..48].try_into().ok()?;
+        let state_root: [u8; 32] = s[48..80].try_into().ok()?;
+        let tx_root: [u8; 32] = s[80..112].try_into().ok()?;
+        let nullifier_root: [u8; 32] = s[112..144].try_into().ok()?;
         let supply = SupplySnapshot {
-            total_minted: u64::from_le_bytes(s[136..144].try_into().ok()?),
-            circulating_supply: u64::from_le_bytes(s[144..152].try_into().ok()?),
-            total_burned: u64::from_le_bytes(s[152..160].try_into().ok()?),
-            total_bonded: u64::from_le_bytes(s[160..168].try_into().ok()?),
-            liquid_supply: u64::from_le_bytes(s[168..176].try_into().ok()?),
-            shielded_pool_locked: u64::from_le_bytes(s[176..184].try_into().ok()?),
-            express_balances_sum: u64::from_le_bytes(s[184..192].try_into().ok()?),
+            total_minted: u64::from_le_bytes(s[144..152].try_into().ok()?),
+            circulating_supply: u64::from_le_bytes(s[152..160].try_into().ok()?),
+            total_burned: u64::from_le_bytes(s[160..168].try_into().ok()?),
+            total_bonded: u64::from_le_bytes(s[168..176].try_into().ok()?),
+            liquid_supply: u64::from_le_bytes(s[176..184].try_into().ok()?),
+            shielded_pool_locked: u64::from_le_bytes(s[184..192].try_into().ok()?),
+            express_balances_sum: u64::from_le_bytes(s[192..200].try_into().ok()?),
         };
         Some(BlockValidityHeader {
             height,
+            epoch,
             prev_block_hash,
             state_root,
             tx_root,
@@ -917,6 +923,7 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
         let nullifier_root = Self::compute_nullifier_root_from(&spent_nullifiers);
         let tip_header = BlockValidityHeader {
             height: 0,
+            epoch: 0,
             prev_block_hash: [0u8; 32],
             state_root,
             tx_root,
@@ -990,9 +997,10 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
         compute_merkle_root::<H>(&leaves)
     }
 
-    /// Execute a valid block atomically and advance `tip_header`.
-    pub fn apply_block_verified<V: TxAuthVerifier>(
+    /// Execute a valid block atomically at an explicit protocol `epoch` and advance `tip_header` (C-21).
+    pub fn apply_block_verified_at_epoch<V: TxAuthVerifier>(
         &mut self,
+        epoch: u64,
         txs: &[ValidatedTx],
         verifier: &V,
     ) -> Result<BlockValidityHeader, FraudProofKind> {
@@ -1001,13 +1009,21 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
             .height
             .checked_add(1)
             .ok_or(FraudProofKind::InvalidStateRoot)?;
-        let (next_balances, next_nullifiers, next_supply) =
-            Self::simulate_block(&self.balances, &self.spent_nullifiers, self.supply, next_height, txs, verifier)
-                .map_err(|(kind, _)| kind)?;
+        let (next_balances, next_nullifiers, next_supply) = Self::simulate_block(
+            &self.balances,
+            &self.spent_nullifiers,
+            self.supply,
+            next_height,
+            epoch,
+            txs,
+            verifier,
+        )
+        .map_err(|(kind, _)| kind)?;
 
         let tx_leaves: Vec<[u8; 32]> = txs.iter().map(ValidatedTx::leaf_hash::<H>).collect();
         let next_header = BlockValidityHeader {
             height: next_height,
+            epoch,
             prev_block_hash: self.tip_header.header_hash::<H>(),
             state_root: Self::compute_state_root_from(&next_balances),
             tx_root: compute_merkle_root::<H>(&tx_leaves),
@@ -1022,11 +1038,26 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
         Ok(next_header)
     }
 
+    /// Execute a valid block atomically (defaulting `epoch = next_height`) and advance `tip_header`.
+    pub fn apply_block_verified<V: TxAuthVerifier>(
+        &mut self,
+        txs: &[ValidatedTx],
+        verifier: &V,
+    ) -> Result<BlockValidityHeader, FraudProofKind> {
+        let next_height = self
+            .tip_header
+            .height
+            .checked_add(1)
+            .ok_or(FraudProofKind::InvalidStateRoot)?;
+        self.apply_block_verified_at_epoch(next_height, txs, verifier)
+    }
+
     fn simulate_block<V: TxAuthVerifier>(
         pre_balances: &BTreeMap<[u8; 32], u64>,
         pre_nullifiers: &BTreeSet<NullifierKey>,
         pre_supply: SupplySnapshot,
         height: u64,
+        epoch: u64,
         txs: &[ValidatedTx],
         verifier: &V,
     ) -> Result<(BTreeMap<[u8; 32], u64>, BTreeSet<NullifierKey>, SupplySnapshot), (FraudProofKind, usize)>
@@ -1039,11 +1070,11 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
         for (idx, tx) in txs.iter().enumerate() {
             match tx.kind {
                 TxKind::MintSubsidy => {
-                    // H-17: Enforce MintSubsidy.sender_addr == [0u8; 32]; M-16: align cumulative cap
-                    // with perpetual tail emission `max_cumulative_supply_at_epoch(height)`.
+                    // H-17 & C-21: Enforce MintSubsidy.sender_addr == [0u8; 32] and align per-block
+                    // subsidy & cumulative cap with `epoch` (matching BlockHeader's smooth_epoch_reward(epoch)).
                     if minted_this_block
                         || tx.sender_addr != [0u8; 32]
-                        || tx.amount > epoch_reward(height)
+                        || tx.amount > epoch_reward(epoch)
                         || tx.fee_burn != 0
                     {
                         return Err((FraudProofKind::SupplyInflation, idx));
@@ -1052,7 +1083,7 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
                         .total_minted
                         .checked_add(tx.amount)
                         .ok_or((FraudProofKind::SupplyInflation, idx))?;
-                    if new_minted > crate::tokenomics::max_cumulative_supply_at_epoch(height) {
+                    if new_minted > crate::tokenomics::max_cumulative_supply_at_epoch(epoch) {
                         return Err((FraudProofKind::SupplyInflation, idx));
                     }
                     supply.total_minted = new_minted;
@@ -1223,14 +1254,14 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
         let bad_hash = bad_header.header_hash::<H>();
         let tx_leaves: Vec<[u8; 32]> = txs.iter().map(ValidatedTx::leaf_hash::<H>).collect();
 
-        // 1. Header-level supply conservation & halving-schedule check (zero witnesses needed!).
+        // 1. Header-level supply conservation & epoch-reward check (C-21: uses bad_header.epoch!).
         let minted_delta = bad_header
             .supply
             .total_minted
             .saturating_sub(prev_header.supply.total_minted);
         if bad_header.supply.check_invariants().is_err()
             || bad_header.supply.total_minted < prev_header.supply.total_minted
-            || minted_delta > epoch_reward(bad_header.height)
+            || minted_delta > epoch_reward(bad_header.epoch)
         {
             return Err(StateFraudProof {
                 offending_height: bad_header.height,
@@ -1257,6 +1288,7 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
             &self.spent_nullifiers,
             self.supply,
             bad_header.height,
+            bad_header.epoch,
             txs,
             verifier,
         ) {
@@ -1502,23 +1534,70 @@ pub fn verify_spdz_blame_transcript(
     }
 }
 
-/// Canonical signing preimage for non-repudiable SPDZ culprit blame attribution (C-09, H-24).
+/// Canonical pre-opening SPDZ broadcast signing preimage for a BDOZ share opening (H-25).
+///
+/// The sender signs ONLY its own public broadcast `(context_hash, sender_vid, x_i, tag)`
+/// BEFORE any verification or blame occurs (NEVER containing the victim's secret `(k, s)`!),
+/// so rational adversaries are 100% slashable on any algebraic MAC mismatch without post-hoc cooperation.
+pub fn spdz_pre_opening_bdoz_sign_bytes(
+    context_hash: &[u8; 32],
+    sender_vid: u64,
+    x_i: u128,
+    tag: u128,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(96);
+    out.extend_from_slice(b"VRNM_SPDZ_OPEN_BDOZ_V3");
+    out.extend_from_slice(context_hash);
+    out.extend_from_slice(&sender_vid.to_le_bytes());
+    out.extend_from_slice(&x_i.to_le_bytes());
+    out.extend_from_slice(&tag.to_le_bytes());
+    out
+}
+
+/// Canonical pre-opening SPDZ broadcast signing preimage for a non-canonical field element (H-25).
+pub fn spdz_pre_opening_noncanon_sign_bytes(
+    context_hash: &[u8; 32],
+    sender_vid: u64,
+    raw_elem: u128,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(80);
+    out.extend_from_slice(b"VRNM_SPDZ_OPEN_SNOC_V3");
+    out.extend_from_slice(context_hash);
+    out.extend_from_slice(&sender_vid.to_le_bytes());
+    out.extend_from_slice(&raw_elem.to_le_bytes());
+    out
+}
+
+/// Derive the culprit's pre-opening SPDZ signing bytes directly from a structured `SBDZ`/`SNOC`
+/// transcript, excluding the victim's secret `(k, s)` keys (H-25).
 pub fn spdz_blame_culprit_sign_bytes(
     bad_header_hash: &[u8; 32],
     culprit_vid: u64,
     transcript_bytes: &[u8],
-) -> Vec<u8> {
-    let mut out = Vec::with_capacity(64 + transcript_bytes.len());
-    out.extend_from_slice(b"VRNM_SPDZ_CULPRIT_BLAME_V2");
-    out.extend_from_slice(bad_header_hash);
-    out.extend_from_slice(&culprit_vid.to_le_bytes());
-    out.extend_from_slice(&(transcript_bytes.len() as u32).to_le_bytes());
-    out.extend_from_slice(transcript_bytes);
-    out
+) -> Result<Vec<u8>, FraudProofVerifyError> {
+    if transcript_bytes.len() == 100 && &transcript_bytes[0..4] == b"SBDZ" {
+        let x_i = u128::from_le_bytes(transcript_bytes[68..84].try_into().unwrap());
+        let bad_tag = u128::from_le_bytes(transcript_bytes[84..100].try_into().unwrap());
+        Ok(spdz_pre_opening_bdoz_sign_bytes(
+            bad_header_hash,
+            culprit_vid,
+            x_i,
+            bad_tag,
+        ))
+    } else if transcript_bytes.len() == 52 && &transcript_bytes[0..4] == b"SNOC" {
+        let raw_elem = u128::from_le_bytes(transcript_bytes[36..52].try_into().unwrap());
+        Ok(spdz_pre_opening_noncanon_sign_bytes(
+            bad_header_hash,
+            culprit_vid,
+            raw_elem,
+        ))
+    } else {
+        Err(FraudProofVerifyError::ProofDoesNotDemonstrateFraud)
+    }
 }
 
 /// Cryptographically verify a `StateFraudProof` of kind `SpdzMacCheaterBlame` by validating BOTH
-/// the algebraic BDOZ/SNOC transcript AND a non-repudiable culprit signature (C-09, H-24).
+/// the algebraic BDOZ/SNOC transcript AND the culprit's pre-opening broadcast signature (C-09, H-25).
 pub fn verify_authenticated_spdz_blame_proof<H: StateHash256>(
     proof: &StateFraudProof,
     culprit_vid: u64,
@@ -1540,7 +1619,7 @@ pub fn verify_authenticated_spdz_blame_proof<H: StateHash256>(
     if culprit_sig.validator_id != culprit_vid {
         return Err(FraudProofVerifyError::ProofDoesNotDemonstrateFraud);
     }
-    let msg = spdz_blame_culprit_sign_bytes(&bad_hash, culprit_vid, &cert.transcript_bytes);
+    let msg = spdz_blame_culprit_sign_bytes(&bad_hash, culprit_vid, &cert.transcript_bytes)?;
     if !verifier.verify_validator_vote_non_repudiable(culprit_vid, &msg, culprit_sig) {
         return Err(FraudProofVerifyError::ProofDoesNotDemonstrateFraud);
     }
@@ -1574,7 +1653,7 @@ pub fn verify_state_fraud_proof<H: StateHash256, V: TxAuthVerifier>(
 
     match proof.kind {
         FraudProofKind::SupplyInflation => {
-            // Case A: header-only conservation or halving schedule violation.
+            // Case A: header-only conservation or epoch reward schedule violation (C-21: uses bad_header.epoch!).
             let minted_delta = proof
                 .bad_header
                 .supply
@@ -1582,12 +1661,12 @@ pub fn verify_state_fraud_proof<H: StateHash256, V: TxAuthVerifier>(
                 .saturating_sub(proof.prev_header.supply.total_minted);
             if proof.bad_header.supply.check_invariants().is_err()
                 || proof.bad_header.supply.total_minted < proof.prev_header.supply.total_minted
-                || minted_delta > epoch_reward(proof.bad_header.height)
+                || minted_delta > epoch_reward(proof.bad_header.epoch)
             {
                 return Ok(());
             }
             // Case B: offending MintSubsidy tx committed in tx_root violates subsidy rules
-            // (including H-22 fee_burn > 0 check).
+            // (including H-22 fee_burn > 0 check and C-21 epoch alignment).
             if let (Some(tx), Some(tx_w)) = (&proof.tx, &proof.tx_witness) {
                 if tx_w.leaf_hash != tx.leaf_hash::<H>()
                     || !verify_merkle_witness::<H>(tx_w, &proof.bad_header.tx_root)
@@ -1597,7 +1676,7 @@ pub fn verify_state_fraud_proof<H: StateHash256, V: TxAuthVerifier>(
                 if tx.kind == TxKind::MintSubsidy
                     && (tx.sender_addr != [0u8; 32]
                         || tx.fee_burn > 0
-                        || tx.amount > epoch_reward(proof.bad_header.height)
+                        || tx.amount > epoch_reward(proof.bad_header.epoch)
                         || proof
                             .prev_header
                             .supply
@@ -1605,7 +1684,7 @@ pub fn verify_state_fraud_proof<H: StateHash256, V: TxAuthVerifier>(
                             .checked_add(tx.amount)
                             .is_none_or(|s| {
                                 s > crate::tokenomics::max_cumulative_supply_at_epoch(
-                                    proof.bad_header.height,
+                                    proof.bad_header.epoch,
                                 )
                             }))
                 {
@@ -1647,6 +1726,7 @@ pub fn verify_state_fraud_proof<H: StateHash256, V: TxAuthVerifier>(
                     &null_set,
                     proof.prev_header.supply,
                     proof.bad_header.height,
+                    proof.bad_header.epoch,
                     txs,
                     verifier,
                 ) {
@@ -1829,8 +1909,12 @@ pub fn verify_state_fraud_proof<H: StateHash256, V: TxAuthVerifier>(
                 }
             }
 
+            // M-14: Align with simulate_block (amount == 0 and ExpressTransfer self-transfer).
             let total_debit = tx.amount.checked_add(tx.fee_burn);
-            if total_debit.is_none_or(|d| effective_bal < d) {
+            if tx.amount == 0
+                || (tx.kind == TxKind::ExpressTransfer && tx.sender_addr == tx.recipient_addr)
+                || total_debit.is_none_or(|d| effective_bal < d)
+            {
                 Ok(())
             } else {
                 Err(FraudProofVerifyError::ProofDoesNotDemonstrateFraud)
@@ -1879,8 +1963,9 @@ pub fn verify_state_fraud_proof<H: StateHash256, V: TxAuthVerifier>(
                 }
             }
 
+            // M-14: Align ShieldedPoolOverdraw with simulate_block (`tx.amount == 0`).
             let total_debit = tx.amount.checked_add(tx.fee_burn);
-            if total_debit.is_none_or(|d| d > effective_pool) {
+            if tx.amount == 0 || total_debit.is_none_or(|d| d > effective_pool) {
                 Ok(())
             } else {
                 Err(FraudProofVerifyError::ProofDoesNotDemonstrateFraud)
@@ -1934,6 +2019,7 @@ pub fn verify_state_fraud_proof<H: StateHash256, V: TxAuthVerifier>(
                 &null_set,
                 proof.prev_header.supply,
                 proof.bad_header.height,
+                proof.bad_header.epoch,
                 txs,
                 verifier,
             )
@@ -2074,6 +2160,7 @@ mod tests {
                 .collect();
             BlockValidityHeader {
                 height: hdr1.height + 1,
+                epoch: hdr1.height + 1,
                 prev_block_hash: hdr1.header_hash::<DefaultFieldSpongeHash256>(),
                 state_root,
                 tx_root: compute_merkle_root::<DefaultFieldSpongeHash256>(&leaves),
@@ -2218,7 +2305,12 @@ mod tests {
         );
         let mut auth_reg = crate::safety_finality::ValidatorAuthRegistry::new();
         auth_reg.register_public_key(culprit_key.public_key());
-        let blame_msg = spdz_blame_culprit_sign_bytes(&bad_hash, 9, &tb);
+        // H-25: Culprit signed ONLY its own pre-opening (x_i, bad_tag), NEVER seeing victim's (k, s)!
+        let blame_msg = spdz_pre_opening_bdoz_sign_bytes(&bad_hash, 9, x_i, bad_tag);
+        assert_eq!(
+            blame_msg,
+            spdz_blame_culprit_sign_bytes(&bad_hash, 9, &tb).unwrap()
+        );
         let culprit_sig = culprit_key.sign_message(&blame_msg);
         assert!(
             verify_authenticated_spdz_blame_proof::<DefaultFieldSpongeHash256>(
@@ -2298,7 +2390,7 @@ mod tests {
             encode_verifiable_spdz_bdoz_blame_transcript(bad_hash, k, s, x_i, valid_tag),
         );
         let fp_honest_tag = DeterministicStateEngine::<DefaultFieldSpongeHash256>::build_spdz_blame_fraud_proof(
-            hdr1,
+            hdr1.clone(),
             bad_hdr_root,
             honest_tag_blame,
         );
@@ -2320,5 +2412,69 @@ mod tests {
             assert_eq!(decoded.offending_height, fp.offending_height);
             assert_eq!(decoded.offending_block_hash, fp.offending_block_hash);
         }
+
+        // C-21: Multi-block epoch 0 at height 2 minting smooth_epoch_reward(0) MUST NOT be flagged as SupplyInflation!
+        let mut eng_c21 = DeterministicStateEngine::<DefaultFieldSpongeHash256>::genesis();
+        let h1_e0 = eng_c21
+            .apply_block_verified_at_epoch(0, &[], &verifier)
+            .unwrap();
+        let mint_e0 = ValidatedTx {
+            kind: TxKind::MintSubsidy,
+            sender_addr: [0u8; 32],
+            recipient_addr: alice,
+            amount: epoch_reward(0),
+            fee_burn: 0,
+            ots_leaf_index: 0,
+            auth_payload: Vec::new(),
+        };
+        let h2_e0 = eng_c21
+            .apply_block_verified_at_epoch(0, &[mint_e0.clone()], &verifier)
+            .unwrap();
+        assert_eq!(h2_e0.height, 2);
+        assert_eq!(h2_e0.epoch, 0);
+        let false_claim = StateFraudProof {
+            offending_height: h2_e0.height,
+            offending_block_hash: h2_e0.header_hash::<DefaultFieldSpongeHash256>(),
+            prev_header: h1_e0,
+            bad_header: h2_e0,
+            kind: FraudProofKind::SupplyInflation,
+            tx_index: 0,
+            tx: Some(mint_e0),
+            tx_witness: None,
+            pre_state_balance: None,
+            pre_state_witness: None,
+            nullifier_witness: None,
+            pre_state_accounts: None,
+            pre_nullifiers: None,
+            block_txs: None,
+            blame_cert: None,
+        };
+        assert!(
+            verify_state_fraud_proof::<DefaultFieldSpongeHash256, _>(&false_claim, &verifier)
+                .is_err(),
+            "C-21: honest multi-block epoch 0 mint must NEVER verify as SupplyInflation fraud"
+        );
+
+        // M-14: Zero-amount and self-transfer ExpressTransfer fraud proofs must verify!
+        let self_tx = signed_tx(TxKind::ExpressTransfer, alice, alice, 10, 0, 50);
+        let bad_hdr_self = make_bad_header(&[self_tx.clone()], engine.supply(), engine.tip_header().state_root);
+        let fp_self = engine
+            .audit_proposed_block(&bad_hdr_self, &[self_tx], &verifier)
+            .unwrap_err();
+        assert_eq!(fp_self.kind, FraudProofKind::InsufficientBalance);
+        assert!(
+            verify_state_fraud_proof::<DefaultFieldSpongeHash256, _>(&fp_self, &verifier).is_ok(),
+            "M-14: self-transfer must verify as InsufficientBalance fraud"
+        );
+        let zero_tx = signed_tx(TxKind::ExpressTransfer, alice, bob, 0, 0, 51);
+        let bad_hdr_zero = make_bad_header(&[zero_tx.clone()], engine.supply(), engine.tip_header().state_root);
+        let fp_zero = engine
+            .audit_proposed_block(&bad_hdr_zero, &[zero_tx], &verifier)
+            .unwrap_err();
+        assert_eq!(fp_zero.kind, FraudProofKind::InsufficientBalance);
+        assert!(
+            verify_state_fraud_proof::<DefaultFieldSpongeHash256, _>(&fp_zero, &verifier).is_ok(),
+            "M-14: zero-amount transfer must verify as InsufficientBalance fraud"
+        );
     }
 }

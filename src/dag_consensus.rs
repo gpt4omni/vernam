@@ -693,10 +693,19 @@ pub struct MysticetiDagEngine {
     max_round_seen: u64,
     /// Headers waiting for 100% of their declared parents to arrive before DAG insertion (C-09).
     pending_headers: BTreeMap<Digest32, DagBatchHeader>,
+    /// Index of buffered pending headers by `(author, round)` so pending equivocations are caught (C-20).
+    pending_by_author_round: BTreeMap<(ValidatorId, u64), Digest32>,
+    /// `(author, round)` pairs known to have equivocated: disqualified as anchors and counted at most once (C-20).
+    equivocated_author_rounds: BTreeSet<(ValidatorId, u64)>,
     /// Deduplication set for emitted equivocation fraud certs per `(author, round)` (M-18).
     emitted_fraud_keys: BTreeSet<(ValidatorId, u64)>,
     emitted_fraud_certs: Vec<UniversalFraudCert>,
 }
+
+/// Maximum future round lookahead accepted into `pending_headers` above `max_round_seen` (C-20).
+pub const MAX_FUTURE_ROUND_LOOKAHEAD: u64 = 64;
+/// Maximum buffered pending headers allowed per individual validator author (C-20).
+pub const MAX_PENDING_PER_AUTHOR: usize = 64;
 
 impl MysticetiDagEngine {
     /// Initialize a shard's Mysticeti DAG engine (`committee.len() >= 4`).
@@ -722,6 +731,8 @@ impl MysticetiDagEngine {
             min_accepted_round: 0,
             max_round_seen: 0,
             pending_headers: BTreeMap::new(),
+            pending_by_author_round: BTreeMap::new(),
+            equivocated_author_rounds: BTreeSet::new(),
             emitted_fraud_keys: BTreeSet::new(),
             emitted_fraud_certs: Vec::new(),
         })
@@ -807,6 +818,13 @@ impl MysticetiDagEngine {
                 min_accepted_round: self.min_accepted_round,
             });
         }
+        // C-20: Bound future-round lookahead so 1 Byzantine validator cannot stuff `round = u64::MAX`
+        // headers into `pending_headers` to exhaust memory permanently.
+        if header.round > self.max_round_seen.saturating_add(MAX_FUTURE_ROUND_LOOKAHEAD) {
+            return Err(DagError::InvalidEncoding(
+                "DAG header round exceeds MAX_FUTURE_ROUND_LOOKAHEAD",
+            ));
+        }
         // M-18 & H-10: Enforce MAX_DAG_PARENTS explicitly in Rust API before equivocation/buffering.
         if header.parents.len() > MAX_DAG_PARENTS {
             return Err(DagError::InvalidEncoding("parent_count exceeds MAX_DAG_PARENTS"));
@@ -840,52 +858,83 @@ impl MysticetiDagEngine {
         }
 
         let digest = header.vertex_digest();
-        if self.vertices_by_digest.contains_key(&digest) {
+        if self.vertices_by_digest.contains_key(&digest) || self.pending_headers.contains_key(&digest) {
             return Ok(Vec::new());
         }
 
-        // 1. Built-in DAG equivocation detector -> build self-verifying UniversalFraudCert!
-        if let Some(&existing_digest) = self.author_round_digest.get(&(header.author, header.round))
-        {
-            if existing_digest != digest {
-                let existing_hdr = self
-                    .vertices_by_digest
+        // 1. C-20: Built-in DAG equivocation detector across BOTH admitted vertices AND buffered
+        //    `pending_headers`! Emits a self-verifying UniversalFraudCert and disqualifies the
+        //    equivocating `(author, round)` from anchor leadership, while STILL recording the
+        //    validly-signed sibling vertex so honest children citing its digest resolve parents
+        //    without stalling N = 4 liveness under f = 1 equivocation!
+        let existing_equiv_hdr: Option<(Digest32, DagBatchHeader)> =
+            if let Some(&existing_digest) = self.author_round_digest.get(&(header.author, header.round))
+                && existing_digest != digest
+            {
+                self.vertices_by_digest
                     .get(&existing_digest)
-                    .ok_or(DagError::InvalidEncoding("missing existing DAG header"))?;
-                let raw_a = existing_hdr.to_bytes()?;
-                let raw_b = header.to_bytes()?;
-                let len_a = u16::try_from(raw_a.len())
-                    .map_err(|_| DagError::InvalidEncoding("DAG header A too large"))?;
-                let len_b = u16::try_from(raw_b.len())
-                    .map_err(|_| DagError::InvalidEncoding("DAG header B too large"))?;
-                let mut evidence = Vec::with_capacity(8 + raw_a.len() + raw_b.len());
-                evidence.extend_from_slice(b"DGEQ");
-                evidence.extend_from_slice(&len_a.to_le_bytes());
-                evidence.extend_from_slice(&raw_a);
-                evidence.extend_from_slice(&len_b.to_le_bytes());
-                evidence.extend_from_slice(&raw_b);
-                let fraud_cert = UniversalFraudCert::new(
-                    UniversalFraudKind::Equivocation,
-                    self.shard_id,
-                    header.epoch,
-                    header.round,
-                    vec![header.author],
-                    existing_digest,
-                    digest,
-                    evidence,
-                )
-                .map_err(|_| DagError::InvalidEncoding("failed to build DAG fraud cert"))?;
-                // M-18: Deduplicate emitted_fraud_certs per (author, round) to prevent OOM spam.
-                if self.emitted_fraud_keys.insert((header.author, header.round)) {
-                    self.emitted_fraud_certs.push(fraud_cert.clone());
+                    .cloned()
+                    .map(|h| (existing_digest, h))
+            } else if let Some(&pending_digest) =
+                self.pending_by_author_round.get(&(header.author, header.round))
+                && pending_digest != digest
+            {
+                self.pending_headers
+                    .get(&pending_digest)
+                    .cloned()
+                    .map(|h| (pending_digest, h))
+            } else {
+                None
+            };
+
+        if let Some((existing_digest, existing_hdr)) = existing_equiv_hdr {
+            let fraud_cert =
+                self.record_dag_equivocation(existing_digest, &existing_hdr, digest, &header)?;
+
+            // Still admit or buffer the validly-signed equivocating vertex (under quarantine in
+            // `equivocated_author_rounds`) so honest children referencing `digest` never stall!
+            let mut dummy_waves = Vec::new();
+            let parents_ready = if header.round == 0 {
+                true
+            } else if header.parents.len() >= self.quorum() {
+                let prev_round = header.round - 1;
+                let mut parent_authors = BTreeSet::new();
+                let mut all_present = true;
+                let mut rounds_ok = true;
+                for p in &header.parents {
+                    match self.vertices_by_digest.get(p) {
+                        Some(ph) if ph.round == prev_round => {
+                            parent_authors.insert(ph.author);
+                        }
+                        Some(_) => {
+                            rounds_ok = false;
+                            break;
+                        }
+                        None => {
+                            all_present = false;
+                        }
+                    }
                 }
-                return Err(DagError::EquivocationDetected {
-                    author: header.author,
-                    round: header.round,
-                    fraud_cert: Box::new(fraud_cert),
-                });
+                rounds_ok && all_present && parent_authors.len() >= self.quorum()
+            } else {
+                false
+            };
+
+            if parents_ready {
+                self.insert_equivocating_vertex(digest, header.clone(), &mut dummy_waves);
+                self.drain_ready_pending(&mut dummy_waves);
+            } else if header.round > 0
+                && header.parents.len() >= self.quorum()
+                && self.can_buffer_pending(header.author)
+            {
+                self.pending_headers.insert(digest, header.clone());
             }
-            return Ok(Vec::new());
+
+            return Err(DagError::EquivocationDetected {
+                author: header.author,
+                round: header.round,
+                fraud_cert: Box::new(fraud_cert),
+            });
         }
 
         // 2. C-09: Enforce 100% parent completeness & round == header.round - 1!
@@ -914,12 +963,15 @@ impl MysticetiDagEngine {
                 }
             }
             if missing_any {
-                if self.pending_headers.len() >= MAX_PENDING_DAG_HEADERS {
+                if !self.can_buffer_pending(header.author) {
                     return Err(DagError::InsufficientParents {
                         have: parent_authors.len(),
                         need: header.parents.len(),
                     });
                 }
+                self.pending_by_author_round
+                    .entry((header.author, header.round))
+                    .or_insert(digest);
                 self.pending_headers.insert(digest, header);
                 return Ok(Vec::new());
             }
@@ -933,8 +985,86 @@ impl MysticetiDagEngine {
 
         let mut committed_waves = Vec::new();
         self.insert_ready_vertex(digest, header, &mut committed_waves);
+        self.drain_ready_pending(&mut committed_waves);
 
-        // Drain any buffered headers whose parents are now 100% available (causal cascade, C-09).
+        // M-18: Automatically prune finalized old rounds so memory stays bounded.
+        if self.by_round.len() > (DAG_PRUNE_KEEP_ROUNDS as usize * 4) {
+            self.prune_committed_below(DAG_PRUNE_KEEP_ROUNDS);
+        }
+
+        Ok(committed_waves)
+    }
+
+    fn can_buffer_pending(&self, author: ValidatorId) -> bool {
+        if self.pending_headers.len() >= MAX_PENDING_DAG_HEADERS {
+            return false;
+        }
+        let author_count = self
+            .pending_headers
+            .values()
+            .filter(|h| h.author == author)
+            .count();
+        author_count < MAX_PENDING_PER_AUTHOR
+    }
+
+    fn record_dag_equivocation(
+        &mut self,
+        existing_digest: Digest32,
+        existing_hdr: &DagBatchHeader,
+        new_digest: Digest32,
+        new_hdr: &DagBatchHeader,
+    ) -> Result<UniversalFraudCert, DagError> {
+        let raw_a = existing_hdr.to_bytes()?;
+        let raw_b = new_hdr.to_bytes()?;
+        let len_a = u16::try_from(raw_a.len())
+            .map_err(|_| DagError::InvalidEncoding("DAG header A too large"))?;
+        let len_b = u16::try_from(raw_b.len())
+            .map_err(|_| DagError::InvalidEncoding("DAG header B too large"))?;
+        let mut evidence = Vec::with_capacity(8 + raw_a.len() + raw_b.len());
+        evidence.extend_from_slice(b"DGEQ");
+        evidence.extend_from_slice(&len_a.to_le_bytes());
+        evidence.extend_from_slice(&raw_a);
+        evidence.extend_from_slice(&len_b.to_le_bytes());
+        evidence.extend_from_slice(&raw_b);
+        let fraud_cert = UniversalFraudCert::new(
+            UniversalFraudKind::Equivocation,
+            self.shard_id,
+            new_hdr.epoch,
+            new_hdr.round,
+            vec![new_hdr.author],
+            existing_digest,
+            new_digest,
+            evidence,
+        )
+        .map_err(|_| DagError::InvalidEncoding("failed to build DAG fraud cert"))?;
+        self.equivocated_author_rounds
+            .insert((new_hdr.author, new_hdr.round));
+        if self.emitted_fraud_keys.insert((new_hdr.author, new_hdr.round)) {
+            self.emitted_fraud_certs.push(fraud_cert.clone());
+        }
+        Ok(fraud_cert)
+    }
+
+    /// Insert a quarantined equivocating sibling vertex into `vertices_by_digest` and `by_round`
+    /// without overwriting `author_round_digest` so honest children citing it remain resolvable (C-20).
+    fn insert_equivocating_vertex(
+        &mut self,
+        digest: Digest32,
+        header: DagBatchHeader,
+        committed_waves: &mut Vec<CommittedDagWave>,
+    ) {
+        let round = header.round;
+        self.equivocated_author_rounds.insert((header.author, round));
+        self.by_round.entry(round).or_default().push(digest);
+        self.vertices_by_digest.insert(digest, header);
+        if round > self.max_round_seen {
+            self.max_round_seen = round;
+        }
+        self.try_commit_ready_anchors(committed_waves);
+    }
+
+    fn drain_ready_pending(&mut self, committed_waves: &mut Vec<CommittedDagWave>) {
+        // Drain any buffered headers whose parents are now 100% available (causal cascade, C-09/C-20).
         loop {
             let ready_digests: Vec<Digest32> = self
                 .pending_headers
@@ -953,41 +1083,49 @@ impl MysticetiDagEngine {
                 let Some(cand) = self.pending_headers.remove(&rd) else {
                     continue;
                 };
+                if self.pending_by_author_round.get(&(cand.author, cand.round)) == Some(&rd) {
+                    self.pending_by_author_round.remove(&(cand.author, cand.round));
+                }
                 if self.vertices_by_digest.contains_key(&rd) {
                     continue;
                 }
-                // Re-validate parent rounds, distinct quorum authors, and equivocation before insert.
+                let prev_round = cand.round.saturating_sub(1);
+                let mut valid = cand.round == 0;
+                if cand.round > 0 {
+                    valid = true;
+                    let mut parent_authors = BTreeSet::new();
+                    for p in &cand.parents {
+                        match self.vertices_by_digest.get(p) {
+                            Some(ph) if ph.round == prev_round => {
+                                parent_authors.insert(ph.author);
+                            }
+                            _ => {
+                                valid = false;
+                                break;
+                            }
+                        }
+                    }
+                    if parent_authors.len() < self.quorum() {
+                        valid = false;
+                    }
+                }
+                if !valid {
+                    continue;
+                }
+                // C-20: Never silently drop pending equivocations! Record UniversalFraudCert and
+                // still admit the quarantined sibling so honest children resolve their parents.
                 if let Some(&existing) = self.author_round_digest.get(&(cand.author, cand.round))
                     && existing != rd
                 {
-                    continue;
-                }
-                let prev_round = cand.round - 1;
-                let mut valid = true;
-                let mut parent_authors = BTreeSet::new();
-                for p in &cand.parents {
-                    match self.vertices_by_digest.get(p) {
-                        Some(ph) if ph.round == prev_round => {
-                            parent_authors.insert(ph.author);
-                        }
-                        _ => {
-                            valid = false;
-                            break;
-                        }
+                    if let Some(existing_hdr) = self.vertices_by_digest.get(&existing).cloned() {
+                        let _ = self.record_dag_equivocation(existing, &existing_hdr, rd, &cand);
                     }
-                }
-                if valid && parent_authors.len() >= self.quorum() {
-                    self.insert_ready_vertex(rd, cand, &mut committed_waves);
+                    self.insert_equivocating_vertex(rd, cand, committed_waves);
+                } else {
+                    self.insert_ready_vertex(rd, cand, committed_waves);
                 }
             }
         }
-
-        // M-18: Automatically prune finalized old rounds so memory stays bounded.
-        if self.by_round.len() > (DAG_PRUNE_KEEP_ROUNDS as usize * 4) {
-            self.prune_committed_below(DAG_PRUNE_KEEP_ROUNDS);
-        }
-
-        Ok(committed_waves)
     }
 
     fn insert_ready_vertex(
@@ -1004,7 +1142,10 @@ impl MysticetiDagEngine {
         if round > self.max_round_seen {
             self.max_round_seen = round;
         }
+        self.try_commit_ready_anchors(committed_waves);
+    }
 
+    fn try_commit_ready_anchors(&mut self, committed_waves: &mut Vec<CommittedDagWave>) {
         // C-08 & C-09: Scan wave-spaced candidate anchor rounds (`r % DAG_ANCHOR_WAVE_STEP == 0`)
         // from `highest_committed_anchor_round` up to `max_round_seen - 2`. Spacing anchors by 2
         // rounds guarantees by quorum intersection that every vertex at round `>= r + 2` (and
@@ -1034,6 +1175,13 @@ impl MysticetiDagEngine {
             return false;
         }
         let anchor_author = self.anchor_author(anchor_round);
+        // C-20: Disqualify any anchor author that equivocated at `anchor_round`.
+        if self
+            .equivocated_author_rounds
+            .contains(&(anchor_author, anchor_round))
+        {
+            return false;
+        }
         let Some(&anchor_digest) = self.author_round_digest.get(&(anchor_author, anchor_round))
         else {
             return false;
@@ -1044,13 +1192,13 @@ impl MysticetiDagEngine {
         let Some(r1_list) = self.by_round.get(&(anchor_round + 1)) else {
             return false;
         };
-        let mut r1_voters: BTreeSet<Digest32> = BTreeSet::new();
+        let mut r1_voters: BTreeMap<Digest32, ValidatorId> = BTreeMap::new();
         let mut r1_voter_authors: BTreeSet<ValidatorId> = BTreeSet::new();
         for &d in r1_list {
             if let Some(h) = self.vertices_by_digest.get(&d)
                 && h.parents.contains(&anchor_digest)
             {
-                r1_voters.insert(d);
+                r1_voters.insert(d, h.author);
                 r1_voter_authors.insert(h.author);
             }
         }
@@ -1064,9 +1212,14 @@ impl MysticetiDagEngine {
         let mut r2_certifier_authors: BTreeSet<ValidatorId> = BTreeSet::new();
         for &d in r2_list {
             if let Some(h) = self.vertices_by_digest.get(&d) {
-                let cited_r1: BTreeSet<&Digest32> =
-                    h.parents.iter().filter(|p| r1_voters.contains(*p)).collect();
-                if cited_r1.len() >= quorum {
+                // C-20: Count distinct r1 voter AUTHORS (not raw digests) so an equivocating r1
+                // author can never contribute 2 votes toward r2 certification quorum.
+                let cited_r1_authors: BTreeSet<ValidatorId> = h
+                    .parents
+                    .iter()
+                    .filter_map(|p| r1_voters.get(p).copied())
+                    .collect();
+                if cited_r1_authors.len() >= quorum {
                     r2_certifier_authors.insert(h.author);
                 }
             }
@@ -1124,7 +1277,8 @@ impl MysticetiDagEngine {
         while r >= self.highest_committed_anchor_round.saturating_add(DAG_ANCHOR_WAVE_STEP) {
             r -= DAG_ANCHOR_WAVE_STEP;
             let prev_author = self.anchor_author(r);
-            if let Some(&prev_digest) = self.author_round_digest.get(&(prev_author, r))
+            if !self.equivocated_author_rounds.contains(&(prev_author, r))
+                && let Some(&prev_digest) = self.author_round_digest.get(&(prev_author, r))
                 && !self.committed_digests.contains(&prev_digest)
                 && self.is_causally_reachable(cur_digest, prev_digest)
             {
@@ -1170,8 +1324,13 @@ impl MysticetiDagEngine {
             }
         }
 
-        // Deterministic canonical topological order: `(round ASC, author ASC)`.
-        sub_dag.sort_by(|a, b| a.round.cmp(&b.round).then_with(|| a.author.cmp(&b.author)));
+        // Deterministic canonical topological order: `(round ASC, author ASC, vertex_digest ASC)`.
+        sub_dag.sort_by(|a, b| {
+            a.round
+                .cmp(&b.round)
+                .then_with(|| a.author.cmp(&b.author))
+                .then_with(|| a.vertex_digest().cmp(&b.vertex_digest()))
+        });
         let mut total_txs = 0u64;
         for h in &sub_dag {
             self.committed_digests.insert(h.vertex_digest());
@@ -1190,6 +1349,9 @@ impl MysticetiDagEngine {
     /// Prune finalized vertices older than `highest_committed_anchor_round - keep_recent_rounds`
     /// to keep memory strictly bounded during long-running operation (M-18) while advancing
     /// `min_accepted_round` so pruned historical headers can never be replayed (H-19).
+    ///
+    /// M-14: Retains round `cutoff - 1` in `vertices_by_digest` / `by_round` so newly arriving
+    /// round-`cutoff` headers can still resolve their `cutoff - 1` parents cleanly.
     pub fn prune_committed_below(&mut self, keep_recent_rounds: u64) -> usize {
         let cutoff = self.highest_committed_anchor_round.saturating_sub(keep_recent_rounds);
         if cutoff <= self.min_accepted_round {
@@ -1198,11 +1360,16 @@ impl MysticetiDagEngine {
         self.min_accepted_round = cutoff;
         // Purge any buffered pending headers below the pruning watermark.
         self.pending_headers.retain(|_, h| h.round >= cutoff);
+        self.pending_by_author_round
+            .retain(|&(_, r), _| r >= cutoff);
+        let prune_below = cutoff.saturating_sub(1);
+        self.equivocated_author_rounds
+            .retain(|&(_, r)| r >= prune_below);
         let old_rounds: Vec<u64> = self
             .by_round
             .keys()
             .copied()
-            .take_while(|&r| r < cutoff)
+            .take_while(|&r| r < prune_below)
             .collect();
         let mut pruned = 0usize;
         for r in old_rounds {
@@ -1233,9 +1400,24 @@ pub struct OwnedFastTx {
     pub owner_id: u32,
     pub expected_version: u64,
     pub tx_digest: Digest32,
+    /// M-14: Cryptographic owner authorization signature over `owner_sign_bytes()`.
+    pub owner_sig: ValidatorVoteSig,
 }
 
 impl OwnedFastTx {
+    /// Canonical bytes signed by the object owner to authorize locking & settling `(object_id, expected_version)`.
+    pub fn owner_sign_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(80);
+        out.extend_from_slice(b"VRNM_OWNED_FAST_OWNER_V1");
+        out.extend_from_slice(&self.chain_id.to_le_bytes());
+        out.extend_from_slice(&self.shard_id.to_le_bytes());
+        out.extend_from_slice(&self.object_id.to_le_bytes());
+        out.extend_from_slice(&self.owner_id.to_le_bytes());
+        out.extend_from_slice(&self.expected_version.to_le_bytes());
+        out.extend_from_slice(&self.tx_digest);
+        out
+    }
+
     pub fn sign_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(72);
         out.extend_from_slice(b"VRNM_OWNED_FAST_V2");
@@ -1311,8 +1493,13 @@ impl OwnedFastPathEngine {
     }
 
     /// Lock `(tx.object_id, tx.expected_version)` on a validator before casting a 1-RTT vote.
-    /// Rejects any conflicting `tx_digest` attempting to double-spend the same object version!
-    pub fn validate_and_lock_vote(&mut self, tx: &OwnedFastTx) -> Result<(), DagError> {
+    /// Verifies `tx.owner_sig` via `verifier` BEFORE locking (M-14) and rejects any conflicting
+    /// `tx_digest` attempting to double-spend the same object version!
+    pub fn validate_and_lock_vote(
+        &mut self,
+        tx: &OwnedFastTx,
+        verifier: &dyn ConsensusAuthVerifier,
+    ) -> Result<(), DagError> {
         if tx.chain_id != self.chain_id {
             return Err(DagError::InvalidAuth("OwnedFastTx chain_id mismatch"));
         }
@@ -1321,6 +1508,22 @@ impl OwnedFastPathEngine {
                 expected: self.shard_id,
                 got: tx.shard_id,
             });
+        }
+        // M-14: Verify owner cryptographic signature BEFORE mutating version_locks!
+        if tx.owner_sig.validator_id != tx.owner_id as u64 {
+            return Err(DagError::InvalidAuth(
+                "OwnedFastTx owner_sig.validator_id mismatch",
+            ));
+        }
+        let owner_msg = tx.owner_sign_bytes();
+        if !verifier.verify_validator_vote_non_repudiable(
+            tx.owner_id as u64,
+            &owner_msg,
+            &tx.owner_sig,
+        ) {
+            return Err(DagError::InvalidAuth(
+                "OwnedFastTx owner signature verification failed",
+            ));
         }
         let cur = self.version_of(tx.object_id);
         if tx.expected_version != cur {
@@ -1344,8 +1547,8 @@ impl OwnedFastPathEngine {
         Ok(())
     }
 
-    /// Verify a 1-RTT [`OwnedFastCert`] (`>= quorum` valid distinct committee signatures) and
-    /// immediately commit `version -> expected_version + 1` with zero DAG ordering delay!
+    /// Verify a 1-RTT [`OwnedFastCert`] (`>= quorum` valid distinct committee signatures plus
+    /// valid `tx.owner_sig`, M-14) and immediately commit `version -> expected_version + 1`!
     pub fn verify_and_commit_cert(
         &mut self,
         cert: &OwnedFastCert,
@@ -1359,6 +1562,21 @@ impl OwnedFastPathEngine {
                 expected: self.shard_id,
                 got: cert.tx.shard_id,
             });
+        }
+        if cert.tx.owner_sig.validator_id != cert.tx.owner_id as u64 {
+            return Err(DagError::InvalidAuth(
+                "OwnedFastCert owner_sig.validator_id mismatch",
+            ));
+        }
+        let owner_msg = cert.tx.owner_sign_bytes();
+        if !verifier.verify_validator_vote_non_repudiable(
+            cert.tx.owner_id as u64,
+            &owner_msg,
+            &cert.tx.owner_sig,
+        ) {
+            return Err(DagError::InvalidAuth(
+                "OwnedFastCert owner signature verification failed",
+            ));
         }
         let cur = self.version_of(cert.tx.object_id);
         let Some(expected_next) = cur.checked_add(1) else {
@@ -1976,23 +2194,37 @@ mod tests {
             keys.push(k);
         }
 
-        // 1. Owned-Object 1-RTT Fast Path locks version 0 and rejects conflicting double-spend.
+        // 1. Owned-Object 1-RTT Fast Path requires owner signature, locks version 0, and rejects double-spend.
+        let owner_key = HashOtsValidatorKey::from_seed_with_height(42, [0x42u8; 32], 4);
+        auth.register_public_key(owner_key.public_key());
         let mut fast = OwnedFastPathEngine::new(1, vec![0, 1, 2, 3]).unwrap();
-        let tx_a = OwnedFastTx {
+        let mut tx_a = OwnedFastTx {
             chain_id: 1,
             shard_id: 1,
             object_id: 777,
             owner_id: 42,
             expected_version: 0,
             tx_digest: [0xAA; 32],
+            owner_sig: ValidatorVoteSig {
+                validator_id: 42,
+                ots_sig_bytes: Vec::new(),
+                uss_tag: None,
+            },
         };
-        let tx_conflict = OwnedFastTx {
+        // M-14: Unsigned / forged owner signature MUST be rejected without locking version 0!
+        assert!(matches!(
+            fast.validate_and_lock_vote(&tx_a, &auth),
+            Err(DagError::InvalidAuth(_))
+        ));
+        tx_a.owner_sig = owner_key.sign_message(&tx_a.owner_sign_bytes());
+        let mut tx_conflict = OwnedFastTx {
             tx_digest: [0xBB; 32],
             ..tx_a.clone()
         };
-        fast.validate_and_lock_vote(&tx_a).unwrap();
+        tx_conflict.owner_sig = owner_key.sign_message(&tx_conflict.owner_sign_bytes());
+        fast.validate_and_lock_vote(&tx_a, &auth).unwrap();
         assert!(matches!(
-            fast.validate_and_lock_vote(&tx_conflict),
+            fast.validate_and_lock_vote(&tx_conflict, &auth),
             Err(DagError::OwnedObjectConflict { .. })
         ));
 
@@ -2310,7 +2542,141 @@ mod tests {
         let pruned = dag.prune_committed_below(2);
         assert!(pruned > 0);
         assert!(dag.min_accepted_round() >= 2);
+        // M-14: Round `cutoff - 1` parents must still be retained so round `cutoff` headers resolve!
+        let cutoff = dag.min_accepted_round();
+        assert!(
+            !dag.round_digests(cutoff - 1).is_empty(),
+            "M-14: round cutoff-1 must be retained during pruning"
+        );
         let replay = dag.ingest_header(saved_r0.unwrap(), &auth);
         assert!(matches!(replay, Err(DagError::PrunedRoundReplay { .. })));
+    }
+
+    #[test]
+    fn test_c20_n4_liveness_under_f1_equivocation_and_future_round_cap() {
+        // C-20: In N=4, Q=3, f=1, Byzantine V0 equivocates at round 0 (0_0 sent to V1/V3,
+        // 0_0' sent to V2). Honest nodes must record the UniversalFraudCert AND still resolve
+        // round-1 honest children citing either sibling so N=4 liveness NEVER deadlocks!
+        let mut auth = ValidatorAuthRegistry::new();
+        let mut keys = Vec::new();
+        for vid in 0..4u64 {
+            let mut seed = [0u8; 32];
+            seed[0] = (vid + 120) as u8;
+            let k = HashOtsValidatorKey::from_seed_with_height(vid, seed, 5);
+            auth.register_public_key(k.public_key());
+            keys.push(k);
+        }
+
+        let mut node_v1 = MysticetiDagEngine::new(0, 1, vec![0, 1, 2, 3]).unwrap();
+        let mut node_v2 = MysticetiDagEngine::new(0, 1, vec![0, 1, 2, 3]).unwrap();
+
+        // Future-round exhaustion cap: round = u64::MAX must be rejected immediately!
+        let future_spam = DagBatchHeader::new_signed(
+            0,
+            0,
+            u64::MAX,
+            1,
+            [0xEE; 32],
+            1,
+            vec![[0x11; 32], [0x22; 32], [0x33; 32]],
+            &keys[0],
+        );
+        assert!(node_v1.ingest_header(future_spam, &auth).is_err());
+        assert_eq!(node_v1.pending_count(), 0);
+
+        // Round 0: Byzantine V0 creates two conflicting vertices h0_a and h0_b.
+        let h0_a = DagBatchHeader::new_signed(0, 0, 0, 1, [0xA0; 32], 5, vec![], &keys[0]);
+        let h0_b = DagBatchHeader::new_signed(0, 0, 0, 1, [0xB0; 32], 5, vec![], &keys[0]);
+        let h0_1 = DagBatchHeader::new_signed(0, 1, 0, 1, [0x01; 32], 5, vec![], &keys[1]);
+        let h0_2 = DagBatchHeader::new_signed(0, 2, 0, 1, [0x02; 32], 5, vec![], &keys[2]);
+        let h0_3 = DagBatchHeader::new_signed(0, 3, 0, 1, [0x03; 32], 5, vec![], &keys[3]);
+
+        // V1 sees h0_a first; V2 sees h0_b first.
+        for h in [&h0_a, &h0_1, &h0_2, &h0_3] {
+            node_v1.ingest_header(h.clone(), &auth).unwrap();
+        }
+        for h in [&h0_b, &h0_1, &h0_2, &h0_3] {
+            node_v2.ingest_header(h.clone(), &auth).unwrap();
+        }
+
+        // Round 1: V1 and V3 cite h0_a; V2 cites h0_b.
+        let r1_1 = DagBatchHeader::new_signed(
+            0,
+            1,
+            1,
+            1,
+            [0x11; 32],
+            5,
+            vec![h0_a.vertex_digest(), h0_1.vertex_digest(), h0_2.vertex_digest()],
+            &keys[1],
+        );
+        let r1_3 = DagBatchHeader::new_signed(
+            0,
+            3,
+            1,
+            1,
+            [0x13; 32],
+            5,
+            vec![h0_a.vertex_digest(), h0_1.vertex_digest(), h0_3.vertex_digest()],
+            &keys[3],
+        );
+        let r1_2 = DagBatchHeader::new_signed(
+            0,
+            2,
+            1,
+            1,
+            [0x12; 32],
+            5,
+            vec![h0_b.vertex_digest(), h0_2.vertex_digest(), h0_3.vertex_digest()],
+            &keys[2],
+        );
+
+        // V2 receives r1_1 and r1_3 (buffered until h0_a arrives), then receives h0_a (equivocation!).
+        node_v2.ingest_header(r1_1.clone(), &auth).unwrap();
+        node_v2.ingest_header(r1_3.clone(), &auth).unwrap();
+        node_v2.ingest_header(r1_2.clone(), &auth).unwrap();
+        assert_eq!(node_v2.pending_count(), 2);
+
+        let eq_err = node_v2.ingest_header(h0_a.clone(), &auth);
+        assert!(matches!(eq_err, Err(DagError::EquivocationDetected { author: 0, round: 0, .. })));
+        assert_eq!(node_v2.fraud_certs().len(), 1);
+        // C-20: r1_1 and r1_3 MUST have been drained out of pending_headers and admitted!
+        assert_eq!(node_v2.pending_count(), 0);
+        assert_eq!(node_v2.round_digests(1).len(), 3);
+
+        // Symmetric on V1 when h0_b arrives:
+        node_v1.ingest_header(r1_1.clone(), &auth).unwrap();
+        node_v1.ingest_header(r1_3.clone(), &auth).unwrap();
+        node_v1.ingest_header(r1_2.clone(), &auth).unwrap();
+        let eq_err_1 = node_v1.ingest_header(h0_b.clone(), &auth);
+        assert!(matches!(eq_err_1, Err(DagError::EquivocationDetected { author: 0, round: 0, .. })));
+        assert_eq!(node_v1.pending_count(), 0);
+        assert_eq!(node_v1.round_digests(1).len(), 3);
+
+        // Now V0 goes completely silent! Honest V1, V2, V3 advance rounds 2, 3, 4 and commit wave 2!
+        let p_r1 = vec![r1_1.vertex_digest(), r1_2.vertex_digest(), r1_3.vertex_digest()];
+        let r2_hdrs: Vec<DagBatchHeader> = [1u64, 2, 3]
+            .iter()
+            .map(|&a| DagBatchHeader::new_signed(0, a, 2, 1, [(0x20 + a) as u8; 32], 5, p_r1.clone(), &keys[a as usize]))
+            .collect();
+        let p_r2: Vec<Digest32> = r2_hdrs.iter().map(DagBatchHeader::vertex_digest).collect();
+        let r3_hdrs: Vec<DagBatchHeader> = [1u64, 2, 3]
+            .iter()
+            .map(|&a| DagBatchHeader::new_signed(0, a, 3, 1, [(0x30 + a) as u8; 32], 5, p_r2.clone(), &keys[a as usize]))
+            .collect();
+        let p_r3: Vec<Digest32> = r3_hdrs.iter().map(DagBatchHeader::vertex_digest).collect();
+        let r4_hdrs: Vec<DagBatchHeader> = [1u64, 2, 3]
+            .iter()
+            .map(|&a| DagBatchHeader::new_signed(0, a, 4, 1, [(0x40 + a) as u8; 32], 5, p_r3.clone(), &keys[a as usize]))
+            .collect();
+
+        let mut committed_v1 = Vec::new();
+        let mut committed_v2 = Vec::new();
+        for h in r2_hdrs.iter().chain(&r3_hdrs).chain(&r4_hdrs) {
+            committed_v1.extend(node_v1.ingest_header(h.clone(), &auth).unwrap());
+            committed_v2.extend(node_v2.ingest_header(h.clone(), &auth).unwrap());
+        }
+        assert!(!committed_v1.is_empty(), "C-20: N=4 must commit wave 2 under f=1 equivocation + silence");
+        assert_eq!(committed_v1, committed_v2, "C-20: honest nodes must commit identical canonical sub-DAG");
     }
 }

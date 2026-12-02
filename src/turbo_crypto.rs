@@ -479,10 +479,29 @@ pub struct CwFastKey {
 }
 
 impl CwFastKey {
+    /// Fallibly precompute key powers `(r, r^2, r^3, r^4)` and mask `s` in `F_(2^127 - 1)`.
+    /// Rejects degenerate `reduce(r) == 0` (which would collapse every polynomial hash to `s`).
+    #[inline]
+    pub const fn try_new(r: u128, s: u128) -> Result<Self, &'static str> {
+        let r = reduce(r);
+        if r == 0 {
+            return Err("CwFastKey: reduce(r) must be non-zero mod PRIME_P");
+        }
+        let r2 = mul_mod(r, r);
+        let r3 = mul_mod(r2, r);
+        let r4 = mul_mod(r2, r2);
+        let s = reduce(s);
+        Ok(Self { r, r2, r3, r4, s })
+    }
+
     /// Precompute key powers `(r, r^2, r^3, r^4)` and mask `s` in `F_(2^127 - 1)`.
+    ///
+    /// # Panics
+    /// Panics if `reduce(r) == 0` (fail-closed against degenerate zero-slope CW keys, M-13).
     #[inline]
     pub const fn new(r: u128, s: u128) -> Self {
         let r = reduce(r);
+        assert!(r != 0, "CwFastKey::new: reduce(r) must be non-zero mod PRIME_P");
         let r2 = mul_mod(r, r);
         let r3 = mul_mod(r2, r);
         let r4 = mul_mod(r2, r2);
@@ -1491,12 +1510,15 @@ mod tests {
         let sizes = [0, 1, 14, 15, 16, 59, 60, 61, 119, 120, 121, 256, 1024, 4096];
         let mut rng = TestRng::new(0xDEAD_BEEF_C0DE_0002);
 
+        assert!(CwFastKey::try_new(0, 0).is_err());
+        assert!(CwFastKey::try_new(PRIME_P, PRIME_P).is_err());
+
         let keys = [
-            (rng.next_u128(), rng.next_u128()),
+            (rng.next_u128() | 1, rng.next_u128()),
             (PRIME_P - 1, PRIME_P - 1),
-            (PRIME_P, PRIME_P),
+            (PRIME_P + 1, PRIME_P),
             (u128::MAX, u128::MAX),
-            (0, 0),
+            (2, 0),
             (1, PRIME_P - 2),
         ];
 
@@ -1769,5 +1791,15 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_m13_cw_fast_key_rejects_zero_slope() {
+        assert!(CwFastKey::try_new(0, 12345).is_err());
+        assert!(CwFastKey::try_new(crate::field::PRIME_P, 12345).is_err());
+        assert!(CwFastKey::try_new(crate::field::PRIME_P * 2, 12345).is_err());
+        assert!(CwFastKey::try_new(1, 0).is_ok());
+        assert!(std::panic::catch_unwind(|| CwFastKey::new(0, 7)).is_err());
+        assert!(std::panic::catch_unwind(|| CwFastKey::new(crate::field::PRIME_P, 7)).is_err());
     }
 }
