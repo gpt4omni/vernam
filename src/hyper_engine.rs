@@ -1329,7 +1329,6 @@ pub struct HyperShardedCluster {
     registered_owned_mode_a_keys: BTreeMap<(usize, usize), ModeAVerifierKey>,
     /// Registered Mode B USS verifier shares (H-13).
     registered_mode_b_shares: BTreeMap<(usize, u64), ModeBUssVerifierShare>,
-    require_registered_verifier_keys: bool,
 }
 
 /// RAII unwind guard ensuring background workers are ALWAYS shut down, woken from Phase-2 spins,
@@ -1506,8 +1505,6 @@ impl HyperShardedCluster {
             registered_mode_a_keys: BTreeMap::new(),
             registered_owned_mode_a_keys: BTreeMap::new(),
             registered_mode_b_shares: BTreeMap::new(),
-            // H-13: Secure-by-default registered verifier keys ON!
-            require_registered_verifier_keys: true,
         })
     }
 
@@ -1523,11 +1520,6 @@ impl HyperShardedCluster {
         self.shared
             .require_per_sender_auth
             .store(require, Ordering::Release);
-    }
-
-    /// Enable or disable strict cluster-registered single-use verifier keys (defaults to `true`, H-13).
-    pub fn set_require_registered_verifier_keys(&mut self, require: bool) {
-        self.require_registered_verifier_keys = require;
     }
 
     /// Register a trusted single-use Mode A verifier key for `execute_sharded_batch`

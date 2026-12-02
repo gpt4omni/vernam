@@ -1578,8 +1578,20 @@ pub struct BftParams {
     pub committee_size: usize,
     /// Maximum tolerated Byzantine faults `f = (N - 1) / 3`.
     pub max_faults: usize,
-    /// Shamir reconstruction & BFT quorum threshold `t = 2f + 1`.
+    /// BFT voting quorum threshold `t_bft = ((N + f) / 2) + 1 >= 2f + 1`.
     pub threshold: usize,
+}
+
+impl BftParams {
+    /// BGW Shamir secret-sharing threshold `t_shamir = f + 1` (polynomial degree `d = f`, H-26).
+    ///
+    /// Preserves 0-bit information-theoretic privacy against `<= f` Byzantine faults while leaving
+    /// `N - t_shamir >= 2f` parity points on `N >= 3f + 1` so Reed-Solomon / Berlekamp-Welch
+    /// error localization uniquely identifies ALL `<= f` Byzantine share corruptions!
+    #[inline]
+    pub const fn shamir_threshold(&self) -> usize {
+        self.max_faults + 1
+    }
 }
 
 /// Automatically compute BFT-safe `(t, N)` parameters for any `N >= 4`:
@@ -2073,6 +2085,25 @@ impl CandidateTrial {
         )
     }
 
+    /// Canonical signing bytes bound to all fields of this [`CandidateTrial`] for non-repudiable
+    /// candidate authentication in [`DynamicCommitteeManager::submit_candidate_trial`] (H-25).
+    pub fn sign_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(160);
+        out.extend_from_slice(b"VRNM_DQ_CANDIDATE_TRIAL_V1");
+        out.extend_from_slice(&self.candidate_id.to_le_bytes());
+        out.extend_from_slice(&self.target_epoch.to_le_bytes());
+        out.extend_from_slice(&self.epoch_beacon_challenge.to_le_bytes());
+        out.extend_from_slice(&self.entropy_z_score.to_bits().to_le_bytes());
+        out.extend_from_slice(&self.qber.to_bits().to_le_bytes());
+        out.push(u8::from(self.beaver_triple_verified));
+        out.extend_from_slice(&self.beaver_a.to_le_bytes());
+        out.extend_from_slice(&self.beaver_b.to_le_bytes());
+        out.extend_from_slice(&self.beaver_c.to_le_bytes());
+        out.extend_from_slice(&self.pad_capacity_bytes.to_le_bytes());
+        out.extend_from_slice(&self.challenge_response.to_le_bytes());
+        out
+    }
+
     /// Construct a genuinely passing Proof-of-Pad trial bound to `epoch_beacon_challenge`.
     pub fn generate_passing(
         candidate_id: ValidatorId,
@@ -2183,6 +2214,9 @@ pub struct EpochTransitionReceipt {
     pub new_epoch_beacon: u128,
 }
 
+/// Hard cap on pending candidate trials per epoch to prevent memory exhaustion DoS (H-25).
+pub const MAX_PENDING_CANDIDATE_TRIALS: usize = 256;
+
 /// Zero-admin permissionless committee manager handling candidate Proof-of-Pad trials,
 /// quorum endorsements, automatic liveness/Byzantine ejection, and BFT threshold adaptation.
 ///
@@ -2196,6 +2230,8 @@ pub struct DynamicCommitteeManager {
     committee: Vec<ValidatorId>,
     statuses: BTreeMap<ValidatorId, ValidatorStatus>,
     missed_epoch_counts: BTreeMap<ValidatorId, u64>,
+    /// On-chain bonded candidates eligible to submit authenticated Proof-of-Pad trials (H-25).
+    bonded_candidates: BTreeSet<ValidatorId>,
     pending_trials: BTreeMap<ValidatorId, (CandidateTrial, u128)>,
     trial_endorsements: BTreeMap<ValidatorId, BTreeSet<ValidatorId>>,
     admitted_queue: Vec<ValidatorId>,
@@ -2243,10 +2279,29 @@ impl DynamicCommitteeManager {
             committee,
             statuses,
             missed_epoch_counts,
+            bonded_candidates: BTreeSet::new(),
             pending_trials: BTreeMap::new(),
             trial_endorsements: BTreeMap::new(),
             admitted_queue: Vec::new(),
         })
+    }
+
+    /// Register an on-chain bonded candidate as eligible to submit an authenticated trial (H-25).
+    pub fn register_bonded_candidate(
+        &mut self,
+        candidate_id: ValidatorId,
+    ) -> Result<(), DynamicQuorumError> {
+        if candidate_id == 0 {
+            return Err(DynamicQuorumError::InvalidValidatorCoordinate(0));
+        }
+        if matches!(
+            self.statuses.get(&candidate_id),
+            Some(ValidatorStatus::Ejected { .. })
+        ) {
+            return Err(DynamicQuorumError::ValidatorAlreadySlashed(candidate_id));
+        }
+        self.bonded_candidates.insert(candidate_id);
+        Ok(())
     }
 
     /// Current epoch number.
@@ -2369,12 +2424,40 @@ impl DynamicCommitteeManager {
         Ok(())
     }
 
-    /// Permissionlessly submit a candidate's Proof-of-Pad trial for the next epoch.
-    /// Returns the trial digest that active validators endorse.
+    /// Submit an authenticated, bonded candidate's Proof-of-Pad trial for the next epoch (H-25).
+    ///
+    /// Enforces:
+    /// 1. Bounded `MAX_PENDING_CANDIDATE_TRIALS` cardinality cap (blocks OOM flooding),
+    /// 2. Active on-chain bond registration (`register_bonded_candidate`),
+    /// 3. Non-repudiable cryptographic signature from `trial.candidate_id` over `trial.sign_bytes()`
+    ///    BEFORE mutating `pending_trials` (blocks zero-cost `DuplicateCandidate` front-running!).
     pub fn submit_candidate_trial(
         &mut self,
         trial: CandidateTrial,
+        candidate_sig: &crate::safety_finality::ValidatorVoteSig,
+        verifier: &dyn crate::safety_finality::ConsensusAuthVerifier,
     ) -> Result<u128, DynamicQuorumError> {
+        if self.pending_trials.len() >= MAX_PENDING_CANDIDATE_TRIALS {
+            return Err(DynamicQuorumError::InvalidCandidateTrial(
+                "pending_trials capacity reached",
+            ));
+        }
+        if !self.bonded_candidates.contains(&trial.candidate_id) {
+            return Err(DynamicQuorumError::InvalidCandidateTrial(
+                "candidate lacks active on-chain bond registration",
+            ));
+        }
+        if candidate_sig.validator_id != trial.candidate_id {
+            return Err(DynamicQuorumError::InvalidCandidateTrial(
+                "candidate trial signature validator_id mismatch",
+            ));
+        }
+        let msg = trial.sign_bytes();
+        if !verifier.verify_validator_vote_non_repudiable(trial.candidate_id, &msg, candidate_sig) {
+            return Err(DynamicQuorumError::InvalidCandidateTrial(
+                "candidate trial signature failed cryptographic verification",
+            ));
+        }
         self.validate_trial(&trial)?;
         let digest = trial.digest();
         let cid = trial.candidate_id;
@@ -2619,8 +2702,9 @@ impl DynamicCommitteeManager {
             }
         }
 
-        // H-10: Pick `reshare_quorum` EXCLUSIVELY from `Active` validators BEFORE merging
-        // carried-over `ScheduledForEjection` validators into `surviving`!
+        // H-10 & H-26: Require >= old_bft.threshold (2f+1) active surviving validators for BFT
+        // safety, and select `old_bft.shamir_threshold()` (`f + 1`) Active validators as the BGW
+        // reshare quorum so `N - (f + 1) >= 2f` parity points uniquely localize all <= f faults!
         active_surviving.sort_unstable();
         if active_surviving.len() < old_bft.threshold {
             return Err(DynamicQuorumError::InsufficientQuorumForReshare {
@@ -2628,7 +2712,7 @@ impl DynamicCommitteeManager {
                 required: old_bft.threshold,
             });
         }
-        let reshare_quorum = active_surviving[..old_bft.threshold].to_vec();
+        let reshare_quorum = active_surviving[..old_bft.shamir_threshold()].to_vec();
 
         // H-26: Cap per-epoch executed ejections to `max_churn` while carrying excess
         // `ScheduledForEjection` validators forward in `surviving` (preserving their
@@ -2645,8 +2729,7 @@ impl DynamicCommitteeManager {
         let slots_available = self.max_committee_size.saturating_sub(surviving.len());
         let max_candidates = slots_available.min(self.admitted_queue.len());
 
-        // Count proven Byzantine faults being removed in this epoch so 1-for-1 replacement of a
-        // slashed equivocator preserves `remaining_faults + admitted <= f_new`.
+        // Count proven Byzantine faults being removed in this epoch.
         let ejected_proven_faults = ejected_validators
             .iter()
             .filter(|vid| {
@@ -2660,19 +2743,19 @@ impl DynamicCommitteeManager {
             .count();
         let remaining_fault_bound = old_bft.max_faults.saturating_sub(ejected_proven_faults);
 
-        // Compute the maximum safe admissions for this epoch such that:
-        // 1. Old surviving committee retains strict majority: `surviving.len() > new_N / 2`.
-        // 2. Worst-case adversarial coalition (`remaining_fault_bound` old + all `admitted`)
-        //    never exceeds `cand_bft.max_faults` (`f_old + admitted <= f_new` when no proven
-        //    faults are ejected), preserving BOTH BFT safety and liveness and eliminating
-        //    single-epoch 4/7 adversarial takeover (H-21).
+        // C-13: Enforce BOTH slow-churn admission cap (`candidate_count <= max_churn`), strict
+        // old-committee majority (`surviving.len() > new_N / 2`), AND anti-takeover bound
+        // (`remaining_fault_bound + candidate_count < cand_bft.threshold`). This blocks
+        // single-epoch 4/7 adversarial takeover while permitting controlled scaling
+        // (`4 -> 5 -> 6 -> 7`, `7 -> 9 -> 10`, `10 -> 13`, `13 -> 16`) and 1-for-1 offline
+        // replacement at N = 4 without deadlock!
         let mut safe_admit_count = 0usize;
-        for candidate_count in 0..=max_candidates {
+        for candidate_count in 0..=max_candidates.min(max_churn) {
             let candidate_n = surviving.len().saturating_add(candidate_count);
             if let Ok(cand_bft) = compute_bft_params(candidate_n) {
                 let old_majority_holds = surviving.len() > candidate_n / 2;
                 let takeover_impossible =
-                    remaining_fault_bound.saturating_add(candidate_count) <= cand_bft.max_faults;
+                    remaining_fault_bound.saturating_add(candidate_count) < cand_bft.threshold;
                 if old_majority_holds && takeover_impossible {
                     safe_admit_count = candidate_count;
                 }
@@ -2727,11 +2810,14 @@ impl DynamicCommitteeManager {
                 consensus_beacon_gamma,
             ));
         }
-        let plan = self.plan_next_epoch_committee()?;
+        let mut plan = self.plan_next_epoch_committee()?;
+        let old_shamir_t = plan.old_bft.shamir_threshold();
+        let new_shamir_t = plan.new_bft.shamir_threshold();
 
-        // H-10: Exclude ScheduledForEjection / Ejected validators (never in `plan.reshare_quorum`)
-        // from the pre-reshare consistency view so 1 corrupted ejected Byzantine share never blocks
-        // its own ejection!
+        // H-10 & H-26: Exclude ScheduledForEjection / Ejected validators AND localize any <= f
+        // un-ejected Byzantine share corruptions via BGW unique decoding (`t_shamir = f + 1`,
+        // leaving `2f` parity points!) BEFORE selecting the reshare quorum, so <= f Byzantine
+        // share corruptions NEVER deadlock epoch resharing!
         let excluded_ejected: BTreeSet<ValidatorId> = self
             .statuses
             .iter()
@@ -2742,12 +2828,64 @@ impl DynamicCommitteeManager {
                 _ => None,
             })
             .collect();
+        let mut suspected_byzantine: BTreeSet<ValidatorId> = BTreeSet::new();
+        for shares in old_ledger.values() {
+            let kept: Vec<Share> = shares
+                .iter()
+                .filter(|s| !excluded_ejected.contains(&s.x))
+                .cloned()
+                .collect();
+            if kept.len() >= old_shamir_t {
+                let rep = verify_committee_shares(&kept, old_shamir_t)?;
+                if !rep.is_consistent {
+                    if rep.suspected_validators.is_empty() {
+                        return Err(DynamicQuorumError::InconsistentShares {
+                            failing_checks: rep.failing_checks,
+                            suspected_validators: rep.suspected_validators,
+                        });
+                    }
+                    suspected_byzantine.extend(rep.suspected_validators);
+                }
+            }
+        }
+        if suspected_byzantine.len() > plan.old_bft.max_faults {
+            return Err(DynamicQuorumError::InconsistentShares {
+                failing_checks: suspected_byzantine.len(),
+                suspected_validators: suspected_byzantine.into_iter().collect(),
+            });
+        }
+        // If any localized Byzantine validator was in the default `plan.reshare_quorum`, replace
+        // them cleanly from remaining honest Active committee members!
+        if plan
+            .reshare_quorum
+            .iter()
+            .any(|v| suspected_byzantine.contains(v))
+        {
+            let clean_active: Vec<ValidatorId> = self
+                .committee
+                .iter()
+                .copied()
+                .filter(|v| {
+                    matches!(self.statuses.get(v), Some(ValidatorStatus::Active))
+                        && !suspected_byzantine.contains(v)
+                })
+                .collect();
+            if clean_active.len() < old_shamir_t {
+                return Err(DynamicQuorumError::InsufficientQuorumForReshare {
+                    remaining: clean_active.len(),
+                    required: old_shamir_t,
+                });
+            }
+            plan.reshare_quorum = clean_active[..old_shamir_t].to_vec();
+        }
         let filtered_ledger: BTreeMap<AccountId, Vec<Share>> = old_ledger
             .iter()
             .map(|(&acct, shares)| {
                 let kept: Vec<Share> = shares
                     .iter()
-                    .filter(|s| !excluded_ejected.contains(&s.x))
+                    .filter(|s| {
+                        !excluded_ejected.contains(&s.x) && !suspected_byzantine.contains(&s.x)
+                    })
                     .cloned()
                     .collect();
                 (acct, kept)
@@ -2759,7 +2897,7 @@ impl DynamicCommitteeManager {
             &filtered_ledger,
             &plan.reshare_quorum,
             &plan.new_committee,
-            plan.new_bft.threshold,
+            new_shamir_t,
         )?;
 
         // Commit governance state only AFTER resharing & degree verification succeed 100%.
@@ -3576,7 +3714,10 @@ mod tests {
         for acct in 100..132u64 {
             let bal = (acct as u128) * 555_555 + 12_345;
             true_balances.insert(acct, bal);
-            ledger.insert(acct, split_secret(bal, 3, manager.committee()).unwrap());
+            ledger.insert(
+                acct,
+                split_secret(bal, manager.bft_params().shamir_threshold(), manager.committee()).unwrap(),
+            );
         }
 
         // Capture compromised V4's stolen old shares before ejection.
@@ -3584,6 +3725,19 @@ mod tests {
             .iter()
             .map(|(&acct, shares)| (acct, shares.iter().find(|s| s.x == 4).unwrap().clone()))
             .collect();
+
+        // Step 0: Register candidate keys & bonds for H-25 authenticated trials.
+        let mut auth = crate::safety_finality::ValidatorAuthRegistry::new();
+        let mut sign_keys = std::collections::BTreeMap::new();
+        for vid in [1u64, 2, 3, 4, 5, 99] {
+            let mut seed = [0u8; 32];
+            seed[0] = (vid + 10) as u8;
+            let k = crate::safety_finality::HashOtsValidatorKey::from_seed_with_height(vid, seed, 4);
+            auth.register_public_key(k.public_key());
+            sign_keys.insert(vid, k);
+        }
+        manager.register_bonded_candidate(5).unwrap();
+        manager.register_bonded_candidate(99).unwrap();
 
         // Step 1: Reject a bad Proof-of-Pad candidate (QBER > 0.11).
         let bad_trial = CandidateTrial::generate_passing(
@@ -3594,9 +3748,10 @@ mod tests {
             0.15, // QBER too high!
             2 * 1024 * 1024,
         );
-        assert!(manager.submit_candidate_trial(bad_trial).is_err());
+        let bad_sig = sign_keys[&99].sign_message(&bad_trial.sign_bytes());
+        assert!(manager.submit_candidate_trial(bad_trial, &bad_sig, &auth).is_err());
 
-        // Step 2: Candidate V5 submits a valid Proof-of-Pad trial challenged by epoch beacon.
+        // Step 2: Candidate V5 submits a valid authenticated Proof-of-Pad trial.
         let good_trial = CandidateTrial::generate_passing(
             5,
             1,
@@ -3605,7 +3760,8 @@ mod tests {
             0.045,
             4 * 1024 * 1024,
         );
-        let digest = manager.submit_candidate_trial(good_trial).unwrap();
+        let good_sig = sign_keys[&5].sign_message(&good_trial.sign_bytes());
+        let digest = manager.submit_candidate_trial(good_trial, &good_sig, &auth).unwrap();
 
         // Step 3: Quorum of 3 honest active validators {1, 2, 3} endorse V5 using one-time CW-MACs.
         for (idx, &endorser) in [1u64, 2, 3].iter().enumerate() {
@@ -3617,15 +3773,6 @@ mod tests {
         assert_eq!(manager.admitted_candidates(), &[5]);
 
         // Step 4: Quorum {1, 2, 3} slashes & schedules compromised V4 with signed attestations (M-14).
-        let mut auth = crate::safety_finality::ValidatorAuthRegistry::new();
-        let mut sign_keys = std::collections::BTreeMap::new();
-        for vid in 1..=4u64 {
-            let mut seed = [0u8; 32];
-            seed[0] = (vid + 10) as u8;
-            let k = crate::safety_finality::HashOtsValidatorKey::from_seed_with_height(vid, seed, 4);
-            auth.register_public_key(k.public_key());
-            sign_keys.insert(vid, k);
-        }
         let eject_msg = DynamicCommitteeManager::ejection_attestation_sign_bytes(
             manager.epoch(),
             4,
@@ -3645,6 +3792,7 @@ mod tests {
         assert_eq!(receipt.plan.admitted_validators, vec![5]);
         assert_eq!(receipt.plan.new_committee, vec![1, 2, 3, 5]);
         assert_eq!(receipt.plan.new_bft.threshold, 3);
+        assert_eq!(receipt.plan.new_bft.shamir_threshold(), 2);
         assert_eq!(manager.committee(), &[1, 2, 3, 5]);
         assert_eq!(manager.epoch(), 1);
         assert!(matches!(
@@ -3652,26 +3800,25 @@ mod tests {
             Some(ValidatorStatus::Ejected { epoch: 1, reason: EjectionReason::Equivocation })
         ));
 
-        // Step 6: Verify all 32 balances reconstruct identically on {1, 2, 3, 5}, while V4's old shares are worthless!
+        // Step 6: Verify all 32 balances reconstruct identically on {1, 2, 3, 5} at BGW t=2, while V4's old shares are worthless!
         let new_ledger = &receipt.reshare.redistributed_accounts;
         for (&acct, &expected_bal) in &true_balances {
             let new_shares = &new_ledger[&acct];
             assert_eq!(new_shares.len(), 4);
-            assert!(verify_committee_shares(new_shares, 3).unwrap().is_consistent);
+            assert!(verify_committee_shares(new_shares, 2).unwrap().is_consistent);
 
-            // Any 3-of-4 from {1, 2, 3, 5} recovers exact balance.
-            for combo in generate_combinations(4, 3, 10) {
+            // Any 2-of-4 (BGW t = f + 1 = 2) from {1, 2, 3, 5} recovers exact balance.
+            for combo in generate_combinations(4, 2, 10) {
                 let picked: Vec<Share> = combo.iter().map(|&i| new_shares[i].clone()).collect();
-                assert_eq!(reconstruct_secret(&picked, 3).unwrap(), expected_bal);
+                assert_eq!(reconstruct_secret(&picked, 2).unwrap(), expected_bal);
             }
 
-            // V4 combining its stolen old share with 2 new shares (e.g. V1, V2) gets pure garbage!
+            // V4 combining its stolen old share with 1 new share gets pure garbage!
             let forged_attempt = vec![
                 stolen_v4_shares[&acct].clone(),
                 new_shares[0].clone(),
-                new_shares[1].clone(),
             ];
-            let bogus = reconstruct_secret(&forged_attempt, 3).unwrap();
+            let bogus = reconstruct_secret(&forged_attempt, 2).unwrap();
             assert_ne!(
                 bogus, expected_bal,
                 "ejected V4's old share must be completely incompatible with new epoch shares"
@@ -3843,9 +3990,12 @@ mod tests {
 
     #[test]
     fn test_liveness_ejection_and_scaling_6_to_7_via_manager() {
-        // H-21: Scaling while preserving `f_old + admitted <= f_new`:
-        // From N=6 (f_old=1), admitting 1 verified PoP candidate scales 6 -> 7 (f_new=2, 1 + 1 <= 2).
+        // H-21 & H-25 & H-26: Scaling 6 -> 7 with authenticated candidate trial and BGW t_shamir = f + 1.
         let mut manager = DynamicCommitteeManager::new(vec![1, 2, 3, 4, 5, 6], 2, 10).unwrap();
+        let mut auth = crate::safety_finality::ValidatorAuthRegistry::new();
+        let k7 = crate::safety_finality::HashOtsValidatorKey::from_seed_with_height(7, [0x77; 32], 4);
+        auth.register_public_key(k7.public_key());
+        manager.register_bonded_candidate(7).unwrap();
 
         let trial = CandidateTrial::generate_passing(
             7,
@@ -3855,7 +4005,8 @@ mod tests {
             0.03,
             2 * 1024 * 1024,
         );
-        let digest = manager.submit_candidate_trial(trial).unwrap();
+        let sig7 = k7.sign_message(&trial.sign_bytes());
+        let digest = manager.submit_candidate_trial(trial, &sig7, &auth).unwrap();
         for &endorser in &[1u64, 2, 3, 4] {
             let (sk, vk) = CwMacKey::generate_pair();
             let end = TrialEndorsement::sign(endorser, 7, 1, digest, sk);
@@ -3865,7 +4016,15 @@ mod tests {
 
         let mut ledger = BTreeMap::new();
         for acct in 1..=16u64 {
-            ledger.insert(acct, split_secret(acct as u128 * 999, 4, manager.committee()).unwrap());
+            ledger.insert(
+                acct,
+                split_secret(
+                    acct as u128 * 999,
+                    manager.bft_params().shamir_threshold(),
+                    manager.committee(),
+                )
+                .unwrap(),
+            );
         }
 
         let receipt = manager.execute_epoch_transition(&ledger).unwrap();
@@ -3884,7 +4043,7 @@ mod tests {
             })
         ));
 
-        // Transition epoch 1 -> 2 ejects offline V7 cleanly (7 -> 6 with t'=4, N'=6).
+        // Transition epoch 1 -> 2 ejects offline V7 cleanly (7 -> 6 with BGW t_shamir=2, N'=6).
         let receipt2 = manager
             .execute_epoch_transition(&receipt.reshare.redistributed_accounts)
             .unwrap();
@@ -3893,7 +4052,7 @@ mod tests {
         for acct in 1..=16u64 {
             let shares = &receipt2.reshare.redistributed_accounts[&acct];
             assert_eq!(
-                reconstruct_secret(shares, receipt2.plan.new_bft.threshold).unwrap(),
+                reconstruct_secret(shares, receipt2.plan.new_bft.shamir_threshold()).unwrap(),
                 acct as u128 * 999
             );
         }
@@ -3985,7 +4144,7 @@ mod tests {
 
         // Execute epoch 1 and verify V6 remains ScheduledForEjection and is ejected cleanly in epoch 2!
         let mut ledger6 = BTreeMap::new();
-        ledger6.insert(1u64, split_secret(9_999, 4, &[1, 2, 3, 4, 5, 6]).unwrap());
+        ledger6.insert(1u64, split_secret(9_999, 2, &[1, 2, 3, 4, 5, 6]).unwrap());
         let rcpt1 = mgr6.execute_epoch_transition(&ledger6).unwrap();
         assert_eq!(rcpt1.plan.ejected_validators, vec![5]);
         assert!(matches!(
@@ -4016,11 +4175,19 @@ mod tests {
             })
         );
 
-        // 4. H-21 Anti-Committee-Takeover Flood: on N=4 (f_old=1, max_committee_size=16), even if
-        //    6 adversarial candidates pass Proof-of-Pad in one epoch, the manager MUST enforce
-        //    `f_old + admitted <= f_new` (blocking single-epoch 4/7 takeover: 1 + 3 = 4 > f'(7)=2!).
+        // 4. C-13 & H-21 Anti-Committee-Takeover Flood + Controlled Growth:
+        //    On N=4 (f_old=1, max_churn=1, max_committee_size=16), even if 6 adversarial candidates
+        //    pass Proof-of-Pad in one epoch, slow-churn caps admissions at 1 (4 -> 5, old_f + 1 = 2 < t'(5) = 4),
+        //    blocking single-epoch 4/7 takeover while eliminating the N=4 scaling deadlock!
         let mut takeover_mgr = DynamicCommitteeManager::new(vec![1, 2, 3, 4], 2, 16).unwrap();
         for cid in 5..=10u64 {
+            let k = crate::safety_finality::HashOtsValidatorKey::from_seed_with_height(
+                cid,
+                [(cid + 40) as u8; 32],
+                4,
+            );
+            auth.register_public_key(k.public_key());
+            takeover_mgr.register_bonded_candidate(cid).unwrap();
             let trial = CandidateTrial::generate_passing(
                 cid,
                 1,
@@ -4029,7 +4196,8 @@ mod tests {
                 0.02,
                 2 * 1024 * 1024,
             );
-            let digest = takeover_mgr.submit_candidate_trial(trial).unwrap();
+            let sig = k.sign_message(&trial.sign_bytes());
+            let digest = takeover_mgr.submit_candidate_trial(trial, &sig, &auth).unwrap();
             for &endorser in &[1u64, 2, 3] {
                 let (sk, vk) = CwMacKey::generate_pair();
                 let end = TrialEndorsement::sign(endorser, cid, 1, digest, sk);
@@ -4039,17 +4207,24 @@ mod tests {
         assert_eq!(takeover_mgr.admitted_candidates().len(), 6);
 
         let plan = takeover_mgr.plan_next_epoch_committee().unwrap();
-        // From surviving=4 (old_f=1), admitting 1..=3 would push worst-case Byzantine count
-        // (1 + admitted) above f_new (1, 1, 2 respectively), breaking BFT safety/liveness!
-        assert!(plan.admitted_validators.is_empty());
-        assert_eq!(plan.new_committee.len(), 4);
-        assert!(plan.old_bft.max_faults + plan.admitted_validators.len() <= plan.new_bft.max_faults);
+        // C-13: Admits at most max_churn = 1 (4 -> 5), NEVER 3 (4 -> 7 takeover blocked!),
+        // preserving old_f + admitted < new_t (1 + 1 = 2 < 4) and surviving > new_N / 2 (4 > 2)!
+        assert_eq!(plan.admitted_validators, vec![5]);
+        assert_eq!(plan.new_committee.len(), 5);
+        assert!(plan.old_bft.max_faults + plan.admitted_validators.len() < plan.new_bft.threshold);
         assert!(plan.old_committee.len() > plan.new_committee.len() / 2);
 
-        // On N=6 (f_old=1) with 4 queued candidates, at most 1 can be admitted (6 -> 7, f_new=2,
-        // 1 + 1 = 2 <= 2), while admitting 2+ (6 -> 8, 1 + 2 = 3 > 2) is strictly blocked!
+        // On N=6 (f_old=1, max_churn=1) with 4 queued candidates, at most 1 is admitted (6 -> 7, f_new=2,
+        // 1 + 1 = 2 < 5), while admitting 2+ is strictly blocked by max_churn = 1!
         let mut mgr6_grow = DynamicCommitteeManager::new(vec![1, 2, 3, 4, 5, 6], 2, 16).unwrap();
         for cid in 7..=10u64 {
+            let k = crate::safety_finality::HashOtsValidatorKey::from_seed_with_height(
+                cid,
+                [(cid + 60) as u8; 32],
+                4,
+            );
+            auth.register_public_key(k.public_key());
+            mgr6_grow.register_bonded_candidate(cid).unwrap();
             let trial = CandidateTrial::generate_passing(
                 cid,
                 1,
@@ -4058,7 +4233,8 @@ mod tests {
                 0.02,
                 2 * 1024 * 1024,
             );
-            let digest = mgr6_grow.submit_candidate_trial(trial).unwrap();
+            let sig = k.sign_message(&trial.sign_bytes());
+            let digest = mgr6_grow.submit_candidate_trial(trial, &sig, &auth).unwrap();
             for &endorser in &[1u64, 2, 3, 4] {
                 let (sk, vk) = CwMacKey::generate_pair();
                 let end = TrialEndorsement::sign(endorser, cid, 1, digest, sk);
@@ -4070,15 +4246,15 @@ mod tests {
         assert_eq!(plan6_grow.new_committee.len(), 7);
         assert!(
             plan6_grow.old_bft.max_faults + plan6_grow.admitted_validators.len()
-                <= plan6_grow.new_bft.max_faults
+                < plan6_grow.new_bft.threshold
         );
         let mut ledger = BTreeMap::new();
-        ledger.insert(1, split_secret(42_000, 4, mgr6_grow.committee()).unwrap());
+        ledger.insert(1, split_secret(42_000, 2, mgr6_grow.committee()).unwrap());
         let receipt = mgr6_grow.execute_epoch_transition(&ledger).unwrap();
         assert_eq!(mgr6_grow.committee(), &[1, 2, 3, 4, 5, 6, 7]);
         assert_eq!(mgr6_grow.admitted_candidates(), &[8, 9, 10]);
         assert_eq!(
-            reconstruct_secret(&receipt.reshare.redistributed_accounts[&1], 5).unwrap(),
+            reconstruct_secret(&receipt.reshare.redistributed_accounts[&1], 3).unwrap(),
             42_000
         );
     }
@@ -4447,19 +4623,19 @@ mod tests {
         assert!(plan6.new_committee.contains(&2));
         assert_eq!(
             plan6.reshare_quorum,
-            vec![3, 4, 5, 6],
-            "H-10: reshare_quorum must contain ONLY Active validators, excluding ScheduledForEjection vid 2"
+            vec![3, 4],
+            "H-10/H-26: reshare_quorum must contain ONLY Active validators (BGW f+1=2), excluding ScheduledForEjection vid 2"
         );
 
         // 3. Ejected Byzantine validator with corrupted share MUST NOT deadlock execute_epoch_transition!
-        let mut shares6 = split_secret(99_999, 4, &(1..=6).collect::<Vec<_>>()).unwrap();
+        let mut shares6 = split_secret(99_999, 2, &(1..=6).collect::<Vec<_>>()).unwrap();
         shares6[0] = Share::new(shares6[0].x, add_mod(shares6[0].y(), 555)).unwrap(); // vid 1 corrupted
         let mut ledger6 = BTreeMap::new();
         ledger6.insert(10u64, shares6);
         let receipt = mgr6
             .execute_epoch_transition_with_beacon(&ledger6, 0x1234_5678_9ABC_DEF1)
             .expect("H-10: ejected Byzantine corrupted share must not deadlock resharing");
-        let new_t = receipt.plan.new_bft.threshold;
+        let new_t = receipt.plan.new_bft.shamir_threshold();
         let reconstructed =
             reconstruct_secret(&receipt.reshare.redistributed_accounts[&10][..new_t], new_t)
                 .unwrap();
@@ -4469,7 +4645,7 @@ mod tests {
         let mut m_a = DynamicCommitteeManager::new(vec![1, 2, 3, 4], 2, 16).unwrap();
         let mut m_b = DynamicCommitteeManager::new(vec![1, 2, 3, 4], 2, 16).unwrap();
         assert_eq!(m_a.epoch_beacon(), m_b.epoch_beacon());
-        let s4 = split_secret(42_000, 3, &[1, 2, 3, 4]).unwrap();
+        let s4 = split_secret(42_000, 2, &[1, 2, 3, 4]).unwrap();
         let mut l4 = BTreeMap::new();
         l4.insert(1u64, s4);
         let ra = m_a.execute_epoch_transition_with_beacon(&l4, 0xCAFE_BABE).unwrap();
@@ -4490,6 +4666,108 @@ mod tests {
             fa2.checkpoint_created.unwrap().state_root,
             fb2.checkpoint_created.unwrap().state_root,
             "H-10: PrunedCheckpointLedger checkpoint state_root must be 100% deterministic"
+        );
+    }
+
+    #[test]
+    fn test_c13_h25_h26_scaling_liveness_authenticated_trials_and_bgw_fault_tolerant_reshare() {
+        let mut auth = crate::safety_finality::ValidatorAuthRegistry::new();
+        let mut keys = BTreeMap::new();
+        for vid in 1..=30u64 {
+            let k = crate::safety_finality::HashOtsValidatorKey::from_seed_with_height(
+                vid,
+                [(vid + 100) as u8; 32],
+                5,
+            );
+            auth.register_public_key(k.public_key());
+            keys.insert(vid, k);
+        }
+
+        // 1. H-25: Unbonded and unsigned CandidateTrials MUST fail closed without squatting candidate_id!
+        let mut mgr_h25 = DynamicCommitteeManager::new(vec![1, 2, 3, 4], 1, 16).unwrap();
+        let t5 = CandidateTrial::generate_passing(5, 1, mgr_h25.epoch_beacon(), 0.1, 0.01, 2 * 1024 * 1024);
+        let sig5 = keys[&5].sign_message(&t5.sign_bytes());
+        // Unbonded candidate 5 rejected!
+        assert!(mgr_h25.submit_candidate_trial(t5.clone(), &sig5, &auth).is_err());
+        mgr_h25.register_bonded_candidate(5).unwrap();
+        // Attacker forging bad sig for candidate 5 rejected without blocking honest candidate 5!
+        let mut forged_sig = sig5.clone();
+        forged_sig.ots_sig_bytes[15] ^= 0xFF;
+        assert!(mgr_h25.submit_candidate_trial(t5.clone(), &forged_sig, &auth).is_err());
+        // Honest candidate 5 succeeds cleanly afterwards!
+        let d5 = mgr_h25.submit_candidate_trial(t5, &sig5, &auth).unwrap();
+        for &e in &[1u64, 2, 3] {
+            let (sk, vk) = CwMacKey::generate_pair();
+            mgr_h25.record_trial_endorsement(TrialEndorsement::sign(e, 5, 1, d5, sk), vk).unwrap();
+        }
+        assert_eq!(mgr_h25.admitted_candidates(), &[5]);
+
+        // 2. C-13(a): N = 4 with 1 offline validator ejected (MissedEpochs) + 1 endorsed replacement
+        //    MUST succeed (4 -> 4) without InvalidCommitteeSize(3) deadlock!
+        let sched = mgr_h25.record_epoch_liveness(&[1, 2, 3]);
+        assert_eq!(sched, vec![4]);
+        let plan_rep = mgr_h25.plan_next_epoch_committee().unwrap();
+        assert_eq!(plan_rep.ejected_validators, vec![4]);
+        assert_eq!(plan_rep.admitted_validators, vec![5]);
+        assert_eq!(plan_rep.new_committee, vec![1, 2, 3, 5]);
+
+        // 3. C-13(b): Canonical scaling across 4 -> 5 -> 6 -> 7, 7 -> 9 -> 10, 10 -> 13, 13 -> 16!
+        for &(start_n, expected_step_n) in &[(4usize, 5usize), (7, 9), (10, 13), (13, 16)] {
+            let init: Vec<ValidatorId> = (1..=start_n as u64).collect();
+            let mut m = DynamicCommitteeManager::new(init, 2, 16).unwrap();
+            let q = m.bft_params().threshold;
+            let mut next_id = start_n as u64 + 1;
+            for _ in 0..6 {
+                if next_id > 25 {
+                    break;
+                }
+                m.register_bonded_candidate(next_id).unwrap();
+                let tr = CandidateTrial::generate_passing(next_id, 1, m.epoch_beacon(), 0.1, 0.01, 2 * 1024 * 1024);
+                let sg = keys[&next_id].sign_message(&tr.sign_bytes());
+                let dig = m.submit_candidate_trial(tr, &sg, &auth).unwrap();
+                for e in 1..=q as u64 {
+                    let (sk, vk) = CwMacKey::generate_pair();
+                    m.record_trial_endorsement(TrialEndorsement::sign(e, next_id, 1, dig, sk), vk).unwrap();
+                }
+                next_id += 1;
+            }
+            let p = m.plan_next_epoch_committee().unwrap();
+            assert_eq!(
+                p.new_committee.len(),
+                expected_step_n,
+                "C-13: canonical committee N={start_n} must safely advance to {expected_step_n}"
+            );
+            assert!(
+                p.old_bft.max_faults + p.admitted_validators.len() < p.new_bft.threshold,
+                "C-13: anti-takeover invariant violated at N={start_n}"
+            );
+        }
+
+        // 4. H-26: Un-ejected Byzantine share corruptions (f = 1 at N = 4 AND f = 2 at N = 7)
+        //    MUST be uniquely localized by BGW t = f + 1 and reshared cleanly with exact secret!
+        let mut mgr4 = DynamicCommitteeManager::new(vec![1, 2, 3, 4], 2, 16).unwrap();
+        let mut s4 = split_secret(123_456_789, mgr4.bft_params().shamir_threshold(), &[1, 2, 3, 4]).unwrap();
+        // Un-ejected Byzantine V1 (inside default reshare_quorum!) corrupts its share!
+        s4[0] = Share::new(s4[0].x, add_mod(s4[0].y(), 999)).unwrap();
+        let mut l4 = BTreeMap::new();
+        l4.insert(1u64, s4);
+        let r4 = mgr4.execute_epoch_transition(&l4).expect("H-26: N=4 f=1 un-ejected corruption must reshare");
+        assert_eq!(
+            reconstruct_secret(&r4.reshare.redistributed_accounts[&1][..2], 2).unwrap(),
+            123_456_789
+        );
+
+        let mut mgr7 = DynamicCommitteeManager::new(vec![1, 2, 3, 4, 5, 6, 7], 2, 16).unwrap();
+        let mut s7 = split_secret(987_654_321, mgr7.bft_params().shamir_threshold(), &[1, 2, 3, 4, 5, 6, 7]).unwrap();
+        // Two un-ejected Byzantine validators V1 and V2 corrupt their shares (f = 2 at N = 7)!
+        s7[0] = Share::new(s7[0].x, add_mod(s7[0].y(), 111)).unwrap();
+        s7[1] = Share::new(s7[1].x, add_mod(s7[1].y(), 222)).unwrap();
+        let mut l7 = BTreeMap::new();
+        l7.insert(1u64, s7);
+        let r7 = mgr7.execute_epoch_transition(&l7).expect("H-26: N=7 f=2 un-ejected corruptions must reshare");
+        assert_eq!(
+            reconstruct_secret(&r7.reshare.redistributed_accounts[&1][..3], 3).unwrap(),
+            987_654_321
         );
     }
 }

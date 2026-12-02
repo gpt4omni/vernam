@@ -1418,6 +1418,17 @@ impl InvalidStateFraudProof {
         chain_id: u64,
         tx_verifier: Option<&dyn crate::state_validity::TxAuthVerifier>,
     ) -> Result<Vec<ValidatorId>, FinalityError> {
+        // H-22: Restrict InvalidStateFraudProof strictly to Commit | HeaderFinality QCs
+        // so honest BFT Prepare QCs over placeholder headers can NEVER trigger slashing or freeze.
+        if !matches!(
+            self.offending_qc.phase,
+            VotePhase::Commit | VotePhase::HeaderFinality
+        ) {
+            return Err(FinalityError::InvalidFraudProof(format!(
+                "InvalidStateFraudProof requires Commit or HeaderFinality QC, got {:?}",
+                self.offending_qc.phase
+            )));
+        }
         let historical_committee =
             committees_by_epoch.and_then(|m| m.get(&self.offending_header.epoch));
         let signers = self.offending_qc.verify(
@@ -2282,8 +2293,9 @@ impl FinalityGuard {
             ));
         }
 
-        // 1. Supply conservation, epoch schedule & cumulative cap check (1-of-N invariant, C-22).
-        if header.epoch > header.height && !self.checkpoint_supply.contains_key(&0) {
+        // 1. Supply conservation, epoch schedule & cumulative cap check (1-of-N invariant, C-22, H-20).
+        // Apply the genesis `epoch <= height` bound ONLY before any checkpoint or recovery anchor exists.
+        if header.epoch > header.height && self.checkpoint_supply.is_empty() {
             return Err(FinalityError::SupplyInvariantViolation(format!(
                 "header.epoch ({}) exceeds header.height ({})",
                 header.epoch, header.height
@@ -2595,12 +2607,28 @@ impl FinalityGuard {
                 )?;
                 let height = sf.offending_header.height;
                 let violation = sf.violation;
+                let offending_hash = sf.offending_header.header_hash();
                 self.seen_fraud_ids.insert(pid);
                 for &v in &signers {
                     self.slashed_equivocators.insert(v);
                 }
                 self.fraud_log.push(proof);
 
+                // H-19: Filter signers strictly by active_committee when deciding Safety Freeze,
+                // OR freeze if the offending header actually matches a currently locked header,
+                // so retired or already-slashed historical committees can NEVER re-freeze a healthy
+                // post-recovery chain!
+                let active_signer_count = match &self.active_committee {
+                    Some(committee) => signers
+                        .iter()
+                        .filter(|v| committee.contains(v))
+                        .count(),
+                    None => signers.len(),
+                };
+                let hits_locked_header = self
+                    .locked_headers
+                    .get(&height)
+                    .is_some_and(|lh| ct_eq_32(&lh.header_hash(), &offending_hash));
                 let active_slashed_count = match &self.active_committee {
                     Some(committee) => self
                         .slashed_equivocators
@@ -2610,13 +2638,13 @@ impl FinalityGuard {
                     None => self.slashed_equivocators.len(),
                 };
 
-                if signers.len() >= self.quorum()
+                if active_signer_count >= self.quorum()
+                    || hits_locked_header
                     || active_slashed_count > self.max_faults()
                 {
                     let reason = format!(
-                        "quorum-signed invalid state transition ({:?}) proven at height {height} by {} signers",
-                        violation,
-                        signers.len()
+                        "quorum-signed invalid state transition ({:?}) proven at height {height} by {active_signer_count} active signers",
+                        violation
                     );
                     self.safety_frozen = true;
                     self.freeze_reason = Some(reason.clone());
@@ -3634,5 +3662,127 @@ mod tests {
             details: "u64::MAX overflow test".into(),
         };
         assert!(overflow_fp.verify(&reg).is_err());
+    }
+
+    #[test]
+    fn test_h19_h20_h22_retired_cartel_no_refreeze_rollback_epoch_and_prepare_qc_rejected() {
+        // 8 validators: epoch-0 committee {0, 1, 2, 3}, recovery honest committee {4, 5, 6, 7}.
+        let (keys, reg) = make_committee(8);
+        let c0: BTreeSet<ValidatorId> = [0, 1, 2, 3].into_iter().collect();
+        let refs_c0: Vec<&HashOtsValidatorKey> = keys[0..4].iter().collect();
+        let refs_c1: Vec<&HashOtsValidatorKey> = keys[4..8].iter().collect();
+
+        let mut fg = FinalityGuard::new(4, 0).unwrap();
+        fg.set_active_committee(c0.clone());
+
+        // Lock height 1 (epoch 1) and height 2 (epoch 2).
+        let mut h1 = sample_header(1, GENESIS_HEADER_HASH, 0x11);
+        h1.epoch = 1;
+        fg.check_and_lock_header(&h1, &sign_header(&h1, VotePhase::Commit, &refs_c0), &reg)
+            .unwrap();
+        let mut h2 = sample_header(2, h1.header_hash(), 0x22);
+        h2.epoch = 2;
+        fg.check_and_lock_header(&h2, &sign_header(&h2, VotePhase::Commit, &refs_c0), &reg)
+            .unwrap();
+
+        // H-22: VotePhase::Prepare QC MUST NEVER verify as InvalidStateFraudProof!
+        let mut h2_bad_link = sample_header(2, [0xAA; 32], 0x23);
+        h2_bad_link.epoch = 2;
+        let prep_qc = sign_header(&h2_bad_link, VotePhase::Prepare, &refs_c0);
+        let prep_fp = InvalidStateFraudProof {
+            violation: StateViolationKind::BrokenChainLink,
+            offending_header: h2_bad_link,
+            parent_header: h1.clone(),
+            offending_qc: prep_qc,
+            witness_bytes: Vec::new(),
+            details: "H-22 prepare QC test".into(),
+        };
+        assert!(
+            fg.submit_fraud_proof(FraudProof::InvalidState(prep_fp), &reg).is_err(),
+            "H-22: Prepare QC must be rejected by InvalidStateFraudProof"
+        );
+        assert!(!fg.is_safety_frozen());
+
+        // Trigger Safety Freeze at height 2 by equivocation of V0 and V1 (> f = 1).
+        let mut h2_fork = h2.clone();
+        h2_fork.state_root = [0x99; 32];
+        for vid in [0usize, 1] {
+            let eq = EquivocationProof {
+                validator_id: vid as u64,
+                height: 2,
+                view_a: 0,
+                view_b: 0,
+                phase: VotePhase::Commit,
+                phase_b: None,
+                sig_a: keys[vid].sign_message(&h2.vote_sign_bytes(VotePhase::Commit)),
+                header_a: h2.clone(),
+                sig_b: keys[vid].sign_message(&h2_fork.vote_sign_bytes(VotePhase::Commit)),
+                header_b: h2_fork.clone(),
+            };
+            let _ = fg.submit_fraud_proof(FraudProof::Equivocation(eq), &reg).unwrap();
+        }
+        assert!(fg.is_safety_frozen());
+
+        // H-20: Recover rolling back from height 2 -> cp.height = 1 with recovery_epoch = 3 (> height 2!).
+        let fbr = [0x55; 32];
+        let plan = crate::glass_break::RecoveryCommitteePlan {
+            shard_id: 0,
+            compromised_epoch: 2,
+            recovery_epoch: 3,
+            last_safe_checkpoint: SubjectiveCheckpoint {
+                height: 1,
+                header_hash: h1.header_hash(),
+                state_root: h1.state_root,
+                validator_set_root: h1.validator_set_root,
+            },
+            slashed_offenders: vec![0, 1],
+            reconstituted_committee: vec![4, 5, 6, 7],
+            recovery_seed: [0x33; 32],
+            fraud_bundle_root: fbr,
+        };
+        let mut rec_hdr = plan.build_genesis_header();
+        let rmsg = rec_hdr.sign_bytes();
+        for k in &refs_c1 {
+            rec_hdr.signatures.push(k.sign_message(&rmsg));
+        }
+        fg.pin_recovery_plan(&plan);
+        fg.apply_glass_break_recovery(&rec_hdr, &reg, &[4, 5, 6, 7])
+            .expect("H-20: rollback recovery to cp.height = 1 with recovery_epoch = 3 must succeed");
+        assert!(!fg.is_safety_frozen());
+
+        // Post-recovery block at height 2 with epoch 3 (3 > 2!) MUST now be accepted!
+        let mut h2_post = sample_header(2, rec_hdr.to_subjective_checkpoint().header_hash, 0x77);
+        h2_post.epoch = 3;
+        fg.check_and_lock_header(&h2_post, &sign_header(&h2_post, VotePhase::Commit, &refs_c1), &reg)
+            .expect("H-20: post-recovery block at height 2 with epoch 3 MUST NOT hit epoch <= height deadlock");
+
+        // H-19: Retired/slashed epoch-1 cartel {0, 1, 2} signs a fake inflated epoch-1 header.
+        // It MUST NOT re-freeze the healthy post-recovery chain operated by active_committee {4, 5, 6, 7}!
+        let mut fake_e1 = sample_header(2, h1.header_hash(), 0xEE);
+        fake_e1.epoch = 1;
+        let over_cap = crate::tokenomics::max_cumulative_supply_at_epoch(1) + 1;
+        fake_e1.total_minted = over_cap;
+        fake_e1.circulating_supply = over_cap;
+        fake_e1.total_burned = 0;
+        let fake_e1_qc = sign_header(&fake_e1, VotePhase::Commit, &refs_c0[0..3]);
+        let stale_fp = InvalidStateFraudProof {
+            violation: StateViolationKind::SupplyInflation,
+            offending_header: fake_e1,
+            parent_header: h1,
+            offending_qc: fake_e1_qc,
+            witness_bytes: Vec::new(),
+            details: "H-19 retired cartel replay".into(),
+        };
+        let action = fg
+            .submit_fraud_proof(FraudProof::InvalidState(stale_fp), &reg)
+            .expect("stale historical signers recorded for slashing");
+        assert!(
+            matches!(action, FraudAction::SlashValidators { .. }),
+            "H-19: retired cartel MUST NOT trigger SlashAndSafetyFreeze on healthy rotated committee"
+        );
+        assert!(
+            !fg.is_safety_frozen(),
+            "H-19: healthy post-recovery FinalityGuard MUST remain unfrozen"
+        );
     }
 }

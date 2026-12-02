@@ -1498,21 +1498,38 @@ impl TurboLedger {
         expected_prev_tag: &[u8; 32],
         batch: &[TurboTx],
     ) -> Result<(), TurboExpressError> {
-        if expected_height != self.height + 1 || !ct_eq_32(expected_prev_tag, &self.tip_tag) {
+        // M-16: Mirror `stage_batch` uncommitted-staging guard and checked arithmetic so a prior
+        // uncommitted `undo_log` can never be overwritten or corrupted on rollback.
+        if self.undo_len != 0 {
+            return Err(TurboExpressError::InvalidParameters(
+                "cannot stage_batch_quorum_override while a previous staged batch is still uncommitted",
+            ));
+        }
+        let next_height = self
+            .height
+            .checked_add(1)
+            .ok_or(TurboExpressError::ChainLinkMismatch {
+                expected_height: u64::MAX,
+                got_height: expected_height,
+            })?;
+        if expected_height != next_height || !ct_eq_32(expected_prev_tag, &self.tip_tag) {
             return Err(TurboExpressError::ChainLinkMismatch {
-                expected_height: self.height + 1,
+                expected_height: next_height,
                 got_height: expected_height,
             });
         }
-        let n = batch.len();
-        if self.undo_log.len() < n * 2 {
-            self.undo_log.resize(n * 2, (0, 0, 0));
+        let needed = batch.len().checked_mul(2).ok_or(
+            TurboExpressError::InvalidParameters("batch too large for undo log"),
+        )?;
+        if self.undo_log.len() < needed {
+            self.undo_log.resize(needed, (0, 0, 0));
         }
+        self.undo_len = 0;
 
         let max_accounts = self.balances.len();
         let balances = self.balances.as_mut_slice();
         let last_pages = self.last_pages.as_mut_slice();
-        let undo_pairs = self.undo_log[..n * 2].chunks_exact_mut(2);
+        let undo_pairs = self.undo_log[..needed].chunks_exact_mut(2);
 
         let mut applied = 0usize;
         let mut fail: Option<TurboExpressError> = None;
@@ -3039,11 +3056,14 @@ pub fn run_turbo_express_bench() -> TurboExpressBench {
     let txs_per_block = 10_000usize;
     let total_txs = blocks * txs_per_block;
 
+    // B-04: Start `prep_start` BEFORE `TurboExpressCluster::new(...)` so `prep_secs` and
+    // `combined_prep_exec_tps` honestly include cluster OTP/CW link-deck & seal-key provisioning
+    // as well as batch construction and per-sender signing.
+    let prep_start = Instant::now();
     let initial_balances = vec![10_000_000u64; num_accounts];
     let mut cluster = TurboExpressCluster::new(initial_balances, blocks + 4);
 
-    // Pre-build 50 valid signed zero-copy Arc<[TurboTx]> batches with strictly monotonic page_ids (timed for B-02).
-    let prep_start = Instant::now();
+    // Pre-build 50 valid signed zero-copy Arc<[TurboTx]> batches with strictly monotonic page_ids (timed for B-02/B-04).
     let mut next_page = vec![1u64; num_accounts];
     let mut batches: Vec<Arc<[TurboTx]>> = Vec::with_capacity(blocks);
     for b in 0..blocks {
@@ -3678,5 +3698,33 @@ mod tests {
         for v in 0..TURBO_NUM_VALIDATORS {
             assert_eq!(cluster.validator_snapshot(v).balances[1], 10_175);
         }
+
+        // 5. M-16: `stage_batch_quorum_override` MUST reject being called while a prior `stage_batch`
+        //    is uncommitted so `undo_log` is never overwritten and rollback stays exact!
+        let mut ledger = TurboLedger::new(vec![1_000; 4]);
+        let mut staged_tx = TurboTx::new(0, 1, 200, 1);
+        ledger.sign_tx_for_self(&mut staged_tx).unwrap();
+        ledger.stage_batch(1, &TURBO_GENESIS_TAG, &[staged_tx]).unwrap();
+        assert_eq!(ledger.balance_of(0), 800);
+        let override_tx = TurboTx::new(2, 3, 50, 1);
+        assert!(
+            matches!(
+                ledger.stage_batch_quorum_override(1, &TURBO_GENESIS_TAG, &[override_tx]),
+                Err(TurboExpressError::InvalidParameters(_))
+            ),
+            "M-16: stage_batch_quorum_override must fail closed while prior staged batch is uncommitted"
+        );
+        // Rolling back the prior staged batch MUST restore exact initial balances/pages.
+        ledger.rollback_undo_log();
+        assert_eq!(ledger.balance_of(0), 1_000);
+        assert_eq!(ledger.balance_of(1), 1_000);
+        assert_eq!(ledger.balance_of(2), 1_000);
+        assert_eq!(ledger.balance_of(3), 1_000);
+        // Once rolled back (`undo_len == 0`), `stage_batch_quorum_override` succeeds cleanly.
+        ledger
+            .stage_batch_quorum_override(1, &TURBO_GENESIS_TAG, &[override_tx])
+            .expect("M-16: quorum override succeeds cleanly once prior staging is cleared");
+        assert_eq!(ledger.balance_of(2), 950);
+        assert_eq!(ledger.balance_of(3), 1_050);
     }
 }

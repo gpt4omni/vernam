@@ -1018,13 +1018,17 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
         compute_merkle_root::<H>(&leaves)
     }
 
-    /// Execute a valid block atomically at an explicit protocol `epoch` and advance `tip_header` (C-21).
+    /// Execute a valid block atomically at an explicit protocol `epoch` and advance `tip_header` (C-21, M-21).
     pub fn apply_block_verified_at_epoch<V: TxAuthVerifier>(
         &mut self,
         epoch: u64,
         txs: &[ValidatedTx],
         verifier: &V,
     ) -> Result<BlockValidityHeader, FraudProofKind> {
+        // M-21: Enforce monotonic epoch progression (`prev.epoch <= epoch <= prev.epoch + 1`).
+        if epoch < self.tip_header.epoch || epoch > self.tip_header.epoch.saturating_add(1) {
+            return Err(FraudProofKind::SupplyInflation);
+        }
         let next_height = self
             .tip_header
             .height
@@ -1275,13 +1279,17 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
         let bad_hash = bad_header.header_hash::<H>();
         let tx_leaves: Vec<[u8; 32]> = txs.iter().map(ValidatedTx::leaf_hash::<H>).collect();
 
-        // 1. Header-level supply conservation & epoch-reward check (C-21: uses bad_header.epoch!).
+        // 1. Header-level supply conservation, cumulative cap & monotonic epoch check (C-21, M-21).
         let minted_delta = bad_header
             .supply
             .total_minted
             .saturating_sub(prev_header.supply.total_minted);
-        if bad_header.supply.check_invariants().is_err()
+        if bad_header.epoch < prev_header.epoch
+            || bad_header.epoch > prev_header.epoch.saturating_add(1)
+            || bad_header.supply.check_invariants().is_err()
             || bad_header.supply.total_minted < prev_header.supply.total_minted
+            || bad_header.supply.total_minted
+                > crate::tokenomics::max_cumulative_supply_at_epoch(bad_header.epoch)
             || minted_delta > epoch_reward(bad_header.epoch)
         {
             return Err(StateFraudProof {
@@ -1601,53 +1609,64 @@ pub fn verify_spdz_blame_transcript(
     }
 }
 
-/// Canonical pre-opening SPDZ broadcast signing preimage for a BDOZ share opening (H-25).
+/// Canonical pre-opening SPDZ broadcast signing preimage for a BDOZ share opening (H-25, C-08).
 ///
-/// The sender signs ONLY its own public broadcast `(context_hash, sender_vid, x_i, tag)`
-/// BEFORE any verification or blame occurs (NEVER containing the victim's secret `(k, s)`!),
-/// so rational adversaries are 100% slashable on any algebraic MAC mismatch without post-hoc cooperation.
+/// Binds `context_hash`, `session_id`, `sender_vid`, `victim_vid`, `x_i`, and `tag` BEFORE any
+/// verification or blame occurs (NEVER containing the victim's secret `(k, s)`!), so a single
+/// Byzantine SPDZ peer cannot repurpose an honest validator's tag meant for `V1` against `V2`'s
+/// BDOZ key or replay tags across sessions.
 pub fn spdz_pre_opening_bdoz_sign_bytes(
     context_hash: &[u8; 32],
+    session_id: u64,
     sender_vid: u64,
+    victim_vid: u64,
     x_i: u128,
     tag: u128,
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(96);
-    out.extend_from_slice(b"VRNM_SPDZ_OPEN_BDOZ_V3");
+    let mut out = Vec::with_capacity(112);
+    out.extend_from_slice(b"VRNM_SPDZ_OPEN_BDOZ_V4");
     out.extend_from_slice(context_hash);
+    out.extend_from_slice(&session_id.to_le_bytes());
     out.extend_from_slice(&sender_vid.to_le_bytes());
+    out.extend_from_slice(&victim_vid.to_le_bytes());
     out.extend_from_slice(&x_i.to_le_bytes());
     out.extend_from_slice(&tag.to_le_bytes());
     out
 }
 
-/// Canonical pre-opening SPDZ broadcast signing preimage for a non-canonical field element (H-25).
+/// Canonical pre-opening SPDZ broadcast signing preimage for a non-canonical field element (H-25, C-08).
 pub fn spdz_pre_opening_noncanon_sign_bytes(
     context_hash: &[u8; 32],
+    session_id: u64,
     sender_vid: u64,
     raw_elem: u128,
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(80);
-    out.extend_from_slice(b"VRNM_SPDZ_OPEN_SNOC_V3");
+    let mut out = Vec::with_capacity(88);
+    out.extend_from_slice(b"VRNM_SPDZ_OPEN_SNOC_V4");
     out.extend_from_slice(context_hash);
+    out.extend_from_slice(&session_id.to_le_bytes());
     out.extend_from_slice(&sender_vid.to_le_bytes());
     out.extend_from_slice(&raw_elem.to_le_bytes());
     out
 }
 
 /// Derive the culprit's pre-opening SPDZ signing bytes directly from a structured `SBD2`/`SNOC`
-/// transcript, excluding the victim's secret `(k, s)` keys (H-25, C-03).
+/// transcript, binding `session_id` and (for `SBD2`) `victim_vid` while excluding secret `(k, s)` (H-25, C-03, C-08).
 pub fn spdz_blame_culprit_sign_bytes(
     bad_header_hash: &[u8; 32],
+    session_id: u64,
     culprit_vid: u64,
     transcript_bytes: &[u8],
 ) -> Result<Vec<u8>, FraudProofVerifyError> {
     if transcript_bytes.len() == 124 && &transcript_bytes[0..4] == b"SBD2" {
+        let victim_vid = u64::from_le_bytes(transcript_bytes[36..44].try_into().unwrap());
         let x_i = u128::from_le_bytes(transcript_bytes[92..108].try_into().unwrap());
         let bad_tag = u128::from_le_bytes(transcript_bytes[108..124].try_into().unwrap());
         Ok(spdz_pre_opening_bdoz_sign_bytes(
             bad_header_hash,
+            session_id,
             culprit_vid,
+            victim_vid,
             x_i,
             bad_tag,
         ))
@@ -1655,6 +1674,7 @@ pub fn spdz_blame_culprit_sign_bytes(
         let raw_elem = u128::from_le_bytes(transcript_bytes[36..52].try_into().unwrap());
         Ok(spdz_pre_opening_noncanon_sign_bytes(
             bad_header_hash,
+            session_id,
             culprit_vid,
             raw_elem,
         ))
@@ -1665,7 +1685,7 @@ pub fn spdz_blame_culprit_sign_bytes(
 
 /// Cryptographically verify a `StateFraudProof` of kind `SpdzMacCheaterBlame` by validating BOTH
 /// the pre-committed algebraic BDOZ/SNOC transcript AND the culprit's pre-opening broadcast
-/// signature (C-03, C-09, H-25).
+/// signature (C-03, C-08, C-09, H-25).
 pub fn verify_authenticated_spdz_blame_proof<H: StateHash256>(
     proof: &StateFraudProof,
     culprit_vid: u64,
@@ -1688,7 +1708,7 @@ pub fn verify_authenticated_spdz_blame_proof<H: StateHash256>(
     if culprit_sig.validator_id != culprit_vid {
         return Err(FraudProofVerifyError::ProofDoesNotDemonstrateFraud);
     }
-    let msg = spdz_blame_culprit_sign_bytes(&bad_hash, culprit_vid, &cert.transcript_bytes)?;
+    let msg = spdz_blame_culprit_sign_bytes(&bad_hash, cert.session_id, culprit_vid, &cert.transcript_bytes)?;
     if !verifier.verify_validator_vote_non_repudiable(culprit_vid, &msg, culprit_sig) {
         return Err(FraudProofVerifyError::ProofDoesNotDemonstrateFraud);
     }
@@ -1722,14 +1742,18 @@ pub fn verify_state_fraud_proof<H: StateHash256, V: TxAuthVerifier>(
 
     match proof.kind {
         FraudProofKind::SupplyInflation => {
-            // Case A: header-only conservation or epoch reward schedule violation (C-21: uses bad_header.epoch!).
+            // Case A: header-only conservation, cumulative cap, or monotonic epoch violation (C-21, M-21).
             let minted_delta = proof
                 .bad_header
                 .supply
                 .total_minted
                 .saturating_sub(proof.prev_header.supply.total_minted);
-            if proof.bad_header.supply.check_invariants().is_err()
+            if proof.bad_header.epoch < proof.prev_header.epoch
+                || proof.bad_header.epoch > proof.prev_header.epoch.saturating_add(1)
+                || proof.bad_header.supply.check_invariants().is_err()
                 || proof.bad_header.supply.total_minted < proof.prev_header.supply.total_minted
+                || proof.bad_header.supply.total_minted
+                    > crate::tokenomics::max_cumulative_supply_at_epoch(proof.bad_header.epoch)
                 || minted_delta > epoch_reward(proof.bad_header.epoch)
             {
                 return Ok(());
@@ -2378,11 +2402,11 @@ mod tests {
         );
         let mut auth_reg = crate::safety_finality::ValidatorAuthRegistry::new();
         auth_reg.register_public_key(culprit_key.public_key());
-        // H-25: Culprit signed ONLY its own pre-opening (x_i, bad_tag), NEVER seeing victim's (k, s)!
-        let blame_msg = spdz_pre_opening_bdoz_sign_bytes(&bad_hash, 9, x_i, bad_tag);
+        // H-25 & C-08: Culprit signed ONLY its own pre-opening (session_id, sender, victim, x_i, bad_tag), NEVER seeing victim's (k, s)!
+        let blame_msg = spdz_pre_opening_bdoz_sign_bytes(&bad_hash, 77, 9, victim_vid, x_i, bad_tag);
         assert_eq!(
             blame_msg,
-            spdz_blame_culprit_sign_bytes(&bad_hash, 9, &tb).unwrap()
+            spdz_blame_culprit_sign_bytes(&bad_hash, 77, 9, &tb).unwrap()
         );
         let culprit_sig = culprit_key.sign_message(&blame_msg);
         // C-03: Without anchored BDOZ commitment, verification MUST fail closed!
@@ -2415,7 +2439,7 @@ mod tests {
         // C-03 adversarial regression: zero-stake attacker observing honest broadcast (x_i, valid_tag)
         // and fabricating (k_fake, s_fake) MUST be rejected because commitment does not match!
         let honest_sig = culprit_key.sign_message(&spdz_pre_opening_bdoz_sign_bytes(
-            &bad_hash, 9, x_i, valid_tag,
+            &bad_hash, 77, 9, victim_vid, x_i, valid_tag,
         ));
         let k_fake = 1u128;
         let s_fake = crate::field::sub_mod(crate::field::add_mod(valid_tag, 1), x_i);
@@ -2444,6 +2468,76 @@ mod tests {
             )
             .is_err(),
             "C-03: fabricated (k_fake, s_fake) against honest broadcast MUST be rejected"
+        );
+
+        // C-08 adversarial regression: Byzantine peer V2 (victim_vid = 2) with its own legitimately
+        // pre-committed BDOZ key (k2, s2) MUST NOT be able to frame honest validator 9 by replaying
+        // validator 9's honest pre-opening signature meant for V0 (victim_vid = 0)!
+        let k2 = 0x5555_6666_7777_8888u128;
+        let s2 = 0x1111_2222_3333_4444u128;
+        let rho2 = [0x22u8; 16];
+        bdoz_commits.insert(
+            (77, 2, 9),
+            compute_bdoz_key_commitment(77, 2, 9, k2, s2, &rho2),
+        );
+        let cross_victim_tb = encode_verifiable_spdz_bdoz_blame_transcript(
+            bad_hash, 2, rho2, k2, s2, x_i, valid_tag,
+        );
+        let cross_victim_blame = BlameCertificate::new(
+            77,
+            Some(9),
+            Some(2),
+            CheaterReason::PairwiseItMacMismatch,
+            cross_victim_tb,
+        );
+        let fp_cross_victim =
+            DeterministicStateEngine::<DefaultFieldSpongeHash256>::build_spdz_blame_fraud_proof(
+                hdr1.clone(),
+                bad_hdr_root.clone(),
+                cross_victim_blame,
+            );
+        assert!(
+            verify_authenticated_spdz_blame_proof::<DefaultFieldSpongeHash256>(
+                &fp_cross_victim,
+                9,
+                &honest_sig,
+                &auth_reg,
+                Some(&bdoz_commits),
+            )
+            .is_err(),
+            "C-08: cross-victim BDOZ tag framing MUST fail signature verification"
+        );
+        // C-08 cross-session replay regression: same (victim_vid=0) under session 78 with different key!
+        bdoz_commits.insert(
+            (78, victim_vid, 9),
+            compute_bdoz_key_commitment(78, victim_vid, 9, k2, s2, &rho2),
+        );
+        let cross_sess_tb = encode_verifiable_spdz_bdoz_blame_transcript(
+            bad_hash, victim_vid, rho2, k2, s2, x_i, valid_tag,
+        );
+        let cross_sess_blame = BlameCertificate::new(
+            78,
+            Some(9),
+            Some(victim_vid as u16),
+            CheaterReason::PairwiseItMacMismatch,
+            cross_sess_tb,
+        );
+        let fp_cross_sess =
+            DeterministicStateEngine::<DefaultFieldSpongeHash256>::build_spdz_blame_fraud_proof(
+                hdr1.clone(),
+                bad_hdr_root.clone(),
+                cross_sess_blame,
+            );
+        assert!(
+            verify_authenticated_spdz_blame_proof::<DefaultFieldSpongeHash256>(
+                &fp_cross_sess,
+                9,
+                &honest_sig,
+                &auth_reg,
+                Some(&bdoz_commits),
+            )
+            .is_err(),
+            "C-08: cross-session BDOZ tag replay MUST fail signature verification"
         );
 
         // H-22 Regressions: (a) absent unfunded sender InsufficientBalance,
@@ -2601,6 +2695,90 @@ mod tests {
         assert!(
             verify_state_fraud_proof::<DefaultFieldSpongeHash256, _>(&fp_zero, &verifier).is_ok(),
             "M-14: zero-amount transfer must verify as InsufficientBalance fraud"
+        );
+
+        // M-21 Regressions: monotonic epoch enforcement & header-only cumulative supply cap check!
+        let mut eng_m21 = DeterministicStateEngine::<DefaultFieldSpongeHash256>::genesis();
+        // Epoch skip (0 -> 2) MUST be rejected by apply_block_verified_at_epoch!
+        assert_eq!(
+            eng_m21.apply_block_verified_at_epoch(2, &[], &verifier),
+            Err(FraudProofKind::SupplyInflation)
+        );
+        let m21_h1 = eng_m21.apply_block_verified_at_epoch(1, &[], &verifier).unwrap();
+        // Epoch regression (1 -> 0) MUST be rejected!
+        assert_eq!(
+            eng_m21.apply_block_verified_at_epoch(0, &[], &verifier),
+            Err(FraudProofKind::SupplyInflation)
+        );
+        // Header-only audit catches non-monotonic epoch jump without needing full state dump!
+        let mut bad_epoch_hdr = m21_h1.clone();
+        bad_epoch_hdr.height = 2;
+        bad_epoch_hdr.epoch = 3;
+        bad_epoch_hdr.prev_block_hash = m21_h1.header_hash::<DefaultFieldSpongeHash256>();
+        let fp_epoch = eng_m21.audit_proposed_block(&bad_epoch_hdr, &[], &verifier).unwrap_err();
+        assert_eq!(fp_epoch.kind, FraudProofKind::SupplyInflation);
+        assert!(fp_epoch.pre_state_accounts.is_none());
+        assert!(verify_state_fraud_proof::<DefaultFieldSpongeHash256, _>(&fp_epoch, &verifier).is_ok());
+
+        // Header-only audit catches total_minted > max_cumulative_supply_at_epoch(epoch) even when
+        // minted_delta <= epoch_reward(epoch)!
+        let cap0 = crate::tokenomics::max_cumulative_supply_at_epoch(0);
+        let prev_at_cap_sup = SupplySnapshot {
+            total_minted: cap0,
+            circulating_supply: cap0,
+            total_burned: 0,
+            total_bonded: 0,
+            liquid_supply: cap0,
+            shielded_pool_locked: 0,
+            express_balances_sum: cap0,
+        };
+        let prev_at_cap = BlockValidityHeader {
+            height: 1,
+            epoch: 0,
+            prev_block_hash: [0u8; 32],
+            state_root: [0x11; 32],
+            tx_root: [0x22; 32],
+            nullifier_root: [0x33; 32],
+            supply: prev_at_cap_sup,
+        };
+        let over_cap_sup = SupplySnapshot {
+            total_minted: cap0 + 1,
+            circulating_supply: cap0 + 1,
+            total_burned: 0,
+            total_bonded: 0,
+            liquid_supply: cap0 + 1,
+            shielded_pool_locked: 0,
+            express_balances_sum: cap0 + 1,
+        };
+        let bad_cap_hdr = BlockValidityHeader {
+            height: 2,
+            epoch: 0,
+            prev_block_hash: prev_at_cap.header_hash::<DefaultFieldSpongeHash256>(),
+            state_root: prev_at_cap.state_root,
+            tx_root: prev_at_cap.tx_root,
+            nullifier_root: prev_at_cap.nullifier_root,
+            supply: over_cap_sup,
+        };
+        let fp_cap = StateFraudProof {
+            offending_height: 2,
+            offending_block_hash: bad_cap_hdr.header_hash::<DefaultFieldSpongeHash256>(),
+            prev_header: prev_at_cap,
+            bad_header: bad_cap_hdr,
+            kind: FraudProofKind::SupplyInflation,
+            tx_index: 0,
+            tx: None,
+            tx_witness: None,
+            pre_state_balance: None,
+            pre_state_witness: None,
+            nullifier_witness: None,
+            pre_state_accounts: None,
+            pre_nullifiers: None,
+            block_txs: None,
+            blame_cert: None,
+        };
+        assert!(
+            verify_state_fraud_proof::<DefaultFieldSpongeHash256, _>(&fp_cap, &verifier).is_ok(),
+            "M-21: header-only SupplyInflation must verify when total_minted > max_cumulative_supply_at_epoch(epoch)"
         );
     }
 }

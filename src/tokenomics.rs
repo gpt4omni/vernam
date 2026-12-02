@@ -1038,7 +1038,15 @@ impl TokenomicsEngine {
                 "unbonding validator cannot reactivate before lockup window completes",
             ));
         }
-        let needed = required.saturating_sub(bond);
+        // M-28: When re-entering from bond == 0 (after finalize_unbonding), refresh required_bond
+        // to current config floor and enforce fresh probation (promoted_to_core = false).
+        let is_reentry_from_zero = bond == 0;
+        let effective_required = if is_reentry_from_zero {
+            required.max(self.config.required_bond)
+        } else {
+            required
+        };
+        let needed = effective_required.saturating_sub(bond);
         if top_up != needed {
             return Err(TokenomicsError::InvalidBondAmount {
                 expected: needed,
@@ -1066,8 +1074,13 @@ impl TokenomicsEngine {
         let current_epoch = self.current_epoch;
         let vault = self.vaults.get_mut(&validator_id).expect("checked above");
         vault.bond = new_vault_bond;
-        // H-27: Never allow an unpromoted probation validator (or one with current_epoch <
-        // probation_end_epoch) to skip straight to Active via Probation -> Offline/Jailed -> top_up!
+        vault.required_bond = effective_required;
+        if is_reentry_from_zero {
+            vault.promoted_to_core = false;
+            vault.probation_end_epoch = current_epoch.saturating_add(DEFAULT_PROBATION_EPOCHS);
+        }
+        // H-27 & M-28: Never allow an unpromoted or re-entering probation validator (or one with
+        // current_epoch < probation_end_epoch) to skip straight to Active!
         vault.status = if !vault.promoted_to_core || current_epoch < vault.probation_end_epoch {
             ValidatorStatus::Probation
         } else {
@@ -1147,10 +1160,16 @@ impl TokenomicsEngine {
             .checked_add(bond)
             .ok_or(TokenomicsError::InvariantViolation("liquid_supply overflow"))?;
 
+        let current_ep = self.current_epoch;
+        let cfg_required_bond = self.config.required_bond;
         let vault = self.vaults.get_mut(&validator_id).expect("checked above");
         vault.bond = 0;
         vault.status = ValidatorStatus::Offline;
         vault.unbonding_unlock_epoch = None;
+        // M-28: Clear promoted_to_core and enforce fresh probation + updated required_bond on re-entry!
+        vault.promoted_to_core = false;
+        vault.probation_end_epoch = current_ep.saturating_add(DEFAULT_PROBATION_EPOCHS);
+        vault.required_bond = cfg_required_bond;
         self.total_bonded = new_total_bonded;
         self.liquid_supply = new_liquid;
         Ok(bond)
@@ -2422,7 +2441,14 @@ impl NetworkDifficultyController {
         }
         let window = (u32::from_le_bytes(bytes[6..10].try_into().unwrap()) as usize).clamp(2, 1_024);
         let target = u64::from_le_bytes(bytes[10..18].try_into().unwrap()).max(1);
-        let min_d = u64::from_le_bytes(bytes[18..26].try_into().unwrap()).max(MIN_NETWORK_DIFFICULTY);
+        let raw_min_d = u64::from_le_bytes(bytes[18..26].try_into().unwrap());
+        // M-29: Reject min_difficulty > MAX_NETWORK_DIFFICULTY so clamp() can never panic!
+        if raw_min_d > MAX_NETWORK_DIFFICULTY {
+            return Err(TokenomicsError::InvalidConfig(
+                "min_difficulty exceeds MAX_NETWORK_DIFFICULTY",
+            ));
+        }
+        let min_d = raw_min_d.max(MIN_NETWORK_DIFFICULTY);
         let max_d = u64::from_le_bytes(bytes[26..34].try_into().unwrap())
             .clamp(min_d, MAX_NETWORK_DIFFICULTY);
         let cur_d = u64::from_le_bytes(bytes[34..42].try_into().unwrap()).clamp(min_d, max_d);
@@ -3327,5 +3353,41 @@ mod tests {
         assert_eq!(engine.vault(2).unwrap().status, ValidatorStatus::Active);
         assert!(engine.vault(2).unwrap().promoted_to_core);
         assert_eq!(engine.vault(2).unwrap().voting_power(), 1);
+    }
+
+    #[test]
+    fn test_m28_m29_unbonding_reentry_requires_probation_and_difficulty_no_panic() {
+        // M-28: Active validator unbonds -> finalize_unbonding -> top_up_bond_and_reactivate
+        // MUST reset promoted_to_core = false and enter Probation (NOT jump straight to Active!).
+        let mut engine = TokenomicsEngine::with_defaults();
+        engine.mint_genesis_supply(200_000 * VERN_PER_VRNM).unwrap();
+        engine.register_validator(1, DEFAULT_REQUIRED_BOND).unwrap();
+        assert!(engine.vault(1).unwrap().promoted_to_core);
+        engine.initiate_unbonding(1, 2).unwrap();
+        let _ = engine.settle_epoch();
+        let _ = engine.settle_epoch();
+        let released = engine.finalize_unbonding(1, 2).unwrap();
+        assert_eq!(released, DEFAULT_REQUIRED_BOND);
+        assert!(!engine.vault(1).unwrap().promoted_to_core);
+        assert!(engine.vault(1).unwrap().probation_end_epoch > 2);
+
+        engine.top_up_bond_and_reactivate(1, DEFAULT_REQUIRED_BOND).unwrap();
+        assert_eq!(
+            engine.vault(1).unwrap().status,
+            ValidatorStatus::Probation,
+            "M-28: re-entry after finalize_unbonding MUST require Probation, never instant Active"
+        );
+        assert_eq!(engine.vault(1).unwrap().voting_power(), 0);
+
+        // M-29: NetworkDifficultyController::from_bytes with min_difficulty > MAX_NETWORK_DIFFICULTY
+        // MUST return Err cleanly (NEVER panic in clamp)!
+        let mut ctrl = NetworkDifficultyController::default();
+        let _ = ctrl.record_solve(100);
+        let mut bad_bytes = ctrl.to_bytes();
+        bad_bytes[18..26].copy_from_slice(&(MAX_NETWORK_DIFFICULTY + 1).to_le_bytes());
+        assert!(
+            NetworkDifficultyController::from_bytes(&bad_bytes).is_err(),
+            "M-29: min_difficulty > MAX_NETWORK_DIFFICULTY must return Err without panicking"
+        );
     }
 }

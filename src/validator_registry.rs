@@ -105,26 +105,63 @@ pub struct GenesisConfig {
 }
 
 impl GenesisConfig {
-    /// Deterministic 256-bit genesis hash anchored in Block 0 / Light Clients.
+    /// Deterministic 256-bit genesis hash anchored in Block 0 / Light Clients (M-22).
     pub fn genesis_hash(&self) -> Digest32 {
         let mut buf = Vec::new();
         buf.extend_from_slice(self.chain_id.as_bytes());
         buf.extend_from_slice(&self.genesis_timestamp_secs.to_le_bytes());
         buf.push(u8::from(self.allow_simulated_pop));
         buf.extend_from_slice(&(self.max_core_seats as u64).to_le_bytes());
+        // M-22: Bind CoreBondPolicy & QuorumDiversityPolicy into genesis_hash!
+        buf.extend_from_slice(&self.bond_policy.target_bonded_bps.to_le_bytes());
+        buf.extend_from_slice(&self.bond_policy.min_bond_per_seat.to_le_bytes());
+        match self.bond_policy.max_bond_per_seat {
+            Some(v) => {
+                buf.push(1);
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            None => buf.push(0),
+        }
+        buf.extend_from_slice(&self.bond_policy.outer_pool_probation_epochs.to_le_bytes());
+        buf.extend_from_slice(&self.bond_policy.unbonding_epochs.to_le_bytes());
+        buf.extend_from_slice(&self.bond_policy.rotation_window_epochs.to_le_bytes());
+        for opt in [
+            self.diversity_policy.max_per_os_family,
+            self.diversity_policy.max_per_cpu_isa,
+            self.diversity_policy.max_per_compiler_lineage,
+            self.diversity_policy.max_per_geo_cell,
+        ] {
+            match opt {
+                Some(v) => {
+                    buf.push(1);
+                    buf.extend_from_slice(&(v as u64).to_le_bytes());
+                }
+                None => buf.push(0),
+            }
+        }
+        buf.extend_from_slice(&(self.diversity_policy.max_per_asn as u64).to_le_bytes());
+
         let mut sorted = self.genesis_validators.clone();
         sorted.sort_by_key(|v| v.validator_id);
         for v in &sorted {
             buf.extend_from_slice(&v.validator_id.to_le_bytes());
             buf.extend_from_slice(&v.node_id);
             buf.extend_from_slice(&v.ots_merkle_root);
+            // M-22: Bind optional USS commitment into genesis_hash!
+            match v.uss_commitment {
+                Some(c) => {
+                    buf.push(1);
+                    buf.extend_from_slice(&c);
+                }
+                None => buf.push(0),
+            }
             buf.push(v.diversity.os_family);
             buf.push(v.diversity.cpu_isa);
             buf.push(v.diversity.compiler_lineage);
             buf.extend_from_slice(&v.diversity.asn.to_le_bytes());
             buf.extend_from_slice(&v.diversity.geo_cell_id.to_le_bytes());
         }
-        domain_digest_256(b"VRNM_GENESIS_V1", &[&buf])
+        domain_digest_256(b"VRNM_GENESIS_V2", &[&buf])
     }
 }
 
@@ -168,13 +205,21 @@ pub struct BondValidatorTx {
 
 impl BondValidatorTx {
     pub fn sign_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(112 + self.chain_id.len());
-        out.extend_from_slice(b"VRNM_BOND_VAL_V2");
+        let mut out = Vec::with_capacity(136 + self.chain_id.len());
+        out.extend_from_slice(b"VRNM_BOND_VAL_V3");
         out.extend_from_slice(&(self.chain_id.len() as u32).to_le_bytes());
         out.extend_from_slice(self.chain_id.as_bytes());
         out.extend_from_slice(&self.identity.validator_id.to_le_bytes());
         out.extend_from_slice(&self.identity.node_id);
         out.extend_from_slice(&self.identity.ots_merkle_root);
+        // M-22: Bind optional uss_commitment into BondValidatorTx signature preimage!
+        match self.identity.uss_commitment {
+            Some(c) => {
+                out.push(1);
+                out.extend_from_slice(&c);
+            }
+            None => out.push(0),
+        }
         out.extend_from_slice(&self.bond_amount.to_le_bytes());
         out.extend_from_slice(&self.epoch.to_le_bytes());
         out.push(self.identity.diversity.os_family);
@@ -399,11 +444,15 @@ impl ValidatorRegistry {
             .values()
             .filter(|r| matches!(r.lifecycle, ValidatorLifecycle::OuterPoolProbation { .. }))
             .count();
+        // H-24: Clamp active Core seat count to MIN_BFT_COMMITTEE_SIZE (4) so slashing below
+        // 4 seats never deadlocks new recovery bonding!
         let min_scaled_bond = self
             .bond_policy
             .demand_scaled_bond(
                 tokenomics.circulating_supply(),
-                self.active_core_ids().len(),
+                self.active_core_ids()
+                    .len()
+                    .max(crate::dynamic_quorum::MIN_BFT_COMMITTEE_SIZE),
                 queued_candidates,
             )
             .map_err(|e| RegistryError::TokenomicsError(e.to_string()))?;
@@ -939,35 +988,100 @@ impl ValidatorRegistry {
         Ok(receipt)
     }
 
-    /// Execute deterministic Glass-Break Honest-Minority committee reconstitution:
-    /// verifies `>= 2f_new + 1` quorum signatures on `recovery_header` matching `plan`, validates
-    /// 4D `diversity_policy` across the target committee, permanently ejects 100% of
-    /// `plan.slashed_offenders`, enforces `recovery_epoch >= current_epoch`, and atomically
-    /// pre-validates EVERY reconstituted member (preserving demand-scaled Outer Pool bonds)
-    /// BEFORE mutating `self.records`, `tokenomics`, or `self.current_epoch` (H-23, H-26).
+    /// Execute deterministic Glass-Break Honest-Minority committee reconstitution (C-06, H-23, H-26):
+    /// 1. Cryptographically verifies EVERY supplied [`crate::glass_break::UniversalFraudCert`]
+    ///    against `(verifier, fraud_ctx)`, proving strictly `> f` active Core offenders,
+    /// 2. Verifies `plan.slashed_offenders` matches the exact proven offender set AND
+    ///    `plan.fraud_bundle_root` matches `compute_fraud_bundle_root(&verified_offense_keys)`,
+    /// 3. Enforces `plan.recovery_epoch == self.current_epoch + 1` and `4 <= target_set.len() <= max_core_seats`,
+    /// 4. Verifies `>= 2f_new + 1` quorum signatures on `recovery_header` matching `plan`,
+    /// 5. Requires `verified_pop_epochs >= 1` for promoted Outer Pool members, full demand-scaled
+    ///    bonds, and 4D `diversity_policy` compliance atomically BEFORE mutating any state!
+    #[allow(clippy::too_many_arguments)]
     pub fn reconstitute_after_glass_break(
         &mut self,
         plan: &crate::glass_break::RecoveryCommitteePlan,
         recovery_header: &crate::glass_break::RecoveryGenesisHeader,
+        fraud_certs: &[crate::glass_break::UniversalFraudCert],
+        fraud_ctx: &crate::glass_break::UniversalFraudVerifyContext<'_>,
         verifier: &dyn ConsensusAuthVerifier,
         tokenomics: &mut TokenomicsEngine,
     ) -> Result<Vec<ValidatorId>, RegistryError> {
         let recovery_epoch = plan.recovery_epoch;
-        if recovery_epoch < self.current_epoch {
+        let expected_next_epoch = self.current_epoch.checked_add(1).ok_or_else(|| {
+            RegistryError::InvalidLifecycleTransition("current_epoch overflow".into())
+        })?;
+        if recovery_epoch != expected_next_epoch {
             return Err(RegistryError::InvalidLifecycleTransition(format!(
-                "Glass-Break recovery_epoch {recovery_epoch} cannot roll back current_epoch {}",
-                self.current_epoch
+                "Glass-Break recovery_epoch {recovery_epoch} must equal current_epoch + 1 ({expected_next_epoch})"
             )));
         }
         let offender_set: std::collections::BTreeSet<ValidatorId> =
             plan.slashed_offenders.iter().copied().collect();
         let target_set: std::collections::BTreeSet<ValidatorId> =
             plan.reconstituted_committee.iter().copied().collect();
-        if target_set.len() != plan.reconstituted_committee.len() || target_set.len() < 4 {
+        if target_set.len() != plan.reconstituted_committee.len()
+            || target_set.len() < 4
+            || target_set.len() > self.max_core_seats
+        {
             return Err(RegistryError::InvalidLifecycleTransition(format!(
-                "reconstituted committee must have >= 4 distinct validators (got {})",
+                "reconstituted committee must have 4..={} distinct validators (got {})",
+                self.max_core_seats,
                 target_set.len()
             )));
+        }
+
+        // C-06: Cryptographically verify underlying UniversalFraudCerts proving > f active Core
+        // offenders AND matching BOTH plan.slashed_offenders AND plan.fraud_bundle_root!
+        if fraud_certs.is_empty() {
+            return Err(RegistryError::InvalidSignature(
+                "Glass-Break reconstitution requires verified UniversalFraudCerts".into(),
+            ));
+        }
+        let mut proven_offenders = BTreeSet::new();
+        let mut verified_cert_keys = BTreeSet::new();
+        for cert in fraud_certs {
+            let is_consensus_fraud = matches!(
+                cert.kind,
+                crate::glass_break::UniversalFraudKind::Equivocation
+                    | crate::glass_break::UniversalFraudKind::StateFraud
+                    | crate::glass_break::UniversalFraudKind::SpdzBlame
+                    | crate::glass_break::UniversalFraudKind::ShardDeltaFraud
+            );
+            if !is_consensus_fraud {
+                return Err(RegistryError::InvalidSignature(
+                    "non-consensus fraud cert cannot authorize Glass-Break reconstitution".into(),
+                ));
+            }
+            cert.verify_with_context(verifier, fraud_ctx)
+                .map_err(|e| RegistryError::InvalidSignature(e.to_string()))?;
+            for &vid in &cert.offenders {
+                proven_offenders.insert(vid);
+            }
+            verified_cert_keys.insert(cert.canonical_offense_key());
+        }
+        if proven_offenders.is_empty() || proven_offenders != offender_set {
+            return Err(RegistryError::InvalidSignature(
+                "plan.slashed_offenders does not match cryptographically verified fraud cert offenders"
+                    .into(),
+            ));
+        }
+        let active_core = self.active_core_set();
+        let active_core_offenders = proven_offenders
+            .iter()
+            .filter(|vid| active_core.contains(vid))
+            .count();
+        let core_max_faults = active_core.len().saturating_sub(1) / 3;
+        if active_core_offenders <= core_max_faults {
+            return Err(RegistryError::InvalidLifecycleTransition(format!(
+                "verified active Core offenders ({active_core_offenders}) do not exceed BFT fault bound f={core_max_faults}"
+            )));
+        }
+        let expected_fbr = crate::glass_break::compute_fraud_bundle_root(&verified_cert_keys);
+        if !crate::keccak::ct_eq_32(&expected_fbr, &plan.fraud_bundle_root) {
+            return Err(RegistryError::InvalidSignature(
+                "plan.fraud_bundle_root does not match verified UniversalFraudCert bundle".into(),
+            ));
         }
 
         // H-26: Verify RecoveryGenesisHeader matches plan deterministically AND carries a valid
@@ -1005,9 +1119,8 @@ impl ValidatorRegistry {
             )));
         }
 
-        // H-23 & H-26: Pre-validate EVERY member of `plan.reconstituted_committee` and 4D diversity
-        // policy atomically BEFORE any mutation so ActiveCore can NEVER drop below 4 seats,
-        // bypass 4D diversity, or silently skip demand-scaled bonds!
+        // C-06, H-23 & H-26: Pre-validate EVERY member of `plan.reconstituted_committee`,
+        // PoP eligibility for Outer Pool promotions, full demand-scaled bonds, and 4D diversity!
         let required_bond = tokenomics.config().required_bond;
         let mut target_profiles = Vec::with_capacity(plan.reconstituted_committee.len());
         for &vid in &plan.reconstituted_committee {
@@ -1019,15 +1132,21 @@ impl ValidatorRegistry {
             let Some(rec) = self.records.get(&vid) else {
                 return Err(RegistryError::ValidatorNotFound(vid));
             };
-            if !matches!(
-                rec.lifecycle,
-                ValidatorLifecycle::ActiveCore { .. }
-                    | ValidatorLifecycle::OuterPoolProbation { .. }
-            ) {
-                return Err(RegistryError::InvalidLifecycleTransition(format!(
-                    "reconstituted validator {vid} has ineligible lifecycle {:?}",
-                    rec.lifecycle
-                )));
+            match rec.lifecycle {
+                ValidatorLifecycle::ActiveCore { .. } => {}
+                ValidatorLifecycle::OuterPoolProbation { .. } => {
+                    if rec.verified_pop_epochs < 1 {
+                        return Err(RegistryError::InvalidLifecycleTransition(format!(
+                            "reconstituted Outer Pool validator {vid} requires >= 1 verified PoP epoch"
+                        )));
+                    }
+                }
+                _ => {
+                    return Err(RegistryError::InvalidLifecycleTransition(format!(
+                        "reconstituted validator {vid} has ineligible lifecycle {:?}",
+                        rec.lifecycle
+                    )));
+                }
             }
             let vault_ok = rec.bond_locked >= required_bond
                 && tokenomics.vault(vid).is_some_and(|v| {
@@ -1539,7 +1658,49 @@ mod tests {
             keys.push(k);
         }
 
-        // 1. Test reconstitute_after_glass_break:
+        // 1. Test reconstitute_after_glass_break (C-06 + H-26):
+        // Build real verified UniversalFraudCerts proving > f (2 of 4) active Core offenders (V0, V1).
+        let eq_h_a = BlockHeader {
+            shard_id: 0,
+            height: 10,
+            epoch: 0,
+            view: 0,
+            proposer_id: 0,
+            prev_header_hash: GENESIS_HEADER_HASH,
+            tx_root: [0x11; 32],
+            state_root: [0x11; 32],
+            validator_set_root: [0x01; 32],
+            nullifier_root: [0x02; 32],
+            total_minted: 0,
+            total_burned: 0,
+            circulating_supply: 0,
+            timestamp_secs: 1_700_000_010,
+        };
+        let mut eq_h_b = eq_h_a.clone();
+        eq_h_b.state_root = [0x99; 32];
+        let mut verified_certs = Vec::new();
+        let mut cert_keys = BTreeSet::new();
+        for offender in [0u64, 1u64] {
+            let eq = EquivocationProof {
+                validator_id: offender,
+                height: 10,
+                view_a: 0,
+                view_b: 0,
+                phase: VotePhase::Commit,
+                phase_b: None,
+                sig_a: keys[offender as usize].sign_message(&eq_h_a.vote_sign_bytes(VotePhase::Commit)),
+                header_a: eq_h_a.clone(),
+                sig_b: keys[offender as usize].sign_message(&eq_h_b.vote_sign_bytes(VotePhase::Commit)),
+                header_b: eq_h_b.clone(),
+            };
+            let cert = crate::glass_break::UniversalFraudCert::from_verified_equivocation(0, &eq, &auth)
+                .unwrap();
+            cert_keys.insert(cert.canonical_offense_key());
+            verified_certs.push(cert);
+        }
+        let verified_fbr = crate::glass_break::compute_fraud_bundle_root(&cert_keys);
+        let fraud_ctx = crate::glass_break::UniversalFraudVerifyContext::default();
+
         // (a) Unsigned RecoveryGenesisHeader MUST be rejected!
         let valid_plan = crate::glass_break::RecoveryCommitteePlan {
             shard_id: 0,
@@ -1554,15 +1715,86 @@ mod tests {
             slashed_offenders: vec![0, 1],
             reconstituted_committee: vec![2, 3, 4, 5],
             recovery_seed: [0x44; 32],
-            fraud_bundle_root: [0x55; 32],
+            fraud_bundle_root: verified_fbr,
         };
         let unsigned_hdr = valid_plan.build_genesis_header();
         assert!(
             matches!(
-                reg.reconstitute_after_glass_break(&valid_plan, &unsigned_hdr, &auth, &mut tok),
+                reg.reconstitute_after_glass_break(
+                    &valid_plan,
+                    &unsigned_hdr,
+                    &verified_certs,
+                    &fraud_ctx,
+                    &auth,
+                    &mut tok
+                ),
                 Err(RegistryError::InvalidSignature(_))
             ),
             "H-26: unsigned RecoveryGenesisHeader MUST be rejected"
+        );
+
+        // (a2) C-06 Attack: Unauthenticated self-appointing Sybil takeover with empty fraud_certs
+        // OR fabricated fraud_bundle_root OR framing honest Core V2 MUST be rejected!
+        let mut sybil_signed_hdr = valid_plan.build_genesis_header();
+        let s_msg = sybil_signed_hdr.sign_bytes();
+        sybil_signed_hdr.signatures = [2usize, 3, 4]
+            .iter()
+            .map(|&i| keys[i].sign_message(&s_msg))
+            .collect();
+        assert!(
+            reg.reconstitute_after_glass_break(
+                &valid_plan,
+                &sybil_signed_hdr,
+                &[],
+                &fraud_ctx,
+                &auth,
+                &mut tok,
+            )
+            .is_err(),
+            "C-06: empty fraud_certs MUST be rejected"
+        );
+        // Only 1 offender (<= f = 1) MUST be rejected!
+        let mut single_key = BTreeSet::new();
+        single_key.insert(verified_certs[0].canonical_offense_key());
+        let single_plan = crate::glass_break::RecoveryCommitteePlan {
+            slashed_offenders: vec![0],
+            fraud_bundle_root: crate::glass_break::compute_fraud_bundle_root(&single_key),
+            ..valid_plan.clone()
+        };
+        let mut single_hdr = single_plan.build_genesis_header();
+        let smsg = single_hdr.sign_bytes();
+        single_hdr.signatures = [2usize, 3, 4].iter().map(|&i| keys[i].sign_message(&smsg)).collect();
+        assert!(
+            reg.reconstitute_after_glass_break(
+                &single_plan,
+                &single_hdr,
+                &verified_certs[0..1],
+                &fraud_ctx,
+                &auth,
+                &mut tok,
+            )
+            .is_err(),
+            "C-06: <= f active Core offenders MUST NOT authorize Glass-Break reconstitution"
+        );
+        // Epoch jump to u64::MAX MUST be rejected!
+        let jump_plan = crate::glass_break::RecoveryCommitteePlan {
+            recovery_epoch: u64::MAX,
+            ..valid_plan.clone()
+        };
+        let mut jump_hdr = jump_plan.build_genesis_header();
+        let jmsg = jump_hdr.sign_bytes();
+        jump_hdr.signatures = [2usize, 3, 4].iter().map(|&i| keys[i].sign_message(&jmsg)).collect();
+        assert!(
+            reg.reconstitute_after_glass_break(
+                &jump_plan,
+                &jump_hdr,
+                &verified_certs,
+                &fraud_ctx,
+                &auth,
+                &mut tok,
+            )
+            .is_err(),
+            "C-06: recovery_epoch != current_epoch + 1 MUST be rejected"
         );
 
         // (b) Signed RecoveryGenesisHeader with non-diverse committee {2, 3, 6, 7} MUST fail DiversityViolation!
@@ -1578,13 +1810,20 @@ mod tests {
             .collect();
         assert!(
             matches!(
-                reg.reconstitute_after_glass_break(&bad_div_plan, &bad_div_hdr, &auth, &mut tok),
+                reg.reconstitute_after_glass_break(
+                    &bad_div_plan,
+                    &bad_div_hdr,
+                    &verified_certs,
+                    &fraud_ctx,
+                    &auth,
+                    &mut tok
+                ),
                 Err(RegistryError::DiversityViolation(_))
             ),
             "H-26: reconstituted committee violating 4D diversity MUST be rejected"
         );
 
-        // (c) Properly quorum-signed AND 4D-diverse plan {2, 3, 4, 5} succeeds!
+        // (c) Properly quorum-signed, fraud-verified, AND 4D-diverse plan {2, 3, 4, 5} succeeds!
         let mut reg_for_reconst = reg.clone();
         let mut tok_for_reconst = tok.clone();
         let mut signed_hdr = valid_plan.build_genesis_header();
@@ -1594,8 +1833,15 @@ mod tests {
             .map(|&i| keys[i].sign_message(&msg))
             .collect();
         let activated = reg_for_reconst
-            .reconstitute_after_glass_break(&valid_plan, &signed_hdr, &auth, &mut tok_for_reconst)
-            .expect("H-26: quorum-signed diverse reconstitution must succeed");
+            .reconstitute_after_glass_break(
+                &valid_plan,
+                &signed_hdr,
+                &verified_certs,
+                &fraud_ctx,
+                &auth,
+                &mut tok_for_reconst,
+            )
+            .expect("C-06/H-26: fraud-verified quorum-signed diverse reconstitution must succeed");
         assert_eq!(activated, vec![2, 3, 4, 5]);
 
         // 2. Test under-quorum rotation recovery when slashing drops active_core.len() to 2 (< 3)!
@@ -1649,5 +1895,123 @@ mod tests {
         assert_eq!(receipt.active_core.len(), 4);
         assert!(receipt.promoted_to_core.contains(&4));
         assert!(receipt.promoted_to_core.contains(&5));
+    }
+
+    #[test]
+    fn test_h24_m22_recovery_bond_below_4_core_and_uss_commitment_genesis_binding() {
+        // H-24: When slashing drops active_core_ids().len() below 4 (e.g. 3), submit_bond_tx MUST
+        // STILL succeed (never fail with invalid committee size 3)!
+        let mut auth = ValidatorAuthRegistry::new();
+        let mut keys = Vec::new();
+        let mut gen_vals = Vec::new();
+        for id in 0..4u64 {
+            let k = HashOtsValidatorKey::from_seed_with_height(id, [(id + 220) as u8; 32], 5);
+            auth.register_public_key(k.public_key());
+            gen_vals.push(ValidatorIdentity {
+                validator_id: id,
+                node_id: derive_node_id(b"h24-gen", id),
+                ots_merkle_root: k.public_key().key_root(),
+                uss_commitment: Some([id as u8; 16]),
+                diversity: diverse_profile(id as usize),
+            });
+            keys.push(k);
+        }
+        let cfg = GenesisConfig {
+            chain_id: "vernam-h24-test".into(),
+            genesis_timestamp_secs: 1_700_000_000,
+            genesis_validators: gen_vals,
+            bond_policy: CoreBondPolicy {
+                min_bond_per_seat: DEFAULT_REQUIRED_BOND,
+                ..CoreBondPolicy::default()
+            },
+            diversity_policy: QuorumDiversityPolicy::default(),
+            allow_simulated_pop: false,
+            max_core_seats: 16,
+        };
+        // M-22: Changing uss_commitment, bond_policy, or diversity_policy MUST change genesis_hash!
+        let h_base = cfg.genesis_hash();
+        let mut cfg_uss = cfg.clone();
+        cfg_uss.genesis_validators[0].uss_commitment = None;
+        assert_ne!(h_base, cfg_uss.genesis_hash(), "M-22: genesis_hash must bind uss_commitment");
+        let mut cfg_bp = cfg.clone();
+        cfg_bp.bond_policy.unbonding_epochs += 1;
+        assert_ne!(h_base, cfg_bp.genesis_hash(), "M-22: genesis_hash must bind bond_policy");
+        let mut cfg_dp = cfg.clone();
+        cfg_dp.diversity_policy.max_per_asn = 2;
+        assert_ne!(h_base, cfg_dp.genesis_hash(), "M-22: genesis_hash must bind diversity_policy");
+
+        let mut tok = TokenomicsEngine::with_defaults();
+        tok.mint_genesis_supply(DEFAULT_REQUIRED_BOND * 20).unwrap();
+        let mut reg = ValidatorRegistry::from_genesis(cfg, &mut tok).unwrap();
+
+        // Slash V0 so active_core drops from 4 to 3 (< MIN_BFT_COMMITTEE_SIZE = 4).
+        let h_a = BlockHeader {
+            shard_id: 0,
+            height: 1,
+            epoch: 0,
+            view: 0,
+            proposer_id: 0,
+            prev_header_hash: GENESIS_HEADER_HASH,
+            tx_root: [0x11; 32],
+            state_root: [0x11; 32],
+            validator_set_root: [0x01; 32],
+            nullifier_root: [0x02; 32],
+            total_minted: 0,
+            total_burned: 0,
+            circulating_supply: 0,
+            timestamp_secs: 1_700_000_001,
+        };
+        let mut h_b = h_a.clone();
+        h_b.state_root = [0x99; 32];
+        let eq0 = EquivocationProof {
+            validator_id: 0,
+            height: 1,
+            view_a: 0,
+            view_b: 0,
+            phase: VotePhase::Commit,
+            phase_b: None,
+            sig_a: keys[0].sign_message(&h_a.vote_sign_bytes(VotePhase::Commit)),
+            header_a: h_a,
+            sig_b: keys[0].sign_message(&h_b.vote_sign_bytes(VotePhase::Commit)),
+            header_b: h_b,
+        };
+        reg.apply_equivocation_proof(&eq0, &auth, &mut tok).unwrap();
+        assert_eq!(reg.active_core_ids().len(), 3);
+
+        // Now new honest candidate V4 bonds while active_core.len() == 3!
+        let k4 = HashOtsValidatorKey::from_seed_with_height(4, [0x44; 32], 5);
+        auth.register_public_key(k4.public_key());
+        let req_bond = reg
+            .bond_policy
+            .demand_scaled_bond(tok.circulating_supply(), 4, 0)
+            .unwrap();
+        let mut btx = BondValidatorTx {
+            chain_id: "vernam-h24-test".into(),
+            identity: ValidatorIdentity {
+                validator_id: 4,
+                node_id: derive_node_id(b"h24-cand", 4),
+                ots_merkle_root: k4.public_key().key_root(),
+                uss_commitment: Some([0x77; 16]),
+                diversity: diverse_profile(0),
+            },
+            bond_amount: req_bond,
+            epoch: 0,
+            sig: ValidatorVoteSig {
+                validator_id: 4,
+                ots_sig_bytes: Vec::new(),
+                uss_tag: None,
+            },
+        };
+        btx.sig = k4.sign_message(&btx.sign_bytes());
+        // M-22: Relayer stripping uss_commitment MUST invalidate BondValidatorTx signature!
+        let mut stripped_tx = btx.clone();
+        stripped_tx.identity.uss_commitment = None;
+        assert!(
+            reg.submit_bond_tx(&stripped_tx, &auth, &mut tok).is_err(),
+            "M-22: stripping uss_commitment MUST invalidate BondValidatorTx signature"
+        );
+        // Valid signed bond tx MUST succeed even with active_core.len() == 3!
+        reg.submit_bond_tx(&btx, &auth, &mut tok)
+            .expect("H-24: submit_bond_tx must NOT deadlock when active_core < 4");
     }
 }
