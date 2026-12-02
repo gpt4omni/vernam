@@ -1,4 +1,4 @@
-//! Vernam (VRNM) v3.0 — Unified CLI (`vrnm`): Air-Gapped Offline OTS/USS Wallet,
+//! Vernam (VRNM) v4.3: Unified CLI (`vrnm`): Air-Gapped Offline OTS/USS Wallet,
 //! Stateless RPC Gateway, Decentralized P2P Node, Dishonest-Majority Security Self-Check,
 //! Testnet Server, and Multi-Core Speed Benchmarks.
 
@@ -36,9 +36,9 @@ use vernam_rs::localnet_harness::{
     LocalnetController, run_adversarial_parser_fuzz_suite, run_wan_sol_tcp_proof,
 };
 use vernam_rs::ots_session::{
-    BisectionOutcome, CompactFastTx, MAX_COMPACT_FRAUD_PROOF_BYTES, SessionCapTracker,
-    SessionDelegationCert, SessionDelegationHeader, SessionLane, bisect_invalid_tx,
-    derive_batch_gamma,
+    BisectionOutcome, CompactFastTx, HotSessionOtsTree, MAX_COMPACT_FRAUD_PROOF_BYTES,
+    SessionCapTracker, SessionDelegationCert, SessionDelegationHeader, SessionLane,
+    bisect_invalid_tx, derive_batch_gamma,
 };
 use vernam_rs::spdz_simd_batch::{
     AntiMevDarkPoolBatch, OrderSide, SoaSpdzBatch, SpdzSimdBatchVerifier, active_simd_backend,
@@ -857,8 +857,9 @@ fn cmd_security_check() -> Result<(), String> {
         .map_err(|e| format!("ratchet triple sacrifice: {e}"))?;
     let mut ratchet = EpochRatchetEngine::new(1);
     let ratcheted = ratchet
-        .ratchet_spdz_epoch(500, engine_e1, slots_e1, triples, &commit)
+        .ratchet_spdz_epoch(500, &engine_e1, &slots_e1, triples, &commit)
         .map_err(|e| format!("epoch ratchet: {e}"))?;
+    EpochRatchetEngine::retire_old_epoch(engine_e1, slots_e1);
     let e2_alpha: u128 = ratcheted
         .engine
         .party_keys()
@@ -932,6 +933,7 @@ fn cmd_security_check() -> Result<(), String> {
 
     // Pillar 9: Offline OTS Session Delegation + O(log B) Bisection + CT RAII Zeroization
     println!("[9/10] Offline OTS Session Delegation + O(log B) Bisection + CT Zeroization");
+    let mut hot_sess = HotSessionOtsTree::from_seed([0xBBu8; 32]);
     let sess_hdr = SessionDelegationHeader::new(
         chain_id,
         7,
@@ -941,7 +943,7 @@ fn cmd_security_check() -> Result<(), String> {
         1_000,
         SessionLane::Express,
         ks0.address(),
-        [0xBBu8; 32],
+        hot_sess.session_key_root(),
     )
     .map_err(|e| format!("{e}"))?;
     let sess_cert = SessionDelegationCert::sign_offline(&mut ks0, sess_hdr)
@@ -951,9 +953,23 @@ fn cmd_security_check() -> Result<(), String> {
         .map_err(|e| format!("{e}"))?;
     let mut cap_tracker = SessionCapTracker::from_verified_cert(&sess_cert);
     let over_tx = CompactFastTx::new(1, 2, 60_000, 1, 0).map_err(|e| format!("{e}"))?;
+    let over_tx_bytes = over_tx.to_bytes();
+    let over_sig = hot_sess
+        .sign_spend(
+            &sess_cert.cert_id(),
+            SessionLane::Express,
+            7,
+            5,
+            over_tx.amount,
+            1,
+            &over_tx_bytes,
+        )
+        .map_err(|e| format!("{e}"))?;
     let breach = cap_tracker
-        .check_and_record_spend(7, 5, over_tx.amount, 1, &over_tx.to_bytes())
-        .expect_err("cap breach must emit proof");
+        .check_and_record_spend(7, 5, over_tx.amount, 1, &over_tx_bytes, &over_sig)
+        .expect_err("cap breach must emit proof")
+        .into_breach()
+        .ok_or_else(|| "expected authenticated DelegationCapBreachProof".to_string())?;
     let breach_bytes = breach.to_compact_fraud_bytes().map_err(|e| format!("{e}"))?;
     if breach_bytes.len() > MAX_COMPACT_FRAUD_PROOF_BYTES {
         let _ = fs::remove_dir_all(&base_tmp);
@@ -1235,7 +1251,10 @@ fn cmd_agi_demo() -> Result<(), String> {
         }
     }
     let ns_per_tick = t0.elapsed().as_nanos() as f64 / 2_000.0;
-    let (dispute, settle) = ch.contest_stale_close(stale_tick.unwrap()).map_err(|e| format!("{e}"))?;
+    let stale_claim = ch
+        .initiate_unilateral_close(stale_tick.unwrap(), 1)
+        .map_err(|e| format!("{e}"))?;
+    let (dispute, settle) = ch.contest_stale_close(stale_claim).map_err(|e| format!("{e}"))?;
     println!(
         "  Pure-IT Tick Latency   : {ns_per_tick:.1} ns/tick (feeless L2!) | Stale-Close Slash: {} B proof -> payee={} vern\n",
         dispute.to_compact_fraud_bytes().len(),
@@ -1275,7 +1294,7 @@ fn cmd_agi_demo() -> Result<(), String> {
         mkt.quote_fee(0, FeeLane::Shielded)
     );
     println!(
-        "  Shard 7 (Under Spam)   : {} vern Express (20% burned, 80% validators — Shard 0 untouched!)\n",
+        "  Shard 7 (Under Spam)   : {} vern Express (20% burned, 80% validators, Shard 0 untouched!)\n",
         mkt.quote_fee(7, FeeLane::Express)
     );
     println!("========================================================================");

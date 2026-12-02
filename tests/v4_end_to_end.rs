@@ -40,7 +40,8 @@ use vernam_rs::glass_break::{
 };
 use vernam_rs::it_stream_channel::ItStreamChannel;
 use vernam_rs::ots_session::{
-    CompactFastTx, SessionCapTracker, SessionDelegationCert, SessionDelegationHeader, SessionLane,
+    CompactFastTx, HotSessionOtsTree, SessionCapTracker, SessionDelegationCert,
+    SessionDelegationHeader, SessionLane,
 };
 use vernam_rs::ots_sig::{OtsMerkleTree, OtsSecretSeed};
 use vernam_rs::ots_wal::OtsKeystoreWal;
@@ -228,7 +229,8 @@ fn test_v4_all_compact_fraud_proofs_bridge_to_universal_cert_under_4096b() {
     ch.accept_tick(tk1).unwrap();
     let tk2 = ch.emit_tick(2, 500).unwrap();
     ch.accept_tick(tk2).unwrap();
-    let (dispute, _settle) = ch.contest_stale_close(tk1).unwrap();
+    let stale_claim = ch.initiate_unilateral_close(tk1, 1).unwrap();
+    let (dispute, _settle) = ch.contest_stale_close(stale_claim).unwrap();
     let anchor = ChannelAnchorRecord {
         channel_id: dispute.channel_id,
         expected_r: dispute.revealed_r,
@@ -264,6 +266,7 @@ fn test_v4_all_compact_fraud_proofs_bridge_to_universal_cert_under_4096b() {
         0,
     )
     .unwrap();
+    let mut d_hot = HotSessionOtsTree::from_seed([0xCCu8; 32]);
     let d_hdr = SessionDelegationHeader::new(
         chain_id,
         7,
@@ -273,15 +276,29 @@ fn test_v4_all_compact_fraud_proofs_bridge_to_universal_cert_under_4096b() {
         100,
         SessionLane::Express,
         ks.address(),
-        [0xCCu8; 32],
+        d_hot.session_key_root(),
     )
     .unwrap();
     let d_cert = SessionDelegationCert::sign_offline(&mut ks, d_hdr).unwrap();
     let mut d_tracker = SessionCapTracker::from_verified_cert(&d_cert);
     let over_tx = CompactFastTx::new(1, 2, 60_000, 1, 0).unwrap();
+    let over_tx_bytes = over_tx.to_bytes();
+    let over_sig = d_hot
+        .sign_spend(
+            &d_cert.cert_id(),
+            SessionLane::Express,
+            7,
+            5,
+            over_tx.amount,
+            1,
+            &over_tx_bytes,
+        )
+        .unwrap();
     let d_breach = d_tracker
-        .check_and_record_spend(7, 5, over_tx.amount, 1, &over_tx.to_bytes())
-        .unwrap_err();
+        .check_and_record_spend(7, 5, over_tx.amount, 1, &over_tx_bytes, &over_sig)
+        .unwrap_err()
+        .into_breach()
+        .unwrap();
     let d_inner = d_breach.to_compact_fraud_bytes().unwrap();
     let d_msg = delegation_breach_sign_bytes(d_breach.header.shard_id, 5, &d_breach.cert_id, &d_inner);
     let d_sigs = vec![vkeys[&4].sign_message(&d_msg)];

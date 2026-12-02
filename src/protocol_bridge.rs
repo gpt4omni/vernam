@@ -1026,8 +1026,8 @@ pub fn handover_spdz_for_glass_break_plan<C: SpdzCommitmentScheme>(
     recovery_header: &RecoveryGenesisHeader,
     verifier: &dyn ConsensusAuthVerifier,
     session_id: u64,
-    old_engine: SpdzProtocolEngine,
-    old_slots: Vec<AuthValue>,
+    old_engine: impl std::borrow::Borrow<SpdzProtocolEngine>,
+    old_slots: impl AsRef<[AuthValue]>,
     commit_scheme: &C,
 ) -> Result<RatchetedSpdzEpoch, RatchetError> {
     let expected = plan.build_genesis_header();

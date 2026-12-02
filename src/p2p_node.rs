@@ -4177,6 +4177,7 @@ fn route_p2p_request(
                 {
                     return HttpResponse::err_json(400, "Bad Request", &e.to_string());
                 }
+                guard.persist_address_state();
                 let remaining = guard.uss_verifier_store.remaining_slots(*acct.as_bytes());
                 return HttpResponse::ok_json(format!(
                     "{{\"status\":\"installed\",\"verifier_x\":{},\"slot_id\":{},\"remaining_slots\":{}}}",

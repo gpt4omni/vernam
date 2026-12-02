@@ -3,9 +3,9 @@ members = [".", "vernam-kernel"]
 
 [package]
 name = "vernam-rs"
-version = "4.2.0"
+version = "4.3.0"
 edition = "2024"
-description = "Vernam (VRNM) v4.0: Zero-dependency 1B+ TPS AVX-512IFMA sharded OTP coin, dishonest-majority SPDZ IT-MPC, offline OTS/USS session wallet, Glass-Break DAG, Fractal WAN mesh & Adaptive AGI Runtime"
+description = "Vernam (VRNM) v4.3: Zero-dependency AVX-512IFMA sharded OTP coin, dishonest-majority SPDZ IT-MPC, offline OTS/USS session wallet, Glass-Break DAG, Fractal WAN mesh & Adaptive AGI Runtime"
 
 [profile.release]
 opt-level = 3
