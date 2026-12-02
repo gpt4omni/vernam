@@ -133,6 +133,7 @@ fn test_v4_all_compact_fraud_proofs_bridge_to_universal_cert_under_4096b() {
     ];
     let c1 = bridge_state_fraud_to_universal_cert(
         &state_fp,
+        None,
         &offending_bft_hdr,
         vernam_rs::safety_finality::VotePhase::Commit,
         chain_id,
@@ -183,6 +184,7 @@ fn test_v4_all_compact_fraud_proofs_bridge_to_universal_cert_under_4096b() {
     );
     let spdz_msg = vernam_rs::state_validity::spdz_blame_culprit_sign_bytes(
         &spdz_ctx,
+        99,
         13,
         &blame.transcript_bytes,
     )
@@ -249,11 +251,14 @@ fn test_v4_all_compact_fraud_proofs_bridge_to_universal_cert_under_4096b() {
         .sign_spend(2, vernam_rs::agent_capability::CAP_DOMAIN_SHIELDED, vendor, 100, [2u8; 32])
         .unwrap();
     let cap_breach = cap_tracker.authorize_and_record_spend(&bad_domain_req, 2).unwrap_err();
+    let mut reg_caps = std::collections::BTreeMap::new();
+    reg_caps.insert(cap_cert.cert_id, (9u64, cap_cert.clone()));
     let c3 = bridge_capability_breach_to_universal_cert(
         &cap_breach,
         &cap_cert,
         &bad_domain_req,
         9,
+        &reg_caps,
         chain_id,
         2,
     )
@@ -264,8 +269,6 @@ fn test_v4_all_compact_fraud_proofs_bridge_to_universal_cert_under_4096b() {
     assert_eq!(UniversalFraudCert::from_bytes(&b3).unwrap(), c3);
     // M-02: Must fail without registered_cap_certs and pass with registered cert context!
     assert!(c3.verify(&auth).is_err());
-    let mut reg_caps = std::collections::BTreeMap::new();
-    reg_caps.insert(cap_cert.cert_id, (9u64, cap_cert.clone()));
     let ctx_cap = UniversalFraudVerifyContext {
         chain_id,
         registered_cap_certs: Some(&reg_caps),
@@ -289,13 +292,22 @@ fn test_v4_all_compact_fraud_proofs_bridge_to_universal_cert_under_4096b() {
     let agent_hdr: AgentSessionHeader = (&ots_hdr).into();
     assert_eq!(agent_hdr.shard_id, 3);
     assert_eq!(agent_hdr.max_spend_cap, 1_000_000);
-    let mut ch = ItStreamChannel::open(55, agent_hdr, [0x10u8; 32], [0x20u8; 32], 500_000, 100_000, 64)
-        .unwrap();
-    let tk1 = ch.emit_tick(1, 100).unwrap();
-    ch.accept_tick(tk1).unwrap();
-    let tk2 = ch.emit_tick(2, 500).unwrap();
-    ch.accept_tick(tk2).unwrap();
-    let stale_claim = ch.initiate_unilateral_close(tk1, 1).unwrap();
+    let mut ch = ItStreamChannel::open(
+        55,
+        agent_hdr,
+        5,
+        [0x20u8; 32],
+        [0x10u8; 32],
+        500_000,
+        100_000,
+        64,
+    )
+    .unwrap();
+    let tk1 = ch.emit_tick(5, 1, 100).unwrap();
+    ch.accept_tick(5, tk1).unwrap();
+    let tk2 = ch.emit_tick(5, 2, 500).unwrap();
+    ch.accept_tick(5, tk2).unwrap();
+    let stale_claim = ch.initiate_unilateral_close(5, tk1, 1).unwrap();
     let (dispute, _settle) = ch.contest_stale_close(stale_claim).unwrap();
     let anchor = ChannelAnchorRecord {
         channel_id: dispute.channel_id,
@@ -369,14 +381,14 @@ fn test_v4_all_compact_fraud_proofs_bridge_to_universal_cert_under_4096b() {
         .unwrap_err()
         .into_breach()
         .unwrap();
-    let c5 = bridge_delegation_breach_to_universal_cert(&d_breach, 4, 5).unwrap();
+    // M-04/M-20: Must bind offenders to registered (cert_id -> owner_vid) in context!
+    let mut reg_sess = std::collections::BTreeMap::new();
+    reg_sess.insert(d_cert.cert_id(), 4u64);
+    let c5 = bridge_delegation_breach_to_universal_cert(&d_breach, 4, &reg_sess, 5).unwrap();
     let b5 = c5.to_bytes().unwrap();
     assert_eq!(c5.kind, UniversalFraudKind::DelegationCapBreach);
     assert!(b5.len() <= MAX_UNIVERSAL_FRAUD_CERT_BYTES);
     assert_eq!(UniversalFraudCert::from_bytes(&b5).unwrap(), c5);
-    // M-04: Must bind offenders to registered (cert_id -> owner_vid) in context!
-    let mut reg_sess = std::collections::BTreeMap::new();
-    reg_sess.insert(d_cert.cert_id(), 4u64);
     let ctx_sess = UniversalFraudVerifyContext {
         chain_id,
         registered_session_certs: Some(&reg_sess),
@@ -587,8 +599,9 @@ fn test_v4_agi_runtime_dark_pool_and_blind_compute_escrow_integration() {
             })
             .collect::<Vec<_>>()
     };
-    let mut esc_ok = BlindComputeEscrow::lock_with_model_commitment(
+    let mut esc_ok = BlindComputeEscrow::lock_verified(
         1,
+        299,
         [1; 32],
         [2; 32],
         10_000,
@@ -596,6 +609,8 @@ fn test_v4_agi_runtime_dark_pool_and_blind_compute_escrow_integration() {
         enc_x.clone(),
         enc_w.clone(),
         bias.clone(),
+        &spdz,
+        &commit,
     )
     .unwrap();
     let settled = esc_ok
@@ -614,8 +629,9 @@ fn test_v4_agi_runtime_dark_pool_and_blind_compute_escrow_integration() {
     assert_eq!(settled.state, EscrowState::ReleasedToProvider);
     assert_eq!(settled.provider_payout, 10_000);
 
-    let mut esc_bad = BlindComputeEscrow::lock_with_model_commitment(
+    let mut esc_bad = BlindComputeEscrow::lock_verified(
         2,
+        499,
         [1; 32],
         [2; 32],
         10_000,
@@ -623,6 +639,8 @@ fn test_v4_agi_runtime_dark_pool_and_blind_compute_escrow_integration() {
         enc_x,
         enc_w.clone(),
         bias.clone(),
+        &spdz,
+        &commit,
     )
     .unwrap();
     let refunded = esc_bad
@@ -643,7 +661,10 @@ fn test_v4_agi_runtime_dark_pool_and_blind_compute_escrow_integration() {
 
     // 3. AgiRuntime atomic rollback on slippage guard failure + SPDZ VM tamper detection.
     let mut rt = AgiRuntime::new();
-    let treasury = [1u8; 32];
+    let treasury_seed = OtsSecretSeed::from_parts([0x51u8; 32], [0x52u8; 32]);
+    let treasury_tree =
+        OtsMerkleTree::from_seed(&treasury_seed, treasury_seed.derive_pub_seed(), 4).unwrap();
+    let treasury = treasury_tree.public_key().root;
     let agent = [2u8; 32];
     rt.credit_account(treasury, 50_000);
     let schema = AgiSchema::define("Vault", vec!["val".into()], true).unwrap();
@@ -660,24 +681,26 @@ fn test_v4_agi_runtime_dark_pool_and_blind_compute_escrow_integration() {
         ],
     )
     .unwrap();
+    rt.deploy_program(prog.clone()).unwrap();
     let mut fields = vec![spdz.deal_secret(9).unwrap()];
     let inputs = vec![spdz.deal_secret(11).unwrap()];
-    let ok_rcpt = AgiRuntime::execute_confidential_spdz(
-        700,
-        &spdz,
-        &prog,
-        &fields,
-        &inputs,
-        vec![make_triples(800).remove(0)],
-        &commit,
-    )
-    .unwrap();
+    let ok_rcpt = rt
+        .execute_confidential_spdz_for_schema(
+            700,
+            &spdz,
+            &prog,
+            &fields,
+            &inputs,
+            vec![make_triples(800).remove(0)],
+            &commit,
+        )
+        .unwrap();
     assert_eq!(spdz.open_and_mac_check(701, &ok_rcpt.output_reg0, &commit).unwrap(), 99);
 
     // Tamper 1 vern on share -> immediate BlameCertificate abort!
     fields[0].shares_mut()[0].value = add_mod(fields[0].shares()[0].value, 1);
     assert!(matches!(
-        AgiRuntime::execute_confidential_spdz(
+        rt.execute_confidential_spdz_for_schema(
             702,
             &spdz,
             &prog,
@@ -707,8 +730,18 @@ fn test_v4_agi_runtime_dark_pool_and_blind_compute_escrow_integration() {
             },
         ],
     };
+    let bad_auth = vernam_rs::agi_runtime::BundleAuth::new().with_principal_sig(
+        vernam_rs::agi_runtime::PrincipalBundleSig::sign(
+            &treasury_tree,
+            &treasury_seed,
+            0,
+            rt.chain_id(),
+            &bad_bundle,
+        )
+        .unwrap(),
+    );
     assert!(matches!(
-        rt.execute_intent_bundle(&bad_bundle),
+        rt.execute_intent_bundle(&bad_bundle, &bad_auth),
         Err(AgiRuntimeError::SlippageGuardFailed { .. })
     ));
     assert_eq!(rt.balance_of(&treasury), 50_000);

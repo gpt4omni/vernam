@@ -1350,6 +1350,19 @@ impl ValidatorClusterOrchestrator {
         })
     }
 
+    /// Test-only helper to opt an in-process local cluster into a non-default
+    /// `DaemonSecurityPolicy` (e.g. `permissive()` for mint/PSS lifecycle tests while keeping
+    /// production `spawn_local_tcp_cluster` strictly fail-closed under `safe_default()`).
+    #[cfg(test)]
+    pub fn set_mpc_security_policy(
+        &self,
+        policy: crate::distributed_mpc::DaemonSecurityPolicy,
+    ) {
+        if let Some(ref c) = self.mpc_cluster {
+            c.set_security_policy(policy);
+        }
+    }
+
     /// Map a linear `account_id` to `(bucket_id, slot)` within the 16-slot anonymity buckets.
     #[inline]
     pub fn account_to_bucket_slot(&self, account_id: u32) -> Result<(usize, usize), String> {
@@ -2683,6 +2696,7 @@ mod tests {
         // 1. Spawn 4 completely independent TCP-bound ValidatorDaemons (1 Shamir share each).
         let mut cluster = ValidatorClusterOrchestrator::spawn_local_tcp_cluster(4, 4)
             .expect("spawn 4-daemon real TCP cluster");
+        cluster.set_mpc_security_policy(crate::distributed_mpc::DaemonSecurityPolicy::permissive());
         assert_eq!(cluster.num_validators(), 4);
         assert_eq!(cluster.num_buckets(), 4);
 
@@ -2854,6 +2868,7 @@ mod tests {
     fn test_validator_daemon_rejects_unauthorized_sybil_pairing_in_epoch() {
         let mut cluster = ValidatorClusterOrchestrator::spawn_local_tcp_cluster(4, 2)
             .expect("spawn 4-daemon cluster");
+        cluster.set_mpc_security_policy(crate::distributed_mpc::DaemonSecurityPolicy::permissive());
 
         // Two colluding validators ignore the beacon-assigned counterparty and co-sign with an
         // unauthorized buddy (strictly != expected_counterparty and != self).

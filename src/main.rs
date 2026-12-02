@@ -16,7 +16,8 @@ use vernam_rs::agent_capability::{
     DelegatedAgentWallet, SessionDelegationHeader as AgentSessionHeader,
 };
 use vernam_rs::agi_runtime::{
-    AgiIntentBundle, AgiOp, AgiProgram, AgiRuntime, AgiRuntimeError, AgiSchema, IntentLeg,
+    AgiIntentBundle, AgiOp, AgiProgram, AgiRuntime, AgiRuntimeError, AgiSchema, BundleAuth,
+    IntentLeg, PrincipalBundleSig,
     ObjectOwner,
 };
 use vernam_rs::bft::{BftCluster, BftConfig, BinaryTx};
@@ -1332,7 +1333,11 @@ fn cmd_agi_demo() -> Result<(), String> {
     // 1. .vca v2 Express + Confidential SPDZ AgiProgram + Atomic AgiIntentBundle Rollback
     println!("[1/5] Sandboxed .vca v2 AgiProgram VM (Express + Confidential SPDZ) & Atomic Intents");
     let mut rt = AgiRuntime::new();
-    let treasury = [0x01u8; 32];
+    let chain_id = Network::Mainnet.chain_id();
+    let treasury_seed = OtsSecretSeed::from_parts([0x01u8; 32], [0x02u8; 32]);
+    let treasury_tree =
+        OtsMerkleTree::from_seed(&treasury_seed, treasury_seed.derive_pub_seed(), 4).unwrap();
+    let treasury = treasury_tree.public_key().root;
     let agent_a = [0x02u8; 32];
     let agent_b = [0x03u8; 32];
     rt.credit_account(treasury, 100_000);
@@ -1376,7 +1381,11 @@ fn cmd_agi_demo() -> Result<(), String> {
             fund_escrow_vern: 10_000,
         }],
     };
-    rt.execute_intent_bundle(&create_bundle).map_err(|e| format!("{e}"))?;
+    let create_auth = BundleAuth::new().with_principal_sig(
+        PrincipalBundleSig::sign(&treasury_tree, &treasury_seed, 0, rt.chain_id(), &create_bundle)
+            .map_err(|e| format!("{e}"))?,
+    );
+    rt.execute_intent_bundle(&create_bundle, &create_auth).map_err(|e| format!("{e}"))?;
     // Failing slippage bundle rolls back 100% atomically!
     let bad_bundle = AgiIntentBundle {
         bundle_id: 2,
@@ -1393,7 +1402,11 @@ fn cmd_agi_demo() -> Result<(), String> {
             IntentLeg::AssertMinBalance { account: agent_b, min_balance: 5_000 },
         ],
     };
-    let rb = rt.execute_intent_bundle(&bad_bundle).unwrap_err();
+    let bad_auth = BundleAuth::new().with_principal_sig(
+        PrincipalBundleSig::sign(&treasury_tree, &treasury_seed, 1, rt.chain_id(), &bad_bundle)
+            .map_err(|e| format!("{e}"))?,
+    );
+    let rb = rt.execute_intent_bundle(&bad_bundle, &bad_auth).unwrap_err();
     assert!(matches!(rb, AgiRuntimeError::SlippageGuardFailed { .. }));
     assert_eq!(rt.balance_of(&agent_a), 0);
     // Honest bundle commits in OwnedFastPath!
@@ -1412,7 +1425,11 @@ fn cmd_agi_demo() -> Result<(), String> {
             IntentLeg::AssertMinBalance { account: agent_b, min_balance: 4_000 },
         ],
     };
-    let ok_res = rt.execute_intent_bundle(&ok_bundle).map_err(|e| format!("{e}"))?;
+    let ok_auth = BundleAuth::new().with_principal_sig(
+        PrincipalBundleSig::sign(&treasury_tree, &treasury_seed, 2, rt.chain_id(), &ok_bundle)
+            .map_err(|e| format!("{e}"))?,
+    );
+    let ok_res = rt.execute_intent_bundle(&ok_bundle, &ok_auth).map_err(|e| format!("{e}"))?;
     // Also run Confidential (N-1)-of-N SPDZ AgiProgram!
     let spdz4 = SpdzProtocolEngine::new(SpdzCommitteeConfig::default_for_parties(4).unwrap()).unwrap();
     let conf_prog = AgiProgram::compile_and_verify(
@@ -1427,21 +1444,27 @@ fn cmd_agi_demo() -> Result<(), String> {
         ],
     )
     .map_err(|e| format!("{e}"))?;
+    rt.deploy_program(conf_prog.clone()).map_err(|e| format!("{e}"))?;
     let tr = {
         let p = spdz4.generate_beaver_triple().unwrap();
         let s = spdz4.generate_beaver_triple().unwrap();
         spdz4.sacrifice_verify_triple(1, p, s, random_nonzero_field_elem(), &commit).unwrap()
     };
-    let conf_rcpt = AgiRuntime::execute_confidential_spdz(
-        10,
-        &spdz4,
-        &conf_prog,
-        &[spdz4.deal_secret(7).unwrap()],
-        &[spdz4.deal_secret(12).unwrap()],
-        vec![tr],
-        &commit,
-    )
-    .map_err(|e| format!("{e}"))?;
+    let conf_rcpt = rt
+        .execute_confidential_spdz_for_schema(
+            10,
+            &spdz4,
+            &conf_prog,
+            &[
+                spdz4.deal_secret(7).unwrap(),
+                spdz4.deal_secret(0).unwrap(),
+                spdz4.deal_secret(0).unwrap(),
+            ],
+            &[spdz4.deal_secret(12).unwrap()],
+            vec![tr],
+            &commit,
+        )
+        .map_err(|e| format!("{e}"))?;
     let conf_out = spdz4.open_and_mac_check(11, &conf_rcpt.output_reg0, &commit).unwrap();
     println!(
         "  Express Bundle         : routing={:?} | slippage rollback=100% atomic | agent_a={} agent_b={}",
@@ -1453,7 +1476,6 @@ fn cmd_agi_demo() -> Result<(), String> {
 
     // 2. Prompt-Injection-Blocked DelegatedAgentWallet
     println!("[2/5] Capability-Scoped AI Agent Sub-Wallet (Prompt-Injection Containment)");
-    let chain_id = Network::Mainnet.chain_id();
     let owner_seed = OtsSecretSeed::from_parts([0x11u8; 32], [0x22u8; 32]);
     let owner_tree = OtsMerkleTree::from_seed(&owner_seed, owner_seed.derive_pub_seed(), 4).unwrap();
     let agent_seed = OtsSecretSeed::from_parts([0x33u8; 32], [0x44u8; 32]);
@@ -1504,22 +1526,22 @@ fn cmd_agi_demo() -> Result<(), String> {
         epoch_end: 100,
         max_spend_cap: 1_000_000,
         allowed_lane: CAP_DOMAIN_STREAM_CHANNEL,
-        session_key_root: [0x55u8; 32],
+        session_key_root: treasury,
     };
-    let mut ch = ItStreamChannel::open(7, deleg, treasury, vendor, 1_000_000, 500_000, 5_000)
+    let mut ch = ItStreamChannel::open(7, deleg, 10, treasury, vendor, 1_000_000, 500_000, 5_000)
         .map_err(|e| format!("{e}"))?;
     let t0 = Instant::now();
     let mut stale_tick = None;
     for seq in 1..=2_000u64 {
-        let tk = ch.emit_tick(seq, seq * 10).map_err(|e| format!("{e}"))?;
-        ch.accept_tick(tk).map_err(|e| format!("{e}"))?;
+        let tk = ch.emit_tick(10, seq, seq * 10).map_err(|e| format!("{e}"))?;
+        ch.accept_tick(10, tk).map_err(|e| format!("{e}"))?;
         if seq == 50 {
             stale_tick = Some(tk);
         }
     }
     let ns_per_tick = t0.elapsed().as_nanos() as f64 / 2_000.0;
     let stale_claim = ch
-        .initiate_unilateral_close(stale_tick.unwrap(), 1)
+        .initiate_unilateral_close(10, stale_tick.unwrap(), 1)
         .map_err(|e| format!("{e}"))?;
     let (dispute, settle) = ch.contest_stale_close(stale_claim).map_err(|e| format!("{e}"))?;
     println!(
@@ -1539,8 +1561,9 @@ fn cmd_agi_demo() -> Result<(), String> {
         let s = spdz4.generate_beaver_triple().unwrap();
         esc_triples.push(spdz4.sacrifice_verify_triple(500 + i * 10, p, s, random_nonzero_field_elem(), &commit).unwrap());
     }
-    let mut esc = BlindComputeEscrow::lock_with_model_commitment(
+    let mut esc = BlindComputeEscrow::lock_verified(
         1,
+        599,
         treasury,
         vendor,
         50_000,
@@ -1548,6 +1571,8 @@ fn cmd_agi_demo() -> Result<(), String> {
         enc_x,
         enc_w.clone(),
         bias.clone(),
+        &spdz4,
+        &commit,
     )
     .map_err(|e| format!("{e}"))?;
     let esc_res = esc
@@ -3757,13 +3782,22 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             session_key_root: [0x11u8; 32],
         };
         let t_open = Instant::now();
-        let mut ch = ItStreamChannel::open(1, deleg, [1u8; 32], [2u8; 32], 10_000_000, 1_000_000, 10_000)
-            .map_err(|e| format!("{e}"))?;
+        let mut ch = ItStreamChannel::open(
+            1,
+            deleg,
+            10,
+            [0x11u8; 32],
+            [2u8; 32],
+            10_000_000,
+            1_000_000,
+            10_000,
+        )
+        .map_err(|e| format!("{e}"))?;
         let channel_open_us = t_open.elapsed().as_secs_f64() * 1e6;
         let t_tick = Instant::now();
         for seq in 1..=10_000u64 {
-            let tk = ch.emit_tick(seq, seq * 10).map_err(|e| format!("{e}"))?;
-            ch.accept_tick(tk).map_err(|e| format!("{e}"))?;
+            let tk = ch.emit_tick(10, seq, seq * 10).map_err(|e| format!("{e}"))?;
+            ch.accept_tick(10, tk).map_err(|e| format!("{e}"))?;
         }
         let tick_ns = t_tick.elapsed().as_nanos() as f64 / 10_000.0;
         let full_tick_tps = 1e9 / tick_ns.max(1.0);
@@ -4124,14 +4158,27 @@ fn cmd_v2_demo() -> Result<(), String> {
         &dealer_rows,
     )
     .map_err(|e| format!("{e}"))?;
+    let mut all_cross = Vec::new();
+    for (idx, &hx) in helper_xs.iter().enumerate() {
+        all_cross.extend(
+            vernam_rs::vault_recovery::emit_peer_cross_evaluations(
+                hx,
+                &helper_xs,
+                &verified_blinds.per_helper_rows[idx],
+            )
+            .map_err(|e| format!("{e}"))?,
+        );
+    }
     let mut blinded_helpers = Vec::with_capacity(3);
     for (idx, &hx) in helper_xs.iter().enumerate() {
         let bs = compute_blinded_helper_share(
             hx,
             shares[idx].y(),
             target_x,
+            &helper_xs,
             3,
             &verified_blinds.per_helper_rows[idx],
+            &all_cross,
         )
         .map_err(|e| format!("{e}"))?;
         blinded_helpers.push((hx, bs));
