@@ -24,8 +24,9 @@ use std::time::{Duration, Instant};
 use crate::explorer_ui::VERNAM_EXPLORER_HTML;
 use crate::p2p_node::{http_get, http_post_json, normalize_addr};
 use crate::safety_finality::{
-    BlockHeader, ConsensusAuthVerifier, FraudAction, FraudProof, LightClient, QuorumCertificate,
-    SafetyFreezeStatus, SubjectiveCheckpoint,
+    BlockHeader, ConsensusAuthVerifier, EquivocationProof, FraudAction, FraudProof,
+    HashOtsPublicKey, LightClient, QuorumCertificate, SafetyFreezeStatus, SubjectiveCheckpoint,
+    ValidatorAuthRegistry,
 };
 use crate::testnet_server::{DEFAULT_RATE_LIMIT_PER_SEC, IpRateLimiter, json_escape};
 
@@ -38,8 +39,176 @@ const GATEWAY_HTTP_READ_DEADLINE: Duration = Duration::from_secs(5);
 /// Maximum HTTP request header size accepted by the gateway (16 KiB).
 const MAX_GATEWAY_HEADER_BYTES: usize = 16 * 1024;
 
+/// Maximum HTTP header lines permitted per request (M-24 RFC 9112 hardening).
+const MAX_GATEWAY_HEADER_COUNT: usize = 64;
+
 /// Maximum HTTP request body size accepted by the gateway (256 KiB).
 const MAX_GATEWAY_BODY_BYTES: usize = 256 * 1024;
+
+fn is_http_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+fn decode_hex_strict_gateway(s: &str) -> Option<Vec<u8>> {
+    let trimmed = s.trim();
+    let trimmed = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    let bytes = trimmed.as_bytes();
+    if bytes.is_empty() || bytes.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let hi = match pair[0] {
+            b'0'..=b'9' => pair[0] - b'0',
+            b'a'..=b'f' => pair[0] - b'a' + 10,
+            b'A'..=b'F' => pair[0] - b'A' + 10,
+            _ => return None,
+        };
+        let lo = match pair[1] {
+            b'0'..=b'9' => pair[1] - b'0',
+            b'a'..=b'f' => pair[1] - b'a' + 10,
+            b'A'..=b'F' => pair[1] - b'A' + 10,
+            _ => return None,
+        };
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
+}
+
+/// Strict top-level JSON string field extractor (M-24: replaces naive `.contains("\"proof_hex\"")`).
+fn extract_json_string_strict(body: &str, field: &str) -> Option<String> {
+    let bytes = body.as_bytes();
+    let mut i = 0usize;
+    let skip_ws = |idx: &mut usize| {
+        while *idx < bytes.len() && matches!(bytes[*idx], b' ' | b'\t' | b'\r' | b'\n') {
+            *idx += 1;
+        }
+    };
+    let parse_str = |idx: &mut usize| -> Option<String> {
+        if *idx >= bytes.len() || bytes[*idx] != b'"' {
+            return None;
+        }
+        *idx += 1;
+        let mut out = String::new();
+        while *idx < bytes.len() {
+            let b = bytes[*idx];
+            if b == b'"' {
+                *idx += 1;
+                return Some(out);
+            }
+            if b == b'\\' {
+                *idx += 1;
+                if *idx >= bytes.len() {
+                    return None;
+                }
+                match bytes[*idx] {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    _ => return None,
+                }
+                *idx += 1;
+            } else if b < 0x20 {
+                return None;
+            } else {
+                let ch = body[*idx..].chars().next()?;
+                out.push(ch);
+                *idx += ch.len_utf8();
+            }
+        }
+        None
+    };
+
+    skip_ws(&mut i);
+    if i >= bytes.len() || bytes[i] != b'{' {
+        return None;
+    }
+    i += 1;
+    let mut depth = 1usize;
+    while i < bytes.len() && depth > 0 {
+        skip_ws(&mut i);
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'}' {
+            depth -= 1;
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b',' {
+            i += 1;
+            continue;
+        }
+        if depth == 1 && bytes[i] == b'"' {
+            let key = parse_str(&mut i)?;
+            skip_ws(&mut i);
+            if i >= bytes.len() || bytes[i] != b':' {
+                return None;
+            }
+            i += 1;
+            skip_ws(&mut i);
+            if i >= bytes.len() {
+                return None;
+            }
+            if key == field {
+                if bytes[i] == b'"' {
+                    return parse_str(&mut i);
+                }
+                return None;
+            }
+            // Skip non-matching value cleanly.
+            if bytes[i] == b'"' {
+                let _ = parse_str(&mut i)?;
+            } else if bytes[i] == b'{' || bytes[i] == b'[' {
+                let mut sub = 1usize;
+                i += 1;
+                while i < bytes.len() && sub > 0 {
+                    if bytes[i] == b'"' {
+                        let _ = parse_str(&mut i)?;
+                    } else if bytes[i] == b'{' || bytes[i] == b'[' {
+                        sub += 1;
+                        i += 1;
+                    } else if bytes[i] == b'}' || bytes[i] == b']' {
+                        sub -= 1;
+                        i += 1;
+                    } else {
+                        i += 1;
+                    }
+                }
+            } else {
+                while i < bytes.len() && !matches!(bytes[i], b',' | b'}') {
+                    i += 1;
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
 
 fn lock_recover<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -79,10 +248,13 @@ pub struct BroadcastReceipt {
 
 /// Purely stateless runtime state of [`StatelessRpcGateway`].
 /// Holds ZERO user keys, ZERO validator secrets, and ZERO minting authority.
+/// Only holds public verification keys (`auth_registry`) and the embedded [`LightClient`].
 #[derive(Debug)]
 pub struct StatelessGatewayState {
     pub upstream_nodes: Vec<String>,
     pub light_client: LightClient,
+    /// Public-only validator key registry for independent LightClient header & fraud verification (H-24).
+    pub auth_registry: ValidatorAuthRegistry,
     pub broadcast_count: u64,
     pub fraud_relayed_count: u64,
 }
@@ -108,9 +280,78 @@ impl StatelessGatewayState {
         Ok(Self {
             upstream_nodes,
             light_client,
+            auth_registry: ValidatorAuthRegistry::new(),
             broadcast_count: 0,
             fraud_relayed_count: 0,
         })
+    }
+
+    /// Register a validator's PUBLIC Hash-OTS key so the embedded [`LightClient`] can
+    /// independently verify upstream headers/QCs and 1-of-N fraud proofs (H-24).
+    pub fn register_validator_pubkey(&mut self, pk: HashOtsPublicKey) {
+        self.auth_registry.register_public_key(pk);
+    }
+
+    /// Parse and cryptographically verify any `(header_hex, qc_hex)` objects returned by an
+    /// upstream `/p2p/headers` JSON payload into the embedded [`LightClient`] (H-24).
+    /// Returns the number of newly accepted verified headers.
+    pub fn sync_headers_from_json(&mut self, json: &str) -> usize {
+        let mut accepted = 0usize;
+        let bytes = json.as_bytes();
+        let mut pos = 0usize;
+        while let Some(rel) = json[pos..].find('{') {
+            let start = pos + rel;
+            let mut depth = 0usize;
+            let mut end = None;
+            let mut in_str = false;
+            let mut esc = false;
+            for (offset, &b) in bytes[start..].iter().enumerate() {
+                if in_str {
+                    if esc {
+                        esc = false;
+                    } else if b == b'\\' {
+                        esc = true;
+                    } else if b == b'"' {
+                        in_str = false;
+                    }
+                    continue;
+                }
+                match b {
+                    b'"' => in_str = true,
+                    b'{' => depth += 1,
+                    b'}' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            end = Some(start + offset + 1);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let Some(obj_end) = end else {
+                break;
+            };
+            let obj = &json[start..obj_end];
+            if let (Some(h_hex), Some(q_hex)) = (
+                extract_json_string_strict(obj, "header_hex"),
+                extract_json_string_strict(obj, "qc_hex"),
+            ) && let (Some(h_bytes), Some(q_bytes)) = (
+                decode_hex_strict_gateway(&h_hex),
+                decode_hex_strict_gateway(&q_hex),
+            ) && let (Some(hdr), Some(qc)) = (
+                BlockHeader::from_slice(&h_bytes),
+                QuorumCertificate::from_bytes(&q_bytes),
+            ) && self
+                .light_client
+                .verify_and_accept_header(&hdr, &qc, &self.auth_registry)
+                .is_ok()
+            {
+                accepted += 1;
+            }
+            pos = obj_end;
+        }
+        accepted
     }
 
     /// Explicitly certifies at compile/runtime that this gateway holds ZERO secret key material.
@@ -248,6 +489,23 @@ impl StatelessRpcGateway {
         Arc::clone(&self.state)
     }
 
+    /// Register a validator's public Hash-OTS key on the gateway's embedded [`LightClient`] (H-24).
+    pub fn register_validator_pubkey(&self, pk: HashOtsPublicKey) {
+        lock_recover(&self.state).register_validator_pubkey(pk);
+    }
+
+    /// Pull upstream `/p2p/headers` and verify headers/QCs into the embedded [`LightClient`] (H-24).
+    pub fn sync_upstream_headers_once(&self) -> usize {
+        let upstreams = lock_recover(&self.state).upstream_nodes.clone();
+        let mut total = 0usize;
+        for node in &upstreams {
+            if let Ok((200, body)) = http_get(node, "/p2p/headers") {
+                total += lock_recover(&self.state).sync_headers_from_json(&body);
+            }
+        }
+        total
+    }
+
     pub fn start(&self) -> io::Result<()> {
         let listener = lock_recover(&self.listener)
             .take()
@@ -256,6 +514,29 @@ impl StatelessRpcGateway {
         let shutdown = Arc::clone(&self.shutdown);
         let rate_limiter = Arc::clone(&self.rate_limiter);
         let h = thread::spawn(move || {
+            // H-24: Spawn background LightClient header-sync loop against upstream `/p2p/headers`.
+            let sync_st = Arc::clone(&st);
+            let sync_sd = Arc::clone(&shutdown);
+            let sync_handle = thread::spawn(move || {
+                while !sync_sd.load(Ordering::Acquire) {
+                    let upstreams = lock_recover(&sync_st).upstream_nodes.clone();
+                    for node in &upstreams {
+                        if sync_sd.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if let Ok((200, body)) = http_get(node, "/p2p/headers") {
+                            lock_recover(&sync_st).sync_headers_from_json(&body);
+                        }
+                    }
+                    for _ in 0..20 {
+                        if sync_sd.load(Ordering::Acquire) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(100));
+                    }
+                }
+            });
+
             let active_conns = Arc::new(AtomicUsize::new(0));
             let mut workers: Vec<JoinHandle<()>> = Vec::new();
             while !shutdown.load(Ordering::Acquire) {
@@ -296,6 +577,7 @@ impl StatelessRpcGateway {
                     Err(_) => thread::sleep(Duration::from_millis(10)),
                 }
             }
+            let _ = sync_handle.join();
             for w in workers {
                 let _ = w.join();
             }
@@ -420,18 +702,24 @@ fn read_gateway_http_request(stream: &mut TcpStream) -> Result<(String, String, 
     let first = lines
         .next()
         .ok_or(("400 Bad Request", "missing HTTP request line"))?;
-    let mut parts = first.split_whitespace();
+    // M-24: Strict RFC 9112 request-line validation (single SP delimiters, no control bytes).
+    if first.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return Err(("400 Bad Request", "control byte in HTTP request line"));
+    }
+    let mut parts = first.split(' ');
     let method = parts
         .next()
-        .ok_or(("400 Bad Request", "missing HTTP method"))?
+        .filter(|m| !m.is_empty() && m.bytes().all(is_http_tchar))
+        .ok_or(("400 Bad Request", "missing or invalid HTTP method"))?
         .to_string();
     let raw_target = parts
         .next()
-        .ok_or(("400 Bad Request", "missing HTTP target"))?;
+        .filter(|t| !t.is_empty() && t.starts_with('/'))
+        .ok_or(("400 Bad Request", "missing or invalid HTTP target"))?;
     let http_ver = parts
         .next()
         .ok_or(("400 Bad Request", "missing HTTP version"))?;
-    if !http_ver.starts_with("HTTP/1.") || parts.next().is_some() {
+    if !(http_ver == "HTTP/1.1" || http_ver == "HTTP/1.0") || parts.next().is_some() {
         return Err(("400 Bad Request", "malformed HTTP request line"));
     }
     let path = raw_target
@@ -441,32 +729,47 @@ fn read_gateway_http_request(stream: &mut TcpStream) -> Result<(String, String, 
         .to_string();
 
     let mut content_length: Option<usize> = None;
+    let mut header_count = 0usize;
     for line in lines {
         if line.is_empty() {
-            continue;
+            return Err(("400 Bad Request", "unexpected empty line inside HTTP headers"));
+        }
+        header_count += 1;
+        if header_count > MAX_GATEWAY_HEADER_COUNT {
+            return Err((
+                "431 Request Header Fields Too Large",
+                "too many HTTP header fields",
+            ));
         }
         let Some((k, v)) = line.split_once(':') else {
             return Err(("400 Bad Request", "malformed HTTP header line"));
         };
-        let key_trim = k.trim();
-        if key_trim.is_empty() || key_trim.bytes().any(|b| b.is_ascii_whitespace()) {
-            return Err(("400 Bad Request", "invalid HTTP header name"));
+        // M-24: RFC 9112 forbids whitespace before ':' (`Header : val`) and non-tchar header names!
+        if k.is_empty() || !k.bytes().all(is_http_tchar) {
+            return Err(("400 Bad Request", "invalid HTTP header name (RFC 9112)"));
         }
-        if key_trim.eq_ignore_ascii_case("transfer-encoding") {
+        if v.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7F) {
+            return Err(("400 Bad Request", "control byte in HTTP header value"));
+        }
+        if k.eq_ignore_ascii_case("transfer-encoding") {
             return Err((
                 "400 Bad Request",
                 "Transfer-Encoding is not supported (request smuggling prevention)",
             ));
         }
-        if key_trim.eq_ignore_ascii_case("content-length") {
+        if k.eq_ignore_ascii_case("content-length") {
             if content_length.is_some() {
                 return Err((
                     "400 Bad Request",
                     "duplicate Content-Length header rejected",
                 ));
             }
-            let parsed = v
-                .trim()
+            let cl_trim = v.trim();
+            // M-24: Strict ASCII decimal digits only (reject leading '+' or signs!).
+            if cl_trim.is_empty() || !cl_trim.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(("400 Bad Request", "invalid Content-Length (digits only)"));
+            }
+            let parsed = cl_trim
                 .parse::<usize>()
                 .map_err(|_| ("400 Bad Request", "invalid Content-Length"))?;
             if parsed > MAX_GATEWAY_BODY_BYTES {
@@ -584,16 +887,104 @@ fn handle_gateway_conn(state: &Arc<Mutex<StatelessGatewayState>>, stream: &mut T
                     "application/json",
                     "{\"error\":\"request body must be a JSON object\"}".to_string(),
                 )
-            } else if path == "/fraud/submit"
-                && !(trimmed.contains("\"proof_hex\"")
-                    || (trimmed.contains("\"header_a_hex\"") && trimmed.contains("\"header_b_hex\"")))
-            {
-                (
-                    "400 Bad Request",
-                    "application/json",
-                    "{\"error\":\"fraud submission must include verifiable cryptographic proof_hex or signed header_a_hex/header_b_hex\"}"
-                        .to_string(),
-                )
+            } else if path == "/fraud/submit" {
+                // M-24 & H-24: Strictly parse top-level JSON fields (never `.contains("\"proof_hex\"")`)
+                // and verify & ingest any EquivocationProof directly into `guard.light_client` so
+                // Emergency Safety Freeze actively blocks subsequent `/tx/signed` relaying!
+                let proof_hex = extract_json_string_strict(trimmed, "proof_hex");
+                let hdr_a_hex = extract_json_string_strict(trimmed, "header_a_hex");
+                let hdr_b_hex = extract_json_string_strict(trimmed, "header_b_hex");
+                let parsed_proof: Result<Option<FraudProof>, &'static str> =
+                    if let Some(p_hex) = proof_hex {
+                        match decode_hex_strict_gateway(&p_hex) {
+                            Some(raw) => match EquivocationProof::from_compact_bytes(&raw) {
+                                Some(ep) => Ok(Some(FraudProof::Equivocation(ep))),
+                                None => Err("proof_hex is not a valid EquivocationProof"),
+                            },
+                            None => Err("invalid hex in proof_hex"),
+                        }
+                    } else if let (Some(ha), Some(hb)) = (hdr_a_hex, hdr_b_hex) {
+                        if decode_hex_strict_gateway(&ha).is_none()
+                            || decode_hex_strict_gateway(&hb).is_none()
+                        {
+                            Err("invalid hex in header_a_hex or header_b_hex")
+                        } else {
+                            Ok(None)
+                        }
+                    } else {
+                        Err(
+                            "fraud submission must include valid JSON string field proof_hex or header_a_hex+header_b_hex",
+                        )
+                    };
+
+                match parsed_proof {
+                    Err(msg) => (
+                        "400 Bad Request",
+                        "application/json",
+                        format!("{{\"error\":\"{}\"}}", json_escape(msg)),
+                    ),
+                    Ok(maybe_fp) => {
+                        let mut local_ingested = false;
+                        let mut local_err: Option<String> = None;
+                        let upstreams = {
+                            let mut guard = lock_recover(state);
+                            if let Some(fp) = maybe_fp {
+                                let has_key = match &fp {
+                                    FraudProof::Equivocation(ep) => {
+                                        guard.auth_registry.has_validator(ep.validator_id)
+                                    }
+                                    _ => false,
+                                };
+                                if has_key {
+                                    let st_mut = &mut *guard;
+                                    match st_mut
+                                        .light_client
+                                        .apply_fraud_proof(fp, &st_mut.auth_registry)
+                                    {
+                                        Ok(_) => {
+                                            local_ingested = true;
+                                        }
+                                        Err(e) => {
+                                            local_err = Some(e.to_string());
+                                        }
+                                    }
+                                }
+                            }
+                            guard.upstream_nodes.clone()
+                        };
+
+                        if let Some(err_msg) = local_err {
+                            (
+                                "400 Bad Request",
+                                "application/json",
+                                format!(
+                                    "{{\"error\":\"local light-client fraud verification failed: {}\"}}",
+                                    json_escape(&err_msg)
+                                ),
+                            )
+                        } else {
+                            let rcpt = multi_broadcast_json_nodes(&upstreams, target, &body);
+                            if rcpt.accepted_nodes > 0 || local_ingested {
+                                let mut guard = lock_recover(state);
+                                guard.fraud_relayed_count =
+                                    guard.fraud_relayed_count.saturating_add(1);
+                            }
+                            let status = if rcpt.accepted_nodes > 0 || local_ingested {
+                                "200 OK"
+                            } else {
+                                "502 Bad Gateway"
+                            };
+                            (
+                                status,
+                                "application/json",
+                                format!(
+                                    "{{\"status\":\"relayed\",\"local_light_client_verified\":{},\"attempted_nodes\":{},\"accepted_nodes\":{}}}",
+                                    local_ingested, rcpt.attempted_nodes, rcpt.accepted_nodes
+                                ),
+                            )
+                        }
+                    }
+                }
             } else {
                 // H-29: Check freeze status & clone upstreams, then DROP Mutex BEFORE blocking TCP I/O!
                 let (frozen, upstreams) = {
@@ -603,7 +994,7 @@ fn handle_gateway_conn(state: &Arc<Mutex<StatelessGatewayState>>, stream: &mut T
                         guard.upstream_nodes.clone(),
                     )
                 };
-                if frozen && path == "/tx/signed" {
+                if frozen {
                     (
                         "503 Service Unavailable",
                         "application/json",
@@ -614,11 +1005,7 @@ fn handle_gateway_conn(state: &Arc<Mutex<StatelessGatewayState>>, stream: &mut T
                     let rcpt = multi_broadcast_json_nodes(&upstreams, target, &body);
                     if rcpt.accepted_nodes > 0 {
                         let mut guard = lock_recover(state);
-                        if path == "/fraud/submit" {
-                            guard.fraud_relayed_count = guard.fraud_relayed_count.saturating_add(1);
-                        } else {
-                            guard.broadcast_count = guard.broadcast_count.saturating_add(1);
-                        }
+                        guard.broadcast_count = guard.broadcast_count.saturating_add(1);
                     }
                     let status = if rcpt.accepted_nodes > 0 {
                         "200 OK"
@@ -730,10 +1117,13 @@ mod tests {
         assert!(status.starts_with("431") || msg.contains("header"), "got ({status}, {msg})");
         let _ = client_handle.join();
 
-        // H-29: Reject Transfer-Encoding and duplicate Content-Length request smuggling!
+        // H-29 & M-24: Reject Transfer-Encoding, duplicate Content-Length, leading '+',
+        // whitespace before ':', control chars, and malformed headers!
         for smuggle in [
             "POST /tx/signed HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n0\r\n\r\n",
             "POST /tx/signed HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 4\r\n\r\n{}",
+            "POST /tx/signed HTTP/1.1\r\nContent-Length : 2\r\n\r\n{}",
+            "POST /tx/signed HTTP/1.1\r\nContent-Length: +2\r\n\r\n{}",
             "POST /tx/signed HTTP/1.1\r\nMalformedHeaderNoColon\r\n\r\n",
         ] {
             let l2 = TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -749,5 +1139,91 @@ mod tests {
             assert!(err.0.starts_with("400"), "expected 400, got {:?}", err);
             let _ = h.join();
         }
+    }
+
+    #[test]
+    fn test_h24_m24_gateway_fraud_freeze_and_strict_json_validation() {
+        use crate::safety_finality::{HashOtsValidatorKey, VotePhase};
+
+        let gw = StatelessRpcGateway::bind(RpcGatewayConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            upstream_nodes: Vec::new(),
+            committee_size: 4,
+            checkpoints: Vec::new(),
+        })
+        .expect("bind gateway");
+
+        let k0 = HashOtsValidatorKey::from_seed_with_height(0, [0xA0; 32], 4);
+        let k1 = HashOtsValidatorKey::from_seed_with_height(1, [0xA1; 32], 4);
+        gw.register_validator_pubkey(k0.public_key());
+        gw.register_validator_pubkey(k1.public_key());
+        gw.start().expect("start gateway");
+        let gw_addr = gw.local_addr().to_string();
+
+        // M-24: Fake substring `"proof_hex"` inside an unrelated string value MUST be rejected with 400!
+        let (st_bad, _) = http_post_json(
+            &gw_addr,
+            "/fraud/submit",
+            "{\"note\":\"contains \\\"proof_hex\\\" as value\"}",
+        )
+        .unwrap();
+        assert_eq!(st_bad, 400);
+
+        // H-24: Submitting valid equivocation proofs for 2 of 4 validators (>= f+1) triggers
+        // Emergency Safety Freeze locally on LightClient, blocking POST /tx/signed with 503!
+        for (vid, sk) in [(0u64, &k0), (1u64, &k1)] {
+            let ha = BlockHeader {
+                height: 1,
+                view: 0,
+                epoch: 1,
+                shard_id: 0,
+                proposer_id: 0,
+                prev_header_hash: [0u8; 32],
+                tx_root: [0x11; 32],
+                state_root: [0x11; 32],
+                nullifier_root: [0u8; 32],
+                validator_set_root: [0u8; 32],
+                total_minted: 0,
+                total_burned: 0,
+                circulating_supply: 0,
+                timestamp_secs: 1_700_000_000,
+            };
+            let mut hb = ha.clone();
+            hb.state_root = [0x22; 32];
+            let sa = sk.sign_message(&ha.vote_sign_bytes(VotePhase::Commit));
+            let sb = sk.sign_message(&hb.vote_sign_bytes(VotePhase::Commit));
+            let ep = EquivocationProof {
+                validator_id: vid,
+                height: 1,
+                view_a: 0,
+                view_b: 0,
+                phase: VotePhase::Commit,
+                phase_b: Some(VotePhase::Commit),
+                header_a: ha,
+                header_b: hb,
+                sig_a: sa,
+                sig_b: sb,
+            };
+            let hex_proof: String = ep
+                .to_compact_bytes()
+                .expect("compact bytes")
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            let (st_f, body_f) = http_post_json(
+                &gw_addr,
+                "/fraud/submit",
+                &format!("{{\"proof_hex\":\"{hex_proof}\"}}"),
+            )
+            .unwrap();
+            assert_eq!(st_f, 200, "fraud ingest failed: {body_f}");
+            assert!(body_f.contains("\"local_light_client_verified\":true"));
+        }
+
+        let (st_tx, body_tx) = http_post_json(&gw_addr, "/tx/signed", "{\"tx\":\"dummy\"}").unwrap();
+        assert_eq!(st_tx, 503, "frozen gateway must refuse /tx/signed: {body_tx}");
+        assert!(body_tx.contains("EMERGENCY SAFETY FREEZE"));
+
+        gw.stop();
     }
 }

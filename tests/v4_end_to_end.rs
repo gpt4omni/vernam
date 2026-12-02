@@ -33,7 +33,10 @@ use vernam_rs::fractal_wan_mesh::{
     FractalShardMesh, HomomorphicDeltaNetter, RsErasureDa, ShardDeltaFraudProof,
 };
 use vernam_rs::glass_break::{
-    MAX_UNIVERSAL_FRAUD_CERT_BYTES, RecoveryCommitteePlan, UniversalFraudCert, UniversalFraudKind,
+    ChannelAnchorRecord, MAX_UNIVERSAL_FRAUD_CERT_BYTES, RecoveryCommitteePlan,
+    UniversalFraudCert, UniversalFraudKind, UniversalFraudVerifyContext,
+    channel_dispute_sign_bytes, delegation_breach_sign_bytes, shard_delta_sign_bytes,
+    spdz_blame_sign_bytes, state_fraud_sign_bytes,
 };
 use vernam_rs::it_stream_channel::ItStreamChannel;
 use vernam_rs::ots_session::{
@@ -75,7 +78,18 @@ fn test_v4_all_compact_fraud_proofs_bridge_to_universal_cert_under_4096b() {
     let tmp = fresh_temp_dir("fraud_bridges");
     let chain_id = Network::Mainnet.chain_id();
 
-    // 1. StateFraudProof -> UniversalFraudCert
+    // Register validator keys for C-06 cryptographic offender binding across all 6 fraud kinds!
+    let mut auth = vernam_rs::safety_finality::ValidatorAuthRegistry::new();
+    let mut vkeys = std::collections::BTreeMap::new();
+    for vid in 0..=15u64 {
+        let mut seed = [0u8; 32];
+        seed[0] = (vid + 1) as u8;
+        let k = vernam_rs::safety_finality::HashOtsValidatorKey::from_seed_with_height(vid, seed, 4);
+        auth.register_public_key(k.public_key());
+        vkeys.insert(vid, k);
+    }
+
+    // 1. StateFraudProof -> UniversalFraudCert (C-06: offender-signed SFAQ envelope)
     let state_eng = DeterministicStateEngine::<Sha3StateHash256>::genesis();
     let pub_tx_v = UnifiedTxAuthVerifier::public_ots(chain_id, 1);
     let mut bad_hdr = state_eng.tip_header().clone();
@@ -96,12 +110,22 @@ fn test_v4_all_compact_fraud_proofs_bridge_to_universal_cert_under_4096b() {
     let state_fp = state_eng
         .audit_proposed_block(&bad_hdr, &[bad_mint], &pub_tx_v)
         .expect_err("over-mint emits StateFraudProof");
-    let c1 = bridge_state_fraud_to_universal_cert(&state_fp, 0, 1, vec![0, 1]).unwrap();
+    let sf_msg = state_fraud_sign_bytes(chain_id, 0, 1, &state_fp.offending_block_hash);
+    let sf_sigs = vec![
+        vkeys[&0].sign_message(&sf_msg),
+        vkeys[&1].sign_message(&sf_msg),
+    ];
+    let c1 = bridge_state_fraud_to_universal_cert(&state_fp, chain_id, 0, 1, &sf_sigs, &auth).unwrap();
     let b1 = c1.to_bytes().unwrap();
     assert!(b1.len() <= MAX_UNIVERSAL_FRAUD_CERT_BYTES);
     assert_eq!(UniversalFraudCert::from_bytes(&b1).unwrap(), c1);
+    assert!(c1.verify(&auth).is_ok());
+    // C-06 adversarial check: swapping in an unauthenticated honest offender MUST fail!
+    let mut c1_forged = c1.clone();
+    c1_forged.offenders.push(2);
+    assert!(c1_forged.verify(&auth).is_err());
 
-    // 2. SPDZ BlameCertificate -> UniversalFraudCert (cryptographically verifiable BDOZ blame transcript!)
+    // 2. SPDZ BlameCertificate -> UniversalFraudCert (C-06: authenticated SPBQ envelope)
     let spdz_k = 0x1122_3344_5566_7789u128;
     let spdz_s = 0x99AA_BBCC_DDEE_FF01u128;
     let spdz_x = 123u128;
@@ -123,14 +147,19 @@ fn test_v4_all_compact_fraud_proofs_bridge_to_universal_cert_under_4096b() {
         ),
     );
     let committee_map = [10u64, 11, 12, 13];
-    let c2 = bridge_spdz_blame_to_universal_cert(&blame, 2, 5, &committee_map).unwrap();
+    let blame_inner = blame.to_compact_fraud_bytes();
+    let spdz_msg = spdz_blame_sign_bytes(2, 5, 99, 13, &blame_inner);
+    let spdz_sigs = vec![vkeys[&13].sign_message(&spdz_msg)];
+    let c2 = bridge_spdz_blame_to_universal_cert(&blame, 2, 5, &committee_map, &spdz_sigs, &auth)
+        .unwrap();
     let b2 = c2.to_bytes().unwrap();
     assert_eq!(c2.kind, UniversalFraudKind::SpdzBlame);
     assert_eq!(c2.offenders, vec![13]);
     assert!(b2.len() <= MAX_UNIVERSAL_FRAUD_CERT_BYTES);
     assert_eq!(UniversalFraudCert::from_bytes(&b2).unwrap(), c2);
+    assert!(c2.verify(&auth).is_ok());
 
-    // 3. Agent CapabilityBreachProof -> UniversalFraudCert
+    // 3. Agent CapabilityBreachProof -> UniversalFraudCert (C-06: authenticated DCBQ envelope)
     let owner_seed = OtsSecretSeed::from_parts([0x11u8; 32], [0x22u8; 32]);
     let owner_tree = OtsMerkleTree::from_seed(&owner_seed, owner_seed.derive_pub_seed(), 4).unwrap();
     let agent_seed = OtsSecretSeed::from_parts([0x33u8; 32], [0x44u8; 32]);
@@ -157,25 +186,27 @@ fn test_v4_all_compact_fraud_proofs_bridge_to_universal_cert_under_4096b() {
     let mut cap_tracker = CapabilityLedgerTracker::new(chain_id);
     cap_tracker.register_cert(cap_cert.clone()).unwrap();
     let mut wallet = DelegatedAgentWallet::new(cap_cert.clone(), agent_seed, agent_tree).unwrap();
-    // Stateful breach (disallowed recipient) verifies with full cert context, not statelessly.
     let bad_recip_req = wallet
         .sign_spend(2, CAP_DOMAIN_EXPRESS, attacker, 100, [1u8; 32])
         .unwrap();
     let recip_breach = cap_tracker.authorize_and_record_spend(&bad_recip_req, 2).unwrap_err();
     assert!(!recip_breach.verify_stateless());
     assert!(recip_breach.verify_with_cert(&cap_cert, &bad_recip_req, chain_id));
-    // Statelessly verifiable breach (disallowed domain) bridges cleanly into UniversalFraudCert.
     let bad_domain_req = wallet
         .sign_spend(2, vernam_rs::agent_capability::CAP_DOMAIN_SHIELDED, vendor, 100, [2u8; 32])
         .unwrap();
     let cap_breach = cap_tracker.authorize_and_record_spend(&bad_domain_req, 2).unwrap_err();
-    let c3 = bridge_capability_breach_to_universal_cert(&cap_breach, 2, 9).unwrap();
+    let cap_inner = cap_breach.to_compact_fraud_bytes();
+    let cap_msg = delegation_breach_sign_bytes(cap_breach.header.shard_id, 2, &cap_breach.cert_id, &cap_inner);
+    let cap_sigs = vec![vkeys[&9].sign_message(&cap_msg)];
+    let c3 = bridge_capability_breach_to_universal_cert(&cap_breach, 2, &cap_sigs, &auth).unwrap();
     let b3 = c3.to_bytes().unwrap();
     assert_eq!(c3.kind, UniversalFraudKind::DelegationCapBreach);
     assert!(b3.len() <= MAX_UNIVERSAL_FRAUD_CERT_BYTES);
     assert_eq!(UniversalFraudCert::from_bytes(&b3).unwrap(), c3);
+    assert!(c3.verify(&auth).is_ok());
 
-    // 4. ItStreamChannel ChannelDisputeProof -> UniversalFraudCert
+    // 4. ItStreamChannel ChannelDisputeProof -> UniversalFraudCert (C-06: anchored CHDQ envelope)
     let ots_hdr = SessionDelegationHeader::new(
         chain_id,
         3,
@@ -188,7 +219,6 @@ fn test_v4_all_compact_fraud_proofs_bridge_to_universal_cert_under_4096b() {
         [0x20u8; 32],
     )
     .unwrap();
-    // Test zero-copy From<&ots_session::SessionDelegationHeader> -> AgentSessionHeader!
     let agent_hdr: AgentSessionHeader = (&ots_hdr).into();
     assert_eq!(agent_hdr.shard_id, 3);
     assert_eq!(agent_hdr.max_spend_cap, 1_000_000);
@@ -199,12 +229,32 @@ fn test_v4_all_compact_fraud_proofs_bridge_to_universal_cert_under_4096b() {
     let tk2 = ch.emit_tick(2, 500).unwrap();
     ch.accept_tick(tk2).unwrap();
     let (dispute, _settle) = ch.contest_stale_close(tk1).unwrap();
-    let c4 = bridge_channel_dispute_to_universal_cert(&dispute, 3, 2, 7).unwrap();
+    let anchor = ChannelAnchorRecord {
+        channel_id: dispute.channel_id,
+        expected_r: dispute.revealed_r,
+        payer_hash_anchor: dispute.payer_hash_anchor,
+        counterparty_id: 7,
+    };
+    let disp_inner = dispute.to_compact_fraud_bytes();
+    let disp_msg = channel_dispute_sign_bytes(3, 2, dispute.channel_id, &disp_inner);
+    let disp_sigs = vec![vkeys[&7].sign_message(&disp_msg)];
+    let c4 = bridge_channel_dispute_to_universal_cert(&dispute, &anchor, 3, 2, &disp_sigs, &auth)
+        .unwrap();
     let b4 = c4.to_bytes().unwrap();
     assert!(b4.len() <= MAX_UNIVERSAL_FRAUD_CERT_BYTES);
     assert_eq!(UniversalFraudCert::from_bytes(&b4).unwrap(), c4);
+    // C-06: ChannelDispute MUST fail without on-chain anchor and PASS with registered anchor!
+    assert!(c4.verify(&auth).is_err());
+    let mut anchors = std::collections::BTreeMap::new();
+    anchors.insert(anchor.channel_id, anchor);
+    let ctx_ch = UniversalFraudVerifyContext {
+        chain_id,
+        channel_anchors: Some(&anchors),
+        ..Default::default()
+    };
+    assert!(c4.verify_with_context(&auth, &ctx_ch).is_ok());
 
-    // 5. OTS DelegationCapBreachProof -> UniversalFraudCert
+    // 5. OTS DelegationCapBreachProof -> UniversalFraudCert (C-06: authenticated DCBQ envelope)
     let mut ks = OtsKeystoreWal::create_from_seed_with_kdf(
         tmp.join("cold"),
         OtsSecretSeed::from_master_seed(&[0x77u8; 32]),
@@ -232,15 +282,18 @@ fn test_v4_all_compact_fraud_proofs_bridge_to_universal_cert_under_4096b() {
     let d_breach = d_tracker
         .check_and_record_spend(7, 5, over_tx.amount, 1, &over_tx.to_bytes())
         .unwrap_err();
-    let c5 = bridge_delegation_breach_to_universal_cert(&d_breach, 5, 4).unwrap();
+    let d_inner = d_breach.to_compact_fraud_bytes().unwrap();
+    let d_msg = delegation_breach_sign_bytes(d_breach.header.shard_id, 5, &d_breach.cert_id, &d_inner);
+    let d_sigs = vec![vkeys[&4].sign_message(&d_msg)];
+    let c5 = bridge_delegation_breach_to_universal_cert(&d_breach, 5, &d_sigs, &auth).unwrap();
     let b5 = c5.to_bytes().unwrap();
     assert_eq!(c5.kind, UniversalFraudKind::DelegationCapBreach);
     assert!(b5.len() <= MAX_UNIVERSAL_FRAUD_CERT_BYTES);
     assert_eq!(UniversalFraudCert::from_bytes(&b5).unwrap(), c5);
+    assert!(c5.verify(&auth).is_ok());
 
-    // 6. FractalShardMesh ShardDeltaFraudProof -> UniversalFraudCert (self-verifying SDFG!)
+    // 6. FractalShardMesh ShardDeltaFraudProof -> UniversalFraudCert (C-06: offender-signed SDFQ!)
     let rlc_gamma = 0x1234_5678_9ABC_DEF1u128;
-    // Build a genuinely fraudulent header whose delta_cw_digest commits to unbalanced deltas:
     let bad_deltas = vec![
         vernam_rs::fractal_wan_mesh::AccountNetDelta {
             account_id: 1,
@@ -270,7 +323,7 @@ fn test_v4_all_compact_fraud_proofs_bridge_to_universal_cert_under_4096b() {
         new_root: bad_digest.to_le_bytes(),
         delta_cw_digest: bad_digest.to_le_bytes(),
         rlc_proof_tag: [0u8; 16],
-        da_root: [0u8; 16],
+        da_root: [0u8; 32],
         supply_zero_tag: [0u8; 8],
     };
     let shard_fp = ShardDeltaFraudProof {
@@ -278,11 +331,18 @@ fn test_v4_all_compact_fraud_proofs_bridge_to_universal_cert_under_4096b() {
         claimed_supply_sum_mod_p: 100,
         sample_deltas: bad_deltas,
     };
-    let c6 = bridge_shard_delta_fraud_to_universal_cert(&shard_fp, rlc_gamma, vec![10, 11]).unwrap();
+    let sd_msg = shard_delta_sign_bytes(7, 12, &shard_fp.bad_header.to_bytes());
+    let sd_sigs = vec![
+        vkeys[&10].sign_message(&sd_msg),
+        vkeys[&11].sign_message(&sd_msg),
+    ];
+    let c6 = bridge_shard_delta_fraud_to_universal_cert(&shard_fp, rlc_gamma, &sd_sigs, &auth)
+        .unwrap();
     let b6 = c6.to_bytes().unwrap();
     assert_eq!(c6.kind, UniversalFraudKind::ShardDeltaFraud);
     assert!(b6.len() <= MAX_UNIVERSAL_FRAUD_CERT_BYTES);
     assert_eq!(UniversalFraudCert::from_bytes(&b6).unwrap(), c6);
+    assert!(c6.verify(&auth).is_ok());
 
     let _ = fs::remove_dir_all(&tmp);
 }

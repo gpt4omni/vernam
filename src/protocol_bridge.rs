@@ -31,8 +31,10 @@ use crate::epoch_ratchet::{EpochRatchetEngine, RatchetError, RatchetedSpdzEpoch}
 use crate::field::{PRIME_P, ct_eq_16, zeroize_u128};
 use crate::fractal_wan_mesh::ShardDeltaFraudProof;
 use crate::glass_break::{
-    GlassBreakError, MAX_UNIVERSAL_FRAUD_CERT_BYTES, RecoveryCommitteePlan, RecoveryGenesisHeader,
-    UniversalFraudCert, UniversalFraudKind,
+    ChannelAnchorRecord, GlassBreakError, MAX_UNIVERSAL_FRAUD_CERT_BYTES, RecoveryCommitteePlan,
+    RecoveryGenesisHeader, UniversalFraudCert, UniversalFraudKind, channel_dispute_sign_bytes,
+    delegation_breach_sign_bytes, encode_authenticated_evidence, shard_delta_sign_bytes,
+    spdz_blame_sign_bytes, state_fraud_sign_bytes,
 };
 use crate::it_stream_channel::ChannelDisputeProof;
 use crate::keccak::{Sha3_256, ct_eq_32};
@@ -215,9 +217,11 @@ impl StateTxAuthVerifier for UnifiedTxAuthVerifier {
         {
             return Err(TxAuthError::InvalidSignature);
         }
-        let slot = self
-            .verify_signed_inner(&signed)
-            .map_err(|_| TxAuthError::InvalidSignature)?;
+        let slot = self.verify_signed_inner(&signed).map_err(|e| match e {
+            // C-07: Private-share ItUss transactions cannot be proven invalid statelessly!
+            OtsError::VerifierShareRequired => TxAuthError::UnverifiableStatelessly,
+            _ => TxAuthError::InvalidSignature,
+        })?;
         Ok((tx.sender_addr, slot))
     }
 }
@@ -554,18 +558,42 @@ impl From<OtsSessionHeader> for AgentSessionHeader {
     }
 }
 
-/// Verify and bridge a compact `state_validity::StateFraudProof` (`<= 3,584 B`) into a
-/// self-verifying `<= 4,096 B` [`UniversalFraudCert`] consumable by `GlassBreakCoordinator` (C-19).
+/// Verify and bridge a lossless `state_validity::StateFraudProof` into a cryptographically
+/// offender-bound [`UniversalFraudCert`] consumable by `GlassBreakCoordinator` (C-06, C-07, H-10).
+///
+/// Every validator listed in `offender_sigs` must have signed [`state_fraud_sign_bytes`] for this
+/// offending block hash; `cert.offenders` is derived exclusively from those verified signers.
+#[allow(clippy::too_many_arguments)]
 pub fn bridge_state_fraud_to_universal_cert(
     proof: &StateFraudProof,
+    chain_id: u64,
     shard_id: u16,
     epoch: u64,
-    offenders: Vec<ValidatorId>,
+    offender_sigs: &[ValidatorVoteSig],
+    consensus_verifier: &dyn ConsensusAuthVerifier,
 ) -> Result<UniversalFraudCert, GlassBreakError> {
-    let tx_v = UnifiedTxAuthVerifier::public_ots(1, proof.offending_height);
+    let tx_v = UnifiedTxAuthVerifier::public_ots(chain_id, proof.offending_height);
     verify_state_fraud_proof::<Sha3StateHash256, _>(proof, &tx_v)
         .map_err(|e| GlassBreakError::InvalidProof(format!("StateFraudProof invalid: {e:?}")))?;
-    let evidence = proof.to_compact_fraud_bytes();
+    let sign_msg = state_fraud_sign_bytes(chain_id, shard_id, epoch, &proof.offending_block_hash);
+    let mut offenders = Vec::with_capacity(offender_sigs.len());
+    for s in offender_sigs {
+        if !consensus_verifier.verify_validator_vote_non_repudiable(s.validator_id, &sign_msg, s) {
+            return Err(GlassBreakError::InvalidProof(
+                "StateFraud offender signature failed verification".into(),
+            ));
+        }
+        offenders.push(s.validator_id);
+    }
+    let sfp_bytes = proof
+        .try_to_compact_fraud_bytes()
+        .map_err(|e| GlassBreakError::InvalidProof(format!("StateFraudProof too large: {e:?}")))?;
+    let evidence = encode_authenticated_evidence(
+        b"SFAQ",
+        &chain_id.to_le_bytes(),
+        &sfp_bytes,
+        offender_sigs,
+    )?;
     let digest_a = proof.prev_header.header_hash::<Sha3StateHash256>();
     let mut digest_b = proof.offending_block_hash;
     if ct_eq_32(&digest_a, &digest_b) {
@@ -585,16 +613,19 @@ pub fn bridge_state_fraud_to_universal_cert(
     Ok(cert)
 }
 
-/// Verify and bridge a dishonest-majority SPDZ [`BlameCertificate`] (`<= 160 B`) into a
-/// self-verifying `<= 4,096 B` [`UniversalFraudCert`] (C-19).
+/// Verify and bridge a dishonest-majority SPDZ [`BlameCertificate`] into a cryptographically
+/// authenticated [`UniversalFraudCert`] (`SPBQ`, C-06).
 ///
-/// Rejects `blame.culprit_party == None` (never slashes an unattributed fallback validator!)
-/// and maps `culprit_party` through `committee_map` when provided.
+/// Requires `attestation_sigs` containing either the attributed culprit's own signature over
+/// [`spdz_blame_sign_bytes`] OR `>= 2f+1` committee witness signatures.
+#[allow(clippy::too_many_arguments)]
 pub fn bridge_spdz_blame_to_universal_cert(
     blame: &BlameCertificate,
     shard_id: u16,
     epoch: u64,
     committee_map: &[ValidatorId],
+    attestation_sigs: &[ValidatorVoteSig],
+    consensus_verifier: &dyn ConsensusAuthVerifier,
 ) -> Result<UniversalFraudCert, GlassBreakError> {
     verify_spdz_blame_transcript(blame, None).map_err(|e| {
         GlassBreakError::InvalidProof(format!("SPDZ blame transcript verification failed: {e:?}"))
@@ -608,7 +639,22 @@ pub fn bridge_spdz_blame_to_universal_cert(
             committee_map.len()
         ))
     })?;
-    let evidence = blame.to_compact_fraud_bytes();
+    let inner = blame.to_compact_fraud_bytes();
+    let attest_msg = spdz_blame_sign_bytes(shard_id, epoch, blame.session_id, culprit, &inner);
+    for s in attestation_sigs {
+        if !consensus_verifier.verify_validator_vote_non_repudiable(s.validator_id, &attest_msg, s)
+        {
+            return Err(GlassBreakError::InvalidProof(
+                "SpdzBlame attestation signature failed verification".into(),
+            ));
+        }
+    }
+    let evidence = encode_authenticated_evidence(
+        b"SPBQ",
+        &culprit.to_le_bytes(),
+        &inner,
+        attestation_sigs,
+    )?;
     let digest_a = domain_digest_256(b"VRNM_SPDZ_SESSION_V4", &[&blame.session_id.to_le_bytes()]);
     let digest_b = domain_digest_256(b"VRNM_SPDZ_BLAME_V4", &[&evidence]);
     UniversalFraudCert::new(
@@ -623,19 +669,31 @@ pub fn bridge_spdz_blame_to_universal_cert(
     )
 }
 
-/// Verify and bridge an AGI prompt-injection [`CapabilityBreachProof`] (`<= 640 B`) into a
-/// `<= 4,096 B` [`UniversalFraudCert`] (C-19).
+/// Verify and bridge an AGI prompt-injection [`CapabilityBreachProof`] into a cryptographically
+/// authenticated [`UniversalFraudCert`] (`DCBQ`, C-06).
 pub fn bridge_capability_breach_to_universal_cert(
     breach: &CapabilityBreachProof,
     epoch: u64,
-    offender_id: ValidatorId,
+    offender_sigs: &[ValidatorVoteSig],
+    consensus_verifier: &dyn ConsensusAuthVerifier,
 ) -> Result<UniversalFraudCert, GlassBreakError> {
     if breach.sig_digest == [0u8; 32] || !breach.verify_stateless() {
         return Err(GlassBreakError::InvalidProof(
             "CapabilityBreachProof failed verification".into(),
         ));
     }
-    let evidence = breach.to_compact_fraud_bytes();
+    let inner = breach.to_compact_fraud_bytes();
+    let sign_msg = delegation_breach_sign_bytes(breach.header.shard_id, epoch, &breach.cert_id, &inner);
+    let mut offenders = Vec::with_capacity(offender_sigs.len());
+    for s in offender_sigs {
+        if !consensus_verifier.verify_validator_vote_non_repudiable(s.validator_id, &sign_msg, s) {
+            return Err(GlassBreakError::InvalidProof(
+                "CapabilityBreach signature failed verification".into(),
+            ));
+        }
+        offenders.push(s.validator_id);
+    }
+    let evidence = encode_authenticated_evidence(b"DCBQ", &[], &inner, offender_sigs)?;
     let digest_a = breach.cert_id;
     let digest_b = domain_digest_256(b"VRNM_CAP_BREACH_V4", &[&evidence]);
     UniversalFraudCert::new(
@@ -643,37 +701,56 @@ pub fn bridge_capability_breach_to_universal_cert(
         breach.header.shard_id,
         epoch,
         breach.attempted_amount,
-        vec![offender_id],
+        offenders,
         digest_a,
         digest_b,
         evidence,
     )
 }
 
-/// Verify and bridge a stale-state `ItStreamChannel` [`ChannelDisputeProof`] (`<= 256 B`) into a
-/// `<= 4,096 B` [`UniversalFraudCert`] of kind [`UniversalFraudKind::ChannelDispute`]
-/// (slashes counterparty ONLY; NEVER maps to `StateFraud` and NEVER freezes the L1 shard, C-19!).
+/// Verify and bridge a stale-state `ItStreamChannel` [`ChannelDisputeProof`] against an anchored
+/// [`ChannelAnchorRecord`] into a cryptographically authenticated [`UniversalFraudCert`] (`CHDQ`, C-06).
+#[allow(clippy::too_many_arguments)]
 pub fn bridge_channel_dispute_to_universal_cert(
     dispute: &ChannelDisputeProof,
+    anchor: &ChannelAnchorRecord,
     shard_id: u16,
     epoch: u64,
-    offender_id: ValidatorId,
+    counterparty_sigs: &[ValidatorVoteSig],
+    consensus_verifier: &dyn ConsensusAuthVerifier,
 ) -> Result<UniversalFraudCert, GlassBreakError> {
-    if dispute.newer_seq <= dispute.stale_seq
+    if dispute.channel_id != anchor.channel_id
+        || dispute.newer_seq <= dispute.stale_seq
         || dispute.newer_cumulative <= dispute.stale_cumulative
-        || dispute.revealed_r == 0
-        || dispute.payer_hash_anchor == [0u8; 32]
+        || anchor.expected_r == 0
+        || anchor.payer_hash_anchor == [0u8; 32]
         || !dispute.verify_dispute(
-            dispute.revealed_r,
+            anchor.expected_r,
             dispute.revealed_newer_pad,
-            &dispute.payer_hash_anchor,
+            &anchor.payer_hash_anchor,
         )
     {
         return Err(GlassBreakError::InvalidProof(
-            "ChannelDisputeProof failed cryptographic verification".into(),
+            "ChannelDisputeProof failed anchored cryptographic verification".into(),
         ));
     }
-    let evidence = dispute.to_compact_fraud_bytes();
+    let inner = dispute.to_compact_fraud_bytes();
+    let sign_msg = channel_dispute_sign_bytes(shard_id, epoch, dispute.channel_id, &inner);
+    if counterparty_sigs.len() != 1 || counterparty_sigs[0].validator_id != anchor.counterparty_id {
+        return Err(GlassBreakError::InvalidProof(
+            "ChannelDispute requires exact anchored counterparty signature".into(),
+        ));
+    }
+    if !consensus_verifier.verify_validator_vote_non_repudiable(
+        anchor.counterparty_id,
+        &sign_msg,
+        &counterparty_sigs[0],
+    ) {
+        return Err(GlassBreakError::InvalidProof(
+            "ChannelDispute counterparty signature failed verification".into(),
+        ));
+    }
+    let evidence = encode_authenticated_evidence(b"CHDQ", &[], &inner, counterparty_sigs)?;
     let digest_a = domain_digest_256(
         b"VRNM_CHAN_STALE_V4",
         &[&dispute.channel_id.to_le_bytes(), &dispute.stale_seq.to_le_bytes()],
@@ -684,19 +761,20 @@ pub fn bridge_channel_dispute_to_universal_cert(
         shard_id,
         epoch,
         dispute.newer_seq,
-        vec![offender_id],
+        vec![anchor.counterparty_id],
         digest_a,
         digest_b,
         evidence,
     )
 }
 
-/// Verify and bridge an offline-delegated OTS session [`DelegationCapBreachProof`] (`<= 3,500 B`)
-/// into a `<= 4,096 B` [`UniversalFraudCert`] (C-19).
+/// Verify and bridge an offline-delegated OTS session [`DelegationCapBreachProof`] into a
+/// cryptographically authenticated [`UniversalFraudCert`] (`DCBQ`, C-06).
 pub fn bridge_delegation_breach_to_universal_cert(
     breach: &DelegationCapBreachProof,
     epoch: u64,
-    offender_id: ValidatorId,
+    offender_sigs: &[ValidatorVoteSig],
+    consensus_verifier: &dyn ConsensusAuthVerifier,
 ) -> Result<UniversalFraudCert, GlassBreakError> {
     if breach.offending_tx_bytes.is_empty() {
         return Err(GlassBreakError::InvalidProof(
@@ -706,9 +784,20 @@ pub fn bridge_delegation_breach_to_universal_cert(
     breach
         .verify()
         .map_err(|e| GlassBreakError::InvalidProof(e.to_string()))?;
-    let evidence = breach
+    let inner = breach
         .to_compact_fraud_bytes()
         .map_err(|e| GlassBreakError::InvalidProof(e.to_string()))?;
+    let sign_msg = delegation_breach_sign_bytes(breach.header.shard_id, epoch, &breach.cert_id, &inner);
+    let mut offenders = Vec::with_capacity(offender_sigs.len());
+    for s in offender_sigs {
+        if !consensus_verifier.verify_validator_vote_non_repudiable(s.validator_id, &sign_msg, s) {
+            return Err(GlassBreakError::InvalidProof(
+                "DelegationCapBreach signature failed verification".into(),
+            ));
+        }
+        offenders.push(s.validator_id);
+    }
+    let evidence = encode_authenticated_evidence(b"DCBQ", &[], &inner, offender_sigs)?;
     let digest_a = breach.cert_id;
     let digest_b = domain_digest_256(b"VRNM_OTS_DELEG_BREACH_V4", &[&evidence]);
     UniversalFraudCert::new(
@@ -716,29 +805,43 @@ pub fn bridge_delegation_breach_to_universal_cert(
         breach.header.shard_id,
         epoch,
         breach.observed_value,
-        vec![offender_id],
+        offenders,
         digest_a,
         digest_b,
         evidence,
     )
 }
 
-/// Verify and bridge a Fractal WAN Mesh [`ShardDeltaFraudProof`] (`<= 3,500 B`) emitted by any
-/// 1 honest DAS watcher into a self-verifying `<= 4,096 B` [`UniversalFraudCert`] (C-19).
+/// Verify and bridge a Fractal WAN Mesh [`ShardDeltaFraudProof`] into a cryptographically
+/// offender-bound [`UniversalFraudCert`] (`SDFQ`, C-06, H-10).
 pub fn bridge_shard_delta_fraud_to_universal_cert(
     proof: &ShardDeltaFraudProof,
     rlc_gamma: u128,
-    offenders: Vec<ValidatorId>,
+    offender_sigs: &[ValidatorVoteSig],
+    consensus_verifier: &dyn ConsensusAuthVerifier,
 ) -> Result<UniversalFraudCert, GlassBreakError> {
     proof
         .verify_fraud(rlc_gamma)
         .map_err(|e| GlassBreakError::InvalidProof(e.to_string()))?;
+    let hdr_bytes = proof.bad_header.to_bytes();
+    let sign_msg = shard_delta_sign_bytes(proof.bad_header.shard_id, proof.bad_header.epoch, &hdr_bytes);
+    let mut offenders = Vec::with_capacity(offender_sigs.len());
+    for s in offender_sigs {
+        if !consensus_verifier.verify_validator_vote_non_repudiable(s.validator_id, &sign_msg, s) {
+            return Err(GlassBreakError::InvalidProof(
+                "ShardDeltaFraud offender signature failed verification".into(),
+            ));
+        }
+        offenders.push(s.validator_id);
+    }
     let raw_sdfp = proof.to_compact_fraud_bytes();
-    let mut evidence = Vec::with_capacity(20 + raw_sdfp.len());
-    evidence.extend_from_slice(b"SDFG");
-    evidence.extend_from_slice(&rlc_gamma.to_le_bytes());
-    evidence.extend_from_slice(&raw_sdfp);
-    let digest_a = domain_digest_256(b"VRNM_SHARD_HDR_V4", &[&proof.bad_header.to_bytes()]);
+    let evidence = encode_authenticated_evidence(
+        b"SDFQ",
+        &rlc_gamma.to_le_bytes(),
+        &raw_sdfp,
+        offender_sigs,
+    )?;
+    let digest_a = domain_digest_256(b"VRNM_SHARD_HDR_V4", &[&hdr_bytes]);
     let digest_b = domain_digest_256(b"VRNM_SHARD_DELTA_FRAUD_V4", &[&evidence]);
     UniversalFraudCert::new(
         UniversalFraudKind::ShardDeltaFraud,
@@ -945,6 +1048,7 @@ mod tests {
         reg.register_validator(2, ks2.public_key());
 
         let hdr_a = BlockHeader {
+            shard_id: 0,
             height: 1,
             epoch: 0,
             view: 0,
@@ -972,17 +1076,23 @@ mod tests {
             view_a: 0,
             view_b: 0,
             phase: VotePhase::Commit,
+            phase_b: None,
             header_a: hdr_a.clone(),
             sig_a: WotsConsensusAuthVerifier::sign_vote_wots(&mut ks0, 0, chain_id, &msg_a).unwrap(),
             header_b: hdr_b.clone(),
             sig_b: WotsConsensusAuthVerifier::sign_vote_wots(&mut ks0, 0, chain_id, &msg_b).unwrap(),
         };
+        // H-10 regression: full WOTS+ EquivocationProof (> 5 KB) now fits inside UniversalFraudCert!
+        let wots_cert = UniversalFraudCert::from_verified_equivocation(0, &proof0, &reg)
+            .expect("H-10: full WOTS+ equivocation cert must fit <= 16 KiB wire cap");
+        assert!(wots_cert.verify(&reg).is_ok());
         let proof1 = EquivocationProof {
             validator_id: 1,
             height: 1,
             view_a: 0,
             view_b: 0,
             phase: VotePhase::Commit,
+            phase_b: None,
             header_a: hdr_a,
             sig_a: WotsConsensusAuthVerifier::sign_vote_wots(&mut ks1, 1, chain_id, &msg_a).unwrap(),
             header_b: hdr_b,

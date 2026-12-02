@@ -443,6 +443,8 @@ pub enum ValidatorStatus {
     Jailed,
     /// Permanently ejected after equivocation; cannot rejoin.
     Ejected,
+    /// Bonded in the outer probation pool awaiting PoP admission; 0 voting power & 0 epoch rewards.
+    Probation,
 }
 
 /// Slashable protocol offenses and their permanent burn penalties.
@@ -626,6 +628,7 @@ impl OneTimeAuditKey {
             ValidatorStatus::Offline => 2,
             ValidatorStatus::Jailed => 3,
             ValidatorStatus::Ejected => 4,
+            ValidatorStatus::Probation => 5,
         };
         [
             // Domain tag = 2 for SlashingReceipt.
@@ -705,6 +708,8 @@ pub struct TokenomicsEngine {
     total_slashed_burned: u64,
     express_tx_count: u64,
     shielded_tx_count: u64,
+    /// Cumulative PoP subsidy/direct-payout vern minted within `current_epoch` (M-23).
+    minted_in_current_epoch: u64,
     vaults: BTreeMap<ValidatorId, ValidatorVault>,
     epoch_contributions: BTreeMap<ValidatorId, EpochContribution>,
 }
@@ -730,6 +735,7 @@ impl TokenomicsEngine {
             total_slashed_burned: 0,
             express_tx_count: 0,
             shielded_tx_count: 0,
+            minted_in_current_epoch: 0,
             vaults: BTreeMap::new(),
             epoch_contributions: BTreeMap::new(),
         })
@@ -771,6 +777,61 @@ impl TokenomicsEngine {
         validator_id: ValidatorId,
         bond: u64,
     ) -> Result<&ValidatorVault, TokenomicsError> {
+        self.register_validator_with_status(validator_id, bond, ValidatorStatus::Active)
+    }
+
+    /// Register a probation validator with zero voting power and zero epoch rewards until promoted (H-23).
+    /// Accepts `bond >= self.config.required_bond` to support `CoreBondPolicy::demand_scaled_bond`.
+    pub fn register_validator_probation(
+        &mut self,
+        validator_id: ValidatorId,
+        bond: u64,
+    ) -> Result<&ValidatorVault, TokenomicsError> {
+        if self.vaults.contains_key(&validator_id) {
+            return Err(TokenomicsError::ValidatorAlreadyExists(validator_id));
+        }
+        if bond < self.config.required_bond {
+            return Err(TokenomicsError::InvalidBondAmount {
+                expected: self.config.required_bond,
+                provided: bond,
+            });
+        }
+        if self.liquid_supply < bond {
+            return Err(TokenomicsError::InsufficientLiquidSupply {
+                required: bond,
+                available: self.liquid_supply,
+            });
+        }
+        let new_bonded = self
+            .total_bonded
+            .checked_add(bond)
+            .ok_or(TokenomicsError::InvariantViolation("total_bonded overflow"))?;
+        self.liquid_supply = self
+            .liquid_supply
+            .checked_sub(bond)
+            .ok_or(TokenomicsError::InvariantViolation("liquid_supply underflow"))?;
+        self.total_bonded = new_bonded;
+        let vault = ValidatorVault {
+            validator_id,
+            bond,
+            required_bond: bond,
+            reward_balance: 0,
+            status: ValidatorStatus::Probation,
+            slashing_events: 0,
+            total_slashed: 0,
+            forfeited_current_epoch: false,
+            unbonding_unlock_epoch: None,
+        };
+        self.vaults.insert(validator_id, vault);
+        Ok(self.vaults.get(&validator_id).expect("just inserted"))
+    }
+
+    fn register_validator_with_status(
+        &mut self,
+        validator_id: ValidatorId,
+        bond: u64,
+        initial_status: ValidatorStatus,
+    ) -> Result<&ValidatorVault, TokenomicsError> {
         if self.vaults.contains_key(&validator_id) {
             return Err(TokenomicsError::ValidatorAlreadyExists(validator_id));
         }
@@ -800,7 +861,7 @@ impl TokenomicsEngine {
             bond,
             required_bond: self.config.required_bond,
             reward_balance: 0,
-            status: ValidatorStatus::Active,
+            status: initial_status,
             slashing_events: 0,
             total_slashed: 0,
             forfeited_current_epoch: false,
@@ -808,6 +869,51 @@ impl TokenomicsEngine {
         };
         self.vaults.insert(validator_id, vault);
         Ok(self.vaults.get(&validator_id).expect("just inserted"))
+    }
+
+    /// Promote a fully bonded `Probation` validator into `Active` consensus participation (H-23).
+    pub fn promote_validator_from_probation(
+        &mut self,
+        validator_id: ValidatorId,
+    ) -> Result<(), TokenomicsError> {
+        let vault = self
+            .vaults
+            .get_mut(&validator_id)
+            .ok_or(TokenomicsError::ValidatorNotFound(validator_id))?;
+        if vault.status == ValidatorStatus::Ejected {
+            return Err(TokenomicsError::ValidatorEjected(validator_id));
+        }
+        if vault.bond != vault.required_bond {
+            return Err(TokenomicsError::InsufficientBond {
+                required: vault.required_bond,
+                actual: vault.bond,
+            });
+        }
+        if vault.status != ValidatorStatus::Probation && vault.status != ValidatorStatus::Active {
+            return Err(TokenomicsError::InvalidConfig(
+                "validator is not eligible for promotion from probation",
+            ));
+        }
+        vault.status = ValidatorStatus::Active;
+        Ok(())
+    }
+
+    /// Demote an `Active` validator back into `Probation` (zero voting power while retaining full bond).
+    pub fn demote_validator_to_probation(
+        &mut self,
+        validator_id: ValidatorId,
+    ) -> Result<(), TokenomicsError> {
+        let vault = self
+            .vaults
+            .get_mut(&validator_id)
+            .ok_or(TokenomicsError::ValidatorNotFound(validator_id))?;
+        if vault.status == ValidatorStatus::Ejected {
+            return Err(TokenomicsError::ValidatorEjected(validator_id));
+        }
+        if vault.status == ValidatorStatus::Active {
+            vault.status = ValidatorStatus::Probation;
+        }
+        Ok(())
     }
 
     /// Register a genesis validator by minting its exact flat bond (bounded by `MAX_SUPPLY`).
@@ -983,12 +1089,53 @@ impl TokenomicsEngine {
         Ok(amount)
     }
 
+    /// Withdraw up to `max_amount` of a validator's earned Proof-of-Pad rewards into liquid supply.
+    ///
+    /// Permanently ejected equivocators are blocked from withdrawing rewards (M-12).
+    pub fn withdraw_validator_reward_amount(
+        &mut self,
+        validator_id: ValidatorId,
+        max_amount: u64,
+    ) -> Result<u64, TokenomicsError> {
+        let (status, available) = {
+            let v = self
+                .vaults
+                .get(&validator_id)
+                .ok_or(TokenomicsError::ValidatorNotFound(validator_id))?;
+            (v.status, v.reward_balance)
+        };
+        if status == ValidatorStatus::Ejected {
+            return Err(TokenomicsError::ValidatorEjected(validator_id));
+        }
+        let amount = available.min(max_amount);
+        let new_total_rewards = self
+            .total_validator_rewards
+            .checked_sub(amount)
+            .ok_or(TokenomicsError::InvariantViolation(
+                "total_validator_rewards underflow",
+            ))?;
+        let new_liquid = self
+            .liquid_supply
+            .checked_add(amount)
+            .ok_or(TokenomicsError::InvariantViolation("liquid_supply overflow"))?;
+        let vault = self.vaults.get_mut(&validator_id).expect("checked above");
+        vault.reward_balance = vault
+            .reward_balance
+            .checked_sub(amount)
+            .ok_or(TokenomicsError::InvariantViolation("reward_balance underflow"))?;
+        self.total_validator_rewards = new_total_rewards;
+        self.liquid_supply = new_liquid;
+        Ok(amount)
+    }
+
     /// Mint a deterministic verified Proof-of-Pad mining payout directly into `liquid_supply`,
-    /// strictly capped at `smooth_epoch_reward(self.current_epoch)` and checked against `u64`
-    /// overflow while preserving exact conservation `circulating_supply + total_burned == total_minted`.
+    /// strictly capped at the remaining `smooth_epoch_reward(self.current_epoch)` budget for
+    /// the current epoch (M-23) while preserving exact conservation
+    /// `circulating_supply + total_burned == total_minted`.
     pub fn mint_pop_mining_payout(&mut self, requested_amount: u64) -> Result<u64, TokenomicsError> {
         let max_epoch_mint = smooth_epoch_reward(self.current_epoch);
-        if requested_amount == 0 || requested_amount > max_epoch_mint {
+        let remaining_epoch_budget = max_epoch_mint.saturating_sub(self.minted_in_current_epoch);
+        if requested_amount == 0 || requested_amount > remaining_epoch_budget {
             return Err(TokenomicsError::SupplyCapExceeded);
         }
         let new_minted = self
@@ -1008,6 +1155,9 @@ impl TokenomicsEngine {
         self.total_minted = new_minted;
         self.circulating_supply = new_circ;
         self.liquid_supply = new_liquid;
+        self.minted_in_current_epoch = self
+            .minted_in_current_epoch
+            .saturating_add(requested_amount);
         Ok(requested_amount)
     }
 
@@ -1215,7 +1365,7 @@ impl TokenomicsEngine {
         let mut total_distributed: u64 = 0;
 
         if !eligible.is_empty() {
-            let scheduled = smooth_epoch_reward(epoch);
+            let scheduled = smooth_epoch_reward(epoch).saturating_sub(self.minted_in_current_epoch);
             let remaining_u64_headroom = u64::MAX.saturating_sub(self.total_minted);
             let circ_headroom = u64::MAX.saturating_sub(self.circulating_supply);
             let fee_headroom = u64::MAX.saturating_sub(self.pending_fee_rewards);
@@ -1293,6 +1443,7 @@ impl TokenomicsEngine {
         // Reset epoch state and advance epoch counter without overflowing at u64::MAX.
         self.epoch_contributions.clear();
         self.fees_burned_in_current_epoch = 0;
+        self.minted_in_current_epoch = 0;
         for vault in self.vaults.values_mut() {
             vault.forfeited_current_epoch = false;
         }
@@ -1425,11 +1576,258 @@ impl TokenomicsEngine {
         self.vaults.get(&validator_id)
     }
 
+    pub fn vaults(&self) -> &BTreeMap<ValidatorId, ValidatorVault> {
+        &self.vaults
+    }
+
+    pub const fn minted_in_current_epoch(&self) -> u64 {
+        self.minted_in_current_epoch
+    }
+
     /// Total consensus voting power across all active bonded validators (1 per seat).
     pub fn total_voting_power(&self) -> u64 {
         self.vaults
             .values()
             .fold(0u64, |acc, v| acc.saturating_add(v.voting_power()))
+    }
+
+    /// Deterministic binary serialization of the full `TokenomicsEngine` state (H-21).
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(256 + self.vaults.len() * 64);
+        out.extend_from_slice(b"VTOK01");
+        out.extend_from_slice(&self.config.required_bond.to_le_bytes());
+        out.extend_from_slice(&self.config.fee_schedule.express_fee.to_le_bytes());
+        out.extend_from_slice(&self.config.fee_schedule.shielded_fee.to_le_bytes());
+        out.extend_from_slice(&self.config.fee_schedule.burn_bps.to_le_bytes());
+        out.extend_from_slice(&self.config.fee_schedule.shielded_beaver_triples.to_le_bytes());
+        out.extend_from_slice(&self.config.pop_policy.equal_participation_bps.to_le_bytes());
+        out.extend_from_slice(&self.config.pop_policy.min_blocks_finalized.to_le_bytes());
+        out.extend_from_slice(&self.config.pop_policy.min_pss_refreshes.to_le_bytes());
+        out.extend_from_slice(&self.config.pop_policy.pad_page_weight.to_le_bytes());
+        out.extend_from_slice(&self.config.pop_policy.beaver_triple_weight.to_le_bytes());
+        out.extend_from_slice(&self.config.pop_policy.max_entropy_score_cap.to_le_bytes());
+        out.extend_from_slice(&self.current_epoch.to_le_bytes());
+        out.extend_from_slice(&self.total_minted.to_le_bytes());
+        out.extend_from_slice(&self.total_burned.to_le_bytes());
+        out.extend_from_slice(&self.circulating_supply.to_le_bytes());
+        out.extend_from_slice(&self.liquid_supply.to_le_bytes());
+        out.extend_from_slice(&self.total_bonded.to_le_bytes());
+        out.extend_from_slice(&self.pending_fee_rewards.to_le_bytes());
+        out.extend_from_slice(&self.total_validator_rewards.to_le_bytes());
+        out.extend_from_slice(&self.fees_burned_in_current_epoch.to_le_bytes());
+        out.extend_from_slice(&self.total_fees_collected.to_le_bytes());
+        out.extend_from_slice(&self.total_fees_burned.to_le_bytes());
+        out.extend_from_slice(&self.total_fees_rewarded.to_le_bytes());
+        out.extend_from_slice(&self.total_slashed_burned.to_le_bytes());
+        out.extend_from_slice(&self.express_tx_count.to_le_bytes());
+        out.extend_from_slice(&self.shielded_tx_count.to_le_bytes());
+        out.extend_from_slice(&self.minted_in_current_epoch.to_le_bytes());
+        out.extend_from_slice(&(self.vaults.len() as u32).to_le_bytes());
+        for v in self.vaults.values() {
+            out.extend_from_slice(&v.validator_id.to_le_bytes());
+            out.extend_from_slice(&v.bond.to_le_bytes());
+            out.extend_from_slice(&v.required_bond.to_le_bytes());
+            out.extend_from_slice(&v.reward_balance.to_le_bytes());
+            let st: u8 = match v.status {
+                ValidatorStatus::Active => 0,
+                ValidatorStatus::Offline => 1,
+                ValidatorStatus::Jailed => 2,
+                ValidatorStatus::Ejected => 3,
+                ValidatorStatus::Probation => 4,
+            };
+            out.push(st);
+            out.extend_from_slice(&v.slashing_events.to_le_bytes());
+            out.extend_from_slice(&v.total_slashed.to_le_bytes());
+            out.push(u8::from(v.forfeited_current_epoch));
+            match v.unbonding_unlock_epoch {
+                Some(ep) => {
+                    out.push(1);
+                    out.extend_from_slice(&ep.to_le_bytes());
+                }
+                None => out.push(0),
+            }
+        }
+        out.extend_from_slice(&(self.epoch_contributions.len() as u32).to_le_bytes());
+        for (&vid, c) in &self.epoch_contributions {
+            out.extend_from_slice(&vid.to_le_bytes());
+            out.extend_from_slice(&c.pad_pages_supplied.to_le_bytes());
+            out.extend_from_slice(&c.beaver_triples_contributed.to_le_bytes());
+            out.extend_from_slice(&c.blocks_finalized.to_le_bytes());
+            out.extend_from_slice(&c.pss_refreshes_completed.to_le_bytes());
+        }
+        out
+    }
+
+    /// Deserialize a `TokenomicsEngine` from bytes written by [`Self::to_bytes`] and verify invariants (H-21).
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, TokenomicsError> {
+        let mut pos = 0usize;
+        let read_exact = |p: &mut usize, n: usize| -> Result<&[u8], TokenomicsError> {
+            let end = p
+                .checked_add(n)
+                .ok_or(TokenomicsError::InvalidConfig("truncated tokenomics state"))?;
+            if end > bytes.len() {
+                return Err(TokenomicsError::InvalidConfig("truncated tokenomics state"));
+            }
+            let slice = &bytes[*p..end];
+            *p = end;
+            Ok(slice)
+        };
+        let read_u64 = |p: &mut usize| -> Result<u64, TokenomicsError> {
+            let b = read_exact(p, 8)?;
+            Ok(u64::from_le_bytes(b.try_into().unwrap()))
+        };
+        let read_u32 = |p: &mut usize| -> Result<u32, TokenomicsError> {
+            let b = read_exact(p, 4)?;
+            Ok(u32::from_le_bytes(b.try_into().unwrap()))
+        };
+        let read_u16 = |p: &mut usize| -> Result<u16, TokenomicsError> {
+            let b = read_exact(p, 2)?;
+            Ok(u16::from_le_bytes(b.try_into().unwrap()))
+        };
+        let read_u8 = |p: &mut usize| -> Result<u8, TokenomicsError> {
+            Ok(read_exact(p, 1)?[0])
+        };
+
+        if read_exact(&mut pos, 6)? != b"VTOK01" {
+            return Err(TokenomicsError::InvalidConfig("invalid tokenomics magic"));
+        }
+        let required_bond = read_u64(&mut pos)?;
+        let express_fee = read_u64(&mut pos)?;
+        let shielded_fee = read_u64(&mut pos)?;
+        let burn_bps = read_u16(&mut pos)?;
+        let shielded_beaver_triples = read_u32(&mut pos)?;
+        let equal_participation_bps = read_u16(&mut pos)?;
+        let min_blocks_finalized = read_u64(&mut pos)?;
+        let min_pss_refreshes = read_u64(&mut pos)?;
+        let pad_page_weight = read_u64(&mut pos)?;
+        let beaver_triple_weight = read_u64(&mut pos)?;
+        let max_entropy_score_cap = read_u64(&mut pos)?;
+        let config = TokenomicsConfig {
+            required_bond,
+            fee_schedule: FeeSchedule {
+                express_fee,
+                shielded_fee,
+                burn_bps,
+                shielded_beaver_triples,
+            },
+            pop_policy: PopRewardPolicy {
+                equal_participation_bps,
+                min_blocks_finalized,
+                min_pss_refreshes,
+                pad_page_weight,
+                beaver_triple_weight,
+                max_entropy_score_cap,
+            },
+        };
+        config.validate()?;
+
+        let current_epoch = read_u64(&mut pos)?;
+        let total_minted = read_u64(&mut pos)?;
+        let total_burned = read_u64(&mut pos)?;
+        let circulating_supply = read_u64(&mut pos)?;
+        let liquid_supply = read_u64(&mut pos)?;
+        let total_bonded = read_u64(&mut pos)?;
+        let pending_fee_rewards = read_u64(&mut pos)?;
+        let total_validator_rewards = read_u64(&mut pos)?;
+        let fees_burned_in_current_epoch = read_u64(&mut pos)?;
+        let total_fees_collected = read_u64(&mut pos)?;
+        let total_fees_burned = read_u64(&mut pos)?;
+        let total_fees_rewarded = read_u64(&mut pos)?;
+        let total_slashed_burned = read_u64(&mut pos)?;
+        let express_tx_count = read_u64(&mut pos)?;
+        let shielded_tx_count = read_u64(&mut pos)?;
+        let minted_in_current_epoch = read_u64(&mut pos)?;
+
+        let vault_count = read_u32(&mut pos)? as usize;
+        if vault_count > 100_000 {
+            return Err(TokenomicsError::InvalidConfig("vault count exceeds limit"));
+        }
+        let mut vaults = BTreeMap::new();
+        for _ in 0..vault_count {
+            let validator_id = read_u64(&mut pos)?;
+            let bond = read_u64(&mut pos)?;
+            let v_req = read_u64(&mut pos)?;
+            let reward_balance = read_u64(&mut pos)?;
+            let status = match read_u8(&mut pos)? {
+                0 => ValidatorStatus::Active,
+                1 => ValidatorStatus::Offline,
+                2 => ValidatorStatus::Jailed,
+                3 => ValidatorStatus::Ejected,
+                4 => ValidatorStatus::Probation,
+                _ => return Err(TokenomicsError::InvalidConfig("invalid validator status")),
+            };
+            let slashing_events = read_u32(&mut pos)?;
+            let total_slashed = read_u64(&mut pos)?;
+            let forfeited_current_epoch = read_u8(&mut pos)? != 0;
+            let unbonding_unlock_epoch = match read_u8(&mut pos)? {
+                0 => None,
+                1 => Some(read_u64(&mut pos)?),
+                _ => return Err(TokenomicsError::InvalidConfig("invalid unbonding tag")),
+            };
+            vaults.insert(
+                validator_id,
+                ValidatorVault {
+                    validator_id,
+                    bond,
+                    required_bond: v_req,
+                    reward_balance,
+                    status,
+                    slashing_events,
+                    total_slashed,
+                    forfeited_current_epoch,
+                    unbonding_unlock_epoch,
+                },
+            );
+        }
+
+        let contrib_count = read_u32(&mut pos)? as usize;
+        if contrib_count > 100_000 {
+            return Err(TokenomicsError::InvalidConfig("contrib count exceeds limit"));
+        }
+        let mut epoch_contributions = BTreeMap::new();
+        for _ in 0..contrib_count {
+            let vid = read_u64(&mut pos)?;
+            let pad_pages_supplied = read_u64(&mut pos)?;
+            let beaver_triples_contributed = read_u64(&mut pos)?;
+            let blocks_finalized = read_u64(&mut pos)?;
+            let pss_refreshes_completed = read_u64(&mut pos)?;
+            epoch_contributions.insert(
+                vid,
+                EpochContribution {
+                    pad_pages_supplied,
+                    beaver_triples_contributed,
+                    blocks_finalized,
+                    pss_refreshes_completed,
+                },
+            );
+        }
+
+        if pos != bytes.len() {
+            return Err(TokenomicsError::InvalidConfig("trailing bytes in tokenomics state"));
+        }
+        let engine = Self {
+            config,
+            current_epoch,
+            total_minted,
+            total_burned,
+            circulating_supply,
+            liquid_supply,
+            total_bonded,
+            pending_fee_rewards,
+            total_validator_rewards,
+            fees_burned_in_current_epoch,
+            total_fees_collected,
+            total_fees_burned,
+            total_fees_rewarded,
+            total_slashed_burned,
+            express_tx_count,
+            shielded_tx_count,
+            minted_in_current_epoch,
+            vaults,
+            epoch_contributions,
+        };
+        engine.check_invariants()?;
+        Ok(engine)
     }
 }
 
@@ -1729,12 +2127,16 @@ impl NetworkDifficultyController {
         let mut sum_difficulties: u128 = 0;
         let mut sum_weights: u128 = 0;
 
+        // H-18: Track a monotonic running max_seen_timestamp baseline across the LWMA window so
+        // oscillating timestamps [T, T+60, T+1, T+61, ...] cannot pull prev_t backward and
+        // collapse difficulty down to 1!
+        let mut prev_t = self.timestamps[0];
         for i in 1..len {
-            let prev_t = self.timestamps[i - 1];
-            let cur_t = self.timestamps[i];
-            // Clamp solve time to [1, 6 * T]: defeats negative and huge future timestamp warps.
+            let cur_t = self.timestamps[i].max(prev_t);
+            // Clamp solve time to [1, 6 * T]: defeats negative, oscillating, and future warps.
             let raw_dt = cur_t.saturating_sub(prev_t);
             let clamped_dt = raw_dt.clamp(1, max_dt);
+            prev_t = cur_t;
             let w = i as u128;
             weighted_solvetimes =
                 weighted_solvetimes.saturating_add(w.saturating_mul(clamped_dt as u128));
@@ -1767,6 +2169,61 @@ impl NetworkDifficultyController {
             digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
         ]);
         top64 <= target
+    }
+
+    /// Deterministic binary serialization of the LWMA-1 controller (H-21).
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(48 + self.timestamps.len() * 16);
+        out.extend_from_slice(b"VDIF01");
+        out.extend_from_slice(&(self.window as u32).to_le_bytes());
+        out.extend_from_slice(&self.target_interval_secs.to_le_bytes());
+        out.extend_from_slice(&self.min_difficulty.to_le_bytes());
+        out.extend_from_slice(&self.max_difficulty.to_le_bytes());
+        out.extend_from_slice(&self.current_difficulty.to_le_bytes());
+        let len = self.timestamps.len().min(self.difficulties.len()) as u32;
+        out.extend_from_slice(&len.to_le_bytes());
+        for i in 0..(len as usize) {
+            out.extend_from_slice(&self.timestamps[i].to_le_bytes());
+            out.extend_from_slice(&self.difficulties[i].to_le_bytes());
+        }
+        out
+    }
+
+    /// Deserialize a `NetworkDifficultyController` from [`Self::to_bytes`] (H-21).
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, TokenomicsError> {
+        if bytes.len() < 46 || &bytes[0..6] != b"VDIF01" {
+            return Err(TokenomicsError::InvalidConfig("invalid difficulty controller bytes"));
+        }
+        let window = (u32::from_le_bytes(bytes[6..10].try_into().unwrap()) as usize).clamp(2, 1_024);
+        let target = u64::from_le_bytes(bytes[10..18].try_into().unwrap()).max(1);
+        let min_d = u64::from_le_bytes(bytes[18..26].try_into().unwrap()).max(MIN_NETWORK_DIFFICULTY);
+        let max_d = u64::from_le_bytes(bytes[26..34].try_into().unwrap())
+            .clamp(min_d, MAX_NETWORK_DIFFICULTY);
+        let cur_d = u64::from_le_bytes(bytes[34..42].try_into().unwrap()).clamp(min_d, max_d);
+        let len = u32::from_le_bytes(bytes[42..46].try_into().unwrap()) as usize;
+        if len > window + 1 || bytes.len() != 46 + len * 16 {
+            return Err(TokenomicsError::InvalidConfig("invalid difficulty sample length"));
+        }
+        let mut timestamps = VecDeque::with_capacity(window + 1);
+        let mut difficulties = VecDeque::with_capacity(window + 1);
+        let mut pos = 46;
+        for _ in 0..len {
+            let t = u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap());
+            let d = u64::from_le_bytes(bytes[pos + 8..pos + 16].try_into().unwrap())
+                .clamp(min_d, max_d);
+            pos += 16;
+            timestamps.push_back(t);
+            difficulties.push_back(d);
+        }
+        Ok(Self {
+            window,
+            target_interval_secs: target,
+            min_difficulty: min_d,
+            max_difficulty: max_d,
+            current_difficulty: cur_d,
+            timestamps,
+            difficulties,
+        })
     }
 }
 
@@ -2419,5 +2876,85 @@ mod tests {
         assert!(NetworkDifficultyController::meets_target(&max_digest, 1));
         assert!(!NetworkDifficultyController::meets_target(&max_digest, 2));
         assert!(!NetworkDifficultyController::meets_target(&max_digest, 16));
+    }
+
+    #[test]
+    fn test_h18_lwma1_timestamp_oscillation_cannot_collapse_difficulty() {
+        let mut ctrl = NetworkDifficultyController::new(20, 10, 1_000);
+        let base = 1_700_000_000u64;
+        ctrl.record_solve(base);
+        // Classic LWMA-1 oscillation attack: [T, T+60, T+1, T+61, T+2, T+62, ...]
+        // Without a monotonic max_seen_timestamp baseline, difficulty collapses to 1.
+        for k in 0..40u64 {
+            let ts = if k % 2 == 0 { base + 60 + (k / 2) } else { base + 1 + (k / 2) };
+            ctrl.record_solve(ts);
+        }
+        assert!(
+            ctrl.current_difficulty() >= 1_000,
+            "H-18: oscillating timestamps must NOT collapse difficulty (got {})",
+            ctrl.current_difficulty()
+        );
+        // Serialization roundtrip check
+        let encoded = ctrl.to_bytes();
+        let decoded = NetworkDifficultyController::from_bytes(&encoded).unwrap();
+        assert_eq!(ctrl, decoded);
+    }
+
+    #[test]
+    fn test_m23_and_h23_epoch_mint_cap_probation_and_roundtrip() {
+        let mut engine = TokenomicsEngine::with_defaults();
+        engine.mint_genesis_supply(50_000 * VERN_PER_VRNM).unwrap();
+
+        // H-23: Probation validator has 0 voting power and earns 0 epoch rewards.
+        engine.register_validator(1, DEFAULT_REQUIRED_BOND).unwrap();
+        engine.register_validator_probation(2, DEFAULT_REQUIRED_BOND).unwrap();
+        assert_eq!(engine.vault(2).unwrap().status, ValidatorStatus::Probation);
+        assert_eq!(engine.vault(2).unwrap().voting_power(), 0);
+        assert_eq!(engine.total_voting_power(), 1);
+
+        // M-23: Cumulative mint_pop_mining_payout in an epoch cannot exceed smooth_epoch_reward(0).
+        let cap = smooth_epoch_reward(0);
+        engine.mint_pop_mining_payout(cap / 2).unwrap();
+        assert!(engine.mint_pop_mining_payout(cap / 2 + 1).is_err());
+        engine.mint_pop_mining_payout(cap - cap / 2).unwrap();
+        assert!(engine.mint_pop_mining_payout(1).is_err());
+
+        // settle_epoch must NOT mint additional subsidy once epoch budget is already spent.
+        engine
+            .record_contribution(
+                1,
+                EpochContribution {
+                    pad_pages_supplied: 10,
+                    beaver_triples_contributed: 10,
+                    blocks_finalized: 5,
+                    pss_refreshes_completed: 2,
+                },
+            )
+            .unwrap();
+        engine
+            .record_contribution(
+                2,
+                EpochContribution {
+                    pad_pages_supplied: 10,
+                    beaver_triples_contributed: 10,
+                    blocks_finalized: 5,
+                    pss_refreshes_completed: 2,
+                },
+            )
+            .unwrap();
+        let settlement = engine.settle_epoch();
+        assert_eq!(settlement.subsidy_minted, 0);
+        assert_eq!(settlement.payouts.len(), 1);
+        assert_eq!(settlement.payouts[0].validator_id, 1);
+
+        // Promote validator 2 and verify serialization roundtrip.
+        engine.promote_validator_from_probation(2).unwrap();
+        assert_eq!(engine.total_voting_power(), 2);
+        let bytes = engine.to_bytes();
+        let restored = TokenomicsEngine::from_bytes(&bytes).unwrap();
+        assert_eq!(restored.current_epoch(), engine.current_epoch());
+        assert_eq!(restored.total_voting_power(), 2);
+        assert_eq!(restored.total_minted(), engine.total_minted());
+        restored.check_invariants().unwrap();
     }
 }

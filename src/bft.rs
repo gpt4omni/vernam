@@ -20,12 +20,13 @@ use crate::safety_finality::{
 /// Fixed byte length of a serialized [`BinaryTx`].
 pub const BINARY_TX_SIZE: usize = 32;
 
-/// Fixed plaintext payload size for every BFT control/vote wire frame.
-pub const WIRE_PAYLOAD_LEN: usize = 64;
+/// Fixed plaintext payload size for every BFT control/vote wire frame (96 B carrying full
+/// 32-byte `locked_content_digest` on `ViewChange`, H-11).
+pub const WIRE_PAYLOAD_LEN: usize = 96;
 
 /// Fixed wire size of an OTP-encrypted, Carter-Wegman-authenticated [`WireFrame`]:
-/// `slot_id (8) + from (4) + to (4) + ciphertext (64) + tag (16) = 96 bytes`.
-pub const WIRE_FRAME_LEN: usize = 96;
+/// `slot_id (8) + from (4) + to (4) + ciphertext (96) + tag (16) = 128 bytes`.
+pub const WIRE_FRAME_LEN: usize = 128;
 
 /// Default maximum number of [`BinaryTx`] transactions packed into a single [`TxBatchBlock`].
 pub const DEFAULT_MAX_BATCH_TXS: usize = 1_000;
@@ -306,19 +307,19 @@ pub struct WireFrame {
 }
 
 impl WireFrame {
-    /// Zero-allocation serialization into a fixed 96-byte wire buffer.
+    /// Zero-allocation serialization into a fixed 128-byte wire buffer.
     #[inline]
     pub fn to_bytes(&self) -> [u8; WIRE_FRAME_LEN] {
         let mut out = [0u8; WIRE_FRAME_LEN];
         out[0..8].copy_from_slice(&self.slot_id.to_le_bytes());
         out[8..12].copy_from_slice(&self.from.to_le_bytes());
         out[12..16].copy_from_slice(&self.to.to_le_bytes());
-        out[16..80].copy_from_slice(&self.ciphertext);
-        out[80..96].copy_from_slice(&self.tag);
+        out[16..16 + WIRE_PAYLOAD_LEN].copy_from_slice(&self.ciphertext);
+        out[16 + WIRE_PAYLOAD_LEN..WIRE_FRAME_LEN].copy_from_slice(&self.tag);
         out
     }
 
-    /// Zero-allocation deserialization from a fixed 96-byte wire buffer.
+    /// Zero-allocation deserialization from a fixed 128-byte wire buffer.
     #[inline]
     pub fn from_bytes(bytes: &[u8; WIRE_FRAME_LEN]) -> Self {
         let mut slot_b = [0u8; 8];
@@ -330,8 +331,8 @@ impl WireFrame {
         slot_b.copy_from_slice(&bytes[0..8]);
         from_b.copy_from_slice(&bytes[8..12]);
         to_b.copy_from_slice(&bytes[12..16]);
-        ciphertext.copy_from_slice(&bytes[16..80]);
-        tag.copy_from_slice(&bytes[80..96]);
+        ciphertext.copy_from_slice(&bytes[16..16 + WIRE_PAYLOAD_LEN]);
+        tag.copy_from_slice(&bytes[16 + WIRE_PAYLOAD_LEN..WIRE_FRAME_LEN]);
 
         Self {
             slot_id: u64::from_le_bytes(slot_b),
@@ -343,12 +344,12 @@ impl WireFrame {
     }
 
     #[inline]
-    fn authenticated_header_and_ct(&self) -> [u8; 80] {
-        let mut buf = [0u8; 80];
+    fn authenticated_header_and_ct(&self) -> [u8; 16 + WIRE_PAYLOAD_LEN] {
+        let mut buf = [0u8; 16 + WIRE_PAYLOAD_LEN];
         buf[0..8].copy_from_slice(&self.slot_id.to_le_bytes());
         buf[8..12].copy_from_slice(&self.from.to_le_bytes());
         buf[12..16].copy_from_slice(&self.to.to_le_bytes());
-        buf[16..80].copy_from_slice(&self.ciphertext);
+        buf[16..16 + WIRE_PAYLOAD_LEN].copy_from_slice(&self.ciphertext);
         buf
     }
 }
@@ -727,6 +728,30 @@ impl TxBatchBlock {
         )
     }
 
+    /// Compute the single-use Carter-Wegman integrity tag binding `prev_tag`, `height`, `view`,
+    /// `leader_id`, and `txs` (L-14: leader-bound seal prevents cross-leader/cross-view tag aliasing).
+    pub fn compute_chain_tag_bound(
+        prev_tag: &[u8; 16],
+        height: u64,
+        view: u64,
+        leader_id: u32,
+        txs: &[BinaryTx],
+        seal_key: CwKey,
+    ) -> [u8; 16] {
+        let mut hasher = CwHasher::new(seal_key.r);
+        hasher.update(prev_tag);
+        hasher.update(&height.to_le_bytes());
+        hasher.update(&view.to_le_bytes());
+        hasher.update(&leader_id.to_le_bytes());
+        for tx in txs {
+            let raw = tx.to_bytes();
+            hasher.update(&raw);
+        }
+        let s = seal_key.s;
+        drop(seal_key);
+        hasher.finalize(s)
+    }
+
     /// Seal a batch with an explicit maximum transaction count.
     pub fn seal_with_limit(
         height: u64,
@@ -744,7 +769,7 @@ impl TxBatchBlock {
                 max: max_batch_txs,
             });
         }
-        let block_tag = Self::compute_chain_tag(&prev_tag, height, &txs, seal_key);
+        let block_tag = Self::compute_chain_tag_bound(&prev_tag, height, view, leader_id, &txs, seal_key);
         Ok(Self {
             height,
             view,
@@ -755,10 +780,17 @@ impl TxBatchBlock {
         })
     }
 
-    /// Verify the block's single-use Carter-Wegman chain integrity seal in constant time,
+    /// Verify the block's single-use leader-bound Carter-Wegman chain integrity seal in constant time,
     /// consuming and zeroizing `seal_key`.
     pub fn verify_seal(&self, seal_key: CwKey) -> bool {
-        let computed = Self::compute_chain_tag(&self.prev_tag, self.height, &self.txs, seal_key);
+        let computed = Self::compute_chain_tag_bound(
+            &self.prev_tag,
+            self.height,
+            self.view,
+            self.leader_id,
+            &self.txs,
+            seal_key,
+        );
         ct_eq_16(&computed, &self.block_tag)
     }
 
@@ -838,6 +870,8 @@ pub struct LedgerState {
     pub height: u64,
     pub tip_tag: [u8; 16],
     pub balances: BTreeMap<u32, u64>,
+    /// Canonical mapping from `account_id` -> owner public key bytes (`H-15` sender binding).
+    pub account_pubkeys: BTreeMap<u32, Vec<u8>>,
     pub used_pages: HashSet<(u32, u64)>,
     pub used_nonces: HashSet<(u32, u64)>,
 }
@@ -849,9 +883,20 @@ impl LedgerState {
             height: 0,
             tip_tag: GENESIS_TAG,
             balances: initial_balances,
+            account_pubkeys: BTreeMap::new(),
             used_pages: HashSet::new(),
             used_nonces: HashSet::new(),
         }
+    }
+
+    /// Bind an `account_id` to its cryptographic public key bytes (`H-15`).
+    pub fn register_account_pubkey(&mut self, account_id: u32, pk: Vec<u8>) {
+        self.account_pubkeys.insert(account_id, pk);
+    }
+
+    /// Look up the registered cryptographic public key bytes for `account_id` (`H-15`).
+    pub fn account_pubkey(&self, account_id: u32) -> Option<&[u8]> {
+        self.account_pubkeys.get(&account_id).map(Vec::as_slice)
     }
 
     /// Return an account's current VRNM balance (0 if absent).
@@ -1063,7 +1108,7 @@ impl MsgKind {
     }
 }
 
-/// Fixed 64-byte consensus vote / certificate payload transmitted inside a 96-byte [`WireFrame`].
+/// Fixed 96-byte consensus vote / certificate payload transmitted inside a 128-byte [`WireFrame`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConsensusVote {
     pub kind: MsgKind,
@@ -1075,15 +1120,19 @@ pub struct ConsensusVote {
     pub tx_count: u32,
     /// For `MsgKind::ViewChange`: optional highest locked view (`block_tag` holds locked tag).
     pub locked_view: Option<u64>,
+    /// For `MsgKind::ViewChange`: view-independent SHA3-256 content digest of the locked block
+    /// so `locked_content_digest` advances atomically with `locked_view` across ViewChanges (H-11).
+    pub locked_content_digest: Option<[u8; 32]>,
 }
 
 impl ConsensusVote {
-    /// Zero-allocation serialization into a fixed 64-byte wire payload.
+    /// Zero-allocation serialization into a fixed 96-byte wire payload.
     pub fn to_payload(&self) -> [u8; WIRE_PAYLOAD_LEN] {
         let mut buf = [0u8; WIRE_PAYLOAD_LEN];
         buf[0] = self.kind as u8;
         buf[1] = u8::from(self.locked_view.is_some());
-        // bytes 2..4 reserved zero
+        buf[2] = u8::from(self.locked_content_digest.is_some());
+        // byte 3 reserved zero
         buf[4..8].copy_from_slice(&self.voter_id.to_le_bytes());
         buf[8..16].copy_from_slice(&self.height.to_le_bytes());
         buf[16..24].copy_from_slice(&self.view.to_le_bytes());
@@ -1094,13 +1143,17 @@ impl ConsensusVote {
         } else {
             buf[56..60].copy_from_slice(&self.tx_count.to_le_bytes());
         }
+        if let Some(digest) = self.locked_content_digest {
+            buf[64..96].copy_from_slice(&digest);
+        }
         buf
     }
 
-    /// Zero-allocation deserialization from a fixed 64-byte wire payload.
+    /// Zero-allocation deserialization from a fixed 96-byte wire payload.
     pub fn from_payload(buf: &[u8; WIRE_PAYLOAD_LEN]) -> Result<Self, BftError> {
         let kind = MsgKind::from_u8(buf[0])?;
         let has_lock = buf[1] != 0;
+        let has_digest = buf[2] != 0;
         let voter_id = u32::from_le_bytes(buf[4..8].try_into().unwrap());
         let height = u64::from_le_bytes(buf[8..16].try_into().unwrap());
         let view = u64::from_le_bytes(buf[16..24].try_into().unwrap());
@@ -1114,6 +1167,13 @@ impl ConsensusVote {
         } else {
             (u32::from_le_bytes(buf[56..60].try_into().unwrap()), None)
         };
+        let locked_content_digest = if has_digest {
+            let mut d = [0u8; 32];
+            d.copy_from_slice(&buf[64..96]);
+            Some(d)
+        } else {
+            None
+        };
 
         Ok(Self {
             kind,
@@ -1124,6 +1184,7 @@ impl ConsensusVote {
             prev_tag,
             tx_count,
             locked_view,
+            locked_content_digest,
         })
     }
 }
@@ -1156,6 +1217,8 @@ pub struct BftEquivocationRecord {
     pub tag_b: [u8; 16],
 }
 
+type ViewChangeLock = (u64, [u8; 16], Option<[u8; 32]>);
+
 /// Transient state held by a validator during a single `(height, view)` BFT round.
 #[derive(Default)]
 struct RoundState {
@@ -1165,7 +1228,7 @@ struct RoundState {
     commit_votes: BTreeMap<[u8; 16], BTreeSet<u32>>,
     commit_voter_tag: BTreeMap<u32, [u8; 16]>,
     prepared_tag: Option<[u8; 16]>,
-    view_change_votes: BTreeMap<u64, BTreeMap<u32, Option<(u64, [u8; 16])>>>,
+    view_change_votes: BTreeMap<u64, BTreeMap<u32, Option<ViewChangeLock>>>,
 }
 
 impl RoundState {
@@ -1191,13 +1254,17 @@ pub struct BftValidator {
     pub locked_view: Option<u64>,
     /// Block integrity tag locked at `locked_view` (preserved safely across `ViewChange`s).
     pub locked_block_tag: Option<[u8; 16]>,
-    /// View-independent content digest of the locked prepared block (enforced on `view > lv`, H-24).
+    /// View-independent content digest of the locked prepared block (enforced on `view > lv`, H-11).
     pub locked_content_digest: Option<[u8; 32]>,
     pub ledger: LedgerState,
     pub committed_blocks: BTreeMap<u64, TxBatchBlock>,
     pub certificates: BTreeMap<u64, BlockCertificate>,
     /// Cryptographic equivocation records detected during Prepare/Commit rounds.
     pub detected_equivocations: Vec<BftEquivocationRecord>,
+    /// Cache of `(height, view) -> block_tag` seals already verified during `on_pre_prepare` so
+    /// a validator that drops offline before Commit can still rejoin via `sync_validator_from_quorum`
+    /// after its single-use `seal_deck` key was consumed (M-14).
+    verified_seals: BTreeMap<(u64, u64), [u8; 16]>,
     outbound_links: BTreeMap<u32, OtpLinkDeck>,
     inbound_links: BTreeMap<u32, OtpLinkDeck>,
     seal_deck: BlockSealDeck,
@@ -1362,6 +1429,7 @@ impl BftValidator {
             prev_tag: block.prev_tag,
             tx_count: block.txs.len() as u32,
             locked_view: None,
+            locked_content_digest: None,
         };
         let prepare_vote = ConsensusVote {
             kind: MsgKind::Prepare,
@@ -1371,6 +1439,93 @@ impl BftValidator {
         let pre_prepare_frames = self.broadcast_vote(online_peers, &pre_prepare_vote)?;
         let prepare_frames = self.broadcast_vote(online_peers, &prepare_vote)?;
         Ok((block, pre_prepare_frames, prepare_frames))
+    }
+
+    /// Independently verify every transaction's cryptographic signature AND `tx.sender_id -> pk`
+    /// ownership binding inside a validator before voting `Prepare` (H-15).
+    pub fn verify_batch_tx_auth(
+        &self,
+        txs: &[BinaryTx],
+        auth_proofs: &[(&[u8], &[u8])],
+        verifier: &dyn TxAuthVerifier,
+        spent_nullifiers: &BTreeSet<Digest32>,
+    ) -> Result<Vec<Digest32>, BftError> {
+        if txs.len() != auth_proofs.len() {
+            return Err(BftError::InvalidEncoding(
+                "auth_proofs length must match txs length",
+            ));
+        }
+        let mut staged_nullifiers: Vec<Digest32> = Vec::with_capacity(txs.len());
+        let mut batch_seen: BTreeSet<Digest32> = BTreeSet::new();
+        let mut batch_bindings: BTreeMap<u32, &[u8]> = BTreeMap::new();
+
+        for (idx, (tx, &(pk, sig))) in txs.iter().zip(auth_proofs.iter()).enumerate() {
+            // H-15: Enforce cryptographic binding between `tx.sender_id` and signer `pk`!
+            if let Some(expected_pk) = self.ledger.account_pubkey(tx.sender_id) {
+                if !crate::ct_hardening::ct_eq_bytes(expected_pk, pk) {
+                    return Err(BftError::InvalidTransaction {
+                        index: idx,
+                        reason: "signer public key does not match registered tx.sender_id owner",
+                    });
+                }
+            } else {
+                // Reject if `pk` is already bound to a DIFFERENT account_id (prevents draining victim accounts!).
+                if self
+                    .ledger
+                    .account_pubkeys
+                    .iter()
+                    .any(|(&other_id, other_pk)| {
+                        other_id != tx.sender_id
+                            && crate::ct_hardening::ct_eq_bytes(other_pk, pk)
+                    })
+                {
+                    return Err(BftError::InvalidTransaction {
+                        index: idx,
+                        reason: "signer public key belongs to a different account_id",
+                    });
+                }
+                if let Some(&prev_pk) = batch_bindings.get(&tx.sender_id)
+                    && !crate::ct_hardening::ct_eq_bytes(prev_pk, pk)
+                {
+                    return Err(BftError::InvalidTransaction {
+                        index: idx,
+                        reason: "conflicting signer public keys for same tx.sender_id in batch",
+                    });
+                }
+                batch_bindings.insert(tx.sender_id, pk);
+            }
+
+            let raw = tx.to_bytes();
+            let nullifier = verifier.verify_tx_auth(&raw, pk, sig).map_err(|_| {
+                BftError::InvalidTransaction {
+                    index: idx,
+                    reason: "sender cryptographic auth verification failed",
+                }
+            })?;
+            if spent_nullifiers.contains(&nullifier) || !batch_seen.insert(nullifier) {
+                return Err(BftError::InvalidTransaction {
+                    index: idx,
+                    reason: "duplicate transaction auth nullifier (replay)",
+                });
+            }
+            staged_nullifiers.push(nullifier);
+        }
+        Ok(staged_nullifiers)
+    }
+
+    /// **Phase 0 (Follower, Authenticated):** Verify `PrePrepare` frame + block seal + per-tx
+    /// cryptographic sender auth (`H-15`) BEFORE casting a `Prepare` vote!
+    pub fn on_pre_prepare_authenticated(
+        &mut self,
+        frame: &WireFrame,
+        block: TxBatchBlock,
+        auth_proofs: &[(&[u8], &[u8])],
+        verifier: &dyn TxAuthVerifier,
+        spent_nullifiers: &BTreeSet<Digest32>,
+        online_peers: &[u32],
+    ) -> Result<Vec<WireFrame>, BftError> {
+        self.verify_batch_tx_auth(&block.txs, auth_proofs, verifier, spent_nullifiers)?;
+        self.on_pre_prepare(frame, block, online_peers)
     }
 
     /// **Phase 0 (Follower):** Verify an incoming `PrePrepare` frame + `TxBatchBlock` from the
@@ -1421,7 +1576,7 @@ impl BftValidator {
             });
         }
 
-        // BFT Safety lock rule (H-24): never accept a PrePrepare at or below an already-locked
+        // BFT Safety lock rule (H-11 / H-24): never accept a PrePrepare at or below an already-locked
         // view, AND for `view > lv`, enforce exact content digest match against any locked block!
         if self.locked_view.is_some_and(|lv| view <= lv) {
             return Err(BftError::ConflictingPrePrepare { height, view });
@@ -1444,6 +1599,9 @@ impl BftValidator {
         if !block.verify_seal(seal_key) {
             return Err(BftError::InvalidBlockSeal { height, view });
         }
+        // M-14: Cache verified (height, view) -> block_tag seal so offline-before-commit rejoin
+        // succeeds in `sync_validator_from_quorum` without MissingBlockSealKey!
+        self.verified_seals.insert((height, view), block.block_tag);
 
         self.ledger.validate_batch_readonly(&block)?;
 
@@ -1452,8 +1610,6 @@ impl BftValidator {
         let tx_count = block.txs.len() as u32;
 
         self.round.proposed_block = Some(block);
-        // Record leader's implicit PrePrepare support? No — leader sends an explicit Prepare frame
-        // so every Prepare vote is uniformly authenticated over pairwise OTP+CW links.
         self.round
             .prepare_votes
             .entry(block_tag)
@@ -1470,6 +1626,7 @@ impl BftValidator {
             prev_tag,
             tx_count,
             locked_view: None,
+            locked_content_digest: None,
         };
         self.broadcast_vote(online_peers, &prepare_vote)
     }
@@ -1596,6 +1753,7 @@ impl BftValidator {
             prev_tag,
             tx_count,
             locked_view: None,
+            locked_content_digest: None,
         };
         self.broadcast_vote(online_peers, &commit_vote)
     }
@@ -1730,6 +1888,7 @@ impl BftValidator {
         };
         self.committed_blocks.insert(block.height, block);
         self.certificates.insert(cert.height, cert.clone());
+        self.verified_seals.retain(|&(h, _), _| h > self.ledger.height);
         self.current_view = 0;
         self.locked_view = None;
         self.locked_block_tag = None;
@@ -1740,7 +1899,8 @@ impl BftValidator {
     }
 
     /// Broadcast an authenticated `ViewChange` vote for `target_view` (`> self.current_view`)
-    /// carrying any locked `(locked_view, locked_block_tag)` to all `online_peers`.
+    /// carrying any locked `(locked_view, locked_block_tag, locked_content_digest)` to all
+    /// `online_peers` (H-11).
     pub fn start_view_change(
         &mut self,
         target_view: u64,
@@ -1755,7 +1915,7 @@ impl BftValidator {
             ));
         }
         let my_lock = match (self.locked_view, self.locked_block_tag) {
-            (Some(lv), Some(lt)) => Some((lv, lt)),
+            (Some(lv), Some(lt)) => Some((lv, lt, self.locked_content_digest)),
             _ => None,
         };
         self.round
@@ -1769,10 +1929,11 @@ impl BftValidator {
             voter_id: self.id,
             height: self.next_height(),
             view: target_view,
-            block_tag: my_lock.map(|(_, t)| t).unwrap_or(GENESIS_TAG),
+            block_tag: my_lock.map(|(_, t, _)| t).unwrap_or(GENESIS_TAG),
             prev_tag: self.ledger.tip_tag,
             tx_count: 0,
-            locked_view: my_lock.map(|(v, _)| v),
+            locked_view: my_lock.map(|(v, _, _)| v),
+            locked_content_digest: my_lock.and_then(|(_, _, d)| d),
         };
         self.broadcast_vote(online_peers, &vote)
     }
@@ -1792,7 +1953,9 @@ impl BftValidator {
         {
             return Err(BftError::InvalidEncoding("mismatched ViewChange vote"));
         }
-        let lock = vote.locked_view.map(|lv| (lv, vote.block_tag));
+        let lock = vote
+            .locked_view
+            .map(|lv| (lv, vote.block_tag, vote.locked_content_digest));
         let entry = self.round.view_change_votes.entry(vote.view).or_default();
         if let Some(existing) = entry.get(&vote.voter_id) {
             if *existing != lock {
@@ -1807,7 +1970,8 @@ impl BftValidator {
     }
 
     /// Advance to `target_view` (`> self.current_view`) if `>= 2f + 1` equal `ViewChange` votes
-    /// have been verified, preserving the highest-view lock across the view transition.
+    /// have been verified, preserving `(locked_view, locked_block_tag, locked_content_digest)`
+    /// atomically across the view transition (H-11).
     pub fn try_complete_view_change(&mut self, target_view: u64) -> Result<(), BftError> {
         if target_view <= self.current_view {
             return Err(BftError::InvalidEncoding(
@@ -1825,21 +1989,21 @@ impl BftValidator {
                 quorum: self.config.quorum(),
             });
         }
-        // Preserve highest-view lock strictly below target_view ONLY when attested by >= f + 1
-        // distinct validators in the ViewChange quorum (proving >= 1 honest validator locked it,
-        // preventing a single Byzantine peer from injecting a forged higher lock, H-24).
+        // Preserve highest-view lock strictly below target_view attested by >= f + 1 distinct
+        // validators in the ViewChange quorum, updating `locked_content_digest` atomically (H-11)!
         let min_honest_attestations = self.config.max_faults() + 1;
         if let Some(map) = votes {
-            let mut lock_counts: BTreeMap<(u64, [u8; 16]), usize> = BTreeMap::new();
+            let mut lock_counts: BTreeMap<ViewChangeLock, usize> = BTreeMap::new();
             for lock in map.values().flatten() {
                 if lock.0 < target_view {
                     *lock_counts.entry(*lock).or_insert(0) += 1;
                 }
             }
-            for ((lv, tag), cnt) in lock_counts {
+            for ((lv, tag, digest_opt), cnt) in lock_counts {
                 if cnt >= min_honest_attestations && self.locked_view.is_none_or(|cur| lv > cur) {
                     self.locked_view = Some(lv);
                     self.locked_block_tag = Some(tag);
+                    self.locked_content_digest = digest_opt;
                 }
             }
         }
@@ -1875,6 +2039,7 @@ impl BftValidator {
             prev_tag: cert.prev_tag,
             tx_count: cert.tx_count,
             locked_view: None,
+            locked_content_digest: None,
         };
         let frame = self.send_vote_frame(target_id, &vote)?;
         Ok(Some(frame))
@@ -2019,16 +2184,25 @@ pub fn sync_validator_from_quorum(
             return Err(BftError::SyncBlockUnavailable { height: h });
         };
 
-        let seal_key = validators[idx].seal_deck.take_key(h, cert_view)?;
-        if !block.verify_seal(seal_key) {
-            return Err(BftError::InvalidBlockSeal {
-                height: h,
-                view: cert_view,
-            });
+        // M-14: If this validator already verified the block seal during `on_pre_prepare` before
+        // going offline, accept the cached verified seal instead of failing MissingBlockSealKey!
+        let already_verified = validators[idx]
+            .verified_seals
+            .get(&(h, cert_view))
+            .is_some_and(|cached_tag| ct_eq_16(cached_tag, &block.block_tag));
+        if !already_verified {
+            let seal_key = validators[idx].seal_deck.take_key(h, cert_view)?;
+            if !block.verify_seal(seal_key) {
+                return Err(BftError::InvalidBlockSeal {
+                    height: h,
+                    view: cert_view,
+                });
+            }
         }
 
         // Step 5: Atomically apply the verified block and store the quorum certificate.
         validators[idx].ledger.apply_committed_block(&block)?;
+        validators[idx].verified_seals.retain(|&(sh, _), _| sh > h);
         let cert = BlockCertificate {
             height: block.height,
             view: block.view,
@@ -2104,6 +2278,7 @@ impl BftCluster {
                 committed_blocks: BTreeMap::new(),
                 certificates: BTreeMap::new(),
                 detected_equivocations: Vec::new(),
+                verified_seals: BTreeMap::new(),
                 outbound_links,
                 inbound_links,
                 seal_deck,
@@ -2324,12 +2499,17 @@ impl BftCluster {
         Ok(last_cert.expect("quorum >= 3 implies at least one online validator"))
     }
 
+    /// Register an `account_id -> pk` cryptographic ownership binding across all validators (H-15).
+    pub fn register_account_pubkey(&mut self, account_id: u32, pk: Vec<u8>) {
+        for v in &mut self.validators {
+            v.ledger.register_account_pubkey(account_id, pk.clone());
+        }
+    }
+
     /// Authenticate EVERY transaction in `txs` against a pluggable sender verifier
-    /// (`TxAuthVerifier` — offline hash-OTS, split-verifier IT USS, or Hybrid-Dual) AND enforce
-    /// nullifier-based anti-replay BEFORE proposing the batch to BFT consensus.
-    ///
-    /// Guarantees that even a malicious proposer cannot inject unsigned/forged/replayed transfers
-    /// into a committed BFT block.
+    /// (`TxAuthVerifier` - offline hash-OTS, split-verifier IT USS, or Hybrid-Dual), enforce
+    /// `tx.sender_id -> pk` ownership binding AND per-follower verification inside
+    /// `on_pre_prepare_authenticated`, and enforce nullifier anti-replay (H-15).
     pub fn propose_and_finalize_authenticated_batch(
         &mut self,
         txs: Vec<BinaryTx>,
@@ -2337,36 +2517,88 @@ impl BftCluster {
         verifier: &dyn TxAuthVerifier,
         spent_nullifiers: &mut BTreeSet<Digest32>,
     ) -> Result<BlockCertificate, BftError> {
-        if txs.len() != auth_proofs.len() {
-            return Err(BftError::InvalidEncoding(
-                "auth_proofs length must match txs length",
-            ));
+        let online = self.online_ids();
+        if online.len() < self.config.quorum() {
+            return Err(BftError::QuorumNotReached {
+                phase: "PrePrepare",
+                height: self.validators.first().map_or(1, BftValidator::next_height),
+                view: self.validators.first().map_or(0, |v| v.current_view),
+                max_votes: online.len(),
+                quorum: self.config.quorum(),
+            });
         }
-        let mut staged_nullifiers: Vec<Digest32> = Vec::with_capacity(txs.len());
-        let mut batch_seen: BTreeSet<Digest32> = BTreeSet::new();
+        let ref_id = online[0];
+        let height = self.validators[ref_id as usize].next_height();
+        let view = self.validators[ref_id as usize].current_view;
+        let leader = self.config.leader_for(height, view);
 
-        for (idx, (tx, &(pk, sig))) in txs.iter().zip(auth_proofs.iter()).enumerate() {
-            let raw = tx.to_bytes();
-            let nullifier = verifier.verify_tx_auth(&raw, pk, sig).map_err(|_| {
-                BftError::InvalidTransaction {
-                    index: idx,
-                    reason: "sender cryptographic auth verification failed",
+        if !self.validators[leader as usize].online {
+            return Err(BftError::ValidatorOffline(leader));
+        }
+
+        // Leader verifies every tx signature & sender_id -> pk binding BEFORE proposing!
+        let staged_nullifiers = self.validators[leader as usize].verify_batch_tx_auth(
+            &txs,
+            auth_proofs,
+            verifier,
+            spent_nullifiers,
+        )?;
+
+        // Phase 0: Leader seals and broadcasts PrePrepare + Prepare.
+        let (block, pp_frames, mut prepare_frames) =
+            self.validators[leader as usize].leader_propose(txs.clone(), &online)?;
+
+        // Followers independently verify PrePrepare + block seal + EVERY tx signature inside
+        // `on_pre_prepare_authenticated` (H-15)!
+        for frame in &pp_frames {
+            let follower_prepares = self.validators[frame.to as usize]
+                .on_pre_prepare_authenticated(
+                    frame,
+                    block.clone(),
+                    auth_proofs,
+                    verifier,
+                    spent_nullifiers,
+                    &online,
+                )?;
+            prepare_frames.extend(follower_prepares);
+        }
+
+        // Phase 1: Deliver all pairwise Prepare frames across all online validators.
+        for frame in &prepare_frames {
+            self.validators[frame.to as usize].on_prepare_frame(frame)?;
+        }
+
+        // Phase 2: Each online validator confirms >= 2f+1 Prepares and broadcasts Commit frames.
+        let mut commit_frames = Vec::new();
+        for &id in &online {
+            let cf = self.validators[id as usize].try_enter_commit(&online)?;
+            commit_frames.extend(cf);
+        }
+
+        // Deliver all pairwise Commit frames.
+        for frame in &commit_frames {
+            self.validators[frame.to as usize].on_commit_frame(frame)?;
+        }
+
+        // Phase 3: Each online validator confirms >= 2f+1 Commits and atomically commits ledger!
+        let mut last_cert = None;
+        for &id in &online {
+            let cert = self.validators[id as usize].try_finalize_commit()?;
+            // Persist first-seen sender_id -> pk bindings across all online validators (H-15).
+            for (tx, &(pk, _)) in txs.iter().zip(auth_proofs.iter()) {
+                if self.validators[id as usize].ledger.account_pubkey(tx.sender_id).is_none() {
+                    self.validators[id as usize]
+                        .ledger
+                        .register_account_pubkey(tx.sender_id, pk.to_vec());
                 }
-            })?;
-            if spent_nullifiers.contains(&nullifier) || !batch_seen.insert(nullifier) {
-                return Err(BftError::InvalidTransaction {
-                    index: idx,
-                    reason: "duplicate transaction auth nullifier (replay)",
-                });
             }
-            staged_nullifiers.push(nullifier);
+            last_cert = Some(cert);
         }
 
-        let cert = self.propose_and_finalize_batch(txs)?;
         for n in staged_nullifiers {
             spent_nullifiers.insert(n);
         }
-        Ok(cert)
+        Ok(last_cert.expect("quorum >= 3 implies at least one online validator"))
     }
 
     /// Guard a finalized [`BlockCertificate`] against a client-side [`FinalityGuard`]:
@@ -2462,6 +2694,7 @@ impl BftCluster {
                 prev_tag: block_a.prev_tag,
                 tx_count: block_a.txs.len() as u32,
                 locked_view: None,
+                locked_content_digest: None,
             };
             let pp_frame = self.validators[leader_id as usize].send_vote_frame(target, &pp_vote)?;
             let leader_prep = self.validators[leader_id as usize].send_vote_frame(
@@ -2491,6 +2724,7 @@ impl BftCluster {
                 prev_tag: block_b.prev_tag,
                 tx_count: block_b.txs.len() as u32,
                 locked_view: None,
+                locked_content_digest: None,
             };
             let pp_frame = self.validators[leader_id as usize].send_vote_frame(target, &pp_vote)?;
             let leader_prep = self.validators[leader_id as usize].send_vote_frame(
@@ -2715,19 +2949,25 @@ impl WebOfTrustRegistry {
             return Err(BftError::InvalidVouch("candidate already verified"));
         }
 
-        let key = self
-            .vouch_keys
-            .remove(&(vouch.sponsor_id, vouch.candidate_id))
-            .ok_or(BftError::InvalidVouch("missing or already spent vouch key"))?;
-
+        // M-15: Verify MAC with `verify_peek` BEFORE removing & burning the single-use vouch key,
+        // preventing unauthenticated callers from destroying legitimate vouch keys!
         let msg = InPersonVouch::encode_message(
             vouch.sponsor_id,
             vouch.candidate_id,
             vouch.meeting_epoch,
         );
-        if !key.verify_consume(&msg, &vouch.vouch_tag) {
+        let key_ref = self
+            .vouch_keys
+            .get(&(vouch.sponsor_id, vouch.candidate_id))
+            .ok_or(BftError::InvalidVouch("missing or already spent vouch key"))?;
+        if !key_ref.verify_peek(&msg, &vouch.vouch_tag) {
             return Err(BftError::InvalidMac);
         }
+        // Only consume & zeroize the single-use key AFTER authentication succeeds.
+        let burned = self
+            .vouch_keys
+            .remove(&(vouch.sponsor_id, vouch.candidate_id));
+        drop(burned);
 
         let sponsors = self.pending_vouches.entry(vouch.candidate_id).or_default();
         if !sponsors.insert(vouch.sponsor_id) {
@@ -2842,6 +3082,7 @@ mod tests {
             prev_tag: [0x22u8; 16],
             tx_count: 500,
             locked_view: None,
+            locked_content_digest: None,
         };
         let payload = vote.to_payload();
         let frame = out_deck.seal_frame(1, 2, &payload).unwrap();
@@ -3169,6 +3410,7 @@ mod tests {
             prev_tag: GENESIS_TAG,
             tx_count: 1,
             locked_view: None,
+            locked_content_digest: None,
         };
         let v1_vote_b = ConsensusVote {
             block_tag: [0xBBu8; 16],
@@ -3236,6 +3478,7 @@ mod tests {
             prev_tag: GENESIS_TAG,
             tx_count: 0,
             locked_view: Some(1), // Invalid: locked_view == target_view!
+            locked_content_digest: Some([0xEEu8; 32]),
         };
         let spoof_frame = cluster.validators[2].send_vote_frame(0, &spoof_vc).unwrap();
         assert!(matches!(
@@ -3272,6 +3515,7 @@ mod tests {
             prev_tag: GENESIS_TAG,
             tx_count: 0,
             locked_view: Some(0),
+            locked_content_digest: Some([0x99u8; 32]),
         };
         let fake_vc_frame = cluster.validators[3].send_vote_frame(0, &fake_equal_vc).unwrap();
         cluster.validators[0].on_view_change_frame(&fake_vc_frame).unwrap();
@@ -3464,6 +3708,7 @@ mod tests {
                     prev_tag: tip,
                     tx_count: 1,
                     locked_view: None,
+                    locked_content_digest: None,
                 };
                 // Forged MAC: flip 1 bit in tag -> must reject with InvalidMac without mutating state.
                 let mut forged = cluster.validators[sender as usize]
@@ -3708,6 +3953,7 @@ mod tests {
             prev_tag: GENESIS_TAG,
             tx_count: 1,
             locked_view: None,
+            locked_content_digest: None,
         };
         let vote_b = ConsensusVote {
             block_tag: [0x22; 16],
@@ -3727,5 +3973,104 @@ mod tests {
         assert_eq!(record.tag_a, [0x11; 16]);
         assert_eq!(record.tag_b, [0x22; 16]);
         assert_eq!(cluster.validators[0].detected_equivocations.len(), 1);
+    }
+
+    #[test]
+    fn test_h11_h15_m14_m15_bft_security_regressions() {
+        use crate::safety_finality::{
+            Digest32, HashOtsPublicKey, HashOtsValidatorKey, ValidatorVoteSig, domain_digest_256,
+        };
+
+        struct MapTxVerifier {
+            keys: BTreeMap<[u8; 32], HashOtsPublicKey>,
+        }
+        impl TxAuthVerifier for MapTxVerifier {
+            fn verify_tx_auth(
+                &self,
+                tx_bytes: &[u8],
+                sender: &[u8],
+                auth_proof: &[u8],
+            ) -> Result<Digest32, String> {
+                let root: [u8; 32] = sender.try_into().map_err(|_| "bad root".to_string())?;
+                let pk = self.keys.get(&root).ok_or_else(|| "unknown pk".to_string())?;
+                let sig = ValidatorVoteSig {
+                    validator_id: pk.validator_id,
+                    ots_sig_bytes: auth_proof.to_vec(),
+                    uss_tag: None,
+                };
+                if !pk.verify(tx_bytes, &sig) {
+                    return Err("bad sig".into());
+                }
+                Ok(domain_digest_256(b"VRNM_TX_NULL_V2", &[&root, tx_bytes]))
+            }
+        }
+
+        // H-15: Attacker owning key for account 2 MUST NOT spend victim account 1!
+        let config = BftConfig::for_faults(1).unwrap();
+        let mut cluster = BftCluster::new(config, initial_test_balances(), 64, 16, 4);
+        let sk_victim = HashOtsValidatorKey::from_seed(1, [0x11; 32]);
+        let sk_attacker = HashOtsValidatorKey::from_seed(2, [0x22; 32]);
+        let pk_victim = sk_victim.public_key();
+        let pk_attacker = sk_attacker.public_key();
+        let root_v = pk_victim.key_root();
+        let root_a = pk_attacker.key_root();
+        cluster.register_account_pubkey(1, root_v.to_vec());
+        cluster.register_account_pubkey(2, root_a.to_vec());
+        let mut keys = BTreeMap::new();
+        keys.insert(root_v, pk_victim);
+        keys.insert(root_a, pk_attacker);
+        let verifier = MapTxVerifier { keys };
+        let mut spent = BTreeSet::new();
+
+        let theft_tx = BinaryTx::new(1, 2, 500, 1, 1);
+        let attacker_sig = sk_attacker.sign_message(&theft_tx.to_bytes()).ots_sig_bytes;
+        assert!(
+            cluster
+                .propose_and_finalize_authenticated_batch(
+                    vec![theft_tx],
+                    &[(&root_a, &attacker_sig)],
+                    &verifier,
+                    &mut spent,
+                )
+                .is_err(),
+            "H-15: attacker key must NEVER authorize spend from victim account_id"
+        );
+
+        // H-11: Unlocked validator V0 adopting higher lock during ViewChange MUST also adopt
+        // `locked_content_digest` atomically!
+        let lock_digest = [0xABu8; 32];
+        let lock_tag = [0xCDu8; 16];
+        for &vid in &[1u32, 2, 3] {
+            cluster.validators[vid as usize].locked_view = Some(1);
+            cluster.validators[vid as usize].locked_block_tag = Some(lock_tag);
+            cluster.validators[vid as usize].locked_content_digest = Some(lock_digest);
+        }
+        cluster.validators[0].locked_view = None;
+        cluster.validators[0].locked_content_digest = None;
+        cluster.execute_view_change(2).unwrap();
+        assert_eq!(cluster.validators[0].locked_view, Some(1));
+        assert_eq!(cluster.validators[0].locked_block_tag, Some(lock_tag));
+        assert_eq!(
+            cluster.validators[0].locked_content_digest,
+            Some(lock_digest),
+            "H-11: ViewChange MUST adopt locked_content_digest atomically with locked_view"
+        );
+
+        // M-15: Bad MAC on WebOfTrustRegistry::submit_vouch MUST NOT destroy the legitimate vouch key!
+        let mut wot = WebOfTrustRegistry::new(&[1, 2], 1).unwrap();
+        let real_key = wot.provision_vouch_key(1, 99).unwrap();
+        let bad_vouch = InPersonVouch {
+            sponsor_id: 1,
+            candidate_id: 99,
+            meeting_epoch: 1,
+            vouch_tag: [0xFFu8; 16],
+        };
+        assert_eq!(wot.submit_vouch(bad_vouch), Err(BftError::InvalidMac));
+        // Real sponsor vouch MUST still succeed after attacker's forged attempt!
+        let good_vouch = InPersonVouch::create(1, 99, 1, real_key);
+        assert!(matches!(
+            wot.submit_vouch(good_vouch),
+            Ok(VouchStatus::Admitted { .. })
+        ));
     }
 }

@@ -50,6 +50,12 @@ pub const DEFAULT_BAN_DURATION_SECS: u64 = 24 * 60 * 60;
 /// Default deduplication ring capacity for gossip message IDs.
 pub const DEFAULT_GOSSIP_DEDUP_CAP: usize = 4_096;
 
+/// Default maximum handshake challenge age in seconds (M-22 freshness window).
+pub const MAX_HANDSHAKE_AGE_SECS: u64 = 60;
+
+/// Default maximum clock skew/age for authenticated gossip envelopes in seconds (M-22).
+pub const MAX_GOSSIP_SKEW_SECS: u64 = 120;
+
 // ============================================================================
 // Subnet Prefix Extraction & Diversity Policy
 // ============================================================================
@@ -234,6 +240,55 @@ pub struct HandshakeResponse {
 }
 
 impl HandshakeResponse {
+    /// Verify a peer's handshake response against `challenge` (and `verifier` if validator-backed),
+    /// enforcing challenge timestamp freshness within `max_age_secs` (M-22).
+    pub fn verify_with_freshness(
+        &self,
+        challenge: &HandshakeChallenge,
+        verifier: Option<&dyn ConsensusAuthVerifier>,
+        now_secs: u64,
+        max_age_secs: u64,
+    ) -> Result<(), String> {
+        if now_secs.abs_diff(challenge.timestamp_secs) > max_age_secs {
+            return Err("handshake challenge timestamp expired or skewed".to_string());
+        }
+        self.verify(challenge, verifier)
+    }
+
+    /// Verify a peer's handshake response against `challenge` AND enforce cryptographic identity
+    /// proof (`validator_id + vote_sig` verified by `ConsensusAuthVerifier` OR self-authenticated
+    /// `HashOtsPublicKey` whose `derive_node_id(&pk.merkle_root, pk.validator_id) == responder_id`, M-22).
+    pub fn verify_authenticated_peer(
+        &self,
+        challenge: &HandshakeChallenge,
+        verifier: Option<&dyn ConsensusAuthVerifier>,
+        peer_ots_pk: Option<&crate::safety_finality::HashOtsPublicKey>,
+        now_secs: u64,
+        max_age_secs: u64,
+    ) -> Result<(), String> {
+        self.verify_with_freshness(challenge, verifier, now_secs, max_age_secs)?;
+        if self.validator_id.is_some() {
+            return Ok(());
+        }
+        let Some(pk) = peer_ots_pk else {
+            return Err("non-validator handshake requires peer OTS public key".to_string());
+        };
+        let expected_id = derive_node_id(&pk.merkle_root, pk.validator_id);
+        if !ct_eq_32(&self.responder_id, &expected_id) {
+            return Err("responder_id does not match peer OTS public key".to_string());
+        }
+        let Some(sig) = self.vote_sig.as_ref() else {
+            return Err("non-validator handshake missing peer OTS signature".to_string());
+        };
+        let msg = challenge.canonical_bytes(&self.responder_id, &self.advertise_addr);
+        let mut reg = crate::safety_finality::ValidatorAuthRegistry::new();
+        reg.register_public_key(pk.clone());
+        if !reg.verify_validator_vote(pk.validator_id, &msg, sig) {
+            return Err("peer OTS handshake signature verification failed".to_string());
+        }
+        Ok(())
+    }
+
     /// Verify a peer's handshake response against `challenge` (and `verifier` if validator-backed).
     pub fn verify(
         &self,
@@ -356,14 +411,18 @@ fn normalize_ban_key(peer_addr: &str, allow_loopback_multi: bool) -> String {
     peer_addr.trim().to_ascii_lowercase()
 }
 
-/// Deterministic per-peer and per-subnet ban manager with bounded memory.
+/// Deterministic per-peer and per-subnet ban manager with bounded memory, expiring subnet
+/// strikes, and oldest-expiry/LRU eviction (M-22).
 #[derive(Debug, Clone)]
 pub struct PeerBanManager {
     ban_threshold: u32,
     ban_duration_secs: u64,
     scores: BTreeMap<String, u32>,
+    /// Tracks last offense timestamp per key for LRU eviction (never lexicographic IP eviction, M-22).
+    last_offense_secs: BTreeMap<String, u64>,
     banned_until: BTreeMap<String, u64>,
-    subnet_strikes: BTreeMap<FinePrefix, u32>,
+    /// Per-subnet `(strike_count, expires_at_secs)` so transient subnet strikes expire cleanly (M-22).
+    subnet_strikes: BTreeMap<FinePrefix, (u32, u64)>,
     allow_loopback_multi: bool,
 }
 
@@ -379,6 +438,7 @@ impl PeerBanManager {
             ban_threshold: ban_threshold.max(1),
             ban_duration_secs: ban_duration_secs.max(1),
             scores: BTreeMap::new(),
+            last_offense_secs: BTreeMap::new(),
             banned_until: BTreeMap::new(),
             subnet_strikes: BTreeMap::new(),
             allow_loopback_multi,
@@ -391,14 +451,23 @@ impl PeerBanManager {
         if self.scores.len() >= MAX_BAN_TRACKED_PEERS && !self.scores.contains_key(&key) {
             self.prune_expired(now_secs);
             if self.scores.len() >= MAX_BAN_TRACKED_PEERS {
-                if let Some(evict) = self
+                // M-22: Evict oldest-touched non-banned score first, else earliest-expiring ban (LRU),
+                // NEVER the lexicographically smallest IP!
+                let evict = self
                     .scores
                     .keys()
-                    .find(|k| !self.banned_until.contains_key(*k))
+                    .filter(|k| !self.banned_until.contains_key(*k))
+                    .min_by_key(|k| self.last_offense_secs.get(*k).copied().unwrap_or(0))
                     .cloned()
-                    .or_else(|| self.scores.keys().next().cloned())
-                {
+                    .or_else(|| {
+                        self.banned_until
+                            .iter()
+                            .min_by_key(|(_, until)| **until)
+                            .map(|(k, _)| k.clone())
+                    });
+                if let Some(evict) = evict {
                     self.scores.remove(&evict);
+                    self.last_offense_secs.remove(&evict);
                     self.banned_until.remove(&evict);
                 }
             }
@@ -407,6 +476,7 @@ impl PeerBanManager {
             .banned_until
             .get(&key)
             .is_some_and(|&until| now_secs < until);
+        self.last_offense_secs.insert(key.clone(), now_secs);
         let entry = self.scores.entry(key.clone()).or_insert(0);
         *entry = entry.saturating_add(reason.penalty());
         if *entry >= self.ban_threshold {
@@ -417,12 +487,22 @@ impl PeerBanManager {
                     if self.subnet_strikes.len() >= MAX_BAN_TRACKED_PEERS
                         && !self.subnet_strikes.contains_key(&prefix)
                     {
-                        if let Some(first_k) = self.subnet_strikes.keys().next().cloned() {
-                            self.subnet_strikes.remove(&first_k);
+                        if let Some(oldest_k) = self
+                            .subnet_strikes
+                            .iter()
+                            .min_by_key(|(_, (_, exp))| *exp)
+                            .map(|(k, _)| k.clone())
+                        {
+                            self.subnet_strikes.remove(&oldest_k);
                         }
                     }
-                    let strikes = self.subnet_strikes.entry(prefix).or_insert(0);
-                    *strikes = strikes.saturating_add(1);
+                    let slot = self.subnet_strikes.entry(prefix).or_insert((0, expiry));
+                    if now_secs >= slot.1 {
+                        slot.0 = 1;
+                    } else {
+                        slot.0 = slot.0.saturating_add(1);
+                    }
+                    slot.1 = slot.1.max(expiry);
                 }
             }
             true
@@ -431,7 +511,7 @@ impl PeerBanManager {
         }
     }
 
-    /// True if `peer_addr` (by IP/normalized key) or its fine subnet (`>= 4` strikes) is banned.
+    /// True if `peer_addr` (by IP/normalized key) or its fine subnet (`>= 4` unexpired strikes) is banned.
     pub fn is_banned(&self, peer_addr: &str, now_secs: u64) -> bool {
         let key = normalize_ban_key(peer_addr, self.allow_loopback_multi);
         if self
@@ -445,7 +525,7 @@ impl PeerBanManager {
             && self
                 .subnet_strikes
                 .get(&prefix)
-                .is_some_and(|&s| s >= SUBNET_BAN_STRIKE_THRESHOLD)
+                .is_some_and(|&(s, exp)| now_secs < exp && s >= SUBNET_BAN_STRIKE_THRESHOLD)
         {
             return true;
         }
@@ -469,11 +549,11 @@ impl PeerBanManager {
     /// Number of subnet bans recorded for `peer_addr`'s fine subnet prefix.
     pub fn subnet_ban_strikes(&self, peer_addr: &str) -> u32 {
         fine_prefix_of(peer_addr, self.allow_loopback_multi)
-            .and_then(|p| self.subnet_strikes.get(&p).copied())
+            .and_then(|p| self.subnet_strikes.get(&p).map(|&(s, _)| s))
             .unwrap_or(0)
     }
 
-    /// Purge expired bans to keep memory bounded.
+    /// Purge expired bans and expired subnet strikes to keep memory bounded (M-22).
     pub fn prune_expired(&mut self, now_secs: u64) {
         let expired: Vec<String> = self
             .banned_until
@@ -484,7 +564,9 @@ impl PeerBanManager {
         for k in expired {
             self.banned_until.remove(&k);
             self.scores.remove(&k);
+            self.last_offense_secs.remove(&k);
         }
+        self.subnet_strikes.retain(|_, &mut (_, exp)| now_secs < exp);
     }
 }
 
@@ -592,16 +674,22 @@ impl AntiEclipsePeerTable {
         peer.dialback_verified = false;
         peer.is_anchor = false;
 
-        // Enforce fine `/24` cap even inside NewTable so 1 subnet cannot monopolize NewTable.
+        // Enforce fine subnet cap even inside NewTable (dispatching IPv6 /48 vs IPv4 /24, L-19).
         if !self.new_table.contains_key(&peer.addr) {
             if let Some(fine) = fine_prefix_of(&peer.addr, self.policy.allow_loopback_multi) {
-                let same_24 = self
+                let cap = match fine {
+                    FinePrefix::V6Slash48(_) => self.policy.max_inbound_per_v6_48,
+                    _ => self.policy.max_inbound_per_v4_24,
+                };
+                let same_fine = self
                     .new_table
                     .keys()
-                    .filter(|a| fine_prefix_of(a, self.policy.allow_loopback_multi).as_ref() == Some(&fine))
+                    .filter(|a| {
+                        fine_prefix_of(a, self.policy.allow_loopback_multi).as_ref() == Some(&fine)
+                    })
                     .count();
-                if same_24 >= self.policy.max_inbound_per_v4_24 {
-                    return Err("new_table per-/24 diversity cap reached".to_string());
+                if same_fine >= cap {
+                    return Err("new_table per-subnet diversity cap reached".to_string());
                 }
             }
             if self.new_table.len() >= self.max_new
@@ -619,7 +707,8 @@ impl AntiEclipsePeerTable {
     }
 
     /// Promote a peer to `TriedTable` AFTER successful outbound dial-back + [`HandshakeResponse`].
-    /// Enforces Kademlia bucket capacity (`KADEMLIA_BUCKET_K`) and coarse `/16` diversity caps.
+    /// Enforces Kademlia bucket capacity (`KADEMLIA_BUCKET_K`) and coarse `/16` diversity caps,
+    /// and cleans up stale `k_buckets` membership if an existing `addr` rotates `node_id` (M-22).
     pub fn promote_verified_dialback(
         &mut self,
         mut peer: MeshPeer,
@@ -636,7 +725,25 @@ impl AntiEclipsePeerTable {
         peer.last_seen_secs = now_secs;
 
         let already_tried = self.tried.contains_key(&peer.addr);
-        if !already_tried {
+        if already_tried {
+            let old_node_id = self.tried[&peer.addr].node_id;
+            if old_node_id != peer.node_id {
+                let old_bucket = kademlia_bucket_index(&self.self_id, &old_node_id);
+                let new_bucket = kademlia_bucket_index(&self.self_id, &peer.node_id);
+                if old_bucket != new_bucket
+                    && self
+                        .k_buckets
+                        .get(&new_bucket)
+                        .is_some_and(|b| b.len() >= KADEMLIA_BUCKET_K)
+                {
+                    return Err(format!(
+                        "Kademlia XOR bucket {new_bucket} full (k={KADEMLIA_BUCKET_K})"
+                    ));
+                }
+                // M-22: Remove old addr entry from its previous k_bucket before re-inserting!
+                self.remove_from_tried(&peer.addr);
+            }
+        } else {
             if let Some(coarse) = coarse_prefix_of(&peer.addr, self.policy.allow_loopback_multi) {
                 let same_16 = self
                     .tried
@@ -911,6 +1018,20 @@ impl AuthenticatedGossipEnvelope {
         }
     }
 
+    /// Verify msg_id integrity, timestamp freshness (`<= max_skew_secs`), and fail-closed
+    /// validator consensus signature (H-27, M-22).
+    pub fn verify_with_freshness(
+        &self,
+        verifier: Option<&dyn ConsensusAuthVerifier>,
+        now_secs: u64,
+        max_skew_secs: u64,
+    ) -> bool {
+        if now_secs.abs_diff(self.timestamp_secs) > max_skew_secs {
+            return false;
+        }
+        self.verify(verifier)
+    }
+
     /// Verify msg_id integrity and fail-closed validator consensus signature (H-27).
     pub fn verify(&self, verifier: Option<&dyn ConsensusAuthVerifier>) -> bool {
         let expected = Self::compute_msg_id(
@@ -1128,6 +1249,67 @@ mod tests {
         assert!(
             bans.is_banned("45.77.1.200:8080", now + 10),
             "subnet with >= 4 banned hosts must be auto-blocked"
+        );
+        // M-22: Subnet strikes MUST expire cleanly after ban_duration_secs!
+        assert!(
+            !bans.is_banned("45.77.1.200:8080", now + DEFAULT_BAN_DURATION_SECS + 1),
+            "M-22: expired subnet strikes must not permanently block /24"
+        );
+
+        // M-22: Handshake & gossip freshness MUST reject stale timestamps!
+        assert!(resp
+            .verify_with_freshness(&challenge, Some(&reg), now + MAX_HANDSHAKE_AGE_SECS + 5, MAX_HANDSHAKE_AGE_SECS)
+            .is_err());
+        let valid_vote_msg = AuthenticatedGossipEnvelope::compute_msg_id(
+            GossipTopic::TxBroadcast,
+            &responder_id,
+            now,
+            b"tx",
+        );
+        let fresh_env = AuthenticatedGossipEnvelope {
+            topic: GossipTopic::TxBroadcast,
+            msg_id: valid_vote_msg,
+            sender_id: responder_id,
+            validator_id: None,
+            timestamp_secs: now,
+            payload: b"tx".to_vec(),
+            sender_sig: None,
+        };
+        assert!(fresh_env.verify_with_freshness(None, now + 10, MAX_GOSSIP_SKEW_SECS));
+        assert!(!fresh_env.verify_with_freshness(None, now + MAX_GOSSIP_SKEW_SECS + 10, MAX_GOSSIP_SKEW_SECS));
+
+        // M-22: Rotating node_id for an already-tried addr MUST clean up old k_bucket!
+        let self_id = derive_node_id(b"self-node", 0);
+        let mut tbl = AntiEclipsePeerTable::new(self_id, SubnetDiversityPolicy::default());
+        let mut p1 = make_peer(100, "203.0.113.55:8080");
+        p1.node_id = [0x01u8; 32];
+        let old_b = kademlia_bucket_index(&self_id, &p1.node_id);
+        tbl.promote_verified_dialback(p1.clone(), &bans, now).unwrap();
+        assert!(tbl.k_buckets.get(&old_b).is_some_and(|b| b.contains("203.0.113.55:8080")));
+        let mut p1_rot = p1;
+        p1_rot.node_id = [0xFEu8; 32];
+        let new_b = kademlia_bucket_index(&self_id, &p1_rot.node_id);
+        assert_ne!(old_b, new_b);
+        tbl.promote_verified_dialback(p1_rot, &bans, now + 5).unwrap();
+        assert!(
+            !tbl.k_buckets.get(&old_b).is_some_and(|b| b.contains("203.0.113.55:8080")),
+            "M-22: stale addr must be evicted from old k_bucket on node_id rotation"
+        );
+        assert!(tbl.k_buckets.get(&new_b).is_some_and(|b| b.contains("203.0.113.55:8080")));
+
+        // L-19: IPv6 /48 cap in insert_unverified uses max_inbound_per_v6_48 (not v4 /24 cap)!
+        let mut pol = SubnetDiversityPolicy::default();
+        pol.max_inbound_per_v4_24 = 5;
+        pol.max_inbound_per_v6_48 = 1;
+        let mut v6_tbl = AntiEclipsePeerTable::new(self_id, pol);
+        assert!(v6_tbl
+            .insert_unverified(make_peer(201, "[2001:db8:abcd::1]:8080"), &bans, now)
+            .is_ok());
+        assert!(
+            v6_tbl
+                .insert_unverified(make_peer(202, "[2001:db8:abcd::2]:8080"), &bans, now)
+                .is_err(),
+            "L-19: insert_unverified must enforce max_inbound_per_v6_48 on IPv6 /48 peers"
         );
     }
 }

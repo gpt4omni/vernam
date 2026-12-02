@@ -188,10 +188,14 @@ impl VotePhase {
     }
 }
 
-/// Canonical verifiable block header committing to state, validator set, spent nullifiers,
-/// and exact 21M-cap supply conservation invariants.
+/// Canonical byte length of a serialized [`BlockHeader`] (226 bytes including `shard_id`, M-19).
+pub const BLOCK_HEADER_BYTES: usize = 226;
+
+/// Canonical verifiable block header committing to shard, state, validator set, spent nullifiers,
+/// and exact supply conservation invariants.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlockHeader {
+    pub shard_id: u16,
     pub height: u64,
     pub epoch: u64,
     pub view: u64,
@@ -208,9 +212,9 @@ pub struct BlockHeader {
 }
 
 impl BlockHeader {
-    /// Deterministic canonical byte serialization (fixed 224 bytes, little-endian).
-    pub fn to_bytes(&self) -> [u8; 224] {
-        let mut out = [0u8; 224];
+    /// Deterministic canonical byte serialization (fixed 226 bytes, little-endian, M-19).
+    pub fn to_bytes(&self) -> [u8; 226] {
+        let mut out = [0u8; 226];
         out[0..8].copy_from_slice(&self.height.to_le_bytes());
         out[8..16].copy_from_slice(&self.epoch.to_le_bytes());
         out[16..24].copy_from_slice(&self.view.to_le_bytes());
@@ -224,11 +228,12 @@ impl BlockHeader {
         out[200..208].copy_from_slice(&self.total_burned.to_le_bytes());
         out[208..216].copy_from_slice(&self.circulating_supply.to_le_bytes());
         out[216..224].copy_from_slice(&self.timestamp_secs.to_le_bytes());
+        out[224..226].copy_from_slice(&self.shard_id.to_le_bytes());
         out
     }
 
-    /// Decode a canonical 224-byte header buffer.
-    pub fn from_bytes(b: &[u8; 224]) -> Self {
+    /// Decode a canonical 226-byte header buffer.
+    pub fn from_bytes(b: &[u8; 226]) -> Self {
         let mut prev_header_hash = [0u8; 32];
         let mut tx_root = [0u8; 32];
         let mut state_root = [0u8; 32];
@@ -240,6 +245,7 @@ impl BlockHeader {
         validator_set_root.copy_from_slice(&b[128..160]);
         nullifier_root.copy_from_slice(&b[160..192]);
         Self {
+            shard_id: u16::from_le_bytes(b[224..226].try_into().unwrap()),
             height: u64::from_le_bytes(b[0..8].try_into().unwrap()),
             epoch: u64::from_le_bytes(b[8..16].try_into().unwrap()),
             view: u64::from_le_bytes(b[16..24].try_into().unwrap()),
@@ -256,17 +262,33 @@ impl BlockHeader {
         }
     }
 
+    /// Decode either a canonical 226-byte header or a legacy 224-byte shard-0 header.
+    pub fn from_slice(b: &[u8]) -> Option<Self> {
+        if b.len() == 226 {
+            let arr: &[u8; 226] = b.try_into().ok()?;
+            Some(Self::from_bytes(arr))
+        } else if b.len() == 224 {
+            let mut full = [0u8; 226];
+            full[..224].copy_from_slice(b);
+            Some(Self::from_bytes(&full))
+        } else {
+            None
+        }
+    }
+
     /// Domain-separated 256-bit commitment hash of this header.
     pub fn header_hash(&self) -> Digest32 {
         let raw = self.to_bytes();
-        domain_digest_256(b"VRNM_BLOCK_HEADER_V1", &[&raw])
+        domain_digest_256(b"VRNM_BLOCK_HEADER_V2", &[&raw])
     }
 
     /// Canonical message signed by validators when voting on this header in `phase`.
+    /// Binds `shard_id`, `phase`, `height`, `view`, `epoch`, and `header_hash` (M-19).
     pub fn vote_sign_bytes(&self, phase: VotePhase) -> Vec<u8> {
         let h = self.header_hash();
-        let mut out = Vec::with_capacity(65);
-        out.extend_from_slice(b"VRNM_VOTE_V1");
+        let mut out = Vec::with_capacity(67);
+        out.extend_from_slice(b"VRNM_VOTE_V2");
+        out.extend_from_slice(&self.shard_id.to_le_bytes());
         out.push(phase as u8);
         out.extend_from_slice(&self.height.to_le_bytes());
         out.extend_from_slice(&self.view.to_le_bytes());
@@ -317,6 +339,97 @@ pub struct QuorumCertificate {
 }
 
 impl QuorumCertificate {
+    /// Serialize this `QuorumCertificate` into canonical bounded wire bytes (`"QC01"`).
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(64 + self.signatures.len() * 64);
+        out.extend_from_slice(b"QC01");
+        out.extend_from_slice(&self.height.to_le_bytes());
+        out.extend_from_slice(&self.view.to_le_bytes());
+        out.extend_from_slice(&self.header_hash);
+        out.push(self.phase as u8);
+        out.extend_from_slice(&(self.signatures.len() as u32).to_le_bytes());
+        for s in &self.signatures {
+            out.extend_from_slice(&s.validator_id.to_le_bytes());
+            out.extend_from_slice(&(s.ots_sig_bytes.len() as u32).to_le_bytes());
+            out.extend_from_slice(&s.ots_sig_bytes);
+            match s.uss_tag {
+                Some(t) => {
+                    out.push(1);
+                    out.extend_from_slice(&t);
+                }
+                None => out.push(0),
+            }
+        }
+        out
+    }
+
+    /// Deserialize a `QuorumCertificate` from canonical wire bytes (`"QC01"`).
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < 57 || &bytes[0..4] != b"QC01" {
+            return None;
+        }
+        let height = u64::from_le_bytes(bytes[4..12].try_into().ok()?);
+        let view = u64::from_le_bytes(bytes[12..20].try_into().ok()?);
+        let mut header_hash = [0u8; 32];
+        header_hash.copy_from_slice(&bytes[20..52]);
+        let phase = match bytes[52] {
+            0 => VotePhase::PrePrepare,
+            1 => VotePhase::Prepare,
+            2 => VotePhase::Commit,
+            3 => VotePhase::HeaderFinality,
+            _ => return None,
+        };
+        let sig_count = u32::from_le_bytes(bytes[53..57].try_into().ok()?) as usize;
+        if sig_count > 1_024 {
+            return None;
+        }
+        let mut off = 57usize;
+        let mut signatures = Vec::with_capacity(sig_count);
+        for _ in 0..sig_count {
+            if off + 12 > bytes.len() {
+                return None;
+            }
+            let validator_id = u64::from_le_bytes(bytes[off..off + 8].try_into().ok()?);
+            let sig_len = u32::from_le_bytes(bytes[off + 8..off + 12].try_into().ok()?) as usize;
+            off += 12;
+            if sig_len > 16_384 || off + sig_len + 1 > bytes.len() {
+                return None;
+            }
+            let ots_sig_bytes = bytes[off..off + sig_len].to_vec();
+            off += sig_len;
+            let has_uss = bytes[off];
+            off += 1;
+            let uss_tag = match has_uss {
+                0 => None,
+                1 => {
+                    if off + 16 > bytes.len() {
+                        return None;
+                    }
+                    let mut t = [0u8; 16];
+                    t.copy_from_slice(&bytes[off..off + 16]);
+                    off += 16;
+                    Some(t)
+                }
+                _ => return None,
+            };
+            signatures.push(ValidatorVoteSig {
+                validator_id,
+                ots_sig_bytes,
+                uss_tag,
+            });
+        }
+        if off != bytes.len() {
+            return None;
+        }
+        Some(Self {
+            height,
+            view,
+            header_hash,
+            phase,
+            signatures,
+        })
+    }
+
     /// Verify that this QC matches `header`, contains at least `quorum` distinct active validators
     /// (excluding permanently slashed `excluded_validators`), and passes `verifier` on every sig.
     pub fn verify(
@@ -863,24 +976,27 @@ impl HashOtsPublicKey {
     }
 }
 
+#[derive(Debug, Default)]
+struct ValidatorItAuthState {
+    /// Strictly single-use per-validator IT verifier shares `(r, s)` held exclusively by THIS node.
+    local_it_shares: BTreeMap<ValidatorId, Vec<(u128, u128)>>,
+    /// Verified `(validator_id, msg_hash) -> tag` cache for idempotent re-verification of the
+    /// exact same message after its one-time `(r, s)` share has been burned.
+    verified_it_msgs: BTreeMap<(ValidatorId, Digest32), [u8; 16]>,
+}
+
 /// Registry-backed [`ConsensusAuthVerifier`] verifying non-repudiable public validator signatures
 /// AND optional P=NP-proof split-verifier single-use IT Carter-Wegman shares.
 ///
 /// # Single-Use IT Share Invariant
 /// Each registered `(r, s)` pair is **permanently burned & zeroized on first verification** of a
 /// message (only idempotent re-verification of the exact same `(validator_id, msg_hash)` is
-/// permitted). No `(r, s)` pair can ever verify two distinct messages, eliminating algebraic
-/// key recovery across votes. Furthermore, OTS verification is ALWAYS required (`ots_ok` when
-/// `!require_hybrid_dual`; `ots_ok && it_ok` when `require_hybrid_dual`) — an IT share alone can
-/// never bypass OTS verification.
+/// permitted). Both maps live under a single `Mutex<ValidatorItAuthState>` to eliminate TOCTOU
+/// races under concurrent verification of the same Hybrid-Dual vote (M-17).
 #[derive(Debug, Default)]
 pub struct ValidatorAuthRegistry {
     pub ots_keys: BTreeMap<ValidatorId, HashOtsPublicKey>,
-    /// Strictly single-use per-validator IT verifier shares `(r, s)` held exclusively by THIS node.
-    local_it_shares: Mutex<BTreeMap<ValidatorId, Vec<(u128, u128)>>>,
-    /// Verified `(validator_id, msg_hash) -> tag` cache for idempotent re-verification of the
-    /// exact same message after its one-time `(r, s)` share has been burned.
-    verified_it_msgs: Mutex<BTreeMap<(ValidatorId, Digest32), [u8; 16]>>,
+    it_state: Mutex<ValidatorItAuthState>,
     /// If true, require BOTH valid OTS public signature AND single-use local IT USS tag (Hybrid-Dual).
     pub require_hybrid_dual: bool,
 }
@@ -912,9 +1028,10 @@ impl ValidatorAuthRegistry {
                 "IT verifier share must satisfy 0 < r < PRIME_P and s < PRIME_P",
             ));
         }
-        self.local_it_shares
+        self.it_state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .local_it_shares
             .entry(validator_id)
             .or_default()
             .push((r, s));
@@ -923,9 +1040,10 @@ impl ValidatorAuthRegistry {
 
     /// Number of unburned single-use IT verifier shares remaining for `validator_id`.
     pub fn remaining_local_it_shares(&self, validator_id: ValidatorId) -> usize {
-        self.local_it_shares
+        self.it_state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .local_it_shares
             .get(&validator_id)
             .map_or(0, Vec::len)
     }
@@ -969,40 +1087,28 @@ impl ConsensusAuthVerifier for ValidatorAuthRegistry {
             return false;
         };
         let msg_hash = domain_digest_256(b"VRNM_IT_VOTE_MSG_V1", &[msg]);
-        {
-            let verified = self
-                .verified_it_msgs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(cached) = verified.get(&(validator_id, msg_hash)) {
-                return ct_eq_16(cached, tag);
-            }
+        // M-17: Atomic single-mutex check-burn-cache eliminates TOCTOU race across threads.
+        let mut st = self.it_state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = st.verified_it_msgs.get(&(validator_id, msg_hash)) {
+            return ct_eq_16(cached, tag);
         }
-        let mut pool_guard = self
-            .local_it_shares
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let Some(shares) = pool_guard.get_mut(&validator_id) else {
-            return false;
-        };
-        if let Some(idx) = shares
-            .iter()
-            .position(|&(r, s)| ct_eq_16(&cw_vote_tag_it(r, s, msg), tag))
-        {
-            let (mut burned_r, mut burned_s) = shares.swap_remove(idx);
-            zeroize_u128(&mut burned_r);
-            zeroize_u128(&mut burned_s);
-            drop(pool_guard);
-            let mut verified = self
-                .verified_it_msgs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if verified.len() >= MAX_VERIFIED_IT_MSGS {
-                if let Some(first_key) = verified.keys().next().copied() {
-                    verified.remove(&first_key);
+        let matched_idx = st.local_it_shares.get(&validator_id).and_then(|shares| {
+            shares
+                .iter()
+                .position(|&(r, s)| ct_eq_16(&cw_vote_tag_it(r, s, msg), tag))
+        });
+        if let Some(idx) = matched_idx {
+            if let Some(shares) = st.local_it_shares.get_mut(&validator_id) {
+                let (mut burned_r, mut burned_s) = shares.swap_remove(idx);
+                zeroize_u128(&mut burned_r);
+                zeroize_u128(&mut burned_s);
+            }
+            if st.verified_it_msgs.len() >= MAX_VERIFIED_IT_MSGS {
+                if let Some(first_key) = st.verified_it_msgs.keys().next().copied() {
+                    st.verified_it_msgs.remove(&first_key);
                 }
             }
-            verified.insert((validator_id, msg_hash), *tag);
+            st.verified_it_msgs.insert((validator_id, msg_hash), *tag);
             true
         } else {
             false
@@ -1015,7 +1121,8 @@ impl ConsensusAuthVerifier for ValidatorAuthRegistry {
 // ============================================================================
 
 /// Non-repudiable cryptographic proof that `validator_id` double-signed two distinct headers
-/// at the same `(height)` (or `(height, view)`).
+/// at the same `(shard_id, height)` (including across mixed finality phases `Commit` vs
+/// `HeaderFinality`, H-14).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EquivocationProof {
     pub validator_id: ValidatorId,
@@ -1023,6 +1130,9 @@ pub struct EquivocationProof {
     pub view_a: u64,
     pub view_b: u64,
     pub phase: VotePhase,
+    /// Optional distinct second vote phase (defaults to `phase` when `None`, supporting
+    /// cross-phase `Commit` vs `HeaderFinality` equivocation detection, H-14).
+    pub phase_b: Option<VotePhase>,
     pub header_a: BlockHeader,
     pub sig_a: ValidatorVoteSig,
     pub header_b: BlockHeader,
@@ -1030,17 +1140,25 @@ pub struct EquivocationProof {
 }
 
 impl EquivocationProof {
+    /// Effective vote phase for `header_b` / `sig_b`.
+    #[inline]
+    pub const fn effective_phase_b(&self) -> VotePhase {
+        match self.phase_b {
+            Some(pb) => pb,
+            None => self.phase,
+        }
+    }
+
     /// Independently verify this equivocation proof against `verifier` in O(1).
-    ///
-    /// Valid iff:
-    /// 1. Both headers target the exact same `height`,
-    /// 2. `header_a.header_hash() != header_b.header_hash()` (genuinely conflicting blocks),
-    /// 3. Both `sig_a` and `sig_b` belong to `self.validator_id`, and
-    /// 4. Both signatures verify cryptographically over their respective canonical vote messages.
     pub fn verify(&self, verifier: &dyn ConsensusAuthVerifier) -> Result<(), FinalityError> {
         if self.header_a.height != self.height || self.header_b.height != self.height {
             return Err(FinalityError::InvalidFraudProof(
                 "equivocation headers must match proof height".to_string(),
+            ));
+        }
+        if self.header_a.shard_id != self.header_b.shard_id {
+            return Err(FinalityError::InvalidFraudProof(
+                "equivocation headers must belong to the same shard_id".to_string(),
             ));
         }
         if self.header_a.view != self.view_a || self.header_b.view != self.view_b {
@@ -1048,19 +1166,24 @@ impl EquivocationProof {
                 "equivocation header views mismatch proof views".to_string(),
             ));
         }
-        // For PrePrepare/Prepare/Commit, conflicting votes must be in the same view;
-        // for HeaderFinality (committed headers), ANY two distinct headers at the same height
-        // is an unforgivable finality equivocation regardless of view!
-        if self.phase != VotePhase::HeaderFinality && self.view_a != self.view_b {
+        let phase_a = self.phase;
+        let phase_b = self.effective_phase_b();
+        let both_finality = matches!(phase_a, VotePhase::Commit | VotePhase::HeaderFinality)
+            && matches!(phase_b, VotePhase::Commit | VotePhase::HeaderFinality);
+        // For non-finality phases (PrePrepare/Prepare), conflicting votes must share the exact
+        // same (phase, height, view). For finality phases (Commit / HeaderFinality), ANY two
+        // distinct headers at the same (shard_id, height) is an unforgivable finality equivocation
+        // regardless of view or whether one was Commit and the other HeaderFinality (H-14).
+        if !both_finality && (phase_a != phase_b || self.view_a != self.view_b) {
             return Err(FinalityError::InvalidFraudProof(
-                "non-finality equivocation must share the same (height, view)".to_string(),
+                "non-finality equivocation must share the same (phase, height, view)".to_string(),
             ));
         }
         let hash_a = self.header_a.header_hash();
         let hash_b = self.header_b.header_hash();
         if ct_eq_32(&hash_a, &hash_b) {
             return Err(FinalityError::InvalidFraudProof(
-                "headers are identical — not an equivocation".to_string(),
+                "headers are identical - not an equivocation".to_string(),
             ));
         }
         if self.sig_a.validator_id != self.validator_id
@@ -1070,8 +1193,8 @@ impl EquivocationProof {
                 "signature validator_id does not match accused validator".to_string(),
             ));
         }
-        let msg_a = self.header_a.vote_sign_bytes(self.phase);
-        let msg_b = self.header_b.vote_sign_bytes(self.phase);
+        let msg_a = self.header_a.vote_sign_bytes(phase_a);
+        let msg_b = self.header_b.vote_sign_bytes(phase_b);
         if !verifier.verify_validator_vote_non_repudiable(self.validator_id, &msg_a, &self.sig_a) {
             return Err(FinalityError::InvalidFraudProof(
                 "sig_a failed verification".to_string(),
@@ -1085,19 +1208,22 @@ impl EquivocationProof {
         Ok(())
     }
 
-    /// Compact binary serialization carrying full self-verifying headers + OTS signatures
-    /// (`<= 3,584 B` for `UniversalFraudCert` embedding).
+    /// Canonical binary serialization carrying full self-verifying 226-byte headers, distinct
+    /// `(phase_a, phase_b)`, and full WOTS+ signatures (fits `MAX_UNIVERSAL_FRAUD_CERT_BYTES`, H-10/H-14/M-19).
     pub fn to_compact_bytes(&self) -> Result<Vec<u8>, FinalityError> {
         let sa_len = u16::try_from(self.sig_a.ots_sig_bytes.len())
             .map_err(|_| FinalityError::InvalidFraudProof("sig_a too large".into()))?;
         let sb_len = u16::try_from(self.sig_b.ots_sig_bytes.len())
             .map_err(|_| FinalityError::InvalidFraudProof("sig_b too large".into()))?;
+        let phase_b = self.effective_phase_b();
         let mut out = Vec::with_capacity(
-            4 + 8 + 1 + 224 + 2 + self.sig_a.ots_sig_bytes.len() + 224 + 2 + self.sig_b.ots_sig_bytes.len(),
+            4 + 8 + 2 + BLOCK_HEADER_BYTES + 2 + self.sig_a.ots_sig_bytes.len()
+                + BLOCK_HEADER_BYTES + 2 + self.sig_b.ots_sig_bytes.len(),
         );
-        out.extend_from_slice(b"EQPF");
+        out.extend_from_slice(b"EQP2");
         out.extend_from_slice(&self.validator_id.to_le_bytes());
         out.push(self.phase as u8);
+        out.push(phase_b as u8);
         out.extend_from_slice(&self.header_a.to_bytes());
         out.extend_from_slice(&sa_len.to_le_bytes());
         out.extend_from_slice(&self.sig_a.ots_sig_bytes);
@@ -1107,24 +1233,32 @@ impl EquivocationProof {
         Ok(out)
     }
 
-    /// Decode a self-verifying [`EquivocationProof`] produced by [`Self::to_compact_bytes`].
+    /// Decode a self-verifying [`EquivocationProof`] produced by [`Self::to_compact_bytes`]
+    /// (supports both v2 `EQP2` with `phase_b` + `shard_id` and legacy `EQPF`).
     pub fn from_compact_bytes(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() < 4 + 8 + 1 + 224 + 2 + 224 + 2 || &bytes[0..4] != b"EQPF" {
+        if bytes.len() < 14 {
+            return None;
+        }
+        let is_v2 = &bytes[0..4] == b"EQP2";
+        if !is_v2 && &bytes[0..4] != b"EQPF" {
             return None;
         }
         let validator_id = u64::from_le_bytes(bytes[4..12].try_into().ok()?);
         let phase = VotePhase::from_u8(bytes[12])?;
-        let mut off = 13usize;
-        let ha_arr: &[u8; 224] = bytes.get(off..off + 224)?.try_into().ok()?;
-        let header_a = BlockHeader::from_bytes(ha_arr);
-        off += 224;
+        let (phase_b, mut off, hdr_len) = if is_v2 {
+            let pb = VotePhase::from_u8(bytes[13])?;
+            (Some(pb), 14usize, BLOCK_HEADER_BYTES)
+        } else {
+            (None, 13usize, 224usize)
+        };
+        let header_a = BlockHeader::from_slice(bytes.get(off..off + hdr_len)?)?;
+        off += hdr_len;
         let sa_len = u16::from_le_bytes(bytes.get(off..off + 2)?.try_into().ok()?) as usize;
         off += 2;
         let sig_a_bytes = bytes.get(off..off + sa_len)?.to_vec();
         off += sa_len;
-        let hb_arr: &[u8; 224] = bytes.get(off..off + 224)?.try_into().ok()?;
-        let header_b = BlockHeader::from_bytes(hb_arr);
-        off += 224;
+        let header_b = BlockHeader::from_slice(bytes.get(off..off + hdr_len)?)?;
+        off += hdr_len;
         let sb_len = u16::from_le_bytes(bytes.get(off..off + 2)?.try_into().ok()?) as usize;
         off += 2;
         let sig_b_bytes = bytes.get(off..off + sb_len)?.to_vec();
@@ -1138,6 +1272,7 @@ impl EquivocationProof {
             view_a: header_a.view,
             view_b: header_b.view,
             phase,
+            phase_b,
             header_a,
             sig_a: ValidatorVoteSig {
                 validator_id,
@@ -1158,12 +1293,16 @@ impl EquivocationProof {
         let ha = self.header_a.header_hash();
         let hb = self.header_b.header_hash();
         let (first, second) = if ha <= hb { (ha, hb) } else { (hb, ha) };
+        let pa = self.phase as u8;
+        let pb = self.effective_phase_b() as u8;
+        let (p0, p1) = if pa <= pb { (pa, pb) } else { (pb, pa) };
         domain_digest_256(
-            b"VRNM_EQUIV_PROOF_V1",
+            b"VRNM_EQUIV_PROOF_V2",
             &[
+                &self.header_a.shard_id.to_le_bytes(),
                 &self.validator_id.to_le_bytes(),
                 &self.height.to_le_bytes(),
-                &[self.phase as u8],
+                &[p0, p1],
                 &first,
                 &second,
             ],
@@ -1200,13 +1339,16 @@ pub struct InvalidStateFraudProof {
 impl InvalidStateFraudProof {
     /// Independently verify that `offending_header` truly violates the claimed protocol rule
     /// AND was signed by at least 1 active committee validator in `offending_qc`, authenticating
-    /// `parent_header` against `locked_headers` / `checkpoints` (or genesis for height 1).
-    pub fn verify_with_context(
+    /// `parent_header` against `locked_headers` / `checkpoints` (or genesis for height 1) and
+    /// verifying transaction auth under the real `chain_id` / optional `tx_verifier` (C-07).
+    pub fn verify_with_chain_context(
         &self,
         verifier: &dyn ConsensusAuthVerifier,
         locked_headers: &BTreeMap<u64, BlockHeader>,
         checkpoints: &BTreeMap<u64, SubjectiveCheckpoint>,
         active_committee: Option<&BTreeSet<ValidatorId>>,
+        chain_id: u64,
+        tx_verifier: Option<&dyn crate::state_validity::TxAuthVerifier>,
     ) -> Result<Vec<ValidatorId>, FinalityError> {
         let signers = self.offending_qc.verify(
             &self.offending_header,
@@ -1233,8 +1375,6 @@ impl InvalidStateFraudProof {
 
         let rule_violated = match self.violation {
             StateViolationKind::SupplyInflation => {
-                // Self-contained header invariant failure needs no parent; monotonic decrease
-                // strictly requires an authenticated parent_header that offending_header links to.
                 if self.offending_header.check_supply_invariants().is_err() {
                     true
                 } else {
@@ -1266,9 +1406,6 @@ impl InvalidStateFraudProof {
             StateViolationKind::UnauthorizedSpend
             | StateViolationKind::SpentNullifierReplay
             | StateViolationKind::InvalidStateRoot => {
-                // Verify parent linkage AND decode + cryptographically verify the compact
-                // StateFraudProof directly against offending_header & parent_header roots
-                // (eliminating both unverified witness forgery and impossible tx_root fixed point).
                 let parent_linked = self.offending_header.height == 1
                     && ct_eq_32(&self.offending_header.prev_header_hash, &GENESIS_HEADER_HASH)
                     || (self.offending_header.height
@@ -1302,9 +1439,30 @@ impl InvalidStateFraudProof {
 
                     if !headers_match {
                         false
+                    } else if let Some(custom_tx_v) = tx_verifier {
+                        struct DynTxAuthRef<'a>(&'a dyn crate::state_validity::TxAuthVerifier);
+                        impl crate::state_validity::TxAuthVerifier for DynTxAuthRef<'_> {
+                            fn verify_tx_auth(
+                                &self,
+                                tx: &crate::state_validity::ValidatedTx,
+                            ) -> Result<
+                                crate::state_validity::NullifierKey,
+                                crate::state_validity::TxAuthError,
+                            > {
+                                self.0.verify_tx_auth(tx)
+                            }
+                        }
+                        crate::state_validity::verify_state_fraud_proof::<
+                            crate::protocol_bridge::Sha3StateHash256,
+                            _,
+                        >(&sfp, &DynTxAuthRef(custom_tx_v))
+                        .is_ok()
                     } else {
+                        // C-07: Use real configured `chain_id` (not hardcoded 1); `UnifiedTxAuthVerifier`
+                        // returns `UnverifiableStatelessly` for private-share `ItUss` txs so honest
+                        // `ItUss` txs never trigger false-fraud slashing!
                         let tx_v = crate::protocol_bridge::UnifiedTxAuthVerifier::public_ots(
-                            1,
+                            chain_id,
                             self.offending_header.height,
                         );
                         crate::state_validity::verify_state_fraud_proof::<
@@ -1325,6 +1483,18 @@ impl InvalidStateFraudProof {
             ));
         }
         Ok(signers)
+    }
+
+    /// Verify using default Mainnet `chain_id = 1` (prefer [`Self::verify_with_chain_context`]
+    /// on non-Mainnet chains or when an active `UssVerifierKeyStore` is available).
+    pub fn verify_with_context(
+        &self,
+        verifier: &dyn ConsensusAuthVerifier,
+        locked_headers: &BTreeMap<u64, BlockHeader>,
+        checkpoints: &BTreeMap<u64, SubjectiveCheckpoint>,
+        active_committee: Option<&BTreeSet<ValidatorId>>,
+    ) -> Result<Vec<ValidatorId>, FinalityError> {
+        self.verify_with_chain_context(verifier, locked_headers, checkpoints, active_committee, 1, None)
     }
 
     /// Independently verify this fraud proof without external locked-header context (only
@@ -1410,6 +1580,7 @@ pub struct SafetyFreezeStatus {
 /// Byzantine attacks.
 #[derive(Debug, Clone)]
 pub struct FinalityGuard {
+    chain_id: u64,
     max_reorg_depth: u64,
     committee_size: usize,
     active_committee: Option<BTreeSet<ValidatorId>>,
@@ -1421,6 +1592,8 @@ pub struct FinalityGuard {
     fraud_log: Vec<FraudProof>,
     safety_frozen: bool,
     freeze_reason: Option<String>,
+    /// Optional expected `fraud_bundle_root` pinned by `GlassBreakCoordinator` (H-13).
+    expected_fraud_bundle_root: Option<Digest32>,
 }
 
 impl FinalityGuard {
@@ -1431,6 +1604,7 @@ impl FinalityGuard {
             return Err(FinalityError::InvalidConfig("committee_size must be >= 1"));
         }
         Ok(Self {
+            chain_id: 1,
             max_reorg_depth,
             committee_size,
             active_committee: None,
@@ -1442,7 +1616,43 @@ impl FinalityGuard {
             fraud_log: Vec::new(),
             safety_frozen: false,
             freeze_reason: None,
+            expected_fraud_bundle_root: None,
         })
+    }
+
+    /// Configure the real `chain_id` for state fraud proof transaction verification (C-07).
+    pub fn set_chain_id(&mut self, chain_id: u64) {
+        self.chain_id = chain_id;
+    }
+
+    /// Configured `chain_id` used for transaction auth verification.
+    #[inline]
+    pub const fn chain_id(&self) -> u64 {
+        self.chain_id
+    }
+
+    /// Record the deterministic `fraud_bundle_root` from a verified `GlassBreakCoordinator`
+    /// so `apply_glass_break_recovery` verifies exact fraud bundle alignment (H-13).
+    pub fn set_expected_fraud_bundle_root(&mut self, root: Digest32) {
+        self.expected_fraud_bundle_root = Some(root);
+    }
+
+    /// Restore safety-freeze & slashed-equivocator state directly on restart (H-21).
+    pub fn restore_safety_freeze(
+        &mut self,
+        slashed: impl IntoIterator<Item = ValidatorId>,
+        reason: Option<String>,
+        frozen: bool,
+    ) {
+        for vid in slashed {
+            self.slashed_equivocators.insert(vid);
+        }
+        if frozen {
+            self.safety_frozen = true;
+            if self.freeze_reason.is_none() {
+                self.freeze_reason = reason.or_else(|| Some("restored safety freeze".to_string()));
+            }
+        }
     }
 
     /// Pin an explicit active committee membership set.
@@ -1542,13 +1752,104 @@ impl FinalityGuard {
     /// [`crate::glass_break::RecoveryGenesisHeader`] signed by `>= 2f_new + 1` distinct members
     /// of the reconstituted honest committee `new_committee` (excluding all proven equivocators).
     ///
-    /// Pins the verified recovery checkpoint so any competing cartel branch is rejected forever.
+    /// Strictly enforces `self.safety_frozen == true`, authenticated `parent_checkpoint_hash`,
+    /// exact `slashed_offenders_root`, and non-zero/matching `fraud_bundle_root` (H-13).
     pub fn apply_glass_break_recovery(
         &mut self,
         header: &crate::glass_break::RecoveryGenesisHeader,
         verifier: &dyn ConsensusAuthVerifier,
         new_committee: &[ValidatorId],
     ) -> Result<(), FinalityError> {
+        // H-13: Healthy nodes NEVER allow unauthenticated committee replacement or lock wiping!
+        if !self.safety_frozen {
+            return Err(FinalityError::InvalidFraudProof(
+                "apply_glass_break_recovery requires FinalityGuard to be in safety_frozen state"
+                    .into(),
+            ));
+        }
+
+        // H-13: Verify parent_checkpoint_hash & parent_state_root against local locked history or
+        // pinned checkpoints (or genesis if parent_checkpoint_height == 0).
+        if header.parent_checkpoint_height == 0 {
+            if let Some(cp0) = self.checkpoints.get(&0) {
+                if !ct_eq_32(&cp0.header_hash, &header.parent_checkpoint_hash)
+                    || !ct_eq_32(&cp0.state_root, &header.parent_state_root)
+                {
+                    return Err(FinalityError::CheckpointMismatch {
+                        height: 0,
+                        expected_hash: cp0.header_hash,
+                        got_hash: header.parent_checkpoint_hash,
+                    });
+                }
+            } else if !ct_eq_32(&GENESIS_HEADER_HASH, &header.parent_checkpoint_hash) {
+                return Err(FinalityError::CheckpointMismatch {
+                    height: 0,
+                    expected_hash: GENESIS_HEADER_HASH,
+                    got_hash: header.parent_checkpoint_hash,
+                });
+            }
+        } else if let Some(locked_p) = self.locked_headers.get(&header.parent_checkpoint_height) {
+            let expected_hash = locked_p.header_hash();
+            if !ct_eq_32(&expected_hash, &header.parent_checkpoint_hash)
+                || !ct_eq_32(&locked_p.state_root, &header.parent_state_root)
+            {
+                return Err(FinalityError::CheckpointMismatch {
+                    height: header.parent_checkpoint_height,
+                    expected_hash,
+                    got_hash: header.parent_checkpoint_hash,
+                });
+            }
+        } else if let Some(cp) = self.checkpoints.get(&header.parent_checkpoint_height) {
+            if !ct_eq_32(&cp.header_hash, &header.parent_checkpoint_hash)
+                || !ct_eq_32(&cp.state_root, &header.parent_state_root)
+            {
+                return Err(FinalityError::CheckpointMismatch {
+                    height: header.parent_checkpoint_height,
+                    expected_hash: cp.header_hash,
+                    got_hash: header.parent_checkpoint_hash,
+                });
+            }
+        } else {
+            return Err(FinalityError::CheckpointMismatch {
+                height: header.parent_checkpoint_height,
+                expected_hash: [0u8; 32],
+                got_hash: header.parent_checkpoint_hash,
+            });
+        }
+
+        // H-13: Verify slashed_offenders_root commits to the exact local slashed_equivocators set.
+        if self.slashed_equivocators.is_empty() {
+            return Err(FinalityError::InvalidFraudProof(
+                "cannot recover without locally proven slashed equivocators".into(),
+            ));
+        }
+        let mut off_raw = Vec::with_capacity(self.slashed_equivocators.len() * 8);
+        for &vid in &self.slashed_equivocators {
+            off_raw.extend_from_slice(&vid.to_le_bytes());
+        }
+        let expected_offenders_root =
+            domain_digest_256(b"VRNM_SLASHED_OFFENDERS_V1", &[&off_raw]);
+        if !ct_eq_32(&expected_offenders_root, &header.slashed_offenders_root) {
+            return Err(FinalityError::InvalidFraudProof(
+                "RecoveryGenesisHeader slashed_offenders_root mismatches local slashed offenders"
+                    .into(),
+            ));
+        }
+
+        // H-13: Verify fraud_bundle_root is non-zero and matches expected bundle root if pinned.
+        if header.fraud_bundle_root == [0u8; 32] {
+            return Err(FinalityError::InvalidFraudProof(
+                "RecoveryGenesisHeader fraud_bundle_root cannot be zero".into(),
+            ));
+        }
+        if let Some(expected_fbr) = self.expected_fraud_bundle_root
+            && !ct_eq_32(&expected_fbr, &header.fraud_bundle_root)
+        {
+            return Err(FinalityError::InvalidFraudProof(
+                "RecoveryGenesisHeader fraud_bundle_root mismatches pinned fraud bundle".into(),
+            ));
+        }
+
         let new_set: BTreeSet<ValidatorId> = new_committee
             .iter()
             .copied()
@@ -1598,21 +1899,18 @@ impl FinalityGuard {
         let cp = header.to_subjective_checkpoint();
         self.committee_size = new_set.len();
         self.active_committee = Some(new_set);
-        // Prune stale cartel headers at or above the recovery checkpoint height (H-26).
+        // Prune stale cartel headers strictly above the recovery checkpoint height (H-26).
         self.locked_headers.retain(|&h, _| h < cp.height);
         self.locked_qcs.retain(|&h, _| h < cp.height);
         self.checkpoints.insert(cp.height, cp);
         self.safety_frozen = false;
         self.freeze_reason = None;
+        self.expected_fraud_bundle_root = None;
         Ok(())
     }
 
-    /// Verify `header` + `qc` against supply invariants, subjective checkpoints, finality locks,
-    /// `max_reorg_depth`, and quorum signatures. Locks the header if valid.
-    ///
-    /// If `header` conflicts with an already-locked header at the same height AND carries valid
-    /// signatures from validators who also signed the locked header, automatically extracts
-    /// [`EquivocationProof`]s, records slashing, and triggers Safety Freeze if `> f` equivocated!
+    /// Verify `header` + `qc` against finality phase, supply invariants, subjective checkpoints,
+    /// finality locks, `max_reorg_depth`, and quorum signatures. Locks the header if valid.
     pub fn check_and_lock_header(
         &mut self,
         header: &BlockHeader,
@@ -1628,7 +1926,15 @@ impl FinalityGuard {
             });
         }
 
-        // 1. Supply conservation & 21M hard cap check (1-of-N invariant).
+        // H-14: ONLY Commit or HeaderFinality QCs can permanently finalize a block header!
+        if !matches!(qc.phase, VotePhase::Commit | VotePhase::HeaderFinality) {
+            return Err(FinalityError::InvalidQuorumCertificate(format!(
+                "non-finality QC phase {:?} cannot lock header (requires Commit or HeaderFinality)",
+                qc.phase
+            )));
+        }
+
+        // 1. Supply conservation & epoch cumulative cap check (1-of-N invariant).
         header.check_supply_invariants()?;
 
         let incoming_hash = header.header_hash();
@@ -1677,7 +1983,7 @@ impl FinalityGuard {
             }
         }
 
-        // 4. Parent hash continuity check against locked parent or genesis.
+        // 4. Parent hash continuity & per-block emission ceiling check (M-16).
         if header.height == 1 {
             if !ct_eq_32(&header.prev_header_hash, &GENESIS_HEADER_HASH) {
                 return Err(FinalityError::BrokenParentLink {
@@ -1702,12 +2008,27 @@ impl FinalityGuard {
                         "monotonic total_minted decreased across blocks".to_string(),
                     ));
                 }
-            } else if let Some(cp) = self.checkpoints.get(&parent_h)
-                && !ct_eq_32(&header.prev_header_hash, &cp.header_hash)
-            {
+                let minted_delta = header.total_minted - parent.total_minted;
+                let max_epoch_mint = crate::tokenomics::smooth_epoch_reward(header.epoch);
+                if minted_delta > max_epoch_mint {
+                    return Err(FinalityError::SupplyInvariantViolation(format!(
+                        "per-block total_minted delta ({minted_delta}) exceeds smooth_epoch_reward({}) ({max_epoch_mint})",
+                        header.epoch
+                    )));
+                }
+            } else if let Some(cp) = self.checkpoints.get(&parent_h) {
+                if !ct_eq_32(&header.prev_header_hash, &cp.header_hash) {
+                    return Err(FinalityError::BrokenParentLink {
+                        height: header.height,
+                        expected_prev: cp.header_hash,
+                        got_prev: header.prev_header_hash,
+                    });
+                }
+            } else if !self.checkpoints.contains_key(&header.height) {
+                // M-16: Require sequential parent presence unless header.height itself is a pinned checkpoint!
                 return Err(FinalityError::BrokenParentLink {
                     height: header.height,
-                    expected_prev: cp.header_hash,
+                    expected_prev: [0u8; 32],
                     got_prev: header.prev_header_hash,
                 });
             }
@@ -1781,11 +2102,13 @@ impl FinalityGuard {
                 }
             }
             FraudProof::InvalidState(sf) => {
-                let signers = sf.verify_with_context(
+                let signers = sf.verify_with_chain_context(
                     verifier,
                     &self.locked_headers,
                     &self.checkpoints,
                     self.active_committee.as_ref(),
+                    self.chain_id,
+                    None,
                 )?;
                 let height = sf.offending_header.height;
                 let violation = sf.violation;
@@ -1831,7 +2154,8 @@ impl FinalityGuard {
 }
 
 /// Extract cryptographic [`EquivocationProof`]s for every validator that signed BOTH
-/// `header_a` (in `qc_a`) and conflicting `header_b` (in `qc_b`) at the same height.
+/// `header_a` (in `qc_a`) and conflicting `header_b` (in `qc_b`) at the same `(shard_id, height)`,
+/// preserving distinct `(qc_a.phase, qc_b.phase)` so cross-phase double-finalization always verifies (H-14).
 pub fn extract_equivocation_proofs(
     header_a: &BlockHeader,
     qc_a: &QuorumCertificate,
@@ -1839,15 +2163,12 @@ pub fn extract_equivocation_proofs(
     qc_b: &QuorumCertificate,
     verifier: &dyn ConsensusAuthVerifier,
 ) -> Vec<EquivocationProof> {
-    if header_a.height != header_b.height || ct_eq_32(&header_a.header_hash(), &header_b.header_hash())
+    if header_a.height != header_b.height
+        || header_a.shard_id != header_b.shard_id
+        || ct_eq_32(&header_a.header_hash(), &header_b.header_hash())
     {
         return Vec::new();
     }
-    let phase = if qc_a.phase == qc_b.phase {
-        qc_a.phase
-    } else {
-        VotePhase::HeaderFinality
-    };
 
     let mut sigs_a: BTreeMap<ValidatorId, &ValidatorVoteSig> = BTreeMap::new();
     for s in &qc_a.signatures {
@@ -1862,7 +2183,8 @@ pub fn extract_equivocation_proofs(
                 height: header_a.height,
                 view_a: header_a.view,
                 view_b: header_b.view,
-                phase,
+                phase: qc_a.phase,
+                phase_b: Some(qc_b.phase),
                 header_a: header_a.clone(),
                 sig_a: sig_a.clone(),
                 header_b: header_b.clone(),
@@ -1888,6 +2210,10 @@ impl LightClient {
         Ok(Self {
             guard: FinalityGuard::new(committee_size, DEFAULT_MAX_REORG_DEPTH)?,
         })
+    }
+
+    pub fn set_chain_id(&mut self, chain_id: u64) {
+        self.guard.set_chain_id(chain_id);
     }
 
     pub fn pin_checkpoint(&mut self, cp: SubjectiveCheckpoint) -> Result<(), FinalityError> {
@@ -1968,6 +2294,7 @@ mod tests {
 
     fn sample_header(height: u64, prev: Digest32, state_tag: u8) -> BlockHeader {
         BlockHeader {
+            shard_id: 0,
             height,
             epoch: height / 10,
             view: 0,
@@ -2198,6 +2525,7 @@ mod tests {
                 view_a: 0,
                 view_b: 0,
                 phase: VotePhase::HeaderFinality,
+                phase_b: None,
                 sig_a: k_out.sign_message(&ha.vote_sign_bytes(VotePhase::HeaderFinality)),
                 sig_b: k_out.sign_message(&hb.vote_sign_bytes(VotePhase::HeaderFinality)),
                 header_a: ha,
@@ -2212,5 +2540,64 @@ mod tests {
             );
         }
         assert!(!fg.is_safety_frozen());
+    }
+
+    #[test]
+    fn test_h13_h14_m16_finality_guard_hardening() {
+        let (keys, reg) = make_committee(4);
+        let all_refs: Vec<&HashOtsValidatorKey> = keys.iter().collect();
+        let mut fg = FinalityGuard::new(4, 0).unwrap();
+        fg.set_active_committee((0..4).collect());
+
+        // H-14: PrePrepare and Prepare QCs MUST NEVER finalize a header!
+        let h1 = sample_header(1, GENESIS_HEADER_HASH, 0x01);
+        let qc_pre = sign_header(&h1, VotePhase::PrePrepare, &all_refs);
+        let qc_prep = sign_header(&h1, VotePhase::Prepare, &all_refs);
+        assert!(fg.check_and_lock_header(&h1, &qc_pre, &reg).is_err());
+        assert!(fg.check_and_lock_header(&h1, &qc_prep, &reg).is_err());
+
+        // Commit QC locks height 1.
+        let qc1_commit = sign_header(&h1, VotePhase::Commit, &all_refs);
+        fg.check_and_lock_header(&h1, &qc1_commit, &reg).unwrap();
+
+        // M-16: Skipping height 2 to height 3 without parent or checkpoint MUST fail!
+        let h3_orphan = sample_header(3, h1.header_hash(), 0x03);
+        let qc3_orphan = sign_header(&h3_orphan, VotePhase::HeaderFinality, &all_refs);
+        assert!(fg.check_and_lock_header(&h3_orphan, &qc3_orphan, &reg).is_err());
+
+        // M-16: Per-block emission exceeding smooth_epoch_reward(epoch) MUST fail!
+        let mut h2_overmint = sample_header(2, h1.header_hash(), 0x02);
+        let excess = crate::tokenomics::smooth_epoch_reward(h2_overmint.epoch) + 1;
+        h2_overmint.total_minted = h1.total_minted + excess;
+        h2_overmint.circulating_supply = h2_overmint.total_minted - h2_overmint.total_burned;
+        let qc2_over = sign_header(&h2_overmint, VotePhase::HeaderFinality, &all_refs);
+        assert!(matches!(
+            fg.check_and_lock_header(&h2_overmint, &qc2_over, &reg),
+            Err(FinalityError::SupplyInvariantViolation(_))
+        ));
+
+        // H-13: Healthy (unfrozen) FinalityGuard MUST reject apply_glass_break_recovery!
+        let fake_rec = crate::glass_break::RecoveryGenesisHeader {
+            shard_id: 0,
+            recovery_epoch: 1,
+            parent_checkpoint_height: 1,
+            parent_checkpoint_hash: h1.header_hash(),
+            parent_state_root: h1.state_root,
+            slashed_offenders_root: [0xAA; 32],
+            new_validator_set_root: [0xBB; 32],
+            fraud_bundle_root: [0xCC; 32],
+            signatures: Vec::new(),
+        };
+        assert!(fg.apply_glass_break_recovery(&fake_rec, &reg, &[0, 1, 2, 3]).is_err());
+
+        // H-14: Cross-phase equivocation (Commit vs HeaderFinality) extracts verifiable proofs!
+        let h1_evil = sample_header(1, GENESIS_HEADER_HASH, 0xEE);
+        let qc1_evil_hf = sign_header(&h1_evil, VotePhase::HeaderFinality, &all_refs[0..3]);
+        assert!(matches!(
+            fg.check_and_lock_header(&h1_evil, &qc1_evil_hf, &reg),
+            Err(FinalityError::FinalityLockViolation { height: 1, .. })
+        ));
+        assert!(fg.is_safety_frozen(), "cross-phase double-finalization must trigger freeze");
+        assert_eq!(fg.slashed_equivocators().len(), 3);
     }
 }

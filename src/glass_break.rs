@@ -41,8 +41,10 @@ use crate::safety_finality::{
 };
 use crate::tokenomics::{SlashingOffense, TokenomicsEngine, ValidatorId};
 
-/// Hard wire size cap for any serialized [`UniversalFraudCert`] (4 KiB).
-pub const MAX_UNIVERSAL_FRAUD_CERT_BYTES: usize = 4_096;
+/// Hard wire size cap for any serialized [`UniversalFraudCert`] (16 KiB, H-10).
+/// Large enough to carry full WOTS+ equivocation pairs (> 5 KB), multi-parent DAG equivocation
+/// proofs, lossless `StateFraudProof` witnesses, and full `ShardDeltaFraudProof` delta batches.
+pub const MAX_UNIVERSAL_FRAUD_CERT_BYTES: usize = 16_384;
 
 /// Magic bytes for compact binary [`UniversalFraudCert`].
 pub const FRAUD_CERT_MAGIC: [u8; 4] = *b"VRFC";
@@ -50,8 +52,231 @@ pub const FRAUD_CERT_MAGIC: [u8; 4] = *b"VRFC";
 /// Maximum embedded offender IDs in a single compact [`UniversalFraudCert`].
 pub const MAX_CERT_OFFENDERS: usize = 64;
 
-/// Maximum compact evidence payload inside [`UniversalFraudCert`] (`<= 3,584 B` matching `#24`).
-pub const MAX_COMPACT_EVIDENCE_BYTES: usize = 3_584;
+/// Maximum compact evidence payload inside [`UniversalFraudCert`] (`<= 15,360 B`, H-10).
+pub const MAX_COMPACT_EVIDENCE_BYTES: usize = 15_360;
+
+/// On-chain registered `ItStreamChannel` anchor required to verify `ChannelDispute` fraud certs
+/// without trusting self-referential fields from the dispute payload (C-06).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelAnchorRecord {
+    pub channel_id: u64,
+    pub expected_r: u128,
+    pub payer_hash_anchor: Digest32,
+    pub counterparty_id: ValidatorId,
+}
+
+/// Canonical verification context anchoring [`UniversalFraudCert`] checks to chain state (C-06, C-07).
+pub struct UniversalFraudVerifyContext<'a> {
+    pub chain_id: u64,
+    pub active_committee: Option<&'a BTreeSet<ValidatorId>>,
+    pub known_parent_hashes: Option<&'a BTreeSet<Digest32>>,
+    pub tx_verifier: Option<&'a dyn crate::state_validity::TxAuthVerifier>,
+    pub registered_session_certs: Option<&'a BTreeSet<Digest32>>,
+    pub channel_anchors: Option<&'a BTreeMap<u64, ChannelAnchorRecord>>,
+}
+
+impl Default for UniversalFraudVerifyContext<'_> {
+    fn default() -> Self {
+        Self {
+            chain_id: 1,
+            active_committee: None,
+            known_parent_hashes: None,
+            tx_verifier: None,
+            registered_session_certs: None,
+            channel_anchors: None,
+        }
+    }
+}
+
+/// Canonical signing payload binding offenders to a `StateFraud` header hash (C-06).
+pub fn state_fraud_sign_bytes(
+    chain_id: u64,
+    shard_id: u16,
+    epoch: u64,
+    offending_block_hash: &Digest32,
+) -> Vec<u8> {
+    domain_digest_256(
+        b"VRNM_STATE_FRAUD_ATTEST_V2",
+        &[
+            &chain_id.to_le_bytes(),
+            &shard_id.to_le_bytes(),
+            &epoch.to_le_bytes(),
+            offending_block_hash,
+        ],
+    )
+    .to_vec()
+}
+
+/// Canonical signing payload binding culprit / committee witnesses to a `SpdzBlame` transcript (C-06).
+pub fn spdz_blame_sign_bytes(
+    shard_id: u16,
+    epoch: u64,
+    session_id: u64,
+    culprit_vid: ValidatorId,
+    blame_bytes: &[u8],
+) -> Vec<u8> {
+    domain_digest_256(
+        b"VRNM_SPDZ_BLAME_ATTEST_V2",
+        &[
+            &shard_id.to_le_bytes(),
+            &epoch.to_le_bytes(),
+            &session_id.to_le_bytes(),
+            &culprit_vid.to_le_bytes(),
+            blame_bytes,
+        ],
+    )
+    .to_vec()
+}
+
+/// Canonical signing payload binding offending shard proposers/validators to a `ShardCheckpointHeader` (C-06).
+pub fn shard_delta_sign_bytes(shard_id: u16, epoch: u64, bad_header_bytes: &[u8]) -> Vec<u8> {
+    domain_digest_256(
+        b"VRNM_SHARD_DELTA_ATTEST_V2",
+        &[
+            &shard_id.to_le_bytes(),
+            &epoch.to_le_bytes(),
+            bad_header_bytes,
+        ],
+    )
+    .to_vec()
+}
+
+/// Canonical signing payload binding an authenticated signer to a `DelegationCapBreach` proof (C-06).
+pub fn delegation_breach_sign_bytes(
+    shard_id: u16,
+    epoch: u64,
+    cert_id: &Digest32,
+    inner_proof_bytes: &[u8],
+) -> Vec<u8> {
+    domain_digest_256(
+        b"VRNM_DELEG_BREACH_ATTEST_V2",
+        &[
+            &shard_id.to_le_bytes(),
+            &epoch.to_le_bytes(),
+            cert_id,
+            inner_proof_bytes,
+        ],
+    )
+    .to_vec()
+}
+
+/// Canonical signing payload binding an authenticated counterparty/witness to a `ChannelDispute` (C-06).
+pub fn channel_dispute_sign_bytes(
+    shard_id: u16,
+    epoch: u64,
+    channel_id: u64,
+    dispute_bytes: &[u8],
+) -> Vec<u8> {
+    domain_digest_256(
+        b"VRNM_CHAN_DISPUTE_ATTEST_V2",
+        &[
+            &shard_id.to_le_bytes(),
+            &epoch.to_le_bytes(),
+            &channel_id.to_le_bytes(),
+            dispute_bytes,
+        ],
+    )
+    .to_vec()
+}
+
+/// Encode an authenticated fraud-evidence envelope:
+/// `magic(4) | prefix | inner_len(2) | inner | sig_count(2) | [vid(8) | sig_len(2) | sig_bytes]*`
+pub fn encode_authenticated_evidence(
+    magic: &[u8; 4],
+    prefix: &[u8],
+    inner: &[u8],
+    sigs: &[ValidatorVoteSig],
+) -> Result<Vec<u8>, GlassBreakError> {
+    if sigs.is_empty() || sigs.len() > MAX_CERT_OFFENDERS {
+        return Err(GlassBreakError::InvalidProof(
+            "authenticated evidence requires 1..=64 cryptographic signatures".into(),
+        ));
+    }
+    let inner_len = u16::try_from(inner.len()).map_err(|_| GlassBreakError::CertTooLarge {
+        actual: inner.len(),
+        max: MAX_COMPACT_EVIDENCE_BYTES,
+    })?;
+    let mut out = Vec::with_capacity(4 + prefix.len() + 2 + inner.len() + 2 + sigs.len() * 128);
+    out.extend_from_slice(magic);
+    out.extend_from_slice(prefix);
+    out.extend_from_slice(&inner_len.to_le_bytes());
+    out.extend_from_slice(inner);
+    out.extend_from_slice(&(sigs.len() as u16).to_le_bytes());
+    for s in sigs {
+        let slen = u16::try_from(s.ots_sig_bytes.len()).map_err(|_| {
+            GlassBreakError::InvalidProof("validator signature exceeds u16 length".into())
+        })?;
+        out.extend_from_slice(&s.validator_id.to_le_bytes());
+        out.extend_from_slice(&slen.to_le_bytes());
+        out.extend_from_slice(&s.ots_sig_bytes);
+    }
+    if out.len() > MAX_COMPACT_EVIDENCE_BYTES {
+        return Err(GlassBreakError::CertTooLarge {
+            actual: out.len(),
+            max: MAX_COMPACT_EVIDENCE_BYTES,
+        });
+    }
+    Ok(out)
+}
+
+/// Decode an authenticated fraud-evidence envelope produced by [`encode_authenticated_evidence`].
+pub fn decode_authenticated_evidence<'a>(
+    bytes: &'a [u8],
+    magic: &[u8; 4],
+    prefix_len: usize,
+) -> Result<(&'a [u8], &'a [u8], Vec<ValidatorVoteSig>), GlassBreakError> {
+    let hdr = 4usize
+        .checked_add(prefix_len)
+        .and_then(|v| v.checked_add(2))
+        .ok_or(GlassBreakError::InvalidEncoding("envelope header overflow"))?;
+    if bytes.len() < hdr || &bytes[0..4] != magic {
+        return Err(GlassBreakError::InvalidProof(
+            "evidence missing required authenticated envelope magic".into(),
+        ));
+    }
+    let prefix = &bytes[4..4 + prefix_len];
+    let inner_len =
+        u16::from_le_bytes([bytes[4 + prefix_len], bytes[5 + prefix_len]]) as usize;
+    let inner_start = hdr;
+    let inner_end = inner_start
+        .checked_add(inner_len)
+        .ok_or(GlassBreakError::InvalidEncoding("inner length overflow"))?;
+    if bytes.len() < inner_end + 2 {
+        return Err(GlassBreakError::InvalidEncoding("truncated authenticated evidence"));
+    }
+    let inner = &bytes[inner_start..inner_end];
+    let sig_count = u16::from_le_bytes([bytes[inner_end], bytes[inner_end + 1]]) as usize;
+    if sig_count == 0 || sig_count > MAX_CERT_OFFENDERS {
+        return Err(GlassBreakError::InvalidProof(
+            "authenticated evidence must contain 1..=64 signatures".into(),
+        ));
+    }
+    let mut off = inner_end + 2;
+    let mut sigs = Vec::with_capacity(sig_count);
+    for _ in 0..sig_count {
+        if off + 10 > bytes.len() {
+            return Err(GlassBreakError::InvalidEncoding("truncated signature header"));
+        }
+        let vid = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+        let slen = u16::from_le_bytes(bytes[off + 8..off + 10].try_into().unwrap()) as usize;
+        off += 10;
+        if off + slen > bytes.len() {
+            return Err(GlassBreakError::InvalidEncoding("truncated signature bytes"));
+        }
+        sigs.push(ValidatorVoteSig {
+            validator_id: vid,
+            ots_sig_bytes: bytes[off..off + slen].to_vec(),
+            uss_tag: None,
+        });
+        off += slen;
+    }
+    if off != bytes.len() {
+        return Err(GlassBreakError::InvalidEncoding(
+            "trailing bytes in authenticated evidence envelope",
+        ));
+    }
+    Ok((prefix, inner, sigs))
+}
 
 /// Discriminant for every class of 1-of-N provable fraud supported by Glass-Break Recovery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -185,9 +410,9 @@ impl UniversalFraudCert {
         Ok(cert)
     }
 
-    /// Build a compact, self-verifying `<= 4 KB` `UniversalFraudCert` directly from a verified
-    /// [`EquivocationProof`], embedding both full signed headers (`EQPF`) so any receiver can
-    /// independently verify signatures before slashing or freezing (C-19).
+    /// Build a compact, self-verifying `UniversalFraudCert` directly from a verified
+    /// [`EquivocationProof`], embedding both full signed headers (`EQP2`) so any receiver can
+    /// independently verify signatures before slashing or freezing (C-19, H-10, M-19).
     pub fn from_verified_equivocation(
         shard_id: u16,
         proof: &EquivocationProof,
@@ -196,6 +421,16 @@ impl UniversalFraudCert {
         proof
             .verify(verifier)
             .map_err(|e| GlassBreakError::InvalidProof(e.to_string()))?;
+        if proof.header_a.shard_id != shard_id || proof.header_b.shard_id != shard_id {
+            return Err(GlassBreakError::InvalidProof(
+                "EquivocationProof shard_id does not match requested shard_id".into(),
+            ));
+        }
+        if proof.header_a.epoch != proof.header_b.epoch {
+            return Err(GlassBreakError::InvalidProof(
+                "EquivocationProof headers must belong to the same epoch".into(),
+            ));
+        }
         let digest_a = proof.header_a.header_hash();
         let digest_b = proof.header_b.header_hash();
         let evidence = proof
@@ -214,29 +449,80 @@ impl UniversalFraudCert {
     }
 
     /// Perform FULL cryptographic verification of this [`UniversalFraudCert`] against `verifier`
-    /// BEFORE any slashing or shard freeze can occur (C-19).
+    /// using default context (`chain_id = 1`). Prefer [`Self::verify_with_context`] on non-Mainnet
+    /// chains or when verifying on-chain channel/session/committee anchors (C-06, C-07).
     pub fn verify(&self, verifier: &dyn ConsensusAuthVerifier) -> Result<(), GlassBreakError> {
+        self.verify_with_context(verifier, &UniversalFraudVerifyContext::default())
+    }
+
+    /// Perform FULL cryptographic verification of this [`UniversalFraudCert`] against `verifier`
+    /// and chain context `ctx`, binding `self.offenders` cryptographically across ALL 6
+    /// `UniversalFraudKind` variants BEFORE any slashing or shard freeze can occur (C-06, C-07, M-19).
+    pub fn verify_with_context(
+        &self,
+        verifier: &dyn ConsensusAuthVerifier,
+        ctx: &UniversalFraudVerifyContext<'_>,
+    ) -> Result<(), GlassBreakError> {
         let _ = self.to_bytes()?;
         if self.offenders.is_empty() || self.offenders.len() > MAX_CERT_OFFENDERS {
             return Err(GlassBreakError::InvalidProof("invalid offenders list".into()));
         }
+        let expected_offenders: BTreeSet<ValidatorId> = self.offenders.iter().copied().collect();
+        if expected_offenders.len() != self.offenders.len() {
+            return Err(GlassBreakError::InvalidProof("duplicate offenders in cert".into()));
+        }
+
+        let verify_exact_offender_sigs = |msg: &[u8], sigs: &[ValidatorVoteSig]| -> Result<(), GlassBreakError> {
+            let mut verified_signers = BTreeSet::new();
+            for sig in sigs {
+                if !expected_offenders.contains(&sig.validator_id) {
+                    return Err(GlassBreakError::InvalidProof(
+                        "signature signer is not in cert.offenders".into(),
+                    ));
+                }
+                if !verifier.verify_validator_vote_non_repudiable(sig.validator_id, msg, sig) {
+                    return Err(GlassBreakError::InvalidProof(
+                        "offender signature failed cryptographic verification".into(),
+                    ));
+                }
+                verified_signers.insert(sig.validator_id);
+            }
+            if verified_signers != expected_offenders {
+                return Err(GlassBreakError::InvalidProof(
+                    "cert.offenders must match the exact set of cryptographically verified signers"
+                        .into(),
+                ));
+            }
+            Ok(())
+        };
+
         match self.kind {
             UniversalFraudKind::Equivocation => {
-                if self.evidence_bytes.starts_with(b"EQPF") {
+                if self.evidence_bytes.starts_with(b"EQP2")
+                    || self.evidence_bytes.starts_with(b"EQPF")
+                {
                     let eq = EquivocationProof::from_compact_bytes(&self.evidence_bytes)
                         .ok_or_else(|| {
-                            GlassBreakError::InvalidProof("malformed EQPF equivocation evidence".into())
+                            GlassBreakError::InvalidProof(
+                                "malformed EQP2/EQPF equivocation evidence".into(),
+                            )
                         })?;
                     eq.verify(verifier)
                         .map_err(|e| GlassBreakError::InvalidProof(e.to_string()))?;
+                    // M-19: Strictly bind shard_id and epoch across both headers and cert.
                     if self.offenders.len() != 1
                         || self.offenders[0] != eq.validator_id
                         || self.height_or_round != eq.height
+                        || self.shard_id != eq.header_a.shard_id
+                        || self.shard_id != eq.header_b.shard_id
+                        || self.epoch != eq.header_a.epoch
+                        || self.epoch != eq.header_b.epoch
                         || self.digest_a != eq.header_a.header_hash()
                         || self.digest_b != eq.header_b.header_hash()
                     {
                         return Err(GlassBreakError::InvalidProof(
-                            "EQPF proof metadata mismatches UniversalFraudCert fields".into(),
+                            "EQPF proof metadata (shard/epoch/height/digests) mismatches UniversalFraudCert"
+                                .into(),
                         ));
                     }
                     Ok(())
@@ -299,45 +585,99 @@ impl UniversalFraudCert {
                     Ok(())
                 } else {
                     Err(GlassBreakError::InvalidProof(
-                        "Equivocation cert must carry self-verifying EQPF or DGEQ evidence".into(),
+                        "Equivocation cert must carry self-verifying EQP2/EQPF or DGEQ evidence"
+                            .into(),
                     ))
                 }
             }
             UniversalFraudKind::StateFraud => {
-                let sfp = crate::state_validity::StateFraudProof::from_compact_fraud_bytes(
-                    &self.evidence_bytes,
-                )
-                .ok_or_else(|| {
-                    GlassBreakError::InvalidProof("malformed StateFraudProof evidence".into())
-                })?;
-                if sfp.offending_height != self.height_or_round
-                    || sfp
-                        .prev_header
-                        .header_hash::<crate::protocol_bridge::Sha3StateHash256>()
-                        != self.digest_a
-                {
+                // C-06: Require authenticated SFAQ envelope binding every offender via signature!
+                let (prefix, inner, sigs) =
+                    decode_authenticated_evidence(&self.evidence_bytes, b"SFAQ", 8)?;
+                let proof_chain_id = u64::from_le_bytes(prefix.try_into().unwrap());
+                if proof_chain_id != ctx.chain_id {
+                    return Err(GlassBreakError::InvalidProof(format!(
+                        "StateFraud chain_id {proof_chain_id} mismatches context chain_id {}",
+                        ctx.chain_id
+                    )));
+                }
+                let sfp = crate::state_validity::StateFraudProof::from_compact_fraud_bytes(inner)
+                    .ok_or_else(|| {
+                        GlassBreakError::InvalidProof("malformed StateFraudProof evidence".into())
+                    })?;
+                let prev_hash = sfp
+                    .prev_header
+                    .header_hash::<crate::protocol_bridge::Sha3StateHash256>();
+                if sfp.offending_height != self.height_or_round || prev_hash != self.digest_a {
                     return Err(GlassBreakError::InvalidProof(
                         "StateFraudProof metadata mismatches cert".into(),
                     ));
                 }
-                let tx_v = crate::protocol_bridge::UnifiedTxAuthVerifier::public_ots(
-                    1,
-                    sfp.offending_height,
+                if let Some(known_parents) = ctx.known_parent_hashes
+                    && !known_parents.contains(&prev_hash)
+                {
+                    return Err(GlassBreakError::InvalidProof(
+                        "StateFraudProof prev_header is not anchored on-chain".into(),
+                    ));
+                }
+                // C-06: Cryptographically verify that every offender in `self.offenders` signed `bad_header`!
+                let sign_msg = state_fraud_sign_bytes(
+                    proof_chain_id,
+                    self.shard_id,
+                    self.epoch,
+                    &sfp.offending_block_hash,
                 );
-                crate::state_validity::verify_state_fraud_proof::<
-                    crate::protocol_bridge::Sha3StateHash256,
-                    _,
-                >(&sfp, &tx_v)
-                .map_err(|e| GlassBreakError::InvalidProof(format!("{e:?}")))?;
+                verify_exact_offender_sigs(&sign_msg, &sigs)?;
+
+                // C-07: Verify using configured chain_id / custom TxAuthVerifier (never hardcoded 1!).
+                if let Some(custom_tx_v) = ctx.tx_verifier {
+                    struct DynTxAuthRef<'a>(&'a dyn crate::state_validity::TxAuthVerifier);
+                    impl crate::state_validity::TxAuthVerifier for DynTxAuthRef<'_> {
+                        fn verify_tx_auth(
+                            &self,
+                            tx: &crate::state_validity::ValidatedTx,
+                        ) -> Result<
+                            crate::state_validity::NullifierKey,
+                            crate::state_validity::TxAuthError,
+                        > {
+                            self.0.verify_tx_auth(tx)
+                        }
+                    }
+                    crate::state_validity::verify_state_fraud_proof::<
+                        crate::protocol_bridge::Sha3StateHash256,
+                        _,
+                    >(&sfp, &DynTxAuthRef(custom_tx_v))
+                    .map_err(|e| GlassBreakError::InvalidProof(format!("{e:?}")))?;
+                } else {
+                    let tx_v = crate::protocol_bridge::UnifiedTxAuthVerifier::public_ots(
+                        ctx.chain_id,
+                        sfp.offending_height,
+                    );
+                    crate::state_validity::verify_state_fraud_proof::<
+                        crate::protocol_bridge::Sha3StateHash256,
+                        _,
+                    >(&sfp, &tx_v)
+                    .map_err(|e| GlassBreakError::InvalidProof(format!("{e:?}")))?;
+                }
                 Ok(())
             }
             UniversalFraudKind::SpdzBlame => {
-                let blame = crate::spdz_mpc::BlameCertificate::from_compact_fraud_bytes(
-                    &self.evidence_bytes,
-                )
-                .ok_or_else(|| {
-                    GlassBreakError::InvalidProof("malformed SPDZ BlameCertificate evidence".into())
-                })?;
+                // C-06: Require authenticated SPBQ envelope binding culprit via either culprit's
+                // own signature over the bad share transcript OR >= 2f+1 active committee witnesses!
+                let (prefix, inner, sigs) =
+                    decode_authenticated_evidence(&self.evidence_bytes, b"SPBQ", 8)?;
+                let culprit_vid = u64::from_le_bytes(prefix.try_into().unwrap());
+                if self.offenders.len() != 1 || self.offenders[0] != culprit_vid {
+                    return Err(GlassBreakError::InvalidProof(
+                        "SpdzBlame offenders must contain solely the attributed culprit_vid".into(),
+                    ));
+                }
+                let blame = crate::spdz_mpc::BlameCertificate::from_compact_fraud_bytes(inner)
+                    .ok_or_else(|| {
+                        GlassBreakError::InvalidProof(
+                            "malformed SPDZ BlameCertificate evidence".into(),
+                        )
+                    })?;
                 if blame.session_id != self.height_or_round
                     || self.digest_b
                         != domain_digest_256(b"VRNM_SPDZ_BLAME_V4", &[&self.evidence_bytes])
@@ -348,46 +688,98 @@ impl UniversalFraudCert {
                 }
                 crate::state_validity::verify_spdz_blame_transcript(&blame, None)
                     .map_err(|e| GlassBreakError::InvalidProof(format!("{e:?}")))?;
+
+                let attest_msg = spdz_blame_sign_bytes(
+                    self.shard_id,
+                    self.epoch,
+                    blame.session_id,
+                    culprit_vid,
+                    inner,
+                );
+                // Path 1: Culprit itself signed the malformed share/transcript.
+                let culprit_signed = sigs.iter().any(|s| {
+                    s.validator_id == culprit_vid
+                        && verifier.verify_validator_vote_non_repudiable(
+                            culprit_vid,
+                            &attest_msg,
+                            s,
+                        )
+                });
+                if !culprit_signed {
+                    // Path 2: >= 2f+1 distinct active committee validators attested the blame transcript.
+                    let committee = ctx.active_committee.ok_or_else(|| {
+                        GlassBreakError::InvalidProof(
+                            "SpdzBlame without culprit signature requires active_committee quorum attestation"
+                                .into(),
+                        )
+                    })?;
+                    let f = committee.len().saturating_sub(1) / 3;
+                    let quorum = (2 * f + 1).min(committee.len()).max(1);
+                    let mut witnesses = BTreeSet::new();
+                    for s in &sigs {
+                        if committee.contains(&s.validator_id)
+                            && verifier.verify_validator_vote_non_repudiable(
+                                s.validator_id,
+                                &attest_msg,
+                                s,
+                            )
+                        {
+                            witnesses.insert(s.validator_id);
+                        }
+                    }
+                    if witnesses.len() < quorum {
+                        return Err(GlassBreakError::InvalidProof(format!(
+                            "SpdzBlame has {} verified committee witnesses, need >= {quorum}",
+                            witnesses.len()
+                        )));
+                    }
+                }
                 Ok(())
             }
             UniversalFraudKind::ShardDeltaFraud => {
-                // Format: either `b"SDFG"(4) | rlc_gamma(16) | SDFP(...)` or raw `SDFP(...)`.
-                let (gamma, sdfp_bytes) = if self.evidence_bytes.len() >= 20
-                    && &self.evidence_bytes[0..4] == b"SDFG"
-                {
-                    let g = u128::from_le_bytes(self.evidence_bytes[4..20].try_into().unwrap());
-                    (g, &self.evidence_bytes[20..])
-                } else {
-                    return Err(GlassBreakError::InvalidProof(
-                        "ShardDeltaFraud evidence must carry SDFG + rlc_gamma + SDFP".into(),
-                    ));
-                };
+                // C-06: Require authenticated SDFQ envelope binding every offender via signature!
+                let (prefix, sdfp_bytes, sigs) =
+                    decode_authenticated_evidence(&self.evidence_bytes, b"SDFQ", 16)?;
+                let gamma = u128::from_le_bytes(prefix.try_into().unwrap());
                 let sdfp =
                     crate::fractal_wan_mesh::ShardDeltaFraudProof::from_compact_fraud_bytes(
                         sdfp_bytes,
                     )
                     .map_err(|e| GlassBreakError::InvalidProof(e.to_string()))?;
+                let hdr_bytes = sdfp.bad_header.to_bytes();
                 if sdfp.bad_header.shard_id != self.shard_id
                     || sdfp.bad_header.epoch != self.epoch
-                    || self.digest_a
-                        != domain_digest_256(b"VRNM_SHARD_HDR_V4", &[&sdfp.bad_header.to_bytes()])
+                    || self.digest_a != domain_digest_256(b"VRNM_SHARD_HDR_V4", &[&hdr_bytes])
                 {
                     return Err(GlassBreakError::InvalidProof(
                         "ShardDeltaFraud header metadata mismatch".into(),
                     ));
                 }
+                let sign_msg = shard_delta_sign_bytes(self.shard_id, self.epoch, &hdr_bytes);
+                verify_exact_offender_sigs(&sign_msg, &sigs)?;
                 sdfp.verify_fraud(gamma)
                     .map_err(|e| GlassBreakError::InvalidProof(e.to_string()))?;
                 Ok(())
             }
             UniversalFraudKind::DelegationCapBreach => {
-                if self.evidence_bytes.starts_with(b"CAPB") {
-                    let cap = crate::agent_capability::CapabilityBreachProof::from_compact_fraud_bytes(
-                        &self.evidence_bytes,
-                    )
-                    .ok_or_else(|| {
-                        GlassBreakError::InvalidProof("malformed CAPB evidence".into())
-                    })?;
+                // C-06: Require authenticated DCBQ envelope + on-chain session cert check when provided.
+                let (_prefix, inner, sigs) =
+                    decode_authenticated_evidence(&self.evidence_bytes, b"DCBQ", 0)?;
+                if let Some(certs) = ctx.registered_session_certs
+                    && !certs.contains(&self.digest_a)
+                {
+                    return Err(GlassBreakError::InvalidProof(
+                        "DelegationCapBreach cert_id is not registered on-chain".into(),
+                    ));
+                }
+                if inner.starts_with(b"CAPB") {
+                    let cap =
+                        crate::agent_capability::CapabilityBreachProof::from_compact_fraud_bytes(
+                            inner,
+                        )
+                        .ok_or_else(|| {
+                            GlassBreakError::InvalidProof("malformed CAPB evidence".into())
+                        })?;
                     if cap.cert_id != self.digest_a
                         || cap.header.shard_id != self.shard_id
                         || cap.sig_digest == [0u8; 32]
@@ -397,11 +789,8 @@ impl UniversalFraudCert {
                             "CapabilityBreachProof verification failed".into(),
                         ));
                     }
-                    Ok(())
                 } else if let Ok(deleg) =
-                    crate::ots_session::DelegationCapBreachProof::from_compact_fraud_bytes(
-                        &self.evidence_bytes,
-                    )
+                    crate::ots_session::DelegationCapBreachProof::from_compact_fraud_bytes(inner)
                 {
                     if deleg.cert_id != self.digest_a
                         || deleg.header.shard_id != self.shard_id
@@ -414,35 +803,72 @@ impl UniversalFraudCert {
                     deleg
                         .verify()
                         .map_err(|e| GlassBreakError::InvalidProof(e.to_string()))?;
-                    Ok(())
                 } else {
-                    Err(GlassBreakError::InvalidProof(
+                    return Err(GlassBreakError::InvalidProof(
                         "DelegationCapBreach cert must carry valid CAPB or OTS breach proof".into(),
-                    ))
+                    ));
                 }
+                let sign_msg = delegation_breach_sign_bytes(
+                    self.shard_id,
+                    self.epoch,
+                    &self.digest_a,
+                    inner,
+                );
+                verify_exact_offender_sigs(&sign_msg, &sigs)?;
+                Ok(())
             }
             UniversalFraudKind::ChannelDispute => {
-                let disp = crate::it_stream_channel::ChannelDisputeProof::from_compact_fraud_bytes(
-                    &self.evidence_bytes,
-                )
-                .ok_or_else(|| {
-                    GlassBreakError::InvalidProof("malformed CHDP channel dispute evidence".into())
+                // C-06: Require authenticated CHDQ envelope AND registered on-chain ChannelAnchorRecord
+                // (NEVER pass disp.revealed_r / disp.payer_hash_anchor self-referentially!).
+                let (_prefix, inner, sigs) =
+                    decode_authenticated_evidence(&self.evidence_bytes, b"CHDQ", 0)?;
+                let disp =
+                    crate::it_stream_channel::ChannelDisputeProof::from_compact_fraud_bytes(inner)
+                        .ok_or_else(|| {
+                            GlassBreakError::InvalidProof(
+                                "malformed CHDP channel dispute evidence".into(),
+                            )
+                        })?;
+                let anchors = ctx.channel_anchors.ok_or_else(|| {
+                    GlassBreakError::InvalidProof(
+                        "ChannelDispute requires registered on-chain ChannelAnchorRecord context"
+                            .into(),
+                    )
                 })?;
+                let anchor = anchors.get(&disp.channel_id).ok_or_else(|| {
+                    GlassBreakError::InvalidProof(format!(
+                        "ChannelDispute channel_id {} is not anchored on-chain",
+                        disp.channel_id
+                    ))
+                })?;
+                if self.offenders.len() != 1 || self.offenders[0] != anchor.counterparty_id {
+                    return Err(GlassBreakError::InvalidProof(
+                        "ChannelDispute offender must match anchored channel counterparty_id"
+                            .into(),
+                    ));
+                }
                 if disp.newer_seq != self.height_or_round
                     || disp.newer_seq <= disp.stale_seq
                     || disp.newer_cumulative <= disp.stale_cumulative
-                    || disp.revealed_r == 0
-                    || disp.payer_hash_anchor == [0u8; 32]
+                    || anchor.expected_r == 0
+                    || anchor.payer_hash_anchor == [0u8; 32]
                     || !disp.verify_dispute(
-                        disp.revealed_r,
+                        anchor.expected_r,
                         disp.revealed_newer_pad,
-                        &disp.payer_hash_anchor,
+                        &anchor.payer_hash_anchor,
                     )
                 {
                     return Err(GlassBreakError::InvalidProof(
-                        "ChannelDisputeProof failed cryptographic verification".into(),
+                        "ChannelDisputeProof failed anchored cryptographic verification".into(),
                     ));
                 }
+                let sign_msg = channel_dispute_sign_bytes(
+                    self.shard_id,
+                    self.epoch,
+                    disp.channel_id,
+                    inner,
+                );
+                verify_exact_offender_sigs(&sign_msg, &sigs)?;
                 Ok(())
             }
         }
@@ -712,6 +1138,7 @@ pub enum ForkChoiceWinner {
 /// Scoped to a single `shard_id` so compromising one shard NEVER halts healthy sibling shards.
 #[derive(Debug, Clone)]
 pub struct GlassBreakCoordinator {
+    chain_id: u64,
     shard_id: u16,
     current_epoch: u64,
     active_committee: BTreeSet<ValidatorId>,
@@ -720,6 +1147,8 @@ pub struct GlassBreakCoordinator {
     state: GlassBreakState,
     proven_offenders: BTreeSet<ValidatorId>,
     fraud_certs: BTreeMap<Digest32, UniversalFraudCert>,
+    channel_anchors: BTreeMap<u64, ChannelAnchorRecord>,
+    registered_session_certs: BTreeSet<Digest32>,
 }
 
 impl GlassBreakCoordinator {
@@ -740,6 +1169,7 @@ impl GlassBreakCoordinator {
             });
         }
         Ok(Self {
+            chain_id: 1,
             shard_id,
             current_epoch,
             active_committee: committee_set,
@@ -748,7 +1178,24 @@ impl GlassBreakCoordinator {
             state: GlassBreakState::Normal,
             proven_offenders: BTreeSet::new(),
             fraud_certs: BTreeMap::new(),
+            channel_anchors: BTreeMap::new(),
+            registered_session_certs: BTreeSet::new(),
         })
+    }
+
+    /// Configure the chain ID used when verifying `StateFraud` proofs (C-07).
+    pub fn set_chain_id(&mut self, chain_id: u64) {
+        self.chain_id = chain_id;
+    }
+
+    /// Register an on-chain `ItStreamChannel` anchor for `ChannelDispute` verification (C-06).
+    pub fn register_channel_anchor(&mut self, anchor: ChannelAnchorRecord) {
+        self.channel_anchors.insert(anchor.channel_id, anchor);
+    }
+
+    /// Register an on-chain delegated session certificate ID for `DelegationCapBreach` verification (C-06).
+    pub fn register_session_cert(&mut self, cert_id: Digest32) {
+        self.registered_session_certs.insert(cert_id);
     }
 
     #[inline]
@@ -811,18 +1258,43 @@ impl GlassBreakCoordinator {
                 cert.shard_id, self.shard_id
             )));
         }
-        // MANDATORY full cryptographic verification BEFORE slashing or freezing (C-19)!
-        cert.verify(verifier)?;
+        // MANDATORY full cryptographic & context-anchored verification BEFORE slashing or freezing (C-06, C-07)!
+        let ctx = UniversalFraudVerifyContext {
+            chain_id: self.chain_id,
+            active_committee: Some(&self.active_committee),
+            known_parent_hashes: None,
+            tx_verifier: None,
+            registered_session_certs: if self.registered_session_certs.is_empty() {
+                None
+            } else {
+                Some(&self.registered_session_certs)
+            },
+            channel_anchors: Some(&self.channel_anchors),
+        };
+        cert.verify_with_context(verifier, &ctx)?;
         let hash = cert.cert_hash();
         if self.fraud_certs.contains_key(&hash) {
             return Ok((0, self.is_frozen()));
         }
 
+        // C-06: Strictly separate consensus-validator slashing proofs from non-validator
+        // user/agent/channel disputes (`DelegationCapBreach`, `ChannelDispute`), which NEVER
+        // slash consensus validator bonds or trigger shard freeze!
+        let is_validator_consensus_fraud = matches!(
+            cert.kind,
+            UniversalFraudKind::Equivocation
+                | UniversalFraudKind::StateFraud
+                | UniversalFraudKind::SpdzBlame
+                | UniversalFraudKind::ShardDeltaFraud
+        );
+
         let mut total_slashed = 0u64;
-        for &vid in &cert.offenders {
-            self.proven_offenders.insert(vid);
-            if let Ok(rcpt) = tokenomics.slash_validator(vid, SlashingOffense::Equivocation) {
-                total_slashed = total_slashed.saturating_add(rcpt.slashed_amount);
+        if is_validator_consensus_fraud {
+            for &vid in &cert.offenders {
+                self.proven_offenders.insert(vid);
+                if let Ok(rcpt) = tokenomics.slash_validator(vid, SlashingOffense::Equivocation) {
+                    total_slashed = total_slashed.saturating_add(rcpt.slashed_amount);
+                }
             }
         }
 
@@ -838,7 +1310,8 @@ impl GlassBreakCoordinator {
             .filter(|vid| self.active_committee.contains(vid))
             .count();
 
-        let should_freeze = is_state_or_shard_fraud || active_offenders > self.max_faults();
+        let should_freeze =
+            is_validator_consensus_fraud && (is_state_or_shard_fraud || active_offenders > self.max_faults());
         // Allow re-freezing from BOTH Normal AND Recovered states (H-26: fixes one-shot freeze!).
         if should_freeze
             && matches!(
@@ -1163,6 +1636,7 @@ mod tests {
         .unwrap();
 
         let h_a = BlockHeader {
+            shard_id: 1,
             height: 101,
             epoch: 5,
             view: 0,
@@ -1180,7 +1654,7 @@ mod tests {
         let mut h_b = h_a.clone();
         h_b.state_root = [0x99; 32];
 
-        // 9 of 10 cartel validators double-sign; each produces a compact <= 4 KB UniversalFraudCert!
+        // 9 of 10 cartel validators double-sign; each produces a compact UniversalFraudCert!
         let mut total_burned_bond = 0u64;
         for vid in 0..9u64 {
             let eq = EquivocationProof {
@@ -1189,6 +1663,7 @@ mod tests {
                 view_a: 0,
                 view_b: 0,
                 phase: VotePhase::Commit,
+                phase_b: None,
                 sig_a: keys[vid as usize].sign_message(&h_a.vote_sign_bytes(VotePhase::Commit)),
                 header_a: h_a.clone(),
                 sig_b: keys[vid as usize].sign_message(&h_b.vote_sign_bytes(VotePhase::Commit)),

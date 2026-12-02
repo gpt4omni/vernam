@@ -2444,6 +2444,7 @@ mod tests {
 
         let make_eq = |vid: u64, key: &HashOtsValidatorKey| {
             let h_a = BlockHeader {
+                shard_id: 0,
                 height: 1,
                 epoch: 1,
                 view: 0,
@@ -2466,6 +2467,7 @@ mod tests {
                 view_a: 0,
                 view_b: 0,
                 phase: VotePhase::Commit,
+                phase_b: None,
                 sig_a: key.sign_message(&h_a.vote_sign_bytes(VotePhase::Commit)),
                 header_a: h_a,
                 sig_b: key.sign_message(&h_b.vote_sign_bytes(VotePhase::Commit)),

@@ -180,6 +180,9 @@ pub enum TxAuthError {
     InvalidSignature,
     MissingPayload,
     MalformedAuth,
+    /// Returned when an `AuthTier::ItUss` transaction requires a validator's private USS verifier
+    /// share and therefore cannot be proven invalid statelessly (C-07).
+    UnverifiableStatelessly,
 }
 
 /// Pluggable transaction authorization verifier (plugs into `crypto-architect`'s USS / OTS /
@@ -338,16 +341,20 @@ fn hash_merkle_pair<H: StateHash256>(left: &[u8; 32], right: &[u8; 32]) -> [u8; 
 }
 
 /// Compute canonical binary Merkle root from an ordered list of leaf hashes.
+///
+/// Uses a domain-separated empty sibling pad (`VRNM-MERKLE-EMPTY-PAD`) for odd levels instead of
+/// Bitcoin-style leaf duplication, preventing odd-leaf collision aliasing (L-17).
 pub fn compute_merkle_root<H: StateHash256>(leaves: &[[u8; 32]]) -> [u8; 32] {
     if leaves.is_empty() {
         return H::hash(b"VRNM-EMPTY-TREE", &[]);
     }
+    let empty_pad = H::hash(b"VRNM-MERKLE-EMPTY-PAD", &[]);
     let mut level = leaves.to_vec();
     while level.len() > 1 {
         let mut next = Vec::with_capacity(level.len().div_ceil(2));
         for pair in level.chunks(2) {
             let left = &pair[0];
-            let right = if pair.len() == 2 { &pair[1] } else { &pair[0] };
+            let right = if pair.len() == 2 { &pair[1] } else { &empty_pad };
             next.push(hash_merkle_pair::<H>(left, right));
         }
         level = next;
@@ -363,21 +370,26 @@ pub fn build_merkle_witness<H: StateHash256>(
     if leaf_index >= leaves.len() {
         return None;
     }
+    let empty_pad = H::hash(b"VRNM-MERKLE-EMPTY-PAD", &[]);
     let leaf_hash = leaves[leaf_index];
     let mut siblings = Vec::new();
     let mut level = leaves.to_vec();
     let mut idx = leaf_index;
     while level.len() > 1 {
-        let sib_idx = if idx % 2 == 0 {
-            (idx + 1).min(level.len() - 1)
+        let sib = if idx % 2 == 0 {
+            if idx + 1 < level.len() {
+                level[idx + 1]
+            } else {
+                empty_pad
+            }
         } else {
-            idx - 1
+            level[idx - 1]
         };
-        siblings.push(level[sib_idx]);
+        siblings.push(sib);
         let mut next = Vec::with_capacity(level.len().div_ceil(2));
         for pair in level.chunks(2) {
             let left = &pair[0];
-            let right = if pair.len() == 2 { &pair[1] } else { &pair[0] };
+            let right = if pair.len() == 2 { &pair[1] } else { &empty_pad };
             next.push(hash_merkle_pair::<H>(left, right));
         }
         level = next;
@@ -391,6 +403,9 @@ pub fn build_merkle_witness<H: StateHash256>(
 }
 
 /// Statelessly verify a [`MerkleWitness`] against `expected_root`.
+///
+/// Enforces trailing `idx == 0` after traversing all siblings to prevent non-canonical alias
+/// `leaf_index` values (L-17).
 pub fn verify_merkle_witness<H: StateHash256>(
     witness: &MerkleWitness,
     expected_root: &[u8; 32],
@@ -405,7 +420,7 @@ pub fn verify_merkle_witness<H: StateHash256>(
         };
         idx /= 2;
     }
-    acc == *expected_root
+    idx == 0 && acc == *expected_root
 }
 
 // ============================================================================
@@ -425,9 +440,10 @@ pub enum FraudProofKind {
 }
 
 /// Maximum serialized wire budget for any compact fraud proof wrapped inside `UniversalFraudCert`
-/// (`<= 3,584 B` so the outer `4,096 B` `UniversalFraudCert` envelope always fits with room for
-/// headers & proposer signatures).
-pub const COMPACT_FRAUD_MAX_BYTES: usize = 3_584;
+/// (`<= 15,360 B` so the outer `16,384 B` `UniversalFraudCert` envelope fits full WOTS+ signatures,
+/// lossless `StateFraudProof` witnesses, and large `ShardDeltaFraudProof` batches without
+/// truncation, H-10).
+pub const COMPACT_FRAUD_MAX_BYTES: usize = 15_360;
 
 /// Self-contained succinct fraud proof proving a proposed block (even if signed by 99.9% of
 /// validators!) violated deterministic protocol validity rules.
@@ -445,6 +461,7 @@ pub struct StateFraudProof {
     pub pre_state_witness: Option<MerkleWitness>,
     pub nullifier_witness: Option<MerkleWitness>,
     pub pre_state_accounts: Option<Vec<([u8; 32], u64)>>,
+    pub pre_nullifiers: Option<Vec<NullifierKey>>,
     pub block_txs: Option<Vec<ValidatedTx>>,
     pub blame_cert: Option<BlameCertificate>,
 }
@@ -522,18 +539,70 @@ impl StateFraudProof {
         })
     }
 
-    /// Encode this state fraud proof into a compact wire-ready byte payload strictly bounded to
-    /// `<= COMPACT_FRAUD_MAX_BYTES (3,584 B)` so it fits inside `UniversalFraudCert` (`<= 4,096 B`).
-    ///
-    /// Compact Merkle-witness fraud proofs (`SupplyInflation`, `InvalidSignature`,
-    /// `SpentNullifierReplay`, `InsufficientBalance`, `ShieldedPoolOverdraw`,
-    /// `SpdzMacCheaterBlame`) serialize losslessly in `~450 B – 2.6 KB`. Any oversized opaque
-    /// `auth_payload` or bulk `pre_state_accounts` / `block_txs` section is automatically committed
-    /// as a 32-byte `SHA3-256` digest so the returned payload NEVER exceeds `3,584 B`.
-    pub fn to_compact_fraud_bytes(&self) -> Vec<u8> {
+    fn encode_tx(tx: &ValidatedTx, out: &mut Vec<u8>) {
+        out.push(tx.kind as u8);
+        out.extend_from_slice(&tx.sender_addr);
+        out.extend_from_slice(&tx.recipient_addr);
+        out.extend_from_slice(&tx.amount.to_le_bytes());
+        out.extend_from_slice(&tx.fee_burn.to_le_bytes());
+        out.extend_from_slice(&tx.ots_leaf_index.to_le_bytes());
+        out.push(1u8); // lossless raw auth_payload only (H-10: never lossy hash auth_mode=2!)
+        out.extend_from_slice(&(tx.auth_payload.len() as u16).to_le_bytes());
+        out.extend_from_slice(&tx.auth_payload);
+    }
+
+    fn decode_tx(bytes: &[u8], off: &mut usize) -> Option<ValidatedTx> {
+        if *off + 1 + 32 + 32 + 8 + 8 + 8 + 3 > bytes.len() {
+            return None;
+        }
+        let tk = match bytes[*off] {
+            1 => TxKind::ExpressTransfer,
+            2 => TxKind::ShieldDeposit,
+            3 => TxKind::ShieldWithdraw,
+            4 => TxKind::MintSubsidy,
+            _ => return None,
+        };
+        *off += 1;
+        let sender_addr: [u8; 32] = bytes[*off..*off + 32].try_into().ok()?;
+        *off += 32;
+        let recipient_addr: [u8; 32] = bytes[*off..*off + 32].try_into().ok()?;
+        *off += 32;
+        let amount = u64::from_le_bytes(bytes[*off..*off + 8].try_into().ok()?);
+        *off += 8;
+        let fee_burn = u64::from_le_bytes(bytes[*off..*off + 8].try_into().ok()?);
+        *off += 8;
+        let ots_leaf_index = u64::from_le_bytes(bytes[*off..*off + 8].try_into().ok()?);
+        *off += 8;
+        let auth_mode = bytes[*off];
+        if auth_mode != 1 {
+            // H-10: Reject lossy auth_mode != 1 (which would break tx leaf_hash verification).
+            return None;
+        }
+        let auth_len = u16::from_le_bytes(bytes[*off + 1..*off + 3].try_into().ok()?) as usize;
+        *off += 3;
+        if *off + auth_len > bytes.len() {
+            return None;
+        }
+        let auth_payload = bytes[*off..*off + auth_len].to_vec();
+        *off += auth_len;
+        Some(ValidatedTx {
+            kind: tk,
+            sender_addr,
+            recipient_addr,
+            amount,
+            fee_burn,
+            ots_leaf_index,
+            auth_payload,
+        })
+    }
+
+    /// Losslessly encode this state fraud proof into wire bytes up to `COMPACT_FRAUD_MAX_BYTES`
+    /// (`15,360 B`, H-10). Returns `Err(FraudProofVerifyError::MissingWitness)` if the lossless
+    /// encoding exceeds `COMPACT_FRAUD_MAX_BYTES` instead of emitting a broken truncated proof.
+    pub fn try_to_compact_fraud_bytes(&self) -> Result<Vec<u8>, FraudProofVerifyError> {
         let mut out = Vec::with_capacity(512);
         out.extend_from_slice(b"VRMF");
-        out.push(1u8); // format version 1
+        out.push(2u8); // format version 2: lossless auth_payload + pre_state_accounts + block_txs + pre_nullifiers
         let kind_byte: u8 = match self.kind {
             FraudProofKind::SupplyInflation => 1,
             FraudProofKind::InvalidSignature => 2,
@@ -555,33 +624,17 @@ impl StateFraudProof {
         out.push(0u8);
         let mut flags = 0u8;
 
-        // 0x01: Optional ValidatedTx (compact raw if auth_payload <= 512 B, else SHA3-256 digest of auth).
+        // 0x01: Optional ValidatedTx (strictly lossless raw auth_payload, H-10).
         if let Some(tx) = &self.tx {
-            flags |= 0x01;
-            out.push(tx.kind as u8);
-            out.extend_from_slice(&tx.sender_addr);
-            out.extend_from_slice(&tx.recipient_addr);
-            out.extend_from_slice(&tx.amount.to_le_bytes());
-            out.extend_from_slice(&tx.fee_burn.to_le_bytes());
-            out.extend_from_slice(&tx.ots_leaf_index.to_le_bytes());
-            if tx.auth_payload.len() <= 2_600
-                && out.len() + 3 + tx.auth_payload.len() + 450 <= COMPACT_FRAUD_MAX_BYTES
-            {
-                out.push(1u8); // raw auth (lossless for real WOTS+ / USS SignedTx)
-                out.extend_from_slice(&(tx.auth_payload.len() as u16).to_le_bytes());
-                out.extend_from_slice(&tx.auth_payload);
-            } else {
-                let d = crate::keccak::sha3_256_domain(b"VRNM-FRAUD-TXAUTH", &tx.auth_payload);
-                out.push(2u8); // digest auth (explicitly flagged non-raw)
-                out.extend_from_slice(&32u16.to_le_bytes());
-                out.extend_from_slice(&d);
+            if tx.auth_payload.len() > u16::MAX as usize {
+                return Err(FraudProofVerifyError::MissingWitness);
             }
+            flags |= 0x01;
+            Self::encode_tx(tx, &mut out);
         }
 
         // 0x02: Optional tx_witness
-        if let Some(w) = &self.tx_witness
-            && out.len() + 42 + w.siblings.len().min(32) * 32 + 512 <= COMPACT_FRAUD_MAX_BYTES
-        {
+        if let Some(w) = &self.tx_witness {
             flags |= 0x02;
             Self::encode_witness(w, &mut out);
         }
@@ -593,65 +646,95 @@ impl StateFraudProof {
         }
 
         // 0x08: Optional pre_state_witness
-        if let Some(w) = &self.pre_state_witness
-            && out.len() + 42 + w.siblings.len().min(32) * 32 + 256 <= COMPACT_FRAUD_MAX_BYTES
-        {
+        if let Some(w) = &self.pre_state_witness {
             flags |= 0x08;
             Self::encode_witness(w, &mut out);
         }
 
         // 0x10: Optional nullifier_witness
-        if let Some(w) = &self.nullifier_witness
-            && out.len() + 42 + w.siblings.len().min(32) * 32 + 192 <= COMPACT_FRAUD_MAX_BYTES
-        {
+        if let Some(w) = &self.nullifier_witness {
             flags |= 0x10;
             Self::encode_witness(w, &mut out);
         }
 
-        // 0x20: Optional BlameCertificate (always <= 160 B via to_compact_fraud_bytes)
+        // 0x20: Optional BlameCertificate
         if let Some(bc) = &self.blame_cert {
             let compact = bc.to_compact_fraud_bytes();
-            if out.len() + 2 + compact.len() <= COMPACT_FRAUD_MAX_BYTES {
-                flags |= 0x20;
-                out.extend_from_slice(&(compact.len() as u16).to_le_bytes());
-                out.extend_from_slice(&compact);
+            if compact.len() > u16::MAX as usize {
+                return Err(FraudProofVerifyError::MissingWitness);
+            }
+            flags |= 0x20;
+            out.extend_from_slice(&(compact.len() as u16).to_le_bytes());
+            out.extend_from_slice(&compact);
+        }
+
+        // 0x40: Lossless pre_state_accounts + block_txs when present (H-10).
+        if self.pre_state_accounts.is_some() || self.block_txs.is_some() {
+            flags |= 0x40;
+            match &self.pre_state_accounts {
+                Some(accts) => {
+                    if accts.len() > u16::MAX as usize {
+                        return Err(FraudProofVerifyError::MissingWitness);
+                    }
+                    out.push(1u8);
+                    out.extend_from_slice(&(accts.len() as u16).to_le_bytes());
+                    for (addr, bal) in accts {
+                        out.extend_from_slice(addr);
+                        out.extend_from_slice(&bal.to_le_bytes());
+                    }
+                }
+                None => out.push(0u8),
+            }
+            match &self.block_txs {
+                Some(txs) => {
+                    if txs.len() > u16::MAX as usize {
+                        return Err(FraudProofVerifyError::MissingWitness);
+                    }
+                    out.push(1u8);
+                    out.extend_from_slice(&(txs.len() as u16).to_le_bytes());
+                    for t in txs {
+                        if t.auth_payload.len() > u16::MAX as usize {
+                            return Err(FraudProofVerifyError::MissingWitness);
+                        }
+                        Self::encode_tx(t, &mut out);
+                    }
+                }
+                None => out.push(0u8),
             }
         }
 
-        // 0x40: Compact SHA3-256 commitment to bulk pre_state_accounts + block_txs if present.
-        if (self.pre_state_accounts.is_some() || self.block_txs.is_some())
-            && out.len() + 32 <= COMPACT_FRAUD_MAX_BYTES
-        {
-            let mut h = crate::keccak::Sha3_256::new();
-            h.update(b"VRNM-FRAUD-BULK-V1");
-            if let Some(accts) = &self.pre_state_accounts {
-                h.update(&(accts.len() as u32).to_le_bytes());
-                for (addr, bal) in accts {
-                    h.update(addr);
-                    h.update(&bal.to_le_bytes());
-                }
+        // 0x80: Lossless pre_nullifiers witness for InvalidStateRoot nullifier_root verification (H-17).
+        if let Some(nulls) = &self.pre_nullifiers {
+            if nulls.len() > u16::MAX as usize {
+                return Err(FraudProofVerifyError::MissingWitness);
             }
-            if let Some(txs) = &self.block_txs {
-                h.update(&(txs.len() as u32).to_le_bytes());
-                for t in txs {
-                    h.update(&t.to_canonical_bytes());
-                }
+            flags |= 0x80;
+            out.extend_from_slice(&(nulls.len() as u16).to_le_bytes());
+            for (addr, leaf_idx) in nulls {
+                out.extend_from_slice(addr);
+                out.extend_from_slice(&leaf_idx.to_le_bytes());
             }
-            flags |= 0x40;
-            out.extend_from_slice(&h.finalize());
         }
 
         out[flags_pos] = flags;
-        debug_assert!(out.len() <= COMPACT_FRAUD_MAX_BYTES);
-        out
+        if out.len() > COMPACT_FRAUD_MAX_BYTES {
+            return Err(FraudProofVerifyError::MissingWitness);
+        }
+        Ok(out)
     }
 
-    /// Decode a compact [`StateFraudProof`] created by [`Self::to_compact_fraud_bytes`].
+    /// Encode this state fraud proof into lossless compact wire bytes (`<= COMPACT_FRAUD_MAX_BYTES`).
+    pub fn to_compact_fraud_bytes(&self) -> Vec<u8> {
+        self.try_to_compact_fraud_bytes().unwrap_or_default()
+    }
+
+    /// Decode a lossless compact [`StateFraudProof`] created by [`Self::to_compact_fraud_bytes`].
     pub fn from_compact_fraud_bytes(bytes: &[u8]) -> Option<Self> {
         if bytes.len() < 435 || bytes.len() > COMPACT_FRAUD_MAX_BYTES || &bytes[0..4] != b"VRMF" {
             return None;
         }
-        if bytes[4] != 1 {
+        let version = bytes[4];
+        if version != 1 && version != 2 {
             return None;
         }
         let kind = match bytes[5] {
@@ -677,44 +760,7 @@ impl StateFraudProof {
         off += 5;
 
         let tx = if flags & 0x01 != 0 {
-            if off + 1 + 32 + 32 + 8 + 8 + 8 + 3 > bytes.len() {
-                return None;
-            }
-            let tk = match bytes[off] {
-                1 => TxKind::ExpressTransfer,
-                2 => TxKind::ShieldDeposit,
-                3 => TxKind::ShieldWithdraw,
-                4 => TxKind::MintSubsidy,
-                _ => return None,
-            };
-            off += 1;
-            let sender_addr: [u8; 32] = bytes[off..off + 32].try_into().ok()?;
-            off += 32;
-            let recipient_addr: [u8; 32] = bytes[off..off + 32].try_into().ok()?;
-            off += 32;
-            let amount = u64::from_le_bytes(bytes[off..off + 8].try_into().ok()?);
-            off += 8;
-            let fee_burn = u64::from_le_bytes(bytes[off..off + 8].try_into().ok()?);
-            off += 8;
-            let ots_leaf_index = u64::from_le_bytes(bytes[off..off + 8].try_into().ok()?);
-            off += 8;
-            let _auth_mode = bytes[off];
-            let auth_len = u16::from_le_bytes(bytes[off + 1..off + 3].try_into().ok()?) as usize;
-            off += 3;
-            if off + auth_len > bytes.len() {
-                return None;
-            }
-            let auth_payload = bytes[off..off + auth_len].to_vec();
-            off += auth_len;
-            Some(ValidatedTx {
-                kind: tk,
-                sender_addr,
-                recipient_addr,
-                amount,
-                fee_burn,
-                ots_leaf_index,
-                auth_payload,
-            })
+            Some(Self::decode_tx(bytes, &mut off)?)
         } else {
             None
         };
@@ -764,12 +810,83 @@ impl StateFraudProof {
             None
         };
 
+        let mut pre_state_accounts = None;
+        let mut block_txs = None;
         if flags & 0x40 != 0 {
-            if off + 32 > bytes.len() {
+            if version == 1 {
+                // Legacy v1 stored only a 32-byte digest (lossy): skip bytes but leave None.
+                if off + 32 > bytes.len() {
+                    return None;
+                }
+                off += 32;
+            } else {
+                if off + 1 > bytes.len() {
+                    return None;
+                }
+                let has_accts = bytes[off];
+                off += 1;
+                if has_accts == 1 {
+                    if off + 2 > bytes.len() {
+                        return None;
+                    }
+                    let cnt = u16::from_le_bytes(bytes[off..off + 2].try_into().ok()?) as usize;
+                    off += 2;
+                    if off + cnt.checked_mul(40)? > bytes.len() {
+                        return None;
+                    }
+                    let mut accts = Vec::with_capacity(cnt);
+                    for _ in 0..cnt {
+                        let addr: [u8; 32] = bytes[off..off + 32].try_into().ok()?;
+                        let bal = u64::from_le_bytes(bytes[off + 32..off + 40].try_into().ok()?);
+                        off += 40;
+                        accts.push((addr, bal));
+                    }
+                    pre_state_accounts = Some(accts);
+                } else if has_accts != 0 {
+                    return None;
+                }
+                if off + 1 > bytes.len() {
+                    return None;
+                }
+                let has_txs = bytes[off];
+                off += 1;
+                if has_txs == 1 {
+                    if off + 2 > bytes.len() {
+                        return None;
+                    }
+                    let cnt = u16::from_le_bytes(bytes[off..off + 2].try_into().ok()?) as usize;
+                    off += 2;
+                    let mut txs = Vec::with_capacity(cnt.min(512));
+                    for _ in 0..cnt {
+                        txs.push(Self::decode_tx(bytes, &mut off)?);
+                    }
+                    block_txs = Some(txs);
+                } else if has_txs != 0 {
+                    return None;
+                }
+            }
+        }
+
+        let pre_nullifiers = if version == 2 && (flags & 0x80 != 0) {
+            if off + 2 > bytes.len() {
                 return None;
             }
-            off += 32;
-        }
+            let cnt = u16::from_le_bytes(bytes[off..off + 2].try_into().ok()?) as usize;
+            off += 2;
+            if off + cnt.checked_mul(40)? > bytes.len() {
+                return None;
+            }
+            let mut nulls = Vec::with_capacity(cnt);
+            for _ in 0..cnt {
+                let addr: [u8; 32] = bytes[off..off + 32].try_into().ok()?;
+                let leaf_idx = u64::from_le_bytes(bytes[off + 32..off + 40].try_into().ok()?);
+                off += 40;
+                nulls.push((addr, leaf_idx));
+            }
+            Some(nulls)
+        } else {
+            None
+        };
 
         if off != bytes.len() {
             return None;
@@ -787,8 +904,9 @@ impl StateFraudProof {
             pre_state_balance,
             pre_state_witness,
             nullifier_witness,
-            pre_state_accounts: None,
-            block_txs: None,
+            pre_state_accounts,
+            pre_nullifiers,
+            block_txs,
             blame_cert,
         })
     }
@@ -955,14 +1073,20 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
         for (idx, tx) in txs.iter().enumerate() {
             match tx.kind {
                 TxKind::MintSubsidy => {
-                    if minted_this_block || tx.amount > epoch_reward(height) || tx.fee_burn != 0 {
+                    // H-17: Enforce MintSubsidy.sender_addr == [0u8; 32]; M-16: align cumulative cap
+                    // with perpetual tail emission `max_cumulative_supply_at_epoch(height)`.
+                    if minted_this_block
+                        || tx.sender_addr != [0u8; 32]
+                        || tx.amount > epoch_reward(height)
+                        || tx.fee_burn != 0
+                    {
                         return Err((FraudProofKind::SupplyInflation, idx));
                     }
                     let new_minted = supply
                         .total_minted
                         .checked_add(tx.amount)
                         .ok_or((FraudProofKind::SupplyInflation, idx))?;
-                    if new_minted > MAX_SUPPLY {
+                    if new_minted > crate::tokenomics::max_cumulative_supply_at_epoch(height) {
                         return Err((FraudProofKind::SupplyInflation, idx));
                     }
                     supply.total_minted = new_minted;
@@ -1150,6 +1274,7 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
                 pre_state_witness: None,
                 nullifier_witness: None,
                 pre_state_accounts: None,
+                pre_nullifiers: None,
                 block_txs: None,
                 blame_cert: None,
             });
@@ -1184,6 +1309,7 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
                         pre_state_accounts: Some(
                             self.balances.iter().map(|(&a, &b)| (a, b)).collect(),
                         ),
+                        pre_nullifiers: Some(self.spent_nullifiers.iter().copied().collect()),
                         block_txs: Some(txs.to_vec()),
                         blame_cert: None,
                     });
@@ -1207,6 +1333,7 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
                         pre_state_accounts: Some(
                             self.balances.iter().map(|(&a, &b)| (a, b)).collect(),
                         ),
+                        pre_nullifiers: Some(self.spent_nullifiers.iter().copied().collect()),
                         block_txs: Some(txs.to_vec()),
                         blame_cert: None,
                     });
@@ -1263,6 +1390,7 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
                     pre_state_witness,
                     nullifier_witness,
                     pre_state_accounts: None,
+                    pre_nullifiers: None,
                     block_txs: if need_block_txs {
                         Some(txs.to_vec())
                     } else {
@@ -1294,6 +1422,7 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
             pre_state_witness: None,
             nullifier_witness: None,
             pre_state_accounts: None,
+            pre_nullifiers: None,
             block_txs: None,
             blame_cert: Some(blame_cert),
         }
@@ -1431,13 +1560,18 @@ pub fn verify_state_fraud_proof<H: StateHash256, V: TxAuthVerifier>(
                     return Err(FraudProofVerifyError::InvalidMerkleWitness);
                 }
                 if tx.kind == TxKind::MintSubsidy
-                    && (tx.amount > epoch_reward(proof.bad_header.height)
+                    && (tx.sender_addr != [0u8; 32]
+                        || tx.amount > epoch_reward(proof.bad_header.height)
                         || proof
                             .prev_header
                             .supply
                             .total_minted
                             .checked_add(tx.amount)
-                            .is_none_or(|s| s > MAX_SUPPLY))
+                            .is_none_or(|s| {
+                                s > crate::tokenomics::max_cumulative_supply_at_epoch(
+                                    proof.bad_header.height,
+                                )
+                            }))
                 {
                     return Ok(());
                 }
@@ -1459,14 +1593,22 @@ pub fn verify_state_fraud_proof<H: StateHash256, V: TxAuthVerifier>(
             if tx.kind == TxKind::MintSubsidy {
                 return Err(FraudProofVerifyError::ProofDoesNotDemonstrateFraud);
             }
-            if verifier.verify_tx_auth(tx).is_err() {
-                Ok(())
-            } else {
-                Err(FraudProofVerifyError::ProofDoesNotDemonstrateFraud)
+            // C-07: Private-share `ItUss` transactions return `UnverifiableStatelessly` when
+            // verified without a USS verifier store and MUST NOT trigger false-fraud slashing!
+            match verifier.verify_tx_auth(tx) {
+                Ok(_) => Err(FraudProofVerifyError::ProofDoesNotDemonstrateFraud),
+                Err(TxAuthError::UnverifiableStatelessly) => {
+                    Err(FraudProofVerifyError::MissingWitness)
+                }
+                Err(_) => Ok(()),
             }
         }
         FraudProofKind::SpentNullifierReplay => {
             let tx = proof.tx.as_ref().ok_or(FraudProofVerifyError::MissingWitness)?;
+            // H-17: MintSubsidy transactions do not consume sender OTS nullifiers.
+            if tx.kind == TxKind::MintSubsidy {
+                return Err(FraudProofVerifyError::ProofDoesNotDemonstrateFraud);
+            }
             let tx_w = proof
                 .tx_witness
                 .as_ref()
@@ -1639,10 +1781,27 @@ pub fn verify_state_fraud_proof<H: StateHash256, V: TxAuthVerifier>(
                 return Err(FraudProofVerifyError::InvalidMerkleWitness);
             }
 
-            // Re-execute deterministically and confirm post-state root disagrees with `bad_header.state_root`.
-            let (post_bal, _, _) = DeterministicStateEngine::<H>::simulate_block(
+            // H-17: Also verify `pre_nullifiers` against `prev_header.nullifier_root` when provided,
+            // and check both post-state root AND post-nullifier root against `bad_header`!
+            let mut null_set = BTreeSet::new();
+            let check_nullifier_root = if let Some(pre_nulls) = &proof.pre_nullifiers {
+                for &nk in pre_nulls {
+                    null_set.insert(nk);
+                }
+                let pre_null_root =
+                    DeterministicStateEngine::<H>::compute_nullifier_root_from(&null_set);
+                if pre_null_root != proof.prev_header.nullifier_root {
+                    return Err(FraudProofVerifyError::InvalidMerkleWitness);
+                }
+                true
+            } else {
+                false
+            };
+
+            // Re-execute deterministically and confirm post-state root or post-nullifier root disagrees.
+            let (post_bal, post_nulls, _) = DeterministicStateEngine::<H>::simulate_block(
                 &bal_map,
-                &BTreeSet::new(),
+                &null_set,
                 proof.prev_header.supply,
                 proof.bad_header.height,
                 txs,
@@ -1651,7 +1810,11 @@ pub fn verify_state_fraud_proof<H: StateHash256, V: TxAuthVerifier>(
             .map_err(|_| FraudProofVerifyError::ProofDoesNotDemonstrateFraud)?;
             let expected_post_root =
                 DeterministicStateEngine::<H>::compute_state_root_from(&post_bal);
-            if expected_post_root != proof.bad_header.state_root {
+            let expected_post_null_root =
+                DeterministicStateEngine::<H>::compute_nullifier_root_from(&post_nulls);
+            if expected_post_root != proof.bad_header.state_root
+                || (check_nullifier_root && expected_post_null_root != proof.bad_header.nullifier_root)
+            {
                 Ok(())
             } else {
                 Err(FraudProofVerifyError::ProofDoesNotDemonstrateFraud)

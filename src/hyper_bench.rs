@@ -54,6 +54,7 @@ pub struct HyperBenchmarkReport {
     // (A1) Per-Sender Authenticated L1 Execution (In-Process)
     pub l1_per_sender_shards: usize,
     pub l1_per_sender_total_txs: usize,
+    pub l1_per_sender_prep_secs: f64,
     pub l1_per_sender_elapsed_secs: f64,
     pub l1_per_sender_tps: f64,
 
@@ -75,8 +76,9 @@ pub struct HyperBenchmarkReport {
     pub tcp_loopback: PipelinedTcpReport,
     pub tcp_wan_100ms: PipelinedTcpReport,
 
-    // (D) Parallel Owned-Object Fast Path (Distinct Per-Shard Keys, Full 64-Bit Auth)
+    // (D) Parallel Owned-Object Fast Path (Distinct Registered Per-Shard Keys, Full 64-Bit Auth)
     pub owned_fast_tps: f64,
+    pub owned_fast_sign_us: f64,
     pub owned_fast_batch_us: f64,
 
     // (E) Fractal WAN Mesh Scaling (Realistic Netting + RS-DA Encode/Decode + Calculated Extrapolation)
@@ -90,24 +92,24 @@ impl HyperBenchmarkReport {
     /// Format a clear, strictly honest multi-domain benchmark summary (zero em/en dashes).
     pub fn format_summary(&self) -> String {
         format!(
-            "=== VERNAM (VRNM) v4.1 HONEST BENCHMARK (0 External Crates | SIMD: {} | {} Threads) ===\n\
-             [A1] L1 Per-Sender Authenticated Execution (In-Memory Microbench, {} Shards, Per-Tx CW Tag + Batch MAC):\n\
-             \x20    Per-Sender TPS  : {:>15.0} TPS ({} txs in {:.4} s; no network/disk/Merkle)\n\
-             [A2] L1 Proposer-Batch-Sealed Execution (In-Memory Microbench, {} Shards, Batch MAC Only):\n\
+            "=== VERNAM (VRNM) v4.2 HONEST BENCHMARK (0 External Crates | SIMD: {} | {} Threads) ===\n\
+             [A1] L1 Per-Sender Symmetric CW Execution (In-Memory Microbench, {} Shards, CSPRNG Per-Tx CW Tag + Registered Batch MAC; NOT WOTS+/USS):\n\
+             \x20    Per-Sender TPS  : {:>15.0} TPS ({} txs in {:.4} s; prep/sign: {:.4} s; no network/disk/Merkle)\n\
+             [A2] L1 Proposer-Batch-Sealed Execution (In-Memory Microbench, {} Shards, Registered Batch MAC Only):\n\
              \x20    Batch-Sealed TPS: {:>15.0} TPS ({} txs in {:.4} s; prep/sign: {:.4} s; no per-sender sigs)\n\
              [B]  L1 Shielded Dishonest-Majority ({}-of-{}) SPDZ IT-MPC (In-Process Shared-Mem, {}-bit Range):\n\
              \x20    Online Transfer : {:>15.0} TPS (offline Beaver prep: {:.4} s; 0 network RTTs)\n\
-             \x20    SPDZ MAC Checks : {:>15.0} checks/s (AVX-512IFMA piggybacked global MAC)\n\
-             [C1] 4-Daemon Multi-Socket Pipelined TCP Consensus (127.0.0.1 Loopback, Batch-Sealed VRM3+BFT):\n\
-             \x20    Honest Wall TPS : {:>15.0} TPS | p50 finality: {:.3} ms | {:.2} B/tx | {:.1} Mbps\n\
-             [C2] 4-Daemon Multi-Socket TCP + 100ms User-Space Delay Queue over Loopback (W={}, Not Real WAN TCP):\n\
-             \x20    Honest Wall TPS : {:>15.0} TPS | delay RTT: {} ms | p50 finality: {:.2} ms\n\
-             [D]  Parallel Owned-Object Fast Path (In-Process, Distinct Per-Shard Keys, Full 64-Bit Auth):\n\
-             \x20    Fast-Path TPS   : {:>15.0} TPS | batch latency: {:.1} us\n\
+             \x20    SPDZ MAC Checks : {:>15.0} checks/s (L1/L2-cached repeated wave MAC loop, not fresh wire stream)\n\
+             [C1] 4-Thread Single-Process Multi-Socket 1-Hop Pipelined TCP Replication (127.0.0.1, Online Framing+MAC; NOT 2-Phase BFT):\n\
+             \x20    Honest Wall TPS : {:>15.0} TPS | p50 ack: {:.3} ms | {:.2} B/tx 3x fanout ({:.2} B/tx per-link) | {:.1} Mbps agg\n\
+             [C2] 4-Thread Single-Process TCP + 100ms User-Space Delay Queue (W={}, 1-Hop Replication, Not Real WAN TCP):\n\
+             \x20    Honest Wall TPS : {:>15.0} TPS | delay RTT: {} ms | p50 ack: {:.2} ms | {:.1} Mbps agg\n\
+             [D]  Parallel Owned-Object Fast Path (In-Process, Registered Single-Use Per-Shard Keys, Full 64-Bit Auth, No Per-Sender Sigs):\n\
+             \x20    Fast-Path TPS   : {:>15.0} TPS | exec latency: {:.1} us (pre-sign: {:.1} us)\n\
              [E]  Fractal Geo-Shard Mesh (1,024-Acct Netting + RS(8,12) Merkle DA + CALCULATED Extrapolation):\n\
-             \x20    Homomorphic Net : {:.1}x wire compression (112B header + exact 20B/delta)\n\
+             \x20    Homomorphic Net : {:.1}x wire compression (128B header + exact 20B/delta)\n\
              \x20    RS(8,12) DA     : encode {:.1} MB/s | verified decode+re-encode {:.1} MB/s\n\
-             \x20    CALCULATED Linear Scaling (NOT MEASURED, {} shards x {:.0} single-shard TCP TPS):\n\
+             \x20    CALCULATED Linear Scaling (NOT MEASURED, {} shards x {:.0} single-shard 1-hop TCP TPS):\n\
              \x20      Extrapolated  : {:>15.0} TPS\n\
              \x20      Validator NIC : {:.1} Mbps total (shard {:.1} + BFT/TCP {:.1} + 10Hz beacon {:.2} + DAS {:.1}) [1Gbps VPS: {}]",
             self.simd_backend,
@@ -116,6 +118,7 @@ impl HyperBenchmarkReport {
             self.l1_per_sender_tps,
             self.l1_per_sender_total_txs,
             self.l1_per_sender_elapsed_secs,
+            self.l1_per_sender_prep_secs,
             self.l1_sharded_shards,
             self.l1_sharded_tps,
             self.l1_sharded_total_txs,
@@ -130,13 +133,16 @@ impl HyperBenchmarkReport {
             self.tcp_loopback.wall_tps,
             self.tcp_loopback.p50_finality_ms,
             self.tcp_loopback.wire_bytes_per_tx,
+            self.tcp_loopback.per_link_bytes_per_tx,
             self.tcp_loopback.wire_mbps,
             self.tcp_wan_100ms.pipeline_window,
             self.tcp_wan_100ms.wall_tps,
             self.tcp_wan_100ms.wan_rtt_ms,
             self.tcp_wan_100ms.p50_finality_ms,
+            self.tcp_wan_100ms.wire_mbps,
             self.owned_fast_tps,
             self.owned_fast_batch_us,
+            self.owned_fast_sign_us,
             self.homomorphic_netting_ratio,
             self.rs_da_encode_mb_per_sec,
             self.rs_da_decode_verify_mb_per_sec,
@@ -154,19 +160,21 @@ impl HyperBenchmarkReport {
 }
 
 /// Measure Track (A1): Per-Sender Authenticated L1 Execution (every tx verifies a per-sender
-/// single-use pad CW tag + batch Mode A MAC + balance debit/credit + anti-replay).
+/// single-use CSPRNG CW tag + registered single-use batch Mode A MAC + balance debit/credit + anti-replay).
 pub fn bench_l1_per_sender_authenticated(
     num_shards: usize,
     txs_per_shard_per_round: usize,
     rounds: usize,
-) -> (usize, f64, f64) {
+) -> (usize, f64, f64, f64) {
     let accts_per_shard = 2_048usize;
     let shift = num_shards.trailing_zeros();
     let mut cluster = HyperShardedCluster::new(num_shards, accts_per_shard, 100_000_000)
         .expect("HyperShardedCluster init");
     cluster.set_require_per_sender_auth(true);
+    cluster.set_require_registered_verifier_keys(true);
     let supply0 = cluster.total_supply();
 
+    let t_prep = Instant::now();
     let mut sim_pages = vec![vec![0u64; accts_per_shard]; num_shards];
     let mut round_batches: Vec<Vec<ShardTxBatchSoA>> = Vec::with_capacity(rounds);
 
@@ -199,10 +207,11 @@ pub fn bench_l1_per_sender_authenticated(
                 pages.push(pg);
             }
             let key = ModeAVerifierKey::new(
-                s,
+                r * num_shards + s,
                 0x1357_9BDF_2468_ACE1_1001u128 + ((r * 32 + s) as u128),
                 0x2468_ACE1_1357_9BDF_1001u128 + ((r * 32 + s) as u128),
             );
+            cluster.register_shard_mode_a_key(s, &key).unwrap();
             let (acc0, acc1) =
                 compute_batch_poly_words_scalar(&senders, &recipients, &amounts, &pages, key.r_sq);
             let expected_tag = key.finalize_tag(acc0, acc1);
@@ -217,6 +226,7 @@ pub fn bench_l1_per_sender_authenticated(
         }
         round_batches.push(batches);
     }
+    let prep_secs = t_prep.elapsed().as_secs_f64();
 
     if let Some(first) = round_batches.first() {
         cluster
@@ -235,11 +245,11 @@ pub fn bench_l1_per_sender_authenticated(
     let elapsed = t0.elapsed().as_secs_f64().max(1e-9);
     assert_eq!(cluster.total_supply(), supply0, "total supply must be strictly conserved");
     let tps = (committed as f64) / elapsed;
-    (committed, elapsed, tps)
+    (committed, prep_secs, elapsed, tps)
 }
 
 /// Measure Track (A2): Proposer-Batch-Sealed L1 Execution (in-memory microbenchmark;
-/// batch-level Mode A MAC only, reporting both prep/sign time and execution time).
+/// registered batch-level Mode A MAC only, reporting both prep/sign time and execution time).
 pub fn bench_l1_sharded_authenticated(
     num_shards: usize,
     txs_per_shard_per_round: usize,
@@ -249,6 +259,7 @@ pub fn bench_l1_sharded_authenticated(
     let shift = num_shards.trailing_zeros();
     let mut cluster = HyperShardedCluster::new(num_shards, accts_per_shard, 100_000_000)
         .expect("HyperShardedCluster init");
+    cluster.set_require_registered_verifier_keys(true);
     let supply0 = cluster.total_supply();
 
     let t_prep = Instant::now();
@@ -283,10 +294,11 @@ pub fn bench_l1_sharded_authenticated(
                 pages.push(sim_pages[s][sl]);
             }
             let key = ModeAVerifierKey::new(
-                s,
+                r * num_shards + s,
                 0x1357_9BDF_2468_ACE1_0001u128 + ((r * 32 + s) as u128),
                 0x2468_ACE1_1357_9BDF_0001u128 + ((r * 32 + s) as u128),
             );
+            cluster.register_shard_mode_a_key(s, &key).unwrap();
             let (acc0, acc1) = compute_batch_poly_words_scalar(
                 &base_senders[s],
                 &base_recipients[s],
@@ -433,7 +445,7 @@ pub fn run_hyper_benchmark() -> HyperBenchmarkReport {
     let shards = (host_threads / 2).next_power_of_two().min(8).max(4);
 
     // (A1) Per-Sender Authenticated L1 Execution
-    let (ps_txs, ps_secs, ps_tps) = bench_l1_per_sender_authenticated(shards, 4_096, 5);
+    let (ps_txs, ps_prep_secs, ps_secs, ps_tps) = bench_l1_per_sender_authenticated(shards, 4_096, 5);
 
     // (A2) Proposer-Batch-Sealed L1 Execution (distinctly labeled from per-sender auth!)
     let (l1_txs, l1_prep_secs, l1_secs, l1_tps) = bench_l1_sharded_authenticated(shards, 16_384, 9);
@@ -441,12 +453,16 @@ pub fn run_hyper_benchmark() -> HyperBenchmarkReport {
     // (B) Dishonest-Majority (3-of-4) SPDZ Shielded with HONEST 52-bit range proofs (B-06)!
     let (spdz_prep_secs, spdz_tx_tps, spdz_mac_tps) = bench_spdz_dishonest_majority(4, 52);
 
-    // (C) Real Multi-Socket Pipelined TCP (Loopback + 100 ms User-Space Delay Queue)
+    // (C) Real Multi-Socket 1-Hop Pipelined TCP Replication (Loopback + 100 ms User-Space Delay Queue)
     let (tcp_loopback, tcp_wan_100ms) = run_wan_sol_benchmark();
 
-    // (D) Parallel Owned-Object Fast Path with DISTINCT per-shard one-time keys (B-05) and full 64-bit auth (C-14)!
+    // (D) Parallel Owned-Object Fast Path with DISTINCT REGISTERED single-use per-shard keys (C-08) and full 64-bit auth!
     let mut owned_clusters: Vec<HyperShardedCluster> = (0..8)
-        .map(|_| HyperShardedCluster::new(4, 2_048, 100_000).unwrap())
+        .map(|_| {
+            let mut c = HyperShardedCluster::new(4, 2_048, 100_000).unwrap();
+            c.set_require_registered_verifier_keys(true);
+            c
+        })
         .collect();
     let batch_n = 2_048usize;
     let indices: Vec<usize> = (0..batch_n).collect();
@@ -456,18 +472,23 @@ pub fn run_hyper_benchmark() -> HyperBenchmarkReport {
     let per_shard_keys: Vec<ModeAVerifierKey> = (0..8usize)
         .map(|s| {
             ModeAVerifierKey::try_new(
-                s,
+                0,
                 0x1122_3344_5566_7788_0001u128 + (s as u128 * 97),
                 0x9988_7766_5544_3322_0001u128 + (s as u128 * 131),
             )
             .unwrap()
         })
         .collect();
+    for (c, k) in owned_clusters.iter_mut().zip(per_shard_keys.iter()) {
+        c.register_shard_mode_a_key(0, k).unwrap();
+    }
+    let t_own_sign = Instant::now();
     let per_shard_tags: Vec<u128> = owned_clusters
         .iter()
         .zip(per_shard_keys.iter())
         .map(|(c, k)| c.sign_owned_object_fast_batch(0, &indices, &deltas, k))
         .collect();
+    let owned_fast_sign_us = t_own_sign.elapsed().as_secs_f64() * 1e6;
 
     let t_own = Instant::now();
     std::thread::scope(|sc| {
@@ -501,7 +522,7 @@ pub fn run_hyper_benchmark() -> HyperBenchmarkReport {
         [0u8; 16],
         8,
         12,
-        [0u8; 16],
+        [0u8; 32],
         &ns,
         &nr,
         &na,
@@ -538,13 +559,14 @@ pub fn run_hyper_benchmark() -> HyperBenchmarkReport {
     let mesh = FractalShardMesh::new(1_024, 8, 12).unwrap();
     let measured_shard_tps = tcp_wan_100ms.wall_tps;
     let fractal_1024_wan_budget =
-        mesh.evaluate_wan_budget(measured_shard_tps, tcp_loopback.wire_bytes_per_tx);
+        mesh.evaluate_wan_budget(measured_shard_tps, tcp_loopback.per_link_bytes_per_tx);
 
     HyperBenchmarkReport {
         simd_backend: active_field_simd_backend(),
         host_threads,
         l1_per_sender_shards: shards,
         l1_per_sender_total_txs: ps_txs,
+        l1_per_sender_prep_secs: ps_prep_secs,
         l1_per_sender_elapsed_secs: ps_secs,
         l1_per_sender_tps: ps_tps,
         l1_sharded_shards: shards,
@@ -560,6 +582,7 @@ pub fn run_hyper_benchmark() -> HyperBenchmarkReport {
         tcp_loopback,
         tcp_wan_100ms,
         owned_fast_tps,
+        owned_fast_sign_us,
         owned_fast_batch_us,
         homomorphic_netting_ratio: net_pkg.compression_ratio,
         rs_da_encode_mb_per_sec,

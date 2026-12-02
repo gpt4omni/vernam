@@ -177,6 +177,7 @@ fn test_v3_airgapped_cold_wallet_to_state_engine_and_bridged_fraud_freeze() {
 
     let tip = engine.tip_header();
     let parent_hdr = BlockHeader {
+        shard_id: 0,
         height: 2,
         epoch: 0,
         view: 0,
@@ -192,6 +193,7 @@ fn test_v3_airgapped_cold_wallet_to_state_engine_and_bridged_fraud_freeze() {
         timestamp_secs: 2,
     };
     let offending_hdr = BlockHeader {
+        shard_id: 0,
         height: 3,
         epoch: 0,
         view: 0,
@@ -585,6 +587,7 @@ fn test_v3_anti_eclipse_16x_slash24_sybil_defense_and_wots_equivocation_freeze()
     .unwrap();
 
     let hdr_a = BlockHeader {
+        shard_id: 0,
         height: 10,
         epoch: 1,
         view: 0,
@@ -617,6 +620,7 @@ fn test_v3_anti_eclipse_16x_slash24_sybil_defense_and_wots_equivocation_freeze()
                 view_a: 0,
                 view_b: 0,
                 phase: VotePhase::Commit,
+                phase_b: None,
                 header_a: hdr_a.clone(),
                 sig_a: WotsConsensusAuthVerifier::sign_vote_wots(&mut ks0, 0, chain_id, &msg_a)
                     .unwrap(),
@@ -642,6 +646,7 @@ fn test_v3_anti_eclipse_16x_slash24_sybil_defense_and_wots_equivocation_freeze()
                 view_a: 0,
                 view_b: 0,
                 phase: VotePhase::Commit,
+                phase_b: None,
                 header_a: hdr_a,
                 sig_a: WotsConsensusAuthVerifier::sign_vote_wots(&mut ks1, 1, chain_id, &msg_a)
                     .unwrap(),
