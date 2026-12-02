@@ -23,6 +23,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use crate::agent_capability::{CAP_DOMAIN_EXPRESS, CapabilityLedgerTracker};
 use crate::ct_hardening::{ct_eq_u128, ct_select_u128};
 use crate::field::{PRIME_P, add_mod, mul_mod, random_nonzero_field_elem, sub_mod};
 use crate::keccak::{Sha3_256, sha3_256_domain};
@@ -625,6 +626,8 @@ pub struct AgiRuntime {
     programs: BTreeMap<[u8; 32], AgiProgram>,
     objects: BTreeMap<u64, AgiObject>,
     balances: BTreeMap<[u8; 32], u64>,
+    capability_tracker: Option<CapabilityLedgerTracker>,
+    current_epoch: u64,
 }
 
 impl AgiRuntime {
@@ -634,7 +637,34 @@ impl AgiRuntime {
             programs: BTreeMap::new(),
             objects: BTreeMap::new(),
             balances: BTreeMap::new(),
+            capability_tracker: None,
+            current_epoch: 0,
         }
+    }
+
+    /// Attach a [`CapabilityLedgerTracker`] enforcing revocation, epoch window, domain bit,
+    /// recipient allowlist, and spend caps on every `ObjectOwner::Capability(cert_id)` invocation
+    /// (M-09).
+    pub fn attach_capability_tracker(&mut self, tracker: CapabilityLedgerTracker) {
+        self.capability_tracker = Some(tracker);
+    }
+
+    pub fn capability_tracker(&self) -> Option<&CapabilityLedgerTracker> {
+        self.capability_tracker.as_ref()
+    }
+
+    pub fn capability_tracker_mut(&mut self) -> Option<&mut CapabilityLedgerTracker> {
+        self.capability_tracker.as_mut()
+    }
+
+    /// Set the current consensus epoch enforced on `ObjectOwner::Capability` invocations (M-09).
+    pub fn set_current_epoch(&mut self, epoch: u64) {
+        self.current_epoch = epoch;
+    }
+
+    #[inline]
+    pub fn current_epoch(&self) -> u64 {
+        self.current_epoch
     }
 
     /// Credit initial genesis/faucet balance for an account.
@@ -661,11 +691,16 @@ impl AgiRuntime {
     }
 
     /// Register a self-describing [`AgiSchema`] on the fly (zero hardforks!).
-    /// H-19: Never silently overwrites an already-registered `schema_id`.
+    /// H-19 / M-09: Routes through [`Self::try_register_schema`] so forged `schema_id` digests
+    /// and oversized `field_names` lists (`> MAX_OBJECT_FIELDS`) are never inserted. If an
+    /// identical valid `schema_id` is already registered, returns the existing id idempotently;
+    /// invalid schemas are rejected without insertion and return `[0u8; 32]`.
     pub fn register_schema(&mut self, schema: AgiSchema) -> [u8; 32] {
-        let id = schema.schema_id;
-        self.schemas.entry(id).or_insert(schema);
-        id
+        match self.try_register_schema(schema) {
+            Ok(id) => id,
+            Err(AgiRuntimeError::DuplicateSchemaId(existing)) => existing,
+            Err(_) => [0u8; 32],
+        }
     }
 
     /// Strictly register a new [`AgiSchema`], returning `Err(DuplicateSchemaId)` if `schema_id`
@@ -703,10 +738,12 @@ impl AgiRuntime {
     }
 
     /// Statically classify whether `bundle` can execute on the lock-free 1-RTT `OwnedFastPath`
-    /// shard lane or requires the pipelined `SharedDag` lane (`#30`, M-10).
+    /// shard lane or requires the pipelined `SharedDag` lane (`#30`, M-08, M-10).
     ///
     /// Routes to `SharedDag` whenever ANY leg touches a `Shared` object, references an unknown
-    /// object, or debits/mutates across > 1 distinct 256-bit owner address!
+    /// object, or debits/credits/asserts across > 1 distinct 256-bit owner address (including
+    /// `Transfer.to`, `InvokeProgram.caller`, `InvokeProgram.recipients`, and
+    /// `AssertMinBalance.account`).
     pub fn classify_bundle_routing(&self, bundle: &AgiIntentBundle) -> BundleRoutingClass {
         let mut primary_owner: Option<[u8; 32]> = None;
         let mut check_owner = |addr: [u8; 32]| -> bool {
@@ -720,8 +757,8 @@ impl AgiRuntime {
         };
         for leg in &bundle.legs {
             match leg {
-                IntentLeg::Transfer { from, .. } => {
-                    if !check_owner(*from) {
+                IntentLeg::Transfer { from, to, .. } => {
+                    if !check_owner(*from) || !check_owner(*to) {
                         return BundleRoutingClass::SharedDag;
                     }
                 }
@@ -740,7 +777,15 @@ impl AgiRuntime {
                         ObjectOwner::Immutable => {}
                     }
                 }
-                IntentLeg::InvokeProgram { object_id, .. } => {
+                IntentLeg::InvokeProgram {
+                    caller,
+                    object_id,
+                    recipients,
+                    ..
+                } => {
+                    if !check_owner(*caller) {
+                        return BundleRoutingClass::SharedDag;
+                    }
                     if let Some(obj) = self.objects.get(object_id) {
                         match obj.owner {
                             ObjectOwner::Shared => return BundleRoutingClass::SharedDag,
@@ -754,8 +799,17 @@ impl AgiRuntime {
                     } else {
                         return BundleRoutingClass::SharedDag;
                     }
+                    for r in recipients {
+                        if !check_owner(*r) {
+                            return BundleRoutingClass::SharedDag;
+                        }
+                    }
                 }
-                IntentLeg::AssertMinBalance { .. } => {}
+                IntentLeg::AssertMinBalance { account, .. } => {
+                    if !check_owner(*account) {
+                        return BundleRoutingClass::SharedDag;
+                    }
+                }
             }
         }
         BundleRoutingClass::OwnedFastPath
@@ -1057,6 +1111,22 @@ impl AgiRuntime {
         })
     }
 
+    /// Execute an [`AgiIntentBundle`] at an explicit consensus `epoch` (used for
+    /// `ObjectOwner::Capability` epoch-window and per-epoch cap enforcement; M-09).
+    pub fn execute_intent_bundle_at_epoch(
+        &mut self,
+        bundle: &AgiIntentBundle,
+        epoch: u64,
+    ) -> Result<BundleCommitReceipt, AgiRuntimeError> {
+        let prev = self.current_epoch;
+        self.current_epoch = epoch;
+        let res = self.execute_intent_bundle(bundle);
+        if res.is_err() {
+            self.current_epoch = prev;
+        }
+        res
+    }
+
     /// Execute an [`AgiIntentBundle`] with **100% atomic all-or-nothing rollback**!
     ///
     /// If ANY leg fails (insufficient funds, version mismatch, fuel exhaustion, `AssertZero`,
@@ -1237,11 +1307,27 @@ impl AgiRuntime {
                             actual: obj.version,
                         });
                     }
-                    match obj.owner {
-                        ObjectOwner::Address(owner_addr) | ObjectOwner::Capability(owner_addr) => {
+                    let capability_cert_id: Option<[u8; 32]> = match obj.owner {
+                        ObjectOwner::Address(owner_addr) => {
                             if owner_addr != *caller {
                                 return Err(AgiRuntimeError::UnauthorizedOwner);
                             }
+                            None
+                        }
+                        ObjectOwner::Capability(cert_id) => {
+                            // M-09: Capability-owned objects MUST be backed by an attached
+                            // CapabilityLedgerTracker with a registered, unrevoked cert whose
+                            // cert_id or agent_pubkey.root matches `caller`!
+                            let Some(tracker) = sandbox.capability_tracker.as_ref() else {
+                                return Err(AgiRuntimeError::UnauthorizedOwner);
+                            };
+                            let Some(cert) = tracker.cert(&cert_id) else {
+                                return Err(AgiRuntimeError::UnauthorizedOwner);
+                            };
+                            if *caller != cert_id && *caller != cert.agent_pubkey.root {
+                                return Err(AgiRuntimeError::UnauthorizedOwner);
+                            }
+                            Some(cert_id)
                         }
                         ObjectOwner::Immutable => return Err(AgiRuntimeError::UnauthorizedOwner),
                         ObjectOwner::Shared => {
@@ -1250,10 +1336,27 @@ impl AgiRuntime {
                             if obj.authorized_program_id != Some(program.program_id) {
                                 return Err(AgiRuntimeError::UnauthorizedOwner);
                             }
+                            None
                         }
-                    }
+                    };
                     let receipt =
                         Self::execute_express_on_object(&program, obj, inputs, recipients)?;
+                    if let Some(cert_id) = capability_cert_id {
+                        // M-09: Enforce revocation, epoch window, domain bit, recipient allowlist,
+                        // per-tx/per-epoch/total spend caps on EVERY capability object invocation!
+                        let tracker = sandbox
+                            .capability_tracker
+                            .as_mut()
+                            .ok_or(AgiRuntimeError::UnauthorizedOwner)?;
+                        tracker
+                            .authorize_and_record_runtime_action(
+                                &cert_id,
+                                sandbox.current_epoch,
+                                CAP_DOMAIN_EXPRESS,
+                                &receipt.transfers,
+                            )
+                            .map_err(|_| AgiRuntimeError::UnauthorizedOwner)?;
+                    }
                     charge_fuel(&mut total_fuel_used, receipt.fuel_used)?;
                     for (recip, amt) in receipt.transfers {
                         let cur = sandbox.balance_of(&recip);
@@ -1450,7 +1553,9 @@ mod tests {
             ],
         };
         let ok_res = rt.execute_intent_bundle(&ok_bundle).unwrap();
-        assert_eq!(ok_res.routing_class, BundleRoutingClass::OwnedFastPath);
+        // M-08: ok_bundle credits agent_a and agent_b and asserts agent_b's balance, so it
+        // touches 3 distinct accounts and MUST route to SharedDag (not OwnedFastPath)!
+        assert_eq!(ok_res.routing_class, BundleRoutingClass::SharedDag);
         assert_eq!(rt.balance_of(&treasury), 89_500);
         assert_eq!(rt.balance_of(&agent_a), 6_500);
         assert_eq!(rt.balance_of(&agent_b), 4_000);
@@ -1755,5 +1860,185 @@ mod tests {
             ],
         };
         assert_eq!(rt.classify_bundle_routing(&multi_owner), BundleRoutingClass::SharedDag);
+
+        // M-08 regression: Single-sender Transfer to DIFFERENT recipient, InvokeProgram with
+        // external recipient, and AssertMinBalance on different account MUST all route to SharedDag!
+        let transfer_other = AgiIntentBundle {
+            bundle_id: 6,
+            legs: vec![IntentLeg::Transfer {
+                from: owner,
+                to: [0x33; 32],
+                amount: 1,
+            }],
+        };
+        assert_eq!(
+            rt.classify_bundle_routing(&transfer_other),
+            BundleRoutingClass::SharedDag
+        );
+        let assert_other = AgiIntentBundle {
+            bundle_id: 7,
+            legs: vec![
+                IntentLeg::Transfer {
+                    from: owner,
+                    to: owner,
+                    amount: 0,
+                },
+                IntentLeg::AssertMinBalance {
+                    account: [0x44; 32],
+                    min_balance: 0,
+                },
+            ],
+        };
+        assert_eq!(
+            rt.classify_bundle_routing(&assert_other),
+            BundleRoutingClass::SharedDag
+        );
+    }
+
+    #[test]
+    fn test_m09_register_schema_validation_and_capability_owner_policy_enforcement() {
+        use crate::agent_capability::{AgentCapabilityCert, CapabilityRevocation};
+        use crate::ots_sig::{OtsMerkleTree, OtsSecretSeed};
+
+        let mut rt = AgiRuntime::new();
+
+        // M-09 #1: register_schema MUST NOT insert a forged schema_id or oversized field list!
+        let valid_schema = AgiSchema::define("cap_vault", vec!["out".into()], false).unwrap();
+        let mut forged_schema = valid_schema.clone();
+        forged_schema.schema_id = [0xDE; 32];
+        assert_eq!(rt.register_schema(forged_schema), [0u8; 32]);
+        assert!(!rt.schemas.contains_key(&[0xDE; 32]));
+
+        let mut oversized_schema = valid_schema.clone();
+        oversized_schema.field_names = (0..=MAX_OBJECT_FIELDS).map(|i| format!("f{i}")).collect();
+        assert_eq!(rt.register_schema(oversized_schema), [0u8; 32]);
+
+        let sid = rt.register_schema(valid_schema);
+        assert_ne!(sid, [0u8; 32]);
+
+        // Deploy a program that disburses input[0] to recipient[0].
+        let prog = AgiProgram::compile_and_verify(
+            "cap_disburse",
+            sid,
+            100,
+            vec![
+                AgiOp::LoadInput { dst: 0, input_idx: 0 },
+                AgiOp::EmitTransfer {
+                    recipient_slot: 0,
+                    amount_reg: 0,
+                },
+                AgiOp::Halt,
+            ],
+        )
+        .unwrap();
+        let pid = rt.deploy_program(prog).unwrap();
+
+        let chain_id = 31337u64;
+        let owner_seed = OtsSecretSeed::from_parts([0x12u8; 32], [0x34u8; 32]);
+        let owner_tree =
+            OtsMerkleTree::from_seed(&owner_seed, owner_seed.derive_pub_seed(), 4).unwrap();
+        let agent_seed = OtsSecretSeed::from_parts([0x56u8; 32], [0x78u8; 32]);
+        let agent_tree =
+            OtsMerkleTree::from_seed(&agent_seed, agent_seed.derive_pub_seed(), 4).unwrap();
+        let funder = [0x01u8; 32];
+        let allowed_vendor = [0xAAu8; 32];
+        let evil_vendor = [0xEEu8; 32];
+
+        let cert = AgentCapabilityCert::issue_signed(
+            &owner_tree,
+            &owner_seed,
+            0,
+            agent_tree.public_key(),
+            chain_id,
+            0,
+            10,    // epoch_start
+            15,    // epoch_end
+            500,   // max_total_budget
+            300,   // max_per_tx
+            400,   // max_per_epoch
+            CAP_DOMAIN_EXPRESS,
+            vec![allowed_vendor],
+            77,
+        )
+        .unwrap();
+        let cert_id = cert.cert_id;
+
+        rt.credit_account(funder, 10_000);
+        let create = AgiIntentBundle {
+            bundle_id: 100,
+            legs: vec![IntentLeg::CreateObject {
+                creator: funder,
+                object_id: 500,
+                schema_id: sid,
+                owner: ObjectOwner::Capability(cert_id),
+                initial_fields: vec![0],
+                fund_escrow_vern: 2_000,
+            }],
+        };
+        rt.execute_intent_bundle(&create).unwrap();
+
+        let invoke = |bundle_id: u64, ver: u64, amt: u128, recip: [u8; 32]| AgiIntentBundle {
+            bundle_id,
+            legs: vec![IntentLeg::InvokeProgram {
+                caller: cert_id,
+                program_id: pid,
+                object_id: 500,
+                expected_version: ver,
+                inputs: vec![amt],
+                recipients: vec![recip],
+            }],
+        };
+
+        // M-09 #2a: Without an attached CapabilityLedgerTracker, Capability invocation MUST fail closed!
+        assert_eq!(
+            rt.execute_intent_bundle_at_epoch(&invoke(101, 0, 100, allowed_vendor), 10),
+            Err(AgiRuntimeError::UnauthorizedOwner)
+        );
+
+        let mut tracker = CapabilityLedgerTracker::new(chain_id);
+        tracker.register_cert(cert.clone()).unwrap();
+        rt.attach_capability_tracker(tracker);
+
+        // M-09 #2b: Out-of-window epoch (epoch 9 < 10) MUST fail!
+        assert_eq!(
+            rt.execute_intent_bundle_at_epoch(&invoke(102, 0, 100, allowed_vendor), 9),
+            Err(AgiRuntimeError::UnauthorizedOwner)
+        );
+
+        // M-09 #2c: Disallowed recipient MUST fail!
+        assert_eq!(
+            rt.execute_intent_bundle_at_epoch(&invoke(103, 0, 100, evil_vendor), 10),
+            Err(AgiRuntimeError::UnauthorizedOwner)
+        );
+
+        // M-09 #2d: Over per-tx cap (301 > 300) MUST fail!
+        assert_eq!(
+            rt.execute_intent_bundle_at_epoch(&invoke(104, 0, 301, allowed_vendor), 10),
+            Err(AgiRuntimeError::UnauthorizedOwner)
+        );
+
+        // Valid invocation: 250 vern to allowed_vendor in epoch 10 -> succeeds!
+        rt.execute_intent_bundle_at_epoch(&invoke(105, 0, 250, allowed_vendor), 10)
+            .unwrap();
+        assert_eq!(rt.balance_of(&allowed_vendor), 250);
+
+        // M-09 #2e: Exceeding per-epoch cap (250 + 200 = 450 > 400 in epoch 10) MUST fail!
+        assert_eq!(
+            rt.execute_intent_bundle_at_epoch(&invoke(106, 1, 200, allowed_vendor), 10),
+            Err(AgiRuntimeError::UnauthorizedOwner)
+        );
+
+        // M-09 #2f: Revocation immediately blocks all further invocations!
+        let rev = CapabilityRevocation::sign(&owner_tree, &owner_seed, 1, chain_id, cert_id, 77)
+            .unwrap();
+        rt.capability_tracker_mut()
+            .unwrap()
+            .apply_revocation(&rev)
+            .unwrap();
+        assert_eq!(
+            rt.execute_intent_bundle_at_epoch(&invoke(107, 1, 50, allowed_vendor), 11),
+            Err(AgiRuntimeError::UnauthorizedOwner)
+        );
+        assert_eq!(rt.balance_of(&allowed_vendor), 250);
     }
 }

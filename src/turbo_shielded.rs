@@ -33,6 +33,11 @@
 //!    - Using a single-use Shared-Factor Beaver Star `([b_v], [a_0..a_15], [c_0..c_15])` where
 //!      `c_k = a_k * b_v (mod P)`, `beta = v - b_v` is opened **ONCE** (saving 15 openings),
 //!      followed by the 16 openings `alpha_k = s_k - a_k`.
+//!
+//! # Offline Preprocessing Scope (L-12)
+//! In-process Beaver square, star, and triple reservoirs are populated by a simulated trusted
+//! dealer for single-host prototype/testing. Multi-party production deployments MUST provision
+//! correlated randomness via distributed offline preprocessing.
 //!    - Total openings per full 16-bit + 16-slot confidential transfer drops from **178 -> 68**
 //!      (`48` bit squares + `2` blinding-triple openings + `1` blinded RLC zero-check +
 //!      `1` shared `beta` + `16` `alpha_k` = `68`).
@@ -2852,9 +2857,12 @@ unsafe fn run_worker_job(job: WorkerJob) -> Option<TurboShieldedError> {
 pub struct TurboShieldedCluster {
     buckets: Vec<TurboAnonymityBucket>,
     staged: Vec<TurboAnonymityBucket>,
-    /// Cumulative minted supply per bucket (capped at `2^16 - 1` so no intra-bucket transfer can
-    /// ever overflow any slot above `max_val`).
+    /// Cumulative minted supply per connected bucket component (indexed by Union-Find root,
+    /// capped at `2^16 - 1` so no sequence of intra- or cross-bucket transfers can ever overflow
+    /// any slot above `max_val` and permanently lock funds, closing H-08).
     bucket_minted: Vec<u128>,
+    /// Disjoint-set parent pointers tracking buckets connected by cross-bucket transfers.
+    bucket_parent: Vec<usize>,
     /// Reusable O(N) counting-sort scratch buffers for zero-alloc batch partitioning.
     bucket_counts: Vec<usize>,
     bucket_offsets: Vec<usize>,
@@ -3011,6 +3019,7 @@ impl TurboShieldedCluster {
             buckets,
             staged,
             bucket_minted: vec![0u128; num_buckets],
+            bucket_parent: (0..num_buckets).collect(),
             bucket_counts: vec![0usize; num_buckets],
             bucket_offsets: vec![0usize; num_buckets + 1],
             bucket_write_pos: vec![0usize; num_buckets],
@@ -3068,18 +3077,55 @@ impl TurboShieldedCluster {
                 "existing balance + mint amount exceeds 2^16 - 1",
             ));
         }
-        if self.bucket_minted[bucket_id]
+        let root = Self::uf_find(&mut self.bucket_parent, bucket_id);
+        if self.bucket_minted[root]
             .checked_add(amount)
             .is_none_or(|sum| sum > max_val)
         {
             return Err(TurboShieldedError::InvalidParameters(
-                "bucket supply would exceed safe 2^16 - 1 cap",
+                "bucket component supply would exceed safe 2^16 - 1 cap",
             ));
         }
         let mut delta = TurboLagrange3Of4::split_secret(amount)?;
-        bucket.balances[slot] = share4_add(&bucket.balances[slot], &delta);
-        self.bucket_minted[bucket_id] += amount;
+        self.buckets[bucket_id].balances[slot] =
+            share4_add(&self.buckets[bucket_id].balances[slot], &delta);
+        self.bucket_minted[root] += amount;
         zeroize_share4(&mut delta);
+        Ok(())
+    }
+
+    fn uf_find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+
+    fn uf_check_and_union(
+        parent: &mut [usize],
+        comp_supply: &mut [u128],
+        a: usize,
+        b: usize,
+        max_val: u128,
+    ) -> Result<(), TurboShieldedError> {
+        let ra = Self::uf_find(parent, a);
+        let rb = Self::uf_find(parent, b);
+        if ra == rb {
+            return Ok(());
+        }
+        let combined = comp_supply[ra]
+            .checked_add(comp_supply[rb])
+            .ok_or(TurboShieldedError::InvalidParameters(
+                "cross-bucket supply bound overflow",
+            ))?;
+        if combined > max_val {
+            return Err(TurboShieldedError::InvalidParameters(
+                "cross-bucket transfer could exceed safe 2^16 - 1 recipient bucket cap",
+            ));
+        }
+        parent[rb] = ra;
+        comp_supply[ra] = combined;
         Ok(())
     }
 
@@ -3172,6 +3218,20 @@ impl TurboShieldedCluster {
             });
         }
 
+        // L-10 / H-08: Validate cross-bucket component supply cap BEFORE reserving Beaver material!
+        let mut staged_parent = self.bucket_parent.clone();
+        let mut staged_minted = self.bucket_minted.clone();
+        if req.sender_bucket != req.recipient_bucket {
+            let max_val = (1u128 << TURBO_RANGE_BITS) - 1;
+            Self::uf_check_and_union(
+                &mut staged_parent,
+                &mut staged_minted,
+                req.sender_bucket,
+                req.recipient_bucket,
+                max_val,
+            )?;
+        }
+
         let (squares, stars32, triples) = bank.reserve_for_symmetric_txs(1)?;
         let gamma = random_nonzero_challenge();
 
@@ -3198,19 +3258,6 @@ impl TurboShieldedCluster {
                 }
             }
         } else {
-            // Cross-bucket supply upper-bound safety: prevent pushing any recipient slot above
-            // `2^16 - 1` (which would lock funds under 16-bit remainder proofs) without leaking `v`.
-            let max_val = (1u128 << TURBO_RANGE_BITS) - 1;
-            let combined_upper = self.bucket_minted[req.sender_bucket]
-                .checked_add(self.bucket_minted[req.recipient_bucket])
-                .ok_or(TurboShieldedError::InvalidParameters(
-                    "cross-bucket supply bound overflow",
-                ))?;
-            if combined_upper > max_val {
-                return Err(TurboShieldedError::InvalidParameters(
-                    "cross-bucket transfer could exceed safe 2^16 - 1 recipient bucket cap",
-                ));
-            }
             let mut staged_src = self.buckets[req.sender_bucket].balances;
             let mut staged_dst = self.buckets[req.recipient_bucket].balances;
             let res = execute_symmetric_blinded_transfer_in_buckets(
@@ -3226,7 +3273,8 @@ impl TurboShieldedCluster {
                 Ok(()) => {
                     self.buckets[req.sender_bucket].balances = staged_src;
                     self.buckets[req.recipient_bucket].balances = staged_dst;
-                    self.bucket_minted[req.recipient_bucket] = combined_upper;
+                    self.bucket_parent = staged_parent;
+                    self.bucket_minted = staged_minted;
                     zeroize_share4_slice(&mut staged_src);
                     zeroize_share4_slice(&mut staged_dst);
                     Ok(())
@@ -3256,6 +3304,11 @@ impl TurboShieldedCluster {
         }
         let num_buckets = self.buckets.len();
         self.bucket_counts.fill(0);
+        // H-08 & L-10: Enforce cross-bucket component `bucket_minted` upper-bound caps across ALL
+        // requests via Union-Find BEFORE reserving single-use Beaver material!
+        let max_val = (1u128 << TURBO_RANGE_BITS) - 1;
+        let mut staged_parent = self.bucket_parent.clone();
+        let mut staged_minted = self.bucket_minted.clone();
         for req in requests {
             if req.sender_bucket >= num_buckets {
                 return Err(TurboShieldedError::InvalidBucket {
@@ -3266,6 +3319,15 @@ impl TurboShieldedCluster {
                 return Err(TurboShieldedError::InvalidBucket {
                     bucket_id: req.recipient_bucket,
                 });
+            }
+            if req.sender_bucket != req.recipient_bucket {
+                Self::uf_check_and_union(
+                    &mut staged_parent,
+                    &mut staged_minted,
+                    req.sender_bucket,
+                    req.recipient_bucket,
+                    max_val,
+                )?;
             }
             self.bucket_counts[req.sender_bucket] += 1;
             self.bucket_counts[req.recipient_bucket] += 1;
@@ -3513,6 +3575,9 @@ impl TurboShieldedCluster {
                 zeroize_share4_slice(&mut self.staged[b].balances);
             }
         }
+        // H-08: Atomically commit updated cross-bucket component caps alongside balances.
+        self.bucket_parent = staged_parent;
+        self.bucket_minted = staged_minted;
         Ok(requests.len())
     }
 
@@ -3750,7 +3815,8 @@ pub fn run_turbo_shielded_bench() -> TurboShieldedBench {
         TurboShieldedCluster::new(num_buckets).expect("turbo shielded cluster init must succeed");
     let cores_used = cluster.num_workers();
 
-    let initial_bal = 3_000u128;
+    // 2_000 * 16 slots * 2 paired buckets = 64_000 <= 65_535 (H-08 safe 16-bit cap).
+    let initial_bal = 2_000u128;
     for b in 0..num_buckets {
         for slot in 0..TURBO_BUCKET_SIZE {
             cluster
@@ -3858,7 +3924,8 @@ pub fn run_symmetric_shielded_bench() -> SymmetricShieldedBench {
         TurboShieldedCluster::new(num_buckets).expect("cluster init must succeed");
     let cores_used = cluster.num_workers();
 
-    let initial_bal = 3_000u128;
+    // 2_000 * 16 slots * 2 paired buckets = 64_000 <= 65_535 (H-08 safe 16-bit cap).
+    let initial_bal = 2_000u128;
     for b in 0..num_buckets {
         for slot in 0..TURBO_BUCKET_SIZE {
             cluster
@@ -4695,5 +4762,27 @@ mod tests {
         assert_eq!(report.rlc_checks_per_tx, 67);
         assert_eq!(report.buckets_used, 64);
         assert!(report.symmetric_tps > 0.0);
+    }
+
+    #[test]
+    fn test_h08_regression_parallel_batch_enforces_cross_bucket_supply_cap() {
+        let mut cluster = TurboShieldedCluster::new(4).unwrap();
+        let mut bank = TurboBeaverBank::new_for_symmetric_txs(8);
+        // Mint 40,000 in bucket 0 and 40,000 in bucket 1: each individually <= 65,535,
+        // but merging buckets 0 and 1 via a cross-bucket transfer yields 80,000 > 65,535!
+        cluster.mint_balance(0, 0, 40_000).unwrap();
+        cluster.mint_balance(1, 0, 40_000).unwrap();
+
+        let tx_overflow_cap =
+            SymmetricShieldedTxRequest::new(0, 1, 0, 40_000, 0, 1_000).unwrap();
+        assert_eq!(
+            cluster.execute_symmetric_parallel_batch(&[tx_overflow_cap], &mut bank),
+            Err(TurboShieldedError::InvalidParameters(
+                "cross-bucket transfer could exceed safe 2^16 - 1 recipient bucket cap"
+            ))
+        );
+        // Balances remain completely untouched!
+        assert_eq!(cluster.reconstruct_balance(0, 0).unwrap(), 40_000);
+        assert_eq!(cluster.reconstruct_balance(1, 0).unwrap(), 40_000);
     }
 }

@@ -949,8 +949,20 @@ impl AntiMevDarkPoolBatch {
         if self.sealed {
             return Err(SpdzError::InvalidParameters("batch already sealed"));
         }
-        self.sealed = true;
+        // M-11: Do NOT set `self.sealed = true` before validating orders so a single malformed or
+        // adversarial order cannot permanently brick the entire batch!
         let k = self.price_grid.len();
+
+        // Helper: generate and sacrifice-verify a Beaver multiplication triple against a malicious
+        // dealer before consuming it (closing M-11).
+        let sacrificed_triple = |ss: &mut u64| -> Result<crate::spdz_mpc::AuthBeaverTriple, SpdzError> {
+            let p = engine.generate_beaver_triple()?;
+            let s = engine.generate_beaver_triple()?;
+            let t = random_nonzero_field_elem();
+            let verified = engine.sacrifice_verify_triple(*ss, p, s, t, commit_scheme)?;
+            *ss = ss.wrapping_add(4);
+            Ok(verified)
+        };
 
         // 0. C-05: Zero-leak SPDZ range, curve-consistency, mutual-exclusion, and monotonicity
         //    proofs over EVERY submitted blind order BEFORE homomorphic aggregation!
@@ -977,16 +989,19 @@ impl AntiMevDarkPoolBatch {
                     .into());
                 }
 
-                // (a) Boolean checks on quantity bits (0 <= q < 2^48) and active level flags.
+                // (a) Boolean checks on quantity bits (0 <= q < 2^48) and active level flags
+                //     using sacrificed Beaver triples (`b * (b - 1) == 0`, closing M-11).
                 for bit in ord
                     .qty_bits
                     .iter()
                     .chain(ord.buy_active.iter())
                     .chain(ord.sell_active.iter())
                 {
-                    let sq = engine.generate_beaver_square()?;
-                    residuals.push(engine.bool_check_auth(sub_sess, bit, sq, commit_scheme)?);
-                    sub_sess = sub_sess.wrapping_add(1);
+                    let bit_m1 = bit.sub(&one_auth)?;
+                    let tr_bool = sacrificed_triple(&mut sub_sess)?;
+                    let b_res = engine.mul_auth(sub_sess, bit, &bit_m1, tr_bool, commit_scheme)?;
+                    residuals.push(b_res);
+                    sub_sess = sub_sess.wrapping_add(2);
                 }
 
                 // (b) Recompose [q] and bind buy_demand_curve[lvl] == [q]*[buy_active[lvl]],
@@ -994,7 +1009,7 @@ impl AntiMevDarkPoolBatch {
                 //     exclusion [buy_active[lvl]] * [sell_active[lvl]] == 0.
                 let q_auth = engine.compose_bits(&ord.qty_bits)?;
                 for lvl in 0..k {
-                    let tr_b = engine.generate_beaver_triple()?;
+                    let tr_b = sacrificed_triple(&mut sub_sess)?;
                     let q_buy = engine.mul_auth(
                         sub_sess,
                         &q_auth,
@@ -1005,7 +1020,7 @@ impl AntiMevDarkPoolBatch {
                     sub_sess = sub_sess.wrapping_add(2);
                     residuals.push(ord.buy_demand_curve[lvl].sub(&q_buy)?);
 
-                    let tr_s = engine.generate_beaver_triple()?;
+                    let tr_s = sacrificed_triple(&mut sub_sess)?;
                     let q_sell = engine.mul_auth(
                         sub_sess,
                         &q_auth,
@@ -1016,7 +1031,7 @@ impl AntiMevDarkPoolBatch {
                     sub_sess = sub_sess.wrapping_add(2);
                     residuals.push(ord.sell_supply_curve[lvl].sub(&q_sell)?);
 
-                    let tr_m = engine.generate_beaver_triple()?;
+                    let tr_m = sacrificed_triple(&mut sub_sess)?;
                     let both = engine.mul_auth(
                         sub_sess,
                         &ord.buy_active[lvl],
@@ -1029,7 +1044,7 @@ impl AntiMevDarkPoolBatch {
                 }
 
                 // (c) Whole-order side mutual exclusion: buy_active[0] * sell_active[k-1] == 0.
-                let tr_side = engine.generate_beaver_triple()?;
+                let tr_side = sacrificed_triple(&mut sub_sess)?;
                 let both_sides = engine.mul_auth(
                     sub_sess,
                     &ord.buy_active[0],
@@ -1043,7 +1058,7 @@ impl AntiMevDarkPoolBatch {
                 // (d) Monotonicity: buy[lvl] >= buy[lvl+1] and sell[lvl+1] >= sell[lvl].
                 for lvl in 0..k.saturating_sub(1) {
                     let one_minus_b = one_auth.sub(&ord.buy_active[lvl])?;
-                    let tr_mb = engine.generate_beaver_triple()?;
+                    let tr_mb = sacrificed_triple(&mut sub_sess)?;
                     let mono_b = engine.mul_auth(
                         sub_sess,
                         &one_minus_b,
@@ -1055,7 +1070,7 @@ impl AntiMevDarkPoolBatch {
                     residuals.push(mono_b);
 
                     let one_minus_s = one_auth.sub(&ord.sell_active[lvl + 1])?;
-                    let tr_ms = engine.generate_beaver_triple()?;
+                    let tr_ms = sacrificed_triple(&mut sub_sess)?;
                     let mono_s = engine.mul_auth(
                         sub_sess,
                         &one_minus_s,
@@ -1086,7 +1101,7 @@ impl AntiMevDarkPoolBatch {
             }
             let rho_plain = random_nonzero_field_elem();
             let rho_auth = engine.deal_secret(rho_plain)?;
-            let blind_tr = engine.generate_beaver_triple()?;
+            let blind_tr = sacrificed_triple(&mut sub_sess)?;
             let blinded = engine.mul_auth(sub_sess, &rho_auth, &z_ord, blind_tr, commit_scheme)?;
             sub_sess = sub_sess.wrapping_add(2);
             let blinded_open = engine.open_and_mac_check(sub_sess, &blinded, commit_scheme)?;
@@ -1101,6 +1116,8 @@ impl AntiMevDarkPoolBatch {
                 .into());
             }
         }
+        // M-11: Mark sealed ONLY AFTER all submitted blind orders pass SPDZ validation!
+        self.sealed = true;
 
         // 1. Homomorphically sum all orders' buy demand and sell supply per price level inside SPDZ.
         let mut agg_buy: Vec<AuthValue> = (0..k)

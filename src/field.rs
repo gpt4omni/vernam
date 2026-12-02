@@ -4,6 +4,7 @@
 
 use std::fs::File;
 use std::io::Read;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{Ordering, compiler_fence};
 
 /// Mersenne prime p = 2^127 - 1.
@@ -74,12 +75,19 @@ pub const fn mul_mod(a: u128, b: u128) -> u128 {
     reduce(u)
 }
 
-/// Branchless constant-time selection: returns `a` if `cond != 0`, otherwise `b`.
+/// `const`-compatible branchless selection helper used inside `const fn pow_mod`.
 #[inline(always)]
-pub const fn ct_select_u128(cond: u128, a: u128, b: u128) -> u128 {
+const fn ct_select_u128_const(cond: u128, a: u128, b: u128) -> u128 {
     let is_nonzero = (cond | cond.wrapping_neg()) >> 127;
     let mask = 0u128.wrapping_sub(is_nonzero);
     (a & mask) | (b & !mask)
+}
+
+/// Branchless constant-time selection with `black_box` barrier: returns `a` if `cond != 0`,
+/// otherwise `b` (closing L-02).
+#[inline(never)]
+pub fn ct_select_u128(cond: u128, a: u128, b: u128) -> u128 {
+    crate::ct_hardening::ct_select_u128(cond, a, b)
 }
 
 /// Constant-time equality comparison for two `u128` values.
@@ -98,7 +106,7 @@ pub const fn pow_mod(mut base: u128, mut exp: u128) -> u128 {
     let mut i = 0u32;
     while i < 128 {
         let prod = mul_mod(result, base);
-        result = ct_select_u128(exp & 1, prod, result);
+        result = ct_select_u128_const(exp & 1, prod, result);
         base = mul_mod(base, base);
         exp >>= 1;
         i += 1;
@@ -106,11 +114,25 @@ pub const fn pow_mod(mut base: u128, mut exp: u128) -> u128 {
     result
 }
 
+/// Non-panicking multiplicative inverse `a^(-1) mod PRIME_P` via Fermat's Little Theorem (M-03).
+/// Returns `None` iff `reduce(a) == 0`.
+#[inline]
+pub const fn checked_inv_mod(a: u128) -> Option<u128> {
+    let r = reduce(a);
+    if r == 0 {
+        return None;
+    }
+    Some(pow_mod(r, PRIME_P - 2))
+}
+
 /// Multiplicative inverse `a^(-1) mod PRIME_P` via Fermat's Little Theorem.
+/// Prefer [`checked_inv_mod`] for untrusted inputs where `a == 0` must not panic.
 #[inline]
 pub const fn inv_mod(a: u128) -> u128 {
-    assert!(reduce(a) != 0, "cannot invert 0 in F_p");
-    pow_mod(a, PRIME_P - 2)
+    match checked_inv_mod(a) {
+        Some(inv) => inv,
+        None => panic!("cannot invert 0 in F_p"),
+    }
 }
 
 /// Volatile memory wipe preventing the compiler from optimizing away key zeroing.
@@ -144,12 +166,17 @@ pub fn ct_eq_16(a: &[u8; 16], b: &[u8; 16]) -> bool {
     core::hint::black_box(diff) == 0
 }
 
-/// Fill buffer with OS cryptographic randomness (/dev/urandom).
+/// Fill buffer with OS cryptographic randomness using a cached `/dev/urandom` handle so
+/// high-frequency calls cannot exhaust process file descriptors with `EMFILE` (closing L-04).
 pub fn fill_os_random(buf: &mut [u8]) {
     if buf.is_empty() {
         return;
     }
-    let mut f = File::open("/dev/urandom").expect("failed to open /dev/urandom");
+    static URANDOM: OnceLock<Mutex<File>> = OnceLock::new();
+    let lock = URANDOM.get_or_init(|| {
+        Mutex::new(File::open("/dev/urandom").expect("failed to open /dev/urandom"))
+    });
+    let mut f = lock.lock().unwrap_or_else(|e| e.into_inner());
     f.read_exact(buf).expect("failed to read from /dev/urandom");
 }
 

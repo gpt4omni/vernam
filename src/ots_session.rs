@@ -616,8 +616,8 @@ impl DelegationCapBreachProof {
     }
 }
 
-/// Per-session spend-cap, epoch-window, and shard tracker that emits a cryptographically
-/// self-verifying [`DelegationCapBreachProof`] (`<= 3.5 KB`) on any policy violation.
+/// Per-session spend-cap, epoch-window, lane, revocation, and shard tracker that emits a
+/// cryptographically self-verifying [`DelegationCapBreachProof`] on any policy violation.
 #[derive(Debug, Clone)]
 pub struct SessionCapTracker {
     pub header: SessionDelegationHeader,
@@ -625,6 +625,7 @@ pub struct SessionCapTracker {
     owner_sig: OtsSignature,
     pub cumulative_spent: u64,
     pub last_seq: u64,
+    pub revoked: bool,
 }
 
 impl SessionCapTracker {
@@ -635,14 +636,48 @@ impl SessionCapTracker {
             owner_sig: cert.owner_sig.clone(),
             cumulative_spent: 0,
             last_seq: 0,
+            revoked: false,
         }
     }
 
+    /// Permanently revoke this hot session certificate (closing L-07).
+    pub fn revoke(&mut self) {
+        self.revoked = true;
+    }
+
+    /// Returns `true` if this hot session certificate has been revoked.
+    #[inline]
+    pub fn is_revoked(&self) -> bool {
+        self.revoked
+    }
+
     /// Record a fast-path spend, returning `Err(DelegationCapBreachProof)` without mutating state
-    /// if the shard, epoch window, sequence limit, or cumulative spend cap is violated.
-    /// Uses `checked_add` so `max_spend_cap == u64::MAX` can never be bypassed (C-19).
+    /// if the session is revoked, or if the shard, epoch window, sequence limit, `tx_bytes`
+    /// amount, or cumulative spend cap is violated.
     pub fn check_and_record_spend(
         &mut self,
+        shard_id: u16,
+        current_epoch: u64,
+        amount: u64,
+        seq: u64,
+        tx_bytes: &[u8],
+    ) -> Result<(), DelegationCapBreachProof> {
+        self.check_and_record_spend_with_lane(
+            self.header.allowed_lane,
+            shard_id,
+            current_epoch,
+            amount,
+            seq,
+            tx_bytes,
+        )
+    }
+
+    /// Lane-enforced fast-path spend validation (closing L-07): enforces `revoked == false`,
+    /// `lane == header.allowed_lane`, `CompactFastTx` `tx_bytes` amount cross-checking, shard,
+    /// epoch window, monotonic seq, and `checked_add` cumulative spend cap.
+    pub fn check_and_record_spend_with_lane(
+        &mut self,
+        lane: SessionLane,
         shard_id: u16,
         current_epoch: u64,
         amount: u64,
@@ -664,6 +699,24 @@ impl SessionCapTracker {
             }
         };
 
+        if self.revoked {
+            return Err(build_proof(
+                DelegationBreachKind::EpochExpired,
+                u64::MAX,
+                self.header.epoch_end,
+                self.cumulative_spent,
+                self.last_seq,
+            ));
+        }
+        if lane != self.header.allowed_lane {
+            return Err(build_proof(
+                DelegationBreachKind::ShardMismatch,
+                lane.to_u8() as u64,
+                self.header.allowed_lane.to_u8() as u64,
+                self.cumulative_spent,
+                self.last_seq,
+            ));
+        }
         if shard_id != self.header.shard_id {
             return Err(build_proof(
                 DelegationBreachKind::ShardMismatch,
@@ -681,6 +734,20 @@ impl SessionCapTracker {
                 self.cumulative_spent,
                 self.last_seq,
             ));
+        }
+        // L-07: Cross-check `tx_bytes` against `amount` when a 20-byte CompactFastTx is supplied.
+        if tx_bytes.len() == COMPACT_FAST_TX_BYTES {
+            let arr: [u8; COMPACT_FAST_TX_BYTES] = tx_bytes.try_into().unwrap();
+            let decoded = CompactFastTx::from_bytes(&arr);
+            if decoded.amount != amount {
+                return Err(build_proof(
+                    DelegationBreachKind::SpendCapExceeded,
+                    decoded.amount,
+                    self.header.max_spend_cap,
+                    self.cumulative_spent,
+                    self.last_seq,
+                ));
+            }
         }
         if seq == 0 || seq <= self.last_seq || seq > self.header.max_seq {
             return Err(build_proof(
@@ -749,6 +816,18 @@ impl CompactFastTx {
             nonce,
             flags,
         })
+    }
+
+    /// Checked conversion into 2 canonical `F_(2^127 - 1)` field elements rejecting
+    /// `amount > MAX_COMPACT_AMOUNT` instead of silently truncating upper bits (closing L-07).
+    #[inline]
+    pub fn to_field_limbs_checked(&self) -> Result<(u128, u128), SessionError> {
+        if self.amount > MAX_COMPACT_AMOUNT {
+            return Err(SessionError::InvalidParameters(
+                "amount exceeds 56-bit compact fast-tx cap",
+            ));
+        }
+        Ok(self.to_field_limbs())
     }
 
     /// Pack injectively into 2 canonical `F_(2^127 - 1)` field elements `(w0, w1)`.
@@ -887,23 +966,29 @@ impl ImplicitSeqBatchSoA {
 
     /// Derive canonical `(w0, w1)` limbs for every tx in deterministic order using each sender's
     /// implicit monotonic `page_id = last_page[sender] + 1` (without mutating the caller's map).
+    /// Returns `Err` if any `amounts[i] > MAX_COMPACT_AMOUNT` instead of silently masking (L-07).
     pub fn derive_implicit_limbs(
         &self,
         initial_last_pages: &BTreeMap<u32, u64>,
-    ) -> Vec<(u128, u128)> {
+    ) -> Result<Vec<(u128, u128)>, SessionError> {
         let mut cursor = initial_last_pages.clone();
         let mut out = Vec::with_capacity(self.len());
         for i in 0..self.len() {
+            if self.amounts[i] > MAX_COMPACT_AMOUNT {
+                return Err(SessionError::InvalidParameters(
+                    "amount exceeds 56-bit compact limit",
+                ));
+            }
             let sender = self.senders[i];
             let next_page = cursor.get(&sender).copied().unwrap_or(0).saturating_add(1);
             cursor.insert(sender, next_page);
             let w0 = (sender as u128)
                 | ((self.recipients[i] as u128) << 32)
-                | (((self.amounts[i] & MAX_COMPACT_AMOUNT) as u128) << 64);
+                | ((self.amounts[i] as u128) << 64);
             let w1 = next_page as u128; // < 2^64 < PRIME_P
             out.push((w0, w1));
         }
-        out
+        Ok(out)
     }
 }
 
@@ -1298,9 +1383,10 @@ impl fmt::Debug for LinearUssSlot {
 }
 
 /// Honest verifier `h`'s private scalar evaluation triple `(A_0(v_h), A_1(v_h), A_2(v_h))` at
-/// `v_h = (h + 1) as u128` for one [`LinearUssSlot`].
+/// `v_h = (h + 1) as u128` for one [`LinearUssSlot`], explicitly bound to `sender_idx` (M-05).
 #[derive(Clone)]
 pub struct LinearUssVerifierEval {
+    pub sender_idx: u32,
     pub slot_id: u64,
     pub verifier_x: u64,
     pub a0_eval: u128,
@@ -1319,6 +1405,7 @@ impl Drop for LinearUssVerifierEval {
 impl fmt::Debug for LinearUssVerifierEval {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LinearUssVerifierEval")
+            .field("sender_idx", &self.sender_idx)
             .field("slot_id", &self.slot_id)
             .field("verifier_x", &self.verifier_x)
             .field("evals", &"<redacted>")
@@ -1355,20 +1442,34 @@ impl LinearUssSlot {
         })
     }
 
-    /// Derive verifier `verifier_idx`'s independent evaluation triple at `x = verifier_idx + 1`.
-    pub fn derive_verifier_eval(&self, verifier_idx: usize) -> Result<LinearUssVerifierEval, SessionError> {
+    /// Derive verifier `verifier_idx`'s independent evaluation triple at `x = verifier_idx + 1`,
+    /// bound to `sender_idx` (closing M-05).
+    pub fn derive_verifier_eval_for_sender(
+        &self,
+        verifier_idx: usize,
+        sender_idx: u32,
+    ) -> Result<LinearUssVerifierEval, SessionError> {
         if verifier_idx >= self.num_verifiers {
             return Err(SessionError::InvalidParameters("verifier_idx out of bounds"));
         }
         let vx = (verifier_idx as u64) + 1;
         let x = vx as u128;
         Ok(LinearUssVerifierEval {
+            sender_idx,
             slot_id: self.slot_id,
             verifier_x: vx,
             a0_eval: eval_poly_f127(&self.a0, x),
             a1_eval: eval_poly_f127(&self.a1, x),
             a2_eval: eval_poly_f127(&self.a2, x),
         })
+    }
+
+    /// Derive verifier `verifier_idx`'s evaluation triple for `sender_idx = 0`.
+    pub fn derive_verifier_eval(
+        &self,
+        verifier_idx: usize,
+    ) -> Result<LinearUssVerifierEval, SessionError> {
+        self.derive_verifier_eval_for_sender(verifier_idx, 0)
     }
 
     /// Compute the exact degree-`(N - 1)` linear signature polynomial
@@ -1483,7 +1584,8 @@ impl ModeBFoldedUssProof {
         let lhs = eval_poly_f127(&self.sigma_batch_coeffs, verifier_x as u128);
         let mut rhs = 0u128;
         let mut g_pow = 1u128;
-        let mut seen_slots = BTreeSet::new();
+        // M-05: Key seen slots by `(sender_idx, slot_id)` and bind `w0` sender to `ev.sender_idx`.
+        let mut seen_slots: BTreeSet<(u32, u64)> = BTreeSet::new();
         for i in 0..self.batch_len {
             let ev = &verifier_evals[i];
             if ev.verifier_x != verifier_x {
@@ -1491,18 +1593,23 @@ impl ModeBFoldedUssProof {
                     "verifier_x mismatch in LinearUssVerifierEval",
                 ));
             }
-            if !seen_slots.insert(ev.slot_id) {
+            let (w0, w1) = tx_limbs[i];
+            if w0 >= PRIME_P || w1 >= PRIME_P {
+                return Err(SessionError::InvalidParameters(
+                    "non-canonical Mode B tx limb >= PRIME_P",
+                ));
+            }
+            if (w0 & 0xFFFF_FFFF) as u32 != ev.sender_idx {
+                return Err(SessionError::InvalidParameters(
+                    "tx limb sender_idx does not match LinearUssVerifierEval.sender_idx",
+                ));
+            }
+            if !seen_slots.insert((ev.sender_idx, ev.slot_id)) {
                 return Err(SessionError::PadAlreadyBurned);
             }
             if ev.a0_eval >= PRIME_P || ev.a1_eval >= PRIME_P || ev.a2_eval >= PRIME_P {
                 return Err(SessionError::InvalidParameters(
                     "non-canonical Mode B verifier evaluation >= PRIME_P",
-                ));
-            }
-            let (w0, w1) = tx_limbs[i];
-            if w0 >= PRIME_P || w1 >= PRIME_P {
-                return Err(SessionError::InvalidParameters(
-                    "non-canonical Mode B tx limb >= PRIME_P",
                 ));
             }
             let expected_i = add_mod(
@@ -1537,12 +1644,12 @@ impl ModeBFoldedUssProof {
     }
 }
 
-/// Stateful Mode B verifier tracking permanently burned `slot_id`s so verified USS slots can
-/// never be replayed across batches (C-16).
+/// Stateful Mode B verifier tracking permanently burned `(sender_idx, slot_id)` pairs so
+/// verified USS slots can never be replayed across batches or burned cross-sender (C-16 / M-05).
 #[derive(Debug)]
 pub struct ModeBVerifierState {
     pub verifier_x: u64,
-    burned_slots: BTreeSet<u64>,
+    burned_slots: BTreeSet<(u32, u64)>,
 }
 
 impl ModeBVerifierState {
@@ -1556,7 +1663,7 @@ impl ModeBVerifierState {
         })
     }
 
-    /// Verify `proof` against `expected_gamma` and burn every `slot_id` atomically on acceptance.
+    /// Verify `proof` against `expected_gamma` and burn every `(sender_idx, slot_id)` atomically on acceptance.
     pub fn verify_and_burn(
         &mut self,
         expected_gamma: u128,
@@ -1565,20 +1672,25 @@ impl ModeBVerifierState {
         verifier_evals: &[LinearUssVerifierEval],
     ) -> Result<(), SessionError> {
         for ev in verifier_evals {
-            if self.burned_slots.contains(&ev.slot_id) {
+            if self.burned_slots.contains(&(ev.sender_idx, ev.slot_id)) {
                 return Err(SessionError::PadAlreadyBurned);
             }
         }
         proof.verify_on_verifier_bound(expected_gamma, self.verifier_x, tx_limbs, verifier_evals)?;
         for ev in verifier_evals {
-            self.burned_slots.insert(ev.slot_id);
+            self.burned_slots.insert((ev.sender_idx, ev.slot_id));
         }
         Ok(())
     }
 
     #[inline]
+    pub fn is_burned_for_sender(&self, sender_idx: u32, slot_id: u64) -> bool {
+        self.burned_slots.contains(&(sender_idx, slot_id))
+    }
+
+    #[inline]
     pub fn is_burned(&self, slot_id: u64) -> bool {
-        self.burned_slots.contains(&slot_id)
+        self.burned_slots.iter().any(|&(_, s)| s == slot_id)
     }
 }
 
@@ -1817,7 +1929,7 @@ mod tests {
         assert_eq!(soa.payload_wire_bytes(), BATCH_LEN * 16);
 
         let initial_pages = BTreeMap::new();
-        let limbs = soa.derive_implicit_limbs(&initial_pages);
+        let limbs = soa.derive_implicit_limbs(&initial_pages).unwrap();
         let gamma = soa.derive_post_commit_gamma();
 
         // Group into 16 per-sender bursts (1,024 txs per sender), sign with Mode A Stride-8 Poly-CW.
@@ -1916,7 +2028,7 @@ mod tests {
             // Honest verifier #99 receives ONLY its own private evaluation at x = 100.
             // Even if verifiers 0..99 (99 of 100!) pool all their shares, degree-99 poly has
             // 1 full uniformly random degree of freedom left at x = 100!
-            honest_v99_evals.push(slot.derive_verifier_eval(N - 1).unwrap());
+            honest_v99_evals.push(slot.derive_verifier_eval_for_sender(N - 1, i as u32).unwrap());
             individual_sigs.push(slot.sign_and_consume(w0, w1).unwrap());
             tx_limbs.push((w0, w1));
         }
@@ -1931,12 +2043,19 @@ mod tests {
             .verify_on_verifier(N as u64, &tx_limbs, &honest_v99_evals)
             .unwrap();
 
-        // 1-vern forgery on tx #37 fails at honest verifier #99!
+        // 1-vern forgery on tx #37 amount (bit 64) fails polynomial auth at honest verifier #99!
         let mut forged_limbs = tx_limbs.clone();
-        forged_limbs[37].0 = add_mod(forged_limbs[37].0, 1);
+        forged_limbs[37].0 = add_mod(forged_limbs[37].0, 1u128 << 64);
         assert!(matches!(
             folded.verify_on_verifier(N as u64, &forged_limbs, &honest_v99_evals),
             Err(SessionError::BatchAuthFailed { verifier_idx: 99 })
+        ));
+        // M-05 regression: tampering sender_idx (low 32 bits) fails sender binding immediately!
+        let mut wrong_sender = tx_limbs.clone();
+        wrong_sender[37].0 = add_mod(wrong_sender[37].0, 1);
+        assert!(matches!(
+            folded.verify_on_verifier(N as u64, &wrong_sender, &honest_v99_evals),
+            Err(SessionError::InvalidParameters(_))
         ));
 
         // 1-bit tamper in Sigma_batch(X) coefficient fails at honest verifier #99!

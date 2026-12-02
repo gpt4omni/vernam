@@ -58,13 +58,35 @@ const WAL_MAGIC: &[u8; 8] = b"VRNMOW01";
 const WAL_HEADER_LEN: u64 = 8;
 const WAL_OP_SIGN_BURN: u8 = 0xD1;
 const WAL_OP_FAST_FORWARD: u8 = 0xD2;
+/// Distinct WAL opcode for `AuthTier::HybridDual` burns (C-02): clears `last_signed` so an
+/// `OtsHash` retry can never collide with a `HybridDual` leaf and cause two-time WOTS+ reuse.
+const WAL_OP_SIGN_BURN_HYBRID: u8 = 0xD3;
 const WAL_RECORD_LEN: usize = 1 + 4 + 4 + 4 + 32 + 32; // 77 bytes
+
+/// Minimum memory-hard `SHA3-256` KDF rounds when a passphrase is supplied (L-08).
+pub const MIN_KDF_ROUNDS: u32 = 256;
 
 /// Default memory-hard `SHA3-256` KDF rounds for passphrase-protected keystores.
 pub const DEFAULT_KDF_ROUNDS: u32 = 50_000;
 
 /// Hard upper cap on untrusted `kdf_rounds` read from keystore headers before MAC check (M-05).
 pub const MAX_KDF_ROUNDS: u32 = 1_000_000;
+
+/// Compute the tier-bound WAL idempotency digest over the exact message passed to `sign_leaf_raw`
+/// (closing C-02: prevents cross-tier WOTS+ leaf reuse on the same `UnsignedTx`).
+fn wal_sign_digest(
+    tier: AuthTier,
+    domain: TxDomain,
+    chain_id: u64,
+    signed_msg: &[u8],
+) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(b"VRNM_WAL_SIGN_V2");
+    h.update(&[tier.to_u8(), domain.to_u8()]);
+    h.update(&chain_id.to_be_bytes());
+    h.update(signed_msg);
+    h.finalize()
+}
 
 /// Public watch-only export emitted during offline keygen (holds ZERO spend secrets!).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -160,6 +182,11 @@ impl OtsKeystoreWal {
                 "kdf_rounds {kdf_rounds} exceeds MAX_KDF_ROUNDS ({MAX_KDF_ROUNDS})"
             )));
         }
+        if passphrase.is_some() && kdf_rounds < MIN_KDF_ROUNDS {
+            return Err(OtsError::InvalidEncoding(format!(
+                "kdf_rounds {kdf_rounds} below MIN_KDF_ROUNDS ({MIN_KDF_ROUNDS}) for encrypted keystore"
+            )));
+        }
         let dir = dir.as_ref().to_path_buf();
         let lock = OtsLockGuard::acquire(&dir)?;
 
@@ -235,7 +262,7 @@ impl OtsKeystoreWal {
             ));
         }
 
-        let wal_mac_key = derive_wal_mac_key(&seed);
+        let wal_mac_key_guard = crate::ct_hardening::ZeroizeBuf::new(derive_wal_mac_key(&seed));
         let mut wal_file = open_owner_rw(&wal_path, false)?;
         let wal_len = wal_file.metadata()?.len();
         if wal_len < WAL_HEADER_LEN {
@@ -262,7 +289,8 @@ impl OtsKeystoreWal {
                 zeroize_slice(&mut rec_buf);
                 return Err(e.into());
             }
-            let parsed = parse_and_verify_wal_record(&rec_buf, &wal_mac_key, next_wal_seq);
+            let parsed =
+                parse_and_verify_wal_record(&rec_buf, wal_mac_key_guard.as_bytes(), next_wal_seq);
             zeroize_slice(&mut rec_buf);
             match parsed {
                 Ok((op, leaf_idx, tx_hash)) => {
@@ -319,6 +347,9 @@ impl OtsKeystoreWal {
                 rebuilt
             }
         };
+
+        let wal_mac_key = *wal_mac_key_guard.as_bytes();
+        drop(wal_mac_key_guard);
 
         Ok(Self {
             dir,
@@ -427,17 +458,26 @@ impl OtsKeystoreWal {
         if tx.sender != self.address() {
             return Err(OtsError::AddressMismatch);
         }
+        // M-04: Enforce keystore network chain_id binding before burning any WOTS+ leaf.
+        if tx.chain_id != self.network.chain_id() {
+            return Err(OtsError::ChainIdMismatch {
+                expected: self.network.chain_id(),
+                got: tx.chain_id,
+            });
+        }
         if let Some(min_leaf) = min_onchain_leaf {
             self.fast_forward_to(min_leaf)?;
         }
 
-        let tx_hash = tx.tx_hash();
         let msg = tx.canonical_signing_bytes();
+        // C-02: Bind AuthTier + exact signed preimage into the WAL idempotency digest.
+        let wal_digest = wal_sign_digest(AuthTier::OtsHash, tx.domain, tx.chain_id, &msg);
 
-        // Idempotent crash-retry: if the immediately preceding WAL burn was for this EXACT tx_hash,
-        // re-deriving with deterministic `sig_rand` produces the bit-identical signature (0 bits leaked!).
+        // Idempotent crash-retry: if the immediately preceding WAL burn was for this EXACT
+        // tier-bound signing preimage, re-deriving with deterministic `sig_rand` produces the
+        // bit-identical signature (0 extra preimages revealed).
         let leaf_index = if let Some((prev_leaf, prev_hash)) = self.last_signed
-            && ct_eq_32(&prev_hash, &tx_hash)
+            && ct_eq_32(&prev_hash, &wal_digest)
         {
             prev_leaf
         } else {
@@ -447,9 +487,9 @@ impl OtsKeystoreWal {
             }
             let leaf = self.next_leaf_index;
             // DURABILITY FIRST: fsync WAL burn record BEFORE computing any WOTS+ chain!
-            self.append_wal_record_fsync(WAL_OP_SIGN_BURN, leaf, tx_hash)?;
+            self.append_wal_record_fsync(WAL_OP_SIGN_BURN, leaf, wal_digest)?;
             self.next_leaf_index = leaf.saturating_add(1);
-            self.last_signed = Some((leaf, tx_hash));
+            self.last_signed = Some((leaf, wal_digest));
             leaf
         };
 
@@ -478,6 +518,13 @@ impl OtsKeystoreWal {
         if tx.sender != self.address() {
             return Err(OtsError::AddressMismatch);
         }
+        // M-04: Enforce keystore network chain_id binding before burning USS or WOTS+ state.
+        if tx.chain_id != self.network.chain_id() {
+            return Err(OtsError::ChainIdMismatch {
+                expected: self.network.chain_id(),
+                got: tx.chain_id,
+            });
+        }
         if let Some(min_leaf) = min_onchain_leaf {
             self.fast_forward_to(min_leaf)?;
         }
@@ -493,20 +540,19 @@ impl OtsKeystoreWal {
         let uss_limbs = tx.to_uss_limbs_for_tier(uss_slot_id, AuthTier::HybridDual);
         let uss_sig = uss_book.sign_slot_crash_safe(uss_slot_id, &uss_limbs)?;
 
-        // Step 2: Burn OTS leaf (WAL fsync) and compute tier-bound WOTS+ Merkle signature (C-17).
-        let tx_hash = tx.tx_hash();
+        // Step 2: Burn OTS leaf (WAL fsync) using distinct WAL_OP_SIGN_BURN_HYBRID opcode +
+        // tier-bound digest, clearing `last_signed` so `sign_tx_crash_safe` can NEVER reuse this
+        // leaf on an untiered OtsHash preimage (closing C-02).
+        let hybrid_msg = tx.canonical_signing_bytes_for_tier(AuthTier::HybridDual);
+        let wal_digest = wal_sign_digest(AuthTier::HybridDual, tx.domain, tx.chain_id, &hybrid_msg);
         let leaf = self.next_leaf_index;
-        self.append_wal_record_fsync(WAL_OP_SIGN_BURN, leaf, tx_hash)?;
+        self.append_wal_record_fsync(WAL_OP_SIGN_BURN_HYBRID, leaf, wal_digest)?;
         self.next_leaf_index = leaf.saturating_add(1);
-        self.last_signed = Some((leaf, tx_hash));
+        self.last_signed = None;
 
-        let ots_sig = self.tree.sign_leaf_raw(
-            &self.seed,
-            leaf,
-            tx.domain,
-            tx.chain_id,
-            &tx.canonical_signing_bytes_for_tier(AuthTier::HybridDual),
-        )?;
+        let ots_sig = self
+            .tree
+            .sign_leaf_raw(&self.seed, leaf, tx.domain, tx.chain_id, &hybrid_msg)?;
 
         Ok(SignedTx {
             tx: tx.clone(),
@@ -704,8 +750,14 @@ fn encode_keystore_file(
     kdf_rounds: u32,
 ) -> [u8; KEYSTORE_LEN] {
     let flags = if passphrase.is_some() { FLAG_ENCRYPTED } else { 0 };
-    let rounds = if passphrase.is_some() { kdf_rounds.max(1) } else { 0 };
-    let (mut enc_key, mut mac_key) = derive_keystore_keys(passphrase, salt, rounds);
+    let rounds = if passphrase.is_some() {
+        kdf_rounds.max(MIN_KDF_ROUNDS)
+    } else {
+        0
+    };
+    let (raw_enc, raw_mac) = derive_keystore_keys(passphrase, salt, rounds);
+    let enc_key = crate::ct_hardening::ZeroizeBuf::new(raw_enc);
+    let mac_key = crate::ct_hardening::ZeroizeBuf::new(raw_mac);
 
     let mut payload = [0u8; 64];
     payload[..32].copy_from_slice(seed.sk_seed());
@@ -714,7 +766,7 @@ fn encode_keystore_file(
     if passphrase.is_some() {
         let mut ks_input = [0u8; 17 + 32 + 32];
         ks_input[..17].copy_from_slice(b"VRNM_KS_STREAM_V1");
-        ks_input[17..49].copy_from_slice(&enc_key);
+        ks_input[17..49].copy_from_slice(enc_key.as_bytes());
         ks_input[49..81].copy_from_slice(salt);
         let mut mask = [0u8; 64];
         shake256(&ks_input, &mut mask);
@@ -739,14 +791,12 @@ fn encode_keystore_file(
 
     let mut mac_h = Sha3_256::new();
     mac_h.update(b"VRNM_KS_TAG_V1");
-    mac_h.update(&mac_key);
+    mac_h.update(mac_key.as_bytes());
     mac_h.update(&out[..184]);
     let mac = mac_h.finalize();
     out[184..216].copy_from_slice(&mac);
 
     zeroize_slice(&mut payload);
-    zeroize_slice(&mut enc_key);
-    zeroize_slice(&mut mac_key);
     out
 }
 
@@ -792,16 +842,17 @@ fn decode_keystore_file(
     root.copy_from_slice(&raw[88..120]);
     stored_mac.copy_from_slice(&raw[184..216]);
 
-    let (mut enc_key, mut mac_key) = derive_keystore_keys(passphrase, &salt, rounds);
+    let (raw_enc, raw_mac) = derive_keystore_keys(passphrase, &salt, rounds);
+    let enc_key = crate::ct_hardening::ZeroizeBuf::new(raw_enc);
+    let mac_key = crate::ct_hardening::ZeroizeBuf::new(raw_mac);
     let mut mac_h = Sha3_256::new();
     mac_h.update(b"VRNM_KS_TAG_V1");
-    mac_h.update(&mac_key);
+    mac_h.update(mac_key.as_bytes());
     mac_h.update(&raw[..184]);
     let expected_mac = mac_h.finalize();
-    zeroize_slice(&mut mac_key);
+    drop(mac_key);
 
     if !ct_eq_32(&expected_mac, &stored_mac) {
-        zeroize_slice(&mut enc_key);
         return Err(OtsError::CorruptKeystore(
             "keystore MAC verification failed (wrong passphrase or corrupted file)".into(),
         ));
@@ -812,7 +863,7 @@ fn decode_keystore_file(
     if encrypted {
         let mut ks_input = [0u8; 17 + 32 + 32];
         ks_input[..17].copy_from_slice(b"VRNM_KS_STREAM_V1");
-        ks_input[17..49].copy_from_slice(&enc_key);
+        ks_input[17..49].copy_from_slice(enc_key.as_bytes());
         ks_input[49..81].copy_from_slice(&salt);
         let mut mask = [0u8; 64];
         shake256(&ks_input, &mut mask);
@@ -822,7 +873,7 @@ fn decode_keystore_file(
         zeroize_slice(&mut ks_input);
         zeroize_slice(&mut mask);
     }
-    zeroize_slice(&mut enc_key);
+    drop(enc_key);
 
     let mut sk_seed = [0u8; 32];
     let mut sk_prf = [0u8; 32];
@@ -874,7 +925,7 @@ fn parse_and_verify_wal_record(
     expected_seq: u32,
 ) -> Result<(u8, u32, [u8; 32]), &'static str> {
     let op = rec[0];
-    if op != WAL_OP_SIGN_BURN && op != WAL_OP_FAST_FORWARD {
+    if op != WAL_OP_SIGN_BURN && op != WAL_OP_FAST_FORWARD && op != WAL_OP_SIGN_BURN_HYBRID {
         return Err("unknown WAL opcode");
     }
     let leaf_idx = u32::from_be_bytes(rec[1..5].try_into().unwrap());
@@ -1220,5 +1271,46 @@ mod tests {
         verifier
             .verify_signed_tx(&signed, Network::Mainnet.chain_id(), 1)
             .expect("honest verifier accepts HybridDual");
+
+        // C-02 regression: calling sign_tx_crash_safe on the EXACT same UnsignedTx after
+        // sign_hybrid_tx_crash_safe MUST NOT reuse leaf 0 (both in-process and after WAL reopen)!
+        let ots_after_hybrid = ks.sign_tx_crash_safe(&tx, None).expect("ots sign after hybrid");
+        let leaf_ots = match &ots_after_hybrid.auth {
+            TxAuthProof::OtsHash { sig, .. } => sig.leaf_index,
+            _ => panic!("expected OtsHash"),
+        };
+        assert_eq!(leaf_ots, 1, "C-02 regression: OtsHash after HybridDual must burn fresh leaf 1");
+        assert_eq!(ks.next_leaf_index(), 2);
+
+        // Also test after reopening WAL following a HybridDual burn.
+        let tx2 = UnsignedTx::express(
+            Network::Mainnet,
+            ks.address(),
+            VernamAddress::from_bytes([0xFEu8; 32]),
+            500,
+            1_000,
+            1,
+            0,
+        );
+        let hybrid2 = ks
+            .sign_hybrid_tx_crash_safe(&tx2, &mut uss_book, None)
+            .expect("second hybrid sign");
+        assert_eq!(hybrid2.auth_tier(), AuthTier::HybridDual);
+        assert_eq!(ks.next_leaf_index(), 3);
+        drop(ks);
+
+        let mut ks_reopened = OtsKeystoreWal::open(tmp.path(), None).expect("reopen WAL");
+        assert_eq!(ks_reopened.next_leaf_index(), 3);
+        let ots_after_reopen = ks_reopened
+            .sign_tx_crash_safe(&tx2, None)
+            .expect("ots sign after reopen");
+        let leaf_after_reopen = match &ots_after_reopen.auth {
+            TxAuthProof::OtsHash { sig, .. } => sig.leaf_index,
+            _ => panic!("expected OtsHash"),
+        };
+        assert_eq!(
+            leaf_after_reopen, 3,
+            "C-02 regression: reopened WAL after HybridDual must never reuse leaf 2"
+        );
     }
 }

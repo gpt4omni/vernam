@@ -231,13 +231,21 @@ impl VernamAddress {
         Ok(addr)
     }
 
-    /// Parse either Bech32m (strictly enforcing `expected` network HRP) or raw 64-char hex (L-04).
+    /// Parse either raw 64-char hex (optional `0x` prefix) or Bech32m (strictly enforcing
+    /// `expected` network HRP) (closing L-05: raw hex containing `'1'` is detected first).
     pub fn parse_for_network(s: &str, expected: Network) -> Result<Self, AddressError> {
         let trimmed = s.trim();
-        if trimmed.contains('1') && !trimmed.starts_with("0x") && !trimmed.starts_with("0X") {
-            return Self::from_bech32m_for_network(trimmed, expected);
+        let hex_candidate = trimmed
+            .strip_prefix("0x")
+            .or_else(|| trimmed.strip_prefix("0X"))
+            .unwrap_or(trimmed);
+        if hex_candidate.len() == 64 && hex_candidate.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Self::from_hex(trimmed);
         }
-        Self::from_hex(trimmed)
+        if trimmed.starts_with("0x") || trimmed.starts_with("0X") {
+            return Self::from_hex(trimmed);
+        }
+        Self::from_bech32m_for_network(trimmed, expected)
     }
 
     /// Decode from a 64-character hex string (accepting optional `"0x"` prefix).

@@ -155,6 +155,14 @@ impl BlindComputeEscrow {
                 "committed_weights dimension mismatch",
             ));
         }
+        if committed_weights
+            .iter()
+            .all(|w| w.shares().iter().all(|s| s.value == 0))
+        {
+            return Err(BlindEscrowError::InvalidParameters(
+                "committed_weights cannot be trivially all-zero",
+            ));
+        }
         let mut esc = Self::lock(
             escrow_id,
             buyer_addr,
@@ -187,6 +195,14 @@ impl BlindComputeEscrow {
                 "committed_weights dimension mismatch",
             ));
         }
+        if committed_weights
+            .iter()
+            .all(|w| w.shares().iter().all(|s| s.value == 0))
+        {
+            return Err(BlindEscrowError::InvalidParameters(
+                "committed_weights cannot be trivially all-zero",
+            ));
+        }
         self.committed_weights = Some(committed_weights);
         self.committed_bias = Some(committed_bias);
         Ok(())
@@ -201,10 +217,12 @@ impl BlindComputeEscrow {
     ///   `[y_actual] = [bias] + sum_{j=0}^{k-1} [weights[j]] * [buyer_inputs[j]] (mod P)`
     ///   `[err]      = [rho] * ([claimed_output] - [y_actual])` (where `rho != 0` is fresh random)
     ///
-    /// Security invariants enforced (C-27, H-22):
+    /// Security invariants enforced (C-27, H-05, H-22):
     /// - Verifies bound model commitment (`provider_weights == committed_weights` and
-    ///   `provider_bias == committed_bias`) via zero-leak RLC when committed; rejects degenerate
-    ///   all-zero models (`all weights == 0 && bias == 0`) unconditionally.
+    ///   `provider_bias == committed_bias`) via zero-leak RLC when committed.
+    /// - Unconditionally rejects degenerate all-zero weight vectors (`w_0 == ... == w_{k-1} == 0`,
+    ///   even when `provider_bias != 0`!) via zero-leak blinded RLC strictly over `provider_weights`
+    ///   ONLY (H-05: prevents trivial constant-bias payment theft).
     /// - Runs independent zero-leak blinded SPDZ MAC checks on BOTH `provider_bias` and
     ///   `claimed_output` to eliminate additive MAC cancellation attacks!
     /// - On `AbortedMacTamper`, buyer can reclaim 100% of `payment_amount` via
@@ -315,9 +333,12 @@ impl BlindComputeEscrow {
                     verified_output_shares: None,
                 });
             }
-        } else {
-            // Even without an explicit pre-committed model, reject the C-27 zero-weight theft
-            // vector (`w_0 == ... == w_{k-1} == bias == 0`) via zero-leak blinded RLC!
+        }
+
+        // 0c. H-05 / C-27 #1: Unconditionally reject degenerate all-zero weight vectors
+        //     (`w_0 == ... == w_{k-1} == 0`), EVEN when `provider_bias != 0`, via zero-leak
+        //     blinded RLC strictly over `provider_weights` ONLY (excluding `provider_bias`)!
+        {
             let rands: Vec<u128> = (0..engine.num_parties())
                 .map(|_| random_field_elem())
                 .collect();
@@ -330,25 +351,26 @@ impl BlindComputeEscrow {
             });
             sid = sid.wrapping_add(4);
 
-            let mut model_rlc = provider_bias.clone();
+            let mut weight_rlc = provider_weights[0].clone();
             let mut g_pow = gamma;
-            for w in provider_weights {
+            for w in &provider_weights[1..] {
                 let term = w.scale(g_pow)?;
-                model_rlc = model_rlc.add(&term)?;
+                weight_rlc = weight_rlc.add(&term)?;
                 g_pow = mul_mod(g_pow, gamma);
             }
             let mut rho_z = random_nonzero_field_elem();
             let rho_z_auth = engine.deal_secret(rho_z)?;
             zeroize_u128(&mut rho_z);
             let z_triple = engine.generate_beaver_triple()?;
-            let blinded_z = match engine.mul_auth(sid, &rho_z_auth, &model_rlc, z_triple, commit_scheme) {
-                Ok(v) => v,
-                Err(SpdzError::Blame(cert)) => {
-                    self.state = EscrowState::AbortedMacTamper;
-                    return Err(BlindEscrowError::Blame(cert));
-                }
-                Err(e) => return Err(e.into()),
-            };
+            let blinded_z =
+                match engine.mul_auth(sid, &rho_z_auth, &weight_rlc, z_triple, commit_scheme) {
+                    Ok(v) => v,
+                    Err(SpdzError::Blame(cert)) => {
+                        self.state = EscrowState::AbortedMacTamper;
+                        return Err(BlindEscrowError::Blame(cert));
+                    }
+                    Err(e) => return Err(e.into()),
+                };
             sid = sid.wrapping_add(4);
             let z_open = match engine.open_and_mac_check(sid, &blinded_z, commit_scheme) {
                 Ok(v) => v,
@@ -715,5 +737,56 @@ mod tests {
         let refunded = esc_cancel.refund_after_abort().unwrap();
         assert_eq!(refunded.state, EscrowState::RefundedMacTamper);
         assert_eq!(refunded.buyer_refund, 10_000);
+
+        // H-05 regression: Trivial constant-bias theft (`weights = [0, 0]`, `bias = 1`,
+        // `claimed_output = 1`) MUST be rejected and refund 100% to buyer (both unlocked and
+        // even if someone pre-committed all-zero weights with non-zero bias)!
+        let mut esc_const_bias =
+            BlindComputeEscrow::lock(15, [1; 32], [2; 32], 10_000, 50, enc_x()).unwrap();
+        let const_w = vec![engine.deal_secret(0).unwrap(), engine.deal_secret(0).unwrap()];
+        let const_b = engine.deal_secret(1).unwrap();
+        let const_y = engine.deal_secret(1).unwrap();
+        let out_cb = esc_const_bias
+            .execute_and_settle(
+                4300,
+                10,
+                &engine,
+                &const_w,
+                &const_b,
+                const_y,
+                make_triples(&engine, 3, &commit),
+                &commit,
+            )
+            .unwrap();
+        assert_eq!(out_cb.state, EscrowState::RefundedInvalidCompute);
+        assert_eq!(out_cb.buyer_refund, 10_000);
+        assert_eq!(out_cb.provider_payout, 0);
+
+        let mut esc_bound_zero_w = BlindComputeEscrow::lock_with_model_commitment(
+            16,
+            [1; 32],
+            [2; 32],
+            10_000,
+            50,
+            enc_x(),
+            const_w.clone(),
+            const_b.clone(),
+        )
+        .unwrap();
+        let out_bound_cb = esc_bound_zero_w
+            .execute_and_settle(
+                4400,
+                10,
+                &engine,
+                &const_w,
+                &const_b,
+                engine.deal_secret(1).unwrap(),
+                make_triples(&engine, 3, &commit),
+                &commit,
+            )
+            .unwrap();
+        assert_eq!(out_bound_cb.state, EscrowState::RefundedInvalidCompute);
+        assert_eq!(out_bound_cb.buyer_refund, 10_000);
+        assert_eq!(out_bound_cb.provider_payout, 0);
     }
 }

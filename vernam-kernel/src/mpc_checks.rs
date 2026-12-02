@@ -3,6 +3,10 @@
 //! - Blinded `[rho] * [Z]` zero-check
 //! - `BeaverSquare` and `BeaverTriple` algebraic verification and local share arithmetic.
 
+use core::fmt;
+use core::hint::black_box;
+use core::sync::atomic::{Ordering, compiler_fence};
+
 use crate::field::{add_mod, ct_eq_u128, is_canonical, mul_mod};
 
 /// Errors produced by MPC algebraic and zero-check primitives.
@@ -11,14 +15,36 @@ pub enum MpcCheckError {
     NonCanonicalElement,
     EmptyChecks,
     ZeroBlinder,
+    ZeroChallenge,
     AlgebraicMismatch,
 }
 
-/// Single-use Beaver Square `(a, a_sq)` satisfying `a * a == a_sq (mod PRIME_P)`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Move-only single-use Beaver Square `(a, a_sq)` satisfying `a * a == a_sq (mod PRIME_P)`.
+///
+/// Redacts `Debug` output and performs best-effort `black_box` scrubbing on `Drop` (within
+/// `#![forbid(unsafe_code)]`; note that non-volatile scrubbing is best-effort).
+#[derive(PartialEq, Eq)]
 pub struct BeaverSquare {
     pub a: u128,
     pub a_sq: u128,
+}
+
+impl fmt::Debug for BeaverSquare {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BeaverSquare")
+            .field("a", &"[REDACTED]")
+            .field("a_sq", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Drop for BeaverSquare {
+    fn drop(&mut self) {
+        self.a = 0;
+        self.a_sq = 0;
+        let _ = black_box(&*self);
+        compiler_fence(Ordering::SeqCst);
+    }
 }
 
 impl BeaverSquare {
@@ -33,10 +59,11 @@ impl BeaverSquare {
         Ok(())
     }
 
-    /// Compute the local Shamir share of `x^2` given the publicly opened `d = x - a`:
+    /// Compute the local Shamir share of `x^2` given the publicly opened `d = x - a`,
+    /// consuming this single-use Beaver square by value so it cannot be accidentally reused:
     ///
     /// `[x^2]_i = [a^2]_i + 2 * d * [a]_i + d^2 (mod PRIME_P)`
-    pub const fn local_square_share(&self, d_open: u128) -> Result<u128, MpcCheckError> {
+    pub fn local_square_share(self, d_open: u128) -> Result<u128, MpcCheckError> {
         if !is_canonical(self.a) || !is_canonical(self.a_sq) || !is_canonical(d_open) {
             return Err(MpcCheckError::NonCanonicalElement);
         }
@@ -47,12 +74,34 @@ impl BeaverSquare {
     }
 }
 
-/// Single-use Beaver Multiplication Triple `(a, b, c)` satisfying `a * b == c (mod PRIME_P)`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Move-only single-use Beaver Multiplication Triple `(a, b, c)` satisfying `a * b == c (mod PRIME_P)`.
+///
+/// Redacts `Debug` output and performs best-effort `black_box` scrubbing on `Drop`.
+#[derive(PartialEq, Eq)]
 pub struct BeaverTriple {
     pub a: u128,
     pub b: u128,
     pub c: u128,
+}
+
+impl fmt::Debug for BeaverTriple {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BeaverTriple")
+            .field("a", &"[REDACTED]")
+            .field("b", &"[REDACTED]")
+            .field("c", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Drop for BeaverTriple {
+    fn drop(&mut self) {
+        self.a = 0;
+        self.b = 0;
+        self.c = 0;
+        let _ = black_box(&*self);
+        compiler_fence(Ordering::SeqCst);
+    }
 }
 
 impl BeaverTriple {
@@ -67,11 +116,12 @@ impl BeaverTriple {
         Ok(())
     }
 
-    /// Compute the local Shamir share of `x * y` given opened `alpha = x - a`, `beta = y - b`:
+    /// Compute the local Shamir share of `x * y` given opened `alpha = x - a`, `beta = y - b`,
+    /// consuming this single-use Beaver triple by value so it cannot be accidentally reused:
     ///
     /// `[x * y]_i = [c]_i + alpha * [b]_i + beta * [a]_i + alpha * beta (mod PRIME_P)`
-    pub const fn local_mul_share(
-        &self,
+    pub fn local_mul_share(
+        self,
         alpha_open: u128,
         beta_open: u128,
     ) -> Result<u128, MpcCheckError> {
@@ -93,6 +143,8 @@ impl BeaverTriple {
 /// Fold a vector of constraint residuals `[r_0, r_1, ..., r_{m-1}]` into a single Schwartz-Zippel
 /// Random Linear Combination `Z = sum_{i=0}^{m-1} r_i * gamma^i (mod PRIME_P)`.
 ///
+/// Rejects `gamma == 0` (`ZeroChallenge`) and `gamma >= PRIME_P` (`NonCanonicalElement`) so a
+/// degenerate challenge can never collapse higher-order residuals `r_1..r_{m-1}` to zero.
 /// Any non-zero residual vector escapes detection with probability at most `(m - 1) / (2^127 - 1)`.
 pub fn schwartz_zippel_rlc(residuals: &[u128], gamma: u128) -> Result<u128, MpcCheckError> {
     if residuals.is_empty() {
@@ -100,6 +152,9 @@ pub fn schwartz_zippel_rlc(residuals: &[u128], gamma: u128) -> Result<u128, MpcC
     }
     if !is_canonical(gamma) {
         return Err(MpcCheckError::NonCanonicalElement);
+    }
+    if gamma == 0 {
+        return Err(MpcCheckError::ZeroChallenge);
     }
     let mut acc = 0u128;
     let mut power = 1u128;
@@ -147,19 +202,23 @@ mod tests {
 
         let mut bad = zeros;
         bad[5] = 1;
+        // H-01 regression: gamma == 0 and gamma >= PRIME_P must be rejected.
+        assert_eq!(schwartz_zippel_rlc(&bad, 0), Err(MpcCheckError::ZeroChallenge));
+        assert_eq!(schwartz_zippel_rlc(&bad, PRIME_P), Err(MpcCheckError::NonCanonicalElement));
         let z_bad = schwartz_zippel_rlc(&bad, gamma).unwrap();
         assert_ne!(z_bad, 0);
         assert!(!blinded_zero_check(777, z_bad).unwrap());
 
         // BeaverSquare verification & exact local squaring of x = 12345.
         let a = 999u128;
-        let sq = BeaverSquare { a, a_sq: mul_mod(a, a) };
+        let a_sq = mul_mod(a, a);
+        let sq = BeaverSquare { a, a_sq };
         assert!(sq.verify_algebraic().is_ok());
         let x = 12_345u128;
         let d = sub_mod(x, a);
         assert_eq!(sq.local_square_share(d).unwrap(), mul_mod(x, x));
 
-        let bad_sq = BeaverSquare { a, a_sq: add_mod(sq.a_sq, 1) };
+        let bad_sq = BeaverSquare { a, a_sq: add_mod(a_sq, 1) };
         assert_eq!(bad_sq.verify_algebraic(), Err(MpcCheckError::AlgebraicMismatch));
 
         // BeaverTriple verification & exact local multiplication of x * y.

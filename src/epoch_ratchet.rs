@@ -140,12 +140,44 @@ impl EpochRatchetEngine {
     /// - Verifies BOTH `new_slots` under `new_engine` AND cross-epoch conservation against
     ///   `old_engine`/`slots` via a single `[rho]`-blinded Schwartz-Zippel RLC BEFORE dropping
     ///   `old_engine` and `slots` (H-16: no premature state wipe on abort!).
-    pub fn ratchet_spdz_epoch<C: SpdzCommitmentScheme>(
+    /// M-07: Execute a full epoch ratchet (`e -> e + 1`) on **epoch-bound** slots dealt via
+    /// [`Self::deal_epoch_bound_slot`], automatically shifting every slot plaintext by
+    /// `delta_beta = epoch_binding_offset(e + 1) - epoch_binding_offset(e) (mod P)` and updating
+    /// MAC shares by `alpha_{e+1, i} * delta_beta`, then verifying exact shifted cross-epoch
+    /// equivalence so even zero-value slots remain permanently non-replayable across epochs!
+    pub fn ratchet_epoch_bound_spdz_epoch<C: SpdzCommitmentScheme>(
+        &mut self,
+        session_id: u64,
+        old_engine: SpdzProtocolEngine,
+        slots: Vec<AuthValue>,
+        beaver_triples: Vec<AuthBeaverTriple>,
+        commit_scheme: &C,
+    ) -> Result<RatchetedSpdzEpoch, RatchetError> {
+        let old_epoch = self.current_epoch;
+        let new_epoch = old_epoch
+            .checked_add(1)
+            .ok_or(RatchetError::EpochOverflow)?;
+        let delta_beta = sub_mod(
+            Self::epoch_binding_offset(new_epoch),
+            Self::epoch_binding_offset(old_epoch),
+        );
+        self.ratchet_spdz_epoch_inner(
+            session_id,
+            old_engine,
+            slots,
+            beaver_triples,
+            delta_beta,
+            commit_scheme,
+        )
+    }
+
+    fn ratchet_spdz_epoch_inner<C: SpdzCommitmentScheme>(
         &mut self,
         session_id: u64,
         old_engine: SpdzProtocolEngine,
         slots: Vec<AuthValue>,
         mut beaver_triples: Vec<AuthBeaverTriple>,
+        slot_shift: u128,
         commit_scheme: &C,
     ) -> Result<RatchetedSpdzEpoch, RatchetError> {
         let old_epoch = self.current_epoch;
@@ -175,13 +207,9 @@ impl EpochRatchetEngine {
         }
         crate::field::zeroize_u128(&mut old_alpha_sum);
 
-        // Authenticate `[delta_alpha]` under Epoch-e key so active tampering during
-        // `[delta_alpha] * [x]` immediately aborts with a BlameCertificate.
         let delta_alpha_auth = old_engine.deal_secret(delta_alpha)?;
 
-        // Derive fresh independent additive shares for `alpha_{e+1}` via delta + zero-sum PSS.
-        let delta_alpha_shares =
-            ZeroizeU128Vec::new(split_additive_raw(delta_alpha, n)?);
+        let delta_alpha_shares = ZeroizeU128Vec::new(split_additive_raw(delta_alpha, n)?);
         crate::field::zeroize_u128(&mut delta_alpha);
 
         let alpha_refresh = Self::generate_zero_sum_matrix(n)?;
@@ -204,8 +232,8 @@ impl EpochRatchetEngine {
         let new_engine = SpdzProtocolEngine::from_party_keys(old_engine.config(), new_party_keys)?;
 
         // 2. For every live shielded slot `[x]`, compute `[p] = [delta_alpha] * [x]` under
-        //    `old_engine`, update `m_new_i = m_old_i + p_i`, and apply fresh zero-sum value
-        //    and MAC refresh masks across all `N` parties.
+        //    `old_engine`, apply optional epoch-binding shift `slot_shift` (`+ beta_{e+1} - beta_e`),
+        //    update MACs accordingly, and apply fresh zero-sum value & MAC refresh masks.
         let mut new_slots = Vec::with_capacity(slots.len());
         let mut sid = session_id;
         for (slot_idx, slot) in slots.iter().enumerate() {
@@ -219,7 +247,6 @@ impl EpochRatchetEngine {
                     available: slot_idx,
                 })?;
 
-            // Active-secure authenticated multiplication under Epoch `e`.
             let prod = old_engine.mul_auth(sid, &delta_alpha_auth, slot, triple, commit_scheme)?;
             sid = sid.wrapping_add(4);
 
@@ -230,6 +257,14 @@ impl EpochRatchetEngine {
             for receiver in 0..n {
                 let mut v_new = slot.shares()[receiver].value;
                 let mut m_new = add_mod(slot.shares()[receiver].mac, prod.shares()[receiver].value);
+                if slot_shift != 0 {
+                    if receiver == 0 {
+                        v_new = add_mod(v_new, slot_shift);
+                    }
+                    let shift_mac =
+                        mul_mod(new_engine.party_keys()[receiver].alpha_share(), slot_shift);
+                    m_new = add_mod(m_new, shift_mac);
+                }
                 for sender in 0..n {
                     v_new = add_mod(v_new, val_refresh[sender][receiver]);
                     m_new = add_mod(m_new, mac_refresh[sender][receiver]);
@@ -245,18 +280,18 @@ impl EpochRatchetEngine {
             new_slots.push(AuthValue::from_shares(rotated_shares)?);
         }
 
-        // 3. H-16: Verify BOTH `new_slots` under `new_engine` AND cross-epoch blinded RLC
+        // 3. Verify BOTH `new_slots` under `new_engine` AND exact shifted cross-epoch blinded RLC
         //    equivalence against `old_engine`/`slots` BEFORE dropping/zeroizing old state!
-        Self::verify_cross_epoch_equivalence(
+        Self::verify_cross_epoch_equivalence_with_shift(
             sid,
             &old_engine,
             &slots,
             &new_engine,
             &new_slots,
+            slot_shift,
             commit_scheme,
         )?;
 
-        // Explicitly drop and volatile-zeroize Epoch-e state & keys ONLY AFTER verification passes!
         drop(delta_alpha_auth);
         drop(beaver_triples);
         drop(slots);
@@ -279,13 +314,21 @@ impl EpochRatchetEngine {
         })
     }
 
-    /// Re-share verified shielded state from an old committee (`N` parties) into a newly
-    /// reconstituted Glass-Break honest-minority committee (`new_num_parties >= 2`), rotating
-    /// to a brand-new global MAC key `alpha_new` and volatile-zeroizing all old shares ONLY AFTER
-    /// cross-epoch blinded RLC conservation passes (H-16).
-    ///
-    /// Integrates directly with `glass_break.rs` committee reconstitution.
-    pub fn handover_spdz_committee<C: SpdzCommitmentScheme>(
+    pub fn ratchet_spdz_epoch<C: SpdzCommitmentScheme>(
+        &mut self,
+        session_id: u64,
+        old_engine: SpdzProtocolEngine,
+        slots: Vec<AuthValue>,
+        beaver_triples: Vec<AuthBeaverTriple>,
+        commit_scheme: &C,
+    ) -> Result<RatchetedSpdzEpoch, RatchetError> {
+        self.ratchet_spdz_epoch_inner(session_id, old_engine, slots, beaver_triples, 0, commit_scheme)
+    }
+
+    /// M-07: Glass-Break committee handover for **epoch-bound** slots dealt via
+    /// [`Self::deal_epoch_bound_slot`], applying the `beta_{e+1} - beta_e` epoch shift and
+    /// verifying shifted cross-epoch conservation.
+    pub fn handover_epoch_bound_spdz_committee<C: SpdzCommitmentScheme>(
         &mut self,
         session_id: u64,
         old_engine: SpdzProtocolEngine,
@@ -297,27 +340,49 @@ impl EpochRatchetEngine {
         let new_epoch = old_epoch
             .checked_add(1)
             .ok_or(RatchetError::EpochOverflow)?;
+        let delta_beta = sub_mod(
+            Self::epoch_binding_offset(new_epoch),
+            Self::epoch_binding_offset(old_epoch),
+        );
+        self.handover_spdz_committee_inner(
+            session_id,
+            old_engine,
+            old_slots,
+            new_num_parties,
+            delta_beta,
+            commit_scheme,
+        )
+    }
+
+    fn handover_spdz_committee_inner<C: SpdzCommitmentScheme>(
+        &mut self,
+        session_id: u64,
+        old_engine: SpdzProtocolEngine,
+        old_slots: Vec<AuthValue>,
+        new_num_parties: usize,
+        slot_shift: u128,
+        commit_scheme: &C,
+    ) -> Result<RatchetedSpdzEpoch, RatchetError> {
+        let old_epoch = self.current_epoch;
+        let new_epoch = old_epoch
+            .checked_add(1)
+            .ok_or(RatchetError::EpochOverflow)?;
         let old_n = old_engine.num_parties();
         if new_num_parties < 2 {
             return Err(RatchetError::EmptyCommittee);
         }
 
-        // 1. Verify integrity of ALL incoming old slots before handover via zero-leak blinded RLC.
         Self::verify_blinded_rlc_under_engine(session_id, &old_engine, &old_slots, commit_scheme)?;
 
-        // 2. Initialize brand-new committee with fresh `alpha_new` unrelated to `alpha_old`.
         let new_cfg = SpdzCommitteeConfig::new(new_num_parties, old_engine.config().range_bits)?;
         let new_engine = SpdzProtocolEngine::new(new_cfg)?;
 
-        // 3. Re-share each party `i`'s old share `x_{slot, i}` into the new `new_num_parties`
-        //    committee and sum homomorphically (`[x] = sum_{i=0}^{old_n-1} [x_{slot, i}]_new`),
-        //    so no single new party ever sees the plaintext `x` during handover!
         let mut new_slots = Vec::with_capacity(old_slots.len());
         for slot in &old_slots {
             if slot.len() != old_n {
                 return Err(RatchetError::Spdz(SpdzError::PartyMismatch));
             }
-            let mut acc = new_engine.deal_secret(0)?;
+            let mut acc = new_engine.deal_secret(slot_shift)?;
             for old_share in slot.shares() {
                 let re_shared = new_engine.deal_secret(old_share.value)?;
                 acc = acc.add(&re_shared)?;
@@ -325,19 +390,16 @@ impl EpochRatchetEngine {
             new_slots.push(acc);
         }
 
-        // 4. H-16: Verify cross-epoch blinded RLC equivalence (`[rho]_old + sum gamma^{k+1} [x_k]_old
-        //    == [rho]_new + sum gamma^{k+1} [x'_k]_new`) BEFORE dropping old state, catching any
-        //    Byzantine inflation during handover while leaking 0 bits!
-        Self::verify_cross_epoch_equivalence(
+        Self::verify_cross_epoch_equivalence_with_shift(
             session_id.wrapping_add(100),
             &old_engine,
             &old_slots,
             &new_engine,
             &new_slots,
+            slot_shift,
             commit_scheme,
         )?;
 
-        // Scrub all old shares and old MAC key shares ONLY AFTER handover conservation succeeds.
         drop(old_slots);
         drop(old_engine);
 
@@ -358,15 +420,34 @@ impl EpochRatchetEngine {
         })
     }
 
-    /// H-16: Zero-leak cross-epoch blinded RLC equivalence check proving BOTH that every old/new
-    /// slot carries a valid SPDZ MAC under its respective engine AND that `x'_k == x_k (mod P)`
-    /// for all `k` with soundness `<= (m + 1) / (2^127 - 1)` and 0 bits leaked.
-    pub fn verify_cross_epoch_equivalence<C: SpdzCommitmentScheme>(
+    pub fn handover_spdz_committee<C: SpdzCommitmentScheme>(
+        &mut self,
+        session_id: u64,
+        old_engine: SpdzProtocolEngine,
+        old_slots: Vec<AuthValue>,
+        new_num_parties: usize,
+        commit_scheme: &C,
+    ) -> Result<RatchetedSpdzEpoch, RatchetError> {
+        self.handover_spdz_committee_inner(
+            session_id,
+            old_engine,
+            old_slots,
+            new_num_parties,
+            0,
+            commit_scheme,
+        )
+    }
+
+    /// H-16 / M-07: Zero-leak cross-epoch blinded RLC equivalence check proving BOTH that every
+    /// old/new slot carries a valid SPDZ MAC under its respective engine AND that
+    /// `x'_k == x_k + expected_slot_shift (mod P)` for all `k`.
+    pub fn verify_cross_epoch_equivalence_with_shift<C: SpdzCommitmentScheme>(
         session_id: u64,
         old_engine: &SpdzProtocolEngine,
         old_slots: &[AuthValue],
         new_engine: &SpdzProtocolEngine,
         new_slots: &[AuthValue],
+        expected_slot_shift: u128,
         commit_scheme: &C,
     ) -> Result<(), RatchetError> {
         if old_slots.len() != new_slots.len() {
@@ -386,11 +467,13 @@ impl EpochRatchetEngine {
         crate::field::zeroize_u128(&mut rho_plain);
 
         let mut weight = gamma;
+        let mut weight_sum = 0u128;
         for (old_s, new_s) in old_slots.iter().zip(new_slots.iter()) {
             let t_old = old_s.scale(weight)?;
             let t_new = new_s.scale(weight)?;
             old_acc = old_acc.add(&t_old)?;
             new_acc = new_acc.add(&t_new)?;
+            weight_sum = add_mod(weight_sum, weight);
             weight = mul_mod(weight, gamma);
         }
 
@@ -398,10 +481,32 @@ impl EpochRatchetEngine {
             old_engine.open_and_mac_check(session_id.wrapping_add(1), &old_acc, commit_scheme)?;
         let new_open =
             new_engine.open_and_mac_check(session_id.wrapping_add(2), &new_acc, commit_scheme)?;
-        if !ct_eq_u128(old_open, new_open) {
+        let expected_new_open = add_mod(old_open, mul_mod(expected_slot_shift, weight_sum));
+        if !ct_eq_u128(expected_new_open, new_open) {
             return Err(RatchetError::HandoverConservationFailed);
         }
         Ok(())
+    }
+
+    /// H-16: Zero-leak cross-epoch blinded RLC equivalence check for raw unshifted slots
+    /// (`expected_slot_shift == 0`).
+    pub fn verify_cross_epoch_equivalence<C: SpdzCommitmentScheme>(
+        session_id: u64,
+        old_engine: &SpdzProtocolEngine,
+        old_slots: &[AuthValue],
+        new_engine: &SpdzProtocolEngine,
+        new_slots: &[AuthValue],
+        commit_scheme: &C,
+    ) -> Result<(), RatchetError> {
+        Self::verify_cross_epoch_equivalence_with_shift(
+            session_id,
+            old_engine,
+            old_slots,
+            new_engine,
+            new_slots,
+            0,
+            commit_scheme,
+        )
     }
 
     /// H-16: Verify a single slot with per-epoch non-zero MAC offset `beta_e` so zero-value
@@ -810,5 +915,48 @@ mod tests {
             max_ratchet.handover_spdz_committee(3020, eng_old, old_slots, 4, &commit),
             Err(RatchetError::EpochOverflow)
         ));
+
+        // M-07 regression: Epoch-bound ratchet & handover shift slots by `beta_{e+1} - beta_e`
+        // so epoch-bound slots (including zero balances) verify cleanly at epoch e+1 and FAIL
+        // under epoch e!
+        let cfg_m07 = SpdzCommitteeConfig::default_for_parties(4).unwrap();
+        let eng_e1 = SpdzProtocolEngine::new(cfg_m07).unwrap();
+        let eb_slots = vec![
+            EpochRatchetEngine::deal_epoch_bound_slot(1, &eng_e1, 0).unwrap(),
+            EpochRatchetEngine::deal_epoch_bound_slot(1, &eng_e1, 12_345).unwrap(),
+        ];
+        let mut eb_ratchet = EpochRatchetEngine::new(1);
+        let triples: Vec<_> = (0..eb_slots.len())
+            .map(|_| eng_e1.generate_beaver_triple().unwrap())
+            .collect();
+        let r_e2 = eb_ratchet
+            .ratchet_epoch_bound_spdz_epoch(3100, eng_e1, eb_slots, triples, &commit)
+            .unwrap();
+        assert_eq!(r_e2.receipt.new_epoch, 2);
+        assert_eq!(
+            EpochRatchetEngine::verify_epoch_bound_slot(3110, 2, &r_e2.engine, &r_e2.slots[0], &commit)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            EpochRatchetEngine::verify_epoch_bound_slot(3111, 2, &r_e2.engine, &r_e2.slots[1], &commit)
+                .unwrap(),
+            12_345
+        );
+        // Committee handover preserves epoch-bound values cleanly into epoch 3!
+        let r_e3 = eb_ratchet
+            .handover_epoch_bound_spdz_committee(3200, r_e2.engine, r_e2.slots, 5, &commit)
+            .unwrap();
+        assert_eq!(r_e3.receipt.new_epoch, 3);
+        assert_eq!(
+            EpochRatchetEngine::verify_epoch_bound_slot(3210, 3, &r_e3.engine, &r_e3.slots[0], &commit)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            EpochRatchetEngine::verify_epoch_bound_slot(3211, 3, &r_e3.engine, &r_e3.slots[1], &commit)
+                .unwrap(),
+            12_345
+        );
     }
 }

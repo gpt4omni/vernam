@@ -18,6 +18,11 @@
 //!   rounds ([`ShardedPrivateLedger::execute_anonymous_bucket_round`]).
 //! - [`CoverFrame`] & [`CoverTrafficGenerator`]: Constant-rate, fixed-size OTP cover traffic
 //!   frames authenticated with one-time Carter-Wegman universal MACs over `F_(2^127 - 1)`.
+//!
+//! # Offline Preprocessing Scope (L-12)
+//! `BeaverPool` generates Shamir-shared Beaver triples in-process via a simulated trusted dealer.
+//! Production multi-party deployments MUST replace in-process dealer generation with distributed
+//! offline preprocessing.
 
 use std::fmt;
 

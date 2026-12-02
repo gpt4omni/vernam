@@ -539,13 +539,23 @@ impl UnsignedTxFile {
             ));
         }
         if let Some(sender_s) = json_get_str(&map, "sender") {
-            let (_, s_addr) = VernamAddress::from_bech32m(&sender_s)?;
+            let (s_net, s_addr) = VernamAddress::from_bech32m(&sender_s)?;
+            if s_net.chain_id() != tx.chain_id {
+                return Err(OtsError::InvalidEncoding(
+                    "JSON 'sender' Bech32m HRP network mismatches 'tx_hex' chain_id".into(),
+                ));
+            }
             if s_addr != tx.sender {
                 return Err(OtsError::InvalidEncoding("JSON 'sender' mismatches 'tx_hex'".into()));
             }
         }
         if let Some(recip_s) = json_get_str(&map, "recipient") {
-            let (_, r_addr) = VernamAddress::from_bech32m(&recip_s)?;
+            let (r_net, r_addr) = VernamAddress::from_bech32m(&recip_s)?;
+            if r_net.chain_id() != tx.chain_id {
+                return Err(OtsError::InvalidEncoding(
+                    "JSON 'recipient' Bech32m HRP network mismatches 'tx_hex' chain_id".into(),
+                ));
+            }
             if r_addr != tx.recipient {
                 return Err(OtsError::InvalidEncoding(
                     "JSON 'recipient' mismatches 'tx_hex'".into(),
@@ -588,6 +598,7 @@ impl UnsignedTxFile {
              Nonce           : {}\n\
              Expiry Height   : {}\n\
              Min OnChain Leaf: {}\n\
+             Payload Hash    : {}\n\
              Tx Hash         : {}\n",
             self.tx.chain_id,
             net,
@@ -599,6 +610,7 @@ impl UnsignedTxFile {
             self.tx.nonce,
             self.tx.expiry_height,
             self.min_unused_leaf,
+            bytes_to_hex(&self.tx.payload_hash),
             bytes_to_hex(&self.tx.tx_hash()),
         )
     }
@@ -648,6 +660,51 @@ impl SignedTxFile {
             .ok_or_else(|| OtsError::InvalidEncoding("missing 'signed_tx_hex'".into()))?;
         let raw = hex_to_bytes(&hex)?;
         let signed_tx = SignedTx::from_bytes(&raw)?;
+        // M-04: Cross-validate optional JSON metadata fields against decoded SignedTx.
+        if let Some(tier) = json_get_u64(&map, "auth_tier")
+            && tier != signed_tx.auth_tier().to_u8() as u64
+        {
+            return Err(OtsError::InvalidEncoding(
+                "JSON 'auth_tier' mismatches 'signed_tx_hex'".into(),
+            ));
+        }
+        if let Some(tx_hash_s) = json_get_str(&map, "tx_hash")
+            && tx_hash_s.to_ascii_lowercase() != bytes_to_hex(&signed_tx.tx_hash())
+        {
+            return Err(OtsError::InvalidEncoding(
+                "JSON 'tx_hash' mismatches 'signed_tx_hex'".into(),
+            ));
+        }
+        if let Some(sender_s) = json_get_str(&map, "sender") {
+            let (s_net, s_addr) = VernamAddress::from_bech32m(&sender_s)?;
+            if s_net.chain_id() != signed_tx.tx.chain_id || s_addr != signed_tx.tx.sender {
+                return Err(OtsError::InvalidEncoding(
+                    "JSON 'sender' mismatches 'signed_tx_hex'".into(),
+                ));
+            }
+        }
+        if let Some(recip_s) = json_get_str(&map, "recipient") {
+            let (r_net, r_addr) = VernamAddress::from_bech32m(&recip_s)?;
+            if r_net.chain_id() != signed_tx.tx.chain_id || r_addr != signed_tx.tx.recipient {
+                return Err(OtsError::InvalidEncoding(
+                    "JSON 'recipient' mismatches 'signed_tx_hex'".into(),
+                ));
+            }
+        }
+        if let Some(amt) = json_get_u64(&map, "amount")
+            && amt != signed_tx.tx.amount
+        {
+            return Err(OtsError::InvalidEncoding(
+                "JSON 'amount' mismatches 'signed_tx_hex'".into(),
+            ));
+        }
+        if let Some(fee) = json_get_u64(&map, "fee")
+            && fee != signed_tx.tx.fee
+        {
+            return Err(OtsError::InvalidEncoding(
+                "JSON 'fee' mismatches 'signed_tx_hex'".into(),
+            ));
+        }
         Ok(Self { signed_tx })
     }
 
@@ -853,12 +910,22 @@ pub fn online_prepare_unsigned_tx(
 }
 
 /// Step 3A (Air-Gapped): Sign an `UnsignedTxFile` offline (`AuthTier::OtsHash`) with WAL burn-before-sign.
+///
+/// Fails closed with `AuthTierDowngrade` if `cold_dir` contains a `HybridDual` `uss_slots.bin`
+/// keystore so a HybridDual cold vault can never be downgraded to `OtsHash` (closing C-02).
 pub fn airgapped_sign_tx_file(
     cold_dir: impl AsRef<Path>,
     passphrase: Option<&[u8]>,
     unsigned_path: impl AsRef<Path>,
     signed_out_path: impl AsRef<Path>,
 ) -> Result<SignedTxFile, OtsError> {
+    let cold_dir = cold_dir.as_ref();
+    if cold_dir.join("uss_slots.bin").exists() {
+        return Err(OtsError::AuthTierDowngrade {
+            required: AuthTier::HybridDual,
+            provided: AuthTier::OtsHash,
+        });
+    }
     let unsigned = UnsignedTxFile::load_json(unsigned_path)?;
     let mut ks = OtsKeystoreWal::open(cold_dir, passphrase)?;
     let signed_tx = ks.sign_tx_crash_safe(&unsigned.tx, Some(unsigned.min_unused_leaf))?;
@@ -934,6 +1001,71 @@ impl SessionDelegationFile {
         let raw = hex_to_bytes(&hex)?;
         let cert = SessionDelegationCert::from_bytes(&raw)
             .map_err(|e| OtsError::InvalidEncoding(e.to_string()))?;
+        // M-04: Cross-validate optional JSON metadata fields against decoded SessionDelegationCert.
+        if let Some(cid) = json_get_u64(&map, "chain_id")
+            && cid != cert.header.chain_id
+        {
+            return Err(OtsError::InvalidEncoding(
+                "JSON 'chain_id' mismatches 'cert_hex'".into(),
+            ));
+        }
+        if let Some(sid) = json_get_u64(&map, "shard_id")
+            && sid != cert.header.shard_id as u64
+        {
+            return Err(OtsError::InvalidEncoding(
+                "JSON 'shard_id' mismatches 'cert_hex'".into(),
+            ));
+        }
+        if let Some(es) = json_get_u64(&map, "epoch_start")
+            && es != cert.header.epoch_start
+        {
+            return Err(OtsError::InvalidEncoding(
+                "JSON 'epoch_start' mismatches 'cert_hex'".into(),
+            ));
+        }
+        if let Some(ee) = json_get_u64(&map, "epoch_end")
+            && ee != cert.header.epoch_end
+        {
+            return Err(OtsError::InvalidEncoding(
+                "JSON 'epoch_end' mismatches 'cert_hex'".into(),
+            ));
+        }
+        if let Some(cap) = json_get_u64(&map, "max_spend_cap")
+            && cap != cert.header.max_spend_cap
+        {
+            return Err(OtsError::InvalidEncoding(
+                "JSON 'max_spend_cap' mismatches 'cert_hex'".into(),
+            ));
+        }
+        if let Some(mseq) = json_get_u64(&map, "max_seq")
+            && mseq != cert.header.max_seq
+        {
+            return Err(OtsError::InvalidEncoding(
+                "JSON 'max_seq' mismatches 'cert_hex'".into(),
+            ));
+        }
+        if let Some(lane) = json_get_u64(&map, "allowed_lane")
+            && lane != cert.header.allowed_lane.to_u8() as u64
+        {
+            return Err(OtsError::InvalidEncoding(
+                "JSON 'allowed_lane' mismatches 'cert_hex'".into(),
+            ));
+        }
+        if let Some(owner_s) = json_get_str(&map, "owner") {
+            let (o_net, o_addr) = VernamAddress::from_bech32m(&owner_s)?;
+            if o_net.chain_id() != cert.header.chain_id || o_addr != cert.header.owner_address {
+                return Err(OtsError::InvalidEncoding(
+                    "JSON 'owner' mismatches 'cert_hex'".into(),
+                ));
+            }
+        }
+        if let Some(cert_id_s) = json_get_str(&map, "cert_id")
+            && cert_id_s.to_ascii_lowercase() != bytes_to_hex(&cert.cert_id())
+        {
+            return Err(OtsError::InvalidEncoding(
+                "JSON 'cert_id' mismatches 'cert_hex'".into(),
+            ));
+        }
         Ok(Self { cert })
     }
 

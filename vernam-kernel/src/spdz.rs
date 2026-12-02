@@ -50,8 +50,9 @@ pub enum SpdzKernelError {
 /// - `sum_i value_i == x (mod PRIME_P)`
 /// - `sum_i mac_i   == alpha * x (mod PRIME_P)` where `alpha = sum_i alpha_i (mod PRIME_P)`.
 ///
-/// Uses constant-time equality, redacts `Debug` output, and scrubs secret scalars on `Drop`
-/// without `unsafe` (using `black_box(&*self)` to defeat LLVM dead-store elimination).
+/// Uses constant-time equality, redacts `Debug` output, and performs best-effort `black_box`
+/// scrubbing on `Drop` without `unsafe` (note: under `#![forbid(unsafe_code)]`, non-volatile
+/// scrubbing is best-effort).
 #[derive(Eq)]
 pub struct SpdzShare {
     pub party_id: u16,

@@ -59,11 +59,12 @@ pub fn poly_hash_bytes_checked(r: u128, domain: u128, msg: &[u8]) -> Result<u128
 
 /// Evaluate a domain-separated universal polynomial hash over a slice of field elements.
 ///
-/// Uses a leading monic sentinel `1` before absorbing `domain`, `elems.len()`, and each element
-/// so `domain == 0` can never collide with non-zero domains.
+/// Uses a leading monic sentinel `2` (distinct from [`poly_hash_bytes`]'s sentinel `1`) before
+/// absorbing `domain`, `elems.len()`, and each element so `domain == 0` can never collide with
+/// non-zero domains and byte-hash inputs can never collide with field-element inputs (closing M-01).
 pub fn poly_hash_elems(r: u128, domain: u128, elems: &[u128]) -> u128 {
     let r = reduce(r);
-    let mut acc = 1u128;
+    let mut acc = 2u128;
     acc = add_mod(mul_mod(acc, r), reduce(domain));
     acc = add_mod(mul_mod(acc, r), reduce(elems.len() as u128));
     let mut i = 0usize;
@@ -95,8 +96,8 @@ pub fn poly_hash_elems_checked(r: u128, domain: u128, elems: &[u128]) -> Result<
 /// Affine move-only one-time Carter-Wegman MAC key `(r, s)` in `F_(2^127 - 1)`.
 ///
 /// Implements neither `Copy` nor `Clone`; every `mac_*` / `verify_*` method takes `self` by value
-/// so the Rust type system statically enforces single-use discipline. Redacts `Debug` and scrubs
-/// secret key material on `Drop` without `unsafe`.
+/// so the Rust type system statically enforces single-use discipline. Redacts `Debug` and performs
+/// best-effort `black_box` scrubbing on `Drop` (non-volatile within `#![forbid(unsafe_code)]`).
 pub struct OneTimeCwKey {
     r: u128,
     s: u128,
@@ -111,10 +112,12 @@ impl OneTimeCwKey {
         Ok(Self { r, s })
     }
 
-    /// Authenticate `msg` under `domain`, consuming and scrubbing this one-time key.
-    pub fn mac_bytes(self, domain: u128, msg: &[u8]) -> [u8; 16] {
-        let tag = add_mod(poly_hash_bytes(self.r, domain, msg), self.s);
-        tag.to_le_bytes()
+    /// Authenticate `msg` under canonical `domain`, consuming and scrubbing this one-time key.
+    /// Rejects non-canonical `domain >= PRIME_P` to match `verify_bytes` (closing M-01).
+    pub fn mac_bytes(self, domain: u128, msg: &[u8]) -> Result<[u8; 16], CwMacError> {
+        let h = poly_hash_bytes_checked(self.r, domain, msg)?;
+        let tag = add_mod(h, self.s);
+        Ok(tag.to_le_bytes())
     }
 
     /// Verify a 16-byte MAC tag over `msg` in constant time, consuming and scrubbing this key.
@@ -124,14 +127,12 @@ impl OneTimeCwKey {
         msg: &[u8],
         tag: &[u8; 16],
     ) -> Result<(), CwMacError> {
-        if !is_canonical(domain) {
-            return Err(CwMacError::NonCanonicalInput);
-        }
+        let h = poly_hash_bytes_checked(self.r, domain, msg)?;
         let raw_tag = u128::from_le_bytes(*tag);
         if raw_tag >= PRIME_P {
             return Err(CwMacError::NonCanonicalTag);
         }
-        let expected = add_mod(poly_hash_bytes(self.r, domain, msg), self.s).to_le_bytes();
+        let expected = add_mod(h, self.s).to_le_bytes();
         if ct_eq_16(&expected, tag) {
             Ok(())
         } else {
@@ -139,9 +140,11 @@ impl OneTimeCwKey {
         }
     }
 
-    /// Authenticate field elements under `domain`, consuming and scrubbing this key.
-    pub fn mac_elems(self, domain: u128, elems: &[u128]) -> u128 {
-        add_mod(poly_hash_elems(self.r, domain, elems), self.s)
+    /// Authenticate canonical field elements under canonical `domain`, consuming and scrubbing this key.
+    /// Rejects any non-canonical `domain` or element `>= PRIME_P` to match `verify_elems` (closing M-01).
+    pub fn mac_elems(self, domain: u128, elems: &[u128]) -> Result<u128, CwMacError> {
+        let h = poly_hash_elems_checked(self.r, domain, elems)?;
+        Ok(add_mod(h, self.s))
     }
 
     /// Verify a field-element MAC tag in constant time, consuming and scrubbing this key.
@@ -151,20 +154,11 @@ impl OneTimeCwKey {
         elems: &[u128],
         tag: u128,
     ) -> Result<(), CwMacError> {
-        if !is_canonical(domain) {
-            return Err(CwMacError::NonCanonicalInput);
-        }
-        let mut i = 0usize;
-        while i < elems.len() {
-            if !is_canonical(elems[i]) {
-                return Err(CwMacError::NonCanonicalInput);
-            }
-            i += 1;
-        }
+        let h = poly_hash_elems_checked(self.r, domain, elems)?;
         if tag >= PRIME_P {
             return Err(CwMacError::NonCanonicalTag);
         }
-        let expected = add_mod(poly_hash_elems(self.r, domain, elems), self.s);
+        let expected = add_mod(h, self.s);
         if ct_eq_16(&expected.to_le_bytes(), &tag.to_le_bytes()) {
             Ok(())
         } else {
@@ -206,18 +200,24 @@ mod tests {
         let k_sign = OneTimeCwKey::new(r, s).unwrap();
         let k_ver = OneTimeCwKey::new(r, s).unwrap();
         let msg = b"vernam-kernel-15-byte-limb-injection-test";
-        let tag = k_sign.mac_bytes(1, msg);
+        let tag = k_sign.mac_bytes(1, msg).unwrap();
         assert!(k_ver.verify_bytes(1, msg, &tag).is_ok());
 
         // Trailing zero byte produces a distinct tag (length binding).
         let k_zero_a = OneTimeCwKey::new(r, s).unwrap();
         let k_zero_b = OneTimeCwKey::new(r, s).unwrap();
-        assert_ne!(k_zero_a.mac_bytes(1, b"abc"), k_zero_b.mac_bytes(1, b"abc\0"));
+        assert_ne!(
+            k_zero_a.mac_bytes(1, b"abc").unwrap(),
+            k_zero_b.mac_bytes(1, b"abc\0").unwrap()
+        );
 
         // Domain separation produces a distinct tag.
         let k_dom_a = OneTimeCwKey::new(r, s).unwrap();
         let k_dom_b = OneTimeCwKey::new(r, s).unwrap();
-        assert_ne!(k_dom_a.mac_bytes(1, msg), k_dom_b.mac_bytes(2, msg));
+        assert_ne!(
+            k_dom_a.mac_bytes(1, msg).unwrap(),
+            k_dom_b.mac_bytes(2, msg).unwrap()
+        );
 
         // Malleable tag + PRIME_P rejected as non-canonical.
         let k_mal = OneTimeCwKey::new(r, s).unwrap();
@@ -227,10 +227,26 @@ mod tests {
         // Element MAC roundtrip & tamper rejection.
         let ke_s = OneTimeCwKey::new(r, s).unwrap();
         let ke_v = OneTimeCwKey::new(r, s).unwrap();
-        let etag = ke_s.mac_elems(7, &[10, 20, 30]);
+        let etag = ke_s.mac_elems(7, &[10, 20, 30]).unwrap();
         assert!(ke_v.verify_elems(7, &[10, 20, 30], etag).is_ok());
         let ke_bad = OneTimeCwKey::new(r, s).unwrap();
         assert_eq!(ke_bad.verify_elems(7, &[10, 21, 30], etag), Err(CwMacError::InvalidTag));
+
+        // M-01 regressions: non-canonical inputs rejected by mac_* and cross-API separation holds.
+        let k_nc_b = OneTimeCwKey::new(r, s).unwrap();
+        assert_eq!(k_nc_b.mac_bytes(PRIME_P, b"abc"), Err(CwMacError::NonCanonicalInput));
+        let k_nc_e = OneTimeCwKey::new(r, s).unwrap();
+        assert_eq!(k_nc_e.mac_elems(1, &[PRIME_P]), Err(CwMacError::NonCanonicalInput));
+        assert_ne!(
+            poly_hash_bytes(r, 1, &[]),
+            poly_hash_elems(r, 1, &[]),
+            "M-01 regression: empty byte hash must never collide with empty elems hash"
+        );
+        assert_ne!(
+            poly_hash_bytes(r, 1, &[42]),
+            poly_hash_elems(r, 1, &[42]),
+            "M-01 regression: 1-byte hash must never collide with 1-elem hash"
+        );
 
         // Regression test (H-01): domain == 0 must never collide with non-zero domain/length shift.
         assert_ne!(
@@ -271,10 +287,11 @@ mod proofs {
         kani::assume(s < PRIME_P);
         let msg: [u8; 4] = kani::any();
         let domain: u128 = kani::any();
+        kani::assume(domain < PRIME_P);
 
         let k1 = OneTimeCwKey::new(r, s).unwrap();
         let k2 = OneTimeCwKey::new(r, s).unwrap();
-        let tag = k1.mac_bytes(domain, &msg);
+        let tag = k1.mac_bytes(domain, &msg).unwrap();
         assert!(u128::from_le_bytes(tag) < PRIME_P);
         assert!(k2.verify_bytes(domain, &msg, &tag).is_ok());
     }
