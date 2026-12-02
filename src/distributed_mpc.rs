@@ -39,7 +39,7 @@
 //! Zero external crates, zero computational cryptography, zero `unsafe` code.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -52,6 +52,7 @@ use std::time::{Duration, Instant};
 use crate::field::{
     PRIME_P, add_mod, ct_eq_16, inv_mod, mul_mod, sub_mod, zeroize_slice, zeroize_u128,
 };
+use crate::state_validity::{DefaultFieldSpongeHash256, StateHash256};
 
 // ============================================================================
 // Protocol Constants
@@ -129,6 +130,9 @@ const MSG_PEER_RTT2A: u8 = 0x11;
 const MSG_PEER_RTT2B: u8 = 0x12;
 const MSG_PEER_ABORT: u8 = 0x13;
 const MSG_PEER_PSS_DELTA: u8 = 0x14;
+const MSG_PEER_PSS_CHAL: u8 = 0x15;
+const MSG_PEER_PSS_VERIFY: u8 = 0x16;
+const MSG_PEER_GAMMA_REVEAL: u8 = 0x17;
 const MSG_CLIENT_MINT: u8 = 0x20;
 const MSG_CLIENT_TRANSFER: u8 = 0x21;
 const MSG_CLIENT_QUERY_BALANCE: u8 = 0x22;
@@ -143,6 +147,9 @@ const MSG_DAEMON_ERROR: u8 = 0x3F;
 const ROUND_RTT1: u8 = 1;
 const ROUND_RTT2A: u8 = 2;
 const ROUND_RTT2B: u8 = 3;
+const ROUND_GAMMA_REVEAL: u8 = 4;
+const ROUND_PSS_CHAL: u8 = 5;
+const ROUND_PSS_VERIFY: u8 = 6;
 
 // Reply status codes for `MSG_DAEMON_TX_REPLY`.
 const TX_STATUS_COMMITTED: u8 = 0;
@@ -628,6 +635,9 @@ fn max_payload_for_msg_type(msg_type: u8) -> Result<usize, DistributedMpcError> 
         MSG_PEER_RTT2B => Ok(Rtt2bPayload::BYTE_LEN),
         MSG_PEER_ABORT => Ok(16),
         MSG_PEER_PSS_DELTA => Ok(MAX_FRAME_PAYLOAD_BYTES),
+        MSG_PEER_PSS_CHAL => Ok(PssChalPayload::BYTE_LEN),
+        MSG_PEER_PSS_VERIFY => Ok(PssVerifyPayload::BYTE_LEN),
+        MSG_PEER_GAMMA_REVEAL => Ok(GammaRevealPayload::BYTE_LEN),
         MSG_CLIENT_MINT => Ok(64),
         MSG_CLIENT_TRANSFER => Ok(MAX_CLIENT_PAYLOAD_BYTES),
         MSG_CLIENT_QUERY_BALANCE | MSG_CLIENT_PSS_REFRESH => Ok(32),
@@ -1312,21 +1322,32 @@ impl Drop for ClientShareSubmission {
     }
 }
 
-/// Compact RTT #1 inter-validator payload: `tx_id`, validator `gamma` contribution, and `65`
-/// opening shares (`48` BeaverSquare `d`s + `1` shared `beta` + `16` `alpha_k`s).
+/// Compute a binding 256-bit commitment to a validator's RLC challenge contribution `gamma_contrib`
+/// so no rushing adversary can choose `gamma` after observing peers' RTT #1 openings.
+fn compute_gamma_commit(tx_id: u64, validator_id: usize, gamma_contrib: u128, salt: u128) -> [u8; 32] {
+    let mut pre = [0u8; 8 + 1 + 16 + 16];
+    pre[0..8].copy_from_slice(&tx_id.to_le_bytes());
+    pre[8] = validator_id as u8;
+    pre[9..25].copy_from_slice(&gamma_contrib.to_le_bytes());
+    pre[25..41].copy_from_slice(&salt.to_le_bytes());
+    DefaultFieldSpongeHash256::hash(b"VRNM-DIST-GAMMA-COMMIT", &pre)
+}
+
+/// Compact RTT #1 inter-validator payload: `tx_id`, binding 32-byte commitment to `gamma_contrib`,
+/// and `65` opening shares (`48` BeaverSquare `d`s + `1` shared `beta` + `16` `alpha_k`s).
 struct Rtt1Payload {
     tx_id: u64,
-    gamma_contrib: u128,
+    gamma_commit: [u8; 32],
     openings: [u128; DIST_RTT1_OPENINGS],
 }
 
 impl Rtt1Payload {
-    const BYTE_LEN: usize = 8 + 16 + DIST_RTT1_OPENINGS * 16;
+    const BYTE_LEN: usize = 8 + 32 + DIST_RTT1_OPENINGS * 16;
 
     fn encode(&self) -> Vec<u8> {
         let mut buf = Vec::with_capacity(Self::BYTE_LEN);
         push_u64(&mut buf, self.tx_id);
-        push_u128(&mut buf, self.gamma_contrib);
+        buf.extend_from_slice(&self.gamma_commit);
         for &v in &self.openings {
             push_u128(&mut buf, v);
         }
@@ -1341,17 +1362,152 @@ impl Rtt1Payload {
         }
         let mut off = 0usize;
         let tx_id = read_u64(data, &mut off)?;
-        let gamma_contrib = read_u128(data, &mut off)?;
+        let mut gamma_commit = [0u8; 32];
+        gamma_commit.copy_from_slice(&data[off..off + 32]);
+        off += 32;
         let mut openings = [0u128; DIST_RTT1_OPENINGS];
         for slot in &mut openings {
             *slot = read_u128(data, &mut off)?;
         }
         Ok(Self {
             tx_id,
-            gamma_contrib,
+            gamma_commit,
             openings,
         })
     }
+}
+
+/// Phase-2 reveal payload for commit-then-reveal joint `gamma` coin-flip (eliminates rushing bias).
+struct GammaRevealPayload {
+    tx_id: u64,
+    gamma_contrib: u128,
+    gamma_salt: u128,
+}
+
+impl GammaRevealPayload {
+    const BYTE_LEN: usize = 8 + 16 + 16;
+
+    fn encode(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(Self::BYTE_LEN);
+        push_u64(&mut buf, self.tx_id);
+        push_u128(&mut buf, self.gamma_contrib);
+        push_u128(&mut buf, self.gamma_salt);
+        buf
+    }
+
+    fn decode(data: &[u8]) -> Result<Self, DistributedMpcError> {
+        if data.len() != Self::BYTE_LEN {
+            return Err(DistributedMpcError::ProtocolError(
+                "invalid GAMMA_REVEAL payload length".to_string(),
+            ));
+        }
+        let mut off = 0usize;
+        Ok(Self {
+            tx_id: read_u64(data, &mut off)?,
+            gamma_contrib: read_u128(data, &mut off)?,
+            gamma_salt: read_u128(data, &mut off)?,
+        })
+    }
+}
+
+/// Post-delta joint challenge contribution for PSS zero-polynomial RLC verification.
+struct PssChalPayload {
+    refresh_id: u64,
+    gamma_contrib: u128,
+}
+
+impl PssChalPayload {
+    const BYTE_LEN: usize = 8 + 16;
+
+    fn encode(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(Self::BYTE_LEN);
+        push_u64(&mut buf, self.refresh_id);
+        push_u128(&mut buf, self.gamma_contrib);
+        buf
+    }
+
+    fn decode(data: &[u8]) -> Result<Self, DistributedMpcError> {
+        if data.len() != Self::BYTE_LEN {
+            return Err(DistributedMpcError::ProtocolError(
+                "invalid PSS_CHAL payload length".to_string(),
+            ));
+        }
+        let mut off = 0usize;
+        Ok(Self {
+            refresh_id: read_u64(data, &mut off)?,
+            gamma_contrib: read_u128(data, &mut off)?,
+        })
+    }
+}
+
+/// RLC evaluation vector `[R_0(my_id), R_1(my_id), R_2(my_id), R_3(my_id)]` proving every peer's
+/// PSS delta polynomial satisfies `h(0) == 0` and degree `<= 2` before any balance share mutates.
+struct PssVerifyPayload {
+    refresh_id: u64,
+    rlc_evals: [u128; DIST_NUM_VALIDATORS],
+}
+
+impl PssVerifyPayload {
+    const BYTE_LEN: usize = 8 + DIST_NUM_VALIDATORS * 16;
+
+    fn encode(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(Self::BYTE_LEN);
+        push_u64(&mut buf, self.refresh_id);
+        for &v in &self.rlc_evals {
+            push_u128(&mut buf, v);
+        }
+        buf
+    }
+
+    fn decode(data: &[u8]) -> Result<Self, DistributedMpcError> {
+        if data.len() != Self::BYTE_LEN {
+            return Err(DistributedMpcError::ProtocolError(
+                "invalid PSS_VERIFY payload length".to_string(),
+            ));
+        }
+        let mut off = 0usize;
+        let refresh_id = read_u64(data, &mut off)?;
+        let mut rlc_evals = [0u128; DIST_NUM_VALIDATORS];
+        for slot in &mut rlc_evals {
+            *slot = read_u128(data, &mut off)?;
+        }
+        Ok(Self {
+            refresh_id,
+            rlc_evals,
+        })
+    }
+}
+
+/// Pure verifier for PSS zero-polynomial deltas: checks that for EVERY source validator `src`,
+/// the RLC evaluation across all 4 receivers satisfies degree-2 parity AND `R_src(0) == 0`.
+/// Returns `Err(culprit_src)` identifying the exact corrupt validator if ANY delta inflates balances!
+pub fn verify_pss_deltas_zero_poly(
+    deltas_by_source: &[[Vec<u128>; DIST_NUM_VALIDATORS]; DIST_NUM_VALIDATORS],
+    gamma: u128,
+) -> Result<(), usize> {
+    if gamma == 0 || gamma >= PRIME_P {
+        return Err(0);
+    }
+    for src in 0..DIST_NUM_VALIDATORS {
+        let mut rlc_shares = [0u128; DIST_NUM_VALIDATORS];
+        for recv in 0..DIST_NUM_VALIDATORS {
+            let mut acc = 0u128;
+            let mut power = 1u128;
+            for &d in &deltas_by_source[src][recv] {
+                if d >= PRIME_P {
+                    return Err(src);
+                }
+                acc = add_mod(acc, mul_mod(d, power));
+                power = mul_mod(power, gamma);
+            }
+            rlc_shares[recv] = acc;
+        }
+        match reconstruct_4_verified(&rlc_shares) {
+            Ok(0) => {}
+            _ => return Err(src),
+        }
+    }
+    Ok(())
 }
 
 /// Compact RTT #2a inter-validator payload: `tx_id` + 2 blinding-triple openings `(alpha_z, beta_z)`.
@@ -1435,9 +1591,44 @@ impl Drop for LocalAnonymityBucket {
 
 enum PeerRoundMsg {
     Rtt1(Rtt1Payload),
+    GammaReveal(GammaRevealPayload),
     Rtt2a(Rtt2aPayload),
     Rtt2b(Rtt2bPayload),
+    PssChal(PssChalPayload),
+    PssVerify(PssVerifyPayload),
     Abort(u8),
+}
+
+/// Authorization & anti-abuse policy enforced by each independent [`MpcValidatorDaemon`].
+///
+/// In strict production mode (`DaemonSecurityPolicy::strict`), disables permissionless client
+/// minting and requires `client_id` to own `(bucket_id, slot)` before querying balances or
+/// initiating transfers.
+#[derive(Debug, Clone)]
+pub struct DaemonSecurityPolicy {
+    pub allow_client_mint: bool,
+    pub enforce_slot_ownership: bool,
+    pub slot_owners: HashMap<(usize, usize), usize>,
+}
+
+impl DaemonSecurityPolicy {
+    /// Permissive policy for standalone local tests and throughput benchmarks.
+    pub fn permissive() -> Self {
+        Self {
+            allow_client_mint: true,
+            enforce_slot_ownership: false,
+            slot_owners: HashMap::new(),
+        }
+    }
+
+    /// Strict production security policy: disables client minting and enforces slot ownership.
+    pub fn strict(slot_owners: HashMap<(usize, usize), usize>) -> Self {
+        Self {
+            allow_client_mint: false,
+            enforce_slot_ownership: true,
+            slot_owners,
+        }
+    }
 }
 
 struct RoundMailbox {
@@ -1517,6 +1708,8 @@ struct DaemonInner {
     committed_txs: AtomicU64,
     aborted_txs: AtomicU64,
     shutdown: AtomicBool,
+    security_policy: Mutex<DaemonSecurityPolicy>,
+    spent_tx_ids: Mutex<HashSet<u64>>,
 }
 
 struct PeerOutLink {
@@ -1621,6 +1814,8 @@ impl MpcValidatorDaemon {
             committed_txs: AtomicU64::new(0),
             aborted_txs: AtomicU64::new(0),
             shutdown: AtomicBool::new(false),
+            security_policy: Mutex::new(DaemonSecurityPolicy::permissive()),
+            spent_tx_ids: Mutex::new(HashSet::new()),
         });
 
         let worker_handles = Arc::new(Mutex::new(Vec::<JoinHandle<()>>::new()));
@@ -1742,6 +1937,16 @@ impl MpcValidatorDaemon {
             .lock()
             .expect("bucket lock poisoned");
         Ok(b.shares[slot])
+    }
+
+    /// Update this validator daemon's runtime authorization and ownership security policy.
+    pub fn set_security_policy(&self, policy: DaemonSecurityPolicy) {
+        let mut guard = self
+            .inner
+            .security_policy
+            .lock()
+            .expect("security_policy poisoned");
+        *guard = policy;
     }
 
     /// Cleanly stop this validator daemon, close peer links, wake waiters, and join all threads.
@@ -2011,6 +2216,42 @@ fn run_peer_reader_loop(mut stream: TcpStream, inner: Arc<DaemonInner>, peer_id:
                 if let Ok(msg) = Rtt1Payload::decode(&payload) {
                     let tx_id = msg.tx_id;
                     deposit_peer_round_msg(&inner, tx_id, ROUND_RTT1, peer_id, PeerRoundMsg::Rtt1(msg));
+                }
+            }
+            MSG_PEER_GAMMA_REVEAL => {
+                if let Ok(msg) = GammaRevealPayload::decode(&payload) {
+                    let tx_id = msg.tx_id;
+                    deposit_peer_round_msg(
+                        &inner,
+                        tx_id,
+                        ROUND_GAMMA_REVEAL,
+                        peer_id,
+                        PeerRoundMsg::GammaReveal(msg),
+                    );
+                }
+            }
+            MSG_PEER_PSS_CHAL => {
+                if let Ok(msg) = PssChalPayload::decode(&payload) {
+                    let refresh_id = msg.refresh_id;
+                    deposit_peer_round_msg(
+                        &inner,
+                        refresh_id,
+                        ROUND_PSS_CHAL,
+                        peer_id,
+                        PeerRoundMsg::PssChal(msg),
+                    );
+                }
+            }
+            MSG_PEER_PSS_VERIFY => {
+                if let Ok(msg) = PssVerifyPayload::decode(&payload) {
+                    let refresh_id = msg.refresh_id;
+                    deposit_peer_round_msg(
+                        &inner,
+                        refresh_id,
+                        ROUND_PSS_VERIFY,
+                        peer_id,
+                        PeerRoundMsg::PssVerify(msg),
+                    );
                 }
             }
             MSG_PEER_RTT2A => {
@@ -2287,6 +2528,22 @@ fn handle_client_mint(
     client_id: usize,
     payload: &[u8],
 ) -> Result<(), DistributedMpcError> {
+    {
+        let policy = inner
+            .security_policy
+            .lock()
+            .expect("security_policy poisoned");
+        if !policy.allow_client_mint {
+            return send_client_error(
+                stream,
+                inner,
+                client_id,
+                &DistributedMpcError::ProtocolError(
+                    "client mint disabled by daemon security policy".to_string(),
+                ),
+            );
+        }
+    }
     let mut off = 0usize;
     let bucket_id = read_u32(payload, &mut off)? as usize;
     let slot = read_u8(payload, &mut off)? as usize;
@@ -2358,6 +2615,24 @@ fn handle_client_query_balance(
             &DistributedMpcError::InvalidSlot { slot },
         );
     }
+    {
+        let policy = inner
+            .security_policy
+            .lock()
+            .expect("security_policy poisoned");
+        if policy.enforce_slot_ownership
+            && policy.slot_owners.get(&(bucket_id, slot)) != Some(&client_id)
+        {
+            return send_client_error(
+                stream,
+                inner,
+                client_id,
+                &DistributedMpcError::ProtocolError(
+                    "unauthorized balance query for non-owned slot".to_string(),
+                ),
+            );
+        }
+    }
     let share_i = {
         let bucket = inner.buckets[bucket_id]
             .lock()
@@ -2382,6 +2657,43 @@ fn handle_client_transfer(
 ) -> Result<(), DistributedMpcError> {
     let sub = ClientShareSubmission::decode(payload)?;
     let tx_id = sub.tx_id;
+
+    // Enforce slot ownership policy when enabled (blocks unauthorized cross-slot drains).
+    {
+        let policy = inner
+            .security_policy
+            .lock()
+            .expect("security_policy poisoned");
+        if policy.enforce_slot_ownership
+            && policy.slot_owners.get(&(sub.bucket_id, sub.sender_slot)) != Some(&client_id)
+        {
+            inner.aborted_txs.fetch_add(1, Ordering::AcqRel);
+            let err = DistributedMpcError::ProtocolError(
+                "unauthorized transfer for non-owned sender slot".to_string(),
+            );
+            let (code, residual) = err_to_status_code(&err);
+            let mut reply = Vec::with_capacity(25);
+            push_u64(&mut reply, tx_id);
+            reply.push(code);
+            push_u128(&mut reply, residual);
+            return send_client_reply(stream, inner, client_id, MSG_DAEMON_TX_REPLY, &reply);
+        }
+    }
+
+    // Strict anti-replay guard on `tx_id` (defense-in-depth alongside single-use Beaver slots).
+    {
+        let mut spent = inner.spent_tx_ids.lock().expect("spent_tx_ids poisoned");
+        if !spent.insert(tx_id) {
+            inner.aborted_txs.fetch_add(1, Ordering::AcqRel);
+            let err = DistributedMpcError::BeaverAlreadyConsumed { tx_id };
+            let (code, residual) = err_to_status_code(&err);
+            let mut reply = Vec::with_capacity(25);
+            push_u64(&mut reply, tx_id);
+            reply.push(code);
+            push_u128(&mut reply, residual);
+            return send_client_reply(stream, inner, client_id, MSG_DAEMON_TX_REPLY, &reply);
+        }
+    }
 
     let result = execute_daemon_transfer(inner, &sub);
     match result {
@@ -2494,11 +2806,13 @@ fn execute_daemon_transfer(
     }
 
     let my_gamma_contrib = random_field_elem_fast();
+    let my_gamma_salt = random_field_elem_fast();
+    let my_gamma_commit = compute_gamma_commit(tx_id, my_id, my_gamma_contrib, my_gamma_salt);
 
-    // ---- Network RTT #1: single compact OTP+MAC binary packet to all 3 peers ----
+    // ---- Network RTT #1: single compact OTP+MAC binary packet with COMMITTED `gamma` ----
     let rtt1_pkt = Rtt1Payload {
         tx_id,
-        gamma_contrib: my_gamma_contrib,
+        gamma_commit: my_gamma_commit,
         openings: my_rtt1,
     };
     let mut rtt1_bytes = rtt1_pkt.encode();
@@ -2507,11 +2821,11 @@ fn execute_daemon_transfer(
 
     let mut rtt1_mb = wait_for_peer_round(inner, tx_id, ROUND_RTT1)?;
 
-    // Assemble all 4 validators' RTT #1 opening shares and gamma contributions.
+    // Assemble all 4 validators' RTT #1 opening shares and binding gamma commitments.
     let mut all_rtt1 = [[0u128; DIST_RTT1_OPENINGS]; DIST_NUM_VALIDATORS];
-    let mut gamma_contribs = [0u128; DIST_NUM_VALIDATORS];
+    let mut gamma_commits = [[0u8; 32]; DIST_NUM_VALIDATORS];
     all_rtt1[my_id] = my_rtt1;
-    gamma_contribs[my_id] = my_gamma_contrib;
+    gamma_commits[my_id] = my_gamma_commit;
 
     for peer_id in 0..DIST_NUM_VALIDATORS {
         if peer_id == my_id {
@@ -2519,19 +2833,59 @@ fn execute_daemon_transfer(
         }
         match rtt1_mb.received[peer_id].take() {
             Some(PeerRoundMsg::Rtt1(p)) => {
-                if p.gamma_contrib >= PRIME_P {
-                    zeroize_u128(&mut v_i);
-                    zeroize_u128(&mut r_i);
-                    return Err(DistributedMpcError::FieldElementOutOfRange);
-                }
                 all_rtt1[peer_id] = p.openings;
-                gamma_contribs[peer_id] = p.gamma_contrib;
+                gamma_commits[peer_id] = p.gamma_commit;
             }
             _ => {
                 zeroize_u128(&mut v_i);
                 zeroize_u128(&mut r_i);
                 return Err(DistributedMpcError::ProtocolError(
                     "missing peer RTT1 message".to_string(),
+                ));
+            }
+        }
+    }
+
+    // ---- Network RTT #1b: Commit-then-reveal `gamma` coin-flip (eliminates rushing bias!) ----
+    let reveal_pkt = GammaRevealPayload {
+        tx_id,
+        gamma_contrib: my_gamma_contrib,
+        gamma_salt: my_gamma_salt,
+    };
+    let mut reveal_bytes = reveal_pkt.encode();
+    broadcast_to_peers(inner, MSG_PEER_GAMMA_REVEAL, &reveal_bytes)?;
+    zeroize_slice(&mut reveal_bytes);
+
+    let mut reveal_mb = wait_for_peer_round(inner, tx_id, ROUND_GAMMA_REVEAL)?;
+    let mut gamma_contribs = [0u128; DIST_NUM_VALIDATORS];
+    gamma_contribs[my_id] = my_gamma_contrib;
+
+    for peer_id in 0..DIST_NUM_VALIDATORS {
+        if peer_id == my_id {
+            continue;
+        }
+        match reveal_mb.received[peer_id].take() {
+            Some(PeerRoundMsg::GammaReveal(p)) => {
+                if p.gamma_contrib >= PRIME_P || p.gamma_salt >= PRIME_P {
+                    zeroize_u128(&mut v_i);
+                    zeroize_u128(&mut r_i);
+                    return Err(DistributedMpcError::FieldElementOutOfRange);
+                }
+                let expected = compute_gamma_commit(tx_id, peer_id, p.gamma_contrib, p.gamma_salt);
+                if expected != gamma_commits[peer_id] {
+                    zeroize_u128(&mut v_i);
+                    zeroize_u128(&mut r_i);
+                    return Err(DistributedMpcError::ProtocolError(format!(
+                        "validator {peer_id} violated gamma commitment opening"
+                    )));
+                }
+                gamma_contribs[peer_id] = p.gamma_contrib;
+            }
+            _ => {
+                zeroize_u128(&mut v_i);
+                zeroize_u128(&mut r_i);
+                return Err(DistributedMpcError::ProtocolError(
+                    "missing peer GAMMA_REVEAL message".to_string(),
                 ));
             }
         }
@@ -2841,7 +3195,114 @@ fn handle_client_pss_refresh(
         }
     };
 
-    // Apply all 4 zero-polynomial deltas atomically to every local balance share.
+    // ---- PSS Zero-Polynomial Verification (prevents silent inflation by even 1 corrupt peer!) ----
+    // Step 1: Exchange post-delta random challenge contributions `gamma_pss_i` AFTER all deltas
+    // are frozen in `mb` so no peer can tailor malicious deltas to `gamma_pss`.
+    let my_pss_gamma = random_field_elem_fast();
+    let chal_pkt = PssChalPayload {
+        refresh_id,
+        gamma_contrib: my_pss_gamma,
+    };
+    let mut chal_bytes = chal_pkt.encode();
+    broadcast_to_peers(inner, MSG_PEER_PSS_CHAL, &chal_bytes)?;
+    zeroize_slice(&mut chal_bytes);
+
+    let mut chal_mb = wait_for_peer_round(inner, refresh_id, ROUND_PSS_CHAL)?;
+    let mut pss_gamma = my_pss_gamma;
+    for peer_id in 0..DIST_NUM_VALIDATORS {
+        if peer_id == my_id {
+            continue;
+        }
+        match chal_mb.received[peer_id].take() {
+            Some(PeerRoundMsg::PssChal(p)) if p.gamma_contrib < PRIME_P => {
+                pss_gamma = add_mod(pss_gamma, p.gamma_contrib);
+            }
+            _ => {
+                zeroize_u128_slice(&mut my_self_deltas);
+                return send_client_error(
+                    stream,
+                    inner,
+                    client_id,
+                    &DistributedMpcError::ProtocolError("missing peer PSS_CHAL".to_string()),
+                );
+            }
+        }
+    }
+    if pss_gamma == 0 {
+        pss_gamma = 1;
+    }
+
+    // Step 2: Evaluate RLC `R_src(my_id) = sum_a pss_gamma^a * delta_{src->my_id}[a]` for all 4 sources.
+    let mut my_rlc_evals = [0u128; DIST_NUM_VALIDATORS];
+    for src in 0..DIST_NUM_VALIDATORS {
+        let vec_ref: &[u128] = if src == my_id {
+            &my_self_deltas
+        } else {
+            mb.deltas[src].as_deref().unwrap_or(&[])
+        };
+        let mut acc = 0u128;
+        let mut power = 1u128;
+        for &d in vec_ref {
+            acc = add_mod(acc, mul_mod(d, power));
+            power = mul_mod(power, pss_gamma);
+        }
+        my_rlc_evals[src] = acc;
+    }
+
+    let verify_pkt = PssVerifyPayload {
+        refresh_id,
+        rlc_evals: my_rlc_evals,
+    };
+    let mut verify_bytes = verify_pkt.encode();
+    broadcast_to_peers(inner, MSG_PEER_PSS_VERIFY, &verify_bytes)?;
+    zeroize_slice(&mut verify_bytes);
+
+    let mut verify_mb = wait_for_peer_round(inner, refresh_id, ROUND_PSS_VERIFY)?;
+    let mut all_rlc_evals = [[0u128; DIST_NUM_VALIDATORS]; DIST_NUM_VALIDATORS];
+    all_rlc_evals[my_id] = my_rlc_evals;
+    for peer_id in 0..DIST_NUM_VALIDATORS {
+        if peer_id == my_id {
+            continue;
+        }
+        match verify_mb.received[peer_id].take() {
+            Some(PeerRoundMsg::PssVerify(p)) => {
+                all_rlc_evals[peer_id] = p.rlc_evals;
+            }
+            _ => {
+                zeroize_u128_slice(&mut my_self_deltas);
+                return send_client_error(
+                    stream,
+                    inner,
+                    client_id,
+                    &DistributedMpcError::ProtocolError("missing peer PSS_VERIFY".to_string()),
+                );
+            }
+        }
+    }
+
+    // Step 3: Verify degree-2 parity AND `R_src(0) == 0` for EVERY source validator before mutating state!
+    for src in 0..DIST_NUM_VALIDATORS {
+        let shares = [
+            all_rlc_evals[0][src],
+            all_rlc_evals[1][src],
+            all_rlc_evals[2][src],
+            all_rlc_evals[3][src],
+        ];
+        match reconstruct_4_verified(&shares) {
+            Ok(0) => {}
+            _ => {
+                zeroize_u128_slice(&mut my_self_deltas);
+                return send_client_error(
+                    stream,
+                    inner,
+                    client_id,
+                    &DistributedMpcError::InconsistentShares,
+                );
+            }
+        }
+    }
+
+    // Apply all 4 verified zero-polynomial deltas atomically to every local balance share.
     for b_idx in 0..inner.num_buckets {
         for slot in 0..DIST_BUCKET_SIZE {
             let acc_idx = b_idx * DIST_BUCKET_SIZE + slot;
@@ -3573,10 +4034,15 @@ impl DistributedMpcCluster {
         let banks = [bank0, bank1, bank2, bank3];
 
         // Provision 12 directional pairwise inter-validator OTP+MAC tapes (i -> j for i != j).
-        let peer_mac_keys = 64 + config.beaver_tx_capacity * 4 + 32;
-        let peer_pad_bytes = 4096
-            + config.beaver_tx_capacity * (Rtt1Payload::BYTE_LEN + Rtt2aPayload::BYTE_LEN + Rtt2bPayload::BYTE_LEN + 64)
-            + 32 * (config.num_buckets * DIST_BUCKET_SIZE * 16 + 64);
+        let peer_mac_keys = 128 + config.beaver_tx_capacity * 5 + 96;
+        let peer_pad_bytes = 8192
+            + config.beaver_tx_capacity
+                * (Rtt1Payload::BYTE_LEN
+                    + GammaRevealPayload::BYTE_LEN
+                    + Rtt2aPayload::BYTE_LEN
+                    + Rtt2bPayload::BYTE_LEN
+                    + 64)
+            + 32 * (config.num_buckets * DIST_BUCKET_SIZE * 16 + 256);
 
         let mut peer_out: [[Option<OtpPadTape>; DIST_NUM_VALIDATORS]; DIST_NUM_VALIDATORS] =
             std::array::from_fn(|_| [None, None, None, None]);
@@ -3703,6 +4169,13 @@ impl DistributedMpcCluster {
     /// Access all 4 independent [`MpcValidatorDaemon`]s.
     pub fn daemons(&self) -> &[MpcValidatorDaemon; DIST_NUM_VALIDATORS] {
         &self.daemons
+    }
+
+    /// Apply a runtime [`DaemonSecurityPolicy`] across all 4 validator daemons.
+    pub fn set_security_policy(&self, policy: DaemonSecurityPolicy) {
+        for d in &self.daemons {
+            d.set_security_policy(policy.clone());
+        }
     }
 
     /// Access a single validator daemon by ID (`0..4`).
@@ -4518,6 +4991,69 @@ mod tests {
         assert_eq!(client.query_balance(0, 3).unwrap(), 250);
 
         drop(stalled_stream);
+        cluster.stop_all();
+    }
+
+    #[test]
+    fn test_pss_zero_poly_catches_1_corrupt_validator_and_strict_policy_blocks_unauthorized_ops() {
+        // 1. PSS zero-polynomial verifier catches even ONE corrupt validator injecting +1 inflation!
+        let total_accounts = 16usize;
+        let make_deltas = |corrupt_src: Option<usize>| {
+            let mut by_src: [[Vec<u128>; DIST_NUM_VALIDATORS]; DIST_NUM_VALIDATORS] =
+                std::array::from_fn(|_| std::array::from_fn(|_| Vec::with_capacity(total_accounts)));
+            for src in 0..DIST_NUM_VALIDATORS {
+                for acc in 0..total_accounts {
+                    let c0 = if corrupt_src == Some(src) && acc == 5 {
+                        1_000_000u128 // silent balance inflation attempt!
+                    } else {
+                        0u128
+                    };
+                    let evals = eval_poly_3_of_4(
+                        c0,
+                        random_field_elem_fast(),
+                        random_field_elem_fast(),
+                    );
+                    for recv in 0..DIST_NUM_VALIDATORS {
+                        by_src[src][recv].push(evals[recv]);
+                    }
+                }
+            }
+            by_src
+        };
+
+        let gamma = random_nonzero_field_elem_fast();
+        assert!(verify_pss_deltas_zero_poly(&make_deltas(None), gamma).is_ok());
+        assert_eq!(verify_pss_deltas_zero_poly(&make_deltas(Some(2)), gamma), Err(2));
+
+        // 2. Live TCP cluster under strict DaemonSecurityPolicy rejects unauthorized mint,
+        //    unauthorized balance query, and unauthorized transfer from non-owned slots!
+        let config = DistributedClusterConfig {
+            num_buckets: 1,
+            beaver_tx_capacity: 8,
+            num_clients: 3,
+            io_timeout: Duration::from_secs(2),
+        };
+        let (cluster, mut clients) = DistributedMpcCluster::spawn(config).unwrap();
+
+        // Seed slot 0 under initial setup, then lock down to strict production security policy.
+        clients[0].mint_split_shares(0, 0, 1_000).unwrap();
+        let mut owners = HashMap::new();
+        owners.insert((0usize, 0usize), 0usize); // slot 0 belongs strictly to client 0
+        owners.insert((0usize, 1usize), 1usize); // slot 1 belongs strictly to client 1
+        cluster.set_security_policy(DaemonSecurityPolicy::strict(owners));
+
+        // Unauthorized attacker (Client 2) CANNOT mint, query Client 0, or spend Client 0's slot!
+        assert!(clients[2].mint_split_shares(0, 1, 500).is_err());
+        assert!(clients[2].query_balance(0, 0).is_err());
+        assert!(clients[2].send_shielded(0, 0, 1_000, 1, 500).is_err());
+
+        // Legitimate owners (Client 0 -> Client 1) can still query and spend cleanly!
+        assert_eq!(clients[0].query_balance(0, 0).unwrap(), 1_000);
+        let rcpt = clients[0].send_shielded(0, 0, 1_000, 1, 400).unwrap();
+        assert_eq!(rcpt.committed_validators, 4);
+        assert_eq!(clients[0].query_balance(0, 0).unwrap(), 600);
+        assert_eq!(clients[1].query_balance(0, 1).unwrap(), 400);
+
         cluster.stop_all();
     }
 }

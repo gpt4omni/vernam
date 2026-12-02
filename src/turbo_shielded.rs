@@ -3198,6 +3198,19 @@ impl TurboShieldedCluster {
                 }
             }
         } else {
+            // Cross-bucket supply upper-bound safety: prevent pushing any recipient slot above
+            // `2^16 - 1` (which would lock funds under 16-bit remainder proofs) without leaking `v`.
+            let max_val = (1u128 << TURBO_RANGE_BITS) - 1;
+            let combined_upper = self.bucket_minted[req.sender_bucket]
+                .checked_add(self.bucket_minted[req.recipient_bucket])
+                .ok_or(TurboShieldedError::InvalidParameters(
+                    "cross-bucket supply bound overflow",
+                ))?;
+            if combined_upper > max_val {
+                return Err(TurboShieldedError::InvalidParameters(
+                    "cross-bucket transfer could exceed safe 2^16 - 1 recipient bucket cap",
+                ));
+            }
             let mut staged_src = self.buckets[req.sender_bucket].balances;
             let mut staged_dst = self.buckets[req.recipient_bucket].balances;
             let res = execute_symmetric_blinded_transfer_in_buckets(
@@ -3213,6 +3226,7 @@ impl TurboShieldedCluster {
                 Ok(()) => {
                     self.buckets[req.sender_bucket].balances = staged_src;
                     self.buckets[req.recipient_bucket].balances = staged_dst;
+                    self.bucket_minted[req.recipient_bucket] = combined_upper;
                     zeroize_share4_slice(&mut staged_src);
                     zeroize_share4_slice(&mut staged_dst);
                     Ok(())

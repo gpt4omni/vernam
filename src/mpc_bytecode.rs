@@ -18,9 +18,11 @@
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::field::{
-    PRIME_P, add_mod, ct_eq_16, mul_mod, random_field_elem, reduce, zeroize_slice, zeroize_u128,
+    PRIME_P, add_mod, ct_eq_16, mul_mod, random_field_elem, random_nonzero_field_elem, reduce,
+    zeroize_slice, zeroize_u128,
 };
 
 /// Maximum number of virtual registers (`r0..=r255`).
@@ -106,6 +108,10 @@ pub enum BytecodeError {
     UnsupportedVersion(u16),
     /// Constant-time 128-bit Carter-Wegman MAC verification failed.
     MacVerificationFailed,
+    /// Attempted to reuse a single-use Carter-Wegman bytecode MAC key to sign a second payload.
+    MacKeyReused,
+    /// Non-canonical or zero `r` scalar in a Carter-Wegman key.
+    InvalidMacKey,
     /// Truncated wire buffer.
     UnexpectedEof,
     /// Unknown opcode tag byte in wire stream.
@@ -160,6 +166,15 @@ impl fmt::Display for BytecodeError {
             BytecodeError::MacVerificationFailed => {
                 write!(f, "Carter-Wegman bytecode MAC verification failed")
             }
+            BytecodeError::MacKeyReused => {
+                write!(
+                    f,
+                    "single-use Carter-Wegman bytecode MAC key was already consumed for signing"
+                )
+            }
+            BytecodeError::InvalidMacKey => {
+                write!(f, "invalid Carter-Wegman bytecode MAC key (r == 0 or >= PRIME_P)")
+            }
             BytecodeError::UnexpectedEof => write!(f, "unexpected end of bytecode stream"),
             BytecodeError::UnknownOpcode { op_index, tag } => {
                 write!(
@@ -181,42 +196,45 @@ impl Error for BytecodeError {}
 
 /// One-time 128-bit Carter-Wegman MAC key `(r, s)` over `F_(2^127 - 1)` for bytecode packets.
 ///
+/// Enforces single-use signing discipline via an atomic consumption flag (`sign_used`) so a key
+/// can NEVER sign two different bytecode payloads (preventing algebraic `(r, s)` recovery). For
+/// compile-time move-only single-use enforcement, use [`OneTimeBytecodeMacKey`].
 /// Redacts secret key material in `Debug` and volatile-zeroizes both scalars on `Drop`.
 pub struct BytecodeMacKey {
     r: u128,
     s: u128,
+    sign_used: AtomicBool,
 }
 
 impl BytecodeMacKey {
-    /// Generate a fresh uniform random key `(r, s)` in `F_(2^127 - 1)` from OS entropy.
+    /// Generate a fresh uniform random key `(r, s)` (`r != 0`) in `F_(2^127 - 1)` from OS entropy.
     pub fn generate() -> Self {
         Self {
-            r: random_field_elem(),
+            r: random_nonzero_field_elem(),
             s: random_field_elem(),
+            sign_used: AtomicBool::new(false),
         }
     }
 
     /// Construct a key from raw scalars, canonically reducing both into `[0, PRIME_P)`.
     pub const fn from_raw(r: u128, s: u128) -> Self {
+        let rr = reduce(r);
         Self {
-            r: reduce(r),
+            r: if rr == 0 { 1 } else { rr },
             s: reduce(s),
+            sign_used: AtomicBool::new(false),
         }
     }
 
-    /// Compute a prefix-collision-free 128-bit Carter-Wegman MAC over `payload`.
-    ///
-    /// Polynomial construction over `F_(2^127 - 1)`:
-    /// 1. Seed accumulator with domain separator `DOMAIN_BYTECODE_MAC * r`.
-    /// 2. Split `payload` into 15-byte chunks; append a `0x01` sentinel byte at `chunk.len()`
-    ///    so every chunk maps injectively into `[1, 2^121) < PRIME_P`.
-    /// 3. Fold an explicit tagged byte-length block `(payload.len() | 2^120) < PRIME_P` to
-    ///    prevent any prefix or extension collisions.
-    /// 4. Mask with one-time scalar `s`: `tag = (acc + s) mod PRIME_P`.
-    pub fn compute_tag(&self, payload: &[u8]) -> [u8; MAC_TAG_BYTES] {
-        let r = self.r;
-        let s = self.s;
+    /// Atomically claim single-use signing permission (returns `Err(MacKeyReused)` on reuse).
+    fn claim_sign_once(&self) -> Result<(), BytecodeError> {
+        self.sign_used
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| ())
+            .map_err(|_| BytecodeError::MacKeyReused)
+    }
 
+    fn eval_tag_raw(r: u128, s: u128, payload: &[u8]) -> [u8; MAC_TAG_BYTES] {
         let mut acc = mul_mod(DOMAIN_BYTECODE_MAC, r);
         let mut buf = [0u8; 16];
 
@@ -239,12 +257,77 @@ impl BytecodeMacKey {
         tag_val.to_be_bytes()
     }
 
+    /// Compute a prefix-collision-free 128-bit Carter-Wegman MAC over `payload`.
+    pub fn compute_tag(&self, payload: &[u8]) -> [u8; MAC_TAG_BYTES] {
+        Self::eval_tag_raw(self.r, self.s, payload)
+    }
+
     /// Verify a 128-bit CW-MAC tag in constant time via `crate::field::ct_eq_16`.
     pub fn verify_tag(&self, payload: &[u8], tag: &[u8; MAC_TAG_BYTES]) -> bool {
-        let mut expected = self.compute_tag(payload);
+        let mut expected = Self::eval_tag_raw(self.r, self.s, payload);
         let ok = ct_eq_16(&expected, tag);
         zeroize_slice(&mut expected);
         ok
+    }
+}
+
+/// Strictly move-only compile-time single-use Carter-Wegman MAC key `(r, s)` over `F_(2^127 - 1)`.
+///
+/// Implements neither `Copy` nor `Clone`; `compute_tag(self, ...)` and `verify_tag(self, ...)`
+/// consume and volatile-zeroize the key on first use, making Carter-Wegman key reuse impossible
+/// at compile time.
+pub struct OneTimeBytecodeMacKey {
+    r: u128,
+    s: u128,
+}
+
+impl OneTimeBytecodeMacKey {
+    /// Generate a matched `(signer_key, verifier_key)` pair from OS entropy (`r != 0`).
+    pub fn generate_pair() -> (Self, Self) {
+        let mut r = random_nonzero_field_elem();
+        let mut s = random_field_elem();
+        let signer = Self { r, s };
+        let verifier = Self { r, s };
+        zeroize_u128(&mut r);
+        zeroize_u128(&mut s);
+        (signer, verifier)
+    }
+
+    /// Construct from validated canonical scalars (`1 <= r < PRIME_P`, `0 <= s < PRIME_P`).
+    pub const fn from_raw(r: u128, s: u128) -> Result<Self, BytecodeError> {
+        if r == 0 || r >= PRIME_P || s >= PRIME_P {
+            return Err(BytecodeError::InvalidMacKey);
+        }
+        Ok(Self { r, s })
+    }
+
+    /// Authenticate `payload`, consuming and scrubbing this one-time key.
+    pub fn compute_tag(self, payload: &[u8]) -> [u8; MAC_TAG_BYTES] {
+        BytecodeMacKey::eval_tag_raw(self.r, self.s, payload)
+    }
+
+    /// Verify `tag` over `payload` in constant time, consuming and scrubbing this one-time key.
+    pub fn verify_tag(self, payload: &[u8], tag: &[u8; MAC_TAG_BYTES]) -> bool {
+        let mut expected = BytecodeMacKey::eval_tag_raw(self.r, self.s, payload);
+        let ok = ct_eq_16(&expected, tag);
+        zeroize_slice(&mut expected);
+        ok
+    }
+}
+
+impl fmt::Debug for OneTimeBytecodeMacKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OneTimeBytecodeMacKey")
+            .field("r", &"<REDACTED>")
+            .field("s", &"<REDACTED>")
+            .finish()
+    }
+}
+
+impl Drop for OneTimeBytecodeMacKey {
+    fn drop(&mut self) {
+        zeroize_u128(&mut self.r);
+        zeroize_u128(&mut self.s);
     }
 }
 
@@ -1042,9 +1125,36 @@ pub fn encode_authenticated(
         });
     }
 
+    key.claim_sign_once()?;
     let tag = key.compute_tag(&out);
     out.extend_from_slice(&tag);
     Ok(out)
+}
+
+/// Encode a `CompiledCircuit` using a strictly compile-time move-only [`OneTimeBytecodeMacKey`]
+/// (consumed and zeroized immediately upon signing).
+pub fn encode_authenticated_once(
+    circuit: &CompiledCircuit,
+    key: OneTimeBytecodeMacKey,
+) -> Result<Vec<u8>, BytecodeError> {
+    let raw_key = BytecodeMacKey::from_raw(key.r, key.s);
+    let mut bytes = encode_authenticated(circuit, &raw_key)?;
+    // Re-tag using `key` by value so move-only semantics scrub `key` immediately.
+    let payload_len = bytes.len() - MAC_TAG_BYTES;
+    let tag = key.compute_tag(&bytes[..payload_len]);
+    bytes[payload_len..].copy_from_slice(&tag);
+    Ok(bytes)
+}
+
+/// Decode and verify an authenticated bytecode packet using a strictly move-only
+/// [`OneTimeBytecodeMacKey`] (consumed and zeroized immediately upon verification).
+pub fn decode_authenticated_once(
+    bytes: &[u8],
+    key: OneTimeBytecodeMacKey,
+) -> Result<CompiledCircuit, BytecodeError> {
+    let raw_key = BytecodeMacKey::from_raw(key.r, key.s);
+    drop(key);
+    decode_authenticated(bytes, &raw_key)
 }
 
 struct WireReader<'a> {
@@ -1328,9 +1438,23 @@ mod tests {
         assert_eq!(recompiled, compiled);
         assert_eq!(disassemble_vca(&recompiled), disassembled);
 
-        // Re-encoding with the same key yields bit-identical wire bytes.
-        let wire2 = encode_authenticated(&recompiled, &key).expect("re-encode must succeed");
-        assert_eq!(wire2, wire);
+        // Re-encoding with the SAME key MUST be rejected to prevent Carter-Wegman key recovery!
+        assert_eq!(
+            encode_authenticated(&recompiled, &key),
+            Err(BytecodeError::MacKeyReused)
+        );
+
+        // Compile-time move-only OneTimeBytecodeMacKey roundtrip + key reuse prevention.
+        let (ot_sign, ot_verify) = OneTimeBytecodeMacKey::generate_pair();
+        let ot_wire = encode_authenticated_once(&recompiled, ot_sign)
+            .expect("one-time encode must succeed");
+        let ot_decoded = decode_authenticated_once(&ot_wire, ot_verify)
+            .expect("one-time decode must succeed");
+        assert_eq!(ot_decoded, compiled);
+        assert_eq!(
+            OneTimeBytecodeMacKey::from_raw(0, 1).unwrap_err(),
+            BytecodeError::InvalidMacKey
+        );
     }
 
     #[test]

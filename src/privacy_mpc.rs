@@ -1169,13 +1169,19 @@ impl ShardedPrivateLedger {
     /// Restore verified canonical Shamir shares for `(bucket_id, slot)` from crash-safe storage.
     ///
     /// Rejects out-of-bounds indices, wrong share counts, non-canonical `>= PRIME_P` elements,
-    /// and shares that fail Lagrange degree-consistency verification.
+    /// shares that fail Lagrange degree-consistency verification, and restorations that would
+    /// exceed the safe `2^bit_width - 1` ledger supply cap. Synchronizes `total_minted` accurately.
     pub fn restore_slot_shares(
         &mut self,
         bucket_id: usize,
         slot: usize,
         shares: &[u128],
     ) -> Result<(), MpcError> {
+        let max_val = if self.bit_width == 64 {
+            u64::MAX as u128
+        } else {
+            (1u128 << self.bit_width) - 1
+        };
         let bucket = self
             .buckets
             .get_mut(bucket_id)
@@ -1193,8 +1199,25 @@ impl ShardedPrivateLedger {
                 "restored Shamir share >= PRIME_P",
             ));
         }
-        self.cache.verify_shares(shares)?;
+        let new_bal = self.cache.reconstruct_and_verify(shares)?;
+        if new_bal > max_val {
+            return Err(MpcError::InvalidParameters(
+                "restored slot balance exceeds 2^bit_width - 1",
+            ));
+        }
+        let old_bal = self.cache.reconstruct_and_verify(&bucket.balances[slot])?;
+        let next_total = self
+            .total_minted
+            .saturating_sub(old_bal)
+            .checked_add(new_bal)
+            .ok_or(MpcError::InvalidParameters("restored total_minted overflow"))?;
+        if next_total > max_val {
+            return Err(MpcError::InvalidParameters(
+                "restored ledger supply exceeds safe 2^bit_width - 1 cap",
+            ));
+        }
         bucket.balances[slot] = shares.to_vec();
+        self.total_minted = next_total;
         Ok(())
     }
 
@@ -1229,7 +1252,8 @@ impl ShardedPrivateLedger {
     }
 
     /// Number of Beaver triples consumed by a single confidential transfer
-    /// (`2*W + 2*K + 1`, including 1 blinding triple for `[rho] * [B_sender - v - r]`).
+    /// (`2*W + 2*K + 1`, folding ALL `2*W + K + 2` range, balance, and selector checks into ONE
+    /// blinded `[rho * Z]` Schwartz-Zippel RLC so ZERO unblinded residuals are ever opened).
     #[inline]
     pub fn triples_per_transfer(&self) -> usize {
         2 * self.bit_width + 2 * self.bucket_size + 1
@@ -1329,23 +1353,52 @@ impl ShardedPrivateLedger {
         self.cache.reconstruct_and_verify(shares)
     }
 
-    /// Verify a single bit-share vector `b` satisfies `b * (b - 1) == 0` in MPC without
-    /// revealing `b`.
-    fn verify_bit_share(
+    /// Compute the secret-shared Boolean check `[b * (b - 1)]` WITHOUT opening it unblinded.
+    fn compute_bit_check_shares(
         &self,
         bit_shares: &[u128],
         pool: &mut BeaverPool,
-        fail_err: MpcError,
-    ) -> Result<(), MpcError> {
+    ) -> Result<Vec<u128>, MpcError> {
         let mut bit_minus_one = mpc_sub_const(bit_shares, 1)?;
         let triple = pool.pop()?;
         let prod_res = mpc_mul(bit_shares, &bit_minus_one, triple, &self.cache);
         zeroize_u128_slice(&mut bit_minus_one);
-        let mut prod = prod_res?;
-        let opened = self.cache.reconstruct_and_verify(&prod);
-        zeroize_u128_slice(&mut prod);
-        let val = opened?;
-        if val != 0 {
+        prod_res
+    }
+
+    /// Fold a slice of secret-shared zero-residuals into a Schwartz-Zippel RLC `[Z]` and verify
+    /// `[rho * Z] == 0` under a fresh uniform non-zero blinder `[rho]` (leaks 0 bits on failure).
+    fn verify_blinded_rlc_group(
+        &self,
+        residuals: &[Vec<u128>],
+        pool: &mut BeaverPool,
+        fail_err: MpcError,
+    ) -> Result<(), MpcError> {
+        let n = self.cache.num_validators();
+        let mut gamma = random_nonzero_field_elem();
+        let mut power = 1u128;
+        let mut z = vec![0u128; n];
+        for r_vec in residuals {
+            for (acc, &r) in z.iter_mut().zip(r_vec.iter()) {
+                *acc = add_mod(*acc, mul_mod(r, power));
+            }
+            power = mul_mod(power, gamma);
+        }
+        zeroize_u128(&mut gamma);
+        zeroize_u128(&mut power);
+
+        let mut rho = random_nonzero_field_elem();
+        let rho_res = split_secret(rho, self.cache.threshold(), n);
+        zeroize_u128(&mut rho);
+        let mut rho_shares = rho_res?;
+        let blind_triple = pool.pop()?;
+        let blinded_res = mpc_mul(&rho_shares, &z, blind_triple, &self.cache);
+        zeroize_u128_slice(&mut rho_shares);
+        zeroize_u128_slice(&mut z);
+        let mut blinded = blinded_res?;
+        let opened = self.cache.reconstruct_and_verify(&blinded);
+        zeroize_u128_slice(&mut blinded);
+        if opened? != 0 {
             return Err(fail_err);
         }
         Ok(())
@@ -1389,19 +1442,6 @@ impl ShardedPrivateLedger {
             ));
         }
 
-        // 1. Confidential range proof on amount v: every v_j in {0, 1}.
-        for bit_shares in &req.v_bits {
-            self.verify_bit_share(bit_shares, pool, MpcError::RangeProofFailed)?;
-        }
-
-        // 2. Confidential range proof on remainder r = B_sender - v: every r_j in {0, 1}.
-        for bit_shares in &req.r_bits {
-            self.verify_bit_share(bit_shares, pool, MpcError::RangeProofFailed)?;
-        }
-
-        // 3. Recompose [v] and [r] linearly and enforce B_sender - v - r == 0 using a
-        //    multiplicatively blinded zero-check [rho * eq_check] with uniform non-zero [rho]
-        //    so a failed check leaks ZERO bits about B_sender or concurrent incoming credits.
         // RAII guards guarantee secret shares are volatile-zeroized on EVERY error path.
         struct ZeroizeShareVec(Vec<u128>);
         impl Drop for ZeroizeShareVec {
@@ -1418,50 +1458,50 @@ impl ShardedPrivateLedger {
             }
         }
 
+        // Collect ALL `2*W + K + 2` invariant residuals into a single blinded `[rho * Z]`
+        // Schwartz-Zippel RLC (consumes only 1 blinding triple -> 65 triples total, 0-bit leakage!).
+        let n = self.cache.num_validators();
+        let mut all_residuals =
+            ZeroizeShareMatrix(Vec::with_capacity(2 * self.bit_width + self.bucket_size + 2));
+
+        // 1 & 2. Confidential range proof on amount v and remainder r = B_sender - v.
+        for bit_shares in &req.v_bits {
+            all_residuals
+                .0
+                .push(self.compute_bit_check_shares(bit_shares, pool)?);
+        }
+        for bit_shares in &req.r_bits {
+            all_residuals
+                .0
+                .push(self.compute_bit_check_shares(bit_shares, pool)?);
+        }
+
+        // 3. Recompose [v] and [r] linearly and fold `B_sender - v - r == 0`.
         let mut v_guard = ZeroizeShareVec(self.compose_bits(&req.v_bits));
         let r_guard = ZeroizeShareVec(self.compose_bits(&req.r_bits));
         let diff_guard = ZeroizeShareVec(mpc_sub(sender_balance_shares, &v_guard.0)?);
-        let eq_guard = ZeroizeShareVec(mpc_sub(&diff_guard.0, &r_guard.0)?);
+        all_residuals
+            .0
+            .push(mpc_sub(&diff_guard.0, &r_guard.0)?);
         drop(r_guard);
         drop(diff_guard);
 
-        let mut rho = random_nonzero_field_elem();
-        let rho_res = split_secret(
-            rho,
-            self.cache.threshold(),
-            self.cache.num_validators(),
-        );
-        zeroize_u128(&mut rho);
-        let rho_guard = ZeroizeShareVec(rho_res?);
-        let blind_triple = pool.pop()?;
-        let blinded_eq_guard = ZeroizeShareVec(mpc_mul(
-            &rho_guard.0,
-            &eq_guard.0,
-            blind_triple,
-            &self.cache,
-        )?);
-        drop(rho_guard);
-        drop(eq_guard);
-        let opened_eq = self.cache.reconstruct_and_verify(&blinded_eq_guard.0);
-        drop(blinded_eq_guard);
-        if opened_eq? != 0 {
-            return Err(MpcError::BalanceCheckFailed);
-        }
-
-        // 4. Blinded one-hot recipient selector check: s_k in {0, 1} and sum(s_k) == 1.
-        let n = self.cache.num_validators();
+        // 4. Blinded one-hot recipient selector checks: `s_k*(s_k - 1) == 0` and `sum(s_k) - 1 == 0`.
         let mut sum_s_guard = ZeroizeShareVec(vec![0u128; n]);
         for s_k in &req.selector_shares {
-            self.verify_bit_share(s_k, pool, MpcError::SelectorCheckFailed)?;
+            all_residuals
+                .0
+                .push(self.compute_bit_check_shares(s_k, pool)?);
             for (acc, &share) in sum_s_guard.0.iter_mut().zip(s_k.iter()) {
                 *acc = add_mod(*acc, share);
             }
         }
-        let opened_sum = self.cache.reconstruct_and_verify(&sum_s_guard.0);
+        all_residuals.0.push(mpc_sub_const(&sum_s_guard.0, 1)?);
         drop(sum_s_guard);
-        if opened_sum? != 1 {
-            return Err(MpcError::SelectorCheckFailed);
-        }
+
+        // Single blinded `[rho * Z]` check covering all range, balance, and selector checks.
+        self.verify_blinded_rlc_group(&all_residuals.0, pool, MpcError::BalanceCheckFailed)?;
+        drop(all_residuals);
 
         // 5. Blinded credit [s_k * v] for EVERY member k in recipient_bucket (O(bucket_size)).
         // Because each Beaver triple carries fresh random polynomial masks, even non-recipients
@@ -2144,7 +2184,7 @@ mod tests {
         );
         assert_eq!(
             ledger.execute_sharded_transfer(&neg_req, &mut pool),
-            Err(MpcError::RangeProofFailed)
+            Err(MpcError::BalanceCheckFailed)
         );
         assert_eq!(ledger.reconstruct_balance(sender).unwrap(), bal);
         assert_eq!(ledger.reconstruct_balance(1).unwrap(), 100);
@@ -2161,7 +2201,7 @@ mod tests {
         );
         assert_eq!(
             ledger.execute_sharded_transfer(&inflation_req, &mut pool),
-            Err(MpcError::SelectorCheckFailed)
+            Err(MpcError::BalanceCheckFailed)
         );
         assert_eq!(ledger.reconstruct_balance(sender).unwrap(), bal);
         assert_eq!(ledger.reconstruct_balance(1).unwrap(), 100);
