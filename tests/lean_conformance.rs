@@ -21,8 +21,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use vernam_kernel::shard_ledger::{MAX_OTS_JUMP, check_and_mark_ots_leaf};
-use vernam_kernel::{
+use vernam_primitives::ots_window::{MAX_OTS_JUMP, check_and_mark_ots_leaf};
+use vernam_primitives::{
     bft_sm, circuit, field, mpc_checks, randomness, shamir, spdz, supply, turnstile,
 };
 use vernam_rs::simd_field::{Field8x, mul_mod_8x};

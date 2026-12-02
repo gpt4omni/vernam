@@ -109,43 +109,15 @@ pub fn check_and_mark_ots_leaf(
     window: &mut u64,
     leaf: u64,
 ) -> Result<(), LedgerError> {
-    let w = *window;
-    if w == 0 {
-        if leaf > MAX_OTS_JUMP {
-            return Err(LedgerError::OtsJumpTooLarge);
+    vernam_primitives::ots_window::check_and_mark_ots_leaf(ots_hwm, window, leaf).map_err(|e| match e {
+        vernam_primitives::ots_window::OtsWindowError::JumpTooLarge => LedgerError::OtsJumpTooLarge,
+        vernam_primitives::ots_window::OtsWindowError::ExpiredOrReplayed => {
+            LedgerError::ExpiredOrReplayedLeaf
         }
-        *ots_hwm = leaf;
-        *window = 1u64;
-        return Ok(());
-    }
-
-    let hwm = *ots_hwm;
-    if leaf > hwm {
-        let shift = leaf - hwm;
-        // Overflow-free sequential fast path (LOW-R3-02: never evaluates `hwm + 1`).
-        if shift == 1 {
-            *window = (w << 1) | 1u64;
-            *ots_hwm = leaf;
-            return Ok(());
+        vernam_primitives::ots_window::OtsWindowError::DuplicateNullifier => {
+            LedgerError::DuplicateNullifier
         }
-        if shift > MAX_OTS_JUMP {
-            return Err(LedgerError::OtsJumpTooLarge);
-        }
-        *window = if shift >= 64 { 1u64 } else { (w << shift) | 1u64 };
-        *ots_hwm = leaf;
-        Ok(())
-    } else {
-        let delta = hwm - leaf;
-        if delta >= 64 {
-            return Err(LedgerError::ExpiredOrReplayedLeaf);
-        }
-        let mask = 1u64 << delta;
-        if (w & mask) != 0 {
-            return Err(LedgerError::DuplicateNullifier);
-        }
-        *window = w | mask;
-        Ok(())
-    }
+    })
 }
 
 /// Compute the canonical 32-byte SHA3-256 leaf digest for an account slot.

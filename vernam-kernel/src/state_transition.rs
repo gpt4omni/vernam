@@ -1,7 +1,7 @@
 //! Pure `#![no_std]`, `#![forbid(unsafe_code)]` deterministic state-validity, total-supply
 //! conservation, shielded-pool escrow accounting, and OTS nullifier replay checks.
 //!
-//! Enforces 1-Honest-Node invariants that NO coalition — even 99.9% or 100% of validators —
+//! Enforces 1-Honest-Node invariants that NO coalition (even 99.9% or 100% of validators)
 //! can violate on any honest node or light client:
 //! 1. `supply.total_minted <= MAX_SUPPLY` (`21,000,000 VRNM`).
 //! 2. `express_balances_sum + shielded_pool_locked == supply.liquid_supply`.

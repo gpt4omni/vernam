@@ -35,7 +35,7 @@ def DEFAULT_FEE_BURN_BPS : Nat := FEE_BURN_BPS
 -- Turnstile constants (Blueprint v3 Section 6.1)
 def MAX_ACTIVE_POOLS : Nat := 4
 def EPOCH_WITHDRAW_VELOCITY_DIVISOR : Nat := 10
-def MIN_EPOCH_WITHDRAW_FLOOR : Nat := 100000000000
+def MIN_EPOCH_WITHDRAW_FLOOR : Nat := 100000000
 
 -- OTS sliding window constants (Blueprint v3 Section 4.1)
 def MAX_OTS_JUMP : Nat := 64
@@ -66,8 +66,8 @@ def CHSH_MARGIN_SCALE : Nat := 1000000
 def CHSH_DEFAULT_MARGIN_NUM : Nat := 10000
 
 -- CommitGate economic spam-prevention constants
-def MIN_BASE_FEE_VERN : Nat := 100
-def ACCOUNT_CREATION_RESERVE_VERN : Nat := 1000000
+def MIN_BASE_FEE_VERN : Nat := 10
+def ACCOUNT_CREATION_RESERVE_VERN : Nat := 1000
 
 theorem prime_p_value : PRIME_P = 170141183460469231731687303715884105727 := rfl
 theorem max_supply_value : MAX_SUPPLY = 2100000000000000 := rfl

@@ -19,6 +19,7 @@ pub mod field;
 pub mod keccak256;
 pub mod mpc_checks;
 pub mod otp_token;
+pub mod ots_window;
 pub mod proof_tokens;
 pub mod randomness;
 pub mod shamir;

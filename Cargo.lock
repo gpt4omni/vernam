@@ -36,7 +36,7 @@ version = "0.1.0"
 
 [[package]]
 name = "vernam-rs"
-version = "4.7.0"
+version = "5.0.0"
 dependencies = [
  "vernam-mem",
  "vernam-persist",
