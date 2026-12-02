@@ -662,6 +662,12 @@ pub struct CommittedDagWave {
 ///   `r + 2` contains `>= 2f + 1` vertices whose round `r + 1` parents causally cite `A`.
 /// - Built-in DAG equivocation detector immediately generates a compact `<= 4 KB`
 ///   [`UniversalFraudCert`] if any author signs two distinct vertices at the same `(round, epoch)`.
+/// Maximum buffered out-of-order DAG headers awaiting missing parents (C-09, M-18).
+const MAX_PENDING_DAG_HEADERS: usize = 4_096;
+
+/// Maximum committed rounds retained before automatic GC pruning (M-18).
+const DAG_PRUNE_KEEP_ROUNDS: u64 = 64;
+
 #[derive(Debug, Clone)]
 pub struct MysticetiDagEngine {
     shard_id: u16,
@@ -673,6 +679,11 @@ pub struct MysticetiDagEngine {
     author_round_digest: BTreeMap<(ValidatorId, u64), Digest32>,
     committed_digests: BTreeSet<Digest32>,
     highest_committed_anchor_round: u64,
+    max_round_seen: u64,
+    /// Headers waiting for 100% of their declared parents to arrive before DAG insertion (C-09).
+    pending_headers: BTreeMap<Digest32, DagBatchHeader>,
+    /// Deduplication set for emitted equivocation fraud certs per `(author, round)` (M-18).
+    emitted_fraud_keys: BTreeSet<(ValidatorId, u64)>,
     emitted_fraud_certs: Vec<UniversalFraudCert>,
 }
 
@@ -697,8 +708,17 @@ impl MysticetiDagEngine {
             author_round_digest: BTreeMap::new(),
             committed_digests: BTreeSet::new(),
             highest_committed_anchor_round: 0,
+            max_round_seen: 0,
+            pending_headers: BTreeMap::new(),
+            emitted_fraud_keys: BTreeSet::new(),
             emitted_fraud_certs: Vec::new(),
         })
+    }
+
+    /// Number of out-of-order headers currently buffered awaiting missing parent vertices (C-09).
+    #[inline]
+    pub fn pending_count(&self) -> usize {
+        self.pending_headers.len()
     }
 
     #[inline]
@@ -762,6 +782,22 @@ impl MysticetiDagEngine {
         if !self.committee_set.contains(&header.author) {
             return Err(DagError::UnknownAuthor(header.author));
         }
+        // M-18 & H-10: Enforce MAX_DAG_PARENTS explicitly in Rust API before equivocation/buffering.
+        if header.parents.len() > MAX_DAG_PARENTS {
+            return Err(DagError::InvalidEncoding("parent_count exceeds MAX_DAG_PARENTS"));
+        }
+        if header.round == 0 && !header.parents.is_empty() {
+            return Err(DagError::InvalidEncoding("round-0 DAG vertex must not declare parents"));
+        }
+        // Reject duplicate parent digests (C-09).
+        {
+            let mut uniq = BTreeSet::new();
+            for &p in &header.parents {
+                if !uniq.insert(p) {
+                    return Err(DagError::InvalidEncoding("duplicate parent digest in DAG header"));
+                }
+            }
+        }
         if header.author_sig.validator_id != header.author {
             return Err(DagError::InvalidAuth(
                 "DAG vertex author_sig.validator_id mismatch",
@@ -783,7 +819,7 @@ impl MysticetiDagEngine {
             return Ok(Vec::new());
         }
 
-        // 1. Built-in DAG equivocation detector -> build self-verifying <= 4 KB UniversalFraudCert!
+        // 1. Built-in DAG equivocation detector -> build self-verifying UniversalFraudCert!
         if let Some(&existing_digest) = self.author_round_digest.get(&(header.author, header.round))
         {
             if existing_digest != digest {
@@ -814,7 +850,10 @@ impl MysticetiDagEngine {
                     evidence,
                 )
                 .map_err(|_| DagError::InvalidEncoding("failed to build DAG fraud cert"))?;
-                self.emitted_fraud_certs.push(fraud_cert.clone());
+                // M-18: Deduplicate emitted_fraud_certs per (author, round) to prevent OOM spam.
+                if self.emitted_fraud_keys.insert((header.author, header.round)) {
+                    self.emitted_fraud_certs.push(fraud_cert.clone());
+                }
                 return Err(DagError::EquivocationDetected {
                     author: header.author,
                     round: header.round,
@@ -824,16 +863,40 @@ impl MysticetiDagEngine {
             return Ok(Vec::new());
         }
 
-        // 2. Enforce >= 2f + 1 distinct authors from `round - 1` for any `round > 0`.
+        // 2. C-09: Enforce 100% parent completeness & round == header.round - 1!
+        // Never silently drop missing parents: buffer out-of-order headers until ALL parents arrive,
+        // and reject headers with wrong-round parents or fewer than `quorum` distinct parent authors.
         if header.round > 0 {
+            if header.parents.len() < self.quorum() {
+                return Err(DagError::InsufficientParents {
+                    have: header.parents.len(),
+                    need: self.quorum(),
+                });
+            }
             let prev_round = header.round - 1;
+            let mut missing_any = false;
             let mut parent_authors = BTreeSet::new();
             for p_digest in &header.parents {
-                if let Some(parent_hdr) = self.vertices_by_digest.get(p_digest)
-                    && parent_hdr.round == prev_round
-                {
+                if let Some(parent_hdr) = self.vertices_by_digest.get(p_digest) {
+                    if parent_hdr.round != prev_round {
+                        return Err(DagError::InvalidEncoding(
+                            "DAG parent vertex is not from round - 1",
+                        ));
+                    }
                     parent_authors.insert(parent_hdr.author);
+                } else {
+                    missing_any = true;
                 }
+            }
+            if missing_any {
+                if self.pending_headers.len() >= MAX_PENDING_DAG_HEADERS {
+                    return Err(DagError::InsufficientParents {
+                        have: parent_authors.len(),
+                        need: header.parents.len(),
+                    });
+                }
+                self.pending_headers.insert(digest, header);
+                return Ok(Vec::new());
             }
             if parent_authors.len() < self.quorum() {
                 return Err(DagError::InsufficientParents {
@@ -843,39 +906,112 @@ impl MysticetiDagEngine {
             }
         }
 
+        let mut committed_waves = Vec::new();
+        self.insert_ready_vertex(digest, header, &mut committed_waves);
+
+        // Drain any buffered headers whose parents are now 100% available (causal cascade, C-09).
+        loop {
+            let ready_digests: Vec<Digest32> = self
+                .pending_headers
+                .iter()
+                .filter(|(_, h)| {
+                    h.parents
+                        .iter()
+                        .all(|p| self.vertices_by_digest.contains_key(p))
+                })
+                .map(|(&d, _)| d)
+                .collect();
+            if ready_digests.is_empty() {
+                break;
+            }
+            for rd in ready_digests {
+                let Some(cand) = self.pending_headers.remove(&rd) else {
+                    continue;
+                };
+                if self.vertices_by_digest.contains_key(&rd) {
+                    continue;
+                }
+                // Re-validate parent rounds, distinct quorum authors, and equivocation before insert.
+                if let Some(&existing) = self.author_round_digest.get(&(cand.author, cand.round))
+                    && existing != rd
+                {
+                    continue;
+                }
+                let prev_round = cand.round - 1;
+                let mut valid = true;
+                let mut parent_authors = BTreeSet::new();
+                for p in &cand.parents {
+                    match self.vertices_by_digest.get(p) {
+                        Some(ph) if ph.round == prev_round => {
+                            parent_authors.insert(ph.author);
+                        }
+                        _ => {
+                            valid = false;
+                            break;
+                        }
+                    }
+                }
+                if valid && parent_authors.len() >= self.quorum() {
+                    self.insert_ready_vertex(rd, cand, &mut committed_waves);
+                }
+            }
+        }
+
+        // M-18: Automatically prune finalized old rounds so memory stays bounded.
+        if self.by_round.len() > (DAG_PRUNE_KEEP_ROUNDS as usize * 4) {
+            self.prune_committed_below(DAG_PRUNE_KEEP_ROUNDS);
+        }
+
+        Ok(committed_waves)
+    }
+
+    fn insert_ready_vertex(
+        &mut self,
+        digest: Digest32,
+        header: DagBatchHeader,
+        committed_waves: &mut Vec<CommittedDagWave>,
+    ) {
         let round = header.round;
         self.author_round_digest
             .insert((header.author, round), digest);
         self.by_round.entry(round).or_default().push(digest);
         self.vertices_by_digest.insert(digest, header);
+        if round > self.max_round_seen {
+            self.max_round_seen = round;
+        }
 
-        // 3. Evaluate 3-round Mysticeti causal wave commit for anchor at `round - 2`.
-        let mut committed_waves = Vec::new();
-        if round >= 2 {
-            let candidate_anchor_round = round - 2;
-            if candidate_anchor_round >= self.highest_committed_anchor_round {
-                if let Some(wave) = self.try_commit_anchor(candidate_anchor_round) {
-                    self.highest_committed_anchor_round = candidate_anchor_round + 1;
-                    committed_waves.push(wave);
+        // C-09 & M-18: Scan ALL candidate anchor rounds from `highest_committed_anchor_round` up to
+        // `max_round_seen - 2` (handling late-arriving anchors!), and whenever anchor `r` meets
+        // the 3-round direct commit rule, commit its full indirect causal anchor chain in
+        // ascending round order BEFORE committing `r`!
+        if self.max_round_seen >= 2 {
+            let max_candidate = self.max_round_seen - 2;
+            let mut r = self.highest_committed_anchor_round;
+            while r <= max_candidate {
+                if self.anchor_meets_direct_commit_rule(r) {
+                    self.commit_anchor_chain_up_to(r, committed_waves);
+                    self.highest_committed_anchor_round = r + 1;
                 }
+                r += 1;
             }
         }
-        Ok(committed_waves)
     }
 
-    fn try_commit_anchor(&mut self, anchor_round: u64) -> Option<CommittedDagWave> {
+    /// Check if round `anchor_round`'s leader vertex meets the 3-round Mysticeti direct commit rule
+    /// (`>= 2f+1` r1 voters + `>= 2f+1` r2 certifiers each referencing `>= 2f+1` distinct r1 voters).
+    fn anchor_meets_direct_commit_rule(&self, anchor_round: u64) -> bool {
         let anchor_author = self.anchor_author(anchor_round);
-        let anchor_digest = *self
-            .author_round_digest
-            .get(&(anchor_author, anchor_round))?;
+        let Some(&anchor_digest) = self.author_round_digest.get(&(anchor_author, anchor_round))
+        else {
+            return false;
+        };
         if self.committed_digests.contains(&anchor_digest) {
-            return None;
+            return false;
         }
-
-        // Round `anchor_round + 1` vertices that directly vote for `anchor_digest`.
-        let r1_voters: BTreeSet<Digest32> = self
-            .by_round
-            .get(&(anchor_round + 1))?
+        let Some(r1_list) = self.by_round.get(&(anchor_round + 1)) else {
+            return false;
+        };
+        let r1_voters: BTreeSet<Digest32> = r1_list
             .iter()
             .copied()
             .filter(|d| {
@@ -884,15 +1020,14 @@ impl MysticetiDagEngine {
                     .is_some_and(|h| h.parents.contains(&anchor_digest))
             })
             .collect();
-        if r1_voters.len() < self.quorum() {
-            return None;
-        }
-
-        // Round `anchor_round + 2` vertices certifying >= 2f + 1 DISTINCT r1_voters (H-25).
         let quorum = self.quorum();
-        let r2_certifiers = self
-            .by_round
-            .get(&(anchor_round + 2))?
+        if r1_voters.len() < quorum {
+            return false;
+        }
+        let Some(r2_list) = self.by_round.get(&(anchor_round + 2)) else {
+            return false;
+        };
+        let r2_certifiers = r2_list
             .iter()
             .filter(|d| {
                 self.vertices_by_digest.get(*d).is_some_and(|h| {
@@ -902,11 +1037,85 @@ impl MysticetiDagEngine {
                 })
             })
             .count();
-        if r2_certifiers < quorum {
+        r2_certifiers >= quorum
+    }
+
+    /// Returns true iff `target_digest` is causally reachable from `start_digest` following parents.
+    fn is_causally_reachable(&self, start_digest: Digest32, target_digest: Digest32) -> bool {
+        let target_round = match self.vertices_by_digest.get(&target_digest) {
+            Some(h) => h.round,
+            None => return false,
+        };
+        let mut stack = vec![start_digest];
+        let mut visited = BTreeSet::new();
+        while let Some(cur) = stack.pop() {
+            if cur == target_digest {
+                return true;
+            }
+            if !visited.insert(cur) {
+                continue;
+            }
+            if let Some(hdr) = self.vertices_by_digest.get(&cur)
+                && hdr.round > target_round
+            {
+                for &p in &hdr.parents {
+                    stack.push(p);
+                }
+            }
+        }
+        false
+    }
+
+    /// C-09: Recursive/iterative indirect causal anchor commit chain!
+    /// Walks backwards from `direct_anchor_round` to find every skipped prior anchor causally
+    /// referenced by the chain, then commits those anchors in strict ascending round order before
+    /// committing `direct_anchor_round`. Guarantees identical vertex execution order across all
+    /// honest nodes regardless of asynchronous delivery order!
+    fn commit_anchor_chain_up_to(
+        &mut self,
+        direct_anchor_round: u64,
+        committed_waves: &mut Vec<CommittedDagWave>,
+    ) {
+        let direct_author = self.anchor_author(direct_anchor_round);
+        let Some(&direct_digest) = self
+            .author_round_digest
+            .get(&(direct_author, direct_anchor_round))
+        else {
+            return;
+        };
+
+        // Walk backward from `direct_anchor_round` to collect every causally linked skipped anchor.
+        let mut chain: Vec<(u64, Digest32)> = vec![(direct_anchor_round, direct_digest)];
+        let mut cur_digest = direct_digest;
+        let mut r = direct_anchor_round;
+        while r > self.highest_committed_anchor_round {
+            r -= 1;
+            let prev_author = self.anchor_author(r);
+            if let Some(&prev_digest) = self.author_round_digest.get(&(prev_author, r))
+                && !self.committed_digests.contains(&prev_digest)
+                && self.is_causally_reachable(cur_digest, prev_digest)
+            {
+                chain.push((r, prev_digest));
+                cur_digest = prev_digest;
+            }
+        }
+        // Commit in strict ascending round order so every honest node produces identical wave sequence!
+        chain.reverse();
+        for (anchor_round, anchor_digest) in chain {
+            if let Some(wave) = self.commit_single_anchor_subdag(anchor_round, anchor_digest) {
+                committed_waves.push(wave);
+            }
+        }
+    }
+
+    fn commit_single_anchor_subdag(
+        &mut self,
+        anchor_round: u64,
+        anchor_digest: Digest32,
+    ) -> Option<CommittedDagWave> {
+        if self.committed_digests.contains(&anchor_digest) {
             return None;
         }
-
-        // Collect the entire uncommitted causal history of `anchor_digest` deterministically!
         let mut stack = vec![anchor_digest];
         let mut sub_dag: Vec<DagBatchHeader> = Vec::new();
         let mut visited = BTreeSet::new();
@@ -940,6 +1149,38 @@ impl MysticetiDagEngine {
             ordered_vertices: sub_dag,
             total_txs_committed: total_txs,
         })
+    }
+
+    /// Prune finalized vertices older than `highest_committed_anchor_round - keep_recent_rounds`
+    /// to keep memory strictly bounded during long-running operation (M-18).
+    pub fn prune_committed_below(&mut self, keep_recent_rounds: u64) -> usize {
+        let cutoff = self.highest_committed_anchor_round.saturating_sub(keep_recent_rounds);
+        if cutoff == 0 {
+            return 0;
+        }
+        let old_rounds: Vec<u64> = self
+            .by_round
+            .keys()
+            .copied()
+            .take_while(|&r| r < cutoff)
+            .collect();
+        let mut pruned = 0usize;
+        for r in old_rounds {
+            if let Some(digests) = self.by_round.remove(&r) {
+                for d in digests {
+                    if self.committed_digests.remove(&d) {
+                        if let Some(h) = self.vertices_by_digest.remove(&d) {
+                            self.author_round_digest.remove(&(h.author, h.round));
+                            pruned += 1;
+                        }
+                    } else {
+                        // Keep uncommitted round entry if any vertex was never committed.
+                        self.by_round.entry(r).or_default().push(d);
+                    }
+                }
+            }
+        }
+        pruned
     }
 }
 
@@ -1067,7 +1308,14 @@ impl OwnedFastPathEngine {
             });
         }
         let cur = self.version_of(cert.tx.object_id);
-        if cert.tx.expected_version != cur || cert.new_version != cur.saturating_add(1) {
+        let Some(expected_next) = cur.checked_add(1) else {
+            return Err(DagError::OwnedObjectConflict {
+                object_id: cert.tx.object_id,
+                expected_version: cur,
+                got_version: cert.tx.expected_version,
+            });
+        };
+        if cert.tx.expected_version != cur || cert.new_version != expected_next {
             return Err(DagError::OwnedObjectConflict {
                 object_id: cert.tx.object_id,
                 expected_version: cur,
@@ -1258,8 +1506,9 @@ impl AdaptiveLaneController {
         let (owned_pct, dag_pct, spdz_pct) = if total_q == 0 {
             (40u8, 35u8, 25u8)
         } else {
-            let o = ((telemetry.owned_fast_queue_depth * 55) / total_q) as u8;
-            let d = ((telemetry.shared_dag_queue_depth * 55) / total_q) as u8;
+            // L-15: Widen to u128 so `queue_depth * 55` cannot overflow usize.
+            let o = (((telemetry.owned_fast_queue_depth as u128) * 55) / (total_q as u128)) as u8;
+            let d = (((telemetry.shared_dag_queue_depth as u128) * 55) / (total_q as u128)) as u8;
             let owned = (15 + o).min(70);
             let dag = (15 + d).min(70u8.saturating_sub(owned - 15));
             let spdz = 100u8.saturating_sub(owned).saturating_sub(dag);
@@ -1732,5 +1981,103 @@ mod tests {
         assert_eq!(rep.total_txs, 4_096);
         assert!(rep.real_tcp_tps > 10_000.0);
         assert!(rep.bytes_per_tx_wire < 17.0);
+    }
+
+    #[test]
+    fn test_c09_mysticeti_indirect_anchor_commit_and_missing_parent_buffering_safety() {
+        // C-09 regression: Two honest nodes receive the exact same 7-round DAG vertices in
+        // completely different asynchronous delivery orders (including missing parents arriving
+        // late and round-6 arriving before round-5 completes anchor A_3). Both nodes MUST commit
+        // the EXACT same ordered vertex sequence with zero split-brain divergence!
+        let mut auth = ValidatorAuthRegistry::new();
+        let mut keys = Vec::new();
+        for vid in 0..4u64 {
+            let mut seed = [0u8; 32];
+            seed[0] = (vid + 50) as u8;
+            let k = HashOtsValidatorKey::from_seed(vid, seed);
+            auth.register_public_key(k.public_key());
+            keys.push(k);
+        }
+
+        // Build 7 rounds (0..=6) of valid headers using a reference engine.
+        let mut ref_dag = MysticetiDagEngine::new(1, 1, vec![0, 1, 2, 3]).unwrap();
+        let mut all_headers: Vec<Vec<DagBatchHeader>> = Vec::new();
+        for round in 0..=6u64 {
+            let parents = if round == 0 {
+                Vec::new()
+            } else {
+                ref_dag.round_digests(round - 1)
+            };
+            let mut round_hdrs = Vec::new();
+            for vid in 0..4u64 {
+                let mut h = DagBatchHeader {
+                    shard_id: 1,
+                    author: vid,
+                    round,
+                    epoch: 1,
+                    batch_digest: [(round * 10 + vid + 1) as u8; 32],
+                    tx_count: 10,
+                    parents: parents.clone(),
+                    author_sig: ValidatorVoteSig {
+                        validator_id: vid,
+                        ots_sig_bytes: Vec::new(),
+                        uss_tag: None,
+                    },
+                };
+                h.author_sig = keys[vid as usize].sign_message(&h.signing_bytes());
+                let _ = ref_dag.ingest_header(h.clone(), &auth).unwrap();
+                round_hdrs.push(h);
+            }
+            all_headers.push(round_hdrs);
+        }
+
+        // Node X receives everything strictly in-order (round 0..=6).
+        let mut node_x = MysticetiDagEngine::new(1, 1, vec![0, 1, 2, 3]).unwrap();
+        let mut seq_x: Vec<(u64, ValidatorId)> = Vec::new();
+        for round_hdrs in &all_headers {
+            for h in round_hdrs {
+                for w in node_x.ingest_header(h.clone(), &auth).unwrap() {
+                    for v in w.ordered_vertices {
+                        seq_x.push((v.round, v.author));
+                    }
+                }
+            }
+        }
+
+        // Node Y receives vertices out-of-order: holds back V0 at round 3 and V3 at round 5,
+        // delivers round 6 FIRST (buffering pending headers!), then delivers the held-back parents!
+        let mut node_y = MysticetiDagEngine::new(1, 1, vec![0, 1, 2, 3]).unwrap();
+        let mut seq_y: Vec<(u64, ValidatorId)> = Vec::new();
+        let mut held_back = Vec::new();
+        for (r, round_hdrs) in all_headers.iter().enumerate() {
+            for (v_idx, h) in round_hdrs.iter().enumerate() {
+                if (r == 3 && v_idx == 0) || (r == 5 && v_idx == 3) {
+                    held_back.push(h.clone());
+                    continue;
+                }
+                for w in node_y.ingest_header(h.clone(), &auth).unwrap() {
+                    for v in w.ordered_vertices {
+                        seq_y.push((v.round, v.author));
+                    }
+                }
+            }
+        }
+        assert!(
+            node_y.pending_count() > 0,
+            "C-09: headers with missing parents must be buffered, never silently dropped!"
+        );
+        for h in held_back {
+            for w in node_y.ingest_header(h, &auth).unwrap() {
+                for v in w.ordered_vertices {
+                    seq_y.push((v.round, v.author));
+                }
+            }
+        }
+        assert_eq!(node_y.pending_count(), 0);
+        assert!(!seq_x.is_empty());
+        assert_eq!(
+            seq_x, seq_y,
+            "C-09: asynchronous delivery reordering MUST produce bit-for-bit identical vertex commit order!"
+        );
     }
 }

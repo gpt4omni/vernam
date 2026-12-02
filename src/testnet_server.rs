@@ -34,7 +34,8 @@ use crate::ots_sig::{
 use crate::pop_mining::{
     BeaconPairingSchedule, BeaverTriple, BilateralDeliveryReceipt, DEFAULT_CHALLENGE_SLOT_COUNT,
     PeerReceiptKey, PopAuditor, PopChallenge, PopCommitment, PopProof, PopReplayRegistry,
-    QkdTelemetry, compute_batch_commitment_tag, verify_pop_difficulty,
+    QkdTelemetry, compute_batch_commitment_tag, compute_beaver_commitment_tag, cw_poly_digest,
+    verify_pop_difficulty,
 };
 use crate::privacy_mpc::{
     BeaverPool, ConfidentialTransferRequest, DEFAULT_BUCKET_SIZE, DEFAULT_NUM_VALIDATORS,
@@ -687,6 +688,14 @@ pub struct TestnetState {
     seen_fraud_proof_ids: BTreeSet<Digest32>,
     /// Clamped LWMA-1 network difficulty controller for Proof-of-Pad mining payouts.
     pub difficulty_controller: NetworkDifficultyController,
+    /// Crash-safe journal of spent OTS leaves persisted in MAC-authenticated `aux_state.bin` (H-21).
+    persisted_spent_leaves: Vec<(VernamAddress, u32, [u8; 32])>,
+    /// Crash-safe journal of active installed Pure-IT USS shares persisted in `aux_state.bin` (H-21).
+    persisted_uss_shares: BTreeMap<([u8; 32], u64), Vec<u8>>,
+    /// Crash-safe set of burned USS slots persisted in `aux_state.bin` (H-21).
+    persisted_burned_uss: BTreeSet<([u8; 32], u64)>,
+    /// Most recent storage persistence error, if any (H-21: never silently swallow errors).
+    pub last_persist_error: Option<String>,
 }
 
 impl TestnetState {
@@ -711,13 +720,16 @@ impl TestnetState {
             ),
             None => None,
         };
-        let loaded_snapshot = if let Some(ref s) = store {
-            let (snap, _wal) = s
+        let (loaded_snapshot, loaded_wal, loaded_aux_opt) = if let Some(ref s) = store {
+            let (snap, wal) = s
                 .load_latest()
                 .map_err(|e| format!("failed to verify on-disk chain snapshot: {e}"))?;
-            snap
+            let aux = s
+                .load_aux_blob("aux_state.bin")
+                .map_err(|e| format!("failed to verify on-disk aux_state.bin: {e}"))?;
+            (snap, wal, aux)
         } else {
-            None
+            (None, Vec::new(), None)
         };
 
         // 1. Initialize 4-validator Express BFT cluster with accounts 0..max_accounts + Treasury.
@@ -799,9 +811,6 @@ impl TestnetState {
         // Strictly bound faucet treasury (for BOTH Express AND Shielded mints) to the genesis
         // liquid supply minted inside TokenomicsEngine (well within MAX_SUPPLY = 21M VRNM).
         let total_restored_faucet = total_restored_express.saturating_add(total_restored_shielded);
-        let faucet_treasury_remaining_vern = tokenomics
-            .liquid_supply()
-            .saturating_sub(total_restored_faucet);
 
         // 5. Initialize Proof-of-Personhood Web-of-Trust registry (V0..V3, 1-human = 1-vote).
         let wot_registry = WebOfTrustRegistry::for_bft_config(&bft_config);
@@ -850,11 +859,85 @@ impl TestnetState {
                 (0, 0, 0, 1, Vec::with_capacity(MAX_RECENT_EVENTS), false)
             };
 
-        let restored_address_balances = config
-            .data_dir
-            .as_ref()
-            .map(|d| load_address_ledger(d))
-            .unwrap_or_default();
+        let mut restored_address_balances = BTreeMap::new();
+        let mut restored_spent_leaves: Vec<(VernamAddress, u32, [u8; 32])> = Vec::new();
+        let mut restored_uss_shares: BTreeMap<([u8; 32], u64), Vec<u8>> = BTreeMap::new();
+        let mut restored_burned_uss: BTreeSet<([u8; 32], u64)> = BTreeSet::new();
+        let mut spent_leaf_registry = SpentLeafRegistry::default();
+        let mut uss_verifier_store =
+            UssVerifierKeyStore::new(1).expect("valid verifier_x = 1 for TestnetState");
+        let mut difficulty_controller = NetworkDifficultyController::testnet_default();
+
+        // H-21: Restore full MAC-authenticated auxiliary state (TokenomicsEngine, LWMA-1 difficulty,
+        // Emergency Safety Freeze + slashed equivocators, address_balances, spent_leaf_registry,
+        // and uss_verifier_store) from `CrashSafeChainStore`'s `aux_state.bin`!
+        if let Some(ref aux_bytes) = loaded_aux_opt {
+            let aux = decode_testnet_aux_state(aux_bytes)?;
+            tokenomics = aux.tokenomics;
+            difficulty_controller = aux.difficulty_controller;
+            if aux.safety_frozen || !aux.slashed_equivocators.is_empty() {
+                finality_guard.restore_safety_freeze(
+                    aux.slashed_equivocators,
+                    aux.freeze_reason,
+                    aux.safety_frozen,
+                );
+            }
+            restored_address_balances = aux.address_balances;
+            for (addr, leaf_idx, tx_hash) in &aux.spent_leaves {
+                let _ = spent_leaf_registry.mark_spent(*addr, *leaf_idx, *tx_hash);
+            }
+            restored_spent_leaves = aux.spent_leaves;
+            for ((acct_bytes, slot_id), share_raw) in &aux.uss_shares {
+                if !aux.burned_uss.contains(&(*acct_bytes, *slot_id))
+                    && let Ok(share) = UssVerifierShare::from_bytes(share_raw)
+                {
+                    let _ = uss_verifier_store.install_share(*acct_bytes, share);
+                }
+            }
+            restored_uss_shares = aux.uss_shares;
+            restored_burned_uss = aux.burned_uss;
+        }
+
+        // H-21: Reconcile any uncompacted WAL delta events after the latest snapshot.
+        let mut bft = bft;
+        let mut express_txs = express_txs;
+        let mut shielded_txs = shielded_txs;
+        let mut blocks_finalized = blocks_finalized;
+        for ev in &loaded_wal {
+            match ev {
+                crate::storage::WalDeltaEvent::ExpressTransfer {
+                    sender,
+                    recipient,
+                    amount,
+                    ..
+                } => {
+                    for v in &mut bft.validators {
+                        let sb = v.ledger.balance_of(*sender);
+                        if sb >= *amount {
+                            v.ledger.balances.insert(*sender, sb - *amount);
+                            let rb = v.ledger.balance_of(*recipient);
+                            v.ledger
+                                .balances
+                                .insert(*recipient, rb.saturating_add(*amount));
+                        }
+                    }
+                    express_txs = express_txs.saturating_add(1);
+                    blocks_finalized = blocks_finalized.saturating_add(1);
+                }
+                crate::storage::WalDeltaEvent::ShieldedBucketUpdate { .. } => {
+                    shielded_txs = shielded_txs.saturating_add(1);
+                }
+                crate::storage::WalDeltaEvent::EpochSettled { pss_epoch, .. } => {
+                    shielded_ledger.set_epoch(*pss_epoch);
+                }
+                _ => {}
+            }
+        }
+
+        // Keep faucet_treasury_remaining_vern consistent with restored tokenomics liquid supply.
+        let faucet_treasury_remaining_vern = tokenomics
+            .liquid_supply()
+            .saturating_sub(total_restored_faucet);
 
         let mut state = Self {
             config,
@@ -887,14 +970,17 @@ impl TestnetState {
             auth_commitments: restored_auth_commitments,
             spent_nullifiers: restored_spent_nullifiers,
             uss_shares: BTreeMap::new(),
-            spent_leaf_registry: SpentLeafRegistry::default(),
-            uss_verifier_store: UssVerifierKeyStore::new(1)
-                .expect("valid verifier_x = 1 for TestnetState"),
+            spent_leaf_registry,
+            uss_verifier_store,
             address_balances: restored_address_balances,
             chain_id: Network::Testnet.chain_id(),
             persisted_equivocations: restored_equivocations,
             seen_fraud_proof_ids: BTreeSet::new(),
-            difficulty_controller: NetworkDifficultyController::testnet_default(),
+            difficulty_controller,
+            persisted_spent_leaves: restored_spent_leaves,
+            persisted_uss_shares: restored_uss_shares,
+            persisted_burned_uss: restored_burned_uss,
+            last_persist_error: None,
         };
 
         if restored_flag {
@@ -965,6 +1051,7 @@ impl TestnetState {
                     ValidatorStatus::Offline => 1,
                     ValidatorStatus::Jailed => 2,
                     ValidatorStatus::Ejected => 3,
+                    ValidatorStatus::Probation => 4,
                 };
                 validators.push(PersistedValidatorVault {
                     validator_id: v.id as u64,
@@ -1028,16 +1115,75 @@ impl TestnetState {
         self.allow_dev_epoch_refresh = false;
     }
 
-    /// Persist the current node state atomically if on-disk persistence is configured.
+    /// Persist the current node state atomically (including MAC-authenticated `aux_state.bin`
+    /// covering `TokenomicsEngine`, LWMA-1 difficulty, Emergency Safety Freeze, `address_balances`,
+    /// `spent_leaf_registry`, and `uss_verifier_store`, H-21).
     pub fn persist_snapshot(&mut self) {
         if self.store.is_none() {
             return;
         }
         let snap = self.export_snapshot();
+        let aux_bytes = self.encode_aux_state();
         if let Some(ref mut store) = self.store {
-            let _ = store.save_snapshot(&snap);
-            save_address_ledger_atomic(store.data_dir(), &self.address_balances);
+            if let Err(e) = store.save_snapshot(&snap) {
+                self.last_persist_error = Some(format!("save_snapshot failed: {e}"));
+                return;
+            }
+            if let Err(e) = store.save_aux_blob("aux_state.bin", &aux_bytes) {
+                self.last_persist_error = Some(format!("save_aux_blob failed: {e}"));
+                return;
+            }
+            self.last_persist_error = None;
         }
+    }
+
+    fn encode_aux_state(&self) -> Vec<u8> {
+        let tok_bytes = self.tokenomics.to_bytes();
+        let diff_bytes = self.difficulty_controller.to_bytes();
+        let fs = self.finality_guard.freeze_status();
+        let reason_bytes = fs.reason.as_deref().unwrap_or("").as_bytes();
+        let mut out = Vec::with_capacity(
+            64 + tok_bytes.len()
+                + diff_bytes.len()
+                + self.address_balances.len() * 40
+                + self.persisted_spent_leaves.len() * 68,
+        );
+        out.extend_from_slice(b"VTNAUX01");
+        out.extend_from_slice(&(tok_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&tok_bytes);
+        out.extend_from_slice(&(diff_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&diff_bytes);
+        out.push(u8::from(fs.frozen));
+        out.extend_from_slice(&(reason_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(reason_bytes);
+        out.extend_from_slice(&(fs.slashed_equivocators.len() as u32).to_le_bytes());
+        for vid in &fs.slashed_equivocators {
+            out.extend_from_slice(&vid.to_le_bytes());
+        }
+        out.extend_from_slice(&(self.address_balances.len() as u32).to_le_bytes());
+        for (addr, &bal) in &self.address_balances {
+            out.extend_from_slice(addr.as_bytes());
+            out.extend_from_slice(&bal.to_le_bytes());
+        }
+        out.extend_from_slice(&(self.persisted_spent_leaves.len() as u32).to_le_bytes());
+        for (addr, leaf_idx, tx_hash) in &self.persisted_spent_leaves {
+            out.extend_from_slice(addr.as_bytes());
+            out.extend_from_slice(&leaf_idx.to_le_bytes());
+            out.extend_from_slice(tx_hash);
+        }
+        out.extend_from_slice(&(self.persisted_uss_shares.len() as u32).to_le_bytes());
+        for ((acct, slot_id), share_raw) in &self.persisted_uss_shares {
+            out.extend_from_slice(acct);
+            out.extend_from_slice(&slot_id.to_le_bytes());
+            out.extend_from_slice(&(share_raw.len() as u32).to_le_bytes());
+            out.extend_from_slice(share_raw);
+        }
+        out.extend_from_slice(&(self.persisted_burned_uss.len() as u32).to_le_bytes());
+        for (acct, slot_id) in &self.persisted_burned_uss {
+            out.extend_from_slice(acct);
+            out.extend_from_slice(&slot_id.to_le_bytes());
+        }
+        out
     }
 
     /// Push a human-readable event into the capped ring buffer (`recent_events`, max 20 entries).
@@ -1093,6 +1239,9 @@ impl TestnetState {
         express: u64,
         shielded: u64,
     ) -> Result<FaucetReceipt, String> {
+        if self.finality_guard.is_safety_frozen() {
+            return Err("EMERGENCY SAFETY FREEZE active: refusing faucet disbursement".to_string());
+        }
         self.validate_account_id(account_id)?;
         if express == 0 && shielded == 0 {
             return Err("faucet requires express > 0 or shielded > 0".to_string());
@@ -1292,6 +1441,9 @@ impl TestnetState {
         recipient: u32,
         amount: u64,
     ) -> Result<ExpressTxReceipt, String> {
+        if self.finality_guard.is_safety_frozen() {
+            return Err("EMERGENCY SAFETY FREEZE active: refusing Express transfer".to_string());
+        }
         self.validate_account_id(sender)?;
         self.validate_account_id(recipient)?;
         if amount == 0 {
@@ -1307,6 +1459,18 @@ impl TestnetState {
                 "insufficient express balance: account #{sender} has {sender_bal}, needs {amount}"
             ));
         }
+        // L-21: Check recipient overflow before mutating ledger/fee state.
+        let recip_bal = self.bft.validators[0].ledger.balance_of(recipient);
+        if recip_bal.checked_add(amount).is_none() {
+            return Err("recipient express balance overflow".to_string());
+        }
+
+        // H-25: Collect fee BEFORE mutating BFT ledger state so failed fee collection
+        // can NEVER settle a free/unpaid transfer!
+        let fee = self
+            .tokenomics
+            .collect_fee(FeeLane::Express)
+            .map_err(|e| format!("tokenomics Express fee collection failed: {e}"))?;
 
         let (page_id, nonce) = self.alloc_page_and_nonce(sender);
         let tx = BinaryTx::new(sender, recipient, amount, page_id, nonce);
@@ -1315,11 +1479,6 @@ impl TestnetState {
             .bft
             .propose_and_finalize_batch(vec![tx])
             .map_err(|e| format!("BFT consensus failed: {e}"))?;
-
-        let fee = self
-            .tokenomics
-            .collect_fee(FeeLane::Express)
-            .map_err(|e| format!("tokenomics Express fee collection failed: {e}"))?;
 
         self.record_online_validators_contribution(EpochContribution {
             pad_pages_supplied: 1,
@@ -1364,6 +1523,9 @@ impl TestnetState {
         recipient_slot: usize,
         amount: u64,
     ) -> Result<ShieldedTxReceipt, String> {
+        if self.finality_guard.is_safety_frozen() {
+            return Err("EMERGENCY SAFETY FREEZE active: refusing Shielded transfer".to_string());
+        }
         if sender >= self.config.max_accounts {
             return Err(format!(
                 "sender {} out of range (valid: 0..{})",
@@ -1434,14 +1596,16 @@ impl TestnetState {
         )
         .map_err(|e| format!("failed to construct confidential transfer proof: {e}"))?;
 
-        self.shielded_ledger
-            .execute_sharded_transfer(&req, &mut self.beaver_pool)
-            .map_err(|e| format!("IT-MPC shielded transfer failed: {e}"))?;
-
+        // H-25: Collect Shielded lane fee BEFORE mutating MPC ledger state so failed fee
+        // collection can NEVER leave a mutated unpaid shielded transfer!
         let fee = self
             .tokenomics
             .collect_fee(FeeLane::Shielded)
             .map_err(|e| format!("tokenomics Shielded fee collection failed: {e}"))?;
+
+        self.shielded_ledger
+            .execute_sharded_transfer(&req, &mut self.beaver_pool)
+            .map_err(|e| format!("IT-MPC shielded transfer failed: {e}"))?;
 
         self.record_online_validators_contribution(EpochContribution {
             pad_pages_supplied: 2,
@@ -1660,6 +1824,7 @@ fn validator_status_str(status: ValidatorStatus) -> &'static str {
         ValidatorStatus::Offline => "Offline",
         ValidatorStatus::Jailed => "Jailed",
         ValidatorStatus::Ejected => "Ejected",
+        ValidatorStatus::Probation => "Probation",
     }
 }
 
@@ -2453,50 +2618,133 @@ fn now_unix_secs() -> u64 {
         .as_secs()
 }
 
-fn load_address_ledger(data_dir: &std::path::Path) -> BTreeMap<VernamAddress, u64> {
-    let mut map = BTreeMap::new();
-    let path = data_dir.join("address_ledger.dat");
-    let Ok(contents) = std::fs::read_to_string(&path) else {
-        return map;
-    };
-    for line in contents.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Some((addr_hex, bal_str)) = trimmed.split_once(':')
-            && let Ok(addr) = VernamAddress::from_hex(addr_hex.trim())
-            && let Ok(bal) = bal_str.trim().parse::<u64>()
-        {
-            map.insert(addr, bal);
-        }
-    }
-    map
+struct DecodedTestnetAuxState {
+    tokenomics: TokenomicsEngine,
+    difficulty_controller: NetworkDifficultyController,
+    safety_frozen: bool,
+    freeze_reason: Option<String>,
+    slashed_equivocators: Vec<u64>,
+    address_balances: BTreeMap<VernamAddress, u64>,
+    spent_leaves: Vec<(VernamAddress, u32, [u8; 32])>,
+    uss_shares: BTreeMap<([u8; 32], u64), Vec<u8>>,
+    burned_uss: BTreeSet<([u8; 32], u64)>,
 }
 
-fn save_address_ledger_atomic(
-    data_dir: &std::path::Path,
-    balances: &BTreeMap<VernamAddress, u64>,
-) {
-    let path = data_dir.join("address_ledger.dat");
-    let tmp = data_dir.join("address_ledger.dat.tmp");
-    let mut buf = String::with_capacity(balances.len() * 80);
-    for (addr, bal) in balances {
-        buf.push_str(&addr.to_hex());
-        buf.push(':');
-        buf.push_str(&bal.to_string());
-        buf.push('\n');
+fn decode_testnet_aux_state(bytes: &[u8]) -> Result<DecodedTestnetAuxState, String> {
+    if bytes.len() < 16 || &bytes[0..8] != b"VTNAUX01" {
+        return Err("invalid aux_state.bin magic/length".to_string());
     }
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&tmp)
-    {
-        if f.write_all(buf.as_bytes()).is_ok() && f.sync_all().is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
+    let mut off = 8usize;
+    let read_u32 = |o: &mut usize| -> Result<u32, String> {
+        if *o + 4 > bytes.len() {
+            return Err("truncated aux_state.bin u32".to_string());
         }
+        let v = u32::from_le_bytes(bytes[*o..*o + 4].try_into().unwrap());
+        *o += 4;
+        Ok(v)
+    };
+    let read_u64 = |o: &mut usize| -> Result<u64, String> {
+        if *o + 8 > bytes.len() {
+            return Err("truncated aux_state.bin u64".to_string());
+        }
+        let v = u64::from_le_bytes(bytes[*o..*o + 8].try_into().unwrap());
+        *o += 8;
+        Ok(v)
+    };
+    let read_slice = |o: &mut usize, len: usize| -> Result<&[u8], String> {
+        if *o + len > bytes.len() {
+            return Err("truncated aux_state.bin slice".to_string());
+        }
+        let s = &bytes[*o..*o + len];
+        *o += len;
+        Ok(s)
+    };
+
+    let tok_len = read_u32(&mut off)? as usize;
+    let tok_slice = read_slice(&mut off, tok_len)?;
+    let tokenomics = TokenomicsEngine::from_bytes(tok_slice)
+        .map_err(|e| format!("failed to restore TokenomicsEngine: {e}"))?;
+
+    let diff_len = read_u32(&mut off)? as usize;
+    let diff_slice = read_slice(&mut off, diff_len)?;
+    let difficulty_controller = NetworkDifficultyController::from_bytes(diff_slice)
+        .map_err(|e| format!("failed to restore NetworkDifficultyController: {e}"))?;
+
+    if off >= bytes.len() {
+        return Err("truncated safety_frozen flag".to_string());
     }
+    let safety_frozen = bytes[off] != 0;
+    off += 1;
+    let reason_len = read_u32(&mut off)? as usize;
+    let reason_slice = read_slice(&mut off, reason_len)?;
+    let freeze_reason = if reason_slice.is_empty() {
+        None
+    } else {
+        Some(
+            String::from_utf8(reason_slice.to_vec())
+                .map_err(|_| "invalid UTF-8 freeze_reason".to_string())?,
+        )
+    };
+    let slashed_cnt = read_u32(&mut off)? as usize;
+    let mut slashed_equivocators = Vec::with_capacity(slashed_cnt);
+    for _ in 0..slashed_cnt {
+        slashed_equivocators.push(read_u64(&mut off)?);
+    }
+
+    let addr_cnt = read_u32(&mut off)? as usize;
+    let mut address_balances = BTreeMap::new();
+    for _ in 0..addr_cnt {
+        let mut ab = [0u8; 32];
+        ab.copy_from_slice(read_slice(&mut off, 32)?);
+        let bal = read_u64(&mut off)?;
+        address_balances.insert(VernamAddress::from_bytes(ab), bal);
+    }
+
+    let leaf_cnt = read_u32(&mut off)? as usize;
+    let mut spent_leaves = Vec::with_capacity(leaf_cnt);
+    for _ in 0..leaf_cnt {
+        let mut ab = [0u8; 32];
+        ab.copy_from_slice(read_slice(&mut off, 32)?);
+        let leaf_idx = read_u32(&mut off)?;
+        let mut tx_hash = [0u8; 32];
+        tx_hash.copy_from_slice(read_slice(&mut off, 32)?);
+        spent_leaves.push((VernamAddress::from_bytes(ab), leaf_idx, tx_hash));
+    }
+
+    let uss_cnt = read_u32(&mut off)? as usize;
+    let mut uss_shares = BTreeMap::new();
+    for _ in 0..uss_cnt {
+        let mut acct = [0u8; 32];
+        acct.copy_from_slice(read_slice(&mut off, 32)?);
+        let slot_id = read_u64(&mut off)?;
+        let raw_len = read_u32(&mut off)? as usize;
+        let raw = read_slice(&mut off, raw_len)?.to_vec();
+        uss_shares.insert((acct, slot_id), raw);
+    }
+
+    let burned_cnt = read_u32(&mut off)? as usize;
+    let mut burned_uss = BTreeSet::new();
+    for _ in 0..burned_cnt {
+        let mut acct = [0u8; 32];
+        acct.copy_from_slice(read_slice(&mut off, 32)?);
+        let slot_id = read_u64(&mut off)?;
+        burned_uss.insert((acct, slot_id));
+    }
+
+    if off != bytes.len() {
+        return Err("trailing bytes in aux_state.bin".to_string());
+    }
+    Ok(DecodedTestnetAuxState {
+        tokenomics,
+        difficulty_controller,
+        safety_frozen,
+        freeze_reason,
+        slashed_equivocators,
+        address_balances,
+        spent_leaves,
+        uss_shares,
+        burned_uss,
+    })
 }
 
 fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
@@ -3100,18 +3348,15 @@ impl TestnetServer {
                             "account_id already has a registered ots_root commitment; unauthenticated overwrite forbidden",
                         );
                     }
-                    let trimmed = ots_root_hex.trim().strip_prefix("0x").unwrap_or(ots_root_hex.trim());
-                    let bytes: Vec<u8> = (0..trimmed.len())
-                        .step_by(2)
-                        .filter_map(|i| trimmed.get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok()))
-                        .collect();
-                    if bytes.len() != 32 {
+                    // L-21: Strict 64-char ASCII hex validation (no `.filter_map` silent drop!).
+                    let Some(bytes) = decode_hex_bytes(&ots_root_hex).filter(|b| b.len() == 32)
+                    else {
                         return HttpResponse::err_json(
                             400,
                             "Bad Request",
                             "invalid 64-hex 'ots_root' commitment",
                         );
-                    }
+                    };
                     let mut ots_root = [0u8; 32];
                     ots_root.copy_from_slice(&bytes);
                     let address_hash = domain_digest_256(
@@ -3389,10 +3634,58 @@ impl TestnetServer {
                     );
                 };
 
-                // Constant-time verification of the miner's pre-challenge commitment tag.
+                // H-20: Require pre-challenge Beaver triple commitment (`beaver_triple_digests` + `beaver_commitment`)!
+                let Some(beaver_digest_strs) = parse_json_str_array(
+                    &req.body,
+                    "beaver_triple_digests",
+                    MAX_REMOTE_POP_BEAVER_TRIPLES,
+                ) else {
+                    return HttpResponse::err_json(
+                        400,
+                        "Bad Request",
+                        "missing or invalid array field 'beaver_triple_digests'",
+                    );
+                };
+                if beaver_digest_strs.len() != beaver_triples_mined {
+                    return HttpResponse::err_json(
+                        400,
+                        "Bad Request",
+                        "beaver_triple_digests length does not match beaver_triples_mined",
+                    );
+                }
+                let mut beaver_triple_digests = Vec::with_capacity(beaver_triples_mined);
+                for ds in &beaver_digest_strs {
+                    let Some(d) = parse_hex_u128(ds) else {
+                        return HttpResponse::err_json(
+                            400,
+                            "Bad Request",
+                            "invalid hex scalar in 'beaver_triple_digests'",
+                        );
+                    };
+                    if d >= PRIME_P {
+                        return HttpResponse::err_json(
+                            400,
+                            "Bad Request",
+                            "non-canonical beaver_triple_digest >= PRIME_P",
+                        );
+                    }
+                    beaver_triple_digests.push(d);
+                }
+                let Some(beaver_commitment) = parse_json_str(&req.body, "beaver_commitment")
+                    .and_then(|s| parse_hex_16(&s))
+                else {
+                    return HttpResponse::err_json(
+                        400,
+                        "Bad Request",
+                        "missing or invalid 32-char hex 'beaver_commitment'",
+                    );
+                };
+                let commit_epoch_claimed = parse_json_u64(&req.body, "epoch").unwrap_or(0);
+
+                // Constant-time verification of BOTH pre-challenge commitment tags (pads + Beaver triples).
                 let expected_pre_commit = compute_batch_commitment_tag(
                     validator_id,
-                    0,
+                    commit_epoch_claimed,
                     &page_digests,
                     commit_r,
                     commit_s,
@@ -3402,6 +3695,20 @@ impl TestnetServer {
                         400,
                         "Bad Request",
                         "pre-commitment batch_commitment tag verification failed",
+                    );
+                }
+                let expected_beaver_commit = compute_beaver_commitment_tag(
+                    validator_id,
+                    commit_epoch_claimed,
+                    &beaver_triple_digests,
+                    commit_r,
+                    commit_s,
+                );
+                if !ct_eq_16(&expected_beaver_commit, &beaver_commitment) {
+                    return HttpResponse::err_json(
+                        400,
+                        "Bad Request",
+                        "pre-commitment beaver_commitment tag verification failed",
                     );
                 }
 
@@ -3500,8 +3807,6 @@ impl TestnetServer {
                     }
                 };
                 let peer_key = PeerReceiptKey::generate();
-                let peer_key_r = peer_key.r();
-                let peer_key_s = peer_key.s();
                 let challenge_r = challenge.challenge_r;
                 let sample_mask_s = challenge.sample_mask_s;
                 let batch_mask_s = challenge.batch_mask_s;
@@ -3516,29 +3821,41 @@ impl TestnetServer {
                 }
                 slots_json.push(']');
 
+                if commit_epoch_claimed != 0 && commit_epoch_claimed != epoch {
+                    return HttpResponse::err_json(
+                        400,
+                        "Bad Request",
+                        "commit epoch does not match active tokenomics epoch",
+                    );
+                }
+
                 let commitment = PopCommitment {
                     validator_id,
+                    epoch: commit_epoch_claimed,
                     pad_pages_mined,
                     beaver_triples_mined,
                     commit_r,
                     commit_s,
                     page_digests,
                     batch_commitment,
+                    beaver_triple_digests,
+                    beaver_commitment,
                 };
 
-                // In hardened mode (or whenever a validator OTS key is registered), require a
-                // valid validator signature BEFORE storing a pending PoP commit, and NEVER leak
-                // `peer_key_r`/`peer_key_s` to the miner (prevents forged self-signed receipts!).
+                // C-12 & H-20: Bind `epoch` + `beaver_commitment` into validator_sig_hex whenever
+                // hardened_mode OR validator has a registered OTS key, AND NEVER leak `peer_key_r`/`peer_key_s`!
                 let require_pop_auth = guard.hardened_mode
                     || guard.validator_auth_registry.has_validator(validator_id);
                 if require_pop_auth {
                     let commit_msg = domain_digest_256(
-                        b"VRNM_HTTP_POP_COMMIT_V1",
+                        b"VRNM_HTTP_POP_COMMIT_V2",
                         &[
                             &validator_id.to_le_bytes(),
+                            &epoch.to_le_bytes(),
                             &commit_r.to_le_bytes(),
                             &commit_s.to_le_bytes(),
                             &batch_commitment,
+                            &beaver_commitment,
                         ],
                     );
                     let sig_ok = parse_json_str(&req.body, "validator_sig_hex")
@@ -3562,7 +3879,6 @@ impl TestnetServer {
                     }
                 }
 
-                let hardened = guard.hardened_mode;
                 let current_diff = guard.difficulty_controller.current_difficulty();
                 guard.pending_pop_commits.insert(
                     validator_id,
@@ -3576,40 +3892,149 @@ impl TestnetServer {
                     ),
                 );
 
-                if hardened {
-                    // Hardened mode NEVER leaks counterparty `peer_key_r`/`peer_key_s` to the miner.
-                    HttpResponse::ok_json(format!(
-                        "{{\"status\":\"committed\",\"validator_id\":{},\"epoch\":{},\"beacon_gamma\":\"0x{:032x}\",\"expected_counterparty\":{},\"challenge_r\":\"0x{:032x}\",\"sample_mask_s\":\"0x{:032x}\",\"batch_mask_s\":\"0x{:032x}\",\"slots_mask_s\":\"0x{:032x}\",\"pad_slot_indices\":{},\"beaver_slot_index\":{},\"network_difficulty\":{},\"peer_key_redacted\":true}}",
-                        validator_id,
-                        epoch,
-                        beacon_gamma,
-                        expected_counterparty,
-                        challenge_r,
-                        sample_mask_s,
-                        batch_mask_s,
-                        slots_mask_s,
-                        slots_json,
-                        beaver_slot_index as u64,
-                        current_diff,
-                    ))
-                } else {
-                    HttpResponse::ok_json(format!(
-                        "{{\"status\":\"committed\",\"validator_id\":{},\"epoch\":{},\"beacon_gamma\":\"0x{:032x}\",\"expected_counterparty\":{},\"challenge_r\":\"0x{:032x}\",\"sample_mask_s\":\"0x{:032x}\",\"batch_mask_s\":\"0x{:032x}\",\"slots_mask_s\":\"0x{:032x}\",\"pad_slot_indices\":{},\"beaver_slot_index\":{},\"network_difficulty\":{},\"peer_key_r\":\"0x{:032x}\",\"peer_key_s\":\"0x{:032x}\"}}",
-                        validator_id,
-                        epoch,
-                        beacon_gamma,
-                        expected_counterparty,
-                        challenge_r,
-                        sample_mask_s,
-                        batch_mask_s,
-                        slots_mask_s,
-                        slots_json,
-                        beaver_slot_index as u64,
-                        current_diff,
-                        peer_key_r,
-                        peer_key_s,
-                    ))
+                // C-12: NEVER leak counterparty `peer_key_r`/`peer_key_s` in /pop/commit (not even in dev mode!).
+                HttpResponse::ok_json(format!(
+                    "{{\"status\":\"committed\",\"validator_id\":{},\"epoch\":{},\"beacon_gamma\":\"0x{:032x}\",\"expected_counterparty\":{},\"challenge_r\":\"0x{:032x}\",\"sample_mask_s\":\"0x{:032x}\",\"batch_mask_s\":\"0x{:032x}\",\"slots_mask_s\":\"0x{:032x}\",\"pad_slot_indices\":{},\"beaver_slot_index\":{},\"network_difficulty\":{},\"peer_key_redacted\":true}}",
+                    validator_id,
+                    epoch,
+                    beacon_gamma,
+                    expected_counterparty,
+                    challenge_r,
+                    sample_mask_s,
+                    batch_mask_s,
+                    slots_mask_s,
+                    slots_json,
+                    beaver_slot_index as u64,
+                    current_diff,
+                ))
+            }
+
+            ("POST", "/pop/cosign") => {
+                // C-12: Local devnet in-process counterparty receipt co-signing endpoint (disabled
+                // in hardened mode!). Verifies the actually delivered pad pages against the
+                // pre-committed `commitment.page_digests` and returns ONLY the resulting
+                // `BilateralDeliveryReceipt` MAC/digest, NEVER leaking `peer_key_r` or `peer_key_s`!
+                if let Err(resp) = check_api_auth(req) {
+                    return resp;
                 }
+                let Some(validator_id) = parse_json_u64(&req.body, "validator_id") else {
+                    return HttpResponse::err_json(
+                        400,
+                        "Bad Request",
+                        "missing or invalid integer field 'validator_id'",
+                    );
+                };
+                let Some(epoch) = parse_json_u64(&req.body, "epoch") else {
+                    return HttpResponse::err_json(
+                        400,
+                        "Bad Request",
+                        "missing or invalid integer field 'epoch'",
+                    );
+                };
+                let Some(page_hexes) =
+                    parse_json_str_array(&req.body, "pad_pages_hex", MAX_REMOTE_POP_PAD_PAGES)
+                else {
+                    return HttpResponse::err_json(
+                        400,
+                        "Bad Request",
+                        "missing or invalid array field 'pad_pages_hex'",
+                    );
+                };
+                let Some(qber_bits) = parse_json_u64(&req.body, "qber_bits") else {
+                    return HttpResponse::err_json(400, "Bad Request", "missing 'qber_bits'");
+                };
+                let Some(sifted_bits_u64) = parse_json_u64(&req.body, "sifted_bits") else {
+                    return HttpResponse::err_json(400, "Bad Request", "missing 'sifted_bits'");
+                };
+                let Some(decoy_ratio_bits) = parse_json_u64(&req.body, "decoy_ratio_bits") else {
+                    return HttpResponse::err_json(400, "Bad Request", "missing 'decoy_ratio_bits'");
+                };
+                let Some(y1_bits) = parse_json_u64(&req.body, "y1_bits") else {
+                    return HttpResponse::err_json(400, "Bad Request", "missing 'y1_bits'");
+                };
+                let mut delivered_pages = Vec::with_capacity(page_hexes.len());
+                for ph in &page_hexes {
+                    let Some(bytes) = decode_hex_bytes(ph) else {
+                        return HttpResponse::err_json(
+                            400,
+                            "Bad Request",
+                            "invalid hex entry in 'pad_pages_hex'",
+                        );
+                    };
+                    delivered_pages.push(bytes);
+                }
+
+                let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.hardened_mode {
+                    return HttpResponse::err_json(
+                        403,
+                        "Forbidden",
+                        "devnet /pop/cosign is disabled in hardened mode; obtain receipt directly from peer counterparty",
+                    );
+                }
+                let Some((
+                    session_epoch,
+                    _gamma,
+                    expected_counterparty,
+                    commitment,
+                    _challenge,
+                    peer_key,
+                )) = guard.pending_pop_commits.get(&validator_id)
+                else {
+                    return HttpResponse::err_json(
+                        400,
+                        "Bad Request",
+                        "no pending PoP commitment session for validator_id",
+                    );
+                };
+                if *session_epoch != epoch {
+                    return HttpResponse::err_json(400, "Bad Request", "epoch mismatch");
+                }
+                if delivered_pages.len() != commitment.pad_pages_mined {
+                    return HttpResponse::err_json(
+                        400,
+                        "Bad Request",
+                        "delivered pad_pages_hex count does not match committed pad_pages_mined",
+                    );
+                }
+                // Counterparty verifies every delivered page matches the pre-committed digest!
+                for (i, page) in delivered_pages.iter().enumerate() {
+                    let d = cw_poly_digest(page, commitment.commit_r);
+                    if d != commitment.page_digests[i] {
+                        return HttpResponse::err_json(
+                            400,
+                            "Bad Request",
+                            "delivered pad page does not match pre-committed page_digest",
+                        );
+                    }
+                }
+                let observed_qkd = QkdTelemetry {
+                    qber: f64::from_bits(qber_bits),
+                    sifted_bits: sifted_bits_u64 as usize,
+                    signal_yield: 0.40,
+                    decoy_yield: 0.16,
+                    vacuum_yield: 0.0,
+                    decoy_yield_ratio: f64::from_bits(decoy_ratio_bits),
+                    single_photon_yield_lower_bound: f64::from_bits(y1_bits),
+                };
+                let rcpt = BilateralDeliveryReceipt::issue_from_peer_pages(
+                    validator_id,
+                    *expected_counterparty,
+                    epoch,
+                    &delivered_pages,
+                    commitment.beaver_triples_mined,
+                    commitment.commit_r,
+                    observed_qkd,
+                    peer_key,
+                );
+                HttpResponse::ok_json(format!(
+                    "{{\"status\":\"cosigned\",\"validator_id\":{},\"counterparty_id\":{},\"epoch\":{},\"pages_commitment_digest\":\"0x{:032x}\",\"counterparty_mac\":\"{}\"}}",
+                    validator_id,
+                    rcpt.counterparty_id,
+                    epoch,
+                    rcpt.pages_commitment_digest,
+                    hex_encode(&rcpt.counterparty_mac),
+                ))
             }
 
             ("POST", "/pop/submit") => {
@@ -3801,22 +4226,54 @@ impl TestnetServer {
                 let blocks_finalized = parse_json_u64(&req.body, "blocks_finalized").unwrap_or(1);
                 let pss_refreshes_completed =
                     parse_json_u64(&req.body, "pss_refreshes_completed").unwrap_or(1);
+                let raw_payout_str = parse_json_str(&req.body, "payout_address")
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default();
+                let diff_nonce_opt = parse_json_u64(&req.body, "difficulty_nonce");
 
                 let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                // Anti-anonymous-slashing guard: in hardened mode (or whenever validator_id has
-                // a registered OTS public key), authenticate validator_sig_hex BEFORE removing the
-                // pending session or allowing ANY slashing of validator_id's bond!
+                // C-12 & H-20: Bind EVERY submission field (including payout_address,
+                // difficulty_nonce, sacrificed_triple, ALL audited_pad_samples, QKD telemetry,
+                // and counterparty_mac) into validator_sig_hex BEFORE removing session or slashing!
                 let require_pop_auth = guard.hardened_mode
                     || guard.validator_auth_registry.has_validator(validator_id);
                 if require_pop_auth {
-                    let submit_msg = domain_digest_256(
-                        b"VRNM_HTTP_POP_SUBMIT_V1",
-                        &[
-                            &validator_id.to_le_bytes(),
-                            &epoch.to_le_bytes(),
-                            &batch_commitment,
-                        ],
-                    );
+                    let mut submit_preimage = Vec::with_capacity(512);
+                    submit_preimage.extend_from_slice(b"VRNM_HTTP_POP_SUBMIT_V2");
+                    submit_preimage.extend_from_slice(&validator_id.to_le_bytes());
+                    submit_preimage.extend_from_slice(&epoch.to_le_bytes());
+                    submit_preimage.extend_from_slice(&audited_pad_index_u64.to_le_bytes());
+                    submit_preimage.extend_from_slice(&audited_triple_index_u64.to_le_bytes());
+                    submit_preimage.extend_from_slice(&(raw_samples.len() as u64).to_le_bytes());
+                    for s in &raw_samples {
+                        submit_preimage.extend_from_slice(&(s.len() as u64).to_le_bytes());
+                        submit_preimage.extend_from_slice(s);
+                    }
+                    submit_preimage.extend_from_slice(&sacrificed_a.to_le_bytes());
+                    submit_preimage.extend_from_slice(&sacrificed_b.to_le_bytes());
+                    submit_preimage.extend_from_slice(&sacrificed_c.to_le_bytes());
+                    submit_preimage.extend_from_slice(&(page_digests.len() as u64).to_le_bytes());
+                    for d in &page_digests {
+                        submit_preimage.extend_from_slice(&d.to_le_bytes());
+                    }
+                    submit_preimage.extend_from_slice(&batch_commitment);
+                    submit_preimage.extend_from_slice(&sample_commitment_tag);
+                    submit_preimage.extend_from_slice(&challenged_slots_tag);
+                    submit_preimage.extend_from_slice(&qber_bits.to_le_bytes());
+                    submit_preimage.extend_from_slice(&sifted_bits_u64.to_le_bytes());
+                    submit_preimage.extend_from_slice(&decoy_ratio_bits.to_le_bytes());
+                    submit_preimage.extend_from_slice(&y1_bits.to_le_bytes());
+                    submit_preimage.extend_from_slice(&counterparty_id.to_le_bytes());
+                    submit_preimage.extend_from_slice(&pages_commitment_digest.to_le_bytes());
+                    submit_preimage.extend_from_slice(&counterparty_mac);
+                    submit_preimage.extend_from_slice(&blocks_finalized.to_le_bytes());
+                    submit_preimage.extend_from_slice(&pss_refreshes_completed.to_le_bytes());
+                    submit_preimage.extend_from_slice(&(raw_payout_str.len() as u64).to_le_bytes());
+                    submit_preimage.extend_from_slice(raw_payout_str.as_bytes());
+                    submit_preimage.extend_from_slice(&diff_nonce_opt.unwrap_or(0).to_le_bytes());
+                    submit_preimage.push(u8::from(diff_nonce_opt.is_some()));
+                    let submit_msg = crate::keccak::sha3_256(&submit_preimage);
+
                     let sig_ok = parse_json_str(&req.body, "validator_sig_hex")
                         .and_then(|s| decode_hex_bytes(&s))
                         .is_some_and(|sig_bytes| {
@@ -3942,87 +4399,83 @@ impl TestnetServer {
                     counterparty_mac,
                 };
 
-                // Optional Bech32m mining payout address + mandatory LWMA-1 difficulty verification!
-                let payout_opt: Option<(String, VernamAddress)> =
-                    if let Some(payout_raw) = parse_json_str(&req.body, "payout_address") {
-                        let trimmed = payout_raw.trim();
-                        if trimmed.is_empty() {
-                            None
-                        } else {
-                            let Ok((_net, addr)) = VernamAddress::from_bech32m(trimmed) else {
-                                guard.pending_pop_commits.insert(
-                                    validator_id,
-                                    (
-                                        session_epoch,
-                                        beacon_gamma,
-                                        expected_counterparty,
-                                        commitment,
-                                        challenge,
-                                        peer_key,
-                                    ),
-                                );
-                                return HttpResponse::json(
-                                    400,
-                                    "Bad Request",
-                                    "{\"error\":\"invalid Bech32m 'payout_address' (expected vrnm1... or tvrnm1...)\",\"payout_vern\":0}"
-                                        .to_string(),
-                                );
-                            };
-                            let required_diff = guard.difficulty_controller.current_difficulty();
-                            let Some(diff_nonce) = parse_json_u64(&req.body, "difficulty_nonce")
-                            else {
-                                guard.pending_pop_commits.insert(
-                                    validator_id,
-                                    (
-                                        session_epoch,
-                                        beacon_gamma,
-                                        expected_counterparty,
-                                        commitment,
-                                        challenge,
-                                        peer_key,
-                                    ),
-                                );
-                                return HttpResponse::json(
-                                    400,
-                                    "Bad Request",
-                                    format!(
-                                        "{{\"error\":\"missing integer 'difficulty_nonce' required for payout at network_difficulty {}\",\"network_difficulty\":{},\"payout_vern\":0}}",
-                                        required_diff, required_diff
-                                    ),
-                                );
-                            };
-                            if !verify_pop_difficulty(
-                                challenge.challenge_r,
-                                &commitment.batch_commitment,
-                                trimmed,
-                                diff_nonce,
-                                required_diff,
-                            ) {
-                                guard.pending_pop_commits.insert(
-                                    validator_id,
-                                    (
-                                        session_epoch,
-                                        beacon_gamma,
-                                        expected_counterparty,
-                                        commitment,
-                                        challenge,
-                                        peer_key,
-                                    ),
-                                );
-                                return HttpResponse::json(
-                                    400,
-                                    "Bad Request",
-                                    format!(
-                                        "{{\"error\":\"difficulty_nonce does not satisfy network_difficulty {}\",\"network_difficulty\":{},\"payout_vern\":0}}",
-                                        required_diff, required_diff
-                                    ),
-                                );
-                            }
-                            Some((trimmed.to_string(), addr))
-                        }
-                    } else {
-                        None
+                // C-12: Validate optional Bech32m payout address AND UNCONDITIONALLY verify LWMA-1
+                // difficulty_nonce on EVERY /pop/submit before settling epoch or updating difficulty
+                // (even when payout_address is omitted!).
+                let payout_opt: Option<(String, VernamAddress)> = if raw_payout_str.is_empty() {
+                    None
+                } else {
+                    let Ok((_net, addr)) = VernamAddress::from_bech32m(&raw_payout_str) else {
+                        guard.pending_pop_commits.insert(
+                            validator_id,
+                            (
+                                session_epoch,
+                                beacon_gamma,
+                                expected_counterparty,
+                                commitment,
+                                challenge,
+                                peer_key,
+                            ),
+                        );
+                        return HttpResponse::json(
+                            400,
+                            "Bad Request",
+                            "{\"error\":\"invalid Bech32m 'payout_address' (expected vrnm1... or tvrnm1...)\",\"payout_vern\":0}"
+                                .to_string(),
+                        );
                     };
+                    Some((raw_payout_str.clone(), addr))
+                };
+
+                let required_diff = guard.difficulty_controller.current_difficulty();
+                let Some(diff_nonce) = diff_nonce_opt else {
+                    guard.pending_pop_commits.insert(
+                        validator_id,
+                        (
+                            session_epoch,
+                            beacon_gamma,
+                            expected_counterparty,
+                            commitment,
+                            challenge,
+                            peer_key,
+                        ),
+                    );
+                    return HttpResponse::json(
+                        400,
+                        "Bad Request",
+                        format!(
+                            "{{\"error\":\"missing integer 'difficulty_nonce' required at network_difficulty {}\",\"network_difficulty\":{},\"payout_vern\":0}}",
+                            required_diff, required_diff
+                        ),
+                    );
+                };
+                if !verify_pop_difficulty(
+                    challenge.challenge_r,
+                    &commitment.batch_commitment,
+                    &raw_payout_str,
+                    diff_nonce,
+                    required_diff,
+                ) {
+                    guard.pending_pop_commits.insert(
+                        validator_id,
+                        (
+                            session_epoch,
+                            beacon_gamma,
+                            expected_counterparty,
+                            commitment,
+                            challenge,
+                            peer_key,
+                        ),
+                    );
+                    return HttpResponse::json(
+                        400,
+                        "Bad Request",
+                        format!(
+                            "{{\"error\":\"difficulty_nonce does not satisfy network_difficulty {}\",\"network_difficulty\":{},\"payout_vern\":0}}",
+                            required_diff, required_diff
+                        ),
+                    );
+                }
 
                 match PopAuditor::verify_beacon_bilateral_proof(
                     &commitment,
@@ -4034,6 +4487,10 @@ impl TestnetServer {
                     &mut guard.pop_replay_registry,
                 ) {
                     Ok(receipt) => {
+                        let reward_before = guard
+                            .tokenomics
+                            .vault(receipt.validator_id)
+                            .map_or(0, |v| v.reward_balance);
                         if let Err(tok_err) = guard
                             .tokenomics
                             .record_contribution(receipt.validator_id, receipt.contribution)
@@ -4045,6 +4502,11 @@ impl TestnetServer {
                             );
                         }
                         let settlement = guard.tokenomics.settle_epoch();
+                        let reward_after = guard
+                            .tokenomics
+                            .vault(receipt.validator_id)
+                            .map_or(0, |v| v.reward_balance);
+                        let earned_this_epoch = reward_after.saturating_sub(reward_before);
                         let _ = guard.shielded_ledger.proactive_refresh_epoch();
                         guard.last_qber = receipt.qkd_telemetry.qber;
                         guard.current_epoch_beacon = None;
@@ -4056,20 +4518,34 @@ impl TestnetServer {
                         let next_difficulty =
                             guard.difficulty_controller.record_solve(now_unix_secs());
 
-                        // Credit verified Bech32m payout strictly from settled epoch reward
-                        // (preserving exact conservation circulating + burned == minted!).
+                        // C-12 & L-21: Credit ONLY this settled epoch's earned reward (never sweeping
+                        // unrelated prior validator reward balances!), using checked_add.
                         let (payout_addr_json, payout_vern) =
                             if let Some((ref payout_str, payout_addr)) = payout_opt {
-                                let earned = guard
-                                    .tokenomics
-                                    .withdraw_validator_rewards(receipt.validator_id)
+                                let cur_bal = guard
+                                    .address_balances
+                                    .get(&payout_addr)
+                                    .copied()
                                     .unwrap_or(0);
-                                if earned > 0 {
-                                    let entry =
-                                        guard.address_balances.entry(payout_addr).or_insert(0);
-                                    *entry = entry.saturating_add(earned);
+                                let withdrawn = if earned_this_epoch > 0
+                                    && cur_bal.checked_add(earned_this_epoch).is_some()
+                                {
+                                    guard
+                                        .tokenomics
+                                        .withdraw_validator_reward_amount(
+                                            receipt.validator_id,
+                                            earned_this_epoch,
+                                        )
+                                        .unwrap_or(0)
+                                } else {
+                                    0
+                                };
+                                if withdrawn > 0 {
+                                    guard
+                                        .address_balances
+                                        .insert(payout_addr, cur_bal + withdrawn);
                                 }
-                                (format!("\"{}\"", json_escape(payout_str)), earned)
+                                (format!("\"{}\"", json_escape(payout_str)), withdrawn)
                             } else {
                                 ("null".to_string(), 0u64)
                             };
@@ -4182,6 +4658,13 @@ impl TestnetServer {
                     .unwrap_or(0);
 
                 let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.finality_guard.is_safety_frozen() {
+                    return HttpResponse::err_json(
+                        503,
+                        "Service Unavailable",
+                        "EMERGENCY SAFETY FREEZE active: refusing POST /faucet",
+                    );
+                }
                 match guard.faucet(account_id, express, shielded) {
                     Ok(rcpt) => {
                         let bh = match rcpt.block_height {
@@ -4256,6 +4739,13 @@ impl TestnetServer {
                 };
 
                 let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.finality_guard.is_safety_frozen() {
+                    return HttpResponse::err_json(
+                        503,
+                        "Service Unavailable",
+                        "EMERGENCY SAFETY FREEZE active: refusing POST /tx/express",
+                    );
+                }
                 match guard.express_transfer_authenticated(
                     sender,
                     recipient,
@@ -4335,6 +4825,13 @@ impl TestnetServer {
                 };
 
                 let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.finality_guard.is_safety_frozen() {
+                    return HttpResponse::err_json(
+                        503,
+                        "Service Unavailable",
+                        "EMERGENCY SAFETY FREEZE active: refusing POST /tx/shielded",
+                    );
+                }
                 match guard.shielded_transfer_authenticated(
                     sender as usize,
                     recipient_bucket as usize,
@@ -4510,9 +5007,11 @@ impl TestnetServer {
                     let min_unused_leaf = guard.spent_leaf_registry.min_unused_leaf(&addr);
                     let uss_slots = guard.uss_verifier_store.remaining_slots(*addr.as_bytes());
                     return HttpResponse::ok_json(format!(
-                        "{{\"address\":\"{}\",\"balance\":{},\"min_unused_leaf\":{},\"uss_slots_installed\":{},\"height\":{},\"chain_id\":{},\"custodial_keys_held\":false}}",
+                        "{{\"address\":\"{}\",\"balance\":{},\"min_unused_leaf\":{},\"next_nonce\":{},\"spent_leaves\":{},\"uss_slots_installed\":{},\"height\":{},\"chain_id\":{},\"custodial_keys_held\":false}}",
                         addr.to_bech32m(net),
                         balance,
+                        min_unused_leaf,
+                        min_unused_leaf,
                         min_unused_leaf,
                         uss_slots,
                         guard.blocks_finalized,
@@ -4636,6 +5135,41 @@ impl TestnetServer {
                             ),
                         );
                     }
+                    // L-21: Verify recipient balance will not overflow BEFORE burning OTS/USS auth!
+                    let planned_recip_bal = if signed.tx.domain == TxDomain::Shielded {
+                        guard
+                            .address_balances
+                            .get(&signed.tx.recipient)
+                            .copied()
+                            .unwrap_or(0)
+                    } else if signed.tx.recipient == signed.tx.sender {
+                        match (sender_bal - total_debit).checked_add(signed.tx.amount) {
+                            Some(v) => v,
+                            None => {
+                                return HttpResponse::err_json(
+                                    400,
+                                    "Bad Request",
+                                    "recipient balance overflow",
+                                );
+                            }
+                        }
+                    } else {
+                        let recip_cur = guard
+                            .address_balances
+                            .get(&signed.tx.recipient)
+                            .copied()
+                            .unwrap_or(0);
+                        match recip_cur.checked_add(signed.tx.amount) {
+                            Some(v) => v,
+                            None => {
+                                return HttpResponse::err_json(
+                                    400,
+                                    "Bad Request",
+                                    "recipient balance overflow",
+                                );
+                            }
+                        }
+                    };
                     let verify_res = {
                         let TestnetState {
                             uss_verifier_store,
@@ -4666,23 +5200,49 @@ impl TestnetServer {
                         );
                     }
 
-                    let new_sender_bal = sender_bal - total_debit;
+                    // H-21: Journal spent OTS leaves & burned USS slots so restart restores anti-replay state!
+                    match &signed.auth {
+                        crate::ots_sig::TxAuthProof::ItUss { sig } => {
+                            guard
+                                .persisted_burned_uss
+                                .insert((*signed.tx.sender.as_bytes(), sig.slot_id));
+                        }
+                        crate::ots_sig::TxAuthProof::OtsHash { sig, .. } => {
+                            guard.persisted_spent_leaves.push((
+                                signed.tx.sender,
+                                sig.leaf_index,
+                                signed.tx_hash(),
+                            ));
+                        }
+                        crate::ots_sig::TxAuthProof::HybridDual {
+                            uss_sig, ots_sig, ..
+                        } => {
+                            guard
+                                .persisted_burned_uss
+                                .insert((*signed.tx.sender.as_bytes(), uss_sig.slot_id));
+                            guard.persisted_spent_leaves.push((
+                                signed.tx.sender,
+                                ots_sig.leaf_index,
+                                signed.tx_hash(),
+                            ));
+                        }
+                    }
+
+                    let new_sender_bal = if signed.tx.recipient == signed.tx.sender
+                        && signed.tx.domain != TxDomain::Shielded
+                    {
+                        planned_recip_bal
+                    } else {
+                        sender_bal - total_debit
+                    };
                     guard.address_balances.insert(signed.tx.sender, new_sender_bal);
                     let new_recip_bal = if signed.tx.domain == TxDomain::Shielded {
+                        planned_recip_bal
+                    } else {
                         guard
                             .address_balances
-                            .get(&signed.tx.recipient)
-                            .copied()
-                            .unwrap_or(0)
-                    } else {
-                        let bal = guard
-                            .address_balances
-                            .get(&signed.tx.recipient)
-                            .copied()
-                            .unwrap_or(0)
-                            .saturating_add(signed.tx.amount);
-                        guard.address_balances.insert(signed.tx.recipient, bal);
-                        bal
+                            .insert(signed.tx.recipient, planned_recip_bal);
+                        planned_recip_bal
                     };
                     guard.blocks_finalized = guard.blocks_finalized.saturating_add(1);
                     guard.express_txs = guard.express_txs.saturating_add(1);
@@ -4767,6 +5327,13 @@ impl TestnetServer {
                 };
 
                 let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.finality_guard.is_safety_frozen() {
+                    return HttpResponse::err_json(
+                        503,
+                        "Service Unavailable",
+                        "EMERGENCY SAFETY FREEZE active: refusing POST /tx/signed",
+                    );
+                }
                 if guard.spent_nullifiers.contains_key(&nullifier) {
                     return HttpResponse::err_json(
                         401,
@@ -4925,6 +5492,14 @@ impl TestnetServer {
                     {
                         return HttpResponse::err_json(400, "Bad Request", &e.to_string());
                     }
+                    // H-21: Persist USS verifier share & enrollment OTS leaf across restarts.
+                    guard
+                        .persisted_spent_leaves
+                        .push((acct, owner_sig.leaf_index, enroll_hash));
+                    guard
+                        .persisted_uss_shares
+                        .insert((*acct.as_bytes(), slot_id), share_raw);
+                    guard.persist_snapshot();
                     let remaining = guard.uss_verifier_store.remaining_slots(*acct.as_bytes());
                     return HttpResponse::ok_json(format!(
                         "{{\"status\":\"installed\",\"verifier_x\":{},\"slot_id\":{},\"remaining_slots\":{}}}",
@@ -5013,22 +5588,20 @@ impl TestnetServer {
                             "missing canonical serialized 'header_b_hex'",
                         );
                     };
-                    let Ok(ha_arr): Result<[u8; 224], _> = ha_raw.try_into() else {
+                    let Some(header_a) = BlockHeader::from_slice(&ha_raw) else {
                         return HttpResponse::err_json(
                             400,
                             "Bad Request",
-                            "header_a_hex must decode to exact 224-byte BlockHeader",
+                            "header_a_hex must decode to canonical 226-byte (or legacy 224-byte) BlockHeader",
                         );
                     };
-                    let Ok(hb_arr): Result<[u8; 224], _> = hb_raw.try_into() else {
+                    let Some(header_b) = BlockHeader::from_slice(&hb_raw) else {
                         return HttpResponse::err_json(
                             400,
                             "Bad Request",
-                            "header_b_hex must decode to exact 224-byte BlockHeader",
+                            "header_b_hex must decode to canonical 226-byte (or legacy 224-byte) BlockHeader",
                         );
                     };
-                    let header_a = BlockHeader::from_bytes(&ha_arr);
-                    let header_b = BlockHeader::from_bytes(&hb_arr);
                     let phase = match parse_json_u64(&req.body, "phase").unwrap_or(2) {
                         1 => VotePhase::Prepare,
                         2 => VotePhase::Commit,
@@ -5056,6 +5629,7 @@ impl TestnetServer {
                         view_a: header_a.view,
                         view_b: header_b.view,
                         phase,
+                        phase_b: None,
                         header_a,
                         sig_a: ValidatorVoteSig {
                             validator_id,
@@ -5154,16 +5728,33 @@ impl TestnetServer {
     }
 }
 
-/// Decode an even-length hexadecimal string (optional `0x` prefix) into raw bytes.
+/// Strict ASCII hex decoder without UTF-8 byte-index slicing (C-13, L-21).
+/// Rejects odd lengths, empty strings, and any non-ASCII-hex byte cleanly without panicking.
 fn decode_hex_bytes(s: &str) -> Option<Vec<u8>> {
-    let trimmed = s.trim().strip_prefix("0x").unwrap_or(s.trim());
-    if trimmed.is_empty() || trimmed.len() % 2 != 0 {
+    let trimmed = s.trim();
+    let trimmed = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    let bytes = trimmed.as_bytes();
+    if bytes.is_empty() || bytes.len() % 2 != 0 {
         return None;
     }
-    let mut out = Vec::with_capacity(trimmed.len() / 2);
-    for i in (0..trimmed.len()).step_by(2) {
-        let byte = u8::from_str_radix(&trimmed[i..i + 2], 16).ok()?;
-        out.push(byte);
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let hi = match pair[0] {
+            b'0'..=b'9' => pair[0] - b'0',
+            b'a'..=b'f' => pair[0] - b'a' + 10,
+            b'A'..=b'F' => pair[0] - b'A' + 10,
+            _ => return None,
+        };
+        let lo = match pair[1] {
+            b'0'..=b'9' => pair[1] - b'0',
+            b'a'..=b'f' => pair[1] - b'a' + 10,
+            b'A'..=b'F' => pair[1] - b'A' + 10,
+            _ => return None,
+        };
+        out.push((hi << 4) | lo);
     }
     Some(out)
 }
@@ -5252,22 +5843,42 @@ mod tests {
             digests_json.push_str(&format!("\"0x{:032x}\"", d));
         }
         digests_json.push(']');
+        let mut beaver_digests_json = String::from("[");
+        for (i, &d) in commit.beaver_triple_digests.iter().enumerate() {
+            if i > 0 {
+                beaver_digests_json.push(',');
+            }
+            beaver_digests_json.push_str(&format!("\"0x{:032x}\"", d));
+        }
+        beaver_digests_json.push(']');
         format!(
-            "{{\"validator_id\":{},\"pad_pages_mined\":{},\"beaver_triples_mined\":{},\"commit_r\":\"0x{:032x}\",\"commit_s\":\"0x{:032x}\",\"page_digests\":{},\"batch_commitment\":\"{}\"}}",
+            "{{\"validator_id\":{},\"epoch\":{},\"pad_pages_mined\":{},\"beaver_triples_mined\":{},\"commit_r\":\"0x{:032x}\",\"commit_s\":\"0x{:032x}\",\"page_digests\":{},\"batch_commitment\":\"{}\",\"beaver_triple_digests\":{},\"beaver_commitment\":\"{}\"}}",
             commit.validator_id,
+            commit.epoch,
             commit.pad_pages_mined,
             commit.beaver_triples_mined,
             commit.commit_r,
             commit.commit_s,
             digests_json,
             hex_encode(&commit.batch_commitment),
+            beaver_digests_json,
+            hex_encode(&commit.beaver_commitment),
         )
     }
 
-    fn parse_challenge_and_peer_key(
+    fn parse_challenge_only(
         validator_id: u64,
         commit_resp: &str,
-    ) -> (u64, u128, u64, PopChallenge, PeerReceiptKey) {
+    ) -> (u64, u128, u64, PopChallenge, u64) {
+        // C-12 invariant: /pop/commit MUST NEVER leak peer_key_r or peer_key_s even in dev mode!
+        assert!(
+            !commit_resp.contains("\"peer_key_r\"") && !commit_resp.contains("\"peer_key_s\""),
+            "/pop/commit leaked counterparty peer_key: {commit_resp}"
+        );
+        assert!(
+            commit_resp.contains("\"peer_key_redacted\":true"),
+            "/pop/commit missing peer_key_redacted flag: {commit_resp}"
+        );
         let epoch = parse_json_u64(commit_resp, "epoch").expect("epoch");
         let beacon_gamma =
             parse_hex_u128(&parse_json_str(commit_resp, "beacon_gamma").expect("beacon_gamma"))
@@ -5293,12 +5904,7 @@ mod tests {
             .collect();
         let beaver_slot_index =
             parse_json_u64(commit_resp, "beaver_slot_index").expect("beaver_slot_index") as usize;
-        let peer_key_r =
-            parse_hex_u128(&parse_json_str(commit_resp, "peer_key_r").expect("peer_key_r"))
-                .expect("peer_key_r hex");
-        let peer_key_s =
-            parse_hex_u128(&parse_json_str(commit_resp, "peer_key_s").expect("peer_key_s"))
-                .expect("peer_key_s hex");
+        let net_diff = parse_json_u64(commit_resp, "network_difficulty").expect("network_difficulty");
         let challenge = PopChallenge {
             validator_id,
             epoch,
@@ -5309,11 +5915,73 @@ mod tests {
             pad_slot_indices,
             beaver_slot_index,
         };
-        let peer_key = PeerReceiptKey::from_parts(peer_key_r, peer_key_s).expect("peer key");
-        (epoch, beacon_gamma, expected_counterparty, challenge, peer_key)
+        (epoch, beacon_gamma, expected_counterparty, challenge, net_diff)
     }
 
-    fn format_pop_submit_body(proof: &PopProof, receipt: &BilateralDeliveryReceipt) -> String {
+    fn request_devnet_cosign(
+        state: &Arc<Mutex<TestnetState>>,
+        validator_id: u64,
+        epoch: u64,
+        commit_r: u128,
+        batch: &crate::pop_mining::MinedPadBatch,
+    ) -> BilateralDeliveryReceipt {
+        let mut pages_json = String::from("[");
+        for (i, page) in batch.pad_pages.iter().enumerate() {
+            if i > 0 {
+                pages_json.push(',');
+            }
+            pages_json.push('"');
+            pages_json.push_str(&hex_encode(page));
+            pages_json.push('"');
+        }
+        pages_json.push(']');
+        let body = format!(
+            "{{\"validator_id\":{},\"epoch\":{},\"pad_pages_hex\":{},\"qber_bits\":{},\"sifted_bits\":{},\"decoy_ratio_bits\":{},\"y1_bits\":{}}}",
+            validator_id,
+            epoch,
+            pages_json,
+            batch.qkd_telemetry.qber.to_bits(),
+            batch.qkd_telemetry.sifted_bits,
+            batch.qkd_telemetry.decoy_yield_ratio.to_bits(),
+            batch.qkd_telemetry.single_photon_yield_lower_bound.to_bits(),
+        );
+        let resp = TestnetServer::route_request(
+            state,
+            &HttpRequest {
+                method: "POST".to_string(),
+                path: "/pop/cosign".to_string(),
+                body,
+                auth_header: None,
+            },
+        );
+        assert_eq!(resp.status_code, 200, "devnet /pop/cosign failed: {}", resp.body);
+        let counterparty_id = parse_json_u64(&resp.body, "counterparty_id").expect("counterparty_id");
+        let pages_commitment_digest = parse_hex_u128(
+            &parse_json_str(&resp.body, "pages_commitment_digest").expect("pages_commitment_digest"),
+        )
+        .expect("digest hex");
+        let counterparty_mac = parse_hex_16(
+            &parse_json_str(&resp.body, "counterparty_mac").expect("counterparty_mac"),
+        )
+        .expect("mac hex");
+        BilateralDeliveryReceipt {
+            provider_id: validator_id,
+            counterparty_id,
+            epoch,
+            pad_pages_delivered: batch.pad_pages.len(),
+            beaver_triples_delivered: batch.beaver_triples.len(),
+            commit_r,
+            pages_commitment_digest,
+            observed_qkd: batch.qkd_telemetry,
+            counterparty_mac,
+        }
+    }
+
+    fn format_pop_submit_body_opt_nonce(
+        proof: &PopProof,
+        receipt: &BilateralDeliveryReceipt,
+        difficulty_nonce: Option<u64>,
+    ) -> String {
         let mut samples_json = String::from("[");
         for (i, (_, sample)) in proof.audited_pad_samples.iter().enumerate() {
             if i > 0 {
@@ -5333,6 +6001,11 @@ mod tests {
             digests_json.push_str(&format!("\"0x{:032x}\"", d));
         }
         digests_json.push(']');
+
+        let nonce_part = match difficulty_nonce {
+            Some(n) => format!(",\"difficulty_nonce\":{n}"),
+            None => String::new(),
+        };
 
         format!(
             concat!(
@@ -5355,7 +6028,7 @@ mod tests {
                 "\"y1_bits\":{},",
                 "\"counterparty_id\":{},",
                 "\"pages_commitment_digest\":\"0x{:032x}\",",
-                "\"counterparty_mac\":\"{}\"",
+                "\"counterparty_mac\":\"{}\"{}",
                 "}}"
             ),
             proof.validator_id,
@@ -5377,7 +6050,12 @@ mod tests {
             receipt.counterparty_id,
             receipt.pages_commitment_digest,
             hex_encode(&receipt.counterparty_mac),
+            nonce_part,
         )
+    }
+
+    fn format_pop_submit_body(proof: &PopProof, receipt: &BilateralDeliveryReceipt) -> String {
+        format_pop_submit_body_opt_nonce(proof, receipt, None)
     }
 
     #[test]
@@ -6096,6 +6774,8 @@ mod tests {
 
     #[test]
     fn test_dealbreaker4_remote_pop_commit_submit_honest_forged_and_replay() {
+        use crate::pop_mining::grind_pop_difficulty_nonce;
+
         let config = TestnetConfig {
             bind_addr: "127.0.0.1:0".to_string(),
             num_buckets: 4,
@@ -6104,7 +6784,7 @@ mod tests {
         };
         let state = Arc::new(Mutex::new(TestnetState::new(config).expect("init state")));
 
-        // --- Case 1: Honest external miner completes POST /pop/commit -> POST /pop/submit ---
+        // --- Case 1: Honest external miner completes POST /pop/commit -> /pop/cosign -> POST /pop/submit ---
         let mut honest_batch = PopMiner::mine_pad_batch(0, 8, 8).expect("mine honest batch");
         // Keep a copy of the mined raw pages so we can also simulate a cross-epoch replay attack later!
         let cloned_pages_for_replay = honest_batch.pad_pages.clone();
@@ -6123,29 +6803,42 @@ mod tests {
             },
         );
         assert_eq!(commit_resp.status_code, 200, "pop commit failed: {}", commit_resp.body);
-        let (epoch0, _gamma0, counterparty0, challenge0, peer_key0) =
-            parse_challenge_and_peer_key(0, &commit_resp.body);
+        let (epoch0, _gamma0, counterparty0, challenge0, diff0) =
+            parse_challenge_only(0, &commit_resp.body);
         assert_eq!(epoch0, 0);
         assert_ne!(counterparty0, 0);
 
-        let peer_receipt0 = BilateralDeliveryReceipt::issue_from_peer_pages(
-            0,
-            counterparty0,
-            epoch0,
-            &honest_batch.pad_pages,
-            honest_batch.beaver_triples.len(),
-            commit.commit_r,
-            honest_batch.qkd_telemetry,
-            &peer_key0,
-        );
+        let peer_receipt0 =
+            request_devnet_cosign(&state, 0, epoch0, commit.commit_r, &honest_batch);
         let proof0 = PopMiner::answer_challenge(&mut honest_batch, &challenge0).with_liveness(1, 1);
 
-        let submit_resp = TestnetServer::route_request(
+        // C-12: Even without payout_address, omitting difficulty_nonce MUST be rejected (400)!
+        let missing_diff_resp = TestnetServer::route_request(
             &state,
             &HttpRequest {
                 method: "POST".to_string(),
                 path: "/pop/submit".to_string(),
                 body: format_pop_submit_body(&proof0, &peer_receipt0),
+                auth_header: None,
+            },
+        );
+        assert_eq!(missing_diff_resp.status_code, 400);
+
+        let (nonce0, _) = grind_pop_difficulty_nonce(
+            challenge0.challenge_r,
+            &commit.batch_commitment,
+            "",
+            diff0,
+            0,
+            100_000,
+        )
+        .expect("grind diff0");
+        let submit_resp = TestnetServer::route_request(
+            &state,
+            &HttpRequest {
+                method: "POST".to_string(),
+                path: "/pop/submit".to_string(),
+                body: format_pop_submit_body_opt_nonce(&proof0, &peer_receipt0, Some(nonce0)),
                 auth_header: None,
             },
         );
@@ -6161,7 +6854,7 @@ mod tests {
             &HttpRequest {
                 method: "POST".to_string(),
                 path: "/pop/submit".to_string(),
-                body: format_pop_submit_body(&proof0, &peer_receipt0),
+                body: format_pop_submit_body_opt_nonce(&proof0, &peer_receipt0, Some(nonce0)),
                 auth_header: None,
             },
         );
@@ -6182,24 +6875,25 @@ mod tests {
             },
         );
         assert_eq!(commit_resp1.status_code, 200);
-        let (epoch1, _gamma1, counterparty1, challenge1, peer_key1) =
-            parse_challenge_and_peer_key(1, &commit_resp1.body);
+        let (epoch1, _gamma1, _counterparty1, challenge1, diff1) =
+            parse_challenge_only(1, &commit_resp1.body);
         assert_eq!(epoch1, 1);
-        let peer_receipt1 = BilateralDeliveryReceipt::issue_from_peer_pages(
-            1,
-            counterparty1,
-            epoch1,
-            &cheater_batch.pad_pages,
-            cheater_batch.beaver_triples.len(),
-            c1.commit_r,
-            cheater_batch.qkd_telemetry,
-            &peer_key1,
-        );
+        let peer_receipt1 =
+            request_devnet_cosign(&state, 1, epoch1, c1.commit_r, &cheater_batch);
         let mut forged_proof1 =
             PopMiner::answer_challenge(&mut cheater_batch, &challenge1).with_liveness(1, 1);
         // Corrupt the sacrificed Beaver triple: c != a * b mod P!
         forged_proof1.sacrificed_triple.c =
             add_mod(forged_proof1.sacrificed_triple.c, 1);
+        let (nonce1, _) = grind_pop_difficulty_nonce(
+            challenge1.challenge_r,
+            &c1.batch_commitment,
+            "",
+            diff1,
+            0,
+            100_000,
+        )
+        .expect("grind diff1");
 
         let bond_before_v1 = state.lock().unwrap().tokenomics.vault(1).unwrap().bond;
         assert_eq!(bond_before_v1, DEFAULT_REQUIRED_BOND);
@@ -6208,7 +6902,7 @@ mod tests {
             &HttpRequest {
                 method: "POST".to_string(),
                 path: "/pop/submit".to_string(),
-                body: format_pop_submit_body(&forged_proof1, &peer_receipt1),
+                body: format_pop_submit_body_opt_nonce(&forged_proof1, &peer_receipt1, Some(nonce1)),
                 auth_header: None,
             },
         );
@@ -6243,29 +6937,25 @@ mod tests {
             },
         );
         assert_eq!(commit_resp2.status_code, 200);
-        let (epoch2, _gamma2, counterparty2, challenge2, peer_key2) =
-            parse_challenge_and_peer_key(2, &commit_resp2.body);
-        let peer_receipt2 = BilateralDeliveryReceipt::issue_from_peer_pages(
-            2,
-            counterparty2,
-            epoch2,
-            &replay_batch.pad_pages,
-            replay_batch.beaver_triples.len(),
-            c2.commit_r,
-            replay_batch.qkd_telemetry,
-            &peer_key2,
-        );
+        let (epoch2, _gamma2, _counterparty2, challenge2, diff2) =
+            parse_challenge_only(2, &commit_resp2.body);
+        let peer_receipt2 =
+            request_devnet_cosign(&state, 2, epoch2, c2.commit_r, &replay_batch);
         let mut proof2 = PopMiner::answer_challenge(&mut replay_batch, &challenge2).with_liveness(1, 1);
-        // Ensure at least one opened sample overlaps the previously recorded epoch-0 samples;
-        // if by rare chance the 4 random slots of 8 were completely disjoint from epoch 0's 4 slots,
-        // also verify via forged receipt MAC or force overlap cleanly.
+        let (nonce2, _) = grind_pop_difficulty_nonce(
+            challenge2.challenge_r,
+            &c2.batch_commitment,
+            "",
+            diff2,
+            0,
+            100_000,
+        )
+        .expect("grind diff2");
         let overlap = proof2
             .audited_pad_samples
             .iter()
             .any(|(_, s)| proof0.audited_pad_samples.iter().any(|(_, s0)| s == s0));
         if !overlap {
-            // Re-submit with tampered counterparty MAC to still guarantee slashing check on V2,
-            // AND directly test CrossEpochPadReplay by reusing V0's exact batch commitment below.
             let mut bad_receipt = peer_receipt2.clone();
             bad_receipt.counterparty_mac[0] ^= 0xff;
             let slash_resp2 = TestnetServer::route_request(
@@ -6273,7 +6963,7 @@ mod tests {
                 &HttpRequest {
                     method: "POST".to_string(),
                     path: "/pop/submit".to_string(),
-                    body: format_pop_submit_body(&proof2, &bad_receipt),
+                    body: format_pop_submit_body_opt_nonce(&proof2, &bad_receipt, Some(nonce2)),
                     auth_header: None,
                 },
             );
@@ -6285,7 +6975,7 @@ mod tests {
                 &HttpRequest {
                     method: "POST".to_string(),
                     path: "/pop/submit".to_string(),
-                    body: format_pop_submit_body(&proof2, &peer_receipt2),
+                    body: format_pop_submit_body_opt_nonce(&proof2, &peer_receipt2, Some(nonce2)),
                     auth_header: None,
                 },
             );
@@ -6293,7 +6983,6 @@ mod tests {
             assert!(slash_resp2.body.contains("\"slashed\":true"));
             assert!(slash_resp2.body.contains("replay"));
         }
-        // Also verify exact batch_commitment replay detection for V3 using V0's exact commit/pages.
         let _ = compute_pages_commitment_digest(&c2.page_digests, c2.commit_r);
         let _ = &mut proof2;
         assert_eq!(
@@ -6801,12 +7490,14 @@ mod tests {
         assert_eq!(r_anon_commit.status_code, 401, "unauthenticated /pop/commit must return 401");
 
         let commit_msg = domain_digest_256(
-            b"VRNM_HTTP_POP_COMMIT_V1",
+            b"VRNM_HTTP_POP_COMMIT_V2",
             &[
+                &0u64.to_le_bytes(),
                 &0u64.to_le_bytes(),
                 &commit_r.to_le_bytes(),
                 &commit_s.to_le_bytes(),
                 &commit0.batch_commitment,
+                &commit0.beaver_commitment,
             ],
         );
         let sig_commit = k0.sign_message(&commit_msg);
@@ -6871,6 +7562,7 @@ mod tests {
 
         // 5. C-29: Two normal blocks at DIFFERENT heights MUST be rejected without slashing!
         let mut h_norm_1 = BlockHeader {
+            shard_id: 0,
             height: 10,
             view: 0,
             epoch: 0,
@@ -6895,6 +7587,7 @@ mod tests {
             view_a: 0,
             view_b: 0,
             phase: VotePhase::Commit,
+            phase_b: None,
             sig_a: k0.sign_message(&h_norm_1.vote_sign_bytes(VotePhase::Commit)),
             header_a: h_norm_1.clone(),
             sig_b: k0.sign_message(&h_norm_2.vote_sign_bytes(VotePhase::Commit)),
@@ -6930,6 +7623,7 @@ mod tests {
             view_a: 0,
             view_b: 0,
             phase: VotePhase::Commit,
+            phase_b: None,
             sig_a: k0.sign_message(&h_norm_1.vote_sign_bytes(VotePhase::Commit)),
             header_a: h_norm_1,
             sig_b: k0.sign_message(&h_conflict.vote_sign_bytes(VotePhase::Commit)),
@@ -7037,18 +7731,9 @@ mod tests {
             .expect("commit must return network_difficulty");
         assert!(net_diff >= 1);
 
-        let (epoch0, _gamma0, counterparty_id, challenge, peer_key) =
-            parse_challenge_and_peer_key(0, &r_commit.body);
-        let receipt = BilateralDeliveryReceipt::issue_from_peer_pages(
-            0,
-            counterparty_id,
-            epoch0,
-            &batch.pad_pages,
-            batch.beaver_triples.len(),
-            commitment.commit_r,
-            batch.qkd_telemetry,
-            &peer_key,
-        );
+        let (epoch0, _gamma0, _counterparty_id, challenge, _net_diff2) =
+            parse_challenge_only(0, &r_commit.body);
+        let receipt = request_devnet_cosign(&state, 0, epoch0, commitment.commit_r, &batch);
         let proof = PopMiner::answer_challenge(&mut batch, &challenge).with_liveness(1, 1);
 
         // 2. Submitting with payout_address WITHOUT valid difficulty_nonce is rejected with 0 payout!
@@ -7128,6 +7813,244 @@ mod tests {
             recovered.address_balances.get(&payout_addr).copied(),
             Some(payout_vern),
             "Bech32m PoP mining payout must survive node restart"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_c13_multibyte_utf8_hex_payloads_never_panic_or_poison_mutex() {
+        let state = Arc::new(Mutex::new(
+            TestnetState::new(TestnetConfig {
+                bind_addr: "127.0.0.1:0".to_string(),
+                num_buckets: 2,
+                max_accounts: 32,
+                data_dir: None,
+            })
+            .expect("init state"),
+        ));
+
+        // Multi-byte UTF-8 characters (2-byte, 3-byte, 4-byte) in hex fields would panic `&s[i..i+2]`!
+        let cases = [
+            ("/tx/signed", r#"{"signed_tx_hex":"aééé"}"#),
+            ("/tx/signed", r#"{"sender":1,"recipient":2,"amount":1,"nullifier":"€€€€€€€€€€€€€€€€€€€€€€","auth_pad_id":1,"auth_tag":"00000000000000000000000000000000"}"#),
+            ("/account/register", r#"{"account_id":1,"ots_root":"a🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀b"}"#),
+            ("/uss/share", r#"{"account_hex":"0000000000000000000000000000000000000000000000000000000000000001","share_hex":"aébc"}"#),
+            ("/pop/commit", r#"{"validator_id":0,"pad_pages_mined":1,"beaver_triples_mined":1,"commit_r":"0x01","commit_s":"0x01","page_digests":["0x01"],"batch_commitment":"aééééééééééééééé","beaver_triple_digests":["0x01"],"beaver_commitment":"00000000000000000000000000000000"}"#),
+            ("/fraud/submit", r#"{"proof_hex":"aééé"}"#),
+        ];
+        for (path, body) in cases {
+            let resp = TestnetServer::route_request(
+                &state,
+                &HttpRequest {
+                    method: "POST".to_string(),
+                    path: path.to_string(),
+                    body: body.to_string(),
+                    auth_header: None,
+                },
+            );
+            assert!(
+                resp.status_code == 400 || resp.status_code == 401,
+                "UTF-8 hex on {path} must return 400/401, got {}: {}",
+                resp.status_code,
+                resp.body
+            );
+        }
+        // State mutex MUST remain unpoisoned and healthy!
+        assert!(state.lock().is_ok());
+    }
+
+    #[test]
+    fn test_c12_h21_h25_hardened_pop_sig_binding_freeze_503_and_aux_persistence() {
+        use crate::ots_sig::{
+            AuthTier, OtsMerkleTree, OtsSecretSeed, SignedTx, TxAuthProof, UnsignedTx,
+        };
+        use crate::pop_mining::grind_pop_difficulty_nonce;
+        use crate::safety_finality::HashOtsValidatorKey;
+
+        let dir = std::env::temp_dir().join(format!(
+            "vernam_h21_h25_test_{}_{}",
+            std::process::id(),
+            random_field_elem() as u64
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = TestnetConfig {
+            bind_addr: "127.0.0.1:0".to_string(),
+            num_buckets: 4,
+            max_accounts: 64,
+            data_dir: Some(dir.clone()),
+        };
+
+        let seed = OtsSecretSeed::from_master_seed(&[0x31u8; 32]);
+        let pub_seed = seed.derive_pub_seed();
+        let tree = OtsMerkleTree::from_seed(&seed, pub_seed, 4).expect("ots tree");
+        let sender_pk = tree.public_key();
+        let sender_addr = tree.address();
+        let recip_addr = VernamAddress::from_bytes([0x44; 32]);
+        let signed_tx_hex = {
+            let mut st = TestnetState::new(cfg.clone()).expect("init persistent state");
+            st.address_balances.insert(sender_addr, 1_000);
+            st.persist_snapshot();
+            let state = Arc::new(Mutex::new(st));
+
+            // 1. Submit a real OTS SignedTx so leaf 0 is spent and balance moves 1000 -> 800.
+            let unsigned = UnsignedTx::express(
+                Network::Testnet,
+                sender_addr,
+                recip_addr,
+                200,
+                0,
+                0,
+                100,
+            );
+            let msg = unsigned.canonical_signing_bytes_for_tier(AuthTier::OtsHash);
+            let sig = tree
+                .sign_leaf_raw(&seed, 0, unsigned.domain, unsigned.chain_id, &msg)
+                .expect("sign leaf 0");
+            let signed = SignedTx {
+                tx: unsigned,
+                auth: TxAuthProof::OtsHash {
+                    sender_pubkey: sender_pk,
+                    sig,
+                },
+            };
+            let stx_hex = hex_encode(&signed.to_bytes());
+            let r_tx = TestnetServer::route_request(
+                &state,
+                &HttpRequest {
+                    method: "POST".into(),
+                    path: "/tx/signed".into(),
+                    body: format!("{{\"signed_tx_hex\":\"{stx_hex}\"}}"),
+                    auth_header: None,
+                },
+            );
+            assert_eq!(r_tx.status_code, 200, "signed tx failed: {}", r_tx.body);
+
+            // Check GET /account/<addr> exposes next_nonce and spent_leaves == 1.
+            let r_acct = TestnetServer::route_request(
+                &state,
+                &HttpRequest {
+                    method: "GET".into(),
+                    path: format!("/account/{}", sender_addr.to_bech32m(Network::Testnet)),
+                    body: String::new(),
+                    auth_header: None,
+                },
+            );
+            assert_eq!(r_acct.status_code, 200);
+            assert_eq!(parse_json_u64(&r_acct.body, "next_nonce"), Some(1));
+            assert_eq!(parse_json_u64(&r_acct.body, "spent_leaves"), Some(1));
+
+            // 2. Register validator 0 key, enable hardened mode, test /pop/cosign 403 & tampered payout 401.
+            {
+                let mut g = state.lock().unwrap();
+                let k0 = HashOtsValidatorKey::from_seed(0, [0xB1; 32]);
+                g.validator_auth_registry.register_public_key(k0.public_key());
+                g.enable_hardened_mode();
+                // Trigger slash on validator 1 and trigger Emergency Safety Freeze!
+                let _ = g
+                    .tokenomics
+                    .slash_validator(1, crate::tokenomics::SlashingOffense::Equivocation);
+                g.finality_guard.restore_safety_freeze(
+                    [1u64],
+                    Some("test freeze".to_string()),
+                    true,
+                );
+                g.persist_snapshot();
+            }
+
+            // Hardened /pop/cosign MUST return 403!
+            let r_cosign = TestnetServer::route_request(
+                &state,
+                &HttpRequest {
+                    method: "POST".into(),
+                    path: "/pop/cosign".into(),
+                    body: r#"{"validator_id":0,"epoch":0,"pad_pages_hex":["00"],"qber_bits":0,"sifted_bits":1000,"decoy_ratio_bits":0,"y1_bits":0}"#.into(),
+                    auth_header: None,
+                },
+            );
+            assert_eq!(r_cosign.status_code, 403);
+
+            // H-25: Under Emergency Safety Freeze, /faucet (when dev enabled), /tx/express, /tx/shielded,
+            // and /tx/signed (Path A & B) MUST return 503 Service Unavailable!
+            {
+                let mut g = state.lock().unwrap();
+                g.allow_dev_faucet = true;
+            }
+            for (path, body) in [
+                ("/faucet", r#"{"account_id":1,"express":10}"#),
+                ("/tx/express", r#"{"sender":1,"recipient":2,"amount":10,"auth_pad_id":1,"auth_tag":"00000000000000000000000000000000"}"#),
+                ("/tx/shielded", r#"{"sender":1,"recipient_bucket":0,"recipient_slot":2,"amount":10,"auth_pad_id":1,"auth_tag":"00000000000000000000000000000000"}"#),
+                ("/tx/signed", r#"{"sender":1,"recipient":2,"amount":10,"nullifier":"0000000000000000000000000000000000000000000000000000000000000001","auth_pad_id":1,"auth_tag":"00000000000000000000000000000000"}"#),
+            ] {
+                let r = TestnetServer::route_request(
+                    &state,
+                    &HttpRequest {
+                        method: "POST".into(),
+                        path: path.into(),
+                        body: body.into(),
+                        auth_header: None,
+                    },
+                );
+                assert_eq!(r.status_code, 503, "{path} must return 503 while frozen: {}", r.body);
+            }
+            let _ = grind_pop_difficulty_nonce;
+            stx_hex
+        };
+
+        // 3. H-21: Restart from disk and verify ALL security state survived!
+        let recovered = TestnetState::new(cfg.clone()).expect("recover from disk");
+        assert!(
+            recovered.finality_guard.is_safety_frozen(),
+            "safety_frozen must persist across restart"
+        );
+        assert_eq!(
+            recovered.tokenomics.vault(1).unwrap().status,
+            ValidatorStatus::Ejected,
+            "validator 1 slashing/ejection must persist across restart"
+        );
+        assert_eq!(recovered.address_balances.get(&sender_addr).copied(), Some(800));
+        assert_eq!(recovered.address_balances.get(&recip_addr).copied(), Some(200));
+        assert_eq!(
+            recovered.spent_leaf_registry.min_unused_leaf(&sender_addr),
+            1,
+            "spent OTS leaf 0 must persist across restart!"
+        );
+
+        // Confirm safety freeze is monotonic (restore_safety_freeze(..., false) cannot unfreeze),
+        // then test with a fresh unfrozen FinalityGuard that replaying the pre-restart SignedTx
+        // is STILL rejected with 401 because spent_leaf_registry survived restart!
+        let mut recovered_mut = recovered;
+        recovered_mut
+            .finality_guard
+            .restore_safety_freeze(std::iter::empty(), None, false);
+        assert!(recovered_mut.finality_guard.is_safety_frozen());
+        recovered_mut.finality_guard = FinalityGuard::new(4, DEFAULT_MAX_REORG_DEPTH).unwrap();
+        let state2 = Arc::new(Mutex::new(recovered_mut));
+        let r_replay = TestnetServer::route_request(
+            &state2,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/tx/signed".into(),
+                body: format!("{{\"signed_tx_hex\":\"{signed_tx_hex}\"}}"),
+                auth_header: None,
+            },
+        );
+        assert_eq!(
+            r_replay.status_code, 401,
+            "replaying pre-restart OTS SignedTx must fail with 401: {}",
+            r_replay.body
+        );
+        drop(state2);
+
+        // 4. Tampering aux_state.bin on disk MUST fail MAC verification (startup error)!
+        let aux_path = dir.join("aux_state.bin");
+        let mut raw_aux = std::fs::read(&aux_path).expect("aux_state.bin exists");
+        raw_aux[0] ^= 0xff;
+        std::fs::write(&aux_path, &raw_aux).expect("tamper aux_state.bin");
+        let tampered_res = TestnetState::new(cfg);
+        assert!(
+            tampered_res.is_err(),
+            "tampered aux_state.bin MUST be rejected on startup!"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

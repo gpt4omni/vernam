@@ -239,28 +239,140 @@ fn parse_address_arg(raw: &str) -> Result<VernamAddress, String> {
     ))
 }
 
-fn resolve_watch_wallet(args: &[String], flag: &str) -> Result<WatchOnlyWallet, String> {
+fn resolve_watch_wallet_with_dir(
+    args: &[String],
+    flag: &str,
+) -> Result<(WatchOnlyWallet, Option<PathBuf>), String> {
     if let Some(dir) = get_flag(args, "--dir") {
         let p = PathBuf::from(&dir);
-        let wp = if p.is_file() { p } else { p.join("watch_only.json") };
-        return WatchOnlyWallet::load_json(&wp)
-            .map_err(|e| format!("failed to load watch wallet from {}: {e}", wp.display()));
+        let wp = if p.is_file() { p.clone() } else { p.join("watch_only.json") };
+        let w = WatchOnlyWallet::load_json(&wp)
+            .map_err(|e| format!("failed to load watch wallet from {}: {e}", wp.display()))?;
+        return Ok((w, wp.parent().map(Path::to_path_buf)));
     }
     let from = get_flag(args, flag)
         .ok_or_else(|| format!("missing required {flag} <watch_only.json|wallet_name> (or --dir <path>)"))?;
     let candidate = PathBuf::from(&from);
     if candidate.is_file() {
-        return WatchOnlyWallet::load_json(&candidate)
-            .map_err(|e| format!("failed to load watch wallet {}: {e}", candidate.display()));
+        let w = WatchOnlyWallet::load_json(&candidate)
+            .map_err(|e| format!("failed to load watch wallet {}: {e}", candidate.display()))?;
+        return Ok((w, candidate.parent().map(Path::to_path_buf)));
     }
     if candidate.is_dir() && candidate.join("watch_only.json").exists() {
-        return WatchOnlyWallet::load_json(candidate.join("watch_only.json"))
-            .map_err(|e| format!("failed to load watch wallet in {}: {e}", candidate.display()));
+        let wp = candidate.join("watch_only.json");
+        let w = WatchOnlyWallet::load_json(&wp)
+            .map_err(|e| format!("failed to load watch wallet in {}: {e}", wp.display()))?;
+        return Ok((w, Some(candidate)));
     }
     let valid = validate_wallet_name(&from).map_err(|e| format!("{e}"))?;
-    let wp = wallet_base_dir().join(valid).join("watch_only.json");
-    WatchOnlyWallet::load_json(&wp)
-        .map_err(|e| format!("failed to load watch wallet {}: {e}", wp.display()))
+    let wdir = wallet_base_dir().join(valid);
+    let wp = wdir.join("watch_only.json");
+    let w = WatchOnlyWallet::load_json(&wp)
+        .map_err(|e| format!("failed to load watch wallet {}: {e}", wp.display()))?;
+    Ok((w, Some(wdir)))
+}
+
+/// L-18: Resolve optional wallet passphrase safely from `--passphrase-file <path>`,
+/// `VRNM_WALLET_PASSPHRASE` env var, or (deprecated, warns to stderr) `--passphrase <pw>`.
+fn resolve_passphrase(args: &[String]) -> Result<Option<String>, String> {
+    if let Some(path) = get_flag(args, "--passphrase-file") {
+        let raw = fs::read_to_string(&path)
+            .map_err(|e| format!("failed to read --passphrase-file '{path}': {e}"))?;
+        let trimmed = raw.trim_end_matches(['\r', '\n']).to_string();
+        if trimmed.is_empty() {
+            return Err(format!("--passphrase-file '{path}' is empty"));
+        }
+        return Ok(Some(trimmed));
+    }
+    if let Ok(env_pw) = env::var("VRNM_WALLET_PASSPHRASE")
+        && !env_pw.is_empty()
+    {
+        return Ok(Some(env_pw));
+    }
+    if let Some(cli_pw) = get_flag(args, "--passphrase") {
+        eprintln!(
+            "WARNING: --passphrase exposes secrets via process arguments (/proc/cmdline) and shell history; prefer --passphrase-file <path> or VRNM_WALLET_PASSPHRASE."
+        );
+        return Ok(Some(cli_pw));
+    }
+    Ok(None)
+}
+
+/// Live Wallet Repeat-Send Nonce UX Fix:
+/// Compute a strictly monotonically increasing unique `nonce` so back-to-back sends of the
+/// same amount to the same recipient NEVER produce an identical `tx_hash` or trigger WAL
+/// crash-retry leaf-0 replay! Persists `next_nonce` atomically to `<wallet_dir>/tx_nonce.seq`
+/// (or `~/.vernam/nonce_<addr16>.seq`).
+fn resolve_auto_nonce(
+    wallet_dir_opt: Option<&Path>,
+    addr: &VernamAddress,
+    onchain_next_nonce: Option<u64>,
+    explicit_nonce: Option<u64>,
+) -> u64 {
+    let seq_path = match wallet_dir_opt {
+        Some(d) => d.join("tx_nonce.seq"),
+        None => wallet_base_dir().join(format!("nonce_{}.seq", &addr.to_hex()[..16])),
+    };
+    let local_next: u64 = fs::read_to_string(&seq_path)
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    let chosen = match explicit_nonce {
+        Some(n) => n,
+        None => onchain_next_nonce.unwrap_or(0).max(local_next),
+    };
+    let next_to_store = chosen.saturating_add(1).max(local_next);
+    if let Some(parent) = seq_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp = seq_path.with_extension("seq.tmp");
+    if fs::write(&tmp, format!("{next_to_store}\n")).is_ok() {
+        let _ = fs::rename(&tmp, &seq_path);
+    }
+    chosen
+}
+
+/// Minimal zero-dependency HTTP/1.1 JSON POST helper for `POST /pop/cosign` (C-12).
+fn http_post_json(base_url: &str, path: &str, body: &str) -> Result<String, String> {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let stripped = base_url
+        .trim()
+        .strip_prefix("http://")
+        .or_else(|| base_url.trim().strip_prefix("https://"))
+        .unwrap_or(base_url.trim());
+    let host_port = stripped.split('/').next().unwrap_or(stripped);
+    let mut stream = TcpStream::connect(host_port)
+        .map_err(|e| format!("connect {host_port} for {path} failed: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("write {path} failed: {e}"))?;
+    let mut raw = Vec::new();
+    stream
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("read {path} response failed: {e}"))?;
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let Some((head, resp_body)) = text.split_once("\r\n\r\n") else {
+        return Err(format!("malformed HTTP response from {path}"));
+    };
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(0);
+    if status != 200 {
+        return Err(format!("HTTP {status} from {path}: {resp_body}"));
+    }
+    Ok(resp_body.to_string())
 }
 
 fn get_all_flags(args: &[String], flag: &str) -> Vec<String> {
@@ -591,6 +703,7 @@ fn cmd_security_check() -> Result<(), String> {
     let mut lc = LightClient::new(3).map_err(|e| format!("light client: {e}"))?;
 
     let parent_hdr = BlockHeader {
+        shard_id: 0,
         height: 0,
         epoch: 0,
         view: 0,
@@ -606,6 +719,7 @@ fn cmd_security_check() -> Result<(), String> {
         timestamp_secs: 0,
     };
     let hdr_a = BlockHeader {
+        shard_id: 0,
         height: 1,
         epoch: 0,
         view: 0,
@@ -638,6 +752,7 @@ fn cmd_security_check() -> Result<(), String> {
                 view_a: 0,
                 view_b: 0,
                 phase: VotePhase::Commit,
+                phase_b: None,
                 header_a: hdr_a.clone(),
                 sig_a,
                 header_b: hdr_b,
@@ -1409,22 +1524,34 @@ fn format_pop_commit_json(commit: &PopCommitment) -> String {
         digests_json.push_str(&format!("\"0x{:032x}\"", d));
     }
     digests_json.push(']');
+    let mut beaver_digests_json = String::from("[");
+    for (i, &d) in commit.beaver_triple_digests.iter().enumerate() {
+        if i > 0 {
+            beaver_digests_json.push(',');
+        }
+        beaver_digests_json.push_str(&format!("\"0x{:032x}\"", d));
+    }
+    beaver_digests_json.push(']');
     format!(
-        "{{\"validator_id\":{},\"pad_pages_mined\":{},\"beaver_triples_mined\":{},\"commit_r\":\"0x{:032x}\",\"commit_s\":\"0x{:032x}\",\"page_digests\":{},\"batch_commitment\":\"{}\"}}",
+        "{{\"validator_id\":{},\"epoch\":{},\"pad_pages_mined\":{},\"beaver_triples_mined\":{},\"commit_r\":\"0x{:032x}\",\"commit_s\":\"0x{:032x}\",\"page_digests\":{},\"batch_commitment\":\"{}\",\"beaver_triple_digests\":{},\"beaver_commitment\":\"{}\"}}",
         commit.validator_id,
+        commit.epoch,
         commit.pad_pages_mined,
         commit.beaver_triples_mined,
         commit.commit_r,
         commit.commit_s,
         digests_json,
         hex_encode_bytes(&commit.batch_commitment),
+        beaver_digests_json,
+        hex_encode_bytes(&commit.beaver_commitment),
     )
 }
 
 fn format_pop_submit_json(
     proof: &PopProof,
     receipt: &BilateralDeliveryReceipt,
-    payout_opt: Option<(&str, u64)>,
+    payout_addr_opt: Option<&str>,
+    difficulty_nonce: u64,
 ) -> String {
     let mut samples_json = String::from("[");
     for (i, (_, sample)) in proof.audited_pad_samples.iter().enumerate() {
@@ -1446,11 +1573,11 @@ fn format_pop_submit_json(
     }
     digests_json.push(']');
 
-    let payout_extra = match payout_opt {
-        Some((addr, nonce)) => {
-            format!(",\"payout_address\":\"{addr}\",\"difficulty_nonce\":{nonce}")
+    let payout_extra = match payout_addr_opt {
+        Some(addr) => {
+            format!(",\"payout_address\":\"{addr}\",\"difficulty_nonce\":{difficulty_nonce}")
         }
-        None => String::new(),
+        None => format!(",\"difficulty_nonce\":{difficulty_nonce}"),
     };
 
     format!(
@@ -1571,12 +1698,14 @@ struct RemotePopRoundResult {
 
 /// Execute a real interactive remote Proof-of-Pad round against a Vernam testnet node:
 /// 1. Mine fresh OTP pages + Beaver triples locally (`PopMiner::mine_pad_batch`).
-/// 2. Pre-commit page digests to `POST /pop/commit` and read `network_difficulty`.
-/// 3. Grind LWMA-1 `difficulty_nonce` across `cores` threads when `payout_address` is set.
-/// 4. Open ONLY the challenged slots + sacrificed Beaver triple and co-sign the bilateral receipt.
-/// 5. Submit the proof to `POST /pop/submit` for real server-side verification & payout!
+/// 2. Pre-commit page & Beaver digests to `POST /pop/commit` and read `network_difficulty`.
+/// 3. Deliver pad pages to counterparty `POST /pop/cosign` to obtain a `BilateralDeliveryReceipt`
+///    (zero secret `peer_key_r`/`peer_key_s` exposure, C-12 / L-18).
+/// 4. ALWAYS grind LWMA-1 `difficulty_nonce` across `cores` threads (even when payout is omitted!).
+/// 5. Open ONLY the challenged slots + sacrificed Beaver triple and submit to `POST /pop/submit`.
 fn submit_remote_pop_round(
     rpc: &WalletRpcClient,
+    cosign_url: &str,
     validator_id: u64,
     pages: usize,
     triples: usize,
@@ -1619,12 +1748,6 @@ fn submit_remote_pop_round(
         .collect();
     let beaver_slot_index = parse_json_u64(&commit_resp, "beaver_slot_index")
         .ok_or_else(|| "missing 'beaver_slot_index'".to_string())? as usize;
-    let peer_key_r = parse_json_str(&commit_resp, "peer_key_r")
-        .and_then(|s| parse_hex_u128(&s))
-        .ok_or_else(|| "missing/invalid 'peer_key_r'".to_string())?;
-    let peer_key_s = parse_json_str(&commit_resp, "peer_key_s")
-        .and_then(|s| parse_hex_u128(&s))
-        .ok_or_else(|| "missing/invalid 'peer_key_s'".to_string())?;
 
     let challenge = PopChallenge {
         validator_id,
@@ -1636,34 +1759,70 @@ fn submit_remote_pop_round(
         pad_slot_indices,
         beaver_slot_index,
     };
-    let peer_key = PeerReceiptKey::from_parts(peer_key_r, peer_key_s)
-        .map_err(|e| format!("invalid peer_key from node: {e}"))?;
-    let peer_receipt = BilateralDeliveryReceipt::issue_from_peer_pages(
+
+    // C-12 / L-18: Request bilateral delivery co-signing via POST /pop/cosign (never leaking peer keys!).
+    let mut pages_json = String::from("[");
+    for (i, page) in batch.pad_pages.iter().enumerate() {
+        if i > 0 {
+            pages_json.push(',');
+        }
+        pages_json.push('"');
+        pages_json.push_str(&hex_encode_bytes(page));
+        pages_json.push('"');
+    }
+    pages_json.push(']');
+    let cosign_body = format!(
+        "{{\"validator_id\":{},\"epoch\":{},\"pad_pages_hex\":{},\"qber_bits\":{},\"sifted_bits\":{},\"decoy_ratio_bits\":{},\"y1_bits\":{}}}",
         validator_id,
-        expected_counterparty,
         epoch,
-        &batch.pad_pages,
-        batch.beaver_triples.len(),
-        commit.commit_r,
-        batch.qkd_telemetry,
-        &peer_key,
+        pages_json,
+        batch.qkd_telemetry.qber.to_bits(),
+        batch.qkd_telemetry.sifted_bits,
+        batch.qkd_telemetry.decoy_yield_ratio.to_bits(),
+        batch.qkd_telemetry.single_photon_yield_lower_bound.to_bits(),
     );
+    let cosign_resp = http_post_json(cosign_url, "/pop/cosign", &cosign_body)
+        .map_err(|e| format!("counterparty /pop/cosign failed (on hardened nodes pass --counterparty-url <peer>): {e}"))?;
+    let counterparty_id =
+        parse_json_u64(&cosign_resp, "counterparty_id").unwrap_or(expected_counterparty);
+    let pages_commitment_digest = parse_json_str(&cosign_resp, "pages_commitment_digest")
+        .and_then(|s| parse_hex_u128(&s))
+        .ok_or_else(|| "missing/invalid 'pages_commitment_digest' in /pop/cosign".to_string())?;
+    let mac_hex = parse_json_str(&cosign_resp, "counterparty_mac")
+        .ok_or_else(|| "missing 'counterparty_mac' in /pop/cosign".to_string())?;
+    if !mac_hex.is_ascii() || mac_hex.len() != 32 {
+        return Err("invalid 32-hex 'counterparty_mac' in /pop/cosign".to_string());
+    }
+    let mut counterparty_mac = [0u8; 16];
+    for (i, chunk) in mac_hex.as_bytes().chunks_exact(2).enumerate() {
+        let s = std::str::from_utf8(chunk).map_err(|_| "invalid hex")?;
+        counterparty_mac[i] = u8::from_str_radix(s, 16).map_err(|_| "invalid hex")?;
+    }
+    let peer_receipt = BilateralDeliveryReceipt {
+        provider_id: validator_id,
+        counterparty_id,
+        epoch,
+        pad_pages_delivered: batch.pad_pages.len(),
+        beaver_triples_delivered: batch.beaver_triples.len(),
+        commit_r: commit.commit_r,
+        pages_commitment_digest,
+        observed_qkd: batch.qkd_telemetry,
+        counterparty_mac,
+    };
     let proof = PopMiner::answer_challenge(&mut batch, &challenge).with_liveness(1, 1);
 
-    let (payout_payload, hashes_tried, hashrate_hps) = if let Some(addr) = payout_address {
-        let (nonce, tried, secs) = grind_difficulty_multithreaded(
-            challenge.challenge_r,
-            commit.batch_commitment,
-            addr,
-            network_difficulty,
-            cores,
-        );
-        (Some((addr, nonce)), tried, tried as f64 / secs)
-    } else {
-        (None, 0, 0.0)
-    };
+    // C-12: ALWAYS grind valid LWMA-1 difficulty_nonce even when payout_address is omitted!
+    let payout_bind = payout_address.unwrap_or("");
+    let (nonce, hashes_tried, secs) = grind_difficulty_multithreaded(
+        challenge.challenge_r,
+        commit.batch_commitment,
+        payout_bind,
+        network_difficulty,
+        cores,
+    );
+    let hashrate_hps = hashes_tried as f64 / secs;
 
-    let submit_body = format_pop_submit_json(&proof, &peer_receipt, payout_payload);
+    let submit_body = format_pop_submit_json(&proof, &peer_receipt, payout_address, nonce);
     let submit_resp = rpc
         .pop_submit(&submit_body)
         .map_err(|e| format!("POST /pop/submit failed: {e}"))?;
@@ -1719,12 +1878,13 @@ fn cmd_miner(args: &[String]) -> Result<(), String> {
         None => None,
     };
     let node_url = resolve_node_url(args, None);
+    let cosign_url = get_flag(args, "--counterparty-url").unwrap_or_else(|| node_url.clone());
     let rpc = WalletRpcClient::new(&node_url).map_err(|e| format!("rpc: {e}"))?;
 
     println!("========================================================================");
-    println!("  VERNAM (VRNM) v4.1 INTERACTIVE PROOF-OF-PAD (PoP) ENTROPY MINER");
+    println!("  VERNAM (VRNM) v4.2 INTERACTIVE PROOF-OF-PAD (PoP) ENTROPY MINER");
     println!("  Validator ID : V{validator_id} | Worker Cores : {cores}");
-    println!("  Target Node  : {node_url} (POST /pop/commit -> POST /pop/submit)");
+    println!("  Target Node  : {node_url} (POST /pop/commit -> /pop/cosign -> /pop/submit)");
     if let Some(ref addr) = payout_address {
         println!("  Payout Addr  : {addr} (Bech32m verified)");
     }
@@ -1740,6 +1900,7 @@ fn cmd_miner(args: &[String]) -> Result<(), String> {
         let t0 = Instant::now();
         let res = submit_remote_pop_round(
             &rpc,
+            &cosign_url,
             validator_id,
             pages,
             triples,
@@ -1786,6 +1947,9 @@ fn cmd_install_gui(args: &[String]) -> Result<(), String> {
     let want_system = has_flag(args, "--system");
     let script_name = if want_system { "install" } else { "install-local" };
 
+    // L-18: NEVER search untrusted current working directory (`./gui`, `./vernam-wallet`)
+    // to prevent CWD script-hijack execution! Require explicit `--gui-dir`, `VRNM_GUI_DIR`,
+    // or a trusted sibling directory relative to the installed executable.
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Some(explicit) = get_flag(args, "--gui-dir") {
         candidates.push(PathBuf::from(explicit));
@@ -1795,18 +1959,13 @@ fn cmd_install_gui(args: &[String]) -> Result<(), String> {
     {
         candidates.push(PathBuf::from(env_dir));
     }
-    if let Ok(cwd) = env::current_dir() {
-        candidates.push(cwd.join("gui"));
-        candidates.push(cwd.join("vernam-wallet"));
-        if let Some(parent) = cwd.parent() {
-            candidates.push(parent.join("vernam-wallet"));
-            candidates.push(parent.join("Work").join("vernam-wallet"));
+    if let Ok(exe) = env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        candidates.push(exe_dir.join("gui"));
+        if let Some(repo_root) = exe_dir.parent().and_then(Path::parent) {
+            candidates.push(repo_root.join("gui"));
         }
-    }
-    if let Ok(home) = env::var("HOME") {
-        let h = PathBuf::from(home);
-        candidates.push(h.join("Work").join("vernam-wallet"));
-        candidates.push(h.join("vernam-wallet"));
     }
 
     let gui_dir = candidates
@@ -1814,7 +1973,7 @@ fn cmd_install_gui(args: &[String]) -> Result<(), String> {
         .find(|d| d.join("bin").join(script_name).is_file())
         .ok_or_else(|| {
             format!(
-                "Vernam Wallet GUI source directory not found (expected bin/{script_name}). Pass --gui-dir <path> or set VRNM_GUI_DIR."
+                "Vernam Wallet GUI source directory not found (expected bin/{script_name}). Pass --gui-dir <path> or set VRNM_GUI_DIR (untrusted CWD search is disabled)."
             )
         })?;
 
@@ -1974,7 +2133,7 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
                 Some(s) => s.parse::<u8>().map_err(|_| "invalid --height <u8>")?,
                 None => 10, // 2^10 = 1,024 one-time signatures by default
             };
-            let pass_owned = get_flag(rest, "--passphrase");
+            let pass_owned = resolve_passphrase(rest)?;
             let pass_bytes = pass_owned.as_deref().map(str::as_bytes);
             let want_hybrid = has_flag(rest, "--hybrid") || has_flag(rest, "--uss");
             let include_view_key = has_flag(rest, "--export-view-key");
@@ -2062,7 +2221,7 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "prepare-tx" => {
-            let watch = resolve_watch_wallet(rest, "--from")?;
+            let (watch, watch_dir) = resolve_watch_wallet_with_dir(rest, "--from")?;
             let to_arg = get_flag(rest, "--to").ok_or("missing --to <vrnm1...|hex|wallet_name>")?;
             let recipient = parse_address_arg(&to_arg)?;
             let amount: u64 = get_flag(rest, "--amount")
@@ -2073,23 +2232,25 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
                 Some(s) => s.parse().map_err(|_| "invalid --fee <u64>")?,
                 None => 10_000,
             };
-            let nonce: u64 = match get_flag(rest, "--nonce") {
-                Some(s) => s.parse().map_err(|_| "invalid --nonce <u64>")?,
-                None => 0,
+            let explicit_nonce: Option<u64> = match get_flag(rest, "--nonce") {
+                Some(s) => Some(s.parse().map_err(|_| "invalid --nonce <u64>")?),
+                None => None,
             };
             let expiry_height: u64 = match get_flag(rest, "--expiry") {
                 Some(s) => s.parse().map_err(|_| "invalid --expiry <u64>")?,
                 None => 0,
             };
+            let node_url = get_flag(rest, "--node").unwrap_or_else(|| watch.node_url.clone());
+            let account_json = WalletRpcClient::new(&node_url)
+                .ok()
+                .and_then(|rpc| rpc.get_account_state(&watch.address, watch.network).ok());
             let min_unused_leaf: u32 = if let Some(s) = get_flag(rest, "--min-leaf") {
                 s.parse::<u32>().map_err(|_| "invalid --min-leaf <u32>")?
             } else {
                 // H-08: Validate fetched min_unused_leaf via u32::try_from + tree capacity guard!
-                let node_url = get_flag(rest, "--node").unwrap_or_else(|| watch.node_url.clone());
-                let fetched_opt = WalletRpcClient::new(&node_url)
-                    .ok()
-                    .and_then(|rpc| rpc.get_account_state(&watch.address, watch.network).ok())
-                    .and_then(|json| parse_json_u64(&json, "min_unused_leaf"));
+                let fetched_opt = account_json
+                    .as_deref()
+                    .and_then(|json| parse_json_u64(json, "min_unused_leaf"));
                 match fetched_opt {
                     Some(v) => u32::try_from(v).map_err(|_| {
                         format!(
@@ -2099,6 +2260,17 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
                     None => 0,
                 }
             };
+            let onchain_next_nonce = account_json.as_deref().and_then(|json| {
+                parse_json_u64(json, "next_nonce")
+                    .or_else(|| parse_json_u64(json, "spent_leaves"))
+                    .or_else(|| parse_json_u64(json, "min_unused_leaf"))
+            });
+            let nonce = resolve_auto_nonce(
+                watch_dir.as_deref(),
+                &watch.address,
+                onchain_next_nonce,
+                explicit_nonce,
+            );
             let out_path = get_flag(rest, "--out").unwrap_or_else(|| "unsigned_tx.json".to_string());
             let note = get_flag(rest, "--note");
             let env = online_prepare_unsigned_tx(
@@ -2114,7 +2286,7 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
             )
             .map_err(|e| format!("prepare-tx failed: {e}"))?;
             println!("{}", env.human_summary());
-            println!("Saved unsigned transaction envelope to {out_path}");
+            println!("Saved unsigned transaction envelope to {out_path} (nonce={nonce})");
             Ok(())
         }
         "sign-offline" => {
@@ -2127,7 +2299,7 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
             };
             let in_path = get_flag(rest, "--in").ok_or("missing --in <unsigned_tx.json>")?;
             let out_path = get_flag(rest, "--out").unwrap_or_else(|| "signed_tx.json".to_string());
-            let pass_owned = get_flag(rest, "--passphrase");
+            let pass_owned = resolve_passphrase(rest)?;
             let pass_bytes = pass_owned.as_deref().map(str::as_bytes);
             let want_hybrid = has_flag(rest, "--hybrid") || has_flag(rest, "--uss");
 
@@ -2355,24 +2527,24 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
             // v3.0 OTS/Hybrid wallet path (when ots_keystore.bin is present in wallet dir)
             if dir.join("ots_keystore.bin").exists() {
                 let recipient = parse_address_arg(&to_arg)?;
-                let pass_owned = get_flag(rest, "--passphrase");
+                let pass_owned = resolve_passphrase(rest)?;
                 let pass_bytes = pass_owned.as_deref().map(str::as_bytes);
                 let fee: u64 = match get_flag(rest, "--fee") {
                     Some(s) => s.parse().map_err(|_| "invalid --fee <u64>")?,
                     None => 10_000,
                 };
-                let nonce: u64 = match get_flag(rest, "--nonce") {
-                    Some(s) => s.parse().map_err(|_| "invalid --nonce <u64>")?,
-                    None => 0,
+                let explicit_nonce: Option<u64> = match get_flag(rest, "--nonce") {
+                    Some(s) => Some(s.parse().map_err(|_| "invalid --nonce <u64>")?),
+                    None => None,
                 };
                 let mut ks = OtsKeystoreWal::open(&dir, pass_bytes)
                     .map_err(|e| format!("open OTS wallet: {e}"))?;
                 let node_url = resolve_node_url(rest, None);
                 let rpc = WalletRpcClient::new(&node_url).map_err(|e| format!("rpc: {e}"))?;
-                let min_leaf = match rpc
-                    .get_account_state(&ks.address(), ks.network())
-                    .ok()
-                    .and_then(|j| parse_json_u64(&j, "min_unused_leaf"))
+                let acct_json = rpc.get_account_state(&ks.address(), ks.network()).ok();
+                let min_leaf = match acct_json
+                    .as_deref()
+                    .and_then(|j| parse_json_u64(j, "min_unused_leaf"))
                 {
                     Some(v) => Some(u32::try_from(v).map_err(|_| {
                         format!(
@@ -2381,6 +2553,17 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
                     })?),
                     None => None,
                 };
+                let onchain_next_nonce = acct_json.as_deref().and_then(|j| {
+                    parse_json_u64(j, "next_nonce")
+                        .or_else(|| parse_json_u64(j, "spent_leaves"))
+                        .or_else(|| parse_json_u64(j, "min_unused_leaf"))
+                });
+                let nonce = resolve_auto_nonce(
+                    Some(&dir),
+                    &ks.address(),
+                    onchain_next_nonce,
+                    explicit_nonce,
+                );
                 let unsigned = UnsignedTx::express(
                     ks.network(),
                     ks.address(),
@@ -2469,15 +2652,15 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
             // v3.0 OTS/Hybrid Shielded path: commit blinded ClientBlindedVault deposit note into UnsignedTx::shielded payload_hash!
             if dir.join("ots_keystore.bin").exists() {
                 let recipient = parse_address_arg(&to_arg)?;
-                let pass_owned = get_flag(rest, "--passphrase");
+                let pass_owned = resolve_passphrase(rest)?;
                 let pass_bytes = pass_owned.as_deref().map(str::as_bytes);
                 let fee: u64 = match get_flag(rest, "--fee") {
                     Some(s) => s.parse().map_err(|_| "invalid --fee <u64>")?,
                     None => 10_000,
                 };
-                let nonce: u64 = match get_flag(rest, "--nonce") {
-                    Some(s) => s.parse().map_err(|_| "invalid --nonce <u64>")?,
-                    None => 0,
+                let explicit_nonce: Option<u64> = match get_flag(rest, "--nonce") {
+                    Some(s) => Some(s.parse().map_err(|_| "invalid --nonce <u64>")?),
+                    None => None,
                 };
                 let mut ks = OtsKeystoreWal::open(&dir, pass_bytes)
                     .map_err(|e| format!("open OTS wallet: {e}"))?;
@@ -2504,10 +2687,10 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
                 let payload_hash = h.finalize();
                 let node_url = resolve_node_url(rest, None);
                 let rpc = WalletRpcClient::new(&node_url).map_err(|e| format!("rpc: {e}"))?;
-                let min_leaf = match rpc
-                    .get_account_state(&ks.address(), ks.network())
-                    .ok()
-                    .and_then(|j| parse_json_u64(&j, "min_unused_leaf"))
+                let acct_json = rpc.get_account_state(&ks.address(), ks.network()).ok();
+                let min_leaf = match acct_json
+                    .as_deref()
+                    .and_then(|j| parse_json_u64(j, "min_unused_leaf"))
                 {
                     Some(v) => Some(u32::try_from(v).map_err(|_| {
                         format!(
@@ -2516,6 +2699,17 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
                     })?),
                     None => None,
                 };
+                let onchain_next_nonce = acct_json.as_deref().and_then(|j| {
+                    parse_json_u64(j, "next_nonce")
+                        .or_else(|| parse_json_u64(j, "spent_leaves"))
+                        .or_else(|| parse_json_u64(j, "min_unused_leaf"))
+                });
+                let nonce = resolve_auto_nonce(
+                    Some(&dir),
+                    &ks.address(),
+                    onchain_next_nonce,
+                    explicit_nonce,
+                );
                 let unsigned = UnsignedTx::shielded(
                     ks.network(),
                     ks.address(),
@@ -2653,9 +2847,12 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
                 None => None,
             };
             let node_url = resolve_node_url(rest, None);
+            let cosign_url =
+                get_flag(rest, "--counterparty-url").unwrap_or_else(|| node_url.clone());
             let rpc = WalletRpcClient::new(&node_url).map_err(|e| format!("rpc: {e}"))?;
             let out = submit_remote_pop_round(
                 &rpc,
+                &cosign_url,
                 validator_id,
                 pages,
                 triples,
@@ -2727,7 +2924,8 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             ch.accept_tick(tk).map_err(|e| format!("{e}"))?;
         }
         let tick_ns = t_tick.elapsed().as_nanos() as f64 / 10_000.0;
-        let l2_stream_tps = benchmark_l2_stream_ticks_per_sec(4, 200_000);
+        let full_tick_tps = 1e9 / tick_ns.max(1.0);
+        let l2_stream_cw_only_tps = benchmark_l2_stream_ticks_per_sec(4, 200_000);
 
         println!("[F] AVX-512IFMA SPDZ SIMD Batch & Pure-IT L2 Streaming Payment Channels:");
         println!(
@@ -2736,24 +2934,25 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             spdz_simd_cps / 1e6
         );
         println!(
-            "    ItStreamChannel 1-Tick Latency       : {:>12.1} ns/tick (< 1 us, feeless L2, P=NP-proof)",
-            tick_ns
+            "    ItStreamChannel 1T Full Tick         : {:>12.1} ns/tick ({:.2}M ticks/s; real SHA3-256 + CW-MAC + pad burn)",
+            tick_ns,
+            full_tick_tps / 1e6
         );
         println!(
-            "    ItStreamChannel 4T AVX-512 Burst     : {:>12.2}M ticks/s (100% real CW-MAC/tick)",
-            l2_stream_tps / 1e6
+            "    ItStreamChannel 4T CW-MAC Microbench : {:>12.2}M ticks/s (in-register CW-MAC only; zero SHAKE256/SHA3/pad-burn)",
+            l2_stream_cw_only_tps / 1e6
         );
         return Ok(());
     }
 
     if has_flag(args, "--wan-sol") {
         println!("========================================================================");
-        println!("  VERNAM (VRNM) v4.0 — EMPIRICAL 100ms SPEED-OF-LIGHT WAN-RTT TCP PROOF");
+        println!("  VERNAM (VRNM) v4.2 - EMPIRICAL 100ms DELAY-PIPE TCP BENCHMARK");
         println!("  Zero External Crates | VRM3 Binary Wire | Sliding-Window Pipelined TCP");
         println!("========================================================================\n");
 
         let dag_wan = run_wan_sol_tcp_proof()?;
-        println!("[1/2] Mysticeti Pipelined DAG Over Real TCP (0 ms Loopback vs 100 ms WAN RTT):");
+        println!("[1/2] Mysticeti Pipelined DAG Over Real TCP (0 ms Loopback vs 100 ms Delay Pipe):");
         println!(
             "  Loopback (0 ms RTT)   : {:>12.0} TPS | {:.2} B/tx | avg wave={:.3} ms",
             dag_wan.local_0ms_bench.real_tcp_tps,
@@ -2761,7 +2960,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             dag_wan.local_0ms_bench.avg_wave_latency_ms
         );
         println!(
-            "  WAN Pipe (100 ms RTT) : {:>12.0} TPS | {:.2} B/tx | 1,024-shard global={:.2}B TPS ({:.1} Mbps/shard, {:.2} Mbps beacon)\n",
+            "  Delay Pipe (100 ms)   : {:>12.0} TPS | {:.2} B/tx | 1,024-shard calc={:.2}B TPS ({:.1} Mbps/shard, {:.2} Mbps beacon)\n",
             dag_wan.wan_100ms_bench.real_tcp_tps,
             dag_wan.wan_100ms_bench.bytes_per_tx_wire,
             dag_wan.projected_1024_shard_wan_tps / 1e9,
@@ -2770,21 +2969,21 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         );
 
         let (lb, wan) = run_wan_sol_benchmark();
-        println!("[2/2] 4-Daemon Multi-Socket Pipelined BFT Cluster (VRM3 + AVX-512IFMA CW-MAC):");
+        println!("[2/2] 4-Thread Single-Process 1-Hop Pipelined TCP Replication (Online Framing+MAC; NOT 2-Phase BFT):");
         println!(
-            "  Loopback (0 ms RTT)   : {:>12.0} TPS | p50={:.3} ms | {:.2} B/tx | {:.1} Mbps",
-            lb.wall_tps, lb.p50_finality_ms, lb.wire_bytes_per_tx, lb.wire_mbps
+            "  Loopback (0 ms RTT)   : {:>12.0} TPS | p50={:.3} ms | {:.2} B/tx 3x fanout ({:.2} B/tx link) | {:.1} Mbps agg",
+            lb.wall_tps, lb.p50_finality_ms, lb.wire_bytes_per_tx, lb.per_link_bytes_per_tx, lb.wire_mbps
         );
         println!(
-            "  WAN Pipe (100 ms RTT) : {:>12.0} TPS (steady-state; wall={:.0} TPS) | RTT={} ms | W={}",
-            wan.steady_state_tps, wan.wall_tps, wan.wan_rtt_ms, wan.pipeline_window
+            "  Delay Pipe (100 ms)   : {:>12.0} TPS (wall-clock) | RTT={} ms | W={} | {:.1} Mbps agg",
+            wan.wall_tps, wan.wan_rtt_ms, wan.pipeline_window, wan.wire_mbps
         );
         return Ok(());
     }
 
     println!("========================================================================");
-    println!("  VERNAM (VRNM) v4.0 — TURBO SIMD & ALGEBRAIC IT-MPC BENCHMARKS");
-    println!("  (Tip: pass `--hyper` for 1B+ TPS suite or `--wan-sol` for 100ms WAN TCP proof)");
+    println!("  VERNAM (VRNM) v4.2 - TURBO SIMD & ALGEBRAIC IT-MPC BENCHMARKS");
+    println!("  (Tip: pass `--hyper` for honest multi-track suite or `--wan-sol` for 100ms delay-pipe TCP)");
     println!("  Zero external crates | Zero SHA-256 / RSA / ECDSA / AES / zk-SNARKs");
     println!("========================================================================\n");
 
@@ -3427,5 +3626,96 @@ fn main() {
     if let Err(err) = res {
         eprintln!("error: {err}");
         process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    #[test]
+    fn test_repeat_send_auto_nonce_produces_unique_tx_hashes() {
+        let dir = env::temp_dir().join(format!(
+            "vernam_cli_nonce_test_{}_{}",
+            process::id(),
+            random_field_elem() as u64
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let sender = VernamAddress::from_bytes([0x11; 32]);
+        let recipient = VernamAddress::from_bytes([0x22; 32]);
+
+        // Two consecutive 50 VRNM sends to the exact same recipient without --nonce
+        // MUST receive strictly increasing nonces (0, 1) and distinct tx_hash values!
+        let n0 = resolve_auto_nonce(Some(&dir), &sender, Some(0), None);
+        let n1 = resolve_auto_nonce(Some(&dir), &sender, Some(0), None);
+        let n2 = resolve_auto_nonce(Some(&dir), &sender, Some(5), None);
+        let n3 = resolve_auto_nonce(Some(&dir), &sender, None, None);
+        assert_eq!(n0, 0);
+        assert_eq!(n1, 1);
+        assert_eq!(n2, 5);
+        assert_eq!(n3, 6);
+
+        let tx0 = UnsignedTx::express(Network::Testnet, sender, recipient, 50, 10_000, n0, 0);
+        let tx1 = UnsignedTx::express(Network::Testnet, sender, recipient, 50, 10_000, n1, 0);
+        assert_ne!(
+            tx0.tx_hash(),
+            tx1.tx_hash(),
+            "repeat sends of identical amount to identical recipient must never collide on tx_hash"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_l18_passphrase_file_and_c12_pop_json_formatting() {
+        let dir = env::temp_dir().join(format!(
+            "vernam_cli_pw_test_{}_{}",
+            process::id(),
+            random_field_elem() as u64
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let pw_file = dir.join("wallet.pass");
+        fs::write(&pw_file, "super-secret-pass\n").unwrap();
+
+        let args = vec![
+            "--passphrase-file".to_string(),
+            pw_file.to_string_lossy().into_owned(),
+        ];
+        assert_eq!(
+            resolve_passphrase(&args).unwrap().as_deref(),
+            Some("super-secret-pass")
+        );
+
+        let mut batch = PopMiner::mine_pad_batch(0, 4, 4).unwrap();
+        let commit = PopMiner::commit_batch(
+            &batch,
+            random_nonzero_field_elem(),
+            random_field_elem(),
+        );
+        let cj = format_pop_commit_json(&commit);
+        assert!(cj.contains("\"beaver_triple_digests\":"));
+        assert!(cj.contains("\"beaver_commitment\":"));
+        let ch = PopAuditor::issue_beacon_challenge(0, 0, 12345u128, 2).unwrap();
+        let proof = PopMiner::answer_challenge(&mut batch, &ch);
+        let rcpt = BilateralDeliveryReceipt::issue_from_peer_pages(
+            0,
+            1,
+            0,
+            &batch.pad_pages,
+            4,
+            commit.commit_r,
+            batch.qkd_telemetry,
+            &PeerReceiptKey::generate(),
+        );
+        let sj = format_pop_submit_json(&proof, &rcpt, None, 42);
+        assert!(
+            sj.contains("\"difficulty_nonce\":42"),
+            "difficulty_nonce must always be emitted even when payout_address is omitted"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

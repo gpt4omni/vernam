@@ -1074,7 +1074,7 @@ fn execute_shard_phase1(
 struct ShardSlot {
     accounts: UnsafeCell<Vec<AccountSlot>>,
     backup: UnsafeCell<Vec<AccountSlot>>,
-    sender_keys: Vec<u128>,
+    sender_keys: UnsafeCell<Vec<u128>>,
     outbox: UnsafeCell<Vec<Vec<CrossShardCredit>>>,
     owned_objects: UnsafeCell<Vec<OwnedObjectSlot>>,
     phase1_res: UnsafeCell<ShardPhase1Result>,
@@ -1121,6 +1121,7 @@ pub struct HyperShardedCluster {
     total_committed_txs: u64,
     initial_supply: u128,
     registered_mode_a_keys: BTreeMap<(usize, usize), (u128, u128)>,
+    registered_mode_b_shares: BTreeMap<(usize, u64), (u128, u128, u128)>,
     require_registered_verifier_keys: bool,
 }
 
@@ -1161,6 +1162,12 @@ impl HyperShardedCluster {
         let shard_shift = num_shards.trailing_zeros();
         let shard_mask = num_shards - 1;
 
+        // C-08: Derive per-account sender authentication keys from a fresh 256-bit OS-CSPRNG
+        // cluster secret (never publicly computable from `account_id` alone!), and allow users
+        // to overwrite with explicitly registered keys via `register_sender_key`.
+        let mut cluster_key_seed = [0u8; 32];
+        crate::field::fill_os_random(&mut cluster_key_seed);
+
         let mut shards = Vec::with_capacity(num_shards);
         for s in 0..num_shards {
             let accts = vec![
@@ -1174,7 +1181,10 @@ impl HyperShardedCluster {
             let mut sender_keys = Vec::with_capacity(accounts_per_shard);
             for local in 0..accounts_per_shard {
                 let g = ((local << shard_shift) | s) as u32;
-                let kh = sha3_256_domain(b"VRNM_HYPER_ACCT_KEY_V1", &g.to_le_bytes());
+                let mut msg = [0u8; 36];
+                msg[0..32].copy_from_slice(&cluster_key_seed);
+                msg[32..36].copy_from_slice(&g.to_le_bytes());
+                let kh = sha3_256_domain(b"VRNM_HYPER_CSPRNG_ACCT_KEY_V2", &msg);
                 let raw = u128::from_le_bytes(kh[0..16].try_into().unwrap()) & ((1u128 << 127) - 1);
                 let kr = reduce(raw);
                 sender_keys.push(if kr == 0 { 1 } else { kr });
@@ -1197,7 +1207,7 @@ impl HyperShardedCluster {
             shards.push(ShardSlot {
                 accounts: UnsafeCell::new(accts),
                 backup: UnsafeCell::new(backup),
-                sender_keys,
+                sender_keys: UnsafeCell::new(sender_keys),
                 outbox: UnsafeCell::new(outbox),
                 owned_objects: UnsafeCell::new(objs),
                 phase1_res: UnsafeCell::new(ShardPhase1Result {
@@ -1211,6 +1221,7 @@ impl HyperShardedCluster {
                 phase2_ok: AtomicBool::new(true),
             });
         }
+        crate::ct_hardening::zeroize_bytes(&mut cluster_key_seed);
 
         let initial_supply = total_accounts_u128 * (initial_balance as u128);
 
@@ -1248,6 +1259,7 @@ impl HyperShardedCluster {
             total_committed_txs: 0,
             initial_supply,
             registered_mode_a_keys: BTreeMap::new(),
+            registered_mode_b_shares: BTreeMap::new(),
             require_registered_verifier_keys: false,
         })
     }
@@ -1259,8 +1271,8 @@ impl HyperShardedCluster {
             .store(require, Ordering::Release);
     }
 
-    /// Enable or disable strict cluster-registered single-use verifier keys (rejects untrusted
-    /// self-supplied batch verifier keys, C-13).
+    /// Enable or disable strict cluster-registered single-use verifier keys across BOTH
+    /// `ModeAStride8PolyCw`, `ModeBLinearFoldedUss`, and `execute_owned_object_fast_batch` (C-08).
     pub fn set_require_registered_verifier_keys(&mut self, require: bool) {
         self.require_registered_verifier_keys = require;
     }
@@ -1284,11 +1296,59 @@ impl HyperShardedCluster {
         Ok(())
     }
 
+    /// Register a trusted single-use Mode B linear folded-USS verifier share for
+    /// `(shard_id, share.verifier_x)` (C-08: blocks unregistered / degenerate zero-share bypass!).
+    pub fn register_shard_mode_b_share(
+        &mut self,
+        shard_id: usize,
+        share: &ModeBUssVerifierShare,
+    ) -> Result<(), HyperError> {
+        if shard_id >= self.shared.num_shards {
+            return Err(HyperError::InvalidParameters("shard_id out of range"));
+        }
+        if share.verifier_x == 0
+            || share.a0_eval >= PRIME_P
+            || share.a1_eval == 0
+            || share.a1_eval >= PRIME_P
+            || share.a2_eval == 0
+            || share.a2_eval >= PRIME_P
+        {
+            return Err(HyperError::InvalidParameters(
+                "registered ModeBUssVerifierShare must have non-zero canonical a1_eval/a2_eval",
+            ));
+        }
+        self.registered_mode_b_shares.insert(
+            (shard_id, share.verifier_x),
+            (share.a0_eval, share.a1_eval, share.a2_eval),
+        );
+        Ok(())
+    }
+
+    /// Explicitly register a user's secret per-account sender authentication key `key_r` (C-08).
+    pub fn register_sender_key(&mut self, account_id: u32, key_r: u128) -> Result<(), HyperError> {
+        if key_r == 0 || key_r >= PRIME_P {
+            return Err(HyperError::InvalidParameters(
+                "sender key must satisfy 0 < key_r < PRIME_P",
+            ));
+        }
+        let shard = (account_id as usize) & self.shared.shard_mask;
+        let local = (account_id as usize) >> self.shared.shard_shift;
+        // SAFETY: `&mut self` guarantees no shard workers are active.
+        let keys = unsafe { &mut *self.shared.shards[shard].sender_keys.get() };
+        let slot = keys
+            .get_mut(local)
+            .ok_or(HyperError::InvalidParameters("account_id out of range"))?;
+        *slot = key_r;
+        Ok(())
+    }
+
     /// Query the registered per-account sender authentication key `r_acct` for `account_id`.
     pub fn sender_key_for(&self, account_id: u32) -> Option<u128> {
         let shard = (account_id as usize) & self.shared.shard_mask;
         let local = (account_id as usize) >> self.shared.shard_shift;
-        self.shared.shards[shard].sender_keys.get(local).copied()
+        // SAFETY: `&self` guarantees no mutable batch is modifying sender_keys.
+        let keys = unsafe { &*self.shared.shards[shard].sender_keys.get() };
+        keys.get(local).copied()
     }
 
     #[inline]
@@ -1419,16 +1479,38 @@ impl HyperShardedCluster {
                     }
                 }
                 ShardBatchAuth::ModeBLinearFoldedUss { share, folded_poly } => {
+                    // C-08: Reject degenerate a1_eval == 0 || a2_eval == 0 AND enforce
+                    // `require_registered_verifier_keys` on Mode B identically to Mode A!
                     if folded_poly.gamma == 0
                         || folded_poly.gamma >= PRIME_P
                         || folded_poly.coeffs.is_empty()
                         || share.verifier_x == 0
                         || (share.verifier_x as usize) > folded_poly.coeffs.len()
                         || share.a0_eval >= PRIME_P
+                        || share.a1_eval == 0
                         || share.a1_eval >= PRIME_P
+                        || share.a2_eval == 0
                         || share.a2_eval >= PRIME_P
                         || folded_poly.coeffs.iter().any(|&c| c >= PRIME_P)
                     {
+                        return Err(HyperError::InvalidBatchAuth {
+                            shard: s,
+                            verifier: share.verifier_x as usize,
+                        });
+                    }
+                    if let Some(&(reg_a0, reg_a1, reg_a2)) =
+                        self.registered_mode_b_shares.get(&(s, share.verifier_x))
+                    {
+                        if !ct_eq_u128(reg_a0, share.a0_eval)
+                            || !ct_eq_u128(reg_a1, share.a1_eval)
+                            || !ct_eq_u128(reg_a2, share.a2_eval)
+                        {
+                            return Err(HyperError::InvalidBatchAuth {
+                                shard: s,
+                                verifier: share.verifier_x as usize,
+                            });
+                        }
+                    } else if self.require_registered_verifier_keys {
                         return Err(HyperError::InvalidBatchAuth {
                             shard: s,
                             verifier: share.verifier_x as usize,
@@ -1454,17 +1536,23 @@ impl HyperShardedCluster {
         // Coordinator executes Shard 0 Phase 1 directly!
         run_shard_phase1_work(&self.shared, 0);
 
-        // Wait for background workers (shards 1..num_shards) to finish Phase 1 (abort cleanly on panic!).
+        // H-12: Wait until ALL background workers have finished Phase 1 (`phase1_done == bg_workers`)
+        // strictly BEFORE touching `current_batches` or returning on `worker_panicked`, eliminating
+        // data races, null-deref, and use-after-free UB!
         let bg_workers = self.shared.num_shards - 1;
         while self.shared.phase1_done.load(Ordering::Acquire) < bg_workers {
-            if self.shared.worker_panicked.load(Ordering::Acquire) {
-                self.shared.shutdown.store(true, Ordering::Release);
-                unsafe {
-                    *self.shared.current_batches.get() = std::ptr::null();
-                }
-                return Err(HyperError::ClusterShutdown);
-            }
             std::hint::spin_loop();
+        }
+        if self.shared.worker_panicked.load(Ordering::Acquire) {
+            self.shared.shutdown.store(true, Ordering::Release);
+            self.shared.phase2_go.store(next_gen, Ordering::Release);
+            for h in self.workers.drain(..) {
+                let _ = h.join();
+            }
+            unsafe {
+                *self.shared.current_batches.get() = std::ptr::null();
+            }
+            return Err(HyperError::ClusterShutdown);
         }
 
         // Check if EVERY shard passed Phase 1 (both state invariants and crypto auth).
@@ -1500,31 +1588,28 @@ impl HyperShardedCluster {
 
         run_shard_phase2_work(&self.shared, 0, need_rollback);
 
+        // H-12: Wait for ALL background workers to finish Phase 2 before nulling `current_batches`.
         while self.shared.phase2_done.load(Ordering::Acquire) < bg_workers {
-            if self.shared.worker_panicked.load(Ordering::Acquire) {
-                self.shared.shutdown.store(true, Ordering::Release);
-                unsafe {
-                    *self.shared.current_batches.get() = std::ptr::null();
-                }
-                return Err(HyperError::ClusterShutdown);
-            }
             std::hint::spin_loop();
         }
+        if self.shared.worker_panicked.load(Ordering::Acquire) {
+            self.shared.shutdown.store(true, Ordering::Release);
+            for h in self.workers.drain(..) {
+                let _ = h.join();
+            }
+            unsafe {
+                *self.shared.current_batches.get() = std::ptr::null();
+            }
+            return Err(HyperError::ClusterShutdown);
+        }
 
-        // Clear batch pointer cleanly.
+        // Clear batch pointer cleanly after all workers are parked.
         unsafe {
             *self.shared.current_batches.get() = std::ptr::null();
         }
 
         if let Some(err) = first_err {
             return Err(err);
-        }
-
-        // Burn any single-use registered Mode A verifier keys consumed by this committed batch!
-        for (s, b) in batches.iter().enumerate() {
-            if let ShardBatchAuth::ModeAStride8PolyCw { key, .. } = &b.auth {
-                self.registered_mode_a_keys.remove(&(s, key.verifier_id));
-            }
         }
 
         // Verify no Phase-2 cross-shard credit overflow occurred; if one did, roll back all shards!
@@ -1537,7 +1622,7 @@ impl HyperShardedCluster {
         }
         if let Some(bad_s) = p2_failed_shard {
             for s in 0..self.shared.num_shards {
-                // SAFETY: All workers are idle after `phase2_done == num_shards`.
+                // SAFETY: All workers are idle after `phase2_done == bg_workers`.
                 unsafe {
                     let accts = &mut *self.shared.shards[s].accounts.get();
                     let backup = &*self.shared.shards[s].backup.get();
@@ -1549,6 +1634,19 @@ impl HyperShardedCluster {
                 index: 0,
                 reason: "cross-shard recipient balance overflow",
             });
+        }
+
+        // L-13 & C-08: Burn single-use registered Mode A / Mode B verifier keys STRICTLY AFTER
+        // Phase-2 overflow check succeeds so a rolled-back batch never wastes registered keys!
+        for (s, b) in batches.iter().enumerate() {
+            match &b.auth {
+                ShardBatchAuth::ModeAStride8PolyCw { key, .. } => {
+                    self.registered_mode_a_keys.remove(&(s, key.verifier_id));
+                }
+                ShardBatchAuth::ModeBLinearFoldedUss { share, .. } => {
+                    self.registered_mode_b_shares.remove(&(s, share.verifier_x));
+                }
+            }
         }
 
         self.height += 1;
@@ -1583,6 +1681,21 @@ impl HyperShardedCluster {
             return Err(HyperError::InvalidParameters("shard_id out of range"));
         }
         if key.r == 0 || key.r >= PRIME_P || key.s_batch >= PRIME_P || expected_tag >= PRIME_P {
+            return Err(HyperError::InvalidBatchAuth {
+                shard: shard_id,
+                verifier: key.verifier_id,
+            });
+        }
+        // C-08: Enforce `require_registered_verifier_keys` on `execute_owned_object_fast_batch` too!
+        if let Some(&(reg_r, reg_s)) = self.registered_mode_a_keys.get(&(shard_id, key.verifier_id))
+        {
+            if !ct_eq_u128(reg_r, key.r) || !ct_eq_u128(reg_s, key.s_batch) {
+                return Err(HyperError::InvalidBatchAuth {
+                    shard: shard_id,
+                    verifier: key.verifier_id,
+                });
+            }
+        } else if self.require_registered_verifier_keys {
             return Err(HyperError::InvalidBatchAuth {
                 shard: shard_id,
                 verifier: key.verifier_id,
@@ -1669,6 +1782,9 @@ impl HyperShardedCluster {
                 verifier: key.verifier_id,
             });
         }
+        // C-08: Burn single-use registered Mode A verifier key once owned-object batch commits!
+        self.registered_mode_a_keys
+            .remove(&(shard_id, key.verifier_id));
         Ok(n)
     }
 
@@ -1739,12 +1855,13 @@ fn run_shard_phase1_work(shared: &SharedClusterState, shard_id: usize) {
         let batch_ptr = *shared.current_batches.get();
         let batch = &*batch_ptr.add(shard_id);
         let req_sender_auth = shared.require_per_sender_auth.load(Ordering::Acquire);
+        let sender_keys = &*slot.sender_keys.get();
         let res = execute_shard_phase1(
             shard_id,
             shared.shard_mask,
             shared.shard_shift,
             accts,
-            &slot.sender_keys,
+            sender_keys,
             req_sender_auth,
             outbox,
             batch,
@@ -1834,6 +1951,7 @@ fn shard_worker_loop(shared: Arc<SharedClusterState>, shard_id: usize) {
             if shared.shutdown.load(Ordering::Acquire)
                 || shared.worker_panicked.load(Ordering::Acquire)
             {
+                shared.phase2_done.fetch_add(1, Ordering::Release);
                 return;
             }
             std::hint::spin_loop();
@@ -2298,13 +2416,48 @@ mod tests {
         let rcpt = cluster.execute_sharded_batch(&with_sender_auth).unwrap();
         assert_eq!(rcpt.txs_committed, 64);
 
-        // C-14: Adding 1 << 56 to owned-object delta MUST break Mode A auth tag!
-        let key = ModeAVerifierKey::try_new(0, 0x1234_5678_9ABC_DEF1u128, 0x9988_7766u128).unwrap();
+        // C-08 regressions:
+        // (1) Two clusters MUST have independent OS-CSPRNG per-account sender keys (not derived from public account_id).
+        let cluster2 = HyperShardedCluster::new(4, 32, 10_000).unwrap();
+        assert_ne!(
+            cluster.sender_key_for(0),
+            cluster2.sender_key_for(0),
+            "C-08: per-sender keys must use fresh OS-CSPRNG entropy, never public account_id hash"
+        );
+        // (2) Mode B degenerate zero share (a1_eval=0, a2_eval=0) & unregistered Mode B share MUST be rejected!
+        let mut mode_b_bypass = build_valid_mode_a_batches(&cluster, 4, 32, 16, 1, true);
+        mode_b_bypass[0].auth = ShardBatchAuth::ModeBLinearFoldedUss {
+            share: ModeBUssVerifierShare::new(1, 0, 0, 0),
+            folded_poly: FoldedUssBatchPoly {
+                gamma: 1,
+                coeffs: vec![0],
+            },
+        };
+        assert!(matches!(
+            cluster.execute_sharded_batch(&mode_b_bypass),
+            Err(HyperError::InvalidBatchAuth { shard: 0, .. })
+        ));
+        // (3) Owned-object fast batch MUST enforce `require_registered_verifier_keys`!
+        let unreg_key = ModeAVerifierKey::try_new(0, 0x1234_5678_9ABC_DEF1u128, 0x9988_7766u128).unwrap();
         let indices = vec![0usize];
         let owners = vec![0u32];
         let versions = vec![0u64];
         let deltas_honest = vec![10i64];
-        let tag = cluster.sign_owned_object_fast_batch(0, &indices, &deltas_honest, &key);
+        let tag = cluster.sign_owned_object_fast_batch(0, &indices, &deltas_honest, &unreg_key);
+        assert!(matches!(
+            cluster.execute_owned_object_fast_batch(
+                0,
+                &indices,
+                &owners,
+                &versions,
+                &deltas_honest,
+                &unreg_key,
+                tag
+            ),
+            Err(HyperError::InvalidBatchAuth { shard: 0, .. })
+        ));
+        // Once registered, honest owned-object batch succeeds and burns the key; inflated delta fails!
+        cluster.register_shard_mode_a_key(0, &unreg_key).unwrap();
         let deltas_inflated = vec![10i64 + (1i64 << 56)];
         assert!(matches!(
             cluster.execute_owned_object_fast_batch(
@@ -2313,7 +2466,34 @@ mod tests {
                 &owners,
                 &versions,
                 &deltas_inflated,
-                &key,
+                &unreg_key,
+                tag
+            ),
+            Err(HyperError::InvalidBatchAuth { shard: 0, .. })
+        ));
+        assert_eq!(
+            cluster
+                .execute_owned_object_fast_batch(
+                    0,
+                    &indices,
+                    &owners,
+                    &versions,
+                    &deltas_honest,
+                    &unreg_key,
+                    tag
+                )
+                .unwrap(),
+            1
+        );
+        // Key was burned -> replaying with same key must be rejected!
+        assert!(matches!(
+            cluster.execute_owned_object_fast_batch(
+                0,
+                &indices,
+                &owners,
+                &[1u64],
+                &deltas_honest,
+                &unreg_key,
                 tag
             ),
             Err(HyperError::InvalidBatchAuth { shard: 0, .. })

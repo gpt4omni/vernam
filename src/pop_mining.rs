@@ -1072,6 +1072,35 @@ pub fn compute_sample_commitment_tag(
     add_mod(acc, reduce(sample_mask_s)).to_le_bytes()
 }
 
+/// Compute the Carter-Wegman polynomial digest of a single Beaver triple `(a, b, c)` over
+/// `F_(2^127 - 1)` for pre-challenge Beaver triple commitment (H-20).
+pub fn cw_triple_digest(triple: &BeaverTriple, challenge_r: u128) -> u128 {
+    let mut buf = [0u8; 48];
+    buf[0..16].copy_from_slice(&triple.a.to_le_bytes());
+    buf[16..32].copy_from_slice(&triple.b.to_le_bytes());
+    buf[32..48].copy_from_slice(&triple.c.to_le_bytes());
+    cw_poly_digest(&buf, challenge_r)
+}
+
+/// Compute the 128-bit Carter-Wegman MAC tag committing to every Beaver triple digest in the batch (H-20).
+pub fn compute_beaver_commitment_tag(
+    validator_id: ValidatorId,
+    epoch: u64,
+    beaver_triple_digests: &[u128],
+    challenge_r: u128,
+    mask_s: u128,
+) -> AuditTag {
+    let r = reduce(challenge_r);
+    let mut acc = mul_mod(reduce(beaver_triple_digests.len() as u128), r);
+    acc = mul_mod(add_mod(acc, reduce(0xBEEF_u128)), r);
+    acc = mul_mod(add_mod(acc, reduce(validator_id as u128)), r);
+    acc = mul_mod(add_mod(acc, reduce(epoch as u128)), r);
+    for &digest in beaver_triple_digests {
+        acc = mul_mod(add_mod(acc, reduce(digest)), r);
+    }
+    add_mod(acc, reduce(mask_s)).to_le_bytes()
+}
+
 /// Compute the 128-bit Carter-Wegman MAC tag committing to every pad page digest in the batch.
 pub fn compute_batch_commitment_tag(
     validator_id: ValidatorId,
@@ -1878,17 +1907,23 @@ impl Drop for MinedPadBatch {
 
 /// Pre-challenge Carter-Wegman batch commitment created BEFORE [`PopAuditor::issue_challenge`].
 ///
-/// Binds every pad page in a mined batch prior to learning which slots will be audited, preventing
-/// adaptive post-challenge pad fabrication (commit-then-challenge soundness).
+/// Binds every pad page AND every Beaver triple in a mined batch prior to learning which slots
+/// will be audited, preventing adaptive post-challenge pad or Beaver triple fabrication (H-20).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PopCommitment {
     pub validator_id: ValidatorId,
+    /// Target epoch bound into the commitment (`0` when created via legacy epoch-agnostic helper).
+    pub epoch: u64,
     pub pad_pages_mined: usize,
     pub beaver_triples_mined: usize,
     pub commit_r: u128,
     pub commit_s: u128,
     pub page_digests: Vec<u128>,
     pub batch_commitment: AuditTag,
+    /// Pre-challenge Carter-Wegman digests of every mined Beaver triple `(a, b, c)` (H-20).
+    pub beaver_triple_digests: Vec<u128>,
+    /// Pre-challenge Carter-Wegman commitment tag over `beaver_triple_digests` (H-20).
+    pub beaver_commitment: AuditTag,
 }
 
 /// Interactive Proof-of-Pad challenge issued by `PopAuditor` for a validator and epoch.
@@ -2223,7 +2258,7 @@ impl PopMiner {
 
         let commit_r = random_nonzero_field_elem();
         let commit_s = random_field_elem();
-        let commitment = Self::commit_batch(&batch, commit_r, commit_s);
+        let commitment = Self::commit_batch_for_epoch(&batch, epoch, commit_r, commit_s);
 
         let receipt = BilateralDeliveryReceipt::issue_from_peer_pages(
             provider_id,
@@ -2243,13 +2278,23 @@ impl PopMiner {
         Ok((batch, commitment, receipt))
     }
 
-    /// Commit to a mined pad batch BEFORE receiving [`PopAuditor::issue_challenge`].
+    /// Commit to a mined pad & Beaver triple batch BEFORE receiving [`PopAuditor::issue_challenge`].
     ///
-    /// Binds every pad page using Carter-Wegman polynomial digests evaluated at `commit_r` and
-    /// masked with `commit_s` so the miner cannot fabricate or swap pad pages after seeing the
-    /// auditor's random slot indices.
+    /// Binds every pad page AND every Beaver triple using Carter-Wegman polynomial digests
+    /// evaluated at `commit_r` and masked with `commit_s` so the miner cannot fabricate or swap
+    /// pads or Beaver triples after seeing the auditor's random slot indices (H-20).
     pub fn commit_batch(
         batch: &MinedPadBatch,
+        commit_r: u128,
+        commit_s: u128,
+    ) -> PopCommitment {
+        Self::commit_batch_for_epoch(batch, 0, commit_r, commit_s)
+    }
+
+    /// Epoch-bound variant of [`Self::commit_batch`] binding `epoch` into `PopCommitment` (H-20).
+    pub fn commit_batch_for_epoch(
+        batch: &MinedPadBatch,
+        epoch: u64,
         commit_r: u128,
         commit_s: u128,
     ) -> PopCommitment {
@@ -2260,15 +2305,29 @@ impl PopMiner {
             page_digests.push(cw_poly_digest(page, r));
         }
         let batch_commitment =
-            compute_batch_commitment_tag(batch.validator_id, 0, &page_digests, r, s);
+            compute_batch_commitment_tag(batch.validator_id, epoch, &page_digests, r, s);
+        let mut beaver_triple_digests = Vec::with_capacity(batch.beaver_triples.len());
+        for triple in &batch.beaver_triples {
+            beaver_triple_digests.push(cw_triple_digest(triple, r));
+        }
+        let beaver_commitment = compute_beaver_commitment_tag(
+            batch.validator_id,
+            epoch,
+            &beaver_triple_digests,
+            r,
+            s,
+        );
         PopCommitment {
             validator_id: batch.validator_id,
+            epoch,
             pad_pages_mined: batch.pad_pages.len(),
             beaver_triples_mined: batch.beaver_triples.len(),
             commit_r: r,
             commit_s: s,
             page_digests,
             batch_commitment,
+            beaver_triple_digests,
+            beaver_commitment,
         }
     }
 
@@ -2537,6 +2596,19 @@ impl PopAuditor {
                 commitment.pad_pages_mined
             )));
         }
+        if commitment.epoch != 0 && commitment.epoch != challenge.epoch {
+            return Err(PopError::ChallengeMismatch(format!(
+                "commitment epoch mismatch: challenge={}, commitment={}",
+                challenge.epoch, commitment.epoch
+            )));
+        }
+        if commitment.beaver_triple_digests.len() != commitment.beaver_triples_mined {
+            return Err(PopError::ChallengeMismatch(format!(
+                "commitment beaver_triple_digests length {} != beaver_triples_mined {}",
+                commitment.beaver_triple_digests.len(),
+                commitment.beaver_triples_mined
+            )));
+        }
         if proof.page_digests.len() != proof.pad_pages_mined {
             return Err(PopError::ChallengeMismatch(format!(
                 "page_digests length {} != pad_pages_mined {}",
@@ -2557,22 +2629,37 @@ impl PopAuditor {
                 "non-canonical commitment page_digest >= PRIME_P",
             ));
         }
+        if commitment.beaver_triple_digests.iter().any(|&d| d >= PRIME_P) {
+            return Err(PopError::InvalidCommitmentTag(
+                "non-canonical commitment beaver_triple_digest >= PRIME_P",
+            ));
+        }
         if proof.page_digests.iter().any(|&d| d >= PRIME_P) {
             return Err(PopError::InvalidCommitmentTag(
                 "non-canonical proof page_digest >= PRIME_P",
             ));
         }
 
-        // Verify the pre-challenge commitment tag itself in constant time.
+        // Verify the pre-challenge pad & Beaver triple commitment tags in constant time (H-20).
         let expected_pre_commit = compute_batch_commitment_tag(
             commitment.validator_id,
-            0,
+            commitment.epoch,
             &commitment.page_digests,
             commitment.commit_r,
             commitment.commit_s,
         );
         if !ct_eq_16(&expected_pre_commit, &commitment.batch_commitment) {
             return Err(PopError::InvalidCommitmentTag("pre_commitment"));
+        }
+        let expected_beaver_commit = compute_beaver_commitment_tag(
+            commitment.validator_id,
+            commitment.epoch,
+            &commitment.beaver_triple_digests,
+            commitment.commit_r,
+            commitment.commit_s,
+        );
+        if !ct_eq_16(&expected_beaver_commit, &commitment.beaver_commitment) {
+            return Err(PopError::InvalidCommitmentTag("beaver_pre_commitment"));
         }
 
         let expected_slots = challenge.resolve_pad_indices(proof.pad_pages_mined);
@@ -2640,9 +2727,11 @@ impl PopAuditor {
                 return Err(PopError::InvalidCommitmentTag("audited_page_digest"));
             }
 
-            let stats = audit_pad_entropy_with_policy(sample, policy)?;
+            // H-20: Invoke PoP v2 extended entropy audit (chi-square, lag-1..8 autocorr,
+            // 16-bit bigrams, NIST SP 800-90B RCT & APT) on EVERY challenged pad sample!
+            let ext_stats = audit_pad_entropy_extended(sample, policy)?;
             if i == 0 {
-                primary_entropy_stats = Some(stats);
+                primary_entropy_stats = Some(ext_stats.base);
             }
         }
         let entropy_stats = primary_entropy_stats.expect("expected_slots is non-empty");
@@ -2670,7 +2759,12 @@ impl PopAuditor {
             return Err(PopError::InvalidCommitmentTag("challenged_slots_tag"));
         }
 
-        // 3. Sacrificed Beaver triple algebraic check over F_(2^127 - 1).
+        // 3. Sacrificed Beaver triple pre-challenge commitment check (H-20) + algebraic check over F_(2^127 - 1).
+        let triple_digest = cw_triple_digest(&proof.sacrificed_triple, commitment.commit_r).to_le_bytes();
+        let committed_triple_digest = commitment.beaver_triple_digests[proof.audited_triple_index].to_le_bytes();
+        if !ct_eq_16(&triple_digest, &committed_triple_digest) {
+            return Err(PopError::InvalidCommitmentTag("pre_committed_beaver_triple"));
+        }
         proof.sacrificed_triple.verify()?;
 
         // 4. Reject batches that clone identical pad pages across multiple slots (both pre-commit & proof).
@@ -2971,6 +3065,13 @@ impl PopAuditor {
             .verify_mainnet_provenance(allow_simulated_provenance)?;
 
         // 2. Authenticate validator identity on commitment & proof BEFORE attributing any fault!
+        // H-20: Authenticated commitments MUST bind the exact target epoch (`commitment.epoch == challenge.epoch`).
+        if submission.authenticated_commitment.commitment.epoch != challenge.epoch {
+            return Err(PopError::ChallengeMismatch(format!(
+                "authenticated PoP commitment epoch mismatch: challenge={}, commitment={}",
+                challenge.epoch, submission.authenticated_commitment.commitment.epoch
+            )));
+        }
         let vid = submission.authenticated_commitment.commitment.validator_id;
         let commit_msg = submission.authenticated_commitment.canonical_sign_bytes();
         if !verifier.verify_validator_vote(
@@ -3024,16 +3125,35 @@ pub struct AuthenticatedPopCommitment {
 }
 
 impl AuthenticatedPopCommitment {
-    /// Canonical byte representation signed by `commitment.validator_id`.
+    /// Canonical byte representation signed by `commitment.validator_id`, cryptographically binding
+    /// `epoch`, pad digests, Beaver triple digests, and both pre-challenge commitment tags (H-20).
     pub fn canonical_sign_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(96);
-        out.extend_from_slice(b"VRNM_POP_COMMIT_V1");
+        let mut digest_buf = Vec::with_capacity(
+            16 + (self.commitment.page_digests.len() + self.commitment.beaver_triple_digests.len())
+                * 16,
+        );
+        digest_buf.extend_from_slice(&(self.commitment.page_digests.len() as u64).to_le_bytes());
+        for &d in &self.commitment.page_digests {
+            digest_buf.extend_from_slice(&d.to_le_bytes());
+        }
+        digest_buf
+            .extend_from_slice(&(self.commitment.beaver_triple_digests.len() as u64).to_le_bytes());
+        for &d in &self.commitment.beaver_triple_digests {
+            digest_buf.extend_from_slice(&d.to_le_bytes());
+        }
+        let digests_hash = crate::keccak::sha3_256(&digest_buf);
+
+        let mut out = Vec::with_capacity(160);
+        out.extend_from_slice(b"VRNM_POP_COMMIT_V2");
         out.extend_from_slice(&self.commitment.validator_id.to_le_bytes());
+        out.extend_from_slice(&self.commitment.epoch.to_le_bytes());
         out.extend_from_slice(&(self.commitment.pad_pages_mined as u64).to_le_bytes());
         out.extend_from_slice(&(self.commitment.beaver_triples_mined as u64).to_le_bytes());
         out.extend_from_slice(&self.commitment.commit_r.to_le_bytes());
         out.extend_from_slice(&self.commitment.commit_s.to_le_bytes());
         out.extend_from_slice(&self.commitment.batch_commitment);
+        out.extend_from_slice(&self.commitment.beaver_commitment);
+        out.extend_from_slice(&digests_hash);
         out
     }
 }
@@ -3051,17 +3171,69 @@ pub struct AuthenticatedPopSubmission {
 }
 
 impl AuthenticatedPopSubmission {
-    /// Canonical byte representation signed by `proof.validator_id`.
+    /// Canonical byte representation signed by `proof.validator_id`, cryptographically binding
+    /// EVERY field of `PopProof` (including `sacrificed_triple`, ALL `audited_pad_samples`,
+    /// `challenged_slots_tag`, `qkd_telemetry`, liveness counts, and `provenance`) so a third party
+    /// CANNOT tamper any field to induce 50% slashing against an honest validator (H-20).
     pub fn proof_sign_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(96);
-        out.extend_from_slice(b"VRNM_POP_PROOF_V1");
-        out.extend_from_slice(&self.proof.validator_id.to_le_bytes());
-        out.extend_from_slice(&self.proof.epoch.to_le_bytes());
-        out.extend_from_slice(&(self.proof.pad_pages_mined as u64).to_le_bytes());
-        out.extend_from_slice(&(self.proof.beaver_triples_mined as u64).to_le_bytes());
-        out.extend_from_slice(&self.proof.batch_commitment);
-        out.extend_from_slice(&self.proof.sample_commitment_tag);
-        out
+        let mut body = Vec::with_capacity(512);
+        body.extend_from_slice(b"VRNM_POP_PROOF_V2");
+        body.extend_from_slice(&self.proof.validator_id.to_le_bytes());
+        body.extend_from_slice(&self.proof.epoch.to_le_bytes());
+        body.extend_from_slice(&(self.proof.pad_pages_mined as u64).to_le_bytes());
+        body.extend_from_slice(&(self.proof.beaver_triples_mined as u64).to_le_bytes());
+        body.extend_from_slice(&(self.proof.audited_pad_index as u64).to_le_bytes());
+        body.extend_from_slice(&(self.proof.audited_triple_index as u64).to_le_bytes());
+        body.extend_from_slice(&(self.proof.audit_pad_sample.len() as u64).to_le_bytes());
+        body.extend_from_slice(&self.proof.audit_pad_sample);
+        body.extend_from_slice(&(self.proof.audited_pad_samples.len() as u64).to_le_bytes());
+        for (slot_idx, sample) in &self.proof.audited_pad_samples {
+            body.extend_from_slice(&(*slot_idx as u64).to_le_bytes());
+            body.extend_from_slice(&(sample.len() as u64).to_le_bytes());
+            body.extend_from_slice(sample);
+        }
+        body.extend_from_slice(&self.proof.sacrificed_triple.a.to_le_bytes());
+        body.extend_from_slice(&self.proof.sacrificed_triple.b.to_le_bytes());
+        body.extend_from_slice(&self.proof.sacrificed_triple.c.to_le_bytes());
+        body.extend_from_slice(&(self.proof.page_digests.len() as u64).to_le_bytes());
+        for &d in &self.proof.page_digests {
+            body.extend_from_slice(&d.to_le_bytes());
+        }
+        body.extend_from_slice(&self.proof.batch_commitment);
+        body.extend_from_slice(&self.proof.sample_commitment_tag);
+        body.extend_from_slice(&self.proof.challenged_slots_tag);
+        body.extend_from_slice(&self.proof.qkd_telemetry.qber.to_bits().to_le_bytes());
+        body.extend_from_slice(&(self.proof.qkd_telemetry.sifted_bits as u64).to_le_bytes());
+        body.extend_from_slice(&self.proof.qkd_telemetry.signal_yield.to_bits().to_le_bytes());
+        body.extend_from_slice(&self.proof.qkd_telemetry.decoy_yield.to_bits().to_le_bytes());
+        body.extend_from_slice(&self.proof.qkd_telemetry.vacuum_yield.to_bits().to_le_bytes());
+        body.extend_from_slice(
+            &self
+                .proof
+                .qkd_telemetry
+                .decoy_yield_ratio
+                .to_bits()
+                .to_le_bytes(),
+        );
+        body.extend_from_slice(
+            &self
+                .proof
+                .qkd_telemetry
+                .single_photon_yield_lower_bound
+                .to_bits()
+                .to_le_bytes(),
+        );
+        body.extend_from_slice(&self.proof.blocks_finalized.to_le_bytes());
+        body.extend_from_slice(&self.proof.pss_refreshes_completed.to_le_bytes());
+        let prov_tag: u8 = match self.provenance {
+            PopTransportProvenance::Tier1EtsiQkd => 1,
+            PopTransportProvenance::Tier2MultiPath => 2,
+            PopTransportProvenance::Tier3Bsm => 3,
+            PopTransportProvenance::Tier4CourierVault => 4,
+            PopTransportProvenance::SimulatedDevnet => 0,
+        };
+        body.push(prov_tag);
+        crate::keccak::sha3_256(&body).to_vec()
     }
 
     /// Canonical byte representation signed independently by `peer_receipt.counterparty_id`.
@@ -4868,6 +5040,61 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err_self, PopError::InvalidPeerReceiptMac { .. }));
+
+        // 3b. H-20: Third-party tampering of sacrificed_triple, secondary audited_pad_samples,
+        //     or qkd_telemetry MUST fail proof_sig authentication (non-slashable ChallengeMismatch),
+        //     blocking 50% slashing framing attacks against honest validators!
+        let mut tampered_triple = sub.clone();
+        tampered_triple.proof.sacrificed_triple.c =
+            add_mod(tampered_triple.proof.sacrificed_triple.c, 1);
+        assert!(matches!(
+            PopAuditor::verify_authenticated_beacon_bilateral_proof(
+                &tampered_triple,
+                &challenge,
+                Some(&peer_key),
+                &schedule,
+                &mut replay,
+                &policy,
+                &auth,
+                false,
+            ),
+            Err(PopError::ChallengeMismatch(_))
+        ));
+        let mut tampered_pad2 = sub.clone();
+        if tampered_pad2.proof.audited_pad_samples.len() > 1 {
+            tampered_pad2.proof.audited_pad_samples[1].1[0] ^= 0xFF;
+            assert!(matches!(
+                PopAuditor::verify_authenticated_beacon_bilateral_proof(
+                    &tampered_pad2,
+                    &challenge,
+                    Some(&peer_key),
+                    &schedule,
+                    &mut replay,
+                    &policy,
+                    &auth,
+                    false,
+                ),
+                Err(PopError::ChallengeMismatch(_))
+            ));
+        }
+        // H-20: Swapping in a post-challenge freshly fabricated Beaver triple MUST fail
+        // pre_committed_beaver_triple verification even when re-signed by the miner!
+        let mut fabricated_triple_sub = sub.clone();
+        fabricated_triple_sub.proof.sacrificed_triple = BeaverTriple::generate();
+        fabricated_triple_sub.proof_sig = k0.sign_message(&fabricated_triple_sub.proof_sign_bytes());
+        assert!(matches!(
+            PopAuditor::verify_authenticated_beacon_bilateral_proof(
+                &fabricated_triple_sub,
+                &challenge,
+                Some(&peer_key),
+                &schedule,
+                &mut replay,
+                &policy,
+                &auth,
+                false,
+            ),
+            Err(PopError::InvalidCommitmentTag("pre_committed_beaver_triple"))
+        ));
 
         // 4. Legitimate independently co-signed Tier-1 ETSI QKD submission passes!
         let receipt = PopAuditor::verify_authenticated_beacon_bilateral_proof(

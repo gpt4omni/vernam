@@ -1310,6 +1310,66 @@ impl CrashSafeChainStore {
             Ok(false)
         }
     }
+
+    /// Atomically persist an auxiliary state blob inside `data_dir` authenticated by
+    /// `self.key` (`StorageIntegrityKey`) with `0600` permissions and parent-dir `fsync` (H-21).
+    pub fn save_aux_blob(&mut self, filename: &str, payload: &[u8]) -> Result<(), StorageError> {
+        if filename.is_empty()
+            || filename.contains('/')
+            || filename.contains('\\')
+            || filename.contains("..")
+        {
+            return Err(StorageError::CorruptFormat(
+                "invalid auxiliary blob filename".to_string(),
+            ));
+        }
+        let mac = self.key.compute_mac(0x4155_5831, payload.len() as u64, payload);
+        let mut frame = Vec::with_capacity(8 + payload.len() + MAC_TAG_BYTES);
+        frame.extend_from_slice(b"VAUX");
+        frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        frame.extend_from_slice(payload);
+        frame.extend_from_slice(&mac);
+        let dst = self.data_dir.join(filename);
+        write_file_atomic_0600(&dst, &frame)?;
+        Ok(())
+    }
+
+    /// Load and constant-time MAC-verify an auxiliary state blob from `data_dir` (H-21).
+    /// Returns `Ok(None)` if the file does not exist yet; returns `Err` on tampering/corruption!
+    pub fn load_aux_blob(&self, filename: &str) -> Result<Option<Vec<u8>>, StorageError> {
+        if filename.is_empty()
+            || filename.contains('/')
+            || filename.contains('\\')
+            || filename.contains("..")
+        {
+            return Err(StorageError::CorruptFormat(
+                "invalid auxiliary blob filename".to_string(),
+            ));
+        }
+        let path = self.data_dir.join(filename);
+        if !path.exists() {
+            return Ok(None);
+        }
+        let raw = fs::read(&path)?;
+        if raw.len() < 8 + MAC_TAG_BYTES || &raw[0..4] != b"VAUX" {
+            return Err(StorageError::CorruptFormat(format!(
+                "corrupted auxiliary blob header in {filename}"
+            )));
+        }
+        let len = u32::from_le_bytes(raw[4..8].try_into().unwrap()) as usize;
+        if raw.len() != 8 + len + MAC_TAG_BYTES {
+            return Err(StorageError::CorruptFormat(format!(
+                "auxiliary blob length mismatch in {filename}"
+            )));
+        }
+        let payload = &raw[8..8 + len];
+        let mut tag = [0u8; MAC_TAG_BYTES];
+        tag.copy_from_slice(&raw[8 + len..]);
+        if !self.key.verify_mac(0x4155_5831, len as u64, payload, &tag) {
+            return Err(StorageError::CorruptIntegrityMac);
+        }
+        Ok(Some(payload.to_vec()))
+    }
 }
 
 impl fmt::Debug for CrashSafeChainStore {

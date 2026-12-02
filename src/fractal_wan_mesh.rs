@@ -31,14 +31,14 @@ use crate::safety_finality::{ConsensusAuthVerifier, ValidatorVoteSig};
 use crate::simd_field::{horner_stride8_batch_f127, precompute_r_pows_8};
 use crate::tokenomics::ValidatorId;
 
-/// Exact wire size of a [`ShardCheckpointHeader`] (112 bytes).
-pub const SHARD_CHECKPOINT_HEADER_LEN: usize = 112;
+/// Exact wire size of a [`ShardCheckpointHeader`] (128 bytes with full 32-byte `da_root`, M-12).
+pub const SHARD_CHECKPOINT_HEADER_LEN: usize = 128;
 
 /// Exact wire size of one [`AccountNetDelta`] (`4 B account_id + 16 B i128 = 20 B`).
 pub const ACCOUNT_NET_DELTA_WIRE_LEN: usize = 20;
 
-/// Strict wire cap for compact shard-delta fraud proofs fitting inside `4,096 B` `UniversalFraudCert`.
-pub const MAX_COMPACT_SHARD_FRAUD_BYTES: usize = 3_584;
+/// Strict wire cap for compact shard-delta fraud proofs fitting inside `16,384 B` `UniversalFraudCert` (H-10).
+pub const MAX_COMPACT_SHARD_FRAUD_BYTES: usize = 15_360;
 
 /// Maximum permitted absolute net delta per account in one epoch (`< 2^100 << PRIME_P`).
 pub const MAX_ABS_NET_DELTA: i128 = 1i128 << 100;
@@ -57,11 +57,13 @@ pub enum FractalMeshError {
     InvalidShredIndex(usize),
     InvalidDaProof(&'static str),
     InvalidTeleportProof,
-    TeleportNullifierReplayed([u8; 16]),
+    TeleportNullifierReplayed([u8; 32]),
     ShardOutOfRange(u16),
     InsufficientBalance,
     ArithmeticOverflow(&'static str),
     ObjectAlreadyExists(u64),
+    TeleportExpired,
+    TeleportNotExpired,
 }
 
 impl fmt::Display for FractalMeshError {
@@ -76,8 +78,8 @@ impl std::error::Error for FractalMeshError {}
 // 1. Exact 112-Byte `ShardCheckpointHeader` & `HomomorphicDeltaNetter`
 // ============================================================================
 
-/// Compact **112-byte** global beacon checkpoint emitted by an autonomous shard after netting
-/// an epoch burst.
+/// Compact **128-byte** global beacon checkpoint emitted by an autonomous shard after netting
+/// an epoch burst (full 32-byte collision-resistant SHA3-256 `da_root`, M-12).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ShardCheckpointHeader {
     pub shard_id: u16,
@@ -91,12 +93,12 @@ pub struct ShardCheckpointHeader {
     pub new_root: [u8; 16],
     pub delta_cw_digest: [u8; 16],
     pub rlc_proof_tag: [u8; 16],
-    pub da_root: [u8; 16],
+    pub da_root: [u8; 32],
     pub supply_zero_tag: [u8; 8],
 }
 
 impl ShardCheckpointHeader {
-    /// Zero-allocation exact 112-byte little-endian serialization.
+    /// Zero-allocation exact 128-byte little-endian serialization.
     pub fn to_bytes(&self) -> [u8; SHARD_CHECKPOINT_HEADER_LEN] {
         let mut out = [0u8; SHARD_CHECKPOINT_HEADER_LEN];
         out[0..2].copy_from_slice(&self.shard_id.to_le_bytes());
@@ -110,21 +112,21 @@ impl ShardCheckpointHeader {
         out[40..56].copy_from_slice(&self.new_root);
         out[56..72].copy_from_slice(&self.delta_cw_digest);
         out[72..88].copy_from_slice(&self.rlc_proof_tag);
-        out[88..104].copy_from_slice(&self.da_root);
-        out[104..112].copy_from_slice(&self.supply_zero_tag);
+        out[88..120].copy_from_slice(&self.da_root);
+        out[120..128].copy_from_slice(&self.supply_zero_tag);
         out
     }
 
     /// Domain-separated signing message for validator quorum attestation of this checkpoint.
     pub fn signing_bytes(&self) -> [u8; 32] {
-        sha3_256_domain(b"VRNM_SHARD_CHECKPOINT_V2", &self.to_bytes())
+        sha3_256_domain(b"VRNM_SHARD_CHECKPOINT_V3", &self.to_bytes())
     }
 
-    /// Decode from an exact 112-byte slice.
+    /// Decode from an exact 128-byte slice.
     pub fn from_bytes(b: &[u8]) -> Result<Self, FractalMeshError> {
         if b.len() != SHARD_CHECKPOINT_HEADER_LEN {
             return Err(FractalMeshError::InvalidCheckpointHeader(
-                "expected exact 112-byte ShardCheckpointHeader",
+                "expected exact 128-byte ShardCheckpointHeader",
             ));
         }
         Ok(Self {
@@ -139,8 +141,8 @@ impl ShardCheckpointHeader {
             new_root: b[40..56].try_into().unwrap(),
             delta_cw_digest: b[56..72].try_into().unwrap(),
             rlc_proof_tag: b[72..88].try_into().unwrap(),
-            da_root: b[88..104].try_into().unwrap(),
-            supply_zero_tag: b[104..112].try_into().unwrap(),
+            da_root: b[88..120].try_into().unwrap(),
+            supply_zero_tag: b[120..128].try_into().unwrap(),
         })
     }
 }
@@ -215,14 +217,15 @@ impl HomomorphicDeltaNetter {
     }
 
     /// Fold `(senders, recipients, amounts)` into a verified zero-sum [`NettedEpochPackage`]
-    /// with a 112-byte [`ShardCheckpointHeader`].
+    /// with a 128-byte [`ShardCheckpointHeader`]. Enforces `amounts[i] > 0` and
+    /// `senders[i] != recipients[i]` (C-10).
     pub fn net_epoch_batch(
         shard_id: u16,
         epoch: u64,
         prev_root: [u8; 16],
         da_k: u16,
         da_n: u16,
-        da_root: [u8; 16],
+        da_root: [u8; 32],
         senders: &[u32],
         recipients: &[u32],
         amounts: &[u64],
@@ -248,6 +251,16 @@ impl HomomorphicDeltaNetter {
         for i in 0..n {
             let s = senders[i];
             let r = recipients[i];
+            if amounts[i] == 0 {
+                return Err(FractalMeshError::InvalidParameters(
+                    "zero transfer amount forbidden in shard batch",
+                ));
+            }
+            if s == r {
+                return Err(FractalMeshError::InvalidParameters(
+                    "self-transfer forbidden in shard batch",
+                ));
+            }
             let a = amounts[i] as i128;
             let s_entry = net_map.entry(s).or_insert(0);
             *s_entry = s_entry
@@ -450,8 +463,9 @@ impl HomomorphicDeltaNetter {
         Ok(())
     }
 
-    /// Verify netted deltas AND check `rlc_proof_tag` against the raw transaction batch
-    /// (preserving all 64 bits of `amounts[i]`).
+    /// Verify netted deltas AND recompute exact 1-to-1 per-account net deltas from the raw
+    /// transaction batch (enforcing `amounts[i] > 0`, `senders[i] != recipients[i]`, exact
+    /// element-wise equivalence with `deltas`, and `rlc_proof_tag` match, C-10).
     pub fn verify_netted_deltas_with_raw_batch(
         header: &ShardCheckpointHeader,
         deltas: &[AccountNetDelta],
@@ -467,6 +481,44 @@ impl HomomorphicDeltaNetter {
                 "raw batch length mismatch",
             ));
         }
+        // C-10: Deterministically re-aggregate raw transactions into a sorted BTreeMap and verify
+        // exact 1-to-1 equality with `deltas` (blocks balance-stealing zero-sum delta forgery!).
+        let mut net_map: BTreeMap<u32, i128> = BTreeMap::new();
+        for i in 0..n {
+            if amounts[i] == 0 {
+                return Err(FractalMeshError::InvalidParameters(
+                    "zero transfer amount forbidden in raw batch",
+                ));
+            }
+            if senders[i] == recipients[i] {
+                return Err(FractalMeshError::InvalidParameters(
+                    "self-transfer forbidden in raw batch",
+                ));
+            }
+            let a = amounts[i] as i128;
+            let se = net_map.entry(senders[i]).or_insert(0);
+            *se = se
+                .checked_sub(a)
+                .ok_or(FractalMeshError::ArithmeticOverflow("raw batch sender underflow"))?;
+            let re = net_map.entry(recipients[i]).or_insert(0);
+            *re = re
+                .checked_add(a)
+                .ok_or(FractalMeshError::ArithmeticOverflow("raw batch recipient overflow"))?;
+        }
+        let expected_deltas: Vec<AccountNetDelta> = net_map
+            .into_iter()
+            .filter(|&(_, d)| d != 0)
+            .map(|(account_id, net_delta)| AccountNetDelta {
+                account_id,
+                net_delta,
+            })
+            .collect();
+        if expected_deltas.as_slice() != deltas {
+            return Err(FractalMeshError::InvalidCheckpointHeader(
+                "claimed netted deltas do not match exact aggregation of raw transactions",
+            ));
+        }
+
         let gamma = reduce(rlc_gamma);
         let (pows, g8) = precompute_r_pows_8(gamma);
         let raw_limbs = Self::encode_raw_batch_limbs(senders, recipients, amounts);
@@ -594,7 +646,7 @@ fn verify_da_merkle_proof(
         };
         idx >>= 1;
     }
-    ct_eq_bytes(&cur, expected_root)
+    idx == 0 && ct_eq_bytes(&cur, expected_root)
 }
 
 /// Systematic `(k, n)` Reed-Solomon Erasure-Coded Data Availability engine over `F_(2^127 - 1)`.
@@ -732,6 +784,17 @@ impl RsErasureDa {
             });
         }
         let cols = shreds[0].symbols.len();
+        // M-12: Bound total_symbols BEFORE allocating Lagrange matrices / systematic_rows / symbols
+        // so oversized untrusted shreds cannot trigger OOM/CPU DoS before MAX_DA_PAYLOAD_BYTES check!
+        let total_symbols = cols
+            .checked_mul(self.k)
+            .ok_or(FractalMeshError::InvalidParameters("symbol count overflow"))?;
+        let max_allowed_symbols = (MAX_DA_PAYLOAD_BYTES / 15) + self.k + 2;
+        if total_symbols > max_allowed_symbols {
+            return Err(FractalMeshError::InvalidDaProof(
+                "shred symbol count exceeds MAX_DA_PAYLOAD_BYTES bound",
+            ));
+        }
         let mut seen = HashSet::with_capacity(shreds.len());
         for sh in shreds {
             if sh.index == 0 || sh.index > self.n {
@@ -976,23 +1039,34 @@ pub struct ShardDeltaFraudProof {
 }
 
 impl ShardDeltaFraudProof {
-    /// Serialize into compact wire bytes strictly enforced `<= MAX_COMPACT_SHARD_FRAUD_BYTES` (3,584 B).
-    pub fn to_compact_fraud_bytes(&self) -> Vec<u8> {
-        let max_deltas =
-            (MAX_COMPACT_SHARD_FRAUD_BYTES - SHARD_CHECKPOINT_HEADER_LEN - 24) / ACCOUNT_NET_DELTA_WIRE_LEN;
-        let take = self.sample_deltas.len().min(max_deltas);
-        let mut out =
-            Vec::with_capacity(SHARD_CHECKPOINT_HEADER_LEN + 24 + take * ACCOUNT_NET_DELTA_WIRE_LEN);
+    /// Losslessly serialize into wire bytes up to `MAX_COMPACT_SHARD_FRAUD_BYTES` (`15,360 B`, H-10).
+    /// Returns `Err` instead of silently truncating `sample_deltas` if it exceeds the wire cap!
+    pub fn try_to_compact_fraud_bytes(&self) -> Result<Vec<u8>, FractalMeshError> {
+        let count = self.sample_deltas.len();
+        let total = SHARD_CHECKPOINT_HEADER_LEN
+            .checked_add(24)
+            .and_then(|v| v.checked_add(count.checked_mul(ACCOUNT_NET_DELTA_WIRE_LEN)?))
+            .ok_or(FractalMeshError::InvalidCheckpointHeader("fraud proof length overflow"))?;
+        if total > MAX_COMPACT_SHARD_FRAUD_BYTES {
+            return Err(FractalMeshError::InvalidCheckpointHeader(
+                "ShardDeltaFraudProof exceeds MAX_COMPACT_SHARD_FRAUD_BYTES",
+            ));
+        }
+        let mut out = Vec::with_capacity(total);
         out.extend_from_slice(b"SDFP"); // 4B tag
-        out.extend_from_slice(&(take as u32).to_le_bytes()); // 4B count
+        out.extend_from_slice(&(count as u32).to_le_bytes()); // 4B count
         out.extend_from_slice(&self.claimed_supply_sum_mod_p.to_le_bytes()); // 16B
-        out.extend_from_slice(&self.bad_header.to_bytes()); // 112B
-        for d in &self.sample_deltas[..take] {
+        out.extend_from_slice(&self.bad_header.to_bytes()); // 128B
+        for d in &self.sample_deltas {
             out.extend_from_slice(&d.account_id.to_le_bytes());
             out.extend_from_slice(&d.net_delta.to_le_bytes());
         }
-        debug_assert!(out.len() <= MAX_COMPACT_SHARD_FRAUD_BYTES);
-        out
+        Ok(out)
+    }
+
+    /// Serialize into compact wire bytes strictly enforced `<= MAX_COMPACT_SHARD_FRAUD_BYTES` (H-10).
+    pub fn to_compact_fraud_bytes(&self) -> Vec<u8> {
+        self.try_to_compact_fraud_bytes().unwrap_or_default()
     }
 
     /// Decode a compact `ShardDeltaFraudProof` from wire bytes.
@@ -1091,227 +1165,303 @@ impl ShardDeltaFraudProof {
 // 3. Lock-Free 1-Hop Atomic Cross-Shard Teleportation (`AtomicShardTeleportNode`)
 // ============================================================================
 
-/// Compact authenticated 1-hop cross-shard coin / `OwnedObject` teleport receipt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Compact authenticated 1-hop cross-shard coin / `OwnedObject` teleport receipt (C-11, M-13).
+///
+/// Replaces any shared cluster-wide symmetric secret with:
+/// 1. Full 256-bit canonical SHA3-256 `nullifier` over all receipt fields (including `expiry_epoch`
+///    and explicit `None` vs `Some(0)` encoding),
+/// 2. SHA3-256 Merkle inclusion proof into `outbox_root`, cryptographically committed inside the
+///    source shard's finalized `ShardCheckpointHeader.new_root` (`commit_state_and_outbox`), and
+/// 3. Source-shard `>= 2f+1` validator quorum signatures (`source_quorum_sigs`) verified via
+///    `ConsensusAuthVerifier`, so 1 (or up to `f`) compromised validators CANNOT mint coins!
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TeleportReceipt {
     pub src_shard: u16,
     pub dst_shard: u16,
     pub src_epoch: u64,
+    pub expiry_epoch: u64,
     pub nonce: u64,
     pub sender_id: u32,
     pub recipient_id: u32,
     pub amount: u64,
     pub owned_object_id: Option<u64>,
-    pub nullifier: [u8; 16],
-    pub auth_tag: [u8; 16],
+    pub nullifier: [u8; 32],
+    pub leaf_index: usize,
+    pub outbox_merkle_proof: Vec<[u8; 32]>,
+    pub outbox_root: [u8; 32],
+    pub state_commit: [u8; 32],
+    pub source_quorum_sigs: Vec<(ValidatorId, ValidatorVoteSig)>,
 }
 
-/// Autonomous shard state participating in 1-hop lock-free cross-shard teleportation.
+impl TeleportReceipt {
+    /// Canonical signing payload over which source-shard `>= 2f+1` validators attest to this
+    /// receipt and its inclusion inside `cp_new_root`.
+    pub fn quorum_signing_bytes(&self, cp_new_root: &[u8; 16]) -> Vec<u8> {
+        let canon = AtomicShardTeleportNode::canonical_receipt_bytes(
+            self.src_shard,
+            self.dst_shard,
+            self.src_epoch,
+            self.expiry_epoch,
+            self.nonce,
+            self.sender_id,
+            self.recipient_id,
+            self.amount,
+            self.owned_object_id,
+        );
+        let mut msg = Vec::with_capacity(32 + canon.len() + 32 + 32 + 16 + 8);
+        msg.extend_from_slice(b"VRNM_TELEPORT_QUORUM_RECEIPT_V2!");
+        msg.extend_from_slice(&canon);
+        msg.extend_from_slice(&self.nullifier);
+        msg.extend_from_slice(&self.outbox_root);
+        msg.extend_from_slice(cp_new_root);
+        msg.extend_from_slice(&(self.leaf_index as u64).to_le_bytes());
+        msg
+    }
+}
+
+/// Source-shard record of an outgoing teleport eligible for authenticated expiry reclaim (M-13).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingOutTeleport {
+    pub sender_id: u32,
+    pub dst_shard: u16,
+    pub src_epoch: u64,
+    pub expiry_epoch: u64,
+    pub amount: u64,
+    pub owned_object_id: Option<u64>,
+}
+
+fn hash_teleport_leaf(nullifier: &[u8; 32]) -> [u8; 32] {
+    sha3_256_domain(b"VRNM_TELEPORT_OUTBOX_LEAF_V2", nullifier)
+}
+
+fn hash_teleport_node(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+    let mut buf = [0u8; 64];
+    buf[0..32].copy_from_slice(left);
+    buf[32..64].copy_from_slice(right);
+    sha3_256_domain(b"VRNM_TELEPORT_OUTBOX_NODE_V2", &buf)
+}
+
+fn empty_teleport_leaf() -> [u8; 32] {
+    sha3_256_domain(b"VRNM_TELEPORT_OUTBOX_EMPTY_V2", &[])
+}
+
+fn build_teleport_merkle_tree(leaves: &[[u8; 32]]) -> ([u8; 32], Vec<Vec<[u8; 32]>>) {
+    let n = leaves.len().max(1);
+    let tree_size = n.next_power_of_two();
+    let pad = empty_teleport_leaf();
+    let mut levels: Vec<Vec<[u8; 32]>> = Vec::new();
+    let mut current = vec![pad; tree_size];
+    current[..leaves.len()].copy_from_slice(leaves);
+    levels.push(current);
+
+    while levels.last().unwrap().len() > 1 {
+        let prev = levels.last().unwrap();
+        let mut next = Vec::with_capacity(prev.len() / 2);
+        for pair in prev.chunks_exact(2) {
+            next.push(hash_teleport_node(&pair[0], &pair[1]));
+        }
+        levels.push(next);
+    }
+
+    let root = levels.last().unwrap()[0];
+    let depth = levels.len() - 1;
+    let mut proofs = Vec::with_capacity(leaves.len());
+    for leaf_idx in 0..leaves.len() {
+        let mut proof = Vec::with_capacity(depth);
+        let mut idx = leaf_idx;
+        for level in &levels[..depth] {
+            let sibling = idx ^ 1;
+            proof.push(level[sibling]);
+            idx >>= 1;
+        }
+        proofs.push(proof);
+    }
+    (root, proofs)
+}
+
+fn verify_teleport_merkle_proof(
+    leaf_idx: usize,
+    leaf_hash: [u8; 32],
+    proof: &[[u8; 32]],
+    expected_root: &[u8; 32],
+) -> bool {
+    let mut cur = leaf_hash;
+    let mut idx = leaf_idx;
+    for sib in proof {
+        cur = if (idx & 1) == 0 {
+            hash_teleport_node(&cur, sib)
+        } else {
+            hash_teleport_node(sib, &cur)
+        };
+        idx >>= 1;
+    }
+    idx == 0 && ct_eq_bytes(&cur, expected_root)
+}
+
+/// Autonomous shard state participating in 1-hop lock-free cross-shard teleportation (C-11, M-13).
 ///
 /// Security properties:
-/// - Every receipt uses a unique single-use pad `s_i` derived from `(pad_secret, src_shard,
-///   dst_shard, src_epoch, nonce, nullifier)`, preventing algebraic recovery of `teleport_key_r`
-///   from observed receipts.
-/// - Source shard enforces strict `(dst_shard, src_epoch, nonce)` uniqueness so no pad `s_i`
-///   is ever reused, and rejects self-teleports (`dst_shard == self.shard_id`).
-/// - Canonical `< 2^120` limb encoding with explicit `has_object` bit cleanly distinguishes
-///   `None` vs `Some(0)` and eliminates 128-bit `mod (2^127 - 1)` collisions.
-/// - Checkpoints require authentication (`sign_beacon_checkpoint` / `ingest_beacon_checkpoint`
-///   or validator quorum signatures via `ingest_quorum_checkpoint`) and are immutable once synced.
-/// - Destination claims use `checked_add` and forbid overwriting existing `OwnedObject`s.
+/// - ZERO cluster-wide shared symmetric secrets! Every checkpoint and every teleport receipt
+///   requires a real `>= 2f+1` source-shard validator quorum certificate (`ConsensusAuthVerifier`)
+///   AND a SHA3-256 Merkle inclusion proof into `outbox_root` bound inside `cp.new_root`.
+/// - Read-only `.get()` balance checks execute BEFORE mutating `balances`, preventing zero-balance
+///   map bloat from invalid/unfunded burn attempts (M-13).
+/// - Strict `(dst_shard, src_epoch, nonce)` uniqueness and `src_epoch >= min_accepted_epoch`
+///   enforcement allow safe epoch-bounded pruning of `spent_nullifiers` and `used_out_nonces` (M-13).
+/// - Authenticated expiry/reclaim (`reclaim_expired_teleport`) refunds stranded source burns once
+///   a destination-shard `>= 2f+1` quorum certifies `dst_epoch > expiry_epoch` without claim (M-13).
 pub struct AtomicShardTeleportNode {
     pub shard_id: u16,
+    pub current_epoch: u64,
+    pub min_accepted_epoch: u64,
     pub balances: BTreeMap<u32, u64>,
     pub owned_objects: BTreeMap<u64, u32>, // object_id -> owner_id
     pub trusted_checkpoints: BTreeMap<(u16, u64), ShardCheckpointHeader>,
-    pub spent_nullifiers: HashSet<[u8; 16]>,
+    /// Map of `nullifier -> src_epoch` enabling safe epoch-bounded pruning (M-13).
+    pub spent_nullifiers: BTreeMap<[u8; 32], u64>,
     used_out_nonces: HashSet<(u16, u64, u64)>, // (dst_shard, src_epoch, nonce)
-    teleport_key_r: u128,
-    pad_secret: [u8; 32],
-    checkpoint_auth_secret: [u8; 32],
+    outbox_nullifiers: BTreeMap<u64, Vec<[u8; 32]>>, // src_epoch -> ordered emitted nullifiers
+    pub pending_out_teleports: BTreeMap<[u8; 32], PendingOutTeleport>,
 }
 
 impl AtomicShardTeleportNode {
-    /// Create an autonomous shard teleport node with a non-zero Carter-Wegman multiplier `r`
-    /// and derived domain-separated secrets for single-use pads and beacon checkpoint auth.
-    pub fn new(shard_id: u16, teleport_key_r: u128) -> Self {
-        let r_canon = if reduce(teleport_key_r) == 0 {
-            1
-        } else {
-            reduce(teleport_key_r)
-        };
-        let pad_secret = sha3_256_domain(b"VRNM_TELEPORT_PAD_MASTER_V2", &r_canon.to_le_bytes());
-        let checkpoint_auth_secret =
-            sha3_256_domain(b"VRNM_TELEPORT_CP_AUTH_MASTER_V2", &r_canon.to_le_bytes());
-        Self::with_secrets(shard_id, r_canon, pad_secret, checkpoint_auth_secret)
-    }
-
-    /// Create a shard teleport node with explicit independent secrets for `r`, per-receipt OTP pads,
-    /// and checkpoint authentication.
-    pub fn with_secrets(
-        shard_id: u16,
-        teleport_key_r: u128,
-        pad_secret: [u8; 32],
-        checkpoint_auth_secret: [u8; 32],
-    ) -> Self {
-        let r_canon = if reduce(teleport_key_r) == 0 {
-            1
-        } else {
-            reduce(teleport_key_r)
-        };
+    /// Create an autonomous shard teleport node with zero shared symmetric secrets (C-11).
+    pub fn new(shard_id: u16) -> Self {
         Self {
             shard_id,
+            current_epoch: 0,
+            min_accepted_epoch: 0,
             balances: BTreeMap::new(),
             owned_objects: BTreeMap::new(),
             trusted_checkpoints: BTreeMap::new(),
-            spent_nullifiers: HashSet::new(),
+            spent_nullifiers: BTreeMap::new(),
             used_out_nonces: HashSet::new(),
-            teleport_key_r: r_canon,
-            pad_secret,
-            checkpoint_auth_secret,
+            outbox_nullifiers: BTreeMap::new(),
+            pending_out_teleports: BTreeMap::new(),
         }
     }
 
-    /// Compute canonical injective byte encoding of receipt metadata (distinguishing `None` vs `Some(0)`).
-    fn canonical_receipt_bytes(
+    /// Deterministically bind a shard's `state_commit` and teleport `outbox_root` into the
+    /// 16-byte `ShardCheckpointHeader.new_root` (C-11).
+    pub fn commit_state_and_outbox(state_commit: &[u8; 32], outbox_root: &[u8; 32]) -> [u8; 16] {
+        let mut buf = [0u8; 64];
+        buf[0..32].copy_from_slice(state_commit);
+        buf[32..64].copy_from_slice(outbox_root);
+        let h = sha3_256_domain(b"VRNM_SHARD_STATE_OUTBOX_ROOT_V2", &buf);
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&h[0..16]);
+        out
+    }
+
+    /// Canonical injective byte encoding of receipt metadata (distinguishing `None` vs `Some(0)`
+    /// and binding `expiry_epoch`).
+    pub fn canonical_receipt_bytes(
         src_shard: u16,
         dst_shard: u16,
         src_epoch: u64,
+        expiry_epoch: u64,
         nonce: u64,
         sender_id: u32,
         recipient_id: u32,
         amount: u64,
         owned_object_id: Option<u64>,
-    ) -> [u8; 45] {
-        let mut buf = [0u8; 45];
+    ) -> [u8; 53] {
+        let mut buf = [0u8; 53];
         buf[0..2].copy_from_slice(&src_shard.to_le_bytes());
         buf[2..4].copy_from_slice(&dst_shard.to_le_bytes());
         buf[4..12].copy_from_slice(&src_epoch.to_le_bytes());
-        buf[12..20].copy_from_slice(&nonce.to_le_bytes());
-        buf[20..24].copy_from_slice(&sender_id.to_le_bytes());
-        buf[24..28].copy_from_slice(&recipient_id.to_le_bytes());
-        buf[28..36].copy_from_slice(&amount.to_le_bytes());
+        buf[12..20].copy_from_slice(&expiry_epoch.to_le_bytes());
+        buf[20..28].copy_from_slice(&nonce.to_le_bytes());
+        buf[28..32].copy_from_slice(&sender_id.to_le_bytes());
+        buf[32..36].copy_from_slice(&recipient_id.to_le_bytes());
+        buf[36..44].copy_from_slice(&amount.to_le_bytes());
         match owned_object_id {
             Some(oid) => {
-                buf[36] = 1;
-                buf[37..45].copy_from_slice(&oid.to_le_bytes());
+                buf[44] = 1;
+                buf[45..53].copy_from_slice(&oid.to_le_bytes());
             }
             None => {
-                buf[36] = 0;
-                buf[37..45].copy_from_slice(&0u64.to_le_bytes());
+                buf[44] = 0;
+                buf[45..53].copy_from_slice(&0u64.to_le_bytes());
             }
         }
         buf
     }
 
-    /// Derive a single-use per-receipt field pad `s_i in F_(2^127 - 1)` bound to the exact
-    /// `(src_shard, dst_shard, src_epoch, nonce, nullifier)`.
-    fn derive_single_use_pad(
-        pad_secret: &[u8; 32],
+    /// Compute the canonical 256-bit SHA3-256 nullifier for a teleport receipt.
+    pub fn compute_nullifier(
         src_shard: u16,
         dst_shard: u16,
         src_epoch: u64,
-        nonce: u64,
-        nullifier: &[u8; 16],
-    ) -> u128 {
-        let mut msg = [0u8; 68];
-        msg[0..32].copy_from_slice(pad_secret);
-        msg[32..34].copy_from_slice(&src_shard.to_le_bytes());
-        msg[34..36].copy_from_slice(&dst_shard.to_le_bytes());
-        msg[36..44].copy_from_slice(&src_epoch.to_le_bytes());
-        msg[44..52].copy_from_slice(&nonce.to_le_bytes());
-        msg[52..68].copy_from_slice(nullifier);
-        let h = sha3_256_domain(b"VRNM_TELEPORT_SINGLE_USE_PAD_V2", &msg);
-        let raw = u128::from_le_bytes(h[0..16].try_into().unwrap()) & ((1u128 << 127) - 1);
-        reduce(raw)
-    }
-
-    fn compute_nullifier_and_tag(
-        r: u128,
-        pad_secret: &[u8; 32],
-        src_shard: u16,
-        dst_shard: u16,
-        src_epoch: u64,
+        expiry_epoch: u64,
         nonce: u64,
         sender_id: u32,
         recipient_id: u32,
         amount: u64,
         owned_object_id: Option<u64>,
-        src_root: [u8; 16],
-    ) -> ([u8; 16], [u8; 16]) {
+    ) -> [u8; 32] {
         let canon = Self::canonical_receipt_bytes(
             src_shard,
             dst_shard,
             src_epoch,
+            expiry_epoch,
             nonce,
             sender_id,
             recipient_id,
             amount,
             owned_object_id,
         );
-        let null_full = sha3_256_domain(b"VRNM_TELEPORT_NULLIFIER_V2", &canon);
-        let mut nullifier = [0u8; 16];
-        nullifier.copy_from_slice(&null_full[0..16]);
-
-        // Collision-free canonical limbs strictly < 2^120 < PRIME_P:
-        let has_obj: u128 = if owned_object_id.is_some() { 1 } else { 0 };
-        let obj_id: u128 = owned_object_id.unwrap_or(0) as u128;
-        let l0 = (src_shard as u128)
-            | ((dst_shard as u128) << 16)
-            | (has_obj << 32)
-            | ((src_epoch as u128) << 40); // 104 bits < PRIME_P
-        let l1 = (nonce as u128) | ((sender_id as u128) << 64); // 96 bits < PRIME_P
-        let l2 = (recipient_id as u128) | ((amount as u128) << 32); // 96 bits < PRIME_P
-        let l3 = obj_id; // 64 bits < PRIME_P
-        // Split 128-bit src_root into two 64-bit canonical limbs (no mod-P collision on bit 127!).
-        let root_lo = u64::from_le_bytes(src_root[0..8].try_into().unwrap()) as u128;
-        let root_hi = u64::from_le_bytes(src_root[8..16].try_into().unwrap()) as u128;
-
-        // Monic polynomial evaluation over F_(2^127 - 1) masked with single-use pad `s_i`:
-        let mut acc = 1u128;
-        for limb in [l0, l1, l2, l3, root_lo, root_hi] {
-            acc = add_mod(mul_mod(acc, r), limb);
-        }
-        let s_i = Self::derive_single_use_pad(
-            pad_secret,
-            src_shard,
-            dst_shard,
-            src_epoch,
-            nonce,
-            &nullifier,
-        );
-        let tag_f = add_mod(acc, s_i);
-        (nullifier, tag_f.to_le_bytes())
+        sha3_256_domain(b"VRNM_TELEPORT_NULLIFIER_V3", &canon)
     }
 
-    /// Authenticate a `ShardCheckpointHeader` using the shared beacon checkpoint auth secret
-    /// (for bilateral / localnet beacon sync). For multi-validator BFT quorums, use
-    /// [`Self::ingest_quorum_checkpoint`].
-    pub fn sign_beacon_checkpoint(&self, header: &ShardCheckpointHeader) -> [u8; 32] {
-        let mut msg = [0u8; 32 + SHARD_CHECKPOINT_HEADER_LEN];
-        msg[0..32].copy_from_slice(&self.checkpoint_auth_secret);
-        msg[32..].copy_from_slice(&header.to_bytes());
-        sha3_256_domain(b"VRNM_TELEPORT_BEACON_CP_SIG_V2", &msg)
+    /// Canonical signing bytes for a destination-shard `>= 2f+1` non-claim expiry certificate
+    /// authorizing the source shard to refund an expired unclaimed teleport (M-13).
+    pub fn non_claim_expiry_signing_bytes(
+        src_shard: u16,
+        dst_shard: u16,
+        nullifier: &[u8; 32],
+        expiry_epoch: u64,
+        dst_epoch: u64,
+    ) -> Vec<u8> {
+        let mut msg = Vec::with_capacity(80);
+        msg.extend_from_slice(b"VRNM_TELEPORT_EXPIRED_NON_CLAIM!");
+        msg.extend_from_slice(&src_shard.to_le_bytes());
+        msg.extend_from_slice(&dst_shard.to_le_bytes());
+        msg.extend_from_slice(nullifier);
+        msg.extend_from_slice(&expiry_epoch.to_le_bytes());
+        msg.extend_from_slice(&dst_epoch.to_le_bytes());
+        msg
     }
 
     /// Hop 1 (Source Shard): Burn coins (and optionally lock/transfer `OwnedObject`) locally and
-    /// emit an authenticated [`TeleportReceipt`] bound to `src_checkpoint`.
+    /// record the teleport leaf in `src_epoch`'s outbox. Call [`Self::finalize_epoch_outbox`] after
+    /// emitting all teleports for `src_epoch` to populate Merkle proofs, `outbox_root`, and
+    /// `new_root` before collecting `>= 2f+1` source-shard quorum signatures!
+    #[allow(clippy::too_many_arguments)]
     pub fn burn_and_emit_teleport(
         &mut self,
         dst_shard: u16,
-        src_checkpoint: &ShardCheckpointHeader,
+        src_epoch: u64,
+        expiry_epoch: u64,
         nonce: u64,
         sender_id: u32,
         recipient_id: u32,
         amount: u64,
         owned_object_id: Option<u64>,
     ) -> Result<TeleportReceipt, FractalMeshError> {
-        if src_checkpoint.shard_id != self.shard_id {
-            return Err(FractalMeshError::ShardOutOfRange(src_checkpoint.shard_id));
-        }
         if dst_shard == self.shard_id {
             return Err(FractalMeshError::InvalidParameters(
                 "dst_shard must differ from src_shard",
+            ));
+        }
+        if src_epoch < self.min_accepted_epoch {
+            return Err(FractalMeshError::InvalidParameters(
+                "src_epoch is below min_accepted_epoch",
+            ));
+        }
+        if expiry_epoch < src_epoch {
+            return Err(FractalMeshError::InvalidParameters(
+                "expiry_epoch must be >= src_epoch",
             ));
         }
         if amount == 0 && owned_object_id.is_none() {
@@ -1319,15 +1469,16 @@ impl AtomicShardTeleportNode {
                 "teleport must transfer non-zero amount or an owned object",
             ));
         }
-        let nonce_key = (dst_shard, src_checkpoint.epoch, nonce);
+        let nonce_key = (dst_shard, src_epoch, nonce);
         if self.used_out_nonces.contains(&nonce_key) {
             return Err(FractalMeshError::InvalidParameters(
-                "duplicate source teleport nonce (single-use pad protection)",
+                "duplicate source teleport nonce",
             ));
         }
 
-        let bal = self.balances.entry(sender_id).or_insert(0);
-        if *bal < amount {
+        // M-13: Read-only `.get()` balance check BEFORE mutating/inserting into `self.balances`!
+        let cur_bal = self.balances.get(&sender_id).copied().unwrap_or(0);
+        if cur_bal < amount {
             return Err(FractalMeshError::InsufficientBalance);
         }
         if let Some(oid) = owned_object_id {
@@ -1337,65 +1488,97 @@ impl AtomicShardTeleportNode {
             }
             self.owned_objects.remove(&oid);
         }
-        *bal -= amount;
+        if amount > 0 {
+            let new_bal = cur_bal - amount;
+            if new_bal == 0 {
+                self.balances.remove(&sender_id);
+            } else {
+                self.balances.insert(sender_id, new_bal);
+            }
+        }
         self.used_out_nonces.insert(nonce_key);
 
-        let (nullifier, auth_tag) = Self::compute_nullifier_and_tag(
-            self.teleport_key_r,
-            &self.pad_secret,
+        let nullifier = Self::compute_nullifier(
             self.shard_id,
             dst_shard,
-            src_checkpoint.epoch,
+            src_epoch,
+            expiry_epoch,
             nonce,
             sender_id,
             recipient_id,
             amount,
             owned_object_id,
-            src_checkpoint.new_root,
+        );
+        let outbox = self.outbox_nullifiers.entry(src_epoch).or_default();
+        let leaf_index = outbox.len();
+        outbox.push(nullifier);
+
+        self.pending_out_teleports.insert(
+            nullifier,
+            PendingOutTeleport {
+                sender_id,
+                dst_shard,
+                src_epoch,
+                expiry_epoch,
+                amount,
+                owned_object_id,
+            },
         );
 
         Ok(TeleportReceipt {
             src_shard: self.shard_id,
             dst_shard,
-            src_epoch: src_checkpoint.epoch,
+            src_epoch,
+            expiry_epoch,
             nonce,
             sender_id,
             recipient_id,
             amount,
             owned_object_id,
             nullifier,
-            auth_tag,
+            leaf_index,
+            outbox_merkle_proof: Vec::new(),
+            outbox_root: [0u8; 32],
+            state_commit: [0u8; 32],
+            source_quorum_sigs: Vec::new(),
         })
     }
 
-    /// Sync an authenticated 112-byte global beacon checkpoint from another autonomous shard.
-    /// Rejects invalid signatures AND rejects conflicting overwrites of an already synced
-    /// `(shard_id, epoch)`.
-    pub fn ingest_beacon_checkpoint(
-        &mut self,
-        header: ShardCheckpointHeader,
-        checkpoint_sig: &[u8; 32],
-    ) -> Result<(), FractalMeshError> {
-        let expected = self.sign_beacon_checkpoint(&header);
-        if !ct_eq_bytes(&expected, checkpoint_sig) {
-            return Err(FractalMeshError::InvalidCheckpointHeader(
-                "invalid beacon checkpoint authentication tag",
-            ));
-        }
-        let key = (header.shard_id, header.epoch);
-        if let Some(existing) = self.trusted_checkpoints.get(&key) {
-            if existing != &header {
-                return Err(FractalMeshError::InvalidCheckpointHeader(
-                    "conflicting beacon checkpoint overwrite rejected",
+    /// Finalize `src_epoch`'s outbox Merkle tree, bind `(state_commit, outbox_root)` into the
+    /// 16-byte checkpoint `new_root`, and populate Merkle inclusion proofs on all `receipts`
+    /// emitted in `src_epoch` (C-11).
+    pub fn finalize_epoch_outbox(
+        &self,
+        src_epoch: u64,
+        state_commit: [u8; 32],
+        receipts: &mut [TeleportReceipt],
+    ) -> Result<([u8; 32], [u8; 16]), FractalMeshError> {
+        let nullifiers = self
+            .outbox_nullifiers
+            .get(&src_epoch)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
+        let leaves: Vec<[u8; 32]> = nullifiers.iter().map(hash_teleport_leaf).collect();
+        let (outbox_root, proofs) = build_teleport_merkle_tree(&leaves);
+        let new_root = Self::commit_state_and_outbox(&state_commit, &outbox_root);
+        for r in receipts.iter_mut() {
+            if r.src_shard != self.shard_id || r.src_epoch != src_epoch {
+                return Err(FractalMeshError::InvalidParameters(
+                    "receipt does not belong to finalized shard/epoch",
                 ));
             }
-            return Ok(());
+            if r.leaf_index >= proofs.len() || nullifiers[r.leaf_index] != r.nullifier {
+                return Err(FractalMeshError::InvalidTeleportProof);
+            }
+            r.outbox_merkle_proof = proofs[r.leaf_index].clone();
+            r.outbox_root = outbox_root;
+            r.state_commit = state_commit;
         }
-        self.trusted_checkpoints.insert(key, header);
-        Ok(())
+        Ok((outbox_root, new_root))
     }
 
-    /// Sync a global beacon checkpoint verified by a `>= 2f+1` validator quorum signature set.
+    /// Sync a global beacon checkpoint verified strictly by a `>= 2f+1` validator quorum signature
+    /// set (C-11). Rejects conflicting overwrites of an already synced `(shard_id, epoch)`.
     pub fn ingest_quorum_checkpoint(
         &mut self,
         header: ShardCheckpointHeader,
@@ -1403,6 +1586,11 @@ impl AtomicShardTeleportNode {
         committee: &BTreeSet<ValidatorId>,
         verifier: &dyn ConsensusAuthVerifier,
     ) -> Result<(), FractalMeshError> {
+        if header.epoch < self.min_accepted_epoch {
+            return Err(FractalMeshError::InvalidCheckpointHeader(
+                "checkpoint epoch below min_accepted_epoch",
+            ));
+        }
         HomomorphicDeltaNetter::verify_checkpoint_quorum(&header, votes, committee, verifier)?;
         let key = (header.shard_id, header.epoch);
         if let Some(existing) = self.trusted_checkpoints.get(&key) {
@@ -1417,17 +1605,29 @@ impl AtomicShardTeleportNode {
         Ok(())
     }
 
-    /// Hop 2 (Destination Shard): Verify `receipt` against the synced authenticated
-    /// `ShardCheckpointHeader`, validate balance overflow & object uniqueness atomically,
-    /// burn `receipt.nullifier`, and mint coins/object!
+    /// Hop 2 (Destination Shard): Verify `receipt` against:
+    /// 1. Synced quorum-authenticated `ShardCheckpointHeader`,
+    /// 2. `commit_state_and_outbox(state_commit, outbox_root) == cp.new_root`,
+    /// 3. SHA3-256 Merkle inclusion proof into `outbox_root`,
+    /// 4. Source-shard `>= 2f+1` unique validator quorum signatures (`source_quorum_sigs`),
+    /// 5. Epoch freshness (`src_epoch >= min_accepted_epoch` and `current_epoch <= expiry_epoch`),
+    /// 6. Atomic balance overflow & `OwnedObject` uniqueness checks before mutating state (C-11, M-13).
     pub fn claim_teleport(
         &mut self,
         receipt: &TeleportReceipt,
+        src_committee: &BTreeSet<ValidatorId>,
+        verifier: &dyn ConsensusAuthVerifier,
     ) -> Result<(), FractalMeshError> {
         if receipt.dst_shard != self.shard_id || receipt.src_shard == self.shard_id {
             return Err(FractalMeshError::ShardOutOfRange(receipt.dst_shard));
         }
-        if self.spent_nullifiers.contains(&receipt.nullifier) {
+        if src_committee.is_empty() {
+            return Err(FractalMeshError::InvalidTeleportProof);
+        }
+        if receipt.src_epoch < self.min_accepted_epoch || self.current_epoch > receipt.expiry_epoch {
+            return Err(FractalMeshError::InvalidTeleportProof);
+        }
+        if self.spent_nullifiers.contains_key(&receipt.nullifier) {
             return Err(FractalMeshError::TeleportNullifierReplayed(
                 receipt.nullifier,
             ));
@@ -1439,24 +1639,57 @@ impl AtomicShardTeleportNode {
             return Err(FractalMeshError::InvalidTeleportProof);
         };
 
-        let (exp_null, exp_tag) = Self::compute_nullifier_and_tag(
-            self.teleport_key_r,
-            &self.pad_secret,
+        // 1. Recompute canonical 256-bit nullifier.
+        let exp_null = Self::compute_nullifier(
             receipt.src_shard,
             receipt.dst_shard,
             receipt.src_epoch,
+            receipt.expiry_epoch,
             receipt.nonce,
             receipt.sender_id,
             receipt.recipient_id,
             receipt.amount,
             receipt.owned_object_id,
-            cp.new_root,
         );
-        if !ct_eq_16(&exp_null, &receipt.nullifier) || !ct_eq_16(&exp_tag, &receipt.auth_tag) {
+        if !ct_eq_bytes(&exp_null, &receipt.nullifier) {
             return Err(FractalMeshError::InvalidTeleportProof);
         }
 
-        // Check overflow and object non-existence BEFORE mutating state or burning nullifier!
+        // 2. Verify `outbox_root` is cryptographically bound into `cp.new_root`.
+        let expected_new_root =
+            Self::commit_state_and_outbox(&receipt.state_commit, &receipt.outbox_root);
+        if !ct_eq_16(&expected_new_root, &cp.new_root) {
+            return Err(FractalMeshError::InvalidTeleportProof);
+        }
+
+        // 3. Verify SHA3-256 Merkle inclusion proof into `outbox_root`.
+        let leaf = hash_teleport_leaf(&receipt.nullifier);
+        if !verify_teleport_merkle_proof(
+            receipt.leaf_index,
+            leaf,
+            &receipt.outbox_merkle_proof,
+            &receipt.outbox_root,
+        ) {
+            return Err(FractalMeshError::InvalidTeleportProof);
+        }
+
+        // 4. Verify `>= 2f+1` distinct source-shard committee signatures over the receipt.
+        let quorum = (2 * src_committee.len()) / 3 + 1;
+        let q_msg = receipt.quorum_signing_bytes(&cp.new_root);
+        let mut valid_signers: BTreeSet<ValidatorId> = BTreeSet::new();
+        for (vid, sig) in &receipt.source_quorum_sigs {
+            if !src_committee.contains(vid) {
+                continue;
+            }
+            if verifier.verify_validator_vote(*vid, &q_msg, sig) {
+                valid_signers.insert(*vid);
+            }
+        }
+        if valid_signers.len() < quorum {
+            return Err(FractalMeshError::InvalidTeleportProof);
+        }
+
+        // 5. Check overflow and object non-existence BEFORE mutating state or burning nullifier!
         let cur_bal = self.balances.get(&receipt.recipient_id).copied().unwrap_or(0);
         let new_bal = cur_bal
             .checked_add(receipt.amount)
@@ -1467,12 +1700,89 @@ impl AtomicShardTeleportNode {
             }
         }
 
-        self.spent_nullifiers.insert(receipt.nullifier);
-        self.balances.insert(receipt.recipient_id, new_bal);
+        self.spent_nullifiers
+            .insert(receipt.nullifier, receipt.src_epoch);
+        if new_bal > 0 {
+            self.balances.insert(receipt.recipient_id, new_bal);
+        }
         if let Some(oid) = receipt.owned_object_id {
             self.owned_objects.insert(oid, receipt.recipient_id);
         }
         Ok(())
+    }
+
+    /// Source-shard authenticated expiry/reclaim (M-13): refund an unclaimed outgoing teleport once
+    /// a `>= 2f+1` destination-shard validator quorum attests that `dst_epoch > expiry_epoch` and
+    /// `nullifier` was never claimed on `dst_shard`.
+    pub fn reclaim_expired_teleport(
+        &mut self,
+        nullifier: [u8; 32],
+        dst_epoch: u64,
+        dst_non_claim_sigs: &[(ValidatorId, ValidatorVoteSig)],
+        dst_committee: &BTreeSet<ValidatorId>,
+        verifier: &dyn ConsensusAuthVerifier,
+    ) -> Result<(), FractalMeshError> {
+        if dst_committee.is_empty() {
+            return Err(FractalMeshError::InvalidTeleportProof);
+        }
+        let Some(pending) = self.pending_out_teleports.get(&nullifier).copied() else {
+            return Err(FractalMeshError::InvalidTeleportProof);
+        };
+        if dst_epoch <= pending.expiry_epoch {
+            return Err(FractalMeshError::InvalidTeleportProof);
+        }
+        let msg = Self::non_claim_expiry_signing_bytes(
+            self.shard_id,
+            pending.dst_shard,
+            &nullifier,
+            pending.expiry_epoch,
+            dst_epoch,
+        );
+        let quorum = (2 * dst_committee.len()) / 3 + 1;
+        let mut valid_signers: BTreeSet<ValidatorId> = BTreeSet::new();
+        for (vid, sig) in dst_non_claim_sigs {
+            if !dst_committee.contains(vid) {
+                continue;
+            }
+            if verifier.verify_validator_vote(*vid, &msg, sig) {
+                valid_signers.insert(*vid);
+            }
+        }
+        if valid_signers.len() < quorum {
+            return Err(FractalMeshError::InvalidTeleportProof);
+        }
+
+        let cur_bal = self.balances.get(&pending.sender_id).copied().unwrap_or(0);
+        let refunded = cur_bal
+            .checked_add(pending.amount)
+            .ok_or(FractalMeshError::ArithmeticOverflow("reclaim balance overflow"))?;
+        if let Some(oid) = pending.owned_object_id {
+            if self.owned_objects.contains_key(&oid) {
+                return Err(FractalMeshError::ObjectAlreadyExists(oid));
+            }
+        }
+
+        self.pending_out_teleports.remove(&nullifier);
+        if refunded > 0 {
+            self.balances.insert(pending.sender_id, refunded);
+        }
+        if let Some(oid) = pending.owned_object_id {
+            self.owned_objects.insert(oid, pending.sender_id);
+        }
+        Ok(())
+    }
+
+    /// Advance `min_accepted_epoch` and prune old nullifiers, outbound nonces, outboxes, and
+    /// checkpoints from epochs `< min_epoch` to prevent unbounded state growth (M-13).
+    pub fn prune_before_epoch(&mut self, min_epoch: u64) {
+        if min_epoch <= self.min_accepted_epoch {
+            return;
+        }
+        self.min_accepted_epoch = min_epoch;
+        self.spent_nullifiers.retain(|_, ep| *ep >= min_epoch);
+        self.used_out_nonces.retain(|&(_, ep, _)| ep >= min_epoch);
+        self.trusted_checkpoints.retain(|&(_, ep), _| ep >= min_epoch);
+        self.outbox_nullifiers.retain(|&ep, _| ep >= min_epoch);
     }
 }
 
@@ -1587,7 +1897,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_homomorphic_delta_netter_112b_checkpoint_and_compression() {
+    fn test_homomorphic_delta_netter_128b_checkpoint_and_compression() {
         let n = 16_384usize;
         let senders: Vec<u32> = (0..n).map(|i| (i % 64) as u32).collect();
         let recipients: Vec<u32> = (0..n).map(|i| ((i + 1) % 64) as u32).collect();
@@ -1600,7 +1910,7 @@ mod tests {
             [0x11u8; 16],
             8,
             12,
-            [0x22u8; 16],
+            [0x22u8; 32],
             &senders,
             &recipients,
             &amounts,
@@ -1609,7 +1919,7 @@ mod tests {
         .unwrap();
 
         let bytes = pkg.header.to_bytes();
-        assert_eq!(bytes.len(), 112);
+        assert_eq!(bytes.len(), SHARD_CHECKPOINT_HEADER_LEN);
         assert_eq!(ShardCheckpointHeader::from_bytes(&bytes).unwrap(), pkg.header);
         // Exact 20-byte AccountNetDelta accounting (B-07):
         assert_eq!(
@@ -1633,6 +1943,62 @@ mod tests {
         )
         .unwrap();
 
+        // C-10: Crafted zero-sum balance-stealing deltas with matching digest & rlc_proof_tag
+        // MUST be rejected by verify_netted_deltas_with_raw_batch!
+        let steal_deltas = vec![
+            AccountNetDelta {
+                account_id: 999,
+                net_delta: 50_000,
+            },
+            AccountNetDelta {
+                account_id: 1_000,
+                net_delta: -50_000,
+            },
+        ];
+        let mut s_limbs = Vec::new();
+        for d in &steal_deltas {
+            s_limbs.push(d.account_id as u128);
+            s_limbs.push(HomomorphicDeltaNetter::signed_to_field(d.net_delta));
+        }
+        let (pows, g8) = precompute_r_pows_8(reduce(gamma));
+        let steal_digest = horner_stride8_batch_f127(&s_limbs, &pows, g8);
+        let raw_limbs = HomomorphicDeltaNetter::encode_raw_batch_limbs(&[1], &[2], &[100]);
+        let raw_rlc = horner_stride8_batch_f127(&raw_limbs, &pows, g8);
+        let steal_rlc = add_mod(mul_mod(raw_rlc, reduce(gamma)), steal_digest).to_le_bytes();
+        let steal_new_root = add_mod(mul_mod(0, reduce(gamma)), steal_digest).to_le_bytes();
+        let steal_hdr = ShardCheckpointHeader {
+            shard_id: 7,
+            flags: 1,
+            tx_count: 1,
+            epoch: 43,
+            net_delta_count: 2,
+            da_k: 8,
+            da_n: 12,
+            prev_root: [0u8; 16],
+            new_root: steal_new_root,
+            delta_cw_digest: steal_digest.to_le_bytes(),
+            rlc_proof_tag: steal_rlc,
+            da_root: [0u8; 32],
+            supply_zero_tag: HomomorphicDeltaNetter::compute_supply_zero_tag(
+                &steal_new_root,
+                &steal_rlc,
+                1,
+                2,
+            ),
+        };
+        assert!(
+            HomomorphicDeltaNetter::verify_netted_deltas_with_raw_batch(
+                &steal_hdr,
+                &steal_deltas,
+                &[1],
+                &[2],
+                &[100],
+                gamma
+            )
+            .is_err(),
+            "C-10: zero-sum balance-theft deltas MUST be rejected against raw batch"
+        );
+
         // Injecting +1 vern inflation into netted deltas MUST be rejected.
         let mut inflated = pkg.deltas.clone();
         if let Some(first) = inflated.first_mut() {
@@ -1645,13 +2011,13 @@ mod tests {
         }
         assert!(HomomorphicDeltaNetter::verify_netted_deltas(&pkg.header, &inflated, gamma).is_err());
 
-        // Compact fraud proof fits strictly inside <= 3.5 KB and round-trips cleanly.
+        // Compact fraud proof fits strictly inside MAX_COMPACT_SHARD_FRAUD_BYTES and round-trips cleanly.
         let fraud = ShardDeltaFraudProof {
             bad_header: pkg.header,
             claimed_supply_sum_mod_p: 1,
             sample_deltas: inflated,
         };
-        let fraud_bytes = fraud.to_compact_fraud_bytes();
+        let fraud_bytes = fraud.try_to_compact_fraud_bytes().unwrap();
         assert!(fraud_bytes.len() <= MAX_COMPACT_SHARD_FRAUD_BYTES);
         let decoded = ShardDeltaFraudProof::from_compact_fraud_bytes(&fraud_bytes).unwrap();
         assert_eq!(decoded, fraud);
@@ -1694,7 +2060,7 @@ mod tests {
             new_root,
             delta_cw_digest: digest.to_le_bytes(),
             rlc_proof_tag: [0u8; 16],
-            da_root: [0u8; 16],
+            da_root: [0u8; 32],
             supply_zero_tag: HomomorphicDeltaNetter::compute_supply_zero_tag(
                 &new_root,
                 &[0u8; 16],
@@ -1721,7 +2087,7 @@ mod tests {
             [0u8; 16],
             8,
             12,
-            [0u8; 16],
+            [0u8; 32],
             &[1],
             &[2],
             &[0x0100_0000_0000_0001u64],
@@ -1734,7 +2100,7 @@ mod tests {
             [0u8; 16],
             8,
             12,
-            [0u8; 16],
+            [0u8; 32],
             &[1],
             &[2],
             &[0x0200_0000_0000_0001u64],
@@ -1864,13 +2230,57 @@ mod tests {
     }
 
     #[test]
-    fn test_atomic_1hop_cross_shard_teleport_and_replay_rejection() {
-        let key_r = 0x5566_7788_99AA_BBCC_DDEE_FF00_1122_3345u128;
-        let mut shard_a = AtomicShardTeleportNode::new(0, key_r);
-        let mut shard_b = AtomicShardTeleportNode::new(1, key_r);
+    fn test_atomic_1hop_cross_shard_teleport_quorum_merkle_and_expiry_reclaim() {
+        use crate::safety_finality::{HashOtsValidatorKey, ValidatorAuthRegistry};
+        let mut auth = ValidatorAuthRegistry::new();
+        let mut src_keys = BTreeMap::new();
+        let mut src_committee = BTreeSet::new();
+        for vid in 0u64..4 {
+            let sk = HashOtsValidatorKey::from_seed_with_height(vid, [0x40 + vid as u8; 32], 4);
+            auth.register_public_key(sk.public_key());
+            src_keys.insert(vid, sk);
+            src_committee.insert(vid);
+        }
+        let mut dst_keys = BTreeMap::new();
+        let mut dst_committee = BTreeSet::new();
+        for vid in 10u64..14 {
+            let sk = HashOtsValidatorKey::from_seed_with_height(vid, [0x70 + vid as u8; 32], 4);
+            auth.register_public_key(sk.public_key());
+            dst_keys.insert(vid, sk);
+            dst_committee.insert(vid);
+        }
+
+        let mut shard_a = AtomicShardTeleportNode::new(0);
+        let mut shard_b = AtomicShardTeleportNode::new(1);
+        shard_b.current_epoch = 1;
 
         shard_a.balances.insert(10, 5_000);
         shard_a.owned_objects.insert(777, 10);
+
+        // M-13: Unfunded burn MUST NOT insert a zero-balance entry into `shard_a.balances`!
+        assert!(matches!(
+            shard_a.burn_and_emit_teleport(1, 1, 5, 99, 999, 20, 10, None),
+            Err(FractalMeshError::InsufficientBalance)
+        ));
+        assert!(!shard_a.balances.contains_key(&999));
+
+        // Hop 1: Burn 1,500 vern + OwnedObject #777 on Shard 0 (plus a 2nd teleport for expiry test).
+        let r1 = shard_a
+            .burn_and_emit_teleport(1, 1, 5, 1, 10, 20, 1_500, Some(777))
+            .unwrap();
+        let r_expire = shard_a
+            .burn_and_emit_teleport(1, 1, 3, 2, 10, 21, 500, None)
+            .unwrap();
+        assert_eq!(shard_a.balances[&10], 3_000);
+        assert!(!shard_a.owned_objects.contains_key(&777));
+
+        let mut receipts = vec![r1, r_expire];
+        let state_commit = [0xABu8; 32];
+        let (_outbox_root, new_root) = shard_a
+            .finalize_epoch_outbox(1, state_commit, &mut receipts)
+            .unwrap();
+        let mut receipt = receipts[0].clone();
+        let expire_receipt = receipts[1].clone();
 
         let cp_a = ShardCheckpointHeader {
             shard_id: 0,
@@ -1881,139 +2291,199 @@ mod tests {
             da_k: 8,
             da_n: 12,
             prev_root: [0u8; 16],
-            new_root: [0xABu8; 16],
+            new_root,
             delta_cw_digest: [0xCDu8; 16],
             rlc_proof_tag: [0xEFu8; 16],
-            da_root: [0x12u8; 16],
+            da_root: [0x12u8; 32],
             supply_zero_tag: [0u8; 8],
         };
 
-        // Hop 1: Burn 1,500 vern + OwnedObject #777 on Shard 0.
-        let receipt = shard_a
-            .burn_and_emit_teleport(1, &cp_a, 1, 10, 20, 1_500, Some(777))
-            .unwrap();
-        assert_eq!(shard_a.balances[&10], 3_500);
-        assert!(!shard_a.owned_objects.contains_key(&777));
+        // C-11: A single compromised validator (1 < quorum=3) CANNOT certify checkpoint OR receipt!
+        let cp_msg = cp_a.signing_bytes();
+        let one_vote = vec![(0, src_keys.get_mut(&0).unwrap().sign_message(&cp_msg))];
+        assert!(shard_b
+            .ingest_quorum_checkpoint(cp_a, &one_vote, &src_committee, &auth)
+            .is_err());
 
-        // Hop 2: Shard 1 rejects unauthenticated checkpoint, accepts authenticated checkpoint!
-        assert!(shard_b.ingest_beacon_checkpoint(cp_a, &[0x99u8; 32]).is_err());
-        let cp_sig = shard_a.sign_beacon_checkpoint(&cp_a);
-        shard_b.ingest_beacon_checkpoint(cp_a, &cp_sig).unwrap();
+        // Honest 3-of-4 source-shard quorum certifies cp_a.
+        let cp_votes: Vec<(ValidatorId, ValidatorVoteSig)> = (0u64..3)
+            .map(|v| (v, src_keys.get_mut(&v).unwrap().sign_message(&cp_msg)))
+            .collect();
+        shard_b
+            .ingest_quorum_checkpoint(cp_a, &cp_votes, &src_committee, &auth)
+            .unwrap();
 
         // Conflicting overwrite of already-synced (shard_id, epoch) MUST be rejected!
         let mut fake_cp = cp_a;
-        fake_cp.new_root = [0xFFu8; 16];
-        let fake_sig = shard_a.sign_beacon_checkpoint(&fake_cp);
-        assert!(shard_b.ingest_beacon_checkpoint(fake_cp, &fake_sig).is_err());
+        fake_cp.new_root[0] ^= 0xFF;
+        let fake_msg = fake_cp.signing_bytes();
+        let fake_votes: Vec<(ValidatorId, ValidatorVoteSig)> = (0u64..3)
+            .map(|v| (v, src_keys.get_mut(&v).unwrap().sign_message(&fake_msg)))
+            .collect();
+        assert!(shard_b
+            .ingest_quorum_checkpoint(fake_cp, &fake_votes, &src_committee, &auth)
+            .is_err());
 
-        shard_b.claim_teleport(&receipt).unwrap();
+        // C-11: Receipt with only 1 validator signature MUST be rejected!
+        let q_msg = receipt.quorum_signing_bytes(&cp_a.new_root);
+        receipt.source_quorum_sigs = vec![(0, src_keys.get_mut(&0).unwrap().sign_message(&q_msg))];
+        assert_eq!(
+            shard_b.claim_teleport(&receipt, &src_committee, &auth),
+            Err(FractalMeshError::InvalidTeleportProof)
+        );
+
+        // Attach 3-of-4 source-shard quorum signatures -> claim succeeds!
+        receipt.source_quorum_sigs = (0u64..3)
+            .map(|v| (v, src_keys.get_mut(&v).unwrap().sign_message(&q_msg)))
+            .collect();
+        shard_b.claim_teleport(&receipt, &src_committee, &auth).unwrap();
         assert_eq!(shard_b.balances[&20], 1_500);
         assert_eq!(shard_b.owned_objects[&777], 20);
 
+        // Replaying the same TeleportReceipt MUST fail with TeleportNullifierReplayed!
+        assert_eq!(
+            shard_b.claim_teleport(&receipt, &src_committee, &auth),
+            Err(FractalMeshError::TeleportNullifierReplayed(receipt.nullifier))
+        );
+
+        // M-13: Expiry + authenticated source reclaim!
+        shard_b.current_epoch = 4;
+        let mut exp_r = expire_receipt.clone();
+        let exp_q_msg = exp_r.quorum_signing_bytes(&cp_a.new_root);
+        exp_r.source_quorum_sigs = (0u64..3)
+            .map(|v| (v, src_keys.get_mut(&v).unwrap().sign_message(&exp_q_msg)))
+            .collect();
+        assert_eq!(
+            shard_b.claim_teleport(&exp_r, &src_committee, &auth),
+            Err(FractalMeshError::InvalidTeleportProof)
+        );
+
+        // Destination 3-of-4 quorum signs non-claim expiry cert at dst_epoch = 4 > 3 -> source refunds 500!
+        let nc_msg = AtomicShardTeleportNode::non_claim_expiry_signing_bytes(
+            0,
+            1,
+            &exp_r.nullifier,
+            exp_r.expiry_epoch,
+            4,
+        );
+        let dst_sigs: Vec<(ValidatorId, ValidatorVoteSig)> = (10u64..13)
+            .map(|v| (v, dst_keys.get_mut(&v).unwrap().sign_message(&nc_msg)))
+            .collect();
+        shard_a
+            .reclaim_expired_teleport(exp_r.nullifier, 4, &dst_sigs, &dst_committee, &auth)
+            .unwrap();
+        assert_eq!(shard_a.balances[&10], 3_500);
         // Exact global supply conservation: 3,500 + 1,500 == 5,000!
         assert_eq!(shard_a.balances[&10] + shard_b.balances[&20], 5_000);
 
-        // Replaying the same TeleportReceipt MUST fail with TeleportNullifierReplayed!
+        // M-13: Epoch-bounded nullifier pruning cleans old epochs and rejects stale receipts!
+        shard_b.prune_before_epoch(2);
+        assert!(shard_b.spent_nullifiers.is_empty());
         assert_eq!(
-            shard_b.claim_teleport(&receipt),
-            Err(FractalMeshError::TeleportNullifierReplayed(receipt.nullifier))
+            shard_b.claim_teleport(&receipt, &src_committee, &auth),
+            Err(FractalMeshError::InvalidTeleportProof)
         );
     }
 
     #[test]
-    fn test_c10_regression_none_vs_some0_key_isolation_collision_and_overflow() {
-        let key_r = 0x5566_7788_99AA_BBCC_DDEE_FF00_1122_3345u128;
-        let mut shard_a = AtomicShardTeleportNode::new(0, key_r);
-        let mut shard_b = AtomicShardTeleportNode::new(1, key_r);
+    fn test_c10_regression_none_vs_some0_collision_and_overflow() {
+        use crate::safety_finality::{HashOtsValidatorKey, ValidatorAuthRegistry};
+        let mut auth = ValidatorAuthRegistry::new();
+        let mut src_keys = BTreeMap::new();
+        let mut src_committee = BTreeSet::new();
+        for vid in 0u64..4 {
+            let sk = HashOtsValidatorKey::from_seed_with_height(vid, [0x50 + vid as u8; 32], 4);
+            auth.register_public_key(sk.public_key());
+            src_keys.insert(vid, sk);
+            src_committee.insert(vid);
+        }
+
+        let mut shard_a = AtomicShardTeleportNode::new(0);
+        let mut shard_b = AtomicShardTeleportNode::new(1);
+        shard_b.current_epoch = 1;
         shard_a.balances.insert(10, 10_000);
         shard_b.balances.insert(20, u64::MAX - 50);
+
+        let r_none_raw = shard_a
+            .burn_and_emit_teleport(1, 1, 10, 100, 10, 21, 100, None)
+            .unwrap();
+        let r_ovf_raw = shard_a
+            .burn_and_emit_teleport(1, 1, 10, 103, 10, 20, 100, None)
+            .unwrap();
+        let mut batch = vec![r_none_raw, r_ovf_raw];
+        let (_outbox_root, new_root) = shard_a
+            .finalize_epoch_outbox(1, [0x33u8; 32], &mut batch)
+            .unwrap();
 
         let cp_a = ShardCheckpointHeader {
             shard_id: 0,
             flags: 1,
-            tx_count: 1,
+            tx_count: 2,
             epoch: 1,
             net_delta_count: 2,
             da_k: 8,
             da_n: 12,
             prev_root: [0u8; 16],
-            new_root: [0xABu8; 16],
+            new_root,
             delta_cw_digest: [0u8; 16],
             rlc_proof_tag: [0u8; 16],
-            da_root: [0u8; 16],
+            da_root: [0u8; 32],
             supply_zero_tag: [0u8; 8],
         };
-        let cp_sig = shard_a.sign_beacon_checkpoint(&cp_a);
-        shard_b.ingest_beacon_checkpoint(cp_a, &cp_sig).unwrap();
+        let cp_msg = cp_a.signing_bytes();
+        let cp_votes: Vec<(ValidatorId, ValidatorVoteSig)> = (0u64..3)
+            .map(|v| (v, src_keys.get_mut(&v).unwrap().sign_message(&cp_msg)))
+            .collect();
+        shard_b
+            .ingest_quorum_checkpoint(cp_a, &cp_votes, &src_committee, &auth)
+            .unwrap();
 
         // 1. None vs Some(0) forgery MUST be rejected!
-        let mut r_none = shard_a
-            .burn_and_emit_teleport(1, &cp_a, 100, 10, 21, 100, None)
-            .unwrap();
+        let mut r_none = batch[0].clone();
+        let q0 = r_none.quorum_signing_bytes(&cp_a.new_root);
+        r_none.source_quorum_sigs = (0u64..3)
+            .map(|v| (v, src_keys.get_mut(&v).unwrap().sign_message(&q0)))
+            .collect();
         r_none.owned_object_id = Some(0);
         assert_eq!(
-            shard_b.claim_teleport(&r_none),
+            shard_b.claim_teleport(&r_none, &src_committee, &auth),
             Err(FractalMeshError::InvalidTeleportProof)
         );
 
         // 2. Self-teleport and duplicate nonce MUST be rejected!
         assert!(shard_a
-            .burn_and_emit_teleport(0, &cp_a, 101, 10, 21, 10, None)
+            .burn_and_emit_teleport(0, 1, 10, 101, 10, 21, 10, None)
             .is_err());
         assert!(shard_a
-            .burn_and_emit_teleport(1, &cp_a, 100, 10, 21, 10, None)
+            .burn_and_emit_teleport(1, 1, 10, 100, 10, 21, 10, None)
             .is_err());
 
-        // 3. Old 1-receipt key recovery formula `(tag - root) * inv(nullifier)` MUST NOT equal r!
-        let r_legit = shard_a
-            .burn_and_emit_teleport(1, &cp_a, 102, 10, 22, 100, None)
-            .unwrap();
-        let tag_f = reduce(u128::from_le_bytes(r_legit.auth_tag));
-        let null_f = reduce(u128::from_le_bytes(r_legit.nullifier));
-        let root_f = reduce(u128::from_le_bytes(cp_a.new_root));
-        let guessed_r = mul_mod(sub_mod(tag_f, root_f), inv_mod(null_f));
-        assert_ne!(guessed_r, reduce(key_r));
-
-        // 4. High-bit recipient_id (>= 2^31) and high-bit object_id (>= 2^63) MUST NOT collide!
-        let high_recip = (1u32 << 31) + 5;
-        let (n1, t1) = AtomicShardTeleportNode::compute_nullifier_and_tag(
-            reduce(key_r),
-            &shard_a.pad_secret,
+        // 3. High-bit recipient_id and high-bit object_id MUST produce distinct 256-bit nullifiers!
+        let n1 = AtomicShardTeleportNode::compute_nullifier(
             0,
             1,
             1,
+            10,
             1,
             10,
-            high_recip,
+            (1u32 << 31) + 5,
             50,
             Some((1u64 << 63) + 7),
-            cp_a.new_root,
         );
-        let (n2, t2) = AtomicShardTeleportNode::compute_nullifier_and_tag(
-            reduce(key_r),
-            &shard_a.pad_secret,
-            0,
-            1,
-            1,
-            2,
-            10,
-            5,
-            51,
-            Some(7),
-            cp_a.new_root,
-        );
+        let n2 = AtomicShardTeleportNode::compute_nullifier(0, 1, 1, 10, 2, 10, 5, 51, Some(7));
         assert_ne!(n1, n2);
-        assert_ne!(t1, t2);
 
-        // 5. Overflow on destination balance MUST fail atomically without burning nullifier!
-        let r_ovf = shard_a
-            .burn_and_emit_teleport(1, &cp_a, 103, 10, 20, 100, None)
-            .unwrap();
+        // 4. Overflow on destination balance MUST fail atomically without burning nullifier!
+        let mut r_ovf = batch[1].clone();
+        let q1 = r_ovf.quorum_signing_bytes(&cp_a.new_root);
+        r_ovf.source_quorum_sigs = (0u64..3)
+            .map(|v| (v, src_keys.get_mut(&v).unwrap().sign_message(&q1)))
+            .collect();
         assert!(matches!(
-            shard_b.claim_teleport(&r_ovf),
+            shard_b.claim_teleport(&r_ovf, &src_committee, &auth),
             Err(FractalMeshError::ArithmeticOverflow(_))
         ));
-        assert!(!shard_b.spent_nullifiers.contains(&r_ovf.nullifier));
+        assert!(!shard_b.spent_nullifiers.contains_key(&r_ovf.nullifier));
         assert_eq!(shard_b.balances[&20], u64::MAX - 50);
     }
 
@@ -2023,7 +2493,8 @@ mod tests {
         let budget = mesh.evaluate_wan_budget(1_000_000.0, 16.0);
         assert!(budget.is_calculated_linear_scaling);
         assert!(budget.projected_global_wan_tps >= 1_000_000_000.0);
-        assert!(budget.global_beacon_mbps_at_10hz < 10.0);
+        // 1,024 shards * 128 B (full 32B SHA3-256 da_root, M-12) * 10 Hz * 8 bits = 10.49 Mbps < 11 Mbps.
+        assert!(budget.global_beacon_mbps_at_10hz < 11.0);
         assert!(budget.fits_1gbps_commodity_vps);
     }
 }

@@ -26,10 +26,15 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::field::{add_mod, ct_eq_16, ct_eq_u128, mul_mod, reduce};
+use crate::field::{
+    add_mod, ct_eq_16, ct_eq_u128, mul_mod, random_field_elem, random_nonzero_field_elem, reduce,
+};
 use crate::hyper_engine::{AccountSlot, ModeAVerifierKey, compute_batch_poly_words_scalar};
 use crate::safety_finality::domain_digest_256;
 use crate::simd_field::cw_mac_bytes_simd;
+
+/// Maximum buffered frames per `FiberDelaySender` TCP peer queue before backpressure blocks (L-16).
+pub const MAX_FIBER_QUEUE_FRAMES: usize = 4_096;
 
 /// Binary wire frame magic (`VRM3` matching `wire_transport.rs` spec).
 pub const VRM3_MAGIC: [u8; 4] = *b"VRM3";
@@ -302,6 +307,24 @@ pub fn encode_soa_dag_batch_payload(
     Ok(())
 }
 
+/// Peek the `wave_id` header field from a serialized SoA `DagBatchPayload` WITHOUT mutating
+/// any ledger state (H-16: allows followers to enforce strict monotonic `wave_id` BEFORE execution).
+#[inline]
+pub fn peek_soa_batch_wave_id(payload: &[u8]) -> Result<u64, PipelinedTcpError> {
+    if payload.len() < 32 {
+        return Err(PipelinedTcpError::InvalidFrame("truncated DagBatchPayload"));
+    }
+    Ok(u64::from_le_bytes(payload[8..16].try_into().unwrap()))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AvxVerifyOutcome {
+    Ok,
+    InvalidTx(&'static str),
+    InvalidMac,
+}
+
 /// Verify and execute a received `auth_mode = 2` SoA `DagBatchPayload` on a validator's isolated
 /// ledger (`accounts: &mut [AccountSlot]`), checking 100% of balance/anti-replay invariants AND
 /// verifying the 127-bit Mode A Stride-8 Poly-CW folded batch tag via AVX-512IFMA!
@@ -347,7 +370,7 @@ pub fn verify_and_execute_wire_soa_batch(
     {
         if n >= 8 && crate::simd_field::has_avx512ifma() {
             // SAFETY: Runtime check verified AVX-512F + AVX-512IFMA.
-            let ok = unsafe {
+            let outcome = unsafe {
                 verify_wire_soa_avx512(
                     n,
                     s_bytes,
@@ -358,11 +381,16 @@ pub fn verify_and_execute_wire_soa_batch(
                     expected_tag,
                 )
             };
-            return if ok {
-                Ok((wave_id, n))
-            } else {
-                accounts.copy_from_slice(&backup);
-                Err(PipelinedTcpError::InvalidMac)
+            return match outcome {
+                AvxVerifyOutcome::Ok => Ok((wave_id, n)),
+                AvxVerifyOutcome::InvalidTx(msg) => {
+                    accounts.copy_from_slice(&backup);
+                    Err(PipelinedTcpError::InvalidFrame(msg))
+                }
+                AvxVerifyOutcome::InvalidMac => {
+                    accounts.copy_from_slice(&backup);
+                    Err(PipelinedTcpError::InvalidMac)
+                }
             };
         }
     }
@@ -414,7 +442,7 @@ unsafe fn verify_wire_soa_avx512(
     accounts: &mut [AccountSlot],
     key: &ModeAVerifierKey,
     expected_tag: u128,
-) -> bool {
+) -> AvxVerifyOutcome {
     use crate::simd_field::{Field8x, MASK_23, MASK_52, canonicalize_zmm, fma_weak_zmm};
     use std::arch::x86_64::{
         _mm512_loadu_si512, _mm512_setzero_si512, _mm512_slli_epi64, _mm512_storeu_si512,
@@ -460,16 +488,16 @@ unsafe fn verify_wire_soa_avx512(
             let s = s_u32 as usize;
             let r = r_u32 as usize;
             if amt == 0 || s == r || s >= max_acct || r >= max_acct || accounts[s].balance < amt {
-                return false;
+                return AvxVerifyOutcome::InvalidTx("invalid wire tx");
             }
             accounts[s].balance -= amt;
             let Some(page) = accounts[s].last_page.checked_add(1) else {
-                return false;
+                return AvxVerifyOutcome::InvalidTx("sender page_id overflow");
             };
             accounts[s].last_page = page;
             let (nb, ovf) = accounts[r].balance.overflowing_add(amt);
             if ovf {
-                return false;
+                return AvxVerifyOutcome::InvalidTx("recipient overflow");
             }
             accounts[r].balance = nb;
 
@@ -528,16 +556,16 @@ unsafe fn verify_wire_soa_avx512(
         let s = s_u32 as usize;
         let r = r_u32 as usize;
         if amt == 0 || s == r || s >= max_acct || r >= max_acct || accounts[s].balance < amt {
-            return false;
+            return AvxVerifyOutcome::InvalidTx("invalid wire tx");
         }
         accounts[s].balance -= amt;
         let Some(page) = accounts[s].last_page.checked_add(1) else {
-            return false;
+            return AvxVerifyOutcome::InvalidTx("sender page_id overflow");
         };
         accounts[s].last_page = page;
         let (nb, ovf) = accounts[r].balance.overflowing_add(amt);
         if ovf {
-            return false;
+            return AvxVerifyOutcome::InvalidTx("recipient overflow");
         }
         accounts[r].balance = nb;
 
@@ -551,7 +579,11 @@ unsafe fn verify_wire_soa_avx512(
     }
 
     let computed = key.finalize_tag(acc0, acc1);
-    ct_eq_u128(computed, expected_tag)
+    if ct_eq_u128(computed, expected_tag) {
+        AvxVerifyOutcome::Ok
+    } else {
+        AvxVerifyOutcome::InvalidMac
+    }
 }
 
 // ============================================================================
@@ -585,36 +617,47 @@ impl Default for PipelinedTcpConfig {
     }
 }
 
-/// Measured real-TCP consensus throughput & latency report.
+/// Measured real-TCP 1-hop pipelined replication throughput & latency report (H-16).
+///
+/// NOTE: `run_pipelined_tcp_consensus` measures 1-hop pipelined leader-to-follower replication
+/// with full per-follower MAC verification, SoA ledger execution, and deduplicated `2f+1` vote
+/// ACKs (`is_one_hop_pipelined_replication = true`), NOT full 2-phase Prepare+Commit BFT.
 #[derive(Debug, Clone)]
 pub struct PipelinedTcpReport {
     pub num_validators: usize,
     pub total_waves_committed: usize,
     pub total_txs_committed: usize,
+    /// Aggregate proposer egress bytes across ALL 3 follower TCP sockets (3x fanout, H-16).
     pub total_wire_bytes: u64,
+    /// Aggregate proposer egress bytes per committed tx across all 3 peer links (~48.06 B/tx).
     pub wire_bytes_per_tx: f64,
+    /// Single-link wire bytes per committed tx (~16.02 B/tx per follower TCP connection).
+    pub per_link_bytes_per_tx: f64,
     pub wan_rtt_ms: u64,
     pub pipeline_window: usize,
-    /// Wall-clock total elapsed seconds (including pipeline fill + drain).
+    /// Wall-clock total elapsed seconds (including online frame/MAC build + pipeline fill + drain).
     pub elapsed_secs: f64,
-    /// Steady-state elapsed seconds (excluding initial 1-RTT WAN fill when `wan_rtt_ms > 0`).
+    /// Steady-state elapsed seconds (equals `elapsed_secs`; never subtracts fill time).
     pub steady_state_secs: f64,
     /// End-to-end wall-clock committed TPS over real TCP sockets.
     pub wall_tps: f64,
     /// Honest wall-clock pipelined TPS over real TCP sockets (strictly obeys Little's Law;
     /// NEVER subtracts fill_secs while counting pre-sent waves, B-03).
     pub steady_state_tps: f64,
-    /// Median wave finality latency in milliseconds (from proposer send to `2f + 1` quorum commit).
+    /// Median wave ACK latency in milliseconds (from proposer send to `2f + 1` vote ACKs).
     pub p50_finality_ms: f64,
-    /// Effective per-validator wire bandwidth in Mbps.
+    /// Honest aggregate proposer egress bandwidth in Mbps across all 3 follower TCP streams (H-16).
     pub wire_mbps: f64,
     /// True when `wan_rtt_ms > 0`: explicitly indicates delay is injected via a user-space FIFO
     /// delay queue over loopback TCP (not real WAN TCP congestion control, B-03).
     pub is_userspace_delay_queue_over_loopback: bool,
+    /// Always `true`: explicitly labels this transport benchmark as 1-hop pipelined leader
+    /// replication + follower execution/vote ACKs (not full 2-phase Prepare+Commit BFT, H-16).
+    pub is_one_hop_pipelined_replication: bool,
 }
 
-/// Asynchronous FIFO fiber-delay queue injecting exact one-way speed-of-light propagation delay
-/// (`Instant::now() + delay`) before writing raw bytes onto a real `TcpStream`!
+/// Asynchronous bounded FIFO fiber-delay queue injecting exact one-way speed-of-light propagation
+/// delay (`Instant::now() + delay`) before writing raw bytes onto a real `TcpStream` (L-16).
 struct FiberDelaySender {
     queue: Arc<(Mutex<VecDeque<(Instant, Vec<u8>)>>, Condvar)>,
     shutdown: Arc<AtomicBool>,
@@ -635,20 +678,25 @@ impl FiberDelaySender {
                 loop {
                     let item = {
                         let (mu, cv) = &*q;
-                        let mut g = mu.lock().unwrap();
+                        let mut g = mu.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
                             if let Some((due, _)) = g.front() {
                                 let now = Instant::now();
                                 if *due <= now {
-                                    break g.pop_front();
+                                    let popped = g.pop_front();
+                                    // Notify producer waiting on MAX_FIBER_QUEUE_FRAMES backpressure.
+                                    cv.notify_all();
+                                    break popped;
                                 }
                                 let wait = due.saturating_duration_since(now);
-                                let (ng, _) = cv.wait_timeout(g, wait).unwrap();
+                                let (ng, _) = cv
+                                    .wait_timeout(g, wait)
+                                    .unwrap_or_else(|e| e.into_inner());
                                 g = ng;
                             } else if sd.load(Ordering::Acquire) {
                                 break None;
                             } else {
-                                g = cv.wait(g).unwrap();
+                                g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
                             }
                         }
                     };
@@ -661,7 +709,7 @@ impl FiberDelaySender {
                     // Flush whenever queue has no immediately-due frames to keep latency razor-low.
                     let should_flush = {
                         let (mu, _) = &*q;
-                        let g = mu.lock().unwrap();
+                        let g = mu.lock().unwrap_or_else(|e| e.into_inner());
                         g.front().map(|(due, _)| *due > Instant::now()).unwrap_or(true)
                     };
                     if should_flush && writer.flush().is_err() {
@@ -680,15 +728,22 @@ impl FiberDelaySender {
     }
 
     fn send(&self, frame: Vec<u8>, one_way_delay: Duration) {
+        let (mu, cv) = &*self.queue;
+        let mut g = mu.lock().unwrap_or_else(|e| e.into_inner());
+        // L-16: Enforce strict bounded queue capacity (`MAX_FIBER_QUEUE_FRAMES`) with backpressure.
+        while g.len() >= MAX_FIBER_QUEUE_FRAMES && !self.shutdown.load(Ordering::Acquire) {
+            g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+        if self.shutdown.load(Ordering::Acquire) {
+            return;
+        }
         let due = if one_way_delay.is_zero() {
             Instant::now()
         } else {
             Instant::now() + one_way_delay
         };
-        let (mu, cv) = &*self.queue;
-        let mut g = mu.lock().unwrap();
         g.push_back((due, frame));
-        cv.notify_one();
+        cv.notify_all();
     }
 
     fn close(mut self) {
@@ -700,9 +755,10 @@ impl FiberDelaySender {
     }
 }
 
-/// Run a real 4-validator (`N = 4, f = 1, quorum = 3`) pipelined binary TCP consensus cluster
-/// across 4 independent `TcpListener` daemons (each owning its own isolated `AccountSlot` ledger
-/// and verifying 100% of frame Carter-Wegman MACs + 100% of SoA transaction proofs & balances!).
+/// Run a real 4-validator (`N = 4, f = 1, quorum = 3`) 1-hop pipelined binary TCP replication
+/// cluster across 4 independent `TcpListener` daemons (each owning its own isolated `AccountSlot`
+/// ledger and verifying 100% of frame Carter-Wegman MACs + 100% of SoA transaction proofs &
+/// balances, with OS-CSPRNG session keys and online frame/MAC construction inside the timer, H-16).
 pub fn run_pipelined_tcp_consensus(
     cfg: PipelinedTcpConfig,
 ) -> Result<PipelinedTcpReport, PipelinedTcpError> {
@@ -713,13 +769,14 @@ pub fn run_pipelined_tcp_consensus(
     }
 
     let one_way = Duration::from_millis(cfg.wan_one_way_ms);
-    let r_link: u128 = 0x1357_9BDF_2468_ACE1_1122_3344_5566_7789u128;
-    let s_link: u128 = 0x2468_ACE1_1357_9BDF_8877_6655_4433_2211u128;
-    let r_batch: u128 = 0x0F1E_2D3C_4B5A_6978_8796_A5B4_C3D2_E1F1u128;
-    let s_batch: u128 = 0x55AA_33CC_0F0F_F0F0_1234_5678_9ABC_DEF0u128;
+    // H-16: Fresh OS-CSPRNG per-session keys (never hardcoded constants!).
+    let r_link: u128 = random_nonzero_field_elem();
+    let s_link: u128 = random_field_elem();
+    let r_batch: u128 = random_nonzero_field_elem();
+    let s_batch: u128 = random_field_elem();
 
     // 1. Bind 3 real follower validator TCP listeners on independent OS ports (proposer = V0,
-    //    followers = V1, V2, V3; quorum = V0 self-vote + >= 2 distinct follower votes = 3-of-4 BFT!).
+    //    followers = V1, V2, V3; quorum = V0 self-vote + >= 2 distinct follower ACKs = 3-of-4).
     let mut listeners = Vec::with_capacity(3);
     let mut addrs: Vec<SocketAddr> = Vec::with_capacity(3);
     let mut vote_listeners = Vec::with_capacity(3);
@@ -798,15 +855,19 @@ pub fn run_pipelined_tcp_consensus(
                                 last_rx_seq = hdr.seq_no;
                                 let payload =
                                     &frame_buf[VRM3_HEADER_LEN..VRM3_HEADER_LEN + hdr.payload_len as usize];
+                                // H-16: Enforce strict monotonic wave_id BEFORE mutating follower state!
+                                let Ok(peeked_wave) = peek_soa_batch_wave_id(payload) else {
+                                    break;
+                                };
+                                if peeked_wave != next_expected_wave {
+                                    break;
+                                }
                                 if let Ok((wave_id, _txs)) = verify_and_execute_wire_soa_batch(
                                     payload,
                                     &mut accounts,
                                     r_batch,
                                     s_batch,
                                 ) {
-                                    if wave_id < next_expected_wave {
-                                        break;
-                                    }
                                     next_expected_wave = wave_id.saturating_add(1);
                                     vote_seq += 1;
                                     let mut vf = Vec::with_capacity(64);
@@ -884,12 +945,18 @@ pub fn run_pipelined_tcp_consensus(
                                     let new_mask = prev_mask | bit;
                                     if prev_mask.count_ones() < 3 && new_mask.count_ones() >= 3 {
                                         let now = Instant::now();
-                                        if let Some(sent_at) = st_times.lock().unwrap()[wave_id] {
+                                        if let Some(sent_at) = st_times
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())[wave_id]
+                                        {
                                             let us = now
                                                 .saturating_duration_since(sent_at)
                                                 .as_micros()
                                                 as u64;
-                                            fin_us.lock().unwrap().push(us);
+                                            fin_us
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner())
+                                                .push(us);
                                         }
                                         cw.fetch_add(1, Ordering::AcqRel);
                                     }
@@ -904,7 +971,7 @@ pub fn run_pipelined_tcp_consensus(
         );
     }
 
-    // 4. Pre-build valid authenticated SoA wave payloads + distinct per-peer directed link frames.
+    // 4. Prepare raw transaction workload template (NO pre-built wire frames or MACs outside timer, H-16!).
     let n = cfg.batch_size;
     let n_accts = cfg.num_accounts;
 
@@ -920,8 +987,6 @@ pub fn run_pipelined_tcp_consensus(
     }
 
     let mut sim_pages = vec![0u64; n_accts];
-    let mut prebuilt_payloads: Vec<Vec<u8>> = Vec::with_capacity(cfg.total_waves);
-    let mut prebuilt_peer_frames: Vec<[Vec<u8>; 3]> = Vec::with_capacity(cfg.total_waves);
     let mut pages_scratch = vec![0u64; n];
     let peer_out_keys: [(u128, u128); 3] = [
         derive_pairwise_link_root(r_link, s_link, 0, 1),
@@ -929,7 +994,26 @@ pub fn run_pipelined_tcp_consensus(
         derive_pairwise_link_root(r_link, s_link, 0, 3),
     ];
 
+    let mut proposer_accounts = vec![
+        AccountSlot {
+            balance: 1_000_000_000,
+            last_page: 0,
+        };
+        n_accts
+    ];
+    let mut payload_buf = Vec::with_capacity(32 + n * 16);
+
+    // 5. TIMED PIPELINED BDP STREAMING RUN over real TCP sockets (H-16: includes online
+    //    batch folding, SoA serialization, 3x directed VRM3 CW-MAC frame encoding, execution & ACKs)!
+    let t0 = Instant::now();
+    let mut total_wire_bytes = 0u64;
+    let mut per_link_wire_bytes = 0u64;
+
     for w in 0..cfg.total_waves {
+        while w.saturating_sub(committed_waves.load(Ordering::Acquire)) >= cfg.pipeline_window {
+            std::hint::spin_loop();
+        }
+
         let (r_wave, s_wave) = derive_wave_batch_cw_key(r_batch, s_batch, 0, w as u64);
         let wave_key = ModeAVerifierKey::new(0, r_wave, s_wave);
         for i in 0..n {
@@ -945,7 +1029,6 @@ pub fn run_pipelined_tcp_consensus(
             wave_key.r_sq,
         );
         let folded_tag = wave_key.finalize_tag(acc0, acc1);
-        let mut payload_buf = Vec::with_capacity(32 + n * 16);
         encode_soa_dag_batch_payload(
             0,
             w as u64,
@@ -955,6 +1038,10 @@ pub fn run_pipelined_tcp_consensus(
             &amounts,
             &mut payload_buf,
         )?;
+
+        // Proposer V0 verifies & executes locally before broadcasting!
+        verify_and_execute_wire_soa_batch(&payload_buf, &mut proposer_accounts, r_batch, s_batch)?;
+
         let mut f0 = Vec::with_capacity(VRM3_HEADER_LEN + payload_buf.len() + VRM3_MAC_LEN);
         let mut f1 = Vec::with_capacity(VRM3_HEADER_LEN + payload_buf.len() + VRM3_MAC_LEN);
         let mut f2 = Vec::with_capacity(VRM3_HEADER_LEN + payload_buf.len() + VRM3_MAC_LEN);
@@ -988,43 +1075,18 @@ pub fn run_pipelined_tcp_consensus(
             peer_out_keys[2].1,
             &mut f2,
         )?;
-        prebuilt_payloads.push(payload_buf);
-        prebuilt_peer_frames.push([f0, f1, f2]);
-    }
 
-    let frame_bytes = prebuilt_peer_frames[0][0].len() as u64;
-    let mut proposer_accounts = vec![
-        AccountSlot {
-            balance: 1_000_000_000,
-            last_page: 0,
-        };
-        n_accts
-    ];
-
-    // 5. TIMED PIPELINED BDP STREAMING RUN over real TCP sockets!
-    let t0 = Instant::now();
-    let mut total_wire_bytes = 0u64;
-
-    for (w, (payload, [f0, f1, f2])) in prebuilt_payloads
-        .into_iter()
-        .zip(prebuilt_peer_frames.into_iter())
-        .enumerate()
-    {
-        while w.saturating_sub(committed_waves.load(Ordering::Acquire)) >= cfg.pipeline_window {
-            std::hint::spin_loop();
-        }
-
-        // Proposer V0 verifies & executes locally before broadcasting!
-        verify_and_execute_wire_soa_batch(&payload, &mut proposer_accounts, r_batch, s_batch)?;
-
-        wave_send_times.lock().unwrap()[w] = Some(Instant::now());
-        total_wire_bytes += frame_bytes;
+        let frame_bytes = f0.len() as u64;
+        wave_send_times.lock().unwrap_or_else(|e| e.into_inner())[w] = Some(Instant::now());
+        // H-16: Count honest 3x proposer fanout egress bytes across all 3 real TCP connections!
+        per_link_wire_bytes += frame_bytes;
+        total_wire_bytes += frame_bytes * (peer_senders.len() as u64);
         peer_senders[0].send(f0, one_way);
         peer_senders[1].send(f1, one_way);
         peer_senders[2].send(f2, one_way);
     }
 
-    // Wait for all waves to collect >= 2f + 1 = 3 distinct real TCP BFT votes!
+    // Wait for all waves to collect >= 2f + 1 = 3 distinct real TCP vote ACKs!
     let deadline = Instant::now() + Duration::from_secs(30);
     while committed_waves.load(Ordering::Acquire) < cfg.total_waves {
         if Instant::now() > deadline {
@@ -1058,7 +1120,10 @@ pub fn run_pipelined_tcp_consensus(
     let steady_secs = elapsed_secs;
     let steady_state_tps = wall_tps;
 
-    let mut fins = wave_finality_us.lock().unwrap().clone();
+    let mut fins = wave_finality_us
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     fins.sort_unstable();
     let p50_finality_ms = if fins.is_empty() {
         0.0
@@ -1066,6 +1131,7 @@ pub fn run_pipelined_tcp_consensus(
         (fins[fins.len() / 2] as f64) / 1000.0
     };
     let wire_bytes_per_tx = (total_wire_bytes as f64) / (total_txs as f64);
+    let per_link_bytes_per_tx = (per_link_wire_bytes as f64) / (total_txs as f64);
     let wire_mbps = (total_wire_bytes as f64 * 8.0) / (elapsed_secs * 1e6);
 
     Ok(PipelinedTcpReport {
@@ -1074,6 +1140,7 @@ pub fn run_pipelined_tcp_consensus(
         total_txs_committed: total_txs,
         total_wire_bytes,
         wire_bytes_per_tx,
+        per_link_bytes_per_tx,
         wan_rtt_ms: cfg.wan_one_way_ms * 2,
         pipeline_window: cfg.pipeline_window,
         elapsed_secs,
@@ -1083,6 +1150,7 @@ pub fn run_pipelined_tcp_consensus(
         p50_finality_ms,
         wire_mbps,
         is_userspace_delay_queue_over_loopback: cfg.wan_one_way_ms > 0,
+        is_one_hop_pipelined_replication: true,
     })
 }
 
@@ -1138,7 +1206,10 @@ mod tests {
         .unwrap();
         assert_eq!(rep.total_waves_committed, 16);
         assert_eq!(rep.total_txs_committed, 16 * 4_096);
-        assert!(rep.wire_bytes_per_tx < 16.5);
+        // H-16: per_link_bytes_per_tx is ~16.02 B/tx, while aggregate 3x fanout wire_bytes_per_tx is ~48.06 B/tx!
+        assert!(rep.per_link_bytes_per_tx < 16.5);
+        assert!(rep.wire_bytes_per_tx > 47.0 && rep.wire_bytes_per_tx < 50.0);
+        assert!(rep.is_one_hop_pipelined_replication);
 
         // 2. Real 100 ms speed-of-light WAN RTT (`wan_one_way_ms = 50`) with sliding window W=16!
         let wan = run_pipelined_tcp_consensus(PipelinedTcpConfig {
@@ -1254,10 +1325,13 @@ mod tests {
                 &mut bad_tx_payload,
             )
             .unwrap();
+            // L-16: Mid-batch overdraft MUST return InvalidFrame identically on AVX-512 AND scalar!
             assert!(
-                verify_and_execute_wire_soa_batch(&bad_tx_payload, &mut accounts, r_root, s_root)
-                    .is_err(),
-                "mid-batch overdraft must fail"
+                matches!(
+                    verify_and_execute_wire_soa_batch(&bad_tx_payload, &mut accounts, r_root, s_root),
+                    Err(PipelinedTcpError::InvalidFrame(_))
+                ),
+                "batch_n={batch_n}: mid-batch overdraft must return InvalidFrame on both AVX-512 and scalar"
             );
             assert_eq!(
                 accounts, snapshot,

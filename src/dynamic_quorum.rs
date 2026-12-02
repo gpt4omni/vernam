@@ -4105,6 +4105,7 @@ mod tests {
         auth.register_public_key(k2.public_key());
 
         let h_a = BlockHeader {
+            shard_id: 0,
             height: 7,
             epoch: 1,
             view: 0,
@@ -4127,6 +4128,7 @@ mod tests {
             view_a: 0,
             view_b: 0,
             phase: VotePhase::Commit,
+            phase_b: None,
             sig_a: k2.sign_message(&h_a.vote_sign_bytes(VotePhase::Commit)),
             header_a: h_a,
             sig_b: k2.sign_message(&h_b.vote_sign_bytes(VotePhase::Commit)),

@@ -69,6 +69,18 @@ pub const WIRE_FLAG_PRIORITY: u16 = 1 << 0;
 /// Flag bit 1: payload carries linearly-folded batch RLC / homomorphic netted state.
 pub const WIRE_FLAG_FOLDED_BATCH: u16 = 1 << 1;
 
+/// Flag bit 2: payload is stream-OTP encrypted on the wire (mandatory for `SpdzBatch`, M-21).
+pub const WIRE_FLAG_OTP_ENCRYPTED: u16 = 1 << 2;
+
+/// Maximum simultaneous pooled TCP connections in `PeerTcpPool` (M-21 RAM/FD cap).
+pub const MAX_POOLED_CONNS: usize = 256;
+
+/// Maximum persisted anti-replay & outbound sequence windows in `PeerTcpPool` (M-21 RAM cap).
+pub const MAX_REPLAY_WINDOWS: usize = 16_384;
+
+/// Maximum buffered chunks per direction in `WanDelayPipe` before backpressure (M-21 RAM cap).
+pub const MAX_WAN_PIPE_QUEUE_CHUNKS: usize = 4_096;
+
 /// Minimum sliding-window waves in flight permitted by [`PeerPoolConfig`].
 pub const MIN_IN_FLIGHT_WAVES: usize = 8;
 
@@ -300,6 +312,39 @@ impl WireLinkKey {
         tag
     }
 
+    /// Apply symmetric domain-separated SHA3-256 one-time stream-OTP XOR mask to `data` for
+    /// confidential message kinds (e.g. `SpdzBatch`), bound to `(master_r, master_s, sender_id,
+    /// seq_no, kind)` so plaintext SPDZ shares/openings NEVER travel in the clear on the wire (M-21).
+    pub fn otp_xor_payload(
+        &self,
+        sender_id: u32,
+        seq_no: u64,
+        kind: WireMsgKind,
+        data: &mut [u8],
+    ) {
+        let seed = domain_digest_256(
+            b"VRNM_VRM3_WIRE_OTP_SEED_V1",
+            &[
+                &self.master_r.to_le_bytes(),
+                &self.master_s.to_le_bytes(),
+                &sender_id.to_le_bytes(),
+                &seq_no.to_le_bytes(),
+                &[kind as u8],
+            ],
+        );
+        let mut block_idx = 0u64;
+        for chunk in data.chunks_mut(32) {
+            let ks = domain_digest_256(
+                b"VRNM_VRM3_WIRE_OTP_BLK_V1",
+                &[&seed, &block_idx.to_le_bytes()],
+            );
+            for (b, k) in chunk.iter_mut().zip(ks.iter()) {
+                *b ^= *k;
+            }
+            block_idx = block_idx.wrapping_add(1);
+        }
+    }
+
     /// Constant-time verification of a received frame's trailing 16-byte Carter-Wegman MAC.
     pub fn verify_frame_mac(
         &self,
@@ -462,15 +507,26 @@ pub struct WireFrameV3 {
 
 impl WireFrameV3 {
     /// Seal a payload into a single-use CW-MAC authenticated `WireFrameV3`.
+    /// Confidential `SpdzBatch` payloads (or explicit `WIRE_FLAG_OTP_ENCRYPTED`) are stream-OTP
+    /// encrypted BEFORE computing the MAC so ciphertext never leaks plaintext on the wire (M-21).
     pub fn seal(
         kind: WireMsgKind,
         flags: u16,
         sender_id: u32,
         seq_no: u64,
-        payload: Vec<u8>,
+        mut payload: Vec<u8>,
         link_key: &WireLinkKey,
     ) -> Result<Self, WireError> {
-        let header = WireHeader::new(kind, flags, payload.len(), sender_id, seq_no)?;
+        let encrypt = kind == WireMsgKind::SpdzBatch || (flags & WIRE_FLAG_OTP_ENCRYPTED) != 0;
+        let eff_flags = if encrypt {
+            flags | WIRE_FLAG_OTP_ENCRYPTED
+        } else {
+            flags
+        };
+        let header = WireHeader::new(kind, eff_flags, payload.len(), sender_id, seq_no)?;
+        if encrypt {
+            link_key.otp_xor_payload(sender_id, seq_no, kind, &mut payload);
+        }
         let mac = link_key.compute_frame_mac(&header, &payload);
         Ok(Self {
             header,
@@ -489,6 +545,7 @@ impl WireFrameV3 {
     }
 
     /// Decode and verify a complete `WireFrameV3` from a byte slice (zero panics, bounded).
+    /// Automatically decrypts `WIRE_FLAG_OTP_ENCRYPTED` / `SpdzBatch` payloads after MAC check (M-21).
     pub fn decode_and_verify(bytes: &[u8], link_key: &WireLinkKey) -> Result<Self, WireError> {
         if bytes.len() < WIRE_OVERHEAD_LEN {
             return Err(WireError::TruncatedFrame {
@@ -518,16 +575,26 @@ impl WireFrameV3 {
         if !link_key.verify_frame_mac(&header, payload_slice, &mac) {
             return Err(WireError::InvalidMac);
         }
+        if header.kind == WireMsgKind::SpdzBatch
+            && (header.flags & WIRE_FLAG_OTP_ENCRYPTED) == 0
+        {
+            return Err(WireError::InvalidMac);
+        }
+        let mut payload = payload_slice.to_vec();
+        if (header.flags & WIRE_FLAG_OTP_ENCRYPTED) != 0 {
+            link_key.otp_xor_payload(header.sender_id, header.seq_no, header.kind, &mut payload);
+        }
         Ok(Self {
             header,
-            payload: payload_slice.to_vec(),
+            payload,
             mac,
         })
     }
 }
 
 /// Zero-copy vectored write of `(header[24], payload, mac[16])` directly onto any `Write` stream
-/// (never copies `payload` into a temporary staging buffer!).
+/// (never copies non-encrypted `payload` into a temporary staging buffer; stream-OTP encrypts
+/// confidential `SpdzBatch` frames before MACing, M-21).
 pub fn write_frame_vectored<W: Write>(
     writer: &mut W,
     kind: WireMsgKind,
@@ -537,11 +604,26 @@ pub fn write_frame_vectored<W: Write>(
     payload: &[u8],
     link_key: &WireLinkKey,
 ) -> Result<(), WireError> {
-    let header = WireHeader::new(kind, flags, payload.len(), sender_id, seq_no)?;
+    let encrypt = kind == WireMsgKind::SpdzBatch || (flags & WIRE_FLAG_OTP_ENCRYPTED) != 0;
+    let eff_flags = if encrypt {
+        flags | WIRE_FLAG_OTP_ENCRYPTED
+    } else {
+        flags
+    };
+    let header = WireHeader::new(kind, eff_flags, payload.len(), sender_id, seq_no)?;
     let hdr_bytes = header.to_bytes();
-    let mac = link_key.compute_frame_mac(&header, payload);
+    let encrypted_buf: Vec<u8>;
+    let wire_payload: &[u8] = if encrypt {
+        let mut tmp = payload.to_vec();
+        link_key.otp_xor_payload(sender_id, seq_no, kind, &mut tmp);
+        encrypted_buf = tmp;
+        &encrypted_buf
+    } else {
+        payload
+    };
+    let mac = link_key.compute_frame_mac(&header, wire_payload);
 
-    let bufs: [&[u8]; 3] = [&hdr_bytes, payload, &mac];
+    let bufs: [&[u8]; 3] = [&hdr_bytes, wire_payload, &mac];
     let mut idx = 0usize;
     let mut offset = 0usize;
     while idx < bufs.len() {
@@ -577,16 +659,36 @@ pub fn write_frame_vectored<W: Write>(
     Ok(())
 }
 
-/// Strictly bounded streaming reader verifying header magic, version, opcode, `<= MAX_WIRE_PAYLOAD`
-/// BEFORE allocating, reading incrementally, and checking the 16-byte Carter-Wegman MAC in
-/// constant time.
-pub fn read_frame_bounded<R: Read>(
+/// Strictly bounded streaming reader that differentiates 0-byte idle socket timeouts (`Ok_idle = true`)
+/// from mid-frame partial timeouts (`false`) so callers can drop desynchronized streams without
+/// banning innocent slow peers (M-20), and decrypts `WIRE_FLAG_OTP_ENCRYPTED` payloads (M-21).
+pub fn read_frame_bounded_checked<R: Read>(
     reader: &mut R,
     link_key: &WireLinkKey,
-) -> Result<WireFrameV3, WireError> {
+) -> Result<WireFrameV3, (WireError, bool)> {
     let mut hdr_bytes = [0u8; WIRE_HEADER_LEN];
-    reader.read_exact(&mut hdr_bytes)?;
-    let header = WireHeader::from_bytes(&hdr_bytes)?;
+    // Read byte 0 separately so a 0-byte idle timeout leaves the stream 100% synchronized (M-20).
+    loop {
+        match reader.read(&mut hdr_bytes[..1]) {
+            Ok(0) => {
+                return Err((WireError::Io("unexpected EOF before frame header".into()), false));
+            }
+            Ok(_) => break,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock
+                    || e.kind() == io::ErrorKind::TimedOut =>
+            {
+                return Err((WireError::Io(e.to_string()), true));
+            }
+            Err(e) => return Err((WireError::Io(e.to_string()), false)),
+        }
+    }
+    // Any timeout after byte 0 means a partial frame is in flight (stream is desynchronized!).
+    reader
+        .read_exact(&mut hdr_bytes[1..])
+        .map_err(|e| (WireError::Io(e.to_string()), false))?;
+    let header = WireHeader::from_bytes(&hdr_bytes).map_err(|e| (e, false))?;
     let payload_len = header.payload_len as usize;
 
     // Bounded chunked read prevents pre-allocating 4 MiB if a peer sends a bogus header and stalls.
@@ -595,21 +697,41 @@ pub fn read_frame_bounded<R: Read>(
     let mut scratch = [0u8; 8192];
     while remaining > 0 {
         let to_read = remaining.min(scratch.len());
-        reader.read_exact(&mut scratch[..to_read])?;
+        reader
+            .read_exact(&mut scratch[..to_read])
+            .map_err(|e| (WireError::Io(e.to_string()), false))?;
         payload.extend_from_slice(&scratch[..to_read]);
         remaining -= to_read;
     }
 
     let mut mac = [0u8; WIRE_MAC_LEN];
-    reader.read_exact(&mut mac)?;
+    reader
+        .read_exact(&mut mac)
+        .map_err(|e| (WireError::Io(e.to_string()), false))?;
     if !link_key.verify_frame_mac(&header, &payload, &mac) {
-        return Err(WireError::InvalidMac);
+        return Err((WireError::InvalidMac, false));
+    }
+    if header.kind == WireMsgKind::SpdzBatch && (header.flags & WIRE_FLAG_OTP_ENCRYPTED) == 0 {
+        return Err((WireError::InvalidMac, false));
+    }
+    if (header.flags & WIRE_FLAG_OTP_ENCRYPTED) != 0 {
+        link_key.otp_xor_payload(header.sender_id, header.seq_no, header.kind, &mut payload);
     }
     Ok(WireFrameV3 {
         header,
         payload,
         mac,
     })
+}
+
+/// Strictly bounded streaming reader verifying header magic, version, opcode, `<= MAX_WIRE_PAYLOAD`
+/// BEFORE allocating, reading incrementally, and checking the 16-byte Carter-Wegman MAC in
+/// constant time.
+pub fn read_frame_bounded<R: Read>(
+    reader: &mut R,
+    link_key: &WireLinkKey,
+) -> Result<WireFrameV3, WireError> {
+    read_frame_bounded_checked(reader, link_key).map_err(|(e, _)| e)
 }
 
 // ============================================================================
@@ -817,6 +939,7 @@ impl PeerTcpPool {
     }
 
     /// Establish (or reuse) a persistent `TCP_NODELAY` full-duplex connection to `peer_addr`.
+    /// Enforces `MAX_POOLED_CONNS` and `MAX_REPLAY_WINDOWS` bounds (M-21).
     pub fn connect_peer(&mut self, peer_addr: SocketAddr) -> Result<(), WireError> {
         let key = peer_addr.to_string();
         if self.bans.is_banned(&key, now_secs()) {
@@ -824,6 +947,9 @@ impl PeerTcpPool {
         }
         if self.conns.contains_key(&key) {
             return Ok(());
+        }
+        if self.conns.len() >= MAX_POOLED_CONNS {
+            return Err(WireError::InvalidConfig("MAX_POOLED_CONNS reached"));
         }
         let stream = TcpStream::connect_timeout(&peer_addr, self.config.io_timeout)?;
         let _ = stream.set_nodelay(true);
@@ -838,9 +964,160 @@ impl PeerTcpPool {
                 in_flight_seqs: VecDeque::with_capacity(self.config.effective_window()),
             },
         );
+        if !self.outbound_next_seq.contains_key(&key)
+            && self.outbound_next_seq.len() >= MAX_REPLAY_WINDOWS
+        {
+            if let Some(evict) = self
+                .outbound_next_seq
+                .keys()
+                .find(|k| !self.conns.contains_key(*k))
+                .cloned()
+            {
+                self.outbound_next_seq.remove(&evict);
+                self.replay_windows.remove(&evict);
+            }
+        }
         self.outbound_next_seq.entry(key.clone()).or_insert(1);
         self.replay_windows.entry(key).or_default();
         Ok(())
+    }
+
+    /// Perform an authenticated ephemeral session-nonce handshake on reconnect (M-21).
+    /// Exchanges fresh 64-bit OS-random nonces authenticated with the base pairwise key, then
+    /// installs fresh directed session keys via `base_key.derive_directed(...)` so reconnecting
+    /// or restarting a node NEVER reuses Carter-Wegman `(r, s)` scalars at `seq_no = 1`!
+    pub fn connect_peer_with_ephemeral_handshake(
+        &mut self,
+        peer_addr: SocketAddr,
+        peer_sender_id: u32,
+        base_key: &WireLinkKey,
+    ) -> Result<u64, WireError> {
+        self.disconnect_peer(peer_addr);
+        self.connect_peer(peer_addr)?;
+        let key = peer_addr.to_string();
+        let mut nonce_bytes = [0u8; 8];
+        crate::field::fill_os_random(&mut nonce_bytes);
+        let client_nonce = u64::from_le_bytes(nonce_bytes);
+        let client_tag = domain_digest_256(
+            b"VRNM_VRM3_SES_HELLO_C1",
+            &[
+                &base_key.master_r.to_le_bytes(),
+                &base_key.master_s.to_le_bytes(),
+                &self.config.local_sender_id.to_le_bytes(),
+                &peer_sender_id.to_le_bytes(),
+                &client_nonce.to_le_bytes(),
+            ],
+        );
+        let mut hello = [0u8; 32];
+        hello[0..8].copy_from_slice(b"VRM3SES1");
+        hello[8..16].copy_from_slice(&client_nonce.to_le_bytes());
+        hello[16..32].copy_from_slice(&client_tag[0..16]);
+
+        let Some(conn) = self.conns.get_mut(&key) else {
+            return Err(WireError::Io("peer connection unavailable".into()));
+        };
+        if let Err(e) = conn.writer.write_all(&hello).and_then(|_| conn.writer.flush()) {
+            self.conns.remove(&key);
+            return Err(WireError::Io(e.to_string()));
+        }
+        let mut resp = [0u8; 32];
+        if let Err(e) = conn.reader.read_exact(&mut resp) {
+            self.conns.remove(&key);
+            return Err(WireError::Io(e.to_string()));
+        }
+        if &resp[0..8] != b"VRM3SES1" {
+            self.conns.remove(&key);
+            return Err(WireError::InvalidMac);
+        }
+        let server_nonce = u64::from_le_bytes(resp[8..16].try_into().unwrap());
+        let expected_srv_tag = domain_digest_256(
+            b"VRNM_VRM3_SES_HELLO_S1",
+            &[
+                &base_key.master_r.to_le_bytes(),
+                &base_key.master_s.to_le_bytes(),
+                &peer_sender_id.to_le_bytes(),
+                &self.config.local_sender_id.to_le_bytes(),
+                &client_nonce.to_le_bytes(),
+                &server_nonce.to_le_bytes(),
+            ],
+        );
+        let mut got_tag = [0u8; 16];
+        got_tag.copy_from_slice(&resp[16..32]);
+        let mut exp_16 = [0u8; 16];
+        exp_16.copy_from_slice(&expected_srv_tag[0..16]);
+        if !ct_eq_16(&got_tag, &exp_16) {
+            self.conns.remove(&key);
+            self.bans.record_offense(&key, BanReason::AuthFailure, now_secs());
+            return Err(WireError::InvalidMac);
+        }
+
+        let combined_nonce = client_nonce ^ server_nonce.rotate_left(17);
+        let session_key =
+            base_key.derive_directed(self.config.local_sender_id, peer_sender_id, combined_nonce);
+        self.register_peer_key(peer_addr, peer_sender_id, session_key);
+        // Fresh cryptographic session key -> safe to start a clean seq & replay window!
+        self.outbound_next_seq.insert(key.clone(), 1);
+        self.replay_windows.insert(key, LinkReplayWindow::default());
+        Ok(combined_nonce)
+    }
+
+    /// Server-side counterpart to [`Self::connect_peer_with_ephemeral_handshake`] (M-21).
+    /// Authenticates the client's nonce, responds with a fresh server nonce, and returns the
+    /// derived directed session [`WireLinkKey`] and combined `session_nonce`.
+    pub fn accept_ephemeral_handshake<RW: Read + Write>(
+        stream: &mut RW,
+        server_id: u32,
+        client_id: u32,
+        base_key: &WireLinkKey,
+    ) -> Result<(WireLinkKey, u64), WireError> {
+        let mut hello = [0u8; 32];
+        stream.read_exact(&mut hello)?;
+        if &hello[0..8] != b"VRM3SES1" {
+            return Err(WireError::InvalidMac);
+        }
+        let client_nonce = u64::from_le_bytes(hello[8..16].try_into().unwrap());
+        let expected_c_tag = domain_digest_256(
+            b"VRNM_VRM3_SES_HELLO_C1",
+            &[
+                &base_key.master_r.to_le_bytes(),
+                &base_key.master_s.to_le_bytes(),
+                &client_id.to_le_bytes(),
+                &server_id.to_le_bytes(),
+                &client_nonce.to_le_bytes(),
+            ],
+        );
+        let mut got_c = [0u8; 16];
+        got_c.copy_from_slice(&hello[16..32]);
+        let mut exp_c = [0u8; 16];
+        exp_c.copy_from_slice(&expected_c_tag[0..16]);
+        if !ct_eq_16(&got_c, &exp_c) {
+            return Err(WireError::InvalidMac);
+        }
+
+        let mut sn_bytes = [0u8; 8];
+        crate::field::fill_os_random(&mut sn_bytes);
+        let server_nonce = u64::from_le_bytes(sn_bytes);
+        let srv_tag = domain_digest_256(
+            b"VRNM_VRM3_SES_HELLO_S1",
+            &[
+                &base_key.master_r.to_le_bytes(),
+                &base_key.master_s.to_le_bytes(),
+                &server_id.to_le_bytes(),
+                &client_id.to_le_bytes(),
+                &client_nonce.to_le_bytes(),
+                &server_nonce.to_le_bytes(),
+            ],
+        );
+        let mut resp = [0u8; 32];
+        resp[0..8].copy_from_slice(b"VRM3SES1");
+        resp[8..16].copy_from_slice(&server_nonce.to_le_bytes());
+        resp[16..32].copy_from_slice(&srv_tag[0..16]);
+        stream.write_all(&resp)?;
+        stream.flush()?;
+
+        let combined_nonce = client_nonce ^ server_nonce.rotate_left(17);
+        let session_key = base_key.derive_directed(client_id, server_id, combined_nonce);
+        Ok((session_key, combined_nonce))
     }
 
     /// Non-blocking pipelined send on a persistent stream (enforces sliding-window `max_in_flight_waves`,
@@ -938,16 +1215,23 @@ impl PeerTcpPool {
         let Some(conn) = self.conns.get_mut(&key) else {
             return Err(WireError::Io("peer not connected".into()));
         };
-        let frame = match read_frame_bounded(&mut conn.reader, &link_key_ref) {
+        let frame = match read_frame_bounded_checked(&mut conn.reader, &link_key_ref) {
             Ok(f) => f,
-            Err(err) => {
-                // Exempt benign socket timeouts from PeerBanManager (M-08)!
-                let is_benign_timeout = matches!(&err, WireError::Io(msg) if {
+            Err((err, is_idle_zero_byte_timeout)) => {
+                let is_timeout_io = matches!(&err, WireError::Io(msg) if {
                     let lo = msg.to_ascii_lowercase();
-                    lo.contains("timed out") || lo.contains("would block") || lo.contains("resource temporarily unavailable")
+                    lo.contains("timed out")
+                        || lo.contains("would block")
+                        || lo.contains("resource temporarily unavailable")
                 });
-                if !is_benign_timeout {
-                    // Always drop desynchronized TCP stream on framing/MAC error (M-08)!
+                if is_idle_zero_byte_timeout {
+                    // M-20: Benign 0-byte idle timeout leaves TCP stream synchronized; do NOT drop or ban.
+                } else if is_timeout_io {
+                    // M-20: Mid-frame partial timeout desynchronizes the stream! Drop connection
+                    // cleanly so the next send reconnects, WITHOUT banning the peer.
+                    self.conns.remove(&key);
+                } else {
+                    // Always drop desynchronized TCP stream on framing/MAC error and score ban (M-08)!
                     self.conns.remove(&key);
                     let reason = match err {
                         WireError::InvalidMac => BanReason::AuthFailure,
@@ -1165,6 +1449,15 @@ fn pump_one_direction(
 
     let mut buf = [0u8; 65_536];
     while !stop.load(std::sync::atomic::Ordering::Acquire) {
+        // M-21: Enforce bounded WanDelayPipe queue capacity (`MAX_WAN_PIPE_QUEUE_CHUNKS`).
+        let queue_full = queue
+            .lock()
+            .map(|g| g.0.len() >= MAX_WAN_PIPE_QUEUE_CHUNKS)
+            .unwrap_or(true);
+        if queue_full {
+            thread::sleep(Duration::from_millis(1));
+            continue;
+        }
         match src.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
@@ -1423,5 +1716,96 @@ mod tests {
             "benign read timeouts must never trigger PeerBanManager"
         );
         let _ = t_slow.join();
+    }
+
+    #[test]
+    fn test_wire_transport_m20_partial_timeout_and_m21_spdz_otp_and_ephemeral_session() {
+        // M-21(a): SpdzBatch payloads MUST be OTP-encrypted on the wire and decrypted on decode!
+        let key = WireLinkKey::generate();
+        let secret_share = b"CONFIDENTIAL_SPDZ_SHARE_ALPHA_99887766".to_vec();
+        let frame = WireFrameV3::seal(
+            WireMsgKind::SpdzBatch,
+            0,
+            1,
+            7,
+            secret_share.clone(),
+            &key,
+        )
+        .unwrap();
+        assert_ne!(frame.header.flags & WIRE_FLAG_OTP_ENCRYPTED, 0);
+        let wire_bytes = frame.encode_to_vec();
+        // Plaintext secret MUST NOT appear on the wire!
+        assert!(!wire_bytes.windows(secret_share.len()).any(|w| w == secret_share.as_slice()));
+        let decoded = WireFrameV3::decode_and_verify(&wire_bytes, &key).unwrap();
+        assert_eq!(decoded.payload, secret_share);
+
+        // M-20: Partial mid-frame timeout MUST drop the desynchronized connection WITHOUT banning!
+        let l_part = TcpListener::bind("127.0.0.1:0").unwrap();
+        let part_addr = l_part.local_addr().unwrap();
+        let t_part = thread::spawn(move || {
+            let (mut s, _) = l_part.accept().unwrap();
+            // Send only 10 bytes of the 24-byte header then stall past io_timeout!
+            let _ = s.write_all(b"VRM3\x01\x01\x00\x00\x10\x00");
+            let _ = s.flush();
+            thread::sleep(Duration::from_millis(200));
+        });
+        let mut pool_part = PeerTcpPool::new(
+            PeerPoolConfig {
+                local_sender_id: 1,
+                io_timeout: Duration::from_millis(40),
+                ..PeerPoolConfig::default()
+            },
+            key.clone(),
+        );
+        pool_part.connect_peer(part_addr).unwrap();
+        assert!(matches!(pool_part.recv_frame(part_addr), Err(WireError::Io(_))));
+        assert!(
+            !pool_part.conns.contains_key(&part_addr.to_string()),
+            "M-20: mid-frame partial timeout MUST drop desynchronized connection"
+        );
+        assert!(
+            !pool_part.ban_manager().is_banned(&part_addr.to_string(), now_secs()),
+            "M-20: mid-frame partial timeout must NOT ban the peer"
+        );
+        let _ = t_part.join();
+
+        // M-21(b): Ephemeral session-nonce handshake derives unique directed keys per reconnect!
+        let l_ses = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ses_addr = l_ses.local_addr().unwrap();
+        let srv_base = key.clone();
+        let t_ses = thread::spawn(move || {
+            let mut nonces = Vec::new();
+            for _ in 0..2 {
+                let (mut s, _) = l_ses.accept().unwrap();
+                let (s_key, nonce) =
+                    PeerTcpPool::accept_ephemeral_handshake(&mut s, 2, 1, &srv_base).unwrap();
+                let f = read_frame_bounded(&mut s, &s_key).unwrap();
+                assert_eq!(f.payload, b"fresh-session");
+                nonces.push(nonce);
+            }
+            assert_ne!(nonces[0], nonces[1], "reconnect must derive fresh session nonce");
+        });
+        let mut pool_ses = PeerTcpPool::new(
+            PeerPoolConfig {
+                local_sender_id: 1,
+                io_timeout: Duration::from_secs(2),
+                ..PeerPoolConfig::default()
+            },
+            key.clone(),
+        );
+        let n1 = pool_ses
+            .connect_peer_with_ephemeral_handshake(ses_addr, 2, &key)
+            .unwrap();
+        pool_ses
+            .send_pipelined(ses_addr, WireMsgKind::SpdzBatch, 0, b"fresh-session", true)
+            .unwrap();
+        let n2 = pool_ses
+            .connect_peer_with_ephemeral_handshake(ses_addr, 2, &key)
+            .unwrap();
+        assert_ne!(n1, n2);
+        pool_ses
+            .send_pipelined(ses_addr, WireMsgKind::SpdzBatch, 0, b"fresh-session", true)
+            .unwrap();
+        let _ = t_ses.join();
     }
 }
