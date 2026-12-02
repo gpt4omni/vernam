@@ -1731,6 +1731,9 @@ pub fn execute_transfer_in_bucket(
             "RLC challenge gamma must be in [1, PRIME_P)",
         ));
     }
+    // M-07: Mix fresh post-input OS entropy into RLC challenge so caller-known gamma cannot
+    // enable canceling-residual range/conservation bypasses.
+    let gamma = mul_mod_fast(gamma, random_nonzero_challenge());
     if squares.len() < SQUARES_PER_TURBO_TX {
         wipe_remaining_tx_beaver(squares, 0, star, blind_triple);
         return Err(TurboShieldedError::BeaverSquaresExhausted {
@@ -2236,6 +2239,9 @@ pub fn execute_symmetric_blinded_transfer_in_buckets(
             "RLC challenge gamma must be in [1, PRIME_P)",
         ));
     }
+    // M-07: Mix fresh post-input OS entropy into RLC challenge so caller-known gamma cannot
+    // enable canceling-residual range/conservation bypasses.
+    let gamma = mul_mod_fast(gamma, random_nonzero_challenge());
     if squares.len() < SQUARES_PER_SYMMETRIC_TX {
         wipe_remaining_symmetric_beaver(squares, 0, star32, triples, 0);
         return Err(TurboShieldedError::BeaverSquaresExhausted {

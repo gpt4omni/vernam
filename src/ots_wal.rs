@@ -680,13 +680,15 @@ impl OtsKeystoreWal {
         msg: &[u8],
         min_onchain_leaf: Option<u32>,
     ) -> Result<OtsSignature, OtsError> {
-        // M-09: Reject standalone OtsHash spend-domain signing on `ItUss` or `HybridDual` keystores
-        // so `sign_message_crash_safe_with_min_leaf` can never bypass the keystore's `auth_tier` pin!
+        // M-02 / M-09: Reject standalone OtsHash spend-domain AND KeyRotate/session-delegation
+        // signing on `ItUss` or `HybridDual` keystores (except explicit `VRNM_USS_ENROLL_V1`
+        // share-enrollment proofs) so `sign_message_crash_safe_with_min_leaf` can never bypass
+        // the keystore's `auth_tier` pin!
         if self.auth_tier != AuthTier::OtsHash
-            && matches!(
+            && (matches!(
                 domain,
                 TxDomain::Express | TxDomain::Shielded | TxDomain::P2pTx
-            )
+            ) || (domain == TxDomain::KeyRotate && !msg.starts_with(b"VRNM_USS_ENROLL_V1")))
         {
             return Err(OtsError::AuthTierDowngrade {
                 required: self.auth_tier,
@@ -837,8 +839,9 @@ fn derive_wal_mac_key(seed: &OtsSecretSeed) -> [u8; 32] {
     h.finalize()
 }
 
-/// Pure-Rust memory-hard Balloon-style SHA3-256 KDF shared by `OtsKeystoreWal` and `UssWalBook`
-/// (closes M-05 weak non-memory-hard KDF & enforces `MAX_KDF_ROUNDS` DoS bound).
+/// Pure-Rust data-independent memory-hard Balloon SHA3-256 KDF shared by `OtsKeystoreWal` and
+/// `UssWalBook` (M-04: `delta = 3` data-independent indices over `>= 3` passes, zero
+/// passphrase-dependent cache-timing index leakage, and `MAX_KDF_ROUNDS` DoS cap).
 pub(crate) fn derive_keystore_keys(
     passphrase: Option<&[u8]>,
     salt: &[u8; 32],
@@ -847,7 +850,7 @@ pub(crate) fn derive_keystore_keys(
     let rounds = kdf_rounds.clamp(1, MAX_KDF_ROUNDS);
     let mut state = {
         let mut h = Sha3_256::new();
-        h.update(b"VRNM_KS_MEMKDF_V2");
+        h.update(b"VRNM_KS_MEMKDF_V3");
         h.update(salt);
         if let Some(pw) = passphrase {
             h.update(&[1u8]);
@@ -858,34 +861,52 @@ pub(crate) fn derive_keystore_keys(
         h.finalize()
     };
     if passphrase.is_some() {
-        // Memory-hard Balloon expansion + mixing over `M` 32-byte blocks (`1 MiB` at default 50k rounds).
-        let num_blocks = (rounds as usize).clamp(256, 32_768);
+        // M-04: Balloon KDF with data-independent indexing (salt + pass + block), delta = 3,
+        // >= 3 passes, and minimum 2,048 blocks (64 KiB floor; up to 2 MiB at high rounds).
+        let num_passes: u32 = 3;
+        let num_blocks = (rounds as usize).clamp(2_048, 65_536);
         let mut mem = crate::ct_hardening::ZeroizeBytes::zeroed(num_blocks * 32);
         // Phase 1: Sequential hash-chain expansion filling the full RAM buffer.
         for i in 0..num_blocks {
             let mut h = Sha3_256::new();
-            h.update(b"VRNM_KS_EXP_V2");
+            h.update(b"VRNM_KS_EXP_V3");
             h.update(&state);
             h.update(salt);
             h.update(&(i as u32).to_be_bytes());
             state = h.finalize();
             mem.as_mut_slice()[i * 32..(i + 1) * 32].copy_from_slice(&state);
         }
-        // Phase 2: Data-dependent & stride mixing passes across `rounds` steps.
+        // Phase 2: Data-independent Balloon mixing (`delta = 3`, `num_passes = 3`).
+        // Index derivation depends strictly on `(salt, pass, target)` -- never on passphrase or
+        // secret `state` -- eliminating passphrase-dependent cache-timing side channels!
         let mut step_idx = 0u64;
-        for r in 0..rounds {
-            let target = (r as usize) % num_blocks;
-            let prev = if target == 0 { num_blocks - 1 } else { target - 1 };
-            let idx_raw = u64::from_le_bytes(state[0..8].try_into().unwrap());
-            let rand_blk = (idx_raw as usize) % num_blocks;
-            step_idx = step_idx.wrapping_add(1);
-            let mut h = Sha3_256::new();
-            h.update(&mem.as_slice()[prev * 32..(prev + 1) * 32]);
-            h.update(&mem.as_slice()[rand_blk * 32..(rand_blk + 1) * 32]);
-            h.update(&mem.as_slice()[target * 32..(target + 1) * 32]);
-            h.update(&step_idx.to_be_bytes());
-            state = h.finalize();
-            mem.as_mut_slice()[target * 32..(target + 1) * 32].copy_from_slice(&state);
+        for pass in 0..num_passes {
+            for target in 0..num_blocks {
+                let prev = if target == 0 { num_blocks - 1 } else { target - 1 };
+                let mut idx_h = Sha3_256::new();
+                idx_h.update(b"VRNM_KS_IDX_V3");
+                idx_h.update(salt);
+                idx_h.update(&pass.to_be_bytes());
+                idx_h.update(&(target as u32).to_be_bytes());
+                let idx_digest = idx_h.finalize();
+                let dep0 = (u64::from_le_bytes(idx_digest[0..8].try_into().unwrap()) as usize)
+                    % num_blocks;
+                let dep1 = (u64::from_le_bytes(idx_digest[8..16].try_into().unwrap()) as usize)
+                    % num_blocks;
+                let dep2 = (u64::from_le_bytes(idx_digest[16..24].try_into().unwrap()) as usize)
+                    % num_blocks;
+
+                step_idx = step_idx.wrapping_add(1);
+                let mut h = Sha3_256::new();
+                h.update(&mem.as_slice()[prev * 32..(prev + 1) * 32]);
+                h.update(&mem.as_slice()[dep0 * 32..(dep0 + 1) * 32]);
+                h.update(&mem.as_slice()[dep1 * 32..(dep1 + 1) * 32]);
+                h.update(&mem.as_slice()[dep2 * 32..(dep2 + 1) * 32]);
+                h.update(&mem.as_slice()[target * 32..(target + 1) * 32]);
+                h.update(&step_idx.to_be_bytes());
+                state = h.finalize();
+                mem.as_mut_slice()[target * 32..(target + 1) * 32].copy_from_slice(&state);
+            }
         }
         // `mem` (`ZeroizeBytes`) volatile-zeroizes all 0..capacity bytes on drop.
     }
@@ -1004,6 +1025,12 @@ fn decode_keystore_file(
         return Err(OtsError::CorruptKeystore(
             "passphrase supplied for unencrypted keystore".into(),
         ));
+    }
+    // M-04: Reject encrypted keystores with downgraded KDF rounds below MIN_KDF_ROUNDS.
+    if encrypted && rounds < MIN_KDF_ROUNDS {
+        return Err(OtsError::CorruptKeystore(format!(
+            "encrypted keystore kdf_rounds {rounds} < MIN_KDF_ROUNDS ({MIN_KDF_ROUNDS})"
+        )));
     }
 
     let mut salt = [0u8; 32];

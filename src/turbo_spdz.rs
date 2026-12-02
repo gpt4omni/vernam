@@ -1,7 +1,10 @@
 //! AVX-512IFMA 8-Transfer-Wide Dishonest-Majority `(N - 1)`-of-`N` SPDZ Shielded Engine.
 //!
-//! Zero external crates (`std`-only Rust edition 2024), 100% Pure Information-Theoretic
-//! (`P = NP`-proof) security over `F_(2^127 - 1)`.
+//! Zero external crates (`std`-only Rust edition 2024), combining information-theoretic additive
+//! `(N - 1)`-of-`N` secret sharing & SPDZ MAC arithmetic over `F_(2^127 - 1)` with a
+//! **post-quantum computational `SHA3-256` commit-then-reveal** layer (hybrid PQ + IT-SPDZ, B-02;
+//! not `P = NP`-proof against a rushing adversary unless `SHA3-256` commitments are replaced with
+//! pairwise OTP+CW IT commitments).
 //!
 //! # Security & Performance Architecture
 //! - **Full-Threshold `(N - 1)`-of-`N` Privacy**: Every secret `x` is additively shared across all
@@ -237,7 +240,8 @@ impl Drop for BufferedOsCsprng {
     }
 }
 
-/// 2-phase commit-then-reveal joint coin-flip producing a fresh non-zero challenge in `F_p^*` (C-04).
+/// 2-phase post-quantum computational `SHA3-256` commit-then-reveal joint coin-flip producing a
+/// fresh non-zero challenge in `F_p^*` (C-04 / B-02).
 fn commit_reveal_joint_coin(domain: &[u8], num_parties: usize) -> Result<u128, TurboSpdzError> {
     let mut commits: Vec<[u8; 32]> = Vec::with_capacity(num_parties);
     let mut openings: Vec<(u128, [u8; 32])> = Vec::with_capacity(num_parties);
@@ -283,8 +287,8 @@ fn commit_reveal_joint_coin(domain: &[u8], num_parties: usize) -> Result<u128, T
     Ok(ct_nonzero_or_one(acc))
 }
 
-/// 2-phase commit-then-reveal verification that `sum_p sigma_per_party[p] == 0` across all 8 lanes
-/// (closes C-04 rushing-adversary SPDZ MAC bypass).
+/// 2-phase post-quantum computational `SHA3-256` commit-then-reveal verification that
+/// `sum_p sigma_per_party[p] == 0` across all 8 lanes (closes C-04 rushing-adversary bypass, B-02).
 fn commit_and_verify_mac_residuals_8x(
     domain: &[u8],
     sigma_per_party: &[Field8x],
@@ -522,6 +526,9 @@ impl TurboSpdzCommittee {
         sac: SpdzBeaverSquare8x,
         challenge_t: u128,
     ) -> Result<(), TurboSpdzError> {
+        if self.is_tainted() {
+            return Err(TurboSpdzError::GlobalMacCheckFailed);
+        }
         let t_red = reduce(challenge_t);
         if t_red == 0 {
             return Err(TurboSpdzError::InvalidParameters("sacrifice challenge t == 0"));
@@ -591,6 +598,9 @@ impl TurboSpdzCommittee {
         sac: SpdzBeaverTriple8x,
         challenge_t: u128,
     ) -> Result<(), TurboSpdzError> {
+        if self.is_tainted() {
+            return Err(TurboSpdzError::GlobalMacCheckFailed);
+        }
         let t_red = reduce(challenge_t);
         if t_red == 0 {
             return Err(TurboSpdzError::InvalidParameters("sacrifice challenge t == 0"));
@@ -916,6 +926,9 @@ pub fn verify_and_apply_spdz_group8x(
     blind_triple: SpdzBeaverTriple8x,
     gamma: u128,
 ) -> Result<(), TurboSpdzError> {
+    if committee.is_tainted() {
+        return Err(TurboSpdzError::GlobalMacCheckFailed);
+    }
     let w = committee.range_bits;
     let n = committee.num_parties;
     let gamma_red = reduce(gamma);
@@ -1516,6 +1529,9 @@ pub fn verify_spdz_wave_macs_soa(
     party_macs: &[Vec<Field8x>],
     gamma: u128,
 ) -> Result<usize, TurboSpdzError> {
+    if committee.is_tainted() {
+        return Err(TurboSpdzError::GlobalMacCheckFailed);
+    }
     let n = committee.num_parties;
     let m = opened_vals.len();
     if party_macs.len() != n || party_macs.iter().any(|v| v.len() != m) {
@@ -1641,6 +1657,9 @@ pub fn execute_parallel_spdz_transfers(
     groups: &[SpdzTransferGroup8x],
     gamma: u128,
 ) -> Result<usize, TurboSpdzError> {
+    if committee.is_tainted() {
+        return Err(TurboSpdzError::GlobalMacCheckFailed);
+    }
     let g_count = groups.len();
     if sender_bals.len() != g_count || recipient_bals.len() != g_count {
         return Err(TurboSpdzError::InvalidParameters(

@@ -1146,21 +1146,10 @@ pub fn mac_rlc_8x_checked(
 
 /// 8-way AVX-512IFMA Schwartz-Zippel Random Linear Combination (RLC) for SPDZ batch MAC checks.
 ///
-/// Panics if `reduce(gamma) == 0` to prevent RLC soundness collapse (H-03).
+/// Delegates to [`mac_rlc_8x_checked`] so degenerate `gamma == 0 mod PRIME_P` and any
+/// non-canonical input `>= PRIME_P` fail closed instead of aliasing `PRIME_P` with `0` (L-01).
 pub fn mac_rlc_8x(values: &[u128], macs: &[u128], gamma: u128) -> (u128, u128) {
-    assert_eq!(values.len(), macs.len());
-    let gamma = reduce(gamma);
-    assert!(
-        gamma != 0,
-        "mac_rlc_8x: degenerate gamma == 0 mod PRIME_P collapses RLC soundness"
-    );
-    if values.is_empty() {
-        return (0, 0);
-    }
-    let (g_pows, g8) = precompute_r_pows_8(gamma);
-    let acc_val = horner_stride8_batch_f127(values, &g_pows, g8);
-    let acc_mac = horner_stride8_batch_f127(macs, &g_pows, g8);
-    (acc_val, acc_mac)
+    mac_rlc_8x_checked(values, macs, gamma).expect("mac_rlc_8x: invalid inputs")
 }
 
 // ============================================================================

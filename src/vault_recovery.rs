@@ -357,12 +357,29 @@ impl CommitteeDiversityReport {
 /// Persisted single-share shielded slot belonging strictly to ONE validator `x_i`.
 ///
 /// By struct layout, this type can store **only** a single canonical scalar `share_i < PRIME_P`
-/// and is structurally incapable of holding peer validators' shares.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// and is structurally incapable of holding peer validators' shares. Redacts `Debug` and
+/// volatile-zeroizes `share_i` on `Drop` (L-08).
+#[derive(Clone, PartialEq, Eq)]
 pub struct PersistedSingleShareSlot {
     pub bucket_id: u32,
     pub slot_id: u32,
     pub share_i: u128,
+}
+
+impl fmt::Debug for PersistedSingleShareSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PersistedSingleShareSlot")
+            .field("bucket_id", &self.bucket_id)
+            .field("slot_id", &self.slot_id)
+            .field("share_i", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for PersistedSingleShareSlot {
+    fn drop(&mut self) {
+        zeroize_u128(&mut self.share_i);
+    }
 }
 
 impl PersistedSingleShareSlot {
@@ -392,6 +409,9 @@ pub struct SingleShareVault {
     vault_dir: PathBuf,
     validator_x: u64,
     pss_epoch: u64,
+    /// Per-bucket PSS epoch tracking so a single-bucket `put_slots_batch` never mislabels other
+    /// buckets' Shamir shares or collapses mixed epochs into one snapshot (M-13).
+    bucket_pss_epochs: BTreeMap<u32, u64>,
     diversity: DiversityProfile,
     chain_store: CrashSafeChainStore,
     pad_book: WalPadBook,
@@ -429,6 +449,7 @@ impl SingleShareVault {
 
         let (snapshot_opt, wal_events) = chain_store.load_latest()?;
         let mut pss_epoch: u64 = 0;
+        let mut bucket_pss_epochs: BTreeMap<u32, u64> = BTreeMap::new();
         let mut slots: BTreeMap<(u32, u32), u128> = BTreeMap::new();
 
         // H-21: Enforce strict pre-snapshot validator_x ownership binding.
@@ -446,6 +467,7 @@ impl SingleShareVault {
             pss_epoch = snap.pss_epoch;
             for persisted in snap.shielded_slots {
                 let single = extract_strict_single_share(&persisted)?;
+                bucket_pss_epochs.entry(single.bucket_id).or_insert(snap.pss_epoch);
                 slots.insert((single.bucket_id, single.slot_id), single.share_i);
             }
         } else {
@@ -459,17 +481,21 @@ impl SingleShareVault {
 
         for ev in wal_events {
             if let WalDeltaEvent::ShieldedBucketUpdate {
+                bucket_id: ev_bucket,
                 pss_epoch: ev_epoch,
                 slots: ev_slots,
                 ..
             } = ev
             {
-                // M-07: Never allow a stale-epoch WAL event to overwrite current-epoch shares!
-                if ev_epoch < pss_epoch {
+                // M-07 / M-13: Enforce monotonic PSS epoch per bucket_id so delayed older-epoch
+                // batches can never overwrite a bucket AND unrelated buckets keep their true epoch!
+                let cur_bucket_epoch = bucket_pss_epochs.get(&ev_bucket).copied().unwrap_or(0);
+                if ev_epoch < cur_bucket_epoch {
                     return Err(VaultRecoveryError::InvalidParameters(format!(
-                        "stale WAL pss_epoch {ev_epoch} < current pss_epoch {pss_epoch}"
+                        "stale WAL pss_epoch {ev_epoch} < current bucket {ev_bucket} pss_epoch {cur_bucket_epoch}"
                     )));
                 }
+                bucket_pss_epochs.insert(ev_bucket, ev_epoch);
                 if ev_epoch > pss_epoch {
                     pss_epoch = ev_epoch;
                 }
@@ -494,6 +520,7 @@ impl SingleShareVault {
             vault_dir,
             validator_x,
             pss_epoch,
+            bucket_pss_epochs,
             diversity,
             chain_store,
             pad_book,
@@ -523,10 +550,28 @@ impl SingleShareVault {
         self.validator_x
     }
 
-    /// Current persisted Proactive Secret Sharing (PSS) epoch.
+    /// Current persisted Proactive Secret Sharing (PSS) epoch (highest across all buckets).
     #[inline]
     pub fn pss_epoch(&self) -> u64 {
         self.pss_epoch
+    }
+
+    /// Return the exact persisted PSS epoch for `bucket_id` (M-13).
+    #[inline]
+    pub fn bucket_pss_epoch(&self, bucket_id: u32) -> u64 {
+        self.bucket_pss_epochs
+            .get(&bucket_id)
+            .copied()
+            .unwrap_or(self.pss_epoch)
+    }
+
+    /// Returns `true` iff all populated buckets share a single uniform PSS epoch (M-13).
+    pub fn has_uniform_pss_epoch(&self) -> bool {
+        let mut iter = self.bucket_pss_epochs.values().copied();
+        let Some(first) = iter.next() else {
+            return true;
+        };
+        iter.all(|ep| ep == first)
     }
 
     /// This validator's 4D diversity profile.
@@ -570,15 +615,21 @@ impl SingleShareVault {
     }
 
     /// Persist a single-share slot update durably to the WAL (`fsync`ed with a fresh CW-MAC pad)
-    /// and compact into a fresh snapshot if the WAL threshold is reached.
+    /// under that bucket's own tracked `pss_epoch` (M-13) and compact into a fresh snapshot if
+    /// all buckets share a uniform epoch and the WAL threshold is reached.
     pub fn put_slot(&mut self, slot: PersistedSingleShareSlot) -> Result<(), VaultRecoveryError> {
         if slot.share_i >= PRIME_P {
             return Err(VaultRecoveryError::NonCanonicalFieldElement);
         }
+        let bucket_epoch = self
+            .bucket_pss_epochs
+            .get(&slot.bucket_id)
+            .copied()
+            .unwrap_or(0);
 
         let event = WalDeltaEvent::ShieldedBucketUpdate {
             bucket_id: slot.bucket_id,
-            pss_epoch: self.pss_epoch,
+            pss_epoch: bucket_epoch,
             slots: vec![PersistedShieldedSlot {
                 bucket_id: slot.bucket_id,
                 slot_id: slot.slot_id,
@@ -587,6 +638,9 @@ impl SingleShareVault {
             fee_burned: 0,
         };
         self.chain_store.append_wal(&event)?;
+        self.bucket_pss_epochs
+            .entry(slot.bucket_id)
+            .or_insert(bucket_epoch);
         self.slots.insert((slot.bucket_id, slot.slot_id), slot.share_i);
         self.maybe_compact()?;
         Ok(())
@@ -594,18 +648,19 @@ impl SingleShareVault {
 
     /// Atomically persist a batch of single-share slots for `bucket_id` at `pss_epoch`.
     ///
-    /// M-07: Strictly rejects stale `pss_epoch < self.pss_epoch` before WAL append so delayed or
-    /// replayed older-epoch PSS batches can NEVER overwrite current-epoch shares!
+    /// M-07 / M-13: Tracks `pss_epoch` strictly per `bucket_id` and rejects stale
+    /// `pss_epoch < bucket_pss_epoch(bucket_id)` before WAL append so delayed older-epoch PSS
+    /// batches can NEVER overwrite current-epoch shares AND unrelated buckets never get mislabeled.
     pub fn put_slots_batch(
         &mut self,
         bucket_id: u32,
         pss_epoch: u64,
         slots: &[PersistedSingleShareSlot],
     ) -> Result<(), VaultRecoveryError> {
-        if pss_epoch < self.pss_epoch {
+        let cur_bucket_epoch = self.bucket_pss_epochs.get(&bucket_id).copied().unwrap_or(0);
+        if pss_epoch < cur_bucket_epoch {
             return Err(VaultRecoveryError::InvalidParameters(format!(
-                "stale pss_epoch {pss_epoch} < current vault pss_epoch {}",
-                self.pss_epoch
+                "stale pss_epoch {pss_epoch} < current bucket {bucket_id} pss_epoch {cur_bucket_epoch}"
             )));
         }
         let mut persisted_slots = Vec::with_capacity(slots.len());
@@ -633,6 +688,7 @@ impl SingleShareVault {
             fee_burned: 0,
         };
         self.chain_store.append_wal(&event)?;
+        self.bucket_pss_epochs.insert(bucket_id, pss_epoch);
         if pss_epoch > self.pss_epoch {
             self.pss_epoch = pss_epoch;
         }
@@ -679,14 +735,24 @@ impl SingleShareVault {
 
     /// Force an atomic snapshot checkpoint (rotating the storage CW-MAC evaluation key `r`
     /// and resetting the WAL).
+    ///
+    /// M-13: Fails closed if populated buckets are at mixed PSS epochs so a single snapshot
+    /// `pss_epoch` can NEVER collapse incompatible Shamir polynomials under one epoch label!
     pub fn checkpoint(&mut self) -> Result<(), VaultRecoveryError> {
+        if !self.has_uniform_pss_epoch() {
+            return Err(VaultRecoveryError::InvalidParameters(
+                "cannot checkpoint SingleShareVault while buckets have mixed PSS epochs".into(),
+            ));
+        }
         let snap = self.build_snapshot();
         self.chain_store.save_snapshot(&snap)?;
         Ok(())
     }
 
     fn maybe_compact(&mut self) -> Result<(), VaultRecoveryError> {
-        if (self.chain_store.wal_record_count() as usize) >= self.compact_threshold {
+        if self.has_uniform_pss_epoch()
+            && (self.chain_store.wal_record_count() as usize) >= self.compact_threshold
+        {
             let snap = self.build_snapshot();
             self.chain_store
                 .compact_if_needed(&snap, self.compact_threshold)?;
@@ -762,8 +828,9 @@ fn extract_strict_single_share(
 // Herzberg Zero-Reconstruction Share Recovery over F_(2^127 - 1)
 // =============================================================================
 
-/// Result of Byzantine-resilient Herzberg share recovery.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Result of Byzantine-resilient Herzberg share recovery (redacts `recovered_share` in `Debug`
+/// and volatile-zeroizes it on `Drop`, L-08).
+#[derive(Clone, PartialEq, Eq)]
 pub struct ByzantineRecoveryResult {
     /// Exact recovered share `P(target_x)` in `F_(2^127 - 1)` (0 bits of `P(0)` revealed).
     pub recovered_share: u128,
@@ -771,6 +838,22 @@ pub struct ByzantineRecoveryResult {
     pub honest_helper_xs: Vec<u64>,
     /// Evaluation coordinates of helpers whose blinded shares were detected as corrupted/Byzantine.
     pub byzantine_helper_xs: Vec<u64>,
+}
+
+impl fmt::Debug for ByzantineRecoveryResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ByzantineRecoveryResult")
+            .field("recovered_share", &"<redacted>")
+            .field("honest_helper_xs", &self.honest_helper_xs)
+            .field("byzantine_helper_xs", &self.byzantine_helper_xs)
+            .finish()
+    }
+}
+
+impl Drop for ByzantineRecoveryResult {
+    fn drop(&mut self) {
+        zeroize_u128(&mut self.recovered_share);
+    }
 }
 
 /// Sample a random degree-`(threshold - 1)` blinding polynomial `delta(X)` over `F_(2^127 - 1)`
@@ -958,16 +1041,20 @@ pub fn verify_bivariate_blinding_round(
     let mut qualified_dealers = Vec::new();
     let mut disqualified_dealers = Vec::new();
 
+    let mut disqualified_set: BTreeSet<u64> = BTreeSet::new();
     for rows in dealer_rows {
         let Some(first) = rows.first() else {
             continue;
         };
         let dealer_x = first.dealer_x;
-        // C-10: Enforce unique `dealer_x` membership inside `helper_xs` (rejecting unknown or
-        // duplicate dealer submissions that would let 1 adversary control the entire blinding sum!).
-        let unique_helper_dealer =
-            dealer_x != 0 && dealer_x != target_x && helper_set.contains(&dealer_x) && seen_dealers.insert(dealer_x);
-        let mut valid = rows.len() == m && unique_helper_dealer;
+        // H-11 / C-10: Validate the ENTIRE submission BEFORE inserting `dealer_x` into
+        // `seen_dealers` so a spoofed 1-row malformed submission can NEVER squat on an honest
+        // helper's `dealer_x` and DoS recovery!
+        let eligible_dealer = dealer_x != 0
+            && dealer_x != target_x
+            && helper_set.contains(&dealer_x)
+            && !seen_dealers.contains(&dealer_x);
+        let mut valid = rows.len() == m && eligible_dealer;
 
         if valid {
             for (j, row) in rows.iter().enumerate() {
@@ -999,14 +1086,17 @@ pub fn verify_bivariate_blinding_round(
         }
 
         if valid {
+            seen_dealers.insert(dealer_x);
+            disqualified_set.remove(&dealer_x);
             qualified_dealers.push(dealer_x);
             for (j, row) in rows.iter().enumerate() {
                 per_helper_rows[j].push(row.clone());
             }
-        } else {
-            disqualified_dealers.push(dealer_x);
+        } else if !seen_dealers.contains(&dealer_x) {
+            disqualified_set.insert(dealer_x);
         }
     }
+    disqualified_dealers.extend(disqualified_set);
 
     // C-10: Require at least `threshold` distinct qualified dealers so `< threshold` colluding
     // adversaries can NEVER know every blinding polynomial and subtract them to extract `P(0)`!
@@ -1038,6 +1128,12 @@ pub fn compute_blinded_helper_share(
 ) -> Result<u128, VaultRecoveryError> {
     if target_x == 0 {
         return Err(VaultRecoveryError::InvalidTargetX);
+    }
+    // M-12: Reject own_x == 0 (blinding P(0)) or own_x == target_x (unblinded P(target_x))!
+    if own_x == 0 || own_x == target_x {
+        return Err(VaultRecoveryError::InvalidParameters(
+            "compute_blinded_helper_share requires own_x != 0 and own_x != target_x".into(),
+        ));
     }
     if own_share >= PRIME_P || (target_x as u128) >= PRIME_P || (own_x as u128) >= PRIME_P {
         return Err(VaultRecoveryError::NonCanonicalFieldElement);
@@ -1399,19 +1495,44 @@ fn berlekamp_welch_decode(points: &[(u64, u128)], k: usize, e: usize) -> Option<
         }
     }
 
-    let q_poly = sol[..q_cols].to_vec();
+    let mut q_poly = sol[..q_cols].to_vec();
     let mut e_poly = Vec::with_capacity(e + 1);
     e_poly.extend_from_slice(&sol[q_cols..num_vars]);
     e_poly.push(1u128); // monic leading term x^e
 
+    // L-08: Zeroize intermediate RREF matrix and solution vector holding secret share equations.
+    for row_vec in &mut mat {
+        for v in row_vec.iter_mut() {
+            zeroize_u128(v);
+        }
+    }
+    for v in &mut sol {
+        zeroize_u128(v);
+    }
+
     // Exact polynomial division Q(x) / E(x) -> (P(x), R(x)); require R(x) == 0.
-    let (p_poly, rem) = poly_div_exact(&q_poly, &e_poly)?;
-    if rem.iter().any(|&c| c != 0) || p_poly.len() > k {
+    let div_res = poly_div_exact(&q_poly, &e_poly);
+    for v in &mut q_poly {
+        zeroize_u128(v);
+    }
+    for v in &mut e_poly {
+        zeroize_u128(v);
+    }
+    let Some((mut p_poly, mut rem)) = div_res else {
+        return None;
+    };
+    let rem_nonzero = rem.iter().any(|&c| c != 0);
+    for v in &mut rem {
+        zeroize_u128(v);
+    }
+    if rem_nonzero || p_poly.len() > k {
+        for v in &mut p_poly {
+            zeroize_u128(v);
+        }
         return None;
     }
-    let mut padded = p_poly;
-    padded.resize(k, 0);
-    Some(padded)
+    p_poly.resize(k, 0);
+    Some(p_poly)
 }
 
 /// Exact polynomial long division `num / den` over `F_(2^127 - 1)` returning `(quot, rem)`.
@@ -1565,15 +1686,15 @@ mod tests {
             .unwrap();
             vault.set_compact_threshold(10);
 
-            vault.put_slot(slot_a).unwrap();
-            vault.put_slot(slot_b).unwrap();
+            vault.put_slot(slot_a.clone()).unwrap();
+            vault.put_slot(slot_b.clone()).unwrap();
             vault.checkpoint().unwrap();
 
             // Write WAL updates after checkpoint and burn one recovery OTP pad.
             vault
-                .put_slots_batch(2, 4, &[slot_c])
+                .put_slots_batch(2, 4, &[slot_c.clone()])
                 .unwrap();
-            vault.put_slot(slot_a_updated).unwrap();
+            vault.put_slot(slot_a_updated.clone()).unwrap();
 
             let pad = vault.pop_recovery_pad().unwrap();
             burned_pad_id = pad.page_id;
@@ -1594,7 +1715,7 @@ mod tests {
         assert_eq!(reopened.validator_x(), 3);
         assert_eq!(reopened.pss_epoch(), 4);
         assert_eq!(reopened.slot_count(), 3);
-        assert_eq!(reopened.get_slot(0, 0), Some(slot_a_updated));
+        assert_eq!(reopened.get_slot(0, 0), Some(slot_a_updated.clone()));
         assert_eq!(reopened.get_slot(0, 5), Some(slot_b));
         assert_eq!(reopened.get_slot(2, 11), Some(slot_c));
         assert_eq!(reopened.remaining_recovery_pads(), 7);
@@ -2072,5 +2193,45 @@ mod tests {
             )
             .is_err());
         assert_eq!(vault.get_slot(0, 0).unwrap().share_i, 999);
+
+        // H-11 regression: 1-row spoofed dealer submission tagged with honest helper's dealer_x
+        // MUST NOT squat in seen_dealers or DoS honest helper's valid rows arriving later!
+        let spoofed_d2 = vec![BivariateBlindingRow {
+            dealer_x: 2,
+            recipient_x: 2,
+            row_coeffs: vec![1, 2, 3],
+        }];
+        let honest_d2 = prepare_recovery_blinding(2, target_x, &helper_xs, threshold).unwrap();
+        let honest_d3 = prepare_recovery_blinding(3, target_x, &helper_xs, threshold).unwrap();
+        let honest_d4 = prepare_recovery_blinding(4, target_x, &helper_xs, threshold).unwrap();
+        let verified_h11 = verify_bivariate_blinding_round(
+            target_x,
+            &helper_xs,
+            threshold,
+            &[spoofed_d2, honest_d2, honest_d3, honest_d4],
+        )
+        .expect("H-11: spoofed 1-row dealer submission must not squat honest dealer_x");
+        assert_eq!(verified_h11.qualified_dealers, vec![2, 3, 4]);
+        assert!(!verified_h11.disqualified_dealers.contains(&2));
+
+        // M-12 regression: compute_blinded_helper_share rejects own_x == 0 and own_x == target_x!
+        assert!(compute_blinded_helper_share(0, 42, target_x, threshold, &verified_h11.per_helper_rows[0]).is_err());
+        assert!(compute_blinded_helper_share(target_x, 42, target_x, threshold, &verified_h11.per_helper_rows[0]).is_err());
+
+        // M-13 regression: checkpoint fails closed when buckets have mixed PSS epochs!
+        vault
+            .put_slots_batch(
+                1,
+                7,
+                &[PersistedSingleShareSlot {
+                    bucket_id: 1,
+                    slot_id: 0,
+                    share_i: 222,
+                }],
+            )
+            .unwrap();
+        assert_eq!(vault.bucket_pss_epoch(0), 5);
+        assert_eq!(vault.bucket_pss_epoch(1), 7);
+        assert!(vault.checkpoint().is_err(), "M-13: mixed bucket PSS epochs must block checkpoint");
     }
 }

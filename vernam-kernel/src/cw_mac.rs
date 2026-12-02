@@ -24,7 +24,7 @@ pub enum CwMacError {
 /// Uses a leading monic sentinel `1` before absorbing `domain`, `msg.len()`, and lossless
 /// 15-byte little-endian limbs (`< 2^120 < PRIME_P`) so `domain == 0` can never collapse or
 /// shift degrees into another domain/length.
-pub fn poly_hash_bytes(r: u128, domain: u128, msg: &[u8]) -> u128 {
+pub(crate) fn poly_hash_bytes(r: u128, domain: u128, msg: &[u8]) -> u128 {
     let r = reduce(r);
     // Monic sentinel `1` prevents `domain == 0` from vanishing and shifting `len` into the
     // leading term (fixes H-01 probability-1 cross-domain / length-shift collision).
@@ -62,7 +62,7 @@ pub fn poly_hash_bytes_checked(r: u128, domain: u128, msg: &[u8]) -> Result<u128
 /// Uses a leading monic sentinel `2` (distinct from [`poly_hash_bytes`]'s sentinel `1`) before
 /// absorbing `domain`, `elems.len()`, and each element so `domain == 0` can never collide with
 /// non-zero domains and byte-hash inputs can never collide with field-element inputs (closing M-01).
-pub fn poly_hash_elems(r: u128, domain: u128, elems: &[u128]) -> u128 {
+pub(crate) fn poly_hash_elems(r: u128, domain: u128, elems: &[u128]) -> u128 {
     let r = reduce(r);
     let mut acc = 2u128;
     acc = add_mod(mul_mod(acc, r), reduce(domain));

@@ -26,6 +26,7 @@ pub enum StateTransitionError {
     SelfTransfer,
     MintExceedsSchedule,
     DuplicateEpochMint,
+    NonContiguousEpoch,
 }
 
 impl From<SupplyError> for StateTransitionError {
@@ -97,17 +98,26 @@ impl ShieldedPoolLedger {
     }
 
     /// Mint the smooth-decay subsidy (with perpetual 0.5 VRNM tail floor) for `epoch` into the
-    /// Express lane, rejecting duplicate epoch mints and any claimed subsidy exceeding
-    /// `epoch_reward(epoch)` or `max_cumulative_supply_at_epoch(epoch)`.
+    /// Express lane, rejecting duplicate or non-contiguous epoch jumps (`epoch != last + 1`) and
+    /// any claimed subsidy exceeding `epoch_reward(epoch)` or
+    /// `max_cumulative_supply_at_epoch(epoch)` (M-01).
     pub fn mint_epoch_checked(
         &mut self,
         epoch: u64,
         claimed_subsidy: u64,
     ) -> Result<u64, StateTransitionError> {
-        if let Some(last) = self.last_minted_epoch {
-            if epoch <= last {
-                return Err(StateTransitionError::DuplicateEpochMint);
+        let expected_epoch = match self.last_minted_epoch {
+            Some(last) => {
+                if epoch <= last {
+                    return Err(StateTransitionError::DuplicateEpochMint);
+                }
+                last.checked_add(1)
+                    .ok_or(StateTransitionError::NonContiguousEpoch)?
             }
+            None => 0,
+        };
+        if epoch != expected_epoch {
+            return Err(StateTransitionError::NonContiguousEpoch);
         }
         let scheduled = epoch_reward(epoch);
         if claimed_subsidy > scheduled {
@@ -116,6 +126,7 @@ impl ShieldedPoolLedger {
         if claimed_subsidy == 0 {
             let mut next = *self;
             next.last_minted_epoch = Some(epoch);
+            next.supply.last_minted_epoch = Some(epoch);
             next.check_full_conservation()?;
             *self = next;
             return Ok(0);
@@ -148,6 +159,7 @@ impl ShieldedPoolLedger {
         next.supply.total_minted = new_minted;
         next.supply.circulating_supply = new_circ;
         next.supply.liquid_supply = new_liquid;
+        next.supply.last_minted_epoch = Some(epoch);
         next.express_balances_sum = new_express;
         next.last_minted_epoch = Some(epoch);
         next.check_full_conservation()?;
@@ -426,15 +438,31 @@ mod tests {
     #[test]
     fn test_mint_epoch_checked_allows_tail_emission_and_enforces_epoch_ceiling() {
         use crate::supply::{SMOOTH_TAIL_REACHED_EPOCH, TAIL_EMISSION_FLOOR};
-        // Start right at MAX_SUPPLY before the tail epoch.
+        // Start right at MAX_SUPPLY immediately before SMOOTH_TAIL_REACHED_EPOCH.
         let base_supply = SupplyLedger {
             total_minted: MAX_SUPPLY,
             circulating_supply: MAX_SUPPLY,
             total_burned: 0,
             total_bonded: 0,
             liquid_supply: MAX_SUPPLY,
+            last_minted_epoch: Some(SMOOTH_TAIL_REACHED_EPOCH - 1),
         };
-        let mut ledger = ShieldedPoolLedger::from_parts(base_supply, 0, MAX_SUPPLY, Some(0)).unwrap();
+        let mut ledger = ShieldedPoolLedger::from_parts(
+            base_supply,
+            0,
+            MAX_SUPPLY,
+            Some(SMOOTH_TAIL_REACHED_EPOCH - 1),
+        )
+        .unwrap();
+        // M-01 regression: non-contiguous epoch jump (including u64::MAX DoS) is rejected.
+        assert_eq!(
+            ledger.mint_epoch_checked(u64::MAX, 0),
+            Err(StateTransitionError::NonContiguousEpoch)
+        );
+        assert_eq!(
+            ledger.mint_epoch_checked(SMOOTH_TAIL_REACHED_EPOCH + 1, TAIL_EMISSION_FLOOR),
+            Err(StateTransitionError::NonContiguousEpoch)
+        );
         // At SMOOTH_TAIL_REACHED_EPOCH, perpetual 0.5 VRNM tail floor minting succeeds.
         let minted = ledger
             .mint_epoch_checked(SMOOTH_TAIL_REACHED_EPOCH, TAIL_EMISSION_FLOOR)
@@ -449,6 +477,7 @@ mod tests {
             total_burned: 0,
             total_bonded: 0,
             liquid_supply: u64::MAX,
+            last_minted_epoch: None,
         };
         assert_eq!(
             ShieldedPoolLedger::from_parts(overflow_supply, 0, u64::MAX, None),
@@ -459,12 +488,19 @@ mod tests {
             Err(StateTransitionError::Supply(SupplyError::SupplyCapExceeded))
         );
 
-        // If total_minted at epoch 0 is already MAX_SUPPLY, minting full epoch 1 subsidy exceeds
-        // max_cumulative_supply_at_epoch(1) and fails closed.
+        // M-01 regression: before SMOOTH_TAIL_REACHED_EPOCH, cap stays strictly at MAX_SUPPLY.
+        let ep0_supply = SupplyLedger {
+            total_minted: MAX_SUPPLY,
+            circulating_supply: MAX_SUPPLY,
+            total_burned: 0,
+            total_bonded: 0,
+            liquid_supply: MAX_SUPPLY,
+            last_minted_epoch: Some(0),
+        };
         let mut capped_ledger =
-            ShieldedPoolLedger::from_parts(base_supply, 0, MAX_SUPPLY, Some(0)).unwrap();
+            ShieldedPoolLedger::from_parts(ep0_supply, 0, MAX_SUPPLY, Some(0)).unwrap();
         assert_eq!(
-            capped_ledger.mint_epoch_checked(1, epoch_reward(1)),
+            capped_ledger.mint_epoch_checked(1, 1),
             Err(StateTransitionError::Supply(SupplyError::SupplyCapExceeded))
         );
     }

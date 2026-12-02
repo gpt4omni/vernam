@@ -88,12 +88,71 @@ pub struct EpochRatchetReceipt {
     pub blinded_mac_verified: bool,
 }
 
+/// Type-separated epoch-bound SPDZ balance slot holding `B + beta_epoch (mod PRIME_P)` (M-05).
+///
+/// Prevents callers from accidentally passing an offset-shifted ratcheted slot into raw
+/// zero-offset transfers without subtracting `beta_epoch = EpochRatchetEngine::epoch_binding_offset(epoch)`.
+#[derive(Clone)]
+pub struct EpochBoundSlot {
+    pub epoch: u64,
+    pub offset: u128,
+    pub value: AuthValue,
+}
+
+impl EpochBoundSlot {
+    /// Wrap an already epoch-shifted `AuthValue` (`B + beta_epoch`) for `epoch`.
+    pub fn from_shifted_auth(epoch: u64, value: AuthValue) -> Self {
+        Self {
+            epoch,
+            offset: EpochRatchetEngine::epoch_binding_offset(epoch),
+            value,
+        }
+    }
+
+    /// Deal a logical balance `logical_balance` into an epoch-bound slot for `epoch`.
+    pub fn deal(
+        engine: &SpdzProtocolEngine,
+        epoch: u64,
+        logical_balance: u128,
+    ) -> Result<Self, SpdzError> {
+        let offset = EpochRatchetEngine::epoch_binding_offset(epoch);
+        let shifted = add_mod(logical_balance, offset);
+        let value = engine.deal_secret(shifted)?;
+        Ok(Self {
+            epoch,
+            offset,
+            value,
+        })
+    }
+
+    /// Subtract `self.offset` under `party_keys` to recover the authenticated logical balance `[B]`.
+    pub fn logical_auth(&self, party_keys: &[SpdzPartyKey]) -> Result<AuthValue, SpdzError> {
+        self.value.sub_const(self.offset, party_keys)
+    }
+
+    /// Consume and return the underlying shifted `AuthValue`.
+    pub fn into_inner(self) -> AuthValue {
+        self.value
+    }
+}
+
 /// Complete ratcheted SPDZ epoch state: the new `SpdzProtocolEngine` (holding `alpha_{e+1}`),
 /// the rotated & verified `AuthValue` state slots, and the audit receipt.
 pub struct RatchetedSpdzEpoch {
     pub engine: SpdzProtocolEngine,
     pub slots: Vec<AuthValue>,
     pub receipt: EpochRatchetReceipt,
+}
+
+impl RatchetedSpdzEpoch {
+    /// Return type-separated [`EpochBoundSlot`] views bound to `self.receipt.new_epoch` (M-05).
+    pub fn epoch_bound_slots(&self) -> Vec<EpochBoundSlot> {
+        self.slots
+            .iter()
+            .cloned()
+            .map(|v| EpochBoundSlot::from_shifted_auth(self.receipt.new_epoch, v))
+            .collect()
+    }
 }
 
 /// Non-destructive abort result returned by `try_ratchet_*` / `try_handover_*` (closing H-06):
@@ -1387,6 +1446,56 @@ mod tests {
             EpochRatchetEngine::verify_epoch_bound_slot(5012, 2, &e2.engine, &zero_e1, &commit)
                 .is_err(),
             "old Epoch-1 zero slot MUST NOT verify in Epoch 2!"
+        );
+
+        // M-05 regression: ratcheted epoch-bound slots remain spendable via
+        // `execute_verified_epoch_bound_transfer` using `epoch_binding_offset(new_epoch)`!
+        let cfg_m05 = SpdzCommitteeConfig::new(4, 16).unwrap();
+        let eng1 = SpdzProtocolEngine::new(cfg_m05).unwrap();
+        let s_e1 = EpochRatchetEngine::deal_epoch_bound_slot(1, &eng1, 1_000).unwrap();
+        let r_e1 = EpochRatchetEngine::deal_epoch_bound_slot(1, &eng1, 200).unwrap();
+        let trs = vec![
+            eng1.generate_beaver_triple().unwrap(),
+            eng1.generate_beaver_triple().unwrap(),
+        ];
+        let mut rat = EpochRatchetEngine::new(1);
+        let mut e2_spend = rat
+            .ratchet_spdz_epoch(5020, &eng1, &[s_e1, r_e1], trs, &commit)
+            .unwrap();
+        let offset_e2 = EpochRatchetEngine::epoch_binding_offset(2);
+        let v_bits = e2_spend.engine.deal_bits(350).unwrap();
+        let rem_bits = e2_spend.engine.deal_bits(650).unwrap();
+        let new_r_bits = e2_spend.engine.deal_bits(550).unwrap();
+        let squares: Vec<_> = (0..3 * 16)
+            .map(|_| e2_spend.engine.generate_beaver_square().unwrap())
+            .collect();
+        let blind_tr = e2_spend.engine.generate_beaver_triple().unwrap();
+        let (left, right) = e2_spend.slots.split_at_mut(1);
+        e2_spend
+            .engine
+            .execute_verified_epoch_bound_transfer(
+                5021,
+                offset_e2,
+                &mut left[0],
+                &mut right[0],
+                &v_bits,
+                &rem_bits,
+                &new_r_bits,
+                squares,
+                blind_tr,
+                19,
+                &commit,
+            )
+            .expect("M-05: ratcheted epoch-bound slots must be spendable with offset");
+        assert_eq!(
+            EpochRatchetEngine::verify_epoch_bound_slot(5022, 2, &e2_spend.engine, &e2_spend.slots[0], &commit)
+                .unwrap(),
+            650
+        );
+        assert_eq!(
+            EpochRatchetEngine::verify_epoch_bound_slot(5023, 2, &e2_spend.engine, &e2_spend.slots[1], &commit)
+                .unwrap(),
+            550
         );
     }
 }

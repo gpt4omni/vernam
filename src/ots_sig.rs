@@ -1471,6 +1471,19 @@ impl SignedTx {
                 provided: self.auth.tier(),
             });
         }
+        // H-03: Also enforce any required AuthTier persisted in UssVerifierKeyStore (closing
+        // pre-first-spend HybridDual -> ItUss downgrade for air-gapped wallets provisioned via
+        // UssVerifierExportBundle).
+        if let Some(ref store) = uss_store
+            && let Some(req_u8) = store.required_auth_tier_u8(*self.tx.sender.as_bytes())
+            && let Some(req) = AuthTier::from_u8(req_u8)
+            && self.auth.tier() != req
+        {
+            return Err(OtsError::AuthTierDowngrade {
+                required: req,
+                provided: self.auth.tier(),
+            });
+        }
 
         match &self.auth {
             TxAuthProof::ItUss { sig } => {
@@ -1818,6 +1831,7 @@ impl SpentLeafRegistry {
             cursor += 4;
 
             let mut chunks = BTreeMap::new();
+            let mut max_spent_plus_one = 0u32;
             for _ in 0..chunk_count {
                 if cursor + 12 > bytes.len() {
                     return Err(OtsError::InvalidEncoding("truncated bitmap chunk".into()));
@@ -1825,7 +1839,24 @@ impl SpentLeafRegistry {
                 let c_idx = u32::from_be_bytes(bytes[cursor..cursor + 4].try_into().unwrap());
                 let mask = u64::from_be_bytes(bytes[cursor + 4..cursor + 12].try_into().unwrap());
                 cursor += 12;
-                chunks.insert(c_idx, mask);
+                if chunks.insert(c_idx, mask).is_some() {
+                    return Err(OtsError::InvalidEncoding(
+                        "duplicate chunk index in SpentLeafRegistry".into(),
+                    ));
+                }
+                if mask != 0 {
+                    let top_bit = 63 - mask.leading_zeros();
+                    let top_leaf = c_idx
+                        .checked_mul(64)
+                        .and_then(|base| base.checked_add(top_bit))
+                        .ok_or_else(|| {
+                            OtsError::InvalidEncoding("spent leaf index overflow".into())
+                        })?;
+                    let needed = top_leaf.saturating_add(1);
+                    if needed > max_spent_plus_one {
+                        max_spent_plus_one = needed;
+                    }
+                }
             }
 
             if cursor + 4 > bytes.len() {
@@ -1843,17 +1874,39 @@ impl SpentLeafRegistry {
                 let mut h = [0u8; 32];
                 h.copy_from_slice(&bytes[cursor + 4..cursor + 36]);
                 cursor += 36;
-                tx_hashes.insert(l_idx, h);
+                if tx_hashes.insert(l_idx, h).is_some() {
+                    return Err(OtsError::InvalidEncoding(
+                        "duplicate leaf index in SpentLeafRegistry tx_hashes".into(),
+                    ));
+                }
+                let needed = l_idx.saturating_add(1);
+                if needed > max_spent_plus_one {
+                    max_spent_plus_one = needed;
+                }
             }
 
-            accounts.insert(
-                VernamAddress::from_bytes(raw_addr),
-                SpentLeafBitmap {
-                    chunks,
-                    high_water_mark,
-                    tx_hashes,
-                },
-            );
+            // L-05: Enforce high_water_mark >= max_spent_leaf + 1 and reject duplicate accounts.
+            if high_water_mark < max_spent_plus_one {
+                return Err(OtsError::InvalidEncoding(format!(
+                    "SpentLeafRegistry high_water_mark {high_water_mark} < max_spent_leaf + 1 ({max_spent_plus_one})"
+                )));
+            }
+            let addr = VernamAddress::from_bytes(raw_addr);
+            if accounts
+                .insert(
+                    addr,
+                    SpentLeafBitmap {
+                        chunks,
+                        high_water_mark,
+                        tx_hashes,
+                    },
+                )
+                .is_some()
+            {
+                return Err(OtsError::InvalidEncoding(
+                    "duplicate address in SpentLeafRegistry".into(),
+                ));
+            }
         }
 
         let mut required_tiers = BTreeMap::new();
@@ -1874,7 +1927,14 @@ impl SpentLeafRegistry {
                     OtsError::InvalidEncoding("invalid AuthTier in required_tiers".into())
                 })?;
                 cursor += 33;
-                required_tiers.insert(VernamAddress::from_bytes(raw_addr), tier);
+                if required_tiers
+                    .insert(VernamAddress::from_bytes(raw_addr), tier)
+                    .is_some()
+                {
+                    return Err(OtsError::InvalidEncoding(
+                        "duplicate address in SpentLeafRegistry required_tiers".into(),
+                    ));
+                }
             }
         }
 

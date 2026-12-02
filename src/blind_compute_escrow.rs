@@ -25,7 +25,7 @@
 use std::fmt;
 
 use crate::ct_hardening::{ct_eq_u128, ct_nonzero_or_one};
-use crate::field::{mul_mod, random_field_elem, random_nonzero_field_elem, zeroize_u128};
+use crate::field::{PRIME_P, mul_mod, random_field_elem, random_nonzero_field_elem, zeroize_u128};
 use crate::spdz_mpc::{
     AuthBeaverTriple, AuthValue, BlameCertificate, SpdzCommitmentScheme, SpdzError,
     SpdzProtocolEngine,
@@ -102,6 +102,7 @@ pub struct BlindComputeEscrow {
     pub state: EscrowState,
     buyer_inputs: Vec<AuthValue>,
     buyer_inputs_verified_at_lock: bool,
+    model_commitment_verified_at_lock: bool,
     committed_weights: Option<Vec<AuthValue>>,
     committed_bias: Option<AuthValue>,
 }
@@ -137,14 +138,66 @@ impl BlindComputeEscrow {
             state: EscrowState::Locked,
             buyer_inputs,
             buyer_inputs_verified_at_lock: false,
+            model_commitment_verified_at_lock: false,
             committed_weights: None,
             committed_bias: None,
         })
     }
 
+    /// Validate structural share-count and canonical `< PRIME_P` bounds for buyer-supplied
+    /// `committed_weights` and `committed_bias` against `expected_parties` (H-16).
+    fn validate_model_commitment_structure(
+        expected_parties: usize,
+        expected_dim: usize,
+        committed_weights: &[AuthValue],
+        committed_bias: &AuthValue,
+    ) -> Result<(), BlindEscrowError> {
+        if committed_weights.len() != expected_dim {
+            return Err(BlindEscrowError::InvalidParameters(
+                "committed_weights dimension mismatch",
+            ));
+        }
+        if committed_bias.len() != expected_parties {
+            return Err(BlindEscrowError::InvalidParameters(
+                "committed_bias party share count mismatch",
+            ));
+        }
+        for (i, s) in committed_bias.shares().iter().enumerate() {
+            if s.party_id as usize != i || s.value >= PRIME_P || s.mac >= PRIME_P {
+                return Err(BlindEscrowError::InvalidParameters(
+                    "committed_bias contains invalid party_id or non-canonical share",
+                ));
+            }
+        }
+        for w in committed_weights {
+            if w.len() != expected_parties {
+                return Err(BlindEscrowError::InvalidParameters(
+                    "committed_weights party share count mismatch",
+                ));
+            }
+            for (i, s) in w.shares().iter().enumerate() {
+                if s.party_id as usize != i || s.value >= PRIME_P || s.mac >= PRIME_P {
+                    return Err(BlindEscrowError::InvalidParameters(
+                        "committed_weights contains invalid party_id or non-canonical share",
+                    ));
+                }
+            }
+        }
+        if committed_weights
+            .iter()
+            .all(|w| w.shares().iter().all(|s| s.value == 0))
+        {
+            return Err(BlindEscrowError::InvalidParameters(
+                "committed_weights cannot be trivially all-zero",
+            ));
+        }
+        Ok(())
+    }
+
     /// Lock escrow with a binding model commitment AND immediately execute zero-leak blinded SPDZ
-    /// MAC verification on all `buyer_inputs` at lock time so malformed buyer inputs are rejected
-    /// upfront AND `buyer_inputs_verified_at_lock` is preserved (closing H-17, H-18, M-10).
+    /// MAC verification on ALL `buyer_inputs`, `committed_weights`, and `committed_bias` at lock
+    /// time so malformed buyer commitments are rejected upfront BEFORE provider triples are ever
+    /// touched (closing H-16, H-17, H-18, M-10).
     #[allow(clippy::too_many_arguments)]
     pub fn lock_verified<C: SpdzCommitmentScheme>(
         escrow_id: u64,
@@ -164,6 +217,17 @@ impl BlindComputeEscrow {
                 "SPDZ engine epoch is tainted after a prior MAC abort",
             )));
         }
+        if buyer_inputs.iter().any(|bi| bi.len() != engine.num_parties()) {
+            return Err(BlindEscrowError::InvalidParameters(
+                "buyer_inputs party count does not match SPDZ engine",
+            ));
+        }
+        Self::validate_model_commitment_structure(
+            engine.num_parties(),
+            buyer_inputs.len(),
+            &committed_weights,
+            &committed_bias,
+        )?;
         let mut esc = Self::lock_with_model_commitment(
             escrow_id,
             buyer_addr,
@@ -183,12 +247,24 @@ impl BlindComputeEscrow {
             engine.open_and_mac_check(sid, &masked, commit_scheme)?;
             sid = sid.wrapping_add(4);
         }
+        // H-16: Verify buyer-supplied committed_weights and committed_bias MACs at lock time!
+        if let (Some(cw), Some(cb)) = (&esc.committed_weights, &esc.committed_bias) {
+            for target in cw.iter().chain(std::iter::once(cb)) {
+                let mut r_mask = random_field_elem();
+                let r_auth = engine.deal_secret(r_mask)?;
+                zeroize_u128(&mut r_mask);
+                let masked = target.add(&r_auth)?;
+                engine.open_and_mac_check(sid, &masked, commit_scheme)?;
+                sid = sid.wrapping_add(4);
+            }
+        }
         esc.buyer_inputs_verified_at_lock = true;
+        esc.model_commitment_verified_at_lock = true;
         Ok(esc)
     }
 
     /// Lock escrow with a binding cryptographic commitment to the provider's SPDZ-shared model
-    /// weights and bias (C-27: prevents zero-weight theft and arbitrary model substitution).
+    /// weights and bias (C-27 / H-16: validates party counts and canonical share bounds upfront).
     #[allow(clippy::too_many_arguments)]
     pub fn lock_with_model_commitment(
         escrow_id: u64,
@@ -200,19 +276,17 @@ impl BlindComputeEscrow {
         committed_weights: Vec<AuthValue>,
         committed_bias: AuthValue,
     ) -> Result<Self, BlindEscrowError> {
-        if committed_weights.len() != buyer_inputs.len() {
+        let Some(first_in) = buyer_inputs.first() else {
             return Err(BlindEscrowError::InvalidParameters(
-                "committed_weights dimension mismatch",
+                "buyer_inputs cannot be empty",
             ));
-        }
-        if committed_weights
-            .iter()
-            .all(|w| w.shares().iter().all(|s| s.value == 0))
-        {
-            return Err(BlindEscrowError::InvalidParameters(
-                "committed_weights cannot be trivially all-zero",
-            ));
-        }
+        };
+        Self::validate_model_commitment_structure(
+            first_in.len(),
+            buyer_inputs.len(),
+            &committed_weights,
+            &committed_bias,
+        )?;
         let mut esc = Self::lock_inner(
             escrow_id,
             buyer_addr,
@@ -228,8 +302,8 @@ impl BlindComputeEscrow {
 
     /// Bind an immutable model commitment to an already-locked escrow prior to settlement.
     ///
-    /// H-20: Strictly authenticates `caller_addr == self.buyer_addr` so a malicious provider or
-    /// third party can NEVER inject forged identity weights.
+    /// H-20 / H-16: Strictly authenticates `caller_addr == self.buyer_addr` and validates
+    /// party counts and canonical share bounds on `committed_weights` / `committed_bias`.
     pub fn commit_model(
         &mut self,
         caller_addr: &[u8; 32],
@@ -247,19 +321,13 @@ impl BlindComputeEscrow {
                 "model commitment already bound",
             ));
         }
-        if committed_weights.len() != self.buyer_inputs.len() {
-            return Err(BlindEscrowError::InvalidParameters(
-                "committed_weights dimension mismatch",
-            ));
-        }
-        if committed_weights
-            .iter()
-            .all(|w| w.shares().iter().all(|s| s.value == 0))
-        {
-            return Err(BlindEscrowError::InvalidParameters(
-                "committed_weights cannot be trivially all-zero",
-            ));
-        }
+        let expected_parties = self.buyer_inputs[0].len();
+        Self::validate_model_commitment_structure(
+            expected_parties,
+            self.buyer_inputs.len(),
+            &committed_weights,
+            &committed_bias,
+        )?;
         self.committed_weights = Some(committed_weights);
         self.committed_bias = Some(committed_bias);
         Ok(())
@@ -330,25 +398,13 @@ impl BlindComputeEscrow {
                 "model commitment (committed_weights and committed_bias) required before execution",
             ));
         }
-        // M-04: Consume sacrificed caller triples for ALL multiplications (k dot-product + 1 final
-        // check + 1 Step 0b model-commitment check + 1 Step 0c non-zero-weight check = k + 3).
-        let needed = k + 3;
-        if beaver_triples.len() < needed {
-            return Err(BlindEscrowError::InsufficientTriples {
-                needed,
-                available: beaver_triples.len(),
-            });
-        }
-
         // M-10: Mix `self.escrow_id` into the SPDZ session ID so distinct escrows never share
         // commitment session namespaces!
         let mut sid = session_id ^ self.escrow_id.wrapping_mul(0x9E37_79B9_7F4A_7C15);
 
-        // 0-pre. M-10 & H-17: Zero-leak blinded SPDZ MAC verification on EVERY `buyer_inputs[j]`
-        //        STRICTLY BEFORE consuming any provider Beaver triple or running `mul_auth`!
-        //        If `buyer_inputs_verified_at_lock` was already proven at lock time OR if a
-        //        malicious validator equivocated on its commitment/opening, classify as
-        //        `AbortedMacTamper` so honest buyer funds are never trapped!
+        // 0-pre. M-10, H-17 & H-16: Zero-leak blinded SPDZ MAC verification on EVERY
+        //        `buyer_inputs[j]` AND buyer-supplied `committed_weights` / `committed_bias`
+        //        STRICTLY BEFORE checking or popping ANY provider Beaver triple!
         for buyer_in in &self.buyer_inputs {
             let mut r_mask = random_field_elem();
             let r_auth = engine.deal_secret(r_mask)?;
@@ -369,6 +425,40 @@ impl BlindComputeEscrow {
                 return Err(BlindEscrowError::Blame(cert));
             }
             sid = sid.wrapping_add(4);
+        }
+        if let (Some(cw), Some(cb)) = (&self.committed_weights, &self.committed_bias) {
+            Self::validate_model_commitment_structure(engine.num_parties(), k, cw, cb)?;
+            for target in cw.iter().chain(std::iter::once(cb)) {
+                let mut r_mask = random_field_elem();
+                let r_auth = engine.deal_secret(r_mask)?;
+                zeroize_u128(&mut r_mask);
+                let masked = target.add(&r_auth)?;
+                if let Err(cert) = engine.open_and_mac_check(sid, &masked, commit_scheme) {
+                    let is_validator_equivocation = matches!(
+                        cert.reason,
+                        crate::spdz_mpc::CheaterReason::CommitmentOpeningMismatch
+                            | crate::spdz_mpc::CheaterReason::PairwiseItMacMismatch
+                            | crate::spdz_mpc::CheaterReason::MissingPartyShare
+                    );
+                    if self.model_commitment_verified_at_lock || is_validator_equivocation {
+                        self.state = EscrowState::AbortedMacTamper;
+                    } else {
+                        self.state = EscrowState::AbortedBuyerInputTamper;
+                    }
+                    return Err(BlindEscrowError::Blame(cert));
+                }
+                sid = sid.wrapping_add(4);
+            }
+        }
+
+        // M-04: Consume sacrificed caller triples for ALL multiplications (k dot-product + 1 final
+        // check + 1 Step 0b model-commitment check + 1 Step 0c non-zero-weight check = k + 3).
+        let needed = k + 3;
+        if beaver_triples.len() < needed {
+            return Err(BlindEscrowError::InsufficientTriples {
+                needed,
+                available: beaver_triples.len(),
+            });
         }
 
         // 0a. C-27 #2: Independent zero-leak blinded SPDZ MAC checks on `provider_bias` and
@@ -1164,5 +1254,82 @@ mod tests {
         assert_eq!(recovered.state, EscrowState::RefundedTimeout);
         assert_eq!(recovered.buyer_refund, 10_000);
         assert_eq!(recovered.provider_payout, 0);
+    }
+
+    #[test]
+    fn test_h16_tampered_buyer_model_commitment_rejected_without_burning_provider_triples() {
+        let cfg = SpdzCommitteeConfig::new(4, 16).unwrap();
+        let engine = SpdzProtocolEngine::new(cfg.clone()).unwrap();
+        let commit = ItCwCommitmentScheme::new_random();
+        let buyer = [0x11u8; 32];
+        let provider = [0x22u8; 32];
+
+        let enc_x = vec![engine.deal_secret(4).unwrap(), engine.deal_secret(9).unwrap()];
+        let good_w = vec![engine.deal_secret(3).unwrap(), engine.deal_secret(5).unwrap()];
+        let mut bad_committed_b = engine.deal_secret(2).unwrap();
+        bad_committed_b.shares_mut()[0].mac =
+            crate::field::add_mod(bad_committed_b.shares()[0].mac, 777);
+
+        // H-16 #1: `lock_verified` MUST reject a tampered buyer `committed_bias` immediately at lock!
+        assert!(matches!(
+            BlindComputeEscrow::lock_verified(
+                30,
+                10_100,
+                buyer,
+                provider,
+                10_000,
+                50,
+                enc_x,
+                good_w,
+                bad_committed_b,
+                &engine,
+                &commit,
+            ),
+            Err(BlindEscrowError::Blame(_))
+        ));
+
+        // H-16 #2: Even when bypassing `lock_verified` via `lock_with_model_commitment`,
+        // `execute_and_settle` MUST catch the tampered `committed_bias` BEFORE popping ANY
+        // provider Beaver triples (passing `vec![]` triples still triggers buyer-blamed abort!),
+        // and MUST transition to `AbortedBuyerInputTamper` (blocking pre-deadline `refund_after_abort`).
+        let engine2 = SpdzProtocolEngine::new(cfg).unwrap();
+        let enc_x2 = vec![engine2.deal_secret(4).unwrap(), engine2.deal_secret(9).unwrap()];
+        let good_w2 = vec![engine2.deal_secret(3).unwrap(), engine2.deal_secret(5).unwrap()];
+        let honest_b2 = engine2.deal_secret(2).unwrap();
+        let mut bad_committed_b2 = honest_b2.clone();
+        bad_committed_b2.shares_mut()[0].mac =
+            crate::field::add_mod(bad_committed_b2.shares()[0].mac, 999);
+
+        let mut esc = BlindComputeEscrow::lock_with_model_commitment(
+            31,
+            buyer,
+            provider,
+            10_000,
+            50,
+            enc_x2,
+            good_w2.clone(),
+            bad_committed_b2,
+        )
+        .unwrap();
+        let y = engine2.deal_secret(59).unwrap();
+        let err = esc
+            .execute_and_settle(
+                &provider,
+                10_200,
+                10,
+                &engine2,
+                &good_w2,
+                &honest_b2,
+                y,
+                vec![], // ZERO triples required because Step 0-pre catches tampered model commitment first!
+                &commit,
+            )
+            .expect_err("tampered buyer model commitment MUST abort before triple consumption");
+        assert!(matches!(err, BlindEscrowError::Blame(_)));
+        assert_eq!(esc.state, EscrowState::AbortedBuyerInputTamper);
+        assert!(matches!(
+            esc.refund_after_abort(&buyer),
+            Err(BlindEscrowError::AlreadySettled(EscrowState::AbortedBuyerInputTamper))
+        ));
     }
 }

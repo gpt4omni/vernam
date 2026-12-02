@@ -522,6 +522,14 @@ impl ContinuousHealthMonitor {
             max_consecutive_byte_run,
         })
     }
+
+    /// Explicitly latch a non-statistical I/O or transport fault so `is_healthy()` immediately
+    /// flips to `false` and all subsequent calls fail closed (L-08).
+    pub(crate) fn latch_fault(&mut self, fault: HwEntropyError) {
+        if self.last_fault.is_none() {
+            self.last_fault = Some(fault);
+        }
+    }
 }
 
 impl Default for ContinuousHealthMonitor {
@@ -642,11 +650,13 @@ impl LinuxHwrngSource {
             if let Err(e) = self.file.read_exact(&mut self.staging) {
                 zeroize_slice(&mut self.staging);
                 zeroize_slice(buf);
-                return Err(HwEntropyError::Io(format!(
+                let err = HwEntropyError::Io(format!(
                     "failed reading {} staging bytes from '{}': {e}",
                     self.staging.len(),
                     self.device_path.display()
-                )));
+                ));
+                self.monitor.latch_fault(err.clone());
+                return Err(err);
             }
             if let Err(err) = self.monitor.gate(&mut self.staging) {
                 zeroize_slice(&mut self.staging);
@@ -674,10 +684,12 @@ impl LinuxHwrngSource {
             let chunk = &mut buf[offset..offset + chunk_len];
             if let Err(e) = self.file.read_exact(chunk) {
                 zeroize_slice(buf);
-                return Err(HwEntropyError::Io(format!(
+                let err = HwEntropyError::Io(format!(
                     "failed reading {chunk_len} bytes from '{}': {e}",
                     self.device_path.display()
-                )));
+                ));
+                self.monitor.latch_fault(err.clone());
+                return Err(err);
             }
             if let Err(err) = self.monitor.gate(chunk) {
                 zeroize_slice(buf);
@@ -1466,8 +1478,11 @@ pub struct Etsi014Config {
     pub max_response_bytes: usize,
     /// NIST SP 800-90B continuous health gate configuration applied to every received QKD key.
     pub health_config: HealthMonitorConfig,
-    /// Network locality policy for plaintext HTTP KME links (default: [`Etsi014LinkPolicy::LoopbackOnly`]).
+    /// Network locality policy for HTTP KME links (default: [`Etsi014LinkPolicy::LoopbackOnly`]).
     pub link_policy: Etsi014LinkPolicy,
+    /// Optional authenticated transport key / mTLS tunnel binding required whenever
+    /// `link_policy == PrivateOrLoopback` targets a non-loopback LAN address (M-08).
+    pub authenticated_transport_key: Option<[u8; 32]>,
 }
 
 impl Etsi014Config {
@@ -1488,12 +1503,20 @@ impl Etsi014Config {
             max_response_bytes: MAX_ETSI_RESPONSE_BYTES,
             health_config: HealthMonitorConfig::default(),
             link_policy: Etsi014LinkPolicy::LoopbackOnly,
+            authenticated_transport_key: None,
         }
     }
 
-    /// Override the plaintext HTTP link locality policy.
+    /// Override the HTTP link locality policy.
     pub fn with_link_policy(mut self, policy: Etsi014LinkPolicy) -> Self {
         self.link_policy = policy;
+        self
+    }
+
+    /// Attach a 32-byte authenticated transport key (mTLS/OTP+CW tunnel binding) required for
+    /// non-loopback `PrivateOrLoopback` KME endpoints (M-08).
+    pub fn with_authenticated_transport_key(mut self, key: [u8; 32]) -> Self {
+        self.authenticated_transport_key = Some(key);
         self
     }
 
@@ -1506,6 +1529,15 @@ impl Etsi014Config {
             return Err(HwEntropyError::InvalidResponse(
                 "invalid kme_addr configuration".into(),
             ));
+        }
+        if self.link_policy == Etsi014LinkPolicy::PrivateOrLoopback
+            && self.authenticated_transport_key.is_none()
+            && validate_kme_addr_policy(&self.kme_addr, Etsi014LinkPolicy::LoopbackOnly).is_err()
+        {
+            return Err(HwEntropyError::InvalidResponse(format!(
+                "ETSI 014 non-loopback KME '{}' under PrivateOrLoopback requires authenticated_transport_key (M-08: plaintext LAN HTTP rejected)",
+                self.kme_addr
+            )));
         }
         validate_kme_addr_policy(&self.kme_addr, self.link_policy)?;
         if let Some(ref host) = self.host_header {
@@ -2218,24 +2250,36 @@ impl QkdKeyProvider for Etsi014QkdClient {
         } else {
             peer_id
         };
-        let req_bytes = num_bytes.max(MIN_HEALTH_CHUNK_BYTES);
-        let size_bits = req_bytes
-            .checked_mul(8)
-            .ok_or_else(|| QkdError::InvalidParameter("num_bytes bit-length overflow".into()))?;
-        let mut keys = self
-            .request_enc_keys_for_sae(target_sae, 1, size_bits)
-            .map_err(QkdError::from)?;
-        let key = keys
-            .pop()
-            .ok_or_else(|| QkdError::EntropyFailure("KME returned no key".into()))?;
-        let mut full = key.take_bytes();
-        if num_bytes < full.len() {
-            let out = full[..num_bytes].to_vec();
+        // M-09: Chunk large requests into <= 16 KiB KME calls so requests > 48 KiB never fail
+        // with ResponseTooLarge!
+        const MAX_ETSI_CHUNK_BYTES: usize = 16_384;
+        let mut out = Vec::with_capacity(num_bytes);
+        let mut remaining = num_bytes;
+        while remaining > 0 {
+            let take = remaining.min(MAX_ETSI_CHUNK_BYTES);
+            let req_bytes = take.max(MIN_HEALTH_CHUNK_BYTES);
+            let size_bits = req_bytes
+                .checked_mul(8)
+                .ok_or_else(|| QkdError::InvalidParameter("num_bytes bit-length overflow".into()))?;
+            let mut keys = self
+                .request_enc_keys_for_sae(target_sae, 1, size_bits)
+                .map_err(QkdError::from)?;
+            let key = keys
+                .pop()
+                .ok_or_else(|| QkdError::EntropyFailure("KME returned no key".into()))?;
+            let mut full = key.take_bytes();
+            if full.len() < take {
+                zeroize_slice(&mut full);
+                zeroize_slice(&mut out);
+                return Err(QkdError::EntropyFailure(
+                    "KME returned fewer key bytes than requested".into(),
+                ));
+            }
+            out.extend_from_slice(&full[..take]);
             zeroize_slice(&mut full);
-            Ok(out)
-        } else {
-            Ok(full)
+            remaining -= take;
         }
+        Ok(out)
     }
 
     fn status(&self, peer_id: &str) -> QkdLinkStatus {
@@ -2390,11 +2434,11 @@ pub enum DiscoveredEntropySource {
         startup_report: HealthCheckReport,
         source: XorEntropyMixer<LinuxHwrngSource, OsEntropySource>,
     },
-    /// No healthy hardware QRNG was available; cleanly fell back to OS `/dev/urandom`.
+    /// No healthy hardware QRNG was available; cleanly fell back to health-gated OS `/dev/urandom` (L-08).
     OsFallback {
         attempted_paths: Vec<PathBuf>,
         reason: String,
-        source: OsEntropySource,
+        source: FailClosedEntropySource<OsEntropySource>,
     },
 }
 
@@ -2490,7 +2534,7 @@ pub fn discover_best_entropy_source_with_candidates(
     DiscoveredEntropySource::OsFallback {
         attempted_paths,
         reason,
-        source: OsEntropySource::new(),
+        source: FailClosedEntropySource::new(OsEntropySource::new()),
     }
 }
 
@@ -3067,16 +3111,25 @@ mod tests {
                 .is_ok()
         );
 
-        // PrivateOrLoopback accepts RFC 1918 / ULA / link-local, still rejects 1.1.1.1:8443.
+        // M-08: Plaintext PrivateOrLoopback to non-loopback LAN IP MUST fail closed unless an
+        // authenticated transport key is configured!
         assert!(
             Etsi014Config::new("10.0.0.5:8443", "slave-sae-01", "master-sae-01")
                 .with_link_policy(Etsi014LinkPolicy::PrivateOrLoopback)
+                .validate()
+                .is_err()
+        );
+        assert!(
+            Etsi014Config::new("10.0.0.5:8443", "slave-sae-01", "master-sae-01")
+                .with_link_policy(Etsi014LinkPolicy::PrivateOrLoopback)
+                .with_authenticated_transport_key([0x5Au8; 32])
                 .validate()
                 .is_ok()
         );
         assert!(
             Etsi014Config::new("[fc00::1]:8443", "slave-sae-01", "master-sae-01")
                 .with_link_policy(Etsi014LinkPolicy::PrivateOrLoopback)
+                .with_authenticated_transport_key([0x5Au8; 32])
                 .validate()
                 .is_ok()
         );

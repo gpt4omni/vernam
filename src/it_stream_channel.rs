@@ -1858,8 +1858,18 @@ impl Drop for ItStreamChannel {
     fn drop(&mut self) {
         zeroize_u128(&mut self.cw_r);
         zeroize_u128(&mut self.last_accepted_pad);
-        let zero = SpdzField8x::default();
-        self.cw_r_8x = zero;
+        // L-12: Volatile-zeroize all 8 SIMD copies of secret `cw_r` so LLVM cannot dead-store-eliminate!
+        for w in self
+            .cw_r_8x
+            .l0
+            .iter_mut()
+            .chain(self.cw_r_8x.l1.iter_mut())
+            .chain(self.cw_r_8x.l2.iter_mut())
+        {
+            // SAFETY: `w` is a valid mutable reference to an initialized `u64`.
+            unsafe { std::ptr::write_volatile(w, 0u64) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
         for entry in &mut self.active_segment_chain {
             zeroize_slice(entry);
         }

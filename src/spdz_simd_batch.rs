@@ -22,6 +22,7 @@
 //! Zero external crates.
 
 use std::fmt;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::ct_hardening::{ZeroizeU128Vec, ct_eq_u128, ct_nonzero_or_one};
@@ -569,11 +570,12 @@ impl SoaSpdzBatch {
 /// `tainted = true` and rejects all subsequent batch verifications until a fresh MAC key epoch.
 pub struct SpdzSimdBatchVerifier {
     party_alphas: ZeroizeU128Vec,
-    tainted: AtomicBool,
+    /// Shared epoch taint latch with the parent [`SpdzProtocolEngine`] (H-05).
+    tainted: Arc<AtomicBool>,
 }
 
 impl SpdzSimdBatchVerifier {
-    /// Construct from an active [`SpdzProtocolEngine`].
+    /// Construct from an active [`SpdzProtocolEngine`], sharing its atomic taint latch (H-05).
     pub fn from_engine(engine: &SpdzProtocolEngine) -> Self {
         let alphas: Vec<u128> = engine
             .party_keys()
@@ -582,7 +584,7 @@ impl SpdzSimdBatchVerifier {
             .collect();
         Self {
             party_alphas: ZeroizeU128Vec::new(alphas),
-            tainted: AtomicBool::new(engine.is_tainted()),
+            tainted: engine.tainted_flag(),
         }
     }
 
@@ -677,8 +679,20 @@ impl SpdzSimdBatchVerifier {
 
         let mut residual_sum = 0u128;
         for i in 0..n {
-            let sigma_i =
-                commit_scheme.verify_opening(session_id, i as u16, &commits[i], &openings[i])?;
+            // H-04: Taint shared SPDZ epoch immediately on Phase-2 opening mismatch after reveal begins.
+            let sigma_i = match commit_scheme.verify_opening(
+                session_id,
+                i as u16,
+                &commits[i],
+                &openings[i],
+            ) {
+                Ok(v) => v,
+                Err(cert) => {
+                    self.tainted.store(true, Ordering::Release);
+                    zeroize_u128(&mut residual_sum);
+                    return Err(cert);
+                }
+            };
             residual_sum = add_mod(residual_sum, sigma_i);
         }
 
@@ -1845,5 +1859,22 @@ mod tests {
         let verified = queue.flush_and_verify(901, &verifier, 7, &commit).unwrap();
         assert_eq!(verified, 1);
         assert_eq!(queue.pending_len(), 0);
+
+        // H-05 regression: tainting SpdzSimdBatchVerifier MUST immediately taint parent
+        // SpdzProtocolEngine (shared Arc<AtomicBool>), and vice versa!
+        let mut tampered_av = good_av.clone();
+        tampered_av.shares_mut()[0].value = add_mod(tampered_av.shares()[0].value, 1);
+        let bad_batch = SoaSpdzBatch::from_auth_values(&[tampered_av]).unwrap();
+        assert!(verifier.verify_soa_batch(902, &bad_batch, 7, &commit).is_err());
+        assert!(verifier.is_tainted());
+        assert!(
+            engine.is_tainted(),
+            "H-05: tainting SpdzSimdBatchVerifier must taint parent SpdzProtocolEngine!"
+        );
+        let fresh_verifier = SpdzSimdBatchVerifier::from_engine(&engine);
+        assert!(
+            fresh_verifier.is_tainted(),
+            "H-05: newly constructed verifier from tainted engine must fail closed!"
+        );
     }
 }

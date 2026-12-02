@@ -75,6 +75,7 @@ const USS_WAL_OP_BURN: u8 = 0xC1;
 const USS_WAL_RECORD_LEN: usize = 1 + 8 + 8 + 32; // op + slot_id + !slot_id + SHA3-256 record MAC
 
 const USS_STORE_MAGIC: &[u8; 8] = b"VRNMUV01";
+const USS_STORE_MAGIC_V2: &[u8; 8] = b"VRNMUV02";
 
 /// Errors returned by Pure-IT Unconditionally Secure One-Time Signatures (`ItUss`).
 #[derive(Debug)]
@@ -234,13 +235,15 @@ impl UssParams {
         })
     }
 
-    /// Returns `true` iff `(num_verifiers, collusion_threshold_k)` provides strictly positive
-    /// algebraic redundancy (`k + max_faults < num_verifiers`) required for transferable consensus
-    /// agreement against a dishonest signer (H-02). Always `false` for `full_dishonest_majority`
-    /// when `max_faults >= 1`.
+    /// Returns `true` iff `(num_verifiers, collusion_threshold_k)` prevents a dishonest signer
+    /// colluding with `max_faults` Byzantine verifiers from reaching a split BFT quorum of size
+    /// `Q = num_verifiers - max_faults` (requires `k + 2 * max_faults < num_verifiers`, H-01).
+    /// Always `false` for `full_dishonest_majority` when `max_faults >= 1`.
     #[inline]
     pub const fn is_consensus_transferable(&self, max_faults: usize) -> bool {
-        self.collusion_threshold_k.saturating_add(max_faults) < self.num_verifiers
+        self.collusion_threshold_k
+            .saturating_add(max_faults.saturating_mul(2))
+            < self.num_verifiers
     }
 
     /// Construct custom `(num_verifiers, collusion_threshold_k)` parameters with `k < num_verifiers`.
@@ -324,13 +327,17 @@ pub struct UssVerifierShare {
     /// Non-zero public evaluation coordinate `v_j in 1..=num_verifiers`.
     pub verifier_x: u64,
     pub params: UssParams,
+    /// Optional required `AuthTier` discriminant (`0` = unspecified, `1` = `ItUss`, `2` = `OtsHash`,
+    /// `3` = `HybridDual`, H-03). Persisted in the high byte of the 32-bit `num_verifiers` header
+    /// field so wire `BYTE_LEN` stays 200 bytes while preventing pre-first-spend downgrades!
+    required_auth_tier_u8: u8,
     /// `[A_0(v_j), A_1(v_j), ..., A_10(v_j)]` in `F_(2^127 - 1)`.
     evals: [u128; USS_NUM_POLYS],
 }
 
 impl UssVerifierShare {
     /// Serialized binary byte length of one `UssVerifierShare`:
-    /// `slot_id(8) + verifier_x(8) + num_verifiers(4) + degree_k(4) + 11 * 16 = 200` bytes.
+    /// `slot_id(8) + verifier_x(8) + (tier<<24 | num_verifiers)(4) + degree_k(4) + 11 * 16 = 200` bytes.
     pub const BYTE_LEN: usize = 8 + 8 + 4 + 4 + USS_NUM_POLYS * 16;
 
     /// Construct a validated verifier share from raw canonical evaluations.
@@ -340,11 +347,27 @@ impl UssVerifierShare {
         params: UssParams,
         evals: [u128; USS_NUM_POLYS],
     ) -> Result<Self, UssError> {
+        Self::from_raw_with_tier(slot_id, verifier_x, params, evals, 0)
+    }
+
+    /// Construct a validated verifier share carrying an explicit required `AuthTier` tag (H-03).
+    pub fn from_raw_with_tier(
+        slot_id: u64,
+        verifier_x: u64,
+        params: UssParams,
+        evals: [u128; USS_NUM_POLYS],
+        required_auth_tier_u8: u8,
+    ) -> Result<Self, UssError> {
         if verifier_x == 0 || (verifier_x as usize) > params.num_verifiers {
             return Err(UssError::InvalidVerifierPoint {
                 verifier_x,
                 max: params.num_verifiers,
             });
+        }
+        if required_auth_tier_u8 > 3 {
+            return Err(UssError::InvalidEncoding(format!(
+                "invalid required_auth_tier_u8 {required_auth_tier_u8}"
+            )));
         }
         if evals.iter().any(|&v| v >= PRIME_P) {
             return Err(UssError::NonCanonicalFieldElement);
@@ -353,8 +376,30 @@ impl UssVerifierShare {
             slot_id,
             verifier_x,
             params,
+            required_auth_tier_u8,
             evals,
         })
+    }
+
+    /// Return the required `AuthTier` discriminant if pinned on this share (`1..=3`, H-03).
+    #[inline]
+    pub fn required_auth_tier_u8(&self) -> Option<u8> {
+        if self.required_auth_tier_u8 == 0 {
+            None
+        } else {
+            Some(self.required_auth_tier_u8)
+        }
+    }
+
+    /// Tag this share with an explicit required `AuthTier` discriminant (`1..=3`, H-03).
+    pub fn set_required_auth_tier_u8(&mut self, tier_u8: u8) -> Result<(), UssError> {
+        if tier_u8 == 0 || tier_u8 > 3 {
+            return Err(UssError::InvalidEncoding(format!(
+                "invalid required_auth_tier_u8 {tier_u8}"
+            )));
+        }
+        self.required_auth_tier_u8 = tier_u8;
+        Ok(())
     }
 
     /// Borrow the private evaluation vector `[A_0(v_j), ..., A_L(v_j)]` (for testing/auditing).
@@ -401,12 +446,13 @@ impl UssVerifierShare {
         }
     }
 
-    /// Serialize this verifier share into canonical big-endian bytes.
+    /// Serialize this verifier share into canonical big-endian bytes (preserving `required_auth_tier_u8`, H-03).
     pub fn to_bytes(&self) -> [u8; Self::BYTE_LEN] {
         let mut out = [0u8; Self::BYTE_LEN];
         out[0..8].copy_from_slice(&self.slot_id.to_be_bytes());
         out[8..16].copy_from_slice(&self.verifier_x.to_be_bytes());
-        out[16..20].copy_from_slice(&(self.params.num_verifiers as u32).to_be_bytes());
+        let packed_nv = ((self.required_auth_tier_u8 as u32) << 24) | (self.params.num_verifiers as u32);
+        out[16..20].copy_from_slice(&packed_nv.to_be_bytes());
         out[20..24].copy_from_slice(&(self.params.collusion_threshold_k as u32).to_be_bytes());
         for (i, &v) in self.evals.iter().enumerate() {
             let off = 24 + i * 16;
@@ -426,7 +472,9 @@ impl UssVerifierShare {
         }
         let slot_id = u64::from_be_bytes(bytes[0..8].try_into().unwrap());
         let verifier_x = u64::from_be_bytes(bytes[8..16].try_into().unwrap());
-        let num_verifiers = u32::from_be_bytes(bytes[16..20].try_into().unwrap()) as usize;
+        let packed_nv = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
+        let required_auth_tier_u8 = (packed_nv >> 24) as u8;
+        let num_verifiers = (packed_nv & 0x00FF_FFFF) as usize;
         let degree_k = u32::from_be_bytes(bytes[20..24].try_into().unwrap()) as usize;
         let params = UssParams::new(num_verifiers, degree_k)?;
         let mut evals = [0u128; USS_NUM_POLYS];
@@ -434,7 +482,7 @@ impl UssVerifierShare {
             let off = 24 + i * 16;
             *dst = u128::from_be_bytes(bytes[off..off + 16].try_into().unwrap());
         }
-        Self::from_raw(slot_id, verifier_x, params, evals)
+        Self::from_raw_with_tier(slot_id, verifier_x, params, evals, required_auth_tier_u8)
     }
 }
 
@@ -649,6 +697,9 @@ pub struct UssVerifierKeyStore {
     verifier_x: u64,
     active_shares: BTreeMap<([u8; 32], u64), UssVerifierShare>,
     burned_slots: BTreeSet<([u8; 32], u64)>,
+    /// Per-account pinned `AuthTier` discriminant (`1` = `ItUss`, `2` = `OtsHash`,
+    /// `3` = `HybridDual`, H-03) persisted across restarts to block pre-first-spend downgrades.
+    required_tiers: BTreeMap<[u8; 32], u8>,
 }
 
 impl UssVerifierKeyStore {
@@ -664,6 +715,7 @@ impl UssVerifierKeyStore {
             verifier_x,
             active_shares: BTreeMap::new(),
             burned_slots: BTreeSet::new(),
+            required_tiers: BTreeMap::new(),
         })
     }
 
@@ -673,8 +725,59 @@ impl UssVerifierKeyStore {
         self.verifier_x
     }
 
+    /// Return the pinned `AuthTier` discriminant for `account_id`, if any (H-03).
+    #[inline]
+    pub fn required_auth_tier_u8(&self, account_id: [u8; 32]) -> Option<u8> {
+        self.required_tiers.get(&account_id).copied()
+    }
+
+    /// Pin a required `AuthTier` discriminant (`1..=3`) for `account_id` (H-03).
+    /// Once pinned to `HybridDual` (`3`), downgrading to a weaker tier fails closed.
+    pub fn set_required_auth_tier_u8(
+        &mut self,
+        account_id: [u8; 32],
+        tier_u8: u8,
+    ) -> Result<(), UssError> {
+        if tier_u8 == 0 || tier_u8 > 3 {
+            return Err(UssError::InvalidEncoding(format!(
+                "invalid required_auth_tier_u8 {tier_u8}"
+            )));
+        }
+        if let Some(&existing) = self.required_tiers.get(&account_id)
+            && existing == 3
+            && tier_u8 != 3
+        {
+            return Err(UssError::InvalidParams(
+                "cannot downgrade pinned HybridDual account in UssVerifierKeyStore".into(),
+            ));
+        }
+        self.required_tiers.insert(account_id, tier_u8);
+        Ok(())
+    }
+
+    /// Total number of distinct enrolled accounts (active, burned, or tier-pinned).
+    pub fn enrolled_account_count(&self) -> usize {
+        let mut accts = BTreeSet::new();
+        for &(acct, _) in self.active_shares.keys() {
+            accts.insert(acct);
+        }
+        for &(acct, _) in &self.burned_slots {
+            accts.insert(acct);
+        }
+        for &acct in self.required_tiers.keys() {
+            accts.insert(acct);
+        }
+        accts.len()
+    }
+
+    /// Total number of active unburned USS shares across all accounts.
+    #[inline]
+    pub fn active_slot_count(&self) -> usize {
+        self.active_shares.len()
+    }
+
     /// Install a user-provisioned verifier share for `account_id`, rejecting wrong `verifier_x`,
-    /// duplicates, or previously burned slots.
+    /// duplicates, tier downgrades, or previously burned slots.
     pub fn install_share(
         &mut self,
         account_id: [u8; 32],
@@ -692,6 +795,9 @@ impl UssVerifierKeyStore {
         }
         if self.active_shares.contains_key(&key) {
             return Err(UssError::DuplicateSlotId(share.slot_id));
+        }
+        if let Some(tier_u8) = share.required_auth_tier_u8() {
+            self.set_required_auth_tier_u8(account_id, tier_u8)?;
         }
         self.active_shares.insert(key, share);
         Ok(())
@@ -741,10 +847,11 @@ impl UssVerifierKeyStore {
             || self.burned_slots.iter().any(|(acct, _)| *acct == account_id)
     }
 
-    /// Serialize entire verifier store (active shares + burned set) for crash-safe persistence.
+    /// Serialize entire verifier store (active shares, burned set, and required AuthTiers) for
+    /// crash-safe persistence (H-03).
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        out.extend_from_slice(USS_STORE_MAGIC);
+        out.extend_from_slice(USS_STORE_MAGIC_V2);
         out.extend_from_slice(&self.verifier_x.to_be_bytes());
         out.extend_from_slice(&(self.active_shares.len() as u32).to_be_bytes());
         out.extend_from_slice(&(self.burned_slots.len() as u32).to_be_bytes());
@@ -756,21 +863,35 @@ impl UssVerifierKeyStore {
             out.extend_from_slice(&acct);
             out.extend_from_slice(&slot_id.to_be_bytes());
         }
+        out.extend_from_slice(&(self.required_tiers.len() as u32).to_be_bytes());
+        for (&acct, &tier_u8) in &self.required_tiers {
+            out.extend_from_slice(&acct);
+            out.push(tier_u8);
+        }
         out
     }
 
-    /// Restore verifier store from bytes produced by [`Self::to_bytes`].
+    /// Restore verifier store from bytes produced by [`Self::to_bytes`] (supports v2 with
+    /// `required_tiers` and legacy v1), strictly rejecting duplicates and active/burned overlap
+    /// (H-03, L-05).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, UssError> {
-        if bytes.len() < 24 || &bytes[0..8] != USS_STORE_MAGIC {
+        if bytes.len() < 24 {
             return Err(UssError::InvalidEncoding("invalid UssVerifierKeyStore header".into()));
         }
+        let is_v2 = if &bytes[0..8] == USS_STORE_MAGIC_V2 {
+            true
+        } else if &bytes[0..8] == USS_STORE_MAGIC {
+            false
+        } else {
+            return Err(UssError::InvalidEncoding("invalid UssVerifierKeyStore header".into()));
+        };
         let verifier_x = u64::from_be_bytes(bytes[8..16].try_into().unwrap());
         let active_count = u32::from_be_bytes(bytes[16..20].try_into().unwrap()) as usize;
         let burned_count = u32::from_be_bytes(bytes[20..24].try_into().unwrap()) as usize;
 
         let active_entry_len = 32 + UssVerifierShare::BYTE_LEN;
         let burned_entry_len = 32 + 8;
-        let expected_len = 24usize
+        let base_len = 24usize
             .checked_add(
                 active_count
                     .checked_mul(active_entry_len)
@@ -785,9 +906,15 @@ impl UssVerifierKeyStore {
                 )
             })
             .ok_or_else(|| UssError::InvalidEncoding("store size overflow".into()))?;
-        if bytes.len() != expected_len {
+        if is_v2 {
+            if bytes.len() < base_len + 4 {
+                return Err(UssError::InvalidEncoding(
+                    "truncated UssVerifierKeyStore v2 required_tiers header".into(),
+                ));
+            }
+        } else if bytes.len() != base_len {
             return Err(UssError::InvalidEncoding(format!(
-                "UssVerifierKeyStore len {} != expected {expected_len}",
+                "UssVerifierKeyStore len {} != expected {base_len}",
                 bytes.len()
             )));
         }
@@ -808,7 +935,47 @@ impl UssVerifierKeyStore {
             cursor += 32;
             let slot_id = u64::from_be_bytes(bytes[cursor..cursor + 8].try_into().unwrap());
             cursor += 8;
-            store.burned_slots.insert((acct, slot_id));
+            // L-05: Reject active/burned overlap and duplicate burned entries on decode!
+            if store.active_shares.contains_key(&(acct, slot_id)) {
+                return Err(UssError::InvalidEncoding(format!(
+                    "UssVerifierKeyStore slot {slot_id} present in both active_shares and burned_slots"
+                )));
+            }
+            if !store.burned_slots.insert((acct, slot_id)) {
+                return Err(UssError::InvalidEncoding(format!(
+                    "duplicate burned slot {slot_id} in UssVerifierKeyStore"
+                )));
+            }
+        }
+        if is_v2 {
+            let tier_count = u32::from_be_bytes(bytes[cursor..cursor + 4].try_into().unwrap()) as usize;
+            cursor += 4;
+            let expected_len = cursor
+                .checked_add(
+                    tier_count
+                        .checked_mul(33)
+                        .ok_or_else(|| UssError::InvalidEncoding("tier_count overflow".into()))?,
+                )
+                .ok_or_else(|| UssError::InvalidEncoding("store size overflow".into()))?;
+            if bytes.len() != expected_len {
+                return Err(UssError::InvalidEncoding(format!(
+                    "UssVerifierKeyStore v2 len {} != expected {expected_len}",
+                    bytes.len()
+                )));
+            }
+            let mut seen_tier_accts = BTreeSet::new();
+            for _ in 0..tier_count {
+                let mut acct = [0u8; 32];
+                acct.copy_from_slice(&bytes[cursor..cursor + 32]);
+                let tier_u8 = bytes[cursor + 32];
+                cursor += 33;
+                if !seen_tier_accts.insert(acct) {
+                    return Err(UssError::InvalidEncoding(
+                        "duplicate account in UssVerifierKeyStore required_tiers".into(),
+                    ));
+                }
+                store.set_required_auth_tier_u8(acct, tier_u8)?;
+            }
         }
         Ok(store)
     }
@@ -1957,5 +2124,11 @@ mod tests {
         let sig_dec = UssSignature::from_bytes(&sig_bytes).unwrap();
         assert_eq!(sig, sig_dec);
         share_dec.verify(&msg, &sig_dec).unwrap();
+
+        // H-01 regression: is_consensus_transferable must require k + 2f < N (rejecting N=4, f=1, k=2).
+        let split_vulnerable = UssParams::new(4, 2).unwrap();
+        assert!(!split_vulnerable.is_consensus_transferable(1));
+        let safe_transferable = UssParams::new(4, 1).unwrap();
+        assert!(safe_transferable.is_consensus_transferable(1));
     }
 }

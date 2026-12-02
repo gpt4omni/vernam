@@ -195,7 +195,11 @@ impl LockState {
         if !self.has_lock {
             return Err(BftSmError::NotLocked);
         }
-        if height != self.locked_height {
+        let expected_height = self
+            .committed_height
+            .checked_add(1)
+            .ok_or(BftSmError::InvalidHeightTransition)?;
+        if height != expected_height || height != self.locked_height {
             return Err(BftSmError::InvalidHeightTransition);
         }
         if view < self.locked_view {
@@ -258,6 +262,17 @@ mod tests {
         // H-12 regression: reject max_faults == 0 or under-parameterized max_faults < (N - 1)/3.
         let bad_zero_f = BftParams { committee_size: 10, max_faults: 0, threshold: 6 };
         assert!(!bad_zero_f.is_valid());
+
+        // L-04 regression: try_commit rejects non-contiguous locked_height != committed_height + 1.
+        let mut forged = LockState::genesis();
+        forged.has_lock = true;
+        forged.locked_height = 5;
+        forged.locked_view = 0;
+        forged.locked_tag = [9u8; 16];
+        assert_eq!(
+            forged.try_commit(5, 0, [9u8; 16], 3, p4),
+            Err(BftSmError::InvalidHeightTransition)
+        );
         assert!(!quorums_intersect_honestly(bad_zero_f, 6, 6));
         assert_eq!(
             sm.try_lock(2, 0, [3u8; 16], 6, bad_zero_f),

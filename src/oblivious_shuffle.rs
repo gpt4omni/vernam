@@ -443,14 +443,24 @@ impl BenesNetwork {
     /// Butterfly wire stride `2^(min(layer, 2*log2(N) - 2 - layer))` for `layer`.
     #[inline]
     pub fn layer_stride(&self, layer: usize) -> usize {
-        let d = layer.min((2 * self.log_n - 2) - layer);
+        let max_layer = 2 * self.log_n - 2;
+        assert!(
+            layer <= max_layer,
+            "BenesNetwork layer {layer} out of bounds (max {max_layer})"
+        );
+        let d = layer.min(max_layer - layer);
         1usize << d
     }
 
     /// Exact wire pair `(w0, w1)` switched by `switch_idx` in `layer`.
     #[inline]
     pub fn switch_wires(&self, layer: usize, switch_idx: usize) -> (usize, usize) {
-        let d = layer.min((2 * self.log_n - 2) - layer);
+        let max_layer = 2 * self.log_n - 2;
+        assert!(
+            layer <= max_layer,
+            "BenesNetwork layer {layer} out of bounds (max {max_layer})"
+        );
+        let d = layer.min(max_layer - layer);
         let stride = 1usize << d;
         let offset = switch_idx & (stride - 1);
         let a = switch_idx >> d;
@@ -1548,17 +1558,18 @@ pub struct ObliviousEpochMixer {
 }
 
 impl ObliviousEpochMixer {
-    /// Create a global epoch mixer for `size` slots (`N = 2^m >= 4`) and `num_hops` (`t >= 1`)
-    /// sequential dealer hops.
+    /// Create a global epoch mixer for `size` slots (`N = 2^m >= 4`) and `num_hops` (`t >= 2`)
+    /// independent sequential dealer hops (M-10: `num_hops == 1` exposes full permutation to a
+    /// single dealer and is rejected).
     pub fn new(size: usize, num_hops: usize) -> Result<Self, ObliviousShuffleError> {
         if size < 4 || !size.is_power_of_two() {
             return Err(ObliviousShuffleError::InvalidParameters(
                 "mixer size must be a power of 2 with N >= 4",
             ));
         }
-        if num_hops == 0 {
+        if num_hops < 2 {
             return Err(ObliviousShuffleError::InvalidParameters(
-                "num_hops must be >= 1",
+                "num_hops must be >= 2 for multi-dealer obliviousness",
             ));
         }
         Ok(Self { size, num_hops })
@@ -1584,6 +1595,8 @@ impl ObliviousEpochMixer {
     /// 3. Dealer `V_k` applies its permutation and re-shares `([w_bal], [w_tag])`.
     /// 4. Committee locally adds `([b_bal], [b_tag])` (zero online multiplications!).
     fn apply_hop_raw<F>(
+        epoch_id: u64,
+        hop_idx: usize,
         balances: &mut [Share4],
         tags: &mut [Share4],
         a0: &[Share4],
@@ -1603,14 +1616,25 @@ impl ObliviousEpochMixer {
         }
 
         // 1-2. Mask with offline uniform [a_k] and open masked vector exclusively to dealer V_k.
+        // M-10: Bind `(epoch_id, hop_idx, item_idx)` into commit-then-reveal domain tags!
         let mut masked0 = Vec::with_capacity(n);
         let mut masked1 = Vec::with_capacity(n);
+        let mut dom0 = [0u8; 32];
+        let mut dom1 = [0u8; 32];
+        dom0[..8].copy_from_slice(b"HOP_M0__");
+        dom1[..8].copy_from_slice(b"HOP_M1__");
+        dom0[8..16].copy_from_slice(&epoch_id.to_be_bytes());
+        dom1[8..16].copy_from_slice(&epoch_id.to_be_bytes());
+        dom0[16..24].copy_from_slice(&(hop_idx as u64).to_be_bytes());
+        dom1[16..24].copy_from_slice(&(hop_idx as u64).to_be_bytes());
         for i in 0..n {
+            dom0[24..32].copy_from_slice(&(i as u64).to_be_bytes());
+            dom1[24..32].copy_from_slice(&(i as u64).to_be_bytes());
             let mut d0 = share4_sub(&balances[i], &a0[i]);
             let mut d1 = share4_sub(&tags[i], &a1[i]);
             // H-18: Enforce 2-phase commit-then-reveal opening to block rushing-validator forgery.
-            let m0 = commit_then_reveal_share4(b"HOP_MASK0_OPEN", &d0)?;
-            let m1 = commit_then_reveal_share4(b"HOP_MASK1_OPEN", &d1)?;
+            let m0 = commit_then_reveal_share4(&dom0, &d0)?;
+            let m1 = commit_then_reveal_share4(&dom1, &d1)?;
             zeroize_share4_nofence(&mut d0);
             zeroize_share4_nofence(&mut d1);
             masked0.push(m0);
@@ -1655,10 +1679,24 @@ impl ObliviousEpochMixer {
         dealers: &[DealerShuffleSecret],
         bank: &mut TurboBeaverBank,
     ) -> Result<(), ObliviousShuffleError> {
-        if dealers.len() != self.num_hops {
+        if dealers.len() != self.num_hops || correlations.len() != self.num_hops {
             return Err(ObliviousShuffleError::InvalidParameters(
-                "dealer count does not match num_hops",
+                "dealer or correlation count does not match num_hops",
             ));
+        }
+        // M-10: Enforce pairwise distinct dealer_ids across hops and exact dealer_id alignment!
+        let mut seen_dealers = std::collections::BTreeSet::new();
+        for (corr, dealer) in correlations.iter().zip(dealers.iter()) {
+            if dealer.dealer_id() != corr.dealer_id() {
+                return Err(ObliviousShuffleError::InvalidParameters(
+                    "dealer_id mismatch between forward correlation and dealer secret",
+                ));
+            }
+            if !seen_dealers.insert(dealer.dealer_id()) {
+                return Err(ObliviousShuffleError::InvalidParameters(
+                    "duplicate dealer_id across shuffle hops",
+                ));
+            }
         }
         let mut fns: Vec<Box<dyn FnOnce(&[u128], &[u128]) -> Result<(Vec<u128>, Vec<u128>), ObliviousShuffleError> + '_>> =
             Vec::with_capacity(self.num_hops);
@@ -1697,10 +1735,17 @@ impl ObliviousEpochMixer {
                 "correlations and dealer_fns must match num_hops",
             ));
         }
+        // M-10: Enforce pairwise distinct correlation dealer_ids across hops.
+        let mut seen_corr_dealers = std::collections::BTreeSet::new();
         for corr in &correlations {
             if corr.len() != self.size {
                 return Err(ObliviousShuffleError::InvalidParameters(
                     "correlation length does not match mixer size",
+                ));
+            }
+            if !seen_corr_dealers.insert(corr.dealer_id()) {
+                return Err(ObliviousShuffleError::InvalidParameters(
+                    "duplicate dealer_id across forward correlations",
                 ));
             }
         }
@@ -1712,8 +1757,13 @@ impl ObliviousEpochMixer {
         let mut staged_bal = state.balances.clone();
         let mut staged_tag = state.mac_tags.clone();
 
-        for (corr, dealer_fn) in correlations.into_iter().zip(dealer_fns.into_iter()) {
+        let shuffle_epoch_id = random_nonzero_challenge() as u64;
+        for (hop_idx, (corr, dealer_fn)) in
+            correlations.into_iter().zip(dealer_fns.into_iter()).enumerate()
+        {
             let hop_res = Self::apply_hop_raw(
+                shuffle_epoch_id,
+                hop_idx,
                 &mut staged_bal,
                 &mut staged_tag,
                 &corr.a_bal,
@@ -1777,8 +1827,9 @@ impl ObliviousEpochMixer {
                 "inverse_correlations and dealers must match num_hops",
             ));
         }
-        // M-07: Validate every correlation length, dealer length, dealer_id alignment, and
-        // non-zero mac_key BEFORE popping single-use Beaver triples from `bank`!
+        // M-07 / M-10: Validate every correlation length, dealer length, dealer_id alignment,
+        // pairwise distinct dealer_ids, and non-zero mac_key BEFORE popping single-use Beaver triples!
+        let mut seen_dealers = std::collections::BTreeSet::new();
         for (corr, dealer) in inverse_correlations.iter().zip(dealers.iter()) {
             if corr.len() != self.size {
                 return Err(ObliviousShuffleError::InvalidParameters(
@@ -1793,6 +1844,11 @@ impl ObliviousEpochMixer {
             if dealer.dealer_id() != corr.dealer_id() {
                 return Err(ObliviousShuffleError::InvalidParameters(
                     "dealer_id mismatch between inverse correlation and dealer secret",
+                ));
+            }
+            if !seen_dealers.insert(dealer.dealer_id()) {
+                return Err(ObliviousShuffleError::InvalidParameters(
+                    "duplicate dealer_id across inverse shuffle hops",
                 ));
             }
         }
@@ -1812,8 +1868,16 @@ impl ObliviousEpochMixer {
         }
 
         // Apply inverse permutations in REVERSE dealer order: k = t-1, t-2, ..., 0.
-        for (corr, dealer) in inverse_correlations.into_iter().zip(dealers.iter()).rev() {
+        let slot_map_epoch_id = random_nonzero_challenge() as u64;
+        for (hop_idx, (corr, dealer)) in inverse_correlations
+            .into_iter()
+            .zip(dealers.iter())
+            .rev()
+            .enumerate()
+        {
             let hop_res = Self::apply_hop_raw(
+                slot_map_epoch_id,
+                hop_idx,
                 &mut pos,
                 &mut pos_tags,
                 &corr.a_pos,
@@ -2162,18 +2226,30 @@ mod tests {
         let gamma = random_nonzero_challenge();
         assert!(state.verify_all_slots_spdz_mac(1, gamma).is_ok());
 
-        // Permute balances honestly (simulating a valid oblivious shuffle).
+        // H-15 regression: single-dealer shuffle and non-monotonic epoch_session_id MUST be rejected!
+        let dealers = vec![
+            DealerShuffleSecret::random(0, balances.len()).unwrap(),
+            DealerShuffleSecret::random(1, balances.len()).unwrap(),
+        ];
+        assert!(state.execute_oblivious_multi_dealer_shuffle(1, &dealers[..1]).is_err());
+        assert!(state.execute_oblivious_multi_dealer_shuffle(0, &dealers).is_err());
+        // M-10 regression: ObliviousEpochMixer::new rejects num_hops == 1!
+        assert!(ObliviousEpochMixer::new(8, 1).is_err());
+
+        // Multi-dealer oblivious Benes shuffle across 2 independent dealers re-randomizes shares!
         let pre_party0: Vec<u128> = state.balances().iter().map(|b| b.shares()[0].value).collect();
-        let perm = [3usize, 7, 1, 5, 0, 6, 2, 4];
-        state.apply_authenticated_permutation(&perm).unwrap();
+        state
+            .execute_oblivious_multi_dealer_shuffle(1, &dealers)
+            .unwrap();
+        // Replaying epoch_session_id == 1 MUST fail closed!
+        assert!(
+            state
+                .execute_oblivious_multi_dealer_shuffle(1, &dealers)
+                .is_err()
+        );
         let post_party0: Vec<u128> = state.balances().iter().map(|b| b.shares()[0].value).collect();
-        // C-14 regression: shares MUST be re-randomized so passive validator cannot match old_share[src] == new_share[dst]!
-        for (src, &dst) in perm.iter().enumerate() {
-            assert_ne!(
-                pre_party0[src], post_party0[dst],
-                "C-14 regression: permutation leaked unchanged share at src={src} -> dst={dst}"
-            );
-        }
+        // C-14 / H-15 regression: shares MUST be re-randomized so no passive validator links slots!
+        assert!(pre_party0.iter().zip(post_party0.iter()).any(|(a, b)| a != b));
         assert!(state.verify_all_slots_spdz_mac(2, gamma).is_ok());
 
         // C-14 regression: cloning richest slot over another slot (N*x inflation) MUST abort!
@@ -2245,6 +2321,8 @@ pub struct FullThresholdAuthenticatedState {
     balances: Vec<crate::spdz_mpc::AuthValue>,
     /// Committed original authenticated multiset used to enforce bijection / zero-cloning conservation (C-14).
     reference_balances: Vec<crate::spdz_mpc::AuthValue>,
+    /// Monotonic epoch session counter ensuring unique per-hop SPDZ session IDs (H-15).
+    last_epoch_session_id: u64,
 }
 
 impl FullThresholdAuthenticatedState {
@@ -2278,6 +2356,7 @@ impl FullThresholdAuthenticatedState {
             engine,
             balances: auth_bals,
             reference_balances,
+            last_epoch_session_id: 0,
         })
     }
 
@@ -2355,46 +2434,146 @@ impl FullThresholdAuthenticatedState {
         Ok(())
     }
 
-    /// Apply a bijective permutation `perm` across all authenticated SPDZ balance slots with
-    /// mandatory full-threshold PSS share re-randomization (`authenticated_pss_refresh`) AND
-    /// zero-leak multiset bijection proof (C-14: zero passive permutation leak, zero slot cloning).
-    pub fn apply_authenticated_permutation(
+    /// Execute a genuinely oblivious multi-dealer Beneš mask-correlation shuffle over all
+    /// SPDZ-authenticated `AuthValue` balance slots with monotonic `epoch_session_id` (H-15).
+    ///
+    /// - Strictly requires `dealers.len() >= 2` with pairwise distinct `dealer_id`s so NO single
+    ///   party ever knows the composed permutation `Pi = pi_t o ... o pi_1`.
+    /// - Each hop masks `[cur_i] - [a_i]` with fresh uniform SPDZ-authenticated masks `[a_i]`,
+    ///   opens ONLY the OTP-masked vector to dealer `V_k` (`0` bits leaked), applies `V_k`'s
+    ///   private Beneš switching network, re-shares, adds permuted `[b_i] = [pi_k(a_i)]`, and
+    ///   executes `authenticated_pss_refresh` under a unique monotonic session ID.
+    /// - Verifies zero-leak multiset bijection conservation before committing `self.balances`.
+    pub fn execute_oblivious_multi_dealer_shuffle(
         &mut self,
-        perm: &[usize],
+        epoch_session_id: u64,
+        dealers: &[DealerShuffleSecret],
     ) -> Result<(), ObliviousShuffleError> {
-        let _inv = validate_and_invert_permutation(perm)?;
-        if perm.len() != self.balances.len() {
-            return Err(ObliviousShuffleError::InvalidPermutation(
-                "permutation length mismatch",
+        if self.engine.is_tainted() {
+            return Err(ObliviousShuffleError::SpdzMacCheckFailed);
+        }
+        if epoch_session_id == 0 || epoch_session_id <= self.last_epoch_session_id {
+            return Err(ObliviousShuffleError::InvalidParameters(
+                "epoch_session_id must be strictly monotonic and non-zero",
             ));
         }
-        let mut next = vec![self.balances[0].clone(); perm.len()];
-        for (src, &dst) in perm.iter().enumerate() {
-            next[dst] = self.balances[src].clone();
+        if dealers.len() < 2 {
+            return Err(ObliviousShuffleError::InvalidParameters(
+                "full-threshold oblivious shuffle requires >= 2 independent dealers",
+            ));
         }
-        let commit = crate::spdz_mpc::ItCwCommitmentScheme::new_random();
-        // C-14: Re-randomize every share via authenticated PSS refresh so no passive validator can
-        // link old_share[src] == new_share[dst]!
-        let (vd, md) = self
-            .engine
-            .generate_honest_pss_deltas(next.len())
-            .map_err(|_| ObliviousShuffleError::SpdzMacCheckFailed)?;
-        let rands: Vec<u128> = (0..self.engine.num_parties())
-            .map(|_| random_field_elem())
-            .collect();
-        let refresh_gamma = ct_nonzero_or_one(
-            self.engine
-                .joint_coin_flip(0x5053_5301, &rands, &commit)
-                .map_err(|_| ObliviousShuffleError::SpdzMacCheckFailed)?,
-        );
-        self.engine
-            .authenticated_pss_refresh(0x5053_5302, &mut next, &vd, &md, refresh_gamma, &commit)
-            .map_err(|_| ObliviousShuffleError::SpdzMacCheckFailed)?;
+        let n = self.balances.len();
+        let mut seen_dealers = std::collections::BTreeSet::new();
+        for d in dealers {
+            if d.len() != n {
+                return Err(ObliviousShuffleError::InvalidPermutation(
+                    "dealer permutation length mismatch",
+                ));
+            }
+            if !seen_dealers.insert(d.dealer_id()) {
+                return Err(ObliviousShuffleError::InvalidParameters(
+                    "duplicate dealer_id in full-threshold oblivious shuffle",
+                ));
+            }
+        }
 
-        // C-14: Verify multiset conservation against current state before committing!
-        Self::verify_multiset_bijection(&self.engine, 0x5053_5310, &self.balances, &next, &commit)?;
+        let commit = crate::spdz_mpc::ItCwCommitmentScheme::new_random();
+        let mut next = self.balances.clone();
+        let base_sid = epoch_session_id.wrapping_mul(0x0001_0000);
+
+        for (hop_idx, dealer) in dealers.iter().enumerate() {
+            let hop_sid = base_sid.wrapping_add((hop_idx as u64).wrapping_mul(0x0100));
+            // 1. Sample uniform SPDZ-authenticated mask vector `[a_k]` and its permuted image
+            //    `[b_k] = [pi_k(a_k)]`.
+            let mut a_plain: Vec<u128> = (0..n).map(|_| random_field_elem()).collect();
+            let mut b_plain = dealer.apply_forward_plaintext(&a_plain)?;
+            let mut a_auth = Vec::with_capacity(n);
+            let mut b_auth = Vec::with_capacity(n);
+            for i in 0..n {
+                a_auth.push(
+                    self.engine
+                        .deal_secret(a_plain[i])
+                        .map_err(|_| ObliviousShuffleError::SpdzMacCheckFailed)?,
+                );
+                b_auth.push(
+                    self.engine
+                        .deal_secret(b_plain[i])
+                        .map_err(|_| ObliviousShuffleError::SpdzMacCheckFailed)?,
+                );
+            }
+            zeroize_u128_slice(&mut a_plain);
+            zeroize_u128_slice(&mut b_plain);
+
+            // 2. Locally subtract `[a_k]` and SPDZ-MAC-checked open OTP-masked vector to dealer V_k.
+            let mut masked_auth = Vec::with_capacity(n);
+            for i in 0..n {
+                masked_auth.push(
+                    next[i]
+                        .sub(&a_auth[i])
+                        .map_err(|_| ObliviousShuffleError::SpdzMacCheckFailed)?,
+                );
+            }
+            let masked_refs: Vec<&crate::spdz_mpc::AuthValue> = masked_auth.iter().collect();
+            let open_gamma = random_nonzero_challenge();
+            let mut masked_open = self
+                .engine
+                .open_batch_and_mac_check(hop_sid.wrapping_add(1), &masked_refs, open_gamma, &commit)
+                .map_err(|_| ObliviousShuffleError::SpdzMacCheckFailed)?;
+
+            // 3. Dealer V_k applies its private Beneš network to the OTP-masked vector and re-shares.
+            let mut permuted_masked = dealer.apply_forward_plaintext(&masked_open)?;
+            zeroize_u128_slice(&mut masked_open);
+            let mut reshared = Vec::with_capacity(n);
+            for &val in &permuted_masked {
+                reshared.push(
+                    self.engine
+                        .deal_secret(val)
+                        .map_err(|_| ObliviousShuffleError::SpdzMacCheckFailed)?,
+                );
+            }
+            zeroize_u128_slice(&mut permuted_masked);
+
+            // 4. Committee locally adds `[b_k]` and executes full-threshold PSS share refresh!
+            for i in 0..n {
+                next[i] = reshared[i]
+                    .add(&b_auth[i])
+                    .map_err(|_| ObliviousShuffleError::SpdzMacCheckFailed)?;
+            }
+            let (vd, md) = self
+                .engine
+                .generate_honest_pss_deltas(n)
+                .map_err(|_| ObliviousShuffleError::SpdzMacCheckFailed)?;
+            let rands: Vec<u128> = (0..self.engine.num_parties())
+                .map(|_| random_field_elem())
+                .collect();
+            let refresh_gamma = ct_nonzero_or_one(
+                self.engine
+                    .joint_coin_flip(hop_sid.wrapping_add(2), &rands, &commit)
+                    .map_err(|_| ObliviousShuffleError::SpdzMacCheckFailed)?,
+            );
+            self.engine
+                .authenticated_pss_refresh(
+                    hop_sid.wrapping_add(3),
+                    &mut next,
+                    &vd,
+                    &md,
+                    refresh_gamma,
+                    &commit,
+                )
+                .map_err(|_| ObliviousShuffleError::SpdzMacCheckFailed)?;
+        }
+
+        // 5. Verify zero-leak multiset bijection conservation under unique epoch session ID!
+        Self::verify_multiset_bijection(
+            &self.engine,
+            base_sid.wrapping_add(0xF000),
+            &self.balances,
+            &next,
+            &commit,
+        )?;
 
         self.balances = next;
+        self.last_epoch_session_id = epoch_session_id;
         Ok(())
     }
 
@@ -2467,8 +2646,9 @@ impl FullThresholdAuthenticatedState {
         Ok(())
     }
 
-    /// Mutate one party's share of `slot` (for adversarial tamper tests).
-    pub fn tamper_slot_party_value(&mut self, slot: usize, party_id: usize, delta: u128) {
+    /// Mutate one party's share of `slot` (test-only adversarial helper, M-11).
+    #[cfg(test)]
+    fn tamper_slot_party_value(&mut self, slot: usize, party_id: usize, delta: u128) {
         if let Some(bal) = self.balances.get_mut(slot)
             && let Some(s) = bal.shares_mut().get_mut(party_id)
         {

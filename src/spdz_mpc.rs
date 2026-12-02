@@ -39,6 +39,7 @@
 //! real value.
 
 use std::fmt;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::ct_hardening::ct_nonzero_or_one;
@@ -948,7 +949,7 @@ pub fn split_additive_raw(secret: u128, n: usize) -> Result<Vec<u128>, SpdzError
 pub struct SpdzProtocolEngine {
     config: SpdzCommitteeConfig,
     party_keys: Vec<SpdzPartyKey>,
-    tainted: AtomicBool,
+    tainted: Arc<AtomicBool>,
 }
 
 impl fmt::Debug for SpdzProtocolEngine {
@@ -979,7 +980,7 @@ impl SpdzProtocolEngine {
         Ok(Self {
             config,
             party_keys,
-            tainted: AtomicBool::new(false),
+            tainted: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -1005,7 +1006,7 @@ impl SpdzProtocolEngine {
         Ok(Self {
             config,
             party_keys,
-            tainted: AtomicBool::new(false),
+            tainted: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -1020,6 +1021,12 @@ impl SpdzProtocolEngine {
     #[inline]
     pub fn mark_tainted(&self) {
         self.tainted.store(true, Ordering::Release);
+    }
+
+    /// Share the underlying epoch taint latch with companion verifiers (H-05).
+    #[inline]
+    pub(crate) fn tainted_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.tainted)
     }
 
     #[inline]
@@ -1226,10 +1233,23 @@ impl SpdzProtocolEngine {
         }
 
         // 3. Phase 2 (Reveal & Verify): verify every commitment opening and sum `sigma_i == 0`.
+        // H-04: ANY Phase-2 opening failure AFTER honest parties have revealed `sigma_0` MUST
+        // permanently taint this SPDZ MAC key epoch BEFORE returning `Err(cert)`.
         let mut residual_sum = 0u128;
         for i in 0..n {
-            let sigma_i =
-                commit_scheme.verify_opening(session_id, i as u16, &commits[i], &openings[i])?;
+            let sigma_i = match commit_scheme.verify_opening(
+                session_id,
+                i as u16,
+                &commits[i],
+                &openings[i],
+            ) {
+                Ok(v) => v,
+                Err(cert) => {
+                    self.mark_tainted();
+                    zeroize_u128(&mut residual_sum);
+                    return Err(cert);
+                }
+            };
             residual_sum = add_mod(residual_sum, sigma_i);
         }
 
@@ -1385,8 +1405,20 @@ impl SpdzProtocolEngine {
 
         let mut residual_sum = 0u128;
         for i in 0..n {
-            let sigma_i =
-                commit_scheme.verify_opening(session_id, i as u16, &commits[i], &openings[i])?;
+            // H-04: Taint epoch immediately on any Phase-2 opening mismatch after reveal begins.
+            let sigma_i = match commit_scheme.verify_opening(
+                session_id,
+                i as u16,
+                &commits[i],
+                &openings[i],
+            ) {
+                Ok(v) => v,
+                Err(cert) => {
+                    self.mark_tainted();
+                    zeroize_u128(&mut residual_sum);
+                    return Err(cert);
+                }
+            };
             residual_sum = add_mod(residual_sum, sigma_i);
         }
         drop(combined_macs);
@@ -1736,10 +1768,15 @@ impl SpdzProtocolEngine {
     ///
     /// All `3*W + 2` checks are folded into ONE blinded `[rho] * [Z]` Schwartz-Zippel RLC and
     /// verified via commit-then-reveal SPDZ MAC check. On ANY failure, balances are untouched.
+    /// Execute a verified SPDZ shielded transfer on epoch-bound balance slots carrying additive
+    /// epoch offset `epoch_offset = beta_e` (closing M-05: ratcheted slots `B + beta_e` remain
+    /// spendable while verifying `0 <= v, B_sender - v, B_recipient + v < 2^W` on logical balances
+    /// and preserving `+ beta_e` on the updated slots!).
     #[allow(clippy::too_many_arguments)]
-    pub fn execute_verified_transfer<C: SpdzCommitmentScheme>(
+    pub fn execute_verified_epoch_bound_transfer<C: SpdzCommitmentScheme>(
         &self,
         session_id: u64,
+        epoch_offset: u128,
         sender_bal: &mut AuthValue,
         recipient_bal: &mut AuthValue,
         v_bits: &[AuthValue],
@@ -1750,6 +1787,7 @@ impl SpdzProtocolEngine {
         gamma: u128,
         commit_scheme: &C,
     ) -> Result<(), SpdzError> {
+        self.ensure_not_tainted(session_id)?;
         let w = self.config.range_bits;
         if v_bits.len() != w || sender_rem_bits.len() != w || recip_new_bits.len() != w {
             return Err(SpdzError::InvalidParameters("bit vector length != range_bits"));
@@ -1763,6 +1801,9 @@ impl SpdzProtocolEngine {
         }
         if gamma == 0 || gamma >= PRIME_P {
             return Err(SpdzError::InvalidParameters("gamma must be in [1, PRIME_P)"));
+        }
+        if epoch_offset >= PRIME_P {
+            return Err(SpdzError::FieldElementOutOfRange);
         }
 
         let mut residuals = Vec::with_capacity(3 * w + 2);
@@ -1781,11 +1822,24 @@ impl SpdzProtocolEngine {
         let sender_rem = self.compose_bits(sender_rem_bits)?;
         let recip_new = self.compose_bits(recip_new_bits)?;
 
+        // M-05: Subtract epoch-binding offset `beta_e` before checking logical range & conservation,
+        // while keeping the updated stored slots shifted by `+ beta_e`.
+        let sender_logical = if epoch_offset == 0 {
+            sender_bal.clone()
+        } else {
+            sender_bal.sub_const(epoch_offset, &self.party_keys)?
+        };
+        let recip_logical = if epoch_offset == 0 {
+            recipient_bal.clone()
+        } else {
+            recipient_bal.sub_const(epoch_offset, &self.party_keys)?
+        };
+
         // Conservation checks: (B_sender - v - sender_rem == 0) and (B_recipient + v - recip_new == 0).
-        let expected_sender_new = sender_bal.sub(&v)?;
-        residuals.push(expected_sender_new.sub(&sender_rem)?);
-        let expected_recip_new = recipient_bal.add(&v)?;
-        residuals.push(expected_recip_new.sub(&recip_new)?);
+        let expected_sender_logical_new = sender_logical.sub(&v)?;
+        residuals.push(expected_sender_logical_new.sub(&sender_rem)?);
+        let expected_recip_logical_new = recip_logical.add(&v)?;
+        residuals.push(expected_recip_logical_new.sub(&recip_new)?);
 
         // C-04: Sample a fresh post-input commit-then-reveal `joint_gamma` AFTER all input
         // bits and bool-check residuals are fixed so a prover knowing caller-supplied `gamma`
@@ -1828,9 +1882,39 @@ impl SpdzProtocolEngine {
             .into());
         }
 
-        *sender_bal = expected_sender_new;
-        *recipient_bal = expected_recip_new;
+        // Preserve epoch offset on stored slots: `(B_s + beta_e) - v` and `(B_r + beta_e) + v`.
+        *sender_bal = sender_bal.sub(&v)?;
+        *recipient_bal = recipient_bal.add(&v)?;
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_verified_transfer<C: SpdzCommitmentScheme>(
+        &self,
+        session_id: u64,
+        sender_bal: &mut AuthValue,
+        recipient_bal: &mut AuthValue,
+        v_bits: &[AuthValue],
+        sender_rem_bits: &[AuthValue],
+        recip_new_bits: &[AuthValue],
+        squares: Vec<AuthBeaverSquare>,
+        blind_triple: AuthBeaverTriple,
+        gamma: u128,
+        commit_scheme: &C,
+    ) -> Result<(), SpdzError> {
+        self.execute_verified_epoch_bound_transfer(
+            session_id,
+            0,
+            sender_bal,
+            recipient_bal,
+            v_bits,
+            sender_rem_bits,
+            recip_new_bits,
+            squares,
+            blind_triple,
+            gamma,
+            commit_scheme,
+        )
     }
 }
 
@@ -2177,5 +2261,48 @@ mod tests {
         let sum1 = slots[1].shares().iter().fold(0u128, |a, s| add_mod(a, s.value));
         assert_eq!(sum0, 1000);
         assert_eq!(sum1, 2000);
+    }
+
+    #[test]
+    fn test_h04_phase2_opening_mismatch_taints_spdz_epoch() {
+        struct FailParty1Commit(ItCwCommitmentScheme);
+        impl SpdzCommitmentScheme for FailParty1Commit {
+            type Commitment = <ItCwCommitmentScheme as SpdzCommitmentScheme>::Commitment;
+            type Opening = <ItCwCommitmentScheme as SpdzCommitmentScheme>::Opening;
+            fn commit(&self, session_id: u64, party_id: u16, value: u128) -> (Self::Commitment, Self::Opening) {
+                self.0.commit(session_id, party_id, value)
+            }
+            fn verify_opening(
+                &self,
+                session_id: u64,
+                party_id: u16,
+                commitment: &Self::Commitment,
+                opening: &Self::Opening,
+            ) -> Result<u128, BlameCertificate> {
+                if party_id == 1 {
+                    return Err(BlameCertificate::new(
+                        session_id,
+                        Some(1),
+                        None,
+                        CheaterReason::CommitmentOpeningMismatch,
+                        Vec::new(),
+                    ));
+                }
+                self.0.verify_opening(session_id, party_id, commitment, opening)
+            }
+        }
+
+        let cfg = SpdzCommitteeConfig::new(4, 16).unwrap();
+        let engine = SpdzProtocolEngine::new(cfg).unwrap();
+        let val = engine.deal_secret(42).unwrap();
+        let bad_commit = FailParty1Commit(ItCwCommitmentScheme::new_random());
+        let err = engine.open_and_mac_check(700, &val, &bad_commit).unwrap_err();
+        assert_eq!(err.reason, CheaterReason::CommitmentOpeningMismatch);
+        assert!(
+            engine.is_tainted(),
+            "H-04: Phase-2 opening mismatch after Party 0 reveal MUST taint SPDZ epoch!"
+        );
+        let good_commit = ItCwCommitmentScheme::new_random();
+        assert!(engine.open_and_mac_check(701, &val, &good_commit).is_err());
     }
 }

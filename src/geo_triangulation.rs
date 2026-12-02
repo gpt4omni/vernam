@@ -34,9 +34,9 @@ pub const SPEED_OF_LIGHT_VACUUM_KM_PER_S: f64 = 299_792.458;
 /// Refractive index of standard single-mode silica optical fiber (`n ~= 1.468`).
 pub const SILICA_FIBER_REFRACTIVE_INDEX: f64 = 1.468;
 
-/// Default maximum RTT to a local Voronoi cell anchor (`15 ms = 15,000 us`),
-/// defeating artificial delay spoofing from remote datacenters.
-pub const DEFAULT_LOCAL_CELL_MAX_RTT_US: u64 = 15_000;
+/// Default maximum RTT to a local Voronoi cell anchor (`5 ms = 5,000 us`, ~510 km fiber radius),
+/// matching `DEFAULT_MIN_ANCHOR_SEPARATION_KM` (500 km) and defeating multi-cell Voronoi spoofing (H-14).
+pub const DEFAULT_LOCAL_CELL_MAX_RTT_US: u64 = 5_000;
 
 /// Default maximum silica-fiber routing stretch multiplier (`2.5x` great-circle fiber RTT).
 pub const DEFAULT_MAX_FIBER_STRETCH: f64 = 2.5;
@@ -1016,10 +1016,58 @@ impl GeoTriangulationVerifier {
         })
     }
 
-    /// M-06: Verify a candidate's [`TriangulationAttestation`] against the FULL canonical
-    /// `anchor_registry` across ALL deployed Voronoi cells, preventing self-selected anchor
-    /// omission spoofing (e.g., a node in London omitting London's anchor to claim Frankfurt's
-    /// Voronoi cell) and preventing anchor coordinate/cell tampering!
+    /// H-14: Deterministically select the mandatory challenge anchor IDs from `anchor_registry`
+    /// for a candidate claiming `claimed_cell_id`: at least one anchor in `claimed_cell_id` PLUS
+    /// the nearest neighboring cell's anchor (defeating self-selected anchor omission spoofing!).
+    pub fn required_challenge_anchor_ids(
+        &self,
+        claimed_cell_id: u16,
+        anchor_registry: &[RegisteredGeoAnchor],
+    ) -> Result<Vec<u64>, TriangulationError> {
+        let local_anchors: Vec<&RegisteredGeoAnchor> = anchor_registry
+            .iter()
+            .filter(|a| a.cell_id == claimed_cell_id)
+            .collect();
+        let Some(primary_local) = local_anchors.first() else {
+            return Err(TriangulationError::LocalVoronoiRttExceeded {
+                claimed_cell_id,
+                best_local_rtt_us: None,
+                max_local_rtt_us: self.local_cell_max_rtt_us,
+            });
+        };
+        let local_lat = deg_to_microdeg(primary_local.lat_deg);
+        let local_lon = deg_to_microdeg(primary_local.lon_deg);
+        let mut required = vec![primary_local.anchor_id];
+
+        let mut nearest_neighbor: Option<(u64, u64)> = None;
+        for a in anchor_registry {
+            if a.cell_id == claimed_cell_id {
+                continue;
+            }
+            let d = geodesic_distance_meters_deterministic(
+                local_lat,
+                local_lon,
+                deg_to_microdeg(a.lat_deg),
+                deg_to_microdeg(a.lon_deg),
+            );
+            match nearest_neighbor {
+                Some((_, best)) if best <= d => {}
+                _ => nearest_neighbor = Some((a.anchor_id, d)),
+            }
+        }
+        if let Some((neighbor_id, _)) = nearest_neighbor {
+            required.push(neighbor_id);
+        }
+        Ok(required)
+    }
+
+    /// M-06 / H-14: Verify a candidate's [`TriangulationAttestation`] against the FULL canonical
+    /// `anchor_registry` across ALL deployed Voronoi cells, enforcing:
+    /// 1. All submitted anchor IDs, cells, and coordinates match `anchor_registry`,
+    /// 2. Mandatory inclusion of the nearest neighboring cell's anchor from `anchor_registry`
+    ///    (no self-selected anchor omission!),
+    /// 3. Both coordinate-based global Voronoi membership AND RTT-based Voronoi dominance
+    ///    (`best_local_rtt_us <= best_neighbor_rtt_us`, defeating single-datacenter multi-cell Sybils!).
     pub fn verify_attestation_against_registry(
         &self,
         attestation: &TriangulationAttestation,
@@ -1041,6 +1089,9 @@ impl GeoTriangulationVerifier {
             validate_geo_coords(a.lat_deg, a.lon_deg)?;
             reg_map.insert(a.anchor_id, *a);
         }
+        let mut submitted_ids = std::collections::BTreeSet::new();
+        let mut best_local_rtt_us: Option<u64> = None;
+        let mut best_other_rtt: Option<(u16, u64)> = None;
         for m in &attestation.measurements {
             let Some(reg) = reg_map.get(&m.anchor_id) else {
                 return Err(TriangulationError::InvalidConfig(
@@ -1054,6 +1105,17 @@ impl GeoTriangulationVerifier {
                 return Err(TriangulationError::InvalidConfig(
                     "attestation anchor metadata disagrees with canonical anchor registry",
                 ));
+            }
+            submitted_ids.insert(m.anchor_id);
+            if reg.cell_id == attestation.claimed_cell_id {
+                best_local_rtt_us = Some(
+                    best_local_rtt_us.map_or(m.measured_rtt_us, |b| b.min(m.measured_rtt_us)),
+                );
+            } else {
+                match best_other_rtt {
+                    Some((_, best)) if best <= m.measured_rtt_us => {}
+                    _ => best_other_rtt = Some((reg.cell_id, m.measured_rtt_us)),
+                }
             }
         }
 
@@ -1093,6 +1155,33 @@ impl GeoTriangulationVerifier {
                 nearest_other_cell_id: other_cell_id,
                 claimed_cell_dist_m: claimed_dist_m,
                 other_cell_dist_m: other_dist_m,
+            });
+        }
+
+        // H-14: Enforce verifier-selected mandatory challenge anchors (local cell + nearest
+        // neighboring cell in `anchor_registry`) so a datacenter in London cannot omit London's
+        // anchor and submit forged coordinates on Frankfurt's side of the Voronoi boundary!
+        let required_ids =
+            self.required_challenge_anchor_ids(attestation.claimed_cell_id, anchor_registry)?;
+        for req_id in required_ids {
+            if !submitted_ids.contains(&req_id) {
+                return Err(TriangulationError::InvalidConfig(
+                    "attestation omitted mandatory verifier-selected registry challenge anchor",
+                ));
+            }
+        }
+
+        // H-14: Enforce RTT-based Voronoi dominance: measured RTT to `claimed_cell_id` MUST NOT
+        // be slower than measured RTT to a neighboring cell's anchor!
+        if let (Some(local_rtt), Some((other_cell_id, other_rtt))) =
+            (best_local_rtt_us, best_other_rtt)
+            && other_rtt < local_rtt
+        {
+            return Err(TriangulationError::VoronoiCellViolation {
+                claimed_cell_id: attestation.claimed_cell_id,
+                nearest_other_cell_id: other_cell_id,
+                claimed_cell_dist_m: local_rtt,
+                other_cell_dist_m: other_rtt,
             });
         }
 
@@ -1235,7 +1324,9 @@ impl PadVaultStorageAudit {
                 audit_id: response.audit_id,
             });
         }
-        let max_deadline = challenge.max_deadline_us();
+        // M-14: Enforce the tighter of challenge slack and verifier's own policy `self.deadline_slack_us`!
+        let effective_slack = challenge.max_deadline_slack_us.min(self.deadline_slack_us);
+        let max_deadline = challenge.rtt_min_us.saturating_add(effective_slack);
         if verifier_measured_rtt_us > max_deadline {
             return Err(TriangulationError::AuditDeadlineExceeded {
                 audit_id: challenge.audit_id,
@@ -1793,6 +1884,80 @@ mod tests {
                 nearest_other_cell_id: 20,
                 ..
             })
+        ));
+
+        // H-14 regression: Datacenter in London claiming coordinates ON Frankfurt's side of the
+        // Voronoi boundary while omitting London's anchor MUST be rejected!
+        let (om1_b, op1_b, ok1_b) = build_honest_measurement(13, 504, 1, FRANKFURT, 4_000);
+        let (om2_b, op2_b, ok2_b) = build_honest_measurement(
+            13,
+            504,
+            3,
+            NEW_YORK,
+            (silica_fiber_rtt_us(geodesic_distance_km(FRANKFURT.1, FRANKFURT.2, NEW_YORK.1, NEW_YORK.2))
+                * 1.15
+                + 1_000.0) as u64,
+        );
+        let (om3_b, op3_b, ok3_b) = build_honest_measurement(
+            13,
+            504,
+            4,
+            TOKYO,
+            (silica_fiber_rtt_us(geodesic_distance_km(FRANKFURT.1, FRANKFURT.2, TOKYO.1, TOKYO.2))
+                * 1.15
+                + 1_000.0) as u64,
+        );
+        let spoofed_coords_omitted_neighbor = TriangulationAttestation {
+            epoch: 13,
+            candidate_id: 504,
+            claimed_cell_id: FRANKFURT.0,
+            claimed_lat_deg: FRANKFURT.1,
+            claimed_lon_deg: FRANKFURT.2,
+            measurements: vec![om1_b, om2_b, om3_b],
+        };
+        assert!(
+            verifier
+                .verify_attestation_against_registry(
+                    &spoofed_coords_omitted_neighbor,
+                    &registry,
+                    vec![op1_b, op2_b, op3_b],
+                    vec![ok1_b, ok2_b, ok3_b],
+                )
+                .is_err(),
+            "H-14: omitting mandatory nearest neighboring registry anchor must fail closed"
+        );
+
+        // M-14 regression: PadVaultStorageAudit::verify_response enforces verifier's tighter
+        // deadline_slack_us even when challenge.max_deadline_slack_us is larger!
+        let strict_audit = PadVaultStorageAudit {
+            deadline_slack_us: 2_000,
+        };
+        let pages = vec![vec![0x5Au8; 256]];
+        let stale_challenge = PadVaultChallenge {
+            audit_id: 99,
+            validator_id: 1,
+            page_index: 0,
+            byte_offset: 0,
+            slice_len: 32,
+            rtt_min_us: 1_000,
+            max_deadline_slack_us: 50_000, // stale overly generous slack
+        };
+        let (signer_k, verifier_k) = AnchorMacKey::generate_pair();
+        let resp = PadVaultStorageAudit::answer_challenge(
+            &stale_challenge,
+            &pages,
+            signer_k,
+        )
+        .unwrap();
+        assert!(matches!(
+            strict_audit.verify_response(
+                &stale_challenge,
+                &resp,
+                &pages,
+                verifier_k,
+                5_000, // exceeds rtt_min(1000) + verifier_slack(2000) = 3000!
+            ),
+            Err(TriangulationError::AuditDeadlineExceeded { .. })
         ));
     }
 }

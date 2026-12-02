@@ -1687,7 +1687,10 @@ impl ShardedPrivateLedger {
         for bucket in &mut self.buckets {
             proactive_refresh_epoch_batch(&mut bucket.balances, t, n)?;
         }
-        self.epoch += 1;
+        self.epoch = self
+            .epoch
+            .checked_add(1)
+            .ok_or(MpcError::InvalidParameters("sharded ledger epoch overflow"))?;
         Ok(self.epoch)
     }
 }

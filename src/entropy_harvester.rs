@@ -544,7 +544,9 @@ impl Default for CpuJitterConfig {
             peres_depth: 2,
             health_config: HealthMonitorConfig::default(),
             max_autocorr_z: DEFAULT_MAX_Z_SCORE,
-            min_entropy_bits_per_byte: 1.5,
+            // M-15: Floor >= 4.5 bits/byte guarantees k_a + k_b >= 11,520 bits > 10,543 bits
+            // Chor-Goldreich bilinear-Toeplitz 2-source bound at (d=64, L=17, eps<=2^-128).
+            min_entropy_bits_per_byte: 4.5,
         }
     }
 }
@@ -818,7 +820,9 @@ impl Default for IoIrqJitterConfig {
             fold_factor: 4,
             health_config: HealthMonitorConfig::default(),
             max_autocorr_z: DEFAULT_MAX_Z_SCORE,
-            min_entropy_bits_per_byte: 1.5,
+            // M-15: Floor >= 4.5 bits/byte guarantees k_a + k_b >= 11,520 bits > 10,543 bits
+            // Chor-Goldreich bilinear-Toeplitz 2-source bound at (d=64, L=17, eps<=2^-128).
+            min_entropy_bits_per_byte: 4.5,
         }
     }
 }
@@ -1045,7 +1049,7 @@ impl LinuxHwrngHarvester {
             name,
             kind: EntropySourceKind::PlatformHwrng,
             inner,
-            gate: Stage1Gate::new(HealthMonitorConfig::default(), DEFAULT_MAX_Z_SCORE, 1.5),
+            gate: Stage1Gate::new(HealthMonitorConfig::default(), DEFAULT_MAX_Z_SCORE, 4.5),
         }
     }
 
@@ -1217,7 +1221,7 @@ impl Etsi014Harvester {
         Self {
             name,
             client,
-            gate: Stage1Gate::new(HealthMonitorConfig::default(), DEFAULT_MAX_Z_SCORE, 1.5),
+            gate: Stage1Gate::new(HealthMonitorConfig::default(), DEFAULT_MAX_Z_SCORE, 4.5),
         }
     }
 }
@@ -1516,6 +1520,10 @@ impl MultiSourceExtractor {
     /// Volatile-zeroizes ALL intermediate raw byte and field-element staging buffers before
     /// returning (including on every error path).
     pub fn extract_field_block(&mut self) -> Result<Vec<u128>, HwEntropyError> {
+        // M-15: Fail closed immediately if the Stage-2 output health monitor has latched a fault!
+        if let Some(fault) = self.output_monitor.last_fault().cloned() {
+            return Err(fault);
+        }
         let l = self.config.out_elems_l;
         let d = self.config.inner_dim_d;
         let ext_len = l + d - 1;

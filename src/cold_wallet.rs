@@ -805,6 +805,7 @@ impl SignedTxFile {
 // ============================================================================
 
 const USS_EXPORT_ENC_MAGIC: &[u8; 9] = b"VRNMUSSV2";
+const USS_EXPORT_ENC_MAGIC_V3: &[u8; 9] = b"VRNMUSSV3";
 
 fn derive_verifier_export_keys(
     verifier_key: &[u8; 32],
@@ -861,6 +862,8 @@ fn compute_verifier_export_mac(mac_key: &[u8; 32], header_and_ct: &[u8]) -> [u8;
 /// transient per-verifier keys are volatile-zeroized on `Drop`.
 pub struct UssVerifierExportBundle {
     pub account: VernamAddress,
+    /// Enrolled account authentication tier persisted in every exported verifier envelope (H-03).
+    pub auth_tier: AuthTier,
     pub verifier_files: Vec<(usize, PathBuf)>,
     per_verifier_keys: Vec<(usize, [u8; 32])>,
 }
@@ -869,6 +872,7 @@ impl std::fmt::Debug for UssVerifierExportBundle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("UssVerifierExportBundle")
             .field("account", &self.account)
+            .field("auth_tier", &self.auth_tier)
             .field("verifier_files", &self.verifier_files)
             .field("per_verifier_keys", &"<redacted>")
             .finish()
@@ -893,12 +897,16 @@ impl UssVerifierExportBundle {
             .map(|(_, k)| *k)
     }
 
-    /// Export encrypted, MAC-authenticated per-verifier binary share envelopes into `out_dir` (C-08).
+    /// Export encrypted, MAC-authenticated per-verifier binary share envelopes into `out_dir`
+    /// with an explicit pinned `auth_tier` (H-03 / C-08).
     ///
     /// Each verifier's file is encrypted under its own fresh OS-random 32-byte key (plus optional
-    /// passphrase KDF), so copying `out_dir` from disk NEVER yields plaintext verifier shares.
-    pub fn export_split_files_encrypted(
+    /// passphrase KDF), tags every exported [`UssVerifierShare`] with `auth_tier`, and binds
+    /// `auth_tier` under the envelope MAC so pre-first-spend `HybridDual -> ItUss` downgrades
+    /// fail closed!
+    pub fn export_split_files_encrypted_with_tier(
         account: VernamAddress,
+        auth_tier: AuthTier,
         per_verifier_shares: &[Vec<UssVerifierShare>],
         out_dir: impl AsRef<Path>,
         passphrase: Option<&[u8]>,
@@ -920,12 +928,15 @@ impl UssVerifierExportBundle {
             let vid_u32 = u32::try_from(vid)
                 .map_err(|_| OtsError::InvalidEncoding("verifier index overflow".into()))?;
             let mut plain = crate::ct_hardening::ZeroizeBytes::with_capacity(
-                36 + shares.len() * UssVerifierShare::BYTE_LEN,
+                37 + shares.len() * UssVerifierShare::BYTE_LEN,
             );
             plain.extend_from_slice(account.as_bytes());
+            plain.extend_from_slice(&[auth_tier.to_u8()]);
             plain.extend_from_slice(&(shares.len() as u32).to_be_bytes());
             for s in shares {
-                plain.extend_from_slice(&s.to_bytes());
+                let mut tagged = s.clone();
+                tagged.set_required_auth_tier_u8(auth_tier.to_u8())?;
+                plain.extend_from_slice(&tagged.to_bytes());
             }
 
             let mut verifier_key = [0u8; 32];
@@ -940,7 +951,7 @@ impl UssVerifierExportBundle {
             crate::field::zeroize_slice(&mut enc_key);
 
             let mut env = Vec::with_capacity(9 + 4 + 16 + 4 + ct.len() + 32);
-            env.extend_from_slice(USS_EXPORT_ENC_MAGIC);
+            env.extend_from_slice(USS_EXPORT_ENC_MAGIC_V3);
             env.extend_from_slice(&vid_u32.to_be_bytes());
             env.extend_from_slice(&salt);
             env.extend_from_slice(&kdf_rounds.to_be_bytes());
@@ -956,13 +967,32 @@ impl UssVerifierExportBundle {
         }
         Ok(Self {
             account,
+            auth_tier,
             verifier_files,
             per_verifier_keys,
         })
     }
 
+    /// Export encrypted, MAC-authenticated per-verifier binary share envelopes into `out_dir`,
+    /// defaulting to `AuthTier::HybridDual` (H-03 / C-08).
+    pub fn export_split_files_encrypted(
+        account: VernamAddress,
+        per_verifier_shares: &[Vec<UssVerifierShare>],
+        out_dir: impl AsRef<Path>,
+        passphrase: Option<&[u8]>,
+    ) -> Result<Self, OtsError> {
+        Self::export_split_files_encrypted_with_tier(
+            account,
+            AuthTier::HybridDual,
+            per_verifier_shares,
+            out_dir,
+            passphrase,
+        )
+    }
+
     /// Decrypt, MAC-verify, and load a single verifier's encrypted share envelope produced by
-    /// [`Self::export_split_files_encrypted`] (C-08).
+    /// [`Self::export_split_files_encrypted`] (C-08 / H-03), preserving the MAC-authenticated
+    /// `AuthTier` tag on every returned [`UssVerifierShare`].
     pub fn load_verifier_file_encrypted(
         path: impl AsRef<Path>,
         verifier_key: &[u8; 32],
@@ -976,11 +1006,15 @@ impl UssVerifierExportBundle {
                 "truncated encrypted USS verifier export file".into(),
             ));
         }
-        if &raw_slice[0..9] != USS_EXPORT_ENC_MAGIC {
+        let is_v3 = if &raw_slice[0..9] == USS_EXPORT_ENC_MAGIC_V3 {
+            true
+        } else if &raw_slice[0..9] == USS_EXPORT_ENC_MAGIC {
+            false
+        } else {
             return Err(OtsError::InvalidEncoding(
                 "invalid USS verifier export magic (unencrypted exports are rejected)".into(),
             ));
-        }
+        };
         let vid_u32 = u32::from_be_bytes(raw_slice[9..13].try_into().unwrap());
         let mut salt = [0u8; 16];
         salt.copy_from_slice(&raw_slice[13..29]);
@@ -1020,13 +1054,23 @@ impl UssVerifierExportBundle {
         crate::field::zeroize_slice(&mut enc_key);
 
         let p = plain.as_slice();
-        if p.len() < 36 {
+        let meta_len = if is_v3 { 37 } else { 36 };
+        if p.len() < meta_len {
             return Err(OtsError::InvalidEncoding("truncated decrypted USS verifier payload".into()));
         }
         let mut acct_bytes = [0u8; 32];
         acct_bytes.copy_from_slice(&p[..32]);
-        let count = u32::from_be_bytes(p[32..36].try_into().unwrap()) as usize;
-        let expected = 36usize
+        let (envelope_tier, count) = if is_v3 {
+            let tier = AuthTier::from_u8(p[32]).ok_or_else(|| {
+                OtsError::InvalidEncoding("invalid auth_tier in USS verifier export".into())
+            })?;
+            let count = u32::from_be_bytes(p[33..37].try_into().unwrap()) as usize;
+            (Some(tier), count)
+        } else {
+            let count = u32::from_be_bytes(p[32..36].try_into().unwrap()) as usize;
+            (None, count)
+        };
+        let expected = meta_len
             .checked_add(
                 count
                     .checked_mul(UssVerifierShare::BYTE_LEN)
@@ -1044,8 +1088,8 @@ impl UssVerifierExportBundle {
             .ok_or_else(|| OtsError::InvalidEncoding("verifier_x overflow".into()))?;
         let mut shares = Vec::with_capacity(count);
         for i in 0..count {
-            let start = 36 + i * UssVerifierShare::BYTE_LEN;
-            let share =
+            let start = meta_len + i * UssVerifierShare::BYTE_LEN;
+            let mut share =
                 UssVerifierShare::from_bytes(&p[start..start + UssVerifierShare::BYTE_LEN])?;
             // H-04: Enforce every decrypted share matches the file's authenticated verifier coordinate!
             if share.verifier_x != expected_verifier_x {
@@ -1053,6 +1097,10 @@ impl UssVerifierExportBundle {
                     "USS verifier share verifier_x {} != expected {expected_verifier_x}",
                     share.verifier_x
                 )));
+            }
+            // H-03: Stamp or verify the MAC-authenticated envelope auth_tier on every loaded share.
+            if let Some(tier) = envelope_tier {
+                share.set_required_auth_tier_u8(tier.to_u8())?;
             }
             shares.push(share);
         }
@@ -1493,6 +1541,17 @@ pub fn airgapped_sign_session_delegation_offline(
     out_path: impl AsRef<Path>,
 ) -> Result<SessionDelegationFile, OtsError> {
     let mut ks = OtsKeystoreWal::open(cold_dir, passphrase)?;
+    // M-02: Bound untrusted RPC min_onchain_leaf fast-forward so a malicious RPC cannot burn all
+    // cold-wallet leaves in a single session-delegation call.
+    if let Some(min_leaf) = min_onchain_leaf {
+        let local_next = ks.next_leaf_index();
+        let max_allowed = local_next.saturating_add(MAX_AUTO_RPC_LEAF_FAST_FORWARD);
+        if min_leaf > max_allowed {
+            return Err(OtsError::InvalidEncoding(format!(
+                "untrusted min_onchain_leaf {min_leaf} exceeds local next_leaf {local_next} + MAX_AUTO_RPC_LEAF_FAST_FORWARD ({MAX_AUTO_RPC_LEAF_FAST_FORWARD})"
+            )));
+        }
+    }
     let header = SessionDelegationHeader::new(
         ks.network().chain_id(),
         shard_id,
@@ -1830,6 +1889,104 @@ mod tests {
                 None
             ),
             Err(OtsError::AuthTierDowngrade { .. })
+        ));
+        // M-02 regression: KeyRotate on non-OtsHash keystore rejected unless VRNM_USS_ENROLL_V1.
+        assert!(matches!(
+            it_ks.sign_message_crash_safe_with_min_leaf(
+                crate::ots_sig::TxDomain::KeyRotate,
+                Network::Mainnet.chain_id(),
+                b"VRNM_SESS_DELEG_V1_fake",
+                None
+            ),
+            Err(OtsError::AuthTierDowngrade { .. })
+        ));
+        // M-02 regression: airgapped_sign_session_delegation_offline rejects large min_onchain_leaf jump.
+        let deleg_out = dir.path().join("deleg_jump.json");
+        assert!(
+            airgapped_sign_session_delegation_offline(
+                cold.path(),
+                None,
+                0,
+                1,
+                10,
+                1000,
+                10,
+                crate::ots_session::SessionLane::Express,
+                [0xABu8; 32],
+                Some(MAX_AUTO_RPC_LEAF_FAST_FORWARD + 1),
+                &deleg_out,
+            )
+            .is_err()
+        );
+
+        // H-03 regression: Air-gapped HybridDual wallet provisioned via UssVerifierExportBundle
+        // MUST reject pre-first-spend ItUss downgrade even when SpentLeafRegistry is empty!
+        let hyb_dir = TempDir::new("r6_h03_hybrid");
+        let hyb_params = crate::uss_it::UssParams::full_dishonest_majority(4).unwrap();
+        let (hyb_watch, _wp, hyb_bundle) = airgapped_keygen_hybrid(
+            hyb_dir.path(),
+            "hyb_treasury",
+            Network::Mainnet,
+            4,
+            hyb_params,
+            2,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(hyb_bundle.auth_tier, AuthTier::HybridDual);
+        let v0_key = hyb_bundle.verifier_key(0).unwrap();
+        let (acct_v0, shares_v0) = UssVerifierExportBundle::load_verifier_file_encrypted(
+            &hyb_bundle.verifier_files[0].1,
+            &v0_key,
+            None,
+        )
+        .unwrap();
+        assert_eq!(acct_v0, hyb_watch.address);
+        let mut v0_store = UssVerifierKeyStore::new(1).unwrap();
+        for s in shares_v0 {
+            v0_store.install_share(*acct_v0.as_bytes(), s).unwrap();
+        }
+        // Roundtrip persistence must keep HybridDual pin!
+        let store_bytes = v0_store.to_bytes();
+        let mut v0_restored = UssVerifierKeyStore::from_bytes(&store_bytes).unwrap();
+        assert_eq!(
+            v0_restored.required_auth_tier_u8(*acct_v0.as_bytes()),
+            Some(AuthTier::HybridDual.to_u8())
+        );
+        // Attempt pre-first-spend ItUss downgrade with an empty SpentLeafRegistry:
+        let mut empty_reg = crate::ots_sig::SpentLeafRegistry::default();
+        let drain_tx = UnsignedTx::express(
+            Network::Mainnet,
+            hyb_watch.address,
+            recip,
+            999,
+            10,
+            1,
+            500,
+        );
+        let mut uss_book =
+            crate::uss_it::UssWalBook::open_encrypted(hyb_dir.path().join("uss_slots.bin"), None)
+                .unwrap();
+        let limbs = drain_tx.to_uss_limbs_for_tier(0, AuthTier::ItUss);
+        let forged_uss_sig = uss_book.sign_next_crash_safe(&limbs).unwrap();
+        let downgraded_tx = crate::ots_sig::SignedTx {
+            tx: drain_tx,
+            auth: crate::ots_sig::TxAuthProof::ItUss {
+                sig: forged_uss_sig,
+            },
+        };
+        assert!(matches!(
+            downgraded_tx.verify_full(
+                Network::Mainnet.chain_id(),
+                10,
+                Some(&mut v0_restored),
+                Some(&mut empty_reg),
+            ),
+            Err(OtsError::AuthTierDowngrade {
+                required: AuthTier::HybridDual,
+                provided: AuthTier::ItUss,
+            })
         ));
     }
 }

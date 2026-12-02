@@ -633,6 +633,16 @@ pub enum IntentLeg {
         account: [u8; 32],
         min_balance: u64,
     },
+    /// H-17: Reclaim remaining escrowed vern from an `ObjectOwner::Capability(cert_id)` object
+    /// back to `recipient`, strictly authorized by the capability certificate's root owner
+    /// (`caller == cert.owner_pubkey.root`), preventing permanent escrow lockup on revocation,
+    /// expiry, or cap exhaustion!
+    ReclaimCapabilityEscrow {
+        caller: [u8; 32],
+        object_id: u64,
+        expected_version: u64,
+        recipient: [u8; 32],
+    },
 }
 
 /// Atomic all-or-nothing composable multi-leg AGI intent bundle.
@@ -795,22 +805,13 @@ impl AgiRuntime {
                         return BundleRoutingClass::SharedDag;
                     }
                 }
-                IntentLeg::CreateObject { creator, owner, .. }
-                | IntentLeg::CreateProgramBoundObject { creator, owner, .. } => {
-                    if !check_owner(*creator) {
-                        return BundleRoutingClass::SharedDag;
-                    }
-                    match owner {
-                        ObjectOwner::Shared | ObjectOwner::Capability(_) => {
-                            return BundleRoutingClass::SharedDag;
-                        }
-                        ObjectOwner::Address(a) => {
-                            if !check_owner(*a) {
-                                return BundleRoutingClass::SharedDag;
-                            }
-                        }
-                        ObjectOwner::Immutable => {}
-                    }
+                IntentLeg::CreateObject { .. }
+                | IntentLeg::CreateProgramBoundObject { .. }
+                | IntentLeg::ReclaimCapabilityEscrow { .. } => {
+                    // M-16 / H-17: Object creation allocates global `object_id` keys in
+                    // `self.objects` and capability reclamation mutates capability-owned objects,
+                    // so BOTH MUST route through coordinated `SharedDag` consensus!
+                    return BundleRoutingClass::SharedDag;
                 }
                 IntentLeg::InvokeProgram {
                     caller,
@@ -867,6 +868,11 @@ impl AgiRuntime {
         program.verify_bytecode_and_id()?;
         if object.schema_id != program.schema_id {
             return Err(AgiRuntimeError::SchemaNotFound);
+        }
+        // L-11: Reject any non-canonical object field (`>= PRIME_P`) before execution so `PRIME_P`
+        // can never behave as non-zero in `AssertZero` / `Select`!
+        if object.fields.iter().any(|&v| v >= PRIME_P) {
+            return Err(AgiRuntimeError::InvalidFieldValue);
         }
         // C-25 & L-06: Enforce immutability AND program binding on Shared/program-bound objects!
         match (object.owner, object.authorized_program_id) {
@@ -1335,6 +1341,11 @@ impl AgiRuntime {
                     if matches!(owner, ObjectOwner::Shared) {
                         return Err(AgiRuntimeError::UnauthorizedOwner);
                     }
+                    // H-17: Forbid locking vern escrow into `ObjectOwner::Immutable` objects
+                    // (which can never be invoked or reclaimed, permanently burning supply).
+                    if matches!(owner, ObjectOwner::Immutable) && *fund_escrow_vern > 0 {
+                        return Err(AgiRuntimeError::UnauthorizedOwner);
+                    }
                     let schema = self
                         .schemas
                         .get(schema_id)
@@ -1384,6 +1395,10 @@ impl AgiRuntime {
                     fund_escrow_vern,
                 } => {
                     charge_fuel(&mut total_fuel_used, NON_VM_LEG_FUEL)?;
+                    // H-17: Forbid locking vern escrow into `ObjectOwner::Immutable` objects.
+                    if matches!(owner, ObjectOwner::Immutable) && *fund_escrow_vern > 0 {
+                        return Err(AgiRuntimeError::UnauthorizedOwner);
+                    }
                     let schema = self
                         .schemas
                         .get(schema_id)
@@ -1466,16 +1481,17 @@ impl AgiRuntime {
                             None
                         }
                         ObjectOwner::Capability(cert_id) => {
-                            // M-09: Capability-owned objects MUST be backed by an attached
-                            // CapabilityLedgerTracker with a registered, unrevoked cert whose
-                            // cert_id or agent_pubkey.root matches `caller`!
+                            // M-09 / L-09: Capability-owned objects MUST be backed by an attached
+                            // CapabilityLedgerTracker with a registered cert whose authenticated
+                            // `agent_pubkey.root` strictly matches `caller` (rejecting public
+                            // `cert_id` hash as caller!).
                             let Some(tracker) = self.capability_tracker.as_ref() else {
                                 return Err(AgiRuntimeError::UnauthorizedOwner);
                             };
                             let Some(cert) = tracker.cert(&cert_id) else {
                                 return Err(AgiRuntimeError::UnauthorizedOwner);
                             };
-                            if *caller != cert_id && *caller != cert.agent_pubkey.root {
+                            if *caller != cert.agent_pubkey.root {
                                 return Err(AgiRuntimeError::UnauthorizedOwner);
                             }
                             Some(cert_id)
@@ -1539,6 +1555,59 @@ impl AgiRuntime {
                             actual,
                             min_required: *min_balance,
                         });
+                    }
+                }
+                IntentLeg::ReclaimCapabilityEscrow {
+                    caller,
+                    object_id,
+                    expected_version,
+                    recipient,
+                } => {
+                    charge_fuel(&mut total_fuel_used, NON_VM_LEG_FUEL)?;
+                    let mut obj = overlay_objects
+                        .get(object_id)
+                        .or_else(|| self.objects.get(object_id))
+                        .cloned()
+                        .ok_or(AgiRuntimeError::ObjectNotFound(*object_id))?;
+                    if obj.version != *expected_version {
+                        return Err(AgiRuntimeError::VersionMismatch {
+                            expected: *expected_version,
+                            actual: obj.version,
+                        });
+                    }
+                    let cert_id = match obj.owner {
+                        ObjectOwner::Capability(cid) => cid,
+                        _ => return Err(AgiRuntimeError::UnauthorizedOwner),
+                    };
+                    // H-17: Strictly require an attached capability tracker and verify
+                    // `caller == cert.owner_pubkey.root` so ONLY the delegating root owner can
+                    // reclaim remaining escrowed vern (even after cert revocation/expiry/cap burn!).
+                    let tracker = self
+                        .capability_tracker
+                        .as_ref()
+                        .ok_or(AgiRuntimeError::UnauthorizedOwner)?;
+                    let cert = tracker
+                        .cert(&cert_id)
+                        .ok_or(AgiRuntimeError::UnauthorizedOwner)?;
+                    if *caller != cert.owner_pubkey.root {
+                        return Err(AgiRuntimeError::UnauthorizedOwner);
+                    }
+                    let reclaim_amount = obj.escrowed_vern;
+                    obj.escrowed_vern = 0;
+                    obj.version = obj
+                        .version
+                        .checked_add(1)
+                        .ok_or(AgiRuntimeError::ArithmeticOverflow)?;
+                    overlay_objects.insert(*object_id, obj);
+                    if reclaim_amount > 0 {
+                        let cur = overlay_balances
+                            .get(recipient)
+                            .copied()
+                            .unwrap_or_else(|| self.balance_of(recipient));
+                        let next = cur
+                            .checked_add(reclaim_amount)
+                            .ok_or(AgiRuntimeError::ArithmeticOverflow)?;
+                        overlay_balances.insert(*recipient, next);
                     }
                 }
             }
@@ -1671,7 +1740,8 @@ mod tests {
         .unwrap();
         let prog_id = rt.deploy_program(prog).unwrap();
 
-        // Step A: Create an OwnedObject escrow (10,000 vern) on the lock-free OwnedFastPath!
+        // Step A: Create an OwnedObject escrow (10,000 vern).
+        // M-16: Object creation allocates a global object_id key and MUST route to SharedDag!
         let create_bundle = AgiIntentBundle {
             bundle_id: 1,
             legs: vec![IntentLeg::CreateObject {
@@ -1684,8 +1754,20 @@ mod tests {
             }],
         };
         let c_res = rt.execute_intent_bundle(&create_bundle).unwrap();
-        assert_eq!(c_res.routing_class, BundleRoutingClass::OwnedFastPath);
+        assert_eq!(c_res.routing_class, BundleRoutingClass::SharedDag);
         assert_eq!(rt.total_supply_in_runtime(), 100_000);
+        // Single-owner AssertMinBalance on existing treasury account still uses OwnedFastPath.
+        let fast_check = AgiIntentBundle {
+            bundle_id: 10,
+            legs: vec![IntentLeg::AssertMinBalance {
+                account: treasury,
+                min_balance: 90_000,
+            }],
+        };
+        assert_eq!(
+            rt.classify_bundle_routing(&fast_check),
+            BundleRoutingClass::OwnedFastPath
+        );
 
         // Step B: Bundle whose final SlippageGuard FAILS (agent_b demands >= 5,000, only gets 4,000)
         // -> MUST roll back BOTH the Transfer AND the InvokeProgram atomically!
@@ -2230,10 +2312,12 @@ mod tests {
         };
         rt.execute_intent_bundle(&create).unwrap();
 
+        let agent_root = agent_tree.public_key().root;
+        let owner_root = owner_tree.public_key().root;
         let invoke = |bundle_id: u64, ver: u64, amt: u128, recip: [u8; 32]| AgiIntentBundle {
             bundle_id,
             legs: vec![IntentLeg::InvokeProgram {
-                caller: cert_id,
+                caller: agent_root,
                 program_id: pid,
                 object_id: 500,
                 expected_version: ver,
@@ -2253,11 +2337,30 @@ mod tests {
         tracker.register_cert(express_only_cert).unwrap();
         rt.attach_capability_tracker(tracker);
 
+        // L-09 regression: passing raw `cert_id` as `caller` (instead of `cert.agent_pubkey.root`)
+        // MUST be rejected!
+        let spoof_caller_bundle = AgiIntentBundle {
+            bundle_id: 1010,
+            legs: vec![IntentLeg::InvokeProgram {
+                caller: cert_id,
+                program_id: pid,
+                object_id: 500,
+                expected_version: 0,
+                inputs: vec![50],
+                recipients: vec![allowed_vendor],
+            }],
+        };
+        assert_eq!(
+            rt.execute_intent_bundle_at_epoch(&spoof_caller_bundle, 10),
+            Err(AgiRuntimeError::UnauthorizedOwner),
+            "L-09 regression: raw cert_id MUST NOT be accepted as Capability caller"
+        );
+
         // H-11 regression: invoking program on object 501 (Express-only cert) MUST fail!
         let express_bundle = AgiIntentBundle {
             bundle_id: 1011,
             legs: vec![IntentLeg::InvokeProgram {
-                caller: express_only_id,
+                caller: agent_root,
                 program_id: pid,
                 object_id: 501,
                 expected_version: 0,
@@ -2277,7 +2380,7 @@ mod tests {
             bundle_id: 1012,
             legs: vec![
                 IntentLeg::InvokeProgram {
-                    caller: cert_id,
+                    caller: agent_root,
                     program_id: pid,
                     object_id: 500,
                     expected_version: 0,
@@ -2285,7 +2388,7 @@ mod tests {
                     recipients: vec![allowed_vendor],
                 },
                 IntentLeg::InvokeProgram {
-                    caller: cert_id,
+                    caller: agent_root,
                     program_id: pid,
                     object_id: 500,
                     expected_version: 1,
@@ -2349,6 +2452,71 @@ mod tests {
             Err(AgiRuntimeError::UnauthorizedOwner)
         );
         assert_eq!(rt.balance_of(&allowed_vendor), 250);
+
+        // H-17 regression #1: Non-owner (agent) CANNOT reclaim escrowed funds on revoked cert!
+        let unauthorized_reclaim = AgiIntentBundle {
+            bundle_id: 108,
+            legs: vec![IntentLeg::ReclaimCapabilityEscrow {
+                caller: agent_root,
+                object_id: 500,
+                expected_version: 1,
+                recipient: agent_root,
+            }],
+        };
+        assert_eq!(
+            rt.execute_intent_bundle_at_epoch(&unauthorized_reclaim, 11),
+            Err(AgiRuntimeError::UnauthorizedOwner)
+        );
+
+        // H-17 regression #2: Root owner (`cert.owner_pubkey.root`) CAN cleanly reclaim the
+        // remaining 1,750 escrowed vern even AFTER revocation/expiry with exact conservation!
+        let owner_reclaim = AgiIntentBundle {
+            bundle_id: 109,
+            legs: vec![IntentLeg::ReclaimCapabilityEscrow {
+                caller: owner_root,
+                object_id: 500,
+                expected_version: 1,
+                recipient: funder,
+            }],
+        };
+        let reclaim_res = rt.execute_intent_bundle_at_epoch(&owner_reclaim, 11).unwrap();
+        assert_eq!(reclaim_res.routing_class, BundleRoutingClass::SharedDag);
+        assert_eq!(rt.object(500).unwrap().escrowed_vern, 0);
+        assert_eq!(rt.balance_of(&funder), 6_000 + 1_750);
+        assert_eq!(rt.total_supply_in_runtime(), 10_000);
+
+        // H-17 regression #3: Funding an `ObjectOwner::Immutable` object with > 0 escrow MUST fail!
+        let immut_funded = AgiIntentBundle {
+            bundle_id: 110,
+            legs: vec![IntentLeg::CreateObject {
+                creator: funder,
+                object_id: 502,
+                schema_id: sid,
+                owner: ObjectOwner::Immutable,
+                initial_fields: vec![0],
+                fund_escrow_vern: 1,
+            }],
+        };
+        assert!(matches!(
+            rt.execute_intent_bundle_at_epoch(&immut_funded, 11),
+            Err(AgiRuntimeError::UnauthorizedOwner)
+        ));
+
+        // L-11 regression: Direct `execute_express_on_object` MUST reject non-canonical field >= PRIME_P!
+        let mut bad_obj = AgiObject {
+            object_id: 999,
+            schema_id: sid,
+            authorized_program_id: None,
+            owner: ObjectOwner::Address(funder),
+            version: 0,
+            fields: vec![crate::field::PRIME_P],
+            escrowed_vern: 100,
+        };
+        let prog_ref = rt.programs.get(&pid).unwrap();
+        assert!(matches!(
+            AgiRuntime::execute_express_on_object(prog_ref, &mut bad_obj, &[1], &[allowed_vendor]),
+            Err(AgiRuntimeError::InvalidFieldValue)
+        ));
     }
 
     #[test]

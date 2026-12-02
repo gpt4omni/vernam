@@ -137,7 +137,12 @@ impl AgentCapabilityCert {
         mut allowed_recipients: Vec<[u8; 32]>,
         revocation_nonce: u64,
     ) -> Result<Self, OtsError> {
-        if allowed_recipients.len() > u16::MAX as usize
+        // L-10: Validate epoch ordering and cap monotonicity BEFORE burning an irreversible
+        // owner WOTS+ leaf!
+        if epoch_start > epoch_end
+            || max_per_tx > max_per_epoch
+            || max_per_epoch > max_total_budget
+            || allowed_recipients.len() > u16::MAX as usize
             || allowed_domains == 0
             || (allowed_domains & !CAP_DOMAIN_ALL) != 0
         {
@@ -1146,7 +1151,33 @@ impl CapabilityLedgerTracker {
             ));
         }
 
-        // 2. Causal revocation check (H-10): only active for epochs >= revoked_at_epoch.
+        // 2. Monotonic OTS leaf anti-replay check BEFORE revocation/caps so replayed historical
+        //    spends are always classified accurately as `AgentLeafReplay` (L-10).
+        if entry.spent_agent_leaves.contains(&req.agent_sig.leaf_index) {
+            return Err(Self::build_breach(
+                hdr,
+                req,
+                CapabilityBreachKind::AgentLeafReplay,
+                entry.total_spent,
+                cur_epoch_spent,
+            ));
+        }
+
+        // 3. Epoch window & request epoch match check BEFORE revocation (L-10).
+        if req.epoch != current_epoch
+            || current_epoch < hdr.epoch_start
+            || current_epoch > hdr.epoch_end
+        {
+            return Err(Self::build_breach(
+                hdr,
+                req,
+                CapabilityBreachKind::EpochOutOfWindow,
+                entry.total_spent,
+                cur_epoch_spent,
+            ));
+        }
+
+        // 4. Causal revocation check (H-10): only active for epochs >= revoked_at_epoch.
         if entry.revoked
             && entry
                 .revoked_at_epoch
@@ -1161,38 +1192,12 @@ impl CapabilityLedgerTracker {
             ));
         }
 
-        // 3. Epoch window & request epoch match check.
-        if req.epoch != current_epoch
-            || current_epoch < hdr.epoch_start
-            || current_epoch > hdr.epoch_end
-        {
-            return Err(Self::build_breach(
-                hdr,
-                req,
-                CapabilityBreachKind::EpochOutOfWindow,
-                entry.total_spent,
-                cur_epoch_spent,
-            ));
-        }
-
-        // 4. H-20: Strict single-bit domain bitmask check (blocks multi-bit escalation like CAP_DOMAIN_ALL).
+        // 5. H-20: Strict single-bit domain bitmask check (blocks multi-bit escalation like CAP_DOMAIN_ALL).
         if !req.domain_bit.is_power_of_two() || (req.domain_bit & !hdr.allowed_lane) != 0 {
             return Err(Self::build_breach(
                 hdr,
                 req,
                 CapabilityBreachKind::DisallowedDomain,
-                entry.total_spent,
-                cur_epoch_spent,
-            ));
-        }
-
-        // 5. Monotonic OTS leaf anti-replay check (checked before spend caps so replays are
-        //    always classified as AgentLeafReplay).
-        if entry.spent_agent_leaves.contains(&req.agent_sig.leaf_index) {
-            return Err(Self::build_breach(
-                hdr,
-                req,
-                CapabilityBreachKind::AgentLeafReplay,
                 entry.total_spent,
                 cur_epoch_spent,
             ));

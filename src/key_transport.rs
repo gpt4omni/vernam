@@ -82,9 +82,6 @@ const KT_MIX_K4: u128 = 0x2F74_9C18_5E63_A1D7_48B2_6E95_3C1F_5A81;
 /// Minimum stream blocks per BSM epoch (H-21: forbids trivial `blocks_per_epoch == 1`).
 pub const MIN_BSM_BLOCKS_PER_EPOCH: usize = 64;
 
-/// Maximum failed per-hop CW-MAC attempts tolerated per relay before burning its hop key (M-05).
-const MAX_FAILED_RELAY_ATTEMPTS: usize = 4;
-
 #[inline]
 fn zeroize_u64_slice(buf: &mut [u64]) {
     for w in buf.iter_mut() {
@@ -718,6 +715,18 @@ impl SplitPadSharePacket {
         }
     }
 
+    /// Returns `true` iff every field element carried in this packet (`share_x`, `e2e_mac`,
+    /// `relay_hop_mac`, and all `share_limbs`) is strictly canonical `< PRIME_P` (and `share_x != 0`),
+    /// closing C-07 (`+ PRIME_P` CW-MAC forgery & `e2e_mac` cohort splitting).
+    #[inline]
+    pub fn has_canonical_fields(&self) -> bool {
+        self.share_x != 0
+            && self.share_x < PRIME_P
+            && u128::from_be_bytes(self.e2e_mac) < PRIME_P
+            && u128::from_be_bytes(self.relay_hop_mac) < PRIME_P
+            && self.share_limbs.iter().all(|&v| v < PRIME_P)
+    }
+
     /// Compute canonical per-hop MAC input covering header, topology metadata
     /// (`provider_id`, `geo_corridor`, `local_bind_iface`), `share_limbs`, and `e2e_mac`.
     fn compute_hop_mac(&self, hop_key: &RelayHopKey) -> [u8; MAC_TAG_BYTES] {
@@ -742,6 +751,10 @@ impl SplitPadSharePacket {
     }
 
     fn verify_hop_mac_ref(&self, hop_key: &RelayHopKey) -> bool {
+        // C-07: Reject non-canonical field elements (`+ PRIME_P`) STRICTLY BEFORE CW-MAC!
+        if !self.has_canonical_fields() {
+            return false;
+        }
         let mut expected = self.compute_hop_mac(hop_key);
         let ok = ct_eq_16(&expected, &self.relay_hop_mac);
         zeroize_slice(&mut expected);
@@ -814,8 +827,17 @@ impl RelayTransitReceipt {
     }
 
     /// Constant-time verification of this relay transit receipt against `packet`, consuming
-    /// `hop_key` by value (zeroized on Drop).
+    /// `hop_key` by value (zeroized on Drop). Enforces strict canonical `< PRIME_P` checks on
+    /// `share_x`, `packet.relay_hop_mac`, `packet` fields, and `transit_mac` BEFORE CW-MAC (C-07).
     pub fn verify(&self, packet: &SplitPadSharePacket, hop_key: RelayHopKey) -> bool {
+        if self.share_x == 0
+            || self.share_x >= PRIME_P
+            || u128::from_be_bytes(packet.relay_hop_mac) >= PRIME_P
+            || u128::from_be_bytes(self.transit_mac) >= PRIME_P
+            || !packet.has_canonical_fields()
+        {
+            return false;
+        }
         if self.session_id != packet.session_id
             || self.chunk_seq != packet.chunk_seq
             || self.relay_id != packet.relay.validator_id
@@ -1259,14 +1281,31 @@ impl MultiPathPadTransport {
 
         let mut rejected_relays: Vec<(ValidatorId, String)> = Vec::new();
         let mut hop_verified: Vec<&SplitPadSharePacket> = Vec::with_capacity(packets.len());
-        let mut failed_attempts: BTreeMap<ValidatorId, usize> = BTreeMap::new();
 
-        // Step 1 (M-05): Verify per-hop CW-MACs via `hop_keys.get(...)` FIRST and remove the
-        // one-time hop key ONLY upon valid MAC verification (or after `MAX_FAILED_RELAY_ATTEMPTS`
-        // spoofed packets), so a 0-key attacker prepending garbage packets can NEVER burn honest
-        // relays' hop keys!
+        // Step 1 (C-07 / H-12): Validate ALL metadata & strict canonical `< PRIME_P` bounds FIRST,
+        // then verify per-hop CW-MAC via `hop_keys.get(...)`. NEVER burn an honest relay's
+        // one-time hop key on unauthenticated garbage or non-canonical packets; consume (remove
+        // & zeroize) the hop key ONLY upon valid MAC + canonical verification!
         for pkt in packets {
             let vid = pkt.relay.validator_id;
+            if pkt.threshold_t != expected_threshold_t
+                || pkt.threshold_t > pkt.total_m
+                || pkt.original_len == 0
+            {
+                rejected_relays.push((
+                    vid,
+                    "threshold_t or original_len mismatch against expected threshold".into(),
+                ));
+                continue;
+            }
+            let expected_limbs = pkt.original_len.div_ceil(SHAMIR_LIMB_BYTES);
+            if !pkt.has_canonical_fields() || pkt.share_limbs.len() != expected_limbs {
+                rejected_relays.push((
+                    vid,
+                    "non-canonical field element or limb count mismatch in share".into(),
+                ));
+                continue;
+            }
             let mac_ok = match hop_keys.get(&vid) {
                 Some(hop_key) => pkt.verify_hop_mac_ref(hop_key),
                 None => {
@@ -1278,38 +1317,11 @@ impl MultiPathPadTransport {
                 }
             };
             if !mac_ok {
-                let count = failed_attempts.entry(vid).or_insert(0);
-                *count += 1;
-                if *count >= MAX_FAILED_RELAY_ATTEMPTS {
-                    let _ = hop_keys.remove(&vid);
-                }
                 rejected_relays.push((vid, "per-hop CW-MAC failed".into()));
                 continue;
             }
-            // Valid MAC -> consume (remove & zeroize on drop) the one-time relay hop key now!
+            // Valid MAC + canonical bounds -> consume (remove & zeroize on drop) the one-time key!
             let _consumed_key = hop_keys.remove(&vid);
-            if pkt.threshold_t != expected_threshold_t
-                || pkt.threshold_t > pkt.total_m
-                || pkt.original_len == 0
-            {
-                rejected_relays.push((
-                    pkt.relay.validator_id,
-                    "threshold_t or original_len mismatch against expected threshold".into(),
-                ));
-                continue;
-            }
-            let expected_limbs = pkt.original_len.div_ceil(SHAMIR_LIMB_BYTES);
-            if pkt.share_x == 0
-                || pkt.share_x >= PRIME_P
-                || pkt.share_limbs.len() != expected_limbs
-                || pkt.share_limbs.iter().any(|&v| v >= PRIME_P)
-            {
-                rejected_relays.push((
-                    pkt.relay.validator_id,
-                    "non-canonical field element or limb count mismatch in share".into(),
-                ));
-                continue;
-            }
             hop_verified.push(pkt);
         }
         // Any remaining unused hop keys drop here and volatile-zeroize.
@@ -1528,6 +1540,11 @@ impl MultiPathPadTransport {
             ));
         }
         let t = sub_threshold_packets[0].threshold_t;
+        if t < 2 {
+            return Err(KeyTransportError::InvalidParameter(
+                "threshold_t must be >= 2 for sub-threshold secrecy proof".into(),
+            ));
+        }
         if sub_threshold_packets.len() != t - 1 {
             return Err(KeyTransportError::InvalidParameter(format!(
                 "expected exactly t - 1 = {} shares, got {}",
@@ -1636,6 +1653,9 @@ pub struct BsmStreamExpander {
     seen_block_digests: BTreeSet<[u8; 32]>,
     total_blocks_observed: usize,
     extracted_output: Vec<u8>,
+    /// Fail-closed latch set by [`Self::burn_seeds`] (H-13: forbids post-burn extraction under
+    /// all-zero public seeds!).
+    seeds_burned: bool,
 }
 
 impl BsmStreamExpander {
@@ -1681,13 +1701,23 @@ impl BsmStreamExpander {
             seen_block_digests: BTreeSet::new(),
             total_blocks_observed: 0,
             extracted_output: Vec::new(),
+            seeds_burned: false,
         })
     }
 
-    /// Deterministically compute the unique sampled block index in `0..blocks_per_epoch` for
-    /// `stream_epoch` from `K_1` using domain-separated keyed `SHA3-256` rejection sampling
-    /// (zero modulo bias and non-invertible, closing H-21).
-    pub fn selected_block_index(&self, stream_epoch: u64) -> usize {
+    /// Returns `true` if secret seeds `(K_1, K_2)` have been burned (H-13).
+    #[inline]
+    pub fn are_seeds_burned(&self) -> bool {
+        self.seeds_burned
+    }
+
+    /// Fallible variant of [`Self::selected_block_index`] rejecting calls after `burn_seeds()` (H-13).
+    pub fn try_selected_block_index(&self, stream_epoch: u64) -> Result<usize, KeyTransportError> {
+        if self.seeds_burned {
+            return Err(KeyTransportError::BsmStreamError(
+                "BsmStreamExpander seeds have been burned".into(),
+            ));
+        }
         let bound = self.blocks_per_epoch as u128;
         let limit = PRIME_P - (PRIME_P % bound);
         let mut ctr = 0u64;
@@ -1701,16 +1731,26 @@ impl BsmStreamExpander {
             let d = h.finalize();
             let v = u128::from_le_bytes(d[0..16].try_into().unwrap()) & PRIME_P;
             if v < limit {
-                return (v % bound) as usize;
+                return Ok((v % bound) as usize);
             }
             ctr = ctr.wrapping_add(1);
         }
     }
 
+    /// Deterministically compute the unique sampled block index in `0..blocks_per_epoch` for
+    /// `stream_epoch` from `K_1` using domain-separated keyed `SHA3-256` rejection sampling
+    /// (panics if called after `burn_seeds()`, H-13).
+    pub fn selected_block_index(&self, stream_epoch: u64) -> usize {
+        self.try_selected_block_index(stream_epoch)
+            .expect("BsmStreamExpander::selected_block_index called after burn_seeds()")
+    }
+
     /// Observe a single ephemeral block from the public high-rate stream.
     ///
-    /// H-21 hardening:
-    /// - Rejects low-entropy/degenerate sampled blocks via `check_entropy_health`.
+    /// H-13 / H-08 / H-21 hardening:
+    /// - Fails closed immediately if `seeds_burned == true`.
+    /// - Rejects low-entropy/degenerate sampled blocks via `check_entropy_health` AND
+    ///   `ContinuousHealthMonitor`.
     /// - Rejects replayed sampled blocks across epochs via `seen_block_digests`.
     /// - Rotates the Toeplitz seed per `stream_epoch` and binds the extracted keystream through
     ///   a domain-separated keyed `SHAKE256` sponge KDF so linear `GF(2)` block combinations and
@@ -1721,6 +1761,11 @@ impl BsmStreamExpander {
         block_index: usize,
         block_bytes: &[u8],
     ) -> Result<bool, KeyTransportError> {
+        if self.seeds_burned {
+            return Err(KeyTransportError::BsmStreamError(
+                "BsmStreamExpander seeds have already been burned".into(),
+            ));
+        }
         if block_index >= self.blocks_per_epoch {
             return Err(KeyTransportError::BsmStreamError(format!(
                 "block_index {block_index} >= blocks_per_epoch {}",
@@ -1728,7 +1773,7 @@ impl BsmStreamExpander {
             )));
         }
 
-        let target = self.selected_block_index(stream_epoch);
+        let target = self.try_selected_block_index(stream_epoch)?;
         if block_index != target {
             self.total_blocks_observed += 1;
             return Ok(false);
@@ -1745,8 +1790,13 @@ impl BsmStreamExpander {
                 "stream_epoch {stream_epoch} was already sampled"
             )));
         }
-        // H-21: Health-gate sampled block before accepting or consuming epoch slot!
+        // H-08 / H-21: Health-gate sampled block with BOTH NIST SP 800-90B + runs/autocorrelation
+        // AND ContinuousHealthMonitor BEFORE accepting or consuming epoch slot!
         if let Err(err) = check_entropy_health(block_bytes, 6.0) {
+            return Err(KeyTransportError::EntropyHealthRejected(err.to_string()));
+        }
+        let mut mon = crate::hw_entropy::ContinuousHealthMonitor::new();
+        if let Err(err) = mon.check(block_bytes) {
             return Err(KeyTransportError::EntropyHealthRejected(err.to_string()));
         }
         // H-21: Deduplicate sampled blocks across epochs so replayed stream blocks never repeat pads!
@@ -1840,9 +1890,11 @@ impl BsmStreamExpander {
         self.sampled_epochs.len()
     }
 
-    /// Volatile-zeroize `K_1`, `K_2`, and sampled buffers immediately.
+    /// Volatile-zeroize `K_1`, `K_2`, and sampled buffers immediately and permanently latch
+    /// `seeds_burned = true` so no subsequent extraction can run on zeroized seeds (H-13).
     #[inline]
     pub fn burn_seeds(&mut self) {
+        self.seeds_burned = true;
         zeroize_slice(&mut self.sampler_seed_k1);
         zeroize_u64_slice(&mut self.toeplitz_seed_words);
         zeroize_slice(&mut self.sampled_buf);
@@ -2209,7 +2261,7 @@ impl SplitCourierVault {
                     .try_into()
                     .expect("16-byte mac_s"),
             );
-            if mac_r >= PRIME_P || mac_s >= PRIME_P {
+            if mac_r == 0 || mac_r >= PRIME_P || mac_s >= PRIME_P {
                 zeroize_slice(&mut combined);
                 return Err(KeyTransportError::VaultManifestMacFailed);
             }
@@ -2343,10 +2395,22 @@ impl TieredKeyMesh {
                         contrib.tier
                     )));
                 }
+                let mut mon = crate::hw_entropy::ContinuousHealthMonitor::new();
+                if let Err(err) = mon.check(slice) {
+                    return Err(KeyTransportError::EntropyHealthRejected(format!(
+                        "tier {} failed NIST SP 800-90B monitor: {err}",
+                        contrib.tier
+                    )));
+                }
             } else {
                 let all_zero = slice.iter().all(|&b| b == 0);
                 let all_same = slice.len() >= 2 && slice.iter().all(|&b| b == slice[0]);
-                if all_zero || all_same {
+                let mut seen = [false; 256];
+                for &b in slice {
+                    seen[b as usize] = true;
+                }
+                let distinct = seen.iter().filter(|&&x| x).count();
+                if all_zero || all_same || (slice.len() >= 8 && distinct < 4) {
                     return Err(KeyTransportError::EntropyHealthRejected(format!(
                         "tier {} supplied degenerate short contribution (< 32 B)",
                         contrib.tier
@@ -2371,19 +2435,30 @@ impl TieredKeyMesh {
             otp_xor_turbo_in_place(&mut composed, &contrib.key_bytes[..out_len]);
         }
 
-        // Verify online entropy health before accepting composed OTP material, including < 32 B.
+        // Verify online entropy health before accepting composed OTP material, including < 32 B (H-08).
         if composed.len() >= 32 {
             if let Err(err) = check_entropy_health(&composed, 6.0) {
+                zeroize_slice(&mut composed);
+                return Err(KeyTransportError::EntropyHealthRejected(err.to_string()));
+            }
+            let mut mon = crate::hw_entropy::ContinuousHealthMonitor::new();
+            if let Err(err) = mon.check(&composed) {
                 zeroize_slice(&mut composed);
                 return Err(KeyTransportError::EntropyHealthRejected(err.to_string()));
             }
         } else {
             let all_zero = composed.iter().all(|&b| b == 0);
             let all_same = composed.len() >= 2 && composed.iter().all(|&b| b == composed[0]);
-            if all_zero || all_same {
+            let mut seen = [false; 256];
+            for &b in &composed {
+                seen[b as usize] = true;
+            }
+            let distinct = seen.iter().filter(|&&x| x).count();
+            if all_zero || all_same || (composed.len() >= 8 && distinct < 4) {
                 zeroize_slice(&mut composed);
                 return Err(KeyTransportError::EntropyHealthRejected(
-                    "short composed OTP buffer (< 32 B) is degenerate (all-zero or constant)".into(),
+                    "short composed OTP buffer (< 32 B) is degenerate (all-zero, constant, or low-alphabet)"
+                        .into(),
                 ));
             }
         }
@@ -3109,5 +3184,93 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rec.pad_bytes, secret);
+
+        // C-07 regression: `+ PRIME_P` non-canonical mutation MUST NOT pass verify_hop_mac_ref,
+        // RelayTransitReceipt::verify, or burn honest hop keys!
+        let (valid_pkts_c07, receipts_c07) = MultiPathPadTransport::split_pad_chunk(
+            0xBEEF_0002,
+            8,
+            &secret,
+            3,
+            &relays,
+            E2eCwKey::from_parts(e2e_r, e2e_s).unwrap(),
+            (0..4)
+                .map(|i| RelayHopKey::from_parts(hop_raw[i].0, hop_raw[i].1, hop_raw[i].2).unwrap())
+                .collect(),
+        )
+        .unwrap();
+        let mut mut_limb_pkt = valid_pkts_c07[0].clone();
+        mut_limb_pkt.share_limbs[0] = mut_limb_pkt.share_limbs[0].wrapping_add(PRIME_P);
+        assert!(
+            !mut_limb_pkt.verify_hop_mac(
+                RelayHopKey::from_parts(hop_raw[0].0, hop_raw[0].1, hop_raw[0].2).unwrap()
+            ),
+            "C-07: +PRIME_P limb mutation must fail verify_hop_mac"
+        );
+        let mut mut_e2e_pkt = valid_pkts_c07[0].clone();
+        let e2e_raw = u128::from_be_bytes(mut_e2e_pkt.e2e_mac).wrapping_add(PRIME_P);
+        mut_e2e_pkt.e2e_mac = e2e_raw.to_be_bytes();
+        assert!(
+            !mut_e2e_pkt.verify_hop_mac(
+                RelayHopKey::from_parts(hop_raw[0].0, hop_raw[0].1, hop_raw[0].2).unwrap()
+            ),
+            "C-07: +PRIME_P e2e_mac mutation must fail verify_hop_mac"
+        );
+        let mut mut_hopmac_pkt = valid_pkts_c07[0].clone();
+        let hm_raw = u128::from_be_bytes(mut_hopmac_pkt.relay_hop_mac).wrapping_add(PRIME_P);
+        mut_hopmac_pkt.relay_hop_mac = hm_raw.to_be_bytes();
+        assert!(
+            !receipts_c07[0].verify(
+                &mut_hopmac_pkt,
+                RelayHopKey::from_parts(hop_raw[0].0, hop_raw[0].1, hop_raw[0].2).unwrap(),
+            ),
+            "C-07: +PRIME_P relay_hop_mac mutation must fail RelayTransitReceipt::verify"
+        );
+
+        // H-12 regression: prepending 10 unauthenticated garbage packets per relay MUST NOT burn
+        // honest relays' hop keys before the genuine packets in the same slice!
+        let mut flooded = Vec::new();
+        for _ in 0..10 {
+            let mut g0 = valid_pkts_c07[0].clone();
+            g0.share_limbs[0] = add_mod(g0.share_limbs[0], 1);
+            flooded.push(g0);
+            let mut g1 = valid_pkts_c07[1].clone();
+            g1.share_limbs[0] = add_mod(g1.share_limbs[0], 1);
+            flooded.push(g1);
+        }
+        flooded.push(mut_limb_pkt);
+        flooded.extend(valid_pkts_c07);
+        let hop_keys_h12: BTreeMap<ValidatorId, RelayHopKey> = relays
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                (
+                    r.validator_id,
+                    RelayHopKey::from_parts(hop_raw[i].0, hop_raw[i].1, hop_raw[i].2).unwrap(),
+                )
+            })
+            .collect();
+        let rec_h12 = MultiPathPadTransport::reconstruct_and_verify(
+            &flooded,
+            3,
+            E2eCwKey::from_parts(e2e_r, e2e_s).unwrap(),
+            hop_keys_h12,
+        )
+        .expect("H-12 / C-07: garbage and +PRIME_P packets must not burn honest hop keys");
+        assert_eq!(rec_h12.pad_bytes, secret);
+
+        // H-13 regression: BsmStreamExpander::observe_stream_block MUST fail closed after burn_seeds()!
+        let (k1, k2) = BsmStreamExpander::generate_shared_seeds();
+        let mut bsm_burned = BsmStreamExpander::new(k1, k2, MIN_BSM_BLOCKS_PER_EPOCH).unwrap();
+        let idx_before = bsm_burned.try_selected_block_index(0).unwrap();
+        bsm_burned.burn_seeds();
+        assert!(bsm_burned.are_seeds_burned());
+        assert!(bsm_burned.try_selected_block_index(0).is_err());
+        let mut block = vec![0u8; BSM_SAMPLE_BLOCK_BYTES];
+        fill_os_random(&mut block);
+        assert!(
+            bsm_burned.observe_stream_block(0, idx_before, &block).is_err(),
+            "H-13: observe_stream_block after burn_seeds must fail closed"
+        );
     }
 }

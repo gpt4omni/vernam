@@ -1380,7 +1380,12 @@ impl PadBook for WalPadBook {
 
 #[cfg(all(
     target_os = "linux",
-    any(target_arch = "aarch64", target_arch = "arm")
+    any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    )
 ))]
 const UNIX_O_NOFOLLOW: i32 = 0o100000;
 
@@ -1390,9 +1395,7 @@ const UNIX_O_NOFOLLOW: i32 = 0o100000;
         target_arch = "aarch64",
         target_arch = "arm",
         target_arch = "powerpc",
-        target_arch = "powerpc64",
-        target_arch = "mips",
-        target_arch = "mips64"
+        target_arch = "powerpc64"
     ))
 ))]
 const UNIX_O_NOFOLLOW: i32 = 0o400000;

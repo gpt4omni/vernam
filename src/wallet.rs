@@ -160,8 +160,12 @@ pub fn compute_wallet_auth_tag_bound(
             "invalid Carter-Wegman auth key (r must be in (0, PRIME_P), s in [0, PRIME_P))".into(),
         ));
     }
-    let commit_lo = u128::from_le_bytes(commitment_hash[0..16].try_into().unwrap()) & PRIME_P;
-    let commit_hi = u128::from_le_bytes(commitment_hash[16..32].try_into().unwrap()) & PRIME_P;
+    // M-03: Split commitment_hash into four injective 64-bit limbs (< PRIME_P) so zero bits
+    // are ever discarded by `& PRIME_P` masking.
+    let commit_0 = u64::from_le_bytes(commitment_hash[0..8].try_into().unwrap()) as u128;
+    let commit_1 = u64::from_le_bytes(commitment_hash[8..16].try_into().unwrap()) as u128;
+    let commit_2 = u64::from_le_bytes(commitment_hash[16..24].try_into().unwrap()) as u128;
+    let commit_3 = u64::from_le_bytes(commitment_hash[24..32].try_into().unwrap()) as u128;
     let mut acc = mul_mod(reduce(domain as u128), r);
     for elem in [
         reduce(chain_id as u128),
@@ -172,8 +176,10 @@ pub fn compute_wallet_auth_tag_bound(
         reduce(fee as u128),
         reduce(nonce as u128),
         reduce(expiry_height as u128),
-        reduce(commit_lo),
-        reduce(commit_hi),
+        commit_0,
+        commit_1,
+        commit_2,
+        commit_3,
         reduce(pad_id as u128),
     ] {
         acc = mul_mod(add_mod(acc, elem), r);

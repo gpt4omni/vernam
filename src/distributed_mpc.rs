@@ -1876,6 +1876,9 @@ impl DaemonSecurityPolicy {
 struct RoundMailbox {
     received: [Option<PeerRoundMsg>; DIST_NUM_VALIDATORS],
     count: usize,
+    /// Per-peer abort codes so a single Byzantine validator (`f = 1`) can NEVER unilaterally
+    /// abort a round; requires `>= 2` (`f + 1`) distinct peers (H-06).
+    abort_peers: [Option<u8>; DIST_NUM_VALIDATORS],
     aborted: Option<u8>,
     created_at: Instant,
     creator_peer: usize,
@@ -1886,6 +1889,7 @@ impl RoundMailbox {
         Self {
             received: [None, None, None, None],
             count: 0,
+            abort_peers: [None, None, None, None],
             aborted: None,
             created_at: Instant::now(),
             creator_peer,
@@ -1893,16 +1897,21 @@ impl RoundMailbox {
     }
 }
 
-/// H-15 / C-03: Exclusive per-bucket turnstile driven strictly by a daemon-assigned contiguous
-/// sequence number (`1, 2, 3, ...`) allocated post-RTT1 and broadcast inside `GammaRevealPayload`.
+/// H-15 / C-03 / H-06 / M-06: Exclusive per-bucket turnstile with bounded gap recovery and
+/// mint/transfer mutual exclusion.
 /// Guarantees:
-/// - Identical total execution order across all 4 daemons (ZERO AB-BA deadlock under concurrency!).
-/// - Completely decoupled from client-chosen `tx_id` (failed overdraft at `tx_id = bank_capacity - 1`
-///   can NEVER ratchet or permanently lock out the bucket!).
+/// - Identical total execution order across all 4 daemons (ZERO AB-BA deadlock under concurrency).
+/// - Bounded recovery past dead/skipped `V0` sequences so 1 Byzantine peer can NEVER permanently
+///   freeze a bucket (H-06).
+/// - Serializes `MSG_CLIENT_MINT` bucket mutations against transfers on the same bucket (M-06).
 struct BucketTurnstile {
     next_alloc_seq: u64,
     next_turn_seq: u64,
     skipped_seqs: BTreeSet<u64>,
+    registered_seqs: BTreeSet<u64>,
+    seen_seqs: BTreeSet<u64>,
+    active_transfer: Option<u64>,
+    active_mints: usize,
 }
 
 impl BucketTurnstile {
@@ -1911,23 +1920,66 @@ impl BucketTurnstile {
             next_alloc_seq: 1,
             next_turn_seq: 1,
             skipped_seqs: BTreeSet::new(),
+            registered_seqs: BTreeSet::new(),
+            seen_seqs: BTreeSet::new(),
+            active_transfer: None,
+            active_mints: 0,
         }
     }
 
     fn alloc_seq(&mut self) -> u64 {
         let s = self.next_alloc_seq;
-        self.next_alloc_seq = self.next_alloc_seq.wrapping_add(1);
+        self.next_alloc_seq = self.next_alloc_seq.wrapping_add(1).max(1);
         s
     }
 
+    /// Register a post-GAMMA_REVEAL sequence number, rejecting `0`, stale `< next_turn_seq`,
+    /// or duplicate sequence numbers from a Byzantine `V0` (H-06).
+    fn register_seq(&mut self, seq: u64) -> bool {
+        if seq == 0 || seq < self.next_turn_seq || !self.seen_seqs.insert(seq) {
+            return false;
+        }
+        self.registered_seqs.insert(seq);
+        true
+    }
+
+    /// Advance `next_turn_seq` past a dead missing gap sequence (`< target_seq`) when no transfer
+    /// holds the turnstile and `next_turn_seq` was never registered on this daemon (H-06).
+    fn recover_missing_gap_toward(&mut self, target_seq: u64) -> bool {
+        if self.active_transfer.is_some() {
+            return false;
+        }
+        let mut advanced = false;
+        while self.next_turn_seq < target_seq
+            && !self.registered_seqs.contains(&self.next_turn_seq)
+        {
+            self.skipped_seqs.remove(&self.next_turn_seq);
+            self.next_turn_seq = self.next_turn_seq.saturating_add(1);
+            advanced = true;
+            while self.skipped_seqs.remove(&self.next_turn_seq) {
+                self.next_turn_seq = self.next_turn_seq.saturating_add(1);
+            }
+        }
+        advanced
+    }
+
     fn finish_seq(&mut self, seq: u64, claimed: bool) {
+        self.registered_seqs.remove(&seq);
+        if self.active_transfer == Some(seq) {
+            self.active_transfer = None;
+        }
         if claimed && self.next_turn_seq == seq {
-            self.next_turn_seq = self.next_turn_seq.wrapping_add(1);
-        } else {
+            self.next_turn_seq = self.next_turn_seq.saturating_add(1);
+        } else if seq >= self.next_turn_seq {
             self.skipped_seqs.insert(seq);
         }
         while self.skipped_seqs.remove(&self.next_turn_seq) {
-            self.next_turn_seq = self.next_turn_seq.wrapping_add(1);
+            self.next_turn_seq = self.next_turn_seq.saturating_add(1);
+        }
+        // Keep seen_seqs bounded for long-lived daemons while preserving recent duplicate rejection.
+        let prune_below = self.next_turn_seq.saturating_sub(4_096);
+        if self.seen_seqs.len() > 8_192 {
+            self.seen_seqs.retain(|&s| s >= prune_below);
         }
     }
 }
@@ -2862,12 +2914,16 @@ fn run_peer_reader_loop(mut stream: TcpStream, inner: Arc<DaemonInner>, peer_id:
                         read_u8(&payload, &mut off),
                         read_u8(&payload, &mut off),
                     ) {
-                        // M-09: Only honor MSG_PEER_ABORT for an actively executing tx_id so a
-                        // single Byzantine peer can NEVER pre-poison future tx_id mailboxes!
-                        let is_active = inner
-                            .active_tx_ids
-                            .lock().unwrap_or_else(|e| e.into_inner())
-                            .contains(&tx_id);
+                        // H-06 / M-09: Only honor MSG_PEER_ABORT on ROUND_RTT1 for an actively
+                        // executing tx_id (honest daemons never emit MSG_PEER_ABORT on
+                        // ROUND_GAMMA_REVEAL or later rounds; closes single-Byzantine turnstile
+                        // deadlock DoS!).
+                        let is_active = round == ROUND_RTT1
+                            && inner
+                                .active_tx_ids
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .contains(&tx_id);
                         if is_active {
                             deposit_peer_round_msg(
                                 &inner,
@@ -3010,7 +3066,15 @@ fn deposit_peer_round_msg(
         .entry((tx_id, round))
         .or_insert_with(|| RoundMailbox::new(peer_id));
     if let PeerRoundMsg::Abort(code) = msg {
-        mb.aborted = Some(code);
+        // H-06: Require >= 2 (f + 1) distinct peers to trigger a fast peer abort so a single
+        // Byzantine validator can NEVER unilaterally abort an honest round!
+        if mb.abort_peers[peer_id].is_none() {
+            mb.abort_peers[peer_id] = Some(code);
+        }
+        let distinct_aborts = mb.abort_peers.iter().filter(|a| a.is_some()).count();
+        if distinct_aborts >= 2 && mb.aborted.is_none() {
+            mb.aborted = Some(code);
+        }
     } else if mb.received[peer_id].is_none() {
         mb.received[peer_id] = Some(msg);
         mb.count += 1;
@@ -3030,6 +3094,45 @@ fn deposit_peer_round_msg(
     if let Some(ready_round) = ready_round_opt {
         try_resolve_pending_bracha_commit(inner, tx_id, ready_round);
     }
+}
+
+/// H-07: Explicitly reap expired parked Bracha entries and ALWAYS release `in_flight_supply`
+/// for every evicted uncommitted `PendingBrachaDelta::Mint` so timed-out mints can never
+/// permanently leak supply capacity.
+fn reap_expired_pending_bracha(inner: &DaemonInner, now: Instant) {
+    let reap_ttl = inner.io_timeout.saturating_mul(16);
+    let mut pending = lock_recover(&inner.pending_bracha_commits);
+    let expired_keys: Vec<(u64, u8)> = pending
+        .iter()
+        .filter(|(_, e)| now.saturating_duration_since(e.created_at) >= reap_ttl)
+        .map(|(&k, _)| k)
+        .collect();
+    let mut released_mint_supply = 0u64;
+    for k in expired_keys {
+        if let Some(entry) = pending.remove(&k)
+            && let PendingBrachaDelta::Mint { public_amount, .. } = entry.delta
+        {
+            released_mint_supply = released_mint_supply.saturating_add(public_amount);
+        }
+    }
+    drop(pending);
+    if released_mint_supply > 0 {
+        let mut sup = lock_recover(&inner.mint_supply);
+        sup.in_flight_supply = sup.in_flight_supply.saturating_sub(released_mint_supply);
+    }
+}
+
+/// H-07: Returns `true` if `bucket_id` still has an unresolved parked Bracha commit delta
+/// (after reaping expired entries), preventing subsequent transfers or mints from reading stale
+/// pre-commit bucket shares.
+fn has_pending_bracha_for_bucket(inner: &DaemonInner, bucket_id: usize, now: Instant) -> bool {
+    reap_expired_pending_bracha(inner, now);
+    let pending = lock_recover(&inner.pending_bracha_commits);
+    pending.values().any(|entry| match &entry.delta {
+        PendingBrachaDelta::Mint { bucket_id: b, .. }
+        | PendingBrachaDelta::Transfer { bucket_id: b, .. } => *b == bucket_id,
+        PendingBrachaDelta::PssRefresh { .. } => true,
+    })
 }
 
 /// Atomically apply a verified Bracha-committed delta to local daemon state (C-05).
@@ -3412,12 +3515,11 @@ fn bracha_commit_agreement(
         let now = Instant::now();
         if now >= deadline {
             drop(map);
-            // C-05: Never blacklist `(key, echo_round)` or `(key, ready_round)` on a local timeout!
-            // Park the verified delta in `pending_bracha_commits` so late `>= 3` READY quorums
-            // still apply atomically if honest peers commit after a staggered Byzantine delay.
+            // C-05 / H-07: Reap expired parked deltas cleanly (releasing `in_flight_supply` for
+            // any expired uncommitted Mint!), then park this verified delta so late `>= 3` READY
+            // quorums still apply atomically if honest peers commit after staggered delay.
+            reap_expired_pending_bracha(inner, now);
             let mut pending = lock_recover(&inner.pending_bracha_commits);
-            let reap_ttl = inner.io_timeout.saturating_mul(16);
-            pending.retain(|_, e| now.saturating_duration_since(e.created_at) < reap_ttl);
             if pending.len() < MAX_PENDING_MAILBOXES {
                 pending.insert(
                     (key, ready_round),
@@ -3644,6 +3746,9 @@ fn handle_client_mint(
         }
     }
 
+    // H-07: Reap any expired uncommitted parked mints BEFORE evaluating in-flight supply cap!
+    reap_expired_pending_bracha(inner, Instant::now());
+
     // Reserve `public_amount` transiently under `mint_supply` with an RAII guard so concurrent
     // mints NEVER deadlock (zero network I/O under lock) and NEVER exceed `MAX_DIST_SUPPLY`.
     {
@@ -3688,6 +3793,54 @@ fn handle_client_mint(
         reserved: public_amount,
         committed: false,
     };
+
+    // M-06: Serialize MSG_CLIENT_MINT bucket mutations through the per-bucket ordering barrier
+    // so concurrent mints and transfers on the same bucket never diverge across daemons!
+    struct BucketMintBarrierGuard<'a> {
+        inner: &'a DaemonInner,
+        bucket_id: usize,
+    }
+    impl Drop for BucketMintBarrierGuard<'_> {
+        fn drop(&mut self) {
+            let (ref q_mu, ref q_cv) = self.inner.bucket_order[self.bucket_id];
+            let mut ts = lock_recover(q_mu);
+            ts.active_mints = ts.active_mints.saturating_sub(1);
+            q_cv.notify_all();
+        }
+    }
+    let _mint_barrier = {
+        let (ref q_mu, ref q_cv) = inner.bucket_order[bucket_id];
+        let deadline = Instant::now() + inner.io_timeout;
+        let mut ts = lock_recover(q_mu);
+        while ts.active_transfer.is_some() {
+            if inner.shutdown.load(Ordering::Acquire) {
+                return send_client_error(stream, inner, client_id, &DistributedMpcError::Shutdown);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return send_client_error(
+                    stream,
+                    inner,
+                    client_id,
+                    &DistributedMpcError::Timeout("waiting for bucket mint barrier"),
+                );
+            }
+            let (g, _) = q_cv
+                .wait_timeout(ts, deadline - now)
+                .unwrap_or_else(|e| e.into_inner());
+            ts = g;
+        }
+        ts.active_mints = ts.active_mints.saturating_add(1);
+        BucketMintBarrierGuard { inner, bucket_id }
+    };
+    if has_pending_bracha_for_bucket(inner, bucket_id, Instant::now()) {
+        return send_client_error(
+            stream,
+            inner,
+            client_id,
+            &DistributedMpcError::InconsistentShares,
+        );
+    }
 
     // C-04 / C-05: 2-round Bracha Reliable Broadcast directly over the public mint tuple
     // `(mint_key, client_id, bucket_id, slot, public_amount)`. On commit, every validator adds
@@ -4235,15 +4388,25 @@ fn execute_daemon_transfer(
         z_const = add_mod(mul_mod(z_const, gamma), d_dm1);
     }
 
-    // H-15 / C-03: Exclusive consensus-sequenced bucket turnstile! All 4 daemons enter in the
-    // EXACT contiguous sequence order `1, 2, 3, ...` assigned post-RTT1 (zero AB-BA deadlocks,
-    // zero client-controlled `tx_id` ratchet!).
+    // H-15 / C-03 / H-06 / M-06: Exclusive consensus-sequenced bucket turnstile with duplicate
+    // seq rejection, bounded gap recovery, and mint mutual exclusion!
     {
         let target_seq = seq_guard.assigned_seq;
         let (ref q_mu, ref q_cv) = inner.bucket_order[sub.bucket_id];
-        let turn_deadline = Instant::now() + inner.io_timeout;
         let mut ts = lock_recover(q_mu);
-        while ts.next_turn_seq != target_seq {
+        if !ts.register_seq(target_seq) {
+            seq_guard.assigned_seq = 0;
+            zeroize_u128(&mut v_i);
+            zeroize_u128(&mut r_i);
+            zeroize_u128_slice(&mut opened);
+            return Err(DistributedMpcError::ProtocolError(
+                "stale or duplicate bucket_seq from V0".to_string(),
+            ));
+        }
+        let turn_deadline = Instant::now() + inner.io_timeout;
+        let gap_grace = (inner.io_timeout / 2).max(Duration::from_millis(50));
+        let mut gap_wait_start: Option<Instant> = None;
+        while ts.next_turn_seq != target_seq || ts.active_mints > 0 || ts.active_transfer.is_some() {
             if inner.shutdown.load(Ordering::Acquire) {
                 zeroize_u128(&mut v_i);
                 zeroize_u128(&mut r_i);
@@ -4251,18 +4414,52 @@ fn execute_daemon_transfer(
                 return Err(DistributedMpcError::Shutdown);
             }
             let now = Instant::now();
+            // H-06: If V0 skipped a sequence or a prior tx never reached GAMMA_REVEAL on this
+            // daemon, recover past the missing gap after `gap_grace` instead of deadlocking forever.
+            if ts.next_turn_seq < target_seq
+                && ts.active_transfer.is_none()
+                && !ts.registered_seqs.contains(&ts.next_turn_seq)
+            {
+                let start = *gap_wait_start.get_or_insert(now);
+                if now.saturating_duration_since(start) >= gap_grace {
+                    if ts.recover_missing_gap_toward(target_seq) {
+                        q_cv.notify_all();
+                        gap_wait_start = None;
+                        continue;
+                    }
+                }
+            } else {
+                gap_wait_start = None;
+            }
             if now >= turn_deadline {
                 zeroize_u128(&mut v_i);
                 zeroize_u128(&mut r_i);
                 zeroize_u128_slice(&mut opened);
                 return Err(DistributedMpcError::Timeout("waiting for bucket turnstile"));
             }
+            let wait_dur = match gap_wait_start {
+                Some(start) => {
+                    let gap_rem = gap_grace.saturating_sub(now.saturating_duration_since(start));
+                    gap_rem.min(turn_deadline - now).max(Duration::from_millis(1))
+                }
+                None => turn_deadline - now,
+            };
             let (g, _) = q_cv
-                .wait_timeout(ts, turn_deadline - now)
+                .wait_timeout(ts, wait_dur)
                 .unwrap_or_else(|e| e.into_inner());
             ts = g;
         }
+        ts.active_transfer = Some(target_seq);
         seq_guard.claimed = true;
+    }
+
+    // H-07: Block new bucket transfers whenever any unresolved parked Bracha commit delta
+    // exists for `sub.bucket_id`, preventing reads of stale pre-commit bucket balance shares!
+    if has_pending_bracha_for_bucket(inner, sub.bucket_id, Instant::now()) {
+        zeroize_u128(&mut v_i);
+        zeroize_u128(&mut r_i);
+        zeroize_u128_slice(&mut opened);
+        return Err(DistributedMpcError::InconsistentShares);
     }
 
     // M-12: Acquire transient `epoch_rwlock.read()` when reading `sender_bal_i` and abort cleanly
@@ -7129,6 +7326,88 @@ mod tests {
         // H-16: PSS mailbox bounded capacity constants are active and well-formed.
         assert!(MAX_PENDING_PSS_PER_PEER > 0);
         assert!(MAX_PENDING_PSS_MAILBOXES >= MAX_PENDING_PSS_PER_PEER);
+
+        // H-06 regression: BucketTurnstile rejects duplicate/stale seqs and recovers past a
+        // skipped V0 sequence gap instead of permanently deadlocking the bucket!
+        let mut ts = BucketTurnstile::new();
+        assert!(!ts.register_seq(0));
+        assert!(ts.register_seq(2)); // V0 skipped seq=1!
+        assert!(!ts.register_seq(2)); // duplicate seq=2 rejected
+        assert!(ts.recover_missing_gap_toward(2));
+        assert_eq!(ts.next_turn_seq, 2);
+        ts.active_transfer = Some(2);
+        ts.finish_seq(2, true);
+        assert_eq!(ts.next_turn_seq, 3);
+        assert!(!ts.register_seq(2)); // stale seq=2 rejected
+
+        // H-06 regression: Single-peer MSG_PEER_ABORT must NOT trigger RoundMailbox abort!
+        let d0 = &cluster.daemon(0).inner;
+        let test_tx_id = 1u64;
+        deposit_peer_round_msg(d0, test_tx_id, ROUND_RTT1, 1, PeerRoundMsg::Abort(TX_STATUS_INVALID_BUCKET));
+        {
+            let map = lock_recover(&d0.mailboxes);
+            assert!(
+                map.get(&(test_tx_id, ROUND_RTT1)).unwrap().aborted.is_none(),
+                "H-06: 1 peer abort must not abort round"
+            );
+        }
+        deposit_peer_round_msg(d0, test_tx_id, ROUND_RTT1, 2, PeerRoundMsg::Abort(TX_STATUS_INVALID_BUCKET));
+        {
+            let map = lock_recover(&d0.mailboxes);
+            assert!(
+                map.get(&(test_tx_id, ROUND_RTT1)).unwrap().aborted.is_some(),
+                "H-06: 2 distinct peer aborts (f+1) confirm abort"
+            );
+        }
+
+        // H-07 regression: reaping an expired parked Mint delta MUST release in_flight_supply,
+        // and an active parked Transfer blocks new transfers on the same bucket!
+        {
+            let mut sup = lock_recover(&d0.mint_supply);
+            sup.in_flight_supply += 123_456;
+        }
+        let expired_at = Instant::now() - d0.io_timeout.saturating_mul(20);
+        {
+            let mut pend = lock_recover(&d0.pending_bracha_commits);
+            pend.insert(
+                (999_001, ROUND_MINT_READY),
+                PendingBrachaEntry {
+                    decision_digest: [0x11; 32],
+                    echo_round: ROUND_MINT_ECHO,
+                    ready_msg_type: MSG_PEER_MINT_READY,
+                    sent_ready: false,
+                    created_at: expired_at,
+                    delta: PendingBrachaDelta::Mint {
+                        bucket_id: 0,
+                        slot: 0,
+                        public_amount: 123_456,
+                    },
+                },
+            );
+            pend.insert(
+                (999_002, ROUND_TX_READY),
+                PendingBrachaEntry {
+                    decision_digest: [0x22; 32],
+                    echo_round: ROUND_TX_ECHO,
+                    ready_msg_type: MSG_PEER_TX_READY,
+                    sent_ready: false,
+                    created_at: Instant::now(),
+                    delta: PendingBrachaDelta::Transfer {
+                        bucket_id: 0,
+                        sender_slot: 0,
+                        v_i: 10,
+                        credit_deltas: [0u128; DIST_BUCKET_SIZE],
+                    },
+                },
+            );
+        }
+        assert!(has_pending_bracha_for_bucket(d0, 0, Instant::now()));
+        assert_eq!(
+            lock_recover(&d0.mint_supply).in_flight_supply,
+            0,
+            "H-07: expired parked mint must release in_flight_supply on reap"
+        );
+        lock_recover(&d0.pending_bracha_commits).clear();
 
         cluster.stop_all();
     }

@@ -433,9 +433,10 @@ const HOT_SESS_WAL_HEADER_LEN: usize = 8 + 32 + 32 + 32; // magic + seed + pub_s
 const HOT_SESS_WAL_V2_HEADER_LEN: usize = 8 + 4 + 4 + 32 + 32 + 32 + 32;
 const HOT_SESS_WAL_FLAG_ENCRYPTED: u32 = 0x0000_0001;
 const HOT_SESS_WAL_REC_LEN: usize = 8 + 2 + 16 + 32; // seq + leaf + sig_rand + rec_mac = 58 B
-/// Compact 36-byte witness prefix for non-canonical offending tx payloads (`b"DX32" || tx_digest`, H-03).
-const NON_CANONICAL_TX_WITNESS_MAGIC: &[u8; 4] = b"DX32";
-const NON_CANONICAL_TX_WITNESS_LEN: usize = 4 + 32;
+/// Compact 44-byte witness prefix for non-canonical offending tx payloads
+/// (`b"DX40" || tx_len_u64_le || tx_digest_32`, C-01).
+const NON_CANONICAL_TX_WITNESS_MAGIC: &[u8; 4] = b"DX40";
+const NON_CANONICAL_TX_WITNESS_LEN: usize = 4 + 8 + 32;
 
 #[inline]
 fn hot_sess_chain_step(
@@ -545,10 +546,11 @@ fn hot_sess_spend_msg16_from_digest(
     epoch: u64,
     amount: u64,
     seq: u64,
+    tx_len: u64,
     tx_digest: &[u8; 32],
 ) -> [u8; 16] {
     let mut h = Sha3_256::new();
-    h.update(b"VRNM_HOTSESS_SPEND_V2");
+    h.update(b"VRNM_HOTSESS_SPEND_V3");
     h.update(pub_seed);
     h.update(sig_rand);
     h.update(cert_id);
@@ -557,6 +559,7 @@ fn hot_sess_spend_msg16_from_digest(
     h.update(&epoch.to_be_bytes());
     h.update(&amount.to_be_bytes());
     h.update(&seq.to_be_bytes());
+    h.update(&tx_len.to_le_bytes());
     h.update(tx_digest);
     let d = h.finalize();
     let mut out = [0u8; 16];
@@ -579,14 +582,23 @@ fn hot_sess_spend_msg16(
 ) -> [u8; 16] {
     let tx_digest = sha3_256_domain(b"VRNM_HOTSESS_TX_V1", tx_bytes);
     hot_sess_spend_msg16_from_digest(
-        pub_seed, sig_rand, cert_id, lane, shard_id, epoch, amount, seq, &tx_digest,
+        pub_seed,
+        sig_rand,
+        cert_id,
+        lane,
+        shard_id,
+        epoch,
+        amount,
+        seq,
+        tx_bytes.len() as u64,
+        &tx_digest,
     )
 }
 
-/// H-03: Encode offending tx payload for `DelegationCapBreachProof` so every breach proof fits
-/// strictly within `MAX_COMPACT_FRAUD_PROOF_BYTES` (even for `H = 20` cold root keys and arbitrarily
-/// oversized non-canonical `tx_bytes`). Canonical 20 B `CompactFastTx` and 138 B `UnsignedTx` are
-/// kept verbatim; any other length is compressed to a 36 B `DX32 || tx_digest` witness.
+/// C-01 / H-03: Encode offending tx payload for `DelegationCapBreachProof` so every breach proof
+/// fits strictly within `MAX_COMPACT_FRAUD_PROOF_BYTES` while cryptographically preserving
+/// `tx_bytes.len()`. Canonical 20 B `CompactFastTx` and 138 B `UnsignedTx` are kept verbatim;
+/// any other length is compressed to a 44 B `DX40 || tx_len_u64_le || tx_digest` witness.
 fn encode_breach_tx_witness(tx_bytes: &[u8]) -> Vec<u8> {
     if tx_bytes.len() == COMPACT_FAST_TX_BYTES || tx_bytes.len() == UNSIGNED_TX_SIGNING_BYTES {
         tx_bytes.to_vec()
@@ -594,27 +606,44 @@ fn encode_breach_tx_witness(tx_bytes: &[u8]) -> Vec<u8> {
         let tx_digest = sha3_256_domain(b"VRNM_HOTSESS_TX_V1", tx_bytes);
         let mut out = Vec::with_capacity(NON_CANONICAL_TX_WITNESS_LEN);
         out.extend_from_slice(NON_CANONICAL_TX_WITNESS_MAGIC);
+        out.extend_from_slice(&(tx_bytes.len() as u64).to_le_bytes());
         out.extend_from_slice(&tx_digest);
         out
     }
 }
 
-/// H-03: Extract the 32-byte `VRNM_HOTSESS_TX_V1` digest from `offending_tx_bytes`, rejecting any
-/// payload length outside `{20, 36 (DX32 witness), 138}` so bloated fraud payloads fail closed.
-fn extract_breach_tx_digest(offending_tx_bytes: &[u8]) -> Result<[u8; 32], SessionError> {
+/// C-01 / H-03: Extract `(orig_tx_len, tx_digest)` from `offending_tx_bytes`, rejecting any
+/// payload length outside `{20, 44 (DX40 witness), 138}` and rejecting any `DX40` witness whose
+/// bound `orig_tx_len` is `0` or a canonical length (`20`, `138`) so canonical payloads MUST be
+/// supplied verbatim and honest spends can never be forged into `TxAmountMismatch` breaches.
+fn extract_breach_tx_digest(offending_tx_bytes: &[u8]) -> Result<(u64, [u8; 32]), SessionError> {
     if offending_tx_bytes.len() == NON_CANONICAL_TX_WITNESS_LEN
         && &offending_tx_bytes[0..4] == NON_CANONICAL_TX_WITNESS_MAGIC
     {
+        let mut len_bytes = [0u8; 8];
+        len_bytes.copy_from_slice(&offending_tx_bytes[4..12]);
+        let orig_tx_len = u64::from_le_bytes(len_bytes);
+        if orig_tx_len == 0
+            || orig_tx_len == COMPACT_FAST_TX_BYTES as u64
+            || orig_tx_len == UNSIGNED_TX_SIGNING_BYTES as u64
+        {
+            return Err(SessionError::InvalidParameters(
+                "DX40 witness cannot encode zero or canonical tx length",
+            ));
+        }
         let mut d = [0u8; 32];
-        d.copy_from_slice(&offending_tx_bytes[4..36]);
-        Ok(d)
+        d.copy_from_slice(&offending_tx_bytes[12..44]);
+        Ok((orig_tx_len, d))
     } else if offending_tx_bytes.len() == COMPACT_FAST_TX_BYTES
         || offending_tx_bytes.len() == UNSIGNED_TX_SIGNING_BYTES
     {
-        Ok(sha3_256_domain(b"VRNM_HOTSESS_TX_V1", offending_tx_bytes))
+        Ok((
+            offending_tx_bytes.len() as u64,
+            sha3_256_domain(b"VRNM_HOTSESS_TX_V1", offending_tx_bytes),
+        ))
     } else {
         Err(SessionError::InvalidParameters(
-            "offending_tx_bytes must be 20B CompactFastTx, 138B UnsignedTx, or 36B DX32 witness",
+            "offending_tx_bytes must be 20B CompactFastTx, 138B UnsignedTx, or 44B DX40 witness",
         ))
     }
 }
@@ -709,7 +738,8 @@ impl fmt::Debug for HotSessionSpendSig {
 
 impl HotSessionSpendSig {
     /// Verify this hot-session spend signature strictly against `expected_session_key_root` using
-    /// a precomputed `VRNM_HOTSESS_TX_V1` digest (supports compact 36 B `DX32` fraud witnesses, H-03).
+    /// a precomputed `(tx_len, VRNM_HOTSESS_TX_V1 digest)` pair (supports compact 44 B `DX40`
+    /// fraud witnesses with length binding, C-01).
     #[allow(clippy::too_many_arguments)]
     pub fn verify_with_tx_digest(
         &self,
@@ -720,9 +750,10 @@ impl HotSessionSpendSig {
         epoch: u64,
         amount: u64,
         seq: u64,
+        tx_len: u64,
         tx_digest: &[u8; 32],
     ) -> bool {
-        if (self.leaf_index as usize) >= HOT_SESS_OTS_LEAVES {
+        if (self.leaf_index as usize) >= HOT_SESS_OTS_LEAVES || tx_len == 0 {
             return false;
         }
         let msg16 = hot_sess_spend_msg16_from_digest(
@@ -734,6 +765,7 @@ impl HotSessionSpendSig {
             epoch,
             amount,
             seq,
+            tx_len,
             tx_digest,
         );
         let nibbles = hot_sess_nibbles(&msg16);
@@ -786,6 +818,7 @@ impl HotSessionSpendSig {
             epoch,
             amount,
             seq,
+            tx_bytes.len() as u64,
             &tx_digest,
         )
     }
@@ -1505,9 +1538,9 @@ impl DelegationCapBreachProof {
             &self.header.signing_bytes(),
             &self.owner_sig,
         )?;
-        // H-03: Enforce bounded canonical/witness offending_tx_bytes (`20 B`, `36 B DX32`, or `138 B`)
-        // and verify `session_sig` directly over the extracted 32-byte tx digest!
-        let tx_digest = extract_breach_tx_digest(&self.offending_tx_bytes)?;
+        // C-01 / H-03: Enforce bounded canonical/witness offending_tx_bytes (`20 B`, `44 B DX40`,
+        // or `138 B`) and verify `session_sig` directly over the length-bound 32-byte tx digest!
+        let (orig_tx_len, tx_digest) = extract_breach_tx_digest(&self.offending_tx_bytes)?;
         if !self.session_sig.verify_with_tx_digest(
             &self.header.session_key_root,
             &self.cert_id,
@@ -1516,6 +1549,7 @@ impl DelegationCapBreachProof {
             self.claimed_epoch,
             self.claimed_amount,
             self.claimed_seq,
+            orig_tx_len,
             &tx_digest,
         ) {
             return Err(SessionError::InvalidSessionSignature);
@@ -1648,7 +1682,7 @@ impl DelegationCapBreachProof {
         state_auth_key: &[u8; 32],
     ) -> Result<(), SessionError> {
         self.verify_signatures()?;
-        let tx_digest = extract_breach_tx_digest(&self.offending_tx_bytes)?;
+        let (_orig_tx_len, tx_digest) = extract_breach_tx_digest(&self.offending_tx_bytes)?;
         if !commitment.verify(state_auth_key)
             || commitment.chain_id != self.header.chain_id
             || !ct_eq_32(&commitment.cert_id, &self.cert_id)
@@ -1923,7 +1957,8 @@ impl SessionCapTracker {
         if !ct_eq_32(&cert_id, &breach.cert_id) {
             return None;
         }
-        let rejected_tx_digest = extract_breach_tx_digest(&breach.offending_tx_bytes).ok()?;
+        let (_orig_len, rejected_tx_digest) =
+            extract_breach_tx_digest(&breach.offending_tx_bytes).ok()?;
         let auth_mac = SessionStateCommitment::compute_mac(
             self.header.chain_id,
             &cert_id,
@@ -2842,10 +2877,31 @@ pub fn eval_poly_f127(coeffs: &[u128], x: u128) -> u128 {
     acc
 }
 
+/// Encode Mode B execution context `(chain_id, shard_id, epoch)` into a canonical `F_(2^127 - 1)`
+/// field element bound cryptographically into every individual `LinearUssSlot` signature (H-02).
+#[inline]
+pub fn encode_mode_b_context_limb(chain_id: u64, shard_id: u16, epoch: u64) -> u128 {
+    let mut h = Sha3_256::new();
+    h.update(b"VRNM_MODE_B_CTX_V1");
+    h.update(&chain_id.to_be_bytes());
+    h.update(&shard_id.to_be_bytes());
+    h.update(&epoch.to_be_bytes());
+    let d = h.finalize();
+    let mut lo = [0u8; 16];
+    lo.copy_from_slice(&d[0..16]);
+    let raw = u128::from_le_bytes(lo) & PRIME_P;
+    if raw == PRIME_P {
+        0
+    } else {
+        raw
+    }
+}
+
 /// Strictly linear, move-only single-use degree-`(N - 1)` multireceiver USS signing slot for one
-/// fast-path tx (`A_0(X), A_1(X), A_2(X)` over `F_(2^127 - 1)`).
+/// fast-path tx (`A_0(X), A_1(X), A_2(X), A_3(X)` over `F_(2^127 - 1)`).
 ///
-/// Omits `Clone`/`Copy` so Rust ownership statically prevents two-time slot reuse (C-16).
+/// Omits `Clone`/`Copy` so Rust ownership statically prevents two-time slot reuse (C-16),
+/// and binds `(chain_id, shard_id, epoch)` via `A_3(X)` into every individual signature (H-02).
 /// Survives `N - 1` of `N` colluding validators even if `P = NP`!
 pub struct LinearUssSlot {
     pub slot_id: u64,
@@ -2853,11 +2909,18 @@ pub struct LinearUssSlot {
     a0: Vec<u128>,
     a1: Vec<u128>,
     a2: Vec<u128>,
+    a3: Vec<u128>,
 }
 
 impl Drop for LinearUssSlot {
     fn drop(&mut self) {
-        for c in self.a0.iter_mut().chain(self.a1.iter_mut()).chain(self.a2.iter_mut()) {
+        for c in self
+            .a0
+            .iter_mut()
+            .chain(self.a1.iter_mut())
+            .chain(self.a2.iter_mut())
+            .chain(self.a3.iter_mut())
+        {
             zeroize_u128(c);
         }
     }
@@ -2873,8 +2936,9 @@ impl fmt::Debug for LinearUssSlot {
     }
 }
 
-/// Honest verifier `h`'s private scalar evaluation triple `(A_0(v_h), A_1(v_h), A_2(v_h))` at
-/// `v_h = (h + 1) as u128` for one [`LinearUssSlot`], explicitly bound to `sender_idx` (M-05).
+/// Honest verifier `h`'s private scalar evaluation tuple
+/// `(A_0(v_h), A_1(v_h), A_2(v_h), A_3(v_h))` at `v_h = (h + 1) as u128` for one
+/// [`LinearUssSlot`], explicitly bound to `sender_idx` (M-05) and context limb `A_3` (H-02).
 #[derive(Clone)]
 pub struct LinearUssVerifierEval {
     pub sender_idx: u32,
@@ -2883,6 +2947,7 @@ pub struct LinearUssVerifierEval {
     pub a0_eval: u128,
     pub a1_eval: u128,
     pub a2_eval: u128,
+    pub a3_eval: u128,
 }
 
 impl Drop for LinearUssVerifierEval {
@@ -2890,6 +2955,7 @@ impl Drop for LinearUssVerifierEval {
         zeroize_u128(&mut self.a0_eval);
         zeroize_u128(&mut self.a1_eval);
         zeroize_u128(&mut self.a2_eval);
+        zeroize_u128(&mut self.a3_eval);
     }
 }
 
@@ -2930,11 +2996,12 @@ impl LinearUssSlot {
             a0: rand_poly(num_verifiers),
             a1: rand_poly(num_verifiers),
             a2: rand_poly(num_verifiers),
+            a3: rand_poly(num_verifiers),
         })
     }
 
-    /// Derive verifier `verifier_idx`'s independent evaluation triple at `x = verifier_idx + 1`,
-    /// bound to `sender_idx` (closing M-05).
+    /// Derive verifier `verifier_idx`'s independent evaluation tuple at `x = verifier_idx + 1`,
+    /// bound to `sender_idx` (closing M-05 / H-02).
     pub fn derive_verifier_eval_for_sender(
         &self,
         verifier_idx: usize,
@@ -2952,10 +3019,11 @@ impl LinearUssSlot {
             a0_eval: eval_poly_f127(&self.a0, x),
             a1_eval: eval_poly_f127(&self.a1, x),
             a2_eval: eval_poly_f127(&self.a2, x),
+            a3_eval: eval_poly_f127(&self.a3, x),
         })
     }
 
-    /// Derive verifier `verifier_idx`'s evaluation triple for `sender_idx = 0`.
+    /// Derive verifier `verifier_idx`'s evaluation tuple for `sender_idx = 0`.
     pub fn derive_verifier_eval(
         &self,
         verifier_idx: usize,
@@ -2963,17 +3031,27 @@ impl LinearUssSlot {
         self.derive_verifier_eval_for_sender(verifier_idx, 0)
     }
 
-    /// Compute the exact degree-`(N - 1)` linear signature polynomial
-    /// `sigma(X) = A_0(X) + w0 * A_1(X) + w1 * A_2(X) mod P` and consume this one-time slot.
-    pub fn sign_and_consume(self, w0: u128, w1: u128) -> Result<Vec<u128>, SessionError> {
+    /// Compute the exact degree-`(N - 1)` context-bound linear signature polynomial
+    /// `sigma(X) = A_0(X) + w0 * A_1(X) + w1 * A_2(X) + w_ctx * A_3(X) mod P` where
+    /// `w_ctx = encode_mode_b_context_limb(chain_id, shard_id, epoch)` and consume this
+    /// one-time slot (closing H-02 cross-chain/shard/epoch replay).
+    pub fn sign_and_consume(
+        self,
+        chain_id: u64,
+        shard_id: u16,
+        epoch: u64,
+        w0: u128,
+        w1: u128,
+    ) -> Result<Vec<u128>, SessionError> {
         if w0 >= PRIME_P || w1 >= PRIME_P {
             return Err(SessionError::InvalidParameters("non-canonical limb >= PRIME_P"));
         }
+        let w_ctx = encode_mode_b_context_limb(chain_id, shard_id, epoch);
         let mut sig = Vec::with_capacity(self.num_verifiers);
         for d in 0..self.num_verifiers {
             let term = add_mod(
-                self.a0[d],
-                add_mod(mul_mod(w0, self.a1[d]), mul_mod(w1, self.a2[d])),
+                add_mod(self.a0[d], mul_mod(w0, self.a1[d])),
+                add_mod(mul_mod(w1, self.a2[d]), mul_mod(w_ctx, self.a3[d])),
             );
             sig.push(term);
         }
@@ -2981,8 +3059,8 @@ impl LinearUssSlot {
     }
 }
 
-/// Mode B folded batch USS polynomial `Sigma_batch(X) = sum_{i=0}^{B-1} gamma^i * sigma_i(X) mod P`
-/// — **exact degree `N - 1`** (`16 * N` bytes TOTAL for an entire batch of `16,384` txs!).
+/// Mode B folded batch USS polynomial `Sigma_batch(X) = sum_{i=0}^{B-1} gamma^(i+1) * sigma_i(X) mod P`
+/// with exact degree `N - 1` (`16 * N` bytes TOTAL for an entire batch of `16,384` txs!).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModeBFoldedUssProof {
     pub num_verifiers: usize,
@@ -2999,7 +3077,9 @@ impl ModeBFoldedUssProof {
         self.sigma_batch_coeffs.len() * 16
     }
 
-    /// Fold `B` individual degree-`(N - 1)` USS signatures into ONE degree-`(N - 1)` polynomial.
+    /// Fold `B` individual degree-`(N - 1)` USS signatures into ONE degree-`(N - 1)` polynomial,
+    /// starting the challenge weight at `gamma^1` (`sum_{i=0}^{B-1} gamma^{i+1} * sigma_i(X)`)
+    /// so even a 1-tx batch (`B = 1`) cryptographically binds `gamma` (closing H-02).
     pub fn fold_signatures(
         num_verifiers: usize,
         gamma: u128,
@@ -3011,7 +3091,7 @@ impl ModeBFoldedUssProof {
             ));
         }
         let mut coeffs = vec![0u128; num_verifiers];
-        let mut g_pow = 1u128;
+        let mut g_pow = gamma;
         for sig in individual_sigs {
             if sig.len() != num_verifiers {
                 return Err(SessionError::InvalidParameters(
@@ -3066,10 +3146,14 @@ impl ModeBFoldedUssProof {
     }
 
     /// Internal verifier evaluation check (private, H-02: callers MUST go through
-    /// [`Self::verify_on_verifier_bound`] or [`Self::verify_on_verifier_context_bound`] so
-    /// attacker-supplied `self.gamma` can never be trusted unbound!).
+    /// [`Self::verify_on_verifier_context_bound`] so both `gamma` AND per-tx
+    /// `(chain_id, shard_id, epoch)` context limbs are enforced!).
+    #[allow(clippy::too_many_arguments)]
     fn verify_on_verifier(
         &self,
+        chain_id: u64,
+        shard_id: u16,
+        epoch: u64,
         verifier_x: u64,
         tx_limbs: &[(u128, u128)],
         verifier_evals: &[LinearUssVerifierEval],
@@ -3103,9 +3187,10 @@ impl ModeBFoldedUssProof {
                 ));
             }
         }
+        let w_ctx = encode_mode_b_context_limb(chain_id, shard_id, epoch);
         let lhs = eval_poly_f127(&self.sigma_batch_coeffs, verifier_x as u128);
         let mut rhs = 0u128;
-        let mut g_pow = 1u128;
+        let mut g_pow = self.gamma;
         // M-05: Key seen slots by `(sender_idx, slot_id)` and bind `w0` sender to `ev.sender_idx`.
         let mut seen_slots: BTreeSet<(u32, u64)> = BTreeSet::new();
         for i in 0..self.batch_len {
@@ -3129,14 +3214,18 @@ impl ModeBFoldedUssProof {
             if !seen_slots.insert((ev.sender_idx, ev.slot_id)) {
                 return Err(SessionError::PadAlreadyBurned);
             }
-            if ev.a0_eval >= PRIME_P || ev.a1_eval >= PRIME_P || ev.a2_eval >= PRIME_P {
+            if ev.a0_eval >= PRIME_P
+                || ev.a1_eval >= PRIME_P
+                || ev.a2_eval >= PRIME_P
+                || ev.a3_eval >= PRIME_P
+            {
                 return Err(SessionError::InvalidParameters(
                     "non-canonical Mode B verifier evaluation >= PRIME_P",
                 ));
             }
             let expected_i = add_mod(
-                ev.a0_eval,
-                add_mod(mul_mod(w0, ev.a1_eval), mul_mod(w1, ev.a2_eval)),
+                add_mod(ev.a0_eval, mul_mod(w0, ev.a1_eval)),
+                add_mod(mul_mod(w1, ev.a2_eval), mul_mod(w_ctx, ev.a3_eval)),
             );
             rhs = add_mod(rhs, mul_mod(g_pow, expected_i));
             g_pow = mul_mod(g_pow, self.gamma);
@@ -3149,10 +3238,14 @@ impl ModeBFoldedUssProof {
         Ok(())
     }
 
-    /// Verify Mode B folded proof while enforcing exact post-commit Fiat-Shamir `gamma` binding (C-16).
-    pub fn verify_on_verifier_bound(
+    /// Private bound verifier enforcing exact post-commit Fiat-Shamir `gamma` binding (H-02).
+    #[allow(clippy::too_many_arguments)]
+    fn verify_on_verifier_bound(
         &self,
         expected_gamma: u128,
+        chain_id: u64,
+        shard_id: u16,
+        epoch: u64,
         verifier_x: u64,
         tx_limbs: &[(u128, u128)],
         verifier_evals: &[LinearUssVerifierEval],
@@ -3162,12 +3255,12 @@ impl ModeBFoldedUssProof {
                 "Mode B proof.gamma does not match committed batch challenge",
             ));
         }
-        self.verify_on_verifier(verifier_x, tx_limbs, verifier_evals)
+        self.verify_on_verifier(chain_id, shard_id, epoch, verifier_x, tx_limbs, verifier_evals)
     }
 
     /// H-02: Verify Mode B folded proof while independently recomputing `expected_gamma` directly
-    /// from `(chain_id, shard_id, epoch, batch_seq, tx_limbs, verifier_evals)` so a malicious
-    /// proposer can NEVER reorder transactions using `gamma' = gamma^-1 mod P`.
+    /// from `(chain_id, shard_id, epoch, batch_seq, tx_limbs, verifier_evals)` AND verifying
+    /// every individual signature's `(chain_id, shard_id, epoch)` context limb `A_3(X)`.
     #[allow(clippy::too_many_arguments)]
     pub fn verify_on_verifier_context_bound(
         &self,
@@ -3191,7 +3284,15 @@ impl ModeBFoldedUssProof {
             tx_limbs,
             &slot_bindings,
         )?;
-        self.verify_on_verifier_bound(expected_gamma, verifier_x, tx_limbs, verifier_evals)
+        self.verify_on_verifier_bound(
+            expected_gamma,
+            chain_id,
+            shard_id,
+            epoch,
+            verifier_x,
+            tx_limbs,
+            verifier_evals,
+        )
     }
 }
 
@@ -3218,29 +3319,10 @@ impl ModeBVerifierState {
         })
     }
 
-    /// Verify `proof` against `expected_gamma` and burn every `(sender_idx, slot_id)` atomically on acceptance.
-    pub fn verify_and_burn(
-        &mut self,
-        expected_gamma: u128,
-        proof: &ModeBFoldedUssProof,
-        tx_limbs: &[(u128, u128)],
-        verifier_evals: &[LinearUssVerifierEval],
-    ) -> Result<(), SessionError> {
-        for ev in verifier_evals {
-            if self.burned_slots.contains(&(ev.sender_idx, ev.slot_id)) {
-                return Err(SessionError::PadAlreadyBurned);
-            }
-        }
-        proof.verify_on_verifier_bound(expected_gamma, self.verifier_x, tx_limbs, verifier_evals)?;
-        for ev in verifier_evals {
-            self.burned_slots.insert((ev.sender_idx, ev.slot_id));
-        }
-        Ok(())
-    }
-
     /// H-02: Verify `proof` by recomputing the exact context-bound `gamma` from
-    /// `(chain_id, shard_id, epoch, batch_seq, tx_limbs, verifier_evals)` and burn `(sender_idx, slot_id)`
-    /// pairs atomically on acceptance.
+    /// `(chain_id, shard_id, epoch, batch_seq, tx_limbs, verifier_evals)` and verifying per-tx
+    /// `(chain_id, shard_id, epoch)` context limbs, burning `(sender_idx, slot_id)` atomically
+    /// on acceptance. Unbound `verify_and_burn` is removed so all callers must bind full context.
     #[allow(clippy::too_many_arguments)]
     pub fn verify_and_burn_bound(
         &mut self,
@@ -3737,6 +3819,7 @@ mod tests {
         let mut individual_sigs = Vec::with_capacity(BATCH_LEN);
         let mut honest_v99_evals = Vec::with_capacity(BATCH_LEN);
 
+        let mut slot_bindings = Vec::with_capacity(BATCH_LEN);
         for i in 0..BATCH_LEN {
             let tx = CompactFastTx::new(i as u32, (i + 1) as u32, 500 + i as u64, i as u32, 0)
                 .unwrap();
@@ -3746,32 +3829,41 @@ mod tests {
             // Even if verifiers 0..99 (99 of 100!) pool all their shares, degree-99 poly has
             // 1 full uniformly random degree of freedom left at x = 100!
             honest_v99_evals.push(slot.derive_verifier_eval_for_sender(N - 1, i as u32).unwrap());
-            individual_sigs.push(slot.sign_and_consume(w0, w1).unwrap());
+            individual_sigs.push(slot.sign_and_consume(1, 0, 1, w0, w1).unwrap());
             tx_limbs.push((w0, w1));
+            slot_bindings.push((i as u32, i as u64));
         }
 
-        let gamma = derive_batch_gamma(1, 0, 1, 1, &[0x77u8; 32]);
+        let gamma = ModeBFoldedUssProof::compute_bound_batch_gamma(
+            1,
+            0,
+            1,
+            1,
+            &tx_limbs,
+            &slot_bindings,
+        )
+        .unwrap();
         let folded = ModeBFoldedUssProof::fold_signatures(N, gamma, &individual_sigs).unwrap();
         // Exact degree N-1 -> exact 16 * N bytes total across the ENTIRE batch!
         assert_eq!(folded.poly_wire_bytes(), N * 16);
 
         // Honest verifier #99 accepts authentic folded batch!
         folded
-            .verify_on_verifier(N as u64, &tx_limbs, &honest_v99_evals)
+            .verify_on_verifier_context_bound(1, 0, 1, 1, N as u64, &tx_limbs, &honest_v99_evals)
             .unwrap();
 
         // 1-vern forgery on tx #37 amount (bit 64) fails polynomial auth at honest verifier #99!
         let mut forged_limbs = tx_limbs.clone();
         forged_limbs[37].0 = add_mod(forged_limbs[37].0, 1u128 << 64);
         assert!(matches!(
-            folded.verify_on_verifier(N as u64, &forged_limbs, &honest_v99_evals),
+            folded.verify_on_verifier(1, 0, 1, N as u64, &forged_limbs, &honest_v99_evals),
             Err(SessionError::BatchAuthFailed { verifier_idx: 99 })
         ));
         // M-05 regression: tampering sender_idx (low 32 bits) fails sender binding immediately!
         let mut wrong_sender = tx_limbs.clone();
         wrong_sender[37].0 = add_mod(wrong_sender[37].0, 1);
         assert!(matches!(
-            folded.verify_on_verifier(N as u64, &wrong_sender, &honest_v99_evals),
+            folded.verify_on_verifier(1, 0, 1, N as u64, &wrong_sender, &honest_v99_evals),
             Err(SessionError::InvalidParameters(_))
         ));
 
@@ -3779,7 +3871,7 @@ mod tests {
         let mut bad_poly = folded.clone();
         bad_poly.sigma_batch_coeffs[42] = add_mod(bad_poly.sigma_batch_coeffs[42], 1);
         assert!(matches!(
-            bad_poly.verify_on_verifier(N as u64, &tx_limbs, &honest_v99_evals),
+            bad_poly.verify_on_verifier(1, 0, 1, N as u64, &tx_limbs, &honest_v99_evals),
             Err(SessionError::BatchAuthFailed { verifier_idx: 99 })
         ));
 
@@ -3787,21 +3879,21 @@ mod tests {
         let mut zero_g = folded.clone();
         zero_g.gamma = 0;
         assert!(zero_g
-            .verify_on_verifier(N as u64, &tx_limbs, &honest_v99_evals)
+            .verify_on_verifier(1, 0, 1, N as u64, &tx_limbs, &honest_v99_evals)
             .is_err());
         let mut high_deg = folded.clone();
         high_deg.sigma_batch_coeffs.push(1);
         assert!(high_deg
-            .verify_on_verifier(N as u64, &tx_limbs, &honest_v99_evals)
+            .verify_on_verifier(1, 0, 1, N as u64, &tx_limbs, &honest_v99_evals)
             .is_err());
 
         // Stateful Mode B verifier burns slot_ids on accept and rejects replay!
         let mut mode_b_state = ModeBVerifierState::new(N as u64).unwrap();
         mode_b_state
-            .verify_and_burn(gamma, &folded, &tx_limbs, &honest_v99_evals)
+            .verify_and_burn_bound(1, 0, 1, 1, &folded, &tx_limbs, &honest_v99_evals)
             .unwrap();
         assert!(matches!(
-            mode_b_state.verify_and_burn(gamma, &folded, &tx_limbs, &honest_v99_evals),
+            mode_b_state.verify_and_burn_bound(1, 0, 1, 1, &folded, &tx_limbs, &honest_v99_evals),
             Err(SessionError::PadAlreadyBurned)
         ));
 
@@ -4186,14 +4278,61 @@ mod tests {
             HotSessionOtsTree::open_persistent_encrypted(&wal_path, Some(b"wrong-pw")).is_err(),
             "H-01: wrong passphrase must fail closed"
         );
-        let reopened =
+        let mut reopened =
             HotSessionOtsTree::open_persistent_encrypted(&wal_path, Some(b"secret-pw")).unwrap();
         assert_eq!(reopened.next_leaf(), burned_before_drop);
         assert_eq!(reopened.session_key_root(), root);
-        drop(reopened);
 
-        // H-02: Mode B batch-reordering forgery (`gamma' = gamma^-1`, reversed batch) MUST be
-        // rejected by context-bound verification!
+        // C-01 regression: a passive observer MUST NOT be able to turn an honest canonical
+        // HotSessionSpendSig into a forged TxAmountMismatch breach via a DX40 witness!
+        let honest_tx = CompactFastTx::new(1, 2, 10, 1, 0).unwrap();
+        let honest_tx_bytes = honest_tx.to_bytes();
+        let honest_sig = reopened
+            .sign_spend(&cert_id, SessionLane::Express, 3, 15, 10, 1, &honest_tx_bytes)
+            .unwrap();
+        drop(reopened);
+        let honest_digest = sha3_256_domain(b"VRNM_HOTSESS_TX_V1", &honest_tx_bytes);
+        // Attempt 1: DX40 witness claiming canonical length 20 -> rejected as canonical length.
+        let mut forged_dx40_canon = Vec::with_capacity(NON_CANONICAL_TX_WITNESS_LEN);
+        forged_dx40_canon.extend_from_slice(NON_CANONICAL_TX_WITNESS_MAGIC);
+        forged_dx40_canon.extend_from_slice(&(honest_tx_bytes.len() as u64).to_le_bytes());
+        forged_dx40_canon.extend_from_slice(&honest_digest);
+        let forged_proof_canon = DelegationCapBreachProof {
+            cert_id,
+            header: cert.header.clone(),
+            owner_pubkey: cert.owner_pubkey.clone(),
+            owner_sig: cert.owner_sig.clone(),
+            breach_kind: DelegationBreachKind::TxAmountMismatch,
+            observed_value: 10,
+            limit_value: u64::MAX,
+            prior_cumulative_spent: 0,
+            prior_last_seq: 0,
+            claimed_lane: SessionLane::Express,
+            claimed_shard_id: 3,
+            claimed_epoch: 15,
+            claimed_amount: 10,
+            claimed_seq: 1,
+            offending_tx_bytes: forged_dx40_canon,
+            session_sig: honest_sig,
+        };
+        assert!(
+            forged_proof_canon.verify().is_err(),
+            "C-01: DX40 witness with canonical orig_tx_len=20 must fail closed"
+        );
+        // Attempt 2: DX40 witness lying about length (e.g., 999) -> fails session_sig verification!
+        let mut forged_dx40_fake_len = Vec::with_capacity(NON_CANONICAL_TX_WITNESS_LEN);
+        forged_dx40_fake_len.extend_from_slice(NON_CANONICAL_TX_WITNESS_MAGIC);
+        forged_dx40_fake_len.extend_from_slice(&999u64.to_le_bytes());
+        forged_dx40_fake_len.extend_from_slice(&honest_digest);
+        let mut forged_proof_fake_len = forged_proof_canon;
+        forged_proof_fake_len.offending_tx_bytes = forged_dx40_fake_len;
+        assert!(
+            forged_proof_fake_len.verify().is_err(),
+            "C-01: DX40 witness with fake length must fail session_sig digest check"
+        );
+
+        // H-02: Mode B batch-reordering forgery (`gamma' = gamma^-1`, reversed batch) AND
+        // single-tx cross-chain/shard/epoch replay MUST be rejected!
         let n = 4usize;
         let tx0 = CompactFastTx::new(0, 1, 100, 1, 0).unwrap();
         let tx1 = CompactFastTx::new(1, 2, 200, 1, 0).unwrap();
@@ -4203,16 +4342,52 @@ mod tests {
         let s1 = LinearUssSlot::generate(10, n).unwrap(); // same slot_id=10, distinct senders 0 and 1!
         let e0 = s0.derive_verifier_eval_for_sender(0, 0).unwrap();
         let e1 = s1.derive_verifier_eval_for_sender(0, 1).unwrap();
-        let sig0 = s0.sign_and_consume(l0.0, l0.1).unwrap();
-        let sig1 = s1.sign_and_consume(l1.0, l1.1).unwrap();
+        let sig0 = s0.sign_and_consume(1, 0, 5, l0.0, l0.1).unwrap();
+        let sig1 = s1.sign_and_consume(1, 0, 5, l1.0, l1.1).unwrap();
         let limbs = vec![l0, l1];
         let evals = vec![e0.clone(), e1.clone()];
         let bindings = vec![(0u32, 10u64), (1u32, 10u64)];
         let g = ModeBFoldedUssProof::compute_bound_batch_gamma(1, 0, 5, 1, &limbs, &bindings)
             .unwrap();
-        let folded = ModeBFoldedUssProof::fold_signatures(n, g, &[sig0, sig1]).unwrap();
+        let folded = ModeBFoldedUssProof::fold_signatures(n, g, &[sig0.clone(), sig1]).unwrap();
         let mut vstate = ModeBVerifierState::new(1).unwrap();
-        // Attempt reversed-batch forgery with gamma' = gamma^-1 and Sigma' = gamma^-1 * Sigma:
+        // Attempt single-tx cross-chain replay by mutating proof.gamma (H-02 regression):
+        let g1_orig = ModeBFoldedUssProof::compute_bound_batch_gamma(
+            1,
+            0,
+            5,
+            1,
+            &[l0],
+            &[(0u32, 10u64)],
+        )
+        .unwrap();
+        let single_folded = ModeBFoldedUssProof::fold_signatures(n, g1_orig, &[sig0.clone()]).unwrap();
+        let g1_other = ModeBFoldedUssProof::compute_bound_batch_gamma(
+            999,
+            7,
+            42,
+            1,
+            &[l0],
+            &[(0u32, 10u64)],
+        )
+        .unwrap();
+        let mut single_replayed = single_folded.clone();
+        single_replayed.gamma = g1_other;
+        assert!(
+            vstate
+                .verify_and_burn_bound(999, 7, 42, 1, &single_replayed, &[l0], &[e0.clone()])
+                .is_err(),
+            "H-02: single-tx gamma replacement cross-chain replay must fail"
+        );
+        // Even re-folding the raw individual sig0 under g1_other fails because A_3 binds context!
+        let single_refolded = ModeBFoldedUssProof::fold_signatures(n, g1_other, &[sig0]).unwrap();
+        assert!(
+            vstate
+                .verify_and_burn_bound(999, 7, 42, 1, &single_refolded, &[l0], &[e0.clone()])
+                .is_err(),
+            "H-02: re-folding raw individual sigma under another chain/shard/epoch must fail"
+        );
+        // Attempt reversed-batch forgery with gamma' = gamma^-1:
         let g_inv = crate::field::inv_mod(g);
         let forged_reversed = ModeBFoldedUssProof {
             num_verifiers: n,

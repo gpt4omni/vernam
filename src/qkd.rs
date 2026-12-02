@@ -169,11 +169,16 @@ pub struct EntropyHealthStats {
     pub z_score: f64,
 }
 
-/// Run NIST-inspired stuck-output and monobit sanity checks on a hardware RNG byte sample.
+/// Run NIST SP 800-90B + runs + lag-8/16 autocorrelation + distinct-byte + chi-square health
+/// checks on a hardware RNG or composed OTP byte sample (H-08).
 ///
-/// - Rejects samples of >= 16 bytes where every byte is identical (stuck diode / zeroed stream).
-/// - For samples of >= 32 bytes (256+ bits), verifies the monobit balance z-score
-///   `|2 * ones - n| / sqrt(n) <= max_z_score` (default `6.0`, false-positive rate < 2e-9).
+/// - Rejects samples of `>= 16` bytes with stuck output, `< 4` distinct bytes (`< 8` for `>= 32 B`),
+///   or NIST SP 800-90B repetition count `>= 8` consecutive identical bytes.
+/// - For samples of `>= 32` bytes (`256+` bits), verifies:
+///   1. Monobit balance `|2 * ones - n| / sqrt(n) <= max_z_score`,
+///   2. Wald-Wolfowitz bit runs z-score `<= max_z_score` (rejects `[0xAA, 0x55, ...]`),
+///   3. Lag-8 and lag-16 bit autocorrelation z-scores `<= max_z_score`,
+///   4. Byte frequency / Adaptive Proportion ceiling and Pearson chi-square (`len >= 512`).
 pub fn check_entropy_health(
     data: &[u8],
     max_z_score: f64,
@@ -204,19 +209,146 @@ pub fn check_entropy_health(
             return Err(QkdError::EntropyHealthCheckFailed {
                 ones,
                 total_bits,
-                reason: format!("stuck output detected: all {} bytes equal 0x{first:02x}", data.len()),
+                reason: format!(
+                    "stuck output detected: all {} bytes equal 0x{first:02x}",
+                    data.len()
+                ),
             });
+        }
+        // Distinct byte alphabet & NIST SP 800-90B Repetition Count Test (RCT).
+        let mut counts = [0usize; 256];
+        let mut run_len = 1usize;
+        let mut prev = data[0];
+        counts[prev as usize] += 1;
+        for &b in &data[1..] {
+            counts[b as usize] += 1;
+            if b == prev {
+                run_len += 1;
+                if run_len >= 8 {
+                    return Err(QkdError::EntropyHealthCheckFailed {
+                        ones,
+                        total_bits,
+                        reason: format!(
+                            "NIST SP 800-90B RCT failed: byte 0x{b:02x} repeated {run_len} times"
+                        ),
+                    });
+                }
+            } else {
+                prev = b;
+                run_len = 1;
+            }
+        }
+        let distinct = counts.iter().filter(|&&c| c > 0).count();
+        let min_distinct = if data.len() >= 32 { 8 } else { 4 };
+        if distinct < min_distinct {
+            return Err(QkdError::EntropyHealthCheckFailed {
+                ones,
+                total_bits,
+                reason: format!(
+                    "low byte alphabet: only {distinct} distinct byte values (< {min_distinct}) in {} bytes",
+                    data.len()
+                ),
+            });
+        }
+        // Adaptive proportion / max byte frequency ceiling for samples >= 64 bytes.
+        if data.len() >= 64 {
+            let max_freq = counts.iter().copied().max().unwrap_or(0);
+            let freq_limit = (data.len() / 4).max(12);
+            if max_freq > freq_limit {
+                return Err(QkdError::EntropyHealthCheckFailed {
+                    ones,
+                    total_bits,
+                    reason: format!(
+                        "NIST SP 800-90B APT failed: max byte frequency {max_freq} > {freq_limit}"
+                    ),
+                });
+            }
+        }
+        // Pearson chi-square uniformity check over 256 byte bins for samples >= 512 bytes.
+        if data.len() >= 512 {
+            let expected = (data.len() as f64) / 256.0;
+            let mut chi2 = 0.0f64;
+            for &c in &counts {
+                let d = (c as f64) - expected;
+                chi2 += (d * d) / expected;
+            }
+            if chi2 > 420.0 {
+                return Err(QkdError::EntropyHealthCheckFailed {
+                    ones,
+                    total_bits,
+                    reason: format!("byte chi-square uniformity failed: chi2={chi2:.2} > 420.0"),
+                });
+            }
         }
     }
 
-    if total_bits >= 256 && z_score > max_z_score {
-        return Err(QkdError::EntropyHealthCheckFailed {
-            ones,
-            total_bits,
-            reason: format!(
-                "monobit imbalance: ones_ratio={ones_ratio:.4}, z={z_score:.2} > {max_z_score:.2}"
-            ),
-        });
+    if total_bits >= 256 {
+        if z_score > max_z_score {
+            return Err(QkdError::EntropyHealthCheckFailed {
+                ones,
+                total_bits,
+                reason: format!(
+                    "monobit imbalance: ones_ratio={ones_ratio:.4}, z={z_score:.2} > {max_z_score:.2}"
+                ),
+            });
+        }
+
+        // Wald-Wolfowitz bit runs test (catches alternating 0xAA/0x55 and sticky bit streams).
+        let mut transitions = 0usize;
+        let mut prev_bit = data[0] & 1;
+        for (byte_idx, &b) in data.iter().enumerate() {
+            let start_bit = if byte_idx == 0 { 1 } else { 0 };
+            for bit in start_bit..8 {
+                let cur = (b >> bit) & 1;
+                if cur != prev_bit {
+                    transitions += 1;
+                    prev_bit = cur;
+                }
+            }
+        }
+        let runs = (transitions + 1) as f64;
+        let n_f = total_bits as f64;
+        let p = ones_ratio;
+        let pq = p * (1.0 - p);
+        let expected_runs = 2.0 * n_f * pq + 1.0;
+        let std_runs = 2.0 * (2.0 * n_f).sqrt() * pq;
+        if std_runs <= 1e-12 || ((runs - expected_runs).abs() / std_runs) > max_z_score {
+            let rz = if std_runs > 1e-12 {
+                (runs - expected_runs).abs() / std_runs
+            } else {
+                f64::INFINITY
+            };
+            return Err(QkdError::EntropyHealthCheckFailed {
+                ones,
+                total_bits,
+                reason: format!(
+                    "bit runs test failed: runs={runs:.0}, expected={expected_runs:.1}, z={rz:.2} > {max_z_score:.2}"
+                ),
+            });
+        }
+
+        // Lag-8 and lag-16 bit autocorrelation checks (catches byte-periodic patterns like [0xAA, 0x55, ...]).
+        for lag_bytes in [1usize, 2usize] {
+            if data.len() > lag_bytes {
+                let pair_bits = (data.len() - lag_bytes) * 8;
+                let mut matches = 0usize;
+                for i in 0..(data.len() - lag_bytes) {
+                    matches += (!(data[i] ^ data[i + lag_bytes])).count_ones() as usize;
+                }
+                let lag_z = ((2.0 * matches as f64) - (pair_bits as f64)).abs()
+                    / (pair_bits as f64).sqrt();
+                if lag_z > max_z_score {
+                    return Err(QkdError::EntropyHealthCheckFailed {
+                        ones,
+                        total_bits,
+                        reason: format!(
+                            "lag-{} bit autocorrelation failed: z={lag_z:.2} > {max_z_score:.2}",
+                            lag_bytes * 8
+                        ),
+                    });
+                }
+            }
+        }
     }
 
     Ok(EntropyHealthStats {
@@ -228,13 +360,15 @@ pub fn check_entropy_health(
 }
 
 /// Hardware Quantum Random Number Generator (QRNG) adapter reading `/dev/hwrng` or a
-/// pluggable character device path with online monobit and stuck-output health checks.
+/// pluggable character device path with online NIST SP 800-90B health checks and stateful
+/// fail-closed fault latching (H-08).
 #[derive(Debug)]
 pub struct HardwareQrngAdapter {
     device_path: PathBuf,
     file: Option<File>,
     max_z_score: f64,
     health_window_bytes: usize,
+    fault_latched: Option<String>,
 }
 
 impl HardwareQrngAdapter {
@@ -253,7 +387,25 @@ impl HardwareQrngAdapter {
             file: None,
             max_z_score: 6.0,
             health_window_bytes: 64,
+            fault_latched: None,
         }
+    }
+
+    /// Returns `true` if a hardware entropy health fault has been permanently latched (H-08).
+    #[inline]
+    pub fn is_fault_latched(&self) -> bool {
+        self.fault_latched.is_some()
+    }
+
+    fn check_not_faulted(&self) -> Result<(), QkdError> {
+        if let Some(ref reason) = self.fault_latched {
+            return Err(QkdError::EntropyHealthCheckFailed {
+                ones: 0,
+                total_bits: 0,
+                reason: format!("QRNG adapter permanently fault-latched: {reason}"),
+            });
+        }
+        Ok(())
     }
 
     /// Configure the monobit z-score ceiling (default `6.0`).
@@ -288,6 +440,7 @@ impl HardwareQrngAdapter {
 
     /// Explicitly sample `sample_bytes` from the hardware device, verify health, and wipe sample.
     pub fn run_health_check(&mut self, sample_bytes: usize) -> Result<EntropyHealthStats, QkdError> {
+        self.check_not_faulted()?;
         let len = sample_bytes.max(32);
         let mut sample = vec![0u8; len];
         let res = (|| {
@@ -301,6 +454,9 @@ impl HardwareQrngAdapter {
             check_entropy_health(&sample, self.max_z_score)
         })();
         zeroize_slice(&mut sample);
+        if let Err(ref err) = res {
+            self.fault_latched = Some(err.to_string());
+        }
         res
     }
 }
@@ -313,6 +469,7 @@ impl Default for HardwareQrngAdapter {
 
 impl EntropySource for HardwareQrngAdapter {
     fn fill_random(&mut self, buf: &mut [u8]) -> Result<(), QkdError> {
+        self.check_not_faulted()?;
         if buf.is_empty() {
             return Ok(());
         }
@@ -323,13 +480,17 @@ impl EntropySource for HardwareQrngAdapter {
         if buf.len() >= 32 {
             let path_display = self.device_path.display().to_string();
             let file = self.ensure_open()?;
-            file.read_exact(buf).map_err(|e| {
-                QkdError::EntropyFailure(format!(
+            if let Err(e) = file.read_exact(buf) {
+                let err = QkdError::EntropyFailure(format!(
                     "failed reading {} bytes from '{path_display}': {e}",
                     buf.len()
-                ))
-            })?;
+                ));
+                self.fault_latched = Some(err.to_string());
+                zeroize_slice(buf);
+                return Err(err);
+            }
             if let Err(err) = check_entropy_health(buf, max_z) {
+                self.fault_latched = Some(err.to_string());
                 zeroize_slice(buf);
                 return Err(err);
             }
@@ -349,12 +510,14 @@ impl EntropySource for HardwareQrngAdapter {
             })
         };
         if let Err(err) = read_res {
+            self.fault_latched = Some(err.to_string());
             zeroize_slice(&mut staging);
             return Err(err);
         }
 
         let health_res = check_entropy_health(&staging, max_z);
         if let Err(err) = health_res {
+            self.fault_latched = Some(err.to_string());
             zeroize_slice(&mut staging);
             return Err(err);
         }
@@ -478,6 +641,12 @@ pub trait QkdKeyProvider {
     /// Query link health and buffered key depth (ETSI GS QKD 014 `get_status` analogue).
     fn status(&self, _peer_id: &str) -> QkdLinkStatus {
         QkdLinkStatus::default()
+    }
+
+    /// Returns `true` if this provider is a single-host simulation (`Bb84Channel` /
+    /// `BufferedQkdPool`) rather than a real authenticated peer QKD hardware endpoint (H-10).
+    fn is_simulation_only(&self) -> bool {
+        false
     }
 
     /// Derive a uniform random element in `F_(2^127 - 1)` directly from QKD key material
@@ -692,6 +861,52 @@ pub enum AttackProfile {
     SelectiveSignalAttenuation { signal_attenuation_factor: f64 },
 }
 
+impl AttackProfile {
+    /// Validate that all attack-profile floating-point parameters are finite and in `[0.0, 1.0]`
+    /// so `NaN` / `inf` can never silently disable eavesdropper simulation (H-10).
+    pub fn validate(&self) -> Result<(), QkdError> {
+        match *self {
+            AttackProfile::None => Ok(()),
+            AttackProfile::InterceptResend { intercept_rate } => {
+                if !intercept_rate.is_finite() || !(0.0..=1.0).contains(&intercept_rate) {
+                    return Err(QkdError::InvalidParameter(
+                        "InterceptResend.intercept_rate must be finite and in [0.0, 1.0]".into(),
+                    ));
+                }
+                Ok(())
+            }
+            AttackProfile::PhotonNumberSplitting {
+                single_photon_block_rate,
+                multiphoton_transmittance,
+            } => {
+                if !single_photon_block_rate.is_finite()
+                    || !(0.0..=1.0).contains(&single_photon_block_rate)
+                    || !multiphoton_transmittance.is_finite()
+                    || !(0.0..=1.0).contains(&multiphoton_transmittance)
+                {
+                    return Err(QkdError::InvalidParameter(
+                        "PhotonNumberSplitting rates must be finite and in [0.0, 1.0]".into(),
+                    ));
+                }
+                Ok(())
+            }
+            AttackProfile::SelectiveSignalAttenuation {
+                signal_attenuation_factor,
+            } => {
+                if !signal_attenuation_factor.is_finite()
+                    || !(0.0..=1.0).contains(&signal_attenuation_factor)
+                {
+                    return Err(QkdError::InvalidParameter(
+                        "SelectiveSignalAttenuation.signal_attenuation_factor must be finite and in [0.0, 1.0]"
+                            .into(),
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 /// Configuration for a simulated BB84 + Weak/Vacuum Decoy-State QKD channel.
 #[derive(Debug, Clone)]
 pub struct Bb84Config {
@@ -791,6 +1006,7 @@ impl Bb84Config {
                 "min_vacuum_pulses must be at least 100".into(),
             ));
         }
+        self.attack.validate()?;
         Ok(())
     }
 }
@@ -1013,21 +1229,16 @@ impl<E: EntropySource> Bb84Channel<E> {
 
     /// Execute a full BB84 + Decoy-State QKD exchange and distill `num_bytes` of purified
     /// shared OTP key material via word-level `toeplitz_hash_u64` privacy amplification.
+    ///
+    /// H-10: Rejects `num_bytes == 0` and non-finite `AttackProfile` values (`NaN`), and models
+    /// `dark_count_rate` random bit-flip noise in QBER estimation.
     pub fn exchange_key(&mut self, num_bytes: usize) -> Result<Bb84ExchangeResult, QkdError> {
         if num_bytes == 0 {
-            return Ok(Bb84ExchangeResult {
-                alice_key: Vec::new(),
-                bob_key: Vec::new(),
-                qber: 0.0,
-                sifted_bits: 0,
-                sampled_bits: 0,
-                signal_yield: 0.0,
-                decoy_yield: 0.0,
-                vacuum_yield: 0.0,
-                decoy_yield_ratio: 1.0,
-                single_photon_yield_lower_bound: self.config.transmittance,
-            });
+            return Err(QkdError::InvalidParameter(
+                "exchange_key requires num_bytes > 0".into(),
+            ));
         }
+        self.config.validate()?;
 
         let out_bits_total = num_bytes
             .checked_mul(8)
@@ -1081,6 +1292,20 @@ impl<E: EntropySource> Bb84Channel<E> {
             _ => 0.0,
         };
         let intrinsic_err = self.config.intrinsic_error_rate;
+        // H-10: Model detector dark-count bit-flip noise in Step 2 (a dark count fires a random
+        // detector bit -> 50% bit error rate conditioned on the click being a dark count).
+        let dark = self.config.dark_count_rate;
+        let dark_flip_prob = if dark > 0.0 {
+            let signal_photon_prob = (1.0 - (-eta * mu).exp()).clamp(0.0, 1.0);
+            let total_click_prob = dark + (1.0 - dark) * signal_photon_prob;
+            if total_click_prob > 0.0 {
+                0.5 * (dark / total_click_prob)
+            } else {
+                0.5
+            }
+        } else {
+            0.0
+        };
 
         let mut stream = EntropyStream::new(&mut self.entropy);
 
@@ -1134,6 +1359,11 @@ impl<E: EntropySource> Bb84Channel<E> {
             if intrinsic_err > 0.0 {
                 let flip_mask = stream.bernoulli_mask_64(intrinsic_err)?;
                 bob_bits ^= flip_mask;
+            }
+            // H-10: Simulate detector dark-count random bit flips.
+            if dark_flip_prob > 0.0 {
+                let dark_mask = stream.bernoulli_mask_64(dark_flip_prob)?;
+                bob_bits ^= dark_mask;
             }
 
             // Pack matched bits tightly into 64-bit sifted words.
@@ -1511,6 +1741,10 @@ impl<E: EntropySource> QkdKeyProvider for Bb84Channel<E> {
             total_delivered_bytes: self.total_delivered_bytes,
         }
     }
+
+    fn is_simulation_only(&self) -> bool {
+        true
+    }
 }
 
 // ============================================================================
@@ -1772,6 +2006,11 @@ impl BufferedQkdPool {
                     shared.data_cv.notify_all();
                 }
                 Err(err) => {
+                    // H-09: Fail closed immediately on eavesdropper/decoy error by zeroizing and
+                    // discarding ALL buffered ring keys so compromised keys are never served!
+                    zeroize_slice(&mut guard.ring);
+                    guard.head = 0;
+                    guard.len = 0;
                     guard.last_error = Some(err);
                     guard.refilling = false;
                     shared.data_cv.notify_all();
@@ -1802,6 +2041,14 @@ impl BufferedQkdPool {
         let mut guard = self.shared.state.lock().expect("pool mutex poisoned");
 
         while offset < dst.len() {
+            // H-09: Check latched channel error BEFORE serving any buffered ring bytes!
+            if let Some(err) = guard.last_error.clone() {
+                zeroize_slice(&mut guard.ring);
+                guard.head = 0;
+                guard.len = 0;
+                zeroize_slice(&mut dst[..offset]);
+                return Err(err);
+            }
             if guard.len > 0 {
                 let taken = guard.pop_and_zeroize(&mut dst[offset..]);
                 offset += taken;
@@ -1814,10 +2061,6 @@ impl BufferedQkdPool {
                     self.shared.refill_cv.notify_all();
                 }
             } else {
-                if let Some(err) = guard.last_error.clone() {
-                    zeroize_slice(&mut dst[..offset]);
-                    return Err(err);
-                }
                 if guard.shutdown {
                     let avail = guard.len;
                     zeroize_slice(&mut dst[..offset]);
@@ -1934,6 +2177,10 @@ impl QkdKeyProvider for BufferedQkdPool {
             last_qber: guard.last_qber,
             total_delivered_bytes: guard.total_served,
         }
+    }
+
+    fn is_simulation_only(&self) -> bool {
+        true
     }
 }
 
@@ -2289,5 +2536,63 @@ mod tests {
         let large_total = (usize::MAX / 4).max(1024);
         let idx = strided_index(large_total - 1, 227, large_total);
         assert!(idx < large_total);
+
+        // H-08 regression: check_entropy_health rejects alternating [0xAA, 0x55, ...] pattern!
+        let mut alt = vec![0u8; 64];
+        for (i, b) in alt.iter_mut().enumerate() {
+            *b = if i % 2 == 0 { 0xAA } else { 0x55 };
+        }
+        assert!(
+            check_entropy_health(&alt, 6.0).is_err(),
+            "H-08: alternating 0xAA/0x55 pattern must fail entropy health check"
+        );
+
+        // H-10 regression: exchange_key(0), NaN AttackProfile, and high dark_count_rate!
+        let mut ch0 = Bb84Channel::default_channel();
+        assert!(ch0.exchange_key(0).is_err(), "H-10: exchange_key(0) must fail closed");
+        let mut ch_nan = Bb84Channel::with_attack(AttackProfile::InterceptResend {
+            intercept_rate: f64::NAN,
+        });
+        assert!(
+            ch_nan.exchange_key(32).is_err(),
+            "H-10: NaN AttackProfile must be rejected"
+        );
+        let dark_cfg = Bb84Config {
+            dark_count_rate: 0.49,
+            ..Bb84Config::default()
+        };
+        let mut ch_dark = Bb84Channel::new(dark_cfg, OsEntropySource::new()).unwrap();
+        assert!(
+            matches!(
+                ch_dark.exchange_key(32),
+                Err(QkdError::EavesdropperDetected { .. }) | Err(QkdError::DecoyAnomalyDetected { .. })
+            ),
+            "H-10: dark_count_rate=0.49 must raise QBER and abort"
+        );
+
+        // H-09 regression: BufferedQkdPool::allocate_into MUST fail closed immediately if
+        // last_error is latched, even while buffered bytes exist in the ring!
+        let pool = BufferedQkdPool::new(PoolConfig {
+            capacity_bytes: 2048,
+            low_watermark_bytes: 1024,
+            refill_chunk_bytes: 512,
+            num_channels: 1,
+            channel_config: Bb84Config::default(),
+        })
+        .unwrap();
+        assert!(pool.available_bytes() > 0);
+        {
+            let mut st = pool.shared.state.lock().unwrap();
+            st.last_error = Some(QkdError::EavesdropperDetected {
+                qber: 0.25,
+                threshold: 0.11,
+            });
+        }
+        let mut dst = [0xFFu8; 32];
+        assert!(matches!(
+            pool.allocate_into(&mut dst),
+            Err(QkdError::EavesdropperDetected { .. })
+        ));
+        assert_eq!(pool.available_bytes(), 0);
     }
 }

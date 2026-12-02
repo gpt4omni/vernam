@@ -57,6 +57,8 @@ pub enum SupplyError {
     InsufficientBondedSupply,
     ArithmeticOverflow,
     ConservationViolation,
+    DuplicateEpochMint,
+    NonContiguousEpoch,
 }
 
 /// Deterministic integer-only Q60 exponentiation `(1 - 2^-14)^exp` (zero floating point,
@@ -120,10 +122,16 @@ pub const fn total_scheduled_issuance() -> u64 {
 }
 
 /// Upper bound on cumulative minted supply at `epoch` (`MAX_SUPPLY` initial reference plus
-/// perpetual `TAIL_EMISSION_FLOOR` allowance per elapsed epoch).
+/// perpetual `TAIL_EMISSION_FLOOR` allowance only for epochs at or past
+/// `SMOOTH_TAIL_REACHED_EPOCH`, closing M-01).
 #[inline]
 pub const fn max_cumulative_supply_at_epoch(epoch: u64) -> u64 {
-    MAX_SUPPLY.saturating_add(epoch.saturating_mul(TAIL_EMISSION_FLOOR))
+    if epoch < SMOOTH_TAIL_REACHED_EPOCH {
+        MAX_SUPPLY
+    } else {
+        let tail_epochs = (epoch - SMOOTH_TAIL_REACHED_EPOCH).saturating_add(1);
+        MAX_SUPPLY.saturating_add(tail_epochs.saturating_mul(TAIL_EMISSION_FLOOR))
+    }
 }
 
 /// Split a transaction fee into `(burned_amount, validator_reward_amount)` using the canonical
@@ -148,6 +156,7 @@ pub struct SupplyLedger {
     pub total_burned: u64,
     pub total_bonded: u64,
     pub liquid_supply: u64,
+    pub last_minted_epoch: Option<u64>,
 }
 
 impl SupplyLedger {
@@ -159,6 +168,7 @@ impl SupplyLedger {
             total_burned: 0,
             total_bonded: 0,
             liquid_supply: 0,
+            last_minted_epoch: None,
         }
     }
 
@@ -188,8 +198,21 @@ impl SupplyLedger {
     }
 
     /// Mint the smooth-decay epoch subsidy (with permanent `TAIL_EMISSION_FLOOR`) into
-    /// `liquid_supply`, enforcing `<= max_cumulative_supply_at_epoch(epoch)` and exact conservation.
+    /// `liquid_supply`, enforcing contiguous epoch progression (`epoch == last + 1`, or `0` on
+    /// first mint), `<= max_cumulative_supply_at_epoch(epoch)`, and exact conservation (M-01).
     pub fn mint_epoch(&mut self, epoch: u64) -> Result<u64, SupplyError> {
+        let expected_epoch = match self.last_minted_epoch {
+            Some(last) => {
+                if epoch <= last {
+                    return Err(SupplyError::DuplicateEpochMint);
+                }
+                last.checked_add(1).ok_or(SupplyError::NonContiguousEpoch)?
+            }
+            None => 0,
+        };
+        if epoch != expected_epoch {
+            return Err(SupplyError::NonContiguousEpoch);
+        }
         let subsidy = epoch_reward(epoch);
         let new_minted = self
             .total_minted
@@ -211,6 +234,7 @@ impl SupplyLedger {
         next.total_minted = new_minted;
         next.circulating_supply = new_circ;
         next.liquid_supply = new_liquid;
+        next.last_minted_epoch = Some(epoch);
         next.check_invariants_at_epoch(epoch)?;
         *self = next;
         Ok(subsidy)
@@ -363,17 +387,28 @@ mod tests {
             total_burned: 0,
             total_bonded: 0,
             liquid_supply: MAX_SUPPLY - 1,
+            last_minted_epoch: None,
         };
         assert_eq!(near_cap.mint_epoch(0), Err(SupplyError::SupplyCapExceeded));
         assert_eq!(near_cap.total_minted, MAX_SUPPLY - 1);
 
-        // At epoch >= 1, perpetual tail emission allowance raises the epoch ceiling smoothly.
+        // M-01 regression: repeated same-epoch and non-contiguous mints fail closed.
+        assert_eq!(ledger.mint_epoch(0), Err(SupplyError::DuplicateEpochMint));
+        assert_eq!(ledger.mint_epoch(2), Err(SupplyError::NonContiguousEpoch));
+        assert_eq!(max_cumulative_supply_at_epoch(1), MAX_SUPPLY);
+        assert_eq!(
+            max_cumulative_supply_at_epoch(SMOOTH_TAIL_REACHED_EPOCH),
+            MAX_SUPPLY + TAIL_EMISSION_FLOOR
+        );
+
+        // At epoch >= SMOOTH_TAIL_REACHED_EPOCH, perpetual tail emission allowance raises the epoch ceiling.
         let mut tail_ledger = SupplyLedger {
             total_minted: MAX_SUPPLY,
             circulating_supply: MAX_SUPPLY,
             total_burned: 0,
             total_bonded: 0,
             liquid_supply: MAX_SUPPLY,
+            last_minted_epoch: Some(SMOOTH_TAIL_REACHED_EPOCH - 1),
         };
         let tail_minted = tail_ledger.mint_epoch(SMOOTH_TAIL_REACHED_EPOCH).unwrap();
         assert_eq!(tail_minted, TAIL_EMISSION_FLOOR);
