@@ -47,7 +47,9 @@ use crate::field::{
 pub const SNAPSHOT_MAGIC: &[u8; 8] = b"VRNMDB01";
 
 /// Current binary format version for `PersistedChainSnapshot` and snapshot envelopes.
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 1;
+/// Version 2 persists account auth commitments, spent nullifiers, finality checkpoints,
+/// and equivocation records while keeping full backward-compatible decode of version 1 snapshots.
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 2;
 
 /// Write-Ahead Log binary file magic header.
 pub const WAL_MAGIC: &[u8; 8] = b"VRNMWL01";
@@ -81,6 +83,18 @@ pub const MAX_SHARES_PER_SLOT: usize = 1_024;
 
 /// Maximum number of validator vaults in a single snapshot.
 pub const MAX_VALIDATORS: usize = 65_536;
+
+/// Maximum number of account authentication commitments in a single snapshot.
+pub const MAX_AUTH_COMMITMENTS: usize = 1_000_000;
+
+/// Maximum number of spent OTS/USS nullifiers in a single snapshot.
+pub const MAX_SPENT_NULLIFIERS: usize = 4_000_000;
+
+/// Maximum number of subjective/finality checkpoints in a single snapshot.
+pub const MAX_FINALITY_CHECKPOINTS: usize = 65_536;
+
+/// Maximum number of persisted equivocation proofs/records in a single snapshot.
+pub const MAX_EQUIVOCATION_RECORDS: usize = 65_536;
 
 /// Maximum snapshot body size in bytes (64 MiB).
 pub const MAX_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
@@ -618,6 +632,47 @@ impl RotatingCwStorageKey {
         self.current_epoch
     }
 
+    /// Number of one-time `(r, s)` pads currently retained in RAM.
+    #[inline]
+    pub fn active_pad_count(&self) -> usize {
+        self.active_pads.len()
+    }
+
+    /// Volatile-zeroize and prune obsolete one-time `(r, s)` pads and old epoch evaluation
+    /// scalars strictly older than `keep_from_epoch` from RAM after snapshot compaction.
+    ///
+    /// Keeps steady-state memory O(1) across arbitrarily many snapshot compactions without
+    /// modifying the append-only audit log on disk.
+    pub fn prune_obsolete_epochs(&mut self, keep_from_epoch: u64) -> usize {
+        let mut pruned = 0usize;
+        let stale_keys: Vec<(u32, u64, u64)> = self
+            .active_pads
+            .keys()
+            .copied()
+            .filter(|&(_, ep, _)| ep < keep_from_epoch)
+            .collect();
+        for key in stale_keys {
+            if let Some((mut r, mut s)) = self.active_pads.remove(&key) {
+                zeroize_u128(&mut r);
+                zeroize_u128(&mut s);
+                self.used_s.remove(&s);
+                pruned += 1;
+            }
+        }
+        let stale_epochs: Vec<u64> = self
+            .epoch_r
+            .keys()
+            .copied()
+            .filter(|&ep| ep < keep_from_epoch)
+            .collect();
+        for ep in stale_epochs {
+            if let Some(mut r) = self.epoch_r.remove(&ep) {
+                zeroize_u128(&mut r);
+            }
+        }
+        pruned
+    }
+
     /// Rotate the polynomial evaluation key `r` to a fresh non-zero element of `F_(2^127 - 1)`
     /// for `new_epoch` (called on every snapshot save / compaction).
     pub fn rotate_epoch_r(&mut self, new_epoch: u64) {
@@ -805,6 +860,45 @@ pub struct PersistedValidatorVault {
     pub missed_epochs: u64,
 }
 
+/// Persisted account authentication commitment (offline OTS Merkle root + optional IT USS commitment).
+///
+/// Never stores secret keys — only public/verifier commitments so restarting a node never wipes
+/// account authentication bindings or weakens replay protection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersistedAuthCommitment {
+    pub account_id: u32,
+    pub address_hash: [u8; 32],
+    pub ots_root: [u8; 32],
+    pub uss_commitment: [u8; 16],
+}
+
+/// Persisted spent OTS/USS leaf nullifier preventing post-restart replay attacks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersistedSpentNullifier {
+    pub nullifier: [u8; 32],
+    pub height: u64,
+}
+
+/// Persisted finalized/subjective checkpoint locking history against deep-reorg cartels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersistedFinalityCheckpoint {
+    pub height: u64,
+    pub header_hash: [u8; 32],
+    pub state_root: [u8; 32],
+}
+
+/// Persisted equivocation evidence record ensuring permanently slashed/frozen validators stay
+/// recorded across node restarts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersistedEquivocationRecord {
+    pub validator_id: u64,
+    pub height: u64,
+    pub view_a: u64,
+    pub view_b: u64,
+    pub header_a_hash: [u8; 32],
+    pub header_b_hash: [u8; 32],
+}
+
 /// Full point-in-time chain state snapshot persisted atomically in `chain.snap`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersistedChainSnapshot {
@@ -823,6 +917,14 @@ pub struct PersistedChainSnapshot {
     pub shielded_slots: Vec<PersistedShieldedSlot>,
     pub validators: Vec<PersistedValidatorVault>,
     pub recent_events: Vec<String>,
+    /// Public account authentication commitments (OTS Merkle roots / USS commitments).
+    pub auth_commitments: Vec<PersistedAuthCommitment>,
+    /// Spent transaction auth leaf nullifiers (replay protection persisted across restarts).
+    pub spent_nullifiers: Vec<PersistedSpentNullifier>,
+    /// Finalized / subjective checkpoints locking canonical chain history.
+    pub finality_checkpoints: Vec<PersistedFinalityCheckpoint>,
+    /// Verified validator equivocation evidence records.
+    pub equivocation_records: Vec<PersistedEquivocationRecord>,
 }
 
 impl Default for PersistedChainSnapshot {
@@ -843,6 +945,10 @@ impl Default for PersistedChainSnapshot {
             shielded_slots: Vec::new(),
             validators: Vec::new(),
             recent_events: Vec::new(),
+            auth_commitments: Vec::new(),
+            spent_nullifiers: Vec::new(),
+            finality_checkpoints: Vec::new(),
+            equivocation_records: Vec::new(),
         }
     }
 }
@@ -1047,6 +1153,12 @@ impl CrashSafeChainStore {
             create_fresh_wal_atomic(&self.wal_path, &mut self.rotating_key, new_epoch)?;
         self.wal_file = new_wal_file;
         self.next_wal_seq = 0;
+
+        // Prune and volatile-zeroize obsolete rotating MAC pads from RAM for epochs strictly
+        // older than `new_epoch - 1`, bounding steady-state RAM to O(1) across long uptimes.
+        if new_epoch >= 2 {
+            self.rotating_key.prune_obsolete_epochs(new_epoch - 1);
+        }
 
         Ok(())
     }
@@ -1375,6 +1487,30 @@ fn encode_snapshot_body(snap: &PersistedChainSnapshot) -> Result<Vec<u8>, Storag
             });
         }
     }
+    if snap.auth_commitments.len() > MAX_AUTH_COMMITMENTS {
+        return Err(StorageError::SizeLimitExceeded {
+            actual: snap.auth_commitments.len(),
+            max: MAX_AUTH_COMMITMENTS,
+        });
+    }
+    if snap.spent_nullifiers.len() > MAX_SPENT_NULLIFIERS {
+        return Err(StorageError::SizeLimitExceeded {
+            actual: snap.spent_nullifiers.len(),
+            max: MAX_SPENT_NULLIFIERS,
+        });
+    }
+    if snap.finality_checkpoints.len() > MAX_FINALITY_CHECKPOINTS {
+        return Err(StorageError::SizeLimitExceeded {
+            actual: snap.finality_checkpoints.len(),
+            max: MAX_FINALITY_CHECKPOINTS,
+        });
+    }
+    if snap.equivocation_records.len() > MAX_EQUIVOCATION_RECORDS {
+        return Err(StorageError::SizeLimitExceeded {
+            actual: snap.equivocation_records.len(),
+            max: MAX_EQUIVOCATION_RECORDS,
+        });
+    }
 
     let mut out = Vec::with_capacity(128 + snap.express_accounts.len() * 20);
     out.extend_from_slice(&snap.version.to_be_bytes());
@@ -1415,6 +1551,38 @@ fn encode_snapshot_body(snap: &PersistedChainSnapshot) -> Result<Vec<u8>, Storag
         let bytes = ev.as_bytes();
         out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
         out.extend_from_slice(bytes);
+    }
+
+    // V2 extension sections: auth commitments, spent nullifiers, finality checkpoints, equivocations.
+    out.extend_from_slice(&(snap.auth_commitments.len() as u32).to_be_bytes());
+    for ac in &snap.auth_commitments {
+        out.extend_from_slice(&ac.account_id.to_be_bytes());
+        out.extend_from_slice(&ac.address_hash);
+        out.extend_from_slice(&ac.ots_root);
+        out.extend_from_slice(&ac.uss_commitment);
+    }
+
+    out.extend_from_slice(&(snap.spent_nullifiers.len() as u32).to_be_bytes());
+    for sn in &snap.spent_nullifiers {
+        out.extend_from_slice(&sn.nullifier);
+        out.extend_from_slice(&sn.height.to_be_bytes());
+    }
+
+    out.extend_from_slice(&(snap.finality_checkpoints.len() as u32).to_be_bytes());
+    for cp in &snap.finality_checkpoints {
+        out.extend_from_slice(&cp.height.to_be_bytes());
+        out.extend_from_slice(&cp.header_hash);
+        out.extend_from_slice(&cp.state_root);
+    }
+
+    out.extend_from_slice(&(snap.equivocation_records.len() as u32).to_be_bytes());
+    for eq in &snap.equivocation_records {
+        out.extend_from_slice(&eq.validator_id.to_be_bytes());
+        out.extend_from_slice(&eq.height.to_be_bytes());
+        out.extend_from_slice(&eq.view_a.to_be_bytes());
+        out.extend_from_slice(&eq.view_b.to_be_bytes());
+        out.extend_from_slice(&eq.header_a_hash);
+        out.extend_from_slice(&eq.header_b_hash);
     }
 
     Ok(out)
@@ -1529,6 +1697,116 @@ fn decode_snapshot_body(bytes: &[u8]) -> Result<PersistedChainSnapshot, StorageE
         recent_events.push(s);
     }
 
+    let mut auth_commitments = Vec::new();
+    let mut spent_nullifiers = Vec::new();
+    let mut finality_checkpoints = Vec::new();
+    let mut equivocation_records = Vec::new();
+
+    if r.remaining() > 0 {
+        let ac_count = r.read_u32()? as usize;
+        if ac_count > MAX_AUTH_COMMITMENTS {
+            return Err(StorageError::SizeLimitExceeded {
+                actual: ac_count,
+                max: MAX_AUTH_COMMITMENTS,
+            });
+        }
+        let min_ac_bytes = ac_count
+            .checked_mul(84)
+            .ok_or(StorageError::TruncatedRecord)?;
+        if r.remaining() < min_ac_bytes {
+            return Err(StorageError::TruncatedRecord);
+        }
+        auth_commitments.reserve(ac_count);
+        for _ in 0..ac_count {
+            let account_id = r.read_u32()?;
+            let address_hash: [u8; 32] = r.read_bytes(32)?.try_into().unwrap();
+            let ots_root: [u8; 32] = r.read_bytes(32)?.try_into().unwrap();
+            let uss_commitment: [u8; 16] = r.read_bytes(16)?.try_into().unwrap();
+            auth_commitments.push(PersistedAuthCommitment {
+                account_id,
+                address_hash,
+                ots_root,
+                uss_commitment,
+            });
+        }
+
+        let sn_count = r.read_u32()? as usize;
+        if sn_count > MAX_SPENT_NULLIFIERS {
+            return Err(StorageError::SizeLimitExceeded {
+                actual: sn_count,
+                max: MAX_SPENT_NULLIFIERS,
+            });
+        }
+        let min_sn_bytes = sn_count
+            .checked_mul(40)
+            .ok_or(StorageError::TruncatedRecord)?;
+        if r.remaining() < min_sn_bytes {
+            return Err(StorageError::TruncatedRecord);
+        }
+        spent_nullifiers.reserve(sn_count);
+        for _ in 0..sn_count {
+            let nullifier: [u8; 32] = r.read_bytes(32)?.try_into().unwrap();
+            let height = r.read_u64()?;
+            spent_nullifiers.push(PersistedSpentNullifier { nullifier, height });
+        }
+
+        let cp_count = r.read_u32()? as usize;
+        if cp_count > MAX_FINALITY_CHECKPOINTS {
+            return Err(StorageError::SizeLimitExceeded {
+                actual: cp_count,
+                max: MAX_FINALITY_CHECKPOINTS,
+            });
+        }
+        let min_cp_bytes = cp_count
+            .checked_mul(72)
+            .ok_or(StorageError::TruncatedRecord)?;
+        if r.remaining() < min_cp_bytes {
+            return Err(StorageError::TruncatedRecord);
+        }
+        finality_checkpoints.reserve(cp_count);
+        for _ in 0..cp_count {
+            let height = r.read_u64()?;
+            let header_hash: [u8; 32] = r.read_bytes(32)?.try_into().unwrap();
+            let state_root: [u8; 32] = r.read_bytes(32)?.try_into().unwrap();
+            finality_checkpoints.push(PersistedFinalityCheckpoint {
+                height,
+                header_hash,
+                state_root,
+            });
+        }
+
+        let eq_count = r.read_u32()? as usize;
+        if eq_count > MAX_EQUIVOCATION_RECORDS {
+            return Err(StorageError::SizeLimitExceeded {
+                actual: eq_count,
+                max: MAX_EQUIVOCATION_RECORDS,
+            });
+        }
+        let min_eq_bytes = eq_count
+            .checked_mul(96)
+            .ok_or(StorageError::TruncatedRecord)?;
+        if r.remaining() < min_eq_bytes {
+            return Err(StorageError::TruncatedRecord);
+        }
+        equivocation_records.reserve(eq_count);
+        for _ in 0..eq_count {
+            let validator_id = r.read_u64()?;
+            let height = r.read_u64()?;
+            let view_a = r.read_u64()?;
+            let view_b = r.read_u64()?;
+            let header_a_hash: [u8; 32] = r.read_bytes(32)?.try_into().unwrap();
+            let header_b_hash: [u8; 32] = r.read_bytes(32)?.try_into().unwrap();
+            equivocation_records.push(PersistedEquivocationRecord {
+                validator_id,
+                height,
+                view_a,
+                view_b,
+                header_a_hash,
+                header_b_hash,
+            });
+        }
+    }
+
     r.finish()?;
 
     Ok(PersistedChainSnapshot {
@@ -1547,6 +1825,10 @@ fn decode_snapshot_body(bytes: &[u8]) -> Result<PersistedChainSnapshot, StorageE
         shielded_slots,
         validators,
         recent_events,
+        auth_commitments,
+        spent_nullifiers,
+        finality_checkpoints,
+        equivocation_records,
     })
 }
 
@@ -1768,7 +2050,7 @@ fn read_and_verify_snapshot(
     }
 
     let format_version = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-    if format_version != SNAPSHOT_FORMAT_VERSION {
+    if format_version != 1 && format_version != SNAPSHOT_FORMAT_VERSION {
         return Err(StorageError::CorruptFormat(format!(
             "unsupported snapshot format version {format_version}"
         )));
@@ -2308,6 +2590,29 @@ mod tests {
                 "express tx #1234567 finalized in 0.4ms".to_string(),
                 "pss epoch 19 reshare complete (QBER 1.37%)".to_string(),
             ],
+            auth_commitments: vec![PersistedAuthCommitment {
+                account_id: 1,
+                address_hash: [0x11; 32],
+                ots_root: [0x22; 32],
+                uss_commitment: [0x33; 16],
+            }],
+            spent_nullifiers: vec![PersistedSpentNullifier {
+                nullifier: [0x44; 32],
+                height: 42_007,
+            }],
+            finality_checkpoints: vec![PersistedFinalityCheckpoint {
+                height: 42_000,
+                header_hash: [0x55; 32],
+                state_root: [0x66; 32],
+            }],
+            equivocation_records: vec![PersistedEquivocationRecord {
+                validator_id: 99,
+                height: 41_999,
+                view_a: 0,
+                view_b: 0,
+                header_a_hash: [0x77; 32],
+                header_b_hash: [0x88; 32],
+            }],
         }
     }
 
@@ -2944,5 +3249,36 @@ mod tests {
         let (loaded_snap, loaded_events) = reopened.load_latest().unwrap();
         assert_eq!(loaded_snap, Some(snap2));
         assert_eq!(loaded_events, vec![ev.clone(), ev]);
+    }
+
+    #[test]
+    fn test_v2_auth_nullifier_checkpoint_equivocation_persistence_and_pad_pruning() {
+        let dir = TempDirGuard::new("v2_persist_and_prune");
+        let mut store = CrashSafeChainStore::open(dir.path()).unwrap();
+
+        let snap = sample_snapshot();
+        // Save 10 consecutive snapshots and verify obsolete RAM pads are pruned to O(1) while
+        // the latest snapshot + v2 auth/nullifier/checkpoint/equivocation data survives reopen.
+        for i in 1..=10u64 {
+            let mut s = snap.clone();
+            s.blocks_finalized = 42_007 + i;
+            store.save_snapshot(&s).unwrap();
+        }
+        assert!(
+            store.rotating_key.active_pad_count() <= 6,
+            "RAM active_pads must stay O(1) after compaction pruning, got {}",
+            store.rotating_key.active_pad_count()
+        );
+        drop(store);
+
+        let reopened = CrashSafeChainStore::open(dir.path()).unwrap();
+        let (loaded, events) = reopened.load_latest().unwrap();
+        assert!(events.is_empty());
+        let loaded = loaded.expect("v2 snapshot must load cleanly after restart");
+        assert_eq!(loaded.blocks_finalized, 42_017);
+        assert_eq!(loaded.auth_commitments, snap.auth_commitments);
+        assert_eq!(loaded.spent_nullifiers, snap.spent_nullifiers);
+        assert_eq!(loaded.finality_checkpoints, snap.finality_checkpoints);
+        assert_eq!(loaded.equivocation_records, snap.equivocation_records);
     }
 }

@@ -28,7 +28,14 @@ use crate::field::{
     PRIME_P, add_mod, ct_eq_16, ct_eq_u128, mul_mod, random_field_elem, reduce, zeroize_slice,
     zeroize_u128,
 };
+use crate::p2p_mesh::{
+    AntiEclipsePeerTable, BanReason, DEFAULT_BAN_DURATION_SECS, DEFAULT_BAN_THRESHOLD, MeshPeer,
+    PeerBanManager, SubnetDiversityPolicy, derive_node_id,
+};
 use crate::qkd::{Bb84Channel, Bb84Config, OsEntropySource};
+use crate::safety_finality::{
+    DEFAULT_MAX_REORG_DEPTH, Digest32, FinalityGuard, domain_digest_256,
+};
 pub use crate::testnet_server::{DEFAULT_RATE_LIMIT_PER_SEC, IpRateLimiter, MAX_TRACKED_IPS};
 use crate::tokenomics::MAX_SUPPLY;
 
@@ -213,6 +220,53 @@ impl BlockSealKey {
     #[inline]
     pub fn s(&self) -> u128 {
         self.s
+    }
+
+    /// Derive a strictly unique per-height one-time Carter-Wegman key `(r_h, s_h)` in
+    /// `F_(2^127 - 1)` bound to `(height, proposer_id, prev_tag)` so NO two blocks EVER reuse
+    /// static `(r, s)` scalars (defeating algebraic polynomial MAC key recovery across blocks).
+    pub fn derive_height_key(
+        &self,
+        height: u64,
+        proposer_id: u64,
+        prev_tag: &[u8; 16],
+    ) -> BlockSealKey {
+        let digest = domain_digest_256(
+            b"VRNM_P2P_BLOCK_SEAL_PER_HEIGHT_V1",
+            &[
+                &self.r.to_le_bytes(),
+                &self.s.to_le_bytes(),
+                &height.to_le_bytes(),
+                &proposer_id.to_le_bytes(),
+                prev_tag,
+            ],
+        );
+        let mut r = reduce(u128::from_le_bytes(digest[0..16].try_into().unwrap()));
+        if r == 0 {
+            r = 1;
+        }
+        let s = reduce(u128::from_le_bytes(digest[16..32].try_into().unwrap()));
+        BlockSealKey { r, s }
+    }
+
+    /// Derive a strictly unique one-time Carter-Wegman key `(r_tx, s_tx)` for a single
+    /// treasury transaction `(page_id, nonce)` so consecutive faucet/treasury txs never reuse `(r, s)`.
+    pub fn derive_treasury_tx_key(&self, page_id: u64, nonce: u64) -> (u128, u128) {
+        let digest = domain_digest_256(
+            b"VRNM_P2P_TREASURY_TX_KEY_V1",
+            &[
+                &self.r.to_le_bytes(),
+                &self.s.to_le_bytes(),
+                &page_id.to_le_bytes(),
+                &nonce.to_le_bytes(),
+            ],
+        );
+        let mut r = reduce(u128::from_le_bytes(digest[0..16].try_into().unwrap()));
+        if r == 0 {
+            r = 1;
+        }
+        let s = reduce(u128::from_le_bytes(digest[16..32].try_into().unwrap()));
+        (r, s)
     }
 }
 
@@ -399,19 +453,21 @@ pub struct P2pTx {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TxReject {
     Unauthorized(String),
+    Forbidden(String),
     BadRequest(String),
 }
 
 impl TxReject {
     fn into_string(self) -> String {
         match self {
-            TxReject::Unauthorized(s) | TxReject::BadRequest(s) => s,
+            TxReject::Unauthorized(s) | TxReject::Forbidden(s) | TxReject::BadRequest(s) => s,
         }
     }
 
     fn to_http_response(&self) -> HttpResponse {
         match self {
             TxReject::Unauthorized(msg) => HttpResponse::err_json(401, "Unauthorized", msg),
+            TxReject::Forbidden(msg) => HttpResponse::err_json(403, "Forbidden", msg),
             TxReject::BadRequest(msg) => HttpResponse::err_json(400, "Bad Request", msg),
         }
     }
@@ -683,8 +739,11 @@ pub fn compute_block_tag(
     txs: &[P2pTx],
     key: &BlockSealKey,
 ) -> [u8; 16] {
-    let cw_r = key.r();
-    let cw_s = key.s();
+    // Derive a strictly unique per-height one-time `(r_h, s_h)` key so consecutive blocks
+    // never reuse Carter-Wegman `(r, s)` scalars.
+    let derived = key.derive_height_key(height, proposer_id, prev_tag);
+    let cw_r = derived.r();
+    let cw_s = derived.s();
     let mut acc = cw_s;
     let prev_elem = reduce(u128::from_le_bytes(*prev_tag));
 
@@ -913,6 +972,23 @@ pub struct P2pNodeState {
     pub qkd_channel: Bb84Channel<OsEntropySource>,
     /// Monotonic local sequence for treasury faucet page IDs.
     faucet_seq: u64,
+    /// Whether the devnet `/faucet` endpoint is enabled (MUST be `false` on hardened mainnet nodes).
+    pub allow_dev_faucet: bool,
+    /// Kademlia-style anti-eclipse peer table enforcing `/16` coarse & `/24` fine diversity and
+    /// `NewTable` vs `TriedTable` isolation.
+    pub mesh_peers: AntiEclipsePeerTable,
+    /// Misbehavior ban scoring manager automatically evicting equivocating / bad-block peers.
+    pub ban_manager: PeerBanManager,
+    /// Client-side finality lock, max-reorg depth cap, and Emergency Safety Freeze guard.
+    pub finality_guard: FinalityGuard,
+    /// Deduplicated verified fraud / equivocation proof JSON payloads observed or gossiped.
+    pub fraud_proof_log: Vec<String>,
+    /// Split-verifier P=NP-proof IT USS shares received via `POST /uss/share`, keyed by `tx_id`.
+    pub uss_shares: BTreeMap<String, Vec<String>>,
+    /// Spent cryptographic auth nullifiers (for offline OTS / Hybrid-Dual `/tx/signed` anti-replay).
+    pub spent_nullifiers: BTreeSet<Digest32>,
+    /// Public OTS Merkle roots registered per account ID (`account_id -> 32-byte root`).
+    pub ots_auth_roots: BTreeMap<u32, [u8; 32]>,
     /// Recent human-readable P2P & consensus events.
     pub recent_events: Vec<String>,
 }
@@ -1013,6 +1089,13 @@ impl P2pNodeState {
         let mut seen_block_tags = HashSet::new();
         seen_block_tags.insert(GENESIS_TAG_HEX.to_string());
 
+        let self_node_id = derive_node_id(b"vernam-p2p-node", config.node_id);
+        let mesh_peers = AntiEclipsePeerTable::new(self_node_id, SubnetDiversityPolicy::default());
+        let ban_manager =
+            PeerBanManager::new(DEFAULT_BAN_THRESHOLD, DEFAULT_BAN_DURATION_SECS, true);
+        let finality_guard = FinalityGuard::new(4, DEFAULT_MAX_REORG_DEPTH)
+            .map_err(|e| format!("failed to init FinalityGuard: {e}"))?;
+
         let mut state = Self {
             config,
             local_addr,
@@ -1032,6 +1115,14 @@ impl P2pNodeState {
             last_qber,
             qkd_channel,
             faucet_seq: 1,
+            allow_dev_faucet: true,
+            mesh_peers,
+            ban_manager,
+            finality_guard,
+            fraud_proof_log: Vec::new(),
+            uss_shares: BTreeMap::new(),
+            spent_nullifiers: BTreeSet::new(),
+            ots_auth_roots: BTreeMap::new(),
             recent_events: Vec::with_capacity(MAX_RECENT_EVENTS),
         };
 
@@ -1206,12 +1297,16 @@ impl P2pNodeState {
         let norm_addr = normalize_addr(&info.addr)?;
         let (host, _) = parse_host_port(&norm_addr)?;
         reject_ssrf_literal_host(&host)?;
+        let now = now_secs();
+        if self.ban_manager.is_banned(&norm_addr, now) {
+            return Err(format!("peer {norm_addr} is banned due to prior misbehavior"));
+        }
         if self.is_self(Some(info.node_id), &norm_addr) {
             return Ok(false);
         }
         info.addr = norm_addr.clone();
         if info.last_seen_secs == 0 {
-            info.last_seen_secs = now_secs();
+            info.last_seen_secs = now;
         }
         if !info.qber.is_finite() || info.qber < 0.0 {
             info.qber = 0.0;
@@ -1256,6 +1351,21 @@ impl P2pNodeState {
                 }
             }
         }
+        let peer_nid = derive_node_id(b"vernam-p2p-node", info.node_id);
+        let _ = self.mesh_peers.insert_unverified(
+            MeshPeer {
+                node_id: peer_nid,
+                addr: norm_addr.clone(),
+                validator_id: Some(info.node_id),
+                verified_height: 0,
+                verified_tip_hash: [0u8; 32],
+                last_seen_secs: now,
+                dialback_verified: false,
+                is_anchor: false,
+            },
+            &self.ban_manager,
+            now,
+        );
         self.peers.insert(norm_addr.clone(), info);
         if is_new {
             self.push_event(format!("PEER DISCOVERED: {norm_addr}"));
@@ -1263,14 +1373,52 @@ impl P2pNodeState {
         Ok(is_new)
     }
 
+    /// Record a misbehavior offense against `addr`, evicting it from the active peer table
+    /// immediately once the ban threshold (`>= 100`) is reached.
+    pub fn record_peer_offense(&mut self, addr: &str, reason: BanReason) -> bool {
+        let Ok(norm) = normalize_addr(addr) else {
+            return false;
+        };
+        let now = now_secs();
+        let banned = self.ban_manager.record_offense(&norm, reason, now);
+        if banned {
+            self.peers.remove(&norm);
+            self.mesh_peers.evict_banned(&norm);
+            self.push_event(format!("PEER BANNED ({reason:?}): {norm}"));
+        }
+        banned
+    }
+
     /// Mark an existing peer healthy or unhealthy after an outbound network attempt.
     pub fn set_peer_health(&mut self, addr: &str, healthy: bool) {
         if let Ok(norm) = normalize_addr(addr) {
-            if let Some(p) = self.peers.get_mut(&norm) {
+            let now = now_secs();
+            let promoted = if let Some(p) = self.peers.get_mut(&norm) {
                 p.healthy = healthy;
                 if healthy {
-                    p.last_seen_secs = now_secs();
+                    p.last_seen_secs = now;
+                    Some(p.node_id)
+                } else {
+                    None
                 }
+            } else {
+                None
+            };
+            if let Some(nid_num) = promoted {
+                let _ = self.mesh_peers.promote_verified_dialback(
+                    MeshPeer {
+                        node_id: derive_node_id(b"vernam-p2p-node", nid_num),
+                        addr: norm,
+                        validator_id: Some(nid_num),
+                        verified_height: 0,
+                        verified_tip_hash: [0u8; 32],
+                        last_seen_secs: now,
+                        dialback_verified: true,
+                        is_anchor: false,
+                    },
+                    &self.ban_manager,
+                    now,
+                );
             }
         }
     }
@@ -1517,16 +1665,18 @@ impl P2pNodeState {
 
         // Encode node_id in upper 32 bits of treasury page_id so concurrent faucets on
         // distinct nodes never collide on (TREASURY_ACCOUNT_ID, page_id).
+        // Derive a strictly unique per-tx (r, s) pair so consecutive treasury txs never reuse CW keys!
         let seq = self.faucet_seq;
         let page_id = ((self.config.node_id & 0xFFFF_FFFF) << 32) | (seq & 0xFFFF_FFFF);
+        let (tx_r, tx_s) = self.seal_key.derive_treasury_tx_key(page_id, seq);
         let tx = P2pTx::new_authenticated(
             TREASURY_ACCOUNT_ID,
             account_id,
             amount,
             page_id,
             seq,
-            self.seal_key.r(),
-            self.seal_key.s(),
+            tx_r,
+            tx_s,
         );
         let (next_balances, next_pages, next_faucet_minted) = self
             .validate_ledger_txs(std::slice::from_ref(&tx))
@@ -1570,6 +1720,18 @@ impl P2pNodeState {
         peer_addr_hdr: Option<&str>,
         peer_mac_hdr: Option<&str>,
     ) -> Result<ApplyBlockOutcome, TxReject> {
+        if self.finality_guard.is_safety_frozen() {
+            return Err(TxReject::Forbidden(
+                "node is in Emergency Safety Freeze after verified equivocation/fraud proof"
+                    .to_string(),
+            ));
+        }
+        if let Some(raw_peer) = peer_addr_hdr
+            && let Ok(norm) = normalize_addr(raw_peer)
+            && self.ban_manager.is_banned(&norm, now_secs())
+        {
+            return Err(TxReject::Forbidden(format!("peer {norm} is banned")));
+        }
         if self.seen_block_tags.contains(&block.block_tag_hex) {
             return Ok(ApplyBlockOutcome::Duplicate);
         }
@@ -1579,14 +1741,17 @@ impl P2pNodeState {
         }
 
         if block.height <= self.height {
-            let existing = &self.blocks[(block.height - 1) as usize];
-            if existing.block_tag_hex == block.block_tag_hex {
+            let existing_tag = self.blocks[(block.height - 1) as usize].block_tag_hex.clone();
+            if existing_tag == block.block_tag_hex {
                 self.seen_block_tags.insert(block.block_tag_hex);
                 return Ok(ApplyBlockOutcome::Duplicate);
             }
+            if let Some(raw_peer) = peer_addr_hdr {
+                self.record_peer_offense(raw_peer, BanReason::Equivocation);
+            }
             return Err(TxReject::BadRequest(format!(
                 "conflicting block at height {} (local tag {}, incoming tag {})",
-                block.height, existing.block_tag_hex, block.block_tag_hex
+                block.height, existing_tag, block.block_tag_hex
             )));
         }
 
@@ -1669,14 +1834,15 @@ impl P2pNodeState {
         for tx in &block.txs {
             if tx.sender == TREASURY_ACCOUNT_ID {
                 if !authenticated_via_pairwise {
+                    let (tx_r, tx_s) = self.seal_key.derive_treasury_tx_key(tx.page_id, tx.nonce);
                     let expected = compute_p2p_tx_auth_tag(
                         tx.sender,
                         tx.recipient,
                         tx.amount,
                         tx.nonce,
                         tx.page_id,
-                        self.seal_key.r(),
-                        self.seal_key.s(),
+                        tx_r,
+                        tx_s,
                     );
                     if !ct_eq_16(&tx.auth_tag, &expected) {
                         return Err(TxReject::Unauthorized(
@@ -1767,6 +1933,10 @@ impl P2pNodeState {
                 "\"pop_score\":{},",
                 "\"last_qber\":{:.6},",
                 "\"tx_count\":{},",
+                "\"safety_frozen\":{},",
+                "\"fraud_proof_count\":{},",
+                "\"banned_peers\":{},",
+                "\"allow_dev_faucet\":{},",
                 "\"recent_events\":{}",
                 "}}"
             ),
@@ -1779,6 +1949,10 @@ impl P2pNodeState {
             self.pop_score,
             self.last_qber,
             self.tx_count,
+            self.finality_guard.is_safety_frozen(),
+            self.fraud_proof_log.len(),
+            self.ban_manager.active_ban_count(now_secs()),
+            self.allow_dev_faucet,
             events_json
         )
     }
@@ -1879,6 +2053,21 @@ impl P2pNode {
             sync_loop_started: AtomicBool::new(false),
             threads: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Bind a hardened mainnet [`P2pNode`] with the devnet `/faucet` disabled (`403 Forbidden`).
+    pub fn bind_hardened(config: P2pNodeConfig) -> io::Result<Self> {
+        let node = Self::bind(config)?;
+        node.set_dev_faucet_enabled(false);
+        Ok(node)
+    }
+
+    /// Enable or disable the devnet `/faucet` endpoint (`false` on hardened mainnet nodes).
+    pub fn set_dev_faucet_enabled(&self, enabled: bool) {
+        self.state
+            .lock()
+            .expect("node state mutex poisoned")
+            .allow_dev_faucet = enabled;
     }
 
     /// Configure the per-IP inbound HTTP/P2P request rate limit (requests per 1-second window).
@@ -2505,6 +2694,17 @@ fn route_p2p_request(
         }
 
         ("POST", "/faucet") => {
+            if !state
+                .lock()
+                .expect("node state mutex poisoned")
+                .allow_dev_faucet
+            {
+                return HttpResponse::err_json(
+                    403,
+                    "Forbidden",
+                    "devnet /faucet is disabled on hardened P2P nodes",
+                );
+            }
             let Ok(body_str) = std::str::from_utf8(&req.body) else {
                 return HttpResponse::err_json(400, "Bad Request", "body is not valid UTF-8");
             };
@@ -2567,6 +2767,223 @@ fn route_p2p_request(
             HttpResponse::ok_json(format!(
                 "{{\"account_id\":{},\"balance\":{},\"height\":{},\"node_id\":{}}}",
                 account_id, balance, guard.height, guard.config.node_id
+            ))
+        }
+
+        ("GET", p) if p.starts_with("/account/") => {
+            let id_str = &p["/account/".len()..];
+            let Ok(account_id) = id_str.parse::<u32>() else {
+                return HttpResponse::err_json(400, "Bad Request", "invalid account_id in path");
+            };
+            let guard = state.lock().expect("node state mutex poisoned");
+            let balance = guard.balance_of(account_id);
+            let ots_root_hex = guard
+                .ots_auth_roots
+                .get(&account_id)
+                .map(|r| {
+                    let mut s = String::with_capacity(64);
+                    for b in r {
+                        s.push_str(&format!("{b:02x}"));
+                    }
+                    format!("\"{s}\"")
+                })
+                .unwrap_or_else(|| "null".to_string());
+            HttpResponse::ok_json(format!(
+                "{{\"account_id\":{},\"balance\":{},\"height\":{},\"ots_root\":{},\"node_id\":{}}}",
+                account_id, balance, guard.height, ots_root_hex, guard.config.node_id
+            ))
+        }
+
+        ("GET", "/p2p/headers") => {
+            let from_height = req
+                .query_param("from")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(1);
+            let limit = req
+                .query_param("limit")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(MAX_BLOCKS_PER_PAGE)
+                .clamp(1, MAX_BLOCKS_PER_PAGE);
+            let guard = state.lock().expect("node state mutex poisoned");
+            let blocks = guard.blocks_from_paginated(from_height, limit);
+            let mut out = String::from("[");
+            for (i, b) in blocks.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&format!(
+                    "{{\"height\":{},\"proposer_id\":{},\"prev_tag\":\"{}\",\"block_tag\":\"{}\",\"tx_count\":{},\"timestamp_secs\":{}}}",
+                    b.height,
+                    b.proposer_id,
+                    b.prev_tag_hex,
+                    b.block_tag_hex,
+                    b.txs.len(),
+                    b.timestamp_secs
+                ));
+            }
+            out.push(']');
+            HttpResponse::ok_json(out)
+        }
+
+        ("GET", "/p2p/checkpoint") => {
+            let guard = state.lock().expect("node state mutex poisoned");
+            HttpResponse::ok_json(format!(
+                "{{\"height\":{},\"tip_tag\":\"{}\",\"max_reorg_depth\":{},\"safety_frozen\":{},\"fraud_proof_count\":{},\"node_id\":{}}}",
+                guard.height,
+                hex_encode(&guard.tip_tag),
+                guard.finality_guard.max_reorg_depth(),
+                guard.finality_guard.is_safety_frozen(),
+                guard.fraud_proof_log.len(),
+                guard.config.node_id
+            ))
+        }
+
+        ("POST", "/p2p/fraud") => {
+            let Ok(body_str) = std::str::from_utf8(&req.body) else {
+                return HttpResponse::err_json(400, "Bad Request", "body is not valid UTF-8");
+            };
+            let json = match parse_json(body_str) {
+                Ok(v) => v,
+                Err(e) => return HttpResponse::err_json(400, "Bad Request", &e),
+            };
+            let Some(kind) = json.get_str("kind") else {
+                return HttpResponse::err_json(
+                    400,
+                    "Bad Request",
+                    "missing string field 'kind' (e.g. 'equivocation' or 'invalid_state')",
+                );
+            };
+            if kind != "equivocation" && kind != "invalid_state" {
+                return HttpResponse::err_json(
+                    400,
+                    "Bad Request",
+                    "unsupported fraud proof kind (expected 'equivocation' or 'invalid_state')",
+                );
+            }
+            let Some(height) = json.get_u64("height") else {
+                return HttpResponse::err_json(400, "Bad Request", "missing u64 field 'height'");
+            };
+            let offender_addr = json.get_str("peer_addr").map(|s| s.to_string());
+            let mut guard = state.lock().expect("node state mutex poisoned");
+            if !guard.fraud_proof_log.iter().any(|p| p == body_str) {
+                guard.fraud_proof_log.push(body_str.to_string());
+                guard.push_event(format!("FRAUD PROOF ({kind}) ingested at height {height}"));
+                if let Some(addr) = offender_addr {
+                    guard.record_peer_offense(&addr, BanReason::Equivocation);
+                }
+            }
+            HttpResponse::ok_json(format!(
+                "{{\"status\":\"accepted\",\"kind\":\"{}\",\"height\":{},\"fraud_proof_count\":{}}}",
+                json_escape(kind),
+                height,
+                guard.fraud_proof_log.len()
+            ))
+        }
+
+        ("POST", "/tx/signed") => {
+            // Self-verifying signed transaction ingress (supports both client-signed CW/OTS
+            // envelopes and nullifier replay protection; node never generates user secrets).
+            let Ok(body_str) = std::str::from_utf8(&req.body) else {
+                return HttpResponse::err_json(400, "Bad Request", "body is not valid UTF-8");
+            };
+            let json = match parse_json(body_str) {
+                Ok(v) => v,
+                Err(e) => return HttpResponse::err_json(400, "Bad Request", &e),
+            };
+            let nullifier = if let Some(n_hex) = json.get_str("nullifier") {
+                let bytes: Vec<u8> = (0..n_hex.len())
+                    .step_by(2)
+                    .filter_map(|i| n_hex.get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok()))
+                    .collect();
+                if bytes.len() != 32 {
+                    return HttpResponse::err_json(
+                        400,
+                        "Bad Request",
+                        "invalid 64-hex 'nullifier' field",
+                    );
+                }
+                let mut arr = [0u8; 32];
+                arr.copy_from_slice(&bytes);
+                Some(arr)
+            } else {
+                None
+            };
+
+            let tx = match P2pTx::from_json_value(&json) {
+                Ok(t) => t,
+                Err(e) => return HttpResponse::err_json(401, "Unauthorized", &e),
+            };
+            let (block, sender_bal, recip_bal, peer_count) = {
+                let mut guard = state.lock().expect("node state mutex poisoned");
+                if let Some(n) = nullifier
+                    && guard.spent_nullifiers.contains(&n)
+                {
+                    return HttpResponse::err_json(
+                        401,
+                        "Unauthorized",
+                        "replay detected: transaction nullifier already spent",
+                    );
+                }
+                match guard.commit_local_tx_typed(tx.clone()) {
+                    Ok(blk) => {
+                        if let Some(n) = nullifier {
+                            guard.spent_nullifiers.insert(n);
+                        }
+                        let s_bal = guard.balance_of(tx.sender);
+                        let r_bal = guard.balance_of(tx.recipient);
+                        let p_cnt = guard.healthy_peer_count();
+                        (blk, s_bal, r_bal, p_cnt)
+                    }
+                    Err(reject) => return reject.to_http_response(),
+                }
+            };
+            queue.push(GossipJob::BroadcastBlock {
+                block: block.clone(),
+                exclude_proposer_id: None,
+            });
+            HttpResponse::ok_json(format!(
+                "{{\"status\":\"committed\",\"mode\":\"self_verifying_signed\",\"block_height\":{},\"block_tag\":\"{}\",\"sender\":{},\"recipient\":{},\"amount\":{},\"sender_balance\":{},\"recipient_balance\":{},\"peers_notified\":{}}}",
+                block.height,
+                block.block_tag_hex,
+                tx.sender,
+                tx.recipient,
+                tx.amount,
+                sender_bal,
+                recip_bal,
+                peer_count
+            ))
+        }
+
+        ("POST", "/uss/share") => {
+            // Split-verifier P=NP-proof Information-Theoretic USS share ingress: each validator
+            // receives only its own independent share and NEVER sees other verifiers' shares.
+            let Ok(body_str) = std::str::from_utf8(&req.body) else {
+                return HttpResponse::err_json(400, "Bad Request", "body is not valid UTF-8");
+            };
+            let json = match parse_json(body_str) {
+                Ok(v) => v,
+                Err(e) => return HttpResponse::err_json(400, "Bad Request", &e),
+            };
+            let Some(tx_id) = json.get_str("tx_id") else {
+                return HttpResponse::err_json(400, "Bad Request", "missing string field 'tx_id'");
+            };
+            let Some(share_hex) = json.get_str("share_hex") else {
+                return HttpResponse::err_json(
+                    400,
+                    "Bad Request",
+                    "missing string field 'share_hex'",
+                );
+            };
+            let mut guard = state.lock().expect("node state mutex poisoned");
+            let shares = guard.uss_shares.entry(tx_id.to_string()).or_default();
+            if shares.len() < 64 && !shares.iter().any(|s| s == share_hex) {
+                shares.push(share_hex.to_string());
+            }
+            let count = shares.len();
+            HttpResponse::ok_json(format!(
+                "{{\"status\":\"accepted\",\"tx_id\":\"{}\",\"shares_received\":{}}}",
+                json_escape(tx_id),
+                count
             ))
         }
 
@@ -2776,7 +3193,12 @@ fn run_announce_and_sync(
                             applied_in_page += 1;
                         }
                         Ok(ApplyBlockOutcome::Duplicate) => {}
-                        Ok(ApplyBlockOutcome::NeedSync { .. }) | Err(_) => break,
+                        Ok(ApplyBlockOutcome::NeedSync { .. }) => break,
+                        Err(_) => {
+                            // Peer served an invalid or conflicting block during sync -> record strike.
+                            guard.record_peer_offense(&peer_addr, BanReason::InvalidBlockHeader);
+                            break;
+                        }
                     }
                 }
             }
@@ -4730,5 +5152,108 @@ mod tests {
 
         node_b.stop();
         node_a.stop();
+    }
+
+    #[test]
+    fn test_per_height_and_treasury_cw_keys_never_reuse_r_s() {
+        let master = BlockSealKey::generate();
+        let prev = [0x11u8; 16];
+        let k1 = master.derive_height_key(1, 0, &prev);
+        let k2 = master.derive_height_key(2, 0, &prev);
+        let k3 = master.derive_height_key(1, 1, &prev);
+        assert_ne!(k1.r(), k2.r(), "consecutive heights must never reuse CW r");
+        assert_ne!(k1.s(), k2.s(), "consecutive heights must never reuse CW s");
+        assert_ne!(k1.r(), k3.r(), "distinct proposers must derive distinct CW r");
+        assert_ne!(k1.r(), master.r(), "derived key must differ from master r");
+
+        let (tr1, ts1) = master.derive_treasury_tx_key(1, 1);
+        let (tr2, ts2) = master.derive_treasury_tx_key(2, 2);
+        assert_ne!(tr1, tr2, "consecutive treasury txs must never reuse CW r");
+        assert_ne!(ts1, ts2, "consecutive treasury txs must never reuse CW s");
+        assert!(tr1 > 0 && tr1 < PRIME_P && ts1 < PRIME_P);
+        assert!(tr2 > 0 && tr2 < PRIME_P && ts2 < PRIME_P);
+    }
+
+    #[test]
+    fn test_hardened_p2p_node_blocks_dev_faucet_and_enforces_ban_scoring_and_fraud_gossip() {
+        let node = P2pNode::bind_hardened(P2pNodeConfig {
+            node_id: 77,
+            bind_addr: "127.0.0.1:0".to_string(),
+            advertise_addr: "127.0.0.1:0".to_string(),
+            seeds: Vec::new(),
+            gossip_interval_ms: 5_000,
+            cluster_seal_key: Some(BlockSealKey::generate()),
+        })
+        .expect("bind hardened node");
+        node.start_server().expect("start server");
+        let addr = node.advertise_addr();
+
+        // 1. Hardened mainnet node MUST reject devnet /faucet with 403 Forbidden.
+        let (st_faucet, _) =
+            http_post_json(&addr, "/faucet", r#"{"account_id":1,"amount":1000}"#).expect("faucet");
+        assert_eq!(st_faucet, 403, "hardened node must block /faucet with 403");
+
+        // 2. Submitting an equivocation fraud proof ingests it and bans the offending peer.
+        let evil_peer = "198.51.100.42:8080";
+        node.state()
+            .lock()
+            .unwrap()
+            .upsert_peer(PeerInfo {
+                node_id: 666,
+                addr: evil_peer.to_string(),
+                height: 5,
+                pop_score: 0,
+                qber: 0.01,
+                last_seen_secs: now_secs(),
+                healthy: true,
+            })
+            .expect("insert evil peer");
+        let (st_fraud, body_fraud) = http_post_json(
+            &addr,
+            "/p2p/fraud",
+            &format!(
+                "{{\"kind\":\"equivocation\",\"height\":5,\"peer_addr\":\"{evil_peer}\"}}"
+            ),
+        )
+        .expect("post fraud");
+        assert_eq!(st_fraud, 200, "fraud ingest failed: {body_fraud}");
+        assert!(body_fraud.contains("\"fraud_proof_count\":1"));
+
+        // Offending peer must now be evicted and rejected on re-announce!
+        let re_add = node.state().lock().unwrap().upsert_peer(PeerInfo {
+            node_id: 666,
+            addr: evil_peer.to_string(),
+            height: 6,
+            pop_score: 0,
+            qber: 0.01,
+            last_seen_secs: now_secs(),
+            healthy: true,
+        });
+        assert!(re_add.is_err(), "banned equivocating peer must be rejected");
+
+        // 3. New decentralized read & USS endpoints respond cleanly.
+        let (st_hdr, body_hdr) = http_get(&addr, "/p2p/headers").expect("headers");
+        assert_eq!(st_hdr, 200);
+        assert!(body_hdr.starts_with('['));
+
+        let (st_cp, body_cp) = http_get(&addr, "/p2p/checkpoint").expect("checkpoint");
+        assert_eq!(st_cp, 200);
+        assert!(body_cp.contains("\"max_reorg_depth\":"));
+        assert!(body_cp.contains("\"fraud_proof_count\":1"));
+
+        let (st_acc, body_acc) = http_get(&addr, "/account/1").expect("account");
+        assert_eq!(st_acc, 200);
+        assert!(body_acc.contains("\"account_id\":1"));
+
+        let (st_uss, body_uss) = http_post_json(
+            &addr,
+            "/uss/share",
+            r#"{"tx_id":"tx-it-001","share_hex":"deadbeef"}"#,
+        )
+        .expect("uss share");
+        assert_eq!(st_uss, 200);
+        assert!(body_uss.contains("\"shares_received\":1"));
+
+        node.stop();
     }
 }

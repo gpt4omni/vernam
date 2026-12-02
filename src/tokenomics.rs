@@ -419,6 +419,9 @@ pub struct ValidatorVault {
     pub total_slashed: u64,
     /// Whether rewards for the in-progress epoch are forfeited due to slashing.
     pub forfeited_current_epoch: bool,
+    /// Epoch at which an unbonding validator's bond may be released back to liquid supply.
+    /// While `Some(unlock_epoch)`, the bond remains locked in `total_bonded` and 100% slashable.
+    pub unbonding_unlock_epoch: Option<u64>,
 }
 
 impl ValidatorVault {
@@ -734,6 +737,7 @@ impl TokenomicsEngine {
             slashing_events: 0,
             total_slashed: 0,
             forfeited_current_epoch: false,
+            unbonding_unlock_epoch: None,
         };
         self.vaults.insert(validator_id, vault);
         Ok(self.vaults.get(&validator_id).expect("just inserted"))
@@ -809,7 +813,73 @@ impl TokenomicsEngine {
         let vault = self.vaults.get_mut(&validator_id).expect("checked above");
         vault.bond = new_vault_bond;
         vault.status = ValidatorStatus::Active;
+        vault.unbonding_unlock_epoch = None;
         Ok(())
+    }
+
+    /// Initiate permissionless validator unbonding with an explicit slashable lockup window.
+    ///
+    /// Transitions the validator to `Offline` (so it immediately stops voting and earning rewards)
+    /// while keeping its full bond locked in `total_bonded` and 100% slashable until `unlock_epoch`.
+    pub fn initiate_unbonding(
+        &mut self,
+        validator_id: ValidatorId,
+        unlock_epoch: u64,
+    ) -> Result<(), TokenomicsError> {
+        let vault = self
+            .vaults
+            .get_mut(&validator_id)
+            .ok_or(TokenomicsError::ValidatorNotFound(validator_id))?;
+        if vault.status == ValidatorStatus::Ejected {
+            return Err(TokenomicsError::ValidatorEjected(validator_id));
+        }
+        vault.status = ValidatorStatus::Offline;
+        vault.unbonding_unlock_epoch = Some(unlock_epoch);
+        Ok(())
+    }
+
+    /// Finalize validator unbonding once `current_epoch >= unlock_epoch` (and not ejected).
+    ///
+    /// Moves the validator's remaining locked bond from `total_bonded` back into `liquid_supply`.
+    pub fn finalize_unbonding(
+        &mut self,
+        validator_id: ValidatorId,
+        current_epoch: u64,
+    ) -> Result<u64, TokenomicsError> {
+        let (status, bond, unlock_epoch) = {
+            let v = self
+                .vaults
+                .get(&validator_id)
+                .ok_or(TokenomicsError::ValidatorNotFound(validator_id))?;
+            (v.status, v.bond, v.unbonding_unlock_epoch)
+        };
+        if status == ValidatorStatus::Ejected {
+            return Err(TokenomicsError::ValidatorEjected(validator_id));
+        }
+        let unlock_epoch = unlock_epoch.ok_or(TokenomicsError::InvalidConfig(
+            "validator is not currently unbonding",
+        ))?;
+        if current_epoch < unlock_epoch {
+            return Err(TokenomicsError::InvalidConfig(
+                "unbonding lockup window has not elapsed yet",
+            ));
+        }
+        let new_total_bonded = self
+            .total_bonded
+            .checked_sub(bond)
+            .ok_or(TokenomicsError::InvariantViolation("total_bonded underflow"))?;
+        let new_liquid = self
+            .liquid_supply
+            .checked_add(bond)
+            .ok_or(TokenomicsError::InvariantViolation("liquid_supply overflow"))?;
+
+        let vault = self.vaults.get_mut(&validator_id).expect("checked above");
+        vault.bond = 0;
+        vault.status = ValidatorStatus::Offline;
+        vault.unbonding_unlock_epoch = None;
+        self.total_bonded = new_total_bonded;
+        self.liquid_supply = new_liquid;
+        Ok(bond)
     }
 
     /// Withdraw a validator's earned Proof-of-Pad rewards into liquid supply.
@@ -959,7 +1029,10 @@ impl TokenomicsEngine {
         vault.forfeited_current_epoch = true;
 
         vault.status = match offense {
-            SlashingOffense::Equivocation => ValidatorStatus::Ejected,
+            SlashingOffense::Equivocation => {
+                vault.unbonding_unlock_epoch = None;
+                ValidatorStatus::Ejected
+            }
             SlashingOffense::InconsistentMpcShare => ValidatorStatus::Jailed,
             SlashingOffense::ExtendedDowntime => ValidatorStatus::Offline,
         };

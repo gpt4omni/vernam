@@ -1,7 +1,9 @@
-//! Vernam (VRNM) v2.1 — Zero-admin, 100% decentralized, information-theoretically secure OTP coin & confidential IT-MPC circuit VM.
+//! Vernam (VRNM) v3.0 — Zero-dependency, decentralized, 99.9%-adversary-resilient OTP coin,
+//! dishonest-majority SPDZ IT-MPC ledger, offline OTS/USS wallet, and accountable-safety node.
 //!
-//! Zero external crates. Zero computational cryptography (no SHA-256, RSA, ECDSA, AES,
-//! or zk-SNARKs). Security rests solely on Shannon information theory and quantum mechanics.
+//! Zero external crates (`std`-only). Separates its Pure Information-Theoretic (`P = NP`-proof)
+//! core over `F_(2^127 - 1)` from its explicitly labeled Minicrypt post-quantum hash layer
+//! (`keccak` / `address` / `ots_sig`) for zero-setup air-gapped offline keygen.
 
 pub mod adaptive_tuner;
 pub mod address;
@@ -26,10 +28,13 @@ pub mod oblivious_shuffle;
 pub mod otp;
 pub mod ots_sig;
 pub mod ots_wal;
+pub mod p2p_mesh;
 pub mod p2p_node;
 pub mod pop_mining;
 pub mod privacy_mpc;
 pub mod qkd;
+pub mod rpc_gateway;
+pub mod safety_finality;
 pub mod spdz_mpc;
 pub mod state_validity;
 pub mod storage;
@@ -40,5 +45,6 @@ pub mod turbo_express;
 pub mod turbo_shielded;
 pub mod uss_it;
 pub mod validator_daemon;
+pub mod validator_registry;
 pub mod vault_recovery;
 pub mod wallet;

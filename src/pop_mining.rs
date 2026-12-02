@@ -2888,6 +2888,137 @@ impl PopAuditor {
             policy,
         )
     }
+
+    /// Cryptographically authenticated beacon-paired bilateral Proof-of-Pad verification.
+    ///
+    /// Eliminates BOTH critical PoP vulnerabilities:
+    /// 1. **Anonymous third-party slashing**: requires valid validator signatures (`ConsensusAuthVerifier`)
+    ///    on both commitment and proof BEFORE any slashing decision can ever be attributed to `validator_id`.
+    /// 2. **Self-signed fake counterparty receipts**: requires an independent cryptographic signature
+    ///    from the beacon-assigned `counterparty_id` (`counterparty_id != validator_id`) over the
+    ///    `BilateralDeliveryReceipt`, AND enforces `PopTransportProvenance::verify_mainnet_provenance`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_authenticated_beacon_bilateral_proof(
+        submission: &AuthenticatedPopSubmission,
+        challenge: &PopChallenge,
+        peer_key: Option<&PeerReceiptKey>,
+        pairing_schedule: &BeaconPairingSchedule,
+        replay_registry: &mut PopReplayRegistry,
+        policy: &PopAuditPolicy,
+        verifier: &dyn crate::safety_finality::ConsensusAuthVerifier,
+        allow_simulated_provenance: bool,
+    ) -> Result<PopVerificationReceipt, PopError> {
+        // 1. Enforce mainnet transport provenance policy first (SimulatedDevnet forbidden on mainnet).
+        submission
+            .provenance
+            .verify_mainnet_provenance(allow_simulated_provenance)?;
+
+        // 2. Authenticate validator identity on commitment & proof BEFORE attributing any fault!
+        let vid = submission.authenticated_commitment.commitment.validator_id;
+        let commit_msg = submission.authenticated_commitment.canonical_sign_bytes();
+        if !verifier.verify_validator_vote(
+            vid,
+            &commit_msg,
+            &submission.authenticated_commitment.validator_sig,
+        ) {
+            return Err(PopError::ChallengeMismatch(format!(
+                "unauthenticated PoP commitment for validator {vid} (rejected without slashing)"
+            )));
+        }
+        let proof_msg = submission.proof_sign_bytes();
+        if !verifier.verify_validator_vote(vid, &proof_msg, &submission.proof_sig) {
+            return Err(PopError::ChallengeMismatch(format!(
+                "unauthenticated PoP proof for validator {vid} (rejected without slashing)"
+            )));
+        }
+
+        // 3. Authenticate independent counterparty signature on BilateralDeliveryReceipt.
+        let cp = submission.peer_receipt.counterparty_id;
+        if cp == vid {
+            return Err(PopError::SelfCoSignForbidden(vid));
+        }
+        let rcpt_msg = submission.receipt_sign_bytes();
+        if !verifier.verify_validator_vote(cp, &rcpt_msg, &submission.counterparty_sig) {
+            return Err(PopError::InvalidPeerReceiptMac {
+                provider_id: vid,
+                counterparty_id: cp,
+            });
+        }
+
+        // 4. Delegate to full beacon-paired bilateral PoP verification.
+        Self::verify_beacon_bilateral_proof_with_policy(
+            &submission.authenticated_commitment.commitment,
+            challenge,
+            &submission.proof,
+            Some(&submission.peer_receipt),
+            peer_key,
+            pairing_schedule,
+            replay_registry,
+            policy,
+        )
+    }
+}
+
+/// Validator-signed [`PopCommitment`] preventing unauthenticated third-party spoofing.
+#[derive(Debug, Clone)]
+pub struct AuthenticatedPopCommitment {
+    pub commitment: PopCommitment,
+    pub validator_sig: crate::safety_finality::ValidatorVoteSig,
+}
+
+impl AuthenticatedPopCommitment {
+    /// Canonical byte representation signed by `commitment.validator_id`.
+    pub fn canonical_sign_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(96);
+        out.extend_from_slice(b"VRNM_POP_COMMIT_V1");
+        out.extend_from_slice(&self.commitment.validator_id.to_le_bytes());
+        out.extend_from_slice(&(self.commitment.pad_pages_mined as u64).to_le_bytes());
+        out.extend_from_slice(&(self.commitment.beaver_triples_mined as u64).to_le_bytes());
+        out.extend_from_slice(&self.commitment.commit_r.to_le_bytes());
+        out.extend_from_slice(&self.commitment.commit_s.to_le_bytes());
+        out.extend_from_slice(&self.commitment.batch_commitment);
+        out
+    }
+}
+
+/// Fully authenticated bilateral PoP submission binding validator signature, independent
+/// counterparty receipt signature, and transport provenance tier.
+#[derive(Debug, Clone)]
+pub struct AuthenticatedPopSubmission {
+    pub authenticated_commitment: AuthenticatedPopCommitment,
+    pub proof: PopProof,
+    pub proof_sig: crate::safety_finality::ValidatorVoteSig,
+    pub peer_receipt: BilateralDeliveryReceipt,
+    pub counterparty_sig: crate::safety_finality::ValidatorVoteSig,
+    pub provenance: PopTransportProvenance,
+}
+
+impl AuthenticatedPopSubmission {
+    /// Canonical byte representation signed by `proof.validator_id`.
+    pub fn proof_sign_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(96);
+        out.extend_from_slice(b"VRNM_POP_PROOF_V1");
+        out.extend_from_slice(&self.proof.validator_id.to_le_bytes());
+        out.extend_from_slice(&self.proof.epoch.to_le_bytes());
+        out.extend_from_slice(&(self.proof.pad_pages_mined as u64).to_le_bytes());
+        out.extend_from_slice(&(self.proof.beaver_triples_mined as u64).to_le_bytes());
+        out.extend_from_slice(&self.proof.batch_commitment);
+        out.extend_from_slice(&self.proof.sample_commitment_tag);
+        out
+    }
+
+    /// Canonical byte representation signed independently by `peer_receipt.counterparty_id`.
+    pub fn receipt_sign_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(96);
+        out.extend_from_slice(b"VRNM_POP_RECEIPT_V1");
+        out.extend_from_slice(&self.peer_receipt.provider_id.to_le_bytes());
+        out.extend_from_slice(&self.peer_receipt.counterparty_id.to_le_bytes());
+        out.extend_from_slice(&self.peer_receipt.epoch.to_le_bytes());
+        out.extend_from_slice(&(self.peer_receipt.pad_pages_delivered as u64).to_le_bytes());
+        out.extend_from_slice(&self.peer_receipt.pages_commitment_digest.to_le_bytes());
+        out.extend_from_slice(&self.peer_receipt.counterparty_mac);
+        out
+    }
 }
 
 /// Per-validator outcome recorded during `PopEpochCoordinator::run_audited_epoch`.
@@ -4576,5 +4707,123 @@ mod tests {
         let salted_zeros = derive_salted_pad_page(&zeros, gamma_epoch_1, peer_salt_a).unwrap();
         assert_eq!(salted_zeros, zeros);
         assert!(audit_pad_entropy_extended(&salted_zeros, &policy).is_err());
+    }
+
+    #[test]
+    fn test_authenticated_pop_blocks_anonymous_slashing_self_cosign_and_simulated_mainnet() {
+        use crate::safety_finality::{HashOtsValidatorKey, ValidatorAuthRegistry, ValidatorVoteSig};
+
+        let mut auth = ValidatorAuthRegistry::new();
+        let k0 = HashOtsValidatorKey::from_seed(0, [0x10; 32]);
+        let k1 = HashOtsValidatorKey::from_seed(1, [0x11; 32]);
+        let k2 = HashOtsValidatorKey::from_seed(2, [0x12; 32]);
+        auth.register_public_key(k0.public_key());
+        auth.register_public_key(k1.public_key());
+        auth.register_public_key(k2.public_key());
+
+        let gamma = 0x9876_5432_10FE_DCBAu128;
+        let schedule = BeaconPairingSchedule::derive(1, &[0, 1, 2], gamma).unwrap();
+        let cp = schedule.expected_counterparty(0).unwrap();
+        let cp_key = if cp == 1 { &k1 } else { &k2 };
+
+        let peer_key = PeerReceiptKey::generate();
+        let (mut batch, commitment, peer_receipt) =
+            PopMiner::mine_bilateral_pad_batch(0, cp, 1, 8, 4, &peer_key)
+                .expect("mine bilateral batch");
+        let challenge = PopAuditor::issue_beacon_challenge(
+            0,
+            1,
+            gamma,
+            DEFAULT_CHALLENGE_SLOT_COUNT,
+        )
+        .unwrap();
+        let proof = PopMiner::answer_challenge(&mut batch, &challenge);
+
+        let dummy_sig = ValidatorVoteSig {
+            validator_id: 0,
+            ots_sig_bytes: vec![0x00; 32],
+            uss_tag: None,
+        };
+        let mut auth_commit = AuthenticatedPopCommitment {
+            commitment: commitment.clone(),
+            validator_sig: dummy_sig.clone(),
+        };
+        auth_commit.validator_sig = k0.sign_message(&auth_commit.canonical_sign_bytes());
+
+        let mut sub = AuthenticatedPopSubmission {
+            authenticated_commitment: auth_commit,
+            proof,
+            proof_sig: dummy_sig.clone(),
+            peer_receipt,
+            counterparty_sig: dummy_sig.clone(),
+            provenance: PopTransportProvenance::Tier1EtsiQkd,
+        };
+        sub.proof_sig = k0.sign_message(&sub.proof_sign_bytes());
+        sub.counterparty_sig = cp_key.sign_message(&sub.receipt_sign_bytes());
+
+        let mut replay = PopReplayRegistry::default();
+        let policy = PopAuditPolicy::default();
+
+        // 1. Mainnet rejects SimulatedDevnet provenance.
+        let mut sim_sub = sub.clone();
+        sim_sub.provenance = PopTransportProvenance::SimulatedDevnet;
+        let err_sim = PopAuditor::verify_authenticated_beacon_bilateral_proof(
+            &sim_sub,
+            &challenge,
+            Some(&peer_key),
+            &schedule,
+            &mut replay,
+            &policy,
+            &auth,
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(err_sim, PopError::SimulatedProvenanceForbidden));
+
+        // 2. Anonymous attacker with invalid validator signature is rejected BEFORE slashing!
+        let mut anon_sub = sub.clone();
+        anon_sub.proof_sig = dummy_sig.clone();
+        let err_anon = PopAuditor::verify_authenticated_beacon_bilateral_proof(
+            &anon_sub,
+            &challenge,
+            Some(&peer_key),
+            &schedule,
+            &mut replay,
+            &policy,
+            &auth,
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(err_anon, PopError::ChallengeMismatch(_)));
+
+        // 3. Miner forging counterparty signature with its own key k0 is rejected!
+        let mut self_signed_sub = sub.clone();
+        self_signed_sub.counterparty_sig = k0.sign_message(&self_signed_sub.receipt_sign_bytes());
+        let err_self = PopAuditor::verify_authenticated_beacon_bilateral_proof(
+            &self_signed_sub,
+            &challenge,
+            Some(&peer_key),
+            &schedule,
+            &mut replay,
+            &policy,
+            &auth,
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(err_self, PopError::InvalidPeerReceiptMac { .. }));
+
+        // 4. Legitimate independently co-signed Tier-1 ETSI QKD submission passes!
+        let receipt = PopAuditor::verify_authenticated_beacon_bilateral_proof(
+            &sub,
+            &challenge,
+            Some(&peer_key),
+            &schedule,
+            &mut replay,
+            &policy,
+            &auth,
+            false,
+        )
+        .expect("honest authenticated bilateral PoP must succeed");
+        assert_eq!(receipt.validator_id, 0);
     }
 }

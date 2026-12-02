@@ -2465,6 +2465,43 @@ impl DynamicCommitteeManager {
         Ok(())
     }
 
+    /// Slash and schedule ejection of an equivocating validator from ANY single honest witness
+    /// presenting a cryptographically verified [`crate::safety_finality::EquivocationProof`].
+    ///
+    /// Unlike `slash_and_schedule_ejection`, this does NOT require a quorum of validator
+    /// attestations — even if 99% of validators collude, a single honest node's verified
+    /// double-sign evidence marks the offender for ejection immediately.
+    pub fn slash_with_equivocation_proof(
+        &mut self,
+        proof: &crate::safety_finality::EquivocationProof,
+        verifier: &dyn crate::safety_finality::ConsensusAuthVerifier,
+    ) -> Result<ValidatorId, DynamicQuorumError> {
+        proof
+            .verify(verifier)
+            .map_err(|_| DynamicQuorumError::InvalidCandidateTrial("invalid equivocation proof"))?;
+        let offender = proof.validator_id;
+        if !self.committee.contains(&offender) {
+            return Err(DynamicQuorumError::ValidatorNotActive(offender));
+        }
+        self.statuses.insert(
+            offender,
+            ValidatorStatus::ScheduledForEjection {
+                reason: EjectionReason::Equivocation,
+            },
+        );
+        Ok(offender)
+    }
+
+    /// Validate 4D diversity profiles (OS, CPU ISA, compiler lineage, ASN, optional geo cell)
+    /// for the current active committee under `policy`.
+    pub fn validate_committee_diversity_profiles(
+        &self,
+        profiles: &[QuorumDiversityProfile],
+        policy: &QuorumDiversityPolicy,
+    ) -> Result<(), DynamicQuorumError> {
+        policy.validate(profiles, self.bft_params())
+    }
+
     /// Compute the deterministic committee plan for `epoch + 1`:
     /// - Enforces strict anti-committee-takeover per-epoch churn bounds:
     ///   - At most `max_churn = f_old.max(1)` validators may be ejected in a single epoch.
@@ -4053,5 +4090,56 @@ mod tests {
         assert_eq!(max_core_rotations_per_window(p4), 1);
         assert_eq!(policy.max_core_rotations_per_window(p7), 2);
         assert_eq!(max_core_rotations_per_window(p10), 3);
+    }
+
+    #[test]
+    fn test_single_honest_witness_equivocation_proof_slashes_without_cartel_quorum() {
+        use crate::safety_finality::{
+            BlockHeader, EquivocationProof, GENESIS_HEADER_HASH, HashOtsValidatorKey,
+            ValidatorAuthRegistry, VotePhase,
+        };
+
+        let mut mgr = DynamicCommitteeManager::new(vec![1, 2, 3, 4], 3, 16).unwrap();
+        let mut auth = ValidatorAuthRegistry::new();
+        let k2 = HashOtsValidatorKey::from_seed(2, [0x22; 32]);
+        auth.register_public_key(k2.public_key());
+
+        let h_a = BlockHeader {
+            height: 7,
+            epoch: 1,
+            view: 0,
+            proposer_id: 2,
+            prev_header_hash: GENESIS_HEADER_HASH,
+            tx_root: [0x11; 32],
+            state_root: [0x11; 32],
+            validator_set_root: [0x01; 32],
+            nullifier_root: [0x02; 32],
+            total_minted: 100,
+            total_burned: 0,
+            circulating_supply: 100,
+            timestamp_secs: 1_700_000_007,
+        };
+        let mut h_b = h_a.clone();
+        h_b.state_root = [0x99; 32];
+        let proof = EquivocationProof {
+            validator_id: 2,
+            height: 7,
+            view_a: 0,
+            view_b: 0,
+            phase: VotePhase::Commit,
+            sig_a: k2.sign_message(&h_a.vote_sign_bytes(VotePhase::Commit)),
+            header_a: h_a,
+            sig_b: k2.sign_message(&h_b.vote_sign_bytes(VotePhase::Commit)),
+            header_b: h_b,
+        };
+
+        let offender = mgr.slash_with_equivocation_proof(&proof, &auth).unwrap();
+        assert_eq!(offender, 2);
+        assert_eq!(
+            mgr.validator_status(2),
+            Some(&ValidatorStatus::ScheduledForEjection {
+                reason: EjectionReason::Equivocation,
+            })
+        );
     }
 }
