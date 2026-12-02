@@ -24,20 +24,24 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::address::{Network, VernamAddress};
 use crate::field::{
     PRIME_P, add_mod, ct_eq_16, ct_eq_u128, mul_mod, random_field_elem, reduce, zeroize_slice,
     zeroize_u128,
 };
+use crate::ots_sig::{AuthTier, SignedTx, SpentLeafRegistry};
 use crate::p2p_mesh::{
     AntiEclipsePeerTable, BanReason, DEFAULT_BAN_DURATION_SECS, DEFAULT_BAN_THRESHOLD, MeshPeer,
     PeerBanManager, SubnetDiversityPolicy, derive_node_id,
 };
+use crate::protocol_bridge::{compute_tx_nullifier, signed_tx_slot_index};
 use crate::qkd::{Bb84Channel, Bb84Config, OsEntropySource};
 use crate::safety_finality::{
     DEFAULT_MAX_REORG_DEPTH, Digest32, FinalityGuard, domain_digest_256,
 };
 pub use crate::testnet_server::{DEFAULT_RATE_LIMIT_PER_SEC, IpRateLimiter, MAX_TRACKED_IPS};
 use crate::tokenomics::MAX_SUPPLY;
+use crate::uss_it::{UssVerifierKeyStore, UssVerifierShare};
 
 /// Dedicated treasury account ID used by `/faucet` so faucet credits flow through
 /// real P2P block propagation and consensus validation.
@@ -52,7 +56,8 @@ pub const MAX_P2P_FAUCET_PER_REQUEST: u64 = 100_000;
 const _: () = assert!(TREASURY_INITIAL_BALANCE <= MAX_SUPPLY);
 
 /// Domain separator for P2P transaction sender Carter-Wegman authentication tags (`F_(2^127 - 1)`).
-pub const AUTH_DOMAIN_P2P_TX: u64 = 4;
+/// Strictly disjoint from `testnet_server::AUTH_DOMAIN_REGISTER = 4` (matches `wallet::AUTH_DOMAIN_P2P_TX = 5`).
+pub const AUTH_DOMAIN_P2P_TX: u64 = 5;
 
 /// Maximum one-time sender auth keys accepted in a single `POST /p2p/register` call.
 const MAX_REGISTER_KEYS_PER_CALL: usize = 256;
@@ -372,7 +377,7 @@ fn write_seal_keyfile_atomic(path: &Path, key: &BlockSealKey) -> Result<(), Stri
 }
 
 /// Compute the canonical 127-bit Carter-Wegman sender authentication tag for a [`P2pTx`]
-/// over `F_(2^127 - 1)` using domain separator `AUTH_DOMAIN_P2P_TX = 4`.
+/// over `F_(2^127 - 1)` using domain separator `AUTH_DOMAIN_P2P_TX = 5`.
 pub fn compute_p2p_tx_auth_tag(
     sender: u32,
     recipient: u32,
@@ -383,7 +388,7 @@ pub fn compute_p2p_tx_auth_tag(
     s: u128,
 ) -> [u8; 16] {
     let r = reduce(r);
-    let mut acc = mul_mod(reduce(AUTH_DOMAIN_P2P_TX as u128), r); // AUTH_DOMAIN_P2P_TX = 4
+    let mut acc = mul_mod(reduce(AUTH_DOMAIN_P2P_TX as u128), r); // AUTH_DOMAIN_P2P_TX = 5
     acc = mul_mod(add_mod(acc, reduce(sender as u128)), r);
     acc = mul_mod(add_mod(acc, reduce(recipient as u128)), r);
     acc = mul_mod(add_mod(acc, reduce(amount as u128)), r);
@@ -985,6 +990,14 @@ pub struct P2pNodeState {
     pub fraud_proof_log: Vec<String>,
     /// Split-verifier P=NP-proof IT USS shares received via `POST /uss/share`, keyed by `tx_id`.
     pub uss_shares: BTreeMap<String, Vec<String>>,
+    /// Real cryptographic spent-OTS leaf bitmap registry (`VernamAddress -> SpentLeafBitmap`).
+    pub spent_leaf_registry: SpentLeafRegistry,
+    /// Real per-verifier Pure-IT `UssVerifierKeyStore` (independent coordinate `node_id % 1024 + 1`).
+    pub uss_verifier_store: UssVerifierKeyStore,
+    /// Deterministic offline-address balances (`vrnm1...` / `tvrnm1...` -> vern).
+    pub address_balances: BTreeMap<VernamAddress, u64>,
+    /// Active network `chain_id` enforced on cryptographic `SignedTx` verification.
+    pub chain_id: u64,
     /// Spent cryptographic auth nullifiers (for offline OTS / Hybrid-Dual `/tx/signed` anti-replay).
     pub spent_nullifiers: BTreeSet<Digest32>,
     /// Public OTS Merkle roots registered per account ID (`account_id -> 32-byte root`).
@@ -1096,6 +1109,10 @@ impl P2pNodeState {
         let finality_guard = FinalityGuard::new(4, DEFAULT_MAX_REORG_DEPTH)
             .map_err(|e| format!("failed to init FinalityGuard: {e}"))?;
 
+        let verifier_x = (config.node_id % 1024) + 1;
+        let uss_verifier_store = UssVerifierKeyStore::new(verifier_x)
+            .map_err(|e| format!("failed to init UssVerifierKeyStore: {e}"))?;
+
         let mut state = Self {
             config,
             local_addr,
@@ -1121,6 +1138,10 @@ impl P2pNodeState {
             finality_guard,
             fraud_proof_log: Vec::new(),
             uss_shares: BTreeMap::new(),
+            spent_leaf_registry: SpentLeafRegistry::default(),
+            uss_verifier_store,
+            address_balances: BTreeMap::new(),
+            chain_id: Network::Testnet.chain_id(),
             spent_nullifiers: BTreeSet::new(),
             ots_auth_roots: BTreeMap::new(),
             recent_events: Vec::with_capacity(MAX_RECENT_EVENTS),
@@ -2772,8 +2793,30 @@ fn route_p2p_request(
 
         ("GET", p) if p.starts_with("/account/") => {
             let id_str = &p["/account/".len()..];
+            if let Ok((net, addr)) = VernamAddress::from_bech32m(id_str)
+                .or_else(|_| VernamAddress::from_hex(id_str).map(|a| (Network::Testnet, a)))
+            {
+                let guard = state.lock().expect("node state mutex poisoned");
+                let balance = guard.address_balances.get(&addr).copied().unwrap_or(0);
+                let min_unused_leaf = guard.spent_leaf_registry.min_unused_leaf(&addr);
+                let uss_slots = guard.uss_verifier_store.remaining_slots(*addr.as_bytes());
+                return HttpResponse::ok_json(format!(
+                    "{{\"address\":\"{}\",\"balance\":{},\"min_unused_leaf\":{},\"uss_slots_installed\":{},\"height\":{},\"chain_id\":{},\"node_id\":{}}}",
+                    addr.to_bech32m(net),
+                    balance,
+                    min_unused_leaf,
+                    uss_slots,
+                    guard.height,
+                    guard.chain_id,
+                    guard.config.node_id
+                ));
+            }
             let Ok(account_id) = id_str.parse::<u32>() else {
-                return HttpResponse::err_json(400, "Bad Request", "invalid account_id in path");
+                return HttpResponse::err_json(
+                    400,
+                    "Bad Request",
+                    "invalid account_id or Bech32m address in path",
+                );
             };
             let guard = state.lock().expect("node state mutex poisoned");
             let balance = guard.balance_of(account_id);
@@ -2881,8 +2924,9 @@ fn route_p2p_request(
         }
 
         ("POST", "/tx/signed") => {
-            // Self-verifying signed transaction ingress (supports both client-signed CW/OTS
-            // envelopes and nullifier replay protection; node never generates user secrets).
+            // Self-verifying signed transaction ingress:
+            // Path A: Cryptographic `SignedTx` (`signed_tx_hex`) across AuthTier::ItUss / OtsHash / HybridDual.
+            // Path B: Legacy `P2pTx` + optional `nullifier` for backward-compatible tests.
             let Ok(body_str) = std::str::from_utf8(&req.body) else {
                 return HttpResponse::err_json(400, "Bad Request", "body is not valid UTF-8");
             };
@@ -2890,6 +2934,136 @@ fn route_p2p_request(
                 Ok(v) => v,
                 Err(e) => return HttpResponse::err_json(400, "Bad Request", &e),
             };
+            if let Some(signed_hex) = json.get_str("signed_tx_hex") {
+                if !signed_hex.len().is_multiple_of(2) {
+                    return HttpResponse::err_json(400, "Bad Request", "odd-length 'signed_tx_hex'");
+                }
+                let raw: Option<Vec<u8>> = (0..signed_hex.len())
+                    .step_by(2)
+                    .map(|i| u8::from_str_radix(&signed_hex[i..i + 2], 16).ok())
+                    .collect();
+                let Some(raw) = raw else {
+                    return HttpResponse::err_json(400, "Bad Request", "invalid hex 'signed_tx_hex'");
+                };
+                let signed = match SignedTx::from_bytes(&raw) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return HttpResponse::err_json(
+                            400,
+                            "Bad Request",
+                            &format!("malformed SignedTx: {e}"),
+                        );
+                    }
+                };
+                let mut guard = state.lock().expect("node state mutex poisoned");
+                if guard.finality_guard.is_safety_frozen() {
+                    return HttpResponse::err_json(
+                        503,
+                        "Service Unavailable",
+                        "Emergency Safety Freeze active: rejecting new transactions",
+                    );
+                }
+                let chain_id = guard.chain_id;
+                let height = guard.height;
+                let slot_idx = signed_tx_slot_index(&signed);
+                let nullifier = compute_tx_nullifier(signed.tx.sender.as_bytes(), slot_idx);
+                if guard.spent_nullifiers.contains(&nullifier) {
+                    return HttpResponse::err_json(
+                        401,
+                        "Unauthorized",
+                        "replay detected: OTS/USS nullifier already spent",
+                    );
+                }
+                let total_debit = match signed.tx.amount.checked_add(signed.tx.fee) {
+                    Some(v) => v,
+                    None => {
+                        return HttpResponse::err_json(400, "Bad Request", "amount + fee overflow");
+                    }
+                };
+                let sender_bal = guard
+                    .address_balances
+                    .get(&signed.tx.sender)
+                    .copied()
+                    .unwrap_or(0);
+                if total_debit > 0 && sender_bal < total_debit {
+                    return HttpResponse::err_json(
+                        400,
+                        "Bad Request",
+                        &format!(
+                            "insufficient address balance: have {sender_bal}, need {total_debit}"
+                        ),
+                    );
+                }
+                let verify_res = {
+                    let P2pNodeState {
+                        uss_verifier_store,
+                        spent_leaf_registry,
+                        ..
+                    } = &mut *guard;
+                    let uss_opt = if uss_verifier_store
+                        .remaining_slots(*signed.tx.sender.as_bytes())
+                        > 0
+                        || signed.auth_tier() == AuthTier::ItUss
+                    {
+                        Some(uss_verifier_store)
+                    } else {
+                        None
+                    };
+                    signed.verify_full(chain_id, height, uss_opt, Some(spent_leaf_registry))
+                };
+                if let Err(e) = verify_res {
+                    return HttpResponse::err_json(
+                        401,
+                        "Unauthorized",
+                        &format!("cryptographic SignedTx verification failed: {e}"),
+                    );
+                }
+
+                let new_sender_bal = sender_bal - total_debit;
+                guard.address_balances.insert(signed.tx.sender, new_sender_bal);
+                let new_recip_bal = guard
+                    .address_balances
+                    .get(&signed.tx.recipient)
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_add(signed.tx.amount);
+                guard.address_balances.insert(signed.tx.recipient, new_recip_bal);
+                guard.height = guard.height.saturating_add(1);
+                guard.tx_count = guard.tx_count.saturating_add(1);
+                guard.spent_nullifiers.insert(nullifier);
+                let min_unused_leaf =
+                    guard.spent_leaf_registry.min_unused_leaf(&signed.tx.sender);
+                let net = if chain_id == Network::Mainnet.chain_id() {
+                    Network::Mainnet
+                } else {
+                    Network::Testnet
+                };
+                let tx_hash_hex = hex_encode(&signed.tx_hash());
+                let p_cnt = guard.healthy_peer_count();
+                let h = guard.height;
+                guard.push_event(format!(
+                    "SIGNED TX ({:?}) H#{h}: {} -> {} ({} vern)",
+                    signed.auth_tier(),
+                    signed.tx.sender.to_bech32m(net),
+                    signed.tx.recipient.to_bech32m(net),
+                    signed.tx.amount
+                ));
+                return HttpResponse::ok_json(format!(
+                    "{{\"status\":\"committed\",\"mode\":\"cryptographic_signed_tx\",\"auth_tier\":{},\"tx_hash\":\"{}\",\"block_height\":{},\"sender\":\"{}\",\"recipient\":\"{}\",\"amount\":{},\"fee\":{},\"sender_balance\":{},\"recipient_balance\":{},\"min_unused_leaf\":{},\"peers_notified\":{}}}",
+                    signed.auth_tier().to_u8(),
+                    tx_hash_hex,
+                    h,
+                    signed.tx.sender.to_bech32m(net),
+                    signed.tx.recipient.to_bech32m(net),
+                    signed.tx.amount,
+                    signed.tx.fee,
+                    new_sender_bal,
+                    new_recip_bal,
+                    min_unused_leaf,
+                    p_cnt,
+                ));
+            }
+
             let nullifier = if let Some(n_hex) = json.get_str("nullifier") {
                 let bytes: Vec<u8> = (0..n_hex.len())
                     .step_by(2)
@@ -2964,8 +3138,58 @@ fn route_p2p_request(
                 Ok(v) => v,
                 Err(e) => return HttpResponse::err_json(400, "Bad Request", &e),
             };
+            if let (Some(acct_hex), Some(share_hex)) =
+                (json.get_str("account_hex"), json.get_str("share_hex"))
+            {
+                let Ok(acct) = VernamAddress::from_hex(acct_hex) else {
+                    return HttpResponse::err_json(
+                        400,
+                        "Bad Request",
+                        "invalid 64-hex 'account_hex'",
+                    );
+                };
+                if !share_hex.len().is_multiple_of(2) {
+                    return HttpResponse::err_json(400, "Bad Request", "odd-length 'share_hex'");
+                }
+                let raw: Option<Vec<u8>> = (0..share_hex.len())
+                    .step_by(2)
+                    .map(|i| u8::from_str_radix(&share_hex[i..i + 2], 16).ok())
+                    .collect();
+                let Some(raw) = raw else {
+                    return HttpResponse::err_json(400, "Bad Request", "invalid hex 'share_hex'");
+                };
+                let share = match UssVerifierShare::from_bytes(&raw) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return HttpResponse::err_json(
+                            400,
+                            "Bad Request",
+                            &format!("invalid UssVerifierShare: {e}"),
+                        );
+                    }
+                };
+                let verifier_x = share.verifier_x;
+                let slot_id = share.slot_id;
+                let mut guard = state.lock().expect("node state mutex poisoned");
+                if let Err(e) = guard
+                    .uss_verifier_store
+                    .install_share(*acct.as_bytes(), share)
+                {
+                    return HttpResponse::err_json(400, "Bad Request", &e.to_string());
+                }
+                let remaining = guard.uss_verifier_store.remaining_slots(*acct.as_bytes());
+                return HttpResponse::ok_json(format!(
+                    "{{\"status\":\"installed\",\"verifier_x\":{},\"slot_id\":{},\"remaining_slots\":{}}}",
+                    verifier_x, slot_id, remaining
+                ));
+            }
+
             let Some(tx_id) = json.get_str("tx_id") else {
-                return HttpResponse::err_json(400, "Bad Request", "missing string field 'tx_id'");
+                return HttpResponse::err_json(
+                    400,
+                    "Bad Request",
+                    "missing string field 'tx_id' or 'account_hex'",
+                );
             };
             let Some(share_hex) = json.get_str("share_hex") else {
                 return HttpResponse::err_json(

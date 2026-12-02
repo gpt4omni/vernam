@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::address::{Network, VernamAddress};
 use crate::bft::{BftCluster, BftConfig, BinaryTx, WebOfTrustRegistry};
 use crate::entropy_beacon::{BeaconConfig, OtpChannelKey, VernamBeacon};
 use crate::explorer_ui::VERNAM_EXPLORER_HTML;
@@ -26,6 +27,7 @@ use crate::field::{
     PRIME_P, add_mod, ct_eq_16, mul_mod, random_field_elem, random_nonzero_field_elem, reduce,
     zeroize_slice, zeroize_u128,
 };
+use crate::ots_sig::{SignedTx, SpentLeafRegistry};
 use crate::pop_mining::{
     BeaconPairingSchedule, BeaverTriple, BilateralDeliveryReceipt, DEFAULT_CHALLENGE_SLOT_COUNT,
     PeerReceiptKey, PopAuditor, PopChallenge, PopCommitment, PopProof, PopReplayRegistry,
@@ -35,6 +37,7 @@ use crate::privacy_mpc::{
     BeaverPool, ConfidentialTransferRequest, DEFAULT_BUCKET_SIZE, DEFAULT_NUM_VALIDATORS,
     DEFAULT_THRESHOLD, ShardedPrivateLedger,
 };
+use crate::protocol_bridge::{compute_tx_nullifier, signed_tx_slot_index};
 use crate::qkd::{Bb84Channel, OsEntropySource, QkdKeyProvider};
 use crate::safety_finality::{
     ConsensusAuthVerifier, DEFAULT_MAX_REORG_DEPTH, Digest32, FinalityGuard, SubjectiveCheckpoint,
@@ -49,6 +52,7 @@ use crate::storage::{
 use crate::tokenomics::{
     EpochContribution, FeeLane, SlashingOffense, TokenomicsEngine, VERN_PER_VRNM, ValidatorStatus,
 };
+use crate::uss_it::{UssVerifierKeyStore, UssVerifierShare};
 
 /// Dedicated treasury account ID in the Express BFT ledger used to fund faucet payouts
 /// through real 2-phase BFT consensus without colliding with user account IDs `0..max_accounts`.
@@ -656,6 +660,14 @@ pub struct TestnetState {
     pub spent_nullifiers: BTreeMap<Digest32, u64>,
     /// Split-verifier P=NP-proof IT USS shares received via `POST /uss/share`.
     pub uss_shares: BTreeMap<String, Vec<String>>,
+    /// Real cryptographic spent-OTS leaf bitmap registry (`VernamAddress -> SpentLeafBitmap`).
+    pub spent_leaf_registry: SpentLeafRegistry,
+    /// Real per-verifier Pure-IT `UssVerifierKeyStore` (validator evaluation point `x = 1`).
+    pub uss_verifier_store: UssVerifierKeyStore,
+    /// Deterministic offline-address Express balances (`vrnm1...` / `tvrnm1...` -> vern).
+    pub address_balances: BTreeMap<VernamAddress, u64>,
+    /// Active network `chain_id` enforced on cryptographic `SignedTx` verification.
+    pub chain_id: u64,
     /// Persisted verified equivocation records surviving node restarts.
     pub persisted_equivocations: Vec<PersistedEquivocationRecord>,
 }
@@ -852,6 +864,11 @@ impl TestnetState {
             auth_commitments: restored_auth_commitments,
             spent_nullifiers: restored_spent_nullifiers,
             uss_shares: BTreeMap::new(),
+            spent_leaf_registry: SpentLeafRegistry::default(),
+            uss_verifier_store: UssVerifierKeyStore::new(1)
+                .expect("valid verifier_x = 1 for TestnetState"),
+            address_balances: BTreeMap::new(),
+            chain_id: Network::Testnet.chain_id(),
             persisted_equivocations: restored_equivocations,
         };
 
@@ -2885,7 +2902,7 @@ impl TestnetServer {
             ("GET", "/") => HttpResponse::html(VERNAM_EXPLORER_HTML.to_string()),
 
             ("GET", "/health") => HttpResponse::ok_json(
-                "{\"status\":\"ok\",\"network\":\"vernam-vrnm-testnet\",\"version\":\"2.2.0\"}"
+                "{\"status\":\"ok\",\"network\":\"vernam-vrnm-testnet\",\"version\":\"3.0.0\"}"
                     .to_string(),
             ),
 
@@ -4276,11 +4293,28 @@ impl TestnetServer {
 
             ("GET", path) if path.starts_with("/account/") => {
                 let id_str = &path["/account/".len()..];
+                if let Ok((net, addr)) = VernamAddress::from_bech32m(id_str)
+                    .or_else(|_| VernamAddress::from_hex(id_str).map(|a| (Network::Testnet, a)))
+                {
+                    let guard = state.lock().expect("testnet state mutex poisoned");
+                    let balance = guard.address_balances.get(&addr).copied().unwrap_or(0);
+                    let min_unused_leaf = guard.spent_leaf_registry.min_unused_leaf(&addr);
+                    let uss_slots = guard.uss_verifier_store.remaining_slots(*addr.as_bytes());
+                    return HttpResponse::ok_json(format!(
+                        "{{\"address\":\"{}\",\"balance\":{},\"min_unused_leaf\":{},\"uss_slots_installed\":{},\"height\":{},\"chain_id\":{},\"custodial_keys_held\":false}}",
+                        addr.to_bech32m(net),
+                        balance,
+                        min_unused_leaf,
+                        uss_slots,
+                        guard.blocks_finalized,
+                        guard.chain_id,
+                    ));
+                }
                 let Ok(account_id) = id_str.parse::<u32>() else {
                     return HttpResponse::err_json(
                         400,
                         "Bad Request",
-                        "invalid account_id in /account/<id>",
+                        "invalid account_id or Bech32m address in /account/<id>",
                     );
                 };
                 let guard = state.lock().expect("testnet state mutex poisoned");
@@ -4306,10 +4340,134 @@ impl TestnetServer {
             }
 
             ("POST", "/tx/signed") => {
-                // Self-verifying signed transaction ingress with persisted nullifier replay
-                // protection (accepts offline-signed tx envelopes without custodial keygen).
+                // Path A: Real cryptographic `SignedTx` envelope (AuthTier::ItUss / OtsHash / HybridDual)
+                // verified with zero server-held spending keys + `SpentLeafRegistry` leaf burn!
+                if let Some(signed_hex) = parse_json_str(&req.body, "signed_tx_hex") {
+                    let Some(raw) = decode_hex_bytes(&signed_hex) else {
+                        return HttpResponse::err_json(
+                            400,
+                            "Bad Request",
+                            "invalid hex field 'signed_tx_hex'",
+                        );
+                    };
+                    let signed = match SignedTx::from_bytes(&raw) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            return HttpResponse::err_json(
+                                400,
+                                "Bad Request",
+                                &format!("malformed SignedTx: {e}"),
+                            );
+                        }
+                    };
+                    let mut guard = state.lock().expect("testnet state mutex poisoned");
+                    let chain_id = guard.chain_id;
+                    let height = guard.blocks_finalized;
+                    let slot_idx = signed_tx_slot_index(&signed);
+                    let nullifier = compute_tx_nullifier(signed.tx.sender.as_bytes(), slot_idx);
+                    if guard.spent_nullifiers.contains_key(&nullifier) {
+                        return HttpResponse::err_json(
+                            401,
+                            "Unauthorized",
+                            "replay detected: OTS/USS nullifier already spent",
+                        );
+                    }
+                    let total_debit = match signed.tx.amount.checked_add(signed.tx.fee) {
+                        Some(v) => v,
+                        None => {
+                            return HttpResponse::err_json(
+                                400,
+                                "Bad Request",
+                                "amount + fee overflow",
+                            );
+                        }
+                    };
+                    let sender_bal = guard
+                        .address_balances
+                        .get(&signed.tx.sender)
+                        .copied()
+                        .unwrap_or(0);
+                    if total_debit > 0 && sender_bal < total_debit {
+                        return HttpResponse::err_json(
+                            400,
+                            "Bad Request",
+                            &format!(
+                                "insufficient address balance: have {sender_bal}, need {total_debit}"
+                            ),
+                        );
+                    }
+                    let verify_res = {
+                        let TestnetState {
+                            uss_verifier_store,
+                            spent_leaf_registry,
+                            ..
+                        } = &mut *guard;
+                        let uss_opt = if uss_verifier_store
+                            .remaining_slots(*signed.tx.sender.as_bytes())
+                            > 0
+                            || signed.auth_tier() == crate::ots_sig::AuthTier::ItUss
+                        {
+                            Some(uss_verifier_store)
+                        } else {
+                            None
+                        };
+                        signed.verify_full(chain_id, height, uss_opt, Some(spent_leaf_registry))
+                    };
+                    if let Err(e) = verify_res {
+                        return HttpResponse::err_json(
+                            401,
+                            "Unauthorized",
+                            &format!("cryptographic SignedTx verification failed: {e}"),
+                        );
+                    }
+
+                    let new_sender_bal = sender_bal - total_debit;
+                    guard.address_balances.insert(signed.tx.sender, new_sender_bal);
+                    let new_recip_bal = guard
+                        .address_balances
+                        .get(&signed.tx.recipient)
+                        .copied()
+                        .unwrap_or(0)
+                        .saturating_add(signed.tx.amount);
+                    guard.address_balances.insert(signed.tx.recipient, new_recip_bal);
+                    guard.blocks_finalized = guard.blocks_finalized.saturating_add(1);
+                    guard.express_txs = guard.express_txs.saturating_add(1);
+                    let bh = guard.blocks_finalized;
+                    guard.spent_nullifiers.insert(nullifier, bh);
+                    let min_unused_leaf =
+                        guard.spent_leaf_registry.min_unused_leaf(&signed.tx.sender);
+                    let net = if chain_id == Network::Mainnet.chain_id() {
+                        Network::Mainnet
+                    } else {
+                        Network::Testnet
+                    };
+                    let tx_hash_hex = hex_encode(&signed.tx_hash());
+                    guard.push_event(format!(
+                        "SIGNED TX ({:?}) Block #{bh}: {} -> {} ({} vern)",
+                        signed.auth_tier(),
+                        signed.tx.sender.to_bech32m(net),
+                        signed.tx.recipient.to_bech32m(net),
+                        signed.tx.amount
+                    ));
+                    guard.persist_snapshot();
+                    return HttpResponse::ok_json(format!(
+                        "{{\"status\":\"finalized\",\"mode\":\"cryptographic_signed_tx\",\"auth_tier\":{},\"tx_hash\":\"{}\",\"block_height\":{},\"sender\":\"{}\",\"recipient\":\"{}\",\"amount\":{},\"fee\":{},\"sender_balance\":{},\"recipient_balance\":{},\"min_unused_leaf\":{}}}",
+                        signed.auth_tier().to_u8(),
+                        tx_hash_hex,
+                        bh,
+                        signed.tx.sender.to_bech32m(net),
+                        signed.tx.recipient.to_bech32m(net),
+                        signed.tx.amount,
+                        signed.tx.fee,
+                        new_sender_bal,
+                        new_recip_bal,
+                        min_unused_leaf,
+                    ));
+                }
+
+                // Path B: Legacy u32 self-verifying envelope with persisted nullifier replay check.
                 let Some(sender_u64) = parse_json_u64(&req.body, "sender") else {
-                    return HttpResponse::err_json(400, "Bad Request", "missing integer 'sender'");
+                    return HttpResponse::err_json(400, "Bad Request", "missing 'signed_tx_hex' or integer 'sender'");
                 };
                 let Some(recip_u64) = parse_json_u64(&req.body, "recipient") else {
                     return HttpResponse::err_json(400, "Bad Request", "missing integer 'recipient'");
@@ -4392,8 +4550,58 @@ impl TestnetServer {
             }
 
             ("POST", "/uss/share") => {
+                // Path A: Real Pure-IT `UssVerifierShare` installation into `uss_verifier_store`.
+                if let (Some(acct_hex), Some(share_hex)) = (
+                    parse_json_str(&req.body, "account_hex"),
+                    parse_json_str(&req.body, "share_hex"),
+                ) {
+                    let Ok(acct) = VernamAddress::from_hex(&acct_hex) else {
+                        return HttpResponse::err_json(
+                            400,
+                            "Bad Request",
+                            "invalid 64-hex 'account_hex'",
+                        );
+                    };
+                    let Some(share_raw) = decode_hex_bytes(&share_hex) else {
+                        return HttpResponse::err_json(
+                            400,
+                            "Bad Request",
+                            "invalid hex 'share_hex'",
+                        );
+                    };
+                    let share = match UssVerifierShare::from_bytes(&share_raw) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            return HttpResponse::err_json(
+                                400,
+                                "Bad Request",
+                                &format!("invalid UssVerifierShare: {e}"),
+                            );
+                        }
+                    };
+                    let verifier_x = share.verifier_x;
+                    let slot_id = share.slot_id;
+                    let mut guard = state.lock().expect("testnet state mutex poisoned");
+                    if let Err(e) = guard
+                        .uss_verifier_store
+                        .install_share(*acct.as_bytes(), share)
+                    {
+                        return HttpResponse::err_json(400, "Bad Request", &e.to_string());
+                    }
+                    let remaining = guard.uss_verifier_store.remaining_slots(*acct.as_bytes());
+                    return HttpResponse::ok_json(format!(
+                        "{{\"status\":\"installed\",\"verifier_x\":{},\"slot_id\":{},\"remaining_slots\":{}}}",
+                        verifier_x, slot_id, remaining
+                    ));
+                }
+
+                // Path B: Legacy `tx_id` share envelope collection.
                 let Some(tx_id) = parse_json_str(&req.body, "tx_id") else {
-                    return HttpResponse::err_json(400, "Bad Request", "missing string 'tx_id'");
+                    return HttpResponse::err_json(
+                        400,
+                        "Bad Request",
+                        "missing string 'tx_id' or 'account_hex'",
+                    );
                 };
                 let Some(share_hex) = parse_json_str(&req.body, "share_hex") else {
                     return HttpResponse::err_json(400, "Bad Request", "missing string 'share_hex'");
@@ -4795,7 +5003,7 @@ mod tests {
         assert!(headers.contains("Access-Control-Allow-Origin: *"));
         assert_eq!(
             body,
-            r#"{"status":"ok","network":"vernam-vrnm-testnet","version":"2.2.0"}"#
+            r#"{"status":"ok","network":"vernam-vrnm-testnet","version":"3.0.0"}"#
         );
 
         // 2. GET / (Dark-mode interactive explorer HTML)

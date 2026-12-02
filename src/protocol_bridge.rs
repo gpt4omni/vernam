@@ -1,0 +1,568 @@
+//! Cross-Module Protocol Bridge for Vernam (`VRNM`) v3.0.
+//!
+//! Unifies Vernam's three security pillars cleanly with zero external crates and zero `unsafe`:
+//! 1. **Canonical FIPS 202 `SHA3-256` -> State Validity (`Sha3StateHash256`)**:
+//!    Bridges `crate::keccak::Sha3_256` into `crate::state_validity::StateHash256` so all
+//!    state roots, tx roots, nullifier roots, and light-client Merkle witnesses share a single
+//!    standard hash implementation.
+//! 2. **Three-Tier Crypto (`ItUss` / `OtsHash` / `HybridDual`) -> State Validity & Safety Finality**:
+//!    - [`UnifiedTxAuthVerifier`] implements BOTH `crate::state_validity::TxAuthVerifier` and
+//!      `crate::safety_finality::TxAuthVerifier`, verifying real [`SignedTx`] proofs across all
+//!      three tiers (`AuthTier::ItUss` P=NP-proof split-verifier USS, `AuthTier::OtsHash`
+//!      zero-setup offline WOTS+ Merkle, and `AuthTier::HybridDual`).
+//!    - [`WotsConsensusAuthVerifier`] implements `crate::safety_finality::ConsensusAuthVerifier`
+//!      using real RFC 8391-style WOTS+ Merkle trees (`OtsPublicKey` + `OtsKeystoreWal`) plus
+//!      optional Pure-IT split-verifier tags for Hybrid-Dual BFT votes and non-repudiable
+//!      equivocation proofs.
+//! 3. **1-Honest-Node State Fraud Proofs <-> Finality Guard / Light Client**:
+//!    - [`bridge_state_fraud_to_safety_fraud`] converts verified `state_validity::StateFraudProof`
+//!      evidence into `safety_finality::FraudProof::InvalidState`, feeding directly into
+//!      `FinalityGuard`, `LightClient`, and `StatelessRpcGateway` for automatic slashing and
+//!      Emergency Safety Freeze.
+
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+use crate::field::{PRIME_P, ct_eq_16};
+use crate::keccak::{Sha3_256, ct_eq_32};
+use crate::ots_sig::{
+    OtsError, OtsPublicKey, OtsSignature, SignedTx, TxAuthProof, TxDomain, verify_ots_signature,
+};
+use crate::ots_wal::OtsKeystoreWal;
+use crate::safety_finality::{
+    BlockHeader, ConsensusAuthVerifier, Digest32, FinalityError, FraudProof,
+    InvalidStateFraudProof, QuorumCertificate, StateViolationKind,
+    TxAuthVerifier as SafetyTxAuthVerifier, ValidatorVoteSig, cw_vote_tag_it, domain_digest_256,
+};
+use crate::state_validity::{
+    FraudProofKind, FraudProofVerifyError, NullifierKey, StateFraudProof, StateHash256,
+    TxAuthError, TxAuthVerifier as StateTxAuthVerifier, TxKind, ValidatedTx,
+    verify_state_fraud_proof,
+};
+use crate::tokenomics::ValidatorId;
+use crate::uss_it::UssVerifierKeyStore;
+
+// ============================================================================
+// 1. Canonical FIPS 202 SHA3-256 Adapter (`StateHash256`)
+// ============================================================================
+
+/// Canonical NIST FIPS 202 `SHA3-256` implementation of [`StateHash256`].
+pub struct Sha3StateHash256;
+
+impl StateHash256 for Sha3StateHash256 {
+    #[inline]
+    fn hash(domain: &[u8], data: &[u8]) -> [u8; 32] {
+        let mut h = Sha3_256::new();
+        h.update(&(domain.len() as u64).to_le_bytes());
+        h.update(domain);
+        h.update(&(data.len() as u64).to_le_bytes());
+        h.update(data);
+        h.finalize()
+    }
+}
+
+// ============================================================================
+// 2. Unified Three-Tier Transaction Auth Verifier (`ItUss` / `OtsHash` / `HybridDual`)
+// ============================================================================
+
+/// Compute the deterministic 32-byte spent nullifier digest for `(sender_addr, leaf_or_slot)`.
+pub fn compute_tx_nullifier(sender_addr: &[u8; 32], leaf_or_slot: u64) -> Digest32 {
+    let mut h = Sha3_256::new();
+    h.update(b"VRNM_NULLIFIER_V1");
+    h.update(sender_addr);
+    h.update(&leaf_or_slot.to_be_bytes());
+    h.finalize()
+}
+
+/// Extract the canonical one-time leaf/slot index from a [`SignedTx`].
+pub fn signed_tx_slot_index(signed: &SignedTx) -> u64 {
+    match &signed.auth {
+        TxAuthProof::ItUss { sig } => sig.slot_id,
+        TxAuthProof::OtsHash { sig, .. } => sig.leaf_index as u64,
+        TxAuthProof::HybridDual { ots_sig, .. } => ots_sig.leaf_index as u64,
+    }
+}
+
+/// Convert an offline-signed [`SignedTx`] into a [`ValidatedTx`] consumable by
+/// `DeterministicStateEngine<Sha3StateHash256>`.
+pub fn signed_tx_to_validated_tx(signed: &SignedTx) -> Result<ValidatedTx, OtsError> {
+    let kind = match signed.tx.domain {
+        TxDomain::Express | TxDomain::P2pTx => TxKind::ExpressTransfer,
+        TxDomain::Shielded => TxKind::ShieldDeposit,
+        other => {
+            return Err(OtsError::InvalidEncoding(format!(
+                "TxDomain {other:?} cannot be mapped to Express/Shielded ValidatedTx"
+            )));
+        }
+    };
+    Ok(ValidatedTx {
+        kind,
+        sender_addr: *signed.tx.sender.as_bytes(),
+        recipient_addr: *signed.tx.recipient.as_bytes(),
+        amount: signed.tx.amount,
+        fee_burn: signed.tx.fee,
+        ots_leaf_index: signed_tx_slot_index(signed),
+        auth_payload: signed.to_bytes(),
+    })
+}
+
+/// Thread-safe unified transaction authorization verifier bridging `ots_sig` + `uss_it` into BOTH
+/// `state_validity::TxAuthVerifier` and `safety_finality::TxAuthVerifier`.
+pub struct UnifiedTxAuthVerifier {
+    pub chain_id: u64,
+    pub current_height: u64,
+    uss_store: Option<Mutex<UssVerifierKeyStore>>,
+}
+
+impl UnifiedTxAuthVerifier {
+    /// Construct a stateless public verifier (verifies `OtsHash` and the public OTS half of `HybridDual`).
+    pub const fn public_ots(chain_id: u64, current_height: u64) -> Self {
+        Self {
+            chain_id,
+            current_height,
+            uss_store: None,
+        }
+    }
+
+    /// Construct a full validator verifier holding this validator's independent Pure-IT
+    /// [`UssVerifierKeyStore`] (verifies all 3 tiers: `ItUss`, `OtsHash`, `HybridDual`).
+    pub fn with_uss_store(
+        chain_id: u64,
+        current_height: u64,
+        uss_store: UssVerifierKeyStore,
+    ) -> Self {
+        Self {
+            chain_id,
+            current_height,
+            uss_store: Some(Mutex::new(uss_store)),
+        }
+    }
+
+    fn verify_signed_inner(&self, signed: &SignedTx) -> Result<u64, OtsError> {
+        let slot = signed_tx_slot_index(signed);
+        match &self.uss_store {
+            Some(mtx) => {
+                let mut guard = mtx.lock().expect("USS verifier store mutex poisoned");
+                signed.verify_full(self.chain_id, self.current_height, Some(&mut guard), None)?;
+            }
+            None => {
+                signed.verify_public(self.chain_id, self.current_height)?;
+            }
+        }
+        Ok(slot)
+    }
+}
+
+impl StateTxAuthVerifier for UnifiedTxAuthVerifier {
+    fn verify_tx_auth(&self, tx: &ValidatedTx) -> Result<NullifierKey, TxAuthError> {
+        if tx.auth_payload.is_empty() {
+            return Err(TxAuthError::MissingPayload);
+        }
+        let signed = SignedTx::from_bytes(&tx.auth_payload).map_err(|_| TxAuthError::MalformedAuth)?;
+        if !ct_eq_32(signed.tx.sender.as_bytes(), &tx.sender_addr)
+            || !ct_eq_32(signed.tx.recipient.as_bytes(), &tx.recipient_addr)
+            || signed.tx.amount != tx.amount
+            || signed.tx.fee != tx.fee_burn
+        {
+            return Err(TxAuthError::InvalidSignature);
+        }
+        let slot = self
+            .verify_signed_inner(&signed)
+            .map_err(|_| TxAuthError::InvalidSignature)?;
+        if slot != tx.ots_leaf_index {
+            return Err(TxAuthError::InvalidSignature);
+        }
+        Ok((tx.sender_addr, slot))
+    }
+}
+
+impl SafetyTxAuthVerifier for UnifiedTxAuthVerifier {
+    fn verify_tx_auth(
+        &self,
+        tx_bytes: &[u8],
+        sender: &[u8],
+        auth_proof: &[u8],
+    ) -> Result<Digest32, String> {
+        let signed = SignedTx::from_bytes(auth_proof)
+            .map_err(|e| format!("malformed SignedTx envelope: {e}"))?;
+        if !tx_bytes.is_empty() && tx_bytes != signed.tx.canonical_signing_bytes().as_slice() {
+            return Err("tx_bytes mismatch against SignedTx canonical signing bytes".to_string());
+        }
+        if sender.len() == 32 {
+            let mut expected = [0u8; 32];
+            expected.copy_from_slice(sender);
+            if !ct_eq_32(&expected, signed.tx.sender.as_bytes()) {
+                return Err("sender mismatch against SignedTx".to_string());
+            }
+        }
+        let slot = self
+            .verify_signed_inner(&signed)
+            .map_err(|e| format!("SignedTx verification failed: {e}"))?;
+        Ok(compute_tx_nullifier(signed.tx.sender.as_bytes(), slot))
+    }
+}
+
+// ============================================================================
+// 3. Real WOTS+ Merkle + Optional Pure-IT Consensus Auth Verifier
+// ============================================================================
+
+/// Production [`ConsensusAuthVerifier`] verifying validator BFT votes & equivocation proofs
+/// with real RFC 8391-style WOTS+ Merkle public keys (`OtsPublicKey`) and optional Pure-IT
+/// split-verifier Carter-Wegman shares (`HybridDual` consensus).
+#[derive(Debug, Clone)]
+pub struct WotsConsensusAuthVerifier {
+    pub chain_id: u64,
+    pub validator_pubkeys: BTreeMap<ValidatorId, OtsPublicKey>,
+    pub local_it_shares: BTreeMap<ValidatorId, (u128, u128)>,
+    pub require_hybrid_dual: bool,
+}
+
+impl WotsConsensusAuthVerifier {
+    pub fn new(chain_id: u64) -> Self {
+        Self {
+            chain_id,
+            validator_pubkeys: BTreeMap::new(),
+            local_it_shares: BTreeMap::new(),
+            require_hybrid_dual: false,
+        }
+    }
+
+    pub fn register_validator(&mut self, validator_id: ValidatorId, pubkey: OtsPublicKey) {
+        self.validator_pubkeys.insert(validator_id, pubkey);
+    }
+
+    pub fn register_local_it_share(
+        &mut self,
+        validator_id: ValidatorId,
+        r: u128,
+        s: u128,
+    ) -> Result<(), FinalityError> {
+        if r == 0 || r >= PRIME_P || s >= PRIME_P {
+            return Err(FinalityError::InvalidConfig(
+                "IT share must satisfy 0 < r < PRIME_P and s < PRIME_P",
+            ));
+        }
+        self.local_it_shares.insert(validator_id, (r, s));
+        Ok(())
+    }
+
+    /// Sign a canonical consensus vote message using a crash-safe burn-before-sign [`OtsKeystoreWal`].
+    pub fn sign_vote_wots(
+        ks: &mut OtsKeystoreWal,
+        validator_id: ValidatorId,
+        chain_id: u64,
+        vote_msg: &[u8],
+    ) -> Result<ValidatorVoteSig, OtsError> {
+        let sig = ks.sign_message_crash_safe(TxDomain::ValidatorConsensus, chain_id, vote_msg)?;
+        Ok(ValidatorVoteSig {
+            validator_id,
+            ots_sig_bytes: sig.to_bytes(),
+            uss_tag: None,
+        })
+    }
+
+    /// Sign a canonical consensus vote with Hybrid-Dual (WOTS+ Merkle + Pure-IT CW tag).
+    pub fn sign_vote_hybrid(
+        ks: &mut OtsKeystoreWal,
+        validator_id: ValidatorId,
+        chain_id: u64,
+        vote_msg: &[u8],
+        it_r: u128,
+        it_s: u128,
+    ) -> Result<ValidatorVoteSig, OtsError> {
+        let mut vote = Self::sign_vote_wots(ks, validator_id, chain_id, vote_msg)?;
+        vote.uss_tag = Some(cw_vote_tag_it(it_r, it_s, vote_msg));
+        Ok(vote)
+    }
+}
+
+impl ConsensusAuthVerifier for WotsConsensusAuthVerifier {
+    fn verify_validator_vote(
+        &self,
+        validator_id: ValidatorId,
+        msg: &[u8],
+        sig: &ValidatorVoteSig,
+    ) -> bool {
+        if sig.validator_id != validator_id {
+            return false;
+        }
+        let ots_ok = self.validator_pubkeys.get(&validator_id).is_some_and(|pk| {
+            OtsSignature::from_bytes(&sig.ots_sig_bytes).is_ok_and(|ots_sig| {
+                verify_ots_signature(pk, TxDomain::ValidatorConsensus, self.chain_id, msg, &ots_sig)
+                    .is_ok()
+            })
+        });
+        let it_ok = match (self.local_it_shares.get(&validator_id), sig.uss_tag.as_ref()) {
+            (Some(&(r, s)), Some(tag)) => ct_eq_16(&cw_vote_tag_it(r, s, msg), tag),
+            _ => false,
+        };
+        if self.require_hybrid_dual {
+            ots_ok && it_ok
+        } else {
+            ots_ok || it_ok
+        }
+    }
+}
+
+// ============================================================================
+// 4. StateFraudProof <-> safety_finality::FraudProof Bridge
+// ============================================================================
+
+/// Map a 1-honest-node [`FraudProofKind`] to [`StateViolationKind`].
+#[inline]
+pub const fn map_fraud_kind(kind: FraudProofKind) -> StateViolationKind {
+    match kind {
+        FraudProofKind::SupplyInflation | FraudProofKind::ShieldedPoolOverdraw => {
+            StateViolationKind::SupplyInflation
+        }
+        FraudProofKind::InvalidSignature | FraudProofKind::InsufficientBalance => {
+            StateViolationKind::UnauthorizedSpend
+        }
+        FraudProofKind::SpentNullifierReplay => StateViolationKind::SpentNullifierReplay,
+        FraudProofKind::InvalidStateRoot | FraudProofKind::SpdzMacCheaterBlame => {
+            StateViolationKind::InvalidStateRoot
+        }
+    }
+}
+
+/// Canonical commitment bytes representing a [`StateFraudProof`] bound to a header's `tx_root`.
+pub fn encode_state_fraud_witness(proof: &StateFraudProof) -> Vec<u8> {
+    let mut out = Vec::with_capacity(128);
+    out.extend_from_slice(b"VRNM_BRIDGE_FRAUD_V1");
+    out.extend_from_slice(&proof.offending_height.to_le_bytes());
+    out.extend_from_slice(&proof.offending_block_hash);
+    out.push(proof.kind as u8);
+    out.extend_from_slice(&proof.tx_index.to_le_bytes());
+    out.extend_from_slice(&proof.bad_header.state_root);
+    out.extend_from_slice(&proof.bad_header.tx_root);
+    out.extend_from_slice(&proof.bad_header.nullifier_root);
+    out.extend_from_slice(&proof.bad_header.supply.to_bytes());
+    out
+}
+
+/// Compute the `tx_root` digest expected by `InvalidStateFraudProof::verify` for a bridged witness.
+pub fn bridged_fraud_tx_root(witness_bytes: &[u8]) -> Digest32 {
+    domain_digest_256(b"VRNM_FRAUD_WITNESS_V1", &[witness_bytes])
+}
+
+/// Verify a 1-honest-node [`StateFraudProof`] under `Sha3StateHash256` and bridge it into a
+/// [`FraudProof::InvalidState`] consumable by `FinalityGuard`, `LightClient`, and `StatelessRpcGateway`.
+pub fn bridge_state_fraud_to_safety_fraud<V: StateTxAuthVerifier>(
+    state_proof: &StateFraudProof,
+    tx_verifier: &V,
+    parent_header: BlockHeader,
+    offending_header: BlockHeader,
+    offending_qc: QuorumCertificate,
+) -> Result<FraudProof, FraudProofVerifyError> {
+    // First independently verify the underlying 1-honest-node state fraud proof!
+    verify_state_fraud_proof::<Sha3StateHash256, V>(state_proof, tx_verifier)?;
+    let witness_bytes = encode_state_fraud_witness(state_proof);
+    let violation = map_fraud_kind(state_proof.kind);
+    let details = format!(
+        "1-honest-node StateFraudProof({:?}) at height {}",
+        state_proof.kind, state_proof.offending_height
+    );
+    Ok(FraudProof::InvalidState(InvalidStateFraudProof {
+        parent_header,
+        offending_header,
+        offending_qc,
+        violation,
+        details,
+        witness_bytes,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::address::{Network, VernamAddress};
+    use crate::ots_sig::{OtsSecretSeed, UnsignedTx};
+    use crate::safety_finality::{
+        EquivocationProof, FraudAction, LightClient, VotePhase,
+    };
+    use crate::state_validity::DeterministicStateEngine;
+    use crate::uss_it::{UssParams, UssVerifierKeyStore, UssWalBook};
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static BRIDGE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let seq = BRIDGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!(
+            "vernam_bridge_{}_{}_{}",
+            label,
+            std::process::id(),
+            seq
+        ));
+        let _ = fs::remove_dir_all(&p);
+        p
+    }
+
+    #[test]
+    fn test_sha3_state_hash_and_unified_hybrid_tx_auth_verifier() {
+        let d = temp_dir("unified");
+        let mut ks = OtsKeystoreWal::create_from_seed_with_kdf(
+            &d,
+            OtsSecretSeed::from_master_seed(&[0x31u8; 32]),
+            Network::Mainnet,
+            4,
+            None,
+            0,
+        )
+        .unwrap();
+        let params = UssParams::full_dishonest_majority(4).unwrap();
+        let (mut uss_book, shares) =
+            UssWalBook::create_offline(d.join("uss.bin"), params, 2).unwrap();
+
+        let mut v3_store = UssVerifierKeyStore::new(4).unwrap();
+        for s in &shares[3] {
+            v3_store.install_share(*ks.address().as_bytes(), s.clone()).unwrap();
+        }
+
+        let sender = ks.address();
+        let recip = VernamAddress::from_bytes([0x44u8; 32]);
+        let unsigned = UnsignedTx::express(Network::Mainnet, sender, recip, 1_000, 100, 0, 500);
+        let signed = ks
+            .sign_hybrid_tx_crash_safe(&unsigned, &mut uss_book, None)
+            .unwrap();
+        let vtx = signed_tx_to_validated_tx(&signed).unwrap();
+
+        // 1. State engine execution using Sha3StateHash256 + UnifiedTxAuthVerifier (HybridDual!).
+        let mut engine = DeterministicStateEngine::<Sha3StateHash256>::genesis();
+        let verifier =
+            UnifiedTxAuthVerifier::with_uss_store(Network::Mainnet.chain_id(), 10, v3_store);
+        let mint_tx = ValidatedTx {
+            kind: TxKind::MintSubsidy,
+            sender_addr: [0u8; 32],
+            recipient_addr: *sender.as_bytes(),
+            amount: 5_000,
+            fee_burn: 0,
+            ots_leaf_index: 0,
+            auth_payload: Vec::new(),
+        };
+        let hdr1 = engine
+            .apply_block_verified(&[mint_tx], &verifier)
+            .expect("apply genesis mint block");
+        assert_eq!(hdr1.height, 1);
+
+        let hdr2 = engine
+            .apply_block_verified(&[vtx.clone()], &verifier)
+            .expect("apply HybridDual tx block");
+        assert_eq!(hdr2.height, 2);
+        assert_eq!(engine.balance_of(sender.as_bytes()), 3_900);
+        assert_eq!(engine.balance_of(recip.as_bytes()), 1_000);
+
+        // 2. Also verify via safety_finality::TxAuthVerifier interface (public OTS verifier).
+        let pub_verifier = UnifiedTxAuthVerifier::public_ots(Network::Mainnet.chain_id(), 10);
+        let nullifier = SafetyTxAuthVerifier::verify_tx_auth(
+            &pub_verifier,
+            &unsigned.canonical_signing_bytes(),
+            sender.as_bytes(),
+            &signed.to_bytes(),
+        )
+        .expect("safety_finality TxAuthVerifier passes");
+        assert_eq!(nullifier, compute_tx_nullifier(sender.as_bytes(), 0));
+
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn test_wots_consensus_verifier_equivocation_triggers_safety_freeze() {
+        let d0 = temp_dir("val0");
+        let d1 = temp_dir("val1");
+        let d2 = temp_dir("val2");
+        let chain_id = Network::Mainnet.chain_id();
+
+        let mut ks0 = OtsKeystoreWal::create_from_seed_with_kdf(
+            &d0,
+            OtsSecretSeed::from_master_seed(&[0xA0u8; 32]),
+            Network::Mainnet,
+            4,
+            None,
+            0,
+        )
+        .unwrap();
+        let mut ks1 = OtsKeystoreWal::create_from_seed_with_kdf(
+            &d1,
+            OtsSecretSeed::from_master_seed(&[0xA1u8; 32]),
+            Network::Mainnet,
+            4,
+            None,
+            0,
+        )
+        .unwrap();
+        let ks2 = OtsKeystoreWal::create_from_seed_with_kdf(
+            &d2,
+            OtsSecretSeed::from_master_seed(&[0xA2u8; 32]),
+            Network::Mainnet,
+            4,
+            None,
+            0,
+        )
+        .unwrap();
+
+        let mut reg = WotsConsensusAuthVerifier::new(chain_id);
+        reg.register_validator(0, ks0.public_key());
+        reg.register_validator(1, ks1.public_key());
+        reg.register_validator(2, ks2.public_key());
+
+        let hdr_a = BlockHeader {
+            height: 1,
+            epoch: 0,
+            view: 0,
+            proposer_id: 0,
+            prev_header_hash: [0u8; 32],
+            tx_root: [0x11u8; 32],
+            state_root: [0x22u8; 32],
+            validator_set_root: [0x33u8; 32],
+            nullifier_root: [0x44u8; 32],
+            total_minted: 1_000,
+            total_burned: 0,
+            circulating_supply: 1_000,
+            timestamp_secs: 1,
+        };
+        let mut hdr_b = hdr_a.clone();
+        hdr_b.state_root = [0x99u8; 32];
+
+        let msg_a = hdr_a.vote_sign_bytes(VotePhase::Commit);
+        let msg_b = hdr_b.vote_sign_bytes(VotePhase::Commit);
+
+        // Validators 0 and 1 (2 of 3 = 66.7% > f) equivocate with real WOTS+ Merkle signatures!
+        let proof0 = EquivocationProof {
+            validator_id: 0,
+            height: 1,
+            view_a: 0,
+            view_b: 0,
+            phase: VotePhase::Commit,
+            header_a: hdr_a.clone(),
+            sig_a: WotsConsensusAuthVerifier::sign_vote_wots(&mut ks0, 0, chain_id, &msg_a).unwrap(),
+            header_b: hdr_b.clone(),
+            sig_b: WotsConsensusAuthVerifier::sign_vote_wots(&mut ks0, 0, chain_id, &msg_b).unwrap(),
+        };
+        let proof1 = EquivocationProof {
+            validator_id: 1,
+            height: 1,
+            view_a: 0,
+            view_b: 0,
+            phase: VotePhase::Commit,
+            header_a: hdr_a,
+            sig_a: WotsConsensusAuthVerifier::sign_vote_wots(&mut ks1, 1, chain_id, &msg_a).unwrap(),
+            header_b: hdr_b,
+            sig_b: WotsConsensusAuthVerifier::sign_vote_wots(&mut ks1, 1, chain_id, &msg_b).unwrap(),
+        };
+
+        let mut lc = LightClient::new(3).unwrap();
+        let act0 = lc.apply_fraud_proof(FraudProof::Equivocation(proof0), &reg).unwrap();
+        assert!(matches!(act0, FraudAction::SlashAndSafetyFreeze { .. }));
+        assert!(lc.freeze_status().frozen);
+        let act1 = lc.apply_fraud_proof(FraudProof::Equivocation(proof1), &reg).unwrap();
+        assert!(matches!(act1, FraudAction::SlashAndSafetyFreeze { .. }));
+        assert_eq!(lc.freeze_status().slashed_equivocators.len(), 2);
+
+        let _ = fs::remove_dir_all(&d0);
+        let _ = fs::remove_dir_all(&d1);
+        let _ = fs::remove_dir_all(&d2);
+    }
+}

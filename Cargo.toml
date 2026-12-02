@@ -3,9 +3,9 @@ members = [".", "vernam-kernel"]
 
 [package]
 name = "vernam-rs"
-version = "2.2.0"
+version = "3.0.0"
 edition = "2024"
-description = "Vernam (VRNM) v2.2: Zero-dependency, information-theoretically secure OTP cryptocurrency & confidential IT-MPC circuits research prototype"
+description = "Vernam (VRNM) v3.0: Zero-dependency, decentralized, 99.9%-adversary-resilient OTP coin, dishonest-majority SPDZ IT-MPC ledger, offline OTS/USS wallet & accountable-safety node"
 
 [profile.release]
 opt-level = 3

@@ -32,6 +32,7 @@ pub mod p2p_mesh;
 pub mod p2p_node;
 pub mod pop_mining;
 pub mod privacy_mpc;
+pub mod protocol_bridge;
 pub mod qkd;
 pub mod rpc_gateway;
 pub mod safety_finality;

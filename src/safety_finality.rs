@@ -43,155 +43,27 @@ pub const GENESIS_HEADER_HASH: Digest32 = [0u8; 32];
 pub const DEFAULT_MAX_REORG_DEPTH: u64 = 0;
 
 // ============================================================================
-// Pure-Rust Zero-Dependency 256-Bit Algebraic Sponge Digest (Keccak-f[1600])
+// Canonical 256-Bit Digest (Delegated to Single FIPS 202 `crate::keccak`)
 // ============================================================================
 
-/// Domain-separated pure-Rust SHA3-256 (Keccak-f[1600], rate 136 bytes, FIPS 202 padding `0x06`).
-///
-/// Used internally for collision-resistant 256-bit block header, state-root, and fraud-proof
-/// commitments without any external crate dependency. Wave 2B can also unify with `crate::keccak`.
+/// Domain-separated pure-Rust SHA3-256 delegating directly to the canonical FIPS 202
+/// `crate::keccak::Sha3_256` implementation (zero duplicated Keccak code, zero external crates).
 pub fn domain_digest_256(domain: &[u8], parts: &[&[u8]]) -> Digest32 {
-    let mut state = [0u64; 25];
-    let mut buf = [0u8; 136];
-    let mut pos = 0usize;
-
-    let absorb = |state: &mut [u64; 25], buf: &mut [u8; 136], pos: &mut usize, data: &[u8]| {
-        for &b in data {
-            buf[*pos] = b;
-            *pos += 1;
-            if *pos == 136 {
-                for i in 0..17 {
-                    let word = u64::from_le_bytes([
-                        buf[i * 8],
-                        buf[i * 8 + 1],
-                        buf[i * 8 + 2],
-                        buf[i * 8 + 3],
-                        buf[i * 8 + 4],
-                        buf[i * 8 + 5],
-                        buf[i * 8 + 6],
-                        buf[i * 8 + 7],
-                    ]);
-                    state[i] ^= word;
-                }
-                keccak_f1600(state);
-                *pos = 0;
-            }
-        }
-    };
-
-    absorb(&mut state, &mut buf, &mut pos, &(domain.len() as u64).to_le_bytes());
-    absorb(&mut state, &mut buf, &mut pos, domain);
-    absorb(&mut state, &mut buf, &mut pos, &(parts.len() as u64).to_le_bytes());
+    let mut h = crate::keccak::Sha3_256::new();
+    h.update(&(domain.len() as u64).to_le_bytes());
+    h.update(domain);
+    h.update(&(parts.len() as u64).to_le_bytes());
     for part in parts {
-        absorb(&mut state, &mut buf, &mut pos, &(part.len() as u64).to_le_bytes());
-        absorb(&mut state, &mut buf, &mut pos, part);
+        h.update(&(part.len() as u64).to_le_bytes());
+        h.update(part);
     }
-
-    // FIPS 202 SHA3-256 padding: 0x06 ... 0x80
-    for b in &mut buf[pos..] {
-        *b = 0;
-    }
-    buf[pos] ^= 0x06;
-    buf[135] ^= 0x80;
-    for i in 0..17 {
-        let word = u64::from_le_bytes([
-            buf[i * 8],
-            buf[i * 8 + 1],
-            buf[i * 8 + 2],
-            buf[i * 8 + 3],
-            buf[i * 8 + 4],
-            buf[i * 8 + 5],
-            buf[i * 8 + 6],
-            buf[i * 8 + 7],
-        ]);
-        state[i] ^= word;
-    }
-    keccak_f1600(&mut state);
-
-    let mut out = [0u8; 32];
-    for i in 0..4 {
-        out[i * 8..(i + 1) * 8].copy_from_slice(&state[i].to_le_bytes());
-    }
-    out
+    h.finalize()
 }
 
-/// Constant-time 32-byte digest comparison.
+/// Constant-time 32-byte digest comparison delegating to [`crate::keccak::ct_eq_32`].
 #[inline]
 pub fn ct_eq_32(a: &Digest32, b: &Digest32) -> bool {
-    let mut diff = 0u8;
-    for i in 0..32 {
-        diff |= a[i] ^ b[i];
-    }
-    diff == 0
-}
-
-fn keccak_f1600(a: &mut [u64; 25]) {
-    const RC: [u64; 24] = [
-        0x0000_0000_0000_0001,
-        0x0000_0000_0000_8082,
-        0x8000_0000_0000_808a,
-        0x8000_0000_8000_8000,
-        0x0000_0000_0000_808b,
-        0x0000_0000_8000_0001,
-        0x8000_0000_8000_8081,
-        0x8000_0000_0000_8009,
-        0x0000_0000_0000_008a,
-        0x0000_0000_0000_0088,
-        0x0000_0000_8000_8009,
-        0x0000_0000_8000_000a,
-        0x0000_0000_8000_808b,
-        0x8000_0000_0000_008b,
-        0x8000_0000_0000_8089,
-        0x8000_0000_0000_8003,
-        0x8000_0000_0000_8002,
-        0x8000_0000_0000_0080,
-        0x0000_0000_0000_800a,
-        0x8000_0000_8000_000a,
-        0x8000_0000_8000_8081,
-        0x8000_0000_0000_8080,
-        0x0000_0000_8000_0001,
-        0x8000_0000_8000_8008,
-    ];
-    const RHO: [u32; 25] = [
-        0, 1, 62, 28, 27, 36, 44, 6, 55, 20, 3, 10, 43, 25, 39, 41, 45, 15, 21, 8, 18, 2, 61, 56,
-        14,
-    ];
-    const PI: [usize; 25] = [
-        0, 6, 12, 18, 24, 3, 9, 10, 16, 22, 1, 7, 13, 19, 20, 4, 5, 11, 17, 23, 2, 8, 14, 15, 21,
-    ];
-
-    for &rc in &RC {
-        let mut c = [0u64; 5];
-        for x in 0..5 {
-            c[x] = a[x] ^ a[x + 5] ^ a[x + 10] ^ a[x + 15] ^ a[x + 20];
-        }
-        let mut d = [0u64; 5];
-        for x in 0..5 {
-            d[x] = c[(x + 4) % 5] ^ c[(x + 1) % 5].rotate_left(1);
-        }
-        for i in 0..25 {
-            a[i] ^= d[i % 5];
-        }
-
-        let mut b = [0u64; 25];
-        for i in 0..25 {
-            b[PI[i]] = a[i].rotate_left(RHO[i]);
-        }
-
-        for y in (0..25).step_by(5) {
-            let t0 = b[y];
-            let t1 = b[y + 1];
-            let t2 = b[y + 2];
-            let t3 = b[y + 3];
-            let t4 = b[y + 4];
-            a[y] = t0 ^ ((!t1) & t2);
-            a[y + 1] = t1 ^ ((!t2) & t3);
-            a[y + 2] = t2 ^ ((!t3) & t4);
-            a[y + 3] = t3 ^ ((!t4) & t0);
-            a[y + 4] = t4 ^ ((!t0) & t1);
-        }
-        a[0] ^= rc;
-    }
+    crate::keccak::ct_eq_32(a, b)
 }
 
 /// Pure information-theoretic Carter-Wegman 128-bit digest over `F_(2^127 - 1)` for a one-time
