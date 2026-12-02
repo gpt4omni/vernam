@@ -752,10 +752,21 @@ pub fn mpc_sub(x: &[u128], y: &[u128]) -> Result<Vec<u128>, MpcError> {
     Ok(out)
 }
 
-/// Local public scalar multiplication `scalar * [x]`.
+/// Local public scalar multiplication `scalar * [x]`, rejecting non-canonical inputs `>= PRIME_P`.
 #[inline]
-pub fn mpc_scale(x: &[u128], scalar: u128) -> Vec<u128> {
-    x.iter().map(|&a| mul_mod(a, scalar)).collect()
+pub fn mpc_scale(x: &[u128], scalar: u128) -> Result<Vec<u128>, MpcError> {
+    if scalar >= PRIME_P {
+        return Err(MpcError::FieldElementOutOfRange);
+    }
+    let mut out = Vec::with_capacity(x.len());
+    for &a in x {
+        if a >= PRIME_P {
+            zeroize_u128_slice(&mut out);
+            return Err(MpcError::FieldElementOutOfRange);
+        }
+        out.push(mul_mod(a, scalar));
+    }
+    Ok(out)
 }
 
 /// Local addition of a public constant `[x] + constant`, rejecting non-canonical elements `>= PRIME_P`.

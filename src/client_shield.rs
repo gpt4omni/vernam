@@ -390,6 +390,11 @@ impl ClientBlindedVault {
         for k in &committee_keys {
             net_alpha_sum = add_mod(net_alpha_sum, k.alpha_share());
         }
+        if net_alpha_sum == 0 {
+            return Err(VaultError::InvalidParameters(
+                "committee net_alpha_sum must be non-zero mod PRIME_P",
+            ));
+        }
         let mut alpha_0 = random_nonzero_field_elem();
         while add_mod(net_alpha_sum, alpha_0) == 0 {
             alpha_0 = random_nonzero_field_elem();
@@ -434,6 +439,14 @@ impl ClientBlindedVault {
         } else {
             (1u128 << self.range_bits) - 1
         }
+    }
+
+    /// Preprocessed non-zero Party-0 input mask `(r_mask, [r_mask])` simulating offline SPDZ
+    /// input-mask preprocessing so Party 0 blinds openings without revealing plaintext amounts.
+    fn preprocess_input_mask(engine: &SpdzProtocolEngine) -> Result<(u128, AuthValue), VaultError> {
+        let r_mask = random_nonzero_field_elem();
+        let r_auth = engine.deal_secret(r_mask)?;
+        Ok((r_mask, r_auth))
     }
 
     fn build_engine(&self) -> Result<SpdzProtocolEngine, VaultError> {
@@ -694,13 +707,9 @@ impl ClientBlindedVault {
                 commit_scheme,
             )?;
 
-            // H-15: Zero-leak verified key conversion `alpha_net -> alpha_vault = alpha_0 + alpha_net`.
-            // Party 0 blinds `note.amount_shares` with a fresh uniform mask `r`, opens `u = v + r`
-            // with full `alpha_net` MAC verification (0 bits leaked to validators!), recovers
-            // `v = u - r` locally on Party 0, and computes `m_0 = alpha_0 * v` so
-            // `m_0 + sum(m_1..N) = (alpha_0 + alpha_net) * v = alpha_vault * v`!
-            let mut r_mask = random_field_elem();
-            let r_net = net_engine.deal_secret(r_mask)?;
+            // H-15 / H-12: Zero-leak verified key conversion `alpha_net -> alpha_vault = alpha_0 + alpha_net`
+            // using a preprocessed non-zero Party-0 input mask `(r_mask, [r_mask])`.
+            let (mut r_mask, r_net) = Self::preprocess_input_mask(&net_engine)?;
             let masked_net = note.amount_shares.add(&r_net)?;
             let u_open = net_engine
                 .open_and_mac_check(session_id.wrapping_add(200), &masked_net, commit_scheme)
@@ -762,8 +771,7 @@ impl ClientBlindedVault {
                 let Some(ref tag) = note.sender_auth_tag else {
                     return Err(VaultError::InvalidNoteCommitment);
                 };
-                let mut r_mask = random_field_elem();
-                let r_vault = vault_engine.deal_secret(r_mask)?;
+                let (mut r_mask, r_vault) = Self::preprocess_input_mask(&vault_engine)?;
                 let masked_vault = note.amount_shares.add(&r_vault)?;
                 let u_open = vault_engine
                     .open_and_mac_check(session_id.wrapping_add(200), &masked_vault, commit_scheme)
@@ -862,6 +870,14 @@ impl ClientBlindedVault {
         if claimed_sender_balance < amount {
             return Err(VaultError::InsufficientBalance);
         }
+        // H-12: Cross-vault spends require >= 2 validators so notes are authenticated under the
+        // shared network committee key `alpha_net` (a 1-validator vault cannot emit a cross-vault
+        // note claimable by a distinct recipient).
+        if self.num_validators < 2 && recipient_addr != self.client.owner_addr {
+            return Err(VaultError::InvalidParameters(
+                "cross-vault spend requires at least 2 validators",
+            ));
+        }
         let engine = self.build_engine()?;
         let commit = ItCwCommitmentScheme::new_random();
         let gamma = random_nonzero_field_elem();
@@ -890,18 +906,18 @@ impl ClientBlindedVault {
             &commit,
         )?;
 
-        self.write_back_balance(&sender_bal);
-
-        // H-15 / H-09: Emit cross-vault note authenticated under the `N`-party validator committee
-        // key `alpha_net` (providing `(N - 1)`-of-`N` dishonest-majority security in transit).
-        // For 100% (`N`-of-`N`) colluding-validator cross-vault unforgeability, use
-        // [`Self::execute_cosigned_spend_authenticated`].
+        // H-12: Construct the full authenticated note STRICTLY BEFORE debiting the live vault
+        // balance so any error leaves the vault balance 100% atomic and untouched!
         let note_engine = if self.num_validators >= 2 {
             self.build_network_engine()?
         } else {
             engine
         };
-        Self::build_authenticated_note(&note_engine, self.client.owner_addr, recipient_addr, amount)
+        let note =
+            Self::build_authenticated_note(&note_engine, self.client.owner_addr, recipient_addr, amount)?;
+
+        self.write_back_balance(&sender_bal);
+        Ok(note)
     }
 
     /// Co-sign and execute a full `(N + 1)`-party SPDZ confidential spend into a cross-vault
@@ -1187,5 +1203,27 @@ mod tests {
             .absorb_deposit_note_with_sender_auth(303, &auth_note, &secret, &commit)
             .unwrap();
         assert_eq!(vault.verify_and_reconstruct_balance(304, &commit).unwrap(), 1_500);
+    }
+
+    #[test]
+    fn test_h12_zero_net_alpha_and_1_validator_cross_vault_rejected() {
+        let owner = [0x11u8; 32];
+        let bob = [0x22u8; 32];
+        // Committee keys summing to 0 mod PRIME_P MUST be rejected!
+        let k0 = SpdzPartyKey::new(0, 12345).unwrap();
+        let k1 = SpdzPartyKey::new(1, crate::field::sub_mod(0, 12345)).unwrap();
+        assert!(matches!(
+            ClientBlindedVault::open_vault_with_committee(owner, vec![k0, k1], 16, 100),
+            Err(VaultError::InvalidParameters(_))
+        ));
+
+        // 1-validator vault MUST reject cross-vault spend to a different recipient without burning balance!
+        let mut single = ClientBlindedVault::open_vault(owner, 1, 16, 500).unwrap();
+        assert!(matches!(
+            single.execute_cosigned_spend(400, bob, 100, 500),
+            Err(VaultError::InvalidParameters(_))
+        ));
+        let commit = ItCwCommitmentScheme::new_random();
+        assert_eq!(single.verify_and_reconstruct_balance(401, &commit).unwrap(), 500);
     }
 }

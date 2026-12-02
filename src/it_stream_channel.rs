@@ -465,9 +465,13 @@ impl fmt::Debug for UnilateralCloseClaim {
 }
 
 impl UnilateralCloseClaim {
-    /// Verify the payer's domain-separated WOTS+ signature over this unilateral close intent.
+    /// Verify the payer's domain-separated WOTS+ signature over this unilateral close intent,
+    /// enforcing `1 <= stale_seq <= MAX_HASHCHAIN_STEPS` (closing C-11).
     pub fn verify_anchor(&self, expected_payer_anchor: &[u8; 32]) -> bool {
-        if self.stale_seq == 0 || (self.leaf_index as usize) >= STREAM_OTS_LEAVES {
+        if self.stale_seq == 0
+            || self.stale_seq > MAX_HASHCHAIN_STEPS as u64
+            || (self.leaf_index as usize) >= STREAM_OTS_LEAVES
+        {
             return false;
         }
         let msg16 = stream_unilateral_close_msg(
@@ -868,7 +872,10 @@ impl ChannelTickBatch {
 }
 
 /// Zero-tape Minicrypt hashchain micropayment channel (PayWord-style `SHA3-256` reverse chain).
-#[derive(Debug, Clone)]
+///
+/// L-02: Redacts private preimage `chain` in `fmt::Debug` and volatile-zeroizes every preimage
+/// on `Drop`.
+#[derive(Clone)]
 pub struct HashchainStream {
     pub channel_id: u64,
     pub unit_amount: u64,
@@ -877,6 +884,28 @@ pub struct HashchainStream {
     /// Private preimage chain `chain[0] = secret_seed`, `chain[max_steps] = anchor`.
     chain: Vec<[u8; 32]>,
     pub redeemed_steps: usize,
+}
+
+impl fmt::Debug for HashchainStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HashchainStream")
+            .field("channel_id", &self.channel_id)
+            .field("unit_amount", &self.unit_amount)
+            .field("max_steps", &self.max_steps)
+            .field("anchor", &self.anchor)
+            .field("redeemed_steps", &self.redeemed_steps)
+            .field("chain", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for HashchainStream {
+    fn drop(&mut self) {
+        for slot in &mut self.chain {
+            zeroize_slice(slot);
+        }
+        self.chain.clear();
+    }
 }
 
 /// Single zero-tape hashchain tick revealing preimage `step` (`<= 48 B`).
@@ -1120,10 +1149,15 @@ impl ChannelDisputeProof {
         expected_pad_for_newer: u128,
         expected_payer_anchor: &[u8; 32],
     ) -> bool {
+        // C-11: Cumulative paid is monotonic, so ANY close claim reporting strictly lower
+        // `stale_cumulative < newer_cumulative` is disputable regardless of `stale_seq`!
+        let is_disputable = self.newer_cumulative > self.stale_cumulative
+            || (self.newer_seq > self.stale_seq && self.newer_cumulative >= self.stale_cumulative);
         if self.stale_seq == 0
-            || self.newer_seq <= self.stale_seq
-            || self.newer_cumulative < self.stale_cumulative
+            || self.stale_seq > MAX_HASHCHAIN_STEPS as u64
+            || self.newer_seq == 0
             || self.newer_seq > MAX_HASHCHAIN_STEPS as u64
+            || !is_disputable
         {
             return false;
         }
@@ -1738,10 +1772,16 @@ impl ItStreamChannel {
         let Some(newer) = self.last_tick else {
             return Err(ChannelError::NotAStaleDispute);
         };
+        // C-11: Allow disputing whenever `newer.cumulative_paid > stale_claim.stale_cumulative`
+        // (even if a malicious payer forged `stale_seq >= newer.seq` with `stale_cumulative = 0`!)
+        // OR whenever `newer.seq > stale_claim.stale_seq && newer.cumulative_paid >= stale_cumulative`.
+        let is_disputable = newer.cumulative_paid > stale_claim.stale_cumulative
+            || (newer.seq > stale_claim.stale_seq
+                && newer.cumulative_paid >= stale_claim.stale_cumulative);
         if stale_claim.channel_id != self.channel_id
             || stale_claim.stale_seq == 0
-            || stale_claim.stale_seq >= newer.seq
-            || stale_claim.stale_cumulative > newer.cumulative_paid
+            || stale_claim.stale_seq > MAX_HASHCHAIN_STEPS as u64
+            || !is_disputable
         {
             return Err(ChannelError::NotAStaleDispute);
         }
@@ -2269,5 +2309,63 @@ mod tests {
             var_proof.revealed_newer_pad,
             &var_ch.payer_hash_anchor
         ));
+    }
+
+    #[test]
+    fn test_c11_l02_unilateral_close_high_seq_zero_cumulative_contested_and_hashchain_redacted() {
+        // C-11: Malicious payer streams ticks up to seq=5, cumulative=5_000, then directly signs
+        // a forged UnilateralCloseClaim with stale_seq = 5 (or 999 > newer.seq) and stale_cumulative = 0!
+        let mut ch = ItStreamChannel::open(
+            707,
+            sample_header(),
+            [0x55; 32],
+            [0x66; 32],
+            100_000,
+            25_000,
+            64,
+        )
+        .unwrap();
+        for seq in 1..=5u64 {
+            let tk = ch.emit_tick(seq, seq * 1_000).unwrap();
+            ch.accept_tick(tk).unwrap();
+        }
+        // Forgery A: stale_seq > MAX_HASHCHAIN_STEPS (e.g. u64::MAX) MUST fail verify_anchor!
+        let mut ch_huge = ItStreamChannel::open(
+            708,
+            sample_header(),
+            [0x55; 32],
+            [0x66; 32],
+            100_000,
+            25_000,
+            64,
+        )
+        .unwrap();
+        let huge_seq_claim = ch_huge
+            .payer_ots
+            .sign_unilateral_close(u64::MAX, 0, 1)
+            .unwrap();
+        assert!(!huge_seq_claim.verify_anchor(&ch_huge.payer_hash_anchor));
+
+        // Forgery B: stale_seq = 100 >= newer.seq (5) with stale_cumulative = 0 MUST be
+        // contestable and 100% slashable!
+        let forged_zero_cum = ch
+            .payer_ots
+            .sign_unilateral_close(100, 0, 2)
+            .unwrap();
+        assert!(forged_zero_cum.verify_anchor(&ch.payer_hash_anchor));
+        let (proof, settlement) = ch.contest_stale_close(forged_zero_cum).unwrap();
+        assert!(settlement.slashed_cheater);
+        assert_eq!(settlement.payee_payout, 125_000);
+        assert!(proof.verify_dispute(
+            proof.revealed_r,
+            proof.revealed_newer_pad,
+            &ch.payer_hash_anchor
+        ));
+
+        // L-02: HashchainStream Debug formatting MUST redact secret preimages!
+        let hc = HashchainStream::new(808, 100, 8, [0xAB; 32]).unwrap();
+        let dbg = format!("{hc:?}");
+        assert!(dbg.contains("<redacted>"));
+        assert!(!dbg.contains("171, 171, 171"));
     }
 }

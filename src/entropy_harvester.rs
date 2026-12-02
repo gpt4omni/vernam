@@ -403,6 +403,7 @@ struct Stage1Gate {
     last_max_autocorr: f64,
     last_health: Option<HealthCheckReport>,
     last_error: Option<String>,
+    latched_fault: Option<HwEntropyError>,
 }
 
 impl Stage1Gate {
@@ -430,18 +431,25 @@ impl Stage1Gate {
             last_max_autocorr: 0.0,
             last_health: None,
             last_error: None,
+            latched_fault: None,
         }
     }
 
     fn is_healthy(&self) -> bool {
-        self.monitor.is_healthy() && self.last_error.is_none()
+        self.monitor.is_healthy() && self.latched_fault.is_none() && self.last_error.is_none()
     }
 
     fn gate_and_record(&mut self, buf: &mut [u8]) -> Result<HealthCheckReport, HwEntropyError> {
+        if let Some(ref fault) = self.latched_fault {
+            zeroize_slice(buf);
+            return Err(fault.clone());
+        }
+
         let report = match self.monitor.gate(buf) {
             Ok(r) => r,
             Err(err) => {
                 self.last_error = Some(err.to_string());
+                self.latched_fault = Some(err.clone());
                 return Err(err);
             }
         };
@@ -460,6 +468,7 @@ impl Stage1Gate {
             };
             zeroize_slice(buf);
             self.last_error = Some(err.to_string());
+            self.latched_fault = Some(err.clone());
             return Err(err);
         }
 
@@ -477,6 +486,7 @@ impl Stage1Gate {
             };
             zeroize_slice(buf);
             self.last_error = Some(err.to_string());
+            self.latched_fault = Some(err.clone());
             return Err(err);
         }
 
@@ -909,7 +919,7 @@ impl IoIrqJitterHarvester {
             raw_batch.clear();
             for _ in 0..batch_len {
                 let mut bit = 0u8;
-                for _ in 0..self.config.fold_factor.min(2).max(1) {
+                for _ in 0..self.config.fold_factor.max(1) {
                     let (d2m, d2c) = self.next_yield_delta2();
                     let mixed = d2m ^ d2c.rotate_left(13);
                     bit ^= ((mixed & 0xFFFF_FFFF).count_ones() & 1) as u8;

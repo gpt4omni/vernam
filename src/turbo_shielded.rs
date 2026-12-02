@@ -2267,6 +2267,12 @@ pub fn execute_symmetric_blinded_transfer_in_buckets(
             }
         }
     }
+    // M-09: Verify `req.amount_share` degree-2 upfront BEFORE opening `[Z_blind]` so no balance-
+    // probing oracle exists between `RlcCheckFailed` and `InconsistentShares`.
+    if let Err(e) = TurboLagrange3Of4::verify_degree2(&req.amount_share) {
+        wipe_remaining_symmetric_beaver(squares, 0, star32, triples, 0);
+        return Err(e);
+    }
 
     let mut z: Share4 = [0u128; 4];
     let mut z_const: u128 = 0u128;
@@ -2447,6 +2453,27 @@ pub fn execute_symmetric_blinded_transfer_in_buckets(
     z_const = add_unreduced(mul_unreduced(z_const, gamma), PRIME_P - 1);
     zeroize_share4_nofence(&mut sum_s);
 
+    // Check #68 (M-09): Fold `req.amount_share - v_shares == 0` into the blinded RLC so
+    // independently re-randomized Shamir sharings of `amount` are accepted while mismatches fail
+    // inside the single zero-leak blinded RLC check!
+    z[0] = add_unreduced(
+        mul_unreduced(z[0], gamma),
+        sub_mod(req.amount_share[0], v_shares[0]),
+    );
+    z[1] = add_unreduced(
+        mul_unreduced(z[1], gamma),
+        sub_mod(req.amount_share[1], v_shares[1]),
+    );
+    z[2] = add_unreduced(
+        mul_unreduced(z[2], gamma),
+        sub_mod(req.amount_share[2], v_shares[2]),
+    );
+    z[3] = add_unreduced(
+        mul_unreduced(z[3], gamma),
+        sub_mod(req.amount_share[3], v_shares[3]),
+    );
+    z_const = mul_unreduced(z_const, gamma);
+
     let mut z_final: Share4 = [
         canon_le_p(add_unreduced(z[0], z_const)),
         canon_le_p(add_unreduced(z[1], z_const)),
@@ -2525,17 +2552,8 @@ pub fn execute_symmetric_blinded_transfer_in_buckets(
         }
     }
 
-    // Verify `req.amount_share` is degree-2 consistent and matches the proven bit decomposition.
-    if let Err(e) = TurboLagrange3Of4::verify_degree2(&req.amount_share) {
-        star32.wipe_in_place_nofence();
-        zeroize_share4(&mut v_shares);
-        return Err(e);
-    }
-    if req.amount_share != v_shares {
-        star32.wipe_in_place_nofence();
-        zeroize_share4(&mut v_shares);
-        return Err(TurboShieldedError::RlcCheckFailed);
-    }
+    // M-09: `req.amount_share` degree-2 and equality `amount_share - v_shares == 0` were already
+    // verified upfront and folded into `[Z_blind]` above.
 
     // 8. 32-Slot Shared-Factor BeaverStar32 update (1 shared `beta` + 16 `alpha_e` + 16 `alpha_s` = 33 openings):
     //    Reuses a SINGLE `beta = v - b_v` opening across BOTH 16-slot sender debit and 16-slot recipient credit!

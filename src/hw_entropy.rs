@@ -1823,6 +1823,8 @@ impl Etsi014QkdClient {
         }
 
         let mut out = Vec::with_capacity(keys_arr.len());
+        let mut seen_ids = std::collections::BTreeSet::new();
+        let mut seen_key_digests = std::collections::BTreeSet::new();
         for entry in keys_arr {
             let key_id = entry
                 .get("key_ID")
@@ -1831,6 +1833,12 @@ impl Etsi014QkdClient {
                     HwEntropyError::InvalidResponse("missing 'key_ID' field in key entry".into())
                 })?;
             validate_etsi_identifier("key_ID", key_id)?;
+
+            if !seen_ids.insert(key_id.to_string()) {
+                return Err(HwEntropyError::InvalidResponse(format!(
+                    "KME returned duplicate key_ID '{key_id}' in batch"
+                )));
+            }
 
             if let Some(ids) = expected_ids {
                 if !ids.contains(&key_id) {
@@ -1860,6 +1868,14 @@ impl Etsi014QkdClient {
                         key_bytes.len()
                     )));
                 }
+            }
+
+            let key_digest = crate::keccak::sha3_256(&key_bytes);
+            if !seen_key_digests.insert(key_digest) {
+                zeroize_slice(&mut key_bytes);
+                return Err(HwEntropyError::InvalidResponse(format!(
+                    "KME returned duplicate key material in batch for key_ID '{key_id}'"
+                )));
             }
 
             // Gate EVERY decoded key through the continuous NIST SP 800-90B monitor.

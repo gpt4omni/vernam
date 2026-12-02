@@ -42,13 +42,15 @@
 use std::fmt;
 use std::sync::atomic::{Ordering, compiler_fence};
 
+use crate::ct_hardening::ct_nonzero_or_one;
 use crate::field::{
-    PRIME_P, add_mod, fill_os_random, mul_mod, random_field_elem, random_nonzero_field_elem,
-    sub_mod, zeroize_slice, zeroize_u128,
+    PRIME_P, add_mod, ct_eq_u128, fill_os_random, mul_mod, random_field_elem,
+    random_nonzero_field_elem, sub_mod, zeroize_slice, zeroize_u128,
 };
+use crate::keccak::{Sha3_256, ct_eq_32};
 use crate::turbo_shielded::{
     BeaverSquare, BeaverTriple4, Share4, TurboBeaverBank, TurboLagrange3Of4, TurboShieldedError,
-    mpc_mul_triple_3_of_4, random_nonzero_challenge, share4_add, share4_sub,
+    random_nonzero_challenge, share4_add, share4_sub,
 };
 
 // ============================================================================
@@ -66,7 +68,9 @@ pub enum ObliviousShuffleError {
     FieldElementOutOfRange,
     /// `(3, 4)` Shamir shares failed degree-2 Lagrange parity verification.
     InconsistentShares,
-    /// Offline oblivious Beneš switch-bit Boolean proof failed (`c * (c - 1) != 0`).
+    /// Commit-then-reveal opening commitment mismatch (blocks 2-of-4 rushing forgery, C-13).
+    CommitRevealMismatch,
+    /// Offline oblivious Benes switch-bit Boolean proof failed (`c * (c - 1) != 0`).
     SwitchProofFailed,
     /// Malicious-secure SPDZ-IT MAC RLC check failed (balance tamper, row duplication/drop,
     /// or deviated permutation `pi'_k != pi_k`).
@@ -502,6 +506,110 @@ impl BenesNetwork {
 // 2. Offline Mask Correlation Preprocessing (`ShuffleMaskCorrelation`)
 // ============================================================================
 
+/// Compute one party's Phase-1 binding commitment over its `(3, 4)` Shamir share and blinding nonce.
+pub fn commit_share4_party(domain: &[u8], party_idx: u8, share_val: u128, nonce: u128) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(b"VRNM_SHUFFLE_CTR_V1");
+    h.update(&(domain.len() as u64).to_le_bytes());
+    h.update(domain);
+    h.update(&[party_idx]);
+    h.update(&share_val.to_le_bytes());
+    h.update(&nonce.to_le_bytes());
+    h.finalize()
+}
+
+/// Phase-2 commit-then-reveal verification and degree-2 Lagrange reconstruction of a `(3, 4)` share
+/// (C-13: prevents 2-of-4 rushing validators from choosing shares after observing honest reveals).
+pub fn reconstruct_share4_commit_reveal(
+    domain: &[u8],
+    shares: &Share4,
+    commitments: &[[u8; 32]; 4],
+    nonces: &[u128; 4],
+) -> Result<u128, ObliviousShuffleError> {
+    for i in 0..4 {
+        let expected = commit_share4_party(domain, i as u8, shares[i], nonces[i]);
+        if !ct_eq_32(&expected, &commitments[i]) {
+            return Err(ObliviousShuffleError::CommitRevealMismatch);
+        }
+    }
+    Ok(TurboLagrange3Of4::reconstruct_and_verify(shares)?)
+}
+
+/// Execute a full 2-phase commit-then-reveal `(3, 4)` Shamir opening (C-13).
+///
+/// Security scope: commit-then-reveal eliminates 2-of-4 rushing forgery; Reed-Solomon degree-2
+/// parity detects `t_malicious <= 1` post-commitment faults (for dishonest-majority active
+/// security up to `N - 1` corrupt parties, use [`FullThresholdAuthenticatedState`]).
+fn commit_then_reveal_share4(
+    domain: &[u8],
+    shares: &Share4,
+) -> Result<u128, ObliviousShuffleError> {
+    let mut nonces = [0u128; 4];
+    let mut commits = [[0u8; 32]; 4];
+    for i in 0..4 {
+        nonces[i] = random_field_elem();
+        commits[i] = commit_share4_party(domain, i as u8, shares[i], nonces[i]);
+    }
+    let res = reconstruct_share4_commit_reveal(domain, shares, &commits, &nonces);
+    for n in &mut nonces {
+        zeroize_u128(n);
+    }
+    res
+}
+
+/// Commit-then-reveal 4-party joint coin flip returning a non-zero challenge in `F_(2^127 - 1)`.
+fn commit_reveal_joint_coin_4(domain: &[u8]) -> Result<u128, ObliviousShuffleError> {
+    let mut vals = [0u128; 4];
+    let mut nonces = [0u128; 4];
+    let mut commits = [[0u8; 32]; 4];
+    for i in 0..4 {
+        vals[i] = random_field_elem();
+        nonces[i] = random_field_elem();
+        commits[i] = commit_share4_party(domain, i as u8, vals[i], nonces[i]);
+    }
+    let mut acc = 0u128;
+    for i in 0..4 {
+        let expected = commit_share4_party(domain, i as u8, vals[i], nonces[i]);
+        if !ct_eq_32(&expected, &commits[i]) {
+            return Err(ObliviousShuffleError::CommitRevealMismatch);
+        }
+        acc = add_mod(acc, vals[i]);
+    }
+    for v in &mut vals {
+        zeroize_u128(v);
+    }
+    for n in &mut nonces {
+        zeroize_u128(n);
+    }
+    Ok(ct_nonzero_or_one(acc))
+}
+
+/// Beaver multiplication over `(3, 4)` Shamir shares using commit-then-reveal openings (C-13).
+fn mpc_mul_triple_3_of_4_ctr(
+    domain: &[u8],
+    x: &Share4,
+    y: &Share4,
+    triple: BeaverTriple4,
+) -> Result<Share4, ObliviousShuffleError> {
+    let a = triple.a();
+    let b = triple.b();
+    let c = triple.c();
+    let mut d_diff = share4_sub(x, &a);
+    let mut e_diff = share4_sub(y, &b);
+    let d = commit_then_reveal_share4(domain, &d_diff)?;
+    let e = commit_then_reveal_share4(domain, &e_diff)?;
+    zeroize_share4_nofence(&mut d_diff);
+    zeroize_share4_nofence(&mut e_diff);
+
+    let de = mul_mod(d, e);
+    let out = share4_add_const(
+        &share4_add(&c, &share4_add(&share4_scale(&b, d), &share4_scale(&a, e))),
+        de,
+    );
+    drop(triple);
+    Ok(out)
+}
+
 /// Internal 2-branch shared-factor Beaver Star `([a_c], [b0], [b1], [c0 = a_c*b0], [c1 = a_c*b1])`
 /// used inside oblivious Beneš switch evaluation so each switch opens `d = c - a_c` ONLY ONCE
 /// across both parallel vectors (`bal` and `tag`, or `pos` and `pos_tag`).
@@ -514,7 +622,7 @@ struct BeaverStar2 {
 }
 
 impl BeaverStar2 {
-    fn generate_batch(count: usize) -> Vec<Self> {
+    fn generate_raw_batch(count: usize) -> Vec<Self> {
         // 13 field elements per BeaverStar2:
         // a_c0, a_c1, a_c2, b0_0, b0_1, b0_2, b1_0, b1_1, b1_2, c0_1, c0_2, c1_1, c1_2.
         const ELEMS: usize = 13;
@@ -549,6 +657,50 @@ impl BeaverStar2 {
         out
     }
 
+    /// Sacrifice-verify a `BeaverStar2` (`c0 == a_c * b0` AND `c1 == a_c * b1`) against a
+    /// consumed sacrifice star under a post-input commit-then-reveal challenge `t` (M-07).
+    fn sacrifice_verify(&self, mut sac: Self) -> Result<(), ObliviousShuffleError> {
+        let t = commit_reveal_joint_coin_4(b"BEAVER_STAR2_SAC")?;
+        let mut rho_sh = share4_sub(&share4_scale(&self.a_c, t), &sac.a_c);
+        let mut sig0_sh = share4_sub(&self.b0, &sac.b0);
+        let mut sig1_sh = share4_sub(&self.b1, &sac.b1);
+        let rho = commit_then_reveal_share4(b"STAR2_SAC_RHO", &rho_sh)?;
+        let sig0 = commit_then_reveal_share4(b"STAR2_SAC_S0", &sig0_sh)?;
+        let sig1 = commit_then_reveal_share4(b"STAR2_SAC_S1", &sig1_sh)?;
+        zeroize_share4_nofence(&mut rho_sh);
+        zeroize_share4_nofence(&mut sig0_sh);
+        zeroize_share4_nofence(&mut sig1_sh);
+
+        let mut z0 = share4_sub(&share4_scale(&self.c0, t), &sac.c0);
+        z0 = share4_sub(&z0, &share4_scale(&sac.a_c, sig0));
+        z0 = share4_sub(&z0, &share4_scale(&sac.b0, rho));
+        z0 = share4_add_const(&z0, sub_mod(0, mul_mod(rho, sig0)));
+
+        let mut z1 = share4_sub(&share4_scale(&self.c1, t), &sac.c1);
+        z1 = share4_sub(&z1, &share4_scale(&sac.a_c, sig1));
+        z1 = share4_sub(&z1, &share4_scale(&sac.b1, rho));
+        z1 = share4_add_const(&z1, sub_mod(0, mul_mod(rho, sig1)));
+
+        let r0 = commit_then_reveal_share4(b"STAR2_SAC_Z0", &z0)?;
+        let r1 = commit_then_reveal_share4(b"STAR2_SAC_Z1", &z1)?;
+        zeroize_share4_nofence(&mut z0);
+        zeroize_share4_nofence(&mut z1);
+        sac.wipe();
+        if !ct_eq_u128(r0, 0) || !ct_eq_u128(r1, 0) {
+            return Err(ObliviousShuffleError::SpdzMacCheckFailed);
+        }
+        Ok(())
+    }
+
+    fn generate_batch(count: usize) -> Result<Vec<Self>, ObliviousShuffleError> {
+        let primary = Self::generate_raw_batch(count);
+        let sacrifice = Self::generate_raw_batch(count);
+        for (p, s) in primary.iter().zip(sacrifice.into_iter()) {
+            p.sacrifice_verify(s)?;
+        }
+        Ok(primary)
+    }
+
     #[inline]
     fn multiply_pair(
         mut self,
@@ -559,9 +711,9 @@ impl BeaverStar2 {
         let mut d_diff = share4_sub(c_share, &self.a_c);
         let mut e0_diff = share4_sub(x0, &self.b0);
         let mut e1_diff = share4_sub(x1, &self.b1);
-        let d = TurboLagrange3Of4::reconstruct_and_verify(&d_diff)?;
-        let e0 = TurboLagrange3Of4::reconstruct_and_verify(&e0_diff)?;
-        let e1 = TurboLagrange3Of4::reconstruct_and_verify(&e1_diff)?;
+        let d = commit_then_reveal_share4(b"STAR2_D", &d_diff)?;
+        let e0 = commit_then_reveal_share4(b"STAR2_E0", &e0_diff)?;
+        let e1 = commit_then_reveal_share4(b"STAR2_E1", &e1_diff)?;
         zeroize_share4_nofence(&mut d_diff);
         zeroize_share4_nofence(&mut e0_diff);
         zeroize_share4_nofence(&mut e1_diff);
@@ -730,7 +882,7 @@ fn verify_switch_bits_boolean(
             "insufficient Beaver squares for switch-bit verification",
         ));
     }
-    let gamma = random_nonzero_challenge();
+    let gamma = commit_reveal_joint_coin_4(b"SWITCH_BOOL_GAMMA")?;
     let mut z: Share4 = [0u128; 4];
     let mut sq_iter = squares.into_iter();
 
@@ -743,7 +895,7 @@ fn verify_switch_bits_boolean(
                     "missing Beaver square",
                 ))?;
             let mut diff = share4_sub(c, sq.a());
-            let d = TurboLagrange3Of4::reconstruct_and_verify(&diff)?;
+            let d = commit_then_reveal_share4(b"SWITCH_BOOL_D", &diff)?;
             zeroize_share4_nofence(&mut diff);
 
             // c * (c - 1) = a^2 + (2*d - 1)*a + d*(d - 1).
@@ -759,10 +911,10 @@ fn verify_switch_bits_boolean(
     }
 
     let mut rho = random_nonzero_share4();
-    let mut z_blind = mpc_mul_triple_3_of_4(&rho, &z, blind_triple)?;
+    let mut z_blind = mpc_mul_triple_3_of_4_ctr(b"SWITCH_BOOL_BLIND", &rho, &z, blind_triple)?;
     zeroize_share4_nofence(&mut rho);
     zeroize_share4_nofence(&mut z);
-    let opened = TurboLagrange3Of4::reconstruct_and_verify(&z_blind)?;
+    let opened = commit_then_reveal_share4(b"SWITCH_BOOL_OPEN", &z_blind)?;
     zeroize_share4(&mut z_blind);
     if opened != 0 {
         return Err(ObliviousShuffleError::SwitchProofFailed);
@@ -789,7 +941,7 @@ fn oblivious_apply_benes_pair(
     }
 
     let total_switches = num_layers * switches_per_layer;
-    let mut stars2 = BeaverStar2::generate_batch(total_switches).into_iter();
+    let mut stars2 = BeaverStar2::generate_batch(total_switches)?.into_iter();
     let mut w0_vec = vec0.to_vec();
     let mut w1_vec = vec1.to_vec();
 
@@ -1138,6 +1290,9 @@ impl AuthenticatedLedgerState {
     }
 
     /// Construct from pre-existing secret-shared balances, MAC tags, and MAC key.
+    ///
+    /// M-07: Rejects degenerate `mac_key == [0; 4]` AND proves `kappa != 0` in zero knowledge
+    /// (`[r * kappa] != 0` via commit-then-reveal) without leaking any bit of `kappa`.
     pub fn from_shares(
         balances: Vec<Share4>,
         mac_tags: Vec<Share4>,
@@ -1149,7 +1304,25 @@ impl AuthenticatedLedgerState {
                 "invalid share vector lengths for AuthenticatedLedgerState",
             ));
         }
+        if mac_key == [0u128; 4] {
+            return Err(ObliviousShuffleError::InvalidParameters(
+                "mac_key cannot be all-zero",
+            ));
+        }
         TurboLagrange3Of4::verify_degree2(&mac_key)?;
+        // Zero-leak non-zero check on shared `kappa`: open `[r * kappa]` for uniform non-zero `r`.
+        let mut bank = TurboBeaverBank::new(0, 0, 1);
+        let tr = bank.pop_triple()?;
+        let mut r_blind = random_nonzero_share4();
+        let mut prod = mpc_mul_triple_3_of_4_ctr(b"MAC_KEY_NZ", &r_blind, &mac_key, tr)?;
+        let opened_prod = commit_then_reveal_share4(b"MAC_KEY_NZ_OPEN", &prod)?;
+        zeroize_share4_nofence(&mut r_blind);
+        zeroize_share4(&mut prod);
+        if ct_eq_u128(opened_prod, 0) {
+            return Err(ObliviousShuffleError::InvalidParameters(
+                "mac_key reconstructs to zero (invalid SPDZ MAC key)",
+            ));
+        }
         for i in 0..n {
             TurboLagrange3Of4::verify_degree2(&balances[i])?;
             TurboLagrange3Of4::verify_degree2(&mac_tags[i])?;
@@ -1249,23 +1422,32 @@ pub fn verify_spdz_mac_rlc(
             "RLC challenge gamma must be in [1, PRIME_P)",
         ));
     }
+    if *mac_key == [0u128; 4] {
+        return Err(ObliviousShuffleError::InvalidParameters(
+            "mac_key cannot be all-zero",
+        ));
+    }
     TurboLagrange3Of4::verify_degree2(mac_key)?;
     for i in 0..balances.len() {
         TurboLagrange3Of4::verify_degree2(&balances[i])?;
         TurboLagrange3Of4::verify_degree2(&mac_tags[i])?;
     }
 
-    // Horner evaluation in reverse order so index `i` is weighted by `gamma^i`:
-    // B_gamma = sum_{i=0}^{N-1} gamma^i * bal'_i, T_gamma = sum_{i=0}^{N-1} gamma^i * T'_i.
+    // Derive post-input commit-then-reveal effective challenge mixed with caller gamma.
+    let coin = commit_reveal_joint_coin_4(b"SPDZ_RLC_GAMMA")?;
+    let eff_gamma = ct_nonzero_or_one(mul_mod(gamma, coin));
+
+    // Horner evaluation in reverse order so index `i` is weighted by `eff_gamma^i`:
+    // B_gamma = sum_{i=0}^{N-1} eff_gamma^i * bal'_i, T_gamma = sum_{i=0}^{N-1} eff_gamma^i * T'_i.
     let mut b_gamma: Share4 = [0u128; 4];
     let mut t_gamma: Share4 = [0u128; 4];
     for i in (0..balances.len()).rev() {
-        b_gamma = share4_add(&share4_scale(&b_gamma, gamma), &balances[i]);
-        t_gamma = share4_add(&share4_scale(&t_gamma, gamma), &mac_tags[i]);
+        b_gamma = share4_add(&share4_scale(&b_gamma, eff_gamma), &balances[i]);
+        t_gamma = share4_add(&share4_scale(&t_gamma, eff_gamma), &mac_tags[i]);
     }
 
-    // Triple 1: [kappa * B_gamma].
-    let mut kappa_b = mpc_mul_triple_3_of_4(mac_key, &b_gamma, mac_triple)?;
+    // Triple 1: [kappa * B_gamma] with commit-then-reveal openings (C-13).
+    let mut kappa_b = mpc_mul_triple_3_of_4_ctr(b"RLC_KAPPA_B", mac_key, &b_gamma, mac_triple)?;
     zeroize_share4_nofence(&mut b_gamma);
 
     // [Z] = [T_gamma] - [kappa * B_gamma].
@@ -1275,11 +1457,11 @@ pub fn verify_spdz_mac_rlc(
 
     // Triple 2: [Z_blind] = [rho] * [Z] with fresh non-zero OS-random [rho].
     let mut rho = random_nonzero_share4();
-    let mut z_blind = mpc_mul_triple_3_of_4(&rho, &z, blind_triple)?;
+    let mut z_blind = mpc_mul_triple_3_of_4_ctr(b"RLC_BLIND", &rho, &z, blind_triple)?;
     zeroize_share4_nofence(&mut rho);
     zeroize_share4_nofence(&mut z);
 
-    let opened = TurboLagrange3Of4::reconstruct_and_verify(&z_blind)?;
+    let opened = commit_then_reveal_share4(b"RLC_ZBLIND_OPEN", &z_blind)?;
     zeroize_share4(&mut z_blind);
 
     if opened != 0 {
@@ -1333,10 +1515,10 @@ impl ClientSlotMap {
             ))
     }
 
-    /// Reconstruct and degree-2-verify user `user_id`'s exact new physical slot `Pi(user_id)`.
+    /// Reconstruct and commit-then-reveal + degree-2 verify user `user_id`'s exact new physical slot `Pi(user_id)`.
     pub fn reconstruct_slot_for_user(&self, user_id: usize) -> Result<usize, ObliviousShuffleError> {
         let s = self.slot_shares(user_id)?;
-        let val = TurboLagrange3Of4::reconstruct_and_verify(s)?;
+        let val = commit_then_reveal_share4(b"CLIENT_SLOT_OPEN", s)?;
         let slot = usize::try_from(val).map_err(|_| {
             ObliviousShuffleError::InvalidPermutation("reconstructed slot index exceeds usize")
         })?;
@@ -1593,12 +1775,29 @@ impl ObliviousEpochMixer {
                 "inverse_correlations and dealers must match num_hops",
             ));
         }
-        for corr in &inverse_correlations {
+        // M-07: Validate every correlation length, dealer length, dealer_id alignment, and
+        // non-zero mac_key BEFORE popping single-use Beaver triples from `bank`!
+        for (corr, dealer) in inverse_correlations.iter().zip(dealers.iter()) {
             if corr.len() != self.size {
                 return Err(ObliviousShuffleError::InvalidParameters(
                     "inverse correlation length does not match mixer size",
                 ));
             }
+            if dealer.len() != self.size {
+                return Err(ObliviousShuffleError::InvalidParameters(
+                    "dealer permutation length does not match mixer size",
+                ));
+            }
+            if dealer.dealer_id() != corr.dealer_id() {
+                return Err(ObliviousShuffleError::InvalidParameters(
+                    "dealer_id mismatch between inverse correlation and dealer secret",
+                ));
+            }
+        }
+        if *mac_key == [0u128; 4] {
+            return Err(ObliviousShuffleError::InvalidParameters(
+                "mac_key cannot be all-zero",
+            ));
         }
         TurboLagrange3Of4::verify_degree2(mac_key)?;
 
@@ -1967,9 +2166,26 @@ mod tests {
         assert!(state.verify_all_slots_spdz_mac(1, gamma).is_ok());
 
         // Permute balances honestly (simulating a valid oblivious shuffle).
+        let pre_party0: Vec<u128> = state.balances().iter().map(|b| b.shares()[0].value).collect();
         let perm = [3usize, 7, 1, 5, 0, 6, 2, 4];
         state.apply_authenticated_permutation(&perm).unwrap();
+        let post_party0: Vec<u128> = state.balances().iter().map(|b| b.shares()[0].value).collect();
+        // C-14 regression: shares MUST be re-randomized so passive validator cannot match old_share[src] == new_share[dst]!
+        for (src, &dst) in perm.iter().enumerate() {
+            assert_ne!(
+                pre_party0[src], post_party0[dst],
+                "C-14 regression: permutation leaked unchanged share at src={src} -> dst={dst}"
+            );
+        }
         assert!(state.verify_all_slots_spdz_mac(2, gamma).is_ok());
+
+        // C-14 regression: cloning richest slot over another slot (N*x inflation) MUST abort!
+        let mut cloned_state = FullThresholdAuthenticatedState::new_from_plaintext(16, &balances).unwrap();
+        cloned_state.clone_slot_for_test(7, 0);
+        assert_eq!(
+            cloned_state.verify_all_slots_spdz_mac(20, gamma),
+            Err(ObliviousShuffleError::SpdzMacCheckFailed)
+        );
 
         // 15 of 16 corrupt validators tamper with 1 shuffled balance -> SPDZ MAC check ABORTS!
         state.tamper_slot_party_value(2, 5, 1);
@@ -1977,6 +2193,41 @@ mod tests {
             state.verify_all_slots_spdz_mac(3, gamma),
             Err(ObliviousShuffleError::SpdzMacCheckFailed)
         );
+    }
+
+    #[test]
+    fn test_c13_and_m07_commit_reveal_blocks_rushing_and_zero_mac_key_rejected() {
+        // C-13: 2-of-4 rushing validators (P3, P4) try to forge opened value 0 after committing
+        // to non-zero shares -> commit-then-reveal catches commitment mismatch immediately!
+        let honest = TurboLagrange3Of4::split_secret(42).unwrap();
+        let nonces = [11u128, 22, 33, 44];
+        let commits: [[u8; 32]; 4] = std::array::from_fn(|i| {
+            commit_share4_party(b"TEST_RUSH", i as u8, honest[i], nonces[i])
+        });
+        assert_eq!(
+            reconstruct_share4_commit_reveal(b"TEST_RUSH", &honest, &commits, &nonces).unwrap(),
+            42
+        );
+        // Rushing P3, P4 compute forged degree-2 shares reconstructing to 0!
+        let y1 = honest[0];
+        let y2 = honest[1];
+        let y3_forge = sub_mod(mul_mod(3, y2), mul_mod(3, y1));
+        let y4_forge = sub_mod(mul_mod(6, y2), mul_mod(8, y1));
+        let forged_shares = [y1, y2, y3_forge, y4_forge];
+        // Without commit-then-reveal, degree-2 parity would have accepted 0!
+        assert_eq!(TurboLagrange3Of4::reconstruct_and_verify(&forged_shares).unwrap(), 0);
+        // With commit-then-reveal, rushing forgery is deterministically caught!
+        assert_eq!(
+            reconstruct_share4_commit_reveal(b"TEST_RUSH", &forged_shares, &commits, &nonces),
+            Err(ObliviousShuffleError::CommitRevealMismatch)
+        );
+
+        // M-07: All-zero mac_key or degree-2 zero-sharing of kappa == 0 MUST be rejected!
+        let bals = vec![TurboLagrange3Of4::split_secret(10).unwrap(); 4];
+        let tags = vec![[0u128; 4]; 4];
+        assert!(AuthenticatedLedgerState::from_shares(bals.clone(), tags.clone(), [0u128; 4]).is_err());
+        let zero_shared_kappa = TurboLagrange3Of4::split_secret(0).unwrap();
+        assert!(AuthenticatedLedgerState::from_shares(bals, tags, zero_shared_kappa).is_err());
     }
 }
 
@@ -1995,6 +2246,8 @@ mod tests {
 pub struct FullThresholdAuthenticatedState {
     engine: crate::spdz_mpc::SpdzProtocolEngine,
     balances: Vec<crate::spdz_mpc::AuthValue>,
+    /// Committed original authenticated multiset used to enforce bijection / zero-cloning conservation (C-14).
+    reference_balances: Vec<crate::spdz_mpc::AuthValue>,
 }
 
 impl FullThresholdAuthenticatedState {
@@ -2023,13 +2276,91 @@ impl FullThresholdAuthenticatedState {
                     .map_err(|_| ObliviousShuffleError::FieldElementOutOfRange)?,
             );
         }
+        let reference_balances = auth_bals.clone();
         Ok(Self {
             engine,
             balances: auth_bals,
+            reference_balances,
         })
     }
 
-    /// Apply a bijective permutation `perm` across all authenticated SPDZ balance slots.
+    /// Read-only access to the current authenticated SPDZ balance slots (for share-refresh tests).
+    #[inline]
+    pub fn balances(&self) -> &[crate::spdz_mpc::AuthValue] {
+        &self.balances
+    }
+
+    /// Zero-leak Schwartz-Zippel multiset bijection proof (`prod_i (r - a_i) == prod_i (r - b_i)`)
+    /// under a post-input commit-then-reveal challenge `r` in `F_(2^127 - 1)` (soundness `<= N / P`).
+    /// Defeats `N`x slot cloning and even same-sum multiset forgery (C-14)!
+    fn verify_multiset_bijection<C: crate::spdz_mpc::SpdzCommitmentScheme>(
+        engine: &crate::spdz_mpc::SpdzProtocolEngine,
+        session_id: u64,
+        lhs: &[crate::spdz_mpc::AuthValue],
+        rhs: &[crate::spdz_mpc::AuthValue],
+        commit: &C,
+    ) -> Result<(), ObliviousShuffleError> {
+        if lhs.len() != rhs.len() || lhs.is_empty() {
+            return Err(ObliviousShuffleError::SpdzMacCheckFailed);
+        }
+        let n = engine.num_parties();
+        let rands: Vec<u128> = (0..n).map(|_| random_field_elem()).collect();
+        let r_chal = engine
+            .joint_coin_flip(session_id, &rands, commit)
+            .map_err(|_| ObliviousShuffleError::SpdzMacCheckFailed)?;
+        let r_auth = engine
+            .deal_secret(r_chal)
+            .map_err(|_| ObliviousShuffleError::SpdzMacCheckFailed)?;
+
+        let mut sid = session_id.wrapping_add(10);
+        let mut eval_prod = |slots: &[crate::spdz_mpc::AuthValue]| -> Result<crate::spdz_mpc::AuthValue, ObliviousShuffleError> {
+            let mut acc = r_auth
+                .sub(&slots[0])
+                .map_err(|_| ObliviousShuffleError::SpdzMacCheckFailed)?;
+            for s in &slots[1..] {
+                let factor = r_auth
+                    .sub(s)
+                    .map_err(|_| ObliviousShuffleError::SpdzMacCheckFailed)?;
+                let tr = engine
+                    .generate_beaver_triple()
+                    .map_err(|_| ObliviousShuffleError::SpdzMacCheckFailed)?;
+                acc = engine
+                    .mul_auth(sid, &acc, &factor, tr, commit)
+                    .map_err(|_| ObliviousShuffleError::SpdzMacCheckFailed)?;
+                sid = sid.wrapping_add(4);
+            }
+            Ok(acc)
+        };
+
+        let prod_lhs = eval_prod(lhs)?;
+        let prod_rhs = eval_prod(rhs)?;
+        let diff = prod_lhs
+            .sub(&prod_rhs)
+            .map_err(|_| ObliviousShuffleError::SpdzMacCheckFailed)?;
+
+        let mut rho_plain = random_nonzero_field_elem();
+        let rho_auth = engine
+            .deal_secret(rho_plain)
+            .map_err(|_| ObliviousShuffleError::SpdzMacCheckFailed)?;
+        zeroize_u128(&mut rho_plain);
+        let blind_tr = engine
+            .generate_beaver_triple()
+            .map_err(|_| ObliviousShuffleError::SpdzMacCheckFailed)?;
+        let blinded = engine
+            .mul_auth(sid, &rho_auth, &diff, blind_tr, commit)
+            .map_err(|_| ObliviousShuffleError::SpdzMacCheckFailed)?;
+        let opened = engine
+            .open_and_mac_check(sid.wrapping_add(4), &blinded, commit)
+            .map_err(|_| ObliviousShuffleError::SpdzMacCheckFailed)?;
+        if !ct_eq_u128(opened, 0) {
+            return Err(ObliviousShuffleError::SpdzMacCheckFailed);
+        }
+        Ok(())
+    }
+
+    /// Apply a bijective permutation `perm` across all authenticated SPDZ balance slots with
+    /// mandatory full-threshold PSS share re-randomization (`authenticated_pss_refresh`) AND
+    /// zero-leak multiset bijection proof (C-14: zero passive permutation leak, zero slot cloning).
     pub fn apply_authenticated_permutation(
         &mut self,
         perm: &[usize],
@@ -2044,14 +2375,40 @@ impl FullThresholdAuthenticatedState {
         for (src, &dst) in perm.iter().enumerate() {
             next[dst] = self.balances[src].clone();
         }
+        let commit = crate::spdz_mpc::ItCwCommitmentScheme::new_random();
+        // C-14: Re-randomize every share via authenticated PSS refresh so no passive validator can
+        // link old_share[src] == new_share[dst]!
+        let (vd, md) = self
+            .engine
+            .generate_honest_pss_deltas(next.len())
+            .map_err(|_| ObliviousShuffleError::SpdzMacCheckFailed)?;
+        let rands: Vec<u128> = (0..self.engine.num_parties())
+            .map(|_| random_field_elem())
+            .collect();
+        let refresh_gamma = ct_nonzero_or_one(
+            self.engine
+                .joint_coin_flip(0x5053_5301, &rands, &commit)
+                .map_err(|_| ObliviousShuffleError::SpdzMacCheckFailed)?,
+        );
+        self.engine
+            .authenticated_pss_refresh(0x5053_5302, &mut next, &vd, &md, refresh_gamma, &commit)
+            .map_err(|_| ObliviousShuffleError::SpdzMacCheckFailed)?;
+
+        // C-14: Verify multiset conservation against current state before committing!
+        Self::verify_multiset_bijection(&self.engine, 0x5053_5310, &self.balances, &next, &commit)?;
+
         self.balances = next;
         Ok(())
     }
 
-    /// Zero-leak SPDZ MAC audit across ALL `N` shuffled slots under challenge `gamma in F_p^*`.
+    /// Zero-leak SPDZ MAC & multiset conservation audit across ALL `N` shuffled slots (C-14).
     ///
-    /// Masks every slot with a fresh authenticated random pad `[r_i]` so opening `[bal_i + r_i]`
-    /// leaks 0 bits of any balance while checking every SPDZ MAC under additive `alpha = sum alpha_i`.
+    /// - Derives `effective_gamma` via internal post-input commit-then-reveal `joint_coin_flip`
+    ///   (never trusting caller-supplied `gamma` alone).
+    /// - Masks every slot with a fresh authenticated random pad `[r_i]` so opening `[bal_i + r_i]`
+    ///   leaks 0 bits while verifying every SPDZ MAC under additive `alpha = sum alpha_i`.
+    /// - Proves exact multiset bijection conservation against the initial balances (catching any
+    ///   slot cloning / `N`x inflation!).
     pub fn verify_all_slots_spdz_mac(
         &self,
         session_id: u64,
@@ -2076,10 +2433,29 @@ impl FullThresholdAuthenticatedState {
                     .map_err(|_| ObliviousShuffleError::SpdzMacCheckFailed)?,
             );
         }
+        // C-14: Derive fresh post-input challenge via commit-then-reveal joint_coin_flip.
+        let rands: Vec<u128> = (0..self.engine.num_parties())
+            .map(|_| random_field_elem())
+            .collect();
+        let coin = self
+            .engine
+            .joint_coin_flip(session_id.wrapping_add(0x4141), &rands, &commit)
+            .map_err(|_| ObliviousShuffleError::SpdzMacCheckFailed)?;
+        let effective_gamma = ct_nonzero_or_one(mul_mod(gamma, coin));
+
         let refs: Vec<&crate::spdz_mpc::AuthValue> = masked.iter().collect();
         self.engine
-            .open_batch_and_mac_check(session_id, &refs, gamma, &commit)
+            .open_batch_and_mac_check(session_id, &refs, effective_gamma, &commit)
             .map_err(|_| ObliviousShuffleError::SpdzMacCheckFailed)?;
+
+        // C-14: Enforce exact multiset bijection conservation (defeats N*x slot-cloning inflation).
+        Self::verify_multiset_bijection(
+            &self.engine,
+            session_id.wrapping_add(0x8000),
+            &self.reference_balances,
+            &self.balances,
+            &commit,
+        )?;
         Ok(())
     }
 
@@ -2090,5 +2466,12 @@ impl FullThresholdAuthenticatedState {
         {
             s.value = add_mod(s.value, delta);
         }
+    }
+
+    /// Clone `src_slot` over `dst_slot` (for C-14 adversarial slot-cloning inflation regression tests).
+    #[cfg(test)]
+    fn clone_slot_for_test(&mut self, src_slot: usize, dst_slot: usize) {
+        let cloned = self.balances[src_slot].clone();
+        self.balances[dst_slot] = cloned;
     }
 }

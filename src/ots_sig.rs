@@ -1474,6 +1474,17 @@ impl SignedTx {
 
         match &self.auth {
             TxAuthProof::ItUss { sig } => {
+                // C-08: Reject pre-first-spend HybridDual -> ItUss downgrade whenever the on-chain
+                // SpentLeafRegistry already records OTS activity for this account (e.g., an
+                // OTS-authenticated USS enrollment leaf), forcing HybridDual dual-auth!
+                if let Some(ref reg) = leaf_registry
+                    && reg.min_unused_leaf(&self.tx.sender) > 0
+                {
+                    return Err(OtsError::AuthTierDowngrade {
+                        required: AuthTier::HybridDual,
+                        provided: AuthTier::ItUss,
+                    });
+                }
                 let store = uss_store.ok_or(OtsError::VerifierShareRequired)?;
                 let limbs = self.tx.to_uss_limbs_for_tier(sig.slot_id, AuthTier::ItUss);
                 store.verify_and_burn(*self.tx.sender.as_bytes(), &limbs, sig)?;
@@ -1953,6 +1964,27 @@ pub fn uss_share_enrollment_message(verifier_x: u64, share_bytes: &[u8]) -> Vec<
     out.extend_from_slice(&verifier_x.to_be_bytes());
     out.extend_from_slice(share_bytes);
     out
+}
+
+/// Verify an owner's `TxDomain::KeyRotate` WOTS+ authorization proof for enrolling a Pure-IT
+/// [`crate::uss_it::UssVerifierShare`], burn the enrollment OTS leaf in `leaf_registry`, and
+/// immediately pin `AuthTier::HybridDual` for the account (closing C-08 pre-first-spend
+/// `HybridDual -> ItUss` downgrade).
+pub fn verify_and_record_uss_share_enrollment(
+    owner_pubkey: &OtsPublicKey,
+    owner_sig: &OtsSignature,
+    chain_id: u64,
+    verifier_x: u64,
+    share_bytes: &[u8],
+    leaf_registry: &mut SpentLeafRegistry,
+) -> Result<VernamAddress, OtsError> {
+    let msg = uss_share_enrollment_message(verifier_x, share_bytes);
+    verify_ots_signature(owner_pubkey, TxDomain::KeyRotate, chain_id, &msg, owner_sig)?;
+    let sender = owner_pubkey.address();
+    let enroll_digest = sha3_256(&msg);
+    leaf_registry.mark_spent(sender, owner_sig.leaf_index, enroll_digest)?;
+    leaf_registry.set_required_auth_tier(sender, AuthTier::HybridDual);
+    Ok(sender)
 }
 
 #[cfg(test)]
@@ -2485,6 +2517,73 @@ mod tests {
         assert!(matches!(
             signed_hybrid.verify_full(Network::Mainnet.chain_id(), 10, None, Some(&mut reloaded)),
             Err(OtsError::VerifierShareRequired)
+        ));
+    }
+
+    #[test]
+    fn test_c08_hybrid_dual_to_it_uss_pre_first_spend_downgrade_blocked() {
+        let seed = OtsSecretSeed::from_master_seed(&[0xC8u8; 32]);
+        let tree = OtsMerkleTree::from_seed(&seed, seed.derive_pub_seed(), 4).unwrap();
+        let sender = tree.address();
+        let recipient = crate::address::VernamAddress([0x77u8; 32]);
+        let chain_id = Network::Mainnet.chain_id();
+
+        let params = UssParams::full_dishonest_majority(4).unwrap();
+        let slot = UssSigningSlot::generate(0, params).unwrap();
+        let v_shares = slot.derive_all_verifier_shares().unwrap();
+        let mut uss_store = UssVerifierKeyStore::new(v_shares[0].verifier_x).unwrap();
+        uss_store
+            .install_share(*sender.as_bytes(), v_shares[0].clone())
+            .unwrap();
+
+        // Owner signs USS share enrollment using OTS leaf #0 (0 spends so far!).
+        let enroll_msg = uss_share_enrollment_message(v_shares[0].verifier_x, &v_shares[0].to_bytes());
+        let enroll_sig = tree
+            .sign_leaf_raw(&seed, 0, TxDomain::KeyRotate, chain_id, &enroll_msg)
+            .unwrap();
+
+        // Case 1: verify_and_record_uss_share_enrollment pins HybridDual on enrollment.
+        let mut reg = SpentLeafRegistry::default();
+        verify_and_record_uss_share_enrollment(
+            &tree.public_key(),
+            &enroll_sig,
+            chain_id,
+            v_shares[0].verifier_x,
+            &v_shares[0].to_bytes(),
+            &mut reg,
+        )
+        .expect("enrollment verification succeeds");
+        assert_eq!(reg.required_auth_tier(&sender), Some(AuthTier::HybridDual));
+
+        // Attacker steals USS slot 0 and tries an ItUss-only downgrade tx BEFORE first spend!
+        let tx = UnsignedTx::express(Network::Mainnet, sender, recipient, 1_000, 10, 0, 0);
+        let limbs = tx.to_uss_limbs_for_tier(0, AuthTier::ItUss);
+        let uss_sig = slot.sign_and_consume(&limbs);
+        let forged_it_uss = SignedTx {
+            tx: tx.clone(),
+            auth: TxAuthProof::ItUss { sig: uss_sig.clone() },
+        };
+        assert!(matches!(
+            forged_it_uss.verify_full(chain_id, 1, Some(&mut uss_store), Some(&mut reg)),
+            Err(OtsError::AuthTierDowngrade {
+                required: AuthTier::HybridDual,
+                provided: AuthTier::ItUss,
+            })
+        ));
+
+        // Case 2: Even if required_auth_tier was NOT explicitly set yet, ANY OTS leaf activity
+        // recorded in SpentLeafRegistry (`min_unused_leaf > 0`) MUST block ItUss downgrade!
+        let mut reg_leaf_only = SpentLeafRegistry::default();
+        reg_leaf_only
+            .mark_spent(sender, 0, sha3_256(&enroll_msg))
+            .unwrap();
+        assert_eq!(reg_leaf_only.required_auth_tier(&sender), None);
+        assert!(matches!(
+            forged_it_uss.verify_full(chain_id, 1, Some(&mut uss_store), Some(&mut reg_leaf_only)),
+            Err(OtsError::AuthTierDowngrade {
+                required: AuthTier::HybridDual,
+                provided: AuthTier::ItUss,
+            })
         ));
     }
 }

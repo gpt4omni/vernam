@@ -616,12 +616,37 @@ impl SpdzSimdBatchVerifier {
             ));
         }
 
-        let x_rlc = rlc_packed_8x(&batch.opened_chunks, gamma);
+        // H-10: Sample a post-input commit-then-reveal joint coin flip across all N parties so no
+        // 1-of-N adversary knowing caller `gamma` in advance can craft canceling errors!
+        let coin_sid = session_id
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .wrapping_add(0x73);
+        let mut coin_commits = Vec::with_capacity(n);
+        let mut coin_openings = Vec::with_capacity(n);
+        for i in 0..n {
+            let r_i = random_field_elem();
+            let (c, o) = commit_scheme.commit(coin_sid, i as u16, r_i);
+            coin_commits.push(c);
+            coin_openings.push(o);
+        }
+        let mut coin = 0u128;
+        for i in 0..n {
+            let r_i = commit_scheme.verify_opening(
+                coin_sid,
+                i as u16,
+                &coin_commits[i],
+                &coin_openings[i],
+            )?;
+            coin = add_mod(coin, r_i);
+        }
+        let effective_gamma = crate::ct_hardening::ct_nonzero_or_one(mul_mod(gamma, coin));
+
+        let x_rlc = rlc_packed_8x(&batch.opened_chunks, effective_gamma);
 
         let mut commits = Vec::with_capacity(n);
         let mut openings = Vec::with_capacity(n);
         for i in 0..n {
-            let m_rlc_i = rlc_packed_8x(&batch.party_mac_chunks[i], gamma);
+            let m_rlc_i = rlc_packed_8x(&batch.party_mac_chunks[i], effective_gamma);
             let sigma_i = sub_mod(m_rlc_i, mul_mod(self.party_alphas[i], x_rlc));
             let (c, o) = commit_scheme.commit(session_id, i as u16, sigma_i);
             commits.push(c);
@@ -964,11 +989,17 @@ impl AntiMevDarkPoolBatch {
         let k = self.price_grid.len();
 
         // Helper: generate and sacrifice-verify a Beaver multiplication triple against a malicious
-        // dealer before consuming it (closing M-11).
+        // dealer using a post-input commit-then-reveal joint coin flip before consuming it (H-10).
         let sacrificed_triple = |ss: &mut u64| -> Result<crate::spdz_mpc::AuthBeaverTriple, SpdzError> {
             let p = engine.generate_beaver_triple()?;
             let s = engine.generate_beaver_triple()?;
-            let t = random_nonzero_field_elem();
+            let rands: Vec<u128> = (0..engine.num_parties())
+                .map(|_| random_field_elem())
+                .collect();
+            let t = crate::ct_hardening::ct_nonzero_or_one(
+                engine.joint_coin_flip(*ss, &rands, commit_scheme)?,
+            );
+            *ss = ss.wrapping_add(1);
             let verified = engine.sacrifice_verify_triple(*ss, p, s, t, commit_scheme)?;
             *ss = ss.wrapping_add(4);
             Ok(verified)
@@ -1127,8 +1158,8 @@ impl AntiMevDarkPoolBatch {
                 .into());
             }
         }
-        // M-11: Mark sealed ONLY AFTER all submitted blind orders pass SPDZ validation!
-        self.sealed = true;
+        // M-06: Defer `self.sealed = true` until immediately before returning `Ok(...)` so any
+        // 1-validator tamper abort in Steps 2/4 never permanently bricks the batch!
 
         // 1. Homomorphically sum all orders' buy demand and sell supply per price level inside SPDZ.
         let mut agg_buy: Vec<AuthValue> = (0..k)
@@ -1185,6 +1216,7 @@ impl AntiMevDarkPoolBatch {
 
         let clearing_price = self.price_grid[best_lvl];
         if best_vol == 0 {
+            self.sealed = true;
             return Ok(DarkPoolSettlement {
                 batch_id: self.batch_id,
                 clearing_level: best_lvl,
@@ -1195,13 +1227,31 @@ impl AntiMevDarkPoolBatch {
         }
 
         // 4. Open ONLY the orders' shares at `best_lvl` (verifying all openings in ONE SIMD MAC
-        //    check) and allocate fills deterministically by sorted `trader_id` (100% order-
-        //    submission-independent -> 0 MEV!).
+        //    check BEFORE branching on opened bounds, closing M-06) and allocate fills
+        //    deterministically by sorted `trader_id` (100% order-submission-independent -> 0 MEV!).
         let mut fill_queue = PipelinedSpdzMacQueue::new(engine.num_parties());
-        let mut raw_orders: Vec<([u8; 32], u64, u64)> = Vec::with_capacity(self.orders.len());
+        let mut raw_orders_u128: Vec<([u8; 32], u128, u128)> = Vec::with_capacity(self.orders.len());
         for ord in &self.orders {
             let bq = fill_queue.enqueue(&ord.buy_demand_curve[best_lvl])?;
             let sq = fill_queue.enqueue(&ord.sell_supply_curve[best_lvl])?;
+            raw_orders_u128.push((ord.trader_id, bq, sq));
+        }
+
+        // Sample a fresh post-opening `gamma2` via commit-then-reveal `joint_coin_flip`
+        // AFTER all Step-4 order openings are fixed.
+        let party_rands_2: Vec<u128> = (0..engine.num_parties())
+            .map(|_| random_field_elem())
+            .collect();
+        let gamma2 = engine.joint_coin_flip(
+            session_id.wrapping_add(2),
+            &party_rands_2,
+            commit_scheme,
+        )?;
+        fill_queue.flush_and_verify(session_id.wrapping_add(3), &verifier, gamma2, commit_scheme)?;
+
+        // M-06: Validate bounds strictly AFTER `flush_and_verify` confirms MAC authenticity!
+        let mut raw_orders: Vec<([u8; 32], u64, u64)> = Vec::with_capacity(raw_orders_u128.len());
+        for (trader_id, bq, sq) in raw_orders_u128 {
             if bq > u64::MAX as u128 || sq > u64::MAX as u128 || (bq > 0 && sq > 0) {
                 return Err(BlameCertificate::new(
                     session_id,
@@ -1212,21 +1262,8 @@ impl AntiMevDarkPoolBatch {
                 )
                 .into());
             }
-            raw_orders.push((ord.trader_id, bq as u64, sq as u64));
+            raw_orders.push((trader_id, bq as u64, sq as u64));
         }
-
-        // C-06: Sample a fresh post-opening `gamma2` via commit-then-reveal `joint_coin_flip`
-        // AFTER all Step-4 order openings are fixed so no single validator can run LLL against
-        // a known deterministic `gamma^2`!
-        let party_rands_2: Vec<u128> = (0..engine.num_parties())
-            .map(|_| random_field_elem())
-            .collect();
-        let gamma2 = engine.joint_coin_flip(
-            session_id.wrapping_add(2),
-            &party_rands_2,
-            commit_scheme,
-        )?;
-        fill_queue.flush_and_verify(session_id.wrapping_add(3), &verifier, gamma2, commit_scheme)?;
 
         // C-06: Verify exact sum equality between individual opened orders at `best_lvl` and
         // the aggregate curves opened in Step 2 (eliminating any cross-step opening discrepancy).
@@ -1347,6 +1384,7 @@ impl AntiMevDarkPoolBatch {
             ));
         }
 
+        self.sealed = true;
         Ok(DarkPoolSettlement {
             batch_id: self.batch_id,
             clearing_level: best_lvl,

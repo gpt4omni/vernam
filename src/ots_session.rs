@@ -40,6 +40,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::Path;
 
 use crate::address::VernamAddress;
 use crate::field::{
@@ -48,7 +51,8 @@ use crate::field::{
 };
 use crate::keccak::{Sha3_256, ct_eq_32, sha3_256_domain};
 use crate::ots_sig::{
-    OTS_PUBKEY_BYTES, OtsError, OtsPublicKey, OtsSignature, TxDomain, verify_ots_signature,
+    OTS_PUBKEY_BYTES, OtsError, OtsPublicKey, OtsSignature, TxDomain, UNSIGNED_TX_SIGNING_BYTES,
+    UnsignedTx, verify_ots_signature,
 };
 use crate::ots_wal::OtsKeystoreWal;
 
@@ -69,8 +73,9 @@ pub const IMPLICIT_SEQ_TX_WIRE_BYTES: usize = 16;
 /// Maximum amount encodable in a 56-bit compact fast-path amount field (`2^56 - 1 > 21M VRNM`).
 pub const MAX_COMPACT_AMOUNT: u64 = (1u64 << 56) - 1;
 
-/// Hard size cap for compact fraud proof bytes (`<= 3.5 KB`, fitting inside `4 KB` `UniversalFraudCert`).
-pub const MAX_COMPACT_FRAUD_PROOF_BYTES: usize = 3_500;
+/// Hard size cap for compact fraud proof bytes (`<= 3,950 B`, fitting inside `4,096 B`
+/// `UniversalFraudCert` even for cold wallet tree heights up to `H = 20` and `138 B` `UnsignedTx`, C-10).
+pub const MAX_COMPACT_FRAUD_PROOF_BYTES: usize = 3_950;
 
 /// Errors produced by session delegation, Mode A/B batch folding, bisection, or fraud tracking.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -287,11 +292,13 @@ pub struct SessionDelegationCert {
 
 impl SessionDelegationCert {
     /// Sign a [`SessionDelegationHeader`] offline on an air-gapped [`OtsKeystoreWal`],
-    /// enforcing keystore `chain_id` binding (L-01) and permanently WAL-burning one OTS leaf
-    /// under `TxDomain::KeyRotate`.
+    /// enforcing keystore `chain_id` binding (L-01) and `min_onchain_leaf` backup-restore guard
+    /// (H-22), permanently WAL-burning one regular OTS leaf while preserving the reserved emergency
+    /// `KeyRotate` leaf.
     pub fn sign_offline(
         ks: &mut OtsKeystoreWal,
         header: SessionDelegationHeader,
+        min_onchain_leaf: Option<u32>,
     ) -> Result<Self, SessionError> {
         if ks.address() != header.owner_address {
             return Err(SessionError::InvalidParameters(
@@ -307,8 +314,12 @@ impl SessionDelegationCert {
             });
         }
         let msg = header.signing_bytes();
-        let owner_sig =
-            ks.sign_message_crash_safe(TxDomain::KeyRotate, header.chain_id, &msg)?;
+        let owner_sig = ks.sign_message_crash_safe_with_min_leaf(
+            TxDomain::KeyRotate,
+            header.chain_id,
+            &msg,
+            min_onchain_leaf,
+        )?;
         Ok(Self {
             header,
             owner_pubkey: ks.public_key(),
@@ -397,42 +408,62 @@ impl SessionDelegationCert {
 // 2. Delegation Spend-Cap / Epoch-Expiry Breach Fraud Proof (<= 3.5 KB)
 // ============================================================================
 
-/// Compact 128-bit (`n = 16 B`, `w = 16`) Winternitz WOTS+ parameters for hot-session spend
-/// authentication committed by `SessionDelegationHeader.session_key_root` (closing H-03).
+/// Randomized 128-bit (`n = 16 B`, `w = 16`) Winternitz WOTS+ parameters for hot-session spend
+/// authentication committed by `SessionDelegationHeader.session_key_root` (H-03 + H-20).
+///
+/// Binds a 256-bit per-tree `pub_seed` and `parent_idx` into every chain/Merkle hash (blocking
+/// multi-target precomputation) and mixes a fresh 128-bit per-signature `sig_rand` into
+/// `hot_sess_spend_msg16` (blocking chosen-message birthday collisions).
 const HOT_SESS_WOTS_LEN: usize = 35;
 const HOT_SESS_OTS_HEIGHT: usize = 6; // 64 hot leaves per compact session tree
 const HOT_SESS_OTS_LEAVES: usize = 1 << HOT_SESS_OTS_HEIGHT;
-const HOT_SESS_SIG_BYTES: usize = 2 + HOT_SESS_WOTS_LEN * 16 + HOT_SESS_OTS_HEIGHT * 16; // 658 B
+const HOT_SESS_SIG_BYTES: usize = 2 + 32 + 16 + HOT_SESS_WOTS_LEN * 16 + HOT_SESS_OTS_HEIGHT * 16; // 706 B
+const HOT_SESS_WAL_MAGIC: &[u8; 8] = b"VRNMHSW1";
+const HOT_SESS_WAL_HEADER_LEN: usize = 8 + 32 + 32 + 32; // magic + seed + pub_seed + header_mac = 104 B
+const HOT_SESS_WAL_REC_LEN: usize = 8 + 2 + 16 + 32; // seq + leaf + sig_rand + rec_mac = 58 B
 
 #[inline]
-fn hot_sess_chain_step(leaf_idx: u16, chain_idx: u8, step: u8, val: &[u8; 16]) -> [u8; 16] {
-    let mut pre = [0u8; 2 + 1 + 1 + 16];
-    pre[0..2].copy_from_slice(&leaf_idx.to_le_bytes());
-    pre[2] = chain_idx;
-    pre[3] = step;
-    pre[4..20].copy_from_slice(val);
-    let d = sha3_256_domain(b"VRNM_HOTSESS_WOTS_F", &pre);
-    let mut out = [0u8; 16];
-    out.copy_from_slice(&d[0..16]);
-    out
-}
-
-#[inline]
-fn hot_sess_sk_elem(seed: &[u8; 32], leaf_idx: u16, chain_idx: u8) -> [u8; 16] {
-    let mut pre = [0u8; 32 + 2 + 1];
-    pre[0..32].copy_from_slice(seed);
+fn hot_sess_chain_step(
+    pub_seed: &[u8; 32],
+    leaf_idx: u16,
+    chain_idx: u8,
+    step: u8,
+    val: &[u8; 16],
+) -> [u8; 16] {
+    let mut pre = [0u8; 32 + 2 + 1 + 1 + 16];
+    pre[0..32].copy_from_slice(pub_seed);
     pre[32..34].copy_from_slice(&leaf_idx.to_le_bytes());
     pre[34] = chain_idx;
-    let d = sha3_256_domain(b"VRNM_HOTSESS_WOTS_SK", &pre);
+    pre[35] = step;
+    pre[36..52].copy_from_slice(val);
+    let d = sha3_256_domain(b"VRNM_HOTSESS_WOTS_F_V2", &pre);
     let mut out = [0u8; 16];
     out.copy_from_slice(&d[0..16]);
     out
 }
 
 #[inline]
-fn hot_sess_leaf_pk(leaf_idx: u16, endpoints: &[[u8; 16]; HOT_SESS_WOTS_LEN]) -> [u8; 16] {
+fn hot_sess_sk_elem(seed: &[u8; 32], pub_seed: &[u8; 32], leaf_idx: u16, chain_idx: u8) -> [u8; 16] {
+    let mut pre = [0u8; 32 + 32 + 2 + 1];
+    pre[0..32].copy_from_slice(seed);
+    pre[32..64].copy_from_slice(pub_seed);
+    pre[64..66].copy_from_slice(&leaf_idx.to_le_bytes());
+    pre[66] = chain_idx;
+    let d = sha3_256_domain(b"VRNM_HOTSESS_WOTS_SK_V2", &pre);
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&d[0..16]);
+    out
+}
+
+#[inline]
+fn hot_sess_leaf_pk(
+    pub_seed: &[u8; 32],
+    leaf_idx: u16,
+    endpoints: &[[u8; 16]; HOT_SESS_WOTS_LEN],
+) -> [u8; 16] {
     let mut h = Sha3_256::new();
-    h.update(b"VRNM_HOTSESS_WOTS_PK");
+    h.update(b"VRNM_HOTSESS_WOTS_PK_V2");
+    h.update(pub_seed);
     h.update(&leaf_idx.to_le_bytes());
     for ep in endpoints {
         h.update(ep);
@@ -444,12 +475,20 @@ fn hot_sess_leaf_pk(leaf_idx: u16, endpoints: &[[u8; 16]; HOT_SESS_WOTS_LEN]) ->
 }
 
 #[inline]
-fn hot_sess_merkle_parent(level: u8, left: &[u8; 16], right: &[u8; 16]) -> [u8; 16] {
-    let mut pre = [0u8; 1 + 16 + 16];
-    pre[0] = level;
-    pre[1..17].copy_from_slice(left);
-    pre[17..33].copy_from_slice(right);
-    let d = sha3_256_domain(b"VRNM_HOTSESS_MT_NODE", &pre);
+fn hot_sess_merkle_parent(
+    pub_seed: &[u8; 32],
+    level: u8,
+    parent_idx: u16,
+    left: &[u8; 16],
+    right: &[u8; 16],
+) -> [u8; 16] {
+    let mut pre = [0u8; 32 + 1 + 2 + 16 + 16];
+    pre[0..32].copy_from_slice(pub_seed);
+    pre[32] = level;
+    pre[33..35].copy_from_slice(&parent_idx.to_le_bytes());
+    pre[35..51].copy_from_slice(left);
+    pre[51..67].copy_from_slice(right);
+    let d = sha3_256_domain(b"VRNM_HOTSESS_MT_NODE_V2", &pre);
     let mut out = [0u8; 16];
     out.copy_from_slice(&d[0..16]);
     out
@@ -473,12 +512,18 @@ fn hot_sess_nibbles(msg16: &[u8; 16]) -> [u8; HOT_SESS_WOTS_LEN] {
 }
 
 #[inline]
-fn hot_sess_root_commitment(root_16: &[u8; 16]) -> [u8; 32] {
-    sha3_256_domain(b"VRNM_HOT_SESS_ROOT_V1", root_16)
+fn hot_sess_root_commitment(pub_seed: &[u8; 32], root_16: &[u8; 16]) -> [u8; 32] {
+    let mut pre = [0u8; 48];
+    pre[0..32].copy_from_slice(pub_seed);
+    pre[32..48].copy_from_slice(root_16);
+    sha3_256_domain(b"VRNM_HOT_SESS_ROOT_V2", &pre)
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn hot_sess_spend_msg16(
+    pub_seed: &[u8; 32],
+    sig_rand: &[u8; 16],
     cert_id: &[u8; 32],
     lane: SessionLane,
     shard_id: u16,
@@ -489,7 +534,9 @@ fn hot_sess_spend_msg16(
 ) -> [u8; 16] {
     let tx_digest = sha3_256_domain(b"VRNM_HOTSESS_TX_V1", tx_bytes);
     let mut h = Sha3_256::new();
-    h.update(b"VRNM_HOTSESS_SPEND_V1");
+    h.update(b"VRNM_HOTSESS_SPEND_V2");
+    h.update(pub_seed);
+    h.update(sig_rand);
     h.update(cert_id);
     h.update(&[lane.to_u8()]);
     h.update(&shard_id.to_be_bytes());
@@ -503,12 +550,51 @@ fn hot_sess_spend_msg16(
     out
 }
 
-/// Compact 128-bit WOTS+ Merkle signature emitted by the delegated hot session key committed in
-/// `SessionDelegationHeader.session_key_root`, cryptographically binding `(cert_id, lane,
-/// shard_id, epoch, amount, seq, offending_tx_bytes)` (closing H-03).
+fn hot_sess_wal_mac_key(seed: &[u8; 32], pub_seed: &[u8; 32]) -> [u8; 32] {
+    let mut pre = [0u8; 64];
+    pre[0..32].copy_from_slice(seed);
+    pre[32..64].copy_from_slice(pub_seed);
+    sha3_256_domain(b"VRNM_HOTSESS_WAL_MACKEY_V1", &pre)
+}
+
+fn hot_sess_wal_header_mac(mac_key: &[u8; 32], header_prefix: &[u8]) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(b"VRNM_HOTSESS_WAL_HDR_V1");
+    h.update(mac_key);
+    h.update(header_prefix);
+    h.finalize()
+}
+
+fn hot_sess_wal_rec_mac(mac_key: &[u8; 32], seq: u64, leaf: u16, sig_rand: &[u8; 16]) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(b"VRNM_HOTSESS_WAL_REC_V1");
+    h.update(mac_key);
+    h.update(&seq.to_be_bytes());
+    h.update(&leaf.to_le_bytes());
+    h.update(sig_rand);
+    h.finalize()
+}
+
+struct HotSessionWal {
+    file: File,
+    mac_key: [u8; 32],
+    next_seq: u64,
+}
+
+impl Drop for HotSessionWal {
+    fn drop(&mut self) {
+        zeroize_slice(&mut self.mac_key);
+    }
+}
+
+/// Randomized 128-bit WOTS+ Merkle signature emitted by the delegated hot session key committed in
+/// `SessionDelegationHeader.session_key_root`, binding `(pub_seed, sig_rand, cert_id, lane,
+/// shard_id, epoch, amount, seq, offending_tx_bytes)` (closing H-03 & H-20).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct HotSessionSpendSig {
     pub leaf_index: u16,
+    pub pub_seed: [u8; 32],
+    pub sig_rand: [u8; 16],
     pub wots_sig: [[u8; 16]; HOT_SESS_WOTS_LEN],
     pub merkle_path: [[u8; 16]; HOT_SESS_OTS_HEIGHT],
 }
@@ -538,33 +624,46 @@ impl HotSessionSpendSig {
         if (self.leaf_index as usize) >= HOT_SESS_OTS_LEAVES || tx_bytes.is_empty() {
             return false;
         }
-        let msg16 = hot_sess_spend_msg16(cert_id, lane, shard_id, epoch, amount, seq, tx_bytes);
+        let msg16 = hot_sess_spend_msg16(
+            &self.pub_seed,
+            &self.sig_rand,
+            cert_id,
+            lane,
+            shard_id,
+            epoch,
+            amount,
+            seq,
+            tx_bytes,
+        );
         let nibbles = hot_sess_nibbles(&msg16);
         let mut endpoints = [[0u8; 16]; HOT_SESS_WOTS_LEN];
         for c in 0..HOT_SESS_WOTS_LEN {
             let mut cur = self.wots_sig[c];
             let start = nibbles[c];
             for step in start..15 {
-                cur = hot_sess_chain_step(self.leaf_index, c as u8, step, &cur);
+                cur = hot_sess_chain_step(&self.pub_seed, self.leaf_index, c as u8, step, &cur);
             }
             endpoints[c] = cur;
         }
-        let mut node = hot_sess_leaf_pk(self.leaf_index, &endpoints);
+        let mut node = hot_sess_leaf_pk(&self.pub_seed, self.leaf_index, &endpoints);
         let mut idx = self.leaf_index as usize;
         for (level, sib) in self.merkle_path.iter().enumerate() {
+            let parent_idx = (idx >> 1) as u16;
             node = if (idx & 1) == 0 {
-                hot_sess_merkle_parent(level as u8, &node, sib)
+                hot_sess_merkle_parent(&self.pub_seed, level as u8, parent_idx, &node, sib)
             } else {
-                hot_sess_merkle_parent(level as u8, sib, &node)
+                hot_sess_merkle_parent(&self.pub_seed, level as u8, parent_idx, sib, &node)
             };
             idx >>= 1;
         }
-        let derived_root = hot_sess_root_commitment(&node);
+        let derived_root = hot_sess_root_commitment(&self.pub_seed, &node);
         ct_eq_32(&derived_root, expected_session_key_root)
     }
 
     fn encode_into(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.leaf_index.to_le_bytes());
+        out.extend_from_slice(&self.pub_seed);
+        out.extend_from_slice(&self.sig_rand);
         for s in &self.wots_sig {
             out.extend_from_slice(s);
         }
@@ -580,6 +679,12 @@ impl HotSessionSpendSig {
         let mut off = 0usize;
         let leaf_index = u16::from_le_bytes(bytes[off..off + 2].try_into().ok()?);
         off += 2;
+        let mut pub_seed = [0u8; 32];
+        pub_seed.copy_from_slice(&bytes[off..off + 32]);
+        off += 32;
+        let mut sig_rand = [0u8; 16];
+        sig_rand.copy_from_slice(&bytes[off..off + 16]);
+        off += 16;
         let mut wots_sig = [[0u8; 16]; HOT_SESS_WOTS_LEN];
         for slot in &mut wots_sig {
             slot.copy_from_slice(&bytes[off..off + 16]);
@@ -592,67 +697,211 @@ impl HotSessionSpendSig {
         }
         Some(Self {
             leaf_index,
+            pub_seed,
+            sig_rand,
             wots_sig,
             merkle_path,
         })
     }
 }
 
-/// Delegated hot-session WOTS+ Merkle signer committed into `SessionDelegationHeader.session_key_root`.
+/// Delegated hot-session WOTS+ Merkle signer committed into `SessionDelegationHeader.session_key_root`
+/// with randomized `pub_seed`/`sig_rand` and crash-safe burn-before-sign WAL support (H-20).
 pub struct HotSessionOtsTree {
     seed: [u8; 32],
+    pub_seed: [u8; 32],
     layers: Vec<Vec<[u8; 16]>>,
     next_leaf: u16,
+    wal: Option<HotSessionWal>,
 }
 
 impl HotSessionOtsTree {
-    /// Generate a fresh hot-session WOTS+ Merkle signer using OS entropy.
+    /// Generate a fresh in-memory hot-session WOTS+ Merkle signer using OS entropy.
     pub fn generate() -> Self {
         let mut seed = [0u8; 32];
         fill_os_random(&mut seed);
-        let tree = Self::from_seed(seed);
+        let mut pub_seed = [0u8; 32];
+        fill_os_random(&mut pub_seed);
+        let tree = Self::from_seed_and_pub_seed(seed, pub_seed);
         zeroize_slice(&mut seed);
         tree
     }
 
+    /// Create a crash-safe WAL-backed hot-session WOTS+ Merkle signer (`0600` file, burn-before-sign
+    /// `fsync`ed on every signature so crashes/restarts can NEVER reuse a hot leaf, H-20).
+    pub fn create_persistent(wal_path: impl AsRef<Path>) -> Result<Self, SessionError> {
+        let wal_path = wal_path.as_ref();
+        if let Some(parent) = wal_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)
+                .map_err(|e| SessionError::Ots(format!("hot WAL mkdir failed: {e}")))?;
+        }
+        let mut seed = [0u8; 32];
+        let mut pub_seed = [0u8; 32];
+        fill_os_random(&mut seed);
+        fill_os_random(&mut pub_seed);
+        let mac_key = hot_sess_wal_mac_key(&seed, &pub_seed);
+
+        let mut hdr = Vec::with_capacity(HOT_SESS_WAL_HEADER_LEN);
+        hdr.extend_from_slice(HOT_SESS_WAL_MAGIC);
+        hdr.extend_from_slice(&seed);
+        hdr.extend_from_slice(&pub_seed);
+        let hdr_mac = hot_sess_wal_header_mac(&mac_key, &hdr);
+        hdr.extend_from_slice(&hdr_mac);
+
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(wal_path)
+            .map_err(|e| SessionError::Ots(format!("create hot WAL failed: {e}")))?;
+        file.write_all(&hdr)
+            .and_then(|_| file.sync_all())
+            .map_err(|e| SessionError::Ots(format!("write hot WAL header failed: {e}")))?;
+        zeroize_slice(&mut hdr);
+
+        let mut tree = Self::from_seed_and_pub_seed(seed, pub_seed);
+        zeroize_slice(&mut seed);
+        tree.wal = Some(HotSessionWal {
+            file,
+            mac_key,
+            next_seq: 0,
+        });
+        Ok(tree)
+    }
+
+    /// Reopen a crash-safe WAL-backed hot-session WOTS+ Merkle signer, verifying every header and
+    /// burn-record MAC and restoring the monotonic `next_leaf` high-water mark (H-20).
+    pub fn open_persistent(wal_path: impl AsRef<Path>) -> Result<Self, SessionError> {
+        let wal_path = wal_path.as_ref();
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(wal_path)
+            .map_err(|e| SessionError::Ots(format!("open hot WAL failed: {e}")))?;
+        let mut raw = Vec::new();
+        file.read_to_end(&mut raw)
+            .map_err(|e| SessionError::Ots(format!("read hot WAL failed: {e}")))?;
+        if raw.len() < HOT_SESS_WAL_HEADER_LEN {
+            zeroize_slice(&mut raw);
+            return Err(SessionError::InvalidEncoding("truncated hot session WAL header".into()));
+        }
+        if &raw[0..8] != HOT_SESS_WAL_MAGIC {
+            zeroize_slice(&mut raw);
+            return Err(SessionError::InvalidEncoding("invalid hot session WAL magic".into()));
+        }
+        let mut seed = [0u8; 32];
+        let mut pub_seed = [0u8; 32];
+        let mut stored_hdr_mac = [0u8; 32];
+        seed.copy_from_slice(&raw[8..40]);
+        pub_seed.copy_from_slice(&raw[40..72]);
+        stored_hdr_mac.copy_from_slice(&raw[72..104]);
+        let mac_key = hot_sess_wal_mac_key(&seed, &pub_seed);
+        let expected_hdr_mac = hot_sess_wal_header_mac(&mac_key, &raw[0..72]);
+        if !ct_eq_32(&stored_hdr_mac, &expected_hdr_mac) {
+            zeroize_slice(&mut seed);
+            zeroize_slice(&mut raw);
+            return Err(SessionError::InvalidEncoding("corrupted hot session WAL header MAC".into()));
+        }
+        let rec_bytes = &raw[HOT_SESS_WAL_HEADER_LEN..];
+        if rec_bytes.len() % HOT_SESS_WAL_REC_LEN != 0 {
+            zeroize_slice(&mut seed);
+            zeroize_slice(&mut raw);
+            return Err(SessionError::InvalidEncoding("misaligned hot session WAL records".into()));
+        }
+        let mut next_leaf = 0u16;
+        let mut expected_seq = 0u64;
+        for chunk in rec_bytes.chunks_exact(HOT_SESS_WAL_REC_LEN) {
+            let seq = u64::from_be_bytes(chunk[0..8].try_into().unwrap());
+            let leaf = u16::from_le_bytes(chunk[8..10].try_into().unwrap());
+            let sig_rand: [u8; 16] = chunk[10..26].try_into().unwrap();
+            let stored_mac: [u8; 32] = chunk[26..58].try_into().unwrap();
+            let expected_mac = hot_sess_wal_rec_mac(&mac_key, seq, leaf, &sig_rand);
+            if seq != expected_seq || !ct_eq_32(&stored_mac, &expected_mac) {
+                zeroize_slice(&mut seed);
+                zeroize_slice(&mut raw);
+                return Err(SessionError::InvalidEncoding(
+                    "corrupted or out-of-order hot session WAL record".into(),
+                ));
+            }
+            next_leaf = next_leaf.max(leaf.saturating_add(1));
+            expected_seq += 1;
+        }
+        zeroize_slice(&mut raw);
+
+        let mut tree = Self::from_seed_and_pub_seed(seed, pub_seed);
+        zeroize_slice(&mut seed);
+        tree.next_leaf = next_leaf;
+        tree.wal = Some(HotSessionWal {
+            file,
+            mac_key,
+            next_seq: expected_seq,
+        });
+        Ok(tree)
+    }
+
     /// Deterministically derive a hot-session WOTS+ Merkle signer from a 32-byte seed.
     pub fn from_seed(seed: [u8; 32]) -> Self {
+        let pub_seed = sha3_256_domain(b"VRNM_HOTSESS_PUBSEED_V2", &seed);
+        Self::from_seed_and_pub_seed(seed, pub_seed)
+    }
+
+    fn from_seed_and_pub_seed(seed: [u8; 32], pub_seed: [u8; 32]) -> Self {
         let mut leaves = Vec::with_capacity(HOT_SESS_OTS_LEAVES);
         for leaf in 0..HOT_SESS_OTS_LEAVES {
             let mut endpoints = [[0u8; 16]; HOT_SESS_WOTS_LEN];
             for c in 0..HOT_SESS_WOTS_LEN {
-                let mut cur = hot_sess_sk_elem(&seed, leaf as u16, c as u8);
+                let mut cur = hot_sess_sk_elem(&seed, &pub_seed, leaf as u16, c as u8);
                 for step in 0..15u8 {
-                    cur = hot_sess_chain_step(leaf as u16, c as u8, step, &cur);
+                    cur = hot_sess_chain_step(&pub_seed, leaf as u16, c as u8, step, &cur);
                 }
                 endpoints[c] = cur;
             }
-            leaves.push(hot_sess_leaf_pk(leaf as u16, &endpoints));
+            leaves.push(hot_sess_leaf_pk(&pub_seed, leaf as u16, &endpoints));
         }
         let mut layers = Vec::with_capacity(HOT_SESS_OTS_HEIGHT + 1);
         layers.push(leaves);
         for level in 0..HOT_SESS_OTS_HEIGHT {
             let prev = &layers[level];
             let mut next = Vec::with_capacity(prev.len() / 2);
-            for pair in prev.chunks_exact(2) {
-                next.push(hot_sess_merkle_parent(level as u8, &pair[0], &pair[1]));
+            for (parent_idx, pair) in prev.chunks_exact(2).enumerate() {
+                next.push(hot_sess_merkle_parent(
+                    &pub_seed,
+                    level as u8,
+                    parent_idx as u16,
+                    &pair[0],
+                    &pair[1],
+                ));
             }
             layers.push(next);
         }
         Self {
             seed,
+            pub_seed,
             layers,
             next_leaf: 0,
+            wal: None,
         }
+    }
+
+    /// Current monotonic next leaf index.
+    #[inline]
+    pub fn next_leaf(&self) -> u16 {
+        self.next_leaf
     }
 
     /// 32-byte commitment stored in `SessionDelegationHeader.session_key_root`.
     #[inline]
     pub fn session_key_root(&self) -> [u8; 32] {
-        hot_sess_root_commitment(&self.layers[HOT_SESS_OTS_HEIGHT][0])
+        hot_sess_root_commitment(&self.pub_seed, &self.layers[HOT_SESS_OTS_HEIGHT][0])
     }
 
-    /// Sign a fast-path session spend request, consuming one single-use leaf.
+    /// Sign a fast-path session spend request, WAL-burning one single-use leaf before signing (H-20).
     #[allow(clippy::too_many_arguments)]
     pub fn sign_spend(
         &mut self,
@@ -671,14 +920,55 @@ impl HotSessionOtsTree {
             return Err(SessionError::PadAlreadyBurned);
         }
         let leaf_index = self.next_leaf;
+        let mut sig_rand = [0u8; 16];
+        fill_os_random(&mut sig_rand);
+
+        // H-20: Durability FIRST - fsync WAL burn record BEFORE computing any WOTS+ chain!
+        if let Some(ref mut wal) = self.wal {
+            let seq_wal = wal.next_seq;
+            let rec_mac = hot_sess_wal_rec_mac(&wal.mac_key, seq_wal, leaf_index, &sig_rand);
+            let mut rec = [0u8; HOT_SESS_WAL_REC_LEN];
+            rec[0..8].copy_from_slice(&seq_wal.to_be_bytes());
+            rec[8..10].copy_from_slice(&leaf_index.to_le_bytes());
+            rec[10..26].copy_from_slice(&sig_rand);
+            rec[26..58].copy_from_slice(&rec_mac);
+            let prev_len = wal
+                .file
+                .metadata()
+                .map_err(|e| SessionError::Ots(format!("hot WAL stat failed: {e}")))?
+                .len();
+            let write_res = (|| -> std::io::Result<()> {
+                wal.file.seek(SeekFrom::End(0))?;
+                wal.file.write_all(&rec)?;
+                wal.file.sync_all()?;
+                Ok(())
+            })();
+            if let Err(e) = write_res {
+                let _ = wal.file.set_len(prev_len);
+                let _ = wal.file.sync_all();
+                return Err(SessionError::Ots(format!("hot WAL burn failed: {e}")));
+            }
+            wal.next_seq = seq_wal.saturating_add(1);
+        }
+
         self.next_leaf += 1;
-        let msg16 = hot_sess_spend_msg16(cert_id, lane, shard_id, epoch, amount, seq, tx_bytes);
+        let msg16 = hot_sess_spend_msg16(
+            &self.pub_seed,
+            &sig_rand,
+            cert_id,
+            lane,
+            shard_id,
+            epoch,
+            amount,
+            seq,
+            tx_bytes,
+        );
         let nibbles = hot_sess_nibbles(&msg16);
         let mut wots_sig = [[0u8; 16]; HOT_SESS_WOTS_LEN];
         for c in 0..HOT_SESS_WOTS_LEN {
-            let mut cur = hot_sess_sk_elem(&self.seed, leaf_index, c as u8);
+            let mut cur = hot_sess_sk_elem(&self.seed, &self.pub_seed, leaf_index, c as u8);
             for step in 0..nibbles[c] {
-                cur = hot_sess_chain_step(leaf_index, c as u8, step, &cur);
+                cur = hot_sess_chain_step(&self.pub_seed, leaf_index, c as u8, step, &cur);
             }
             wots_sig[c] = cur;
         }
@@ -690,6 +980,8 @@ impl HotSessionOtsTree {
         }
         Ok(HotSessionSpendSig {
             leaf_index,
+            pub_seed: self.pub_seed,
+            sig_rand,
             wots_sig,
             merkle_path,
         })
@@ -790,12 +1082,30 @@ impl DelegationBreachKind {
     }
 }
 
+/// Parse canonical `(amount, seq)` from either a `20 B` [`CompactFastTx`] or a `138 B`
+/// [`UnsignedTx`] signing preimage. Returns `None` for any non-canonical payload length or
+/// malformed `UnsignedTx` encoding (closing C-10).
+fn parse_canonical_session_tx_amount_and_seq(tx_bytes: &[u8]) -> Option<(u64, u64)> {
+    if tx_bytes.len() == COMPACT_FAST_TX_BYTES {
+        let arr: [u8; COMPACT_FAST_TX_BYTES] = tx_bytes.try_into().ok()?;
+        let decoded = CompactFastTx::from_bytes(&arr);
+        Some((decoded.amount, decoded.nonce as u64))
+    } else if tx_bytes.len() == UNSIGNED_TX_SIGNING_BYTES {
+        let decoded = UnsignedTx::from_signing_bytes(tx_bytes).ok()?;
+        Some((decoded.amount, decoded.nonce))
+    } else {
+        None
+    }
+}
+
 /// Error returned by [`SessionCapTracker::check_and_record_spend`]: distinguishes unauthenticated
 /// submissions (rejected without slashing) from cryptographically authenticated delegation breaches.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionSpendError {
     /// Hot-session signature failed verification against `header.session_key_root` (non-slashable).
     InvalidSessionSignature,
+    /// Hot-session WOTS+ leaf was already spent and cannot be replayed/reused (C-10).
+    HotLeafReused { leaf_index: u16 },
     /// Authenticated policy breach carrying a self-consistent [`DelegationCapBreachProof`].
     Breach(Box<DelegationCapBreachProof>),
 }
@@ -804,7 +1114,7 @@ impl SessionSpendError {
     pub fn into_breach(self) -> Option<DelegationCapBreachProof> {
         match self {
             Self::Breach(b) => Some(*b),
-            Self::InvalidSessionSignature => None,
+            Self::InvalidSessionSignature | Self::HotLeafReused { .. } => None,
         }
     }
 }
@@ -902,22 +1212,20 @@ impl DelegationCapBreachProof {
                 if self.prior_cumulative_spent != 0 {
                     return Err(SessionError::UnauthenticatedStateWitness);
                 }
-                let effective_amt = if self.offending_tx_bytes.len() == COMPACT_FAST_TX_BYTES {
-                    let arr: [u8; COMPACT_FAST_TX_BYTES] =
-                        self.offending_tx_bytes.as_slice().try_into().unwrap();
-                    let tx = CompactFastTx::from_bytes(&arr);
-                    if tx.amount != self.claimed_amount {
-                        return Err(SessionError::InvalidParameters(
-                            "CompactFastTx amount mismatches claimed_amount",
-                        ));
-                    }
-                    tx.amount
-                } else {
-                    self.claimed_amount
-                };
+                let (decoded_amount, _decoded_seq) =
+                    parse_canonical_session_tx_amount_and_seq(&self.offending_tx_bytes).ok_or(
+                        SessionError::InvalidParameters(
+                            "offending_tx_bytes must be canonical 20B CompactFastTx or 138B UnsignedTx",
+                        ),
+                    )?;
+                if decoded_amount != self.claimed_amount {
+                    return Err(SessionError::InvalidParameters(
+                        "canonical tx amount mismatches claimed_amount",
+                    ));
+                }
                 self.limit_value == self.header.max_spend_cap
-                    && self.observed_value == effective_amt
-                    && effective_amt > self.header.max_spend_cap
+                    && self.observed_value == decoded_amount
+                    && decoded_amount > self.header.max_spend_cap
             }
             DelegationBreachKind::EpochExpired => {
                 self.observed_value == self.claimed_epoch
@@ -945,17 +1253,21 @@ impl DelegationCapBreachProof {
                 }
             }
             DelegationBreachKind::TxAmountMismatch => {
-                if self.offending_tx_bytes.len() != COMPACT_FAST_TX_BYTES {
-                    return Err(SessionError::InvalidParameters(
-                        "TxAmountMismatch requires 20-byte CompactFastTx",
-                    ));
+                // C-10: Accepts canonical 20B CompactFastTx / 138B UnsignedTx amount or seq
+                // mismatches, AND non-canonical tx payload lengths (limit_value == u64::MAX).
+                match parse_canonical_session_tx_amount_and_seq(&self.offending_tx_bytes) {
+                    Some((decoded_amount, decoded_seq)) => {
+                        (decoded_amount != self.claimed_amount
+                            && self.observed_value == self.claimed_amount
+                            && self.limit_value == decoded_amount)
+                            || (decoded_seq != self.claimed_seq
+                                && self.observed_value == self.claimed_seq
+                                && self.limit_value == decoded_seq)
+                    }
+                    None => {
+                        self.observed_value == self.claimed_amount && self.limit_value == u64::MAX
+                    }
                 }
-                let arr: [u8; COMPACT_FAST_TX_BYTES] =
-                    self.offending_tx_bytes.as_slice().try_into().unwrap();
-                let decoded = CompactFastTx::from_bytes(&arr);
-                self.observed_value == self.claimed_amount
-                    && self.limit_value == decoded.amount
-                    && decoded.amount != self.claimed_amount
             }
             DelegationBreachKind::SessionRevoked => {
                 return Err(SessionError::UnauthenticatedStateWitness);
@@ -989,19 +1301,17 @@ impl DelegationCapBreachProof {
         }
         let violated = match self.breach_kind {
             DelegationBreachKind::SpendCapExceeded => {
-                let effective_amt = if self.offending_tx_bytes.len() == COMPACT_FAST_TX_BYTES {
-                    let arr: [u8; COMPACT_FAST_TX_BYTES] =
-                        self.offending_tx_bytes.as_slice().try_into().unwrap();
-                    let tx = CompactFastTx::from_bytes(&arr);
-                    if tx.amount != self.claimed_amount {
-                        return Err(SessionError::InvalidParameters(
-                            "CompactFastTx amount mismatches claimed_amount",
-                        ));
-                    }
-                    tx.amount
-                } else {
-                    self.claimed_amount
-                };
+                let (effective_amt, _) =
+                    parse_canonical_session_tx_amount_and_seq(&self.offending_tx_bytes).ok_or(
+                        SessionError::InvalidParameters(
+                            "offending_tx_bytes must be canonical 20B CompactFastTx or 138B UnsignedTx",
+                        ),
+                    )?;
+                if effective_amt != self.claimed_amount {
+                    return Err(SessionError::InvalidParameters(
+                        "canonical tx amount mismatches claimed_amount",
+                    ));
+                }
                 if commitment.cumulative_spent != self.prior_cumulative_spent {
                     return Err(SessionError::UnauthenticatedStateWitness);
                 }
@@ -1317,6 +1627,13 @@ impl SessionCapTracker {
             return Err(SessionSpendError::InvalidSessionSignature);
         }
 
+        // C-10: Enforce single-use hot WOTS+ leaf anti-replay BEFORE acceptance or breach checks!
+        if self.spent_hot_leaves.contains(&session_sig.leaf_index) {
+            return Err(SessionSpendError::HotLeafReused {
+                leaf_index: session_sig.leaf_index,
+            });
+        }
+
         let build_proof = |breach_kind, observed_value, limit_value, prior, prior_seq| {
             SessionSpendError::Breach(Box::new(DelegationCapBreachProof {
                 header: self.header,
@@ -1374,19 +1691,37 @@ impl SessionCapTracker {
                 self.last_seq,
             ));
         }
-        // H-03 / L-07: Cross-check `tx_bytes` against `amount` and emit distinct `TxAmountMismatch`.
-        if tx_bytes.len() == COMPACT_FAST_TX_BYTES {
-            let arr: [u8; COMPACT_FAST_TX_BYTES] = tx_bytes.try_into().unwrap();
-            let decoded = CompactFastTx::from_bytes(&arr);
-            if decoded.amount != amount {
-                return Err(build_proof(
-                    DelegationBreachKind::TxAmountMismatch,
-                    amount,
-                    decoded.amount,
-                    self.cumulative_spent,
-                    self.last_seq,
-                ));
-            }
+        // C-10: Strictly restrict `tx_bytes` to canonical 20B CompactFastTx or 138B UnsignedTx,
+        // binding BOTH `(amount, seq)` against the parsed payload so non-20B payloads can NEVER
+        // bypass `max_spend_cap`!
+        let Some((decoded_amount, decoded_seq)) =
+            parse_canonical_session_tx_amount_and_seq(tx_bytes)
+        else {
+            return Err(build_proof(
+                DelegationBreachKind::TxAmountMismatch,
+                amount,
+                u64::MAX,
+                self.cumulative_spent,
+                self.last_seq,
+            ));
+        };
+        if decoded_amount != amount {
+            return Err(build_proof(
+                DelegationBreachKind::TxAmountMismatch,
+                amount,
+                decoded_amount,
+                self.cumulative_spent,
+                self.last_seq,
+            ));
+        }
+        if decoded_seq != seq {
+            return Err(build_proof(
+                DelegationBreachKind::TxAmountMismatch,
+                seq,
+                decoded_seq,
+                self.cumulative_spent,
+                self.last_seq,
+            ));
         }
         if seq == 0 || seq <= self.last_seq || seq > self.header.max_seq {
             return Err(build_proof(
@@ -1703,9 +2038,11 @@ pub fn poly_cw_stride8_eval(limbs: &[u128], r: u128) -> u128 {
     total
 }
 
-/// Strictly single-use context key preventing pad reuse across shards, epochs, batches, or pages.
+/// Strictly single-use context key preventing pad reuse across chains, shards, epochs, batches,
+/// or pages (C-09).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ModeAPadContext {
+    pub chain_id: u64,
     pub sender_idx: u32,
     pub shard_id: u16,
     pub epoch: u64,
@@ -1771,9 +2108,10 @@ pub fn mode_a_bursts_payload_digest(
     ordered_sender_bursts: &[(ModeAPadContext, Vec<(u128, u128)>)],
 ) -> [u8; 32] {
     let mut h = Sha3_256::new();
-    h.update(b"VRNM_MODE_A_BURSTS_V1");
+    h.update(b"VRNM_MODE_A_BURSTS_V2");
     h.update(&(ordered_sender_bursts.len() as u64).to_be_bytes());
     for (ctx, tx_limbs) in ordered_sender_bursts {
+        h.update(&ctx.chain_id.to_be_bytes());
         h.update(&ctx.sender_idx.to_be_bytes());
         h.update(&ctx.shard_id.to_be_bytes());
         h.update(&ctx.epoch.to_be_bytes());
@@ -1922,11 +2260,13 @@ impl ModeAVerifierState {
         Ok(())
     }
 
-    /// Verify a folded Mode A batch proof on verifier `h` in constant time, enforcing BOTH
-    /// `sender_idx` AND `start_page` sequence continuity on every limb (closing H-01), rejecting
-    /// `gamma == 0`, `gamma >= PRIME_P`, non-canonical limbs/tags, empty bursts, and
-    /// duplicate/burned contexts, and burning every consumed one-time `s_{u,batch,h}` pad atomically.
-    pub fn verify_and_burn_folded(
+    /// Private inner verifier called strictly through [`Self::verify_and_burn_folded_bound`] so
+    /// untrusted caller-supplied `gamma` is NEVER trusted (closing C-09).
+    ///
+    /// Enforces `chain_id`, `sender_idx` uniqueness per folded batch (eliminating same-sender
+    /// linear cancellation forgery), `start_page` sequence continuity, canonical limbs/tags, and
+    /// atomic burning of every consumed one-time `s_{u,batch,h}` pad.
+    fn verify_and_burn_folded_inner(
         &mut self,
         proof: &ModeAFoldedBatchProof,
         ordered_sender_bursts: &[(ModeAPadContext, Vec<(u128, u128)>)],
@@ -1949,6 +2289,7 @@ impl ModeAVerifierState {
         let mut expected = 0u128;
         let mut g_pow = 1u128;
         let mut seen = BTreeSet::new();
+        let mut seen_senders = BTreeSet::new();
 
         for (ctx, tx_limbs) in ordered_sender_bursts {
             if tx_limbs.is_empty() {
@@ -1958,6 +2299,19 @@ impl ModeAVerifierState {
             }
             if !seen.insert(*ctx) || self.burned_contexts.contains(ctx) {
                 return Err(SessionError::PadAlreadyBurned);
+            }
+            // C-09: Strictly at most ONE burst per `sender_idx` per folded batch so an untrusted
+            // proposer can NEVER cancel `+Delta` and `-gamma^-1 * Delta` under the same `r_{u,h}`!
+            if !seen_senders.insert(ctx.sender_idx) {
+                return Err(SessionError::InvalidParameters(
+                    "duplicate sender_idx in Mode A folded batch (linear cancellation blocked)",
+                ));
+            }
+            if ctx.chain_id != proof.chain_id {
+                return Err(SessionError::ChainIdMismatch {
+                    expected: proof.chain_id,
+                    got: ctx.chain_id,
+                });
             }
             if ctx.shard_id != proof.shard_id
                 || ctx.epoch != proof.epoch
@@ -2025,9 +2379,9 @@ impl ModeAVerifierState {
         Ok(())
     }
 
-    /// Verify a folded Mode A batch proof while ALSO enforcing `chain_id` and exact post-commit
-    /// Fiat-Shamir `gamma == derive_batch_gamma(...)` derived DIRECTLY from `ordered_sender_bursts`
-    /// (closing C-16 & H-01: never trusts an unverified caller-supplied digest!).
+    /// Verify a folded Mode A batch proof while enforcing `chain_id`, unique `sender_idx` per
+    /// batch, and exact post-commit Fiat-Shamir `gamma == derive_batch_gamma(...)` derived DIRECTLY
+    /// from `ordered_sender_bursts` (closing C-09, C-16 & H-01).
     pub fn verify_and_burn_folded_bound(
         &mut self,
         expected_chain_id: u64,
@@ -2053,7 +2407,7 @@ impl ModeAVerifierState {
                 "Mode A proof.gamma does not match committed batch payload digest",
             ));
         }
-        self.verify_and_burn_folded(proof, ordered_sender_bursts)
+        self.verify_and_burn_folded_inner(proof, ordered_sender_bursts)
     }
 }
 
@@ -2589,11 +2943,11 @@ mod tests {
         let mut wrong_chain_hdr = header;
         wrong_chain_hdr.chain_id = Network::Testnet.chain_id();
         assert!(matches!(
-            SessionDelegationCert::sign_offline(&mut ks, wrong_chain_hdr),
+            SessionDelegationCert::sign_offline(&mut ks, wrong_chain_hdr, None),
             Err(SessionError::ChainIdMismatch { .. })
         ));
 
-        let cert = SessionDelegationCert::sign_offline(&mut ks, header).unwrap();
+        let cert = SessionDelegationCert::sign_offline(&mut ks, header, None).unwrap();
         let cert_id = cert.cert_id();
         // Offline verification passes inside epoch window [10, 20], fails outside!
         cert.verify_offline(Network::Mainnet.chain_id(), 15).unwrap();
@@ -2770,6 +3124,7 @@ mod tests {
 
         for (sender_idx, s_limbs) in per_sender_limbs {
             let ctx = ModeAPadContext {
+                chain_id: 1,
                 sender_idx,
                 shard_id: 3,
                 epoch: 5,
@@ -2792,15 +3147,20 @@ mod tests {
             ordered_inputs.push((ctx, s_limbs));
         }
 
-        let folded = mode_a_fold_batch(1, 3, 5, 42, gamma, &sender_bursts).unwrap();
+        let bound_digest = mode_a_bursts_payload_digest(&ordered_inputs);
+        let bound_gamma = derive_batch_gamma(1, 3, 5, 42, &bound_digest);
+        let bound_folded = mode_a_fold_batch(1, 3, 5, 42, bound_gamma, &sender_bursts).unwrap();
         // Exact 16 * N = 64 bytes total across ALL 16,384 transactions!
-        assert_eq!(folded.vector_wire_bytes(), NUM_VERIFIERS * 16);
+        assert_eq!(bound_folded.vector_wire_bytes(), NUM_VERIFIERS * 16);
 
         // 1. Tampering 1 bit in tx #9,999 amount (bit 64) MUST FAIL MAC verification!
         let mut tampered_inputs = ordered_inputs.clone();
         tampered_inputs[7].1[500].0 ^= 1u128 << 64;
+        let tam_digest = mode_a_bursts_payload_digest(&tampered_inputs);
+        let tam_gamma = derive_batch_gamma(1, 3, 5, 42, &tam_digest);
+        let tam_folded = mode_a_fold_batch(1, 3, 5, 42, tam_gamma, &sender_bursts).unwrap();
         assert!(matches!(
-            verifiers[0].verify_and_burn_folded(&folded, &tampered_inputs),
+            verifiers[0].verify_and_burn_folded_bound(1, &tam_folded, &tampered_inputs),
             Err(SessionError::BatchAuthFailed { verifier_idx: 0 })
         ));
 
@@ -2808,8 +3168,11 @@ mod tests {
         // MUST be rejected even if the malicious sender signs with their own valid Mode A key!
         let mut imp_inputs = ordered_inputs.clone();
         imp_inputs[0].1[0].0 ^= 1; // changes low-32-bit sender_idx from 0 to 1
+        let imp_digest = mode_a_bursts_payload_digest(&imp_inputs);
+        let imp_gamma = derive_batch_gamma(1, 3, 5, 42, &imp_digest);
+        let imp_folded = mode_a_fold_batch(1, 3, 5, 42, imp_gamma, &sender_bursts).unwrap();
         assert!(matches!(
-            verifiers[0].verify_and_burn_folded(&folded, &imp_inputs),
+            verifiers[0].verify_and_burn_folded_bound(1, &imp_folded, &imp_inputs),
             Err(SessionError::InvalidParameters(_))
         ));
         // Duplicate install_key for an active unburned context MUST also be rejected (H-01)!
@@ -2821,16 +3184,16 @@ mod tests {
         // 2. Reordering two txs of the same sender alters implicit w1 page_ids -> MUST FAIL!
         let mut reordered_inputs = ordered_inputs.clone();
         reordered_inputs[0].1.swap(10, 11);
+        let re_digest = mode_a_bursts_payload_digest(&reordered_inputs);
+        let re_gamma = derive_batch_gamma(1, 3, 5, 42, &re_digest);
+        let re_folded = mode_a_fold_batch(1, 3, 5, 42, re_gamma, &sender_bursts).unwrap();
         assert!(matches!(
-            verifiers[0].verify_and_burn_folded(&folded, &reordered_inputs),
+            verifiers[0].verify_and_burn_folded_bound(1, &re_folded, &reordered_inputs),
             Err(SessionError::ImplicitSeqMismatch { .. })
         ));
 
         // 3. Honest bound verification derives payload digest directly from ordered_inputs
-        // (H-01: never trusts caller-supplied digest!) and burns pads permanently!
-        let bound_digest = mode_a_bursts_payload_digest(&ordered_inputs);
-        let bound_gamma = derive_batch_gamma(1, 3, 5, 42, &bound_digest);
-        let bound_folded = mode_a_fold_batch(1, 3, 5, 42, bound_gamma, &sender_bursts).unwrap();
+        // (C-09 + H-01: never trusts caller-supplied gamma!) and burns pads permanently!
         for v in &mut verifiers {
             v.verify_and_burn_folded_bound(1, &bound_folded, &ordered_inputs)
                 .unwrap();
@@ -2954,5 +3317,185 @@ mod tests {
             outcome,
             BisectionOutcome::ProposerEquivocatedHalves { lo: 0, hi: 4, steps: 1 }
         ));
+    }
+
+    #[test]
+    fn test_c09_c10_h20_h22_regressions_mode_a_cap_tracker_and_hot_wal() {
+        // C-09: Same-sender duplicate burst linear cancellation attack MUST be rejected!
+        let ctx0 = ModeAPadContext {
+            chain_id: 1,
+            sender_idx: 7,
+            shard_id: 2,
+            epoch: 10,
+            batch_seq: 1,
+            start_page: 1,
+        };
+        let ctx1 = ModeAPadContext {
+            chain_id: 1,
+            sender_idx: 7, // same sender_idx!
+            shard_id: 2,
+            epoch: 10,
+            batch_seq: 1,
+            start_page: 2,
+        };
+        let r = random_nonzero_field_elem();
+        let s0 = random_field_elem();
+        let s1 = random_field_elem();
+        let mut v0 = ModeAVerifierState::new(0);
+        v0.install_key(ctx0, r, s0).unwrap();
+        v0.install_key(ctx1, r, s1).unwrap();
+        let w0_a: u128 = 7u128 | (1u128 << 32) | (100u128 << 64);
+        let w0_b: u128 = 7u128 | (2u128 << 32) | (200u128 << 64);
+        let auth0 = mode_a_sign_sender_burst(
+            ctx0,
+            &[(w0_a, 1)],
+            &[ModeAPairwiseKey { verifier_idx: 0, r, s_batch: s0 }],
+        )
+        .unwrap();
+        let auth1 = mode_a_sign_sender_burst(
+            ctx1,
+            &[(w0_b, 2)],
+            &[ModeAPairwiseKey { verifier_idx: 0, r, s_batch: s1 }],
+        )
+        .unwrap();
+        let dup_inputs = vec![(ctx0, vec![(w0_a, 1)]), (ctx1, vec![(w0_b, 2)])];
+        let dup_digest = mode_a_bursts_payload_digest(&dup_inputs);
+        let dup_gamma = derive_batch_gamma(1, 2, 10, 1, &dup_digest);
+        let dup_folded = mode_a_fold_batch(1, 2, 10, 1, dup_gamma, &[auth0, auth1]).unwrap();
+        assert!(matches!(
+            v0.verify_and_burn_folded_bound(1, &dup_folded, &dup_inputs),
+            Err(SessionError::InvalidParameters(_))
+        ));
+
+        // H-20: Persistent crash-safe WAL for HotSessionOtsTree preserves next_leaf across reopen,
+        // and randomized pub_seed / sig_rand yields distinct signatures on identical inputs!
+        let dir = temp_dir("c10_h20_h22");
+        let wal_path = dir.join("hot_sess.wal");
+        let mut hot = HotSessionOtsTree::create_persistent(&wal_path).unwrap();
+        let root = hot.session_key_root();
+
+        // Cold wallet with tree height H = 4 for fast keygen + explicit H = 12 / H = 16 size
+        // roundtrip verification below (tests C-10 fraud proof <= 3950 B cap!).
+        let mut ks = OtsKeystoreWal::create_from_seed_with_kdf(
+            &dir.join("cold_h4"),
+            OtsSecretSeed::from_master_seed(&[0x55u8; 32]),
+            Network::Mainnet,
+            4,
+            None,
+            0,
+        )
+        .unwrap();
+        let owner = ks.address();
+        let header = SessionDelegationHeader::new(
+            Network::Mainnet.chain_id(),
+            3,
+            10,
+            20,
+            100_000,
+            1_000,
+            SessionLane::Express,
+            owner,
+            root,
+        )
+        .unwrap();
+        // H-22: min_onchain_leaf guard advances delegation signing leaf!
+        let cert = SessionDelegationCert::sign_offline(&mut ks, header, Some(5)).unwrap();
+        assert_eq!(cert.owner_sig.leaf_index, 5);
+        let cert_id = cert.cert_id();
+
+        let mut tracker = SessionCapTracker::from_verified_cert(&cert);
+
+        // C-10 #1: 138-byte UnsignedTx spending 10_000_000 with declared amount=0 MUST be caught
+        // as TxAmountMismatch, AND its H=12 + 138B fraud proof fits <= 3950 B!
+        let big_utx = UnsignedTx::express(
+            Network::Mainnet,
+            owner,
+            VernamAddress::from_bytes([0x99u8; 32]),
+            10_000_000,
+            10,
+            1,
+            500,
+        );
+        let big_utx_bytes = big_utx.canonical_signing_bytes();
+        let sig_utx = hot
+            .sign_spend(&cert_id, SessionLane::Express, 3, 15, 0, 1, &big_utx_bytes)
+            .unwrap();
+        let proof_utx = tracker
+            .check_and_record_spend(3, 15, 0, 1, &big_utx_bytes, &sig_utx)
+            .expect_err("138B UnsignedTx amount bypass must emit TxAmountMismatch")
+            .into_breach()
+            .unwrap();
+        assert_eq!(proof_utx.breach_kind, DelegationBreachKind::TxAmountMismatch);
+        proof_utx.verify().unwrap();
+        let compact_h4 = proof_utx.to_compact_fraud_bytes().unwrap();
+        assert!(compact_h4.len() <= MAX_COMPACT_FRAUD_PROOF_BYTES);
+        assert_eq!(
+            DelegationCapBreachProof::from_compact_fraud_bytes(&compact_h4).unwrap(),
+            proof_utx
+        );
+        // Also verify H = 12 and H = 16 tree-height proofs with 138B UnsignedTx fit <= 3,950 B!
+        for target_h in [12usize, 16usize] {
+            let mut tall = proof_utx.clone();
+            tall.owner_pubkey.tree_height = target_h as u8;
+            tall.owner_sig.tree_height = target_h as u8;
+            tall.owner_sig.auth_path = vec![[0x33u8; 32]; target_h];
+            let tall_bytes = tall.to_compact_fraud_bytes().unwrap();
+            assert!(
+                tall_bytes.len() <= MAX_COMPACT_FRAUD_PROOF_BYTES,
+                "H={target_h} + 138B tx fraud proof {} B > {MAX_COMPACT_FRAUD_PROOF_BYTES}",
+                tall_bytes.len()
+            );
+            assert_eq!(
+                DelegationCapBreachProof::from_compact_fraud_bytes(&tall_bytes).unwrap(),
+                tall
+            );
+        }
+
+        // C-10 #2: Non-canonical 21-byte payload MUST be caught as TxAmountMismatch!
+        let padded_21 = [0xAAu8; 21];
+        let sig_pad = hot
+            .sign_spend(&cert_id, SessionLane::Express, 3, 15, 1, 1, &padded_21)
+            .unwrap();
+        let proof_pad = tracker
+            .check_and_record_spend(3, 15, 1, 1, &padded_21, &sig_pad)
+            .expect_err("21B non-canonical payload must fail closed")
+            .into_breach()
+            .unwrap();
+        assert_eq!(proof_pad.breach_kind, DelegationBreachKind::TxAmountMismatch);
+        proof_pad.verify().unwrap();
+
+        // C-10 #3: Replaying an already-accepted hot WOTS+ leaf MUST be rejected with HotLeafReused!
+        let ok_tx = CompactFastTx::new(1, 2, 10_000, 1, 0).unwrap();
+        let ok_bytes = ok_tx.to_bytes();
+        let ok_sig = hot
+            .sign_spend(&cert_id, SessionLane::Express, 3, 15, 10_000, 1, &ok_bytes)
+            .unwrap();
+        tracker
+            .check_and_record_spend(3, 15, 10_000, 1, &ok_bytes, &ok_sig)
+            .unwrap();
+        assert_eq!(
+            tracker.check_and_record_spend(3, 15, 10_000, 1, &ok_bytes, &ok_sig),
+            Err(SessionSpendError::HotLeafReused {
+                leaf_index: ok_sig.leaf_index,
+            })
+        );
+
+        // H-20: Crash-reopen HotSessionOtsTree from WAL -> next_leaf == 3 (NEVER resets to 0!).
+        assert_eq!(hot.next_leaf(), 3);
+        drop(hot);
+        let mut reopened = HotSessionOtsTree::open_persistent(&wal_path).unwrap();
+        assert_eq!(reopened.session_key_root(), root);
+        assert_eq!(reopened.next_leaf(), 3);
+        let ok_tx2 = CompactFastTx::new(1, 2, 5_000, 2, 0).unwrap();
+        let ok_bytes2 = ok_tx2.to_bytes();
+        let sig_after_reopen = reopened
+            .sign_spend(&cert_id, SessionLane::Express, 3, 15, 5_000, 2, &ok_bytes2)
+            .unwrap();
+        assert_eq!(sig_after_reopen.leaf_index, 3);
+        tracker
+            .check_and_record_spend(3, 15, 5_000, 2, &ok_bytes2, &sig_after_reopen)
+            .unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

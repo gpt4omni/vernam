@@ -997,7 +997,7 @@ impl MpcVmEngine {
                     let sa = regs.0[*a as usize].as_deref().ok_or(
                         MpcVmError::UninitializedRegister { reg: *a, op_index },
                     )?;
-                    let scaled = mpc_scale(sa, *scalar);
+                    let scaled = mpc_scale(sa, *scalar)?;
                     set_reg(&mut regs, *dst, scaled);
                 }
                 MpcOp::Mul { dst, a, b } => {

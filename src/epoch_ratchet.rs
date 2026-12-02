@@ -53,6 +53,8 @@ pub enum RatchetError {
     EpochOverflow,
     HandoverConservationFailed,
     InvalidSlotCount,
+    DuplicateSlotEnrollment,
+    EpochRollback { requested_epoch: u64, active_epoch: u64 },
 }
 
 impl fmt::Display for RatchetError {
@@ -383,8 +385,8 @@ impl EpochRatchetEngine {
         })
     }
 
-    /// Non-destructive SPDZ epoch ratchet (H-06): accepts `&SpdzProtocolEngine` / `&[AuthValue]`
-    /// (via `Borrow`/`AsRef`) so any abort leaves live balances and MAC keys 100% intact!
+    /// Non-destructive SPDZ epoch ratchet (C-15 / H-06): ALWAYS applies the non-zero epoch-binding
+    /// offset delta (`beta_{e+1} - beta_e`) so zero-balance slots can NEVER replay across epochs!
     pub fn ratchet_spdz_epoch<C, E, S>(
         &mut self,
         session_id: u64,
@@ -398,12 +400,11 @@ impl EpochRatchetEngine {
         E: Borrow<SpdzProtocolEngine>,
         S: AsRef<[AuthValue]>,
     {
-        self.ratchet_spdz_epoch_inner(
+        self.ratchet_epoch_bound_spdz_epoch(
             session_id,
-            old_engine.borrow(),
-            slots.as_ref(),
+            old_engine,
+            slots,
             beaver_triples,
-            0,
             commit_scheme,
         )
     }
@@ -556,8 +557,8 @@ impl EpochRatchetEngine {
         })
     }
 
-    /// Non-destructive Glass-Break SPDZ committee handover (H-06): accepts `&SpdzProtocolEngine`
-    /// and `&[AuthValue]` (via `Borrow`/`AsRef`) so any abort leaves live state 100% intact!
+    /// Non-destructive Glass-Break SPDZ committee handover (C-15 / H-06): ALWAYS applies the
+    /// non-zero epoch-binding offset delta (`beta_{e+1} - beta_e`) to prevent zero-balance replay!
     pub fn handover_spdz_committee<C, E, S>(
         &mut self,
         session_id: u64,
@@ -571,12 +572,11 @@ impl EpochRatchetEngine {
         E: Borrow<SpdzProtocolEngine>,
         S: AsRef<[AuthValue]>,
     {
-        self.handover_spdz_committee_inner(
+        self.handover_epoch_bound_spdz_committee(
             session_id,
-            old_engine.borrow(),
-            old_slots.as_ref(),
+            old_engine,
+            old_slots,
             new_num_parties,
-            0,
             commit_scheme,
         )
     }
@@ -682,8 +682,10 @@ impl EpochRatchetEngine {
         )
     }
 
-    /// H-16: Verify a single slot with per-epoch non-zero MAC offset `beta_e` so zero-value
-    /// shares from Epoch `e` (`alpha_e * 0 == 0 == alpha_{e+1} * 0`) can NEVER replay across epochs!
+    /// C-15 / H-16: Verify a single epoch-bound slot with per-epoch non-zero MAC offset `beta_e`
+    /// so zero-value shares from Epoch `e` (`alpha_e * 0 == 0 == alpha_{e+1} * 0`) can NEVER replay
+    /// across epochs AND forged all-zero `AuthValue` (`value == 0 && mac == 0`) can NEVER forge
+    /// `PRIME_P - beta_e`!
     pub fn verify_epoch_bound_slot<C: SpdzCommitmentScheme>(
         session_id: u64,
         epoch: u64,
@@ -691,9 +693,48 @@ impl EpochRatchetEngine {
         slot_with_offset: &AuthValue,
         commit_scheme: &C,
     ) -> Result<u128, BlameCertificate> {
+        if slot_with_offset.is_empty()
+            || slot_with_offset
+                .shares()
+                .iter()
+                .all(|s| s.value == 0 && s.mac == 0)
+        {
+            return Err(BlameCertificate::new(
+                session_id,
+                None,
+                None,
+                CheaterReason::GlobalMacCheckAbort,
+                Vec::new(),
+            ));
+        }
         let beta_e = Self::epoch_binding_offset(epoch);
         let opened = Self::verify_single_slot_mac(session_id, engine, slot_with_offset, commit_scheme)?;
-        Ok(sub_mod(opened, beta_e))
+        if ct_eq_u128(opened, 0) {
+            return Err(BlameCertificate::new(
+                session_id,
+                None,
+                None,
+                CheaterReason::GlobalMacCheckAbort,
+                opened.to_le_bytes().to_vec(),
+            ));
+        }
+        let unshifted = sub_mod(opened, beta_e);
+        let range_bits = engine.config().range_bits;
+        let max_val = if range_bits >= 64 {
+            u64::MAX as u128
+        } else {
+            (1u128 << range_bits) - 1
+        };
+        if unshifted > max_val {
+            return Err(BlameCertificate::new(
+                session_id,
+                None,
+                None,
+                CheaterReason::RangeProofFailed,
+                unshifted.to_le_bytes().to_vec(),
+            ));
+        }
+        Ok(unshifted)
     }
 
     /// Bind a plaintext slot value `val` to `epoch` by shifting by non-zero `epoch_binding_offset(epoch)`
@@ -784,7 +825,8 @@ impl UssEpochTracker {
         self.active_epoch
     }
 
-    /// Enroll a verifier share strictly bound to `epoch`. Rejects already-expired epochs.
+    /// Enroll a verifier share strictly bound to `epoch`. Rejects already-expired epochs and
+    /// duplicate `(epoch, account_id, slot_id)` enrollments (L-04).
     pub fn enroll_share(
         &mut self,
         epoch: u64,
@@ -797,7 +839,11 @@ impl UssEpochTracker {
                 active_epoch: self.active_epoch,
             });
         }
-        self.shares.insert((epoch, account_id, share.slot_id), share);
+        let key = (epoch, account_id, share.slot_id);
+        if self.shares.contains_key(&key) {
+            return Err(RatchetError::DuplicateSlotEnrollment);
+        }
+        self.shares.insert(key, share);
         Ok(())
     }
 
@@ -818,11 +864,14 @@ impl UssEpochTracker {
         Ok(self.shares.get(&(epoch, account_id, slot_id)))
     }
 
-    /// Advance the active epoch to `new_epoch`, removing and volatile-zeroizing every share from
-    /// epochs `< new_epoch` (returns count of expired shares purged).
-    pub fn advance_epoch(&mut self, new_epoch: u64) -> usize {
+    /// Advance the active epoch to `new_epoch`, rejecting non-monotonic rollbacks (`<= active_epoch`,
+    /// L-04) and removing + volatile-zeroizing every share from epochs `< new_epoch`.
+    pub fn advance_epoch(&mut self, new_epoch: u64) -> Result<usize, RatchetError> {
         if new_epoch <= self.active_epoch {
-            return 0;
+            return Err(RatchetError::EpochRollback {
+                requested_epoch: new_epoch,
+                active_epoch: self.active_epoch,
+            });
         }
         self.active_epoch = new_epoch;
         let expired_keys: Vec<(u64, [u8; 32], u64)> = self
@@ -838,7 +887,7 @@ impl UssEpochTracker {
                 drop(share);
             }
         }
-        count
+        Ok(count)
     }
 
     #[inline]
@@ -888,7 +937,7 @@ mod tests {
         ];
         let slots_e1: Vec<AuthValue> = secret_balances
             .iter()
-            .map(|&b| engine_e1.deal_secret(b).unwrap())
+            .map(|&b| EpochRatchetEngine::deal_epoch_bound_slot(1, &engine_e1, b).unwrap())
             .collect();
 
         // Snapshot Epoch-1 adversary view: parties 0..15 (missing honest party 15).
@@ -931,11 +980,16 @@ mod tests {
         let engine_e2 = res.engine;
         let slots_e2 = res.slots;
 
-        // 1. Verify exact balance preservation under Epoch-2 SPDZ MACs.
+        // 1. Verify exact balance preservation under Epoch-2 epoch-bound SPDZ MACs.
         for (idx, (&expected, slot)) in secret_balances.iter().zip(slots_e2.iter()).enumerate() {
-            let opened = engine_e2
-                .open_and_mac_check(900 + idx as u64, slot, &commit)
-                .unwrap();
+            let opened = EpochRatchetEngine::verify_epoch_bound_slot(
+                900 + idx as u64,
+                2,
+                &engine_e2,
+                slot,
+                &commit,
+            )
+            .unwrap();
             assert_eq!(opened, expected, "slot {idx} balance corrupted across ratchet");
         }
 
@@ -986,7 +1040,7 @@ mod tests {
         let balances = [500_000u128, 9_999_999u128, 0u128];
         let slots: Vec<AuthValue> = balances
             .iter()
-            .map(|&v| engine_16.deal_secret(v).unwrap())
+            .map(|&v| EpochRatchetEngine::deal_epoch_bound_slot(7, &engine_16, v).unwrap())
             .collect();
 
         // Glass-Break ejects 11 Byzantine validators and reconstitutes a 5-validator honest committee!
@@ -1001,10 +1055,14 @@ mod tests {
 
         for (i, (&expected, slot)) in balances.iter().zip(handed.slots.iter()).enumerate() {
             assert_eq!(slot.len(), 5);
-            let opened = handed
-                .engine
-                .open_and_mac_check(2100 + i as u64, slot, &commit)
-                .unwrap();
+            let opened = EpochRatchetEngine::verify_epoch_bound_slot(
+                2100 + i as u64,
+                8,
+                &handed.engine,
+                slot,
+                &commit,
+            )
+            .unwrap();
             assert_eq!(opened, expected);
         }
     }
@@ -1014,17 +1072,38 @@ mod tests {
         let params = UssParams::full_dishonest_majority(4).unwrap();
         let slot = UssSigningSlot::generate(0, params).unwrap();
         let v0 = slot.derive_verifier_share(0).unwrap();
+        let v0_dup = slot.derive_verifier_share(0).unwrap();
         let acct = [0x42u8; 32];
 
         let mut tracker = UssEpochTracker::new(1);
         tracker.enroll_share(1, acct, v0).unwrap();
+        // L-04: duplicate enrollment rejected instead of silent overwrite.
+        assert_eq!(
+            tracker.enroll_share(1, acct, v0_dup),
+            Err(RatchetError::DuplicateSlotEnrollment)
+        );
         assert_eq!(tracker.live_share_count(), 1);
         assert!(tracker.get_active_share(1, acct, 0).unwrap().is_some());
 
         // Advance to Epoch 2 -> Epoch-1 share is purged and zeroized, lookups fail with EpochExpired.
-        let purged = tracker.advance_epoch(2);
+        let purged = tracker.advance_epoch(2).unwrap();
         assert_eq!(purged, 1);
         assert_eq!(tracker.live_share_count(), 0);
+        // L-04: rollback/replay advance_epoch rejected!
+        assert_eq!(
+            tracker.advance_epoch(2),
+            Err(RatchetError::EpochRollback {
+                requested_epoch: 2,
+                active_epoch: 2
+            })
+        );
+        assert_eq!(
+            tracker.advance_epoch(1),
+            Err(RatchetError::EpochRollback {
+                requested_epoch: 1,
+                active_epoch: 2
+            })
+        );
         assert!(matches!(
             tracker.get_active_share(1, acct, 0),
             Err(RatchetError::EpochExpired {
@@ -1191,6 +1270,56 @@ mod tests {
                 .open_and_mac_check(4031, &abort.old_slots[1], &commit)
                 .unwrap(),
             13_370
+        );
+    }
+
+    #[test]
+    fn test_c15_all_zero_authvalue_forgery_and_zero_balance_replay_rejected() {
+        let cfg = SpdzCommitteeConfig::default_for_parties(4).unwrap();
+        let engine = SpdzProtocolEngine::new(cfg).unwrap();
+        let commit = ItCwCommitmentScheme::new_random();
+
+        // C-15 exploit #1: Unprivileged attacker with 0 keys fabricates all-zero AuthValue
+        // (value = 0, mac = 0 for all N parties) trying to forge `PRIME_P - beta_e`!
+        let forged_zero = AuthValue::from_shares(
+            (0..4u16)
+                .map(|i| crate::spdz_mpc::SpdzShare::new(i, 0, 0).unwrap())
+                .collect(),
+        )
+        .unwrap();
+        let err = EpochRatchetEngine::verify_epoch_bound_slot(5001, 1, &engine, &forged_zero, &commit)
+            .expect_err("all-zero forged AuthValue MUST be rejected!");
+        assert_eq!(err.reason, CheaterReason::GlobalMacCheckAbort);
+
+        // Even a non-all-zero sharing of 0 (valid MAC for 0) MUST be rejected because opened == 0!
+        let valid_zero_unshifted = engine.deal_secret(0).unwrap();
+        let err2 = EpochRatchetEngine::verify_epoch_bound_slot(
+            5002,
+            1,
+            &engine,
+            &valid_zero_unshifted,
+            &commit,
+        )
+        .expect_err("unshifted 0 AuthValue MUST be rejected!");
+        assert_eq!(err2.reason, CheaterReason::GlobalMacCheckAbort);
+
+        // C-15 exploit #2: Primary ratchet_spdz_epoch shifts epoch offsets so old zero-balance
+        // slots CANNOT replay into Epoch 2!
+        let zero_e1 = EpochRatchetEngine::deal_epoch_bound_slot(1, &engine, 0).unwrap();
+        let tr = engine.generate_beaver_triple().unwrap();
+        let mut ratchet = EpochRatchetEngine::new(1);
+        let e2 = ratchet
+            .ratchet_spdz_epoch(5010, &engine, &[zero_e1.clone()], vec![tr], &commit)
+            .unwrap();
+        assert_eq!(
+            EpochRatchetEngine::verify_epoch_bound_slot(5011, 2, &e2.engine, &e2.slots[0], &commit)
+                .unwrap(),
+            0
+        );
+        assert!(
+            EpochRatchetEngine::verify_epoch_bound_slot(5012, 2, &e2.engine, &zero_e1, &commit)
+                .is_err(),
+            "old Epoch-1 zero slot MUST NOT verify in Epoch 2!"
         );
     }
 }

@@ -871,6 +871,11 @@ impl VernamWallet {
                 "num_validators must be >= 1".into(),
             ));
         }
+        if config.shamir_threshold < 2 {
+            return Err(WalletError::InvalidConfig(
+                "shamir_threshold must be >= 2 (threshold 1 leaks plaintext shares)".into(),
+            ));
+        }
         if config.bucket_size == 0 || config.range_bits == 0 || config.range_bits > 64 {
             return Err(WalletError::InvalidConfig(
                 "bucket_size must be >= 1 and range_bits in 1..=64".into(),
@@ -1258,11 +1263,15 @@ impl VernamWallet {
             });
         }
 
-        let threshold = self
-            .config
-            .shamir_threshold
-            .min(self.metadata.num_validators)
-            .max(1);
+        // M-10: Never silently clamp shamir_threshold down to 1 (which emits unblinded plaintext
+        // bits!). Strictly require 2 <= shamir_threshold < num_validators.
+        let threshold = self.config.shamir_threshold;
+        if threshold < 2 || threshold >= self.metadata.num_validators {
+            return Err(WalletError::InvalidConfig(format!(
+                "shielded transfers require 2 <= shamir_threshold < num_validators (got threshold={threshold}, num_validators={})",
+                self.metadata.num_validators
+            )));
+        }
 
         let req = ConfidentialTransferRequest::new(
             self.metadata.account_id as usize,
@@ -1544,14 +1553,8 @@ impl WalletRpcClient {
         account_id: u32,
         count: usize,
     ) -> Result<String, WalletError> {
-        if !is_loopback_host(&self.host) {
-            return Err(WalletError::InvalidConfig(format!(
-                "refusing to transmit secret auth keys over plaintext http:// to remote host '{}'; use a loopback TLS/QKD/OTP tunnel",
-                self.host
-            )));
-        }
         let body = format!("{{\"account_id\":{account_id},\"count\":{count}}}");
-        self.request("POST", "/account/register", Some(&body))
+        self.request_with_loopback_check("POST", "/account/register", Some(&body), true)
     }
 
     /// `POST /tx/express` with mandatory one-time Carter-Wegman authentication (`auth_pad_id`, `auth_tag`).
@@ -1639,12 +1642,6 @@ impl WalletRpcClient {
         owner_pubkey: &OtsPublicKey,
         owner_sig: &OtsSignature,
     ) -> Result<String, WalletError> {
-        if !is_loopback_host(&self.host) {
-            return Err(WalletError::InvalidConfig(format!(
-                "refusing to transmit secret UssVerifierShare over plaintext http:// to remote host '{}'; use a loopback TLS/QKD/OTP tunnel",
-                self.host
-            )));
-        }
         let acct_hex = account.to_hex();
         let share_hex = bytes_to_hex(&share.to_bytes());
         let pk_hex = bytes_to_hex(&owner_pubkey.to_bytes());
@@ -1653,7 +1650,7 @@ impl WalletRpcClient {
             "{{\"account_hex\":\"{}\",\"verifier_x\":{},\"slot_id\":{},\"share_hex\":\"{}\",\"owner_pubkey_hex\":\"{}\",\"owner_sig_hex\":\"{}\"}}",
             acct_hex, share.verifier_x, share.slot_id, share_hex, pk_hex, sig_hex
         );
-        self.request("POST", "/uss/share", Some(&body))
+        self.request_with_loopback_check("POST", "/uss/share", Some(&body), true)
     }
 
     /// `POST /pop/commit` — submit a Proof-of-Pad (PoP) miner commitment to receive a challenge.
@@ -1707,18 +1704,49 @@ impl WalletRpcClient {
         path: &str,
         json_body: Option<&str>,
     ) -> Result<String, WalletError> {
+        self.request_with_loopback_check(method, path, json_body, false)
+    }
+
+    /// Perform a raw HTTP/1.1 request, enforcing POST-DNS resolution `sock_addr.ip().is_loopback()`
+    /// when `require_loopback` is true (closing M-10 pre-resolution `"localhost"` bypass).
+    fn request_with_loopback_check(
+        &self,
+        method: &str,
+        path: &str,
+        json_body: Option<&str>,
+        require_loopback: bool,
+    ) -> Result<String, WalletError> {
         let addr_host = if self.host.contains(':') && !self.host.starts_with('[') {
             format!("[{}]:{}", self.host, self.port)
         } else {
             format!("{}:{}", self.host, self.port)
         };
 
-        let mut addrs = addr_host.to_socket_addrs().map_err(|e| {
-            WalletError::RpcError(format!("failed to resolve '{addr_host}': {e}"))
+        if require_loopback && !is_loopback_host(&self.host) {
+            // If host is a non-loopback literal IP or non-localhost hostname, fail immediately
+            // before any DNS lookup; for "localhost" we STILL verify post-resolution IP below!
+            if !self.host.eq_ignore_ascii_case("localhost") {
+                return Err(WalletError::InvalidConfig(format!(
+                    "refusing to transmit secrets over plaintext http:// to remote host '{}'; use a loopback TLS/QKD/OTP tunnel",
+                    self.host
+                )));
+            }
+        }
+
+        let addrs: Vec<std::net::SocketAddr> = addr_host
+            .to_socket_addrs()
+            .map_err(|e| WalletError::RpcError(format!("failed to resolve '{addr_host}': {e}")))?
+            .collect();
+        let sock_addr = *addrs.first().ok_or_else(|| {
+            WalletError::RpcError(format!("no addresses resolved for '{addr_host}'"))
         })?;
-        let sock_addr = addrs
-            .next()
-            .ok_or_else(|| WalletError::RpcError(format!("no addresses resolved for '{addr_host}'")))?;
+        if require_loopback && !addrs.iter().all(|a| a.ip().is_loopback()) {
+            return Err(WalletError::InvalidConfig(format!(
+                "refusing plaintext secret transmission: resolved address '{}' for '{}' is not loopback",
+                sock_addr.ip(),
+                self.host
+            )));
+        }
 
         let mut stream = TcpStream::connect_timeout(&sock_addr, self.timeout).map_err(|e| {
             WalletError::RpcError(format!("failed to connect to {sock_addr}: {e}"))
@@ -1880,9 +1908,8 @@ fn parse_http_endpoint(raw_url: &str) -> Result<(String, u16, String), WalletErr
 }
 
 fn is_loopback_host(host: &str) -> bool {
-    if host.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
+    // M-10: Never blindly trust `"localhost"` pre-resolution; only literal loopback IPs pass
+    // static host checks, while `"localhost"` must ALSO pass post-DNS `ip().is_loopback()`!
     host.parse::<std::net::IpAddr>()
         .is_ok_and(|ip| ip.is_loopback())
 }
@@ -3251,5 +3278,33 @@ mod tests {
                 .contains("\"installed\":true")
         );
         server.join().unwrap();
+    }
+
+    #[test]
+    fn test_m10_shamir_threshold_no_downgrade_and_loopback_host_check() {
+        let tmp = TempWalletDir::new("m10_threshold");
+        let mut cfg = WalletConfig::default();
+        cfg.shamir_threshold = 1;
+        assert!(matches!(
+            VernamWallet::create_with_config(tmp.path(), "bad_t", 1, 4, 2, DEFAULT_NODE_URL, cfg),
+            Err(WalletError::InvalidConfig(_))
+        ));
+
+        // 2 validators with threshold 3 (or 2 >= num_validators) MUST fail closed on shielded
+        // transfer instead of clamping threshold down to 1!
+        let tmp2 = TempWalletDir::new("m10_small_n");
+        let mut w2 = VernamWallet::create(tmp2.path(), "small_n", 1, 2, 2, DEFAULT_NODE_URL)
+            .expect("create express wallet with 2 validators");
+        w2.metadata.local_shielded_balance = 1_000;
+        assert!(matches!(
+            w2.prepare_shielded_transfer(0, 1, 100),
+            Err(WalletError::InvalidConfig(_))
+        ));
+
+        // M-10: Pre-resolution `"localhost"` string is NOT blindly trusted by `is_loopback_host`.
+        assert!(!is_loopback_host("localhost"));
+        assert!(is_loopback_host("127.0.0.1"));
+        assert!(is_loopback_host("::1"));
+        assert!(!is_loopback_host("10.0.0.1"));
     }
 }

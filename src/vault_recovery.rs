@@ -431,25 +431,30 @@ impl SingleShareVault {
         let mut pss_epoch: u64 = 0;
         let mut slots: BTreeMap<(u32, u32), u128> = BTreeMap::new();
 
-        // Validate validator_x ownership BEFORE opening/locking WalPadBook so mismatched
-        // validator_x attempts fail immediately with SingleShareInvariantViolation.
+        // H-21: Enforce strict pre-snapshot validator_x ownership binding.
+        let mut needs_genesis_snapshot = false;
         if let Some(snap) = snapshot_opt {
-            if !snap.validators.is_empty() {
-                if snap.validators.len() != 1 || snap.validators[0].validator_id != validator_x {
-                    return Err(VaultRecoveryError::SingleShareInvariantViolation(format!(
-                        "vault belongs to validator(s) {:?}, cannot open as validator_x={validator_x}",
-                        snap.validators
-                            .iter()
-                            .map(|v| v.validator_id)
-                            .collect::<Vec<_>>()
-                    )));
-                }
+            if snap.validators.len() != 1 || snap.validators[0].validator_id != validator_x {
+                return Err(VaultRecoveryError::SingleShareInvariantViolation(format!(
+                    "vault belongs to validator(s) {:?}, cannot open as validator_x={validator_x}",
+                    snap.validators
+                        .iter()
+                        .map(|v| v.validator_id)
+                        .collect::<Vec<_>>()
+                )));
             }
             pss_epoch = snap.pss_epoch;
             for persisted in snap.shielded_slots {
                 let single = extract_strict_single_share(&persisted)?;
                 slots.insert((single.bucket_id, single.slot_id), single.share_i);
             }
+        } else {
+            if !wal_events.is_empty() {
+                return Err(VaultRecoveryError::SingleShareInvariantViolation(
+                    "vault has WAL events without genesis validator_x ownership snapshot".into(),
+                ));
+            }
+            needs_genesis_snapshot = true;
         }
 
         for ev in wal_events {
@@ -479,7 +484,7 @@ impl SingleShareVault {
             WalPadBook::create(&pad_path, pad_enc_key_bytes, initial_pages)?
         };
 
-        Ok(Self {
+        let mut vault = Self {
             vault_dir,
             validator_x,
             pss_epoch,
@@ -488,7 +493,11 @@ impl SingleShareVault {
             pad_book,
             slots,
             compact_threshold: DEFAULT_VAULT_COMPACT_THRESHOLD,
-        })
+        };
+        if needs_genesis_snapshot {
+            vault.checkpoint()?;
+        }
+        Ok(vault)
     }
 
     /// Configure the WAL compaction threshold (minimum 1).
@@ -752,84 +761,288 @@ pub struct ByzantineRecoveryResult {
 /// Sample a random degree-`(threshold - 1)` blinding polynomial `delta(X)` over `F_(2^127 - 1)`
 /// strictly constrained to `delta(target_x) = 0`, and evaluate it at every helper coordinate `x_j`.
 ///
-/// Construction:
-/// - Samples `c_1, ..., c_{t-1}` uniformly at random from `F_(2^127 - 1)` via OS randomness.
-/// - Computes `c_0 = -sum_{m=1}^{t-1} c_m * target_x^m (mod PRIME_P)` so `delta(target_x) == 0`.
-/// - Evaluates `delta(x_j)` for each `x_j in helper_xs` and volatile-zeroizes all coefficients
-///   before returning `Vec<(x_j, delta(x_j))>`.
+/// One helper's verifiable bivariate Herzberg blinding row polynomial `f_{k,j}(X) = B_k(X, x_j)`
+/// of degree `<= threshold - 1` satisfying `f_{k,j}(target_x) == 0` and pairwise symmetry
+/// `f_{k,j}(x_i) == f_{k,i}(x_j)` (C-16).
 ///
-/// In Herzberg's protocol, every helper `V_k` calls this function independently and distributes
-/// `(x_j, delta_k(x_j))` to each helper `V_j` over pairwise OTP channels. As long as at least
-/// one helper is honest, the aggregate blinding polynomial `Delta(X) = sum_k delta_k(X)` has
-/// uniform random `Delta(0)`, hiding `P(0)` and every helper's share `P(x_j)` with 0 bits leaked
-/// while preserving `P'(target_x) = P(target_x) + Delta(target_x) = P(target_x)`.
+/// Redacted in `Debug` and volatile-zeroized on `Drop`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct BivariateBlindingRow {
+    pub dealer_x: u64,
+    pub recipient_x: u64,
+    pub row_coeffs: Vec<u128>,
+}
+
+impl BivariateBlindingRow {
+    /// Evaluate `f_{k,j}(x) mod PRIME_P`.
+    #[inline]
+    pub fn eval_at(&self, x: u128) -> u128 {
+        eval_poly_horner(&self.row_coeffs, x)
+    }
+
+    /// Extract this helper's univariate blind `delta_k(x_j) = B_k(0, x_j) = f_{k,j}(0)`.
+    #[inline]
+    pub fn blind_at_zero(&self) -> u128 {
+        self.row_coeffs.first().copied().unwrap_or(0)
+    }
+}
+
+impl fmt::Debug for BivariateBlindingRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BivariateBlindingRow")
+            .field("dealer_x", &self.dealer_x)
+            .field("recipient_x", &self.recipient_x)
+            .field("degree", &self.row_coeffs.len().saturating_sub(1))
+            .field("row_coeffs", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Drop for BivariateBlindingRow {
+    fn drop(&mut self) {
+        for c in &mut self.row_coeffs {
+            zeroize_u128(c);
+        }
+    }
+}
+
+/// Output of a verified bivariate Herzberg blinding round separating honest and Byzantine dealers.
+#[derive(Debug)]
+pub struct VerifiedBivariateBlinding {
+    /// For each helper index `j`, the list of verified `BivariateBlindingRow`s from qualified dealers.
+    pub per_helper_rows: Vec<Vec<BivariateBlindingRow>>,
+    pub qualified_dealers: Vec<u64>,
+    pub disqualified_dealers: Vec<u64>,
+}
+
+/// Verifiable bivariate Herzberg blinding generator (C-16):
+///
+/// Samples a uniform random symmetric bivariate polynomial `Q(X, Y)` of degree `<= threshold - 2`
+/// in each variable, defines `B_k(X, Y) = (X - target_x) * (Y - target_x) * Q(X, Y)` (which is
+/// identically symmetric, has degree `<= threshold - 1` in each variable, vanishes on `X = target_x`
+/// and `Y = target_x`, and has uniform random `B_k(0, 0)`), and emits the row polynomial
+/// `f_{k,j}(X) = B_k(X, x_j)` for every helper `x_j in helper_xs`.
 pub fn prepare_recovery_blinding(
+    dealer_x: u64,
     target_x: u64,
     helper_xs: &[u64],
     threshold: usize,
-) -> Result<Vec<(u64, u128)>, VaultRecoveryError> {
+) -> Result<Vec<BivariateBlindingRow>, VaultRecoveryError> {
     validate_recovery_coordinates(target_x, helper_xs, threshold)?;
-
-    // Sample c_1 .. c_{t-1} uniformly in F_(2^127 - 1) and set c_0 so delta(target_x) == 0.
-    let mut coeffs = vec![0u128; threshold];
-    let xr = target_x as u128;
-    let mut x_pow = xr;
-    let mut sum_higher: u128 = 0;
-
-    for coeff in coeffs.iter_mut().skip(1) {
-        let c = random_field_elem();
-        *coeff = c;
-        sum_higher = add_mod(sum_higher, mul_mod(c, x_pow));
-        x_pow = mul_mod(x_pow, xr);
-    }
-    coeffs[0] = sub_mod(0, sum_higher);
-
-    // Explicit mathematical invariant verification: delta(target_x) MUST equal 0 mod PRIME_P.
-    let check_at_target = eval_poly_horner(&coeffs, xr);
-    debug_assert_eq!(check_at_target, 0);
-    if check_at_target != 0 {
-        for c in &mut coeffs {
-            zeroize_u128(c);
-        }
+    if dealer_x == 0 || dealer_x == target_x {
         return Err(VaultRecoveryError::InvalidParameters(
-            "internal blinding polynomial failed delta(target_x) == 0 invariant".into(),
+            "dealer_x must be non-zero and distinct from target_x".into(),
         ));
     }
 
-    let mut evaluations = Vec::with_capacity(helper_xs.len());
+    // Build symmetric matrix Q[a][b] = Q[b][a] for 0 <= a, b < threshold - 1.
+    let q_dim = threshold - 1;
+    let mut q_mat = vec![vec![0u128; q_dim]; q_dim];
+    for a in 0..q_dim {
+        for b in a..q_dim {
+            let v = random_field_elem();
+            q_mat[a][b] = v;
+            q_mat[b][a] = v;
+        }
+    }
+
+    // Multiply by (X - target_x) * (Y - target_x) to form symmetric B[a][b] for 0 <= a, b < threshold.
+    let xr = target_x as u128;
+    let neg_xr = sub_mod(0, xr);
+    let mut tmp = vec![vec![0u128; q_dim]; threshold];
+    for a in 0..q_dim {
+        for b in 0..q_dim {
+            let qab = q_mat[a][b];
+            tmp[a][b] = add_mod(tmp[a][b], mul_mod(neg_xr, qab));
+            tmp[a + 1][b] = add_mod(tmp[a + 1][b], qab);
+        }
+    }
+    let mut b_mat = vec![vec![0u128; threshold]; threshold];
+    for a in 0..threshold {
+        for b in 0..q_dim {
+            let tab = tmp[a][b];
+            b_mat[a][b] = add_mod(b_mat[a][b], mul_mod(neg_xr, tab));
+            b_mat[a][b + 1] = add_mod(b_mat[a][b + 1], tab);
+        }
+    }
+
+    // Evaluate row polynomial f_{k,j}(X) = B_k(X, x_j) for each helper x_j.
+    let mut rows = Vec::with_capacity(helper_xs.len());
     for &xj in helper_xs {
-        let val = eval_poly_horner(&coeffs, xj as u128);
-        evaluations.push((xj, val));
+        let mut row_coeffs = vec![0u128; threshold];
+        for a in 0..threshold {
+            row_coeffs[a] = eval_poly_horner(&b_mat[a], xj as u128);
+        }
+        let check_at_target = eval_poly_horner(&row_coeffs, xr);
+        debug_assert_eq!(check_at_target, 0);
+        if check_at_target != 0 {
+            for row in &mut q_mat {
+                for c in row {
+                    zeroize_u128(c);
+                }
+            }
+            for row in &mut tmp {
+                for c in row {
+                    zeroize_u128(c);
+                }
+            }
+            for row in &mut b_mat {
+                for c in row {
+                    zeroize_u128(c);
+                }
+            }
+            return Err(VaultRecoveryError::InvalidParameters(
+                "internal bivariate blinding failed B(target_x, x_j) == 0 invariant".into(),
+            ));
+        }
+        rows.push(BivariateBlindingRow {
+            dealer_x,
+            recipient_x: xj,
+            row_coeffs,
+        });
     }
 
-    // Volatile-zeroize all polynomial coefficients before returning.
-    for c in &mut coeffs {
-        zeroize_u128(c);
+    for row in &mut q_mat {
+        for c in row {
+            zeroize_u128(c);
+        }
     }
-    zeroize_u128(&mut sum_higher);
+    for row in &mut tmp {
+        for c in row {
+            zeroize_u128(c);
+        }
+    }
+    for row in &mut b_mat {
+        for c in row {
+            zeroize_u128(c);
+        }
+    }
 
-    Ok(evaluations)
+    Ok(rows)
 }
 
-/// Combine a helper validator's own Shamir share `P(x_j)` with all incoming blinding evaluations
-/// `delta_k(x_j)` in `F_(2^127 - 1)`:
+/// Verify every dealer's bivariate Herzberg blinding rows (C-16):
+/// 1. `row_coeffs.len() == threshold` and all coefficients `< PRIME_P`,
+/// 2. `f_{k,j}(target_x) == 0` for every helper `j` (blocks constant offset `C != 0` injection),
+/// 3. Pairwise symmetry `f_{k,j}(x_i) == f_{k,i}(x_j)` for all helper pairs `(i, j)` (blocks
+///    inconsistent/non-degree-`(t-1)` Byzantine blinds and isolates Byzantine dealers without DoS).
+pub fn verify_bivariate_blinding_round(
+    target_x: u64,
+    helper_xs: &[u64],
+    threshold: usize,
+    dealer_rows: &[Vec<BivariateBlindingRow>],
+) -> Result<VerifiedBivariateBlinding, VaultRecoveryError> {
+    validate_recovery_coordinates(target_x, helper_xs, threshold)?;
+    let m = helper_xs.len();
+    let xr = target_x as u128;
+
+    let mut per_helper_rows: Vec<Vec<BivariateBlindingRow>> =
+        (0..m).map(|_| Vec::with_capacity(dealer_rows.len())).collect();
+    let mut qualified_dealers = Vec::new();
+    let mut disqualified_dealers = Vec::new();
+
+    for rows in dealer_rows {
+        let Some(first) = rows.first() else {
+            continue;
+        };
+        let dealer_x = first.dealer_x;
+        let mut valid = rows.len() == m && dealer_x != 0 && dealer_x != target_x;
+
+        if valid {
+            for (j, row) in rows.iter().enumerate() {
+                if row.dealer_x != dealer_x
+                    || row.recipient_x != helper_xs[j]
+                    || row.row_coeffs.len() != threshold
+                    || row.row_coeffs.iter().any(|&c| c >= PRIME_P)
+                {
+                    valid = false;
+                    break;
+                }
+                if row.eval_at(xr) != 0 {
+                    valid = false;
+                    break;
+                }
+            }
+        }
+        if valid {
+            'pair_check: for i in 0..m {
+                for j in (i + 1)..m {
+                    let lhs = rows[j].eval_at(helper_xs[i] as u128);
+                    let rhs = rows[i].eval_at(helper_xs[j] as u128);
+                    if lhs != rhs {
+                        valid = false;
+                        break 'pair_check;
+                    }
+                }
+            }
+        }
+
+        if valid {
+            qualified_dealers.push(dealer_x);
+            for (j, row) in rows.iter().enumerate() {
+                per_helper_rows[j].push(row.clone());
+            }
+        } else {
+            disqualified_dealers.push(dealer_x);
+        }
+    }
+
+    if qualified_dealers.is_empty() {
+        return Err(VaultRecoveryError::ByzantineRecoveryFailed {
+            total_helpers: m,
+            threshold,
+        });
+    }
+
+    Ok(VerifiedBivariateBlinding {
+        per_helper_rows,
+        qualified_dealers,
+        disqualified_dealers,
+    })
+}
+
+/// Combine a helper validator's own Shamir share `P(own_x)` with verified bivariate blinding rows
+/// `incoming_rows` in `F_(2^127 - 1)`, enforcing `f_{k,j}(target_x) == 0` and degree `<= t - 1`
+/// on every single incoming row (C-16):
 ///
-/// `P'(x_j) = (own_share + sum(incoming_blinds)) mod PRIME_P`.
-///
-/// Strictly validates that `own_share` and every blind in `incoming_blinds` are canonical `< PRIME_P`.
+/// `P'(own_x) = (own_share + sum_k f_{k,j}(0)) mod PRIME_P`.
 pub fn compute_blinded_helper_share(
+    own_x: u64,
     own_share: u128,
-    incoming_blinds: &[u128],
+    target_x: u64,
+    threshold: usize,
+    incoming_rows: &[BivariateBlindingRow],
 ) -> Result<u128, VaultRecoveryError> {
-    if own_share >= PRIME_P {
+    if target_x == 0 {
+        return Err(VaultRecoveryError::InvalidTargetX);
+    }
+    if own_share >= PRIME_P || (target_x as u128) >= PRIME_P || (own_x as u128) >= PRIME_P {
         return Err(VaultRecoveryError::NonCanonicalFieldElement);
     }
+    if threshold < 2 || incoming_rows.is_empty() {
+        return Err(VaultRecoveryError::InvalidParameters(
+            "compute_blinded_helper_share requires threshold >= 2 and >= 1 verified blinding row"
+                .into(),
+        ));
+    }
+    let xr = target_x as u128;
     let mut acc = own_share;
-    for &b in incoming_blinds {
-        if b >= PRIME_P {
+    for row in incoming_rows {
+        if row.recipient_x != own_x || row.row_coeffs.len() != threshold {
+            return Err(VaultRecoveryError::InvalidParameters(
+                "blinding row recipient_x or degree mismatch".into(),
+            ));
+        }
+        if row.row_coeffs.iter().any(|&c| c >= PRIME_P) {
             return Err(VaultRecoveryError::NonCanonicalFieldElement);
         }
-        acc = add_mod(acc, b);
+        if row.eval_at(xr) != 0 {
+            return Err(VaultRecoveryError::InconsistentShares {
+                expected_degree: threshold - 1,
+                helper_count: incoming_rows.len(),
+            });
+        }
+        acc = add_mod(acc, row.blind_at_zero());
     }
     Ok(acc)
 }
@@ -911,39 +1124,26 @@ pub fn recover_with_byzantine_filtering(
         });
     }
 
-    // Search t-subsets in deterministic lexicographic order; stop immediately once a subset's
-    // polynomial reaches `min_honest` agreement (proven unique above).
-    let mut indices: Vec<usize> = (0..threshold).collect();
-    let mut subset_buf: Vec<(u64, u128)> = Vec::with_capacity(threshold);
-
-    loop {
-        subset_buf.clear();
-        for &idx in &indices {
-            subset_buf.push(blinded_helper_shares[idx]);
-        }
-
+    // H-21: Polynomial-time O(m^3) Berlekamp-Welch Reed-Solomon decoding over F_(2^127 - 1).
+    // Replaces exponential C(m, t) subset enumeration (which hung for days on m = 32, t = 16).
+    let max_errors = (m - threshold) / 2;
+    if let Some(p_coeffs) = berlekamp_welch_decode(blinded_helper_shares, threshold, max_errors) {
         let mut honest_xs = Vec::with_capacity(m);
         let mut byzantine_xs = Vec::new();
         for &(xj, yj) in blinded_helper_shares {
-            let predicted = lagrange_eval_at(&subset_buf, xj as u128);
-            if predicted == yj {
+            if eval_poly_horner(&p_coeffs, xj as u128) == yj {
                 honest_xs.push(xj);
             } else {
                 byzantine_xs.push(xj);
             }
         }
-
         if honest_xs.len() >= min_honest {
-            let recovered_share = lagrange_eval_at(&subset_buf, target_x as u128);
+            let recovered_share = eval_poly_horner(&p_coeffs, target_x as u128);
             return Ok(ByzantineRecoveryResult {
                 recovered_share,
                 honest_helper_xs: honest_xs,
                 byzantine_helper_xs: byzantine_xs,
             });
-        }
-
-        if !next_combination(&mut indices, m) {
-            break;
         }
     }
 
@@ -1084,25 +1284,136 @@ fn lagrange_eval_at(points: &[(u64, u128)], eval_x: u128) -> u128 {
     acc
 }
 
-/// Advance `indices` (strictly increasing `k`-combination of `0..n`) to the next lexicographic
-/// combination. Returns `false` when all combinations have been exhausted.
-fn next_combination(indices: &mut [usize], n: usize) -> bool {
-    let k = indices.len();
-    if k == 0 || k > n {
-        return false;
+/// Polynomial-time `O(m^3)` Berlekamp-Welch decoder over `F_(2^127 - 1)` (H-21).
+///
+/// Finds the unique polynomial `P(x)` of degree `<= k - 1` agreeing with at least `m - e` of the
+/// `m` supplied `(x_i, y_i)` points where `e <= floor((m - k) / 2)`.
+fn berlekamp_welch_decode(points: &[(u64, u128)], k: usize, e: usize) -> Option<Vec<u128>> {
+    if e == 0 || k == 0 || points.len() < k + 2 * e {
+        return None;
     }
-    let mut i = k;
-    while i > 0 {
-        i -= 1;
-        if indices[i] != i + n - k {
-            indices[i] += 1;
-            for j in (i + 1)..k {
-                indices[j] = indices[j - 1] + 1;
+    let m = points.len();
+    let q_cols = k + e; // q_0 .. q_{k+e-1}
+    let e_cols = e; // e_0 .. e_{e-1} (with monic e_e = 1)
+    let num_vars = q_cols + e_cols;
+
+    // Build augmented matrix [A | b] of size m x (num_vars + 1):
+    // sum_{j=0}^{k+e-1} q_j * x_i^j - y_i * sum_{j=0}^{e-1} e_j * x_i^j = y_i * x_i^e (mod PRIME_P)
+    let mut mat = vec![vec![0u128; num_vars + 1]; m];
+    for (row_idx, &(xi_u64, yi)) in points.iter().enumerate() {
+        let xi = xi_u64 as u128;
+        let mut x_pow = 1u128;
+        for j in 0..q_cols {
+            mat[row_idx][j] = x_pow;
+            x_pow = mul_mod(x_pow, xi);
+        }
+        let mut xe_pow = 1u128;
+        for j in 0..e_cols {
+            mat[row_idx][q_cols + j] = sub_mod(0, mul_mod(yi, xe_pow));
+            xe_pow = mul_mod(xe_pow, xi);
+        }
+        // RHS = y_i * x_i^e
+        mat[row_idx][num_vars] = mul_mod(yi, xe_pow);
+    }
+
+    // Gauss-Jordan elimination to RREF over F_(2^127 - 1).
+    let mut pivot_cols: Vec<Option<usize>> = vec![None; m];
+    let mut row = 0usize;
+    for col in 0..num_vars {
+        if row >= m {
+            break;
+        }
+        let mut pivot_row = None;
+        for r in row..m {
+            if mat[r][col] != 0 {
+                pivot_row = Some(r);
+                break;
             }
-            return true;
+        }
+        let Some(pr) = pivot_row else {
+            continue;
+        };
+        mat.swap(row, pr);
+        let inv_p = inv_mod(mat[row][col]);
+        for c in col..=num_vars {
+            mat[row][c] = mul_mod(mat[row][c], inv_p);
+        }
+        for r in 0..m {
+            if r == row || mat[r][col] == 0 {
+                continue;
+            }
+            let factor = mat[r][col];
+            for c in col..=num_vars {
+                let prod = mul_mod(factor, mat[row][c]);
+                mat[r][c] = sub_mod(mat[r][c], prod);
+            }
+        }
+        pivot_cols[row] = Some(col);
+        row += 1;
+    }
+
+    // Check consistency: any all-zero LHS row must have RHS == 0.
+    for r in row..m {
+        if mat[r][num_vars] != 0 {
+            return None;
         }
     }
-    false
+
+    // Extract particular solution (free variables set to 0).
+    let mut sol = vec![0u128; num_vars];
+    for r in 0..row {
+        if let Some(col) = pivot_cols[r] {
+            sol[col] = mat[r][num_vars];
+        }
+    }
+
+    let q_poly = sol[..q_cols].to_vec();
+    let mut e_poly = Vec::with_capacity(e + 1);
+    e_poly.extend_from_slice(&sol[q_cols..num_vars]);
+    e_poly.push(1u128); // monic leading term x^e
+
+    // Exact polynomial division Q(x) / E(x) -> (P(x), R(x)); require R(x) == 0.
+    let (p_poly, rem) = poly_div_exact(&q_poly, &e_poly)?;
+    if rem.iter().any(|&c| c != 0) || p_poly.len() > k {
+        return None;
+    }
+    let mut padded = p_poly;
+    padded.resize(k, 0);
+    Some(padded)
+}
+
+/// Exact polynomial long division `num / den` over `F_(2^127 - 1)` returning `(quot, rem)`.
+fn poly_div_exact(num: &[u128], den: &[u128]) -> Option<(Vec<u128>, Vec<u128>)> {
+    let mut d_deg = den.len();
+    while d_deg > 0 && den[d_deg - 1] == 0 {
+        d_deg -= 1;
+    }
+    if d_deg == 0 {
+        return None;
+    }
+    let den_lead_inv = inv_mod(den[d_deg - 1]);
+    let mut rem = num.to_vec();
+    let mut r_deg = rem.len();
+    while r_deg > 0 && rem[r_deg - 1] == 0 {
+        r_deg -= 1;
+    }
+    if r_deg < d_deg {
+        return Some((vec![0u128], rem));
+    }
+    let mut quot = vec![0u128; r_deg - d_deg + 1];
+    while r_deg >= d_deg {
+        let shift = r_deg - d_deg;
+        let coeff = mul_mod(rem[r_deg - 1], den_lead_inv);
+        quot[shift] = coeff;
+        for i in 0..d_deg {
+            let prod = mul_mod(coeff, den[i]);
+            rem[shift + i] = sub_mod(rem[shift + i], prod);
+        }
+        while r_deg > 0 && rem[r_deg - 1] == 0 {
+            r_deg -= 1;
+        }
+    }
+    Some((quot, rem))
 }
 
 // =============================================================================
@@ -1158,8 +1469,7 @@ mod tests {
             .collect()
     }
 
-    /// Run a complete multi-helper Herzberg recovery blinding round where EVERY helper
-    /// independently generates a degree-(t-1) zero-at-target_x blinding polynomial.
+    /// Run a complete multi-helper verifiable bivariate Herzberg recovery blinding round (C-16).
     fn run_full_herzberg_blinding(
         target_x: u64,
         helper_shares: &[(u64, u128)],
@@ -1168,24 +1478,29 @@ mod tests {
         let helper_xs: Vec<u64> = helper_shares.iter().map(|&(x, _)| x).collect();
         let m = helper_xs.len();
 
-        // Each helper k samples delta_k(X) with delta_k(target_x) == 0 and sends delta_k(x_j) to helper j.
-        let mut incoming_per_helper: Vec<Vec<u128>> = vec![Vec::with_capacity(m); m];
-        for _k in 0..m {
-            let evals = prepare_recovery_blinding(target_x, &helper_xs, threshold).unwrap();
-            assert_eq!(evals.len(), m);
-            for (j, &(xj, blind_val)) in evals.iter().enumerate() {
-                assert_eq!(xj, helper_xs[j]);
-                incoming_per_helper[j].push(blind_val);
-            }
+        let mut dealer_rows: Vec<Vec<BivariateBlindingRow>> = Vec::with_capacity(m);
+        for &dealer_x in &helper_xs {
+            let rows = prepare_recovery_blinding(dealer_x, target_x, &helper_xs, threshold).unwrap();
+            assert_eq!(rows.len(), m);
+            dealer_rows.push(rows);
         }
+        let verified =
+            verify_bivariate_blinding_round(target_x, &helper_xs, threshold, &dealer_rows).unwrap();
+        assert_eq!(verified.qualified_dealers.len(), m);
+        assert!(verified.disqualified_dealers.is_empty());
 
-        // Each helper j computes P'(x_j) = P(x_j) + sum_k delta_k(x_j).
         helper_shares
             .iter()
             .enumerate()
             .map(|(j, &(xj, own_share))| {
-                let blinded =
-                    compute_blinded_helper_share(own_share, &incoming_per_helper[j]).unwrap();
+                let blinded = compute_blinded_helper_share(
+                    xj,
+                    own_share,
+                    target_x,
+                    threshold,
+                    &verified.per_helper_rows[j],
+                )
+                .unwrap();
                 (xj, blinded)
             })
             .collect()
@@ -1327,7 +1642,7 @@ mod tests {
             // 4) Explicitly verify target_x == 0 is ALWAYS rejected!
             let helper_xs: Vec<u64> = helper_shares.iter().map(|&(x, _)| x).collect();
             assert!(matches!(
-                prepare_recovery_blinding(0, &helper_xs, threshold),
+                prepare_recovery_blinding(helper_xs[0], 0, &helper_xs, threshold),
                 Err(VaultRecoveryError::InvalidTargetX)
             ));
             let blinded = run_full_herzberg_blinding(target_x, helper_shares, threshold);
@@ -1428,6 +1743,109 @@ mod tests {
                 "ambiguous Byzantine case must fail closed, got {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_c16_and_h21_verifiable_bivariate_blinding_berlekamp_welch_32_and_pre_snapshot_binding() {
+        // C-16 regression: 1 Byzantine helper injects constant offset C != 0 into its blinding
+        // polynomial -> MUST be disqualified by verify_bivariate_blinding_round AND rejected by
+        // compute_blinded_helper_share, leaving honest helpers recovering exact P(target_x)!
+        let secret = 999_888_777u128;
+        let threshold = 3;
+        let all_xs = [1u64, 2, 3, 4, 5, 6];
+        let all_shares = shamir_split(secret, &all_xs, threshold);
+        let (target_x, expected_share) = all_shares[5];
+        let helper_shares = &all_shares[..5];
+        let helper_xs: Vec<u64> = helper_shares.iter().map(|&(x, _)| x).collect();
+
+        let mut dealer_rows: Vec<Vec<BivariateBlindingRow>> = helper_xs
+            .iter()
+            .map(|&dx| prepare_recovery_blinding(dx, target_x, &helper_xs, threshold).unwrap())
+            .collect();
+        // Byzantine dealer x = 3 adds constant offset C = 777 to every helper's row!
+        for row in &mut dealer_rows[2] {
+            row.row_coeffs[0] = add_mod(row.row_coeffs[0], 777);
+        }
+        // Direct use of the poisoned row in compute_blinded_helper_share MUST fail closed!
+        assert!(compute_blinded_helper_share(
+            helper_xs[0],
+            helper_shares[0].1,
+            target_x,
+            threshold,
+            &[dealer_rows[2][0].clone()],
+        )
+        .is_err());
+
+        // Round verification disqualifies Byzantine dealer x = 3 and preserves honest liveness!
+        let verified =
+            verify_bivariate_blinding_round(target_x, &helper_xs, threshold, &dealer_rows).unwrap();
+        assert_eq!(verified.disqualified_dealers, vec![3]);
+        assert_eq!(verified.qualified_dealers, vec![1, 2, 4, 5]);
+        let blinded: Vec<(u64, u128)> = helper_shares
+            .iter()
+            .enumerate()
+            .map(|(j, &(xj, own_share))| {
+                let b = compute_blinded_helper_share(
+                    xj,
+                    own_share,
+                    target_x,
+                    threshold,
+                    &verified.per_helper_rows[j],
+                )
+                .unwrap();
+                (xj, b)
+            })
+            .collect();
+        assert_eq!(
+            recover_single_share_at_x(target_x, &blinded, threshold).unwrap(),
+            expected_share
+        );
+
+        // H-21 regression #1: m = 32, t = 16 unrecoverable slot MUST finish in milliseconds
+        // (Berlekamp-Welch O(m^3) instead of C(32, 16) = 601M exponential DoS!).
+        let xs_32: Vec<u64> = (1..=32).collect();
+        let shares_32 = shamir_split(123_456_789, &xs_32, 16);
+        let mut corrupt_32 = shares_32.clone();
+        // Corrupt 9 helpers (> e = (32 - 16)/2 = 8): unrecoverable, must return fast!
+        for i in 0..9 {
+            corrupt_32[i].1 = add_mod(corrupt_32[i].1, 42 + i as u128);
+        }
+        let t0 = std::time::Instant::now();
+        let err_32 = recover_with_byzantine_filtering(99, &corrupt_32, 16).unwrap_err();
+        assert!(matches!(err_32, VaultRecoveryError::ByzantineRecoveryFailed { .. }));
+        assert!(
+            t0.elapsed().as_millis() < 500,
+            "H-21: Berlekamp-Welch decoding took {:?}, must be polynomial-time!",
+            t0.elapsed()
+        );
+        // Corrupt 8 helpers (== e = 8): Berlekamp-Welch recovers exact P(99) fast!
+        let mut recoverable_32 = shares_32;
+        for i in 0..8 {
+            recoverable_32[i].1 = add_mod(recoverable_32[i].1, 100 + i as u128);
+        }
+        let expected_99 = lagrange_eval_at(&recoverable_32[8..24], 99);
+        let res_32 = recover_with_byzantine_filtering(99, &recoverable_32, 16).unwrap();
+        assert_eq!(res_32.recovered_share, expected_99);
+        assert_eq!(res_32.byzantine_helper_xs.len(), 8);
+
+        // H-21 regression #2: Pre-snapshot SingleShareVault ownership binding (even after only 1 write!).
+        let dir = TempVaultDir::new("h21_pre_snapshot_binding");
+        let div = DiversityProfile::new(
+            OsKernelFamily::Linux,
+            CpuArchFamily::X86_64,
+            CompilerLineage::RustcLlvm,
+            "DE-FRA-1",
+        );
+        {
+            let mut v = SingleShareVault::open_or_create(dir.path(), 7, 4, 32, div.clone()).unwrap();
+            v.put_slot(PersistedSingleShareSlot::new(0, 0, 555).unwrap())
+                .unwrap();
+        }
+        // Reopening with wrong validator_x = 8 BEFORE 64 writes MUST fail closed!
+        assert!(matches!(
+            SingleShareVault::open_or_create(dir.path(), 8, 4, 32, div),
+            Err(VaultRecoveryError::SingleShareInvariantViolation(_))
+        ));
     }
 
     #[test]

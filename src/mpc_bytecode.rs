@@ -21,7 +21,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::field::{
-    PRIME_P, add_mod, ct_eq_16, mul_mod, random_field_elem, random_nonzero_field_elem, reduce,
+    PRIME_P, add_mod, ct_eq_16, mul_mod, random_field_elem, random_nonzero_field_elem,
     zeroize_slice, zeroize_u128,
 };
 
@@ -114,6 +114,10 @@ pub enum BytecodeError {
     MacKeyReused,
     /// Non-canonical or zero `r` scalar in a Carter-Wegman key.
     InvalidMacKey,
+    /// Persistent state slot index exceeds `MAX_STATE_SLOTS` (256, aligned with `mpc_vm`, M-05).
+    InvalidStateSlot { op_index: usize, slot: u32, max: u32 },
+    /// Circuit exceeds `MAX_STATE_WRITES` (256, aligned with `mpc_vm`, M-05).
+    TooManyStateWrites { count: usize, max: usize },
     /// Truncated wire buffer.
     UnexpectedEof,
     /// Unknown opcode tag byte in wire stream.
@@ -178,6 +182,15 @@ impl fmt::Display for BytecodeError {
             BytecodeError::InvalidMacKey => {
                 write!(f, "invalid Carter-Wegman bytecode MAC key (r == 0 or >= PRIME_P)")
             }
+            BytecodeError::InvalidStateSlot { op_index, slot, max } => {
+                write!(
+                    f,
+                    "state slot {slot} at instruction {op_index} exceeds maximum {max}"
+                )
+            }
+            BytecodeError::TooManyStateWrites { count, max } => {
+                write!(f, "circuit has {count} state writes, exceeding maximum {max}")
+            }
             BytecodeError::UnexpectedEof => write!(f, "unexpected end of bytecode stream"),
             BytecodeError::UnknownOpcode { op_index, tag } => {
                 write!(
@@ -219,14 +232,17 @@ impl BytecodeMacKey {
         }
     }
 
-    /// Construct a key from raw scalars, canonically reducing both into `[0, PRIME_P)`.
-    pub const fn from_raw(r: u128, s: u128) -> Self {
-        let rr = reduce(r);
-        Self {
-            r: if rr == 0 { 1 } else { rr },
-            s: reduce(s),
-            sign_used: AtomicBool::new(false),
+    /// Construct a key from raw canonical scalars strictly satisfying `1 <= r < PRIME_P` and
+    /// `s < PRIME_P` (closing L-01: never silently clamp `r = 0` or `PRIME_P` to weak key `r = 1`).
+    pub fn from_raw(r: u128, s: u128) -> Result<Self, BytecodeError> {
+        if r == 0 || r >= PRIME_P || s >= PRIME_P {
+            return Err(BytecodeError::InvalidMacKey);
         }
+        Ok(Self {
+            r,
+            s,
+            sign_used: AtomicBool::new(false),
+        })
     }
 
     /// Atomically claim single-use signing permission (returns `Err(MacKeyReused)` on reuse).
@@ -428,16 +444,42 @@ impl CompiledCircuit {
         let mut touched = [false; MAX_REGS];
         let mut input_indices = BTreeSet::<u16>::new();
         let mut state_slots = BTreeSet::<u32>::new();
+        let mut state_writes: usize = 0;
         let mut num_outputs: u16 = 0;
+        const MAX_STATE_SLOTS_VM: u32 = 256;
+        const MAX_STATE_WRITES_VM: usize = 256;
 
         for (op_index, &op) in ops.iter().enumerate() {
             match op {
                 BytecodeOp::LoadState { dst, slot } => {
+                    // M-05: Enforce slot < 256 aligned with `mpc_vm::MAX_STATE_KEYS`!
+                    if slot >= MAX_STATE_SLOTS_VM {
+                        return Err(BytecodeError::InvalidStateSlot {
+                            op_index,
+                            slot,
+                            max: MAX_STATE_SLOTS_VM,
+                        });
+                    }
                     state_slots.insert(slot);
                     initialized[dst as usize] = true;
                     touched[dst as usize] = true;
                 }
                 BytecodeOp::StoreState { slot, src } => {
+                    // M-05: Enforce slot < 256 and state_writes <= 256 aligned with `mpc_vm`!
+                    if slot >= MAX_STATE_SLOTS_VM {
+                        return Err(BytecodeError::InvalidStateSlot {
+                            op_index,
+                            slot,
+                            max: MAX_STATE_SLOTS_VM,
+                        });
+                    }
+                    state_writes += 1;
+                    if state_writes > MAX_STATE_WRITES_VM {
+                        return Err(BytecodeError::TooManyStateWrites {
+                            count: state_writes,
+                            max: MAX_STATE_WRITES_VM,
+                        });
+                    }
                     require_init(&initialized, op_index, src)?;
                     state_slots.insert(slot);
                     touched[src as usize] = true;
@@ -1182,7 +1224,7 @@ pub fn encode_authenticated_once(
     circuit: &CompiledCircuit,
     key: OneTimeBytecodeMacKey,
 ) -> Result<Vec<u8>, BytecodeError> {
-    let raw_key = BytecodeMacKey::from_raw(key.r, key.s);
+    let raw_key = BytecodeMacKey::from_raw(key.r, key.s)?;
     let mut bytes = encode_authenticated(circuit, &raw_key)?;
     // Re-tag using `key` by value so move-only semantics scrub `key` immediately.
     let payload_len = bytes.len() - MAC_TAG_BYTES;
@@ -1197,7 +1239,7 @@ pub fn decode_authenticated_once(
     bytes: &[u8],
     key: OneTimeBytecodeMacKey,
 ) -> Result<CompiledCircuit, BytecodeError> {
-    let raw_key = BytecodeMacKey::from_raw(key.r, key.s);
+    let raw_key = BytecodeMacKey::from_raw(key.r, key.s)?;
     drop(key);
     decode_authenticated(bytes, &raw_key)
 }
@@ -1621,8 +1663,35 @@ mod tests {
             STORE_STATE 7, r2\n\
             REVEAL r2\n";
         let circuit = compile_vca(src).unwrap();
-        let key = BytecodeMacKey::from_raw(0xDEAD_BEEF_CAFE_BABE, 0x0123_4567_89AB_CDEF);
-        let wrong_key = BytecodeMacKey::from_raw(0xDEAD_BEEF_CAFE_BABF, 0x0123_4567_89AB_CDEF);
+        let key = BytecodeMacKey::from_raw(0xDEAD_BEEF_CAFE_BABE, 0x0123_4567_89AB_CDEF).unwrap();
+        let wrong_key =
+            BytecodeMacKey::from_raw(0xDEAD_BEEF_CAFE_BABF, 0x0123_4567_89AB_CDEF).unwrap();
+        // L-01 regression: r == 0, r >= PRIME_P, or s >= PRIME_P MUST be rejected!
+        assert_eq!(BytecodeMacKey::from_raw(0, 1).unwrap_err(), BytecodeError::InvalidMacKey);
+        assert_eq!(
+            BytecodeMacKey::from_raw(PRIME_P, 1).unwrap_err(),
+            BytecodeError::InvalidMacKey
+        );
+        assert_eq!(
+            BytecodeMacKey::from_raw(7, PRIME_P).unwrap_err(),
+            BytecodeError::InvalidMacKey
+        );
+        // M-05 regression: slot >= 256 and > 256 StoreState ops MUST be rejected!
+        assert!(matches!(
+            CompiledCircuit::from_ops(vec![BytecodeOp::LoadState { dst: 0, slot: 256 }]),
+            Err(BytecodeError::InvalidStateSlot { slot: 256, max: 256, .. })
+        ));
+        let mut many_writes = vec![BytecodeOp::LoadConst { dst: 0, value: 1 }];
+        for i in 0..257u32 {
+            many_writes.push(BytecodeOp::StoreState {
+                slot: i % 256,
+                src: 0,
+            });
+        }
+        assert!(matches!(
+            CompiledCircuit::from_ops(many_writes),
+            Err(BytecodeError::TooManyStateWrites { count: 257, max: 256 })
+        ));
         let wire = encode_authenticated(&circuit, &key).unwrap();
 
         // Wrong key must fail MAC check.

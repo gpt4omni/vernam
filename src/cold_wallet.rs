@@ -256,20 +256,6 @@ fn parse_json_object(json: &str) -> Result<std::collections::BTreeMap<String, Js
     Ok(map)
 }
 
-fn json_get_str(map: &std::collections::BTreeMap<String, JsonVal>, key: &str) -> Option<String> {
-    match map.get(key) {
-        Some(JsonVal::Str(s)) => Some(s.clone()),
-        _ => None,
-    }
-}
-
-fn json_get_u64(map: &std::collections::BTreeMap<String, JsonVal>, key: &str) -> Option<u64> {
-    match map.get(key) {
-        Some(JsonVal::U64(n)) => Some(*n),
-        _ => None,
-    }
-}
-
 /// M-02: Strict type-checked optional string extractor that FAILS CLOSED if `key` is present with
 /// a non-string JSON type (preventing JSON type-confusion bypass of human-readable cross-checks!).
 fn json_opt_str_strict(
@@ -422,26 +408,29 @@ impl WatchOnlyWallet {
     }
 
     /// Parse and cryptographically verify that `pubkey_hex` hashes to `address`.
+    ///
+    /// M-10: Uses strict type-checked JSON extractors so malformed/wrong-type `auth_tier` or
+    /// other fields fail closed instead of silently downgrading to `AuthTier::OtsHash`.
     pub fn from_json_str(json: &str) -> Result<Self, OtsError> {
         let map = parse_json_object(json)?;
-        let name = json_get_str(&map, "name")
+        let name = json_opt_str_strict(&map, "name")?
             .ok_or_else(|| OtsError::InvalidEncoding("missing 'name'".into()))?;
-        let addr_str = json_get_str(&map, "address")
+        let addr_str = json_opt_str_strict(&map, "address")?
             .ok_or_else(|| OtsError::InvalidEncoding("missing 'address'".into()))?;
         let (network, address) = VernamAddress::from_bech32m(&addr_str)?;
-        let pk_hex = json_get_str(&map, "pubkey_hex")
+        let pk_hex = json_opt_str_strict(&map, "pubkey_hex")?
             .ok_or_else(|| OtsError::InvalidEncoding("missing 'pubkey_hex'".into()))?;
         let pk_bytes = hex_to_bytes(&pk_hex)?;
         let pubkey = OtsPublicKey::from_bytes(&pk_bytes)?;
         if pubkey.address() != address {
             return Err(OtsError::AddressMismatch);
         }
-        let tier_raw = json_get_u64(&map, "auth_tier").unwrap_or(AuthTier::OtsHash as u64);
+        let tier_raw = json_opt_u64_strict(&map, "auth_tier")?.unwrap_or(AuthTier::OtsHash as u64);
         let tier_u8 = u8::try_from(tier_raw)
             .map_err(|_| OtsError::InvalidEncoding("out-of-range 'auth_tier'".into()))?;
         let auth_tier = AuthTier::from_u8(tier_u8)
             .ok_or_else(|| OtsError::InvalidEncoding("invalid 'auth_tier'".into()))?;
-        let view_key = match json_get_str(&map, "view_key_hex") {
+        let view_key = match json_opt_nullable_str_strict(&map, "view_key_hex")? {
             Some(hex) if !hex.is_empty() => {
                 let raw = hex_to_bytes(&hex)?;
                 if raw.len() != 32 {
@@ -453,7 +442,7 @@ impl WatchOnlyWallet {
             }
             _ => None,
         };
-        let node_url = json_get_str(&map, "node_url")
+        let node_url = json_opt_str_strict(&map, "node_url")?
             .unwrap_or_else(|| "http://127.0.0.1:8080".to_string());
         Ok(Self {
             name,
@@ -779,22 +768,129 @@ impl SignedTxFile {
 // Split-Verifier Pure-IT USS Air-Gapped Export Bundle
 // ============================================================================
 
-/// Per-verifier export bundle written during offline `ItUss` / `HybridDual` keygen.
+const USS_EXPORT_ENC_MAGIC: &[u8; 9] = b"VRNMUSSV2";
+
+fn derive_verifier_export_keys(
+    verifier_key: &[u8; 32],
+    passphrase: Option<&[u8]>,
+    salt: &[u8; 16],
+    vid: u32,
+    kdf_rounds: u32,
+) -> ([u8; 32], [u8; 32]) {
+    let mut state = [0u8; 32];
+    let mut h = crate::keccak::Sha3_256::new();
+    h.update(b"VRNM_USS_VSHARE_KDF_V2");
+    h.update(verifier_key);
+    h.update(salt);
+    h.update(&vid.to_be_bytes());
+    if let Some(pw) = passphrase {
+        h.update(&[1u8]);
+        h.update(&(pw.len() as u64).to_be_bytes());
+        h.update(pw);
+    } else {
+        h.update(&[0u8]);
+    }
+    state.copy_from_slice(&h.finalize());
+    let rounds = if passphrase.is_some() {
+        kdf_rounds.max(1)
+    } else {
+        1
+    };
+    for r in 0..rounds {
+        let mut hr = crate::keccak::Sha3_256::new();
+        hr.update(b"VRNM_USS_VSHARE_ITER");
+        hr.update(&state);
+        hr.update(salt);
+        hr.update(&r.to_be_bytes());
+        state.copy_from_slice(&hr.finalize());
+    }
+    let mut he = crate::keccak::Sha3_256::new();
+    he.update(b"VRNM_USS_VSHARE_ENC");
+    he.update(&state);
+    let enc_key = he.finalize();
+    let mut hm = crate::keccak::Sha3_256::new();
+    hm.update(b"VRNM_USS_VSHARE_MAC");
+    hm.update(&state);
+    let mac_key = hm.finalize();
+    crate::field::zeroize_slice(&mut state);
+    (enc_key, mac_key)
+}
+
+fn xor_sha3_ctr_verifier(data: &mut [u8], enc_key: &[u8; 32], salt: &[u8; 16], vid: u32) {
+    let mut ctr = 0u64;
+    for chunk in data.chunks_mut(32) {
+        let mut h = crate::keccak::Sha3_256::new();
+        h.update(b"VRNM_USS_VSHARE_CTR");
+        h.update(enc_key);
+        h.update(salt);
+        h.update(&vid.to_be_bytes());
+        h.update(&ctr.to_be_bytes());
+        let mut ks = h.finalize();
+        for (b, k) in chunk.iter_mut().zip(ks.iter()) {
+            *b ^= *k;
+        }
+        crate::field::zeroize_slice(&mut ks);
+        ctr += 1;
+    }
+}
+
+fn compute_verifier_export_mac(mac_key: &[u8; 32], header_and_ct: &[u8]) -> [u8; 32] {
+    let mut h = crate::keccak::Sha3_256::new();
+    h.update(b"VRNM_USS_VSHARE_TAG_V2");
+    h.update(mac_key);
+    h.update(header_and_ct);
+    h.finalize()
+}
+
+/// Per-verifier encrypted export bundle written during offline `ItUss` / `HybridDual` keygen (C-08).
 ///
-/// Each file `uss_vk_v<j>.bin` (`0600`) contains **ONLY** verifier `j`'s independent evaluations
-/// `vk_j` so no central node or `N - 1` coalition ever sees another verifier's shares!
-#[derive(Debug, Clone)]
+/// Every file `uss_vk_v<j>.bin` (`0600`) is encrypted on disk with an independent OS-random
+/// 256-bit per-verifier transport key (mixed with `passphrase` when supplied) and authenticated
+/// with SHA3-256 MAC. Plaintext `N`-of-`N` verifier shares are NEVER written to `cold_dir`, and
+/// transient per-verifier keys are volatile-zeroized on `Drop`.
 pub struct UssVerifierExportBundle {
     pub account: VernamAddress,
     pub verifier_files: Vec<(usize, PathBuf)>,
+    per_verifier_keys: Vec<(usize, [u8; 32])>,
+}
+
+impl std::fmt::Debug for UssVerifierExportBundle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UssVerifierExportBundle")
+            .field("account", &self.account)
+            .field("verifier_files", &self.verifier_files)
+            .field("per_verifier_keys", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for UssVerifierExportBundle {
+    fn drop(&mut self) {
+        for (_, key) in &mut self.per_verifier_keys {
+            crate::field::zeroize_slice(key);
+        }
+        self.per_verifier_keys.clear();
+    }
 }
 
 impl UssVerifierExportBundle {
-    /// Export per-verifier binary share files (`[account(32) || count(4) || shares...]`) into `out_dir`.
-    pub fn export_split_files(
+    /// Retrieve the ephemeral per-verifier 32-byte transport decryption key for verifier `vid`.
+    pub fn verifier_key(&self, vid: usize) -> Option<[u8; 32]> {
+        self.per_verifier_keys
+            .iter()
+            .find(|(id, _)| *id == vid)
+            .map(|(_, k)| *k)
+    }
+
+    /// Export encrypted, MAC-authenticated per-verifier binary share envelopes into `out_dir` (C-08).
+    ///
+    /// Each verifier's file is encrypted under its own fresh OS-random 32-byte key (plus optional
+    /// passphrase KDF), so copying `out_dir` from disk NEVER yields plaintext verifier shares.
+    pub fn export_split_files_encrypted(
         account: VernamAddress,
         per_verifier_shares: &[Vec<UssVerifierShare>],
         out_dir: impl AsRef<Path>,
+        passphrase: Option<&[u8]>,
     ) -> Result<Self, OtsError> {
         let out_dir = out_dir.as_ref();
         fs::create_dir_all(out_dir)?;
@@ -802,38 +898,107 @@ impl UssVerifierExportBundle {
         #[cfg(unix)]
         fs::set_permissions(out_dir, fs::Permissions::from_mode(0o700))?;
         let mut verifier_files = Vec::with_capacity(per_verifier_shares.len());
+        let mut per_verifier_keys = Vec::with_capacity(per_verifier_shares.len());
+        let kdf_rounds = if passphrase.is_some() {
+            crate::ots_wal::DEFAULT_KDF_ROUNDS
+        } else {
+            1
+        };
 
         for (vid, shares) in per_verifier_shares.iter().enumerate() {
-            let mut buf = crate::ct_hardening::ZeroizeBytes::with_capacity(
+            let vid_u32 = u32::try_from(vid)
+                .map_err(|_| OtsError::InvalidEncoding("verifier index overflow".into()))?;
+            let mut plain = crate::ct_hardening::ZeroizeBytes::with_capacity(
                 36 + shares.len() * UssVerifierShare::BYTE_LEN,
             );
-            buf.extend_from_slice(account.as_bytes());
-            buf.extend_from_slice(&(shares.len() as u32).to_be_bytes());
+            plain.extend_from_slice(account.as_bytes());
+            plain.extend_from_slice(&(shares.len() as u32).to_be_bytes());
             for s in shares {
-                buf.extend_from_slice(&s.to_bytes());
+                plain.extend_from_slice(&s.to_bytes());
             }
+
+            let mut verifier_key = [0u8; 32];
+            let mut salt = [0u8; 16];
+            crate::field::fill_os_random(&mut verifier_key);
+            crate::field::fill_os_random(&mut salt);
+
+            let (mut enc_key, mut mac_key) =
+                derive_verifier_export_keys(&verifier_key, passphrase, &salt, vid_u32, kdf_rounds);
+            let mut ct = plain.as_slice().to_vec();
+            xor_sha3_ctr_verifier(&mut ct, &enc_key, &salt, vid_u32);
+            crate::field::zeroize_slice(&mut enc_key);
+
+            let mut env = Vec::with_capacity(9 + 4 + 16 + 4 + ct.len() + 32);
+            env.extend_from_slice(USS_EXPORT_ENC_MAGIC);
+            env.extend_from_slice(&vid_u32.to_be_bytes());
+            env.extend_from_slice(&salt);
+            env.extend_from_slice(&kdf_rounds.to_be_bytes());
+            env.extend_from_slice(&ct);
+            let mac = compute_verifier_export_mac(&mac_key, &env);
+            crate::field::zeroize_slice(&mut mac_key);
+            env.extend_from_slice(&mac);
+
             let file_path = out_dir.join(format!("uss_vk_v{vid}.bin"));
-            write_file_atomic(&file_path, buf.as_slice(), true)?;
+            write_file_atomic(&file_path, &env, true)?;
             verifier_files.push((vid, file_path));
+            per_verifier_keys.push((vid, verifier_key));
         }
         Ok(Self {
             account,
             verifier_files,
+            per_verifier_keys,
         })
     }
 
-    /// Load a single verifier's share file produced by [`Self::export_split_files`].
-    pub fn load_verifier_file(
+    /// Decrypt, MAC-verify, and load a single verifier's encrypted share envelope produced by
+    /// [`Self::export_split_files_encrypted`] (C-08).
+    pub fn load_verifier_file_encrypted(
         path: impl AsRef<Path>,
+        verifier_key: &[u8; 32],
+        passphrase: Option<&[u8]>,
     ) -> Result<(VernamAddress, Vec<UssVerifierShare>), OtsError> {
         let raw = crate::ct_hardening::ZeroizeBytes::new(fs::read(path)?);
         let raw_slice = raw.as_slice();
-        if raw_slice.len() < 36 {
-            return Err(OtsError::InvalidEncoding("truncated USS verifier export file".into()));
+        const HEADER_LEN: usize = 9 + 4 + 16 + 4;
+        if raw_slice.len() < HEADER_LEN + 36 + 32 {
+            return Err(OtsError::InvalidEncoding(
+                "truncated encrypted USS verifier export file".into(),
+            ));
+        }
+        if &raw_slice[0..9] != USS_EXPORT_ENC_MAGIC {
+            return Err(OtsError::InvalidEncoding(
+                "invalid USS verifier export magic (unencrypted exports are rejected)".into(),
+            ));
+        }
+        let vid_u32 = u32::from_be_bytes(raw_slice[9..13].try_into().unwrap());
+        let mut salt = [0u8; 16];
+        salt.copy_from_slice(&raw_slice[13..29]);
+        let kdf_rounds = u32::from_be_bytes(raw_slice[29..33].try_into().unwrap());
+        let body_end = raw_slice.len() - 32;
+        let stored_mac: [u8; 32] = raw_slice[body_end..].try_into().unwrap();
+        let (mut enc_key, mut mac_key) =
+            derive_verifier_export_keys(verifier_key, passphrase, &salt, vid_u32, kdf_rounds);
+        let expected_mac = compute_verifier_export_mac(&mac_key, &raw_slice[..body_end]);
+        crate::field::zeroize_slice(&mut mac_key);
+        if !crate::keccak::ct_eq_32(&stored_mac, &expected_mac) {
+            crate::field::zeroize_slice(&mut enc_key);
+            return Err(OtsError::InvalidEncoding(
+                "USS verifier export MAC verification failed (wrong key/passphrase or tampered file)"
+                    .into(),
+            ));
+        }
+
+        let mut plain = crate::ct_hardening::ZeroizeBytes::new(raw_slice[HEADER_LEN..body_end].to_vec());
+        xor_sha3_ctr_verifier(plain.as_mut_slice(), &enc_key, &salt, vid_u32);
+        crate::field::zeroize_slice(&mut enc_key);
+
+        let p = plain.as_slice();
+        if p.len() < 36 {
+            return Err(OtsError::InvalidEncoding("truncated decrypted USS verifier payload".into()));
         }
         let mut acct_bytes = [0u8; 32];
-        acct_bytes.copy_from_slice(&raw_slice[..32]);
-        let count = u32::from_be_bytes(raw_slice[32..36].try_into().unwrap()) as usize;
+        acct_bytes.copy_from_slice(&p[..32]);
+        let count = u32::from_be_bytes(p[32..36].try_into().unwrap()) as usize;
         let expected = 36usize
             .checked_add(
                 count
@@ -841,20 +1006,40 @@ impl UssVerifierExportBundle {
                     .ok_or_else(|| OtsError::InvalidEncoding("USS share count overflow".into()))?,
             )
             .ok_or_else(|| OtsError::InvalidEncoding("USS share file size overflow".into()))?;
-        if raw_slice.len() != expected {
+        if p.len() != expected {
             return Err(OtsError::InvalidEncoding(format!(
                 "USS verifier export len {} != expected {expected}",
-                raw_slice.len()
+                p.len()
             )));
         }
         let mut shares = Vec::with_capacity(count);
         for i in 0..count {
             let start = 36 + i * UssVerifierShare::BYTE_LEN;
             shares.push(UssVerifierShare::from_bytes(
-                &raw_slice[start..start + UssVerifierShare::BYTE_LEN],
+                &p[start..start + UssVerifierShare::BYTE_LEN],
             )?);
         }
         Ok((VernamAddress::from_bytes(acct_bytes), shares))
+    }
+
+    /// Overwrite every exported encrypted verifier file on disk with zeros, `fsync`, remove it,
+    /// and zeroize all in-memory per-verifier transport keys.
+    pub fn wipe_files(&mut self) -> Result<(), OtsError> {
+        for (_, path) in &self.verifier_files {
+            if let Ok(meta) = fs::metadata(path) {
+                let zeros = vec![0u8; meta.len() as usize];
+                if let Ok(mut f) = OpenOptions::new().write(true).open(path) {
+                    let _ = f.write_all(&zeros);
+                    let _ = f.sync_all();
+                }
+                let _ = fs::remove_file(path);
+            }
+        }
+        for (_, key) in &mut self.per_verifier_keys {
+            crate::field::zeroize_slice(key);
+        }
+        self.per_verifier_keys.clear();
+        Ok(())
     }
 }
 
@@ -929,10 +1114,13 @@ pub fn airgapped_keygen_hybrid(
         crate::ots_wal::DEFAULT_KDF_ROUNDS,
     )?;
 
-    let uss_bundle = UssVerifierExportBundle::export_split_files(
+    // C-08: Encrypt every per-verifier share envelope under a fresh OS-random per-verifier key
+    // (plus passphrase KDF when supplied) so ZERO plaintext verifier shares are written to cold_dir!
+    let uss_bundle = UssVerifierExportBundle::export_split_files_encrypted(
         export.address,
         &per_verifier,
         cold_dir.join("uss_verifier_shares"),
+        passphrase,
     )?;
 
     let watch = WatchOnlyWallet {
@@ -1173,7 +1361,8 @@ impl SessionDelegationFile {
 }
 
 /// Step 3C (Air-Gapped): Sign a bounded epoch [`SessionDelegationCert`] 100% offline on an
-/// air-gapped [`OtsKeystoreWal`] (WAL-burning one OTS leaf) and write a portable
+/// air-gapped [`OtsKeystoreWal`] (enforcing `min_onchain_leaf`, WAL-burning one regular OTS leaf,
+/// and preserving the reserved emergency `KeyRotate` leaf, H-22) and write a portable
 /// [`SessionDelegationFile`] JSON envelope for the hot shard/agent/channel node.
 #[allow(clippy::too_many_arguments)]
 pub fn airgapped_sign_session_delegation_offline(
@@ -1186,6 +1375,7 @@ pub fn airgapped_sign_session_delegation_offline(
     max_seq: u64,
     allowed_lane: SessionLane,
     session_key_root: [u8; 32],
+    min_onchain_leaf: Option<u32>,
     out_path: impl AsRef<Path>,
 ) -> Result<SessionDelegationFile, OtsError> {
     let mut ks = OtsKeystoreWal::open(cold_dir, passphrase)?;
@@ -1201,7 +1391,7 @@ pub fn airgapped_sign_session_delegation_offline(
         session_key_root,
     )
     .map_err(|e| OtsError::InvalidEncoding(e.to_string()))?;
-    let cert = SessionDelegationCert::sign_offline(&mut ks, header)
+    let cert = SessionDelegationCert::sign_offline(&mut ks, header, min_onchain_leaf)
         .map_err(|e| OtsError::InvalidEncoding(e.to_string()))?;
     let file = SessionDelegationFile { cert };
     file.save_json(out_path)?;
@@ -1267,10 +1457,28 @@ mod tests {
         assert!(!watch_json.contains("sk_prf"));
         assert_eq!(uss_bundle.verifier_files.len(), 4);
 
-        // Deliver ONLY verifier 3's independent share file to honest Validator 3 (x=4).
-        let (acct_v3, shares_v3) =
-            UssVerifierExportBundle::load_verifier_file(&uss_bundle.verifier_files[3].1)
-                .expect("load V3 USS share file");
+        // Deliver ONLY verifier 3's independent encrypted share file + transport key to honest Validator 3 (x=4).
+        let v3_key = uss_bundle.verifier_key(3).expect("V3 transport key");
+        let v0_key = uss_bundle.verifier_key(0).expect("V0 transport key");
+        // C-08: Wrong verifier key OR wrong passphrase MUST fail MAC verification (no plaintext dump on disk!).
+        assert!(UssVerifierExportBundle::load_verifier_file_encrypted(
+            &uss_bundle.verifier_files[3].1,
+            &v0_key,
+            Some(pw),
+        )
+        .is_err());
+        assert!(UssVerifierExportBundle::load_verifier_file_encrypted(
+            &uss_bundle.verifier_files[3].1,
+            &v3_key,
+            None,
+        )
+        .is_err());
+        let (acct_v3, shares_v3) = UssVerifierExportBundle::load_verifier_file_encrypted(
+            &uss_bundle.verifier_files[3].1,
+            &v3_key,
+            Some(pw),
+        )
+        .expect("load V3 encrypted USS share file");
         assert_eq!(acct_v3, watch_orig.address);
         assert_eq!(shares_v3.len(), 4);
         let mut v3_store = UssVerifierKeyStore::new(4).unwrap();
@@ -1346,9 +1554,11 @@ mod tests {
             10_000,  // max_seq
             SessionLane::Express,
             [0xEEu8; 32],
+            Some(3), // H-22: backup-restore min_onchain_leaf guard
             &deleg_path,
         )
         .expect("airgapped offline session delegation");
+        assert_eq!(file.cert.owner_sig.leaf_index, 3);
 
         let reloaded = SessionDelegationFile::load_json(&deleg_path).expect("reload json");
         assert_eq!(reloaded, file);
@@ -1413,6 +1623,16 @@ mod tests {
         assert_ne!(raw_json, confused_json);
         assert!(matches!(
             UnsignedTxFile::from_json_str(&confused_json),
+            Err(OtsError::InvalidEncoding(_))
+        ));
+
+        // M-10: WatchOnlyWallet::from_json_str MUST fail closed on malformed auth_tier (never
+        // silently downgrade to AuthTier::OtsHash)!
+        let watch_json = watch.to_json_string();
+        let bad_tier_json = watch_json.replace("\"auth_tier\": 3", "\"auth_tier\": \"HybridDual\"");
+        assert_ne!(watch_json, bad_tier_json);
+        assert!(matches!(
+            WatchOnlyWallet::from_json_str(&bad_tier_json),
             Err(OtsError::InvalidEncoding(_))
         ));
     }

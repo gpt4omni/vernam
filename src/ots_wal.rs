@@ -488,20 +488,33 @@ impl OtsKeystoreWal {
     /// Backup-restore guard: durably advance the monotonic WAL high-water mark to at least
     /// `min_unused_leaf` (`fsync`ed) so restored backups never reuse leaves already spent on-chain.
     ///
-    /// H-04: Strictly reserves the final leaf (`max_leaves - 1`, whenever `max_leaves >= 2`)
-    /// exclusively for `TxDomain::KeyRotate` emergency key rotation/sweep so an untrusted online
-    /// watch node passing `min_unused_leaf = max_leaves - 1` can NEVER brick the cold wallet!
+    /// H-04 / H-22: By default (`allow_emergency_leaf = false`), strictly reserves the final leaf
+    /// (`max_leaves - 1`, whenever `max_leaves >= 2`) exclusively for `UnsignedTx` emergency
+    /// `TxDomain::KeyRotate` transactions.
     pub fn fast_forward_to(&mut self, min_unused_leaf: u32) -> Result<(), OtsError> {
+        self.fast_forward_to_with_emergency(min_unused_leaf, false)
+    }
+
+    /// Backup-restore guard with explicit emergency `KeyRotate` leaf permission (H-22).
+    ///
+    /// When `allow_emergency_leaf` is `true` (used strictly by `UnsignedTx` with
+    /// `TxDomain::KeyRotate`), permits advancing up to `max_leaves - 1` so an emergency key
+    /// rotation on a backup-restored wallet is never bricked.
+    pub fn fast_forward_to_with_emergency(
+        &mut self,
+        min_unused_leaf: u32,
+        allow_emergency_leaf: bool,
+    ) -> Result<(), OtsError> {
         if min_unused_leaf <= self.next_leaf_index {
             return Ok(());
         }
         let max_leaves = self.tree.public_key().max_signatures();
-        let regular_limit = if max_leaves >= 2 {
-            max_leaves - 1
-        } else {
+        let limit = if allow_emergency_leaf || max_leaves < 2 {
             max_leaves
+        } else {
+            max_leaves - 1
         };
-        if min_unused_leaf >= regular_limit {
+        if min_unused_leaf >= limit {
             return Err(OtsError::TreeExhausted);
         }
         let target_burned = min_unused_leaf - 1;
@@ -512,11 +525,11 @@ impl OtsKeystoreWal {
     }
 
     /// Check leaf availability, reserving leaf `max_leaves - 1` (for trees with `>= 2` leaves)
-    /// EXCLUSIVELY for `TxDomain::KeyRotate` emergency key rotation/sweep (closing H-04).
+    /// EXCLUSIVELY for `UnsignedTx` `TxDomain::KeyRotate` emergency key rotation/sweep (H-04 / H-22).
     #[inline]
-    fn leaf_limit_for_domain(&self, domain: TxDomain) -> u32 {
+    fn leaf_limit_for_domain(&self, domain: TxDomain, allow_emergency_leaf: bool) -> u32 {
         let max_leaves = self.tree.public_key().max_signatures();
-        if domain == TxDomain::KeyRotate || max_leaves < 2 {
+        if (allow_emergency_leaf && domain == TxDomain::KeyRotate) || max_leaves < 2 {
             max_leaves
         } else {
             max_leaves - 1
@@ -527,7 +540,7 @@ impl OtsKeystoreWal {
     ///
     /// - Refuses to downgrade a `HybridDual` keystore (closing H-02).
     /// - Fast-forwards WAL if `min_onchain_leaf > self.next_leaf_index` (reserving leaf
-    ///   `max_leaves - 1` for `TxDomain::KeyRotate`, closing H-04).
+    ///   `max_leaves - 1` exclusively for `UnsignedTx` `TxDomain::KeyRotate`, closing H-04 & H-22).
     /// - Re-emits the bit-identical deterministic signature on crash-retry of the exact same `tx_hash`.
     /// - Otherwise `fsync`s the WAL burn record BEFORE computing any WOTS+ chain!
     pub fn sign_tx_crash_safe(
@@ -552,8 +565,9 @@ impl OtsKeystoreWal {
                 got: tx.chain_id,
             });
         }
+        let allow_emergency = tx.domain == TxDomain::KeyRotate;
         if let Some(min_leaf) = min_onchain_leaf {
-            self.fast_forward_to(min_leaf)?;
+            self.fast_forward_to_with_emergency(min_leaf, allow_emergency)?;
         }
 
         let msg = tx.canonical_signing_bytes();
@@ -568,7 +582,7 @@ impl OtsKeystoreWal {
         {
             prev_leaf
         } else {
-            let leaf_limit = self.leaf_limit_for_domain(tx.domain);
+            let leaf_limit = self.leaf_limit_for_domain(tx.domain, allow_emergency);
             if self.next_leaf_index >= leaf_limit {
                 return Err(OtsError::TreeExhausted);
             }
@@ -612,11 +626,12 @@ impl OtsKeystoreWal {
                 got: tx.chain_id,
             });
         }
+        let allow_emergency = tx.domain == TxDomain::KeyRotate;
         if let Some(min_leaf) = min_onchain_leaf {
-            self.fast_forward_to(min_leaf)?;
+            self.fast_forward_to_with_emergency(min_leaf, allow_emergency)?;
         }
-        // H-04: Reserve final leaf exclusively for `TxDomain::KeyRotate`.
-        let leaf_limit = self.leaf_limit_for_domain(tx.domain);
+        // H-04 / H-22: Reserve final leaf exclusively for `UnsignedTx` `TxDomain::KeyRotate`.
+        let leaf_limit = self.leaf_limit_for_domain(tx.domain, allow_emergency);
         if self.next_leaf_index >= leaf_limit {
             return Err(OtsError::TreeExhausted);
         }
@@ -652,13 +667,17 @@ impl OtsKeystoreWal {
         })
     }
 
-    /// Crash-safe burn-before-sign for an arbitrary domain-separated protocol message (e.g., BFT
-    /// validator header/vote or PoP commitment under `TxDomain::ValidatorConsensus` / `PopCommitment`).
-    pub fn sign_message_crash_safe(
+    /// Crash-safe burn-before-sign for an arbitrary domain-separated protocol message with an
+    /// optional backup-restore `min_onchain_leaf` guard (H-22).
+    ///
+    /// Strictly NEVER consumes the reserved emergency `max_leaves - 1` leaf (which is reserved
+    /// exclusively for `UnsignedTx` with `TxDomain::KeyRotate`).
+    pub fn sign_message_crash_safe_with_min_leaf(
         &mut self,
         domain: TxDomain,
         chain_id: u64,
         msg: &[u8],
+        min_onchain_leaf: Option<u32>,
     ) -> Result<OtsSignature, OtsError> {
         // L-01: Enforce keystore network chain_id binding before burning any WOTS+ leaf.
         if chain_id != self.network.chain_id() {
@@ -667,8 +686,12 @@ impl OtsKeystoreWal {
                 got: chain_id,
             });
         }
-        // H-04: Reserve final leaf exclusively for `TxDomain::KeyRotate`.
-        let leaf_limit = self.leaf_limit_for_domain(domain);
+        // H-22: Apply backup-restore leaf fast-forward without consuming the emergency leaf.
+        if let Some(min_leaf) = min_onchain_leaf {
+            self.fast_forward_to_with_emergency(min_leaf, false)?;
+        }
+        // H-22: Routine messages, enrollments, and delegations NEVER consume leaf `max_leaves - 1`!
+        let leaf_limit = self.leaf_limit_for_domain(domain, false);
         if self.next_leaf_index >= leaf_limit {
             return Err(OtsError::TreeExhausted);
         }
@@ -688,17 +711,35 @@ impl OtsKeystoreWal {
             .sign_leaf_raw(&self.seed, leaf, domain, chain_id, msg)
     }
 
+    /// Crash-safe burn-before-sign for an arbitrary domain-separated protocol message (e.g., BFT
+    /// validator header/vote or PoP commitment under `TxDomain::ValidatorConsensus` / `PopCommitment`).
+    pub fn sign_message_crash_safe(
+        &mut self,
+        domain: TxDomain,
+        chain_id: u64,
+        msg: &[u8],
+    ) -> Result<OtsSignature, OtsError> {
+        self.sign_message_crash_safe_with_min_leaf(domain, chain_id, msg, None)
+    }
+
     /// Crash-safely sign a cryptographic owner-authorization proof (`TxDomain::KeyRotate`) for
-    /// enrolling a Pure-IT [`UssVerifierShare`] on its target validator (`POST /uss/share`).
+    /// enrolling a Pure-IT [`UssVerifierShare`] on its target validator (`POST /uss/share`),
+    /// enforcing `min_onchain_leaf` and preserving the reserved emergency key-rotation leaf (H-22).
     ///
-    /// Permanently burns one OTS leaf in the WAL before returning `(owner_pubkey, owner_sig)`.
+    /// Permanently burns one regular OTS leaf in the WAL before returning `(owner_pubkey, owner_sig)`.
     pub fn sign_uss_share_enrollment(
         &mut self,
         chain_id: u64,
         share: &UssVerifierShare,
+        min_onchain_leaf: Option<u32>,
     ) -> Result<(OtsPublicKey, OtsSignature), OtsError> {
         let msg = uss_share_enrollment_message(share.verifier_x, &share.to_bytes());
-        let sig = self.sign_message_crash_safe(TxDomain::KeyRotate, chain_id, &msg)?;
+        let sig = self.sign_message_crash_safe_with_min_leaf(
+            TxDomain::KeyRotate,
+            chain_id,
+            &msg,
+            min_onchain_leaf,
+        )?;
         Ok((self.public_key(), sig))
     }
 
@@ -1534,5 +1575,63 @@ mod tests {
             .verify_public(Network::Mainnet.chain_id(), 0)
             .expect("emergency KeyRotate verifies");
         assert_eq!(ks.next_leaf_index(), 16);
+    }
+
+    #[test]
+    fn test_h22_min_onchain_leaf_guard_and_emergency_key_rotate_backup_restore() {
+        let tmp = TempDir::new("h22_backup_guard");
+        let mut ks = OtsKeystoreWal::create_offline(tmp.path(), Network::Mainnet, 4, None)
+            .expect("create H=4 keystore");
+        let params = crate::uss_it::UssParams::full_dishonest_majority(4).unwrap();
+        let slot = crate::uss_it::UssSigningSlot::generate(0, params).unwrap();
+        let v_shares = slot.derive_all_verifier_shares().unwrap();
+
+        // 1. sign_uss_share_enrollment enforces min_onchain_leaf (advances past leaves 0..13).
+        let (_pk, sig14) = ks
+            .sign_uss_share_enrollment(Network::Mainnet.chain_id(), &v_shares[0], Some(14))
+            .expect("enrollment at leaf 14");
+        assert_eq!(sig14.leaf_index, 14);
+        assert_eq!(ks.next_leaf_index(), 15);
+
+        // 2. Routine enrollment/delegation/message signing MUST NOT burn reserved emergency leaf 15!
+        assert!(matches!(
+            ks.sign_uss_share_enrollment(Network::Mainnet.chain_id(), &v_shares[1], None),
+            Err(OtsError::TreeExhausted)
+        ));
+        assert!(matches!(
+            ks.sign_message_crash_safe_with_min_leaf(
+                TxDomain::KeyRotate,
+                Network::Mainnet.chain_id(),
+                b"routine-delegation",
+                None,
+            ),
+            Err(OtsError::TreeExhausted)
+        ));
+        assert_eq!(ks.next_leaf_index(), 15);
+
+        // 3. Backup-restored wallet (next_leaf_index = 0) with on-chain min_onchain_leaf = Some(15)
+        //    MUST be able to sign an emergency UnsignedTx::key_rotate on leaf 15!
+        let tmp_restored = TempDir::new("h22_restored_emergency_rot");
+        let mut ks_restored =
+            OtsKeystoreWal::create_offline(tmp_restored.path(), Network::Mainnet, 4, None)
+                .expect("create restored keystore");
+        let new_seed = OtsSecretSeed::from_master_seed(&[0x77u8; 32]);
+        let new_tree =
+            OtsMerkleTree::from_seed(&new_seed, new_seed.derive_pub_seed(), 4).unwrap();
+        let rot_tx = UnsignedTx::key_rotate(
+            Network::Mainnet,
+            ks_restored.address(),
+            &new_tree.public_key(),
+            10,
+            15,
+            0,
+        );
+        let signed_rot = ks_restored
+            .sign_tx_crash_safe(&rot_tx, Some(15))
+            .expect("backup-restored emergency KeyRotate with min_onchain_leaf = 15 succeeds");
+        signed_rot
+            .verify_public(Network::Mainnet.chain_id(), 0)
+            .expect("emergency KeyRotate verifies");
+        assert_eq!(ks_restored.next_leaf_index(), 16);
     }
 }

@@ -51,8 +51,22 @@ pub const DEFAULT_MIN_TOTAL_ANCHORS: usize = 3;
 /// Default minimum number of local Voronoi cell anchors required (`>= 1`).
 pub const DEFAULT_MIN_LOCAL_ANCHORS: usize = 1;
 
+/// Default minimum pairwise separation in kilometers between distinct-cell triangulation anchors.
+pub const DEFAULT_MIN_ANCHOR_SEPARATION_KM: u64 = 500;
+
 /// Default tight deadline slack for uncompressible Pad-Vault storage audits (`10 ms = 10,000 us`).
 pub const DEFAULT_PAD_VAULT_DEADLINE_SLACK_US: u64 = 10_000;
+
+/// Mean Earth radius in meters for deterministic integer geodesic consensus math.
+const EARTH_RADIUS_METERS: u128 = 6_371_009;
+/// Speed of light in vacuum in meters per second.
+const SPEED_OF_LIGHT_VACUUM_M_PER_S: u128 = 299_792_458;
+/// Silica fiber refractive index scaled by 1,000 (`1.468 * 1000`).
+const SILICA_FIBER_INDEX_MILLI: u128 = 1_468;
+const Q30: i128 = 1i128 << 30;
+const Q30_U: u128 = 1u128 << 30;
+const PI_Q30: i128 = 3_373_259_426;
+const HALF_PI_Q30_U: u128 = 1_686_629_713;
 
 // Domain separators in F_(2^127 - 1) for Carter-Wegman universal polynomial MACs.
 const DOMAIN_ANCHOR_ATTESTATION: u128 = 0x5652_4E4D_0101;
@@ -100,6 +114,18 @@ pub enum TriangulationError {
         claimed_cell_id: u16,
         best_local_rtt_us: Option<u64>,
         max_local_rtt_us: u64,
+    },
+    /// Claimed coordinates lie outside the claimed Voronoi cell (closer to another cell's anchor).
+    VoronoiCellViolation {
+        claimed_cell_id: u16,
+        nearest_other_cell_id: u16,
+        claimed_cell_dist_m: u64,
+        other_cell_dist_m: u64,
+    },
+    /// Anchors lack required geographic diversity (need >= 3 distinct cells separated by >= min km).
+    InsufficientAnchorDiversity {
+        distinct_cells: usize,
+        required_separation_km: u64,
     },
     /// Pad-vault audit request exceeded vault page/offset bounds.
     InvalidAuditOffset(&'static str),
@@ -159,6 +185,22 @@ impl fmt::Display for TriangulationError {
             } => write!(
                 f,
                 "local Voronoi cell {claimed_cell_id} RTT check failed: best={best_local_rtt_us:?} us, max={max_local_rtt_us} us"
+            ),
+            Self::VoronoiCellViolation {
+                claimed_cell_id,
+                nearest_other_cell_id,
+                claimed_cell_dist_m,
+                other_cell_dist_m,
+            } => write!(
+                f,
+                "Voronoi cell violation: claimed cell {claimed_cell_id} ({claimed_cell_dist_m} m) is farther than cell {nearest_other_cell_id} ({other_cell_dist_m} m)"
+            ),
+            Self::InsufficientAnchorDiversity {
+                distinct_cells,
+                required_separation_km,
+            } => write!(
+                f,
+                "insufficient anchor geographic diversity: {distinct_cells} distinct cells, require >= 3 cells separated by >= {required_separation_km} km"
             ),
             Self::InvalidAuditOffset(msg) => write!(f, "invalid pad-vault audit offset: {msg}"),
             Self::AuditDeadlineExceeded {
@@ -393,18 +435,168 @@ pub fn validate_geo_coords(lat_deg: f64, lon_deg: f64) -> Result<(), Triangulati
     Ok(())
 }
 
-/// Compute great-circle geodesic distance in kilometers using the Haversine formula.
-pub fn geodesic_distance_km(lat1_deg: f64, lon1_deg: f64, lat2_deg: f64, lon2_deg: f64) -> f64 {
-    let lat1 = lat1_deg.to_radians();
-    let lat2 = lat2_deg.to_radians();
-    let dlat = (lat2_deg - lat1_deg).to_radians();
-    let dlon = (lon2_deg - lon1_deg).to_radians();
+/// Convert a validated finite coordinate in degrees into deterministic integer microdegrees.
+#[inline]
+fn deg_to_microdeg(deg: f64) -> i64 {
+    let scaled = deg * 1_000_000.0;
+    if scaled >= 0.0 {
+        (scaled + 0.5) as i64
+    } else {
+        (scaled - 0.5) as i64
+    }
+}
 
-    let sin_dlat = (dlat * 0.5).sin();
-    let sin_dlon = (dlon * 0.5).sin();
-    let a = sin_dlat * sin_dlat + lat1.cos() * lat2.cos() * sin_dlon * sin_dlon;
-    let c = 2.0 * a.clamp(0.0, 1.0).sqrt().asin();
-    EARTH_RADIUS_KM * c
+/// Exact integer floor square root of `n` (100% deterministic across all ISAs).
+#[inline]
+fn isqrt_u128(n: u128) -> u128 {
+    if n < 2 {
+        return n;
+    }
+    let mut x = 1u128 << ((128 - n.leading_zeros()).div_ceil(2));
+    loop {
+        let next = (x + n / x) >> 1;
+        if next >= x {
+            return x;
+        }
+        x = next;
+    }
+}
+
+/// Pure-integer Q30 polynomial `sin(r)` for `0 <= r <= pi/4` (in Q30).
+#[inline]
+fn sin_poly_q30(r: i128) -> i128 {
+    let r2 = (r * r) >> 30;
+    let r3 = (r2 * r) >> 30;
+    let r5 = (r3 * r2) >> 30;
+    let r7 = (r5 * r2) >> 30;
+    let r9 = (r7 * r2) >> 30;
+    r - (r3 / 6) + (r5 / 120) - (r7 / 5_040) + (r9 / 362_880)
+}
+
+/// Pure-integer Q30 polynomial `cos(r)` for `0 <= r <= pi/4` (in Q30).
+#[inline]
+fn cos_poly_q30(r: i128) -> i128 {
+    let r2 = (r * r) >> 30;
+    let r4 = (r2 * r2) >> 30;
+    let r6 = (r4 * r2) >> 30;
+    let r8 = (r6 * r2) >> 30;
+    let r10 = (r8 * r2) >> 30;
+    Q30 - (r2 / 2) + (r4 / 24) - (r6 / 720) + (r8 / 40_320) - (r10 / 3_628_800)
+}
+
+/// Pure-integer deterministic `sin(microdeg)` in Q30 fixed-point (`[-2^30, 2^30]`).
+fn sin_microdeg_q30(microdeg: i64) -> i128 {
+    let mut x = (microdeg as i128).rem_euclid(360_000_000);
+    if x > 180_000_000 {
+        x -= 360_000_000;
+    }
+    if x > 90_000_000 {
+        x = 180_000_000 - x;
+    } else if x < -90_000_000 {
+        x = -180_000_000 - x;
+    }
+    let sign = if x < 0 { -1i128 } else { 1i128 };
+    let a = x.abs();
+    let mag = if a <= 45_000_000 {
+        let rad = (a * PI_Q30) / 180_000_000;
+        sin_poly_q30(rad)
+    } else {
+        let b = 90_000_000 - a;
+        let rad = (b * PI_Q30) / 180_000_000;
+        cos_poly_q30(rad)
+    };
+    sign * mag
+}
+
+/// Pure-integer deterministic `cos(microdeg)` in Q30 fixed-point (`[-2^30, 2^30]`).
+#[inline]
+fn cos_microdeg_q30(microdeg: i64) -> i128 {
+    sin_microdeg_q30(90_000_000i64.saturating_sub(microdeg))
+}
+
+/// Pure-integer deterministic `asin(x_q30)` in Q30 radians for `0 <= x_q30 <= 2^30`.
+fn asin_q30_small(x: u128) -> u128 {
+    // Series: sum_{k=0..=11} ((2k)! / (4^k (k!)^2 (2k+1))) * x^(2k+1)
+    // Iterative ratio: term_k = term_{k-1} * x^2 * (2k - 1)^2 / (2k * (2k + 1))
+    // For x <= 0.5, term_11 < 1e-8 rad (< 10 cm on Earth).
+    let x2 = (x * x) >> 30;
+    let mut sum = x;
+    let mut pow_term = x; // holds ((2k-1)!! / (2k)!!) * x^(2k+1)
+    for k in 1u128..=11 {
+        let num = 2 * k - 1;
+        let den = 2 * k;
+        pow_term = (((pow_term * x2) >> 30) * num) / den;
+        sum += pow_term / (2 * k + 1);
+    }
+    sum
+}
+
+/// Pure-integer deterministic `asin(x_q30)` across the full `[0, 1]` range in Q30 radians.
+fn asin_q30(x_q30: u128) -> u128 {
+    let x = x_q30.min(Q30_U);
+    if x <= (Q30_U >> 1) {
+        asin_q30_small(x)
+    } else {
+        // Identity: asin(x) = pi/2 - 2 * asin(sqrt((1 - x) / 2))
+        // Here 1 - x < 0.5 => (1 - x) / 2 < 0.25 => sqrt(...) < 0.5!
+        let diff = Q30_U - x;
+        let half_diff_q60 = diff << 29; // ((1 - x) / 2) in Q60
+        let root_q30 = isqrt_u128(half_diff_q60);
+        let sub = 2 * asin_q30_small(root_q30);
+        HALF_PI_Q30_U.saturating_sub(sub)
+    }
+}
+
+/// Pure-integer deterministic Haversine great-circle distance in meters (zero `libm` calls,
+/// bit-for-bit identical across x86_64, aarch64, and RISC-V).
+pub fn geodesic_distance_meters_deterministic(
+    lat1_microdeg: i64,
+    lon1_microdeg: i64,
+    lat2_microdeg: i64,
+    lon2_microdeg: i64,
+) -> u64 {
+    let dlat_half = (lat2_microdeg - lat1_microdeg) / 2;
+    let dlon_half = (lon2_microdeg - lon1_microdeg) / 2;
+
+    let sin_dlat = sin_microdeg_q30(dlat_half);
+    let sin_dlon = sin_microdeg_q30(dlon_half);
+    let cos_lat1 = cos_microdeg_q30(lat1_microdeg);
+    let cos_lat2 = cos_microdeg_q30(lat2_microdeg);
+
+    let term1_q60 = (sin_dlat * sin_dlat) as u128;
+    let cos_prod_q30 = ((cos_lat1 * cos_lat2) >> 30).max(0) as u128;
+    let sin_dlon_sq_q60 = (sin_dlon * sin_dlon) as u128;
+    let term2_q60 = ((sin_dlon_sq_q60 >> 30) * cos_prod_q30)
+        + (((sin_dlon_sq_q60 & (Q30_U - 1)) * cos_prod_q30) >> 30);
+
+    let a_q60 = (term1_q60 + term2_q60).min(1u128 << 60);
+    let sqrt_a_q30 = isqrt_u128(a_q60);
+    let central_angle_q30 = 2 * asin_q30(sqrt_a_q30);
+    ((EARTH_RADIUS_METERS * central_angle_q30) >> 30) as u64
+}
+
+/// Deterministic integer vacuum speed-of-light minimum RTT in microseconds for `distance_m` meters.
+#[inline]
+pub const fn vacuum_min_rtt_us_deterministic(distance_m: u64) -> u64 {
+    (((distance_m as u128) * 2_000_000) / SPEED_OF_LIGHT_VACUUM_M_PER_S) as u64
+}
+
+/// Deterministic integer ideal silica-fiber RTT in microseconds for `distance_m` meters.
+#[inline]
+pub const fn silica_fiber_rtt_us_deterministic(distance_m: u64) -> u64 {
+    (((distance_m as u128) * 2_000 * SILICA_FIBER_INDEX_MILLI) / SPEED_OF_LIGHT_VACUUM_M_PER_S)
+        as u64
+}
+
+/// Compute great-circle geodesic distance in kilometers using deterministic integer Haversine math.
+pub fn geodesic_distance_km(lat1_deg: f64, lon1_deg: f64, lat2_deg: f64, lon2_deg: f64) -> f64 {
+    let meters = geodesic_distance_meters_deterministic(
+        deg_to_microdeg(lat1_deg),
+        deg_to_microdeg(lon1_deg),
+        deg_to_microdeg(lat2_deg),
+        deg_to_microdeg(lon2_deg),
+    );
+    (meters as f64) / 1_000.0
 }
 
 /// Physical vacuum speed-of-light minimum round-trip time in microseconds for `distance_km`:
@@ -525,6 +717,8 @@ pub struct GeoTriangulationVerifier {
     pub min_total_anchors: usize,
     /// Minimum local Voronoi cell anchors required (`>= 1`).
     pub min_local_anchors: usize,
+    /// Minimum pairwise geodesic separation (km) required among >= 3 distinct-cell anchors.
+    pub min_anchor_separation_km: u64,
 }
 
 impl Default for GeoTriangulationVerifier {
@@ -535,6 +729,7 @@ impl Default for GeoTriangulationVerifier {
             base_processing_overhead_us: DEFAULT_BASE_PROCESSING_OVERHEAD_US,
             min_total_anchors: DEFAULT_MIN_TOTAL_ANCHORS,
             min_local_anchors: DEFAULT_MIN_LOCAL_ANCHORS,
+            min_anchor_separation_km: DEFAULT_MIN_ANCHOR_SEPARATION_KM,
         }
     }
 }
@@ -560,6 +755,11 @@ impl GeoTriangulationVerifier {
         if self.min_local_anchors == 0 || self.min_local_anchors > self.min_total_anchors {
             return Err(TriangulationError::InvalidConfig(
                 "min_local_anchors must be in 1..=min_total_anchors",
+            ));
+        }
+        if self.min_anchor_separation_km == 0 {
+            return Err(TriangulationError::InvalidConfig(
+                "min_anchor_separation_km must be > 0",
             ));
         }
         Ok(())
@@ -596,11 +796,19 @@ impl GeoTriangulationVerifier {
             });
         }
 
+        let cand_lat_u = deg_to_microdeg(attestation.claimed_lat_deg);
+        let cand_lon_u = deg_to_microdeg(attestation.claimed_lon_deg);
+        let stretch_bps = ((self.max_fiber_stretch * 10_000.0) + 0.5) as u128;
+
         let mut seen_anchors = BTreeSet::new();
+        let mut seen_cells = BTreeSet::new();
+        let mut anchor_positions: Vec<(u16, i64, i64)> = Vec::with_capacity(n);
         let mut local_anchors_passed = 0usize;
         let mut best_local_rtt_us: Option<u64> = None;
+        let mut min_claimed_cell_dist_m: Option<u64> = None;
+        let mut nearest_other_cell: Option<(u16, u64)> = None;
         let mut min_observed_rtt_us = u64::MAX;
-        let mut max_geodesic_km = 0.0f64;
+        let mut max_geodesic_m = 0u64;
 
         for ((m, probe_key), mac_key) in attestation
             .measurements
@@ -634,53 +842,141 @@ impl GeoTriangulationVerifier {
             // 2. Constant-time 1-instruction distance-bounding probe verification.
             verify_probe_response(m.anchor_id, m.challenge_x, m.candidate_response, probe_key)?;
 
-            // 3. Geodesic physics bounds: vacuum speed-of-light lower bound AND silica-fiber upper bound.
-            let dist_km = geodesic_distance_km(
-                attestation.claimed_lat_deg,
-                attestation.claimed_lon_deg,
-                m.anchor_lat_deg,
-                m.anchor_lon_deg,
+            // 3. Deterministic integer geodesic physics bounds (zero libm non-determinism).
+            let anchor_lat_u = deg_to_microdeg(m.anchor_lat_deg);
+            let anchor_lon_u = deg_to_microdeg(m.anchor_lon_deg);
+            seen_cells.insert(m.anchor_cell_id);
+            anchor_positions.push((m.anchor_cell_id, anchor_lat_u, anchor_lon_u));
+
+            let dist_m = geodesic_distance_meters_deterministic(
+                cand_lat_u,
+                cand_lon_u,
+                anchor_lat_u,
+                anchor_lon_u,
             );
-            if dist_km > max_geodesic_km {
-                max_geodesic_km = dist_km;
+            let dist_km = (dist_m as f64) / 1_000.0;
+            if dist_m > max_geodesic_m {
+                max_geodesic_m = dist_m;
             }
 
             // Global vacuum light-speed lower bound: d_geodesic <= (c_vac / 2) * RTT_min
-            let min_vac_rtt = vacuum_min_rtt_us(dist_km);
-            if (m.measured_rtt_us as f64) < min_vac_rtt {
+            let min_vac_rtt_us = vacuum_min_rtt_us_deterministic(dist_m);
+            if m.measured_rtt_us < min_vac_rtt_us {
                 return Err(TriangulationError::SuperluminalRtt {
                     anchor_id: m.anchor_id,
                     geodesic_km: dist_km,
                     measured_rtt_us: m.measured_rtt_us,
-                    min_vacuum_rtt_us: min_vac_rtt,
+                    min_vacuum_rtt_us: min_vac_rtt_us as f64,
                 });
             }
 
             // Silica-fiber routing-stretch upper bound (rejects VPN/Tor/tunneling relays).
-            let max_fiber_rtt = (self.base_processing_overhead_us as f64)
-                + self.max_fiber_stretch * silica_fiber_rtt_us(dist_km);
-            if (m.measured_rtt_us as f64) > max_fiber_rtt {
+            let fiber_rtt_us = silica_fiber_rtt_us_deterministic(dist_m) as u128;
+            let max_fiber_rtt_us = self
+                .base_processing_overhead_us
+                .saturating_add(((fiber_rtt_us * stretch_bps) / 10_000) as u64);
+            if m.measured_rtt_us > max_fiber_rtt_us {
                 return Err(TriangulationError::FiberStretchExceeded {
                     anchor_id: m.anchor_id,
                     geodesic_km: dist_km,
                     measured_rtt_us: m.measured_rtt_us,
-                    max_allowed_rtt_us: max_fiber_rtt,
+                    max_allowed_rtt_us: max_fiber_rtt_us as f64,
                 });
             }
 
-            // 4. Local Voronoi cell anchor RTT tracking (defeats artificial delay spoofing from remote DCs).
+            // 4. Local Voronoi cell anchor RTT + Voronoi membership tracking.
             if m.anchor_cell_id == attestation.claimed_cell_id {
+                min_claimed_cell_dist_m = Some(
+                    min_claimed_cell_dist_m.map_or(dist_m, |best| best.min(dist_m)),
+                );
                 best_local_rtt_us = Some(
                     best_local_rtt_us.map_or(m.measured_rtt_us, |best| best.min(m.measured_rtt_us)),
                 );
                 if m.measured_rtt_us <= self.local_cell_max_rtt_us {
                     local_anchors_passed += 1;
                 }
+            } else {
+                match nearest_other_cell {
+                    Some((_, best_other)) if best_other <= dist_m => {}
+                    _ => nearest_other_cell = Some((m.anchor_cell_id, dist_m)),
+                }
             }
 
             if m.measured_rtt_us < min_observed_rtt_us {
                 min_observed_rtt_us = m.measured_rtt_us;
             }
+        }
+
+        // 5. Enforce Voronoi cell membership: claimed coordinates MUST be at least as close
+        //    to an anchor in claimed_cell_id as to any anchor in another Voronoi cell.
+        let Some(claimed_dist_m) = min_claimed_cell_dist_m else {
+            return Err(TriangulationError::LocalVoronoiRttExceeded {
+                claimed_cell_id: attestation.claimed_cell_id,
+                best_local_rtt_us,
+                max_local_rtt_us: self.local_cell_max_rtt_us,
+            });
+        };
+        if let Some((other_cell_id, other_dist_m)) = nearest_other_cell {
+            if other_dist_m < claimed_dist_m {
+                return Err(TriangulationError::VoronoiCellViolation {
+                    claimed_cell_id: attestation.claimed_cell_id,
+                    nearest_other_cell_id: other_cell_id,
+                    claimed_cell_dist_m: claimed_dist_m,
+                    other_cell_dist_m: other_dist_m,
+                });
+            }
+        }
+
+        // 6. Enforce anchor geographic diversity: >= 3 distinct anchor cells with a triple
+        //    whose pairwise geodesic distances are all >= min_anchor_separation_km.
+        let min_sep_m = self.min_anchor_separation_km.saturating_mul(1_000);
+        let mut diverse_triple_found = false;
+        if seen_cells.len() >= 3 {
+            'triple_search: for i in 0..anchor_positions.len() {
+                for j in (i + 1)..anchor_positions.len() {
+                    if anchor_positions[i].0 == anchor_positions[j].0 {
+                        continue;
+                    }
+                    let d_ij = geodesic_distance_meters_deterministic(
+                        anchor_positions[i].1,
+                        anchor_positions[i].2,
+                        anchor_positions[j].1,
+                        anchor_positions[j].2,
+                    );
+                    if d_ij < min_sep_m {
+                        continue;
+                    }
+                    for k in (j + 1)..anchor_positions.len() {
+                        if anchor_positions[k].0 == anchor_positions[i].0
+                            || anchor_positions[k].0 == anchor_positions[j].0
+                        {
+                            continue;
+                        }
+                        let d_ik = geodesic_distance_meters_deterministic(
+                            anchor_positions[i].1,
+                            anchor_positions[i].2,
+                            anchor_positions[k].1,
+                            anchor_positions[k].2,
+                        );
+                        let d_jk = geodesic_distance_meters_deterministic(
+                            anchor_positions[j].1,
+                            anchor_positions[j].2,
+                            anchor_positions[k].1,
+                            anchor_positions[k].2,
+                        );
+                        if d_ik >= min_sep_m && d_jk >= min_sep_m {
+                            diverse_triple_found = true;
+                            break 'triple_search;
+                        }
+                    }
+                }
+            }
+        }
+        if !diverse_triple_found {
+            return Err(TriangulationError::InsufficientAnchorDiversity {
+                distinct_cells: seen_cells.len(),
+                required_separation_km: self.min_anchor_separation_km,
+            });
         }
 
         if local_anchors_passed < self.min_local_anchors {
@@ -697,7 +993,7 @@ impl GeoTriangulationVerifier {
             verified_anchors: n,
             local_anchors_passed,
             min_observed_rtt_us,
-            max_geodesic_km,
+            max_geodesic_km: (max_geodesic_m as f64) / 1_000.0,
         })
     }
 }
@@ -741,12 +1037,12 @@ impl PadVaultChallenge {
 }
 
 /// Prover's tight-deadline Carter-Wegman MAC response to a [`PadVaultChallenge`].
+///
+/// RTT is strictly measured by the verifier's local monotonic clock and NEVER accepted from the prover.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PadVaultAuditResponse {
     pub audit_id: u64,
     pub cw_tag: [u8; 16],
-    /// Measured wall-clock round-trip latency from challenge dispatch to response arrival (us).
-    pub observed_rtt_us: u64,
 }
 
 /// Uncompressible pad-vault random-offset Carter-Wegman storage auditor.
@@ -811,7 +1107,6 @@ impl PadVaultStorageAudit {
         challenge: &PadVaultChallenge,
         local_pages: &[Vec<u8>],
         prover_key: AnchorMacKey,
-        observed_rtt_us: u64,
     ) -> Result<PadVaultAuditResponse, TriangulationError> {
         let slice = extract_vault_slice(challenge, local_pages)?;
         let header = challenge.mac_header();
@@ -819,18 +1114,19 @@ impl PadVaultStorageAudit {
         Ok(PadVaultAuditResponse {
             audit_id: challenge.audit_id,
             cw_tag,
-            observed_rtt_us,
         })
     }
 
     /// Verify a prover's [`PadVaultAuditResponse`] against the reference pad pages in constant time
-    /// (`ct_eq_16`) AND enforce the tight `rtt_min_us + max_deadline_slack_us` deadline.
+    /// (`ct_eq_16`) AND enforce the tight `rtt_min_us + max_deadline_slack_us` deadline using the
+    /// verifier's own monotonic-clock `verifier_measured_rtt_us` measurement.
     pub fn verify_response(
         &self,
         challenge: &PadVaultChallenge,
         response: &PadVaultAuditResponse,
         reference_pages: &[Vec<u8>],
         verifier_key: AnchorMacKey,
+        verifier_measured_rtt_us: u64,
     ) -> Result<(), TriangulationError> {
         if response.audit_id != challenge.audit_id {
             return Err(TriangulationError::PadVaultMacMismatch {
@@ -838,10 +1134,10 @@ impl PadVaultStorageAudit {
             });
         }
         let max_deadline = challenge.max_deadline_us();
-        if response.observed_rtt_us > max_deadline {
+        if verifier_measured_rtt_us > max_deadline {
             return Err(TriangulationError::AuditDeadlineExceeded {
                 audit_id: challenge.audit_id,
-                observed_rtt_us: response.observed_rtt_us,
+                observed_rtt_us: verifier_measured_rtt_us,
                 max_deadline_us: max_deadline,
             });
         }
@@ -1204,10 +1500,9 @@ mod tests {
         let (challenge, pk, vk) = auditor
             .issue_challenge(1, 55, honest_vault.len(), 4096, 256, rtt_min_us)
             .unwrap();
-        let resp = PadVaultStorageAudit::answer_challenge(&challenge, &honest_vault, pk, 15_500)
-            .unwrap();
+        let resp = PadVaultStorageAudit::answer_challenge(&challenge, &honest_vault, pk).unwrap();
         auditor
-            .verify_response(&challenge, &resp, &honest_vault, vk)
+            .verify_response(&challenge, &resp, &honest_vault, vk, 15_500)
             .expect("honest local pad-vault audit must pass");
 
         // 2. Stale / corrupted page (1 byte flipped in challenged slice) -> REJECTED!
@@ -1217,10 +1512,9 @@ mod tests {
         let mut stale_vault = honest_vault.clone();
         stale_vault[challenge2.page_index][challenge2.byte_offset] ^= 0xFF;
         let stale_resp =
-            PadVaultStorageAudit::answer_challenge(&challenge2, &stale_vault, pk2, 14_000)
-                .unwrap();
+            PadVaultStorageAudit::answer_challenge(&challenge2, &stale_vault, pk2).unwrap();
         assert_eq!(
-            auditor.verify_response(&challenge2, &stale_resp, &honest_vault, vk2),
+            auditor.verify_response(&challenge2, &stale_resp, &honest_vault, vk2, 14_000),
             Err(TriangulationError::PadVaultMacMismatch { audit_id: 2 })
         );
 
@@ -1229,10 +1523,9 @@ mod tests {
             .issue_challenge(3, 55, honest_vault.len(), 4096, 256, rtt_min_us)
             .unwrap();
         let late_resp =
-            PadVaultStorageAudit::answer_challenge(&challenge3, &honest_vault, pk3, 25_000)
-                .unwrap();
+            PadVaultStorageAudit::answer_challenge(&challenge3, &honest_vault, pk3).unwrap();
         assert_eq!(
-            auditor.verify_response(&challenge3, &late_resp, &honest_vault, vk3),
+            auditor.verify_response(&challenge3, &late_resp, &honest_vault, vk3, 25_000),
             Err(TriangulationError::AuditDeadlineExceeded {
                 audit_id: 3,
                 observed_rtt_us: 25_000,
@@ -1244,5 +1537,78 @@ mod tests {
         for page in &mut honest_vault {
             zeroize_slice(page);
         }
+    }
+
+    #[test]
+    fn test_h04_voronoi_cell_spoofing_and_colocated_anchors_rejected() {
+        let verifier = GeoTriangulationVerifier::default();
+
+        // Case 1: London node claims Frankfurt (cell 10) while reporting London GPS coordinates
+        // (12 ms RTT to Frankfurt passes local RTT ceiling, but Voronoi membership rejects it!).
+        let d_fra = geodesic_distance_km(LONDON.1, LONDON.2, FRANKFURT.1, FRANKFURT.2);
+        let d_nyc = geodesic_distance_km(LONDON.1, LONDON.2, NEW_YORK.1, NEW_YORK.2);
+        let (m1, p1, k1) = build_honest_measurement(
+            10,
+            501,
+            1,
+            FRANKFURT,
+            (silica_fiber_rtt_us(d_fra) * 1.2 + 1_000.0) as u64,
+        );
+        let (m2, p2, k2) = build_honest_measurement(10, 501, 2, LONDON, 1_500);
+        let (m3, p3, k3) = build_honest_measurement(
+            10,
+            501,
+            3,
+            NEW_YORK,
+            (silica_fiber_rtt_us(d_nyc) * 1.3 + 2_000.0) as u64,
+        );
+        let spoofed_cell_att = TriangulationAttestation {
+            epoch: 10,
+            candidate_id: 501,
+            claimed_cell_id: FRANKFURT.0,
+            claimed_lat_deg: LONDON.1,
+            claimed_lon_deg: LONDON.2,
+            measurements: vec![m1, m2, m3],
+        };
+        let err = verifier
+            .verify_attestation(&spoofed_cell_att, vec![p1, p2, p3], vec![k1, k2, k3])
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                TriangulationError::VoronoiCellViolation {
+                    claimed_cell_id: 10,
+                    nearest_other_cell_id: 20,
+                    ..
+                }
+            ),
+            "expected VoronoiCellViolation, got {err:?}"
+        );
+
+        // Case 2: 3 colocated anchors in the same cell (zero geographic diversity) -> REJECTED!
+        let (c1, cp1, ck1) = build_honest_measurement(11, 502, 1, FRANKFURT, 1_000);
+        let (c2, cp2, ck2) = build_honest_measurement(11, 502, 2, FRANKFURT, 1_100);
+        let (c3, cp3, ck3) = build_honest_measurement(11, 502, 3, FRANKFURT, 1_200);
+        let colocated_att = TriangulationAttestation {
+            epoch: 11,
+            candidate_id: 502,
+            claimed_cell_id: FRANKFURT.0,
+            claimed_lat_deg: FRANKFURT.1,
+            claimed_lon_deg: FRANKFURT.2,
+            measurements: vec![c1, c2, c3],
+        };
+        let err_div = verifier
+            .verify_attestation(&colocated_att, vec![cp1, cp2, cp3], vec![ck1, ck2, ck3])
+            .unwrap_err();
+        assert!(
+            matches!(
+                err_div,
+                TriangulationError::InsufficientAnchorDiversity {
+                    distinct_cells: 1,
+                    ..
+                }
+            ),
+            "expected InsufficientAnchorDiversity, got {err_div:?}"
+        );
     }
 }

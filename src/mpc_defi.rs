@@ -294,7 +294,7 @@ fn mpc_gt_bits(
         let gt_bit = ZeroizeVec(mpc_sub(&a_bits[k], &pk.0)?);
 
         // eq_bit = 1 - a_k - b_k + 2 * p_k
-        let two_pk = ZeroizeVec(mpc_scale(&pk.0, 2));
+        let two_pk = ZeroizeVec(mpc_scale(&pk.0, 2)?);
         let sum_ab = ZeroizeVec(mpc_add(&a_bits[k], &b_bits[k])?);
         let two_pk_minus_ab = ZeroizeVec(mpc_sub(&two_pk.0, &sum_ab.0)?);
         let eq_bit = ZeroizeVec(mpc_add_const(&two_pk_minus_ab.0, 1)?);
@@ -928,12 +928,12 @@ impl ConfidentialDarkPoolAmm {
         //    new_b_eff = 10_000 * new_b - fee_bps * dx_b
         //    new_k_scaled - old_k_scaled - surplus_from_bits == 0
         let fee = self.fee_bps as u128;
-        let scaled_new_a = ZeroizeVec(mpc_scale(&new_a.0, BPS_DENOMINATOR));
-        let fee_dx_a = ZeroizeVec(mpc_scale(&dx_a.0, fee));
+        let scaled_new_a = ZeroizeVec(mpc_scale(&new_a.0, BPS_DENOMINATOR)?);
+        let fee_dx_a = ZeroizeVec(mpc_scale(&dx_a.0, fee)?);
         let new_a_eff = ZeroizeVec(mpc_sub(&scaled_new_a.0, &fee_dx_a.0)?);
 
-        let scaled_new_b = ZeroizeVec(mpc_scale(&new_b.0, BPS_DENOMINATOR));
-        let fee_dx_b = ZeroizeVec(mpc_scale(&dx_b.0, fee));
+        let scaled_new_b = ZeroizeVec(mpc_scale(&new_b.0, BPS_DENOMINATOR)?);
+        let fee_dx_b = ZeroizeVec(mpc_scale(&dx_b.0, fee)?);
         let new_b_eff = ZeroizeVec(mpc_sub(&scaled_new_b.0, &fee_dx_b.0)?);
 
         let new_k_scaled = ZeroizeVec(mpc_mul(
@@ -948,7 +948,7 @@ impl ConfidentialDarkPoolAmm {
             pool.pop()?,
             &self.cache,
         )?);
-        let old_k_scaled = ZeroizeVec(mpc_scale(&old_k.0, BPS_DENOMINATOR * BPS_DENOMINATOR));
+        let old_k_scaled = ZeroizeVec(mpc_scale(&old_k.0, BPS_DENOMINATOR * BPS_DENOMINATOR)?);
 
         let k_diff = ZeroizeVec(mpc_sub(&new_k_scaled.0, &old_k_scaled.0)?);
         zero_checks.0.push(mpc_sub(&k_diff.0, &surplus_from_bits.0)?);
@@ -1732,7 +1732,7 @@ impl ConfidentialBallotBox {
             let next_j = if ballot.weight == 1 {
                 mpc_add(tally_j, v_j)?
             } else {
-                let weighted = ZeroizeVec(mpc_scale(v_j, ballot.weight as u128));
+                let weighted = ZeroizeVec(mpc_scale(v_j, ballot.weight as u128)?);
                 mpc_add(tally_j, &weighted.0)?
             };
             updated_tallies.0.push(next_j);

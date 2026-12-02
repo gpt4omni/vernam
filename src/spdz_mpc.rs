@@ -40,6 +40,7 @@
 
 use std::fmt;
 
+use crate::ct_hardening::ct_nonzero_or_one;
 use crate::field::{
     PRIME_P, add_mod, ct_eq_u128, mul_mod, random_field_elem, random_nonzero_field_elem, sub_mod,
     zeroize_u128,
@@ -552,7 +553,37 @@ pub struct BdozPairwiseMac {
     pub tag: u128,
 }
 
-/// Move-only single-use pairwise BDOZ IT-MAC key `(k, s)` over `F_(2^127 - 1)`.
+/// Sender-held pre-authenticated BDOZ share (`(value, tag)` ONLY; NEVER holds verifier `(k, s)`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct BdozAuthenticatedShare {
+    pub sender_id: u16,
+    pub verifier_id: u16,
+    pub value: u128,
+    pub mac: BdozPairwiseMac,
+}
+
+impl fmt::Debug for BdozAuthenticatedShare {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BdozAuthenticatedShare")
+            .field("sender_id", &self.sender_id)
+            .field("verifier_id", &self.verifier_id)
+            .field("value", &"<redacted>")
+            .field("mac", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for BdozAuthenticatedShare {
+    fn drop(&mut self) {
+        zeroize_u128(&mut self.value);
+        zeroize_u128(&mut self.mac.tag);
+    }
+}
+
+/// Move-only single-use **verifier-only** pairwise BDOZ IT-MAC key `(k, s)` over `F_(2^127 - 1)`.
+///
+/// The sender NEVER receives `(k, s)` (H-09): offline preprocessing returns only the pre-authenticated
+/// [`BdozAuthenticatedShare`] to the sender and this verifier-only [`BdozPairwiseKey`] to the verifier.
 pub struct BdozPairwiseKey {
     pub sender_id: u16,
     pub verifier_id: u16,
@@ -561,15 +592,30 @@ pub struct BdozPairwiseKey {
 }
 
 impl BdozPairwiseKey {
-    /// Generate a matched single-use `(sender_key, verifier_key)` pair from OS entropy.
-    pub fn generate_pair(sender_id: u16, verifier_id: u16) -> (Self, Self) {
+    /// Offline preprocessing: authenticate `x_i` under fresh OS-random `(k, s)` and return
+    /// `(sender_auth_share, verifier_only_key)`. The sender NEVER receives `(k, s)`, restoring
+    /// unconditional identifiable blame (soundness `1 / (2^127 - 1)`).
+    pub fn preprocess_authenticated_share(
+        sender_id: u16,
+        verifier_id: u16,
+        x_i: u128,
+    ) -> Result<(BdozAuthenticatedShare, Self), SpdzError> {
+        if x_i >= PRIME_P {
+            return Err(SpdzError::FieldElementOutOfRange);
+        }
         let mut k = random_nonzero_field_elem();
         let mut s = random_field_elem();
-        let sender = Self {
+        let tag = add_mod(mul_mod(k, x_i), s);
+        let mac = BdozPairwiseMac {
             sender_id,
             verifier_id,
-            k,
-            s,
+            tag,
+        };
+        let sender_share = BdozAuthenticatedShare {
+            sender_id,
+            verifier_id,
+            value: x_i,
+            mac,
         };
         let verifier = Self {
             sender_id,
@@ -579,23 +625,10 @@ impl BdozPairwiseKey {
         };
         zeroize_u128(&mut k);
         zeroize_u128(&mut s);
-        (sender, verifier)
+        Ok((sender_share, verifier))
     }
 
-    /// Authenticate `x_i`, consuming and scrubbing this key.
-    pub fn authenticate(self, x_i: u128) -> Result<BdozPairwiseMac, SpdzError> {
-        if x_i >= PRIME_P {
-            return Err(SpdzError::FieldElementOutOfRange);
-        }
-        let tag = add_mod(mul_mod(self.k, x_i), self.s);
-        Ok(BdozPairwiseMac {
-            sender_id: self.sender_id,
-            verifier_id: self.verifier_id,
-            tag,
-        })
-    }
-
-    /// Verify `x_i` against `mac` in constant time, consuming this key.
+    /// Verify `x_i` against `mac` in constant time, consuming this verifier-only key.
     pub fn verify(
         self,
         session_id: u64,
@@ -1107,9 +1140,18 @@ impl SpdzProtocolEngine {
             ));
         }
 
-        // 1. Validate canonical bounds (immediate culprit identification) and sum value shares.
+        // 1. Validate party_id ordering and canonical bounds (immediate culprit identification).
         let mut opened = 0u128;
         for (i, s) in val.shares().iter().enumerate() {
+            if s.party_id as usize != i {
+                return Err(BlameCertificate::new(
+                    session_id,
+                    Some(i as u16),
+                    None,
+                    CheaterReason::MissingPartyShare,
+                    (s.party_id as u128).to_le_bytes().to_vec(),
+                ));
+            }
             if s.value >= PRIME_P || s.mac >= PRIME_P {
                 return Err(BlameCertificate::new(
                     session_id,
@@ -1213,6 +1255,18 @@ impl SpdzProtocolEngine {
             ));
         }
         let n = self.config.num_parties;
+        // H-10: Sample a post-input commit-then-reveal joint coin flip so no 1-of-N adversary
+        // knowing caller-supplied `gamma` in advance can craft canceling errors!
+        let rands: Vec<u128> = (0..n).map(|_| random_field_elem()).collect();
+        let coin = self.joint_coin_flip(
+            session_id
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .wrapping_add(0x51),
+            &rands,
+            commit_scheme,
+        )?;
+        let effective_gamma = ct_nonzero_or_one(mul_mod(gamma, coin));
+
         let mut opened_vals = Vec::with_capacity(items.len());
         let mut combined_opened = 0u128;
         let mut combined_macs = crate::ct_hardening::ZeroizeU128Vec::zeroed(n);
@@ -1230,6 +1284,15 @@ impl SpdzProtocolEngine {
             }
             let mut sum_v = 0u128;
             for (i, s) in item.shares().iter().enumerate() {
+                if s.party_id as usize != i {
+                    return Err(BlameCertificate::new(
+                        session_id,
+                        Some(i as u16),
+                        None,
+                        CheaterReason::MissingPartyShare,
+                        (s.party_id as u128).to_le_bytes().to_vec(),
+                    ));
+                }
                 if s.value >= PRIME_P || s.mac >= PRIME_P {
                     return Err(BlameCertificate::new(
                         session_id,
@@ -1244,7 +1307,7 @@ impl SpdzProtocolEngine {
             }
             opened_vals.push(sum_v);
             combined_opened = add_mod(combined_opened, mul_mod(sum_v, weight));
-            weight = mul_mod(weight, gamma);
+            weight = mul_mod(weight, effective_gamma);
         }
 
         let mut commits = Vec::with_capacity(n);
@@ -1335,14 +1398,28 @@ impl SpdzProtocolEngine {
         if t_chal == 0 || t_chal >= PRIME_P {
             return Err(SpdzError::InvalidParameters("t_chal must be in [1, PRIME_P)"));
         }
-        let t_a = primary.a.scale(t_chal)?;
+        // H-10: Mix caller challenge with a fresh post-input commit-then-reveal joint coin flip
+        // so a malicious dealer knowing `t_chal` ahead of time cannot forge `c_sac = f*g + t*Delta`.
+        let rands: Vec<u128> = (0..self.config.num_parties)
+            .map(|_| random_field_elem())
+            .collect();
+        let coin = self.joint_coin_flip(
+            session_id
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .wrapping_add(0x63),
+            &rands,
+            commit_scheme,
+        )?;
+        let effective_t = ct_nonzero_or_one(mul_mod(t_chal, coin));
+
+        let t_a = primary.a.scale(effective_t)?;
         let rho_val = t_a.sub(&sacrifice.a)?;
         let sigma_val = primary.b.sub(&sacrifice.b)?;
 
         let rho = self.open_and_mac_check(session_id, &rho_val, commit_scheme)?;
         let sigma = self.open_and_mac_check(session_id.wrapping_add(1), &sigma_val, commit_scheme)?;
 
-        let t_c = primary.c.scale(t_chal)?;
+        let t_c = primary.c.scale(effective_t)?;
         let d1 = t_c.sub(&sacrifice.c)?;
         let sig_a = sacrifice.a.scale(sigma)?;
         let d2 = d1.sub(&sig_a)?;
@@ -1693,12 +1770,17 @@ mod tests {
         // Honest open succeeds.
         assert_eq!(engine.open_and_mac_check(1, &auth, &commit).unwrap(), 999_999);
 
-        // Prepare BDOZ pairwise tags verified by honest party 15.
+        // Prepare BDOZ pairwise tags via offline preprocessing (sender NEVER receives verifier (k, s)).
         let mut tags = Vec::new();
         let mut vkeys = Vec::new();
         for sender in 0..15u16 {
-            let (sk, vk) = BdozPairwiseKey::generate_pair(sender, 15);
-            tags.push(sk.authenticate(auth.shares()[sender as usize].value).unwrap());
+            let (auth_share, vk) = BdozPairwiseKey::preprocess_authenticated_share(
+                sender,
+                15,
+                auth.shares()[sender as usize].value,
+            )
+            .unwrap();
+            tags.push(auth_share.mac);
             vkeys.push(vk);
         }
 

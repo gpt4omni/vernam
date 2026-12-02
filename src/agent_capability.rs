@@ -497,32 +497,14 @@ impl CapabilityBreachProof {
         })
     }
 
-    /// Stateless self-consistency verification of quantitative header breaches (`EpochOutOfWindow`,
-    /// `DisallowedDomain`, and self-exceeding `TotalBudgetExceeded` where `attempted_amount > max_spend_cap`).
+    /// M-02: Zero-crypto stateless CAPB verification is permanently disabled (FAIL-CLOSED).
     ///
-    /// H-07 / H-20: NEVER returns `true` for unverified stateful/signature breach kinds and NEVER
-    /// trusts unauthenticated `observed_total_spent` / `observed_epoch_spent` counters!
-    /// Use [`Self::verify_with_cert`] for cert-bound stateless breaches or [`Self::verify_with_witness`]
-    /// for stateful breaches (`RevokedCert`, `AgentLeafReplay`, cumulative `PerEpochCapExceeded` /
-    /// `TotalBudgetExceeded`).
+    /// Always returns `false` so forged `CAPB` proofs can never pass without verifying the
+    /// registered [`AgentCapabilityCert`] and signed [`DelegatedSpendRequest`] via
+    /// [`Self::verify_with_cert`] or [`Self::verify_with_witness`].
     pub fn verify_stateless(&self) -> bool {
-        if self.request_digest == [0u8; 32] || self.sig_digest == [0u8; 32] {
-            return false;
-        }
-        match self.breach_kind {
-            CapabilityBreachKind::EpochOutOfWindow => {
-                self.attempted_epoch < self.header.epoch_start
-                    || self.attempted_epoch > self.header.epoch_end
-            }
-            CapabilityBreachKind::DisallowedDomain => {
-                !self.attempted_domain.is_power_of_two()
-                    || (self.attempted_domain & !self.header.allowed_lane) != 0
-            }
-            CapabilityBreachKind::TotalBudgetExceeded => {
-                self.attempted_amount > self.header.max_spend_cap
-            }
-            _ => false,
-        }
+        let _ = self;
+        false
     }
 
     /// Common cryptographic binding check shared by [`Self::verify_with_cert`] and
@@ -641,12 +623,28 @@ impl CapabilityBreachProof {
             return false;
         }
         match (self.breach_kind, witness) {
-            (CapabilityBreachKind::RevokedCert, CapabilityBreachWitness::Revocation(rev)) => {
-                // H-10: Stateless revocation proofs MUST strictly satisfy `req.epoch > rev.effective_epoch`
-                // so revoking a cert at epoch `E` can NEVER retroactively frame historical honest spends
-                // from epochs `< E` (or earlier honest spends in epoch `E`; same-epoch revocations MUST
-                // use `AuthenticatedLedgerState` proving leaf non-membership at revocation time!).
-                req.epoch > rev.effective_epoch
+            (
+                CapabilityBreachKind::RevokedCert,
+                CapabilityBreachWitness::RevocationInclusion {
+                    revocation: rev,
+                    inclusion_epoch,
+                    inclusion_mac,
+                    state_auth_key,
+                },
+            ) => {
+                // H-19: Require consensus-authenticated `inclusion_epoch` (preventing offline
+                // backdated `effective_epoch = 0` revocations from retroactively framing honest
+                // historical spends!) AND enforce `req.epoch > inclusion_epoch.max(rev.effective_epoch)`.
+                let expected_mac = compute_revocation_inclusion_mac(
+                    chain_id,
+                    rev,
+                    inclusion_epoch,
+                    state_auth_key,
+                );
+                let effective_floor = inclusion_epoch.max(rev.effective_epoch);
+                ct_eq_32(&inclusion_mac, &expected_mac)
+                    && rev.effective_epoch >= inclusion_epoch
+                    && req.epoch > effective_floor
                     && ct_eq_32(&rev.cert_id, &cert.cert_id)
                     && rev.revocation_nonce == cert.revocation_nonce
                     && rev.verify(&cert.owner_pubkey, chain_id).is_ok()
@@ -885,10 +883,34 @@ impl CapabilityLedgerStateCommitment {
     }
 }
 
-/// Cryptographic witness proving a stateful [`CapabilityBreachKind`] violation (H-07).
+/// Compute the consensus-authenticated MAC binding a [`CapabilityRevocation`] to the exact
+/// consensus `inclusion_epoch` at which it entered the ledger (closing H-19).
+pub fn compute_revocation_inclusion_mac(
+    chain_id: u64,
+    rev: &CapabilityRevocation,
+    inclusion_epoch: u64,
+    state_auth_key: &[u8; 32],
+) -> [u8; 32] {
+    let mut sh = Sha3_256::new();
+    sh.update(b"VRNM_CAP_REV_INCL_V1");
+    sh.update(state_auth_key);
+    sh.update(&chain_id.to_le_bytes());
+    sh.update(&rev.cert_id);
+    sh.update(&rev.revocation_nonce.to_le_bytes());
+    sh.update(&rev.effective_epoch.to_le_bytes());
+    sh.update(&inclusion_epoch.to_le_bytes());
+    sh.finalize()
+}
+
+/// Cryptographic witness proving a stateful [`CapabilityBreachKind`] violation (H-07, H-19).
 pub enum CapabilityBreachWitness<'a> {
-    /// Owner-signed [`CapabilityRevocation`] proving `RevokedCert`.
-    Revocation(&'a CapabilityRevocation),
+    /// Owner-signed [`CapabilityRevocation`] bound to consensus `inclusion_epoch` (H-19).
+    RevocationInclusion {
+        revocation: &'a CapabilityRevocation,
+        inclusion_epoch: u64,
+        inclusion_mac: [u8; 32],
+        state_auth_key: &'a [u8; 32],
+    },
     /// Second distinct agent-signed [`DelegatedSpendRequest`] on the same WOTS+ leaf proving
     /// `AgentLeafReplay` (double-signing).
     PriorLeafSpend(&'a DelegatedSpendRequest),
@@ -989,12 +1011,27 @@ impl CapabilityLedgerTracker {
     }
 
     /// Immediately revoke a capability cert starting at `rev.effective_epoch` using a root-signed
-    /// [`CapabilityRevocation`] (H-10).
-    pub fn apply_revocation(&mut self, rev: &CapabilityRevocation) -> Result<(), OtsError> {
+    /// [`CapabilityRevocation`] at consensus `current_epoch` (H-10 & H-19).
+    ///
+    /// Strictly rejects backdated revocations (`rev.effective_epoch < current_epoch`) and NEVER
+    /// lowers an already-recorded `revoked_at_epoch`.
+    pub fn apply_revocation(
+        &mut self,
+        rev: &CapabilityRevocation,
+        current_epoch: u64,
+    ) -> Result<(), OtsError> {
+        // H-19: Reject offline backdated revocations (`effective_epoch < current_epoch`).
+        if rev.effective_epoch < current_epoch {
+            return Err(OtsError::InvalidSignature);
+        }
         let Some(entry) = self.certs.get_mut(&rev.cert_id) else {
             return Err(OtsError::InvalidSignature);
         };
         if rev.revocation_nonce != entry.cert.revocation_nonce {
+            return Err(OtsError::InvalidSignature);
+        }
+        // H-19: Never allow lowering or overwriting an already-recorded revocation epoch!
+        if entry.revoked_at_epoch.is_some() {
             return Err(OtsError::InvalidSignature);
         }
         rev.verify(&entry.cert.owner_pubkey, self.chain_id)?;
@@ -1004,10 +1041,7 @@ impl CapabilityLedgerTracker {
         }
         self.spent_owner_leaves.insert(owner_key);
         entry.revoked = true;
-        entry.revoked_at_epoch = Some(match entry.revoked_at_epoch {
-            Some(prev) => prev.min(rev.effective_epoch),
-            None => rev.effective_epoch,
-        });
+        entry.revoked_at_epoch = Some(rev.effective_epoch);
         Ok(())
     }
 
@@ -1501,7 +1535,9 @@ mod tests {
             .unwrap();
         let bp3 = tracker.authorize_and_record_spend(&r_dom, 10).unwrap_err();
         assert_eq!(bp3.breach_kind, CapabilityBreachKind::DisallowedDomain);
-        assert!(bp3.verify_stateless());
+        // M-02: Zero-crypto verify_stateless fails closed; verify_with_cert passes!
+        assert!(!bp3.verify_stateless());
+        assert!(bp3.verify_with_cert(&cert, &r_dom, chain_id));
 
         // Breach 4: Replay of valid req1 (leaf 0 already burned!).
         let bp4 = tracker.authorize_and_record_spend(&req1, 10).unwrap_err();
@@ -1520,7 +1556,8 @@ mod tests {
             .unwrap();
         let bp6 = tracker.authorize_and_record_spend(&r_exp, 13).unwrap_err();
         assert_eq!(bp6.breach_kind, CapabilityBreachKind::EpochOutOfWindow);
-        assert!(bp6.verify_stateless());
+        assert!(!bp6.verify_stateless());
+        assert!(bp6.verify_with_cert(&cert, &r_exp, chain_id));
 
         // Valid spend #2 in epoch 11: 400 vern (total = 800).
         let req2 = wallet
@@ -1545,9 +1582,23 @@ mod tests {
             CapabilityBreachWitness::PriorSignedSpends(&[req1.clone(), req2.clone()]),
         ));
 
-        // Breach 8: Owner revokes capability effective at epoch 11 -> epoch 12 spend is blocked
-        // AND proves statelessly via `req.epoch (12) > rev.effective_epoch (11)`, while historical
-        // honest spends from epochs 10 and 11 CANNOT be retroactively framed (H-10)!
+        // H-19 regression: Backdated offline revocation (`effective_epoch = 0`) at current_epoch = 11
+        // MUST be rejected by `apply_revocation` AND cannot retroactively frame honest epoch-10 spend!
+        let backdated_rev = CapabilityRevocation::sign(
+            &owner_tree,
+            &owner_seed,
+            2,
+            chain_id,
+            cert.cert_id,
+            99,
+            0,
+        )
+        .unwrap();
+        assert!(tracker.apply_revocation(&backdated_rev, 11).is_err());
+
+        // Breach 8: Owner revokes capability effective at epoch 11 (at current_epoch 11) -> epoch 12
+        // spend is blocked and proves under consensus-authenticated RevocationInclusion!
+        let auth_key = [0x44u8; 32];
         let rev = CapabilityRevocation::sign(
             &owner_tree,
             &owner_seed,
@@ -1558,7 +1609,8 @@ mod tests {
             11,
         )
         .unwrap();
-        tracker.apply_revocation(&rev).unwrap();
+        tracker.apply_revocation(&rev, 11).unwrap();
+        let rev_incl_mac = compute_revocation_inclusion_mac(chain_id, &rev, 11, &auth_key);
         let r_rev = wallet
             .sign_spend(12, CAP_DOMAIN_EXPRESS, vendor_a, 1, [9u8; 32])
             .unwrap();
@@ -1571,10 +1623,15 @@ mod tests {
             &cert,
             &r_rev,
             chain_id,
-            CapabilityBreachWitness::Revocation(&rev),
+            CapabilityBreachWitness::RevocationInclusion {
+                revocation: &rev,
+                inclusion_epoch: 11,
+                inclusion_mac: rev_incl_mac,
+                state_auth_key: &auth_key,
+            },
         ));
-        // H-10 regression: historical honest spend `req1` (epoch 10 < effective_epoch 11) MUST NOT
-        // verify as RevokedCert under `rev`!
+        // H-10 / H-19 regression: historical honest spend `req1` (epoch 10 < effective_epoch 11)
+        // MUST NOT verify as RevokedCert under `rev` or backdated `backdated_rev`!
         let fake_retro_rev = CapabilityLedgerTracker::build_breach(
             cert.header,
             &req1,
@@ -1587,12 +1644,31 @@ mod tests {
                 &cert,
                 &req1,
                 chain_id,
-                CapabilityBreachWitness::Revocation(&rev),
+                CapabilityBreachWitness::RevocationInclusion {
+                    revocation: &rev,
+                    inclusion_epoch: 11,
+                    inclusion_mac: rev_incl_mac,
+                    state_auth_key: &auth_key,
+                },
             ),
             "H-10 regression: revocation at epoch 11 MUST NOT retroactively frame honest epoch-10 spend"
         );
+        let bad_incl_mac = compute_revocation_inclusion_mac(chain_id, &backdated_rev, 11, &auth_key);
+        assert!(
+            !fake_retro_rev.verify_with_witness(
+                &cert,
+                &req1,
+                chain_id,
+                CapabilityBreachWitness::RevocationInclusion {
+                    revocation: &backdated_rev,
+                    inclusion_epoch: 11,
+                    inclusion_mac: bad_incl_mac,
+                    state_auth_key: &auth_key,
+                },
+            ),
+            "H-19 regression: backdated revocation effective_epoch=0 at inclusion_epoch=11 MUST fail"
+        );
         // H-09 regression: tracker MUST refuse to sign a state commitment for already-settled leaf `req1`!
-        let auth_key = [0x44u8; 32];
         assert!(
             tracker
                 .sign_state_commitment(&req1, 10, &auth_key)
@@ -1678,7 +1754,7 @@ mod tests {
             .unwrap();
         let bp_dom = tracker.authorize_and_record_spend(&multi_dom, 10).unwrap_err();
         assert_eq!(bp_dom.breach_kind, CapabilityBreachKind::DisallowedDomain);
-        assert!(bp_dom.verify_stateless());
+        assert!(!bp_dom.verify_stateless());
         assert!(bp_dom.verify_with_cert(&cert, &multi_dom, chain_id));
 
         // H-20: Spend u64::MAX - 5, then attempt +10 -> checked_add MUST catch overflow even when

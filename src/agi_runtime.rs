@@ -217,7 +217,7 @@ impl AgiObject {
     /// Derive the `#30` [`ObjectAccessKind`] routing descriptor for this object.
     pub fn access_kind(&self, mutable: bool) -> ObjectAccessKind {
         match self.owner {
-            ObjectOwner::Address(addr) | ObjectOwner::Capability(addr) => {
+            ObjectOwner::Address(addr) => {
                 let owner_id = u32::from_le_bytes([addr[0], addr[1], addr[2], addr[3]]);
                 ObjectAccessKind::Owned {
                     object_id: self.object_id,
@@ -225,7 +225,9 @@ impl AgiObject {
                     expected_version: self.version,
                 }
             }
-            ObjectOwner::Shared => ObjectAccessKind::Shared {
+            // M-03: Capability objects share mutable CapabilityLedgerTracker budget/revocation
+            // state across objects and MUST route through SharedDag (never lock-free OwnedFastPath)!
+            ObjectOwner::Capability(_) | ObjectOwner::Shared => ObjectAccessKind::Shared {
                 object_id: self.object_id,
                 mutable,
             },
@@ -782,8 +784,10 @@ impl AgiRuntime {
                         return BundleRoutingClass::SharedDag;
                     }
                     match owner {
-                        ObjectOwner::Shared => return BundleRoutingClass::SharedDag,
-                        ObjectOwner::Address(a) | ObjectOwner::Capability(a) => {
+                        ObjectOwner::Shared | ObjectOwner::Capability(_) => {
+                            return BundleRoutingClass::SharedDag;
+                        }
+                        ObjectOwner::Address(a) => {
                             if !check_owner(*a) {
                                 return BundleRoutingClass::SharedDag;
                             }
@@ -802,8 +806,10 @@ impl AgiRuntime {
                     }
                     if let Some(obj) = self.objects.get(object_id) {
                         match obj.owner {
-                            ObjectOwner::Shared => return BundleRoutingClass::SharedDag,
-                            ObjectOwner::Address(a) | ObjectOwner::Capability(a) => {
+                            ObjectOwner::Shared | ObjectOwner::Capability(_) => {
+                                return BundleRoutingClass::SharedDag;
+                            }
+                            ObjectOwner::Address(a) => {
                                 if !check_owner(a) {
                                     return BundleRoutingClass::SharedDag;
                                 }
@@ -1002,6 +1008,38 @@ impl AgiRuntime {
         let mut fuel_used = 0u32;
         let mut sid = session_id;
 
+        // C-12: Zero-leak blinded SPDZ MAC verification on ALL incoming `secret_fields` and
+        // `secret_inputs` BEFORE execution so linear-only circuits and Select branch MAC
+        // cancellation can NEVER smuggle forged shares!
+        let verify_wires_blinded = |sid: &mut u64, wires: &[AuthValue]| -> Result<(), AgiRuntimeError> {
+            if wires.is_empty() {
+                return Ok(());
+            }
+            let mut masked = Vec::with_capacity(wires.len());
+            for w in wires {
+                let mut r_mask = crate::field::random_field_elem();
+                let r_auth = engine.deal_secret(r_mask)?;
+                crate::field::zeroize_u128(&mut r_mask);
+                masked.push(w.add(&r_auth)?);
+            }
+            let rands: Vec<u128> = (0..engine.num_parties())
+                .map(|_| crate::field::random_field_elem())
+                .collect();
+            let gamma = crate::ct_hardening::ct_nonzero_or_one(
+                engine.joint_coin_flip(*sid, &rands, commit_scheme)?,
+            );
+            *sid = sid.wrapping_add(4);
+            let masked_refs: Vec<&AuthValue> = masked.iter().collect();
+            engine.open_batch_and_mac_check(*sid, &masked_refs, gamma, commit_scheme)?;
+            *sid = sid.wrapping_add(8);
+            Ok(())
+        };
+
+        let mut entry_wires = Vec::with_capacity(secret_fields.len() + secret_inputs.len());
+        entry_wires.extend(secret_fields.iter().cloned());
+        entry_wires.extend(secret_inputs.iter().cloned());
+        verify_wires_blinded(&mut sid, &entry_wires)?;
+
         for (pc, op) in program.code.iter().enumerate() {
             fuel_used = fuel_used.saturating_add(op.fuel_cost());
             if fuel_used > program.max_fuel {
@@ -1119,6 +1157,14 @@ impl AgiRuntime {
         }
 
         let output_reg0 = regs.swap_remove(0);
+
+        // C-12: Zero-leak blinded SPDZ MAC verification on ALL `updated_fields` and `output_reg0`
+        // BEFORE returning Ok (closes Select branch additive MAC cancellation and output forgery!).
+        let mut exit_wires = Vec::with_capacity(fields.len() + 1);
+        exit_wires.extend(fields.iter().cloned());
+        exit_wires.push(output_reg0.clone());
+        verify_wires_blinded(&mut sid, &exit_wires)?;
+
         Ok(ConfidentialExecReceipt {
             fuel_used,
             updated_fields: fields,
@@ -2236,12 +2282,120 @@ mod tests {
         .unwrap();
         rt.capability_tracker_mut()
             .unwrap()
-            .apply_revocation(&rev)
+            .apply_revocation(&rev, 10)
             .unwrap();
         assert_eq!(
             rt.execute_intent_bundle_at_epoch(&invoke(107, 1, 50, allowed_vendor), 11),
             Err(AgiRuntimeError::UnauthorizedOwner)
         );
         assert_eq!(rt.balance_of(&allowed_vendor), 250);
+    }
+
+    #[test]
+    fn test_c12_m03_confidential_linear_select_mac_checks_and_capability_shared_dag_routing() {
+        use crate::spdz_mpc::{ItCwCommitmentScheme, SpdzCommitteeConfig, SpdzProtocolEngine};
+
+        // C-12 #1: Linear-only confidential program MUST detect a 1-validator share tamper!
+        let cfg = SpdzCommitteeConfig::default_for_parties(4).unwrap();
+        let engine = SpdzProtocolEngine::new(cfg).unwrap();
+        let commit = ItCwCommitmentScheme::new_random();
+        let linear_prog = AgiProgram::compile_and_verify(
+            "linear_c12",
+            [0x12; 32],
+            32,
+            vec![
+                AgiOp::LoadInput { dst: 0, input_idx: 0 },
+                AgiOp::AddConst { dst: 0, a: 0, c: 42 },
+                AgiOp::StoreField { field_idx: 0, src: 0 },
+                AgiOp::Halt,
+            ],
+        )
+        .unwrap();
+        let field0 = engine.deal_secret(10).unwrap();
+        let mut forged_in = engine.deal_secret(100).unwrap();
+        forged_in.shares_mut()[0].value = crate::field::add_mod(forged_in.shares_mut()[0].value, 999);
+        assert!(
+            AgiRuntime::execute_confidential_spdz(
+                1,
+                &engine,
+                &linear_prog,
+                &[field0.clone()],
+                &[forged_in],
+                vec![],
+                &commit,
+            )
+            .is_err(),
+            "C-12: linear-only confidential circuit MUST reject tampered input shares"
+        );
+
+        // C-12 #2: Select additive MAC cancellation (+500 on BOTH branches) MUST be caught!
+        let select_prog = AgiProgram::compile_and_verify(
+            "select_c12",
+            [0x13; 32],
+            64,
+            vec![
+                AgiOp::LoadInput { dst: 0, input_idx: 0 }, // cond = 1
+                AgiOp::LoadInput { dst: 1, input_idx: 1 }, // if_nonzero
+                AgiOp::LoadInput { dst: 2, input_idx: 2 }, // if_zero
+                AgiOp::Select {
+                    dst: 0,
+                    cond: 0,
+                    if_nonzero: 1,
+                    if_zero: 2,
+                },
+                AgiOp::Halt,
+            ],
+        )
+        .unwrap();
+        let cond = engine.deal_secret(1).unwrap();
+        let mut b_nz = engine.deal_secret(100).unwrap();
+        let mut b_z = engine.deal_secret(200).unwrap();
+        // Inject identical +500 offset on party 0 into BOTH branches so `diff = b_nz - b_z` cancels it!
+        b_nz.shares_mut()[0].value = crate::field::add_mod(b_nz.shares_mut()[0].value, 500);
+        b_z.shares_mut()[0].value = crate::field::add_mod(b_z.shares_mut()[0].value, 500);
+        let triples = (0..select_prog.spdz_triples_required())
+            .map(|_| engine.generate_beaver_triple().unwrap())
+            .collect();
+        assert!(
+            AgiRuntime::execute_confidential_spdz(
+                100,
+                &engine,
+                &select_prog,
+                &[],
+                &[cond, b_nz, b_z],
+                triples,
+                &commit,
+            )
+            .is_err(),
+            "C-12: Select additive MAC cancellation MUST be caught by blinded SPDZ MAC checks"
+        );
+
+        // M-03: ObjectOwner::Capability MUST route to ObjectAccessKind::Shared / SharedDag!
+        let cap_obj = AgiObject {
+            object_id: 99,
+            schema_id: [0x22; 32],
+            authorized_program_id: None,
+            owner: ObjectOwner::Capability([0xCC; 32]),
+            version: 0,
+            fields: vec![],
+            escrowed_vern: 0,
+        };
+        assert!(matches!(
+            cap_obj.access_kind(true),
+            ObjectAccessKind::Shared { object_id: 99, mutable: true }
+        ));
+        let rt = AgiRuntime::new();
+        let cap_bundle = AgiIntentBundle {
+            bundle_id: 1,
+            legs: vec![IntentLeg::CreateObject {
+                creator: [0xCC; 32],
+                object_id: 99,
+                schema_id: [0x22; 32],
+                owner: ObjectOwner::Capability([0xCC; 32]),
+                initial_fields: vec![],
+                fund_escrow_vern: 0,
+            }],
+        };
+        assert_eq!(rt.classify_bundle_routing(&cap_bundle), BundleRoutingClass::SharedDag);
     }
 }

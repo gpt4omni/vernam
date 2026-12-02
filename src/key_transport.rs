@@ -532,7 +532,7 @@ pub fn select_disjoint_relays(
 /// Authenticating a 64 KiB (65,536 B) fresh pad chunk with a 32-byte `E2eCwKey` achieves an
 /// unconditional **2,048:1 key expansion ratio** with forgery probability `<= 4370 / (2^127 - 1) < 2^-114`.
 /// Redacted in `Debug` and volatile-zeroized on `Drop`.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct E2eCwKey {
     r: u128,
     s: u128,
@@ -545,6 +545,13 @@ impl E2eCwKey {
             r: random_nonzero_field_elem(),
             s: random_field_elem(),
         }
+    }
+
+    /// Generate a single-use `(sender_key, receiver_key)` pair sharing `(r, s)` without `Clone`.
+    pub fn generate_pair() -> (Self, Self) {
+        let r = random_nonzero_field_elem();
+        let s = random_field_elem();
+        (Self { r, s }, Self { r, s })
     }
 
     /// Construct from explicit canonical field elements (`0 < r < PRIME_P`, `s < PRIME_P`).
@@ -596,7 +603,7 @@ impl Drop for E2eCwKey {
 ///
 /// Uses two independent one-time masks (`s_hop` for the share packet and `s_receipt` for the
 /// `RelayTransitReceipt`) so no Carter-Wegman one-time mask is ever reused across messages!
-#[derive(Clone, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct RelayHopKey {
     r: u128,
     s_hop: u128,
@@ -611,6 +618,25 @@ impl RelayHopKey {
             s_hop: random_field_elem(),
             s_receipt: random_field_elem(),
         }
+    }
+
+    /// Generate a single-use `(sender_hop_key, receiver_hop_key)` pair without `Clone`.
+    pub fn generate_pair() -> (Self, Self) {
+        let r = random_nonzero_field_elem();
+        let s_hop = random_field_elem();
+        let s_receipt = random_field_elem();
+        (
+            Self {
+                r,
+                s_hop,
+                s_receipt,
+            },
+            Self {
+                r,
+                s_hop,
+                s_receipt,
+            },
+        )
     }
 
     /// Construct from explicit canonical field elements (`0 < r < PRIME_P`, `s_hop, s_receipt < PRIME_P`).
@@ -679,9 +705,21 @@ pub struct SplitPadSharePacket {
 }
 
 impl SplitPadSharePacket {
-    /// Compute canonical per-hop MAC input covering header, `share_limbs`, and `e2e_mac`.
+    /// Append length-prefixed UTF-8 bytes packed as canonical 15-byte field limbs.
+    fn push_str_field_limbs(words: &mut Vec<u128>, text: &str) {
+        let bytes = text.as_bytes();
+        words.push(bytes.len() as u128);
+        for chunk in bytes.chunks(SHAMIR_LIMB_BYTES) {
+            let mut buf = [0u8; 16];
+            buf[..chunk.len()].copy_from_slice(chunk);
+            words.push(u128::from_le_bytes(buf));
+        }
+    }
+
+    /// Compute canonical per-hop MAC input covering header, topology metadata
+    /// (`provider_id`, `geo_corridor`, `local_bind_iface`), `share_limbs`, and `e2e_mac`.
     fn compute_hop_mac(&self, hop_key: &RelayHopKey) -> [u8; MAC_TAG_BYTES] {
-        let mut words = Vec::with_capacity(9 + self.share_limbs.len());
+        let mut words = Vec::with_capacity(16 + self.share_limbs.len());
         words.push(self.session_id as u128);
         words.push(self.chunk_seq as u128);
         words.push(self.threshold_t as u128);
@@ -690,6 +728,9 @@ impl SplitPadSharePacket {
         words.push(self.share_x);
         words.push(self.relay.validator_id as u128);
         words.push(self.relay.asn as u128);
+        Self::push_str_field_limbs(&mut words, &self.relay.provider_id);
+        Self::push_str_field_limbs(&mut words, &self.relay.geo_corridor);
+        Self::push_str_field_limbs(&mut words, &self.relay.local_bind_iface);
         words.push(u128::from_be_bytes(self.e2e_mac));
         words.extend_from_slice(&self.share_limbs);
         let fast = hop_key.hop_fast_key();
@@ -698,17 +739,21 @@ impl SplitPadSharePacket {
         tag
     }
 
-    /// Re-sign `relay_hop_mac` using `hop_key` (e.g., for testing malicious-relay limb tampering).
-    pub fn recompute_hop_mac(&mut self, hop_key: &RelayHopKey) {
-        self.relay_hop_mac = self.compute_hop_mac(hop_key);
-    }
-
-    /// Constant-time per-hop CW-MAC verification.
-    pub fn verify_hop_mac(&self, hop_key: &RelayHopKey) -> bool {
+    fn verify_hop_mac_ref(&self, hop_key: &RelayHopKey) -> bool {
         let mut expected = self.compute_hop_mac(hop_key);
         let ok = ct_eq_16(&expected, &self.relay_hop_mac);
         zeroize_slice(&mut expected);
         ok
+    }
+
+    /// Re-sign `relay_hop_mac` consuming `hop_key` by value (zeroized on Drop).
+    pub fn recompute_hop_mac(&mut self, hop_key: RelayHopKey) {
+        self.relay_hop_mac = self.compute_hop_mac(&hop_key);
+    }
+
+    /// Constant-time per-hop CW-MAC verification consuming `hop_key` by value (zeroized on Drop).
+    pub fn verify_hop_mac(&self, hop_key: RelayHopKey) -> bool {
+        self.verify_hop_mac_ref(&hop_key)
     }
 }
 
@@ -766,8 +811,9 @@ impl RelayTransitReceipt {
         fast.mac_u128_stream(&words)
     }
 
-    /// Constant-time verification of this relay transit receipt against `packet` and `hop_key`.
-    pub fn verify(&self, packet: &SplitPadSharePacket, hop_key: &RelayHopKey) -> bool {
+    /// Constant-time verification of this relay transit receipt against `packet`, consuming
+    /// `hop_key` by value (zeroized on Drop).
+    pub fn verify(&self, packet: &SplitPadSharePacket, hop_key: RelayHopKey) -> bool {
         if self.session_id != packet.session_id
             || self.chunk_seq != packet.chunk_seq
             || self.relay_id != packet.relay.validator_id
@@ -777,7 +823,7 @@ impl RelayTransitReceipt {
         {
             return false;
         }
-        let mut expected = self.compute_mac(hop_key, &packet.relay_hop_mac);
+        let mut expected = self.compute_mac(&hop_key, &packet.relay_hop_mac);
         let ok = ct_eq_16(&expected, &self.transit_mac);
         zeroize_slice(&mut expected);
         ok
@@ -996,15 +1042,15 @@ pub struct MultiPathPadTransport;
 
 impl MultiPathPadTransport {
     /// Split `pad_chunk` into `m` degree-`(t - 1)` Shamir share packets across strictly disjoint
-    /// `relays`, authenticated with a 32-byte end-to-end `CwFastKey` MAC and per-hop relay CW-MACs.
+    /// `relays`, consuming single-use `e2e_key` and `hop_keys` by value (zeroized on Drop).
     pub fn split_pad_chunk(
         session_id: u64,
         chunk_seq: u64,
         pad_chunk: &[u8],
         threshold_t: usize,
         relays: &[RelayTopologyTag],
-        e2e_key: &E2eCwKey,
-        hop_keys: &[RelayHopKey],
+        e2e_key: E2eCwKey,
+        hop_keys: Vec<RelayHopKey>,
     ) -> Result<(Vec<SplitPadSharePacket>, Vec<RelayTransitReceipt>), KeyTransportError> {
         let total_m = relays.len();
         if pad_chunk.is_empty() {
@@ -1033,8 +1079,9 @@ impl MultiPathPadTransport {
             threshold_t,
             total_m,
             pad_chunk,
-            e2e_key,
+            &e2e_key,
         );
+        drop(e2e_key);
 
         let mut per_relay_limbs: Vec<Vec<u128>> =
             (0..total_m).map(|_| Vec::with_capacity(limb_count)).collect();
@@ -1061,8 +1108,12 @@ impl MultiPathPadTransport {
         let mut packets = Vec::with_capacity(total_m);
         let mut receipts = Vec::with_capacity(total_m);
 
-        for (idx, (relay, share_limbs)) in
-            relays.iter().cloned().zip(per_relay_limbs.into_iter()).enumerate()
+        for (idx, ((relay, share_limbs), hop_key)) in relays
+            .iter()
+            .cloned()
+            .zip(per_relay_limbs.into_iter())
+            .zip(hop_keys.into_iter())
+            .enumerate()
         {
             let share_x = (idx + 1) as u128;
             let mut packet = SplitPadSharePacket {
@@ -1077,7 +1128,7 @@ impl MultiPathPadTransport {
                 e2e_mac,
                 relay_hop_mac: [0u8; MAC_TAG_BYTES],
             };
-            packet.recompute_hop_mac(&hop_keys[idx]);
+            packet.relay_hop_mac = packet.compute_hop_mac(&hop_key);
 
             let mut receipt = RelayTransitReceipt {
                 session_id,
@@ -1088,7 +1139,8 @@ impl MultiPathPadTransport {
                 limb_count,
                 transit_mac: [0u8; MAC_TAG_BYTES],
             };
-            receipt.transit_mac = receipt.compute_mac(&hop_keys[idx], &packet.relay_hop_mac);
+            receipt.transit_mac = receipt.compute_mac(&hop_key, &packet.relay_hop_mac);
+            // `hop_key` drops here and volatile-zeroizes its key material.
 
             packets.push(packet);
             receipts.push(receipt);
@@ -1182,26 +1234,23 @@ impl MultiPathPadTransport {
         Ok(())
     }
 
-    /// Reconstruct and verify a Tier 2 pad chunk from arriving share packets.
-    ///
-    /// Verification pipeline:
-    /// 1. Validates per-hop relay CW-MACs (rejecting corrupted link packets).
-    /// 2. Validates metadata & disjoint relay topology across valid packets.
-    /// 3. Checks degree-`(t - 1)` polynomial consistency across all arriving packets.
-    /// 4. If all arriving packets are consistent, reconstructs `f_j(0)` via precomputed Lagrange
-    ///    basis weights and verifies `e2e_mac` in constant time (`CwFastKey`).
-    /// 5. If polynomial consistency fails (e.g., a Byzantine relay tampered with its share limbs
-    ///    and re-signed its own hop MAC) AND `> t` packets arrived, isolates and rejects the
-    ///    tampered relay share(s) using `e2e_mac`-verified `t`-subset recovery, returning the
-    ///    exact honest pad and listing every rejected relay in `rejected_relays`.
+    /// Reconstruct and verify a Tier 2 pad chunk from arriving share packets, consuming single-use
+    /// `e2e_key` and `hop_keys` by value (zeroized on Drop) and enforcing an explicit authenticated
+    /// `expected_threshold_t` (never trusting unauthenticated `packets[0].threshold_t`).
     pub fn reconstruct_and_verify(
         packets: &[SplitPadSharePacket],
-        e2e_key: &E2eCwKey,
-        hop_keys: &BTreeMap<ValidatorId, &RelayHopKey>,
+        expected_threshold_t: usize,
+        e2e_key: E2eCwKey,
+        mut hop_keys: BTreeMap<ValidatorId, RelayHopKey>,
     ) -> Result<ReconstructedPadChunk, KeyTransportError> {
+        if expected_threshold_t == 0 {
+            return Err(KeyTransportError::InvalidParameter(
+                "expected_threshold_t must be >= 1".into(),
+            ));
+        }
         if packets.is_empty() {
             return Err(KeyTransportError::InsufficientValidShares {
-                threshold_t: 1,
+                threshold_t: expected_threshold_t,
                 valid_shares: 0,
             });
         }
@@ -1209,30 +1258,48 @@ impl MultiPathPadTransport {
         let mut rejected_relays: Vec<(ValidatorId, String)> = Vec::new();
         let mut hop_verified: Vec<&SplitPadSharePacket> = Vec::with_capacity(packets.len());
 
-        // Step 1: Verify per-hop CW-MACs and canonical field bounds.
+        // Step 1: Verify per-hop CW-MACs (consuming each relay's one-time hop key), canonical
+        // field bounds, and explicit expected_threshold_t.
         for pkt in packets {
-            let Some(hop_key) = hop_keys.get(&pkt.relay.validator_id) else {
-                rejected_relays.push((pkt.relay.validator_id, "missing relay hop key".into()));
+            let Some(hop_key) = hop_keys.remove(&pkt.relay.validator_id) else {
+                rejected_relays.push((
+                    pkt.relay.validator_id,
+                    "missing or already-consumed relay hop key".into(),
+                ));
                 continue;
             };
-            if !pkt.verify_hop_mac(hop_key) {
+            if !pkt.verify_hop_mac_ref(&hop_key) {
                 rejected_relays.push((pkt.relay.validator_id, "per-hop CW-MAC failed".into()));
                 continue;
             }
+            if pkt.threshold_t != expected_threshold_t
+                || pkt.threshold_t > pkt.total_m
+                || pkt.original_len == 0
+            {
+                rejected_relays.push((
+                    pkt.relay.validator_id,
+                    "threshold_t or original_len mismatch against expected threshold".into(),
+                ));
+                continue;
+            }
+            let expected_limbs = pkt.original_len.div_ceil(SHAMIR_LIMB_BYTES);
             if pkt.share_x == 0
                 || pkt.share_x >= PRIME_P
+                || pkt.share_limbs.len() != expected_limbs
                 || pkt.share_limbs.iter().any(|&v| v >= PRIME_P)
             {
                 rejected_relays.push((
                     pkt.relay.validator_id,
-                    "non-canonical field element in share".into(),
+                    "non-canonical field element or limb count mismatch in share".into(),
                 ));
                 continue;
             }
             hop_verified.push(pkt);
         }
+        // Any remaining unused hop keys drop here and volatile-zeroize.
+        drop(hop_keys);
 
-        let threshold_t = packets[0].threshold_t;
+        let threshold_t = expected_threshold_t;
         if hop_verified.len() < threshold_t {
             return Err(KeyTransportError::InsufficientValidShares {
                 threshold_t,
@@ -1240,35 +1307,49 @@ impl MultiPathPadTransport {
             });
         }
 
-        // Enforce strict topology disjointness across arriving relays.
-        let arriving_relays: Vec<RelayTopologyTag> =
-            hop_verified.iter().map(|p| p.relay.clone()).collect();
-        verify_relays_disjoint(&arriving_relays)?;
+        // Step 2: Partition hop-verified packets into consistent header cohorts so 1 Byzantine
+        // relay altering its own e2e_mac/header/topology cannot hard-fail the honest cohort.
+        type CohortKey = (u64, u64, usize, usize, usize, [u8; MAC_TAG_BYTES]);
+        let mut cohorts: BTreeMap<CohortKey, Vec<&SplitPadSharePacket>> = BTreeMap::new();
+        for &pkt in &hop_verified {
+            let key: CohortKey = (
+                pkt.session_id,
+                pkt.chunk_seq,
+                pkt.threshold_t,
+                pkt.total_m,
+                pkt.original_len,
+                pkt.e2e_mac,
+            );
+            cohorts.entry(key).or_default().push(pkt);
+        }
+        let mut cohort_list: Vec<(CohortKey, Vec<&SplitPadSharePacket>)> =
+            cohorts.into_iter().collect();
+        cohort_list.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
 
-        // Check header consistency across hop-verified packets.
-        let first = hop_verified[0];
-        let expected_limbs = first.original_len.div_ceil(SHAMIR_LIMB_BYTES);
-        let mut seen_x = BTreeSet::new();
-        for pkt in &hop_verified {
-            if pkt.session_id != first.session_id
-                || pkt.chunk_seq != first.chunk_seq
-                || pkt.threshold_t != first.threshold_t
-                || pkt.total_m != first.total_m
-                || pkt.original_len != first.original_len
-                || pkt.share_limbs.len() != expected_limbs
-                || !ct_eq_16(&pkt.e2e_mac, &first.e2e_mac)
-                || !seen_x.insert(pkt.share_x)
-            {
-                return Err(KeyTransportError::PacketMetadataMismatch(format!(
-                    "inconsistent header from relay {}",
-                    pkt.relay.validator_id
-                )));
-            }
+        let max_cohort_size = cohort_list.first().map_or(0, |c| c.1.len());
+        if max_cohort_size < threshold_t {
+            return Err(KeyTransportError::InsufficientValidShares {
+                threshold_t,
+                valid_shares: max_cohort_size,
+            });
         }
 
-        let try_basis = |basis: &[&SplitPadSharePacket]| -> Result<Vec<u8>, KeyTransportError> {
+        let try_basis = |header_pkt: &SplitPadSharePacket,
+                         basis: &[&SplitPadSharePacket]|
+         -> Result<Vec<u8>, KeyTransportError> {
+            let basis_relays: Vec<RelayTopologyTag> =
+                basis.iter().map(|p| p.relay.clone()).collect();
+            verify_relays_disjoint(&basis_relays)?;
+            let mut seen_x = BTreeSet::new();
+            for &b in basis {
+                if !seen_x.insert(b.share_x) {
+                    return Err(KeyTransportError::PacketMetadataMismatch(
+                        "duplicate share_x in basis".into(),
+                    ));
+                }
+            }
             let mut limbs = reconstruct_limbs_from_basis(basis);
-            let mut pad = match unpack_limbs_to_pad(&limbs, first.original_len) {
+            let mut pad = match unpack_limbs_to_pad(&limbs, header_pkt.original_len) {
                 Ok(p) => p,
                 Err(e) => {
                     zeroize_u128_slice(&mut limbs);
@@ -1278,14 +1359,14 @@ impl MultiPathPadTransport {
             zeroize_u128_slice(&mut limbs);
 
             let mut expected_mac = compute_e2e_pad_mac(
-                first.session_id,
-                first.chunk_seq,
-                first.threshold_t,
-                first.total_m,
+                header_pkt.session_id,
+                header_pkt.chunk_seq,
+                header_pkt.threshold_t,
+                header_pkt.total_m,
                 &pad,
-                e2e_key,
+                &e2e_key,
             );
-            let ok = ct_eq_16(&expected_mac, &first.e2e_mac);
+            let ok = ct_eq_16(&expected_mac, &header_pkt.e2e_mac);
             zeroize_slice(&mut expected_mac);
             if ok {
                 Ok(pad)
@@ -1295,58 +1376,125 @@ impl MultiPathPadTransport {
             }
         };
 
-        // Fast path: all arriving hop-verified shares are degree-(t - 1) consistent.
-        if Self::verify_polynomial_consistency_refs(&hop_verified).is_ok() {
-            let pad_bytes = try_basis(&hop_verified[..threshold_t])?;
-            let verified_relays: Vec<ValidatorId> =
-                hop_verified.iter().map(|p| p.relay.validator_id).collect();
-            let expansion_ratio = pad_bytes.len() as f64 / e2e_key.key_bytes() as f64;
-            return Ok(ReconstructedPadChunk {
-                pad_bytes,
-                verified_relays,
-                rejected_relays,
-                polynomial_degree_verified: true,
-                expansion_ratio,
-            });
-        }
+        let mut last_err = KeyTransportError::EndToEndMacFailed;
 
-        // Byzantine recovery path: polynomial consistency detected >= 1 tampered share among
-        // `hop_verified` (len > threshold_t). Search t-subsets to find the authentic e2e-MAC
-        // verified polynomial, and classify every non-conforming relay share as tampered!
-        let combos = generate_combinations(
-            hop_verified.len(),
-            threshold_t,
-            MAX_SUBSET_RECOVERY_ATTEMPTS,
-        );
-        for combo in combos {
-            let basis: Vec<&SplitPadSharePacket> = combo.iter().map(|&i| hop_verified[i]).collect();
-            if let Ok(pad_bytes) = try_basis(&basis) {
-                let mut verified_relays = Vec::with_capacity(hop_verified.len());
-                for &pkt in &hop_verified {
-                    if basis.iter().any(|b| b.share_x == pkt.share_x) {
-                        verified_relays.push(pkt.relay.validator_id);
-                    } else {
-                        match check_packet_against_basis(&basis, pkt) {
-                            Ok(()) => verified_relays.push(pkt.relay.validator_id),
-                            Err(limb_idx) => rejected_relays.push((
-                                pkt.relay.validator_id,
-                                format!("tampered share rejected (polynomial mismatch at limb {limb_idx})"),
-                            )),
+        for (cohort_idx, (_cohort_key, cohort)) in cohort_list.iter().enumerate() {
+            if cohort.len() < threshold_t {
+                continue;
+            }
+            let first = cohort[0];
+
+            // Fast path: all packets in this cohort are disjoint and degree-(t - 1) consistent.
+            let cohort_relays: Vec<RelayTopologyTag> =
+                cohort.iter().map(|p| p.relay.clone()).collect();
+            if verify_relays_disjoint(&cohort_relays).is_ok()
+                && Self::verify_polynomial_consistency_refs(cohort).is_ok()
+            {
+                match try_basis(first, &cohort[..threshold_t]) {
+                    Ok(pad_bytes) => {
+                        for (other_idx, (_k, other_cohort)) in cohort_list.iter().enumerate() {
+                            if other_idx != cohort_idx {
+                                for &pkt in other_cohort {
+                                    rejected_relays.push((
+                                        pkt.relay.validator_id,
+                                        "inconsistent header cohort rejected".into(),
+                                    ));
+                                }
+                            }
                         }
+                        let verified_relays: Vec<ValidatorId> =
+                            cohort.iter().map(|p| p.relay.validator_id).collect();
+                        let expansion_ratio = pad_bytes.len() as f64 / e2e_key.key_bytes() as f64;
+                        return Ok(ReconstructedPadChunk {
+                            pad_bytes,
+                            verified_relays,
+                            rejected_relays,
+                            polynomial_degree_verified: true,
+                            expansion_ratio,
+                        });
+                    }
+                    Err(e) => {
+                        last_err = e;
                     }
                 }
-                let expansion_ratio = pad_bytes.len() as f64 / e2e_key.key_bytes() as f64;
-                return Ok(ReconstructedPadChunk {
-                    pad_bytes,
-                    verified_relays,
-                    rejected_relays,
-                    polynomial_degree_verified: true,
-                    expansion_ratio,
-                });
+            }
+
+            // Byzantine recovery path within this cohort: search disjoint t-subsets verified
+            // by e2e_mac, isolating any tampered share limbs or colliding Byzantine relay metadata.
+            let combos =
+                generate_combinations(cohort.len(), threshold_t, MAX_SUBSET_RECOVERY_ATTEMPTS);
+            for combo in combos {
+                let basis: Vec<&SplitPadSharePacket> = combo.iter().map(|&i| cohort[i]).collect();
+                match try_basis(first, &basis) {
+                    Ok(pad_bytes) => {
+                        for (other_idx, (_k, other_cohort)) in cohort_list.iter().enumerate() {
+                            if other_idx != cohort_idx {
+                                for &pkt in other_cohort {
+                                    rejected_relays.push((
+                                        pkt.relay.validator_id,
+                                        "inconsistent header cohort rejected".into(),
+                                    ));
+                                }
+                            }
+                        }
+                        let mut accepted_relays: Vec<RelayTopologyTag> =
+                            basis.iter().map(|b| b.relay.clone()).collect();
+                        let mut verified_relays: Vec<ValidatorId> =
+                            basis.iter().map(|b| b.relay.validator_id).collect();
+                        let mut accepted_x: BTreeSet<u128> =
+                            basis.iter().map(|b| b.share_x).collect();
+
+                        for &pkt in cohort {
+                            if verified_relays.contains(&pkt.relay.validator_id) {
+                                continue;
+                            }
+                            if accepted_x.contains(&pkt.share_x) {
+                                rejected_relays.push((
+                                    pkt.relay.validator_id,
+                                    "duplicate share_x rejected".into(),
+                                ));
+                                continue;
+                            }
+                            let mut probe_relays = accepted_relays.clone();
+                            probe_relays.push(pkt.relay.clone());
+                            if verify_relays_disjoint(&probe_relays).is_err() {
+                                rejected_relays.push((
+                                    pkt.relay.validator_id,
+                                    "colliding relay topology rejected".into(),
+                                ));
+                                continue;
+                            }
+                            match check_packet_against_basis(&basis, pkt) {
+                                Ok(()) => {
+                                    accepted_relays.push(pkt.relay.clone());
+                                    accepted_x.insert(pkt.share_x);
+                                    verified_relays.push(pkt.relay.validator_id);
+                                }
+                                Err(limb_idx) => rejected_relays.push((
+                                    pkt.relay.validator_id,
+                                    format!(
+                                        "tampered share rejected (polynomial mismatch at limb {limb_idx})"
+                                    ),
+                                )),
+                            }
+                        }
+                        let expansion_ratio = pad_bytes.len() as f64 / e2e_key.key_bytes() as f64;
+                        return Ok(ReconstructedPadChunk {
+                            pad_bytes,
+                            verified_relays,
+                            rejected_relays,
+                            polynomial_degree_verified: true,
+                            expansion_ratio,
+                        });
+                    }
+                    Err(e) => {
+                        last_err = e;
+                    }
+                }
             }
         }
 
-        Err(KeyTransportError::EndToEndMacFailed)
+        Err(last_err)
     }
 
     /// Algebraic proof helper demonstrating Shannon perfect secrecy for `< t` shares:
@@ -1452,12 +1600,16 @@ impl Drop for BsmExtractionResult {
     }
 }
 
-/// Vadhan Sample-then-Extract Bounded-Storage Model (BSM) streaming OTP expander.
+/// Vadhan-inspired Sample-then-Extract Bounded-Storage Model (BSM) streaming OTP expander.
 ///
-/// - Uses a short uniform sampler seed `K_1` (128 B) to select exactly 1 ephemeral 4,096-bit
-///   (512 B) block per stream epoch without archiving the rest of the high-rate public stream.
-/// - Extracts 1,024 uniform bits (128 B) per sampled block via
-///   `crate::turbo_crypto::toeplitz_hash_turbo` using a reused 640 B strong Toeplitz seed `K_2`.
+/// Security model clarification (computational vs information-theoretic components):
+/// - `selected_block_index(stream_epoch)` expands the fixed 128 B sampler seed `K_1` across
+///   stream epochs using a deterministic 4-round `x^5` algebraic PRG over `F_(2^127 - 1)`. That
+///   epoch-index expansion is **computational**, NOT information-theoretic.
+/// - Conditioned on the bounded-storage adversary not archiving the selected 4,096-bit (512 B)
+///   public block, extracting 1,024 uniform bits (128 B) via
+///   `crate::turbo_crypto::toeplitz_hash_turbo` with the 640 B strong Toeplitz seed `K_2` is
+///   information-theoretic.
 /// - Volatile-zeroizes `K_1`, `K_2`, and sampled block buffers immediately upon
 ///   `finalize_and_burn(self)` and on `Drop`.
 pub struct BsmStreamExpander {
@@ -1672,7 +1824,9 @@ impl Drop for BsmStreamExpander {
 // ============================================================================
 
 /// One-time 32-byte Carter-Wegman key `(r, s)` authenticating a [`SplitCourierVault`] manifest.
-#[derive(Clone, PartialEq, Eq)]
+///
+/// Strictly non-`Clone` and consumed by value on verification to prevent Carter-Wegman key reuse.
+#[derive(PartialEq, Eq)]
 pub struct CourierManifestKey {
     r: u128,
     s: u128,
@@ -1685,6 +1839,16 @@ impl CourierManifestKey {
             r: random_nonzero_field_elem(),
             s: random_field_elem(),
         }
+    }
+
+    /// Construct from canonical field elements (`0 < r < PRIME_P`, `s < PRIME_P`).
+    pub fn from_parts(r: u128, s: u128) -> Result<Self, KeyTransportError> {
+        if r == 0 || r >= PRIME_P || s >= PRIME_P {
+            return Err(KeyTransportError::InvalidParameter(
+                "CourierManifestKey requires 0 < r < PRIME_P and s < PRIME_P".into(),
+            ));
+        }
+        Ok(Self { r, s })
     }
 
     #[inline]
@@ -1868,10 +2032,11 @@ impl SplitCourierVault {
     }
 
     /// Merge ALL `k` courier XOR shares and verify the one-time Carter-Wegman manifest MAC in
-    /// constant time before reconstructing the exact [`PadPage`] batch.
+    /// constant time, consuming `manifest_key` by value (zeroized on Drop) before reconstructing
+    /// the exact [`PadPage`] batch.
     pub fn merge_verified(
         shares: &[CourierShareVault],
-        manifest_key: &CourierManifestKey,
+        manifest_key: CourierManifestKey,
     ) -> Result<Vec<PadPage>, KeyTransportError> {
         if shares.is_empty() {
             return Err(KeyTransportError::MissingCourierShares {
@@ -1952,8 +2117,9 @@ impl SplitCourierVault {
             manifest.enc_key_bytes,
             manifest.total_couriers,
             &combined,
-            manifest_key,
+            &manifest_key,
         );
+        drop(manifest_key);
         let mac_ok = ct_eq_16(&expected_mac, &manifest.vault_mac);
         zeroize_slice(&mut expected_mac);
         if !mac_ok {
@@ -2112,12 +2278,21 @@ impl TieredKeyMesh {
             otp_xor_turbo_in_place(&mut composed, &contrib.key_bytes[..out_len]);
         }
 
-        // Verify online entropy health before accepting composed OTP material.
-        if composed.len() >= 32
-            && let Err(err) = check_entropy_health(&composed, 6.0)
-        {
-            zeroize_slice(&mut composed);
-            return Err(KeyTransportError::EntropyHealthRejected(err.to_string()));
+        // Verify online entropy health before accepting composed OTP material, including < 32 B.
+        if composed.len() >= 32 {
+            if let Err(err) = check_entropy_health(&composed, 6.0) {
+                zeroize_slice(&mut composed);
+                return Err(KeyTransportError::EntropyHealthRejected(err.to_string()));
+            }
+        } else {
+            let all_zero = composed.iter().all(|&b| b == 0);
+            let all_same = composed.len() >= 2 && composed.iter().all(|&b| b == composed[0]);
+            if all_zero || all_same {
+                zeroize_slice(&mut composed);
+                return Err(KeyTransportError::EntropyHealthRejected(
+                    "short composed OTP buffer (< 32 B) is degenerate (all-zero or constant)".into(),
+                ));
+            }
         }
 
         Ok((composed, active_tiers, effective_weight_bps))
@@ -2175,8 +2350,15 @@ impl TieredKeyMesh {
                     .try_into()
                     .expect("16-byte mac_s"),
             );
+            let mac_r = reduce(raw_r);
+            if mac_r == 0 {
+                zeroize_slice(&mut composed);
+                return Err(KeyTransportError::EntropyHealthRejected(
+                    "composed PadPage produced degenerate zero mac_r == 0".into(),
+                ));
+            }
             // `PadPage::from_raw` reduces scalars canonically into [0, PRIME_P).
-            pages.push(PadPage::from_raw(page_id, enc_key, raw_r, raw_s));
+            pages.push(PadPage::from_raw(page_id, enc_key, mac_r, raw_s));
         }
         zeroize_slice(&mut composed);
 
@@ -2247,40 +2429,60 @@ mod tests {
         fill_os_random(&mut original_pad);
 
         let relays = sample_disjoint_relays(5);
-        let e2e_key = E2eCwKey::generate();
-        let hop_keys: Vec<RelayHopKey> = (0..5).map(|_| RelayHopKey::generate()).collect();
-        let hop_map: BTreeMap<ValidatorId, &RelayHopKey> = relays
-            .iter()
-            .zip(hop_keys.iter())
-            .map(|(r, k)| (r.validator_id, k))
+        // Generate explicit raw keys for testing multiple independent reconstructions.
+        let e2e_r = random_nonzero_field_elem();
+        let e2e_s = random_field_elem();
+        let hop_raw: Vec<(u128, u128, u128)> = (0..5)
+            .map(|_| {
+                (
+                    random_nonzero_field_elem(),
+                    random_field_elem(),
+                    random_field_elem(),
+                )
+            })
             .collect();
+        let make_e2e = || E2eCwKey::from_parts(e2e_r, e2e_s).unwrap();
+        let make_hop = |i: usize| RelayHopKey::from_parts(hop_raw[i].0, hop_raw[i].1, hop_raw[i].2).unwrap();
+        let make_hop_map = || -> BTreeMap<ValidatorId, RelayHopKey> {
+            relays
+                .iter()
+                .enumerate()
+                .map(|(i, r)| (r.validator_id, make_hop(i)))
+                .collect()
+        };
 
-        // Split with (t = 3, m = 5) Shamir over F_(2^127 - 1).
+        // Split with (t = 3, m = 5) Shamir over F_(2^127 - 1), consuming single-use keys by value.
+        let send_hops: Vec<RelayHopKey> = (0..5).map(&make_hop).collect();
         let (packets, receipts) = MultiPathPadTransport::split_pad_chunk(
             0xABCD_0001,
             42,
             &original_pad,
             3,
             &relays,
-            &e2e_key,
-            &hop_keys,
+            make_e2e(),
+            send_hops,
         )
         .unwrap();
         assert_eq!(packets.len(), 5);
         assert_eq!(receipts.len(), 5);
 
         // Verify all per-hop MACs, transit receipts, and strict degree-(t-1) polynomial consistency.
-        for ((pkt, rcpt), hk) in packets.iter().zip(receipts.iter()).zip(hop_keys.iter()) {
-            assert!(pkt.verify_hop_mac(hk));
-            assert!(rcpt.verify(pkt, hk));
+        for (i, (pkt, rcpt)) in packets.iter().zip(receipts.iter()).enumerate() {
+            assert!(pkt.verify_hop_mac(make_hop(i)));
+            assert!(rcpt.verify(pkt, make_hop(i)));
             assert!(format!("{pkt:?}").contains("[REDACTED]"));
         }
         MultiPathPadTransport::verify_polynomial_consistency(&packets).unwrap();
 
         // 1. Fault tolerance: drop 2 of 5 relays (keep only relays 0, 2, 4 -> 3 shares == threshold).
         let surviving_3 = vec![packets[0].clone(), packets[2].clone(), packets[4].clone()];
-        let rec_3 = MultiPathPadTransport::reconstruct_and_verify(&surviving_3, &e2e_key, &hop_map)
-            .unwrap();
+        let rec_3 = MultiPathPadTransport::reconstruct_and_verify(
+            &surviving_3,
+            3,
+            make_e2e(),
+            make_hop_map(),
+        )
+        .unwrap();
         assert_eq!(rec_3.as_bytes(), original_pad.as_slice());
         assert_eq!(rec_3.verified_relays.len(), 3);
         assert!(rec_3.rejected_relays.is_empty());
@@ -2289,7 +2491,7 @@ mod tests {
         // 2. Tamper rejection (malicious relay alters a share limb AND re-signs its own hop MAC!):
         let mut with_1_tampered = packets.clone();
         with_1_tampered[3].share_limbs[17] = add_mod(with_1_tampered[3].share_limbs[17], 1);
-        with_1_tampered[3].recompute_hop_mac(&hop_keys[3]);
+        with_1_tampered[3].recompute_hop_mac(make_hop(3));
 
         // Strict degree-(t-1) consistency check catches the tampered share immediately!
         let poly_err = MultiPathPadTransport::verify_polynomial_consistency(&with_1_tampered)
@@ -2303,9 +2505,13 @@ mod tests {
         );
 
         // Fault-tolerant reconstruct rejects the tampered relay AND still recovers exact pad!
-        let rec_tamper =
-            MultiPathPadTransport::reconstruct_and_verify(&with_1_tampered, &e2e_key, &hop_map)
-                .unwrap();
+        let rec_tamper = MultiPathPadTransport::reconstruct_and_verify(
+            &with_1_tampered,
+            3,
+            make_e2e(),
+            make_hop_map(),
+        )
+        .unwrap();
         assert_eq!(rec_tamper.as_bytes(), original_pad.as_slice());
         assert_eq!(rec_tamper.verified_relays.len(), 4);
         assert_eq!(rec_tamper.rejected_relays.len(), 1);
@@ -2318,9 +2524,13 @@ mod tests {
             packets[1].clone(),
             with_1_tampered[3].clone(),
         ];
-        let err_2_honest =
-            MultiPathPadTransport::reconstruct_and_verify(&only_2_honest, &e2e_key, &hop_map)
-                .unwrap_err();
+        let err_2_honest = MultiPathPadTransport::reconstruct_and_verify(
+            &only_2_honest,
+            3,
+            make_e2e(),
+            make_hop_map(),
+        )
+        .unwrap_err();
         assert!(
             matches!(
                 err_2_honest,
@@ -2329,6 +2539,44 @@ mod tests {
             ),
             "expected tamper rejection with < t honest shares, got {err_2_honest:?}"
         );
+
+        // H-01 regression: prepending unauthenticated packet with threshold_t = 0 or usize::MAX
+        // must NOT panic, DoS, or downgrade recovery!
+        let mut forged_t0 = packets[0].clone();
+        forged_t0.relay.validator_id = 999;
+        forged_t0.threshold_t = 0;
+        let mut with_forged_prefix = vec![forged_t0];
+        with_forged_prefix.extend(packets.iter().cloned());
+        let rec_prefix = MultiPathPadTransport::reconstruct_and_verify(
+            &with_forged_prefix,
+            3,
+            make_e2e(),
+            make_hop_map(),
+        )
+        .unwrap();
+        assert_eq!(rec_prefix.as_bytes(), original_pad.as_slice());
+        assert!(rec_prefix.rejected_relays.iter().any(|(id, _)| *id == 999));
+
+        // H-02 regression:
+        // (a) MITM mutating provider_id fails verify_hop_mac!
+        let mut mitm_pkt = packets[0].clone();
+        mitm_pkt.relay.provider_id = "evil-provider".into();
+        assert!(!mitm_pkt.verify_hop_mac(make_hop(0)));
+        // (b) 1 Byzantine relay altering its own e2e_mac or colliding provider_id and re-signing
+        // its hop_mac MUST NOT hard-fail the honest cohort!
+        let mut byz_header_pkts = packets.clone();
+        byz_header_pkts[4].e2e_mac[0] ^= 0xFF;
+        byz_header_pkts[4].relay.provider_id = byz_header_pkts[0].relay.provider_id.clone();
+        byz_header_pkts[4].recompute_hop_mac(make_hop(4));
+        let rec_byz_hdr = MultiPathPadTransport::reconstruct_and_verify(
+            &byz_header_pkts,
+            3,
+            make_e2e(),
+            make_hop_map(),
+        )
+        .unwrap();
+        assert_eq!(rec_byz_hdr.as_bytes(), original_pad.as_slice());
+        assert!(rec_byz_hdr.rejected_relays.iter().any(|(id, _)| *id == relays[4].validator_id));
 
         // 3. Algebraic proof of Shannon perfect secrecy for < t (2 shares):
         //    ANY arbitrary fake pad is 100% algebraically consistent with any 2 of the 5 shares!
@@ -2433,10 +2681,12 @@ mod tests {
         assert_eq!(manifest.num_pages, num_pages);
         assert!(format!("{manifest_key:?}").contains("[REDACTED]"));
         assert!(format!("{:?}", shares[0]).contains("[REDACTED]"));
+        let mk_r = manifest_key.r;
+        let mk_s = manifest_key.s;
+        let make_mk = || CourierManifestKey::from_parts(mk_r, mk_s).unwrap();
 
         // Missing any courier (only 2 of 3 arrive) -> rejected!
-        let err_missing = SplitCourierVault::merge_verified(&shares[..2], &manifest_key)
-            .unwrap_err();
+        let err_missing = SplitCourierVault::merge_verified(&shares[..2], make_mk()).unwrap_err();
         assert_eq!(
             err_missing,
             KeyTransportError::MissingCourierShares {
@@ -2448,14 +2698,14 @@ mod tests {
         // Duplicate courier share -> rejected!
         let dup = vec![shares[0].clone(), shares[0].clone(), shares[2].clone()];
         assert!(matches!(
-            SplitCourierVault::merge_verified(&dup, &manifest_key),
+            SplitCourierVault::merge_verified(&dup, make_mk()),
             Err(KeyTransportError::InvalidCourierShare(_))
         ));
 
         // Reconstruct in arbitrary courier arrival order -> exact PadPage batch!
         let shuffled = vec![shares[2].clone(), shares[0].clone(), shares[1].clone()];
-        let pages_a = SplitCourierVault::merge_verified(&shares, &manifest_key).unwrap();
-        let pages_b = SplitCourierVault::merge_verified(&shuffled, &manifest_key).unwrap();
+        let pages_a = SplitCourierVault::merge_verified(&shares, manifest_key).unwrap();
+        let pages_b = SplitCourierVault::merge_verified(&shuffled, make_mk()).unwrap();
         assert_eq!(pages_a.len(), num_pages);
         for (pa, pb) in pages_a.iter().zip(pages_b.iter()) {
             assert_eq!(pa.page_id, pb.page_id);
@@ -2469,14 +2719,14 @@ mod tests {
         let mut tampered = shares.clone();
         tampered[1].share_bytes[77] ^= 0x01;
         assert_eq!(
-            SplitCourierVault::merge_verified(&tampered, &manifest_key).unwrap_err(),
+            SplitCourierVault::merge_verified(&tampered, make_mk()).unwrap_err(),
             KeyTransportError::VaultManifestMacFailed
         );
 
         // Wrong manifest key -> rejected!
         let wrong_key = CourierManifestKey::generate();
         assert_eq!(
-            SplitCourierVault::merge_verified(&shares, &wrong_key).unwrap_err(),
+            SplitCourierVault::merge_verified(&shares, wrong_key).unwrap_err(),
             KeyTransportError::VaultManifestMacFailed
         );
     }
@@ -2652,5 +2902,12 @@ mod tests {
         let _ = std::fs::remove_file(WalPadBook::wal_path_for(&path_a));
         let _ = std::fs::remove_file(&path_b);
         let _ = std::fs::remove_file(WalPadBook::wal_path_for(&path_b));
+
+        // M-13 regression: short (< 32 B) all-zero/constant outputs must be rejected.
+        let zero_short = TierKeyContribution::new(KeyTransportTier::Tier2MultiPathThreshold, vec![0u8; 16]);
+        assert!(matches!(
+            mesh_mainnet.compose_bytes(&[zero_short], 16),
+            Err(KeyTransportError::EntropyHealthRejected(_))
+        ));
     }
 }
