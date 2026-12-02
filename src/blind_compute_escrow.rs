@@ -31,6 +31,14 @@ use crate::spdz_mpc::{
     SpdzProtocolEngine,
 };
 
+/// Distinct SPDZ session-ID phase separation constants preventing lock/settle `sid` collisions (M-13).
+const SID_PHASE_LOCK: u64 = 0x1111_0000_0000_0001;
+const SID_PHASE_SETTLE: u64 = 0x2222_0000_0000_0002;
+
+/// Buyer griefing penalty (20% = 2,000 bps) paid to the provider if an escrow aborts due to
+/// `EscrowState::AbortedBuyerInputTamper` (M-13: prevents penalty-free SPDZ epoch tainting).
+pub const BUYER_TAMPER_PENALTY_BPS: u64 = 2_000;
+
 /// Lifecycle state of a [`BlindComputeEscrow`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EscrowState {
@@ -194,10 +202,37 @@ impl BlindComputeEscrow {
         Ok(())
     }
 
+    /// Validate structural share-count and canonical `< PRIME_P` bounds for `buyer_inputs` (M-13).
+    fn validate_buyer_inputs_structure(
+        expected_parties: usize,
+        buyer_inputs: &[AuthValue],
+    ) -> Result<(), BlindEscrowError> {
+        if buyer_inputs.is_empty() || expected_parties == 0 {
+            return Err(BlindEscrowError::InvalidParameters(
+                "buyer_inputs must be non-empty with > 0 parties",
+            ));
+        }
+        for bi in buyer_inputs {
+            if bi.len() != expected_parties {
+                return Err(BlindEscrowError::InvalidParameters(
+                    "buyer_inputs party share count mismatch",
+                ));
+            }
+            for (i, s) in bi.shares().iter().enumerate() {
+                if s.party_id as usize != i || s.value >= PRIME_P || s.mac >= PRIME_P {
+                    return Err(BlindEscrowError::InvalidParameters(
+                        "buyer_inputs contains invalid party_id or non-canonical share",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Lock escrow with a binding model commitment AND immediately execute zero-leak blinded SPDZ
     /// MAC verification on ALL `buyer_inputs`, `committed_weights`, and `committed_bias` at lock
     /// time so malformed buyer commitments are rejected upfront BEFORE provider triples are ever
-    /// touched (closing H-16, H-17, H-18, M-10).
+    /// touched (closing H-16, H-17, H-18, M-10, M-13).
     #[allow(clippy::too_many_arguments)]
     pub fn lock_verified<C: SpdzCommitmentScheme>(
         escrow_id: u64,
@@ -217,11 +252,7 @@ impl BlindComputeEscrow {
                 "SPDZ engine epoch is tainted after a prior MAC abort",
             )));
         }
-        if buyer_inputs.iter().any(|bi| bi.len() != engine.num_parties()) {
-            return Err(BlindEscrowError::InvalidParameters(
-                "buyer_inputs party count does not match SPDZ engine",
-            ));
-        }
+        Self::validate_buyer_inputs_structure(engine.num_parties(), &buyer_inputs)?;
         Self::validate_model_commitment_structure(
             engine.num_parties(),
             buyer_inputs.len(),
@@ -238,7 +269,8 @@ impl BlindComputeEscrow {
             committed_weights,
             committed_bias,
         )?;
-        let mut sid = session_id ^ escrow_id.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut sid =
+            session_id ^ escrow_id.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ SID_PHASE_LOCK;
         for buyer_in in &esc.buyer_inputs {
             let mut r_mask = random_field_elem();
             let r_auth = engine.deal_secret(r_mask)?;
@@ -263,10 +295,10 @@ impl BlindComputeEscrow {
         Ok(esc)
     }
 
-    /// Lock escrow with a binding cryptographic commitment to the provider's SPDZ-shared model
-    /// weights and bias (C-27 / H-16: validates party counts and canonical share bounds upfront).
+    /// Internal escrow lock helper binding model commitment (privatized for M-13 so external
+    /// callers MUST use [`Self::lock_verified`] with upfront SPDZ MAC verification).
     #[allow(clippy::too_many_arguments)]
-    pub fn lock_with_model_commitment(
+    fn lock_with_model_commitment(
         escrow_id: u64,
         buyer_addr: [u8; 32],
         provider_addr: [u8; 32],
@@ -281,8 +313,10 @@ impl BlindComputeEscrow {
                 "buyer_inputs cannot be empty",
             ));
         };
+        let expected_parties = first_in.len();
+        Self::validate_buyer_inputs_structure(expected_parties, &buyer_inputs)?;
         Self::validate_model_commitment_structure(
-            first_in.len(),
+            expected_parties,
             buyer_inputs.len(),
             &committed_weights,
             &committed_bias,
@@ -398,9 +432,10 @@ impl BlindComputeEscrow {
                 "model commitment (committed_weights and committed_bias) required before execution",
             ));
         }
-        // M-10: Mix `self.escrow_id` into the SPDZ session ID so distinct escrows never share
-        // commitment session namespaces!
-        let mut sid = session_id ^ self.escrow_id.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        // M-10 / M-13: Mix `self.escrow_id` AND distinct `SID_PHASE_SETTLE` constant so
+        // lock_verified and execute_and_settle never collide on commitment session IDs!
+        let mut sid =
+            session_id ^ self.escrow_id.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ SID_PHASE_SETTLE;
 
         // 0-pre. M-10, H-17 & H-16: Zero-leak blinded SPDZ MAC verification on EVERY
         //        `buyer_inputs[j]` AND buyer-supplied `committed_weights` / `committed_bias`
@@ -706,12 +741,23 @@ impl BlindComputeEscrow {
                 deadline_epoch: self.deadline_epoch,
             });
         }
+        let is_buyer_tamper = self.state == EscrowState::AbortedBuyerInputTamper;
         self.state = EscrowState::RefundedTimeout;
+        // M-13: Slash buyer griefing bond on AbortedBuyerInputTamper so malicious buyers cannot
+        // taint a shared SPDZ epoch penalty-free and still reclaim 100% at deadline + 1.
+        let (provider_payout, buyer_refund) = if is_buyer_tamper {
+            let penalty = ((self.payment_amount as u128 * BUYER_TAMPER_PENALTY_BPS as u128)
+                / 10_000) as u64;
+            let penalty = penalty.max(1).min(self.payment_amount);
+            (penalty, self.payment_amount - penalty)
+        } else {
+            (0, self.payment_amount)
+        };
         Ok(BlindEscrowOutcome {
             escrow_id: self.escrow_id,
             state: EscrowState::RefundedTimeout,
-            provider_payout: 0,
-            buyer_refund: self.payment_amount,
+            provider_payout,
+            buyer_refund,
             verified_output_shares: None,
         })
     }
@@ -1252,8 +1298,11 @@ mod tests {
         ));
         let recovered = esc.claim_timeout_refund(&buyer, 51).unwrap();
         assert_eq!(recovered.state, EscrowState::RefundedTimeout);
-        assert_eq!(recovered.buyer_refund, 10_000);
-        assert_eq!(recovered.provider_payout, 0);
+        // M-13: Buyer input tamper incurs BUYER_TAMPER_PENALTY_BPS (20%) griefing penalty paid
+        // to the provider while preventing permanent fund burn (payout + refund == payment_amount).
+        assert_eq!(recovered.provider_payout, 2_000);
+        assert_eq!(recovered.buyer_refund, 8_000);
+        assert_eq!(recovered.provider_payout + recovered.buyer_refund, 10_000);
     }
 
     #[test]
@@ -1331,5 +1380,75 @@ mod tests {
             esc.refund_after_abort(&buyer),
             Err(BlindEscrowError::AlreadySettled(EscrowState::AbortedBuyerInputTamper))
         ));
+    }
+
+    #[test]
+    fn test_r7_m13_same_session_id_phase_separation_and_noncanonical_buyer_inputs_rejected() {
+        let cfg = SpdzCommitteeConfig::new(4, 16).unwrap();
+        let engine = SpdzProtocolEngine::new(cfg).unwrap();
+        let commit = ItCwCommitmentScheme::new_random();
+        let buyer = [0xAAu8; 32];
+        let provider = [0xBBu8; 32];
+
+        // 1. Non-canonical buyer input (>= PRIME_P) rejected BEFORE running SPDZ MAC checks
+        //    (so engine stays untainted!).
+        let mut bad_in = vec![engine.deal_secret(4).unwrap(), engine.deal_secret(9).unwrap()];
+        bad_in[0].shares_mut()[0].value = PRIME_P;
+        let w = vec![engine.deal_secret(3).unwrap(), engine.deal_secret(5).unwrap()];
+        let b = engine.deal_secret(2).unwrap();
+        assert!(matches!(
+            BlindComputeEscrow::lock_verified(
+                40,
+                555,
+                buyer,
+                provider,
+                10_000,
+                50,
+                bad_in,
+                w.clone(),
+                b.clone(),
+                &engine,
+                &commit,
+            ),
+            Err(BlindEscrowError::InvalidParameters(_))
+        ));
+        assert!(
+            !engine.is_tainted(),
+            "M-13: structurally invalid buyer_inputs must be rejected before tainting SPDZ engine"
+        );
+
+        // 2. Passing the EXACT SAME `session_id = 555` to both `lock_verified` and
+        //    `execute_and_settle` uses disjoint phase constants (SID_PHASE_LOCK vs SID_PHASE_SETTLE).
+        let enc_x = vec![engine.deal_secret(4).unwrap(), engine.deal_secret(9).unwrap()];
+        let mut esc = BlindComputeEscrow::lock_verified(
+            41,
+            555,
+            buyer,
+            provider,
+            10_000,
+            50,
+            enc_x,
+            w.clone(),
+            b.clone(),
+            &engine,
+            &commit,
+        )
+        .unwrap();
+        let y = engine.deal_secret(4 * 3 + 9 * 5 + 2).unwrap();
+        let out = esc
+            .execute_and_settle(
+                &provider,
+                555, // Same session_id as lock_verified!
+                10,
+                &engine,
+                &w,
+                &b,
+                y,
+                make_triples(&engine, 5, &commit),
+                &commit,
+            )
+            .unwrap();
+        assert_eq!(out.state, EscrowState::ReleasedToProvider);
+        assert_eq!(out.provider_payout, 10_000);
     }
 }

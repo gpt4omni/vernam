@@ -69,8 +69,9 @@ pub const SESSION_DELEGATION_VERSION: u8 = 1;
 
 /// Exact serialized byte length of [`SessionDelegationHeader`].
 /// `version(1) + chain_id(8) + shard_id(2) + epoch_start(8) + epoch_end(8) + max_spend_cap(8)
-///  + max_seq(8) + allowed_lane(1) + owner_address(32) + session_key_root(32) = 108` bytes.
-pub const SESSION_HEADER_BYTES: usize = 108;
+///  + max_seq(8) + allowed_lane(1) + owner_address(32) + session_key_root(32)
+///  + has_owner_account_idx(1) + owner_account_idx(4) = 113` bytes.
+pub const SESSION_HEADER_BYTES: usize = 113;
 
 /// Exact wire byte length of an explicit-nonce [`CompactFastTx`].
 pub const COMPACT_FAST_TX_BYTES: usize = 20;
@@ -173,6 +174,9 @@ pub struct SessionDelegationHeader {
     pub allowed_lane: SessionLane,
     pub owner_address: VernamAddress,
     pub session_key_root: [u8; 32],
+    /// Optional numeric account index binding `CompactFastTx.sender_idx` to this delegation (`H-13`).
+    /// Must be `Some(idx)` for any 20-byte `CompactFastTx` spend to be accepted.
+    pub owner_account_idx: Option<u32>,
 }
 
 impl SessionDelegationHeader {
@@ -208,10 +212,18 @@ impl SessionDelegationHeader {
             allowed_lane,
             owner_address,
             session_key_root,
+            owner_account_idx: None,
         })
     }
 
-    /// Canonical 108-byte big-endian encoding.
+    /// Bind an explicit Express account index (`owner_account_idx`) for `CompactFastTx` sender checks (`H-13`).
+    #[inline]
+    pub const fn with_owner_account_idx(mut self, owner_account_idx: u32) -> Self {
+        self.owner_account_idx = Some(owner_account_idx);
+        self
+    }
+
+    /// Canonical 113-byte big-endian encoding.
     pub fn to_bytes(&self) -> [u8; SESSION_HEADER_BYTES] {
         let mut out = [0u8; SESSION_HEADER_BYTES];
         out[0] = self.version;
@@ -224,10 +236,19 @@ impl SessionDelegationHeader {
         out[43] = self.allowed_lane.to_u8();
         out[44..76].copy_from_slice(self.owner_address.as_bytes());
         out[76..108].copy_from_slice(&self.session_key_root);
+        match self.owner_account_idx {
+            Some(idx) => {
+                out[108] = 1;
+                out[109..113].copy_from_slice(&idx.to_be_bytes());
+            }
+            None => {
+                out[108] = 0;
+            }
+        }
         out
     }
 
-    /// Deserialize from canonical 108-byte encoding.
+    /// Deserialize from canonical 113-byte encoding.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, SessionError> {
         if bytes.len() != SESSION_HEADER_BYTES {
             return Err(SessionError::InvalidEncoding(format!(
@@ -253,6 +274,22 @@ impl SessionDelegationHeader {
         let mut root = [0u8; 32];
         owner.copy_from_slice(&bytes[44..76]);
         root.copy_from_slice(&bytes[76..108]);
+        let owner_account_idx = match bytes[108] {
+            0 => {
+                if bytes[109..113] != [0u8; 4] {
+                    return Err(SessionError::InvalidEncoding(
+                        "non-zero padding for None owner_account_idx".into(),
+                    ));
+                }
+                None
+            }
+            1 => Some(u32::from_be_bytes(bytes[109..113].try_into().unwrap())),
+            other => {
+                return Err(SessionError::InvalidEncoding(format!(
+                    "invalid owner_account_idx tag {other}"
+                )));
+            }
+        };
         if epoch_end < epoch_start || max_seq == 0 {
             return Err(SessionError::InvalidParameters(
                 "invalid epoch window or max_seq == 0",
@@ -269,6 +306,7 @@ impl SessionDelegationHeader {
             allowed_lane,
             owner_address: VernamAddress::from_bytes(owner),
             session_key_root: root,
+            owner_account_idx,
         })
     }
 
@@ -1308,12 +1346,15 @@ impl Drop for HotSessionOtsTree {
 }
 
 /// Consensus-authenticated pre-spend ledger state snapshot for stateful [`DelegationCapBreachProof`]
-/// verification (cumulative spend cap, sequence replay, and session revocation, closing H-03).
+/// verification (cumulative spend cap and post-revocation spends, closing H-03 / H-11).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionStateCommitment {
     pub chain_id: u64,
     pub cert_id: [u8; 32],
     pub revoked: bool,
+    /// Epoch at which the session was revoked (`H-11`): only spends with `epoch > revocation_epoch`
+    /// are provably post-revocation and slashable.
+    pub revocation_epoch: Option<u64>,
     pub cumulative_spent: u64,
     pub last_seq: u64,
     pub rejected_leaf_index: u16,
@@ -1327,6 +1368,7 @@ impl SessionStateCommitment {
         chain_id: u64,
         cert_id: &[u8; 32],
         revoked: bool,
+        revocation_epoch: Option<u64>,
         cumulative_spent: u64,
         last_seq: u64,
         rejected_leaf_index: u16,
@@ -1334,11 +1376,21 @@ impl SessionStateCommitment {
         state_auth_key: &[u8; 32],
     ) -> [u8; 32] {
         let mut h = Sha3_256::new();
-        h.update(b"VRNM_SESS_STATE_COMMIT_V1");
+        h.update(b"VRNM_SESS_STATE_COMMIT_V2");
         h.update(state_auth_key);
         h.update(&chain_id.to_be_bytes());
         h.update(cert_id);
         h.update(&[u8::from(revoked)]);
+        match revocation_epoch {
+            Some(ep) => {
+                h.update(&[1u8]);
+                h.update(&ep.to_be_bytes());
+            }
+            None => {
+                h.update(&[0u8]);
+                h.update(&0u64.to_be_bytes());
+            }
+        }
         h.update(&cumulative_spent.to_be_bytes());
         h.update(&last_seq.to_be_bytes());
         h.update(&rejected_leaf_index.to_le_bytes());
@@ -1351,6 +1403,7 @@ impl SessionStateCommitment {
             self.chain_id,
             &self.cert_id,
             self.revoked,
+            self.revocation_epoch,
             self.cumulative_spent,
             self.last_seq,
             self.rejected_leaf_index,
@@ -1411,6 +1464,9 @@ enum ParsedSessionTx {
     ChainIdMismatch { observed: u64, expected: u64 },
     SenderMismatch,
     DomainNotAllowed { domain_u8: u8, allowed_lane_u8: u8 },
+    /// C-15: `UnsignedTx::shielded` hardcodes `amount == 0`, hiding the true blinded spend.
+    /// Rejected fail-closed inside `SessionCapTracker` unless backed by an MPC spend-cap proof.
+    UnprovedShieldedSpend,
     FeeOverflow,
 }
 
@@ -1419,10 +1475,25 @@ fn parse_and_validate_session_tx(
     tx_bytes: &[u8],
 ) -> ParsedSessionTx {
     if tx_bytes.len() == COMPACT_FAST_TX_BYTES {
+        // H-13: Restrict 20-byte CompactFastTx strictly to Express lane, canonical flags == 0,
+        // and explicit owner_account_idx sender binding!
+        if header.allowed_lane != SessionLane::Express {
+            return ParsedSessionTx::DomainNotAllowed {
+                domain_u8: SessionLane::Express.to_u8(),
+                allowed_lane_u8: header.allowed_lane.to_u8(),
+            };
+        }
         let Ok(arr): Result<[u8; COMPACT_FAST_TX_BYTES], _> = tx_bytes.try_into() else {
             return ParsedSessionTx::NonCanonicalOrMalformed;
         };
         let decoded = CompactFastTx::from_bytes(&arr);
+        if decoded.flags != 0 {
+            return ParsedSessionTx::NonCanonicalOrMalformed;
+        }
+        match header.owner_account_idx {
+            Some(expected_idx) if decoded.sender_idx == expected_idx => {}
+            _ => return ParsedSessionTx::SenderMismatch,
+        }
         ParsedSessionTx::Valid {
             effective_spend: decoded.amount,
             seq: decoded.nonce as u64,
@@ -1440,10 +1511,14 @@ fn parse_and_validate_session_tx(
         if !ct_eq_32(decoded.sender.as_bytes(), header.owner_address.as_bytes()) {
             return ParsedSessionTx::SenderMismatch;
         }
+        // C-15: Never allow unproved `UnsignedTx::shielded` (`amount == 0`) to pass spend-cap
+        // accounting on `SessionLane::Shielded`; fail closed!
+        if header.allowed_lane == SessionLane::Shielded && decoded.domain == TxDomain::Shielded {
+            return ParsedSessionTx::UnprovedShieldedSpend;
+        }
         let domain_ok = matches!(
             (header.allowed_lane, decoded.domain),
             (SessionLane::Express, TxDomain::Express)
-                | (SessionLane::Shielded, TxDomain::Shielded)
         );
         if !domain_ok {
             return ParsedSessionTx::DomainNotAllowed {
@@ -1464,13 +1539,23 @@ fn parse_and_validate_session_tx(
 }
 
 /// Error returned by [`SessionCapTracker::check_and_record_spend`]: distinguishes unauthenticated
-/// submissions (rejected without slashing) from cryptographically authenticated delegation breaches.
+/// or non-malicious delivery conditions (rejected without slashing) from cryptographically
+/// authenticated delegation breaches.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionSpendError {
     /// Hot-session signature failed verification against `header.session_key_root` (non-slashable).
     InvalidSessionSignature,
     /// Hot-session WOTS+ leaf was already spent and cannot be replayed/reused (C-10).
     HotLeafReused { leaf_index: u16 },
+    /// Non-contiguous / out-of-order sequence number (`1 <= seq <= max_seq` and `seq != last_seq + 1`),
+    /// rejected without emitting a slashable breach proof (`H-11`).
+    OutOfOrderSeq { seq: u64, expected_seq: u64 },
+    /// Spend arrived after revocation but is NOT provably post-revocation (`epoch <= revocation_epoch`),
+    /// rejected without emitting a slashable breach proof (`H-11`).
+    PreRevocationSpend { spend_epoch: u64, revocation_epoch: u64 },
+    /// `UnsignedTx::shielded` hides its real transfer amount (`amount == 0`) and cannot satisfy
+    /// `max_spend_cap` accounting without an MPC spend-cap proof (`C-15`, fail-closed).
+    UnprovedShieldedSpend,
     /// Authenticated policy breach carrying a self-consistent [`DelegationCapBreachProof`].
     Breach(Box<DelegationCapBreachProof>),
 }
@@ -1479,7 +1564,11 @@ impl SessionSpendError {
     pub fn into_breach(self) -> Option<DelegationCapBreachProof> {
         match self {
             Self::Breach(b) => Some(*b),
-            Self::InvalidSessionSignature | Self::HotLeafReused { .. } => None,
+            Self::InvalidSessionSignature
+            | Self::HotLeafReused { .. }
+            | Self::OutOfOrderSeq { .. }
+            | Self::PreRevocationSpend { .. }
+            | Self::UnprovedShieldedSpend => None,
         }
     }
 }
@@ -1656,9 +1745,9 @@ impl DelegationCapBreachProof {
                     ParsedSessionTx::NonCanonicalOrMalformed => {
                         self.observed_value == self.claimed_amount && self.limit_value == u64::MAX
                     }
-                    ParsedSessionTx::DomainNotAllowed { .. } | ParsedSessionTx::FeeOverflow => {
-                        false
-                    }
+                    ParsedSessionTx::DomainNotAllowed { .. }
+                    | ParsedSessionTx::FeeOverflow
+                    | ParsedSessionTx::UnprovedShieldedSpend => false,
                 }
             }
             DelegationBreachKind::SessionRevoked => {
@@ -1726,17 +1815,22 @@ impl DelegationCapBreachProof {
                 }
             }
             DelegationBreachKind::SeqLimitExceeded => {
-                if commitment.last_seq != self.prior_last_seq {
-                    return Err(SessionError::UnauthenticatedStateWitness);
-                }
+                // H-11: Only explicit header-bound violations (`seq == 0 || seq > max_seq`) are
+                // slashable without a two-signature equivocation proof; out-of-order delivery is non-slashable.
                 self.observed_value == self.claimed_seq
                     && self.limit_value == self.header.max_seq
-                    && (self.claimed_seq == 0
-                        || self.claimed_seq > self.header.max_seq
-                        || self.claimed_seq <= commitment.last_seq)
+                    && (self.claimed_seq == 0 || self.claimed_seq > self.header.max_seq)
             }
             DelegationBreachKind::SessionRevoked => {
-                commitment.revoked && self.observed_value == self.claimed_epoch
+                // H-11: Strictly require `claimed_epoch > revocation_epoch` so withheld pre-revocation
+                // spends can NEVER falsely slash an honest signer.
+                commitment.revoked
+                    && matches!(
+                        commitment.revocation_epoch,
+                        Some(rev_ep) if self.claimed_epoch > rev_ep
+                            && self.observed_value == self.claimed_epoch
+                            && self.limit_value == rev_ep
+                    )
             }
             _ => return self.verify(),
         };
@@ -1914,6 +2008,7 @@ pub struct SessionCapTracker {
     pub cumulative_spent: u64,
     pub last_seq: u64,
     pub revoked: bool,
+    pub revocation_epoch: Option<u64>,
     spent_hot_leaves: BTreeSet<u16>,
 }
 
@@ -1926,11 +2021,26 @@ impl SessionCapTracker {
             cumulative_spent: 0,
             last_seq: 0,
             revoked: false,
+            revocation_epoch: None,
             spent_hot_leaves: BTreeSet::new(),
         }
     }
 
-    /// Permanently revoke this hot session certificate (closing L-07).
+    /// Permanently revoke this hot session certificate at `revocation_epoch` (`H-11`).
+    /// Spends with `current_epoch <= revocation_epoch` are rejected non-slashably as potential
+    /// pre-revocation in-flight transactions; only spends with `current_epoch > revocation_epoch`
+    /// emit slashable `SessionRevoked` breach proofs.
+    pub fn revoke_at_epoch(&mut self, revocation_epoch: u64) {
+        self.revoked = true;
+        self.revocation_epoch = Some(match self.revocation_epoch {
+            Some(prev) => prev.min(revocation_epoch),
+            None => revocation_epoch,
+        });
+    }
+
+    /// Permanently revoke this hot session certificate without an epoch anchor.
+    /// Rejects all subsequent spends non-slashably (`PreRevocationSpend`) so pre-revocation
+    /// withheld transactions can never falsely slash an honest signer (`H-11`).
     pub fn revoke(&mut self) {
         self.revoked = true;
     }
@@ -1942,8 +2052,9 @@ impl SessionCapTracker {
     }
 
     /// Produce a consensus-authenticated [`SessionStateCommitment`] bound to a specific rejected
-    /// breach proof so stateful breaches (`SpendCapExceeded` with prior spend, `SeqLimitExceeded`
-    /// replay, `SessionRevoked`) verify non-repudiably without double-counting settled leaves!
+    /// breach proof so stateful breaches (`SpendCapExceeded` with prior spend, post-revocation
+    /// `SessionRevoked`) verify non-repudiably without double-counting settled leaves or falsely
+    /// slashing non-malicious out-of-order / pre-revocation deliveries (`H-11`).
     pub fn sign_state_commitment_for_breach(
         &self,
         breach: &DelegationCapBreachProof,
@@ -1952,6 +2063,20 @@ impl SessionCapTracker {
         // Never sign a commitment for a leaf that was ALREADY settled honestly!
         if self.spent_hot_leaves.contains(&breach.session_sig.leaf_index) {
             return None;
+        }
+        // H-11: Refuse to sign state commitments for non-slashable SeqLimitExceeded or
+        // pre-revocation SessionRevoked claims!
+        if breach.breach_kind == DelegationBreachKind::SeqLimitExceeded
+            && breach.claimed_seq >= 1
+            && breach.claimed_seq <= self.header.max_seq
+        {
+            return None;
+        }
+        if breach.breach_kind == DelegationBreachKind::SessionRevoked {
+            let rev_ep = self.revocation_epoch?;
+            if breach.claimed_epoch <= rev_ep {
+                return None;
+            }
         }
         let cert_id = self.header.cert_id();
         if !ct_eq_32(&cert_id, &breach.cert_id) {
@@ -1963,6 +2088,7 @@ impl SessionCapTracker {
             self.header.chain_id,
             &cert_id,
             self.revoked,
+            self.revocation_epoch,
             self.cumulative_spent,
             self.last_seq,
             breach.session_sig.leaf_index,
@@ -1973,6 +2099,7 @@ impl SessionCapTracker {
             chain_id: self.header.chain_id,
             cert_id,
             revoked: self.revoked,
+            revocation_epoch: self.revocation_epoch,
             cumulative_spent: self.cumulative_spent,
             last_seq: self.last_seq,
             rejected_leaf_index: breach.session_sig.leaf_index,
@@ -2063,13 +2190,24 @@ impl SessionCapTracker {
         };
 
         if self.revoked {
-            return Err(build_proof(
-                DelegationBreachKind::SessionRevoked,
-                current_epoch,
-                self.header.epoch_end,
-                self.cumulative_spent,
-                self.last_seq,
-            ));
+            // H-11: Only emit a slashable SessionRevoked breach proof when the signed spend epoch
+            // is strictly greater than `revocation_epoch`! Pre-revocation withheld spends fail
+            // closed non-slashably.
+            if let Some(rev_ep) = self.revocation_epoch
+                && current_epoch > rev_ep
+            {
+                return Err(build_proof(
+                    DelegationBreachKind::SessionRevoked,
+                    current_epoch,
+                    rev_ep,
+                    self.cumulative_spent,
+                    self.last_seq,
+                ));
+            }
+            return Err(SessionSpendError::PreRevocationSpend {
+                spend_epoch: current_epoch,
+                revocation_epoch: self.revocation_epoch.unwrap_or(u64::MAX),
+            });
         }
         if lane != self.header.allowed_lane {
             return Err(build_proof(
@@ -2156,6 +2294,9 @@ impl SessionCapTracker {
                         self.last_seq,
                     ));
                 }
+                ParsedSessionTx::UnprovedShieldedSpend => {
+                    return Err(SessionSpendError::UnprovedShieldedSpend);
+                }
             };
         if decoded_effective_spend != amount {
             return Err(build_proof(
@@ -2175,7 +2316,7 @@ impl SessionCapTracker {
                 self.last_seq,
             ));
         }
-        if seq == 0 || seq <= self.last_seq || seq > self.header.max_seq {
+        if seq == 0 || seq > self.header.max_seq {
             return Err(build_proof(
                 DelegationBreachKind::SeqLimitExceeded,
                 seq,
@@ -2183,6 +2324,12 @@ impl SessionCapTracker {
                 self.cumulative_spent,
                 self.last_seq,
             ));
+        }
+        // H-11: Enforce strict contiguous delivery (`seq == last_seq + 1`), rejecting out-of-order
+        // or delayed transactions non-slashably without emitting a SeqLimitExceeded breach proof.
+        let expected_seq = self.last_seq.saturating_add(1);
+        if seq != expected_seq {
+            return Err(SessionSpendError::OutOfOrderSeq { seq, expected_seq });
         }
         let Some(new_total) = self.cumulative_spent.checked_add(decoded_effective_spend) else {
             return Err(build_proof(
@@ -2647,7 +2794,8 @@ pub fn mode_a_fold_batch(
         ));
     }
     let mut folded_tags = vec![0u128; n];
-    let mut g_pow = 1u128;
+    // H-12: Align Mode A folding powers to `gamma^1 .. gamma^n` matching Mode B and bisection.
+    let mut g_pow = gamma;
     for burst in sender_bursts {
         for h in 0..n {
             folded_tags[h] = add_mod(folded_tags[h], mul_mod(g_pow, burst.verifier_tags[h]));
@@ -2739,7 +2887,8 @@ impl ModeAVerifierState {
             ));
         }
         let mut expected = 0u128;
-        let mut g_pow = 1u128;
+        // H-12: Match Mode A `gamma^1 .. gamma^n` folding weights.
+        let mut g_pow = proof.gamma;
         let mut seen = BTreeSet::new();
         let mut seen_senders = BTreeSet::new();
 
@@ -2877,32 +3026,28 @@ pub fn eval_poly_f127(coeffs: &[u128], x: u128) -> u128 {
     acc
 }
 
-/// Encode Mode B execution context `(chain_id, shard_id, epoch)` into a canonical `F_(2^127 - 1)`
-/// field element bound cryptographically into every individual `LinearUssSlot` signature (H-02).
+/// Strictly injective Pure-IT encoding of Mode B execution context `(chain_id, shard_id, epoch)`
+/// into two canonical `F_(2^127 - 1)` field limbs (`M-02`, zero computational hashing, P=NP-proof):
+/// - `w_ctx0 = chain_id | (shard_id << 64)` (`80` bits `< 2^120 < PRIME_P`)
+/// - `w_ctx1 = epoch` (`64` bits `< 2^120 < PRIME_P`)
 #[inline]
-pub fn encode_mode_b_context_limb(chain_id: u64, shard_id: u16, epoch: u64) -> u128 {
-    let mut h = Sha3_256::new();
-    h.update(b"VRNM_MODE_B_CTX_V1");
-    h.update(&chain_id.to_be_bytes());
-    h.update(&shard_id.to_be_bytes());
-    h.update(&epoch.to_be_bytes());
-    let d = h.finalize();
-    let mut lo = [0u8; 16];
-    lo.copy_from_slice(&d[0..16]);
-    let raw = u128::from_le_bytes(lo) & PRIME_P;
-    if raw == PRIME_P {
-        0
-    } else {
-        raw
-    }
+pub const fn encode_mode_b_context_limbs(
+    chain_id: u64,
+    shard_id: u16,
+    epoch: u64,
+) -> (u128, u128) {
+    let w_ctx0 = (chain_id as u128) | ((shard_id as u128) << 64);
+    let w_ctx1 = epoch as u128;
+    (w_ctx0, w_ctx1)
 }
 
 /// Strictly linear, move-only single-use degree-`(N - 1)` multireceiver USS signing slot for one
-/// fast-path tx (`A_0(X), A_1(X), A_2(X), A_3(X)` over `F_(2^127 - 1)`).
+/// fast-path tx (`A_0(X)..A_4(X)` over `F_(2^127 - 1)`).
 ///
 /// Omits `Clone`/`Copy` so Rust ownership statically prevents two-time slot reuse (C-16),
-/// and binds `(chain_id, shard_id, epoch)` via `A_3(X)` into every individual signature (H-02).
-/// Survives `N - 1` of `N` colluding validators even if `P = NP`!
+/// and injectively binds `(chain_id, shard_id)` via `A_3(X)` and `epoch` via `A_4(X)` into every
+/// individual signature with zero hashing (`M-02`). Survives `N - 1` of `N` colluding validators
+/// even if `P = NP`!
 pub struct LinearUssSlot {
     pub slot_id: u64,
     pub num_verifiers: usize,
@@ -2910,6 +3055,7 @@ pub struct LinearUssSlot {
     a1: Vec<u128>,
     a2: Vec<u128>,
     a3: Vec<u128>,
+    a4: Vec<u128>,
 }
 
 impl Drop for LinearUssSlot {
@@ -2920,6 +3066,7 @@ impl Drop for LinearUssSlot {
             .chain(self.a1.iter_mut())
             .chain(self.a2.iter_mut())
             .chain(self.a3.iter_mut())
+            .chain(self.a4.iter_mut())
         {
             zeroize_u128(c);
         }
@@ -2937,8 +3084,8 @@ impl fmt::Debug for LinearUssSlot {
 }
 
 /// Honest verifier `h`'s private scalar evaluation tuple
-/// `(A_0(v_h), A_1(v_h), A_2(v_h), A_3(v_h))` at `v_h = (h + 1) as u128` for one
-/// [`LinearUssSlot`], explicitly bound to `sender_idx` (M-05) and context limb `A_3` (H-02).
+/// `(A_0(v_h), A_1(v_h), A_2(v_h), A_3(v_h), A_4(v_h))` at `v_h = (h + 1) as u128` for one
+/// [`LinearUssSlot`], explicitly bound to `sender_idx` and injective context limbs `A_3, A_4` (`M-02`).
 #[derive(Clone)]
 pub struct LinearUssVerifierEval {
     pub sender_idx: u32,
@@ -2948,6 +3095,7 @@ pub struct LinearUssVerifierEval {
     pub a1_eval: u128,
     pub a2_eval: u128,
     pub a3_eval: u128,
+    pub a4_eval: u128,
 }
 
 impl Drop for LinearUssVerifierEval {
@@ -2956,6 +3104,7 @@ impl Drop for LinearUssVerifierEval {
         zeroize_u128(&mut self.a1_eval);
         zeroize_u128(&mut self.a2_eval);
         zeroize_u128(&mut self.a3_eval);
+        zeroize_u128(&mut self.a4_eval);
     }
 }
 
@@ -2997,11 +3146,12 @@ impl LinearUssSlot {
             a1: rand_poly(num_verifiers),
             a2: rand_poly(num_verifiers),
             a3: rand_poly(num_verifiers),
+            a4: rand_poly(num_verifiers),
         })
     }
 
     /// Derive verifier `verifier_idx`'s independent evaluation tuple at `x = verifier_idx + 1`,
-    /// bound to `sender_idx` (closing M-05 / H-02).
+    /// bound to `sender_idx` (closing M-05 / H-02 / M-02).
     pub fn derive_verifier_eval_for_sender(
         &self,
         verifier_idx: usize,
@@ -3020,6 +3170,7 @@ impl LinearUssSlot {
             a1_eval: eval_poly_f127(&self.a1, x),
             a2_eval: eval_poly_f127(&self.a2, x),
             a3_eval: eval_poly_f127(&self.a3, x),
+            a4_eval: eval_poly_f127(&self.a4, x),
         })
     }
 
@@ -3032,9 +3183,9 @@ impl LinearUssSlot {
     }
 
     /// Compute the exact degree-`(N - 1)` context-bound linear signature polynomial
-    /// `sigma(X) = A_0(X) + w0 * A_1(X) + w1 * A_2(X) + w_ctx * A_3(X) mod P` where
-    /// `w_ctx = encode_mode_b_context_limb(chain_id, shard_id, epoch)` and consume this
-    /// one-time slot (closing H-02 cross-chain/shard/epoch replay).
+    /// `sigma(X) = A_0(X) + w0 * A_1(X) + w1 * A_2(X) + w_ctx0 * A_3(X) + w_ctx1 * A_4(X) mod P`
+    /// where `(w_ctx0, w_ctx1) = encode_mode_b_context_limbs(chain_id, shard_id, epoch)` and
+    /// consume this one-time slot (`M-02` zero-hash Pure-IT binding).
     pub fn sign_and_consume(
         self,
         chain_id: u64,
@@ -3046,13 +3197,14 @@ impl LinearUssSlot {
         if w0 >= PRIME_P || w1 >= PRIME_P {
             return Err(SessionError::InvalidParameters("non-canonical limb >= PRIME_P"));
         }
-        let w_ctx = encode_mode_b_context_limb(chain_id, shard_id, epoch);
+        let (w_ctx0, w_ctx1) = encode_mode_b_context_limbs(chain_id, shard_id, epoch);
         let mut sig = Vec::with_capacity(self.num_verifiers);
         for d in 0..self.num_verifiers {
-            let term = add_mod(
+            let term0 = add_mod(
                 add_mod(self.a0[d], mul_mod(w0, self.a1[d])),
-                add_mod(mul_mod(w1, self.a2[d]), mul_mod(w_ctx, self.a3[d])),
+                add_mod(mul_mod(w1, self.a2[d]), mul_mod(w_ctx0, self.a3[d])),
             );
+            let term = add_mod(term0, mul_mod(w_ctx1, self.a4[d]));
             sig.push(term);
         }
         Ok(sig)
@@ -3187,7 +3339,7 @@ impl ModeBFoldedUssProof {
                 ));
             }
         }
-        let w_ctx = encode_mode_b_context_limb(chain_id, shard_id, epoch);
+        let (w_ctx0, w_ctx1) = encode_mode_b_context_limbs(chain_id, shard_id, epoch);
         let lhs = eval_poly_f127(&self.sigma_batch_coeffs, verifier_x as u128);
         let mut rhs = 0u128;
         let mut g_pow = self.gamma;
@@ -3218,15 +3370,17 @@ impl ModeBFoldedUssProof {
                 || ev.a1_eval >= PRIME_P
                 || ev.a2_eval >= PRIME_P
                 || ev.a3_eval >= PRIME_P
+                || ev.a4_eval >= PRIME_P
             {
                 return Err(SessionError::InvalidParameters(
                     "non-canonical Mode B verifier evaluation >= PRIME_P",
                 ));
             }
-            let expected_i = add_mod(
+            let expected_0 = add_mod(
                 add_mod(ev.a0_eval, mul_mod(w0, ev.a1_eval)),
-                add_mod(mul_mod(w1, ev.a2_eval), mul_mod(w_ctx, ev.a3_eval)),
+                add_mod(mul_mod(w1, ev.a2_eval), mul_mod(w_ctx0, ev.a3_eval)),
             );
+            let expected_i = add_mod(expected_0, mul_mod(w_ctx1, ev.a4_eval));
             rhs = add_mod(rhs, mul_mod(g_pow, expected_i));
             g_pow = mul_mod(g_pow, self.gamma);
         }
@@ -3396,9 +3550,9 @@ pub fn bisect_invalid_tx_anchored(
         ));
     }
 
-    // Precompute powers `gamma^0 .. gamma^{n-1}`.
+    // H-12: Precompute powers `gamma^1 .. gamma^n` matching Mode A and Mode B folded proofs!
     let mut g_pows = Vec::with_capacity(n);
-    let mut cur = 1u128;
+    let mut cur = gamma;
     for _ in 0..n {
         g_pows.push(cur);
         cur = mul_mod(cur, gamma);
@@ -3423,7 +3577,8 @@ pub fn bisect_invalid_tx_anchored(
     let mut steps = 0usize;
 
     if n == 1 {
-        if !ct_eq_u128(proposer_claimed_per_tx[0], parent_claim) {
+        let weighted_claim = mul_mod(g_pows[0], proposer_claimed_per_tx[0]);
+        if !ct_eq_u128(weighted_claim, parent_claim) {
             return Ok(BisectionOutcome::ProposerEquivocatedHalves { lo: 0, hi: 1, steps: 1 });
         }
         return Ok(BisectionOutcome::InvalidTxBlamed { tx_index: 0, steps: 1 });
@@ -3469,7 +3624,7 @@ pub fn bisect_invalid_tx(
         ));
     }
     let mut committed = 0u128;
-    let mut cur = 1u128;
+    let mut cur = gamma;
     for &c in proposer_claimed_per_tx {
         committed = add_mod(committed, mul_mod(cur, c));
         cur = mul_mod(cur, gamma);
@@ -3529,7 +3684,8 @@ mod tests {
             owner,
             hot_signer.session_key_root(),
         )
-        .unwrap();
+        .unwrap()
+        .with_owner_account_idx(1);
 
         // L-01 regression: signing a header for wrong chain_id (Testnet on Mainnet keystore) MUST fail!
         let mut wrong_chain_hdr = header;
@@ -3661,14 +3817,25 @@ mod tests {
         assert_eq!(amt_proof.breach_kind, DelegationBreachKind::TxAmountMismatch);
         amt_proof.verify().unwrap();
 
-        // Revocation breach: emits SessionRevoked and verifies under authenticated state commitment.
-        tracker.revoke();
+        // H-11 revocation check: revoke_at_epoch(14) rejects pre-revocation (epoch <= 14)
+        // non-slashably and emits slashable SessionRevoked ONLY when epoch > 14!
+        tracker.revoke_at_epoch(14);
+        let pre_rev_sig = hot_signer
+            .sign_spend(&cert_id, SessionLane::Express, 7, 14, tx1.amount, 2, &tx1_bytes)
+            .unwrap();
+        assert_eq!(
+            tracker.check_and_record_spend(7, 14, tx1.amount, 2, &tx1_bytes, &pre_rev_sig),
+            Err(SessionSpendError::PreRevocationSpend {
+                spend_epoch: 14,
+                revocation_epoch: 14,
+            })
+        );
         let rev_sig = hot_signer
             .sign_spend(&cert_id, SessionLane::Express, 7, 15, tx1.amount, 2, &tx1_bytes)
             .unwrap();
         let rev_proof = tracker
             .check_and_record_spend(7, 15, tx1.amount, 2, &tx1_bytes, &rev_sig)
-            .expect_err("revoked session must emit SessionRevoked")
+            .expect_err("post-revocation spend must emit SessionRevoked")
             .into_breach()
             .unwrap();
         assert_eq!(rev_proof.breach_kind, DelegationBreachKind::SessionRevoked);
@@ -3904,11 +4071,11 @@ mod tests {
             poly_cw_stride8_eval(&[10, 20, 0, 0], r)
         );
 
-        // H-10 regression: anchored bisection catches a cheating proposer who substitutes honest
-        // claims during bisection after committing a fraudulent batch root!
+        // H-10 / H-12 regression: anchored bisection uses gamma^1..gamma^n matching Mode B and
+        // catches a cheating proposer who substitutes honest claims after committing a bad root!
         let exp = vec![10u128, 20, 30, 40];
         let mut committed_bad = 0u128;
-        let mut gp = 1u128;
+        let mut gp = gamma;
         for (i, &v) in exp.iter().enumerate() {
             let c = if i == 2 { add_mod(v, 99) } else { v };
             committed_bad = add_mod(committed_bad, mul_mod(gp, c));
@@ -3918,6 +4085,16 @@ mod tests {
         assert!(matches!(
             outcome,
             BisectionOutcome::ProposerEquivocatedHalves { lo: 0, hi: 4, steps: 1 }
+        ));
+        // H-12 regression: honest proposer supplying truthful per-tx claims matching Mode B's
+        // gamma^1..gamma^n fold pinpoints exact tx_index=2 instead of false ProposerEquivocatedHalves!
+        let mut truthful_claims = exp.clone();
+        truthful_claims[2] = add_mod(truthful_claims[2], 99);
+        let honest_outcome =
+            bisect_invalid_tx_anchored(committed_bad, &exp, &truthful_claims, gamma).unwrap();
+        assert!(matches!(
+            honest_outcome,
+            BisectionOutcome::InvalidTxBlamed { tx_index: 2, steps: 2 }
         ));
     }
 
@@ -3999,7 +4176,8 @@ mod tests {
             owner,
             root,
         )
-        .unwrap();
+        .unwrap()
+        .with_owner_account_idx(1);
         // H-22: min_onchain_leaf guard advances delegation signing leaf!
         let cert = SessionDelegationCert::sign_offline(&mut ks, header, Some(5)).unwrap();
         assert_eq!(cert.owner_sig.leaf_index, 5);
@@ -4414,6 +4592,127 @@ mod tests {
         assert!(vstate.is_burned_for_sender(0, 10));
         assert!(vstate.is_burned_for_sender(1, 10));
         assert!(!vstate.is_burned_for_sender(2, 10));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_r7_c15_h11_h13_m02_shielded_cap_bypass_out_of_order_compact_tx_and_mode_b_limbs() {
+        let dir = temp_dir("r7_sess");
+        let mut ks = OtsKeystoreWal::create_from_seed_with_kdf(
+            &dir,
+            OtsSecretSeed::from_master_seed(&[0x91u8; 32]),
+            Network::Mainnet,
+            4,
+            None,
+            0,
+        )
+        .unwrap();
+        let owner = ks.address();
+        let mut hot = HotSessionOtsTree::from_seed([0x92u8; 32]);
+
+        // C-15 regression: SessionLane::Shielded with UnsignedTx::shielded (amount == 0) MUST fail closed!
+        let sh_hdr = SessionDelegationHeader::new(
+            Network::Mainnet.chain_id(),
+            1,
+            1,
+            100,
+            1_000,
+            100,
+            SessionLane::Shielded,
+            owner,
+            hot.session_key_root(),
+        )
+        .unwrap();
+        let sh_cert = SessionDelegationCert::sign_offline(&mut ks, sh_hdr, None).unwrap();
+        let mut sh_tracker = SessionCapTracker::from_verified_cert(&sh_cert);
+        let sh_utx = UnsignedTx::shielded(Network::Mainnet, owner, [0x44u8; 32], 0, 1, 999);
+        let sh_bytes = sh_utx.canonical_signing_bytes();
+        let sh_sig = hot
+            .sign_spend(&sh_cert.cert_id(), SessionLane::Shielded, 1, 5, 0, 1, &sh_bytes)
+            .unwrap();
+        assert_eq!(
+            sh_tracker.check_and_record_spend(1, 5, 0, 1, &sh_bytes, &sh_sig),
+            Err(SessionSpendError::UnprovedShieldedSpend)
+        );
+        // H-13 regression: CompactFastTx MUST be rejected on non-Express lane!
+        let cft = CompactFastTx::new(7, 8, 50, 1, 0).unwrap().to_bytes();
+        let cft_sig = hot
+            .sign_spend(&sh_cert.cert_id(), SessionLane::Shielded, 1, 5, 50, 1, &cft)
+            .unwrap();
+        let lane_breach = sh_tracker
+            .check_and_record_spend(1, 5, 50, 1, &cft, &cft_sig)
+            .expect_err("CompactFastTx on Shielded lane must fail closed")
+            .into_breach()
+            .unwrap();
+        assert_eq!(lane_breach.breach_kind, DelegationBreachKind::LaneMismatch);
+
+        // H-13 + H-11 regressions on Express lane with owner_account_idx = Some(7):
+        let ex_hdr = SessionDelegationHeader::new(
+            Network::Mainnet.chain_id(),
+            1,
+            1,
+            100,
+            10_000,
+            100,
+            SessionLane::Express,
+            owner,
+            hot.session_key_root(),
+        )
+        .unwrap()
+        .with_owner_account_idx(7);
+        let ex_cert = SessionDelegationCert::sign_offline(&mut ks, ex_hdr, None).unwrap();
+        let mut ex_tracker = SessionCapTracker::from_verified_cert(&ex_cert);
+
+        // Wrong sender_idx (8 != 7) rejected as TxAmountMismatch (SenderMismatch).
+        let wrong_sender_cft = CompactFastTx::new(8, 9, 50, 1, 0).unwrap().to_bytes();
+        let ws_sig = hot
+            .sign_spend(&ex_cert.cert_id(), SessionLane::Express, 1, 5, 50, 1, &wrong_sender_cft)
+            .unwrap();
+        assert!(matches!(
+            ex_tracker.check_and_record_spend(1, 5, 50, 1, &wrong_sender_cft, &ws_sig),
+            Err(SessionSpendError::Breach(_))
+        ));
+        // Non-zero flags (flags = 1) rejected.
+        let bad_flags_cft = CompactFastTx::new(7, 9, 50, 1, 1).unwrap().to_bytes();
+        let bf_sig = hot
+            .sign_spend(&ex_cert.cert_id(), SessionLane::Express, 1, 5, 50, 1, &bad_flags_cft)
+            .unwrap();
+        assert!(matches!(
+            ex_tracker.check_and_record_spend(1, 5, 50, 1, &bad_flags_cft, &bf_sig),
+            Err(SessionSpendError::Breach(_))
+        ));
+        // H-11 regression: Out-of-order seq=2 arriving before seq=1 returns non-slashable OutOfOrderSeq!
+        let tx_seq2 = CompactFastTx::new(7, 9, 50, 2, 0).unwrap().to_bytes();
+        let sig_seq2 = hot
+            .sign_spend(&ex_cert.cert_id(), SessionLane::Express, 1, 5, 50, 2, &tx_seq2)
+            .unwrap();
+        assert_eq!(
+            ex_tracker.check_and_record_spend(1, 5, 50, 2, &tx_seq2, &sig_seq2),
+            Err(SessionSpendError::OutOfOrderSeq {
+                seq: 2,
+                expected_seq: 1,
+            })
+        );
+        // Contiguous seq=1 then seq=2 succeeds cleanly.
+        let tx_seq1 = CompactFastTx::new(7, 9, 50, 1, 0).unwrap().to_bytes();
+        let sig_seq1 = hot
+            .sign_spend(&ex_cert.cert_id(), SessionLane::Express, 1, 5, 50, 1, &tx_seq1)
+            .unwrap();
+        ex_tracker
+            .check_and_record_spend(1, 5, 50, 1, &tx_seq1, &sig_seq1)
+            .unwrap();
+        ex_tracker
+            .check_and_record_spend(1, 5, 50, 2, &tx_seq2, &sig_seq2)
+            .unwrap();
+
+        // M-02 regression: encode_mode_b_context_limbs is strictly injective with zero hashing.
+        let (a0, a1) = encode_mode_b_context_limbs(1, 2, 3);
+        let (b0, b1) = encode_mode_b_context_limbs(1, 3, 3);
+        let (c0, c1) = encode_mode_b_context_limbs(1, 2, 4);
+        assert!(a0 < PRIME_P && a1 < PRIME_P);
+        assert_ne!((a0, a1), (b0, b1));
+        assert_ne!((a0, a1), (c0, c1));
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -350,40 +350,36 @@ impl EpochRatchetEngine {
         }
 
         // 1. Sample fresh additive global MAC key delta `delta_alpha = sum_i delta_alpha_i`
-        //    ensuring `delta_alpha != 0` and `alpha_old + delta_alpha != 0 (mod P)`.
-        let mut old_alpha_sum = 0u128;
-        for k in old_engine.party_keys() {
-            old_alpha_sum = add_mod(old_alpha_sum, k.alpha_share());
-        }
-        let mut delta_alpha = random_nonzero_field_elem();
-        while add_mod(old_alpha_sum, delta_alpha) == 0 {
-            delta_alpha = random_nonzero_field_elem();
-        }
-        crate::field::zeroize_u128(&mut old_alpha_sum);
+        //    WITHOUT ever reconstructing `alpha_old` in plaintext (`H-04`).
+        //    Each party `i` picks a local uniform share; `SpdzProtocolEngine::from_party_keys`
+        //    verifies `alpha_new != 0 (mod P)` (rejection probability 2^-127).
+        let (delta_alpha_auth, new_engine) = loop {
+            let mut delta_alpha = random_nonzero_field_elem();
+            let delta_alpha_auth = old_engine.deal_secret(delta_alpha)?;
+            let delta_alpha_shares = ZeroizeU128Vec::new(split_additive_raw(delta_alpha, n)?);
+            crate::field::zeroize_u128(&mut delta_alpha);
 
-        let delta_alpha_auth = old_engine.deal_secret(delta_alpha)?;
-
-        let delta_alpha_shares = ZeroizeU128Vec::new(split_additive_raw(delta_alpha, n)?);
-        crate::field::zeroize_u128(&mut delta_alpha);
-
-        let alpha_refresh = Self::generate_zero_sum_matrix(n)?;
-        let mut new_party_keys = Vec::with_capacity(n);
-        for receiver in 0..n {
-            let mut a_new = add_mod(
-                old_engine.party_keys()[receiver].alpha_share(),
-                delta_alpha_shares[receiver],
-            );
-            for sender_row in &alpha_refresh {
-                a_new = add_mod(a_new, sender_row[receiver]);
+            let alpha_refresh = Self::generate_zero_sum_matrix(n)?;
+            let mut new_party_keys = Vec::with_capacity(n);
+            for receiver in 0..n {
+                let mut a_new = add_mod(
+                    old_engine.party_keys()[receiver].alpha_share(),
+                    delta_alpha_shares[receiver],
+                );
+                for sender_row in &alpha_refresh {
+                    a_new = add_mod(a_new, sender_row[receiver]);
+                }
+                new_party_keys.push(SpdzPartyKey::new(receiver as u16, a_new)?);
             }
-            new_party_keys.push(SpdzPartyKey::new(receiver as u16, a_new)?);
-        }
-        drop(delta_alpha_shares);
-        for mut row in alpha_refresh {
-            crate::ct_hardening::zeroize_u128_slice(&mut row);
-        }
-
-        let new_engine = SpdzProtocolEngine::from_party_keys(old_engine.config(), new_party_keys)?;
+            drop(delta_alpha_shares);
+            for mut row in alpha_refresh {
+                crate::ct_hardening::zeroize_u128_slice(&mut row);
+            }
+            if let Ok(eng) = SpdzProtocolEngine::from_party_keys(old_engine.config(), new_party_keys)
+            {
+                break (delta_alpha_auth, eng);
+            }
+        };
 
         // 2. For every live shielded slot `[x]`, compute `[p] = [delta_alpha] * [x]` under
         //    `old_engine`, apply optional epoch-binding shift `slot_shift` (`+ beta_{e+1} - beta_e`),
@@ -632,7 +628,7 @@ impl EpochRatchetEngine {
             if slot.len() != old_n {
                 return Err(RatchetError::Spdz(SpdzError::PartyMismatch));
             }
-            let mut acc = new_engine.deal_secret(slot_shift)?;
+            let mut acc = new_engine.share_public_const(slot_shift)?;
             for old_share in slot.shares() {
                 let re_shared = new_engine.deal_secret(old_share.value)?;
                 acc = acc.add(&re_shared)?;

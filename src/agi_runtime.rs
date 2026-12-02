@@ -20,17 +20,26 @@
 //!
 //! Zero external crates.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use crate::agent_capability::{CAP_DOMAIN_AGI_PROGRAM, CapabilityLedgerTracker};
+use crate::agent_capability::{
+    CAP_DOMAIN_AGI_PROGRAM, CapabilityLedgerTracker, DelegatedSpendRequest,
+};
 use crate::ct_hardening::{ct_eq_u128, ct_select_u128};
 use crate::field::{PRIME_P, add_mod, mul_mod, random_nonzero_field_elem, sub_mod};
-use crate::keccak::{Sha3_256, sha3_256_domain};
+use crate::keccak::{Sha3_256, ct_eq_32, sha3_256_domain};
+use crate::ots_sig::{
+    OtsError, OtsMerkleTree, OtsPublicKey, OtsSecretSeed, OtsSignature, TxDomain,
+    verify_ots_signature,
+};
 use crate::spdz_mpc::{
     AuthBeaverTriple, AuthValue, BlameCertificate, SpdzCommitmentScheme, SpdzError,
     SpdzProtocolEngine,
 };
+
+/// Default Vernam mainnet chain ID for [`AgiRuntime::new`].
+pub const DEFAULT_AGI_CHAIN_ID: u64 = 0x5652_4E4D_0000_0001;
 
 /// Number of virtual field registers in the `.vca` v2 AGI VM.
 pub const AGI_VM_NUM_REGS: usize = 64;
@@ -80,6 +89,10 @@ pub enum AgiRuntimeError {
     ConfidentialAssertionFailed,
     /// Schema forbids confidential SPDZ execution (`schema.confidential_allowed == false`, M-03).
     ConfidentialModeDisallowed,
+    /// Intent bundle was already executed (C-16 anti-replay).
+    BundleReplayDetected(u64),
+    /// Attempted non-monotonic epoch regression (`attempted < current`, H-16).
+    EpochRegression { current: u64, attempted: u64 },
     InsufficientBalance { have: u64, need: u64 },
     InsufficientEscrow { have: u64, need: u64 },
     SlippageGuardFailed { account: [u8; 32], actual: u64, min_required: u64 },
@@ -652,6 +665,182 @@ pub struct AgiIntentBundle {
     pub legs: Vec<IntentLeg>,
 }
 
+impl AgiIntentBundle {
+    /// Canonical domain-separated SHA3-256 digest committing to `chain_id`, `bundle_id`, and every
+    /// field of every [`IntentLeg`] (C-16: binds all principal WOTS+ signatures and capability
+    /// `DelegatedSpendRequest::memo_hash` values to this exact bundle).
+    pub fn canonical_digest(&self, chain_id: u64) -> [u8; 32] {
+        let mut h = Sha3_256::new();
+        h.update(b"VRNM_AGI_BUNDLE_V1");
+        h.update(&chain_id.to_le_bytes());
+        h.update(&self.bundle_id.to_le_bytes());
+        h.update(&(self.legs.len() as u64).to_le_bytes());
+        let feed_owner = |h: &mut Sha3_256, owner: &ObjectOwner| match owner {
+            ObjectOwner::Address(a) => {
+                h.update(&[0x01]);
+                h.update(a);
+            }
+            ObjectOwner::Capability(c) => {
+                h.update(&[0x02]);
+                h.update(c);
+            }
+            ObjectOwner::Shared => h.update(&[0x03]),
+            ObjectOwner::Immutable => h.update(&[0x04]),
+        };
+        for leg in &self.legs {
+            match leg {
+                IntentLeg::Transfer { from, to, amount } => {
+                    h.update(&[0x10]);
+                    h.update(from);
+                    h.update(to);
+                    h.update(&amount.to_le_bytes());
+                }
+                IntentLeg::CreateObject {
+                    creator,
+                    object_id,
+                    schema_id,
+                    owner,
+                    initial_fields,
+                    fund_escrow_vern,
+                } => {
+                    h.update(&[0x11]);
+                    h.update(creator);
+                    h.update(&object_id.to_le_bytes());
+                    h.update(schema_id);
+                    feed_owner(&mut h, owner);
+                    h.update(&(initial_fields.len() as u64).to_le_bytes());
+                    for &f in initial_fields {
+                        h.update(&f.to_le_bytes());
+                    }
+                    h.update(&fund_escrow_vern.to_le_bytes());
+                }
+                IntentLeg::CreateProgramBoundObject {
+                    creator,
+                    object_id,
+                    schema_id,
+                    program_id,
+                    owner,
+                    initial_fields,
+                    fund_escrow_vern,
+                } => {
+                    h.update(&[0x12]);
+                    h.update(creator);
+                    h.update(&object_id.to_le_bytes());
+                    h.update(schema_id);
+                    h.update(program_id);
+                    feed_owner(&mut h, owner);
+                    h.update(&(initial_fields.len() as u64).to_le_bytes());
+                    for &f in initial_fields {
+                        h.update(&f.to_le_bytes());
+                    }
+                    h.update(&fund_escrow_vern.to_le_bytes());
+                }
+                IntentLeg::InvokeProgram {
+                    caller,
+                    program_id,
+                    object_id,
+                    expected_version,
+                    inputs,
+                    recipients,
+                } => {
+                    h.update(&[0x13]);
+                    h.update(caller);
+                    h.update(program_id);
+                    h.update(&object_id.to_le_bytes());
+                    h.update(&expected_version.to_le_bytes());
+                    h.update(&(inputs.len() as u64).to_le_bytes());
+                    for &inp in inputs {
+                        h.update(&inp.to_le_bytes());
+                    }
+                    h.update(&(recipients.len() as u64).to_le_bytes());
+                    for r in recipients {
+                        h.update(r);
+                    }
+                }
+                IntentLeg::AssertMinBalance {
+                    account,
+                    min_balance,
+                } => {
+                    h.update(&[0x14]);
+                    h.update(account);
+                    h.update(&min_balance.to_le_bytes());
+                }
+                IntentLeg::ReclaimCapabilityEscrow {
+                    caller,
+                    object_id,
+                    expected_version,
+                    recipient,
+                } => {
+                    h.update(&[0x15]);
+                    h.update(caller);
+                    h.update(&object_id.to_le_bytes());
+                    h.update(&expected_version.to_le_bytes());
+                    h.update(recipient);
+                }
+            }
+        }
+        h.finalize()
+    }
+}
+
+/// Cryptographic WOTS+ principal signature authorizing an [`AgiIntentBundle`] (C-16).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrincipalBundleSig {
+    pub pubkey: OtsPublicKey,
+    pub sig: OtsSignature,
+}
+
+impl PrincipalBundleSig {
+    /// Sign `bundle.canonical_digest(chain_id)` using WOTS+ leaf `leaf_index` (C-16).
+    pub fn sign(
+        tree: &OtsMerkleTree,
+        seed: &OtsSecretSeed,
+        leaf_index: u32,
+        chain_id: u64,
+        bundle: &AgiIntentBundle,
+    ) -> Result<Self, OtsError> {
+        let digest = bundle.canonical_digest(chain_id);
+        let sig = tree.sign_leaf_raw(seed, leaf_index, TxDomain::Express, chain_id, &digest)?;
+        Ok(Self {
+            pubkey: tree.public_key(),
+            sig,
+        })
+    }
+}
+
+/// Cryptographic authentication envelope required for every [`AgiRuntime::execute_intent_bundle`]
+/// call (closing C-16).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BundleAuth {
+    /// WOTS+ signatures from account principals (`Transfer::from`, `Create*::creator`,
+    /// `InvokeProgram::caller` for `Address`/`Shared` objects, `ReclaimCapabilityEscrow::caller`,
+    /// and zero-outflow `Capability` invocations).
+    pub principal_sigs: Vec<PrincipalBundleSig>,
+    /// Agent-signed [`DelegatedSpendRequest`]s authorizing `ObjectOwner::Capability(cert_id)`
+    /// `InvokeProgram` legs with non-zero outflows (verified and leaf-burned via
+    /// [`CapabilityLedgerTracker::authorize_and_record_spend`], with `memo_hash == bundle_digest`).
+    pub capability_spends: Vec<DelegatedSpendRequest>,
+}
+
+impl BundleAuth {
+    pub const fn new() -> Self {
+        Self {
+            principal_sigs: Vec::new(),
+            capability_spends: Vec::new(),
+        }
+    }
+
+    pub fn with_principal_sig(mut self, sig: PrincipalBundleSig) -> Self {
+        self.principal_sigs.push(sig);
+        self
+    }
+
+    pub fn with_capability_spend(mut self, req: DelegatedSpendRequest) -> Self {
+        self.capability_spends.push(req);
+        self
+    }
+}
+
 /// Execution summary of a committed [`AgiIntentBundle`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BundleCommitReceipt {
@@ -665,24 +854,41 @@ pub struct BundleCommitReceipt {
 /// typed objects (`Owned` & `Shared`), and liquid account balances with strict total conservation.
 #[derive(Clone)]
 pub struct AgiRuntime {
+    chain_id: u64,
     schemas: BTreeMap<[u8; 32], AgiSchema>,
     programs: BTreeMap<[u8; 32], AgiProgram>,
     objects: BTreeMap<u64, AgiObject>,
     balances: BTreeMap<[u8; 32], u64>,
     capability_tracker: Option<CapabilityLedgerTracker>,
     current_epoch: u64,
+    /// Persistent anti-replay set of executed canonical bundle digests (C-16).
+    executed_bundle_digests: BTreeSet<[u8; 32]>,
+    /// Persistent set of burned principal WOTS+ `(pubkey_root, leaf_index)` pairs (C-16).
+    spent_principal_leaves: BTreeSet<([u8; 32], u32)>,
 }
 
 impl AgiRuntime {
     pub const fn new() -> Self {
+        Self::new_for_chain(DEFAULT_AGI_CHAIN_ID)
+    }
+
+    pub const fn new_for_chain(chain_id: u64) -> Self {
         Self {
+            chain_id,
             schemas: BTreeMap::new(),
             programs: BTreeMap::new(),
             objects: BTreeMap::new(),
             balances: BTreeMap::new(),
             capability_tracker: None,
             current_epoch: 0,
+            executed_bundle_digests: BTreeSet::new(),
+            spent_principal_leaves: BTreeSet::new(),
         }
+    }
+
+    #[inline]
+    pub const fn chain_id(&self) -> u64 {
+        self.chain_id
     }
 
     /// Attach a [`CapabilityLedgerTracker`] enforcing revocation, epoch window, domain bit,
@@ -700,9 +906,25 @@ impl AgiRuntime {
         self.capability_tracker.as_mut()
     }
 
-    /// Set the current consensus epoch enforced on `ObjectOwner::Capability` invocations (M-09).
-    pub fn set_current_epoch(&mut self, epoch: u64) {
+    /// Monotonically advance the consensus epoch enforced on `ObjectOwner::Capability` invocations
+    /// (H-16: strictly rejects backward epoch regression `epoch < self.current_epoch`!).
+    pub fn set_current_epoch(&mut self, epoch: u64) -> Result<(), AgiRuntimeError> {
+        if epoch < self.current_epoch {
+            return Err(AgiRuntimeError::EpochRegression {
+                current: self.current_epoch,
+                attempted: epoch,
+            });
+        }
+        if let Some(tracker) = self.capability_tracker.as_mut() {
+            tracker
+                .advance_epoch(epoch)
+                .map_err(|_| AgiRuntimeError::EpochRegression {
+                    current: tracker.last_epoch(),
+                    attempted: epoch,
+                })?;
+        }
         self.current_epoch = epoch;
+        Ok(())
     }
 
     #[inline]
@@ -1001,8 +1223,9 @@ impl AgiRuntime {
         })
     }
 
-    /// Execute a `.vca` v2 [`AgiProgram`] in Confidential SPDZ mode while enforcing
-    /// `schema.confidential_allowed` against the registered [`AgiSchema`] (M-03).
+    /// Execute a deployed `.vca` v2 [`AgiProgram`] in Confidential SPDZ mode while enforcing
+    /// `schema.confidential_allowed`, deployed-program registration, and exact field-count bounds
+    /// against the registered [`AgiSchema`] (M-03, M-14).
     #[allow(clippy::too_many_arguments)]
     pub fn execute_confidential_spdz_for_schema<C: SpdzCommitmentScheme>(
         &self,
@@ -1021,10 +1244,21 @@ impl AgiRuntime {
         if !schema.confidential_allowed {
             return Err(AgiRuntimeError::ConfidentialModeDisallowed);
         }
+        // M-14: Require program to be genuinely deployed on this runtime AND exact field count!
+        let deployed = self
+            .programs
+            .get(&program.program_id)
+            .ok_or(AgiRuntimeError::ProgramNotFound)?;
+        if deployed.schema_id != program.schema_id {
+            return Err(AgiRuntimeError::SchemaNotFound);
+        }
+        if secret_fields.len() != schema.field_names.len() {
+            return Err(AgiRuntimeError::InvalidFieldValue);
+        }
         Self::execute_confidential_spdz(
             session_id,
             engine,
-            program,
+            deployed,
             secret_fields,
             secret_inputs,
             beaver_triples,
@@ -1032,14 +1266,14 @@ impl AgiRuntime {
         )
     }
 
-    /// Execute the EXACT SAME `.vca` v2 [`AgiProgram`] in **Confidential `(N - 1)`-of-`N` SPDZ
-    /// Mode** over secret-shared object fields and inputs!
+    /// Internal Confidential `(N - 1)`-of-`N` SPDZ execution engine (privatized for M-14 so
+    /// external callers MUST pass through [`Self::execute_confidential_spdz_for_schema`]).
     ///
     /// M-03: All `Select` boolean checks and `AssertZero` residuals are folded into ONE single
     /// final blinded `[rho] * [Z]` Schwartz-Zippel RLC opening returning opaque
     /// [`AgiRuntimeError::ConfidentialAssertionFailed`] with ZERO instruction `pc` leakage!
     #[allow(clippy::too_many_arguments)]
-    pub fn execute_confidential_spdz<C: SpdzCommitmentScheme>(
+    fn execute_confidential_spdz<C: SpdzCommitmentScheme>(
         session_id: u64,
         engine: &SpdzProtocolEngine,
         program: &AgiProgram,
@@ -1236,33 +1470,57 @@ impl AgiRuntime {
         })
     }
 
-    /// Execute an [`AgiIntentBundle`] at an explicit consensus `epoch` (used for
-    /// `ObjectOwner::Capability` epoch-window and per-epoch cap enforcement; M-09).
+    /// Execute an authenticated [`AgiIntentBundle`] at an explicit consensus `epoch` (enforcing
+    /// strict monotonic epoch progression `epoch >= self.current_epoch`; M-09, C-16, H-16).
     pub fn execute_intent_bundle_at_epoch(
         &mut self,
         bundle: &AgiIntentBundle,
+        auth: &BundleAuth,
         epoch: u64,
     ) -> Result<BundleCommitReceipt, AgiRuntimeError> {
+        // H-16: Strictly reject non-monotonic backward epoch regression!
+        if epoch < self.current_epoch {
+            return Err(AgiRuntimeError::EpochRegression {
+                current: self.current_epoch,
+                attempted: epoch,
+            });
+        }
+        if let Some(tracker) = self.capability_tracker.as_ref()
+            && epoch < tracker.last_epoch()
+        {
+            return Err(AgiRuntimeError::EpochRegression {
+                current: tracker.last_epoch(),
+                attempted: epoch,
+            });
+        }
         let prev = self.current_epoch;
         self.current_epoch = epoch;
-        let res = self.execute_intent_bundle(bundle);
+        let res = self.execute_intent_bundle(bundle, auth);
         if res.is_err() {
             self.current_epoch = prev;
+        } else if let Some(tracker) = self.capability_tracker.as_mut() {
+            let _ = tracker.advance_epoch(epoch);
         }
         res
     }
 
-    /// Execute an [`AgiIntentBundle`] with **100% atomic all-or-nothing rollback** using a sparse
-    /// transactional write overlay (closing M-09: zero full-state `self.clone()`, O(touched keys)!).
+    /// Execute an [`AgiIntentBundle`] with **cryptographic principal & capability WOTS+ auth**
+    /// (C-16), **anti-replay bundle & OTS leaf tracking**, and **100% atomic all-or-nothing
+    /// rollback** using a sparse transactional write overlay (closing M-09, C-16, H-16).
     ///
-    /// - Rejects empty bundles and bundles exceeding `MAX_BUNDLE_LEGS` upfront.
-    /// - Enforces `CAP_DOMAIN_AGI_PROGRAM` (`0x10`) on capability-owned program invocations (H-11).
+    /// - Rejects empty bundles, bundles exceeding `MAX_BUNDLE_LEGS`, and replayed bundle digests.
+    /// - Verifies WOTS+ signatures and burns OTS leaves for every principal (`Transfer::from`,
+    ///   `Create*::creator`, `InvokeProgram::caller`, `ReclaimCapabilityEscrow::caller`).
+    /// - Routes `ObjectOwner::Capability(cert_id)` outflows through
+    ///   [`CapabilityLedgerTracker::authorize_and_record_spend`] using agent-signed
+    ///   [`DelegatedSpendRequest`]s bound to `bundle.canonical_digest(self.chain_id)`.
     /// - Aggregates capability outflows per `cert_id` across ALL `InvokeProgram` legs in the bundle
     ///   against `cert.max_per_tx` (M-08).
     /// - Verifies exact supply conservation over all touched accounts and objects before committing.
     pub fn execute_intent_bundle(
         &mut self,
         bundle: &AgiIntentBundle,
+        auth: &BundleAuth,
     ) -> Result<BundleCommitReceipt, AgiRuntimeError> {
         if bundle.legs.is_empty() {
             return Err(AgiRuntimeError::InvalidProgram(
@@ -1275,12 +1533,40 @@ impl AgiRuntime {
                 max: MAX_BUNDLE_LEGS,
             });
         }
+        let bundle_digest = bundle.canonical_digest(self.chain_id);
+        if self.executed_bundle_digests.contains(&bundle_digest) {
+            return Err(AgiRuntimeError::BundleReplayDetected(bundle.bundle_id));
+        }
+
+        // C-16: Verify all principal WOTS+ signatures over `bundle_digest` and stage leaf burns.
+        let mut authenticated_principals: BTreeSet<[u8; 32]> = BTreeSet::new();
+        let mut staged_principal_leaves: BTreeSet<([u8; 32], u32)> = BTreeSet::new();
+        for ps in &auth.principal_sigs {
+            let leaf_key = (ps.pubkey.root, ps.sig.leaf_index);
+            if self.spent_principal_leaves.contains(&leaf_key)
+                || !staged_principal_leaves.insert(leaf_key)
+            {
+                return Err(AgiRuntimeError::UnauthorizedOwner);
+            }
+            verify_ots_signature(
+                &ps.pubkey,
+                TxDomain::Express,
+                self.chain_id,
+                &bundle_digest,
+                &ps.sig,
+            )
+            .map_err(|_| AgiRuntimeError::UnauthorizedOwner)?;
+            authenticated_principals.insert(ps.pubkey.root);
+        }
+
         let routing_class = self.classify_bundle_routing(bundle);
 
         // M-09: Sparse transactional write overlay (touches ONLY modified balances, objects, and
-        // capability outflows; NEVER deep-clones `schemas`, `programs`, or untouched state!).
+        // staged capability tracker; NEVER deep-clones `schemas`, `programs`, or untouched state!).
         let mut overlay_balances: BTreeMap<[u8; 32], u64> = BTreeMap::new();
         let mut overlay_objects: BTreeMap<u64, AgiObject> = BTreeMap::new();
+        let mut staged_cap_tracker = self.capability_tracker.clone();
+        let mut cap_spend_cursor: usize = 0;
         // M-08: Cumulative per-cert outflow aggregated across all `InvokeProgram` legs in this bundle.
         let mut bundle_cap_outflows: BTreeMap<[u8; 32], u64> = BTreeMap::new();
         let mut total_fuel_used = 0u32;
@@ -1303,6 +1589,10 @@ impl AgiRuntime {
         for leg in &bundle.legs {
             match leg {
                 IntentLeg::Transfer { from, to, amount } => {
+                    // C-16: Require cryptographic WOTS+ signature from `from`!
+                    if !authenticated_principals.contains(from) {
+                        return Err(AgiRuntimeError::UnauthorizedOwner);
+                    }
                     charge_fuel(&mut total_fuel_used, NON_VM_LEG_FUEL)?;
                     let have = overlay_balances
                         .get(from)
@@ -1335,6 +1625,10 @@ impl AgiRuntime {
                     initial_fields,
                     fund_escrow_vern,
                 } => {
+                    // C-16: Require cryptographic WOTS+ signature from `creator`!
+                    if !authenticated_principals.contains(creator) {
+                        return Err(AgiRuntimeError::UnauthorizedOwner);
+                    }
                     charge_fuel(&mut total_fuel_used, NON_VM_LEG_FUEL)?;
                     // C-25: Shared objects MUST specify an immutable authorized `program_id` via
                     // `IntentLeg::CreateProgramBoundObject`!
@@ -1394,6 +1688,10 @@ impl AgiRuntime {
                     initial_fields,
                     fund_escrow_vern,
                 } => {
+                    // C-16: Require cryptographic WOTS+ signature from `creator`!
+                    if !authenticated_principals.contains(creator) {
+                        return Err(AgiRuntimeError::UnauthorizedOwner);
+                    }
                     charge_fuel(&mut total_fuel_used, NON_VM_LEG_FUEL)?;
                     // H-17: Forbid locking vern escrow into `ObjectOwner::Immutable` objects.
                     if matches!(owner, ObjectOwner::Immutable) && *fund_escrow_vern > 0 {
@@ -1475,19 +1773,23 @@ impl AgiRuntime {
                     }
                     let capability_cert_id: Option<[u8; 32]> = match obj.owner {
                         ObjectOwner::Address(owner_addr) => {
-                            if owner_addr != *caller {
+                            // C-16: Require BOTH owner address match AND cryptographic WOTS+ auth!
+                            if owner_addr != *caller || !authenticated_principals.contains(caller) {
                                 return Err(AgiRuntimeError::UnauthorizedOwner);
                             }
                             None
                         }
                         ObjectOwner::Capability(cert_id) => {
-                            // M-09 / L-09: Capability-owned objects MUST be backed by an attached
-                            // CapabilityLedgerTracker with a registered cert whose authenticated
-                            // `agent_pubkey.root` strictly matches `caller` (rejecting public
-                            // `cert_id` hash as caller!).
-                            let Some(tracker) = self.capability_tracker.as_ref() else {
+                            // M-09 / L-09 / C-16: Capability-owned objects MUST be backed by an
+                            // attached CapabilityLedgerTracker on the same chain_id with a
+                            // registered cert whose `agent_pubkey.root` matches `caller` AND
+                            // verified cryptographic agent WOTS+ signature + leaf burn below!
+                            let Some(tracker) = staged_cap_tracker.as_ref() else {
                                 return Err(AgiRuntimeError::UnauthorizedOwner);
                             };
+                            if tracker.chain_id() != self.chain_id {
+                                return Err(AgiRuntimeError::UnauthorizedOwner);
+                            }
                             let Some(cert) = tracker.cert(&cert_id) else {
                                 return Err(AgiRuntimeError::UnauthorizedOwner);
                             };
@@ -1498,9 +1800,11 @@ impl AgiRuntime {
                         }
                         ObjectOwner::Immutable => return Err(AgiRuntimeError::UnauthorizedOwner),
                         ObjectOwner::Shared => {
-                            // C-25: Shared objects ONLY allow invocation by their immutably bound
-                            // `authorized_program_id`!
-                            if obj.authorized_program_id != Some(program.program_id) {
+                            // C-25 / C-16: Shared objects ONLY allow invocation by their immutably
+                            // bound `authorized_program_id` AND require an authenticated caller!
+                            if obj.authorized_program_id != Some(program.program_id)
+                                || !authenticated_principals.contains(caller)
+                            {
                                 return Err(AgiRuntimeError::UnauthorizedOwner);
                             }
                             None
@@ -1509,24 +1813,75 @@ impl AgiRuntime {
                     let receipt =
                         Self::execute_express_on_object(program, obj, inputs, recipients)?;
                     if let Some(cert_id) = capability_cert_id {
-                        // H-11 & M-08: Enforce `CAP_DOMAIN_AGI_PROGRAM` (`0x10`) AND aggregate
-                        // outflows per `cert_id` across ALL legs of this atomic bundle against
-                        // `cert.max_per_tx`, `cert.max_per_epoch`, and `cert.header.max_spend_cap`!
-                        let tracker = self
-                            .capability_tracker
-                            .as_ref()
+                        let tracker = staged_cap_tracker
+                            .as_mut()
                             .ok_or(AgiRuntimeError::UnauthorizedOwner)?;
+                        let cert = tracker
+                            .cert(&cert_id)
+                            .ok_or(AgiRuntimeError::UnauthorizedOwner)?
+                            .clone();
                         let prior_outflow = bundle_cap_outflows.get(&cert_id).copied().unwrap_or(0);
-                        let next_outflow = tracker
-                            .validate_runtime_action_with_bundle_outflow(
-                                &cert_id,
-                                self.current_epoch,
-                                CAP_DOMAIN_AGI_PROGRAM,
-                                &receipt.transfers,
-                                prior_outflow,
-                            )
-                            .map_err(|_| AgiRuntimeError::UnauthorizedOwner)?;
-                        bundle_cap_outflows.insert(cert_id, next_outflow);
+                        let mut leg_outflow: u64 = 0;
+                        for (recip, amt) in &receipt.transfers {
+                            if !cert.allowed_recipients.is_empty()
+                                && cert.allowed_recipients.binary_search(recip).is_err()
+                            {
+                                return Err(AgiRuntimeError::UnauthorizedOwner);
+                            }
+                            leg_outflow = leg_outflow
+                                .checked_add(*amt)
+                                .ok_or(AgiRuntimeError::UnauthorizedOwner)?;
+                        }
+                        let next_bundle_outflow = prior_outflow
+                            .checked_add(leg_outflow)
+                            .ok_or(AgiRuntimeError::UnauthorizedOwner)?;
+                        // M-08: Enforce aggregate multi-leg bundle outflow <= cert.max_per_tx!
+                        if next_bundle_outflow > cert.max_per_tx {
+                            return Err(AgiRuntimeError::UnauthorizedOwner);
+                        }
+                        if leg_outflow > 0 {
+                            // C-16: Route every capability outflow through
+                            // `CapabilityLedgerTracker::authorize_and_record_spend`, verifying the
+                            // agent's WOTS+ signature on a `DelegatedSpendRequest` bound to
+                            // `bundle_digest` and burning its one-time leaf!
+                            let Some(cap_req) = auth.capability_spends.get(cap_spend_cursor) else {
+                                return Err(AgiRuntimeError::UnauthorizedOwner);
+                            };
+                            cap_spend_cursor += 1;
+                            if !ct_eq_32(&cap_req.cert_id, &cert_id)
+                                || cap_req.domain_bit != CAP_DOMAIN_AGI_PROGRAM
+                                || cap_req.epoch != self.current_epoch
+                                || !ct_eq_32(&cap_req.memo_hash, &bundle_digest)
+                                || cap_req.amount != leg_outflow
+                            {
+                                return Err(AgiRuntimeError::UnauthorizedOwner);
+                            }
+                            if receipt.transfers.len() == 1
+                                && !ct_eq_32(&cap_req.recipient, &receipt.transfers[0].0)
+                            {
+                                return Err(AgiRuntimeError::UnauthorizedOwner);
+                            }
+                            tracker
+                                .authorize_and_record_spend(cap_req, self.current_epoch)
+                                .map_err(|_| AgiRuntimeError::UnauthorizedOwner)?;
+                        } else {
+                            // Zero-outflow capability invocation STILL requires agent WOTS+
+                            // signature over `bundle_digest` (burned in `spent_principal_leaves`)
+                            // plus policy validation!
+                            if !authenticated_principals.contains(&cert.agent_pubkey.root) {
+                                return Err(AgiRuntimeError::UnauthorizedOwner);
+                            }
+                            tracker
+                                .validate_runtime_action_with_bundle_outflow(
+                                    &cert_id,
+                                    self.current_epoch,
+                                    CAP_DOMAIN_AGI_PROGRAM,
+                                    &[],
+                                    prior_outflow,
+                                )
+                                .map_err(|_| AgiRuntimeError::UnauthorizedOwner)?;
+                        }
+                        bundle_cap_outflows.insert(cert_id, next_bundle_outflow);
                     }
                     charge_fuel(&mut total_fuel_used, receipt.fuel_used)?;
                     for (recip, amt) in receipt.transfers {
@@ -1563,6 +1918,10 @@ impl AgiRuntime {
                     expected_version,
                     recipient,
                 } => {
+                    // C-16: Require cryptographic WOTS+ signature from root owner `caller`!
+                    if !authenticated_principals.contains(caller) {
+                        return Err(AgiRuntimeError::UnauthorizedOwner);
+                    }
                     charge_fuel(&mut total_fuel_used, NON_VM_LEG_FUEL)?;
                     let mut obj = overlay_objects
                         .get(object_id)
@@ -1579,11 +1938,10 @@ impl AgiRuntime {
                         ObjectOwner::Capability(cid) => cid,
                         _ => return Err(AgiRuntimeError::UnauthorizedOwner),
                     };
-                    // H-17: Strictly require an attached capability tracker and verify
-                    // `caller == cert.owner_pubkey.root` so ONLY the delegating root owner can
-                    // reclaim remaining escrowed vern (even after cert revocation/expiry/cap burn!).
-                    let tracker = self
-                        .capability_tracker
+                    // H-17 / C-16: Strictly require an attached capability tracker and verify
+                    // `caller == cert.owner_pubkey.root` + verified WOTS+ signature so ONLY the
+                    // delegating root owner can reclaim remaining escrowed vern!
+                    let tracker = staged_cap_tracker
                         .as_ref()
                         .ok_or(AgiRuntimeError::UnauthorizedOwner)?;
                     let cert = tracker
@@ -1613,6 +1971,11 @@ impl AgiRuntime {
             }
         }
 
+        // C-16: Reject unconsumed trailing capability spend authorizations.
+        if cap_spend_cursor != auth.capability_spends.len() {
+            return Err(AgiRuntimeError::UnauthorizedOwner);
+        }
+
         // H-19 & M-09: Verify exact conservation over all touched accounts and objects (O(touched)).
         let mut pre_touched: u128 = 0;
         let mut post_touched: u128 = 0;
@@ -1631,24 +1994,16 @@ impl AgiRuntime {
             return Err(AgiRuntimeError::ConservationViolated);
         }
 
-        // Commit sparse overlay atomically into `self`.
+        // Commit sparse overlay, staged capability tracker, bundle digest, and burned OTS leaves atomically.
         for (addr, bal) in overlay_balances {
             self.balances.insert(addr, bal);
         }
         for (oid, obj) in overlay_objects {
             self.objects.insert(oid, obj);
         }
-        if !bundle_cap_outflows.is_empty() {
-            let tracker = self
-                .capability_tracker
-                .as_mut()
-                .ok_or(AgiRuntimeError::UnauthorizedOwner)?;
-            for (cert_id, total_outflow) in bundle_cap_outflows {
-                tracker
-                    .commit_runtime_outflow(&cert_id, self.current_epoch, total_outflow)
-                    .map_err(|_| AgiRuntimeError::UnauthorizedOwner)?;
-            }
-        }
+        self.capability_tracker = staged_cap_tracker;
+        self.executed_bundle_digests.insert(bundle_digest);
+        self.spent_principal_leaves.extend(staged_principal_leaves);
 
         Ok(BundleCommitReceipt {
             bundle_id: bundle.bundle_id,
@@ -1696,10 +2051,27 @@ mod tests {
         // 4. Execute bundle where slippage guard FAILS -> 100% atomic rollback (zero partial state!).
         // 5. Malicious program attempting to overdraw escrow or burn > max_fuel -> rejected!
         let mut rt = AgiRuntime::new();
-        let treasury = [0x01u8; 32];
+        let treasury_seed = OtsSecretSeed::from_master_seed(&[0x01u8; 32]);
+        let treasury_tree =
+            OtsMerkleTree::from_seed(&treasury_seed, treasury_seed.derive_pub_seed(), 4).unwrap();
+        let treasury = treasury_tree.public_key().root;
         let agent_a = [0x0Au8; 32];
         let agent_b = [0x0Bu8; 32];
         rt.credit_account(treasury, 100_000);
+        let chain_id = rt.chain_id();
+        let mut treasury_leaf = 0u32;
+        let mut sign_treasury = |bundle: &AgiIntentBundle| -> BundleAuth {
+            let sig = PrincipalBundleSig::sign(
+                &treasury_tree,
+                &treasury_seed,
+                treasury_leaf,
+                chain_id,
+                bundle,
+            )
+            .unwrap();
+            treasury_leaf += 1;
+            BundleAuth::new().with_principal_sig(sig)
+        };
 
         // Register custom schema: `[split_a, split_b, total_paid]`.
         let schema = AgiSchema::define(
@@ -1753,7 +2125,8 @@ mod tests {
                 fund_escrow_vern: 10_000,
             }],
         };
-        let c_res = rt.execute_intent_bundle(&create_bundle).unwrap();
+        let create_auth = sign_treasury(&create_bundle);
+        let c_res = rt.execute_intent_bundle(&create_bundle, &create_auth).unwrap();
         assert_eq!(c_res.routing_class, BundleRoutingClass::SharedDag);
         assert_eq!(rt.total_supply_in_runtime(), 100_000);
         // Single-owner AssertMinBalance on existing treasury account still uses OwnedFastPath.
@@ -1793,7 +2166,8 @@ mod tests {
                 },
             ],
         };
-        let err = rt.execute_intent_bundle(&failing_bundle).unwrap_err();
+        let fail_auth = sign_treasury(&failing_bundle);
+        let err = rt.execute_intent_bundle(&failing_bundle, &fail_auth).unwrap_err();
         assert!(matches!(err, AgiRuntimeError::SlippageGuardFailed { .. }));
         // Verify 100% atomic rollback: treasury still has 90,000, agents have 0, object v0 intact!
         assert_eq!(rt.balance_of(&treasury), 90_000);
@@ -1826,7 +2200,8 @@ mod tests {
                 },
             ],
         };
-        let ok_res = rt.execute_intent_bundle(&ok_bundle).unwrap();
+        let ok_auth = sign_treasury(&ok_bundle);
+        let ok_res = rt.execute_intent_bundle(&ok_bundle, &ok_auth).unwrap();
         // M-08: ok_bundle credits agent_a and agent_b and asserts agent_b's balance, so it
         // touches 3 distinct accounts and MUST route to SharedDag (not OwnedFastPath)!
         assert_eq!(ok_res.routing_class, BundleRoutingClass::SharedDag);
@@ -1988,8 +2363,41 @@ mod tests {
     #[test]
     fn test_c25_h19_m10_shared_object_acl_atomic_escrow_and_overflow_guards() {
         let mut rt = AgiRuntime::new();
-        let owner = [0x11u8; 32];
-        let attacker = [0xEEu8; 32];
+        let chain_id = rt.chain_id();
+        let owner_seed = OtsSecretSeed::from_master_seed(&[0x11u8; 32]);
+        let owner_tree =
+            OtsMerkleTree::from_seed(&owner_seed, owner_seed.derive_pub_seed(), 4).unwrap();
+        let owner = owner_tree.public_key().root;
+        let attacker_seed = OtsSecretSeed::from_master_seed(&[0xEEu8; 32]);
+        let attacker_tree =
+            OtsMerkleTree::from_seed(&attacker_seed, attacker_seed.derive_pub_seed(), 4).unwrap();
+        let attacker = attacker_tree.public_key().root;
+        let mut owner_leaf = 0u32;
+        let mut sign_owner = |bundle: &AgiIntentBundle| -> BundleAuth {
+            let sig = PrincipalBundleSig::sign(
+                &owner_tree,
+                &owner_seed,
+                owner_leaf,
+                chain_id,
+                bundle,
+            )
+            .unwrap();
+            owner_leaf += 1;
+            BundleAuth::new().with_principal_sig(sig)
+        };
+        let mut attacker_leaf = 0u32;
+        let mut sign_attacker = |bundle: &AgiIntentBundle| -> BundleAuth {
+            let sig = PrincipalBundleSig::sign(
+                &attacker_tree,
+                &attacker_seed,
+                attacker_leaf,
+                chain_id,
+                bundle,
+            )
+            .unwrap();
+            attacker_leaf += 1;
+            BundleAuth::new().with_principal_sig(sig)
+        };
         rt.credit_account(owner, 50_000);
         rt.credit_account(attacker, u64::MAX - 10);
 
@@ -2045,8 +2453,9 @@ mod tests {
                 fund_escrow_vern: 25_000,
             }],
         };
+        let auth_u = sign_owner(&unbound_shared);
         assert_eq!(
-            rt.execute_intent_bundle(&unbound_shared),
+            rt.execute_intent_bundle(&unbound_shared, &auth_u),
             Err(AgiRuntimeError::UnauthorizedOwner)
         );
 
@@ -2063,7 +2472,8 @@ mod tests {
                 fund_escrow_vern: 25_000,
             }],
         };
-        let res = rt.execute_intent_bundle(&bound_shared).unwrap();
+        let auth_b = sign_owner(&bound_shared);
+        let res = rt.execute_intent_bundle(&bound_shared, &auth_b).unwrap();
         assert_eq!(res.routing_class, BundleRoutingClass::SharedDag);
 
         // C-25: Attacker invoking `evil_pid` on shared object 100 MUST fail UnauthorizedOwner!
@@ -2078,8 +2488,9 @@ mod tests {
                 recipients: vec![attacker],
             }],
         };
+        let auth_d = sign_attacker(&drain_bundle);
         assert_eq!(
-            rt.execute_intent_bundle(&drain_bundle),
+            rt.execute_intent_bundle(&drain_bundle, &auth_d),
             Err(AgiRuntimeError::UnauthorizedOwner)
         );
         assert_eq!(rt.object(100).unwrap().escrowed_vern, 25_000);
@@ -2122,8 +2533,9 @@ mod tests {
                 amount: 100,
             }],
         };
+        let auth_ovf = sign_owner(&overflow_bundle);
         assert_eq!(
-            rt.execute_intent_bundle(&overflow_bundle),
+            rt.execute_intent_bundle(&overflow_bundle, &auth_ovf),
             Err(AgiRuntimeError::ArithmeticOverflow)
         );
 
@@ -2173,10 +2585,13 @@ mod tests {
 
     #[test]
     fn test_m09_register_schema_validation_and_capability_owner_policy_enforcement() {
-        use crate::agent_capability::{AgentCapabilityCert, CapabilityRevocation};
+        use crate::agent_capability::{
+            AgentCapabilityCert, CapabilityRevocation, DelegatedAgentWallet,
+        };
         use crate::ots_sig::{OtsMerkleTree, OtsSecretSeed};
 
-        let mut rt = AgiRuntime::new();
+        let chain_id = 31337u64;
+        let mut rt = AgiRuntime::new_for_chain(chain_id);
 
         // M-09 #1: register_schema MUST NOT insert a forged schema_id or oversized field list!
         let valid_schema = AgiSchema::define("cap_vault", vec!["out".into()], false).unwrap();
@@ -2209,14 +2624,16 @@ mod tests {
         .unwrap();
         let pid = rt.deploy_program(prog).unwrap();
 
-        let chain_id = 31337u64;
         let owner_seed = OtsSecretSeed::from_parts([0x12u8; 32], [0x34u8; 32]);
         let owner_tree =
             OtsMerkleTree::from_seed(&owner_seed, owner_seed.derive_pub_seed(), 4).unwrap();
         let agent_seed = OtsSecretSeed::from_parts([0x56u8; 32], [0x78u8; 32]);
         let agent_tree =
-            OtsMerkleTree::from_seed(&agent_seed, agent_seed.derive_pub_seed(), 4).unwrap();
-        let funder = [0x01u8; 32];
+            OtsMerkleTree::from_seed(&agent_seed, agent_seed.derive_pub_seed(), 5).unwrap();
+        let funder_seed = OtsSecretSeed::from_master_seed(&[0x01u8; 32]);
+        let funder_tree =
+            OtsMerkleTree::from_seed(&funder_seed, funder_seed.derive_pub_seed(), 4).unwrap();
+        let funder = funder_tree.public_key().root;
         let allowed_vendor = [0xAAu8; 32];
         let evil_vendor = [0xEEu8; 32];
 
@@ -2279,14 +2696,29 @@ mod tests {
         )
         .unwrap();
         let cert_id = cert.cert_id;
+        let mut agent_wallet = DelegatedAgentWallet::new(
+            cert.clone(),
+            OtsSecretSeed::from_parts([0x56u8; 32], [0x78u8; 32]),
+            agent_tree.clone(),
+        )
+        .unwrap();
+        let mut express_wallet = DelegatedAgentWallet::new(
+            express_only_cert.clone(),
+            OtsSecretSeed::from_parts([0x56u8; 32], [0x78u8; 32]),
+            agent_tree.clone(),
+        )
+        .unwrap();
 
         rt.credit_account(funder, 10_000);
         // M-09 regression: empty bundle MUST be rejected upfront!
         assert!(rt
-            .execute_intent_bundle(&AgiIntentBundle {
-                bundle_id: 99,
-                legs: vec![],
-            })
+            .execute_intent_bundle(
+                &AgiIntentBundle {
+                    bundle_id: 99,
+                    legs: vec![],
+                },
+                &BundleAuth::new(),
+            )
             .is_err());
 
         let create = AgiIntentBundle {
@@ -2310,7 +2742,10 @@ mod tests {
                 },
             ],
         };
-        rt.execute_intent_bundle(&create).unwrap();
+        let create_auth = BundleAuth::new().with_principal_sig(
+            PrincipalBundleSig::sign(&funder_tree, &funder_seed, 0, chain_id, &create).unwrap(),
+        );
+        rt.execute_intent_bundle(&create, &create_auth).unwrap();
 
         let agent_root = agent_tree.public_key().root;
         let owner_root = owner_tree.public_key().root;
@@ -2325,10 +2760,24 @@ mod tests {
                 recipients: vec![recip],
             }],
         };
+        let sign_cap = |wallet: &mut DelegatedAgentWallet,
+                            bundle: &AgiIntentBundle,
+                            epoch: u64,
+                            recip: [u8; 32],
+                            amt: u64|
+         -> BundleAuth {
+            let digest = bundle.canonical_digest(chain_id);
+            let req = wallet
+                .sign_spend(epoch, CAP_DOMAIN_AGI_PROGRAM, recip, amt, digest)
+                .unwrap();
+            BundleAuth::new().with_capability_spend(req)
+        };
 
         // M-09 #2a: Without an attached CapabilityLedgerTracker, Capability invocation MUST fail closed!
+        let b101 = invoke(101, 0, 100, allowed_vendor);
+        let a101 = sign_cap(&mut agent_wallet, &b101, 10, allowed_vendor, 100);
         assert_eq!(
-            rt.execute_intent_bundle_at_epoch(&invoke(101, 0, 100, allowed_vendor), 10),
+            rt.execute_intent_bundle_at_epoch(&b101, &a101, 10),
             Err(AgiRuntimeError::UnauthorizedOwner)
         );
 
@@ -2350,8 +2799,15 @@ mod tests {
                 recipients: vec![allowed_vendor],
             }],
         };
+        let spoof_auth = sign_cap(
+            &mut agent_wallet,
+            &spoof_caller_bundle,
+            10,
+            allowed_vendor,
+            50,
+        );
         assert_eq!(
-            rt.execute_intent_bundle_at_epoch(&spoof_caller_bundle, 10),
+            rt.execute_intent_bundle_at_epoch(&spoof_caller_bundle, &spoof_auth, 10),
             Err(AgiRuntimeError::UnauthorizedOwner),
             "L-09 regression: raw cert_id MUST NOT be accepted as Capability caller"
         );
@@ -2368,8 +2824,10 @@ mod tests {
                 recipients: vec![allowed_vendor],
             }],
         };
+        let express_auth =
+            sign_cap(&mut express_wallet, &express_bundle, 10, allowed_vendor, 50);
         assert_eq!(
-            rt.execute_intent_bundle_at_epoch(&express_bundle, 10),
+            rt.execute_intent_bundle_at_epoch(&express_bundle, &express_auth, 10),
             Err(AgiRuntimeError::UnauthorizedOwner),
             "H-11 regression: CAP_DOMAIN_EXPRESS cert MUST NOT execute AGI programs"
         );
@@ -2397,38 +2855,59 @@ mod tests {
                 },
             ],
         };
+        let split_digest = split_bundle.canonical_digest(chain_id);
+        let split_auth = BundleAuth::new()
+            .with_capability_spend(
+                agent_wallet
+                    .sign_spend(10, CAP_DOMAIN_AGI_PROGRAM, allowed_vendor, 200, split_digest)
+                    .unwrap(),
+            )
+            .with_capability_spend(
+                agent_wallet
+                    .sign_spend(10, CAP_DOMAIN_AGI_PROGRAM, allowed_vendor, 200, split_digest)
+                    .unwrap(),
+            );
         assert_eq!(
-            rt.execute_intent_bundle_at_epoch(&split_bundle, 10),
+            rt.execute_intent_bundle_at_epoch(&split_bundle, &split_auth, 10),
             Err(AgiRuntimeError::UnauthorizedOwner),
             "M-08 regression: multi-leg bundle MUST aggregate outflow against cert.max_per_tx"
         );
 
         // M-09 #2b: Out-of-window epoch (epoch 9 < 10) MUST fail!
+        let b102 = invoke(102, 0, 100, allowed_vendor);
+        let a102 = sign_cap(&mut agent_wallet, &b102, 9, allowed_vendor, 100);
         assert_eq!(
-            rt.execute_intent_bundle_at_epoch(&invoke(102, 0, 100, allowed_vendor), 9),
+            rt.execute_intent_bundle_at_epoch(&b102, &a102, 9),
             Err(AgiRuntimeError::UnauthorizedOwner)
         );
 
         // M-09 #2c: Disallowed recipient MUST fail!
+        let b103 = invoke(103, 0, 100, evil_vendor);
+        let a103 = sign_cap(&mut agent_wallet, &b103, 10, evil_vendor, 100);
         assert_eq!(
-            rt.execute_intent_bundle_at_epoch(&invoke(103, 0, 100, evil_vendor), 10),
+            rt.execute_intent_bundle_at_epoch(&b103, &a103, 10),
             Err(AgiRuntimeError::UnauthorizedOwner)
         );
 
         // M-09 #2d: Over per-tx cap (301 > 300) MUST fail!
+        let b104 = invoke(104, 0, 301, allowed_vendor);
+        let a104 = sign_cap(&mut agent_wallet, &b104, 10, allowed_vendor, 301);
         assert_eq!(
-            rt.execute_intent_bundle_at_epoch(&invoke(104, 0, 301, allowed_vendor), 10),
+            rt.execute_intent_bundle_at_epoch(&b104, &a104, 10),
             Err(AgiRuntimeError::UnauthorizedOwner)
         );
 
         // Valid invocation: 250 vern to allowed_vendor in epoch 10 -> succeeds!
-        rt.execute_intent_bundle_at_epoch(&invoke(105, 0, 250, allowed_vendor), 10)
-            .unwrap();
+        let b105 = invoke(105, 0, 250, allowed_vendor);
+        let a105 = sign_cap(&mut agent_wallet, &b105, 10, allowed_vendor, 250);
+        rt.execute_intent_bundle_at_epoch(&b105, &a105, 10).unwrap();
         assert_eq!(rt.balance_of(&allowed_vendor), 250);
 
         // M-09 #2e: Exceeding per-epoch cap (250 + 200 = 450 > 400 in epoch 10) MUST fail!
+        let b106 = invoke(106, 1, 200, allowed_vendor);
+        let a106 = sign_cap(&mut agent_wallet, &b106, 10, allowed_vendor, 200);
         assert_eq!(
-            rt.execute_intent_bundle_at_epoch(&invoke(106, 1, 200, allowed_vendor), 10),
+            rt.execute_intent_bundle_at_epoch(&b106, &a106, 10),
             Err(AgiRuntimeError::UnauthorizedOwner)
         );
 
@@ -2447,8 +2926,10 @@ mod tests {
             .unwrap()
             .apply_revocation(&rev, 10)
             .unwrap();
+        let b107 = invoke(107, 1, 50, allowed_vendor);
+        let a107 = sign_cap(&mut agent_wallet, &b107, 11, allowed_vendor, 50);
         assert_eq!(
-            rt.execute_intent_bundle_at_epoch(&invoke(107, 1, 50, allowed_vendor), 11),
+            rt.execute_intent_bundle_at_epoch(&b107, &a107, 11),
             Err(AgiRuntimeError::UnauthorizedOwner)
         );
         assert_eq!(rt.balance_of(&allowed_vendor), 250);
@@ -2463,13 +2944,17 @@ mod tests {
                 recipient: agent_root,
             }],
         };
+        let unauth_sig = BundleAuth::new().with_principal_sig(
+            PrincipalBundleSig::sign(&agent_tree, &agent_seed, 30, chain_id, &unauthorized_reclaim)
+                .unwrap(),
+        );
         assert_eq!(
-            rt.execute_intent_bundle_at_epoch(&unauthorized_reclaim, 11),
+            rt.execute_intent_bundle_at_epoch(&unauthorized_reclaim, &unauth_sig, 11),
             Err(AgiRuntimeError::UnauthorizedOwner)
         );
 
-        // H-17 regression #2: Root owner (`cert.owner_pubkey.root`) CAN cleanly reclaim the
-        // remaining 1,750 escrowed vern even AFTER revocation/expiry with exact conservation!
+        // H-17 regression #2: Root owner (`cert.owner_pubkey.root`) with real WOTS+ signature CAN
+        // cleanly reclaim remaining 1,750 escrowed vern even AFTER revocation/expiry!
         let owner_reclaim = AgiIntentBundle {
             bundle_id: 109,
             legs: vec![IntentLeg::ReclaimCapabilityEscrow {
@@ -2479,7 +2964,13 @@ mod tests {
                 recipient: funder,
             }],
         };
-        let reclaim_res = rt.execute_intent_bundle_at_epoch(&owner_reclaim, 11).unwrap();
+        let owner_reclaim_auth = BundleAuth::new().with_principal_sig(
+            PrincipalBundleSig::sign(&owner_tree, &owner_seed, 3, chain_id, &owner_reclaim)
+                .unwrap(),
+        );
+        let reclaim_res = rt
+            .execute_intent_bundle_at_epoch(&owner_reclaim, &owner_reclaim_auth, 11)
+            .unwrap();
         assert_eq!(reclaim_res.routing_class, BundleRoutingClass::SharedDag);
         assert_eq!(rt.object(500).unwrap().escrowed_vern, 0);
         assert_eq!(rt.balance_of(&funder), 6_000 + 1_750);
@@ -2497,8 +2988,12 @@ mod tests {
                 fund_escrow_vern: 1,
             }],
         };
+        let immut_auth = BundleAuth::new().with_principal_sig(
+            PrincipalBundleSig::sign(&funder_tree, &funder_seed, 1, chain_id, &immut_funded)
+                .unwrap(),
+        );
         assert!(matches!(
-            rt.execute_intent_bundle_at_epoch(&immut_funded, 11),
+            rt.execute_intent_bundle_at_epoch(&immut_funded, &immut_auth, 11),
             Err(AgiRuntimeError::UnauthorizedOwner)
         ));
 
@@ -2654,5 +3149,168 @@ mod tests {
             }],
         };
         assert_eq!(rt.classify_bundle_routing(&cap_bundle), BundleRoutingClass::SharedDag);
+    }
+
+    #[test]
+    fn test_r7_c16_h16_m14_principal_auth_replay_epoch_monotonicity_and_confidential_checks() {
+        let mut rt = AgiRuntime::new();
+        let chain_id = rt.chain_id();
+        let victim_seed = OtsSecretSeed::from_master_seed(&[0x41u8; 32]);
+        let victim_tree =
+            OtsMerkleTree::from_seed(&victim_seed, victim_seed.derive_pub_seed(), 4).unwrap();
+        let victim = victim_tree.public_key().root;
+        let attacker_seed = OtsSecretSeed::from_master_seed(&[0x42u8; 32]);
+        let attacker_tree =
+            OtsMerkleTree::from_seed(&attacker_seed, attacker_seed.derive_pub_seed(), 4).unwrap();
+        let attacker = attacker_tree.public_key().root;
+        rt.credit_account(victim, 10_000);
+
+        // C-16 #1: Unauthenticated Transfer draining victim MUST fail!
+        let drain_bundle = AgiIntentBundle {
+            bundle_id: 9001,
+            legs: vec![IntentLeg::Transfer {
+                from: victim,
+                to: attacker,
+                amount: 5_000,
+            }],
+        };
+        assert_eq!(
+            rt.execute_intent_bundle(&drain_bundle, &BundleAuth::new()),
+            Err(AgiRuntimeError::UnauthorizedOwner)
+        );
+        // Even signed by attacker (not victim), draining victim MUST fail!
+        let attacker_auth = BundleAuth::new().with_principal_sig(
+            PrincipalBundleSig::sign(&attacker_tree, &attacker_seed, 0, chain_id, &drain_bundle)
+                .unwrap(),
+        );
+        assert_eq!(
+            rt.execute_intent_bundle(&drain_bundle, &attacker_auth),
+            Err(AgiRuntimeError::UnauthorizedOwner)
+        );
+        assert_eq!(rt.balance_of(&victim), 10_000);
+
+        // C-16 #2: Honest victim-signed Transfer commits once, and replaying it MUST fail!
+        let legit_bundle = AgiIntentBundle {
+            bundle_id: 9002,
+            legs: vec![IntentLeg::Transfer {
+                from: victim,
+                to: attacker,
+                amount: 1_000,
+            }],
+        };
+        let victim_auth = BundleAuth::new().with_principal_sig(
+            PrincipalBundleSig::sign(&victim_tree, &victim_seed, 0, chain_id, &legit_bundle)
+                .unwrap(),
+        );
+        rt.execute_intent_bundle(&legit_bundle, &victim_auth).unwrap();
+        assert_eq!(rt.balance_of(&victim), 9_000);
+        assert_eq!(rt.balance_of(&attacker), 1_000);
+
+        // Exact replay rejected with BundleReplayDetected!
+        assert_eq!(
+            rt.execute_intent_bundle(&legit_bundle, &victim_auth),
+            Err(AgiRuntimeError::BundleReplayDetected(9002))
+        );
+        // Reusing already-burned WOTS+ leaf 0 on a NEW bundle MUST also fail!
+        let new_bundle = AgiIntentBundle {
+            bundle_id: 9003,
+            legs: vec![IntentLeg::Transfer {
+                from: victim,
+                to: attacker,
+                amount: 500,
+            }],
+        };
+        let reused_leaf_auth = BundleAuth::new().with_principal_sig(
+            PrincipalBundleSig::sign(&victim_tree, &victim_seed, 0, chain_id, &new_bundle)
+                .unwrap(),
+        );
+        assert_eq!(
+            rt.execute_intent_bundle(&new_bundle, &reused_leaf_auth),
+            Err(AgiRuntimeError::UnauthorizedOwner)
+        );
+
+        // H-16: Strict monotonic epoch progression!
+        rt.set_current_epoch(12).unwrap();
+        assert_eq!(rt.current_epoch(), 12);
+        assert_eq!(
+            rt.set_current_epoch(10),
+            Err(AgiRuntimeError::EpochRegression {
+                current: 12,
+                attempted: 10
+            })
+        );
+        let fresh_auth = BundleAuth::new().with_principal_sig(
+            PrincipalBundleSig::sign(&victim_tree, &victim_seed, 1, chain_id, &new_bundle)
+                .unwrap(),
+        );
+        assert_eq!(
+            rt.execute_intent_bundle_at_epoch(&new_bundle, &fresh_auth, 10),
+            Err(AgiRuntimeError::EpochRegression {
+                current: 12,
+                attempted: 10
+            })
+        );
+
+        // M-14: execute_confidential_spdz_for_schema MUST reject undeployed programs AND
+        // mismatched secret_fields.len()!
+        let cfg = SpdzCommitteeConfig::default_for_parties(4).unwrap();
+        let engine = SpdzProtocolEngine::new(cfg).unwrap();
+        let commit = ItCwCommitmentScheme::new_random();
+        let conf_schema =
+            AgiSchema::define("ConfM14", vec!["f0".into(), "f1".into()], true).unwrap();
+        let sid = rt.register_schema(conf_schema);
+        let undeployed = AgiProgram::compile_and_verify(
+            "undeployed_m14",
+            sid,
+            32,
+            vec![AgiOp::LoadConst { dst: 0, val: 7 }, AgiOp::Halt],
+        )
+        .unwrap();
+        let f0 = engine.deal_secret(1).unwrap();
+        let f1 = engine.deal_secret(2).unwrap();
+        assert!(matches!(
+            rt.execute_confidential_spdz_for_schema(
+                300,
+                &engine,
+                &undeployed,
+                &[f0.clone(), f1.clone()],
+                &[],
+                vec![],
+                &commit,
+            ),
+            Err(AgiRuntimeError::ProgramNotFound)
+        ));
+        rt.deploy_program(undeployed.clone()).unwrap();
+        // Wrong field count (1 instead of 2) MUST fail InvalidFieldValue!
+        assert!(matches!(
+            rt.execute_confidential_spdz_for_schema(
+                301,
+                &engine,
+                &undeployed,
+                &[f0.clone()],
+                &[],
+                vec![],
+                &commit,
+            ),
+            Err(AgiRuntimeError::InvalidFieldValue)
+        ));
+        // Exact deployed program + exact 2 fields succeeds!
+        let ok = rt
+            .execute_confidential_spdz_for_schema(
+                302,
+                &engine,
+                &undeployed,
+                &[f0, f1],
+                &[],
+                vec![],
+                &commit,
+            )
+            .unwrap();
+        assert_eq!(
+            engine
+                .open_and_mac_check(350, &ok.output_reg0, &commit)
+                .unwrap(),
+            7
+        );
     }
 }

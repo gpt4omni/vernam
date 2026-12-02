@@ -34,16 +34,24 @@ pub const SPEED_OF_LIGHT_VACUUM_KM_PER_S: f64 = 299_792.458;
 /// Refractive index of standard single-mode silica optical fiber (`n ~= 1.468`).
 pub const SILICA_FIBER_REFRACTIVE_INDEX: f64 = 1.468;
 
-/// Default maximum RTT to a local Voronoi cell anchor (`5 ms = 5,000 us`, ~510 km fiber radius),
-/// matching `DEFAULT_MIN_ANCHOR_SEPARATION_KM` (500 km) and defeating multi-cell Voronoi spoofing (H-14).
-pub const DEFAULT_LOCAL_CELL_MAX_RTT_US: u64 = 5_000;
+/// Default maximum RTT to a local Voronoi cell anchor (`1.5 ms = 1,500 us`), giving a physical
+/// vacuum light-speed radius of `224.8 km < 250 km = DEFAULT_MIN_ANCHOR_SEPARATION_KM / 2` so
+/// neighboring Voronoi local RTT balls are strictly disjoint even under vacuum propagation (`H-08`).
+pub const DEFAULT_LOCAL_CELL_MAX_RTT_US: u64 = 1_500;
 
 /// Default maximum silica-fiber routing stretch multiplier (`2.5x` great-circle fiber RTT).
 pub const DEFAULT_MAX_FIBER_STRETCH: f64 = 2.5;
 
-/// Default fixed packet/router processing overhead allowance (`8 ms = 8,000 us`)
-/// added on top of stretched silica-fiber propagation RTT.
-pub const DEFAULT_BASE_PROCESSING_OVERHEAD_US: u64 = 8_000;
+/// Default fixed packet/router processing overhead allowance (`2 ms = 2,000 us`)
+/// added on top of stretched silica-fiber propagation RTT (tightened from 8 ms for `H-08`).
+pub const DEFAULT_BASE_PROCESSING_OVERHEAD_US: u64 = 2_000;
+
+/// Maximum physically possible one-way radius (km) reachable within `rtt_us` at vacuum speed of
+/// light `c_vac`: `r_max = (c_vac / 2) * (rtt_us / 1e6)` (`H-08`).
+#[inline]
+pub fn max_local_radius_km(local_cell_max_rtt_us: u64) -> f64 {
+    (SPEED_OF_LIGHT_VACUUM_KM_PER_S * 0.5) * (local_cell_max_rtt_us as f64 / 1_000_000.0)
+}
 
 /// Default minimum number of distinct triangulation anchors required (`>= 3` for 2D trilateration).
 pub const DEFAULT_MIN_TOTAL_ANCHORS: usize = 3;
@@ -778,6 +786,15 @@ impl GeoTriangulationVerifier {
                 "min_anchor_separation_km must be > 0",
             ));
         }
+        // H-08: Enforce strictly disjoint physical local RTT balls so NO single physical rack can
+        // simultaneously satisfy `local_cell_max_rtt_us` for two distinct Voronoi cells!
+        let max_radius = max_local_radius_km(self.local_cell_max_rtt_us);
+        let half_sep = (self.min_anchor_separation_km as f64) * 0.5;
+        if max_radius >= half_sep {
+            return Err(TriangulationError::InvalidConfig(
+                "local_cell_max_rtt_us physical radius must be strictly < min_anchor_separation_km / 2 (H-08)",
+            ));
+        }
         Ok(())
     }
 
@@ -1016,9 +1033,12 @@ impl GeoTriangulationVerifier {
         })
     }
 
-    /// H-14: Deterministically select the mandatory challenge anchor IDs from `anchor_registry`
-    /// for a candidate claiming `claimed_cell_id`: at least one anchor in `claimed_cell_id` PLUS
-    /// the nearest neighboring cell's anchor (defeating self-selected anchor omission spoofing!).
+    /// H-14 / H-08: Deterministically select ALL mandatory challenge anchor IDs from
+    /// `anchor_registry` for a candidate claiming `claimed_cell_id`:
+    /// - The primary anchor in `claimed_cell_id`, PLUS
+    /// - EVERY neighboring-cell anchor within `2 * max_local_radius_km + min_anchor_separation_km`
+    ///   (and always at least the nearest neighboring-cell anchor if all peers are farther),
+    ///   eliminating single-neighbor omission & multi-cell delay spoofing (`H-08`).
     pub fn required_challenge_anchor_ids(
         &self,
         claimed_cell_id: u16,
@@ -1039,7 +1059,12 @@ impl GeoTriangulationVerifier {
         let local_lon = deg_to_microdeg(primary_local.lon_deg);
         let mut required = vec![primary_local.anchor_id];
 
+        let neighbor_horizon_m = ((2.0 * max_local_radius_km(self.local_cell_max_rtt_us)
+            + (self.min_anchor_separation_km as f64))
+            * 1_000.0) as u64;
+
         let mut nearest_neighbor: Option<(u64, u64)> = None;
+        let mut nearby_neighbors: Vec<(u64, u64)> = Vec::new();
         for a in anchor_registry {
             if a.cell_id == claimed_cell_id {
                 continue;
@@ -1050,12 +1075,23 @@ impl GeoTriangulationVerifier {
                 deg_to_microdeg(a.lat_deg),
                 deg_to_microdeg(a.lon_deg),
             );
+            if d <= neighbor_horizon_m {
+                nearby_neighbors.push((d, a.anchor_id));
+            }
             match nearest_neighbor {
                 Some((_, best)) if best <= d => {}
                 _ => nearest_neighbor = Some((a.anchor_id, d)),
             }
         }
-        if let Some((neighbor_id, _)) = nearest_neighbor {
+        nearby_neighbors.sort_unstable();
+        for (_, aid) in nearby_neighbors {
+            if !required.contains(&aid) {
+                required.push(aid);
+            }
+        }
+        if required.len() == 1
+            && let Some((neighbor_id, _)) = nearest_neighbor
+        {
             required.push(neighbor_id);
         }
         Ok(required)
@@ -1437,14 +1473,14 @@ mod tests {
         let cand_lat = 50.25;
         let cand_lon = 8.80;
 
-        // Realistic silica-fiber RTTs (~1.4x ideal silica fiber + 2ms processing).
-        let rtt_fra = 2_500u64; // 2.5 ms local Voronoi anchor (<= 15 ms!)
+        // Realistic silica-fiber RTTs (~1.4x ideal silica fiber + processing).
+        let rtt_fra = 1_200u64; // 1.2 ms local Voronoi anchor (<= 1.5 ms disjoint ball!)
         let d_lon = geodesic_distance_km(cand_lat, cand_lon, LONDON.1, LONDON.2);
-        let rtt_lon = (silica_fiber_rtt_us(d_lon) * 1.4 + 2_000.0) as u64;
+        let rtt_lon = (silica_fiber_rtt_us(d_lon) * 1.4 + 1_500.0) as u64;
         let d_nyc = geodesic_distance_km(cand_lat, cand_lon, NEW_YORK.1, NEW_YORK.2);
-        let rtt_nyc = (silica_fiber_rtt_us(d_nyc) * 1.35 + 2_500.0) as u64;
+        let rtt_nyc = (silica_fiber_rtt_us(d_nyc) * 1.35 + 1_500.0) as u64;
         let d_tok = geodesic_distance_km(cand_lat, cand_lon, TOKYO.1, TOKYO.2);
-        let rtt_tok = (silica_fiber_rtt_us(d_tok) * 1.45 + 3_000.0) as u64;
+        let rtt_tok = (silica_fiber_rtt_us(d_tok) * 1.45 + 1_500.0) as u64;
 
         let (m1, p1, k1) = build_honest_measurement(7, 42, 1, FRANKFURT, rtt_fra);
         let (m2, p2, k2) = build_honest_measurement(7, 42, 2, LONDON, rtt_lon);
@@ -1479,8 +1515,8 @@ mod tests {
         let cand_lon = FRANKFURT.2;
 
         let strict_local_verifier = GeoTriangulationVerifier {
-            local_cell_max_rtt_us: 10_000, // 10 ms tight Voronoi cell ceiling
-            base_processing_overhead_us: 30_000,
+            local_cell_max_rtt_us: 1_500, // 1.5 ms disjoint Voronoi cell ceiling
+            base_processing_overhead_us: 25_000,
             ..GeoTriangulationVerifier::default()
         };
 
@@ -1523,7 +1559,7 @@ mod tests {
                 TriangulationError::LocalVoronoiRttExceeded {
                     claimed_cell_id: 10,
                     best_local_rtt_us: Some(22_000),
-                    max_local_rtt_us: 10_000
+                    max_local_rtt_us: 1_500
                 }
             ),
             "expected LocalVoronoiRttExceeded, got {err:?}"
@@ -1569,7 +1605,7 @@ mod tests {
         // Candidate claims Frankfurt, passes local anchor, but routes London traffic through a
         // Tor/VPN relay adding 120 ms (way beyond 2.5x silica fiber stretch for ~640 km!).
         let d_nyc = geodesic_distance_km(FRANKFURT.1, FRANKFURT.2, NEW_YORK.1, NEW_YORK.2);
-        let (m1, p1, k1) = build_honest_measurement(3, 99, 1, FRANKFURT, 3_000);
+        let (m1, p1, k1) = build_honest_measurement(3, 99, 1, FRANKFURT, 1_200);
         let (m2, p2, k2) = build_honest_measurement(3, 99, 2, LONDON, 130_000); // VPN/Tor detour!
         let (m3, p3, k3) = build_honest_measurement(
             3,
@@ -1959,5 +1995,126 @@ mod tests {
             ),
             Err(TriangulationError::AuditDeadlineExceeded { .. })
         ));
+    }
+
+    #[test]
+    fn test_r7_h08_disjoint_voronoi_balls_and_multi_neighbor_challenge_enforcement() {
+        // 1. Overlapping RTT ball config (5,000 us -> 749 km vacuum radius >= 250 km half-sep)
+        //    MUST be rejected by validate_config()!
+        let mut overlapping = GeoTriangulationVerifier::default();
+        overlapping.local_cell_max_rtt_us = 5_000;
+        overlapping.min_anchor_separation_km = 500;
+        assert!(overlapping.validate_config().is_err());
+
+        // 2. Default config has strictly disjoint local balls (< 250 km) and requires ALL nearby
+        //    neighbors within `2 * max_local_radius + min_anchor_separation_km` (~950 km)!
+        let verifier = GeoTriangulationVerifier::default();
+        assert!(verifier.validate_config().is_ok());
+
+        const ZURICH: (u16, f64, f64) = (50, 47.3769, 8.5417); // ~305 km from Frankfurt
+        const PARIS: (u16, f64, f64) = (60, 48.8566, 2.3522); // ~479 km from Frankfurt
+        let registry = vec![
+            RegisteredGeoAnchor {
+                anchor_id: 1,
+                cell_id: FRANKFURT.0,
+                lat_deg: FRANKFURT.1,
+                lon_deg: FRANKFURT.2,
+            },
+            RegisteredGeoAnchor {
+                anchor_id: 2,
+                cell_id: LONDON.0,
+                lat_deg: LONDON.1,
+                lon_deg: LONDON.2,
+            },
+            RegisteredGeoAnchor {
+                anchor_id: 3,
+                cell_id: NEW_YORK.0,
+                lat_deg: NEW_YORK.1,
+                lon_deg: NEW_YORK.2,
+            },
+            RegisteredGeoAnchor {
+                anchor_id: 5,
+                cell_id: ZURICH.0,
+                lat_deg: ZURICH.1,
+                lon_deg: ZURICH.2,
+            },
+            RegisteredGeoAnchor {
+                anchor_id: 6,
+                cell_id: PARIS.0,
+                lat_deg: PARIS.1,
+                lon_deg: PARIS.2,
+            },
+        ];
+
+        // Frankfurt's mandatory challenge set must include ALL nearby European neighbors
+        // (Zurich, Paris, London), not just 1 nearest neighbor!
+        let req_ids = verifier
+            .required_challenge_anchor_ids(FRANKFURT.0, &registry)
+            .unwrap();
+        assert!(req_ids.contains(&1));
+        assert!(req_ids.contains(&5)); // Zurich
+        assert!(req_ids.contains(&6)); // Paris
+        assert!(req_ids.contains(&2)); // London (~638 km <= 950 km horizon)
+
+        // 3. Single datacenter physically in Frankfurt attempting to spoof Zurich (305 km away):
+        //    Physical fiber RTT from Frankfurt to Zurich is ~3,000 us (> 1,500 us max!), even if
+        //    attacker artificially sleeps 4,100 us on Frankfurt!
+        let (m_zrh, p_zrh, k_zrh) = build_honest_measurement(20, 777, 5, ZURICH, 3_500);
+        let (m_fra, p_fra, k_fra) = build_honest_measurement(20, 777, 1, FRANKFURT, 4_100);
+        let (m_par, p_par, k_par) = build_honest_measurement(20, 777, 6, PARIS, 5_500);
+        let (m_ldn, p_ldn, k_ldn) = build_honest_measurement(20, 777, 2, LONDON, 7_500);
+        let (m_nyc, p_nyc, k_nyc) = build_honest_measurement(20, 777, 3, NEW_YORK, 80_000);
+        let spoof_att = TriangulationAttestation {
+            epoch: 20,
+            candidate_id: 777,
+            claimed_cell_id: ZURICH.0,
+            claimed_lat_deg: ZURICH.1,
+            claimed_lon_deg: ZURICH.2,
+            measurements: vec![m_zrh, m_fra, m_par, m_ldn, m_nyc],
+        };
+        assert!(
+            matches!(
+                verifier.verify_attestation_against_registry(
+                    &spoof_att,
+                    &registry,
+                    vec![p_zrh, p_fra, p_par, p_ldn, p_nyc],
+                    vec![k_zrh, k_fra, k_par, k_ldn, k_nyc],
+                ),
+                Err(
+                    TriangulationError::LocalVoronoiRttExceeded { .. }
+                        | TriangulationError::FiberStretchExceeded { .. }
+                )
+            ),
+            "H-08: Frankfurt rack spoofing Zurich with 3.5 ms RTT must be rejected under default tight bounds"
+        );
+
+        // Also verify LocalVoronoiRttExceeded triggers explicitly even if processing overhead is raised.
+        let mut verifier_high_proc = GeoTriangulationVerifier::default();
+        verifier_high_proc.base_processing_overhead_us = 4_000;
+        let (m_zrh2, p_zrh2, k_zrh2) = build_honest_measurement(21, 778, 5, ZURICH, 3_500);
+        let (m_fra2, p_fra2, k_fra2) = build_honest_measurement(21, 778, 1, FRANKFURT, 4_100);
+        let (m_par2, p_par2, k_par2) = build_honest_measurement(21, 778, 6, PARIS, 5_500);
+        let (m_ldn2, p_ldn2, k_ldn2) = build_honest_measurement(21, 778, 2, LONDON, 7_500);
+        let (m_nyc2, p_nyc2, k_nyc2) = build_honest_measurement(21, 778, 3, NEW_YORK, 80_000);
+        let spoof_att2 = TriangulationAttestation {
+            epoch: 21,
+            candidate_id: 778,
+            claimed_cell_id: ZURICH.0,
+            claimed_lat_deg: ZURICH.1,
+            claimed_lon_deg: ZURICH.2,
+            measurements: vec![m_zrh2, m_fra2, m_par2, m_ldn2, m_nyc2],
+        };
+        assert!(
+            matches!(
+                verifier_high_proc.verify_attestation_against_registry(
+                    &spoof_att2,
+                    &registry,
+                    vec![p_zrh2, p_fra2, p_par2, p_ldn2, p_nyc2],
+                    vec![k_zrh2, k_fra2, k_par2, k_ldn2, k_nyc2],
+                ),
+                Err(TriangulationError::LocalVoronoiRttExceeded { .. })
+            ),
+            "H-08: Frankfurt rack spoofing Zurich with 3.5 ms RTT must fail disjoint local RTT ball"
+        );
     }
 }

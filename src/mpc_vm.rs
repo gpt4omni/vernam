@@ -32,30 +32,12 @@ use crate::privacy_mpc::{
 };
 
 /// Maximum number of secret-shared registers addressable by a single circuit.
-pub const MAX_CIRCUIT_REGS: usize = 256;
-
-/// Maximum number of acyclic DAG operations allowed in a single circuit.
-pub const MAX_CIRCUIT_OPS: usize = 2_048;
-
-/// Maximum number of persistent confidential state keys per contract (and writes per call).
-pub const MAX_STATE_KEYS: usize = 256;
-
-/// Maximum bit width supported by an [`MpcOp::AssertRangeBits`] constraint (`0 <= x < 2^64`).
-pub const MAX_RANGE_BITS: usize = 64;
-
-/// Deterministic execution fee in `vern` per Beaver triple/square consumption.
-pub const FEE_PER_TRIPLE_VERN: u64 = 1_000;
-
-/// Deterministic execution fee in `vern` per persistent confidential state write.
-pub const FEE_PER_STATE_WRITE_VERN: u64 = 500;
-
-/// Base deterministic execution fee in `vern` per circuit invocation (aligned with
-/// `vernam-kernel/src/circuit.rs::BASE_CIRCUIT_FEE_VERN`, closing H-24).
-pub const BASE_CIRCUIT_FEE_VERN: u64 = 100;
-
-/// Deterministic execution fee in `vern` per circuit operation (linear, constant, reveal, or
-/// nonlinear; aligned with `vernam-kernel/src/circuit.rs::FEE_PER_OP_VERN`, closing H-24).
-pub const FEE_PER_OP_VERN: u64 = 10;
+/// Re-exported canonical circuit limits and deterministic execution fee constants from
+/// `vernam_kernel::circuit` (single source of truth across kernel, VM, and bytecode; `H-01`/`L-08`).
+pub use vernam_kernel::circuit::{
+    BASE_CIRCUIT_FEE_VERN, FEE_PER_OP_VERN, FEE_PER_STATE_WRITE_VERN, FEE_PER_TRIPLE_VERN,
+    MAX_CIRCUIT_OPS, MAX_CIRCUIT_REGS, MAX_RANGE_BITS, MAX_STATE_KEYS,
+};
 
 /// Unique identifier for a deployed confidential contract inside [`MpcVmEngine`].
 pub type ContractId = u64;
@@ -823,12 +805,13 @@ impl Default for MpcVmEngine {
 
 impl MpcVmEngine {
     /// Create a new VM engine for a `(threshold, num_validators)` Shamir validator committee.
-    /// Enforces `1 <= threshold < num_validators` (M-09) so Lagrange degree-`(t - 1)` consistency
-    /// checks ALWAYS have at least 1 redundant parity share!
+    /// Enforces `2 <= threshold < num_validators` (`C-17`) and active-secure parity via
+    /// `LagrangeCache::new` (rejecting both `threshold == 1` plaintext exposure and
+    /// `threshold == num_validators` zero-parity bypass).
     pub fn new(threshold: usize, num_validators: usize) -> Result<Self, MpcVmError> {
-        if threshold == 0 || threshold >= num_validators {
+        if threshold < 2 || threshold >= num_validators {
             return Err(MpcVmError::Mpc(MpcError::InvalidParameters(
-                "require 1 <= threshold < num_validators for Lagrange parity verification",
+                "require 2 <= threshold < num_validators for secret sharing and Lagrange parity verification",
             )));
         }
         let cache = LagrangeCache::new(threshold, num_validators)?;
@@ -1949,13 +1932,18 @@ mod tests {
     }
 
     #[test]
-    fn test_m09_vm_rejects_threshold_eq_num_validators() {
-        // M-09 regression: threshold == num_validators (t == n) disables Lagrange degree parity
-        // checks and MUST be rejected by MpcVmEngine::new.
+    fn test_m09_and_c17_vm_enforces_active_secure_threshold_bounds() {
+        // C-17 & C-02 regression:
+        // - threshold < 2 (0 or 1) exposes plaintext or breaks secret sharing and MUST be rejected.
+        // - threshold == num_validators (t == n) disables Lagrange degree parity checks and MUST be rejected.
+        // - n < 2*t - 1 (e.g., t=3, n=4) permits non-rushing 2-of-4 parity forgery and MUST be rejected.
         assert!(MpcVmEngine::new(0, 4).is_err());
+        assert!(MpcVmEngine::new(1, 4).is_err());
+        assert!(MpcVmEngine::new(3, 4).is_err());
         assert!(MpcVmEngine::new(4, 4).is_err());
         assert!(MpcVmEngine::new(5, 4).is_err());
-        assert!(MpcVmEngine::new(3, 4).is_ok());
+        assert!(MpcVmEngine::new(2, 4).is_ok());
+        assert!(MpcVmEngine::new(3, 5).is_ok());
     }
 
     #[test]

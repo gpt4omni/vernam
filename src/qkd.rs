@@ -469,7 +469,10 @@ impl Default for HardwareQrngAdapter {
 
 impl EntropySource for HardwareQrngAdapter {
     fn fill_random(&mut self, buf: &mut [u8]) -> Result<(), QkdError> {
-        self.check_not_faulted()?;
+        if let Err(err) = self.check_not_faulted() {
+            zeroize_slice(buf);
+            return Err(err);
+        }
         if buf.is_empty() {
             return Ok(());
         }
@@ -479,7 +482,13 @@ impl EntropySource for HardwareQrngAdapter {
 
         if buf.len() >= 32 {
             let path_display = self.device_path.display().to_string();
-            let file = self.ensure_open()?;
+            let file = match self.ensure_open() {
+                Ok(f) => f,
+                Err(err) => {
+                    zeroize_slice(buf);
+                    return Err(err);
+                }
+            };
             if let Err(e) = file.read_exact(buf) {
                 let err = QkdError::EntropyFailure(format!(
                     "failed reading {} bytes from '{path_display}': {e}",
@@ -500,18 +509,19 @@ impl EntropySource for HardwareQrngAdapter {
         // For small reads (< 32 bytes), read a full health-checked window and copy prefix.
         let mut staging = vec![0u8; window.max(buf.len())];
         let path_display = self.device_path.display().to_string();
-        let read_res = {
-            let file = self.ensure_open()?;
-            file.read_exact(&mut staging).map_err(|e| {
+        let read_res = match self.ensure_open() {
+            Ok(file) => file.read_exact(&mut staging).map_err(|e| {
                 QkdError::EntropyFailure(format!(
                     "failed reading {} bytes from '{path_display}': {e}",
                     staging.len()
                 ))
-            })
+            }),
+            Err(err) => Err(err),
         };
         if let Err(err) = read_res {
             self.fault_latched = Some(err.to_string());
             zeroize_slice(&mut staging);
+            zeroize_slice(buf);
             return Err(err);
         }
 
@@ -519,6 +529,7 @@ impl EntropySource for HardwareQrngAdapter {
         if let Err(err) = health_res {
             self.fault_latched = Some(err.to_string());
             zeroize_slice(&mut staging);
+            zeroize_slice(buf);
             return Err(err);
         }
 
@@ -1388,8 +1399,16 @@ impl<E: EntropySource> Bb84Channel<E> {
             }
         }
 
-        // Step 3: QBER estimation on the sacrificed sample prefix.
+        // Step 3: Randomized QBER estimation across the entire sifted key (M-11: Fisher-Yates
+        // partial shuffle selects `sample_words` uniformly from `0..total_sifted_words` so a
+        // selective adversary targeting the tail cannot evade QBER estimation).
         let sample_words = sample_bits / 64;
+        for w in 0..sample_words {
+            let rem = total_sifted_words - w;
+            let pick = w + ((stream.next_u64()? as usize) % rem);
+            alice_sifted_guard.0.swap(w, pick);
+            bob_sifted_guard.0.swap(w, pick);
+        }
         let mut errors = 0usize;
         for w in 0..sample_words {
             errors += (alice_sifted_guard.0[w] ^ bob_sifted_guard.0[w]).count_ones() as usize;
@@ -1405,19 +1424,20 @@ impl<E: EntropySource> Bb84Channel<E> {
         }
 
         // Step 4: Discard sacrificed QBER sample words; reconcile each PA block independently so
-        // per-block reconciliation leakage is bounded accurately (closing M-14).
+        // per-block reconciliation leakage is bounded accurately (M-11 / M-14: include
+        // `dark_flip_prob > 0.0` so dark-count bit flips are always reconciled!).
         let alice_pa = &mut alice_sifted_guard.0[sample_words..];
         let bob_pa = &mut bob_sifted_guard.0[sample_words..];
         let mut block_reconcil_leak = vec![0usize; num_blocks];
         let mut total_reconcil_leak = 0usize;
-        if qber > 0.0 || intrinsic_err > 0.0 {
+        if qber > 0.0 || intrinsic_err > 0.0 || dark_flip_prob > 0.0 {
             let mut cursor = 0usize;
             for (idx, &rb) in block_raw_bits.iter().enumerate() {
                 let rw = rb / 64;
                 let leaked = reconcile_words_cascade(
                     &mut alice_pa[cursor..cursor + rw],
                     &mut bob_pa[cursor..cursor + rw],
-                    qber.max(intrinsic_err),
+                    qber.max(intrinsic_err).max(dark_flip_prob),
                 );
                 block_reconcil_leak[idx] = leaked;
                 total_reconcil_leak += leaked;
@@ -1993,21 +2013,32 @@ impl BufferedQkdPool {
             match res {
                 Ok(mut exchange) => {
                     zeroize_slice(&mut exchange.bob_key);
-                    let written = guard.push_bytes(&exchange.alice_key);
-                    zeroize_slice(&mut exchange.alice_key);
+                    // H-10: Check latched `last_error` / `shutdown` BEFORE writing any in-flight
+                    // completion bytes into the ring buffer or overwriting `last_qber`!
+                    if guard.shutdown || guard.last_error.is_some() {
+                        zeroize_slice(&mut exchange.alice_key);
+                        shared.data_cv.notify_all();
+                    } else {
+                        let written = guard.push_bytes(&exchange.alice_key);
+                        zeroize_slice(&mut exchange.alice_key);
 
-                    guard.last_qber = exchange.qber;
-                    guard.total_generated += written as u64;
-                    guard.refill_batches += 1;
+                        guard.last_qber = exchange.qber;
+                        guard.total_generated += written as u64;
+                        guard.refill_batches += 1;
 
-                    if guard.len >= guard.capacity {
-                        guard.refilling = false;
+                        if guard.len >= guard.capacity {
+                            guard.refilling = false;
+                        }
+                        shared.data_cv.notify_all();
                     }
-                    shared.data_cv.notify_all();
                 }
                 Err(err) => {
-                    // H-09: Fail closed immediately on eavesdropper/decoy error by zeroizing and
-                    // discarding ALL buffered ring keys so compromised keys are never served!
+                    // H-09 / H-10: Fail closed immediately on eavesdropper/decoy error by
+                    // zeroizing and discarding ALL buffered ring keys and recording eavesdropper
+                    // QBER before waking waiters!
+                    if let QkdError::EavesdropperDetected { qber, .. } = &err {
+                        guard.last_qber = *qber;
+                    }
                     zeroize_slice(&mut guard.ring);
                     guard.head = 0;
                     guard.len = 0;
@@ -2110,7 +2141,8 @@ impl BufferedQkdPool {
             }
         }
 
-        guard.len >= target
+        // H-10: Immediately return false whenever the pool is tainted or shut down!
+        guard.last_error.is_none() && !guard.shutdown && guard.len >= target
     }
 
     /// Number of purified OTP key bytes currently buffered and ready in RAM.
@@ -2594,5 +2626,17 @@ mod tests {
             Err(QkdError::EavesdropperDetected { .. })
         ));
         assert_eq!(pool.available_bytes(), 0);
+        // H-10: wait_for_bytes MUST return false immediately when tainted (even for target=0!).
+        assert!(!pool.wait_for_bytes(0, Duration::from_millis(50)));
+        assert!(!pool.wait_for_bytes(32, Duration::from_millis(50)));
+
+        // M-12: HardwareQrngAdapter::fill_random MUST zeroize caller buffer on EVERY Err path!
+        let mut bad_qrng = HardwareQrngAdapter::with_path("/nonexistent/vernam-qrng-r7-test");
+        let mut small_buf = [0xA5u8; 16];
+        assert!(bad_qrng.fill_random(&mut small_buf).is_err());
+        assert_eq!(small_buf, [0u8; 16], "M-12: small caller buf must be zeroized on Err");
+        let mut large_buf = [0x5Au8; 64];
+        assert!(bad_qrng.fill_random(&mut large_buf).is_err());
+        assert_eq!(large_buf, [0u8; 64], "M-12: large caller buf must be zeroized on Err");
     }
 }

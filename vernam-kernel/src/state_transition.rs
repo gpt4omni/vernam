@@ -77,6 +77,14 @@ impl ShieldedPoolLedger {
 
     /// Verify every global supply, cumulative supply ceiling, and cross-lane conservation invariant.
     pub const fn check_full_conservation(&self) -> Result<(), StateTransitionError> {
+        let epochs_match = match (self.last_minted_epoch, self.supply.last_minted_epoch) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        };
+        if !epochs_match {
+            return Err(StateTransitionError::Supply(SupplyError::ConservationViolation));
+        }
         let cap = match self.last_minted_epoch {
             Some(ep) => max_cumulative_supply_at_epoch(ep),
             None => MAX_SUPPLY,
@@ -483,9 +491,31 @@ mod tests {
             ShieldedPoolLedger::from_parts(overflow_supply, 0, u64::MAX, None),
             Err(StateTransitionError::Supply(SupplyError::SupplyCapExceeded))
         );
+        let overflow_ep0 = SupplyLedger {
+            last_minted_epoch: Some(0),
+            ..overflow_supply
+        };
         assert_eq!(
-            ShieldedPoolLedger::from_parts(overflow_supply, 0, u64::MAX, Some(0)),
+            ShieldedPoolLedger::from_parts(overflow_ep0, 0, u64::MAX, Some(0)),
             Err(StateTransitionError::Supply(SupplyError::SupplyCapExceeded))
+        );
+
+        // L-01 regression: mismatched last_minted_epoch between ShieldedPoolLedger and SupplyLedger rejected.
+        let valid_ep0 = SupplyLedger {
+            total_minted: 50 * VERN_PER_VRNM,
+            circulating_supply: 50 * VERN_PER_VRNM,
+            total_burned: 0,
+            total_bonded: 0,
+            liquid_supply: 50 * VERN_PER_VRNM,
+            last_minted_epoch: Some(0),
+        };
+        assert_eq!(
+            ShieldedPoolLedger::from_parts(valid_ep0, 0, 50 * VERN_PER_VRNM, Some(1)),
+            Err(StateTransitionError::Supply(SupplyError::ConservationViolation))
+        );
+        assert_eq!(
+            ShieldedPoolLedger::from_parts(valid_ep0, 0, 50 * VERN_PER_VRNM, None),
+            Err(StateTransitionError::Supply(SupplyError::ConservationViolation))
         );
 
         // M-01 regression: before SMOOTH_TAIL_REACHED_EPOCH, cap stays strictly at MAX_SUPPLY.

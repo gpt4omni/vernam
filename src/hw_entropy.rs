@@ -1457,8 +1457,142 @@ fn validate_kme_addr_policy(
     Ok(())
 }
 
+/// Wire magic prefix for authenticated+encrypted ETSI 014 LAN transport frames (`C-21`).
+const ETSI014_ENVELOPE_MAGIC: &[u8; 4] = b"VQKD";
+
+/// Authenticated-transport direction byte for client -> KME request frames.
+const ETSI014_DIR_REQ: u8 = 0x01;
+
+/// Authenticated-transport direction byte for KME -> client response frames.
+const ETSI014_DIR_RESP: u8 = 0x02;
+
+/// Encrypt and authenticate an ETSI 014 HTTP payload under `key`, `nonce`, and `dir` using
+/// SHA3-256 CTR stream encryption + domain-separated SHA3-256 keyed MAC (`C-21`).
+///
+/// Wire layout: `b"VQKD" (4) || nonce (16) || len_be32 (4) || ciphertext (len) || mac (32)`.
+pub fn wrap_etsi014_transport_frame(
+    key: &[u8; 32],
+    nonce: &[u8; 16],
+    dir: u8,
+    plaintext: &[u8],
+) -> Vec<u8> {
+    let mut ct = plaintext.to_vec();
+    let mut ctr = 0u64;
+    for chunk in ct.chunks_mut(32) {
+        let mut ks_in = Vec::with_capacity(20 + 32 + 16 + 1 + 8);
+        ks_in.extend_from_slice(b"VRNM_ETSI014_ENC_V1");
+        ks_in.extend_from_slice(key);
+        ks_in.extend_from_slice(nonce);
+        ks_in.push(dir);
+        ks_in.extend_from_slice(&ctr.to_be_bytes());
+        let mut ks = crate::keccak::sha3_256(&ks_in);
+        zeroize_slice(&mut ks_in);
+        for (b, &k) in chunk.iter_mut().zip(ks.iter()) {
+            *b ^= k;
+        }
+        zeroize_slice(&mut ks);
+        ctr += 1;
+    }
+
+    let mut mac_in = Vec::with_capacity(20 + 32 + 16 + 1 + 8 + ct.len());
+    mac_in.extend_from_slice(b"VRNM_ETSI014_MAC_V1");
+    mac_in.extend_from_slice(key);
+    mac_in.extend_from_slice(nonce);
+    mac_in.push(dir);
+    mac_in.extend_from_slice(&(ct.len() as u64).to_be_bytes());
+    mac_in.extend_from_slice(&ct);
+    let mac = crate::keccak::sha3_256(&mac_in);
+    zeroize_slice(&mut mac_in);
+
+    let mut frame = Vec::with_capacity(4 + 16 + 4 + ct.len() + 32);
+    frame.extend_from_slice(ETSI014_ENVELOPE_MAGIC);
+    frame.extend_from_slice(nonce);
+    frame.extend_from_slice(&(ct.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&ct);
+    frame.extend_from_slice(&mac);
+    zeroize_slice(&mut ct);
+    frame
+}
+
+/// Verify MAC (constant time) and decrypt an ETSI 014 authenticated transport frame (`C-21`).
+pub fn unwrap_etsi014_transport_frame(
+    key: &[u8; 32],
+    expected_nonce: Option<&[u8; 16]>,
+    dir: u8,
+    frame: &[u8],
+) -> Result<([u8; 16], Vec<u8>), HwEntropyError> {
+    if frame.len() < 4 + 16 + 4 + 32 || &frame[0..4] != ETSI014_ENVELOPE_MAGIC {
+        return Err(HwEntropyError::InvalidResponse(
+            "invalid ETSI 014 authenticated transport envelope magic/header".into(),
+        ));
+    }
+    let mut nonce = [0u8; 16];
+    nonce.copy_from_slice(&frame[4..20]);
+    if let Some(exp) = expected_nonce {
+        let mut diff = 0u8;
+        for i in 0..16 {
+            diff |= nonce[i] ^ exp[i];
+        }
+        if diff != 0 {
+            return Err(HwEntropyError::InvalidResponse(
+                "ETSI 014 authenticated transport response nonce mismatch".into(),
+            ));
+        }
+    }
+    let ct_len = u32::from_be_bytes([frame[20], frame[21], frame[22], frame[23]]) as usize;
+    if frame.len() != 24 + ct_len + 32 {
+        return Err(HwEntropyError::InvalidResponse(
+            "ETSI 014 authenticated transport envelope length mismatch".into(),
+        ));
+    }
+    let ct = &frame[24..24 + ct_len];
+    let recv_mac = &frame[24 + ct_len..];
+
+    let mut mac_in = Vec::with_capacity(20 + 32 + 16 + 1 + 8 + ct.len());
+    mac_in.extend_from_slice(b"VRNM_ETSI014_MAC_V1");
+    mac_in.extend_from_slice(key);
+    mac_in.extend_from_slice(&nonce);
+    mac_in.push(dir);
+    mac_in.extend_from_slice(&(ct.len() as u64).to_be_bytes());
+    mac_in.extend_from_slice(ct);
+    let expected_mac = crate::keccak::sha3_256(&mac_in);
+    zeroize_slice(&mut mac_in);
+
+    let mut mac_diff = 0u8;
+    for i in 0..32 {
+        mac_diff |= recv_mac[i] ^ expected_mac[i];
+    }
+    if mac_diff != 0 {
+        return Err(HwEntropyError::InvalidResponse(
+            "ETSI 014 authenticated transport MAC verification failed".into(),
+        ));
+    }
+
+    let mut pt = ct.to_vec();
+    let mut ctr = 0u64;
+    for chunk in pt.chunks_mut(32) {
+        let mut ks_in = Vec::with_capacity(20 + 32 + 16 + 1 + 8);
+        ks_in.extend_from_slice(b"VRNM_ETSI014_ENC_V1");
+        ks_in.extend_from_slice(key);
+        ks_in.extend_from_slice(&nonce);
+        ks_in.push(dir);
+        ks_in.extend_from_slice(&ctr.to_be_bytes());
+        let mut ks = crate::keccak::sha3_256(&ks_in);
+        zeroize_slice(&mut ks_in);
+        for (b, &k) in chunk.iter_mut().zip(ks.iter()) {
+            *b ^= k;
+        }
+        zeroize_slice(&mut ks);
+        ctr += 1;
+    }
+    Ok((nonce, pt))
+}
+
 /// Configuration for [`Etsi014QkdClient`].
-#[derive(Debug, Clone)]
+///
+/// Implements redacted [`fmt::Debug`] (never prints `authenticated_transport_key`) and volatile
+/// zeroization on [`Drop`] (`C-21`).
+#[derive(Clone)]
 pub struct Etsi014Config {
     /// TCP socket address (`host:port`) of the ETSI GS QKD 014 KME server.
     pub kme_addr: String,
@@ -1480,9 +1614,38 @@ pub struct Etsi014Config {
     pub health_config: HealthMonitorConfig,
     /// Network locality policy for HTTP KME links (default: [`Etsi014LinkPolicy::LoopbackOnly`]).
     pub link_policy: Etsi014LinkPolicy,
-    /// Optional authenticated transport key / mTLS tunnel binding required whenever
-    /// `link_policy == PrivateOrLoopback` targets a non-loopback LAN address (M-08).
+    /// Optional authenticated transport key enabling encrypted+MACed `VQKD` framing on the wire;
+    /// strictly required whenever a resolved KME IP is non-loopback (`C-21`, `M-09`).
     pub authenticated_transport_key: Option<[u8; 32]>,
+}
+
+impl fmt::Debug for Etsi014Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Etsi014Config")
+            .field("kme_addr", &self.kme_addr)
+            .field("host_header", &self.host_header)
+            .field("slave_sae_id", &self.slave_sae_id)
+            .field("master_sae_id", &self.master_sae_id)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("read_timeout", &self.read_timeout)
+            .field("write_timeout", &self.write_timeout)
+            .field("max_response_bytes", &self.max_response_bytes)
+            .field("health_config", &self.health_config)
+            .field("link_policy", &self.link_policy)
+            .field(
+                "authenticated_transport_key",
+                &self.authenticated_transport_key.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
+impl Drop for Etsi014Config {
+    fn drop(&mut self) {
+        if let Some(ref mut key) = self.authenticated_transport_key {
+            zeroize_slice(key);
+        }
+    }
 }
 
 impl Etsi014Config {
@@ -1964,6 +2127,16 @@ impl Etsi014QkdClient {
                     self.config.link_policy
                 )));
             }
+            // C-21 & M-09: Reject ANY resolved non-loopback IP (including `"localhost"` resolving
+            // to RFC 1918 under PrivateOrLoopback) unless authenticated encrypted transport is active!
+            if !addr.ip().is_loopback()
+                && self.config.link_policy != Etsi014LinkPolicy::AllowAnyForTesting
+                && self.config.authenticated_transport_key.is_none()
+            {
+                return Err(HwEntropyError::InvalidResponse(format!(
+                    "resolved non-loopback ETSI 014 KME address '{addr}' rejected without authenticated_transport_key (C-21/M-09)"
+                )));
+            }
             match TcpStream::connect_timeout(&addr, self.config.connect_timeout) {
                 Ok(s) => {
                     stream = Some(s);
@@ -2000,32 +2173,52 @@ impl Etsi014QkdClient {
         request.push_str(" HTTP/1.1\r\nHost: ");
         request.push_str(host);
         request.push_str("\r\nAccept: application/json\r\nConnection: close\r\n");
-        if let Some(payload) = body {
+        let mut req_bytes = if let Some(payload) = body {
             request.push_str("Content-Type: application/json\r\nContent-Length: ");
             request.push_str(&payload.len().to_string());
             request.push_str("\r\n\r\n");
-            stream
-                .write_all(request.as_bytes())
-                .map_err(HwEntropyError::from)?;
-            stream.write_all(payload).map_err(HwEntropyError::from)?;
+            let mut full = request.into_bytes();
+            full.extend_from_slice(payload);
+            full
         } else {
             request.push_str("\r\n");
-            stream
-                .write_all(request.as_bytes())
-                .map_err(HwEntropyError::from)?;
+            request.into_bytes()
+        };
+
+        // C-21: Whenever `authenticated_transport_key` is configured, wrap the wire request and
+        // unwrap+authenticate the wire response using the encrypted+MACed `VQKD` transport envelope.
+        let mut req_nonce = [0u8; 16];
+        if let Some(ref key) = self.config.authenticated_transport_key {
+            let mut rng = OsEntropySource;
+            rng.fill_random(&mut req_nonce)
+                .map_err(|e| HwEntropyError::Io(format!("failed generating transport nonce: {e}")))?;
+            let mut framed = wrap_etsi014_transport_frame(key, &req_nonce, ETSI014_DIR_REQ, &req_bytes);
+            zeroize_slice(&mut req_bytes);
+            let write_res = stream.write_all(&framed).map_err(HwEntropyError::from);
+            zeroize_slice(&mut framed);
+            write_res?;
+        } else {
+            let write_res = stream.write_all(&req_bytes).map_err(HwEntropyError::from);
+            zeroize_slice(&mut req_bytes);
+            write_res?;
         }
         stream.flush().map_err(HwEntropyError::from)?;
 
         // Read response under strict byte ceiling to defeat memory-exhaustion KME attacks.
         let limit = self.config.max_response_bytes;
-        let mut raw = Vec::with_capacity(limit.min(4096));
+        let wire_limit = if self.config.authenticated_transport_key.is_some() {
+            limit.saturating_add(56)
+        } else {
+            limit
+        };
+        let mut raw = Vec::with_capacity(wire_limit.min(4096));
         let mut scratch = [0u8; 4096];
         loop {
             match stream.read(&mut scratch) {
                 Ok(0) => break,
                 Ok(n) => {
                     let next_total = raw.len().saturating_add(n);
-                    if next_total > limit {
+                    if next_total > wire_limit {
                         zeroize_slice(&mut scratch);
                         zeroize_slice(&mut raw);
                         return Err(HwEntropyError::ResponseTooLarge {
@@ -2045,8 +2238,20 @@ impl Etsi014QkdClient {
         }
         zeroize_slice(&mut scratch);
 
-        let parsed = parse_http_response(&raw, limit);
+        let parsed = if let Some(ref key) = self.config.authenticated_transport_key {
+            match unwrap_etsi014_transport_frame(key, Some(&req_nonce), ETSI014_DIR_RESP, &raw) {
+                Ok((_, mut decrypted)) => {
+                    let res = parse_http_response(&decrypted, limit);
+                    zeroize_slice(&mut decrypted);
+                    res
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            parse_http_response(&raw, limit)
+        };
         zeroize_slice(&mut raw);
+        zeroize_slice(&mut req_nonce);
         parsed
     }
 }
@@ -3270,5 +3475,89 @@ mod tests {
         assert_eq!(recovered.as_slice(), plaintext);
 
         server.join().expect("mock KME server thread exited cleanly");
+    }
+
+    #[test]
+    fn test_c21_and_m09_etsi014_authenticated_transport_wired_redacted_and_tamper_checked() {
+        let key = [0xA7u8; 32];
+        let cfg = Etsi014Config::new("10.0.0.5:8443", "slave-sae-01", "master-sae-01")
+            .with_link_policy(Etsi014LinkPolicy::PrivateOrLoopback)
+            .with_authenticated_transport_key(key);
+
+        // C-21: Redacted Debug must never leak raw transport key bytes!
+        let dbg = format!("{cfg:?}");
+        assert!(dbg.contains("<redacted>"));
+        assert!(!dbg.contains("167")); // 0xA7 = 167
+
+        // C-21: Live TCP server verifies client sends encrypted+MACed VQKD envelope (NOT plaintext HTTP!)
+        // and rejects MitM-tampered response frames!
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind encrypted mock KME");
+        let addr = listener.local_addr().unwrap().to_string();
+        let srv_key = key;
+        let server = thread::spawn(move || {
+            for attempt in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).unwrap();
+                let wire = &buf[..n];
+                // Must start with VQKD magic and NEVER contain cleartext "GET " or "HTTP/1.1"!
+                assert_eq!(&wire[0..4], b"VQKD");
+                assert!(!wire.windows(4).any(|w| w == b"GET "));
+                assert!(!wire.windows(8).any(|w| w == b"HTTP/1.1"));
+
+                let (nonce, pt) =
+                    unwrap_etsi014_transport_frame(&srv_key, None, ETSI014_DIR_REQ, wire)
+                        .expect("valid encrypted request");
+                let req_str = String::from_utf8(pt).unwrap();
+                assert!(req_str.starts_with("GET /api/v1/keys/slave-sae-01/status HTTP/1.1"));
+
+                let body = r#"{"source_KME_ID":"KME-A","target_KME_ID":"KME-B","master_SAE_ID":"master-sae-01","slave_SAE_ID":"slave-sae-01","key_size":256,"stored_key_count":4,"max_key_count":64,"max_key_per_request":8,"max_key_size":4096,"min_key_size":256,"max_SAE_ID_count":0}"#;
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let mut resp_frame = wrap_etsi014_transport_frame(
+                    &srv_key,
+                    &nonce,
+                    ETSI014_DIR_RESP,
+                    http_resp.as_bytes(),
+                );
+                if attempt == 1 {
+                    // Simulate active LAN MitM flipping 1 ciphertext bit!
+                    resp_frame[25] ^= 0x01;
+                }
+                stream.write_all(&resp_frame).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+
+        let enc_cfg = Etsi014Config::new(&addr, "slave-sae-01", "master-sae-01")
+            .with_link_policy(Etsi014LinkPolicy::PrivateOrLoopback)
+            .with_authenticated_transport_key(key);
+        let client = Etsi014QkdClient::with_config(enc_cfg).unwrap();
+        let status = client.get_status().expect("authenticated VQKD status succeeds");
+        assert_eq!(status.source_kme_id, "KME-A");
+        // Second call hits MitM-tampered ciphertext -> MUST fail MAC verification!
+        let err = client
+            .get_status()
+            .expect_err("tampered VQKD response must fail closed");
+        assert!(matches!(err, HwEntropyError::InvalidResponse(_)));
+        server.join().unwrap();
+
+        // M-09: Non-loopback private IP without authenticated_transport_key is rejected even if
+        // constructed directly bypassing validate().
+        let mut unauth_cfg = Etsi014Config::new("10.0.0.5:8443", "slave-sae-01", "master-sae-01")
+            .with_link_policy(Etsi014LinkPolicy::PrivateOrLoopback);
+        unauth_cfg.authenticated_transport_key = None;
+        let bad_client = Etsi014QkdClient {
+            config: unauth_cfg,
+            monitor: Mutex::new(ContinuousHealthMonitor::new()),
+            total_delivered_bytes: Mutex::new(0),
+        };
+        let err = bad_client
+            .get_status()
+            .expect_err("non-loopback without key must fail");
+        assert!(matches!(err, HwEntropyError::InvalidResponse(_)));
     }
 }

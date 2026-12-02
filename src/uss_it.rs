@@ -69,10 +69,12 @@ const USS_DATA_HEADER_LEN: u64 = 124;
 const USS_SLOT_BURNED: u8 = 0x00;
 const USS_SLOT_ACTIVE: u8 = 0x01;
 
-const USS_WAL_MAGIC: &[u8; 8] = b"VRNMUW02";
+const USS_WAL_MAGIC: &[u8; 8] = b"VRNMUW03";
 const USS_WAL_HEADER_LEN: u64 = 8;
 const USS_WAL_OP_BURN: u8 = 0xC1;
-const USS_WAL_RECORD_LEN: usize = 1 + 8 + 8 + 32; // op + slot_id + !slot_id + SHA3-256 record MAC
+// M-03: op(1) + seq(8) + slot_id(8) + !slot_id(8) + chained SHA3-256 MAC(32) = 57 bytes.
+const USS_WAL_RECORD_BODY_LEN: usize = 1 + 8 + 8 + 8;
+const USS_WAL_RECORD_LEN: usize = USS_WAL_RECORD_BODY_LEN + 32;
 
 const USS_STORE_MAGIC: &[u8; 8] = b"VRNMUV01";
 const USS_STORE_MAGIC_V2: &[u8; 8] = b"VRNMUV02";
@@ -364,9 +366,11 @@ impl UssVerifierShare {
                 max: params.num_verifiers,
             });
         }
-        if required_auth_tier_u8 > 3 {
+        // L-04: USS verifier shares only support unset (0), ItUss (1), or HybridDual (3);
+        // OtsHash (2) is rejected to prevent tier downgrades away from IT-USS.
+        if required_auth_tier_u8 != 0 && required_auth_tier_u8 != 1 && required_auth_tier_u8 != 3 {
             return Err(UssError::InvalidEncoding(format!(
-                "invalid required_auth_tier_u8 {required_auth_tier_u8}"
+                "invalid required_auth_tier_u8 {required_auth_tier_u8} for USS share"
             )));
         }
         if evals.iter().any(|&v| v >= PRIME_P) {
@@ -391,12 +395,18 @@ impl UssVerifierShare {
         }
     }
 
-    /// Tag this share with an explicit required `AuthTier` discriminant (`1..=3`, H-03).
+    /// Tag this share with an explicit required `AuthTier` discriminant (`1` = ItUss or `3` = HybridDual).
+    /// Rejects `OtsHash (2)` and monotonic downgrades from `HybridDual (3)` (`L-04`).
     pub fn set_required_auth_tier_u8(&mut self, tier_u8: u8) -> Result<(), UssError> {
-        if tier_u8 == 0 || tier_u8 > 3 {
+        if tier_u8 != 1 && tier_u8 != 3 {
             return Err(UssError::InvalidEncoding(format!(
-                "invalid required_auth_tier_u8 {tier_u8}"
+                "invalid required_auth_tier_u8 {tier_u8} for USS share (must be 1 or 3)"
             )));
+        }
+        if self.required_auth_tier_u8 == 3 && tier_u8 != 3 {
+            return Err(UssError::InvalidParams(
+                "cannot downgrade pinned HybridDual USS verifier share".into(),
+            ));
         }
         self.required_auth_tier_u8 = tier_u8;
         Ok(())
@@ -731,16 +741,16 @@ impl UssVerifierKeyStore {
         self.required_tiers.get(&account_id).copied()
     }
 
-    /// Pin a required `AuthTier` discriminant (`1..=3`) for `account_id` (H-03).
-    /// Once pinned to `HybridDual` (`3`), downgrading to a weaker tier fails closed.
+    /// Pin a required `AuthTier` discriminant (`1` = ItUss or `3` = HybridDual) for `account_id`.
+    /// Rejects `OtsHash (2)` on USS verifier shares and enforces monotonic `1 -> 3` upgrades only (`L-04`).
     pub fn set_required_auth_tier_u8(
         &mut self,
         account_id: [u8; 32],
         tier_u8: u8,
     ) -> Result<(), UssError> {
-        if tier_u8 == 0 || tier_u8 > 3 {
+        if tier_u8 != 1 && tier_u8 != 3 {
             return Err(UssError::InvalidEncoding(format!(
-                "invalid required_auth_tier_u8 {tier_u8}"
+                "invalid required_auth_tier_u8 {tier_u8} for UssVerifierKeyStore (must be 1 or 3)"
             )));
         }
         if let Some(&existing) = self.required_tiers.get(&account_id)
@@ -1032,10 +1042,15 @@ fn xor_uss_stream(domain: &[u8], enc_key: &[u8; 32], salt: &[u8; 32], tweak: &[u
     }
 }
 
-fn compute_uss_wal_record_mac(wal_mac_key: &[u8; 32], rec_body: &[u8; 17]) -> [u8; 32] {
+fn compute_uss_wal_record_mac(
+    wal_mac_key: &[u8; 32],
+    prev_mac: &[u8; 32],
+    rec_body: &[u8; USS_WAL_RECORD_BODY_LEN],
+) -> [u8; 32] {
     let mut h = crate::keccak::Sha3_256::new();
-    h.update(b"VRNM_USS_WAL_V2");
+    h.update(b"VRNM_USS_WAL_V3");
     h.update(wal_mac_key);
+    h.update(prev_mac);
     h.update(rec_body);
     h.finalize()
 }
@@ -1067,6 +1082,8 @@ pub struct UssWalBook {
     burned: BTreeSet<u64>,
     total_records: u64,
     next_slot_id: u64,
+    wal_seq: u64,
+    last_wal_mac: [u8; 32],
 }
 
 impl Drop for UssWalBook {
@@ -1231,6 +1248,8 @@ impl UssWalBook {
             burned: BTreeSet::new(),
             total_records: 0,
             next_slot_id: 0,
+            wal_seq: 0,
+            last_wal_mac: [0u8; 32],
         };
 
         let mut per_verifier: Vec<Vec<UssVerifierShare>> = (0..params.num_verifiers)
@@ -1394,25 +1413,36 @@ impl UssWalBook {
         let num_wal_recs = wal_body / USS_WAL_RECORD_LEN as u64;
         let mut valid_wal_end = USS_WAL_HEADER_LEN;
         let mut wal_rec = [0u8; USS_WAL_RECORD_LEN];
+        let mut prev_wal_mac = [0u8; 32];
 
         for i in 0..num_wal_recs {
             wal_file.read_exact(&mut wal_rec)?;
             let op = wal_rec[0];
-            let sid = u64::from_be_bytes(wal_rec[1..9].try_into().unwrap());
-            let sid_inv = u64::from_be_bytes(wal_rec[9..17].try_into().unwrap());
-            let body: [u8; 17] = wal_rec[..17].try_into().unwrap();
-            let stored_mac: [u8; 32] = wal_rec[17..49].try_into().unwrap();
-            let expected_mac = compute_uss_wal_record_mac(wal_mac_key_guard.as_bytes(), &body);
+            let seq = u64::from_be_bytes(wal_rec[1..9].try_into().unwrap());
+            let sid = u64::from_be_bytes(wal_rec[9..17].try_into().unwrap());
+            let sid_inv = u64::from_be_bytes(wal_rec[17..25].try_into().unwrap());
+            let body: [u8; USS_WAL_RECORD_BODY_LEN] =
+                wal_rec[..USS_WAL_RECORD_BODY_LEN].try_into().unwrap();
+            let stored_mac: [u8; 32] =
+                wal_rec[USS_WAL_RECORD_BODY_LEN..USS_WAL_RECORD_LEN].try_into().unwrap();
+            let expected_mac =
+                compute_uss_wal_record_mac(wal_mac_key_guard.as_bytes(), &prev_wal_mac, &body);
             if op == USS_WAL_OP_BURN
+                && seq == i
                 && sid_inv == !sid
                 && crate::keccak::ct_eq_32(&expected_mac, &stored_mac)
             {
-                wal_burned.insert(sid);
+                if !wal_burned.insert(sid) {
+                    return Err(UssError::CorruptStorage(format!(
+                        "duplicate burned slot_id {sid} in USS WAL at seq {i}"
+                    )));
+                }
+                prev_wal_mac = stored_mac;
                 valid_wal_end = USS_WAL_HEADER_LEN + (i + 1) * USS_WAL_RECORD_LEN as u64;
             } else {
-                // C-18: NEVER silently truncate a corrupted full-length WAL record!
+                // C-18 / M-03: NEVER silently truncate a corrupted or out-of-sequence WAL record!
                 return Err(UssError::CorruptStorage(format!(
-                    "corrupt full-length USS WAL record at index {i} (refusing to roll back burned slots)"
+                    "corrupt or unchained USS WAL record at index {i} (refusing to roll back burned slots)"
                 )));
             }
         }
@@ -1559,6 +1589,8 @@ impl UssWalBook {
             burned,
             total_records,
             next_slot_id,
+            wal_seq: num_wal_recs,
+            last_wal_mac: prev_wal_mac,
         })
     }
 
@@ -1714,14 +1746,16 @@ impl UssWalBook {
             return Err(UssError::SlotNotFound(slot_id));
         };
 
-        // Step 1: MAC-authenticated WAL burn + fsync FIRST!
+        // Step 1: Chained MAC-authenticated WAL burn + fsync FIRST (M-03)!
         let mut wal_rec = [0u8; USS_WAL_RECORD_LEN];
         wal_rec[0] = USS_WAL_OP_BURN;
-        wal_rec[1..9].copy_from_slice(&slot_id.to_be_bytes());
-        wal_rec[9..17].copy_from_slice(&(!slot_id).to_be_bytes());
-        let body: [u8; 17] = wal_rec[..17].try_into().unwrap();
-        let mac = compute_uss_wal_record_mac(&self.wal_mac_key, &body);
-        wal_rec[17..49].copy_from_slice(&mac);
+        wal_rec[1..9].copy_from_slice(&self.wal_seq.to_be_bytes());
+        wal_rec[9..17].copy_from_slice(&slot_id.to_be_bytes());
+        wal_rec[17..25].copy_from_slice(&(!slot_id).to_be_bytes());
+        let body: [u8; USS_WAL_RECORD_BODY_LEN] =
+            wal_rec[..USS_WAL_RECORD_BODY_LEN].try_into().unwrap();
+        let mac = compute_uss_wal_record_mac(&self.wal_mac_key, &self.last_wal_mac, &body);
+        wal_rec[USS_WAL_RECORD_BODY_LEN..USS_WAL_RECORD_LEN].copy_from_slice(&mac);
         // M-01: Restore WAL length on partial write/fsync failure so fixed-stride records never misalign.
         let prev_wal_len = self.wal_file.metadata()?.len();
         let wal_res = (|| -> io::Result<()> {
@@ -1735,6 +1769,10 @@ impl UssWalBook {
             let _ = self.wal_file.sync_all();
             return Err(e.into());
         }
+        self.wal_seq = self.wal_seq.checked_add(1).ok_or_else(|| {
+            UssError::CorruptStorage("USS WAL sequence counter overflow".into())
+        })?;
+        self.last_wal_mac = mac;
 
         // Immediately retire from RAM before wiping disk.
         self.slot_offsets.remove(&slot_id);
@@ -1976,7 +2014,7 @@ mod tests {
         cleanup_book(&path);
 
         let params = UssParams::full_dishonest_majority(4).unwrap();
-        let (shares, wal_mac_key) = {
+        let (shares, wal_mac_key, last_wal_mac, wal_seq) = {
             let (mut book, per_v) = UssWalBook::create_offline(&path, params, 3).expect("create");
             assert_eq!(book.remaining(), 3);
 
@@ -1994,21 +2032,23 @@ mod tests {
             }
             assert!(book.is_burned(0));
             assert_eq!(book.remaining(), 2);
-            (per_v, book.wal_mac_key)
+            (per_v, book.wal_mac_key, book.last_wal_mac, book.wal_seq)
         };
 
         // Simulate crash AFTER authenticated WAL burn record for slot 1 was fsynced BEFORE
-        // disk slot 1 was wiped, plus torn partial trailing garbage bytes (< 49B) in WAL!
+        // disk slot 1 was wiped, plus torn partial trailing garbage bytes (< 57B) in WAL!
         {
             let wal_path = UssWalBook::wal_path_for(&path);
             let mut wf = OpenOptions::new().append(true).open(&wal_path).unwrap();
             let mut rec = [0u8; USS_WAL_RECORD_LEN];
             rec[0] = USS_WAL_OP_BURN;
-            rec[1..9].copy_from_slice(&1u64.to_be_bytes());
-            rec[9..17].copy_from_slice(&(!1u64).to_be_bytes());
-            let body: [u8; 17] = rec[..17].try_into().unwrap();
-            let mac = compute_uss_wal_record_mac(&wal_mac_key, &body);
-            rec[17..49].copy_from_slice(&mac);
+            rec[1..9].copy_from_slice(&wal_seq.to_be_bytes());
+            rec[9..17].copy_from_slice(&1u64.to_be_bytes());
+            rec[17..25].copy_from_slice(&(!1u64).to_be_bytes());
+            let body: [u8; USS_WAL_RECORD_BODY_LEN] =
+                rec[..USS_WAL_RECORD_BODY_LEN].try_into().unwrap();
+            let mac = compute_uss_wal_record_mac(&wal_mac_key, &last_wal_mac, &body);
+            rec[USS_WAL_RECORD_BODY_LEN..USS_WAL_RECORD_LEN].copy_from_slice(&mac);
             wf.write_all(&rec).unwrap();
             wf.write_all(&[0xDE, 0xAD, 0xBE]).unwrap(); // strictly partial torn tail
             wf.sync_all().unwrap();
@@ -2082,15 +2122,17 @@ mod tests {
             let (enc_k, _) = crate::ots_wal::derive_keystore_keys(Some(pw), &salt, 500);
             xor_uss_stream(b"VRNM_USS_WMK_V2", &enc_k, &salt, &[], &mut wmk);
 
-            // Append authenticated WAL burn record for slot 0.
+            // Append authenticated chained WAL burn record for slot 0 (seq 0, prev_mac = [0; 32]).
             let mut wf = OpenOptions::new().append(true).open(&wal_path).unwrap();
             let mut rec = [0u8; USS_WAL_RECORD_LEN];
             rec[0] = USS_WAL_OP_BURN;
             rec[1..9].copy_from_slice(&0u64.to_be_bytes());
-            rec[9..17].copy_from_slice(&(!0u64).to_be_bytes());
-            let body: [u8; 17] = rec[..17].try_into().unwrap();
-            let mac = compute_uss_wal_record_mac(&wmk, &body);
-            rec[17..49].copy_from_slice(&mac);
+            rec[9..17].copy_from_slice(&0u64.to_be_bytes());
+            rec[17..25].copy_from_slice(&(!0u64).to_be_bytes());
+            let body: [u8; USS_WAL_RECORD_BODY_LEN] =
+                rec[..USS_WAL_RECORD_BODY_LEN].try_into().unwrap();
+            let mac = compute_uss_wal_record_mac(&wmk, &[0u8; 32], &body);
+            rec[USS_WAL_RECORD_BODY_LEN..USS_WAL_RECORD_LEN].copy_from_slice(&mac);
             wf.write_all(&rec).unwrap();
             wf.sync_all().unwrap();
 
@@ -2130,5 +2172,59 @@ mod tests {
         assert!(!split_vulnerable.is_consensus_transferable(1));
         let safe_transferable = UssParams::new(4, 1).unwrap();
         assert!(safe_transferable.is_consensus_transferable(1));
+
+        // L-04 regression: OtsHash (2) is rejected on USS verifier shares and stores, and only
+        // monotonic ItUss (1) -> HybridDual (3) upgrades are permitted.
+        let mut s_tier = share.clone();
+        assert!(s_tier.set_required_auth_tier_u8(2).is_err());
+        s_tier.set_required_auth_tier_u8(1).unwrap();
+        s_tier.set_required_auth_tier_u8(3).unwrap();
+        assert!(s_tier.set_required_auth_tier_u8(1).is_err());
+        let mut store = UssVerifierKeyStore::new(1).unwrap();
+        let acct = [0x42u8; 32];
+        assert!(store.set_required_auth_tier_u8(acct, 2).is_err());
+        store.set_required_auth_tier_u8(acct, 1).unwrap();
+        assert!(store.set_required_auth_tier_u8(acct, 2).is_err());
+        store.set_required_auth_tier_u8(acct, 3).unwrap();
+        assert!(store.set_required_auth_tier_u8(acct, 1).is_err());
+    }
+
+    #[test]
+    fn test_m03_uss_wal_excision_and_duplicate_record_rejected() {
+        let path = temp_path("m03_uss_wal_chain");
+        cleanup_book(&path);
+        let params = UssParams::new(4, 1).unwrap();
+        {
+            let (mut book, _) = UssWalBook::create_offline(&path, params, 3).unwrap();
+            let m0 = UssMessageLimbs::pack_bytes_injective(b"m0").unwrap();
+            let m1 = UssMessageLimbs::pack_bytes_injective(b"m1").unwrap();
+            book.sign_next_crash_safe(&m0).unwrap();
+            book.sign_next_crash_safe(&m1).unwrap();
+        }
+        let wal_path = UssWalBook::wal_path_for(&path);
+        let orig_wal = fs::read(&wal_path).unwrap();
+        assert_eq!(orig_wal.len(), USS_WAL_HEADER_LEN as usize + 2 * USS_WAL_RECORD_LEN);
+
+        // Overwrite record 1 with a copy of record 0 (duplicate slot_id + broken seq/MAC chain).
+        let mut dup_wal = orig_wal.clone();
+        let rec0 = orig_wal[8..8 + USS_WAL_RECORD_LEN].to_vec();
+        dup_wal[8 + USS_WAL_RECORD_LEN..8 + 2 * USS_WAL_RECORD_LEN].copy_from_slice(&rec0);
+        fs::write(&wal_path, &dup_wal).unwrap();
+        assert!(matches!(
+            UssWalBook::open(&path),
+            Err(UssError::CorruptStorage(_))
+        ));
+
+        // Delete record 0 leaving only record 1 (seq=1 at index 0 + broken prev_mac).
+        let mut excised = Vec::new();
+        excised.extend_from_slice(&orig_wal[..8]);
+        excised.extend_from_slice(&orig_wal[8 + USS_WAL_RECORD_LEN..]);
+        fs::write(&wal_path, &excised).unwrap();
+        assert!(matches!(
+            UssWalBook::open(&path),
+            Err(UssError::CorruptStorage(_))
+        ));
+
+        cleanup_book(&path);
     }
 }

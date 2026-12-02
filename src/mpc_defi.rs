@@ -24,6 +24,7 @@ use std::collections::HashSet;
 use std::fmt;
 
 use crate::field::{add_mod, mul_mod, random_nonzero_field_elem, zeroize_u128};
+use crate::keccak::Sha3_256;
 use crate::privacy_mpc::{
     BeaverPool, DEFAULT_NUM_VALIDATORS, DEFAULT_THRESHOLD, LagrangeCache, MpcError, mpc_add,
     mpc_add_const, mpc_mul, mpc_scale, mpc_sub, mpc_sub_const, proactive_refresh_epoch_batch,
@@ -73,6 +74,10 @@ pub enum MpcDefiError {
     InvalidBallot(&'static str),
     /// Voter has already cast a ballot in this ballot box.
     DuplicateVoter { voter_id: u64 },
+    /// Swap request nonce or witness share nullifier was already executed (H-17).
+    SwapReplayDetected { swap_nonce: u64 },
+    /// Swap request expired before the pool's current PSS epoch (H-17).
+    SwapExpired { current_epoch: u64, expiry_epoch: u64 },
 }
 
 impl From<MpcError> for MpcDefiError {
@@ -103,6 +108,16 @@ impl fmt::Display for MpcDefiError {
             MpcDefiError::DuplicateVoter { voter_id } => {
                 write!(f, "duplicate voter ID in ballot box: {voter_id}")
             }
+            MpcDefiError::SwapReplayDetected { swap_nonce } => {
+                write!(f, "dark-pool AMM swap replay detected (nonce {swap_nonce})")
+            }
+            MpcDefiError::SwapExpired {
+                current_epoch,
+                expiry_epoch,
+            } => write!(
+                f,
+                "dark-pool AMM swap expired: current epoch {current_epoch} > expiry_epoch {expiry_epoch}"
+            ),
         }
     }
 }
@@ -339,6 +354,12 @@ pub struct ConfidentialSwapRequest {
     /// `surplus = (10_000 * new_a - fee_bps * dx_a) * (10_000 * new_b - fee_bps * dx_b)
     ///            - 10_000^2 * old_a * old_b >= 0`.
     pub surplus_bits: Vec<Vec<u128>>,
+    /// Unique non-zero swap nonce for replay protection across swaps and PSS epochs (H-17).
+    pub swap_nonce: u64,
+    /// Maximum AMM PSS epoch at which this swap request may execute (H-17).
+    pub expiry_epoch: u64,
+    /// Shamir shares binding `swap_nonce` into the blinded RLC zero-check (H-17).
+    pub swap_nonce_shares: Vec<u128>,
 }
 
 impl fmt::Debug for ConfidentialSwapRequest {
@@ -347,6 +368,8 @@ impl fmt::Debug for ConfidentialSwapRequest {
             .field("validators", &self.direction_bit.len())
             .field("bit_width", &self.amount_out_bits.len())
             .field("surplus_bits", &self.surplus_bits.len())
+            .field("swap_nonce", &self.swap_nonce)
+            .field("expiry_epoch", &self.expiry_epoch)
             .field("shares", &"<redacted>")
             .finish()
     }
@@ -379,6 +402,7 @@ impl Drop for ConfidentialSwapRequest {
         for row in &mut self.surplus_bits {
             zeroize_u128_slice(row);
         }
+        zeroize_u128_slice(&mut self.swap_nonce_shares);
     }
 }
 
@@ -547,6 +571,9 @@ impl ConfidentialSwapRequest {
         zeroize_u128(&mut surplus);
         zeroize_u128(&mut slippage_excess);
 
+        let swap_nonce = (random_nonzero_field_elem() as u64) | 1;
+        let swap_nonce_shares = split_secret(swap_nonce as u128, threshold, num_validators)?;
+
         Ok(Self {
             direction_bit: direction_bit_shares,
             amount_in: amount_in_shares,
@@ -559,7 +586,62 @@ impl ConfidentialSwapRequest {
             new_reserve_a_minus_1_bits,
             new_reserve_b_minus_1_bits,
             surplus_bits,
+            swap_nonce,
+            expiry_epoch: u64::MAX,
+            swap_nonce_shares,
         })
+    }
+
+    /// Bind an explicit non-zero `swap_nonce` and `expiry_epoch` to this swap request (H-17).
+    pub fn with_replay_guard(
+        mut self,
+        swap_nonce: u64,
+        expiry_epoch: u64,
+        threshold: usize,
+        num_validators: usize,
+    ) -> Result<Self, MpcDefiError> {
+        if swap_nonce == 0 {
+            return Err(MpcDefiError::InvalidParameters(
+                "swap_nonce must be non-zero",
+            ));
+        }
+        self.swap_nonce = swap_nonce;
+        self.expiry_epoch = expiry_epoch;
+        zeroize_u128_slice(&mut self.swap_nonce_shares);
+        self.swap_nonce_shares = split_secret(swap_nonce as u128, threshold, num_validators)?;
+        Ok(self)
+    }
+
+    /// Canonical SHA3-256 nullifier over the witness shares of this swap request (H-17).
+    /// Prevents replaying a captured share payload even if `swap_nonce` is mutated.
+    pub fn request_nullifier(&self) -> [u8; 32] {
+        let mut h = Sha3_256::new();
+        h.update(b"VRNM_AMM_SWAP_NULLIFIER_V1");
+        let feed_vec = |h: &mut Sha3_256, v: &[u128]| {
+            h.update(&(v.len() as u64).to_le_bytes());
+            for &x in v {
+                h.update(&x.to_le_bytes());
+            }
+        };
+        feed_vec(&mut h, &self.direction_bit);
+        feed_vec(&mut h, &self.amount_in);
+        feed_vec(&mut h, &self.amount_out);
+        feed_vec(&mut h, &self.min_amount_out);
+        for grp in [
+            &self.amount_in_minus_1_bits,
+            &self.amount_out_bits,
+            &self.min_amount_out_bits,
+            &self.slippage_excess_bits,
+            &self.new_reserve_a_minus_1_bits,
+            &self.new_reserve_b_minus_1_bits,
+            &self.surplus_bits,
+        ] {
+            h.update(&(grp.len() as u64).to_le_bytes());
+            for row in grp {
+                feed_vec(&mut h, row);
+            }
+        }
+        h.finalize()
     }
 }
 
@@ -576,6 +658,10 @@ pub struct ConfidentialDarkPoolAmm {
     bit_width: usize,
     pss_epoch: u64,
     swaps_executed: u64,
+    /// Executed swap nonces (H-17 anti-replay across swaps and PSS epochs).
+    seen_swap_nonces: HashSet<u64>,
+    /// Executed witness share nullifiers (H-17 anti-replay even under nonce mutation).
+    seen_request_digests: HashSet<[u8; 32]>,
 }
 
 impl fmt::Debug for ConfidentialDarkPoolAmm {
@@ -626,6 +712,13 @@ impl ConfidentialDarkPoolAmm {
             ));
         }
 
+        // C-17: Enforce 2 <= threshold < num_validators (reject plaintext t=1 and zero-parity t=n).
+        if threshold < 2 || threshold >= num_validators {
+            return Err(MpcDefiError::InvalidParameters(
+                "require 2 <= threshold < num_validators for secret sharing and Lagrange parity verification",
+            ));
+        }
+
         let cache = LagrangeCache::new(threshold, num_validators)?;
         let reserve_a = split_secret(initial_a, threshold, num_validators)?;
         let reserve_b = split_secret(initial_b, threshold, num_validators)?;
@@ -638,6 +731,8 @@ impl ConfidentialDarkPoolAmm {
             bit_width,
             pss_epoch: 1,
             swaps_executed: 0,
+            seen_swap_nonces: HashSet::new(),
+            seen_request_digests: HashSet::new(),
         })
     }
 
@@ -798,6 +893,31 @@ impl ConfidentialDarkPoolAmm {
         req: &ConfidentialSwapRequest,
         pool: &mut BeaverPool,
     ) -> Result<(), MpcDefiError> {
+        // H-17: Reject zero nonce, expired swaps, replayed swap nonces, and replayed share
+        // payloads BEFORE verifying shares or consuming ANY Beaver triples.
+        if req.swap_nonce == 0 {
+            return Err(MpcDefiError::InvalidParameters(
+                "swap_nonce must be non-zero",
+            ));
+        }
+        if self.pss_epoch > req.expiry_epoch {
+            return Err(MpcDefiError::SwapExpired {
+                current_epoch: self.pss_epoch,
+                expiry_epoch: req.expiry_epoch,
+            });
+        }
+        if self.seen_swap_nonces.contains(&req.swap_nonce) {
+            return Err(MpcDefiError::SwapReplayDetected {
+                swap_nonce: req.swap_nonce,
+            });
+        }
+        let req_nullifier = req.request_nullifier();
+        if self.seen_request_digests.contains(&req_nullifier) {
+            return Err(MpcDefiError::SwapReplayDetected {
+                swap_nonce: req.swap_nonce,
+            });
+        }
+
         // H-19: Strictly verify BeaverPool committee & threshold match this AMM before consuming triples!
         if pool.threshold() != self.cache.threshold()
             || pool.num_validators() != self.cache.num_validators()
@@ -829,6 +949,7 @@ impl ConfidentialDarkPoolAmm {
         self.cache.verify_shares(&req.amount_in)?;
         self.cache.verify_shares(&req.amount_out)?;
         self.cache.verify_shares(&req.min_amount_out)?;
+        self.cache.verify_shares(&req.swap_nonce_shares)?;
         for bits in [
             &req.amount_in_minus_1_bits,
             &req.amount_out_bits,
@@ -961,8 +1082,12 @@ impl ConfidentialDarkPoolAmm {
 
         let k_diff = ZeroizeVec(mpc_sub(&new_k_scaled.0, &old_k_scaled.0)?);
         zero_checks.0.push(mpc_sub(&k_diff.0, &surplus_from_bits.0)?);
+        // Bind `swap_nonce_shares` to plaintext `req.swap_nonce` inside the blinded RLC (H-17).
+        zero_checks
+            .0
+            .push(mpc_sub_const(&req.swap_nonce_shares, req.swap_nonce as u128)?);
 
-        // 7. Single blinded Schwartz–Zippel RLC verification across ALL constraints.
+        // 7. Single blinded Schwartz-Zippel RLC verification across ALL constraints.
         //    If this fails, we return Err before touching `self.reserve_a` / `self.reserve_b`
         //    (100% atomic rollback).
         verify_zero_checks_blinded_rlc(
@@ -974,11 +1099,13 @@ impl ConfidentialDarkPoolAmm {
             ),
         )?;
 
-        // 8. Atomic commit (zeroize old reserves immediately).
+        // 8. Atomic commit (zeroize old reserves immediately) and record replay nullifiers (H-17).
         let mut old_a = std::mem::replace(&mut self.reserve_a, std::mem::take(&mut new_a.0));
         let mut old_b = std::mem::replace(&mut self.reserve_b, std::mem::take(&mut new_b.0));
         zeroize_u128_slice(&mut old_a);
         zeroize_u128_slice(&mut old_b);
+        self.seen_swap_nonces.insert(req.swap_nonce);
+        self.seen_request_digests.insert(req_nullifier);
         self.swaps_executed += 1;
 
         Ok(())
@@ -1121,6 +1248,12 @@ impl ConfidentialSealedBidAuction {
         if bit_width == 0 || bit_width > MAX_AUCTION_BIT_WIDTH {
             return Err(MpcDefiError::InvalidParameters(
                 "auction bit_width must be in 1..=MAX_AUCTION_BIT_WIDTH",
+            ));
+        }
+        // C-17: Enforce 2 <= threshold < num_validators (reject plaintext t=1 and zero-parity t=n).
+        if threshold < 2 || threshold >= num_validators {
+            return Err(MpcDefiError::InvalidParameters(
+                "require 2 <= threshold < num_validators for secret sharing and Lagrange parity verification",
             ));
         }
         let cache = LagrangeCache::new(threshold, num_validators)?;
@@ -1598,6 +1731,12 @@ impl ConfidentialBallotBox {
                 "num_options must be in 2..=MAX_BALLOT_OPTIONS",
             ));
         }
+        // C-17: Enforce 2 <= threshold < num_validators (reject plaintext t=1 and zero-parity t=n).
+        if threshold < 2 || threshold >= num_validators {
+            return Err(MpcDefiError::InvalidParameters(
+                "require 2 <= threshold < num_validators for secret sharing and Lagrange parity verification",
+            ));
+        }
         let cache = LagrangeCache::new(threshold, num_validators)?;
         let mut tally_shares = Vec::with_capacity(num_options);
         for _ in 0..num_options {
@@ -1960,12 +2099,13 @@ mod tests {
         assert!(dbg_req.contains("<redacted>"));
         assert!(!dbg_req.contains("50000"));
 
-        // Information-theoretic secrecy: < t = 2 colluding validators see identical distributions
+        // Information-theoretic secrecy: < t colluding validators see identical distributions
         // for direction_bit = 0 or 1 and for ANY arbitrary fake amount_in.
-        assert_perfect_secrecy_below_threshold(&swap_ab.direction_bit, 3, 1);
-        assert_perfect_secrecy_below_threshold(&swap_ab.direction_bit, 3, 0);
-        assert_perfect_secrecy_below_threshold(&swap_ab.amount_in, 3, 999_999_999);
-        assert_perfect_secrecy_below_threshold(amm.reserve_a_shares(), 3, 42);
+        let t = amm.cache().threshold();
+        assert_perfect_secrecy_below_threshold(&swap_ab.direction_bit, t, 1);
+        assert_perfect_secrecy_below_threshold(&swap_ab.direction_bit, t, 0);
+        assert_perfect_secrecy_below_threshold(&swap_ab.amount_in, t, 999_999_999);
+        assert_perfect_secrecy_below_threshold(amm.reserve_a_shares(), t, 42);
 
         amm.execute_swap(&swap_ab, &mut pool).unwrap();
         let (ra1, rb1) = amm.reconstruct_reserves().unwrap();
@@ -2006,7 +2146,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_perfect_secrecy_below_threshold(&swap_ba.direction_bit, 3, 0);
+        assert_perfect_secrecy_below_threshold(&swap_ba.direction_bit, t, 0);
         amm.execute_swap(&swap_ba, &mut pool).unwrap();
 
         let (ra2, rb2) = amm.reconstruct_reserves().unwrap();
@@ -2020,7 +2160,9 @@ mod tests {
     fn test_dark_pool_amm_rejects_underpaid_swap_pool_drain_and_bad_direction_atomically() {
         let init_a = 100_000u128;
         let init_b = 100_000u128;
-        let mut amm = ConfidentialDarkPoolAmm::new(init_a, init_b, 30, 24, 3, 4).unwrap();
+        let mut amm =
+            ConfidentialDarkPoolAmm::new(init_a, init_b, 30, 24, DEFAULT_THRESHOLD, DEFAULT_NUM_VALIDATORS)
+                .unwrap();
         let mut pool = BeaverPool::new_3_of_4(amm.triples_per_swap() * 6);
         let t = amm.cache().threshold();
         let n = amm.cache().num_validators();
@@ -2052,6 +2194,9 @@ mod tests {
             new_reserve_a_minus_1_bits: split_bits(init_a + 10_000 - 1, 24, t, n).unwrap(),
             new_reserve_b_minus_1_bits: split_bits(init_b - cheated_out - 1, 24, t, n).unwrap(),
             surplus_bits: split_bits(0, amm.surplus_bit_width(), t, n).unwrap(),
+            swap_nonce: 101,
+            expiry_epoch: u64::MAX,
+            swap_nonce_shares: split_secret(101, t, n).unwrap(),
         };
         assert!(matches!(
             amm.execute_swap(&underpaid, &mut pool),
@@ -2073,6 +2218,9 @@ mod tests {
             new_reserve_a_minus_1_bits: split_bits(init_a + 10_000 - 1, 24, t, n).unwrap(),
             new_reserve_b_minus_1_bits: split_bits(0, 24, t, n).unwrap(),
             surplus_bits: split_bits(0, amm.surplus_bit_width(), t, n).unwrap(),
+            swap_nonce: 102,
+            expiry_epoch: u64::MAX,
+            swap_nonce_shares: split_secret(102, t, n).unwrap(),
         };
         assert!(matches!(
             amm.execute_swap(&drain_req, &mut pool),
@@ -2129,14 +2277,16 @@ mod tests {
             (404, 6_800), // second-highest
             (505, 6_800), // tied second-highest
         ];
+        let t = DEFAULT_THRESHOLD;
+        let n = DEFAULT_NUM_VALIDATORS;
 
         // --- Mode 1: First-Price Auction ---
         let mut fp_auction =
-            ConfidentialSealedBidAuction::new(AuctionMode::FirstPrice, 20, 3, 4).unwrap();
+            ConfidentialSealedBidAuction::new(AuctionMode::FirstPrice, 20, t, n).unwrap();
         let mut pool = BeaverPool::new_3_of_4(4_000);
 
         for &(bidder_id, amount) in &bids_spec {
-            let bid = ConfidentialBid::build_honest(bidder_id, amount, 20, 3, 4).unwrap();
+            let bid = ConfidentialBid::build_honest(bidder_id, amount, 20, t, n).unwrap();
             let dbg_bid = format!("{bid:?}");
             assert!(dbg_bid.contains("<redacted>"));
             assert!(!dbg_bid.contains(&amount.to_string()));
@@ -2145,7 +2295,7 @@ mod tests {
         // Verify < t secrecy on a stored losing bid before settlement.
         assert_perfect_secrecy_below_threshold(
             fp_auction.bid_amount_shares(0).unwrap(),
-            3,
+            t,
             777_777,
         );
         // Verify PSS refresh preserves auction correctness.
@@ -2171,9 +2321,9 @@ mod tests {
 
         // --- Mode 2: Vickrey Second-Price Auction ---
         let mut vickrey =
-            ConfidentialSealedBidAuction::new(AuctionMode::VickreySecondPrice, 20, 3, 4).unwrap();
+            ConfidentialSealedBidAuction::new(AuctionMode::VickreySecondPrice, 20, t, n).unwrap();
         for &(bidder_id, amount) in &bids_spec {
-            let bid = ConfidentialBid::build_honest(bidder_id, amount, 20, 3, 4).unwrap();
+            let bid = ConfidentialBid::build_honest(bidder_id, amount, 20, t, n).unwrap();
             vickrey.submit_bid(bid, &mut pool).unwrap();
         }
         let v_res = vickrey.settle(&mut pool).unwrap();
@@ -2190,10 +2340,10 @@ mod tests {
 
         // --- Vickrey Tie Case: two equal top bids -> earliest bidder wins & pays top bid ---
         let mut tie_auction =
-            ConfidentialSealedBidAuction::new(AuctionMode::VickreySecondPrice, 16, 3, 4).unwrap();
-        let b1 = ConfidentialBid::build_honest(11, 500, 16, 3, 4).unwrap();
-        let b2 = ConfidentialBid::build_honest(22, 500, 16, 3, 4).unwrap();
-        let b3 = ConfidentialBid::build_honest(33, 250, 16, 3, 4).unwrap();
+            ConfidentialSealedBidAuction::new(AuctionMode::VickreySecondPrice, 16, t, n).unwrap();
+        let b1 = ConfidentialBid::build_honest(11, 500, 16, t, n).unwrap();
+        let b2 = ConfidentialBid::build_honest(22, 500, 16, t, n).unwrap();
+        let b3 = ConfidentialBid::build_honest(33, 250, 16, t, n).unwrap();
         tie_auction.submit_bid(b1, &mut pool).unwrap();
         tie_auction.submit_bid(b2, &mut pool).unwrap();
         tie_auction.submit_bid(b3, &mut pool).unwrap();
@@ -2204,16 +2354,18 @@ mod tests {
 
     #[test]
     fn test_sealed_bid_auction_rejects_out_of_range_forged_bid() {
+        let t = DEFAULT_THRESHOLD;
+        let n = DEFAULT_NUM_VALIDATORS;
         let mut auction =
-            ConfidentialSealedBidAuction::new(AuctionMode::VickreySecondPrice, 16, 3, 4).unwrap();
+            ConfidentialSealedBidAuction::new(AuctionMode::VickreySecondPrice, 16, t, n).unwrap();
         let mut pool = BeaverPool::new_3_of_4(1_000);
 
         // Forge 1: Claim amount = 2^16 + 50 (out of 16-bit range!) with valid 16-bit decomposition
         // of 50 -> `amount - compose(bits) != 0`.
         let forged_overflow = ConfidentialBid {
             bidder_id: 901,
-            amount: split_secret((1u128 << 16) + 50, 3, 4).unwrap(),
-            amount_bits: split_bits(50, 16, 3, 4).unwrap(),
+            amount: split_secret((1u128 << 16) + 50, t, n).unwrap(),
+            amount_bits: split_bits(50, 16, t, n).unwrap(),
         };
         assert!(matches!(
             auction.submit_bid(forged_overflow, &mut pool),
@@ -2223,11 +2375,11 @@ mod tests {
 
         // Forge 2: Non-binary bit (`bit_15 = 3`) attempting to inflate bid above 2^16 - 1
         // while keeping `amount == sum 2^k b_k`!
-        let mut forged_non_binary_bits = split_bits(0, 16, 3, 4).unwrap();
-        forged_non_binary_bits[15] = split_secret(3, 3, 4).unwrap();
+        let mut forged_non_binary_bits = split_bits(0, 16, t, n).unwrap();
+        forged_non_binary_bits[15] = split_secret(3, t, n).unwrap();
         let forged_non_binary = ConfidentialBid {
             bidder_id: 902,
-            amount: split_secret(3u128 << 15, 3, 4).unwrap(),
+            amount: split_secret(3u128 << 15, t, n).unwrap(),
             amount_bits: forged_non_binary_bits,
         };
         assert!(matches!(
@@ -2239,8 +2391,8 @@ mod tests {
         // Forge 3: Negative field element (`PRIME_P - 1`) disguised as a bid.
         let forged_negative = ConfidentialBid {
             bidder_id: 903,
-            amount: split_secret(PRIME_P - 1, 3, 4).unwrap(),
-            amount_bits: split_bits(0, 16, 3, 4).unwrap(),
+            amount: split_secret(PRIME_P - 1, t, n).unwrap(),
+            amount_bits: split_bits(0, 16, t, n).unwrap(),
         };
         assert!(matches!(
             auction.submit_bid(forged_negative, &mut pool),
@@ -2249,11 +2401,11 @@ mod tests {
         assert_eq!(auction.num_bids(), 0);
 
         // Honest bid after rejections succeeds cleanly, and duplicate bidder is rejected.
-        let honest = ConfidentialBid::build_honest(77, 1_234, 16, 3, 4).unwrap();
+        let honest = ConfidentialBid::build_honest(77, 1_234, 16, t, n).unwrap();
         auction.submit_bid(honest, &mut pool).unwrap();
         assert_eq!(auction.num_bids(), 1);
 
-        let dup = ConfidentialBid::build_honest(77, 2_000, 16, 3, 4).unwrap();
+        let dup = ConfidentialBid::build_honest(77, 2_000, 16, t, n).unwrap();
         assert_eq!(
             auction.submit_bid(dup, &mut pool),
             Err(MpcDefiError::DuplicateBidder { bidder_id: 77 })
@@ -2262,6 +2414,8 @@ mod tests {
 
     #[test]
     fn test_confidential_ballot_box_tallies_honest_votes_and_rejects_double_or_negative_vote() {
+        let t = DEFAULT_THRESHOLD;
+        let n = DEFAULT_NUM_VALIDATORS;
         let mut box_main = ConfidentialBallotBox::new_default(4, 5).unwrap();
         let mut pool = BeaverPool::new_3_of_4(500);
 
@@ -2269,11 +2423,11 @@ mod tests {
         // option 3 gets 0 votes.
         let votes = [(1u64, 1usize), (2, 0), (3, 1), (4, 2), (5, 1)];
         for &(voter_id, opt) in &votes {
-            let ballot = ConfidentialBallot::build_honest(voter_id, opt, 4, 3, 4).unwrap();
+            let ballot = ConfidentialBallot::build_honest(voter_id, opt, 4, t, n).unwrap();
             let dbg_ballot = format!("{ballot:?}");
             assert!(dbg_ballot.contains("<redacted>"));
             // Verify < t secrecy on every option share of each ballot.
-            assert_perfect_secrecy_below_threshold(&ballot.option_shares[opt], 3, 0);
+            assert_perfect_secrecy_below_threshold(&ballot.option_shares[opt], t, 0);
             box_main.cast_ballot(&ballot, &mut pool).unwrap();
         }
 
@@ -2282,10 +2436,10 @@ mod tests {
             voter_id: 90,
             weight: 1,
             option_shares: vec![
-                split_secret(1, 3, 4).unwrap(),
-                split_secret(1, 3, 4).unwrap(),
-                split_secret(0, 3, 4).unwrap(),
-                split_secret(0, 3, 4).unwrap(),
+                split_secret(1, t, n).unwrap(),
+                split_secret(1, t, n).unwrap(),
+                split_secret(0, t, n).unwrap(),
+                split_secret(0, t, n).unwrap(),
             ],
         };
         assert!(matches!(
@@ -2299,10 +2453,10 @@ mod tests {
             voter_id: 91,
             weight: 1,
             option_shares: vec![
-                split_secret(2, 3, 4).unwrap(),
-                split_secret(PRIME_P - 1, 3, 4).unwrap(),
-                split_secret(0, 3, 4).unwrap(),
-                split_secret(0, 3, 4).unwrap(),
+                split_secret(2, t, n).unwrap(),
+                split_secret(PRIME_P - 1, t, n).unwrap(),
+                split_secret(0, t, n).unwrap(),
+                split_secret(0, t, n).unwrap(),
             ],
         };
         assert!(matches!(
@@ -2315,10 +2469,10 @@ mod tests {
             voter_id: 92,
             weight: 1,
             option_shares: vec![
-                split_secret(0, 3, 4).unwrap(),
-                split_secret(0, 3, 4).unwrap(),
-                split_secret(0, 3, 4).unwrap(),
-                split_secret(0, 3, 4).unwrap(),
+                split_secret(0, t, n).unwrap(),
+                split_secret(0, t, n).unwrap(),
+                split_secret(0, t, n).unwrap(),
+                split_secret(0, t, n).unwrap(),
             ],
         };
         assert!(matches!(
@@ -2327,7 +2481,7 @@ mod tests {
         ));
 
         // Attack 4: Duplicate voter ID.
-        let dup_voter = ConfidentialBallot::build_honest(1, 3, 4, 3, 4).unwrap();
+        let dup_voter = ConfidentialBallot::build_honest(1, 3, 4, t, n).unwrap();
         assert_eq!(
             box_main.cast_ballot(&dup_voter, &mut pool),
             Err(MpcDefiError::DuplicateVoter { voter_id: 1 })
@@ -2339,7 +2493,7 @@ mod tests {
 
         // Demonstrate 0-Beaver-triple linear merging of a weighted shard box!
         let mut box_shard = ConfidentialBallotBox::new_default(4, 5).unwrap();
-        let weighted_ballot = ConfidentialBallot::build_weighted(6, 2, 1, 4, 3, 4).unwrap();
+        let weighted_ballot = ConfidentialBallot::build_weighted(6, 2, 1, 4, t, n).unwrap();
         box_shard.cast_ballot(&weighted_ballot, &mut pool).unwrap();
 
         let triples_before_linear_merge = pool.len();
@@ -2362,10 +2516,12 @@ mod tests {
 
     #[test]
     fn test_r5_h19_beaver_pool_threshold_mismatch_rejected_across_all_defi_contracts() {
-        // Under-threshold (2, 4) BeaverPool MUST be rejected by (3, 4) AMM, Auction, and BallotBox
-        // BEFORE consuming any triples!
-        let mut low_t_pool = BeaverPool::new(2, 4, 64).unwrap();
-        let initial_len = low_t_pool.len();
+        // Mismatched (3, 5) BeaverPool MUST be rejected by default (2, 4) AMM, Auction, and
+        // BallotBox BEFORE consuming any triples!
+        let t = DEFAULT_THRESHOLD;
+        let n = DEFAULT_NUM_VALIDATORS;
+        let mut wrong_pool = BeaverPool::new(3, 5, 64).unwrap();
+        let initial_len = wrong_pool.len();
 
         let mut amm = ConfidentialDarkPoolAmm::new_default(1_000_000, 2_000_000).unwrap();
         let (swap_req, _) = ConfidentialSwapRequest::build_honest(
@@ -2381,33 +2537,119 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            amm.execute_swap(&swap_req, &mut low_t_pool),
+            amm.execute_swap(&swap_req, &mut wrong_pool),
             Err(MpcDefiError::InvalidParameters(_))
         ));
-        assert_eq!(low_t_pool.len(), initial_len);
+        assert_eq!(wrong_pool.len(), initial_len);
 
         let mut auction =
             ConfidentialSealedBidAuction::new_default(AuctionMode::VickreySecondPrice).unwrap();
-        let bid1 = ConfidentialBid::build_honest(1, 500, auction.bit_width(), 3, 4).unwrap();
+        let bid1 = ConfidentialBid::build_honest(1, 500, auction.bit_width(), t, n).unwrap();
         assert!(matches!(
-            auction.submit_bid(bid1, &mut low_t_pool),
+            auction.submit_bid(bid1, &mut wrong_pool),
             Err(MpcDefiError::InvalidParameters(_))
         ));
-        // Submit with valid (3, 4) pool, then try settling with (2, 4) pool -> rejected!
+        // Submit with valid (2, 4) pool, then try settling with (3, 5) pool -> rejected!
         let mut ok_pool = BeaverPool::new_3_of_4(64);
-        let bid2 = ConfidentialBid::build_honest(1, 500, auction.bit_width(), 3, 4).unwrap();
+        let bid2 = ConfidentialBid::build_honest(1, 500, auction.bit_width(), t, n).unwrap();
         auction.submit_bid(bid2, &mut ok_pool).unwrap();
         assert!(matches!(
-            auction.settle(&mut low_t_pool),
+            auction.settle(&mut wrong_pool),
             Err(MpcDefiError::InvalidParameters(_))
         ));
 
         let mut bbox = ConfidentialBallotBox::new_default(4, 1).unwrap();
-        let ballot = ConfidentialBallot::build_honest(1, 0, 4, 3, 4).unwrap();
+        let ballot = ConfidentialBallot::build_honest(1, 0, 4, t, n).unwrap();
         assert!(matches!(
-            bbox.cast_ballot(&ballot, &mut low_t_pool),
+            bbox.cast_ballot(&ballot, &mut wrong_pool),
             Err(MpcDefiError::InvalidParameters(_))
         ));
-        assert_eq!(low_t_pool.len(), initial_len);
+        assert_eq!(wrong_pool.len(), initial_len);
+    }
+
+    #[test]
+    fn test_r7_c17_and_h17_threshold_bounds_and_swap_replay_expiry_protection() {
+        // C-17: Reject threshold == 1 (plaintext exposure), threshold == n (zero-parity bypass),
+        // and non-active-secure (3, 4) across all three confidential DeFi contracts!
+        for (bad_t, bad_n) in [(0, 4), (1, 4), (3, 4), (4, 4), (5, 4)] {
+            assert!(
+                ConfidentialDarkPoolAmm::new(10_000, 10_000, 30, 24, bad_t, bad_n).is_err(),
+                "C-17: AMM must reject ({bad_t}, {bad_n})"
+            );
+            assert!(
+                ConfidentialSealedBidAuction::new(AuctionMode::FirstPrice, 16, bad_t, bad_n)
+                    .is_err(),
+                "C-17: Auction must reject ({bad_t}, {bad_n})"
+            );
+            assert!(
+                ConfidentialBallotBox::new(4, 1, bad_t, bad_n).is_err(),
+                "C-17: BallotBox must reject ({bad_t}, {bad_n})"
+            );
+        }
+        assert!(ConfidentialDarkPoolAmm::new(10_000, 10_000, 30, 24, 2, 4).is_ok());
+        assert!(ConfidentialDarkPoolAmm::new(10_000, 10_000, 30, 24, 3, 5).is_ok());
+
+        // H-17: Swap replay across PSS epochs & opposing swaps, mutated-nonce share replay, and expiry!
+        let mut amm = ConfidentialDarkPoolAmm::new_default(1_000_000, 2_000_000).unwrap();
+        let mut pool = BeaverPool::new_3_of_4(amm.triples_per_swap() * 3);
+        let t = amm.cache().threshold();
+        let n = amm.cache().num_validators();
+
+        let (swap1, _) = ConfidentialSwapRequest::build_honest(
+            1_000_000,
+            2_000_000,
+            0,
+            10_000,
+            15_000,
+            amm.fee_bps(),
+            amm.bit_width(),
+            t,
+            n,
+        )
+        .unwrap();
+        let swap1 = swap1.with_replay_guard(42_001, 2, t, n).unwrap();
+        amm.execute_swap(&swap1, &mut pool).unwrap();
+
+        // Rotate PSS epoch and try to replay the exact swap1 -> rejected BEFORE touching pool!
+        amm.proactive_refresh_epoch().unwrap();
+        let pool_before = pool.len();
+        assert_eq!(
+            amm.execute_swap(&swap1, &mut pool),
+            Err(MpcDefiError::SwapReplayDetected { swap_nonce: 42_001 })
+        );
+        assert_eq!(pool.len(), pool_before);
+
+        // Even mutating swap_nonce + swap_nonce_shares on the captured share payload is blocked
+        // by request_nullifier BEFORE consuming Beaver triples!
+        let swap1_mutated = swap1.with_replay_guard(42_002, 5, t, n).unwrap();
+        assert_eq!(
+            amm.execute_swap(&swap1_mutated, &mut pool),
+            Err(MpcDefiError::SwapReplayDetected { swap_nonce: 42_002 })
+        );
+        assert_eq!(pool.len(), pool_before);
+
+        // Expired swap (expiry_epoch < current pss_epoch = 2) is rejected BEFORE consuming triples!
+        let (ra, rb) = amm.reconstruct_reserves().unwrap();
+        let (expired_swap, _) = ConfidentialSwapRequest::build_honest(
+            ra,
+            rb,
+            0,
+            5_000,
+            1_000,
+            amm.fee_bps(),
+            amm.bit_width(),
+            t,
+            n,
+        )
+        .unwrap();
+        let expired_swap = expired_swap.with_replay_guard(42_003, 1, t, n).unwrap();
+        assert_eq!(
+            amm.execute_swap(&expired_swap, &mut pool),
+            Err(MpcDefiError::SwapExpired {
+                current_epoch: 2,
+                expiry_epoch: 1
+            })
+        );
+        assert_eq!(pool.len(), pool_before);
     }
 }

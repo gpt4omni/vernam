@@ -625,7 +625,7 @@ impl SingleShareVault {
             .bucket_pss_epochs
             .get(&slot.bucket_id)
             .copied()
-            .unwrap_or(0);
+            .unwrap_or(self.pss_epoch);
 
         let event = WalDeltaEvent::ShieldedBucketUpdate {
             bucket_id: slot.bucket_id,
@@ -722,15 +722,23 @@ impl SingleShareVault {
             .collect()
     }
 
-    /// Persist a Herzberg-recovered single share into `(bucket_id, slot_id)`.
+    /// Persist a Herzberg-recovered single share into `(bucket_id, slot_id)` at an explicit
+    /// `pss_epoch`, rejecting stale `pss_epoch < self.bucket_pss_epoch(bucket_id)` (`M-07`).
     pub fn apply_recovered_slot(
         &mut self,
         bucket_id: u32,
         slot_id: u32,
+        pss_epoch: u64,
         recovered_share: u128,
     ) -> Result<(), VaultRecoveryError> {
+        let min_epoch = self.bucket_pss_epoch(bucket_id);
+        if pss_epoch < min_epoch {
+            return Err(VaultRecoveryError::InvalidParameters(format!(
+                "stale recovered share pss_epoch {pss_epoch} < current bucket {bucket_id} epoch {min_epoch}"
+            )));
+        }
         let slot = PersistedSingleShareSlot::new(bucket_id, slot_id, recovered_share)?;
-        self.put_slot(slot)
+        self.put_slots_batch(bucket_id, pss_epoch, &[slot])
     }
 
     /// Force an atomic snapshot checkpoint (rotating the storage CW-MAC evaluation key `r`
@@ -1114,46 +1122,216 @@ pub fn verify_bivariate_blinding_round(
     })
 }
 
-/// Combine a helper validator's own Shamir share `P(own_x)` with verified bivariate blinding rows
-/// `incoming_rows` in `F_(2^127 - 1)`, enforcing `>= threshold` distinct dealers (`dealer_x != 0`,
-/// `dealer_x != target_x`), `f_{k,j}(target_x) == 0`, and degree `<= t - 1` on every row (C-10/C-16):
+/// Single scalar peer cross-evaluation `f_{dealer_x, from_helper_x}(to_helper_x)` exchanged
+/// directly between helper validators during distributed Herzberg bivariate blinding (`H-06`).
 ///
-/// `P'(own_x) = (own_share + sum_k f_{k,j}(0)) mod PRIME_P`.
+/// Sending ONLY the single intersection scalar `f_{k,i}(x_j)` to helper `j` leaks 0 bits of
+/// helper `i`'s blinding polynomial `f_{k,i}(X)` or `f_{k,i}(0)` (because helper `j` already knows
+/// `f_{k,j}(x_i) == f_{k,i}(x_j)` for any honest symmetric dealer `k`), eliminating the
+/// centralized privacy-vs-integrity catch-22!
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerCrossEvaluation {
+    pub dealer_x: u64,
+    pub from_helper_x: u64,
+    pub to_helper_x: u64,
+    pub eval_value: u128,
+}
+
+/// Emit per-peer scalar cross-evaluations `f_{k, own_x}(peer_x)` from helper `own_x`'s private
+/// received blinding rows (`H-06`). Helper `own_x` NEVER exposes its full `row_coeffs` or
+/// `f_{k, own_x}(0)` to any peer or coordinator.
+pub fn emit_peer_cross_evaluations(
+    own_x: u64,
+    helper_xs: &[u64],
+    incoming_rows: &[BivariateBlindingRow],
+) -> Result<Vec<PeerCrossEvaluation>, VaultRecoveryError> {
+    if own_x == 0 || !helper_xs.contains(&own_x) {
+        return Err(VaultRecoveryError::InvalidParameters(
+            "emit_peer_cross_evaluations requires non-zero own_x present in helper_xs".into(),
+        ));
+    }
+    let mut out = Vec::with_capacity(incoming_rows.len().saturating_mul(helper_xs.len()));
+    for row in incoming_rows {
+        if row.recipient_x != own_x {
+            return Err(VaultRecoveryError::InvalidParameters(
+                "incoming row recipient_x does not match own_x".into(),
+            ));
+        }
+        if row.row_coeffs.iter().any(|&c| c >= PRIME_P) {
+            return Err(VaultRecoveryError::NonCanonicalFieldElement);
+        }
+        for &peer_x in helper_xs {
+            if peer_x == own_x {
+                continue;
+            }
+            out.push(PeerCrossEvaluation {
+                dealer_x: row.dealer_x,
+                from_helper_x: own_x,
+                to_helper_x: peer_x,
+                eval_value: row.eval_at(peer_x as u128),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Distributed per-helper dealer qualification (`H-06`): filters `incoming_rows` using ONLY
+/// helper `own_x`'s private rows and peer-exchanged scalar cross-evaluations `f_{k,i}(own_x)`,
+/// disqualifying any Byzantine dealer that fails `dealer_x in helper_xs`, degree `t - 1`,
+/// `f_{k,own}(target_x) == 0`, or pairwise symmetry `f_{k,own}(x_i) == f_{k,i}(own_x)`.
+pub fn filter_verified_helper_rows(
+    own_x: u64,
+    target_x: u64,
+    helper_xs: &[u64],
+    threshold: usize,
+    incoming_rows: &[BivariateBlindingRow],
+    peer_cross_evals: &[PeerCrossEvaluation],
+) -> Result<(Vec<BivariateBlindingRow>, Vec<u64>), VaultRecoveryError> {
+    validate_recovery_coordinates(target_x, helper_xs, threshold)?;
+    if own_x == 0 || own_x == target_x || !helper_xs.contains(&own_x) {
+        return Err(VaultRecoveryError::InvalidParameters(
+            "own_x must be a valid helper coordinate distinct from 0 and target_x".into(),
+        ));
+    }
+    let helper_set: BTreeSet<u64> = helper_xs.iter().copied().collect();
+    let xr = target_x as u128;
+
+    let mut cross_map: BTreeMap<(u64, u64), Option<u128>> = BTreeMap::new();
+    for ev in peer_cross_evals {
+        if ev.to_helper_x != own_x {
+            continue;
+        }
+        if ev.eval_value >= PRIME_P {
+            return Err(VaultRecoveryError::NonCanonicalFieldElement);
+        }
+        cross_map
+            .entry((ev.dealer_x, ev.from_helper_x))
+            .and_modify(|slot| {
+                if *slot != Some(ev.eval_value) {
+                    *slot = None; // Conflicting duplicate cross-eval invalidates this pair.
+                }
+            })
+            .or_insert(Some(ev.eval_value));
+    }
+
+    let mut seen_dealers = BTreeSet::new();
+    let mut qualified = Vec::new();
+    let mut disqualified = BTreeSet::new();
+
+    for row in incoming_rows {
+        let dx = row.dealer_x;
+        let structurally_ok = dx != 0
+            && dx != target_x
+            && helper_set.contains(&dx)
+            && !seen_dealers.contains(&dx)
+            && row.recipient_x == own_x
+            && row.row_coeffs.len() == threshold
+            && row.row_coeffs.iter().all(|&c| c < PRIME_P)
+            && row.eval_at(xr) == 0;
+
+        let mut sym_ok = structurally_ok;
+        if sym_ok {
+            for &peer_x in helper_xs {
+                if peer_x == own_x {
+                    continue;
+                }
+                let expected = row.eval_at(peer_x as u128);
+                match cross_map.get(&(dx, peer_x)).copied().flatten() {
+                    Some(peer_val) if peer_val == expected => {}
+                    _ => {
+                        sym_ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if sym_ok {
+            seen_dealers.insert(dx);
+            disqualified.remove(&dx);
+            qualified.push(row.clone());
+        } else if !seen_dealers.contains(&dx) {
+            disqualified.insert(dx);
+        }
+    }
+
+    if qualified.len() < threshold {
+        return Err(VaultRecoveryError::ByzantineRecoveryFailed {
+            total_helpers: helper_xs.len(),
+            threshold,
+        });
+    }
+    Ok((qualified, disqualified.into_iter().collect()))
+}
+
+/// Combine a helper validator's own Shamir share `P(own_x)` with distributed pairwise-symmetry-
+/// verified bivariate blinding rows `incoming_rows` in `F_(2^127 - 1)` (`H-06`, `C-10`, `C-16`):
+///
+/// Enforces STRICTLY FAIL-CLOSED without centralizing any other helper's row:
+/// 1. `own_x in helper_xs`, `own_x != 0`, `own_x != target_x`, `helper_xs.len() >= threshold >= 2`,
+/// 2. Every row has `dealer_x in helper_xs`, unique `dealer_x`, `recipient_x == own_x`, exact
+///    degree `threshold - 1`, canonical coeffs `< PRIME_P`, and `f_{k,own}(target_x) == 0`,
+/// 3. Pairwise symmetry `f_{k,own}(x_i) == f_{k,i}(own_x)` verified directly against
+///    `peer_cross_evals` for EVERY peer `x_i in helper_xs` (`x_i != own_x`),
+/// 4. At least `threshold` distinct verified dealers contribute.
+///
+/// Computes `P'(own_x) = (own_share + sum_k f_{k,own}(0)) mod PRIME_P`.
 pub fn compute_blinded_helper_share(
     own_x: u64,
     own_share: u128,
     target_x: u64,
+    helper_xs: &[u64],
     threshold: usize,
     incoming_rows: &[BivariateBlindingRow],
+    peer_cross_evals: &[PeerCrossEvaluation],
 ) -> Result<u128, VaultRecoveryError> {
-    if target_x == 0 {
-        return Err(VaultRecoveryError::InvalidTargetX);
-    }
-    // M-12: Reject own_x == 0 (blinding P(0)) or own_x == target_x (unblinded P(target_x))!
-    if own_x == 0 || own_x == target_x {
+    validate_recovery_coordinates(target_x, helper_xs, threshold)?;
+    if own_x == 0 || own_x == target_x || !helper_xs.contains(&own_x) {
         return Err(VaultRecoveryError::InvalidParameters(
-            "compute_blinded_helper_share requires own_x != 0 and own_x != target_x".into(),
+            "compute_blinded_helper_share requires own_x in helper_xs, own_x != 0, and own_x != target_x"
+                .into(),
         ));
     }
     if own_share >= PRIME_P || (target_x as u128) >= PRIME_P || (own_x as u128) >= PRIME_P {
         return Err(VaultRecoveryError::NonCanonicalFieldElement);
     }
-    if threshold < 2 || incoming_rows.len() < threshold {
+    if incoming_rows.len() < threshold {
         return Err(VaultRecoveryError::InvalidParameters(
-            "compute_blinded_helper_share requires threshold >= 2 and >= threshold distinct dealer rows"
+            "compute_blinded_helper_share requires >= threshold distinct verified dealer rows"
                 .into(),
         ));
     }
+
+    let helper_set: BTreeSet<u64> = helper_xs.iter().copied().collect();
+    let mut cross_map: BTreeMap<(u64, u64), Option<u128>> = BTreeMap::new();
+    for ev in peer_cross_evals {
+        if ev.to_helper_x != own_x {
+            continue;
+        }
+        if ev.eval_value >= PRIME_P {
+            return Err(VaultRecoveryError::NonCanonicalFieldElement);
+        }
+        cross_map
+            .entry((ev.dealer_x, ev.from_helper_x))
+            .and_modify(|slot| {
+                if *slot != Some(ev.eval_value) {
+                    *slot = None;
+                }
+            })
+            .or_insert(Some(ev.eval_value));
+    }
+
     let xr = target_x as u128;
     let mut seen_dealers: BTreeSet<u64> = BTreeSet::new();
     let mut acc = own_share;
     for row in incoming_rows {
         if row.dealer_x == 0
             || row.dealer_x == target_x
+            || !helper_set.contains(&row.dealer_x)
             || !seen_dealers.insert(row.dealer_x)
         {
             return Err(VaultRecoveryError::InvalidParameters(
-                "blinding row has zero, target_x, or duplicate dealer_x".into(),
+                "blinding row has invalid, non-helper, target_x, or duplicate dealer_x".into(),
             ));
         }
         if row.recipient_x != own_x || row.row_coeffs.len() != threshold {
@@ -1169,6 +1347,22 @@ pub fn compute_blinded_helper_share(
                 expected_degree: threshold - 1,
                 helper_count: incoming_rows.len(),
             });
+        }
+        // H-06: Enforce pairwise symmetry f_{k,own}(peer_x) == f_{k,peer}(own_x) for EVERY peer!
+        for &peer_x in helper_xs {
+            if peer_x == own_x {
+                continue;
+            }
+            let local_val = row.eval_at(peer_x as u128);
+            match cross_map.get(&(row.dealer_x, peer_x)).copied().flatten() {
+                Some(peer_val) if peer_val == local_val => {}
+                _ => {
+                    return Err(VaultRecoveryError::InconsistentShares {
+                        expected_degree: threshold - 1,
+                        helper_count: incoming_rows.len(),
+                    });
+                }
+            }
         }
         acc = add_mod(acc, row.blind_at_zero());
     }
@@ -1416,7 +1610,7 @@ fn lagrange_eval_at(points: &[(u64, u128)], eval_x: u128) -> u128 {
 ///
 /// Finds the unique polynomial `P(x)` of degree `<= k - 1` agreeing with at least `m - e` of the
 /// `m` supplied `(x_i, y_i)` points where `e <= floor((m - k) / 2)`.
-fn berlekamp_welch_decode(points: &[(u64, u128)], k: usize, e: usize) -> Option<Vec<u128>> {
+pub(crate) fn berlekamp_welch_decode(points: &[(u64, u128)], k: usize, e: usize) -> Option<Vec<u128>> {
     if e == 0 || k == 0 || points.len() < k + 2 * e {
         return None;
     }
@@ -1481,8 +1675,14 @@ fn berlekamp_welch_decode(points: &[(u64, u128)], k: usize, e: usize) -> Option<
     }
 
     // Check consistency: any all-zero LHS row must have RHS == 0.
+    // L-06: Zeroize RREF matrix before early None return.
     for r in row..m {
         if mat[r][num_vars] != 0 {
+            for row_vec in &mut mat {
+                for v in row_vec.iter_mut() {
+                    zeroize_u128(v);
+                }
+            }
             return None;
         }
     }
@@ -1642,6 +1842,13 @@ mod tests {
         assert_eq!(verified.qualified_dealers.len(), m);
         assert!(verified.disqualified_dealers.is_empty());
 
+        let mut all_cross = Vec::new();
+        for (j, &xj) in helper_xs.iter().enumerate() {
+            all_cross.extend(
+                emit_peer_cross_evaluations(xj, &helper_xs, &verified.per_helper_rows[j]).unwrap(),
+            );
+        }
+
         helper_shares
             .iter()
             .enumerate()
@@ -1650,8 +1857,10 @@ mod tests {
                     xj,
                     own_share,
                     target_x,
+                    &helper_xs,
                     threshold,
                     &verified.per_helper_rows[j],
+                    &all_cross,
                 )
                 .unwrap();
                 (xj, blinded)
@@ -1924,8 +2133,10 @@ mod tests {
             helper_xs[0],
             helper_shares[0].1,
             target_x,
+            &helper_xs,
             threshold,
             &[dealer_rows[2][0].clone()],
+            &[],
         )
         .is_err());
 
@@ -1934,6 +2145,12 @@ mod tests {
             verify_bivariate_blinding_round(target_x, &helper_xs, threshold, &dealer_rows).unwrap();
         assert_eq!(verified.disqualified_dealers, vec![3]);
         assert_eq!(verified.qualified_dealers, vec![1, 2, 4, 5]);
+        let mut all_cross = Vec::new();
+        for (j, &xj) in helper_xs.iter().enumerate() {
+            all_cross.extend(
+                emit_peer_cross_evaluations(xj, &helper_xs, &verified.per_helper_rows[j]).unwrap(),
+            );
+        }
         let blinded: Vec<(u64, u128)> = helper_shares
             .iter()
             .enumerate()
@@ -1942,8 +2159,10 @@ mod tests {
                     xj,
                     own_share,
                     target_x,
+                    &helper_xs,
                     threshold,
                     &verified.per_helper_rows[j],
+                    &all_cross,
                 )
                 .unwrap();
                 (xj, b)
@@ -2132,14 +2351,19 @@ mod tests {
         ));
 
         // C-10 #4: compute_blinded_helper_share rejects < threshold rows AND duplicate dealer_x!
-        assert!(compute_blinded_helper_share(2, 12345, target_x, threshold, &[d2[0].clone()]).is_err());
+        assert!(
+            compute_blinded_helper_share(2, 12345, target_x, &helper_xs, threshold, &[d2[0].clone()], &[])
+                .is_err()
+        );
         assert!(
             compute_blinded_helper_share(
                 2,
                 12345,
                 target_x,
+                &helper_xs,
                 threshold,
-                &[d2[0].clone(), d2[0].clone(), d2[0].clone()]
+                &[d2[0].clone(), d2[0].clone(), d2[0].clone()],
+                &[]
             )
             .is_err()
         );
@@ -2215,8 +2439,30 @@ mod tests {
         assert!(!verified_h11.disqualified_dealers.contains(&2));
 
         // M-12 regression: compute_blinded_helper_share rejects own_x == 0 and own_x == target_x!
-        assert!(compute_blinded_helper_share(0, 42, target_x, threshold, &verified_h11.per_helper_rows[0]).is_err());
-        assert!(compute_blinded_helper_share(target_x, 42, target_x, threshold, &verified_h11.per_helper_rows[0]).is_err());
+        assert!(
+            compute_blinded_helper_share(
+                0,
+                42,
+                target_x,
+                &helper_xs,
+                threshold,
+                &verified_h11.per_helper_rows[0],
+                &[]
+            )
+            .is_err()
+        );
+        assert!(
+            compute_blinded_helper_share(
+                target_x,
+                42,
+                target_x,
+                &helper_xs,
+                threshold,
+                &verified_h11.per_helper_rows[0],
+                &[]
+            )
+            .is_err()
+        );
 
         // M-13 regression: checkpoint fails closed when buckets have mixed PSS epochs!
         vault
@@ -2233,5 +2479,134 @@ mod tests {
         assert_eq!(vault.bucket_pss_epoch(0), 5);
         assert_eq!(vault.bucket_pss_epoch(1), 7);
         assert!(vault.checkpoint().is_err(), "M-13: mixed bucket PSS epochs must block checkpoint");
+    }
+
+    #[test]
+    fn test_r7_h06_and_m07_distributed_bivariate_symmetry_and_vault_epoch_integrity() {
+        // H-06: Distributed Byzantine constant-offset attack:
+        // Dealer x=2 sends every helper j the degree-1 row f_{2,j}(X) = C - (C/target_x)*X
+        // which passes local f_{2,j}(target_x) == 0 yet violates pairwise symmetry!
+        let target_x = 1u64;
+        let helper_xs = [2u64, 3, 4, 5];
+        let threshold = 3usize;
+        let secret = 888_888u128;
+        let all_xs = [1u64, 2, 3, 4, 5];
+        let all_shares = shamir_split(secret, &all_xs, threshold);
+        let expected_share = all_shares[0].1;
+
+        let c_offset = 123_456u128;
+        let slope = sub_mod(0, mul_mod(c_offset, inv_mod(target_x as u128)));
+        let evil_d2: Vec<BivariateBlindingRow> = helper_xs
+            .iter()
+            .map(|&hx| BivariateBlindingRow {
+                dealer_x: 2,
+                recipient_x: hx,
+                row_coeffs: vec![c_offset, slope, 0],
+            })
+            .collect();
+        // Confirm every helper's local check f(target_x) == 0 passes on the evil row!
+        for row in &evil_d2 {
+            assert_eq!(row.eval_at(target_x as u128), 0);
+            assert_eq!(row.blind_at_zero(), c_offset);
+        }
+
+        let d3 = prepare_recovery_blinding(3, target_x, &helper_xs, threshold).unwrap();
+        let d4 = prepare_recovery_blinding(4, target_x, &helper_xs, threshold).unwrap();
+        let d5 = prepare_recovery_blinding(5, target_x, &helper_xs, threshold).unwrap();
+
+        // Each helper j holds ONLY its own private incoming rows (never centralized!).
+        let per_helper_raw: Vec<Vec<BivariateBlindingRow>> = (0..helper_xs.len())
+            .map(|j| vec![evil_d2[j].clone(), d3[j].clone(), d4[j].clone(), d5[j].clone()])
+            .collect();
+
+        // Helpers exchange ONLY scalar cross-evaluations f_{k,i}(x_j) (0 bits of f_{k,i}(0) leaked).
+        let mut all_cross = Vec::new();
+        for (j, &xj) in helper_xs.iter().enumerate() {
+            all_cross.extend(
+                emit_peer_cross_evaluations(xj, &helper_xs, &per_helper_raw[j]).unwrap(),
+            );
+        }
+
+        // Direct compute_blinded_helper_share on unfiltered rows MUST FAIL CLOSED (rejecting evil_d2)!
+        assert!(matches!(
+            compute_blinded_helper_share(
+                helper_xs[0],
+                all_shares[1].1,
+                target_x,
+                &helper_xs,
+                threshold,
+                &per_helper_raw[0],
+                &all_cross,
+            ),
+            Err(VaultRecoveryError::InconsistentShares { .. })
+        ));
+
+        // Distributed per-helper filter disqualifies evil dealer 2 and recovers EXACT P(target_x)!
+        let mut blinded = Vec::new();
+        for (j, &xj) in helper_xs.iter().enumerate() {
+            let (verified_rows, disq) = filter_verified_helper_rows(
+                xj,
+                target_x,
+                &helper_xs,
+                threshold,
+                &per_helper_raw[j],
+                &all_cross,
+            )
+            .unwrap();
+            assert_eq!(disq, vec![2]);
+            let bs = compute_blinded_helper_share(
+                xj,
+                all_shares[j + 1].1,
+                target_x,
+                &helper_xs,
+                threshold,
+                &verified_rows,
+                &all_cross,
+            )
+            .unwrap();
+            blinded.push((xj, bs));
+        }
+        assert_eq!(
+            recover_single_share_at_x(target_x, &blinded, threshold).unwrap(),
+            expected_share
+        );
+
+        // M-07: SingleShareVault::put_slot defaults unseen buckets to self.pss_epoch (NOT 0),
+        // keeping uniform epoch so checkpoint() succeeds, and apply_recovered_slot rejects stale epoch!
+        let dir = TempVaultDir::new("r7_m07_vault_epoch");
+        let mut vault = SingleShareVault::open_or_create(
+            dir.path(),
+            1,
+            4,
+            DEFAULT_RECOVERY_PAD_KEY_BYTES,
+            DiversityProfile::new(
+                OsKernelFamily::Linux,
+                CpuArchFamily::X86_64,
+                CompilerLineage::RustcLlvm,
+                "CH-ZRH",
+            ),
+        )
+        .unwrap();
+        vault
+            .put_slots_batch(
+                0,
+                5,
+                &[PersistedSingleShareSlot::new(0, 0, 100).unwrap()],
+            )
+            .unwrap();
+        // Putting a slot into a brand-new bucket 2 must stamp bucket 2 with self.pss_epoch = 5!
+        vault
+            .put_slot(PersistedSingleShareSlot::new(2, 0, 200).unwrap())
+            .unwrap();
+        assert_eq!(vault.bucket_pss_epoch(2), 5);
+        assert!(vault.has_uniform_pss_epoch());
+        vault.checkpoint().expect("uniform epoch checkpoint must succeed");
+
+        // Stale recovered share at epoch 4 MUST be rejected!
+        assert!(vault.apply_recovered_slot(0, 0, 4, 999).is_err());
+        assert_eq!(vault.get_slot(0, 0).unwrap().share_i, 100);
+        // Current-epoch recovered share at epoch 5 succeeds!
+        vault.apply_recovered_slot(0, 0, 5, 777).unwrap();
+        assert_eq!(vault.get_slot(0, 0).unwrap().share_i, 777);
     }
 }

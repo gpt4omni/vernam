@@ -54,8 +54,19 @@ use crate::qkd::{EntropySource, OsEntropySource, QkdError};
 /// `17 * 127 = 2,159` bits cleanly packs into a 256-byte (2,048-bit) OTP page with zero padding bias.
 pub const DEFAULT_OUT_ELEMS_L: usize = 17;
 
-/// Default inner dimension `d` of the bilinear-Toeplitz multi-source extractor over `F_(2^127 - 1)`.
-pub const DEFAULT_INNER_DIM_D: usize = 64;
+/// Default inner dimension `d` of the bilinear-Toeplitz multi-source extractor over `F_(2^127 - 1)`
+/// (`H-09`): at Stage-1 floor `4.5 bits/byte` (`>= 71` bits per 127-bit field element after mod-P
+/// reduction), `d = 256` and `L = 17` yield `k_a + k_b = (2*256 + 16) * 71 = 37,488 bits`,
+/// strictly exceeding the full Vazirani-XOR + Lindsey + Chor-Goldreich/Dodis 2-source bound
+/// `(d + 2*L - 1) * 127 + 256 = 36,959 bits` for statistical distance `eps <= 2^-128`.
+pub const DEFAULT_INNER_DIM_D: usize = 256;
+
+/// Returns `true` when this target provides a native architectural hardware cycle counter
+/// (`RDTSC` on `x86_64`, `CNTVCT_EL0` on `aarch64`) independent of `std::time::Instant` (`M-10`).
+#[inline]
+pub const fn has_native_hw_cycle_counter() -> bool {
+    cfg!(any(target_arch = "x86_64", target_arch = "aarch64"))
+}
 
 /// Minimum bytes staged before running full statistical gating on small harvests.
 /// 512 bytes keeps NIST SP 800-90B 256-bin MCV 99% upper-confidence false-alarm rate < 10^-5
@@ -762,7 +773,14 @@ impl PhysicalHarvester for CpuJitterHarvester {
     }
 
     fn kind(&self) -> EntropySourceKind {
-        EntropySourceKind::CpuTimingJitter
+        // M-10: On targets lacking a native hardware cycle counter (where read_hw_counter falls
+        // back to std::time::Instant), downgrade provenance so CpuJitterHarvester and
+        // IoIrqJitterHarvester cannot both count as 2 independent physical domains.
+        if has_native_hw_cycle_counter() {
+            EntropySourceKind::CpuTimingJitter
+        } else {
+            EntropySourceKind::OsCsprngFallback
+        }
     }
 
     fn harvest(&mut self, buf: &mut [u8]) -> Result<(), HwEntropyError> {
@@ -792,7 +810,7 @@ impl PhysicalHarvester for CpuJitterHarvester {
     }
 
     fn health_report(&self) -> SourceEntropyReport {
-        self.gate.report(&self.name, EntropySourceKind::CpuTimingJitter)
+        self.gate.report(&self.name, self.kind())
     }
 }
 
@@ -1139,12 +1157,13 @@ impl OsCsprngHarvester {
         Self::with_health_config(HealthMonitorConfig::default())
     }
 
-    /// Create a new OS CSPRNG harvester with custom health thresholds.
+    /// Create a new OS CSPRNG harvester with custom health thresholds (`H-09`: enforces full
+    /// 4.5 bits/byte Stage-1 min-entropy floor matching all physical harvesters).
     pub fn with_health_config(health_config: HealthMonitorConfig) -> Self {
         Self {
             name: "os-csprng-fallback".to_string(),
             inner: OsEntropySource::new(),
-            gate: Stage1Gate::new(health_config, DEFAULT_MAX_Z_SCORE, 1.5),
+            gate: Stage1Gate::new(health_config, DEFAULT_MAX_Z_SCORE, 4.5),
         }
     }
 }
@@ -1424,6 +1443,20 @@ impl MultiSourceExtractor {
                 "MultiSourceConfig::min_physical_sources cannot exceed min_healthy_sources".into(),
             ));
         }
+        // H-09: Validate Chor-Goldreich / Dodis 2-source bilinear-Toeplitz parameter bound over
+        // F_(2^127 - 1) at Stage-1 floor 4.5 bits/byte (>= 71 bits per reduced 127-bit element)
+        // for statistical distance eps <= 2^-128:
+        //   k_a + k_b = (2*d + L - 1) * 71 >= (d + 2*L - 1) * 127 + 256.
+        let l_u = config.out_elems_l as u128;
+        let d_u = config.inner_dim_d as u128;
+        let min_entropy_sum = (2 * d_u + l_u - 1).saturating_mul(71);
+        let required_bits = (d_u + 2 * l_u - 1).saturating_mul(127).saturating_add(256);
+        if min_entropy_sum < required_bits {
+            return Err(HwEntropyError::InvalidResponse(format!(
+                "MultiSourceConfig (d={d_u}, L={l_u}) violates Chor-Goldreich/Dodis 2-source bound: \
+                 min-entropy sum {min_entropy_sum} < required {required_bits} bits (eps <= 2^-128)"
+            )));
+        }
         let output_monitor = ContinuousHealthMonitor::with_config(config.output_health_config);
         Ok(Self {
             sources,
@@ -1536,7 +1569,7 @@ impl MultiSourceExtractor {
         let mut x_ext_all: Vec<Vec<u128>> = Vec::with_capacity(self.sources.len());
 
         let mut contributing_total = 0usize;
-        let mut contributing_physical = 0usize;
+        let mut contributing_physical_kinds = std::collections::HashSet::new();
         let mut failures: Vec<String> = Vec::new();
 
         for source in self.sources.iter_mut() {
@@ -1562,8 +1595,9 @@ impl MultiSourceExtractor {
                     x_lin_all.push(x_lin);
                     x_ext_all.push(x_ext);
                     contributing_total += 1;
-                    if source.kind().is_physical() {
-                        contributing_physical += 1;
+                    let kind = source.kind();
+                    if kind.is_physical() {
+                        contributing_physical_kinds.insert(kind);
                     }
                 }
                 Err(err) => {
@@ -1573,6 +1607,7 @@ impl MultiSourceExtractor {
             // Immediately volatile-zeroize the raw staging buffer after each source.
             zeroize_slice(&mut raw_buf);
         }
+        let contributing_physical = contributing_physical_kinds.len();
 
         let wipe_staging = |lin: &mut Vec<Vec<u128>>, ext: &mut Vec<Vec<u128>>| {
             for v in lin.iter_mut() {
@@ -2183,6 +2218,52 @@ mod tests {
         assert!(
             (ratio - 0.5).abs() < 0.04,
             "Peres output should be unbiased ~0.50, got {ratio:.4}"
+        );
+    }
+
+    #[test]
+    fn test_r7_h09_and_m10_dodis_cg_parameter_bound_os_floor_and_distinct_physical_domains() {
+        // H-09 #1: Old under-sized (d=64, L=17) MUST be rejected by MultiSourceExtractor::new!
+        let bad_cfg = MultiSourceConfig {
+            out_elems_l: 17,
+            inner_dim_d: 64,
+            ..MultiSourceConfig::default()
+        };
+        assert!(
+            MultiSourceExtractor::new(Vec::new(), bad_cfg).is_err(),
+            "H-09: d=64, L=17 violates Dodis/CG 2-source bound and must be rejected"
+        );
+        // Default (d=256, L=17) strictly satisfies (2*d + L - 1)*71 >= (d + 2*L - 1)*127 + 256!
+        assert!(DEFAULT_INNER_DIM_D >= 221);
+        assert!(MultiSourceExtractor::new(Vec::new(), MultiSourceConfig::default()).is_ok());
+
+        // H-09 #2: OsCsprngHarvester enforces 4.5 bits/byte Stage-1 floor (NOT 1.5!).
+        let os_h = OsCsprngHarvester::new();
+        assert!((os_h.gate.min_entropy_bits_per_byte - 4.5).abs() < 1e-9);
+
+        // M-10: Two sources of the SAME physical EntropySourceKind cannot satisfy
+        // min_physical_sources = 2 (distinct physical domains required!).
+        let mut dup_domain = MultiSourceExtractor::new(
+            vec![
+                Box::new(UniformMockHarvester::new(
+                    "dup-a",
+                    EntropySourceKind::IoIrqTimingJitter,
+                )),
+                Box::new(UniformMockHarvester::new(
+                    "dup-b",
+                    EntropySourceKind::IoIrqTimingJitter,
+                )),
+            ],
+            MultiSourceConfig {
+                min_healthy_sources: 2,
+                min_physical_sources: 2,
+                ..MultiSourceConfig::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            dup_domain.extract_field_block().is_err(),
+            "M-10: duplicate physical domain must not count as 2 independent physical sources"
         );
     }
 }

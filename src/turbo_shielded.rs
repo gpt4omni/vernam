@@ -66,71 +66,84 @@ use crate::field::mul_mod;
 // Constants & Core Types
 // ============================================================================
 
-/// Fixed validator count for `(3, 4)` Shamir IT-MPC.
+/// Fixed validator count for active-secure `(2, 4)` Shamir IT-MPC.
 pub const TURBO_NUM_VALIDATORS: usize = 4;
 
-/// Threshold `t = 3` (`< 3` colluding validators learn 0 bits of information).
-pub const TURBO_THRESHOLD: usize = 3;
+/// Active-secure honest-majority threshold `t = 2` (`f = 1` corrupt validator out of `N = 4`).
+///
+/// Security boundary (`C-02`):
+/// - With `N = 4` and `t = 2` (degree-1 polynomials), there are `N - t = 2` independent parity
+///   checks (`2*y2 - y1 == y3` and `2*y3 - y2 == y4`), making any 2-of-4 `L_0(x)` parity bypass
+///   mathematically impossible. Privacy holds against any single corrupt validator (`f = 1`);
+///   for dishonest-majority `(N - 1)` privacy + integrity, use full-threshold SPDZ (`spdz_mpc.rs`
+///   / `turbo_spdz.rs`).
+pub const TURBO_THRESHOLD: usize = 2;
 
-/// Fixed 16-bit confidential range proof width (`0 <= v < 2^16`).
-pub const TURBO_RANGE_BITS: usize = 16;
+/// Fixed 52-bit confidential range proof width (`0 <= v < 2^52`, covering > 21M VRNM supply).
+pub const TURBO_RANGE_BITS: usize = 52;
 
 /// Fixed anonymity bucket size (`K = 16` accounts updated blindly per transfer).
 pub const TURBO_BUCKET_SIZE: usize = 16;
 
 /// Exact number of Beaver Square Pairs consumed per confidential transfer:
-/// `16` amount bits + `16` remainder bits + `16` selector bits = `48`.
-pub const SQUARES_PER_TURBO_TX: usize = 2 * TURBO_RANGE_BITS + TURBO_BUCKET_SIZE;
+/// `52` amount bits + `52` remainder bits + `52` recipient post-credit bits + `16` selector bits = `172`.
+pub const SQUARES_PER_TURBO_TX: usize = 3 * TURBO_RANGE_BITS + TURBO_BUCKET_SIZE;
 
-/// Exact number of invariant checks batched into a single Schwartz–Zippel RLC opening:
-/// `48` bit checks + `1` balance conservation check + `1` selector sum check = `50`.
-pub const CHECKS_PER_TURBO_TX: usize = SQUARES_PER_TURBO_TX + 2;
+/// Exact number of invariant checks batched into a single Schwartz-Zippel RLC opening:
+/// `172` bit checks + `1` sender balance conservation + `1` recipient post-credit conservation +
+/// `1` selector sum check = `175`.
+pub const CHECKS_PER_TURBO_TX: usize = SQUARES_PER_TURBO_TX + 3;
 
 /// Exact number of Beaver Stars consumed per confidential transfer (`1` per 16-slot credit).
 pub const STARS_PER_TURBO_TX: usize = 1;
 
-/// Exact number of Beaver Triples consumed per confidential transfer (`1` for blinding `[rho * Z]`).
-pub const TRIPLES_PER_TURBO_TX: usize = 1;
+/// Exact number of Beaver Triples consumed per confidential transfer:
+/// `16` recipient-balance inner-product triples (`[s_k * B'_k]`) + `1` blinding triple (`[rho * Z]`) = `17`.
+pub const TRIPLES_PER_TURBO_TX: usize = TURBO_BUCKET_SIZE + 1;
 
-/// Exact number of `(3, 4)` openings per full 16-bit + 16-slot confidential transfer:
-/// `48` square openings + `2` blinding-triple openings + `1` blinded RLC zero-check +
-/// `1` shared `beta` + `16` `alpha_k` = `68` (down from `178` in standard Beaver-triple IT-MPC).
+/// Exact number of `(2, 4)` openings per full 52-bit + 16-slot confidential transfer:
+/// `172` square openings + `34` triple openings (`32` recipient balance + `2` blinding) +
+/// `1` blinded RLC zero-check + `1` shared `beta` + `16` `alpha_k` = `224`.
 pub const OPENINGS_PER_TURBO_TX: usize =
     SQUARES_PER_TURBO_TX + 2 * TRIPLES_PER_TURBO_TX + 1 + 1 + TURBO_BUCKET_SIZE;
 
-/// Baseline openings per transfer in standard Beaver-triple IT-MPC (`64*2 + 48 + 1 + 1 = 178`).
-pub const BASELINE_OPENINGS_PER_TX: usize = 178;
+/// Baseline openings per transfer in unbatched 52-bit Beaver-triple IT-MPC (`3*52*2 + 16*2 + 16*2 + 16*2 + 1 = 409`).
+pub const BASELINE_OPENINGS_PER_TX: usize = 409;
 
 /// Total fanout width of [`BeaverStar32`] (`16` blinded sender debits + `16` blinded recipient
 /// credits = `32` products sharing a single `beta = v - b_v` opening).
 pub const TURBO_SYMMETRIC_STAR_SLOTS: usize = 2 * TURBO_BUCKET_SIZE;
 
 /// Exact number of Beaver Square Pairs consumed per symmetric blinded transfer:
-/// `16` amount bits + `16` remainder bits + `16` sender selector bits + `16` recipient selector bits = `64`.
-pub const SQUARES_PER_SYMMETRIC_TX: usize = 2 * TURBO_RANGE_BITS + 2 * TURBO_BUCKET_SIZE;
+/// `52` amount bits + `52` remainder bits + `52` recipient post-credit bits + `16` sender selector
+/// bits + `16` recipient selector bits = `188`.
+pub const SQUARES_PER_SYMMETRIC_TX: usize = 3 * TURBO_RANGE_BITS + 2 * TURBO_BUCKET_SIZE;
 
-/// Exact number of invariant checks batched into a single blinded Schwartz–Zippel RLC opening
+/// Exact number of invariant checks batched into a single blinded Schwartz-Zippel RLC opening
 /// per symmetric blinded transfer:
-/// `64` bit checks + `1` blinded balance equation (`B_sender - v - r == 0`) + `1` sender selector
-/// sum (`sum(e_k) - 1 == 0`) + `1` recipient selector sum (`sum(s_k) - 1 == 0`) = `67`.
-pub const CHECKS_PER_SYMMETRIC_TX: usize = SQUARES_PER_SYMMETRIC_TX + 3;
+/// `188` bit checks + `1` sender balance (`B_sender - v - r == 0`) + `1` recipient post-credit
+/// balance (`B_recip_post - recip_new == 0`) + `1` sender selector sum + `1` recipient selector
+/// sum + `1` `amount_share - v == 0` = `193`.
+pub const CHECKS_PER_SYMMETRIC_TX: usize = SQUARES_PER_SYMMETRIC_TX + 5;
 
 /// Exact number of [`BeaverStar32`] stars consumed per symmetric blinded transfer (`1`).
 pub const STARS32_PER_SYMMETRIC_TX: usize = 1;
 
 /// Exact number of [`BeaverTriple4`] triples consumed per symmetric blinded transfer:
-/// `16` sender-balance inner-product triples (`[e_k * B_k]`) + `1` RLC blinding triple (`[rho * Z]`) = `17`.
-pub const TRIPLES_PER_SYMMETRIC_TX: usize = TURBO_BUCKET_SIZE + 1;
+/// `16` sender-balance triples (`[e_k * B_k]`) + `16` recipient-balance triples (`[s_k * B'_k]`) +
+/// `1` RLC blinding triple (`[rho * Z]`) = `33`.
+pub const TRIPLES_PER_SYMMETRIC_TX: usize = 2 * TURBO_BUCKET_SIZE + 1;
 
-/// Exact number of `(3, 4)` openings per full symmetric blinded sender + recipient transfer:
-/// `64` square openings + `32` sender-balance inner-product openings + `33` [`BeaverStar32`]
-/// openings (`1` shared `beta` + `16` sender `alpha_e` + `16` recipient `alpha_s`) + `2`
-/// blinding-triple openings + `1` blinded RLC zero-check opening = `132` (strictly 2 RTTs).
+/// Exact number of `(2, 4)` openings per full symmetric blinded sender + recipient transfer:
+/// `188` square openings + `64` sender/recipient balance inner-product openings + `33`
+/// [`BeaverStar32`] openings + `2` blinding-triple openings + `1` blinded RLC zero-check = `288`.
 pub const OPENINGS_PER_SYMMETRIC_TX: usize =
-    SQUARES_PER_SYMMETRIC_TX + 2 * TURBO_BUCKET_SIZE + (1 + TURBO_SYMMETRIC_STAR_SLOTS) + 2 + 1;
+    SQUARES_PER_SYMMETRIC_TX + 2 * (2 * TURBO_BUCKET_SIZE) + (1 + TURBO_SYMMETRIC_STAR_SLOTS) + 2 + 1;
 
-const _: () = assert!(CHECKS_PER_SYMMETRIC_TX == 67);
-const _: () = assert!(OPENINGS_PER_SYMMETRIC_TX == 132);
+const _: () = assert!(CHECKS_PER_TURBO_TX == 175);
+const _: () = assert!(OPENINGS_PER_TURBO_TX == 224);
+const _: () = assert!(CHECKS_PER_SYMMETRIC_TX == 193);
+const _: () = assert!(OPENINGS_PER_SYMMETRIC_TX == 288);
 
 /// Stack-allocated `(3, 4)` Shamir share tuple `[P(1), P(2), P(3), P(4)]` (64 bytes = 1 cache line).
 pub type Share4 = [u128; TURBO_NUM_VALIDATORS];
@@ -420,61 +433,57 @@ const fn mul_mod_fast(a: u128, b: u128) -> u128 {
     canon_le_p(mul_unreduced(a, b))
 }
 
-/// Multiply by 3 modulo `PRIME_P` using only 2 modular additions (zero `mul_mod`).
-#[inline(always)]
-const fn mul3_mod(x: u128) -> u128 {
-    add_mod(add_mod(x, x), x)
-}
-
 // ============================================================================
-// 1. Compile-Time `(3, 4)` Shamir Lagrange & Zero-Mul Verification
+// 1. Compile-Time Active-Secure `(2, 4)` Shamir Lagrange & Zero-Mul Verification
 // ============================================================================
 
-/// Compile-time `(3, 4)` Shamir interpolator & degree-2 verifier over `F_(2^127 - 1)` for
-/// evaluation points `x = 1, 2, 3, 4`.
+/// Compile-time active-secure `(2, 4)` Shamir interpolator & degree-1 dual-parity verifier over
+/// `F_(2^127 - 1)` for evaluation points `x = 1, 2, 3, 4`.
+///
+/// C-02: Enforces degree-1 polynomials (`t = 2`, `N = 4`, `f = 1` honest majority) with TWO
+/// independent parity equations (`2*y2 - y1 == y3` AND `2*y3 - y2 == y4`), making any 2-of-4
+/// `L_0(x) = (x-1)(x-2)/2` parity bypass mathematically impossible.
 ///
 /// Zero `inv_mod`, zero `mul_mod`, and zero heap allocation on every split, parity check,
 /// and secret reconstruction.
 pub struct TurboLagrange3Of4;
 
 impl TurboLagrange3Of4 {
-    /// Compile-time Lagrange basis coefficients at `x = 0` for `x = 1, 2, 3`: `[3, P - 3, 1]`.
-    pub const ORIGIN_COEFFS: [u128; 3] = [3, PRIME_P - 3, 1];
+    /// Compile-time Lagrange basis coefficients at `x = 0` for `x = 1, 2`: `[2, P - 1, 0]`.
+    pub const ORIGIN_COEFFS: [u128; 3] = [2, PRIME_P - 1, 0];
 
-    /// Compile-time degree-2 parity check vector `[1, P - 3, 3, P - 1]` satisfying
-    /// `dot(PARITY_COEFFS, [y1, y2, y3, y4]) == 0 (mod P)` iff shares lie on a degree-`<= 2` poly.
-    pub const PARITY_COEFFS: [u128; 4] = [1, PRIME_P - 3, 3, PRIME_P - 1];
+    /// First degree-1 parity check vector `[1, P - 2, 1, 0]` (`y1 - 2*y2 + y3 == 0 mod P`).
+    pub const PARITY_COEFFS: [u128; 4] = [1, PRIME_P - 2, 1, 0];
 
-    /// Evaluate `c0 + c1*x + c2*x^2 (mod P)` at `x = 1, 2, 3, 4` using pure finite-difference adds.
+    /// Second independent degree-1 parity check vector `[0, 1, P - 2, 1]` (`y2 - 2*y3 + y4 == 0 mod P`).
+    pub const PARITY_COEFFS_2: [u128; 4] = [0, 1, PRIME_P - 2, 1];
+
+    /// Evaluate active-secure degree-1 Shamir polynomial `c0 + c1*x (mod P)` at `x = 1, 2, 3, 4`
+    /// using pure additions. (`_c2` is retained for signature compatibility and ignored.)
     #[inline(always)]
-    pub const fn eval_poly(c0: u128, c1: u128, c2: u128) -> Share4 {
-        let d1 = add_mod(c1, c2);
-        let d2 = add_mod(c2, c2);
-        let y1 = add_mod(c0, d1);
-        let step1 = add_mod(d1, d2);
-        let y2 = add_mod(y1, step1);
-        let step2 = add_mod(step1, d2);
-        let y3 = add_mod(y2, step2);
-        let step3 = add_mod(step2, d2);
-        let y4 = add_mod(y3, step3);
+    pub const fn eval_poly(c0: u128, c1: u128, _c2: u128) -> Share4 {
+        let y1 = add_mod(c0, c1);
+        let y2 = add_mod(y1, c1);
+        let y3 = add_mod(y2, c1);
+        let y4 = add_mod(y3, c1);
         [y1, y2, y3, y4]
     }
 
-    /// Split a canonical field secret in `[0, PRIME_P)` into a stack-allocated `(3, 4)` [`Share4`].
+    /// Split a canonical field secret in `[0, PRIME_P)` into a stack-allocated `(2, 4)` [`Share4`].
     #[inline]
     pub fn split_secret(secret: u128) -> Result<Share4, TurboShieldedError> {
         if secret >= PRIME_P {
             return Err(TurboShieldedError::FieldElementOutOfRange);
         }
-        let mut r = [0u128; 2];
+        let mut r = [0u128; 1];
         fill_random_field_elems(&mut r);
-        let shares = Self::eval_poly(secret, r[0], r[1]);
+        let shares = Self::eval_poly(secret, r[0], 0);
         zeroize_u128_slice(&mut r);
         Ok(shares)
     }
 
-    /// Verify all 4 shares are `< PRIME_P` and satisfy the degree-2 parity identity
-    /// `y1 - 3*y2 + 3*y3 == y4 (mod P)` with zero `inv_mod` and zero `mul_mod`.
+    /// Verify all 4 shares are `< PRIME_P` and satisfy BOTH degree-1 parity identities:
+    /// `2*y2 - y1 == y3 (mod P)` AND `2*y3 - y2 == y4 (mod P)` with zero `inv_mod` and zero `mul_mod`.
     #[inline(always)]
     pub const fn verify_degree2(shares: &Share4) -> Result<(), TurboShieldedError> {
         if shares[0] >= PRIME_P
@@ -484,20 +493,21 @@ impl TurboLagrange3Of4 {
         {
             return Err(TurboShieldedError::FieldElementOutOfRange);
         }
-        let expected_y4 = sub_mod(add_mod(shares[0], mul3_mod(shares[2])), mul3_mod(shares[1]));
-        if expected_y4 != shares[3] {
+        let expected_y3 = sub_mod(add_mod(shares[1], shares[1]), shares[0]);
+        let expected_y4 = sub_mod(add_mod(shares[2], shares[2]), shares[1]);
+        if expected_y3 != shares[2] || expected_y4 != shares[3] {
             return Err(TurboShieldedError::InconsistentShares);
         }
         Ok(())
     }
 
-    /// Reconstruct `P(0) = 3*y1 - 3*y2 + y3 (mod P)` with zero `inv_mod` and zero `mul_mod`.
+    /// Reconstruct `P(0) = 2*y1 - y2 (mod P)` with zero `inv_mod` and zero `mul_mod`.
     #[inline(always)]
     pub const fn reconstruct_unchecked(shares: &Share4) -> u128 {
-        sub_mod(add_mod(mul3_mod(shares[0]), shares[2]), mul3_mod(shares[1]))
+        sub_mod(add_mod(shares[0], shares[0]), shares[1])
     }
 
-    /// Degree-2 verify and reconstruct `P(0)` in one stack-only zero-`mul_mod` call.
+    /// Dual-parity verify and reconstruct `P(0)` in one stack-only zero-`mul_mod` call.
     #[inline(always)]
     pub const fn reconstruct_and_verify(shares: &Share4) -> Result<u128, TurboShieldedError> {
         if let Err(e) = Self::verify_degree2(shares) {
@@ -506,7 +516,7 @@ impl TurboLagrange3Of4 {
         Ok(Self::reconstruct_unchecked(shares))
     }
 
-    /// Degree-2 verify and reconstruct `[x] - [a]` directly, checking canonical `< PRIME_P`
+    /// Dual-parity verify and reconstruct `[x] - [a]` directly, checking canonical `< PRIME_P`
     /// bounds on `x` (where `a` is already canonical from the offline bank).
     #[inline(always)]
     const fn open_diff(x: &Share4, a: &Share4) -> Result<u128, TurboShieldedError> {
@@ -517,13 +527,14 @@ impl TurboLagrange3Of4 {
         let d1 = sub_mod(x[1], a[1]);
         let d2 = sub_mod(x[2], a[2]);
         let d3 = sub_mod(x[3], a[3]);
-        // Degree-2 parity check: d0 - 3*d1 + 3*d2 == d3 (mod P).
-        let expected_d3 = sub_mod(add_mod(d0, mul3_mod(d2)), mul3_mod(d1));
-        if expected_d3 != d3 {
+        // Dual degree-1 parity checks: 2*d1 - d0 == d2 AND 2*d2 - d1 == d3 (mod P).
+        let expected_d2 = sub_mod(add_mod(d1, d1), d0);
+        let expected_d3 = sub_mod(add_mod(d2, d2), d1);
+        if expected_d2 != d2 || expected_d3 != d3 {
             return Err(TurboShieldedError::InconsistentShares);
         }
-        // Reconstruct P(0) = 3*d0 - 3*d1 + d2 (mod P).
-        Ok(sub_mod(add_mod(mul3_mod(d0), d2), mul3_mod(d1)))
+        // Reconstruct P(0) = 2*d0 - d1 (mod P).
+        Ok(sub_mod(add_mod(d0, d0), d1))
     }
 }
 
@@ -1534,15 +1545,17 @@ fn generate_stars32_into(out: &mut Vec<BeaverStar32>, count: usize) {
 
 /// Zero-heap-allocation confidential transfer request for [`TurboShieldedCluster`].
 ///
-/// Carries stack-allocated `(3, 4)` Shamir shares of:
-/// - `16` amount bits `v_j in {0, 1}`,
-/// - `16` remainder bits `r_j in {0, 1}` (`r = B_sender - v`),
+/// Carries stack-allocated `(2, 4)` Shamir shares of:
+/// - `52` amount bits `v_j in {0, 1}`,
+/// - `52` remainder bits `r_j in {0, 1}` (`r = B_sender - v`),
+/// - `52` recipient post-credit balance bits `recip_new_j in {0, 1}` (`recip_new = B_recip_post`),
 /// - `16` blinded one-hot recipient selector bits `s_k in {0, 1}` with `sum(s_k) == 1`.
 pub struct TurboTransferRequest {
     pub bucket_id: usize,
     pub sender_slot: usize,
     pub v_bits: [Share4; TURBO_RANGE_BITS],
     pub r_bits: [Share4; TURBO_RANGE_BITS],
+    pub recip_new_bits: [Share4; TURBO_RANGE_BITS],
     pub selector_shares: [Share4; TURBO_BUCKET_SIZE],
 }
 
@@ -1558,12 +1571,15 @@ impl fmt::Debug for TurboTransferRequest {
 
 impl TurboTransferRequest {
     /// Construct a valid confidential transfer in `bucket_id` from `sender_slot` (with known
-    /// `sender_balance`) sending `amount` to `recipient_slot` using one batched OS entropy read.
+    /// `sender_balance`) sending `amount` to `recipient_slot` (with known `recipient_balance`)
+    /// using one batched OS entropy read. Enforces 52-bit bounds on `amount`, sender remainder,
+    /// and recipient post-credit balance (`M-05`).
     pub fn new(
         bucket_id: usize,
         sender_slot: usize,
         sender_balance: u128,
         recipient_slot: usize,
+        recipient_balance: u128,
         amount: u128,
     ) -> Result<Self, TurboShieldedError> {
         if sender_slot >= TURBO_BUCKET_SIZE {
@@ -1577,43 +1593,65 @@ impl TurboTransferRequest {
         let max_val = (1u128 << TURBO_RANGE_BITS) - 1;
         if amount > max_val || sender_balance < amount || (sender_balance - amount) > max_val {
             return Err(TurboShieldedError::InvalidParameters(
-                "amount or remainder outside [0, 2^16)",
+                "amount or remainder outside [0, 2^52)",
+            ));
+        }
+        let mut recip_post = if recipient_slot == sender_slot {
+            sender_balance
+        } else {
+            recipient_balance
+                .checked_add(amount)
+                .ok_or(TurboShieldedError::InvalidParameters(
+                    "recipient post-credit balance overflow",
+                ))?
+        };
+        if recip_post > max_val {
+            return Err(TurboShieldedError::InvalidParameters(
+                "recipient post-credit balance exceeds 2^52 - 1",
             ));
         }
 
         let mut remainder = sender_balance - amount;
         const TOTAL_POLYS: usize = SQUARES_PER_TURBO_TX;
-        let mut rands = [0u128; TOTAL_POLYS * 2];
+        let mut rands = [0u128; TOTAL_POLYS];
         fill_random_field_elems(&mut rands);
 
         let mut v_bits = [[0u128; 4]; TURBO_RANGE_BITS];
         let mut r_bits = [[0u128; 4]; TURBO_RANGE_BITS];
+        let mut recip_new_bits = [[0u128; 4]; TURBO_RANGE_BITS];
         let mut selector_shares = [[0u128; 4]; TURBO_BUCKET_SIZE];
 
         let mut idx = 0usize;
         for j in 0..TURBO_RANGE_BITS {
             let vb = (amount >> j) & 1;
-            v_bits[j] = TurboLagrange3Of4::eval_poly(vb, rands[idx], rands[idx + 1]);
-            idx += 2;
+            v_bits[j] = TurboLagrange3Of4::eval_poly(vb, rands[idx], 0);
+            idx += 1;
         }
         for j in 0..TURBO_RANGE_BITS {
             let rb = (remainder >> j) & 1;
-            r_bits[j] = TurboLagrange3Of4::eval_poly(rb, rands[idx], rands[idx + 1]);
-            idx += 2;
+            r_bits[j] = TurboLagrange3Of4::eval_poly(rb, rands[idx], 0);
+            idx += 1;
+        }
+        for j in 0..TURBO_RANGE_BITS {
+            let nb = (recip_post >> j) & 1;
+            recip_new_bits[j] = TurboLagrange3Of4::eval_poly(nb, rands[idx], 0);
+            idx += 1;
         }
         for k in 0..TURBO_BUCKET_SIZE {
             let sk = if k == recipient_slot { 1u128 } else { 0u128 };
-            selector_shares[k] = TurboLagrange3Of4::eval_poly(sk, rands[idx], rands[idx + 1]);
-            idx += 2;
+            selector_shares[k] = TurboLagrange3Of4::eval_poly(sk, rands[idx], 0);
+            idx += 1;
         }
 
         zeroize_u128(&mut remainder);
+        zeroize_u128(&mut recip_post);
         zeroize_u128_slice(&mut rands);
         Ok(Self {
             bucket_id,
             sender_slot,
             v_bits,
             r_bits,
+            recip_new_bits,
             selector_shares,
         })
     }
@@ -1624,6 +1662,7 @@ impl TurboTransferRequest {
         sender_slot: usize,
         v_bits: [Share4; TURBO_RANGE_BITS],
         r_bits: [Share4; TURBO_RANGE_BITS],
+        recip_new_bits: [Share4; TURBO_RANGE_BITS],
         selector_shares: [Share4; TURBO_BUCKET_SIZE],
     ) -> Self {
         Self {
@@ -1631,6 +1670,7 @@ impl TurboTransferRequest {
             sender_slot,
             v_bits,
             r_bits,
+            recip_new_bits,
             selector_shares,
         }
     }
@@ -1640,6 +1680,7 @@ impl Drop for TurboTransferRequest {
     fn drop(&mut self) {
         zeroize_share4_slice(&mut self.v_bits);
         zeroize_share4_slice(&mut self.r_bits);
+        zeroize_share4_slice(&mut self.recip_new_bits);
         zeroize_share4_slice(&mut self.selector_shares);
     }
 }
@@ -1694,39 +1735,40 @@ fn accumulate_bool_square_rlc(
     Ok(())
 }
 
-/// Execute and verify a single full 16-bit + 16-slot confidential transfer against a mutable
-/// bucket state `[Share4; 16]` with **ZERO heap allocations** and **68 total openings**.
+/// Execute and verify a single full 52-bit + 16-slot confidential transfer against a mutable
+/// bucket state `[Share4; 16]` with **ZERO heap allocations** and **224 total openings**.
 ///
-/// Consumes and volatile-zeroizes `squares[0..48]`, `star`, and `blind_triple` unconditionally
+/// Consumes and volatile-zeroizes `squares[0..172]`, `star`, and `triples[0..17]` unconditionally
 /// (even on early parameter errors).
 ///
 /// Algebraic proof & update pipeline:
-/// 1. `48` single-opening [`BeaverSquare`] Boolean checks (`16 v_bits + 16 r_bits + 16 s_bits`)
-///    folded via Horner's rule into `[Z]` at fresh non-zero challenge `gamma in F_(2^127 - 1)`.
-/// 2. Check #49 (`B_sender - v - r == 0`) and check #50 (`sum(s_k) - 1 == 0`) folded into `[Z]`.
-/// 3. Multiplicative blinding `[Z_blind] = [rho] * [Z]` via `blind_triple` (`2` mask openings)
-///    followed by `1` degree-2 verified opening of `[Z_blind]` -> MUST equal `0` (Schwartz–Zippel
-///    soundness `Pr[cheat] <= 49 / (2^127 - 2) < 2^-121`, zero leakage on failure).
-/// 4. `1` shared opening `beta = v - b_v` + `16` openings `alpha_k = s_k - a_k` via
-///    [`BeaverStar16`] to credit `+[s_k * v]` blindly across ALL 16 bucket slots and debit `-[v]`
-///    from `sender_slot`.
+/// 1. `172` single-opening [`BeaverSquare`] Boolean checks (`52 v_bits + 52 r_bits + 52 recip_new_bits
+///    + 16 s_bits`) folded via Horner's rule into `[Z]` at fresh non-zero challenge `gamma`.
+/// 2. Blinded recipient post-debit balance `[B_recip_after_debit] = sum_{k=0}^{15} [s_k * B'_k]`
+///    (where `B'_{sender} = B_{sender} - v`) via `triples[0..16]`.
+/// 3. Fold checks: `B_sender - v - r == 0`, `(B_recip_after_debit + v) - recip_new == 0` (`M-05`),
+///    and `sum(s_k) - 1 == 0` into `[Z]`.
+/// 4. Multiplicative blinding `[Z_blind] = [rho] * [Z]` via `triples[16]` followed by dual-parity
+///    verified opening of `[Z_blind]` -> MUST equal `0`.
+/// 5. `1` shared opening `beta = v - b_v` + `16` openings `alpha_k = s_k - a_k` via [`BeaverStar16`]
+///    to credit `+[s_k * v]` blindly across ALL 16 bucket slots and debit `-[v]` from `sender_slot`.
 #[inline]
 pub fn execute_transfer_in_bucket(
     balances: &mut [Share4; TURBO_BUCKET_SIZE],
     req: &TurboTransferRequest,
     squares: &mut [BeaverSquare],
     star: &mut BeaverStar16,
-    blind_triple: &mut BeaverTriple4,
+    triples: &mut [BeaverTriple4],
     gamma: u128,
 ) -> Result<(), TurboShieldedError> {
     if req.sender_slot >= TURBO_BUCKET_SIZE {
-        wipe_remaining_tx_beaver(squares, 0, star, blind_triple);
+        wipe_remaining_tx_beaver(squares, 0, star, triples, 0);
         return Err(TurboShieldedError::InvalidSlot {
             slot: req.sender_slot,
         });
     }
     if gamma == 0 || gamma >= PRIME_P {
-        wipe_remaining_tx_beaver(squares, 0, star, blind_triple);
+        wipe_remaining_tx_beaver(squares, 0, star, triples, 0);
         return Err(TurboShieldedError::InvalidParameters(
             "RLC challenge gamma must be in [1, PRIME_P)",
         ));
@@ -1735,17 +1777,24 @@ pub fn execute_transfer_in_bucket(
     // enable canceling-residual range/conservation bypasses.
     let gamma = mul_mod_fast(gamma, random_nonzero_challenge());
     if squares.len() < SQUARES_PER_TURBO_TX {
-        wipe_remaining_tx_beaver(squares, 0, star, blind_triple);
+        wipe_remaining_tx_beaver(squares, 0, star, triples, 0);
         return Err(TurboShieldedError::BeaverSquaresExhausted {
             needed: SQUARES_PER_TURBO_TX,
             available: squares.len(),
+        });
+    }
+    if triples.len() < TRIPLES_PER_TURBO_TX {
+        wipe_remaining_tx_beaver(squares, 0, star, triples, 0);
+        return Err(TurboShieldedError::BeaverTriplesExhausted {
+            needed: TRIPLES_PER_TURBO_TX,
+            available: triples.len(),
         });
     }
     // Validate ALL 16 bucket balance slots are canonical `< PRIME_P` upfront so no subsequent
     // `add_unreduced(bal[i], t_i)` can ever overflow on corrupted non-sender slots.
     for slot in balances.iter() {
         if slot[0] >= PRIME_P || slot[1] >= PRIME_P || slot[2] >= PRIME_P || slot[3] >= PRIME_P {
-            wipe_remaining_tx_beaver(squares, 0, star, blind_triple);
+            wipe_remaining_tx_beaver(squares, 0, star, triples, 0);
             return Err(TurboShieldedError::FieldElementOutOfRange);
         }
     }
@@ -1754,7 +1803,7 @@ pub fn execute_transfer_in_bucket(
     let mut z_const: u128 = 0u128;
     let mut sq_idx = 0usize;
 
-    // 1. 16 amount bits: v_j * (v_j - 1) == 0 (16 openings).
+    // 1. 52 amount bits: v_j * (v_j - 1) == 0.
     for j in 0..TURBO_RANGE_BITS {
         if let Err(e) = accumulate_bool_square_rlc(
             &req.v_bits[j],
@@ -1763,7 +1812,7 @@ pub fn execute_transfer_in_bucket(
             &mut z,
             &mut z_const,
         ) {
-            wipe_remaining_tx_beaver(squares, sq_idx, star, blind_triple);
+            wipe_remaining_tx_beaver(squares, sq_idx, star, triples, 0);
             zeroize_u128(&mut z_const);
             zeroize_share4(&mut z);
             return Err(e);
@@ -1771,7 +1820,7 @@ pub fn execute_transfer_in_bucket(
         sq_idx += 1;
     }
 
-    // 2. 16 remainder bits: r_j * (r_j - 1) == 0 (16 openings).
+    // 2. 52 remainder bits: r_j * (r_j - 1) == 0.
     for j in 0..TURBO_RANGE_BITS {
         if let Err(e) = accumulate_bool_square_rlc(
             &req.r_bits[j],
@@ -1780,7 +1829,7 @@ pub fn execute_transfer_in_bucket(
             &mut z,
             &mut z_const,
         ) {
-            wipe_remaining_tx_beaver(squares, sq_idx, star, blind_triple);
+            wipe_remaining_tx_beaver(squares, sq_idx, star, triples, 0);
             zeroize_u128(&mut z_const);
             zeroize_share4(&mut z);
             return Err(e);
@@ -1788,14 +1837,31 @@ pub fn execute_transfer_in_bucket(
         sq_idx += 1;
     }
 
-    // 3. 16 one-hot selector bits: s_k * (s_k - 1) == 0 (16 openings), plus sum(s_k).
+    // 3. 52 recipient post-credit balance bits (M-05): recip_new_j * (recip_new_j - 1) == 0.
+    for j in 0..TURBO_RANGE_BITS {
+        if let Err(e) = accumulate_bool_square_rlc(
+            &req.recip_new_bits[j],
+            &mut squares[sq_idx],
+            gamma,
+            &mut z,
+            &mut z_const,
+        ) {
+            wipe_remaining_tx_beaver(squares, sq_idx, star, triples, 0);
+            zeroize_u128(&mut z_const);
+            zeroize_share4(&mut z);
+            return Err(e);
+        }
+        sq_idx += 1;
+    }
+
+    // 4. 16 one-hot selector bits: s_k * (s_k - 1) == 0, plus sum(s_k).
     let mut sum_s: Share4 = [0u128; 4];
     for k in 0..TURBO_BUCKET_SIZE {
         let s_k = &req.selector_shares[k];
         if let Err(e) =
             accumulate_bool_square_rlc(s_k, &mut squares[sq_idx], gamma, &mut z, &mut z_const)
         {
-            wipe_remaining_tx_beaver(squares, sq_idx, star, blind_triple);
+            wipe_remaining_tx_beaver(squares, sq_idx, star, triples, 0);
             zeroize_u128(&mut z_const);
             zeroize_share4(&mut z);
             zeroize_share4(&mut sum_s);
@@ -1808,13 +1874,83 @@ pub fn execute_transfer_in_bucket(
         sum_s[3] = add_unreduced(sum_s[3], s_k[3]);
     }
 
-    // 4. Recompose [v] and [r] with zero `mul_mod`, then fold check #49 (B_sender - v - r == 0)
-    //    and check #50 (sum(s_k) - 1 == 0) into the same Horner RLC polynomial.
+    // 5. Recompose [v], [r], and [recip_new] with zero `mul_mod`.
     let mut v_shares = compose_bits_16(&req.v_bits);
     let mut r_shares = compose_bits_16(&req.r_bits);
-    let sender_bal = &balances[req.sender_slot];
+    let mut recip_new_shares = compose_bits_16(&req.recip_new_bits);
 
-    // Check #49: eq = B_sender - v - r.
+    // 6. Compute blinded recipient post-debit balance [B_recip_after_debit] = sum s_k * B'_k
+    //    (where B'_{sender_slot} = B_{sender_slot} - v) using triples[0..16] (M-05).
+    let mut b_recip_after_debit: Share4 = [0u128; 4];
+    for k in 0..TURBO_BUCKET_SIZE {
+        let tr = &mut triples[k];
+        let mut bal_after_debit = if k == req.sender_slot {
+            share4_sub(&balances[k], &v_shares)
+        } else {
+            balances[k]
+        };
+        let d_k = match TurboLagrange3Of4::open_diff(&req.selector_shares[k], &tr.a) {
+            Ok(v) => v,
+            Err(e) => {
+                wipe_remaining_tx_beaver(squares, sq_idx, star, triples, k);
+                zeroize_u128(&mut z_const);
+                zeroize_share4_nofence(&mut z);
+                zeroize_share4_nofence(&mut sum_s);
+                zeroize_share4_nofence(&mut v_shares);
+                zeroize_share4_nofence(&mut r_shares);
+                zeroize_share4_nofence(&mut recip_new_shares);
+                zeroize_share4_nofence(&mut bal_after_debit);
+                zeroize_share4(&mut b_recip_after_debit);
+                return Err(e);
+            }
+        };
+        let f_k = match TurboLagrange3Of4::open_diff(&bal_after_debit, &tr.b) {
+            Ok(v) => v,
+            Err(e) => {
+                wipe_remaining_tx_beaver(squares, sq_idx, star, triples, k);
+                zeroize_u128(&mut z_const);
+                zeroize_share4_nofence(&mut z);
+                zeroize_share4_nofence(&mut sum_s);
+                zeroize_share4_nofence(&mut v_shares);
+                zeroize_share4_nofence(&mut r_shares);
+                zeroize_share4_nofence(&mut recip_new_shares);
+                zeroize_share4_nofence(&mut bal_after_debit);
+                zeroize_share4(&mut b_recip_after_debit);
+                return Err(e);
+            }
+        };
+        zeroize_share4_nofence(&mut bal_after_debit);
+        let df = mul_mod_fast(d_k, f_k);
+        let p0 = add_unreduced(
+            add_unreduced(tr.c[0], mul_unreduced(d_k, tr.b[0])),
+            add_unreduced(mul_unreduced(f_k, tr.a[0]), df),
+        );
+        let p1 = add_unreduced(
+            add_unreduced(tr.c[1], mul_unreduced(d_k, tr.b[1])),
+            add_unreduced(mul_unreduced(f_k, tr.a[1]), df),
+        );
+        let p2 = add_unreduced(
+            add_unreduced(tr.c[2], mul_unreduced(d_k, tr.b[2])),
+            add_unreduced(mul_unreduced(f_k, tr.a[2]), df),
+        );
+        let p3 = add_unreduced(
+            add_unreduced(tr.c[3], mul_unreduced(d_k, tr.b[3])),
+            add_unreduced(mul_unreduced(f_k, tr.a[3]), df),
+        );
+        b_recip_after_debit[0] = add_unreduced(b_recip_after_debit[0], p0);
+        b_recip_after_debit[1] = add_unreduced(b_recip_after_debit[1], p1);
+        b_recip_after_debit[2] = add_unreduced(b_recip_after_debit[2], p2);
+        b_recip_after_debit[3] = add_unreduced(b_recip_after_debit[3], p3);
+        tr.wipe_in_place_nofence();
+    }
+    b_recip_after_debit[0] = canon_le_p(b_recip_after_debit[0]);
+    b_recip_after_debit[1] = canon_le_p(b_recip_after_debit[1]);
+    b_recip_after_debit[2] = canon_le_p(b_recip_after_debit[2]);
+    b_recip_after_debit[3] = canon_le_p(b_recip_after_debit[3]);
+
+    // 7. Fold sender balance (B_sender - v - r == 0), recipient post-credit balance
+    //    ((B_recip_after_debit + v) - recip_new == 0), and selector sum (sum(s_k) - 1 == 0).
+    let sender_bal = &balances[req.sender_slot];
     z[0] = add_unreduced(
         mul_unreduced(z[0], gamma),
         sub_mod(sub_mod(sender_bal[0], v_shares[0]), r_shares[0]),
@@ -1834,7 +1970,40 @@ pub fn execute_transfer_in_bucket(
     zeroize_share4_nofence(&mut r_shares);
     z_const = mul_unreduced(z_const, gamma);
 
-    // Check #50: sum(s_k) - 1 (subtracting 1 folded into z_const via + (PRIME_P - 1)).
+    // Recipient post-credit balance check (M-05): B_recip_after_debit + v - recip_new == 0.
+    z[0] = add_unreduced(
+        mul_unreduced(z[0], gamma),
+        sub_mod(
+            add_mod(b_recip_after_debit[0], v_shares[0]),
+            recip_new_shares[0],
+        ),
+    );
+    z[1] = add_unreduced(
+        mul_unreduced(z[1], gamma),
+        sub_mod(
+            add_mod(b_recip_after_debit[1], v_shares[1]),
+            recip_new_shares[1],
+        ),
+    );
+    z[2] = add_unreduced(
+        mul_unreduced(z[2], gamma),
+        sub_mod(
+            add_mod(b_recip_after_debit[2], v_shares[2]),
+            recip_new_shares[2],
+        ),
+    );
+    z[3] = add_unreduced(
+        mul_unreduced(z[3], gamma),
+        sub_mod(
+            add_mod(b_recip_after_debit[3], v_shares[3]),
+            recip_new_shares[3],
+        ),
+    );
+    zeroize_share4_nofence(&mut b_recip_after_debit);
+    zeroize_share4_nofence(&mut recip_new_shares);
+    z_const = mul_unreduced(z_const, gamma);
+
+    // Selector sum check: sum(s_k) - 1 == 0.
     z[0] = add_unreduced(mul_unreduced(z[0], gamma), sum_s[0]);
     z[1] = add_unreduced(mul_unreduced(z[1], gamma), sum_s[1]);
     z[2] = add_unreduced(mul_unreduced(z[2], gamma), sum_s[2]);
@@ -1842,8 +2011,8 @@ pub fn execute_transfer_in_bucket(
     z_const = add_unreduced(mul_unreduced(z_const, gamma), PRIME_P - 1);
     zeroize_share4_nofence(&mut sum_s);
 
-    // Finalize canonical [Z] = z + z_const and blind with uniform non-zero [rho] via one
-    // Beaver triple ([Z_blind] = [rho] * [Z]) so a non-zero opening leaks ZERO bits!
+    // Finalize canonical [Z] = z + z_const and blind with uniform non-zero [rho] via triples[16]
+    // ([Z_blind] = [rho] * [Z]) so a non-zero opening leaks ZERO bits!
     let mut z_final: Share4 = [
         canon_le_p(add_unreduced(z[0], z_const)),
         canon_le_p(add_unreduced(z[1], z_const)),
@@ -1853,6 +2022,7 @@ pub fn execute_transfer_in_bucket(
     zeroize_u128(&mut z_const);
     zeroize_share4_nofence(&mut z);
 
+    let blind_triple = &mut triples[TURBO_BUCKET_SIZE];
     let mut rho = random_nonzero_share4_fast();
     let mut d_r = match TurboLagrange3Of4::open_diff(&rho, &blind_triple.a) {
         Ok(v) => v,
@@ -1920,7 +2090,7 @@ pub fn execute_transfer_in_bucket(
         }
     }
 
-    // 5. Shared-Factor Beaver Star 16-slot blinded recipient update (1 + 16 = 17 openings):
+    // 8. Shared-Factor Beaver Star 16-slot blinded recipient update (1 + 16 = 17 openings):
     //    Open beta = v - b_v ONCE, then open alpha_k = s_k - a_k for k = 0..16, and apply
     //    credit_k = c_k + alpha_k * b_v + beta * a_k + alpha_k * beta directly into balances[k].
     let mut beta = match TurboLagrange3Of4::open_diff(&v_shares, &star.b_v) {
@@ -1996,13 +2166,14 @@ pub fn execute_transfer_in_bucket(
     Ok(())
 }
 
-/// Wipe any unconsumed squares, the star, and the blinding triple on an early error exit.
+/// Wipe any unconsumed squares, the star, and triples on an early error exit.
 #[inline]
 fn wipe_remaining_tx_beaver(
     squares: &mut [BeaverSquare],
     from_idx: usize,
     star: &mut BeaverStar16,
-    blind_triple: &mut BeaverTriple4,
+    triples: &mut [BeaverTriple4],
+    from_tr: usize,
 ) {
     let end = squares.len().min(SQUARES_PER_TURBO_TX);
     if from_idx < end {
@@ -2010,8 +2181,13 @@ fn wipe_remaining_tx_beaver(
             sq.wipe_in_place_nofence();
         }
     }
+    let tr_end = triples.len().min(TRIPLES_PER_TURBO_TX);
+    if from_tr < tr_end {
+        for tr in &mut triples[from_tr..tr_end] {
+            tr.wipe_in_place_nofence();
+        }
+    }
     star.wipe_in_place_nofence();
-    blind_triple.wipe_in_place_nofence();
     compiler_fence(Ordering::SeqCst);
 }
 
@@ -2022,12 +2198,13 @@ fn wipe_remaining_tx_beaver(
 /// Zero-heap-allocation **Symmetric Blinded** confidential transfer request hiding **BOTH** the
 /// sender slot inside `sender_bucket` AND the recipient slot inside `recipient_bucket`.
 ///
-/// Carries stack-allocated `(3, 4)` Shamir shares of:
+/// Carries stack-allocated `(2, 4)` Shamir shares of:
 /// - `16` blinded one-hot sender selector bits `e_k in {0, 1}` with `sum(e_k) == 1`,
 /// - `16` blinded one-hot recipient selector bits `s_k in {0, 1}` with `sum(s_k) == 1`,
-/// - secret-shared amount `[v]` (consistent with `sum_{j=0}^{15} 2^j * [v_j]`),
-/// - `16` amount range bits `v_j in {0, 1}`,
-/// - `16` remainder range bits `r_j in {0, 1}` (`r = B_sender - v`).
+/// - secret-shared amount `[v]` (consistent with `sum_{j=0}^{51} 2^j * [v_j]`),
+/// - `52` amount range bits `v_j in {0, 1}`,
+/// - `52` remainder range bits `r_j in {0, 1}` (`r = B_sender - v`),
+/// - `52` recipient post-credit balance bits `recip_new_j in {0, 1}` (`recip_new = B_recip_post`).
 pub struct SymmetricShieldedTxRequest {
     pub sender_bucket: usize,
     pub recipient_bucket: usize,
@@ -2036,6 +2213,7 @@ pub struct SymmetricShieldedTxRequest {
     pub amount_share: Share4,
     pub v_bits: [Share4; TURBO_RANGE_BITS],
     pub r_bits: [Share4; TURBO_RANGE_BITS],
+    pub recip_new_bits: [Share4; TURBO_RANGE_BITS],
 }
 
 impl fmt::Debug for SymmetricShieldedTxRequest {
@@ -2050,15 +2228,17 @@ impl fmt::Debug for SymmetricShieldedTxRequest {
 
 impl SymmetricShieldedTxRequest {
     /// Construct a valid symmetric blinded transfer from `(sender_bucket, sender_slot)` (with known
-    /// `sender_balance`) sending `amount` to `(recipient_bucket, recipient_slot)` in one batched
-    /// OS entropy read. Supports BOTH cross-bucket and intra-bucket (`sender_bucket == recipient_bucket`)
-    /// transfers.
+    /// `sender_balance`) sending `amount` to `(recipient_bucket, recipient_slot)` (with known
+    /// `recipient_balance`) in one batched OS entropy read. Supports BOTH cross-bucket and
+    /// intra-bucket (`sender_bucket == recipient_bucket`) transfers, enforcing 52-bit range bounds
+    /// on amount, sender remainder, and recipient post-credit balance (`M-05`).
     pub fn new(
         sender_bucket: usize,
         recipient_bucket: usize,
         sender_slot: usize,
         sender_balance: u128,
         recipient_slot: usize,
+        recipient_balance: u128,
         amount: u128,
     ) -> Result<Self, TurboShieldedError> {
         if sender_slot >= TURBO_BUCKET_SIZE {
@@ -2072,44 +2252,66 @@ impl SymmetricShieldedTxRequest {
         let max_val = (1u128 << TURBO_RANGE_BITS) - 1;
         if amount > max_val || sender_balance < amount || (sender_balance - amount) > max_val {
             return Err(TurboShieldedError::InvalidParameters(
-                "amount or remainder outside [0, 2^16)",
+                "amount or remainder outside [0, 2^52)",
+            ));
+        }
+        let mut recip_post =
+            if sender_bucket == recipient_bucket && sender_slot == recipient_slot {
+                sender_balance
+            } else {
+                recipient_balance
+                    .checked_add(amount)
+                    .ok_or(TurboShieldedError::InvalidParameters(
+                        "recipient post-credit balance overflow",
+                    ))?
+            };
+        if recip_post > max_val {
+            return Err(TurboShieldedError::InvalidParameters(
+                "recipient post-credit balance exceeds 2^52 - 1",
             ));
         }
 
         let mut remainder = sender_balance - amount;
         const TOTAL_POLYS: usize = SQUARES_PER_SYMMETRIC_TX;
-        let mut rands = [0u128; TOTAL_POLYS * 2];
+        let mut rands = [0u128; TOTAL_POLYS];
         fill_random_field_elems(&mut rands);
 
         let mut v_bits = [[0u128; 4]; TURBO_RANGE_BITS];
         let mut r_bits = [[0u128; 4]; TURBO_RANGE_BITS];
+        let mut recip_new_bits = [[0u128; 4]; TURBO_RANGE_BITS];
         let mut sender_selector = [[0u128; 4]; TURBO_BUCKET_SIZE];
         let mut recipient_selector = [[0u128; 4]; TURBO_BUCKET_SIZE];
 
         let mut idx = 0usize;
         for j in 0..TURBO_RANGE_BITS {
             let vb = (amount >> j) & 1;
-            v_bits[j] = TurboLagrange3Of4::eval_poly(vb, rands[idx], rands[idx + 1]);
-            idx += 2;
+            v_bits[j] = TurboLagrange3Of4::eval_poly(vb, rands[idx], 0);
+            idx += 1;
         }
         for j in 0..TURBO_RANGE_BITS {
             let rb = (remainder >> j) & 1;
-            r_bits[j] = TurboLagrange3Of4::eval_poly(rb, rands[idx], rands[idx + 1]);
-            idx += 2;
+            r_bits[j] = TurboLagrange3Of4::eval_poly(rb, rands[idx], 0);
+            idx += 1;
+        }
+        for j in 0..TURBO_RANGE_BITS {
+            let nb = (recip_post >> j) & 1;
+            recip_new_bits[j] = TurboLagrange3Of4::eval_poly(nb, rands[idx], 0);
+            idx += 1;
         }
         for k in 0..TURBO_BUCKET_SIZE {
             let ek = if k == sender_slot { 1u128 } else { 0u128 };
-            sender_selector[k] = TurboLagrange3Of4::eval_poly(ek, rands[idx], rands[idx + 1]);
-            idx += 2;
+            sender_selector[k] = TurboLagrange3Of4::eval_poly(ek, rands[idx], 0);
+            idx += 1;
         }
         for k in 0..TURBO_BUCKET_SIZE {
             let sk = if k == recipient_slot { 1u128 } else { 0u128 };
-            recipient_selector[k] = TurboLagrange3Of4::eval_poly(sk, rands[idx], rands[idx + 1]);
-            idx += 2;
+            recipient_selector[k] = TurboLagrange3Of4::eval_poly(sk, rands[idx], 0);
+            idx += 1;
         }
 
         let amount_share = compose_bits_16(&v_bits);
         zeroize_u128(&mut remainder);
+        zeroize_u128(&mut recip_post);
         zeroize_u128_slice(&mut rands);
         Ok(Self {
             sender_bucket,
@@ -2119,6 +2321,7 @@ impl SymmetricShieldedTxRequest {
             amount_share,
             v_bits,
             r_bits,
+            recip_new_bits,
         })
     }
 
@@ -2131,6 +2334,7 @@ impl SymmetricShieldedTxRequest {
         recipient_selector: [Share4; TURBO_BUCKET_SIZE],
         v_bits: [Share4; TURBO_RANGE_BITS],
         r_bits: [Share4; TURBO_RANGE_BITS],
+        recip_new_bits: [Share4; TURBO_RANGE_BITS],
     ) -> Self {
         let amount_share = compose_bits_16(&v_bits);
         Self {
@@ -2141,10 +2345,12 @@ impl SymmetricShieldedTxRequest {
             amount_share,
             v_bits,
             r_bits,
+            recip_new_bits,
         }
     }
 
     /// Construct from raw share arrays including an explicit `amount_share` (for adversarial tests).
+    #[allow(clippy::too_many_arguments)]
     pub fn new_raw_with_amount(
         sender_bucket: usize,
         recipient_bucket: usize,
@@ -2153,6 +2359,7 @@ impl SymmetricShieldedTxRequest {
         amount_share: Share4,
         v_bits: [Share4; TURBO_RANGE_BITS],
         r_bits: [Share4; TURBO_RANGE_BITS],
+        recip_new_bits: [Share4; TURBO_RANGE_BITS],
     ) -> Self {
         Self {
             sender_bucket,
@@ -2162,6 +2369,7 @@ impl SymmetricShieldedTxRequest {
             amount_share,
             v_bits,
             r_bits,
+            recip_new_bits,
         }
     }
 }
@@ -2173,6 +2381,7 @@ impl Drop for SymmetricShieldedTxRequest {
         zeroize_share4(&mut self.amount_share);
         zeroize_share4_slice(&mut self.v_bits);
         zeroize_share4_slice(&mut self.r_bits);
+        zeroize_share4_slice(&mut self.recip_new_bits);
     }
 }
 
@@ -2301,7 +2510,7 @@ pub fn execute_symmetric_blinded_transfer_in_buckets(
         sq_idx += 1;
     }
 
-    // 2. 16 remainder bits: r_j * (r_j - 1) == 0 (16 openings).
+    // 2. 52 remainder bits: r_j * (r_j - 1) == 0.
     for j in 0..TURBO_RANGE_BITS {
         if let Err(e) = accumulate_bool_square_rlc(
             &req.r_bits[j],
@@ -2318,7 +2527,24 @@ pub fn execute_symmetric_blinded_transfer_in_buckets(
         sq_idx += 1;
     }
 
-    // 3. 16 sender one-hot selector bits: e_k * (e_k - 1) == 0 (16 openings) + sum(e_k).
+    // 2b. 52 recipient post-credit balance bits (M-05): recip_new_j * (recip_new_j - 1) == 0.
+    for j in 0..TURBO_RANGE_BITS {
+        if let Err(e) = accumulate_bool_square_rlc(
+            &req.recip_new_bits[j],
+            &mut squares[sq_idx],
+            gamma,
+            &mut z,
+            &mut z_const,
+        ) {
+            wipe_remaining_symmetric_beaver(squares, sq_idx, star32, triples, 0);
+            zeroize_u128(&mut z_const);
+            zeroize_share4(&mut z);
+            return Err(e);
+        }
+        sq_idx += 1;
+    }
+
+    // 3. 16 sender one-hot selector bits: e_k * (e_k - 1) == 0 + sum(e_k).
     let mut sum_e: Share4 = [0u128; 4];
     for k in 0..TURBO_BUCKET_SIZE {
         let e_k = &req.sender_selector[k];
@@ -2338,7 +2564,7 @@ pub fn execute_symmetric_blinded_transfer_in_buckets(
         sum_e[3] = add_unreduced(sum_e[3], e_k[3]);
     }
 
-    // 4. 16 recipient one-hot selector bits: s_k * (s_k - 1) == 0 (16 openings) + sum(s_k).
+    // 4. 16 recipient one-hot selector bits: s_k * (s_k - 1) == 0 + sum(s_k).
     let mut sum_s: Share4 = [0u128; 4];
     for k in 0..TURBO_BUCKET_SIZE {
         let s_k = &req.recipient_selector[k];
@@ -2359,8 +2585,131 @@ pub fn execute_symmetric_blinded_transfer_in_buckets(
         sum_s[3] = add_unreduced(sum_s[3], s_k[3]);
     }
 
-    // 5. Blinded sender balance inner product `[B_sender] = sum_{k=0}^{15} [e_k * B_k]`
-    //    using `triples[0..16]` (32 openings, all parallel in RTT 1).
+    // Recompose [v], [r], and [recip_new] with zero `mul_mod`.
+    let mut v_shares = compose_bits_16(&req.v_bits);
+    let mut r_shares = compose_bits_16(&req.r_bits);
+    let mut recip_new_shares = compose_bits_16(&req.recip_new_bits);
+
+    // 5a. Compute 32-Slot Shared-Factor BeaverStar32 debits and credits on stack BEFORE state
+    //     mutation so intra-bucket post-debit balances are exact even for self-transfers.
+    //     All opened masks (`beta`, `alpha_e`, `alpha_s`) are blinded by fresh uniform bank masks.
+    let mut beta = match TurboLagrange3Of4::open_diff(&v_shares, &star32.b_v) {
+        Ok(b) => b,
+        Err(e) => {
+            wipe_remaining_symmetric_beaver(squares, sq_idx, star32, triples, 0);
+            zeroize_u128(&mut z_const);
+            zeroize_share4_nofence(&mut z);
+            zeroize_share4_nofence(&mut sum_e);
+            zeroize_share4_nofence(&mut sum_s);
+            zeroize_share4_nofence(&mut v_shares);
+            zeroize_share4_nofence(&mut r_shares);
+            zeroize_share4(&mut recip_new_shares);
+            return Err(e);
+        }
+    };
+    let mut alpha_e = [0u128; TURBO_BUCKET_SIZE];
+    for k in 0..TURBO_BUCKET_SIZE {
+        match TurboLagrange3Of4::open_diff(&req.sender_selector[k], &star32.a[k]) {
+            Ok(ak) => alpha_e[k] = ak,
+            Err(e) => {
+                wipe_remaining_symmetric_beaver(squares, sq_idx, star32, triples, 0);
+                zeroize_u128(&mut z_const);
+                zeroize_u128(&mut beta);
+                zeroize_share4_nofence(&mut z);
+                zeroize_share4_nofence(&mut sum_e);
+                zeroize_share4_nofence(&mut sum_s);
+                zeroize_share4_nofence(&mut v_shares);
+                zeroize_share4_nofence(&mut r_shares);
+                zeroize_share4_nofence(&mut recip_new_shares);
+                zeroize_u128_slice(&mut alpha_e);
+                return Err(e);
+            }
+        }
+    }
+    let mut alpha_s = [0u128; TURBO_BUCKET_SIZE];
+    for k in 0..TURBO_BUCKET_SIZE {
+        match TurboLagrange3Of4::open_diff(
+            &req.recipient_selector[k],
+            &star32.a[TURBO_BUCKET_SIZE + k],
+        ) {
+            Ok(ak) => alpha_s[k] = ak,
+            Err(e) => {
+                wipe_remaining_symmetric_beaver(squares, sq_idx, star32, triples, 0);
+                zeroize_u128(&mut z_const);
+                zeroize_u128(&mut beta);
+                zeroize_share4_nofence(&mut z);
+                zeroize_share4_nofence(&mut sum_e);
+                zeroize_share4_nofence(&mut sum_s);
+                zeroize_share4_nofence(&mut v_shares);
+                zeroize_share4_nofence(&mut r_shares);
+                zeroize_share4_nofence(&mut recip_new_shares);
+                zeroize_u128_slice(&mut alpha_e);
+                zeroize_u128_slice(&mut alpha_s);
+                return Err(e);
+            }
+        }
+    }
+
+    let mut debits = [[0u128; 4]; TURBO_BUCKET_SIZE];
+    let mut credits = [[0u128; 4]; TURBO_BUCKET_SIZE];
+    {
+        let bv = &star32.b_v;
+        for k in 0..TURBO_BUCKET_SIZE {
+            let ae = alpha_e[k];
+            let ab = mul_unreduced(ae, beta);
+            let ak = &star32.a[k];
+            let ck = &star32.c[k];
+            debits[k] = [
+                canon_le_p(add_unreduced(
+                    add_unreduced(mul_unreduced(ae, bv[0]), mul_unreduced(beta, ak[0])),
+                    add_unreduced(ck[0], ab),
+                )),
+                canon_le_p(add_unreduced(
+                    add_unreduced(mul_unreduced(ae, bv[1]), mul_unreduced(beta, ak[1])),
+                    add_unreduced(ck[1], ab),
+                )),
+                canon_le_p(add_unreduced(
+                    add_unreduced(mul_unreduced(ae, bv[2]), mul_unreduced(beta, ak[2])),
+                    add_unreduced(ck[2], ab),
+                )),
+                canon_le_p(add_unreduced(
+                    add_unreduced(mul_unreduced(ae, bv[3]), mul_unreduced(beta, ak[3])),
+                    add_unreduced(ck[3], ab),
+                )),
+            ];
+        }
+        for k in 0..TURBO_BUCKET_SIZE {
+            let a_s = alpha_s[k];
+            let ab = mul_unreduced(a_s, beta);
+            let ak = &star32.a[TURBO_BUCKET_SIZE + k];
+            let ck = &star32.c[TURBO_BUCKET_SIZE + k];
+            credits[k] = [
+                canon_le_p(add_unreduced(
+                    add_unreduced(mul_unreduced(a_s, bv[0]), mul_unreduced(beta, ak[0])),
+                    add_unreduced(ck[0], ab),
+                )),
+                canon_le_p(add_unreduced(
+                    add_unreduced(mul_unreduced(a_s, bv[1]), mul_unreduced(beta, ak[1])),
+                    add_unreduced(ck[1], ab),
+                )),
+                canon_le_p(add_unreduced(
+                    add_unreduced(mul_unreduced(a_s, bv[2]), mul_unreduced(beta, ak[2])),
+                    add_unreduced(ck[2], ab),
+                )),
+                canon_le_p(add_unreduced(
+                    add_unreduced(mul_unreduced(a_s, bv[3]), mul_unreduced(beta, ak[3])),
+                    add_unreduced(ck[3], ab),
+                )),
+            ];
+        }
+    }
+    star32.wipe_in_place_nofence();
+    zeroize_u128(&mut beta);
+    zeroize_u128_slice(&mut alpha_e);
+    zeroize_u128_slice(&mut alpha_s);
+
+    // 5b. Blinded sender balance inner product `[B_sender] = sum_{k=0}^{15} [e_k * B_k]`
+    //     using `triples[0..16]`.
     let mut b_sender: Share4 = [0u128; 4];
     for k in 0..TURBO_BUCKET_SIZE {
         let tr = &mut triples[k];
@@ -2372,6 +2721,11 @@ pub fn execute_symmetric_blinded_transfer_in_buckets(
                 zeroize_share4_nofence(&mut z);
                 zeroize_share4_nofence(&mut sum_e);
                 zeroize_share4_nofence(&mut sum_s);
+                zeroize_share4_nofence(&mut v_shares);
+                zeroize_share4_nofence(&mut r_shares);
+                zeroize_share4_nofence(&mut recip_new_shares);
+                zeroize_share4_slice(&mut debits);
+                zeroize_share4_slice(&mut credits);
                 zeroize_share4(&mut b_sender);
                 return Err(e);
             }
@@ -2384,6 +2738,11 @@ pub fn execute_symmetric_blinded_transfer_in_buckets(
                 zeroize_share4_nofence(&mut z);
                 zeroize_share4_nofence(&mut sum_e);
                 zeroize_share4_nofence(&mut sum_s);
+                zeroize_share4_nofence(&mut v_shares);
+                zeroize_share4_nofence(&mut r_shares);
+                zeroize_share4_nofence(&mut recip_new_shares);
+                zeroize_share4_slice(&mut debits);
+                zeroize_share4_slice(&mut credits);
                 zeroize_share4(&mut b_sender);
                 return Err(e);
             }
@@ -2416,13 +2775,89 @@ pub fn execute_symmetric_blinded_transfer_in_buckets(
     b_sender[2] = canon_le_p(b_sender[2]);
     b_sender[3] = canon_le_p(b_sender[3]);
 
-    // 6. Recompose [v] and [r] with zero `mul_mod`, then fold Checks #65, #66, #67 into [Z]:
-    //    - Check #65: B_sender - v - r == 0
-    //    - Check #66: sum(e_k) - 1 == 0
-    //    - Check #67: sum(s_k) - 1 == 0
-    let mut v_shares = compose_bits_16(&req.v_bits);
-    let mut r_shares = compose_bits_16(&req.r_bits);
+    // 5c. Blinded recipient post-debit balance inner product (M-05):
+    //     `[B_recip_after_debit] = sum_{k=0}^{15} [s_k * B'_k]` using `triples[16..32]`.
+    let mut b_recip_after_debit: Share4 = [0u128; 4];
+    for k in 0..TURBO_BUCKET_SIZE {
+        let tr_idx = TURBO_BUCKET_SIZE + k;
+        let tr = &mut triples[tr_idx];
+        let mut dst_bal_after_debit = match recipient_balances.as_deref() {
+            Some(dst) => dst[k],
+            None => share4_sub(&sender_balances[k], &debits[k]),
+        };
+        let d_k = match TurboLagrange3Of4::open_diff(&req.recipient_selector[k], &tr.a) {
+            Ok(v) => v,
+            Err(e) => {
+                wipe_remaining_symmetric_beaver(squares, sq_idx, star32, triples, tr_idx);
+                zeroize_u128(&mut z_const);
+                zeroize_share4_nofence(&mut z);
+                zeroize_share4_nofence(&mut sum_e);
+                zeroize_share4_nofence(&mut sum_s);
+                zeroize_share4_nofence(&mut v_shares);
+                zeroize_share4_nofence(&mut r_shares);
+                zeroize_share4_nofence(&mut recip_new_shares);
+                zeroize_share4_nofence(&mut b_sender);
+                zeroize_share4_nofence(&mut dst_bal_after_debit);
+                zeroize_share4_slice(&mut debits);
+                zeroize_share4_slice(&mut credits);
+                zeroize_share4(&mut b_recip_after_debit);
+                return Err(e);
+            }
+        };
+        let f_k = match TurboLagrange3Of4::open_diff(&dst_bal_after_debit, &tr.b) {
+            Ok(v) => v,
+            Err(e) => {
+                wipe_remaining_symmetric_beaver(squares, sq_idx, star32, triples, tr_idx);
+                zeroize_u128(&mut z_const);
+                zeroize_share4_nofence(&mut z);
+                zeroize_share4_nofence(&mut sum_e);
+                zeroize_share4_nofence(&mut sum_s);
+                zeroize_share4_nofence(&mut v_shares);
+                zeroize_share4_nofence(&mut r_shares);
+                zeroize_share4_nofence(&mut recip_new_shares);
+                zeroize_share4_nofence(&mut b_sender);
+                zeroize_share4_nofence(&mut dst_bal_after_debit);
+                zeroize_share4_slice(&mut debits);
+                zeroize_share4_slice(&mut credits);
+                zeroize_share4(&mut b_recip_after_debit);
+                return Err(e);
+            }
+        };
+        zeroize_share4_nofence(&mut dst_bal_after_debit);
+        let df = mul_mod_fast(d_k, f_k);
+        let p0 = add_unreduced(
+            add_unreduced(tr.c[0], mul_unreduced(d_k, tr.b[0])),
+            add_unreduced(mul_unreduced(f_k, tr.a[0]), df),
+        );
+        let p1 = add_unreduced(
+            add_unreduced(tr.c[1], mul_unreduced(d_k, tr.b[1])),
+            add_unreduced(mul_unreduced(f_k, tr.a[1]), df),
+        );
+        let p2 = add_unreduced(
+            add_unreduced(tr.c[2], mul_unreduced(d_k, tr.b[2])),
+            add_unreduced(mul_unreduced(f_k, tr.a[2]), df),
+        );
+        let p3 = add_unreduced(
+            add_unreduced(tr.c[3], mul_unreduced(d_k, tr.b[3])),
+            add_unreduced(mul_unreduced(f_k, tr.a[3]), df),
+        );
+        b_recip_after_debit[0] = add_unreduced(b_recip_after_debit[0], p0);
+        b_recip_after_debit[1] = add_unreduced(b_recip_after_debit[1], p1);
+        b_recip_after_debit[2] = add_unreduced(b_recip_after_debit[2], p2);
+        b_recip_after_debit[3] = add_unreduced(b_recip_after_debit[3], p3);
+        tr.wipe_in_place_nofence();
+    }
+    b_recip_after_debit[0] = canon_le_p(b_recip_after_debit[0]);
+    b_recip_after_debit[1] = canon_le_p(b_recip_after_debit[1]);
+    b_recip_after_debit[2] = canon_le_p(b_recip_after_debit[2]);
+    b_recip_after_debit[3] = canon_le_p(b_recip_after_debit[3]);
 
+    // 6. Fold linear conservation checks into [Z]:
+    //    - B_sender - v - r == 0
+    //    - (B_recip_after_debit + v) - recip_new == 0 (M-05)
+    //    - sum(e_k) - 1 == 0
+    //    - sum(s_k) - 1 == 0
+    //    - req.amount_share - v == 0
     z[0] = add_unreduced(
         mul_unreduced(z[0], gamma),
         sub_mod(sub_mod(b_sender[0], v_shares[0]), r_shares[0]),
@@ -2443,7 +2878,40 @@ pub fn execute_symmetric_blinded_transfer_in_buckets(
     zeroize_share4_nofence(&mut r_shares);
     z_const = mul_unreduced(z_const, gamma);
 
-    // Check #66: sum(e_k) - 1.
+    // Recipient post-credit balance conservation (M-05): B_recip_after_debit + v - recip_new == 0.
+    z[0] = add_unreduced(
+        mul_unreduced(z[0], gamma),
+        sub_mod(
+            add_mod(b_recip_after_debit[0], v_shares[0]),
+            recip_new_shares[0],
+        ),
+    );
+    z[1] = add_unreduced(
+        mul_unreduced(z[1], gamma),
+        sub_mod(
+            add_mod(b_recip_after_debit[1], v_shares[1]),
+            recip_new_shares[1],
+        ),
+    );
+    z[2] = add_unreduced(
+        mul_unreduced(z[2], gamma),
+        sub_mod(
+            add_mod(b_recip_after_debit[2], v_shares[2]),
+            recip_new_shares[2],
+        ),
+    );
+    z[3] = add_unreduced(
+        mul_unreduced(z[3], gamma),
+        sub_mod(
+            add_mod(b_recip_after_debit[3], v_shares[3]),
+            recip_new_shares[3],
+        ),
+    );
+    zeroize_share4_nofence(&mut b_recip_after_debit);
+    zeroize_share4_nofence(&mut recip_new_shares);
+    z_const = mul_unreduced(z_const, gamma);
+
+    // sum(e_k) - 1 == 0.
     z[0] = add_unreduced(mul_unreduced(z[0], gamma), sum_e[0]);
     z[1] = add_unreduced(mul_unreduced(z[1], gamma), sum_e[1]);
     z[2] = add_unreduced(mul_unreduced(z[2], gamma), sum_e[2]);
@@ -2451,7 +2919,7 @@ pub fn execute_symmetric_blinded_transfer_in_buckets(
     z_const = add_unreduced(mul_unreduced(z_const, gamma), PRIME_P - 1);
     zeroize_share4_nofence(&mut sum_e);
 
-    // Check #67: sum(s_k) - 1.
+    // sum(s_k) - 1 == 0.
     z[0] = add_unreduced(mul_unreduced(z[0], gamma), sum_s[0]);
     z[1] = add_unreduced(mul_unreduced(z[1], gamma), sum_s[1]);
     z[2] = add_unreduced(mul_unreduced(z[2], gamma), sum_s[2]);
@@ -2459,9 +2927,7 @@ pub fn execute_symmetric_blinded_transfer_in_buckets(
     z_const = add_unreduced(mul_unreduced(z_const, gamma), PRIME_P - 1);
     zeroize_share4_nofence(&mut sum_s);
 
-    // Check #68 (M-09): Fold `req.amount_share - v_shares == 0` into the blinded RLC so
-    // independently re-randomized Shamir sharings of `amount` are accepted while mismatches fail
-    // inside the single zero-leak blinded RLC check!
+    // Fold `req.amount_share - v_shares == 0` into the blinded RLC.
     z[0] = add_unreduced(
         mul_unreduced(z[0], gamma),
         sub_mod(req.amount_share[0], v_shares[0]),
@@ -2489,16 +2955,17 @@ pub fn execute_symmetric_blinded_transfer_in_buckets(
     zeroize_u128(&mut z_const);
     zeroize_share4_nofence(&mut z);
 
-    // 7. Blinded Schwartz–Zippel RLC verification via `triples[16]` (3 openings: d_r, e_z, Z_blind).
-    let blind_triple = &mut triples[TURBO_BUCKET_SIZE];
+    // 7. Blinded Schwartz-Zippel RLC verification via `triples[32]`.
+    let blind_triple = &mut triples[2 * TURBO_BUCKET_SIZE];
     let mut rho = random_nonzero_share4_fast();
     let mut d_r = match TurboLagrange3Of4::open_diff(&rho, &blind_triple.a) {
         Ok(v) => v,
         Err(e) => {
-            star32.wipe_in_place_nofence();
             blind_triple.wipe_in_place_nofence();
             zeroize_share4_nofence(&mut rho);
             zeroize_share4_nofence(&mut z_final);
+            zeroize_share4_slice(&mut debits);
+            zeroize_share4_slice(&mut credits);
             zeroize_share4(&mut v_shares);
             return Err(e);
         }
@@ -2506,11 +2973,12 @@ pub fn execute_symmetric_blinded_transfer_in_buckets(
     let mut e_z = match TurboLagrange3Of4::open_diff(&z_final, &blind_triple.b) {
         Ok(v) => v,
         Err(e) => {
-            star32.wipe_in_place_nofence();
             blind_triple.wipe_in_place_nofence();
             zeroize_u128(&mut d_r);
             zeroize_share4_nofence(&mut rho);
             zeroize_share4_nofence(&mut z_final);
+            zeroize_share4_slice(&mut debits);
+            zeroize_share4_slice(&mut credits);
             zeroize_share4(&mut v_shares);
             return Err(e);
         }
@@ -2547,138 +3015,42 @@ pub fn execute_symmetric_blinded_transfer_in_buckets(
     match opened_z {
         Ok(0) => {}
         Ok(_) => {
-            star32.wipe_in_place_nofence();
+            zeroize_share4_slice(&mut debits);
+            zeroize_share4_slice(&mut credits);
             zeroize_share4(&mut v_shares);
             return Err(TurboShieldedError::RlcCheckFailed);
         }
         Err(e) => {
-            star32.wipe_in_place_nofence();
+            zeroize_share4_slice(&mut debits);
+            zeroize_share4_slice(&mut credits);
             zeroize_share4(&mut v_shares);
             return Err(e);
         }
     }
 
-    // M-09: `req.amount_share` degree-2 and equality `amount_share - v_shares == 0` were already
-    // verified upfront and folded into `[Z_blind]` above.
-
-    // 8. 32-Slot Shared-Factor BeaverStar32 update (1 shared `beta` + 16 `alpha_e` + 16 `alpha_s` = 33 openings):
-    //    Reuses a SINGLE `beta = v - b_v` opening across BOTH 16-slot sender debit and 16-slot recipient credit!
-    let mut beta = match TurboLagrange3Of4::open_diff(&v_shares, &star32.b_v) {
-        Ok(b) => b,
-        Err(e) => {
-            star32.wipe_in_place_nofence();
-            zeroize_share4(&mut v_shares);
-            return Err(e);
-        }
+    // 8. All checks passed! Atomically apply debits and credits in place.
+    for k in 0..TURBO_BUCKET_SIZE {
+        let bal = &mut sender_balances[k];
+        bal[0] = sub_mod(bal[0], debits[k][0]);
+        bal[1] = sub_mod(bal[1], debits[k][1]);
+        bal[2] = sub_mod(bal[2], debits[k][2]);
+        bal[3] = sub_mod(bal[3], debits[k][3]);
+    }
+    let dst_balances: &mut [Share4; TURBO_BUCKET_SIZE] = match recipient_balances.as_deref_mut() {
+        Some(dst) => dst,
+        None => sender_balances,
     };
-
-    let mut alpha_e = [0u128; TURBO_BUCKET_SIZE];
     for k in 0..TURBO_BUCKET_SIZE {
-        match TurboLagrange3Of4::open_diff(&req.sender_selector[k], &star32.a[k]) {
-            Ok(ak) => alpha_e[k] = ak,
-            Err(e) => {
-                star32.wipe_in_place_nofence();
-                zeroize_u128(&mut beta);
-                zeroize_share4_nofence(&mut v_shares);
-                zeroize_u128_slice(&mut alpha_e);
-                return Err(e);
-            }
-        }
+        let bal = &mut dst_balances[k];
+        bal[0] = add_mod(bal[0], credits[k][0]);
+        bal[1] = add_mod(bal[1], credits[k][1]);
+        bal[2] = add_mod(bal[2], credits[k][2]);
+        bal[3] = add_mod(bal[3], credits[k][3]);
     }
 
-    let mut alpha_s = [0u128; TURBO_BUCKET_SIZE];
-    for k in 0..TURBO_BUCKET_SIZE {
-        match TurboLagrange3Of4::open_diff(
-            &req.recipient_selector[k],
-            &star32.a[TURBO_BUCKET_SIZE + k],
-        ) {
-            Ok(ak) => alpha_s[k] = ak,
-            Err(e) => {
-                star32.wipe_in_place_nofence();
-                zeroize_u128(&mut beta);
-                zeroize_share4_nofence(&mut v_shares);
-                zeroize_u128_slice(&mut alpha_e);
-                zeroize_u128_slice(&mut alpha_s);
-                return Err(e);
-            }
-        }
-    }
-
-    // Apply all 16 blinded debits `-[e_k * v]` to `sender_balances` and all 16 blinded credits
-    // `+[s_k * v]` to `recipient_balances` (or back to `sender_balances` if intra-bucket).
-    {
-        let bv = &star32.b_v;
-        for k in 0..TURBO_BUCKET_SIZE {
-            let ae = alpha_e[k];
-            let ab = mul_unreduced(ae, beta);
-            let ak = &star32.a[k];
-            let ck = &star32.c[k];
-            let bal = &mut sender_balances[k];
-
-            let d0 = canon_le_p(add_unreduced(
-                add_unreduced(mul_unreduced(ae, bv[0]), mul_unreduced(beta, ak[0])),
-                add_unreduced(ck[0], ab),
-            ));
-            let d1 = canon_le_p(add_unreduced(
-                add_unreduced(mul_unreduced(ae, bv[1]), mul_unreduced(beta, ak[1])),
-                add_unreduced(ck[1], ab),
-            ));
-            let d2 = canon_le_p(add_unreduced(
-                add_unreduced(mul_unreduced(ae, bv[2]), mul_unreduced(beta, ak[2])),
-                add_unreduced(ck[2], ab),
-            ));
-            let d3 = canon_le_p(add_unreduced(
-                add_unreduced(mul_unreduced(ae, bv[3]), mul_unreduced(beta, ak[3])),
-                add_unreduced(ck[3], ab),
-            ));
-
-            bal[0] = sub_mod(bal[0], d0);
-            bal[1] = sub_mod(bal[1], d1);
-            bal[2] = sub_mod(bal[2], d2);
-            bal[3] = sub_mod(bal[3], d3);
-        }
-
-        let dst_balances: &mut [Share4; TURBO_BUCKET_SIZE] = match recipient_balances.as_deref_mut()
-        {
-            Some(dst) => dst,
-            None => sender_balances,
-        };
-        for k in 0..TURBO_BUCKET_SIZE {
-            let a_s = alpha_s[k];
-            let ab = mul_unreduced(a_s, beta);
-            let ak = &star32.a[TURBO_BUCKET_SIZE + k];
-            let ck = &star32.c[TURBO_BUCKET_SIZE + k];
-            let bal = &mut dst_balances[k];
-
-            let c0 = add_unreduced(
-                add_unreduced(mul_unreduced(a_s, bv[0]), mul_unreduced(beta, ak[0])),
-                add_unreduced(ck[0], ab),
-            );
-            let c1 = add_unreduced(
-                add_unreduced(mul_unreduced(a_s, bv[1]), mul_unreduced(beta, ak[1])),
-                add_unreduced(ck[1], ab),
-            );
-            let c2 = add_unreduced(
-                add_unreduced(mul_unreduced(a_s, bv[2]), mul_unreduced(beta, ak[2])),
-                add_unreduced(ck[2], ab),
-            );
-            let c3 = add_unreduced(
-                add_unreduced(mul_unreduced(a_s, bv[3]), mul_unreduced(beta, ak[3])),
-                add_unreduced(ck[3], ab),
-            );
-
-            bal[0] = canon_le_p(add_unreduced(bal[0], c0));
-            bal[1] = canon_le_p(add_unreduced(bal[1], c1));
-            bal[2] = canon_le_p(add_unreduced(bal[2], c2));
-            bal[3] = canon_le_p(add_unreduced(bal[3], c3));
-        }
-    }
-
-    star32.wipe_in_place_nofence();
-    zeroize_u128(&mut beta);
-    zeroize_share4_nofence(&mut v_shares);
-    zeroize_u128_slice(&mut alpha_e);
-    zeroize_u128_slice(&mut alpha_s);
+    zeroize_share4_slice(&mut debits);
+    zeroize_share4_slice(&mut credits);
+    zeroize_share4(&mut v_shares);
     Ok(())
 }
 
@@ -2808,7 +3180,12 @@ unsafe fn run_worker_job(job: WorkerJob) -> Option<TurboShieldedError> {
                 std::slice::from_raw_parts_mut(job.squares_ptr.add(sq_off), SQUARES_PER_TURBO_TX)
             };
             let tx_star = unsafe { &mut *job.stars_ptr.add(star_off) };
-            let tx_triple = unsafe { &mut *job.triples_ptr.add(triple_off) };
+            let tx_triples = unsafe {
+                std::slice::from_raw_parts_mut(
+                    job.triples_ptr.add(triple_off),
+                    TRIPLES_PER_TURBO_TX,
+                )
+            };
             sq_off += SQUARES_PER_TURBO_TX;
             star_off += STARS_PER_TURBO_TX;
             triple_off += TRIPLES_PER_TURBO_TX;
@@ -2818,7 +3195,7 @@ unsafe fn run_worker_job(job: WorkerJob) -> Option<TurboShieldedError> {
                 req,
                 tx_squares,
                 tx_star,
-                tx_triple,
+                tx_triples,
                 job.gamma,
             ) {
                 // Wipe any remaining unconsumed Beaver items assigned to this worker's shard
@@ -3205,7 +3582,7 @@ impl TurboShieldedCluster {
             req,
             squares,
             &mut stars[0],
-            &mut triples[0],
+            triples,
             gamma,
         );
         match res {
@@ -3854,7 +4231,9 @@ pub fn run_turbo_shielded_bench() -> TurboShieldedBench {
     let mut tracked_bal = vec![[initial_bal; TURBO_BUCKET_SIZE]; num_buckets];
     let mut warmup_reqs = Vec::with_capacity(num_buckets);
     for b in 0..num_buckets {
-        let req = TurboTransferRequest::new(b, 0, tracked_bal[b][0], 1, 1).expect("warmup req");
+        let req =
+            TurboTransferRequest::new(b, 0, tracked_bal[b][0], 1, tracked_bal[b][1], 1)
+                .expect("warmup req");
         tracked_bal[b][0] -= 1;
         tracked_bal[b][1] += 1;
         warmup_reqs.push(req);
@@ -3871,9 +4250,15 @@ pub fn run_turbo_shielded_bench() -> TurboShieldedBench {
             let sender = i % TURBO_BUCKET_SIZE;
             let recipient = (sender + 1) % TURBO_BUCKET_SIZE;
             let amount = 5u128;
-            let req =
-                TurboTransferRequest::new(b, sender, tracked_bal[b][sender], recipient, amount)
-                    .expect("valid request");
+            let req = TurboTransferRequest::new(
+                b,
+                sender,
+                tracked_bal[b][sender],
+                recipient,
+                tracked_bal[b][recipient],
+                amount,
+            )
+            .expect("valid request");
             tracked_bal[b][sender] -= amount;
             tracked_bal[b][recipient] += amount;
             requests.push(req);
@@ -3976,6 +4361,7 @@ pub fn run_symmetric_shielded_bench() -> SymmetricShieldedBench {
                 sender,
                 tracked_bal[src_b][sender],
                 recipient,
+                tracked_bal[dst_b][recipient],
                 amount,
             )
             .expect("valid symmetric blinded request");
@@ -4107,6 +4493,7 @@ mod tests {
                     sender,
                     expected[b][sender],
                     recipient,
+                    expected[b][recipient],
                     amount,
                 )
                 .unwrap();
@@ -4132,10 +4519,9 @@ mod tests {
             }
         }
 
-        // 2. Information-theoretic privacy: EVERY slot in bucket 0 (including non-recipients!)
-        //    re-randomized, and any coalition of < 3 validators learns 0 bits (2 shares can
-        //    perfectly explain ANY hypothetical secret balance).
-        let inv2 = (PRIME_P + 1) / 2;
+        // 2. Information-theoretic privacy under (2, 4) active-secure honest-majority Shamir:
+        //    EVERY slot in bucket 0 (including non-recipients!) re-randomized, and any single
+        //    corrupt validator (`f = 1`) learns 0 bits (1 share perfectly explains ANY secret).
         for s in 0..TURBO_BUCKET_SIZE {
             let post = *cluster.balance_shares(0, s).unwrap();
             assert_ne!(
@@ -4143,14 +4529,10 @@ mod tests {
                 "slot {s} share must re-randomize even when not a recipient"
             );
             let y1 = post[0];
-            let y2 = post[1];
             for hypothetical in [0u128, 777, 65_535, PRIME_P - 1] {
-                let rhs = sub_mod(add_mod(y2, hypothetical), add_mod(y1, y1));
-                let c2 = mul_mod(rhs, inv2);
-                let c1 = sub_mod(sub_mod(y1, hypothetical), c2);
-                let forged = TurboLagrange3Of4::eval_poly(hypothetical, c1, c2);
+                let c1 = sub_mod(y1, hypothetical);
+                let forged = TurboLagrange3Of4::eval_poly(hypothetical, c1, 0);
                 assert_eq!(forged[0], y1);
-                assert_eq!(forged[1], y2);
                 assert_eq!(
                     TurboLagrange3Of4::reconstruct_and_verify(&forged).unwrap(),
                     hypothetical
@@ -4193,6 +4575,7 @@ mod tests {
             0,
             make_bits(init_bal + 1),
             make_bits(0),
+            make_bits(init_bal + init_bal + 1),
             make_one_hot(1),
         );
         assert_eq!(
@@ -4205,8 +4588,14 @@ mod tests {
         // Attack 2: Negative bit (v_0 = PRIME_P - 1 == -1 mod P, crafted so B - v - r == 0).
         let mut neg_v = make_bits(0);
         neg_v[0] = TurboLagrange3Of4::split_secret(PRIME_P - 1).unwrap();
-        let neg_req =
-            TurboTransferRequest::new_raw(0, 0, neg_v, make_bits(init_bal + 1), make_one_hot(1));
+        let neg_req = TurboTransferRequest::new_raw(
+            0,
+            0,
+            neg_v,
+            make_bits(init_bal + 1),
+            make_bits(init_bal - 1),
+            make_one_hot(1),
+        );
         assert_eq!(
             cluster.execute_single_transfer(&neg_req, &mut bank),
             Err(TurboShieldedError::RlcCheckFailed)
@@ -4216,8 +4605,14 @@ mod tests {
         // Attack 3: Non-binary bit (v_0 = 2, crafted so B - v - r == 0).
         let mut nonbin_v = make_bits(0);
         nonbin_v[0] = TurboLagrange3Of4::split_secret(2).unwrap();
-        let nonbin_req =
-            TurboTransferRequest::new_raw(0, 0, nonbin_v, make_bits(init_bal - 2), make_one_hot(1));
+        let nonbin_req = TurboTransferRequest::new_raw(
+            0,
+            0,
+            nonbin_v,
+            make_bits(init_bal - 2),
+            make_bits(init_bal + 2),
+            make_one_hot(1),
+        );
         assert_eq!(
             cluster.execute_single_transfer(&nonbin_req, &mut bank),
             Err(TurboShieldedError::RlcCheckFailed)
@@ -4227,8 +4622,14 @@ mod tests {
         // Attack 4: Double-recipient inflation (s_1 = 1 AND s_2 = 1 => sum = 2).
         let mut dbl_sel = make_one_hot(1);
         dbl_sel[2] = TurboLagrange3Of4::split_secret(1).unwrap();
-        let dbl_req =
-            TurboTransferRequest::new_raw(0, 0, make_bits(10), make_bits(init_bal - 10), dbl_sel);
+        let dbl_req = TurboTransferRequest::new_raw(
+            0,
+            0,
+            make_bits(10),
+            make_bits(init_bal - 10),
+            make_bits(2 * init_bal + 10),
+            dbl_sel,
+        );
         assert_eq!(
             cluster.execute_single_transfer(&dbl_req, &mut bank),
             Err(TurboShieldedError::RlcCheckFailed)
@@ -4237,27 +4638,31 @@ mod tests {
         assert_eq!(cluster.reconstruct_balance(0, 1).unwrap(), init_bal);
         assert_eq!(cluster.reconstruct_balance(0, 2).unwrap(), init_bal);
 
-        // Attack 5: Degree-2 tampered share on v_bits, r_bits, and selector_shares -> parity check.
-        let mut tampered_v = TurboTransferRequest::new(0, 0, init_bal, 1, 10).unwrap();
+        // Attack 5: Dual-parity tampered share on v_bits, r_bits, and selector_shares -> parity check.
+        let mut tampered_v =
+            TurboTransferRequest::new(0, 0, init_bal, 1, init_bal, 10).unwrap();
         tampered_v.v_bits[3][2] = add_mod(tampered_v.v_bits[3][2], 1);
         assert_eq!(
             cluster.execute_single_transfer(&tampered_v, &mut bank),
             Err(TurboShieldedError::InconsistentShares)
         );
-        let mut tampered_r = TurboTransferRequest::new(0, 0, init_bal, 1, 10).unwrap();
+        let mut tampered_r =
+            TurboTransferRequest::new(0, 0, init_bal, 1, init_bal, 10).unwrap();
         tampered_r.r_bits[7][0] = add_mod(tampered_r.r_bits[7][0], 1);
         assert_eq!(
             cluster.execute_single_transfer(&tampered_r, &mut bank),
             Err(TurboShieldedError::InconsistentShares)
         );
-        let mut tampered_s = TurboTransferRequest::new(0, 0, init_bal, 1, 10).unwrap();
+        let mut tampered_s =
+            TurboTransferRequest::new(0, 0, init_bal, 1, init_bal, 10).unwrap();
         tampered_s.selector_shares[5][3] = add_mod(tampered_s.selector_shares[5][3], 1);
         assert_eq!(
             cluster.execute_single_transfer(&tampered_s, &mut bank),
             Err(TurboShieldedError::InconsistentShares)
         );
         // Non-canonical field element (>= PRIME_P) rejected immediately.
-        let mut non_canon = TurboTransferRequest::new(0, 0, init_bal, 1, 10).unwrap();
+        let mut non_canon =
+            TurboTransferRequest::new(0, 0, init_bal, 1, init_bal, 10).unwrap();
         non_canon.v_bits[0][1] = PRIME_P;
         assert_eq!(
             cluster.execute_single_transfer(&non_canon, &mut bank),
@@ -4265,24 +4670,31 @@ mod tests {
         );
         // Zero-recipient burn (all s_k = 0 => sum = 0 != 1) rejected by RLC.
         let zero_sel = [[0u128; 4]; TURBO_BUCKET_SIZE];
-        let burn_req =
-            TurboTransferRequest::new_raw(0, 0, make_bits(10), make_bits(init_bal - 10), zero_sel);
+        let burn_req = TurboTransferRequest::new_raw(
+            0,
+            0,
+            make_bits(10),
+            make_bits(init_bal - 10),
+            make_bits(10),
+            zero_sel,
+        );
         assert_eq!(
             cluster.execute_single_transfer(&burn_req, &mut bank),
             Err(TurboShieldedError::RlcCheckFailed)
         );
         assert_eq!(cluster.reconstruct_balance(0, 0).unwrap(), init_bal);
 
-        // Attack 6: Atomic parallel batch rollback — valid txs in buckets 0, 1, 2 MUST all roll
+        // Attack 6: Atomic parallel batch rollback - valid txs in buckets 0, 1, 2 MUST all roll
         // back when bucket 3 has an overdraft!
-        let valid_b0 = TurboTransferRequest::new(0, 0, init_bal, 1, 50).unwrap();
-        let valid_b1 = TurboTransferRequest::new(1, 0, init_bal, 1, 75).unwrap();
-        let valid_b2 = TurboTransferRequest::new(2, 0, init_bal, 1, 90).unwrap();
+        let valid_b0 = TurboTransferRequest::new(0, 0, init_bal, 1, init_bal, 50).unwrap();
+        let valid_b1 = TurboTransferRequest::new(1, 0, init_bal, 1, init_bal, 75).unwrap();
+        let valid_b2 = TurboTransferRequest::new(2, 0, init_bal, 1, init_bal, 90).unwrap();
         let bad_b3 = TurboTransferRequest::new_raw(
             3,
             0,
             make_bits(init_bal + 1),
             make_bits(0),
+            make_bits(init_bal + init_bal + 1),
             make_one_hot(1),
         );
         let err = cluster
@@ -4316,7 +4728,7 @@ mod tests {
         for _epoch in 0..2 {
             let mut batch = Vec::with_capacity(8);
             for b in 0..8 {
-                let req = TurboTransferRequest::new(b, 0, bal0[b], 1, 25).unwrap();
+                let req = TurboTransferRequest::new(b, 0, bal0[b], 1, bal1[b], 25).unwrap();
                 bal0[b] -= 25;
                 bal1[b] += 25;
                 batch.push(req);
@@ -4330,7 +4742,7 @@ mod tests {
         }
 
         // Bank is now exhausted: any additional transfer MUST fail cleanly without mutating state.
-        let extra = TurboTransferRequest::new(0, 0, 950, 1, 10).unwrap();
+        let extra = TurboTransferRequest::new(0, 0, 950, 1, 50, 10).unwrap();
         assert_eq!(
             cluster.execute_single_transfer(&extra, &mut bank),
             Err(TurboShieldedError::BeaverSquaresExhausted {
@@ -4346,7 +4758,7 @@ mod tests {
         let report = run_turbo_shielded_bench();
         println!("\n{report}\n");
         assert_eq!(report.total_txs, 16_384);
-        assert_eq!(report.openings_per_tx, 68);
+        assert_eq!(report.openings_per_tx, OPENINGS_PER_TURBO_TX);
         assert_eq!(report.buckets_used, 64);
         assert!(report.shielded_tps > 0.0);
     }
@@ -4358,9 +4770,11 @@ mod tests {
         let mut cluster = TurboShieldedCluster::new(1).unwrap();
         cluster.mint_balance(0, 0, 1_000).unwrap();
         let mut bal0 = 1_000u128;
+        let mut bal1 = 0u128;
         for _ in 0..16 {
-            let req = TurboTransferRequest::new(0, 0, bal0, 1, 1).unwrap();
+            let req = TurboTransferRequest::new(0, 0, bal0, 1, bal1, 1).unwrap();
             bal0 -= 1;
+            bal1 += 1;
             cluster.execute_single_transfer(&req, &mut bank).unwrap();
             if bank.available_txs() == 0 {
                 bank.refill_for_txs(8);
@@ -4370,13 +4784,14 @@ mod tests {
         assert!(bank.stars.len() <= 8 * STARS_PER_TURBO_TX);
         assert!(bank.triples.len() <= 8 * TRIPLES_PER_TURBO_TX);
 
-        // C-2: Cumulative balance and safe bucket supply cap enforcement.
-        assert!(cluster.mint_balance(0, 0, 65_000).is_err());
-        assert!(cluster.mint_balance(0, 2, 65_000).is_err());
-        cluster.mint_balance(0, 2, 64_535).unwrap();
+        // C-2 / M-05: Cumulative balance and safe 52-bit bucket supply cap enforcement.
+        let max_val = (1u128 << TURBO_RANGE_BITS) - 1;
+        assert!(cluster.mint_balance(0, 0, max_val - 500).is_err());
+        assert!(cluster.mint_balance(0, 2, max_val - 500).is_err());
+        cluster.mint_balance(0, 2, max_val - 1_000).unwrap();
         assert!(cluster.mint_balance(0, 3, 1).is_err());
 
-        // L-1: Redacted Debug and early-error wipe of squares, star, and blinding triple.
+        // L-1: Redacted Debug and early-error wipe of squares, star, and triples.
         let mut bank2 = TurboBeaverBank::new_for_txs(1);
         assert!(format!("{bank2:?}").contains("<redacted>"));
         let (squares, stars, triples) = bank2.reserve_for_txs(1).unwrap();
@@ -4384,14 +4799,14 @@ mod tests {
         assert!(format!("{:?}", stars[0]).contains("<redacted>"));
         assert!(format!("{:?}", triples[0]).contains("<redacted>"));
         let mut dummy_bucket = [[0u128; 4]; TURBO_BUCKET_SIZE];
-        let req = TurboTransferRequest::new(0, 0, 100, 1, 10).unwrap();
+        let req = TurboTransferRequest::new(0, 0, 100, 1, 0, 10).unwrap();
         // Trigger early gamma == 0 error; all provided Beaver material must be zeroized!
         let err = execute_transfer_in_bucket(
             &mut dummy_bucket,
             &req,
             squares,
             &mut stars[0],
-            &mut triples[0],
+            triples,
             0,
         )
         .unwrap_err();
@@ -4406,9 +4821,11 @@ mod tests {
             assert_eq!(*sq.a_sq(), [0u128; 4]);
         }
         assert_eq!(*stars[0].b_v(), [0u128; 4]);
-        assert_eq!(*triples[0].a(), [0u128; 4]);
-        assert_eq!(*triples[0].b(), [0u128; 4]);
-        assert_eq!(*triples[0].c(), [0u128; 4]);
+        for tr in triples.iter() {
+            assert_eq!(*tr.a(), [0u128; 4]);
+            assert_eq!(*tr.b(), [0u128; 4]);
+            assert_eq!(*tr.c(), [0u128; 4]);
+        }
     }
 
     #[test]
@@ -4441,11 +4858,11 @@ mod tests {
                 *slot = TurboLagrange3Of4::split_secret(100).unwrap();
             }
             bucket[15][2] = bad_val;
-            let req = TurboTransferRequest::new(0, 0, 100, 1, 10).unwrap();
+            let req = TurboTransferRequest::new(0, 0, 100, 1, 100, 10).unwrap();
             let mut bank = TurboBeaverBank::new_for_txs(1);
             let (sq, st, tr) = bank.reserve_for_txs(1).unwrap();
             assert_eq!(
-                execute_transfer_in_bucket(&mut bucket, &req, sq, &mut st[0], &mut tr[0], 7),
+                execute_transfer_in_bucket(&mut bucket, &req, sq, &mut st[0], tr, 7),
                 Err(TurboShieldedError::FieldElementOutOfRange)
             );
             // Beaver material must also have been zeroized on error.
@@ -4462,7 +4879,7 @@ mod tests {
                     &req,
                     sq2,
                     &mut st2[0],
-                    &mut tr2[0],
+                    tr2,
                     bad_val
                 ),
                 Err(TurboShieldedError::InvalidParameters(
@@ -4506,6 +4923,7 @@ mod tests {
                     let sender = (next_u64() as usize) % TURBO_BUCKET_SIZE;
                     let recipient = (next_u64() as usize) % TURBO_BUCKET_SIZE;
                     let bal = staged_exp[b][sender];
+                    let recip_bal = staged_exp[b][recipient];
                     let amount = if bal == 0 {
                         0
                     } else if round % 5 == 0 {
@@ -4513,8 +4931,10 @@ mod tests {
                     } else {
                         (next_u64() as u128) % (bal + 1)
                     };
-                    let req =
-                        TurboTransferRequest::new(b, sender, bal, recipient, amount).unwrap();
+                    let req = TurboTransferRequest::new(
+                        b, sender, bal, recipient, recip_bal, amount,
+                    )
+                    .unwrap();
                     staged_exp[b][sender] -= amount;
                     staged_exp[b][recipient] += amount;
                     batch.push(req);
@@ -4583,12 +5003,20 @@ mod tests {
 
         let mut bank = TurboBeaverBank::new_for_symmetric_txs(16);
         assert_eq!(bank.available_symmetric_txs(), 16);
-        assert_eq!(OPENINGS_PER_SYMMETRIC_TX, 132);
-        assert_eq!(CHECKS_PER_SYMMETRIC_TX, 67);
+        assert_eq!(OPENINGS_PER_SYMMETRIC_TX, 288);
+        assert_eq!(CHECKS_PER_SYMMETRIC_TX, 193);
 
         // 1. Cross-bucket symmetric blinded transfer: (bucket 0, slot 7) -> (bucket 1, slot 12), amount 123.
-        let req1 =
-            SymmetricShieldedTxRequest::new(0, 1, 7, expected[0][7], 12, 123).unwrap();
+        let req1 = SymmetricShieldedTxRequest::new(
+            0,
+            1,
+            7,
+            expected[0][7],
+            12,
+            expected[1][12],
+            123,
+        )
+        .unwrap();
         assert!(format!("{req1:?}").contains("<redacted>"));
         cluster
             .execute_symmetric_blinded_transfer(&req1, &mut bank)
@@ -4611,8 +5039,16 @@ mod tests {
         }
 
         // 2. Intra-bucket symmetric blinded transfer: (bucket 2, slot 3) -> (bucket 2, slot 14), amount 250.
-        let req2 =
-            SymmetricShieldedTxRequest::new(2, 2, 3, expected[2][3], 14, 250).unwrap();
+        let req2 = SymmetricShieldedTxRequest::new(
+            2,
+            2,
+            3,
+            expected[2][3],
+            14,
+            expected[2][14],
+            250,
+        )
+        .unwrap();
         cluster
             .execute_symmetric_blinded_transfer(&req2, &mut bank)
             .unwrap();
@@ -4620,15 +5056,31 @@ mod tests {
         expected[2][14] += 250;
 
         // 3. Self-transfer inside same bucket: (bucket 3, slot 5) -> (bucket 3, slot 5), amount 77.
-        let req3 =
-            SymmetricShieldedTxRequest::new(3, 3, 5, expected[3][5], 5, 77).unwrap();
+        let req3 = SymmetricShieldedTxRequest::new(
+            3,
+            3,
+            5,
+            expected[3][5],
+            5,
+            expected[3][5],
+            77,
+        )
+        .unwrap();
         cluster
             .execute_symmetric_blinded_transfer(&req3, &mut bank)
             .unwrap();
 
         // 4. Reverse cross-bucket transfer: (bucket 3, slot 15) -> (bucket 0, slot 0), amount 400.
-        let req4 =
-            SymmetricShieldedTxRequest::new(3, 0, 15, expected[3][15], 0, 400).unwrap();
+        let req4 = SymmetricShieldedTxRequest::new(
+            3,
+            0,
+            15,
+            expected[3][15],
+            0,
+            expected[0][0],
+            400,
+        )
+        .unwrap();
         cluster
             .execute_symmetric_blinded_transfer(&req4, &mut bank)
             .unwrap();
@@ -4689,6 +5141,7 @@ mod tests {
             make_one_hot(2),
             make_bits(50),
             make_bits(init_bal - 50),
+            make_bits(init_bal + 50),
         );
         assert_eq!(
             cluster.execute_symmetric_blinded_transfer(&req_nonbin, &mut bank),
@@ -4705,6 +5158,7 @@ mod tests {
             make_one_hot(2),
             make_bits(700),
             make_bits(300),
+            make_bits(init_bal + 700),
         );
         assert_eq!(
             cluster.execute_symmetric_blinded_transfer(&req_dbl, &mut bank),
@@ -4720,6 +5174,7 @@ mod tests {
             make_one_hot(2),
             make_bits(0),
             make_bits(0),
+            make_bits(init_bal),
         );
         assert_eq!(
             cluster.execute_symmetric_blinded_transfer(&req_zero_sender, &mut bank),
@@ -4734,6 +5189,7 @@ mod tests {
             make_one_hot(4),
             make_bits(init_bal + 1),
             make_bits(0),
+            make_bits(init_bal + init_bal + 1),
         );
         assert_eq!(
             cluster.execute_symmetric_blinded_transfer(&req_overdraft, &mut bank),
@@ -4742,16 +5198,17 @@ mod tests {
 
         // Attack 5: Forged `amount_share` inconsistent with proven `v_bits`.
         let mut req_bad_amt =
-            SymmetricShieldedTxRequest::new(0, 1, 0, init_bal, 1, 10).unwrap();
+            SymmetricShieldedTxRequest::new(0, 1, 0, init_bal, 1, init_bal, 10).unwrap();
         req_bad_amt.amount_share = TurboLagrange3Of4::split_secret(999).unwrap();
         assert_eq!(
             cluster.execute_symmetric_blinded_transfer(&req_bad_amt, &mut bank),
             Err(TurboShieldedError::RlcCheckFailed)
         );
 
-        // Attack 6: Atomic parallel batch rollback — valid cross-bucket tx in (0 -> 1) MUST roll
+        // Attack 6: Atomic parallel batch rollback - valid cross-bucket tx in (0 -> 1) MUST roll
         // back when paired tx in (2 -> 3) has an overdraft!
-        let valid_tx = SymmetricShieldedTxRequest::new(0, 1, 0, init_bal, 1, 100).unwrap();
+        let valid_tx =
+            SymmetricShieldedTxRequest::new(0, 1, 0, init_bal, 1, init_bal, 100).unwrap();
         let bad_tx = SymmetricShieldedTxRequest::new_raw(
             2,
             3,
@@ -4759,6 +5216,7 @@ mod tests {
             make_one_hot(1),
             make_bits(init_bal + 5),
             make_bits(0),
+            make_bits(init_bal + init_bal + 5),
         );
         assert_eq!(
             cluster.execute_symmetric_parallel_batch(&[valid_tx, bad_tx], &mut bank),
@@ -4782,8 +5240,8 @@ mod tests {
         let report = run_symmetric_shielded_bench();
         println!("\n{report}\n");
         assert_eq!(report.total_txs, 4_096);
-        assert_eq!(report.openings_per_tx, 132);
-        assert_eq!(report.rlc_checks_per_tx, 67);
+        assert_eq!(report.openings_per_tx, OPENINGS_PER_SYMMETRIC_TX);
+        assert_eq!(report.rlc_checks_per_tx, CHECKS_PER_SYMMETRIC_TX);
         assert_eq!(report.buckets_used, 64);
         assert!(report.symmetric_tps > 0.0);
     }
@@ -4792,21 +5250,116 @@ mod tests {
     fn test_h08_regression_parallel_batch_enforces_cross_bucket_supply_cap() {
         let mut cluster = TurboShieldedCluster::new(4).unwrap();
         let mut bank = TurboBeaverBank::new_for_symmetric_txs(8);
-        // Mint 40,000 in bucket 0 and 40,000 in bucket 1: each individually <= 65,535,
-        // but merging buckets 0 and 1 via a cross-bucket transfer yields 80,000 > 65,535!
-        cluster.mint_balance(0, 0, 40_000).unwrap();
-        cluster.mint_balance(1, 0, 40_000).unwrap();
+        let max_val = (1u128 << TURBO_RANGE_BITS) - 1;
+        let half_plus = (max_val / 2) + 1_000;
+        // Mint half_plus in bucket 0 and half_plus in bucket 1: each individually <= max_val,
+        // but merging buckets 0 and 1 via a cross-bucket transfer exceeds max_val!
+        cluster.mint_balance(0, 0, half_plus).unwrap();
+        cluster.mint_balance(1, 0, half_plus).unwrap();
 
         let tx_overflow_cap =
-            SymmetricShieldedTxRequest::new(0, 1, 0, 40_000, 0, 1_000).unwrap();
-        assert_eq!(
+            SymmetricShieldedTxRequest::new(0, 1, 0, half_plus, 1, 0, 1_000).unwrap();
+        assert!(matches!(
             cluster.execute_symmetric_parallel_batch(&[tx_overflow_cap], &mut bank),
-            Err(TurboShieldedError::InvalidParameters(
-                "cross-bucket transfer could exceed safe 2^16 - 1 recipient bucket cap"
-            ))
-        );
+            Err(TurboShieldedError::InvalidParameters(_))
+        ));
         // Balances remain completely untouched!
-        assert_eq!(cluster.reconstruct_balance(0, 0).unwrap(), 40_000);
-        assert_eq!(cluster.reconstruct_balance(1, 0).unwrap(), 40_000);
+        assert_eq!(cluster.reconstruct_balance(0, 0).unwrap(), half_plus);
+        assert_eq!(cluster.reconstruct_balance(1, 0).unwrap(), half_plus);
+    }
+
+    #[test]
+    fn test_c02_and_m05_2_of_4_l0_parity_forgery_and_recipient_overflow_rejected() {
+        // C-02: Non-rushing 2-of-4 L_0(x) = (x-1)(x-2)/2 -> (0, 0, delta, 3*delta) shift MUST fail.
+        let shares = TurboLagrange3Of4::split_secret(1_234).unwrap();
+        let delta = 9_999u128;
+        let forged = [
+            shares[0],
+            shares[1],
+            add_mod(shares[2], delta),
+            add_mod(shares[3], add_mod(add_mod(delta, delta), delta)),
+        ];
+        assert_eq!(
+            TurboLagrange3Of4::verify_degree2(&forged),
+            Err(TurboShieldedError::InconsistentShares)
+        );
+        assert_eq!(
+            TurboLagrange3Of4::reconstruct_and_verify(&forged),
+            Err(TurboShieldedError::InconsistentShares)
+        );
+
+        // M-05: Direct recipient post-credit overflow (> 2^52 - 1) in execute_transfer_in_bucket
+        // AND execute_symmetric_blinded_transfer_in_buckets MUST be rejected by the 52-bit RLC!
+        let max_val = (1u128 << TURBO_RANGE_BITS) - 1;
+        let mut bucket = [[0u128; 4]; TURBO_BUCKET_SIZE];
+        for slot in bucket.iter_mut() {
+            *slot = TurboLagrange3Of4::split_secret(0).unwrap();
+        }
+        bucket[0] = TurboLagrange3Of4::split_secret(100).unwrap();
+        bucket[1] = TurboLagrange3Of4::split_secret(max_val).unwrap();
+
+        let make_bits = |val: u128| -> [Share4; TURBO_RANGE_BITS] {
+            let mut out = [[0u128; 4]; TURBO_RANGE_BITS];
+            for j in 0..TURBO_RANGE_BITS {
+                out[j] = TurboLagrange3Of4::split_secret((val >> j) & 1).unwrap();
+            }
+            out
+        };
+        let make_one_hot = |target: usize| -> [Share4; TURBO_BUCKET_SIZE] {
+            let mut out = [[0u128; 4]; TURBO_BUCKET_SIZE];
+            for k in 0..TURBO_BUCKET_SIZE {
+                out[k] = TurboLagrange3Of4::split_secret(if k == target { 1 } else { 0 }).unwrap();
+            }
+            out
+        };
+
+        // Try sending 10 to slot 1 whose balance is already max_val (post-credit = max_val + 10 > 2^52 - 1).
+        let overflow_req = TurboTransferRequest::new_raw(
+            0,
+            0,
+            make_bits(10),
+            make_bits(90),
+            make_bits(max_val), // Any 52-bit value fails B_recip + v - recip_new == 0
+            make_one_hot(1),
+        );
+        let mut bank = TurboBeaverBank::new_for_txs(1);
+        let (sq, st, tr) = bank.reserve_for_txs(1).unwrap();
+        assert_eq!(
+            execute_transfer_in_bucket(&mut bucket, &overflow_req, sq, &mut st[0], tr, 7),
+            Err(TurboShieldedError::RlcCheckFailed)
+        );
+        assert_eq!(
+            TurboLagrange3Of4::reconstruct_and_verify(&bucket[1]).unwrap(),
+            max_val
+        );
+
+        // Same recipient overflow attack on execute_symmetric_blinded_transfer_in_buckets.
+        let sym_overflow = SymmetricShieldedTxRequest::new_raw(
+            0,
+            0,
+            make_one_hot(0),
+            make_one_hot(1),
+            make_bits(10),
+            make_bits(90),
+            make_bits(max_val),
+        );
+        let mut sym_bank = TurboBeaverBank::new_for_symmetric_txs(1);
+        let (sq2, st32, tr2) = sym_bank.reserve_for_symmetric_txs(1).unwrap();
+        assert_eq!(
+            execute_symmetric_blinded_transfer_in_buckets(
+                &mut bucket,
+                None,
+                &sym_overflow,
+                sq2,
+                &mut st32[0],
+                tr2,
+                11,
+            ),
+            Err(TurboShieldedError::RlcCheckFailed)
+        );
+        assert_eq!(
+            TurboLagrange3Of4::reconstruct_and_verify(&bucket[1]).unwrap(),
+            max_val
+        );
     }
 }

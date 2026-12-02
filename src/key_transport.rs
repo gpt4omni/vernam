@@ -1022,41 +1022,116 @@ fn compute_e2e_pad_mac(
     tag
 }
 
-/// Generate `k`-element index combinations of `0..n` up to `max_combos`.
-fn generate_combinations(n: usize, k: usize, max_combos: usize) -> Vec<Vec<usize>> {
-    let mut result = Vec::new();
-    let mut cur = Vec::with_capacity(k);
+/// Evaluate polynomial `coeffs[0] + coeffs[1]*x + ...` modulo `PRIME_P` via Horner's rule.
+fn eval_poly_horner(coeffs: &[u128], x: u128) -> u128 {
+    let mut acc = 0u128;
+    for &c in coeffs.iter().rev() {
+        acc = add_mod(mul_mod(acc, x), c);
+    }
+    acc
+}
 
-    fn rec(
-        start: usize,
-        n: usize,
-        k: usize,
-        cur: &mut Vec<usize>,
-        result: &mut Vec<Vec<usize>>,
-        max_combos: usize,
-    ) {
+/// Generate Byzantine recovery candidate `t`-subsets of `cohort` without lexicographic-index-0
+/// bias (`H-07`):
+/// 1. $O(m^3)$ Berlekamp-Welch decoding over a random linear combination of all share limbs (when
+///    `m >= t + 2` and `share_x <= u64::MAX`), locating all honest inlier indices on attempt #1
+///    for up to `floor((m - t) / 2)` Byzantine relays at ANY positions!
+/// 2. Deterministic leave-one-out and cyclic rotated windows ensuring any single Byzantine relay
+///    at index `0..m-1` is excluded within the first `m` attempts.
+/// 3. Unbiased OS-random Fisher-Yates `t`-subsets (up to `max_combos` unique subsets) so no index
+///    is ever systematically starved when `C(m - 1, t - 1) >= max_combos`.
+fn generate_recovery_subsets(
+    cohort: &[&SplitPadSharePacket],
+    threshold_t: usize,
+    max_combos: usize,
+) -> Vec<Vec<usize>> {
+    let m = cohort.len();
+    if threshold_t == 0 || m < threshold_t || max_combos == 0 {
+        return Vec::new();
+    }
+    let mut seen: BTreeSet<Vec<usize>> = BTreeSet::new();
+    let mut result: Vec<Vec<usize>> = Vec::new();
+    let mut push_unique = |mut subset: Vec<usize>| -> bool {
         if result.len() >= max_combos {
-            return;
+            return true;
         }
-        if cur.len() == k {
-            result.push(cur.clone());
-            return;
+        if subset.len() == threshold_t {
+            subset.sort_unstable();
+            subset.dedup();
+            if subset.len() == threshold_t && seen.insert(subset.clone()) {
+                result.push(subset);
+            }
         }
-        let needed = k - cur.len();
-        if start + needed > n {
-            return;
+        result.len() >= max_combos
+    };
+
+    // 1. O(m^3) Berlekamp-Welch Reed-Solomon decoding over an OS-random RLC of all limbs.
+    let max_errors = (m - threshold_t) / 2;
+    if max_errors >= 1 && !cohort[0].share_limbs.is_empty() {
+        let mut points: Vec<(u64, u128)> = Vec::with_capacity(m);
+        let gamma = random_nonzero_field_elem();
+        let mut all_u64_x = true;
+        for pkt in cohort {
+            let Ok(x64) = u64::try_from(pkt.share_x) else {
+                all_u64_x = false;
+                break;
+            };
+            let mut folded = 0u128;
+            for &limb in pkt.share_limbs.iter().rev() {
+                folded = add_mod(mul_mod(folded, gamma), limb);
+            }
+            points.push((x64, folded));
         }
-        for i in start..=(n - needed) {
-            cur.push(i);
-            rec(i + 1, n, k, cur, result, max_combos);
-            cur.pop();
-            if result.len() >= max_combos {
-                return;
+        if all_u64_x {
+            if let Some(p_coeffs) =
+                crate::vault_recovery::berlekamp_welch_decode(&points, threshold_t, max_errors)
+            {
+                let mut inliers = Vec::with_capacity(m);
+                for (idx, &(x64, y_folded)) in points.iter().enumerate() {
+                    if eval_poly_horner(&p_coeffs, x64 as u128) == y_folded {
+                        inliers.push(idx);
+                    }
+                }
+                if inliers.len() >= threshold_t {
+                    push_unique(inliers[..threshold_t].to_vec());
+                }
             }
         }
     }
 
-    rec(0, n, k, &mut cur, &mut result, max_combos);
+    // 2. Leave-one-out subsets excluding each index `drop_idx` in `0..m`, plus cyclic windows.
+    for drop_idx in 0..m {
+        let subset: Vec<usize> = (0..m)
+            .filter(|&i| i != drop_idx)
+            .take(threshold_t)
+            .collect();
+        if push_unique(subset) {
+            break;
+        }
+    }
+    for start in 0..m {
+        let subset: Vec<usize> = (0..threshold_t).map(|k| (start + k) % m).collect();
+        if push_unique(subset) {
+            break;
+        }
+    }
+
+    // 3. Unbiased OS-random Fisher-Yates t-subsets (covering arbitrary multi-fault coalitions).
+    let mut indices: Vec<usize> = (0..m).collect();
+    let max_random_draws = max_combos.saturating_mul(4);
+    for _ in 0..max_random_draws {
+        let mut rand_bytes = [0u8; 8];
+        for i in 0..threshold_t {
+            fill_os_random(&mut rand_bytes);
+            let rem = m - i;
+            let j = i + ((u64::from_le_bytes(rand_bytes) as usize) % rem);
+            indices.swap(i, j);
+        }
+        if push_unique(indices[..threshold_t].to_vec()) {
+            break;
+        }
+    }
+
     result
 }
 
@@ -1447,10 +1522,11 @@ impl MultiPathPadTransport {
                 }
             }
 
-            // Byzantine recovery path within this cohort: search disjoint t-subsets verified
-            // by e2e_mac, isolating any tampered share limbs or colliding Byzantine relay metadata.
+            // Byzantine recovery path within this cohort (H-07): O(m^3) Berlekamp-Welch inlier
+            // decoding + leave-one-out + randomized t-subsets verified by e2e_mac, so 1 Byzantine
+            // relay at index 0 can NEVER DoS recovery!
             let combos =
-                generate_combinations(cohort.len(), threshold_t, MAX_SUBSET_RECOVERY_ATTEMPTS);
+                generate_recovery_subsets(cohort, threshold_t, MAX_SUBSET_RECOVERY_ATTEMPTS);
             for combo in combos {
                 let basis: Vec<&SplitPadSharePacket> = combo.iter().map(|&i| cohort[i]).collect();
                 match try_basis(first, &basis) {
@@ -2244,12 +2320,15 @@ impl SplitCourierVault {
             return Err(KeyTransportError::VaultManifestMacFailed);
         }
 
-        // Parse verified canonical PadPage records.
+        // Parse verified canonical PadPage records (L-06: zeroize `combined` on every early Err!).
         let mut pages = Vec::with_capacity(manifest.num_pages);
         for (i, rec) in combined.chunks_exact(record_bytes).enumerate() {
-            let page_id = manifest.start_page_id.checked_add(i as u64).ok_or_else(|| {
-                KeyTransportError::InvalidCourierShare("page_id overflow".into())
-            })?;
+            let Some(page_id) = manifest.start_page_id.checked_add(i as u64) else {
+                zeroize_slice(&mut combined);
+                return Err(KeyTransportError::InvalidCourierShare(
+                    "page_id overflow".into(),
+                ));
+            };
             let enc_key = rec[..manifest.enc_key_bytes].to_vec();
             let mac_r = u128::from_le_bytes(
                 rec[manifest.enc_key_bytes..manifest.enc_key_bytes + 16]
@@ -2277,18 +2356,69 @@ impl SplitCourierVault {
 // Tiered Key Mesh: XOR Composition -> WalPadBook Replenishment
 // ============================================================================
 
-/// A key material contribution emitted by a single active [`KeyTransportTier`].
+/// A provenance-authenticated key material contribution emitted by an active [`KeyTransportTier`].
+///
+/// `M-08`: Raw `TierKeyContribution::new` is private so untrusted callers cannot self-declare
+/// `KeyTransportTier::Tier1PhysicalQkd` for arbitrary OS random bytes to spoof `10_000 bps` PoP
+/// weight. External callers MUST construct contributions through typed provenance constructors
+/// ([`Self::from_etsi014_key`], [`Self::from_reconstructed_tier2`], [`Self::from_bsm`],
+/// [`Self::from_courier_vault`], or [`Self::from_simulated_devnet`]).
 ///
 /// Redacted in `Debug` and volatile-zeroized on `Drop`.
 pub struct TierKeyContribution {
-    pub tier: KeyTransportTier,
+    tier: KeyTransportTier,
     key_bytes: Vec<u8>,
 }
 
 impl TierKeyContribution {
-    /// Wrap key bytes from an active transport tier.
-    pub fn new(tier: KeyTransportTier, key_bytes: Vec<u8>) -> Self {
+    /// Internal constructor (strictly private; external callers use typed provenance constructors).
+    fn new(tier: KeyTransportTier, key_bytes: Vec<u8>) -> Self {
         Self { tier, key_bytes }
+    }
+
+    /// Construct a Tier-1 Physical QKD contribution strictly from a health-gated
+    /// [`crate::hw_entropy::Etsi014Key`] (`M-08`).
+    pub fn from_etsi014_key(key: &crate::hw_entropy::Etsi014Key) -> Self {
+        Self::new(KeyTransportTier::Tier1PhysicalQkd, key.as_bytes().to_vec())
+    }
+
+    /// Construct a Tier-2 Multi-Path Threshold contribution strictly from a verified
+    /// [`ReconstructedPadChunk`] (`M-08`).
+    pub fn from_reconstructed_tier2(chunk: &ReconstructedPadChunk) -> Self {
+        Self::new(
+            KeyTransportTier::Tier2MultiPathThreshold,
+            chunk.pad_bytes.clone(),
+        )
+    }
+
+    /// Construct a Tier-3 Bounded-Storage-Model contribution strictly from a verified
+    /// [`BsmExtractionResult`] (`M-08`).
+    pub fn from_bsm(result: &BsmExtractionResult) -> Self {
+        Self::new(
+            KeyTransportTier::Tier3BsmExpanded,
+            result.as_bytes().to_vec(),
+        )
+    }
+
+    /// Construct a Tier-4 Offline Courier Vault contribution strictly from verified
+    /// [`SplitCourierVault::merge_verified`] [`PadPage`]s (`M-08`).
+    pub fn from_courier_vault(pages: &[PadPage]) -> Self {
+        let mut buf = Vec::new();
+        for p in pages {
+            buf.extend_from_slice(p.enc_key());
+        }
+        Self::new(KeyTransportTier::Tier4OfflineCourier, buf)
+    }
+
+    /// Construct a `SimulatedDevnet` contribution (blocked on mainnet when `allow_simulated == false`).
+    pub fn from_simulated_devnet(key_bytes: Vec<u8>) -> Self {
+        Self::new(KeyTransportTier::SimulatedDevnet, key_bytes)
+    }
+
+    /// Provenance-verified transport tier of this key contribution.
+    #[inline]
+    pub fn tier(&self) -> KeyTransportTier {
+        self.tier
     }
 
     /// Borrow the raw key contribution bytes.
@@ -3271,6 +3401,89 @@ mod tests {
         assert!(
             bsm_burned.observe_stream_block(0, idx_before, &block).is_err(),
             "H-13: observe_stream_block after burn_seeds must fail closed"
+        );
+    }
+
+    #[test]
+    fn test_r7_h07_and_m08_byzantine_index0_6_of_12_recovery_and_typed_tier_provenance() {
+        // H-07: (t = 6, m = 12) where C(11, 5) = 462 > 256 so lexicographic subset search tried
+        // 256 subsets ALL containing index 0 and failed! With Berlekamp-Welch + leave-one-out +
+        // randomized recovery, a Byzantine relay at index 0 (signing a tampered limb with its
+        // valid RelayHopKey) is cleanly isolated and recovery succeeds!
+        let m = 12usize;
+        let t = 6usize;
+        let relays: Vec<RelayTopologyTag> = (0..m)
+            .map(|i| RelayTopologyTag {
+                validator_id: (i + 1) as ValidatorId,
+                asn: 64_500 + (i as u32) * 101,
+                provider_id: format!("provider-unique-{i}"),
+                geo_corridor: format!("corridor-{i}"),
+                local_bind_iface: format!("wg-tier2-{i}"),
+            })
+            .collect();
+        let mut secret = vec![0u8; 64];
+        fill_os_random(&mut secret);
+        let e2e_r = random_nonzero_field_elem();
+        let e2e_s = random_field_elem();
+        let hop_raw: Vec<(u128, u128, u128)> = (0..m)
+            .map(|_| {
+                (
+                    random_nonzero_field_elem(),
+                    random_field_elem(),
+                    random_field_elem(),
+                )
+            })
+            .collect();
+        let split_hops: Vec<RelayHopKey> = hop_raw
+            .iter()
+            .map(|&(r, s, msk)| RelayHopKey::from_parts(r, s, msk).unwrap())
+            .collect();
+        let (mut packets, _receipts) = MultiPathPadTransport::split_pad_chunk(
+            99_001,
+            1,
+            &secret,
+            t,
+            &relays,
+            E2eCwKey::from_parts(e2e_r, e2e_s).unwrap(),
+            split_hops,
+        )
+        .unwrap();
+
+        // Byzantine relay at index 0 tampers with limb 0 AND re-signs with its valid hop key!
+        packets[0].share_limbs[0] = add_mod(packets[0].share_limbs[0], 1);
+        let evil_hop = RelayHopKey::from_parts(hop_raw[0].0, hop_raw[0].1, hop_raw[0].2).unwrap();
+        packets[0].relay_hop_mac = packets[0].compute_hop_mac(&evil_hop);
+
+        let verify_hops: BTreeMap<ValidatorId, RelayHopKey> = relays
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                (
+                    r.validator_id,
+                    RelayHopKey::from_parts(hop_raw[i].0, hop_raw[i].1, hop_raw[i].2).unwrap(),
+                )
+            })
+            .collect();
+        let rec = MultiPathPadTransport::reconstruct_and_verify(
+            &packets,
+            t,
+            E2eCwKey::from_parts(e2e_r, e2e_s).unwrap(),
+            verify_hops,
+        )
+        .expect("H-07: (6, 12) recovery must isolate Byzantine relay at index 0");
+        assert_eq!(rec.pad_bytes, secret);
+        assert_eq!(rec.verified_relays.len(), m - 1);
+        assert_eq!(rec.rejected_relays.len(), 1);
+        assert_eq!(rec.rejected_relays[0].0, relays[0].validator_id);
+
+        // M-08: Typed provenance constructors bind exact KeyTransportTier values.
+        let c_t2 = TierKeyContribution::from_reconstructed_tier2(&rec);
+        assert_eq!(c_t2.tier(), KeyTransportTier::Tier2MultiPathThreshold);
+        let c_sim = TierKeyContribution::from_simulated_devnet(secret.clone());
+        assert_eq!(c_sim.tier(), KeyTransportTier::SimulatedDevnet);
+        assert_eq!(
+            TieredKeyMesh::mainnet().compose_bytes(&[c_sim], 64).unwrap_err(),
+            KeyTransportError::SimulatedTierForbiddenOnMainnet
         );
     }
 }

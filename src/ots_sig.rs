@@ -1099,6 +1099,10 @@ impl UnsignedTx {
 
     /// Construct a Shielded Lane unsigned transaction committing to a blinded MPC payload digest
     /// (`amount` set to `0` so zero plaintext amount leaks in the public envelope).
+    ///
+    /// Note (`C-15`): Because `amount` is hardcoded to `0`, delegated hot sessions cannot track
+    /// `max_spend_cap` from this outer envelope alone; `SessionCapTracker` strictly rejects
+    /// unproved `UnsignedTx::shielded` spends unless accompanied by a verified MPC spend-cap proof.
     pub fn shielded(
         network: Network,
         sender: VernamAddress,

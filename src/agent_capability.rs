@@ -204,6 +204,7 @@ impl AgentCapabilityCert {
             || self.allowed_recipients.len() > u16::MAX as usize
             || !self.allowed_recipients.windows(2).all(|w| w[0] < w[1])
             || !ct_eq_32(&self.header.session_key_root, &self.agent_pubkey.root)
+            || self.max_per_tx > self.max_per_epoch
             || self.max_per_tx > self.header.max_spend_cap
             || self.max_per_epoch > self.header.max_spend_cap
         {
@@ -692,14 +693,26 @@ impl CapabilityBreachProof {
             }
             (
                 CapabilityBreachKind::PerEpochCapExceeded,
-                CapabilityBreachWitness::PriorSignedSpends(priors),
+                CapabilityBreachWitness::PriorSignedSpends {
+                    priors,
+                    state_auth_key,
+                },
             ) => {
+                // H-15: Every prior spend MUST carry a consensus-authenticated ledger inclusion
+                // MAC proving it was actually committed on-chain (prevents dropped/unexecuted
+                // mempool spends from falsely slashing honest agents!).
                 let mut seen_leaves = BTreeSet::new();
                 seen_leaves.insert(req.agent_sig.leaf_index);
                 let mut verified_epoch_spent: u64 = 0;
-                for p in priors {
-                    if !ct_eq_32(&p.cert_id, &cert.cert_id)
+                for ap in priors {
+                    let p = &ap.req;
+                    let expected_mac =
+                        compute_prior_spend_inclusion_mac(chain_id, p, state_auth_key);
+                    if !ct_eq_32(&ap.inclusion_mac, &expected_mac)
+                        || !ct_eq_32(&p.cert_id, &cert.cert_id)
                         || p.epoch != req.epoch
+                        || p.epoch < cert.header.epoch_start
+                        || p.epoch > cert.header.epoch_end
                         || !seen_leaves.insert(p.agent_sig.leaf_index)
                     {
                         return false;
@@ -735,13 +748,24 @@ impl CapabilityBreachProof {
             }
             (
                 CapabilityBreachKind::TotalBudgetExceeded,
-                CapabilityBreachWitness::PriorSignedSpends(priors),
+                CapabilityBreachWitness::PriorSignedSpends {
+                    priors,
+                    state_auth_key,
+                },
             ) => {
+                // H-15: Require consensus-authenticated ledger inclusion MAC + in-window epoch on
+                // every prior spend so unexecuted mempool spends cannot falsely slash honest agents.
                 let mut seen_leaves = BTreeSet::new();
                 seen_leaves.insert(req.agent_sig.leaf_index);
                 let mut verified_total_spent: u64 = 0;
-                for p in priors {
-                    if !ct_eq_32(&p.cert_id, &cert.cert_id)
+                for ap in priors {
+                    let p = &ap.req;
+                    let expected_mac =
+                        compute_prior_spend_inclusion_mac(chain_id, p, state_auth_key);
+                    if !ct_eq_32(&ap.inclusion_mac, &expected_mac)
+                        || !ct_eq_32(&p.cert_id, &cert.cert_id)
+                        || p.epoch < cert.header.epoch_start
+                        || p.epoch > cert.header.epoch_end
                         || !seen_leaves.insert(p.agent_sig.leaf_index)
                     {
                         return false;
@@ -910,7 +934,42 @@ pub fn compute_revocation_inclusion_mac(
     sh.finalize()
 }
 
-/// Cryptographic witness proving a stateful [`CapabilityBreachKind`] violation (H-07, H-19).
+/// Consensus-authenticated inclusion proof proving a prior [`DelegatedSpendRequest`] was
+/// actually committed on-chain before a breaching request (closing H-15).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthenticatedPriorSpend {
+    pub req: DelegatedSpendRequest,
+    pub inclusion_mac: [u8; 32],
+}
+
+/// Compute the consensus-authenticated ledger inclusion MAC for a committed prior
+/// [`DelegatedSpendRequest`] (closing H-15).
+pub fn compute_prior_spend_inclusion_mac(
+    chain_id: u64,
+    req: &DelegatedSpendRequest,
+    state_auth_key: &[u8; 32],
+) -> [u8; 32] {
+    let pre = DelegatedSpendRequest::signing_bytes(
+        &req.cert_id,
+        req.epoch,
+        req.domain_bit,
+        &req.recipient,
+        req.amount,
+        &req.memo_hash,
+    );
+    let req_digest = sha3_256_domain(b"VRNM_CAP_REQ_V1", &pre);
+    let mut sh = Sha3_256::new();
+    sh.update(b"VRNM_CAP_PRIOR_INCL_V1");
+    sh.update(state_auth_key);
+    sh.update(&chain_id.to_le_bytes());
+    sh.update(&req.cert_id);
+    sh.update(&req.epoch.to_le_bytes());
+    sh.update(&req.agent_sig.leaf_index.to_le_bytes());
+    sh.update(&req_digest);
+    sh.finalize()
+}
+
+/// Cryptographic witness proving a stateful [`CapabilityBreachKind`] violation (H-07, H-15, H-19).
 pub enum CapabilityBreachWitness<'a> {
     /// Owner-signed [`CapabilityRevocation`] bound to consensus `inclusion_epoch` (H-19).
     RevocationInclusion {
@@ -922,9 +981,12 @@ pub enum CapabilityBreachWitness<'a> {
     /// Second distinct agent-signed [`DelegatedSpendRequest`] on the same WOTS+ leaf proving
     /// `AgentLeafReplay` (double-signing).
     PriorLeafSpend(&'a DelegatedSpendRequest),
-    /// Distinct prior agent-signed [`DelegatedSpendRequest`]s whose cumulative sum plus `req.amount`
-    /// exceeds `max_per_epoch` or `max_spend_cap`.
-    PriorSignedSpends(&'a [DelegatedSpendRequest]),
+    /// Distinct consensus-committed prior [`AuthenticatedPriorSpend`]s whose cumulative sum plus
+    /// `req.amount` exceeds `max_per_epoch` or `max_spend_cap` (H-15).
+    PriorSignedSpends {
+        priors: &'a [AuthenticatedPriorSpend],
+        state_auth_key: &'a [u8; 32],
+    },
     /// Consensus-authenticated ledger state commitment for `RevokedCert`, `PerEpochCapExceeded`,
     /// or `TotalBudgetExceeded`.
     AuthenticatedLedgerState {
@@ -953,6 +1015,8 @@ struct TrackedCapability {
     total_spent: u64,
     epoch_spent: BTreeMap<u64, u64>,
     spent_agent_leaves: BTreeSet<u32>,
+    /// Canonical request digest recorded for each committed agent WOTS+ leaf (H-15).
+    committed_leaf_digests: BTreeMap<u32, [u8; 32]>,
 }
 
 /// Deterministic consensus ledger tracker enforcing all AGI capability constraints.
@@ -960,6 +1024,8 @@ struct TrackedCapability {
 pub struct CapabilityLedgerTracker {
     chain_id: u64,
     shard_id: Option<u16>,
+    /// Monotonic consensus epoch watermark (H-16: prevents backward epoch regression!).
+    last_epoch: u64,
     certs: BTreeMap<[u8; 32], TrackedCapability>,
     spent_owner_leaves: BTreeSet<([u8; 32], u32)>,
 }
@@ -969,6 +1035,7 @@ impl CapabilityLedgerTracker {
         Self {
             chain_id,
             shard_id: None,
+            last_epoch: 0,
             certs: BTreeMap::new(),
             spent_owner_leaves: BTreeSet::new(),
         }
@@ -980,9 +1047,31 @@ impl CapabilityLedgerTracker {
         Self {
             chain_id,
             shard_id: Some(shard_id),
+            last_epoch: 0,
             certs: BTreeMap::new(),
             spent_owner_leaves: BTreeSet::new(),
         }
+    }
+
+    /// Consensus chain ID bound to this capability ledger tracker.
+    #[inline]
+    pub const fn chain_id(&self) -> u64 {
+        self.chain_id
+    }
+
+    /// Highest consensus epoch committed on this tracker (H-16).
+    #[inline]
+    pub const fn last_epoch(&self) -> u64 {
+        self.last_epoch
+    }
+
+    /// Monotonically advance the tracker's consensus epoch watermark (H-16).
+    pub fn advance_epoch(&mut self, epoch: u64) -> Result<(), CapabilityBreachKind> {
+        if epoch < self.last_epoch {
+            return Err(CapabilityBreachKind::EpochOutOfWindow);
+        }
+        self.last_epoch = epoch;
+        Ok(())
     }
 
     /// Register a newly issued root-signed [`AgentCapabilityCert`] (burns the owner's OTS leaf).
@@ -1013,21 +1102,26 @@ impl CapabilityLedgerTracker {
                 total_spent: 0,
                 epoch_spent: BTreeMap::new(),
                 spent_agent_leaves: BTreeSet::new(),
+                committed_leaf_digests: BTreeMap::new(),
             },
         );
         Ok(())
     }
 
     /// Immediately revoke a capability cert starting at `rev.effective_epoch` using a root-signed
-    /// [`CapabilityRevocation`] at consensus `current_epoch` (H-10 & H-19).
+    /// [`CapabilityRevocation`] at consensus `current_epoch` (H-10, H-16, H-19).
     ///
-    /// Strictly rejects backdated revocations (`rev.effective_epoch < current_epoch`) and NEVER
-    /// lowers an already-recorded `revoked_at_epoch`.
+    /// Strictly rejects non-monotonic `current_epoch < self.last_epoch` AND backdated revocations
+    /// (`rev.effective_epoch < current_epoch`), and NEVER delays an already-recorded `revoked_at_epoch`.
     pub fn apply_revocation(
         &mut self,
         rev: &CapabilityRevocation,
         current_epoch: u64,
     ) -> Result<(), OtsError> {
+        // H-16: Reject non-monotonic consensus epoch regression!
+        if current_epoch < self.last_epoch {
+            return Err(OtsError::InvalidSignature);
+        }
         // H-19: Reject offline backdated revocations (`effective_epoch < current_epoch`).
         if rev.effective_epoch < current_epoch {
             return Err(OtsError::InvalidSignature);
@@ -1053,6 +1147,9 @@ impl CapabilityLedgerTracker {
         self.spent_owner_leaves.insert(owner_key);
         entry.revoked = true;
         entry.revoked_at_epoch = Some(rev.effective_epoch);
+        if current_epoch > self.last_epoch {
+            self.last_epoch = current_epoch;
+        }
         Ok(())
     }
 
@@ -1163,8 +1260,9 @@ impl CapabilityLedgerTracker {
             ));
         }
 
-        // 3. Epoch window & request epoch match check BEFORE revocation (L-10).
-        if req.epoch != current_epoch
+        // 3. Epoch window, request epoch match, & monotonic epoch watermark check BEFORE revocation (L-10, H-16).
+        if current_epoch < self.last_epoch
+            || req.epoch != current_epoch
             || current_epoch < hdr.epoch_start
             || current_epoch > hdr.epoch_end
         {
@@ -1271,11 +1369,51 @@ impl CapabilityLedgerTracker {
             ));
         }
 
-        // Commit state atomically.
+        // Commit state atomically, recording committed request digest (H-15) and monotonic epoch (H-16).
+        let committed_digest = sha3_256_domain(b"VRNM_CAP_REQ_V1", &pre);
         entry.spent_agent_leaves.insert(req.agent_sig.leaf_index);
+        entry
+            .committed_leaf_digests
+            .insert(req.agent_sig.leaf_index, committed_digest);
         entry.total_spent = next_total_spent;
         entry.epoch_spent.insert(current_epoch, next_epoch_spent);
+        if current_epoch > self.last_epoch {
+            self.last_epoch = current_epoch;
+        }
         Ok(())
+    }
+
+    /// Issue a consensus-authenticated [`AuthenticatedPriorSpend`] proving that `committed_req`
+    /// was genuinely executed and committed on-chain (closing H-15).
+    ///
+    /// Returns `None` if `committed_req` was dropped in mempool or never committed on this ledger!
+    pub fn sign_prior_spend_inclusion(
+        &self,
+        committed_req: &DelegatedSpendRequest,
+        state_auth_key: &[u8; 32],
+    ) -> Option<AuthenticatedPriorSpend> {
+        let entry = self.certs.get(&committed_req.cert_id)?;
+        let recorded_digest = entry
+            .committed_leaf_digests
+            .get(&committed_req.agent_sig.leaf_index)?;
+        let pre = DelegatedSpendRequest::signing_bytes(
+            &committed_req.cert_id,
+            committed_req.epoch,
+            committed_req.domain_bit,
+            &committed_req.recipient,
+            committed_req.amount,
+            &committed_req.memo_hash,
+        );
+        let req_digest = sha3_256_domain(b"VRNM_CAP_REQ_V1", &pre);
+        if !ct_eq_32(recorded_digest, &req_digest) {
+            return None;
+        }
+        let inclusion_mac =
+            compute_prior_spend_inclusion_mac(self.chain_id, committed_req, state_auth_key);
+        Some(AuthenticatedPriorSpend {
+            req: committed_req.clone(),
+            inclusion_mac,
+        })
     }
 
     pub fn total_spent(&self, cert_id: &[u8; 32]) -> Option<u64> {
@@ -1360,6 +1498,10 @@ impl CapabilityLedgerTracker {
         let Some(entry) = self.certs.get(cert_id) else {
             return Err(CapabilityBreachKind::UnknownCert);
         };
+        // H-16: Reject backward epoch regression before evaluating revocation, expiry, or caps!
+        if current_epoch < self.last_epoch {
+            return Err(CapabilityBreachKind::EpochOutOfWindow);
+        }
         if entry.revoked
             && entry
                 .revoked_at_epoch
@@ -1420,6 +1562,9 @@ impl CapabilityLedgerTracker {
         current_epoch: u64,
         total_bundle_outflow: u64,
     ) -> Result<(), CapabilityBreachKind> {
+        if current_epoch < self.last_epoch {
+            return Err(CapabilityBreachKind::EpochOutOfWindow);
+        }
         let Some(entry) = self.certs.get_mut(cert_id) else {
             return Err(CapabilityBreachKind::UnknownCert);
         };
@@ -1439,6 +1584,9 @@ impl CapabilityLedgerTracker {
         }
         entry.total_spent = next_total_spent;
         entry.epoch_spent.insert(current_epoch, next_epoch_spent);
+        if current_epoch > self.last_epoch {
+            self.last_epoch = current_epoch;
+        }
         Ok(())
     }
 
@@ -1583,14 +1731,25 @@ mod tests {
             .unwrap();
         let bp7 = tracker.authorize_and_record_spend(&r_tot, 12).unwrap_err();
         assert_eq!(bp7.breach_kind, CapabilityBreachKind::TotalBudgetExceeded);
-        // H-07: Cumulative budget breach MUST NOT pass statelessly or without prior-spend witness!
+        // H-07 & H-15: Cumulative budget breach MUST require consensus-authenticated prior-spend
+        // inclusion proofs (unexecuted mempool spends cannot forge inclusion_mac)!
+        let prior_auth_key = [0x44u8; 32];
+        let p1 = tracker
+            .sign_prior_spend_inclusion(&req1, &prior_auth_key)
+            .unwrap();
+        let p2 = tracker
+            .sign_prior_spend_inclusion(&req2, &prior_auth_key)
+            .unwrap();
         assert!(!bp7.verify_stateless());
         assert!(!bp7.verify_with_cert(&cert, &r_tot, chain_id));
         assert!(bp7.verify_with_witness(
             &cert,
             &r_tot,
             chain_id,
-            CapabilityBreachWitness::PriorSignedSpends(&[req1.clone(), req2.clone()]),
+            CapabilityBreachWitness::PriorSignedSpends {
+                priors: &[p1, p2],
+                state_auth_key: &prior_auth_key,
+            },
         ));
 
         // H-19 regression: Backdated offline revocation (`effective_epoch = 0`) at current_epoch = 11
@@ -1779,15 +1938,21 @@ mod tests {
             .unwrap();
         let bp_ovf = tracker.authorize_and_record_spend(&huge2, 10).unwrap_err();
         assert_eq!(bp_ovf.breach_kind, CapabilityBreachKind::PerEpochCapExceeded);
-        // H-07: Cumulative overflow breach requires cryptographic prior-spend or ledger witness!
+        let auth_key = [0x99u8; 32];
+        let auth_huge1 = tracker
+            .sign_prior_spend_inclusion(&huge1, &auth_key)
+            .unwrap();
+        // H-07 & H-15: Cumulative overflow breach requires consensus-authenticated prior-spend or ledger witness!
         assert!(!bp_ovf.verify_with_cert(&cert, &huge2, chain_id));
         assert!(bp_ovf.verify_with_witness(
             &cert,
             &huge2,
             chain_id,
-            CapabilityBreachWitness::PriorSignedSpends(&[huge1.clone()]),
+            CapabilityBreachWitness::PriorSignedSpends {
+                priors: &[auth_huge1],
+                state_auth_key: &auth_key,
+            },
         ));
-        let auth_key = [0x99u8; 32];
         // H-09 regression: tracker refuses to sign a state commitment for already-settled `huge1`,
         // and signs a pre-mutation commitment strictly bound to rejected `huge2`!
         assert!(tracker.sign_state_commitment(&huge1, 10, &auth_key).is_none());
@@ -2032,6 +2197,132 @@ mod tests {
                 },
             ),
             "M-01: same-epoch spend racing revocation MUST NOT be slashable"
+        );
+    }
+
+    #[test]
+    fn test_r7_h15_h16_l08_authenticated_prior_spends_monotonic_epoch_and_tx_cap_ordering() {
+        let chain_id = 0x5652_4E4D_0000_0001u64;
+        let owner_seed = OtsSecretSeed::from_master_seed(&[0x61u8; 32]);
+        let owner_tree =
+            OtsMerkleTree::from_seed(&owner_seed, owner_seed.derive_pub_seed(), 4).unwrap();
+        let agent_seed = OtsSecretSeed::from_master_seed(&[0x62u8; 32]);
+        let agent_tree =
+            OtsMerkleTree::from_seed(&agent_seed, agent_seed.derive_pub_seed(), 4).unwrap();
+        let vendor = [0xAAu8; 32];
+        let state_auth_key = [0x77u8; 32];
+
+        // L-08: Verify verify_structure_and_signature rejects max_per_tx > max_per_epoch even when
+        // max_per_tx <= max_spend_cap!
+        let mut malformed_cert = AgentCapabilityCert::issue_signed(
+            &owner_tree,
+            &owner_seed,
+            0,
+            agent_tree.public_key(),
+            chain_id,
+            0,
+            10,
+            20,
+            1_000,
+            400,
+            600,
+            CAP_DOMAIN_EXPRESS,
+            vec![vendor],
+            1,
+        )
+        .unwrap();
+        malformed_cert.max_per_tx = 700; // > max_per_epoch (600) while <= max_spend_cap (1000)
+        assert!(
+            malformed_cert.verify_structure_and_signature(chain_id).is_err(),
+            "L-08: verify_structure_and_signature must reject max_per_tx > max_per_epoch"
+        );
+
+        let cert = AgentCapabilityCert::issue_signed(
+            &owner_tree,
+            &owner_seed,
+            1,
+            agent_tree.public_key(),
+            chain_id,
+            0,
+            10,
+            20,
+            1_000,
+            400,
+            600,
+            CAP_DOMAIN_EXPRESS,
+            vec![vendor],
+            2,
+        )
+        .unwrap();
+        let mut tracker = CapabilityLedgerTracker::new(chain_id);
+        tracker.register_cert(cert.clone()).unwrap();
+        let mut wallet = DelegatedAgentWallet::new(cert.clone(), agent_seed, agent_tree).unwrap();
+
+        // H-15: Agent signs req_dropped (400 vern) which drops in mempool (NEVER committed), then
+        // signs replacement req_ok (400 vern) which commits honestly!
+        let req_dropped = wallet
+            .sign_spend(10, CAP_DOMAIN_EXPRESS, vendor, 400, [1u8; 32])
+            .unwrap();
+        let req_ok = wallet
+            .sign_spend(10, CAP_DOMAIN_EXPRESS, vendor, 400, [2u8; 32])
+            .unwrap();
+        tracker.authorize_and_record_spend(&req_ok, 10).unwrap();
+
+        // Consensus tracker MUST return None for dropped mempool spend!
+        assert!(
+            tracker
+                .sign_prior_spend_inclusion(&req_dropped, &state_auth_key)
+                .is_none(),
+            "H-15: unexecuted mempool spend must never receive inclusion MAC"
+        );
+        // Attacker fabricates an AuthenticatedPriorSpend with forged MAC -> MUST be rejected!
+        let forged_prior = AuthenticatedPriorSpend {
+            req: req_dropped.clone(),
+            inclusion_mac: [0xEEu8; 32],
+        };
+        let framed = CapabilityLedgerTracker::build_breach(
+            cert.header,
+            &req_ok,
+            CapabilityBreachKind::PerEpochCapExceeded,
+            400,
+            400,
+        );
+        assert!(
+            !framed.verify_with_witness(
+                &cert,
+                &req_ok,
+                chain_id,
+                CapabilityBreachWitness::PriorSignedSpends {
+                    priors: &[forged_prior],
+                    state_auth_key: &state_auth_key,
+                },
+            ),
+            "H-15: forged/unexecuted prior spend must not slash honest agent"
+        );
+
+        // H-16: Advance epoch to 12, then attempt backward regression to epoch 10 -> MUST fail!
+        tracker.advance_epoch(12).unwrap();
+        assert_eq!(tracker.last_epoch(), 12);
+        assert_eq!(
+            tracker.advance_epoch(11),
+            Err(CapabilityBreachKind::EpochOutOfWindow)
+        );
+        let back_req = wallet
+            .sign_spend(10, CAP_DOMAIN_EXPRESS, vendor, 100, [3u8; 32])
+            .unwrap();
+        let back_err = tracker
+            .authorize_and_record_spend(&back_req, 10)
+            .unwrap_err();
+        assert_eq!(back_err.breach_kind, CapabilityBreachKind::EpochOutOfWindow);
+        assert_eq!(
+            tracker.validate_runtime_action_with_bundle_outflow(
+                &cert.cert_id,
+                10,
+                CAP_DOMAIN_EXPRESS,
+                &[(vendor, 100)],
+                0
+            ),
+            Err(CapabilityBreachKind::EpochOutOfWindow)
         );
     }
 }

@@ -439,47 +439,64 @@ impl TurboSpdzCommittee {
         &self.alpha_scalars
     }
 
-    /// Deal 8 secrets `secrets: &Field8x` into an authenticated `(N - 1)`-of-`N` [`SpdzWire8x`].
-    pub fn deal_wire8x(&self, secrets: &Field8x) -> SpdzWire8x {
+    /// Checked dealing of 8 secrets into an authenticated `(N - 1)`-of-`N` [`SpdzWire8x`],
+    /// failing closed if this MAC epoch is tainted (`L-05`).
+    pub fn try_deal_wire8x(&self, secrets: &Field8x) -> Result<SpdzWire8x, TurboSpdzError> {
+        if self.is_tainted() {
+            return Err(TurboSpdzError::GlobalMacCheckFailed);
+        }
         let mut rng = BufferedOsCsprng::from_os();
-        self.deal_wire8x_with_rng(secrets, &mut rng)
+        Ok(self.deal_wire8x_with_rng(secrets, &mut rng))
     }
 
+    /// Offline/simulation helper: deal 8 secrets `secrets: &Field8x` into an authenticated
+    /// `(N - 1)`-of-`N` [`SpdzWire8x`]. Fails closed (panics) if this MAC epoch is tainted (`L-05`);
+    /// prefer [`Self::try_deal_wire8x`] for fallible callers.
+    pub fn deal_wire8x(&self, secrets: &Field8x) -> SpdzWire8x {
+        self.try_deal_wire8x(secrets)
+            .expect("TurboSpdzCommittee::deal_wire8x: refusing to deal on tainted MAC epoch")
+    }
+
+    /// Offline/simulation helper computing each party's MAC share locally from `alpha_i` +
+    /// zero-sum mask `z_i` WITHOUT ever reconstructing global `alpha` in plaintext (`H-04`).
     fn deal_wire8x_with_rng(&self, secrets: &Field8x, rng: &mut BufferedOsCsprng) -> SpdzWire8x {
         let n = self.num_parties;
-        let mut alpha_ephemeral = 0u128;
-        for &a_i in &self.alpha_scalars {
-            alpha_ephemeral = add_mod(alpha_ephemeral, a_i);
-        }
-        let mut alpha_global = Field8x::splat(alpha_ephemeral);
-        zeroize_u128(&mut alpha_ephemeral);
-        let mut mac_total = mul_mod_8x(secrets, &alpha_global);
-        alpha_global.zeroize();
-
         let mut val = Vec::with_capacity(n);
         let mut mac = Vec::with_capacity(n);
         let mut v_sum = Field8x::ZERO;
-        let mut m_sum = Field8x::ZERO;
-        for _ in 0..(n - 1) {
+        let mut z_sum = Field8x::ZERO;
+        for i in 0..(n - 1) {
             let rv = rng.next_field8x();
-            let rm = rng.next_field8x();
+            let rz = rng.next_field8x();
             v_sum = add_mod_8x(&v_sum, &rv);
-            m_sum = add_mod_8x(&m_sum, &rm);
+            z_sum = add_mod_8x(&z_sum, &rz);
+            let m_i = add_mod_8x(&mul_mod_8x(secrets, &self.alpha_shares[i]), &rz);
             val.push(rv);
-            mac.push(rm);
+            mac.push(m_i);
         }
+        let last_z = sub_mod_8x(&Field8x::ZERO, &z_sum);
+        let last_m = add_mod_8x(&mul_mod_8x(secrets, &self.alpha_shares[n - 1]), &last_z);
         val.push(sub_mod_8x(secrets, &v_sum));
-        mac.push(sub_mod_8x(&mac_total, &m_sum));
-        mac_total.zeroize();
+        mac.push(last_m);
         v_sum.zeroize();
-        m_sum.zeroize();
+        z_sum.zeroize();
         SpdzWire8x { val, mac }
     }
 
-    /// Generate a fresh authenticated Beaver Square Pair `([a], [a^2])` for 8 parallel transfers.
-    pub fn generate_beaver_square8x(&self) -> SpdzBeaverSquare8x {
+    /// Checked Beaver Square Pair generation failing closed if this MAC epoch is tainted (`L-05`).
+    pub fn try_generate_beaver_square8x(&self) -> Result<SpdzBeaverSquare8x, TurboSpdzError> {
+        if self.is_tainted() {
+            return Err(TurboSpdzError::GlobalMacCheckFailed);
+        }
         let mut rng = BufferedOsCsprng::from_os();
-        self.generate_beaver_square8x_with_rng(&mut rng)
+        Ok(self.generate_beaver_square8x_with_rng(&mut rng))
+    }
+
+    /// Generate a fresh authenticated Beaver Square Pair `([a], [a^2])` for 8 parallel transfers.
+    /// Fails closed if this MAC epoch is tainted (`L-05`).
+    pub fn generate_beaver_square8x(&self) -> SpdzBeaverSquare8x {
+        self.try_generate_beaver_square8x()
+            .expect("TurboSpdzCommittee::generate_beaver_square8x: tainted MAC epoch")
     }
 
     fn generate_beaver_square8x_with_rng(&self, rng: &mut BufferedOsCsprng) -> SpdzBeaverSquare8x {
@@ -494,10 +511,20 @@ impl TurboSpdzCommittee {
         sq
     }
 
-    /// Generate a fresh authenticated Beaver Triple `([a], [b], [c = a*b])` for 8 parallel transfers.
-    pub fn generate_beaver_triple8x(&self) -> SpdzBeaverTriple8x {
+    /// Checked Beaver Triple generation failing closed if this MAC epoch is tainted (`L-05`).
+    pub fn try_generate_beaver_triple8x(&self) -> Result<SpdzBeaverTriple8x, TurboSpdzError> {
+        if self.is_tainted() {
+            return Err(TurboSpdzError::GlobalMacCheckFailed);
+        }
         let mut rng = BufferedOsCsprng::from_os();
-        self.generate_beaver_triple8x_with_rng(&mut rng)
+        Ok(self.generate_beaver_triple8x_with_rng(&mut rng))
+    }
+
+    /// Generate a fresh authenticated Beaver Triple `([a], [b], [c = a*b])` for 8 parallel transfers.
+    /// Fails closed if this MAC epoch is tainted (`L-05`).
+    pub fn generate_beaver_triple8x(&self) -> SpdzBeaverTriple8x {
+        self.try_generate_beaver_triple8x()
+            .expect("TurboSpdzCommittee::generate_beaver_triple8x: tainted MAC epoch")
     }
 
     fn generate_beaver_triple8x_with_rng(&self, rng: &mut BufferedOsCsprng) -> SpdzBeaverTriple8x {
@@ -709,6 +736,10 @@ impl SpdzBeaverReservoir {
         committee: &TurboSpdzCommittee,
         num_groups_of_8: usize,
     ) -> Self {
+        assert!(
+            !committee.is_tainted(),
+            "SpdzBeaverReservoir::generate_for_tx_groups: refusing to generate Beaver material on tainted MAC epoch (L-05)"
+        );
         let squares_per_group = 3 * committee.range_bits;
         let total_sq = num_groups_of_8 * squares_per_group;
         let total_tr = num_groups_of_8; // 1 blinding triple [rho * Z] per 8-tx group!

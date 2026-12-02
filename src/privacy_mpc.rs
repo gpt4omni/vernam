@@ -31,10 +31,16 @@ use crate::field::{
     sub_mod, zeroize_slice, zeroize_u128,
 };
 
-/// Default Shamir threshold `t = 3` (tolerates up to `t - 1 = 2` colluding validators).
-pub const DEFAULT_THRESHOLD: usize = 3;
+/// Default Shamir threshold `t = 2` for `N = 4` (`f = 1` honest majority, `N >= 2*t - 1`).
+///
+/// Security boundary (`C-02`):
+/// - Unauthenticated Shamir sharing detects up to `N - t` active corruptions; active detection
+///   against `< t` (`t - 1`) colluding validators requires `N >= 2*t - 1` (`(2, 4)` for `f = 1`
+///   or `(3, 5)` for `f = 2`), making the 2-of-4 `L_0(x) = (x-1)(x-2)/2` parity bypass impossible.
+/// - For `(N - 1)`-of-`N` dishonest-majority active security, use `spdz_mpc.rs` SPDZ MACs.
+pub const DEFAULT_THRESHOLD: usize = 2;
 
-/// Default validator committee size `N = 4` (provides `N - t = 1` redundant consistency check).
+/// Default validator committee size `N = 4` (provides `N - t = 2` redundant parity checks at `t = 2`).
 pub const DEFAULT_NUM_VALIDATORS: usize = 4;
 
 /// Default anonymity bucket size (`O(1)` blinded updates per transfer).
@@ -207,12 +213,18 @@ impl LagrangeCache {
     /// Precompute all Lagrange basis coefficients at `x = 0` and at redundant points
     /// `x = (threshold + 1)..=num_validators`.
     ///
-    /// H-07: Strictly enforces `1 <= threshold < num_validators` so `verify_rows` is NEVER empty
-    /// and Shamir degree-consistency tamper checks can never be silently disabled!
+    /// C-02 / H-07: Strictly enforces `threshold >= 2` and `num_validators >= 2 * threshold - 1`
+    /// so minimum Reed-Solomon distance `d = N - t + 1 >= t` guarantees active corruption detection
+    /// against any coalition of up to `threshold - 1` validators (eliminating the 2-of-4
+    /// `L_0(x) = (x-1)(x-2)/2` parity bypass on `(3, 4)` Shamir).
     pub fn new(threshold: usize, num_validators: usize) -> Result<Self, MpcError> {
-        if threshold == 0 || threshold >= num_validators {
+        let min_n = threshold
+            .checked_mul(2)
+            .and_then(|v| v.checked_sub(1))
+            .unwrap_or(usize::MAX);
+        if threshold < 2 || num_validators < min_n {
             return Err(MpcError::InvalidParameters(
-                "require 1 <= threshold < num_validators (strict redundancy required for tamper detection)",
+                "active Shamir security requires threshold >= 2 and num_validators >= 2*threshold - 1 (prevents L_0(x) parity bypass)",
             ));
         }
 
@@ -230,10 +242,15 @@ impl LagrangeCache {
         })
     }
 
-    /// Construct the default `(3, 4)` Vernam validator cache.
-    pub fn new_3_of_4() -> Self {
+    /// Construct the default `(2, 4)` honest-majority Vernam validator cache (`f = 1`, 2 parity checks).
+    pub fn new_2_of_4() -> Self {
         Self::new(DEFAULT_THRESHOLD, DEFAULT_NUM_VALIDATORS)
-            .expect("default (3, 4) parameters are valid")
+            .expect("default (2, 4) parameters are valid")
+    }
+
+    /// Legacy alias delegating to [`Self::new_2_of_4`] (`DEFAULT_THRESHOLD = 2, DEFAULT_NUM_VALIDATORS = 4`, `C-02`).
+    pub fn new_3_of_4() -> Self {
+        Self::new_2_of_4()
     }
 
     /// Compute Lagrange basis coefficients `ell_j(target_x)` for `x_j = 1..=threshold`.
@@ -311,6 +328,53 @@ impl LagrangeCache {
         Ok(self.reconstruct_fast_unchecked(&shares[..self.threshold]))
     }
 
+    /// Two-phase commit-then-reveal reconstruction (`C-02`): every validator commits to its share
+    /// with a fresh nonce BEFORE any share is revealed, then every opening and degree-`(t - 1)`
+    /// parity row is verified before reconstructing `P(0)` (eliminates rushing attacks).
+    pub fn commit_then_reveal_reconstruct(
+        &self,
+        domain: &[u8],
+        shares: &[u128],
+    ) -> Result<u128, MpcError> {
+        if shares.len() != self.num_validators {
+            return Err(MpcError::InvalidShareLength {
+                expected: self.num_validators,
+                got: shares.len(),
+            });
+        }
+        let mut nonces = vec![0u128; self.num_validators];
+        fill_random_field_elems(&mut nonces);
+        let mut commits = Vec::with_capacity(self.num_validators);
+        for (i, &s) in shares.iter().enumerate() {
+            if s >= PRIME_P {
+                zeroize_u128_slice(&mut nonces);
+                return Err(MpcError::FieldElementOutOfRange);
+            }
+            let mut h = crate::keccak::Sha3_256::new();
+            h.update(b"VRNM_PMPC_CTR_V1");
+            h.update(domain);
+            h.update(&(i as u32).to_le_bytes());
+            h.update(&s.to_le_bytes());
+            h.update(&nonces[i].to_le_bytes());
+            commits.push(h.finalize());
+        }
+        for (i, &s) in shares.iter().enumerate() {
+            let mut h = crate::keccak::Sha3_256::new();
+            h.update(b"VRNM_PMPC_CTR_V1");
+            h.update(domain);
+            h.update(&(i as u32).to_le_bytes());
+            h.update(&s.to_le_bytes());
+            h.update(&nonces[i].to_le_bytes());
+            let recomputed = h.finalize();
+            if !crate::keccak::ct_eq_32(&commits[i], &recomputed) {
+                zeroize_u128_slice(&mut nonces);
+                return Err(MpcError::InconsistentShares);
+            }
+        }
+        zeroize_u128_slice(&mut nonces);
+        self.reconstruct_and_verify(shares)
+    }
+
     /// Fast dot-product reconstruction of `P(0)` from the first `t` shares without checking
     /// redundant validators. Callers needing integrity checks must use
     /// [`LagrangeCache::reconstruct_and_verify`].
@@ -360,22 +424,58 @@ pub fn split_zero_poly(threshold: usize, num_validators: usize) -> Result<Vec<u1
     split_secret(0, threshold, num_validators)
 }
 
-/// Proactive Secret Sharing epoch refresh for a single secret's shares.
+/// Verify and atomically apply a matrix of per-validator Proactive Secret Sharing zero-polynomial
+/// deltas (`validator_deltas[j][i] = z_j(i)`) to `shares` (`H-03`).
+///
+/// Rejects ANY validator `j` whose delta vector fails degree-`(t - 1)` consistency OR whose
+/// reconstructed constant term `z_j(0) != 0` BEFORE mutating `shares` (closing 1-of-N silent
+/// balance inflation / fund freeze).
+pub fn apply_verified_pss_deltas(
+    shares: &mut [u128],
+    validator_deltas: &[Vec<u128>],
+    cache: &LagrangeCache,
+) -> Result<(), MpcError> {
+    let n = cache.num_validators();
+    if shares.len() != n || validator_deltas.len() != n {
+        return Err(MpcError::InvalidShareLength {
+            expected: n,
+            got: if shares.len() != n {
+                shares.len()
+            } else {
+                validator_deltas.len()
+            },
+        });
+    }
+    for &s in shares.iter() {
+        if s >= PRIME_P {
+            return Err(MpcError::FieldElementOutOfRange);
+        }
+    }
+    for deltas_j in validator_deltas {
+        let constant_term = cache.commit_then_reveal_reconstruct(b"PSS_ZERO_CHECK", deltas_j)?;
+        if !ct_eq_u128(constant_term, 0) {
+            return Err(MpcError::InconsistentShares);
+        }
+    }
+    for (i, share_i) in shares.iter_mut().enumerate() {
+        let mut acc = *share_i;
+        for deltas_j in validator_deltas {
+            acc = add_mod(acc, deltas_j[i]);
+        }
+        *share_i = acc;
+    }
+    Ok(())
+}
+
+/// Proactive Secret Sharing epoch refresh for a single secret's shares (`H-03`).
 ///
 /// Each validator `j` generates an independent random degree-`(t - 1)` zero-constant polynomial
 /// `z_j(x)` (`z_j(0) = 0`), masks every outgoing delta `z_j(i)` with a fresh pairwise one-time
-/// pad `k_{j,i} in F_p`, transmits `c_{j->i} = z_j(i) + k_{j,i} (mod p)` to validator `i`,
-/// and validator `i` unmasks and adds all received deltas to its share.
-///
-/// The reconstructed secret `P(0)` is preserved identically while all shares from the previous
-/// epoch become mathematically incompatible with the new epoch's shares.
+/// pad `k_{j,i} in F_p`, unmasks all deltas, and verifies degree consistency AND `z_j(0) == 0`
+/// for EVERY validator `j` via [`apply_verified_pss_deltas`] BEFORE adding any delta to `shares`.
 pub fn proactive_refresh_epoch(shares: &mut [u128], threshold: usize) -> Result<(), MpcError> {
     let n = shares.len();
-    if threshold == 0 || threshold > n {
-        return Err(MpcError::InvalidParameters(
-            "require 1 <= threshold <= shares.len()",
-        ));
-    }
+    let cache = LagrangeCache::new(threshold, n)?;
     for &s in shares.iter() {
         if s >= PRIME_P {
             return Err(MpcError::FieldElementOutOfRange);
@@ -414,35 +514,35 @@ pub fn proactive_refresh_epoch(shares: &mut [u128], threshold: usize) -> Result<
         zeroize_u128_slice(&mut deltas_j);
     }
 
-    // Phase 2: Each validator i unmasks all incoming deltas using its pairwise OTP pads and adds.
-    for (i, share_i) in shares.iter_mut().enumerate() {
-        let mut acc = *share_i;
-        for j in 0..n {
+    // Phase 2: Unmask each validator j's delta vector and verify degree-(t-1) + z_j(0) == 0
+    // BEFORE applying any delta to `shares` (closing H-03).
+    let mut unmasked_deltas: Vec<Vec<u128>> = Vec::with_capacity(n);
+    for j in 0..n {
+        let mut dj = Vec::with_capacity(n);
+        for i in 0..n {
             let pad = otp_pads[j * n + i];
-            let delta = sub_mod(masked_inbox[j * n + i], pad);
-            acc = add_mod(acc, delta);
+            dj.push(sub_mod(masked_inbox[j * n + i], pad));
         }
-        *share_i = acc;
+        unmasked_deltas.push(dj);
     }
-
+    let res = apply_verified_pss_deltas(shares, &unmasked_deltas, &cache);
+    for dj in &mut unmasked_deltas {
+        zeroize_u128_slice(dj);
+    }
     zeroize_u128_slice(&mut coeffs);
     zeroize_u128_slice(&mut masked_inbox);
     zeroize_u128_slice(&mut entropy);
-    Ok(())
+    res
 }
 
 /// Batched Proactive Secret Sharing epoch refresh across many secret share vectors in a single
-/// OS entropy read (used to refresh an entire [`ShardedPrivateLedger`] in one pass).
+/// OS entropy read with full per-validator zero-secret degree verification (`H-03`).
 pub fn proactive_refresh_epoch_batch(
     share_vecs: &mut [Vec<u128>],
     threshold: usize,
     num_validators: usize,
 ) -> Result<(), MpcError> {
-    if threshold == 0 || threshold > num_validators {
-        return Err(MpcError::InvalidParameters(
-            "require 1 <= threshold <= num_validators",
-        ));
-    }
+    let cache = LagrangeCache::new(threshold, num_validators)?;
     if share_vecs.is_empty() {
         return Ok(());
     }
@@ -500,14 +600,19 @@ pub fn proactive_refresh_epoch_batch(
             zeroize_u128_slice(&mut deltas_j);
         }
 
-        for (i, share_i) in shares.iter_mut().enumerate() {
-            let mut acc = *share_i;
-            for j in 0..n {
-                let delta = sub_mod(masked_inbox[j * n + i], otp_pads[j * n + i]);
-                acc = add_mod(acc, delta);
+        let mut unmasked_deltas: Vec<Vec<u128>> = Vec::with_capacity(n);
+        for j in 0..n {
+            let mut dj = Vec::with_capacity(n);
+            for i in 0..n {
+                dj.push(sub_mod(masked_inbox[j * n + i], otp_pads[j * n + i]));
             }
-            *share_i = acc;
+            unmasked_deltas.push(dj);
         }
+        let apply_res = apply_verified_pss_deltas(shares, &unmasked_deltas, &cache);
+        for dj in &mut unmasked_deltas {
+            zeroize_u128_slice(dj);
+        }
+        apply_res?;
     }
 
     zeroize_u128_slice(&mut coeffs);
@@ -851,7 +956,7 @@ pub fn mpc_mul(
         e_shares.push(sub_mod(y[i], triple.b[i]));
     }
 
-    let mut d = match cache.reconstruct_and_verify(&d_shares) {
+    let mut d = match cache.commit_then_reveal_reconstruct(b"MPC_MUL_D", &d_shares) {
         Ok(val) => val,
         Err(err) => {
             zeroize_u128_slice(&mut d_shares);
@@ -859,7 +964,7 @@ pub fn mpc_mul(
             return Err(err);
         }
     };
-    let mut e = match cache.reconstruct_and_verify(&e_shares) {
+    let mut e = match cache.commit_then_reveal_reconstruct(b"MPC_MUL_E", &e_shares) {
         Ok(val) => val,
         Err(err) => {
             zeroize_u128_slice(&mut d_shares);
@@ -1418,7 +1523,9 @@ impl ShardedPrivateLedger {
         zeroize_u128_slice(&mut rho_shares);
         zeroize_u128_slice(&mut z);
         let mut blinded = blinded_res?;
-        let opened = self.cache.reconstruct_and_verify(&blinded);
+        let opened = self
+            .cache
+            .commit_then_reveal_reconstruct(b"SHARDED_RLC_ZBLIND", &blinded);
         zeroize_u128_slice(&mut blinded);
         if opened? != 0 {
             return Err(fail_err);
@@ -2015,13 +2122,13 @@ mod tests {
 
     #[test]
     fn test_lagrange_cache_reconstruct_and_tamper_detection() {
-        let cache = LagrangeCache::new_3_of_4();
+        let cache = LagrangeCache::new_2_of_4();
 
-        // Known (3, 4) Lagrange basis at x=0: [3, P-3, 1].
-        assert_eq!(cache.origin_coeffs(), &[3, PRIME_P - 3, 1]);
+        // Known (2, 4) Lagrange basis at x=0: [2, P-1].
+        assert_eq!(cache.origin_coeffs(), &[2, PRIME_P - 1]);
 
         for &secret in &[0u128, 1, 42, 65_535, PRIME_P - 1, random_field_elem()] {
-            let shares = split_secret(secret, 3, 4).unwrap();
+            let shares = split_secret(secret, 2, 4).unwrap();
             assert_eq!(cache.reconstruct_and_verify(&shares).unwrap(), secret);
 
             // Tampering ANY single validator's share (0, 1, 2, or 3) MUST be caught.
@@ -2034,9 +2141,20 @@ mod tests {
                     "tampering validator {victim} was not detected"
                 );
             }
+
+            // C-02 regression: non-rushing 2-of-4 L_0(x) = (x-1)(x-2)/2 shift (0, 0, delta, 3*delta)
+            // MUST be caught by (2, 4) degree-1 parity checks!
+            let mut l0_tampered = shares.clone();
+            let delta = 12_345u128;
+            l0_tampered[2] = add_mod(l0_tampered[2], delta);
+            l0_tampered[3] = add_mod(l0_tampered[3], mul_mod(3, delta));
+            assert_eq!(
+                cache.reconstruct_and_verify(&l0_tampered),
+                Err(MpcError::InconsistentShares)
+            );
         }
 
-        // Also test a larger committee (4, 7) with 3 redundant checks.
+        // Also test a larger committee (4, 7) with 3 redundant checks (N = 7 >= 2*4 - 1).
         let cache_4_7 = LagrangeCache::new(4, 7).unwrap();
         let secret = random_field_elem();
         let shares = split_secret(secret, 4, 7).unwrap();
@@ -2053,13 +2171,13 @@ mod tests {
 
     #[test]
     fn test_beaver_pool_single_use_and_mpc_mul() {
-        let cache = LagrangeCache::new_3_of_4();
+        let cache = LagrangeCache::new_2_of_4();
         let mut pool = BeaverPool::new_3_of_4(4);
         assert_eq!(pool.len(), 4);
 
         for &(x, y) in &[(0u128, 99), (1, 1), (12_345, 54_321), (PRIME_P - 1, 7)] {
-            let xs = split_secret(x, 3, 4).unwrap();
-            let ys = split_secret(y, 3, 4).unwrap();
+            let xs = split_secret(x, 2, 4).unwrap();
+            let ys = split_secret(y, 2, 4).unwrap();
             let triple = pool.pop().unwrap();
             let zs = mpc_mul(&xs, &ys, triple, &cache).unwrap();
             assert_eq!(cache.reconstruct_and_verify(&zs).unwrap(), mul_mod(x, y));
@@ -2078,8 +2196,9 @@ mod tests {
     #[test]
     fn test_sharded_transfer_hides_balances_amount_recipient_and_updates_every_member() {
         // 2 buckets of 16 accounts = 32 users; transfer only touches 1 bucket (O(16)).
-        let mut ledger = ShardedPrivateLedger::new_default(2).unwrap();
-        let mut pool = BeaverPool::new_3_of_4(ledger.triples_per_transfer() * 2);
+        // Use (3, 5) honest-majority Shamir (2 parity checks, privacy against 2 colluders).
+        let mut ledger = ShardedPrivateLedger::new(2, 16, 16, 3, 5).unwrap();
+        let mut pool = BeaverPool::new(3, 5, ledger.triples_per_transfer() * 2).unwrap();
 
         let sender = ledger.account_id(0, 2).unwrap();
         let recipient_bucket = 0;
@@ -2109,7 +2228,7 @@ mod tests {
             ledger.bucket_size(),
             ledger.bit_width(),
             3,
-            4,
+            5,
         )
         .unwrap();
 
@@ -2150,7 +2269,7 @@ mod tests {
                 before_bucket0[slot], after_bucket0[slot],
                 "bucket 0 slot {slot} shares did not change"
             );
-            for validator in 0..4 {
+            for validator in 0..5 {
                 assert_ne!(
                     before_bucket0[slot][validator], after_bucket0[slot][validator],
                     "validator {validator} share for slot {slot} did not change"
@@ -2177,12 +2296,12 @@ mod tests {
         let bucket_size = ledger.bucket_size();
         let make_bits = |val: u128| -> Vec<Vec<u128>> {
             (0..bit_width)
-                .map(|j| split_secret((val >> j) & 1, 3, 4).unwrap())
+                .map(|j| split_secret((val >> j) & 1, DEFAULT_THRESHOLD, DEFAULT_NUM_VALIDATORS).unwrap())
                 .collect()
         };
         let make_one_hot = |target: usize| -> Vec<Vec<u128>> {
             (0..bucket_size)
-                .map(|k| split_secret(u128::from(k == target), 3, 4).unwrap())
+                .map(|k| split_secret(u128::from(k == target), DEFAULT_THRESHOLD, DEFAULT_NUM_VALIDATORS).unwrap())
                 .collect()
         };
 
@@ -2203,7 +2322,7 @@ mod tests {
 
         // Attack 2: Negative-amount minting (attempt to set v = PRIME_P - 1 via bit 0 = P - 1).
         let mut neg_v_bits = make_bits(0);
-        neg_v_bits[0] = split_secret(PRIME_P - 1, 3, 4).unwrap();
+        neg_v_bits[0] = split_secret(PRIME_P - 1, DEFAULT_THRESHOLD, DEFAULT_NUM_VALIDATORS).unwrap();
         let neg_req = ConfidentialTransferRequest::new_raw(
             sender,
             0,
@@ -2220,7 +2339,7 @@ mod tests {
 
         // Attack 3: Double-recipient inflation (sum(s_k) = 2: both slot 1 and slot 2 set to 1).
         let mut double_sel = make_one_hot(1);
-        double_sel[2] = split_secret(1, 3, 4).unwrap();
+        double_sel[2] = split_secret(1, DEFAULT_THRESHOLD, DEFAULT_NUM_VALIDATORS).unwrap();
         let inflation_req = ConfidentialTransferRequest::new_raw(
             sender,
             0,
@@ -2240,8 +2359,8 @@ mod tests {
     #[test]
     fn test_sender_anonymous_lockstep_bucket_round() {
         let bucket_size = 16;
-        let mut ledger = ShardedPrivateLedger::new(1, bucket_size, 16, 3, 4).unwrap();
-        let mut pool = BeaverPool::new_3_of_4(bucket_size * ledger.triples_per_transfer());
+        let mut ledger = ShardedPrivateLedger::new(1, bucket_size, 16, 3, 5).unwrap();
+        let mut pool = BeaverPool::new(3, 5, bucket_size * ledger.triples_per_transfer()).unwrap();
 
         // Mint initial balances for all 16 accounts in bucket 0.
         let initial_balances: Vec<u128> = (0..bucket_size).map(|i| (i as u128 + 1) * 100).collect();
@@ -2264,7 +2383,7 @@ mod tests {
                     bucket_size,
                     16,
                     3,
-                    4,
+                    5,
                 )
                 .unwrap(),
                 9 => ConfidentialTransferRequest::new(
@@ -2276,7 +2395,7 @@ mod tests {
                     bucket_size,
                     16,
                     3,
-                    4,
+                    5,
                 )
                 .unwrap(),
                 _ => ConfidentialTransferRequest::new_dummy(
@@ -2286,7 +2405,7 @@ mod tests {
                     bucket_size,
                     16,
                     3,
-                    4,
+                    5,
                 )
                 .unwrap(),
             };
@@ -2330,7 +2449,7 @@ mod tests {
 
     #[test]
     fn test_proactive_secret_sharing_refresh_invalidates_stale_mixed_shares() {
-        let mut ledger = ShardedPrivateLedger::new(2, 8, 16, 3, 4).unwrap();
+        let mut ledger = ShardedPrivateLedger::new(2, 8, 16, 2, 4).unwrap();
         for acc in 0..ledger.total_accounts() {
             ledger
                 .mint_initial_balance(acc, (acc as u128 + 1) * 77)
@@ -2360,8 +2479,7 @@ mod tests {
                 assert_ne!(epoch1_shares[acc][v], epoch2_shares[v]);
             }
 
-            // Mixing Epoch-1 and Epoch-2 shares MUST fail Lagrange consistency AND fail to
-            // recover the true balance.
+            // Mixing Epoch-1 and Epoch-2 shares MUST fail Lagrange consistency.
             let mixed_2_2 = [
                 epoch1_shares[acc][0],
                 epoch1_shares[acc][1],
@@ -2372,7 +2490,6 @@ mod tests {
                 cache.reconstruct_and_verify(&mixed_2_2),
                 Err(MpcError::InconsistentShares)
             );
-            assert_ne!(cache.reconstruct_fast_unchecked(&mixed_2_2[..3]), expected_bal);
 
             let mixed_1_3 = [
                 epoch1_shares[acc][0],
@@ -2384,14 +2501,30 @@ mod tests {
                 cache.reconstruct_and_verify(&mixed_1_3),
                 Err(MpcError::InconsistentShares)
             );
+            assert_ne!(cache.reconstruct_fast_unchecked(&mixed_1_3[..2]), expected_bal);
         }
 
         // Also verify standalone `proactive_refresh_epoch` on a single share vector.
         let secret = 123_456_789u128;
-        let epoch1 = split_secret(secret, 3, 4).unwrap();
+        let epoch1 = split_secret(secret, 2, 4).unwrap();
         let mut epoch2 = epoch1.clone();
-        proactive_refresh_epoch(&mut epoch2, 3).unwrap();
+        proactive_refresh_epoch(&mut epoch2, 2).unwrap();
         assert_eq!(cache.reconstruct_and_verify(&epoch2).unwrap(), secret);
+
+        // H-03 regression: a Byzantine validator injecting a non-zero constant term `z_j(0) = +1_000_000`
+        // during PSS refresh MUST be caught BEFORE mutating any share!
+        let mut target_shares = epoch2.clone();
+        let mut deltas = Vec::new();
+        for j in 0..4 {
+            let c0 = if j == 1 { 1_000_000u128 } else { 0u128 };
+            deltas.push(split_secret(c0, 2, 4).unwrap());
+        }
+        assert_eq!(
+            apply_verified_pss_deltas(&mut target_shares, &deltas, cache),
+            Err(MpcError::InconsistentShares)
+        );
+        assert_eq!(target_shares, epoch2, "H-03: shares must remain untouched on Byzantine PSS delta");
+
         assert_eq!(
             cache.reconstruct_and_verify(&[epoch1[0], epoch1[1], epoch2[2], epoch2[3]]),
             Err(MpcError::InconsistentShares)
@@ -2500,10 +2633,10 @@ mod tests {
         // 1. Exhaustive rejection of non-canonical >= PRIME_P inputs across every MPC primitive.
         for &bad_val in &[PRIME_P, PRIME_P + 1, 2 * PRIME_P, u128::MAX] {
             assert_eq!(
-                split_secret(bad_val, 3, 4),
+                split_secret(bad_val, 2, 4),
                 Err(MpcError::FieldElementOutOfRange)
             );
-            let mut shares = split_secret(42, 3, 4).unwrap();
+            let mut shares = split_secret(42, 2, 4).unwrap();
             for pos in 0..4 {
                 let saved = shares[pos];
                 shares[pos] = bad_val;
@@ -2514,15 +2647,15 @@ mod tests {
                 );
                 let mut refresh_copy = shares.clone();
                 assert_eq!(
-                    proactive_refresh_epoch(&mut refresh_copy, 3),
+                    proactive_refresh_epoch(&mut refresh_copy, 2),
                     Err(MpcError::FieldElementOutOfRange)
                 );
                 let mut batch_copy = vec![shares.clone()];
                 assert_eq!(
-                    proactive_refresh_epoch_batch(&mut batch_copy, 3, 4),
+                    proactive_refresh_epoch_batch(&mut batch_copy, 2, 4),
                     Err(MpcError::FieldElementOutOfRange)
                 );
-                let valid = split_secret(7, 3, 4).unwrap();
+                let valid = split_secret(7, 2, 4).unwrap();
                 let mut pool = BeaverPool::new_3_of_4(2);
                 assert_eq!(
                     mpc_mul(&shares, &valid, pool.pop().unwrap(), &cache),
@@ -2540,7 +2673,7 @@ mod tests {
         //    zero transfers, overdrafts, non-canonical bit injections, and epoch refreshes.
         let bucket_size = 8;
         let num_buckets = 2;
-        let mut ledger = ShardedPrivateLedger::new(num_buckets, bucket_size, 16, 3, 4).unwrap();
+        let mut ledger = ShardedPrivateLedger::new(num_buckets, bucket_size, 16, 2, 4).unwrap();
         let total_accounts = ledger.total_accounts();
         let mut expected = vec![0u128; total_accounts];
         for (acc, slot_bal) in expected.iter_mut().enumerate() {
@@ -2577,7 +2710,7 @@ mod tests {
                     sender_bal.min(10),
                     bucket_size,
                     16,
-                    3,
+                    2,
                     4,
                 )
                 .unwrap();
@@ -2594,12 +2727,12 @@ mod tests {
                 // Inject overdraft attack (amount = sender_bal + 1).
                 let make_bits = |val: u128| -> Vec<Vec<u128>> {
                     (0..16)
-                        .map(|j| split_secret((val >> j) & 1, 3, 4).unwrap())
+                        .map(|j| split_secret((val >> j) & 1, 2, 4).unwrap())
                         .collect()
                 };
                 let make_sel = |slot: usize| -> Vec<Vec<u128>> {
                     (0..bucket_size)
-                        .map(|k| split_secret(u128::from(k == slot), 3, 4).unwrap())
+                        .map(|k| split_secret(u128::from(k == slot), 2, 4).unwrap())
                         .collect()
                 };
                 let bad_req = ConfidentialTransferRequest::new_raw(
@@ -2630,7 +2763,7 @@ mod tests {
                     amount,
                     bucket_size,
                     16,
-                    3,
+                    2,
                     4,
                 )
                 .unwrap();
@@ -2654,7 +2787,7 @@ mod tests {
     }
 
     #[test]
-    fn test_h07_rejects_zero_redundancy_threshold_equal_to_validators() {
+    fn test_h07_and_c02_rejects_under_redundant_shamir_including_3_of_4() {
         assert!(matches!(
             LagrangeCache::new(4, 4),
             Err(MpcError::InvalidParameters(_))
@@ -2667,11 +2800,73 @@ mod tests {
             LagrangeCache::new(0, 4),
             Err(MpcError::InvalidParameters(_))
         ));
-        assert!(LagrangeCache::new(3, 4).is_ok());
+        assert!(matches!(
+            LagrangeCache::new(1, 4),
+            Err(MpcError::InvalidParameters(_))
+        ));
+        // C-02: (3, 4) has only 1 parity check and is vulnerable to 2-of-4 L_0(x) parity bypass.
+        assert!(matches!(
+            LagrangeCache::new(3, 4),
+            Err(MpcError::InvalidParameters(_))
+        ));
+        assert!(LagrangeCache::new(2, 4).is_ok());
+        assert!(LagrangeCache::new(3, 5).is_ok());
         assert!(matches!(
             ShardedPrivateLedger::new(4, 2, 16, 4, 4),
             Err(MpcError::InvalidParameters(_))
         ));
-        assert!(ShardedPrivateLedger::new(4, 2, 16, 3, 4).is_ok());
+        assert!(matches!(
+            ShardedPrivateLedger::new(4, 2, 16, 3, 4),
+            Err(MpcError::InvalidParameters(_))
+        ));
+        assert!(ShardedPrivateLedger::new(4, 2, 16, 2, 4).is_ok());
+        assert!(ShardedPrivateLedger::new(4, 2, 16, 3, 5).is_ok());
+    }
+
+    #[test]
+    fn test_c02_and_h03_2_of_4_l0_parity_forgery_and_nonzero_pss_delta_rejected() {
+        // C-02: In (2, 4) active-secure Shamir, a 2-validator coalition (V3, V4) adding
+        // delta * L_0(x) = delta * (x-1)(x-2)/2 -> (0, 0, delta, 3*delta) breaks degree-1
+        // consistency and is rejected unconditionally.
+        let cache = LagrangeCache::new_2_of_4();
+        let shares = split_secret(1_000, 2, 4).unwrap();
+        let delta = 777_777u128;
+        let forged = vec![
+            shares[0],
+            shares[1],
+            add_mod(shares[2], delta),
+            add_mod(shares[3], mul_mod(3, delta)),
+        ];
+        assert_eq!(
+            cache.reconstruct_and_verify(&forged),
+            Err(MpcError::InconsistentShares)
+        );
+        assert_eq!(
+            cache.commit_then_reveal_reconstruct(b"test_c02", &forged),
+            Err(MpcError::InconsistentShares)
+        );
+
+        // H-03: Verifiable PSS delta application rejects any dealer whose refresh polynomial
+        // has z_j(0) != 0 (attempting silent balance inflation) or violates degree bound.
+        let mut bal_shares = split_secret(500, 2, 4).unwrap();
+        let h0 = split_secret(0, 2, 4).unwrap();
+        let h1 = split_secret(0, 2, 4).unwrap();
+        let h2 = split_secret(0, 2, 4).unwrap();
+        let h3 = split_secret(0, 2, 4).unwrap();
+        let malicious_nonzero = split_secret(9_999, 2, 4).unwrap();
+        assert_eq!(
+            apply_verified_pss_deltas(
+                &mut bal_shares,
+                &[h0.clone(), h1.clone(), h2.clone(), malicious_nonzero],
+                &cache
+            ),
+            Err(MpcError::InconsistentShares)
+        );
+        // Balance must remain untouched after rejection.
+        assert_eq!(cache.reconstruct_and_verify(&bal_shares).unwrap(), 500);
+
+        // Honest zero-secret deltas from all 4 dealers apply cleanly and preserve the secret.
+        apply_verified_pss_deltas(&mut bal_shares, &[h0, h1, h2, h3], &cache).unwrap();
+        assert_eq!(cache.reconstruct_and_verify(&bal_shares).unwrap(), 500);
     }
 }

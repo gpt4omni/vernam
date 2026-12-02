@@ -19,6 +19,37 @@ pub enum CwMacError {
     InvalidTag,
 }
 
+/// Evaluate the canonical Vernam wire-compatible Carter-Wegman universal polynomial hash over
+/// arbitrary bytes (15-byte little-endian chunks with trailing `0x01` length sentinel per chunk).
+///
+/// Bit-for-bit identical to `src/otp.rs` and `src/simd_field.rs` (`H-01`).
+pub(crate) fn poly_hash_wire_bytes(r: u128, msg: &[u8]) -> u128 {
+    let r = reduce(r);
+    let mut acc: u128 = 0;
+    let mut offset = 0usize;
+    while offset < msg.len() {
+        let mut limb = [0u8; 16];
+        let mut j = 0usize;
+        while j < 15 && offset + j < msg.len() {
+            limb[j] = msg[offset + j];
+            j += 1;
+        }
+        limb[j] = 0x01;
+        let block = u128::from_le_bytes(limb);
+        acc = mul_mod(add_mod(acc, block), r);
+        offset += 15;
+    }
+    acc
+}
+
+/// Checked variant of [`poly_hash_wire_bytes`] rejecting degenerate `r == 0` and non-canonical `r`.
+pub fn poly_hash_wire_bytes_checked(r: u128, msg: &[u8]) -> Result<u128, CwMacError> {
+    if r == 0 || !is_canonical(r) {
+        return Err(CwMacError::NonCanonicalKey);
+    }
+    Ok(poly_hash_wire_bytes(r, msg))
+}
+
 /// Evaluate an injective, domain-separated universal polynomial hash over arbitrary bytes.
 ///
 /// Uses a leading monic sentinel `1` before absorbing `domain`, `msg.len()`, and lossless
@@ -112,15 +143,41 @@ impl OneTimeCwKey {
         Ok(Self { r, s })
     }
 
+    /// Authenticate `msg` using canonical Vernam wire framing (15-byte chunks with per-chunk `0x01`
+    /// sentinel and canonical big-endian 16-byte tag), consuming and scrubbing this key (`H-01`).
+    pub fn mac_wire_bytes(self, msg: &[u8]) -> Result<[u8; 16], CwMacError> {
+        let h = poly_hash_wire_bytes_checked(self.r, msg)?;
+        let tag = add_mod(h, self.s);
+        Ok(tag.to_be_bytes())
+    }
+
+    /// Verify a canonical big-endian 16-byte wire MAC tag over `msg` in constant time, consuming
+    /// and scrubbing this key (`H-01`).
+    pub fn verify_wire_bytes(self, msg: &[u8], tag: &[u8; 16]) -> Result<(), CwMacError> {
+        let h = poly_hash_wire_bytes_checked(self.r, msg)?;
+        let raw_tag = u128::from_be_bytes(*tag);
+        if raw_tag >= PRIME_P {
+            return Err(CwMacError::NonCanonicalTag);
+        }
+        let expected = add_mod(h, self.s).to_be_bytes();
+        if ct_eq_16(&expected, tag) {
+            Ok(())
+        } else {
+            Err(CwMacError::InvalidTag)
+        }
+    }
+
     /// Authenticate `msg` under canonical `domain`, consuming and scrubbing this one-time key.
-    /// Rejects non-canonical `domain >= PRIME_P` to match `verify_bytes` (closing M-01).
+    /// Rejects non-canonical `domain >= PRIME_P` to match `verify_bytes` and emits canonical
+    /// big-endian 16-byte tags unified with `src/otp.rs` (`H-01`).
     pub fn mac_bytes(self, domain: u128, msg: &[u8]) -> Result<[u8; 16], CwMacError> {
         let h = poly_hash_bytes_checked(self.r, domain, msg)?;
         let tag = add_mod(h, self.s);
-        Ok(tag.to_le_bytes())
+        Ok(tag.to_be_bytes())
     }
 
-    /// Verify a 16-byte MAC tag over `msg` in constant time, consuming and scrubbing this key.
+    /// Verify a canonical big-endian 16-byte MAC tag over `msg` in constant time, consuming and
+    /// scrubbing this key (`H-01`).
     pub fn verify_bytes(
         self,
         domain: u128,
@@ -128,11 +185,11 @@ impl OneTimeCwKey {
         tag: &[u8; 16],
     ) -> Result<(), CwMacError> {
         let h = poly_hash_bytes_checked(self.r, domain, msg)?;
-        let raw_tag = u128::from_le_bytes(*tag);
+        let raw_tag = u128::from_be_bytes(*tag);
         if raw_tag >= PRIME_P {
             return Err(CwMacError::NonCanonicalTag);
         }
-        let expected = add_mod(h, self.s).to_le_bytes();
+        let expected = add_mod(h, self.s).to_be_bytes();
         if ct_eq_16(&expected, tag) {
             Ok(())
         } else {
@@ -219,10 +276,19 @@ mod tests {
             k_dom_b.mac_bytes(2, msg).unwrap()
         );
 
-        // Malleable tag + PRIME_P rejected as non-canonical.
+        // Malleable tag + PRIME_P rejected as non-canonical (big-endian unified with src/otp.rs).
         let k_mal = OneTimeCwKey::new(r, s).unwrap();
-        let bad_tag = (u128::from_le_bytes(tag) + PRIME_P).to_le_bytes();
+        let bad_tag = (u128::from_be_bytes(tag) + PRIME_P).to_be_bytes();
         assert_eq!(k_mal.verify_bytes(1, msg, &bad_tag), Err(CwMacError::NonCanonicalTag));
+
+        // Wire-compatible framing roundtrip & tamper rejection (H-01).
+        let kw_s = OneTimeCwKey::new(r, s).unwrap();
+        let kw_v = OneTimeCwKey::new(r, s).unwrap();
+        let kw_bad = OneTimeCwKey::new(r, s).unwrap();
+        let wtag = kw_s.mac_wire_bytes(msg).unwrap();
+        assert!(u128::from_be_bytes(wtag) < PRIME_P);
+        assert!(kw_v.verify_wire_bytes(msg, &wtag).is_ok());
+        assert_eq!(kw_bad.verify_wire_bytes(b"tampered", &wtag), Err(CwMacError::InvalidTag));
 
         // Element MAC roundtrip & tamper rejection.
         let ke_s = OneTimeCwKey::new(r, s).unwrap();
@@ -292,7 +358,7 @@ mod proofs {
         let k1 = OneTimeCwKey::new(r, s).unwrap();
         let k2 = OneTimeCwKey::new(r, s).unwrap();
         let tag = k1.mac_bytes(domain, &msg).unwrap();
-        assert!(u128::from_le_bytes(tag) < PRIME_P);
+        assert!(u128::from_be_bytes(tag) < PRIME_P);
         assert!(k2.verify_bytes(domain, &msg, &tag).is_ok());
     }
 }

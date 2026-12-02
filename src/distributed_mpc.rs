@@ -1897,12 +1897,15 @@ impl RoundMailbox {
     }
 }
 
-/// H-15 / C-03 / H-06 / M-06: Exclusive per-bucket turnstile with bounded gap recovery and
-/// mint/transfer mutual exclusion.
+/// C-19: Maximum allowed lookahead from `next_turn_seq` for `V0`-assigned `bucket_seq`.
+pub const MAX_BUCKET_SEQ_LOOKAHEAD: u64 = 64;
+
+/// H-15 / C-03 / H-06 / M-06 / C-19: Exclusive per-bucket turnstile with O(log N) bounded gap
+/// recovery and mint/transfer mutual exclusion.
 /// Guarantees:
 /// - Identical total execution order across all 4 daemons (ZERO AB-BA deadlock under concurrency).
-/// - Bounded recovery past dead/skipped `V0` sequences so 1 Byzantine peer can NEVER permanently
-///   freeze a bucket (H-06).
+/// - Strict lookahead bound `target_seq <= next_turn_seq + MAX_BUCKET_SEQ_LOOKAHEAD` and O(log N)
+///   gap jump so a Byzantine `V0` sending `u64::MAX` can NEVER spin-hang or brick a bucket (C-19).
 /// - Serializes `MSG_CLIENT_MINT` bucket mutations against transfers on the same bucket (M-06).
 struct BucketTurnstile {
     next_alloc_seq: u64,
@@ -1929,38 +1932,56 @@ impl BucketTurnstile {
 
     fn alloc_seq(&mut self) -> u64 {
         let s = self.next_alloc_seq;
-        self.next_alloc_seq = self.next_alloc_seq.wrapping_add(1).max(1);
+        // Never allocate 0 or u64::MAX (C-19).
+        self.next_alloc_seq = if self.next_alloc_seq >= u64::MAX - 1 {
+            1
+        } else {
+            self.next_alloc_seq + 1
+        };
         s
     }
 
-    /// Register a post-GAMMA_REVEAL sequence number, rejecting `0`, stale `< next_turn_seq`,
-    /// or duplicate sequence numbers from a Byzantine `V0` (H-06).
+    /// Register a post-GAMMA_REVEAL sequence number, rejecting `0`, `u64::MAX`, stale
+    /// `< next_turn_seq`, lookahead beyond `next_turn_seq + MAX_BUCKET_SEQ_LOOKAHEAD`, or
+    /// duplicate sequence numbers from a Byzantine `V0` (`C-19`, `H-06`).
     fn register_seq(&mut self, seq: u64) -> bool {
-        if seq == 0 || seq < self.next_turn_seq || !self.seen_seqs.insert(seq) {
+        if seq == 0
+            || seq == u64::MAX
+            || seq < self.next_turn_seq
+            || seq > self.next_turn_seq.saturating_add(MAX_BUCKET_SEQ_LOOKAHEAD)
+            || !self.seen_seqs.insert(seq)
+        {
             return false;
         }
         self.registered_seqs.insert(seq);
         true
     }
 
-    /// Advance `next_turn_seq` past a dead missing gap sequence (`< target_seq`) when no transfer
-    /// holds the turnstile and `next_turn_seq` was never registered on this daemon (H-06).
+    /// O(log N) advance of `next_turn_seq` past a dead missing gap sequence (`< target_seq`) when
+    /// no transfer holds the turnstile and `next_turn_seq` was never registered (`C-19`, `H-06`).
     fn recover_missing_gap_toward(&mut self, target_seq: u64) -> bool {
-        if self.active_transfer.is_some() {
+        if self.active_transfer.is_some()
+            || target_seq == u64::MAX
+            || self.next_turn_seq >= target_seq
+            || self.registered_seqs.contains(&self.next_turn_seq)
+        {
             return false;
         }
-        let mut advanced = false;
-        while self.next_turn_seq < target_seq
-            && !self.registered_seqs.contains(&self.next_turn_seq)
-        {
-            self.skipped_seqs.remove(&self.next_turn_seq);
-            self.next_turn_seq = self.next_turn_seq.saturating_add(1);
-            advanced = true;
-            while self.skipped_seqs.remove(&self.next_turn_seq) {
-                self.next_turn_seq = self.next_turn_seq.saturating_add(1);
-            }
+        let jump_to = self
+            .registered_seqs
+            .range(self.next_turn_seq..=target_seq)
+            .next()
+            .copied()
+            .unwrap_or(target_seq);
+        if jump_to <= self.next_turn_seq {
+            return false;
         }
-        advanced
+        self.skipped_seqs = self.skipped_seqs.split_off(&jump_to);
+        self.next_turn_seq = jump_to;
+        while self.skipped_seqs.remove(&self.next_turn_seq) {
+            self.next_turn_seq = self.next_turn_seq.saturating_add(1);
+        }
+        true
     }
 
     fn finish_seq(&mut self, seq: u64, claimed: bool) {
@@ -2161,6 +2182,9 @@ struct DaemonInner {
     /// M-12: Per-client consumed Beaver/tx quota counter preventing single-client bank exhaustion.
     client_tx_counts: Vec<AtomicUsize>,
     bank_capacity: usize,
+    /// L-07: Fail-closed flag requiring explicit `init_bucket_shares` genesis zero-shares before
+    /// admitting any mint, transfer, balance query, or PSS refresh (preventing `[0,0,0,0]` state).
+    genesis_initialized: AtomicBool,
 }
 
 struct PeerOutLink {
@@ -2289,6 +2313,7 @@ impl MpcValidatorDaemon {
             active_client_ids,
             client_tx_counts,
             bank_capacity,
+            genesis_initialized: AtomicBool::new(false),
         });
 
         let worker_handles = Arc::new(Mutex::new(Vec::<JoinHandle<()>>::new()));
@@ -2438,12 +2463,18 @@ impl MpcValidatorDaemon {
     }
 
     /// Initialize this daemon's local bucket shares with correlated random degree-2 zero-sharings
-    /// at cluster genesis so unminted slots are never deterministic `[0, 0, 0, 0]` (H-14).
+    /// at cluster genesis so unminted slots are never deterministic `[0, 0, 0, 0]` (`L-07`, `H-14`).
     pub fn init_bucket_shares(&self, initial: Vec<[u128; DIST_BUCKET_SIZE]>) {
+        assert_eq!(
+            initial.len(),
+            self.inner.num_buckets,
+            "genesis bucket share count must match num_buckets"
+        );
         for (bucket_mu, shares) in self.inner.buckets.iter().zip(initial.into_iter()) {
             let mut b = bucket_mu.lock().unwrap_or_else(|e| e.into_inner());
             b.shares = shares;
         }
+        self.inner.genesis_initialized.store(true, Ordering::Release);
     }
 
     /// Update this validator daemon's runtime authorization and ownership security policy.
@@ -3191,14 +3222,21 @@ fn apply_bracha_delta(inner: &DaemonInner, delta: PendingBrachaDelta) -> Option<
     out
 }
 
-/// C-05: Attempt to advance or finalize a parked Bracha commit entry upon receiving late
+/// C-05 / H-05: Attempt to advance or finalize a parked Bracha commit entry upon receiving late
 /// `ECHO`/`READY` peer messages so 1-of-4 Byzantine staggered delays NEVER split cluster state.
-fn try_resolve_pending_bracha_commit(inner: &DaemonInner, key: u64, ready_round: u8) {
+///
+/// Returns `Some(res)` if this call resolved and committed the entry, or `None` if it remains
+/// parked or absent. Records `(key, echo_round)` / `(key, ready_round)` into `completed_bracha`
+/// BEFORE dropping `pending_bracha_commits` so callers checking `pending || completed` never
+/// observe a race gap (`H-05`).
+fn try_resolve_pending_bracha_commit(
+    inner: &DaemonInner,
+    key: u64,
+    ready_round: u8,
+) -> Option<Option<u64>> {
     let my_id = inner.validator_id;
     let mut pending = lock_recover(&inner.pending_bracha_commits);
-    let Some(entry) = pending.get_mut(&(key, ready_round)) else {
-        return;
-    };
+    let entry = pending.get_mut(&(key, ready_round))?;
     let my_digest = entry.decision_digest;
     let echo_round = entry.echo_round;
     let ready_msg_type = entry.ready_msg_type;
@@ -3247,7 +3285,13 @@ fn try_resolve_pending_bracha_commit(inner: &DaemonInner, key: u64, ready_round:
     }
 
     let committed_entry = if should_commit {
-        pending.remove(&(key, ready_round))
+        let removed = pending.remove(&(key, ready_round));
+        if removed.is_some() {
+            let mut done = lock_recover(&inner.completed_bracha);
+            done.insert((key, echo_round));
+            done.insert((key, ready_round));
+        }
+        removed
     } else {
         None
     };
@@ -3269,13 +3313,10 @@ fn try_resolve_pending_bracha_commit(inner: &DaemonInner, key: u64, ready_round:
             let _ = map.remove(&(key, echo_round));
             let _ = map.remove(&(key, ready_round));
         }
-        {
-            let mut done = lock_recover(&inner.completed_bracha);
-            done.insert((key, echo_round));
-            done.insert((key, ready_round));
-        }
-        let _ = apply_bracha_delta(inner, entry.delta);
+        let res = apply_bracha_delta(inner, entry.delta);
+        return Some(res);
     }
+    None
 }
 
 /// Send a binary payload encrypted under ONE pairwise OTP+MAC link to `peer_id` (H-14 / M-08).
@@ -3534,7 +3575,11 @@ fn bracha_commit_agreement(
                 );
             }
             drop(pending);
-            try_resolve_pending_bracha_commit(inner, key, ready_round);
+            // H-05: If the parked entry resolved and committed at the deadline boundary, return
+            // `Ok(res)` so callers know the commit succeeded and never double-decrement supply.
+            if let Some(res) = try_resolve_pending_bracha_commit(inner, key, ready_round) {
+                return Ok(res);
+            }
             return Err(DistributedMpcError::InconsistentShares);
         }
         let (g, _) = inner
@@ -3637,6 +3682,17 @@ fn handle_client_mint(
     client_id: usize,
     payload: &[u8],
 ) -> Result<(), DistributedMpcError> {
+    // L-07: Fail closed if genesis zero-shares were never initialized.
+    if !inner.genesis_initialized.load(Ordering::Acquire) {
+        return send_client_error(
+            stream,
+            inner,
+            client_id,
+            &DistributedMpcError::ProtocolError(
+                "daemon genesis bucket shares not initialized".to_string(),
+            ),
+        );
+    }
     // C-04 / H-17: Strictly require the canonical 21-byte public-amount mint payload
     // `[bucket_id: u32, slot: u8, public_amount: u64, client_mint_id: u64]`. Client-supplied
     // `share_i` and peer `MINT_RERAND` zero-polynomials are eliminated completely so 1 Byzantine
@@ -3872,10 +3928,13 @@ fn handle_client_mint(
             supply_guard.committed = true;
         }
         Err(e) => {
-            // Keep supply reserved if delta was parked in `pending_bracha_commits`!
-            if lock_recover(&inner.pending_bracha_commits)
-                .contains_key(&(mint_key, ROUND_MINT_READY))
-            {
+            // H-05: Keep supply reserved / avoid double-decrement if delta was either parked in
+            // `pending_bracha_commits` OR already committed in `completed_bracha`!
+            let is_parked = lock_recover(&inner.pending_bracha_commits)
+                .contains_key(&(mint_key, ROUND_MINT_READY));
+            let is_committed = lock_recover(&inner.completed_bracha)
+                .contains(&(mint_key, ROUND_MINT_READY));
+            if is_parked || is_committed {
                 supply_guard.committed = true;
             }
             return send_client_error(stream, inner, client_id, &e);
@@ -3894,6 +3953,16 @@ fn handle_client_query_balance(
     client_id: usize,
     payload: &[u8],
 ) -> Result<(), DistributedMpcError> {
+    if !inner.genesis_initialized.load(Ordering::Acquire) {
+        return send_client_error(
+            stream,
+            inner,
+            client_id,
+            &DistributedMpcError::ProtocolError(
+                "daemon genesis bucket shares not initialized".to_string(),
+            ),
+        );
+    }
     let mut off = 0usize;
     let bucket_id = read_u32(payload, &mut off)? as usize;
     let slot = read_u8(payload, &mut off)? as usize;
@@ -3956,6 +4025,37 @@ fn handle_client_transfer(
 ) -> Result<(), DistributedMpcError> {
     let sub = ClientShareSubmission::decode(payload)?;
     let tx_id = sub.tx_id;
+
+    // L-07: Reject transfers on daemons whose genesis bucket zero-shares were never initialized.
+    if !inner.genesis_initialized.load(Ordering::Acquire) {
+        inner.aborted_txs.fetch_add(1, Ordering::AcqRel);
+        let err = DistributedMpcError::ProtocolError(
+            "daemon genesis bucket shares not initialized".to_string(),
+        );
+        let (code, residual) = err_to_status_code(&err);
+        let mut reply = Vec::with_capacity(25);
+        push_u64(&mut reply, tx_id);
+        reply.push(code);
+        push_u128(&mut reply, residual);
+        return send_client_reply(stream, inner, client_id, MSG_DAEMON_TX_REPLY, &reply);
+    }
+
+    // M-06: Partition `tx_id` strictly per `client_id` BEFORE touching `spent_tx_ids` or
+    // `beaver_bank` so a malicious client sending partial deliveries to V0 can NEVER hijack or
+    // burn another client's Beaver `tx_id` slots.
+    let num_clients_partition = inner.client_tx_counts.len().max(1);
+    if num_clients_partition > 1 && (tx_id as usize) % num_clients_partition != client_id {
+        inner.aborted_txs.fetch_add(1, Ordering::AcqRel);
+        let err = DistributedMpcError::ProtocolError(format!(
+            "tx_id {tx_id} does not belong to client {client_id} partition"
+        ));
+        let (code, residual) = err_to_status_code(&err);
+        let mut reply = Vec::with_capacity(25);
+        push_u64(&mut reply, tx_id);
+        reply.push(code);
+        push_u128(&mut reply, residual);
+        return send_client_reply(stream, inner, client_id, MSG_DAEMON_TX_REPLY, &reply);
+    }
 
     // Enforce slot ownership policy when enabled (blocks unauthorized cross-slot drains).
     {
@@ -4310,11 +4410,12 @@ fn execute_daemon_transfer(
         match reveal_mb.received[peer_id].take() {
             Some(PeerRoundMsg::GammaReveal(p)) => {
                 if peer_id == 0 {
-                    if p.bucket_seq == 0 {
+                    if p.bucket_seq == 0 || p.bucket_seq == u64::MAX {
                         zeroize_u128(&mut v_i);
                         zeroize_u128(&mut r_i);
                         return Err(DistributedMpcError::ProtocolError(
-                            "validator 0 sent zero bucket_seq in GAMMA_REVEAL".to_string(),
+                            "validator 0 sent invalid bucket_seq (0 or u64::MAX) in GAMMA_REVEAL"
+                                .to_string(),
                         ));
                     }
                     seq_guard.assigned_seq = p.bucket_seq;
@@ -4660,6 +4761,16 @@ fn handle_client_pss_refresh(
     client_id: usize,
     payload: &[u8],
 ) -> Result<(), DistributedMpcError> {
+    if !inner.genesis_initialized.load(Ordering::Acquire) {
+        return send_client_error(
+            stream,
+            inner,
+            client_id,
+            &DistributedMpcError::ProtocolError(
+                "daemon genesis bucket shares not initialized".to_string(),
+            ),
+        );
+    }
     // M-09: Enforce operator authorization on MSG_CLIENT_PSS_REFRESH.
     {
         let policy = inner
@@ -5085,6 +5196,7 @@ pub struct DistributedWalletClient {
     client_id: usize,
     links: [ClientDaemonLink; DIST_NUM_VALIDATORS],
     tx_id_counter: Arc<AtomicU64>,
+    tx_id_stride: u64,
     refresh_id_counter: Arc<AtomicU64>,
     mint_id_counter: Arc<AtomicU64>,
     io_timeout: Duration,
@@ -5108,12 +5220,14 @@ impl fmt::Debug for DistributedWalletClient {
 }
 
 impl DistributedWalletClient {
+    #[allow(clippy::too_many_arguments)]
     fn connect(
         client_id: usize,
         addrs: [SocketAddr; DIST_NUM_VALIDATORS],
         out_tapes: [OtpPadTape; DIST_NUM_VALIDATORS],
         in_tapes: [OtpPadTape; DIST_NUM_VALIDATORS],
         tx_id_counter: Arc<AtomicU64>,
+        tx_id_stride: u64,
         refresh_id_counter: Arc<AtomicU64>,
         mint_id_counter: Arc<AtomicU64>,
         io_timeout: Duration,
@@ -5170,6 +5284,7 @@ impl DistributedWalletClient {
             client_id,
             links,
             tx_id_counter,
+            tx_id_stride: tx_id_stride.max(1),
             refresh_id_counter,
             mint_id_counter,
             io_timeout,
@@ -5181,9 +5296,11 @@ impl DistributedWalletClient {
         self.client_id
     }
 
-    /// Allocate the next monotonic transaction ID (useful when building custom raw submissions).
+    /// Allocate the next monotonic transaction ID strictly within this client's `tx_id` partition
+    /// (`tx_id % num_clients == client_id`, closing `M-06`).
     pub fn allocate_tx_id(&self) -> u64 {
-        self.tx_id_counter.fetch_add(1, Ordering::Relaxed)
+        self.tx_id_counter
+            .fetch_add(self.tx_id_stride, Ordering::Relaxed)
     }
 
     /// Mint `amount` into `(bucket_id, slot)` across all 4 daemons via Bracha Reliable Broadcast
@@ -6046,9 +6163,10 @@ impl DistributedMpcCluster {
                 io_timeout: config.io_timeout,
             })?;
             daemon.init_bucket_shares(init_iter.next().expect("4 zero-share tables"));
-            // Cluster harness enables peer-verified mint/PSS for local test/dev clusters;
-            // production deployments MUST call `cluster.set_security_policy(DaemonSecurityPolicy::strict(...))`.
-            daemon.set_security_policy(DaemonSecurityPolicy::permissive());
+            // L-07: Default cluster policy to fail-closed `safe_default()` (mint & PSS disabled).
+            // Test/dev harnesses that require permissionless mint/PSS MUST explicitly call
+            // `cluster.set_security_policy(DaemonSecurityPolicy::permissive())` or `strict(...)`.
+            daemon.set_security_policy(DaemonSecurityPolicy::safe_default());
             daemon_vec.push(daemon);
         }
 
@@ -6070,8 +6188,8 @@ impl DistributedMpcCluster {
             d.wait_for_peers_ready(config.io_timeout)?;
         }
 
-        // Connect all wallet clients to all 4 daemons.
-        let tx_id_counter = Arc::new(AtomicU64::new(0));
+        // Connect all wallet clients to all 4 daemons with disjoint per-client tx_id partitions (M-06).
+        let tx_id_stride = config.num_clients.max(1) as u64;
         let refresh_id_counter = Arc::new(AtomicU64::new(1));
         let mint_id_counter = Arc::new(AtomicU64::new(1));
         let mut clients = Vec::with_capacity(config.num_clients);
@@ -6085,7 +6203,8 @@ impl DistributedMpcCluster {
                 peer_addrs,
                 out_arr,
                 in_arr,
-                Arc::clone(&tx_id_counter),
+                Arc::new(AtomicU64::new(c as u64)),
+                tx_id_stride,
                 Arc::clone(&refresh_id_counter),
                 Arc::clone(&mint_id_counter),
                 config.io_timeout,
@@ -6184,6 +6303,7 @@ pub fn run_distributed_mpc_bench(
     };
 
     let (cluster, mut clients) = DistributedMpcCluster::spawn(config)?;
+    cluster.set_security_policy(DaemonSecurityPolicy::permissive());
     let client = &mut clients[0];
 
     // Mint initial split balance on bucket 0, slot 0 (amount = 60_000).
@@ -6427,6 +6547,7 @@ mod tests {
             io_timeout: Duration::from_secs(5),
         };
         let (cluster, mut clients) = DistributedMpcCluster::spawn(config).unwrap();
+        cluster.set_security_policy(DaemonSecurityPolicy::permissive());
         let client = &mut clients[0];
 
         // Ensure all 4 daemons bound to 4 distinct TCP ports.
@@ -6532,6 +6653,7 @@ mod tests {
             io_timeout: Duration::from_secs(5),
         };
         let (cluster, mut clients) = DistributedMpcCluster::spawn(config).unwrap();
+        cluster.set_security_policy(DaemonSecurityPolicy::permissive());
         let client = &mut clients[0];
 
         client.mint_split_shares(0, 0, 500).unwrap();
@@ -6663,6 +6785,7 @@ mod tests {
             io_timeout: Duration::from_secs(5),
         };
         let (cluster, mut clients) = DistributedMpcCluster::spawn(config).unwrap();
+        cluster.set_security_policy(DaemonSecurityPolicy::permissive());
         let client = &mut clients[0];
 
         client.mint_split_shares(0, 3, 12_345).unwrap();
@@ -6732,6 +6855,7 @@ mod tests {
             io_timeout: Duration::from_secs(5),
         };
         let (cluster, mut clients) = DistributedMpcCluster::spawn(config).unwrap();
+        cluster.set_security_policy(DaemonSecurityPolicy::permissive());
         let mut c1 = clients.pop().unwrap();
         let mut c0 = clients.pop().unwrap();
 
@@ -6873,6 +6997,7 @@ mod tests {
             io_timeout: Duration::from_millis(250),
         };
         let (cluster, mut clients) = DistributedMpcCluster::spawn(config).unwrap();
+        cluster.set_security_policy(DaemonSecurityPolicy::permissive());
         let v0_addr = cluster.peer_addrs()[0];
 
         // Attack A: Spoofed 4 GiB payload_len header over live TCP.
@@ -6980,6 +7105,7 @@ mod tests {
             io_timeout: Duration::from_secs(2),
         };
         let (cluster, mut clients) = DistributedMpcCluster::spawn(config).unwrap();
+        cluster.set_security_policy(DaemonSecurityPolicy::permissive());
 
         // Seed slot 0 under initial setup, then lock down to strict production security policy.
         clients[0].mint_split_shares(0, 0, 1_000).unwrap();
@@ -7023,6 +7149,7 @@ mod tests {
             io_timeout: Duration::from_secs(3),
         };
         let (cluster, mut clients) = DistributedMpcCluster::spawn(config).unwrap();
+        cluster.set_security_policy(DaemonSecurityPolicy::permissive());
         let v0_addr = cluster.peer_addrs()[0];
 
         // H-17: Send spoofed MSG_PEER_HELLO and MSG_CLIENT_HELLO with bogus MAC to live daemon V0.
@@ -7139,6 +7266,7 @@ mod tests {
             io_timeout: Duration::from_secs(5),
         };
         let (cluster, mut clients) = DistributedMpcCluster::spawn(config).unwrap();
+        cluster.set_security_policy(DaemonSecurityPolicy::permissive());
         let mut c0 = clients.remove(0);
         let mut c1 = clients.remove(0);
 
@@ -7187,6 +7315,7 @@ mod tests {
             io_timeout: Duration::from_secs(5),
         };
         let (cluster, mut clients) = DistributedMpcCluster::spawn(config).unwrap();
+        cluster.set_security_policy(DaemonSecurityPolicy::permissive());
         let mut c0 = clients.remove(0);
         let mut c1 = clients.remove(0);
 
@@ -7282,6 +7411,7 @@ mod tests {
             io_timeout: Duration::from_secs(3),
         };
         let (cluster, mut clients) = DistributedMpcCluster::spawn(config).unwrap();
+        cluster.set_security_policy(DaemonSecurityPolicy::permissive());
         let mut c0 = clients.remove(0);
         let mut c1 = clients.remove(0);
 
@@ -7408,6 +7538,103 @@ mod tests {
             "H-07: expired parked mint must release in_flight_supply on reap"
         );
         lock_recover(&d0.pending_bracha_commits).clear();
+
+        cluster.stop_all();
+    }
+
+    #[test]
+    fn test_r7_c19_h05_m06_l07_turnstile_bound_bracha_supply_tx_partition_and_safe_defaults() {
+        // C-19: BucketTurnstile MUST reject u64::MAX and lookahead > MAX_BUCKET_SEQ_LOOKAHEAD,
+        // and recover_missing_gap_toward must jump in O(log N) without spinning.
+        let mut ts = BucketTurnstile::new();
+        assert!(!ts.register_seq(0));
+        assert!(!ts.register_seq(u64::MAX));
+        assert!(!ts.register_seq(1 + MAX_BUCKET_SEQ_LOOKAHEAD + 1));
+        assert!(ts.register_seq(1 + MAX_BUCKET_SEQ_LOOKAHEAD));
+        assert!(ts.recover_missing_gap_toward(1 + MAX_BUCKET_SEQ_LOOKAHEAD));
+        assert_eq!(ts.next_turn_seq, 1 + MAX_BUCKET_SEQ_LOOKAHEAD);
+        assert!(!ts.recover_missing_gap_toward(u64::MAX));
+
+        // L-07: DistributedMpcCluster::spawn defaults to safe_default() (minting rejected!).
+        let config = DistributedClusterConfig {
+            num_buckets: 1,
+            beaver_tx_capacity: 16,
+            num_clients: 2,
+            io_timeout: Duration::from_secs(3),
+        };
+        let (cluster, mut clients) = DistributedMpcCluster::spawn(config).unwrap();
+        assert!(
+            clients[0].mint_split_shares(0, 0, 1_000).is_err(),
+            "L-07: default spawned cluster must enforce safe_default() and reject permissionless mint"
+        );
+        cluster.set_security_policy(DaemonSecurityPolicy::permissive());
+
+        let mut c0 = clients.remove(0);
+        let mut c1 = clients.remove(0);
+        c0.mint_split_shares(0, 0, 1_000).unwrap();
+
+        // M-06: Client 1 MUST NOT be allowed to hijack Client 0's even tx_id partition (e.g. tx_id = 0).
+        let hijack_sub = build_split_submissions(0, 0, 0, 100, 900, 1);
+        assert!(
+            c1.send_raw_submissions(hijack_sub).is_err(),
+            "M-06: client 1 must be rejected when submitting client 0's tx_id partition"
+        );
+        // Client 0's tx_id = 0 must still be completely untouched and usable!
+        let honest_sub = build_split_submissions(0, 0, 0, 100, 900, 1);
+        assert_eq!(
+            c0.send_raw_submissions(honest_sub)
+                .unwrap()
+                .committed_validators,
+            4
+        );
+        assert_eq!(c0.query_balance(0, 0).unwrap(), 900);
+        assert_eq!(c0.query_balance(0, 1).unwrap(), 100);
+
+        // H-05: When try_resolve_pending_bracha_commit resolves a parked mint at deadline, it
+        // returns Some(_), marks completed_bracha atomically, and updates committed_supply once
+        // without double-decrementing in_flight_supply.
+        let d0 = &cluster.daemon(0).inner;
+        let test_key = 777_777u64;
+        let digest = compute_mint_decision_digest(test_key, 0, 0, 2, 500);
+        {
+            let mut sup = lock_recover(&d0.mint_supply);
+            sup.in_flight_supply += 500;
+        }
+        {
+            let mut map = lock_recover(&d0.mailboxes);
+            let mb = map
+                .entry((test_key, ROUND_MINT_READY))
+                .or_insert_with(|| RoundMailbox::new(1));
+            mb.received[1] = Some(PeerRoundMsg::BrachaDigest(digest));
+            mb.received[2] = Some(PeerRoundMsg::BrachaDigest(digest));
+        }
+        {
+            let mut pend = lock_recover(&d0.pending_bracha_commits);
+            pend.insert(
+                (test_key, ROUND_MINT_READY),
+                PendingBrachaEntry {
+                    decision_digest: digest,
+                    echo_round: ROUND_MINT_ECHO,
+                    ready_msg_type: MSG_PEER_MINT_READY,
+                    sent_ready: true,
+                    created_at: Instant::now(),
+                    delta: PendingBrachaDelta::Mint {
+                        bucket_id: 0,
+                        slot: 2,
+                        public_amount: 500,
+                    },
+                },
+            );
+        }
+        assert!(
+            try_resolve_pending_bracha_commit(d0, test_key, ROUND_MINT_READY).is_some(),
+            "H-05: resolving parked mint with quorum READY must report Some"
+        );
+        assert!(
+            lock_recover(&d0.completed_bracha).contains(&(test_key, ROUND_MINT_READY)),
+            "H-05: resolved mint must be marked in completed_bracha"
+        );
+        assert_eq!(lock_recover(&d0.mint_supply).in_flight_supply, 0);
 
         cluster.stop_all();
     }

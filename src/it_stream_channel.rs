@@ -34,8 +34,15 @@ use crate::field::{
     PRIME_P, add_mod, fill_os_random, mul_mod, random_nonzero_field_elem, zeroize_slice,
     zeroize_u128,
 };
-use crate::keccak::{Shake256Xof, ct_eq_32, sha3_256_domain};
+use crate::keccak::{Sha3_256, Shake256Xof, ct_eq_32, sha3_256_domain};
+use crate::ots_sig::{
+    OtsError, OtsMerkleTree, OtsPublicKey, OtsSecretSeed, OtsSignature, TxDomain,
+    verify_ots_signature,
+};
 use crate::spdz_simd_batch::{SpdzField8x, fma_mod_8x};
+
+/// Default challenge window (in epochs) before an uncontested unilateral close can finalize (H-18).
+pub const DEFAULT_CHALLENGE_WINDOW_EPOCHS: u64 = 2;
 
 /// Maximum compact wire size for [`ChannelDisputeProof`] (`<= 2,048 B`, including payer-only
 /// 128-bit WOTS+ Merkle checkpoint AND payer-signed [`UnilateralCloseClaim`], closing C-03 & H-08).
@@ -83,6 +90,14 @@ pub enum ChannelError {
     InvalidUnilateralCloseClaim,
     StepDeltaExceeded { delta: u64, max: u64 },
     NotAStaleDispute,
+    /// Cooperative close is forbidden while a unilateral close / challenge window is pending (H-18).
+    PendingUnilateralClose { challenge_deadline_epoch: u64 },
+    /// Cannot finalize unilateral close without an active pending close claim (H-18).
+    NoPendingUnilateralClose,
+    /// Cannot finalize unilateral close before `deadline_epoch` has elapsed (H-18).
+    ChallengeWindowActive { current_epoch: u64, deadline_epoch: u64 },
+    /// Cooperative close failed dual payer+payee WOTS+ signature verification (H-18).
+    InvalidCooperativeCloseSignature,
 }
 
 impl fmt::Display for ChannelError {
@@ -851,24 +866,50 @@ impl ChannelTickBatch {
         let seq_8x = SpdzField8x::from_u128x8(&seq_u);
         let cum_8x = SpdzField8x::from_u128x8(&cum_u);
 
-        let a0 = fma_mod_8x(&seq_8x, &ch_8x, r_8x);
-        let a1 = fma_mod_8x(&cum_8x, &a0, r_8x);
-        let expected = fma_mod_8x(private_pads, &a1, r_8x);
-
-        // Constant-time limb-wise comparison across all 8 lanes.
-        let mut diff = 0u64;
-        for i in 0..8 {
-            diff |= (expected.l0[i] ^ self.tags.l0[i])
-                | (expected.l1[i] ^ self.tags.l1[i])
-                | (expected.l2[i] ^ self.tags.l2[i]);
-        }
-        core::hint::black_box(diff) == 0
+        Self::verify_prepacked_8x(&ch_8x, r_8x, &seq_8x, &cum_8x, private_pads, &self.tags)
     }
 
-    /// Pure AVX-512IFMA hot-kernel helper using pre-packed `seq_8x` and `cum_8x` (zero packing
-    /// overhead for multi-billion/sec L2 streaming benchmarks).
+    /// Verify all 8 Pure-IT ticks AND bind the tail tick `(seqs[7], cumulative_paid[7])` to a
+    /// non-repudiable payer-signed [`StreamAmountCheckpoint`] + `tail_payer_preimage` so L1
+    /// settlement never relies solely on symmetric CW-MACs (closing M-15).
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_8x_for_settlement(
+        &self,
+        expected_channel_id: u64,
+        payer_addr: &[u8; 32],
+        expected_payer_anchor: &[u8; 32],
+        r_8x: &SpdzField8x,
+        private_pads: &SpdzField8x,
+        prev_seq: u64,
+        prev_cum: u64,
+        deposit: u64,
+        tail_checkpoint: &StreamAmountCheckpoint,
+        tail_payer_preimage: &[u8; 32],
+    ) -> bool {
+        if !self.verify_8x(
+            expected_channel_id,
+            r_8x,
+            private_pads,
+            prev_seq,
+            prev_cum,
+            deposit,
+        ) {
+            return false;
+        }
+        tail_checkpoint.verify_tick_non_repudiable(
+            expected_channel_id,
+            payer_addr,
+            self.seqs[7],
+            self.cumulative_paid[7],
+            tail_payer_preimage,
+            expected_payer_anchor,
+        )
+    }
+
+    /// Internal AVX-512IFMA hot-kernel helper using pre-packed `seq_8x` and `cum_8x` (restricted
+    /// to `pub(crate)` and enforcing non-zero canonical `r_lanes` for M-15).
     #[inline(always)]
-    pub fn verify_prepacked_8x(
+    pub(crate) fn verify_prepacked_8x(
         ch_8x: &SpdzField8x,
         r_8x: &SpdzField8x,
         seq_8x: &SpdzField8x,
@@ -876,6 +917,10 @@ impl ChannelTickBatch {
         pads: &SpdzField8x,
         tags: &SpdzField8x,
     ) -> bool {
+        let r_lanes = r_8x.to_u128x8();
+        if r_lanes.iter().any(|&rv| rv == 0 || rv >= PRIME_P) {
+            return false;
+        }
         let a0 = fma_mod_8x(seq_8x, ch_8x, r_8x);
         let a1 = fma_mod_8x(cum_8x, &a0, r_8x);
         let expected = fma_mod_8x(pads, &a1, r_8x);
@@ -1224,6 +1269,88 @@ impl ChannelDisputeProof {
     }
 }
 
+/// Dual payer + payee WOTS+ authorization required for [`ItStreamChannel::cooperative_close`]
+/// (closing H-18: prevents unauthenticated unilateral-close dispute bypass!).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CooperativeCloseAuth {
+    pub final_seq: u64,
+    pub final_cumulative: u64,
+    pub payer_pubkey: OtsPublicKey,
+    pub payer_sig: OtsSignature,
+    pub payee_pubkey: OtsPublicKey,
+    pub payee_sig: OtsSignature,
+}
+
+impl CooperativeCloseAuth {
+    /// Canonical domain-separated SHA3-256 digest co-signed by payer and payee for cooperative close.
+    pub fn canonical_digest(
+        chain_id: u64,
+        channel_id: u64,
+        payer_addr: &[u8; 32],
+        payee_addr: &[u8; 32],
+        final_seq: u64,
+        final_cumulative: u64,
+    ) -> [u8; 32] {
+        let mut h = Sha3_256::new();
+        h.update(b"VRNM_STREAM_COOP_CLOSE_V1");
+        h.update(&chain_id.to_le_bytes());
+        h.update(&channel_id.to_le_bytes());
+        h.update(payer_addr);
+        h.update(payee_addr);
+        h.update(&final_seq.to_le_bytes());
+        h.update(&final_cumulative.to_le_bytes());
+        h.finalize()
+    }
+
+    /// Sign a cooperative close jointly with both payer and payee WOTS+ Merkle keys.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_both(
+        chain_id: u64,
+        channel_id: u64,
+        final_seq: u64,
+        final_cumulative: u64,
+        payer_tree: &OtsMerkleTree,
+        payer_seed: &OtsSecretSeed,
+        payer_leaf: u32,
+        payee_tree: &OtsMerkleTree,
+        payee_seed: &OtsSecretSeed,
+        payee_leaf: u32,
+    ) -> Result<Self, OtsError> {
+        let payer_pubkey = payer_tree.public_key();
+        let payee_pubkey = payee_tree.public_key();
+        let digest = Self::canonical_digest(
+            chain_id,
+            channel_id,
+            &payer_pubkey.root,
+            &payee_pubkey.root,
+            final_seq,
+            final_cumulative,
+        );
+        let payer_sig = payer_tree.sign_leaf_raw(
+            payer_seed,
+            payer_leaf,
+            TxDomain::Express,
+            chain_id,
+            &digest,
+        )?;
+        let payee_sig = payee_tree.sign_leaf_raw(
+            payee_seed,
+            payee_leaf,
+            TxDomain::Express,
+            chain_id,
+            &digest,
+        )?;
+        Ok(Self {
+            final_seq,
+            final_cumulative,
+            payer_pubkey,
+            payer_sig,
+            payee_pubkey,
+            payee_sig,
+        })
+    }
+}
+
 /// Stateful Pure-IT + Non-Repudiable WOTS+-Checkpointed AGI Streaming Payment Channel.
 pub struct ItStreamChannel {
     pub channel_id: u64,
@@ -1257,6 +1384,10 @@ pub struct ItStreamChannel {
     last_verified_tip: [u8; 32],
     last_accepted_pad: u128,
     last_tick: Option<ItCwTick>,
+    /// Active unilateral close claim and its challenge deadline epoch (H-18).
+    pending_close: Option<(UnilateralCloseClaim, u64)>,
+    /// Challenge window duration in epochs for unilateral close finalization (H-18).
+    challenge_window_epochs: u64,
     closed: bool,
 }
 
@@ -1294,44 +1425,12 @@ impl ItStreamChannel {
         pads
     }
 
-    /// Open a new streaming channel with `tape_capacity` cryptographically expanded single-use
-    /// `SHAKE256` OTP pads AND a payer-only non-repudiable WOTS+ Merkle + hashchain commitment
-    /// (closing C-03, H-06, L-09).
-    pub fn open(
-        channel_id: u64,
-        delegation: SessionDelegationHeader,
-        payer_addr: [u8; 32],
-        payee_addr: [u8; 32],
-        deposit: u64,
-        cheater_bond: u64,
-        tape_capacity: usize,
-    ) -> Result<Self, ChannelError> {
-        // L-09: Reject out-of-range `tape_capacity` explicitly instead of silently clamping.
-        if tape_capacity == 0 || tape_capacity > MAX_HASHCHAIN_STEPS {
-            return Err(ChannelError::InvalidParameters(
-                "tape_capacity must be in 1..=MAX_HASHCHAIN_STEPS",
-            ));
-        }
-        let pads = Self::generate_shake256_otp_pads(
-            channel_id,
-            &payer_addr,
-            &payee_addr,
-            tape_capacity,
-        );
-        Self::open_with_pre_shared_pads(
-            channel_id,
-            delegation,
-            payer_addr,
-            payee_addr,
-            deposit,
-            cheater_bond,
-            pads,
-        )
-    }
-
-    /// Open a channel while enforcing `delegation.epoch_start <= current_epoch <= delegation.epoch_end` (L-09).
+    /// Open a new streaming channel at `current_epoch` with `tape_capacity` cryptographically
+    /// expanded single-use `SHAKE256` OTP pads AND a payer-only non-repudiable WOTS+ Merkle +
+    /// hashchain commitment (enforcing `delegation.epoch_start..=epoch_end` and
+    /// `payer_addr == delegation.session_key_root`; closing C-03, H-06, L-09, H-18).
     #[allow(clippy::too_many_arguments)]
-    pub fn open_at_epoch(
+    pub fn open(
         channel_id: u64,
         delegation: SessionDelegationHeader,
         current_epoch: u64,
@@ -1348,9 +1447,46 @@ impl ItStreamChannel {
                 end: delegation.epoch_end,
             });
         }
+        // L-09: Reject out-of-range `tape_capacity` explicitly instead of silently clamping.
+        if tape_capacity == 0 || tape_capacity > MAX_HASHCHAIN_STEPS {
+            return Err(ChannelError::InvalidParameters(
+                "tape_capacity must be in 1..=MAX_HASHCHAIN_STEPS",
+            ));
+        }
+        let pads = Self::generate_shake256_otp_pads(
+            channel_id,
+            &payer_addr,
+            &payee_addr,
+            tape_capacity,
+        );
+        Self::open_with_pre_shared_pads(
+            channel_id,
+            delegation,
+            current_epoch,
+            payer_addr,
+            payee_addr,
+            deposit,
+            cheater_bond,
+            pads,
+        )
+    }
+
+    /// Open a channel while enforcing `delegation.epoch_start <= current_epoch <= delegation.epoch_end` (L-09, H-18).
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_at_epoch(
+        channel_id: u64,
+        delegation: SessionDelegationHeader,
+        current_epoch: u64,
+        payer_addr: [u8; 32],
+        payee_addr: [u8; 32],
+        deposit: u64,
+        cheater_bond: u64,
+        tape_capacity: usize,
+    ) -> Result<Self, ChannelError> {
         Self::open(
             channel_id,
             delegation,
+            current_epoch,
             payer_addr,
             payee_addr,
             deposit,
@@ -1359,17 +1495,40 @@ impl ItStreamChannel {
         )
     }
 
-    /// Open a Pure-IT (`P = NP`-proof) channel using caller-supplied pre-shared true QRNG/OS OTP
-    /// pads plus payer-only WOTS+ Merkle checkpoint tree & reverse hashchain commitment.
+    /// Open a Pure-IT (`P = NP`-proof) channel at `current_epoch` using caller-supplied pre-shared
+    /// true QRNG/OS OTP pads plus payer-only WOTS+ Merkle checkpoint tree & reverse hashchain
+    /// commitment (enforcing `delegation.epoch_start..=epoch_end` and
+    /// `payer_addr == delegation.session_key_root`; H-18).
+    #[allow(clippy::too_many_arguments)]
     pub fn open_with_pre_shared_pads(
         channel_id: u64,
         delegation: SessionDelegationHeader,
+        current_epoch: u64,
         payer_addr: [u8; 32],
         payee_addr: [u8; 32],
         deposit: u64,
         cheater_bond: u64,
         pre_shared_pads: ZeroizeU128Vec,
     ) -> Result<Self, ChannelError> {
+        // L-09 / H-18: Reject malformed inverted epoch window and out-of-window open epochs!
+        if delegation.epoch_start > delegation.epoch_end {
+            return Err(ChannelError::InvalidParameters(
+                "delegation.epoch_start must be <= delegation.epoch_end",
+            ));
+        }
+        if current_epoch < delegation.epoch_start || current_epoch > delegation.epoch_end {
+            return Err(ChannelError::EpochOutOfRange {
+                current: current_epoch,
+                start: delegation.epoch_start,
+                end: delegation.epoch_end,
+            });
+        }
+        // H-18: Cryptographically bind payer address to delegation.session_key_root!
+        if !ct_eq_32(&payer_addr, &delegation.session_key_root) {
+            return Err(ChannelError::InvalidParameters(
+                "payer_addr must match delegation.session_key_root",
+            ));
+        }
         let tape_capacity = pre_shared_pads.len();
         if deposit == 0
             || deposit > delegation.max_spend_cap
@@ -1378,12 +1537,6 @@ impl ItStreamChannel {
         {
             return Err(ChannelError::InvalidParameters(
                 "deposit must be in 1..=delegation.max_spend_cap and tape_capacity in 1..=MAX_HASHCHAIN_STEPS",
-            ));
-        }
-        // L-09: Reject malformed inverted epoch window.
-        if delegation.epoch_start > delegation.epoch_end {
-            return Err(ChannelError::InvalidParameters(
-                "delegation.epoch_start must be <= delegation.epoch_end",
             ));
         }
         if (delegation.allowed_lane & CAP_DOMAIN_STREAM_CHANNEL) == 0 {
@@ -1436,8 +1589,16 @@ impl ItStreamChannel {
             last_verified_tip: [0u8; 32],
             last_accepted_pad: 0,
             last_tick: None,
+            pending_close: None,
+            challenge_window_epochs: DEFAULT_CHALLENGE_WINDOW_EPOCHS,
             closed: false,
         })
+    }
+
+    /// Active pending unilateral close claim and its challenge deadline epoch, if any (H-18).
+    #[inline]
+    pub fn pending_close(&self) -> Option<(&UnilateralCloseClaim, u64)> {
+        self.pending_close.as_ref().map(|(c, d)| (c, *d))
     }
 
     #[inline]
@@ -1460,8 +1621,23 @@ impl ItStreamChannel {
         self.cw_r
     }
 
-    /// Emit a single sub-microsecond Pure-IT + non-repudiable payment tick while enforcing epoch bounds (L-09).
+    /// Emit a single sub-microsecond Pure-IT + non-repudiable payment tick while enforcing epoch bounds (L-09, H-18).
     pub fn emit_tick_at_epoch(
+        &mut self,
+        current_epoch: u64,
+        next_seq: u64,
+        new_cumulative: u64,
+    ) -> Result<ItCwTick, ChannelError> {
+        self.emit_tick(current_epoch, next_seq, new_cumulative)
+    }
+
+    /// Emit a single sub-microsecond Pure-IT + non-repudiable payment tick at `current_epoch`,
+    /// strictly enforcing `delegation.epoch_start..=epoch_end` (H-18), monotonic `(next_seq,
+    /// new_cumulative)`, binding `new_cumulative` under a payer-only WOTS+ Merkle checkpoint
+    /// (closing C-03 & H-06), and IMMEDIATELY burning/zeroizing the single-use OTP pad and
+    /// hashchain preimage so two-time pad reuse is impossible!
+    #[inline]
+    pub fn emit_tick(
         &mut self,
         current_epoch: u64,
         next_seq: u64,
@@ -1474,22 +1650,9 @@ impl ItStreamChannel {
                 end: self.delegation.epoch_end,
             });
         }
-        self.emit_tick(next_seq, new_cumulative)
-    }
-
-    /// Emit a single sub-microsecond Pure-IT + non-repudiable payment tick, strictly enforcing
-    /// monotonic `(next_seq, new_cumulative)`, binding `new_cumulative` under a payer-only WOTS+
-    /// Merkle checkpoint (closing C-03 & H-06), and IMMEDIATELY burning/zeroizing the single-use
-    /// OTP pad and hashchain preimage so two-time pad reuse is impossible!
-    #[inline]
-    pub fn emit_tick(
-        &mut self,
-        next_seq: u64,
-        new_cumulative: u64,
-    ) -> Result<ItCwTick, ChannelError> {
-        // M-02: Once unilateral close has been initiated (`close_leaf_used`), refuse emitting any
-        // further ticks so an honest payer can NEVER self-slash via a post-close tick!
-        if self.closed || self.payer_ots.close_leaf_used {
+        // M-02 / H-18: Once unilateral close has been initiated (`close_leaf_used` or `pending_close`),
+        // refuse emitting any further ticks so an honest payer can NEVER self-slash via a post-close tick!
+        if self.closed || self.payer_ots.close_leaf_used || self.pending_close.is_some() {
             return Err(ChannelError::ChannelClosed);
         }
         if next_seq <= self.last_emitted_seq {
@@ -1612,12 +1775,20 @@ impl ItStreamChannel {
         })
     }
 
-    /// Receive and verify a tick while enforcing `delegation.epoch_start..=delegation.epoch_end` (L-09).
+    /// Receive and verify a tick while enforcing `delegation.epoch_start..=delegation.epoch_end` (L-09, H-18).
     pub fn accept_tick_at_epoch(
         &mut self,
         current_epoch: u64,
         tick: ItCwTick,
     ) -> Result<(), ChannelError> {
+        self.accept_tick(current_epoch, tick)
+    }
+
+    /// Receive and verify a single Pure-IT + non-repudiable WOTS+-checkpointed hashchain tick at
+    /// `current_epoch`, strictly enforcing `delegation.epoch_start..=epoch_end` (H-18), updating
+    /// channel state atomically, and burning the payee's single-use verify pad slot.
+    #[inline]
+    pub fn accept_tick(&mut self, current_epoch: u64, tick: ItCwTick) -> Result<(), ChannelError> {
         if current_epoch < self.delegation.epoch_start || current_epoch > self.delegation.epoch_end {
             return Err(ChannelError::EpochOutOfRange {
                 current: current_epoch,
@@ -1625,13 +1796,6 @@ impl ItStreamChannel {
                 end: self.delegation.epoch_end,
             });
         }
-        self.accept_tick(tick)
-    }
-
-    /// Receive and verify a single Pure-IT + non-repudiable WOTS+-checkpointed hashchain tick,
-    /// updating channel state atomically and burning the payee's single-use verify pad slot.
-    #[inline]
-    pub fn accept_tick(&mut self, tick: ItCwTick) -> Result<(), ChannelError> {
         if self.closed {
             return Err(ChannelError::ChannelClosed);
         }
@@ -1730,12 +1894,62 @@ impl ItStreamChannel {
         Ok(())
     }
 
-    /// Cooperative L1 netting close: collapses all `self.last_seq` off-chain micro-ticks into
-    /// ONE single L1 settlement (`payee_payout + payer_refund == deposit`).
-    pub fn cooperative_close(&mut self) -> Result<ChannelSettlement, ChannelError> {
+    /// Authenticated cooperative L1 netting close: collapses all `self.last_seq` off-chain
+    /// micro-ticks into ONE single L1 settlement (`payee_payout + payer_refund == deposit`).
+    ///
+    /// H-18 hardening:
+    /// - Strictly forbidden while a unilateral close is pending (`pending_close.is_some()` or
+    ///   `payer_ots.close_leaf_used`) so a cheating payer can NEVER escape stale-close slashing!
+    /// - Requires verified dual WOTS+ signatures from BOTH `payer_addr` and `payee_addr` over
+    ///   [`CooperativeCloseAuth::canonical_digest`] matching `(self.last_seq, self.cumulative_paid)`.
+    pub fn cooperative_close(
+        &mut self,
+        auth: &CooperativeCloseAuth,
+    ) -> Result<ChannelSettlement, ChannelError> {
         if self.closed {
             return Err(ChannelError::ChannelClosed);
         }
+        if let Some((_, deadline)) = self.pending_close {
+            return Err(ChannelError::PendingUnilateralClose {
+                challenge_deadline_epoch: deadline,
+            });
+        }
+        if self.payer_ots.close_leaf_used {
+            return Err(ChannelError::PendingUnilateralClose {
+                challenge_deadline_epoch: u64::MAX,
+            });
+        }
+        if auth.final_seq != self.last_seq
+            || auth.final_cumulative != self.cumulative_paid
+            || !ct_eq_32(&auth.payer_pubkey.root, &self.payer_addr)
+            || !ct_eq_32(&auth.payee_pubkey.root, &self.payee_addr)
+        {
+            return Err(ChannelError::InvalidCooperativeCloseSignature);
+        }
+        let digest = CooperativeCloseAuth::canonical_digest(
+            self.delegation.chain_id,
+            self.channel_id,
+            &self.payer_addr,
+            &self.payee_addr,
+            auth.final_seq,
+            auth.final_cumulative,
+        );
+        verify_ots_signature(
+            &auth.payer_pubkey,
+            TxDomain::Express,
+            self.delegation.chain_id,
+            &digest,
+            &auth.payer_sig,
+        )
+        .map_err(|_| ChannelError::InvalidCooperativeCloseSignature)?;
+        verify_ots_signature(
+            &auth.payee_pubkey,
+            TxDomain::Express,
+            self.delegation.chain_id,
+            &digest,
+            &auth.payee_sig,
+        )
+        .map_err(|_| ChannelError::InvalidCooperativeCloseSignature)?;
         self.closed = true;
         Ok(ChannelSettlement {
             channel_id: self.channel_id,
@@ -1747,21 +1961,31 @@ impl ItStreamChannel {
         })
     }
 
-    /// Payer-only L1 unilateral close initiation: signs a domain-separated [`UnilateralCloseClaim`]
-    /// (`VRNM_STR_UCLOSE_V4`) committing to closing the channel at `(stale_tick.seq,
-    /// stale_tick.cumulative_paid)` (closing H-08).
+    /// Payer-only L1 unilateral close initiation at `current_epoch`: signs a domain-separated
+    /// [`UnilateralCloseClaim`] (`VRNM_STR_UCLOSE_V4`) committing to closing the channel at
+    /// `(stale_tick.seq, stale_tick.cumulative_paid)` and opens a dispute challenge window ending
+    /// at `current_epoch + challenge_window_epochs` (closing H-08 & H-18).
     ///
     /// Only the payer (holding `payer_ots`) can produce this signature; a malicious payee holding
     /// ordinary streaming ticks can NEVER fabricate a close claim.
     pub fn initiate_unilateral_close(
         &mut self,
+        current_epoch: u64,
         stale_tick: ItCwTick,
         close_nonce: u64,
     ) -> Result<UnilateralCloseClaim, ChannelError> {
         if self.closed {
             return Err(ChannelError::ChannelClosed);
         }
-        if stale_tick.channel_id != self.channel_id || stale_tick.seq == 0 {
+        if let Some((_, deadline)) = self.pending_close {
+            return Err(ChannelError::PendingUnilateralClose {
+                challenge_deadline_epoch: deadline,
+            });
+        }
+        if stale_tick.channel_id != self.channel_id
+            || stale_tick.seq == 0
+            || stale_tick.cumulative_paid > self.deposit
+        {
             return Err(ChannelError::InvalidUnilateralCloseClaim);
         }
         if !stale_tick.checkpoint.verify_tick_non_repudiable(
@@ -1774,11 +1998,47 @@ impl ItStreamChannel {
         ) {
             return Err(ChannelError::InvalidHashchainPreimage);
         }
-        self.payer_ots.sign_unilateral_close(
+        let claim = self.payer_ots.sign_unilateral_close(
             stale_tick.seq,
             stale_tick.cumulative_paid,
             close_nonce,
-        )
+        )?;
+        let deadline = current_epoch.saturating_add(self.challenge_window_epochs);
+        self.pending_close = Some((claim, deadline));
+        Ok(claim)
+    }
+
+    /// Finalize an uncontested unilateral close once `current_epoch >= challenge_deadline_epoch`
+    /// so an honest payer facing an offline payee can cleanly reclaim unspent deposit (H-18).
+    pub fn finalize_unilateral_close(
+        &mut self,
+        current_epoch: u64,
+    ) -> Result<ChannelSettlement, ChannelError> {
+        if self.closed {
+            return Err(ChannelError::ChannelClosed);
+        }
+        let Some((claim, deadline)) = self.pending_close else {
+            return Err(ChannelError::NoPendingUnilateralClose);
+        };
+        if current_epoch < deadline {
+            return Err(ChannelError::ChallengeWindowActive {
+                current_epoch,
+                deadline_epoch: deadline,
+            });
+        }
+        if claim.stale_cumulative > self.deposit {
+            return Err(ChannelError::InvalidUnilateralCloseClaim);
+        }
+        self.pending_close = None;
+        self.closed = true;
+        Ok(ChannelSettlement {
+            channel_id: self.channel_id,
+            final_seq: claim.stale_seq,
+            payee_payout: claim.stale_cumulative,
+            payer_refund: self.deposit - claim.stale_cumulative,
+            total_ticks_netted: claim.stale_seq,
+            slashed_cheater: false,
+        })
     }
 
     /// Contest a payer-signed stale [`UnilateralCloseClaim`] on L1 and generate a compact
@@ -1840,6 +2100,7 @@ impl ItStreamChannel {
             .deposit
             .checked_add(self.cheater_bond)
             .ok_or(ChannelError::InvalidParameters("payout overflow"))?;
+        self.pending_close = None;
         self.closed = true;
         // 100% slashing: honest payee receives entire channel deposit + cheater bond!
         let settlement = ChannelSettlement {
@@ -1902,7 +2163,8 @@ pub fn benchmark_l2_stream_ticks_per_sec(num_threads: usize, ticks_per_thread: u
             let mut ch = ItStreamChannel::open(
                 1_000 + tid as u64,
                 d,
-                [0x11u8; 32],
+                1,
+                d.session_key_root,
                 [0x22u8; 32],
                 d.max_spend_cap,
                 100_000,
@@ -1911,8 +2173,8 @@ pub fn benchmark_l2_stream_ticks_per_sec(num_threads: usize, ticks_per_thread: u
             .expect("open bench channel");
             let mut ok_count = 0u64;
             for seq in 1..=(ticks as u64) {
-                let tk = ch.emit_tick(seq, seq * 10).expect("emit bench tick");
-                ch.accept_tick(core::hint::black_box(tk))
+                let tk = ch.emit_tick(1, seq, seq * 10).expect("emit bench tick");
+                ch.accept_tick(1, core::hint::black_box(tk))
                     .expect("accept bench tick");
                 ok_count += 1;
             }
@@ -1947,13 +2209,15 @@ mod tests {
     #[test]
     fn test_it_stream_channel_sub_microsecond_latency_netting_and_stale_slash() {
         // Adversarial Suite #5 from #29/#56:
-        // 1. Sub-microsecond measured per-tick Pure-IT emit+verify latency (`< 1 µs`).
+        // 1. Sub-microsecond measured per-tick Pure-IT emit+verify latency (`< 1 us`).
         // 2. 1-bit tampered MAC rejected immediately.
-        // 3. Stale-state close contested -> `<= 256 B` ChannelDisputeProof + 100% cheater slash!
+        // 3. Stale-state close contested -> `<= 2,048 B` ChannelDisputeProof + 100% cheater slash!
+        let hdr = sample_header();
         let mut ch = ItStreamChannel::open(
             777,
-            sample_header(),
-            [0x11u8; 32],
+            hdr,
+            10,
+            hdr.session_key_root,
             [0x22u8; 32],
             1_000_000,
             500_000, // cheater bond
@@ -1965,8 +2229,8 @@ mod tests {
         let t0 = Instant::now();
         let mut stale_snapshot = None;
         for seq in 1..=num_ticks {
-            let tick = ch.emit_tick(seq, seq * 10).unwrap();
-            ch.accept_tick(tick).unwrap();
+            let tick = ch.emit_tick(10, seq, seq * 10).unwrap();
+            ch.accept_tick(10, tick).unwrap();
             if seq == 100 {
                 stale_snapshot = Some(tick);
             }
@@ -1985,14 +2249,14 @@ mod tests {
         );
 
         // 1-bit tampered tick MUST be rejected.
-        let mut bad_tick = ch.emit_tick(num_ticks + 1, (num_ticks + 1) * 10).unwrap();
+        let mut bad_tick = ch.emit_tick(10, num_ticks + 1, (num_ticks + 1) * 10).unwrap();
         bad_tick.cw_tag ^= 1;
-        assert_eq!(ch.accept_tick(bad_tick), Err(ChannelError::InvalidMacTag));
+        assert_eq!(ch.accept_tick(10, bad_tick), Err(ChannelError::InvalidMacTag));
 
         // Malicious payer actually initiates a stale unilateral close with seq=100 instead of
         // seq=10_000 -> honest payee contests with compact `<= 2,048 B` dispute proof and slashes 100%!
         let stale = stale_snapshot.unwrap();
-        let stale_claim = ch.initiate_unilateral_close(stale, 1).unwrap();
+        let stale_claim = ch.initiate_unilateral_close(10, stale, 1).unwrap();
         let (proof, settlement) = ch.contest_stale_close(stale_claim).unwrap();
         let compact = proof.to_compact_fraud_bytes();
         assert!(compact.len() <= CHANNEL_DISPUTE_PROOF_MAX_BYTES);
@@ -2048,28 +2312,65 @@ mod tests {
 
     #[test]
     fn test_c24_h21_monotonic_burn_non_repudiable_dispute_closed_guard_and_delta_cap() {
+        let payer_seed = OtsSecretSeed::from_master_seed(&[0x11; 32]);
+        let payer_tree =
+            OtsMerkleTree::from_seed(&payer_seed, payer_seed.derive_pub_seed(), 4).unwrap();
+        let payee_seed = OtsSecretSeed::from_master_seed(&[0x22; 32]);
+        let payee_tree =
+            OtsMerkleTree::from_seed(&payee_seed, payee_seed.derive_pub_seed(), 4).unwrap();
+        let mut hdr = sample_header();
+        hdr.session_key_root = payer_tree.public_key().root;
+
         // C-24 #5: Opening without CAP_DOMAIN_STREAM_CHANNEL MUST be rejected!
-        let mut wrong_lane = sample_header();
+        let mut wrong_lane = hdr;
         wrong_lane.allowed_lane = crate::agent_capability::CAP_DOMAIN_EXPRESS;
         assert!(matches!(
-            ItStreamChannel::open(1, wrong_lane, [1; 32], [2; 32], 1_000, 500, 16),
+            ItStreamChannel::open(
+                1,
+                wrong_lane,
+                10,
+                hdr.session_key_root,
+                payee_tree.public_key().root,
+                1_000,
+                500,
+                16,
+            ),
             Err(ChannelError::InvalidParameters(_))
         ));
         // L-09 regression: out-of-range tape_capacity and out-of-range epoch MUST fail!
         assert!(matches!(
-            ItStreamChannel::open(1, sample_header(), [1; 32], [2; 32], 1_000, 500, MAX_HASHCHAIN_STEPS + 1),
+            ItStreamChannel::open(
+                1,
+                hdr,
+                10,
+                hdr.session_key_root,
+                payee_tree.public_key().root,
+                1_000,
+                500,
+                MAX_HASHCHAIN_STEPS + 1,
+            ),
             Err(ChannelError::InvalidParameters(_))
         ));
         assert!(matches!(
-            ItStreamChannel::open_at_epoch(1, sample_header(), 101, [1; 32], [2; 32], 1_000, 500, 16),
+            ItStreamChannel::open_at_epoch(
+                1,
+                hdr,
+                101,
+                hdr.session_key_root,
+                payee_tree.public_key().root,
+                1_000,
+                500,
+                16,
+            ),
             Err(ChannelError::EpochOutOfRange { .. })
         ));
 
         let mut ch = ItStreamChannel::open(
             88,
-            sample_header(),
-            [0x11; 32],
-            [0x22; 32],
+            hdr,
+            10,
+            payer_tree.public_key().root,
+            payee_tree.public_key().root,
             10_000,
             5_000,
             32,
@@ -2077,9 +2378,9 @@ mod tests {
         .unwrap();
 
         // C-24 #3: emit_tick(&mut self) enforces strict monotonic burn (cannot re-emit seq=1)!
-        let tk1 = ch.emit_tick(1, 100).unwrap();
+        let tk1 = ch.emit_tick(10, 1, 100).unwrap();
         assert!(matches!(
-            ch.emit_tick(1, 200),
+            ch.emit_tick(10, 1, 200),
             Err(ChannelError::NonMonotonicSequence { expected_gt: 1, got: 1 })
         ));
 
@@ -2092,15 +2393,15 @@ mod tests {
         inflated_tk1.cumulative_paid = 10_000;
         inflated_tk1.cw_tag = ItCwTick::compute_tag(ch.cw_r, pad1, 88, 1, 10_000);
         assert_eq!(
-            ch.accept_tick(inflated_tk1),
+            ch.accept_tick(10, inflated_tk1),
             Err(ChannelError::InvalidAmountCheckpoint),
             "C-03 regression: malicious payee MUST NOT forge inflated cumulative_paid on accept_tick"
         );
-        ch.accept_tick(tk1).unwrap();
+        ch.accept_tick(10, tk1).unwrap();
 
-        let tk2 = ch.emit_tick(2, 300).unwrap();
+        let tk2 = ch.emit_tick(10, 2, 300).unwrap();
         let pad2 = ch.payee_verify_pads[1];
-        ch.accept_tick(tk2).unwrap();
+        ch.accept_tick(10, tk2).unwrap();
 
         // H-08 exploit regression: malicious payee who has received 2 honest ticks (`tk1`, `tk2`)
         // CANNOT forge an `UnilateralCloseClaim` (even reusing `tk1.checkpoint`'s WOTS+ signature
@@ -2120,9 +2421,17 @@ mod tests {
             "H-08 regression: checkpoint WOTS+ sig MUST NOT verify as a UnilateralCloseClaim"
         );
 
+        // C-24 #4: Fabricated unauthenticated stale_tick is rejected by initiate_unilateral_close!
+        let mut fake_stale = tk1;
+        fake_stale.payer_preimage[0] ^= 0xFF;
+        assert_eq!(
+            ch.initiate_unilateral_close(10, fake_stale, 99),
+            Err(ChannelError::InvalidHashchainPreimage)
+        );
+
         // C-03 dispute forgery regression: payee inflates `newer_cumulative = 10_000` with valid CW-MAC
         // on `seq = 2` using genuine `tk2.payer_preimage` -> MUST fail `verify_dispute`!
-        let genuine_close = ch.initiate_unilateral_close(tk1, 42).unwrap();
+        let genuine_close = ch.initiate_unilateral_close(10, tk1, 42).unwrap();
         let inflated_tag2 = ItCwTick::compute_tag(ch.cw_r, pad2, 88, 2, 10_000);
         let inflated_dispute = ChannelDisputeProof {
             channel_id: 88,
@@ -2170,24 +2479,65 @@ mod tests {
             "malicious payee MUST NOT forge L1 dispute without payer's hashchain preimage"
         );
 
-        // C-24 #4: Fabricated unauthenticated stale_tick is rejected by initiate_unilateral_close!
-        let mut fake_stale = tk1;
-        fake_stale.payer_preimage[0] ^= 0xFF;
-        assert_eq!(
-            ch.initiate_unilateral_close(fake_stale, 99),
-            Err(ChannelError::InvalidHashchainPreimage)
-        );
+        // H-18 regression: Once unilateral close is pending, cooperative_close MUST be rejected
+        // (even with valid dual signatures!) so a cheating payer cannot escape slashing!
+        let coop_auth_blocked = CooperativeCloseAuth::sign_both(
+            hdr.chain_id,
+            88,
+            ch.last_seq(),
+            ch.cumulative_paid(),
+            &payer_tree,
+            &payer_seed,
+            0,
+            &payee_tree,
+            &payee_seed,
+            0,
+        )
+        .unwrap();
+        assert!(matches!(
+            ch.cooperative_close(&coop_auth_blocked),
+            Err(ChannelError::PendingUnilateralClose { .. })
+        ));
 
-        // C-24 #4: Once closed cooperatively, contest_stale_close MUST fail with ChannelClosed!
-        let _settled = ch.cooperative_close().unwrap();
-        assert_eq!(ch.contest_stale_close(genuine_close), Err(ChannelError::ChannelClosed));
+        // Separate clean channel for dual-signed cooperative_close -> once closed, contest fails!
+        let mut ch_coop = ItStreamChannel::open(
+            89,
+            hdr,
+            10,
+            payer_tree.public_key().root,
+            payee_tree.public_key().root,
+            10_000,
+            5_000,
+            32,
+        )
+        .unwrap();
+        let ct1 = ch_coop.emit_tick(10, 1, 100).unwrap();
+        ch_coop.accept_tick(10, ct1).unwrap();
+        let coop_auth = CooperativeCloseAuth::sign_both(
+            hdr.chain_id,
+            89,
+            1,
+            100,
+            &payer_tree,
+            &payer_seed,
+            1,
+            &payee_tree,
+            &payee_seed,
+            1,
+        )
+        .unwrap();
+        let settled = ch_coop.cooperative_close(&coop_auth).unwrap();
+        assert_eq!(settled.payee_payout, 100);
+        assert_eq!(settled.payer_refund, 9_900);
+        assert_eq!(ch_coop.contest_stale_close(genuine_close), Err(ChannelError::ChannelClosed));
 
         // H-06 regression: Stale-close disputes MUST keep working past `seq = 65,536`!
         let mut long_ch = ItStreamChannel::open(
             99,
-            sample_header(),
-            [0x11; 32],
-            [0x22; 32],
+            hdr,
+            10,
+            hdr.session_key_root,
+            payee_tree.public_key().root,
             1_000_000,
             500_000,
             70_000,
@@ -2195,14 +2545,14 @@ mod tests {
         .unwrap();
         let mut stale_long = None;
         for seq in 1..=66_000u64 {
-            let tk = long_ch.emit_tick(seq, seq * 10).unwrap();
-            long_ch.accept_tick(tk).unwrap();
+            let tk = long_ch.emit_tick(10, seq, seq * 10).unwrap();
+            long_ch.accept_tick(10, tk).unwrap();
             if seq == 1 {
                 stale_long = Some(tk);
             }
         }
         let long_claim = long_ch
-            .initiate_unilateral_close(stale_long.unwrap(), 7)
+            .initiate_unilateral_close(10, stale_long.unwrap(), 7)
             .unwrap();
         let (long_proof, long_settle) = long_ch
             .contest_stale_close(long_claim)
@@ -2244,14 +2594,12 @@ mod tests {
 
     #[test]
     fn test_c03_superseded_checkpoint_replay_and_l08_variable_rate_budget() {
-        // C-03 exact exploit regression from v4.2 audit:
-        // Tick 1 pays 1,000 (high unit_amount = 1,000).
-        // Ticks 2..=1000 pay 1 vern each (true cumulative = 1,999).
-        // Malicious payee replays superseded cp_0 with preimage_1000 claiming cumulative = 1,000,000!
+        let hdr = sample_header();
         let mut ch = ItStreamChannel::open(
             505,
-            sample_header(),
-            [0x11; 32],
+            hdr,
+            10,
+            hdr.session_key_root,
             [0x22; 32],
             1_000_000,
             500_000,
@@ -2259,8 +2607,8 @@ mod tests {
         )
         .unwrap();
 
-        let tk1 = ch.emit_tick(1, 1_000).unwrap();
-        ch.accept_tick(tk1).unwrap();
+        let tk1 = ch.emit_tick(10, 1, 1_000).unwrap();
+        ch.accept_tick(10, tk1).unwrap();
         let superseded_cp0 = tk1.checkpoint;
         assert_eq!(superseded_cp0.unit_amount, 1_000);
 
@@ -2269,8 +2617,8 @@ mod tests {
         for seq in 2..=1_000u64 {
             let true_cum = 1_000 + (seq - 1);
             last_pad = ch.payee_verify_pads[(seq - 1) as usize];
-            let tk = ch.emit_tick(seq, true_cum).unwrap();
-            ch.accept_tick(tk).unwrap();
+            let tk = ch.emit_tick(10, seq, true_cum).unwrap();
+            ch.accept_tick(10, tk).unwrap();
             last_tk = tk;
         }
         assert_eq!(last_tk.cumulative_paid, 1_999);
@@ -2290,7 +2638,7 @@ mod tests {
         );
 
         // Attack 2: Dispute proof substituting superseded cp_0 + recomputed CW-MAC MUST FAIL!
-        let close_claim = ch.initiate_unilateral_close(tk1, 1).unwrap();
+        let close_claim = ch.initiate_unilateral_close(10, tk1, 1).unwrap();
         let inflated_tag = ItCwTick::compute_tag(ch.cw_r, last_pad, 505, 1_000, 1_000_000);
         let replay_dispute = ChannelDisputeProof {
             channel_id: 505,
@@ -2317,8 +2665,9 @@ mod tests {
         // + 1 reserved close leaf) and still support unilateral close & dispute!
         let mut var_ch = ItStreamChannel::open(
             606,
-            sample_header(),
-            [0x33; 32],
+            hdr,
+            10,
+            hdr.session_key_root,
             [0x44; 32],
             10_000_000,
             500_000,
@@ -2331,14 +2680,14 @@ mod tests {
             // Alternating variable rate every tick forces 100 distinct checkpoints (> old 64 cap!).
             let delta = if seq % 2 == 1 { 100 + seq } else { 1 };
             cum += delta;
-            let tk = var_ch.emit_tick(seq, cum).unwrap();
-            var_ch.accept_tick(tk).unwrap();
+            let tk = var_ch.emit_tick(10, seq, cum).unwrap();
+            var_ch.accept_tick(10, tk).unwrap();
             if seq == 1 {
                 first_tk = Some(tk);
             }
         }
         let var_claim = var_ch
-            .initiate_unilateral_close(first_tk.unwrap(), 1)
+            .initiate_unilateral_close(10, first_tk.unwrap(), 1)
             .unwrap();
         let (var_proof, var_settle) = var_ch.contest_stale_close(var_claim).unwrap();
         assert!(var_settle.slashed_cheater);
@@ -2351,12 +2700,12 @@ mod tests {
 
     #[test]
     fn test_c11_l02_unilateral_close_high_seq_zero_cumulative_contested_and_hashchain_redacted() {
-        // C-11: Malicious payer streams ticks up to seq=5, cumulative=5_000, then directly signs
-        // a forged UnilateralCloseClaim with stale_seq = 5 (or 999 > newer.seq) and stale_cumulative = 0!
+        let hdr = sample_header();
         let mut ch = ItStreamChannel::open(
             707,
-            sample_header(),
-            [0x55; 32],
+            hdr,
+            10,
+            hdr.session_key_root,
             [0x66; 32],
             100_000,
             25_000,
@@ -2364,14 +2713,15 @@ mod tests {
         )
         .unwrap();
         for seq in 1..=5u64 {
-            let tk = ch.emit_tick(seq, seq * 1_000).unwrap();
-            ch.accept_tick(tk).unwrap();
+            let tk = ch.emit_tick(10, seq, seq * 1_000).unwrap();
+            ch.accept_tick(10, tk).unwrap();
         }
         // Forgery A: stale_seq > MAX_HASHCHAIN_STEPS (e.g. u64::MAX) MUST fail verify_anchor!
         let mut ch_huge = ItStreamChannel::open(
             708,
-            sample_header(),
-            [0x55; 32],
+            hdr,
+            10,
+            hdr.session_key_root,
             [0x66; 32],
             100_000,
             25_000,
@@ -2393,7 +2743,7 @@ mod tests {
         assert!(forged_zero_cum.verify_anchor(&ch.payer_addr, &ch.payer_hash_anchor));
         // M-02 #1: emit_tick MUST fail with ChannelClosed once unilateral close leaf is used!
         assert!(matches!(
-            ch.emit_tick(6, 6_000),
+            ch.emit_tick(10, 6, 6_000),
             Err(ChannelError::ChannelClosed)
         ));
         let (proof, settlement) = ch.contest_stale_close(forged_zero_cum).unwrap();
@@ -2425,5 +2775,161 @@ mod tests {
         let dbg = format!("{hc:?}");
         assert!(dbg.contains("<redacted>"));
         assert!(!dbg.contains("171, 171, 171"));
+    }
+
+    #[test]
+    fn test_r7_h18_and_m15_unilateral_finalization_epoch_payer_binding_and_batch_settlement() {
+        let payer_seed = OtsSecretSeed::from_master_seed(&[0x91; 32]);
+        let payer_tree =
+            OtsMerkleTree::from_seed(&payer_seed, payer_seed.derive_pub_seed(), 4).unwrap();
+        let payee_seed = OtsSecretSeed::from_master_seed(&[0x92; 32]);
+        let payee_tree =
+            OtsMerkleTree::from_seed(&payee_seed, payee_seed.derive_pub_seed(), 4).unwrap();
+        let mut hdr = sample_header();
+        hdr.session_key_root = payer_tree.public_key().root;
+
+        // H-18 #1: Mismatched payer_addr != delegation.session_key_root MUST fail!
+        assert!(matches!(
+            ItStreamChannel::open(
+                901,
+                hdr,
+                10,
+                [0xAA; 32],
+                payee_tree.public_key().root,
+                10_000,
+                2_000,
+                32,
+            ),
+            Err(ChannelError::InvalidParameters(_))
+        ));
+
+        // H-18 #2: Out-of-window open/emit/accept epochs MUST fail!
+        assert!(matches!(
+            ItStreamChannel::open(
+                901,
+                hdr,
+                101,
+                hdr.session_key_root,
+                payee_tree.public_key().root,
+                10_000,
+                2_000,
+                32,
+            ),
+            Err(ChannelError::EpochOutOfRange { .. })
+        ));
+        let mut ch = ItStreamChannel::open(
+            901,
+            hdr,
+            10,
+            payer_tree.public_key().root,
+            payee_tree.public_key().root,
+            10_000,
+            2_000,
+            32,
+        )
+        .unwrap();
+        assert!(matches!(
+            ch.emit_tick(101, 1, 500),
+            Err(ChannelError::EpochOutOfRange { .. })
+        ));
+        let tk1 = ch.emit_tick(10, 1, 500).unwrap();
+        assert!(matches!(
+            ch.accept_tick(101, tk1),
+            Err(ChannelError::EpochOutOfRange { .. })
+        ));
+        ch.accept_tick(10, tk1).unwrap();
+
+        // H-18 #3: Unilateral close challenge window + finalization for honest payer with offline payee!
+        assert_eq!(
+            ch.finalize_unilateral_close(10),
+            Err(ChannelError::NoPendingUnilateralClose)
+        );
+        let _claim = ch.initiate_unilateral_close(10, tk1, 77).unwrap();
+        assert!(ch.pending_close().is_some());
+        // Cannot finalize before challenge_deadline_epoch (10 + 2 = 12)!
+        assert_eq!(
+            ch.finalize_unilateral_close(11),
+            Err(ChannelError::ChallengeWindowActive {
+                current_epoch: 11,
+                deadline_epoch: 12,
+            })
+        );
+        // Once deadline epoch 12 arrives with no dispute, payer cleanly reclaims unspent 9,500!
+        let settled = ch.finalize_unilateral_close(12).unwrap();
+        assert!(!settled.slashed_cheater);
+        assert_eq!(settled.payee_payout, 500);
+        assert_eq!(settled.payer_refund, 9_500);
+
+        // M-15 #1: verify_prepacked_8x MUST reject r == 0 lanes!
+        let ch_8x = SpdzField8x::splat(99);
+        let zero_r = SpdzField8x::splat(0);
+        let seq_8x = SpdzField8x::from_u128x8(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        let cum_8x = SpdzField8x::from_u128x8(&[10, 20, 30, 40, 50, 60, 70, 80]);
+        let pads = SpdzField8x::from_u128x8(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert!(
+            !ChannelTickBatch::verify_prepacked_8x(
+                &ch_8x, &zero_r, &seq_8x, &cum_8x, &pads, &pads
+            ),
+            "M-15: verify_prepacked_8x must reject zero r key"
+        );
+
+        // M-15 #2: Settlement-grade ChannelTickBatch::verify_8x_for_settlement binds tail tick
+        // to non-repudiable payer WOTS+ checkpoint + hashchain preimage!
+        let mut ch_b = ItStreamChannel::open(
+            902,
+            hdr,
+            10,
+            payer_tree.public_key().root,
+            payee_tree.public_key().root,
+            10_000,
+            2_000,
+            32,
+        )
+        .unwrap();
+        let mut raw_pads = [0u128; 8];
+        let mut last_tick = None;
+        for i in 0..8usize {
+            raw_pads[i] = ch_b.payee_verify_pads[i];
+            let seq = (i + 1) as u64;
+            let tk = ch_b.emit_tick(10, seq, seq * 100).unwrap();
+            ch_b.accept_tick(10, tk).unwrap();
+            last_tick = Some(tk);
+        }
+        let pads_8x = SpdzField8x::from_u128x8(&raw_pads);
+        let batch = ChannelTickBatch::create_8x(
+            902,
+            ch_b.cw_r_8x(),
+            [1, 2, 3, 4, 5, 6, 7, 8],
+            [100, 200, 300, 400, 500, 600, 700, 800],
+            &pads_8x,
+        );
+        let tail = last_tick.unwrap();
+        assert!(batch.verify_8x_for_settlement(
+            902,
+            &ch_b.payer_addr,
+            &ch_b.payer_hash_anchor,
+            ch_b.cw_r_8x(),
+            &pads_8x,
+            0,
+            0,
+            10_000,
+            &tail.checkpoint,
+            &tail.payer_preimage,
+        ));
+        // Forged tail preimage fails settlement verification even though symmetric CW-MACs pass!
+        let mut bad_pre = tail.payer_preimage;
+        bad_pre[0] ^= 0xFF;
+        assert!(!batch.verify_8x_for_settlement(
+            902,
+            &ch_b.payer_addr,
+            &ch_b.payer_hash_anchor,
+            ch_b.cw_r_8x(),
+            &pads_8x,
+            0,
+            0,
+            10_000,
+            &tail.checkpoint,
+            &bad_pre,
+        ));
     }
 }

@@ -989,6 +989,16 @@ impl SpdzProtocolEngine {
         config: SpdzCommitteeConfig,
         party_keys: Vec<SpdzPartyKey>,
     ) -> Result<Self, SpdzError> {
+        Self::from_party_keys_with_taint(config, party_keys, Arc::new(AtomicBool::new(false)))
+    }
+
+    /// Construct from pre-existing distributed party MAC key shares `0..N` bound to a shared
+    /// committee-wide epoch taint latch (`C-04`).
+    pub fn from_party_keys_with_taint(
+        config: SpdzCommitteeConfig,
+        party_keys: Vec<SpdzPartyKey>,
+        tainted: Arc<AtomicBool>,
+    ) -> Result<Self, SpdzError> {
         if party_keys.len() != config.num_parties {
             return Err(SpdzError::PartyMismatch);
         }
@@ -1006,7 +1016,7 @@ impl SpdzProtocolEngine {
         Ok(Self {
             config,
             party_keys,
-            tainted: Arc::new(AtomicBool::new(false)),
+            tainted,
         })
     }
 
@@ -1064,41 +1074,58 @@ impl SpdzProtocolEngine {
         &self.party_keys
     }
 
-    fn global_alpha_ephemeral(&self) -> u128 {
-        let mut acc = 0u128;
-        for k in &self.party_keys {
-            acc = add_mod(acc, k.alpha_i);
+    /// Locally authenticate a public constant `c` without any randomness or `alpha` reconstruction
+    /// (`H-04`): Party 0 holds `(c, alpha_0 * c)` and every other party `i` holds `(0, alpha_i * c)`.
+    pub fn share_public_const(&self, c: u128) -> Result<AuthValue, SpdzError> {
+        self.ensure_not_tainted(0)?;
+        if c >= PRIME_P {
+            return Err(SpdzError::FieldElementOutOfRange);
         }
-        acc
+        let n = self.config.num_parties;
+        let mut shares = Vec::with_capacity(n);
+        for i in 0..n {
+            let value = if i == 0 { c } else { 0 };
+            let mac = mul_mod(self.party_keys[i].alpha_i, c);
+            shares.push(SpdzShare {
+                party_id: i as u16,
+                value,
+                mac,
+            });
+        }
+        AuthValue::from_shares(shares)
     }
 
-    /// Authenticate and additively secret-share `secret` across all `N` parties.
+    /// Offline / trusted-dealer simulation helper: authenticate and additively secret-share
+    /// `secret` across all `N` parties WITHOUT ever summing `alpha_i` into global `alpha` (`H-04`).
+    ///
+    /// Computes each party's MAC share locally as `m_i = alpha_i * secret + z_i (mod P)` where
+    /// `sum_i z_i == 0 (mod P)` is a fresh uniform zero-sum mask, so global `alpha` is never
+    /// reconstructed in RAM.
     pub fn deal_secret(&self, secret: u128) -> Result<AuthValue, SpdzError> {
         self.ensure_not_tainted(0)?;
         if secret >= PRIME_P {
             return Err(SpdzError::FieldElementOutOfRange);
         }
         let n = self.config.num_parties;
-        let mut alpha = self.global_alpha_ephemeral();
-        let mut mac_total = mul_mod(alpha, secret);
-        zeroize_u128(&mut alpha);
-
         let mut val_shares = split_additive_raw(secret, n)?;
-        let mut mac_shares = split_additive_raw(mac_total, n)?;
-        zeroize_u128(&mut mac_total);
+        let mut mac_zero_masks = split_additive_raw(0, n)?;
 
         let mut shares = Vec::with_capacity(n);
         for i in 0..n {
+            let mac_i = add_mod(
+                mul_mod(self.party_keys[i].alpha_i, secret),
+                mac_zero_masks[i],
+            );
             shares.push(SpdzShare {
                 party_id: i as u16,
                 value: val_shares[i],
-                mac: mac_shares[i],
+                mac: mac_i,
             });
         }
         for v in &mut val_shares {
             zeroize_u128(v);
         }
-        for m in &mut mac_shares {
+        for m in &mut mac_zero_masks {
             zeroize_u128(m);
         }
         AuthValue::from_shares(shares)
@@ -1222,19 +1249,35 @@ impl SpdzProtocolEngine {
             opened = add_mod(opened, s.value);
         }
 
-        // 2. Phase 1 (Commit): each party commits to `sigma_i = m_i - alpha_i * opened (mod P)`.
+        // 2. Phase 1 (Commit): each party computes `sigma_i = m_i - alpha_i * opened (mod P)`
+        // via `vernam_kernel::spdz::spdz_mac_residual` (H-01 runtime wiring).
         let mut commits = Vec::with_capacity(n);
         let mut openings = Vec::with_capacity(n);
         for i in 0..n {
-            let sigma_i = sub_mod(val.shares()[i].mac, mul_mod(self.party_keys[i].alpha_i, opened));
+            let sigma_i = vernam_kernel::spdz::spdz_mac_residual(
+                val.shares()[i].mac,
+                self.party_keys[i].alpha_i,
+                opened,
+            )
+            .map_err(|_| {
+                BlameCertificate::new(
+                    session_id,
+                    Some(i as u16),
+                    None,
+                    CheaterReason::NonCanonicalElement,
+                    Vec::new(),
+                )
+            })?;
             let (c, o) = commit_scheme.commit(session_id, i as u16, sigma_i);
             commits.push(c);
             openings.push(o);
         }
 
-        // 3. Phase 2 (Reveal & Verify): verify every commitment opening and sum `sigma_i == 0`.
+        // 3. Phase 2 (Reveal & Verify): verify every commitment opening and sum `sigma_i == 0`
+        // via `vernam_kernel::spdz::verify_mac_residuals_sum_zero` (H-01 runtime wiring).
         // H-04: ANY Phase-2 opening failure AFTER honest parties have revealed `sigma_0` MUST
         // permanently taint this SPDZ MAC key epoch BEFORE returning `Err(cert)`.
+        let mut revealed_sigmas = crate::ct_hardening::ZeroizeU128Vec::with_capacity(n);
         let mut residual_sum = 0u128;
         for i in 0..n {
             let sigma_i = match commit_scheme.verify_opening(
@@ -1250,10 +1293,11 @@ impl SpdzProtocolEngine {
                     return Err(cert);
                 }
             };
+            revealed_sigmas.push(sigma_i);
             residual_sum = add_mod(residual_sum, sigma_i);
         }
 
-        if !ct_eq_u128(residual_sum, 0) {
+        if vernam_kernel::spdz::verify_mac_residuals_sum_zero(revealed_sigmas.as_slice()).is_err() {
             // C-01: Permanently poison this MAC key epoch on ANY MAC check abort and NEVER place
             // raw `residual_sum` (which equals `-alpha * e mod p`) in `BlameCertificate`.
             self.mark_tainted();
@@ -1315,7 +1359,14 @@ impl SpdzProtocolEngine {
     }
 
     /// Batch-open `items` and verify all `k` openings in ONE commit-then-reveal SPDZ MAC check
-    /// using Schwartz-Zippel RLC challenge `gamma in F_p^*` (soundness `<= k / (2^127 - 1)`).
+    /// using Schwartz-Zippel RLC challenge `effective_gamma in F_p^*` (soundness `<= k / (2^127 - 1)`).
+    ///
+    /// C-01 ordering invariant:
+    /// 1. Phase 1: Validate and commit-then-reveal ALL opened value shares FIRST to fix `opened_vals`.
+    /// 2. Phase 2: Sample post-opening `effective_gamma` via `joint_coin_flip` STRICTLY AFTER all
+    ///    value openings are fixed (preventing 1-of-N canceling offsets `e_1 = -e_0 * gamma^-1`).
+    /// 3. Phase 3: Fold the fixed `opened_vals` and `s.mac` by `effective_gamma^1..k` and run the
+    ///    2-phase commit-then-reveal SPDZ MAC residual check via `vernam_kernel::spdz`.
     pub fn open_batch_and_mac_check<C: SpdzCommitmentScheme>(
         &self,
         session_id: u64,
@@ -1334,26 +1385,14 @@ impl SpdzProtocolEngine {
             ));
         }
         let n = self.config.num_parties;
-        // H-10: Sample a post-input commit-then-reveal joint coin flip so no 1-of-N adversary
-        // knowing caller-supplied `gamma` in advance can craft canceling errors!
-        let rands: Vec<u128> = (0..n).map(|_| random_field_elem()).collect();
-        let coin = self.joint_coin_flip(
-            session_id
-                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                .wrapping_add(0x51),
-            &rands,
-            commit_scheme,
-        )?;
-        let effective_gamma = ct_nonzero_or_one(mul_mod(gamma, coin));
 
+        // C-01 Phase 1: Validate all shares AND fix all opened value shares via commit-then-reveal
+        // BEFORE sampling the RLC challenge `effective_gamma`!
         let mut opened_vals = Vec::with_capacity(items.len());
-        let mut combined_opened = 0u128;
-        let mut combined_macs = crate::ct_hardening::ZeroizeU128Vec::zeroed(n);
-        // C-01: Start weight at `effective_gamma^1` so item 0 is also randomized by the post-input
-        // joint coin flip rather than fixed weight 1.
-        let mut weight = effective_gamma;
-
-        for item in items {
+        let val_commit_base = session_id
+            .wrapping_mul(0xD6E8_FEB8_6659_FD93)
+            .wrapping_add(0x11);
+        for (item_idx, item) in items.iter().enumerate() {
             if item.len() != n {
                 return Err(BlameCertificate::new(
                     session_id,
@@ -1363,7 +1402,9 @@ impl SpdzProtocolEngine {
                     Vec::new(),
                 ));
             }
-            let mut sum_v = 0u128;
+            let item_sid = val_commit_base.wrapping_add(item_idx as u64);
+            let mut val_commits = Vec::with_capacity(n);
+            let mut val_openings = Vec::with_capacity(n);
             for (i, s) in item.shares().iter().enumerate() {
                 if s.party_id as usize != i {
                     return Err(BlameCertificate::new(
@@ -1383,10 +1424,43 @@ impl SpdzProtocolEngine {
                         s.value.to_le_bytes().to_vec(),
                     ));
                 }
-                sum_v = add_mod(sum_v, s.value);
-                combined_macs[i] = add_mod(combined_macs[i], mul_mod(s.mac, weight));
+                let (c, o) = commit_scheme.commit(item_sid, i as u16, s.value);
+                val_commits.push(c);
+                val_openings.push(o);
+            }
+            let mut sum_v = 0u128;
+            for i in 0..n {
+                let v_i = commit_scheme.verify_opening(
+                    item_sid,
+                    i as u16,
+                    &val_commits[i],
+                    &val_openings[i],
+                )?;
+                sum_v = add_mod(sum_v, v_i);
             }
             opened_vals.push(sum_v);
+        }
+
+        // C-01 Phase 2: Sample post-opening commit-then-reveal joint coin flip AFTER `opened_vals`
+        // is completely fixed so no 1-of-N adversary can craft canceling value offsets!
+        let rands: Vec<u128> = (0..n).map(|_| random_field_elem()).collect();
+        let coin = self.joint_coin_flip(
+            session_id
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .wrapping_add(0x51),
+            &rands,
+            commit_scheme,
+        )?;
+        let effective_gamma = ct_nonzero_or_one(mul_mod(gamma, coin));
+
+        // C-01 Phase 3: Fold the fixed `opened_vals` and MAC shares by `effective_gamma^1..k`.
+        let mut combined_opened = 0u128;
+        let mut combined_macs = crate::ct_hardening::ZeroizeU128Vec::zeroed(n);
+        let mut weight = effective_gamma;
+        for (item, &sum_v) in items.iter().zip(opened_vals.iter()) {
+            for (i, s) in item.shares().iter().enumerate() {
+                combined_macs[i] = add_mod(combined_macs[i], mul_mod(s.mac, weight));
+            }
             combined_opened = add_mod(combined_opened, mul_mod(sum_v, weight));
             weight = mul_mod(weight, effective_gamma);
         }
@@ -1394,15 +1468,26 @@ impl SpdzProtocolEngine {
         let mut commits = Vec::with_capacity(n);
         let mut openings = Vec::with_capacity(n);
         for i in 0..n {
-            let sigma_i = sub_mod(
+            let sigma_i = vernam_kernel::spdz::spdz_mac_residual(
                 combined_macs[i],
-                mul_mod(self.party_keys[i].alpha_i, combined_opened),
-            );
+                self.party_keys[i].alpha_i,
+                combined_opened,
+            )
+            .map_err(|_| {
+                BlameCertificate::new(
+                    session_id,
+                    Some(i as u16),
+                    None,
+                    CheaterReason::NonCanonicalElement,
+                    Vec::new(),
+                )
+            })?;
             let (c, o) = commit_scheme.commit(session_id, i as u16, sigma_i);
             commits.push(c);
             openings.push(o);
         }
 
+        let mut revealed_sigmas = crate::ct_hardening::ZeroizeU128Vec::with_capacity(n);
         let mut residual_sum = 0u128;
         for i in 0..n {
             // H-04: Taint epoch immediately on any Phase-2 opening mismatch after reveal begins.
@@ -1419,11 +1504,12 @@ impl SpdzProtocolEngine {
                     return Err(cert);
                 }
             };
+            revealed_sigmas.push(sigma_i);
             residual_sum = add_mod(residual_sum, sigma_i);
         }
         drop(combined_macs);
 
-        if !ct_eq_u128(residual_sum, 0) {
+        if vernam_kernel::spdz::verify_mac_residuals_sum_zero(revealed_sigmas.as_slice()).is_err() {
             // C-01: Poison MAC key epoch immediately and commit-hash residual instead of leaking it.
             self.mark_tainted();
             let mut h = Sha3_256::new();
@@ -2304,5 +2390,73 @@ mod tests {
         );
         let good_commit = ItCwCommitmentScheme::new_random();
         assert!(engine.open_and_mac_check(701, &val, &good_commit).is_err());
+    }
+
+    #[test]
+    fn test_c01_open_batch_fixes_value_openings_before_sampling_rlc_gamma() {
+        use std::sync::Mutex;
+
+        struct RecordingCommit {
+            inner: ItCwCommitmentScheme,
+            commit_sids: Mutex<Vec<u64>>,
+        }
+        impl SpdzCommitmentScheme for RecordingCommit {
+            type Commitment = <ItCwCommitmentScheme as SpdzCommitmentScheme>::Commitment;
+            type Opening = <ItCwCommitmentScheme as SpdzCommitmentScheme>::Opening;
+            fn commit(&self, session_id: u64, party_id: u16, value: u128) -> (Self::Commitment, Self::Opening) {
+                self.commit_sids.lock().unwrap().push(session_id);
+                self.inner.commit(session_id, party_id, value)
+            }
+            fn verify_opening(
+                &self,
+                session_id: u64,
+                party_id: u16,
+                commitment: &Self::Commitment,
+                opening: &Self::Opening,
+            ) -> Result<u128, BlameCertificate> {
+                self.inner.verify_opening(session_id, party_id, commitment, opening)
+            }
+        }
+
+        let cfg = SpdzCommitteeConfig::new(4, 16).unwrap();
+        let engine = SpdzProtocolEngine::new(cfg).unwrap();
+        let x0 = engine.deal_secret(100).unwrap();
+        let x1 = engine.deal_secret(200).unwrap();
+        let sid = 900u64;
+        let rec = RecordingCommit {
+            inner: ItCwCommitmentScheme::new_random(),
+            commit_sids: Mutex::new(Vec::new()),
+        };
+
+        let vals = engine
+            .open_batch_and_mac_check(sid, &[&x0, &x1], 7, &rec)
+            .unwrap();
+        assert_eq!(vals, vec![100, 200]);
+
+        let sids = rec.commit_sids.lock().unwrap().clone();
+        let expected_val0_sid = sid.wrapping_mul(0xD6E8_FEB8_6659_FD93).wrapping_add(0x11);
+        let expected_val1_sid = expected_val0_sid.wrapping_add(1);
+        let expected_coin_sid = sid.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(0x51);
+        let pos_val0 = sids.iter().position(|&s| s == expected_val0_sid).unwrap();
+        let pos_val1 = sids.iter().position(|&s| s == expected_val1_sid).unwrap();
+        let pos_coin = sids.iter().position(|&s| s == expected_coin_sid).unwrap();
+        let pos_mac = sids.iter().position(|&s| s == sid).unwrap();
+        assert!(
+            pos_val0 < pos_coin && pos_val1 < pos_coin && pos_coin < pos_mac,
+            "C-01: all value openings MUST be committed before sampling effective_gamma and before MAC check"
+        );
+
+        // 1-of-N canceling offset attack crafted against caller gamma=7 MUST fail and taint epoch.
+        let mut forged0 = x0.clone();
+        let mut forged1 = x1.clone();
+        let e0 = 555u128;
+        let e1 = sub_mod(0, mul_mod(e0, crate::field::inv_mod(7)));
+        forged0.shares_mut()[0].value = add_mod(forged0.shares()[0].value, e0);
+        forged1.shares_mut()[0].value = add_mod(forged1.shares()[0].value, e1);
+        let err = engine
+            .open_batch_and_mac_check(901, &[&forged0, &forged1], 7, &ItCwCommitmentScheme::new_random())
+            .expect_err("C-01: canceling offsets against caller gamma must abort");
+        assert_eq!(err.reason, CheaterReason::GlobalMacCheckAbort);
+        assert!(engine.is_tainted());
     }
 }

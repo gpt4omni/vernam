@@ -127,11 +127,12 @@ impl fmt::Debug for SpdzShare {
 /// Move-only single-use authenticated SPDZ Beaver multiplication triple `([a], [b], [c])`
 /// held by one party (`a * b == c mod PRIME_P`).
 ///
-/// Omits `Copy` and `Clone` so compile-time ownership enforces single-use consumption.
+/// Omits `Copy` and `Clone` and keeps share fields private (L-02) so compile-time ownership
+/// strictly enforces single-use consumption.
 pub struct SpdzBeaverTriple {
-    pub a: SpdzShare,
-    pub b: SpdzShare,
-    pub c: SpdzShare,
+    a: SpdzShare,
+    b: SpdzShare,
+    c: SpdzShare,
 }
 
 impl SpdzBeaverTriple {
@@ -169,9 +170,11 @@ impl fmt::Debug for SpdzBeaverTriple {
 }
 
 /// Move-only single-use authenticated SPDZ Beaver square pair `([a], [a^2])` held by one party.
+///
+/// Keeps share fields private (L-02) so compile-time ownership enforces single-use consumption.
 pub struct SpdzBeaverSquare {
-    pub a: SpdzShare,
-    pub a_sq: SpdzShare,
+    a: SpdzShare,
+    a_sq: SpdzShare,
 }
 
 impl SpdzBeaverSquare {

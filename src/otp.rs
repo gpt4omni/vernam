@@ -16,9 +16,10 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::field::{
-    PRIME_P, add_mod, ct_eq_16, fill_os_random, mul_mod, random_field_elem,
-    random_nonzero_field_elem, reduce, zeroize_slice, zeroize_u128,
+    PRIME_P, fill_os_random, random_field_elem, random_nonzero_field_elem, reduce, zeroize_slice,
+    zeroize_u128,
 };
+pub use vernam_kernel::cw_mac::{CwMacError, OneTimeCwKey};
 
 /// Fixed frame size in bytes (hides plaintext length up to `MAX_PAYLOAD_BYTES`).
 pub const FRAME_BYTES: usize = 256;
@@ -315,8 +316,9 @@ pub fn otp_xor(data: &[u8], key: &[u8]) -> Result<Vec<u8>, OtpError> {
     Ok(out)
 }
 
-/// Checked Carter-Wegman One-Time MAC over `F_(2^127 - 1)`, rejecting degenerate
-/// `reduce(r) == 0` with `Err(OtpError::DegenerateMacKey)` (closing M-16).
+/// Checked Carter-Wegman One-Time MAC over `F_(2^127 - 1)`, delegating directly to
+/// `vernam_kernel::cw_mac::OneTimeCwKey::mac_wire_bytes` (`H-01`) and rejecting degenerate
+/// `reduce(r) == 0` with `Err(OtpError::DegenerateMacKey)`.
 #[inline]
 pub fn carter_wegman_mac_checked(
     data: &[u8],
@@ -328,29 +330,14 @@ pub fn carter_wegman_mac_checked(
         return Err(OtpError::DegenerateMacKey);
     }
     let s = reduce(s);
-
-    let mut acc: u128 = 0;
-    let mut buf = [0u8; 16];
-    for chunk in data.chunks(15) {
-        buf = [0u8; 16];
-        buf[..chunk.len()].copy_from_slice(chunk);
-        buf[chunk.len()] = 0x01;
-        let block = u128::from_le_bytes(buf);
-        // `block < 2^121 < PRIME_P` and `acc < PRIME_P`, satisfying `add_mod` preconditions.
-        acc = mul_mod(add_mod(acc, block), r);
-    }
-    zeroize_slice(&mut buf);
-
-    let tag_val = add_mod(acc, s);
-    zeroize_u128(&mut acc);
-    debug_assert!(tag_val < PRIME_P);
-    Ok(tag_val.to_be_bytes())
+    let key = OneTimeCwKey::new(r, s).map_err(|_| OtpError::DegenerateMacKey)?;
+    key.mac_wire_bytes(data).map_err(|_| OtpError::DegenerateMacKey)
 }
 
 /// Compute a 128-bit information-theoretically secure Carter-Wegman One-Time MAC over
 /// the Mersenne prime field `F_(2^127 - 1)`.
 ///
-/// Fails closed (panics) on degenerate `reduce(r) == 0` (closing M-16); prefer
+/// Fails closed (panics) on degenerate `reduce(r) == 0`; prefer
 /// [`carter_wegman_mac_checked`] for fallible callers.
 #[inline]
 pub fn carter_wegman_mac(data: &[u8], r: u128, s: u128) -> [u8; MAC_TAG_BYTES] {
@@ -358,18 +345,16 @@ pub fn carter_wegman_mac(data: &[u8], r: u128, s: u128) -> [u8; MAC_TAG_BYTES] {
         .expect("carter_wegman_mac: degenerate mac_r === 0 (mod PRIME_P) rejected")
 }
 
-/// Constant-time verification of a Carter-Wegman MAC tag using `ct_eq_16`.
-///
-/// Strictly rejects degenerate `reduce(r) == 0` (H-02).
+/// Constant-time verification of a Carter-Wegman MAC tag via `vernam_kernel::cw_mac::OneTimeCwKey`
+/// (`H-01`). Strictly rejects degenerate `reduce(r) == 0` and non-canonical tags `>= PRIME_P`.
 #[inline]
 pub fn verify_mac(data: &[u8], r: u128, s: u128, tag: &[u8; MAC_TAG_BYTES]) -> bool {
-    if reduce(r) == 0 {
+    let r = reduce(r);
+    let s = reduce(s);
+    let Ok(key) = OneTimeCwKey::new(r, s) else {
         return false;
-    }
-    let mut expected = carter_wegman_mac(data, r, s);
-    let ok = ct_eq_16(&expected, tag);
-    zeroize_slice(&mut expected);
-    ok
+    };
+    key.verify_wire_bytes(data, tag).is_ok()
 }
 
 /// Pack a variable-length payload (`<= MAX_PAYLOAD_BYTES`) into a fixed `FRAME_BYTES` buffer:
@@ -906,88 +891,9 @@ impl WalPadBook {
         let total_slots = body_len / record_size as u64;
         let valid_len = PAD_HEADER_LEN + total_slots * record_size as u64;
 
-        let mut needs_data_sync = false;
-        if valid_len != data_len {
-            // Overwrite any incomplete trailing record bytes with zeros and fsync BEFORE
-            // truncating so the OS cannot drop dirty zeroed pages (closing M-02).
-            let tail_len = (data_len - valid_len) as usize;
-            let zeros = vec![0u8; tail_len];
-            data_file.seek(SeekFrom::Start(valid_len))?;
-            data_file.write_all(&zeros)?;
-            data_file.sync_all()?;
-            data_file.set_len(valid_len)?;
-            needs_data_sync = true;
-        }
-
-        // Read all page slots from the data file.
-        let mut pages = BTreeMap::new();
-        let mut slot_map = BTreeMap::new();
-        let mut burned = BTreeSet::new();
-        let mut next_id: u64 = 0;
-
-        struct ZeroizeBuf(Vec<u8>);
-        impl Drop for ZeroizeBuf {
-            fn drop(&mut self) {
-                zeroize_slice(&mut self.0);
-            }
-        }
-        let mut rec_guard = ZeroizeBuf(vec![0u8; record_size]);
-        let mut slots_needing_wipe: Vec<u64> = Vec::new();
-
-        data_file.seek(SeekFrom::Start(PAD_HEADER_LEN))?;
-        for slot_idx in 0..total_slots {
-            data_file.read_exact(&mut rec_guard.0)?;
-            let rec_buf = &rec_guard.0;
-            let page_id = u64::from_be_bytes(rec_buf[0..8].try_into().unwrap());
-            let state = rec_buf[8];
-            let next = page_id.saturating_add(1);
-            if next > next_id {
-                next_id = next;
-            }
-
-            match state {
-                PAGE_STATE_BURNED => {
-                    if burned.contains(&page_id) || pages.contains_key(&page_id) {
-                        return Err(OtpError::CorruptStorage(format!(
-                            "duplicate page_id {page_id} in pad file"
-                        )));
-                    }
-                    burned.insert(page_id);
-                    // Defense-in-depth: if any key byte in a burned slot is non-zero, wipe it.
-                    if rec_buf[9..].iter().any(|&b| b != 0) {
-                        slots_needing_wipe.push(slot_idx);
-                    }
-                }
-                PAGE_STATE_ACTIVE => {
-                    if burned.contains(&page_id) || pages.contains_key(&page_id) {
-                        return Err(OtpError::CorruptStorage(format!(
-                            "duplicate page_id {page_id} in pad file"
-                        )));
-                    }
-                    let mac_r = u128::from_be_bytes(rec_buf[9..25].try_into().unwrap());
-                    let mac_s = u128::from_be_bytes(rec_buf[25..41].try_into().unwrap());
-                    if mac_r == 0 || mac_r >= PRIME_P || mac_s >= PRIME_P {
-                        return Err(OtpError::CorruptStorage(format!(
-                            "degenerate or non-canonical MAC key scalar at slot {slot_idx}"
-                        )));
-                    }
-                    let enc_key = rec_buf[41..41 + enc_key_bytes].to_vec();
-                    let page = PadPage::from_raw_checked(page_id, enc_key, mac_r, mac_s)?;
-                    pages.insert(page_id, page);
-                    slot_map.insert(page_id, slot_idx);
-                }
-                other => {
-                    return Err(OtpError::CorruptStorage(format!(
-                        "invalid page state byte 0x{other:02x} at slot {slot_idx}"
-                    )));
-                }
-            }
-        }
-        drop(rec_guard);
-
-        // Open and replay the WAL directly without a TOCTOU `exists()` check (M-15).
-        // If data file already has slots (`total_slots > 0`), a missing or empty WAL could mask
-        // previously burned pages (catastrophic two-time-pad risk) and MUST fail closed.
+        // M-01: Open, lock, and replay `<path>.wal` FIRST (before truncating or scanning
+        // `data_file` slots) so a torn multi-page wipe of a WAL-committed burned slot never
+        // bricks the pad book by failing `mac_r != 0` validation!
         let mut wal_file = match open_secret_file(&wal_path, false) {
             Ok(f) => {
                 f.try_lock().map_err(|_| {
@@ -1073,7 +979,102 @@ impl WalPadBook {
             }
         }
 
-        // Reconcile WAL burns against active slots (completes any burn interrupted before wipe).
+        let mut needs_data_sync = false;
+        if valid_len != data_len {
+            // Overwrite any incomplete trailing record bytes with zeros and fsync BEFORE
+            // truncating so the OS cannot drop dirty zeroed pages.
+            let tail_len = (data_len - valid_len) as usize;
+            let zeros = vec![0u8; tail_len];
+            data_file.seek(SeekFrom::Start(valid_len))?;
+            data_file.write_all(&zeros)?;
+            data_file.sync_all()?;
+            data_file.set_len(valid_len)?;
+            needs_data_sync = true;
+        }
+
+        // Read all page slots from the data file.
+        let mut pages = BTreeMap::new();
+        let mut slot_map = BTreeMap::new();
+        let mut burned = BTreeSet::new();
+        let mut next_id: u64 = 0;
+
+        struct ZeroizeBuf(Vec<u8>);
+        impl Drop for ZeroizeBuf {
+            fn drop(&mut self) {
+                zeroize_slice(&mut self.0);
+            }
+        }
+        let mut rec_guard = ZeroizeBuf(vec![0u8; record_size]);
+        let mut slots_needing_wipe: Vec<u64> = Vec::new();
+
+        data_file.seek(SeekFrom::Start(PAD_HEADER_LEN))?;
+        for slot_idx in 0..total_slots {
+            data_file.read_exact(&mut rec_guard.0)?;
+            let rec_buf = &rec_guard.0;
+            let page_id = u64::from_be_bytes(rec_buf[0..8].try_into().unwrap());
+            let state = rec_buf[8];
+            let next = page_id.saturating_add(1);
+            if next > next_id {
+                next_id = next;
+            }
+
+            // M-01: If `page_id` is already committed as burned in `wal_file`, skip active
+            // key/state validation (which could fail due to a torn cross-page zero-wipe crash)
+            // and finish zero-wiping the slot on disk.
+            if wal_burned.contains(&page_id) {
+                if burned.contains(&page_id) || pages.contains_key(&page_id) {
+                    return Err(OtpError::CorruptStorage(format!(
+                        "duplicate page_id {page_id} in pad file"
+                    )));
+                }
+                burned.insert(page_id);
+                if rec_buf[8..].iter().any(|&b| b != 0) {
+                    slots_needing_wipe.push(slot_idx);
+                }
+                continue;
+            }
+
+            match state {
+                PAGE_STATE_BURNED => {
+                    if burned.contains(&page_id) || pages.contains_key(&page_id) {
+                        return Err(OtpError::CorruptStorage(format!(
+                            "duplicate page_id {page_id} in pad file"
+                        )));
+                    }
+                    burned.insert(page_id);
+                    // Defense-in-depth: if any key byte in a burned slot is non-zero, wipe it.
+                    if rec_buf[9..].iter().any(|&b| b != 0) {
+                        slots_needing_wipe.push(slot_idx);
+                    }
+                }
+                PAGE_STATE_ACTIVE => {
+                    if burned.contains(&page_id) || pages.contains_key(&page_id) {
+                        return Err(OtpError::CorruptStorage(format!(
+                            "duplicate page_id {page_id} in pad file"
+                        )));
+                    }
+                    let mac_r = u128::from_be_bytes(rec_buf[9..25].try_into().unwrap());
+                    let mac_s = u128::from_be_bytes(rec_buf[25..41].try_into().unwrap());
+                    if mac_r == 0 || mac_r >= PRIME_P || mac_s >= PRIME_P {
+                        return Err(OtpError::CorruptStorage(format!(
+                            "degenerate or non-canonical MAC key scalar at slot {slot_idx}"
+                        )));
+                    }
+                    let enc_key = rec_buf[41..41 + enc_key_bytes].to_vec();
+                    let page = PadPage::from_raw_checked(page_id, enc_key, mac_r, mac_s)?;
+                    pages.insert(page_id, page);
+                    slot_map.insert(page_id, slot_idx);
+                }
+                other => {
+                    return Err(OtpError::CorruptStorage(format!(
+                        "invalid page state byte 0x{other:02x} at slot {slot_idx}"
+                    )));
+                }
+            }
+        }
+        drop(rec_guard);
+
+        // Record any WAL-burned page IDs that did not have a slot in `data_file` as burned too.
         for pid in wal_burned {
             burned.insert(pid);
             let next = pid.saturating_add(1);
@@ -1081,7 +1082,7 @@ impl WalPadBook {
                 next_id = next;
             }
             if let Some(page) = pages.remove(&pid) {
-                drop(page); // Volatile zeroize in RAM.
+                drop(page);
             }
             if let Some(slot_idx) = slot_map.remove(&pid) {
                 slots_needing_wipe.push(slot_idx);
@@ -2042,5 +2043,59 @@ mod tests {
             "M-06 regression: WalPadBook::create must refuse overwriting an existing pad book"
         );
         cleanup_wal_files(&lock_path);
+    }
+
+    #[test]
+    fn test_m01_torn_wipe_on_wal_burned_pad_slot_recovers_cleanly_and_h01_kernel_parity() {
+        // H-01 regression: otp::carter_wegman_mac matches vernam_kernel::cw_mac::OneTimeCwKey bit-for-bit.
+        let r = 0x1122_3344_5566_7788_99AA_BBCC_DDEE_0011u128 & PRIME_P;
+        let s = 0x0F0E_0D0C_0B0A_0908_0706_0504_0302_0100u128 & PRIME_P;
+        let msg = b"vernam-kernel-cw-mac-runtime-parity-check";
+        let otp_tag = carter_wegman_mac(msg, r, s);
+        let kernel_tag = OneTimeCwKey::new(r, s).unwrap().mac_wire_bytes(msg).unwrap();
+        assert_eq!(otp_tag, kernel_tag);
+        assert!(verify_mac(msg, r, s, &kernel_tag));
+        assert!(OneTimeCwKey::new(r, s).unwrap().verify_wire_bytes(msg, &otp_tag).is_ok());
+
+        // M-01 regression: torn write during wipe_disk_slot (mac_r zeroed while state still ACTIVE)
+        // for a WAL-committed burn MUST recover cleanly on WalPadBook::open without bricking.
+        let path = unique_temp_path("m01_torn_wipe");
+        cleanup_wal_files(&path);
+        {
+            let book = WalPadBook::create(
+                &path,
+                FRAME_BYTES,
+                vec![
+                    PadPage::generate(0, FRAME_BYTES),
+                    PadPage::generate(1, FRAME_BYTES),
+                ],
+            )
+            .unwrap();
+            drop(book);
+        }
+        {
+            // Commit WAL_OP_BURN for page 0, then simulate torn page flush: mac_r zeroed while state == ACTIVE.
+            let wal_path = WalPadBook::wal_path_for(&path);
+            let mut wf = OpenOptions::new().append(true).open(&wal_path).unwrap();
+            let mut wrec = [0u8; WAL_RECORD_LEN];
+            wrec[0] = WAL_OP_BURN;
+            wrec[1..9].copy_from_slice(&0u64.to_be_bytes());
+            wrec[9..17].copy_from_slice(&(!0u64).to_be_bytes());
+            wf.write_all(&wrec).unwrap();
+            wf.sync_all().unwrap();
+
+            let mut df = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+            // Slot 0 mac_r sits at PAD_HEADER_LEN + 9..PAD_HEADER_LEN + 25 (leaving state == 0x01).
+            df.seek(SeekFrom::Start(PAD_HEADER_LEN + 9)).unwrap();
+            df.write_all(&[0u8; 16]).unwrap();
+            df.sync_all().unwrap();
+        }
+        let recovered = WalPadBook::open(&path)
+            .expect("M-01 regression: WAL-burned torn slot wipe must recover cleanly");
+        assert!(recovered.is_burned(0));
+        assert!(!recovered.is_burned(1));
+        assert_eq!(recovered.remaining(), 1);
+        drop(recovered);
+        cleanup_wal_files(&path);
     }
 }

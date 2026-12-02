@@ -627,6 +627,11 @@ impl OtsKeystoreWal {
                 got: tx.chain_id,
             });
         }
+        // L-03: Check USS slot availability BEFORE fast-forwarding/burning OTS leaves so an
+        // exhausted USS book never wastes OTS leaves on a doomed hybrid sign call.
+        let Some(uss_slot_id) = uss_book.peek_next_slot_id() else {
+            return Err(OtsError::Uss(crate::uss_it::UssError::SlotsExhausted));
+        };
         let allow_emergency = tx.domain == TxDomain::KeyRotate;
         if let Some(min_leaf) = min_onchain_leaf {
             self.fast_forward_to_with_emergency(min_leaf, allow_emergency)?;
@@ -636,9 +641,6 @@ impl OtsKeystoreWal {
         if self.next_leaf_index >= leaf_limit {
             return Err(OtsError::TreeExhausted);
         }
-        let Some(uss_slot_id) = uss_book.peek_next_slot_id() else {
-            return Err(OtsError::Uss(crate::uss_it::UssError::SlotsExhausted));
-        };
 
         // Step 1: Burn Pure-IT USS slot (WAL fsync + disk zero-wipe) and compute tier-bound UssSignature.
         let uss_limbs = tx.to_uss_limbs_for_tier(uss_slot_id, AuthTier::HybridDual);

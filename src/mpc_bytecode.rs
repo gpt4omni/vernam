@@ -52,20 +52,21 @@ const HEADER_BYTES: usize = 8 + 2 + 2;
 /// Domain separator in `F_(2^127 - 1)` for bytecode CW-MAC polynomial hashing (`"VRNMCC01"`).
 const DOMAIN_BYTECODE_MAC: u128 = 0x5652_4E4D_4343_3031;
 
-/// Default base fee (in `vern`) for executing a confidential circuit.
-pub const DEFAULT_CIRCUIT_BASE_FEE_VERN: u64 = 10_000;
+/// Default base fee (in `vern`) for executing a confidential circuit (unified with
+/// `vernam_kernel::circuit::BASE_CIRCUIT_FEE_VERN` and `mpc_vm.rs`, closing `L-08`/`H-01`).
+pub const DEFAULT_CIRCUIT_BASE_FEE_VERN: u64 = vernam_kernel::circuit::BASE_CIRCUIT_FEE_VERN;
 
-/// Default metering fee (in `vern`) per bytecode instruction.
-pub const DEFAULT_PER_OP_FEE_VERN: u64 = 100;
+/// Default metering fee (in `vern`) per bytecode instruction (unified with `vernam_kernel::circuit`).
+pub const DEFAULT_PER_OP_FEE_VERN: u64 = vernam_kernel::circuit::FEE_PER_OP_VERN;
 
-/// Default fee (in `vern`) per consumed Beaver multiplication triple.
-pub const DEFAULT_TRIPLE_FEE_VERN: u64 = 5_000;
+/// Default fee (in `vern`) per consumed Beaver multiplication triple (unified with `vernam_kernel::circuit`).
+pub const DEFAULT_TRIPLE_FEE_VERN: u64 = vernam_kernel::circuit::FEE_PER_TRIPLE_VERN;
 
-/// Default fee (in `vern`) per consumed Beaver squaring tuple.
-pub const DEFAULT_SQUARE_FEE_VERN: u64 = 2_500;
+/// Default fee (in `vern`) per consumed Beaver squaring tuple (unified with `vernam_kernel::circuit`).
+pub const DEFAULT_SQUARE_FEE_VERN: u64 = vernam_kernel::circuit::FEE_PER_TRIPLE_VERN;
 
-/// Default fee (in `vern`) per confidential state slot write (`StoreState`).
-pub const DEFAULT_STATE_WRITE_FEE_VERN: u64 = 10_000;
+/// Default fee (in `vern`) per confidential state slot write (unified with `vernam_kernel::circuit`).
+pub const DEFAULT_STATE_WRITE_FEE_VERN: u64 = vernam_kernel::circuit::FEE_PER_STATE_WRITE_VERN;
 
 // Wire opcode tags (14 non-Turing-complete opcodes).
 const TAG_LOAD_STATE: u8 = 0x01;
@@ -220,6 +221,7 @@ pub struct BytecodeMacKey {
     r: u128,
     s: u128,
     sign_used: AtomicBool,
+    verify_used: AtomicBool,
 }
 
 impl BytecodeMacKey {
@@ -229,6 +231,7 @@ impl BytecodeMacKey {
             r: random_nonzero_field_elem(),
             s: random_field_elem(),
             sign_used: AtomicBool::new(false),
+            verify_used: AtomicBool::new(false),
         }
     }
 
@@ -242,6 +245,7 @@ impl BytecodeMacKey {
             r,
             s,
             sign_used: AtomicBool::new(false),
+            verify_used: AtomicBool::new(false),
         })
     }
 
@@ -283,8 +287,17 @@ impl BytecodeMacKey {
         Ok(Self::eval_tag_raw(self.r, self.s, payload))
     }
 
-    /// Verify a 128-bit CW-MAC tag in constant time via `crate::field::ct_eq_16`.
+    /// Verify a 128-bit CW-MAC tag in constant time via `crate::field::ct_eq_16`, enforcing
+    /// single-use verification (`verify_used`, closing `L-08` so a key cannot act as a reusable
+    /// verification oracle).
     pub fn verify_tag(&self, payload: &[u8], tag: &[u8; MAC_TAG_BYTES]) -> bool {
+        if self
+            .verify_used
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
         let mut expected = Self::eval_tag_raw(self.r, self.s, payload);
         let ok = ct_eq_16(&expected, tag);
         zeroize_slice(&mut expected);
@@ -700,7 +713,7 @@ pub fn estimate_cost_with_triple_fee(
         beaver_triples = beaver_triples.saturating_add(1);
     }
 
-    let square_fee = (triple_fee_vern / 2).max(DEFAULT_SQUARE_FEE_VERN.min(triple_fee_vern));
+    let square_fee = triple_fee_vern;
     let op_fee = (circuit.ops.len() as u64).saturating_mul(DEFAULT_PER_OP_FEE_VERN);
     let triple_cost = beaver_triples.saturating_mul(triple_fee_vern);
     let square_cost = beaver_squares.saturating_mul(square_fee);
@@ -1704,8 +1717,9 @@ mod tests {
         for i in 0..wire.len() {
             let mut tampered = wire.clone();
             tampered[i] ^= 0x01;
+            let k_fresh = BytecodeMacKey::from_raw(key.r, key.s).unwrap();
             assert_eq!(
-                decode_authenticated(&tampered, &key),
+                decode_authenticated(&tampered, &k_fresh),
                 Err(BytecodeError::MacVerificationFailed),
                 "tamper at byte {i} was not rejected"
             );
@@ -1713,14 +1727,16 @@ mod tests {
 
         // Truncation at every prefix length must fail cleanly without panicking.
         for cut in 0..wire.len() {
-            let res = decode_authenticated(&wire[..cut], &key);
+            let k_fresh = BytecodeMacKey::from_raw(key.r, key.s).unwrap();
+            let res = decode_authenticated(&wire[..cut], &k_fresh);
             assert!(res.is_err(), "truncated length {cut} must fail");
         }
 
         // Oversized wire blob (> MAX_BYTECODE_BYTES) must be rejected immediately.
         let huge = vec![0u8; MAX_BYTECODE_BYTES + 1];
+        let k_huge = BytecodeMacKey::from_raw(key.r, key.s).unwrap();
         assert_eq!(
-            decode_authenticated(&huge, &key),
+            decode_authenticated(&huge, &k_huge),
             Err(BytecodeError::BytecodeTooLarge {
                 len: MAX_BYTECODE_BYTES + 1,
                 max: MAX_BYTECODE_BYTES
@@ -1732,8 +1748,9 @@ mod tests {
         with_trailing.push(0x99);
         let forged_tag = BytecodeMacKey::eval_tag_raw(key.r, key.s, &with_trailing);
         with_trailing.extend_from_slice(&forged_tag);
+        let k_trail = BytecodeMacKey::from_raw(key.r, key.s).unwrap();
         assert_eq!(
-            decode_authenticated(&with_trailing, &key),
+            decode_authenticated(&with_trailing, &k_trail),
             Err(BytecodeError::TrailingBytes { remaining: 1 })
         );
 
@@ -1742,8 +1759,9 @@ mod tests {
         bad_magic[0] ^= 0xFF;
         let bad_magic_tag = BytecodeMacKey::eval_tag_raw(key.r, key.s, &bad_magic);
         bad_magic.extend_from_slice(&bad_magic_tag);
+        let k_magic = BytecodeMacKey::from_raw(key.r, key.s).unwrap();
         assert_eq!(
-            decode_authenticated(&bad_magic, &key),
+            decode_authenticated(&bad_magic, &k_magic),
             Err(BytecodeError::InvalidMagic)
         );
 
@@ -1757,8 +1775,9 @@ mod tests {
         bad_const.extend_from_slice(&PRIME_P.to_be_bytes());
         let bad_const_tag = BytecodeMacKey::eval_tag_raw(key.r, key.s, &bad_const);
         bad_const.extend_from_slice(&bad_const_tag);
+        let k_const = BytecodeMacKey::from_raw(key.r, key.s).unwrap();
         assert_eq!(
-            decode_authenticated(&bad_const, &key),
+            decode_authenticated(&bad_const, &k_const),
             Err(BytecodeError::NonCanonicalConstant {
                 line: None,
                 value: PRIME_P
@@ -1806,7 +1825,8 @@ mod tests {
                     blob.push(rng.next_u8());
                 }
             }
-            if let Ok(decoded) = decode_authenticated(&blob, &key) {
+            let k_fuzz = BytecodeMacKey::from_raw(key.r, key.s).unwrap();
+            if let Ok(decoded) = decode_authenticated(&blob, &k_fuzz) {
                 // Any fuzzed blob that happens to be a valid circuit must roundtrip cleanly!
                 let text = disassemble_vca(&decoded);
                 assert_eq!(compile_vca(&text).unwrap(), decoded);
@@ -1816,10 +1836,20 @@ mod tests {
 
     #[test]
     fn test_h18_and_m09_single_use_compute_tag_sparse_indices_and_empty_circuit() {
-        // H-18: BytecodeMacKey::compute_tag enforces single-use `sign_used`!
+        // H-18 / L-08: BytecodeMacKey enforces single-use `sign_used` AND `verify_used`!
         let k = BytecodeMacKey::generate();
-        assert!(k.compute_tag(b"payload-1").is_ok());
+        let tag = k.compute_tag(b"payload-1").unwrap();
         assert_eq!(k.compute_tag(b"payload-2"), Err(BytecodeError::MacKeyReused));
+        assert!(k.verify_tag(b"payload-1", &tag));
+        assert!(
+            !k.verify_tag(b"payload-1", &tag),
+            "L-08: second verify_tag call on same BytecodeMacKey must fail closed"
+        );
+        // L-08 / H-01: Fee constants match vernam_kernel::circuit verbatim!
+        assert_eq!(DEFAULT_CIRCUIT_BASE_FEE_VERN, vernam_kernel::circuit::BASE_CIRCUIT_FEE_VERN);
+        assert_eq!(DEFAULT_PER_OP_FEE_VERN, vernam_kernel::circuit::FEE_PER_OP_VERN);
+        assert_eq!(DEFAULT_TRIPLE_FEE_VERN, vernam_kernel::circuit::FEE_PER_TRIPLE_VERN);
+        assert_eq!(DEFAULT_STATE_WRITE_FEE_VERN, vernam_kernel::circuit::FEE_PER_STATE_WRITE_VERN);
 
         // H-18: Sparse register & input indices report (max_index + 1), never distinct count.
         let sparse = compile_vca("LOAD_IN r200, 50\nREVEAL r200\n").unwrap();

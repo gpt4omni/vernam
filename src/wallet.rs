@@ -473,10 +473,30 @@ impl ValidatorSealedFrame {
         bytes_to_hex(&self.tag)
     }
 
-    /// Verify the Carter-Wegman MAC and decrypt the 32-byte express payload using the paired page.
+    /// Verify the Carter-Wegman MAC and decrypt either a 32-byte legacy `ExpressPayload` or a
+    /// 56-byte hardened `ExpressPayloadV2` using the paired pad page (`H-14`).
     pub fn open_with_page(&self, page: &PadPage) -> Result<ExpressPayload, WalletError> {
         let mut plaintext = open_frame(page, &self.frame, &self.tag)?;
-        let res = decode_express_payload(&plaintext);
+        let res = if plaintext.len() == EXPRESS_PAYLOAD_V2_BYTES {
+            ExpressPayloadV2::from_bytes(&plaintext).map(|p2| ExpressPayload {
+                sender_id: p2.sender_id,
+                recipient_id: p2.recipient_id,
+                amount: p2.amount,
+                page_id: p2.page_id,
+                nonce: p2.nonce,
+            })
+        } else {
+            decode_express_payload(&plaintext)
+        };
+        zeroize_slice(&mut plaintext);
+        res
+    }
+
+    /// Verify the Carter-Wegman MAC and decrypt a full 56-byte context-bound [`ExpressPayloadV2`]
+    /// (`chain_id`, `fee`, `expiry_height`, `nonce`, `page_id`, `H-14`).
+    pub fn open_v2_with_page(&self, page: &PadPage) -> Result<ExpressPayloadV2, WalletError> {
+        let mut plaintext = open_frame(page, &self.frame, &self.tag)?;
+        let res = ExpressPayloadV2::from_bytes(&plaintext);
         zeroize_slice(&mut plaintext);
         res
     }
@@ -485,11 +505,14 @@ impl ValidatorSealedFrame {
 /// Complete express transfer bundle containing one WAL-burned OTP+MAC frame per validator.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignedExpressBundle {
+    pub chain_id: u64,
     pub sender_id: u32,
     pub recipient_id: u32,
     pub amount: u64,
+    pub fee: u64,
     pub page_id: u64,
     pub nonce: u64,
+    pub expiry_height: u64,
     pub validator_frames: Vec<ValidatorSealedFrame>,
 }
 
@@ -1645,8 +1668,50 @@ impl VernamWallet {
         )
     }
 
+    /// H-14: Context-bound Private Balance query auth tag binding `(chain_id, nonce, expiry_height)`.
+    pub fn sign_balance_auth_bound(
+        &mut self,
+        chain_id: u64,
+        nonce: u64,
+        expiry_height: u64,
+    ) -> Result<(u64, String), WalletError> {
+        self.sign_and_burn_auth_bound(
+            AUTH_DOMAIN_BALANCE,
+            chain_id,
+            0,
+            0,
+            0,
+            0,
+            nonce,
+            expiry_height,
+            &[0u8; 32],
+        )
+    }
+
+    /// H-14: Context-bound key refill auth tag binding `(chain_id, count_or_pad_id, nonce, expiry_height)`.
+    pub fn sign_register_auth_bound(
+        &mut self,
+        chain_id: u64,
+        count_or_pad_id: u64,
+        nonce: u64,
+        expiry_height: u64,
+    ) -> Result<(u64, String), WalletError> {
+        self.sign_and_burn_auth_bound(
+            AUTH_DOMAIN_REGISTER,
+            chain_id,
+            count_or_pad_id,
+            0,
+            0,
+            0,
+            nonce,
+            expiry_height,
+            &[0u8; 32],
+        )
+    }
+
     /// Pop and burn 1 one-time auth key to authenticate an Express Lane transfer
     /// (`AUTH_DOMAIN_EXPRESS = 1`), returning `(pad_id, 32-char lowercase hex tag)`.
+    /// Prefer [`Self::sign_express_auth_bound`] for full `(chain_id, fee, nonce, expiry_height)` binding.
     pub fn sign_express_auth(
         &mut self,
         recipient: u32,
@@ -1763,11 +1828,14 @@ impl VernamWallet {
         self.persist_metadata()?;
 
         Ok(SignedExpressBundle {
+            chain_id: 0,
             sender_id,
             recipient_id,
             amount,
+            fee: 0,
             page_id: target_page_id,
             nonce,
+            expiry_height: 0,
             validator_frames,
         })
     }
@@ -1834,11 +1902,14 @@ impl VernamWallet {
         self.persist_metadata()?;
 
         Ok(SignedExpressBundle {
+            chain_id,
             sender_id,
             recipient_id,
             amount,
+            fee,
             page_id: target_page_id,
             nonce,
+            expiry_height,
             validator_frames,
         })
     }
@@ -2138,7 +2209,8 @@ impl WalletRpcClient {
         self.request("POST", "/tx/express", Some(&body))
     }
 
-    /// `POST /tx/shielded`
+    /// `POST /tx/shielded` (legacy plaintext route; strictly restricted to loopback `http://`
+    /// so shielded amounts and recipient slots can NEVER leak over non-loopback links, `H-14`).
     pub fn send_shielded(
         &self,
         sender: u32,
@@ -2149,10 +2221,10 @@ impl WalletRpcClient {
         let body = format!(
             "{{\"sender\":{sender},\"recipient_bucket\":{recipient_bucket},\"recipient_slot\":{recipient_slot},\"amount\":{amount}}}"
         );
-        self.request("POST", "/tx/shielded", Some(&body))
+        self.request_with_loopback_check("POST", "/tx/shielded", Some(&body), true)
     }
 
-    /// `POST /account/register` — provision `count` fresh one-time Carter-Wegman auth keys for `account_id`.
+    /// `POST /account/register` - provision `count` fresh one-time Carter-Wegman auth keys for `account_id`.
     ///
     /// Refuses plaintext `http://` transmission to non-loopback hosts (H-12).
     pub fn register_account_auth(
@@ -2180,7 +2252,30 @@ impl WalletRpcClient {
         self.request("POST", "/tx/express", Some(&body))
     }
 
+    /// H-14: Context-bound `POST /tx/express` binding `(chain_id, fee, nonce, expiry_height,
+    /// proof_commitment)` with a bound Carter-Wegman tag from [`VernamWallet::sign_express_auth_bound`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_express_bound(
+        &self,
+        chain_id: u64,
+        sender: u32,
+        recipient: u32,
+        amount: u64,
+        fee: u64,
+        nonce: u64,
+        expiry_height: u64,
+        auth_pad_id: u64,
+        auth_tag_hex: &str,
+    ) -> Result<String, WalletError> {
+        let escaped_tag = escape_json_str(auth_tag_hex);
+        let body = format!(
+            "{{\"chain_id\":{chain_id},\"sender\":{sender},\"recipient\":{recipient},\"amount\":{amount},\"fee\":{fee},\"nonce\":{nonce},\"expiry_height\":{expiry_height},\"auth_pad_id\":{auth_pad_id},\"auth_tag\":\"{escaped_tag}\",\"auth_tag_hex\":\"{escaped_tag}\"}}"
+        );
+        self.request("POST", "/tx/express", Some(&body))
+    }
+
     /// `POST /tx/shielded` with mandatory one-time Carter-Wegman authentication (`auth_pad_id`, `auth_tag`).
+    /// Strictly enforces loopback-only transport (`H-14`) so plaintext shielded fields never leave localhost.
     pub fn send_shielded_authenticated(
         &self,
         sender: u32,
@@ -2194,10 +2289,34 @@ impl WalletRpcClient {
         let body = format!(
             "{{\"sender\":{sender},\"recipient_bucket\":{recipient_bucket},\"recipient_slot\":{recipient_slot},\"amount\":{amount},\"auth_pad_id\":{auth_pad_id},\"auth_tag\":\"{escaped_tag}\",\"auth_tag_hex\":\"{escaped_tag}\"}}"
         );
-        self.request("POST", "/tx/shielded", Some(&body))
+        self.request_with_loopback_check("POST", "/tx/shielded", Some(&body), true)
     }
 
-    /// `POST /balance/private` — authenticated private shielded balance query (`AUTH_DOMAIN_BALANCE = 3`).
+    /// H-14: Privacy-preserving context-bound `POST /tx/shielded` transmitting ONLY the blinded
+    /// `proof_commitment_hex` plus `(chain_id, fee, nonce, expiry_height, auth_pad_id, auth_tag)`
+    /// (zero plaintext shielded amount or recipient slot on the wire).
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_shielded_bound(
+        &self,
+        chain_id: u64,
+        sender: u32,
+        proof_commitment_hex: &str,
+        fee: u64,
+        nonce: u64,
+        expiry_height: u64,
+        auth_pad_id: u64,
+        auth_tag_hex: &str,
+    ) -> Result<String, WalletError> {
+        let escaped_comm = escape_json_str(proof_commitment_hex);
+        let escaped_tag = escape_json_str(auth_tag_hex);
+        let body = format!(
+            "{{\"chain_id\":{chain_id},\"sender\":{sender},\"proof_commitment\":\"{escaped_comm}\",\"fee\":{fee},\"nonce\":{nonce},\"expiry_height\":{expiry_height},\"auth_pad_id\":{auth_pad_id},\"auth_tag\":\"{escaped_tag}\",\"auth_tag_hex\":\"{escaped_tag}\"}}"
+        );
+        self.request_with_loopback_check("POST", "/tx/shielded", Some(&body), true)
+    }
+
+    /// `POST /balance/private` - authenticated private shielded balance query (`AUTH_DOMAIN_BALANCE = 3`).
+    /// Strictly enforces loopback-only transport (`H-14`) so private balances never traverse plaintext remote HTTP.
     pub fn get_private_balance(
         &self,
         account_id: u32,
@@ -2208,7 +2327,24 @@ impl WalletRpcClient {
         let body = format!(
             "{{\"account_id\":{account_id},\"auth_pad_id\":{auth_pad_id},\"auth_tag\":\"{escaped_tag}\",\"auth_tag_hex\":\"{escaped_tag}\"}}"
         );
-        self.request("POST", "/balance/private", Some(&body))
+        self.request_with_loopback_check("POST", "/balance/private", Some(&body), true)
+    }
+
+    /// H-14: Context-bound private balance query enforcing loopback-only transport.
+    pub fn get_private_balance_bound(
+        &self,
+        chain_id: u64,
+        account_id: u32,
+        nonce: u64,
+        expiry_height: u64,
+        auth_pad_id: u64,
+        auth_tag_hex: &str,
+    ) -> Result<String, WalletError> {
+        let escaped_tag = escape_json_str(auth_tag_hex);
+        let body = format!(
+            "{{\"chain_id\":{chain_id},\"account_id\":{account_id},\"nonce\":{nonce},\"expiry_height\":{expiry_height},\"auth_pad_id\":{auth_pad_id},\"auth_tag\":\"{escaped_tag}\",\"auth_tag_hex\":\"{escaped_tag}\"}}"
+        );
+        self.request_with_loopback_check("POST", "/balance/private", Some(&body), true)
     }
 
     /// `POST /tx/signed` — broadcast a self-authenticating offline-signed [`SignedTx`]
@@ -4020,7 +4156,7 @@ mod tests {
         ));
         assert_eq!(reopened.remaining_pages(), 3);
 
-        // H-05 ExpressPayloadV2 roundtrip & fee-inclusive balance check:
+        // H-05 / H-14 ExpressPayloadV2 roundtrip, open_with_page / open_v2_with_page & loopback enforcement:
         reopened.sync_balances(1_000, 0).unwrap();
         let v0_page0 = reopened
             .pad_book(0)
@@ -4035,17 +4171,23 @@ mod tests {
         let b2 = reopened
             .prepare_express_transfer_v2(1, 99, 900, 50, 500)
             .unwrap();
-        let opened_raw = open_frame(
-            &v0_page0,
-            &b2.validator_frames[0].frame,
-            &b2.validator_frames[0].tag,
-        )
-        .unwrap();
-        let p2 = ExpressPayloadV2::from_bytes(&opened_raw).unwrap();
+        assert_eq!(b2.chain_id, 1);
+        assert_eq!(b2.fee, 50);
+        assert_eq!(b2.expiry_height, 500);
+        let p2 = b2.validator_frames[0].open_v2_with_page(&v0_page0).unwrap();
         assert_eq!(p2.chain_id, 1);
         assert_eq!(p2.fee, 50);
         assert_eq!(p2.expiry_height, 500);
+        let p1_compat = b2.validator_frames[0].open_with_page(&v0_page0).unwrap();
+        assert_eq!(p1_compat.amount, 900);
         assert_eq!(reopened.metadata().local_express_balance, 50);
+
+        // H-14 regression: private RPC calls MUST reject non-loopback plaintext HTTP!
+        let remote_rpc = WalletRpcClient::new("http://192.0.2.10:8080").unwrap();
+        assert!(remote_rpc.send_shielded(0, 0, 1, 100).is_err());
+        assert!(remote_rpc.send_shielded_authenticated(0, 0, 1, 100, 1, "aa").is_err());
+        assert!(remote_rpc.get_private_balance(0, 1, "aa").is_err());
+        assert!(remote_rpc.get_private_balance_bound(1, 0, 1, 100, 1, "aa").is_err());
 
         drop(reopened);
         // Deleting auth_keys.bin MUST fail closed on reopen!
