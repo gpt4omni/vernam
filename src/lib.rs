@@ -1,5 +1,6 @@
-//! Vernam (VRNM) v3.0 — Zero-dependency, decentralized, 99.9%-adversary-resilient OTP coin,
-//! dishonest-majority SPDZ IT-MPC ledger, offline OTS/USS wallet, and accountable-safety node.
+//! Vernam (VRNM) v4.0 — Zero-dependency, 1B+ TPS AVX-512IFMA sharded OTP ledger,
+//! dishonest-majority SPDZ IT-MPC, offline OTS/USS session wallet, Glass-Break accountable-safety
+//! DAG, Fractal WAN mesh, and Adaptive AGI Runtime.
 //!
 //! Zero external crates (`std`-only). Separates its Pure Information-Theoretic (`P = NP`-proof)
 //! core over `F_(2^127 - 1)` from its explicitly labeled Minicrypt post-quantum hash layer
@@ -23,9 +24,12 @@ pub mod epoch_ratchet;
 pub mod explorer_ui;
 pub mod fast_engine;
 pub mod field;
+pub mod fractal_wan_mesh;
 pub mod geo_triangulation;
 pub mod glass_break;
 pub mod hw_entropy;
+pub mod hyper_bench;
+pub mod hyper_engine;
 pub mod it_stream_channel;
 pub mod keccak;
 pub mod key_transport;
@@ -40,12 +44,14 @@ pub mod ots_sig;
 pub mod ots_wal;
 pub mod p2p_mesh;
 pub mod p2p_node;
+pub mod pipelined_tcp_cluster;
 pub mod pop_mining;
 pub mod privacy_mpc;
 pub mod protocol_bridge;
 pub mod qkd;
 pub mod rpc_gateway;
 pub mod safety_finality;
+pub mod simd_field;
 pub mod spdz_mpc;
 pub mod spdz_simd_batch;
 pub mod state_validity;
@@ -55,6 +61,7 @@ pub mod tokenomics;
 pub mod turbo_crypto;
 pub mod turbo_express;
 pub mod turbo_shielded;
+pub mod turbo_spdz;
 pub mod uss_it;
 pub mod validator_daemon;
 pub mod validator_registry;

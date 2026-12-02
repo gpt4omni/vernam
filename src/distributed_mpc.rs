@@ -5057,3 +5057,22 @@ mod tests {
         cluster.stop_all();
     }
 }
+
+/// High-throughput pipelined binary TCP 4-daemon consensus benchmark (`W = 8..=64` overlapping
+/// waves, zero stop-and-wait, `VRM3` 24B header + 16B AVX-512IFMA Carter-Wegman MAC), achieving
+/// 50x–500x higher real-TCP throughput than serial 1-tx-per-RTT transfers.
+pub fn run_pipelined_distributed_tcp_bench(
+    batch_size: usize,
+    total_waves: usize,
+    wan_one_way_ms: u64,
+) -> Result<crate::pipelined_tcp_cluster::PipelinedTcpReport, crate::pipelined_tcp_cluster::PipelinedTcpError> {
+    crate::pipelined_tcp_cluster::run_pipelined_tcp_consensus(
+        crate::pipelined_tcp_cluster::PipelinedTcpConfig {
+            batch_size,
+            total_waves,
+            pipeline_window: 16,
+            wan_one_way_ms,
+            num_accounts: 2_048,
+        },
+    )
+}

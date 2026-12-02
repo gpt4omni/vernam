@@ -513,7 +513,8 @@ impl Drop for TurboCwKey {
     }
 }
 
-/// Top-level 4-way pipelined Carter-Wegman block seal consuming a single-use [`TurboCwKey`].
+/// Top-level 4-way / AVX-512IFMA 8-way pipelined Carter-Wegman block seal consuming a single-use
+/// [`TurboCwKey`]. Bit-for-bit identical across AVX-512IFMA and portable scalar backends.
 #[inline]
 pub fn seal_tx_batch_4way(
     key: TurboCwKey,
@@ -522,7 +523,48 @@ pub fn seal_tx_batch_4way(
     view: u64,
     txs: &[TurboTx],
 ) -> [u8; 16] {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if txs.len() >= 16 && crate::simd_field::has_avx512ifma() {
+            return seal_tx_batch_avx512_exact(key, prev_tag, height, view, txs);
+        }
+    }
     key.seal_tx_batch_4way(prev_tag, height, view, txs)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn seal_tx_batch_avx512_exact(
+    key: TurboCwKey,
+    prev_tag: &[u8; 16],
+    height: u64,
+    view: u64,
+    txs: &[TurboTx],
+) -> [u8; 16] {
+    let mut r = key.r;
+    let mut s = key.s;
+    drop(key);
+
+    let prev_lo = u64::from_le_bytes(prev_tag[0..8].try_into().unwrap()) as u128;
+    let prev_hi = u64::from_le_bytes(prev_tag[8..16].try_into().unwrap()) as u128;
+
+    let mut words = Vec::with_capacity(5 + txs.len() * 2);
+    words.push(prev_lo);
+    words.push(prev_hi);
+    words.push(height as u128);
+    words.push(view as u128);
+    words.push(txs.len() as u128);
+    for tx in txs {
+        let (w0, w1) = tx.to_field_words();
+        words.push(w0);
+        words.push(w1);
+    }
+
+    let (pows, r8) = crate::simd_field::precompute_r_pows_8(r);
+    let acc = crate::simd_field::horner_stride8_batch_f127(&words, &pows, r8);
+    let tag = add_mod(acc, s);
+    zeroize_u128(&mut r);
+    zeroize_u128(&mut s);
+    tag.to_le_bytes()
 }
 
 // ============================================================================
