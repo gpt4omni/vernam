@@ -2645,17 +2645,34 @@ impl DynamicCommitteeManager {
         let slots_available = self.max_committee_size.saturating_sub(surviving.len());
         let max_candidates = slots_available.min(self.admitted_queue.len());
 
+        // Count proven Byzantine faults being removed in this epoch so 1-for-1 replacement of a
+        // slashed equivocator preserves `remaining_faults + admitted <= f_new`.
+        let ejected_proven_faults = ejected_validators
+            .iter()
+            .filter(|vid| {
+                matches!(
+                    self.statuses.get(vid),
+                    Some(ValidatorStatus::ScheduledForEjection {
+                        reason: EjectionReason::Equivocation | EjectionReason::MpcSubShareFault
+                    })
+                )
+            })
+            .count();
+        let remaining_fault_bound = old_bft.max_faults.saturating_sub(ejected_proven_faults);
+
         // Compute the maximum safe admissions for this epoch such that:
         // 1. Old surviving committee retains strict majority: `surviving.len() > new_N / 2`.
-        // 2. Worst-case adversarial coalition (`f_old` old + all `admitted`) stays strictly
-        //    below the new threshold: `old_bft.max_faults + admitted < new_bft.threshold`.
+        // 2. Worst-case adversarial coalition (`remaining_fault_bound` old + all `admitted`)
+        //    never exceeds `cand_bft.max_faults` (`f_old + admitted <= f_new` when no proven
+        //    faults are ejected), preserving BOTH BFT safety and liveness and eliminating
+        //    single-epoch 4/7 adversarial takeover (H-21).
         let mut safe_admit_count = 0usize;
         for candidate_count in 0..=max_candidates {
             let candidate_n = surviving.len().saturating_add(candidate_count);
             if let Ok(cand_bft) = compute_bft_params(candidate_n) {
                 let old_majority_holds = surviving.len() > candidate_n / 2;
                 let takeover_impossible =
-                    old_bft.max_faults.saturating_add(candidate_count) < cand_bft.threshold;
+                    remaining_fault_bound.saturating_add(candidate_count) <= cand_bft.max_faults;
                 if old_majority_holds && takeover_impossible {
                     safe_admit_count = candidate_count;
                 }
@@ -3825,31 +3842,30 @@ mod tests {
     }
 
     #[test]
-    fn test_liveness_ejection_and_scaling_4_to_7_via_manager() {
-        let mut manager = DynamicCommitteeManager::new(vec![1, 2, 3, 4], 2, 10).unwrap();
+    fn test_liveness_ejection_and_scaling_6_to_7_via_manager() {
+        // H-21: Scaling while preserving `f_old + admitted <= f_new`:
+        // From N=6 (f_old=1), admitting 1 verified PoP candidate scales 6 -> 7 (f_new=2, 1 + 1 <= 2).
+        let mut manager = DynamicCommitteeManager::new(vec![1, 2, 3, 4, 5, 6], 2, 10).unwrap();
 
-        // Admit 3 verified Proof-of-Pad candidates {5, 6, 7} to scale 4 -> 7 without admin keys!
-        for cid in [5u64, 6, 7] {
-            let trial = CandidateTrial::generate_passing(
-                cid,
-                1,
-                manager.epoch_beacon(),
-                -0.8,
-                0.03,
-                2 * 1024 * 1024,
-            );
-            let digest = manager.submit_candidate_trial(trial).unwrap();
-            for &endorser in &[1u64, 2, 3] {
-                let (sk, vk) = CwMacKey::generate_pair();
-                let end = TrialEndorsement::sign(endorser, cid, 1, digest, sk);
-                manager.record_trial_endorsement(end, vk).unwrap();
-            }
+        let trial = CandidateTrial::generate_passing(
+            7,
+            1,
+            manager.epoch_beacon(),
+            -0.8,
+            0.03,
+            2 * 1024 * 1024,
+        );
+        let digest = manager.submit_candidate_trial(trial).unwrap();
+        for &endorser in &[1u64, 2, 3, 4] {
+            let (sk, vk) = CwMacKey::generate_pair();
+            let end = TrialEndorsement::sign(endorser, 7, 1, digest, sk);
+            manager.record_trial_endorsement(end, vk).unwrap();
         }
-        assert_eq!(manager.admitted_candidates(), &[5, 6, 7]);
+        assert_eq!(manager.admitted_candidates(), &[7]);
 
         let mut ledger = BTreeMap::new();
         for acct in 1..=16u64 {
-            ledger.insert(acct, split_secret(acct as u128 * 999, 3, manager.committee()).unwrap());
+            ledger.insert(acct, split_secret(acct as u128 * 999, 4, manager.committee()).unwrap());
         }
 
         let receipt = manager.execute_epoch_transition(&ledger).unwrap();
@@ -3868,7 +3884,7 @@ mod tests {
             })
         ));
 
-        // Transition epoch 1 -> 2 ejects offline V7 cleanly (7 -> 6 with t'=3, N'=6).
+        // Transition epoch 1 -> 2 ejects offline V7 cleanly (7 -> 6 with t'=4, N'=6).
         let receipt2 = manager
             .execute_epoch_transition(&receipt.reshare.redistributed_accounts)
             .unwrap();
@@ -4000,9 +4016,9 @@ mod tests {
             })
         );
 
-        // 4. Anti-Committee-Takeover Flood: on N=4 (max_committee_size=16), even if 6 candidates
-        //    pass Proof-of-Pad in one epoch, the manager MUST cap admissions so the old committee
-        //    retains strict majority (> N'/2) and `old_f + admitted < new_t` (no supermajority seizure!).
+        // 4. H-21 Anti-Committee-Takeover Flood: on N=4 (f_old=1, max_committee_size=16), even if
+        //    6 adversarial candidates pass Proof-of-Pad in one epoch, the manager MUST enforce
+        //    `f_old + admitted <= f_new` (blocking single-epoch 4/7 takeover: 1 + 3 = 4 > f'(7)=2!).
         let mut takeover_mgr = DynamicCommitteeManager::new(vec![1, 2, 3, 4], 2, 16).unwrap();
         for cid in 5..=10u64 {
             let trial = CandidateTrial::generate_passing(
@@ -4023,19 +4039,44 @@ mod tests {
         assert_eq!(takeover_mgr.admitted_candidates().len(), 6);
 
         let plan = takeover_mgr.plan_next_epoch_committee().unwrap();
-        // From surviving=4 (old_f=1), admitting 4+ would violate surviving > N'/2 (4 <= 8/2)
-        // or allow takeover; at most 3 can be admitted in epoch 1 (4 -> 7, new_t = 5 > 1 + 3 = 4).
-        assert_eq!(plan.admitted_validators, vec![5, 6, 7]);
-        assert_eq!(plan.new_committee.len(), 7);
-        assert!(plan.old_bft.max_faults + plan.admitted_validators.len() < plan.new_bft.threshold);
+        // From surviving=4 (old_f=1), admitting 1..=3 would push worst-case Byzantine count
+        // (1 + admitted) above f_new (1, 1, 2 respectively), breaking BFT safety/liveness!
+        assert!(plan.admitted_validators.is_empty());
+        assert_eq!(plan.new_committee.len(), 4);
+        assert!(plan.old_bft.max_faults + plan.admitted_validators.len() <= plan.new_bft.max_faults);
         assert!(plan.old_committee.len() > plan.new_committee.len() / 2);
 
-        // Execute transition and confirm remaining 3 candidates stay queued safely for epoch 2!
+        // On N=6 (f_old=1) with 4 queued candidates, at most 1 can be admitted (6 -> 7, f_new=2,
+        // 1 + 1 = 2 <= 2), while admitting 2+ (6 -> 8, 1 + 2 = 3 > 2) is strictly blocked!
+        let mut mgr6_grow = DynamicCommitteeManager::new(vec![1, 2, 3, 4, 5, 6], 2, 16).unwrap();
+        for cid in 7..=10u64 {
+            let trial = CandidateTrial::generate_passing(
+                cid,
+                1,
+                mgr6_grow.epoch_beacon(),
+                0.2,
+                0.02,
+                2 * 1024 * 1024,
+            );
+            let digest = mgr6_grow.submit_candidate_trial(trial).unwrap();
+            for &endorser in &[1u64, 2, 3, 4] {
+                let (sk, vk) = CwMacKey::generate_pair();
+                let end = TrialEndorsement::sign(endorser, cid, 1, digest, sk);
+                mgr6_grow.record_trial_endorsement(end, vk).unwrap();
+            }
+        }
+        let plan6_grow = mgr6_grow.plan_next_epoch_committee().unwrap();
+        assert_eq!(plan6_grow.admitted_validators, vec![7]);
+        assert_eq!(plan6_grow.new_committee.len(), 7);
+        assert!(
+            plan6_grow.old_bft.max_faults + plan6_grow.admitted_validators.len()
+                <= plan6_grow.new_bft.max_faults
+        );
         let mut ledger = BTreeMap::new();
-        ledger.insert(1, split_secret(42_000, 3, takeover_mgr.committee()).unwrap());
-        let receipt = takeover_mgr.execute_epoch_transition(&ledger).unwrap();
-        assert_eq!(takeover_mgr.committee(), &[1, 2, 3, 4, 5, 6, 7]);
-        assert_eq!(takeover_mgr.admitted_candidates(), &[8, 9, 10]);
+        ledger.insert(1, split_secret(42_000, 4, mgr6_grow.committee()).unwrap());
+        let receipt = mgr6_grow.execute_epoch_transition(&ledger).unwrap();
+        assert_eq!(mgr6_grow.committee(), &[1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(mgr6_grow.admitted_candidates(), &[8, 9, 10]);
         assert_eq!(
             reconstruct_secret(&receipt.reshare.redistributed_accounts[&1], 5).unwrap(),
             42_000

@@ -1488,6 +1488,116 @@ impl TurboLedger {
         Ok(())
     }
 
+    /// Stage a batch whose state transition has ALREADY been certified by `>= TURBO_QUORUM` (3)
+    /// authenticated peer `Commit` votes from the other validators (H-20 quorum commit-override),
+    /// validating 100% of state, balance, nonce, and chain-link invariants while bypassing only
+    /// this 4th validator's corrupted non-transferable symmetric `auth_tags[me]`.
+    pub fn stage_batch_quorum_override(
+        &mut self,
+        expected_height: u64,
+        expected_prev_tag: &[u8; 32],
+        batch: &[TurboTx],
+    ) -> Result<(), TurboExpressError> {
+        if expected_height != self.height + 1 || !ct_eq_32(expected_prev_tag, &self.tip_tag) {
+            return Err(TurboExpressError::ChainLinkMismatch {
+                expected_height: self.height + 1,
+                got_height: expected_height,
+            });
+        }
+        let n = batch.len();
+        if self.undo_log.len() < n * 2 {
+            self.undo_log.resize(n * 2, (0, 0, 0));
+        }
+
+        let max_accounts = self.balances.len();
+        let balances = self.balances.as_mut_slice();
+        let last_pages = self.last_pages.as_mut_slice();
+        let undo_pairs = self.undo_log[..n * 2].chunks_exact_mut(2);
+
+        let mut applied = 0usize;
+        let mut fail: Option<TurboExpressError> = None;
+
+        for (index, (tx, log_pair)) in batch.iter().zip(undo_pairs).enumerate() {
+            let sender = tx.sender_id;
+            let recipient = tx.recipient_id;
+            let amount = tx.amount;
+            let page_id = tx.page_id;
+
+            if amount == 0 {
+                fail = Some(TurboExpressError::InvalidTx {
+                    index,
+                    reason: "zero transfer amount",
+                });
+                break;
+            }
+            if sender == recipient {
+                fail = Some(TurboExpressError::InvalidTx {
+                    index,
+                    reason: "self-transfer forbidden",
+                });
+                break;
+            }
+            let s = sender as usize;
+            let r = recipient as usize;
+            if s >= max_accounts {
+                fail = Some(TurboExpressError::AccountOutOfRange {
+                    account_id: sender,
+                    max_accounts,
+                });
+                break;
+            }
+            if r >= max_accounts {
+                fail = Some(TurboExpressError::AccountOutOfRange {
+                    account_id: recipient,
+                    max_accounts,
+                });
+                break;
+            }
+
+            let old_s_page = last_pages[s];
+            if page_id <= old_s_page {
+                fail = Some(TurboExpressError::InvalidTx {
+                    index,
+                    reason: "non-monotonic or replayed page_id",
+                });
+                break;
+            }
+
+            let old_s_bal = balances[s];
+            if old_s_bal < amount {
+                fail = Some(TurboExpressError::InvalidTx {
+                    index,
+                    reason: "insufficient balance",
+                });
+                break;
+            }
+
+            let old_r_bal = balances[r];
+            let Some(new_r_bal) = old_r_bal.checked_add(amount) else {
+                fail = Some(TurboExpressError::InvalidTx {
+                    index,
+                    reason: "recipient balance overflow",
+                });
+                break;
+            };
+
+            log_pair[0] = (sender, old_s_bal, old_s_page);
+            log_pair[1] = (recipient | RECIPIENT_UNDO_FLAG, old_r_bal, 0);
+            applied += 2;
+
+            balances[s] = old_s_bal - amount;
+            last_pages[s] = page_id;
+            balances[r] = new_r_bal;
+        }
+
+        self.undo_len = applied;
+        if let Some(err) = fail {
+            self.rollback_undo_log();
+            return Err(err);
+        }
+        Ok(())
+    }
+
     /// Finalize the currently staged batch in O(1), advancing `height` and `tip_tag`.
     #[inline]
     pub fn commit_staged(&mut self, height: u64, block_tag: [u8; 32]) {
@@ -2332,6 +2442,60 @@ impl PersistentValidator {
                     votes: commit_votes,
                     quorum: TURBO_QUORUM,
                 });
+            }
+        } else if matches!(
+            local_err,
+            Some(TurboExpressError::InvalidTx {
+                reason: "invalid per-sender authorization",
+                ..
+            })
+        ) && !staged
+        {
+            // H-20: Split-verifier partial-tag tx recovery!
+            // If this 4th honest validator verified the block seal (`proposed_tag`) and failed
+            // ONLY its non-transferable per-validator `auth_tags[me]`, check whether ALL 3 OTHER
+            // peers (`>= TURBO_QUORUM = 2f + 1`) sent authenticated Commit votes certifying
+            // `(height, view, proposed_tag)`. If so, apply the quorum-certified batch atomically
+            // so `f = 1` fault tolerance is strictly preserved without forking this validator!
+            let mut peer_commit_votes = 0usize;
+            for sender in 0..TURBO_NUM_VALIDATORS {
+                if sender == me {
+                    continue;
+                }
+                // SAFETY: `sender` released `commit_ready[sender] == gen_id` after writing its row.
+                let frame_opt = unsafe { (*shared.commit_mailboxes[sender].0.get())[me] };
+                if let Some(frame) = frame_opt
+                    && let Some(deck) = self.inbound[sender].as_mut()
+                    && let Ok(pt) = deck.open_vote(&frame, sender as u32, self.id)
+                    && decode_and_check_vote(
+                        &pt,
+                        TurboVoteKind::Commit,
+                        sender as u32,
+                        height,
+                        view,
+                        &proposed_tag,
+                    )
+                {
+                    voters[sender] = true;
+                    peer_commit_votes += 1;
+                }
+            }
+            if peer_commit_votes >= TURBO_QUORUM {
+                match self
+                    .ledger
+                    .stage_batch_quorum_override(height, &prev_tag, batch)
+                {
+                    Ok(()) => {
+                        self.ledger.commit_staged(height, proposed_tag);
+                        local_err = None;
+                    }
+                    Err(override_err) => {
+                        voters = [false; TURBO_NUM_VALIDATORS];
+                        local_err = Some(override_err);
+                    }
+                }
+            } else {
+                voters = [false; TURBO_NUM_VALIDATORS];
             }
         }
 
@@ -3488,5 +3652,31 @@ mod tests {
         assert_eq!(cert.block_tag.len(), 32);
         assert_ne!(cert.block_tag[16..32], [0u8; 16]);
         assert_eq!(cluster.validator_snapshot(0).balances[1], 10_050);
+
+        // 4. H-20: Split-verifier partial-tag tx (3 valid auth_tags + 1 corrupted auth_tag[3])
+        //    MUST commit on the 3 validators AND quorum-override the 4th honest validator so ALL 4
+        //    stay synced at height 2 and commit height 3 cleanly with zero fork!
+        let mut split_tx = [TurboTx::new(0, 1, 100, 2)];
+        cluster.sign_txs(&mut split_tx).unwrap();
+        split_tx[0].auth_tags[3][0] ^= 0xFF;
+        let cert2 = cluster
+            .commit_batch(Arc::from(split_tx))
+            .expect("H-20: 3-of-4 valid auth_tags must commit and quorum-override 4th validator");
+        assert_eq!(cert2.height, 2);
+        for v in 0..TURBO_NUM_VALIDATORS {
+            let snap = cluster.validator_snapshot(v);
+            assert_eq!(snap.height, 2, "H-20: validator {v} must not fork at height 1");
+            assert_eq!(snap.balances[1], 10_150);
+        }
+        // Subsequent block at height 3 succeeds across all 4 validators with zero ChainLinkMismatch!
+        let mut next_tx = [TurboTx::new(0, 1, 25, 3)];
+        cluster.sign_txs(&mut next_tx).unwrap();
+        let cert3 = cluster
+            .commit_batch(Arc::from(next_tx))
+            .expect("H-20: height 3 must succeed cleanly on all 4 synced validators");
+        assert_eq!(cert3.height, 3);
+        for v in 0..TURBO_NUM_VALIDATORS {
+            assert_eq!(cluster.validator_snapshot(v).balances[1], 10_175);
+        }
     }
 }

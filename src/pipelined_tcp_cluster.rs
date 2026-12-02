@@ -616,6 +616,64 @@ pub fn apply_compact_account_diff(accounts: &mut [AccountSlot], diff: &[(u32, Ac
     }
 }
 
+/// Execute a quorum-certified (`>= 2f + 1` other validators' `CommitQC`) `DagBatchPayload` onto
+/// `accounts` when this 4th honest follower encountered a split-verifier non-transferable per-sender
+/// or batch MAC mismatch (H-20). Enforces 100% of wire framing, shard parity, bounds, balance,
+/// and anti-replay invariants atomically!
+pub fn execute_wire_soa_batch_quorum_override(
+    payload: &[u8],
+    expected_shard_id: u32,
+    accounts: &mut [AccountSlot],
+) -> Result<(u64, usize), PipelinedTcpError> {
+    if payload.len() < 32 {
+        return Err(PipelinedTcpError::InvalidFrame("truncated DagBatchPayload"));
+    }
+    let n = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
+    if n == 0 {
+        return Err(PipelinedTcpError::InvalidFrame(
+            "empty DagBatchPayload rejected",
+        ));
+    }
+    let shard_id = u32::from_le_bytes(payload[4..8].try_into().unwrap());
+    if shard_id != expected_shard_id {
+        return Err(PipelinedTcpError::InvalidFrame("DagBatchPayload shard_id mismatch"));
+    }
+    let wave_id = u64::from_le_bytes(payload[8..16].try_into().unwrap());
+    let expected_len = n
+        .checked_mul(32)
+        .and_then(|v| v.checked_add(32))
+        .ok_or(PipelinedTcpError::InvalidFrame("DagBatchPayload length overflow"))?;
+    if payload.len() != expected_len {
+        return Err(PipelinedTcpError::InvalidFrame("DagBatchPayload length mismatch"));
+    }
+    let s_bytes = &payload[32..32 + n * 4];
+    let r_bytes = &payload[32 + n * 4..32 + n * 8];
+    let a_bytes = &payload[32 + n * 8..32 + n * 16];
+    let max_acct = accounts.len();
+    let backup = accounts.to_vec();
+    for i in 0..n {
+        let s = u32::from_le_bytes(s_bytes[i * 4..i * 4 + 4].try_into().unwrap()) as usize;
+        let r = u32::from_le_bytes(r_bytes[i * 4..i * 4 + 4].try_into().unwrap()) as usize;
+        let amt = u64::from_le_bytes(a_bytes[i * 8..i * 8 + 8].try_into().unwrap());
+        if amt == 0 || s == r || s >= max_acct || r >= max_acct || accounts[s].balance < amt {
+            accounts.copy_from_slice(&backup);
+            return Err(PipelinedTcpError::InvalidFrame("invalid wire tx"));
+        }
+        let Some(page) = accounts[s].last_page.checked_add(1) else {
+            accounts.copy_from_slice(&backup);
+            return Err(PipelinedTcpError::InvalidFrame("sender page_id overflow"));
+        };
+        let Some(new_r_bal) = accounts[r].balance.checked_add(amt) else {
+            accounts.copy_from_slice(&backup);
+            return Err(PipelinedTcpError::InvalidFrame("recipient balance overflow"));
+        };
+        accounts[s].balance -= amt;
+        accounts[s].last_page = page;
+        accounts[r].balance = new_r_bal;
+    }
+    Ok((wave_id, n))
+}
+
 /// Verify and execute a received `auth_mode = 2` SoA `DagBatchPayload` on a validator's isolated
 /// ledger (`accounts: &mut [AccountSlot]`), checking per-sender transaction authorization (C-26),
 /// 100% of balance/anti-replay invariants, AND the 127-bit Mode A Stride-8 Poly-CW folded tag!
@@ -1320,6 +1378,9 @@ pub fn verify_follower_qc(
     {
         return Err(PipelinedTcpError::InvalidFrame("DAG QC invalid peer_a_id"));
     }
+    // H-18: Tolerate up to f = 1 Byzantine follower injecting a poisoned pairwise tag inside a
+    // 4-voter QC! Verify `peer_a` and `peer_b` independently and accept iff >= 3 distinct voters
+    // cryptographically authenticate under pairwise keys unknown to V0.
     let (ra, sa) = inbound_pair_keys[peer_a_id as usize];
     let exp_a = compute_pairwise_wave_vote_tag(
         ra,
@@ -1332,10 +1393,9 @@ pub fn verify_follower_qc(
         wave_id,
         &qc_digest,
     );
-    if !ct_eq_16(&exp_a, &peer_a_tag) {
-        return Err(PipelinedTcpError::InvalidMac);
+    if ct_eq_16(&exp_a, &peer_a_tag) {
+        verified_voters |= 1u32 << peer_a_id;
     }
-    verified_voters |= 1u32 << peer_a_id;
 
     if peer_b_id != 0 {
         if peer_b_id > 3
@@ -1357,16 +1417,13 @@ pub fn verify_follower_qc(
             wave_id,
             &qc_digest,
         );
-        if !ct_eq_16(&exp_b, &peer_b_tag) {
-            return Err(PipelinedTcpError::InvalidMac);
+        if ct_eq_16(&exp_b, &peer_b_tag) {
+            verified_voters |= 1u32 << peer_b_id;
         }
-        verified_voters |= 1u32 << peer_b_id;
     }
 
     if verified_voters.count_ones() < 3 {
-        return Err(PipelinedTcpError::InvalidFrame(
-            "DAG QC has fewer than 3 cryptographically verified voters",
-        ));
+        return Err(PipelinedTcpError::InvalidMac);
     }
     Ok(())
 }
@@ -1422,6 +1479,9 @@ pub struct FollowerConsensusState {
     pub committed_accounts: Vec<AccountSlot>,
     speculative_accounts: Vec<AccountSlot>,
     staged_waves: BTreeMap<u64, StagedWaveEntry>,
+    /// Split-tag candidate batches whose local per-validator auth failed, held for H-20 quorum
+    /// commit-override iff >= 3 OTHER validators cryptographically certify a CommitQC!
+    quorum_override_candidates: BTreeMap<u64, ([u8; 32], Vec<u8>)>,
     pending_precommits: BTreeMap<u64, Vec<u8>>,
     pending_commits: BTreeMap<u64, Vec<u8>>,
     pub next_stage_wave: u64,
@@ -1463,6 +1523,7 @@ impl FollowerConsensusState {
             committed_accounts: initial_accounts,
             speculative_accounts,
             staged_waves: BTreeMap::new(),
+            quorum_override_candidates: BTreeMap::new(),
             pending_precommits: BTreeMap::new(),
             pending_commits: BTreeMap::new(),
             next_stage_wave: 0,
@@ -1530,7 +1591,7 @@ impl FollowerConsensusState {
             ));
         }
         let batch_digest = compute_soa_batch_content_digest(payload)?;
-        let (wave_id, _txs, compact_diff) = verify_and_execute_wire_soa_batch_for_shard_with_diff(
+        let (wave_id, _txs, compact_diff) = match verify_and_execute_wire_soa_batch_for_shard_with_diff(
             payload,
             self.shard_id,
             self.validator_id,
@@ -1538,7 +1599,26 @@ impl FollowerConsensusState {
             &mut self.speculative_accounts,
             r_batch,
             s_batch,
-        )?;
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                // H-20: On a split-verifier auth/MAC mismatch, stash candidate for quorum
+                // commit-override (without voting Prepare!) so a 3-of-4 certified CommitQC from
+                // the other 3 validators keeps this 4th honest follower synced!
+                if matches!(
+                    err,
+                    PipelinedTcpError::InvalidMac
+                        | PipelinedTcpError::InvalidFrame("invalid per-sender wire tx authorization")
+                ) && self.quorum_override_candidates.len() < self.max_staged_waves
+                {
+                    self.quorum_override_candidates
+                        .entry(peeked_wave)
+                        .or_insert_with(|| (batch_digest, payload.to_vec()));
+                }
+                return Err(err);
+            }
+        };
+        self.quorum_override_candidates.remove(&wave_id);
         self.staged_waves.insert(
             wave_id,
             StagedWaveEntry {
@@ -1558,7 +1638,7 @@ impl FollowerConsensusState {
         Ok(out)
     }
 
-    /// Process (or cleanly buffer if out-of-order) a Phase-1 `KIND_DAG_PRECOMMIT` PrepareQC (H-22).
+    /// Process (or cleanly buffer if out-of-order) a Phase-1 `KIND_DAG_PRECOMMIT` PrepareQC (H-22, M-17).
     pub fn on_precommit(&mut self, payload: &[u8]) -> Result<FollowerStepOutput, PipelinedTcpError> {
         if payload.len() != DAG_QC_PAYLOAD_LEN {
             return Err(PipelinedTcpError::InvalidFrame("invalid KIND_DAG_PRECOMMIT length"));
@@ -1568,9 +1648,18 @@ impl FollowerConsensusState {
         if wave_id < self.next_commit_wave {
             return Ok(out);
         }
-        if !self.pending_precommits.contains_key(&wave_id)
-            && self.pending_precommits.len() >= self.max_staged_waves
-        {
+        // M-17: Strictly bound buffered future wave_id to `< next_commit_wave + max_staged_waves`.
+        if wave_id >= self.next_commit_wave.saturating_add(self.max_staged_waves as u64) {
+            return Err(PipelinedTcpError::InvalidFrame(
+                "KIND_DAG_PRECOMMIT wave_id exceeds max_staged_waves window (M-17)",
+            ));
+        }
+        // M-17: Never overwrite an already-buffered QC for `wave_id`.
+        if self.pending_precommits.contains_key(&wave_id) {
+            self.drain_ready_qcs(&mut out)?;
+            return Ok(out);
+        }
+        if self.pending_precommits.len() >= self.max_staged_waves {
             return Err(PipelinedTcpError::InvalidFrame(
                 "pending_precommits buffer cap exceeded (M-13)",
             ));
@@ -1580,7 +1669,7 @@ impl FollowerConsensusState {
         Ok(out)
     }
 
-    /// Process (or cleanly buffer if out-of-order) a Phase-2 `KIND_DAG_COMMIT` CommitQC (H-22).
+    /// Process (or cleanly buffer if out-of-order) a Phase-2 `KIND_DAG_COMMIT` CommitQC (H-22, M-17).
     pub fn on_commit(&mut self, payload: &[u8]) -> Result<FollowerStepOutput, PipelinedTcpError> {
         if payload.len() != DAG_QC_PAYLOAD_LEN {
             return Err(PipelinedTcpError::InvalidFrame("invalid KIND_DAG_COMMIT length"));
@@ -1590,9 +1679,18 @@ impl FollowerConsensusState {
         if wave_id < self.next_commit_wave {
             return Ok(out);
         }
-        if !self.pending_commits.contains_key(&wave_id)
-            && self.pending_commits.len() >= self.max_staged_waves
-        {
+        // M-17: Strictly bound buffered future wave_id to `< next_commit_wave + max_staged_waves`.
+        if wave_id >= self.next_commit_wave.saturating_add(self.max_staged_waves as u64) {
+            return Err(PipelinedTcpError::InvalidFrame(
+                "KIND_DAG_COMMIT wave_id exceeds max_staged_waves window (M-17)",
+            ));
+        }
+        // M-17: Never overwrite an already-buffered QC for `wave_id`.
+        if self.pending_commits.contains_key(&wave_id) {
+            self.drain_ready_qcs(&mut out)?;
+            return Ok(out);
+        }
+        if self.pending_commits.len() >= self.max_staged_waves {
             return Err(PipelinedTcpError::InvalidFrame(
                 "pending_commits buffer cap exceeded (M-13)",
             ));
@@ -1639,39 +1737,85 @@ impl FollowerConsensusState {
                 .push(self.build_vote_payload(PHASE_COMMIT, w, &digest));
         }
 
-        // 2. Commit sequentially in strict `next_commit_wave` order ONLY after PrepareQC lock + CommitQC!
-        while let Some(commit_bytes) = self.pending_commits.get(&self.next_commit_wave) {
+        // 2. Commit sequentially in strict `next_commit_wave` order ONLY after PrepareQC lock + CommitQC
+        //    (or H-20 quorum commit-override when >= 3 OTHER validators certify a split-tag batch)!
+        while self.pending_commits.contains_key(&self.next_commit_wave) {
             let w = self.next_commit_wave;
-            let ready = self
+            let ready_staged = self
                 .staged_waves
                 .get(&w)
                 .is_some_and(|st| st.locked_prepare_qc);
-            if !ready {
+            let has_override_cand = !ready_staged && self.quorum_override_candidates.contains_key(&w);
+            if !ready_staged && !has_override_cand {
                 // Out-of-order CommitQC arrived before batch or PrepareQC: keep buffered safely!
                 break;
             }
-            let commit_bytes = commit_bytes.clone();
-            let st = self.staged_waves.get(&w).expect("staged wave present");
-            verify_follower_qc(
-                self.validator_id,
-                self.shard_id,
-                self.view,
-                PHASE_COMMIT,
-                w,
-                &st.digest,
-                st.voted_commit,
-                &commit_bytes,
-                &self.inbound_pair_keys,
-            )?;
-            // Verified CommitQC -> atomically apply compact diff onto `committed_accounts`!
-            let _ = self.pending_commits.remove(&w);
-            let committed_entry = self.staged_waves.remove(&w).expect("staged wave present");
-            apply_compact_account_diff(&mut self.committed_accounts, &committed_entry.compact_diff);
-            let mut ack = [0u8; DAG_COMMIT_ACK_PAYLOAD_LEN];
-            ack[0..8].copy_from_slice(&w.to_le_bytes());
-            ack[8..40].copy_from_slice(&committed_entry.digest);
-            out.commit_acks.push(ack);
-            self.next_commit_wave = w.saturating_add(1);
+            // M-17: Remove from `pending_commits` BEFORE verifying so a poisoned CommitQC can
+            // never stay stuck in `pending_commits` forever!
+            let commit_bytes = self
+                .pending_commits
+                .remove(&w)
+                .expect("pending commit present");
+            if ready_staged {
+                let st = self.staged_waves.get(&w).expect("staged wave present");
+                verify_follower_qc(
+                    self.validator_id,
+                    self.shard_id,
+                    self.view,
+                    PHASE_COMMIT,
+                    w,
+                    &st.digest,
+                    st.voted_commit,
+                    &commit_bytes,
+                    &self.inbound_pair_keys,
+                )?;
+                // Verified CommitQC -> atomically apply compact diff onto `committed_accounts`!
+                let committed_entry = self.staged_waves.remove(&w).expect("staged wave present");
+                apply_compact_account_diff(
+                    &mut self.committed_accounts,
+                    &committed_entry.compact_diff,
+                );
+                let mut ack = [0u8; DAG_COMMIT_ACK_PAYLOAD_LEN];
+                ack[0..8].copy_from_slice(&w.to_le_bytes());
+                ack[8..40].copy_from_slice(&committed_entry.digest);
+                out.commit_acks.push(ack);
+                self.next_commit_wave = w.saturating_add(1);
+            } else {
+                // H-20: Quorum commit-override for split-tag batch: require >= 3 OTHER
+                // cryptographically verified voters (`local_voted_in_phase = false`)!
+                let (cand_digest, cand_payload) = self
+                    .quorum_override_candidates
+                    .get(&w)
+                    .expect("override candidate present")
+                    .clone();
+                verify_follower_qc(
+                    self.validator_id,
+                    self.shard_id,
+                    self.view,
+                    PHASE_COMMIT,
+                    w,
+                    &cand_digest,
+                    false,
+                    &commit_bytes,
+                    &self.inbound_pair_keys,
+                )?;
+                execute_wire_soa_batch_quorum_override(
+                    &cand_payload,
+                    self.shard_id,
+                    &mut self.committed_accounts,
+                )?;
+                self.quorum_override_candidates.remove(&w);
+                self.speculative_accounts = self.committed_accounts.clone();
+                self.staged_waves.clear();
+                let mut ack = [0u8; DAG_COMMIT_ACK_PAYLOAD_LEN];
+                ack[0..8].copy_from_slice(&w.to_le_bytes());
+                ack[8..40].copy_from_slice(&cand_digest);
+                out.commit_acks.push(ack);
+                self.next_commit_wave = w.saturating_add(1);
+                if self.next_stage_wave <= w {
+                    self.next_stage_wave = w.saturating_add(1);
+                }
+            }
         }
         Ok(())
     }
@@ -2034,7 +2178,9 @@ pub fn run_pipelined_tcp_consensus(
                                             break;
                                         }
                                     }
-                                    Err(_) => break,
+                                    // H-20: Do not kill an honest follower thread on a split-tag
+                                    // batch; stay alive for potential quorum-certified CommitQC!
+                                    Err(_) => {}
                                 }
                             }
                             Ok(Some(hdr)) if hdr.kind == KIND_DAG_PRECOMMIT => {
@@ -2046,7 +2192,9 @@ pub fn run_pipelined_tcp_consensus(
                                             break;
                                         }
                                     }
-                                    Err(_) => break,
+                                    // H-18: Discard poisoned peer PrepareQC and stay alive for the
+                                    // clean 4-voter PrepareQC when the 4th vote arrives!
+                                    Err(_) => {}
                                 }
                             }
                             Ok(Some(hdr)) if hdr.kind == KIND_DAG_COMMIT => {
@@ -2058,7 +2206,9 @@ pub fn run_pipelined_tcp_consensus(
                                             break;
                                         }
                                     }
-                                    Err(_) => break,
+                                    // H-18: Discard poisoned peer CommitQC and stay alive for the
+                                    // clean 4-voter CommitQC when the 4th vote arrives!
+                                    Err(_) => {}
                                 }
                             }
                             // H-08: NEVER silently ignore unexpected frame kinds!
@@ -2169,7 +2319,12 @@ pub fn run_pipelined_tcp_consensus(
                                 let bit = 1u64 << expected_peer_id;
                                 let prev_mask = pm[wave_id].fetch_or(bit, Ordering::AcqRel);
                                 let new_mask = prev_mask | bit;
-                                if prev_mask.count_ones() < 3 && new_mask.count_ones() >= 3 {
+                                // H-18: Broadcast PrepareQC when reaching 3 voters AND re-emit full
+                                // 4-voter PrepareQC when the 4th vote arrives so f = 1 Byzantine
+                                // peer tag poisoning NEVER stalls honest followers!
+                                if new_mask.count_ones() > prev_mask.count_ones()
+                                    && new_mask.count_ones() >= 3
+                                {
                                     // H-22 Phase 1 -> Phase 2: PrepareQC (2f + 1 = 3) reached!
                                     // Record proposer V0's self Commit vote BEFORE broadcasting PreCommit.
                                     cm[wave_id].fetch_or(1u64 << 0, Ordering::AcqRel);
@@ -2223,6 +2378,14 @@ pub fn run_pipelined_tcp_consensus(
                                 if !digest_matches {
                                     break;
                                 }
+                                // H-19: Enforce strict BFT phase ordering on proposer V0! Ignore
+                                // any premature KIND_DAG_COMMIT_VOTE before PrepareQC has formed
+                                // and set proposer V0's bit 0 in `cm[wave_id]`.
+                                if pm[wave_id].load(Ordering::Acquire).count_ones() < 3
+                                    || (cm[wave_id].load(Ordering::Acquire) & 1) == 0
+                                {
+                                    continue;
+                                }
                                 {
                                     let mut tags_guard = cpt.lock().unwrap_or_else(|e| e.into_inner());
                                     tags_guard[wave_id][expected_peer_id as usize][other_a as usize] =
@@ -2233,13 +2396,17 @@ pub fn run_pipelined_tcp_consensus(
                                 let bit = 1u64 << expected_peer_id;
                                 let prev_mask = cm[wave_id].fetch_or(bit, Ordering::AcqRel);
                                 let new_mask = prev_mask | bit;
-                                if prev_mask.count_ones() < 3 && new_mask.count_ones() >= 3 {
+                                if new_mask.count_ones() > prev_mask.count_ones()
+                                    && new_mask.count_ones() >= 3
+                                {
                                     // H-22 Phase 2 CommitQC (2f + 1 = 3) reached!
                                     // 1. Commit proposer V0's staged diff in strict wave order (no 0-RTT!).
-                                    pcs.lock()
-                                        .unwrap_or_else(|e| e.into_inner())
-                                        .mark_commit_qc_and_drain(wave_id as u64);
-                                    // 2. Broadcast non-fabricated CommitQC to all 3 followers.
+                                    if prev_mask.count_ones() < 3 {
+                                        pcs.lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .mark_commit_qc_and_drain(wave_id as u64);
+                                    }
+                                    // 2. Broadcast non-fabricated CommitQC (and re-emit on 4th vote, H-18).
                                     let tags_snap = cpt
                                         .lock()
                                         .unwrap_or_else(|e| e.into_inner())[wave_id];
@@ -2285,6 +2452,10 @@ pub fn run_pipelined_tcp_consensus(
                                     .is_some_and(|exp| crate::keccak::ct_eq_32(&exp, &ack_digest));
                                 if !digest_matches {
                                     break;
+                                }
+                                // H-19: Ignore premature Commit ACKs before CommitQC is formed!
+                                if cm[wave_id].load(Ordering::Acquire).count_ones() < 3 {
+                                    continue;
                                 }
                                 let bit = 1u64 << expected_peer_id;
                                 let prev_ack = fam[wave_id].fetch_or(bit, Ordering::AcqRel);
@@ -2503,11 +2674,19 @@ pub fn run_pipelined_tcp_consensus(
     }
     let t_end = Instant::now();
 
-    // Verify proposer V0's deferred CommitQC state converged bit-for-bit with staged execution.
+    // H-19: Runtime verification (never compiled out in --release) that proposer V0's deferred
+    // CommitQC state converged bit-for-bit with staged execution.
     {
         let pcs = proposer_commit_state.lock().unwrap_or_else(|e| e.into_inner());
-        debug_assert_eq!(pcs.next_commit_wave as usize, cfg.total_waves);
-        debug_assert_eq!(pcs.committed_accounts, proposer_speculative_accounts);
+        if pcs.next_commit_wave as usize != cfg.total_waves
+            || pcs.committed_accounts != proposer_speculative_accounts
+        {
+            drop(pcs);
+            drop(cleanup);
+            return Err(PipelinedTcpError::InvalidFrame(
+                "proposer CommitQC state diverged from staged execution (H-19)",
+            ));
+        }
     }
 
     // Clean shutdown of all real TCP connections & threads via RAII guard!
@@ -3166,5 +3345,173 @@ mod tests {
         // Proposer commits wave 0 ONLY on CommitQC!
         proposer_commit.mark_commit_qc_and_drain(0);
         assert_eq!(proposer_commit.committed_accounts[0].balance, 10_000 - 10);
+    }
+
+    #[test]
+    fn test_h18_h20_m17_poisoned_peer_qc_split_tag_override_and_bounded_buffer() {
+        let accounts = vec![AccountSlot { balance: 10_000, last_page: 0 }; 8];
+        let (rl, sl) = (0x1111_2222_3333_4444u128, 0x5555_6666_7777_8888u128);
+        let (rm, sm) = (0x9999_AAAA_BBBB_CCCCu128, 0xDDDD_EEEE_FFFF_0001u128);
+        let sender_keys: Vec<[u8; 32]> = (0..8u32)
+            .map(|a| {
+                let mut k = [0u8; 32];
+                k[0..4].copy_from_slice(&a.to_le_bytes());
+                k[4] = 0x5A;
+                k
+            })
+            .collect();
+
+        // Follower V1 keys (for H-18, H-20 & M-17).
+        let v1_in: [(u128, u128); 4] = std::array::from_fn(|u| {
+            if u == 1 { (0, 0) } else { derive_pairwise_link_root(rl, sl, u as u32, 1) }
+        });
+        let p12 = derive_pairwise_link_root(rl, sl, 1, 2);
+        let p13 = derive_pairwise_link_root(rl, sl, 1, 3);
+        let mut f1 = FollowerConsensusState::new(1, 0, 0, accounts.clone(), v1_in, p12, p13, 2);
+
+        let build_payload = |wave_id: u64, s: u32, r: u32, amt: u64, page: u64| -> Vec<u8> {
+            let tag = compute_wire_tx_sender_auth(1, &sender_keys[s as usize], 0, s, r, amt, page);
+            let (rw, sw) = derive_wave_batch_cw_key(rm, sm, 0, wave_id);
+            let wk = ModeAVerifierKey::new(1, rw, sw);
+            let (a0, a1) = compute_batch_poly_words_scalar(&[s], &[r], &[amt], &[page], wk.r_sq());
+            let mut p = Vec::new();
+            encode_soa_dag_batch_payload(
+                0,
+                wave_id,
+                wk.finalize_tag(a0, a1),
+                &[s],
+                &[r],
+                &[amt],
+                &[tag],
+                &mut p,
+            )
+            .unwrap();
+            p
+        };
+
+        let p0 = build_payload(0, 0, 1, 50, 1);
+        let dig0 = compute_soa_batch_content_digest(&p0).unwrap();
+
+        // M-17(1): Future wave_id >= next_commit_wave + max_staged_waves (0 + 2 = 2) MUST be rejected!
+        let t21_w2 = compute_pairwise_wave_vote_tag(
+            v1_in[2].0, v1_in[2].1, 2, 1, 0, 0, PHASE_PREPARE, 2, &dig0,
+        );
+        let future_pre = encode_follower_qc_payload(
+            1, 0, 0, PHASE_PREPARE, 2, &dig0, 0b0111, &[None, None, Some(t21_w2), None], v1_in[0],
+        )
+        .unwrap();
+        assert!(
+            f1.on_precommit(&future_pre).is_err(),
+            "M-17: out-of-window future PreCommit wave_id MUST be rejected"
+        );
+        let future_com = encode_follower_qc_payload(
+            1, 0, 0, PHASE_COMMIT, 2, &dig0, 0b0111, &[None, None, Some(t21_w2), None], v1_in[0],
+        )
+        .unwrap();
+        assert!(
+            f1.on_commit(&future_com).is_err(),
+            "M-17: out-of-window future Commit wave_id MUST be rejected"
+        );
+
+        // Stage wave 0 on F1.
+        f1.on_batch(&p0, &sender_keys, rm, sm).unwrap();
+
+        // H-18: Byzantine V2 sends a poisoned pairwise tag to V1 inside a 3-voter PrepareQC {V0, V1, V2}.
+        let poisoned_3_pre = encode_follower_qc_payload(
+            1, 0, 0, PHASE_PREPARE, 0, &dig0, 0b0111, &[None, None, Some([0xEE; 16]), None], v1_in[0],
+        )
+        .unwrap();
+        assert!(
+            f1.on_precommit(&poisoned_3_pre).is_err(),
+            "H-18: 3-voter QC with poisoned peer tag MUST fail verification without killing follower"
+        );
+        // When honest V3's Prepare vote arrives, V0 re-emits the 4-voter PrepareQC {V0, V1, V2_byz, V3}.
+        // V1 MUST verify {V0, V1, V3} = 3 valid voters (ignoring poisoned V2) and proceed!
+        let good_t31_pre = compute_pairwise_wave_vote_tag(
+            v1_in[3].0, v1_in[3].1, 3, 1, 0, 0, PHASE_PREPARE, 0, &dig0,
+        );
+        let clean_4_pre = encode_follower_qc_payload(
+            1,
+            0,
+            0,
+            PHASE_PREPARE,
+            0,
+            &dig0,
+            0b1111,
+            &[None, None, Some([0xEE; 16]), Some(good_t31_pre)],
+            v1_in[0],
+        )
+        .unwrap();
+        let out_pre = f1
+            .on_precommit(&clean_4_pre)
+            .expect("H-18: 4-voter QC with 1 poisoned peer tag + 3 valid voters MUST succeed");
+        assert_eq!(out_pre.commit_votes.len(), 1);
+
+        // M-17(2): Poisoned CommitQC MUST be evicted from pending_commits BEFORE verification so a
+        // subsequent clean CommitQC is NOT blocked by the poisoned entry!
+        let poisoned_3_com = encode_follower_qc_payload(
+            1, 0, 0, PHASE_COMMIT, 0, &dig0, 0b0111, &[None, None, Some([0xDD; 16]), None], v1_in[0],
+        )
+        .unwrap();
+        assert!(f1.on_commit(&poisoned_3_com).is_err());
+        let good_t31_com = compute_pairwise_wave_vote_tag(
+            v1_in[3].0, v1_in[3].1, 3, 1, 0, 0, PHASE_COMMIT, 0, &dig0,
+        );
+        let clean_4_com = encode_follower_qc_payload(
+            1,
+            0,
+            0,
+            PHASE_COMMIT,
+            0,
+            &dig0,
+            0b1111,
+            &[None, None, Some([0xDD; 16]), Some(good_t31_com)],
+            v1_in[0],
+        )
+        .unwrap();
+        let out_com = f1
+            .on_commit(&clean_4_com)
+            .expect("M-17 & H-18: clean 4-voter CommitQC must succeed after poisoned CommitQC evicted");
+        assert_eq!(out_com.commit_acks.len(), 1);
+        assert_eq!(f1.committed_accounts[0].balance, 9_950);
+        assert_eq!(f1.committed_accounts[1].balance, 10_050);
+
+        // H-20: Split-tag wave 1 where V1's per-sender tag is corrupted (on_batch fails auth),
+        // yet the OTHER 3 validators {V0, V2, V3} form a valid 3-of-4 CommitQC!
+        let mut split_p1 = build_payload(1, 2, 3, 75, 1);
+        // Corrupt sender auth tag byte for V1:
+        let tag_offset = 32 + 16;
+        split_p1[tag_offset] ^= 0xFF;
+        let dig1 = compute_soa_batch_content_digest(&split_p1).unwrap();
+        assert!(
+            f1.on_batch(&split_p1, &sender_keys, rm, sm).is_err(),
+            "H-20: local split-tag batch must fail local Prepare auth"
+        );
+        let t21_c1 = compute_pairwise_wave_vote_tag(
+            v1_in[2].0, v1_in[2].1, 2, 1, 0, 0, PHASE_COMMIT, 1, &dig1,
+        );
+        let t31_c1 = compute_pairwise_wave_vote_tag(
+            v1_in[3].0, v1_in[3].1, 3, 1, 0, 0, PHASE_COMMIT, 1, &dig1,
+        );
+        // CommitQC from {V0, V2, V3} (mask = 0b1101, V1 bit unset -> local_voted = false)!
+        let override_com = encode_follower_qc_payload(
+            1,
+            0,
+            0,
+            PHASE_COMMIT,
+            1,
+            &dig1,
+            0b1101,
+            &[None, None, Some(t21_c1), Some(t31_c1)],
+            v1_in[0],
+        )
+        .unwrap();
+        let out_ov = f1
+            .on_commit(&override_com)
+            .expect("H-20: 3-of-4 CommitQC from other 3 validators must commit-override 4th follower");
+        assert_eq!(out_ov.commit_acks.len(), 1);
+        assert_eq!(f1.next_commit_wave, 2);
+        assert_eq!(f1.committed_accounts[2].balance, 9_925);
+        assert_eq!(f1.committed_accounts[3].balance, 10_075);
     }
 }

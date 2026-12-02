@@ -2117,30 +2117,57 @@ impl FastExpressCluster {
         });
 
         // If any validator failed validation or sealing, abort all staged ledgers cleanly.
+        // M-18: Proceed on >= FAST_QUORUM (3-of-4) across Phases 1-3 (tolerating f = 1 lagging
+        // or faulty validator) instead of stalling on 4-of-4 unanimity or splitting 3-vs-1!
         let mut prepare_matrix: [[Option<FastVoteFrame>; FAST_NUM_VALIDATORS]; FAST_NUM_VALIDATORS] =
             [[None; 4]; 4];
+        let mut phase1_ok = [false; FAST_NUM_VALIDATORS];
+        let mut phase1_ok_count = 0usize;
+        let mut first_phase1_err: Option<FastEngineError> = None;
         for (i, res) in prepare_results.into_iter().enumerate() {
             match res {
-                Ok(frames) => prepare_matrix[i] = frames,
+                Ok(frames) => {
+                    prepare_matrix[i] = frames;
+                    phase1_ok[i] = true;
+                    phase1_ok_count += 1;
+                }
                 Err(err) => {
-                    for v in self.validators.iter_mut() {
-                        v.ledger.abort_staged();
+                    self.validators[i].ledger.abort_staged();
+                    if first_phase1_err.is_none() {
+                        first_phase1_err = Some(err);
                     }
-                    return Err(err);
                 }
             }
         }
+        if phase1_ok_count < FAST_QUORUM {
+            for v in self.validators.iter_mut() {
+                v.ledger.abort_staged();
+            }
+            return Err(first_phase1_err.unwrap_or(FastEngineError::QuorumNotReached {
+                phase: "Prepare",
+                votes: phase1_ok_count,
+                quorum: FAST_QUORUM,
+            }));
+        }
 
         // Phase 2 (Parallel across 4 validators):
-        // - Each validator opens and authenticates all inbound Prepare frames, verifies >= 3 quorum,
-        //   and emits 3 outbound OTP+CW authenticated Commit frames.
+        // - Each validator that passed Phase 1 opens and authenticates all inbound Prepare frames,
+        //   verifies >= 3 quorum, and emits 3 outbound OTP+CW authenticated Commit frames.
         let commit_results: [Result<[Option<FastVoteFrame>; FAST_NUM_VALIDATORS], FastEngineError>;
             FAST_NUM_VALIDATORS] = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(FAST_NUM_VALIDATORS);
             let prep_ref = &prepare_matrix;
+            let p1_ok_ref = &phase1_ok;
             for v in self.validators.iter_mut() {
                 handles.push(scope.spawn(move || {
                     let me = v.id as usize;
+                    if !p1_ok_ref[me] {
+                        return Err(FastEngineError::QuorumNotReached {
+                            phase: "Prepare",
+                            votes: 0,
+                            quorum: FAST_QUORUM,
+                        });
+                    }
                     let mut prepare_votes = 1usize; // self vote
                     for sender in 0..FAST_NUM_VALIDATORS {
                         if sender == me {
@@ -2196,30 +2223,52 @@ impl FastExpressCluster {
 
         let mut commit_matrix: [[Option<FastVoteFrame>; FAST_NUM_VALIDATORS]; FAST_NUM_VALIDATORS] =
             [[None; 4]; 4];
+        let mut phase2_ok = [false; FAST_NUM_VALIDATORS];
+        let mut phase2_ok_count = 0usize;
+        let mut first_phase2_err: Option<FastEngineError> = None;
         for (i, res) in commit_results.into_iter().enumerate() {
             match res {
-                Ok(frames) => commit_matrix[i] = frames,
+                Ok(frames) => {
+                    commit_matrix[i] = frames;
+                    phase2_ok[i] = true;
+                    phase2_ok_count += 1;
+                }
                 Err(err) => {
-                    for v in self.validators.iter_mut() {
-                        v.ledger.abort_staged();
+                    self.validators[i].ledger.abort_staged();
+                    if first_phase2_err.is_none() {
+                        first_phase2_err = Some(err);
                     }
-                    return Err(err);
                 }
             }
         }
+        if phase2_ok_count < FAST_QUORUM {
+            for v in self.validators.iter_mut() {
+                v.ledger.abort_staged();
+            }
+            return Err(first_phase2_err.unwrap_or(FastEngineError::QuorumNotReached {
+                phase: "Commit",
+                votes: phase2_ok_count,
+                quorum: FAST_QUORUM,
+            }));
+        }
 
         // Phase 3 (Parallel across 4 validators):
-        // - Verify >= 3 distinct Commit frames and finalize staged flat ledger state in O(1).
+        // - Verify >= 3 distinct Commit frames FIRST without mutating committed state until
+        //   quorum agreement is confirmed, then atomically commit & sync any lagging validator (M-18).
         let finalize_results: [Result<[bool; FAST_NUM_VALIDATORS], FastEngineError>;
             FAST_NUM_VALIDATORS] = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(FAST_NUM_VALIDATORS);
             let commit_ref = &commit_matrix;
+            let p2_ok_ref = &phase2_ok;
             for v in self.validators.iter_mut() {
                 handles.push(scope.spawn(move || {
                     let me = v.id as usize;
                     let mut voters = [false; FAST_NUM_VALIDATORS];
-                    voters[me] = true;
-                    let mut count = 1usize;
+                    let mut count = 0usize;
+                    if p2_ok_ref[me] {
+                        voters[me] = true;
+                        count = 1;
+                    }
 
                     for sender in 0..FAST_NUM_VALIDATORS {
                         if sender == me {
@@ -2245,15 +2294,12 @@ impl FastExpressCluster {
                     }
 
                     if count < FAST_QUORUM {
-                        v.ledger.abort_staged();
                         return Err(FastEngineError::QuorumNotReached {
                             phase: "Commit",
                             votes: count,
                             quorum: FAST_QUORUM,
                         });
                     }
-
-                    v.ledger.commit_staged(height, block_tag);
                     Ok(voters)
                 }));
             }
@@ -2266,14 +2312,66 @@ impl FastExpressCluster {
         });
 
         let mut commit_voters = [false; FAST_NUM_VALIDATORS];
-        for res in finalize_results {
-            let v_votes = res?;
-            for (dst, src) in commit_voters.iter_mut().zip(v_votes.iter()) {
-                *dst |= *src;
+        let mut phase3_ok = [false; FAST_NUM_VALIDATORS];
+        let mut phase3_ok_count = 0usize;
+        let mut first_phase3_err: Option<FastEngineError> = None;
+        for (i, res) in finalize_results.into_iter().enumerate() {
+            match res {
+                Ok(v_votes) => {
+                    phase3_ok[i] = true;
+                    phase3_ok_count += 1;
+                    for (dst, src) in commit_voters.iter_mut().zip(v_votes.iter()) {
+                        *dst |= *src;
+                    }
+                }
+                Err(err) => {
+                    if first_phase3_err.is_none() {
+                        first_phase3_err = Some(err);
+                    }
+                }
+            }
+        }
+        if phase3_ok_count < FAST_QUORUM {
+            for v in self.validators.iter_mut() {
+                v.ledger.abort_staged();
+            }
+            return Err(first_phase3_err.unwrap_or(FastEngineError::QuorumNotReached {
+                phase: "Commit",
+                votes: phase3_ok_count,
+                quorum: FAST_QUORUM,
+            }));
+        }
+
+        // Atomic commit on all validators that staged & reached Commit quorum, then catch-up sync
+        // any single lagging validator from a committed honest peer so all 4 stay in lockstep!
+        let mut donor_idx: Option<usize> = None;
+        for i in 0..FAST_NUM_VALIDATORS {
+            if phase2_ok[i] && phase3_ok[i] {
+                self.validators[i].ledger.commit_staged(height, block_tag);
+                if donor_idx.is_none() {
+                    donor_idx = Some(i);
+                }
+            } else {
+                self.validators[i].ledger.abort_staged();
+            }
+        }
+        if let Some(donor) = donor_idx {
+            let donor_balances = self.validators[donor].ledger.balances.clone();
+            let donor_pages = self.validators[donor].ledger.last_page_id.clone();
+            let donor_txs = self.validators[donor].tx_scratch.clone();
+            for i in 0..FAST_NUM_VALIDATORS {
+                if !(phase2_ok[i] && phase3_ok[i]) {
+                    self.validators[i].ledger.balances = donor_balances.clone();
+                    self.validators[i].ledger.last_page_id = donor_pages.clone();
+                    self.validators[i].ledger.height = height;
+                    self.validators[i].ledger.tip_tag = block_tag;
+                    self.validators[i].ledger.undo_log.clear();
+                    self.validators[i].tx_scratch = donor_txs.clone();
+                }
             }
         }
         let commit_quorum = commit_voters.iter().filter(|&&b| b).count();
-        let tx_count = self.validators[0].tx_scratch.len();
+        let tx_count = self.validators[donor_idx.unwrap_or(0)].tx_scratch.len();
 
         Ok(FastBlockCert {
             height,
@@ -3394,7 +3492,9 @@ impl FastShieldedCluster {
                 available: pool.triples.len(),
             });
         }
-        // Burn authenticated nonces before consuming triples so replays never drain Beaver triples.
+        // Save pre-batch nonces so innocent buckets/slots are restored on rollback (M-19)
+        // while still burning the failing transfer's nonce against replay Beaver drain (C-26).
+        let prev_nonces = self.last_seen_nonce.clone();
         self.last_seen_nonce = staged_nonces;
 
         // 3. Zero-copy slice partitioning: carve disjoint `&mut [FastBeaverTriple]` slices directly
@@ -3426,39 +3526,55 @@ impl FastShieldedCluster {
         let chunk_size = active_jobs.len().div_ceil(worker_count);
 
         // 4. Execute all disjoint bucket lanes simultaneously across `worker_count` OS threads.
-        let worker_errors: Vec<Option<FastEngineError>> = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(worker_count);
-            for job_chunk in active_jobs.chunks_mut(chunk_size) {
-                handles.push(scope.spawn(move || {
-                    for (_, staged_balances, bucket_reqs, triples_slice) in job_chunk.iter_mut() {
-                        for (req, tx_triples) in bucket_reqs
-                            .iter()
-                            .zip(triples_slice.chunks_exact_mut(TRIPLES_PER_SHIELDED_TX))
+        let worker_errors: Vec<Vec<(usize, usize, u64, FastEngineError)>> =
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(worker_count);
+                for job_chunk in active_jobs.chunks_mut(chunk_size) {
+                    handles.push(scope.spawn(move || {
+                        let mut errs = Vec::new();
+                        for (bucket_id, staged_balances, bucket_reqs, triples_slice) in
+                            job_chunk.iter_mut()
                         {
-                            if let Err(e) =
-                                execute_transfer_on_bucket_state(staged_balances, req, tx_triples)
+                            for (req, tx_triples) in bucket_reqs
+                                .iter()
+                                .zip(triples_slice.chunks_exact_mut(TRIPLES_PER_SHIELDED_TX))
                             {
-                                return Some(e);
+                                if let Err(e) = execute_transfer_on_bucket_state(
+                                    staged_balances,
+                                    req,
+                                    tx_triples,
+                                ) {
+                                    errs.push((*bucket_id, req.sender_slot, req.nonce, e));
+                                    break;
+                                }
                             }
                         }
-                    }
-                    None
-                }));
-            }
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("shielded MPC worker thread panicked"))
-                .collect()
-        });
+                        errs
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("shielded MPC worker thread panicked"))
+                    .collect()
+            });
 
         // 5. Commit or abort staged balances, then unconditionally truncate consumed triples.
-        let first_err = worker_errors.into_iter().flatten().next();
-        if let Some(err) = first_err {
+        let all_errs: Vec<(usize, usize, u64, FastEngineError)> =
+            worker_errors.into_iter().flatten().collect();
+        if let Some((_, _, _, first_err)) = all_errs.first().cloned() {
+            // M-19: Restore `last_seen_nonce` for ALL innocent buckets/slots while keeping ONLY
+            // the failing transfer(s)' nonces burned against replay Beaver-triple draining!
+            self.last_seen_nonce = prev_nonces;
+            for (bad_bucket, bad_slot, bad_nonce, _) in all_errs {
+                if bad_nonce > self.last_seen_nonce[bad_bucket][bad_slot] {
+                    self.last_seen_nonce[bad_bucket][bad_slot] = bad_nonce;
+                }
+            }
             for (_, mut staged, _, _) in active_jobs {
                 zeroize_share4_slice(&mut staged);
             }
             pool.triples.truncate(new_pool_len);
-            return Err(err);
+            return Err(first_err);
         }
 
         for (bucket_id, mut staged, _, _) in active_jobs {
@@ -4263,5 +4379,57 @@ mod tests {
         assert_eq!(FastMempool::short_id_for_missing_batch_index(&prop, 0), None);
         assert_eq!(FastMempool::short_id_for_missing_batch_index(&prop, 1), Some(111));
         assert_eq!(FastMempool::short_id_for_missing_batch_index(&prop, 2), Some(222));
+
+        // 6. M-18: FastExpressCluster proceeds on >= FAST_QUORUM (3-of-4) across Phases 1-3 and
+        //    catches up the 4th lagging validator without stalling or 3-vs-1 split commit!
+        let mut m18_cluster = FastExpressCluster::new(vec![10_000; 16], 4);
+        // Simulate 1 faulty/lagging validator (V3) missing its seal key for (height=1, view=0):
+        m18_cluster.validators[3].in_seal_keys.remove(&(1, 0));
+        let mut m18_txs = vec![CompactTx::new(0, 1, 100, 1)];
+        m18_cluster.sign_txs(&mut m18_txs).unwrap();
+        let m18_cert = m18_cluster
+            .commit_batch(&m18_txs)
+            .expect("M-18: 3-of-4 quorum must commit even if 1 validator fails Phase 1");
+        assert_eq!(m18_cert.height, 1);
+        for v in 0..FAST_NUM_VALIDATORS {
+            assert_eq!(m18_cluster.validators[v].ledger.height, 1);
+            assert_eq!(m18_cluster.validators[v].ledger.balances[1], 10_100);
+        }
+
+        // 7. M-19: FastShieldedCluster::execute_parallel_batch restores innocent buckets'
+        //    `last_seen_nonce` on rollback when another bucket fails MPC!
+        let mut m19_shielded = FastShieldedCluster::new(2).unwrap();
+        m19_shielded.mint_balance(0, 0, 10_000).unwrap();
+        m19_shielded.mint_balance(1, 0, 10_000).unwrap();
+        let mut m19_pool = FastBeaverPool::new(64 * TRIPLES_PER_SHIELDED_TX);
+        // Bucket 0: valid transfer (sender 0, balance 10_000 -> slot 1, amount 100, nonce 1).
+        let mut req_b0 = FastTransferRequest::new(0, 0, 10_000, 1, 100).unwrap();
+        m19_shielded.sign_request(&mut req_b0, 1).unwrap();
+        let mut req_b0_retry = FastTransferRequest::new(0, 0, 10_000, 1, 100).unwrap();
+        m19_shielded.sign_request(&mut req_b0_retry, 1).unwrap();
+        // Bucket 1: invalid raw zero-amount transfer (fails in-circuit MPC).
+        let mut zv = [[0u128; 4]; FAST_RANGE_BITS];
+        let mut fr = [[0u128; 4]; FAST_RANGE_BITS];
+        let mut sel1 = [[0u128; 4]; FAST_BUCKET_SIZE];
+        for j in 0..FAST_RANGE_BITS {
+            zv[j] = Lagrange3Of4::split_secret(0).unwrap();
+            fr[j] = Lagrange3Of4::split_secret(((10_000u64 >> j) & 1) as u128).unwrap();
+        }
+        for k in 0..FAST_BUCKET_SIZE {
+            sel1[k] = Lagrange3Of4::split_secret(if k == 1 { 1 } else { 0 }).unwrap();
+        }
+        let mut req_b1_bad = FastTransferRequest::new_raw(1, 0, zv, fr, sel1);
+        m19_shielded.sign_request(&mut req_b1_bad, 1).unwrap();
+        assert!(
+            m19_shielded
+                .execute_parallel_batch(&[req_b0, req_b1_bad], &mut m19_pool)
+                .is_err()
+        );
+        // Innocent bucket 0's signed nonce 1 MUST NOT be burned by bucket 1's failure!
+        m19_shielded
+            .execute_single_transfer(&req_b0_retry, &mut m19_pool)
+            .expect("M-19: innocent bucket 0 nonce 1 must be restored on batch rollback");
+        assert_eq!(m19_shielded.reconstruct_balance(0, 0).unwrap(), 9_900);
+        assert_eq!(m19_shielded.reconstruct_balance(0, 1).unwrap(), 100);
     }
 }

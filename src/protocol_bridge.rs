@@ -336,7 +336,7 @@ impl StateTxAuthVerifier for UnifiedTxAuthVerifier {
             return Err(TxAuthError::UnverifiableStatelessly);
         };
         if committee.len() < 4 {
-            return Err(TxAuthError::InvalidSignature);
+            return Err(TxAuthError::UnverifiableStatelessly);
         }
         let quorum = crate::safety_finality::bft_quorum_size(committee.len());
         let msg = crate::state_validity::shield_withdraw_auth_sign_bytes(
@@ -413,7 +413,7 @@ impl StateTxAuthVerifier for BorrowedPublicTxAuthVerifier<'_> {
             return Err(TxAuthError::UnverifiableStatelessly);
         };
         if committee.len() < 4 {
-            return Err(TxAuthError::InvalidSignature);
+            return Err(TxAuthError::UnverifiableStatelessly);
         }
         let quorum = crate::safety_finality::bft_quorum_size(committee.len());
         let msg = crate::state_validity::shield_withdraw_auth_sign_bytes(
@@ -1664,9 +1664,12 @@ mod tests {
         .unwrap();
         let mut known_parents = BTreeMap::new();
         known_parents.insert(parent_bft_hdr.header_hash(), parent_bft_hdr.clone());
+        let mut committees_by_epoch = BTreeMap::new();
+        committees_by_epoch.insert(0u64, committee.clone());
         let ctx_sf = UniversalFraudVerifyContext {
             chain_id,
             active_committee: Some(&committee),
+            committees_by_epoch: Some(&committees_by_epoch),
             known_parent_headers: Some(&known_parents),
             ..Default::default()
         };
