@@ -121,7 +121,9 @@ use vernam_rs::spdz_mpc::{
 use vernam_rs::state_validity::{
     DeterministicStateEngine, FraudProofKind, StateFraudProof, TxKind, ValidatedTx,
 };
-use vernam_rs::storage::run_prod_l1_durable_kernel_bench;
+use vernam_rs::storage::{
+    run_prod_l1_durable_kernel_bench, run_prod_l1_durable_kernel_bench_in_dir,
+};
 #[cfg(feature = "testnet-http")]
 use vernam_rs::testnet_server::{TestnetConfig, TestnetServer};
 use vernam_rs::testnet_server::{
@@ -130,7 +132,7 @@ use vernam_rs::testnet_server::{
     parse_json_u64_array,
 };
 use vernam_rs::tokenomics::{
-    DEFAULT_EXPRESS_FEE, DEFAULT_SHIELDED_FEE, EpochContribution, FeeLane, MAX_SUPPLY,
+    DEFAULT_EXPRESS_FEE, EpochContribution, FeeLane, MAX_SUPPLY,
     OneTimeAuditKey, SHARD_MAX_FEE_MULTIPLIER, ShardDynamicFeeMarket, SlashingOffense,
     TokenomicsEngine, VERN_PER_VRNM,
 };
@@ -508,6 +510,7 @@ fn cmd_validator_keys_export(args: &[String]) -> Result<(), String> {
 }
 
 /// Persist a blinded `ClientBlindedVault` deposit note atomically with `0600` permissions (M-17).
+#[allow(dead_code)]
 fn persist_blinded_deposit_note_0600(
     wallet_dir: &Path,
     note_out_override: Option<PathBuf>,
@@ -1231,7 +1234,8 @@ fn cmd_security_check() -> Result<(), String> {
 
     // Pillar 9: Offline OTS Session Delegation + O(log B) Bisection + CT RAII Zeroization
     println!("[9/10] Offline OTS Session Delegation + O(log B) Bisection + CT Zeroization");
-    let mut hot_sess = HotSessionOtsTree::from_seed([0xBBu8; 32]);
+    let mut hot_sess = HotSessionOtsTree::create_persistent(base_tmp.join("hot_sess.wal"))
+        .map_err(|e| format!("create persistent hot session WAL: {e}"))?;
     let sess_hdr = SessionDelegationHeader::new(
         chain_id,
         7,
@@ -3485,7 +3489,7 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
             let (to_id, _, _) = resolve_recipient(&to_arg)?;
 
             if w.remaining_pages() == 0 {
-                println!("OTP pad book empty — auto-replenishing 8 pages via BB84 QKD...");
+                println!("OTP pad book empty; attempting QKD pad replenishment...");
                 w.replenish_pads_via_qkd(8)
                     .map_err(|e| format!("QKD refill failed: {e}"))?;
             }
@@ -3535,101 +3539,14 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
                 .parse()
                 .map_err(|_| "invalid --amount <u64>")?;
 
-            // v3.0 OTS/Hybrid Shielded path: commit blinded ClientBlindedVault deposit note into UnsignedTx::shielded payload_hash!
+            // HIGH-06: Fail closed for OTS/Hybrid keystores on `send-private` BEFORE burning any
+            // cold OTS/USS leaf or user fee! `POST /tx/signed` does not settle SPDZ shielded notes;
+            // callers must use a shielded SPDZ wallet targeting `POST /tx/shielded`.
             if dir.join("ots_keystore.bin").exists() {
-                let recipient = parse_address_arg(&to_arg)?;
-                let pass_owned = resolve_passphrase(rest)?;
-                let pass_bytes = pass_owned.as_deref().map(str::as_bytes);
-                let fee: u64 = match get_flag(rest, "--fee") {
-                    Some(s) => s.parse().map_err(|_| "invalid --fee <u64>")?,
-                    None => DEFAULT_SHIELDED_FEE,
-                };
-                let explicit_nonce: Option<u64> = match get_flag(rest, "--nonce") {
-                    Some(s) => Some(s.parse().map_err(|_| "invalid --nonce <u64>")?),
-                    None => None,
-                };
-                let mut ks = OtsKeystoreWal::open(&dir, pass_bytes)
-                    .map_err(|e| format!("open OTS wallet: {e}"))?;
-                // Build a real ClientBlindedVault deposit note commitment so plaintext amount is NEVER sent unblinded!
-                let vault = ClientBlindedVault::open_vault(
-                    *ks.address().as_bytes(),
-                    4,
-                    52,
-                    amount as u128,
-                )
-                .map_err(|e| format!("prepare blinded vault: {e}"))?;
-                let note = vault
-                    .create_deposit_note(amount as u128)
-                    .map_err(|e| format!("create blinded deposit note: {e}"))?;
-                let mut h = Sha3_256::new();
-                h.update(b"VRNM_SHIELDED_BLINDED_NOTE_V3");
-                h.update(&note.note_id);
-                h.update(recipient.as_bytes());
-                for sh in note.amount_shares.shares() {
-                    h.update(&sh.party_id.to_le_bytes());
-                    h.update(&sh.value.to_le_bytes());
-                    h.update(&sh.mac.to_le_bytes());
-                }
-                let payload_hash = h.finalize();
-                let node_url = resolve_node_url(rest, None);
-                let rpc = WalletRpcClient::new(&node_url).map_err(|e| format!("rpc: {e}"))?;
-                let acct_json = rpc.get_account_state(&ks.address(), ks.network()).ok();
-                let min_leaf = resolve_safe_min_leaf(rest, ks.next_leaf_index(), acct_json.as_deref())?;
-                let onchain_next_nonce = acct_json.as_deref().and_then(|j| {
-                    parse_json_u64(j, "next_nonce")
-                        .or_else(|| parse_json_u64(j, "spent_leaves"))
-                        .or_else(|| parse_json_u64(j, "min_unused_leaf"))
-                });
-                let nonce = resolve_auto_nonce(
-                    Some(&dir),
-                    &ks.address(),
-                    onchain_next_nonce,
-                    explicit_nonce,
-                )?;
-                let unsigned = UnsignedTx::shielded(
-                    ks.network(),
-                    ks.address(),
-                    payload_hash,
-                    fee,
-                    nonce,
-                    0,
+                return Err(
+                    "HIGH-06: OTS/Hybrid shielded submission to POST /tx/signed is disabled to prevent burning OTS leaves and user fees without settling shielded notes; use a SPDZ shielded wallet targeting POST /tx/shielded"
+                        .to_string(),
                 );
-                // M-17: Persist blinded deposit note atomically (0600) BEFORE broadcasting so the
-                // deposit note is NEVER silently dropped and permanently lost!
-                let note_out = get_flag(rest, "--note-out").map(PathBuf::from);
-                let recip_bech32 = recipient.to_bech32m(ks.network());
-                let saved_note_path = persist_blinded_deposit_note_0600(
-                    &dir,
-                    note_out,
-                    &recip_bech32,
-                    &payload_hash,
-                    &note,
-                )?;
-                // M-17 & M-32: Wire `--hybrid` dual-auth signing in `vrnm wallet send-private`,
-                // failing closed if `uss_slots.bin` is missing (never silently downgrading to OTS!).
-                let signed = if has_flag(rest, "--hybrid") {
-                    let uss_path = require_uss_book_for_hybrid(&dir)?;
-                    let mut uss = UssWalBook::open(uss_path)
-                        .map_err(|e| format!("open USS book: {e}"))?;
-                    ks.sign_hybrid_tx_crash_safe(&unsigned, &mut uss, min_leaf)
-                        .map_err(|e| format!("sign shielded hybrid tx: {e}"))?
-                } else {
-                    ks.sign_tx_crash_safe(&unsigned, min_leaf)
-                        .map_err(|e| format!("sign shielded OTS tx: {e}"))?
-                };
-                let resp = rpc
-                    .submit_signed_tx(&signed)
-                    .map_err(|e| format!("submit signed shielded tx failed: {e}"))?;
-                println!(
-                    "Sent Shielded IT-MPC Blinded Transfer (v3.0 {:?}, amount hidden on wire, note_id={}, payload_hash={}, saved_note={}) -> {}:",
-                    signed.auth.tier(),
-                    hex_encode_bytes(&note.note_id[..8]),
-                    hex_encode_bytes(&payload_hash[..8]),
-                    saved_note_path.display(),
-                    recip_bech32,
-                );
-                println!("{resp}");
-                return Ok(());
             }
 
             let mut w = VernamWallet::open(&dir).map_err(|e| format!("open wallet: {e}"))?;
@@ -3793,11 +3710,12 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         let txs_per_wave = get_flag(args, "--txs-per-wave")
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(500);
+        let data_dir = get_flag(args, "--data-dir").map(PathBuf::from);
         println!("========================================================================");
-        println!("  VERNAM (VRNM) v5.0 - TRACK G PRODUCTION L1 DURABLE KERNEL BENCHMARK");
-        println!("  DurableKernel + SealedShardLedger + IncrementalMerkleSumTree + MANIFEST.current");
+        println!("  VERNAM (VRNM) v5.1 - TRACK G PRODUCTION L1 DURABLE KERNEL BENCHMARK");
+        println!("  DurableKernel + Per-Tx VerifiedAuth + SealedShardLedger + MANIFEST.current");
         println!("========================================================================");
-        let prod = run_prod_l1_durable_kernel_bench(waves, txs_per_wave)?;
+        let prod = run_prod_l1_durable_kernel_bench_in_dir(waves, txs_per_wave, data_dir.as_deref())?;
         println!("{}", prod.format_summary());
         if !prod.reboot_verified {
             return Err("Track G crash-reboot verification failed!".to_string());

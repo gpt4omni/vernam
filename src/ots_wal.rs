@@ -49,6 +49,8 @@ const WAL_FILENAME: &str = "ots_state.wal";
 const HWM_FILENAME: &str = "ots_hwm.bin";
 const CACHE_FILENAME: &str = "ots_tree.cache";
 const LOCK_FILENAME: &str = ".ots.lock";
+/// Non-colliding subdirectory for the Ring 2 sealed [`vernam_persist::OtsWalStore`] (`CRIT-01`).
+const NEST_OTS_WAL_DIR: &str = "nest_ots_wal";
 
 const HWM_MAGIC: &[u8; 8] = b"VRNMHW01";
 const HWM_RECORD_LEN: usize = 8 + 4 + 4 + 4 + 4 + 32; // 56 bytes
@@ -111,9 +113,12 @@ struct OtsLockGuard {
 
 impl OtsLockGuard {
     fn acquire(dir: &Path) -> Result<Self, OtsError> {
+        let existed = dir.exists();
         fs::create_dir_all(dir)?;
         #[cfg(unix)]
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        if !existed {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        }
         let path = dir.join(LOCK_FILENAME);
         let mut opts = OpenOptions::new();
         opts.read(true).write(true).create(true);
@@ -130,7 +135,8 @@ impl OtsLockGuard {
     }
 }
 
-/// Crash-safe air-gapped OTS Merkle Tree keystore with monotonic burn-before-sign WAL.
+/// Crash-safe air-gapped OTS Merkle Tree keystore with monotonic burn-before-sign WAL
+/// backed by the Ring 2 sealed [`vernam_persist::OtsWalStore`] (`CRIT-01`).
 pub struct OtsKeystoreWal {
     dir: PathBuf,
     _lock: OtsLockGuard,
@@ -141,6 +147,8 @@ pub struct OtsKeystoreWal {
     tree: OtsMerkleTree,
     wal_mac_key: [u8; 32],
     wal_file: File,
+    /// Ring 2 sealed OTS WAL minting move-only [`vernam_persist::OneTimeOtsLeaf`] tokens.
+    nest_wal: vernam_persist::OtsWalStore,
     next_leaf_index: u32,
     next_wal_seq: u32,
     /// Most recently committed `(leaf_index, tx_hash)` for idempotent crash-retry safety.
@@ -279,6 +287,19 @@ impl OtsKeystoreWal {
         sync_dir(&dir)?;
 
         let wal_mac_key = derive_wal_mac_key(&seed);
+        // Initialize Ring 2 sealed OtsWalStore in non-colliding `nest_ots_wal/` subdirectory (CRIT-01).
+        let mut nest_seed = derive_nest_ots_wal_seed(&wal_mac_key);
+        let nest_wal = vernam_persist::OtsWalStore::open(
+            dir.join(NEST_OTS_WAL_DIR),
+            network.chain_id(),
+            nest_seed,
+        )
+        .map_err(|e| {
+            zeroize_slice(&mut nest_seed);
+            OtsError::CorruptKeystore(format!("nest OtsWalStore init failed: {e:?}"))
+        })?;
+        zeroize_slice(&mut nest_seed);
+
         // Initialize companion MAC-authenticated monotonic HWM anchor atomically
         // (tmp + sync_all + rename + dir sync_all) so WAL truncation rollback fails closed.
         persist_hwm_anchor(&dir, 0, 0, &wal_mac_key)?;
@@ -296,6 +317,7 @@ impl OtsKeystoreWal {
             tree,
             wal_mac_key,
             wal_file,
+            nest_wal,
             next_leaf_index: 0,
             next_wal_seq: 0,
             last_signed: None,
@@ -441,6 +463,44 @@ impl OtsKeystoreWal {
         let wal_mac_key = *wal_mac_key_guard.as_bytes();
         drop(wal_mac_key_guard);
 
+        // Open and synchronize Ring 2 sealed OtsWalStore in `nest_ots_wal/` (CRIT-01).
+        let mut nest_seed = derive_nest_ots_wal_seed(&wal_mac_key);
+        let mut nest_wal = vernam_persist::OtsWalStore::open(
+            dir.join(NEST_OTS_WAL_DIR),
+            network.chain_id(),
+            nest_seed,
+        )
+        .map_err(|e| {
+            zeroize_slice(&mut nest_seed);
+            OtsError::CorruptKeystore(format!("nest OtsWalStore open failed: {e:?}"))
+        })?;
+        zeroize_slice(&mut nest_seed);
+
+        let nest_next = nest_wal.next_leaf_index();
+        if nest_next > (next_leaf_index as u64).saturating_add(1) {
+            return Err(OtsError::CorruptKeystore(format!(
+                "ots_state.wal rollback detected against nest_ots_wal: local next_leaf={next_leaf_index}, nest_wal={nest_next}"
+            )));
+        }
+        if nest_next > next_leaf_index as u64 {
+            // Crash strictly between nest_wal burn and ots_state.wal append: forward-heal
+            // never reusing the burned leaf!
+            let healed = u32::try_from(nest_next).map_err(|_| OtsError::TreeExhausted)?;
+            next_leaf_index = healed;
+            last_signed = None;
+            persist_hwm_anchor(&dir, next_leaf_index, next_wal_seq, &wal_mac_key)?;
+        } else {
+            while nest_wal.next_leaf_index() < next_leaf_index as u64 {
+                let _ = nest_wal
+                    .burn_leaf_and_fsync([0u8; 32], auth_tier.to_u8())
+                    .map_err(|e| {
+                        OtsError::CorruptKeystore(format!(
+                            "nest OtsWalStore forward-sync failed: {e:?}"
+                        ))
+                    })?;
+            }
+        }
+
         Ok(Self {
             dir,
             _lock: lock,
@@ -450,6 +510,7 @@ impl OtsKeystoreWal {
             tree,
             wal_mac_key,
             wal_file,
+            nest_wal,
             next_leaf_index,
             next_wal_seq,
             last_signed,
@@ -555,6 +616,16 @@ impl OtsKeystoreWal {
             return Err(OtsError::TreeExhausted);
         }
         let target_burned = min_unused_leaf - 1;
+        while self.nest_wal.next_leaf_index() < min_unused_leaf as u64 {
+            let _ = self
+                .nest_wal
+                .burn_leaf_and_fsync([0u8; 32], self.auth_tier.to_u8())
+                .map_err(|e| {
+                    OtsError::CorruptKeystore(format!(
+                        "nest OtsWalStore fast-forward failed: {e:?}"
+                    ))
+                })?;
+        }
         self.append_wal_record_fsync(WAL_OP_FAST_FORWARD, target_burned, [0u8; 32])?;
         self.next_leaf_index = min_unused_leaf;
         self.last_signed = None;
@@ -615,26 +686,26 @@ impl OtsKeystoreWal {
         // Idempotent crash-retry: if the immediately preceding WAL burn was for this EXACT
         // tier-bound signing preimage, re-deriving with deterministic `sig_rand` produces the
         // bit-identical signature (0 extra preimages revealed).
-        let leaf_index = if let Some((prev_leaf, prev_hash)) = self.last_signed
+        let sig = if let Some((prev_leaf, prev_hash)) = self.last_signed
             && ct_eq_32(&prev_hash, &wal_digest)
         {
-            prev_leaf
+            self.tree
+                .sign_leaf_raw(&self.seed, prev_leaf, tx.domain, tx.chain_id, &msg)?
         } else {
             let leaf_limit = self.leaf_limit_for_domain(tx.domain, allow_emergency);
             if self.next_leaf_index >= leaf_limit {
                 return Err(OtsError::TreeExhausted);
             }
             let leaf = self.next_leaf_index;
-            // DURABILITY FIRST: fsync WAL burn record BEFORE computing any WOTS+ chain!
+            // DURABILITY FIRST (CRIT-01): burn through Ring 2 sealed OtsWalStore to mint a
+            // move-only OneTimeOtsLeaf, then append companion WAL + HWM before signing!
+            let one_time_leaf = self.burn_nest_leaf_exact(leaf, wal_digest, AuthTier::OtsHash)?;
             self.append_wal_record_fsync(WAL_OP_SIGN_BURN, leaf, wal_digest)?;
             self.next_leaf_index = leaf.saturating_add(1);
             self.last_signed = Some((leaf, wal_digest));
-            leaf
+            self.tree
+                .sign_with_verified_leaf(&self.seed, one_time_leaf, tx.domain, tx.chain_id, &msg)?
         };
-
-        let sig = self
-            .tree
-            .sign_leaf_raw(&self.seed, leaf_index, tx.domain, tx.chain_id, &msg)?;
 
         Ok(SignedTx {
             tx: tx.clone(),
@@ -654,6 +725,13 @@ impl OtsKeystoreWal {
         uss_book: &mut UssWalBook,
         min_onchain_leaf: Option<u32>,
     ) -> Result<SignedTx, OtsError> {
+        // MED-08: Enforce pinned auth_tier (an ItUss-pinned keystore must never emit OTS signatures).
+        if self.auth_tier == AuthTier::ItUss {
+            return Err(OtsError::AuthTierDowngrade {
+                required: self.auth_tier,
+                provided: AuthTier::HybridDual,
+            });
+        }
         if tx.sender != self.address() {
             return Err(OtsError::AddressMismatch);
         }
@@ -683,19 +761,24 @@ impl OtsKeystoreWal {
         let uss_limbs = tx.to_uss_limbs_for_tier(uss_slot_id, AuthTier::HybridDual);
         let uss_sig = uss_book.sign_slot_crash_safe(uss_slot_id, &uss_limbs)?;
 
-        // Step 2: Burn OTS leaf (WAL fsync) using distinct WAL_OP_SIGN_BURN_HYBRID opcode +
-        // tier-bound digest, clearing `last_signed` so `sign_tx_crash_safe` can NEVER reuse this
-        // leaf on an untiered OtsHash preimage (closing C-02).
+        // Step 2: Burn OTS leaf via Ring 2 sealed OtsWalStore + companion WAL/HWM using distinct
+        // WAL_OP_SIGN_BURN_HYBRID opcode + tier-bound digest, clearing `last_signed` so
+        // `sign_tx_crash_safe` can NEVER reuse this leaf on an untiered OtsHash preimage (C-02).
         let hybrid_msg = tx.canonical_signing_bytes_for_tier(AuthTier::HybridDual);
         let wal_digest = wal_sign_digest(AuthTier::HybridDual, tx.domain, tx.chain_id, &hybrid_msg);
         let leaf = self.next_leaf_index;
+        let one_time_leaf = self.burn_nest_leaf_exact(leaf, wal_digest, AuthTier::HybridDual)?;
         self.append_wal_record_fsync(WAL_OP_SIGN_BURN_HYBRID, leaf, wal_digest)?;
         self.next_leaf_index = leaf.saturating_add(1);
         self.last_signed = None;
 
-        let ots_sig = self
-            .tree
-            .sign_leaf_raw(&self.seed, leaf, tx.domain, tx.chain_id, &hybrid_msg)?;
+        let ots_sig = self.tree.sign_with_verified_leaf(
+            &self.seed,
+            one_time_leaf,
+            tx.domain,
+            tx.chain_id,
+            &hybrid_msg,
+        )?;
 
         Ok(SignedTx {
             tx: tx.clone(),
@@ -758,12 +841,13 @@ impl OtsKeystoreWal {
         let msg_hash = h.finalize();
 
         let leaf = self.next_leaf_index;
+        let one_time_leaf = self.burn_nest_leaf_exact(leaf, msg_hash, self.auth_tier)?;
         self.append_wal_record_fsync(WAL_OP_SIGN_BURN, leaf, msg_hash)?;
         self.next_leaf_index = leaf.saturating_add(1);
         self.last_signed = None;
 
         self.tree
-            .sign_leaf_raw(&self.seed, leaf, domain, chain_id, msg)
+            .sign_with_verified_leaf(&self.seed, one_time_leaf, domain, chain_id, msg)
     }
 
     /// Crash-safe burn-before-sign for an arbitrary domain-separated protocol message (e.g., BFT
@@ -798,6 +882,45 @@ impl OtsKeystoreWal {
         Ok((self.public_key(), sig))
     }
 
+    /// Burn the exact target `leaf` through the Ring 2 sealed [`vernam_persist::OtsWalStore`]
+    /// (`nest_ots_wal/ots_state.wal`), advancing any skipped indices first, and return its
+    /// move-only [`vernam_persist::OneTimeOtsLeaf`] capability token (`CRIT-01`).
+    fn burn_nest_leaf_exact(
+        &mut self,
+        leaf: u32,
+        msg_digest: [u8; 32],
+        tier: AuthTier,
+    ) -> Result<vernam_persist::OneTimeOtsLeaf, OtsError> {
+        let target = leaf as u64;
+        if self.nest_wal.next_leaf_index() > target {
+            return Err(OtsError::CorruptKeystore(format!(
+                "nest OtsWalStore next_leaf {} already past target leaf {leaf} (refusing reuse)",
+                self.nest_wal.next_leaf_index()
+            )));
+        }
+        while self.nest_wal.next_leaf_index() < target {
+            let _ = self
+                .nest_wal
+                .burn_leaf_and_fsync([0u8; 32], tier.to_u8())
+                .map_err(|e| {
+                    OtsError::CorruptKeystore(format!("nest OtsWalStore skip failed: {e:?}"))
+                })?;
+        }
+        let one_time_leaf = self
+            .nest_wal
+            .burn_leaf_and_fsync(msg_digest, tier.to_u8())
+            .map_err(|e| {
+                OtsError::CorruptKeystore(format!("nest OtsWalStore burn failed: {e:?}"))
+            })?;
+        if one_time_leaf.leaf_index() != target {
+            return Err(OtsError::CorruptKeystore(format!(
+                "nest OtsWalStore minted leaf {} != expected {leaf}",
+                one_time_leaf.leaf_index()
+            )));
+        }
+        Ok(one_time_leaf)
+    }
+
     fn append_wal_record_fsync(
         &mut self,
         op: u8,
@@ -820,12 +943,16 @@ impl OtsKeystoreWal {
             let _ = self.wal_file.sync_all();
             return Err(e.into());
         }
-        let new_next_seq = seq.saturating_add(1);
+        let new_next_seq = seq.checked_add(1).ok_or(OtsError::TreeExhausted)?;
         let new_next_leaf = self.next_leaf_index.max(leaf_index.saturating_add(1));
+        // MED-08: Advance `self.next_wal_seq` and `self.next_leaf_index` IMMEDIATELY after
+        // `wal_file.sync_all()` succeeds so a subsequent HWM I/O error can NEVER leave the
+        // live handle out-of-sync and cause a duplicate WAL seq or leaf reuse on retry!
+        self.next_wal_seq = new_next_seq;
+        self.next_leaf_index = new_next_leaf;
         // Atomically advance the companion MAC-authenticated HWM anchor
         // (tmp + sync_all + rename + dir sync_all) strictly before returning to sign!
         persist_hwm_anchor(&self.dir, new_next_leaf, new_next_seq, &self.wal_mac_key)?;
-        self.next_wal_seq = new_next_seq;
         Ok(())
     }
 }
@@ -880,6 +1007,13 @@ fn derive_wal_mac_key(seed: &OtsSecretSeed) -> [u8; 32] {
     h.update(b"VRNM_OTS_WAL_MAC_KEY_V1");
     h.update(seed.sk_seed());
     h.update(seed.sk_prf());
+    h.finalize()
+}
+
+fn derive_nest_ots_wal_seed(wal_mac_key: &[u8; 32]) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(b"VRNM_NEST_OTS_WAL_SEED_V1");
+    h.update(wal_mac_key);
     h.finalize()
 }
 
@@ -1791,5 +1925,46 @@ mod tests {
             .verify_public(Network::Mainnet.chain_id(), 0)
             .expect("emergency KeyRotate verifies");
         assert_eq!(ks_restored.next_leaf_index(), 16);
+    }
+
+    #[test]
+    fn test_r8_crit01_med08_nest_ots_wal_and_ituss_tier_enforcement() {
+        let dir = TempDir::new("r8_crit01_med08");
+        let seed = OtsSecretSeed::from_master_seed(&[0x5Bu8; 32]);
+        let mut ks = OtsKeystoreWal::create_from_seed_with_kdf_and_tier(
+            dir.path(),
+            seed,
+            Network::Mainnet,
+            4,
+            AuthTier::ItUss,
+            None,
+            0,
+        )
+        .unwrap();
+        assert!(
+            dir.path().join(NEST_OTS_WAL_DIR).exists(),
+            "CRIT-01: nest_ots_wal subdirectory must exist"
+        );
+
+        let params = UssParams::full_dishonest_majority(4).unwrap();
+        let (mut uss_book, _) =
+            UssWalBook::create_offline(dir.path().join("uss.bin"), params, 2).unwrap();
+        let tx = UnsignedTx::express(
+            Network::Mainnet,
+            ks.address(),
+            VernamAddress::from_bytes([0xCDu8; 32]),
+            100,
+            1_000,
+            0,
+            0,
+        );
+        // MED-08: ItUss-pinned keystore MUST reject sign_hybrid_tx_crash_safe!
+        assert!(matches!(
+            ks.sign_hybrid_tx_crash_safe(&tx, &mut uss_book, None),
+            Err(OtsError::AuthTierDowngrade {
+                required: AuthTier::ItUss,
+                provided: AuthTier::HybridDual,
+            })
+        ));
     }
 }

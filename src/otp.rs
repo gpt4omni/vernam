@@ -19,6 +19,7 @@ use crate::field::{
     PRIME_P, fill_os_random, random_field_elem, random_nonzero_field_elem, reduce, zeroize_slice,
     zeroize_u128,
 };
+use crate::keccak::{Sha3_256, ct_eq_32, shake256};
 pub use vernam_primitives::cw_mac::{CwMacError, OneTimeCwKey};
 
 /// Fixed frame size in bytes (hides plaintext length up to `MAX_PAYLOAD_BYTES`).
@@ -30,19 +31,28 @@ pub const MAX_PAYLOAD_BYTES: usize = FRAME_BYTES - 2;
 /// Carter-Wegman MAC tag length in bytes (128-bit big-endian encoding of an F_(2^127 - 1) element).
 pub const MAC_TAG_BYTES: usize = 16;
 
-// Binary storage constants for `WalPadBook`.
-const PAD_MAGIC: &[u8; 8] = b"VRNMPAD1";
-const PAD_VERSION: u32 = 1;
-const PAD_HEADER_LEN: u64 = 24; // 8 magic + 4 version + 4 enc_key_bytes + 8 reserved
+// Binary storage constants for authenticated + encrypted `WalPadBook` v2 (`MED-10`).
+const PAD_MAGIC: &[u8; 8] = b"VRNMPAD2";
+const PAD_VERSION: u32 = 2;
+const PAD_FLAG_EXTERNAL_KEK: u32 = 0x0000_0001;
+// magic(8) + version(4) + enc_key_bytes(4) + flags(4) + reserved(4) + salt(32) + hdr_mac(32) = 88 B
+const PAD_HEADER_LEN: u64 = 88;
 const PAGE_STATE_BURNED: u8 = 0x00;
 const PAGE_STATE_ACTIVE: u8 = 0x01;
-const PAGE_META_BYTES: usize = 8 + 1 + 16 + 16; // page_id + state + mac_r + mac_s
+// page_id(8) + state(1) + enc_mac_r(16) + enc_mac_s(16) + [enc_key_ct] + slot_mac(32)
+const PAGE_SLOT_MAC_BYTES: usize = 32;
+const PAGE_META_BYTES: usize = 8 + 1 + 16 + 16 + PAGE_SLOT_MAC_BYTES;
 const MAX_SANE_ENC_KEY_BYTES: usize = 64 * 1024 * 1024;
 
-const WAL_MAGIC: &[u8; 8] = b"VRNMWAL1";
+const WAL_MAGIC: &[u8; 8] = b"VRNMWAL2";
 const WAL_HEADER_LEN: u64 = 8;
 const WAL_OP_BURN: u8 = 0xB1;
-const WAL_RECORD_LEN: usize = 1 + 8 + 8; // op + page_id + !page_id
+// op(1) + seq(8) + page_id(8) + !page_id(8) + chain_mac(32) = 57 B
+const WAL_RECORD_LEN: usize = 1 + 8 + 8 + 8 + 32;
+
+const HWM_MAGIC: &[u8; 8] = b"VRNMPHW2";
+// magic(8) + burn_count(8) + chain_tip(32) + mac(32) = 80 B
+const HWM_RECORD_LEN: usize = 8 + 8 + 32 + 32;
 
 #[cfg(test)]
 static TEST_DROP_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -337,12 +347,11 @@ pub fn carter_wegman_mac_checked(
 /// Compute a 128-bit information-theoretically secure Carter-Wegman One-Time MAC over
 /// the Mersenne prime field `F_(2^127 - 1)`.
 ///
-/// Fails closed (panics) on degenerate `reduce(r) == 0`; prefer
-/// [`carter_wegman_mac_checked`] for fallible callers.
+/// Panic-free (`MED-10`): returns `[0u8; MAC_TAG_BYTES]` if `reduce(r) == 0`; prefer
+/// [`carter_wegman_mac_checked`] for fallible callers so degenerate keys are always rejected.
 #[inline]
 pub fn carter_wegman_mac(data: &[u8], r: u128, s: u128) -> [u8; MAC_TAG_BYTES] {
-    carter_wegman_mac_checked(data, r, s)
-        .expect("carter_wegman_mac: degenerate mac_r === 0 (mod PRIME_P) rejected")
+    carter_wegman_mac_checked(data, r, s).unwrap_or([0u8; MAC_TAG_BYTES])
 }
 
 /// Constant-time verification of a Carter-Wegman MAC tag via `vernam_primitives::cw_mac::OneTimeCwKey`
@@ -426,7 +435,7 @@ pub fn seal_frame(
     let mut mac_input = [0u8; 8 + FRAME_BYTES];
     mac_input[..8].copy_from_slice(&page.page_id.to_be_bytes());
     mac_input[8..].copy_from_slice(&frame);
-    let tag = carter_wegman_mac(&mac_input, page.mac_r(), page.mac_s());
+    let tag = carter_wegman_mac_checked(&mac_input, page.mac_r(), page.mac_s())?;
     Ok((frame, tag))
 }
 
@@ -487,7 +496,13 @@ pub trait PadBook {
     fn remaining(&self) -> usize;
     fn next_page_id(&self) -> u64;
     fn is_burned(&self, page_id: u64) -> bool;
+    /// Returns `true` if `page_id` is currently available (without exposing secret key bytes).
+    fn has_unused(&self, page_id: u64) -> bool;
+    /// Returns the lowest-ID unused `page_id` (without exposing secret key bytes).
+    fn next_unused_page_id(&self) -> Option<u64>;
+    #[cfg(any(test, all(feature = "bench-sim", not(feature = "mainnet"))))]
     fn peek_unused(&self, page_id: u64) -> Option<&PadPage>;
+    #[cfg(any(test, all(feature = "bench-sim", not(feature = "mainnet"))))]
     fn peek_next(&self) -> Option<&PadPage>;
     fn pop_next(&mut self) -> Result<PadPage, OtpError>;
     fn pop_page(&mut self, page_id: u64) -> Result<PadPage, OtpError>;
@@ -572,13 +587,29 @@ impl MemPadBook {
         self.burned.contains(&page_id)
     }
 
-    /// Borrow an unused page by `page_id` without burning it (e.g., to verify a MAC before burning).
+    /// Returns `true` if `page_id` is currently available (without exposing secret key bytes).
+    #[inline]
+    pub fn has_unused(&self, page_id: u64) -> bool {
+        self.pages.contains_key(&page_id)
+    }
+
+    /// Returns the lowest-ID unused `page_id` (without exposing secret key bytes).
+    #[inline]
+    pub fn next_unused_page_id(&self) -> Option<u64> {
+        self.pages.keys().next().copied()
+    }
+
+    /// Borrow an unused page by `page_id` without burning it (gated to test/bench-sim builds;
+    /// mainnet callers MUST use `has_unused` + consuming `pop_page`, `MED-10`).
+    #[cfg(any(test, all(feature = "bench-sim", not(feature = "mainnet"))))]
     #[inline]
     pub fn peek_unused(&self, page_id: u64) -> Option<&PadPage> {
         self.pages.get(&page_id)
     }
 
-    /// Borrow the lowest-ID unused page without burning it.
+    /// Borrow the lowest-ID unused page without burning it (gated to test/bench-sim builds;
+    /// mainnet callers MUST use `next_unused_page_id` + consuming `pop_next`, `MED-10`).
+    #[cfg(any(test, all(feature = "bench-sim", not(feature = "mainnet"))))]
     #[inline]
     pub fn peek_next(&self) -> Option<&PadPage> {
         self.pages.values().next()
@@ -674,9 +705,17 @@ impl PadBook for MemPadBook {
     fn is_burned(&self, page_id: u64) -> bool {
         self.is_burned(page_id)
     }
+    fn has_unused(&self, page_id: u64) -> bool {
+        self.has_unused(page_id)
+    }
+    fn next_unused_page_id(&self) -> Option<u64> {
+        self.next_unused_page_id()
+    }
+    #[cfg(any(test, all(feature = "bench-sim", not(feature = "mainnet"))))]
     fn peek_unused(&self, page_id: u64) -> Option<&PadPage> {
         self.peek_unused(page_id)
     }
+    #[cfg(any(test, all(feature = "bench-sim", not(feature = "mainnet"))))]
     fn peek_next(&self) -> Option<&PadPage> {
         self.peek_next()
     }
@@ -694,24 +733,198 @@ impl PadBook for MemPadBook {
     }
 }
 
-/// Crash-safe, disk-backed one-time pad book with an append-only Write-Ahead Log (`*.wal`).
+fn derive_wal_book_keys(salt: &[u8; 32], kek: Option<&[u8; 32]>) -> ([u8; 32], [u8; 32]) {
+    let mut he = Sha3_256::new();
+    he.update(b"VRNM_PAD_BOOK_ENC_V2");
+    he.update(salt);
+    if let Some(k) = kek {
+        he.update(&[1u8]);
+        he.update(k);
+    } else {
+        he.update(&[0u8]);
+    }
+    let enc_key = he.finalize();
+
+    let mut hm = Sha3_256::new();
+    hm.update(b"VRNM_PAD_BOOK_MAC_V2");
+    hm.update(salt);
+    if let Some(k) = kek {
+        hm.update(&[1u8]);
+        hm.update(k);
+    } else {
+        hm.update(&[0u8]);
+    }
+    let mac_key = hm.finalize();
+    (enc_key, mac_key)
+}
+
+fn pad_header_mac(mac_key: &[u8; 32], hdr_prefix: &[u8]) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(b"VRNM_PAD_HDR_V2");
+    h.update(mac_key);
+    h.update(hdr_prefix);
+    h.finalize()
+}
+
+fn pad_slot_xor_stream(
+    slot_enc_key: &[u8; 32],
+    page_id: u64,
+    slot_idx: u64,
+    buf: &mut [u8],
+) {
+    let mut seed = [0u8; 20 + 32 + 8 + 8];
+    seed[..20].copy_from_slice(b"VRNM_PAD_SLOT_KS_V2!");
+    seed[20..52].copy_from_slice(slot_enc_key);
+    seed[52..60].copy_from_slice(&page_id.to_be_bytes());
+    seed[60..68].copy_from_slice(&slot_idx.to_be_bytes());
+    let mut ks = vec![0u8; buf.len()];
+    shake256(&seed, &mut ks);
+    for (b, &k) in buf.iter_mut().zip(ks.iter()) {
+        *b ^= k;
+    }
+    zeroize_slice(&mut seed);
+    zeroize_slice(&mut ks);
+}
+
+fn pad_slot_mac(
+    mac_key: &[u8; 32],
+    page_id: u64,
+    slot_idx: u64,
+    state: u8,
+    ct: &[u8],
+) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(b"VRNM_PAD_SLOT_MAC_V2");
+    h.update(mac_key);
+    h.update(&page_id.to_be_bytes());
+    h.update(&slot_idx.to_be_bytes());
+    h.update(&[state]);
+    h.update(ct);
+    h.finalize()
+}
+
+fn pad_wal_genesis_tip(mac_key: &[u8; 32], salt: &[u8; 32]) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(b"VRNM_PAD_WAL_GENESIS_V2");
+    h.update(mac_key);
+    h.update(salt);
+    h.finalize()
+}
+
+fn pad_wal_chain_mac(
+    mac_key: &[u8; 32],
+    prev_tip: &[u8; 32],
+    op: u8,
+    seq: u64,
+    page_id: u64,
+    page_id_inv: u64,
+) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(b"VRNM_PAD_WAL_CHAIN_V2");
+    h.update(mac_key);
+    h.update(prev_tip);
+    h.update(&[op]);
+    h.update(&seq.to_be_bytes());
+    h.update(&page_id.to_be_bytes());
+    h.update(&page_id_inv.to_be_bytes());
+    h.finalize()
+}
+
+fn pad_hwm_mac(mac_key: &[u8; 32], burn_count: u64, chain_tip: &[u8; 32]) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(b"VRNM_PAD_HWM_V2");
+    h.update(mac_key);
+    h.update(&burn_count.to_be_bytes());
+    h.update(chain_tip);
+    h.finalize()
+}
+
+fn persist_pad_hwm(
+    hwm_path: &Path,
+    burn_count: u64,
+    chain_tip: &[u8; 32],
+    mac_key: &[u8; 32],
+) -> Result<(), OtpError> {
+    let mut buf = [0u8; HWM_RECORD_LEN];
+    buf[0..8].copy_from_slice(HWM_MAGIC);
+    buf[8..16].copy_from_slice(&burn_count.to_be_bytes());
+    buf[16..48].copy_from_slice(chain_tip);
+    let mac = pad_hwm_mac(mac_key, burn_count, chain_tip);
+    buf[48..80].copy_from_slice(&mac);
+
+    let mut rand_suffix = [0u8; 8];
+    fill_os_random(&mut rand_suffix);
+    let mut tmp_os = hwm_path.as_os_str().to_os_string();
+    tmp_os.push(format!(".tmp.{:016x}", u64::from_le_bytes(rand_suffix)));
+    let tmp_path = PathBuf::from(tmp_os);
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let res = opts
+        .open(&tmp_path)
+        .and_then(|mut f| {
+            f.write_all(&buf)?;
+            f.sync_all()
+        })
+        .and_then(|_| fs::rename(&tmp_path, hwm_path));
+    zeroize_slice(&mut buf);
+    if let Err(e) = res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e.into());
+    }
+    sync_parent_dir(hwm_path)?;
+    Ok(())
+}
+
+fn read_and_verify_pad_hwm(
+    hwm_path: &Path,
+    mac_key: &[u8; 32],
+) -> Result<(u64, [u8; 32]), OtpError> {
+    let raw = fs::read(hwm_path)?;
+    if raw.len() != HWM_RECORD_LEN || &raw[0..8] != HWM_MAGIC {
+        return Err(OtpError::CorruptStorage(
+            "corrupted pad book HWM anchor header or length".into(),
+        ));
+    }
+    let burn_count = u64::from_be_bytes(raw[8..16].try_into().unwrap());
+    let mut chain_tip = [0u8; 32];
+    chain_tip.copy_from_slice(&raw[16..48]);
+    let mut stored_mac = [0u8; 32];
+    stored_mac.copy_from_slice(&raw[48..80]);
+    let expected = pad_hwm_mac(mac_key, burn_count, &chain_tip);
+    if !ct_eq_32(&stored_mac, &expected) {
+        return Err(OtpError::CorruptStorage(
+            "pad book HWM anchor MAC verification failed".into(),
+        ));
+    }
+    Ok((burn_count, chain_tip))
+}
+
+/// Crash-safe, disk-backed one-time pad book with authenticated + encrypted slots, a
+/// MAC-chained append-only Write-Ahead Log (`*.wal`), and a companion atomic HWM anchor
+/// (`*.hwm`) (`MED-10`).
 ///
 /// # Durability & Zero Two-Time-Pad Guarantee
 /// Before ANY popped page is returned to the caller (or any burn completes):
-/// 1. A `BURN(page_id)` record is appended to `<path>.wal` and `File::sync_all()` (`fsync`) is called.
-/// 2. The page's `state`, `mac_r`, `mac_s`, and `enc_key` bytes in `<path>` are overwritten in place
-///    with zeros and `File::sync_all()` (`fsync`) is called.
+/// 1. A MAC-chained `BURN(seq, page_id)` record is appended to `<path>.wal` and `fsync`ed,
+///    and `<path>.hwm` is atomically advanced (`tmp -> fsync -> rename -> dir fsync`).
+/// 2. The page's `state`, encrypted `mac_r`/`mac_s`/`enc_key`, and `slot_mac` bytes in `<path>`
+///    are overwritten in place with zeros and `File::sync_all()` (`fsync`) is called.
 /// 3. Only then is the page removed from RAM and returned/dropped.
-///
-/// On recovery (`WalPadBook::open`), the WAL is replayed first; any page marked burned in the WAL
-/// whose disk slot was not yet wiped (due to a crash between step 1 and step 2) is immediately
-/// zeroed on disk and `fsync`ed before the book becomes usable.
 pub struct WalPadBook {
     data_path: PathBuf,
     wal_path: PathBuf,
+    hwm_path: PathBuf,
     data_file: File,
     wal_file: File,
     enc_key_bytes: usize,
+    slot_enc_key: [u8; 32],
+    auth_mac_key: [u8; 32],
+    book_salt: [u8; 32],
+    wal_seq: u64,
+    wal_chain_tip: [u8; 32],
     pages: BTreeMap<u64, PadPage>,
     slot_map: BTreeMap<u64, u64>, // page_id -> record slot index in data_file
     burned: BTreeSet<u64>,
@@ -719,11 +932,27 @@ pub struct WalPadBook {
     next_id: u64,
 }
 
+impl Drop for WalPadBook {
+    fn drop(&mut self) {
+        zeroize_slice(&mut self.slot_enc_key);
+        zeroize_slice(&mut self.auth_mac_key);
+        zeroize_slice(&mut self.book_salt);
+        zeroize_slice(&mut self.wal_chain_tip);
+    }
+}
+
 impl WalPadBook {
     /// Compute the companion WAL path (`<path>.wal`) for a given pad data file path.
     pub fn wal_path_for(path: &Path) -> PathBuf {
         let mut os = path.as_os_str().to_os_string();
         os.push(".wal");
+        PathBuf::from(os)
+    }
+
+    /// Compute the companion MAC-authenticated HWM anchor path (`<path>.hwm`).
+    pub fn hwm_path_for(path: &Path) -> PathBuf {
+        let mut os = path.as_os_str().to_os_string();
+        os.push(".hwm");
         PathBuf::from(os)
     }
 
@@ -739,11 +968,40 @@ impl WalPadBook {
         &self.wal_path
     }
 
-    /// Create (or re-initialize) a crash-safe `WalPadBook` on disk with `initial_pages`.
+    /// Path to the companion MAC-authenticated HWM anchor file.
+    #[inline]
+    pub fn hwm_path(&self) -> &Path {
+        &self.hwm_path
+    }
+
+    /// Create a crash-safe authenticated + encrypted `WalPadBook` protected by an external
+    /// 32-byte Key Encryption Key (`kek`) with mandatory companion HWM anchor (`MED-10`).
+    pub fn create_encrypted(
+        path: impl AsRef<Path>,
+        enc_key_bytes: usize,
+        initial_pages: Vec<PadPage>,
+        kek: &[u8; 32],
+    ) -> Result<Self, OtpError> {
+        Self::create_inner(path, enc_key_bytes, initial_pages, Some(kek))
+    }
+
+    /// Create a crash-safe `WalPadBook` on disk with `initial_pages`.
+    ///
+    /// Slots are encrypted and MAC-authenticated on disk using a per-book key; for production
+    /// deployments with an external KMS/passphrase KEK, prefer [`Self::create_encrypted`].
     pub fn create(
         path: impl AsRef<Path>,
         enc_key_bytes: usize,
         initial_pages: Vec<PadPage>,
+    ) -> Result<Self, OtpError> {
+        Self::create_inner(path, enc_key_bytes, initial_pages, None)
+    }
+
+    fn create_inner(
+        path: impl AsRef<Path>,
+        enc_key_bytes: usize,
+        initial_pages: Vec<PadPage>,
+        kek: Option<&[u8; 32]>,
     ) -> Result<Self, OtpError> {
         if enc_key_bytes > MAX_SANE_ENC_KEY_BYTES {
             return Err(OtpError::CorruptStorage(format!(
@@ -753,6 +1011,7 @@ impl WalPadBook {
 
         let data_path = path.as_ref().to_path_buf();
         let wal_path = Self::wal_path_for(&data_path);
+        let hwm_path = Self::hwm_path_for(&data_path);
 
         if let Some(parent) = data_path.parent()
             && !parent.as_os_str().is_empty()
@@ -790,17 +1049,30 @@ impl WalPadBook {
         wal_file.set_len(0)?;
         wal_file.seek(SeekFrom::Start(0))?;
 
-        // Write fixed 24-byte data header.
+        let mut book_salt = [0u8; 32];
+        fill_os_random(&mut book_salt);
+        let (slot_enc_key, auth_mac_key) = derive_wal_book_keys(&book_salt, kek);
+        let flags = if kek.is_some() { PAD_FLAG_EXTERNAL_KEK } else { 0 };
+
+        // Write authenticated 88-byte v2 data header.
         let mut header = [0u8; PAD_HEADER_LEN as usize];
         header[0..8].copy_from_slice(PAD_MAGIC);
         header[8..12].copy_from_slice(&PAD_VERSION.to_be_bytes());
         header[12..16].copy_from_slice(&(enc_key_bytes as u32).to_be_bytes());
+        header[16..20].copy_from_slice(&flags.to_be_bytes());
+        header[20..24].copy_from_slice(&0u32.to_be_bytes());
+        header[24..56].copy_from_slice(&book_salt);
+        let hdr_mac = pad_header_mac(&auth_mac_key, &header[0..56]);
+        header[56..88].copy_from_slice(&hdr_mac);
         data_file.write_all(&header)?;
         data_file.sync_all()?;
 
-        // Write 8-byte WAL header.
+        // Write 8-byte v2 WAL header.
         wal_file.write_all(WAL_MAGIC)?;
         wal_file.sync_all()?;
+
+        let wal_chain_tip = pad_wal_genesis_tip(&auth_mac_key, &book_salt);
+        persist_pad_hwm(&hwm_path, 0, &wal_chain_tip, &auth_mac_key)?;
 
         // Persist directory entries for newly created pad & WAL files on Unix.
         sync_parent_dir(&data_path)?;
@@ -808,9 +1080,15 @@ impl WalPadBook {
         let mut book = Self {
             data_path,
             wal_path,
+            hwm_path,
             data_file,
             wal_file,
             enc_key_bytes,
+            slot_enc_key,
+            auth_mac_key,
+            book_salt,
+            wal_seq: 0,
+            wal_chain_tip,
             pages: BTreeMap::new(),
             slot_map: BTreeMap::new(),
             burned: BTreeSet::new(),
@@ -842,13 +1120,29 @@ impl WalPadBook {
         Ok((book_a, book_b))
     }
 
+    /// Open and crash-recover a KEK-encrypted `WalPadBook`, strictly requiring the companion
+    /// MAC-authenticated `<path>.hwm` anchor to exist and verifying every slot/WAL MAC (`MED-10`).
+    pub fn open_encrypted(path: impl AsRef<Path>, kek: &[u8; 32]) -> Result<Self, OtpError> {
+        Self::open_inner(path, Some(kek), true)
+    }
+
     /// Open and crash-recover an existing `WalPadBook` from disk.
     ///
-    /// Replays `<path>.wal`, burns and overwrites with zeros any page whose WAL burn record
-    /// was committed prior to an unclean shutdown, and truncates incomplete trailing records.
+    /// Verifies header MAC, replays MAC-chained `<path>.wal`, checks companion `<path>.hwm`
+    /// anchor (failing closed on rollback/truncation), verifies per-slot MACs, decrypts active
+    /// slots, wipes any WAL-burned slots, and truncates only incomplete trailing bytes.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, OtpError> {
+        Self::open_inner(path, None, false)
+    }
+
+    fn open_inner(
+        path: impl AsRef<Path>,
+        kek: Option<&[u8; 32]>,
+        require_hwm_file: bool,
+    ) -> Result<Self, OtpError> {
         let data_path = path.as_ref().to_path_buf();
         let wal_path = Self::wal_path_for(&data_path);
+        let hwm_path = Self::hwm_path_for(&data_path);
 
         let mut data_file = open_secret_file(&data_path, false)?;
         // Acquire kernel-managed exclusive advisory lock to prevent concurrent two-time-pad (H-09).
@@ -865,7 +1159,7 @@ impl WalPadBook {
             ));
         }
 
-        // Read & validate header.
+        // Read & authenticate 88-byte v2 header.
         let mut header = [0u8; PAD_HEADER_LEN as usize];
         data_file.seek(SeekFrom::Start(0))?;
         data_file.read_exact(&mut header)?;
@@ -885,15 +1179,52 @@ impl WalPadBook {
                 "invalid enc_key_bytes {enc_key_bytes}"
             )));
         }
+        let flags = u32::from_be_bytes([header[16], header[17], header[18], header[19]]);
+        let uses_external_kek = (flags & PAD_FLAG_EXTERNAL_KEK) != 0;
+        if uses_external_kek && kek.is_none() {
+            return Err(OtpError::CorruptStorage(
+                "external KEK required to open encrypted pad book".into(),
+            ));
+        }
+        if !uses_external_kek && kek.is_some() {
+            return Err(OtpError::CorruptStorage(
+                "unexpected external KEK for non-KEK pad book".into(),
+            ));
+        }
+        let mut book_salt = [0u8; 32];
+        book_salt.copy_from_slice(&header[24..56]);
+        let mut stored_hdr_mac = [0u8; 32];
+        stored_hdr_mac.copy_from_slice(&header[56..88]);
+
+        let (mut slot_enc_key, mut auth_mac_key) = derive_wal_book_keys(&book_salt, kek);
+        let expected_hdr_mac = pad_header_mac(&auth_mac_key, &header[0..56]);
+        if !ct_eq_32(&stored_hdr_mac, &expected_hdr_mac) {
+            zeroize_slice(&mut slot_enc_key);
+            zeroize_slice(&mut auth_mac_key);
+            return Err(OtpError::CorruptStorage(
+                "pad file header MAC verification failed (wrong KEK or corrupted header)".into(),
+            ));
+        }
 
         let record_size = Self::record_size_for(enc_key_bytes);
         let body_len = data_len - PAD_HEADER_LEN;
         let total_slots = body_len / record_size as u64;
         let valid_len = PAD_HEADER_LEN + total_slots * record_size as u64;
 
-        // M-01: Open, lock, and replay `<path>.wal` FIRST (before truncating or scanning
-        // `data_file` slots) so a torn multi-page wipe of a WAL-committed burned slot never
-        // bricks the pad book by failing `mac_r != 0` validation!
+        // Read companion HWM anchor BEFORE WAL replay so truncation/rollback fails closed!
+        let hwm_state = if hwm_path.exists() {
+            Some(read_and_verify_pad_hwm(&hwm_path, &auth_mac_key)?)
+        } else if require_hwm_file {
+            zeroize_slice(&mut slot_enc_key);
+            zeroize_slice(&mut auth_mac_key);
+            return Err(OtpError::CorruptStorage(
+                "missing companion pad book HWM anchor (refusing WAL rollback risk)".into(),
+            ));
+        } else {
+            None
+        };
+
+        // M-01: Open, lock, and replay MAC-chained `<path>.wal` FIRST before scanning data slots.
         let mut wal_file = match open_secret_file(&wal_path, false) {
             Ok(f) => {
                 f.try_lock().map_err(|_| {
@@ -905,7 +1236,9 @@ impl WalPadBook {
                 f
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                if total_slots > 0 {
+                if total_slots > 0 || hwm_state.is_some() {
+                    zeroize_slice(&mut slot_enc_key);
+                    zeroize_slice(&mut auth_mac_key);
                     return Err(OtpError::CorruptStorage(
                         "companion WAL file missing for non-empty pad book (refusing to risk pad reuse)"
                             .into(),
@@ -923,14 +1256,22 @@ impl WalPadBook {
                 sync_parent_dir(&wal_path)?;
                 f
             }
-            Err(e) => return Err(e.into()),
+            Err(e) => {
+                zeroize_slice(&mut slot_enc_key);
+                zeroize_slice(&mut auth_mac_key);
+                return Err(e.into());
+            }
         };
 
         let wal_len = wal_file.metadata()?.len();
         let mut wal_burned = BTreeSet::new();
+        let mut wal_seq: u64 = 0;
+        let mut wal_chain_tip = pad_wal_genesis_tip(&auth_mac_key, &book_salt);
 
         if wal_len == 0 {
-            if total_slots > 0 {
+            if total_slots > 0 || hwm_state.is_some() {
+                zeroize_slice(&mut slot_enc_key);
+                zeroize_slice(&mut auth_mac_key);
                 return Err(OtpError::CorruptStorage(
                     "companion WAL file is empty for non-empty pad book".into(),
                 ));
@@ -939,6 +1280,8 @@ impl WalPadBook {
             wal_file.sync_all()?;
         } else {
             if wal_len < WAL_HEADER_LEN {
+                zeroize_slice(&mut slot_enc_key);
+                zeroize_slice(&mut auth_mac_key);
                 return Err(OtpError::CorruptStorage(
                     "WAL file shorter than magic header".into(),
                 ));
@@ -947,6 +1290,8 @@ impl WalPadBook {
             wal_file.seek(SeekFrom::Start(0))?;
             wal_file.read_exact(&mut wal_hdr)?;
             if &wal_hdr != WAL_MAGIC {
+                zeroize_slice(&mut slot_enc_key);
+                zeroize_slice(&mut auth_mac_key);
                 return Err(OtpError::CorruptStorage("invalid WAL magic header".into()));
             }
 
@@ -958,16 +1303,29 @@ impl WalPadBook {
             for i in 0..num_wal_recs {
                 wal_file.read_exact(&mut wal_rec)?;
                 let op = wal_rec[0];
-                let pid = u64::from_be_bytes(wal_rec[1..9].try_into().unwrap());
-                let pid_inv = u64::from_be_bytes(wal_rec[9..17].try_into().unwrap());
-                if op == WAL_OP_BURN && pid_inv == !pid {
+                let seq = u64::from_be_bytes(wal_rec[1..9].try_into().unwrap());
+                let pid = u64::from_be_bytes(wal_rec[9..17].try_into().unwrap());
+                let pid_inv = u64::from_be_bytes(wal_rec[17..25].try_into().unwrap());
+                let mut rec_mac = [0u8; 32];
+                rec_mac.copy_from_slice(&wal_rec[25..57]);
+                let expected_mac =
+                    pad_wal_chain_mac(&auth_mac_key, &wal_chain_tip, op, seq, pid, pid_inv);
+                if op == WAL_OP_BURN
+                    && seq == wal_seq
+                    && pid_inv == !pid
+                    && ct_eq_32(&rec_mac, &expected_mac)
+                {
                     wal_burned.insert(pid);
+                    wal_chain_tip = expected_mac;
+                    wal_seq = wal_seq.saturating_add(1);
                     valid_wal_end = WAL_HEADER_LEN + (i + 1) * WAL_RECORD_LEN as u64;
                 } else {
+                    zeroize_slice(&mut slot_enc_key);
+                    zeroize_slice(&mut auth_mac_key);
                     // Fail closed on ANY corrupted full-length WAL record; silently truncating
                     // a full record could un-burn a spent pad page and cause a two-time-pad.
                     return Err(OtpError::CorruptStorage(format!(
-                        "corrupt full-length WAL record at index {i} of {num_wal_recs}"
+                        "corrupt or unauthenticated WAL record at index {i} of {num_wal_recs}"
                     )));
                 }
             }
@@ -977,6 +1335,22 @@ impl WalPadBook {
                 wal_file.set_len(valid_wal_end)?;
                 wal_file.sync_all()?;
             }
+        }
+
+        // Cross-check replayed WAL chain against companion authenticated HWM anchor (MED-10).
+        if let Some((hwm_burns, hwm_tip)) = hwm_state {
+            if wal_seq < hwm_burns || (wal_seq == hwm_burns && !ct_eq_32(&wal_chain_tip, &hwm_tip)) {
+                zeroize_slice(&mut slot_enc_key);
+                zeroize_slice(&mut auth_mac_key);
+                return Err(OtpError::CorruptStorage(format!(
+                    "pad WAL truncation/rollback detected: WAL seq={wal_seq} lags authenticated HWM anchor burns={hwm_burns}"
+                )));
+            }
+            if wal_seq > hwm_burns {
+                persist_pad_hwm(&hwm_path, wal_seq, &wal_chain_tip, &auth_mac_key)?;
+            }
+        } else {
+            persist_pad_hwm(&hwm_path, wal_seq, &wal_chain_tip, &auth_mac_key)?;
         }
 
         let mut needs_data_sync = false;
@@ -992,7 +1366,7 @@ impl WalPadBook {
             needs_data_sync = true;
         }
 
-        // Read all page slots from the data file.
+        // Read, authenticate, and decrypt all page slots from the data file.
         let mut pages = BTreeMap::new();
         let mut slot_map = BTreeMap::new();
         let mut burned = BTreeSet::new();
@@ -1006,6 +1380,7 @@ impl WalPadBook {
         }
         let mut rec_guard = ZeroizeBuf(vec![0u8; record_size]);
         let mut slots_needing_wipe: Vec<u64> = Vec::new();
+        let ct_len = 16 + 16 + enc_key_bytes;
 
         data_file.seek(SeekFrom::Start(PAD_HEADER_LEN))?;
         for slot_idx in 0..total_slots {
@@ -1019,7 +1394,7 @@ impl WalPadBook {
             }
 
             // M-01: If `page_id` is already committed as burned in `wal_file`, skip active
-            // key/state validation (which could fail due to a torn cross-page zero-wipe crash)
+            // key/MAC validation (which could fail due to a torn cross-page zero-wipe crash)
             // and finish zero-wiping the slot on disk.
             if wal_burned.contains(&page_id) {
                 if burned.contains(&page_id) || pages.contains_key(&page_id) {
@@ -1042,7 +1417,7 @@ impl WalPadBook {
                         )));
                     }
                     burned.insert(page_id);
-                    // Defense-in-depth: if any key byte in a burned slot is non-zero, wipe it.
+                    // Defense-in-depth: if any key/MAC byte in a burned slot is non-zero, wipe it.
                     if rec_buf[9..].iter().any(|&b| b != 0) {
                         slots_needing_wipe.push(slot_idx);
                     }
@@ -1053,14 +1428,26 @@ impl WalPadBook {
                             "duplicate page_id {page_id} in pad file"
                         )));
                     }
-                    let mac_r = u128::from_be_bytes(rec_buf[9..25].try_into().unwrap());
-                    let mac_s = u128::from_be_bytes(rec_buf[25..41].try_into().unwrap());
+                    let ct = &rec_buf[9..9 + ct_len];
+                    let mut stored_slot_mac = [0u8; PAGE_SLOT_MAC_BYTES];
+                    stored_slot_mac.copy_from_slice(&rec_buf[9 + ct_len..9 + ct_len + PAGE_SLOT_MAC_BYTES]);
+                    let expected_slot_mac =
+                        pad_slot_mac(&auth_mac_key, page_id, slot_idx, state, ct);
+                    if !ct_eq_32(&stored_slot_mac, &expected_slot_mac) {
+                        return Err(OtpError::CorruptStorage(format!(
+                            "slot MAC authentication failed at slot {slot_idx}"
+                        )));
+                    }
+                    let mut pt = ZeroizeBuf(ct.to_vec());
+                    pad_slot_xor_stream(&slot_enc_key, page_id, slot_idx, &mut pt.0);
+                    let mac_r = u128::from_be_bytes(pt.0[0..16].try_into().unwrap());
+                    let mac_s = u128::from_be_bytes(pt.0[16..32].try_into().unwrap());
                     if mac_r == 0 || mac_r >= PRIME_P || mac_s >= PRIME_P {
                         return Err(OtpError::CorruptStorage(format!(
                             "degenerate or non-canonical MAC key scalar at slot {slot_idx}"
                         )));
                     }
-                    let enc_key = rec_buf[41..41 + enc_key_bytes].to_vec();
+                    let enc_key = pt.0[32..32 + enc_key_bytes].to_vec();
                     let page = PadPage::from_raw_checked(page_id, enc_key, mac_r, mac_s)?;
                     pages.insert(page_id, page);
                     slot_map.insert(page_id, slot_idx);
@@ -1090,7 +1477,7 @@ impl WalPadBook {
         }
 
         if !slots_needing_wipe.is_empty() {
-            let zeros = vec![0u8; 1 + 16 + 16 + enc_key_bytes];
+            let zeros = vec![0u8; 1 + 16 + 16 + enc_key_bytes + PAGE_SLOT_MAC_BYTES];
             for slot_idx in slots_needing_wipe {
                 let offset = Self::slot_wipe_offset(slot_idx, record_size)?;
                 data_file.seek(SeekFrom::Start(offset))?;
@@ -1106,9 +1493,15 @@ impl WalPadBook {
         Ok(Self {
             data_path,
             wal_path,
+            hwm_path,
             data_file,
             wal_file,
             enc_key_bytes,
+            slot_enc_key,
+            auth_mac_key,
+            book_salt,
+            wal_seq,
+            wal_chain_tip,
             pages,
             slot_map,
             burned,
@@ -1127,18 +1520,31 @@ impl WalPadBook {
         let rec_off = slot_idx
             .checked_mul(record_size as u64)
             .and_then(|v| PAD_HEADER_LEN.checked_add(v))
-            .and_then(|v| v.checked_add(8)) // skip 8-byte page_id; overwrite state + mac_r + mac_s + enc_key
+            .and_then(|v| v.checked_add(8)) // skip 8-byte page_id; overwrite state + ct + slot_mac
             .ok_or_else(|| OtpError::CorruptStorage("slot offset overflow".into()))?;
         Ok(rec_off)
     }
 
-    /// Step 1: Append BURN record to WAL and `fsync` BEFORE touching data file or returning page.
-    /// Truncates back to `pre_len` on partial write / `sync_all` failure (closing M-15).
+    /// Step 1: Append MAC-chained BURN record to WAL, `fsync`, and advance companion HWM anchor
+    /// BEFORE touching data file or returning page (closing M-15 & MED-10).
     fn append_wal_burn(&mut self, page_id: u64) -> Result<(), OtpError> {
+        let seq = self.wal_seq;
+        let page_id_inv = !page_id;
+        let rec_mac = pad_wal_chain_mac(
+            &self.auth_mac_key,
+            &self.wal_chain_tip,
+            WAL_OP_BURN,
+            seq,
+            page_id,
+            page_id_inv,
+        );
         let mut wal_rec = [0u8; WAL_RECORD_LEN];
         wal_rec[0] = WAL_OP_BURN;
-        wal_rec[1..9].copy_from_slice(&page_id.to_be_bytes());
-        wal_rec[9..17].copy_from_slice(&(!page_id).to_be_bytes());
+        wal_rec[1..9].copy_from_slice(&seq.to_be_bytes());
+        wal_rec[9..17].copy_from_slice(&page_id.to_be_bytes());
+        wal_rec[17..25].copy_from_slice(&page_id_inv.to_be_bytes());
+        wal_rec[25..57].copy_from_slice(&rec_mac);
+
         let pre_len = self.wal_file.metadata()?.len();
         let write_res = (|| -> io::Result<()> {
             self.wal_file.seek(SeekFrom::Start(pre_len))?;
@@ -1146,19 +1552,28 @@ impl WalPadBook {
             self.wal_file.sync_all()?;
             Ok(())
         })();
+        zeroize_slice(&mut wal_rec);
         if let Err(err) = write_res {
             let _ = self.wal_file.set_len(pre_len);
             let _ = self.wal_file.sync_all();
             return Err(err.into());
         }
+        let next_seq = seq
+            .checked_add(1)
+            .ok_or_else(|| OtpError::CorruptStorage("pad WAL sequence overflow".into()))?;
+        // Advance live handle seq & chain tip immediately upon WAL fsync so an HWM error
+        // can never cause a duplicate seq or broken MAC chain on retry.
+        self.wal_seq = next_seq;
+        self.wal_chain_tip = rec_mac;
+        persist_pad_hwm(&self.hwm_path, next_seq, &rec_mac, &self.auth_mac_key)?;
         Ok(())
     }
 
-    /// Step 2: Overwrite state, `mac_r`, `mac_s`, and `enc_key` bytes on disk with zeros + `fsync`.
+    /// Step 2: Overwrite state, encrypted key/MAC bytes, and `slot_mac` on disk with zeros + `fsync`.
     fn wipe_disk_slot(&mut self, slot_idx: u64) -> Result<(), OtpError> {
         let record_size = Self::record_size_for(self.enc_key_bytes);
         let wipe_offset = Self::slot_wipe_offset(slot_idx, record_size)?;
-        let zeros = vec![0u8; 1 + 16 + 16 + self.enc_key_bytes];
+        let zeros = vec![0u8; 1 + 16 + 16 + self.enc_key_bytes + PAGE_SLOT_MAC_BYTES];
         self.data_file.seek(SeekFrom::Start(wipe_offset))?;
         self.data_file.write_all(&zeros)?;
         self.data_file.sync_all()?;
@@ -1189,19 +1604,35 @@ impl WalPadBook {
         self.burned.contains(&page_id)
     }
 
-    /// Borrow an unused page by `page_id` without burning it.
+    /// Returns `true` if `page_id` is currently available (without exposing secret key bytes).
+    #[inline]
+    pub fn has_unused(&self, page_id: u64) -> bool {
+        self.pages.contains_key(&page_id)
+    }
+
+    /// Returns the lowest-ID unused `page_id` (without exposing secret key bytes).
+    #[inline]
+    pub fn next_unused_page_id(&self) -> Option<u64> {
+        self.pages.keys().next().copied()
+    }
+
+    /// Borrow an unused page by `page_id` without burning it (gated to test/bench-sim builds;
+    /// mainnet callers MUST use `has_unused` + consuming `pop_page`, `MED-10`).
+    #[cfg(any(test, all(feature = "bench-sim", not(feature = "mainnet"))))]
     #[inline]
     pub fn peek_unused(&self, page_id: u64) -> Option<&PadPage> {
         self.pages.get(&page_id)
     }
 
-    /// Borrow the lowest-ID unused page without burning it.
+    /// Borrow the lowest-ID unused page without burning it (gated to test/bench-sim builds;
+    /// mainnet callers MUST use `next_unused_page_id` + consuming `pop_next`, `MED-10`).
+    #[cfg(any(test, all(feature = "bench-sim", not(feature = "mainnet"))))]
     #[inline]
     pub fn peek_next(&self) -> Option<&PadPage> {
         self.pages.values().next()
     }
 
-    /// Crash-safely burn (WAL + disk zero-overwrite + fsync) and return the lowest-ID unused page.
+    /// Crash-safely burn (WAL + HWM + disk zero-overwrite + fsync) and return the lowest-ID unused page.
     pub fn pop_next(&mut self) -> Result<PadPage, OtpError> {
         let Some(&page_id) = self.pages.keys().next() else {
             return Err(OtpError::PadExhausted);
@@ -1209,7 +1640,7 @@ impl WalPadBook {
         self.pop_page(page_id)
     }
 
-    /// Crash-safely burn (WAL + disk zero-overwrite + fsync) and return a specific unused page.
+    /// Crash-safely burn (WAL + HWM + disk zero-overwrite + fsync) and return a specific unused page.
     pub fn pop_page(&mut self, page_id: u64) -> Result<PadPage, OtpError> {
         if self.burned.contains(&page_id) {
             return Err(OtpError::PageAlreadyBurned(page_id));
@@ -1218,7 +1649,7 @@ impl WalPadBook {
             return Err(OtpError::PageNotFound(page_id));
         };
 
-        // Step 1: Durability FIRST — fsync WAL burn record before releasing or modifying RAM.
+        // Step 1: Durability FIRST - fsync MAC-chained WAL burn + atomic HWM anchor before releasing RAM.
         self.append_wal_burn(page_id)?;
 
         // Immediately retire page from RAM (`pages`/`slot_map`) and mark `burned` even if Step 2
@@ -1228,7 +1659,7 @@ impl WalPadBook {
         let page = self
             .pages
             .remove(&page_id)
-            .expect("slot_map and pages must stay in sync");
+            .ok_or(OtpError::PageNotFound(page_id))?;
 
         // Step 2: Overwrite on-disk key bytes with zeros + fsync.
         if let Err(err) = self.wipe_disk_slot(slot_idx) {
@@ -1246,7 +1677,7 @@ impl WalPadBook {
         Ok(())
     }
 
-    /// Atomically persist and append new pages to disk (`fsync`) and memory.
+    /// Atomically encrypt, MAC-authenticate, persist, and append new pages to disk (`fsync`) and memory.
     pub fn append_pages(&mut self, pages: Vec<PadPage>) -> Result<(), OtpError> {
         if pages.is_empty() {
             return Ok(());
@@ -1273,6 +1704,7 @@ impl WalPadBook {
         }
 
         let record_size = Self::record_size_for(self.enc_key_bytes);
+        let ct_len = 16 + 16 + self.enc_key_bytes;
         let new_total_slots = self
             .total_slots
             .checked_add(pages.len() as u64)
@@ -1286,12 +1718,23 @@ impl WalPadBook {
             .ok_or_else(|| OtpError::CorruptStorage("append batch size overflow".into()))?;
         let mut buf = vec![0u8; buf_len];
         for (i, page) in pages.iter().enumerate() {
+            let slot_idx = self.total_slots + i as u64;
             let base = i * record_size;
             buf[base..base + 8].copy_from_slice(&page.page_id.to_be_bytes());
             buf[base + 8] = PAGE_STATE_ACTIVE;
-            buf[base + 9..base + 25].copy_from_slice(&page.mac_r().to_be_bytes());
-            buf[base + 25..base + 41].copy_from_slice(&page.mac_s().to_be_bytes());
-            buf[base + 41..base + 41 + self.enc_key_bytes].copy_from_slice(page.enc_key());
+            let ct_slice = &mut buf[base + 9..base + 9 + ct_len];
+            ct_slice[0..16].copy_from_slice(&page.mac_r().to_be_bytes());
+            ct_slice[16..32].copy_from_slice(&page.mac_s().to_be_bytes());
+            ct_slice[32..32 + self.enc_key_bytes].copy_from_slice(page.enc_key());
+            pad_slot_xor_stream(&self.slot_enc_key, page.page_id, slot_idx, ct_slice);
+            let smac = pad_slot_mac(
+                &self.auth_mac_key,
+                page.page_id,
+                slot_idx,
+                PAGE_STATE_ACTIVE,
+                ct_slice,
+            );
+            buf[base + 9 + ct_len..base + 9 + ct_len + PAGE_SLOT_MAC_BYTES].copy_from_slice(&smac);
         }
 
         let write_res = (|| -> io::Result<()> {
@@ -1359,9 +1802,17 @@ impl PadBook for WalPadBook {
     fn is_burned(&self, page_id: u64) -> bool {
         self.is_burned(page_id)
     }
+    fn has_unused(&self, page_id: u64) -> bool {
+        self.has_unused(page_id)
+    }
+    fn next_unused_page_id(&self) -> Option<u64> {
+        self.next_unused_page_id()
+    }
+    #[cfg(any(test, all(feature = "bench-sim", not(feature = "mainnet"))))]
     fn peek_unused(&self, page_id: u64) -> Option<&PadPage> {
         self.peek_unused(page_id)
     }
+    #[cfg(any(test, all(feature = "bench-sim", not(feature = "mainnet"))))]
     fn peek_next(&self) -> Option<&PadPage> {
         self.peek_next()
     }
@@ -1487,6 +1938,7 @@ mod tests {
     fn cleanup_wal_files(data_path: &Path) {
         let _ = fs::remove_file(data_path);
         let _ = fs::remove_file(WalPadBook::wal_path_for(data_path));
+        let _ = fs::remove_file(WalPadBook::hwm_path_for(data_path));
     }
 
     #[test]
@@ -1708,21 +2160,32 @@ mod tests {
             "burned page 0 key/MAC bytes on disk were NOT zeroed!"
         );
 
-        // Slot 1 must still be intact and active.
+        // Slot 1 must still be intact, active, and ENCRYPTED on disk (no plaintext 0x5A leakage, MED-10).
         let slot1 = &disk_bytes
             [PAD_HEADER_LEN as usize + rec_size..PAD_HEADER_LEN as usize + 2 * rec_size];
         assert_eq!(u64::from_be_bytes(slot1[0..8].try_into().unwrap()), 1);
         assert_eq!(slot1[8], PAGE_STATE_ACTIVE);
-        assert!(slot1[41..].iter().all(|&b| b == 0x5A));
+        assert!(
+            !slot1[41..41 + FRAME_BYTES].iter().all(|&b| b == 0x5A),
+            "MED-10: active pad slot must be encrypted at rest, not plaintext!"
+        );
 
-        // Simulate a sudden crash AFTER WAL fsync for page 1, BEFORE disk slot 1 was wiped!
+        // Simulate a sudden crash AFTER authenticated WAL fsync for page 1, BEFORE disk slot 1 was wiped!
         {
+            let mut book_salt = [0u8; 32];
+            book_salt.copy_from_slice(&disk_bytes[24..56]);
+            let (_enc_k, mac_k) = derive_wal_book_keys(&book_salt, None);
             let wal_path = WalPadBook::wal_path_for(&path);
+            let wal_bytes = fs::read(&wal_path).unwrap();
+            let prev_tip: [u8; 32] = wal_bytes[wal_bytes.len() - 32..].try_into().unwrap();
+            let rec_mac = pad_wal_chain_mac(&mac_k, &prev_tip, WAL_OP_BURN, 1, 1, !1u64);
             let mut wal = OpenOptions::new().append(true).open(&wal_path).unwrap();
             let mut wal_rec = [0u8; WAL_RECORD_LEN];
             wal_rec[0] = WAL_OP_BURN;
             wal_rec[1..9].copy_from_slice(&1u64.to_be_bytes());
-            wal_rec[9..17].copy_from_slice(&(!1u64).to_be_bytes());
+            wal_rec[9..17].copy_from_slice(&1u64.to_be_bytes());
+            wal_rec[17..25].copy_from_slice(&(!1u64).to_be_bytes());
+            wal_rec[25..57].copy_from_slice(&rec_mac);
             wal.write_all(&wal_rec).unwrap();
             wal.sync_all().unwrap();
         }
@@ -2074,13 +2537,21 @@ mod tests {
             drop(book);
         }
         {
-            // Commit WAL_OP_BURN for page 0, then simulate torn page flush: mac_r zeroed while state == ACTIVE.
+            // Commit authenticated WAL_OP_BURN for page 0, then simulate torn page flush: mac_r zeroed while state == ACTIVE.
+            let disk_bytes = fs::read(&path).unwrap();
+            let mut book_salt = [0u8; 32];
+            book_salt.copy_from_slice(&disk_bytes[24..56]);
+            let (_enc_k, mac_k) = derive_wal_book_keys(&book_salt, None);
+            let tip0 = pad_wal_genesis_tip(&mac_k, &book_salt);
+            let rec_mac = pad_wal_chain_mac(&mac_k, &tip0, WAL_OP_BURN, 0, 0, !0u64);
             let wal_path = WalPadBook::wal_path_for(&path);
             let mut wf = OpenOptions::new().append(true).open(&wal_path).unwrap();
             let mut wrec = [0u8; WAL_RECORD_LEN];
             wrec[0] = WAL_OP_BURN;
             wrec[1..9].copy_from_slice(&0u64.to_be_bytes());
-            wrec[9..17].copy_from_slice(&(!0u64).to_be_bytes());
+            wrec[9..17].copy_from_slice(&0u64.to_be_bytes());
+            wrec[17..25].copy_from_slice(&(!0u64).to_be_bytes());
+            wrec[25..57].copy_from_slice(&rec_mac);
             wf.write_all(&wrec).unwrap();
             wf.sync_all().unwrap();
 
@@ -2097,5 +2568,47 @@ mod tests {
         assert_eq!(recovered.remaining(), 1);
         drop(recovered);
         cleanup_wal_files(&path);
+
+        // MED-10 regression: KEK-encrypted WalPadBook rejects wrong KEK, WAL truncation rollback,
+        // missing HWM anchor, and carter_wegman_mac never panics on r == 0.
+        assert_eq!(carter_wegman_mac(b"no-panic", 0, 42), [0u8; MAC_TAG_BYTES]);
+        let enc_path = unique_temp_path("med10_kek");
+        cleanup_wal_files(&enc_path);
+        let kek = [0x77u8; 32];
+        let wrong_kek = [0x88u8; 32];
+        {
+            let mut enc_book = WalPadBook::create_encrypted(
+                &enc_path,
+                FRAME_BYTES,
+                vec![
+                    PadPage::generate(0, FRAME_BYTES),
+                    PadPage::generate(1, FRAME_BYTES),
+                ],
+                &kek,
+            )
+            .unwrap();
+            let _ = enc_book.pop_next().unwrap();
+        }
+        assert!(WalPadBook::open_encrypted(&enc_path, &wrong_kek).is_err());
+        assert!(WalPadBook::open(&enc_path).is_err());
+        // Truncate WAL back to header only while HWM says 1 burn -> MUST fail closed!
+        {
+            let wal_p = WalPadBook::wal_path_for(&enc_path);
+            let orig_wal = fs::read(&wal_p).unwrap();
+            fs::write(&wal_p, &orig_wal[..WAL_HEADER_LEN as usize]).unwrap();
+            assert!(WalPadBook::open_encrypted(&enc_path, &kek).is_err());
+            fs::write(&wal_p, &orig_wal).unwrap();
+        }
+        // Delete HWM anchor -> open_encrypted MUST fail closed!
+        let hwm_p = WalPadBook::hwm_path_for(&enc_path);
+        let orig_hwm = fs::read(&hwm_p).unwrap();
+        fs::remove_file(&hwm_p).unwrap();
+        assert!(WalPadBook::open_encrypted(&enc_path, &kek).is_err());
+        fs::write(&hwm_p, &orig_hwm).unwrap();
+        let ok_book = WalPadBook::open_encrypted(&enc_path, &kek).unwrap();
+        assert!(ok_book.is_burned(0));
+        assert_eq!(ok_book.remaining(), 1);
+        drop(ok_book);
+        cleanup_wal_files(&enc_path);
     }
 }

@@ -1224,6 +1224,8 @@ pub struct TestnetState {
     external_peers: BTreeMap<String, ExternalPeerRecord>,
     /// Optional crash-safe on-disk Carter-Wegman authenticated snapshot/WAL store.
     store: Option<CrashSafeChainStore>,
+    /// Authoritative Ring 2 sealed [`vernam_persist::DurableKernel`] backing guard (`CRIT-01`).
+    durable_kernel: Option<crate::storage::LiveDurableKernelGuard>,
     /// Base block height restored from disk so BFT height indices start cleanly on restart.
     restored_blocks_base: u64,
     /// When `true`, enforces production decentralized hardening: disables custodial server-side
@@ -1730,6 +1732,21 @@ impl TestnetState {
             validator_auth_registry.register_public_key(pk);
         }
 
+        let durable_kernel = match config.data_dir.as_ref() {
+            Some(dir) => {
+                let mut seed = [0u8; 32];
+                seed[0..8].copy_from_slice(b"TESTNETK");
+                seed[8..16].copy_from_slice(&Network::Testnet.chain_id().to_le_bytes());
+                Some(crate::storage::LiveDurableKernelGuard::open_or_genesis(
+                    dir,
+                    Network::Testnet.chain_id(),
+                    seed,
+                    &[],
+                )?)
+            }
+            None => None,
+        };
+
         let mut state = Self {
             config,
             bft,
@@ -1752,6 +1769,7 @@ impl TestnetState {
             sender_nonces: restored_sender_nonces,
             external_peers: BTreeMap::new(),
             store,
+            durable_kernel,
             restored_blocks_base: blocks_finalized,
             hardened_mode: false,
             allow_dev_faucet: true,
@@ -1992,10 +2010,29 @@ impl TestnetState {
     /// using a 3-phase staged commit protocol (H-21, M-19, H-27):
     /// 1. Stage MAC-authenticated `aux_state.staged` bound to `next_epoch` + `chain.snap` hash.
     /// 2. Atomically write + rename + HWM-commit `chain.snap` (single atomic commit point).
-    /// 3. Promote `aux_state.bin` atomically.
+    /// Borrow the authoritative Ring 2 [`vernam_persist::DurableKernel`] backing guard, if enabled (`CRIT-01`).
+    pub fn durable_kernel(&self) -> Option<&crate::storage::LiveDurableKernelGuard> {
+        self.durable_kernel.as_ref()
+    }
+
+    /// Returns `true` if either `FinalityGuard` or Ring 2 `DurableKernel` has latched a safety freeze.
+    pub fn is_safety_or_kernel_frozen(&self) -> bool {
+        self.finality_guard.is_safety_frozen()
+            || self.durable_kernel.as_ref().is_some_and(|dk| dk.is_frozen())
+    }
+
+    /// 3. Promote `aux_state.bin` atomically, and commit a verified Ring 2 `DurableKernel` wave
+    ///    enforcing supply/conservation/freeze invariants & atomic `MANIFEST.current` durability (`CRIT-01`).
     /// A crash or `ENOSPC` between any two phases recovers cleanly on restart without bricking.
     pub fn persist_snapshot(&mut self) {
         if self.store.is_none() {
+            return;
+        }
+        let circulating_supply = self.tokenomics.liquid_supply();
+        if let Some(ref mut dk) = self.durable_kernel
+            && let Err(e) = dk.commit_block_checkpoint(0, circulating_supply)
+        {
+            self.last_persist_error = Some(format!("DurableKernel commit_wave failed: {e}"));
             return;
         }
         let snap = self.export_snapshot();
@@ -5177,9 +5214,18 @@ impl TestnetServer {
                     );
                 }
 
-                // Read current epoch & check validator registration + cached beacon outside heavy work.
-                let (epoch, cached_gamma, active_validators) = {
+                // MED-05: Authenticate validator identity, epoch claim, pending-commit state,
+                // and anti-replay digest STRICTLY BEFORE invoking `run_testnet_beacon_round` or
+                // fixing `guard.current_epoch_beacon`!
+                let (epoch, cached_gamma, active_validators, commit_msg) = {
                     let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.is_safety_or_kernel_frozen() {
+                        return HttpResponse::err_json(
+                            503,
+                            "Service Unavailable",
+                            "chain halted under Emergency Safety Freeze; /pop/commit suspended",
+                        );
+                    }
                     let Some(vault) = guard.tokenomics.vault(validator_id) else {
                         return HttpResponse::err_json(
                             400,
@@ -5195,101 +5241,29 @@ impl TestnetServer {
                         );
                     }
                     let ep = guard.tokenomics.current_epoch();
-                    let cached = guard
-                        .current_epoch_beacon
-                        .and_then(|(b_ep, g)| if b_ep == ep { Some(g) } else { None });
-                    let vals: Vec<u64> = guard.bft.validators.iter().map(|v| v.id as u64).collect();
-                    (ep, cached, vals)
-                };
-
-                let computed_gamma = match cached_gamma {
-                    Some(g) => g,
-                    None => match run_testnet_beacon_round(epoch) {
-                        Ok(g) => g,
-                        Err(e) => {
-                            return HttpResponse::err_json(
-                                500,
-                                "Internal Server Error",
-                                &format!("threshold entropy beacon round failed: {e}"),
-                            );
-                        }
-                    },
-                };
-
-                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                if guard.finality_guard.is_safety_frozen() {
-                    return HttpResponse::err_json(
-                        503,
-                        "Service Unavailable",
-                        "chain halted under Emergency Safety Freeze; /pop/commit suspended",
-                    );
-                }
-                let current_epoch = guard.tokenomics.current_epoch();
-                if current_epoch != epoch {
-                    return HttpResponse::err_json(
-                        400,
-                        "Bad Request",
-                        "epoch advanced during beacon round; retry POST /pop/commit",
-                    );
-                }
-                // C-02: Prevent replaying or overwriting an already-pending PoP commitment session
-                // for the same `(validator_id, epoch)`.
-                if let Some((pending_ep, _, _, _, _, _, _)) =
-                    guard.pending_pop_commits.get(&validator_id)
-                    && *pending_ep == epoch
-                {
-                    return HttpResponse::err_json(
-                        409,
-                        "Conflict",
-                        "pending PoP commitment already exists for validator in active epoch",
-                    );
-                }
-                let beacon_gamma = match guard.current_epoch_beacon {
-                    Some((b_ep, g)) if b_ep == epoch => g,
-                    _ => {
-                        guard.current_epoch_beacon = Some((epoch, computed_gamma));
-                        computed_gamma
-                    }
-                };
-
-                let schedule = match BeaconPairingSchedule::derive(
-                    epoch,
-                    &active_validators,
-                    beacon_gamma,
-                ) {
-                    Ok(s) => s,
-                    Err(e) => {
+                    // C-06: Remove `commit_epoch_claimed != 0` exemption; epoch MUST match active epoch!
+                    if commit_epoch_claimed != ep {
                         return HttpResponse::err_json(
-                            500,
-                            "Internal Server Error",
-                            &format!("beacon pairing derivation failed: {e}"),
+                            400,
+                            "Bad Request",
+                            "commit epoch does not match active tokenomics epoch",
                         );
                     }
-                };
-                let Some(expected_counterparty) = schedule.expected_counterparty(validator_id)
-                else {
-                    return HttpResponse::err_json(
-                        400,
-                        "Bad Request",
-                        "validator_id not present in beacon pairing schedule",
-                    );
-                };
-
-                // C-06: Remove `commit_epoch_claimed != 0` exemption; epoch MUST match active epoch!
-                if commit_epoch_claimed != epoch {
-                    return HttpResponse::err_json(
-                        400,
-                        "Bad Request",
-                        "commit epoch does not match active tokenomics epoch",
-                    );
-                }
-
-                // C-06, C-13 & C-14: ALWAYS cryptographically authenticate /pop/commit BEFORE
-                // revealing the post-commit challenge beacon randomness!
-                {
+                    // C-02: Prevent replaying or overwriting an already-pending PoP commitment session
+                    // for the same `(validator_id, epoch)`.
+                    if let Some((pending_ep, _, _, _, _, _, _)) =
+                        guard.pending_pop_commits.get(&validator_id)
+                        && *pending_ep == ep
+                    {
+                        return HttpResponse::err_json(
+                            409,
+                            "Conflict",
+                            "pending PoP commitment already exists for validator in active epoch",
+                        );
+                    }
                     let commit_msg = pop_http_commit_sign_bytes(
                         validator_id,
-                        epoch,
+                        ep,
                         pad_pages_mined,
                         beaver_triples_mined,
                         &page_digests,
@@ -5323,8 +5297,92 @@ impl TestnetServer {
                             "missing or invalid validator signature ('validator_sig_hex') on /pop/commit",
                         );
                     }
-                    guard.used_pop_commit_digests.insert(commit_msg);
+                    let cached = guard
+                        .current_epoch_beacon
+                        .and_then(|(b_ep, g)| if b_ep == ep { Some(g) } else { None });
+                    let vals: Vec<u64> = guard.bft.validators.iter().map(|v| v.id as u64).collect();
+                    (ep, cached, vals, commit_msg)
+                };
+
+                let computed_gamma = match cached_gamma {
+                    Some(g) => g,
+                    None => match run_testnet_beacon_round(epoch) {
+                        Ok(g) => g,
+                        Err(e) => {
+                            return HttpResponse::err_json(
+                                500,
+                                "Internal Server Error",
+                                &format!("threshold entropy beacon round failed: {e}"),
+                            );
+                        }
+                    },
+                };
+
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.is_safety_or_kernel_frozen() {
+                    return HttpResponse::err_json(
+                        503,
+                        "Service Unavailable",
+                        "chain halted under Emergency Safety Freeze; /pop/commit suspended",
+                    );
                 }
+                let current_epoch = guard.tokenomics.current_epoch();
+                if current_epoch != epoch {
+                    return HttpResponse::err_json(
+                        400,
+                        "Bad Request",
+                        "epoch advanced during beacon round; retry POST /pop/commit",
+                    );
+                }
+                if let Some((pending_ep, _, _, _, _, _, _)) =
+                    guard.pending_pop_commits.get(&validator_id)
+                    && *pending_ep == epoch
+                {
+                    return HttpResponse::err_json(
+                        409,
+                        "Conflict",
+                        "pending PoP commitment already exists for validator in active epoch",
+                    );
+                }
+                if guard.used_pop_commit_digests.contains(&commit_msg) {
+                    return HttpResponse::err_json(
+                        401,
+                        "Unauthorized",
+                        "replayed /pop/commit signature rejected",
+                    );
+                }
+                let beacon_gamma = match guard.current_epoch_beacon {
+                    Some((b_ep, g)) if b_ep == epoch => g,
+                    _ => {
+                        guard.current_epoch_beacon = Some((epoch, computed_gamma));
+                        computed_gamma
+                    }
+                };
+
+                let schedule = match BeaconPairingSchedule::derive(
+                    epoch,
+                    &active_validators,
+                    beacon_gamma,
+                ) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return HttpResponse::err_json(
+                            500,
+                            "Internal Server Error",
+                            &format!("beacon pairing derivation failed: {e}"),
+                        );
+                    }
+                };
+                let Some(expected_counterparty) = schedule.expected_counterparty(validator_id)
+                else {
+                    return HttpResponse::err_json(
+                        400,
+                        "Bad Request",
+                        "validator_id not present in beacon pairing schedule",
+                    );
+                };
+
+                guard.used_pop_commit_digests.insert(commit_msg);
 
                 let commitment = PopCommitment {
                     validator_id,
@@ -6671,14 +6729,14 @@ impl TestnetServer {
                             FeeLane::Express
                         }
                         TxDomain::Shielded => {
-                            if signed.tx.amount != 0 {
-                                return HttpResponse::err_json(
-                                    400,
-                                    "Bad Request",
-                                    "Shielded SignedTx must carry amount == 0 (plaintext amount forbidden)",
-                                );
-                            }
-                            FeeLane::Shielded
+                            // HIGH-06: Never silently burn user fees on TxDomain::Shielded SignedTx
+                            // without settling shielded notes! Fail closed BEFORE burning any OTS/USS
+                            // leaves or deducting fees and direct callers to the SPDZ shielded endpoint.
+                            return HttpResponse::err_json(
+                                501,
+                                "Not Implemented",
+                                "TxDomain::Shielded SignedTx settlement is not supported on POST /tx/signed (refusing to burn user fees without settling shielded notes); submit shielded transfers via the SPDZ shielded endpoint POST /tx/shielded",
+                            );
                         }
                         other => {
                             return HttpResponse::err_json(
@@ -6692,8 +6750,9 @@ impl TestnetServer {
                         }
                     };
                     let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                    // H-28: Refuse balance transfers while Emergency Safety Freeze is active!
-                    if guard.finality_guard.is_safety_frozen() {
+                    // H-28 & CRIT-01: Refuse balance transfers while Emergency Safety Freeze or
+                    // Ring 2 DurableKernel freeze is active!
+                    if guard.is_safety_or_kernel_frozen() {
                         return HttpResponse::err_json(
                             503,
                             "Service Unavailable",
@@ -10830,5 +10889,109 @@ mod tests {
             }
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn test_r8_crit01_high06_med05_testnet_regressions() {
+        let dir = std::env::temp_dir().join(format!(
+            "vernam_r8_testnet_reg_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = TestnetConfig {
+            data_dir: Some(dir.clone()),
+            ..TestnetConfig::default()
+        };
+        let st = TestnetState::new(cfg).unwrap();
+        // CRIT-01: TestnetState with data_dir MUST initialize Ring 2 DurableKernel MANIFEST.current!
+        assert!(
+            dir.join("nest_durable_kernel").join("MANIFEST.current").exists(),
+            "CRIT-01: TestnetState must back persistence with vernam_persist::DurableKernel"
+        );
+        let st_arc = Arc::new(Mutex::new(st));
+
+        // MED-05: Unauthenticated POST /pop/commit with valid commitments MUST return 401 BEFORE
+        // fixing current_epoch_beacon!
+        let page_d = [0x11u8; 32];
+        let beaver_d = [0x33u8; 32];
+        let batch_c = compute_pages_sha3_root(0, 0, &[page_d]);
+        let beaver_c = compute_beaver_sha3_root(0, 0, &[beaver_d]);
+        let bad_pop = format!(
+            "{{\"validator_id\":0,\"epoch\":0,\"pad_pages_mined\":1,\"beaver_triples_mined\":1,\"page_digests\":[\"{}\"],\"batch_commitment\":\"{}\",\"beaver_triple_digests\":[\"{}\"],\"beaver_commitment\":\"{}\"}}",
+            hex_encode(&page_d),
+            hex_encode(&batch_c),
+            hex_encode(&beaver_d),
+            hex_encode(&beaver_c),
+        );
+        let r_pop = TestnetServer::route_request(
+            &st_arc,
+            &HttpRequest::post_json("/pop/commit", bad_pop),
+        );
+        assert_eq!(
+            r_pop.status_code, 401,
+            "MED-05: unauthenticated /pop/commit must return 401, got {}",
+            r_pop.body
+        );
+        assert!(
+            st_arc.lock().unwrap().current_epoch_beacon.is_none(),
+            "MED-05: unauthenticated /pop/commit must NOT trigger beacon or fix current_epoch_beacon!"
+        );
+
+        // HIGH-06: POST /tx/signed with TxDomain::Shielded MUST return 501 without deducting fees!
+        use crate::ots_sig::{OtsMerkleTree, OtsSecretSeed, UnsignedTx};
+        let seed = OtsSecretSeed::from_master_seed(&[0x66u8; 32]);
+        let tree = OtsMerkleTree::from_seed(&seed, seed.derive_pub_seed(), 4).unwrap();
+        st_arc
+            .lock()
+            .unwrap()
+            .address_balances
+            .insert(tree.address(), 75_000);
+        let shielded_u = UnsignedTx::shielded(
+            Network::Testnet,
+            tree.address(),
+            [0xDEu8; 32],
+            5_000,
+            1,
+            0,
+        );
+        let sig = tree
+            .sign_leaf_raw(
+                &seed,
+                0,
+                TxDomain::Shielded,
+                Network::Testnet.chain_id(),
+                &shielded_u.canonical_signing_bytes(),
+            )
+            .unwrap();
+        let signed = SignedTx {
+            tx: shielded_u,
+            auth: crate::ots_sig::TxAuthProof::OtsHash {
+                sender_pubkey: tree.public_key(),
+                sig,
+            },
+        };
+        let body = format!("{{\"signed_tx_hex\":\"{}\"}}", hex_encode(&signed.to_bytes()));
+        let r_sh = TestnetServer::route_request(
+            &st_arc,
+            &HttpRequest::post_json("/tx/signed", body),
+        );
+        assert_eq!(
+            r_sh.status_code, 501,
+            "HIGH-06: shielded /tx/signed must return 501, got {}",
+            r_sh.body
+        );
+        assert_eq!(
+            st_arc
+                .lock()
+                .unwrap()
+                .address_balances
+                .get(&tree.address())
+                .copied(),
+            Some(75_000),
+            "HIGH-06: sender balance must NOT be debited on rejected shielded /tx/signed"
+        );
+
+        drop(st_arc);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

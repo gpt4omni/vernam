@@ -769,11 +769,56 @@ impl OtsMerkleTree {
         Ok(path)
     }
 
-    /// Sign `msg` using leaf `leaf_index`.
+    /// Sign `msg` by consuming a durably `fsync`-burned [`vernam_persist::OneTimeOtsLeaf`]
+    /// capability token minted exclusively by [`vernam_persist::OtsWalStore::burn_leaf_and_fsync`].
     ///
-    /// **WARNING**: Callers MUST durably burn `leaf_index` in [`crate::ots_wal::OtsKeystoreWal`]
-    /// (`fsync` BEFORE calling this function) so no leaf ever signs two distinct messages!
+    /// This is the canonical production signing entrypoint (`CRIT-01`): the Rust type system
+    /// guarantees that the leaf index was durably persisted before any WOTS+ chain preimage is
+    /// revealed, and the move-only token is volatile-zeroized on consumption.
+    pub fn sign_with_verified_leaf(
+        &self,
+        seed: &OtsSecretSeed,
+        leaf: vernam_persist::OneTimeOtsLeaf,
+        domain: TxDomain,
+        chain_id: u64,
+        msg: &[u8],
+    ) -> Result<OtsSignature, OtsError> {
+        leaf.consume_for_signing(|leaf_index_u64, _msg_digest, _tier| {
+            let leaf_index = u32::try_from(leaf_index_u64).map_err(|_| OtsError::TreeExhausted)?;
+            self.sign_leaf_inner(seed, leaf_index, domain, chain_id, msg)
+        })
+    }
+
+    /// Sign `msg` using raw `leaf_index` (restricted to test/bench-sim builds externally;
+    /// mainnet builds restrict this method to `pub(crate)` so external callers MUST burn via
+    /// [`vernam_persist::OtsWalStore`] and call [`Self::sign_with_verified_leaf`]).
+    #[cfg(any(test, all(feature = "bench-sim", not(feature = "mainnet"))))]
     pub fn sign_leaf_raw(
+        &self,
+        seed: &OtsSecretSeed,
+        leaf_index: u32,
+        domain: TxDomain,
+        chain_id: u64,
+        msg: &[u8],
+    ) -> Result<OtsSignature, OtsError> {
+        self.sign_leaf_inner(seed, leaf_index, domain, chain_id, msg)
+    }
+
+    /// Crate-internal raw leaf signing for mainnet builds (external callers MUST use
+    /// [`Self::sign_with_verified_leaf`] with a [`vernam_persist::OneTimeOtsLeaf`]).
+    #[cfg(not(any(test, all(feature = "bench-sim", not(feature = "mainnet")))))]
+    pub(crate) fn sign_leaf_raw(
+        &self,
+        seed: &OtsSecretSeed,
+        leaf_index: u32,
+        domain: TxDomain,
+        chain_id: u64,
+        msg: &[u8],
+    ) -> Result<OtsSignature, OtsError> {
+        self.sign_leaf_inner(seed, leaf_index, domain, chain_id, msg)
+    }
+
+    fn sign_leaf_inner(
         &self,
         seed: &OtsSecretSeed,
         leaf_index: u32,
