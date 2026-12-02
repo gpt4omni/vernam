@@ -79,6 +79,8 @@ pub enum DagError {
     BatchTooLarge { count: usize, max: usize },
     /// Header references fewer than `2f + 1` distinct parents from `round - 1`.
     InsufficientParents { have: usize, need: usize },
+    /// Header references multiple conflicting parents from the same author in `round - 1` (C-04).
+    DuplicateAuthorParent { author: ValidatorId, round: u64 },
     /// Header refers to an unknown or wrong-shard validator.
     UnknownAuthor(ValidatorId),
     /// Cryptographic folded RLC / signature check failed.
@@ -784,9 +786,21 @@ impl MysticetiDagEngine {
         &self.emitted_fraud_certs
     }
 
-    /// Return all known vertex digests at `round` (used as parents for `round + 1`).
+    /// Return strictly at most one canonical vertex digest per author at `round` (used as parents
+    /// for `round + 1`), preventing honest nodes from citing conflicting equivocating siblings (C-04).
     pub fn round_digests(&self, round: u64) -> Vec<Digest32> {
-        self.by_round.get(&round).cloned().unwrap_or_default()
+        let Some(digests) = self.by_round.get(&round) else {
+            return Vec::new();
+        };
+        digests
+            .iter()
+            .copied()
+            .filter(|d| {
+                self.vertices_by_digest.get(d).is_some_and(|h| {
+                    self.author_round_digest.get(&(h.author, round)) == Some(d)
+                })
+            })
+            .collect()
     }
 
     /// Ingest a [`DagBatchHeader`], checking:
@@ -899,8 +913,8 @@ impl MysticetiDagEngine {
             // C-07: Preserve any waves committed while draining pending_headers into the returned
             // EquivocationDetected error instead of discarding them!
             let mut eq_committed_waves = Vec::new();
-            let parents_ready = if header.round == 0 {
-                true
+            let (parents_ready, parents_valid) = if header.round == 0 {
+                (true, true)
             } else if header.parents.len() >= self.quorum() {
                 let prev_round = header.round - 1;
                 let mut parent_authors = BTreeSet::new();
@@ -909,7 +923,10 @@ impl MysticetiDagEngine {
                 for p in &header.parents {
                     match self.vertices_by_digest.get(p) {
                         Some(ph) if ph.round == prev_round => {
-                            parent_authors.insert(ph.author);
+                            if !parent_authors.insert(ph.author) {
+                                rounds_ok = false;
+                                break;
+                            }
                         }
                         Some(_) => {
                             rounds_ok = false;
@@ -920,15 +937,19 @@ impl MysticetiDagEngine {
                         }
                     }
                 }
-                rounds_ok && all_present && parent_authors.len() >= self.quorum()
+                (
+                    rounds_ok && all_present && parent_authors.len() >= self.quorum(),
+                    rounds_ok,
+                )
             } else {
-                false
+                (false, false)
             };
 
             if parents_ready {
                 self.insert_equivocating_vertex(digest, header.clone(), &mut eq_committed_waves);
                 self.drain_ready_pending(&mut eq_committed_waves);
-            } else if header.round > 0
+            } else if parents_valid
+                && header.round > 0
                 && header.parents.len() >= self.quorum()
                 && self.can_buffer_pending(header.author)
             {
@@ -963,7 +984,12 @@ impl MysticetiDagEngine {
                             "DAG parent vertex is not from round - 1",
                         ));
                     }
-                    parent_authors.insert(parent_hdr.author);
+                    if !parent_authors.insert(parent_hdr.author) {
+                        return Err(DagError::DuplicateAuthorParent {
+                            author: parent_hdr.author,
+                            round: prev_round,
+                        });
+                    }
                 } else {
                     missing_any = true;
                 }
@@ -1103,7 +1129,10 @@ impl MysticetiDagEngine {
                     for p in &cand.parents {
                         match self.vertices_by_digest.get(p) {
                             Some(ph) if ph.round == prev_round => {
-                                parent_authors.insert(ph.author);
+                                if !parent_authors.insert(ph.author) {
+                                    valid = false;
+                                    break;
+                                }
                             }
                             _ => {
                                 valid = false;
@@ -2953,9 +2982,9 @@ mod tests {
                     10,
                     vec![
                         eq_r0_v0.vertex_digest(),
-                        round_hdrs[0][0].vertex_digest(),
                         round_hdrs[0][1].vertex_digest(),
                         round_hdrs[0][2].vertex_digest(),
+                        round_hdrs[0][3].vertex_digest(),
                     ],
                     &keys[a as usize],
                 )
@@ -2993,5 +3022,147 @@ mod tests {
             other => panic!("expected EquivocationDetected with committed_waves, got {other:?}"),
         }
         assert_eq!(waves_z[0].anchor_round, 0);
+    }
+
+    #[test]
+    fn test_c04_duplicate_author_parent_rejected_and_prevents_f1_split_brain() {
+        let mut auth = ValidatorAuthRegistry::new();
+        let mut keys = Vec::new();
+        for id in 0..4u64 {
+            let k = HashOtsValidatorKey::from_seed_with_height(id, [id as u8 + 90; 32], 5);
+            auth.register_public_key(k.public_key());
+            keys.push(k);
+        }
+
+        let mut node_x = MysticetiDagEngine::new(0, 1, vec![0, 1, 2, 3]).unwrap();
+        let mut node_y = MysticetiDagEngine::new(0, 1, vec![0, 1, 2, 3]).unwrap();
+
+        // Round 0: Byzantine V0 equivocates with A != B; honest V1, V2, V3 produce single vertices.
+        let r0_a = DagBatchHeader::new_signed(0, 0, 0, 1, [0xA1; 32], 1, Vec::new(), &keys[0]);
+        let r0_b = DagBatchHeader::new_signed(0, 0, 0, 1, [0xB2; 32], 1, Vec::new(), &keys[0]);
+        let r0_1 = DagBatchHeader::new_signed(0, 1, 0, 1, [0x01; 32], 1, Vec::new(), &keys[1]);
+        let r0_2 = DagBatchHeader::new_signed(0, 2, 0, 1, [0x02; 32], 1, Vec::new(), &keys[2]);
+        let r0_3 = DagBatchHeader::new_signed(0, 3, 0, 1, [0x03; 32], 1, Vec::new(), &keys[3]);
+
+        // Node X sees A then B; Node Y sees B then A.
+        node_x.ingest_header(r0_a.clone(), &auth).unwrap();
+        assert!(matches!(
+            node_x.ingest_header(r0_b.clone(), &auth),
+            Err(DagError::EquivocationDetected { .. })
+        ));
+        node_y.ingest_header(r0_b.clone(), &auth).unwrap();
+        assert!(matches!(
+            node_y.ingest_header(r0_a.clone(), &auth),
+            Err(DagError::EquivocationDetected { .. })
+        ));
+        for h in [&r0_1, &r0_2, &r0_3] {
+            node_x.ingest_header(h.clone(), &auth).unwrap();
+            node_y.ingest_header(h.clone(), &auth).unwrap();
+        }
+
+        // C-04(1): round_digests(0) MUST return strictly at most 1 canonical digest per author (len == 4, never 5)!
+        assert_eq!(node_x.round_digests(0).len(), 4);
+        assert_eq!(node_y.round_digests(0).len(), 4);
+
+        // C-04(2): Any round-1 header citing BOTH conflicting parents A and B from V0 MUST be rejected!
+        let dual_parent_r1 = DagBatchHeader::new_signed(
+            0,
+            1,
+            1,
+            1,
+            [0xD1; 32],
+            1,
+            vec![
+                r0_a.vertex_digest(),
+                r0_b.vertex_digest(),
+                r0_1.vertex_digest(),
+                r0_2.vertex_digest(),
+            ],
+            &keys[1],
+        );
+        assert_eq!(
+            node_x.ingest_header(dual_parent_r1.clone(), &auth),
+            Err(DagError::DuplicateAuthorParent { author: 0, round: 0 }),
+            "C-04: header citing two conflicting parents from same author MUST be rejected"
+        );
+        assert_eq!(
+            node_y.ingest_header(dual_parent_r1, &auth),
+            Err(DagError::DuplicateAuthorParent { author: 0, round: 0 }),
+        );
+
+        // C-04(3): With single-parent-per-author enforced, honest V1, V2, V3 can each vote for at most
+        // one of {A, B}. If V1, V2 vote for B and V3 votes for A (with Byzantine V0 voting for A),
+        // at most ONE anchor can ever achieve >= Q (3) r1 voters (here B gets {V1, V2} = 2 < 3,
+        // A gets {V0, V3} = 2 < 3; or if V1, V2, V3 vote B, B gets 3 and A gets 1) -> ZERO split-brain!
+        let r1_0 = DagBatchHeader::new_signed(
+            0,
+            0,
+            1,
+            1,
+            [0x10; 32],
+            1,
+            vec![r0_a.vertex_digest(), r0_1.vertex_digest(), r0_2.vertex_digest()],
+            &keys[0],
+        );
+        let r1_1 = DagBatchHeader::new_signed(
+            0,
+            1,
+            1,
+            1,
+            [0x11; 32],
+            1,
+            vec![r0_b.vertex_digest(), r0_1.vertex_digest(), r0_2.vertex_digest()],
+            &keys[1],
+        );
+        let r1_2 = DagBatchHeader::new_signed(
+            0,
+            2,
+            1,
+            1,
+            [0x12; 32],
+            1,
+            vec![r0_b.vertex_digest(), r0_1.vertex_digest(), r0_2.vertex_digest()],
+            &keys[2],
+        );
+        let r1_3 = DagBatchHeader::new_signed(
+            0,
+            3,
+            1,
+            1,
+            [0x13; 32],
+            1,
+            vec![r0_b.vertex_digest(), r0_1.vertex_digest(), r0_3.vertex_digest()],
+            &keys[3],
+        );
+        let r1_all = vec![r1_0, r1_1, r1_2, r1_3];
+        let r1_digs: Vec<Digest32> = r1_all.iter().map(DagBatchHeader::vertex_digest).collect();
+        let r2_all: Vec<DagBatchHeader> = (0..4u64)
+            .map(|a| {
+                DagBatchHeader::new_signed(
+                    0,
+                    a,
+                    2,
+                    1,
+                    [(0x20 + a) as u8; 32],
+                    1,
+                    r1_digs.clone(),
+                    &keys[a as usize],
+                )
+            })
+            .collect();
+
+        let mut committed_x = Vec::new();
+        let mut committed_y = Vec::new();
+        for h in r1_all.iter().chain(&r2_all) {
+            committed_x.extend(node_x.ingest_header(h.clone(), &auth).unwrap());
+        }
+        for h in r1_all.iter().rev().chain(r2_all.iter().rev()) {
+            committed_y.extend(node_y.ingest_header(h.clone(), &auth).unwrap());
+        }
+        assert_eq!(committed_x.len(), 1);
+        assert_eq!(committed_y.len(), 1);
+        assert_eq!(committed_x[0].anchor_digest, r0_b.vertex_digest());
+        assert_eq!(committed_y[0].anchor_digest, r0_b.vertex_digest());
+        assert_eq!(committed_x[0].ordered_vertices, committed_y[0].ordered_vertices);
     }
 }

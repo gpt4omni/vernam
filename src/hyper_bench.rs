@@ -527,12 +527,15 @@ pub fn run_hyper_benchmark() -> HyperBenchmarkReport {
     // (C) Real Multi-Socket 2-Phase BFT Pipelined TCP Consensus (Loopback + 100 ms User-Space Delay Queue)
     let (tcp_loopback, tcp_wan_100ms) = run_wan_sol_benchmark();
 
-    // (D) Parallel Owned-Object Fast Path (C-27, H-05, B-05):
-    //     Uses isolated owned-object owner keys (`register_owned_object_owner_key`),
-    //     multi-round steady-state zero-sum transfers (-10/+10, no unbounded minting),
+    // (D) Parallel Owned-Object Fast Path (C-27, H-05, B-04, B-05):
+    //     Topology: 8 independent `HyperShardedCluster::new(4, 2_048, 100_000)` instances each
+    //     executing shard 0 in parallel (multi-cluster embarrassingly-parallel throughput bench).
+    //     Uses isolated owned-object owner keys (`register_owned_object_owner_key`), multi-round
+    //     steady-state zero-sum transfers (-10/+10, no unbounded minting), includes per-round
+    //     OS-CSPRNG `ModeAVerifierKey` generation and registration inside `t_own_sign` (B-04),
     //     and reports both exec-only and combined pre-sign+exec TPS.
     let batch_n = 2_048usize;
-    let own_rounds = 4usize; // 4 steady-state zero-sum rounds across 8 parallel single-shard clusters
+    let own_rounds = 4usize; // 4 steady-state zero-sum rounds across 8 independent single-shard clusters
     let indices: Vec<usize> = (0..batch_n).collect();
     let owners: Vec<u32> = (0..batch_n).map(|i| (i << 2) as u32).collect();
     // Balanced zero-sum transfer deltas (even slots -10, odd slots +10 => exact sum == 0).
@@ -556,6 +559,8 @@ pub fn run_hyper_benchmark() -> HyperBenchmarkReport {
     let mut owned_fast_exec_secs = 0.0_f64;
     for r in 0..own_rounds {
         let versions = vec![r as u64; batch_n];
+        // B-04: Time per-round OS-CSPRNG ModeAVerifierKey generation & registration inside t_own_sign!
+        let t_own_sign = Instant::now();
         let per_shard_keys: Vec<ModeAVerifierKey> = (0..8usize)
             .map(|s| {
                 ModeAVerifierKey::try_new(
@@ -569,7 +574,6 @@ pub fn run_hyper_benchmark() -> HyperBenchmarkReport {
         for (c, k) in owned_clusters.iter_mut().zip(per_shard_keys.iter()) {
             c.register_owned_object_mode_a_key(0, k).unwrap();
         }
-        let t_own_sign = Instant::now();
         let per_shard_tags: Vec<u128> = owned_clusters
             .iter()
             .zip(per_shard_keys.iter())

@@ -16,11 +16,11 @@
 //!    - Interleaves `AccountSlot { balance: u64, last_page: u64 }` (`#[repr(C, align(16))]`).
 //!    - Executes debit/credit/anti-replay/overflow checks while folding `(w0, w1)` into dual
 //!      accumulators (`acc_w0`, `acc_w1`).
-//! 2. **Strict Single-Use Burn-Before-Verify (C-27 / H-05)**:
+//! 2. **Strict Single-Use Burn-Before-Verify (C-27 / H-05 / C-12)**:
 //!    - Registered Mode A, Mode B, and Owned-Object verifier keys are burned unconditionally on
 //!      the very first verification attempt (even on rollback or auth failure).
-//!    - Rolled-back `(sender, page)` and `(shard_id, object_id, expected_version)` tuples are
-//!      burned against retry, and L1 vs Owned-Object verifier keys live in isolated namespaces.
+//!    - State rollbacks restore account/object state cleanly without permanently freezing honest
+//!      nonces or versions (C-12), and L1 vs Owned-Object verifier keys live in isolated namespaces.
 //! 3. **Deterministic Consensus `tip_digest` & Monetary Conservation (H-05)**:
 //!    - `block_digest`/`tip_digest` commits strictly to public block content via `SHA3-256`
 //!      (never folding validator-private `seal_word`).
@@ -151,7 +151,7 @@ pub struct CrossShardCredit {
 }
 
 // ============================================================================
-// Dishonest-Majority Pure-IT Batch Authenticators (Mode A & Mode B)
+// Dishonest-Majority Batch Authenticators (Mode A IT Poly-CW & Mode B Hybrid PQ SHA3-256 Fiat-Shamir)
 // ============================================================================
 
 /// Mode A (`#46`/`#50`): Pairwise Stride-8 Poly-CW verifier key `(r_h, s_batch_h)` held by
@@ -615,7 +615,7 @@ pub fn sign_mode_b_folded_uss(
 }
 
 // ============================================================================
-// Single-Pass Fused AVX-512IFMA Register Execution Kernel (1B+ TPS Hot Loop!)
+// Single-Pass Fused AVX-512IFMA Register Execution Kernel
 // ============================================================================
 
 /// Result of executing one shard's Phase 1 (verify + debit + intra-shard credit + cross-shard outbox).
@@ -699,6 +699,7 @@ unsafe fn execute_shard_phase1_avx512(
     let chunks_end = n & !7;
     let mut pages_buf = [0u64; 8];
     let is_implicit = explicit_pages.is_none();
+    let mut first_state_err: Option<(usize, &'static str)> = None;
 
     while i < chunks_end {
         // Load all 8 senders, recipients, and amounts into ZMM registers ONCE and run ALL 5
@@ -717,13 +718,12 @@ unsafe fn execute_shard_phase1_avx512(
 
             let bad_any = bad_amt | bad_self | bad_s_oob | bad_r_oob | bad_shard;
             if bad_any != 0 {
-                return ShardPhase1Result {
-                    ok: false,
-                    err_index: i + (bad_any.trailing_zeros() as usize),
-                    err_reason: "tx invariant failed (zero-amount, self-tx, out-of-range, or wrong shard)",
-                    auth_ok: true,
-                    txs_executed: i,
-                };
+                // L-13: Record state error and break to cold path to finish batch auth check FIRST!
+                first_state_err.get_or_insert((
+                    i + (bad_any.trailing_zeros() as usize),
+                    "tx invariant failed (zero-amount, self-tx, out-of-range, or wrong shard)",
+                ));
+                break;
             }
             (s_vec, r_vec, a_vec)
         };
@@ -802,18 +802,10 @@ unsafe fn execute_shard_phase1_avx512(
             }
         }
 
-        if err_mask != 0 {
-            return ShardPhase1Result {
-                ok: false,
-                err_index: i,
-                err_reason: "tx invariant failed (overdraft, replay, zero-amount, self-tx, or overflow)",
-                auth_ok: true,
-                txs_executed: i,
-            };
-        }
-
         // PURE IN-REGISTER AVX-512 PACKING & FUSED DUAL-ACCUMULATOR IFMA HORNER!
         // Reuses `s_vec`, `r_vec`, `a_vec` ALREADY resident in ZMM registers from validation above!
+        // Fold even if `err_mask != 0` so batch auth verification completes BEFORE reporting
+        // state errors (L-13; Phase 2 restores accounts cleanly from backup on any failure!).
         unsafe {
             let p_vec = _mm512_loadu_si512(pages_buf.as_ptr().cast());
 
@@ -835,6 +827,13 @@ unsafe fn execute_shard_phase1_avx512(
             );
             let x1_2 = _mm512_setzero_si512();
             (a1_0, a1_1, a1_2) = fma_weak_zmm(x1_0, x1_1, x1_2, a1_0, a1_1, a1_2, y0, y1, y2, y2_s);
+        }
+
+        if err_mask != 0 {
+            first_state_err.get_or_insert((
+                i,
+                "tx invariant failed (overdraft, replay, zero-amount, self-tx, or overflow)",
+            ));
         }
 
         i += 8;
@@ -864,79 +863,70 @@ unsafe fn execute_shard_phase1_avx512(
         acc_w1 = add_mod(acc_w1, mul_mod(lanes1[lane], step_pows8[lane]));
     }
 
-    // Tail 0..7 transactions.
+    // Tail 0..7 transactions (or remaining txs after cold structural error so batch auth always runs!).
     while i < n {
         let s_global = senders[i];
         let r_global = recipients[i];
         let amt = amounts[i];
-        if amt == 0
-            || s_global == r_global
-            || (s_global as usize) >= total_accounts
-            || (r_global as usize) >= total_accounts
-            || ((s_global as usize) & shard_mask) != shard_id
-        {
-            return ShardPhase1Result {
-                ok: false,
-                err_index: i,
-                err_reason: "tail tx validation failed",
-                auth_ok: true,
-                txs_executed: i,
+        let s_in_bounds = (s_global as usize) < total_accounts
+            && ((s_global as usize) & shard_mask) == shard_id;
+        let r_in_bounds = (r_global as usize) < total_accounts;
+        if amt == 0 || s_global == r_global || !s_in_bounds || !r_in_bounds {
+            first_state_err.get_or_insert((i, "tail tx validation failed"));
+            let page = match explicit_pages {
+                Some(ep) => ep[i],
+                None => {
+                    if s_in_bounds {
+                        let s_local = (s_global as usize) >> shard_shift;
+                        accounts[s_local].last_page = accounts[s_local].last_page.wrapping_add(1);
+                        accounts[s_local].last_page
+                    } else {
+                        1
+                    }
+                }
             };
+            let w0 = (s_global as u128)
+                | ((r_global as u128) << 32)
+                | (((amt & 0x00FF_FFFF_FFFF_FFFF) as u128) << 64);
+            let w1 = ((amt >> 56) as u128) | ((page as u128) << 8);
+            acc_w0 = add_mod(mul_mod(acc_w0, step), w0);
+            acc_w1 = add_mod(mul_mod(acc_w1, step), w1);
+            i += 1;
+            continue;
         }
         let s_local = (s_global as usize) >> shard_shift;
         let s_slot = &mut accounts[s_local];
         let page = match explicit_pages {
             Some(ep) => {
                 if ep[i] <= s_slot.last_page {
-                    return ShardPhase1Result {
-                        ok: false,
-                        err_index: i,
-                        err_reason: "non-monotonic page_id",
-                        auth_ok: true,
-                        txs_executed: i,
-                    };
+                    first_state_err.get_or_insert((i, "non-monotonic page_id"));
                 }
                 ep[i]
             }
             None => match s_slot.last_page.checked_add(1) {
                 Some(p) => p,
                 None => {
-                    return ShardPhase1Result {
-                        ok: false,
-                        err_index: i,
-                        err_reason: "page_id overflow",
-                        auth_ok: true,
-                        txs_executed: i,
-                    };
+                    first_state_err.get_or_insert((i, "page_id overflow"));
+                    s_slot.last_page.wrapping_add(1)
                 }
             },
         };
-        let Some(new_s_bal) = s_slot.balance.checked_sub(amt) else {
-            return ShardPhase1Result {
-                ok: false,
-                err_index: i,
-                err_reason: "insufficient balance",
-                auth_ok: true,
-                txs_executed: i,
-            };
-        };
+        let (new_s_bal, underflow) = s_slot.balance.overflowing_sub(amt);
+        if underflow {
+            first_state_err.get_or_insert((i, "insufficient balance"));
+        }
         s_slot.balance = new_s_bal;
         s_slot.last_page = page;
 
         let r_shard = (r_global as usize) & shard_mask;
         let r_local = (r_global as usize) >> shard_shift;
         if r_shard == shard_id {
-            let Some(new_r_bal) = accounts[r_local].balance.checked_add(amt) else {
-                return ShardPhase1Result {
-                    ok: false,
-                    err_index: i,
-                    err_reason: "recipient balance overflow",
-                    auth_ok: true,
-                    txs_executed: i,
-                };
-            };
+            let (new_r_bal, overflow) = accounts[r_local].balance.overflowing_add(amt);
+            if overflow {
+                first_state_err.get_or_insert((i, "recipient balance overflow"));
+            }
             accounts[r_local].balance = new_r_bal;
-        } else {
+        } else if first_state_err.is_none() {
             outbox[r_shard].push(CrossShardCredit {
                 recipient_local: r_local as u32,
                 _pad: 0,
@@ -953,13 +943,31 @@ unsafe fn execute_shard_phase1_avx512(
         i += 1;
     }
 
-    // Constant-time cryptographic authentication verification!
+    // Constant-time cryptographic authentication verification BEFORE exposing state errors (L-13)!
     let (auth_ok, _) = verify_shard_auth(resolved_auth, acc_w0, acc_w1);
+    if !auth_ok {
+        return ShardPhase1Result {
+            ok: false,
+            err_index: 0,
+            err_reason: "batch cryptographic MAC/USS check failed",
+            auth_ok: false,
+            txs_executed: n,
+        };
+    }
+    if let Some((err_index, err_reason)) = first_state_err {
+        return ShardPhase1Result {
+            ok: false,
+            err_index,
+            err_reason,
+            auth_ok: true,
+            txs_executed: err_index,
+        };
+    }
     ShardPhase1Result {
-        ok: auth_ok,
+        ok: true,
         err_index: 0,
-        err_reason: if auth_ok { "" } else { "batch cryptographic MAC/USS check failed" },
-        auth_ok,
+        err_reason: "",
+        auth_ok: true,
         txs_executed: n,
     }
 }
@@ -1019,49 +1027,75 @@ fn execute_shard_phase1_scalar(
 
     let mut acc_w0 = 0u128;
     let mut acc_w1 = 0u128;
+    let mut first_state_err: Option<(usize, &'static str)> = None;
 
     for i in 0..n {
         let s_global = batch.senders[i];
         let r_global = batch.recipients[i];
         let amt = batch.amounts[i];
-        if amt == 0
-            || s_global == r_global
-            || (s_global as usize) >= total_accounts
-            || (r_global as usize) >= total_accounts
-            || ((s_global as usize) & shard_mask) != shard_id
-        {
-            return ShardPhase1Result {
-                ok: false,
-                err_index: i,
-                err_reason: "tx validation failed",
-                auth_ok: true,
-                txs_executed: i,
+        let s_in_bounds = (s_global as usize) < total_accounts
+            && ((s_global as usize) & shard_mask) == shard_id;
+        let r_in_bounds = (r_global as usize) < total_accounts;
+        if amt == 0 || s_global == r_global || !s_in_bounds || !r_in_bounds {
+            // L-13: Record state error, verify per-sender auth when sender exists, and continue
+            // folding `(w0, w1)` so batch auth verification ALWAYS runs BEFORE returning InvalidTx!
+            first_state_err.get_or_insert((i, "tx validation failed"));
+            let page = match explicit_pages {
+                Some(ep) => ep[i],
+                None => {
+                    if s_in_bounds {
+                        let s_local = (s_global as usize) >> shard_shift;
+                        accounts[s_local].last_page = accounts[s_local].last_page.wrapping_add(1);
+                        accounts[s_local].last_page
+                    } else {
+                        1
+                    }
+                }
             };
+            if let Some(tags) = per_sender_tags {
+                let s_local = (s_global as usize) >> shard_shift;
+                if !s_in_bounds || s_local >= sender_keys.len() {
+                    return ShardPhase1Result {
+                        ok: false,
+                        err_index: i,
+                        err_reason: "per-sender tx authentication failed",
+                        auth_ok: false,
+                        txs_executed: i,
+                    };
+                }
+                let expected_sender_tag =
+                    compute_per_sender_tx_tag(sender_keys[s_local], s_global, r_global, amt, page);
+                if !ct_eq_u128(expected_sender_tag, tags[i]) {
+                    return ShardPhase1Result {
+                        ok: false,
+                        err_index: i,
+                        err_reason: "per-sender tx authentication failed",
+                        auth_ok: false,
+                        txs_executed: i,
+                    };
+                }
+            }
+            let w0 = (s_global as u128)
+                | ((r_global as u128) << 32)
+                | (((amt & 0x00FF_FFFF_FFFF_FFFF) as u128) << 64);
+            let w1 = ((amt >> 56) as u128) | ((page as u128) << 8);
+            acc_w0 = add_mod(mul_mod(acc_w0, step), w0);
+            acc_w1 = add_mod(mul_mod(acc_w1, step), w1);
+            continue;
         }
         let s_local = (s_global as usize) >> shard_shift;
         let page = match explicit_pages {
             Some(ep) => {
                 if ep[i] <= accounts[s_local].last_page {
-                    return ShardPhase1Result {
-                        ok: false,
-                        err_index: i,
-                        err_reason: "non-monotonic page_id",
-                        auth_ok: true,
-                        txs_executed: i,
-                    };
+                    first_state_err.get_or_insert((i, "non-monotonic page_id"));
                 }
                 ep[i]
             }
             None => match accounts[s_local].last_page.checked_add(1) {
                 Some(p) => p,
                 None => {
-                    return ShardPhase1Result {
-                        ok: false,
-                        err_index: i,
-                        err_reason: "page_id overflow",
-                        auth_ok: true,
-                        txs_executed: i,
-                    };
+                    first_state_err.get_or_insert((i, "page_id overflow"));
+                    accounts[s_local].last_page.wrapping_add(1)
                 }
             },
         };
@@ -1078,32 +1112,22 @@ fn execute_shard_phase1_scalar(
                 };
             }
         }
-        let Some(new_s_bal) = accounts[s_local].balance.checked_sub(amt) else {
-            return ShardPhase1Result {
-                ok: false,
-                err_index: i,
-                err_reason: "insufficient balance",
-                auth_ok: true,
-                txs_executed: i,
-            };
-        };
+        let (new_s_bal, underflow) = accounts[s_local].balance.overflowing_sub(amt);
+        if underflow {
+            first_state_err.get_or_insert((i, "insufficient balance"));
+        }
         accounts[s_local].balance = new_s_bal;
         accounts[s_local].last_page = page;
 
         let r_shard = (r_global as usize) & shard_mask;
         let r_local = (r_global as usize) >> shard_shift;
         if r_shard == shard_id {
-            let Some(new_r_bal) = accounts[r_local].balance.checked_add(amt) else {
-                return ShardPhase1Result {
-                    ok: false,
-                    err_index: i,
-                    err_reason: "recipient balance overflow",
-                    auth_ok: true,
-                    txs_executed: i,
-                };
-            };
+            let (new_r_bal, overflow) = accounts[r_local].balance.overflowing_add(amt);
+            if overflow {
+                first_state_err.get_or_insert((i, "recipient balance overflow"));
+            }
             accounts[r_local].balance = new_r_bal;
-        } else {
+        } else if first_state_err.is_none() {
             outbox[r_shard].push(CrossShardCredit {
                 recipient_local: r_local as u32,
                 _pad: 0,
@@ -1119,12 +1143,31 @@ fn execute_shard_phase1_scalar(
         acc_w1 = add_mod(mul_mod(acc_w1, step), w1);
     }
 
+    // L-13: Always verify batch auth BEFORE exposing any state error!
     let (auth_ok, _) = verify_shard_auth(resolved_auth, acc_w0, acc_w1);
+    if !auth_ok {
+        return ShardPhase1Result {
+            ok: false,
+            err_index: 0,
+            err_reason: "batch cryptographic MAC/USS check failed",
+            auth_ok: false,
+            txs_executed: n,
+        };
+    }
+    if let Some((err_index, err_reason)) = first_state_err {
+        return ShardPhase1Result {
+            ok: false,
+            err_index,
+            err_reason,
+            auth_ok: true,
+            txs_executed: err_index,
+        };
+    }
     ShardPhase1Result {
-        ok: auth_ok,
+        ok: true,
         err_index: 0,
-        err_reason: if auth_ok { "" } else { "batch cryptographic MAC/USS check failed" },
-        auth_ok,
+        err_reason: "",
+        auth_ok: true,
         txs_executed: n,
     }
 }
@@ -2123,36 +2166,34 @@ impl HyperShardedCluster {
             }
         }
 
-        // Pass 2: Execute mutations, enforce monetary conservation (H-05), and verify Mode A tag!
+        // Pass 2: Execute mutations, enforce monetary conservation (H-05), and verify Mode A tag
+        // BEFORE returning any state-dependent error (L-13)!
         let mut acc0 = 0u128;
         let mut acc1 = 0u128;
         let mut net_monetary_delta: i128 = 0;
+        let mut first_state_err: Option<HyperError> = None;
 
         for i in 0..n {
             let idx = object_indices[i];
             let Some(obj) = objs.get_mut(idx) else {
-                *objs = backup;
-                return Err(HyperError::ObjectNotFound {
-                    object_id: idx as u64,
-                });
+                if first_state_err.is_none() {
+                    first_state_err = Some(HyperError::ObjectNotFound {
+                        object_id: idx as u64,
+                    });
+                }
+                continue;
             };
-            if obj.owner_id != owner_ids[i] {
-                let expected = obj.owner_id;
-                let oid = obj.object_id;
-                *objs = backup;
-                return Err(HyperError::OwnedObjectOwnerMismatch {
-                    object_id: oid,
-                    expected,
+            if obj.owner_id != owner_ids[i] && first_state_err.is_none() {
+                first_state_err = Some(HyperError::OwnedObjectOwnerMismatch {
+                    object_id: obj.object_id,
+                    expected: obj.owner_id,
                     got: owner_ids[i],
                 });
             }
-            if obj.version != expected_versions[i] {
-                let exp = obj.version;
-                let oid = obj.object_id;
-                *objs = backup;
-                return Err(HyperError::OwnedObjectVersionMismatch {
-                    object_id: oid,
-                    expected: exp,
+            if obj.version != expected_versions[i] && first_state_err.is_none() {
+                first_state_err = Some(HyperError::OwnedObjectVersionMismatch {
+                    object_id: obj.object_id,
+                    expected: obj.version,
                     got: expected_versions[i],
                 });
             }
@@ -2166,21 +2207,35 @@ impl HyperShardedCluster {
             } else {
                 obj.state_value.checked_sub(deltas[i].unsigned_abs())
             };
-            let Some(v) = new_val else {
-                *objs = backup;
-                return Err(HyperError::InvalidTx {
-                    shard: shard_id,
-                    index: i,
-                    reason: "owned object balance underflow/overflow",
-                });
+            let v = match new_val {
+                Some(val) => val,
+                None => {
+                    if first_state_err.is_none() {
+                        first_state_err = Some(HyperError::InvalidTx {
+                            shard: shard_id,
+                            index: i,
+                            reason: "owned object balance underflow/overflow",
+                        });
+                    }
+                    if deltas[i] >= 0 {
+                        obj.state_value.wrapping_add(deltas[i] as u64)
+                    } else {
+                        obj.state_value.wrapping_sub(deltas[i].unsigned_abs())
+                    }
+                }
             };
-            let Some(next_ver) = obj.version.checked_add(1) else {
-                *objs = backup;
-                return Err(HyperError::InvalidTx {
-                    shard: shard_id,
-                    index: i,
-                    reason: "owned object version overflow",
-                });
+            let next_ver = match obj.version.checked_add(1) {
+                Some(nv) => nv,
+                None => {
+                    if first_state_err.is_none() {
+                        first_state_err = Some(HyperError::InvalidTx {
+                            shard: shard_id,
+                            index: i,
+                            reason: "owned object version overflow",
+                        });
+                    }
+                    obj.version.wrapping_add(1)
+                }
             };
             obj.state_value = v;
             obj.version = next_ver;
@@ -2188,15 +2243,15 @@ impl HyperShardedCluster {
             // Fold ALL 64 bits of state_value: top 8 bits (v >> 56) into w0[96..104],
             // bottom 56 bits into w1[64..120] (fixes C-14 2^56-multiple inflation!).
             let w0 = (obj.object_id as u128)
-                | ((obj.owner_id as u128) << 64)
+                | ((owner_ids[i] as u128) << 64)
                 | (((v >> 56) as u128) << 96);
-            let w1 = (obj.version as u128) | (((v & 0x00FF_FFFF_FFFF_FFFF) as u128) << 64);
+            let w1 = (next_ver as u128) | (((v & 0x00FF_FFFF_FFFF_FFFF) as u128) << 64);
             acc0 = add_mod(mul_mod(acc0, key.r_sq), w0);
             acc1 = add_mod(mul_mod(acc1, key.r_sq), w1);
         }
 
-        // H-13 & H-05: Verify Mode A batch tag BEFORE exposing conservation error so unauthenticated
-        // callers never probe monetary conservation state!
+        // H-13, H-05 & L-13: Verify Mode A batch tag BEFORE exposing ANY state or conservation
+        // error so unauthenticated callers never probe object ownership, version, or balance state!
         let computed = key.finalize_owned_object_tag(acc0, acc1);
         if !ct_eq_u128(computed, expected_tag) {
             *objs = backup;
@@ -2204,6 +2259,10 @@ impl HyperShardedCluster {
                 shard: shard_id,
                 verifier: verifier_id,
             });
+        }
+        if let Some(state_err) = first_state_err {
+            *objs = backup;
+            return Err(state_err);
         }
         // H-05: Enforce strict zero-sum conservation on monetary OwnedObjectSlot balances!
         if net_monetary_delta != 0 {
@@ -2705,6 +2764,33 @@ mod tests {
         if let Some(tags) = &mut bad_overdraft[3].per_sender_tags {
             tags[17] = compute_per_sender_tx_tag(sk3, s3, r3, 999_999, p);
         }
+        // L-13: Re-sign shard 3's Mode A batch MAC over the mutated overdraft amount so batch auth
+        // succeeds and Phase 1 legitimately reports the state-dependent insufficient-balance InvalidTx!
+        let ovf_key = ModeAVerifierKey::try_new(
+            3,
+            crate::field::random_nonzero_field_elem(),
+            crate::field::random_field_elem(),
+        )
+        .unwrap();
+        cluster_ovf.register_shard_mode_a_key(3, &ovf_key).unwrap();
+        let mut sim_pages = vec![0u64; accts_per_shard];
+        let mut pages3 = Vec::with_capacity(bad_overdraft[3].senders.len());
+        for &sg in &bad_overdraft[3].senders {
+            let sl = (sg as usize) >> 2;
+            sim_pages[sl] += 1;
+            pages3.push(sim_pages[sl]);
+        }
+        let (a0, a1) = compute_batch_poly_words_scalar(
+            &bad_overdraft[3].senders,
+            &bad_overdraft[3].recipients,
+            &bad_overdraft[3].amounts,
+            &pages3,
+            ovf_key.r_sq(),
+        );
+        bad_overdraft[3].auth = ShardBatchAuth::ModeAStride8PolyCw {
+            verifier_id: 3,
+            expected_tag: ovf_key.finalize_tag(a0, a1),
+        };
         assert!(matches!(
             cluster_ovf.execute_sharded_batch(&bad_overdraft),
             Err(HyperError::InvalidTx { shard: 3, .. })
@@ -2935,8 +3021,10 @@ mod tests {
             .unwrap();
         assert_eq!(ok_n, 4);
 
-        // Re-register fresh key and verify replaying stale version 0 MUST fail anti-equivocation!
+        // Re-register fresh key and sign over current objects while passing stale version 0:
+        // L-13 guarantees Mode A auth is verified first, then stale version 0 MUST fail anti-equivocation!
         cluster.register_owned_object_mode_a_key(0, &key_ok).unwrap();
+        let tag_replay = cluster.sign_owned_object_fast_batch(0, &indices, &deltas, &key_ok);
         assert!(matches!(
             cluster.execute_owned_object_fast_batch(
                 0,
@@ -2945,7 +3033,7 @@ mod tests {
                 &versions,
                 &deltas,
                 0,
-                tag_ok,
+                tag_replay,
                 Some(&owner_tags)
             ),
             Err(HyperError::OwnedObjectVersionMismatch { .. })
@@ -3329,5 +3417,42 @@ mod tests {
             .execute_sharded_batch(&retry_fresh_keys)
             .expect("C-12: rolled-back L1 batch must not permanently freeze honest accounts");
         assert_eq!(rcpt_ok.block_digest.len(), 32);
+
+        // L-13: Unauthenticated batch with an invalid tx (e.g. amount=0) MUST fail with
+        // InvalidBatchAuth BEFORE exposing InvalidTx, and unauthenticated OwnedObject batch with
+        // wrong owner_id MUST fail with InvalidBatchAuth BEFORE exposing OwnedObjectOwnerMismatch!
+        let mut unauth_bad_batches =
+            build_valid_mode_a_batches(&mut cluster, 4, 16, 4, 0, true, false, false);
+        unauth_bad_batches[0].amounts[0] = 0; // invalid tx invariant
+        unauth_bad_batches[0].auth = ShardBatchAuth::ModeAStride8PolyCw {
+            verifier_id: 0,
+            expected_tag: 0xDEAD_BEEF_CAFE_BABEu128, // bogus MAC
+        };
+        assert!(
+            matches!(
+                cluster.execute_sharded_batch(&unauth_bad_batches),
+                Err(HyperError::InvalidBatchAuth { shard: 0, .. })
+            ),
+            "L-13: invalid batch auth MUST be reported before state-dependent InvalidTx"
+        );
+
+        let key_l13 = ModeAVerifierKey::new(0, 7777, 8888);
+        cluster.register_owned_object_mode_a_key(0, &key_l13).unwrap();
+        let err_owned = cluster
+            .execute_owned_object_fast_batch(
+                0,
+                &[0],
+                &[999_999], // wrong owner_id!
+                &[1],
+                &[0],
+                0,
+                0x1234_5678u128, // bogus Mode A tag!
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err_owned, HyperError::InvalidBatchAuth { shard: 0, .. }),
+            "L-13: bogus OwnedObject batch auth MUST return InvalidBatchAuth before OwnedObjectOwnerMismatch, got {err_owned:?}"
+        );
     }
 }

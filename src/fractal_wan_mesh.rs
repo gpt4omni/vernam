@@ -11,7 +11,7 @@
 //! 2. **Homomorphic State-Delta Netting (`HomomorphicDeltaNetter`)**:
 //!    Folds epoch bursts into sorted unique account deltas verifying exact integer zero-sum
 //!    conservation in Z (not merely `mod PRIME_P`), full 64-bit amount binding, and an exact
-//!    112-byte [`ShardCheckpointHeader`].
+//!    176-byte [`ShardCheckpointHeader`].
 //! 3. **Zero-Dep Systematic Reed-Solomon DA over `F_(2^127 - 1)` (`RsErasureDa`)**:
 //!    Splits shard batches into `(k, n)` erasure-coded shreds committed with a SHA3-256 Merkle
 //!    tree (`da_root`), per-shred inclusion proofs, strict payload length bounds, and full
@@ -82,7 +82,7 @@ impl fmt::Display for FractalMeshError {
 impl std::error::Error for FractalMeshError {}
 
 // ============================================================================
-// 1. Exact 112-Byte `ShardCheckpointHeader` & `HomomorphicDeltaNetter`
+// 1. Exact 176-Byte `ShardCheckpointHeader` & `HomomorphicDeltaNetter`
 // ============================================================================
 
 /// Compact **176-byte** global beacon checkpoint emitted by an autonomous shard after netting
@@ -185,7 +185,7 @@ pub struct NettedEpochPackage {
     pub deltas: Vec<AccountNetDelta>,
     /// Raw bytes if every transaction had been broadcast globally without netting (`tx_count * 16 B`).
     pub raw_tx_bytes: usize,
-    /// Netted state-delta + 112B checkpoint bytes (`112 + deltas.len() * 20`).
+    /// Netted state-delta + 176B checkpoint bytes (`176 + deltas.len() * 20`).
     pub netted_delta_bytes: usize,
     /// Compression ratio `raw_tx_bytes / netted_delta_bytes`.
     pub compression_ratio: f64,

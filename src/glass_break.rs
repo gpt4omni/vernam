@@ -69,6 +69,9 @@ pub struct ChannelAnchorRecord {
 pub struct UniversalFraudVerifyContext<'a> {
     pub chain_id: u64,
     pub active_committee: Option<&'a BTreeSet<ValidatorId>>,
+    /// Historical committees indexed by epoch so `ShieldWithdraw` (`VSW2`) fraud proofs from
+    /// epoch `E` are strictly verified against epoch `E`'s committee (C-03).
+    pub committees_by_epoch: Option<&'a BTreeMap<u64, BTreeSet<ValidatorId>>>,
     /// Authenticated finalized parent `BlockHeader`s keyed by `parent.header_hash()` (C-02).
     pub known_parent_headers: Option<&'a BTreeMap<Digest32, crate::safety_finality::BlockHeader>>,
     pub tx_verifier: Option<&'a dyn crate::state_validity::TxAuthVerifier>,
@@ -88,6 +91,7 @@ impl Default for UniversalFraudVerifyContext<'_> {
         Self {
             chain_id: 1,
             active_committee: None,
+            committees_by_epoch: None,
             known_parent_headers: None,
             tx_verifier: None,
             registered_session_certs: None,
@@ -791,7 +795,8 @@ impl UniversalFraudCert {
                             &sfp.prev_header.state_root,
                             &sfp.prev_header.supply,
                         );
-                    if offending_header.height != parent_hdr.height.saturating_add(1)
+                    if offending_header.shard_id != parent_hdr.shard_id
+                        || parent_hdr.height.checked_add(1) != Some(offending_header.height)
                         || sfp.prev_header.height != parent_hdr.height
                         || sfp.prev_header.epoch != parent_hdr.epoch
                         || !ct_eq_32(&expected_prev_state_root, &parent_hdr.state_root)
@@ -864,10 +869,16 @@ impl UniversalFraudCert {
                     >(&sfp, &DynTxAuthRef(custom_tx_v))
                     .map_err(|e| GlassBreakError::InvalidProof(format!("{e:?}")))?;
                 } else {
+                    // C-03: Verify historical ShieldWithdraw (VSW2) strictly against epoch E's
+                    // historical committee (`committees_by_epoch[offending_header.epoch]`), never
+                    // falling back to a rotated `active_committee`!
+                    let historical_committee = ctx
+                        .committees_by_epoch
+                        .and_then(|m| m.get(&offending_header.epoch));
                     let tx_v = crate::protocol_bridge::BorrowedPublicTxAuthVerifier::new(
                         ctx.chain_id,
                         sfp.offending_height,
-                        ctx.active_committee.map(|c| (c, verifier)),
+                        historical_committee.map(|c| (c, verifier)),
                     );
                     crate::state_validity::verify_state_fraud_proof::<
                         crate::protocol_bridge::Sha3StateHash256,
@@ -1412,6 +1423,8 @@ pub struct GlassBreakCoordinator {
     shard_id: u16,
     current_epoch: u64,
     active_committee: BTreeSet<ValidatorId>,
+    /// Historical committees indexed by epoch for historical `ShieldWithdraw` fraud verification (C-03).
+    committees_by_epoch: BTreeMap<u64, BTreeSet<ValidatorId>>,
     last_safe_checkpoint: SubjectiveCheckpoint,
     diversity_policy: QuorumDiversityPolicy,
     state: GlassBreakState,
@@ -1448,11 +1461,14 @@ impl GlassBreakCoordinator {
                 need: 4,
             });
         }
+        let mut committees_by_epoch = BTreeMap::new();
+        committees_by_epoch.insert(current_epoch, committee_set.clone());
         Ok(Self {
             chain_id: 1,
             shard_id,
             current_epoch,
             active_committee: committee_set,
+            committees_by_epoch,
             last_safe_checkpoint,
             diversity_policy,
             state: GlassBreakState::Normal,
@@ -1467,10 +1483,54 @@ impl GlassBreakCoordinator {
         })
     }
 
-    /// Record an authenticated finalized parent `BlockHeader` for `StateFraud` anchoring (C-02).
-    pub fn record_known_parent_header(&mut self, parent_header: crate::safety_finality::BlockHeader) {
+    /// Record an authenticated finalized parent `BlockHeader` for `StateFraud` anchoring (C-02, M-20).
+    pub fn record_known_parent_header(
+        &mut self,
+        parent_header: crate::safety_finality::BlockHeader,
+    ) -> Result<(), GlassBreakError> {
+        if parent_header.shard_id != self.shard_id {
+            return Err(GlassBreakError::InvalidProof(format!(
+                "parent header shard {} does not match coordinator shard {}",
+                parent_header.shard_id, self.shard_id
+            )));
+        }
         self.known_parent_headers
             .insert(parent_header.header_hash(), parent_header);
+        Ok(())
+    }
+
+    /// Record a historical or current epoch committee without mutating `active_committee` (C-03).
+    pub fn record_epoch_committee(&mut self, epoch: u64, committee: BTreeSet<ValidatorId>) {
+        if !committee.is_empty() {
+            self.committees_by_epoch.insert(epoch, committee);
+        }
+    }
+
+    /// Rotate the active committee for `epoch`, preserving all prior epoch committees in
+    /// `committees_by_epoch` for historical `ShieldWithdraw` fraud verification (C-03).
+    pub fn set_active_committee_for_epoch(
+        &mut self,
+        epoch: u64,
+        committee: Vec<ValidatorId>,
+    ) -> Result<(), GlassBreakError> {
+        let committee_set: BTreeSet<ValidatorId> = committee.into_iter().collect();
+        if committee_set.len() < 4 {
+            return Err(GlassBreakError::InsufficientHonestCandidates {
+                have: committee_set.len(),
+                need: 4,
+            });
+        }
+        self.committees_by_epoch.insert(epoch, committee_set.clone());
+        if epoch >= self.current_epoch {
+            self.current_epoch = epoch;
+            self.active_committee = committee_set;
+        }
+        Ok(())
+    }
+
+    /// Historical committees indexed by epoch (C-03).
+    pub fn committees_by_epoch(&self) -> &BTreeMap<u64, BTreeSet<ValidatorId>> {
+        &self.committees_by_epoch
     }
 
     /// Configure the chain ID used when verifying `StateFraud` proofs (C-07).
@@ -1575,6 +1635,7 @@ impl GlassBreakCoordinator {
         let ctx = UniversalFraudVerifyContext {
             chain_id: self.chain_id,
             active_committee: Some(&self.active_committee),
+            committees_by_epoch: Some(&self.committees_by_epoch),
             known_parent_headers: Some(&self.known_parent_headers),
             tx_verifier: None,
             registered_session_certs: Some(&self.registered_session_certs),
@@ -1635,6 +1696,20 @@ impl GlassBreakCoordinator {
             .iter()
             .filter(|vid| self.active_committee.contains(vid))
             .count();
+
+        // H-22: If a pending Reconstituting plan contains ANY proven offender (including one newly
+        // proven during Reconstituting), immediately invalidate the stale plan and revert to Frozen!
+        if let GlassBreakState::Reconstituting { plan } = &self.state
+            && plan
+                .reconstituted_committee
+                .iter()
+                .any(|vid| self.proven_offenders.contains(vid))
+        {
+            self.state = GlassBreakState::Frozen {
+                compromised_epoch: plan.compromised_epoch,
+                last_safe_checkpoint: plan.last_safe_checkpoint.clone(),
+            };
+        }
 
         // C-11 & H-24: Freeze whenever newly proven active-committee offenders push
         // active_offenders > max_faults(), regardless of cert_epoch (so historical fraud certs
@@ -1860,6 +1935,12 @@ impl GlassBreakCoordinator {
 
         let new_set: BTreeSet<ValidatorId> =
             plan.reconstituted_committee.iter().copied().collect();
+        // H-22: Never activate a recovery plan whose reconstituted_committee contains any proven offender.
+        if new_set.iter().any(|vid| self.proven_offenders.contains(vid)) {
+            return Err(GlassBreakError::InvalidTransition(
+                "reconstituted committee contains a proven offender",
+            ));
+        }
         let bft = compute_bft_params(new_set.len()).map_err(|_| {
             GlassBreakError::InsufficientHonestCandidates {
                 have: new_set.len(),
@@ -1887,6 +1968,8 @@ impl GlassBreakCoordinator {
         }
 
         self.current_epoch = header.recovery_epoch;
+        self.committees_by_epoch
+            .insert(header.recovery_epoch, new_set.clone());
         self.active_committee = new_set;
         let rec_cp = header.to_subjective_checkpoint();
         self.last_safe_checkpoint = rec_cp;
@@ -2313,5 +2396,163 @@ mod tests {
         ];
         let plan = coord.propose_reconstitution(&candidates, 4).unwrap();
         assert_eq!(plan.reconstituted_committee.len(), 4);
+    }
+
+    #[test]
+    fn test_h22_offender_proven_during_reconstituting_blocks_activate_recovery_and_m20_shard_check() {
+        let mut tok = TokenomicsEngine::with_defaults();
+        tok.mint_genesis_supply(500_000 * VERN_PER_VRNM).unwrap();
+        let mut auth = ValidatorAuthRegistry::new();
+        let mut keys = Vec::new();
+        for id in 0..7u64 {
+            let k = HashOtsValidatorKey::from_seed(id, [id as u8 + 70; 32]);
+            auth.register_public_key(k.public_key());
+            keys.push(k);
+            if id < 4 {
+                tok.register_genesis_validator(id).unwrap();
+            }
+        }
+
+        let safe_cp = SubjectiveCheckpoint {
+            height: 10,
+            header_hash: [0x11; 32],
+            state_root: [0x22; 32],
+            validator_set_root: [0x33; 32],
+        };
+        let mut coord = GlassBreakCoordinator::new(
+            0,
+            5,
+            vec![0, 1, 2, 3],
+            safe_cp,
+            QuorumDiversityPolicy::default(),
+        )
+        .unwrap();
+
+        // M-20: Cross-shard parent header MUST be rejected by record_known_parent_header.
+        let wrong_shard_parent = BlockHeader {
+            shard_id: 7,
+            height: 10,
+            epoch: 5,
+            view: 0,
+            proposer_id: 0,
+            prev_header_hash: GENESIS_HEADER_HASH,
+            tx_root: [0x10; 32],
+            state_root: [0x20; 32],
+            validator_set_root: [0x30; 32],
+            nullifier_root: [0x40; 32],
+            total_minted: 0,
+            total_burned: 0,
+            circulating_supply: 0,
+            timestamp_secs: 1_700_000_010,
+        };
+        assert!(
+            coord.record_known_parent_header(wrong_shard_parent).is_err(),
+            "M-20: cross-shard parent header MUST be rejected"
+        );
+
+        // Freeze shard by proving V0 and V1 equivocated.
+        let h_a = BlockHeader {
+            shard_id: 0,
+            height: 11,
+            epoch: 5,
+            view: 0,
+            proposer_id: 0,
+            prev_header_hash: GENESIS_HEADER_HASH,
+            tx_root: [0x11; 32],
+            state_root: [0x11; 32],
+            validator_set_root: [0x01; 32],
+            nullifier_root: [0x02; 32],
+            total_minted: 0,
+            total_burned: 0,
+            circulating_supply: 0,
+            timestamp_secs: 1_700_000_011,
+        };
+        let mut h_b = h_a.clone();
+        h_b.state_root = [0x99; 32];
+        for vid in [0u64, 1u64] {
+            let eq = EquivocationProof {
+                validator_id: vid,
+                height: 11,
+                view_a: 0,
+                view_b: 0,
+                phase: VotePhase::Commit,
+                phase_b: None,
+                sig_a: keys[vid as usize].sign_message(&h_a.vote_sign_bytes(VotePhase::Commit)),
+                header_a: h_a.clone(),
+                sig_b: keys[vid as usize].sign_message(&h_b.vote_sign_bytes(VotePhase::Commit)),
+                header_b: h_b.clone(),
+            };
+            let cert = UniversalFraudCert::from_verified_equivocation(0, &eq, &auth).unwrap();
+            coord.ingest_fraud_cert(cert, &auth, &mut tok).unwrap();
+        }
+        assert!(coord.is_frozen());
+
+        // Propose reconstitution with {3, 4, 5, 6}.
+        let candidates = vec![
+            RecoveryCandidate {
+                validator_id: 3,
+                was_honest_core_survivor: true,
+                verified_pop_epochs: 5,
+                diversity: diverse_profile(0),
+            },
+            RecoveryCandidate {
+                validator_id: 4,
+                was_honest_core_survivor: false,
+                verified_pop_epochs: 4,
+                diversity: diverse_profile(1),
+            },
+            RecoveryCandidate {
+                validator_id: 5,
+                was_honest_core_survivor: false,
+                verified_pop_epochs: 4,
+                diversity: diverse_profile(2),
+            },
+            RecoveryCandidate {
+                validator_id: 6,
+                was_honest_core_survivor: false,
+                verified_pop_epochs: 4,
+                diversity: diverse_profile(3),
+            },
+        ];
+        let plan = coord.propose_reconstitution(&candidates, 4).unwrap();
+        assert_eq!(plan.reconstituted_committee, vec![3, 4, 5, 6]);
+
+        // Build valid RecoveryGenesisHeader signed by {4, 5, 6} (3-of-4).
+        let mut rec_hdr = plan.build_genesis_header();
+        let rec_msg = rec_hdr.sign_bytes();
+        rec_hdr.signatures = [4usize, 5, 6]
+            .iter()
+            .map(|&i| keys[i].sign_message(&rec_msg))
+            .collect();
+
+        // While Reconstituting, fraud cert arrives proving planned member V3 equivocated!
+        let eq3 = EquivocationProof {
+            validator_id: 3,
+            height: 11,
+            view_a: 0,
+            view_b: 0,
+            phase: VotePhase::Commit,
+            phase_b: None,
+            sig_a: keys[3].sign_message(&h_a.vote_sign_bytes(VotePhase::Commit)),
+            header_a: h_a.clone(),
+            sig_b: keys[3].sign_message(&h_b.vote_sign_bytes(VotePhase::Commit)),
+            header_b: h_b.clone(),
+        };
+        let cert3 = UniversalFraudCert::from_verified_equivocation(0, &eq3, &auth).unwrap();
+        coord.ingest_fraud_cert(cert3, &auth, &mut tok).unwrap();
+
+        // H-22: Coordinator MUST have reverted from Reconstituting -> Frozen and MUST reject activate_recovery!
+        assert!(matches!(coord.state(), GlassBreakState::Frozen { .. }));
+        assert!(
+            coord.activate_recovery(rec_hdr.clone(), &auth).is_err(),
+            "H-22: activate_recovery MUST reject plan containing slashed offender V3"
+        );
+
+        // Even if state were directly Reconstituting with V3 in proven_offenders, activate_recovery still fails closed!
+        coord.state = GlassBreakState::Reconstituting { plan };
+        assert!(
+            coord.activate_recovery(rec_hdr, &auth).is_err(),
+            "H-22: activate_recovery defense-in-depth MUST reject any plan containing proven_offenders"
+        );
     }
 }

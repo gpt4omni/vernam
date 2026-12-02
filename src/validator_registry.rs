@@ -795,9 +795,93 @@ impl ValidatorRegistry {
             .filter_map(|id| self.records.get(id).map(|r| r.identity.diversity))
             .collect();
 
+        // H-26: If slashing dropped ActiveCore below the minimum BFT size of 4 (e.g. < 3 seats),
+        // single-candidate testing hits `compute_bft_params(<= 3) -> Err` and deadlocks forever.
+        // Recover by atomically searching for the first diverse batch that restores size 4 before
+        // resuming normal per-seat promotions.
+        if candidate_profiles.len() < 4 && self.max_core_seats >= 4 {
+            let needed = 4 - candidate_profiles.len();
+            if eligible.len() >= needed {
+                fn find_diverse_floor_batch(
+                    eligible: &[ValidatorId],
+                    start_idx: usize,
+                    needed: usize,
+                    base_profiles: &[QuorumDiversityProfile],
+                    picked: &mut Vec<ValidatorId>,
+                    picked_profiles: &mut Vec<QuorumDiversityProfile>,
+                    records: &BTreeMap<ValidatorId, ValidatorRecord>,
+                    policy: &QuorumDiversityPolicy,
+                    bft4: crate::dynamic_quorum::BftParams,
+                ) -> bool {
+                    if picked.len() == needed {
+                        let mut combined =
+                            Vec::with_capacity(base_profiles.len() + picked_profiles.len());
+                        combined.extend_from_slice(base_profiles);
+                        combined.extend_from_slice(picked_profiles);
+                        return policy.validate(&combined, bft4).is_ok();
+                    }
+                    let remaining_slots = needed - picked.len();
+                    if eligible.len().saturating_sub(start_idx) < remaining_slots {
+                        return false;
+                    }
+                    let search_end = eligible.len().min(start_idx + 32);
+                    for i in start_idx..search_end {
+                        let vid = eligible[i];
+                        picked.push(vid);
+                        picked_profiles.push(records[&vid].identity.diversity);
+                        if find_diverse_floor_batch(
+                            eligible,
+                            i + 1,
+                            needed,
+                            base_profiles,
+                            picked,
+                            picked_profiles,
+                            records,
+                            policy,
+                            bft4,
+                        ) {
+                            return true;
+                        }
+                        picked.pop();
+                        picked_profiles.pop();
+                    }
+                    false
+                }
+
+                if let Ok(bft4) = compute_bft_params(4) {
+                    let mut batch_ids = Vec::with_capacity(needed);
+                    let mut batch_profiles = Vec::with_capacity(needed);
+                    if find_diverse_floor_batch(
+                        &eligible,
+                        0,
+                        needed,
+                        &candidate_profiles,
+                        &mut batch_ids,
+                        &mut batch_profiles,
+                        &self.records,
+                        &self.diversity_policy,
+                        bft4,
+                    ) {
+                        candidate_profiles.extend(batch_profiles);
+                        for vid in batch_ids {
+                            if let Some(rec) = self.records.get_mut(&vid) {
+                                rec.lifecycle = ValidatorLifecycle::ActiveCore {
+                                    admitted_epoch: epoch,
+                                };
+                            }
+                            promoted.push(vid);
+                        }
+                    }
+                }
+            }
+        }
+
         for vid in eligible {
             if promoted.len() >= max_promote {
                 break;
+            }
+            if promoted.contains(&vid) {
+                continue;
             }
             let div = self.records[&vid].identity.diversity;
             let mut trial_profiles = candidate_profiles.clone();
@@ -856,13 +940,16 @@ impl ValidatorRegistry {
     }
 
     /// Execute deterministic Glass-Break Honest-Minority committee reconstitution:
-    /// permanently ejects 100% of `plan.slashed_offenders`, enforces `recovery_epoch >= current_epoch`,
-    /// atomically pre-validates EVERY reconstituted member (preserving demand-scaled Outer Pool
-    /// bonds `v.bond >= required_bond && v.bond == v.required_bond`) and `>= 4` active seats
-    /// BEFORE mutating `self.records`, `tokenomics`, or `self.current_epoch` (H-23).
+    /// verifies `>= 2f_new + 1` quorum signatures on `recovery_header` matching `plan`, validates
+    /// 4D `diversity_policy` across the target committee, permanently ejects 100% of
+    /// `plan.slashed_offenders`, enforces `recovery_epoch >= current_epoch`, and atomically
+    /// pre-validates EVERY reconstituted member (preserving demand-scaled Outer Pool bonds)
+    /// BEFORE mutating `self.records`, `tokenomics`, or `self.current_epoch` (H-23, H-26).
     pub fn reconstitute_after_glass_break(
         &mut self,
         plan: &crate::glass_break::RecoveryCommitteePlan,
+        recovery_header: &crate::glass_break::RecoveryGenesisHeader,
+        verifier: &dyn ConsensusAuthVerifier,
         tokenomics: &mut TokenomicsEngine,
     ) -> Result<Vec<ValidatorId>, RegistryError> {
         let recovery_epoch = plan.recovery_epoch;
@@ -882,9 +969,47 @@ impl ValidatorRegistry {
                 target_set.len()
             )));
         }
-        // H-23: Pre-validate EVERY member of `plan.reconstituted_committee` atomically BEFORE any
-        // mutation so ActiveCore can NEVER drop below 4 seats or silently skip demand-scaled bonds!
+
+        // H-26: Verify RecoveryGenesisHeader matches plan deterministically AND carries a valid
+        // >= 2f_new + 1 quorum of signatures from distinct non-offender members of `target_set`.
+        let expected_genesis = plan.build_genesis_header();
+        if recovery_header.shard_id != expected_genesis.shard_id
+            || recovery_header.recovery_epoch != expected_genesis.recovery_epoch
+            || recovery_header.parent_checkpoint_height
+                != expected_genesis.parent_checkpoint_height
+            || recovery_header.parent_checkpoint_hash != expected_genesis.parent_checkpoint_hash
+            || recovery_header.parent_state_root != expected_genesis.parent_state_root
+            || recovery_header.slashed_offenders_root != expected_genesis.slashed_offenders_root
+            || recovery_header.new_validator_set_root != expected_genesis.new_validator_set_root
+            || recovery_header.fraud_bundle_root != expected_genesis.fraud_bundle_root
+        {
+            return Err(RegistryError::InvalidSignature(
+                "RecoveryGenesisHeader fields do not match RecoveryCommitteePlan".into(),
+            ));
+        }
+        let required_quorum = crate::safety_finality::bft_quorum_size(target_set.len());
+        let header_msg = recovery_header.sign_bytes();
+        let mut valid_signers = BTreeSet::new();
+        for sig in &recovery_header.signatures {
+            if !target_set.contains(&sig.validator_id) || offender_set.contains(&sig.validator_id) {
+                continue;
+            }
+            if verifier.verify_validator_vote(sig.validator_id, &header_msg, sig) {
+                valid_signers.insert(sig.validator_id);
+            }
+        }
+        if valid_signers.len() < required_quorum {
+            return Err(RegistryError::InvalidSignature(format!(
+                "RecoveryGenesisHeader has {} valid committee signatures, need >= {required_quorum}",
+                valid_signers.len()
+            )));
+        }
+
+        // H-23 & H-26: Pre-validate EVERY member of `plan.reconstituted_committee` and 4D diversity
+        // policy atomically BEFORE any mutation so ActiveCore can NEVER drop below 4 seats,
+        // bypass 4D diversity, or silently skip demand-scaled bonds!
         let required_bond = tokenomics.config().required_bond;
+        let mut target_profiles = Vec::with_capacity(plan.reconstituted_committee.len());
         for &vid in &plan.reconstituted_committee {
             if offender_set.contains(&vid) {
                 return Err(RegistryError::InvalidLifecycleTransition(format!(
@@ -919,7 +1044,13 @@ impl ValidatorRegistry {
                     "reconstituted validator {vid} lacks full demand-scaled bond in TokenomicsEngine"
                 )));
             }
+            target_profiles.push(rec.identity.diversity);
         }
+        let target_bft = compute_bft_params(target_profiles.len())
+            .map_err(|e| RegistryError::InvalidLifecycleTransition(e.to_string()))?;
+        self.diversity_policy
+            .validate(&target_profiles, target_bft)
+            .map_err(|e| RegistryError::DiversityViolation(e.to_string()))?;
 
         // All pre-checks passed; apply reconstitution atomically.
         for &offender in &plan.slashed_offenders {
@@ -1342,5 +1473,181 @@ mod tests {
             reg.submit_unbond_tx(&utx6, &auth, &mut tok),
             Err(RegistryError::InvalidLifecycleTransition(_))
         ));
+    }
+
+    #[test]
+    fn test_h26_reconstitution_enforces_quorum_sigs_and_diversity_and_under_quorum_rotation_recovers() {
+        let mut tok = TokenomicsEngine::with_defaults();
+        tok.mint_genesis_supply(1_000_000 * VERN_PER_VRNM).unwrap();
+
+        let mut auth = ValidatorAuthRegistry::new();
+        let mut keys = Vec::new();
+        let mut genesis_vals = Vec::new();
+        for id in 0..4u64 {
+            let k = HashOtsValidatorKey::from_seed(id, [id as u8 + 10; 32]);
+            auth.register_public_key(k.public_key());
+            genesis_vals.push(make_identity(id, &k));
+            keys.push(k);
+        }
+
+        let mut bond_policy = CoreBondPolicy::default();
+        bond_policy.outer_pool_probation_epochs = 1;
+        bond_policy.unbonding_epochs = 3;
+        bond_policy.rotation_window_epochs = 10;
+        bond_policy.max_bond_per_seat = Some(DEFAULT_REQUIRED_BOND);
+
+        let mut reg = ValidatorRegistry::from_genesis(
+            GenesisConfig {
+                chain_id: "vernam-h26-1".into(),
+                genesis_timestamp_secs: 1_700_000_000,
+                genesis_validators: genesis_vals,
+                bond_policy,
+                diversity_policy: QuorumDiversityPolicy::default(),
+                allow_simulated_pop: false,
+                max_core_seats: 16,
+            },
+            &mut tok,
+        )
+        .unwrap();
+
+        // Enroll 4 OuterPoolProbation candidates:
+        // V4, V5 have diverse profiles (indices 4%4=0, 5%4=1 -> match V0/V1 niches),
+        // V6, V7 have identical OS/ISA/ASN to V2 so a non-diverse committee fails 4D diversity.
+        for id in 4..8u64 {
+            let k = HashOtsValidatorKey::from_seed(id, [id as u8 + 50; 32]);
+            auth.register_public_key(k.public_key());
+            let mut ident = make_identity(id, &k);
+            if id >= 6 {
+                // Make V6 and V7 share V2's exact diversity profile for testing 4D diversity rejection.
+                ident.diversity = make_identity(2, &keys[2]).diversity;
+            }
+            let mut btx = BondValidatorTx {
+                chain_id: "vernam-h26-1".into(),
+                identity: ident,
+                bond_amount: DEFAULT_REQUIRED_BOND,
+                epoch: 0,
+                sig: ValidatorVoteSig {
+                    validator_id: id,
+                    ots_sig_bytes: Vec::new(),
+                    uss_tag: None,
+                },
+            };
+            btx.sig = k.sign_message(&btx.sign_bytes());
+            reg.submit_bond_tx(&btx, &auth, &mut tok).unwrap();
+            reg.record_verified_pop(id, 0, PopTransportProvenance::Tier1EtsiQkd)
+                .unwrap();
+            keys.push(k);
+        }
+
+        // 1. Test reconstitute_after_glass_break:
+        // (a) Unsigned RecoveryGenesisHeader MUST be rejected!
+        let valid_plan = crate::glass_break::RecoveryCommitteePlan {
+            shard_id: 0,
+            compromised_epoch: 0,
+            recovery_epoch: 1,
+            last_safe_checkpoint: crate::safety_finality::SubjectiveCheckpoint {
+                height: 5,
+                header_hash: [0x11; 32],
+                state_root: [0x22; 32],
+                validator_set_root: [0x33; 32],
+            },
+            slashed_offenders: vec![0, 1],
+            reconstituted_committee: vec![2, 3, 4, 5],
+            recovery_seed: [0x44; 32],
+            fraud_bundle_root: [0x55; 32],
+        };
+        let unsigned_hdr = valid_plan.build_genesis_header();
+        assert!(
+            matches!(
+                reg.reconstitute_after_glass_break(&valid_plan, &unsigned_hdr, &auth, &mut tok),
+                Err(RegistryError::InvalidSignature(_))
+            ),
+            "H-26: unsigned RecoveryGenesisHeader MUST be rejected"
+        );
+
+        // (b) Signed RecoveryGenesisHeader with non-diverse committee {2, 3, 6, 7} MUST fail DiversityViolation!
+        let bad_div_plan = crate::glass_break::RecoveryCommitteePlan {
+            reconstituted_committee: vec![2, 3, 6, 7],
+            ..valid_plan.clone()
+        };
+        let mut bad_div_hdr = bad_div_plan.build_genesis_header();
+        let bad_msg = bad_div_hdr.sign_bytes();
+        bad_div_hdr.signatures = [2usize, 3, 6]
+            .iter()
+            .map(|&i| keys[i].sign_message(&bad_msg))
+            .collect();
+        assert!(
+            matches!(
+                reg.reconstitute_after_glass_break(&bad_div_plan, &bad_div_hdr, &auth, &mut tok),
+                Err(RegistryError::DiversityViolation(_))
+            ),
+            "H-26: reconstituted committee violating 4D diversity MUST be rejected"
+        );
+
+        // (c) Properly quorum-signed AND 4D-diverse plan {2, 3, 4, 5} succeeds!
+        let mut reg_for_reconst = reg.clone();
+        let mut tok_for_reconst = tok.clone();
+        let mut signed_hdr = valid_plan.build_genesis_header();
+        let msg = signed_hdr.sign_bytes();
+        signed_hdr.signatures = [2usize, 3, 4]
+            .iter()
+            .map(|&i| keys[i].sign_message(&msg))
+            .collect();
+        let activated = reg_for_reconst
+            .reconstitute_after_glass_break(&valid_plan, &signed_hdr, &auth, &mut tok_for_reconst)
+            .expect("H-26: quorum-signed diverse reconstitution must succeed");
+        assert_eq!(activated, vec![2, 3, 4, 5]);
+
+        // 2. Test under-quorum rotation recovery when slashing drops active_core.len() to 2 (< 3)!
+        // Slash V0 and V1 via equivocation proofs so only {2, 3} remain in ActiveCore.
+        for offender in [0u64, 1u64] {
+            let h_a = BlockHeader {
+                shard_id: 0,
+                height: 20,
+                epoch: 0,
+                view: 0,
+                proposer_id: offender,
+                prev_header_hash: GENESIS_HEADER_HASH,
+                tx_root: [0xAA; 32],
+                state_root: [0xAA; 32],
+                validator_set_root: [0x01; 32],
+                nullifier_root: [0x02; 32],
+                total_minted: 0,
+                total_burned: 0,
+                circulating_supply: 0,
+                timestamp_secs: 1_700_000_020,
+            };
+            let mut h_b = h_a.clone();
+            h_b.state_root = [0xBB; 32];
+            let eq = EquivocationProof {
+                validator_id: offender,
+                height: 20,
+                view_a: 0,
+                view_b: 0,
+                phase: VotePhase::Commit,
+                phase_b: None,
+                sig_a: keys[offender as usize].sign_message(&h_a.vote_sign_bytes(VotePhase::Commit)),
+                header_a: h_a,
+                sig_b: keys[offender as usize].sign_message(&h_b.vote_sign_bytes(VotePhase::Commit)),
+                header_b: h_b,
+            };
+            reg.apply_equivocation_proof(&eq, &auth, &mut tok).unwrap();
+        }
+        assert_eq!(reg.active_core_ids(), vec![2, 3]);
+
+        // Rotate at epoch 1: MUST NOT deadlock at len=2; batch-promotes {4, 5} to restore 4 diverse seats!
+        let beacon1 = EpochBeaconOutput {
+            epoch: 1,
+            gamma: 0x9988_7766_5544_3321u128,
+            qualified_validators: vec![2, 3],
+            reconstructed_validators: Vec::new(),
+            disqualified_validators: Vec::new(),
+        };
+        let receipt = reg
+            .rotate_epoch_committee_with_tokenomics(&beacon1, [0x77; 32], &mut tok)
+            .expect("H-26: rotation from active_core.len() == 2 must recover without deadlocking");
+        assert_eq!(receipt.active_core.len(), 4);
+        assert!(receipt.promoted_to_core.contains(&4));
+        assert!(receipt.promoted_to_core.contains(&5));
     }
 }

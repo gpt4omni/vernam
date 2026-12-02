@@ -64,18 +64,21 @@ const MIX_K9: u128 = 0x67E1_49C3_2B8D_75A1_8E37_51C9_4D2A_3F6B;
 /// Configuration for a `(threshold, num_validators)` beacon committee.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BeaconConfig {
-    /// Reconstruction & privacy threshold `t`.
-    /// For BFT `N = 3f + 1`, `t = 2f + 1 = N - f`.
+    /// Polynomial reconstruction & privacy threshold `t` (degree `d = t - 1`).
+    /// For BFT `N = 3f + 1`, `t = f + 1` (`d = f`) giving full BGW/Reed-Solomon unique-decoding
+    /// distance `N - d = 2f + 1 >= 2d + 1` (C-05).
     pub threshold: usize,
     /// Total number of validators `N`.
     pub num_validators: usize,
-    /// Maximum Byzantine validators `f` tolerated without aborting (`N - t`).
+    /// Maximum Byzantine validators `f` tolerated without aborting (`(N - 1) / 3` for BFT).
     pub max_faults: usize,
 }
 
 impl BeaconConfig {
-    /// Standard BFT configuration for `N` validators:
-    /// `f = (N - 1) / 3` and `threshold = N - f` (i.e., `t = 2f + 1` for `N = 3f + 1`).
+    /// Standard BGW/BFT IT-VSS configuration for `N` validators:
+    /// `f = (N - 1) / 3`, `threshold = f + 1` (polynomial degree `d = f`), and BFT quorum
+    /// `quorum() = N - f = 2f + 1` so `N - f >= 2d + 1` guarantees unique decoding against `f`
+    /// colluding Byzantine nodes including dealer + partner coalitions (C-05).
     pub fn bft(num_validators: usize) -> Result<Self, BeaconError> {
         if num_validators == 0 {
             return Err(BeaconError::InvalidConfig(
@@ -83,11 +86,12 @@ impl BeaconConfig {
             ));
         }
         let max_faults = (num_validators - 1) / 3;
-        let threshold = num_validators - max_faults;
+        let threshold = max_faults + 1;
         Self::new(threshold, num_validators)
     }
 
-    /// Custom `(threshold, num_validators)` configuration with `1 <= threshold <= num_validators`.
+    /// Custom `(threshold, num_validators)` configuration enforcing BGW unique-decoding distance
+    /// `2 * (threshold - 1) + 1 <= num_validators - max_faults` (C-05).
     pub fn new(threshold: usize, num_validators: usize) -> Result<Self, BeaconError> {
         if num_validators == 0 {
             return Err(BeaconError::InvalidConfig(
@@ -116,12 +120,29 @@ impl BeaconConfig {
                 "beacon config dimensions overflow usize".to_string(),
             ));
         }
-        let max_faults = num_validators - threshold;
+        let max_faults = (threshold - 1)
+            .min((num_validators - 1) / 3)
+            .min(num_validators - threshold);
+        // C-05: Enforce unique Reed-Solomon decoding distance `N - f >= 2d + 1` where `d = t - 1`.
+        let degree = threshold - 1;
+        let min_honest = num_validators - max_faults;
+        if degree.saturating_mul(2).saturating_add(1) > min_honest {
+            return Err(BeaconError::InvalidConfig(format!(
+                "polynomial degree d={degree} violates BGW unique decoding bound 2d+1 <= N-f ({min_honest})"
+            )));
+        }
         Ok(Self {
             threshold,
             num_validators,
             max_faults,
         })
+    }
+
+    /// BFT honest-majority quorum size `N - f` (`2f + 1` for `N = 3f + 1`) required for
+    /// public complaint resolutions and maximal honest-clique reconstruction (C-05).
+    #[inline]
+    pub const fn quorum(&self) -> usize {
+        self.num_validators - self.max_faults
     }
 
     /// Exact plaintext byte length of a serialized `SecretShareRecord` for this config.
@@ -1267,8 +1288,13 @@ pub struct VernamBeacon {
     complaints_by_dealer: BTreeMap<u32, BTreeSet<u32>>,
     /// Blinded IC-MAC disputes `(dealer_id, holder_id, accuser_id) -> (c, masked_m, masked_tag)` (C-08).
     ic_mac_disputes: BTreeMap<(u32, u32, u32), (u128, u128, u128)>,
-    /// Published IC-MAC resolutions and `(holder_confirmed, accuser_confirmed)` flags (C-08).
-    ic_mac_resolutions: BTreeMap<(u32, u32, u32), (IcVerifierKey, bool, bool)>,
+    /// Published IC-MAC resolutions keyed per candidate `(vk.r, vk.a1, vk.a2)` -> `(holder_ok, accuser_ok)`
+    /// so a Byzantine first-writer submitting a bogus `vk` or `valid: false` vote can NEVER drop
+    /// honest resolutions or halt the beacon (C-06, C-08).
+    ic_mac_resolutions: BTreeMap<(u32, u32, u32), BTreeMap<(u128, u128, u128), (bool, bool)>>,
+    /// Per `(dealer_id, holder_id, accuser_id)` voters who already cast a `valid == true` IC-MAC
+    /// resolution vote (bounds candidates per dispute to at most 2: holder and accuser, C-06).
+    ic_mac_resolution_voters: BTreeMap<(u32, u32, u32), BTreeSet<u32>>,
     /// Approved resolutions keyed per candidate `row_poly` so a Byzantine first-writer
     /// cannot poison honest resolution votes for `(dealer_id, target_id)`.
     resolution_votes: BTreeMap<(u32, u32), BTreeMap<Vec<u128>, BTreeSet<u32>>>,
@@ -1314,6 +1340,7 @@ impl VernamBeacon {
             complaints_by_dealer: BTreeMap::new(),
             ic_mac_disputes: BTreeMap::new(),
             ic_mac_resolutions: BTreeMap::new(),
+            ic_mac_resolution_voters: BTreeMap::new(),
             resolution_votes: BTreeMap::new(),
             resolution_voters: BTreeMap::new(),
             public_resolved_shares: BTreeMap::new(),
@@ -1936,21 +1963,33 @@ impl VernamBeacon {
         if vk.r == 0 || vk.r >= PRIME_P || vk.a1 >= PRIME_P || vk.a2 >= PRIME_P {
             return Ok(());
         }
+        // C-06: Ignore negative votes (`!vote.valid`) and non-participant voters without allocating
+        // or pinning any candidate `vk`, and store verified `valid == true` votes per candidate
+        // `(vk.r, vk.a1, vk.a2)` (at most 1 positive vote per distinct participant) so a Byzantine
+        // accuser can NEVER first-writer poison honest dealers' IC-MAC resolutions!
+        if !vote.valid {
+            return Ok(());
+        }
+        if vote.voter_id != resolution.holder_id && vote.voter_id != resolution.accuser_id {
+            return Ok(());
+        }
         let key = (resolution.dealer_id, resolution.holder_id, resolution.accuser_id);
+        let voters_seen = self.ic_mac_resolution_voters.entry(key).or_default();
+        if !voters_seen.insert(vote.voter_id) {
+            return Ok(());
+        }
+        let vk_tuple = (vk.r, vk.a1, vk.a2);
         let entry = self
             .ic_mac_resolutions
             .entry(key)
-            .or_insert_with(|| (vk.clone(), false, false));
-        if &entry.0 != vk {
-            return Ok(());
+            .or_default()
+            .entry(vk_tuple)
+            .or_insert((false, false));
+        if vote.voter_id == resolution.holder_id {
+            entry.0 = true;
         }
-        if vote.valid {
-            if vote.voter_id == resolution.holder_id {
-                entry.1 = true;
-            }
-            if vote.voter_id == resolution.accuser_id {
-                entry.2 = true;
-            }
+        if vote.voter_id == resolution.accuser_id {
+            entry.1 = true;
         }
         Ok(())
     }
@@ -2086,7 +2125,7 @@ impl VernamBeacon {
                             .and_then(|candidates| {
                                 candidates
                                     .iter()
-                                    .find(|(_, voters)| voters.len() >= self.config.threshold)
+                                    .find(|(_, voters)| voters.len() >= self.config.quorum())
                                     .map(|(row_poly, _)| row_poly)
                             });
                         match approved_row {
@@ -2125,18 +2164,35 @@ impl VernamBeacon {
                     let resolved = self
                         .ic_mac_resolutions
                         .get(&(dealer_id, holder_id, accuser_id))
-                        .cloned();
+                        .and_then(|cands| {
+                            // C-06: Prefer a holder-confirmed verifier key; otherwise accept an
+                            // accuser-confirmed key that disproves the claimed masked response.
+                            cands
+                                .iter()
+                                .find(|(_, (holder_ok, _))| *holder_ok)
+                                .or_else(|| {
+                                    cands.iter().find(|((r, a1, a2), (_, accuser_ok))| {
+                                        let vk = IcVerifierKey {
+                                            r: *r,
+                                            a1: *a1,
+                                            a2: *a2,
+                                        };
+                                        *accuser_ok && !vk.verify_masked_response(c, m, t)
+                                    })
+                                })
+                                .map(|(&(r, a1, a2), &(holder_ok, _))| {
+                                    (IcVerifierKey { r, a1, a2 }, holder_ok)
+                                })
+                        });
                     match resolved {
-                        Some((vk, holder_ok, accuser_ok))
-                            if holder_ok || (accuser_ok && !vk.verify_masked_response(c, m, t)) =>
-                        {
+                        Some((vk, holder_ok)) => {
                             if holder_ok && self.validator_id == accuser_id {
                                 if let Some(rec) = self.received_shares.get_mut(&dealer_id) {
                                     rec.ic_verifier_keys[holder_id as usize] = vk;
                                 }
                             }
                         }
-                        _ => {
+                        None => {
                             dealer_ok = false;
                             break;
                         }
@@ -2274,32 +2330,35 @@ impl VernamBeacon {
             return Ok(false);
         }
 
-        // C-07 & C-09: Verify `reveal.univariate_poly` against ALL collected non-dealer
-        // bivariate + IC-MAC verified share points. Require at least `threshold - 1` verified
-        // non-dealer points (or `threshold` when `self.validator_id == reveal.dealer_id` since
-        // self is included), and when `>= threshold` points are present also verify degree-(t-1)
-        // consistency across all collected points.
+        // C-05, C-07 & C-09: Verify `reveal.univariate_poly` (degree d = f) against collected
+        // bivariate + IC-MAC verified share points. Require at least `quorum - 1 = 2f` matching
+        // verified non-dealer points (or `quorum = 2f + 1` when `self.validator_id == dealer_id`).
+        // Because any forged degree-f polynomial can match at most `f` honest + `(f - 1)` corrupt
+        // non-dealer nodes (`2f - 1 < 2f`), no forged SecretReveal can EVER pass!
         let holder_points = self.collect_verified_dealer_points(reveal.dealer_id);
         let min_required = if self.validator_id == reveal.dealer_id {
-            self.config.threshold
+            self.config.quorum()
         } else {
-            self.config.threshold.saturating_sub(1).max(1)
+            self.config
+                .quorum()
+                .saturating_sub(1)
+                .max(self.config.threshold)
         };
         if holder_points.len() < min_required {
             return Ok(false);
         }
 
-        let mut xy_points = Vec::with_capacity(holder_points.len() + 1);
+        let mut matching_xy = Vec::with_capacity(holder_points.len());
         for &(_holder_id, x_h, y_h) in &holder_points {
-            let eval_h = eval_poly(&reveal.univariate_poly, x_h);
-            if eval_h != y_h {
-                return Ok(false);
+            if eval_poly(&reveal.univariate_poly, x_h) == y_h {
+                matching_xy.push((x_h, y_h));
             }
-            xy_points.push((x_h, y_h));
         }
-
-        if xy_points.len() >= self.config.threshold
-            && !verify_degree_consistency(&xy_points, self.config.threshold)?
+        if matching_xy.len() < min_required {
+            return Ok(false);
+        }
+        if matching_xy.len() >= self.config.threshold
+            && !verify_degree_consistency(&matching_xy, self.config.threshold)?
         {
             return Ok(false);
         }
@@ -2485,29 +2544,26 @@ impl VernamBeacon {
 
         for &dealer_id in &qualified {
             let holder_points = self.collect_verified_dealer_points(dealer_id);
-            if holder_points.len() < self.config.threshold {
-                // C-09: If an honest online dealer directly broadcast a valid `SecretReveal`
-                // while up to `f` peers are crashed/disqualified (leaving `threshold - 1`
-                // verified non-dealer shares), accept the verified direct reveal!
-                // An aborted/Byzantine dealer without a verified reveal MUST still accumulate
-                // `>= threshold` independent non-dealer recovery shares (zero split-brain!).
-                let min_non_dealer = self.config.threshold.saturating_sub(1).max(1);
-                if let Some(&direct_s) = self.verified_reveals.get(&dealer_id)
-                    && holder_points.len() >= min_non_dealer
-                {
-                    gamma = add_mod(gamma, direct_s);
-                    continue;
-                }
+            let min_clique = if self.verified_reveals.contains_key(&dealer_id) {
+                self.config
+                    .quorum()
+                    .saturating_sub(1)
+                    .max(self.config.threshold)
+            } else {
+                self.config.quorum()
+            };
+            if holder_points.len() < min_clique {
                 return Err(BeaconError::InsufficientShares {
                     dealer: dealer_id,
                     have: holder_points.len(),
-                    need: self.config.threshold,
+                    need: min_clique,
                 });
             }
 
-            // C-09: Verify BOTH degree-(t - 1) consistency AND pairwise bivariate symmetry across
-            // collected holders; if <= f - 1 colluding non-dealer Byzantine partners injected
-            // conflicting RecoveryShares, isolate the consistent >= threshold honest clique!
+            // C-05 & C-09: With `threshold = f + 1` (degree `d = f`) and `N = 3f + 1`, the
+            // `2f + 1 = quorum()` honest nodes form the UNIQUE maximum-cardinality bivariate- and
+            // degree-`f`-consistent clique (any Byzantine partner's forged degree-`f` row matches
+            // at most `f` honest nodes, yielding a clique of size `<= 2f - 1 < 2f + 1`).
             let all_bivariate_consistent = |pts: &[(u32, u128, u128)]| -> bool {
                 for i in 0..pts.len() {
                     let (hi, xi, _) = pts[i];
@@ -2525,25 +2581,23 @@ impl VernamBeacon {
                 true
             };
 
+            let t = self.config.threshold;
             let xy_all: Vec<(u128, u128)> = holder_points.iter().map(|&(_, x, y)| (x, y)).collect();
-            let recovered_s = if verify_degree_consistency(&xy_all, self.config.threshold)?
+            let recovered_s = if verify_degree_consistency(&xy_all, t)?
                 && all_bivariate_consistent(&holder_points)
             {
-                lagrange_interpolate_at_zero(&xy_all[..self.config.threshold])?
+                lagrange_interpolate_at_zero(&xy_all[..t])?
             } else {
-                // Filter to non-dealer holders (excluding Byzantine dealer_id unless self == dealer_id)
-                // and find a >= threshold subset that is BOTH pairwise bivariate-consistent AND
-                // degree-(t - 1) consistent (eliminates colluding partner shares on N >= 7!).
+                // Select the maximum-cardinality bivariate-consistent AND degree-(t - 1)-consistent
+                // clique of size `>= min_clique` (eliminates Byzantine dealer+partner grinding and
+                // split-brain on all N = 3f + 1, including N >= 7!).
                 let candidates: Vec<(u32, u128, u128)> = holder_points
                     .iter()
                     .copied()
                     .filter(|&(h, _, _)| h != dealer_id || h == self.validator_id)
                     .collect();
                 let mut found: Option<u128> = None;
-                let t = self.config.threshold;
-                if candidates.len() >= t {
-                    // Try dropping up to `max_faults` conflicting holders (preferring subsets that
-                    // include `self.validator_id` and maximize bivariate compatibility degree).
+                if candidates.len() >= min_clique {
                     let mut compat_deg = vec![0usize; candidates.len()];
                     for i in 0..candidates.len() {
                         for j in 0..candidates.len() {
@@ -2573,26 +2627,27 @@ impl VernamBeacon {
                             .then_with(|| compat_deg[b].cmp(&compat_deg[a]))
                             .then_with(|| candidates[a].0.cmp(&candidates[b].0))
                     });
-                    // First try all holders with compat_deg >= t - 1.
+                    // Fast path: check all holders with `compat_deg + 1 >= min_clique`.
                     let high_deg: Vec<(u32, u128, u128)> = order
                         .iter()
                         .copied()
-                        .filter(|&i| compat_deg[i] + 1 >= t)
+                        .filter(|&i| compat_deg[i] + 1 >= min_clique)
                         .map(|i| candidates[i])
                         .collect();
-                    if high_deg.len() >= t && all_bivariate_consistent(&high_deg) {
+                    if high_deg.len() >= min_clique && all_bivariate_consistent(&high_deg) {
                         let xy_hd: Vec<(u128, u128)> =
                             high_deg.iter().map(|&(_, x, y)| (x, y)).collect();
                         if verify_degree_consistency(&xy_hd, t)? {
                             found = Some(lagrange_interpolate_at_zero(&xy_hd[..t])?);
                         }
                     }
-                    // Fallback: search size-t combinations in priority order (bounded for small N).
+                    // Exact maximum-cardinality clique search from `candidates.len()` down to `min_clique`.
                     if found.is_none() {
-                        fn search_clique(
+                        fn search_clique_of_size(
                             beacon: &VernamBeacon,
                             dealer_id: u32,
                             ordered: &[(u32, u128, u128)],
+                            target_k: usize,
                             t: usize,
                             start: usize,
                             chosen: &mut Vec<(u32, u128, u128)>,
@@ -2601,16 +2656,16 @@ impl VernamBeacon {
                             if *budget == 0 {
                                 return Ok(None);
                             }
-                            if chosen.len() == t {
+                            if chosen.len() == target_k {
                                 *budget -= 1;
                                 let xy: Vec<(u128, u128)> =
                                     chosen.iter().map(|&(_, x, y)| (x, y)).collect();
                                 if verify_degree_consistency(&xy, t)? {
-                                    return Ok(Some(lagrange_interpolate_at_zero(&xy)?));
+                                    return Ok(Some(lagrange_interpolate_at_zero(&xy[..t])?));
                                 }
                                 return Ok(None);
                             }
-                            let need = t - chosen.len();
+                            let need = target_k - chosen.len();
                             if start + need > ordered.len() {
                                 return Ok(None);
                             }
@@ -2629,10 +2684,11 @@ impl VernamBeacon {
                                 }
                                 if compat {
                                     chosen.push(cand);
-                                    if let Some(s) = search_clique(
+                                    if let Some(s) = search_clique_of_size(
                                         beacon,
                                         dealer_id,
                                         ordered,
+                                        target_k,
                                         t,
                                         i + 1,
                                         chosen,
@@ -2647,22 +2703,28 @@ impl VernamBeacon {
                         }
                         let ordered_cands: Vec<(u32, u128, u128)> =
                             order.iter().map(|&i| candidates[i]).collect();
-                        let mut chosen = Vec::with_capacity(t);
-                        let mut budget = 4_096usize;
-                        found = search_clique(
-                            self,
-                            dealer_id,
-                            &ordered_cands,
-                            t,
-                            0,
-                            &mut chosen,
-                            &mut budget,
-                        )?;
+                        for target_k in (min_clique..=ordered_cands.len()).rev() {
+                            let mut chosen = Vec::with_capacity(target_k);
+                            let mut budget = 4_096usize;
+                            if let Some(s) = search_clique_of_size(
+                                self,
+                                dealer_id,
+                                &ordered_cands,
+                                target_k,
+                                t,
+                                0,
+                                &mut chosen,
+                                &mut budget,
+                            )? {
+                                found = Some(s);
+                                break;
+                            }
+                        }
                     }
                 }
                 found.ok_or_else(|| BeaconError::InconsistentShares {
                     dealer: dealer_id,
-                    reason: "recovery shares failed bivariate and degree-(t-1) consistency check"
+                    reason: "recovery shares failed maximal-clique bivariate and degree-(t-1) consistency check"
                         .to_string(),
                 })?
             };
@@ -3127,8 +3189,9 @@ mod tests {
     #[test]
     fn test_honest_4_validator_beacon_round() {
         let config = BeaconConfig::bft(4).unwrap();
-        assert_eq!(config.threshold, 3);
+        assert_eq!(config.threshold, 2);
         assert_eq!(config.max_faults, 1);
+        assert_eq!(config.quorum(), 3);
 
         let epoch = 7;
         let secrets: Vec<u128> = (0..4).map(|_| random_field_elem()).collect();
@@ -3199,8 +3262,9 @@ mod tests {
     #[test]
     fn test_honest_7_validator_beacon_round() {
         let config = BeaconConfig::bft(7).unwrap();
-        assert_eq!(config.threshold, 5);
+        assert_eq!(config.threshold, 3);
         assert_eq!(config.max_faults, 2);
+        assert_eq!(config.quorum(), 5);
 
         let epoch = 42;
         let secrets: Vec<u128> = (0..7).map(|_| random_field_elem()).collect();
@@ -3277,7 +3341,7 @@ mod tests {
             let forged_reveal = SecretReveal {
                 epoch,
                 dealer_id: 3,
-                univariate_poly: vec![add_mod(secrets[3], 999), 123, 456],
+                univariate_poly: vec![add_mod(secrets[3], 999), 123],
             };
             assert!(
                 !nodes[h].receive_reveal(&forged_reveal).unwrap(),
@@ -3867,7 +3931,7 @@ mod tests {
             epoch: 13,
             dealer_id: 0,
             target_id: 3,
-            row_poly: vec![999, 888, 777],
+            row_poly: vec![999, 888],
         };
         let fake_vote = ResolutionVote {
             epoch: 13,
@@ -3927,10 +3991,10 @@ mod tests {
 
     #[test]
     fn test_c07_single_point_reveal_forgery_and_consensus_split_defeated() {
-        // C-07: In N=4, t=3, f=1, Byzantine dealer V3 participates honestly in Commit,
-        // then crafts a fake degree-2 polynomial f*(x) interpolating (0, s'*), (x_0, y_0),
-        // and (x_1, y_1) so it agrees with BOTH V0 and V1's local shares while disagreeing
-        // with V2's share and yielding a biased secret s'* != s_3.
+        // C-07 / C-05: In N=4, t=2 (degree 1), f=1, quorum=3, Byzantine dealer V3 participates
+        // honestly in Commit, then crafts a fake degree-1 line f*(x) interpolating (0, s'*) and
+        // (x_0, y_0) so it agrees with V0's local share while disagreeing with V1 and V2's shares
+        // and yielding a biased secret s'* != s_3.
         let config = BeaconConfig::bft(4).unwrap();
         let epoch = 707;
         let secrets: Vec<u128> = (0..4).map(|_| random_nonzero_field_elem()).collect();
@@ -3942,23 +4006,14 @@ mod tests {
             .collect();
         run_honest_commit_phase(&mut nodes, &secrets, &sk, &rk);
 
-        // Extract V0 and V1's genuine shares of V3's committed polynomial to construct f*(x).
+        // Extract V0's genuine share of V3's committed polynomial to construct degree-1 f*(x).
         let y0 = nodes[0].received_shares[&3].share_value();
-        let y1 = nodes[1].received_shares[&3].share_value();
         let s_forged = add_mod(secrets[3], 0xDEAD_BEEFu128);
         let x0 = validator_eval_x(0); // 1
-        let x1 = validator_eval_x(1); // 2
-        // Solve f*(x) = s_forged + a1*x + a2*x^2 matching f*(1) = y0 and f*(2) = y1:
-        // d0 = y0 - s_forged = a1 + a2
-        // d1 = y1 - s_forged = 2*a1 + 4*a2  =>  2*a2 = d1 - 2*d0
-        let d0 = sub_mod(y0, s_forged);
-        let d1 = sub_mod(y1, s_forged);
-        let inv2 = inv_mod(2);
-        let a2 = mul_mod(sub_mod(d1, add_mod(d0, d0)), inv2);
-        let a1 = sub_mod(d0, a2);
-        let forged_poly = vec![s_forged, a1, a2];
+        // f*(x) = s_forged + a1*x matching f*(1) = y0
+        let a1 = sub_mod(y0, s_forged);
+        let forged_poly = vec![s_forged, a1];
         assert_eq!(eval_poly(&forged_poly, x0), y0);
-        assert_eq!(eval_poly(&forged_poly, x1), y1);
 
         let forged_reveal = SecretReveal {
             epoch,
@@ -3966,7 +4021,7 @@ mod tests {
             univariate_poly: forged_poly,
         };
 
-        // 1. Before committee recovery shares arrive, V0 and V1 MUST NOT accept single-point reveal!
+        // 1. Before committee recovery shares arrive, V0, V1, V2 MUST NOT accept single-point reveal!
         assert!(!nodes[0].receive_reveal(&forged_reveal).unwrap());
         assert!(!nodes[1].receive_reveal(&forged_reveal).unwrap());
         assert!(!nodes[2].receive_reveal(&forged_reveal).unwrap());
@@ -3977,7 +4032,7 @@ mod tests {
             .map(|h| nodes[h].generate_reveal().unwrap())
             .collect();
 
-        // 3. Even after V0 and V1 have full committee shares, forged_reveal disagrees with V2's share
+        // 3. Even after V0 has full committee shares, forged_reveal contradicts V1 and V2's shares
         //    so ALL honest validators reject forged_reveal and finalize the EXACT SAME honest_gamma!
         for h in 0..3 {
             for r in &honest_revs {
@@ -3985,7 +4040,7 @@ mod tests {
             }
             assert!(
                 !nodes[h].receive_reveal(&forged_reveal).unwrap(),
-                "V{h} must reject forged degree-2 polynomial that contradicts V2's verified share"
+                "V{h} must reject forged degree-1 polynomial that contradicts V1/V2 verified shares"
             );
             let out = nodes[h].finalize_epoch().unwrap();
             assert_eq!(out.gamma, honest_gamma);
@@ -4295,6 +4350,195 @@ mod tests {
             }
             let out = nodes7[h].finalize_epoch().unwrap();
             assert_eq!(out.gamma, expected_gamma7);
+        }
+    }
+
+    #[test]
+    fn test_c05_n7_byzantine_dealer_plus_partner_forged_bivariate_row_cannot_grind_or_split() {
+        // C-05: On N = 7, f = 2, t = 3 (degree d = 2), quorum = 5:
+        // Coalition = Byzantine dealer V1 + Byzantine partner V0 (lowest ID = 0!).
+        // Honest validators = {V2, V3, V4, V5, V6}.
+        // V1 + V0 interpolate a forged degree-2 row polynomial g*_0(y) passing through (0, y*_0)
+        // AND matching honest V2 and V3's cross-points (g_2(x_0), g_3(x_0)), with valid dealer-forged
+        // IC-MACs for every verifier! Because d = f = 2, g*_0(y) can match AT MOST 2 honest nodes
+        // ({V0, V2, V3} = size 3 < quorum 5), while honest {V2..V6} form the unique maximal clique
+        // of size 5 -> ALL 5 honest nodes agree on the exact unbiasable expected_gamma!
+        let cfg = BeaconConfig::bft(7).unwrap();
+        assert_eq!(cfg.threshold, 3);
+        assert_eq!(cfg.max_faults, 2);
+        assert_eq!(cfg.quorum(), 5);
+        // Also prove BeaconConfig::new rejects the old vulnerable (t=5, N=7) config!
+        assert!(BeaconConfig::new(5, 7).is_err());
+
+        let epoch = 950;
+        let secrets: Vec<u128> = (0..7).map(|_| random_nonzero_field_elem()).collect();
+        let expected_gamma = secrets.iter().fold(0u128, |acc, &s| add_mod(acc, s));
+        let (sk, rk) = make_pairwise_otp_matrix(&cfg);
+        let mut nodes: Vec<VernamBeacon> = (0..7u32)
+            .map(|id| VernamBeacon::new(cfg, epoch, id).unwrap())
+            .collect();
+        run_honest_commit_phase(&mut nodes, &secrets, &sk, &rk);
+
+        // Construct V0's forged degree-2 row g*_0(y) matching (0, y*_0), (x_2, g_2(x_0)), (x_3, g_3(x_0))
+        // with y*_0 != true y_0 and valid V1-forged IC-MAC tags for all 7 verifiers!
+        let true_y0 = nodes[0].received_shares[&1].share_value();
+        let fake_y0 = add_mod(true_y0, 0x1337_CAFEu128);
+        let x2 = validator_eval_x(2); // 3
+        let x3 = validator_eval_x(3); // 4
+        let g2_at_x0 = nodes[2].received_shares[&1].eval_at_peer(0);
+        let g3_at_x0 = nodes[3].received_shares[&1].eval_at_peer(0);
+        // Solve g*(y) = c0 + c1*y + c2*y^2 with c0 = fake_y0, g*(x2) = g2_at_x0, g*(x3) = g3_at_x0:
+        // d2 = (g2_at_x0 - c0) / x2 = c1 + c2*x2
+        // d3 = (g3_at_x0 - c0) / x3 = c1 + c2*x3
+        let d2 = mul_mod(sub_mod(g2_at_x0, fake_y0), inv_mod(x2));
+        let d3 = mul_mod(sub_mod(g3_at_x0, fake_y0), inv_mod(x3));
+        let c2 = mul_mod(sub_mod(d3, d2), inv_mod(sub_mod(x3, x2)));
+        let c1 = sub_mod(d2, mul_mod(c2, x2));
+        let forged_row = vec![fake_y0, c1, c2];
+        assert_eq!(eval_poly(&forged_row, 0), fake_y0);
+        assert_eq!(eval_poly(&forged_row, x2), g2_at_x0);
+        assert_eq!(eval_poly(&forged_row, x3), g3_at_x0);
+
+        let mut forged_tags = Vec::with_capacity(7);
+        for v in 0..7u32 {
+            let vk = &nodes[1].local_dealer_ic_keys[&(0, v)];
+            forged_tags.push(add_mod(mul_mod(vk.r, fake_y0), vk.a1));
+        }
+        let forged_rec_v0 = RecoveryShare {
+            epoch,
+            dealer_id: 1,
+            holder_id: 0,
+            share_y: fake_y0,
+            row_poly: forged_row,
+            ic_tags: forged_tags,
+        };
+
+        // Honest V2, V3 actually accept V0's forged share individually (cross-point matches!),
+        // while honest V4, V5, V6 reject it!
+        assert!(nodes[2].receive_recovery_share(&forged_rec_v0).unwrap());
+        assert!(nodes[3].receive_recovery_share(&forged_rec_v0).unwrap());
+        assert!(!nodes[4].receive_recovery_share(&forged_rec_v0).unwrap());
+        assert!(!nodes[5].receive_recovery_share(&forged_rec_v0).unwrap());
+        assert!(!nodes[6].receive_recovery_share(&forged_rec_v0).unwrap());
+
+        // Honest {V2..V6} exchange their true recovery shares for all dealers (V0 & V1 abort reveal).
+        exchange_committee_recovery_shares(
+            &mut nodes,
+            &[0, 1, 2, 3, 4, 5, 6],
+            &[2, 3, 4, 5, 6],
+            &[2, 3, 4, 5, 6],
+        );
+        let honest_revs: Vec<SecretReveal> = (2..7)
+            .map(|h| nodes[h].generate_reveal().unwrap())
+            .collect();
+        for h in 2..7 {
+            for r in &honest_revs {
+                assert!(nodes[h].receive_reveal(r).unwrap());
+            }
+            let out = nodes[h]
+                .finalize_epoch()
+                .expect("C-05: honest nodes must isolate unique 5-clique and finalize");
+            assert_eq!(
+                out.gamma, expected_gamma,
+                "C-05: honest V{h} must reconstruct exact unbiasable Gamma_e without grinding or split"
+            );
+            assert_eq!(out.reconstructed_validators, vec![0, 1]);
+        }
+    }
+
+    #[test]
+    fn test_c06_ic_mac_resolution_first_writer_poisoning_cannot_halt_beacon() {
+        // C-06: On N = 4, f = 1, Byzantine V3 files bogus InvalidIcMac complaints against ALL 3
+        // honest dealers {0, 1, 2} AND sends dummy IcMacResolution(vk_fake) + valid:false (and even
+        // valid:true from accuser V3) BEFORE honest dealers' real IcMacResolution + honest holder's
+        // valid:true vote arrive! All 3 honest dealers MUST stay qualified and never halt!
+        let cfg = BeaconConfig::bft(4).unwrap();
+        let epoch = 960;
+        let secrets: Vec<u128> = (0..4).map(|_| random_nonzero_field_elem()).collect();
+        let (sk, rk) = make_pairwise_otp_matrix(&cfg);
+        let mut nodes: Vec<VernamBeacon> = (0..4u32)
+            .map(|id| VernamBeacon::new(cfg, epoch, id).unwrap())
+            .collect();
+        for d in 0..4 {
+            let refs: Vec<(u32, &OtpChannelKey)> =
+                (0..4).map(|r| (r as u32, &sk[d][r])).collect();
+            let envs = nodes[d]
+                .generate_commit_envelopes_with_secret(secrets[d], &refs)
+                .unwrap();
+            for r in 0..4 {
+                nodes[r]
+                    .receive_commit_envelope(&envs[r], &rk[r][d])
+                    .unwrap();
+            }
+        }
+
+        for dealer in 0..3u32 {
+            let fake_complaint = CommitComplaint {
+                epoch,
+                dealer_id: dealer,
+                accuser_id: 3,
+                reason: ComplaintReason::InvalidIcMac {
+                    holder_id: 1,
+                    challenge_c: 1,
+                    masked_m: 1,
+                    masked_tag: 1,
+                },
+            };
+            let dummy_res = IcMacResolution {
+                epoch,
+                dealer_id: dealer,
+                holder_id: 1,
+                accuser_id: 3,
+                verifier_key: IcVerifierKey {
+                    r: 42,
+                    a1: 43,
+                    a2: 44,
+                },
+            };
+            let poison_neg_vote = IcMacResolutionVote {
+                epoch,
+                dealer_id: dealer,
+                holder_id: 1,
+                accuser_id: 3,
+                voter_id: 3,
+                valid: false,
+            };
+            let poison_accuser_pos_vote = IcMacResolutionVote {
+                epoch,
+                dealer_id: dealer,
+                holder_id: 1,
+                accuser_id: 3,
+                voter_id: 3,
+                valid: true,
+            };
+            let real_res = nodes[dealer as usize]
+                .generate_ic_mac_resolution(1, 3)
+                .unwrap();
+            for node in &mut nodes {
+                node.register_complaint(fake_complaint.clone()).unwrap();
+                // Poison attempts arrive FIRST before honest holder's vote!
+                node.register_ic_mac_resolution_vote(&dummy_res, poison_neg_vote.clone())
+                    .unwrap();
+                node.register_ic_mac_resolution_vote(&dummy_res, poison_accuser_pos_vote.clone())
+                    .unwrap();
+            }
+            let holder_vote = nodes[1].verify_ic_mac_resolution(&real_res).unwrap();
+            assert!(holder_vote.valid);
+            for node in &mut nodes {
+                node.register_ic_mac_resolution_vote(&real_res, holder_vote.clone())
+                    .unwrap();
+            }
+        }
+
+        for h in 0..3 {
+            let qualified = nodes[h]
+                .lock_commit_phase()
+                .expect("C-06: first-writer IC-MAC poisoning MUST NOT halt beacon");
+            assert_eq!(
+                qualified,
+                vec![0, 1, 2, 3],
+                "C-06: all honest dealers must stay qualified despite Byzantine first-writer poisoning"
+            );
         }
     }
 }

@@ -1242,8 +1242,15 @@ pub struct TurboCryptoBench {
 }
 
 /// Run an in-process microbenchmark of all turbo crypto primitives using `std::hint::black_box`.
+///
+/// Scope & Honest Methodology (B-01):
+/// - OTP XOR measures SIMD XOR kernel speed over a 64 KiB L2-cached pad reused across 8,192
+///   iterations (512 MiB logical traffic; not single-use RAM/WAL OTP pad consumption).
+/// - Carter-Wegman 4-way MAC constructs and volatile-zeroizes (`Drop`) a fresh single-use
+///   `CwFastKey` per frame across a pre-allocated ring of distinct `(r, s)` key pairs.
 pub fn run_turbo_crypto_bench() -> TurboCryptoBench {
-    // 1. OTP XOR benchmark (64 KiB hot in L2 cache x 8,192 iterations = 512 MiB).
+    // 1. OTP XOR benchmark (64 KiB L2-cached pad reused x 8,192 iterations = 512 MiB;
+    //    measures SIMD XOR kernel bandwidth, not single-use RAM/WAL pad consumption).
     const XOR_BUF_LEN: usize = 64 * 1024;
     const XOR_ITERS: usize = 8_192;
     let mut xor_data = vec![0x5Au8; XOR_BUF_LEN];
@@ -1257,30 +1264,52 @@ pub fn run_turbo_crypto_bench() -> TurboCryptoBench {
     let xor_gb_per_sec = (XOR_BUF_LEN as f64 * XOR_ITERS as f64) / xor_secs / 1e9;
     black_box(&xor_data);
 
-    // 2. Carter-Wegman 4-way MAC ops/sec on 256-byte Vernam frames (500,000 ops).
+    // Pre-allocate a ring of distinct single-use (r, s) field key pairs for honest per-frame
+    // CwFastKey construction + Drop volatile zeroization inside the timed loop (B-01).
+    const CW_RING_LEN: usize = 4_096;
+    let cw_key_ring: Vec<(u128, u128)> = (0..CW_RING_LEN)
+        .map(|i| {
+            let k = i as u128;
+            let r_raw = (0x1234_5678_9ABC_DEF0_FEDC_BA98_7654_3211u128
+                .wrapping_add(k.wrapping_mul(0x9E37_79B9_7F4A_7C15_0123_4567_89AB_CDEFu128)))
+                & ((1u128 << 127) - 1);
+            let s_raw = (0x0FED_CBA9_8765_4321_1122_3344_5566_7788u128
+                .wrapping_add(k.wrapping_mul(0xBF58_476D_1CE4_E5B9_FEDC_BA98_7654_3211u128)))
+                & ((1u128 << 127) - 1);
+            let r = if r_raw == 0 || r_raw >= PRIME_P { 3 } else { r_raw };
+            let s = if s_raw >= PRIME_P { s_raw - PRIME_P } else { s_raw };
+            (r, s)
+        })
+        .collect();
+
+    // 2. Carter-Wegman 4-way MAC ops/sec on 256-byte Vernam frames (500,000 ops), constructing
+    //    and volatile-zeroizing a fresh single-use CwFastKey per frame (B-01).
     const FRAME_LEN: usize = 256;
     const FRAME_ITERS: usize = 500_000;
-    let cw_key = CwFastKey::new(
-        0x1234_5678_9ABC_DEF0_FEDC_BA98_7654_3211,
-        0x0FED_CBA9_8765_4321_1122_3344_5566_7788,
-    );
     let frame = [0x3Cu8; FRAME_LEN];
     let mut sink = [0u8; 16];
     let t1 = Instant::now();
-    for _ in 0..FRAME_ITERS {
+    for i in 0..FRAME_ITERS {
+        let (r, s) = cw_key_ring[i & (CW_RING_LEN - 1)];
+        let cw_key = CwFastKey::new(black_box(r), black_box(s));
         sink = cw_mac_4way(black_box(&cw_key), black_box(&frame));
+        drop(cw_key);
     }
     let frame_secs = t1.elapsed().as_secs_f64().max(1e-12);
     let cw_mac_ops_per_sec = FRAME_ITERS as f64 / frame_secs;
     black_box(sink);
 
-    // 3. Carter-Wegman 4-way MAC streaming GB/s on 64 KiB buffers (4,096 iterations = 256 MiB).
+    // 3. Carter-Wegman 4-way MAC streaming GB/s on 64 KiB buffers (4,096 iterations = 256 MiB),
+    //    constructing and volatile-zeroizing a fresh single-use CwFastKey per buffer (B-01).
     const CW_BUF_LEN: usize = 64 * 1024;
     const CW_ITERS: usize = 4_096;
     let cw_buf = vec![0x7Du8; CW_BUF_LEN];
     let t2 = Instant::now();
-    for _ in 0..CW_ITERS {
+    for i in 0..CW_ITERS {
+        let (r, s) = cw_key_ring[i & (CW_RING_LEN - 1)];
+        let cw_key = CwFastKey::new(black_box(r), black_box(s));
         sink = cw_mac_4way(black_box(&cw_key), black_box(&cw_buf));
+        drop(cw_key);
     }
     let cw_secs = t2.elapsed().as_secs_f64().max(1e-12);
     let cw_mac_gb_per_sec = (CW_BUF_LEN as f64 * CW_ITERS as f64) / cw_secs / 1e9;

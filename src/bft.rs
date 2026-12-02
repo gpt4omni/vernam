@@ -1272,8 +1272,15 @@ struct RoundState {
     commit_voter_tag: BTreeMap<u32, [u8; 16]>,
     prepared_tag: Option<[u8; 16]>,
     view_change_votes: BTreeMap<u64, BTreeMap<u32, Option<ViewChangeLock>>>,
-    /// Cryptographically verified Prepare QC locks received for `target_view` (M-16).
-    certified_view_change_locks: BTreeMap<u64, Vec<ViewChangeLock>>,
+    /// Cryptographically verified Prepare QC locks received for `target_view` (M-16, H-25).
+    certified_view_change_locks: BTreeMap<
+        u64,
+        Vec<(
+            ViewChangeLock,
+            crate::safety_finality::BlockHeader,
+            QuorumCertificate,
+        )>,
+    >,
 }
 
 impl RoundState {
@@ -2089,7 +2096,11 @@ impl BftValidator {
             .certified_view_change_locks
             .entry(target_view)
             .or_default()
-            .push((prepared_header.view, derived_tag, Some(prepared_header.tx_root)));
+            .push((
+                (prepared_header.view, derived_tag, Some(prepared_header.tx_root)),
+                prepared_header.clone(),
+                prepare_qc.clone(),
+            ));
         Ok(())
     }
 
@@ -2128,20 +2139,32 @@ impl BftValidator {
                     self.locked_view = Some(lv);
                     self.locked_block_tag = Some(tag);
                     self.locked_content_digest = digest_opt;
+                    if self
+                        .locked_prepare_qc
+                        .as_ref()
+                        .is_some_and(|(h, _)| h.view < lv)
+                    {
+                        self.locked_prepare_qc = None;
+                    }
                 }
             }
         }
-        // M-16 / C-18: Also adopt strictly higher-view cryptographically verified Prepare QCs
-        // (guaranteed to carry Some(prepared_header.tx_root) bound to prepared_header).
+        // M-16 / C-18 / H-25: Adopt strictly higher-view cryptographically verified Prepare QCs
+        // AND preserve `(prepared_header, prepare_qc)` in `self.locked_prepare_qc` so lock
+        // transferability survives consecutive multi-view changes!
         if let Some(cert_locks) = self.round.certified_view_change_locks.get(&target_view) {
-            for &(lv, tag, digest_opt) in cert_locks {
-                if lv < target_view
-                    && digest_opt.is_some()
-                    && self.locked_view.is_none_or(|cur| lv > cur)
-                {
-                    self.locked_view = Some(lv);
-                    self.locked_block_tag = Some(tag);
-                    self.locked_content_digest = digest_opt;
+            for ((lv, tag, digest_opt), hdr, qc) in cert_locks {
+                if *lv < target_view && digest_opt.is_some() {
+                    let strictly_higher = self.locked_view.is_none_or(|cur| *lv > cur);
+                    let upgrades_same_lock_with_qc = self.locked_view == Some(*lv)
+                        && self.locked_content_digest == *digest_opt
+                        && self.locked_prepare_qc.is_none();
+                    if strictly_higher || upgrades_same_lock_with_qc {
+                        self.locked_view = Some(*lv);
+                        self.locked_block_tag = Some(*tag);
+                        self.locked_content_digest = *digest_opt;
+                        self.locked_prepare_qc = Some((hdr.clone(), qc.clone()));
+                    }
                 }
             }
         }
@@ -2339,11 +2362,13 @@ pub fn sync_validator_from_quorum(
 
         // Step 5: Atomically apply the verified block and store the quorum certificate.
         validators[idx].ledger.apply_committed_block(&block)?;
-        // H-20: Clear prior-height lock/view/round state ONLY after advancing ledger height.
+        // H-20 / H-25: Clear prior-height lock/view/round state (including locked_prepare_qc)
+        // ONLY after advancing ledger height.
         validators[idx].current_view = 0;
         validators[idx].locked_view = None;
         validators[idx].locked_block_tag = None;
         validators[idx].locked_content_digest = None;
+        validators[idx].locked_prepare_qc = None;
         validators[idx].round.clear();
         validators[idx].verified_seals.retain(|&(sh, _), _| sh > h);
         // H-21: Synchronize quorum-attested account_pubkeys (>= f + 1 attesting peers agree)
@@ -2415,16 +2440,17 @@ impl BftCluster {
             }
         }
 
+        // H-23: Generate fresh OS-CSPRNG seeds per validator (never public deterministic seeds)
+        // and volatile-zeroize each seed immediately after key derivation.
         let mut consensus_keys = Vec::with_capacity(n);
         let mut consensus_auth = crate::safety_finality::ValidatorAuthRegistry::new();
         for i in 0..n {
             let mut seed = [0u8; 32];
-            seed[0..8].copy_from_slice(&(i as u64).to_le_bytes());
-            seed[8..16].copy_from_slice(&(n as u64).to_le_bytes());
-            seed[16..24].copy_from_slice(b"VRNMBFTK");
+            fill_os_random(&mut seed);
             let k = crate::safety_finality::HashOtsValidatorKey::from_seed_with_height(
                 i as u64, seed, 8,
             );
+            zeroize_slice(&mut seed);
             consensus_auth.register_public_key(k.public_key());
             consensus_keys.push(k);
         }
@@ -2740,11 +2766,22 @@ impl BftCluster {
             }
         }
 
-        // Validators reaching 2f + 1 Prepares emit pairwise Commit frames
+        // Validators reaching 2f + 1 Prepares emit pairwise Commit frames and attach a transferable
+        // Prepare QC so locks survive view changes even with a single locked survivor (H-25).
         let mut commit_frames = Vec::new();
+        let mut prepared_voters = Vec::with_capacity(online.len());
         for &id in &online {
             let frames = self.validators[id as usize].try_enter_commit(&online)?;
+            prepared_voters.push(id);
             commit_frames.extend(frames);
+        }
+        if let Some((prep_hdr, prep_qc)) =
+            self.build_transferable_prepare_qc(&block, &prepared_voters)
+        {
+            for &id in &prepared_voters {
+                self.validators[id as usize]
+                    .attach_locked_prepare_qc(prep_hdr.clone(), prep_qc.clone());
+            }
         }
 
         // Phase 2: Deliver all Commit frames over pairwise OTP+CW links (tolerate Byzantine frames).
@@ -2851,11 +2888,22 @@ impl BftCluster {
             }
         }
 
-        // Phase 2: Each online validator confirms >= 2f+1 Prepares and broadcasts Commit frames.
+        // Phase 2: Each online validator confirms >= 2f+1 Prepares, attaches a transferable
+        // Prepare QC (H-25), and broadcasts Commit frames.
         let mut commit_frames = Vec::new();
+        let mut prepared_voters = Vec::with_capacity(online.len());
         for &id in &online {
             let cf = self.validators[id as usize].try_enter_commit(&online)?;
+            prepared_voters.push(id);
             commit_frames.extend(cf);
+        }
+        if let Some((prep_hdr, prep_qc)) =
+            self.build_transferable_prepare_qc(&block, &prepared_voters)
+        {
+            for &id in &prepared_voters {
+                self.validators[id as usize]
+                    .attach_locked_prepare_qc(prep_hdr.clone(), prep_qc.clone());
+            }
         }
 
         // Deliver all pairwise Commit frames (H-11: tolerate individual Byzantine frames!).
@@ -3133,10 +3181,12 @@ pub enum VouchStatus {
 /// per-sponsor per-epoch rate limits to prevent Sybil escalation!
 pub struct WebOfTrustRegistry {
     min_admission_quorum: usize,
+    /// Authoritative current protocol epoch enforced on `submit_vouch` (H-24).
+    current_epoch: u64,
     verified_humans: BTreeSet<u32>,
     pending_vouches: BTreeMap<u32, BTreeSet<u32>>,
     vouch_keys: BTreeMap<(u32, u32), CwKey>,
-    /// Per-sponsor per-epoch vouch count cap preventing Sybil burst admission (H-11).
+    /// Per-sponsor per-epoch vouch count cap preventing Sybil burst admission (H-11, H-24).
     max_vouches_per_sponsor_per_epoch: usize,
     sponsor_epoch_vouches: BTreeMap<(u32, u64), usize>,
 }
@@ -3155,12 +3205,33 @@ impl WebOfTrustRegistry {
         }
         Ok(Self {
             min_admission_quorum: admission_quorum,
+            current_epoch: 1,
             verified_humans,
             pending_vouches: BTreeMap::new(),
             vouch_keys: BTreeMap::new(),
             max_vouches_per_sponsor_per_epoch: Self::DEFAULT_MAX_VOUCHES_PER_SPONSOR_PER_EPOCH,
             sponsor_epoch_vouches: BTreeMap::new(),
         })
+    }
+
+    /// Authoritative current epoch of the Web-of-Trust registry (H-24).
+    #[inline]
+    pub const fn current_epoch(&self) -> u64 {
+        self.current_epoch
+    }
+
+    /// Advance the registry's authoritative epoch monotonically and prune expired per-epoch
+    /// sponsor rate-limit counters so map memory stays bounded (H-24).
+    pub fn advance_epoch(&mut self, next_epoch: u64) -> Result<(), BftError> {
+        if next_epoch <= self.current_epoch {
+            return Err(BftError::InvalidVouch(
+                "next_epoch must be strictly greater than current_epoch",
+            ));
+        }
+        self.current_epoch = next_epoch;
+        self.sponsor_epoch_vouches
+            .retain(|&(_, ep), _| ep >= next_epoch);
+        Ok(())
     }
 
     /// Initialize a Web-of-Trust registry matching a [`BftConfig`] (`0..N`, quorum = `2f + 1`).
@@ -3262,10 +3333,20 @@ impl WebOfTrustRegistry {
             return Err(BftError::InvalidVouch("candidate already verified"));
         }
 
-        // H-11: Enforce per-sponsor per-epoch vouch rate limit BEFORE consuming key!
+        // H-24: Reject vouches whose caller-supplied `meeting_epoch` mismatches the registry's
+        // authoritative `self.current_epoch`, and index rate limits strictly by `self.current_epoch`
+        // so sponsors can never enroll unlimited Sybils in 1 real epoch by bumping `meeting_epoch`!
+        if vouch.meeting_epoch != self.current_epoch {
+            return Err(BftError::InvalidVouch(
+                "vouch meeting_epoch does not match registry current_epoch",
+            ));
+        }
+        let active_epoch = self.current_epoch;
+
+        // H-11 & H-24: Enforce per-sponsor per-epoch vouch rate limit BEFORE consuming key!
         let sponsor_epoch_count = self
             .sponsor_epoch_vouches
-            .get(&(vouch.sponsor_id, vouch.meeting_epoch))
+            .get(&(vouch.sponsor_id, active_epoch))
             .copied()
             .unwrap_or(0);
         if sponsor_epoch_count >= self.max_vouches_per_sponsor_per_epoch {
@@ -3279,7 +3360,7 @@ impl WebOfTrustRegistry {
         let msg = InPersonVouch::encode_message(
             vouch.sponsor_id,
             vouch.candidate_id,
-            vouch.meeting_epoch,
+            active_epoch,
         );
         let key_ref = self
             .vouch_keys
@@ -3301,7 +3382,7 @@ impl WebOfTrustRegistry {
         }
         *self
             .sponsor_epoch_vouches
-            .entry((vouch.sponsor_id, vouch.meeting_epoch))
+            .entry((vouch.sponsor_id, active_epoch))
             .or_insert(0) += 1;
         let count = sponsors.len();
 
@@ -4607,9 +4688,13 @@ mod tests {
         assert_eq!(wot.admission_quorum(), 3);
         // Admit 3 new humans (4 -> 7): quorum MUST dynamically scale from 3 to 5!
         for (idx, cand) in [10u32, 11, 12].into_iter().enumerate() {
+            let ep = (idx + 1) as u64;
+            if ep > wot.current_epoch() {
+                wot.advance_epoch(ep).unwrap();
+            }
             let need = wot.admission_quorum();
             for s in 0..need {
-                let st = wot.vouch_in_person(s as u32, cand, (idx + 1) as u64).unwrap();
+                let st = wot.vouch_in_person(s as u32, cand, ep).unwrap();
                 if s + 1 == need {
                     assert!(matches!(st, VouchStatus::Admitted { .. }));
                 }
@@ -4622,6 +4707,7 @@ mod tests {
             "H-11: 7-human registry MUST require 5 vouches (2f+1), NOT frozen genesis quorum 3"
         );
         // 3 colluding genesis humans MUST NOT be able to admit a Sybil into a 7-human registry!
+        wot.advance_epoch(10).unwrap();
         for s in 0..3u32 {
             let st = wot.vouch_in_person(s, 999, 10).unwrap();
             assert!(
@@ -4632,6 +4718,7 @@ mod tests {
         assert!(!wot.is_verified(999));
 
         // Per-sponsor per-epoch rate limit blocks Sybil burst in one epoch!
+        wot.advance_epoch(50).unwrap();
         wot.set_max_vouches_per_sponsor_per_epoch(2).unwrap();
         assert!(wot.vouch_in_person(0, 200, 50).is_ok());
         assert!(wot.vouch_in_person(0, 201, 50).is_ok());
@@ -4641,6 +4728,105 @@ mod tests {
                 Err(BftError::InvalidVouch(_))
             ),
             "H-11: sponsor exceeding per-epoch vouch limit must be rejected"
+        );
+        // H-24: Attempting to bypass the per-epoch cap by supplying a different meeting_epoch
+        // (e.g. 51, 52, ...) while registry is still at epoch 50 MUST be strictly rejected!
+        assert!(
+            matches!(
+                wot.vouch_in_person(0, 203, 51),
+                Err(BftError::InvalidVouch(_))
+            ),
+            "H-24: forging future meeting_epoch MUST NOT bypass per-epoch sponsor rate limit"
+        );
+        assert!(
+            matches!(
+                wot.vouch_in_person(0, 204, 49),
+                Err(BftError::InvalidVouch(_))
+            ),
+            "H-24: forging past meeting_epoch MUST be rejected"
+        );
+    }
+
+    #[test]
+    fn test_h23_h25_random_consensus_keys_and_multi_view_locked_prepare_qc_preservation() {
+        // H-23: Two independently created BftCluster instances MUST NOT share public deterministic
+        // validator consensus keys (each uses fresh OS-CSPRNG seeds).
+        let c1 = BftCluster::new(BftConfig::for_faults(1).unwrap(), initial_test_balances(), 64, 8, 8);
+        let c2 = BftCluster::new(BftConfig::for_faults(1).unwrap(), initial_test_balances(), 64, 8, 8);
+        assert_ne!(
+            c1.consensus_keys[0].public_key().merkle_root,
+            c2.consensus_keys[0].public_key().merkle_root,
+            "H-23: BftCluster::new MUST derive unique OS-CSPRNG consensus keys, never hardcoded seeds"
+        );
+
+        // H-25(1): Multi-view change MUST preserve `locked_prepare_qc` across consecutive view changes
+        // (view 0 -> view 1 -> view 2) so a lone locked validator transfers its lock to unlocked peers
+        // even across multiple consecutive offline leaders!
+        let mut cluster = c1;
+        let tx = BinaryTx {
+            sender_id: 1,
+            recipient_id: 2,
+            amount: 250,
+            nonce: 1,
+            page_id: 1,
+        };
+        let online_all = vec![0u32, 1, 2, 3];
+        let leader = cluster.config.leader_for(1, 0);
+        let (block_b, pp_frames, mut prep_frames) = cluster.validators[leader as usize]
+            .leader_propose(vec![tx], &online_all)
+            .unwrap();
+        for f in &pp_frames {
+            if f.to == 1 {
+                prep_frames.extend(
+                    cluster.validators[1]
+                        .on_pre_prepare(f, block_b.clone(), &online_all)
+                        .unwrap(),
+                );
+            }
+        }
+        let (prep_hdr, prep_qc) = cluster
+            .build_transferable_prepare_qc(&block_b, &[0, 1, 2])
+            .unwrap();
+        cluster.validators[1].locked_view = Some(0);
+        cluster.validators[1].locked_block_tag = Some(block_b.block_tag);
+        cluster.validators[1].locked_content_digest = Some(block_b.content_digest());
+        cluster.validators[1].attach_locked_prepare_qc(prep_hdr, prep_qc);
+        cluster.validators[0].online = false;
+
+        // First view change (0 -> 1): V2 adopts lock AND preserves `locked_prepare_qc`!
+        cluster.execute_view_change(1).unwrap();
+        assert!(
+            cluster.validators[2].locked_prepare_qc().is_some(),
+            "H-25: try_complete_view_change MUST preserve verified locked_prepare_qc on adopters"
+        );
+        // Now V1 goes offline too, V0 comes back online unlocked; second view change (1 -> 2)
+        // MUST transfer the preserved `locked_prepare_qc` from V2 to V0!
+        cluster.validators[1].online = false;
+        cluster.validators[0].online = true;
+        cluster.validators[0].current_view = 1;
+        cluster.validators[0].locked_view = None;
+        cluster.validators[0].locked_block_tag = None;
+        cluster.validators[0].locked_content_digest = None;
+        cluster.validators[0].locked_prepare_qc = None;
+        cluster.validators[3].locked_prepare_qc = None;
+        cluster.execute_view_change(2).unwrap();
+        assert_eq!(
+            cluster.validators[0].locked_content_digest,
+            Some(block_b.content_digest()),
+            "H-25: multi-view change MUST transfer preserved locked_prepare_qc across view 1 -> 2"
+        );
+        assert!(cluster.validators[0].locked_prepare_qc().is_some());
+
+        // Finalize block 1 on {0, 2, 3} while V1 is offline, then sync V1 from quorum and verify
+        // V1's stale height-1 `locked_prepare_qc` is cleared on sync!
+        cluster.propose_and_finalize_batch(vec![tx]).unwrap();
+        assert!(cluster.validators[1].locked_prepare_qc().is_some());
+        cluster.validators[1].online = true;
+        let synced = cluster.sync_validator_from_quorum(1).unwrap();
+        assert_eq!(synced, 1);
+        assert!(
+            cluster.validators[1].locked_prepare_qc().is_none(),
+            "H-25: sync_validator_from_quorum MUST clear stale locked_prepare_qc"
         );
     }
 }

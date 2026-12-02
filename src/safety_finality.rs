@@ -1414,13 +1414,16 @@ impl InvalidStateFraudProof {
         locked_headers: &BTreeMap<u64, BlockHeader>,
         checkpoints: &BTreeMap<u64, SubjectiveCheckpoint>,
         active_committee: Option<&BTreeSet<ValidatorId>>,
+        committees_by_epoch: Option<&BTreeMap<u64, BTreeSet<ValidatorId>>>,
         chain_id: u64,
         tx_verifier: Option<&dyn crate::state_validity::TxAuthVerifier>,
     ) -> Result<Vec<ValidatorId>, FinalityError> {
+        let historical_committee =
+            committees_by_epoch.and_then(|m| m.get(&self.offending_header.epoch));
         let signers = self.offending_qc.verify(
             &self.offending_header,
             1,
-            active_committee,
+            historical_committee.or(active_committee),
             &BTreeSet::new(),
             verifier,
         )?;
@@ -1466,11 +1469,16 @@ impl InvalidStateFraudProof {
         };
 
         let parent_linked = parent_authenticated
+            && self.parent_header.shard_id == self.offending_header.shard_id
             && if self.offending_header.height == 1 {
-                ct_eq_32(&self.offending_header.prev_header_hash, &GENESIS_HEADER_HASH)
-                    || ct_eq_32(&self.offending_header.prev_header_hash, &parent_hash)
+                if checkpoints.contains_key(&0) || locked_headers.contains_key(&0) {
+                    ct_eq_32(&self.offending_header.prev_header_hash, &parent_hash)
+                } else {
+                    ct_eq_32(&self.offending_header.prev_header_hash, &GENESIS_HEADER_HASH)
+                        || ct_eq_32(&self.offending_header.prev_header_hash, &parent_hash)
+                }
             } else {
-                self.offending_header.height == self.parent_header.height.saturating_add(1)
+                self.parent_header.height.checked_add(1) == Some(self.offending_header.height)
                     && ct_eq_32(&self.offending_header.prev_header_hash, &parent_hash)
             };
 
@@ -1549,11 +1557,14 @@ impl InvalidStateFraudProof {
                 >(&sfp, &DynTxAuthRef(custom_tx_v))
                 .is_ok()
             } else {
-                // H-08: Wire active_committee + consensus verifier into ShieldWithdraw auth check!
+                // C-03: Verify historical ShieldWithdraw (VSW2) strictly against the historical
+                // epoch committee `committees_by_epoch[offending_header.epoch]` (fail-closed
+                // UnverifiableStatelessly if unavailable; never verify old epochs against a
+                // rotated current `active_committee`).
                 let tx_v = crate::protocol_bridge::BorrowedPublicTxAuthVerifier::new(
                     chain_id,
                     self.offending_header.height,
-                    active_committee.map(|c| (c, verifier)),
+                    historical_committee.map(|c| (c, verifier)),
                 );
                 crate::state_validity::verify_state_fraud_proof::<
                     crate::protocol_bridge::Sha3StateHash256,
@@ -1588,10 +1599,16 @@ impl InvalidStateFraudProof {
                 if self.offending_header.height == 0 {
                     true
                 } else if self.offending_header.height == 1 {
-                    !ct_eq_32(&self.offending_header.prev_header_hash, &GENESIS_HEADER_HASH)
+                    if let Some(cp0) = checkpoints.get(&0) {
+                        !ct_eq_32(&self.offending_header.prev_header_hash, &cp0.header_hash)
+                    } else {
+                        !ct_eq_32(&self.offending_header.prev_header_hash, &GENESIS_HEADER_HASH)
+                    }
                 } else {
                     parent_authenticated
-                        && self.parent_header.height + 1 == self.offending_header.height
+                        && self.parent_header.shard_id == self.offending_header.shard_id
+                        && self.parent_header.height.checked_add(1)
+                            == Some(self.offending_header.height)
                         && !ct_eq_32(&self.offending_header.prev_header_hash, &parent_hash)
                 }
             }
@@ -1611,7 +1628,7 @@ impl InvalidStateFraudProof {
     }
 
     /// Verify using default Mainnet `chain_id = 1` (prefer [`Self::verify_with_chain_context`]
-    /// on non-Mainnet chains or when an active `UssVerifierKeyStore` is available).
+    /// on non-Mainnet chains or when historical epoch committees / a `UssVerifierKeyStore` are available).
     pub fn verify_with_context(
         &self,
         verifier: &dyn ConsensusAuthVerifier,
@@ -1619,7 +1636,15 @@ impl InvalidStateFraudProof {
         checkpoints: &BTreeMap<u64, SubjectiveCheckpoint>,
         active_committee: Option<&BTreeSet<ValidatorId>>,
     ) -> Result<Vec<ValidatorId>, FinalityError> {
-        self.verify_with_chain_context(verifier, locked_headers, checkpoints, active_committee, 1, None)
+        self.verify_with_chain_context(
+            verifier,
+            locked_headers,
+            checkpoints,
+            active_committee,
+            None,
+            1,
+            None,
+        )
     }
 
     /// Independently verify this fraud proof without external locked-header context (only
@@ -1709,6 +1734,9 @@ pub struct FinalityGuard {
     max_reorg_depth: u64,
     committee_size: usize,
     active_committee: Option<BTreeSet<ValidatorId>>,
+    /// Historical committee memberships indexed by epoch so historical `ShieldWithdraw` fraud
+    /// proofs are always verified against epoch `E`'s true committee (C-03).
+    committees_by_epoch: BTreeMap<u64, BTreeSet<ValidatorId>>,
     /// Highest locked or recovered epoch tracked for monotonic progression & Glass-Break recovery (C-22/C-23).
     current_epoch: u64,
     /// Optional pinned shard_id bound once the first header or recovery plan is accepted (C-22/C-23).
@@ -1746,6 +1774,7 @@ impl FinalityGuard {
             max_reorg_depth,
             committee_size,
             active_committee: None,
+            committees_by_epoch: BTreeMap::new(),
             current_epoch: 0,
             shard_id: None,
             locked_headers: BTreeMap::new(),
@@ -1842,11 +1871,47 @@ impl FinalityGuard {
     }
 
     /// Pin an explicit active committee membership set.
+    ///
+    /// Preserves any already-used historical committee in `committees_by_epoch[current_epoch]` so
+    /// routine committee rotations never overwrite historical epoch committees (C-03).
     pub fn set_active_committee(&mut self, committee: BTreeSet<ValidatorId>) {
         if !committee.is_empty() {
+            let epoch_already_finalized = self
+                .locked_headers
+                .values()
+                .any(|h| h.epoch == self.current_epoch)
+                && self.committees_by_epoch.contains_key(&self.current_epoch);
+            if !epoch_already_finalized {
+                self.committees_by_epoch
+                    .insert(self.current_epoch, committee.clone());
+            }
             self.committee_size = committee.len();
             self.active_committee = Some(committee);
         }
+    }
+
+    /// Pin the active committee for an explicit `epoch`, recording it in `committees_by_epoch` (C-03).
+    pub fn set_active_committee_for_epoch(&mut self, epoch: u64, committee: BTreeSet<ValidatorId>) {
+        if !committee.is_empty() {
+            self.committees_by_epoch.insert(epoch, committee.clone());
+            if epoch >= self.current_epoch {
+                self.current_epoch = epoch;
+                self.committee_size = committee.len();
+                self.active_committee = Some(committee);
+            }
+        }
+    }
+
+    /// Record a historical or current epoch committee without overwriting `active_committee` (C-03).
+    pub fn record_epoch_committee(&mut self, epoch: u64, committee: BTreeSet<ValidatorId>) {
+        if !committee.is_empty() {
+            self.committees_by_epoch.insert(epoch, committee);
+        }
+    }
+
+    /// Historical committees indexed by epoch (C-03).
+    pub fn committees_by_epoch(&self) -> &BTreeMap<u64, BTreeSet<ValidatorId>> {
+        &self.committees_by_epoch
     }
 
     /// Pin an operator/social-consensus [`SubjectiveCheckpoint`].
@@ -2161,6 +2226,8 @@ impl FinalityGuard {
         }
         let cp = header.to_subjective_checkpoint();
         self.committee_size = new_set.len();
+        self.committees_by_epoch
+            .insert(header.recovery_epoch, new_set.clone());
         self.active_committee = Some(new_set);
         self.current_epoch = header.recovery_epoch;
         self.shard_id = Some(header.shard_id);
@@ -2208,8 +2275,15 @@ impl FinalityGuard {
             )));
         }
 
+        // M-20: Height 0 is genesis/checkpoint-only and MUST NEVER be locked via consensus QC.
+        if header.height == 0 {
+            return Err(FinalityError::InvalidQuorumCertificate(
+                "cannot lock genesis height 0 header via consensus QC".into(),
+            ));
+        }
+
         // 1. Supply conservation, epoch schedule & cumulative cap check (1-of-N invariant, C-22).
-        if header.epoch > header.height {
+        if header.epoch > header.height && !self.checkpoint_supply.contains_key(&0) {
             return Err(FinalityError::SupplyInvariantViolation(format!(
                 "header.epoch ({}) exceeds header.height ({})",
                 header.epoch, header.height
@@ -2283,22 +2357,53 @@ impl FinalityGuard {
             is_permitted_reorg = true;
         }
 
-        // 4. Parent hash continuity, epoch monotonicity & per-block emission ceiling check (M-16, C-22).
+        // 4. Parent hash continuity, epoch monotonicity & per-block emission ceiling check (M-16, C-22, M-20).
         if header.height == 1 {
-            if !ct_eq_32(&header.prev_header_hash, &GENESIS_HEADER_HASH) {
-                return Err(FinalityError::BrokenParentLink {
-                    height: 1,
-                    expected_prev: GENESIS_HEADER_HASH,
-                    got_prev: header.prev_header_hash,
-                });
-            }
-            // C-22: Enforce per-block emission ceiling at height 1!
-            let max_h1_mint = crate::tokenomics::smooth_epoch_reward(header.epoch);
-            if header.total_minted > max_h1_mint {
-                return Err(FinalityError::SupplyInvariantViolation(format!(
-                    "height-1 total_minted ({}) exceeds smooth_epoch_reward({}) ({max_h1_mint})",
-                    header.total_minted, header.epoch
-                )));
+            if let Some(cp0) = self.checkpoints.get(&0) {
+                if !ct_eq_32(&header.prev_header_hash, &cp0.header_hash) {
+                    return Err(FinalityError::BrokenParentLink {
+                        height: 1,
+                        expected_prev: cp0.header_hash,
+                        got_prev: header.prev_header_hash,
+                    });
+                }
+                if let Some(&(cp_epoch, cp_minted)) = self.checkpoint_supply.get(&0) {
+                    if header.epoch < cp_epoch || header.epoch > cp_epoch.saturating_add(1) {
+                        return Err(FinalityError::SupplyInvariantViolation(format!(
+                            "post-checkpoint header.epoch ({}) violates schedule from checkpoint epoch ({cp_epoch})",
+                            header.epoch
+                        )));
+                    }
+                    if header.total_minted < cp_minted {
+                        return Err(FinalityError::SupplyInvariantViolation(
+                            "post-checkpoint total_minted decreased below checkpoint".to_string(),
+                        ));
+                    }
+                    let minted_delta = header.total_minted - cp_minted;
+                    let max_epoch_mint = crate::tokenomics::smooth_epoch_reward(header.epoch);
+                    if minted_delta > max_epoch_mint {
+                        return Err(FinalityError::SupplyInvariantViolation(format!(
+                            "post-checkpoint total_minted delta ({minted_delta}) exceeds smooth_epoch_reward({}) ({max_epoch_mint})",
+                            header.epoch
+                        )));
+                    }
+                }
+            } else {
+                if !ct_eq_32(&header.prev_header_hash, &GENESIS_HEADER_HASH) {
+                    return Err(FinalityError::BrokenParentLink {
+                        height: 1,
+                        expected_prev: GENESIS_HEADER_HASH,
+                        got_prev: header.prev_header_hash,
+                    });
+                }
+                // C-22: Enforce per-block emission ceiling at height 1!
+                let max_h1_mint = crate::tokenomics::smooth_epoch_reward(header.epoch);
+                if header.total_minted > max_h1_mint {
+                    return Err(FinalityError::SupplyInvariantViolation(format!(
+                        "height-1 total_minted ({}) exceeds smooth_epoch_reward({}) ({max_h1_mint})",
+                        header.total_minted, header.epoch
+                    )));
+                }
             }
         } else if header.height > 1 {
             let parent_h = header.height - 1;
@@ -2397,6 +2502,11 @@ impl FinalityGuard {
         if header.epoch > self.current_epoch {
             self.current_epoch = header.epoch;
         }
+        if let Some(ref committee) = self.active_committee {
+            self.committees_by_epoch
+                .entry(header.epoch)
+                .or_insert_with(|| committee.clone());
+        }
         self.locked_headers.insert(header.height, header.clone());
         self.locked_qcs.insert(header.height, qc.clone());
         Ok(())
@@ -2419,6 +2529,15 @@ impl FinalityGuard {
 
         match &proof {
             FraudProof::Equivocation(eq) => {
+                // M-20: Enforce shard_id parity against pinned shard_id on all fraud proofs.
+                if let Some(sid) = self.shard_id
+                    && (eq.header_a.shard_id != sid || eq.header_b.shard_id != sid)
+                {
+                    return Err(FinalityError::InvalidFraudProof(format!(
+                        "equivocation proof shard ({}, {}) mismatches pinned shard_id ({sid})",
+                        eq.header_a.shard_id, eq.header_b.shard_id
+                    )));
+                }
                 eq.verify(verifier)?;
                 let offender = eq.validator_id;
                 let height = eq.height;
@@ -2456,11 +2575,21 @@ impl FinalityGuard {
                 }
             }
             FraudProof::InvalidState(sf) => {
+                // M-20: Enforce shard_id parity against pinned shard_id on all fraud proofs.
+                if let Some(sid) = self.shard_id
+                    && sf.offending_header.shard_id != sid
+                {
+                    return Err(FinalityError::InvalidFraudProof(format!(
+                        "invalid state fraud proof shard ({}) mismatches pinned shard_id ({sid})",
+                        sf.offending_header.shard_id
+                    )));
+                }
                 let signers = sf.verify_with_chain_context(
                     verifier,
                     &self.locked_headers,
                     &self.checkpoints,
                     self.active_committee.as_ref(),
+                    Some(&self.committees_by_epoch),
                     self.chain_id,
                     None,
                 )?;
@@ -3243,5 +3372,267 @@ mod tests {
             .unwrap();
         lc.verify_and_accept_header(&h3, &qc3, &reg)
             .expect("H-07: newly synced light client must agree with full node at cp.height + 1");
+    }
+
+    #[test]
+    fn test_c03_historical_shield_withdraw_after_committee_rotation_cannot_false_slash() {
+        use crate::address::{Network, VernamAddress};
+        use crate::ots_sig::{OtsMerkleTree, OtsSecretSeed, SignedTx, TxAuthProof, UnsignedTx};
+        use crate::protocol_bridge::{
+            Sha3StateHash256, encode_shield_withdraw_auth_payload,
+        };
+        use crate::state_validity::{
+            BlockValidityHeader, FraudProofKind, MerkleWitness, StateFraudProof, SupplySnapshot,
+            TxKind, ValidatedTx, compute_merkle_root, shield_withdraw_auth_sign_bytes,
+        };
+
+        // Committee epoch 0 = {0, 1, 2, 3}; epoch 1 rotates out 2 and admits 4 -> {0, 1, 3, 4}.
+        let (keys, reg) = make_committee(5);
+        let c0: BTreeSet<ValidatorId> = [0, 1, 2, 3].into_iter().collect();
+        let c1: BTreeSet<ValidatorId> = [0, 1, 3, 4].into_iter().collect();
+        let chain_id = Network::Mainnet.chain_id();
+
+        let mut fg = FinalityGuard::new(4, 0).unwrap();
+        fg.set_chain_id(chain_id);
+        fg.set_active_committee_for_epoch(0, c0.clone());
+
+        // Construct an honest ShieldWithdraw tx signed by user OTS + epoch-0 quorum {0, 1, 2}.
+        let user_seed = OtsSecretSeed::from_parts([0x41u8; 32], [0x42u8; 32]);
+        let user_tree = OtsMerkleTree::from_seed(&user_seed, user_seed.derive_pub_seed(), 4).unwrap();
+        let user_addr = user_tree.address();
+        let recip_addr = VernamAddress::from_bytes([0x99u8; 32]);
+        let mut utx = UnsignedTx::shielded(
+            Network::Mainnet,
+            user_addr,
+            *recip_addr.as_bytes(),
+            10,
+            0,
+            500,
+        );
+        utx.recipient = recip_addr;
+        utx.amount = 500;
+        let sig = user_tree
+            .sign_leaf_raw(
+                &user_seed,
+                0,
+                utx.domain,
+                chain_id,
+                &utx.canonical_signing_bytes(),
+            )
+            .unwrap();
+        let signed_w = SignedTx {
+            tx: utx,
+            auth: TxAuthProof::OtsHash {
+                sender_pubkey: user_tree.public_key(),
+                sig,
+            },
+        };
+        let sender_addr = *user_addr.as_bytes();
+        let recipient_addr = *recip_addr.as_bytes();
+        let w_msg = shield_withdraw_auth_sign_bytes(
+            chain_id,
+            1,
+            &sender_addr,
+            &recipient_addr,
+            500,
+            10,
+            0,
+        );
+        let w_sigs: Vec<ValidatorVoteSig> = [0usize, 1, 2]
+            .iter()
+            .map(|&i| keys[i].sign_message(&w_msg))
+            .collect();
+        let vsw2_payload = encode_shield_withdraw_auth_payload(&signed_w, &w_sigs);
+        let vtx_w = ValidatedTx {
+            kind: TxKind::ShieldWithdraw,
+            sender_addr,
+            recipient_addr,
+            amount: 500,
+            fee_burn: 10,
+            ots_leaf_index: 0,
+            auth_payload: vsw2_payload,
+        };
+        let w_leaf = vtx_w.leaf_hash::<Sha3StateHash256>();
+        let w_root = compute_merkle_root::<Sha3StateHash256>(&[w_leaf]);
+        let empty_root = compute_merkle_root::<Sha3StateHash256>(&[]);
+        let prev_vhdr = BlockValidityHeader {
+            height: 0,
+            epoch: 0,
+            prev_block_hash: [0u8; 32],
+            state_root: empty_root,
+            tx_root: empty_root,
+            nullifier_root: empty_root,
+            supply: SupplySnapshot::default(),
+        };
+        let bad_vhdr = BlockValidityHeader {
+            height: 1,
+            epoch: 0,
+            prev_block_hash: prev_vhdr.header_hash::<Sha3StateHash256>(),
+            state_root: empty_root,
+            tx_root: w_root,
+            nullifier_root: empty_root,
+            supply: SupplySnapshot::default(),
+        };
+        let sfp = StateFraudProof {
+            offending_height: 1,
+            offending_block_hash: bad_vhdr.header_hash::<Sha3StateHash256>(),
+            prev_header: prev_vhdr.clone(),
+            bad_header: bad_vhdr.clone(),
+            kind: FraudProofKind::InvalidSignature,
+            tx_index: 0,
+            tx: Some(vtx_w),
+            tx_witness: Some(MerkleWitness {
+                leaf_index: 0,
+                leaf_hash: w_leaf,
+                siblings: Vec::new(),
+            }),
+            pre_state_balance: None,
+            pre_state_witness: None,
+            nullifier_witness: None,
+            pre_state_accounts: None,
+            pre_nullifiers: None,
+            block_txs: None,
+            blame_cert: None,
+        };
+        let parent_bft = BlockHeader {
+            shard_id: 0,
+            height: 0,
+            epoch: 0,
+            view: 0,
+            proposer_id: 0,
+            prev_header_hash: GENESIS_HEADER_HASH,
+            tx_root: empty_root,
+            state_root: prev_vhdr.consensus_state_root(),
+            validator_set_root: [0x11; 32],
+            nullifier_root: empty_root,
+            total_minted: 0,
+            total_burned: 0,
+            circulating_supply: 0,
+            timestamp_secs: 1_700_000_000,
+        };
+        let honest_h1 = BlockHeader {
+            shard_id: 0,
+            height: 1,
+            epoch: 0,
+            view: 0,
+            proposer_id: 0,
+            prev_header_hash: GENESIS_HEADER_HASH,
+            tx_root: w_root,
+            state_root: bad_vhdr.consensus_state_root(),
+            validator_set_root: [0x11; 32],
+            nullifier_root: empty_root,
+            total_minted: 0,
+            total_burned: 0,
+            circulating_supply: 0,
+            timestamp_secs: 1_700_000_001,
+        };
+        let refs_c0: Vec<&HashOtsValidatorKey> = keys[0..4].iter().collect();
+        let qc1 = sign_header(&honest_h1, VotePhase::Commit, &refs_c0);
+        fg.check_and_lock_header(&honest_h1, &qc1, &reg).unwrap();
+
+        // Rotate to epoch 1: C_1 = {0, 1, 3, 4} (only {0, 1} of {0, 1, 2} remain).
+        fg.set_active_committee_for_epoch(1, c1.clone());
+
+        // Outsider replays honest epoch-0 ShieldWithdraw block as InvalidStateFraudProof!
+        let false_fraud = InvalidStateFraudProof {
+            violation: StateViolationKind::UnauthorizedSpend,
+            offending_header: honest_h1.clone(),
+            parent_header: parent_bft.clone(),
+            offending_qc: qc1.clone(),
+            witness_bytes: sfp.to_compact_fraud_bytes(),
+            details: "C-03 false fraud replay".into(),
+        };
+        assert!(
+            fg.submit_fraud_proof(FraudProof::InvalidState(false_fraud.clone()), &reg)
+                .is_err(),
+            "C-03: honest historical ShieldWithdraw from epoch 0 MUST NOT false-slash after rotation"
+        );
+        assert!(!fg.is_safety_frozen());
+        assert!(fg.slashed_equivocators().is_empty());
+
+        // Also verify fail-closed when epoch 0 is missing from committees_by_epoch:
+        // passing only rotated active_committee MUST return Err (UnverifiableStatelessly)!
+        let mut only_ep1 = BTreeMap::new();
+        only_ep1.insert(1u64, c1.clone());
+        assert!(
+            false_fraud
+                .verify_with_chain_context(
+                    &reg,
+                    &BTreeMap::new(),
+                    &BTreeMap::new(),
+                    Some(&c1),
+                    Some(&only_ep1),
+                    chain_id,
+                    None,
+                )
+                .is_err(),
+            "C-03: missing historical epoch committee MUST fail closed, never fall back to rotated active_committee"
+        );
+    }
+
+    #[test]
+    fn test_m20_shard_parity_height0_rejection_and_checked_add() {
+        let (keys, reg) = make_committee(4);
+        let refs: Vec<&HashOtsValidatorKey> = keys.iter().collect();
+
+        // 1. Height 0 MUST be rejected in check_and_lock_header.
+        let mut fg = FinalityGuard::new(4, 0).unwrap();
+        let h0 = sample_header(0, GENESIS_HEADER_HASH, 0x00);
+        let qc0 = sign_header(&h0, VotePhase::Commit, &refs);
+        assert!(
+            fg.check_and_lock_header(&h0, &qc0, &reg).is_err(),
+            "M-20: height 0 header MUST NOT be lockable via consensus QC"
+        );
+
+        // 2. Height 1 links cleanly against pinned checkpoint[0].
+        let cp0 = SubjectiveCheckpoint {
+            height: 0,
+            header_hash: h0.header_hash(),
+            state_root: h0.state_root,
+            validator_set_root: h0.validator_set_root,
+        };
+        fg.pin_checkpoint_with_supply(cp0, 0, 0).unwrap();
+        let h1 = sample_header(1, h0.header_hash(), 0x01);
+        let qc1 = sign_header(&h1, VotePhase::Commit, &refs);
+        fg.check_and_lock_header(&h1, &qc1, &reg)
+            .expect("M-20: height 1 must link cleanly against pinned checkpoints[0]");
+
+        // 3. Cross-shard EquivocationProof MUST be rejected once shard_id is pinned (0).
+        let mut shard9_a = sample_header(2, h1.header_hash(), 0xAA);
+        shard9_a.shard_id = 9;
+        let mut shard9_b = shard9_a.clone();
+        shard9_b.state_root = [0xBB; 32];
+        let cross_eq = EquivocationProof {
+            validator_id: 0,
+            height: 2,
+            view_a: 0,
+            view_b: 0,
+            phase: VotePhase::Commit,
+            phase_b: None,
+            sig_a: keys[0].sign_message(&shard9_a.vote_sign_bytes(VotePhase::Commit)),
+            header_a: shard9_a,
+            sig_b: keys[0].sign_message(&shard9_b.vote_sign_bytes(VotePhase::Commit)),
+            header_b: shard9_b,
+        };
+        assert!(
+            fg.submit_fraud_proof(FraudProof::Equivocation(cross_eq), &reg)
+                .is_err(),
+            "M-20: cross-shard equivocation proof MUST be rejected"
+        );
+
+        // 4. u64::MAX parent_header.height in BrokenChainLink MUST NOT overflow panic.
+        let mut max_parent = sample_header(u64::MAX, h1.header_hash(), 0xCC);
+        max_parent.epoch = 0;
+        let off_hdr = sample_header(2, [0xDD; 32], 0xEE);
+        let off_qc = sign_header(&off_hdr, VotePhase::Commit, &refs[0..1]);
+        let overflow_fp = InvalidStateFraudProof {
+            violation: StateViolationKind::BrokenChainLink,
+            offending_header: off_hdr,
+            parent_header: max_parent,
+            offending_qc: off_qc,
+            witness_bytes: Vec::new(),
+            details: "u64::MAX overflow test".into(),
+        };
+        assert!(overflow_fp.verify(&reg).is_err());
     }
 }
