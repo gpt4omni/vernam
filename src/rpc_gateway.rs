@@ -16,10 +16,10 @@
 use std::collections::BTreeSet;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::explorer_ui::VERNAM_EXPLORER_HTML;
 use crate::p2p_node::{http_get, http_post_json, normalize_addr};
@@ -27,7 +27,23 @@ use crate::safety_finality::{
     BlockHeader, ConsensusAuthVerifier, FraudAction, FraudProof, LightClient, QuorumCertificate,
     SafetyFreezeStatus, SubjectiveCheckpoint,
 };
-use crate::testnet_server::json_escape;
+use crate::testnet_server::{DEFAULT_RATE_LIMIT_PER_SEC, IpRateLimiter, json_escape};
+
+/// Hard cap on simultaneous inbound HTTP connections accepted by [`StatelessRpcGateway`].
+pub const MAX_GATEWAY_CONCURRENT_CONNS: usize = 64;
+
+/// Hard wall-clock deadline for reading a single HTTP request (Slowloris DoS defense).
+const GATEWAY_HTTP_READ_DEADLINE: Duration = Duration::from_secs(5);
+
+/// Maximum HTTP request header size accepted by the gateway (16 KiB).
+const MAX_GATEWAY_HEADER_BYTES: usize = 16 * 1024;
+
+/// Maximum HTTP request body size accepted by the gateway (256 KiB).
+const MAX_GATEWAY_BODY_BYTES: usize = 256 * 1024;
+
+fn lock_recover<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 /// Configuration for a replaceable [`StatelessRpcGateway`].
 #[derive(Debug, Clone)]
@@ -197,7 +213,35 @@ pub struct StatelessRpcGateway {
     listener: Mutex<Option<TcpListener>>,
     local_addr: SocketAddr,
     shutdown: Arc<AtomicBool>,
+    rate_limiter: Arc<Mutex<IpRateLimiter>>,
     handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+struct GatewayConnSlotGuard {
+    active: Arc<AtomicUsize>,
+}
+
+impl Drop for GatewayConnSlotGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_gateway_slot(active: &Arc<AtomicUsize>) -> Option<GatewayConnSlotGuard> {
+    let mut cur = active.load(Ordering::Acquire);
+    loop {
+        if cur >= MAX_GATEWAY_CONCURRENT_CONNS {
+            return None;
+        }
+        match active.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => {
+                return Some(GatewayConnSlotGuard {
+                    active: Arc::clone(active),
+                });
+            }
+            Err(observed) => cur = observed,
+        }
+    }
 }
 
 impl StatelessRpcGateway {
@@ -212,8 +256,13 @@ impl StatelessRpcGateway {
             listener: Mutex::new(Some(listener)),
             local_addr,
             shutdown: Arc::new(AtomicBool::new(false)),
+            rate_limiter: Arc::new(Mutex::new(IpRateLimiter::new(DEFAULT_RATE_LIMIT_PER_SEC))),
             handle: Mutex::new(None),
         })
+    }
+
+    pub fn set_rate_limit(&self, max_requests_per_sec: u32) {
+        lock_recover(&self.rate_limiter).set_limit(max_requests_per_sec);
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -225,22 +274,46 @@ impl StatelessRpcGateway {
     }
 
     pub fn start(&self) -> io::Result<()> {
-        let listener = self
-            .listener
-            .lock()
-            .expect("listener lock")
+        let listener = lock_recover(&self.listener)
             .take()
             .ok_or_else(|| io::Error::new(io::ErrorKind::AlreadyExists, "already started"))?;
         let st = Arc::clone(&self.state);
         let shutdown = Arc::clone(&self.shutdown);
+        let rate_limiter = Arc::clone(&self.rate_limiter);
         let h = thread::spawn(move || {
+            let active_conns = Arc::new(AtomicUsize::new(0));
+            let mut workers: Vec<JoinHandle<()>> = Vec::new();
             while !shutdown.load(Ordering::Acquire) {
                 match listener.accept() {
-                    Ok((mut stream, _)) => {
+                    Ok((mut stream, peer_addr)) => {
                         let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
                         let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
-                        handle_gateway_conn(&st, &mut stream);
+                        if !lock_recover(&rate_limiter).allow(peer_addr.ip()) {
+                            write_gateway_response(
+                                &mut stream,
+                                "429 Too Many Requests",
+                                "application/json",
+                                "{\"error\":\"per-IP rate limit exceeded\"}",
+                            );
+                            continue;
+                        }
+                        let Some(slot_guard) = try_acquire_gateway_slot(&active_conns) else {
+                            write_gateway_response(
+                                &mut stream,
+                                "503 Service Unavailable",
+                                "application/json",
+                                "{\"error\":\"gateway saturated: max concurrent connections reached\"}",
+                            );
+                            continue;
+                        };
+                        let st_c = Arc::clone(&st);
+                        workers.push(thread::spawn(move || {
+                            let _slot = slot_guard;
+                            handle_gateway_conn(&st_c, &mut stream);
+                        }));
+                        if workers.len() >= 16 {
+                            workers.retain(|w| !w.is_finished());
+                        }
                     }
                     Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(8));
@@ -248,14 +321,17 @@ impl StatelessRpcGateway {
                     Err(_) => thread::sleep(Duration::from_millis(10)),
                 }
             }
+            for w in workers {
+                let _ = w.join();
+            }
         });
-        *self.handle.lock().expect("handle lock") = Some(h);
+        *lock_recover(&self.handle) = Some(h);
         Ok(())
     }
 
     pub fn stop(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
-        if let Some(h) = self.handle.lock().expect("handle lock").take() {
+        if let Some(h) = lock_recover(&self.handle).take() {
             let _ = h.join();
         }
     }
@@ -267,20 +343,136 @@ impl Drop for StatelessRpcGateway {
     }
 }
 
-fn handle_gateway_conn(state: &Arc<Mutex<StatelessGatewayState>>, stream: &mut TcpStream) {
-    let mut raw = vec![0u8; 64 * 1024];
-    let n = match stream.read(&mut raw) {
-        Ok(0) | Err(_) => return,
-        Ok(n) => n,
-    };
-    let req_str = String::from_utf8_lossy(&raw[..n]);
-    let (head, body) = req_str.split_once("\r\n\r\n").unwrap_or((&req_str, ""));
+fn write_gateway_response(
+    stream: &mut TcpStream,
+    status_line: &str,
+    content_type: &str,
+    resp_body: &str,
+) {
+    let http = format!(
+        "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{resp_body}",
+        resp_body.len()
+    );
+    let _ = stream.write_all(http.as_bytes());
+    let _ = stream.flush();
+}
+
+/// Bounded Slowloris-proof HTTP/1.1 request reader enforcing `GATEWAY_HTTP_READ_DEADLINE`,
+/// `MAX_GATEWAY_HEADER_BYTES` (16 KiB), and `MAX_GATEWAY_BODY_BYTES` (256 KiB).
+fn read_gateway_http_request(stream: &mut TcpStream) -> Result<(String, String, String), (&'static str, &'static str)> {
+    let deadline = Instant::now() + GATEWAY_HTTP_READ_DEADLINE;
+    let mut raw = Vec::with_capacity(2048);
+    let mut scratch = [0u8; 4096];
+    let mut header_end: Option<usize> = None;
+
+    while header_end.is_none() {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(("408 Request Timeout", "header read deadline exceeded"));
+        };
+        if rem.is_zero() {
+            return Err(("408 Request Timeout", "header read deadline exceeded"));
+        }
+        let _ = stream.set_read_timeout(Some(rem));
+        match stream.read(&mut scratch) {
+            Ok(0) => return Err(("400 Bad Request", "unexpected EOF before HTTP headers")),
+            Ok(n) => {
+                raw.extend_from_slice(&scratch[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = Some(pos);
+                    break;
+                }
+                if raw.len() > MAX_GATEWAY_HEADER_BYTES {
+                    return Err(("431 Request Header Fields Too Large", "HTTP headers exceed 16 KiB"));
+                }
+            }
+            Err(ref e)
+                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
+            {
+                return Err(("408 Request Timeout", "header read timeout"));
+            }
+            Err(_) => return Err(("400 Bad Request", "socket read error")),
+        }
+    }
+
+    let hdr_end = header_end.unwrap_or(0);
+    if hdr_end > MAX_GATEWAY_HEADER_BYTES {
+        return Err(("431 Request Header Fields Too Large", "HTTP headers exceed 16 KiB"));
+    }
+    let head = std::str::from_utf8(&raw[..hdr_end])
+        .map_err(|_| ("400 Bad Request", "non-UTF-8 HTTP headers"))?;
     let first = head.lines().next().unwrap_or("");
     let mut parts = first.split_whitespace();
-    let method = parts.next().unwrap_or("GET");
-    let path = parts.next().unwrap_or("/").split('?').next().unwrap_or("/");
+    let method = parts.next().unwrap_or("GET").to_string();
+    let path = parts
+        .next()
+        .unwrap_or("/")
+        .split('?')
+        .next()
+        .unwrap_or("/")
+        .to_string();
 
-    let (status_line, content_type, resp_body) = match (method, path) {
+    let mut content_length: usize = 0;
+    for line in head.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().eq_ignore_ascii_case("content-length")
+        {
+            content_length = v
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| ("400 Bad Request", "invalid Content-Length"))?;
+            if content_length > MAX_GATEWAY_BODY_BYTES {
+                return Err(("413 Payload Too Large", "body exceeds 256 KiB gateway cap"));
+            }
+        }
+    }
+
+    let body_start = hdr_end + 4;
+    let mut body_bytes = Vec::with_capacity(content_length.min(8192));
+    if raw.len() > body_start {
+        let already = &raw[body_start..];
+        let take = already.len().min(content_length);
+        body_bytes.extend_from_slice(&already[..take]);
+    }
+    while body_bytes.len() < content_length {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(("408 Request Timeout", "body read deadline exceeded"));
+        };
+        if rem.is_zero() {
+            return Err(("408 Request Timeout", "body read deadline exceeded"));
+        }
+        let _ = stream.set_read_timeout(Some(rem));
+        let need = (content_length - body_bytes.len()).min(scratch.len());
+        match stream.read(&mut scratch[..need]) {
+            Ok(0) => return Err(("400 Bad Request", "truncated HTTP body")),
+            Ok(n) => body_bytes.extend_from_slice(&scratch[..n]),
+            Err(ref e)
+                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
+            {
+                return Err(("408 Request Timeout", "body read timeout"));
+            }
+            Err(_) => return Err(("400 Bad Request", "socket read error")),
+        }
+    }
+    let body = String::from_utf8(body_bytes)
+        .map_err(|_| ("400 Bad Request", "non-UTF-8 HTTP body"))?;
+    Ok((method, path, body))
+}
+
+fn handle_gateway_conn(state: &Arc<Mutex<StatelessGatewayState>>, stream: &mut TcpStream) {
+    let (method, path, body) = match read_gateway_http_request(stream) {
+        Ok(req) => req,
+        Err((status, msg)) => {
+            write_gateway_response(
+                stream,
+                status,
+                "application/json",
+                &format!("{{\"error\":\"{}\"}}", json_escape(msg)),
+            );
+            return;
+        }
+    };
+
+    let (status_line, content_type, resp_body) = match (method.as_str(), path.as_str()) {
         ("OPTIONS", _) => ("204 No Content", "text/plain", String::new()),
         ("GET", "/") => (
             "200 OK",
@@ -294,12 +486,12 @@ fn handle_gateway_conn(state: &Arc<Mutex<StatelessGatewayState>>, stream: &mut T
                 .to_string(),
         ),
         ("GET", "/status") | ("GET", "/finality/status") => {
-            let guard = state.lock().expect("gateway lock");
+            let guard = lock_recover(state);
             ("200 OK", "application/json", guard.status_json())
         }
         ("GET", "/p2p/peers") | ("GET", "/p2p/headers") | ("GET", "/validators") => {
-            let guard = state.lock().expect("gateway lock");
-            match guard.query_first_healthy(path) {
+            let guard = lock_recover(state);
+            match guard.query_first_healthy(&path) {
                 Ok((200, b)) => ("200 OK", "application/json", b),
                 Ok((_, b)) => ("502 Bad Gateway", "application/json", b),
                 Err(e) => (
@@ -310,7 +502,7 @@ fn handle_gateway_conn(state: &Arc<Mutex<StatelessGatewayState>>, stream: &mut T
             }
         }
         ("GET", p) if p.starts_with("/account/") || p.starts_with("/balance/") => {
-            let guard = state.lock().expect("gateway lock");
+            let guard = lock_recover(state);
             match guard.query_first_healthy(p) {
                 Ok((200, b)) => ("200 OK", "application/json", b),
                 Ok((_, b)) => ("502 Bad Gateway", "application/json", b),
@@ -328,11 +520,11 @@ fn handle_gateway_conn(state: &Arc<Mutex<StatelessGatewayState>>, stream: &mut T
                 .to_string(),
         ),
         ("POST", "/tx/signed") | ("POST", "/fraud/submit") => {
-            let target = match path {
+            let target = match path.as_str() {
                 "/fraud/submit" => "/p2p/fraud",
                 other => other,
             };
-            let mut guard = state.lock().expect("gateway lock");
+            let mut guard = lock_recover(state);
             if guard.light_client.is_safety_frozen() && path == "/tx/signed" {
                 (
                     "503 Service Unavailable",
@@ -341,7 +533,7 @@ fn handle_gateway_conn(state: &Arc<Mutex<StatelessGatewayState>>, stream: &mut T
                         .to_string(),
                 )
             } else {
-                let rcpt = guard.multi_broadcast_json(target, body);
+                let rcpt = guard.multi_broadcast_json(target, &body);
                 let status = if rcpt.accepted_nodes > 0 {
                     "200 OK"
                 } else {
@@ -370,12 +562,7 @@ fn handle_gateway_conn(state: &Arc<Mutex<StatelessGatewayState>>, stream: &mut T
         ),
     };
 
-    let http = format!(
-        "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{resp_body}",
-        resp_body.len()
-    );
-    let _ = stream.write_all(http.as_bytes());
-    let _ = stream.flush();
+    write_gateway_response(stream, status_line, content_type, &resp_body);
 }
 
 // ============================================================================
@@ -428,5 +615,32 @@ mod tests {
 
         gw.stop();
         p2p.stop();
+    }
+
+    #[test]
+    fn test_gateway_rate_limiter_and_bounded_header_rejection() {
+        let mut limiter = IpRateLimiter::new(2);
+        let ip1: std::net::IpAddr = "10.0.0.1".parse().unwrap();
+        let ip2: std::net::IpAddr = "10.0.0.2".parse().unwrap();
+        assert!(limiter.allow(ip1));
+        assert!(limiter.allow(ip1));
+        assert!(!limiter.allow(ip1), "3rd req in same second must be 429");
+        assert!(limiter.allow(ip2), "distinct IP has independent bucket");
+
+        // Verify oversized HTTP header (> MAX_GATEWAY_HEADER_BYTES) is rejected cleanly.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let client_handle = thread::spawn(move || {
+            let mut c = TcpStream::connect(addr).expect("connect");
+            let mut bomb = String::from("GET /health HTTP/1.1\r\nX-Spam: ");
+            bomb.push_str(&"A".repeat(MAX_GATEWAY_HEADER_BYTES + 1024));
+            bomb.push_str("\r\n\r\n");
+            let _ = c.write_all(bomb.as_bytes());
+        });
+        let (mut srv, _) = listener.accept().expect("accept");
+        let (status, msg) = read_gateway_http_request(&mut srv)
+            .expect_err("oversized header must be rejected before OOM");
+        assert!(status.starts_with("431") || msg.contains("header"), "got ({status}, {msg})");
+        let _ = client_handle.join();
     }
 }

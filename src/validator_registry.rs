@@ -609,6 +609,41 @@ impl ValidatorRegistry {
             validator_set_root,
         })
     }
+
+    /// Execute deterministic Glass-Break Honest-Minority committee reconstitution:
+    /// permanently ejects 100% of `plan.slashed_offenders` (burning any remaining bond in
+    /// `tokenomics`), advances `current_epoch` to `plan.recovery_epoch`, and activates all
+    /// registered honest validators named in `plan.reconstituted_committee`.
+    pub fn reconstitute_after_glass_break(
+        &mut self,
+        plan: &crate::glass_break::RecoveryCommitteePlan,
+        tokenomics: &mut TokenomicsEngine,
+    ) -> Result<Vec<ValidatorId>, RegistryError> {
+        let recovery_epoch = plan.recovery_epoch;
+        for &offender in &plan.slashed_offenders {
+            let _ = tokenomics.slash_validator(offender, SlashingOffense::Equivocation);
+            if let Some(rec) = self.records.get_mut(&offender) {
+                rec.bond_locked = 0;
+                rec.slashing_count = rec.slashing_count.saturating_add(1);
+                rec.lifecycle = ValidatorLifecycle::Ejected {
+                    slashed_epoch: recovery_epoch,
+                };
+            }
+        }
+        let mut activated = Vec::new();
+        for &vid in &plan.reconstituted_committee {
+            if let Some(rec) = self.records.get_mut(&vid)
+                && !matches!(rec.lifecycle, ValidatorLifecycle::Ejected { .. })
+            {
+                rec.lifecycle = ValidatorLifecycle::ActiveCore {
+                    admitted_epoch: recovery_epoch,
+                };
+                activated.push(vid);
+            }
+        }
+        self.current_epoch = recovery_epoch;
+        Ok(activated)
+    }
 }
 
 // ============================================================================

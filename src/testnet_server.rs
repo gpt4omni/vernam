@@ -449,7 +449,11 @@ impl AccountAuthKeyBook {
         let entry = self
             .accounts
             .get_mut(&account_id)
-            .expect("verified registered account");
+            .ok_or_else(|| {
+                AuthenticatedOpError::Unauthorized(format!(
+                    "account #{account_id} is not registered"
+                ))
+            })?;
         Self::allocate_generated_keys(entry, count).map_err(AuthenticatedOpError::BadRequest)
     }
 
@@ -499,7 +503,11 @@ impl AccountAuthKeyBook {
         let entry = self
             .accounts
             .get_mut(&account_id)
-            .expect("verified registered account");
+            .ok_or_else(|| {
+                AuthenticatedOpError::Unauthorized(format!(
+                    "account #{account_id} is not registered"
+                ))
+            })?;
         entry
             .active_keys
             .insert(new_pad_id, OneTimeAccountAuthKey { r, s });
@@ -2910,7 +2918,7 @@ impl TestnetServer {
             ),
 
             ("GET", "/p2p/peers") => {
-                let guard = state.lock().expect("testnet state mutex poisoned");
+                let guard = state.lock().unwrap_or_else(|e| e.into_inner());
                 HttpResponse::ok_json(Self::peers_json(&guard))
             }
 
@@ -2936,7 +2944,7 @@ impl TestnetServer {
                 let node_id = parse_json_u64(&req.body, "node_id").unwrap_or(100);
                 let height = parse_json_u64(&req.body, "height").unwrap_or(0);
                 let pop_score = parse_json_u64(&req.body, "pop_score").unwrap_or(100);
-                let mut guard = state.lock().expect("testnet state mutex poisoned");
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
                 let self_adv = std::env::var("VRNM_ADVERTISE")
                     .ok()
                     .filter(|s| !s.is_empty())
@@ -2999,7 +3007,7 @@ impl TestnetServer {
                 let auth_pad_opt = parse_json_u64(&req.body, "auth_pad_id");
                 let auth_tag_str_opt = parse_json_str(&req.body, "auth_tag");
 
-                let mut guard = state.lock().expect("testnet state mutex poisoned");
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
                 if let Err(e) = guard.validate_account_id(account_id) {
                     return HttpResponse::err_json(400, "Bad Request", &e);
                 }
@@ -3313,7 +3321,7 @@ impl TestnetServer {
 
                 // Read current epoch & check validator registration + cached beacon outside heavy work.
                 let (epoch, cached_gamma, active_validators) = {
-                    let guard = state.lock().expect("testnet state mutex poisoned");
+                    let guard = state.lock().unwrap_or_else(|e| e.into_inner());
                     let Some(vault) = guard.tokenomics.vault(validator_id) else {
                         return HttpResponse::err_json(
                             400,
@@ -3350,7 +3358,7 @@ impl TestnetServer {
                     },
                 };
 
-                let mut guard = state.lock().expect("testnet state mutex poisoned");
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
                 let current_epoch = guard.tokenomics.current_epoch();
                 if current_epoch != epoch {
                     return HttpResponse::err_json(
@@ -3705,7 +3713,7 @@ impl TestnetServer {
                 let pss_refreshes_completed =
                     parse_json_u64(&req.body, "pss_refreshes_completed").unwrap_or(1);
 
-                let mut guard = state.lock().expect("testnet state mutex poisoned");
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
                 // Anti-anonymous-slashing guard: in hardened mode (or whenever validator_id has
                 // a registered OTS public key), authenticate validator_sig_hex BEFORE removing the
                 // pending session or allowing ANY slashing of validator_id's bond!
@@ -3939,7 +3947,7 @@ impl TestnetServer {
             }
 
             ("GET", "/status") => {
-                let guard = state.lock().expect("testnet state mutex poisoned");
+                let guard = state.lock().unwrap_or_else(|e| e.into_inner());
                 HttpResponse::ok_json(guard.status_json())
             }
 
@@ -3975,7 +3983,7 @@ impl TestnetServer {
                     .or_else(|| parse_json_u64(&req.body, "shielded_amount"))
                     .unwrap_or(0);
 
-                let mut guard = state.lock().expect("testnet state mutex poisoned");
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
                 match guard.faucet(account_id, express, shielded) {
                     Ok(rcpt) => {
                         let bh = match rcpt.block_height {
@@ -4049,7 +4057,7 @@ impl TestnetServer {
                     );
                 };
 
-                let mut guard = state.lock().expect("testnet state mutex poisoned");
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
                 match guard.express_transfer_authenticated(
                     sender,
                     recipient,
@@ -4128,7 +4136,7 @@ impl TestnetServer {
                     );
                 };
 
-                let mut guard = state.lock().expect("testnet state mutex poisoned");
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
                 match guard.shielded_transfer_authenticated(
                     sender as usize,
                     recipient_bucket as usize,
@@ -4190,7 +4198,7 @@ impl TestnetServer {
                 zeroize_slice(&mut qkd_res.alice_key);
                 zeroize_slice(&mut qkd_res.bob_key);
 
-                let mut guard = state.lock().expect("testnet state mutex poisoned");
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
                 match guard.apply_epoch_refresh_with_qkd(qber, qkd_sifted_bits, decoy_yield_ratio)
                 {
                     Ok(rcpt) => HttpResponse::ok_json(format!(
@@ -4240,7 +4248,7 @@ impl TestnetServer {
                     );
                 };
 
-                let mut guard = state.lock().expect("testnet state mutex poisoned");
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
                 match guard.private_account_balance(account_id, auth_pad_id, &auth_tag) {
                     Ok(snap) => HttpResponse::ok_json(format!(
                         "{{\"account_id\":{},\"express_balance\":{},\"shielded_balance\":{},\"bucket_id\":{},\"slot_in_bucket\":{},\"epoch\":{},\"shares_redacted\":true}}",
@@ -4269,7 +4277,7 @@ impl TestnetServer {
                         "invalid account_id in /balance/<id>",
                     );
                 };
-                let guard = state.lock().expect("testnet state mutex poisoned");
+                let guard = state.lock().unwrap_or_else(|e| e.into_inner());
                 if let Err(e) = guard.validate_account_id(account_id) {
                     return HttpResponse::err_json(400, "Bad Request", &e);
                 }
@@ -4282,7 +4290,7 @@ impl TestnetServer {
             }
 
             ("GET", "/finality/status") => {
-                let guard = state.lock().expect("testnet state mutex poisoned");
+                let guard = state.lock().unwrap_or_else(|e| e.into_inner());
                 HttpResponse::ok_json(format!(
                     "{{\"blocks_finalized\":{},\"max_reorg_depth\":{},\"safety_frozen\":{},\"checkpoint_count\":{},\"equivocation_count\":{},\"hardened_mode\":{}}}",
                     guard.blocks_finalized,
@@ -4299,7 +4307,7 @@ impl TestnetServer {
                 if let Ok((net, addr)) = VernamAddress::from_bech32m(id_str)
                     .or_else(|_| VernamAddress::from_hex(id_str).map(|a| (Network::Testnet, a)))
                 {
-                    let guard = state.lock().expect("testnet state mutex poisoned");
+                    let guard = state.lock().unwrap_or_else(|e| e.into_inner());
                     let balance = guard.address_balances.get(&addr).copied().unwrap_or(0);
                     let min_unused_leaf = guard.spent_leaf_registry.min_unused_leaf(&addr);
                     let uss_slots = guard.uss_verifier_store.remaining_slots(*addr.as_bytes());
@@ -4320,7 +4328,7 @@ impl TestnetServer {
                         "invalid account_id or Bech32m address in /account/<id>",
                     );
                 };
-                let guard = state.lock().expect("testnet state mutex poisoned");
+                let guard = state.lock().unwrap_or_else(|e| e.into_inner());
                 if let Err(e) = guard.validate_account_id(account_id) {
                     return HttpResponse::err_json(400, "Bad Request", &e);
                 }
@@ -4386,7 +4394,7 @@ impl TestnetServer {
                             );
                         }
                     }
-                    let mut guard = state.lock().expect("testnet state mutex poisoned");
+                    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
                     let chain_id = guard.chain_id;
                     let height = guard.blocks_finalized;
                     let slot_idx = signed_tx_slot_index(&signed);
@@ -4547,7 +4555,7 @@ impl TestnetServer {
                     );
                 };
 
-                let mut guard = state.lock().expect("testnet state mutex poisoned");
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
                 if guard.spent_nullifiers.contains_key(&nullifier) {
                     return HttpResponse::err_json(
                         401,
@@ -4664,7 +4672,7 @@ impl TestnetServer {
                     let verifier_x = share.verifier_x;
                     let slot_id = share.slot_id;
                     let enroll_msg = uss_share_enrollment_message(verifier_x, &share_raw);
-                    let mut guard = state.lock().expect("testnet state mutex poisoned");
+                    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
                     if verifier_x != guard.uss_verifier_store.verifier_x() {
                         return HttpResponse::err_json(
                             400,
@@ -4724,7 +4732,7 @@ impl TestnetServer {
                 let Some(share_hex) = parse_json_str(&req.body, "share_hex") else {
                     return HttpResponse::err_json(400, "Bad Request", "missing string 'share_hex'");
                 };
-                let mut guard = state.lock().expect("testnet state mutex poisoned");
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
                 let shares = guard.uss_shares.entry(tx_id.clone()).or_default();
                 if shares.len() < 64 && !shares.iter().any(|s| s == &share_hex) {
                     shares.push(share_hex);
@@ -4796,7 +4804,7 @@ impl TestnetServer {
                 let mut header_b_hash = [0u8; 32];
                 header_b_hash.copy_from_slice(&hb_bytes);
 
-                let mut guard = state.lock().expect("testnet state mutex poisoned");
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
                 let sig_a = ValidatorVoteSig {
                     validator_id,
                     ots_sig_bytes: sig_a_bytes,

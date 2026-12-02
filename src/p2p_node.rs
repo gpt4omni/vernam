@@ -90,6 +90,50 @@ pub const MAX_PEERS_PER_SUBNET: usize = 4;
 /// Maximum pending jobs buffered in the asynchronous gossip queue.
 const MAX_GOSSIP_QUEUE: usize = 256;
 
+/// Maximum transactions permitted inside a single decoded [`P2pBlock`] (DoS / OOM cap).
+pub const MAX_TXS_PER_BLOCK: usize = 4_096;
+
+/// Bounded P2P mempool admission limits preventing per-sender or global memory-exhaustion spam.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MempoolLimits {
+    pub max_total_txs: usize,
+    pub max_per_sender: usize,
+}
+
+impl Default for MempoolLimits {
+    fn default() -> Self {
+        Self {
+            max_total_txs: 65_536,
+            max_per_sender: 64,
+        }
+    }
+}
+
+impl MempoolLimits {
+    /// Enforce global and per-sender mempool caps before admitting a transaction.
+    pub fn admit_check(&self, total_pending: usize, sender_pending: usize) -> Result<(), String> {
+        if total_pending >= self.max_total_txs {
+            return Err(format!(
+                "mempool full: {} >= max_total_txs {}",
+                total_pending, self.max_total_txs
+            ));
+        }
+        if sender_pending >= self.max_per_sender {
+            return Err(format!(
+                "sender mempool cap reached: {} >= max_per_sender {}",
+                sender_pending, self.max_per_sender
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Poison-resilient mutex lock helper so a panicked worker thread never cascades into node-wide DoS.
+#[inline]
+pub fn lock_or_recover<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Maximum finalized blocks returned per `GET /p2p/blocks` page.
 const MAX_BLOCKS_PER_PAGE: usize = 100;
 
@@ -712,6 +756,12 @@ impl P2pBlock {
         let txs_arr = v
             .get_array("txs")
             .ok_or_else(|| "missing array field 'txs'".to_string())?;
+        if txs_arr.len() > MAX_TXS_PER_BLOCK {
+            return Err(format!(
+                "block tx count {} exceeds MAX_TXS_PER_BLOCK ({MAX_TXS_PER_BLOCK})",
+                txs_arr.len()
+            ));
+        }
         let mut txs = Vec::with_capacity(txs_arr.len());
         for item in txs_arr {
             txs.push(P2pTx::from_json_value(item)?);
@@ -2012,7 +2062,7 @@ impl GossipQueue {
     }
 
     fn push(&self, job: GossipJob) {
-        let mut q = self.jobs.lock().expect("gossip queue mutex poisoned");
+        let mut q = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
         if matches!(job, GossipJob::CatchUpSync)
             && q.iter().any(|existing| matches!(existing, GossipJob::CatchUpSync))
         {
@@ -2153,7 +2203,7 @@ impl P2pNode {
         let handle = thread::spawn(move || {
             loop {
                 let job = {
-                    let mut guard = queue.jobs.lock().expect("gossip queue mutex poisoned");
+                    let mut guard = queue.jobs.lock().unwrap_or_else(|e| e.into_inner());
                     while guard.is_empty() && !shutdown.load(Ordering::Acquire) {
                         let (g, _) = queue
                             .cv
@@ -2302,7 +2352,7 @@ impl P2pNode {
         self.shutdown.store(true, Ordering::SeqCst);
         self.gossip_queue.wake_all();
         let handles: Vec<JoinHandle<()>> = {
-            let mut guard = self.threads.lock().expect("threads mutex poisoned");
+            let mut guard = self.threads.lock().unwrap_or_else(|e| e.into_inner());
             guard.drain(..).collect()
         };
         for h in handles {
@@ -2457,17 +2507,17 @@ fn route_p2p_request(
         },
 
         ("GET", "/health") => {
-            let guard = state.lock().expect("node state mutex poisoned");
+            let guard = lock_or_recover(state.as_ref());
             HttpResponse::ok_json(guard.health_json())
         }
 
         ("GET", "/status") => {
-            let guard = state.lock().expect("node state mutex poisoned");
+            let guard = lock_or_recover(state.as_ref());
             HttpResponse::ok_json(guard.status_json())
         }
 
         ("GET", "/p2p/peers") => {
-            let guard = state.lock().expect("node state mutex poisoned");
+            let guard = lock_or_recover(state.as_ref());
             let peers = guard.advertised_peers();
             HttpResponse::ok_json(peers_to_json(&peers))
         }
@@ -2488,7 +2538,7 @@ fn route_p2p_request(
                 return HttpResponse::err_json(400, "Bad Request", &e);
             }
 
-            let mut guard = state.lock().expect("node state mutex poisoned");
+            let mut guard = lock_or_recover(state.as_ref());
             if let Err(e) = guard.upsert_peer(peer) {
                 return HttpResponse::err_json(400, "Bad Request", &e);
             }
@@ -2506,7 +2556,7 @@ fn route_p2p_request(
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(MAX_BLOCKS_PER_PAGE)
                 .clamp(1, MAX_BLOCKS_PER_PAGE);
-            let guard = state.lock().expect("node state mutex poisoned");
+            let guard = lock_or_recover(state.as_ref());
             let blocks = guard.blocks_from_paginated(from_height, limit);
             HttpResponse::ok_json(blocks_to_json(&blocks))
         }
@@ -2562,7 +2612,7 @@ fn route_p2p_request(
                     parsed_keys.push((page_id, r, s));
                 }
 
-                let mut guard = state.lock().expect("node state mutex poisoned");
+                let mut guard = lock_or_recover(state.as_ref());
                 let registered = match guard.register_sender_auth_keys(account_id, &parsed_keys) {
                     Ok(n) => n,
                     Err(e) => return HttpResponse::err_json(400, "Bad Request", &e),
@@ -2572,7 +2622,7 @@ fn route_p2p_request(
                 ))
             } else {
                 let count = json.get_u64("count").unwrap_or(16) as usize;
-                let mut guard = state.lock().expect("node state mutex poisoned");
+                let mut guard = lock_or_recover(state.as_ref());
                 let start_page_id = json.get_u64("start_page_id").unwrap_or_else(|| {
                     let max_used = guard
                         .used_pages
@@ -2622,7 +2672,7 @@ fn route_p2p_request(
             };
 
             let (block, sender_bal, recip_bal, peer_count) = {
-                let mut guard = state.lock().expect("node state mutex poisoned");
+                let mut guard = lock_or_recover(state.as_ref());
                 match guard.commit_local_tx_typed(tx.clone()) {
                     Ok(blk) => {
                         let s_bal = guard.balance_of(tx.sender);
@@ -2674,7 +2724,7 @@ fn route_p2p_request(
             };
 
             let outcome = {
-                let mut guard = state.lock().expect("node state mutex poisoned");
+                let mut guard = lock_or_recover(state.as_ref());
                 match guard.apply_remote_block_with_peer_auth(
                     block.clone(),
                     req.peer_addr_header.as_deref(),
@@ -2759,7 +2809,7 @@ fn route_p2p_request(
             };
 
             let (block, new_balance, peer_count) = {
-                let mut guard = state.lock().expect("node state mutex poisoned");
+                let mut guard = lock_or_recover(state.as_ref());
                 match guard.commit_faucet(account_id, amount) {
                     Ok(blk) => {
                         let bal = guard.balance_of(account_id);
@@ -2786,7 +2836,7 @@ fn route_p2p_request(
             let Ok(account_id) = id_str.parse::<u32>() else {
                 return HttpResponse::err_json(400, "Bad Request", "invalid account_id in path");
             };
-            let guard = state.lock().expect("node state mutex poisoned");
+            let guard = lock_or_recover(state.as_ref());
             let balance = guard.balance_of(account_id);
             HttpResponse::ok_json(format!(
                 "{{\"account_id\":{},\"balance\":{},\"height\":{},\"node_id\":{}}}",
@@ -2799,7 +2849,7 @@ fn route_p2p_request(
             if let Ok((net, addr)) = VernamAddress::from_bech32m(id_str)
                 .or_else(|_| VernamAddress::from_hex(id_str).map(|a| (Network::Testnet, a)))
             {
-                let guard = state.lock().expect("node state mutex poisoned");
+                let guard = lock_or_recover(state.as_ref());
                 let balance = guard.address_balances.get(&addr).copied().unwrap_or(0);
                 let min_unused_leaf = guard.spent_leaf_registry.min_unused_leaf(&addr);
                 let uss_slots = guard.uss_verifier_store.remaining_slots(*addr.as_bytes());
@@ -2821,7 +2871,7 @@ fn route_p2p_request(
                     "invalid account_id or Bech32m address in path",
                 );
             };
-            let guard = state.lock().expect("node state mutex poisoned");
+            let guard = lock_or_recover(state.as_ref());
             let balance = guard.balance_of(account_id);
             let ots_root_hex = guard
                 .ots_auth_roots
@@ -2850,7 +2900,7 @@ fn route_p2p_request(
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(MAX_BLOCKS_PER_PAGE)
                 .clamp(1, MAX_BLOCKS_PER_PAGE);
-            let guard = state.lock().expect("node state mutex poisoned");
+            let guard = lock_or_recover(state.as_ref());
             let blocks = guard.blocks_from_paginated(from_height, limit);
             let mut out = String::from("[");
             for (i, b) in blocks.iter().enumerate() {
@@ -2872,7 +2922,7 @@ fn route_p2p_request(
         }
 
         ("GET", "/p2p/checkpoint") => {
-            let guard = state.lock().expect("node state mutex poisoned");
+            let guard = lock_or_recover(state.as_ref());
             HttpResponse::ok_json(format!(
                 "{{\"height\":{},\"tip_tag\":\"{}\",\"max_reorg_depth\":{},\"safety_frozen\":{},\"fraud_proof_count\":{},\"node_id\":{}}}",
                 guard.height,
@@ -2910,7 +2960,7 @@ fn route_p2p_request(
                 return HttpResponse::err_json(400, "Bad Request", "missing u64 field 'height'");
             };
             let offender_addr = json.get_str("peer_addr").map(|s| s.to_string());
-            let mut guard = state.lock().expect("node state mutex poisoned");
+            let mut guard = lock_or_recover(state.as_ref());
             if !guard.fraud_proof_log.iter().any(|p| p == body_str) {
                 guard.fraud_proof_log.push(body_str.to_string());
                 guard.push_event(format!("FRAUD PROOF ({kind}) ingested at height {height}"));
@@ -2981,7 +3031,7 @@ fn route_p2p_request(
                         );
                     }
                 }
-                let mut guard = state.lock().expect("node state mutex poisoned");
+                let mut guard = lock_or_recover(state.as_ref());
                 if guard.finality_guard.is_safety_frozen() {
                     return HttpResponse::err_json(
                         503,
@@ -3123,7 +3173,7 @@ fn route_p2p_request(
                 Err(e) => return HttpResponse::err_json(401, "Unauthorized", &e),
             };
             let (block, sender_bal, recip_bal, peer_count) = {
-                let mut guard = state.lock().expect("node state mutex poisoned");
+                let mut guard = lock_or_recover(state.as_ref());
                 if let Some(n) = nullifier
                     && guard.spent_nullifiers.contains(&n)
                 {
@@ -3246,7 +3296,7 @@ fn route_p2p_request(
                 let verifier_x = share.verifier_x;
                 let slot_id = share.slot_id;
                 let enroll_msg = uss_share_enrollment_message(verifier_x, &raw);
-                let mut guard = state.lock().expect("node state mutex poisoned");
+                let mut guard = lock_or_recover(state.as_ref());
                 if verifier_x != guard.uss_verifier_store.verifier_x() {
                     return HttpResponse::err_json(
                         400,
@@ -3308,7 +3358,7 @@ fn route_p2p_request(
                     "missing string field 'share_hex'",
                 );
             };
-            let mut guard = state.lock().expect("node state mutex poisoned");
+            let mut guard = lock_or_recover(state.as_ref());
             let shares = guard.uss_shares.entry(tx_id.to_string()).or_default();
             if shares.len() < 64 && !shares.iter().any(|s| s == share_hex) {
                 shares.push(share_hex.to_string());
@@ -3364,7 +3414,7 @@ fn run_announce_and_sync(
 
     // Snapshot seeds, known peer addresses, and our announce payload without holding the lock across I/O.
     let (seeds, known_addrs, announce_body) = {
-        let guard = state.lock().expect("node state mutex poisoned");
+        let guard = lock_or_recover(state.as_ref());
         let self_info = guard.self_peer_info();
         let body = peer_info_to_json(&self_info);
         let seeds = guard.config.seeds.clone();
@@ -3405,7 +3455,7 @@ fn run_announce_and_sync(
             return report;
         }
         let is_self = {
-            let guard = state.lock().expect("node state mutex poisoned");
+            let guard = lock_or_recover(state.as_ref());
             guard.is_self(None, &target)
         };
         if is_self {
@@ -3419,7 +3469,7 @@ fn run_announce_and_sync(
                 } else {
                     report.peers_contacted += 1;
                 }
-                let mut guard = state.lock().expect("node state mutex poisoned");
+                let mut guard = lock_or_recover(state.as_ref());
                 guard.set_peer_health(&target, true);
                 for peer in returned_peers {
                     let addr_clone = peer.addr.clone();
@@ -3434,7 +3484,7 @@ fn run_announce_and_sync(
                 }
             }
             Err(_) => {
-                let mut guard = state.lock().expect("node state mutex poisoned");
+                let mut guard = lock_or_recover(state.as_ref());
                 guard.set_peer_health(&target, false);
             }
         }
@@ -3444,7 +3494,7 @@ fn run_announce_and_sync(
     // discovered peers so full-mesh convergence completes rapidly.
     if !newly_discovered.is_empty() && !shutdown.load(Ordering::Acquire) {
         let fresh_announce = {
-            let guard = state.lock().expect("node state mutex poisoned");
+            let guard = lock_or_recover(state.as_ref());
             peer_info_to_json(&guard.self_peer_info())
         };
         for target in newly_discovered {
@@ -3455,7 +3505,7 @@ fn run_announce_and_sync(
                 announce_single_peer(&target, &fresh_announce, DEFAULT_PEER_TIMEOUT)
             {
                 report.peers_contacted += 1;
-                let mut guard = state.lock().expect("node state mutex poisoned");
+                let mut guard = lock_or_recover(state.as_ref());
                 guard.set_peer_health(&target, true);
                 for peer in returned_peers {
                     if let Ok(true) = guard.upsert_peer(peer) {
@@ -3468,7 +3518,7 @@ fn run_announce_and_sync(
 
     // Pass 3: catch-up block sync from any healthy peer reporting `peer.height > local_height`.
     let sync_candidates: Vec<(String, u64)> = {
-        let guard = state.lock().expect("node state mutex poisoned");
+        let guard = lock_or_recover(state.as_ref());
         let local_h = guard.height;
         let mut cands: Vec<(String, u64)> = guard
             .peers
@@ -3487,7 +3537,7 @@ fn run_announce_and_sync(
             if shutdown.load(Ordering::Acquire) {
                 break;
             }
-            let local_h = state.lock().expect("node state mutex poisoned").height;
+            let local_h = lock_or_recover(state.as_ref()).height;
             if peer_height <= local_h {
                 break;
             }
@@ -3519,7 +3569,7 @@ fn run_announce_and_sync(
 
             let mut applied_in_page = 0usize;
             {
-                let mut guard = state.lock().expect("node state mutex poisoned");
+                let mut guard = lock_or_recover(state.as_ref());
                 for blk in blocks {
                     match guard.apply_remote_block(blk) {
                         Ok(ApplyBlockOutcome::Accepted) => {
@@ -3576,7 +3626,7 @@ fn gossip_block_to_peers(
 ) {
     let prev_tag = hex_decode_16(&block.prev_tag_hex).unwrap_or([0u8; 16]);
     let (self_addr, targets): (String, Vec<(String, Option<String>)>) = {
-        let guard = state.lock().expect("node state mutex poisoned");
+        let guard = lock_or_recover(state.as_ref());
         let adv = guard.config.advertise_addr.clone();
         let list = guard
             .peers
@@ -5589,5 +5639,46 @@ mod tests {
         assert!(body_uss.contains("\"shares_received\":1"));
 
         node.stop();
+    }
+
+    #[test]
+    fn test_p2p_hardening_max_txs_cap_mempool_limits_and_poison_recovery() {
+        // 1. Bounded MempoolLimits enforcement
+        let limits = MempoolLimits {
+            max_total_txs: 100,
+            max_per_sender: 4,
+        };
+        assert!(limits.admit_check(99, 3).is_ok());
+        assert!(limits.admit_check(100, 0).is_err());
+        assert!(limits.admit_check(10, 4).is_err());
+
+        // 2. MAX_TXS_PER_BLOCK cap rejected before allocating oversized Vec
+        let mut fake_txs = String::from("[");
+        for i in 0..=MAX_TXS_PER_BLOCK {
+            if i > 0 {
+                fake_txs.push(',');
+            }
+            fake_txs.push_str("{}");
+        }
+        fake_txs.push(']');
+        let block_json = format!(
+            "{{\"height\":1,\"proposer_id\":1,\"prev_tag\":\"00000000000000000000000000000000\",\"block_tag\":\"00000000000000000000000000000000\",\"timestamp_secs\":1,\"txs\":{fake_txs}}}"
+        );
+        let parsed = parse_json(&block_json).expect("valid json");
+        let err = P2pBlock::from_json_value(&parsed)
+            .expect_err("block exceeding MAX_TXS_PER_BLOCK must be rejected");
+        assert!(err.contains("exceeds MAX_TXS_PER_BLOCK"), "unexpected err: {err}");
+
+        // 3. Poison-resilient mutex lock recovery
+        let m = Arc::new(Mutex::new(42u64));
+        let m2 = Arc::clone(&m);
+        let _ = thread::spawn(move || {
+            let mut g = m2.lock().unwrap();
+            *g = 77;
+            panic!("simulated worker panic");
+        })
+        .join();
+        assert!(m.is_poisoned());
+        assert_eq!(*lock_or_recover(m.as_ref()), 77);
     }
 }

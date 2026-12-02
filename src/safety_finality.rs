@@ -1000,6 +1000,52 @@ impl FinalityGuard {
         self.checkpoints.insert(cp.height, cp);
     }
 
+    /// Lift an Emergency Safety Freeze strictly upon verifying a fraud-backed Glass-Break
+    /// [`crate::glass_break::RecoveryGenesisHeader`] signed by `>= 2f_new + 1` distinct members
+    /// of the reconstituted honest committee `new_committee` (excluding all proven equivocators).
+    ///
+    /// Pins the verified recovery checkpoint so any competing cartel branch is rejected forever.
+    pub fn apply_glass_break_recovery(
+        &mut self,
+        header: &crate::glass_break::RecoveryGenesisHeader,
+        verifier: &dyn ConsensusAuthVerifier,
+        new_committee: &[ValidatorId],
+    ) -> Result<(), FinalityError> {
+        let new_set: BTreeSet<ValidatorId> = new_committee
+            .iter()
+            .copied()
+            .filter(|vid| !self.slashed_equivocators.contains(vid))
+            .collect();
+        if new_set.len() < 4 {
+            return Err(FinalityError::InvalidConfig(
+                "reconstituted honest committee must contain >= 4 unslashed validators",
+            ));
+        }
+        let f_new = (new_set.len() - 1) / 3;
+        let q_new = 2 * f_new + 1;
+        let msg = header.sign_bytes();
+        let mut valid_signers = BTreeSet::new();
+        for sig in &header.signatures {
+            if new_set.contains(&sig.validator_id)
+                && verifier.verify_validator_vote(sig.validator_id, &msg, sig)
+            {
+                valid_signers.insert(sig.validator_id);
+            }
+        }
+        if valid_signers.len() < q_new {
+            return Err(FinalityError::InvalidQuorumCertificate(format!(
+                "Glass-Break recovery header has {} valid sigs, need >= {q_new}",
+                valid_signers.len()
+            )));
+        }
+        let cp = header.to_subjective_checkpoint();
+        self.committee_size = new_set.len();
+        self.checkpoints.insert(cp.height, cp);
+        self.safety_frozen = false;
+        self.freeze_reason = None;
+        Ok(())
+    }
+
     /// Verify `header` + `qc` against supply invariants, subjective checkpoints, finality locks,
     /// `max_reorg_depth`, and quorum signatures. Locks the header if valid.
     ///
