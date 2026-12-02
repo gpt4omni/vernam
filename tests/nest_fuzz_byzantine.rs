@@ -588,12 +588,38 @@ fn fuzz_byzantine_regime1_bft_finality_quorum_and_beacon() {
     }
 
     // 1c. BftCluster under offline/partitioned f=1 validators + view changes + quorum sync.
+    struct FuzzBftTxAuth;
+    impl vernam_rs::safety_finality::TxAuthVerifier for FuzzBftTxAuth {
+        fn verify_tx_auth(
+            &self,
+            tx_bytes: &[u8],
+            sender: &[u8],
+            auth_proof: &[u8],
+        ) -> Result<vernam_rs::safety_finality::Digest32, String> {
+            let expected = vernam_rs::safety_finality::domain_digest_256(
+                b"VRNM_FUZZ_BFT_AUTH_V1",
+                &[sender, tx_bytes],
+            );
+            if auth_proof != expected.as_slice() {
+                return Err("fuzz BFT auth mismatch".to_string());
+            }
+            Ok(vernam_rs::safety_finality::domain_digest_256(
+                b"VRNM_FUZZ_BFT_NULL_V1",
+                &[sender, tx_bytes],
+            ))
+        }
+    }
+
     let bft_cfg = BftConfig::new(4, 1_000).expect("4-validator BFT");
     let mut init_bals = BTreeMap::new();
     for a in 0..8u32 {
         init_bals.insert(a, 100_000);
     }
     let mut cluster = BftCluster::new(bft_cfg, init_bals, 128, 16, 8);
+    for a in 0..8u32 {
+        cluster.register_account_pubkey(a, a.to_le_bytes().to_vec());
+    }
+    let mut bft_spent = BTreeSet::new();
     cluster.set_online(3, false).unwrap();
     let mut nonce = 1u64;
     for blk in 0..4 {
@@ -602,16 +628,28 @@ fn fuzz_byzantine_regime1_bft_finality_quorum_and_beacon() {
                 .execute_view_change(1)
                 .expect("view change with f=1 offline");
         }
+        let sender = (blk % 4) as u32;
         let tx = BinaryTx::new(
-            (blk % 4) as u32,
+            sender,
             ((blk + 1) % 4) as u32,
             500,
             nonce,
             nonce,
         );
         nonce += 1;
+        let pk = sender.to_le_bytes();
+        let raw = tx.to_bytes();
+        let sig = vernam_rs::safety_finality::domain_digest_256(
+            b"VRNM_FUZZ_BFT_AUTH_V1",
+            &[&pk[..], &raw[..]],
+        );
         cluster
-            .propose_and_finalize_batch(vec![tx])
+            .propose_and_finalize_authenticated_batch(
+                vec![tx],
+                &[(&pk[..], &sig[..])],
+                &FuzzBftTxAuth,
+                &mut bft_spent,
+            )
             .expect("BftCluster must finalize with f=1 offline");
     }
     cluster.set_online(3, true).unwrap();
