@@ -163,17 +163,19 @@ impl From<io::Error> for UssError {
 /// Draw `count` unbiased uniform elements in `[0, PRIME_P)` from the best available physical QRNG
 /// (`/dev/hwrng` or `VRNM_QRNG_DEVICE` with NIST SP 800-90B continuous health tests) mixed with OS
 /// entropy, falling back cleanly to OS CSPRNG.
+///
+/// Uses RAII volatile-zeroizing guards (`ZeroizeBytes`, `ZeroizeBuf`, `ZeroizeU128Vec`) so secret
+/// polynomial draws cannot linger in heap/stack memory even on panic or early exit.
 fn sample_best_field_elems(count: usize) -> Vec<u128> {
     let mut source = discover_best_entropy_source();
-    let mut raw = vec![0u8; count * 16];
-    let hw_ok = source.fill_random(&mut raw).is_ok();
-    let mut out = Vec::with_capacity(count);
+    let mut raw = crate::ct_hardening::ZeroizeBytes::zeroed(count * 16);
+    let hw_ok = source.fill_random(raw.as_mut_slice()).is_ok();
+    let mut out = crate::ct_hardening::ZeroizeU128Vec::with_capacity(count);
     if hw_ok {
-        for chunk in raw.chunks_exact(16) {
-            let mut arr = [0u8; 16];
-            arr.copy_from_slice(chunk);
-            let cand = u128::from_le_bytes(arr) & PRIME_P;
-            zeroize_slice(&mut arr);
+        for chunk in raw.as_slice().chunks_exact(16) {
+            let mut arr = crate::ct_hardening::ZeroizeBuf::<16>::zeroed();
+            arr.as_mut_bytes().copy_from_slice(chunk);
+            let cand = u128::from_le_bytes(*arr.as_bytes()) & PRIME_P;
             out.push(if cand < PRIME_P {
                 cand
             } else {
@@ -185,8 +187,7 @@ fn sample_best_field_elems(count: usize) -> Vec<u128> {
             out.push(random_field_elem());
         }
     }
-    zeroize_slice(&mut raw);
-    out
+    out.into_inner()
 }
 
 /// Evaluate polynomial `coeffs[0] + coeffs[1]*x + ... + coeffs[k]*x^k (mod PRIME_P)` via Horner's rule.
@@ -572,15 +573,19 @@ impl UssSigningSlot {
     /// polynomial coefficients on drop.
     pub fn sign_and_consume(self, msg: &UssMessageLimbs) -> UssSignature {
         let poly_len = self.params.poly_len();
-        let mut sig_coeffs = vec![0u128; poly_len];
+        let mut sig_coeffs = crate::ct_hardening::ZeroizeU128Vec::zeroed(poly_len);
 
         // Start with A_0(X) (the uniform one-time pad polynomial).
-        sig_coeffs.copy_from_slice(&self.coeffs[..poly_len]);
+        sig_coeffs.as_mut_slice().copy_from_slice(&self.coeffs[..poly_len]);
 
         // Add sum_{l=1..=10} m_l * A_l(X) mod PRIME_P.
         for (l, &m_l) in msg.0.iter().enumerate() {
             let base = (l + 1) * poly_len;
-            for (dst, &a_coeff) in sig_coeffs.iter_mut().zip(&self.coeffs[base..base + poly_len]) {
+            for (dst, &a_coeff) in sig_coeffs
+                .as_mut_slice()
+                .iter_mut()
+                .zip(&self.coeffs[base..base + poly_len])
+            {
                 *dst = add_mod(*dst, mul_mod(m_l, a_coeff));
             }
         }
@@ -588,7 +593,7 @@ impl UssSigningSlot {
         let sig = UssSignature {
             slot_id: self.slot_id,
             degree_k: self.params.collusion_threshold_k as u16,
-            coeffs: sig_coeffs,
+            coeffs: sig_coeffs.into_inner(),
         };
         // `self` drops here and volatile-zeroizes every coefficient!
         drop(self);

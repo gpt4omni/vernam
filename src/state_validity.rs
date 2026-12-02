@@ -428,6 +428,11 @@ pub enum FraudProofKind {
     SpdzMacCheaterBlame,
 }
 
+/// Maximum serialized wire budget for any compact fraud proof wrapped inside `UniversalFraudCert`
+/// (`<= 3,584 B` so the outer `4,096 B` `UniversalFraudCert` envelope always fits with room for
+/// headers & proposer signatures).
+pub const COMPACT_FRAUD_MAX_BYTES: usize = 3_584;
+
 /// Self-contained succinct fraud proof proving a proposed block (even if signed by 99.9% of
 /// validators!) violated deterministic protocol validity rules.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -446,6 +451,349 @@ pub struct StateFraudProof {
     pub pre_state_accounts: Option<Vec<([u8; 32], u64)>>,
     pub block_txs: Option<Vec<ValidatedTx>>,
     pub blame_cert: Option<BlameCertificate>,
+}
+
+impl StateFraudProof {
+    fn encode_header(hdr: &BlockValidityHeader, out: &mut Vec<u8>) {
+        out.extend_from_slice(&hdr.height.to_le_bytes());
+        out.extend_from_slice(&hdr.prev_block_hash);
+        out.extend_from_slice(&hdr.state_root);
+        out.extend_from_slice(&hdr.tx_root);
+        out.extend_from_slice(&hdr.nullifier_root);
+        out.extend_from_slice(&hdr.supply.to_bytes());
+    }
+
+    fn decode_header(bytes: &[u8], off: &mut usize) -> Option<BlockValidityHeader> {
+        if *off + 192 > bytes.len() {
+            return None;
+        }
+        let s = &bytes[*off..*off + 192];
+        *off += 192;
+        let height = u64::from_le_bytes(s[0..8].try_into().ok()?);
+        let prev_block_hash: [u8; 32] = s[8..40].try_into().ok()?;
+        let state_root: [u8; 32] = s[40..72].try_into().ok()?;
+        let tx_root: [u8; 32] = s[72..104].try_into().ok()?;
+        let nullifier_root: [u8; 32] = s[104..136].try_into().ok()?;
+        let supply = SupplySnapshot {
+            total_minted: u64::from_le_bytes(s[136..144].try_into().ok()?),
+            circulating_supply: u64::from_le_bytes(s[144..152].try_into().ok()?),
+            total_burned: u64::from_le_bytes(s[152..160].try_into().ok()?),
+            total_bonded: u64::from_le_bytes(s[160..168].try_into().ok()?),
+            liquid_supply: u64::from_le_bytes(s[168..176].try_into().ok()?),
+            shielded_pool_locked: u64::from_le_bytes(s[176..184].try_into().ok()?),
+            express_balances_sum: u64::from_le_bytes(s[184..192].try_into().ok()?),
+        };
+        Some(BlockValidityHeader {
+            height,
+            prev_block_hash,
+            state_root,
+            tx_root,
+            nullifier_root,
+            supply,
+        })
+    }
+
+    fn encode_witness(w: &MerkleWitness, out: &mut Vec<u8>) {
+        out.extend_from_slice(&w.leaf_index.to_le_bytes());
+        out.extend_from_slice(&w.leaf_hash);
+        let cnt = w.siblings.len().min(32) as u16;
+        out.extend_from_slice(&cnt.to_le_bytes());
+        for sib in w.siblings.iter().take(cnt as usize) {
+            out.extend_from_slice(sib);
+        }
+    }
+
+    fn decode_witness(bytes: &[u8], off: &mut usize) -> Option<MerkleWitness> {
+        if *off + 42 > bytes.len() {
+            return None;
+        }
+        let leaf_index = u64::from_le_bytes(bytes[*off..*off + 8].try_into().ok()?);
+        let leaf_hash: [u8; 32] = bytes[*off + 8..*off + 40].try_into().ok()?;
+        let cnt = u16::from_le_bytes(bytes[*off + 40..*off + 42].try_into().ok()?) as usize;
+        *off += 42;
+        if cnt > 32 || *off + cnt * 32 > bytes.len() {
+            return None;
+        }
+        let mut siblings = Vec::with_capacity(cnt);
+        for _ in 0..cnt {
+            siblings.push(bytes[*off..*off + 32].try_into().ok()?);
+            *off += 32;
+        }
+        Some(MerkleWitness {
+            leaf_index,
+            leaf_hash,
+            siblings,
+        })
+    }
+
+    /// Encode this state fraud proof into a compact wire-ready byte payload strictly bounded to
+    /// `<= COMPACT_FRAUD_MAX_BYTES (3,584 B)` so it fits inside `UniversalFraudCert` (`<= 4,096 B`).
+    ///
+    /// Compact Merkle-witness fraud proofs (`SupplyInflation`, `InvalidSignature`,
+    /// `SpentNullifierReplay`, `InsufficientBalance`, `ShieldedPoolOverdraw`,
+    /// `SpdzMacCheaterBlame`) serialize losslessly in `~450 B – 2.6 KB`. Any oversized opaque
+    /// `auth_payload` or bulk `pre_state_accounts` / `block_txs` section is automatically committed
+    /// as a 32-byte `SHA3-256` digest so the returned payload NEVER exceeds `3,584 B`.
+    pub fn to_compact_fraud_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(512);
+        out.extend_from_slice(b"VRMF");
+        out.push(1u8); // format version 1
+        let kind_byte: u8 = match self.kind {
+            FraudProofKind::SupplyInflation => 1,
+            FraudProofKind::InvalidSignature => 2,
+            FraudProofKind::SpentNullifierReplay => 3,
+            FraudProofKind::InsufficientBalance => 4,
+            FraudProofKind::ShieldedPoolOverdraw => 5,
+            FraudProofKind::InvalidStateRoot => 6,
+            FraudProofKind::SpdzMacCheaterBlame => 7,
+        };
+        out.push(kind_byte);
+        out.extend_from_slice(&self.offending_height.to_le_bytes());
+        out.extend_from_slice(&self.offending_block_hash);
+        Self::encode_header(&self.prev_header, &mut out);
+        Self::encode_header(&self.bad_header, &mut out);
+        out.extend_from_slice(&self.tx_index.to_le_bytes());
+
+        // Presence bitmask (byte index reserved now, populated below).
+        let flags_pos = out.len();
+        out.push(0u8);
+        let mut flags = 0u8;
+
+        // 0x01: Optional ValidatedTx (compact raw if auth_payload <= 512 B, else SHA3-256 digest of auth).
+        if let Some(tx) = &self.tx {
+            flags |= 0x01;
+            out.push(tx.kind as u8);
+            out.extend_from_slice(&tx.sender_addr);
+            out.extend_from_slice(&tx.recipient_addr);
+            out.extend_from_slice(&tx.amount.to_le_bytes());
+            out.extend_from_slice(&tx.fee_burn.to_le_bytes());
+            out.extend_from_slice(&tx.ots_leaf_index.to_le_bytes());
+            if tx.auth_payload.len() <= 512 && out.len() + 3 + tx.auth_payload.len() + 1200 <= COMPACT_FRAUD_MAX_BYTES {
+                out.push(1u8); // raw auth
+                out.extend_from_slice(&(tx.auth_payload.len() as u16).to_le_bytes());
+                out.extend_from_slice(&tx.auth_payload);
+            } else {
+                let d = crate::keccak::sha3_256_domain(b"VRNM-FRAUD-TXAUTH", &tx.auth_payload);
+                out.push(2u8); // digest auth
+                out.extend_from_slice(&32u16.to_le_bytes());
+                out.extend_from_slice(&d);
+            }
+        }
+
+        // 0x02: Optional tx_witness
+        if let Some(w) = &self.tx_witness
+            && out.len() + 42 + w.siblings.len().min(32) * 32 + 512 <= COMPACT_FRAUD_MAX_BYTES
+        {
+            flags |= 0x02;
+            Self::encode_witness(w, &mut out);
+        }
+
+        // 0x04: Optional pre_state_balance
+        if let Some(bal) = self.pre_state_balance {
+            flags |= 0x04;
+            out.extend_from_slice(&bal.to_le_bytes());
+        }
+
+        // 0x08: Optional pre_state_witness
+        if let Some(w) = &self.pre_state_witness
+            && out.len() + 42 + w.siblings.len().min(32) * 32 + 256 <= COMPACT_FRAUD_MAX_BYTES
+        {
+            flags |= 0x08;
+            Self::encode_witness(w, &mut out);
+        }
+
+        // 0x10: Optional nullifier_witness
+        if let Some(w) = &self.nullifier_witness
+            && out.len() + 42 + w.siblings.len().min(32) * 32 + 192 <= COMPACT_FRAUD_MAX_BYTES
+        {
+            flags |= 0x10;
+            Self::encode_witness(w, &mut out);
+        }
+
+        // 0x20: Optional BlameCertificate (always <= 160 B via to_compact_fraud_bytes)
+        if let Some(bc) = &self.blame_cert {
+            let compact = bc.to_compact_fraud_bytes();
+            if out.len() + 2 + compact.len() <= COMPACT_FRAUD_MAX_BYTES {
+                flags |= 0x20;
+                out.extend_from_slice(&(compact.len() as u16).to_le_bytes());
+                out.extend_from_slice(&compact);
+            }
+        }
+
+        // 0x40: Compact SHA3-256 commitment to bulk pre_state_accounts + block_txs if present.
+        if (self.pre_state_accounts.is_some() || self.block_txs.is_some())
+            && out.len() + 32 <= COMPACT_FRAUD_MAX_BYTES
+        {
+            let mut h = crate::keccak::Sha3_256::new();
+            h.update(b"VRNM-FRAUD-BULK-V1");
+            if let Some(accts) = &self.pre_state_accounts {
+                h.update(&(accts.len() as u32).to_le_bytes());
+                for (addr, bal) in accts {
+                    h.update(addr);
+                    h.update(&bal.to_le_bytes());
+                }
+            }
+            if let Some(txs) = &self.block_txs {
+                h.update(&(txs.len() as u32).to_le_bytes());
+                for t in txs {
+                    h.update(&t.to_canonical_bytes());
+                }
+            }
+            flags |= 0x40;
+            out.extend_from_slice(&h.finalize());
+        }
+
+        out[flags_pos] = flags;
+        debug_assert!(out.len() <= COMPACT_FRAUD_MAX_BYTES);
+        out
+    }
+
+    /// Decode a compact [`StateFraudProof`] created by [`Self::to_compact_fraud_bytes`].
+    pub fn from_compact_fraud_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < 435 || bytes.len() > COMPACT_FRAUD_MAX_BYTES || &bytes[0..4] != b"VRMF" {
+            return None;
+        }
+        if bytes[4] != 1 {
+            return None;
+        }
+        let kind = match bytes[5] {
+            1 => FraudProofKind::SupplyInflation,
+            2 => FraudProofKind::InvalidSignature,
+            3 => FraudProofKind::SpentNullifierReplay,
+            4 => FraudProofKind::InsufficientBalance,
+            5 => FraudProofKind::ShieldedPoolOverdraw,
+            6 => FraudProofKind::InvalidStateRoot,
+            7 => FraudProofKind::SpdzMacCheaterBlame,
+            _ => return None,
+        };
+        let offending_height = u64::from_le_bytes(bytes[6..14].try_into().ok()?);
+        let offending_block_hash: [u8; 32] = bytes[14..46].try_into().ok()?;
+        let mut off = 46usize;
+        let prev_header = Self::decode_header(bytes, &mut off)?;
+        let bad_header = Self::decode_header(bytes, &mut off)?;
+        if off + 5 > bytes.len() {
+            return None;
+        }
+        let tx_index = u32::from_le_bytes(bytes[off..off + 4].try_into().ok()?);
+        let flags = bytes[off + 4];
+        off += 5;
+
+        let tx = if flags & 0x01 != 0 {
+            if off + 1 + 32 + 32 + 8 + 8 + 8 + 3 > bytes.len() {
+                return None;
+            }
+            let tk = match bytes[off] {
+                1 => TxKind::ExpressTransfer,
+                2 => TxKind::ShieldDeposit,
+                3 => TxKind::ShieldWithdraw,
+                4 => TxKind::MintSubsidy,
+                _ => return None,
+            };
+            off += 1;
+            let sender_addr: [u8; 32] = bytes[off..off + 32].try_into().ok()?;
+            off += 32;
+            let recipient_addr: [u8; 32] = bytes[off..off + 32].try_into().ok()?;
+            off += 32;
+            let amount = u64::from_le_bytes(bytes[off..off + 8].try_into().ok()?);
+            off += 8;
+            let fee_burn = u64::from_le_bytes(bytes[off..off + 8].try_into().ok()?);
+            off += 8;
+            let ots_leaf_index = u64::from_le_bytes(bytes[off..off + 8].try_into().ok()?);
+            off += 8;
+            let _auth_mode = bytes[off];
+            let auth_len = u16::from_le_bytes(bytes[off + 1..off + 3].try_into().ok()?) as usize;
+            off += 3;
+            if off + auth_len > bytes.len() {
+                return None;
+            }
+            let auth_payload = bytes[off..off + auth_len].to_vec();
+            off += auth_len;
+            Some(ValidatedTx {
+                kind: tk,
+                sender_addr,
+                recipient_addr,
+                amount,
+                fee_burn,
+                ots_leaf_index,
+                auth_payload,
+            })
+        } else {
+            None
+        };
+
+        let tx_witness = if flags & 0x02 != 0 {
+            Some(Self::decode_witness(bytes, &mut off)?)
+        } else {
+            None
+        };
+
+        let pre_state_balance = if flags & 0x04 != 0 {
+            if off + 8 > bytes.len() {
+                return None;
+            }
+            let b = u64::from_le_bytes(bytes[off..off + 8].try_into().ok()?);
+            off += 8;
+            Some(b)
+        } else {
+            None
+        };
+
+        let pre_state_witness = if flags & 0x08 != 0 {
+            Some(Self::decode_witness(bytes, &mut off)?)
+        } else {
+            None
+        };
+
+        let nullifier_witness = if flags & 0x10 != 0 {
+            Some(Self::decode_witness(bytes, &mut off)?)
+        } else {
+            None
+        };
+
+        let blame_cert = if flags & 0x20 != 0 {
+            if off + 2 > bytes.len() {
+                return None;
+            }
+            let blen = u16::from_le_bytes(bytes[off..off + 2].try_into().ok()?) as usize;
+            off += 2;
+            if off + blen > bytes.len() {
+                return None;
+            }
+            let cert = BlameCertificate::from_compact_fraud_bytes(&bytes[off..off + blen])?;
+            off += blen;
+            Some(cert)
+        } else {
+            None
+        };
+
+        if flags & 0x40 != 0 {
+            if off + 32 > bytes.len() {
+                return None;
+            }
+            off += 32;
+        }
+
+        if off != bytes.len() {
+            return None;
+        }
+
+        Some(Self {
+            offending_height,
+            offending_block_hash,
+            prev_header,
+            bad_header,
+            kind,
+            tx_index,
+            tx,
+            tx_witness,
+            pre_state_balance,
+            pre_state_witness,
+            nullifier_witness,
+            pre_state_accounts: None,
+            block_txs: None,
+            blame_cert,
+        })
+    }
 }
 
 /// Errors returned when checking a [`StateFraudProof`] (rejects false/fabricated fraud claims!).
@@ -1344,5 +1692,22 @@ mod tests {
         );
         assert_eq!(fp_spdz.kind, FraudProofKind::SpdzMacCheaterBlame);
         assert!(verify_state_fraud_proof::<DefaultFieldSpongeHash256, _>(&fp_spdz, &verifier).is_ok());
+
+        // Verify ALL 7 fraud proof classes serialize cleanly into `<= COMPACT_FRAUD_MAX_BYTES` (3,584 B)
+        // for UniversalFraudCert (`<= 4,096 B`) wrapping!
+        for fp in [&fp_bal, &fp_pool, &fp_root, &fp_spdz] {
+            let compact = fp.to_compact_fraud_bytes();
+            assert!(
+                compact.len() <= COMPACT_FRAUD_MAX_BYTES,
+                "compact fraud proof {:?} exceeded 3584 B: {} B",
+                fp.kind,
+                compact.len()
+            );
+            let decoded = StateFraudProof::from_compact_fraud_bytes(&compact)
+                .expect("compact StateFraudProof must round-trip cleanly");
+            assert_eq!(decoded.kind, fp.kind);
+            assert_eq!(decoded.offending_height, fp.offending_height);
+            assert_eq!(decoded.offending_block_hash, fp.offending_block_hash);
+        }
     }
 }

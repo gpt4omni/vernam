@@ -92,6 +92,9 @@ pub struct BlameCertificate {
 }
 
 impl BlameCertificate {
+    /// Maximum wire size for compact `UniversalFraudCert` wrapping (`<= 160 B`).
+    pub const COMPACT_MAX_BYTES: usize = 160;
+
     /// Construct a blame certificate with transcript evidence.
     pub fn new(
         session_id: u64,
@@ -107,6 +110,108 @@ impl BlameCertificate {
             reason,
             transcript_bytes,
         }
+    }
+
+    /// Encode this blame certificate into a deterministic compact fraud payload strictly `<= 160 B`
+    /// for inclusion inside `UniversalFraudCert` (`<= 4,096 B` total wire budget).
+    ///
+    /// Wire layout:
+    /// `b"SPZB"[4] | session_id[8] | flags[1] | culprit[2] | detector[2] | reason[1] | mode[1] | len[2] | payload[<=128]`
+    /// Total: `21 + payload.len() <= 149 B <= 160 B`.
+    /// When `transcript_bytes.len() <= 128`, raw bytes are preserved losslessly (`mode = 1`);
+    /// otherwise a 32-byte `SHA3-256` digest of the transcript is emitted (`mode = 2`).
+    pub fn to_compact_fraud_bytes(&self) -> Vec<u8> {
+        let mut flags = 0u8;
+        let culprit = match self.culprit_party {
+            Some(c) => {
+                flags |= 0x01;
+                c
+            }
+            None => 0,
+        };
+        let detector = match self.detector_party {
+            Some(d) => {
+                flags |= 0x02;
+                d
+            }
+            None => 0,
+        };
+        let reason_byte: u8 = match self.reason {
+            CheaterReason::NonCanonicalElement => 1,
+            CheaterReason::CommitmentOpeningMismatch => 2,
+            CheaterReason::PairwiseItMacMismatch => 3,
+            CheaterReason::GlobalMacCheckAbort => 4,
+            CheaterReason::BeaverSacrificeFailed => 5,
+            CheaterReason::RefreshMacFailed => 6,
+            CheaterReason::RangeProofFailed => 7,
+            CheaterReason::MissingPartyShare => 8,
+        };
+        let (mode, payload): (u8, Vec<u8>) = if self.transcript_bytes.len() <= 128 {
+            (1, self.transcript_bytes.clone())
+        } else {
+            (
+                2,
+                crate::keccak::sha3_256_domain(b"VRNM-SPDZ-BLAME-V1", &self.transcript_bytes)
+                    .to_vec(),
+            )
+        };
+        let mut out = Vec::with_capacity(21 + payload.len());
+        out.extend_from_slice(b"SPZB");
+        out.extend_from_slice(&self.session_id.to_le_bytes());
+        out.push(flags);
+        out.extend_from_slice(&culprit.to_le_bytes());
+        out.extend_from_slice(&detector.to_le_bytes());
+        out.push(reason_byte);
+        out.push(mode);
+        out.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+        out.extend_from_slice(&payload);
+        debug_assert!(out.len() <= Self::COMPACT_MAX_BYTES);
+        out
+    }
+
+    /// Decode a compact blame certificate encoded by [`Self::to_compact_fraud_bytes`].
+    pub fn from_compact_fraud_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < 21 || bytes.len() > Self::COMPACT_MAX_BYTES || &bytes[0..4] != b"SPZB" {
+            return None;
+        }
+        let session_id = u64::from_le_bytes(bytes[4..12].try_into().ok()?);
+        let flags = bytes[12];
+        let culprit_raw = u16::from_le_bytes(bytes[13..15].try_into().ok()?);
+        let detector_raw = u16::from_le_bytes(bytes[15..17].try_into().ok()?);
+        let reason = match bytes[17] {
+            1 => CheaterReason::NonCanonicalElement,
+            2 => CheaterReason::CommitmentOpeningMismatch,
+            3 => CheaterReason::PairwiseItMacMismatch,
+            4 => CheaterReason::GlobalMacCheckAbort,
+            5 => CheaterReason::BeaverSacrificeFailed,
+            6 => CheaterReason::RefreshMacFailed,
+            7 => CheaterReason::RangeProofFailed,
+            8 => CheaterReason::MissingPartyShare,
+            _ => return None,
+        };
+        let mode = bytes[18];
+        if mode != 1 && mode != 2 {
+            return None;
+        }
+        let payload_len = u16::from_le_bytes(bytes[19..21].try_into().ok()?) as usize;
+        if payload_len > 128 || bytes.len() != 21 + payload_len {
+            return None;
+        }
+        Some(Self {
+            session_id,
+            culprit_party: if flags & 0x01 != 0 {
+                Some(culprit_raw)
+            } else {
+                None
+            },
+            detector_party: if flags & 0x02 != 0 {
+                Some(detector_raw)
+            } else {
+                None
+            },
+            reason,
+            transcript_bytes: bytes[21..].to_vec(),
+        })
     }
 }
 
@@ -381,11 +486,7 @@ impl AuthValue {
         if constant >= PRIME_P {
             return Err(SpdzError::FieldElementOutOfRange);
         }
-        let neg_c = if constant == 0 {
-            0
-        } else {
-            PRIME_P - constant
-        };
+        let neg_c = crate::ct_hardening::ct_neg_mod_p(constant);
         self.add_const(neg_c, keys)
     }
 }
@@ -744,11 +845,7 @@ impl SpdzCommitmentScheme for HashCommitmentScheme {
             ));
         }
         let expected = self.compute(session_id, party_id, opening.value, &opening.salt);
-        let mut diff = 0u8;
-        for i in 0..32 {
-            diff |= expected[i] ^ commitment[i];
-        }
-        if diff == 0 {
+        if crate::keccak::ct_eq_32(&expected, commitment) {
             Ok(opening.value)
         } else {
             let mut transcript = Vec::with_capacity(64);
@@ -967,7 +1064,7 @@ impl SpdzProtocolEngine {
                 commit_scheme.verify_opening(session_id, i as u16, &commitments[i], &openings[i])?;
             joint = add_mod(joint, val);
         }
-        Ok(if joint == 0 { 1 } else { joint })
+        Ok(crate::ct_hardening::ct_nonzero_or_one(joint))
     }
 
     /// Open `val` and execute the 2-phase commit-then-reveal SPDZ global MAC check.
@@ -1099,7 +1196,7 @@ impl SpdzProtocolEngine {
         let n = self.config.num_parties;
         let mut opened_vals = Vec::with_capacity(items.len());
         let mut combined_opened = 0u128;
-        let mut combined_macs = vec![0u128; n];
+        let mut combined_macs = crate::ct_hardening::ZeroizeU128Vec::zeroed(n);
         let mut weight = 1u128;
 
         for item in items {
@@ -1149,9 +1246,7 @@ impl SpdzProtocolEngine {
                 commit_scheme.verify_opening(session_id, i as u16, &commits[i], &openings[i])?;
             residual_sum = add_mod(residual_sum, sigma_i);
         }
-        for m in &mut combined_macs {
-            zeroize_u128(m);
-        }
+        drop(combined_macs);
 
         if !ct_eq_u128(residual_sum, 0) {
             return Err(BlameCertificate::new(
@@ -1726,5 +1821,34 @@ mod tests {
         }
         // Balances unchanged after rejected overflow!
         assert_eq!(engine.open_and_mac_check(41, &rich_bob, &commit).unwrap(), max_52);
+    }
+
+    #[test]
+    fn test_blame_certificate_compact_fraud_bytes_le_160() {
+        let small = BlameCertificate::new(
+            42,
+            Some(7),
+            Some(15),
+            CheaterReason::PairwiseItMacMismatch,
+            vec![0xAA; 64],
+        );
+        let bytes = small.to_compact_fraud_bytes();
+        assert!(bytes.len() <= BlameCertificate::COMPACT_MAX_BYTES);
+        assert_eq!(BlameCertificate::from_compact_fraud_bytes(&bytes), Some(small));
+
+        // Oversized transcript gets SHA3-256 digested and still fits strictly <= 160 B!
+        let large = BlameCertificate::new(
+            99,
+            None,
+            Some(0),
+            CheaterReason::GlobalMacCheckAbort,
+            vec![0xBB; 4096],
+        );
+        let lbytes = large.to_compact_fraud_bytes();
+        assert!(lbytes.len() <= BlameCertificate::COMPACT_MAX_BYTES);
+        let decoded = BlameCertificate::from_compact_fraud_bytes(&lbytes).unwrap();
+        assert_eq!(decoded.session_id, 99);
+        assert_eq!(decoded.reason, CheaterReason::GlobalMacCheckAbort);
+        assert_eq!(decoded.transcript_bytes.len(), 32);
     }
 }

@@ -69,15 +69,10 @@ const RHO_OFFSETS: [u32; 24] = [
 ];
 
 /// Volatile zeroization for a `[u64; 25]` Keccak state without `unsafe` in this module
-/// (delegates to byte-wise zeroization via safe `u64` write loop + `black_box` + `SeqCst` fence).
+/// (delegates to true `write_volatile` scrubbing in `crate::ct_hardening::zeroize_u64_slice`).
 #[inline(never)]
 fn zeroize_state(state: &mut [u64; 25]) {
-    let mut tmp = [0u8; 200];
-    zeroize_slice(&mut tmp);
-    for (lane, chunk) in state.iter_mut().zip(tmp.chunks_exact(8)) {
-        *lane = core::hint::black_box(u64::from_le_bytes(chunk.try_into().unwrap()));
-    }
-    compiler_fence(Ordering::SeqCst);
+    crate::ct_hardening::zeroize_u64_slice(state);
 }
 
 /// Constant-time 32-byte digest comparison resistant to compiler short-circuiting.
@@ -164,6 +159,15 @@ impl KeccakSponge {
         keccak_f1600(&mut self.state);
     }
 
+    #[inline]
+    fn absorb_internal_buf(&mut self) {
+        for (i, chunk) in self.buf.chunks_exact(8).enumerate() {
+            self.state[i] ^= u64::from_le_bytes(chunk.try_into().unwrap());
+        }
+        keccak_f1600(&mut self.state);
+        zeroize_slice(&mut self.buf);
+    }
+
     fn update(&mut self, mut data: &[u8]) {
         if self.buf_len > 0 {
             let take = (KECCAK_RATE_256 - self.buf_len).min(data.len());
@@ -171,8 +175,7 @@ impl KeccakSponge {
             self.buf_len += take;
             data = &data[take..];
             if self.buf_len == KECCAK_RATE_256 {
-                let block = self.buf;
-                self.absorb_block(&block);
+                self.absorb_internal_buf();
                 self.buf_len = 0;
             }
         }
@@ -195,8 +198,7 @@ impl KeccakSponge {
         }
         self.buf[self.buf_len] ^= domain_suffix;
         self.buf[KECCAK_RATE_256 - 1] ^= 0x80;
-        let block = self.buf;
-        self.absorb_block(&block);
+        self.absorb_internal_buf();
         self.buf_len = 0;
     }
 
@@ -265,6 +267,16 @@ impl fmt::Debug for Sha3_256 {
 #[inline]
 pub fn sha3_256(data: &[u8]) -> [u8; SHA3_256_BYTES] {
     let mut h = Sha3_256::new();
+    h.update(data);
+    h.finalize()
+}
+
+/// Compute a length-prefixed domain-separated `SHA3-256` digest (`len(domain) || domain || data`).
+#[inline]
+pub fn sha3_256_domain(domain: &[u8], data: &[u8]) -> [u8; SHA3_256_BYTES] {
+    let mut h = Sha3_256::new();
+    h.update(&(domain.len() as u64).to_le_bytes());
+    h.update(domain);
     h.update(data);
     h.finalize()
 }
