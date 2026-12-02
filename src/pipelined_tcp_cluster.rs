@@ -26,8 +26,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::field::{add_mod, ct_eq_16, ct_eq_u128, mul_mod};
+use crate::field::{add_mod, ct_eq_16, ct_eq_u128, mul_mod, reduce};
 use crate::hyper_engine::{AccountSlot, ModeAVerifierKey, compute_batch_poly_words_scalar};
+use crate::safety_finality::domain_digest_256;
 use crate::simd_field::cw_mac_bytes_simd;
 
 /// Binary wire frame magic (`VRM3` matching `wire_transport.rs` spec).
@@ -75,14 +76,52 @@ impl From<io::Error> for PipelinedTcpError {
 }
 
 /// Derive a strictly unique per-`(sender, seq_no)` one-time Carter-Wegman key `(r_seq, s_seq)`
-/// from a pre-shared pairwise link root `(r_root, s_root)` so NO two wire frames EVER reuse
-/// `(r, s)` (zero algebraic key recovery across frames!).
-#[inline(always)]
-fn derive_frame_cw_key(r_root: u128, s_root: u128, sender_id: u32, seq_no: u64) -> (u128, u128) {
-    let mix = ((sender_id as u128) << 64) | (seq_no as u128) | 1;
-    let r = add_mod(mul_mod(r_root, mix), 0x9E37_79B9_7F4A_7C15u128);
-    let r = if r == 0 { 1 } else { r };
-    let s = add_mod(mul_mod(s_root, mix ^ 0xA5A5_5A5A_F0F0_0F0Fu128), seq_no as u128);
+/// from a pre-shared pairwise link root `(r_root, s_root)` using domain-separated `SHA3-256`
+/// (matching `wire_transport::WireLinkKey::derive_frame_scalars`) so NO two wire frames —
+/// including even/odd `seq_no` pairs — EVER collide or share linear relations!
+#[inline]
+pub fn derive_frame_cw_key(
+    r_root: u128,
+    s_root: u128,
+    sender_id: u32,
+    seq_no: u64,
+) -> (u128, u128) {
+    let digest = domain_digest_256(
+        b"VRNM_VRM3_PIPE_FRAME_KEY_V1",
+        &[
+            &r_root.to_le_bytes(),
+            &s_root.to_le_bytes(),
+            &sender_id.to_le_bytes(),
+            &seq_no.to_le_bytes(),
+        ],
+    );
+    let r_raw = reduce(u128::from_le_bytes(digest[0..16].try_into().unwrap()));
+    let r = if r_raw == 0 { 1 } else { r_raw };
+    let s = reduce(u128::from_le_bytes(digest[16..32].try_into().unwrap()));
+    (r, s)
+}
+
+/// Derive a strictly unique per-`(shard_id, wave_id)` one-time Mode A batch Carter-Wegman key
+/// `(r_wave, s_wave)` from `(r_batch_root, s_batch_root)` so NO two waves ever reuse `(r, s)`!
+#[inline]
+pub fn derive_wave_batch_cw_key(
+    r_batch_root: u128,
+    s_batch_root: u128,
+    shard_id: u32,
+    wave_id: u64,
+) -> (u128, u128) {
+    let digest = domain_digest_256(
+        b"VRNM_VRM3_WAVE_BATCH_KEY_V1",
+        &[
+            &r_batch_root.to_le_bytes(),
+            &s_batch_root.to_le_bytes(),
+            &shard_id.to_le_bytes(),
+            &wave_id.to_le_bytes(),
+        ],
+    );
+    let r_raw = reduce(u128::from_le_bytes(digest[0..16].try_into().unwrap()));
+    let r = if r_raw == 0 { 1 } else { r_raw };
+    let s = reduce(u128::from_le_bytes(digest[16..32].try_into().unwrap()));
     (r, s)
 }
 
@@ -250,7 +289,7 @@ pub fn verify_and_execute_wire_soa_batch(
         return Err(PipelinedTcpError::InvalidFrame("truncated DagBatchPayload"));
     }
     let n = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
-    let _shard_id = u32::from_le_bytes(payload[4..8].try_into().unwrap());
+    let shard_id = u32::from_le_bytes(payload[4..8].try_into().unwrap());
     let wave_id = u64::from_le_bytes(payload[8..16].try_into().unwrap());
     let expected_tag = u128::from_le_bytes(payload[16..32].try_into().unwrap());
 
@@ -262,8 +301,13 @@ pub fn verify_and_execute_wire_soa_batch(
     let r_bytes = &payload[32 + n * 4..32 + n * 8];
     let a_bytes = &payload[32 + n * 8..32 + n * 16];
 
-    let key = ModeAVerifierKey::new(0, r_batch, s_batch);
+    // Derive strictly unique per-wave `(r_wave, s_wave)` bound to `(shard_id, wave_id)`.
+    let (r_wave, s_wave) = derive_wave_batch_cw_key(r_batch, s_batch, shard_id, wave_id);
+    let key = ModeAVerifierKey::new(shard_id as usize, r_wave, s_wave);
     let max_acct = accounts.len();
+
+    // Atomic ledger snapshot: restored bit-for-bit on ANY MAC failure or mid-batch invalid tx!
+    let backup = accounts.to_vec();
 
     let mut acc0 = 0u128;
     let mut acc1 = 0u128;
@@ -287,6 +331,7 @@ pub fn verify_and_execute_wire_soa_batch(
             return if ok {
                 Ok((wave_id, n))
             } else {
+                accounts.copy_from_slice(&backup);
                 Err(PipelinedTcpError::InvalidMac)
             };
         }
@@ -298,15 +343,17 @@ pub fn verify_and_execute_wire_soa_batch(
         let r = u32::from_le_bytes(r_bytes[i * 4..i * 4 + 4].try_into().unwrap()) as usize;
         let amt = u64::from_le_bytes(a_bytes[i * 8..i * 8 + 8].try_into().unwrap());
         if amt == 0 || s == r || s >= max_acct || r >= max_acct || accounts[s].balance < amt {
+            accounts.copy_from_slice(&backup);
             return Err(PipelinedTcpError::InvalidFrame("invalid wire tx"));
         }
         accounts[s].balance -= amt;
         let page = accounts[s].last_page + 1;
         accounts[s].last_page = page;
-        accounts[r].balance = accounts[r]
-            .balance
-            .checked_add(amt)
-            .ok_or(PipelinedTcpError::InvalidFrame("recipient overflow"))?;
+        let Some(new_recip) = accounts[r].balance.checked_add(amt) else {
+            accounts.copy_from_slice(&backup);
+            return Err(PipelinedTcpError::InvalidFrame("recipient overflow"));
+        };
+        accounts[r].balance = new_recip;
 
         let w0 = (s as u128)
             | ((r as u128) << 32)
@@ -318,6 +365,7 @@ pub fn verify_and_execute_wire_soa_batch(
 
     let computed = key.finalize_tag(acc0, acc1);
     if !ct_eq_u128(computed, expected_tag) {
+        accounts.copy_from_slice(&backup);
         return Err(PipelinedTcpError::InvalidMac);
     }
     Ok((wave_id, n))
@@ -802,7 +850,6 @@ pub fn run_pipelined_tcp_consensus(
     //    so benchmark measures REAL TCP transmission + REAL CW-MAC + REAL ledger execution + REAL BFT quorum.
     let n = cfg.batch_size;
     let n_accts = cfg.num_accounts;
-    let key = ModeAVerifierKey::new(0, r_batch, s_batch);
 
     let mut senders = Vec::with_capacity(n);
     let mut recipients = Vec::with_capacity(n);
@@ -821,14 +868,21 @@ pub fn run_pipelined_tcp_consensus(
     let mut pages_scratch = vec![0u64; n];
 
     for w in 0..cfg.total_waves {
+        let (r_wave, s_wave) = derive_wave_batch_cw_key(r_batch, s_batch, 0, w as u64);
+        let wave_key = ModeAVerifierKey::new(0, r_wave, s_wave);
         for i in 0..n {
             let s = senders[i] as usize;
             sim_pages[s] += 1;
             pages_scratch[i] = sim_pages[s];
         }
-        let (acc0, acc1) =
-            compute_batch_poly_words_scalar(&senders, &recipients, &amounts, &pages_scratch, key.r_sq);
-        let folded_tag = key.finalize_tag(acc0, acc1);
+        let (acc0, acc1) = compute_batch_poly_words_scalar(
+            &senders,
+            &recipients,
+            &amounts,
+            &pages_scratch,
+            wave_key.r_sq,
+        );
+        let folded_tag = wave_key.finalize_tag(acc0, acc1);
         encode_soa_dag_batch_payload(
             0,
             w as u64,
@@ -1022,5 +1076,114 @@ mod tests {
         assert_eq!(wan.total_waves_committed, 16);
         // Steady-state pipelined TPS stays high even under 100 ms WAN RTT!
         assert!(wan.steady_state_tps > 200_000.0);
+    }
+
+    #[test]
+    fn test_frame_and_wave_key_derivation_distinct_for_even_odd_seq_and_waves() {
+        let r_root = 0x1357_9BDF_2468_ACE1_1122_3344_5566_7789u128;
+        let s_root = 0x2468_ACE1_1357_9BDF_8877_6655_4433_2211u128;
+
+        // Even/odd seq_no pairs (0 vs 1, 2 vs 3) MUST produce strictly distinct (r, s)!
+        let (r0, s0) = derive_frame_cw_key(r_root, s_root, 0, 0);
+        let (r1, s1) = derive_frame_cw_key(r_root, s_root, 0, 1);
+        assert_ne!(r0, r1, "even/odd seq_no=0 vs 1 must NEVER share r");
+        assert_ne!(s0, s1, "even/odd seq_no=0 vs 1 must NEVER share s");
+        assert_ne!(r0, 0);
+        assert_ne!(r1, 0);
+
+        // Distinct waves MUST produce strictly distinct (r_wave, s_wave)!
+        let (wr0, ws0) = derive_wave_batch_cw_key(r_root, s_root, 0, 0);
+        let (wr1, ws1) = derive_wave_batch_cw_key(r_root, s_root, 0, 1);
+        let (wr_s1, ws_s1) = derive_wave_batch_cw_key(r_root, s_root, 1, 0);
+        assert_ne!(wr0, wr1, "wave 0 vs wave 1 must NEVER reuse r_wave");
+        assert_ne!(ws0, ws1, "wave 0 vs wave 1 must NEVER reuse s_wave");
+        assert_ne!(wr0, wr_s1, "shard 0 vs shard 1 must NEVER reuse r_wave");
+        assert_ne!(ws0, ws_s1, "shard 0 vs shard 1 must NEVER reuse s_wave");
+    }
+
+    #[test]
+    fn test_verify_wire_soa_batch_atomic_rollback_on_tampered_mac_and_mid_batch_overdraft() {
+        let r_root = 0x0F1E_2D3C_4B5A_6978_8796_A5B4_C3D2_E1F1u128;
+        let s_root = 0x55AA_33CC_0F0F_F0F0_1234_5678_9ABC_DEF0u128;
+
+        // Test size >= 8 to exercise AVX-512IFMA path AND size < 8 (4) to exercise scalar path!
+        for batch_n in [16usize, 4usize] {
+            let mut accounts: Vec<AccountSlot> = (0..32)
+                .map(|_| AccountSlot {
+                    balance: 1_000,
+                    last_page: 0,
+                })
+                .collect();
+            let snapshot = accounts.clone();
+
+            let senders: Vec<u32> = (0..batch_n).map(|i| (i % 8) as u32).collect();
+            let recipients: Vec<u32> = (0..batch_n).map(|i| (8 + (i % 8)) as u32).collect();
+            let amounts = vec![100u64; batch_n];
+
+            let mut sim_pages = vec![0u64; 32];
+            let mut pages = vec![0u64; batch_n];
+            for i in 0..batch_n {
+                let s = senders[i] as usize;
+                sim_pages[s] += 1;
+                pages[i] = sim_pages[s];
+            }
+            let (r_w, s_w) = derive_wave_batch_cw_key(r_root, s_root, 0, 7);
+            let wk = ModeAVerifierKey::new(0, r_w, s_w);
+            let (acc0, acc1) =
+                compute_batch_poly_words_scalar(&senders, &recipients, &amounts, &pages, wk.r_sq);
+            let valid_tag = wk.finalize_tag(acc0, acc1);
+
+            // Case 1: 1-bit tampered folded_tag MUST fail AND restore accounts bit-for-bit!
+            let mut bad_mac_payload = Vec::new();
+            encode_soa_dag_batch_payload(
+                0,
+                7,
+                valid_tag ^ 1,
+                &senders,
+                &recipients,
+                &amounts,
+                &mut bad_mac_payload,
+            );
+            assert_eq!(
+                verify_and_execute_wire_soa_batch(&bad_mac_payload, &mut accounts, r_root, s_root),
+                Err(PipelinedTcpError::InvalidMac)
+            );
+            assert_eq!(
+                accounts, snapshot,
+                "batch_n={batch_n}: tampered MAC must atomically roll back follower ledger!"
+            );
+
+            // Case 2: Mid-batch overdraft (tx #0..k-1 valid, tx #k overdraws balance) MUST fail
+            //         AND restore accounts bit-for-bit (zero partial state mutation)!
+            let mut overdraft_amounts = amounts.clone();
+            overdraft_amounts[batch_n - 1] = 50_000; // exceeds 1_000 balance!
+            let (oa0, oa1) = compute_batch_poly_words_scalar(
+                &senders,
+                &recipients,
+                &overdraft_amounts,
+                &pages,
+                wk.r_sq,
+            );
+            let overdraft_tag = wk.finalize_tag(oa0, oa1);
+            let mut bad_tx_payload = Vec::new();
+            encode_soa_dag_batch_payload(
+                0,
+                7,
+                overdraft_tag,
+                &senders,
+                &recipients,
+                &overdraft_amounts,
+                &mut bad_tx_payload,
+            );
+            assert!(
+                verify_and_execute_wire_soa_batch(&bad_tx_payload, &mut accounts, r_root, s_root)
+                    .is_err(),
+                "mid-batch overdraft must fail"
+            );
+            assert_eq!(
+                accounts, snapshot,
+                "batch_n={batch_n}: mid-batch overdraft must atomically roll back follower ledger!"
+            );
+        }
     }
 }

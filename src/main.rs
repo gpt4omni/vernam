@@ -1747,7 +1747,7 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
                 )
                 .map_err(|e| format!("offline hybrid keygen failed: {e}"))?;
                 println!("========================================================================");
-                println!("  VERNAM (VRNM) v3.0 AIR-GAPPED HYBRID WALLET GENERATED (0 NETWORK)");
+                println!("  VERNAM (VRNM) v4.0 AIR-GAPPED HYBRID WALLET GENERATED (0 NETWORK)");
                 println!("  Address          : {}", watch.address.to_bech32m(watch.network));
                 println!("  Auth Mode        : HybridDual (Pure-IT P=NP-proof USS + PQ OTS WOTS+)");
                 println!("  OTS Capacity     : {} one-time signatures (height={height})", 1u64 << height);
@@ -1767,7 +1767,7 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
                 )
                 .map_err(|e| format!("offline OTS keygen failed: {e}"))?;
                 println!("========================================================================");
-                println!("  VERNAM (VRNM) v3.0 AIR-GAPPED OFFLINE WALLET GENERATED (0 NETWORK)");
+                println!("  VERNAM (VRNM) v4.0 AIR-GAPPED OFFLINE WALLET GENERATED (0 NETWORK)");
                 println!("  Address          : {}", watch.address.to_bech32m(watch.network));
                 println!("  Auth Mode        : OtsHash (Zero-Setup Post-Quantum WOTS+ Merkle)");
                 println!("  OTS Capacity     : {} one-time signatures (height={height})", 1u64 << height);
