@@ -504,6 +504,7 @@ fn hot_sess_sk_elem(seed: &[u8; 32], pub_seed: &[u8; 32], leaf_idx: u16, chain_i
     pre[64..66].copy_from_slice(&leaf_idx.to_le_bytes());
     pre[66] = chain_idx;
     let d = sha3_256_domain(b"VRNM_HOTSESS_WOTS_SK_V2", &pre);
+    zeroize_slice(&mut pre);
     let mut out = [0u8; 16];
     out.copy_from_slice(&d[0..16]);
     out
@@ -717,11 +718,104 @@ fn hot_sess_seed_keystream(enc_key: &[u8; 32], salt: &[u8; 32]) -> [u8; 32] {
     ks
 }
 
+const HOT_SESS_HWM_MAGIC: &[u8; 8] = b"VRNMHSH1";
+const HOT_SESS_HWM_LEN: usize = 8 + 2 + 8 + 32; // magic(8) + next_leaf(2) + next_seq(8) + mac(32) = 50 B
+
+fn hot_sess_hwm_path(wal_path: &Path) -> std::path::PathBuf {
+    let mut os = wal_path.as_os_str().to_os_string();
+    os.push(".hwm");
+    std::path::PathBuf::from(os)
+}
+
+fn hot_sess_hwm_mac(mac_key: &[u8; 32], next_leaf: u16, next_seq: u64) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(b"VRNM_HOTSESS_HWM_V1");
+    h.update(mac_key);
+    h.update(&next_leaf.to_le_bytes());
+    h.update(&next_seq.to_be_bytes());
+    h.finalize()
+}
+
+fn persist_hot_sess_hwm(
+    hwm_path: &Path,
+    next_leaf: u16,
+    next_seq: u64,
+    mac_key: &[u8; 32],
+) -> Result<(), SessionError> {
+    let mut buf = [0u8; HOT_SESS_HWM_LEN];
+    buf[0..8].copy_from_slice(HOT_SESS_HWM_MAGIC);
+    buf[8..10].copy_from_slice(&next_leaf.to_le_bytes());
+    buf[10..18].copy_from_slice(&next_seq.to_be_bytes());
+    let mac = hot_sess_hwm_mac(mac_key, next_leaf, next_seq);
+    buf[18..50].copy_from_slice(&mac);
+
+    let mut rand_suffix = [0u8; 8];
+    fill_os_random(&mut rand_suffix);
+    let mut tmp_os = hwm_path.as_os_str().to_os_string();
+    tmp_os.push(format!(".tmp.{:016x}", u64::from_le_bytes(rand_suffix)));
+    let tmp_path = std::path::PathBuf::from(tmp_os);
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let write_res = opts
+        .open(&tmp_path)
+        .and_then(|mut f| {
+            f.write_all(&buf)?;
+            f.sync_all()
+        })
+        .and_then(|_| fs::rename(&tmp_path, hwm_path));
+    zeroize_slice(&mut buf);
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(SessionError::Ots(format!("hot WAL HWM persist failed: {e}")));
+    }
+    #[cfg(unix)]
+    sync_parent_dir_session(hwm_path)
+        .map_err(|e| SessionError::Ots(format!("hot WAL HWM parent dir fsync failed: {e}")))?;
+    Ok(())
+}
+
+fn read_and_verify_hot_sess_hwm(
+    hwm_path: &Path,
+    mac_key: &[u8; 32],
+) -> Result<(u16, u64), SessionError> {
+    if !hwm_path.exists() {
+        return Err(SessionError::InvalidEncoding(
+            "missing companion hot session HWM anchor (refusing WAL rollback risk)".into(),
+        ));
+    }
+    let raw = fs::read(hwm_path)
+        .map_err(|e| SessionError::Ots(format!("read hot session HWM failed: {e}")))?;
+    if raw.len() != HOT_SESS_HWM_LEN || &raw[0..8] != HOT_SESS_HWM_MAGIC {
+        return Err(SessionError::InvalidEncoding(
+            "corrupted hot session HWM anchor header or length".into(),
+        ));
+    }
+    let next_leaf = u16::from_le_bytes(raw[8..10].try_into().unwrap());
+    let next_seq = u64::from_be_bytes(raw[10..18].try_into().unwrap());
+    let mut stored_mac = [0u8; 32];
+    stored_mac.copy_from_slice(&raw[18..50]);
+    let expected = hot_sess_hwm_mac(mac_key, next_leaf, next_seq);
+    if !ct_eq_32(&stored_mac, &expected) {
+        return Err(SessionError::InvalidEncoding(
+            "hot session HWM anchor MAC verification failed".into(),
+        ));
+    }
+    Ok((next_leaf, next_seq))
+}
+
 fn hot_sess_wal_mac_key(seed: &[u8; 32], pub_seed: &[u8; 32]) -> [u8; 32] {
     let mut pre = [0u8; 64];
     pre[0..32].copy_from_slice(seed);
     pre[32..64].copy_from_slice(pub_seed);
-    sha3_256_domain(b"VRNM_HOTSESS_WAL_MACKEY_V1", &pre)
+    let key = sha3_256_domain(b"VRNM_HOTSESS_WAL_MACKEY_V1", &pre);
+    zeroize_slice(&mut pre);
+    key
 }
 
 fn hot_sess_wal_header_mac(mac_key: &[u8; 32], header_prefix: &[u8]) -> [u8; 32] {
@@ -744,6 +838,7 @@ fn hot_sess_wal_rec_mac(mac_key: &[u8; 32], seq: u64, leaf: u16, sig_rand: &[u8;
 
 struct HotSessionWal {
     file: File,
+    hwm_path: std::path::PathBuf,
     mac_key: [u8; 32],
     next_seq: u64,
 }
@@ -918,37 +1013,52 @@ pub struct HotSessionOtsTree {
 
 impl HotSessionOtsTree {
     /// Generate a fresh in-memory hot-session WOTS+ Merkle signer using OS entropy.
+    ///
+    /// Restricted to test/bench-sim builds (`HIGH-15`): production mainnet callers MUST use
+    /// [`Self::create_persistent_encrypted`] or [`Self::open_persistent_encrypted`] so every
+    /// signed leaf is durably WAL-burned and HWM-anchored before signing.
+    #[cfg(any(test, all(feature = "bench-sim", not(feature = "mainnet"))))]
     pub fn generate() -> Self {
-        let mut seed = [0u8; 32];
-        fill_os_random(&mut seed);
+        let mut seed = ZeroizeKey32([0u8; 32]);
+        fill_os_random(&mut seed.0);
         let mut pub_seed = [0u8; 32];
         fill_os_random(&mut pub_seed);
-        let tree = Self::from_seed_and_pub_seed(seed, pub_seed);
-        zeroize_slice(&mut seed);
-        tree
+        Self::from_seed_and_pub_seed(&seed.0, pub_seed)
     }
 
     /// Create a crash-safe WAL-backed hot-session WOTS+ Merkle signer (`0600` file, exclusive
-    /// `flock` advisory lock, `0700` parent dir + parent `fsync`, burn-before-sign `fsync`, H-01).
+    /// `flock` advisory lock, `0700` newly created dir + parent `fsync`, companion MAC HWM
+    /// anchor, and burn-before-sign `fsync`, H-01 / HIGH-15).
     pub fn create_persistent(wal_path: impl AsRef<Path>) -> Result<Self, SessionError> {
         Self::create_persistent_encrypted(wal_path, None)
     }
 
     /// Create a crash-safe WAL-backed hot-session WOTS+ Merkle signer with optional Balloon-KDF +
-    /// `SHAKE256` seed encryption, exclusive `File::try_lock()` advisory lock, `0700` parent
-    /// permissions, and parent-directory `fsync` (closing H-01).
+    /// `SHAKE256` seed encryption, exclusive `File::try_lock()` advisory lock, companion
+    /// MAC-authenticated monotonic HWM anchor (`<wal_path>.hwm`), and parent-directory `fsync`
+    /// (closing H-01, HIGH-15, and LOW-05).
     pub fn create_persistent_encrypted(
         wal_path: impl AsRef<Path>,
         passphrase: Option<&[u8]>,
     ) -> Result<Self, SessionError> {
         let wal_path = wal_path.as_ref();
+        let hwm_path = hot_sess_hwm_path(wal_path);
+        if hwm_path.exists() {
+            return Err(SessionError::Ots(format!(
+                "hot WAL HWM anchor {} already exists (refusing to overwrite and risk leaf reuse)",
+                hwm_path.display()
+            )));
+        }
         if let Some(parent) = wal_path.parent()
             && !parent.as_os_str().is_empty()
         {
+            // LOW-05: Only chmod 0700 when we actually create a new private directory
+            // (never chmod shared parent directories like /tmp!).
+            let parent_existed = parent.exists();
             fs::create_dir_all(parent)
                 .map_err(|e| SessionError::Ots(format!("hot WAL mkdir failed: {e}")))?;
             #[cfg(unix)]
-            {
+            if !parent_existed {
                 use std::os::unix::fs::PermissionsExt;
                 fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
                     .map_err(|e| SessionError::Ots(format!("hot WAL chmod dir failed: {e}")))?;
@@ -968,13 +1078,13 @@ impl HotSessionOtsTree {
             let enc_k = ZeroizeKey32(enc_k);
             let m_k = ZeroizeKey32(m_k);
             let ks = ZeroizeKey32(hot_sess_seed_keystream(&enc_k.0, &salt));
-            let mut enc_seed = [0u8; 32];
+            let mut enc_seed = ZeroizeKey32([0u8; 32]);
             for i in 0..32 {
-                enc_seed[i] = seed.0[i] ^ ks.0[i];
+                enc_seed.0[i] = seed.0[i] ^ ks.0[i];
             }
             (HOT_SESS_WAL_FLAG_ENCRYPTED, rounds, enc_seed, m_k)
         } else {
-            (0u32, 0u32, seed.0, ZeroizeKey32(mac_key.0))
+            (0u32, 0u32, ZeroizeKey32(seed.0), ZeroizeKey32(mac_key.0))
         };
 
         let mut hdr = Vec::with_capacity(HOT_SESS_WAL_V2_HEADER_LEN);
@@ -982,7 +1092,7 @@ impl HotSessionOtsTree {
         hdr.extend_from_slice(&flags.to_be_bytes());
         hdr.extend_from_slice(&kdf_rounds.to_be_bytes());
         hdr.extend_from_slice(&salt);
-        hdr.extend_from_slice(&stored_seed);
+        hdr.extend_from_slice(&stored_seed.0);
         hdr.extend_from_slice(&pub_seed);
         let hdr_mac = hot_sess_wal_header_mac(&hdr_mac_key.0, &hdr);
         hdr.extend_from_slice(&hdr_mac);
@@ -1008,9 +1118,13 @@ impl HotSessionOtsTree {
         sync_parent_dir_session(wal_path)
             .map_err(|e| SessionError::Ots(format!("hot WAL parent dir fsync failed: {e}")))?;
 
-        let mut tree = Self::from_seed_and_pub_seed(seed.0, pub_seed);
+        // HIGH-15: Persist companion MAC-authenticated HWM anchor atomically before returning!
+        persist_hot_sess_hwm(&hwm_path, 0, 0, &mac_key.0)?;
+
+        let mut tree = Self::from_seed_and_pub_seed(&seed.0, pub_seed);
         tree.wal = Some(HotSessionWal {
             file,
+            hwm_path,
             mac_key: mac_key.0,
             next_seq: 0,
         });
@@ -1018,19 +1132,21 @@ impl HotSessionOtsTree {
     }
 
     /// Reopen a crash-safe WAL-backed hot-session WOTS+ Merkle signer, acquiring an exclusive
-    /// advisory lock, verifying all header/record MACs, recovering torn trailing EOF writes, and
-    /// restoring the monotonic `next_leaf` high-water mark (H-01).
+    /// advisory lock, verifying all header/record MACs and companion HWM anchor, recovering torn
+    /// trailing EOF writes, and restoring the monotonic `next_leaf` high-water mark (H-01 / HIGH-15).
     pub fn open_persistent(wal_path: impl AsRef<Path>) -> Result<Self, SessionError> {
         Self::open_persistent_encrypted(wal_path, None)
     }
 
     /// Reopen a crash-safe (optionally passphrase-encrypted) WAL-backed hot-session WOTS+ Merkle
-    /// signer with exclusive `File::try_lock()` and torn trailing EOF recovery (H-01).
+    /// signer with exclusive `File::try_lock()`, companion HWM rollback detection, and torn
+    /// trailing EOF recovery (H-01 / HIGH-15).
     pub fn open_persistent_encrypted(
         wal_path: impl AsRef<Path>,
         passphrase: Option<&[u8]>,
     ) -> Result<Self, SessionError> {
         let wal_path = wal_path.as_ref();
+        let hwm_path = hot_sess_hwm_path(wal_path);
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -1064,8 +1180,8 @@ impl HotSessionOtsTree {
             let kdf_rounds = u32::from_be_bytes(raw[12..16].try_into().unwrap());
             let mut salt = [0u8; 32];
             salt.copy_from_slice(&raw[16..48]);
-            let mut stored_seed = [0u8; 32];
-            stored_seed.copy_from_slice(&raw[48..80]);
+            let mut stored_seed = ZeroizeKey32([0u8; 32]);
+            stored_seed.0.copy_from_slice(&raw[48..80]);
             pub_seed.copy_from_slice(&raw[80..112]);
             let mut stored_hdr_mac = [0u8; 32];
             stored_hdr_mac.copy_from_slice(&raw[112..144]);
@@ -1096,7 +1212,7 @@ impl HotSessionOtsTree {
                 }
                 let ks = ZeroizeKey32(hot_sess_seed_keystream(&enc_k.0, &salt));
                 for i in 0..32 {
-                    seed.0[i] = stored_seed[i] ^ ks.0[i];
+                    seed.0[i] = stored_seed.0[i] ^ ks.0[i];
                 }
                 let mk = ZeroizeKey32(hot_sess_wal_mac_key(&seed.0, &pub_seed));
                 (HOT_SESS_WAL_V2_HEADER_LEN, mk)
@@ -1107,7 +1223,7 @@ impl HotSessionOtsTree {
                         "unexpected passphrase for unencrypted hot session WAL".into(),
                     ));
                 }
-                seed.0.copy_from_slice(&stored_seed);
+                seed.0.copy_from_slice(&stored_seed.0);
                 let mk = ZeroizeKey32(hot_sess_wal_mac_key(&seed.0, &pub_seed));
                 let expected_hdr_mac = hot_sess_wal_header_mac(&mk.0, &raw[0..112]);
                 if !ct_eq_32(&stored_hdr_mac, &expected_hdr_mac) {
@@ -1151,6 +1267,10 @@ impl HotSessionOtsTree {
             ));
         };
 
+        // HIGH-15: Verify companion MAC-authenticated monotonic HWM anchor BEFORE accepting WAL!
+        let (hwm_next_leaf, hwm_next_seq) = read_and_verify_hot_sess_hwm(&hwm_path, &mac_key.0)
+            .inspect_err(|_| zeroize_slice(&mut raw))?;
+
         let rec_bytes = &raw[header_len..];
         let full_count = rec_bytes.len() / HOT_SESS_WAL_REC_LEN;
         let trailing_bytes = rec_bytes.len() % HOT_SESS_WAL_REC_LEN;
@@ -1174,6 +1294,13 @@ impl HotSessionOtsTree {
         }
         zeroize_slice(&mut raw);
 
+        // HIGH-15: Fail closed if WAL was truncated or rolled back behind the authenticated HWM!
+        if next_leaf < hwm_next_leaf || expected_seq < hwm_next_seq {
+            return Err(SessionError::InvalidEncoding(format!(
+                "hot session WAL truncation/rollback detected: WAL (next_leaf={next_leaf}, seq={expected_seq}) lags HWM anchor (next_leaf={hwm_next_leaf}, seq={hwm_next_seq})"
+            )));
+        }
+
         // H-01: Recover cleanly from incomplete torn trailing EOF writes after authenticating ALL
         // full records: zero-overwrite partial trailing bytes, truncate to valid boundary, and fsync.
         if trailing_bytes > 0 {
@@ -1186,10 +1313,16 @@ impl HotSessionOtsTree {
                 .map_err(|e| SessionError::Ots(format!("hot WAL torn-tail recovery failed: {e}")))?;
         }
 
-        let mut tree = Self::from_seed_and_pub_seed(seed.0, pub_seed);
+        // Forward-heal HWM anchor if crash happened strictly between WAL sync_all and HWM rename.
+        if next_leaf > hwm_next_leaf || expected_seq > hwm_next_seq {
+            persist_hot_sess_hwm(&hwm_path, next_leaf, expected_seq, &mac_key.0)?;
+        }
+
+        let mut tree = Self::from_seed_and_pub_seed(&seed.0, pub_seed);
         tree.next_leaf = next_leaf;
         tree.wal = Some(HotSessionWal {
             file,
+            hwm_path,
             mac_key: mac_key.0,
             next_seq: expected_seq,
         });
@@ -1197,21 +1330,27 @@ impl HotSessionOtsTree {
     }
 
     /// Deterministically derive a hot-session WOTS+ Merkle signer from a 32-byte seed.
+    ///
+    /// Restricted to test/bench-sim builds (`HIGH-15`): production mainnet callers MUST use
+    /// [`Self::create_persistent_encrypted`] or [`Self::open_persistent_encrypted`].
+    #[cfg(any(test, all(feature = "bench-sim", not(feature = "mainnet"))))]
     pub fn from_seed(seed: [u8; 32]) -> Self {
-        let pub_seed = sha3_256_domain(b"VRNM_HOTSESS_PUBSEED_V2", &seed);
-        Self::from_seed_and_pub_seed(seed, pub_seed)
+        let seed_guard = ZeroizeKey32(seed);
+        let pub_seed = sha3_256_domain(b"VRNM_HOTSESS_PUBSEED_V2", &seed_guard.0);
+        Self::from_seed_and_pub_seed(&seed_guard.0, pub_seed)
     }
 
-    fn from_seed_and_pub_seed(seed: [u8; 32], pub_seed: [u8; 32]) -> Self {
+    fn from_seed_and_pub_seed(seed: &[u8; 32], pub_seed: [u8; 32]) -> Self {
         let mut leaves = Vec::with_capacity(HOT_SESS_OTS_LEAVES);
         for leaf in 0..HOT_SESS_OTS_LEAVES {
             let mut endpoints = [[0u8; 16]; HOT_SESS_WOTS_LEN];
             for c in 0..HOT_SESS_WOTS_LEN {
-                let mut cur = hot_sess_sk_elem(&seed, &pub_seed, leaf as u16, c as u8);
+                let mut cur = hot_sess_sk_elem(seed, &pub_seed, leaf as u16, c as u8);
                 for step in 0..15u8 {
                     cur = hot_sess_chain_step(&pub_seed, leaf as u16, c as u8, step, &cur);
                 }
                 endpoints[c] = cur;
+                zeroize_slice(&mut cur);
             }
             leaves.push(hot_sess_leaf_pk(&pub_seed, leaf as u16, &endpoints));
         }
@@ -1232,7 +1371,7 @@ impl HotSessionOtsTree {
             layers.push(next);
         }
         Self {
-            seed,
+            seed: *seed,
             pub_seed,
             layers,
             next_leaf: 0,
@@ -1252,7 +1391,8 @@ impl HotSessionOtsTree {
         hot_sess_root_commitment(&self.pub_seed, &self.layers[HOT_SESS_OTS_HEIGHT][0])
     }
 
-    /// Sign a fast-path session spend request, WAL-burning one single-use leaf before signing (H-20).
+    /// Sign a fast-path session spend request, WAL-burning and HWM-anchoring one single-use
+    /// leaf before signing (H-20 / HIGH-15).
     #[allow(clippy::too_many_arguments)]
     pub fn sign_spend(
         &mut self,
@@ -1264,6 +1404,12 @@ impl HotSessionOtsTree {
         seq: u64,
         tx_bytes: &[u8],
     ) -> Result<HotSessionSpendSig, SessionError> {
+        #[cfg(feature = "mainnet")]
+        if self.wal.is_none() {
+            return Err(SessionError::Ots(
+                "mainnet HotSessionOtsTree requires durable WAL + HWM persistence".into(),
+            ));
+        }
         if tx_bytes.is_empty() {
             return Err(SessionError::InvalidParameters("tx_bytes cannot be empty"));
         }
@@ -1274,7 +1420,8 @@ impl HotSessionOtsTree {
         let mut sig_rand = [0u8; 16];
         fill_os_random(&mut sig_rand);
 
-        // H-20: Durability FIRST - fsync WAL burn record BEFORE computing any WOTS+ chain!
+        // H-20 / HIGH-15: Durability FIRST - fsync WAL burn record AND atomic HWM anchor BEFORE
+        // computing any WOTS+ chain!
         if let Some(ref mut wal) = self.wal {
             let seq_wal = wal.next_seq;
             let rec_mac = hot_sess_wal_rec_mac(&wal.mac_key, seq_wal, leaf_index, &sig_rand);
@@ -1294,15 +1441,24 @@ impl HotSessionOtsTree {
                 wal.file.sync_all()?;
                 Ok(())
             })();
+            zeroize_slice(&mut rec);
             if let Err(e) = write_res {
                 let _ = wal.file.set_len(prev_len);
                 let _ = wal.file.sync_all();
                 return Err(SessionError::Ots(format!("hot WAL burn failed: {e}")));
             }
-            wal.next_seq = seq_wal.saturating_add(1);
+            let next_seq = seq_wal
+                .checked_add(1)
+                .ok_or_else(|| SessionError::Ots("hot WAL sequence overflow".into()))?;
+            let next_leaf_hwm = leaf_index.saturating_add(1);
+            // Advance live handle seq & leaf immediately after WAL fsync so an HWM error
+            // never causes duplicate seq or leaf reuse on retry.
+            wal.next_seq = next_seq;
+            self.next_leaf = next_leaf_hwm;
+            persist_hot_sess_hwm(&wal.hwm_path, next_leaf_hwm, next_seq, &wal.mac_key)?;
+        } else {
+            self.next_leaf += 1;
         }
-
-        self.next_leaf += 1;
         let msg16 = hot_sess_spend_msg16(
             &self.pub_seed,
             &sig_rand,
@@ -1322,6 +1478,7 @@ impl HotSessionOtsTree {
                 cur = hot_sess_chain_step(&self.pub_seed, leaf_index, c as u8, step, &cur);
             }
             wots_sig[c] = cur;
+            zeroize_slice(&mut cur);
         }
         let mut merkle_path = [[0u8; 16]; HOT_SESS_OTS_HEIGHT];
         let mut idx = leaf_index as usize;
@@ -2554,7 +2711,12 @@ impl ImplicitSeqBatchSoA {
                 ));
             }
             let sender = self.senders[i];
-            let next_page = cursor.get(&sender).copied().unwrap_or(0).saturating_add(1);
+            let next_page = cursor
+                .get(&sender)
+                .copied()
+                .unwrap_or(0)
+                .checked_add(1)
+                .ok_or(SessionError::InvalidParameters("implicit page_id overflow"))?;
             cursor.insert(sender, next_page);
             let w0 = (sender as u128)
                 | ((self.recipients[i] as u128) << 32)
@@ -4713,6 +4875,65 @@ mod tests {
         assert!(a0 < PRIME_P && a1 < PRIME_P);
         assert_ne!((a0, a1), (b0, b1));
         assert_ne!((a0, a1), (c0, c1));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_r8_high15_low05_hot_session_hwm_rollback_and_page_overflow() {
+        let dir = std::env::temp_dir().join(format!(
+            "vernam_r8_high15_hotsess_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let wal_path = dir.join("hot.wal");
+        let hwm_path = hot_sess_hwm_path(&wal_path);
+        let cert_id = [0x33u8; 32];
+        let tx_bytes = CompactFastTx::new(1, 2, 10, 1, 0).unwrap().to_bytes();
+
+        let header_only_len;
+        {
+            let mut hot = HotSessionOtsTree::create_persistent(&wal_path).unwrap();
+            assert!(hwm_path.exists(), "HIGH-15: companion .hwm anchor must be created");
+            header_only_len = fs::metadata(&wal_path).unwrap().len() as usize;
+            let _ = hot
+                .sign_spend(&cert_id, SessionLane::Express, 0, 1, 10, 1, &tx_bytes)
+                .unwrap();
+            let _ = hot
+                .sign_spend(&cert_id, SessionLane::Express, 0, 1, 10, 2, &tx_bytes)
+                .unwrap();
+        }
+        let orig_wal = fs::read(&wal_path).unwrap();
+        let orig_hwm = fs::read(&hwm_path).unwrap();
+
+        // HIGH-15: Truncating WAL back to header only MUST fail closed against .hwm!
+        fs::write(&wal_path, &orig_wal[..header_only_len]).unwrap();
+        assert!(
+            HotSessionOtsTree::open_persistent(&wal_path).is_err(),
+            "HIGH-15: truncated hot session WAL must fail closed against companion HWM anchor"
+        );
+        fs::write(&wal_path, &orig_wal).unwrap();
+
+        // HIGH-15: Deleting companion .hwm anchor MUST fail closed!
+        fs::remove_file(&hwm_path).unwrap();
+        assert!(
+            HotSessionOtsTree::open_persistent(&wal_path).is_err(),
+            "HIGH-15: missing companion .hwm anchor must fail closed"
+        );
+        fs::write(&hwm_path, &orig_hwm).unwrap();
+        let ok = HotSessionOtsTree::open_persistent(&wal_path).unwrap();
+        assert_eq!(ok.next_leaf(), 2);
+        drop(ok);
+
+        // LOW-05: derive_implicit_limbs MUST reject u64::MAX page wrap instead of saturating!
+        let batch = ImplicitSeqBatchSoA::new(1, 0, 1, 0, vec![1], vec![2], vec![10]).unwrap();
+        let mut pages = BTreeMap::new();
+        pages.insert(1u32, u64::MAX);
+        assert!(
+            batch.derive_implicit_limbs(&pages).is_err(),
+            "LOW-05: u64::MAX page_id overflow must return Err"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

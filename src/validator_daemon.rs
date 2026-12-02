@@ -35,12 +35,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
-#[cfg(test)]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::bft::{BftCluster, BftConfig, BinaryTx, BlockCertificate};
 use crate::distributed_mpc::{
@@ -105,6 +104,12 @@ const MPC_IO_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// HTTP monitoring request/response socket timeout.
 const HTTP_IO_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Maximum concurrent HTTP monitor worker connections (`LOW-03`: prevents slow-client stall DoS).
+const MAX_HTTP_MONITOR_CONCURRENCY: usize = 8;
+
+/// Monotonic nonce for ephemeral validator kernel directories when no explicit `data_dir` is given.
+static EPHEMERAL_VAL_KERNEL_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Poll interval for clean daemon shutdown checks.
 #[cfg(test)]
@@ -301,6 +306,9 @@ fn http_monitor_loop(
     metrics: Arc<Mutex<ValidatorDaemonMetrics>>,
     shutdown: Arc<AtomicBool>,
 ) {
+    // LOW-03: Bounded concurrent worker dispatch so a single slow client can NEVER stall
+    // `/health` or `/metrics` probes for other monitors.
+    let active_workers = Arc::new(AtomicUsize::new(0));
     while !shutdown.load(Ordering::Acquire) {
         match listener.accept() {
             Ok((mut stream, _)) => {
@@ -310,8 +318,53 @@ fn http_monitor_loop(
                 }
                 let _ = stream.set_read_timeout(Some(HTTP_IO_TIMEOUT));
                 let _ = stream.set_write_timeout(Some(HTTP_IO_TIMEOUT));
-                handle_http_monitor_request(&mut stream, validator_id, &metrics);
-                let _ = stream.shutdown(Shutdown::Both);
+
+                // Atomically reserve a worker slot up to MAX_HTTP_MONITOR_CONCURRENCY.
+                let mut reserved = false;
+                let mut cur = active_workers.load(Ordering::Acquire);
+                while cur < MAX_HTTP_MONITOR_CONCURRENCY {
+                    match active_workers.compare_exchange_weak(
+                        cur,
+                        cur + 1,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => {
+                            reserved = true;
+                            break;
+                        }
+                        Err(actual) => cur = actual,
+                    }
+                }
+                if !reserved {
+                    let body = "{\"error\":\"monitor_busy\"}";
+                    let resp = format!(
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.shutdown(Shutdown::Both);
+                    continue;
+                }
+
+                let workers_ref = Arc::clone(&active_workers);
+                let metrics_ref = Arc::clone(&metrics);
+                let spawn_res = thread::Builder::new()
+                    .name(format!("vernam-val-{validator_id}-http-req"))
+                    .spawn(move || {
+                        struct SlotGuard(Arc<AtomicUsize>);
+                        impl Drop for SlotGuard {
+                            fn drop(&mut self) {
+                                self.0.fetch_sub(1, Ordering::AcqRel);
+                            }
+                        }
+                        let _slot = SlotGuard(workers_ref);
+                        handle_http_monitor_request(&mut stream, validator_id, &metrics_ref);
+                        let _ = stream.shutdown(Shutdown::Both);
+                    });
+                if spawn_res.is_err() {
+                    active_workers.fetch_sub(1, Ordering::AcqRel);
+                }
             }
             Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => {
@@ -329,12 +382,33 @@ fn handle_http_monitor_request(
     validator_id: u32,
     metrics: &Arc<Mutex<ValidatorDaemonMetrics>>,
 ) {
+    let deadline = Instant::now() + HTTP_IO_TIMEOUT;
     let mut buf = [0u8; 1024];
-    let n = match stream.read(&mut buf) {
-        Ok(0) | Err(_) => return,
-        Ok(n) => n,
-    };
-    let req = String::from_utf8_lossy(&buf[..n]);
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        let now = Instant::now();
+        if now >= deadline {
+            return;
+        }
+        let _ = stream.set_read_timeout(Some(deadline.saturating_duration_since(now)));
+        match stream.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => {
+                filled += n;
+                if buf[..filled].windows(4).any(|w| w == b"\r\n\r\n")
+                    || buf[..filled].windows(2).any(|w| w == b"\n\n")
+                    || buf[..filled].contains(&b'\n')
+                {
+                    break;
+                }
+            }
+            Err(_) => return,
+        }
+    }
+    if filled == 0 {
+        return;
+    }
+    let req = String::from_utf8_lossy(&buf[..filled]);
     let first_line = req.lines().next().unwrap_or("");
     let path = first_line.split_whitespace().nth(1).unwrap_or("/");
 
@@ -570,7 +644,37 @@ pub struct ValidatorDaemon {
     backend: MpcBackend,
     counterparty_tapes: Option<CounterpartyTapeBundle>,
     http_server: Option<HttpMonitorServer>,
+    /// Authoritative Ring 2 sealed [`vernam_persist::DurableKernel`] backing guard (`CRIT-01`).
+    durable_kernel: Option<crate::storage::LiveDurableKernelGuard>,
+    /// Ephemeral temp dir cleaned up on Drop when no explicit operator data_dir was configured.
+    ephemeral_kernel_dir: Option<PathBuf>,
     stopped: bool,
+}
+
+fn init_validator_durable_kernel(
+    validator_id: u32,
+    explicit_dir: Option<&Path>,
+    chain_id: u64,
+) -> Result<(crate::storage::LiveDurableKernelGuard, Option<PathBuf>), String> {
+    let (base_dir, ephemeral_dir) = if let Some(d) = explicit_dir {
+        (d.to_path_buf(), None)
+    } else if let Ok(env_dir) = std::env::var("VRNM_VALIDATOR_DATA_DIR") {
+        let p = PathBuf::from(env_dir).join(format!("validator_{validator_id}"));
+        (p, None)
+    } else {
+        let seq = EPHEMERAL_VAL_KERNEL_SEQ.fetch_add(1, Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!(
+            "vernam_val_kernel_v{validator_id}_{}_{seq}",
+            std::process::id()
+        ));
+        (p.clone(), Some(p))
+    };
+    let mut seed = [0u8; 32];
+    seed[0..4].copy_from_slice(&validator_id.to_le_bytes());
+    seed[4..12].copy_from_slice(b"VALDAEMN");
+    let guard =
+        crate::storage::LiveDurableKernelGuard::open_or_genesis(&base_dir, chain_id, seed, &[])?;
+    Ok((guard, ephemeral_dir))
 }
 
 impl fmt::Debug for ValidatorDaemon {
@@ -695,6 +799,12 @@ impl ValidatorDaemon {
             None
         };
 
+        let (dk, ephemeral_kernel_dir) = init_validator_durable_kernel(
+            config.validator_id,
+            None,
+            crate::address::Network::Testnet.chain_id(),
+        )?;
+
         Ok(Self {
             config,
             beacon_config,
@@ -704,6 +814,8 @@ impl ValidatorDaemon {
             backend,
             counterparty_tapes,
             http_server,
+            durable_kernel: Some(dk),
+            ephemeral_kernel_dir,
             stopped: false,
         })
     }
@@ -764,6 +876,8 @@ impl ValidatorDaemon {
             backend: MpcBackend::Extended(ext),
             counterparty_tapes: None,
             http_server,
+            durable_kernel: None,
+            ephemeral_kernel_dir: None,
             stopped: false,
         })
     }
@@ -832,6 +946,12 @@ impl ValidatorDaemon {
         } else {
             None
         };
+        let (dk, ephemeral_kernel_dir) = init_validator_durable_kernel(
+            config.validator_id,
+            None,
+            crate::address::Network::Testnet.chain_id(),
+        )?;
+
         Ok(Self {
             config,
             beacon_config,
@@ -841,6 +961,8 @@ impl ValidatorDaemon {
             backend: MpcBackend::Owned(mpc),
             counterparty_tapes: None,
             http_server,
+            durable_kernel: Some(dk),
+            ephemeral_kernel_dir,
             stopped: false,
         })
     }
@@ -883,6 +1005,12 @@ impl ValidatorDaemon {
             None
         };
 
+        let (dk, ephemeral_kernel_dir) = init_validator_durable_kernel(
+            config.validator_id,
+            None,
+            crate::address::Network::Testnet.chain_id(),
+        )?;
+
         Ok(Self {
             config,
             beacon_config,
@@ -892,6 +1020,8 @@ impl ValidatorDaemon {
             backend: MpcBackend::ClusterAttached { listen_addr },
             counterparty_tapes: None,
             http_server,
+            durable_kernel: Some(dk),
+            ephemeral_kernel_dir,
             stopped: false,
         })
     }
@@ -1020,6 +1150,44 @@ impl ValidatorDaemon {
         snap
     }
 
+    /// Attach or re-open this validator daemon's Ring 2 sealed [`vernam_persist::DurableKernel`]
+    /// at an explicit persistent `data_dir` (`CRIT-01`).
+    pub fn enable_durable_kernel(
+        &mut self,
+        data_dir: impl AsRef<Path>,
+        chain_id: u64,
+    ) -> Result<(), String> {
+        let (dk, _) = init_validator_durable_kernel(
+            self.config.validator_id,
+            Some(data_dir.as_ref()),
+            chain_id,
+        )?;
+        self.durable_kernel = Some(dk);
+        if let Some(eph) = self.ephemeral_kernel_dir.take() {
+            let _ = std::fs::remove_dir_all(eph);
+        }
+        Ok(())
+    }
+
+    /// Borrow the authoritative Ring 2 [`vernam_persist::DurableKernel`] guard, if active.
+    pub fn durable_kernel(&self) -> Option<&crate::storage::LiveDurableKernelGuard> {
+        self.durable_kernel.as_ref()
+    }
+
+    /// Commit a finalized block checkpoint into this daemon's Ring 2 `DurableKernel`, enforcing
+    /// freeze, supply, conservation, and atomic `MANIFEST.current` durability (`CRIT-01`).
+    pub fn commit_block_to_kernel(
+        &mut self,
+        view: u64,
+        circulating_supply: u64,
+    ) -> Result<u64, String> {
+        if let Some(ref mut dk) = self.durable_kernel {
+            dk.commit_block_checkpoint(view, circulating_supply)
+        } else {
+            Ok(0)
+        }
+    }
+
     fn update_metrics<F: FnOnce(&mut ValidatorDaemonMetrics)>(&self, f: F) {
         if let Ok(mut guard) = self.metrics.lock() {
             f(&mut guard);
@@ -1039,6 +1207,10 @@ impl ValidatorDaemon {
             #[cfg(test)]
             MpcBackend::Extended(ext) => ext.stop(),
             MpcBackend::ClusterAttached { .. } => {}
+        }
+        self.durable_kernel = None;
+        if let Some(eph) = self.ephemeral_kernel_dir.take() {
+            let _ = std::fs::remove_dir_all(eph);
         }
     }
 
@@ -1705,7 +1877,11 @@ impl ValidatorClusterOrchestrator {
         };
 
         let height = self.chain_height;
+        let circulating_check = self.tokenomics.total_minted();
         for d in &mut self.daemons {
+            // CRIT-01: Commit every finalized block through Ring 2 DurableKernel enforcing
+            // supply/conservation/freeze invariants & atomic MANIFEST.current durability!
+            d.commit_block_to_kernel(0, circulating_check)?;
             let _ = d.epoch_clock.on_block_finalized(height);
             let cur_ep = d.epoch_clock.current_epoch();
             d.update_metrics(|m| {
@@ -2580,6 +2756,8 @@ pub fn run_standalone_daemon_cli_with_options(
                     .epoch_clock
                     .complete_pss_refresh()
                     .map_err(|e| format!("standalone pss transition failed: {e}"))?;
+                // CRIT-01: Commit settled epoch checkpoint into Ring 2 DurableKernel on disk!
+                daemon.commit_block_to_kernel(0, 0)?;
 
                 daemon.update_metrics(|m| {
                     m.current_epoch = ep;

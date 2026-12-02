@@ -1524,8 +1524,9 @@ impl SessionDelegationFile {
 
 /// Step 3C (Air-Gapped): Sign a bounded epoch [`SessionDelegationCert`] 100% offline on an
 /// air-gapped [`OtsKeystoreWal`] (enforcing `min_onchain_leaf`, WAL-burning one regular OTS leaf,
-/// and preserving the reserved emergency `KeyRotate` leaf, H-22) and write a portable
-/// [`SessionDelegationFile`] JSON envelope for the hot shard/agent/channel node.
+/// preserving the reserved emergency `KeyRotate` leaf, H-22, and binding `owner_account_idx` for
+/// Express `CompactFastTx` spends, MED-12) and write a portable [`SessionDelegationFile`] JSON
+/// envelope for the hot shard/agent/channel node.
 #[allow(clippy::too_many_arguments)]
 pub fn airgapped_sign_session_delegation_offline(
     cold_dir: impl AsRef<Path>,
@@ -1536,10 +1537,19 @@ pub fn airgapped_sign_session_delegation_offline(
     max_spend_cap: u64,
     max_seq: u64,
     allowed_lane: SessionLane,
+    owner_account_idx: Option<u32>,
     session_key_root: [u8; 32],
     min_onchain_leaf: Option<u32>,
     out_path: impl AsRef<Path>,
 ) -> Result<SessionDelegationFile, OtsError> {
+    // MED-12: Express lane CompactFastTx spends strictly require a bound owner_account_idx;
+    // fail closed BEFORE opening/burning any cold OTS leaf if omitted!
+    if allowed_lane == SessionLane::Express && owner_account_idx.is_none() {
+        return Err(OtsError::InvalidEncoding(
+            "SessionLane::Express delegation requires Some(owner_account_idx) for CompactFastTx spends"
+                .into(),
+        ));
+    }
     let mut ks = OtsKeystoreWal::open(cold_dir, passphrase)?;
     // M-02: Bound untrusted RPC min_onchain_leaf fast-forward so a malicious RPC cannot burn all
     // cold-wallet leaves in a single session-delegation call.
@@ -1552,7 +1562,7 @@ pub fn airgapped_sign_session_delegation_offline(
             )));
         }
     }
-    let header = SessionDelegationHeader::new(
+    let mut header = SessionDelegationHeader::new(
         ks.network().chain_id(),
         shard_id,
         epoch_start,
@@ -1564,6 +1574,9 @@ pub fn airgapped_sign_session_delegation_offline(
         session_key_root,
     )
     .map_err(|e| OtsError::InvalidEncoding(e.to_string()))?;
+    if let Some(acct_idx) = owner_account_idx {
+        header = header.with_owner_account_idx(acct_idx);
+    }
     let cert = SessionDelegationCert::sign_offline(&mut ks, header, min_onchain_leaf)
         .map_err(|e| OtsError::InvalidEncoding(e.to_string()))?;
     let file = SessionDelegationFile { cert };
@@ -1717,6 +1730,24 @@ mod tests {
                 .expect("offline keygen");
 
         let deleg_path = out_dir.path().join("session_delegation.json");
+        // MED-12: Omitting owner_account_idx on Express lane MUST fail closed without burning a leaf.
+        assert!(
+            airgapped_sign_session_delegation_offline(
+                cold.path(),
+                Some(pw),
+                5,
+                100,
+                200,
+                500_000,
+                10_000,
+                SessionLane::Express,
+                None,
+                [0xEEu8; 32],
+                Some(3),
+                &deleg_path,
+            )
+            .is_err()
+        );
         let file = airgapped_sign_session_delegation_offline(
             cold.path(),
             Some(pw),
@@ -1726,12 +1757,14 @@ mod tests {
             500_000, // max_spend_cap
             10_000,  // max_seq
             SessionLane::Express,
+            Some(42), // MED-12: owner_account_idx bound for Express CompactFastTx spends
             [0xEEu8; 32],
             Some(3), // H-22: backup-restore min_onchain_leaf guard
             &deleg_path,
         )
         .expect("airgapped offline session delegation");
         assert_eq!(file.cert.owner_sig.leaf_index, 3);
+        assert_eq!(file.cert.header.owner_account_idx, Some(42));
 
         let reloaded = SessionDelegationFile::load_json(&deleg_path).expect("reload json");
         assert_eq!(reloaded, file);
@@ -1912,6 +1945,7 @@ mod tests {
                 1000,
                 10,
                 crate::ots_session::SessionLane::Express,
+                Some(7),
                 [0xABu8; 32],
                 Some(MAX_AUTO_RPC_LEAF_FAST_FORWARD + 1),
                 &deleg_out,

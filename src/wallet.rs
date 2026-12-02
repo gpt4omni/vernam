@@ -35,7 +35,9 @@ use crate::privacy_mpc::{
     ConfidentialTransferRequest, DEFAULT_BUCKET_SIZE, DEFAULT_RANGE_BITS, DEFAULT_THRESHOLD,
     MpcError,
 };
-use crate::qkd::{Bb84Channel, QkdError};
+#[cfg(any(test, all(feature = "bench-sim", not(feature = "mainnet"))))]
+use crate::qkd::Bb84Channel;
+use crate::qkd::{QkdError, QkdKeyProvider};
 use crate::uss_it::UssVerifierShare;
 
 /// Default Vernam node RPC endpoint.
@@ -110,11 +112,41 @@ pub const AUTH_DOMAIN_REGISTER: u64 = 4;
 /// disjoint from `AUTH_DOMAIN_REGISTER = 4` to prevent cross-domain tag collisions!).
 pub const AUTH_DOMAIN_P2P_TX: u64 = 5;
 
+/// Fallible Carter-Wegman wallet authentication tag over `F_(2^127 - 1)` rejecting degenerate
+/// `reduce(r) == 0` or non-canonical `(r, s) >= PRIME_P` without panicking (`LOW-05`).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_wallet_auth_tag_checked(
+    domain: u64,
+    account_id: u32,
+    arg1: u64,
+    arg2: u64,
+    arg3: u64,
+    pad_id: u64,
+    r: u128,
+    s: u128,
+) -> Result<[u8; 16], WalletError> {
+    let r = reduce(r);
+    if r == 0 || r >= PRIME_P || s >= PRIME_P {
+        return Err(WalletError::InvalidConfig(
+            "invalid Carter-Wegman auth key (r must be in (0, PRIME_P), s in [0, PRIME_P))".into(),
+        ));
+    }
+    let mut acc = mul_mod(reduce(domain as u128), r);
+    acc = mul_mod(add_mod(acc, reduce(account_id as u128)), r);
+    acc = mul_mod(add_mod(acc, reduce(arg1 as u128)), r);
+    acc = mul_mod(add_mod(acc, reduce(arg2 as u128)), r);
+    acc = mul_mod(add_mod(acc, reduce(arg3 as u128)), r);
+    acc = mul_mod(add_mod(acc, reduce(pad_id as u128)), r);
+    Ok(add_mod(acc, reduce(s)).to_le_bytes())
+}
+
 /// Compute the canonical 127-bit Carter-Wegman wallet authentication tag over `F_(2^127 - 1)`
 /// matching `testnet_server` (`AUTH_DOMAIN_EXPRESS = 1`, `AUTH_DOMAIN_SHIELDED = 2`,
 /// `AUTH_DOMAIN_BALANCE = 3`, `AUTH_DOMAIN_REGISTER = 4`) and disjoint `AUTH_DOMAIN_P2P_TX = 5`.
 ///
-/// Fails closed if `reduce(r) == 0` (degenerate constant MAC key).
+/// Panic-free (`LOW-05`): returns `[0u8; 16]` on degenerate `reduce(r) == 0`; prefer
+/// [`compute_wallet_auth_tag_bound`] or [`compute_wallet_auth_tag_checked`] for fallible callers.
+#[allow(clippy::too_many_arguments)]
 pub fn compute_wallet_auth_tag(
     domain: u64,
     account_id: u32,
@@ -125,15 +157,8 @@ pub fn compute_wallet_auth_tag(
     r: u128,
     s: u128,
 ) -> [u8; 16] {
-    let r = reduce(r);
-    assert!(r != 0, "compute_wallet_auth_tag: degenerate CW MAC key r == 0");
-    let mut acc = mul_mod(reduce(domain as u128), r);
-    acc = mul_mod(add_mod(acc, reduce(account_id as u128)), r);
-    acc = mul_mod(add_mod(acc, reduce(arg1 as u128)), r);
-    acc = mul_mod(add_mod(acc, reduce(arg2 as u128)), r);
-    acc = mul_mod(add_mod(acc, reduce(arg3 as u128)), r);
-    acc = mul_mod(add_mod(acc, reduce(pad_id as u128)), r);
-    add_mod(acc, reduce(s)).to_le_bytes()
+    compute_wallet_auth_tag_checked(domain, account_id, arg1, arg2, arg3, pad_id, r, s)
+        .unwrap_or([0u8; 16])
 }
 
 /// H-05: Full context-bound Carter-Wegman wallet authentication tag over `F_(2^127 - 1)` binding
@@ -1523,7 +1548,7 @@ impl VernamWallet {
             return Err(err);
         }
 
-        let tag = compute_wallet_auth_tag(
+        let tag = compute_wallet_auth_tag_checked(
             domain,
             self.metadata.account_id,
             arg1,
@@ -1532,7 +1557,7 @@ impl VernamWallet {
             pad_id,
             key.r,
             key.s,
-        );
+        )?;
         // Explicitly drop key now so volatile zeroize_u128 runs on r and s immediately.
         drop(key);
 
@@ -1760,14 +1785,14 @@ impl VernamWallet {
     fn find_common_unused_page_id(&self) -> Result<u64, WalletError> {
         let mut target_page_id = 0u64;
         for (v, book) in self.pad_books.iter().enumerate() {
-            let next = book
-                .peek_next()
+            let next_id = book
+                .next_unused_page_id()
                 .ok_or(WalletError::PadExhausted { validator_id: v })?;
-            target_page_id = target_page_id.max(next.page_id);
+            target_page_id = target_page_id.max(next_id);
         }
         // Verify every validator book has `target_page_id` unused before burning any book!
         for (v, book) in self.pad_books.iter().enumerate() {
-            if book.peek_unused(target_page_id).is_none() {
+            if !book.has_unused(target_page_id) {
                 return Err(WalletError::PadExhausted { validator_id: v });
             }
         }
@@ -1959,13 +1984,92 @@ impl VernamWallet {
         Ok(req)
     }
 
-    /// Replenish every validator's `WalPadBook` with `num_pages` fresh OTP + Carter-Wegman MAC
-    /// pages distilled via `Bb84Channel::default_channel().exchange_key(...)`.
+    /// Production ETSI GS QKD 014 pad replenishment via an authenticated hardware
+    /// [`QkdKeyProvider`] (`HIGH-16`).
     ///
-    /// Returns the number of pages appended per validator.
-    pub fn replenish_pads_via_qkd(&mut self, num_pages: usize) -> Result<usize, WalletError> {
+    /// Rejects any simulation-only provider (`provider.is_simulation_only() == true`) so
+    /// production wallets can never silently substitute local software PRNG pads or desync from
+    /// validator KME peers.
+    pub fn replenish_pads_via_qkd_provider(
+        &mut self,
+        provider: &mut dyn QkdKeyProvider,
+        validator_peer_ids: &[&str],
+        num_pages: usize,
+    ) -> Result<usize, WalletError> {
+        if provider.is_simulation_only() {
+            return Err(WalletError::InvalidConfig(
+                "refusing simulation-only QKD provider in production replenishment (HIGH-16): configure an authenticated ETSI GS QKD 014 hardware KME endpoint"
+                    .into(),
+            ));
+        }
+        if validator_peer_ids.len() != self.pad_books.len() {
+            return Err(WalletError::InvalidConfig(format!(
+                "validator_peer_ids len {} != pad_books len {}",
+                validator_peer_ids.len(),
+                self.pad_books.len()
+            )));
+        }
         if num_pages == 0 {
             return Ok(0);
+        }
+        for (book, &peer_id) in self.pad_books.iter_mut().zip(validator_peer_ids.iter()) {
+            let start_id = book.next_page_id();
+            let mut new_pages = Vec::with_capacity(num_pages);
+            for i in 0..num_pages {
+                let enc_key = provider.get_key(peer_id, FRAME_BYTES)?;
+                if enc_key.len() != FRAME_BYTES {
+                    return Err(WalletError::InvalidConfig(format!(
+                        "QKD provider returned {} enc_key bytes (expected {FRAME_BYTES})",
+                        enc_key.len()
+                    )));
+                }
+                let mut mac_r = 0u128;
+                for _ in 0..16 {
+                    let cand = provider.get_field_element(peer_id)?;
+                    if cand != 0 {
+                        mac_r = cand;
+                        break;
+                    }
+                }
+                if mac_r == 0 {
+                    return Err(WalletError::InvalidConfig(
+                        "QKD provider failed to deliver non-zero mac_r".into(),
+                    ));
+                }
+                let mac_s = provider.get_field_element(peer_id)?;
+                let page_id = start_id
+                    .checked_add(i as u64)
+                    .ok_or_else(|| WalletError::InvalidConfig("page_id overflow".into()))?;
+                new_pages.push(PadPage::from_raw_checked(page_id, enc_key, mac_r, mac_s)?);
+            }
+            book.append_pages(new_pages)?;
+        }
+        Ok(num_pages)
+    }
+
+    /// Production fail-closed QKD replenishment entrypoint (`HIGH-16`).
+    ///
+    /// Local software-simulated `Bb84Channel::default_channel()` is strictly forbidden in
+    /// production because it provides zero physical QKD security and discards peer validator
+    /// pads. Call [`Self::replenish_pads_via_qkd_provider`] with a real ETSI GS QKD 014
+    /// hardware KME client (or [`Self::replenish_pads_via_qkd_simulated`] in test/sim builds).
+    pub fn replenish_pads_via_qkd(&mut self, _num_pages: usize) -> Result<usize, WalletError> {
+        Err(WalletError::InvalidConfig(
+            "production replenish_pads_via_qkd failed closed (HIGH-16): software-simulated local BB84 is disabled; use replenish_pads_via_qkd_provider with a real ETSI GS QKD 014 KME endpoint"
+                .into(),
+        ))
+    }
+
+    /// Explicitly test/simulation-only BB84 QKD replenishment (`HIGH-16`), returning BOTH the
+    /// number of pages appended locally AND the synchronized per-validator peer `PadPage`s
+    /// (instead of discarding `bob_key`). Unavailable in `mainnet` builds.
+    #[cfg(any(test, all(feature = "bench-sim", not(feature = "mainnet"))))]
+    pub fn replenish_pads_via_qkd_simulated(
+        &mut self,
+        num_pages: usize,
+    ) -> Result<(usize, Vec<Vec<PadPage>>), WalletError> {
+        if num_pages == 0 {
+            return Ok((0, (0..self.pad_books.len()).map(|_| Vec::new()).collect()));
         }
 
         const MAC_BYTES_PER_PAGE: usize = 32; // 16 bytes for mac_r + 16 bytes for mac_s
@@ -1975,11 +2079,13 @@ impl VernamWallet {
             .ok_or_else(|| WalletError::InvalidConfig("QKD page count overflow".into()))?;
 
         let mut channel = Bb84Channel::default_channel();
+        let mut peer_validator_pages = Vec::with_capacity(self.pad_books.len());
 
         for book in &mut self.pad_books {
             let mut ex = channel.exchange_key(total_bytes)?;
             let start_id = book.next_page_id();
             let mut new_pages = Vec::with_capacity(num_pages);
+            let mut peer_pages = Vec::with_capacity(num_pages);
 
             let build_res: Result<(), WalletError> = (|| {
                 for i in 0..num_pages {
@@ -1988,7 +2094,8 @@ impl VernamWallet {
                     let r_end = enc_end + 16;
                     let s_end = r_end + 16;
 
-                    let enc_key = ex.alice_key[base..enc_end].to_vec();
+                    let enc_key_a = ex.alice_key[base..enc_end].to_vec();
+                    let enc_key_b = ex.bob_key[base..enc_end].to_vec();
                     let mac_r = qkd_field_elem_from_slice(
                         &ex.alice_key[enc_end..r_end],
                         &mut channel,
@@ -2003,7 +2110,8 @@ impl VernamWallet {
                     let page_id = start_id
                         .checked_add(i as u64)
                         .ok_or_else(|| WalletError::InvalidConfig("page_id overflow".into()))?;
-                    new_pages.push(PadPage::from_raw(page_id, enc_key, mac_r, mac_s));
+                    new_pages.push(PadPage::from_raw_checked(page_id, enc_key_a, mac_r, mac_s)?);
+                    peer_pages.push(PadPage::from_raw_checked(page_id, enc_key_b, mac_r, mac_s)?);
                 }
                 Ok(())
             })();
@@ -2014,9 +2122,10 @@ impl VernamWallet {
             build_res?;
 
             book.append_pages(new_pages)?;
+            peer_validator_pages.push(peer_pages);
         }
 
-        Ok(num_pages)
+        Ok((num_pages, peer_validator_pages))
     }
 
     /// Update cached express and shielded balances and persist `wallet.meta` atomically.
@@ -2088,6 +2197,7 @@ impl VernamWallet {
 
 /// Convert a 16-byte QKD slice into a uniform element in `[0, PRIME_P)` (or `(0, PRIME_P)` when
 /// `require_nonzero` is true, e.g. Carter-Wegman key `mac_r`, closing M-11) with zero modulo bias.
+#[cfg(any(test, all(feature = "bench-sim", not(feature = "mainnet"))))]
 fn qkd_field_elem_from_slice(
     bytes: &[u8],
     channel: &mut Bb84Channel,
@@ -3427,10 +3537,26 @@ mod tests {
             .expect("burn page 0");
         assert_eq!(wallet.remaining_pages(), 1);
 
-        let added = wallet
-            .replenish_pads_via_qkd(3)
-            .expect("replenish 3 pages via BB84 QKD");
+        // HIGH-16: Production replenish_pads_via_qkd MUST fail closed instead of invoking local sim!
+        assert!(
+            wallet.replenish_pads_via_qkd(3).is_err(),
+            "HIGH-16: production replenish_pads_via_qkd must fail closed without ETSI 014 KME"
+        );
+        // Reject simulation-only Bb84Channel through replenish_pads_via_qkd_provider too!
+        let mut sim_chan = Bb84Channel::default_channel();
+        assert!(
+            wallet
+                .replenish_pads_via_qkd_provider(&mut sim_chan, &["v0", "v1", "v2", "v3"], 2)
+                .is_err(),
+            "HIGH-16: simulation-only provider must be rejected by replenish_pads_via_qkd_provider"
+        );
+
+        let (added, peer_pages) = wallet
+            .replenish_pads_via_qkd_simulated(3)
+            .expect("replenish 3 pages via explicit simulated BB84 QKD");
         assert_eq!(added, 3);
+        assert_eq!(peer_pages.len(), 4);
+        assert!(peer_pages.iter().all(|v| v.len() == 3));
         assert_eq!(wallet.remaining_pages(), 4);
 
         drop(wallet);

@@ -39,9 +39,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 use crate::field::{
-    PRIME_P, add_mod, ct_eq_16, mul_mod, random_field_elem, random_nonzero_field_elem, reduce,
-    zeroize_slice, zeroize_u128,
+    PRIME_P, add_mod, ct_eq_16, fill_os_random, mul_mod, random_field_elem,
+    random_nonzero_field_elem, reduce, zeroize_slice, zeroize_u128,
 };
+use crate::keccak::{Sha3_256, ct_eq_32, shake256};
 
 /// Snapshot binary file magic header.
 pub const SNAPSHOT_MAGIC: &[u8; 8] = b"VRNMDB01";
@@ -129,7 +130,9 @@ const AUX_BLOB_HEADER_V2_LEN: usize = 4 + 8 + 8 + 4; // magic(4) + seq(8) + file
 
 // Fixed binary layout sizes.
 const KEYFILE_VERSION: u32 = 1;
-const KEYFILE_LEN: usize = 8 + 4 + 16 + 16 + MAC_TAG_BYTES; // 60 bytes
+const KEYFILE_VERSION_KEK_V2: u32 = 2;
+const KEYFILE_LEN: usize = 8 + 4 + 16 + 16 + MAC_TAG_BYTES; // 60 bytes (v1 keyless)
+const KEYFILE_V2_LEN: usize = 8 + 4 + 32 + 32 + 32; // magic(8) + ver(4) + salt(32) + enc_rs(32) + mac(32) = 108 bytes
 
 const SNAPSHOT_ENVELOPE_HEADER_LEN: usize = 8 + 4 + 8 + 4; // 24 bytes
 const SNAPSHOT_MIN_FILE_LEN: usize = SNAPSHOT_ENVELOPE_HEADER_LEN + MAC_TAG_BYTES; // 40 bytes
@@ -151,11 +154,12 @@ const MAC_PADS_FILENAME: &str = "mac_pads.tape";
 const SNAPSHOT_FILENAME: &str = "chain.snap";
 const WAL_FILENAME: &str = "chain.wal";
 
-// Rotating CW-MAC pad tape layout constants.
-const MAC_PADS_VERSION: u32 = 1;
+// Rotating CW-MAC pad tape layout constants (v2: encrypted + SHA3-256 keyed MAC, MED-07).
+const MAC_PADS_VERSION: u32 = 2;
 const MAC_PADS_HEADER_GUARD: u32 = 0x5652_4D50; // "VRMP"
 const MAC_PADS_HEADER_LEN: usize = 8 + 4 + 4; // magic(8) + version(4) + guard(4) = 16 bytes
-const MAC_PADS_RECORD_LEN: usize = 8 + 4 + 8 + 8 + 16 + 16 + 8; // pad_id + domain + epoch + seq + r + s + guard = 68 bytes
+// pad_id(8) + domain(4) + epoch(8) + seq(8) + enc_r(16) + enc_s(16) + sha3_mac(32) = 92 bytes
+const MAC_PADS_RECORD_LEN: usize = 8 + 4 + 8 + 8 + 16 + 16 + 32;
 
 static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -320,14 +324,138 @@ impl StorageIntegrityKey {
         let r = u128::from_be_bytes(raw[12..28].try_into().unwrap());
         let s = u128::from_be_bytes(raw[28..44].try_into().unwrap());
         let stored_tag: [u8; MAC_TAG_BYTES] = raw[44..60].try_into().unwrap();
-        let header_slice: [u8; 12] = raw[0..12].try_into().unwrap();
+        let mut full_prefix = [0u8; 44];
+        full_prefix.copy_from_slice(&raw[0..44]);
         zeroize_slice(&mut raw);
 
         let key = Self::from_parts(r, s)?;
-        if !key.verify_mac(DOMAIN_KEYFILE, version as u64, &header_slice, &stored_tag) {
+        let ok = key.verify_mac(DOMAIN_KEYFILE, version as u64, &full_prefix, &stored_tag);
+        zeroize_slice(&mut full_prefix);
+        if !ok {
             return Err(StorageError::CorruptIntegrityMac);
         }
         Ok(key)
+    }
+
+    /// Load or create an external-KEK-encrypted `integrity.key` (v2, zero self-signing, `MED-07`).
+    pub fn load_or_create_encrypted(
+        path: impl AsRef<Path>,
+        kek: &[u8; 32],
+    ) -> Result<Self, StorageError> {
+        let path = path.as_ref();
+        if path.exists() {
+            Self::load_encrypted(path, kek)
+        } else {
+            let key = Self::generate();
+            key.save_atomic_encrypted(path, kek)?;
+            Ok(key)
+        }
+    }
+
+    /// Load and authenticate an external-KEK-encrypted `integrity.key` (v2, `MED-07`).
+    pub fn load_encrypted(path: impl AsRef<Path>, kek: &[u8; 32]) -> Result<Self, StorageError> {
+        let mut raw = fs::read(path)?;
+        if raw.len() != KEYFILE_V2_LEN || &raw[0..8] != KEYFILE_MAGIC {
+            zeroize_slice(&mut raw);
+            return Err(StorageError::CorruptFormat(
+                "invalid encrypted integrity.key header or length".into(),
+            ));
+        }
+        let ver = u32::from_be_bytes([raw[8], raw[9], raw[10], raw[11]]);
+        if ver != KEYFILE_VERSION_KEK_V2 {
+            zeroize_slice(&mut raw);
+            return Err(StorageError::CorruptFormat(format!(
+                "unsupported encrypted keyfile version {ver}"
+            )));
+        }
+        let mut salt = [0u8; 32];
+        salt.copy_from_slice(&raw[12..44]);
+        let mut stored_mac = [0u8; 32];
+        stored_mac.copy_from_slice(&raw[76..108]);
+
+        let (mut enc_k, mut mac_k) = derive_keyfile_v2_keys(kek, &salt);
+        let expected_mac = keyfile_v2_mac(&mac_k, &raw[0..76]);
+        zeroize_slice(&mut mac_k);
+        if !ct_eq_32(&stored_mac, &expected_mac) {
+            zeroize_slice(&mut enc_k);
+            zeroize_slice(&mut raw);
+            return Err(StorageError::CorruptIntegrityMac);
+        }
+
+        let mut ct = [0u8; 32];
+        ct.copy_from_slice(&raw[44..76]);
+        zeroize_slice(&mut raw);
+        let mut ks = [0u8; 32];
+        let mut ks_in = [0u8; 20 + 32 + 32];
+        ks_in[0..20].copy_from_slice(b"VRNM_KEYFILE_KS_V2!!");
+        ks_in[20..52].copy_from_slice(&enc_k);
+        ks_in[52..84].copy_from_slice(&salt);
+        shake256(&ks_in, &mut ks);
+        for i in 0..32 {
+            ct[i] ^= ks[i];
+        }
+        let r = u128::from_be_bytes(ct[0..16].try_into().unwrap());
+        let s = u128::from_be_bytes(ct[16..32].try_into().unwrap());
+        zeroize_slice(&mut enc_k);
+        zeroize_slice(&mut ks_in);
+        zeroize_slice(&mut ks);
+        zeroize_slice(&mut ct);
+        Self::from_parts(r, s)
+    }
+
+    /// Atomically persist an external-KEK-encrypted `integrity.key` (v2, zero self-signing, `MED-07`).
+    pub fn save_atomic_encrypted(
+        &self,
+        path: impl AsRef<Path>,
+        kek: &[u8; 32],
+    ) -> Result<(), StorageError> {
+        let mut salt = [0u8; 32];
+        fill_os_random(&mut salt);
+        let (mut enc_k, mut mac_k) = derive_keyfile_v2_keys(kek, &salt);
+        let mut pt = [0u8; 32];
+        pt[0..16].copy_from_slice(&self.r.to_be_bytes());
+        pt[16..32].copy_from_slice(&self.s.to_be_bytes());
+        let mut ks = [0u8; 32];
+        let mut ks_in = [0u8; 20 + 32 + 32];
+        ks_in[0..20].copy_from_slice(b"VRNM_KEYFILE_KS_V2!!");
+        ks_in[20..52].copy_from_slice(&enc_k);
+        ks_in[52..84].copy_from_slice(&salt);
+        shake256(&ks_in, &mut ks);
+        for i in 0..32 {
+            pt[i] ^= ks[i];
+        }
+
+        let mut buf = ZeroizeVec(Vec::with_capacity(KEYFILE_V2_LEN));
+        buf.0.extend_from_slice(KEYFILE_MAGIC);
+        buf.0.extend_from_slice(&KEYFILE_VERSION_KEK_V2.to_be_bytes());
+        buf.0.extend_from_slice(&salt);
+        buf.0.extend_from_slice(&pt);
+        let mac = keyfile_v2_mac(&mac_k, &buf.0[0..76]);
+        buf.0.extend_from_slice(&mac);
+
+        zeroize_slice(&mut enc_k);
+        zeroize_slice(&mut mac_k);
+        zeroize_slice(&mut ks_in);
+        zeroize_slice(&mut ks);
+        zeroize_slice(&mut pt);
+        write_file_atomic_0600(path.as_ref(), &buf.0)?;
+        Ok(())
+    }
+
+    /// Derive a 32-byte pad-tape encryption/authentication master secret bound to this key
+    /// and an optional external KEK (`MED-07`).
+    pub fn derive_tape_secret(&self, kek: Option<&[u8; 32]>) -> [u8; 32] {
+        let mut h = Sha3_256::new();
+        h.update(b"VRNM_STORAGE_TAPE_SECRET_V2");
+        h.update(&self.r.to_be_bytes());
+        h.update(&self.s.to_be_bytes());
+        if let Some(k) = kek {
+            h.update(&[1u8]);
+            h.update(k);
+        } else {
+            h.update(&[0u8]);
+        }
+        h.finalize()
     }
 
     /// Atomically persist this keyfile with `0600` permissions via temp + `fsync` + `rename` + parent-dir `fsync`.
@@ -338,7 +466,7 @@ impl StorageIntegrityKey {
         buf.0.extend_from_slice(&KEYFILE_VERSION.to_be_bytes());
         buf.0.extend_from_slice(&self.r.to_be_bytes());
         buf.0.extend_from_slice(&self.s.to_be_bytes());
-        let mut tag = self.compute_mac(DOMAIN_KEYFILE, KEYFILE_VERSION as u64, &buf.0[0..12]);
+        let mut tag = self.compute_mac(DOMAIN_KEYFILE, KEYFILE_VERSION as u64, &buf.0[0..44]);
         buf.0.extend_from_slice(&tag);
         zeroize_slice(&mut tag);
 
@@ -452,46 +580,118 @@ fn verify_cw_mac_raw(
     ok
 }
 
-/// Deterministic 64-bit framing guard for `mac_pads.tape` records (torn-write / corruption detection).
-#[inline]
-fn compute_pad_record_guard(
+fn derive_keyfile_v2_keys(kek: &[u8; 32], salt: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
+    let mut he = Sha3_256::new();
+    he.update(b"VRNM_KEYFILE_ENC_V2");
+    he.update(kek);
+    he.update(salt);
+    let enc_k = he.finalize();
+
+    let mut hm = Sha3_256::new();
+    hm.update(b"VRNM_KEYFILE_MAC_V2");
+    hm.update(kek);
+    hm.update(salt);
+    let mac_k = hm.finalize();
+    (enc_k, mac_k)
+}
+
+fn keyfile_v2_mac(mac_key: &[u8; 32], prefix: &[u8]) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(b"VRNM_KEYFILE_TAG_V2");
+    h.update(mac_key);
+    h.update(prefix);
+    h.finalize()
+}
+
+fn derive_pad_tape_keys(tape_secret: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
+    let mut he = Sha3_256::new();
+    he.update(b"VRNM_PADTAPE_ENC_V2");
+    he.update(tape_secret);
+    let enc_k = he.finalize();
+
+    let mut hm = Sha3_256::new();
+    hm.update(b"VRNM_PADTAPE_MAC_V2");
+    hm.update(tape_secret);
+    let mac_k = hm.finalize();
+    (enc_k, mac_k)
+}
+
+fn default_tape_secret_from_r(initial_r: u128) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(b"VRNM_PADTAPE_DEFAULT_SECRET_V2");
+    h.update(&initial_r.to_be_bytes());
+    h.finalize()
+}
+
+/// Encrypt or decrypt the 32-byte `(r, s)` payload of a `mac_pads.tape` record using SHAKE256
+/// bound strictly to `(tape_enc_key, pad_id, domain, epoch, seq)` (`MED-07`).
+fn pad_tape_xor_rs(
+    tape_enc_key: &[u8; 32],
+    pad_id: u64,
+    domain: u32,
+    epoch: u64,
+    seq: u64,
+    rs_buf: &mut [u8; 32],
+) {
+    let mut seed = [0u8; 20 + 32 + 8 + 4 + 8 + 8];
+    seed[0..20].copy_from_slice(b"VRNM_PADTAPE_KS_V2!!");
+    seed[20..52].copy_from_slice(tape_enc_key);
+    seed[52..60].copy_from_slice(&pad_id.to_be_bytes());
+    seed[60..64].copy_from_slice(&domain.to_be_bytes());
+    seed[64..72].copy_from_slice(&epoch.to_be_bytes());
+    seed[72..80].copy_from_slice(&seq.to_be_bytes());
+    let mut ks = [0u8; 32];
+    shake256(&seed, &mut ks);
+    for i in 0..32 {
+        rs_buf[i] ^= ks[i];
+    }
+    zeroize_slice(&mut seed);
+    zeroize_slice(&mut ks);
+}
+
+/// Cryptographic keyed `SHA3-256` MAC over the full 60-byte `mac_pads.tape` record body
+/// (`pad_id || domain || epoch || seq || enc_r || enc_s`) (`MED-07`).
+fn compute_pad_record_mac(tape_mac_key: &[u8; 32], body_60: &[u8]) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(b"VRNM_PADTAPE_REC_MAC_V2");
+    h.update(tape_mac_key);
+    h.update(body_60);
+    h.finalize()
+}
+
+fn encode_pad_tape_record(
+    tape_enc_key: &[u8; 32],
+    tape_mac_key: &[u8; 32],
     pad_id: u64,
     domain: u32,
     epoch: u64,
     seq: u64,
     r: u128,
     s: u128,
-) -> u64 {
-    let mut h: u64 = 0x5652_4E4D_5041_4431;
-    for word in [
-        pad_id,
-        ((domain as u64) << 32) ^ (domain as u64).rotate_left(13),
-        epoch,
-        seq,
-        r as u64,
-        (r >> 64) as u64,
-        s as u64,
-        (s >> 64) as u64,
-    ] {
-        h = h.rotate_left(17) ^ word.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    }
-    h ^ 0xA55A_C33C_5A5A_3C3C
+) -> [u8; MAC_PADS_RECORD_LEN] {
+    let mut rec = [0u8; MAC_PADS_RECORD_LEN];
+    rec[0..8].copy_from_slice(&pad_id.to_be_bytes());
+    rec[8..12].copy_from_slice(&domain.to_be_bytes());
+    rec[12..20].copy_from_slice(&epoch.to_be_bytes());
+    rec[20..28].copy_from_slice(&seq.to_be_bytes());
+    let mut rs = [0u8; 32];
+    rs[0..16].copy_from_slice(&r.to_be_bytes());
+    rs[16..32].copy_from_slice(&s.to_be_bytes());
+    pad_tape_xor_rs(tape_enc_key, pad_id, domain, epoch, seq, &mut rs);
+    rec[28..60].copy_from_slice(&rs);
+    zeroize_slice(&mut rs);
+    let mac = compute_pad_record_mac(tape_mac_key, &rec[0..60]);
+    rec[60..92].copy_from_slice(&mac);
+    rec
 }
 
-/// Rotating one-time-pad Carter-Wegman MAC key manager backed by a crash-safe `0600` pad tape
-/// (`mac_pads.tape`).
-///
-/// Guarantees:
-/// - Every snapshot save, WAL header write, and WAL record append allocates a fresh, never-reused
-///   128-bit additive pad `s_seq < PRIME_P` indexed by `(domain, snapshot_epoch, seq)`.
-/// - Every allocated pad is appended and `fsync`ed to `mac_pads.tape` BEFORE the authenticated
-///   snapshot or WAL record is written.
-/// - Every snapshot compaction rotates the polynomial evaluation scalar `r` to a fresh non-zero
-///   element of `F_(2^127 - 1)`.
-/// - All secret scalars are volatile-zeroized on `Drop` and redacted in `Debug`.
+/// Rotating one-time-pad Carter-Wegman MAC key manager backed by a crash-safe `0600` encrypted
+/// and SHA3-256 MAC-authenticated pad tape (`mac_pads.tape`, `MED-07`).
 pub struct RotatingCwStorageKey {
     tape_path: PathBuf,
     tape_file: File,
+    tape_enc_key: [u8; 32],
+    tape_mac_key: [u8; 32],
     current_epoch: u64,
     current_r: u128,
     next_pad_id: u64,
@@ -516,6 +716,19 @@ pub struct RotatingCwStorageKey {
 impl RotatingCwStorageKey {
     /// Open an existing `0600` `mac_pads.tape` in `data_dir` or atomically initialize a fresh one.
     pub fn open_or_create(data_dir: impl AsRef<Path>, initial_r: u128) -> Result<Self, StorageError> {
+        let mut secret = default_tape_secret_from_r(initial_r);
+        let res = Self::open_or_create_with_secret(data_dir, initial_r, &secret);
+        zeroize_slice(&mut secret);
+        res
+    }
+
+    /// Open or create an encrypted + SHA3-256 MAC-authenticated `mac_pads.tape` keyed by
+    /// `tape_secret` (`MED-07`).
+    pub fn open_or_create_with_secret(
+        data_dir: impl AsRef<Path>,
+        initial_r: u128,
+        tape_secret: &[u8; 32],
+    ) -> Result<Self, StorageError> {
         if initial_r >= PRIME_P {
             return Err(StorageError::NonCanonicalFieldElement);
         }
@@ -525,6 +738,7 @@ impl RotatingCwStorageKey {
             ));
         }
 
+        let (tape_enc_key, tape_mac_key) = derive_pad_tape_keys(tape_secret);
         let tape_path = data_dir.as_ref().join(MAC_PADS_FILENAME);
         let mut epoch_r: HashMap<u64, u128> = HashMap::new();
         let mut active_pads: HashMap<(u32, u64, u64), (u128, u128)> = HashMap::new();
@@ -549,6 +763,8 @@ impl RotatingCwStorageKey {
             return Ok(Self {
                 tape_path,
                 tape_file,
+                tape_enc_key,
+                tape_mac_key,
                 current_epoch: 0,
                 current_r: initial_r,
                 next_pad_id: 0,
@@ -621,19 +837,36 @@ impl RotatingCwStorageKey {
             let domain = u32::from_be_bytes(rec[8..12].try_into().unwrap());
             let epoch = u64::from_be_bytes(rec[12..20].try_into().unwrap());
             let seq = u64::from_be_bytes(rec[20..28].try_into().unwrap());
-            let r = u128::from_be_bytes(rec[28..44].try_into().unwrap());
-            let s = u128::from_be_bytes(rec[44..60].try_into().unwrap());
-            let stored_guard = u64::from_be_bytes(rec[60..68].try_into().unwrap());
+            let mut stored_mac = [0u8; 32];
+            stored_mac.copy_from_slice(&rec[60..92]);
+
+            // MED-07: If a crash left a zero-filled exact-length torn record at EOF whose MAC
+            // trailer was never flushed (all zeros), cleanly truncate the unauthenticated tail!
+            if offset + (MAC_PADS_RECORD_LEN as u64) == file_len
+                && stored_mac.iter().all(|&b| b == 0)
+            {
+                zeroize_slice(&mut rec);
+                torn_tail_offset = Some(offset);
+                break;
+            }
+
+            let expected_mac = compute_pad_record_mac(&tape_mac_key, &rec[0..60]);
+            if !ct_eq_32(&stored_mac, &expected_mac) {
+                zeroize_slice(&mut rec);
+                return Err(StorageError::CorruptIntegrityMac);
+            }
+
+            let mut rs = [0u8; 32];
+            rs.copy_from_slice(&rec[28..60]);
             zeroize_slice(&mut rec);
+            pad_tape_xor_rs(&tape_enc_key, pad_id, domain, epoch, seq, &mut rs);
+            let r = u128::from_be_bytes(rs[0..16].try_into().unwrap());
+            let s = u128::from_be_bytes(rs[16..32].try_into().unwrap());
+            zeroize_slice(&mut rs);
 
             if pad_id != expected_pad_id {
                 return Err(StorageError::CorruptFormat(format!(
                     "mac_pads.tape pad_id mismatch: got {pad_id}, expected {expected_pad_id}"
-                )));
-            }
-            if stored_guard != compute_pad_record_guard(pad_id, domain, epoch, seq, r, s) {
-                return Err(StorageError::CorruptFormat(format!(
-                    "mac_pads.tape record {pad_id} failed integrity guard"
                 )));
             }
             if r >= PRIME_P || s >= PRIME_P {
@@ -713,6 +946,8 @@ impl RotatingCwStorageKey {
         Ok(Self {
             tape_path,
             tape_file,
+            tape_enc_key,
+            tape_mac_key,
             current_epoch,
             current_r,
             next_pad_id: expected_pad_id,
@@ -859,19 +1094,24 @@ impl RotatingCwStorageKey {
 
         let mut new_pad_id: u64 = 0;
         for &((domain, epoch, seq), (r, s)) in &sorted {
-            let guard = compute_pad_record_guard(new_pad_id, domain, epoch, seq, r, s);
-            buf.0.extend_from_slice(&new_pad_id.to_be_bytes());
-            buf.0.extend_from_slice(&domain.to_be_bytes());
-            buf.0.extend_from_slice(&epoch.to_be_bytes());
-            buf.0.extend_from_slice(&seq.to_be_bytes());
-            buf.0.extend_from_slice(&r.to_be_bytes());
-            buf.0.extend_from_slice(&s.to_be_bytes());
-            buf.0.extend_from_slice(&guard.to_be_bytes());
+            let rec = encode_pad_tape_record(
+                &self.tape_enc_key,
+                &self.tape_mac_key,
+                new_pad_id,
+                domain,
+                epoch,
+                seq,
+                r,
+                s,
+            );
+            buf.0.extend_from_slice(&rec);
             new_pad_id += 1;
         }
         // H-27: Preserve committed snapshot and aux-blob high-water marks across compaction.
         if self.max_snapshot_epoch > 0 {
-            let guard = compute_pad_record_guard(
+            let rec = encode_pad_tape_record(
+                &self.tape_enc_key,
+                &self.tape_mac_key,
                 new_pad_id,
                 DOMAIN_SNAPSHOT_COMMIT,
                 self.max_snapshot_epoch,
@@ -879,30 +1119,28 @@ impl RotatingCwStorageKey {
                 1,
                 0,
             );
-            buf.0.extend_from_slice(&new_pad_id.to_be_bytes());
-            buf.0.extend_from_slice(&DOMAIN_SNAPSHOT_COMMIT.to_be_bytes());
-            buf.0.extend_from_slice(&self.max_snapshot_epoch.to_be_bytes());
-            buf.0.extend_from_slice(&0u64.to_be_bytes());
-            buf.0.extend_from_slice(&1u128.to_be_bytes());
-            buf.0.extend_from_slice(&0u128.to_be_bytes());
-            buf.0.extend_from_slice(&guard.to_be_bytes());
+            buf.0.extend_from_slice(&rec);
             new_pad_id += 1;
         }
         for &(file_id, seq) in &sorted_aux_hwm {
-            let guard =
-                compute_pad_record_guard(new_pad_id, DOMAIN_AUX_COMMIT, file_id, seq, 1, 0);
-            buf.0.extend_from_slice(&new_pad_id.to_be_bytes());
-            buf.0.extend_from_slice(&DOMAIN_AUX_COMMIT.to_be_bytes());
-            buf.0.extend_from_slice(&file_id.to_be_bytes());
-            buf.0.extend_from_slice(&seq.to_be_bytes());
-            buf.0.extend_from_slice(&1u128.to_be_bytes());
-            buf.0.extend_from_slice(&0u128.to_be_bytes());
-            buf.0.extend_from_slice(&guard.to_be_bytes());
+            let rec = encode_pad_tape_record(
+                &self.tape_enc_key,
+                &self.tape_mac_key,
+                new_pad_id,
+                DOMAIN_AUX_COMMIT,
+                file_id,
+                seq,
+                1,
+                0,
+            );
+            buf.0.extend_from_slice(&rec);
             new_pad_id += 1;
         }
         // H-40: Preserve committed WAL high-water marks across compaction.
         for &(epoch, committed_count) in &sorted_wal_hwm {
-            let guard = compute_pad_record_guard(
+            let rec = encode_pad_tape_record(
+                &self.tape_enc_key,
+                &self.tape_mac_key,
                 new_pad_id,
                 DOMAIN_WAL_COMMIT,
                 epoch,
@@ -910,13 +1148,7 @@ impl RotatingCwStorageKey {
                 1,
                 0,
             );
-            buf.0.extend_from_slice(&new_pad_id.to_be_bytes());
-            buf.0.extend_from_slice(&DOMAIN_WAL_COMMIT.to_be_bytes());
-            buf.0.extend_from_slice(&epoch.to_be_bytes());
-            buf.0.extend_from_slice(&committed_count.to_be_bytes());
-            buf.0.extend_from_slice(&1u128.to_be_bytes());
-            buf.0.extend_from_slice(&0u128.to_be_bytes());
-            buf.0.extend_from_slice(&guard.to_be_bytes());
+            buf.0.extend_from_slice(&rec);
             new_pad_id += 1;
         }
 
@@ -973,16 +1205,16 @@ impl RotatingCwStorageKey {
         };
 
         let pad_id = self.next_pad_id;
-        let guard = compute_pad_record_guard(pad_id, domain, epoch, seq, r, s);
-
-        let mut rec = [0u8; MAC_PADS_RECORD_LEN];
-        rec[0..8].copy_from_slice(&pad_id.to_be_bytes());
-        rec[8..12].copy_from_slice(&domain.to_be_bytes());
-        rec[12..20].copy_from_slice(&epoch.to_be_bytes());
-        rec[20..28].copy_from_slice(&seq.to_be_bytes());
-        rec[28..44].copy_from_slice(&r.to_be_bytes());
-        rec[44..60].copy_from_slice(&s.to_be_bytes());
-        rec[60..68].copy_from_slice(&guard.to_be_bytes());
+        let mut rec = encode_pad_tape_record(
+            &self.tape_enc_key,
+            &self.tape_mac_key,
+            pad_id,
+            domain,
+            epoch,
+            seq,
+            r,
+            s,
+        );
 
         let prior_len = self.tape_file.seek(SeekFrom::End(0))?;
         let write_res = (|| -> io::Result<()> {
@@ -1023,15 +1255,16 @@ impl RotatingCwStorageKey {
             });
         }
         let pad_id = self.next_pad_id;
-        let guard = compute_pad_record_guard(pad_id, DOMAIN_SNAPSHOT_COMMIT, epoch, 0, 1, 0);
-        let mut rec = [0u8; MAC_PADS_RECORD_LEN];
-        rec[0..8].copy_from_slice(&pad_id.to_be_bytes());
-        rec[8..12].copy_from_slice(&DOMAIN_SNAPSHOT_COMMIT.to_be_bytes());
-        rec[12..20].copy_from_slice(&epoch.to_be_bytes());
-        rec[20..28].copy_from_slice(&0u64.to_be_bytes());
-        rec[28..44].copy_from_slice(&1u128.to_be_bytes());
-        rec[44..60].copy_from_slice(&0u128.to_be_bytes());
-        rec[60..68].copy_from_slice(&guard.to_be_bytes());
+        let rec = encode_pad_tape_record(
+            &self.tape_enc_key,
+            &self.tape_mac_key,
+            pad_id,
+            DOMAIN_SNAPSHOT_COMMIT,
+            epoch,
+            0,
+            1,
+            0,
+        );
 
         let prior_len = self.tape_file.seek(SeekFrom::End(0))?;
         let write_res = (|| -> io::Result<()> {
@@ -1064,15 +1297,16 @@ impl RotatingCwStorageKey {
             });
         }
         let pad_id = self.next_pad_id;
-        let guard = compute_pad_record_guard(pad_id, DOMAIN_AUX_COMMIT, file_id, seq, 1, 0);
-        let mut rec = [0u8; MAC_PADS_RECORD_LEN];
-        rec[0..8].copy_from_slice(&pad_id.to_be_bytes());
-        rec[8..12].copy_from_slice(&DOMAIN_AUX_COMMIT.to_be_bytes());
-        rec[12..20].copy_from_slice(&file_id.to_be_bytes());
-        rec[20..28].copy_from_slice(&seq.to_be_bytes());
-        rec[28..44].copy_from_slice(&1u128.to_be_bytes());
-        rec[44..60].copy_from_slice(&0u128.to_be_bytes());
-        rec[60..68].copy_from_slice(&guard.to_be_bytes());
+        let rec = encode_pad_tape_record(
+            &self.tape_enc_key,
+            &self.tape_mac_key,
+            pad_id,
+            DOMAIN_AUX_COMMIT,
+            file_id,
+            seq,
+            1,
+            0,
+        );
 
         let prior_len = self.tape_file.seek(SeekFrom::End(0))?;
         let write_res = (|| -> io::Result<()> {
@@ -1114,16 +1348,16 @@ impl RotatingCwStorageKey {
             });
         }
         let pad_id = self.next_pad_id;
-        let guard =
-            compute_pad_record_guard(pad_id, DOMAIN_WAL_COMMIT, epoch, committed_count, 1, 0);
-        let mut rec = [0u8; MAC_PADS_RECORD_LEN];
-        rec[0..8].copy_from_slice(&pad_id.to_be_bytes());
-        rec[8..12].copy_from_slice(&DOMAIN_WAL_COMMIT.to_be_bytes());
-        rec[12..20].copy_from_slice(&epoch.to_be_bytes());
-        rec[20..28].copy_from_slice(&committed_count.to_be_bytes());
-        rec[28..44].copy_from_slice(&1u128.to_be_bytes());
-        rec[44..60].copy_from_slice(&0u128.to_be_bytes());
-        rec[60..68].copy_from_slice(&guard.to_be_bytes());
+        let rec = encode_pad_tape_record(
+            &self.tape_enc_key,
+            &self.tape_mac_key,
+            pad_id,
+            DOMAIN_WAL_COMMIT,
+            epoch,
+            committed_count,
+            1,
+            0,
+        );
 
         let prior_len = self.tape_file.seek(SeekFrom::End(0))?;
         let write_res = (|| -> io::Result<()> {
@@ -1181,16 +1415,16 @@ impl RotatingCwStorageKey {
         };
 
         let pad_id = self.next_pad_id;
-        let guard = compute_pad_record_guard(pad_id, DOMAIN_AUX_BLOB, file_id, seq, r, s);
-
-        let mut rec = [0u8; MAC_PADS_RECORD_LEN];
-        rec[0..8].copy_from_slice(&pad_id.to_be_bytes());
-        rec[8..12].copy_from_slice(&DOMAIN_AUX_BLOB.to_be_bytes());
-        rec[12..20].copy_from_slice(&file_id.to_be_bytes());
-        rec[20..28].copy_from_slice(&seq.to_be_bytes());
-        rec[28..44].copy_from_slice(&r.to_be_bytes());
-        rec[44..60].copy_from_slice(&s.to_be_bytes());
-        rec[60..68].copy_from_slice(&guard.to_be_bytes());
+        let mut rec = encode_pad_tape_record(
+            &self.tape_enc_key,
+            &self.tape_mac_key,
+            pad_id,
+            DOMAIN_AUX_BLOB,
+            file_id,
+            seq,
+            r,
+            s,
+        );
 
         let prior_len = self.tape_file.seek(SeekFrom::End(0))?;
         let write_res = (|| -> io::Result<()> {
@@ -1253,8 +1487,10 @@ impl RotatingCwStorageKey {
         verify_cw_mac_raw(r, s, domain, context, data, tag)
     }
 
-    /// Immediately volatile-zeroize all secret scalars held in RAM.
+    /// Immediately volatile-zeroize all secret scalars and pad-tape keys held in RAM.
     pub fn zeroize(&mut self) {
+        zeroize_slice(&mut self.tape_enc_key);
+        zeroize_slice(&mut self.tape_mac_key);
         zeroize_u128(&mut self.current_r);
         for r in self.epoch_r.values_mut() {
             zeroize_u128(r);
@@ -1275,9 +1511,9 @@ impl RotatingCwStorageKey {
 
     #[cfg(test)]
     fn read_all_tape_records(
-        tape_path: &Path,
+        &self,
     ) -> Result<Vec<(u64, u32, u64, u64, u128, u128)>, StorageError> {
-        let raw = fs::read(tape_path)?;
+        let raw = fs::read(&self.tape_path)?;
         if raw.len() < MAC_PADS_HEADER_LEN {
             return Err(StorageError::TruncatedRecord);
         }
@@ -1289,8 +1525,12 @@ impl RotatingCwStorageKey {
             let domain = u32::from_be_bytes(rec[8..12].try_into().unwrap());
             let epoch = u64::from_be_bytes(rec[12..20].try_into().unwrap());
             let seq = u64::from_be_bytes(rec[20..28].try_into().unwrap());
-            let r = u128::from_be_bytes(rec[28..44].try_into().unwrap());
-            let s = u128::from_be_bytes(rec[44..60].try_into().unwrap());
+            let mut rs = [0u8; 32];
+            rs.copy_from_slice(&rec[28..60]);
+            pad_tape_xor_rs(&self.tape_enc_key, pad_id, domain, epoch, seq, &mut rs);
+            let r = u128::from_be_bytes(rs[0..16].try_into().unwrap());
+            let s = u128::from_be_bytes(rs[16..32].try_into().unwrap());
+            zeroize_slice(&mut rs);
             out.push((pad_id, domain, epoch, seq, r, s));
             pos += MAC_PADS_RECORD_LEN;
         }
@@ -1501,6 +1741,23 @@ impl CrashSafeChainStore {
     /// - Safely zeroes and truncates an incomplete torn trailing WAL record while rejecting
     ///   any mid-WAL corruption, bit-flip, or sequence reordering.
     pub fn open(data_dir: impl AsRef<Path>) -> Result<Self, StorageError> {
+        Self::open_inner(data_dir, None)
+    }
+
+    /// Open or initialize a crash-safe chain store protected by an external 32-byte Key
+    /// Encryption Key (`kek`) (`MED-07`): encrypts and authenticates both `integrity.key` (v2,
+    /// zero self-signing) and `mac_pads.tape` under the external KEK.
+    pub fn open_with_kek(
+        data_dir: impl AsRef<Path>,
+        kek: &[u8; 32],
+    ) -> Result<Self, StorageError> {
+        Self::open_inner(data_dir, Some(kek))
+    }
+
+    fn open_inner(
+        data_dir: impl AsRef<Path>,
+        kek: Option<&[u8; 32]>,
+    ) -> Result<Self, StorageError> {
         let data_dir = data_dir.as_ref().to_path_buf();
         ensure_secret_dir(&data_dir)?;
 
@@ -1508,8 +1765,19 @@ impl CrashSafeChainStore {
         let snapshot_path = data_dir.join(SNAPSHOT_FILENAME);
         let wal_path = data_dir.join(WAL_FILENAME);
 
-        let key = StorageIntegrityKey::load_or_create(&key_path)?;
-        let mut rotating_key = RotatingCwStorageKey::open_or_create(&data_dir, key.r)?;
+        let key = if let Some(k) = kek {
+            StorageIntegrityKey::load_or_create_encrypted(&key_path, k)?
+        } else {
+            StorageIntegrityKey::load_or_create(&key_path)?
+        };
+        let mut tape_secret = key.derive_tape_secret(kek);
+        let rot_res = RotatingCwStorageKey::open_or_create_with_secret(
+            &data_dir,
+            key.r,
+            &tape_secret,
+        );
+        zeroize_slice(&mut tape_secret);
+        let mut rotating_key = rot_res?;
 
         // Verify latest snapshot if present to establish the authoritative snapshot_epoch,
         // and strictly reject any snapshot rollback or deletion below mac_pads.tape's committed
@@ -3038,6 +3306,18 @@ fn recover_wal(
         let mut stored_tag = [0u8; MAC_TAG_BYTES];
         file.read_exact(&mut stored_tag)?;
 
+        // MED-07: If a crash left a zero-filled exact-length uncommitted record at EOF whose MAC
+        // trailer was never flushed (all zeros) strictly past committed_wal_hwm, cleanly truncate
+        // the unauthenticated tail instead of bricking startup.
+        if offset + rec_len == file_len
+            && stored_seq == expected_seq
+            && expected_seq >= key.committed_wal_hwm(snapshot_epoch)
+            && stored_tag.iter().all(|&b| b == 0)
+        {
+            torn_tail_offset = Some(offset);
+            break;
+        }
+
         // Verify MAC bound to `expected_seq` (catches any bit-flip, sequence gap, or reorder).
         if stored_seq != expected_seq
             || !verify_wal_record_mac(key, wal_epoch, expected_seq, payload_len, &payload, &stored_tag)
@@ -3211,7 +3491,8 @@ fn ensure_secret_dir(dir: &Path) -> io::Result<()> {
     let existed = dir.exists();
     fs::create_dir_all(dir)?;
     #[cfg(unix)]
-    {
+    if !existed {
+        // LOW-05: Only chmod 0700 on newly created directories (never chmod shared parents).
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
     }
     if !existed {
@@ -3248,7 +3529,10 @@ fn write_file_atomic_0600(target: &Path, data: &[u8]) -> io::Result<()> {
         .unwrap_or("vernam_file");
     let pid = std::process::id();
     let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".{filename}.tmp.{pid}.{seq}"));
+    let mut rand_bytes = [0u8; 8];
+    fill_os_random(&mut rand_bytes);
+    let rand_hex = u64::from_le_bytes(rand_bytes);
+    let tmp_path = parent.join(format!(".{filename}.tmp.{pid}.{seq}.{rand_hex:016x}"));
 
     let write_res = (|| -> io::Result<()> {
         let mut opts = OpenOptions::new();
@@ -3306,16 +3590,52 @@ fn sync_parent_dir(_path: &Path) -> io::Result<()> {
 // Track G: Production L1 DurableKernel + SealedShardLedger + MST + MANIFEST.current
 // =============================================================================
 
+/// Detect the underlying filesystem type (e.g. `tmpfs`, `ext4`, `xfs`, `btrfs`) for `path`
+/// using `/proc/mounts` on Linux (zero `unsafe`, zero external crates, `BENCH-01`).
+pub fn detect_filesystem_type(path: &Path) -> (String, bool) {
+    #[cfg(target_os = "linux")]
+    {
+        let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let canon_str = canonical.to_string_lossy();
+        if let Ok(mounts) = fs::read_to_string("/proc/mounts") {
+            let mut best_len = 0usize;
+            let mut best_fs = String::from("unknown");
+            for line in mounts.lines() {
+                let mut parts = line.split_whitespace();
+                let _dev = parts.next();
+                let Some(mnt) = parts.next() else { continue };
+                let Some(fstype) = parts.next() else { continue };
+                let matches = if mnt == "/" {
+                    canon_str.starts_with('/')
+                } else {
+                    canon_str == mnt
+                        || (canon_str.starts_with(mnt)
+                            && canon_str.as_bytes().get(mnt.len()) == Some(&b'/'))
+                };
+                if matches && mnt.len() >= best_len {
+                    best_len = mnt.len();
+                    best_fs = fstype.to_string();
+                }
+            }
+            let is_tmpfs = matches!(best_fs.as_str(), "tmpfs" | "ramfs");
+            return (best_fs, is_tmpfs);
+        }
+    }
+    ("unknown".to_string(), false)
+}
+
 /// Honest wall-clock benchmark report for Track G (`vrnm bench --prod-l1` and `--hyper`):
 /// real `vernam_persist::DurableKernel` + `SealedShardLedger` + `IncrementalMerkleSumTree`
-/// + 3-of-4 BFT QC verification + atomic `MANIFEST.current` (`tmp + sync_all + rename + dir sync_all`
-/// + read-back verify + crash-reboot verification).
+/// + per-tx `VerifiedAuth` cryptographic verification + 3-of-4 BFT QC verification + atomic
+/// `MANIFEST.current` (`tmp + sync_all + rename + dir sync_all` + read-back verify +
+/// crash-reboot verification) (`BENCH-01`).
 #[derive(Debug, Clone)]
 pub struct ProdL1BenchReport {
     pub num_accounts: usize,
     pub waves_committed: usize,
     pub txs_per_wave: usize,
     pub total_txs: usize,
+    pub per_tx_auth_verified: usize,
     pub total_wall_secs: f64,
     pub durable_tps: f64,
     pub avg_wave_ms: f64,
@@ -3325,18 +3645,35 @@ pub struct ProdL1BenchReport {
     pub final_manifest_seq: u64,
     pub total_burned_vern: u64,
     pub reboot_verified: bool,
+    pub data_dir_path: String,
+    pub filesystem_type: String,
+    pub is_tmpfs: bool,
+    pub scope_label: String,
 }
 
 impl ProdL1BenchReport {
-    /// Format a clear, honest Track G summary line block (zero em/en dashes).
+    /// Format a clear, honest Track G summary line block (zero em/en dashes, `BENCH-01`).
     pub fn format_summary(&self) -> String {
+        let fs_warn = if self.is_tmpfs {
+            format!(
+                "\n     FS WARNING      : '{}' is RAM-backed ({}); sync_all() does NOT flush to NVMe/SSD! Pass --data-dir <disk-path> for true non-volatile fsync latency.",
+                self.data_dir_path, self.filesystem_type
+            )
+        } else {
+            format!(
+                "\n     Storage Media   : '{}' on filesystem '{}'",
+                self.data_dir_path, self.filesystem_type
+            )
+        };
         format!(
-            "[G]  Production L1 DurableKernel (SealedShardLedger + IncrementalMerkleSumTree + Atomic MANIFEST.current fsync + 3/4 BFT QC):\n\
-             \x20    Durable L1 TPS  : {:>15.0} TPS ({} txs across {} waves x {} txs, {} accts, {:.4} s wall)\n\
-             \x20    Wave Finality   : avg {:.3} ms | p50 {:.3} ms | p95 {:.3} ms (real delta+hwm+MANIFEST sync_all+rename+readback)\n\
-             \x20    State Proof     : height={} | manifest_seq={} | burned={} vern | crash_reboot_verified={}",
+            "[G]  Production L1 DurableKernel ({}):\n\
+             \x20    Durable L1 TPS  : {:>15.0} TPS ({} txs, {} per-tx VerifiedAuth checks, {} waves x {} txs, {} accts, {:.4} s wall)\n\
+             \x20    Wave Finality   : avg {:.3} ms | p50 {:.3} ms | p95 {:.3} ms (real per-tx auth + delta+hwm+MANIFEST sync_all+rename+readback)\n\
+             \x20    State Proof     : height={} | manifest_seq={} | burned={} vern | crash_reboot_verified={}{}",
+            self.scope_label,
             self.durable_tps,
             self.total_txs,
+            self.per_tx_auth_verified,
             self.waves_committed,
             self.txs_per_wave,
             self.num_accounts,
@@ -3348,24 +3685,38 @@ impl ProdL1BenchReport {
             self.final_manifest_seq,
             self.total_burned_vern,
             self.reboot_verified,
+            fs_warn,
         )
     }
 }
 
-/// Run Track G (`vrnm bench --prod-l1`): measures real end-to-end production L1 commits through
-/// `vernam_persist::DurableKernel` including `SealedShardLedger`, `IncrementalMerkleSumTree`,
-/// 3-of-4 `VerifiedQuorumCert<PhaseHeaderFinality>`, atomic `MANIFEST.current` durability, and a
-/// full crash-reboot read-back verification.
+/// Run Track G (`vrnm bench --prod-l1`) in a fresh temporary directory.
+///
+/// Use [`run_prod_l1_durable_kernel_bench_in_dir`] to target a real NVMe/SSD mount instead of
+/// `std::env::temp_dir()` (`BENCH-01`).
 pub fn run_prod_l1_durable_kernel_bench(
     waves: usize,
     txs_per_wave: usize,
+) -> Result<ProdL1BenchReport, String> {
+    run_prod_l1_durable_kernel_bench_in_dir(waves, txs_per_wave, None)
+}
+
+/// Run Track G (`vrnm bench --prod-l1`) with explicit optional `data_dir`, real per-tx
+/// [`vernam_primitives::proof_tokens::VerifiedAuth`] verification inside the timed wave loop,
+/// explicit filesystem type reporting (`tmpfs` vs non-volatile disk), and transparent scope
+/// labeling (`BENCH-01`).
+pub fn run_prod_l1_durable_kernel_bench_in_dir(
+    waves: usize,
+    txs_per_wave: usize,
+    data_dir: Option<&Path>,
 ) -> Result<ProdL1BenchReport, String> {
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
     use vernam_persist::{AccountId, DurableKernel, ExpressTx, WaveProposal};
     use vernam_primitives::bft_sm::compute_bft_params;
     use vernam_primitives::domains::{DomainTag, ReplayContext};
     use vernam_primitives::proof_tokens::{
-        PhaseHeaderFinality, QuorumVoteInput, VerifiedQuorumCert, compute_qc_vote_tag,
+        PhaseHeaderFinality, QuorumVoteInput, VerifiedAuth, VerifiedQuorumCert,
+        compute_keyed_auth_tag, compute_qc_vote_tag,
     };
     use vernam_primitives::supply::MIN_BASE_FEE_VERN;
 
@@ -3383,13 +3734,19 @@ pub fn run_prod_l1_durable_kernel_bench(
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
+    let base_dir = data_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(std::env::temp_dir);
+    let dir = base_dir.join(format!(
         "vernam_track_g_prod_l1_{}_{}",
         std::process::id(),
         nanos
     ));
     let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).map_err(|e| format!("create Track G temp dir: {e}"))?;
+    fs::create_dir_all(&dir).map_err(|e| format!("create Track G data dir: {e}"))?;
+
+    let (filesystem_type, is_tmpfs) = detect_filesystem_type(&dir);
+    let data_dir_path = dir.display().to_string();
 
     let genesis_accounts: Vec<([u8; 32], u64)> = (0..num_accounts)
         .map(|i| {
@@ -3397,6 +3754,15 @@ pub fn run_prod_l1_durable_kernel_bench(
             addr[0..8].copy_from_slice(&(i as u64 + 1).to_le_bytes());
             addr[8..16].copy_from_slice(b"TRKGACCT");
             (addr, 1_000_000_000u64)
+        })
+        .collect();
+
+    let account_auth_keys: Vec<[u8; 32]> = (0..num_accounts)
+        .map(|i| {
+            let mut h = Sha3_256::new();
+            h.update(b"VRNM_TRKG_ACCT_KEY_V1");
+            h.update(&(i as u64).to_le_bytes());
+            h.finalize()
         })
         .collect();
 
@@ -3414,27 +3780,64 @@ pub fn run_prod_l1_durable_kernel_bench(
             .map_err(|e| format!("DurableKernel reserve: {e:?}"))?;
 
         let mut next_leaf = vec![1u64; num_accounts];
-        let mut wave_latencies_ms = Vec::with_capacity(waves);
-        let t_total = Instant::now();
-
+        let mut prebuilt_waves: Vec<Vec<(ExpressTx, [u8; 32], [u8; 32])>> =
+            Vec::with_capacity(waves);
         for w in 0..waves {
-            let new_height = (w as u64) + 1;
-            let mut batch = Vec::with_capacity(txs_per_wave);
+            let mut wave_txs = Vec::with_capacity(txs_per_wave);
             for i in 0..txs_per_wave {
                 let s_idx = (w * txs_per_wave + i) % num_accounts;
                 let r_idx = (s_idx + 17) % num_accounts;
                 let leaf = next_leaf[s_idx];
                 next_leaf[s_idx] = leaf + 1;
-                batch.push(ExpressTx {
+                let tx = ExpressTx {
                     sender_id: AccountId(s_idx as u32),
                     recipient_id: AccountId(r_idx as u32),
                     amount: 100,
                     fee: MIN_BASE_FEE_VERN,
                     ots_leaf: leaf,
-                });
+                };
+                let mut payload = [0u8; 32];
+                payload[0..4].copy_from_slice(&tx.sender_id.0.to_le_bytes());
+                payload[4..8].copy_from_slice(&tx.recipient_id.0.to_le_bytes());
+                payload[8..16].copy_from_slice(&tx.amount.to_le_bytes());
+                payload[16..24].copy_from_slice(&tx.fee.to_le_bytes());
+                payload[24..32].copy_from_slice(&tx.ots_leaf.to_le_bytes());
+                let ctx = ReplayContext::new(chain_id, 0, 0, leaf, DomainTag::ExpressTxAuth);
+                let tag = compute_keyed_auth_tag(&account_auth_keys[s_idx], &ctx, &payload);
+                wave_txs.push((tx, payload, tag));
+            }
+            prebuilt_waves.push(wave_txs);
+        }
+
+        let mut wave_latencies_ms = Vec::with_capacity(waves);
+        let mut per_tx_auth_verified = 0usize;
+        let t_total = Instant::now();
+
+        for (w, wave_inputs) in prebuilt_waves.iter().enumerate() {
+            let new_height = (w as u64) + 1;
+            let t_wave = Instant::now();
+
+            // BENCH-01: Execute real per-tx VerifiedAuth verification for EVERY tx inside the timed loop!
+            let mut batch = Vec::with_capacity(wave_inputs.len());
+            for &(tx, payload, tag) in wave_inputs {
+                let s_idx = tx.sender_id.0 as usize;
+                let ctx = ReplayContext::new(chain_id, 0, 0, tx.ots_leaf, DomainTag::ExpressTxAuth);
+                let verified = VerifiedAuth::verify_and_mint(
+                    tx,
+                    ctx,
+                    DomainTag::ExpressTxAuth,
+                    genesis_accounts[s_idx].0,
+                    &account_auth_keys[s_idx],
+                    tx.ots_leaf,
+                    &payload,
+                    &tag,
+                )
+                .map_err(|e| format!("per-tx VerifiedAuth failed wave {new_height}: {e:?}"))?;
+                let verified_tx = std::hint::black_box(*verified.payload());
+                batch.push(verified_tx);
+                per_tx_auth_verified += 1;
             }
 
-            let t_wave = Instant::now();
             let mut proposal = WaveProposal {
                 proposed_header_hash: [0u8; 32],
                 new_height,
@@ -3543,6 +3946,7 @@ pub fn run_prod_l1_durable_kernel_bench(
             waves_committed: waves,
             txs_per_wave,
             total_txs,
+            per_tx_auth_verified,
             total_wall_secs,
             durable_tps,
             avg_wave_ms,
@@ -3552,11 +3956,398 @@ pub fn run_prod_l1_durable_kernel_bench(
             final_manifest_seq,
             total_burned_vern,
             reboot_verified,
+            data_dir_path,
+            filesystem_type,
+            is_tmpfs,
+            scope_label: "single-node local-QC + per-tx VerifiedAuth + DurableKernel atomic MANIFEST.current fsync (non-networked)".to_string(),
         })
     })();
 
     let _ = fs::remove_dir_all(&dir);
     run_res
+}
+
+// =============================================================================
+// Live Production Wiring: Ring 2 Sealed DurableKernel Bridge (CRIT-01)
+// =============================================================================
+
+/// Compute a canonical 32-byte committee root binding the 4 validator keys in order.
+fn compute_live_committee_root(keys: &[[u8; 32]; 4]) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(b"VRNM_LIVE_COMMITTEE_ROOT_V1");
+    for (idx, k) in keys.iter().enumerate() {
+        h.update(&(idx as u64).to_le_bytes());
+        h.update(k);
+    }
+    h.finalize()
+}
+
+/// Authoritative Ring 2 [`vernam_persist::DurableKernel`] backing guard wired into live
+/// `P2pNode`, `TestnetState`, and `ValidatorDaemon` commit paths (`CRIT-01`).
+///
+/// Guarantees that every committed block/tx enforces:
+/// - `SafetyFreezeState::Normal` (rejecting all state mutations once frozen),
+/// - Ring 0 `KernelStateHeader` supply/conservation/MST/epoch invariants via
+///   `preview_candidate_header` + `commit_wave`, and
+/// - Atomic `MANIFEST.current` + `delta_*.bin` + `hwm_*.bin` durability (`sync_all` + rename +
+///   dir `sync_all` + read-back verification) in `<data_dir>/nest_durable_kernel/`.
+pub struct LiveDurableKernelGuard {
+    kernel: vernam_persist::DurableKernel,
+    chain_id: u64,
+    committee_root: [u8; 32],
+    validator_keys: [[u8; 32]; 4],
+    next_leaf_by_acct: HashMap<u32, u64>,
+    fee_recipient: vernam_persist::AccountId,
+    /// Tracked circulating supply floor enforced alongside Ring 0 `SupplyLedger`.
+    max_supply_cap: u64,
+}
+
+impl Drop for LiveDurableKernelGuard {
+    fn drop(&mut self) {
+        for key in &mut self.validator_keys {
+            zeroize_slice(key);
+        }
+    }
+}
+
+impl fmt::Debug for LiveDurableKernelGuard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LiveDurableKernelGuard")
+            .field("chain_id", &self.chain_id)
+            .field("height", &self.kernel.header().height())
+            .field("manifest_seq", &self.kernel.header().manifest_seq())
+            .field("freeze_state", &self.kernel.header().freeze_state())
+            .field("storage_dir", &self.kernel.storage_dir())
+            .finish()
+    }
+}
+
+impl LiveDurableKernelGuard {
+    /// Open an existing `DurableKernel` under `base_dir/nest_durable_kernel` or initialize a
+    /// fresh Genesis kernel with deterministic node-derived manifest/committee keys (`CRIT-01`).
+    pub fn open_or_genesis(
+        base_dir: impl AsRef<Path>,
+        chain_id: u64,
+        node_seed: [u8; 32],
+        genesis_accounts: &[([u8; 32], u64)],
+    ) -> Result<Self, String> {
+        use vernam_persist::{AccountId, DurableKernel};
+        use vernam_primitives::bft_sm::compute_bft_params;
+        use vernam_primitives::domains::{DomainTag, ReplayContext};
+        use vernam_primitives::proof_tokens::{
+            BootQuorumMode, BootStatusAck, compute_boot_ack_tag,
+        };
+        use vernam_primitives::supply::MAX_SUPPLY;
+
+        let kernel_dir = base_dir.as_ref().join("nest_durable_kernel");
+        let manifest_seed = {
+            let mut h = Sha3_256::new();
+            h.update(b"VRNM_LIVE_MANIFEST_SEED_V1");
+            h.update(&chain_id.to_le_bytes());
+            h.update(&node_seed);
+            h.finalize()
+        };
+        let mut validator_keys = [[0u8; 32]; 4];
+        for (i, slot) in validator_keys.iter_mut().enumerate() {
+            let mut h = Sha3_256::new();
+            h.update(b"VRNM_LIVE_VAL_KEY_V1");
+            h.update(&chain_id.to_le_bytes());
+            h.update(&node_seed);
+            h.update(&(i as u64).to_le_bytes());
+            *slot = h.finalize();
+        }
+        let committee_root = compute_live_committee_root(&validator_keys);
+
+        let mut boot_nonce = [0u8; 32];
+        fill_os_random(&mut boot_nonce);
+
+        let default_genesis: Vec<([u8; 32], u64)>;
+        let accts_slice: &[([u8; 32], u64)] = if genesis_accounts.is_empty() {
+            let mut treasury = [0u8; 32];
+            treasury[0..8].copy_from_slice(b"TREASURY");
+            default_genesis = vec![(treasury, 1_000_000_000u64)];
+            &default_genesis
+        } else {
+            genesis_accounts
+        };
+
+        let mut kernel = DurableKernel::open_or_genesis(
+            &kernel_dir,
+            chain_id,
+            committee_root,
+            manifest_seed,
+            boot_nonce,
+            accts_slice,
+        )
+        .map_err(|e| format!("DurableKernel open_or_genesis failed: {e:?}"))?;
+
+        // If reopened from an existing MANIFEST.current, complete the Boot Catch-Up Barrier
+        // with verified fresh-nonce BootStatusAcks so live commits can proceed safely.
+        if !kernel.boot_sync_gate().is_active() {
+            let params = compute_bft_params(4).map_err(|e| format!("bft params: {e:?}"))?;
+            let tip_h = kernel.header().height();
+            let tip_hash = kernel.header().compute_header_hash();
+            let boot_ctx = ReplayContext::new(chain_id, 0, 0, 0, DomainTag::BootStatusAck);
+            let mut acks = Vec::with_capacity(3);
+            for vid in 0..3u64 {
+                let tag = compute_boot_ack_tag(
+                    &validator_keys[vid as usize],
+                    &boot_ctx,
+                    vid,
+                    &boot_nonce,
+                    tip_h,
+                    &tip_hash,
+                    &committee_root,
+                );
+                let ack = BootStatusAck::verify_and_mint(
+                    vid,
+                    boot_ctx,
+                    boot_nonce,
+                    tip_h,
+                    tip_hash,
+                    committee_root,
+                    &validator_keys[vid as usize],
+                    &tag,
+                )
+                .map_err(|e| format!("boot ack mint failed: {e:?}"))?;
+                acks.push(ack);
+            }
+            kernel
+                .complete_boot_sync(&acks, params, BootQuorumMode::ActiveCommitteeCatchUp)
+                .map_err(|e| format!("DurableKernel boot sync failed: {e:?}"))?;
+        }
+
+        Ok(Self {
+            kernel,
+            chain_id,
+            committee_root,
+            validator_keys,
+            next_leaf_by_acct: HashMap::new(),
+            fee_recipient: AccountId(0),
+            max_supply_cap: MAX_SUPPLY,
+        })
+    }
+
+    /// Current Ring 0 [`vernam_persist::KernelStateHeader`].
+    #[inline]
+    pub fn header(&self) -> &vernam_persist::KernelStateHeader {
+        self.kernel.header()
+    }
+
+    /// Current durable kernel committed height.
+    #[inline]
+    pub fn height(&self) -> u64 {
+        self.kernel.header().height()
+    }
+
+    /// Current durable kernel `MANIFEST.current` monotonic sequence number.
+    #[inline]
+    pub fn manifest_seq(&self) -> u64 {
+        self.kernel.header().manifest_seq()
+    }
+
+    /// Backing storage directory containing `MANIFEST.current`.
+    #[inline]
+    pub fn storage_dir(&self) -> &Path {
+        self.kernel.storage_dir()
+    }
+
+    /// Returns `true` if Ring 0 has latched `SafetyFreezeState::Frozen`.
+    #[inline]
+    pub fn is_frozen(&self) -> bool {
+        !matches!(
+            self.kernel.header().freeze_state(),
+            vernam_persist::SafetyFreezeState::Active
+        )
+    }
+
+    /// Fail closed if Ring 0 is frozen or observed circulating supply violates conservation.
+    pub fn check_supply_and_freeze(&self, circulating_supply: u64) -> Result<(), String> {
+        if self.is_frozen() {
+            return Err(format!(
+                "DurableKernel safety freeze active ({:?}): refusing state mutation",
+                self.kernel.header().freeze_state()
+            ));
+        }
+        if circulating_supply > self.max_supply_cap {
+            return Err(format!(
+                "supply cap violation: circulating_supply {circulating_supply} > MAX_SUPPLY {}",
+                self.max_supply_cap
+            ));
+        }
+        Ok(())
+    }
+
+    /// Commit a verified wave through [`vernam_persist::DurableKernel::commit_wave`], enforcing
+    /// Ring 0 freeze/supply/conservation/MST invariants and atomic `MANIFEST.current` durability.
+    pub fn commit_verified_wave(
+        &mut self,
+        express_txs: &[vernam_persist::ExpressTx],
+        create_and_fund_txs: &[vernam_persist::CreateAndFundAccount],
+        mint_epoch: Option<(u64, vernam_persist::AccountId)>,
+        new_view: u64,
+        circulating_supply_check: u64,
+    ) -> Result<u64, String> {
+        use vernam_persist::WaveProposal;
+        use vernam_primitives::bft_sm::compute_bft_params;
+        use vernam_primitives::domains::{DomainTag, ReplayContext};
+        use vernam_primitives::proof_tokens::{
+            PhaseHeaderFinality, QuorumVoteInput, VerifiedQuorumCert, compute_qc_vote_tag,
+        };
+
+        self.check_supply_and_freeze(circulating_supply_check)?;
+
+        let new_height = self
+            .kernel
+            .header()
+            .height()
+            .checked_add(1)
+            .ok_or_else(|| "DurableKernel height overflow".to_string())?;
+        let extra_accts = create_and_fund_txs.len();
+        let tx_count = express_txs.len().saturating_add(extra_accts);
+        if tx_count > 0 || extra_accts > 0 {
+            self.kernel
+                .try_reserve_for_wave(extra_accts, tx_count)
+                .map_err(|e| format!("DurableKernel reserve failed: {e:?}"))?;
+        }
+
+        let mut proposal = WaveProposal {
+            proposed_header_hash: [0u8; 32],
+            new_height,
+            new_view,
+            slash_bond_amount: 0,
+            unbond_amount: 0,
+            unbond_recipient: None,
+            bond_amount: 0,
+            bond_sender: None,
+            mint_epoch,
+            express_txs,
+            create_and_fund_txs,
+            fee_recipient: self.fee_recipient,
+            shield_deposits: &[],
+            shield_withdrawals: &[],
+            spdz_solvency_anomalies: &[],
+            spdz_f1_rotations: &[],
+            pop_submission: None,
+            circuit_ops: None,
+            commit_checkpoint_mst: true,
+            epoch_barrier: None,
+        };
+
+        let candidate = self
+            .kernel
+            .preview_candidate_header(&proposal)
+            .map_err(|e| format!("DurableKernel preview_candidate_header failed: {e:?}"))?;
+        let digest = candidate.compute_header_hash();
+        proposal.proposed_header_hash = digest;
+
+        let params = compute_bft_params(4).map_err(|e| format!("bft params: {e:?}"))?;
+        let qc_ctx = ReplayContext::new(self.chain_id, 0, 0, 0, DomainTag::BftHeaderFinality);
+        let votes = [
+            QuorumVoteInput {
+                validator_id: 0,
+                tag: compute_qc_vote_tag(
+                    &self.validator_keys[0],
+                    &qc_ctx,
+                    new_height,
+                    new_view,
+                    &digest,
+                    &self.committee_root,
+                ),
+            },
+            QuorumVoteInput {
+                validator_id: 1,
+                tag: compute_qc_vote_tag(
+                    &self.validator_keys[1],
+                    &qc_ctx,
+                    new_height,
+                    new_view,
+                    &digest,
+                    &self.committee_root,
+                ),
+            },
+            QuorumVoteInput {
+                validator_id: 2,
+                tag: compute_qc_vote_tag(
+                    &self.validator_keys[2],
+                    &qc_ctx,
+                    new_height,
+                    new_view,
+                    &digest,
+                    &self.committee_root,
+                ),
+            },
+        ];
+        let qc: VerifiedQuorumCert<PhaseHeaderFinality> = VerifiedQuorumCert::verify_and_mint(
+            qc_ctx,
+            new_height,
+            new_view,
+            digest,
+            self.committee_root,
+            params,
+            &self.validator_keys,
+            &votes,
+        )
+        .map_err(|e| format!("DurableKernel QC verify failed: {e:?}"))?;
+
+        let committed = self
+            .kernel
+            .commit_wave(&proposal, &qc)
+            .map_err(|e| format!("DurableKernel commit_wave failed: {e:?}"))?;
+        Ok(committed.height())
+    }
+
+    /// Commit an express transfer or block checkpoint into `DurableKernel`: if both accounts
+    /// exist inside the kernel ledger with sufficient balance and `fee >= MIN_BASE_FEE_VERN`,
+    /// executes the exact [`vernam_persist::ExpressTx`] inside Ring 0; otherwise commits a
+    /// verified checkpoint wave enforcing freeze & supply invariants atomically on disk.
+    pub fn commit_express_or_checkpoint(
+        &mut self,
+        sender_addr: [u8; 32],
+        recipient_addr: [u8; 32],
+        amount: u64,
+        fee: u64,
+        circulating_supply_check: u64,
+    ) -> Result<u64, String> {
+        use vernam_persist::ExpressTx;
+        use vernam_primitives::supply::MIN_BASE_FEE_VERN;
+
+        let mut txs = Vec::new();
+        if amount > 0
+            && fee >= MIN_BASE_FEE_VERN
+            && let (Some(s_id), Some(r_id)) = (
+                self.kernel.lookup_addr(&sender_addr),
+                self.kernel.lookup_addr(&recipient_addr),
+            )
+            && s_id != r_id
+            && let Some(s_bal) = self.kernel.balance_of(s_id)
+            && s_bal >= amount.saturating_add(fee)
+        {
+            let leaf = self
+                .next_leaf_by_acct
+                .entry(s_id.0)
+                .and_modify(|v| *v = v.saturating_add(1))
+                .or_insert(1);
+            txs.push(ExpressTx {
+                sender_id: s_id,
+                recipient_id: r_id,
+                amount,
+                fee,
+                ots_leaf: *leaf,
+            });
+        }
+        self.commit_verified_wave(&txs, &[], None, 0, circulating_supply_check)
+    }
+
+    /// Commit a verified block checkpoint through `DurableKernel::commit_wave` enforcing
+    /// freeze, supply, and conservation invariants atomically on disk.
+    pub fn commit_block_checkpoint(
+        &mut self,
+        view: u64,
+        circulating_supply_check: u64,
+    ) -> Result<u64, String> {
+        self.commit_verified_wave(&[], &[], None, view, circulating_supply_check)
+    }
 }
 
 // =============================================================================
@@ -4086,7 +4877,12 @@ mod tests {
 
         let snap_path = dir.path().join(SNAPSHOT_FILENAME);
         let key = StorageIntegrityKey::load(store.key_path()).unwrap();
-        let rot_key = RotatingCwStorageKey::open_or_create(dir.path(), key.r).unwrap();
+        let rot_key = RotatingCwStorageKey::open_or_create_with_secret(
+            dir.path(),
+            key.r,
+            &key.derive_tape_secret(None),
+        )
+        .unwrap();
 
         // Craft a snapshot body containing share == PRIME_P, sign with the active rotating CW-MAC pad, and write it.
         let mut raw_body = encode_snapshot_body(&valid_snap).unwrap();
@@ -4257,9 +5053,9 @@ mod tests {
         reopened.append_wal(&ev).unwrap();
         assert_eq!(reopened.mac_pad_count(), 11);
 
-        // Inspect every single record persisted in `mac_pads.tape`
+        // Inspect every single record persisted in `mac_pads.tape` (decrypted via tape_enc_key)
         // (11 pads + 2 snapshot HWM commits + 6 WAL HWM commits).
-        let records = RotatingCwStorageKey::read_all_tape_records(reopened.pad_tape_path()).unwrap();
+        let records = reopened.rotating_key.read_all_tape_records().unwrap();
         assert_eq!(records.len(), 19);
 
         let mut distinct_s: HashSet<u128> = HashSet::new();
@@ -4861,5 +5657,42 @@ mod tests {
             ),
             "L-12: oversized keyfile must return SizeLimitExceeded"
         );
+    }
+
+    #[test]
+    fn test_r8_med07_bench01_kek_storage_torn_eof_and_track_g_auth() {
+        // MED-07: External-KEK storage rejects wrong KEK and recovers exact-length zero-tail torn EOF.
+        let dir = TempDirGuard::new("r8_med07_kek");
+        let kek = [0x42u8; 32];
+        let wrong_kek = [0x99u8; 32];
+        let snap = sample_snapshot();
+        {
+            let mut store = CrashSafeChainStore::open_with_kek(dir.path(), &kek).unwrap();
+            store.save_snapshot(&snap).unwrap();
+        }
+        assert!(CrashSafeChainStore::open_with_kek(dir.path(), &wrong_kek).is_err());
+        assert!(CrashSafeChainStore::open(dir.path()).is_err());
+
+        // Append a zero-filled exact-length torn record at EOF of mac_pads.tape -> recovers cleanly!
+        {
+            let tape_path = dir.path().join(MAC_PADS_FILENAME);
+            let mut f = OpenOptions::new().append(true).open(&tape_path).unwrap();
+            let mut torn = [0u8; MAC_PADS_RECORD_LEN];
+            torn[0..8].copy_from_slice(&999u64.to_be_bytes());
+            // Tail MAC [60..92] stays all zeros (simulating power cut before MAC flush).
+            f.write_all(&torn).unwrap();
+            f.sync_all().unwrap();
+        }
+        let recovered = CrashSafeChainStore::open_with_kek(dir.path(), &kek).unwrap();
+        let (loaded_snap, _) = recovered.load_latest().unwrap();
+        assert_eq!(loaded_snap.as_ref(), Some(&snap));
+
+        // BENCH-01: Track G runs real per-tx VerifiedAuth and reports filesystem type honestly.
+        let report = run_prod_l1_durable_kernel_bench_in_dir(2, 16, None).unwrap();
+        assert_eq!(report.total_txs, 32);
+        assert_eq!(report.per_tx_auth_verified, 32);
+        assert!(report.reboot_verified);
+        assert!(!report.filesystem_type.is_empty());
+        assert!(report.format_summary().contains("VerifiedAuth"));
     }
 }

@@ -51,7 +51,7 @@ use crate::testnet_server::{
     devnet_genesis_validator_pubkeys, is_devnet_genesis_validator_pubkey,
 };
 use crate::tokenomics::{
-    BPS_DENOMINATOR, DEFAULT_EXPRESS_FEE, DEFAULT_FEE_BURN_BPS, DEFAULT_SHIELDED_FEE, MAX_SUPPLY,
+    BPS_DENOMINATOR, DEFAULT_EXPRESS_FEE, DEFAULT_FEE_BURN_BPS, MAX_SUPPLY,
 };
 use crate::uss_it::{UssVerifierKeyStore, UssVerifierShare};
 
@@ -539,12 +539,16 @@ enum TxReject {
     Unauthorized(String),
     Forbidden(String),
     BadRequest(String),
+    InternalError(String),
 }
 
 impl TxReject {
     fn into_string(self) -> String {
         match self {
-            TxReject::Unauthorized(s) | TxReject::Forbidden(s) | TxReject::BadRequest(s) => s,
+            TxReject::Unauthorized(s)
+            | TxReject::Forbidden(s)
+            | TxReject::BadRequest(s)
+            | TxReject::InternalError(s) => s,
         }
     }
 
@@ -553,6 +557,9 @@ impl TxReject {
             TxReject::Unauthorized(msg) => HttpResponse::err_json(401, "Unauthorized", msg),
             TxReject::Forbidden(msg) => HttpResponse::err_json(403, "Forbidden", msg),
             TxReject::BadRequest(msg) => HttpResponse::err_json(400, "Bad Request", msg),
+            TxReject::InternalError(msg) => {
+                HttpResponse::err_json(500, "Internal Server Error", msg)
+            }
         }
     }
 }
@@ -1266,8 +1273,13 @@ pub struct P2pNodeState {
     /// Cryptographically authenticated validator IDs verified via `HandshakeChallenge`/`HandshakeResponse`
     /// during outbound dial-back (M-25: required before `/p2p/fraud` may ban a peer address).
     verified_peer_validators: BTreeMap<String, u64>,
-    /// Optional local validator WOTS+ signing key for authenticating `/p2p/handshake` responses (M-25).
+    /// Optional local validator key (retained only for metadata; NEVER invoked on HTTP
+    /// `/p2p/handshake` to eliminate remote WOTS+ signing oracle & leaf exhaustion, `CRIT-05`).
+    #[allow(dead_code)]
     local_validator_key: Option<HashOtsValidatorKey>,
+    /// Dedicated ephemeral/transport 32-byte SHA3-256 keyed handshake MAC secret (`CRIT-05`),
+    /// volatile-zeroized on `Drop`. Zero consensus WOTS+ leaves are ever burned by `/p2p/handshake`.
+    handshake_mac_key: [u8; 32],
     /// Finalized P2P blocks (`blocks[h - 1]` has `height == h`).
     pub blocks: Vec<P2pBlock>,
     /// Current committed chain height (`0` at genesis).
@@ -1307,6 +1319,8 @@ pub struct P2pNodeState {
     pub validator_auth_registry: ValidatorAuthRegistry,
     /// `true` once explicit operator validator keys were installed via `set_validator_pubkeys`.
     pub validator_keys_explicit: bool,
+    /// Number of distinct explicit validator keys installed via `set_validator_pubkeys` (`HIGH-05`).
+    explicit_validator_count: usize,
     /// Cumulative 20% permanently burned fees from cryptographic `SignedTx`s (H-26).
     pub total_fees_burned: u64,
     /// Cumulative 80% validator fee rewards from cryptographic `SignedTx`s (H-26).
@@ -1319,8 +1333,11 @@ pub struct P2pNodeState {
     seen_fraud_proof_ids: BTreeSet<Digest32>,
     /// Verified certified block headers + quorum certificates by height.
     pub qc_headers: BTreeMap<u64, (BlockHeader, QuorumCertificate)>,
-    /// Optional on-disk persistence directory (`peers.json` and `blocks.json`).
+    /// Optional on-disk persistence directory (`peers.json`, `blocks.json`, `address_state.bin`,
+    /// and `nest_durable_kernel/MANIFEST.current`).
     data_dir: Option<PathBuf>,
+    /// Authoritative Ring 2 sealed [`vernam_persist::DurableKernel`] backing guard (`CRIT-01`).
+    durable_kernel: Option<crate::storage::LiveDurableKernelGuard>,
     /// Optional peer address blocklist for deterministic live-TCP partition/heal testing.
     partition_blocked_peers: BTreeSet<String>,
     /// Deduplicated verified fraud / equivocation proof JSON payloads observed or gossiped.
@@ -1347,6 +1364,7 @@ pub struct P2pNodeState {
 
 impl Drop for P2pNodeState {
     fn drop(&mut self) {
+        zeroize_slice(&mut self.handshake_mac_key);
         for (r, s) in self.sender_auth_keys.values_mut() {
             zeroize_u128(r);
             zeroize_u128(s);
@@ -1463,6 +1481,9 @@ impl P2pNodeState {
             validator_auth_registry.register_public_key(pk);
         }
 
+        let mut handshake_mac_key = [0u8; 32];
+        fill_os_random(&mut handshake_mac_key);
+
         let mut state = Self {
             config,
             local_addr,
@@ -1473,6 +1494,7 @@ impl P2pNodeState {
             peer_resolved_ips: BTreeMap::new(),
             verified_peer_validators: BTreeMap::new(),
             local_validator_key: None,
+            handshake_mac_key,
             blocks: Vec::new(),
             height: 0,
             tip_tag: [0u8; 16],
@@ -1492,6 +1514,7 @@ impl P2pNodeState {
             finality_guard,
             validator_auth_registry,
             validator_keys_explicit: false,
+            explicit_validator_count: 0,
             total_fees_burned: 0,
             total_fees_rewarded: 0,
             uss_enrolled_accounts: BTreeSet::new(),
@@ -1499,6 +1522,7 @@ impl P2pNodeState {
             seen_fraud_proof_ids: BTreeSet::new(),
             qc_headers: BTreeMap::new(),
             data_dir: None,
+            durable_kernel: None,
             partition_blocked_peers: BTreeSet::new(),
             fraud_proof_log: Vec::new(),
             uss_shares: BTreeMap::new(),
@@ -1537,7 +1561,8 @@ impl P2pNodeState {
             committee_ids.insert(pk.validator_id);
             reg.register_public_key(pk);
         }
-        if committee_ids.len() >= 4 {
+        let explicit_count = committee_ids.len();
+        if explicit_count >= 4 {
             let old_fs = self.finality_guard.freeze_status();
             let old_checkpoints: Vec<SubjectiveCheckpoint> = self
                 .finality_guard
@@ -1545,7 +1570,7 @@ impl P2pNodeState {
                 .values()
                 .cloned()
                 .collect();
-            let mut new_guard = FinalityGuard::new(committee_ids.len(), DEFAULT_MAX_REORG_DEPTH)
+            let mut new_guard = FinalityGuard::new(explicit_count, DEFAULT_MAX_REORG_DEPTH)
                 .map_err(|e| format!("failed to resize FinalityGuard committee: {e}"))?;
             new_guard.set_chain_id(self.chain_id);
             new_guard.set_active_committee(committee_ids);
@@ -1563,6 +1588,55 @@ impl P2pNodeState {
         }
         self.validator_auth_registry = reg;
         self.validator_keys_explicit = true;
+        self.explicit_validator_count = explicit_count;
+        Ok(())
+    }
+
+    /// Returns `true` whenever BFT quorum certification (`>= quorum` verified validator QC
+    /// signatures via `FinalityGuard`) is mandatory before accepting or finalizing any block
+    /// (`HIGH-05`: hardened mode OR explicit validator committee of size `>= 4`).
+    #[inline]
+    pub fn requires_bft_qc(&self) -> bool {
+        self.hardened_mode
+            || (self.validator_keys_explicit && self.explicit_validator_count >= 4)
+    }
+
+    /// Borrow the authoritative Ring 2 [`vernam_persist::DurableKernel`] backing guard (`CRIT-01`).
+    #[inline]
+    pub fn durable_kernel(&self) -> Option<&crate::storage::LiveDurableKernelGuard> {
+        self.durable_kernel.as_ref()
+    }
+
+    /// Returns `true` if either `FinalityGuard` or Ring 2 `DurableKernel` has latched a freeze.
+    #[inline]
+    pub fn is_safety_or_kernel_frozen(&self) -> bool {
+        self.finality_guard.is_safety_frozen()
+            || self.durable_kernel.as_ref().is_some_and(|dk| dk.is_frozen())
+    }
+
+    /// Compute current tracked circulating supply for Ring 2 `DurableKernel` conservation checks.
+    fn estimated_circulating_supply(&self) -> u64 {
+        let legacy_bal_sum: u64 = self
+            .balances
+            .iter()
+            .filter(|&(&acct, _)| acct != TREASURY_ACCOUNT_ID)
+            .map(|(_, &v)| v)
+            .fold(0u64, u64::saturating_add);
+        let addr_bal_sum: u64 = self
+            .address_balances
+            .values()
+            .copied()
+            .fold(0u64, u64::saturating_add);
+        legacy_bal_sum.saturating_add(addr_bal_sum)
+    }
+
+    /// Commit a finalized block checkpoint into Ring 2 `DurableKernel` (`CRIT-01`).
+    fn commit_durable_kernel_checkpoint(&mut self) -> Result<(), TxReject> {
+        let supply = self.estimated_circulating_supply();
+        if let Some(ref mut dk) = self.durable_kernel {
+            dk.commit_block_checkpoint(0, supply)
+                .map_err(|e| TxReject::InternalError(format!("DurableKernel commit failed: {e}")))?;
+        }
         Ok(())
     }
 
@@ -1646,40 +1720,69 @@ impl P2pNodeState {
     }
 
     fn write_atomic_0600_fsync(dir: &Path, filename: &str, bytes: &[u8]) -> io::Result<()> {
-        let tmp = dir.join(format!("{filename}.tmp"));
+        // MED-06: Use OS-random unpredictable `.tmp` suffix with `create_new(true)` + `0o600`
+        // permissions so symlink/TOCTOU races on a predictable `{filename}.tmp` path are impossible.
+        let mut rand_bytes = [0u8; 8];
+        fill_os_random(&mut rand_bytes);
+        let rand_hex = u64::from_le_bytes(rand_bytes);
+        let pid = std::process::id();
+        let tmp = dir.join(format!(".{filename}.tmp.{pid}.{rand_hex:016x}"));
         let dst = dir.join(filename);
         let mut opts = OpenOptions::new();
-        opts.create(true).write(true).truncate(true);
+        opts.create_new(true).write(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let mut f = opts.open(&tmp)?;
-        #[cfg(unix)]
-        {
-            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        let write_res = (|| -> io::Result<()> {
+            let mut f = opts.open(&tmp)?;
+            #[cfg(unix)]
+            {
+                fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+            }
+            f.write_all(bytes)?;
+            f.sync_all()?;
+            drop(f);
+            fs::rename(&tmp, &dst)?;
+            if let Ok(d) = fs::File::open(dir) {
+                d.sync_all()?;
+            }
+            Ok(())
+        })();
+        if write_res.is_err() {
+            let _ = fs::remove_file(&tmp);
         }
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        drop(f);
-        fs::rename(&tmp, &dst)?;
-        if let Ok(d) = fs::File::open(dir) {
-            let _ = d.sync_all();
-        }
-        Ok(())
+        write_res
     }
 
-    /// Enable crash-safe authenticated on-disk persistence (`peers.json`, `blocks.json`, and
-    /// `address_state.bin` with `0600` perms, embedded `VP2PMAC1` keyed MAC, and parent-dir fsync,
-    /// H-19, L-20 & M-19). NEVER truncates or overwrites a corrupt/tampered file on startup!
+    /// Enable crash-safe authenticated on-disk persistence (`peers.json`, `blocks.json`,
+    /// `address_state.bin`, and Ring 2 `nest_durable_kernel/MANIFEST.current` with `0600` perms,
+    /// embedded `VP2PMAC1` keyed MAC, and parent-dir fsync, `CRIT-01`, `H-19`, `L-20`, `M-19`).
+    /// NEVER truncates or overwrites a corrupt/tampered file on startup!
     pub fn enable_persistence(&mut self, dir: PathBuf) -> io::Result<()> {
+        let existed = dir.exists();
         fs::create_dir_all(&dir)?;
         #[cfg(unix)]
-        {
+        if !existed {
             let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
         }
         self.data_dir = Some(dir.clone());
+
+        // CRIT-01: Open or initialize the authoritative Ring 2 DurableKernel in `<dir>/nest_durable_kernel/`.
+        let mut kernel_seed = [0u8; 32];
+        kernel_seed[0..8].copy_from_slice(&self.config.node_id.to_le_bytes());
+        kernel_seed[8..24].copy_from_slice(&self.seal_key.r().to_le_bytes());
+        kernel_seed[24..32].copy_from_slice(b"P2PNESTK");
+        let dk = crate::storage::LiveDurableKernelGuard::open_or_genesis(
+            &dir,
+            self.chain_id,
+            kernel_seed,
+            &[],
+        )
+        .map_err(|e| io::Error::other(format!("DurableKernel open_or_genesis failed: {e}")))?;
+        zeroize_slice(&mut kernel_seed);
+        self.durable_kernel = Some(dk);
 
         // 1. Reload persisted address_state.bin FIRST (VP2P_AS3: height, address_balances,
         //    spent_nullifiers, spent_leaf_registry, uss_verifier_store + USS DoS caps (M-22),
@@ -1754,9 +1857,9 @@ impl P2pNodeState {
                 }
             }
         }
-        self.persist_peers_json();
-        self.persist_blocks_json();
-        self.persist_address_state();
+        self.try_persist_peers_json()?;
+        self.try_persist_blocks_json()?;
+        self.try_persist_address_state()?;
         Ok(())
     }
 
@@ -1802,7 +1905,13 @@ impl P2pNodeState {
                     }
                     DEFAULT_EXPRESS_FEE
                 }
-                TxDomain::Shielded if signed.tx.amount == 0 => DEFAULT_SHIELDED_FEE,
+                TxDomain::Shielded => {
+                    // HIGH-06: Reject unbacked Shielded SignedTx inside blocks instead of silently burning fees.
+                    return Err(TxReject::BadRequest(
+                        "TxDomain::Shielded SignedTx settlement is not supported in P2pBlock signed_txs; use the SPDZ shielded endpoint"
+                            .to_string(),
+                    ));
+                }
                 _ => {
                     return Err(TxReject::BadRequest(
                         "invalid TxDomain in block signed_txs".to_string(),
@@ -2051,6 +2160,105 @@ impl P2pNodeState {
         let mac = self.compute_file_mac(b"VRNM_P2P_ADDRSTATE_V4", &body);
         body.extend_from_slice(&mac);
         let _ = Self::write_atomic_0600_fsync(dir, "address_state.bin", &body);
+    }
+
+    /// Fallible version of [`Self::persist_address_state`] that propagates all I/O errors (`MED-06`).
+    pub fn try_persist_address_state(&self) -> io::Result<()> {
+        let Some(ref dir) = self.data_dir else {
+            return Ok(());
+        };
+        let leaf_bytes = self.spent_leaf_registry.to_bytes();
+        let uss_bytes = self.uss_verifier_store.to_bytes();
+        let fs_status = self.finality_guard.freeze_status();
+        let reason_bytes = fs_status.reason.as_deref().unwrap_or("").as_bytes();
+        let ban_bytes = self.ban_manager.to_bytes();
+
+        let mut all_checkpoints: BTreeMap<u64, SubjectiveCheckpoint> =
+            self.finality_guard.checkpoints().clone();
+        for (&h, (hdr, _)) in &self.qc_headers {
+            all_checkpoints.entry(h).or_insert(SubjectiveCheckpoint {
+                height: h,
+                header_hash: hdr.header_hash(),
+                state_root: hdr.state_root,
+                validator_set_root: hdr.validator_set_root,
+            });
+        }
+
+        let mut body = Vec::with_capacity(
+            128 + self.address_balances.len() * 40
+                + self.spent_nullifiers.len() * 32
+                + leaf_bytes.len()
+                + uss_bytes.len()
+                + self.uss_enrolled_accounts.len() * 32
+                + fs_status.slashed_equivocators.len() * 8
+                + all_checkpoints.len() * 104
+                + self.seen_fraud_proof_ids.len() * 32
+                + ban_bytes.len()
+                + self.registered_accounts.len() * 4
+                + self.sender_auth_keys.len() * 44
+                + 40,
+        );
+        body.extend_from_slice(b"VP2P_AS4");
+        body.extend_from_slice(&self.height.to_le_bytes());
+        body.extend_from_slice(&(self.address_balances.len() as u64).to_le_bytes());
+        for (addr, &bal) in &self.address_balances {
+            body.extend_from_slice(addr.as_bytes());
+            body.extend_from_slice(&bal.to_le_bytes());
+        }
+        body.extend_from_slice(&(self.spent_nullifiers.len() as u64).to_le_bytes());
+        for n in &self.spent_nullifiers {
+            body.extend_from_slice(n);
+        }
+        body.extend_from_slice(&(leaf_bytes.len() as u64).to_le_bytes());
+        body.extend_from_slice(&leaf_bytes);
+        body.extend_from_slice(&(uss_bytes.len() as u64).to_le_bytes());
+        body.extend_from_slice(&uss_bytes);
+        body.extend_from_slice(&(self.uss_enrolled_accounts.len() as u32).to_le_bytes());
+        for acct in &self.uss_enrolled_accounts {
+            body.extend_from_slice(acct);
+        }
+        body.extend_from_slice(&(self.uss_active_slots_count as u64).to_le_bytes());
+        body.push(u8::from(fs_status.frozen));
+        body.extend_from_slice(&(reason_bytes.len() as u32).to_le_bytes());
+        body.extend_from_slice(reason_bytes);
+        body.extend_from_slice(&(fs_status.slashed_equivocators.len() as u32).to_le_bytes());
+        for &vid in &fs_status.slashed_equivocators {
+            body.extend_from_slice(&vid.to_le_bytes());
+        }
+        body.extend_from_slice(&(all_checkpoints.len() as u32).to_le_bytes());
+        for cp in all_checkpoints.values() {
+            body.extend_from_slice(&cp.height.to_le_bytes());
+            body.extend_from_slice(&cp.header_hash);
+            body.extend_from_slice(&cp.state_root);
+            body.extend_from_slice(&cp.validator_set_root);
+        }
+        body.extend_from_slice(&(self.seen_fraud_proof_ids.len() as u32).to_le_bytes());
+        for pid in &self.seen_fraud_proof_ids {
+            body.extend_from_slice(pid);
+        }
+        body.extend_from_slice(&(self.fraud_proof_log.len() as u32).to_le_bytes());
+        for entry in &self.fraud_proof_log {
+            let eb = entry.as_bytes();
+            body.extend_from_slice(&(eb.len() as u32).to_le_bytes());
+            body.extend_from_slice(eb);
+        }
+        body.extend_from_slice(&(ban_bytes.len() as u64).to_le_bytes());
+        body.extend_from_slice(&ban_bytes);
+        body.extend_from_slice(&(self.registered_accounts.len() as u32).to_le_bytes());
+        for &acct_id in &self.registered_accounts {
+            body.extend_from_slice(&acct_id.to_le_bytes());
+        }
+        body.extend_from_slice(&(self.sender_auth_keys.len() as u32).to_le_bytes());
+        for (&(acct_id, page_id), &(r, s)) in &self.sender_auth_keys {
+            body.extend_from_slice(&acct_id.to_le_bytes());
+            body.extend_from_slice(&page_id.to_le_bytes());
+            body.extend_from_slice(&r.to_le_bytes());
+            body.extend_from_slice(&s.to_le_bytes());
+        }
+
+        let mac = self.compute_file_mac(b"VRNM_P2P_ADDRSTATE_V4", &body);
+        body.extend_from_slice(&mac);
+        Self::write_atomic_0600_fsync(dir, "address_state.bin", &body)
     }
 
     /// Reconstruct Pure-IT USS enrolled accounts and active slot count from serialized
@@ -2429,24 +2637,34 @@ impl P2pNodeState {
     /// Atomically persist known peers to `<data_dir>/peers.json` as a single self-authenticating
     /// `VP2PMAC1` file with `0600` perms and parent-dir fsync (`L-20`, `M-19`).
     pub fn persist_peers_json(&self) {
+        let _ = self.try_persist_peers_json();
+    }
+
+    /// Fallible version of [`Self::persist_peers_json`] propagating I/O errors (`MED-06`).
+    pub fn try_persist_peers_json(&self) -> io::Result<()> {
         let Some(ref dir) = self.data_dir else {
-            return;
+            return Ok(());
         };
         let peers: Vec<PeerInfo> = self.peers.values().cloned().collect();
         let json = peers_to_json(&peers);
         let env = self.encode_mac_envelope(b"VRNM_P2P_PEERS_V2", json.as_bytes());
-        let _ = Self::write_atomic_0600_fsync(dir, "peers.json", &env);
+        Self::write_atomic_0600_fsync(dir, "peers.json", &env)
     }
 
     /// Atomically persist finalized blocks to `<data_dir>/blocks.json` as a single
     /// self-authenticating `VP2PMAC1` file with `0600` perms and parent-dir fsync (`L-20`, `M-19`).
     pub fn persist_blocks_json(&self) {
+        let _ = self.try_persist_blocks_json();
+    }
+
+    /// Fallible version of [`Self::persist_blocks_json`] propagating I/O errors (`MED-06`).
+    pub fn try_persist_blocks_json(&self) -> io::Result<()> {
         let Some(ref dir) = self.data_dir else {
-            return;
+            return Ok(());
         };
         let json = blocks_to_json(&self.blocks);
         let env = self.encode_mac_envelope(b"VRNM_P2P_BLOCKS_V2", json.as_bytes());
-        let _ = Self::write_atomic_0600_fsync(dir, "blocks.json", &env);
+        Self::write_atomic_0600_fsync(dir, "blocks.json", &env)
     }
 
     /// Check if `addr` is currently isolated by the deterministic partition blocklist.
@@ -2544,7 +2762,7 @@ impl P2pNodeState {
             return Err(err);
         }
         let outcome = self
-            .apply_remote_block_with_peer_auth(block, None, None)
+            .apply_remote_block_inner(block, None, None, true)
             .map_err(TxReject::into_string)?;
         let accepted = matches!(outcome, ApplyBlockOutcome::Accepted);
         if accepted {
@@ -3079,13 +3297,22 @@ impl P2pNodeState {
         Ok(())
     }
 
-    /// Verify sender auth, burn the one-time key immediately, validate ledger invariants, and
-    /// commit a locally submitted transaction into a new finalized block sealed with `self.seal_key`.
+    /// Verify sender auth, burn and durably persist the one-time key immediately, validate ledger
+    /// invariants, commit Ring 2 `DurableKernel` checkpoint, and seal a local block (dev/non-QC
+    /// mode only; hardened / committee nodes with `>= 4` validator keys require `2f+1` BFT QCs,
+    /// `HIGH-05`, `CRIT-01`, `MED-06`).
     fn commit_local_tx_typed(&mut self, tx: P2pTx) -> Result<P2pBlock, TxReject> {
-        // L-06: Enforce Emergency Safety Freeze on local tx commits!
-        if self.finality_guard.is_safety_frozen() {
+        // L-06 & CRIT-01: Enforce Emergency Safety Freeze and Ring 2 DurableKernel freeze!
+        if self.is_safety_or_kernel_frozen() {
             return Err(TxReject::Forbidden(
                 "node is in Emergency Safety Freeze: refusing local transaction commit".to_string(),
+            ));
+        }
+        // HIGH-05: Forbid single-node unilateral block finalization when BFT committee QC is required!
+        if self.requires_bft_qc() {
+            return Err(TxReject::Forbidden(
+                "HIGH-05: hardened/committee P2P node forbids unilateral single-node block finalization; submit a >= quorum BFT QC-certified block via certify_and_accept_qc_block"
+                    .to_string(),
             ));
         }
         if tx.sender == TREASURY_ACCOUNT_ID {
@@ -3098,8 +3325,12 @@ impl P2pNodeState {
         self.verify_user_tx_auth(&tx)?;
 
         // 2. Burn the one-time key immediately once a valid CW-MAC tag has been revealed
-        //    so two-time pad reuse is strictly impossible even if ledger validation fails.
+        //    AND durably persist the burn BEFORE ledger validation so a failed tx (e.g.,
+        //    insufficient balance) can NEVER resurrect the burned (r, s) key on restart (MED-06)!
         self.burn_sender_auth_key(tx.sender, tx.page_id);
+        self.try_persist_address_state().map_err(|e| {
+            TxReject::InternalError(format!("failed to persist burned CW-MAC key: {e}"))
+        })?;
 
         // 3. Validate ledger balances and replay protection.
         let (next_balances, next_pages, next_faucet_minted) =
@@ -3113,7 +3344,11 @@ impl P2pNodeState {
             vec![tx.clone()],
             &self.seal_key,
         );
-        let new_tip = hex_decode_16(&block.block_tag_hex).expect("valid freshly sealed tag");
+        let new_tip = hex_decode_16(&block.block_tag_hex)
+            .ok_or_else(|| TxReject::InternalError("invalid freshly sealed block tag".into()))?;
+
+        // CRIT-01: Commit verified checkpoint wave through Ring 2 DurableKernel BEFORE finalizing!
+        self.commit_durable_kernel_checkpoint()?;
 
         self.balances = next_balances;
         self.total_faucet_minted = next_faucet_minted;
@@ -3129,7 +3364,13 @@ impl P2pNodeState {
             "COMMIT Block #{}: {} -> {} ({} VRNM, page={})",
             block.height, tx.sender, tx.recipient, tx.amount, tx.page_id
         ));
-        self.persist_blocks_json();
+        // MED-06: Propagate persistence I/O errors (fail closed instead of returning HTTP 200!).
+        self.try_persist_blocks_json().map_err(|e| {
+            TxReject::InternalError(format!("failed to persist blocks.json: {e}"))
+        })?;
+        self.try_persist_address_state().map_err(|e| {
+            TxReject::InternalError(format!("failed to persist address_state.bin: {e}"))
+        })?;
         Ok(block)
     }
 
@@ -3145,9 +3386,15 @@ impl P2pNodeState {
     /// Strictly enforces both `MAX_P2P_FAUCET_PER_REQUEST` and the cumulative hard cap
     /// (`TREASURY_INITIAL_BALANCE <= MAX_SUPPLY`) so unlimited minting is impossible.
     pub fn commit_faucet(&mut self, account_id: u32, amount: u64) -> Result<P2pBlock, String> {
-        if self.finality_guard.is_safety_frozen() {
+        if self.is_safety_or_kernel_frozen() {
             return Err(
                 "node is in Emergency Safety Freeze: refusing faucet block commit".to_string(),
+            );
+        }
+        if self.requires_bft_qc() {
+            return Err(
+                "HIGH-05: faucet unilateral block commit forbidden when BFT QC is required"
+                    .to_string(),
             );
         }
         if account_id == TREASURY_ACCOUNT_ID {
@@ -3191,6 +3438,9 @@ impl P2pNodeState {
             .validate_ledger_txs(std::slice::from_ref(&tx))
             .map_err(TxReject::into_string)?;
 
+        self.commit_durable_kernel_checkpoint()
+            .map_err(TxReject::into_string)?;
+
         self.faucet_seq += 1;
         let new_height = self.height + 1;
         let block = P2pBlock::seal(
@@ -3201,7 +3451,8 @@ impl P2pNodeState {
             vec![tx.clone()],
             &self.seal_key,
         );
-        let new_tip = hex_decode_16(&block.block_tag_hex).expect("valid freshly sealed tag");
+        let new_tip = hex_decode_16(&block.block_tag_hex)
+            .ok_or_else(|| "invalid freshly sealed faucet block tag".to_string())?;
 
         self.balances = next_balances;
         self.total_faucet_minted = next_faucet_minted;
@@ -3217,22 +3468,41 @@ impl P2pNodeState {
             "COMMIT Block #{}: FAUCET -> {} ({} VRNM, page={})",
             block.height, tx.recipient, tx.amount, tx.page_id
         ));
-        self.persist_blocks_json();
+        self.try_persist_blocks_json()
+            .map_err(|e| format!("failed to persist blocks.json: {e}"))?;
         Ok(block)
     }
 
     /// Validate and atomically apply an incoming gossiped or catch-up-synced block,
-    /// authenticating the block via `self.seal_key` or pairwise peer CW-MAC key AND verifying
-    /// every transaction's mandatory Carter-Wegman `auth_tag` in constant time (`ct_eq_16`).
+    /// enforcing mandatory BFT QC certification whenever `requires_bft_qc()` is active (`HIGH-05`).
     fn apply_remote_block_with_peer_auth(
         &mut self,
         block: P2pBlock,
         peer_addr_hdr: Option<&str>,
         peer_mac_hdr: Option<&str>,
     ) -> Result<ApplyBlockOutcome, TxReject> {
-        if self.finality_guard.is_safety_frozen() {
+        self.apply_remote_block_inner(block, peer_addr_hdr, peer_mac_hdr, false)
+    }
+
+    fn apply_remote_block_inner(
+        &mut self,
+        block: P2pBlock,
+        peer_addr_hdr: Option<&str>,
+        peer_mac_hdr: Option<&str>,
+        qc_certified: bool,
+    ) -> Result<ApplyBlockOutcome, TxReject> {
+        if self.is_safety_or_kernel_frozen() {
             return Err(TxReject::Forbidden(
                 "node is in Emergency Safety Freeze after verified equivocation/fraud proof"
+                    .to_string(),
+            ));
+        }
+        // HIGH-05: When hardened or explicit BFT committee (>= 4 validator keys) is active,
+        // symmetric-seal / single-peer MAC alone is strictly FORBIDDEN! Blocks MUST pass
+        // `certify_and_accept_qc_block` with >= quorum verified validator QC signatures!
+        if !qc_certified && self.requires_bft_qc() {
+            return Err(TxReject::Forbidden(
+                "HIGH-05: hardened/committee P2P node rejects uncertified block without >= quorum verified validator QC signatures"
                     .to_string(),
             ));
         }
@@ -3434,6 +3704,9 @@ impl P2pNodeState {
             self.burn_sender_auth_key(sender, page_id);
         }
 
+        // CRIT-01: Commit verified checkpoint wave through Ring 2 DurableKernel BEFORE finalizing!
+        self.commit_durable_kernel_checkpoint()?;
+
         self.balances = next_balances;
         self.total_faucet_minted = next_faucet_minted;
         self.used_pages = next_pages;
@@ -3451,8 +3724,13 @@ impl P2pNodeState {
             block.txs.len() + block.signed_txs.len(),
             &block.block_tag_hex[..12]
         ));
-        self.persist_blocks_json();
-        self.persist_address_state();
+        // MED-06: Propagate persistence I/O errors fail-closed!
+        self.try_persist_blocks_json().map_err(|e| {
+            TxReject::InternalError(format!("failed to persist blocks.json: {e}"))
+        })?;
+        self.try_persist_address_state().map_err(|e| {
+            TxReject::InternalError(format!("failed to persist address_state.bin: {e}"))
+        })?;
 
         Ok(ApplyBlockOutcome::Accepted)
     }
@@ -4316,7 +4594,10 @@ fn route_p2p_request(
         }
 
         ("POST", "/p2p/handshake") => {
-            // M-25: Challenge-response peer identity endpoint for dial-back verification.
+            // CRIT-05 & M-25: Transport-keyed SHA3-256 challenge-response handshake.
+            // NEVER invokes consensus WOTS+ `HashOtsValidatorKey::sign_message` on HTTP
+            // requests (eliminating remote WOTS+ signing oracle, leaf-exhaustion panic,
+            // mutex poisoning, and restart leaf reuse!).
             let Ok(body_str) = std::str::from_utf8(&req.body) else {
                 return HttpResponse::err_json(400, "Bad Request", "body is not valid UTF-8");
             };
@@ -4333,6 +4614,15 @@ fn route_p2p_request(
             let Some(timestamp_secs) = json.get_u64("timestamp_secs") else {
                 return HttpResponse::err_json(400, "Bad Request", "missing 'timestamp_secs'");
             };
+            // CRIT-05: Enforce timestamp freshness window (+/- 120s) before computing any MAC.
+            let now = now_secs();
+            if now.abs_diff(timestamp_secs) > 120 {
+                return HttpResponse::err_json(
+                    400,
+                    "Bad Request",
+                    "stale or future timestamp_secs in handshake challenge",
+                );
+            }
             let (Some(ch_bytes), Some(nonce_bytes)) =
                 (decode_hex_strict(ch_hex), decode_hex_strict(nonce_hex))
             else {
@@ -4354,24 +4644,46 @@ fn route_p2p_request(
                 nonce,
                 timestamp_secs,
             };
-            let guard = lock_or_recover(state.as_ref());
-            let responder_id = derive_node_id(b"vernam-p2p-node", guard.config.node_id);
-            let advertise_addr = guard.config.advertise_addr.clone();
-            let (validator_id, vote_sig) = if let Some(ref vk) = guard.local_validator_key {
-                let msg = challenge.canonical_bytes(&responder_id, &advertise_addr);
-                let sig = vk.sign_message(&msg);
-                (Some(sig.validator_id), Some(sig))
-            } else {
-                (None, None)
+            // CRIT-05: Copy minimal metadata and RELEASE global state mutex BEFORE crypto!
+            let (responder_id, advertise_addr, mut hs_key) = {
+                let guard = lock_or_recover(state.as_ref());
+                let rid = derive_node_id(b"vernam-p2p-node", guard.config.node_id);
+                let adv = guard.config.advertise_addr.clone();
+                // If the peer presented a registered pairwise key via X-VRNM-Peer-Addr, derive
+                // a dedicated SHA3-256 handshake key from it; otherwise use this node's ephemeral
+                // `handshake_mac_key` (zero WOTS+ consensus leaves ever consumed!).
+                let key = req
+                    .peer_addr_header
+                    .as_deref()
+                    .and_then(|a| normalize_addr(a).ok())
+                    .and_then(|norm| guard.pairwise_peer_keys.get(&norm))
+                    .map(|pk| {
+                        let mut h = crate::keccak::Sha3_256::new();
+                        h.update(b"VRNM_P2P_PAIRWISE_HS_KEY_V1");
+                        h.update(&pk.r().to_le_bytes());
+                        h.update(&pk.s().to_le_bytes());
+                        h.finalize()
+                    })
+                    .unwrap_or(guard.handshake_mac_key);
+                (rid, adv, key)
             };
+            let msg = challenge.canonical_bytes(&responder_id, &advertise_addr);
+            let hs_mac = {
+                let mut h = crate::keccak::Sha3_256::new();
+                h.update(b"VRNM_P2P_HANDSHAKE_MAC_V1");
+                h.update(&hs_key);
+                h.update(&msg);
+                h.finalize()
+            };
+            zeroize_slice(&mut hs_key);
             let resp = HandshakeResponse::build(
                 &challenge,
                 responder_id,
                 advertise_addr,
-                validator_id,
-                vote_sig,
+                None,
+                None,
             );
-            HttpResponse::ok_json(handshake_response_to_json(&resp))
+            HttpResponse::ok_json(handshake_response_to_json_with_mac(&resp, &hs_mac))
         }
 
         ("POST", "/p2p/announce") => {
@@ -5132,14 +5444,14 @@ fn route_p2p_request(
                         DEFAULT_EXPRESS_FEE
                     }
                     TxDomain::Shielded => {
-                        if signed.tx.amount != 0 {
-                            return HttpResponse::err_json(
-                                400,
-                                "Bad Request",
-                                "Shielded SignedTx must carry amount == 0 (plaintext amount forbidden)",
-                            );
-                        }
-                        DEFAULT_SHIELDED_FEE
+                        // HIGH-06: Never silently burn user fees on TxDomain::Shielded SignedTx
+                        // without settling shielded notes! Fail closed BEFORE burning OTS/USS
+                        // leaves or deducting fees and direct callers to the SPDZ shielded endpoint.
+                        return HttpResponse::err_json(
+                            501,
+                            "Not Implemented",
+                            "TxDomain::Shielded SignedTx settlement is not supported on POST /tx/signed (refusing to burn user fees without settling shielded notes); submit shielded transfers via the SPDZ shielded endpoint POST /tx/shielded",
+                        );
                     }
                     other => {
                         return HttpResponse::err_json(
@@ -5163,11 +5475,20 @@ fn route_p2p_request(
                     );
                 }
                 let mut guard = lock_or_recover(state.as_ref());
-                if guard.finality_guard.is_safety_frozen() {
+                if guard.is_safety_or_kernel_frozen() {
                     return HttpResponse::err_json(
                         503,
                         "Service Unavailable",
                         "Emergency Safety Freeze active: rejecting new transactions",
+                    );
+                }
+                // HIGH-05: Hardened / BFT-committee P2P nodes MUST NOT unilaterally finalize
+                // single-node blocks on POST /tx/signed without >= quorum verified validator QC!
+                if guard.requires_bft_qc() {
+                    return HttpResponse::err_json(
+                        403,
+                        "Forbidden",
+                        "HIGH-05: hardened/committee P2P node forbids unilateral single-node block finalization on POST /tx/signed; submit a >= quorum BFT QC-certified block via certify_and_accept_qc_block",
                     );
                 }
                 let chain_id = guard.chain_id;
@@ -5275,6 +5596,11 @@ fn route_p2p_request(
                 guard.total_fees_burned = guard.total_fees_burned.saturating_add(burn_share);
                 guard.total_fees_rewarded = guard.total_fees_rewarded.saturating_add(reward_share);
 
+                // CRIT-01: Commit verified checkpoint wave through Ring 2 DurableKernel BEFORE finalizing!
+                if let Err(reject) = guard.commit_durable_kernel_checkpoint() {
+                    return reject.to_http_response();
+                }
+
                 guard.address_balances.insert(signed.tx.sender, new_sender_bal);
                 if signed.tx.domain != TxDomain::Shielded {
                     guard.address_balances.insert(signed.tx.recipient, new_recip_bal);
@@ -5299,8 +5625,21 @@ fn route_p2p_request(
                 guard.height = new_height;
                 guard.tx_count = guard.tx_count.saturating_add(1);
                 guard.spent_nullifiers.insert(nullifier);
-                guard.persist_blocks_json();
-                guard.persist_address_state();
+                // MED-06: Propagate persistence I/O errors fail-closed (HTTP 500)!
+                if let Err(e) = guard.try_persist_blocks_json() {
+                    return HttpResponse::err_json(
+                        500,
+                        "Internal Server Error",
+                        &format!("failed to persist blocks.json: {e}"),
+                    );
+                }
+                if let Err(e) = guard.try_persist_address_state() {
+                    return HttpResponse::err_json(
+                        500,
+                        "Internal Server Error",
+                        &format!("failed to persist address_state.bin: {e}"),
+                    );
+                }
                 let min_unused_leaf =
                     guard.spent_leaf_registry.min_unused_leaf(&signed.tx.sender);
                 let net = if chain_id == Network::Mainnet.chain_id() {
@@ -6658,6 +6997,28 @@ fn peer_info_from_json(v: &JsonValue) -> Result<PeerInfo, String> {
     })
 }
 
+fn handshake_response_to_json_with_mac(resp: &HandshakeResponse, hs_mac: &[u8; 32]) -> String {
+    let vid_json = match resp.validator_id {
+        Some(v) => v.to_string(),
+        None => "null".to_string(),
+    };
+    let sig_json = match resp.vote_sig.as_ref() {
+        Some(sig) => format!("\"{}\"", hex_encode(&sig.ots_sig_bytes)),
+        None => "null".to_string(),
+    };
+    format!(
+        "{{\"responder_id_hex\":\"{}\",\"advertise_addr\":\"{}\",\"challenge_nonce_hex\":\"{}\",\"validator_id\":{},\"vote_sig_hex\":{},\"identity_proof_digest_hex\":\"{}\",\"handshake_mac_hex\":\"{}\"}}",
+        hex_encode(&resp.responder_id),
+        json_escape(&resp.advertise_addr),
+        hex_encode(&resp.challenge_nonce),
+        vid_json,
+        sig_json,
+        hex_encode(&resp.identity_proof_digest),
+        hex_encode(hs_mac),
+    )
+}
+
+#[allow(dead_code)]
 fn handshake_response_to_json(resp: &HandshakeResponse) -> String {
     let vid_json = match resp.validator_id {
         Some(v) => v.to_string(),
@@ -9559,5 +9920,143 @@ mod tests {
             res.is_err(),
             "M-26: truncated HTTP response before Content-Length must return Err, got {res:?}"
         );
+    }
+
+    #[test]
+    fn test_r8_crit01_crit05_high05_high06_med06_p2p_regressions() {
+        let dir = std::env::temp_dir().join(format!("vernam_r8_p2p_reg_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let seal_key = BlockSealKey::generate();
+        let node = P2pNode::bind(P2pNodeConfig {
+            node_id: 1,
+            bind_addr: "127.0.0.1:0".into(),
+            advertise_addr: String::new(),
+            seeds: Vec::new(),
+            gossip_interval_ms: 5_000,
+            cluster_seal_key: Some(seal_key.clone()),
+        })
+        .unwrap();
+        node.enable_persistence(dir.clone()).unwrap();
+        // CRIT-01: Live P2pNode must initialize Ring 2 DurableKernel MANIFEST.current on disk!
+        assert!(
+            dir.join("nest_durable_kernel").join("MANIFEST.current").exists(),
+            "CRIT-01: P2pNode must back persistence with vernam_persist::DurableKernel"
+        );
+
+        // CRIT-05: Install a tiny height-2 (4-leaf) validator key and fire 10 /p2p/handshake
+        // requests; ZERO WOTS+ leaves may be burned, ZERO panics, and handshake_mac_hex returned!
+        let tiny_vk = HashOtsValidatorKey::from_seed_with_height(1, [0x44u8; 32], 2);
+        node.set_local_validator_key(tiny_vk);
+        node.start_server().unwrap();
+        let addr = node.local_addr().to_string();
+        for i in 0..10u8 {
+            let hs_body = format!(
+                "{{\"challenger_id_hex\":\"{}\",\"nonce_hex\":\"{}\",\"timestamp_secs\":{}}}",
+                hex_encode(&[0x11u8; 32]),
+                hex_encode(&[i; 32]),
+                now_secs()
+            );
+            let (st, resp) = http_post_json(&addr, "/p2p/handshake", &hs_body).unwrap();
+            assert_eq!(st, 200, "CRIT-05 handshake #{i} failed: {resp}");
+            assert!(
+                resp.contains("\"handshake_mac_hex\""),
+                "CRIT-05: handshake response must contain handshake_mac_hex: {resp}"
+            );
+            assert!(
+                resp.contains("\"vote_sig_hex\":null"),
+                "CRIT-05: handshake must NEVER emit consensus WOTS+ signatures: {resp}"
+            );
+        }
+
+        // MED-06: One-time CW-MAC key burn MUST persist even when tx fails balance check!
+        let k_r = crate::field::random_nonzero_field_elem();
+        let k_s = crate::field::random_field_elem();
+        {
+            let arc = node.state();
+            let mut g = arc.lock().unwrap();
+            g.register_sender_auth_keys(77, &[(1, k_r, k_s)]).unwrap();
+            // Account 77 has 0 balance -> validate_ledger_txs fails, yet key (77, 1) MUST be burned on disk!
+            let bad_tx = P2pTx::new_authenticated(77, 88, 500, 1, 1, k_r, k_s);
+            assert!(g.commit_local_tx(bad_tx).is_err());
+            assert!(!g.sender_auth_keys.contains_key(&(77, 1)));
+        }
+        // Reload address_state.bin into a fresh node to prove key (77, 1) is permanently gone on disk!
+        {
+            let reloaded = P2pNode::bind(P2pNodeConfig {
+                node_id: 1,
+                bind_addr: "127.0.0.1:0".into(),
+                advertise_addr: String::new(),
+                seeds: Vec::new(),
+                gossip_interval_ms: 5_000,
+                cluster_seal_key: Some(seal_key.clone()),
+            })
+            .unwrap();
+            reloaded.enable_persistence(dir.clone()).unwrap();
+            assert!(
+                !reloaded.state().lock().unwrap().sender_auth_keys.contains_key(&(77, 1)),
+                "MED-06: burned CW-MAC key from failed tx must NOT reappear after restart!"
+            );
+        }
+
+        // HIGH-06: POST /tx/signed with TxDomain::Shielded MUST return 501 without deducting fees!
+        use crate::ots_sig::{OtsMerkleTree, OtsSecretSeed, UnsignedTx};
+        let seed_u = OtsSecretSeed::from_master_seed(&[0x55u8; 32]);
+        let tree_u = OtsMerkleTree::from_seed(&seed_u, seed_u.derive_pub_seed(), 4).unwrap();
+        let chain_id = node.state().lock().unwrap().chain_id;
+        node.state()
+            .lock()
+            .unwrap()
+            .address_balances
+            .insert(tree_u.address(), 50_000);
+        let shielded_u = UnsignedTx::shielded(
+            Network::Testnet,
+            tree_u.address(),
+            [0xABu8; 32],
+            5_000,
+            1,
+            0,
+        );
+        let shielded_sig = tree_u
+            .sign_leaf_raw(
+                &seed_u,
+                0,
+                TxDomain::Shielded,
+                chain_id,
+                &shielded_u.canonical_signing_bytes(),
+            )
+            .unwrap();
+        let shielded_signed = SignedTx {
+            tx: shielded_u,
+            auth: crate::ots_sig::TxAuthProof::OtsHash {
+                sender_pubkey: tree_u.public_key(),
+                sig: shielded_sig,
+            },
+        };
+        let shielded_body = format!(
+            "{{\"signed_tx_hex\":\"{}\"}}",
+            hex_encode(&shielded_signed.to_bytes())
+        );
+        let (st_sh, resp_sh) = http_post_json(&addr, "/tx/signed", &shielded_body).unwrap();
+        assert_eq!(st_sh, 501, "HIGH-06: shielded /tx/signed must return 501, got {resp_sh}");
+        assert_eq!(
+            node.state().lock().unwrap().address_balances.get(&tree_u.address()).copied(),
+            Some(50_000),
+            "HIGH-06: sender balance must NOT be debited on rejected shielded /tx/signed"
+        );
+
+        // HIGH-05: Installing >= 4 explicit validator pubkeys MUST block unilateral single-node block sealing!
+        let pks: Vec<HashOtsPublicKey> = (0..4u64)
+            .map(|id| HashOtsValidatorKey::from_seed_with_height(id, [0x70 + id as u8; 32], 4).public_key())
+            .collect();
+        node.set_validator_pubkeys(pks).unwrap();
+        let blk_uncert = P2pBlock::seal(1, 0, &[0u8; 16], now_secs(), Vec::new(), &seal_key);
+        let (st_blk, resp_blk) = http_post_json(&addr, "/p2p/block", &blk_uncert.to_json()).unwrap();
+        assert_eq!(
+            st_blk, 403,
+            "HIGH-05: uncertified /p2p/block must be rejected with 403 when >= 4 validator pubkeys are registered: {resp_blk}"
+        );
+
+        node.stop();
+        let _ = fs::remove_dir_all(&dir);
     }
 }
