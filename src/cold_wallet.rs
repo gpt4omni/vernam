@@ -29,6 +29,7 @@ use std::path::{Path, PathBuf};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 use crate::address::{Network, VernamAddress};
+use crate::ots_session::{SessionDelegationCert, SessionDelegationHeader, SessionLane};
 use crate::ots_sig::{
     AuthTier, OtsError, OtsPublicKey, SignedTx, UnsignedTx,
 };
@@ -643,6 +644,103 @@ pub fn airgapped_sign_hybrid_tx_file(
     Ok(file)
 }
 
+/// Portable JSON envelope carrying an air-gapped offline-signed [`SessionDelegationCert`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionDelegationFile {
+    pub cert: SessionDelegationCert,
+}
+
+impl SessionDelegationFile {
+    pub fn to_json_string(&self) -> String {
+        let net = if self.cert.header.chain_id == Network::Mainnet.chain_id() {
+            Network::Mainnet
+        } else {
+            Network::Testnet
+        };
+        format!(
+            concat!(
+                "{{\n",
+                "  \"format\": \"vernam-session-delegation-v1\",\n",
+                "  \"chain_id\": {},\n",
+                "  \"shard_id\": {},\n",
+                "  \"epoch_start\": {},\n",
+                "  \"epoch_end\": {},\n",
+                "  \"max_spend_cap\": {},\n",
+                "  \"max_seq\": {},\n",
+                "  \"allowed_lane\": {},\n",
+                "  \"owner\": \"{}\",\n",
+                "  \"cert_id\": \"{}\",\n",
+                "  \"cert_hex\": \"{}\"\n",
+                "}}\n"
+            ),
+            self.cert.header.chain_id,
+            self.cert.header.shard_id,
+            self.cert.header.epoch_start,
+            self.cert.header.epoch_end,
+            self.cert.header.max_spend_cap,
+            self.cert.header.max_seq,
+            self.cert.header.allowed_lane.to_u8(),
+            self.cert.header.owner_address.to_bech32m(net),
+            bytes_to_hex(&self.cert.cert_id()),
+            bytes_to_hex(&self.cert.to_bytes()),
+        )
+    }
+
+    pub fn from_json_str(json: &str) -> Result<Self, OtsError> {
+        let hex = extract_json_str(json, "cert_hex")
+            .ok_or_else(|| OtsError::InvalidEncoding("missing 'cert_hex'".into()))?;
+        let raw = hex_to_bytes(&hex)?;
+        let cert = SessionDelegationCert::from_bytes(&raw)
+            .map_err(|e| OtsError::InvalidEncoding(e.to_string()))?;
+        Ok(Self { cert })
+    }
+
+    pub fn save_json(&self, path: impl AsRef<Path>) -> Result<(), OtsError> {
+        write_file_atomic(path.as_ref(), self.to_json_string().as_bytes(), false)
+    }
+
+    pub fn load_json(path: impl AsRef<Path>) -> Result<Self, OtsError> {
+        let content = fs::read_to_string(path)?;
+        Self::from_json_str(&content)
+    }
+}
+
+/// Step 3C (Air-Gapped): Sign a bounded epoch [`SessionDelegationCert`] 100% offline on an
+/// air-gapped [`OtsKeystoreWal`] (WAL-burning one OTS leaf) and write a portable
+/// [`SessionDelegationFile`] JSON envelope for the hot shard/agent/channel node.
+#[allow(clippy::too_many_arguments)]
+pub fn airgapped_sign_session_delegation_offline(
+    cold_dir: impl AsRef<Path>,
+    passphrase: Option<&[u8]>,
+    shard_id: u16,
+    epoch_start: u64,
+    epoch_end: u64,
+    max_spend_cap: u64,
+    max_seq: u64,
+    allowed_lane: SessionLane,
+    session_key_root: [u8; 32],
+    out_path: impl AsRef<Path>,
+) -> Result<SessionDelegationFile, OtsError> {
+    let mut ks = OtsKeystoreWal::open(cold_dir, passphrase)?;
+    let header = SessionDelegationHeader::new(
+        ks.network().chain_id(),
+        shard_id,
+        epoch_start,
+        epoch_end,
+        max_spend_cap,
+        max_seq,
+        allowed_lane,
+        ks.address(),
+        session_key_root,
+    )
+    .map_err(|e| OtsError::InvalidEncoding(e.to_string()))?;
+    let cert = SessionDelegationCert::sign_offline(&mut ks, header)
+        .map_err(|e| OtsError::InvalidEncoding(e.to_string()))?;
+    let file = SessionDelegationFile { cert };
+    file.save_json(out_path)?;
+    Ok(file)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -757,6 +855,44 @@ mod tests {
         // Replay by malicious RPC node is immediately rejected!
         assert!(honest_node
             .verify_signed_tx(&loaded_signed.signed_tx, Network::Mainnet.chain_id(), 101)
+            .is_err());
+    }
+
+    #[test]
+    fn test_airgapped_sign_session_delegation_offline_roundtrip() {
+        let cold = TempDir::new("sess_cold");
+        let out_dir = TempDir::new("sess_out");
+        let pw = b"offline-delegation-pass";
+
+        let (watch, _wp) =
+            airgapped_keygen_ots(cold.path(), "alice_cold", Network::Mainnet, 4, Some(pw), false)
+                .expect("offline keygen");
+
+        let deleg_path = out_dir.path().join("session_delegation.json");
+        let file = airgapped_sign_session_delegation_offline(
+            cold.path(),
+            Some(pw),
+            5,       // shard 5
+            100,     // epoch_start
+            200,     // epoch_end
+            500_000, // max_spend_cap
+            10_000,  // max_seq
+            SessionLane::Express,
+            [0xEEu8; 32],
+            &deleg_path,
+        )
+        .expect("airgapped offline session delegation");
+
+        let reloaded = SessionDelegationFile::load_json(&deleg_path).expect("reload json");
+        assert_eq!(reloaded, file);
+        assert_eq!(reloaded.cert.header.owner_address, watch.address);
+        reloaded
+            .cert
+            .verify_offline(Network::Mainnet.chain_id(), 150)
+            .expect("verify inside epoch window");
+        assert!(reloaded
+            .cert
+            .verify_offline(Network::Mainnet.chain_id(), 201)
             .is_err());
     }
 }
