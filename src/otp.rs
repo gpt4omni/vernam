@@ -315,24 +315,18 @@ pub fn otp_xor(data: &[u8], key: &[u8]) -> Result<Vec<u8>, OtpError> {
     Ok(out)
 }
 
-/// Compute a 128-bit information-theoretically secure Carter-Wegman One-Time MAC over
-/// the Mersenne prime field `F_(2^127 - 1)`.
-///
-/// Construction:
-/// - Splits `data` into 15-byte chunks (120 bits each).
-/// - Encodes each chunk `c` of length `L in 1..=15` in little-endian with a trailing `0x01`
-///   sentinel byte at index `L`, yielding `m_i < 2^121 < PRIME_P`. This mapping is strictly
-///   injective across all byte strings (including distinct trailing-zero strings and empty input).
-/// - Evaluates `H_r(data) = sum_{i=0}^{k-1} m_i * r^(k - i) mod PRIME_P` via Horner's rule
-///   using division-free Mersenne arithmetic (`add_mod`, `mul_mod`). Note the trailing factor `r`
-///   ensures even single-chunk messages depend multiplicatively on `r` (preventing 1-block forgery).
-/// - Masks with one-time pad scalar `s`: `tag = (H_r(data) + s) mod PRIME_P`, returned as 16-byte
-///   big-endian bytes.
-///
-/// Forgery probability for a fresh `(r, s)` is at most `ceil(data.len() / 15) / (2^127 - 1)`.
+/// Checked Carter-Wegman One-Time MAC over `F_(2^127 - 1)`, rejecting degenerate
+/// `reduce(r) == 0` with `Err(OtpError::DegenerateMacKey)` (closing M-16).
 #[inline]
-pub fn carter_wegman_mac(data: &[u8], r: u128, s: u128) -> [u8; MAC_TAG_BYTES] {
+pub fn carter_wegman_mac_checked(
+    data: &[u8],
+    r: u128,
+    s: u128,
+) -> Result<[u8; MAC_TAG_BYTES], OtpError> {
     let r = reduce(r);
+    if r == 0 {
+        return Err(OtpError::DegenerateMacKey);
+    }
     let s = reduce(s);
 
     let mut acc: u128 = 0;
@@ -350,7 +344,18 @@ pub fn carter_wegman_mac(data: &[u8], r: u128, s: u128) -> [u8; MAC_TAG_BYTES] {
     let tag_val = add_mod(acc, s);
     zeroize_u128(&mut acc);
     debug_assert!(tag_val < PRIME_P);
-    tag_val.to_be_bytes()
+    Ok(tag_val.to_be_bytes())
+}
+
+/// Compute a 128-bit information-theoretically secure Carter-Wegman One-Time MAC over
+/// the Mersenne prime field `F_(2^127 - 1)`.
+///
+/// Fails closed (panics) on degenerate `reduce(r) == 0` (closing M-16); prefer
+/// [`carter_wegman_mac_checked`] for fallible callers.
+#[inline]
+pub fn carter_wegman_mac(data: &[u8], r: u128, s: u128) -> [u8; MAC_TAG_BYTES] {
+    carter_wegman_mac_checked(data, r, s)
+        .expect("carter_wegman_mac: degenerate mac_r === 0 (mod PRIME_P) rejected")
 }
 
 /// Constant-time verification of a Carter-Wegman MAC tag using `ct_eq_16`.
@@ -770,30 +775,31 @@ impl WalPadBook {
             fs::create_dir_all(parent)?;
         }
 
-        // H-02 / M-06: Open without O_TRUNC, acquire exclusive locks on BOTH data_file and
-        // wal_file BEFORE any truncation/write, and fail closed if an existing non-empty pad book
-        // is already present on disk.
+        // H-02 / M-06 / M-15: Atomically create exclusive new files (`create_new(true)` +
+        // `O_NOFOLLOW` + regular-file verification) so existing pad/WAL files and symlinks
+        // can never be overwritten or raced.
         let mut data_file = open_secret_file(&data_path, true)?;
+        let wal_res = open_secret_file(&wal_path, true);
+        let mut wal_file = match wal_res {
+            Ok(f) => f,
+            Err(e) => {
+                drop(data_file);
+                let _ = fs::remove_file(&data_path);
+                return Err(e.into());
+            }
+        };
         data_file.try_lock().map_err(|_| {
             io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "WalPadBook data file is exclusively locked by another active instance",
             )
         })?;
-        let mut wal_file = open_secret_file(&wal_path, true)?;
         wal_file.try_lock().map_err(|_| {
             io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "WalPadBook WAL file is exclusively locked by another active instance",
             )
         })?;
-        if data_file.metadata()?.len() > 0 || wal_file.metadata()?.len() > 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "WalPadBook files already exist and are non-empty; refusing to overwrite",
-            )
-            .into());
-        }
         data_file.set_len(0)?;
         data_file.seek(SeekFrom::Start(0))?;
         wal_file.set_len(0)?;
@@ -979,35 +985,39 @@ impl WalPadBook {
         }
         drop(rec_guard);
 
-        // Open and replay the WAL. If data file already has slots (`total_slots > 0`), a missing
-        // or empty WAL could mask previously burned pages (catastrophic two-time-pad risk) and
-        // MUST fail closed with `CorruptStorage`.
-        let mut wal_file = if wal_path.exists() {
-            let f = open_secret_file(&wal_path, false)?;
-            f.try_lock().map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "WalPadBook WAL file is exclusively locked by another active instance",
-                )
-            })?;
-            f
-        } else if total_slots > 0 {
-            return Err(OtpError::CorruptStorage(
-                "companion WAL file missing for non-empty pad book (refusing to risk pad reuse)"
-                    .into(),
-            ));
-        } else {
-            let mut f = open_secret_file(&wal_path, true)?;
-            f.try_lock().map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "WalPadBook WAL file is exclusively locked by another active instance",
-                )
-            })?;
-            f.write_all(WAL_MAGIC)?;
-            f.sync_all()?;
-            sync_parent_dir(&wal_path)?;
-            f
+        // Open and replay the WAL directly without a TOCTOU `exists()` check (M-15).
+        // If data file already has slots (`total_slots > 0`), a missing or empty WAL could mask
+        // previously burned pages (catastrophic two-time-pad risk) and MUST fail closed.
+        let mut wal_file = match open_secret_file(&wal_path, false) {
+            Ok(f) => {
+                f.try_lock().map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "WalPadBook WAL file is exclusively locked by another active instance",
+                    )
+                })?;
+                f
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if total_slots > 0 {
+                    return Err(OtpError::CorruptStorage(
+                        "companion WAL file missing for non-empty pad book (refusing to risk pad reuse)"
+                            .into(),
+                    ));
+                }
+                let mut f = open_secret_file(&wal_path, true)?;
+                f.try_lock().map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "WalPadBook WAL file is exclusively locked by another active instance",
+                    )
+                })?;
+                f.write_all(WAL_MAGIC)?;
+                f.sync_all()?;
+                sync_parent_dir(&wal_path)?;
+                f
+            }
+            Err(e) => return Err(e.into()),
         };
 
         let wal_len = wal_file.metadata()?.len();
@@ -1122,14 +1132,24 @@ impl WalPadBook {
     }
 
     /// Step 1: Append BURN record to WAL and `fsync` BEFORE touching data file or returning page.
+    /// Truncates back to `pre_len` on partial write / `sync_all` failure (closing M-15).
     fn append_wal_burn(&mut self, page_id: u64) -> Result<(), OtpError> {
         let mut wal_rec = [0u8; WAL_RECORD_LEN];
         wal_rec[0] = WAL_OP_BURN;
         wal_rec[1..9].copy_from_slice(&page_id.to_be_bytes());
         wal_rec[9..17].copy_from_slice(&(!page_id).to_be_bytes());
-        self.wal_file.seek(SeekFrom::End(0))?;
-        self.wal_file.write_all(&wal_rec)?;
-        self.wal_file.sync_all()?;
+        let pre_len = self.wal_file.metadata()?.len();
+        let write_res = (|| -> io::Result<()> {
+            self.wal_file.seek(SeekFrom::Start(pre_len))?;
+            self.wal_file.write_all(&wal_rec)?;
+            self.wal_file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = self.wal_file.set_len(pre_len);
+            let _ = self.wal_file.sync_all();
+            return Err(err.into());
+        }
         Ok(())
     }
 
@@ -1358,17 +1378,70 @@ impl PadBook for WalPadBook {
     }
 }
 
-/// Open a pad or WAL file with owner-only permissions (`0600`) on Unix WITHOUT `O_TRUNC`
-/// (closing H-02: never truncates an existing locked file prior to acquiring `try_lock()`).
-fn open_secret_file(path: &Path, create: bool) -> io::Result<File> {
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "arm")
+))]
+const UNIX_O_NOFOLLOW: i32 = 0o100000;
+
+#[cfg(all(
+    target_os = "linux",
+    not(any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "mips",
+        target_arch = "mips64"
+    ))
+))]
+const UNIX_O_NOFOLLOW: i32 = 0o400000;
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const UNIX_O_NOFOLLOW: i32 = 0x0100;
+
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))
+))]
+const UNIX_O_NOFOLLOW: i32 = 0;
+
+/// Open a pad or WAL file with owner-only permissions (`0600`) on Unix, `O_NOFOLLOW`,
+/// regular-file verification, and atomic `create_new(true)` when creating (closing H-02 / M-15).
+fn open_secret_file(path: &Path, create_new: bool) -> io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.read(true).write(true);
-    if create {
-        opts.create(true);
+    if create_new {
+        opts.create_new(true);
     }
     #[cfg(unix)]
-    opts.mode(0o600);
+    {
+        opts.mode(0o600);
+        if UNIX_O_NOFOLLOW != 0 {
+            opts.custom_flags(UNIX_O_NOFOLLOW);
+        }
+    }
     let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "secret pad/WAL path must be a regular file",
+        ));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1752,7 +1825,9 @@ mod tests {
 
         // 3. Mid-WAL corruption (corrupt record 0 followed by valid record 1) MUST fail!
         {
-            let mut f = open_secret_file(&wal_path, true).unwrap();
+            let mut f = open_secret_file(&wal_path, false).unwrap();
+            f.set_len(0).unwrap();
+            f.seek(SeekFrom::Start(0)).unwrap();
             f.write_all(WAL_MAGIC).unwrap();
             // Record 0: corrupt op byte
             f.write_all(&[0xFF; WAL_RECORD_LEN]).unwrap();
@@ -1838,7 +1913,7 @@ mod tests {
         }
         {
             let wal_path = WalPadBook::wal_path_for(&path);
-            let mut f = open_secret_file(&wal_path, true).unwrap();
+            let mut f = open_secret_file(&wal_path, false).unwrap();
             f.set_len(0).unwrap();
             f.seek(SeekFrom::Start(0)).unwrap();
             f.write_all(WAL_MAGIC).unwrap();
@@ -1898,10 +1973,18 @@ mod tests {
             assert_ne!(p.mac_r(), 0, "PadPage::generate must never emit mac_r == 0");
         }
 
-        // H-02 regression: degenerate mac_r == 0 must be rejected everywhere.
+        // H-02 / M-16 regression: degenerate mac_r == 0 must be rejected everywhere.
         let bad_page = PadPage::from_raw(9, vec![0xAA; FRAME_BYTES], 0, 123);
         assert!(matches!(seal_frame(&bad_page, b"hi"), Err(OtpError::DegenerateMacKey)));
-        let fake_tag = carter_wegman_mac(b"hello", 0, 123);
+        assert!(matches!(
+            carter_wegman_mac_checked(b"hello", 0, 123),
+            Err(OtpError::DegenerateMacKey)
+        ));
+        assert!(matches!(
+            carter_wegman_mac_checked(b"hello", PRIME_P, 123),
+            Err(OtpError::DegenerateMacKey)
+        ));
+        let fake_tag = 123u128.to_be_bytes();
         assert!(!verify_mac(b"hello", 0, 123, &fake_tag));
         assert!(!verify_mac(b"hello", PRIME_P, 123, &fake_tag));
         let mut mem = MemPadBook::new(FRAME_BYTES);
@@ -1925,16 +2008,16 @@ mod tests {
                 matches!(second, Err(OtpError::Io(ref e)) if e.kind() == io::ErrorKind::WouldBlock),
                 "H-09 regression: concurrent WalPadBook::open must be blocked by exclusive flock"
             );
-            // H-02 regression: concurrent WalPadBook::create must fail with WouldBlock and MUST
-            // NOT truncate or corrupt the actively locked pad file!
+            // H-02 / M-15 regression: concurrent WalPadBook::create uses atomic create_new(true)
+            // and fails closed with AlreadyExists without ever opening/truncating the locked file!
             let create_race = WalPadBook::create(
                 &lock_path,
                 FRAME_BYTES,
                 vec![PadPage::generate(99, FRAME_BYTES)],
             );
             assert!(
-                matches!(create_race, Err(OtpError::Io(ref e)) if e.kind() == io::ErrorKind::WouldBlock),
-                "H-02 regression: concurrent WalPadBook::create must fail with WouldBlock"
+                matches!(create_race, Err(OtpError::Io(ref e)) if e.kind() == io::ErrorKind::AlreadyExists),
+                "H-02/M-15 regression: concurrent WalPadBook::create must fail with AlreadyExists"
             );
             assert!(
                 fs::metadata(&lock_path).unwrap().len() >= PAD_HEADER_LEN,

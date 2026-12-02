@@ -75,11 +75,15 @@ const MAX_SUBSET_RECOVERY_ATTEMPTS: usize = 256;
 // Domain-separation & bijective mixing constants (< PRIME_P) for pure F_(2^127 - 1) math.
 const KT_DOMAIN_RELAY_SELECT: u128 = 0x4B54_5F52_454C_4159_5F53_454C_0001;
 const KT_DOMAIN_BSM_SAMPLER: u128 = 0x4B54_5F42_534D_5F53_414D_504C_0002;
-const KT_MIX_K1: u128 = 0x5B49_C731_8E2D_6A95_3F14_7C8B_2E61_4D37;
 const KT_MIX_K2: u128 = 0x3D82_F1A6_947C_5E2B_6193_8A4F_7D25_1C69;
 const KT_MIX_K3: u128 = 0x6A1E_7B53_2D94_8C6F_1E37_5B82_4A91_7F23;
 const KT_MIX_K4: u128 = 0x2F74_9C18_5E63_A1D7_48B2_6E95_3C1F_5A81;
-const KT_MIX_K5: u128 = 0x4E39_6D81_7B25_C4F3_9A61_2E87_5D13_6B49;
+
+/// Minimum stream blocks per BSM epoch (H-21: forbids trivial `blocks_per_epoch == 1`).
+pub const MIN_BSM_BLOCKS_PER_EPOCH: usize = 64;
+
+/// Maximum failed per-hop CW-MAC attempts tolerated per relay before burning its hop key (M-05).
+const MAX_FAILED_RELAY_ATTEMPTS: usize = 4;
 
 #[inline]
 fn zeroize_u64_slice(buf: &mut [u64]) {
@@ -97,28 +101,26 @@ fn zeroize_u128_slice(buf: &mut [u128]) {
     }
 }
 
-/// Bijective power map `x -> x^5 mod (2^127 - 1)` (`gcd(5, 2^127 - 2) = 1`).
-#[inline(always)]
-fn kt_pow5_mod(x: u128) -> u128 {
-    let x = reduce(x);
-    let x2 = mul_mod(x, x);
-    let x4 = mul_mod(x2, x2);
-    mul_mod(x4, x)
-}
-
-/// Pure information-theoretic bijective mixing function over `F_(2^127 - 1)`.
+/// H-21: Domain-separated keyed `SHA3-256` mixing function over `F_(2^127 - 1)` (replaces the
+/// invertible unkeyed 4-round `x^5` permutation so observing outputs can NEVER invert `seed`!).
 #[inline]
 fn kt_mix_field_elem(seed: u128, domain: u128, subject: u64, counter: u64) -> u128 {
-    let s0 = kt_pow5_mod(add_mod(reduce(seed), KT_MIX_K1));
-    let s1 = kt_pow5_mod(add_mod(
-        mul_mod(s0, KT_MIX_K2),
-        add_mod(reduce(domain), KT_MIX_K3),
-    ));
-    let s2 = kt_pow5_mod(add_mod(
-        mul_mod(s1, KT_MIX_K4),
-        add_mod(reduce(subject as u128), KT_MIX_K5),
-    ));
-    kt_pow5_mod(add_mod(mul_mod(s2, KT_MIX_K1), reduce(counter as u128)))
+    let mut attempt = 0u64;
+    loop {
+        let mut h = crate::keccak::Sha3_256::new();
+        h.update(b"VRNM_KT_MIX_SHA3_V2");
+        h.update(&reduce(seed).to_le_bytes());
+        h.update(&reduce(domain).to_le_bytes());
+        h.update(&subject.to_le_bytes());
+        h.update(&counter.to_le_bytes());
+        h.update(&attempt.to_le_bytes());
+        let d = h.finalize();
+        let v = u128::from_le_bytes(d[0..16].try_into().unwrap()) & PRIME_P;
+        if v < PRIME_P {
+            return v;
+        }
+        attempt = attempt.wrapping_add(1);
+    }
 }
 
 /// Fold arbitrary bytes into `F_(2^127 - 1)` using injective 15-byte limbs.
@@ -1257,21 +1259,35 @@ impl MultiPathPadTransport {
 
         let mut rejected_relays: Vec<(ValidatorId, String)> = Vec::new();
         let mut hop_verified: Vec<&SplitPadSharePacket> = Vec::with_capacity(packets.len());
+        let mut failed_attempts: BTreeMap<ValidatorId, usize> = BTreeMap::new();
 
-        // Step 1: Verify per-hop CW-MACs (consuming each relay's one-time hop key), canonical
-        // field bounds, and explicit expected_threshold_t.
+        // Step 1 (M-05): Verify per-hop CW-MACs via `hop_keys.get(...)` FIRST and remove the
+        // one-time hop key ONLY upon valid MAC verification (or after `MAX_FAILED_RELAY_ATTEMPTS`
+        // spoofed packets), so a 0-key attacker prepending garbage packets can NEVER burn honest
+        // relays' hop keys!
         for pkt in packets {
-            let Some(hop_key) = hop_keys.remove(&pkt.relay.validator_id) else {
-                rejected_relays.push((
-                    pkt.relay.validator_id,
-                    "missing or already-consumed relay hop key".into(),
-                ));
-                continue;
+            let vid = pkt.relay.validator_id;
+            let mac_ok = match hop_keys.get(&vid) {
+                Some(hop_key) => pkt.verify_hop_mac_ref(hop_key),
+                None => {
+                    rejected_relays.push((
+                        vid,
+                        "missing or already-consumed relay hop key".into(),
+                    ));
+                    continue;
+                }
             };
-            if !pkt.verify_hop_mac_ref(&hop_key) {
-                rejected_relays.push((pkt.relay.validator_id, "per-hop CW-MAC failed".into()));
+            if !mac_ok {
+                let count = failed_attempts.entry(vid).or_insert(0);
+                *count += 1;
+                if *count >= MAX_FAILED_RELAY_ATTEMPTS {
+                    let _ = hop_keys.remove(&vid);
+                }
+                rejected_relays.push((vid, "per-hop CW-MAC failed".into()));
                 continue;
             }
+            // Valid MAC -> consume (remove & zeroize on drop) the one-time relay hop key now!
+            let _consumed_key = hop_keys.remove(&vid);
             if pkt.threshold_t != expected_threshold_t
                 || pkt.threshold_t > pkt.total_m
                 || pkt.original_len == 0
@@ -1600,16 +1616,15 @@ impl Drop for BsmExtractionResult {
     }
 }
 
-/// Vadhan-inspired Sample-then-Extract Bounded-Storage Model (BSM) streaming OTP expander.
+/// Hardened Vadhan-inspired Sample-then-Extract Bounded-Storage Model (BSM) streaming OTP expander.
 ///
-/// Security model clarification (computational vs information-theoretic components):
-/// - `selected_block_index(stream_epoch)` expands the fixed 128 B sampler seed `K_1` across
-///   stream epochs using a deterministic 4-round `x^5` algebraic PRG over `F_(2^127 - 1)`. That
-///   epoch-index expansion is **computational**, NOT information-theoretic.
-/// - Conditioned on the bounded-storage adversary not archiving the selected 4,096-bit (512 B)
-///   public block, extracting 1,024 uniform bits (128 B) via
-///   `crate::turbo_crypto::toeplitz_hash_turbo` with the 640 B strong Toeplitz seed `K_2` is
-///   information-theoretic.
+/// Security hardening (H-21):
+/// - Enforces `blocks_per_epoch >= MIN_BSM_BLOCKS_PER_EPOCH` (`64`).
+/// - Uses domain-separated keyed `SHA3-256` (`VRNM_BSM_SELECT_V2`) for `selected_block_index`
+///   instead of the invertible 4-round `x^5` map.
+/// - Health-gates and deduplicates every sampled block (`seen_block_digests`), derives a fresh
+///   per-epoch Toeplitz seed via `SHAKE256`, and passes the Toeplitz extraction through a
+///   domain-separated keyed `SHAKE256` sponge KDF bound to `(stream_epoch, block_index, block_digest)`.
 /// - Volatile-zeroizes `K_1`, `K_2`, and sampled block buffers immediately upon
 ///   `finalize_and_burn(self)` and on `Drop`.
 pub struct BsmStreamExpander {
@@ -1618,6 +1633,7 @@ pub struct BsmStreamExpander {
     sampled_buf: [u8; BSM_SAMPLE_BLOCK_BYTES],
     blocks_per_epoch: usize,
     sampled_epochs: BTreeSet<u64>,
+    seen_block_digests: BTreeSet<[u8; 32]>,
     total_blocks_observed: usize,
     extracted_output: Vec<u8>,
 }
@@ -1635,17 +1651,18 @@ impl BsmStreamExpander {
         (k1, k2)
     }
 
-    /// Initialize a streaming BSM expander from shared `(K_1, K_2)` and epoch block count.
+    /// Initialize a streaming BSM expander from shared `(K_1, K_2)` and epoch block count
+    /// (`>= MIN_BSM_BLOCKS_PER_EPOCH = 64`, closing H-21).
     pub fn new(
         sampler_seed_k1: [u8; BSM_SAMPLER_SEED_BYTES],
         mut toeplitz_seed_k2: [u8; BSM_TOEPLITZ_SEED_BYTES],
         blocks_per_epoch: usize,
     ) -> Result<Self, KeyTransportError> {
-        if blocks_per_epoch == 0 {
+        if blocks_per_epoch < MIN_BSM_BLOCKS_PER_EPOCH {
             zeroize_slice(&mut toeplitz_seed_k2);
-            return Err(KeyTransportError::InvalidParameter(
-                "blocks_per_epoch must be > 0".into(),
-            ));
+            return Err(KeyTransportError::InvalidParameter(format!(
+                "blocks_per_epoch must be >= {MIN_BSM_BLOCKS_PER_EPOCH}, got {blocks_per_epoch}"
+            )));
         }
 
         let mut toeplitz_seed_words = [0u64; BSM_TOEPLITZ_SEED_WORDS];
@@ -1661,24 +1678,28 @@ impl BsmStreamExpander {
             sampled_buf: [0u8; BSM_SAMPLE_BLOCK_BYTES],
             blocks_per_epoch,
             sampled_epochs: BTreeSet::new(),
+            seen_block_digests: BTreeSet::new(),
             total_blocks_observed: 0,
             extracted_output: Vec::new(),
         })
     }
 
     /// Deterministically compute the unique sampled block index in `0..blocks_per_epoch` for
-    /// `stream_epoch` from `K_1` using rejection sampling over `F_(2^127 - 1)` (zero modulo bias).
+    /// `stream_epoch` from `K_1` using domain-separated keyed `SHA3-256` rejection sampling
+    /// (zero modulo bias and non-invertible, closing H-21).
     pub fn selected_block_index(&self, stream_epoch: u64) -> usize {
-        if self.blocks_per_epoch <= 1 {
-            return 0;
-        }
-        let r = add_mod(KT_MIX_K2, reduce(stream_epoch as u128));
-        let seed_scalar = kt_fold_bytes_field(&self.sampler_seed_k1, r);
         let bound = self.blocks_per_epoch as u128;
         let limit = PRIME_P - (PRIME_P % bound);
         let mut ctr = 0u64;
         loop {
-            let v = kt_mix_field_elem(seed_scalar, KT_DOMAIN_BSM_SAMPLER, stream_epoch, ctr);
+            let mut h = crate::keccak::Sha3_256::new();
+            h.update(b"VRNM_BSM_SELECT_V2");
+            h.update(&KT_DOMAIN_BSM_SAMPLER.to_le_bytes());
+            h.update(&self.sampler_seed_k1);
+            h.update(&stream_epoch.to_le_bytes());
+            h.update(&ctr.to_le_bytes());
+            let d = h.finalize();
+            let v = u128::from_le_bytes(d[0..16].try_into().unwrap()) & PRIME_P;
             if v < limit {
                 return (v % bound) as usize;
             }
@@ -1688,11 +1709,12 @@ impl BsmStreamExpander {
 
     /// Observe a single ephemeral block from the public high-rate stream.
     ///
-    /// - If `block_index != selected_block_index(stream_epoch)`, immediately discards the block
-    ///   without storing or hashing it and returns `Ok(false)`.
-    /// - If `block_index == selected_block_index(stream_epoch)`, extracts 1,024 bits (128 B)
-    ///   via `crate::turbo_crypto::toeplitz_hash_turbo`, volatile-zeroizes the sampled block
-    ///   buffer immediately, and returns `Ok(true)`.
+    /// H-21 hardening:
+    /// - Rejects low-entropy/degenerate sampled blocks via `check_entropy_health`.
+    /// - Rejects replayed sampled blocks across epochs via `seen_block_digests`.
+    /// - Rotates the Toeplitz seed per `stream_epoch` and binds the extracted keystream through
+    ///   a domain-separated keyed `SHAKE256` sponge KDF so linear `GF(2)` block combinations and
+    ///   all-zero inputs can never yield predictable or zero keystream!
     pub fn observe_stream_block(
         &mut self,
         stream_epoch: u64,
@@ -1718,11 +1740,23 @@ impl BsmStreamExpander {
                 block_bytes.len()
             )));
         }
-        if !self.sampled_epochs.insert(stream_epoch) {
+        if self.sampled_epochs.contains(&stream_epoch) {
             return Err(KeyTransportError::BsmStreamError(format!(
                 "stream_epoch {stream_epoch} was already sampled"
             )));
         }
+        // H-21: Health-gate sampled block before accepting or consuming epoch slot!
+        if let Err(err) = check_entropy_health(block_bytes, 6.0) {
+            return Err(KeyTransportError::EntropyHealthRejected(err.to_string()));
+        }
+        // H-21: Deduplicate sampled blocks across epochs so replayed stream blocks never repeat pads!
+        let block_digest = crate::keccak::sha3_256_domain(b"VRNM_BSM_BLOCK_V2", block_bytes);
+        if !self.seen_block_digests.insert(block_digest) {
+            return Err(KeyTransportError::BsmStreamError(
+                "replayed BSM stream block rejected across epochs".into(),
+            ));
+        }
+        self.sampled_epochs.insert(stream_epoch);
         self.total_blocks_observed += 1;
 
         self.sampled_buf.copy_from_slice(block_bytes);
@@ -1731,19 +1765,50 @@ impl BsmStreamExpander {
             raw_words[i] = u64::from_le_bytes(chunk.try_into().expect("8-byte block word"));
         }
 
+        // H-21: Derive per-epoch rotated Toeplitz seed via keyed SHAKE256(K1 || K2 || stream_epoch).
+        let mut seed_in = Vec::with_capacity(24 + BSM_SAMPLER_SEED_BYTES + BSM_TOEPLITZ_SEED_BYTES + 8);
+        seed_in.extend_from_slice(b"VRNM_BSM_TSEED_V2");
+        seed_in.extend_from_slice(&self.sampler_seed_k1);
+        for &w in &self.toeplitz_seed_words {
+            seed_in.extend_from_slice(&w.to_le_bytes());
+        }
+        seed_in.extend_from_slice(&stream_epoch.to_le_bytes());
+        let mut epoch_seed_bytes = [0u8; BSM_TOEPLITZ_SEED_BYTES];
+        crate::keccak::shake256(&seed_in, &mut epoch_seed_bytes);
+        zeroize_slice(&mut seed_in);
+        let mut epoch_seed_words = [0u64; BSM_TOEPLITZ_SEED_WORDS];
+        for (i, chunk) in epoch_seed_bytes.chunks_exact(8).enumerate() {
+            epoch_seed_words[i] = u64::from_le_bytes(chunk.try_into().unwrap());
+        }
+        zeroize_slice(&mut epoch_seed_bytes);
+
         let mut out_words = toeplitz_hash_turbo(
             &raw_words,
             BSM_SAMPLE_BLOCK_BITS,
-            &self.toeplitz_seed_words,
+            &epoch_seed_words,
             BSM_EXTRACT_BLOCK_BITS,
         );
+        zeroize_u64_slice(&mut epoch_seed_words);
 
-        self.extracted_output.reserve(BSM_EXTRACT_BLOCK_BYTES);
+        // H-21: Domain-separated keyed SHAKE256 sponge KDF binding `(K1, stream_epoch, block_index,
+        // block_digest, toeplitz_out)` so linear GF(2) relations (`x3 = x1 ^ x2`) cannot transfer!
+        let mut kdf_in = Vec::with_capacity(24 + BSM_SAMPLER_SEED_BYTES + 16 + 32 + BSM_EXTRACT_BLOCK_BYTES);
+        kdf_in.extend_from_slice(b"VRNM_BSM_EXTRACT_V2");
+        kdf_in.extend_from_slice(&self.sampler_seed_k1);
+        kdf_in.extend_from_slice(&stream_epoch.to_le_bytes());
+        kdf_in.extend_from_slice(&(block_index as u64).to_le_bytes());
+        kdf_in.extend_from_slice(&block_digest);
         for &w in &out_words {
-            self.extracted_output.extend_from_slice(&w.to_le_bytes());
+            kdf_in.extend_from_slice(&w.to_le_bytes());
         }
+        let mut final_block = [0u8; BSM_EXTRACT_BLOCK_BYTES];
+        crate::keccak::shake256(&kdf_in, &mut final_block);
+        zeroize_slice(&mut kdf_in);
+
+        self.extracted_output.extend_from_slice(&final_block);
 
         // Immediately burn the sampled ephemeral block and temporary word buffers.
+        zeroize_slice(&mut final_block);
         zeroize_slice(&mut self.sampled_buf);
         zeroize_u64_slice(&mut raw_words);
         zeroize_u64_slice(&mut out_words);
@@ -2254,6 +2319,7 @@ impl TieredKeyMesh {
 
         let mut active_tiers = Vec::with_capacity(contributions.len());
         let mut effective_weight_bps = 0u32;
+        let mut seen_contrib_digests: BTreeSet<[u8; 32]> = BTreeSet::new();
 
         for contrib in contributions {
             if contrib.tier == KeyTransportTier::SimulatedDevnet && !self.allow_simulated {
@@ -2265,6 +2331,33 @@ impl TieredKeyMesh {
                     contrib.tier,
                     contrib.key_bytes.len()
                 )));
+            }
+            // H-21: Health-check AND deduplicate EVERY individual tier contribution BEFORE
+            // crediting its PoP weight so `[Tier1PhysicalQkd(all-zeros), Tier4OfflineCourier(rand)]`
+            // or duplicated tier buffers can NEVER spoof Tier-1 QKD PoP weight!
+            let slice = &contrib.key_bytes[..out_len];
+            if slice.len() >= 32 {
+                if let Err(err) = check_entropy_health(slice, 6.0) {
+                    return Err(KeyTransportError::EntropyHealthRejected(format!(
+                        "tier {} failed individual entropy health check: {err}",
+                        contrib.tier
+                    )));
+                }
+            } else {
+                let all_zero = slice.iter().all(|&b| b == 0);
+                let all_same = slice.len() >= 2 && slice.iter().all(|&b| b == slice[0]);
+                if all_zero || all_same {
+                    return Err(KeyTransportError::EntropyHealthRejected(format!(
+                        "tier {} supplied degenerate short contribution (< 32 B)",
+                        contrib.tier
+                    )));
+                }
+            }
+            let contrib_digest = crate::keccak::sha3_256_domain(b"VRNM_TIER_CONTRIB_V2", slice);
+            if !seen_contrib_digests.insert(contrib_digest) {
+                return Err(KeyTransportError::EntropyHealthRejected(
+                    "duplicate tier key contribution buffer rejected".into(),
+                ));
             }
             active_tiers.push(contrib.tier);
             let w = contrib.tier.mainnet_pop_weight_bps();
@@ -2605,7 +2698,7 @@ mod tests {
     #[test]
     fn test_tier3_bsm_expander_with_turbo_toeplitz_and_seed_burn() {
         let (k1, k2) = BsmStreamExpander::generate_shared_seeds();
-        let blocks_per_epoch = 16usize;
+        let blocks_per_epoch = 64usize;
         let num_epochs = 8u64; // 8 epochs * 128 B = 1,024 B extracted OTP!
 
         let mut alice = BsmStreamExpander::new(k1, k2, blocks_per_epoch).unwrap();
@@ -2909,5 +3002,112 @@ mod tests {
             mesh_mainnet.compose_bytes(&[zero_short], 16),
             Err(KeyTransportError::EntropyHealthRejected(_))
         ));
+    }
+
+    #[test]
+    fn test_r5_h21_m05_bsm_hardening_tier_weight_spoofing_and_relay_hop_key_dos() {
+        // H-21 #1: blocks_per_epoch < 64 (including 1) MUST be rejected!
+        let (k1, k2) = BsmStreamExpander::generate_shared_seeds();
+        assert!(BsmStreamExpander::new(k1, k2, 1).is_err());
+        assert!(BsmStreamExpander::new(k1, k2, 63).is_err());
+
+        // H-21 #2: All-zero sampled block MUST fail entropy health check, and replaying the exact
+        // same high-entropy block across two epochs MUST be rejected!
+        let mut bsm = BsmStreamExpander::new(k1, k2, 64).unwrap();
+        let idx0 = bsm.selected_block_index(0);
+        assert!(matches!(
+            bsm.observe_stream_block(0, idx0, &[0u8; BSM_SAMPLE_BLOCK_BYTES]),
+            Err(KeyTransportError::EntropyHealthRejected(_))
+        ));
+        let mut good_blk = [0u8; BSM_SAMPLE_BLOCK_BYTES];
+        fill_os_random(&mut good_blk);
+        assert!(bsm.observe_stream_block(0, idx0, &good_blk).unwrap());
+        let idx1 = bsm.selected_block_index(1);
+        assert!(
+            bsm.observe_stream_block(1, idx1, &good_blk).is_err(),
+            "H-21: replayed BSM stream block across epochs must fail closed"
+        );
+
+        // H-21 #3: TieredKeyMesh MUST reject `[Tier1PhysicalQkd(all-zeros), Tier4OfflineCourier(rand)]`
+        // so Tier-1 QKD PoP weight (10,000 bps) can NEVER be spoofed with zero QKD entropy!
+        let mesh = TieredKeyMesh::mainnet();
+        let mut rand_t4 = vec![0u8; 64];
+        fill_os_random(&mut rand_t4);
+        assert!(matches!(
+            mesh.compose_bytes(
+                &[
+                    TierKeyContribution::new(KeyTransportTier::Tier1PhysicalQkd, vec![0u8; 64]),
+                    TierKeyContribution::new(KeyTransportTier::Tier4OfflineCourier, rand_t4.clone()),
+                ],
+                64,
+            ),
+            Err(KeyTransportError::EntropyHealthRejected(_))
+        ));
+        // Duplicate tier buffers MUST also be rejected!
+        assert!(matches!(
+            mesh.compose_bytes(
+                &[
+                    TierKeyContribution::new(KeyTransportTier::Tier1PhysicalQkd, rand_t4.clone()),
+                    TierKeyContribution::new(KeyTransportTier::Tier4OfflineCourier, rand_t4),
+                ],
+                64,
+            ),
+            Err(KeyTransportError::EntropyHealthRejected(_))
+        ));
+
+        // M-05: 0-key attacker prepending garbage packets with spoofed relay IDs MUST NOT burn
+        // honest relays' hop keys before valid packets are verified!
+        let relays = sample_disjoint_relays(4);
+        let mut secret = vec![0u8; 64];
+        fill_os_random(&mut secret);
+        let e2e_r = random_nonzero_field_elem();
+        let e2e_s = random_field_elem();
+        let hop_raw: Vec<(u128, u128, u128)> = (0..4)
+            .map(|_| {
+                (
+                    random_nonzero_field_elem(),
+                    random_field_elem(),
+                    random_field_elem(),
+                )
+            })
+            .collect();
+        let send_hops: Vec<RelayHopKey> = (0..4)
+            .map(|i| RelayHopKey::from_parts(hop_raw[i].0, hop_raw[i].1, hop_raw[i].2).unwrap())
+            .collect();
+        let (valid_packets, _) = MultiPathPadTransport::split_pad_chunk(
+            0xBEEF_0001,
+            7,
+            &secret,
+            3,
+            &relays,
+            E2eCwKey::from_parts(e2e_r, e2e_s).unwrap(),
+            send_hops,
+        )
+        .unwrap();
+        let hop_keys: BTreeMap<ValidatorId, RelayHopKey> = relays
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                (
+                    r.validator_id,
+                    RelayHopKey::from_parts(hop_raw[i].0, hop_raw[i].1, hop_raw[i].2).unwrap(),
+                )
+            })
+            .collect();
+        // Prepend 2 spoofed garbage packets targeting honest relays 1 and 2 before valid packets!
+        let mut spoof1 = valid_packets[0].clone();
+        spoof1.share_limbs[0] = add_mod(spoof1.share_limbs[0], 1);
+        let mut spoof2 = valid_packets[1].clone();
+        spoof2.share_limbs[0] = add_mod(spoof2.share_limbs[0], 1);
+        let mut mixed = vec![spoof1, spoof2];
+        mixed.extend(valid_packets);
+        let rec = MultiPathPadTransport::reconstruct_and_verify(
+            &mixed,
+            3,
+            E2eCwKey::from_parts(e2e_r, e2e_s).unwrap(),
+            hop_keys,
+        )
+        .unwrap();
+        assert_eq!(rec.pad_bytes, secret);
     }
 }

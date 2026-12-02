@@ -782,11 +782,24 @@ impl<E: EntropySource> EntropySource for FailClosedEntropySource<E> {
             zeroize_slice(buf);
             return Err(err);
         }
-        for chunk in buf.chunks_mut(MAX_STREAM_CHUNK_BYTES) {
+        // Apply tail-balancing chunk split so no trailing remainder is < MIN_HEALTH_CHUNK_BYTES
+        // and every byte passes full ALPHABET / MONOBIT / RUNS gating (closing M-08).
+        let mut offset = 0usize;
+        while offset < buf.len() {
+            let remaining = buf.len() - offset;
+            let chunk_len = if remaining > MAX_STREAM_CHUNK_BYTES
+                && remaining - MAX_STREAM_CHUNK_BYTES < MIN_HEALTH_CHUNK_BYTES
+            {
+                remaining - MIN_HEALTH_CHUNK_BYTES
+            } else {
+                remaining.min(MAX_STREAM_CHUNK_BYTES)
+            };
+            let chunk = &mut buf[offset..offset + chunk_len];
             if let Err(err) = self.monitor.gate(chunk) {
                 zeroize_slice(buf);
                 return Err(QkdError::from(err));
             }
+            offset += chunk_len;
         }
         Ok(())
     }
@@ -1707,9 +1720,10 @@ impl Etsi014QkdClient {
                 "number of requested keys must be >= 1".into(),
             ));
         }
-        if size_bits == 0 || size_bits % 8 != 0 {
+        if size_bits < 256 || size_bits % 8 != 0 {
             return Err(HwEntropyError::InvalidResponse(
-                "size_bits must be a positive multiple of 8".into(),
+                "size_bits must be a multiple of 8 and >= 256 bits for NIST SP 800-90B gating"
+                    .into(),
             ));
         }
         let expected_bytes = size_bits / 8;
@@ -1855,10 +1869,12 @@ impl Etsi014QkdClient {
                     HwEntropyError::InvalidResponse("missing 'key' field in key entry".into())
                 })?;
             let mut key_bytes = decode_base64(b64)?;
-            if key_bytes.is_empty() {
-                return Err(HwEntropyError::InvalidResponse(
-                    "KME returned empty key material".into(),
-                ));
+            if key_bytes.len() < 32 {
+                zeroize_slice(&mut key_bytes);
+                return Err(HwEntropyError::InvalidResponse(format!(
+                    "KME returned undersized key ({} bytes < 32-byte health-gate minimum)",
+                    key_bytes.len()
+                )));
             }
             if let Some(expected_len) = expected_len_bytes {
                 if key_bytes.len() != expected_len {
@@ -2202,7 +2218,8 @@ impl QkdKeyProvider for Etsi014QkdClient {
         } else {
             peer_id
         };
-        let size_bits = num_bytes
+        let req_bytes = num_bytes.max(MIN_HEALTH_CHUNK_BYTES);
+        let size_bits = req_bytes
             .checked_mul(8)
             .ok_or_else(|| QkdError::InvalidParameter("num_bytes bit-length overflow".into()))?;
         let mut keys = self
@@ -2211,7 +2228,14 @@ impl QkdKeyProvider for Etsi014QkdClient {
         let key = keys
             .pop()
             .ok_or_else(|| QkdError::EntropyFailure("KME returned no key".into()))?;
-        Ok(key.take_bytes())
+        let mut full = key.take_bytes();
+        if num_bytes < full.len() {
+            let out = full[..num_bytes].to_vec();
+            zeroize_slice(&mut full);
+            Ok(out)
+        } else {
+            Ok(full)
+        }
     }
 
     fn status(&self, peer_id: &str) -> QkdLinkStatus {

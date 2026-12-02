@@ -215,6 +215,13 @@ pub struct UssParams {
 impl UssParams {
     /// Construct maximum dishonest-majority parameters `k = num_verifiers - 1` surviving up to
     /// `N - 1` of `N` (99.9%) colluding verifiers against a `P = NP` unbounded adversary.
+    ///
+    /// **Consensus Transferability Boundary (H-02):** Because degree `k = N - 1` has zero algebraic
+    /// redundancy over `N` verifier points, a dishonest signer holding `A_0..A_L` can interpolate a
+    /// polynomial accepted by an arbitrary subset `S` of verifiers and rejected by `N \ S`.
+    /// Standalone `k = N - 1` USS is therefore **non-transferable** against a dishonest signer;
+    /// consensus-critical settlement MUST use `AuthTier::HybridDual` or gate irreversible slot burn
+    /// behind a BFT quorum (or choose `k + max_faults < num_verifiers`).
     pub fn full_dishonest_majority(num_verifiers: usize) -> Result<Self, UssError> {
         if num_verifiers == 0 || num_verifiers > USS_MAX_VERIFIERS {
             return Err(UssError::InvalidParams(format!(
@@ -225,6 +232,15 @@ impl UssParams {
             num_verifiers,
             collusion_threshold_k: num_verifiers - 1,
         })
+    }
+
+    /// Returns `true` iff `(num_verifiers, collusion_threshold_k)` provides strictly positive
+    /// algebraic redundancy (`k + max_faults < num_verifiers`) required for transferable consensus
+    /// agreement against a dishonest signer (H-02). Always `false` for `full_dishonest_majority`
+    /// when `max_faults >= 1`.
+    #[inline]
+    pub const fn is_consensus_transferable(&self, max_faults: usize) -> bool {
+        self.collusion_threshold_k.saturating_add(max_faults) < self.num_verifiers
     }
 
     /// Construct custom `(num_verifiers, collusion_threshold_k)` parameters with `k < num_verifiers`.

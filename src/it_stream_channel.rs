@@ -177,12 +177,19 @@ fn stream_wots_nibbles(msg16: &[u8; 16]) -> [u8; STREAM_WOTS_LEN] {
     out
 }
 
+/// M-02: Domain-separated payer channel anchor binding `(channel_id, payer_addr, ots_root)` so
+/// `ChannelDisputeProof::verify_dispute` cryptographically authenticates `self.cheater_addr`!
 #[inline]
-fn stream_anchor_from_ots_root(channel_id: u64, ots_root: &[u8; 16]) -> [u8; 32] {
-    let mut pre = [0u8; 8 + 16];
+fn stream_anchor_from_ots_root(
+    channel_id: u64,
+    payer_addr: &[u8; 32],
+    ots_root: &[u8; 16],
+) -> [u8; 32] {
+    let mut pre = [0u8; 8 + 32 + 16];
     pre[0..8].copy_from_slice(&channel_id.to_le_bytes());
-    pre[8..24].copy_from_slice(ots_root);
-    sha3_256_domain(b"VRNM_CH_ANCHOR_V4", &pre)
+    pre[8..40].copy_from_slice(payer_addr);
+    pre[40..56].copy_from_slice(ots_root);
+    sha3_256_domain(b"VRNM_CH_ANCHOR_V5", &pre)
 }
 
 /// Domain-separated per-checkpoint segment hash step (C-03): binds `(channel_id, segment_id)` so
@@ -241,6 +248,7 @@ fn stream_unilateral_close_msg(
 
 fn verify_stream_wots_merkle_anchor(
     channel_id: u64,
+    payer_addr: &[u8; 32],
     leaf_index: u16,
     msg16: &[u8; 16],
     wots_sig: &[[u8; 16]; STREAM_WOTS_LEN],
@@ -270,7 +278,7 @@ fn verify_stream_wots_merkle_anchor(
         };
         idx >>= 1;
     }
-    let derived_anchor = stream_anchor_from_ots_root(channel_id, &node);
+    let derived_anchor = stream_anchor_from_ots_root(channel_id, payer_addr, &node);
     ct_eq_32(&derived_anchor, expected_payer_anchor)
 }
 
@@ -307,8 +315,14 @@ impl fmt::Debug for StreamAmountCheckpoint {
 }
 
 impl StreamAmountCheckpoint {
-    /// Verify the payer's asymmetric WOTS+ Merkle signature against `expected_payer_anchor`.
-    pub fn verify_anchor(&self, channel_id: u64, expected_payer_anchor: &[u8; 32]) -> bool {
+    /// Verify the payer's asymmetric WOTS+ Merkle signature against `expected_payer_anchor`
+    /// cryptographically bound to `payer_addr` (M-02).
+    pub fn verify_anchor(
+        &self,
+        channel_id: u64,
+        payer_addr: &[u8; 32],
+        expected_payer_anchor: &[u8; 32],
+    ) -> bool {
         if self.leaf_index >= STREAM_CLOSE_RESERVED_LEAF
             || self.checkpoint_seq == 0
             || self.max_seq < self.checkpoint_seq
@@ -326,6 +340,7 @@ impl StreamAmountCheckpoint {
         );
         verify_stream_wots_merkle_anchor(
             channel_id,
+            payer_addr,
             self.leaf_index,
             &msg16,
             &self.wots_sig,
@@ -356,11 +371,12 @@ impl StreamAmountCheckpoint {
         expected_cum == cumulative_paid
     }
 
-    /// Verify BOTH the payer's asymmetric checkpoint signature AND bounded per-segment hashchain
-    /// reachability `H_seg^{seq - checkpoint_seq}(payer_preimage) == checkpoint_tip`.
+    /// Verify BOTH the payer's asymmetric checkpoint signature (bound to `payer_addr`, M-02) AND
+    /// bounded per-segment hashchain reachability `H_seg^{seq - checkpoint_seq}(payer_preimage) == checkpoint_tip`.
     pub fn verify_tick_non_repudiable(
         &self,
         channel_id: u64,
+        payer_addr: &[u8; 32],
         seq: u64,
         cumulative_paid: u64,
         payer_preimage: &[u8; 32],
@@ -369,7 +385,7 @@ impl StreamAmountCheckpoint {
         if !self.matches_payout(seq, cumulative_paid) {
             return false;
         }
-        if !self.verify_anchor(channel_id, expected_payer_anchor) {
+        if !self.verify_anchor(channel_id, payer_addr, expected_payer_anchor) {
             return false;
         }
         let delta = seq - self.checkpoint_seq;
@@ -466,11 +482,12 @@ impl fmt::Debug for UnilateralCloseClaim {
 
 impl UnilateralCloseClaim {
     /// Verify the payer's domain-separated WOTS+ signature over this unilateral close intent,
-    /// enforcing `1 <= stale_seq <= MAX_HASHCHAIN_STEPS` (closing C-11).
-    pub fn verify_anchor(&self, expected_payer_anchor: &[u8; 32]) -> bool {
+    /// enforcing `1 <= stale_seq <= MAX_HASHCHAIN_STEPS`, `leaf_index == STREAM_CLOSE_RESERVED_LEAF`,
+    /// and `payer_addr` binding inside `expected_payer_anchor` (closing C-11 & M-02).
+    pub fn verify_anchor(&self, payer_addr: &[u8; 32], expected_payer_anchor: &[u8; 32]) -> bool {
         if self.stale_seq == 0
             || self.stale_seq > MAX_HASHCHAIN_STEPS as u64
-            || (self.leaf_index as usize) >= STREAM_OTS_LEAVES
+            || self.leaf_index != STREAM_CLOSE_RESERVED_LEAF
         {
             return false;
         }
@@ -482,6 +499,7 @@ impl UnilateralCloseClaim {
         );
         verify_stream_wots_merkle_anchor(
             self.channel_id,
+            payer_addr,
             self.leaf_index,
             &msg16,
             &self.wots_sig,
@@ -1170,13 +1188,16 @@ impl ChannelDisputeProof {
         {
             return false;
         }
-        // H-08: Verify cryptographic proof that the payer actually signed a unilateral close claim
-        // at `(channel_id, stale_seq, stale_cumulative)` under the distinct close domain.
+        // H-08 / M-02: Verify cryptographic proof that the payer `self.cheater_addr` actually
+        // signed a unilateral close claim at `(channel_id, stale_seq, stale_cumulative)` using the
+        // reserved close leaf under `expected_payer_anchor` (authenticates `self.cheater_addr`!).
         if self.stale_close_claim.channel_id != self.channel_id
             || self.stale_close_claim.stale_seq != self.stale_seq
             || self.stale_close_claim.stale_cumulative != self.stale_cumulative
             || self.stale_close_claim.leaf_index == self.newer_checkpoint.leaf_index
-            || !self.stale_close_claim.verify_anchor(expected_payer_anchor)
+            || !self
+                .stale_close_claim
+                .verify_anchor(&self.cheater_addr, expected_payer_anchor)
         {
             return false;
         }
@@ -1190,10 +1211,11 @@ impl ChannelDisputeProof {
         if !ct_eq_u128(expected_tag, self.newer_tag) {
             return false;
         }
-        // C-03 & H-06: Verify payer-only WOTS+ Merkle checkpoint binding `newer_cumulative` AND
-        // bounded isolated per-segment hashchain reachability from `newer_payer_preimage`!
+        // C-03, H-06, M-02: Verify payer-only WOTS+ Merkle checkpoint binding `cheater_addr` +
+        // `newer_cumulative` AND bounded isolated per-segment hashchain reachability!
         self.newer_checkpoint.verify_tick_non_repudiable(
             self.channel_id,
+            &self.cheater_addr,
             self.newer_seq,
             self.newer_cumulative,
             &self.newer_payer_preimage,
@@ -1387,7 +1409,8 @@ impl ItStreamChannel {
         // Build payer-only 128-bit WOTS+ Merkle tree (256 leaves; isolated per-checkpoint
         // hashchain segments are generated lazily per checkpoint to close C-03 & L-08!).
         let payer_ots = StreamPayerOtsTree::generate(channel_id);
-        let payer_hash_anchor = stream_anchor_from_ots_root(channel_id, &payer_ots.root());
+        let payer_hash_anchor =
+            stream_anchor_from_ots_root(channel_id, &payer_addr, &payer_ots.root());
 
         Ok(Self {
             channel_id,
@@ -1464,7 +1487,9 @@ impl ItStreamChannel {
         next_seq: u64,
         new_cumulative: u64,
     ) -> Result<ItCwTick, ChannelError> {
-        if self.closed {
+        // M-02: Once unilateral close has been initiated (`close_leaf_used`), refuse emitting any
+        // further ticks so an honest payer can NEVER self-slash via a post-close tick!
+        if self.closed || self.payer_ots.close_leaf_used {
             return Err(ChannelError::ChannelClosed);
         }
         if next_seq <= self.last_emitted_seq {
@@ -1678,7 +1703,7 @@ impl ItStreamChannel {
             }
             if !tick
                 .checkpoint
-                .verify_anchor(self.channel_id, &self.payer_hash_anchor)
+                .verify_anchor(self.channel_id, &self.payer_addr, &self.payer_hash_anchor)
             {
                 return Err(ChannelError::InvalidAmountCheckpoint);
             }
@@ -1741,6 +1766,7 @@ impl ItStreamChannel {
         }
         if !stale_tick.checkpoint.verify_tick_non_repudiable(
             self.channel_id,
+            &self.payer_addr,
             stale_tick.seq,
             stale_tick.cumulative_paid,
             &stale_tick.payer_preimage,
@@ -1785,8 +1811,8 @@ impl ItStreamChannel {
         {
             return Err(ChannelError::NotAStaleDispute);
         }
-        // H-08: Cryptographically authenticate the payer's unilateral close intent!
-        if !stale_claim.verify_anchor(&self.payer_hash_anchor) {
+        // H-08 / M-02: Cryptographically authenticate the payer's unilateral close intent!
+        if !stale_claim.verify_anchor(&self.payer_addr, &self.payer_hash_anchor) {
             return Err(ChannelError::InvalidUnilateralCloseClaim);
         }
 
@@ -2244,6 +2270,7 @@ mod tests {
         assert!(
             !superseded_cp0.verify_tick_non_repudiable(
                 505,
+                &ch.payer_addr,
                 1_000,
                 1_000_000,
                 &last_tk.payer_preimage,
@@ -2345,7 +2372,7 @@ mod tests {
             .payer_ots
             .sign_unilateral_close(u64::MAX, 0, 1)
             .unwrap();
-        assert!(!huge_seq_claim.verify_anchor(&ch_huge.payer_hash_anchor));
+        assert!(!huge_seq_claim.verify_anchor(&ch_huge.payer_addr, &ch_huge.payer_hash_anchor));
 
         // Forgery B: stale_seq = 100 >= newer.seq (5) with stale_cumulative = 0 MUST be
         // contestable and 100% slashable!
@@ -2353,7 +2380,12 @@ mod tests {
             .payer_ots
             .sign_unilateral_close(100, 0, 2)
             .unwrap();
-        assert!(forged_zero_cum.verify_anchor(&ch.payer_hash_anchor));
+        assert!(forged_zero_cum.verify_anchor(&ch.payer_addr, &ch.payer_hash_anchor));
+        // M-02 #1: emit_tick MUST fail with ChannelClosed once unilateral close leaf is used!
+        assert!(matches!(
+            ch.emit_tick(6, 6_000),
+            Err(ChannelError::ChannelClosed)
+        ));
         let (proof, settlement) = ch.contest_stale_close(forged_zero_cum).unwrap();
         assert!(settlement.slashed_cheater);
         assert_eq!(settlement.payee_payout, 125_000);
@@ -2362,6 +2394,21 @@ mod tests {
             proof.revealed_newer_pad,
             &ch.payer_hash_anchor
         ));
+        // M-02 #2: Tampering cheater_addr in ChannelDisputeProof MUST fail verify_dispute!
+        let mut wrong_cheater = proof.clone();
+        wrong_cheater.cheater_addr[0] ^= 0xFF;
+        assert!(
+            !wrong_cheater.verify_dispute(
+                wrong_cheater.revealed_r,
+                wrong_cheater.revealed_newer_pad,
+                &ch.payer_hash_anchor
+            ),
+            "M-02: tampered cheater_addr must fail anchor authentication"
+        );
+        // M-02 #3: UnilateralCloseClaim with non-reserved leaf_index MUST fail verify_anchor!
+        let mut wrong_leaf = forged_zero_cum;
+        wrong_leaf.leaf_index = 0;
+        assert!(!wrong_leaf.verify_anchor(&ch.payer_addr, &ch.payer_hash_anchor));
 
         // L-02: HashchainStream Debug formatting MUST redact secret preimages!
         let hc = HashchainStream::new(808, 100, 8, [0xAB; 32]).unwrap();

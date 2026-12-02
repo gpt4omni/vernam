@@ -16,10 +16,14 @@ pub struct BftParams {
 
 impl BftParams {
     /// Validate that `(committee_size, max_faults, threshold)` satisfies all BFT safety and
-    /// quorum-intersection invariants (`N >= 4`, `N >= 3f + 1`, `t >= 2f + 1`, `t > N / 2`,
-    /// `t <= N - f`, `2t >= N + f + 1`) (closing L-04).
+    /// quorum-intersection invariants (`N >= 4`, `f >= 1`, `f == (N - 1) / 3`, `N >= 3f + 1`,
+    /// `t >= 2f + 1`, `t > N / 2`, `t <= N - f`, `2t >= N + f + 1`) (closing H-12 / L-04).
     pub const fn is_valid(&self) -> bool {
         if self.committee_size < MIN_BFT_COMMITTEE_SIZE {
+            return false;
+        }
+        let expected_faults = (self.committee_size - 1) / 3;
+        if self.max_faults < 1 || self.max_faults != expected_faults {
             return false;
         }
         let n = self.committee_size as u128;
@@ -250,6 +254,20 @@ mod tests {
         assert_eq!(sm.committed_height, 1);
         assert_eq!(sm.committed_tag, [2u8; 16]);
         assert!(!sm.has_lock);
+
+        // H-12 regression: reject max_faults == 0 or under-parameterized max_faults < (N - 1)/3.
+        let bad_zero_f = BftParams { committee_size: 10, max_faults: 0, threshold: 6 };
+        assert!(!bad_zero_f.is_valid());
+        assert!(!quorums_intersect_honestly(bad_zero_f, 6, 6));
+        assert_eq!(
+            sm.try_lock(2, 0, [3u8; 16], 6, bad_zero_f),
+            Err(BftSmError::InvalidCommitteeSize)
+        );
+        let bad_low_f = BftParams { committee_size: 10, max_faults: 1, threshold: 6 };
+        assert!(!bad_low_f.is_valid());
+        assert!(!quorums_intersect_honestly(bad_low_f, 6, 6));
+        let bad_high_f = BftParams { committee_size: 10, max_faults: 4, threshold: 7 };
+        assert!(!bad_high_f.is_valid());
     }
 }
 

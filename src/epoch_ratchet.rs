@@ -198,6 +198,17 @@ impl EpochRatchetEngine {
         S: AsRef<[AuthValue]>,
     {
         let old_epoch = self.current_epoch;
+        if old_engine.borrow().is_tainted() {
+            return Err(RatchetError::Spdz(SpdzError::Blame(
+                crate::spdz_mpc::BlameCertificate::new(
+                    session_id,
+                    None,
+                    None,
+                    crate::spdz_mpc::CheaterReason::GlobalMacCheckAbort,
+                    b"EPOCH_RATCHET_OLD_ENGINE_TAINTED".to_vec(),
+                ),
+            )));
+        }
         let new_epoch = old_epoch
             .checked_add(1)
             .ok_or(RatchetError::EpochOverflow)?;
@@ -254,6 +265,17 @@ impl EpochRatchetEngine {
         commit_scheme: &C,
     ) -> Result<RatchetedSpdzEpoch, RatchetError> {
         let old_epoch = self.current_epoch;
+        if old_engine.is_tainted() {
+            return Err(RatchetError::Spdz(SpdzError::Blame(
+                crate::spdz_mpc::BlameCertificate::new(
+                    session_id,
+                    None,
+                    None,
+                    crate::spdz_mpc::CheaterReason::GlobalMacCheckAbort,
+                    b"EPOCH_RATCHET_OLD_ENGINE_TAINTED".to_vec(),
+                ),
+            )));
+        }
         let new_epoch = old_epoch
             .checked_add(1)
             .ok_or(RatchetError::EpochOverflow)?;
@@ -355,7 +377,7 @@ impl EpochRatchetEngine {
 
         // 3. Verify BOTH `new_slots` under `new_engine` AND exact shifted cross-epoch blinded RLC
         //    equivalence against `old_engine`/`slots` BEFORE committing the epoch transition!
-        Self::verify_cross_epoch_equivalence_with_shift(
+        if let Err(err) = Self::verify_cross_epoch_equivalence_with_shift(
             sid,
             old_engine,
             slots,
@@ -363,7 +385,14 @@ impl EpochRatchetEngine {
             &new_slots,
             slot_shift,
             commit_scheme,
-        )?;
+        ) {
+            // C-01: If MAC verification aborted on either epoch, poison `old_engine` so the
+            // caller cannot retry or probe `alpha` across repeated failed ratchets.
+            if new_engine.is_tainted() {
+                old_engine.mark_tainted();
+            }
+            return Err(err);
+        }
 
         drop(delta_alpha_auth);
         drop(beaver_triples);
@@ -448,6 +477,17 @@ impl EpochRatchetEngine {
         S: AsRef<[AuthValue]>,
     {
         let old_epoch = self.current_epoch;
+        if old_engine.borrow().is_tainted() {
+            return Err(RatchetError::Spdz(SpdzError::Blame(
+                crate::spdz_mpc::BlameCertificate::new(
+                    session_id,
+                    None,
+                    None,
+                    crate::spdz_mpc::CheaterReason::GlobalMacCheckAbort,
+                    b"EPOCH_RATCHET_OLD_ENGINE_TAINTED".to_vec(),
+                ),
+            )));
+        }
         let new_epoch = old_epoch
             .checked_add(1)
             .ok_or(RatchetError::EpochOverflow)?;
@@ -504,6 +544,17 @@ impl EpochRatchetEngine {
         commit_scheme: &C,
     ) -> Result<RatchetedSpdzEpoch, RatchetError> {
         let old_epoch = self.current_epoch;
+        if old_engine.is_tainted() {
+            return Err(RatchetError::Spdz(SpdzError::Blame(
+                crate::spdz_mpc::BlameCertificate::new(
+                    session_id,
+                    None,
+                    None,
+                    crate::spdz_mpc::CheaterReason::GlobalMacCheckAbort,
+                    b"EPOCH_RATCHET_OLD_ENGINE_TAINTED".to_vec(),
+                ),
+            )));
+        }
         let new_epoch = old_epoch
             .checked_add(1)
             .ok_or(RatchetError::EpochOverflow)?;
@@ -530,7 +581,7 @@ impl EpochRatchetEngine {
             new_slots.push(acc);
         }
 
-        Self::verify_cross_epoch_equivalence_with_shift(
+        if let Err(err) = Self::verify_cross_epoch_equivalence_with_shift(
             session_id.wrapping_add(100),
             old_engine,
             old_slots,
@@ -538,7 +589,12 @@ impl EpochRatchetEngine {
             &new_slots,
             slot_shift,
             commit_scheme,
-        )?;
+        ) {
+            if new_engine.is_tainted() {
+                old_engine.mark_tainted();
+            }
+            return Err(err);
+        }
 
         self.current_epoch = new_epoch;
         let slots_ratcheted = new_slots.len();
@@ -1239,23 +1295,34 @@ mod tests {
         assert!(matches!(err, RatchetError::Blame(_)));
         assert_eq!(ratchet.current_epoch(), 7);
 
-        // Live balances & MAC keys MUST still open & verify cleanly!
-        assert_eq!(
-            old_engine.open_and_mac_check(4010, &old_slots[0], &commit).unwrap(),
-            42_000
-        );
-        assert_eq!(
-            old_engine.open_and_mac_check(4011, &old_slots[1], &commit).unwrap(),
-            13_370
-        );
+        // C-01 regression: MAC abort permanently taints `old_engine` so `alpha` can NEVER be reused
+        // post-abort, while underlying slot value shares remain untouched for safe recovery.
+        assert!(old_engine.is_tainted());
+        assert!(old_engine.open_and_mac_check(4010, &old_slots[0], &commit).is_err());
+        let sum0 = old_slots[0]
+            .shares()
+            .iter()
+            .fold(0u128, |a, s| crate::field::add_mod(a, s.value));
+        let sum1 = old_slots[1]
+            .shares()
+            .iter()
+            .fold(0u128, |a, s| crate::field::add_mod(a, s.value));
+        assert_eq!(sum0, 42_000);
+        assert_eq!(sum1, 13_370);
 
-        // 2. Aborted `try_handover_spdz_committee` returns `RatchetAbort` with untouched `old_engine`
-        // and `old_slots` intact!
-        let abort = match ratchet.try_handover_spdz_committee(4020, old_engine, old_slots, 1, &commit) {
+        // 2. Non-MAC parameter abort (`EmptyCommittee`) on a fresh untainted engine returns
+        // `RatchetAbort` with untouched untainted `old_engine` and `old_slots` intact!
+        let fresh_engine = SpdzProtocolEngine::new(cfg).unwrap();
+        let fresh_slots = vec![
+            fresh_engine.deal_secret(42_000).unwrap(),
+            fresh_engine.deal_secret(13_370).unwrap(),
+        ];
+        let abort = match ratchet.try_handover_spdz_committee(4020, fresh_engine, fresh_slots, 1, &commit) {
             Ok(_) => panic!("1-party handover must abort"),
             Err(a) => a,
         };
         assert!(matches!(abort.error, RatchetError::EmptyCommittee));
+        assert!(!abort.old_engine.is_tainted());
         assert_eq!(ratchet.current_epoch(), 7);
         assert_eq!(
             abort

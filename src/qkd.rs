@@ -178,6 +178,11 @@ pub fn check_entropy_health(
     data: &[u8],
     max_z_score: f64,
 ) -> Result<EntropyHealthStats, QkdError> {
+    if !max_z_score.is_finite() || max_z_score <= 0.0 {
+        return Err(QkdError::InvalidParameter(
+            "max_z_score must be finite and > 0.0".into(),
+        ));
+    }
     let total_bits = data.len() * 8;
     if total_bits == 0 {
         return Ok(EntropyHealthStats {
@@ -508,7 +513,10 @@ pub const fn toeplitz_seed_words(raw_bits: usize, out_bits: usize) -> usize {
     if raw_bits == 0 || out_bits == 0 {
         return 0;
     }
-    (raw_bits + out_bits - 1).div_ceil(64)
+    raw_bits
+        .saturating_add(out_bits)
+        .saturating_sub(1)
+        .div_ceil(64)
 }
 
 /// Blazing-fast word-level (`u64`) 2-universal Toeplitz hash over GF(2) for QKD privacy
@@ -548,12 +556,15 @@ pub fn toeplitz_hash_u64(
         )));
     }
 
-    let needed_seed_bits = raw_bits + out_bits - 1;
+    let needed_seed_bits = raw_bits
+        .checked_add(out_bits)
+        .and_then(|v| v.checked_sub(1))
+        .ok_or_else(|| QkdError::InvalidParameter("toeplitz seed bit-length overflow".into()))?;
     let needed_seed_words = needed_seed_bits.div_ceil(64);
     if seed.len() < needed_seed_words {
         return Err(QkdError::InsufficientSeedBits {
             needed: needed_seed_bits,
-            provided: seed.len() * 64,
+            provided: seed.len().saturating_mul(64),
         });
     }
 
@@ -727,41 +738,57 @@ impl Default for Bb84Config {
 }
 
 impl Bb84Config {
-    /// Validate physical and protocol parameter bounds.
+    /// Validate physical and protocol parameter bounds (closing M-14).
     pub fn validate(&self) -> Result<(), QkdError> {
-        if !(self.decoy_intensity > 0.0 && self.signal_intensity > self.decoy_intensity) {
+        if !self.decoy_intensity.is_finite()
+            || !self.signal_intensity.is_finite()
+            || !(self.decoy_intensity > 0.0 && self.signal_intensity > self.decoy_intensity)
+        {
             return Err(QkdError::InvalidParameter(
-                "must satisfy 0 < decoy_intensity < signal_intensity".into(),
+                "must satisfy finite 0 < decoy_intensity < signal_intensity".into(),
             ));
         }
-        if !(self.transmittance > 0.0 && self.transmittance <= 1.0) {
+        if !self.transmittance.is_finite()
+            || !(self.transmittance > 0.0 && self.transmittance <= 1.0)
+        {
             return Err(QkdError::InvalidParameter(
-                "transmittance must be in (0.0, 1.0]".into(),
+                "transmittance must be finite and in (0.0, 1.0]".into(),
             ));
         }
-        if !(0.0..=0.5).contains(&self.intrinsic_error_rate) {
+        if !self.intrinsic_error_rate.is_finite()
+            || !(0.0..=0.5).contains(&self.intrinsic_error_rate)
+        {
             return Err(QkdError::InvalidParameter(
-                "intrinsic_error_rate must be in [0.0, 0.5]".into(),
+                "intrinsic_error_rate must be finite and in [0.0, 0.5]".into(),
             ));
         }
-        if !(0.0..0.5).contains(&self.dark_count_rate) {
+        if !self.dark_count_rate.is_finite() || !(0.0..0.5).contains(&self.dark_count_rate) {
             return Err(QkdError::InvalidParameter(
-                "dark_count_rate must be in [0.0, 0.5)".into(),
+                "dark_count_rate must be finite and in [0.0, 0.5)".into(),
             ));
         }
-        if !(0.0 < self.max_qber && self.max_qber <= 0.25) {
-            return Err(QkdError::InvalidParameter(
-                "max_qber must be in (0.0, 0.25]".into(),
-            ));
+        if !self.max_qber.is_finite()
+            || !(0.0 < self.max_qber && self.max_qber <= BB84_QBER_ABORT_THRESHOLD)
+        {
+            return Err(QkdError::InvalidParameter(format!(
+                "max_qber must be finite and in (0.0, {BB84_QBER_ABORT_THRESHOLD}]"
+            )));
         }
-        if !(0.05..=0.5).contains(&self.qber_sample_fraction) {
+        if !self.qber_sample_fraction.is_finite()
+            || !(0.05..=0.5).contains(&self.qber_sample_fraction)
+        {
             return Err(QkdError::InvalidParameter(
-                "qber_sample_fraction must be in [0.05, 0.5]".into(),
+                "qber_sample_fraction must be finite and in [0.05, 0.5]".into(),
             ));
         }
         if self.min_decoy_pulses < 500 {
             return Err(QkdError::InvalidParameter(
                 "min_decoy_pulses must be at least 500".into(),
+            ));
+        }
+        if self.min_vacuum_pulses < 100 {
+            return Err(QkdError::InvalidParameter(
+                "min_vacuum_pulses must be at least 100".into(),
             ));
         }
         Ok(())
@@ -1002,26 +1029,40 @@ impl<E: EntropySource> Bb84Channel<E> {
             });
         }
 
-        let out_bits_total = num_bytes * 8;
+        let out_bits_total = num_bytes
+            .checked_mul(8)
+            .ok_or_else(|| QkdError::InvalidParameter("num_bytes bit-length overflow".into()))?;
         let num_blocks = num_bytes.div_ceil(PA_OUTPUT_BLOCK_BYTES);
 
-        // Plan per-block raw sifted bits (at least 2x compression + security margin per block)
-        // to remain comfortably above the Devetak-Winter / Leftover Hash Lemma bound even
-        // under non-zero optical QBER.
+        // Plan per-block raw sifted bits accounting for GLLP single-photon fraction Delta_1,
+        // finite-size QBER upper bound, per-block confirmation tag leakage (128 bits), and
+        // privacy-amplification security margin (closing H-14 / M-14).
         let margin = self.config.pa_security_margin_bits;
+        let mu = self.config.signal_intensity;
+        let eta = self.config.transmittance;
+        let expected_q_mu = (1.0 - (-eta * mu).exp()).max(1e-9);
+        let expected_delta_1 = ((mu * (-mu).exp() * eta) / expected_q_mu).clamp(0.20, 1.0);
+        // Include conservative finite-size QBER slack (+0.025) when sizing raw sifted blocks so
+        // honest noisy channels satisfy the strict GLLP + finite-size min-entropy bound.
+        let expected_qber_upper = (self.config.intrinsic_error_rate + 0.025).min(0.45);
+        let expected_e1 = (expected_qber_upper / expected_delta_1).min(0.45);
+        let expected_net_rate = (expected_delta_1 * (1.0 - binary_entropy(expected_e1))
+            - 1.35 * binary_entropy(self.config.intrinsic_error_rate.max(0.005)))
+        .clamp(0.10, 0.60);
+
         let mut block_out_bits = Vec::with_capacity(num_blocks);
         let mut block_raw_bits = Vec::with_capacity(num_blocks);
         let mut total_pa_raw_bits = 0usize;
 
         let mut remaining_bytes = num_bytes;
-        for block_idx in 0..num_blocks {
+        for _block_idx in 0..num_blocks {
             let chunk_bytes = remaining_bytes.min(PA_OUTPUT_BLOCK_BYTES);
             remaining_bytes -= chunk_bytes;
             let ob = chunk_bytes * 8;
-            // Conservative 2.25x raw-to-output ratio + security margin (+128 bits on block 0 for
-            // the post-reconciliation universal confirmation tag) rounded to 64-bit word.
-            let confirm_extra = if block_idx == 0 { 128 } else { 0 };
-            let rb = ((ob * 9 / 4) + margin + confirm_extra).max(512).div_ceil(64) * 64;
+            // Account for 128-bit confirmation tag margin + security margin on EVERY PA block.
+            let target_out_with_margins = ob + margin + 128;
+            let planned = ((target_out_with_margins as f64) / (expected_net_rate * 0.65)).ceil() as usize;
+            let rb = planned.max(1024).div_ceil(64) * 64;
             block_out_bits.push(ob);
             block_raw_bits.push(rb);
             total_pa_raw_bits += rb;
@@ -1029,7 +1070,7 @@ impl<E: EntropySource> Bb84Channel<E> {
 
         let frac = self.config.qber_sample_fraction;
         let sample_bits = (((total_pa_raw_bits as f64) * frac / (1.0 - frac)).ceil() as usize)
-            .max(512)
+            .max(1024)
             .div_ceil(64)
             * 64;
         let total_sifted_bits = total_pa_raw_bits + sample_bits;
@@ -1047,14 +1088,23 @@ impl<E: EntropySource> Bb84Channel<E> {
         let (signal_yield, decoy_yield, vacuum_yield, decoy_yield_ratio, y1_lower) =
             Self::verify_decoy_states(&self.config, &mut stream, total_sifted_bits * 2)?;
 
+        // Drop-zeroizing guard ensures `alice_sifted` and `bob_sifted` are ALWAYS wiped on any
+        // early `?` error path mid-sifting or reconciliation (closing L-01).
+        struct ZeroizeU64Vec(Vec<u64>);
+        impl Drop for ZeroizeU64Vec {
+            fn drop(&mut self) {
+                zeroize_u64_slice(&mut self.0);
+            }
+        }
+
         // Step 2: High-speed 64-photon bit-sliced BB84 transmission & basis sifting.
-        let mut alice_sifted = Vec::with_capacity(total_sifted_words);
-        let mut bob_sifted = Vec::with_capacity(total_sifted_words);
+        let mut alice_sifted_guard = ZeroizeU64Vec(Vec::with_capacity(total_sifted_words));
+        let mut bob_sifted_guard = ZeroizeU64Vec(Vec::with_capacity(total_sifted_words));
         let mut a_acc = 0u64;
         let mut b_acc = 0u64;
         let mut acc_bits = 0u32;
 
-        while alice_sifted.len() < total_sifted_words {
+        while alice_sifted_guard.0.len() < total_sifted_words {
             let alice_bits = stream.next_u64()?;
             let alice_bases = stream.next_u64()?;
             let bob_bases = stream.next_u64()?;
@@ -1095,12 +1145,12 @@ impl<E: EntropySource> Bb84Channel<E> {
                 b_acc |= b_bit << acc_bits;
                 acc_bits += 1;
                 if acc_bits == 64 {
-                    alice_sifted.push(a_acc);
-                    bob_sifted.push(b_acc);
+                    alice_sifted_guard.0.push(a_acc);
+                    bob_sifted_guard.0.push(b_acc);
                     a_acc = 0;
                     b_acc = 0;
                     acc_bits = 0;
-                    if alice_sifted.len() == total_sifted_words {
+                    if alice_sifted_guard.0.len() == total_sifted_words {
                         break;
                     }
                 }
@@ -1112,28 +1162,38 @@ impl<E: EntropySource> Bb84Channel<E> {
         let sample_words = sample_bits / 64;
         let mut errors = 0usize;
         for w in 0..sample_words {
-            errors += (alice_sifted[w] ^ bob_sifted[w]).count_ones() as usize;
+            errors += (alice_sifted_guard.0[w] ^ bob_sifted_guard.0[w]).count_ones() as usize;
         }
         let qber = errors as f64 / sample_bits as f64;
         self.last_qber = qber;
 
         if qber > self.config.max_qber {
-            zeroize_u64_slice(&mut alice_sifted);
-            zeroize_u64_slice(&mut bob_sifted);
             return Err(QkdError::EavesdropperDetected {
                 qber,
                 threshold: self.config.max_qber,
             });
         }
 
-        // Step 4: Discard sacrificed QBER sample words; reconcile remaining bits if noisy.
-        let alice_pa = &mut alice_sifted[sample_words..];
-        let bob_pa = &mut bob_sifted[sample_words..];
-        let mut leaked_reconciliation_bits = if qber > 0.0 || intrinsic_err > 0.0 {
-            reconcile_words_cascade(alice_pa, bob_pa, qber.max(intrinsic_err))
-        } else {
-            0
-        };
+        // Step 4: Discard sacrificed QBER sample words; reconcile each PA block independently so
+        // per-block reconciliation leakage is bounded accurately (closing M-14).
+        let alice_pa = &mut alice_sifted_guard.0[sample_words..];
+        let bob_pa = &mut bob_sifted_guard.0[sample_words..];
+        let mut block_reconcil_leak = vec![0usize; num_blocks];
+        let mut total_reconcil_leak = 0usize;
+        if qber > 0.0 || intrinsic_err > 0.0 {
+            let mut cursor = 0usize;
+            for (idx, &rb) in block_raw_bits.iter().enumerate() {
+                let rw = rb / 64;
+                let leaked = reconcile_words_cascade(
+                    &mut alice_pa[cursor..cursor + rw],
+                    &mut bob_pa[cursor..cursor + rw],
+                    qber.max(intrinsic_err),
+                );
+                block_reconcil_leak[idx] = leaked;
+                total_reconcil_leak += leaked;
+                cursor += rw;
+            }
+        }
 
         // Step 4b: ALWAYS run a 128-bit universal Carter-Wegman confirmation tag comparing
         // `alice_pa` and `bob_pa` BEFORE privacy amplification (aborting on any residual mismatch).
@@ -1149,28 +1209,64 @@ impl<E: EntropySource> Bb84Channel<E> {
         let bob_confirm = cw_confirm_tag_u64(bob_pa, confirm_r, confirm_s);
         zeroize_u128(&mut confirm_r);
         zeroize_u128(&mut confirm_s);
-        leaked_reconciliation_bits += 128;
 
         if !ct_eq_16(&alice_confirm, &bob_confirm) {
-            zeroize_u64_slice(&mut alice_sifted);
-            zeroize_u64_slice(&mut bob_sifted);
             return Err(QkdError::ReconciliationFailed(
                 "post-reconciliation universal confirmation tag mismatch".into(),
             ));
         }
 
-        // Verify Devetak-Winter / Renner extractable min-entropy budget.
-        let qber_bound = qber.max(intrinsic_err);
-        let h2 = binary_entropy(qber_bound);
-        let secure_capacity = ((total_pa_raw_bits as f64) * (1.0 - h2)).floor() as usize;
-        let needed_capacity =
-            out_bits_total + leaked_reconciliation_bits + margin * num_blocks;
-        if secure_capacity < needed_capacity {
-            zeroize_u64_slice(&mut alice_sifted);
-            zeroize_u64_slice(&mut bob_sifted);
+        // Step 4c: GLLP multi-photon tagging (Delta_1) and finite-size single-photon phase error
+        // rate e_1 privacy-amplification min-entropy verification (closing H-14 / M-14).
+        //
+        // Delta_1 = (mu * exp(-mu) * Y_1^L) / Q_mu (fraction of sifted bits from single-photon
+        // emissions; all n >= 2 multi-photon pulses are assumed fully leaked to a PNS adversary).
+        let delta_1 = if signal_yield > 0.0 && y1_lower > 0.0 {
+            ((mu * (-mu).exp() * y1_lower) / signal_yield).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        // One-sided finite-size QBER upper confidence bound (Wilson/Chernoff, eps_pe <= 1e-6).
+        let z = 4.7534243088f64; // Phi^{-1}(1 - 1e-6)
+        let z2 = z * z;
+        let m = sample_bits as f64;
+        let k = errors as f64;
+        let qber_upper = ((k + 0.5 * z2 + z * (k * (1.0 - k / m) + 0.25 * z2).sqrt()) / (m + z2))
+            .max(qber)
+            .max(intrinsic_err)
+            .min(0.5);
+        let e1 = if delta_1 > 0.0 {
+            (qber_upper / delta_1).min(0.5)
+        } else {
+            0.5
+        };
+        let gllp_rate = if delta_1 > 0.0 {
+            (delta_1 * (1.0 - binary_entropy(e1))).max(0.0)
+        } else {
+            0.0
+        };
+
+        // Verify per-block min-entropy (including 128-bit confirmation margin on EVERY block) AND
+        // aggregate min-entropy before releasing any Toeplitz PA output (closing H-14 / M-14).
+        let mut total_secure_capacity = 0usize;
+        for idx in 0..num_blocks {
+            let rb = block_raw_bits[idx];
+            let ob = block_out_bits[idx];
+            let block_cap = ((rb as f64) * gllp_rate).floor() as usize;
+            let block_needed = ob + block_reconcil_leak[idx] + 128 + margin;
+            if block_cap < block_needed {
+                return Err(QkdError::InsufficientSiftedBits {
+                    needed: block_needed,
+                    obtained: block_cap,
+                });
+            }
+            total_secure_capacity += block_cap;
+        }
+        let needed_capacity = out_bits_total + total_reconcil_leak + 128 * num_blocks + margin * num_blocks;
+        if total_secure_capacity < needed_capacity {
             return Err(QkdError::InsufficientSiftedBits {
                 needed: needed_capacity,
-                obtained: secure_capacity,
+                obtained: total_secure_capacity,
             });
         }
 
@@ -1201,9 +1297,9 @@ impl<E: EntropySource> Bb84Channel<E> {
             zeroize_u64_slice(&mut b_hash);
         }
 
-        // Wipe all intermediate raw sifted material before returning.
-        zeroize_u64_slice(&mut alice_sifted);
-        zeroize_u64_slice(&mut bob_sifted);
+        // Explicit drop wipes all intermediate raw sifted material before returning.
+        drop(alice_sifted_guard);
+        drop(bob_sifted_guard);
 
         self.total_delivered_bytes += num_bytes as u64;
 

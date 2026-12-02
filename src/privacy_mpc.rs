@@ -1840,23 +1840,29 @@ impl CoverFrame {
         Self { bytes }
     }
 
-    /// Verify the Carter-Wegman MAC in constant time (`ct_eq_16`) and decrypt the frame,
-    /// consuming and zeroizing `key`.
+    /// Verify the Carter-Wegman MAC in constant time (`ct_eq_16`) WITHOUT consuming `key`,
+    /// decrypting and burning `key` ONLY after MAC verification succeeds (closing M-12: an
+    /// unauthenticated spoofed frame can NEVER burn an honest peer's one-time `CoverFrameKey`).
     ///
     /// Returns `Ok(Some(payload))` for real frames and `Ok(None)` for dummy cover frames.
-    pub fn unseal(&self, key: CoverFrameKey) -> Result<Option<Vec<u8>>, MpcError> {
+    pub fn unseal(&self, key_slot: &mut Option<CoverFrameKey>) -> Result<Option<Vec<u8>>, MpcError> {
+        let Some(key_ref) = key_slot.as_ref() else {
+            return Err(MpcError::InvalidCoverFrame("cover frame key already consumed"));
+        };
         let mut body = [0u8; COVER_FRAME_BODY_SIZE];
         body.copy_from_slice(&self.bytes[..COVER_FRAME_BODY_SIZE]);
 
         let mut provided_tag = [0u8; COVER_FRAME_TAG_SIZE];
         provided_tag.copy_from_slice(&self.bytes[COVER_FRAME_BODY_SIZE..]);
-        let mut expected_tag = compute_carter_wegman_tag(&body, key.mac_r, key.mac_s);
+        let mut expected_tag = compute_carter_wegman_tag(&body, key_ref.mac_r, key_ref.mac_s);
         let mac_ok = ct_eq_16(&provided_tag, &expected_tag);
         zeroize_slice(&mut expected_tag);
         if !mac_ok {
             return Err(MpcError::InvalidCoverFrame("Carter-Wegman MAC mismatch"));
         }
 
+        // MAC verified! Now consume and zeroize the single-use `CoverFrameKey`.
+        let key = key_slot.take().expect("checked Some above");
         let mut plain = [0u8; COVER_FRAME_BODY_SIZE];
         for i in 0..COVER_FRAME_BODY_SIZE {
             plain[i] = body[i] ^ key.otp_pad[i];
@@ -2409,20 +2415,33 @@ mod tests {
         assert_eq!(traffic.dummy_frames(), 2);
 
         // Unsealing recovers exact payload for real frame and None for dummy frame.
+        let mut k_real_slot = Some(k_real_rx);
+        let mut k_dummy_slot = Some(k_dummy_rx);
         assert_eq!(
-            real_frame.unseal(k_real_rx).unwrap(),
+            real_frame.unseal(&mut k_real_slot).unwrap(),
             Some(payload.to_vec())
         );
-        assert_eq!(dummy_frame.unseal(k_dummy_rx).unwrap(), None);
+        assert!(k_real_slot.is_none());
+        assert_eq!(dummy_frame.unseal(&mut k_dummy_slot).unwrap(), None);
+        assert!(k_dummy_slot.is_none());
 
-        // Bit-flip tampering anywhere in body or MAC tag is detected in constant time.
+        // M-12 regression: spoofed/tampered frame fails MAC check WITHOUT burning the key so the
+        // genuine frame still decrypts cleanly right afterward!
         let (k_tx, k_rx) = CoverFrameKey::generate_pair();
-        let mut tampered = CoverFrame::seal_real(b"transfer", k_tx).unwrap();
+        let genuine = CoverFrame::seal_real(b"transfer", k_tx).unwrap();
+        let mut tampered = CoverFrame::from_bytes(*genuine.as_bytes());
         tampered.as_bytes_mut()[10] ^= 0x01;
+        let mut k_rx_slot = Some(k_rx);
         assert_eq!(
-            tampered.unseal(k_rx),
+            tampered.unseal(&mut k_rx_slot),
             Err(MpcError::InvalidCoverFrame("Carter-Wegman MAC mismatch"))
         );
+        assert!(k_rx_slot.is_some(), "spoofed frame must NOT consume CoverFrameKey");
+        assert_eq!(
+            genuine.unseal(&mut k_rx_slot).unwrap(),
+            Some(b"transfer".to_vec())
+        );
+        assert!(k_rx_slot.is_none());
     }
 
     #[test]

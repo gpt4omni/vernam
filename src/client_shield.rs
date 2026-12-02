@@ -36,6 +36,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::ct_hardening::ct_eq_u128;
 use crate::field::{
@@ -295,12 +296,16 @@ impl fmt::Debug for ValidatorVaultShares {
 
 /// Complete `(N + 1)`-party Client-Blinded Shielded Vault coordinator pairing Party `0`
 /// (user's local device) with Parties `1..=N` (network validators).
+///
+/// Enforces fail-closed epoch poisoning (C-01): ANY MAC check abort permanently latches
+/// `tainted = true` and rejects all subsequent operations until fresh key rotation.
 pub struct ClientBlindedVault {
     pub num_validators: usize,
     pub range_bits: usize,
     pub client: ClientVaultShare,
     pub validators: ValidatorVaultShares,
     claimed_notes: BTreeSet<[u8; 32]>,
+    tainted: AtomicBool,
 }
 
 impl ClientBlindedVault {
@@ -353,6 +358,7 @@ impl ClientBlindedVault {
             client,
             validators,
             claimed_notes: BTreeSet::new(),
+            tainted: AtomicBool::new(false),
         })
     }
 
@@ -430,6 +436,7 @@ impl ClientBlindedVault {
             client,
             validators,
             claimed_notes: BTreeSet::new(),
+            tainted: AtomicBool::new(false),
         })
     }
 
@@ -449,7 +456,30 @@ impl ClientBlindedVault {
         Ok((r_mask, r_auth))
     }
 
+    /// Returns `true` if this vault's `(alpha_0 + alpha_net)` MAC key epoch has been permanently
+    /// invalidated after a MAC check abort (closing C-01).
+    #[inline]
+    pub fn is_tainted(&self) -> bool {
+        self.tainted.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn mark_tainted(&self) {
+        self.tainted.store(true, Ordering::Release);
+    }
+
     fn build_engine(&self) -> Result<SpdzProtocolEngine, VaultError> {
+        if self.is_tainted() {
+            return Err(VaultError::ValidatorTamperingDetected(
+                BlameCertificate::new(
+                    0,
+                    None,
+                    None,
+                    CheaterReason::GlobalMacCheckAbort,
+                    b"CLIENT_VAULT_MAC_EPOCH_TAINTED".to_vec(),
+                ),
+            ));
+        }
         let cfg = SpdzCommitteeConfig::new(self.num_validators + 1, self.range_bits)?;
         let mut keys = Vec::with_capacity(self.num_validators + 1);
         keys.push(SpdzPartyKey::new(0, self.client.alpha_0)?);
@@ -578,20 +608,93 @@ impl ClientBlindedVault {
         self.validators.validator_shares = updated.shares()[1..].to_vec();
     }
 
-    /// Reconstruct and SPDZ-MAC-verify the user's true balance locally.
+    /// Reconstruct and SPDZ-MAC-verify the user's true balance strictly locally on the client
+    /// WITHOUT revealing Party-0's residual `sigma_0` to validators (closing C-01).
     ///
     /// Catches ANY active tampering by up to 100% of network validators (`1..=N`) OR by a
-    /// corrupted client (`Party 0`) with soundness `<= 1 / (2^127 - 1)`.
+    /// corrupted client (`Party 0`) with soundness `<= 1 / (2^127 - 1)` and permanently poisons
+    /// this vault's MAC key epoch on abort.
     pub fn verify_and_reconstruct_balance<C: SpdzCommitmentScheme>(
         &self,
         session_id: u64,
-        commit_scheme: &C,
+        _commit_scheme: &C,
     ) -> Result<u128, VaultError> {
-        let engine = self.build_engine()?;
+        if self.is_tainted() {
+            return Err(VaultError::ValidatorTamperingDetected(
+                BlameCertificate::new(
+                    session_id,
+                    None,
+                    None,
+                    CheaterReason::GlobalMacCheckAbort,
+                    b"CLIENT_VAULT_MAC_EPOCH_TAINTED".to_vec(),
+                ),
+            ));
+        }
         let bal = self.assembled_balance()?;
-        Ok(engine
-            .open_and_mac_check(session_id, &bal, commit_scheme)
-            .map_err(VaultError::ValidatorTamperingDetected)?)
+        let n_total = self.num_validators + 1;
+        if bal.len() != n_total || self.validators.validator_alpha_keys.len() != self.num_validators {
+            return Err(VaultError::Spdz(SpdzError::PartyMismatch));
+        }
+        let mut opened = 0u128;
+        let mut mac_sum = 0u128;
+        for (i, s) in bal.shares().iter().enumerate() {
+            if s.party_id as usize != i {
+                return Err(VaultError::ValidatorTamperingDetected(
+                    BlameCertificate::new(
+                        session_id,
+                        Some(i as u16),
+                        None,
+                        CheaterReason::MissingPartyShare,
+                        (s.party_id as u128).to_le_bytes().to_vec(),
+                    ),
+                ));
+            }
+            if s.value >= PRIME_P || s.mac >= PRIME_P {
+                return Err(VaultError::ValidatorTamperingDetected(
+                    BlameCertificate::new(
+                        session_id,
+                        Some(i as u16),
+                        None,
+                        CheaterReason::NonCanonicalElement,
+                        s.value.to_le_bytes().to_vec(),
+                    ),
+                ));
+            }
+            opened = add_mod(opened, s.value);
+            mac_sum = add_mod(mac_sum, s.mac);
+        }
+        let mut alpha_total = self.client.alpha_0;
+        for k in &self.validators.validator_alpha_keys {
+            alpha_total = add_mod(alpha_total, k.alpha_share());
+        }
+        let mut expected_mac = mul_mod(alpha_total, opened);
+        let ok = ct_eq_u128(mac_sum, expected_mac);
+        let mut residual_local = sub_mod(mac_sum, expected_mac);
+        zeroize_u128(&mut alpha_total);
+        zeroize_u128(&mut mac_sum);
+        zeroize_u128(&mut expected_mac);
+
+        if !ok {
+            self.mark_tainted();
+            let mut h = Sha3_256::new();
+            h.update(b"VRNM_VAULT_LOCAL_ABORT_V1");
+            h.update(&session_id.to_le_bytes());
+            h.update(&self.client.owner_addr);
+            h.update(&residual_local.to_le_bytes());
+            let digest = h.finalize();
+            zeroize_u128(&mut residual_local);
+            return Err(VaultError::ValidatorTamperingDetected(
+                BlameCertificate::new(
+                    session_id,
+                    None,
+                    None,
+                    CheaterReason::GlobalMacCheckAbort,
+                    digest.to_vec(),
+                ),
+            ));
+        }
+        zeroize_u128(&mut residual_local);
+        Ok(opened)
     }
 
     /// Create an authenticated claimable [`ShieldedDepositNote`] destined for `self.client.owner_addr`
@@ -750,21 +853,32 @@ impl ClientBlindedVault {
             let meta_diff = note
                 .meta_tag_auth
                 .sub_const(expected_meta, vault_engine.party_keys())?;
-            let meta_open = vault_engine
-                .open_and_mac_check(session_id, &meta_diff, commit_scheme)
-                .map_err(VaultError::ValidatorTamperingDetected)?;
+            let meta_open = match vault_engine.open_and_mac_check(session_id, &meta_diff, commit_scheme) {
+                Ok(v) => v,
+                Err(cert) => {
+                    if vault_engine.is_tainted() {
+                        self.mark_tainted();
+                    }
+                    return Err(VaultError::ValidatorTamperingDetected(cert));
+                }
+            };
             if !ct_eq_u128(meta_open, 0) {
                 return Err(VaultError::InvalidNoteCommitment);
             }
 
             // C-08: Verify `range_bits` SPDZ range proof on `note.amount_shares` under `vault_engine`.
-            Self::verify_spdz_range_proof(
+            if let Err(err) = Self::verify_spdz_range_proof(
                 session_id.wrapping_add(10),
                 &vault_engine,
                 &note.amount_shares,
                 &note.amount_bits,
                 commit_scheme,
-            )?;
+            ) {
+                if vault_engine.is_tainted() {
+                    self.mark_tainted();
+                }
+                return Err(err);
+            }
             // M-03: Also enforce out-of-band `expected_sender_key` authentication in the
             // `(N + 1)`-share branch (including all 1-validator vaults!) via zero-leak masked opening.
             if let Some(key) = expected_sender_key {
@@ -773,9 +887,20 @@ impl ClientBlindedVault {
                 };
                 let (mut r_mask, r_vault) = Self::preprocess_input_mask(&vault_engine)?;
                 let masked_vault = note.amount_shares.add(&r_vault)?;
-                let u_open = vault_engine
-                    .open_and_mac_check(session_id.wrapping_add(200), &masked_vault, commit_scheme)
-                    .map_err(VaultError::ValidatorTamperingDetected)?;
+                let u_open = match vault_engine.open_and_mac_check(
+                    session_id.wrapping_add(200),
+                    &masked_vault,
+                    commit_scheme,
+                ) {
+                    Ok(v) => v,
+                    Err(cert) => {
+                        zeroize_u128(&mut r_mask);
+                        if vault_engine.is_tainted() {
+                            self.mark_tainted();
+                        }
+                        return Err(VaultError::ValidatorTamperingDetected(cert));
+                    }
+                };
                 let mut v_plain = sub_mod(u_open, r_mask);
                 zeroize_u128(&mut r_mask);
                 let expected_tag = compute_sender_note_auth_tag(
@@ -805,9 +930,20 @@ impl ClientBlindedVault {
         let mut r_cand = random_field_elem();
         let r_cand_auth = vault_engine.deal_secret(r_cand)?;
         let masked_cand = candidate.add(&r_cand_auth)?;
-        let cand_u = vault_engine
-            .open_and_mac_check(session_id.wrapping_add(300), &masked_cand, commit_scheme)
-            .map_err(VaultError::ValidatorTamperingDetected)?;
+        let cand_u = match vault_engine.open_and_mac_check(
+            session_id.wrapping_add(300),
+            &masked_cand,
+            commit_scheme,
+        ) {
+            Ok(v) => v,
+            Err(cert) => {
+                zeroize_u128(&mut r_cand);
+                if vault_engine.is_tainted() {
+                    self.mark_tainted();
+                }
+                return Err(VaultError::ValidatorTamperingDetected(cert));
+            }
+        };
         let mut cand_plain = sub_mod(cand_u, r_cand);
         zeroize_u128(&mut r_cand);
         if cand_plain > self.max_range_value() {
@@ -824,26 +960,36 @@ impl ClientBlindedVault {
         }
         let cand_bits = vault_engine.deal_bits(cand_plain)?;
         zeroize_u128(&mut cand_plain);
-        Self::verify_spdz_range_proof(
+        if let Err(err) = Self::verify_spdz_range_proof(
             session_id.wrapping_add(400),
             &vault_engine,
             &candidate,
             &cand_bits,
             commit_scheme,
-        )?;
+        ) {
+            if vault_engine.is_tainted() {
+                self.mark_tainted();
+            }
+            return Err(err);
+        }
 
         // Re-blind with a fresh zero-sum additive mask so validators cannot correlate pre/post shares.
         let mut slots = [candidate];
         let (vd, md) = vault_engine.generate_honest_pss_deltas(1)?;
         let gamma = random_nonzero_field_elem();
-        vault_engine.authenticated_pss_refresh(
+        if let Err(err) = vault_engine.authenticated_pss_refresh(
             session_id.wrapping_add(700),
             &mut slots,
             &vd,
             &md,
             gamma,
             commit_scheme,
-        )?;
+        ) {
+            if vault_engine.is_tainted() {
+                self.mark_tainted();
+            }
+            return Err(err.into());
+        }
 
         self.write_back_balance(&slots[0]);
         self.claimed_notes.insert(note.note_id);
@@ -893,7 +1039,7 @@ impl ClientBlindedVault {
             .collect::<Result<Vec<_>, _>>()?;
         let blind_triple = engine.generate_beaver_triple()?;
 
-        engine.execute_verified_transfer(
+        if let Err(err) = engine.execute_verified_transfer(
             session_id,
             &mut sender_bal,
             &mut note_out,
@@ -904,7 +1050,12 @@ impl ClientBlindedVault {
             blind_triple,
             gamma,
             &commit,
-        )?;
+        ) {
+            if engine.is_tainted() {
+                self.mark_tainted();
+            }
+            return Err(err.into());
+        }
 
         // H-12: Construct the full authenticated note STRICTLY BEFORE debiting the live vault
         // balance so any error leaves the vault balance 100% atomic and untouched!

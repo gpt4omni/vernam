@@ -168,9 +168,16 @@ fn parse_json_object(json: &str) -> Result<std::collections::BTreeMap<String, Js
                     _ => return Err(OtsError::InvalidEncoding("unknown JSON escape".into())),
                 }
             } else {
-                let s = std::str::from_utf8(&bytes[*p..])
-                    .map_err(|_| OtsError::InvalidEncoding("invalid UTF-8 in JSON".into()))?;
-                let ch = s.chars().next().unwrap();
+                // M-10: Reject raw ASCII control characters (< 0x20, e.g. ANSI ESC/newline spoofing)
+                // and slice `json[*p..]` directly in O(1) per char instead of O(N^2) UTF-8 re-scan!
+                if b < 0x20 {
+                    return Err(OtsError::InvalidEncoding(format!(
+                        "unescaped control character 0x{b:02x} in JSON string"
+                    )));
+                }
+                let ch = json[*p..].chars().next().ok_or_else(|| {
+                    OtsError::InvalidEncoding("invalid UTF-8 boundary in JSON".into())
+                })?;
                 out.push(ch);
                 *p += ch.len_utf8();
             }
@@ -424,6 +431,35 @@ impl WatchOnlyWallet {
         let pubkey = OtsPublicKey::from_bytes(&pk_bytes)?;
         if pubkey.address() != address {
             return Err(OtsError::AddressMismatch);
+        }
+        // M-10: Cross-validate optional metadata fields (`network`, `tree_height`, `total_leaves`)
+        // against the cryptographically decoded address & pubkey whenever present!
+        if let Some(net_str) = json_opt_str_strict(&map, "network")? {
+            let expected_net = match network {
+                Network::Mainnet => "mainnet",
+                Network::Testnet => "testnet",
+            };
+            if !net_str.eq_ignore_ascii_case(expected_net) {
+                return Err(OtsError::InvalidEncoding(format!(
+                    "watch-only metadata 'network' ({net_str}) disagrees with address HRP ({expected_net})"
+                )));
+            }
+        }
+        if let Some(th) = json_opt_u64_strict(&map, "tree_height")?
+            && th != pubkey.tree_height as u64
+        {
+            return Err(OtsError::InvalidEncoding(format!(
+                "watch-only metadata 'tree_height' ({th}) disagrees with pubkey ({})",
+                pubkey.tree_height
+            )));
+        }
+        if let Some(tl) = json_opt_u64_strict(&map, "total_leaves")?
+            && tl != (1u64 << pubkey.tree_height)
+        {
+            return Err(OtsError::InvalidEncoding(format!(
+                "watch-only metadata 'total_leaves' ({tl}) disagrees with pubkey ({})",
+                1u64 << pubkey.tree_height
+            )));
         }
         let tier_raw = json_opt_u64_strict(&map, "auth_tier")?.unwrap_or(AuthTier::OtsHash as u64);
         let tier_u8 = u8::try_from(tier_raw)
@@ -777,42 +813,17 @@ fn derive_verifier_export_keys(
     vid: u32,
     kdf_rounds: u32,
 ) -> ([u8; 32], [u8; 32]) {
-    let mut state = [0u8; 32];
-    let mut h = crate::keccak::Sha3_256::new();
-    h.update(b"VRNM_USS_VSHARE_KDF_V2");
-    h.update(verifier_key);
-    h.update(salt);
-    h.update(&vid.to_be_bytes());
-    if let Some(pw) = passphrase {
-        h.update(&[1u8]);
-        h.update(&(pw.len() as u64).to_be_bytes());
-        h.update(pw);
-    } else {
-        h.update(&[0u8]);
-    }
-    state.copy_from_slice(&h.finalize());
-    let rounds = if passphrase.is_some() {
-        kdf_rounds.max(1)
-    } else {
-        1
-    };
-    for r in 0..rounds {
-        let mut hr = crate::keccak::Sha3_256::new();
-        hr.update(b"VRNM_USS_VSHARE_ITER");
-        hr.update(&state);
-        hr.update(salt);
-        hr.update(&r.to_be_bytes());
-        state.copy_from_slice(&hr.finalize());
-    }
-    let mut he = crate::keccak::Sha3_256::new();
-    he.update(b"VRNM_USS_VSHARE_ENC");
-    he.update(&state);
-    let enc_key = he.finalize();
-    let mut hm = crate::keccak::Sha3_256::new();
-    hm.update(b"VRNM_USS_VSHARE_MAC");
-    hm.update(&state);
-    let mac_key = hm.finalize();
-    crate::field::zeroize_slice(&mut state);
+    // H-04: Derive a domain-separated 32-byte salt binding `(verifier_key, salt, vid)` and invoke
+    // the shared memory-hard Balloon KDF (`ots_wal::derive_keystore_keys`).
+    let mut hs = crate::keccak::Sha3_256::new();
+    hs.update(b"VRNM_USS_VSHARE_BALLOON_SALT_V2");
+    hs.update(verifier_key);
+    hs.update(salt);
+    hs.update(&vid.to_be_bytes());
+    let mut kdf_salt = hs.finalize();
+    let rounds = if passphrase.is_some() { kdf_rounds } else { 1 };
+    let (enc_key, mac_key) = crate::ots_wal::derive_keystore_keys(passphrase, &kdf_salt, rounds);
+    crate::field::zeroize_slice(&mut kdf_salt);
     (enc_key, mac_key)
 }
 
@@ -974,6 +985,22 @@ impl UssVerifierExportBundle {
         let mut salt = [0u8; 16];
         salt.copy_from_slice(&raw_slice[13..29]);
         let kdf_rounds = u32::from_be_bytes(raw_slice[29..33].try_into().unwrap());
+        // H-04: Bound untrusted `kdf_rounds` STRICTLY BEFORE executing KDF (prevents 4.29B-iter CPU DoS!).
+        if passphrase.is_some() {
+            if !(crate::ots_wal::MIN_KDF_ROUNDS..=crate::ots_wal::MAX_KDF_ROUNDS)
+                .contains(&kdf_rounds)
+            {
+                return Err(OtsError::InvalidEncoding(format!(
+                    "USS verifier export kdf_rounds {kdf_rounds} outside [{}, {}]",
+                    crate::ots_wal::MIN_KDF_ROUNDS,
+                    crate::ots_wal::MAX_KDF_ROUNDS
+                )));
+            }
+        } else if kdf_rounds != 1 {
+            return Err(OtsError::InvalidEncoding(format!(
+                "unencrypted USS verifier export must have kdf_rounds == 1, got {kdf_rounds}"
+            )));
+        }
         let body_end = raw_slice.len() - 32;
         let stored_mac: [u8; 32] = raw_slice[body_end..].try_into().unwrap();
         let (mut enc_key, mut mac_key) =
@@ -1012,12 +1039,22 @@ impl UssVerifierExportBundle {
                 p.len()
             )));
         }
+        let expected_verifier_x = (vid_u32 as u64)
+            .checked_add(1)
+            .ok_or_else(|| OtsError::InvalidEncoding("verifier_x overflow".into()))?;
         let mut shares = Vec::with_capacity(count);
         for i in 0..count {
             let start = 36 + i * UssVerifierShare::BYTE_LEN;
-            shares.push(UssVerifierShare::from_bytes(
-                &p[start..start + UssVerifierShare::BYTE_LEN],
-            )?);
+            let share =
+                UssVerifierShare::from_bytes(&p[start..start + UssVerifierShare::BYTE_LEN])?;
+            // H-04: Enforce every decrypted share matches the file's authenticated verifier coordinate!
+            if share.verifier_x != expected_verifier_x {
+                return Err(OtsError::InvalidEncoding(format!(
+                    "USS verifier share verifier_x {} != expected {expected_verifier_x}",
+                    share.verifier_x
+                )));
+            }
+            shares.push(share);
         }
         Ok((VernamAddress::from_bytes(acct_bytes), shares))
     }
@@ -1176,11 +1213,42 @@ pub fn online_prepare_unsigned_tx(
 /// - `ots_keystore.bin`'s MAC-authenticated header declares `AuthTier::HybridDual` (even if
 ///   `uss_slots.bin` is missing after backup restore, closing H-02), OR
 /// - `UnsignedTxFile.auth_tier` requests `AuthTier::HybridDual` (closing H-02).
+/// Maximum automatic leaf fast-forward allowed from an untrusted `unsigned_tx.json` file before
+/// requiring an explicit operator override (`airgapped_sign_tx_file_with_leaf_override`, H-06).
+pub const MAX_AUTO_RPC_LEAF_FAST_FORWARD: u32 = 16;
+
+/// Step 3A (Air-Gapped): Sign an `UnsignedTxFile` offline (`AuthTier::OtsHash`, WAL burn-before-sign).
+///
+/// Enforces strict downgrade protection (M-09) and bounds untrusted RPC `min_unused_leaf` jumps to
+/// `<= MAX_AUTO_RPC_LEAF_FAST_FORWARD` (`16`) so a malicious RPC cannot burn an entire cold wallet
+/// in one signature (H-06). Use [`airgapped_sign_tx_file_with_leaf_override`] for deliberate
+/// backup-restore jumps exceeding 16 leaves.
 pub fn airgapped_sign_tx_file(
     cold_dir: impl AsRef<Path>,
     passphrase: Option<&[u8]>,
     unsigned_path: impl AsRef<Path>,
     signed_out_path: impl AsRef<Path>,
+) -> Result<SignedTxFile, OtsError> {
+    airgapped_sign_tx_file_inner(cold_dir, passphrase, unsigned_path, signed_out_path, false)
+}
+
+/// Step 3A (Air-Gapped, explicit operator leaf-jump override): Same as [`airgapped_sign_tx_file`]
+/// but explicitly permits `unsigned.min_unused_leaf` jumps exceeding `MAX_AUTO_RPC_LEAF_FAST_FORWARD`.
+pub fn airgapped_sign_tx_file_with_leaf_override(
+    cold_dir: impl AsRef<Path>,
+    passphrase: Option<&[u8]>,
+    unsigned_path: impl AsRef<Path>,
+    signed_out_path: impl AsRef<Path>,
+) -> Result<SignedTxFile, OtsError> {
+    airgapped_sign_tx_file_inner(cold_dir, passphrase, unsigned_path, signed_out_path, true)
+}
+
+fn airgapped_sign_tx_file_inner(
+    cold_dir: impl AsRef<Path>,
+    passphrase: Option<&[u8]>,
+    unsigned_path: impl AsRef<Path>,
+    signed_out_path: impl AsRef<Path>,
+    allow_large_leaf_jump: bool,
 ) -> Result<SignedTxFile, OtsError> {
     let cold_dir = cold_dir.as_ref();
     if cold_dir.join("uss_slots.bin").exists() {
@@ -1190,18 +1258,32 @@ pub fn airgapped_sign_tx_file(
         });
     }
     let unsigned = UnsignedTxFile::load_json(unsigned_path)?;
-    if unsigned.auth_tier == AuthTier::HybridDual {
+    // M-09: Reject ANY non-OtsHash tier (`ItUss` or `HybridDual`)!
+    if unsigned.auth_tier != AuthTier::OtsHash {
         return Err(OtsError::AuthTierDowngrade {
-            required: AuthTier::HybridDual,
+            required: unsigned.auth_tier,
             provided: AuthTier::OtsHash,
         });
     }
     let mut ks = OtsKeystoreWal::open(cold_dir, passphrase)?;
-    if ks.auth_tier() == AuthTier::HybridDual {
+    if ks.auth_tier() != AuthTier::OtsHash {
         return Err(OtsError::AuthTierDowngrade {
-            required: AuthTier::HybridDual,
+            required: ks.auth_tier(),
             provided: AuthTier::OtsHash,
         });
+    }
+    // H-06: Guard against malicious/MITM RPC `min_unused_leaf` cold-wallet leaf exhaustion!
+    if !allow_large_leaf_jump
+        && unsigned.min_unused_leaf
+            > ks.next_leaf_index()
+                .saturating_add(MAX_AUTO_RPC_LEAF_FAST_FORWARD)
+    {
+        return Err(OtsError::InvalidEncoding(format!(
+            "untrusted min_unused_leaf {} exceeds local next_leaf {} + MAX_AUTO_RPC_LEAF_FAST_FORWARD ({}); use explicit operator override",
+            unsigned.min_unused_leaf,
+            ks.next_leaf_index(),
+            MAX_AUTO_RPC_LEAF_FAST_FORWARD
+        )));
     }
     let signed_tx = ks.sign_tx_crash_safe(&unsigned.tx, Some(unsigned.min_unused_leaf))?;
     let file = SignedTxFile { signed_tx };
@@ -1216,6 +1298,26 @@ pub fn airgapped_sign_hybrid_tx_file(
     unsigned_path: impl AsRef<Path>,
     signed_out_path: impl AsRef<Path>,
 ) -> Result<SignedTxFile, OtsError> {
+    airgapped_sign_hybrid_tx_file_inner(cold_dir, passphrase, unsigned_path, signed_out_path, false)
+}
+
+/// Step 3B (Air-Gapped, explicit operator leaf-jump override) for `AuthTier::HybridDual`.
+pub fn airgapped_sign_hybrid_tx_file_with_leaf_override(
+    cold_dir: impl AsRef<Path>,
+    passphrase: Option<&[u8]>,
+    unsigned_path: impl AsRef<Path>,
+    signed_out_path: impl AsRef<Path>,
+) -> Result<SignedTxFile, OtsError> {
+    airgapped_sign_hybrid_tx_file_inner(cold_dir, passphrase, unsigned_path, signed_out_path, true)
+}
+
+fn airgapped_sign_hybrid_tx_file_inner(
+    cold_dir: impl AsRef<Path>,
+    passphrase: Option<&[u8]>,
+    unsigned_path: impl AsRef<Path>,
+    signed_out_path: impl AsRef<Path>,
+    allow_large_leaf_jump: bool,
+) -> Result<SignedTxFile, OtsError> {
     let cold_dir = cold_dir.as_ref();
     let unsigned = UnsignedTxFile::load_json(unsigned_path)?;
     if unsigned.auth_tier == AuthTier::ItUss {
@@ -1225,6 +1327,18 @@ pub fn airgapped_sign_hybrid_tx_file(
         });
     }
     let mut ks = OtsKeystoreWal::open(cold_dir, passphrase)?;
+    if !allow_large_leaf_jump
+        && unsigned.min_unused_leaf
+            > ks.next_leaf_index()
+                .saturating_add(MAX_AUTO_RPC_LEAF_FAST_FORWARD)
+    {
+        return Err(OtsError::InvalidEncoding(format!(
+            "untrusted min_unused_leaf {} exceeds local next_leaf {} + MAX_AUTO_RPC_LEAF_FAST_FORWARD ({}); use explicit operator override",
+            unsigned.min_unused_leaf,
+            ks.next_leaf_index(),
+            MAX_AUTO_RPC_LEAF_FAST_FORWARD
+        )));
+    }
     let mut uss_book = UssWalBook::open_encrypted(cold_dir.join("uss_slots.bin"), passphrase)?;
     let signed_tx =
         ks.sign_hybrid_tx_crash_safe(&unsigned.tx, &mut uss_book, Some(unsigned.min_unused_leaf))?;
@@ -1634,6 +1748,88 @@ mod tests {
         assert!(matches!(
             WatchOnlyWallet::from_json_str(&bad_tier_json),
             Err(OtsError::InvalidEncoding(_))
+        ));
+    }
+
+    #[test]
+    fn test_r5_h04_h06_m09_m10_cold_wallet_regressions() {
+        let dir = TempDir::new("r5_cold_reg");
+        fs::create_dir_all(dir.path()).unwrap();
+
+        // H-04: Crafted 73-byte USS verifier export with kdf_rounds = u32::MAX MUST fail instantly
+        // BEFORE executing KDF!
+        let mut forged = Vec::new();
+        forged.extend_from_slice(USS_EXPORT_ENC_MAGIC);
+        forged.extend_from_slice(&0u32.to_be_bytes());
+        forged.extend_from_slice(&[0x11u8; 16]);
+        forged.extend_from_slice(&u32::MAX.to_be_bytes());
+        forged.extend_from_slice(&[0u8; 36 + 32]);
+        let forged_path = dir.path().join("dos_vk.bin");
+        fs::write(&forged_path, &forged).unwrap();
+        let start = std::time::Instant::now();
+        let res = UssVerifierExportBundle::load_verifier_file_encrypted(
+            &forged_path,
+            &[0x22u8; 32],
+            Some(b"pw"),
+        );
+        assert!(res.is_err(), "H-04: u32::MAX kdf_rounds must be rejected immediately");
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(1),
+            "H-04: kdf_rounds check must happen BEFORE KDF execution"
+        );
+
+        // M-10: Raw control char (< 0x20) in JSON string and mismatched network/tree_height MUST fail!
+        let bad_ctrl = "{\"name\":\"alice\x1b[31m\"}";
+        assert!(parse_json_object(bad_ctrl).is_err());
+
+        let cold = TempDir::new("r5_ots_cold");
+        let (watch, _wp) =
+            airgapped_keygen_ots(cold.path(), "ots_cold", Network::Mainnet, 6, None, false)
+                .unwrap();
+        let bad_net = watch.to_json_string().replace("\"mainnet\"", "\"testnet\"");
+        assert!(WatchOnlyWallet::from_json_str(&bad_net).is_err());
+        let bad_height = watch.to_json_string().replace("\"tree_height\": 6", "\"tree_height\": 10");
+        assert!(WatchOnlyWallet::from_json_str(&bad_height).is_err());
+
+        // H-06: Malicious RPC returning `min_unused_leaf = 63` (> MAX_AUTO_RPC_LEAF_FAST_FORWARD)
+        // MUST fail closed in airgapped_sign_tx_file without burning leaves!
+        let uns_path = dir.path().join("jump_unsigned.json");
+        let sig_path = dir.path().join("jump_signed.json");
+        let recip = VernamAddress::from_bytes([0x55u8; 32]);
+        online_prepare_unsigned_tx(&watch, recip, 100, 10, 1, 500, 60, None, &uns_path).unwrap();
+        assert!(
+            airgapped_sign_tx_file(cold.path(), None, &uns_path, &sig_path).is_err(),
+            "H-06: unbounded min_unused_leaf jump must fail closed"
+        );
+        // Verify local leaf was NOT burned!
+        let ks_check = OtsKeystoreWal::open(cold.path(), None).unwrap();
+        assert_eq!(ks_check.next_leaf_index(), 0);
+        drop(ks_check);
+
+        // M-09: AuthTier::ItUss keystore MUST refuse OtsHash downgrade AND reject spend-domain
+        // `sign_message_crash_safe_with_min_leaf`!
+        let it_dir = TempDir::new("r5_ituss_cold");
+        let mut it_ks = OtsKeystoreWal::create_offline_with_tier(
+            it_dir.path(),
+            Network::Mainnet,
+            4,
+            AuthTier::ItUss,
+            None,
+        )
+        .unwrap();
+        let utx = UnsignedTx::express(Network::Mainnet, it_ks.address(), recip, 100, 10, 1, 500);
+        assert!(matches!(
+            it_ks.sign_tx_crash_safe(&utx, None),
+            Err(OtsError::AuthTierDowngrade { .. })
+        ));
+        assert!(matches!(
+            it_ks.sign_message_crash_safe_with_min_leaf(
+                crate::ots_sig::TxDomain::Express,
+                Network::Mainnet.chain_id(),
+                b"spend",
+                None
+            ),
+            Err(OtsError::AuthTierDowngrade { .. })
         ));
     }
 }

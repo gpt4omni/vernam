@@ -26,12 +26,18 @@
 //!    - Folded across senders under post-commit non-zero `gamma` (`0 -> 1`) into an `N`-verifier
 //!      evaluation vector `[T_0 .. T_{N-1}]` (`16 * N` bytes total, ZERO polynomial degree blowup!).
 //!    - Pure-IT soundness: `<= 2 * B_u / (2^127 - 1)` (`< 2^-110` for `B_u = 16,384`).
-//! 4. **Mode B — Transferable Linear Folded Multireceiver USS (Exact Degree `N - 1`, Pure-IT `P = NP`-Proof)**:
+//! 4. **Mode B: Linear Folded Multireceiver USS (Exact Degree `N - 1`, Pure-IT `P = NP`-Proof)**:
 //!    - Strictly linear per-tx degree-`(N - 1)` polynomials `sigma_i(X) = A_{0,i}(X) + w0_i * A_{1,i}(X) + w1_i * A_{2,i}(X)`.
-//!    - Folded under post-commit `gamma` into ONE exact degree-`(N - 1)` polynomial
+//!    - Folded under context-bound post-commit `gamma` into ONE exact degree-`(N - 1)` polynomial
 //!      `Sigma_batch(X) = sum_{i=0}^{B-1} gamma^i * sigma_i(X)` (`16 * N` bytes TOTAL for `16,384`
-//!      txs = `0.015 B/tx`!), verifiable by any honest verifier `V_h` against `N - 1` colluders
+//!      txs = `0.015 B/tx`), verifiable by any honest verifier `V_h` against `N - 1` colluders
 //!      with forgery probability `<= B / (2^127 - 1)` (`< 2^-112` for `B = 16,384`).
+//!    - **Consensus Transferability Boundary (H-02):** Because degree `N - 1` has zero algebraic
+//!      redundancy across `N` verifier points, a dishonest signer who holds `A_0..A_2` can craft a
+//!      polynomial accepted by a subset `S` of verifiers and rejected by `N \ S`. Consequently,
+//!      standalone degree-`(N - 1)` Mode B USS is **not** algebraically transferable against a
+//!      dishonest signer; consensus-critical settlement requires `AuthTier::HybridDual` or BFT
+//!      quorum gating strictly before irreversible slot burn.
 //! 5. **`O(log B)` Bisection Blame (`bisect_invalid_tx`) & Compact Fraud Proofs (`<= 3.5 KB`)**:
 //!    - Pinpoints the exact offending tx index in `<= ceil(log2(B))` steps (or blames a cheating
 //!      proposer who refuses/corrupts bisection halves).
@@ -49,12 +55,14 @@ use crate::field::{
     PRIME_P, add_mod, ct_eq_u128, fill_os_random, mul_mod, random_field_elem,
     random_nonzero_field_elem, sub_mod, zeroize_slice, zeroize_u128,
 };
-use crate::keccak::{Sha3_256, ct_eq_32, sha3_256_domain};
+use crate::keccak::{Sha3_256, ct_eq_32, sha3_256_domain, shake256};
 use crate::ots_sig::{
     OTS_PUBKEY_BYTES, OtsError, OtsPublicKey, OtsSignature, TxDomain, UNSIGNED_TX_SIGNING_BYTES,
     UnsignedTx, verify_ots_signature,
 };
-use crate::ots_wal::OtsKeystoreWal;
+use crate::ots_wal::{
+    DEFAULT_KDF_ROUNDS, MAX_KDF_ROUNDS, MIN_KDF_ROUNDS, OtsKeystoreWal, derive_keystore_keys,
+};
 
 /// Canonical version byte for [`SessionDelegationHeader`].
 pub const SESSION_DELEGATION_VERSION: u8 = 1;
@@ -419,8 +427,15 @@ const HOT_SESS_OTS_HEIGHT: usize = 6; // 64 hot leaves per compact session tree
 const HOT_SESS_OTS_LEAVES: usize = 1 << HOT_SESS_OTS_HEIGHT;
 const HOT_SESS_SIG_BYTES: usize = 2 + 32 + 16 + HOT_SESS_WOTS_LEN * 16 + HOT_SESS_OTS_HEIGHT * 16; // 706 B
 const HOT_SESS_WAL_MAGIC: &[u8; 8] = b"VRNMHSW1";
+const HOT_SESS_WAL_MAGIC_V2: &[u8; 8] = b"VRNMHSW2";
 const HOT_SESS_WAL_HEADER_LEN: usize = 8 + 32 + 32 + 32; // magic + seed + pub_seed + header_mac = 104 B
+// V2 encrypted header: magic(8) + flags(4) + kdf_rounds(4) + salt(32) + enc_seed(32) + pub_seed(32) + hdr_mac(32) = 144 B
+const HOT_SESS_WAL_V2_HEADER_LEN: usize = 8 + 4 + 4 + 32 + 32 + 32 + 32;
+const HOT_SESS_WAL_FLAG_ENCRYPTED: u32 = 0x0000_0001;
 const HOT_SESS_WAL_REC_LEN: usize = 8 + 2 + 16 + 32; // seq + leaf + sig_rand + rec_mac = 58 B
+/// Compact 36-byte witness prefix for non-canonical offending tx payloads (`b"DX32" || tx_digest`, H-03).
+const NON_CANONICAL_TX_WITNESS_MAGIC: &[u8; 4] = b"DX32";
+const NON_CANONICAL_TX_WITNESS_LEN: usize = 4 + 32;
 
 #[inline]
 fn hot_sess_chain_step(
@@ -521,6 +536,36 @@ fn hot_sess_root_commitment(pub_seed: &[u8; 32], root_16: &[u8; 16]) -> [u8; 32]
 
 #[inline]
 #[allow(clippy::too_many_arguments)]
+fn hot_sess_spend_msg16_from_digest(
+    pub_seed: &[u8; 32],
+    sig_rand: &[u8; 16],
+    cert_id: &[u8; 32],
+    lane: SessionLane,
+    shard_id: u16,
+    epoch: u64,
+    amount: u64,
+    seq: u64,
+    tx_digest: &[u8; 32],
+) -> [u8; 16] {
+    let mut h = Sha3_256::new();
+    h.update(b"VRNM_HOTSESS_SPEND_V2");
+    h.update(pub_seed);
+    h.update(sig_rand);
+    h.update(cert_id);
+    h.update(&[lane.to_u8()]);
+    h.update(&shard_id.to_be_bytes());
+    h.update(&epoch.to_be_bytes());
+    h.update(&amount.to_be_bytes());
+    h.update(&seq.to_be_bytes());
+    h.update(tx_digest);
+    let d = h.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&d[0..16]);
+    out
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
 fn hot_sess_spend_msg16(
     pub_seed: &[u8; 32],
     sig_rand: &[u8; 16],
@@ -533,21 +578,76 @@ fn hot_sess_spend_msg16(
     tx_bytes: &[u8],
 ) -> [u8; 16] {
     let tx_digest = sha3_256_domain(b"VRNM_HOTSESS_TX_V1", tx_bytes);
-    let mut h = Sha3_256::new();
-    h.update(b"VRNM_HOTSESS_SPEND_V2");
-    h.update(pub_seed);
-    h.update(sig_rand);
-    h.update(cert_id);
-    h.update(&[lane.to_u8()]);
-    h.update(&shard_id.to_be_bytes());
-    h.update(&epoch.to_be_bytes());
-    h.update(&amount.to_be_bytes());
-    h.update(&seq.to_be_bytes());
-    h.update(&tx_digest);
-    let d = h.finalize();
-    let mut out = [0u8; 16];
-    out.copy_from_slice(&d[0..16]);
-    out
+    hot_sess_spend_msg16_from_digest(
+        pub_seed, sig_rand, cert_id, lane, shard_id, epoch, amount, seq, &tx_digest,
+    )
+}
+
+/// H-03: Encode offending tx payload for `DelegationCapBreachProof` so every breach proof fits
+/// strictly within `MAX_COMPACT_FRAUD_PROOF_BYTES` (even for `H = 20` cold root keys and arbitrarily
+/// oversized non-canonical `tx_bytes`). Canonical 20 B `CompactFastTx` and 138 B `UnsignedTx` are
+/// kept verbatim; any other length is compressed to a 36 B `DX32 || tx_digest` witness.
+fn encode_breach_tx_witness(tx_bytes: &[u8]) -> Vec<u8> {
+    if tx_bytes.len() == COMPACT_FAST_TX_BYTES || tx_bytes.len() == UNSIGNED_TX_SIGNING_BYTES {
+        tx_bytes.to_vec()
+    } else {
+        let tx_digest = sha3_256_domain(b"VRNM_HOTSESS_TX_V1", tx_bytes);
+        let mut out = Vec::with_capacity(NON_CANONICAL_TX_WITNESS_LEN);
+        out.extend_from_slice(NON_CANONICAL_TX_WITNESS_MAGIC);
+        out.extend_from_slice(&tx_digest);
+        out
+    }
+}
+
+/// H-03: Extract the 32-byte `VRNM_HOTSESS_TX_V1` digest from `offending_tx_bytes`, rejecting any
+/// payload length outside `{20, 36 (DX32 witness), 138}` so bloated fraud payloads fail closed.
+fn extract_breach_tx_digest(offending_tx_bytes: &[u8]) -> Result<[u8; 32], SessionError> {
+    if offending_tx_bytes.len() == NON_CANONICAL_TX_WITNESS_LEN
+        && &offending_tx_bytes[0..4] == NON_CANONICAL_TX_WITNESS_MAGIC
+    {
+        let mut d = [0u8; 32];
+        d.copy_from_slice(&offending_tx_bytes[4..36]);
+        Ok(d)
+    } else if offending_tx_bytes.len() == COMPACT_FAST_TX_BYTES
+        || offending_tx_bytes.len() == UNSIGNED_TX_SIGNING_BYTES
+    {
+        Ok(sha3_256_domain(b"VRNM_HOTSESS_TX_V1", offending_tx_bytes))
+    } else {
+        Err(SessionError::InvalidParameters(
+            "offending_tx_bytes must be 20B CompactFastTx, 138B UnsignedTx, or 36B DX32 witness",
+        ))
+    }
+}
+
+/// RAII volatile-zeroizing 32-byte key wrapper so early `?`/`Err` returns never leak WAL MAC keys (H-01).
+struct ZeroizeKey32([u8; 32]);
+
+impl Drop for ZeroizeKey32 {
+    fn drop(&mut self) {
+        zeroize_slice(&mut self.0);
+    }
+}
+
+#[cfg(unix)]
+fn sync_parent_dir_session(path: &Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let dir = File::open(parent)?;
+        dir.sync_all()?;
+    }
+    Ok(())
+}
+
+fn hot_sess_seed_keystream(enc_key: &[u8; 32], salt: &[u8; 32]) -> [u8; 32] {
+    let mut input = Vec::with_capacity(24 + 32 + 32);
+    input.extend_from_slice(b"VRNM_HOTSESS_SEED_KS_V2");
+    input.extend_from_slice(enc_key);
+    input.extend_from_slice(salt);
+    let mut ks = [0u8; 32];
+    shake256(&input, &mut ks);
+    zeroize_slice(&mut input);
+    ks
 }
 
 fn hot_sess_wal_mac_key(seed: &[u8; 32], pub_seed: &[u8; 32]) -> [u8; 32] {
@@ -608,9 +708,10 @@ impl fmt::Debug for HotSessionSpendSig {
 }
 
 impl HotSessionSpendSig {
-    /// Verify this hot-session spend signature strictly against `expected_session_key_root`.
+    /// Verify this hot-session spend signature strictly against `expected_session_key_root` using
+    /// a precomputed `VRNM_HOTSESS_TX_V1` digest (supports compact 36 B `DX32` fraud witnesses, H-03).
     #[allow(clippy::too_many_arguments)]
-    pub fn verify(
+    pub fn verify_with_tx_digest(
         &self,
         expected_session_key_root: &[u8; 32],
         cert_id: &[u8; 32],
@@ -619,12 +720,12 @@ impl HotSessionSpendSig {
         epoch: u64,
         amount: u64,
         seq: u64,
-        tx_bytes: &[u8],
+        tx_digest: &[u8; 32],
     ) -> bool {
-        if (self.leaf_index as usize) >= HOT_SESS_OTS_LEAVES || tx_bytes.is_empty() {
+        if (self.leaf_index as usize) >= HOT_SESS_OTS_LEAVES {
             return false;
         }
-        let msg16 = hot_sess_spend_msg16(
+        let msg16 = hot_sess_spend_msg16_from_digest(
             &self.pub_seed,
             &self.sig_rand,
             cert_id,
@@ -633,7 +734,7 @@ impl HotSessionSpendSig {
             epoch,
             amount,
             seq,
-            tx_bytes,
+            tx_digest,
         );
         let nibbles = hot_sess_nibbles(&msg16);
         let mut endpoints = [[0u8; 16]; HOT_SESS_WOTS_LEN];
@@ -658,6 +759,35 @@ impl HotSessionSpendSig {
         }
         let derived_root = hot_sess_root_commitment(&self.pub_seed, &node);
         ct_eq_32(&derived_root, expected_session_key_root)
+    }
+
+    /// Verify this hot-session spend signature strictly against `expected_session_key_root`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify(
+        &self,
+        expected_session_key_root: &[u8; 32],
+        cert_id: &[u8; 32],
+        lane: SessionLane,
+        shard_id: u16,
+        epoch: u64,
+        amount: u64,
+        seq: u64,
+        tx_bytes: &[u8],
+    ) -> bool {
+        if tx_bytes.is_empty() {
+            return false;
+        }
+        let tx_digest = sha3_256_domain(b"VRNM_HOTSESS_TX_V1", tx_bytes);
+        self.verify_with_tx_digest(
+            expected_session_key_root,
+            cert_id,
+            lane,
+            shard_id,
+            epoch,
+            amount,
+            seq,
+            &tx_digest,
+        )
     }
 
     fn encode_into(&self, out: &mut Vec<u8>) {
@@ -727,27 +857,63 @@ impl HotSessionOtsTree {
         tree
     }
 
-    /// Create a crash-safe WAL-backed hot-session WOTS+ Merkle signer (`0600` file, burn-before-sign
-    /// `fsync`ed on every signature so crashes/restarts can NEVER reuse a hot leaf, H-20).
+    /// Create a crash-safe WAL-backed hot-session WOTS+ Merkle signer (`0600` file, exclusive
+    /// `flock` advisory lock, `0700` parent dir + parent `fsync`, burn-before-sign `fsync`, H-01).
     pub fn create_persistent(wal_path: impl AsRef<Path>) -> Result<Self, SessionError> {
+        Self::create_persistent_encrypted(wal_path, None)
+    }
+
+    /// Create a crash-safe WAL-backed hot-session WOTS+ Merkle signer with optional Balloon-KDF +
+    /// `SHAKE256` seed encryption, exclusive `File::try_lock()` advisory lock, `0700` parent
+    /// permissions, and parent-directory `fsync` (closing H-01).
+    pub fn create_persistent_encrypted(
+        wal_path: impl AsRef<Path>,
+        passphrase: Option<&[u8]>,
+    ) -> Result<Self, SessionError> {
         let wal_path = wal_path.as_ref();
         if let Some(parent) = wal_path.parent()
             && !parent.as_os_str().is_empty()
         {
             fs::create_dir_all(parent)
                 .map_err(|e| SessionError::Ots(format!("hot WAL mkdir failed: {e}")))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
+                    .map_err(|e| SessionError::Ots(format!("hot WAL chmod dir failed: {e}")))?;
+            }
         }
-        let mut seed = [0u8; 32];
+        let mut seed = ZeroizeKey32([0u8; 32]);
         let mut pub_seed = [0u8; 32];
-        fill_os_random(&mut seed);
+        let mut salt = [0u8; 32];
+        fill_os_random(&mut seed.0);
         fill_os_random(&mut pub_seed);
-        let mac_key = hot_sess_wal_mac_key(&seed, &pub_seed);
+        fill_os_random(&mut salt);
+        let mac_key = ZeroizeKey32(hot_sess_wal_mac_key(&seed.0, &pub_seed));
 
-        let mut hdr = Vec::with_capacity(HOT_SESS_WAL_HEADER_LEN);
-        hdr.extend_from_slice(HOT_SESS_WAL_MAGIC);
-        hdr.extend_from_slice(&seed);
+        let (flags, kdf_rounds, stored_seed, hdr_mac_key) = if let Some(pw) = passphrase {
+            let rounds = DEFAULT_KDF_ROUNDS;
+            let (enc_k, m_k) = derive_keystore_keys(Some(pw), &salt, rounds);
+            let enc_k = ZeroizeKey32(enc_k);
+            let m_k = ZeroizeKey32(m_k);
+            let ks = ZeroizeKey32(hot_sess_seed_keystream(&enc_k.0, &salt));
+            let mut enc_seed = [0u8; 32];
+            for i in 0..32 {
+                enc_seed[i] = seed.0[i] ^ ks.0[i];
+            }
+            (HOT_SESS_WAL_FLAG_ENCRYPTED, rounds, enc_seed, m_k)
+        } else {
+            (0u32, 0u32, seed.0, ZeroizeKey32(mac_key.0))
+        };
+
+        let mut hdr = Vec::with_capacity(HOT_SESS_WAL_V2_HEADER_LEN);
+        hdr.extend_from_slice(HOT_SESS_WAL_MAGIC_V2);
+        hdr.extend_from_slice(&flags.to_be_bytes());
+        hdr.extend_from_slice(&kdf_rounds.to_be_bytes());
+        hdr.extend_from_slice(&salt);
+        hdr.extend_from_slice(&stored_seed);
         hdr.extend_from_slice(&pub_seed);
-        let hdr_mac = hot_sess_wal_header_mac(&mac_key, &hdr);
+        let hdr_mac = hot_sess_wal_header_mac(&hdr_mac_key.0, &hdr);
         hdr.extend_from_slice(&hdr_mac);
 
         let mut opts = OpenOptions::new();
@@ -760,70 +926,173 @@ impl HotSessionOtsTree {
         let mut file = opts
             .open(wal_path)
             .map_err(|e| SessionError::Ots(format!("create hot WAL failed: {e}")))?;
-        file.write_all(&hdr)
-            .and_then(|_| file.sync_all())
-            .map_err(|e| SessionError::Ots(format!("write hot WAL header failed: {e}")))?;
+        file.try_lock().map_err(|e| {
+            zeroize_slice(&mut hdr);
+            SessionError::Ots(format!("hot WAL exclusive lock contention: {e}"))
+        })?;
+        let write_res = file.write_all(&hdr).and_then(|_| file.sync_all());
         zeroize_slice(&mut hdr);
+        write_res.map_err(|e| SessionError::Ots(format!("write hot WAL header failed: {e}")))?;
+        #[cfg(unix)]
+        sync_parent_dir_session(wal_path)
+            .map_err(|e| SessionError::Ots(format!("hot WAL parent dir fsync failed: {e}")))?;
 
-        let mut tree = Self::from_seed_and_pub_seed(seed, pub_seed);
-        zeroize_slice(&mut seed);
+        let mut tree = Self::from_seed_and_pub_seed(seed.0, pub_seed);
         tree.wal = Some(HotSessionWal {
             file,
-            mac_key,
+            mac_key: mac_key.0,
             next_seq: 0,
         });
         Ok(tree)
     }
 
-    /// Reopen a crash-safe WAL-backed hot-session WOTS+ Merkle signer, verifying every header and
-    /// burn-record MAC and restoring the monotonic `next_leaf` high-water mark (H-20).
+    /// Reopen a crash-safe WAL-backed hot-session WOTS+ Merkle signer, acquiring an exclusive
+    /// advisory lock, verifying all header/record MACs, recovering torn trailing EOF writes, and
+    /// restoring the monotonic `next_leaf` high-water mark (H-01).
     pub fn open_persistent(wal_path: impl AsRef<Path>) -> Result<Self, SessionError> {
+        Self::open_persistent_encrypted(wal_path, None)
+    }
+
+    /// Reopen a crash-safe (optionally passphrase-encrypted) WAL-backed hot-session WOTS+ Merkle
+    /// signer with exclusive `File::try_lock()` and torn trailing EOF recovery (H-01).
+    pub fn open_persistent_encrypted(
+        wal_path: impl AsRef<Path>,
+        passphrase: Option<&[u8]>,
+    ) -> Result<Self, SessionError> {
         let wal_path = wal_path.as_ref();
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
             .open(wal_path)
             .map_err(|e| SessionError::Ots(format!("open hot WAL failed: {e}")))?;
+        // H-01: Exclusive kernel advisory lock prevents concurrent hot-signer leaf reuse!
+        file.try_lock().map_err(|e| {
+            SessionError::Ots(format!(
+                "hot WAL {} is already locked by another process: {e}",
+                wal_path.display()
+            ))
+        })?;
         let mut raw = Vec::new();
         file.read_to_end(&mut raw)
             .map_err(|e| SessionError::Ots(format!("read hot WAL failed: {e}")))?;
-        if raw.len() < HOT_SESS_WAL_HEADER_LEN {
+        if raw.len() < 8 {
             zeroize_slice(&mut raw);
             return Err(SessionError::InvalidEncoding("truncated hot session WAL header".into()));
         }
-        if &raw[0..8] != HOT_SESS_WAL_MAGIC {
-            zeroize_slice(&mut raw);
-            return Err(SessionError::InvalidEncoding("invalid hot session WAL magic".into()));
-        }
-        let mut seed = [0u8; 32];
+
+        let mut seed = ZeroizeKey32([0u8; 32]);
         let mut pub_seed = [0u8; 32];
-        let mut stored_hdr_mac = [0u8; 32];
-        seed.copy_from_slice(&raw[8..40]);
-        pub_seed.copy_from_slice(&raw[40..72]);
-        stored_hdr_mac.copy_from_slice(&raw[72..104]);
-        let mac_key = hot_sess_wal_mac_key(&seed, &pub_seed);
-        let expected_hdr_mac = hot_sess_wal_header_mac(&mac_key, &raw[0..72]);
-        if !ct_eq_32(&stored_hdr_mac, &expected_hdr_mac) {
-            zeroize_slice(&mut seed);
+        let (header_len, mac_key) = if &raw[0..8] == HOT_SESS_WAL_MAGIC_V2 {
+            if raw.len() < HOT_SESS_WAL_V2_HEADER_LEN {
+                zeroize_slice(&mut raw);
+                return Err(SessionError::InvalidEncoding(
+                    "truncated v2 hot session WAL header".into(),
+                ));
+            }
+            let flags = u32::from_be_bytes(raw[8..12].try_into().unwrap());
+            let kdf_rounds = u32::from_be_bytes(raw[12..16].try_into().unwrap());
+            let mut salt = [0u8; 32];
+            salt.copy_from_slice(&raw[16..48]);
+            let mut stored_seed = [0u8; 32];
+            stored_seed.copy_from_slice(&raw[48..80]);
+            pub_seed.copy_from_slice(&raw[80..112]);
+            let mut stored_hdr_mac = [0u8; 32];
+            stored_hdr_mac.copy_from_slice(&raw[112..144]);
+
+            let encrypted = (flags & HOT_SESS_WAL_FLAG_ENCRYPTED) != 0;
+            if encrypted {
+                let Some(pw) = passphrase else {
+                    zeroize_slice(&mut raw);
+                    return Err(SessionError::InvalidEncoding(
+                        "passphrase required for encrypted hot session WAL".into(),
+                    ));
+                };
+                if !(MIN_KDF_ROUNDS..=MAX_KDF_ROUNDS).contains(&kdf_rounds) {
+                    zeroize_slice(&mut raw);
+                    return Err(SessionError::InvalidEncoding(format!(
+                        "hot session WAL kdf_rounds {kdf_rounds} outside [{MIN_KDF_ROUNDS}, {MAX_KDF_ROUNDS}]"
+                    )));
+                }
+                let (enc_k, m_k) = derive_keystore_keys(Some(pw), &salt, kdf_rounds);
+                let enc_k = ZeroizeKey32(enc_k);
+                let m_k = ZeroizeKey32(m_k);
+                let expected_hdr_mac = hot_sess_wal_header_mac(&m_k.0, &raw[0..112]);
+                if !ct_eq_32(&stored_hdr_mac, &expected_hdr_mac) {
+                    zeroize_slice(&mut raw);
+                    return Err(SessionError::InvalidEncoding(
+                        "corrupted hot session WAL header MAC or wrong passphrase".into(),
+                    ));
+                }
+                let ks = ZeroizeKey32(hot_sess_seed_keystream(&enc_k.0, &salt));
+                for i in 0..32 {
+                    seed.0[i] = stored_seed[i] ^ ks.0[i];
+                }
+                let mk = ZeroizeKey32(hot_sess_wal_mac_key(&seed.0, &pub_seed));
+                (HOT_SESS_WAL_V2_HEADER_LEN, mk)
+            } else {
+                if passphrase.is_some() {
+                    zeroize_slice(&mut raw);
+                    return Err(SessionError::InvalidEncoding(
+                        "unexpected passphrase for unencrypted hot session WAL".into(),
+                    ));
+                }
+                seed.0.copy_from_slice(&stored_seed);
+                let mk = ZeroizeKey32(hot_sess_wal_mac_key(&seed.0, &pub_seed));
+                let expected_hdr_mac = hot_sess_wal_header_mac(&mk.0, &raw[0..112]);
+                if !ct_eq_32(&stored_hdr_mac, &expected_hdr_mac) {
+                    zeroize_slice(&mut raw);
+                    return Err(SessionError::InvalidEncoding(
+                        "corrupted hot session WAL header MAC".into(),
+                    ));
+                }
+                (HOT_SESS_WAL_V2_HEADER_LEN, mk)
+            }
+        } else if &raw[0..8] == HOT_SESS_WAL_MAGIC {
+            if passphrase.is_some() {
+                zeroize_slice(&mut raw);
+                return Err(SessionError::InvalidEncoding(
+                    "passphrase supplied for unencrypted v1 hot session WAL".into(),
+                ));
+            }
+            if raw.len() < HOT_SESS_WAL_HEADER_LEN {
+                zeroize_slice(&mut raw);
+                return Err(SessionError::InvalidEncoding(
+                    "truncated hot session WAL header".into(),
+                ));
+            }
+            seed.0.copy_from_slice(&raw[8..40]);
+            pub_seed.copy_from_slice(&raw[40..72]);
+            let mut stored_hdr_mac = [0u8; 32];
+            stored_hdr_mac.copy_from_slice(&raw[72..104]);
+            let mk = ZeroizeKey32(hot_sess_wal_mac_key(&seed.0, &pub_seed));
+            let expected_hdr_mac = hot_sess_wal_header_mac(&mk.0, &raw[0..72]);
+            if !ct_eq_32(&stored_hdr_mac, &expected_hdr_mac) {
+                zeroize_slice(&mut raw);
+                return Err(SessionError::InvalidEncoding(
+                    "corrupted hot session WAL header MAC".into(),
+                ));
+            }
+            (HOT_SESS_WAL_HEADER_LEN, mk)
+        } else {
             zeroize_slice(&mut raw);
-            return Err(SessionError::InvalidEncoding("corrupted hot session WAL header MAC".into()));
-        }
-        let rec_bytes = &raw[HOT_SESS_WAL_HEADER_LEN..];
-        if rec_bytes.len() % HOT_SESS_WAL_REC_LEN != 0 {
-            zeroize_slice(&mut seed);
-            zeroize_slice(&mut raw);
-            return Err(SessionError::InvalidEncoding("misaligned hot session WAL records".into()));
-        }
+            return Err(SessionError::InvalidEncoding(
+                "invalid hot session WAL magic".into(),
+            ));
+        };
+
+        let rec_bytes = &raw[header_len..];
+        let full_count = rec_bytes.len() / HOT_SESS_WAL_REC_LEN;
+        let trailing_bytes = rec_bytes.len() % HOT_SESS_WAL_REC_LEN;
         let mut next_leaf = 0u16;
         let mut expected_seq = 0u64;
-        for chunk in rec_bytes.chunks_exact(HOT_SESS_WAL_REC_LEN) {
+        for chunk in rec_bytes[..full_count * HOT_SESS_WAL_REC_LEN].chunks_exact(HOT_SESS_WAL_REC_LEN)
+        {
             let seq = u64::from_be_bytes(chunk[0..8].try_into().unwrap());
             let leaf = u16::from_le_bytes(chunk[8..10].try_into().unwrap());
             let sig_rand: [u8; 16] = chunk[10..26].try_into().unwrap();
             let stored_mac: [u8; 32] = chunk[26..58].try_into().unwrap();
-            let expected_mac = hot_sess_wal_rec_mac(&mac_key, seq, leaf, &sig_rand);
+            let expected_mac = hot_sess_wal_rec_mac(&mac_key.0, seq, leaf, &sig_rand);
             if seq != expected_seq || !ct_eq_32(&stored_mac, &expected_mac) {
-                zeroize_slice(&mut seed);
                 zeroize_slice(&mut raw);
                 return Err(SessionError::InvalidEncoding(
                     "corrupted or out-of-order hot session WAL record".into(),
@@ -834,12 +1103,23 @@ impl HotSessionOtsTree {
         }
         zeroize_slice(&mut raw);
 
-        let mut tree = Self::from_seed_and_pub_seed(seed, pub_seed);
-        zeroize_slice(&mut seed);
+        // H-01: Recover cleanly from incomplete torn trailing EOF writes after authenticating ALL
+        // full records: zero-overwrite partial trailing bytes, truncate to valid boundary, and fsync.
+        if trailing_bytes > 0 {
+            let valid_len = (header_len + full_count * HOT_SESS_WAL_REC_LEN) as u64;
+            let zeros = vec![0u8; trailing_bytes];
+            file.seek(SeekFrom::Start(valid_len))
+                .and_then(|_| file.write_all(&zeros))
+                .and_then(|_| file.set_len(valid_len))
+                .and_then(|_| file.sync_all())
+                .map_err(|e| SessionError::Ots(format!("hot WAL torn-tail recovery failed: {e}")))?;
+        }
+
+        let mut tree = Self::from_seed_and_pub_seed(seed.0, pub_seed);
         tree.next_leaf = next_leaf;
         tree.wal = Some(HotSessionWal {
             file,
-            mac_key,
+            mac_key: mac_key.0,
             next_seq: expected_seq,
         });
         Ok(tree)
@@ -1082,19 +1362,71 @@ impl DelegationBreachKind {
     }
 }
 
-/// Parse canonical `(amount, seq)` from either a `20 B` [`CompactFastTx`] or a `138 B`
-/// [`UnsignedTx`] signing preimage. Returns `None` for any non-canonical payload length or
-/// malformed `UnsignedTx` encoding (closing C-10).
-fn parse_canonical_session_tx_amount_and_seq(tx_bytes: &[u8]) -> Option<(u64, u64)> {
+/// Strict C-11 parser and policy validator for canonical `20 B` [`CompactFastTx`] or `138 B`
+/// [`UnsignedTx`] session spend payloads.
+///
+/// For `138 B` `UnsignedTx`, enforces:
+/// 1. `decoded.chain_id == header.chain_id`
+/// 2. `decoded.sender == header.owner_address`
+/// 3. Strict `decoded.domain` <-> `header.allowed_lane` mapping (forbidding `KeyRotate`,
+///    `ValidatorConsensus`, `PopCommitment`, `RegisterLegacy`, `BalanceChallenge`, `P2pTx`, etc.)
+/// 4. `effective_spend = decoded.amount.checked_add(decoded.fee)` (fee is counted inside spend cap!)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParsedSessionTx {
+    Valid { effective_spend: u64, seq: u64 },
+    NonCanonicalOrMalformed,
+    ChainIdMismatch { observed: u64, expected: u64 },
+    SenderMismatch,
+    DomainNotAllowed { domain_u8: u8, allowed_lane_u8: u8 },
+    FeeOverflow,
+}
+
+fn parse_and_validate_session_tx(
+    header: &SessionDelegationHeader,
+    tx_bytes: &[u8],
+) -> ParsedSessionTx {
     if tx_bytes.len() == COMPACT_FAST_TX_BYTES {
-        let arr: [u8; COMPACT_FAST_TX_BYTES] = tx_bytes.try_into().ok()?;
+        let Ok(arr): Result<[u8; COMPACT_FAST_TX_BYTES], _> = tx_bytes.try_into() else {
+            return ParsedSessionTx::NonCanonicalOrMalformed;
+        };
         let decoded = CompactFastTx::from_bytes(&arr);
-        Some((decoded.amount, decoded.nonce as u64))
+        ParsedSessionTx::Valid {
+            effective_spend: decoded.amount,
+            seq: decoded.nonce as u64,
+        }
     } else if tx_bytes.len() == UNSIGNED_TX_SIGNING_BYTES {
-        let decoded = UnsignedTx::from_signing_bytes(tx_bytes).ok()?;
-        Some((decoded.amount, decoded.nonce))
+        let Ok(decoded) = UnsignedTx::from_signing_bytes(tx_bytes) else {
+            return ParsedSessionTx::NonCanonicalOrMalformed;
+        };
+        if decoded.chain_id != header.chain_id {
+            return ParsedSessionTx::ChainIdMismatch {
+                observed: decoded.chain_id,
+                expected: header.chain_id,
+            };
+        }
+        if !ct_eq_32(decoded.sender.as_bytes(), header.owner_address.as_bytes()) {
+            return ParsedSessionTx::SenderMismatch;
+        }
+        let domain_ok = matches!(
+            (header.allowed_lane, decoded.domain),
+            (SessionLane::Express, TxDomain::Express)
+                | (SessionLane::Shielded, TxDomain::Shielded)
+        );
+        if !domain_ok {
+            return ParsedSessionTx::DomainNotAllowed {
+                domain_u8: decoded.domain.to_u8(),
+                allowed_lane_u8: header.allowed_lane.to_u8(),
+            };
+        }
+        let Some(effective_spend) = decoded.amount.checked_add(decoded.fee) else {
+            return ParsedSessionTx::FeeOverflow;
+        };
+        ParsedSessionTx::Valid {
+            effective_spend,
+            seq: decoded.nonce,
+        }
     } else {
-        None
+        ParsedSessionTx::NonCanonicalOrMalformed
     }
 }
 
@@ -1173,14 +1505,10 @@ impl DelegationCapBreachProof {
             &self.header.signing_bytes(),
             &self.owner_sig,
         )?;
-        if self.offending_tx_bytes.is_empty() {
-            return Err(SessionError::InvalidParameters(
-                "offending_tx_bytes cannot be empty in DelegationCapBreachProof",
-            ));
-        }
-        // H-03: Cryptographically verify that the delegated hot session key committed in
-        // `header.session_key_root` actually signed this exact offending spend attempt!
-        if !self.session_sig.verify(
+        // H-03: Enforce bounded canonical/witness offending_tx_bytes (`20 B`, `36 B DX32`, or `138 B`)
+        // and verify `session_sig` directly over the extracted 32-byte tx digest!
+        let tx_digest = extract_breach_tx_digest(&self.offending_tx_bytes)?;
+        if !self.session_sig.verify_with_tx_digest(
             &self.header.session_key_root,
             &self.cert_id,
             self.claimed_lane,
@@ -1188,14 +1516,14 @@ impl DelegationCapBreachProof {
             self.claimed_epoch,
             self.claimed_amount,
             self.claimed_seq,
-            &self.offending_tx_bytes,
+            &tx_digest,
         ) {
             return Err(SessionError::InvalidSessionSignature);
         }
         Ok(())
     }
 
-    /// Independently and cryptographically verify a stateless breach proof (closing C-19 & H-03).
+    /// Independently and cryptographically verify a stateless breach proof (closing C-11, C-19, H-03).
     ///
     /// - Strictly requires valid `owner_sig` over `header` AND valid `session_sig` under
     ///   `header.session_key_root`.
@@ -1212,20 +1540,29 @@ impl DelegationCapBreachProof {
                 if self.prior_cumulative_spent != 0 {
                     return Err(SessionError::UnauthenticatedStateWitness);
                 }
-                let (decoded_amount, _decoded_seq) =
-                    parse_canonical_session_tx_amount_and_seq(&self.offending_tx_bytes).ok_or(
-                        SessionError::InvalidParameters(
-                            "offending_tx_bytes must be canonical 20B CompactFastTx or 138B UnsignedTx",
-                        ),
-                    )?;
-                if decoded_amount != self.claimed_amount {
-                    return Err(SessionError::InvalidParameters(
-                        "canonical tx amount mismatches claimed_amount",
-                    ));
+                match parse_and_validate_session_tx(&self.header, &self.offending_tx_bytes) {
+                    ParsedSessionTx::Valid {
+                        effective_spend, ..
+                    } => {
+                        if effective_spend != self.claimed_amount {
+                            return Err(SessionError::InvalidParameters(
+                                "canonical tx effective spend mismatches claimed_amount",
+                            ));
+                        }
+                        self.limit_value == self.header.max_spend_cap
+                            && self.observed_value == effective_spend
+                            && effective_spend > self.header.max_spend_cap
+                    }
+                    ParsedSessionTx::FeeOverflow => {
+                        self.limit_value == self.header.max_spend_cap
+                            && self.observed_value == u64::MAX
+                    }
+                    _ => {
+                        return Err(SessionError::InvalidParameters(
+                            "offending_tx_bytes must be valid 20B CompactFastTx or 138B UnsignedTx",
+                        ));
+                    }
                 }
-                self.limit_value == self.header.max_spend_cap
-                    && self.observed_value == decoded_amount
-                    && decoded_amount > self.header.max_spend_cap
             }
             DelegationBreachKind::EpochExpired => {
                 self.observed_value == self.claimed_epoch
@@ -1239,9 +1576,18 @@ impl DelegationCapBreachProof {
                     && self.claimed_shard_id != self.header.shard_id
             }
             DelegationBreachKind::LaneMismatch => {
-                self.observed_value == self.claimed_lane.to_u8() as u64
+                let outer_lane_mismatch = self.observed_value == self.claimed_lane.to_u8() as u64
                     && self.limit_value == self.header.allowed_lane.to_u8() as u64
-                    && self.claimed_lane != self.header.allowed_lane
+                    && self.claimed_lane != self.header.allowed_lane;
+                let inner_domain_mismatch = matches!(
+                    parse_and_validate_session_tx(&self.header, &self.offending_tx_bytes),
+                    ParsedSessionTx::DomainNotAllowed {
+                        domain_u8,
+                        allowed_lane_u8,
+                    } if self.observed_value == domain_u8 as u64
+                        && self.limit_value == allowed_lane_u8 as u64
+                );
+                outer_lane_mismatch || inner_domain_mismatch
             }
             DelegationBreachKind::SeqLimitExceeded => {
                 if self.claimed_seq == 0 || self.claimed_seq > self.header.max_seq {
@@ -1253,19 +1599,31 @@ impl DelegationCapBreachProof {
                 }
             }
             DelegationBreachKind::TxAmountMismatch => {
-                // C-10: Accepts canonical 20B CompactFastTx / 138B UnsignedTx amount or seq
-                // mismatches, AND non-canonical tx payload lengths (limit_value == u64::MAX).
-                match parse_canonical_session_tx_amount_and_seq(&self.offending_tx_bytes) {
-                    Some((decoded_amount, decoded_seq)) => {
-                        (decoded_amount != self.claimed_amount
+                // C-10 / C-11: Accepts canonical 20B CompactFastTx / 138B UnsignedTx effective-spend,
+                // seq, chain_id, or sender mismatches, AND non-canonical tx payload lengths (`DX32`).
+                match parse_and_validate_session_tx(&self.header, &self.offending_tx_bytes) {
+                    ParsedSessionTx::Valid {
+                        effective_spend,
+                        seq: decoded_seq,
+                    } => {
+                        (effective_spend != self.claimed_amount
                             && self.observed_value == self.claimed_amount
-                            && self.limit_value == decoded_amount)
+                            && self.limit_value == effective_spend)
                             || (decoded_seq != self.claimed_seq
                                 && self.observed_value == self.claimed_seq
                                 && self.limit_value == decoded_seq)
                     }
-                    None => {
+                    ParsedSessionTx::ChainIdMismatch { observed, expected } => {
+                        self.observed_value == observed && self.limit_value == expected
+                    }
+                    ParsedSessionTx::SenderMismatch => {
+                        self.observed_value == u64::MAX && self.limit_value == self.header.chain_id
+                    }
+                    ParsedSessionTx::NonCanonicalOrMalformed => {
                         self.observed_value == self.claimed_amount && self.limit_value == u64::MAX
+                    }
+                    ParsedSessionTx::DomainNotAllowed { .. } | ParsedSessionTx::FeeOverflow => {
+                        false
                     }
                 }
             }
@@ -1290,7 +1648,7 @@ impl DelegationCapBreachProof {
         state_auth_key: &[u8; 32],
     ) -> Result<(), SessionError> {
         self.verify_signatures()?;
-        let tx_digest = sha3_256_domain(b"VRNM_HOTSESS_TX_V1", &self.offending_tx_bytes);
+        let tx_digest = extract_breach_tx_digest(&self.offending_tx_bytes)?;
         if !commitment.verify(state_auth_key)
             || commitment.chain_id != self.header.chain_id
             || !ct_eq_32(&commitment.cert_id, &self.cert_id)
@@ -1301,25 +1659,37 @@ impl DelegationCapBreachProof {
         }
         let violated = match self.breach_kind {
             DelegationBreachKind::SpendCapExceeded => {
-                let (effective_amt, _) =
-                    parse_canonical_session_tx_amount_and_seq(&self.offending_tx_bytes).ok_or(
-                        SessionError::InvalidParameters(
-                            "offending_tx_bytes must be canonical 20B CompactFastTx or 138B UnsignedTx",
-                        ),
-                    )?;
-                if effective_amt != self.claimed_amount {
-                    return Err(SessionError::InvalidParameters(
-                        "canonical tx amount mismatches claimed_amount",
-                    ));
-                }
                 if commitment.cumulative_spent != self.prior_cumulative_spent {
                     return Err(SessionError::UnauthenticatedStateWitness);
                 }
-                let sum_exceeds = match commitment.cumulative_spent.checked_add(effective_amt) {
-                    Some(sum) => sum == self.observed_value && sum > self.header.max_spend_cap,
-                    None => self.observed_value == u64::MAX,
-                };
-                self.limit_value == self.header.max_spend_cap && sum_exceeds
+                match parse_and_validate_session_tx(&self.header, &self.offending_tx_bytes) {
+                    ParsedSessionTx::Valid {
+                        effective_spend, ..
+                    } => {
+                        if effective_spend != self.claimed_amount {
+                            return Err(SessionError::InvalidParameters(
+                                "canonical tx effective spend mismatches claimed_amount",
+                            ));
+                        }
+                        let sum_exceeds =
+                            match commitment.cumulative_spent.checked_add(effective_spend) {
+                                Some(sum) => {
+                                    sum == self.observed_value && sum > self.header.max_spend_cap
+                                }
+                                None => self.observed_value == u64::MAX,
+                            };
+                        self.limit_value == self.header.max_spend_cap && sum_exceeds
+                    }
+                    ParsedSessionTx::FeeOverflow => {
+                        self.limit_value == self.header.max_spend_cap
+                            && self.observed_value == u64::MAX
+                    }
+                    _ => {
+                        return Err(SessionError::InvalidParameters(
+                            "offending_tx_bytes must be valid 20B CompactFastTx or 138B UnsignedTx",
+                        ));
+                    }
+                }
             }
             DelegationBreachKind::SeqLimitExceeded => {
                 if commitment.last_seq != self.prior_last_seq {
@@ -1473,6 +1843,8 @@ impl DelegationCapBreachProof {
             ));
         }
         let offending_tx_bytes = bytes[c..c + tx_len].to_vec();
+        // H-03: Reject non-canonical bloated offending_tx_bytes on deserialization too.
+        extract_breach_tx_digest(&offending_tx_bytes)?;
         c += tx_len;
         let session_sig = HotSessionSpendSig::decode_from(&bytes[c..]).ok_or_else(|| {
             SessionError::InvalidEncoding("malformed HotSessionSpendSig".into())
@@ -1551,8 +1923,7 @@ impl SessionCapTracker {
         if !ct_eq_32(&cert_id, &breach.cert_id) {
             return None;
         }
-        let rejected_tx_digest =
-            sha3_256_domain(b"VRNM_HOTSESS_TX_V1", &breach.offending_tx_bytes);
+        let rejected_tx_digest = extract_breach_tx_digest(&breach.offending_tx_bytes).ok()?;
         let auth_mac = SessionStateCommitment::compute_mac(
             self.header.chain_id,
             &cert_id,
@@ -1634,6 +2005,7 @@ impl SessionCapTracker {
             });
         }
 
+        let breach_tx_witness = encode_breach_tx_witness(tx_bytes);
         let build_proof = |breach_kind, observed_value, limit_value, prior, prior_seq| {
             SessionSpendError::Breach(Box::new(DelegationCapBreachProof {
                 header: self.header,
@@ -1650,7 +2022,7 @@ impl SessionCapTracker {
                 claimed_epoch: current_epoch,
                 claimed_amount: amount,
                 claimed_seq: seq,
-                offending_tx_bytes: tx_bytes.to_vec(),
+                offending_tx_bytes: breach_tx_witness.clone(),
                 session_sig: *session_sig,
             }))
         };
@@ -1691,25 +2063,70 @@ impl SessionCapTracker {
                 self.last_seq,
             ));
         }
-        // C-10: Strictly restrict `tx_bytes` to canonical 20B CompactFastTx or 138B UnsignedTx,
-        // binding BOTH `(amount, seq)` against the parsed payload so non-20B payloads can NEVER
-        // bypass `max_spend_cap`!
-        let Some((decoded_amount, decoded_seq)) =
-            parse_canonical_session_tx_amount_and_seq(tx_bytes)
-        else {
+        // C-10 / C-11: Strictly restrict `tx_bytes` to canonical 20B CompactFastTx or 138B UnsignedTx,
+        // validating `chain_id`, `sender`, `domain <-> allowed_lane`, `effective_spend = amount + fee`,
+        // and `seq` so fee drain, KeyRotate escalation, cross-chain replay, or non-canonical lengths
+        // can NEVER bypass `max_spend_cap` or delegation scope!
+        let (decoded_effective_spend, decoded_seq) =
+            match parse_and_validate_session_tx(&self.header, tx_bytes) {
+                ParsedSessionTx::Valid {
+                    effective_spend,
+                    seq,
+                } => (effective_spend, seq),
+                ParsedSessionTx::NonCanonicalOrMalformed => {
+                    return Err(build_proof(
+                        DelegationBreachKind::TxAmountMismatch,
+                        amount,
+                        u64::MAX,
+                        self.cumulative_spent,
+                        self.last_seq,
+                    ));
+                }
+                ParsedSessionTx::ChainIdMismatch { observed, expected } => {
+                    return Err(build_proof(
+                        DelegationBreachKind::TxAmountMismatch,
+                        observed,
+                        expected,
+                        self.cumulative_spent,
+                        self.last_seq,
+                    ));
+                }
+                ParsedSessionTx::SenderMismatch => {
+                    return Err(build_proof(
+                        DelegationBreachKind::TxAmountMismatch,
+                        u64::MAX,
+                        self.header.chain_id,
+                        self.cumulative_spent,
+                        self.last_seq,
+                    ));
+                }
+                ParsedSessionTx::DomainNotAllowed {
+                    domain_u8,
+                    allowed_lane_u8,
+                } => {
+                    return Err(build_proof(
+                        DelegationBreachKind::LaneMismatch,
+                        domain_u8 as u64,
+                        allowed_lane_u8 as u64,
+                        self.cumulative_spent,
+                        self.last_seq,
+                    ));
+                }
+                ParsedSessionTx::FeeOverflow => {
+                    return Err(build_proof(
+                        DelegationBreachKind::SpendCapExceeded,
+                        u64::MAX,
+                        self.header.max_spend_cap,
+                        self.cumulative_spent,
+                        self.last_seq,
+                    ));
+                }
+            };
+        if decoded_effective_spend != amount {
             return Err(build_proof(
                 DelegationBreachKind::TxAmountMismatch,
                 amount,
-                u64::MAX,
-                self.cumulative_spent,
-                self.last_seq,
-            ));
-        };
-        if decoded_amount != amount {
-            return Err(build_proof(
-                DelegationBreachKind::TxAmountMismatch,
-                amount,
-                decoded_amount,
+                decoded_effective_spend,
                 self.cumulative_spent,
                 self.last_seq,
             ));
@@ -1732,7 +2149,7 @@ impl SessionCapTracker {
                 self.last_seq,
             ));
         }
-        let Some(new_total) = self.cumulative_spent.checked_add(amount) else {
+        let Some(new_total) = self.cumulative_spent.checked_add(decoded_effective_spend) else {
             return Err(build_proof(
                 DelegationBreachKind::SpendCapExceeded,
                 u64::MAX,
@@ -2614,13 +3031,44 @@ impl ModeBFoldedUssProof {
         })
     }
 
-    /// Verify this folded Mode B batch on honest verifier `V_h` (with point `verifier_x = h + 1`)
-    /// using ONLY `V_h`'s private evaluations `(a0_{i,h}, a1_{i,h}, a2_{i,h})`.
-    ///
-    /// Enforces `1 <= gamma < PRIME_P`, `batch_len > 0`, exact degree `sigma_batch_coeffs.len() ==
-    /// num_verifiers`, `1 <= verifier_x <= num_verifiers`, canonical `< PRIME_P` on all coeffs/limbs/evals,
-    /// and strictly distinct `slot_id`s across the batch (C-16).
-    pub fn verify_on_verifier(
+    /// H-02: Compute the canonical post-commit Mode B batch folding challenge `gamma in F_p*`
+    /// cryptographically binding `(chain_id, shard_id, epoch, batch_seq)` and the ordered batch
+    /// transactions `(sender_idx, slot_id, w0, w1)`. Prevents batch-reordering (`gamma' = gamma^-1`)
+    /// forgeries by untrusted proposers!
+    pub fn compute_bound_batch_gamma(
+        chain_id: u64,
+        shard_id: u16,
+        epoch: u64,
+        batch_seq: u64,
+        tx_limbs: &[(u128, u128)],
+        slot_bindings: &[(u32, u64)],
+    ) -> Result<u128, SessionError> {
+        if tx_limbs.is_empty() || tx_limbs.len() != slot_bindings.len() {
+            return Err(SessionError::InvalidParameters(
+                "Mode B batch gamma requires non-empty aligned tx_limbs and slot_bindings",
+            ));
+        }
+        let mut h = Sha3_256::new();
+        h.update(b"VRNM_MODE_B_BATCH_GAMMA_V2");
+        h.update(&chain_id.to_be_bytes());
+        h.update(&shard_id.to_be_bytes());
+        h.update(&epoch.to_be_bytes());
+        h.update(&batch_seq.to_be_bytes());
+        h.update(&(tx_limbs.len() as u64).to_be_bytes());
+        for (&(w0, w1), &(sender_idx, slot_id)) in tx_limbs.iter().zip(slot_bindings.iter()) {
+            h.update(&sender_idx.to_be_bytes());
+            h.update(&slot_id.to_be_bytes());
+            h.update(&w0.to_be_bytes());
+            h.update(&w1.to_be_bytes());
+        }
+        let digest = h.finalize();
+        Ok(derive_batch_gamma(chain_id, shard_id, epoch, batch_seq, &digest))
+    }
+
+    /// Internal verifier evaluation check (private, H-02: callers MUST go through
+    /// [`Self::verify_on_verifier_bound`] or [`Self::verify_on_verifier_context_bound`] so
+    /// attacker-supplied `self.gamma` can never be trusted unbound!).
+    fn verify_on_verifier(
         &self,
         verifier_x: u64,
         tx_limbs: &[(u128, u128)],
@@ -2716,10 +3164,43 @@ impl ModeBFoldedUssProof {
         }
         self.verify_on_verifier(verifier_x, tx_limbs, verifier_evals)
     }
+
+    /// H-02: Verify Mode B folded proof while independently recomputing `expected_gamma` directly
+    /// from `(chain_id, shard_id, epoch, batch_seq, tx_limbs, verifier_evals)` so a malicious
+    /// proposer can NEVER reorder transactions using `gamma' = gamma^-1 mod P`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_on_verifier_context_bound(
+        &self,
+        chain_id: u64,
+        shard_id: u16,
+        epoch: u64,
+        batch_seq: u64,
+        verifier_x: u64,
+        tx_limbs: &[(u128, u128)],
+        verifier_evals: &[LinearUssVerifierEval],
+    ) -> Result<(), SessionError> {
+        let slot_bindings: Vec<(u32, u64)> = verifier_evals
+            .iter()
+            .map(|ev| (ev.sender_idx, ev.slot_id))
+            .collect();
+        let expected_gamma = Self::compute_bound_batch_gamma(
+            chain_id,
+            shard_id,
+            epoch,
+            batch_seq,
+            tx_limbs,
+            &slot_bindings,
+        )?;
+        self.verify_on_verifier_bound(expected_gamma, verifier_x, tx_limbs, verifier_evals)
+    }
 }
 
 /// Stateful Mode B verifier tracking permanently burned `(sender_idx, slot_id)` pairs so
-/// verified USS slots can never be replayed across batches or burned cross-sender (C-16 / M-05).
+/// verified USS slots can never be replayed across batches or burned cross-sender (C-16 / H-02).
+///
+/// **Consensus Safety Note (H-02):** Because degree-`(N - 1)` Mode B USS has zero algebraic
+/// redundancy against a dishonest signer splitting verifiers, consensus nodes MUST gate slot
+/// burning behind a BFT quorum or `AuthTier::HybridDual` verification.
 #[derive(Debug)]
 pub struct ModeBVerifierState {
     pub verifier_x: u64,
@@ -2757,14 +3238,43 @@ impl ModeBVerifierState {
         Ok(())
     }
 
-    #[inline]
-    pub fn is_burned_for_sender(&self, sender_idx: u32, slot_id: u64) -> bool {
-        self.burned_slots.contains(&(sender_idx, slot_id))
+    /// H-02: Verify `proof` by recomputing the exact context-bound `gamma` from
+    /// `(chain_id, shard_id, epoch, batch_seq, tx_limbs, verifier_evals)` and burn `(sender_idx, slot_id)`
+    /// pairs atomically on acceptance.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_and_burn_bound(
+        &mut self,
+        chain_id: u64,
+        shard_id: u16,
+        epoch: u64,
+        batch_seq: u64,
+        proof: &ModeBFoldedUssProof,
+        tx_limbs: &[(u128, u128)],
+        verifier_evals: &[LinearUssVerifierEval],
+    ) -> Result<(), SessionError> {
+        for ev in verifier_evals {
+            if self.burned_slots.contains(&(ev.sender_idx, ev.slot_id)) {
+                return Err(SessionError::PadAlreadyBurned);
+            }
+        }
+        proof.verify_on_verifier_context_bound(
+            chain_id,
+            shard_id,
+            epoch,
+            batch_seq,
+            self.verifier_x,
+            tx_limbs,
+            verifier_evals,
+        )?;
+        for ev in verifier_evals {
+            self.burned_slots.insert((ev.sender_idx, ev.slot_id));
+        }
+        Ok(())
     }
 
     #[inline]
-    pub fn is_burned(&self, slot_id: u64) -> bool {
-        self.burned_slots.iter().any(|&(_, s)| s == slot_id)
+    pub fn is_burned_for_sender(&self, sender_idx: u32, slot_id: u64) -> bool {
+        self.burned_slots.contains(&(sender_idx, slot_id))
     }
 }
 
@@ -3495,6 +4005,240 @@ mod tests {
         tracker
             .check_and_record_spend(3, 15, 5_000, 2, &ok_bytes2, &sig_after_reopen)
             .unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_r5_c11_h01_h02_h03_session_cap_wal_mode_b_and_compact_witness() {
+        let dir = temp_dir("r5_c11_h01_h02_h03");
+        let wal_path = dir.join("hot_sess_enc.wal");
+
+        // H-01 #1: Passphrase-encrypted persistent HotSessionOtsTree + exclusive flock!
+        let mut hot = HotSessionOtsTree::create_persistent_encrypted(&wal_path, Some(b"secret-pw"))
+            .unwrap();
+        // Concurrent open of the same locked WAL MUST fail closed via File::try_lock!
+        assert!(
+            HotSessionOtsTree::open_persistent_encrypted(&wal_path, Some(b"secret-pw")).is_err(),
+            "H-01: concurrent open must be rejected by exclusive flock"
+        );
+        let root = hot.session_key_root();
+
+        let mut ks = OtsKeystoreWal::create_from_seed_with_kdf(
+            &dir.join("cold_h4"),
+            OtsSecretSeed::from_master_seed(&[0x77u8; 32]),
+            Network::Mainnet,
+            4,
+            None,
+            0,
+        )
+        .unwrap();
+        let owner = ks.address();
+        let header = SessionDelegationHeader::new(
+            Network::Mainnet.chain_id(),
+            3,
+            10,
+            20,
+            100_000,
+            1_000,
+            SessionLane::Express,
+            owner,
+            root,
+        )
+        .unwrap();
+        let cert = SessionDelegationCert::sign_offline(&mut ks, header, None).unwrap();
+        let cert_id = cert.cert_id();
+        let mut tracker = SessionCapTracker::from_verified_cert(&cert);
+
+        // C-11 #1: Fee bypass (`amount = 1, fee = 200_000 > max_spend_cap`) MUST be caught!
+        let fee_drain_utx = UnsignedTx::express(
+            Network::Mainnet,
+            owner,
+            VernamAddress::from_bytes([0x88u8; 32]),
+            1,
+            200_000,
+            1,
+            500,
+        );
+        let fee_bytes = fee_drain_utx.canonical_signing_bytes();
+        let sig_fee = hot
+            .sign_spend(&cert_id, SessionLane::Express, 3, 15, 1, 1, &fee_bytes)
+            .unwrap();
+        let proof_fee = tracker
+            .check_and_record_spend(3, 15, 1, 1, &fee_bytes, &sig_fee)
+            .expect_err("C-11: fee bypass must be caught as TxAmountMismatch")
+            .into_breach()
+            .unwrap();
+        assert_eq!(proof_fee.breach_kind, DelegationBreachKind::TxAmountMismatch);
+        proof_fee.verify().unwrap();
+
+        // Even if the hot key declares `amount + fee = 200_001`, it breaches `max_spend_cap = 100_000`!
+        let sig_fee2 = hot
+            .sign_spend(&cert_id, SessionLane::Express, 3, 15, 200_001, 1, &fee_bytes)
+            .unwrap();
+        let proof_fee2 = tracker
+            .check_and_record_spend(3, 15, 200_001, 1, &fee_bytes, &sig_fee2)
+            .expect_err("C-11: amount + fee > max_spend_cap must emit SpendCapExceeded")
+            .into_breach()
+            .unwrap();
+        assert_eq!(proof_fee2.breach_kind, DelegationBreachKind::SpendCapExceeded);
+        proof_fee2.verify().unwrap();
+
+        // C-11 #2: Scope escalation (`TxDomain::KeyRotate` inside Express session) MUST be caught!
+        let key_rot = UnsignedTx {
+            version: 1,
+            domain: TxDomain::KeyRotate,
+            chain_id: Network::Mainnet.chain_id(),
+            sender: owner,
+            recipient: VernamAddress::from_bytes([0x11u8; 32]),
+            amount: 0,
+            fee: 0,
+            nonce: 1,
+            expiry_height: 500,
+            payload_hash: [0x22u8; 32],
+        };
+        let kr_bytes = key_rot.canonical_signing_bytes();
+        let sig_kr = hot
+            .sign_spend(&cert_id, SessionLane::Express, 3, 15, 0, 1, &kr_bytes)
+            .unwrap();
+        let proof_kr = tracker
+            .check_and_record_spend(3, 15, 0, 1, &kr_bytes, &sig_kr)
+            .expect_err("C-11: KeyRotate in Express session must be caught as LaneMismatch")
+            .into_breach()
+            .unwrap();
+        assert_eq!(proof_kr.breach_kind, DelegationBreachKind::LaneMismatch);
+        proof_kr.verify().unwrap();
+
+        // C-11 #3: Wrong sender and wrong chain_id in 138B UnsignedTx MUST be caught!
+        let wrong_sender_utx = UnsignedTx::express(
+            Network::Mainnet,
+            VernamAddress::from_bytes([0xAAu8; 32]),
+            VernamAddress::from_bytes([0xBBu8; 32]),
+            10,
+            0,
+            1,
+            500,
+        );
+        let ws_bytes = wrong_sender_utx.canonical_signing_bytes();
+        let sig_ws = hot
+            .sign_spend(&cert_id, SessionLane::Express, 3, 15, 10, 1, &ws_bytes)
+            .unwrap();
+        let proof_ws = tracker
+            .check_and_record_spend(3, 15, 10, 1, &ws_bytes, &sig_ws)
+            .expect_err("C-11: wrong sender must be rejected")
+            .into_breach()
+            .unwrap();
+        proof_ws.verify().unwrap();
+
+        let wrong_chain_utx = UnsignedTx::express(
+            Network::Testnet,
+            owner,
+            VernamAddress::from_bytes([0xBBu8; 32]),
+            10,
+            0,
+            1,
+            500,
+        );
+        let wc_bytes = wrong_chain_utx.canonical_signing_bytes();
+        let sig_wc = hot
+            .sign_spend(&cert_id, SessionLane::Express, 3, 15, 10, 1, &wc_bytes)
+            .unwrap();
+        let proof_wc = tracker
+            .check_and_record_spend(3, 15, 10, 1, &wc_bytes, &sig_wc)
+            .expect_err("C-11: wrong chain_id must be rejected")
+            .into_breach()
+            .unwrap();
+        proof_wc.verify().unwrap();
+
+        // H-03: Oversized 4 KiB padded offending tx_bytes compresses to 36B DX32 witness, verifies,
+        // and fits strictly <= MAX_COMPACT_FRAUD_PROOF_BYTES even at H = 20!
+        let giant_tx = vec![0xEEu8; 4096];
+        let sig_giant = hot
+            .sign_spend(&cert_id, SessionLane::Express, 3, 999, 10, 1, &giant_tx)
+            .unwrap();
+        let mut proof_giant = tracker
+            .check_and_record_spend(3, 999, 10, 1, &giant_tx, &sig_giant)
+            .expect_err("H-03: oversized expired spend must emit compact breach proof")
+            .into_breach()
+            .unwrap();
+        assert_eq!(proof_giant.offending_tx_bytes.len(), NON_CANONICAL_TX_WITNESS_LEN);
+        proof_giant.verify().unwrap();
+        proof_giant.owner_pubkey.tree_height = 20;
+        proof_giant.owner_sig.tree_height = 20;
+        proof_giant.owner_sig.auth_path = vec![[0x44u8; 32]; 20];
+        let compact_h20 = proof_giant.to_compact_fraud_bytes().unwrap();
+        assert!(compact_h20.len() <= MAX_COMPACT_FRAUD_PROOF_BYTES);
+        assert_eq!(
+            DelegationCapBreachProof::from_compact_fraud_bytes(&compact_h20).unwrap(),
+            proof_giant
+        );
+
+        // H-01 #2: Simulate torn trailing EOF write (17 garbage bytes) and verify clean recovery
+        // plus wrong-passphrase rejection!
+        let burned_before_drop = hot.next_leaf();
+        drop(hot);
+        {
+            let mut f = OpenOptions::new().append(true).open(&wal_path).unwrap();
+            f.write_all(&[0xDEu8; 17]).unwrap();
+            f.sync_all().unwrap();
+        }
+        assert!(
+            HotSessionOtsTree::open_persistent_encrypted(&wal_path, Some(b"wrong-pw")).is_err(),
+            "H-01: wrong passphrase must fail closed"
+        );
+        let reopened =
+            HotSessionOtsTree::open_persistent_encrypted(&wal_path, Some(b"secret-pw")).unwrap();
+        assert_eq!(reopened.next_leaf(), burned_before_drop);
+        assert_eq!(reopened.session_key_root(), root);
+        drop(reopened);
+
+        // H-02: Mode B batch-reordering forgery (`gamma' = gamma^-1`, reversed batch) MUST be
+        // rejected by context-bound verification!
+        let n = 4usize;
+        let tx0 = CompactFastTx::new(0, 1, 100, 1, 0).unwrap();
+        let tx1 = CompactFastTx::new(1, 2, 200, 1, 0).unwrap();
+        let l0 = tx0.to_field_limbs();
+        let l1 = tx1.to_field_limbs();
+        let s0 = LinearUssSlot::generate(10, n).unwrap();
+        let s1 = LinearUssSlot::generate(10, n).unwrap(); // same slot_id=10, distinct senders 0 and 1!
+        let e0 = s0.derive_verifier_eval_for_sender(0, 0).unwrap();
+        let e1 = s1.derive_verifier_eval_for_sender(0, 1).unwrap();
+        let sig0 = s0.sign_and_consume(l0.0, l0.1).unwrap();
+        let sig1 = s1.sign_and_consume(l1.0, l1.1).unwrap();
+        let limbs = vec![l0, l1];
+        let evals = vec![e0.clone(), e1.clone()];
+        let bindings = vec![(0u32, 10u64), (1u32, 10u64)];
+        let g = ModeBFoldedUssProof::compute_bound_batch_gamma(1, 0, 5, 1, &limbs, &bindings)
+            .unwrap();
+        let folded = ModeBFoldedUssProof::fold_signatures(n, g, &[sig0, sig1]).unwrap();
+        let mut vstate = ModeBVerifierState::new(1).unwrap();
+        // Attempt reversed-batch forgery with gamma' = gamma^-1 and Sigma' = gamma^-1 * Sigma:
+        let g_inv = crate::field::inv_mod(g);
+        let forged_reversed = ModeBFoldedUssProof {
+            num_verifiers: n,
+            batch_len: 2,
+            gamma: g_inv,
+            sigma_batch_coeffs: folded
+                .sigma_batch_coeffs
+                .iter()
+                .map(|&c| mul_mod(c, g_inv))
+                .collect(),
+        };
+        let rev_limbs = vec![l1, l0];
+        let rev_evals = vec![e1, e0];
+        assert!(
+            vstate
+                .verify_and_burn_bound(1, 0, 5, 1, &forged_reversed, &rev_limbs, &rev_evals)
+                .is_err(),
+            "H-02: reversed batch with gamma^-1 forgery must be rejected"
+        );
+        // Honest ordered batch succeeds and burns `(0, 10)` and `(1, 10)` per-sender!
+        vstate
+            .verify_and_burn_bound(1, 0, 5, 1, &folded, &limbs, &evals)
+            .unwrap();
+        assert!(vstate.is_burned_for_sender(0, 10));
+        assert!(vstate.is_burned_for_sender(1, 10));
+        assert!(!vstate.is_burned_for_sender(2, 10));
 
         let _ = fs::remove_dir_all(&dir);
     }

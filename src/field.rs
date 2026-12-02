@@ -99,7 +99,9 @@ pub fn ct_eq_u128(a: u128, b: u128) -> bool {
     core::hint::black_box(is_nonzero) == 0
 }
 
-/// Constant-time modular exponentiation `base^exp mod PRIME_P` (fixed 128-step ladder).
+/// Const-compatible modular exponentiation `base^exp mod PRIME_P` for PUBLIC exponents only
+/// (e.g., `checked_inv_mod` with `PRIME_P - 2`). Because `const fn` cannot use `black_box`,
+/// LLVM may branch on `exp & 1`; for secret exponents use [`ct_pow_mod`] (L-04).
 pub const fn pow_mod(mut base: u128, mut exp: u128) -> u128 {
     let mut result = 1u128;
     base = reduce(base);
@@ -112,6 +114,25 @@ pub const fn pow_mod(mut base: u128, mut exp: u128) -> u128 {
         i += 1;
     }
     result
+}
+
+/// Barrier-hardened constant-time modular exponentiation `base^exp mod PRIME_P` safe for
+/// secret exponents (fixed 128-step ladder backed by `ct_hardening::ct_select_u128`, closing L-04).
+#[inline(never)]
+pub fn ct_pow_mod(base: u128, exp: u128) -> u128 {
+    let mut result = 1u128;
+    let mut b = core::hint::black_box(reduce(base));
+    let mut e = core::hint::black_box(exp);
+    let mut i = 0u32;
+    while i < 128 {
+        let prod = mul_mod(result, b);
+        result = ct_select_u128(e & 1, prod, result);
+        b = mul_mod(b, b);
+        e = core::hint::black_box(e >> 1);
+        i += 1;
+    }
+    compiler_fence(Ordering::SeqCst);
+    core::hint::black_box(result)
 }
 
 /// Non-panicking multiplicative inverse `a^(-1) mod PRIME_P` via Fermat's Little Theorem (M-03).

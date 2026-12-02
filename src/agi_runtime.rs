@@ -75,6 +75,11 @@ pub enum AgiRuntimeError {
     ArithmeticOverflow,
     ConservationViolated,
     AssertionFailed { pc: usize },
+    /// Opaque assertion failure in Confidential SPDZ mode (M-03: leaks zero instruction `pc`
+    /// and zero predicate ordering!).
+    ConfidentialAssertionFailed,
+    /// Schema forbids confidential SPDZ execution (`schema.confidential_allowed == false`, M-03).
+    ConfidentialModeDisallowed,
     InsufficientBalance { have: u64, need: u64 },
     InsufficientEscrow { have: u64, need: u64 },
     SlippageGuardFailed { account: [u8; 32], actual: u64, min_required: u64 },
@@ -535,17 +540,29 @@ impl AgiProgram {
     }
 
     /// Count how many SPDZ Beaver triples are required to execute this program in Confidential
-    /// SPDZ mode (`1` per `Mul`, `3` per `Select` [1 boolean check `cond*(cond-1)`, 1 blinded
-    /// zero-check, 1 mux multiply; C-26], `1` per `AssertZero` blinding).
+    /// SPDZ mode (`1` per `Mul`, `2` per `Select` [1 boolean check `cond*(cond-1)` + 1 mux multiply],
+    /// plus `1` single final blinding triple for the batched Schwartz-Zippel RLC whenever the
+    /// program contains at least one `Select` or `AssertZero`; closing M-03!).
     pub fn spdz_triples_required(&self) -> usize {
-        self.code
-            .iter()
-            .map(|op| match op {
-                AgiOp::Mul { .. } | AgiOp::AssertZero { .. } => 1,
-                AgiOp::Select { .. } => 3,
-                _ => 0,
-            })
-            .sum()
+        let mut triples = 0usize;
+        let mut has_check = false;
+        for op in &self.code {
+            match op {
+                AgiOp::Mul { .. } => triples += 1,
+                AgiOp::Select { .. } => {
+                    triples += 2;
+                    has_check = true;
+                }
+                AgiOp::AssertZero { .. } => {
+                    has_check = true;
+                }
+                _ => {}
+            }
+        }
+        if has_check {
+            triples += 1;
+        }
+        triples
     }
 }
 
@@ -978,11 +995,43 @@ impl AgiRuntime {
         })
     }
 
+    /// Execute a `.vca` v2 [`AgiProgram`] in Confidential SPDZ mode while enforcing
+    /// `schema.confidential_allowed` against the registered [`AgiSchema`] (M-03).
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_confidential_spdz_for_schema<C: SpdzCommitmentScheme>(
+        &self,
+        session_id: u64,
+        engine: &SpdzProtocolEngine,
+        program: &AgiProgram,
+        secret_fields: &[AuthValue],
+        secret_inputs: &[AuthValue],
+        beaver_triples: Vec<AuthBeaverTriple>,
+        commit_scheme: &C,
+    ) -> Result<ConfidentialExecReceipt, AgiRuntimeError> {
+        let schema = self
+            .schemas
+            .get(&program.schema_id)
+            .ok_or(AgiRuntimeError::SchemaNotFound)?;
+        if !schema.confidential_allowed {
+            return Err(AgiRuntimeError::ConfidentialModeDisallowed);
+        }
+        Self::execute_confidential_spdz(
+            session_id,
+            engine,
+            program,
+            secret_fields,
+            secret_inputs,
+            beaver_triples,
+            commit_scheme,
+        )
+    }
+
     /// Execute the EXACT SAME `.vca` v2 [`AgiProgram`] in **Confidential `(N - 1)`-of-`N` SPDZ
     /// Mode** over secret-shared object fields and inputs!
     ///
-    /// Up to `N - 1` colluding validators learn **0 bits** about inputs, fields, or outputs,
-    /// and any 1-vern tampering triggers a `BlameCertificate` abort.
+    /// M-03: All `Select` boolean checks and `AssertZero` residuals are folded into ONE single
+    /// final blinded `[rho] * [Z]` Schwartz-Zippel RLC opening returning opaque
+    /// [`AgiRuntimeError::ConfidentialAssertionFailed`] with ZERO instruction `pc` leakage!
     #[allow(clippy::too_many_arguments)]
     pub fn execute_confidential_spdz<C: SpdzCommitmentScheme>(
         session_id: u64,
@@ -993,6 +1042,11 @@ impl AgiRuntime {
         mut beaver_triples: Vec<AuthBeaverTriple>,
         commit_scheme: &C,
     ) -> Result<ConfidentialExecReceipt, AgiRuntimeError> {
+        if engine.is_tainted() {
+            return Err(AgiRuntimeError::Spdz(SpdzError::InvalidParameters(
+                "SPDZ engine epoch is tainted after a prior MAC abort",
+            )));
+        }
         program.verify_bytecode_and_id()?;
         let needed = program.spdz_triples_required();
         if beaver_triples.len() < needed {
@@ -1007,6 +1061,7 @@ impl AgiRuntime {
         let mut fields: Vec<AuthValue> = secret_fields.to_vec();
         let mut fuel_used = 0u32;
         let mut sid = session_id;
+        let mut pending_zero_checks: Vec<AuthValue> = Vec::new();
 
         // C-12: Zero-leak blinded SPDZ MAC verification on ALL incoming `secret_fields` and
         // `secret_inputs` BEFORE execution so linear-only circuits and Select branch MAC
@@ -1040,7 +1095,7 @@ impl AgiRuntime {
         entry_wires.extend(secret_inputs.iter().cloned());
         verify_wires_blinded(&mut sid, &entry_wires)?;
 
-        for (pc, op) in program.code.iter().enumerate() {
+        for op in &program.code {
             fuel_used = fuel_used.saturating_add(op.fuel_cost());
             if fuel_used > program.max_fuel {
                 return Err(AgiRuntimeError::FuelExhausted {
@@ -1093,9 +1148,8 @@ impl AgiRuntime {
                     if_nonzero,
                     if_zero,
                 } => {
-                    // C-26: Enforce boolean constraint `[cond] * ([cond] - 1) == 0` via blinded
-                    // zero-check BEFORE computing `[dst] = [if_zero] + [cond] * ([if_nonzero] - [if_zero])`!
-                    // Prevents arbitrary affine extrapolation forgery on non-binary `cond`!
+                    // C-26 / M-03: Accumulate `[cond] * ([cond] - 1)` into `pending_zero_checks`
+                    // instead of opening individually (prevents leaking which `Select` failed!).
                     let cond_minus_1 = regs[cond as usize].sub_const(1, engine.party_keys())?;
                     let bool_triple = beaver_triples.pop().unwrap();
                     let bool_err = engine.mul_auth(
@@ -1106,26 +1160,9 @@ impl AgiRuntime {
                         commit_scheme,
                     )?;
                     sid = sid.wrapping_add(4);
+                    pending_zero_checks.push(bool_err);
 
-                    let mut rho_b_plain = random_nonzero_field_elem();
-                    let rho_b = engine.deal_secret(rho_b_plain)?;
-                    crate::field::zeroize_u128(&mut rho_b_plain);
-                    let blind_b_triple = beaver_triples.pop().unwrap();
-                    let blinded_bool = engine.mul_auth(
-                        sid,
-                        &rho_b,
-                        &bool_err,
-                        blind_b_triple,
-                        commit_scheme,
-                    )?;
-                    let bool_open =
-                        engine.open_and_mac_check(sid.wrapping_add(4), &blinded_bool, commit_scheme)?;
-                    sid = sid.wrapping_add(8);
-                    if !ct_eq_u128(bool_open, 0) {
-                        return Err(AgiRuntimeError::AssertionFailed { pc });
-                    }
-
-                    // Oblivious SPDZ mux for verified boolean `[cond] in {0, 1}`:
+                    // Oblivious SPDZ mux: `[dst] = [if_zero] + [cond] * ([if_nonzero] - [if_zero])`.
                     let diff = regs[if_nonzero as usize].sub(&regs[if_zero as usize])?;
                     let mux_triple = beaver_triples.pop().unwrap();
                     let masked =
@@ -1134,18 +1171,8 @@ impl AgiRuntime {
                     regs[dst as usize] = regs[if_zero as usize].add(&masked)?;
                 }
                 AgiOp::AssertZero { reg } => {
-                    // Zero-leak blinded assertion: open `[rho] * [reg]` where `rho != 0` is random.
-                    let mut rho_plain = random_nonzero_field_elem();
-                    let rho = engine.deal_secret(rho_plain)?;
-                    crate::field::zeroize_u128(&mut rho_plain);
-                    let triple = beaver_triples.pop().unwrap();
-                    let blinded =
-                        engine.mul_auth(sid, &rho, &regs[reg as usize], triple, commit_scheme)?;
-                    let opened = engine.open_and_mac_check(sid.wrapping_add(4), &blinded, commit_scheme)?;
-                    sid = sid.wrapping_add(8);
-                    if !ct_eq_u128(opened, 0) {
-                        return Err(AgiRuntimeError::AssertionFailed { pc });
-                    }
+                    // M-03: Defer assertion residual into final batched blinded RLC (0-bit pc leak).
+                    pending_zero_checks.push(regs[reg as usize].clone());
                 }
                 AgiOp::AssertLtU64 { .. } | AgiOp::EmitTransfer { .. } => {
                     return Err(AgiRuntimeError::InvalidProgram(
@@ -1153,6 +1180,37 @@ impl AgiRuntime {
                     ));
                 }
                 AgiOp::Halt => break,
+            }
+        }
+
+        // M-03: Fold ALL accumulated `Select` boolean checks and `AssertZero` residuals into ONE
+        // single post-commit random linear combination `[Z] = sum_k gamma^(k+1) * [r_k]` and open
+        // ONE blinded check `[rho] * [Z]` returning opaque `ConfidentialAssertionFailed` (zero pc!).
+        if !pending_zero_checks.is_empty() {
+            let rands: Vec<u128> = (0..engine.num_parties())
+                .map(|_| crate::field::random_field_elem())
+                .collect();
+            let gamma = crate::ct_hardening::ct_nonzero_or_one(
+                engine.joint_coin_flip(sid, &rands, commit_scheme)?,
+            );
+            sid = sid.wrapping_add(4);
+
+            let mut z_acc = zero_auth.clone();
+            let mut g_pow = gamma;
+            for check in &pending_zero_checks {
+                let term = check.scale(g_pow)?;
+                z_acc = z_acc.add(&term)?;
+                g_pow = crate::field::mul_mod(g_pow, gamma);
+            }
+            let mut rho_plain = random_nonzero_field_elem();
+            let rho = engine.deal_secret(rho_plain)?;
+            crate::field::zeroize_u128(&mut rho_plain);
+            let rlc_triple = beaver_triples.pop().unwrap();
+            let blinded = engine.mul_auth(sid, &rho, &z_acc, rlc_triple, commit_scheme)?;
+            let opened = engine.open_and_mac_check(sid.wrapping_add(4), &blinded, commit_scheme)?;
+            sid = sid.wrapping_add(8);
+            if !ct_eq_u128(opened, 0) {
+                return Err(AgiRuntimeError::ConfidentialAssertionFailed);
             }
         }
 
@@ -1756,7 +1814,7 @@ mod tests {
             ],
         )
         .unwrap();
-        assert_eq!(prog.spdz_triples_required(), 5);
+        assert_eq!(prog.spdz_triples_required(), 4);
 
         let secret_fields = vec![engine.deal_secret(7).unwrap(), engine.deal_secret(0).unwrap()];
         let secret_inputs = vec![
@@ -1771,7 +1829,7 @@ mod tests {
             &prog,
             &secret_fields,
             &secret_inputs,
-            make_triples(&engine, 5, &commit),
+            make_triples(&engine, 4, &commit),
             &commit,
         )
         .unwrap();
@@ -1780,8 +1838,8 @@ mod tests {
             .unwrap();
         assert_eq!(opened_out, 184);
 
-        // C-26 regression: Non-boolean `cond = 2` (attempting affine extrapolation forgery) MUST
-        // abort with AssertionFailed inside `AgiOp::Select`!
+        // C-26 / M-03 regression: Non-boolean `cond = 2` MUST abort with opaque
+        // `ConfidentialAssertionFailed` (zero pc leakage)!
         let non_bool_inputs = vec![
             engine.deal_secret(12).unwrap(),
             engine.deal_secret(2).unwrap(),   // NON-BOOLEAN cond = 2!
@@ -1793,14 +1851,14 @@ mod tests {
             &prog,
             &secret_fields,
             &non_bool_inputs,
-            make_triples(&engine, 5, &commit),
+            make_triples(&engine, 4, &commit),
             &commit,
         )
         .err()
         .expect("non-boolean Select cond MUST abort");
-        assert!(matches!(bool_err, AgiRuntimeError::AssertionFailed { .. }));
+        assert_eq!(bool_err, AgiRuntimeError::ConfidentialAssertionFailed);
 
-        // Wrong expected score -> AssertZero fails cleanly!
+        // Wrong expected score -> AssertZero folds into the SAME opaque ConfidentialAssertionFailed!
         let bad_inputs = vec![
             engine.deal_secret(12).unwrap(),
             engine.deal_secret(0).unwrap(), // is_vip = 0 -> score = 84 != 184
@@ -1812,12 +1870,14 @@ mod tests {
             &prog,
             &secret_fields,
             &bad_inputs,
-            make_triples(&engine, 5, &commit),
+            make_triples(&engine, 4, &commit),
             &commit,
         )
         .err()
         .expect("mismatched AssertZero must fail");
-        assert!(matches!(assert_err, AgiRuntimeError::AssertionFailed { .. }));
+        assert_eq!(assert_err, AgiRuntimeError::ConfidentialAssertionFailed);
+        // M-03: Both failures return the EXACT SAME opaque error (0-bit predicate pc leakage)!
+        assert_eq!(bool_err, assert_err);
 
         // Tamper 1 vern on a party's SPDZ share -> immediate BlameCertificate abort!
         let mut tampered_fields = secret_fields.clone();
@@ -1829,7 +1889,7 @@ mod tests {
             &prog,
             &tampered_fields,
             &secret_inputs,
-            make_triples(&engine, 5, &commit),
+            make_triples(&engine, 4, &commit),
             &commit,
         )
         .err()
@@ -2329,6 +2389,8 @@ mod tests {
         );
 
         // C-12 #2: Select additive MAC cancellation (+500 on BOTH branches) MUST be caught!
+        // C-01: Spin up a fresh untainted SPDZ engine epoch after C-12 #1's MAC abort.
+        let engine2 = SpdzProtocolEngine::new(cfg).unwrap();
         let select_prog = AgiProgram::compile_and_verify(
             "select_c12",
             [0x13; 32],
@@ -2347,19 +2409,19 @@ mod tests {
             ],
         )
         .unwrap();
-        let cond = engine.deal_secret(1).unwrap();
-        let mut b_nz = engine.deal_secret(100).unwrap();
-        let mut b_z = engine.deal_secret(200).unwrap();
+        let cond = engine2.deal_secret(1).unwrap();
+        let mut b_nz = engine2.deal_secret(100).unwrap();
+        let mut b_z = engine2.deal_secret(200).unwrap();
         // Inject identical +500 offset on party 0 into BOTH branches so `diff = b_nz - b_z` cancels it!
         b_nz.shares_mut()[0].value = crate::field::add_mod(b_nz.shares_mut()[0].value, 500);
         b_z.shares_mut()[0].value = crate::field::add_mod(b_z.shares_mut()[0].value, 500);
         let triples = (0..select_prog.spdz_triples_required())
-            .map(|_| engine.generate_beaver_triple().unwrap())
+            .map(|_| engine2.generate_beaver_triple().unwrap())
             .collect();
         assert!(
             AgiRuntime::execute_confidential_spdz(
                 100,
-                &engine,
+                &engine2,
                 &select_prog,
                 &[],
                 &[cond, b_nz, b_z],
@@ -2369,6 +2431,33 @@ mod tests {
             .is_err(),
             "C-12: Select additive MAC cancellation MUST be caught by blinded SPDZ MAC checks"
         );
+
+        // M-03: Schema with `confidential_allowed == false` MUST reject confidential SPDZ execution!
+        let mut rt_schema = AgiRuntime::new();
+        let pub_only_schema =
+            AgiSchema::define("PublicOnlySchema", vec!["val".into()], false).unwrap();
+        let pub_prog = AgiProgram::compile_and_verify(
+            "pub_only_prog",
+            pub_only_schema.schema_id,
+            32,
+            vec![AgiOp::LoadConst { dst: 0, val: 1 }, AgiOp::Halt],
+        )
+        .unwrap();
+        let _ = rt_schema.register_schema(pub_only_schema);
+        let engine3 =
+            SpdzProtocolEngine::new(SpdzCommitteeConfig::default_for_parties(4).unwrap()).unwrap();
+        assert!(matches!(
+            rt_schema.execute_confidential_spdz_for_schema(
+                200,
+                &engine3,
+                &pub_prog,
+                &[],
+                &[],
+                vec![],
+                &commit,
+            ),
+            Err(AgiRuntimeError::ConfidentialModeDisallowed)
+        ));
 
         // M-03: ObjectOwner::Capability MUST route to ObjectAccessKind::Shared / SharedDag!
         let cap_obj = AgiObject {

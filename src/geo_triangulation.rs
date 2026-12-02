@@ -548,15 +548,15 @@ fn asin_q30(x_q30: u128) -> u128 {
 }
 
 /// Pure-integer deterministic Haversine great-circle distance in meters (zero `libm` calls,
-/// bit-for-bit identical across x86_64, aarch64, and RISC-V).
+/// bit-for-bit identical across x86_64, aarch64, and RISC-V; overflow-safe via `i128` deltas, M-06).
 pub fn geodesic_distance_meters_deterministic(
     lat1_microdeg: i64,
     lon1_microdeg: i64,
     lat2_microdeg: i64,
     lon2_microdeg: i64,
 ) -> u64 {
-    let dlat_half = (lat2_microdeg - lat1_microdeg) / 2;
-    let dlon_half = (lon2_microdeg - lon1_microdeg) / 2;
+    let dlat_half = (((lat2_microdeg as i128) - (lat1_microdeg as i128)) / 2) as i64;
+    let dlon_half = (((lon2_microdeg as i128) - (lon1_microdeg as i128)) / 2) as i64;
 
     let sin_dlat = sin_microdeg_q30(dlat_half);
     let sin_dlon = sin_microdeg_q30(dlon_half);
@@ -734,6 +734,19 @@ impl Default for GeoTriangulationVerifier {
     }
 }
 
+/// Hard upper bound on `GeoTriangulationVerifier::max_fiber_stretch` (closing M-06 overflow/DoS).
+pub const MAX_ALLOWED_FIBER_STRETCH: f64 = 10.0;
+
+/// Canonical registered triangulation anchor used to enforce global Voronoi cell membership
+/// against ALL deployed cells (preventing self-selected anchor omission spoofing, M-06).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RegisteredGeoAnchor {
+    pub anchor_id: u64,
+    pub cell_id: u16,
+    pub lat_deg: f64,
+    pub lon_deg: f64,
+}
+
 impl GeoTriangulationVerifier {
     /// Validate verifier configuration parameters.
     pub fn validate_config(&self) -> Result<(), TriangulationError> {
@@ -742,9 +755,12 @@ impl GeoTriangulationVerifier {
                 "local_cell_max_rtt_us must be > 0",
             ));
         }
-        if !self.max_fiber_stretch.is_finite() || self.max_fiber_stretch < 1.0 {
+        if !self.max_fiber_stretch.is_finite()
+            || self.max_fiber_stretch < 1.0
+            || self.max_fiber_stretch > MAX_ALLOWED_FIBER_STRETCH
+        {
             return Err(TriangulationError::InvalidConfig(
-                "max_fiber_stretch must be finite and >= 1.0",
+                "max_fiber_stretch must be finite and in 1.0..=10.0",
             ));
         }
         if self.min_total_anchors < 3 {
@@ -870,11 +886,14 @@ impl GeoTriangulationVerifier {
                 });
             }
 
-            // Silica-fiber routing-stretch upper bound (rejects VPN/Tor/tunneling relays).
+            // Silica-fiber routing-stretch upper bound (rejects VPN/Tor/tunneling relays; M-06
+            // saturating arithmetic + u64::try_from prevents overflow panics and silent truncation).
             let fiber_rtt_us = silica_fiber_rtt_us_deterministic(dist_m) as u128;
+            let stretched_us = u64::try_from(fiber_rtt_us.saturating_mul(stretch_bps) / 10_000)
+                .unwrap_or(u64::MAX);
             let max_fiber_rtt_us = self
                 .base_processing_overhead_us
-                .saturating_add(((fiber_rtt_us * stretch_bps) / 10_000) as u64);
+                .saturating_add(stretched_us);
             if m.measured_rtt_us > max_fiber_rtt_us {
                 return Err(TriangulationError::FiberStretchExceeded {
                     anchor_id: m.anchor_id,
@@ -995,6 +1014,89 @@ impl GeoTriangulationVerifier {
             min_observed_rtt_us,
             max_geodesic_km: (max_geodesic_m as f64) / 1_000.0,
         })
+    }
+
+    /// M-06: Verify a candidate's [`TriangulationAttestation`] against the FULL canonical
+    /// `anchor_registry` across ALL deployed Voronoi cells, preventing self-selected anchor
+    /// omission spoofing (e.g., a node in London omitting London's anchor to claim Frankfurt's
+    /// Voronoi cell) and preventing anchor coordinate/cell tampering!
+    pub fn verify_attestation_against_registry(
+        &self,
+        attestation: &TriangulationAttestation,
+        anchor_registry: &[RegisteredGeoAnchor],
+        probe_verifier_keys: Vec<DistanceProbeKey>,
+        anchor_mac_verifier_keys: Vec<AnchorMacKey>,
+    ) -> Result<TriangulationVerdict, TriangulationError> {
+        self.validate_config()?;
+        validate_geo_coords(attestation.claimed_lat_deg, attestation.claimed_lon_deg)?;
+        if anchor_registry.is_empty() {
+            return Err(TriangulationError::InvalidConfig(
+                "anchor_registry cannot be empty",
+            ));
+        }
+
+        // Validate every submitted measurement against its canonical registry entry first.
+        let mut reg_map = std::collections::BTreeMap::new();
+        for a in anchor_registry {
+            validate_geo_coords(a.lat_deg, a.lon_deg)?;
+            reg_map.insert(a.anchor_id, *a);
+        }
+        for m in &attestation.measurements {
+            let Some(reg) = reg_map.get(&m.anchor_id) else {
+                return Err(TriangulationError::InvalidConfig(
+                    "attestation references unregistered anchor_id",
+                ));
+            };
+            if reg.cell_id != m.anchor_cell_id
+                || deg_to_microdeg(reg.lat_deg) != deg_to_microdeg(m.anchor_lat_deg)
+                || deg_to_microdeg(reg.lon_deg) != deg_to_microdeg(m.anchor_lon_deg)
+            {
+                return Err(TriangulationError::InvalidConfig(
+                    "attestation anchor metadata disagrees with canonical anchor registry",
+                ));
+            }
+        }
+
+        // Verify global Voronoi cell membership across EVERY anchor in the canonical registry!
+        let cand_lat_u = deg_to_microdeg(attestation.claimed_lat_deg);
+        let cand_lon_u = deg_to_microdeg(attestation.claimed_lon_deg);
+        let mut min_claimed_dist_m: Option<u64> = None;
+        let mut nearest_other: Option<(u16, u64)> = None;
+        for a in anchor_registry {
+            let d = geodesic_distance_meters_deterministic(
+                cand_lat_u,
+                cand_lon_u,
+                deg_to_microdeg(a.lat_deg),
+                deg_to_microdeg(a.lon_deg),
+            );
+            if a.cell_id == attestation.claimed_cell_id {
+                min_claimed_dist_m = Some(min_claimed_dist_m.map_or(d, |best| best.min(d)));
+            } else {
+                match nearest_other {
+                    Some((_, best)) if best <= d => {}
+                    _ => nearest_other = Some((a.cell_id, d)),
+                }
+            }
+        }
+        let Some(claimed_dist_m) = min_claimed_dist_m else {
+            return Err(TriangulationError::LocalVoronoiRttExceeded {
+                claimed_cell_id: attestation.claimed_cell_id,
+                best_local_rtt_us: None,
+                max_local_rtt_us: self.local_cell_max_rtt_us,
+            });
+        };
+        if let Some((other_cell_id, other_dist_m)) = nearest_other
+            && other_dist_m < claimed_dist_m
+        {
+            return Err(TriangulationError::VoronoiCellViolation {
+                claimed_cell_id: attestation.claimed_cell_id,
+                nearest_other_cell_id: other_cell_id,
+                claimed_cell_dist_m: claimed_dist_m,
+                other_cell_dist_m: other_dist_m,
+            });
+        }
+
+        self.verify_attestation(attestation, probe_verifier_keys, anchor_mac_verifier_keys)
     }
 }
 
@@ -1610,5 +1712,87 @@ mod tests {
             ),
             "expected InsufficientAnchorDiversity, got {err_div:?}"
         );
+
+        // M-06 #1: Extreme i64 microdegree inputs MUST NOT overflow/panic!
+        let _ = geodesic_distance_meters_deterministic(i64::MIN, i64::MIN, i64::MAX, i64::MAX);
+
+        // M-06 #2: Arbitrarily huge max_fiber_stretch (> 10.0) MUST be rejected!
+        let mut bad_stretch = GeoTriangulationVerifier::default();
+        bad_stretch.max_fiber_stretch = 1e18;
+        assert!(bad_stretch.validate_config().is_err());
+
+        // M-06 #3: Node in London omitting London's anchor to spoof Frankfurt's Voronoi cell MUST
+        // be rejected by `verify_attestation_against_registry`!
+        let registry = vec![
+            RegisteredGeoAnchor {
+                anchor_id: 1,
+                cell_id: FRANKFURT.0,
+                lat_deg: FRANKFURT.1,
+                lon_deg: FRANKFURT.2,
+            },
+            RegisteredGeoAnchor {
+                anchor_id: 2,
+                cell_id: LONDON.0,
+                lat_deg: LONDON.1,
+                lon_deg: LONDON.2,
+            },
+            RegisteredGeoAnchor {
+                anchor_id: 3,
+                cell_id: NEW_YORK.0,
+                lat_deg: NEW_YORK.1,
+                lon_deg: NEW_YORK.2,
+            },
+            RegisteredGeoAnchor {
+                anchor_id: 4,
+                cell_id: TOKYO.0,
+                lat_deg: TOKYO.1,
+                lon_deg: TOKYO.2,
+            },
+        ];
+        let d_ldn_fra = geodesic_distance_km(LONDON.1, LONDON.2, FRANKFURT.1, FRANKFURT.2);
+        let d_ldn_nyc = geodesic_distance_km(LONDON.1, LONDON.2, NEW_YORK.1, NEW_YORK.2);
+        let d_ldn_tyo = geodesic_distance_km(LONDON.1, LONDON.2, TOKYO.1, TOKYO.2);
+        let (om1, op1, ok1) = build_honest_measurement(
+            12,
+            503,
+            1,
+            FRANKFURT,
+            (silica_fiber_rtt_us(d_ldn_fra) * 1.15 + 1_000.0) as u64,
+        );
+        let (om2, op2, ok2) = build_honest_measurement(
+            12,
+            503,
+            3,
+            NEW_YORK,
+            (silica_fiber_rtt_us(d_ldn_nyc) * 1.15 + 1_000.0) as u64,
+        );
+        let (om3, op3, ok3) = build_honest_measurement(
+            12,
+            503,
+            4,
+            TOKYO,
+            (silica_fiber_rtt_us(d_ldn_tyo) * 1.15 + 1_000.0) as u64,
+        );
+        let omitted_london_att = TriangulationAttestation {
+            epoch: 12,
+            candidate_id: 503,
+            claimed_cell_id: FRANKFURT.0,
+            claimed_lat_deg: LONDON.1,
+            claimed_lon_deg: LONDON.2,
+            measurements: vec![om1, om2, om3],
+        };
+        assert!(matches!(
+            verifier.verify_attestation_against_registry(
+                &omitted_london_att,
+                &registry,
+                vec![op1, op2, op3],
+                vec![ok1, ok2, ok3],
+            ),
+            Err(TriangulationError::VoronoiCellViolation {
+                claimed_cell_id: 10,
+                nearest_other_cell_id: 20,
+                ..
+            })
+        ));
     }
 }

@@ -26,6 +26,7 @@
 
 use std::fmt;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::ct_hardening::ct_nonzero_or_one;
 use crate::field::{
@@ -348,11 +349,14 @@ fn commit_and_verify_mac_residuals_8x(
 ///
 /// L-04: Never persists plaintext `alpha_global` on the struct; reconstructs it ephemerally
 /// inside offline dealing and volatile-zeroizes immediately.
+/// C-01: Latches `tainted = true` on ANY MAC-check abort and fails closed on all subsequent
+/// openings/verifications until a fresh committee with an independent `alpha` is created.
 pub struct TurboSpdzCommittee {
     pub num_parties: usize,
     pub range_bits: usize,
     alpha_shares: Vec<Field8x>,
     alpha_scalars: Vec<u128>,
+    tainted: AtomicBool,
 }
 
 impl TurboSpdzCommittee {
@@ -388,7 +392,37 @@ impl TurboSpdzCommittee {
             range_bits,
             alpha_shares,
             alpha_scalars,
+            tainted: AtomicBool::new(false),
         })
+    }
+
+    /// Returns `true` if this committee's MAC key epoch was poisoned by a MAC check abort (C-01).
+    #[inline]
+    pub fn is_tainted(&self) -> bool {
+        self.tainted.load(Ordering::Acquire)
+    }
+
+    /// Permanently invalidate this committee's MAC key epoch (C-01).
+    #[inline]
+    pub fn mark_tainted(&self) {
+        self.tainted.store(true, Ordering::Release);
+    }
+
+    /// Check taint latch, run 2-phase commit-then-reveal MAC residual verification, and
+    /// permanently taint this committee on ANY MAC check failure (closing C-01).
+    fn verify_mac_residuals_8x(
+        &self,
+        domain: &[u8],
+        sigma_per_party: &[Field8x],
+    ) -> Result<(), TurboSpdzError> {
+        if self.is_tainted() {
+            return Err(TurboSpdzError::GlobalMacCheckFailed);
+        }
+        if let Err(e) = commit_and_verify_mac_residuals_8x(domain, sigma_per_party) {
+            self.mark_tainted();
+            return Err(e);
+        }
+        Ok(())
     }
 
     #[inline]
@@ -517,7 +551,7 @@ impl TurboSpdzCommittee {
         let rho_sigmas: Vec<Field8x> = (0..n)
             .map(|p| sub_mod_8x(&rho_mac_p[p], &mul_mod_8x(&self.alpha_shares[p], &rho)))
             .collect();
-        commit_and_verify_mac_residuals_8x(b"SAC_SQ_RHO", &rho_sigmas)?;
+        self.verify_mac_residuals_8x(b"SAC_SQ_RHO", &rho_sigmas)?;
 
         let two_rho = add_mod_8x(&rho, &rho);
         let rho_sq = mul_mod_8x(&rho, &rho);
@@ -538,7 +572,7 @@ impl TurboSpdzCommittee {
         let z_sigmas: Vec<Field8x> = (0..n)
             .map(|p| sub_mod_8x(&z_mac_p[p], &mul_mod_8x(&self.alpha_shares[p], &z_val)))
             .collect();
-        commit_and_verify_mac_residuals_8x(b"SAC_SQ_Z", &z_sigmas)?;
+        self.verify_mac_residuals_8x(b"SAC_SQ_Z", &z_sigmas)?;
         for &z in &z_val.to_u128_array() {
             if !ct_eq_u128(z, 0) {
                 return Err(TurboSpdzError::SacrificeCheckFailed);
@@ -593,15 +627,15 @@ impl TurboSpdzCommittee {
             sigma_mac_p.push(sm);
         }
 
-        // 2-phase commit-then-reveal global SPDZ MAC check on rho and sigma (C-04).
+        // 2-phase commit-then-reveal global SPDZ MAC check on rho and sigma (C-04 / C-01).
         let rho_sigmas: Vec<Field8x> = (0..n)
             .map(|p| sub_mod_8x(&rho_mac_p[p], &mul_mod_8x(&self.alpha_shares[p], &rho)))
             .collect();
-        commit_and_verify_mac_residuals_8x(b"SAC_TR_RHO", &rho_sigmas)?;
+        self.verify_mac_residuals_8x(b"SAC_TR_RHO", &rho_sigmas)?;
         let sig_sigmas: Vec<Field8x> = (0..n)
             .map(|p| sub_mod_8x(&sigma_mac_p[p], &mul_mod_8x(&self.alpha_shares[p], &sigma)))
             .collect();
-        commit_and_verify_mac_residuals_8x(b"SAC_TR_SIG", &sig_sigmas)?;
+        self.verify_mac_residuals_8x(b"SAC_TR_SIG", &sig_sigmas)?;
 
         // Compute check = t*c - h - sigma*f - rho*g - rho*sigma (must equal 0 in all 8 lanes!).
         let rho_sigma = mul_mod_8x(&rho, &sigma);
@@ -626,7 +660,7 @@ impl TurboSpdzCommittee {
         let z_sigmas: Vec<Field8x> = (0..n)
             .map(|p| sub_mod_8x(&z_mac_p[p], &mul_mod_8x(&self.alpha_shares[p], &z_val)))
             .collect();
-        commit_and_verify_mac_residuals_8x(b"SAC_TR_Z", &z_sigmas)
+        self.verify_mac_residuals_8x(b"SAC_TR_Z", &z_sigmas)
             .map_err(|_| TurboSpdzError::SacrificeCheckFailed)?;
         for &z in &z_val.to_u128_array() {
             if !ct_eq_u128(z, 0) {
@@ -1085,7 +1119,7 @@ pub fn verify_and_apply_spdz_group8x(
             f.zeroize();
         }
     }
-    commit_and_verify_mac_residuals_8x(b"GROUP_MAC_PRE", &sigmas_pre)?;
+    committee.verify_mac_residuals_8x(b"GROUP_MAC_PRE", &sigmas_pre)?;
 
     // 5. Only AFTER Phase 1 MAC check passes: open `z_blind_open = [committee_rho * Z]` and
     // verify its SPDZ MAC via commit-then-reveal before inspecting `z_blind_open == 0`!
@@ -1116,7 +1150,7 @@ pub fn verify_and_apply_spdz_group8x(
     for m in &mut z_blind_macs {
         m.zeroize();
     }
-    commit_and_verify_mac_residuals_8x(b"GROUP_MAC_ZBLIND", &sigmas_z)?;
+    committee.verify_mac_residuals_8x(b"GROUP_MAC_ZBLIND", &sigmas_z)?;
 
     // 6. Verify blinded RLC zero-check `Z_blind == 0` across all 8 transfers!
     let zb_arr = z_blind_open.to_u128_array();
@@ -1403,7 +1437,7 @@ unsafe fn verify_and_apply_spdz_n4_avx512(
                 f.zeroize();
             }
         }
-        commit_and_verify_mac_residuals_8x(b"GROUP_MAC_N4_PRE", &sigmas_pre)?;
+        committee.verify_mac_residuals_8x(b"GROUP_MAC_N4_PRE", &sigmas_pre)?;
 
         // 5. Only AFTER Phase 1 MAC check passes: compute/open `z_blind_open` and verify its MAC!
         let az_2s = _mm512_slli_epi64(alpha_z.2, 29);
@@ -1441,7 +1475,7 @@ unsafe fn verify_and_apply_spdz_n4_avx512(
             sigmas_z[p] = st(sub_mod_zmm(zm.0, zm.1, zm.2, exp_p.0, exp_p.1, exp_p.2));
             z_blind_macs[p].zeroize();
         }
-        commit_and_verify_mac_residuals_8x(b"GROUP_MAC_N4_ZBLIND", &sigmas_z)?;
+        committee.verify_mac_residuals_8x(b"GROUP_MAC_N4_ZBLIND", &sigmas_z)?;
 
         // 6. Blinded RLC zero-check across all 8 lanes.
         for &z in &st(zb_canon).to_u128_array() {
@@ -1525,7 +1559,7 @@ pub fn verify_spdz_wave_macs_soa(
         sigmas.push(sub_mod_8x(&acc_m, &exp));
     }
 
-    commit_and_verify_mac_residuals_8x(b"WAVE_MAC", &sigmas)?;
+    committee.verify_mac_residuals_8x(b"WAVE_MAC", &sigmas)?;
     Ok(m * 8)
 }
 
@@ -1593,7 +1627,7 @@ unsafe fn verify_spdz_wave_macs_avx512(
         sigmas.push(sig_p);
     }
 
-    commit_and_verify_mac_residuals_8x(b"WAVE_MAC_AVX", &sigmas)?;
+    committee.verify_mac_residuals_8x(b"WAVE_MAC_AVX", &sigmas)?;
     Ok(opened_vals.len() * 8)
 }
 
@@ -1778,6 +1812,28 @@ mod tests {
             Err(TurboSpdzError::GlobalMacCheckFailed)
         );
         assert_eq!(r2.open_values_unverified(), [0u128; 8]);
+        // C-01 regression: MAC abort permanently taints `committee` so post-abort reuse fails closed.
+        assert!(committee.is_tainted());
+        let (sq_taint, tr_taint) = reservoir.take_one_group(48).unwrap();
+        let clean_group = SpdzTransferGroup8x::prepare(&committee, amts, init_s);
+        assert_eq!(
+            verify_and_apply_spdz_group8x(
+                &committee,
+                &mut s2,
+                &mut r2,
+                &clean_group,
+                sq_taint,
+                tr_taint,
+                gamma,
+            ),
+            Err(TurboSpdzError::GlobalMacCheckFailed)
+        );
+
+        // Spin up a fresh untainted committee epoch for overdraft and recipient-overflow checks.
+        let committee = TurboSpdzCommittee::new(4, 16).unwrap();
+        let reservoir = SpdzBeaverReservoir::generate_for_tx_groups(&committee, 3);
+        let mut s2 = committee.deal_wire8x(&Field8x::from_u128_array(init_s.map(|x| x as u128)));
+        let mut r2 = committee.deal_wire8x(&Field8x::ZERO);
 
         // Overdraft (amount > balance) MUST abort with BlindedRlcZeroCheckFailed!
         let bad_amts = [100u64, 250, 9999, 750, 1000, 1250, 1500, 1750];

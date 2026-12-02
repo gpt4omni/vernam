@@ -39,8 +39,10 @@
 //! real value.
 
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::ct_hardening::ct_nonzero_or_one;
+use crate::keccak::Sha3_256;
 use crate::field::{
     PRIME_P, add_mod, ct_eq_u128, mul_mod, random_field_elem, random_nonzero_field_elem, sub_mod,
     zeroize_u128,
@@ -939,15 +941,21 @@ pub fn split_additive_raw(secret: u128, n: usize) -> Result<Vec<u128>, SpdzError
 }
 
 /// Core dishonest-majority `(N - 1)`-of-`N` SPDZ engine over `F_(2^127 - 1)`.
+///
+/// Enforces fail-closed epoch poisoning (C-01): ANY MAC-check abort immediately latches
+/// `tainted = true` and rejects all subsequent openings, dealings, and transfers on this
+/// MAC key epoch until a fresh key-generation/rotation session establishes an independent `alpha`.
 pub struct SpdzProtocolEngine {
     config: SpdzCommitteeConfig,
     party_keys: Vec<SpdzPartyKey>,
+    tainted: AtomicBool,
 }
 
 impl fmt::Debug for SpdzProtocolEngine {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SpdzProtocolEngine")
             .field("config", &self.config)
+            .field("tainted", &self.is_tainted())
             .field("party_keys", &"<redacted>")
             .finish()
     }
@@ -968,7 +976,11 @@ impl SpdzProtocolEngine {
         for a in &mut alpha_shares {
             zeroize_u128(a);
         }
-        Ok(Self { config, party_keys })
+        Ok(Self {
+            config,
+            party_keys,
+            tainted: AtomicBool::new(false),
+        })
     }
 
     /// Construct from pre-existing distributed party MAC key shares `0..N` (verifying `sum != 0`).
@@ -990,7 +1002,44 @@ impl SpdzProtocolEngine {
             return Err(SpdzError::InvalidParameters("global SPDZ MAC key alpha cannot be 0"));
         }
         zeroize_u128(&mut alpha_sum);
-        Ok(Self { config, party_keys })
+        Ok(Self {
+            config,
+            party_keys,
+            tainted: AtomicBool::new(false),
+        })
+    }
+
+    /// Returns `true` if this MAC key epoch has been permanently invalidated by a MAC check abort
+    /// (closing C-01: global SPDZ key `alpha` must never be reused after any abort).
+    #[inline]
+    pub fn is_tainted(&self) -> bool {
+        self.tainted.load(Ordering::Acquire)
+    }
+
+    /// Permanently invalidate this MAC key epoch so all subsequent operations fail closed (C-01).
+    #[inline]
+    pub fn mark_tainted(&self) {
+        self.tainted.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    fn ensure_not_tainted_blame(&self, session_id: u64) -> Result<(), BlameCertificate> {
+        if self.is_tainted() {
+            return Err(BlameCertificate::new(
+                session_id,
+                None,
+                None,
+                CheaterReason::GlobalMacCheckAbort,
+                b"SPDZ_MAC_KEY_EPOCH_TAINTED".to_vec(),
+            ));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn ensure_not_tainted(&self, session_id: u64) -> Result<(), SpdzError> {
+        self.ensure_not_tainted_blame(session_id)?;
+        Ok(())
     }
 
     #[inline]
@@ -1018,6 +1067,7 @@ impl SpdzProtocolEngine {
 
     /// Authenticate and additively secret-share `secret` across all `N` parties.
     pub fn deal_secret(&self, secret: u128) -> Result<AuthValue, SpdzError> {
+        self.ensure_not_tainted(0)?;
         if secret >= PRIME_P {
             return Err(SpdzError::FieldElementOutOfRange);
         }
@@ -1129,6 +1179,7 @@ impl SpdzProtocolEngine {
         val: &AuthValue,
         commit_scheme: &C,
     ) -> Result<u128, BlameCertificate> {
+        self.ensure_not_tainted_blame(session_id)?;
         let n = self.config.num_parties;
         if val.len() != n {
             return Err(BlameCertificate::new(
@@ -1183,15 +1234,22 @@ impl SpdzProtocolEngine {
         }
 
         if !ct_eq_u128(residual_sum, 0) {
-            let mut transcript = Vec::with_capacity(32);
-            transcript.extend_from_slice(&opened.to_le_bytes());
-            transcript.extend_from_slice(&residual_sum.to_le_bytes());
+            // C-01: Permanently poison this MAC key epoch on ANY MAC check abort and NEVER place
+            // raw `residual_sum` (which equals `-alpha * e mod p`) in `BlameCertificate`.
+            self.mark_tainted();
+            let mut h = Sha3_256::new();
+            h.update(b"VRNM_SPDZ_ABORT_DIGEST_V1");
+            h.update(&session_id.to_le_bytes());
+            h.update(&opened.to_le_bytes());
+            h.update(&residual_sum.to_le_bytes());
+            let abort_digest = h.finalize();
+            zeroize_u128(&mut residual_sum);
             return Err(BlameCertificate::new(
                 session_id,
                 None,
                 None,
                 CheaterReason::GlobalMacCheckAbort,
-                transcript,
+                abort_digest.to_vec(),
             ));
         }
 
@@ -1245,6 +1303,7 @@ impl SpdzProtocolEngine {
         gamma: u128,
         commit_scheme: &C,
     ) -> Result<Vec<u128>, BlameCertificate> {
+        self.ensure_not_tainted_blame(session_id)?;
         if items.is_empty() || gamma == 0 || gamma >= PRIME_P {
             return Err(BlameCertificate::new(
                 session_id,
@@ -1270,7 +1329,9 @@ impl SpdzProtocolEngine {
         let mut opened_vals = Vec::with_capacity(items.len());
         let mut combined_opened = 0u128;
         let mut combined_macs = crate::ct_hardening::ZeroizeU128Vec::zeroed(n);
-        let mut weight = 1u128;
+        // C-01: Start weight at `effective_gamma^1` so item 0 is also randomized by the post-input
+        // joint coin flip rather than fixed weight 1.
+        let mut weight = effective_gamma;
 
         for item in items {
             if item.len() != n {
@@ -1331,12 +1392,21 @@ impl SpdzProtocolEngine {
         drop(combined_macs);
 
         if !ct_eq_u128(residual_sum, 0) {
+            // C-01: Poison MAC key epoch immediately and commit-hash residual instead of leaking it.
+            self.mark_tainted();
+            let mut h = Sha3_256::new();
+            h.update(b"VRNM_SPDZ_BATCH_ABORT_DIGEST_V1");
+            h.update(&session_id.to_le_bytes());
+            h.update(&combined_opened.to_le_bytes());
+            h.update(&residual_sum.to_le_bytes());
+            let abort_digest = h.finalize();
+            zeroize_u128(&mut residual_sum);
             return Err(BlameCertificate::new(
                 session_id,
                 None,
                 None,
                 CheaterReason::GlobalMacCheckAbort,
-                residual_sum.to_le_bytes().to_vec(),
+                abort_digest.to_vec(),
             ));
         }
 
@@ -1481,6 +1551,7 @@ impl SpdzProtocolEngine {
         gamma: u128,
         commit_scheme: &C,
     ) -> Result<(), SpdzError> {
+        self.ensure_not_tainted(session_id)?;
         let n = self.config.num_parties;
         let m = slots.len();
         if m == 0 {
@@ -1555,6 +1626,49 @@ impl SpdzProtocolEngine {
             commit_scheme,
         )?;
         let effective_gamma = crate::ct_hardening::ct_nonzero_or_one(mul_mod(gamma, joint_gamma));
+
+        // C-01: Cross-refresh zero-delta conservation check against pre-refresh `slots` BEFORE
+        // opening masked refreshed slots. Because `staged[s] - slots[s]` cancels the secret slot
+        // value identically, opening the RLC `sum effective_gamma^(s+1) * (staged[s] - slots[s])`
+        // leaks 0 bits of any slot balance while proving exact zero-sum delta conservation even
+        // independently of `alpha`.
+        let mut cons_rlc = AuthValue::from_shares(
+            (0..n)
+                .map(|i| SpdzShare {
+                    party_id: i as u16,
+                    value: 0,
+                    mac: 0,
+                })
+                .collect(),
+        )?;
+        let mut cons_w = effective_gamma;
+        for (orig, cand) in slots.iter().zip(staged.iter()) {
+            let diff = cand.sub(orig)?;
+            let scaled = diff.scale(cons_w)?;
+            cons_rlc = cons_rlc.add(&scaled)?;
+            cons_w = mul_mod(cons_w, effective_gamma);
+        }
+        let cons_open = match self.open_and_mac_check(
+            session_id.wrapping_add(0x5053),
+            &cons_rlc,
+            commit_scheme,
+        ) {
+            Ok(v) => v,
+            Err(mut cert) => {
+                cert.reason = CheaterReason::RefreshMacFailed;
+                return Err(cert.into());
+            }
+        };
+        if !ct_eq_u128(cons_open, 0) {
+            return Err(BlameCertificate::new(
+                session_id,
+                None,
+                None,
+                CheaterReason::RefreshMacFailed,
+                Vec::new(),
+            )
+            .into());
+        }
 
         let refs: Vec<&AuthValue> = masked_slots.iter().collect();
         if let Err(mut cert) =
@@ -1866,9 +1980,14 @@ mod tests {
             SpdzError::Blame(cert) => assert_eq!(cert.reason, CheaterReason::RefreshMacFailed),
             other => panic!("expected RefreshMacFailed, got {other:?}"),
         }
-        // Atomic rollback: balances untouched!
-        assert_eq!(engine.open_and_mac_check(24, &slots[0], &commit).unwrap(), 10_000);
-        assert_eq!(engine.open_and_mac_check(25, &slots[1], &commit).unwrap(), 25_000);
+        // C-01 regression: MAC abort permanently taints the engine (preventing post-abort alpha
+        // reuse) AND atomic rollback leaves underlying slot value shares untouched!
+        assert!(engine.is_tainted());
+        assert!(engine.open_and_mac_check(24, &slots[0], &commit).is_err());
+        let sum0 = slots[0].shares().iter().fold(0u128, |a, s| add_mod(a, s.value));
+        let sum1 = slots[1].shares().iter().fold(0u128, |a, s| add_mod(a, s.value));
+        assert_eq!(sum0, 10_000);
+        assert_eq!(sum1, 25_000);
     }
 
     /// 52-bit range proofs handle full 21M VRNM (`2.1e15` vern) and reject both overdrafts
@@ -2050,8 +2169,13 @@ mod tests {
                 ..
             })
         ));
-        // Slots remain untouched on abort.
-        assert_eq!(engine.open_and_mac_check(502, &slots[0], &commit).unwrap(), 1000);
-        assert_eq!(engine.open_and_mac_check(503, &slots[1], &commit).unwrap(), 2000);
+        // C-01 regression: engine is permanently tainted after MAC abort, raw residual is NOT
+        // leaked, and underlying slot value shares remain untouched.
+        assert!(engine.is_tainted());
+        assert!(engine.open_and_mac_check(502, &slots[0], &commit).is_err());
+        let sum0 = slots[0].shares().iter().fold(0u128, |a, s| add_mod(a, s.value));
+        let sum1 = slots[1].shares().iter().fold(0u128, |a, s| add_mod(a, s.value));
+        assert_eq!(sum0, 1000);
+        assert_eq!(sum1, 2000);
     }
 }

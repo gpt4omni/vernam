@@ -22,9 +22,11 @@
 //! Zero external crates.
 
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::ct_hardening::{ZeroizeU128Vec, ct_eq_u128, ct_nonzero_or_one};
-use crate::field::{PRIME_P, add_mod, mul_mod, random_field_elem, random_nonzero_field_elem, sub_mod};
+use crate::field::{PRIME_P, add_mod, mul_mod, random_field_elem, random_nonzero_field_elem, sub_mod, zeroize_u128};
+use crate::keccak::Sha3_256;
 use crate::spdz_mpc::{
     AuthValue, BlameCertificate, CheaterReason, SpdzCommitmentScheme, SpdzError,
     SpdzProtocolEngine,
@@ -562,8 +564,12 @@ impl SoaSpdzBatch {
 }
 
 /// High-throughput `(N - 1)`-of-`N` SPDZ batch verifier using AVX-512IFMA stride-8 RLC folding.
+///
+/// Enforces fail-closed epoch poisoning (C-01): ANY MAC check abort permanently latches
+/// `tainted = true` and rejects all subsequent batch verifications until a fresh MAC key epoch.
 pub struct SpdzSimdBatchVerifier {
     party_alphas: ZeroizeU128Vec,
+    tainted: AtomicBool,
 }
 
 impl SpdzSimdBatchVerifier {
@@ -576,12 +582,19 @@ impl SpdzSimdBatchVerifier {
             .collect();
         Self {
             party_alphas: ZeroizeU128Vec::new(alphas),
+            tainted: AtomicBool::new(engine.is_tainted()),
         }
     }
 
     #[inline]
     pub fn num_parties(&self) -> usize {
         self.party_alphas.len()
+    }
+
+    /// Returns `true` if this verifier's MAC key epoch has been invalidated by a MAC check abort.
+    #[inline]
+    pub fn is_tainted(&self) -> bool {
+        self.tainted.load(Ordering::Acquire)
     }
 
     /// Verify a full [`SoaSpdzBatch`] in ONE post-commit commit-then-reveal SPDZ MAC check
@@ -597,6 +610,15 @@ impl SpdzSimdBatchVerifier {
         gamma: u128,
         commit_scheme: &C,
     ) -> Result<(), BlameCertificate> {
+        if self.is_tainted() {
+            return Err(BlameCertificate::new(
+                session_id,
+                None,
+                None,
+                CheaterReason::GlobalMacCheckAbort,
+                b"SPDZ_SIMD_MAC_KEY_EPOCH_TAINTED".to_vec(),
+            ));
+        }
         let n = self.party_alphas.len();
         if batch.num_parties != n
             || batch.party_mac_chunks.len() != n
@@ -661,12 +683,21 @@ impl SpdzSimdBatchVerifier {
         }
 
         if !ct_eq_u128(residual_sum, 0) {
+            // C-01: Poison MAC key epoch immediately and commit-hash residual instead of leaking it.
+            self.tainted.store(true, Ordering::Release);
+            let mut h = Sha3_256::new();
+            h.update(b"VRNM_SPDZ_SIMD_ABORT_DIGEST_V1");
+            h.update(&session_id.to_le_bytes());
+            h.update(&x_rlc.to_le_bytes());
+            h.update(&residual_sum.to_le_bytes());
+            let digest = h.finalize();
+            zeroize_u128(&mut residual_sum);
             return Err(BlameCertificate::new(
                 session_id,
                 None,
                 None,
                 CheaterReason::GlobalMacCheckAbort,
-                residual_sum.to_le_bytes().to_vec(),
+                digest.to_vec(),
             ));
         }
         Ok(())
@@ -682,7 +713,11 @@ impl SpdzSimdBatchVerifier {
         party_mac_chunks: &[SpdzField8x],
         gamma: u128,
     ) -> Option<u128> {
-        if gamma == 0 || gamma >= PRIME_P || opened_chunks.len() != party_mac_chunks.len() {
+        if self.is_tainted()
+            || gamma == 0
+            || gamma >= PRIME_P
+            || opened_chunks.len() != party_mac_chunks.len()
+        {
             return None;
         }
         let alpha_i = *self.party_alphas.get(party_id)?;
@@ -1191,7 +1226,15 @@ impl AntiMevDarkPoolBatch {
             .map(|_| random_field_elem())
             .collect();
         let gamma = engine.joint_coin_flip(session_id, &party_rands, commit_scheme)?;
-        queue.flush_and_verify(session_id.wrapping_add(1), &verifier, gamma, commit_scheme)?;
+        if let Err(cert) =
+            queue.flush_and_verify(session_id.wrapping_add(1), &verifier, gamma, commit_scheme)
+        {
+            if verifier.is_tainted() {
+                engine.mark_tainted();
+                self.sealed = true;
+            }
+            return Err(cert.into());
+        }
 
         // 3. Find uniform clearing price maximizing `min(buy_totals[lvl], sell_totals[lvl])`.
         let mut best_lvl = 0usize;
@@ -1247,7 +1290,15 @@ impl AntiMevDarkPoolBatch {
             &party_rands_2,
             commit_scheme,
         )?;
-        fill_queue.flush_and_verify(session_id.wrapping_add(3), &verifier, gamma2, commit_scheme)?;
+        if let Err(cert) =
+            fill_queue.flush_and_verify(session_id.wrapping_add(3), &verifier, gamma2, commit_scheme)
+        {
+            if verifier.is_tainted() {
+                engine.mark_tainted();
+                self.sealed = true;
+            }
+            return Err(cert.into());
+        }
 
         // M-06: Validate bounds strictly AFTER `flush_and_verify` confirms MAC authenticity!
         let mut raw_orders: Vec<([u8; 32], u64, u64)> = Vec::with_capacity(raw_orders_u128.len());
@@ -1528,15 +1579,24 @@ mod tests {
             .verify_soa_batch(2, &bad_batch, gamma, &commit)
             .expect_err("1-vern tamper MUST abort!");
         assert_eq!(err.reason, CheaterReason::GlobalMacCheckAbort);
+        // C-01 regression: verifier is permanently tainted after MAC abort (rejecting subsequent
+        // checks and compute_party_sigma_simd), and raw 16-byte residual is NOT leaked.
+        assert!(verifier.is_tainted());
+        assert_eq!(err.transcript_bytes.len(), 32);
+        assert!(verifier.verify_soa_batch(3, &batch, gamma, &commit).is_err());
+        assert!(verifier
+            .compute_party_sigma_simd(0, &batch.opened_chunks, &batch.party_mac_chunks[0], gamma)
+            .is_none());
 
-        // Benchmark real SPDZ RLC MAC checks/sec on pre-packed SoA chunks (single-party verifier
-        // step: computes sigma_i over 4,096 items x 128 iterations = 524,288 real SPDZ MAC checks).
+        // Benchmark real SPDZ RLC MAC checks/sec on a fresh untainted verifier epoch.
+        let fresh_engine = SpdzProtocolEngine::new(cfg).unwrap();
+        let fresh_verifier = SpdzSimdBatchVerifier::from_engine(&fresh_engine);
         let iters = 128usize;
         let t0 = Instant::now();
         let mut sink = 0u128;
         for it in 0..iters {
             let g = ct_nonzero_or_one(add_mod(gamma, it as u128));
-            let s = verifier
+            let s = fresh_verifier
                 .compute_party_sigma_simd(0, &batch.opened_chunks, &batch.party_mac_chunks[0], g)
                 .unwrap();
             sink ^= s;

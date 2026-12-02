@@ -728,13 +728,23 @@ pub fn horner_stride8_batch_f127(limbs: &[u128], r_pows_8: &[u128; 8], r8: u128)
 }
 
 #[cfg(target_arch = "x86_64")]
+#[inline(never)]
+fn zeroize_u64_8(buf: &mut [u64; 8]) {
+    for w in buf.iter_mut() {
+        // SAFETY: w is a valid mutable reference to an initialized u64.
+        unsafe { std::ptr::write_volatile(w, 0u64) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f", enable = "avx512ifma")]
 unsafe fn horner_stride8_batch_f127_avx512(
     limbs: &[u128],
     r_pows_8: &[u128; 8],
     r8: u128,
 ) -> u128 {
-    let r8_f = Field8x::splat(r8);
+    let mut r8_f = Field8x::splat(r8);
     let (y0, y1, y2) = unsafe { load_field8x(&r8_f) };
     let y2_s = _mm512_slli_epi64(y2, 29);
 
@@ -742,11 +752,12 @@ unsafe fn horner_stride8_batch_f127_avx512(
     let mut a1 = _mm512_setzero_si512();
     let mut a2 = _mm512_setzero_si512();
 
+    let mut l0 = [0u64; 8];
+    let mut l1 = [0u64; 8];
+    let mut l2 = [0u64; 8];
+
     let mut chunks = limbs.chunks_exact(8);
     for chunk in &mut chunks {
-        let mut l0 = [0u64; 8];
-        let mut l1 = [0u64; 8];
-        let mut l2 = [0u64; 8];
         for i in 0..8 {
             let v = reduce(chunk[i]);
             l0[i] = (v as u64) & MASK_52;
@@ -761,9 +772,12 @@ unsafe fn horner_stride8_batch_f127_avx512(
         }
     }
 
-    let lanes = unsafe {
+    let mut lanes = unsafe {
         let (c0, c1, c2) = canonicalize_zmm(a0, a1, a2);
-        store_field8x(c0, c1, c2).to_u128_array()
+        let mut stored = store_field8x(c0, c1, c2);
+        let arr = stored.to_u128_array();
+        stored.zeroize();
+        arr
     };
 
     // Collapse 8 lanes using [r^7, r^6, ..., r, 1].
@@ -771,6 +785,13 @@ unsafe fn horner_stride8_batch_f127_avx512(
     for i in 0..8 {
         acc = add_mod(acc, mul_mod(lanes[i], r_pows_8[i]));
     }
+
+    // Scrub secret stack buffers (closing L-01).
+    zeroize_u64_8(&mut l0);
+    zeroize_u64_8(&mut l1);
+    zeroize_u64_8(&mut l2);
+    r8_f.zeroize();
+    crate::ct_hardening::zeroize_u128_slice(&mut lanes);
 
     let r = r_pows_8[6];
     for &rem in chunks.remainder() {
@@ -810,23 +831,11 @@ pub fn cw_mac_bytes_simd_checked(r: u128, s: u128, data: &[u8]) -> Result<[u8; 1
 
 /// Runtime-dispatched AVX-512IFMA 8-way Carter-Wegman byte MAC over `F_(2^127 - 1)`.
 ///
-/// For security-critical authentication, prefer [`cw_mac_bytes_simd_checked`], which rejects
-/// degenerate `reduce(r) == 0` (H-02). This unchecked helper preserves exact mathematical parity
-/// with `crate::otp::carter_wegman_mac` across all canonical inputs including edge-case tests.
+/// Fails closed (panics) on degenerate `reduce(r) == 0` by delegating directly to
+/// [`cw_mac_bytes_simd_checked`] (closing M-16).
 pub fn cw_mac_bytes_simd(r: u128, s: u128, data: &[u8]) -> [u8; 16] {
-    let r = reduce(r);
-    let s = reduce(s);
-    if r == 0 {
-        return cw_mac_bytes_scalar(0, s, data);
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        if data.len() >= 240 && has_avx512ifma() {
-            // SAFETY: AVX-512F + AVX-512IFMA checked at runtime.
-            return unsafe { cw_mac_bytes_avx512(r, s, data) };
-        }
-    }
-    cw_mac_bytes_scalar(r, s, data)
+    cw_mac_bytes_simd_checked(r, s, data)
+        .expect("cw_mac_bytes_simd: degenerate mac_r === 0 (mod PRIME_P) rejected")
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -849,12 +858,13 @@ unsafe fn cw_mac_bytes_avx512(r: u128, s: u128, data: &[u8]) -> [u8; 16] {
         0
     };
 
+    let mut l0 = [0u64; 8];
+    let mut l1 = [0u64; 8];
+    let mut l2 = [0u64; 8];
+
     let ptr = data.as_ptr();
     for blk in 0..safe_full_blocks {
         let base = blk * 120;
-        let mut l0 = [0u64; 8];
-        let mut l1 = [0u64; 8];
-        let mut l2 = [0u64; 8];
         for lane in 0..8 {
             let off = base + lane * 15;
             // SAFETY: `off + 16 <= safe_full_blocks * 120 + 1 <= data.len()`.
@@ -871,6 +881,10 @@ unsafe fn cw_mac_bytes_avx512(r: u128, s: u128, data: &[u8]) -> [u8; 16] {
             (a0, a1, a2) = fma_weak_zmm(w0, w1, w2, a0, a1, a2, y0, y1, y2, y2_s);
         }
     }
+
+    zeroize_u64_8(&mut l0);
+    zeroize_u64_8(&mut l1);
+    zeroize_u64_8(&mut l2);
 
     let mut lanes = unsafe {
         let (c0, c1, c2) = canonicalize_zmm(a0, a1, a2);

@@ -54,6 +54,9 @@ pub enum ShamirError {
     InconsistentShares,
     /// PSS zero-polynomial degree exceeded `threshold - 1` (or `shares.len() - 1`).
     DegreeExceedsThreshold,
+    /// PSS zero-polynomial had fewer than `threshold - 1` coefficients (or zero leading term),
+    /// leaving higher polynomial terms unrefreshed (H-13).
+    UnderDegreeRefreshPolynomial,
     /// PSS refresh polynomial was empty or identically zero for `threshold >= 2`.
     ZeroRefreshPolynomial,
 }
@@ -174,23 +177,10 @@ pub fn verify_degree_consistency(shares: &[Share], threshold: usize) -> Result<b
     Ok(true)
 }
 
-/// Zero-polynomial Proactive Secret Sharing (PSS) refresh writing refreshed shares into `out`.
-///
-/// Deprecated (L-03): defaults degree cap to `shares.len()` instead of explicit `threshold`.
-/// Use [`pss_refresh_zero_poly_with_threshold`] directly.
-#[deprecated(note = "use pss_refresh_zero_poly_with_threshold with an explicit threshold")]
-pub fn pss_refresh_zero_poly(
-    shares: &[Share],
-    zero_poly_higher_coeffs: &[u128],
-    out: &mut [Share],
-) -> Result<(), ShamirError> {
-    pss_refresh_zero_poly_with_threshold(shares, zero_poly_higher_coeffs, shares.len(), out)
-}
-
 /// Zero-polynomial PSS refresh with explicit threshold degree bound:
-/// enforces `zero_poly_higher_coeffs.len() <= threshold - 1` so refreshing never raises the
-/// sharing polynomial degree above `threshold - 1`, and rejects empty or all-zero refresh
-/// polynomials when `threshold >= 2` (closing L-03).
+/// enforces `verify_degree_consistency(shares, threshold)`, exact full-degree refresh length
+/// `zero_poly_higher_coeffs.len() == threshold - 1` with non-zero leading coefficient for
+/// `threshold >= 2`, and rejects empty or all-zero refresh polynomials (closing H-13 / L-03).
 pub fn pss_refresh_zero_poly_with_threshold(
     shares: &[Share],
     zero_poly_higher_coeffs: &[u128],
@@ -201,8 +191,17 @@ pub fn pss_refresh_zero_poly_with_threshold(
     if threshold == 0 || threshold > shares.len() {
         return Err(ShamirError::InvalidThreshold);
     }
+    if !verify_degree_consistency(shares, threshold)? {
+        return Err(ShamirError::InconsistentShares);
+    }
     if zero_poly_higher_coeffs.len() >= threshold {
         return Err(ShamirError::DegreeExceedsThreshold);
+    }
+    if threshold >= 2 && zero_poly_higher_coeffs.is_empty() {
+        return Err(ShamirError::ZeroRefreshPolynomial);
+    }
+    if zero_poly_higher_coeffs.len() != threshold - 1 {
+        return Err(ShamirError::UnderDegreeRefreshPolynomial);
     }
     if out.len() != shares.len() {
         return Err(ShamirError::LengthMismatch);
@@ -218,8 +217,11 @@ pub fn pss_refresh_zero_poly_with_threshold(
         }
         k += 1;
     }
-    if threshold >= 2 && (zero_poly_higher_coeffs.is_empty() || !any_nonzero) {
+    if threshold >= 2 && !any_nonzero {
         return Err(ShamirError::ZeroRefreshPolynomial);
+    }
+    if threshold >= 2 && zero_poly_higher_coeffs[threshold - 2] == 0 {
+        return Err(ShamirError::UnderDegreeRefreshPolynomial);
     }
 
     let mut i = 0usize;
@@ -304,6 +306,20 @@ mod tests {
         assert_eq!(
             pss_refresh_zero_poly_with_threshold(&shares, &[1, 2, 3], 3, &mut refreshed),
             Err(ShamirError::DegreeExceedsThreshold)
+        );
+
+        // H-13 regression: reject under-degree refresh polynomials and inconsistent input shares.
+        assert_eq!(
+            pss_refresh_zero_poly_with_threshold(&shares, &[123], 3, &mut refreshed),
+            Err(ShamirError::UnderDegreeRefreshPolynomial)
+        );
+        assert_eq!(
+            pss_refresh_zero_poly_with_threshold(&shares, &[123, 0], 3, &mut refreshed),
+            Err(ShamirError::UnderDegreeRefreshPolynomial)
+        );
+        assert_eq!(
+            pss_refresh_zero_poly_with_threshold(&corrupted, &[123, 456], 3, &mut refreshed),
+            Err(ShamirError::InconsistentShares)
         );
     }
 }

@@ -61,12 +61,24 @@ pub const fn mul_mod(a: u128, b: u128) -> u128 {
     reduce(u)
 }
 
-/// Branchless constant-time select: returns `a` if `cond != 0`, else `b`.
+/// Const-compatible branchless selection helper (public-exponent / `const` contexts only).
+/// For secret conditions, use [`ct_select_u128_barrier`].
 #[inline(always)]
 pub const fn ct_select_u128(cond: u128, a: u128, b: u128) -> u128 {
     let is_nonzero = (cond | cond.wrapping_neg()) >> 127;
     let mask = 0u128.wrapping_sub(is_nonzero);
     (a & mask) | (b & !mask)
+}
+
+/// Barrier-hardened constant-time selection (`black_box` + `compiler_fence`) safe for secret
+/// conditions (closing L-04).
+#[inline(never)]
+pub fn ct_select_u128_barrier(cond: u128, a: u128, b: u128) -> u128 {
+    let c = black_box(cond);
+    let is_nonzero = (c | c.wrapping_neg()) >> 127;
+    let mask = black_box(0u128.wrapping_sub(is_nonzero));
+    compiler_fence(Ordering::SeqCst);
+    black_box((black_box(a) & mask) | (black_box(b) & !mask))
 }
 
 /// Constant-time equality comparison for two `u128` values.
@@ -93,7 +105,9 @@ pub fn ct_eq_16(a: &[u8; 16], b: &[u8; 16]) -> bool {
     black_box(diff) == 0
 }
 
-/// Constant-time modular exponentiation `base^exp mod PRIME_P` (fixed 128-step ladder).
+/// Const-compatible modular exponentiation `base^exp mod PRIME_P` for PUBLIC exponents only
+/// (e.g., `inv_mod` with `PRIME_P - 2`). Because `const fn` cannot use `black_box`, LLVM may
+/// optimize branches on `exp & 1`; for secret exponents use [`ct_pow_mod`] (L-04).
 pub const fn pow_mod(mut base: u128, mut exp: u128) -> u128 {
     let mut result = 1u128;
     base = reduce(base);
@@ -106,6 +120,25 @@ pub const fn pow_mod(mut base: u128, mut exp: u128) -> u128 {
         i += 1;
     }
     result
+}
+
+/// Barrier-hardened constant-time modular exponentiation `base^exp mod PRIME_P` safe for
+/// secret exponents (fixed 128-step ladder using [`ct_select_u128_barrier`], closing L-04).
+#[inline(never)]
+pub fn ct_pow_mod(base: u128, exp: u128) -> u128 {
+    let mut result = 1u128;
+    let mut b = black_box(reduce(base));
+    let mut e = black_box(exp);
+    let mut i = 0u32;
+    while i < 128 {
+        let prod = mul_mod(result, b);
+        result = ct_select_u128_barrier(e & 1, prod, result);
+        b = mul_mod(b, b);
+        e = black_box(e >> 1);
+        i += 1;
+    }
+    compiler_fence(Ordering::SeqCst);
+    black_box(result)
 }
 
 /// Panic-free multiplicative inverse `a^(-1) mod PRIME_P` via Fermat's Little Theorem.

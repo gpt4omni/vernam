@@ -7,7 +7,7 @@
 //! - 16-bit Shamir-shared confidential range proofs + blinded one-hot selectors (`ConfidentialTransferRequest`)
 //! - BB84 + Weak/Vacuum Decoy-State QKD pad replenishment (`Bb84Channel`)
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -20,12 +20,17 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 use crate::address::{Network, VernamAddress};
 use crate::field::{
-    PRIME_P, add_mod, mul_mod, random_field_elem, reduce, zeroize_slice, zeroize_u128,
+    PRIME_P, add_mod, fill_os_random, mul_mod, random_field_elem, reduce, zeroize_slice,
+    zeroize_u128,
 };
+use crate::keccak::{Sha3_256, ct_eq_32, shake256};
 use crate::otp::{
     FRAME_BYTES, MAC_TAG_BYTES, OtpError, PadPage, WalPadBook, open_frame, seal_frame,
 };
 use crate::ots_sig::{OtsPublicKey, OtsSignature, SignedTx};
+use crate::ots_wal::{
+    DEFAULT_KDF_ROUNDS, MAX_KDF_ROUNDS, MIN_KDF_ROUNDS, derive_keystore_keys,
+};
 use crate::privacy_mpc::{
     ConfidentialTransferRequest, DEFAULT_BUCKET_SIZE, DEFAULT_RANGE_BITS, DEFAULT_THRESHOLD,
     MpcError,
@@ -73,14 +78,19 @@ pub fn validate_wallet_name(name: &str) -> Result<&str, WalletError> {
     Ok(name)
 }
 
-/// Compact binary express transfer payload length in bytes:
+/// Compact binary express transfer payload length in bytes (v1 legacy):
 /// `sender_id (4) + recipient_id (4) + amount (8) + page_id (8) + nonce (8) = 32`.
 pub const EXPRESS_PAYLOAD_BYTES: usize = 32;
 
+/// Hardened v2 express transfer payload length in bytes (H-05):
+/// `chain_id (8) + sender_id (4) + recipient_id (4) + amount (8) + fee (8) + page_id (8) + nonce (8) + expiry_height (8) = 56`.
+pub const EXPRESS_PAYLOAD_V2_BYTES: usize = 56;
+
 const METADATA_FILENAME: &str = "wallet.meta";
 const AUTH_KEYS_FILENAME: &str = "auth_keys.bin";
-const AUTH_KEYS_MAGIC: &[u8; 8] = b"VRNMAUTH";
-const AUTH_KEYS_VERSION: u32 = 1;
+const AUTH_KEYS_MAGIC_V2: &[u8; 8] = b"VRNMAUK2";
+const AUTH_KEYS_VERSION_V2: u32 = 2;
+const AUTH_KEYS_FLAG_ENCRYPTED: u32 = 0x0000_0001;
 const AUTH_KEY_RECORD_BYTES: usize = 40; // pad_id (8) + r (16) + s (16)
 
 /// Domain separator for Express Lane sender Carter-Wegman authentication tags.
@@ -103,6 +113,8 @@ pub const AUTH_DOMAIN_P2P_TX: u64 = 5;
 /// Compute the canonical 127-bit Carter-Wegman wallet authentication tag over `F_(2^127 - 1)`
 /// matching `testnet_server` (`AUTH_DOMAIN_EXPRESS = 1`, `AUTH_DOMAIN_SHIELDED = 2`,
 /// `AUTH_DOMAIN_BALANCE = 3`, `AUTH_DOMAIN_REGISTER = 4`) and disjoint `AUTH_DOMAIN_P2P_TX = 5`.
+///
+/// Fails closed if `reduce(r) == 0` (degenerate constant MAC key).
 pub fn compute_wallet_auth_tag(
     domain: u64,
     account_id: u32,
@@ -114,6 +126,7 @@ pub fn compute_wallet_auth_tag(
     s: u128,
 ) -> [u8; 16] {
     let r = reduce(r);
+    assert!(r != 0, "compute_wallet_auth_tag: degenerate CW MAC key r == 0");
     let mut acc = mul_mod(reduce(domain as u128), r);
     acc = mul_mod(add_mod(acc, reduce(account_id as u128)), r);
     acc = mul_mod(add_mod(acc, reduce(arg1 as u128)), r);
@@ -121,6 +134,51 @@ pub fn compute_wallet_auth_tag(
     acc = mul_mod(add_mod(acc, reduce(arg3 as u128)), r);
     acc = mul_mod(add_mod(acc, reduce(pad_id as u128)), r);
     add_mod(acc, reduce(s)).to_le_bytes()
+}
+
+/// H-05: Full context-bound Carter-Wegman wallet authentication tag over `F_(2^127 - 1)` binding
+/// `(domain, chain_id, account_id, arg1, arg2, arg3, fee, nonce, expiry_height, commitment_hash,
+/// pad_id)`. Fails closed on degenerate `r == 0` or non-canonical `(r, s) >= PRIME_P`.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_wallet_auth_tag_bound(
+    domain: u64,
+    chain_id: u64,
+    account_id: u32,
+    arg1: u64,
+    arg2: u64,
+    arg3: u64,
+    fee: u64,
+    nonce: u64,
+    expiry_height: u64,
+    commitment_hash: &[u8; 32],
+    pad_id: u64,
+    r: u128,
+    s: u128,
+) -> Result<[u8; 16], WalletError> {
+    if r == 0 || r >= PRIME_P || s >= PRIME_P {
+        return Err(WalletError::InvalidConfig(
+            "invalid Carter-Wegman auth key (r must be in (0, PRIME_P), s in [0, PRIME_P))".into(),
+        ));
+    }
+    let commit_lo = u128::from_le_bytes(commitment_hash[0..16].try_into().unwrap()) & PRIME_P;
+    let commit_hi = u128::from_le_bytes(commitment_hash[16..32].try_into().unwrap()) & PRIME_P;
+    let mut acc = mul_mod(reduce(domain as u128), r);
+    for elem in [
+        reduce(chain_id as u128),
+        reduce(account_id as u128),
+        reduce(arg1 as u128),
+        reduce(arg2 as u128),
+        reduce(arg3 as u128),
+        reduce(fee as u128),
+        reduce(nonce as u128),
+        reduce(expiry_height as u128),
+        reduce(commit_lo),
+        reduce(commit_hi),
+        reduce(pad_id as u128),
+    ] {
+        acc = mul_mod(add_mod(acc, elem), r);
+    }
+    Ok(add_mod(acc, s).to_le_bytes())
 }
 
 // ============================================================================
@@ -276,6 +334,54 @@ fn decode_nibble(byte: u8) -> Result<u8, WalletError> {
         other => Err(WalletError::InvalidHex(format!(
             "unexpected byte 0x{other:02x}"
         ))),
+    }
+}
+
+/// Hardened 56-byte express transfer payload binding `(chain_id, sender_id, recipient_id, amount,
+/// fee, page_id, nonce, expiry_height)` inside every validator OTP frame (H-05).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExpressPayloadV2 {
+    pub chain_id: u64,
+    pub sender_id: u32,
+    pub recipient_id: u32,
+    pub amount: u64,
+    pub fee: u64,
+    pub page_id: u64,
+    pub nonce: u64,
+    pub expiry_height: u64,
+}
+
+impl ExpressPayloadV2 {
+    pub fn to_bytes(&self) -> [u8; EXPRESS_PAYLOAD_V2_BYTES] {
+        let mut out = [0u8; EXPRESS_PAYLOAD_V2_BYTES];
+        out[0..8].copy_from_slice(&self.chain_id.to_be_bytes());
+        out[8..12].copy_from_slice(&self.sender_id.to_be_bytes());
+        out[12..16].copy_from_slice(&self.recipient_id.to_be_bytes());
+        out[16..24].copy_from_slice(&self.amount.to_be_bytes());
+        out[24..32].copy_from_slice(&self.fee.to_be_bytes());
+        out[32..40].copy_from_slice(&self.page_id.to_be_bytes());
+        out[40..48].copy_from_slice(&self.nonce.to_be_bytes());
+        out[48..56].copy_from_slice(&self.expiry_height.to_be_bytes());
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, WalletError> {
+        if bytes.len() != EXPRESS_PAYLOAD_V2_BYTES {
+            return Err(WalletError::InvalidPayload(format!(
+                "expected {EXPRESS_PAYLOAD_V2_BYTES} bytes for ExpressPayloadV2, got {}",
+                bytes.len()
+            )));
+        }
+        Ok(Self {
+            chain_id: u64::from_be_bytes(bytes[0..8].try_into().unwrap()),
+            sender_id: u32::from_be_bytes(bytes[8..12].try_into().unwrap()),
+            recipient_id: u32::from_be_bytes(bytes[12..16].try_into().unwrap()),
+            amount: u64::from_be_bytes(bytes[16..24].try_into().unwrap()),
+            fee: u64::from_be_bytes(bytes[24..32].try_into().unwrap()),
+            page_id: u64::from_be_bytes(bytes[32..40].try_into().unwrap()),
+            nonce: u64::from_be_bytes(bytes[40..48].try_into().unwrap()),
+            expiry_height: u64::from_be_bytes(bytes[48..56].try_into().unwrap()),
+        })
     }
 }
 
@@ -665,7 +771,37 @@ impl Drop for WalletAuthKey {
     }
 }
 
-fn save_auth_keys_atomic(path: &Path, keys: &VecDeque<WalletAuthKey>) -> Result<(), WalletError> {
+fn auth_keys_stream_xor(data: &mut [u8], enc_key: &[u8; 32], salt: &[u8; 32]) {
+    if data.is_empty() {
+        return;
+    }
+    let mut input = Vec::with_capacity(24 + 32 + 32);
+    input.extend_from_slice(b"VRNM_AUTHKEYS_KS_V2");
+    input.extend_from_slice(enc_key);
+    input.extend_from_slice(salt);
+    let mut ks = vec![0u8; data.len()];
+    shake256(&input, &mut ks);
+    zeroize_slice(&mut input);
+    for (b, k) in data.iter_mut().zip(ks.iter()) {
+        *b ^= *k;
+    }
+    zeroize_slice(&mut ks);
+}
+
+fn auth_keys_mac(mac_key: &[u8; 32], header_and_ct: &[u8]) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(b"VRNM_AUTHKEYS_MAC_V2");
+    h.update(mac_key);
+    h.update(header_and_ct);
+    h.finalize()
+}
+
+fn save_auth_keys_atomic(
+    path: &Path,
+    keys: &VecDeque<WalletAuthKey>,
+    burned_ids: &BTreeSet<u64>,
+    passphrase: Option<&[u8]>,
+) -> Result<(), WalletError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -674,15 +810,49 @@ fn save_auth_keys_atomic(path: &Path, keys: &VecDeque<WalletAuthKey>) -> Result<
 
     let count = u32::try_from(keys.len())
         .map_err(|_| WalletError::InvalidConfig("too many auth keys to persist".into()))?;
-    let mut buf = Vec::with_capacity(16 + keys.len() * AUTH_KEY_RECORD_BYTES);
-    buf.extend_from_slice(AUTH_KEYS_MAGIC);
-    buf.extend_from_slice(&AUTH_KEYS_VERSION.to_le_bytes());
-    buf.extend_from_slice(&count.to_le_bytes());
+    let burned_count = u32::try_from(burned_ids.len())
+        .map_err(|_| WalletError::InvalidConfig("too many burned auth pad_ids to persist".into()))?;
+
+    let mut plain =
+        Vec::with_capacity(8 + keys.len() * AUTH_KEY_RECORD_BYTES + burned_ids.len() * 8);
+    plain.extend_from_slice(&count.to_le_bytes());
     for k in keys {
-        buf.extend_from_slice(&k.pad_id.to_le_bytes());
-        buf.extend_from_slice(&k.r.to_le_bytes());
-        buf.extend_from_slice(&k.s.to_le_bytes());
+        plain.extend_from_slice(&k.pad_id.to_le_bytes());
+        plain.extend_from_slice(&k.r.to_le_bytes());
+        plain.extend_from_slice(&k.s.to_le_bytes());
     }
+    plain.extend_from_slice(&burned_count.to_le_bytes());
+    for &bid in burned_ids {
+        plain.extend_from_slice(&bid.to_le_bytes());
+    }
+
+    let mut salt = [0u8; 32];
+    fill_os_random(&mut salt);
+    let (flags, kdf_rounds) = if passphrase.is_some() {
+        (AUTH_KEYS_FLAG_ENCRYPTED, DEFAULT_KDF_ROUNDS)
+    } else {
+        (0u32, 1u32)
+    };
+    let (mut enc_key, mut mac_key) = derive_keystore_keys(passphrase, &salt, kdf_rounds);
+    let mut ct = plain;
+    auth_keys_stream_xor(&mut ct, &enc_key, &salt);
+    zeroize_slice(&mut enc_key);
+
+    let payload_len = u32::try_from(ct.len())
+        .map_err(|_| WalletError::InvalidConfig("auth_keys payload too large".into()))?;
+    // Header: magic(8) + version(4) + flags(4) + kdf_rounds(4) + salt(32) + payload_len(4) = 56 B
+    let mut buf = Vec::with_capacity(56 + ct.len() + 32);
+    buf.extend_from_slice(AUTH_KEYS_MAGIC_V2);
+    buf.extend_from_slice(&AUTH_KEYS_VERSION_V2.to_le_bytes());
+    buf.extend_from_slice(&flags.to_le_bytes());
+    buf.extend_from_slice(&kdf_rounds.to_le_bytes());
+    buf.extend_from_slice(&salt);
+    buf.extend_from_slice(&payload_len.to_le_bytes());
+    buf.extend_from_slice(&ct);
+    zeroize_slice(&mut ct);
+    let tag = auth_keys_mac(&mac_key, &buf);
+    zeroize_slice(&mut mac_key);
+    buf.extend_from_slice(&tag);
 
     let tmp_path = temp_metadata_path(path);
     // H-09: Hold a write descriptor to any existing `auth_keys.bin` inode BEFORE atomic rename so
@@ -739,57 +909,161 @@ fn save_auth_keys_atomic(path: &Path, keys: &VecDeque<WalletAuthKey>) -> Result<
     Ok(())
 }
 
-fn load_auth_keys(path: &Path) -> Result<VecDeque<WalletAuthKey>, WalletError> {
+fn load_auth_keys(
+    path: &Path,
+    passphrase: Option<&[u8]>,
+) -> Result<(VecDeque<WalletAuthKey>, BTreeSet<u64>), WalletError> {
+    // H-05: Fail closed if auth_keys.bin is missing (never silently reset burned pad_id history!).
     if !path.exists() {
-        return Ok(VecDeque::new());
+        return Err(WalletError::CorruptMetadata(
+            "missing auth_keys.bin (fail closed: refusing to reset burned pad_id history)".into(),
+        ));
     }
     let mut raw = fs::read(path)?;
-    let parsed: Result<VecDeque<WalletAuthKey>, WalletError> = (|| {
-        if raw.len() < 16 {
+    let parsed: Result<(VecDeque<WalletAuthKey>, BTreeSet<u64>), WalletError> = (|| {
+        const HEADER_LEN: usize = 8 + 4 + 4 + 4 + 32 + 4; // 56 B
+        if raw.len() < HEADER_LEN + 8 + 32 {
             return Err(WalletError::CorruptMetadata(
-                "auth_keys.bin truncated header".into(),
+                "auth_keys.bin truncated header or MAC".into(),
             ));
         }
-        if &raw[0..8] != AUTH_KEYS_MAGIC {
+        if &raw[0..8] != AUTH_KEYS_MAGIC_V2 {
             return Err(WalletError::CorruptMetadata(
-                "auth_keys.bin invalid magic header".into(),
+                "auth_keys.bin invalid magic header (unauthenticated v1 plaintext files rejected)"
+                    .into(),
             ));
         }
         let version = u32::from_le_bytes(raw[8..12].try_into().unwrap());
-        if version != AUTH_KEYS_VERSION {
+        if version != AUTH_KEYS_VERSION_V2 {
             return Err(WalletError::CorruptMetadata(format!(
                 "unsupported auth_keys.bin version {version}"
             )));
         }
-        let count = u32::from_le_bytes(raw[12..16].try_into().unwrap()) as usize;
-        let expected_len = 16usize
-            .checked_add(
-                count
-                    .checked_mul(AUTH_KEY_RECORD_BYTES)
-                    .ok_or_else(|| WalletError::CorruptMetadata("auth_keys.bin count overflow".into()))?,
-            )
+        let flags = u32::from_le_bytes(raw[12..16].try_into().unwrap());
+        let kdf_rounds = u32::from_le_bytes(raw[16..20].try_into().unwrap());
+        let mut salt = [0u8; 32];
+        salt.copy_from_slice(&raw[20..52]);
+        let payload_len = u32::from_le_bytes(raw[52..56].try_into().unwrap()) as usize;
+        let expected_total = HEADER_LEN
+            .checked_add(payload_len)
+            .and_then(|v| v.checked_add(32))
             .ok_or_else(|| WalletError::CorruptMetadata("auth_keys.bin length overflow".into()))?;
-        if raw.len() != expected_len {
+        if raw.len() != expected_total {
             return Err(WalletError::CorruptMetadata(format!(
-                "auth_keys.bin length mismatch: expected {expected_len}, got {}",
+                "auth_keys.bin length mismatch: expected {expected_total}, got {}",
                 raw.len()
             )));
         }
 
-        let mut keys = VecDeque::with_capacity(count);
-        for i in 0..count {
-            let base = 16 + i * AUTH_KEY_RECORD_BYTES;
-            let pad_id = u64::from_le_bytes(raw[base..base + 8].try_into().unwrap());
-            let r = u128::from_le_bytes(raw[base + 8..base + 24].try_into().unwrap());
-            let s = u128::from_le_bytes(raw[base + 24..base + 40].try_into().unwrap());
-            if r == 0 || r >= PRIME_P || s >= PRIME_P {
+        let encrypted = (flags & AUTH_KEYS_FLAG_ENCRYPTED) != 0;
+        if encrypted {
+            if passphrase.is_none() {
+                return Err(WalletError::CorruptMetadata(
+                    "passphrase required to unlock encrypted auth_keys.bin".into(),
+                ));
+            }
+            if !(MIN_KDF_ROUNDS..=MAX_KDF_ROUNDS).contains(&kdf_rounds) {
                 return Err(WalletError::CorruptMetadata(format!(
-                    "auth_keys.bin record {i} has out-of-field Carter-Wegman key"
+                    "auth_keys.bin kdf_rounds {kdf_rounds} outside [{MIN_KDF_ROUNDS}, {MAX_KDF_ROUNDS}]"
                 )));
             }
-            keys.push_back(WalletAuthKey { pad_id, r, s });
+        } else {
+            if passphrase.is_some() {
+                return Err(WalletError::CorruptMetadata(
+                    "passphrase supplied for unencrypted auth_keys.bin".into(),
+                ));
+            }
+            if kdf_rounds != 1 {
+                return Err(WalletError::CorruptMetadata(format!(
+                    "unencrypted auth_keys.bin must have kdf_rounds == 1, got {kdf_rounds}"
+                )));
+            }
         }
-        Ok(keys)
+
+        let body_end = HEADER_LEN + payload_len;
+        let stored_mac: [u8; 32] = raw[body_end..].try_into().unwrap();
+        let (mut enc_key, mut mac_key) = derive_keystore_keys(passphrase, &salt, kdf_rounds);
+        let expected_mac = auth_keys_mac(&mac_key, &raw[..body_end]);
+        zeroize_slice(&mut mac_key);
+        if !ct_eq_32(&stored_mac, &expected_mac) {
+            zeroize_slice(&mut enc_key);
+            return Err(WalletError::CorruptMetadata(
+                "auth_keys.bin MAC verification failed (wrong passphrase or tampered file)".into(),
+            ));
+        }
+
+        let mut plain = raw[HEADER_LEN..body_end].to_vec();
+        auth_keys_stream_xor(&mut plain, &enc_key, &salt);
+        zeroize_slice(&mut enc_key);
+
+        let parse_plain = (|| -> Result<(VecDeque<WalletAuthKey>, BTreeSet<u64>), WalletError> {
+            if plain.len() < 8 {
+                return Err(WalletError::CorruptMetadata(
+                    "auth_keys.bin decrypted payload truncated".into(),
+                ));
+            }
+            let count = u32::from_le_bytes(plain[0..4].try_into().unwrap()) as usize;
+            let keys_bytes = count
+                .checked_mul(AUTH_KEY_RECORD_BYTES)
+                .ok_or_else(|| WalletError::CorruptMetadata("auth_keys.bin count overflow".into()))?;
+            let burned_hdr_off = 4usize
+                .checked_add(keys_bytes)
+                .ok_or_else(|| WalletError::CorruptMetadata("auth_keys.bin offset overflow".into()))?;
+            if burned_hdr_off + 4 > plain.len() {
+                return Err(WalletError::CorruptMetadata(
+                    "auth_keys.bin truncated active keys".into(),
+                ));
+            }
+            let burned_count =
+                u32::from_le_bytes(plain[burned_hdr_off..burned_hdr_off + 4].try_into().unwrap())
+                    as usize;
+            let expected_plain = burned_hdr_off
+                .checked_add(4)
+                .and_then(|v| {
+                    burned_count
+                        .checked_mul(8)
+                        .and_then(|b| v.checked_add(b))
+                })
+                .ok_or_else(|| {
+                    WalletError::CorruptMetadata("auth_keys.bin burned count overflow".into())
+                })?;
+            if plain.len() != expected_plain {
+                return Err(WalletError::CorruptMetadata(format!(
+                    "auth_keys.bin payload mismatch: expected {expected_plain}, got {}",
+                    plain.len()
+                )));
+            }
+
+            let mut burned = BTreeSet::new();
+            let burned_base = burned_hdr_off + 4;
+            for i in 0..burned_count {
+                let off = burned_base + i * 8;
+                let bid = u64::from_le_bytes(plain[off..off + 8].try_into().unwrap());
+                burned.insert(bid);
+            }
+
+            let mut keys = VecDeque::with_capacity(count);
+            for i in 0..count {
+                let base = 4 + i * AUTH_KEY_RECORD_BYTES;
+                let pad_id = u64::from_le_bytes(plain[base..base + 8].try_into().unwrap());
+                let r = u128::from_le_bytes(plain[base + 8..base + 24].try_into().unwrap());
+                let s = u128::from_le_bytes(plain[base + 24..base + 40].try_into().unwrap());
+                if r == 0 || r >= PRIME_P || s >= PRIME_P {
+                    return Err(WalletError::CorruptMetadata(format!(
+                        "auth_keys.bin record {i} has out-of-field Carter-Wegman key"
+                    )));
+                }
+                if burned.contains(&pad_id) {
+                    return Err(WalletError::CorruptMetadata(format!(
+                        "auth_keys.bin active pad_id {pad_id} conflicts with burned history"
+                    )));
+                }
+                keys.push_back(WalletAuthKey { pad_id, r, s });
+            }
+            Ok((keys, burned))
+        })();
+        zeroize_slice(&mut plain);
+        parse_plain
     })();
     zeroize_slice(&mut raw);
     parsed
@@ -800,15 +1074,38 @@ fn load_auth_keys(path: &Path) -> Result<VecDeque<WalletAuthKey>, WalletError> {
 // ============================================================================
 
 /// Crash-safe Vernam (VRNM) wallet holding metadata, one `WalPadBook` per validator,
-/// and crash-safe one-time Carter-Wegman authentication keys (`auth_keys.bin`, `0600`).
-#[derive(Debug)]
+/// and authenticated crash-safe one-time Carter-Wegman authentication keys (`auth_keys.bin`, `0600`)
+/// with monotonic burned `pad_id` tracking (H-05).
 pub struct VernamWallet {
     dir: PathBuf,
     config: WalletConfig,
     metadata: WalletMetadata,
     pad_books: Vec<WalPadBook>,
     auth_keys: VecDeque<WalletAuthKey>,
+    burned_auth_pad_ids: BTreeSet<u64>,
+    auth_passphrase: Option<Vec<u8>>,
     _lock: File,
+}
+
+impl fmt::Debug for VernamWallet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VernamWallet")
+            .field("dir", &self.dir)
+            .field("metadata", &self.metadata)
+            .field("pad_books_len", &self.pad_books.len())
+            .field("auth_keys_len", &self.auth_keys.len())
+            .field("burned_auth_pad_ids_len", &self.burned_auth_pad_ids.len())
+            .field("encrypted", &self.auth_passphrase.is_some())
+            .finish()
+    }
+}
+
+impl Drop for VernamWallet {
+    fn drop(&mut self) {
+        if let Some(ref mut pw) = self.auth_passphrase {
+            zeroize_slice(pw);
+        }
+    }
 }
 
 fn acquire_wallet_lock(dir: &Path) -> Result<File, WalletError> {
@@ -863,6 +1160,31 @@ impl VernamWallet {
         initial_pages: usize,
         node_url: &str,
         config: WalletConfig,
+    ) -> Result<Self, WalletError> {
+        Self::create_with_passphrase(
+            dir,
+            name,
+            account_id,
+            num_validators,
+            initial_pages,
+            node_url,
+            config,
+            None,
+        )
+    }
+
+    /// H-05: Create a new crash-safe `VernamWallet` with optional passphrase Balloon-KDF encryption
+    /// for `auth_keys.bin` and monotonic burned `pad_id` tracking.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_with_passphrase(
+        dir: &Path,
+        name: &str,
+        account_id: u32,
+        num_validators: usize,
+        initial_pages: usize,
+        node_url: &str,
+        config: WalletConfig,
+        passphrase: Option<&[u8]>,
     ) -> Result<Self, WalletError> {
         let trimmed_name = validate_wallet_name(name.trim())?;
 
@@ -947,6 +1269,16 @@ impl VernamWallet {
             node_url: resolved_url,
         };
 
+        let auth_keys = VecDeque::new();
+        let burned_auth_pad_ids = BTreeSet::new();
+        // H-05: Always initialize authenticated auth_keys.bin on creation so missing auth_keys.bin
+        // on reopen fails closed!
+        save_auth_keys_atomic(
+            &Self::auth_keys_path(dir),
+            &auth_keys,
+            &burned_auth_pad_ids,
+            passphrase,
+        )?;
         metadata.save_atomic(&Self::metadata_path(dir))?;
 
         Ok(Self {
@@ -954,20 +1286,32 @@ impl VernamWallet {
             config,
             metadata,
             pad_books,
-            auth_keys: VecDeque::new(),
+            auth_keys,
+            burned_auth_pad_ids,
+            auth_passphrase: passphrase.map(|p| p.to_vec()),
             _lock: lock,
         })
     }
 
     /// Reopen an existing `VernamWallet` from disk, replaying every validator's WAL so all
-    /// previously burned pages remain permanently burned and wiped, and loading any persisted
-    /// one-time Carter-Wegman auth keys from `auth_keys.bin`.
+    /// previously burned pages remain permanently burned and wiped, and loading authenticated
+    /// one-time Carter-Wegman auth keys and burned `pad_id` history from `auth_keys.bin`.
     pub fn open(dir: &Path) -> Result<Self, WalletError> {
-        Self::open_with_config(dir, WalletConfig::default())
+        Self::open_with_passphrase(dir, WalletConfig::default(), None)
     }
 
     /// Reopen an existing `VernamWallet` from disk with custom [`WalletConfig`] parameters.
     pub fn open_with_config(dir: &Path, config: WalletConfig) -> Result<Self, WalletError> {
+        Self::open_with_passphrase(dir, config, None)
+    }
+
+    /// H-05: Reopen an existing (optionally passphrase-encrypted) `VernamWallet` from disk,
+    /// failing closed if `auth_keys.bin` is missing, tampered, or decrypted with a wrong passphrase.
+    pub fn open_with_passphrase(
+        dir: &Path,
+        config: WalletConfig,
+        passphrase: Option<&[u8]>,
+    ) -> Result<Self, WalletError> {
         let lock = acquire_wallet_lock(dir)?;
         let metadata = WalletMetadata::load(&Self::metadata_path(dir))?;
         let mut pad_books = Vec::with_capacity(metadata.num_validators);
@@ -984,7 +1328,8 @@ impl VernamWallet {
             pad_books.push(book);
         }
 
-        let auth_keys = load_auth_keys(&Self::auth_keys_path(dir))?;
+        let (auth_keys, burned_auth_pad_ids) =
+            load_auth_keys(&Self::auth_keys_path(dir), passphrase)?;
 
         Ok(Self {
             dir: dir.to_path_buf(),
@@ -992,6 +1337,8 @@ impl VernamWallet {
             metadata,
             pad_books,
             auth_keys,
+            burned_auth_pad_ids,
+            auth_passphrase: passphrase.map(|p| p.to_vec()),
             _lock: lock,
         })
     }
@@ -1066,6 +1413,11 @@ impl VernamWallet {
                     "auth key pad_id={pad_id} has invalid s (must be in [0, PRIME_P))"
                 )));
             }
+            if self.burned_auth_pad_ids.contains(&pad_id) {
+                return Err(WalletError::InvalidConfig(format!(
+                    "auth key pad_id={pad_id} was already burned (two-time CW key reuse forbidden)"
+                )));
+            }
             if self.auth_keys.iter().any(|existing| existing.pad_id == pad_id) {
                 return Err(WalletError::InvalidConfig(format!(
                     "duplicate auth key pad_id={pad_id} already stored in wallet"
@@ -1089,7 +1441,12 @@ impl VernamWallet {
             self.auth_keys.push_back(WalletAuthKey { pad_id, r, s });
         }
 
-        if let Err(err) = save_auth_keys_atomic(&Self::auth_keys_path(&self.dir), &self.auth_keys) {
+        if let Err(err) = save_auth_keys_atomic(
+            &Self::auth_keys_path(&self.dir),
+            &self.auth_keys,
+            &self.burned_auth_pad_ids,
+            self.auth_passphrase.as_deref(),
+        ) {
             self.auth_keys.truncate(prev_len);
             return Err(err);
         }
@@ -1101,8 +1458,14 @@ impl VernamWallet {
         self.auth_keys.len()
     }
 
-    /// Crash-safely pop and burn one auth key (`fsync` removal to `auth_keys.bin` BEFORE emitting
-    /// any tag), compute the canonical CW-MAC tag, and volatile-zeroize `(r, s)` immediately on drop.
+    /// Returns `true` if `pad_id` has been permanently burned by this wallet (H-05).
+    pub fn is_auth_pad_burned(&self, pad_id: u64) -> bool {
+        self.burned_auth_pad_ids.contains(&pad_id)
+    }
+
+    /// Crash-safely pop and burn one auth key (`fsync` removal + monotonic burned `pad_id` record
+    /// to authenticated `auth_keys.bin` BEFORE emitting any tag), compute the canonical CW-MAC tag,
+    /// and volatile-zeroize `(r, s)` immediately on drop (H-05).
     fn sign_and_burn_auth(
         &mut self,
         domain: u64,
@@ -1115,13 +1478,22 @@ impl VernamWallet {
             .pop_front()
             .ok_or(WalletError::AuthKeysExhausted)?;
 
-        // Burn-before-emit: durably remove key from auth_keys.bin BEFORE computing the tag.
-        if let Err(err) = save_auth_keys_atomic(&Self::auth_keys_path(&self.dir), &self.auth_keys) {
+        let pad_id = key.pad_id;
+        let inserted = self.burned_auth_pad_ids.insert(pad_id);
+        // Burn-before-emit: durably remove key AND record burned pad_id BEFORE computing the tag.
+        if let Err(err) = save_auth_keys_atomic(
+            &Self::auth_keys_path(&self.dir),
+            &self.auth_keys,
+            &self.burned_auth_pad_ids,
+            self.auth_passphrase.as_deref(),
+        ) {
+            if inserted {
+                self.burned_auth_pad_ids.remove(&pad_id);
+            }
             self.auth_keys.push_front(key);
             return Err(err);
         }
 
-        let pad_id = key.pad_id;
         let tag = compute_wallet_auth_tag(
             domain,
             self.metadata.account_id,
@@ -1136,6 +1508,135 @@ impl VernamWallet {
         drop(key);
 
         Ok((pad_id, bytes_to_hex(&tag)))
+    }
+
+    /// H-05: Crash-safely burn one auth key and emit a full context-bound Carter-Wegman tag binding
+    /// `(domain, chain_id, account_id, arg1, arg2, arg3, fee, nonce, expiry_height, commitment_hash,
+    /// pad_id)` so cross-chain replay or fee/expiry/proof mutation is cryptographically rejected.
+    #[allow(clippy::too_many_arguments)]
+    fn sign_and_burn_auth_bound(
+        &mut self,
+        domain: u64,
+        chain_id: u64,
+        arg1: u64,
+        arg2: u64,
+        arg3: u64,
+        fee: u64,
+        nonce: u64,
+        expiry_height: u64,
+        commitment_hash: &[u8; 32],
+    ) -> Result<(u64, String), WalletError> {
+        let key = self
+            .auth_keys
+            .pop_front()
+            .ok_or(WalletError::AuthKeysExhausted)?;
+
+        let pad_id = key.pad_id;
+        let inserted = self.burned_auth_pad_ids.insert(pad_id);
+        if let Err(err) = save_auth_keys_atomic(
+            &Self::auth_keys_path(&self.dir),
+            &self.auth_keys,
+            &self.burned_auth_pad_ids,
+            self.auth_passphrase.as_deref(),
+        ) {
+            if inserted {
+                self.burned_auth_pad_ids.remove(&pad_id);
+            }
+            self.auth_keys.push_front(key);
+            return Err(err);
+        }
+
+        let tag = compute_wallet_auth_tag_bound(
+            domain,
+            chain_id,
+            self.metadata.account_id,
+            arg1,
+            arg2,
+            arg3,
+            fee,
+            nonce,
+            expiry_height,
+            commitment_hash,
+            pad_id,
+            key.r,
+            key.s,
+        );
+        drop(key);
+        let tag = tag?;
+        Ok((pad_id, bytes_to_hex(&tag)))
+    }
+
+    /// H-05: Context-bound Express Lane auth tag binding `(chain_id, recipient, amount, fee, nonce, expiry_height)`.
+    pub fn sign_express_auth_bound(
+        &mut self,
+        chain_id: u64,
+        recipient: u32,
+        amount: u64,
+        fee: u64,
+        nonce: u64,
+        expiry_height: u64,
+    ) -> Result<(u64, String), WalletError> {
+        self.sign_and_burn_auth_bound(
+            AUTH_DOMAIN_EXPRESS,
+            chain_id,
+            recipient as u64,
+            amount,
+            0,
+            fee,
+            nonce,
+            expiry_height,
+            &[0u8; 32],
+        )
+    }
+
+    /// H-05: Context-bound Shielded Lane auth tag binding `(chain_id, bucket, slot, amount, fee, nonce,
+    /// expiry_height, proof_commitment)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_shielded_auth_bound(
+        &mut self,
+        chain_id: u64,
+        bucket: usize,
+        slot: usize,
+        amount: u64,
+        fee: u64,
+        nonce: u64,
+        expiry_height: u64,
+        proof_commitment: &[u8; 32],
+    ) -> Result<(u64, String), WalletError> {
+        self.sign_and_burn_auth_bound(
+            AUTH_DOMAIN_SHIELDED,
+            chain_id,
+            bucket as u64,
+            slot as u64,
+            amount,
+            fee,
+            nonce,
+            expiry_height,
+            proof_commitment,
+        )
+    }
+
+    /// H-05: Context-bound P2P transfer auth tag binding `(chain_id, recipient, amount, fee, nonce, expiry_height)`.
+    pub fn sign_p2p_tx_auth_bound(
+        &mut self,
+        chain_id: u64,
+        recipient: u32,
+        amount: u64,
+        fee: u64,
+        nonce: u64,
+        expiry_height: u64,
+    ) -> Result<(u64, String), WalletError> {
+        self.sign_and_burn_auth_bound(
+            AUTH_DOMAIN_P2P_TX,
+            chain_id,
+            recipient as u64,
+            amount,
+            nonce,
+            fee,
+            nonce,
+            expiry_height,
+            &[0u8; 32],
+        )
     }
 
     /// Pop and burn 1 one-time auth key to authenticate an Express Lane transfer
@@ -1183,36 +1684,55 @@ impl VernamWallet {
         self.sign_and_burn_auth(AUTH_DOMAIN_P2P_TX, recipient as u64, amount, nonce)
     }
 
+    /// Find a common unused `target_page_id` present in EVERY validator pad book without burning
+    /// any pages yet (M-11: prevents permanent cross-validator pad desynchronization!).
+    fn find_common_unused_page_id(&self) -> Result<u64, WalletError> {
+        let mut target_page_id = 0u64;
+        for (v, book) in self.pad_books.iter().enumerate() {
+            let next = book
+                .peek_next()
+                .ok_or(WalletError::PadExhausted { validator_id: v })?;
+            target_page_id = target_page_id.max(next.page_id);
+        }
+        // Verify every validator book has `target_page_id` unused before burning any book!
+        for (v, book) in self.pad_books.iter().enumerate() {
+            if book.peek_unused(target_page_id).is_none() {
+                return Err(WalletError::PadExhausted { validator_id: v });
+            }
+        }
+        Ok(target_page_id)
+    }
+
     /// Prepare a crash-safe express lane transfer bundle:
-    /// 1. Pre-verifies every validator's pad book has at least one unused page.
-    /// 2. Pops one WAL-burned `PadPage` per validator (`fsync` WAL + `fsync` zeroed disk slot BEFORE emit).
-    /// 3. Encodes the 32-byte payload `(sender_id, recipient_id, amount, page_id, nonce)` and seals
+    /// 1. Pre-verifies `amount <= local_express_balance` BEFORE popping any pads (M-11).
+    /// 2. Aligns a common unused `target_page_id` across ALL validator pad books BEFORE popping (M-11).
+    /// 3. Pops `target_page_id` from every validator book (`fsync` WAL + zeroed disk slot BEFORE emit).
+    /// 4. Encodes the 32-byte payload `(sender_id, recipient_id, amount, page_id, nonce)` and seals
     ///    a fixed 256-byte OTP + Carter-Wegman MAC frame per validator, wiping key material on drop.
-    /// 4. Increments `next_nonce` and `burned_pages` and persists `wallet.meta` atomically.
+    /// 5. Increments `next_nonce` and `burned_pages` and persists `wallet.meta` atomically.
     pub fn prepare_express_transfer(
         &mut self,
         recipient_id: u32,
         amount: u64,
     ) -> Result<SignedExpressBundle, WalletError> {
-        for (v, book) in self.pad_books.iter().enumerate() {
-            if book.remaining() == 0 {
-                return Err(WalletError::PadExhausted { validator_id: v });
-            }
+        if amount > self.metadata.local_express_balance {
+            return Err(WalletError::InsufficientBalance {
+                lane: "express",
+                required: amount,
+                available: self.metadata.local_express_balance,
+            });
         }
+        let target_page_id = self.find_common_unused_page_id()?;
 
         let sender_id = self.metadata.account_id;
         let nonce = self.metadata.next_nonce;
         let mut validator_frames = Vec::with_capacity(self.pad_books.len());
-        let mut primary_page_id: Option<u64> = None;
 
         for (v, book) in self.pad_books.iter_mut().enumerate() {
-            // Durability FIRST: WalPadBook::pop_next fsyncs the WAL burn record and overwrites
+            // Durability FIRST: WalPadBook::pop_page fsyncs the WAL burn record and overwrites
             // the disk slot with zeros + fsync BEFORE returning the PadPage.
-            let page = book.pop_next()?;
+            let page = book.pop_page(target_page_id)?;
             let page_id = page.page_id;
-            if primary_page_id.is_none() {
-                primary_page_id = Some(page_id);
-            }
 
             let mut payload =
                 encode_express_payload(sender_id, recipient_id, amount, page_id, nonce);
@@ -1240,7 +1760,78 @@ impl VernamWallet {
             sender_id,
             recipient_id,
             amount,
-            page_id: primary_page_id.unwrap_or(0),
+            page_id: target_page_id,
+            nonce,
+            validator_frames,
+        })
+    }
+
+    /// H-05 / M-11: Prepare a hardened v2 Express transfer bundle sealing [`ExpressPayloadV2`]
+    /// (`chain_id`, `sender_id`, `recipient_id`, `amount`, `fee`, `page_id`, `nonce`, `expiry_height`),
+    /// enforcing `amount + fee <= local_express_balance` and aligned `target_page_id` across all
+    /// validator pad books before burning any pad.
+    pub fn prepare_express_transfer_v2(
+        &mut self,
+        chain_id: u64,
+        recipient_id: u32,
+        amount: u64,
+        fee: u64,
+        expiry_height: u64,
+    ) -> Result<SignedExpressBundle, WalletError> {
+        let total_cost = amount.checked_add(fee).ok_or(WalletError::InsufficientBalance {
+            lane: "express",
+            required: u64::MAX,
+            available: self.metadata.local_express_balance,
+        })?;
+        if total_cost > self.metadata.local_express_balance {
+            return Err(WalletError::InsufficientBalance {
+                lane: "express",
+                required: total_cost,
+                available: self.metadata.local_express_balance,
+            });
+        }
+        let target_page_id = self.find_common_unused_page_id()?;
+        let sender_id = self.metadata.account_id;
+        let nonce = self.metadata.next_nonce;
+        let mut validator_frames = Vec::with_capacity(self.pad_books.len());
+
+        for (v, book) in self.pad_books.iter_mut().enumerate() {
+            let page = book.pop_page(target_page_id)?;
+            let page_id = page.page_id;
+            let mut payload = ExpressPayloadV2 {
+                chain_id,
+                sender_id,
+                recipient_id,
+                amount,
+                fee,
+                page_id,
+                nonce,
+                expiry_height,
+            }
+            .to_bytes();
+            let sealed = seal_frame(&page, &payload);
+            zeroize_slice(&mut payload);
+            drop(page);
+            let (frame, tag) = sealed?;
+            validator_frames.push(ValidatorSealedFrame {
+                validator_id: v,
+                page_id,
+                frame,
+                tag,
+            });
+        }
+
+        self.metadata.next_nonce = self.metadata.next_nonce.saturating_add(1);
+        self.metadata.burned_pages = self.metadata.burned_pages.saturating_add(1);
+        self.metadata.local_express_balance =
+            self.metadata.local_express_balance.saturating_sub(total_cost);
+        self.persist_metadata()?;
+
+        Ok(SignedExpressBundle {
+            sender_id,
+            recipient_id,
+            amount,
+            page_id: target_page_id,
             nonce,
             validator_frames,
         })
@@ -1321,8 +1912,16 @@ impl VernamWallet {
                     let s_end = r_end + 16;
 
                     let enc_key = ex.alice_key[base..enc_end].to_vec();
-                    let mac_r = qkd_field_elem_from_slice(&ex.alice_key[enc_end..r_end], &mut channel)?;
-                    let mac_s = qkd_field_elem_from_slice(&ex.alice_key[r_end..s_end], &mut channel)?;
+                    let mac_r = qkd_field_elem_from_slice(
+                        &ex.alice_key[enc_end..r_end],
+                        &mut channel,
+                        true,
+                    )?;
+                    let mac_s = qkd_field_elem_from_slice(
+                        &ex.alice_key[r_end..s_end],
+                        &mut channel,
+                        false,
+                    )?;
 
                     let page_id = start_id
                         .checked_add(i as u64)
@@ -1410,20 +2009,22 @@ impl VernamWallet {
     }
 }
 
-/// Convert a 16-byte QKD slice into a uniform element in `[0, PRIME_P)` with zero modulo bias.
+/// Convert a 16-byte QKD slice into a uniform element in `[0, PRIME_P)` (or `(0, PRIME_P)` when
+/// `require_nonzero` is true, e.g. Carter-Wegman key `mac_r`, closing M-11) with zero modulo bias.
 fn qkd_field_elem_from_slice(
     bytes: &[u8],
     channel: &mut Bb84Channel,
+    require_nonzero: bool,
 ) -> Result<u128, WalletError> {
     let mut arr = [0u8; 16];
     arr.copy_from_slice(bytes);
     let candidate = u128::from_le_bytes(arr) & PRIME_P;
     zeroize_slice(&mut arr);
-    if candidate < PRIME_P {
+    if candidate < PRIME_P && (!require_nonzero || candidate != 0) {
         return Ok(candidate);
     }
 
-    // 1-in-2^127 rejection fallback: draw fresh 16 bytes from BB84.
+    // Rejection fallback: draw fresh 16 bytes from BB84 until in valid canonical range.
     loop {
         let mut ex = channel.exchange_key(16)?;
         let mut retry = [0u8; 16];
@@ -1432,7 +2033,7 @@ fn qkd_field_elem_from_slice(
         zeroize_slice(&mut ex.bob_key);
         let v = u128::from_le_bytes(retry) & PRIME_P;
         zeroize_slice(&mut retry);
-        if v < PRIME_P {
+        if v < PRIME_P && (!require_nonzero || v != 0) {
             return Ok(v);
         }
     }
@@ -2220,6 +2821,9 @@ fn skip_json_value(bytes: &[u8], start: usize) -> Option<usize> {
     }
 }
 
+/// M-10: Strict full-object top-level JSON key lookup that scans the ENTIRE JSON object,
+/// rejects duplicate top-level keys (blocking parser-differential smuggling such as duplicate
+/// `min_unused_leaf`), and rejects malformed trailing bytes after the closing `}`!
 fn find_json_value_start<'a>(json: &'a str, key: &str) -> Option<&'a str> {
     let bytes = json.as_bytes();
     let len = bytes.len();
@@ -2231,23 +2835,39 @@ fn find_json_value_start<'a>(json: &'a str, key: &str) -> Option<&'a str> {
         return None;
     }
     i += 1;
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    let mut found: Option<&'a str> = None;
+    let mut first_entry = true;
     loop {
         while i < len && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
-        if i >= len || bytes[i] == b'}' {
+        if i >= len {
             return None;
+        }
+        if bytes[i] == b'}' {
+            if !first_entry {
+                // Reject trailing comma before `}` (e.g. `{"a":1,}`).
+                return None;
+            }
+            i += 1;
+            break;
         }
         if bytes[i] != b'"' {
             return None;
         }
+        first_entry = false;
         let key_end = scan_json_string(bytes, i)?;
-        let raw_key_inner = &json[i + 1..key_end - 1];
-        let matched = if !raw_key_inner.contains('\\') {
-            raw_key_inner == key
+        let parsed_key = if !json[i + 1..key_end - 1].contains('\\') {
+            json[i + 1..key_end - 1].to_string()
         } else {
-            unescape_json_string_literal(&json[i..key_end]).as_deref() == Some(key)
+            unescape_json_string_literal(&json[i..key_end])?
         };
+        if !seen_keys.insert(parsed_key.clone()) {
+            // M-10: Duplicate top-level key rejected fail-closed!
+            return None;
+        }
+        let matched = parsed_key == key;
         i = key_end;
         while i < len && bytes[i].is_ascii_whitespace() {
             i += 1;
@@ -2263,20 +2883,32 @@ fn find_json_value_start<'a>(json: &'a str, key: &str) -> Option<&'a str> {
             return None;
         }
         if matched {
-            return Some(&json[i..]);
+            found = Some(&json[i..]);
         }
         i = skip_json_value(bytes, i)?;
         while i < len && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
-        if i >= len || bytes[i] == b'}' {
+        if i >= len {
             return None;
+        }
+        if bytes[i] == b'}' {
+            i += 1;
+            break;
         }
         if bytes[i] != b',' {
             return None;
         }
         i += 1;
     }
+    // Reject any non-whitespace trailing garbage after the root JSON object.
+    while i < len && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i != len {
+        return None;
+    }
+    found
 }
 
 /// Hardened top-level JSON unsigned 64-bit integer extractor (immune to key-substring spoofing,
@@ -2526,6 +3158,7 @@ mod tests {
         let tmp = TempWalletDir::new("seal_open");
         let mut wallet = VernamWallet::create(tmp.path(), "bob", 5, 2, 2, DEFAULT_NODE_URL)
             .expect("create wallet");
+        wallet.sync_balances(50_000, 0).expect("fund express balance");
 
         // Duplicate validator 0's page 0 before sealing (simulating validator's paired pad copy).
         let validator0_page = wallet
@@ -2571,6 +3204,7 @@ mod tests {
         let mut wallet =
             VernamWallet::create(tmp.path(), "exhaust", 1, 3, 1, DEFAULT_NODE_URL)
                 .expect("create wallet");
+        wallet.sync_balances(1_000, 0).expect("fund express balance");
 
         wallet
             .prepare_express_transfer(2, 10)
@@ -2644,6 +3278,7 @@ mod tests {
         let mut wallet =
             VernamWallet::create(tmp.path(), "quantum", 4, 4, 2, DEFAULT_NODE_URL)
                 .expect("create wallet");
+        wallet.sync_balances(10_000, 0).expect("fund express balance");
 
         wallet
             .prepare_express_transfer(8, 100)
@@ -3306,5 +3941,128 @@ mod tests {
         assert!(is_loopback_host("127.0.0.1"));
         assert!(is_loopback_host("::1"));
         assert!(!is_loopback_host("10.0.0.1"));
+    }
+
+    #[test]
+    fn test_r5_h05_m10_m11_wallet_regressions() {
+        let tmp = TempWalletDir::new("r5_h05_m10_m11");
+        let pw = b"wallet-auth-passphrase";
+        let mut w = VernamWallet::create_with_passphrase(
+            tmp.path(),
+            "r5_wallet",
+            7,
+            3,
+            3,
+            DEFAULT_NODE_URL,
+            WalletConfig::default(),
+            Some(pw),
+        )
+        .expect("create encrypted wallet");
+
+        // H-05 #1: Provision, burn, and verify re-importing a previously burned pad_id is REJECTED
+        // across restarts (prevents two-time CW key recovery!).
+        let k1 = (501u64, 0x1111_2222_3333_4444u128, 0x5555_6666_7777_8888u128);
+        let k2 = (502u64, 0x2222_3333_4444_5555u128, 0x6666_7777_8888_9999u128);
+        w.store_auth_keys(&[k1, k2]).unwrap();
+        let (p1, t1) = w
+            .sign_express_auth_bound(1, 99, 1000, 10, 0, 500)
+            .unwrap();
+        assert_eq!(p1, 501);
+        assert!(w.is_auth_pad_burned(501));
+        assert!(w.store_auth_keys(&[k1]).is_err());
+
+        // Bound tag changes if chain_id, fee, nonce, expiry, or proof_commitment changes!
+        let t_chain1 = compute_wallet_auth_tag_bound(
+            AUTH_DOMAIN_EXPRESS, 1, 7, 99, 1000, 0, 10, 0, 500, &[0u8; 32], 501, k1.1, k1.2,
+        )
+        .unwrap();
+        assert_eq!(bytes_to_hex(&t_chain1), t1);
+        let t_chain2 = compute_wallet_auth_tag_bound(
+            AUTH_DOMAIN_EXPRESS, 2, 7, 99, 1000, 0, 10, 0, 500, &[0u8; 32], 501, k1.1, k1.2,
+        )
+        .unwrap();
+        let t_fee2 = compute_wallet_auth_tag_bound(
+            AUTH_DOMAIN_EXPRESS, 1, 7, 99, 1000, 0, 999, 0, 500, &[0u8; 32], 501, k1.1, k1.2,
+        )
+        .unwrap();
+        assert_ne!(t_chain1, t_chain2);
+        assert_ne!(t_chain1, t_fee2);
+
+        // H-05 #2: Reopen requires right passphrase and preserves burned pad_id=501; deleting
+        // auth_keys.bin fails closed!
+        drop(w);
+        assert!(VernamWallet::open_with_passphrase(
+            tmp.path(),
+            WalletConfig::default(),
+            Some(b"wrong-pw"),
+        )
+        .is_err());
+        let mut reopened = VernamWallet::open_with_passphrase(
+            tmp.path(),
+            WalletConfig::default(),
+            Some(pw),
+        )
+        .expect("reopen encrypted wallet");
+        assert!(reopened.is_auth_pad_burned(501));
+        assert!(reopened.store_auth_keys(&[k1]).is_err());
+
+        // M-11: Express overdraft fails closed BEFORE popping any pad pages!
+        assert_eq!(reopened.remaining_pages(), 3);
+        assert!(matches!(
+            reopened.prepare_express_transfer(99, 500),
+            Err(WalletError::InsufficientBalance { lane: "express", .. })
+        ));
+        assert_eq!(reopened.remaining_pages(), 3);
+
+        // H-05 ExpressPayloadV2 roundtrip & fee-inclusive balance check:
+        reopened.sync_balances(1_000, 0).unwrap();
+        let v0_page0 = reopened
+            .pad_book(0)
+            .unwrap()
+            .peek_unused(0)
+            .unwrap()
+            .duplicate_for_peer();
+        assert!(matches!(
+            reopened.prepare_express_transfer_v2(1, 99, 950, 100, 500),
+            Err(WalletError::InsufficientBalance { lane: "express", .. })
+        ));
+        let b2 = reopened
+            .prepare_express_transfer_v2(1, 99, 900, 50, 500)
+            .unwrap();
+        let opened_raw = open_frame(
+            &v0_page0,
+            &b2.validator_frames[0].frame,
+            &b2.validator_frames[0].tag,
+        )
+        .unwrap();
+        let p2 = ExpressPayloadV2::from_bytes(&opened_raw).unwrap();
+        assert_eq!(p2.chain_id, 1);
+        assert_eq!(p2.fee, 50);
+        assert_eq!(p2.expiry_height, 500);
+        assert_eq!(reopened.metadata().local_express_balance, 50);
+
+        drop(reopened);
+        // Deleting auth_keys.bin MUST fail closed on reopen!
+        fs::remove_file(VernamWallet::auth_keys_path(tmp.path())).unwrap();
+        assert!(VernamWallet::open_with_passphrase(
+            tmp.path(),
+            WalletConfig::default(),
+            Some(pw),
+        )
+        .is_err());
+
+        // M-10: Duplicate JSON keys and trailing garbage MUST be rejected by parse_json_u64/str!
+        assert_eq!(
+            parse_json_u64("{\"min_unused_leaf\":0,\"min_unused_leaf\":99}", "min_unused_leaf"),
+            None
+        );
+        assert_eq!(
+            parse_json_u64("{\"min_unused_leaf\":5} trailing", "min_unused_leaf"),
+            None
+        );
+        assert_eq!(
+            parse_json_u64("{\"min_unused_leaf\":5,\"other\":1}", "min_unused_leaf"),
+            Some(5)
+        );
     }
 }

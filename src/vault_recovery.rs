@@ -464,6 +464,12 @@ impl SingleShareVault {
                 ..
             } = ev
             {
+                // M-07: Never allow a stale-epoch WAL event to overwrite current-epoch shares!
+                if ev_epoch < pss_epoch {
+                    return Err(VaultRecoveryError::InvalidParameters(format!(
+                        "stale WAL pss_epoch {ev_epoch} < current pss_epoch {pss_epoch}"
+                    )));
+                }
                 if ev_epoch > pss_epoch {
                     pss_epoch = ev_epoch;
                 }
@@ -587,12 +593,21 @@ impl SingleShareVault {
     }
 
     /// Atomically persist a batch of single-share slots for `bucket_id` at `pss_epoch`.
+    ///
+    /// M-07: Strictly rejects stale `pss_epoch < self.pss_epoch` before WAL append so delayed or
+    /// replayed older-epoch PSS batches can NEVER overwrite current-epoch shares!
     pub fn put_slots_batch(
         &mut self,
         bucket_id: u32,
         pss_epoch: u64,
         slots: &[PersistedSingleShareSlot],
     ) -> Result<(), VaultRecoveryError> {
+        if pss_epoch < self.pss_epoch {
+            return Err(VaultRecoveryError::InvalidParameters(format!(
+                "stale pss_epoch {pss_epoch} < current vault pss_epoch {}",
+                self.pss_epoch
+            )));
+        }
         let mut persisted_slots = Vec::with_capacity(slots.len());
         for s in slots {
             if s.bucket_id != bucket_id {
@@ -936,6 +951,8 @@ pub fn verify_bivariate_blinding_round(
     let m = helper_xs.len();
     let xr = target_x as u128;
 
+    let helper_set: BTreeSet<u64> = helper_xs.iter().copied().collect();
+    let mut seen_dealers: BTreeSet<u64> = BTreeSet::new();
     let mut per_helper_rows: Vec<Vec<BivariateBlindingRow>> =
         (0..m).map(|_| Vec::with_capacity(dealer_rows.len())).collect();
     let mut qualified_dealers = Vec::new();
@@ -946,7 +963,11 @@ pub fn verify_bivariate_blinding_round(
             continue;
         };
         let dealer_x = first.dealer_x;
-        let mut valid = rows.len() == m && dealer_x != 0 && dealer_x != target_x;
+        // C-10: Enforce unique `dealer_x` membership inside `helper_xs` (rejecting unknown or
+        // duplicate dealer submissions that would let 1 adversary control the entire blinding sum!).
+        let unique_helper_dealer =
+            dealer_x != 0 && dealer_x != target_x && helper_set.contains(&dealer_x) && seen_dealers.insert(dealer_x);
+        let mut valid = rows.len() == m && unique_helper_dealer;
 
         if valid {
             for (j, row) in rows.iter().enumerate() {
@@ -987,7 +1008,9 @@ pub fn verify_bivariate_blinding_round(
         }
     }
 
-    if qualified_dealers.is_empty() {
+    // C-10: Require at least `threshold` distinct qualified dealers so `< threshold` colluding
+    // adversaries can NEVER know every blinding polynomial and subtract them to extract `P(0)`!
+    if qualified_dealers.len() < threshold {
         return Err(VaultRecoveryError::ByzantineRecoveryFailed {
             total_helpers: m,
             threshold,
@@ -1002,8 +1025,8 @@ pub fn verify_bivariate_blinding_round(
 }
 
 /// Combine a helper validator's own Shamir share `P(own_x)` with verified bivariate blinding rows
-/// `incoming_rows` in `F_(2^127 - 1)`, enforcing `f_{k,j}(target_x) == 0` and degree `<= t - 1`
-/// on every single incoming row (C-16):
+/// `incoming_rows` in `F_(2^127 - 1)`, enforcing `>= threshold` distinct dealers (`dealer_x != 0`,
+/// `dealer_x != target_x`), `f_{k,j}(target_x) == 0`, and degree `<= t - 1` on every row (C-10/C-16):
 ///
 /// `P'(own_x) = (own_share + sum_k f_{k,j}(0)) mod PRIME_P`.
 pub fn compute_blinded_helper_share(
@@ -1019,15 +1042,24 @@ pub fn compute_blinded_helper_share(
     if own_share >= PRIME_P || (target_x as u128) >= PRIME_P || (own_x as u128) >= PRIME_P {
         return Err(VaultRecoveryError::NonCanonicalFieldElement);
     }
-    if threshold < 2 || incoming_rows.is_empty() {
+    if threshold < 2 || incoming_rows.len() < threshold {
         return Err(VaultRecoveryError::InvalidParameters(
-            "compute_blinded_helper_share requires threshold >= 2 and >= 1 verified blinding row"
+            "compute_blinded_helper_share requires threshold >= 2 and >= threshold distinct dealer rows"
                 .into(),
         ));
     }
     let xr = target_x as u128;
+    let mut seen_dealers: BTreeSet<u64> = BTreeSet::new();
     let mut acc = own_share;
     for row in incoming_rows {
+        if row.dealer_x == 0
+            || row.dealer_x == target_x
+            || !seen_dealers.insert(row.dealer_x)
+        {
+            return Err(VaultRecoveryError::InvalidParameters(
+                "blinding row has zero, target_x, or duplicate dealer_x".into(),
+            ));
+        }
         if row.recipient_x != own_x || row.row_coeffs.len() != threshold {
             return Err(VaultRecoveryError::InvalidParameters(
                 "blinding row recipient_x or degree mismatch".into(),
@@ -1939,5 +1971,106 @@ mod tests {
             matches!(err, VaultRecoveryError::SingleShareInvariantViolation(_)),
             "expected SingleShareInvariantViolation, got {err:?}"
         );
+    }
+
+    #[test]
+    fn test_r5_c10_m07_bivariate_dealer_quorum_dedup_and_pss_epoch_monotonicity() {
+        let target_x = 1u64;
+        let helper_xs = [2u64, 3, 4, 5];
+        let threshold = 3usize;
+
+        // C-10 #1: Single adversarial dealer MUST fail verify_bivariate_blinding_round (< threshold).
+        let d2 = prepare_recovery_blinding(2, target_x, &helper_xs, threshold).unwrap();
+        assert!(matches!(
+            verify_bivariate_blinding_round(target_x, &helper_xs, threshold, &[d2.clone()]),
+            Err(VaultRecoveryError::ByzantineRecoveryFailed { .. })
+        ));
+
+        // C-10 #2: Duplicate dealer_x (3 copies of dealer 2) MUST be deduplicated and rejected!
+        assert!(matches!(
+            verify_bivariate_blinding_round(
+                target_x,
+                &helper_xs,
+                threshold,
+                &[d2.clone(), d2.clone(), d2.clone()]
+            ),
+            Err(VaultRecoveryError::ByzantineRecoveryFailed { .. })
+        ));
+
+        // C-10 #3: Non-helper dealer_x = 99 MUST be rejected!
+        let d3 = prepare_recovery_blinding(3, target_x, &helper_xs, threshold).unwrap();
+        let d99 = prepare_recovery_blinding(99, target_x, &helper_xs, threshold).unwrap();
+        assert!(matches!(
+            verify_bivariate_blinding_round(
+                target_x,
+                &helper_xs,
+                threshold,
+                &[d2.clone(), d3.clone(), d99]
+            ),
+            Err(VaultRecoveryError::ByzantineRecoveryFailed { .. })
+        ));
+
+        // C-10 #4: compute_blinded_helper_share rejects < threshold rows AND duplicate dealer_x!
+        assert!(compute_blinded_helper_share(2, 12345, target_x, threshold, &[d2[0].clone()]).is_err());
+        assert!(
+            compute_blinded_helper_share(
+                2,
+                12345,
+                target_x,
+                threshold,
+                &[d2[0].clone(), d2[0].clone(), d2[0].clone()]
+            )
+            .is_err()
+        );
+
+        let d4 = prepare_recovery_blinding(4, target_x, &helper_xs, threshold).unwrap();
+        let verified = verify_bivariate_blinding_round(
+            target_x,
+            &helper_xs,
+            threshold,
+            &[d2, d3, d4],
+        )
+        .unwrap();
+        assert_eq!(verified.qualified_dealers.len(), 3);
+
+        // M-07: SingleShareVault rejects stale pss_epoch < self.pss_epoch in put_slots_batch!
+        let dir = TempVaultDir::new("r5_m07_pss_mono");
+        let mut vault = SingleShareVault::open_or_create(
+            dir.path(),
+            2,
+            4,
+            DEFAULT_RECOVERY_PAD_KEY_BYTES,
+            DiversityProfile::new(
+                OsKernelFamily::Linux,
+                CpuArchFamily::X86_64,
+                CompilerLineage::RustcLlvm,
+                "US-NYC",
+            ),
+        )
+        .unwrap();
+        vault
+            .put_slots_batch(
+                0,
+                5,
+                &[PersistedSingleShareSlot {
+                    bucket_id: 0,
+                    slot_id: 0,
+                    share_i: 999,
+                }],
+            )
+            .unwrap();
+        assert_eq!(vault.pss_epoch(), 5);
+        assert!(vault
+            .put_slots_batch(
+                0,
+                4,
+                &[PersistedSingleShareSlot {
+                    bucket_id: 0,
+                    slot_id: 0,
+                    share_i: 111,
+                }],
+            )
+            .is_err());
+        assert_eq!(vault.get_slot(0, 0).unwrap().share_i, 999);
     }
 }

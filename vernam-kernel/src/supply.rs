@@ -207,10 +207,12 @@ impl SupplyLedger {
             .checked_add(subsidy)
             .ok_or(SupplyError::ArithmeticOverflow)?;
 
-        self.total_minted = new_minted;
-        self.circulating_supply = new_circ;
-        self.liquid_supply = new_liquid;
-        self.check_invariants_at_epoch(epoch)?;
+        let mut next = *self;
+        next.total_minted = new_minted;
+        next.circulating_supply = new_circ;
+        next.liquid_supply = new_liquid;
+        next.check_invariants_at_epoch(epoch)?;
+        *self = next;
         Ok(subsidy)
     }
 
@@ -235,9 +237,12 @@ impl SupplyLedger {
             .total_bonded
             .checked_add(amount)
             .ok_or(SupplyError::ArithmeticOverflow)?;
-        self.liquid_supply = new_liquid;
-        self.total_bonded = new_bonded;
-        self.check_invariants()
+        let mut next = *self;
+        next.liquid_supply = new_liquid;
+        next.total_bonded = new_bonded;
+        next.check_invariants()?;
+        *self = next;
+        Ok(())
     }
 
     /// Release `amount` vern from `total_bonded` back into `liquid_supply`.
@@ -250,9 +255,12 @@ impl SupplyLedger {
             .liquid_supply
             .checked_add(amount)
             .ok_or(SupplyError::ArithmeticOverflow)?;
-        self.total_bonded = new_bonded;
-        self.liquid_supply = new_liquid;
-        self.check_invariants()
+        let mut next = *self;
+        next.total_bonded = new_bonded;
+        next.liquid_supply = new_liquid;
+        next.check_invariants()?;
+        *self = next;
+        Ok(())
     }
 
     /// Permanently burn `amount` vern from `liquid_supply` (e.g., 20% fee burn).
@@ -269,10 +277,13 @@ impl SupplyLedger {
             .total_burned
             .checked_add(amount)
             .ok_or(SupplyError::ArithmeticOverflow)?;
-        self.liquid_supply = new_liquid;
-        self.circulating_supply = new_circ;
-        self.total_burned = new_burned;
-        self.check_invariants()
+        let mut next = *self;
+        next.liquid_supply = new_liquid;
+        next.circulating_supply = new_circ;
+        next.total_burned = new_burned;
+        next.check_invariants()?;
+        *self = next;
+        Ok(())
     }
 
     /// Permanently slash and burn `amount` vern from `total_bonded`.
@@ -289,10 +300,13 @@ impl SupplyLedger {
             .total_burned
             .checked_add(amount)
             .ok_or(SupplyError::ArithmeticOverflow)?;
-        self.total_bonded = new_bonded;
-        self.circulating_supply = new_circ;
-        self.total_burned = new_burned;
-        self.check_invariants()
+        let mut next = *self;
+        next.total_bonded = new_bonded;
+        next.circulating_supply = new_circ;
+        next.total_burned = new_burned;
+        next.check_invariants()?;
+        *self = next;
+        Ok(())
     }
 }
 

@@ -49,6 +49,14 @@ pub const FEE_PER_TRIPLE_VERN: u64 = 1_000;
 /// Deterministic execution fee in `vern` per persistent confidential state write.
 pub const FEE_PER_STATE_WRITE_VERN: u64 = 500;
 
+/// Base deterministic execution fee in `vern` per circuit invocation (aligned with
+/// `vernam-kernel/src/circuit.rs::BASE_CIRCUIT_FEE_VERN`, closing H-24).
+pub const BASE_CIRCUIT_FEE_VERN: u64 = 100;
+
+/// Deterministic execution fee in `vern` per circuit operation (linear, constant, reveal, or
+/// nonlinear; aligned with `vernam-kernel/src/circuit.rs::FEE_PER_OP_VERN`, closing H-24).
+pub const FEE_PER_OP_VERN: u64 = 10;
+
 /// Unique identifier for a deployed confidential contract inside [`MpcVmEngine`].
 pub type ContractId = u64;
 
@@ -680,13 +688,23 @@ pub fn validate_circuit(program: &CircuitProgram) -> Result<CircuitCost, MpcVmEr
 
     let triples_u64 = u64::try_from(beaver_triples).map_err(|_| MpcVmError::ArithmeticOverflow)?;
     let writes_u64 = u64::try_from(state_writes).map_err(|_| MpcVmError::ArithmeticOverflow)?;
-    let fee_vern = triples_u64
+    let ops_u64 = u64::try_from(program.ops.len()).map_err(|_| MpcVmError::ArithmeticOverflow)?;
+    // H-24: Exact fee alignment with `vernam-kernel/src/circuit.rs::validate_circuit_budget`
+    // (`BASE_CIRCUIT_FEE_VERN + total_ops * FEE_PER_OP_VERN + total_beaver * FEE_PER_TRIPLE_VERN +
+    // state_writes * FEE_PER_STATE_WRITE_VERN`), eliminating zero-fee 2,048-op circuit DoS!
+    let ops_fee = ops_u64
+        .checked_mul(FEE_PER_OP_VERN)
+        .ok_or(MpcVmError::ArithmeticOverflow)?;
+    let triple_fee = triples_u64
         .checked_mul(FEE_PER_TRIPLE_VERN)
-        .and_then(|t| {
-            writes_u64
-                .checked_mul(FEE_PER_STATE_WRITE_VERN)
-                .and_then(|w| t.checked_add(w))
-        })
+        .ok_or(MpcVmError::ArithmeticOverflow)?;
+    let write_fee = writes_u64
+        .checked_mul(FEE_PER_STATE_WRITE_VERN)
+        .ok_or(MpcVmError::ArithmeticOverflow)?;
+    let fee_vern = BASE_CIRCUIT_FEE_VERN
+        .checked_add(ops_fee)
+        .and_then(|v| v.checked_add(triple_fee))
+        .and_then(|v| v.checked_add(write_fee))
         .ok_or(MpcVmError::ArithmeticOverflow)?;
 
     Ok(CircuitCost {
@@ -1938,5 +1956,36 @@ mod tests {
         assert!(MpcVmEngine::new(4, 4).is_err());
         assert!(MpcVmEngine::new(5, 4).is_err());
         assert!(MpcVmEngine::new(3, 4).is_ok());
+    }
+
+    #[test]
+    fn test_r5_h24_linear_only_circuit_charges_base_and_per_op_fees_matching_kernel() {
+        // H-24: A 2,048-op linear/const/reveal circuit with 0 Beaver triples and 0 state writes
+        // MUST NOT compute fee_vern == 0! Exact match with vernam-kernel/src/circuit.rs:
+        // BASE_CIRCUIT_FEE_VERN (100) + 2048 * FEE_PER_OP_VERN (10) = 20_580 vern.
+        let mut ops = Vec::with_capacity(MAX_CIRCUIT_OPS);
+        ops.push(MpcOp::LoadConst { dst: 0, value: 42 });
+        for _ in 1..(MAX_CIRCUIT_OPS - 1) {
+            ops.push(MpcOp::Add {
+                dst: 0,
+                a: 0,
+                b: 0,
+            });
+        }
+        ops.push(MpcOp::RevealOutput { src: 0 });
+        let prog = CircuitProgram {
+            num_regs: 1,
+            num_inputs: 0,
+            ops,
+        };
+        let cost = validate_circuit(&prog).unwrap();
+        assert_eq!(cost.total_ops, MAX_CIRCUIT_OPS);
+        assert_eq!(cost.beaver_triples, 0);
+        assert_eq!(cost.state_writes, 0);
+        assert_eq!(
+            cost.fee_vern,
+            BASE_CIRCUIT_FEE_VERN + (MAX_CIRCUIT_OPS as u64) * FEE_PER_OP_VERN
+        );
+        assert_eq!(cost.fee_vern, 20_580);
     }
 }

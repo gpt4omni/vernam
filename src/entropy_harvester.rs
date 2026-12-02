@@ -717,6 +717,7 @@ impl CpuJitterHarvester {
                         .into(),
                 };
                 self.gate.last_error = Some(err.to_string());
+                self.gate.latched_fault = Some(err.clone());
                 return Err(err);
             }
 
@@ -904,7 +905,7 @@ impl IoIrqJitterHarvester {
         (d2m, d2c)
     }
 
-    fn fill_raw_folded(&mut self, dst: &mut [u8]) {
+    fn fill_raw_folded(&mut self, dst: &mut [u8]) -> Result<(), HwEntropyError> {
         let needed_bits = dst.len() * 8;
         let target_bits = needed_bits * 2;
         let mut unbiased_bits = Vec::with_capacity(target_bits + 128);
@@ -933,7 +934,16 @@ impl IoIrqJitterHarvester {
         if unbiased_bits.len() < target_bits {
             zeroize_slice(&mut unbiased_bits);
             zeroize_slice(dst);
-            return;
+            let err = HwEntropyError::HealthCheckFailed {
+                test: "IO_IRQ_JITTER_STALLED",
+                ones: 0,
+                total_bits: needed_bits,
+                reason: "I/O yield timing produced insufficient variance for Peres unbiasing"
+                    .into(),
+            };
+            self.gate.last_error = Some(err.to_string());
+            self.gate.latched_fault = Some(err.clone());
+            return Err(err);
         }
         for (byte_idx, slot) in dst.iter_mut().enumerate() {
             let base = byte_idx * 8;
@@ -946,6 +956,7 @@ impl IoIrqJitterHarvester {
             *slot = b;
         }
         zeroize_slice(&mut unbiased_bits);
+        Ok(())
     }
 }
 
@@ -968,9 +979,17 @@ impl PhysicalHarvester for IoIrqJitterHarvester {
         if buf.is_empty() {
             return Ok(());
         }
+        if let Some(ref fault) = self.gate.latched_fault {
+            zeroize_slice(buf);
+            return Err(fault.clone());
+        }
         if buf.len() < MIN_STAGE_BYTES {
             let mut tmp = vec![0u8; MIN_STAGE_BYTES];
-            self.fill_raw_folded(&mut tmp);
+            if let Err(err) = self.fill_raw_folded(&mut tmp) {
+                zeroize_slice(&mut tmp);
+                zeroize_slice(buf);
+                return Err(err);
+            }
             if let Err(err) = self.gate.gate_and_record(&mut tmp) {
                 zeroize_slice(&mut tmp);
                 zeroize_slice(buf);
@@ -981,7 +1000,7 @@ impl PhysicalHarvester for IoIrqJitterHarvester {
             return Ok(());
         }
 
-        self.fill_raw_folded(buf);
+        self.fill_raw_folded(buf)?;
         self.gate.gate_and_record(buf)?;
         Ok(())
     }
@@ -1055,9 +1074,32 @@ impl PhysicalHarvester for LinuxHwrngHarvester {
         if buf.is_empty() {
             return Ok(());
         }
+        if let Some(ref fault) = self.gate.latched_fault {
+            zeroize_slice(buf);
+            return Err(fault.clone());
+        }
+        if buf.len() < MIN_STAGE_BYTES {
+            let mut tmp = vec![0u8; MIN_STAGE_BYTES];
+            if let Err(err) = self.inner.fill_checked(&mut tmp) {
+                zeroize_slice(&mut tmp);
+                zeroize_slice(buf);
+                self.gate.last_error = Some(err.to_string());
+                self.gate.latched_fault = Some(err.clone());
+                return Err(err);
+            }
+            if let Err(err) = self.gate.gate_and_record(&mut tmp) {
+                zeroize_slice(&mut tmp);
+                zeroize_slice(buf);
+                return Err(err);
+            }
+            buf.copy_from_slice(&tmp[..buf.len()]);
+            zeroize_slice(&mut tmp);
+            return Ok(());
+        }
         if let Err(err) = self.inner.fill_checked(buf) {
             zeroize_slice(buf);
             self.gate.last_error = Some(err.to_string());
+            self.gate.latched_fault = Some(err.clone());
             return Err(err);
         }
         self.gate.gate_and_record(buf)?;
@@ -1120,10 +1162,34 @@ impl PhysicalHarvester for OsCsprngHarvester {
         if buf.is_empty() {
             return Ok(());
         }
+        if let Some(ref fault) = self.gate.latched_fault {
+            zeroize_slice(buf);
+            return Err(fault.clone());
+        }
+        if buf.len() < MIN_STAGE_BYTES {
+            let mut tmp = vec![0u8; MIN_STAGE_BYTES];
+            if let Err(err) = self.inner.fill_random(&mut tmp) {
+                zeroize_slice(&mut tmp);
+                zeroize_slice(buf);
+                let hw_err = HwEntropyError::Io(err.to_string());
+                self.gate.last_error = Some(hw_err.to_string());
+                self.gate.latched_fault = Some(hw_err.clone());
+                return Err(hw_err);
+            }
+            if let Err(err) = self.gate.gate_and_record(&mut tmp) {
+                zeroize_slice(&mut tmp);
+                zeroize_slice(buf);
+                return Err(err);
+            }
+            buf.copy_from_slice(&tmp[..buf.len()]);
+            zeroize_slice(&mut tmp);
+            return Ok(());
+        }
         if let Err(err) = self.inner.fill_random(buf) {
             zeroize_slice(buf);
             let hw_err = HwEntropyError::Io(err.to_string());
             self.gate.last_error = Some(hw_err.to_string());
+            self.gate.latched_fault = Some(hw_err.clone());
             return Err(hw_err);
         }
         self.gate.gate_and_record(buf)?;
@@ -1169,10 +1235,34 @@ impl PhysicalHarvester for Etsi014Harvester {
         if buf.is_empty() {
             return Ok(());
         }
+        if let Some(ref fault) = self.gate.latched_fault {
+            zeroize_slice(buf);
+            return Err(fault.clone());
+        }
+        if buf.len() < MIN_STAGE_BYTES {
+            let mut tmp = vec![0u8; MIN_STAGE_BYTES];
+            if let Err(err) = self.client.fill_random(&mut tmp) {
+                zeroize_slice(&mut tmp);
+                zeroize_slice(buf);
+                let hw_err = HwEntropyError::Io(err.to_string());
+                self.gate.last_error = Some(hw_err.to_string());
+                self.gate.latched_fault = Some(hw_err.clone());
+                return Err(hw_err);
+            }
+            if let Err(err) = self.gate.gate_and_record(&mut tmp) {
+                zeroize_slice(&mut tmp);
+                zeroize_slice(buf);
+                return Err(err);
+            }
+            buf.copy_from_slice(&tmp[..buf.len()]);
+            zeroize_slice(&mut tmp);
+            return Ok(());
+        }
         if let Err(err) = self.client.fill_random(buf) {
             zeroize_slice(buf);
             let hw_err = HwEntropyError::Io(err.to_string());
             self.gate.last_error = Some(hw_err.to_string());
+            self.gate.latched_fault = Some(hw_err.clone());
             return Err(hw_err);
         }
         self.gate.gate_and_record(buf)?;

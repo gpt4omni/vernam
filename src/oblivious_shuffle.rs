@@ -1241,6 +1241,30 @@ impl ShuffleMaskCorrelation {
 // 3. SPDZ-IT Authenticated State & Unconditional Malicious-Dealer Verification
 // ============================================================================
 
+/// Zero-leak verification that a `(3, 4)` Shamir-shared MAC key `[kappa]` is degree-2 consistent
+/// and reconstructs to a non-zero field element `kappa != 0 (mod PRIME_P)` (closing H-18).
+fn verify_nonzero_mac_key_share4(mac_key: &Share4) -> Result<(), ObliviousShuffleError> {
+    if *mac_key == [0u128; 4] {
+        return Err(ObliviousShuffleError::InvalidParameters(
+            "mac_key cannot be all-zero",
+        ));
+    }
+    TurboLagrange3Of4::verify_degree2(mac_key)?;
+    let mut bank = TurboBeaverBank::new(0, 0, 1);
+    let tr = bank.pop_triple()?;
+    let mut r_blind = random_nonzero_share4();
+    let mut prod = mpc_mul_triple_3_of_4_ctr(b"MAC_KEY_NZ", &r_blind, mac_key, tr)?;
+    let opened_prod = commit_then_reveal_share4(b"MAC_KEY_NZ_OPEN", &prod)?;
+    zeroize_share4_nofence(&mut r_blind);
+    zeroize_share4(&mut prod);
+    if ct_eq_u128(opened_prod, 0) {
+        return Err(ObliviousShuffleError::InvalidParameters(
+            "mac_key reconstructs to zero (invalid SPDZ MAC key)",
+        ));
+    }
+    Ok(())
+}
+
 /// Secret-shared global ledger state authenticated with information-theoretic SPDZ-IT MACs:
 /// `([bal_i], [T_i])` where `T_i = kappa * bal_i (mod PRIME_P)` under secret-shared `[kappa] in F_p^*`.
 ///
@@ -1304,25 +1328,7 @@ impl AuthenticatedLedgerState {
                 "invalid share vector lengths for AuthenticatedLedgerState",
             ));
         }
-        if mac_key == [0u128; 4] {
-            return Err(ObliviousShuffleError::InvalidParameters(
-                "mac_key cannot be all-zero",
-            ));
-        }
-        TurboLagrange3Of4::verify_degree2(&mac_key)?;
-        // Zero-leak non-zero check on shared `kappa`: open `[r * kappa]` for uniform non-zero `r`.
-        let mut bank = TurboBeaverBank::new(0, 0, 1);
-        let tr = bank.pop_triple()?;
-        let mut r_blind = random_nonzero_share4();
-        let mut prod = mpc_mul_triple_3_of_4_ctr(b"MAC_KEY_NZ", &r_blind, &mac_key, tr)?;
-        let opened_prod = commit_then_reveal_share4(b"MAC_KEY_NZ_OPEN", &prod)?;
-        zeroize_share4_nofence(&mut r_blind);
-        zeroize_share4(&mut prod);
-        if ct_eq_u128(opened_prod, 0) {
-            return Err(ObliviousShuffleError::InvalidParameters(
-                "mac_key reconstructs to zero (invalid SPDZ MAC key)",
-            ));
-        }
+        verify_nonzero_mac_key_share4(&mac_key)?;
         for i in 0..n {
             TurboLagrange3Of4::verify_degree2(&balances[i])?;
             TurboLagrange3Of4::verify_degree2(&mac_tags[i])?;
@@ -1422,12 +1428,7 @@ pub fn verify_spdz_mac_rlc(
             "RLC challenge gamma must be in [1, PRIME_P)",
         ));
     }
-    if *mac_key == [0u128; 4] {
-        return Err(ObliviousShuffleError::InvalidParameters(
-            "mac_key cannot be all-zero",
-        ));
-    }
-    TurboLagrange3Of4::verify_degree2(mac_key)?;
+    verify_nonzero_mac_key_share4(mac_key)?;
     for i in 0..balances.len() {
         TurboLagrange3Of4::verify_degree2(&balances[i])?;
         TurboLagrange3Of4::verify_degree2(&mac_tags[i])?;
@@ -1607,8 +1608,9 @@ impl ObliviousEpochMixer {
         for i in 0..n {
             let mut d0 = share4_sub(&balances[i], &a0[i]);
             let mut d1 = share4_sub(&tags[i], &a1[i]);
-            let m0 = TurboLagrange3Of4::reconstruct_and_verify(&d0)?;
-            let m1 = TurboLagrange3Of4::reconstruct_and_verify(&d1)?;
+            // H-18: Enforce 2-phase commit-then-reveal opening to block rushing-validator forgery.
+            let m0 = commit_then_reveal_share4(b"HOP_MASK0_OPEN", &d0)?;
+            let m1 = commit_then_reveal_share4(b"HOP_MASK1_OPEN", &d1)?;
             zeroize_share4_nofence(&mut d0);
             zeroize_share4_nofence(&mut d1);
             masked0.push(m0);
@@ -1794,12 +1796,7 @@ impl ObliviousEpochMixer {
                 ));
             }
         }
-        if *mac_key == [0u128; 4] {
-            return Err(ObliviousShuffleError::InvalidParameters(
-                "mac_key cannot be all-zero",
-            ));
-        }
-        TurboLagrange3Of4::verify_degree2(mac_key)?;
+        verify_nonzero_mac_key_share4(mac_key)?;
 
         let mac_triple = bank.pop_triple()?;
         let blind_triple = bank.pop_triple()?;
@@ -2401,7 +2398,14 @@ impl FullThresholdAuthenticatedState {
         Ok(())
     }
 
-    /// Zero-leak SPDZ MAC & multiset conservation audit across ALL `N` shuffled slots (C-14).
+    /// Returns `true` if this state's SPDZ MAC key epoch has been permanently invalidated by a
+    /// MAC check abort (closing C-01).
+    #[inline]
+    pub fn is_tainted(&self) -> bool {
+        self.engine.is_tainted()
+    }
+
+    /// Zero-leak SPDZ MAC & multiset conservation audit across ALL `N` shuffled slots (C-14 / C-01).
     ///
     /// - Derives `effective_gamma` via internal post-input commit-then-reveal `joint_coin_flip`
     ///   (never trusting caller-supplied `gamma` alone).
@@ -2409,11 +2413,15 @@ impl FullThresholdAuthenticatedState {
     ///   leaks 0 bits while verifying every SPDZ MAC under additive `alpha = sum alpha_i`.
     /// - Proves exact multiset bijection conservation against the initial balances (catching any
     ///   slot cloning / `N`x inflation!).
+    /// - Fails closed permanently after any MAC check abort (`is_tainted() == true`).
     pub fn verify_all_slots_spdz_mac(
         &self,
         session_id: u64,
         gamma: u128,
     ) -> Result<(), ObliviousShuffleError> {
+        if self.engine.is_tainted() {
+            return Err(ObliviousShuffleError::SpdzMacCheckFailed);
+        }
         if gamma == 0 || gamma >= PRIME_P {
             return Err(ObliviousShuffleError::InvalidParameters(
                 "RLC challenge gamma must be in [1, PRIME_P)",

@@ -798,6 +798,15 @@ impl ConfidentialDarkPoolAmm {
         req: &ConfidentialSwapRequest,
         pool: &mut BeaverPool,
     ) -> Result<(), MpcDefiError> {
+        // H-19: Strictly verify BeaverPool committee & threshold match this AMM before consuming triples!
+        if pool.threshold() != self.cache.threshold()
+            || pool.num_validators() != self.cache.num_validators()
+        {
+            return Err(MpcDefiError::InvalidParameters(
+                "BeaverPool threshold or committee size mismatch with AMM LagrangeCache",
+            ));
+        }
+
         let w = self.bit_width;
         let surplus_w = self.surplus_bit_width();
 
@@ -1242,6 +1251,14 @@ impl ConfidentialSealedBidAuction {
         if self.settled {
             return Err(MpcDefiError::AuctionAlreadySettled);
         }
+        // H-19: Strictly verify BeaverPool committee & threshold match this auction!
+        if pool.threshold() != self.cache.threshold()
+            || pool.num_validators() != self.cache.num_validators()
+        {
+            return Err(MpcDefiError::InvalidParameters(
+                "BeaverPool threshold or committee size mismatch with auction LagrangeCache",
+            ));
+        }
         if self.seen_bidders.contains(&bid.bidder_id) {
             return Err(MpcDefiError::DuplicateBidder {
                 bidder_id: bid.bidder_id,
@@ -1300,6 +1317,14 @@ impl ConfidentialSealedBidAuction {
     ) -> Result<AuctionSettlement, MpcDefiError> {
         if self.settled {
             return Err(MpcDefiError::AuctionAlreadySettled);
+        }
+        // H-19: Strictly verify BeaverPool committee & threshold match this auction!
+        if pool.threshold() != self.cache.threshold()
+            || pool.num_validators() != self.cache.num_validators()
+        {
+            return Err(MpcDefiError::InvalidParameters(
+                "BeaverPool threshold or committee size mismatch with auction LagrangeCache",
+            ));
         }
         let num_bidders = self.bids.len();
         if num_bidders == 0 {
@@ -1670,6 +1695,14 @@ impl ConfidentialBallotBox {
         ballot: &ConfidentialBallot,
         pool: &mut BeaverPool,
     ) -> Result<(), MpcDefiError> {
+        // H-19: Strictly verify BeaverPool committee & threshold match this ballot box!
+        if pool.threshold() != self.cache.threshold()
+            || pool.num_validators() != self.cache.num_validators()
+        {
+            return Err(MpcDefiError::InvalidParameters(
+                "BeaverPool threshold or committee size mismatch with ballot box LagrangeCache",
+            ));
+        }
         if self.seen_voters.contains(&ballot.voter_id) {
             return Err(MpcDefiError::DuplicateVoter {
                 voter_id: ballot.voter_id,
@@ -2325,5 +2358,56 @@ mod tests {
                 quorum_met: true,
             }
         );
+    }
+
+    #[test]
+    fn test_r5_h19_beaver_pool_threshold_mismatch_rejected_across_all_defi_contracts() {
+        // Under-threshold (2, 4) BeaverPool MUST be rejected by (3, 4) AMM, Auction, and BallotBox
+        // BEFORE consuming any triples!
+        let mut low_t_pool = BeaverPool::new(2, 4, 64).unwrap();
+        let initial_len = low_t_pool.len();
+
+        let mut amm = ConfidentialDarkPoolAmm::new_default(1_000_000, 2_000_000).unwrap();
+        let (swap_req, _) = ConfidentialSwapRequest::build_honest(
+            1_000_000,
+            2_000_000,
+            0,
+            50_000,
+            90_000,
+            amm.fee_bps(),
+            amm.bit_width(),
+            amm.cache().threshold(),
+            amm.cache().num_validators(),
+        )
+        .unwrap();
+        assert!(matches!(
+            amm.execute_swap(&swap_req, &mut low_t_pool),
+            Err(MpcDefiError::InvalidParameters(_))
+        ));
+        assert_eq!(low_t_pool.len(), initial_len);
+
+        let mut auction =
+            ConfidentialSealedBidAuction::new_default(AuctionMode::VickreySecondPrice).unwrap();
+        let bid1 = ConfidentialBid::build_honest(1, 500, auction.bit_width(), 3, 4).unwrap();
+        assert!(matches!(
+            auction.submit_bid(bid1, &mut low_t_pool),
+            Err(MpcDefiError::InvalidParameters(_))
+        ));
+        // Submit with valid (3, 4) pool, then try settling with (2, 4) pool -> rejected!
+        let mut ok_pool = BeaverPool::new_3_of_4(64);
+        let bid2 = ConfidentialBid::build_honest(1, 500, auction.bit_width(), 3, 4).unwrap();
+        auction.submit_bid(bid2, &mut ok_pool).unwrap();
+        assert!(matches!(
+            auction.settle(&mut low_t_pool),
+            Err(MpcDefiError::InvalidParameters(_))
+        ));
+
+        let mut bbox = ConfidentialBallotBox::new_default(4, 1).unwrap();
+        let ballot = ConfidentialBallot::build_honest(1, 0, 4, 3, 4).unwrap();
+        assert!(matches!(
+            bbox.cast_ballot(&ballot, &mut low_t_pool),
+            Err(MpcDefiError::InvalidParameters(_))
+        ));
+        assert_eq!(low_t_pool.len(), initial_len);
     }
 }

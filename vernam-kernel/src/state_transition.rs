@@ -10,7 +10,7 @@
 //! 5. Shielded withdrawals can NEVER exceed `shielded_pool_locked`.
 //! 6. Every spent OTS leaf index is permanently burned in a monotonic nullifier bitmap.
 
-use crate::supply::{SupplyError, SupplyLedger, epoch_reward, max_cumulative_supply_at_epoch};
+use crate::supply::{MAX_SUPPLY, SupplyError, SupplyLedger, epoch_reward, max_cumulative_supply_at_epoch};
 
 /// Errors returned by deterministic kernel state-transition checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,8 +74,15 @@ impl ShieldedPoolLedger {
         }
     }
 
-    /// Verify every global supply and cross-lane conservation invariant.
+    /// Verify every global supply, cumulative supply ceiling, and cross-lane conservation invariant.
     pub const fn check_full_conservation(&self) -> Result<(), StateTransitionError> {
+        let cap = match self.last_minted_epoch {
+            Some(ep) => max_cumulative_supply_at_epoch(ep),
+            None => MAX_SUPPLY,
+        };
+        if self.supply.total_minted > cap {
+            return Err(StateTransitionError::Supply(SupplyError::SupplyCapExceeded));
+        }
         if let Err(e) = self.supply.check_invariants() {
             return Err(StateTransitionError::Supply(e));
         }
@@ -435,19 +442,29 @@ mod tests {
         assert_eq!(minted, TAIL_EMISSION_FLOOR);
         assert_eq!(ledger.supply.total_minted, MAX_SUPPLY + TAIL_EMISSION_FLOOR);
 
-        // If total_minted is already at max_cumulative_supply_at_epoch(e), minting fails closed.
-        let ep = SMOOTH_TAIL_REACHED_EPOCH + 1;
-        let cap = max_cumulative_supply_at_epoch(ep);
-        let at_cap = SupplyLedger {
-            total_minted: cap,
-            circulating_supply: cap,
+        // M-17 regression: from_parts and check_full_conservation enforce cumulative supply ceiling.
+        let overflow_supply = SupplyLedger {
+            total_minted: u64::MAX,
+            circulating_supply: u64::MAX,
             total_burned: 0,
             total_bonded: 0,
-            liquid_supply: cap,
+            liquid_supply: u64::MAX,
         };
-        let mut capped_ledger = ShieldedPoolLedger::from_parts(at_cap, 0, cap, Some(ep - 1)).unwrap();
         assert_eq!(
-            capped_ledger.mint_epoch_checked(ep, TAIL_EMISSION_FLOOR),
+            ShieldedPoolLedger::from_parts(overflow_supply, 0, u64::MAX, None),
+            Err(StateTransitionError::Supply(SupplyError::SupplyCapExceeded))
+        );
+        assert_eq!(
+            ShieldedPoolLedger::from_parts(overflow_supply, 0, u64::MAX, Some(0)),
+            Err(StateTransitionError::Supply(SupplyError::SupplyCapExceeded))
+        );
+
+        // If total_minted at epoch 0 is already MAX_SUPPLY, minting full epoch 1 subsidy exceeds
+        // max_cumulative_supply_at_epoch(1) and fails closed.
+        let mut capped_ledger =
+            ShieldedPoolLedger::from_parts(base_supply, 0, MAX_SUPPLY, Some(0)).unwrap();
+        assert_eq!(
+            capped_ledger.mint_epoch_checked(1, epoch_reward(1)),
             Err(StateTransitionError::Supply(SupplyError::SupplyCapExceeded))
         );
     }

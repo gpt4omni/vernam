@@ -310,12 +310,12 @@ impl fmt::Display for VernamAddress {
 impl FromStr for VernamAddress {
     type Err = AddressError;
 
+    /// Parse a Mainnet Bech32m (`vrnm1...`) or 64-character hex address (closing M-18).
+    /// Rejects Testnet (`tvrnm1...`) addresses rather than silently discarding the network HRP,
+    /// and preserves exact Bech32m validation errors instead of masking them as `InvalidHex`.
+    /// For Testnet or explicit network selection, use [`VernamAddress::parse_for_network`].
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let trimmed = s.trim();
-        if let Ok((_, addr)) = Self::from_bech32m(trimmed) {
-            return Ok(addr);
-        }
-        Self::from_hex(trimmed)
+        Self::parse_for_network(s, Network::Mainnet)
     }
 }
 
@@ -330,17 +330,22 @@ pub enum AccountKey {
 }
 
 impl AccountKey {
-    /// Canonical 32-byte representation (for `Legacy(id)`, encodes `b"VRNM_LEGACY_U32\0" || id_be`).
-    pub fn to_canonical_bytes(&self) -> [u8; 32] {
+    /// Canonical 33-byte domain-separated representation (closing M-18: 1-byte variant tag
+    /// `0x01` for `Address` and `0x02` for `Legacy` prevents any cross-variant collision).
+    pub fn to_canonical_bytes(&self) -> [u8; 33] {
+        let mut out = [0u8; 33];
         match self {
-            Self::Address(a) => a.0,
+            Self::Address(a) => {
+                out[0] = 0x01;
+                out[1..33].copy_from_slice(&a.0);
+            }
             Self::Legacy(id) => {
-                let mut out = [0u8; 32];
-                out[0..16].copy_from_slice(b"VRNM_LEGACY_U32\0");
-                out[28..32].copy_from_slice(&id.to_be_bytes());
-                out
+                out[0] = 0x02;
+                out[1..17].copy_from_slice(b"VRNM_LEGACY_U32\0");
+                out[29..33].copy_from_slice(&id.to_be_bytes());
             }
         }
+        out
     }
 }
 
@@ -642,6 +647,32 @@ mod tests {
         assert_eq!(convert_bits(&[0x12], 8, 0, true), Err(AddressError::InvalidPadding));
         assert_eq!(convert_bits(&[0x12], 9, 5, true), Err(AddressError::InvalidPadding));
         assert_eq!(convert_bits(&[0x12], 5, 9, false), Err(AddressError::InvalidPadding));
-        assert!(convert_bits(&[0xAB, 0xCD], 8, 5, true).is_ok());
+        assert_eq!(convert_bits(&[0xAB, 0xCD], 8, 5, true).is_ok(), true);
+    }
+
+    #[test]
+    fn test_m18_account_key_domain_separation_and_from_str_network_check() {
+        // Craft a raw address with the legacy prefix bytes; domain tag MUST prevent collision.
+        let mut colliding_raw = [0u8; 32];
+        colliding_raw[0..16].copy_from_slice(b"VRNM_LEGACY_U32\0");
+        colliding_raw[28..32].copy_from_slice(&42u32.to_be_bytes());
+        let addr_key = AccountKey::Address(VernamAddress::from_bytes(colliding_raw));
+        let legacy_key = AccountKey::Legacy(42);
+        assert_ne!(addr_key.to_canonical_bytes(), legacy_key.to_canonical_bytes());
+        assert_eq!(addr_key.to_canonical_bytes()[0], 0x01);
+        assert_eq!(legacy_key.to_canonical_bytes()[0], 0x02);
+
+        // FromStr rejects testnet addresses instead of discarding the network HRP, and preserves
+        // Bech32m checksum/format errors rather than masking them as InvalidHex.
+        let addr = VernamAddress::from_bytes([0x55u8; 32]);
+        let test_s = addr.to_bech32m(Network::Testnet);
+        assert!(matches!(test_s.parse::<VernamAddress>(), Err(AddressError::UnknownHrp(_))));
+
+        let main_s = addr.to_bech32m(Network::Mainnet);
+        let mut bad_chk = main_s.clone().into_bytes();
+        let last = bad_chk.len() - 1;
+        bad_chk[last] = if bad_chk[last] == b'q' { b'p' } else { b'q' };
+        let bad_s = String::from_utf8(bad_chk).unwrap();
+        assert_eq!(bad_s.parse::<VernamAddress>(), Err(AddressError::InvalidChecksum));
     }
 }

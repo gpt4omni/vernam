@@ -548,10 +548,11 @@ impl OtsKeystoreWal {
         tx: &UnsignedTx,
         min_onchain_leaf: Option<u32>,
     ) -> Result<SignedTx, OtsError> {
-        // H-02: Never allow a MAC-authenticated HybridDual keystore to downgrade to OtsHash!
-        if self.auth_tier == AuthTier::HybridDual {
+        // H-02 / M-09: Never allow any non-OtsHash keystore (`ItUss` or `HybridDual`) to silently
+        // downgrade to standalone `OtsHash`!
+        if self.auth_tier != AuthTier::OtsHash {
             return Err(OtsError::AuthTierDowngrade {
-                required: AuthTier::HybridDual,
+                required: self.auth_tier,
                 provided: AuthTier::OtsHash,
             });
         }
@@ -679,6 +680,19 @@ impl OtsKeystoreWal {
         msg: &[u8],
         min_onchain_leaf: Option<u32>,
     ) -> Result<OtsSignature, OtsError> {
+        // M-09: Reject standalone OtsHash spend-domain signing on `ItUss` or `HybridDual` keystores
+        // so `sign_message_crash_safe_with_min_leaf` can never bypass the keystore's `auth_tier` pin!
+        if self.auth_tier != AuthTier::OtsHash
+            && matches!(
+                domain,
+                TxDomain::Express | TxDomain::Shielded | TxDomain::P2pTx
+            )
+        {
+            return Err(OtsError::AuthTierDowngrade {
+                required: self.auth_tier,
+                provided: AuthTier::OtsHash,
+            });
+        }
         // L-01: Enforce keystore network chain_id binding before burning any WOTS+ leaf.
         if chain_id != self.network.chain_id() {
             return Err(OtsError::ChainIdMismatch {

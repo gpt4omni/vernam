@@ -793,10 +793,13 @@ impl CapabilityBreachProof {
                 }
                 match self.breach_kind {
                     CapabilityBreachKind::RevokedCert => {
+                        // M-01: Match RevocationInclusion's strict causal boundary (`req.epoch > rev_ep`)
+                        // so an honest in-flight epoch-E spend that raced a same-epoch revocation
+                        // can NEVER be slashed!
                         commitment.revoked
                             && commitment
                                 .revoked_at_epoch
-                                .is_some_and(|rev_ep| req.epoch >= rev_ep)
+                                .is_some_and(|rev_ep| req.epoch > rev_ep)
                     }
                     CapabilityBreachKind::PerEpochCapExceeded => {
                         commitment.epoch_spent == self.observed_epoch_spent
@@ -1030,8 +1033,11 @@ impl CapabilityLedgerTracker {
         if rev.revocation_nonce != entry.cert.revocation_nonce {
             return Err(OtsError::InvalidSignature);
         }
-        // H-19: Never allow lowering or overwriting an already-recorded revocation epoch!
-        if entry.revoked_at_epoch.is_some() {
+        // M-01 / H-19: Permit strictly earlier emergency revocation (`current_epoch <= new_ep < prev_ep`),
+        // while still forbidding delaying, repeating, or backdating `< current_epoch`!
+        if let Some(prev_ep) = entry.revoked_at_epoch
+            && rev.effective_epoch >= prev_ep
+        {
             return Err(OtsError::InvalidSignature);
         }
         rev.verify(&entry.cert.owner_pubkey, self.chain_id)?;
@@ -1957,5 +1963,70 @@ mod tests {
                 state_auth_key: &real_key,
             },
         ));
+
+        // M-01 #1: Future-scheduled revocation (effective_epoch=100 at current_epoch=10) MUST NOT
+        // block an owner's emergency earlier revocation (effective_epoch=15 at current_epoch=12)!
+        let rev_future = CapabilityRevocation::sign(
+            &owner_tree,
+            &owner_seed,
+            2,
+            chain_id,
+            cert1.cert_id,
+            cert1.revocation_nonce,
+            100,
+        )
+        .unwrap();
+        tracker.apply_revocation(&rev_future, 10).unwrap();
+        let rev_urgent = CapabilityRevocation::sign(
+            &owner_tree,
+            &owner_seed,
+            3,
+            chain_id,
+            cert1.cert_id,
+            cert1.revocation_nonce,
+            15,
+        )
+        .unwrap();
+        tracker.apply_revocation(&rev_urgent, 12).unwrap();
+        // Trying to delay it back to 50 MUST still be rejected!
+        let rev_later = CapabilityRevocation::sign(
+            &owner_tree,
+            &owner_seed,
+            4,
+            chain_id,
+            cert1.cert_id,
+            cert1.revocation_nonce,
+            50,
+        )
+        .unwrap();
+        assert!(tracker.apply_revocation(&rev_later, 12).is_err());
+
+        // M-01 #2: AuthenticatedLedgerState boundary MUST be strict `req.epoch > rev_ep` so an
+        // in-flight spend at epoch 15 (same epoch as revocation) CANNOT be slashed!
+        let same_ep_req = wallet
+            .sign_spend(15, CAP_DOMAIN_EXPRESS, vendor, 50, [0x22u8; 32])
+            .unwrap();
+        let same_ep_commit = tracker
+            .sign_state_commitment(&same_ep_req, 15, &real_key)
+            .unwrap();
+        let same_ep_breach = CapabilityLedgerTracker::build_breach(
+            cert1.header,
+            &same_ep_req,
+            CapabilityBreachKind::RevokedCert,
+            0,
+            0,
+        );
+        assert!(
+            !same_ep_breach.verify_with_witness(
+                &cert1,
+                &same_ep_req,
+                chain_id,
+                CapabilityBreachWitness::AuthenticatedLedgerState {
+                    commitment: &same_ep_commit,
+                    state_auth_key: &real_key,
+                },
+            ),
+            "M-01: same-epoch spend racing revocation MUST NOT be slashable"
+        );
     }
 }
