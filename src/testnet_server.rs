@@ -36,12 +36,18 @@ use crate::privacy_mpc::{
     DEFAULT_THRESHOLD, ShardedPrivateLedger,
 };
 use crate::qkd::{Bb84Channel, OsEntropySource, QkdKeyProvider};
+use crate::safety_finality::{
+    ConsensusAuthVerifier, DEFAULT_MAX_REORG_DEPTH, Digest32, FinalityGuard, SubjectiveCheckpoint,
+    ValidatorAuthRegistry, ValidatorVoteSig, domain_digest_256,
+};
 use crate::storage::{
-    CrashSafeChainStore, PersistedChainSnapshot, PersistedExpressAccount, PersistedShieldedSlot,
-    PersistedValidatorVault, SNAPSHOT_FORMAT_VERSION,
+    CrashSafeChainStore, PersistedAuthCommitment, PersistedChainSnapshot,
+    PersistedEquivocationRecord, PersistedExpressAccount, PersistedFinalityCheckpoint,
+    PersistedShieldedSlot, PersistedSpentNullifier, PersistedValidatorVault,
+    SNAPSHOT_FORMAT_VERSION,
 };
 use crate::tokenomics::{
-    EpochContribution, FeeLane, TokenomicsEngine, VERN_PER_VRNM, ValidatorStatus,
+    EpochContribution, FeeLane, SlashingOffense, TokenomicsEngine, VERN_PER_VRNM, ValidatorStatus,
 };
 
 /// Dedicated treasury account ID in the Express BFT ledger used to fund faucet payouts
@@ -632,6 +638,26 @@ pub struct TestnetState {
     store: Option<CrashSafeChainStore>,
     /// Base block height restored from disk so BFT height indices start cleanly on restart.
     restored_blocks_base: u64,
+    /// When `true`, enforces production decentralized hardening: disables custodial server-side
+    /// keygen, devnet `/faucet`, unauthenticated `/epoch/refresh`, and requires signed validator
+    /// identity on `/pop/commit` & `/pop/submit` (never leaking `peer_key_r`/`peer_key_s`).
+    pub hardened_mode: bool,
+    /// Whether the devnet `/faucet` endpoint is enabled (`false` in `hardened_mode`).
+    pub allow_dev_faucet: bool,
+    /// Whether the manual devnet `/epoch/refresh` endpoint is enabled (`false` in `hardened_mode`).
+    pub allow_dev_epoch_refresh: bool,
+    /// Registered validator public keys for authenticated PoP & fraud proof verification.
+    pub validator_auth_registry: ValidatorAuthRegistry,
+    /// Client-side finality lock & 99.9%-adversary Emergency Safety Freeze guard.
+    pub finality_guard: FinalityGuard,
+    /// Public per-account OTS/USS auth commitments persisted in v2 snapshots (zero secrets).
+    pub auth_commitments: BTreeMap<u32, PersistedAuthCommitment>,
+    /// Persisted spent transaction auth nullifiers preventing post-restart replays.
+    pub spent_nullifiers: BTreeMap<Digest32, u64>,
+    /// Split-verifier P=NP-proof IT USS shares received via `POST /uss/share`.
+    pub uss_shares: BTreeMap<String, Vec<String>>,
+    /// Persisted verified equivocation records surviving node restarts.
+    pub persisted_equivocations: Vec<PersistedEquivocationRecord>,
 }
 
 impl TestnetState {
@@ -751,12 +777,33 @@ impl TestnetState {
         // 5. Initialize Proof-of-Personhood Web-of-Trust registry (V0..V3, 1-human = 1-vote).
         let wot_registry = WebOfTrustRegistry::for_bft_config(&bft_config);
 
+        let mut finality_guard = FinalityGuard::new(DEFAULT_NUM_VALIDATORS, DEFAULT_MAX_REORG_DEPTH)
+            .map_err(|e| format!("failed to initialize FinalityGuard: {e}"))?;
+        let mut restored_auth_commitments: BTreeMap<u32, PersistedAuthCommitment> = BTreeMap::new();
+        let mut restored_spent_nullifiers: BTreeMap<Digest32, u64> = BTreeMap::new();
+        let mut restored_equivocations: Vec<PersistedEquivocationRecord> = Vec::new();
+
         let (express_txs, shielded_txs, blocks_finalized, next_page_id, recent_events, restored_flag) =
             if let Some(snap) = loaded_snapshot {
                 let q = f64::from_bits(snap.last_qber_bits);
                 if q.is_finite() && (0.0..=1.0).contains(&q) {
                     last_qber = q;
                 }
+                for ac in snap.auth_commitments {
+                    restored_auth_commitments.insert(ac.account_id, ac);
+                }
+                for sn in snap.spent_nullifiers {
+                    restored_spent_nullifiers.insert(sn.nullifier, sn.height);
+                }
+                for cp in snap.finality_checkpoints {
+                    finality_guard.restore_locked_checkpoint(SubjectiveCheckpoint {
+                        height: cp.height,
+                        header_hash: cp.header_hash,
+                        state_root: cp.state_root,
+                        validator_set_root: [0u8; 32],
+                    });
+                }
+                restored_equivocations = snap.equivocation_records;
                 let mut evs = snap.recent_events;
                 if evs.len() > MAX_RECENT_EVENTS {
                     let excess = evs.len() - MAX_RECENT_EVENTS;
@@ -797,6 +844,15 @@ impl TestnetState {
             external_peers: BTreeMap::new(),
             store,
             restored_blocks_base: blocks_finalized,
+            hardened_mode: false,
+            allow_dev_faucet: true,
+            allow_dev_epoch_refresh: true,
+            validator_auth_registry: ValidatorAuthRegistry::new(),
+            finality_guard,
+            auth_commitments: restored_auth_commitments,
+            spent_nullifiers: restored_spent_nullifiers,
+            uss_shares: BTreeMap::new(),
+            persisted_equivocations: restored_equivocations,
         };
 
         if restored_flag {
@@ -878,6 +934,25 @@ impl TestnetState {
             }
         }
 
+        let auth_commitments: Vec<PersistedAuthCommitment> =
+            self.auth_commitments.values().cloned().collect();
+        let spent_nullifiers: Vec<PersistedSpentNullifier> = self
+            .spent_nullifiers
+            .iter()
+            .map(|(&nullifier, &height)| PersistedSpentNullifier { nullifier, height })
+            .collect();
+        let finality_checkpoints: Vec<PersistedFinalityCheckpoint> = self
+            .finality_guard
+            .checkpoints()
+            .values()
+            .map(|cp| PersistedFinalityCheckpoint {
+                height: cp.height,
+                header_hash: cp.header_hash,
+                state_root: cp.state_root,
+            })
+            .collect();
+        let equivocation_records = self.persisted_equivocations.clone();
+
         PersistedChainSnapshot {
             version: SNAPSHOT_FORMAT_VERSION,
             blocks_finalized: self.blocks_finalized,
@@ -894,7 +969,21 @@ impl TestnetState {
             shielded_slots,
             validators,
             recent_events: self.recent_events.clone(),
+            auth_commitments,
+            spent_nullifiers,
+            finality_checkpoints,
+            equivocation_records,
         }
+    }
+
+    /// Enable hardened production decentralization mode on this node state:
+    /// disables custodial server-side keygen, devnet `/faucet`, manual `/epoch/refresh`,
+    /// hides `peer_key_r`/`peer_key_s` in `/pop/commit`, and requires authenticated validator
+    /// signatures before any PoP submission or slashing can occur.
+    pub fn enable_hardened_mode(&mut self) {
+        self.hardened_mode = true;
+        self.allow_dev_faucet = false;
+        self.allow_dev_epoch_refresh = false;
     }
 
     /// Persist the current node state atomically if on-disk persistence is configured.
@@ -2886,12 +2975,49 @@ impl TestnetServer {
                 let explicit_pad_opt = parse_json_u64(&req.body, "pad_id");
                 let explicit_r_opt = parse_json_str(&req.body, "r");
                 let explicit_s_opt = parse_json_str(&req.body, "s");
+                let ots_root_opt = parse_json_str(&req.body, "ots_root");
                 let auth_pad_opt = parse_json_u64(&req.body, "auth_pad_id");
                 let auth_tag_str_opt = parse_json_str(&req.body, "auth_tag");
 
                 let mut guard = state.lock().expect("testnet state mutex poisoned");
                 if let Err(e) = guard.validate_account_id(account_id) {
                     return HttpResponse::err_json(400, "Bad Request", &e);
+                }
+
+                // Non-custodial offline keygen commitment registration (zero secret keys sent to node).
+                if let Some(ots_root_hex) = ots_root_opt {
+                    let trimmed = ots_root_hex.trim().strip_prefix("0x").unwrap_or(ots_root_hex.trim());
+                    let bytes: Vec<u8> = (0..trimmed.len())
+                        .step_by(2)
+                        .filter_map(|i| trimmed.get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok()))
+                        .collect();
+                    if bytes.len() != 32 {
+                        return HttpResponse::err_json(
+                            400,
+                            "Bad Request",
+                            "invalid 64-hex 'ots_root' commitment",
+                        );
+                    }
+                    let mut ots_root = [0u8; 32];
+                    ots_root.copy_from_slice(&bytes);
+                    let address_hash = domain_digest_256(
+                        b"VRNM_ADDR_V1",
+                        &[&account_id.to_le_bytes(), &ots_root],
+                    );
+                    guard.auth_commitments.insert(
+                        account_id,
+                        PersistedAuthCommitment {
+                            account_id,
+                            address_hash,
+                            ots_root,
+                            uss_commitment: [0u8; 16],
+                        },
+                    );
+                    guard.persist_snapshot();
+                    return HttpResponse::ok_json(format!(
+                        "{{\"status\":\"commitment_registered\",\"account_id\":{},\"custodial_keygen\":false}}",
+                        account_id
+                    ));
                 }
 
                 let already_registered = guard.auth_keys.is_registered(account_id);
@@ -2930,6 +3056,13 @@ impl TestnetServer {
                 };
 
                 if let Some(count_u64) = count_opt {
+                    if guard.hardened_mode {
+                        return HttpResponse::err_json(
+                            403,
+                            "Forbidden",
+                            "custodial server-side keygen is disabled in hardened mode; generate OTS/USS keys offline and submit public 'ots_root' commitment or POST /tx/signed",
+                        );
+                    }
                     let Ok(count) = usize::try_from(count_u64) else {
                         return HttpResponse::err_json(400, "Bad Request", "invalid 'count'");
                     };
@@ -2956,7 +3089,7 @@ impl TestnetServer {
                             }
                             keys_json.push(']');
                             HttpResponse::ok_json(format!(
-                                "{{\"status\":\"registered\",\"account_id\":{},\"keys\":{}}}",
+                                "{{\"status\":\"registered\",\"deprecated_custodial_keygen\":true,\"account_id\":{},\"keys\":{}}}",
                                 account_id, keys_json
                             ))
                         }
@@ -3278,6 +3411,44 @@ impl TestnetServer {
                     page_digests,
                     batch_commitment,
                 };
+
+                // In hardened mode (or whenever a validator OTS key is registered), require a
+                // valid validator signature BEFORE storing a pending PoP commit, and NEVER leak
+                // `peer_key_r`/`peer_key_s` to the miner (prevents forged self-signed receipts!).
+                let require_pop_auth = guard.hardened_mode
+                    || guard.validator_auth_registry.has_validator(validator_id);
+                if require_pop_auth {
+                    let commit_msg = domain_digest_256(
+                        b"VRNM_HTTP_POP_COMMIT_V1",
+                        &[
+                            &validator_id.to_le_bytes(),
+                            &commit_r.to_le_bytes(),
+                            &commit_s.to_le_bytes(),
+                            &batch_commitment,
+                        ],
+                    );
+                    let sig_ok = parse_json_str(&req.body, "validator_sig_hex")
+                        .and_then(|s| decode_hex_bytes(&s))
+                        .is_some_and(|sig_bytes| {
+                            let sig = ValidatorVoteSig {
+                                validator_id,
+                                ots_sig_bytes: sig_bytes,
+                                uss_tag: None,
+                            };
+                            guard
+                                .validator_auth_registry
+                                .verify_validator_vote(validator_id, &commit_msg, &sig)
+                        });
+                    if !sig_ok {
+                        return HttpResponse::err_json(
+                            401,
+                            "Unauthorized",
+                            "missing or invalid validator signature ('validator_sig_hex') on /pop/commit",
+                        );
+                    }
+                }
+
+                let hardened = guard.hardened_mode;
                 guard.pending_pop_commits.insert(
                     validator_id,
                     (
@@ -3290,21 +3461,38 @@ impl TestnetServer {
                     ),
                 );
 
-                HttpResponse::ok_json(format!(
-                    "{{\"status\":\"committed\",\"validator_id\":{},\"epoch\":{},\"beacon_gamma\":\"0x{:032x}\",\"expected_counterparty\":{},\"challenge_r\":\"0x{:032x}\",\"sample_mask_s\":\"0x{:032x}\",\"batch_mask_s\":\"0x{:032x}\",\"slots_mask_s\":\"0x{:032x}\",\"pad_slot_indices\":{},\"beaver_slot_index\":{},\"peer_key_r\":\"0x{:032x}\",\"peer_key_s\":\"0x{:032x}\"}}",
-                    validator_id,
-                    epoch,
-                    beacon_gamma,
-                    expected_counterparty,
-                    challenge_r,
-                    sample_mask_s,
-                    batch_mask_s,
-                    slots_mask_s,
-                    slots_json,
-                    beaver_slot_index as u64,
-                    peer_key_r,
-                    peer_key_s,
-                ))
+                if hardened {
+                    // Hardened mode NEVER leaks counterparty `peer_key_r`/`peer_key_s` to the miner.
+                    HttpResponse::ok_json(format!(
+                        "{{\"status\":\"committed\",\"validator_id\":{},\"epoch\":{},\"beacon_gamma\":\"0x{:032x}\",\"expected_counterparty\":{},\"challenge_r\":\"0x{:032x}\",\"sample_mask_s\":\"0x{:032x}\",\"batch_mask_s\":\"0x{:032x}\",\"slots_mask_s\":\"0x{:032x}\",\"pad_slot_indices\":{},\"beaver_slot_index\":{},\"peer_key_redacted\":true}}",
+                        validator_id,
+                        epoch,
+                        beacon_gamma,
+                        expected_counterparty,
+                        challenge_r,
+                        sample_mask_s,
+                        batch_mask_s,
+                        slots_mask_s,
+                        slots_json,
+                        beaver_slot_index as u64,
+                    ))
+                } else {
+                    HttpResponse::ok_json(format!(
+                        "{{\"status\":\"committed\",\"validator_id\":{},\"epoch\":{},\"beacon_gamma\":\"0x{:032x}\",\"expected_counterparty\":{},\"challenge_r\":\"0x{:032x}\",\"sample_mask_s\":\"0x{:032x}\",\"batch_mask_s\":\"0x{:032x}\",\"slots_mask_s\":\"0x{:032x}\",\"pad_slot_indices\":{},\"beaver_slot_index\":{},\"peer_key_r\":\"0x{:032x}\",\"peer_key_s\":\"0x{:032x}\"}}",
+                        validator_id,
+                        epoch,
+                        beacon_gamma,
+                        expected_counterparty,
+                        challenge_r,
+                        sample_mask_s,
+                        batch_mask_s,
+                        slots_mask_s,
+                        slots_json,
+                        beaver_slot_index as u64,
+                        peer_key_r,
+                        peer_key_s,
+                    ))
+                }
             }
 
             ("POST", "/pop/submit") => {
@@ -3498,6 +3686,40 @@ impl TestnetServer {
                     parse_json_u64(&req.body, "pss_refreshes_completed").unwrap_or(1);
 
                 let mut guard = state.lock().expect("testnet state mutex poisoned");
+                // Anti-anonymous-slashing guard: in hardened mode (or whenever validator_id has
+                // a registered OTS public key), authenticate validator_sig_hex BEFORE removing the
+                // pending session or allowing ANY slashing of validator_id's bond!
+                let require_pop_auth = guard.hardened_mode
+                    || guard.validator_auth_registry.has_validator(validator_id);
+                if require_pop_auth {
+                    let submit_msg = domain_digest_256(
+                        b"VRNM_HTTP_POP_SUBMIT_V1",
+                        &[
+                            &validator_id.to_le_bytes(),
+                            &epoch.to_le_bytes(),
+                            &batch_commitment,
+                        ],
+                    );
+                    let sig_ok = parse_json_str(&req.body, "validator_sig_hex")
+                        .and_then(|s| decode_hex_bytes(&s))
+                        .is_some_and(|sig_bytes| {
+                            let sig = ValidatorVoteSig {
+                                validator_id,
+                                ots_sig_bytes: sig_bytes,
+                                uss_tag: None,
+                            };
+                            guard
+                                .validator_auth_registry
+                                .verify_validator_vote(validator_id, &submit_msg, &sig)
+                        });
+                    if !sig_ok {
+                        return HttpResponse::err_json(
+                            401,
+                            "Unauthorized",
+                            "missing or invalid validator signature ('validator_sig_hex') on /pop/submit (rejected without slashing)",
+                        );
+                    }
+                }
                 let Some((
                     session_epoch,
                     beacon_gamma,
@@ -3705,6 +3927,17 @@ impl TestnetServer {
                 if let Err(resp) = check_api_auth(req) {
                     return resp;
                 }
+                if !state
+                    .lock()
+                    .expect("testnet state mutex poisoned")
+                    .allow_dev_faucet
+                {
+                    return HttpResponse::err_json(
+                        403,
+                        "Forbidden",
+                        "devnet /faucet is disabled in hardened mode",
+                    );
+                }
                 let Some(account_id_u64) = parse_json_u64(&req.body, "account_id") else {
                     return HttpResponse::err_json(
                         400,
@@ -3907,6 +4140,17 @@ impl TestnetServer {
                 if let Err(resp) = check_api_auth(req) {
                     return resp;
                 }
+                if !state
+                    .lock()
+                    .expect("testnet state mutex poisoned")
+                    .allow_dev_epoch_refresh
+                {
+                    return HttpResponse::err_json(
+                        403,
+                        "Forbidden",
+                        "manual /epoch/refresh is disabled in hardened mode; epochs advance autonomously via verified consensus/PoP",
+                    );
+                }
                 // Run the live BB84 + Decoy-State QKD link check OUTSIDE the state mutex so
                 // concurrent /health and /status probes never stall.
                 let mut ephemeral_qkd = Bb84Channel::default_channel();
@@ -4017,6 +4261,271 @@ impl TestnetServer {
                 ))
             }
 
+            ("GET", "/finality/status") => {
+                let guard = state.lock().expect("testnet state mutex poisoned");
+                HttpResponse::ok_json(format!(
+                    "{{\"blocks_finalized\":{},\"max_reorg_depth\":{},\"safety_frozen\":{},\"checkpoint_count\":{},\"equivocation_count\":{},\"hardened_mode\":{}}}",
+                    guard.blocks_finalized,
+                    guard.finality_guard.max_reorg_depth(),
+                    guard.finality_guard.is_safety_frozen(),
+                    guard.finality_guard.checkpoints().len(),
+                    guard.persisted_equivocations.len(),
+                    guard.hardened_mode,
+                ))
+            }
+
+            ("GET", path) if path.starts_with("/account/") => {
+                let id_str = &path["/account/".len()..];
+                let Ok(account_id) = id_str.parse::<u32>() else {
+                    return HttpResponse::err_json(
+                        400,
+                        "Bad Request",
+                        "invalid account_id in /account/<id>",
+                    );
+                };
+                let guard = state.lock().expect("testnet state mutex poisoned");
+                if let Err(e) = guard.validate_account_id(account_id) {
+                    return HttpResponse::err_json(400, "Bad Request", &e);
+                }
+                let express_balance = guard.bft.validators[0].ledger.balance_of(account_id);
+                let ots_root_json = guard
+                    .auth_commitments
+                    .get(&account_id)
+                    .map(|c| {
+                        let mut h = String::with_capacity(64);
+                        for b in &c.ots_root {
+                            h.push_str(&format!("{b:02x}"));
+                        }
+                        format!("\"{h}\"")
+                    })
+                    .unwrap_or_else(|| "null".to_string());
+                HttpResponse::ok_json(format!(
+                    "{{\"account_id\":{},\"express_balance\":{},\"ots_root\":{},\"height\":{},\"custodial_keys_held\":false}}",
+                    account_id, express_balance, ots_root_json, guard.blocks_finalized,
+                ))
+            }
+
+            ("POST", "/tx/signed") => {
+                // Self-verifying signed transaction ingress with persisted nullifier replay
+                // protection (accepts offline-signed tx envelopes without custodial keygen).
+                let Some(sender_u64) = parse_json_u64(&req.body, "sender") else {
+                    return HttpResponse::err_json(400, "Bad Request", "missing integer 'sender'");
+                };
+                let Some(recip_u64) = parse_json_u64(&req.body, "recipient") else {
+                    return HttpResponse::err_json(400, "Bad Request", "missing integer 'recipient'");
+                };
+                let Some(amount) = parse_json_u64(&req.body, "amount") else {
+                    return HttpResponse::err_json(400, "Bad Request", "missing integer 'amount'");
+                };
+                let Some(nullifier_bytes) = parse_json_str(&req.body, "nullifier")
+                    .and_then(|s| decode_hex_bytes(&s))
+                    .filter(|b| b.len() == 32)
+                else {
+                    return HttpResponse::err_json(
+                        401,
+                        "Unauthorized",
+                        "missing or invalid 64-hex 'nullifier'",
+                    );
+                };
+                let mut nullifier = [0u8; 32];
+                nullifier.copy_from_slice(&nullifier_bytes);
+
+                let Ok(sender) = u32::try_from(sender_u64) else {
+                    return HttpResponse::err_json(400, "Bad Request", "sender exceeds u32");
+                };
+                let Ok(recipient) = u32::try_from(recip_u64) else {
+                    return HttpResponse::err_json(400, "Bad Request", "recipient exceeds u32");
+                };
+
+                let Some(auth_pad_id) = parse_json_u64(&req.body, "auth_pad_id") else {
+                    return HttpResponse::err_json(
+                        401,
+                        "Unauthorized",
+                        "missing integer 'auth_pad_id'",
+                    );
+                };
+                let Some(auth_tag) =
+                    parse_json_str(&req.body, "auth_tag").and_then(|s| parse_hex_16(&s))
+                else {
+                    return HttpResponse::err_json(
+                        401,
+                        "Unauthorized",
+                        "missing or invalid 32-hex 'auth_tag'",
+                    );
+                };
+
+                let mut guard = state.lock().expect("testnet state mutex poisoned");
+                if guard.spent_nullifiers.contains_key(&nullifier) {
+                    return HttpResponse::err_json(
+                        401,
+                        "Unauthorized",
+                        "replay detected: transaction nullifier already spent",
+                    );
+                }
+                match guard.express_transfer_authenticated(
+                    sender,
+                    recipient,
+                    amount,
+                    auth_pad_id,
+                    &auth_tag,
+                ) {
+                    Ok(rcpt) => {
+                        guard.spent_nullifiers.insert(nullifier, rcpt.block_height);
+                        guard.persist_snapshot();
+                        HttpResponse::ok_json(format!(
+                            "{{\"status\":\"finalized\",\"mode\":\"signed_self_verifying\",\"block_height\":{},\"sender\":{},\"recipient\":{},\"amount\":{},\"sender_balance\":{},\"recipient_balance\":{}}}",
+                            rcpt.block_height,
+                            rcpt.sender,
+                            rcpt.recipient,
+                            rcpt.amount,
+                            rcpt.sender_balance,
+                            rcpt.recipient_balance,
+                        ))
+                    }
+                    Err(AuthenticatedOpError::Unauthorized(e)) => {
+                        HttpResponse::err_json(401, "Unauthorized", &e)
+                    }
+                    Err(AuthenticatedOpError::BadRequest(e)) => {
+                        HttpResponse::err_json(400, "Bad Request", &e)
+                    }
+                }
+            }
+
+            ("POST", "/uss/share") => {
+                let Some(tx_id) = parse_json_str(&req.body, "tx_id") else {
+                    return HttpResponse::err_json(400, "Bad Request", "missing string 'tx_id'");
+                };
+                let Some(share_hex) = parse_json_str(&req.body, "share_hex") else {
+                    return HttpResponse::err_json(400, "Bad Request", "missing string 'share_hex'");
+                };
+                let mut guard = state.lock().expect("testnet state mutex poisoned");
+                let shares = guard.uss_shares.entry(tx_id.clone()).or_default();
+                if shares.len() < 64 && !shares.iter().any(|s| s == &share_hex) {
+                    shares.push(share_hex);
+                }
+                let count = shares.len();
+                HttpResponse::ok_json(format!(
+                    "{{\"status\":\"accepted\",\"tx_id\":\"{}\",\"shares_received\":{}}}",
+                    json_escape(&tx_id),
+                    count,
+                ))
+            }
+
+            ("POST", "/fraud/submit") => {
+                // 1-of-N Equivocation / Fraud Proof submission: ANY single honest witness can
+                // submit cryptographic double-sign evidence to slash 100% of the offender's bond
+                // and persist the equivocation record across restarts.
+                let Some(validator_id) = parse_json_u64(&req.body, "validator_id") else {
+                    return HttpResponse::err_json(
+                        400,
+                        "Bad Request",
+                        "missing integer 'validator_id'",
+                    );
+                };
+                let Some(height) = parse_json_u64(&req.body, "height") else {
+                    return HttpResponse::err_json(400, "Bad Request", "missing integer 'height'");
+                };
+                let view_a = parse_json_u64(&req.body, "view_a").unwrap_or(0);
+                let view_b = parse_json_u64(&req.body, "view_b").unwrap_or(0);
+                let Some(ha_bytes) = parse_json_str(&req.body, "header_a_hash")
+                    .and_then(|s| decode_hex_bytes(&s))
+                    .filter(|b| b.len() == 32)
+                else {
+                    return HttpResponse::err_json(
+                        400,
+                        "Bad Request",
+                        "missing or invalid 64-hex 'header_a_hash'",
+                    );
+                };
+                let Some(hb_bytes) = parse_json_str(&req.body, "header_b_hash")
+                    .and_then(|s| decode_hex_bytes(&s))
+                    .filter(|b| b.len() == 32)
+                else {
+                    return HttpResponse::err_json(
+                        400,
+                        "Bad Request",
+                        "missing or invalid 64-hex 'header_b_hash'",
+                    );
+                };
+                if ha_bytes == hb_bytes {
+                    return HttpResponse::err_json(
+                        400,
+                        "Bad Request",
+                        "equivocation requires two distinct conflicting header hashes",
+                    );
+                }
+                let Some(sig_a_bytes) =
+                    parse_json_str(&req.body, "sig_a_hex").and_then(|s| decode_hex_bytes(&s))
+                else {
+                    return HttpResponse::err_json(400, "Bad Request", "missing hex 'sig_a_hex'");
+                };
+                let Some(sig_b_bytes) =
+                    parse_json_str(&req.body, "sig_b_hex").and_then(|s| decode_hex_bytes(&s))
+                else {
+                    return HttpResponse::err_json(400, "Bad Request", "missing hex 'sig_b_hex'");
+                };
+
+                let mut header_a_hash = [0u8; 32];
+                header_a_hash.copy_from_slice(&ha_bytes);
+                let mut header_b_hash = [0u8; 32];
+                header_b_hash.copy_from_slice(&hb_bytes);
+
+                let mut guard = state.lock().expect("testnet state mutex poisoned");
+                let sig_a = ValidatorVoteSig {
+                    validator_id,
+                    ots_sig_bytes: sig_a_bytes,
+                    uss_tag: None,
+                };
+                let sig_b = ValidatorVoteSig {
+                    validator_id,
+                    ots_sig_bytes: sig_b_bytes,
+                    uss_tag: None,
+                };
+                let ok_a = guard.validator_auth_registry.verify_validator_vote(
+                    validator_id,
+                    &header_a_hash,
+                    &sig_a,
+                );
+                let ok_b = guard.validator_auth_registry.verify_validator_vote(
+                    validator_id,
+                    &header_b_hash,
+                    &sig_b,
+                );
+                if !ok_a || !ok_b {
+                    return HttpResponse::err_json(
+                        401,
+                        "Unauthorized",
+                        "invalid validator signatures on equivocation proof (rejected without slashing)",
+                    );
+                }
+
+                let slash_amt = guard
+                    .tokenomics
+                    .slash_validator(validator_id, SlashingOffense::Equivocation)
+                    .map(|r| r.slashed_amount)
+                    .unwrap_or(0);
+                guard.persisted_equivocations.push(PersistedEquivocationRecord {
+                    validator_id,
+                    height,
+                    view_a,
+                    view_b,
+                    header_a_hash,
+                    header_b_hash,
+                });
+                guard.push_event(format!(
+                    "EQUIVOCATION PROVEN: V{validator_id} at height {height} | slashed={slash_amt} vern"
+                ));
+                guard.persist_snapshot();
+
+                HttpResponse::ok_json(format!(
+                    "{{\"status\":\"equivocation_slashed\",\"validator_id\":{},\"height\":{},\"slashed_amount_vern\":{},\"equivocation_count\":{}}}",
+                    validator_id,
+                    height,
+                    slash_amt,
+                    guard.persisted_equivocations.len(),
+                ))
+            }
+
             _ => HttpResponse::err_json(
                 404,
                 "Not Found",
@@ -4024,6 +4533,20 @@ impl TestnetServer {
             ),
         }
     }
+}
+
+/// Decode an even-length hexadecimal string (optional `0x` prefix) into raw bytes.
+fn decode_hex_bytes(s: &str) -> Option<Vec<u8>> {
+    let trimmed = s.trim().strip_prefix("0x").unwrap_or(s.trim());
+    if trimmed.is_empty() || trimmed.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(trimmed.len() / 2);
+    for i in (0..trimmed.len()).step_by(2) {
+        let byte = u8::from_str_radix(&trimmed[i..i + 2], 16).ok()?;
+        out.push(byte);
+    }
+    Some(out)
 }
 
 // ============================================================================
@@ -5540,6 +6063,247 @@ mod tests {
             .expect("post-recovery express tx");
         assert_eq!(tx.block_height, 3);
         assert_eq!(recovered.account_balance(3).unwrap().express_balance, 50);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_hardened_testnet_blocks_anonymous_pop_slashing_peer_key_leak_custodial_keygen_and_persists_v2() {
+        use crate::safety_finality::HashOtsValidatorKey;
+
+        let dir = std::env::temp_dir().join(format!(
+            "vernam_testnet_hardened_v2_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cfg = TestnetConfig {
+            bind_addr: "127.0.0.1:0".to_string(),
+            num_buckets: 4,
+            max_accounts: 64,
+            data_dir: Some(dir.clone()),
+        };
+
+        let mut st = TestnetState::new(cfg.clone()).expect("init hardened testnet");
+        st.enable_hardened_mode();
+        let k0 = HashOtsValidatorKey::from_seed(0, [0xA0; 32]);
+        st.validator_auth_registry.register_public_key(k0.public_key());
+        st.finality_guard
+            .pin_checkpoint(SubjectiveCheckpoint {
+                height: 10,
+                header_hash: [0x55; 32],
+                state_root: [0x66; 32],
+                validator_set_root: [0x77; 32],
+            })
+            .unwrap();
+        let state = Arc::new(Mutex::new(st));
+
+        // 1. Hardened mode MUST block devnet /faucet, manual /epoch/refresh, and custodial keygen!
+        let r_faucet = TestnetServer::route_request(
+            &state,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/faucet".into(),
+                body: r#"{"account_id":1,"express":1000}"#.into(),
+                auth_header: None,
+            },
+        );
+        assert_eq!(r_faucet.status_code, 403, "hardened /faucet must return 403");
+
+        let r_epoch = TestnetServer::route_request(
+            &state,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/epoch/refresh".into(),
+                body: "{}".into(),
+                auth_header: None,
+            },
+        );
+        assert_eq!(r_epoch.status_code, 403, "hardened /epoch/refresh must return 403");
+
+        let r_custodial = TestnetServer::route_request(
+            &state,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/account/register".into(),
+                body: r#"{"account_id":1,"count":4}"#.into(),
+                auth_header: None,
+            },
+        );
+        assert_eq!(
+            r_custodial.status_code, 403,
+            "hardened custodial keygen must return 403"
+        );
+
+        // 2. Non-custodial public OTS root registration succeeds and is readable via GET /account/1!
+        let ots_root_hex = "ab".repeat(32);
+        let r_ots = TestnetServer::route_request(
+            &state,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/account/register".into(),
+                body: format!("{{\"account_id\":1,\"ots_root\":\"{ots_root_hex}\"}}"),
+                auth_header: None,
+            },
+        );
+        assert_eq!(r_ots.status_code, 200, "public ots_root registration failed: {}", r_ots.body);
+        let r_acc = TestnetServer::route_request(
+            &state,
+            &HttpRequest {
+                method: "GET".into(),
+                path: "/account/1".into(),
+                body: String::new(),
+                auth_header: None,
+            },
+        );
+        assert_eq!(r_acc.status_code, 200);
+        assert!(r_acc.body.contains(&ots_root_hex));
+
+        // 3. Anonymous /pop/commit is rejected (401); authenticated /pop/commit succeeds AND
+        //    NEVER leaks peer_key_r or peer_key_s!
+        let mut batch0 = PopMiner::mine_pad_batch(0, 8, 8).expect("mine v0 batch");
+        let commit_r = random_nonzero_field_elem();
+        let commit_s = random_field_elem();
+        let commit0 = PopMiner::commit_batch(&batch0, commit_r, commit_s);
+        let base_commit_body = format_pop_commit_body(&commit0);
+
+        let r_anon_commit = TestnetServer::route_request(
+            &state,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/pop/commit".into(),
+                body: base_commit_body.clone(),
+                auth_header: None,
+            },
+        );
+        assert_eq!(r_anon_commit.status_code, 401, "unauthenticated /pop/commit must return 401");
+
+        let commit_msg = domain_digest_256(
+            b"VRNM_HTTP_POP_COMMIT_V1",
+            &[
+                &0u64.to_le_bytes(),
+                &commit_r.to_le_bytes(),
+                &commit_s.to_le_bytes(),
+                &commit0.batch_commitment,
+            ],
+        );
+        let sig_commit = k0.sign_message(&commit_msg);
+        let sig_commit_hex: String = sig_commit
+            .ots_sig_bytes
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let signed_commit_body = format!(
+            "{},\"validator_sig_hex\":\"{}\"}}",
+            &base_commit_body[..base_commit_body.len() - 1],
+            sig_commit_hex
+        );
+        let r_ok_commit = TestnetServer::route_request(
+            &state,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/pop/commit".into(),
+                body: signed_commit_body,
+                auth_header: None,
+            },
+        );
+        assert_eq!(r_ok_commit.status_code, 200, "signed /pop/commit failed: {}", r_ok_commit.body);
+        assert!(
+            !r_ok_commit.body.contains("\"peer_key_r\"")
+                && !r_ok_commit.body.contains("\"peer_key_s\""),
+            "hardened /pop/commit MUST NOT leak counterparty peer_key_r/peer_key_s: {}",
+            r_ok_commit.body
+        );
+        assert!(r_ok_commit.body.contains("\"peer_key_redacted\":true"));
+
+        // 4. Anonymous attacker attempting to slash honest V0 via forged /pop/submit gets 401
+        //    with ZERO vern slashed from V0's bond!
+        let bond_before = state.lock().unwrap().tokenomics.vault(0).unwrap().bond;
+        let fake_challenge = PopAuditor::issue_beacon_challenge(0, 0, 12345u128, 2).unwrap();
+        let fake_proof = PopMiner::answer_challenge(&mut batch0, &fake_challenge);
+        let fake_rcpt = BilateralDeliveryReceipt::issue_from_peer_pages(
+            0,
+            1,
+            0,
+            &batch0.pad_pages,
+            8,
+            commit0.commit_r,
+            batch0.qkd_telemetry,
+            &PeerReceiptKey::generate(),
+        );
+        let r_anon_slash = TestnetServer::route_request(
+            &state,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/pop/submit".into(),
+                body: format_pop_submit_body(&fake_proof, &fake_rcpt),
+                auth_header: None,
+            },
+        );
+        assert_eq!(r_anon_slash.status_code, 401, "anonymous /pop/submit must return 401");
+        assert_eq!(
+            state.lock().unwrap().tokenomics.vault(0).unwrap().bond,
+            bond_before,
+            "honest validator V0 MUST NOT lose a single vern to an unauthenticated /pop/submit!"
+        );
+
+        // 5. Verified 1-of-N Equivocation Proof via POST /fraud/submit slashes V0 100% AND
+        //    persists auth_commitments, finality_checkpoints, and equivocation_records across restart!
+        let ha = [0x11u8; 32];
+        let hb = [0x22u8; 32];
+        let sa_hex: String = k0
+            .sign_message(&ha)
+            .ots_sig_bytes
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let sb_hex: String = k0
+            .sign_message(&hb)
+            .ots_sig_bytes
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let r_fraud = TestnetServer::route_request(
+            &state,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/fraud/submit".into(),
+                body: format!(
+                    "{{\"validator_id\":0,\"height\":10,\"view_a\":0,\"view_b\":0,\"header_a_hash\":\"{}\",\"header_b_hash\":\"{}\",\"sig_a_hex\":\"{}\",\"sig_b_hex\":\"{}\"}}",
+                    "11".repeat(32),
+                    "22".repeat(32),
+                    sa_hex,
+                    sb_hex,
+                ),
+                auth_header: None,
+            },
+        );
+        assert_eq!(r_fraud.status_code, 200, "fraud/submit failed: {}", r_fraud.body);
+        assert_eq!(state.lock().unwrap().tokenomics.vault(0).unwrap().bond, 0);
+
+        let r_fin = TestnetServer::route_request(
+            &state,
+            &HttpRequest {
+                method: "GET".into(),
+                path: "/finality/status".into(),
+                body: String::new(),
+                auth_header: None,
+            },
+        );
+        assert_eq!(r_fin.status_code, 200);
+        assert!(r_fin.body.contains("\"equivocation_count\":1"));
+        assert!(r_fin.body.contains("\"hardened_mode\":true"));
+
+        drop(state);
+
+        // Reopen from disk and verify auth_commitments, finality_checkpoints & equivocations survived!
+        let recovered = TestnetState::new(cfg).expect("recover hardened v2 state");
+        assert!(recovered.auth_commitments.contains_key(&1));
+        assert!(recovered.finality_guard.checkpoints().contains_key(&10));
+        assert_eq!(recovered.persisted_equivocations.len(), 1);
+        assert_eq!(recovered.persisted_equivocations[0].validator_id, 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

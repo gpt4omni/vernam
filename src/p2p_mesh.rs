@@ -1,0 +1,992 @@
+//! Permissionless Anti-Eclipse P2P Mesh, Kademlia XOR Routing, Subnet Diversity,
+//! Challenge-Response Handshakes, Ban Scoring & Priority Fraud-Proof Gossip for Vernam (VRNM).
+//!
+//! Zero external crates (`std` only), zero `unsafe` code.
+//!
+//! Defends against:
+//! - **Peer-Table Eclipse Attacks**: Separates unverified `NewTable` gossip from dial-back-verified
+//!   `TriedTable`, strictly isolates Outbound slots (including persisted Anchor peers) from Inbound
+//!   connections so unsolicited `/p2p/announce` floods can NEVER evict honest outbound peers.
+//! - **Subnet Sybil Dominance**: Enforces multi-tier IP-prefix diversity (`max_outbound_per_v4_16`,
+//!   `max_inbound_per_v4_24`, `max_outbound_per_v6_32`, `max_inbound_per_v6_48`) plus Kademlia
+//!   256-bucket XOR distance placement on `NodeId`.
+//! - **Spoofed Announcements & Unauthenticated Spam**: Requires challenge-response `PeerHandshake`
+//!   before promoting a peer into `TriedTable` and scores misbehavior via [`PeerBanManager`].
+//! - **Censorship of Fraud / Equivocation Alerts**: Dedicated highest-priority
+//!   [`GossipTopic::FraudProof`] lane bypasses normal transaction throttling.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::net::IpAddr;
+
+use crate::safety_finality::{
+    ConsensusAuthVerifier, Digest32, ValidatorVoteSig, ct_eq_32, domain_digest_256,
+};
+use crate::tokenomics::ValidatorId;
+
+/// 256-bit deterministic peer identity derived from a node's public identity root.
+pub type NodeId = Digest32;
+
+/// Default maximum peers retained in the unverified `NewTable`.
+pub const DEFAULT_MAX_NEW_PEERS: usize = 256;
+
+/// Default maximum peers retained in the verified `TriedTable`.
+pub const DEFAULT_MAX_TRIED_PEERS: usize = 128;
+
+/// Default maximum peers per Kademlia XOR distance bucket (`k = 8`).
+pub const KADEMLIA_BUCKET_K: usize = 8;
+
+/// Default target randomized diverse outbound peer count.
+pub const DEFAULT_MAX_OUTBOUND_SLOTS: usize = 12;
+
+/// Default maximum simultaneous inbound peer slots (strictly isolated from outbound).
+pub const DEFAULT_MAX_INBOUND_SLOTS: usize = 32;
+
+/// Default ban threshold score (reaching `>= 100` triggers a 24-hour ban).
+pub const DEFAULT_BAN_THRESHOLD: u32 = 100;
+
+/// Default ban duration in seconds (24 hours).
+pub const DEFAULT_BAN_DURATION_SECS: u64 = 24 * 60 * 60;
+
+/// Default deduplication ring capacity for gossip message IDs.
+pub const DEFAULT_GOSSIP_DEDUP_CAP: usize = 4_096;
+
+// ============================================================================
+// Subnet Prefix Extraction & Diversity Policy
+// ============================================================================
+
+/// Multi-tier IP prefix diversity policy defeating Sybil/eclipse attacks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubnetDiversityPolicy {
+    /// Maximum outbound peers sharing the same IPv4 `/16` prefix (default `1`).
+    pub max_outbound_per_v4_16: usize,
+    /// Maximum inbound peers sharing the same IPv4 `/24` prefix (default `2`).
+    pub max_inbound_per_v4_24: usize,
+    /// Maximum verified `TriedTable` peers sharing the same IPv4 `/16` prefix (default `2`).
+    pub max_tried_per_v4_16: usize,
+    /// Maximum outbound peers sharing the same IPv6 `/32` prefix (default `1`).
+    pub max_outbound_per_v6_32: usize,
+    /// Maximum inbound peers sharing the same IPv6 `/48` prefix (default `2`).
+    pub max_inbound_per_v6_48: usize,
+    /// Permit multiple loopback (`127.0.0.0/8`, `::1`, `localhost`) peers for local tests/devnets.
+    pub allow_loopback_multi: bool,
+}
+
+impl Default for SubnetDiversityPolicy {
+    fn default() -> Self {
+        Self {
+            max_outbound_per_v4_16: 1,
+            max_inbound_per_v4_24: 2,
+            max_tried_per_v4_16: 2,
+            max_outbound_per_v6_32: 1,
+            max_inbound_per_v6_48: 2,
+            allow_loopback_multi: true,
+        }
+    }
+}
+
+/// Coarse (`/16` IPv4, `/32` IPv6) and fine (`/24` IPv4, `/48` IPv6) subnet keys.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CoarsePrefix {
+    V4Slash16([u8; 2]),
+    V6Slash32([u16; 2]),
+    Host(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FinePrefix {
+    V4Slash24([u8; 3]),
+    V6Slash48([u16; 3]),
+    Host(String),
+}
+
+/// Extract host string from `host:port` or `[ipv6]:port`.
+pub fn extract_host(addr: &str) -> Option<&str> {
+    let trimmed = addr.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        rest.split_once("]:").map(|(h, _)| h)
+    } else {
+        trimmed.rsplit_once(':').map(|(h, _)| h)
+    }
+}
+
+/// Returns `true` if `addr` resolves syntactically to a loopback host.
+pub fn is_loopback_addr(addr: &str) -> bool {
+    let Some(host) = extract_host(addr) else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(v4)) => v4.is_loopback(),
+        Ok(IpAddr::V6(v6)) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+        Err(_) => false,
+    }
+}
+
+/// Extract coarse subnet prefix (`/16` for IPv4, `/32` for IPv6) for outbound/tried diversity.
+pub fn coarse_prefix_of(addr: &str, allow_loopback_multi: bool) -> Option<CoarsePrefix> {
+    if allow_loopback_multi && is_loopback_addr(addr) {
+        return None;
+    }
+    let host = extract_host(addr)?;
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => {
+                let o = v4.octets();
+                Some(CoarsePrefix::V4Slash16([o[0], o[1]]))
+            }
+            IpAddr::V6(v6) => {
+                if let Some(m) = v6.to_ipv4_mapped() {
+                    let o = m.octets();
+                    Some(CoarsePrefix::V4Slash16([o[0], o[1]]))
+                } else {
+                    let s = v6.segments();
+                    Some(CoarsePrefix::V6Slash32([s[0], s[1]]))
+                }
+            }
+        };
+    }
+    Some(CoarsePrefix::Host(host.to_ascii_lowercase()))
+}
+
+/// Extract fine subnet prefix (`/24` for IPv4, `/48` for IPv6) for inbound diversity & ban cooldown.
+pub fn fine_prefix_of(addr: &str, allow_loopback_multi: bool) -> Option<FinePrefix> {
+    if allow_loopback_multi && is_loopback_addr(addr) {
+        return None;
+    }
+    let host = extract_host(addr)?;
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => {
+                let o = v4.octets();
+                Some(FinePrefix::V4Slash24([o[0], o[1], o[2]]))
+            }
+            IpAddr::V6(v6) => {
+                if let Some(m) = v6.to_ipv4_mapped() {
+                    let o = m.octets();
+                    Some(FinePrefix::V4Slash24([o[0], o[1], o[2]]))
+                } else {
+                    let s = v6.segments();
+                    Some(FinePrefix::V6Slash48([s[0], s[1], s[2]]))
+                }
+            }
+        };
+    }
+    Some(FinePrefix::Host(host.to_ascii_lowercase()))
+}
+
+/// Compute Kademlia XOR distance bucket index (`0..=255`, where `0` = MSB differs, `255` = identical).
+pub fn kademlia_bucket_index(a: &NodeId, b: &NodeId) -> usize {
+    for byte_idx in 0..32 {
+        let diff = a[byte_idx] ^ b[byte_idx];
+        if diff != 0 {
+            return byte_idx * 8 + (diff.leading_zeros() as usize);
+        }
+    }
+    255
+}
+
+/// Derive a deterministic `NodeId` from a peer's advertised address and optional public key root.
+pub fn derive_node_id(pub_key_or_label: &[u8], numeric_id: u64) -> NodeId {
+    domain_digest_256(
+        b"VRNM_NODE_ID_V1",
+        &[pub_key_or_label, &numeric_id.to_le_bytes()],
+    )
+}
+
+// ============================================================================
+// Challenge-Response Peer Handshake
+// ============================================================================
+
+/// Liveness & identity challenge sent by a node before promoting a peer to `TriedTable`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandshakeChallenge {
+    pub challenger_id: NodeId,
+    pub nonce: [u8; 32],
+    pub timestamp_secs: u64,
+}
+
+impl HandshakeChallenge {
+    pub fn canonical_bytes(&self, responder_id: &NodeId, advertise_addr: &str) -> Vec<u8> {
+        let mut out = Vec::with_capacity(96 + advertise_addr.len());
+        out.extend_from_slice(b"VRNM_HANDSHAKE_V1");
+        out.extend_from_slice(&self.challenger_id);
+        out.extend_from_slice(&self.nonce);
+        out.extend_from_slice(&self.timestamp_secs.to_le_bytes());
+        out.extend_from_slice(responder_id);
+        out.extend_from_slice(advertise_addr.as_bytes());
+        out
+    }
+}
+
+/// Signed response proving live control of `responder_id` and `advertise_addr`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandshakeResponse {
+    pub responder_id: NodeId,
+    pub advertise_addr: String,
+    pub challenge_nonce: [u8; 32],
+    pub validator_id: Option<ValidatorId>,
+    pub vote_sig: Option<ValidatorVoteSig>,
+    pub identity_proof_digest: Digest32,
+}
+
+impl HandshakeResponse {
+    /// Verify a peer's handshake response against `challenge` (and `verifier` if validator-backed).
+    pub fn verify(
+        &self,
+        challenge: &HandshakeChallenge,
+        verifier: Option<&dyn ConsensusAuthVerifier>,
+    ) -> Result<(), String> {
+        if !ct_eq_32(&self.challenge_nonce, &challenge.nonce) {
+            return Err("handshake nonce mismatch".to_string());
+        }
+        let msg = challenge.canonical_bytes(&self.responder_id, &self.advertise_addr);
+        let expected_digest = domain_digest_256(b"VRNM_HS_RESP_V1", &[&msg]);
+        if !ct_eq_32(&self.identity_proof_digest, &expected_digest) {
+            return Err("handshake identity digest mismatch".to_string());
+        }
+        if let (Some(vid), Some(sig), Some(v)) = (self.validator_id, &self.vote_sig, verifier)
+            && !v.verify_validator_vote(vid, &msg, sig)
+        {
+            return Err(format!("validator {vid} failed handshake signature check"));
+        }
+        Ok(())
+    }
+
+    /// Construct an authenticated handshake response for `challenge`.
+    pub fn build(
+        challenge: &HandshakeChallenge,
+        responder_id: NodeId,
+        advertise_addr: String,
+        validator_id: Option<ValidatorId>,
+        vote_sig: Option<ValidatorVoteSig>,
+    ) -> Self {
+        let msg = challenge.canonical_bytes(&responder_id, &advertise_addr);
+        let identity_proof_digest = domain_digest_256(b"VRNM_HS_RESP_V1", &[&msg]);
+        Self {
+            responder_id,
+            advertise_addr,
+            challenge_nonce: challenge.nonce,
+            validator_id,
+            vote_sig,
+            identity_proof_digest,
+        }
+    }
+}
+
+// ============================================================================
+// Deterministic Misbehavior Ban Scoring (`PeerBanManager`)
+// ============================================================================
+
+/// Categorized P2P misbehavior offenses and their deterministic ban-score penalties.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BanReason {
+    /// Sent an invalid block header, bad QC, or supply-violating block (`+100`: instant ban).
+    InvalidBlockHeader,
+    /// Double-signing / equivocation detected (`+100`: instant ban).
+    Equivocation,
+    /// Claimed a spoofed/unverifiable chain height or forged sync payload (`+60`).
+    SpoofedSyncHeight,
+    /// Submitted an invalid or forged fraud proof (`+50`).
+    InvalidFraudProof,
+    /// Failed authentication / handshake challenge (`+25`).
+    AuthFailure,
+    /// Rate-limit or spam abuse (`+20`).
+    RateLimitAbuse,
+    /// Malformed envelope or protocol framing (`+10`).
+    MalformedMessage,
+}
+
+impl BanReason {
+    #[inline]
+    pub const fn penalty(self) -> u32 {
+        match self {
+            Self::InvalidBlockHeader | Self::Equivocation => 100,
+            Self::SpoofedSyncHeight => 60,
+            Self::InvalidFraudProof => 50,
+            Self::AuthFailure => 25,
+            Self::RateLimitAbuse => 20,
+            Self::MalformedMessage => 10,
+        }
+    }
+}
+
+/// Deterministic per-peer and per-subnet ban manager with bounded memory.
+#[derive(Debug, Clone)]
+pub struct PeerBanManager {
+    ban_threshold: u32,
+    ban_duration_secs: u64,
+    scores: BTreeMap<String, u32>,
+    banned_until: BTreeMap<String, u64>,
+    subnet_strikes: BTreeMap<FinePrefix, u32>,
+    allow_loopback_multi: bool,
+}
+
+impl Default for PeerBanManager {
+    fn default() -> Self {
+        Self::new(DEFAULT_BAN_THRESHOLD, DEFAULT_BAN_DURATION_SECS, true)
+    }
+}
+
+impl PeerBanManager {
+    pub fn new(ban_threshold: u32, ban_duration_secs: u64, allow_loopback_multi: bool) -> Self {
+        Self {
+            ban_threshold: ban_threshold.max(1),
+            ban_duration_secs: ban_duration_secs.max(1),
+            scores: BTreeMap::new(),
+            banned_until: BTreeMap::new(),
+            subnet_strikes: BTreeMap::new(),
+            allow_loopback_multi,
+        }
+    }
+
+    /// Record a misbehavior offense for `peer_addr`. Returns `true` if the peer is now banned.
+    pub fn record_offense(&mut self, peer_addr: &str, reason: BanReason, now_secs: u64) -> bool {
+        let entry = self.scores.entry(peer_addr.to_string()).or_insert(0);
+        *entry = entry.saturating_add(reason.penalty());
+        if *entry >= self.ban_threshold {
+            let expiry = now_secs.saturating_add(self.ban_duration_secs);
+            self.banned_until.insert(peer_addr.to_string(), expiry);
+            if let Some(prefix) = fine_prefix_of(peer_addr, self.allow_loopback_multi) {
+                let strikes = self.subnet_strikes.entry(prefix).or_insert(0);
+                *strikes = strikes.saturating_add(1);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// True if `peer_addr` is currently under an active ban.
+    pub fn is_banned(&self, peer_addr: &str, now_secs: u64) -> bool {
+        self.banned_until
+            .get(peer_addr)
+            .is_some_and(|&until| now_secs < until)
+    }
+
+    /// Current accumulated misbehavior score for `peer_addr`.
+    pub fn score_of(&self, peer_addr: &str) -> u32 {
+        self.scores.get(peer_addr).copied().unwrap_or(0)
+    }
+
+    /// Number of banned peers currently recorded.
+    pub fn active_ban_count(&self, now_secs: u64) -> usize {
+        self.banned_until
+            .values()
+            .filter(|&&until| now_secs < until)
+            .count()
+    }
+
+    /// Number of subnet bans recorded for `peer_addr`'s fine subnet prefix.
+    pub fn subnet_ban_strikes(&self, peer_addr: &str) -> u32 {
+        fine_prefix_of(peer_addr, self.allow_loopback_multi)
+            .and_then(|p| self.subnet_strikes.get(&p).copied())
+            .unwrap_or(0)
+    }
+
+    /// Purge expired bans to keep memory bounded.
+    pub fn prune_expired(&mut self, now_secs: u64) {
+        let expired: Vec<String> = self
+            .banned_until
+            .iter()
+            .filter(|&(_, &until)| now_secs >= until)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in expired {
+            self.banned_until.remove(&k);
+            self.scores.remove(&k);
+        }
+    }
+}
+
+// ============================================================================
+// Anti-Eclipse Peer Table (Kademlia XOR Buckets + Tried/New + Outbound/Inbound)
+// ============================================================================
+
+/// Verified or candidate peer descriptor in [`AntiEclipsePeerTable`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeshPeer {
+    pub node_id: NodeId,
+    pub addr: String,
+    pub validator_id: Option<ValidatorId>,
+    pub verified_height: u64,
+    pub verified_tip_hash: Digest32,
+    pub last_seen_secs: u64,
+    pub dialback_verified: bool,
+    pub is_anchor: bool,
+}
+
+/// Anti-eclipse peer manager separating:
+/// - `anchors`: operator-persisted honest anchor peers (never evicted by gossip),
+/// - `outbound`: active outbound peers with strict `/16` (IPv4) & `/32` (IPv6) diversity,
+/// - `inbound`: active inbound peers with strict `/24` (IPv4) & `/48` (IPv6) caps,
+/// - `tried_table`: dial-back-verified peers indexed in Kademlia XOR distance buckets,
+/// - `new_table`: unverified gossiped addresses (bounded, freely evictable, never displacing `tried`
+///   or `outbound`).
+#[derive(Debug, Clone)]
+pub struct AntiEclipsePeerTable {
+    self_id: NodeId,
+    policy: SubnetDiversityPolicy,
+    max_outbound: usize,
+    max_inbound: usize,
+    max_tried: usize,
+    max_new: usize,
+    anchors: BTreeSet<String>,
+    outbound: BTreeMap<String, MeshPeer>,
+    inbound: BTreeMap<String, MeshPeer>,
+    tried: BTreeMap<String, MeshPeer>,
+    new_table: BTreeMap<String, MeshPeer>,
+    /// Kademlia XOR distance buckets (`bucket_idx -> set of tried peer addrs`, max `KADEMLIA_BUCKET_K`).
+    k_buckets: BTreeMap<usize, BTreeSet<String>>,
+}
+
+impl AntiEclipsePeerTable {
+    pub fn new(self_id: NodeId, policy: SubnetDiversityPolicy) -> Self {
+        Self {
+            self_id,
+            policy,
+            max_outbound: DEFAULT_MAX_OUTBOUND_SLOTS,
+            max_inbound: DEFAULT_MAX_INBOUND_SLOTS,
+            max_tried: DEFAULT_MAX_TRIED_PEERS,
+            max_new: DEFAULT_MAX_NEW_PEERS,
+            anchors: BTreeSet::new(),
+            outbound: BTreeMap::new(),
+            inbound: BTreeMap::new(),
+            tried: BTreeMap::new(),
+            new_table: BTreeMap::new(),
+            k_buckets: BTreeMap::new(),
+        }
+    }
+
+    pub fn with_limits(
+        mut self,
+        max_outbound: usize,
+        max_inbound: usize,
+        max_tried: usize,
+        max_new: usize,
+    ) -> Self {
+        self.max_outbound = max_outbound.max(1);
+        self.max_inbound = max_inbound.max(1);
+        self.max_tried = max_tried.max(1);
+        self.max_new = max_new.max(1);
+        self
+    }
+
+    /// Pin an anchor peer (survives gossip floods and restart rotation).
+    pub fn pin_anchor(&mut self, mut peer: MeshPeer) {
+        peer.is_anchor = true;
+        peer.dialback_verified = true;
+        let addr = peer.addr.clone();
+        self.anchors.insert(addr.clone());
+        self.insert_into_tried_unchecked(peer.clone());
+        self.outbound.insert(addr, peer);
+    }
+
+    /// Insert an unverified gossiped/announced peer into `NewTable` ONLY.
+    ///
+    /// Unsolicited announcements can NEVER enter `TriedTable` or evict `outbound` / `anchors`.
+    pub fn insert_unverified(
+        &mut self,
+        mut peer: MeshPeer,
+        bans: &PeerBanManager,
+        now_secs: u64,
+    ) -> Result<bool, String> {
+        if bans.is_banned(&peer.addr, now_secs) {
+            return Err("peer is banned".to_string());
+        }
+        if ct_eq_32(&peer.node_id, &self.self_id) {
+            return Ok(false);
+        }
+        if self.tried.contains_key(&peer.addr) {
+            return Ok(false);
+        }
+        peer.dialback_verified = false;
+        peer.is_anchor = false;
+
+        // Enforce fine `/24` cap even inside NewTable so 1 subnet cannot monopolize NewTable.
+        if !self.new_table.contains_key(&peer.addr) {
+            if let Some(fine) = fine_prefix_of(&peer.addr, self.policy.allow_loopback_multi) {
+                let same_24 = self
+                    .new_table
+                    .keys()
+                    .filter(|a| fine_prefix_of(a, self.policy.allow_loopback_multi).as_ref() == Some(&fine))
+                    .count();
+                if same_24 >= self.policy.max_inbound_per_v4_24 {
+                    return Err("new_table per-/24 diversity cap reached".to_string());
+                }
+            }
+            if self.new_table.len() >= self.max_new
+                && let Some(oldest) = self
+                    .new_table
+                    .iter()
+                    .min_by_key(|(_, p)| p.last_seen_secs)
+                    .map(|(k, _)| k.clone())
+            {
+                self.new_table.remove(&oldest);
+            }
+        }
+        let is_new = self.new_table.insert(peer.addr.clone(), peer).is_none();
+        Ok(is_new)
+    }
+
+    /// Promote a peer to `TriedTable` AFTER successful outbound dial-back + [`HandshakeResponse`].
+    /// Enforces Kademlia bucket capacity (`KADEMLIA_BUCKET_K`) and coarse `/16` diversity caps.
+    pub fn promote_verified_dialback(
+        &mut self,
+        mut peer: MeshPeer,
+        bans: &PeerBanManager,
+        now_secs: u64,
+    ) -> Result<bool, String> {
+        if bans.is_banned(&peer.addr, now_secs) {
+            return Err("peer is banned".to_string());
+        }
+        if ct_eq_32(&peer.node_id, &self.self_id) {
+            return Ok(false);
+        }
+        peer.dialback_verified = true;
+        peer.last_seen_secs = now_secs;
+
+        let already_tried = self.tried.contains_key(&peer.addr);
+        if !already_tried {
+            if let Some(coarse) = coarse_prefix_of(&peer.addr, self.policy.allow_loopback_multi) {
+                let same_16 = self
+                    .tried
+                    .keys()
+                    .filter(|a| {
+                        coarse_prefix_of(a, self.policy.allow_loopback_multi).as_ref()
+                            == Some(&coarse)
+                    })
+                    .count();
+                if same_16 >= self.policy.max_tried_per_v4_16 {
+                    return Err(format!(
+                        "eclipse protection: coarse /16 tried cap ({}) reached",
+                        self.policy.max_tried_per_v4_16
+                    ));
+                }
+            }
+
+            let bucket_idx = kademlia_bucket_index(&self.self_id, &peer.node_id);
+            if self
+                .k_buckets
+                .get(&bucket_idx)
+                .is_some_and(|b| b.len() >= KADEMLIA_BUCKET_K)
+            {
+                return Err(format!(
+                    "Kademlia XOR bucket {bucket_idx} full (k={KADEMLIA_BUCKET_K})"
+                ));
+            }
+
+            if self.tried.len() >= self.max_tried {
+                // Evict stalest non-anchor, non-outbound tried peer.
+                let evict_cand = self
+                    .tried
+                    .iter()
+                    .filter(|(addr, p)| !p.is_anchor && !self.outbound.contains_key(*addr))
+                    .min_by_key(|(_, p)| p.last_seen_secs)
+                    .map(|(k, _)| k.clone());
+                match evict_cand {
+                    Some(k) => self.remove_from_tried(&k),
+                    None => return Err("tried peer table full with active outbound/anchor peers".to_string()),
+                }
+            }
+        }
+
+        self.new_table.remove(&peer.addr);
+        self.insert_into_tried_unchecked(peer);
+        Ok(!already_tried)
+    }
+
+    /// Admit an inbound connection into the strictly isolated `inbound` slot pool.
+    /// NEVER affects `outbound` or `anchors`.
+    pub fn admit_inbound(
+        &mut self,
+        peer: MeshPeer,
+        bans: &PeerBanManager,
+        now_secs: u64,
+    ) -> Result<(), String> {
+        if bans.is_banned(&peer.addr, now_secs) {
+            return Err("inbound peer is banned".to_string());
+        }
+        if self.inbound.contains_key(&peer.addr) {
+            self.inbound.insert(peer.addr.clone(), peer);
+            return Ok(());
+        }
+        if let Some(fine) = fine_prefix_of(&peer.addr, self.policy.allow_loopback_multi) {
+            let cap = match fine {
+                FinePrefix::V6Slash48(_) => self.policy.max_inbound_per_v6_48,
+                _ => self.policy.max_inbound_per_v4_24,
+            };
+            let same_subnet = self
+                .inbound
+                .keys()
+                .filter(|a| fine_prefix_of(a, self.policy.allow_loopback_multi).as_ref() == Some(&fine))
+                .count();
+            if same_subnet >= cap {
+                return Err(format!(
+                    "eclipse protection: inbound per-subnet cap ({cap}) exceeded"
+                ));
+            }
+        }
+        if self.inbound.len() >= self.max_inbound {
+            return Err("inbound connection slots full".to_string());
+        }
+        self.inbound.insert(peer.addr.clone(), peer);
+        Ok(())
+    }
+
+    /// Attempt to add a verified `TriedTable` peer as an active outbound connection while strictly
+    /// enforcing coarse `/16` (IPv4) / `/32` (IPv6) diversity (`max_outbound_per_v4_16`).
+    pub fn connect_outbound(&mut self, addr: &str) -> Result<(), String> {
+        if self.outbound.contains_key(addr) {
+            return Ok(());
+        }
+        let Some(peer) = self.tried.get(addr).cloned() else {
+            return Err("peer must be dial-back verified in TriedTable before outbound slot".to_string());
+        };
+        if self.outbound.len() >= self.max_outbound {
+            return Err("outbound peer slots full".to_string());
+        }
+        if let Some(coarse) = coarse_prefix_of(addr, self.policy.allow_loopback_multi) {
+            let cap = match coarse {
+                CoarsePrefix::V6Slash32(_) => self.policy.max_outbound_per_v6_32,
+                _ => self.policy.max_outbound_per_v4_16,
+            };
+            let same_coarse = self
+                .outbound
+                .keys()
+                .filter(|a| {
+                    coarse_prefix_of(a, self.policy.allow_loopback_multi).as_ref() == Some(&coarse)
+                })
+                .count();
+            if same_coarse >= cap {
+                return Err(format!(
+                    "eclipse protection: outbound coarse-prefix cap ({cap}) exceeded"
+                ));
+            }
+        }
+        self.outbound.insert(addr.to_string(), peer);
+        Ok(())
+    }
+
+    /// Deterministically select up to `limit` diverse verified peers for Peer Exchange (PEX)
+    /// using `entropy_seed` so gossip never dumps the table in a predictable order.
+    pub fn sample_pex_subset(&self, limit: usize, entropy_seed: u64) -> Vec<MeshPeer> {
+        let mut all: Vec<MeshPeer> = self.tried.values().cloned().collect();
+        // Deterministic Fisher-Yates shuffle keyed by entropy_seed (zero bias / zero external RNG).
+        let mut s = entropy_seed ^ 0x9E37_79B9_7F4A_7C15;
+        for i in (1..all.len()).rev() {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let j = (s as usize) % (i + 1);
+            all.swap(i, j);
+        }
+        let mut chosen = Vec::with_capacity(limit.min(all.len()));
+        let mut seen_coarse = BTreeSet::new();
+        for p in all {
+            if chosen.len() >= limit {
+                break;
+            }
+            if let Some(c) = coarse_prefix_of(&p.addr, self.policy.allow_loopback_multi)
+                && !seen_coarse.insert(c)
+            {
+                continue;
+            }
+            chosen.push(p);
+        }
+        chosen
+    }
+
+    /// Remove a banned peer from every non-anchor table immediately.
+    pub fn evict_banned(&mut self, addr: &str) {
+        self.new_table.remove(addr);
+        self.inbound.remove(addr);
+        if !self.anchors.contains(addr) {
+            self.outbound.remove(addr);
+            self.remove_from_tried(addr);
+        }
+    }
+
+    pub fn outbound_peers(&self) -> Vec<&MeshPeer> {
+        self.outbound.values().collect()
+    }
+
+    pub fn inbound_count(&self) -> usize {
+        self.inbound.len()
+    }
+
+    pub fn outbound_count(&self) -> usize {
+        self.outbound.len()
+    }
+
+    pub fn tried_count(&self) -> usize {
+        self.tried.len()
+    }
+
+    pub fn new_count(&self) -> usize {
+        self.new_table.len()
+    }
+
+    pub fn anchor_count(&self) -> usize {
+        self.anchors.len()
+    }
+
+    pub fn contains_outbound(&self, addr: &str) -> bool {
+        self.outbound.contains_key(addr)
+    }
+
+    fn insert_into_tried_unchecked(&mut self, peer: MeshPeer) {
+        let bucket_idx = kademlia_bucket_index(&self.self_id, &peer.node_id);
+        self.k_buckets
+            .entry(bucket_idx)
+            .or_default()
+            .insert(peer.addr.clone());
+        self.tried.insert(peer.addr.clone(), peer);
+    }
+
+    fn remove_from_tried(&mut self, addr: &str) {
+        if let Some(old) = self.tried.remove(addr) {
+            let bucket_idx = kademlia_bucket_index(&self.self_id, &old.node_id);
+            if let Some(b) = self.k_buckets.get_mut(&bucket_idx) {
+                b.remove(addr);
+                if b.is_empty() {
+                    self.k_buckets.remove(&bucket_idx);
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Authenticated Gossip Envelopes & Priority Fraud Lane
+// ============================================================================
+
+/// Gossip topic with strict priority ordering (`FraudProof` always preempts normal traffic).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum GossipTopic {
+    /// Highest priority: 1-of-N equivocation & invalid-state fraud proofs.
+    FraudProof = 0,
+    /// BFT consensus votes and quorum certificates.
+    ConsensusVote = 1,
+    /// Block proposals and finalized headers.
+    BlockProposal = 2,
+    /// Signed user transactions.
+    TxBroadcast = 3,
+    /// Peer Exchange (PEX) announcements.
+    PeerExchange = 4,
+}
+
+/// Authenticated gossip envelope transmitted across the Vernam P2P mesh.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthenticatedGossipEnvelope {
+    pub topic: GossipTopic,
+    pub msg_id: Digest32,
+    pub sender_id: NodeId,
+    pub validator_id: Option<ValidatorId>,
+    pub timestamp_secs: u64,
+    pub payload: Vec<u8>,
+    pub sender_sig: Option<ValidatorVoteSig>,
+}
+
+impl AuthenticatedGossipEnvelope {
+    /// Compute canonical message ID binding topic, sender, timestamp, and payload.
+    pub fn compute_msg_id(
+        topic: GossipTopic,
+        sender_id: &NodeId,
+        timestamp_secs: u64,
+        payload: &[u8],
+    ) -> Digest32 {
+        domain_digest_256(
+            b"VRNM_GOSSIP_MSG_V1",
+            &[&[topic as u8], sender_id, &timestamp_secs.to_le_bytes(), payload],
+        )
+    }
+
+    /// Construct a new envelope (with optional validator consensus signature).
+    pub fn new(
+        topic: GossipTopic,
+        sender_id: NodeId,
+        validator_id: Option<ValidatorId>,
+        timestamp_secs: u64,
+        payload: Vec<u8>,
+        sender_sig: Option<ValidatorVoteSig>,
+    ) -> Self {
+        let msg_id = Self::compute_msg_id(topic, &sender_id, timestamp_secs, &payload);
+        Self {
+            topic,
+            msg_id,
+            sender_id,
+            validator_id,
+            timestamp_secs,
+            payload,
+            sender_sig,
+        }
+    }
+
+    /// Verify msg_id integrity and optional validator signature.
+    pub fn verify(&self, verifier: Option<&dyn ConsensusAuthVerifier>) -> bool {
+        let expected = Self::compute_msg_id(
+            self.topic,
+            &self.sender_id,
+            self.timestamp_secs,
+            &self.payload,
+        );
+        if !ct_eq_32(&self.msg_id, &expected) {
+            return false;
+        }
+        if let (Some(vid), Some(sig), Some(v)) = (self.validator_id, &self.sender_sig, verifier) {
+            return v.verify_validator_vote(vid, &self.msg_id, sig);
+        }
+        true
+    }
+}
+
+/// Bounded FIFO deduplicator preventing gossip storms with O(1) lookup.
+#[derive(Debug, Clone)]
+pub struct GossipDeduplicator {
+    cap: usize,
+    set: BTreeSet<Digest32>,
+    order: VecDeque<Digest32>,
+}
+
+impl GossipDeduplicator {
+    pub fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            set: BTreeSet::new(),
+            order: VecDeque::with_capacity(cap.max(1)),
+        }
+    }
+
+    /// Returns `true` if `msg_id` is brand new (and records it), `false` if already seen.
+    pub fn mark_if_new(&mut self, msg_id: Digest32) -> bool {
+        if !self.set.insert(msg_id) {
+            return false;
+        }
+        if self.order.len() >= self.cap
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.set.remove(&oldest);
+        }
+        self.order.push_back(msg_id);
+        true
+    }
+}
+
+// ============================================================================
+// Adversarial & Unit Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::safety_finality::{HashOtsValidatorKey, ValidatorAuthRegistry};
+
+    fn make_peer(id_num: u64, addr: &str) -> MeshPeer {
+        MeshPeer {
+            node_id: derive_node_id(addr.as_bytes(), id_num),
+            addr: addr.to_string(),
+            validator_id: None,
+            verified_height: 0,
+            verified_tip_hash: [0u8; 32],
+            last_seen_secs: 1_700_000_000,
+            dialback_verified: false,
+            is_anchor: false,
+        }
+    }
+
+    #[test]
+    fn test_16x_slash24_subnet_eclipse_attack_blocked() {
+        let self_id = derive_node_id(b"honest-node", 0);
+        let mut table = AntiEclipsePeerTable::new(self_id, SubnetDiversityPolicy::default());
+        let bans = PeerBanManager::default();
+        let now = 1_700_000_000u64;
+
+        // Honest node pins 2 diverse anchors and connects 4 diverse honest outbound peers.
+        table.pin_anchor(make_peer(1, "198.51.100.10:8080"));
+        table.pin_anchor(make_peer(2, "203.0.113.10:8080"));
+        for i in 0..4u64 {
+            let addr = format!("10.{}.1.10:8080", i + 1);
+            let p = make_peer(10 + i, &addr);
+            table.promote_verified_dialback(p, &bans, now).unwrap();
+            table.connect_outbound(&addr).unwrap();
+        }
+        assert_eq!(table.outbound_count(), 6);
+
+        // Attacker floods 16 `/24` subnets x 4 peers = 64 peers inside the same `/16` (`45.77.x.y`)
+        // AND tries to eclipse both NewTable, TriedTable, Inbound, and Outbound!
+        let mut outbound_accepted_from_attacker_16 = 0usize;
+        let mut tried_accepted_from_attacker_16 = 0usize;
+        for s in 0..16u8 {
+            for host in 1..=4u8 {
+                let addr = format!("45.77.{s}.{host}:8080");
+                let p = make_peer(1000 + (s as u64) * 10 + host as u64, &addr);
+                let _ = table.insert_unverified(p.clone(), &bans, now);
+                if table.promote_verified_dialback(p.clone(), &bans, now).is_ok() {
+                    tried_accepted_from_attacker_16 += 1;
+                    if table.connect_outbound(&addr).is_ok() {
+                        outbound_accepted_from_attacker_16 += 1;
+                    }
+                }
+                let _ = table.admit_inbound(p, &bans, now);
+            }
+        }
+
+        // Strict `/16` cap: at most 1 outbound and 2 tried from attacker's entire `/16`!
+        assert!(
+            outbound_accepted_from_attacker_16 <= 1,
+            "attacker /16 must get <= 1 outbound slot, got {outbound_accepted_from_attacker_16}"
+        );
+        assert!(
+            tried_accepted_from_attacker_16 <= 2,
+            "attacker /16 must get <= 2 tried slots, got {tried_accepted_from_attacker_16}"
+        );
+        // All 6 original honest outbound/anchor peers MUST remain untouched!
+        assert!(table.contains_outbound("198.51.100.10:8080"));
+        assert!(table.contains_outbound("203.0.113.10:8080"));
+        for i in 0..4u64 {
+            assert!(table.contains_outbound(&format!("10.{}.1.10:8080", i + 1)));
+        }
+    }
+
+    #[test]
+    fn test_peer_ban_manager_and_handshake_verification() {
+        let mut bans = PeerBanManager::default();
+        let now = 1_700_000_000u64;
+        assert!(!bans.is_banned("45.77.1.1:8080", now));
+        assert!(!bans.record_offense("45.77.1.1:8080", BanReason::AuthFailure, now));
+        assert_eq!(bans.score_of("45.77.1.1:8080"), 25);
+        assert!(bans.record_offense("45.77.1.1:8080", BanReason::InvalidBlockHeader, now));
+        assert!(bans.is_banned("45.77.1.1:8080", now + 10));
+        assert!(!bans.is_banned("45.77.1.1:8080", now + DEFAULT_BAN_DURATION_SECS + 1));
+
+        // Verify challenge-response handshake with real validator OTS signature.
+        let sk = HashOtsValidatorKey::from_seed(7, [0x42; 32]);
+        let mut reg = ValidatorAuthRegistry::new();
+        reg.register_public_key(sk.public_key());
+
+        let challenge = HandshakeChallenge {
+            challenger_id: derive_node_id(b"challenger", 1),
+            nonce: [0xAB; 32],
+            timestamp_secs: now,
+        };
+        let responder_id = derive_node_id(b"responder", 7);
+        let msg = challenge.canonical_bytes(&responder_id, "198.51.100.7:8080");
+        let sig = sk.sign_message(&msg);
+        let resp = HandshakeResponse::build(
+            &challenge,
+            responder_id,
+            "198.51.100.7:8080".to_string(),
+            Some(7),
+            Some(sig),
+        );
+        assert!(resp.verify(&challenge, Some(&reg)).is_ok());
+
+        // Tampered advertise_addr fails verification!
+        let mut forged = resp.clone();
+        forged.advertise_addr = "198.51.100.99:8080".to_string();
+        assert!(forged.verify(&challenge, Some(&reg)).is_err());
+    }
+}

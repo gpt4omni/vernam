@@ -13,6 +13,9 @@ use crate::field::{
     PRIME_P, add_mod, ct_eq_16, fill_os_random, mul_mod, random_field_elem, zeroize_slice,
     zeroize_u128,
 };
+use crate::safety_finality::{
+    Digest32, FinalityError, FinalityGuard, QuorumCertificate, TxAuthVerifier, VotePhase,
+};
 
 /// Fixed byte length of a serialized [`BinaryTx`].
 pub const BINARY_TX_SIZE: usize = 32;
@@ -388,6 +391,20 @@ impl OtpLinkDeck {
         }
     }
 
+    /// Epoch-renewable deck replenishment: if the outbound deck has fewer than `min_slots`
+    /// unused single-use slots remaining, provision `refill_batch` fresh OS-random OTP+CW slots
+    /// across the matched `(outbound, inbound)` pair so consensus never halts on finite decks.
+    pub fn ensure_min_slots(
+        outbound: &mut Self,
+        inbound: &mut Self,
+        min_slots: usize,
+        refill_batch: usize,
+    ) {
+        if outbound.remaining() < min_slots {
+            Self::provision_more(outbound, inbound, refill_batch.max(min_slots));
+        }
+    }
+
     /// Number of remaining unused single-use slots in this deck.
     pub fn remaining(&self) -> usize {
         self.slots.len()
@@ -510,6 +527,11 @@ impl BlockSealDeck {
     /// Insert a single-use key for `(height, view)`.
     pub fn insert(&mut self, height: u64, view: u64, key: CwKey) {
         self.keys.insert((height, view), key);
+    }
+
+    /// Check whether a single-use sealing key is currently provisioned for `(height, view)`.
+    pub fn contains(&self, height: u64, view: u64) -> bool {
+        self.keys.contains_key(&(height, view))
     }
 
     /// Permanently consume the dedicated one-time sealing key for `(height, view)`.
@@ -1077,6 +1099,21 @@ pub struct BlockCertificate {
     pub tx_count: u32,
     /// Distinct equal-weight validator IDs (`len >= 2f + 1`) that committed this block.
     pub commit_voters: Vec<u32>,
+    /// Optional third-party-verifiable [`QuorumCertificate`] carrying validator OTS / Hybrid-Dual
+    /// signatures so light clients and external peers can verify finality without pairwise keys.
+    pub qc: Option<QuorumCertificate>,
+}
+
+/// Cryptographic evidence record emitted whenever a BFT validator receives two conflicting
+/// votes from the same `validator_id` for the same `(height, view, phase)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BftEquivocationRecord {
+    pub validator_id: u32,
+    pub height: u64,
+    pub view: u64,
+    pub phase: VotePhase,
+    pub tag_a: [u8; 16],
+    pub tag_b: [u8; 16],
 }
 
 /// Transient state held by a validator during a single `(height, view)` BFT round.
@@ -1117,6 +1154,8 @@ pub struct BftValidator {
     pub ledger: LedgerState,
     pub committed_blocks: BTreeMap<u64, TxBatchBlock>,
     pub certificates: BTreeMap<u64, BlockCertificate>,
+    /// Cryptographic equivocation records detected during Prepare/Commit rounds.
+    pub detected_equivocations: Vec<BftEquivocationRecord>,
     outbound_links: BTreeMap<u32, OtpLinkDeck>,
     inbound_links: BTreeMap<u32, OtpLinkDeck>,
     seal_deck: BlockSealDeck,
@@ -1397,6 +1436,14 @@ impl BftValidator {
 
         if let Some(prev_tag) = self.round.prepare_voter_tag.get(&vote.voter_id) {
             if !ct_eq_16(prev_tag, &vote.block_tag) {
+                self.detected_equivocations.push(BftEquivocationRecord {
+                    validator_id: vote.voter_id,
+                    height: vote.height,
+                    view: vote.view,
+                    phase: VotePhase::Prepare,
+                    tag_a: *prev_tag,
+                    tag_b: vote.block_tag,
+                });
                 return Err(BftError::InvalidEncoding(
                     "equivocating Prepare vote for conflicting block_tag",
                 ));
@@ -1412,6 +1459,23 @@ impl BftValidator {
             .or_default()
             .insert(vote.voter_id);
         Ok(())
+    }
+
+    /// Variant of [`Self::on_prepare_frame`] that immediately returns the structured
+    /// [`BftEquivocationRecord`] if a conflicting `Prepare` vote was detected.
+    pub fn on_prepare_frame_with_evidence(
+        &mut self,
+        frame: &WireFrame,
+    ) -> Result<(), (BftError, Option<BftEquivocationRecord>)> {
+        let before = self.detected_equivocations.len();
+        self.on_prepare_frame(frame).map_err(|err| {
+            let ev = if self.detected_equivocations.len() > before {
+                self.detected_equivocations.last().cloned()
+            } else {
+                None
+            };
+            (err, ev)
+        })
     }
 
     /// Check if this validator has collected `>= 2f + 1` equal `Prepare` votes for its locked
@@ -1494,6 +1558,14 @@ impl BftValidator {
 
         if let Some(prev_tag) = self.round.commit_voter_tag.get(&vote.voter_id) {
             if !ct_eq_16(prev_tag, &vote.block_tag) {
+                self.detected_equivocations.push(BftEquivocationRecord {
+                    validator_id: vote.voter_id,
+                    height: vote.height,
+                    view: vote.view,
+                    phase: VotePhase::Commit,
+                    tag_a: *prev_tag,
+                    tag_b: vote.block_tag,
+                });
                 return Err(BftError::InvalidEncoding(
                     "equivocating Commit vote for conflicting block_tag",
                 ));
@@ -1509,6 +1581,23 @@ impl BftValidator {
             .or_default()
             .insert(vote.voter_id);
         Ok(())
+    }
+
+    /// Variant of [`Self::on_commit_frame`] that immediately returns the structured
+    /// [`BftEquivocationRecord`] if a conflicting `Commit` vote was detected.
+    pub fn on_commit_frame_with_evidence(
+        &mut self,
+        frame: &WireFrame,
+    ) -> Result<(), (BftError, Option<BftEquivocationRecord>)> {
+        let before = self.detected_equivocations.len();
+        self.on_commit_frame(frame).map_err(|err| {
+            let ev = if self.detected_equivocations.len() > before {
+                self.detected_equivocations.last().cloned()
+            } else {
+                None
+            };
+            (err, ev)
+        })
     }
 
     /// Finalize the prepared block if `>= 2f + 1` equal `Commit` votes have been verified.
@@ -1577,6 +1666,7 @@ impl BftValidator {
             prev_tag: block.prev_tag,
             tx_count: block.txs.len() as u32,
             commit_voters: voters,
+            qc: None,
         };
         self.committed_blocks.insert(block.height, block);
         self.certificates.insert(cert.height, cert.clone());
@@ -1877,6 +1967,7 @@ pub fn sync_validator_from_quorum(
             prev_tag: block.prev_tag,
             tx_count: block.txs.len() as u32,
             commit_voters: attesting_peers.into_iter().collect(),
+            qc: None,
         };
         validators[idx].committed_blocks.insert(h, block);
         validators[idx].certificates.insert(h, cert);
@@ -1941,6 +2032,7 @@ impl BftCluster {
                 ledger: LedgerState::new(initial_balances.clone()),
                 committed_blocks: BTreeMap::new(),
                 certificates: BTreeMap::new(),
+                detected_equivocations: Vec::new(),
                 outbound_links,
                 inbound_links,
                 seal_deck,
@@ -1971,6 +2063,64 @@ impl BftCluster {
         Ok(())
     }
 
+    /// Epoch-renewable key schedule: ensure every validator in the committee has a fresh,
+    /// strictly single-use Carter-Wegman block sealing key for `(height, view..view+4)` and
+    /// at least `16` unused single-use pairwise OTP+CW link slots per peer pair.
+    ///
+    /// This permanently eliminates the finite pre-shared deck ceiling (previously halting the
+    /// chain at block 512) while preserving strict single-use discipline on every key and slot.
+    pub fn ensure_epoch_keys_provisioned(&mut self, height: u64, min_view: u64) {
+        let n = self.validators.len();
+        let view_end = min_view.saturating_add(4);
+        for v in min_view..view_end {
+            let needs_seal = self.validators.iter().any(|val| !val.seal_deck.contains(height, v));
+            if needs_seal {
+                let master = CwKey::generate();
+                for val in &mut self.validators {
+                    if !val.seal_deck.contains(height, v) {
+                        val.seal_deck.insert(height, v, master.duplicate_for_preshare());
+                    }
+                }
+            }
+        }
+
+        // Replenish any directed pairwise OTP+CW link deck whose remaining slots dip below 16.
+        for i in 0..n {
+            for j in 0..n {
+                if i == j {
+                    continue;
+                }
+                let rem = self.validators[i].outbound_slots_remaining(j as u32);
+                if rem < 16 {
+                    // Use split_at_mut to safely borrow two distinct validators simultaneously.
+                    if i < j {
+                        let (left, right) = self.validators.split_at_mut(j);
+                        let out_deck = left[i]
+                            .outbound_links
+                            .get_mut(&(j as u32))
+                            .expect("pairwise outbound deck exists");
+                        let in_deck = right[0]
+                            .inbound_links
+                            .get_mut(&(i as u32))
+                            .expect("pairwise inbound deck exists");
+                        OtpLinkDeck::ensure_min_slots(out_deck, in_deck, 16, 64);
+                    } else {
+                        let (left, right) = self.validators.split_at_mut(i);
+                        let out_deck = right[0]
+                            .outbound_links
+                            .get_mut(&(j as u32))
+                            .expect("pairwise outbound deck exists");
+                        let in_deck = left[j]
+                            .inbound_links
+                            .get_mut(&(i as u32))
+                            .expect("pairwise inbound deck exists");
+                        OtpLinkDeck::ensure_min_slots(out_deck, in_deck, 16, 64);
+                    }
+                }
+            }
+        }
+    }
+
     /// Execute an authenticated `ViewChange` across all online validators, rotating to
     /// `target_view` once `>= 2f + 1` equal `ViewChange` wire frames are verified.
     pub fn execute_view_change(&mut self, target_view: u64) -> Result<(), BftError> {
@@ -1988,6 +2138,9 @@ impl BftCluster {
                 quorum: self.config.quorum(),
             });
         }
+
+        let height = self.validators[online[0] as usize].next_height();
+        self.ensure_epoch_keys_provisioned(height, target_view);
 
         let mut vc_frames = Vec::new();
         for &id in &online {
@@ -2030,10 +2183,13 @@ impl BftCluster {
         }
 
         let height = self.validators[online[0] as usize].next_height();
+        let initial_view = self.validators[online[0] as usize].current_view;
+        self.ensure_epoch_keys_provisioned(height, initial_view);
 
         // Automatically rotate past any offline leaders via authenticated ViewChange.
         let leader_id = loop {
             let view = self.validators[online[0] as usize].current_view;
+            self.ensure_epoch_keys_provisioned(height, view);
             let candidate = self.config.leader_for(height, view);
             if self.validators[candidate as usize].online {
                 break candidate;
@@ -2095,6 +2251,65 @@ impl BftCluster {
         }
 
         Ok(last_cert.expect("quorum >= 3 implies at least one online validator"))
+    }
+
+    /// Authenticate EVERY transaction in `txs` against a pluggable sender verifier
+    /// (`TxAuthVerifier` — offline hash-OTS, split-verifier IT USS, or Hybrid-Dual) AND enforce
+    /// nullifier-based anti-replay BEFORE proposing the batch to BFT consensus.
+    ///
+    /// Guarantees that even a malicious proposer cannot inject unsigned/forged/replayed transfers
+    /// into a committed BFT block.
+    pub fn propose_and_finalize_authenticated_batch(
+        &mut self,
+        txs: Vec<BinaryTx>,
+        auth_proofs: &[(&[u8], &[u8])],
+        verifier: &dyn TxAuthVerifier,
+        spent_nullifiers: &mut BTreeSet<Digest32>,
+    ) -> Result<BlockCertificate, BftError> {
+        if txs.len() != auth_proofs.len() {
+            return Err(BftError::InvalidEncoding(
+                "auth_proofs length must match txs length",
+            ));
+        }
+        let mut staged_nullifiers: Vec<Digest32> = Vec::with_capacity(txs.len());
+        let mut batch_seen: BTreeSet<Digest32> = BTreeSet::new();
+
+        for (idx, (tx, &(pk, sig))) in txs.iter().zip(auth_proofs.iter()).enumerate() {
+            let raw = tx.to_bytes();
+            let nullifier = verifier.verify_tx_auth(&raw, pk, sig).map_err(|_| {
+                BftError::InvalidTransaction {
+                    index: idx,
+                    reason: "sender cryptographic auth verification failed",
+                }
+            })?;
+            if spent_nullifiers.contains(&nullifier) || !batch_seen.insert(nullifier) {
+                return Err(BftError::InvalidTransaction {
+                    index: idx,
+                    reason: "duplicate transaction auth nullifier (replay)",
+                });
+            }
+            staged_nullifiers.push(nullifier);
+        }
+
+        let cert = self.propose_and_finalize_batch(txs)?;
+        for n in staged_nullifiers {
+            spent_nullifiers.insert(n);
+        }
+        Ok(cert)
+    }
+
+    /// Guard a finalized [`BlockCertificate`] against a client-side [`FinalityGuard`]:
+    /// rejects any block if the guard is already in Emergency Safety Freeze.
+    pub fn check_finality_guard(&self, guard: &FinalityGuard) -> Result<(), FinalityError> {
+        if guard.is_safety_frozen() {
+            return Err(FinalityError::SafetyFrozen {
+                reason: guard
+                    .freeze_status()
+                    .reason
+                    .unwrap_or_else(|| "emergency safety freeze".to_string()),
+            });
+        }
+        Ok(())
     }
 
     /// Catch up an offline validator using [`sync_validator_from_quorum`].
@@ -3239,5 +3454,157 @@ mod tests {
         assert!(duplicate_votes_ignored > 0);
         assert!(view_changes_triggered > 0);
         assert!(catchup_syncs_completed > 0);
+    }
+
+    #[test]
+    fn test_epoch_renewable_bft_finalizes_past_block_512_without_halt() {
+        // Provision a deliberately tiny initial deck (16 heights, 32 link slots) and prove
+        // epoch-renewable key scheduling seamlessly finalizes 550 blocks past the old 512 wall!
+        let config = BftConfig::for_faults(1).unwrap(); // N = 4
+        let mut balances = BTreeMap::new();
+        balances.insert(1u32, 10_000_000u64);
+        balances.insert(2u32, 10_000_000u64);
+
+        let mut cluster = BftCluster::new(config, balances, 32, 16, 4);
+        for h in 1..=550u64 {
+            let tx = BinaryTx::new(1, 2, 10, h, h);
+            let cert = cluster
+                .propose_and_finalize_batch(vec![tx])
+                .expect("epoch-renewable BFT must never halt past block 512");
+            assert_eq!(cert.height, h);
+        }
+        assert_eq!(cluster.validators[0].ledger.height, 550);
+        assert_eq!(cluster.validators[0].ledger.balance_of(2), 10_005_500);
+        for v in &cluster.validators[1..] {
+            assert_eq!(v.ledger, cluster.validators[0].ledger);
+        }
+    }
+
+    #[test]
+    fn test_authenticated_batch_rejects_forged_and_replayed_sender_tx() {
+        use crate::safety_finality::{
+            HashOtsPublicKey, HashOtsValidatorKey, ValidatorVoteSig, domain_digest_256,
+        };
+
+        struct SimpleOtsTxVerifier {
+            keys: BTreeMap<[u8; 32], HashOtsPublicKey>,
+        }
+        impl TxAuthVerifier for SimpleOtsTxVerifier {
+            fn verify_tx_auth(
+                &self,
+                tx_bytes: &[u8],
+                sender: &[u8],
+                auth_proof: &[u8],
+            ) -> Result<Digest32, String> {
+                let root: [u8; 32] = sender
+                    .try_into()
+                    .map_err(|_| "sender key root must be 32 bytes".to_string())?;
+                let pk = self
+                    .keys
+                    .get(&root)
+                    .ok_or_else(|| "unknown sender key root".to_string())?;
+                let sig = ValidatorVoteSig {
+                    validator_id: pk.validator_id,
+                    ots_sig_bytes: auth_proof.to_vec(),
+                    uss_tag: None,
+                };
+                if !pk.verify(tx_bytes, &sig) {
+                    return Err("invalid OTS signature".to_string());
+                }
+                Ok(domain_digest_256(
+                    b"VRNM_TX_NULLIFIER_V1",
+                    &[&root, tx_bytes],
+                ))
+            }
+        }
+
+        let config = BftConfig::for_faults(1).unwrap();
+        let mut cluster = BftCluster::new(config, initial_test_balances(), 64, 16, 4);
+
+        let sk1 = HashOtsValidatorKey::from_seed(1, [0x11; 32]);
+        let pk1 = sk1.public_key();
+        let pk1_root = pk1.key_root();
+        let mut keys = BTreeMap::new();
+        keys.insert(pk1_root, pk1);
+        let verifier = SimpleOtsTxVerifier { keys };
+        let mut spent_nullifiers = BTreeSet::new();
+
+        // 1. Forged signature MUST be rejected before BFT consensus!
+        let tx_forged = BinaryTx::new(1, 2, 100, 1, 1);
+        let bad_sig = vec![0xAAu8; 64];
+        let err = cluster
+            .propose_and_finalize_authenticated_batch(
+                vec![tx_forged],
+                &[(&pk1_root, &bad_sig)],
+                &verifier,
+                &mut spent_nullifiers,
+            )
+            .unwrap_err();
+        assert!(matches!(err, BftError::InvalidTransaction { index: 0, .. }));
+        assert_eq!(cluster.validators[0].ledger.height, 0);
+
+        // 2. Valid signed tx commits cleanly and records its nullifier.
+        let tx_ok = BinaryTx::new(1, 2, 100, 1, 1);
+        let sig_ok = sk1.sign_message(&tx_ok.to_bytes()).ots_sig_bytes;
+        let cert = cluster
+            .propose_and_finalize_authenticated_batch(
+                vec![tx_ok],
+                &[(&pk1_root, &sig_ok)],
+                &verifier,
+                &mut spent_nullifiers,
+            )
+            .expect("valid signed tx must finalize");
+        assert_eq!(cert.height, 1);
+        assert_eq!(spent_nullifiers.len(), 1);
+
+        // 3. Replaying the same tx/nullifier MUST be rejected!
+        let err_replay = cluster
+            .propose_and_finalize_authenticated_batch(
+                vec![tx_ok],
+                &[(&pk1_root, &sig_ok)],
+                &verifier,
+                &mut spent_nullifiers,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err_replay,
+            BftError::InvalidTransaction { index: 0, .. }
+        ));
+    }
+
+    #[test]
+    fn test_bft_equivocation_evidence_recorded() {
+        let config = BftConfig::for_faults(1).unwrap();
+        let mut cluster = BftCluster::new(config, initial_test_balances(), 64, 16, 4);
+        let height = 1u64;
+        let view = 0u64;
+        let vote_a = ConsensusVote {
+            kind: MsgKind::Prepare,
+            voter_id: 2,
+            height,
+            view,
+            block_tag: [0x11; 16],
+            prev_tag: GENESIS_TAG,
+            tx_count: 1,
+            locked_view: None,
+        };
+        let vote_b = ConsensusVote {
+            block_tag: [0x22; 16],
+            ..vote_a
+        };
+        let frame_a = cluster.validators[2].send_vote_frame(0, &vote_a).unwrap();
+        let frame_b = cluster.validators[2].send_vote_frame(0, &vote_b).unwrap();
+
+        cluster.validators[0].on_prepare_frame(&frame_a).unwrap();
+        let (err, ev) = cluster.validators[0]
+            .on_prepare_frame_with_evidence(&frame_b)
+            .unwrap_err();
+        assert!(matches!(err, BftError::InvalidEncoding(_)));
+        let record = ev.expect("equivocation evidence must be emitted");
+        assert_eq!(record.validator_id, 2);
+        assert_eq!(record.phase, VotePhase::Prepare);
+        assert_eq!(record.tag_a, [0x11; 16]);
+        assert_eq!(record.tag_b, [0x22; 16]);
+        assert_eq!(cluster.validators[0].detected_equivocations.len(), 1);
     }
 }

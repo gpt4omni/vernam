@@ -842,6 +842,10 @@ pub const VERNAM_EXPLORER_HTML: &str = r##"<!DOCTYPE html>
     <span class="posture-pill"><span class="posture-dot"></span>Sattolo Beacon Pairing</span>
     <span class="posture-pill"><span class="posture-dot"></span>Anti-Replay Registry</span>
     <span class="posture-pill"><span class="posture-dot"></span>/24 Eclipse Defense</span>
+    <span class="posture-pill"><span class="posture-dot"></span>/16+/24 Anti-Eclipse P2P</span>
+    <span class="posture-pill"><span class="posture-dot"></span>Finality Lock</span>
+    <span class="posture-pill"><span class="posture-dot"></span>99.9% Equivocation Guard</span>
+    <span class="posture-pill"><span class="posture-dot"></span>Offline OTS / P=NP USS</span>
   </section>
 
   <!-- Honest Research Testnet Notice -->
@@ -1119,7 +1123,7 @@ pub const VERNAM_EXPLORER_HTML: &str = r##"<!DOCTYPE html>
       <div class="section-head">
         <div>
           <h2>Quick Join / Inspect-First CLI</h2>
-          <p class="desc" style="margin-bottom:0;">Auto-configured via <code>window.location.origin</code> (live testnet seed: <code>88.216.62.115:8080</code>). Inspect source before building.</p>
+          <p class="desc" style="margin-bottom:0;">Auto-configured via <code>window.location.origin</code> (DNS seed: <code>seed.vernam.network:8080</code>). Inspect source before building.</p>
         </div>
         <span class="mini-pill" id="qc-origin-pill">ORIGIN</span>
       </div>
@@ -1708,7 +1712,7 @@ async function doShielded() {
 }
 
 function initQuickConnect() {
-  const defaultSeed = '88.216.62.115:8080';
+  const defaultSeed = 'seed.vernam.network:8080';
   const proto = window.location.protocol === 'https:' ? 'https:' : 'http:';
   const origin = window.location.origin && window.location.origin !== 'null'
     ? window.location.origin
@@ -1866,7 +1870,11 @@ mod tests {
         assert!(VERNAM_EXPLORER_HTML.contains("vrnm wallet send-private"));
         assert!(VERNAM_EXPLORER_HTML.contains("vrnm node --bind 0.0.0.0:8080 --advertise"));
         assert!(VERNAM_EXPLORER_HTML.contains("setInterval(tick, 3000)"));
-        assert!(VERNAM_EXPLORER_HTML.contains("88.216.62.115:8080"));
+        assert!(
+            !VERNAM_EXPLORER_HTML.contains("88.216.62.115"),
+            "explorer must not hardcode any centralized operator VPS IP"
+        );
+        assert!(VERNAM_EXPLORER_HTML.contains("seed.vernam.network:8080"));
         assert!(
             !VERNAM_EXPLORER_HTML.contains("| bash"),
             "explorer Quick Join CLI must use inspect-first git clone, not curl | bash"
@@ -1905,6 +1913,10 @@ mod tests {
             "Sattolo Beacon Pairing",
             "Anti-Replay Registry",
             "/24 Eclipse Defense",
+            "/16+/24 Anti-Eclipse P2P",
+            "Finality Lock",
+            "99.9% Equivocation Guard",
+            "Offline OTS / P=NP USS",
         ] {
             assert!(
                 VERNAM_EXPLORER_HTML.contains(pill),

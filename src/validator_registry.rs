@@ -1,0 +1,801 @@
+//! Permissionless Validator Admission, Rotation, Unbonding & Accountable Slashing Registry
+//! for Vernam (VRNM).
+//!
+//! Zero external crates (`std` only), zero `unsafe` code, zero hardcoded genesis elites.
+//!
+//! # Lifecycle & Security Guarantees
+//! 1. **Deterministic Genesis (`GenesisConfig`)**: Initial validators and allocations come from an
+//!    explicit [`GenesisConfig`] whose 256-bit `genesis_hash()` anchors block 0.
+//! 2. **Permissionless Entry (`BondValidatorTx`)**: Any node holding the demand-scaled flat seat
+//!    bond (`CoreBondPolicy::demand_scaled_bond`) can submit a cryptographically signed bond tx
+//!    (1 seat = 1 equal vote; anti-plutocracy) and enter `OuterPoolProbation`.
+//! 3. **Authenticated Bilateral PoP & 4D Diversity**: Candidates must complete probation epochs,
+//!    pass authenticated bilateral Proof-of-Pad (with `SimulatedDevnet` rejected on mainnet),
+//!    and satisfy `QuorumDiversityPolicy` (OS, CPU ISA, compiler lineage, ASN, geo cell) before
+//!    entering the Active Core committee.
+//! 4. **Verifiable Committee Rotation**: Slow-churn rotation (`<= max_core_rotations_per_window`)
+//!    seeded deterministically by `EpochBeaconOutput` mixed with the locked previous epoch header
+//!    hash so even a biased beacon cannot grind selection without rewriting finality-locked blocks.
+//! 5. **Permissionless Exit (`UnbondValidatorTx`) & Post-Exit Slashing**: Exiting validators wait
+//!    `unbonding_epochs` (default 60 epochs) while remaining **100% slashable** on any verified
+//!    [`EquivocationProof`], defeating long-range / post-exit nothing-at-stake attacks.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::error::Error;
+use std::fmt;
+
+use crate::dynamic_quorum::{
+    CoreBondPolicy, QuorumDiversityPolicy, QuorumDiversityProfile, compute_bft_params,
+    max_core_rotations_per_window,
+};
+use crate::entropy_beacon::EpochBeaconOutput;
+use crate::p2p_mesh::NodeId;
+use crate::pop_mining::PopTransportProvenance;
+use crate::safety_finality::{
+    ConsensusAuthVerifier, Digest32, EquivocationProof, ValidatorVoteSig, domain_digest_256,
+};
+use crate::tokenomics::{SlashingOffense, TokenomicsEngine, ValidatorId};
+
+/// Errors returned by [`ValidatorRegistry`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RegistryError {
+    InvalidGenesis(String),
+    InvalidSignature(String),
+    ValidatorAlreadyRegistered(ValidatorId),
+    ValidatorNotFound(ValidatorId),
+    InvalidLifecycleTransition(String),
+    DiversityViolation(String),
+    SimulatedPopForbidden,
+    TokenomicsError(String),
+    FraudVerificationFailed(String),
+    UnbondingNotReady { current_epoch: u64, unlock_epoch: u64 },
+}
+
+impl fmt::Display for RegistryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidGenesis(m) => write!(f, "invalid genesis config: {m}"),
+            Self::InvalidSignature(m) => write!(f, "invalid validator signature: {m}"),
+            Self::ValidatorAlreadyRegistered(id) => write!(f, "validator {id} already registered"),
+            Self::ValidatorNotFound(id) => write!(f, "validator {id} not found"),
+            Self::InvalidLifecycleTransition(m) => write!(f, "invalid lifecycle transition: {m}"),
+            Self::DiversityViolation(m) => write!(f, "4D diversity violation: {m}"),
+            Self::SimulatedPopForbidden => {
+                write!(f, "simulated PoP transport provenance forbidden on mainnet")
+            }
+            Self::TokenomicsError(m) => write!(f, "tokenomics error: {m}"),
+            Self::FraudVerificationFailed(m) => write!(f, "fraud proof verification failed: {m}"),
+            Self::UnbondingNotReady {
+                current_epoch,
+                unlock_epoch,
+            } => write!(
+                f,
+                "unbonding lockup active: epoch {current_epoch} < unlock_epoch {unlock_epoch}"
+            ),
+        }
+    }
+}
+
+impl Error for RegistryError {}
+
+/// Cryptographic & diversity identity of a Vernam validator (zero private keys stored here).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatorIdentity {
+    pub validator_id: ValidatorId,
+    pub node_id: NodeId,
+    /// Public 256-bit OTS / Merkle root authenticating consensus votes & PoP submissions.
+    pub ots_merkle_root: Digest32,
+    /// Optional P=NP-proof split-verifier USS public commitment.
+    pub uss_commitment: Option<[u8; 16]>,
+    pub diversity: QuorumDiversityProfile,
+}
+
+/// Deterministic chain genesis configuration (no hardcoded privileged elites).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenesisConfig {
+    pub chain_id: String,
+    pub genesis_timestamp_secs: u64,
+    pub genesis_validators: Vec<ValidatorIdentity>,
+    pub bond_policy: CoreBondPolicy,
+    pub diversity_policy: QuorumDiversityPolicy,
+    /// Must be `false` on mainnet so simulated QKD/devnet PoP earns 0 weight and is rejected.
+    pub allow_simulated_pop: bool,
+    /// Maximum Active Core committee seats.
+    pub max_core_seats: usize,
+}
+
+impl GenesisConfig {
+    /// Deterministic 256-bit genesis hash anchored in Block 0 / Light Clients.
+    pub fn genesis_hash(&self) -> Digest32 {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(self.chain_id.as_bytes());
+        buf.extend_from_slice(&self.genesis_timestamp_secs.to_le_bytes());
+        buf.push(u8::from(self.allow_simulated_pop));
+        buf.extend_from_slice(&(self.max_core_seats as u64).to_le_bytes());
+        let mut sorted = self.genesis_validators.clone();
+        sorted.sort_by_key(|v| v.validator_id);
+        for v in &sorted {
+            buf.extend_from_slice(&v.validator_id.to_le_bytes());
+            buf.extend_from_slice(&v.node_id);
+            buf.extend_from_slice(&v.ots_merkle_root);
+            buf.push(v.diversity.os_family);
+            buf.push(v.diversity.cpu_isa);
+            buf.push(v.diversity.compiler_lineage);
+            buf.extend_from_slice(&v.diversity.asn.to_le_bytes());
+            buf.extend_from_slice(&v.diversity.geo_cell_id.to_le_bytes());
+        }
+        domain_digest_256(b"VRNM_GENESIS_V1", &[&buf])
+    }
+}
+
+/// Lifecycle state of a registered validator inside [`ValidatorRegistry`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValidatorLifecycle {
+    /// Bonded candidate completing mandatory Outer Pool probation + PoP audits.
+    OuterPoolProbation { joined_epoch: u64 },
+    /// Active equal-vote (`1 seat = 1 vote`) Core BFT consensus validator.
+    ActiveCore { admitted_epoch: u64 },
+    /// Exited Core; bond remains locked & 100% slashable until `unlock_epoch`.
+    Unbonding { exit_epoch: u64, unlock_epoch: u64 },
+    /// Unbonding completed and bond cleanly released.
+    Exited { completed_epoch: u64 },
+    /// Jailed for non-equivocation offense (e.g., PoP failure).
+    Jailed { slashed_epoch: u64 },
+    /// Permanently ejected after cryptographic [`EquivocationProof`] (100% bond burned).
+    Ejected { slashed_epoch: u64 },
+}
+
+/// Full on-chain record for a registered validator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatorRecord {
+    pub identity: ValidatorIdentity,
+    pub lifecycle: ValidatorLifecycle,
+    pub bond_locked: u64,
+    pub verified_pop_epochs: u64,
+    pub last_pop_epoch: Option<u64>,
+    pub slashing_count: u32,
+}
+
+/// Signed permissionless transaction to bond and enter `OuterPoolProbation`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BondValidatorTx {
+    pub identity: ValidatorIdentity,
+    pub bond_amount: u64,
+    pub epoch: u64,
+    pub sig: ValidatorVoteSig,
+}
+
+impl BondValidatorTx {
+    pub fn sign_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(96);
+        out.extend_from_slice(b"VRNM_BOND_VAL_V1");
+        out.extend_from_slice(&self.identity.validator_id.to_le_bytes());
+        out.extend_from_slice(&self.identity.node_id);
+        out.extend_from_slice(&self.identity.ots_merkle_root);
+        out.extend_from_slice(&self.bond_amount.to_le_bytes());
+        out.extend_from_slice(&self.epoch.to_le_bytes());
+        out.push(self.identity.diversity.os_family);
+        out.push(self.identity.diversity.cpu_isa);
+        out.push(self.identity.diversity.compiler_lineage);
+        out.extend_from_slice(&self.identity.diversity.asn.to_le_bytes());
+        out.extend_from_slice(&self.identity.diversity.geo_cell_id.to_le_bytes());
+        out
+    }
+}
+
+/// Signed permissionless transaction for an active validator to exit Core into `Unbonding`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnbondValidatorTx {
+    pub validator_id: ValidatorId,
+    pub epoch: u64,
+    pub sig: ValidatorVoteSig,
+}
+
+impl UnbondValidatorTx {
+    pub fn sign_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(32);
+        out.extend_from_slice(b"VRNM_UNBOND_VAL_V1");
+        out.extend_from_slice(&self.validator_id.to_le_bytes());
+        out.extend_from_slice(&self.epoch.to_le_bytes());
+        out
+    }
+}
+
+/// Receipt describing a deterministic epoch committee rotation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitteeRotationReceipt {
+    pub epoch: u64,
+    pub selection_seed: Digest32,
+    pub promoted_to_core: Vec<ValidatorId>,
+    pub active_core: Vec<ValidatorId>,
+    pub validator_set_root: Digest32,
+}
+
+/// Permissionless validator registry integrating `CoreBondPolicy`, `QuorumDiversityPolicy`,
+/// `TokenomicsEngine`, and accountable [`EquivocationProof`] slashing.
+#[derive(Debug, Clone)]
+pub struct ValidatorRegistry {
+    chain_id: String,
+    genesis_hash: Digest32,
+    current_epoch: u64,
+    bond_policy: CoreBondPolicy,
+    diversity_policy: QuorumDiversityPolicy,
+    allow_simulated_pop: bool,
+    max_core_seats: usize,
+    records: BTreeMap<ValidatorId, ValidatorRecord>,
+    /// Tracks recent Core promotions `(epoch, count)` to enforce slow-churn rotation caps.
+    recent_rotations: Vec<(u64, usize)>,
+}
+
+impl ValidatorRegistry {
+    /// Initialize a deterministic registry from [`GenesisConfig`].
+    pub fn from_genesis(
+        cfg: GenesisConfig,
+        tokenomics: &mut TokenomicsEngine,
+    ) -> Result<Self, RegistryError> {
+        if cfg.chain_id.trim().is_empty() {
+            return Err(RegistryError::InvalidGenesis("chain_id cannot be empty".into()));
+        }
+        if cfg.genesis_validators.len() < 4 {
+            return Err(RegistryError::InvalidGenesis(
+                "BFT genesis requires >= 4 validators".into(),
+            ));
+        }
+        if cfg.max_core_seats < cfg.genesis_validators.len() {
+            return Err(RegistryError::InvalidGenesis(
+                "max_core_seats must be >= genesis validator count".into(),
+            ));
+        }
+        cfg.bond_policy
+            .validate()
+            .map_err(|e| RegistryError::InvalidGenesis(e.to_string()))?;
+
+        let bft = compute_bft_params(cfg.genesis_validators.len())
+            .map_err(|e| RegistryError::InvalidGenesis(e.to_string()))?;
+        let profiles: Vec<QuorumDiversityProfile> = cfg
+            .genesis_validators
+            .iter()
+            .map(|v| v.diversity)
+            .collect();
+        cfg.diversity_policy
+            .validate(&profiles, bft)
+            .map_err(|e| RegistryError::DiversityViolation(e.to_string()))?;
+
+        let genesis_hash = cfg.genesis_hash();
+        let mut records = BTreeMap::new();
+        for v in cfg.genesis_validators {
+            if records.contains_key(&v.validator_id) {
+                return Err(RegistryError::ValidatorAlreadyRegistered(v.validator_id));
+            }
+            if tokenomics.vault(v.validator_id).is_none() {
+                tokenomics
+                    .register_genesis_validator(v.validator_id)
+                    .map_err(|e| RegistryError::TokenomicsError(e.to_string()))?;
+            }
+            let bond_locked = tokenomics
+                .vault(v.validator_id)
+                .map_or(0, |vlt| vlt.bond);
+            records.insert(
+                v.validator_id,
+                ValidatorRecord {
+                    identity: v,
+                    lifecycle: ValidatorLifecycle::ActiveCore { admitted_epoch: 0 },
+                    bond_locked,
+                    verified_pop_epochs: 0,
+                    last_pop_epoch: None,
+                    slashing_count: 0,
+                },
+            );
+        }
+
+        Ok(Self {
+            chain_id: cfg.chain_id,
+            genesis_hash,
+            current_epoch: 0,
+            bond_policy: cfg.bond_policy,
+            diversity_policy: cfg.diversity_policy,
+            allow_simulated_pop: cfg.allow_simulated_pop,
+            max_core_seats: cfg.max_core_seats,
+            records,
+            recent_rotations: Vec::new(),
+        })
+    }
+
+    pub fn chain_id(&self) -> &str {
+        &self.chain_id
+    }
+
+    pub fn genesis_hash(&self) -> Digest32 {
+        self.genesis_hash
+    }
+
+    pub fn current_epoch(&self) -> u64 {
+        self.current_epoch
+    }
+
+    pub fn record(&self, validator_id: ValidatorId) -> Option<&ValidatorRecord> {
+        self.records.get(&validator_id)
+    }
+
+    /// Active Core consensus validator IDs (sorted).
+    pub fn active_core_ids(&self) -> Vec<ValidatorId> {
+        self.records
+            .iter()
+            .filter(|(_, r)| matches!(r.lifecycle, ValidatorLifecycle::ActiveCore { .. }))
+            .map(|(&id, _)| id)
+            .collect()
+    }
+
+    /// Active Core consensus set as a `BTreeSet` for `FinalityGuard`.
+    pub fn active_core_set(&self) -> BTreeSet<ValidatorId> {
+        self.active_core_ids().into_iter().collect()
+    }
+
+    /// Deterministic 256-bit commitment over all active Core validators' identities & OTS roots.
+    pub fn validator_set_root(&self) -> Digest32 {
+        let mut raw = Vec::new();
+        for (&id, rec) in &self.records {
+            if matches!(rec.lifecycle, ValidatorLifecycle::ActiveCore { .. }) {
+                raw.extend_from_slice(&id.to_le_bytes());
+                raw.extend_from_slice(&rec.identity.node_id);
+                raw.extend_from_slice(&rec.identity.ots_merkle_root);
+            }
+        }
+        domain_digest_256(b"VRNM_VALSET_ROOT_V1", &[&self.current_epoch.to_le_bytes(), &raw])
+    }
+
+    /// Permissionlessly bond a new candidate validator into `OuterPoolProbation`.
+    pub fn submit_bond_tx(
+        &mut self,
+        tx: &BondValidatorTx,
+        verifier: &dyn ConsensusAuthVerifier,
+        tokenomics: &mut TokenomicsEngine,
+    ) -> Result<(), RegistryError> {
+        let vid = tx.identity.validator_id;
+        if self.records.contains_key(&vid) {
+            return Err(RegistryError::ValidatorAlreadyRegistered(vid));
+        }
+        let msg = tx.sign_bytes();
+        if !verifier.verify_validator_vote(vid, &msg, &tx.sig) {
+            return Err(RegistryError::InvalidSignature(format!(
+                "BondValidatorTx failed signature check for validator {vid}"
+            )));
+        }
+
+        // Enforce flat equal bond matching TokenomicsEngine required_bond.
+        tokenomics
+            .register_validator(vid, tx.bond_amount)
+            .map_err(|e| RegistryError::TokenomicsError(e.to_string()))?;
+
+        self.records.insert(
+            vid,
+            ValidatorRecord {
+                identity: tx.identity.clone(),
+                lifecycle: ValidatorLifecycle::OuterPoolProbation {
+                    joined_epoch: self.current_epoch,
+                },
+                bond_locked: tx.bond_amount,
+                verified_pop_epochs: 0,
+                last_pop_epoch: None,
+                slashing_count: 0,
+            },
+        );
+        Ok(())
+    }
+
+    /// Record a cryptographically authenticated Proof-of-Pad epoch pass for `validator_id`,
+    /// rejecting [`PopTransportProvenance::SimulatedDevnet`] on mainnet.
+    pub fn record_verified_pop(
+        &mut self,
+        validator_id: ValidatorId,
+        epoch: u64,
+        provenance: PopTransportProvenance,
+    ) -> Result<(), RegistryError> {
+        provenance
+            .verify_mainnet_provenance(self.allow_simulated_pop)
+            .map_err(|_| RegistryError::SimulatedPopForbidden)?;
+        let rec = self
+            .records
+            .get_mut(&validator_id)
+            .ok_or(RegistryError::ValidatorNotFound(validator_id))?;
+        if matches!(
+            rec.lifecycle,
+            ValidatorLifecycle::Ejected { .. } | ValidatorLifecycle::Exited { .. }
+        ) {
+            return Err(RegistryError::InvalidLifecycleTransition(
+                "ejected/exited validator cannot earn PoP credit".into(),
+            ));
+        }
+        if rec.last_pop_epoch != Some(epoch) {
+            rec.verified_pop_epochs = rec.verified_pop_epochs.saturating_add(1);
+            rec.last_pop_epoch = Some(epoch);
+        }
+        Ok(())
+    }
+
+    /// Permissionlessly initiate exit from ActiveCore -> `Unbonding` (60-epoch slashable lockup).
+    pub fn submit_unbond_tx(
+        &mut self,
+        tx: &UnbondValidatorTx,
+        verifier: &dyn ConsensusAuthVerifier,
+        tokenomics: &mut TokenomicsEngine,
+    ) -> Result<u64, RegistryError> {
+        let msg = tx.sign_bytes();
+        if !verifier.verify_validator_vote(tx.validator_id, &msg, &tx.sig) {
+            return Err(RegistryError::InvalidSignature(format!(
+                "UnbondValidatorTx failed signature check for validator {}",
+                tx.validator_id
+            )));
+        }
+        let rec = self
+            .records
+            .get_mut(&tx.validator_id)
+            .ok_or(RegistryError::ValidatorNotFound(tx.validator_id))?;
+        if !matches!(rec.lifecycle, ValidatorLifecycle::ActiveCore { .. }) {
+            return Err(RegistryError::InvalidLifecycleTransition(
+                "only ActiveCore validators can unbond".into(),
+            ));
+        }
+        let unlock_epoch = self
+            .current_epoch
+            .saturating_add(self.bond_policy.unbonding_epochs);
+        tokenomics
+            .initiate_unbonding(tx.validator_id, unlock_epoch)
+            .map_err(|e| RegistryError::TokenomicsError(e.to_string()))?;
+        rec.lifecycle = ValidatorLifecycle::Unbonding {
+            exit_epoch: self.current_epoch,
+            unlock_epoch,
+        };
+        Ok(unlock_epoch)
+    }
+
+    /// Complete unbonding once `current_epoch >= unlock_epoch` (only if never slashed/ejected!).
+    pub fn finalize_unbonding(
+        &mut self,
+        validator_id: ValidatorId,
+        tokenomics: &mut TokenomicsEngine,
+    ) -> Result<u64, RegistryError> {
+        let rec = self
+            .records
+            .get_mut(&validator_id)
+            .ok_or(RegistryError::ValidatorNotFound(validator_id))?;
+        let ValidatorLifecycle::Unbonding { unlock_epoch, .. } = rec.lifecycle else {
+            return Err(RegistryError::InvalidLifecycleTransition(
+                "validator is not in Unbonding state".into(),
+            ));
+        };
+        if self.current_epoch < unlock_epoch {
+            return Err(RegistryError::UnbondingNotReady {
+                current_epoch: self.current_epoch,
+                unlock_epoch,
+            });
+        }
+        let released = tokenomics
+            .finalize_unbonding(validator_id, self.current_epoch)
+            .map_err(|e| RegistryError::TokenomicsError(e.to_string()))?;
+        rec.bond_locked = 0;
+        rec.lifecycle = ValidatorLifecycle::Exited {
+            completed_epoch: self.current_epoch,
+        };
+        Ok(released)
+    }
+
+    /// Verify an [`EquivocationProof`] and immediately burn 100% of the offending validator's
+    /// bond + permanently eject them — works during BOTH `ActiveCore` AND `Unbonding` lockup!
+    pub fn apply_equivocation_proof(
+        &mut self,
+        proof: &EquivocationProof,
+        verifier: &dyn ConsensusAuthVerifier,
+        tokenomics: &mut TokenomicsEngine,
+    ) -> Result<u64, RegistryError> {
+        proof
+            .verify(verifier)
+            .map_err(|e| RegistryError::FraudVerificationFailed(e.to_string()))?;
+        let vid = proof.validator_id;
+        let rec = self
+            .records
+            .get_mut(&vid)
+            .ok_or(RegistryError::ValidatorNotFound(vid))?;
+        if matches!(rec.lifecycle, ValidatorLifecycle::Ejected { .. }) {
+            return Ok(0);
+        }
+        let slash_rcpt = tokenomics
+            .slash_validator(vid, SlashingOffense::Equivocation)
+            .map_err(|e| RegistryError::TokenomicsError(e.to_string()))?;
+        rec.bond_locked = slash_rcpt.remaining_bond;
+        rec.slashing_count = rec.slashing_count.saturating_add(1);
+        rec.lifecycle = ValidatorLifecycle::Ejected {
+            slashed_epoch: self.current_epoch,
+        };
+        Ok(slash_rcpt.slashed_amount)
+    }
+
+    /// Deterministically advance to `next_epoch` and promote probation-complete, PoP-verified,
+    /// 4D-diverse candidates from `OuterPoolProbation` into `ActiveCore`, obeying slow-churn caps
+    /// and verifiable selection seeded by `(beacon_output.gamma, locked_prev_header_hash)`.
+    pub fn rotate_epoch_committee(
+        &mut self,
+        beacon: &EpochBeaconOutput,
+        locked_prev_header_hash: Digest32,
+    ) -> Result<CommitteeRotationReceipt, RegistryError> {
+        self.current_epoch = self.current_epoch.saturating_add(1);
+        let epoch = self.current_epoch;
+
+        // Mix threshold beacon gamma with finality-locked header hash so even a biased beacon
+        // cannot grind committee selection without rewriting locked finality history!
+        let selection_seed = domain_digest_256(
+            b"VRNM_COMMITTEE_SELECT_V1",
+            &[
+                &epoch.to_le_bytes(),
+                &beacon.gamma.to_le_bytes(),
+                &locked_prev_header_hash,
+            ],
+        );
+
+        let current_core = self.active_core_ids();
+        let bft = compute_bft_params(current_core.len().max(4))
+            .map_err(|e| RegistryError::InvalidLifecycleTransition(e.to_string()))?;
+        let window_start = epoch.saturating_sub(self.bond_policy.rotation_window_epochs);
+        self.recent_rotations.retain(|&(ep, _)| ep >= window_start);
+        let used_in_window: usize = self.recent_rotations.iter().map(|&(_, c)| c).sum();
+        let max_rotations = max_core_rotations_per_window(bft);
+        let remaining_churn = max_rotations.saturating_sub(used_in_window);
+        let free_seats = self.max_core_seats.saturating_sub(current_core.len());
+        let max_promote = remaining_churn.min(free_seats);
+
+        // Gather eligible OuterPoolProbation candidates who finished probation + >=1 verified PoP.
+        let mut eligible: Vec<ValidatorId> = self
+            .records
+            .iter()
+            .filter_map(|(&id, rec)| match rec.lifecycle {
+                ValidatorLifecycle::OuterPoolProbation { joined_epoch }
+                    if self.bond_policy.is_probation_complete(joined_epoch, epoch)
+                        && rec.verified_pop_epochs >= 1 =>
+                {
+                    Some(id)
+                }
+                _ => None,
+            })
+            .collect();
+
+        // Deterministic priority ordering derived from `selection_seed`.
+        eligible.sort_by_key(|&vid| {
+            domain_digest_256(
+                b"VRNM_CANDIDATE_RANK_V1",
+                &[&selection_seed, &vid.to_le_bytes()],
+            )
+        });
+
+        let mut promoted = Vec::new();
+        let mut candidate_profiles: Vec<QuorumDiversityProfile> = current_core
+            .iter()
+            .filter_map(|id| self.records.get(id).map(|r| r.identity.diversity))
+            .collect();
+
+        for vid in eligible {
+            if promoted.len() >= max_promote {
+                break;
+            }
+            let div = self.records[&vid].identity.diversity;
+            let mut trial_profiles = candidate_profiles.clone();
+            trial_profiles.push(div);
+            if let Ok(trial_bft) = compute_bft_params(trial_profiles.len())
+                && self
+                    .diversity_policy
+                    .validate(&trial_profiles, trial_bft)
+                    .is_ok()
+            {
+                candidate_profiles = trial_profiles;
+                if let Some(rec) = self.records.get_mut(&vid) {
+                    rec.lifecycle = ValidatorLifecycle::ActiveCore {
+                        admitted_epoch: epoch,
+                    };
+                }
+                promoted.push(vid);
+            }
+        }
+
+        if !promoted.is_empty() {
+            self.recent_rotations.push((epoch, promoted.len()));
+        }
+
+        let active_core = self.active_core_ids();
+        let validator_set_root = self.validator_set_root();
+        Ok(CommitteeRotationReceipt {
+            epoch,
+            selection_seed,
+            promoted_to_core: promoted,
+            active_core,
+            validator_set_root,
+        })
+    }
+}
+
+// ============================================================================
+// Unit & Adversarial Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dynamic_quorum::{
+        COMPILER_GCCRS, COMPILER_MRUSTC, COMPILER_RUSTC_CRANELIFT, COMPILER_RUSTC_LLVM,
+        CPU_ISA_AARCH64, CPU_ISA_POWERPC64, CPU_ISA_RISCV64, CPU_ISA_X86_64, OS_FAMILY_FREEBSD,
+        OS_FAMILY_LINUX, OS_FAMILY_MACOS, OS_FAMILY_OPENBSD,
+    };
+    use crate::p2p_mesh::derive_node_id;
+    use crate::safety_finality::{
+        BlockHeader, GENESIS_HEADER_HASH, HashOtsValidatorKey, ValidatorAuthRegistry, VotePhase,
+    };
+    use crate::tokenomics::{DEFAULT_REQUIRED_BOND, VERN_PER_VRNM};
+
+    fn diverse_profile(idx: usize) -> QuorumDiversityProfile {
+        let os = match idx {
+            0 => OS_FAMILY_LINUX,
+            1 => OS_FAMILY_FREEBSD,
+            2 => OS_FAMILY_OPENBSD,
+            3 => OS_FAMILY_MACOS,
+            other => (10 + other) as u8,
+        };
+        let isa = match idx {
+            0 => CPU_ISA_X86_64,
+            1 => CPU_ISA_AARCH64,
+            2 => CPU_ISA_RISCV64,
+            3 => CPU_ISA_POWERPC64,
+            other => (10 + other) as u8,
+        };
+        let comp = match idx {
+            0 => COMPILER_RUSTC_LLVM,
+            1 => COMPILER_RUSTC_CRANELIFT,
+            2 => COMPILER_GCCRS,
+            3 => COMPILER_MRUSTC,
+            other => (10 + other) as u8,
+        };
+        QuorumDiversityProfile {
+            os_family: os,
+            cpu_isa: isa,
+            compiler_lineage: comp,
+            asn: 64_500 + idx as u32,
+            geo_cell_id: (idx % 16) as u16,
+        }
+    }
+
+    fn make_identity(id: u64, key: &HashOtsValidatorKey) -> ValidatorIdentity {
+        ValidatorIdentity {
+            validator_id: id,
+            node_id: derive_node_id(b"validator", id),
+            ots_merkle_root: key.public_key().key_root(),
+            uss_commitment: None,
+            diversity: diverse_profile(id as usize),
+        }
+    }
+
+    #[test]
+    fn test_permissionless_admission_probation_unbonding_and_post_exit_equivocation_slashing() {
+        let mut tok = TokenomicsEngine::with_defaults();
+        tok.mint_genesis_supply(500_000 * VERN_PER_VRNM).unwrap();
+
+        let mut auth = ValidatorAuthRegistry::new();
+        let mut keys = Vec::new();
+        let mut genesis_vals = Vec::new();
+        for id in 0..4u64 {
+            let mut seed = [0u8; 32];
+            seed[0] = (id + 1) as u8;
+            let k = HashOtsValidatorKey::from_seed(id, seed);
+            auth.register_public_key(k.public_key());
+            genesis_vals.push(make_identity(id, &k));
+            keys.push(k);
+        }
+
+        let mut bond_policy = CoreBondPolicy::default();
+        bond_policy.outer_pool_probation_epochs = 2;
+        bond_policy.unbonding_epochs = 3;
+
+        let mut reg = ValidatorRegistry::from_genesis(
+            GenesisConfig {
+                chain_id: "vernam-mainnet-1".into(),
+                genesis_timestamp_secs: 1_700_000_000,
+                genesis_validators: genesis_vals,
+                bond_policy,
+                diversity_policy: QuorumDiversityPolicy::default(),
+                allow_simulated_pop: false,
+                max_core_seats: 16,
+            },
+            &mut tok,
+        )
+        .expect("init genesis registry");
+
+        // Candidate V4 joins permissionlessly with signed BondValidatorTx.
+        let k4 = HashOtsValidatorKey::from_seed(4, [0x44; 32]);
+        auth.register_public_key(k4.public_key());
+        let id4 = make_identity(4, &k4);
+        let mut bond_tx = BondValidatorTx {
+            identity: id4,
+            bond_amount: DEFAULT_REQUIRED_BOND,
+            epoch: 0,
+            sig: ValidatorVoteSig {
+                validator_id: 4,
+                ots_sig_bytes: Vec::new(),
+                uss_tag: None,
+            },
+        };
+        bond_tx.sig = k4.sign_message(&bond_tx.sign_bytes());
+        reg.submit_bond_tx(&bond_tx, &auth, &mut tok).unwrap();
+
+        // Mainnet rejects SimulatedDevnet PoP provenance!
+        assert!(matches!(
+            reg.record_verified_pop(4, 1, PopTransportProvenance::SimulatedDevnet),
+            Err(RegistryError::SimulatedPopForbidden)
+        ));
+        // Real Tier-1 ETSI QKD PoP succeeds.
+        reg.record_verified_pop(4, 1, PopTransportProvenance::Tier1EtsiQkd)
+            .unwrap();
+
+        let beacon = EpochBeaconOutput {
+            epoch: 1,
+            gamma: 0x1234_5678_9ABC_DEF1u128,
+            qualified_validators: vec![0, 1, 2, 3],
+            reconstructed_validators: Vec::new(),
+            disqualified_validators: Vec::new(),
+        };
+
+        // Epoch 1: probation not yet complete (joined 0, need 2 epochs).
+        let r1 = reg.rotate_epoch_committee(&beacon, [0x11; 32]).unwrap();
+        assert!(r1.promoted_to_core.is_empty());
+
+        // Epoch 2: probation complete -> V4 promoted to ActiveCore permissionlessly!
+        let r2 = reg.rotate_epoch_committee(&beacon, [0x22; 32]).unwrap();
+        assert_eq!(r2.promoted_to_core, vec![4]);
+        assert!(reg.active_core_ids().contains(&4));
+
+        // V4 initiates permissionless unbonding (locked for 3 epochs).
+        let mut unbond_tx = UnbondValidatorTx {
+            validator_id: 4,
+            epoch: 2,
+            sig: ValidatorVoteSig {
+                validator_id: 4,
+                ots_sig_bytes: Vec::new(),
+                uss_tag: None,
+            },
+        };
+        unbond_tx.sig = k4.sign_message(&unbond_tx.sign_bytes());
+        let unlock_ep = reg.submit_unbond_tx(&unbond_tx, &auth, &mut tok).unwrap();
+        assert_eq!(unlock_ep, 5);
+
+        // During unbonding lockup, V4 attempts a post-exit equivocation -> 100% SLASHED!
+        let h_a = BlockHeader {
+            height: 10,
+            epoch: 2,
+            view: 0,
+            proposer_id: 4,
+            prev_header_hash: GENESIS_HEADER_HASH,
+            tx_root: [0xAA; 32],
+            state_root: [0xAA; 32],
+            validator_set_root: [0x01; 32],
+            nullifier_root: [0x02; 32],
+            total_minted: 1_000,
+            total_burned: 0,
+            circulating_supply: 1_000,
+            timestamp_secs: 1_700_000_010,
+        };
+        let mut h_b = h_a.clone();
+        h_b.state_root = [0xBB; 32];
+        let proof = EquivocationProof {
+            validator_id: 4,
+            height: 10,
+            view_a: 0,
+            view_b: 0,
+            phase: VotePhase::HeaderFinality,
+            sig_a: k4.sign_message(&h_a.vote_sign_bytes(VotePhase::HeaderFinality)),
+            header_a: h_a,
+            sig_b: k4.sign_message(&h_b.vote_sign_bytes(VotePhase::HeaderFinality)),
+            header_b: h_b,
+        };
+        let burned = reg.apply_equivocation_proof(&proof, &auth, &mut tok).unwrap();
+        assert_eq!(burned, DEFAULT_REQUIRED_BOND);
+        assert!(matches!(
+            reg.record(4).unwrap().lifecycle,
+            ValidatorLifecycle::Ejected { .. }
+        ));
+    }
+}

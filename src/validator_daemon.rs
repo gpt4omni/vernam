@@ -57,7 +57,12 @@ use crate::pop_mining::{
     BeaconPairingSchedule, BilateralPopSubmission, DEFAULT_CHALLENGE_SLOT_COUNT, PeerReceiptKey,
     PopAuditor, PopEpochCoordinator, PopEpochReport, PopMiner, PopReplayRegistry,
 };
-use crate::tokenomics::{FeeLane, TokenomicsEngine, VERN_PER_VRNM, ValidatorId};
+use crate::safety_finality::{
+    ConsensusAuthVerifier, DEFAULT_MAX_REORG_DEPTH, FinalityGuard, FraudAction, FraudProof,
+};
+use crate::tokenomics::{
+    FeeLane, SlashingOffense, TokenomicsEngine, VERN_PER_VRNM, ValidatorId,
+};
 
 // ============================================================================
 // Constants
@@ -921,6 +926,8 @@ pub struct ValidatorClusterOrchestrator {
     tokenomics: TokenomicsEngine,
     /// Cluster-wide sliding-window Proof-of-Pad anti-replay registry.
     replay_registry: PopReplayRegistry,
+    /// Client-side finality lock & 99.9%-adversary Emergency Safety Freeze guard.
+    finality_guard: FinalityGuard,
     /// Monotonic chain height across finalized blocks.
     chain_height: u64,
     /// Monotonic counter for extended-committee shielded transfer IDs & PSS refresh IDs.
@@ -1062,6 +1069,9 @@ impl ValidatorClusterOrchestrator {
         let _epoch0 = tokenomics.settle_epoch();
         debug_assert_eq!(tokenomics.current_epoch(), 1);
 
+        let finality_guard = FinalityGuard::new(num_validators, DEFAULT_MAX_REORG_DEPTH)
+            .map_err(|e| format!("failed to init FinalityGuard: {e}"))?;
+
         Ok(Self {
             num_validators,
             num_buckets,
@@ -1072,6 +1082,7 @@ impl ValidatorClusterOrchestrator {
             bft_cluster,
             tokenomics,
             replay_registry: PopReplayRegistry::default(),
+            finality_guard,
             chain_height: 0,
             next_extended_tx_id: 0,
             next_extended_refresh_id: 1,
@@ -1238,11 +1249,55 @@ impl ValidatorClusterOrchestrator {
         Ok(receipt)
     }
 
+    /// Borrow the cluster's client-side [`FinalityGuard`].
+    pub fn finality_guard(&self) -> &FinalityGuard {
+        &self.finality_guard
+    }
+
+    /// Mutably borrow the cluster's [`FinalityGuard`] (e.g. to pin a subjective checkpoint).
+    pub fn finality_guard_mut(&mut self) -> &mut FinalityGuard {
+        &mut self.finality_guard
+    }
+
+    /// Ingest a 1-of-N cryptographic [`FraudProof`] (equivocation or invalid state transition):
+    /// verifies signatures, immediately burns 100% of every proven offender's bond in
+    /// `self.tokenomics`, and enters Emergency Safety Freeze if `> f` validators equivocated.
+    pub fn ingest_fraud_proof(
+        &mut self,
+        proof: FraudProof,
+        verifier: &dyn ConsensusAuthVerifier,
+    ) -> Result<FraudAction, String> {
+        let action = self
+            .finality_guard
+            .submit_fraud_proof(proof, verifier)
+            .map_err(|e| format!("fraud proof verification failed: {e}"))?;
+        let offenders = match &action {
+            FraudAction::SlashValidators { validators, .. }
+            | FraudAction::SlashAndSafetyFreeze { validators, .. } => validators.as_slice(),
+            FraudAction::AlreadyProcessed => &[],
+        };
+        for &vid in offenders {
+            let _ = self
+                .tokenomics
+                .slash_validator(vid, SlashingOffense::Equivocation);
+        }
+        Ok(action)
+    }
+
     /// Submit a batch of Express [`BinaryTx`] transactions through the cluster's BFT consensus.
     pub fn finalize_express_bft_block(
         &mut self,
         txs: Vec<BinaryTx>,
     ) -> Result<Option<BlockCertificate>, String> {
+        if self.finality_guard.is_safety_frozen() {
+            return Err(format!(
+                "cluster is in Emergency Safety Freeze: {}",
+                self.finality_guard
+                    .freeze_status()
+                    .reason
+                    .unwrap_or_else(|| "equivocation/fraud threshold exceeded".to_string())
+            ));
+        }
         let cert = if let Some(ref mut bft) = self.bft_cluster {
             let c = bft
                 .propose_and_finalize_batch(txs)
@@ -2367,6 +2422,82 @@ mod tests {
         for i in 0..7 {
             assert_ne!(before.daemon_shares[i].1, after.daemon_shares[i].1);
         }
+
+        cluster.shutdown();
+    }
+
+    #[test]
+    fn test_orchestrator_equivocation_proof_slashes_100_percent_and_freezes_cluster() {
+        use crate::safety_finality::{
+            BlockHeader, EquivocationProof, GENESIS_HEADER_HASH, HashOtsValidatorKey,
+            ValidatorAuthRegistry, VotePhase,
+        };
+        use crate::tokenomics::ValidatorStatus;
+
+        let mut cluster = ValidatorClusterOrchestrator::spawn_local_tcp_cluster(4, 1)
+            .expect("spawn 4-validator cluster");
+        let mut auth = ValidatorAuthRegistry::new();
+        let k0 = HashOtsValidatorKey::from_seed(0, [0x01; 32]);
+        let k1 = HashOtsValidatorKey::from_seed(1, [0x02; 32]);
+        auth.register_public_key(k0.public_key());
+        auth.register_public_key(k1.public_key());
+
+        let make_eq = |vid: u64, key: &HashOtsValidatorKey| {
+            let h_a = BlockHeader {
+                height: 1,
+                epoch: 1,
+                view: 0,
+                proposer_id: vid,
+                prev_header_hash: GENESIS_HEADER_HASH,
+                tx_root: [0x11; 32],
+                state_root: [0x11; 32],
+                validator_set_root: [0x01; 32],
+                nullifier_root: [0x02; 32],
+                total_minted: 1_000,
+                total_burned: 0,
+                circulating_supply: 1_000,
+                timestamp_secs: 1_700_000_001,
+            };
+            let mut h_b = h_a.clone();
+            h_b.state_root = [0x99; 32];
+            FraudProof::Equivocation(EquivocationProof {
+                validator_id: vid,
+                height: 1,
+                view_a: 0,
+                view_b: 0,
+                phase: VotePhase::Commit,
+                sig_a: key.sign_message(&h_a.vote_sign_bytes(VotePhase::Commit)),
+                header_a: h_a,
+                sig_b: key.sign_message(&h_b.vote_sign_bytes(VotePhase::Commit)),
+                header_b: h_b,
+            })
+        };
+
+        // 1st equivocator (== f = 1): 100% slashed & ejected, not yet frozen.
+        let act0 = cluster
+            .ingest_fraud_proof(make_eq(0, &k0), &auth)
+            .expect("ingest V0 equivocation");
+        assert!(matches!(act0, FraudAction::SlashValidators { .. }));
+        assert_eq!(cluster.tokenomics().vault(0).unwrap().bond, 0);
+        assert_eq!(
+            cluster.tokenomics().vault(0).unwrap().status,
+            ValidatorStatus::Ejected
+        );
+        assert!(!cluster.finality_guard().is_safety_frozen());
+
+        // 2nd equivocator (> f = 1): 100% slashed AND cluster enters Emergency Safety Freeze!
+        let act1 = cluster
+            .ingest_fraud_proof(make_eq(1, &k1), &auth)
+            .expect("ingest V1 equivocation");
+        assert!(matches!(act1, FraudAction::SlashAndSafetyFreeze { .. }));
+        assert_eq!(cluster.tokenomics().vault(1).unwrap().bond, 0);
+        assert!(cluster.finality_guard().is_safety_frozen());
+
+        // Attempting to finalize any new BFT block MUST fail while frozen!
+        let err = cluster
+            .finalize_express_bft_block(Vec::new())
+            .expect_err("frozen cluster must refuse new blocks");
+        assert!(err.contains("Emergency Safety Freeze"));
 
         cluster.shutdown();
     }
