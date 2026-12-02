@@ -99,8 +99,8 @@ use vernam_rs::qkd::{
 };
 use vernam_rs::rpc_gateway::{RpcGatewayConfig, StatelessRpcGateway};
 use vernam_rs::safety_finality::{
-    BlockHeader, EquivocationProof, FraudAction, FraudProof, LightClient, QuorumCertificate,
-    VotePhase,
+    BlockHeader, EquivocationProof, FraudAction, FraudProof, HashOtsPublicKey, LightClient,
+    QuorumCertificate, VotePhase,
 };
 use vernam_rs::spdz_mpc::{
     CheaterReason, ItCwCommitmentScheme, SpdzCommitteeConfig, SpdzProtocolEngine,
@@ -109,12 +109,14 @@ use vernam_rs::state_validity::{
     DeterministicStateEngine, FraudProofKind, StateFraudProof, TxKind, ValidatedTx,
 };
 use vernam_rs::testnet_server::{
-    TestnetConfig, TestnetServer, parse_hex_32, parse_hex_u128, parse_json_str, parse_json_u64,
-    parse_json_u64_array,
+    TestnetConfig, TestnetServer, devnet_genesis_validator_pubkeys, format_validator_pubkeys_json,
+    load_checkpoints_file, load_validator_pubkeys_file, parse_hex_32, parse_hex_u128,
+    parse_json_str, parse_json_u64, parse_json_u64_array,
 };
 use vernam_rs::tokenomics::{
-    EpochContribution, FeeLane, MAX_SUPPLY, OneTimeAuditKey, SHARD_MAX_FEE_MULTIPLIER,
-    ShardDynamicFeeMarket, SlashingOffense, TokenomicsEngine, VERN_PER_VRNM,
+    DEFAULT_EXPRESS_FEE, DEFAULT_SHIELDED_FEE, EpochContribution, FeeLane, MAX_SUPPLY,
+    OneTimeAuditKey, SHARD_MAX_FEE_MULTIPLIER, ShardDynamicFeeMarket, SlashingOffense,
+    TokenomicsEngine, VERN_PER_VRNM,
 };
 use vernam_rs::turbo_crypto::run_turbo_crypto_bench;
 use vernam_rs::turbo_express::run_turbo_express_bench;
@@ -369,6 +371,105 @@ fn resolve_safe_min_leaf(
     }
 }
 
+/// Resolve safe `min_unused_leaf` for `vrnm wallet prepare-tx` (H-06).
+///
+/// Tracks the local watch-only leaf floor in `<watch_dir>/watch_min_leaf.seq` (or
+/// `~/.vernam/wallets/watch_leaf_<addr16>.seq`) and enforces [`MAX_AUTO_RPC_LEAF_FAST_FORWARD`]
+/// (`<= 16` leaves) unless `--min-leaf <u32>` is explicitly passed by the operator.
+fn resolve_prepare_tx_min_leaf(
+    args: &[String],
+    watch_dir_opt: Option<&Path>,
+    addr: &VernamAddress,
+    acct_json: Option<&str>,
+) -> Result<(u32, PathBuf), String> {
+    let seq_path = match watch_dir_opt {
+        Some(d) => d.join("watch_min_leaf.seq"),
+        None => wallet_base_dir().join(format!("watch_leaf_{}.seq", &addr.to_hex()[..16])),
+    };
+    let local_next_leaf: u32 = fs::read_to_string(&seq_path)
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+    let resolved = resolve_safe_min_leaf(args, local_next_leaf, acct_json)?
+        .unwrap_or(local_next_leaf);
+    Ok((resolved, seq_path))
+}
+
+fn persist_prepare_tx_leaf_floor(seq_path: &Path, used_or_min_leaf: u32) {
+    let cur: u32 = fs::read_to_string(seq_path)
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+    let next = used_or_min_leaf.max(cur).saturating_add(1);
+    if let Some(parent) = seq_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp = seq_path.with_extension("seq.tmp");
+    if fs::write(&tmp, format!("{next}\n")).is_ok() {
+        let _ = fs::rename(&tmp, seq_path);
+    }
+}
+
+/// Resolve validator public keys for live CLI servers (`vrnm testnet`, `vrnm node`, `vrnm gateway`, C-13).
+///
+/// - Checks `--validator-keys <path>`, `--validator-pubkeys <path>`, and `VRNM_VALIDATOR_KEYS_FILE`.
+/// - In `--hardened` mode, FAILS CLOSED if no explicit validator public-key file was provided.
+/// - In default (non-hardened) devnet mode, auto-bootstraps deterministic genesis devnet keys
+///   (`0..committee_size`) so `ValidatorAuthRegistry` is NEVER empty.
+/// - If `--validator-keys-export <path>` is passed, writes the active public keys as canonical JSON.
+fn resolve_server_validator_keys(
+    args: &[String],
+    hardened: bool,
+    committee_size: usize,
+    server_name: &str,
+) -> Result<(Vec<HashOtsPublicKey>, bool), String> {
+    let explicit_path = get_flag(args, "--validator-keys")
+        .or_else(|| get_flag(args, "--validator-pubkeys"))
+        .or_else(|| {
+            env::var("VRNM_VALIDATOR_KEYS_FILE")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+
+    let (keys, is_explicit) = if let Some(path_str) = explicit_path {
+        let loaded = load_validator_pubkeys_file(Path::new(&path_str))?;
+        (loaded, true)
+    } else if hardened {
+        return Err(format!(
+            "C-13: {server_name} --hardened requires explicit validator public keys via --validator-keys <path> (or --validator-pubkeys / VRNM_VALIDATOR_KEYS_FILE); refusing to boot with empty or devnet-default ValidatorAuthRegistry"
+        ));
+    } else {
+        let n = committee_size.max(1);
+        (devnet_genesis_validator_pubkeys(n), false)
+    };
+
+    if let Some(export_path) = get_flag(args, "--validator-keys-export") {
+        let json = format_validator_pubkeys_json(&keys);
+        write_file_atomic_0600(Path::new(&export_path), json.as_bytes())?;
+    }
+    Ok((keys, is_explicit))
+}
+
+fn cmd_validator_keys_export(args: &[String]) -> Result<(), String> {
+    let count: usize = match get_flag(args, "--validators") {
+        Some(s) => s.parse().map_err(|_| "invalid --validators <usize>")?,
+        None => 4,
+    };
+    if count == 0 || count > 256 {
+        return Err("--validators must be in 1..=256".to_string());
+    }
+    let keys = devnet_genesis_validator_pubkeys(count);
+    let json = format_validator_pubkeys_json(&keys);
+    if let Some(out_path) = get_flag(args, "--out") {
+        write_file_atomic_0600(Path::new(&out_path), json.as_bytes())?;
+        println!("Exported {count} deterministic genesis validator public keys to {out_path}");
+    } else {
+        print!("{json}");
+    }
+    Ok(())
+}
+
 /// Persist a blinded `ClientBlindedVault` deposit note atomically with `0600` permissions (M-17).
 fn persist_blinded_deposit_note_0600(
     wallet_dir: &Path,
@@ -613,21 +714,42 @@ fn cmd_gateway(args: &[String]) -> Result<(), String> {
         Some(s) => s.parse().map_err(|_| "invalid --committee <usize>")?,
         None => 4,
     };
+    let hardened = has_flag(args, "--hardened");
+    let (validator_keys, explicit_keys) =
+        resolve_server_validator_keys(args, hardened, committee_size, "vrnm gateway")?;
+    let checkpoints = match get_flag(args, "--checkpoint") {
+        Some(cp_path) => load_checkpoints_file(Path::new(&cp_path))?,
+        None => Vec::new(),
+    };
 
     let cfg = RpcGatewayConfig {
         bind_addr: bind_addr.clone(),
         upstream_nodes: upstreams.clone(),
         committee_size,
-        checkpoints: Vec::new(),
+        checkpoints: checkpoints.clone(),
     };
-    let gw = StatelessRpcGateway::bind(cfg).map_err(|e| format!("failed to bind gateway: {e}"))?;
+    let gw = StatelessRpcGateway::bind_with_validator_keys(cfg, validator_keys.clone())
+        .map_err(|e| format!("failed to bind gateway: {e}"))?;
     gw.start()
         .map_err(|e| format!("failed to start gateway: {e}"))?;
     println!("========================================================================");
-    println!("  VERNAM (VRNM) v3.0 STATELESS RPC & EXPLORER GATEWAY RUNNING");
+    println!(
+        "  VERNAM (VRNM) v4.5 STATELESS RPC & EXPLORER GATEWAY RUNNING{}",
+        if hardened { " [HARDENED]" } else { "" }
+    );
     println!("  Listen Address  : http://{}/", gw.local_addr());
     println!("  Custodial Keys  : 0 (zero user secrets, zero validator shares)");
     println!("  Upstream Nodes  : {}", upstreams.join(", "));
+    println!(
+        "  Validator Keys  : {} loaded ({})",
+        validator_keys.len(),
+        if explicit_keys {
+            "explicit --validator-keys"
+        } else {
+            "deterministic devnet genesis keys - pass --validator-keys for production"
+        }
+    );
+    println!("  Checkpoints     : {} pinned", checkpoints.len());
     println!("  Light Client    : Embedded 1-of-N accountable-safety verifier (committee={committee_size})");
     println!("  Endpoints       : /, /health, /status, /finality/status, /account/<addr>, /tx/signed, /fraud/submit (POST /uss/share intentionally blocked -> deliver pairwise)");
     println!("========================================================================");
@@ -1464,6 +1586,9 @@ fn cmd_node(args: &[String]) -> Result<(), String> {
         None => None,
     };
 
+    let (validator_keys, explicit_keys) =
+        resolve_server_validator_keys(args, hardened, 4, "vrnm node")?;
+
     let cfg = P2pNodeConfig {
         node_id,
         bind_addr: bind_addr.clone(),
@@ -1473,23 +1598,37 @@ fn cmd_node(args: &[String]) -> Result<(), String> {
         cluster_seal_key,
     };
     let node = if hardened {
-        P2pNode::bind_hardened(cfg)
+        P2pNode::bind_hardened_with_validator_keys(cfg, validator_keys.clone())
+            .map_err(|e| format!("failed to bind P2P node: {e}"))?
     } else {
-        P2pNode::bind(cfg)
-    }
-    .map_err(|e| format!("failed to bind P2P node: {e}"))?;
+        let n = P2pNode::bind(cfg).map_err(|e| format!("failed to bind P2P node: {e}"))?;
+        if explicit_keys {
+            n.set_validator_pubkeys(validator_keys.clone())
+                .map_err(|e| format!("failed to install validator keys: {e}"))?;
+        }
+        n
+    };
     if let Some(dir) = data_dir {
         node.enable_persistence(dir)
             .map_err(|e| format!("failed to enable P2P persistence: {e}"))?;
     }
     println!("========================================================================");
     println!(
-        "  VERNAM (VRNM) v4.1 DECENTRALIZED P2P VALIDATOR NODE RUNNING{}",
+        "  VERNAM (VRNM) v4.5 DECENTRALIZED P2P VALIDATOR NODE RUNNING{}",
         if hardened { " [HARDENED]" } else { "" }
     );
     println!("  Node ID         : {node_id}");
     println!("  Listen Address  : http://{}/", node.local_addr());
     println!("  Advertised Addr : {}", node.advertise_addr());
+    println!(
+        "  Validator Keys  : {} loaded ({})",
+        validator_keys.len(),
+        if explicit_keys {
+            "explicit --validator-keys"
+        } else {
+            "deterministic devnet genesis keys - pass --validator-keys for production"
+        }
+    );
     println!(
         "  Bootstrap Seeds : {}",
         if seeds.is_empty() {
@@ -2526,24 +2665,38 @@ fn cmd_testnet(args: &[String]) -> Result<(), String> {
         cfg.data_dir = Some(PathBuf::from(data_dir));
     }
     let hardened = has_flag(args, "--hardened");
+    let (validator_keys, explicit_keys) =
+        resolve_server_validator_keys(args, hardened, 4, "vrnm testnet")?;
     let server = TestnetServer::bind(cfg.clone())
         .map_err(|e| format!("failed to bind testnet server on {}: {e}", cfg.bind_addr))?;
-    if hardened {
-        server
-            .state()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .enable_hardened_mode();
+    {
+        let state_arc = server.state();
+        let mut guard = state_arc.lock().unwrap_or_else(|e| e.into_inner());
+        if explicit_keys {
+            guard.set_validator_pubkeys(validator_keys.clone())?;
+        }
+        if hardened {
+            guard.enable_hardened_mode_strict()?;
+        }
     }
     let addr = server
         .local_addr()
         .map_err(|e| format!("local_addr error: {e}"))?;
     println!("========================================================================");
     println!(
-        "  VERNAM (VRNM) v4.1 LIVE TESTNET NODE RUNNING{}",
+        "  VERNAM (VRNM) v4.5 LIVE TESTNET NODE RUNNING{}",
         if hardened { " [HARDENED]" } else { "" }
     );
     println!("  Web Explorer & Faucet : http://{addr}/");
+    println!(
+        "  Validator Keys        : {} loaded ({})",
+        validator_keys.len(),
+        if explicit_keys {
+            "explicit --validator-keys"
+        } else {
+            "deterministic devnet genesis keys - pass --validator-keys for production"
+        }
+    );
     println!(
         "  Crash-Safe Storage    : {}",
         cfg.data_dir
@@ -2683,7 +2836,7 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
                 .map_err(|_| "invalid --amount <u64>")?;
             let fee: u64 = match get_flag(rest, "--fee") {
                 Some(s) => s.parse().map_err(|_| "invalid --fee <u64>")?,
-                None => 10_000,
+                None => DEFAULT_EXPRESS_FEE,
             };
             let explicit_nonce: Option<u64> = match get_flag(rest, "--nonce") {
                 Some(s) => Some(s.parse().map_err(|_| "invalid --nonce <u64>")?),
@@ -2697,22 +2850,13 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
             let account_json = WalletRpcClient::new(&node_url)
                 .ok()
                 .and_then(|rpc| rpc.get_account_state(&watch.address, watch.network).ok());
-            let min_unused_leaf: u32 = if let Some(s) = get_flag(rest, "--min-leaf") {
-                s.parse::<u32>().map_err(|_| "invalid --min-leaf <u32>")?
-            } else {
-                // H-08: Validate fetched min_unused_leaf via u32::try_from + tree capacity guard!
-                let fetched_opt = account_json
-                    .as_deref()
-                    .and_then(|json| parse_json_u64(json, "min_unused_leaf"));
-                match fetched_opt {
-                    Some(v) => u32::try_from(v).map_err(|_| {
-                        format!(
-                            "untrusted node returned out-of-range min_unused_leaf ({v} > u32::MAX); refusing to truncate"
-                        )
-                    })?,
-                    None => 0,
-                }
-            };
+            // H-06: Enforce MAX_AUTO_RPC_LEAF_FAST_FORWARD (<= 16) unless --min-leaf is explicitly passed!
+            let (min_unused_leaf, leaf_seq_path) = resolve_prepare_tx_min_leaf(
+                rest,
+                watch_dir.as_deref(),
+                &watch.address,
+                account_json.as_deref(),
+            )?;
             let onchain_next_nonce = account_json.as_deref().and_then(|json| {
                 parse_json_u64(json, "next_nonce")
                     .or_else(|| parse_json_u64(json, "spent_leaves"))
@@ -2738,6 +2882,7 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
                 &out_path,
             )
             .map_err(|e| format!("prepare-tx failed: {e}"))?;
+            persist_prepare_tx_leaf_floor(&leaf_seq_path, min_unused_leaf);
             println!("{}", env.human_summary());
             println!("Saved unsigned transaction envelope to {out_path} (nonce={nonce})");
             Ok(())
@@ -3099,7 +3244,7 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
                 let pass_bytes = pass_owned.as_deref().map(str::as_bytes);
                 let fee: u64 = match get_flag(rest, "--fee") {
                     Some(s) => s.parse().map_err(|_| "invalid --fee <u64>")?,
-                    None => 10_000,
+                    None => DEFAULT_SHIELDED_FEE,
                 };
                 let explicit_nonce: Option<u64> = match get_flag(rest, "--nonce") {
                     Some(s) => Some(s.parse().map_err(|_| "invalid --nonce <u64>")?),
@@ -4089,6 +4234,7 @@ fn main() {
         "security-check" => cmd_security_check(),
         "testnet" => cmd_testnet(rest),
         "validator" => cmd_validator(rest),
+        "validator-keys-export" => cmd_validator_keys_export(rest),
         "node" => cmd_node(rest),
         "pop-mine" => cmd_pop_mine(),
         "miner" => cmd_miner(rest),
@@ -4260,6 +4406,79 @@ mod cli_tests {
             resolve_safe_min_leaf(&explicit_args, 0, Some(malicious_rpc)).unwrap(),
             Some(500)
         );
+
+        // H-06 regression: vrnm wallet prepare-tx MUST enforce MAX_AUTO_RPC_LEAF_FAST_FORWARD (<= 16)!
+        let watch_dir = dir.join("watch_h06");
+        fs::create_dir_all(&watch_dir).unwrap();
+        let watch_addr = VernamAddress::from_bytes([0xAB; 32]);
+        assert!(
+            resolve_prepare_tx_min_leaf(&[], Some(&watch_dir), &watch_addr, Some("{\"min_unused_leaf\":1023}"))
+                .is_err(),
+            "H-06: prepare-tx must reject untrusted RPC min_unused_leaf jump > 16"
+        );
+        let (leaf_ok, seq_p) = resolve_prepare_tx_min_leaf(
+            &[],
+            Some(&watch_dir),
+            &watch_addr,
+            Some("{\"min_unused_leaf\":12}"),
+        )
+        .unwrap();
+        assert_eq!(leaf_ok, 12);
+        persist_prepare_tx_leaf_floor(&seq_p, leaf_ok);
+        // Now local floor is 13, so 13 + 16 = 29 is allowed while 30 is rejected!
+        assert_eq!(
+            resolve_prepare_tx_min_leaf(&[], Some(&watch_dir), &watch_addr, Some("{\"min_unused_leaf\":29}"))
+                .unwrap()
+                .0,
+            29
+        );
+        assert!(
+            resolve_prepare_tx_min_leaf(&[], Some(&watch_dir), &watch_addr, Some("{\"min_unused_leaf\":30}"))
+                .is_err()
+        );
+        // Explicit --min-leaf operator override succeeds cleanly.
+        let (leaf_override, _) = resolve_prepare_tx_min_leaf(
+            &["--min-leaf".to_string(), "900".to_string()],
+            Some(&watch_dir),
+            &watch_addr,
+            Some("{\"min_unused_leaf\":1023}"),
+        )
+        .unwrap();
+        assert_eq!(leaf_override, 900);
+
+        // C-13 regression: hardened server startup MUST fail closed without --validator-keys,
+        // devnet mode auto-bootstraps non-empty genesis keys, and export/load roundtrips cleanly!
+        let err_hard = resolve_server_validator_keys(&[], true, 4, "vrnm testnet").unwrap_err();
+        assert!(
+            err_hard.contains("C-13"),
+            "C-13: hardened CLI startup must fail closed without validator keys, got: {err_hard}"
+        );
+        let export_file = dir.join("validator_keys.json");
+        let (dev_keys, is_exp) = resolve_server_validator_keys(
+            &[
+                "--validator-keys-export".to_string(),
+                export_file.to_string_lossy().into_owned(),
+            ],
+            false,
+            4,
+            "vrnm testnet",
+        )
+        .unwrap();
+        assert!(!is_exp);
+        assert_eq!(dev_keys.len(), 4);
+        assert!(export_file.exists());
+        let (loaded_keys, is_exp2) = resolve_server_validator_keys(
+            &[
+                "--validator-keys".to_string(),
+                export_file.to_string_lossy().into_owned(),
+            ],
+            true,
+            4,
+            "vrnm gateway",
+        )
+        .unwrap();
+        assert!(is_exp2);
+        assert_eq!(loaded_keys, dev_keys);
 
         let _ = fs::remove_dir_all(&dir);
     }

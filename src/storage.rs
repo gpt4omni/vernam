@@ -460,6 +460,10 @@ pub struct RotatingCwStorageKey {
     epoch_r: HashMap<u64, u128>,
     active_pads: HashMap<(u32, u64, u64), (u128, u128)>,
     used_s: HashSet<u128>,
+    /// Monotonic high-water mark of the latest snapshot epoch recorded in `mac_pads.tape` (H-25).
+    max_snapshot_epoch: u64,
+    /// Monotonic per-`file_id` high-water mark of the latest aux blob sequence in `mac_pads.tape` (H-25).
+    max_aux_seq: HashMap<u64, u64>,
 }
 
 impl RotatingCwStorageKey {
@@ -478,6 +482,8 @@ impl RotatingCwStorageKey {
         let mut epoch_r: HashMap<u64, u128> = HashMap::new();
         let mut active_pads: HashMap<(u32, u64, u64), (u128, u128)> = HashMap::new();
         let mut used_s: HashSet<u128> = HashSet::new();
+        let mut max_snapshot_epoch: u64 = 0;
+        let mut max_aux_seq: HashMap<u64, u64> = HashMap::new();
 
         if !tape_path.exists() {
             let mut hdr = [0u8; MAC_PADS_HEADER_LEN];
@@ -498,6 +504,8 @@ impl RotatingCwStorageKey {
                 epoch_r,
                 active_pads,
                 used_s,
+                max_snapshot_epoch,
+                max_aux_seq,
             });
         }
 
@@ -588,6 +596,14 @@ impl RotatingCwStorageKey {
                     current_epoch = epoch;
                     current_r = r;
                 }
+                if domain == DOMAIN_SNAPSHOT && epoch > max_snapshot_epoch {
+                    max_snapshot_epoch = epoch;
+                }
+            } else {
+                let entry = max_aux_seq.entry(epoch).or_insert(seq);
+                if seq > *entry {
+                    *entry = seq;
+                }
             }
             active_pads.insert((domain, epoch, seq), (r, s));
             used_s.insert(s);
@@ -623,7 +639,21 @@ impl RotatingCwStorageKey {
             epoch_r,
             active_pads,
             used_s,
+            max_snapshot_epoch,
+            max_aux_seq,
         })
+    }
+
+    /// Highest snapshot epoch recorded in `mac_pads.tape` (monotonic rollback floor, H-25).
+    #[inline]
+    pub fn max_snapshot_epoch(&self) -> u64 {
+        self.max_snapshot_epoch
+    }
+
+    /// Highest auxiliary blob sequence recorded in `mac_pads.tape` for `file_id` (H-25).
+    #[inline]
+    pub fn max_aux_seq(&self, file_id: u64) -> Option<u64> {
+        self.max_aux_seq.get(&file_id).copied()
     }
 
     /// Path to the `0600` pad tape file (`mac_pads.tape`).
@@ -800,6 +830,9 @@ impl RotatingCwStorageKey {
         }
 
         self.epoch_r.insert(epoch, r);
+        if domain == DOMAIN_SNAPSHOT && epoch > self.max_snapshot_epoch {
+            self.max_snapshot_epoch = epoch;
+        }
         self.active_pads.insert((domain, epoch, seq), (r, s));
         self.used_s.insert(s);
         self.next_pad_id += 1;
@@ -825,11 +858,9 @@ impl RotatingCwStorageKey {
             });
         }
         let seq = self
-            .active_pads
-            .keys()
-            .filter(|&&(d, ep, _)| d == DOMAIN_AUX_BLOB && ep == file_id)
-            .map(|&(_, _, s)| s.saturating_add(1))
-            .max()
+            .max_aux_seq
+            .get(&file_id)
+            .map(|&s| s.saturating_add(1))
             .unwrap_or(0);
 
         let r = random_nonzero_field_elem();
@@ -867,6 +898,10 @@ impl RotatingCwStorageKey {
         }
 
         self.active_pads.insert((DOMAIN_AUX_BLOB, file_id, seq), (r, s));
+        let entry = self.max_aux_seq.entry(file_id).or_insert(seq);
+        if seq > *entry {
+            *entry = seq;
+        }
         self.used_s.insert(s);
         self.next_pad_id += 1;
 
@@ -1166,10 +1201,21 @@ impl CrashSafeChainStore {
         let key = StorageIntegrityKey::load_or_create(&key_path)?;
         let mut rotating_key = RotatingCwStorageKey::open_or_create(&data_dir, key.r)?;
 
-        // Verify latest snapshot if present to establish the authoritative snapshot_epoch.
+        // Verify latest snapshot if present to establish the authoritative snapshot_epoch,
+        // and strictly reject any snapshot rollback or deletion below mac_pads.tape's high-water mark (H-25).
+        let tape_max_snapshot_epoch = rotating_key.max_snapshot_epoch();
         let snapshot_epoch = if snapshot_path.exists() {
             let (epoch, _snap) = read_and_verify_snapshot(&snapshot_path, &rotating_key)?;
+            if epoch < tape_max_snapshot_epoch {
+                return Err(StorageError::CorruptFormat(format!(
+                    "H-25 rollback detected: chain.snap epoch {epoch} < mac_pads.tape high-water mark {tape_max_snapshot_epoch}"
+                )));
+            }
             epoch
+        } else if tape_max_snapshot_epoch > 0 {
+            return Err(StorageError::CorruptFormat(format!(
+                "H-25 rollback detected: chain.snap missing while mac_pads.tape records snapshot epoch {tape_max_snapshot_epoch}"
+            )));
         } else {
             0
         };
@@ -1412,9 +1458,19 @@ impl CrashSafeChainStore {
     pub fn load_latest(
         &self,
     ) -> Result<(Option<PersistedChainSnapshot>, Vec<WalDeltaEvent>), StorageError> {
+        let tape_max_snapshot_epoch = self.rotating_key.max_snapshot_epoch();
         let (snapshot, expected_epoch) = if self.snapshot_path.exists() {
             let (epoch, snap) = read_and_verify_snapshot(&self.snapshot_path, &self.rotating_key)?;
+            if epoch < tape_max_snapshot_epoch {
+                return Err(StorageError::CorruptFormat(format!(
+                    "H-25 rollback detected: chain.snap epoch {epoch} < mac_pads.tape high-water mark {tape_max_snapshot_epoch}"
+                )));
+            }
             (Some(snap), epoch)
+        } else if tape_max_snapshot_epoch > 0 {
+            return Err(StorageError::CorruptFormat(format!(
+                "H-25 rollback detected: chain.snap missing while mac_pads.tape records snapshot epoch {tape_max_snapshot_epoch}"
+            )));
         } else {
             (None, 0)
         };
@@ -1502,8 +1558,15 @@ impl CrashSafeChainStore {
                 "invalid auxiliary blob filename".to_string(),
             ));
         }
+        let expected_file_id = aux_blob_file_id(filename);
+        let tape_max_seq = self.rotating_key.max_aux_seq(expected_file_id);
         let path = self.data_dir.join(filename);
         if !path.exists() {
+            if let Some(hwm) = tape_max_seq {
+                return Err(StorageError::CorruptFormat(format!(
+                    "H-25 rollback detected: auxiliary blob {filename} missing while mac_pads.tape records seq {hwm}"
+                )));
+            }
             return Ok(None);
         }
         // L-10: Bound on-disk file size BEFORE reading into RAM to prevent OOM on corrupted files.
@@ -1523,9 +1586,13 @@ impl CrashSafeChainStore {
         }
         let seq = u64::from_le_bytes(raw[4..12].try_into().unwrap());
         let stored_file_id = u64::from_le_bytes(raw[12..20].try_into().unwrap());
-        let expected_file_id = aux_blob_file_id(filename);
         if stored_file_id != expected_file_id {
             return Err(StorageError::CorruptIntegrityMac);
+        }
+        if tape_max_seq != Some(seq) {
+            return Err(StorageError::CorruptFormat(format!(
+                "H-25 rollback detected in auxiliary blob {filename}: seq {seq} != mac_pads.tape high-water mark {tape_max_seq:?}"
+            )));
         }
         let len = u32::from_le_bytes(raw[20..24].try_into().unwrap()) as usize;
         let expected_total = AUX_BLOB_HEADER_V2_LEN
@@ -3718,5 +3785,112 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, StorageError::CorruptFormat(_)));
         assert_eq!(store2.snapshot_epoch(), epoch_before);
+    }
+
+    #[test]
+    fn test_h25_rollback_attack_on_snapshot_and_aux_blob_strictly_rejected() {
+        let dir = TempDirGuard::new("h25_rollback_rejection");
+        let snap1 = sample_snapshot();
+        let mut snap2 = snap1.clone();
+        snap2.blocks_finalized += 10;
+        let mut snap3 = snap2.clone();
+        snap3.blocks_finalized += 10;
+
+        let (old_snap1_bytes, old_snap2_bytes, latest_snap3_bytes, old_aux0_bytes, old_aux1_bytes, latest_aux2_bytes) = {
+            let mut store = CrashSafeChainStore::open(dir.path()).unwrap();
+            store.save_snapshot(&snap1).unwrap();
+            let s1 = fs::read(store.snapshot_path()).unwrap();
+            store.save_aux_blob("aux_state.bin", b"aux_seq_0").unwrap();
+            let a0 = fs::read(dir.path().join("aux_state.bin")).unwrap();
+
+            store.save_snapshot(&snap2).unwrap();
+            let s2 = fs::read(store.snapshot_path()).unwrap();
+            store.save_aux_blob("aux_state.bin", b"aux_seq_1").unwrap();
+            let a1 = fs::read(dir.path().join("aux_state.bin")).unwrap();
+
+            store.save_snapshot(&snap3).unwrap();
+            let s3 = fs::read(store.snapshot_path()).unwrap();
+            store.save_aux_blob("aux_state.bin", b"aux_seq_2").unwrap();
+            let a2 = fs::read(dir.path().join("aux_state.bin")).unwrap();
+            (s1, s2, s3, a0, a1, a2)
+        };
+
+        // Sanity: latest files open cleanly.
+        {
+            let store = CrashSafeChainStore::open(dir.path()).unwrap();
+            assert_eq!(store.snapshot_epoch(), 3);
+            assert_eq!(
+                store.load_aux_blob("aux_state.bin").unwrap(),
+                Some(b"aux_seq_2".to_vec())
+            );
+        }
+
+        // 1. Rollback chain.snap from epoch 3 to epoch 2 (1 write old) -> MUST fail closed!
+        fs::write(dir.path().join(SNAPSHOT_FILENAME), &old_snap2_bytes).unwrap();
+        let err_s2 = CrashSafeChainStore::open(dir.path()).unwrap_err();
+        assert!(
+            matches!(err_s2, StorageError::CorruptFormat(_)),
+            "H-25: 1-write snapshot rollback must fail closed, got {err_s2:?}"
+        );
+
+        // 2. Rollback chain.snap from epoch 3 to epoch 1 -> MUST fail closed!
+        fs::write(dir.path().join(SNAPSHOT_FILENAME), &old_snap1_bytes).unwrap();
+        let err_s1 = CrashSafeChainStore::open(dir.path()).unwrap_err();
+        assert!(
+            matches!(err_s1, StorageError::CorruptFormat(_)),
+            "H-25: 2-write snapshot rollback must fail closed, got {err_s1:?}"
+        );
+
+        // 3. Delete chain.snap entirely -> MUST fail closed!
+        fs::remove_file(dir.path().join(SNAPSHOT_FILENAME)).unwrap();
+        let err_del_s = CrashSafeChainStore::open(dir.path()).unwrap_err();
+        assert!(
+            matches!(err_del_s, StorageError::CorruptFormat(_)),
+            "H-25: deleted chain.snap rollback must fail closed, got {err_del_s:?}"
+        );
+
+        // Restore latest snapshot for aux rollback tests.
+        fs::write(dir.path().join(SNAPSHOT_FILENAME), &latest_snap3_bytes).unwrap();
+
+        // 4. Rollback aux_state.bin from seq 2 to seq 1 (1 write old) -> MUST fail closed!
+        fs::write(dir.path().join("aux_state.bin"), &old_aux1_bytes).unwrap();
+        {
+            let store = CrashSafeChainStore::open(dir.path()).unwrap();
+            let err_a1 = store.load_aux_blob("aux_state.bin").unwrap_err();
+            assert!(
+                matches!(err_a1, StorageError::CorruptFormat(_)),
+                "H-25: 1-write aux rollback must fail closed, got {err_a1:?}"
+            );
+        }
+
+        // 5. Rollback aux_state.bin from seq 2 to seq 0 -> MUST fail closed!
+        fs::write(dir.path().join("aux_state.bin"), &old_aux0_bytes).unwrap();
+        {
+            let store = CrashSafeChainStore::open(dir.path()).unwrap();
+            let err_a0 = store.load_aux_blob("aux_state.bin").unwrap_err();
+            assert!(
+                matches!(err_a0, StorageError::CorruptFormat(_)),
+                "H-25: 2-write aux rollback must fail closed, got {err_a0:?}"
+            );
+        }
+
+        // 6. Delete aux_state.bin completely -> MUST fail closed!
+        fs::remove_file(dir.path().join("aux_state.bin")).unwrap();
+        {
+            let store = CrashSafeChainStore::open(dir.path()).unwrap();
+            let err_del_a = store.load_aux_blob("aux_state.bin").unwrap_err();
+            assert!(
+                matches!(err_del_a, StorageError::CorruptFormat(_)),
+                "H-25: deleted aux_state.bin must fail closed, got {err_del_a:?}"
+            );
+        }
+
+        // Restore latest aux and verify clean load.
+        fs::write(dir.path().join("aux_state.bin"), &latest_aux2_bytes).unwrap();
+        let store = CrashSafeChainStore::open(dir.path()).unwrap();
+        assert_eq!(
+            store.load_aux_blob("aux_state.bin").unwrap(),
+            Some(b"aux_seq_2".to_vec())
+        );
     }
 }

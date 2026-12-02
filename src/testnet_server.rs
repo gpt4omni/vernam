@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -46,8 +46,8 @@ use crate::protocol_bridge::{compute_tx_nullifier, signed_tx_slot_index};
 use crate::qkd::{Bb84Channel, OsEntropySource, QkdKeyProvider};
 use crate::safety_finality::{
     BlockHeader, ConsensusAuthVerifier, DEFAULT_MAX_REORG_DEPTH, Digest32, EquivocationProof,
-    FinalityGuard, FraudProof, SubjectiveCheckpoint, ValidatorAuthRegistry, ValidatorVoteSig,
-    VotePhase, domain_digest_256,
+    FinalityGuard, FraudProof, HashOtsPublicKey, HashOtsValidatorKey, SubjectiveCheckpoint,
+    ValidatorAuthRegistry, ValidatorVoteSig, VotePhase, domain_digest_256,
 };
 use crate::storage::{
     CrashSafeChainStore, PersistedAuthCommitment, PersistedChainSnapshot,
@@ -127,6 +127,460 @@ pub const DEFAULT_RATE_LIMIT_PER_SEC: u32 = 120;
 
 /// Overall wall-clock deadline for reading a single HTTP request (Slowloris defense).
 const HTTP_READ_DEADLINE: Duration = Duration::from_secs(5);
+
+/// Default WOTS+ Merkle tree height for deterministic devnet genesis validator keys (128 leaves).
+pub const DEVNET_GENESIS_VALIDATOR_HEIGHT: u8 = 7;
+
+/// Maximum distinct Bech32m accounts permitted to enroll Pure-IT USS verifier shares on a node (H-26).
+pub const MAX_USS_ENROLLED_ACCOUNTS: usize = 4_096;
+
+/// Maximum active unburned Pure-IT USS verifier slots permitted per account on a node (H-26).
+pub const MAX_USS_SLOTS_PER_ACCOUNT: usize = 64;
+
+/// Maximum total active unburned Pure-IT USS verifier slots retained across all accounts (H-26).
+pub const MAX_USS_TOTAL_SLOTS: usize = 65_536;
+
+/// Maximum bytes read from a `--validator-keys` or `--checkpoint` config file (1 MiB).
+const MAX_OPERATOR_KEY_FILE_BYTES: usize = 1024 * 1024;
+
+/// Derive a deterministic 32-byte devnet genesis validator seed for `validator_id` (C-13).
+///
+/// Used ONLY for non-hardened local devnet/testing auto-bootstrap so PoP and fraud routes are
+/// cryptographically authenticated by default instead of running with an empty registry.
+/// Hardened production nodes MUST supply explicit operator keys via `--validator-keys`.
+pub fn devnet_genesis_validator_seed(validator_id: u64) -> [u8; 32] {
+    domain_digest_256(
+        b"VRNM_DEVNET_GENESIS_VALIDATOR_SEED_V1",
+        &[&validator_id.to_le_bytes()],
+    )
+}
+
+/// Derive a deterministic devnet genesis [`HashOtsValidatorKey`] for `validator_id` (C-13).
+pub fn devnet_genesis_validator_key(validator_id: u64) -> HashOtsValidatorKey {
+    HashOtsValidatorKey::from_seed_with_height(
+        validator_id,
+        devnet_genesis_validator_seed(validator_id),
+        DEVNET_GENESIS_VALIDATOR_HEIGHT,
+    )
+}
+
+/// Derive deterministic devnet genesis [`HashOtsPublicKey`]s for validators `0..num_validators` (C-13).
+pub fn devnet_genesis_validator_pubkeys(num_validators: usize) -> Vec<HashOtsPublicKey> {
+    (0..num_validators as u64)
+        .map(|vid| devnet_genesis_validator_key(vid).public_key())
+        .collect()
+}
+
+/// Canonical 41-byte (82 lowercase hex chars) encoding of a [`HashOtsPublicKey`]:
+/// `validator_id (8 B LE) || tree_height (1 B) || pub_seed (16 B) || merkle_root (16 B)`.
+pub fn encode_validator_pubkey_hex(pk: &HashOtsPublicKey) -> String {
+    let mut raw = [0u8; 41];
+    raw[0..8].copy_from_slice(&pk.validator_id.to_le_bytes());
+    raw[8] = pk.tree_height;
+    raw[9..25].copy_from_slice(&pk.pub_seed);
+    raw[25..41].copy_from_slice(&pk.merkle_root);
+    hex_encode(&raw)
+}
+
+/// Decode a canonical 82-char hex [`HashOtsPublicKey`] (validating `tree_height` in `2..=12`).
+pub fn decode_validator_pubkey_hex(hex_str: &str) -> Result<HashOtsPublicKey, String> {
+    let clean = hex_str
+        .trim()
+        .strip_prefix("0x")
+        .or_else(|| hex_str.trim().strip_prefix("0X"))
+        .unwrap_or(hex_str.trim());
+    let raw = decode_hex_bytes(clean)
+        .ok_or_else(|| "invalid hex in validator pubkey_hex".to_string())?;
+    if raw.len() != 41 {
+        return Err(format!(
+            "invalid validator pubkey_hex length: got {} bytes, expected 41",
+            raw.len()
+        ));
+    }
+    let validator_id = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+    let tree_height = raw[8];
+    if !(2..=12).contains(&tree_height) {
+        return Err(format!(
+            "invalid validator tree_height {tree_height} (expected 2..=12)"
+        ));
+    }
+    let mut pub_seed = [0u8; 16];
+    let mut merkle_root = [0u8; 16];
+    pub_seed.copy_from_slice(&raw[9..25]);
+    merkle_root.copy_from_slice(&raw[25..41]);
+    Ok(HashOtsPublicKey {
+        validator_id,
+        tree_height,
+        pub_seed,
+        merkle_root,
+    })
+}
+
+/// Format a slice of [`HashOtsPublicKey`]s into canonical JSON suitable for `--validator-keys`.
+pub fn format_validator_pubkeys_json(keys: &[HashOtsPublicKey]) -> String {
+    let mut out = String::from("[\n");
+    for (i, pk) in keys.iter().enumerate() {
+        let comma = if i + 1 < keys.len() { "," } else { "" };
+        out.push_str(&format!(
+            "  {{\"validator_id\":{},\"tree_height\":{},\"pub_seed_hex\":\"{}\",\"merkle_root_hex\":\"{}\",\"pubkey_hex\":\"{}\"}}{comma}\n",
+            pk.validator_id,
+            pk.tree_height,
+            hex_encode(&pk.pub_seed),
+            hex_encode(&pk.merkle_root),
+            encode_validator_pubkey_hex(pk),
+        ));
+    }
+    out.push_str("]\n");
+    out
+}
+
+/// Parse a validator public-key registry from canonical JSON (`[...]` or `{"validators":[...]}`)
+/// OR line-oriented text (`<vid>:<height>:<pub_seed_hex>:<merkle_root_hex>` or `<vid>:<pubkey_hex>`).
+///
+/// Fails closed on empty key sets, duplicate `validator_id`s, out-of-range `tree_height`, or bad hex.
+pub fn parse_validator_pubkeys_str(raw: &str) -> Result<Vec<HashOtsPublicKey>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("validator keys registry is empty".to_string());
+    }
+    let mut keys = Vec::new();
+    let mut seen_ids = BTreeSet::new();
+
+    if trimmed.starts_with('[') || trimmed.starts_with('{') {
+        let scan_slice = if trimmed.starts_with('{')
+            && parse_json_str(trimmed, "pubkey_hex").is_none()
+            && parse_json_str(trimmed, "pub_seed_hex").is_none()
+        {
+            trimmed
+                .find('[')
+                .map(|i| &trimmed[i..])
+                .ok_or_else(|| "JSON validator keys object missing array".to_string())?
+        } else {
+            trimmed
+        };
+        let bytes = scan_slice.as_bytes();
+        let mut pos = 0usize;
+        while let Some(rel) = scan_slice[pos..].find('{') {
+            let start = pos + rel;
+            let mut depth = 0usize;
+            let mut end = None;
+            let mut in_str = false;
+            let mut esc = false;
+            for (offset, &b) in bytes[start..].iter().enumerate() {
+                if in_str {
+                    if esc {
+                        esc = false;
+                    } else if b == b'\\' {
+                        esc = true;
+                    } else if b == b'"' {
+                        in_str = false;
+                    }
+                    continue;
+                }
+                match b {
+                    b'"' => in_str = true,
+                    b'{' => depth += 1,
+                    b'}' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            end = Some(start + offset + 1);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let Some(end_idx) = end else {
+                return Err("unterminated JSON object in validator keys file".to_string());
+            };
+            let obj = &scan_slice[start..end_idx];
+            pos = end_idx;
+
+            let pk = if let Some(pk_hex) = parse_json_str(obj, "pubkey_hex") {
+                let decoded = decode_validator_pubkey_hex(&pk_hex)?;
+                if let Some(vid) = parse_json_u64(obj, "validator_id")
+                    && vid != decoded.validator_id
+                {
+                    return Err(format!(
+                        "validator_id mismatch: JSON has {vid}, pubkey_hex encodes {}",
+                        decoded.validator_id
+                    ));
+                }
+                if let Some(h) = parse_json_u64(obj, "tree_height")
+                    && h != decoded.tree_height as u64
+                {
+                    return Err("tree_height mismatch vs pubkey_hex".to_string());
+                }
+                decoded
+            } else {
+                let validator_id = parse_json_u64(obj, "validator_id")
+                    .ok_or_else(|| "validator key entry missing integer 'validator_id'".to_string())?;
+                let tree_height_u64 = parse_json_u64(obj, "tree_height")
+                    .ok_or_else(|| "validator key entry missing integer 'tree_height'".to_string())?;
+                if !(2..=12).contains(&tree_height_u64) {
+                    return Err(format!(
+                        "invalid validator tree_height {tree_height_u64} (expected 2..=12)"
+                    ));
+                }
+                let ps_hex = parse_json_str(obj, "pub_seed_hex")
+                    .ok_or_else(|| "validator key entry missing 'pub_seed_hex'".to_string())?;
+                let mr_hex = parse_json_str(obj, "merkle_root_hex")
+                    .ok_or_else(|| "validator key entry missing 'merkle_root_hex'".to_string())?;
+                let pub_seed = parse_hex_16(&ps_hex)
+                    .ok_or_else(|| "invalid 32-hex 'pub_seed_hex'".to_string())?;
+                let merkle_root = parse_hex_16(&mr_hex)
+                    .ok_or_else(|| "invalid 32-hex 'merkle_root_hex'".to_string())?;
+                HashOtsPublicKey {
+                    validator_id,
+                    tree_height: tree_height_u64 as u8,
+                    pub_seed,
+                    merkle_root,
+                }
+            };
+            if !seen_ids.insert(pk.validator_id) {
+                return Err(format!(
+                    "duplicate validator_id {} in validator keys registry",
+                    pk.validator_id
+                ));
+            }
+            keys.push(pk);
+        }
+    } else {
+        for (line_no, raw_line) in trimmed.lines().enumerate() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let parts: Vec<&str> = if line.contains(':') {
+                line.split(':').map(str::trim).collect()
+            } else {
+                line.split_whitespace().collect()
+            };
+            let pk = match parts.as_slice() {
+                [vid_s, pk_hex] => {
+                    let vid: u64 = vid_s.parse().map_err(|_| {
+                        format!("line {}: invalid validator_id '{vid_s}'", line_no + 1)
+                    })?;
+                    let decoded = decode_validator_pubkey_hex(pk_hex)
+                        .map_err(|e| format!("line {}: {e}", line_no + 1))?;
+                    if decoded.validator_id != vid {
+                        return Err(format!(
+                            "line {}: validator_id {vid} != pubkey_hex validator_id {}",
+                            line_no + 1,
+                            decoded.validator_id
+                        ));
+                    }
+                    decoded
+                }
+                [vid_s, h_s, ps_hex, mr_hex] => {
+                    let validator_id: u64 = vid_s.parse().map_err(|_| {
+                        format!("line {}: invalid validator_id '{vid_s}'", line_no + 1)
+                    })?;
+                    let tree_height: u8 = h_s.parse().map_err(|_| {
+                        format!("line {}: invalid tree_height '{h_s}'", line_no + 1)
+                    })?;
+                    if !(2..=12).contains(&tree_height) {
+                        return Err(format!(
+                            "line {}: invalid tree_height {tree_height} (expected 2..=12)",
+                            line_no + 1
+                        ));
+                    }
+                    let pub_seed = parse_hex_16(ps_hex).ok_or_else(|| {
+                        format!("line {}: invalid 32-hex pub_seed", line_no + 1)
+                    })?;
+                    let merkle_root = parse_hex_16(mr_hex).ok_or_else(|| {
+                        format!("line {}: invalid 32-hex merkle_root", line_no + 1)
+                    })?;
+                    HashOtsPublicKey {
+                        validator_id,
+                        tree_height,
+                        pub_seed,
+                        merkle_root,
+                    }
+                }
+                _ => {
+                    return Err(format!(
+                        "line {}: expected '<vid>:<pubkey_hex>' or '<vid>:<height>:<pub_seed_hex>:<merkle_root_hex>'",
+                        line_no + 1
+                    ));
+                }
+            };
+            if !seen_ids.insert(pk.validator_id) {
+                return Err(format!(
+                    "duplicate validator_id {} in validator keys registry",
+                    pk.validator_id
+                ));
+            }
+            keys.push(pk);
+        }
+    }
+
+    if keys.is_empty() {
+        return Err("validator keys registry contained 0 validator keys".to_string());
+    }
+    Ok(keys)
+}
+
+/// Load and strictly parse a validator public-key registry file (`<= 1 MiB`, C-13).
+pub fn load_validator_pubkeys_file(path: &Path) -> Result<Vec<HashOtsPublicKey>, String> {
+    let meta = std::fs::metadata(path)
+        .map_err(|e| format!("failed to stat validator keys file '{}': {e}", path.display()))?;
+    if meta.len() as usize > MAX_OPERATOR_KEY_FILE_BYTES {
+        return Err(format!(
+            "validator keys file '{}' exceeds {MAX_OPERATOR_KEY_FILE_BYTES} bytes",
+            path.display()
+        ));
+    }
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("failed to read validator keys file '{}': {e}", path.display()))?;
+    parse_validator_pubkeys_str(&raw)
+}
+
+/// Parse one or more operator-pinned [`SubjectiveCheckpoint`]s from JSON or line format (C-13).
+pub fn parse_checkpoints_str(raw: &str) -> Result<Vec<SubjectiveCheckpoint>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("checkpoint file is empty".to_string());
+    }
+    let decode_32 = |hex_s: &str, field: &str| -> Result<[u8; 32], String> {
+        let clean = hex_s
+            .trim()
+            .strip_prefix("0x")
+            .or_else(|| hex_s.trim().strip_prefix("0X"))
+            .unwrap_or(hex_s.trim());
+        let b = decode_hex_bytes(clean)
+            .ok_or_else(|| format!("invalid hex for checkpoint field '{field}'"))?;
+        if b.len() != 32 {
+            return Err(format!(
+                "checkpoint field '{field}' must be 32 bytes (64 hex chars), got {}",
+                b.len()
+            ));
+        }
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&b);
+        Ok(out)
+    };
+    let mut cps = Vec::new();
+    if trimmed.starts_with('[') || trimmed.starts_with('{') {
+        let scan_slice = if trimmed.starts_with('{')
+            && parse_json_str(trimmed, "header_hash_hex").is_none()
+        {
+            trimmed
+                .find('[')
+                .map(|i| &trimmed[i..])
+                .ok_or_else(|| "JSON checkpoint object missing array or 'header_hash_hex'".to_string())?
+        } else {
+            trimmed
+        };
+        let bytes = scan_slice.as_bytes();
+        let mut pos = 0usize;
+        while let Some(rel) = scan_slice[pos..].find('{') {
+            let start = pos + rel;
+            let mut depth = 0usize;
+            let mut end = None;
+            let mut in_str = false;
+            let mut esc = false;
+            for (offset, &b) in bytes[start..].iter().enumerate() {
+                if in_str {
+                    if esc {
+                        esc = false;
+                    } else if b == b'\\' {
+                        esc = true;
+                    } else if b == b'"' {
+                        in_str = false;
+                    }
+                    continue;
+                }
+                match b {
+                    b'"' => in_str = true,
+                    b'{' => depth += 1,
+                    b'}' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            end = Some(start + offset + 1);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let Some(end_idx) = end else {
+                return Err("unterminated JSON object in checkpoint file".to_string());
+            };
+            let obj = &scan_slice[start..end_idx];
+            pos = end_idx;
+
+            let height = parse_json_u64(obj, "height")
+                .ok_or_else(|| "checkpoint entry missing integer 'height'".to_string())?;
+            let hh = parse_json_str(obj, "header_hash_hex")
+                .ok_or_else(|| "checkpoint entry missing 'header_hash_hex'".to_string())?;
+            let sr = parse_json_str(obj, "state_root_hex")
+                .ok_or_else(|| "checkpoint entry missing 'state_root_hex'".to_string())?;
+            let vsr = match parse_json_str(obj, "validator_set_root_hex") {
+                Some(s) => decode_32(&s, "validator_set_root_hex")?,
+                None => [0u8; 32],
+            };
+            cps.push(SubjectiveCheckpoint {
+                height,
+                header_hash: decode_32(&hh, "header_hash_hex")?,
+                state_root: decode_32(&sr, "state_root_hex")?,
+                validator_set_root: vsr,
+            });
+        }
+    } else {
+        for (line_no, raw_line) in trimmed.lines().enumerate() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let parts: Vec<&str> = line.split(':').map(str::trim).collect();
+            let cp = match parts.as_slice() {
+                [h_s, hh_s, sr_s] => SubjectiveCheckpoint {
+                    height: h_s
+                        .parse()
+                        .map_err(|_| format!("line {}: invalid height", line_no + 1))?,
+                    header_hash: decode_32(hh_s, "header_hash_hex")?,
+                    state_root: decode_32(sr_s, "state_root_hex")?,
+                    validator_set_root: [0u8; 32],
+                },
+                [h_s, hh_s, sr_s, vsr_s] => SubjectiveCheckpoint {
+                    height: h_s
+                        .parse()
+                        .map_err(|_| format!("line {}: invalid height", line_no + 1))?,
+                    header_hash: decode_32(hh_s, "header_hash_hex")?,
+                    state_root: decode_32(sr_s, "state_root_hex")?,
+                    validator_set_root: decode_32(vsr_s, "validator_set_root_hex")?,
+                },
+                _ => {
+                    return Err(format!(
+                        "line {}: expected '<height>:<header_hash_hex>:<state_root_hex>[:<validator_set_root_hex>]'",
+                        line_no + 1
+                    ));
+                }
+            };
+            cps.push(cp);
+        }
+    }
+    if cps.is_empty() {
+        return Err("checkpoint file contained 0 checkpoints".to_string());
+    }
+    Ok(cps)
+}
+
+/// Load and strictly parse operator-pinned [`SubjectiveCheckpoint`]s from disk (C-13).
+pub fn load_checkpoints_file(path: &Path) -> Result<Vec<SubjectiveCheckpoint>, String> {
+    let meta = std::fs::metadata(path)
+        .map_err(|e| format!("failed to stat checkpoint file '{}': {e}", path.display()))?;
+    if meta.len() as usize > MAX_OPERATOR_KEY_FILE_BYTES {
+        return Err(format!(
+            "checkpoint file '{}' exceeds {MAX_OPERATOR_KEY_FILE_BYTES} bytes",
+            path.display()
+        ));
+    }
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("failed to read checkpoint file '{}': {e}", path.display()))?;
+    parse_checkpoints_str(&raw)
+}
 
 /// Socket write timeout for HTTP responses.
 const HTTP_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -757,6 +1211,9 @@ pub struct TestnetState {
     pub allow_dev_epoch_refresh: bool,
     /// Registered validator public keys for authenticated PoP & fraud proof verification.
     pub validator_auth_registry: ValidatorAuthRegistry,
+    /// `true` when operator-supplied validator public keys were explicitly installed (`--validator-keys`);
+    /// `false` when using deterministic devnet genesis keys (C-13).
+    pub validator_keys_explicit: bool,
     /// Client-side finality lock & 99.9%-adversary Emergency Safety Freeze guard.
     pub finality_guard: FinalityGuard,
     /// Public per-account OTS/USS auth commitments persisted in v2 snapshots (zero secrets).
@@ -815,17 +1272,31 @@ impl TestnetState {
             ),
             None => None,
         };
-        let (loaded_snapshot, loaded_wal, loaded_aux_opt) = if let Some(ref s) = store {
-            let (snap, wal) = s
-                .load_latest()
-                .map_err(|e| format!("failed to verify on-disk chain snapshot: {e}"))?;
-            let aux = s
-                .load_aux_blob("aux_state.bin")
-                .map_err(|e| format!("failed to verify on-disk aux_state.bin: {e}"))?;
-            (snap, wal, aux)
-        } else {
-            (None, Vec::new(), None)
-        };
+        let (loaded_snapshot, loaded_wal, loaded_aux_opt, loaded_snapshot_epoch) =
+            if let Some(ref s) = store {
+                let (snap, wal) = s
+                    .load_latest()
+                    .map_err(|e| format!("failed to verify on-disk chain snapshot: {e}"))?;
+                let aux = s
+                    .load_aux_blob("aux_state.bin")
+                    .map_err(|e| format!("failed to verify on-disk aux_state.bin: {e}"))?;
+                (snap, wal, aux, s.snapshot_epoch())
+            } else {
+                (None, Vec::new(), None, 0)
+            };
+        // M-19: Fail closed if chain.snap and aux_state.bin presence diverges (torn persistence).
+        if loaded_snapshot.is_some() && loaded_aux_opt.is_none() {
+            return Err(
+                "M-19 persistence mismatch: chain.snap exists without companion aux_state.bin"
+                    .to_string(),
+            );
+        }
+        if loaded_snapshot.is_none() && loaded_aux_opt.is_some() {
+            return Err(
+                "M-19 persistence mismatch: aux_state.bin exists without companion chain.snap"
+                    .to_string(),
+            );
+        }
 
         // 1. Initialize 4-validator Express BFT cluster with accounts 0..max_accounts + Treasury.
         let bft_config = BftConfig::default();
@@ -862,7 +1333,6 @@ impl TestnetState {
         // 2. Initialize Sharded IT-MPC Shielded Ledger + auto-refilling BeaverPool.
         let mut shielded_ledger = ShardedPrivateLedger::new_default(config.num_buckets)
             .map_err(|e| format!("failed to init ShardedPrivateLedger: {e}"))?;
-        let mut total_restored_shielded = 0u64;
         if let Some(ref snap) = loaded_snapshot {
             shielded_ledger.set_epoch(snap.pss_epoch);
             for slot in &snap.shielded_slots {
@@ -874,12 +1344,6 @@ impl TestnetState {
                             slot.bucket_id, slot.slot_id
                         )
                     })?;
-            }
-            for acct in 0..config.max_accounts {
-                if let Ok(bal) = shielded_ledger.reconstruct_balance(acct) {
-                    let bal_u64 = u64::try_from(bal).unwrap_or(u64::MAX);
-                    total_restored_shielded = total_restored_shielded.saturating_add(bal_u64);
-                }
             }
         }
         let beaver_pool = BeaverPool::new_3_of_4(INITIAL_BEAVER_POOL_SIZE);
@@ -903,9 +1367,6 @@ impl TestnetState {
                 .register_genesis_validator(vid)
                 .map_err(|e| format!("failed to register genesis validator V{vid}: {e}"))?;
         }
-        // Strictly bound faucet treasury (for BOTH Express AND Shielded mints) to the genesis
-        // liquid supply minted inside TokenomicsEngine (well within MAX_SUPPLY = 21M VRNM).
-        let total_restored_faucet = total_restored_express.saturating_add(total_restored_shielded);
 
         // 5. Initialize Proof-of-Personhood Web-of-Trust registry (V0..V3, 1-human = 1-vote).
         let wot_registry = WebOfTrustRegistry::for_bft_config(&bft_config);
@@ -915,6 +1376,12 @@ impl TestnetState {
         let mut restored_auth_commitments: BTreeMap<u32, PersistedAuthCommitment> = BTreeMap::new();
         let mut restored_spent_nullifiers: BTreeMap<Digest32, u64> = BTreeMap::new();
         let mut restored_equivocations: Vec<PersistedEquivocationRecord> = Vec::new();
+
+        // M-19: Snapshot commitment computed before consuming loaded_snapshot so aux_state.bin
+        // sequence/commitment binding can be verified fail-closed!
+        let expected_aux_snap_commitment = loaded_snapshot
+            .as_ref()
+            .map(|snap| (snap.blocks_finalized, compute_snapshot_aux_commitment(loaded_snapshot_epoch, snap)));
 
         let (express_txs, shielded_txs, blocks_finalized, next_page_id, recent_events, restored_flag) =
             if let Some(snap) = loaded_snapshot {
@@ -967,12 +1434,24 @@ impl TestnetState {
             UssVerifierKeyStore::new(1).expect("valid verifier_x = 1 for TestnetState");
         let mut difficulty_controller = NetworkDifficultyController::testnet_default();
 
-        // H-21 & M-21: Restore full MAC-authenticated auxiliary state (TokenomicsEngine, LWMA-1
-        // difficulty, Emergency Safety Freeze + slashed equivocators, address_balances,
-        // spent_leaf_registry, uss_verifier_store, pop_replay_registry, and PoP replay digests)
-        // from `CrashSafeChainStore`'s `aux_state.bin`!
+        // H-21, M-19 & M-21: Restore full MAC-authenticated auxiliary state AND verify strict
+        // sequence + commitment binding to `chain.snap`!
         if let Some(ref aux_bytes) = loaded_aux_opt {
             let aux = decode_testnet_aux_state(aux_bytes)?;
+            if let Some((expected_blocks, expected_commit)) = expected_aux_snap_commitment {
+                if aux.bound_snapshot_epoch != loaded_snapshot_epoch
+                    || aux.bound_blocks_finalized != expected_blocks
+                    || !ct_eq_32(&aux.bound_snapshot_commitment, &expected_commit)
+                {
+                    return Err(format!(
+                        "M-19 persistence mismatch: aux_state.bin (epoch={}, blocks={}) does not match chain.snap (epoch={}, blocks={})",
+                        aux.bound_snapshot_epoch,
+                        aux.bound_blocks_finalized,
+                        loaded_snapshot_epoch,
+                        expected_blocks
+                    ));
+                }
+            }
             tokenomics = aux.tokenomics;
             difficulty_controller = aux.difficulty_controller;
             if aux.safety_frozen || !aux.slashed_equivocators.is_empty() {
@@ -1006,46 +1485,162 @@ impl TestnetState {
             restored_used_submit_digests = aux.used_pop_submit_digests;
         }
 
-        // H-21: Reconcile any uncompacted WAL delta events after the latest snapshot.
+        // H-21 & M-19: Complete WAL delta replay after the latest snapshot (balances, nonces,
+        // tokenomics fee burns, shielded Shamir slots, faucet credits, and epoch updates).
         let mut bft = bft;
         let mut express_txs = express_txs;
         let mut shielded_txs = shielded_txs;
         let mut blocks_finalized = blocks_finalized;
+        let mut next_page_id = next_page_id;
         for ev in &loaded_wal {
             match ev {
                 crate::storage::WalDeltaEvent::ExpressTransfer {
                     sender,
                     recipient,
                     amount,
-                    ..
+                    sender_nonce,
+                    block_height,
+                    next_page_id: ev_next_page_id,
+                    fee_burned,
                 } => {
+                    let fee_total = if *fee_burned > 0 {
+                        tokenomics
+                            .config()
+                            .fee_schedule
+                            .breakdown(FeeLane::Express)
+                            .total_fee
+                    } else {
+                        0
+                    };
                     for v in &mut bft.validators {
                         let sb = v.ledger.balance_of(*sender);
                         if sb >= *amount {
-                            v.ledger.balances.insert(*sender, sb - *amount);
+                            let mut rem = sb - *amount;
                             let rb = v.ledger.balance_of(*recipient);
                             v.ledger
                                 .balances
                                 .insert(*recipient, rb.saturating_add(*amount));
+                            if fee_total > 0 && rem >= fee_total {
+                                rem -= fee_total;
+                                let tb = v.ledger.balance_of(TREASURY_ACCOUNT_ID);
+                                v.ledger
+                                    .balances
+                                    .insert(TREASURY_ACCOUNT_ID, tb.saturating_add(fee_total));
+                            }
+                            v.ledger.balances.insert(*sender, rem);
                         }
                     }
+                    if *fee_burned > 0 {
+                        let _ = tokenomics.collect_fee(FeeLane::Express);
+                    }
+                    let nonce_entry = restored_sender_nonces.entry(*sender).or_insert(0);
+                    if *sender_nonce > *nonce_entry {
+                        *nonce_entry = *sender_nonce;
+                    }
+                    next_page_id = next_page_id.max(*ev_next_page_id);
                     express_txs = express_txs.saturating_add(1);
-                    blocks_finalized = blocks_finalized.saturating_add(1);
+                    blocks_finalized = blocks_finalized.saturating_add(1).max(*block_height);
                 }
-                crate::storage::WalDeltaEvent::ShieldedBucketUpdate { .. } => {
+                crate::storage::WalDeltaEvent::FaucetCredit {
+                    account_id,
+                    express_amount,
+                    block_height,
+                    next_page_id: ev_next_page_id,
+                    ..
+                } => {
+                    if *express_amount > 0 && (*account_id as usize) < config.max_accounts {
+                        for v in &mut bft.validators {
+                            let tb = v.ledger.balance_of(TREASURY_ACCOUNT_ID);
+                            let debit = tb.min(*express_amount);
+                            v.ledger
+                                .balances
+                                .insert(TREASURY_ACCOUNT_ID, tb.saturating_sub(debit));
+                            let ab = v.ledger.balance_of(*account_id);
+                            v.ledger
+                                .balances
+                                .insert(*account_id, ab.saturating_add(*express_amount));
+                        }
+                        total_restored_express =
+                            total_restored_express.saturating_add(*express_amount);
+                    }
+                    next_page_id = next_page_id.max(*ev_next_page_id);
+                    if let Some(bh) = block_height {
+                        blocks_finalized = blocks_finalized.max(*bh);
+                    }
+                }
+                crate::storage::WalDeltaEvent::ShieldedBucketUpdate {
+                    pss_epoch,
+                    slots,
+                    fee_burned,
+                    ..
+                } => {
+                    shielded_ledger.set_epoch(*pss_epoch);
+                    for slot in slots {
+                        shielded_ledger
+                            .restore_slot_shares(
+                                slot.bucket_id as usize,
+                                slot.slot_id as usize,
+                                &slot.shares,
+                            )
+                            .map_err(|e| {
+                                format!(
+                                    "M-19 WAL replay failed restoring shielded slot ({}, {}): {e}",
+                                    slot.bucket_id, slot.slot_id
+                                )
+                            })?;
+                    }
+                    if *fee_burned > 0 {
+                        let _ = tokenomics.collect_fee(FeeLane::Shielded);
+                    }
                     shielded_txs = shielded_txs.saturating_add(1);
                 }
-                crate::storage::WalDeltaEvent::EpochSettled { pss_epoch, .. } => {
+                crate::storage::WalDeltaEvent::EpochSettled {
+                    pss_epoch,
+                    last_qber_bits,
+                    ..
+                } => {
                     shielded_ledger.set_epoch(*pss_epoch);
+                    let q = f64::from_bits(*last_qber_bits);
+                    if q.is_finite() && (0.0..=1.0).contains(&q) {
+                        last_qber = q;
+                    }
                 }
-                _ => {}
             }
         }
 
-        // Keep faucet_treasury_remaining_vern consistent with restored tokenomics liquid supply.
+        // Recompute restored shielded balances AFTER WAL replay so faucet accounting is exact.
+        let mut total_restored_shielded = 0u64;
+        if restored_flag || !loaded_wal.is_empty() {
+            for acct in 0..config.max_accounts {
+                if let Ok(bal) = shielded_ledger.reconstruct_balance(acct) {
+                    let bal_u64 = u64::try_from(bal).unwrap_or(u64::MAX);
+                    total_restored_shielded = total_restored_shielded.saturating_add(bal_u64);
+                }
+            }
+        }
+        // H-28: Include `address_balances` (e.g. PoP Bech32m payouts) when computing remaining
+        // faucet treasury on restart, AND cap at `GENESIS_FAUCET_TREASURY_VERN - total_restored_faucet`
+        // so PoP payouts are NEVER double-counted back into faucet supply!
+        let total_restored_faucet = total_restored_express.saturating_add(total_restored_shielded);
+        let total_restored_address_balances: u64 = restored_address_balances
+            .values()
+            .copied()
+            .fold(0u64, u64::saturating_add);
+        let total_restored_user_liquid =
+            total_restored_faucet.saturating_add(total_restored_address_balances);
         let faucet_treasury_remaining_vern = tokenomics
             .liquid_supply()
-            .saturating_sub(total_restored_faucet);
+            .saturating_sub(total_restored_user_liquid)
+            .min(GENESIS_FAUCET_TREASURY_VERN.saturating_sub(total_restored_faucet));
+
+        // C-13: Auto-bootstrap deterministic devnet genesis validator public keys (V0..V3)
+        // so TestnetState NEVER starts with an empty ValidatorAuthRegistry!
+        // Production `--hardened` startup replaces these with explicit operator keys via
+        // `set_validator_pubkeys` and fails closed if none were provided.
+        let mut validator_auth_registry = ValidatorAuthRegistry::new();
+        for pk in devnet_genesis_validator_pubkeys(DEFAULT_NUM_VALIDATORS) {
+            validator_auth_registry.register_public_key(pk);
+        }
 
         let mut state = Self {
             config,
@@ -1073,7 +1668,8 @@ impl TestnetState {
             hardened_mode: false,
             allow_dev_faucet: true,
             allow_dev_epoch_refresh: true,
-            validator_auth_registry: ValidatorAuthRegistry::new(),
+            validator_auth_registry,
+            validator_keys_explicit: false,
             finality_guard,
             auth_commitments: restored_auth_commitments,
             spent_nullifiers: restored_spent_nullifiers,
@@ -1215,6 +1811,20 @@ impl TestnetState {
         }
     }
 
+    /// Replace the validator public-key registry with explicit operator-provided keys (`C-13`).
+    pub fn set_validator_pubkeys(&mut self, keys: Vec<HashOtsPublicKey>) -> Result<(), String> {
+        if keys.is_empty() {
+            return Err("validator public key registry must not be empty".to_string());
+        }
+        let mut reg = ValidatorAuthRegistry::new();
+        for pk in keys {
+            reg.register_public_key(pk);
+        }
+        self.validator_auth_registry = reg;
+        self.validator_keys_explicit = true;
+        Ok(())
+    }
+
     /// Enable hardened production decentralization mode on this node state:
     /// disables custodial server-side keygen, devnet `/faucet`, manual `/epoch/refresh`,
     /// hides `peer_key_r`/`peer_key_s` in `/pop/commit`, and requires authenticated validator
@@ -1225,20 +1835,44 @@ impl TestnetState {
         self.allow_dev_epoch_refresh = false;
     }
 
-    /// Persist the current node state atomically (including MAC-authenticated `aux_state.bin`
-    /// covering `TokenomicsEngine`, LWMA-1 difficulty, Emergency Safety Freeze, `address_balances`,
-    /// `spent_leaf_registry`, and `uss_verifier_store`, H-21).
+    /// Strict fail-closed hardened startup gate (C-13): refuses to activate hardened mode unless
+    /// explicit operator validator public keys were loaded via `set_validator_pubkeys`.
+    pub fn enable_hardened_mode_strict(&mut self) -> Result<(), String> {
+        if !self.validator_keys_explicit || self.validator_auth_registry.ots_keys.is_empty() {
+            return Err(
+                "C-13: hardened mode requires explicit validator public keys (--validator-keys / VRNM_VALIDATOR_KEYS_FILE)"
+                    .to_string(),
+            );
+        }
+        self.enable_hardened_mode();
+        Ok(())
+    }
+
+    /// Persist the current node state atomically (including sequence-bound, MAC-authenticated
+    /// `aux_state.bin` covering `TokenomicsEngine`, LWMA-1 difficulty, Emergency Safety Freeze,
+    /// `address_balances`, `spent_leaf_registry`, and `uss_verifier_store`, H-21 & M-19).
     pub fn persist_snapshot(&mut self) {
         if self.store.is_none() {
             return;
         }
         let snap = self.export_snapshot();
-        let aux_bytes = self.encode_aux_state();
+        let save_snap_res = self
+            .store
+            .as_mut()
+            .expect("store checked above")
+            .save_snapshot(&snap);
+        if let Err(e) = save_snap_res {
+            self.last_persist_error = Some(format!("save_snapshot failed: {e}"));
+            return;
+        }
+        let bound_epoch = self
+            .store
+            .as_ref()
+            .expect("store checked above")
+            .snapshot_epoch();
+        let bound_commit = compute_snapshot_aux_commitment(bound_epoch, &snap);
+        let aux_bytes = self.encode_aux_state(bound_epoch, snap.blocks_finalized, bound_commit);
         if let Some(ref mut store) = self.store {
-            if let Err(e) = store.save_snapshot(&snap) {
-                self.last_persist_error = Some(format!("save_snapshot failed: {e}"));
-                return;
-            }
             if let Err(e) = store.save_aux_blob("aux_state.bin", &aux_bytes) {
                 self.last_persist_error = Some(format!("save_aux_blob failed: {e}"));
                 return;
@@ -1247,7 +1881,12 @@ impl TestnetState {
         }
     }
 
-    fn encode_aux_state(&self) -> Vec<u8> {
+    fn encode_aux_state(
+        &self,
+        bound_snapshot_epoch: u64,
+        bound_blocks_finalized: u64,
+        bound_snapshot_commitment: [u8; 32],
+    ) -> Vec<u8> {
         let tok_bytes = self.tokenomics.to_bytes();
         let diff_bytes = self.difficulty_controller.to_bytes();
         let pop_replay_bytes = self.pop_replay_registry.to_bytes();
@@ -1255,7 +1894,7 @@ impl TestnetState {
         let fs = self.finality_guard.freeze_status();
         let reason_bytes = fs.reason.as_deref().unwrap_or("").as_bytes();
         let mut out = Vec::with_capacity(
-            100 + tok_bytes.len()
+            160 + tok_bytes.len()
                 + diff_bytes.len()
                 + pop_replay_bytes.len()
                 + auth_keys_bytes.len()
@@ -1263,7 +1902,10 @@ impl TestnetState {
                 + self.persisted_spent_leaves.len() * 68
                 + (self.used_pop_commit_digests.len() + self.used_pop_submit_digests.len()) * 32,
         );
-        out.extend_from_slice(b"VTNAUX03");
+        out.extend_from_slice(b"VTNAUX04");
+        out.extend_from_slice(&bound_snapshot_epoch.to_le_bytes());
+        out.extend_from_slice(&bound_blocks_finalized.to_le_bytes());
+        out.extend_from_slice(&bound_snapshot_commitment);
         out.extend_from_slice(&(tok_bytes.len() as u32).to_le_bytes());
         out.extend_from_slice(&tok_bytes);
         out.extend_from_slice(&(diff_bytes.len() as u32).to_le_bytes());
@@ -2966,7 +3608,30 @@ fn now_unix_secs() -> u64 {
         .as_secs()
 }
 
+/// Compute a canonical 32-byte commitment binding `chain.snap` to `aux_state.bin` (M-19).
+fn compute_snapshot_aux_commitment(
+    snapshot_epoch: u64,
+    snap: &PersistedChainSnapshot,
+) -> [u8; 32] {
+    domain_digest_256(
+        b"VRNM_TESTNET_SNAP_AUX_BIND_V1",
+        &[
+            &snapshot_epoch.to_le_bytes(),
+            &snap.blocks_finalized.to_le_bytes(),
+            &snap.express_txs.to_le_bytes(),
+            &snap.shielded_txs.to_le_bytes(),
+            &snap.pss_epoch.to_le_bytes(),
+            &snap.tokenomics_epoch.to_le_bytes(),
+            &snap.circulating_supply.to_le_bytes(),
+            &snap.total_burned.to_le_bytes(),
+        ],
+    )
+}
+
 struct DecodedTestnetAuxState {
+    bound_snapshot_epoch: u64,
+    bound_blocks_finalized: u64,
+    bound_snapshot_commitment: [u8; 32],
     tokenomics: TokenomicsEngine,
     difficulty_controller: NetworkDifficultyController,
     safety_frozen: bool,
@@ -2983,14 +3648,12 @@ struct DecodedTestnetAuxState {
 }
 
 fn decode_testnet_aux_state(bytes: &[u8]) -> Result<DecodedTestnetAuxState, String> {
-    if bytes.len() < 16 {
+    if bytes.len() < 8 + 8 + 8 + 32 {
         return Err("invalid aux_state.bin length".to_string());
     }
-    let is_v3 = &bytes[0..8] == b"VTNAUX03";
-    let is_v2 = &bytes[0..8] == b"VTNAUX02";
-    let is_v1 = &bytes[0..8] == b"VTNAUX01";
-    if !is_v3 && !is_v2 && !is_v1 {
-        return Err("invalid aux_state.bin magic".to_string());
+    // M-19: Strict fail-closed sequence-bound VTNAUX04 format only (no unsequenced legacy bypass).
+    if &bytes[0..8] != b"VTNAUX04" {
+        return Err("invalid aux_state.bin magic (expected sequence-bound VTNAUX04)".to_string());
     }
     let mut off = 8usize;
     let read_u32 = |o: &mut usize| -> Result<u32, String> {
@@ -3017,6 +3680,11 @@ fn decode_testnet_aux_state(bytes: &[u8]) -> Result<DecodedTestnetAuxState, Stri
         *o += len;
         Ok(s)
     };
+
+    let bound_snapshot_epoch = read_u64(&mut off)?;
+    let bound_blocks_finalized = read_u64(&mut off)?;
+    let mut bound_snapshot_commitment = [0u8; 32];
+    bound_snapshot_commitment.copy_from_slice(read_slice(&mut off, 32)?);
 
     let tok_len = read_u32(&mut off)? as usize;
     let tok_slice = read_slice(&mut off, tok_len)?;
@@ -3089,43 +3757,40 @@ fn decode_testnet_aux_state(bytes: &[u8]) -> Result<DecodedTestnetAuxState, Stri
         burned_uss.insert((acct, slot_id));
     }
 
-    let mut pop_replay_registry = None;
     let mut used_pop_commit_digests = BTreeSet::new();
     let mut used_pop_submit_digests = BTreeSet::new();
-    let mut auth_keys = None;
-    if is_v2 || is_v3 {
-        let replay_len = read_u32(&mut off)? as usize;
-        let replay_slice = read_slice(&mut off, replay_len)?;
-        pop_replay_registry = Some(
-            PopReplayRegistry::from_bytes(replay_slice)
-                .map_err(|e| format!("failed to restore PopReplayRegistry: {e}"))?,
-        );
-        let commit_cnt = read_u32(&mut off)? as usize;
-        for _ in 0..commit_cnt {
-            let mut d = [0u8; 32];
-            d.copy_from_slice(read_slice(&mut off, 32)?);
-            used_pop_commit_digests.insert(d);
-        }
-        let submit_cnt = read_u32(&mut off)? as usize;
-        for _ in 0..submit_cnt {
-            let mut d = [0u8; 32];
-            d.copy_from_slice(read_slice(&mut off, 32)?);
-            used_pop_submit_digests.insert(d);
-        }
+    let replay_len = read_u32(&mut off)? as usize;
+    let replay_slice = read_slice(&mut off, replay_len)?;
+    let pop_replay_registry = Some(
+        PopReplayRegistry::from_bytes(replay_slice)
+            .map_err(|e| format!("failed to restore PopReplayRegistry: {e}"))?,
+    );
+    let commit_cnt = read_u32(&mut off)? as usize;
+    for _ in 0..commit_cnt {
+        let mut d = [0u8; 32];
+        d.copy_from_slice(read_slice(&mut off, 32)?);
+        used_pop_commit_digests.insert(d);
     }
-    if is_v3 {
-        let ak_len = read_u32(&mut off)? as usize;
-        let ak_slice = read_slice(&mut off, ak_len)?;
-        auth_keys = Some(
-            AccountAuthKeyBook::from_bytes(ak_slice)
-                .map_err(|e| format!("failed to restore AccountAuthKeyBook: {e}"))?,
-        );
+    let submit_cnt = read_u32(&mut off)? as usize;
+    for _ in 0..submit_cnt {
+        let mut d = [0u8; 32];
+        d.copy_from_slice(read_slice(&mut off, 32)?);
+        used_pop_submit_digests.insert(d);
     }
+    let ak_len = read_u32(&mut off)? as usize;
+    let ak_slice = read_slice(&mut off, ak_len)?;
+    let auth_keys = Some(
+        AccountAuthKeyBook::from_bytes(ak_slice)
+            .map_err(|e| format!("failed to restore AccountAuthKeyBook: {e}"))?,
+    );
 
     if off != bytes.len() {
         return Err("trailing bytes in aux_state.bin".to_string());
     }
     Ok(DecodedTestnetAuxState {
+        bound_snapshot_epoch,
+        bound_blocks_finalized,
+        bound_snapshot_commitment,
         tokenomics,
         difficulty_controller,
         safety_frozen,
@@ -4351,11 +5016,9 @@ impl TestnetServer {
                     );
                 }
 
-                // C-06: Bind full `page_digests` AND `beaver_triple_digests` directly into
-                // `pop_http_commit_sign_bytes`, rejecting any MITM digest substitution!
-                let require_pop_auth = guard.hardened_mode
-                    || guard.validator_auth_registry.has_validator(validator_id);
-                if require_pop_auth {
+                // C-06 & C-13: ALWAYS cryptographically authenticate /pop/commit against
+                // `validator_auth_registry` (strict fail-closed; zero unauthenticated bypass!).
+                {
                     let commit_msg = pop_http_commit_sign_bytes(
                         validator_id,
                         epoch,
@@ -4805,13 +5468,9 @@ impl TestnetServer {
                     .map(|v| v as usize)
                     .unwrap_or(committed_triples);
 
-                // C-02 & H-29: Bind EVERY submission field (including pad_pages_mined,
-                // beaver_triples_mined, payout_address, difficulty_nonce, sacrificed_triple,
-                // ALL audited_pad_samples, QKD telemetry, and counterparty_mac) into
-                // validator_sig_hex BEFORE removing session or slashing!
-                let require_pop_auth = guard.hardened_mode
-                    || guard.validator_auth_registry.has_validator(validator_id);
-                if require_pop_auth {
+                // C-02, H-29 & C-13: ALWAYS cryptographically authenticate /pop/submit against
+                // `validator_auth_registry` (strict fail-closed; zero unauthenticated bypass!).
+                {
                     let submit_msg = pop_http_submit_sign_bytes(
                         validator_id,
                         epoch,
@@ -5668,9 +6327,18 @@ impl TestnetServer {
                             );
                         }
                     };
-                    // Enforce strict transaction domain separation on balance-transfer ingress.
-                    match signed.tx.domain {
-                        TxDomain::Express | TxDomain::P2pTx => {}
+                    // Enforce strict transaction domain separation & non-zero amount (H-26).
+                    let fee_lane = match signed.tx.domain {
+                        TxDomain::Express | TxDomain::P2pTx => {
+                            if signed.tx.amount == 0 {
+                                return HttpResponse::err_json(
+                                    400,
+                                    "Bad Request",
+                                    "Express/P2pTx SignedTx must carry amount > 0",
+                                );
+                            }
+                            FeeLane::Express
+                        }
                         TxDomain::Shielded => {
                             if signed.tx.amount != 0 {
                                 return HttpResponse::err_json(
@@ -5679,6 +6347,7 @@ impl TestnetServer {
                                     "Shielded SignedTx must carry amount == 0 (plaintext amount forbidden)",
                                 );
                             }
+                            FeeLane::Shielded
                         }
                         other => {
                             return HttpResponse::err_json(
@@ -5690,7 +6359,7 @@ impl TestnetServer {
                                 ),
                             );
                         }
-                    }
+                    };
                     let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
                     // H-28: Refuse balance transfers while Emergency Safety Freeze is active!
                     if guard.finality_guard.is_safety_frozen() {
@@ -5698,6 +6367,29 @@ impl TestnetServer {
                             503,
                             "Service Unavailable",
                             "EMERGENCY SAFETY FREEZE active: refusing POST /tx/signed",
+                        );
+                    }
+                    // H-26: Enforce minimum lane fee from TokenomicsEngine FeeSchedule!
+                    let fee_preview = guard
+                        .tokenomics
+                        .config()
+                        .fee_schedule
+                        .breakdown(fee_lane);
+                    if signed.tx.fee < fee_preview.total_fee {
+                        return HttpResponse::err_json(
+                            400,
+                            "Bad Request",
+                            &format!(
+                                "insufficient fee: got {} vern, minimum {:?} lane fee is {} vern",
+                                signed.tx.fee, fee_lane, fee_preview.total_fee
+                            ),
+                        );
+                    }
+                    if guard.tokenomics.liquid_supply() < fee_preview.total_fee {
+                        return HttpResponse::err_json(
+                            400,
+                            "Bad Request",
+                            "tokenomics liquid supply insufficient for lane fee collection",
                         );
                     }
                     let chain_id = guard.chain_id;
@@ -5726,7 +6418,7 @@ impl TestnetServer {
                         .get(&signed.tx.sender)
                         .copied()
                         .unwrap_or(0);
-                    if total_debit > 0 && sender_bal < total_debit {
+                    if sender_bal < total_debit {
                         return HttpResponse::err_json(
                             400,
                             "Bad Request",
@@ -5793,12 +6485,13 @@ impl TestnetServer {
                         );
                     }
 
-                    // H-21: Journal spent OTS leaves & burned USS slots so restart restores anti-replay state!
+                    // H-21 & H-26: Journal spent OTS leaves & burned USS slots and PRUNE burned
+                    // USS shares from `persisted_uss_shares` so disk/RAM stay bounded!
                     match &signed.auth {
                         crate::ots_sig::TxAuthProof::ItUss { sig } => {
-                            guard
-                                .persisted_burned_uss
-                                .insert((*signed.tx.sender.as_bytes(), sig.slot_id));
+                            let key = (*signed.tx.sender.as_bytes(), sig.slot_id);
+                            guard.persisted_burned_uss.insert(key);
+                            guard.persisted_uss_shares.remove(&key);
                         }
                         crate::ots_sig::TxAuthProof::OtsHash { sig, .. } => {
                             guard.persisted_spent_leaves.push((
@@ -5810,9 +6503,9 @@ impl TestnetServer {
                         crate::ots_sig::TxAuthProof::HybridDual {
                             uss_sig, ots_sig, ..
                         } => {
-                            guard
-                                .persisted_burned_uss
-                                .insert((*signed.tx.sender.as_bytes(), uss_sig.slot_id));
+                            let key = (*signed.tx.sender.as_bytes(), uss_sig.slot_id);
+                            guard.persisted_burned_uss.insert(key);
+                            guard.persisted_uss_shares.remove(&key);
                             guard.persisted_spent_leaves.push((
                                 signed.tx.sender,
                                 ots_sig.leaf_index,
@@ -5820,6 +6513,18 @@ impl TestnetServer {
                             ));
                         }
                     }
+
+                    // H-26: Route fee through TokenomicsEngine::collect_fee (20% permanent burn + 80% validator rewards).
+                    let fee_bd = match guard.tokenomics.collect_fee(fee_lane) {
+                        Ok(bd) => bd,
+                        Err(e) => {
+                            return HttpResponse::err_json(
+                                400,
+                                "Bad Request",
+                                &format!("tokenomics fee collection failed: {e}"),
+                            );
+                        }
+                    };
 
                     let new_sender_bal = if signed.tx.recipient == signed.tx.sender
                         && signed.tx.domain != TxDomain::Shielded
@@ -5850,15 +6555,16 @@ impl TestnetServer {
                     };
                     let tx_hash_hex = hex_encode(&signed.tx_hash());
                     guard.push_event(format!(
-                        "SIGNED TX ({:?}) Block #{bh}: {} -> {} ({} vern)",
+                        "SIGNED TX ({:?}) Block #{bh}: {} -> {} ({} vern, burned {} vern)",
                         signed.auth_tier(),
                         signed.tx.sender.to_bech32m(net),
                         signed.tx.recipient.to_bech32m(net),
-                        signed.tx.amount
+                        signed.tx.amount,
+                        fee_bd.burn_share,
                     ));
                     guard.persist_snapshot();
                     return HttpResponse::ok_json(format!(
-                        "{{\"status\":\"finalized\",\"mode\":\"cryptographic_signed_tx\",\"auth_tier\":{},\"tx_hash\":\"{}\",\"block_height\":{},\"sender\":\"{}\",\"recipient\":\"{}\",\"amount\":{},\"fee\":{},\"sender_balance\":{},\"recipient_balance\":{},\"min_unused_leaf\":{}}}",
+                        "{{\"status\":\"finalized\",\"mode\":\"cryptographic_signed_tx\",\"auth_tier\":{},\"tx_hash\":\"{}\",\"block_height\":{},\"sender\":\"{}\",\"recipient\":\"{}\",\"amount\":{},\"fee\":{},\"burned_vern\":{},\"validator_reward_vern\":{},\"sender_balance\":{},\"recipient_balance\":{},\"min_unused_leaf\":{}}}",
                         signed.auth_tier().to_u8(),
                         tx_hash_hex,
                         bh,
@@ -5866,6 +6572,8 @@ impl TestnetServer {
                         signed.tx.recipient.to_bech32m(net),
                         signed.tx.amount,
                         signed.tx.fee,
+                        fee_bd.burn_share,
+                        fee_bd.validator_reward_share,
                         new_sender_bal,
                         new_recip_bal,
                         min_unused_leaf,
@@ -6051,6 +6759,14 @@ impl TestnetServer {
                     let slot_id = share.slot_id;
                     let enroll_msg = uss_share_enrollment_message(verifier_x, &share_raw);
                     let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                    // H-26: Refuse USS share enrollment while Emergency Safety Freeze is active!
+                    if guard.finality_guard.is_safety_frozen() {
+                        return HttpResponse::err_json(
+                            503,
+                            "Service Unavailable",
+                            "EMERGENCY SAFETY FREEZE active: refusing POST /uss/share",
+                        );
+                    }
                     if verifier_x != guard.uss_verifier_store.verifier_x() {
                         return HttpResponse::err_json(
                             400,
@@ -6060,6 +6776,38 @@ impl TestnetServer {
                                 guard.uss_verifier_store.verifier_x()
                             ),
                         );
+                    }
+                    // H-26: Enforce global slot/account cardinality caps BEFORE burning OTS leaf!
+                    let acct_bytes = *acct.as_bytes();
+                    if guard.uss_verifier_store.remaining_slots(acct_bytes)
+                        >= MAX_USS_SLOTS_PER_ACCOUNT
+                    {
+                        return HttpResponse::err_json(
+                            429,
+                            "Too Many Requests",
+                            "per-account Pure-IT USS slot capacity reached",
+                        );
+                    }
+                    if guard.persisted_uss_shares.len() >= MAX_USS_TOTAL_SLOTS {
+                        return HttpResponse::err_json(
+                            429,
+                            "Too Many Requests",
+                            "global Pure-IT USS slot capacity reached",
+                        );
+                    }
+                    if !guard.uss_verifier_store.has_enrolled_account(acct_bytes) {
+                        let distinct_accounts: BTreeSet<[u8; 32]> = guard
+                            .persisted_uss_shares
+                            .keys()
+                            .map(|(a, _)| *a)
+                            .collect();
+                        if distinct_accounts.len() >= MAX_USS_ENROLLED_ACCOUNTS {
+                            return HttpResponse::err_json(
+                                429,
+                                "Too Many Requests",
+                                "global Pure-IT USS enrolled account capacity reached",
+                            );
+                        }
                     }
                     if let Err(e) = verify_ots_signature(
                         &owner_pk,
@@ -6141,6 +6889,13 @@ impl TestnetServer {
                     );
                 }
                 let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.finality_guard.is_safety_frozen() {
+                    return HttpResponse::err_json(
+                        503,
+                        "Service Unavailable",
+                        "EMERGENCY SAFETY FREEZE active: refusing POST /uss/share",
+                    );
+                }
                 if guard.hardened_mode {
                     return HttpResponse::err_json(
                         403,
@@ -6681,6 +7436,72 @@ mod tests {
 
     fn format_pop_submit_body(proof: &PopProof, receipt: &BilateralDeliveryReceipt) -> String {
         format_pop_submit_body_opt_nonce(proof, receipt, None)
+    }
+
+    fn sign_pop_commit_body(commit: &PopCommitment, key: &HashOtsValidatorKey) -> String {
+        let base = format_pop_commit_body(commit);
+        let msg = pop_http_commit_sign_bytes(
+            commit.validator_id,
+            commit.epoch,
+            commit.pad_pages_mined,
+            commit.beaver_triples_mined,
+            &commit.page_digests,
+            &commit.batch_commitment,
+            &commit.beaver_triple_digests,
+            &commit.beaver_commitment,
+        );
+        let sig_hex = hex_encode(&key.sign_message(&msg).ots_sig_bytes);
+        format!("{},\"validator_sig_hex\":\"{}\"}}", &base[..base.len() - 1], sig_hex)
+    }
+
+    fn sign_pop_submit_body(
+        proof: &PopProof,
+        receipt: &BilateralDeliveryReceipt,
+        payout_str: &str,
+        difficulty_nonce: Option<u64>,
+        key: &HashOtsValidatorKey,
+    ) -> String {
+        let mut body = format_pop_submit_body_opt_nonce(proof, receipt, difficulty_nonce);
+        body.pop(); // strip trailing '}'
+        if !payout_str.is_empty() {
+            body.push_str(&format!(",\"payout_address\":\"{payout_str}\""));
+        }
+        let raw_samples: Vec<Vec<u8>> = proof
+            .audited_pad_samples
+            .iter()
+            .map(|(_, s)| s.clone())
+            .collect();
+        let msg = pop_http_submit_sign_bytes(
+            proof.validator_id,
+            proof.epoch,
+            proof.pad_pages_mined,
+            proof.beaver_triples_mined,
+            proof.audited_pad_index as u64,
+            proof.audited_triple_index as u64,
+            &raw_samples,
+            proof.sacrificed_triple.a,
+            proof.sacrificed_triple.b,
+            proof.sacrificed_triple.c,
+            &proof.page_digests,
+            &proof.batch_commitment,
+            &proof.sample_commitment_tag,
+            &proof.challenged_slots_tag,
+            proof.qkd_telemetry.qber.to_bits(),
+            proof.qkd_telemetry.sifted_bits as u64,
+            proof.qkd_telemetry.decoy_yield_ratio.to_bits(),
+            proof.qkd_telemetry.single_photon_yield_lower_bound.to_bits(),
+            receipt.counterparty_id,
+            &receipt.pages_commitment_root,
+            &receipt.beaver_commitment_root,
+            &receipt.counterparty_mac,
+            proof.blocks_finalized,
+            proof.pss_refreshes_completed,
+            payout_str,
+            difficulty_nonce,
+        );
+        let sig_hex = hex_encode(&key.sign_message(&msg).ots_sig_bytes);
+        body.push_str(&format!(",\"validator_sig_hex\":\"{sig_hex}\"}}"));
+        body
     }
 
     #[test]
@@ -7360,6 +8181,9 @@ mod tests {
             data_dir: None,
         };
         let state = Arc::new(Mutex::new(TestnetState::new(config).expect("init state")));
+        let k0 = devnet_genesis_validator_key(0);
+        let k1 = devnet_genesis_validator_key(1);
+        let k2 = devnet_genesis_validator_key(2);
 
         // --- Case 1: Honest external miner completes POST /pop/commit -> /pop/cosign -> POST /pop/submit ---
         let mut honest_batch = PopMiner::mine_pad_batch(0, 8, 8).expect("mine honest batch");
@@ -7368,9 +8192,16 @@ mod tests {
         let cloned_qkd_for_replay = honest_batch.qkd_telemetry;
         let commit = PopMiner::commit_batch(&honest_batch);
 
-        let commit_resp = TestnetServer::route_request(
+        // C-13: Even in non-hardened devnet mode, unauthenticated /pop/commit MUST return 401!
+        let unauth_commit = TestnetServer::route_request(
             &state,
             &HttpRequest::post_json("/pop/commit", format_pop_commit_body(&commit)),
+        );
+        assert_eq!(unauth_commit.status_code, 401);
+
+        let commit_resp = TestnetServer::route_request(
+            &state,
+            &HttpRequest::post_json("/pop/commit", sign_pop_commit_body(&commit, &k0)),
         );
         assert_eq!(commit_resp.status_code, 200, "pop commit failed: {}", commit_resp.body);
         let (epoch0, _gamma0, counterparty0, challenge0, diff0) =
@@ -7384,7 +8215,10 @@ mod tests {
         // C-12: Even without payout_address, omitting difficulty_nonce MUST be rejected (400)!
         let missing_diff_resp = TestnetServer::route_request(
             &state,
-            &HttpRequest::post_json("/pop/submit", format_pop_submit_body(&proof0, &peer_receipt0)),
+            &HttpRequest::post_json(
+                "/pop/submit",
+                sign_pop_submit_body(&proof0, &peer_receipt0, "", None, &k0),
+            ),
         );
         assert_eq!(missing_diff_resp.status_code, 400);
 
@@ -7401,7 +8235,7 @@ mod tests {
             &state,
             &HttpRequest::post_json(
                 "/pop/submit",
-                format_pop_submit_body_opt_nonce(&proof0, &peer_receipt0, Some(nonce0)),
+                sign_pop_submit_body(&proof0, &peer_receipt0, "", Some(nonce0), &k0),
             ),
         );
         assert_eq!(submit_resp.status_code, 200, "honest pop submit failed: {}", submit_resp.body);
@@ -7415,7 +8249,7 @@ mod tests {
             &state,
             &HttpRequest::post_json(
                 "/pop/submit",
-                format_pop_submit_body_opt_nonce(&proof0, &peer_receipt0, Some(nonce0)),
+                sign_pop_submit_body(&proof0, &peer_receipt0, "", Some(nonce0), &k0),
             ),
         );
         assert_eq!(dup_submit.status_code, 400);
@@ -7425,7 +8259,7 @@ mod tests {
         let c1 = PopMiner::commit_batch_for_epoch(&cheater_batch, 1);
         let commit_resp1 = TestnetServer::route_request(
             &state,
-            &HttpRequest::post_json("/pop/commit", format_pop_commit_body(&c1)),
+            &HttpRequest::post_json("/pop/commit", sign_pop_commit_body(&c1, &k1)),
         );
         assert_eq!(commit_resp1.status_code, 200, "commit1 failed: {}", commit_resp1.body);
         let (epoch1, _gamma1, _counterparty1, challenge1, diff1) =
@@ -7452,7 +8286,7 @@ mod tests {
             &state,
             &HttpRequest::post_json(
                 "/pop/submit",
-                format_pop_submit_body_opt_nonce(&forged_proof1, &peer_receipt1, Some(nonce1)),
+                sign_pop_submit_body(&forged_proof1, &peer_receipt1, "", Some(nonce1), &k1),
             ),
         );
         assert_eq!(slash_resp1.status_code, 400);
@@ -7476,7 +8310,7 @@ mod tests {
         let c2 = PopMiner::commit_batch_for_epoch(&replay_batch, 1);
         let commit_resp2 = TestnetServer::route_request(
             &state,
-            &HttpRequest::post_json("/pop/commit", format_pop_commit_body(&c2)),
+            &HttpRequest::post_json("/pop/commit", sign_pop_commit_body(&c2, &k2)),
         );
         assert_eq!(commit_resp2.status_code, 200, "commit2 failed: {}", commit_resp2.body);
         let (epoch2, _gamma2, _counterparty2, challenge2, diff2) =
@@ -7503,7 +8337,7 @@ mod tests {
                 &state,
                 &HttpRequest::post_json(
                     "/pop/submit",
-                    format_pop_submit_body_opt_nonce(&proof2, &bad_receipt, Some(nonce2)),
+                    sign_pop_submit_body(&proof2, &bad_receipt, "", Some(nonce2), &k2),
                 ),
             );
             assert_eq!(slash_resp2.status_code, 400);
@@ -7513,7 +8347,7 @@ mod tests {
                 &state,
                 &HttpRequest::post_json(
                     "/pop/submit",
-                    format_pop_submit_body_opt_nonce(&proof2, &peer_receipt2, Some(nonce2)),
+                    sign_pop_submit_body(&proof2, &peer_receipt2, "", Some(nonce2), &k2),
                 ),
             );
             assert_eq!(slash_resp2.status_code, 400);
@@ -8171,17 +9005,18 @@ mod tests {
             ..TestnetConfig::default()
         };
         let state = Arc::new(Mutex::new(TestnetState::new(cfg.clone()).expect("init")));
+        let k0 = devnet_genesis_validator_key(0);
 
         // Derive a valid Bech32m payout address (`vrnm1...`).
         let payout_addr = VernamAddress::from_bytes([0x7Au8; 32]);
         let payout_bech32 = payout_addr.to_bech32m(Network::Mainnet);
 
-        // 1. Mine real pad batch & commit via POST /pop/commit.
+        // 1. Mine real pad batch & commit via authenticated POST /pop/commit.
         let mut batch = PopMiner::mine_pad_batch(0, 6, 4).expect("mine batch");
         let commitment = PopMiner::commit_batch(&batch);
         let r_commit = TestnetServer::route_request(
             &state,
-            &HttpRequest::post_json("/pop/commit", format_pop_commit_body(&commitment)),
+            &HttpRequest::post_json("/pop/commit", sign_pop_commit_body(&commitment, &k0)),
         );
         assert_eq!(r_commit.status_code, 200, "commit failed: {}", r_commit.body);
         let net_diff = parse_json_u64(&r_commit.body, "network_difficulty")
@@ -8194,9 +9029,8 @@ mod tests {
         let proof = PopMiner::answer_challenge(&mut batch, &challenge).with_liveness(1, 1);
 
         // 2. Submitting with payout_address WITHOUT valid difficulty_nonce is rejected with 0 payout!
-        let mut base_body = format_pop_submit_body(&proof, &receipt);
-        base_body.pop(); // strip trailing '}'
-        let missing_nonce_body = format!("{base_body},\"payout_address\":\"{payout_bech32}\"}}");
+        let missing_nonce_body =
+            sign_pop_submit_body(&proof, &receipt, &payout_bech32, None, &k0);
         let r_no_nonce = TestnetServer::route_request(
             &state,
             &HttpRequest::post_json("/pop/submit", missing_nonce_body),
@@ -8222,9 +9056,8 @@ mod tests {
             100_000,
         )
         .expect("solve testnet difficulty");
-        let valid_body = format!(
-            "{base_body},\"payout_address\":\"{payout_bech32}\",\"difficulty_nonce\":{nonce}}}"
-        );
+        let valid_body =
+            sign_pop_submit_body(&proof, &receipt, &payout_bech32, Some(nonce), &k0);
         let r_ok = TestnetServer::route_request(
             &state,
             &HttpRequest::post_json("/pop/submit", valid_body),
@@ -8241,15 +9074,20 @@ mod tests {
         );
         assert_eq!(r_acct1.status_code, 200);
         assert_eq!(parse_json_u64(&r_acct1.body, "balance"), Some(payout_vern));
+        let faucet_before_restart = state.lock().unwrap().faucet_treasury_remaining_vern;
         state.lock().unwrap().tokenomics.check_invariants().unwrap();
 
-        // 4. Verify payout persists across node restart!
+        // 4. Verify payout persists across node restart AND H-28 faucet treasury is NEVER inflated!
         drop(state);
         let recovered = TestnetState::new(cfg).expect("recover after restart");
         assert_eq!(
             recovered.address_balances.get(&payout_addr).copied(),
             Some(payout_vern),
             "Bech32m PoP mining payout must survive node restart"
+        );
+        assert_eq!(
+            recovered.faucet_treasury_remaining_vern, faucet_before_restart,
+            "H-28: Bech32m PoP payout must NEVER double-count into faucet_treasury_remaining_vern"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -8318,17 +9156,18 @@ mod tests {
         let recip_addr = VernamAddress::from_bytes([0x44; 32]);
         let signed_tx_hex = {
             let mut st = TestnetState::new(cfg.clone()).expect("init persistent state");
-            st.address_balances.insert(sender_addr, 1_000);
+            st.address_balances.insert(sender_addr, 50_000);
             st.persist_snapshot();
             let state = Arc::new(Mutex::new(st));
 
-            // 1. Submit a real OTS SignedTx so leaf 0 is spent and balance moves 1000 -> 800.
+            // 1. Submit a real OTS SignedTx with valid Express lane fee (10_000 vern):
+            //    leaf 0 is spent, 20% fee burned (2_000 vern), balance moves 50_000 -> 39_800.
             let unsigned = UnsignedTx::express(
                 Network::Testnet,
                 sender_addr,
                 recip_addr,
                 200,
-                0,
+                crate::tokenomics::DEFAULT_EXPRESS_FEE,
                 0,
                 100,
             );
@@ -8417,8 +9256,12 @@ mod tests {
             ValidatorStatus::Ejected,
             "validator 1 slashing/ejection must persist across restart"
         );
-        assert_eq!(recovered.address_balances.get(&sender_addr).copied(), Some(800));
+        assert_eq!(recovered.address_balances.get(&sender_addr).copied(), Some(39_800));
         assert_eq!(recovered.address_balances.get(&recip_addr).copied(), Some(200));
+        assert!(
+            recovered.tokenomics.total_burned() >= 2_000,
+            "H-26: 20% permanent fee burn from POST /tx/signed must persist"
+        );
         assert_eq!(
             recovered.spent_leaf_registry.min_unused_leaf(&sender_addr),
             1,
@@ -8868,5 +9711,247 @@ mod tests {
         );
 
         handle.join().expect("server exited cleanly");
+    }
+
+    #[test]
+    fn test_r5_c13_h26_h28_m19_testnet_security_regressions() {
+        use crate::ots_sig::{
+            AuthTier, OtsMerkleTree, OtsSecretSeed, SignedTx, TxAuthProof, UnsignedTx,
+        };
+        use crate::storage::WalDeltaEvent;
+        use crate::tokenomics::DEFAULT_EXPRESS_FEE;
+        use crate::uss_it::{UssParams, UssSigningSlot};
+
+        // --- 1. C-13: Validator key parsing, devnet auto-bootstrap, and strict hardened gate ---
+        let dev_keys = devnet_genesis_validator_pubkeys(4);
+        assert_eq!(dev_keys.len(), 4);
+        let json_txt = format_validator_pubkeys_json(&dev_keys);
+        let parsed_json = parse_validator_pubkeys_str(&json_txt).expect("parse JSON validator keys");
+        assert_eq!(parsed_json, dev_keys);
+        let line_txt: String = dev_keys
+            .iter()
+            .map(|pk| format!("{}:{}\n", pk.validator_id, encode_validator_pubkey_hex(pk)))
+            .collect();
+        let parsed_lines = parse_validator_pubkeys_str(&line_txt).expect("parse line validator keys");
+        assert_eq!(parsed_lines, dev_keys);
+        assert!(parse_validator_pubkeys_str("").is_err(), "empty registry must fail");
+        let dup_txt = format!(
+            "{}:{}\n{}:{}\n",
+            dev_keys[0].validator_id,
+            encode_validator_pubkey_hex(&dev_keys[0]),
+            dev_keys[0].validator_id,
+            encode_validator_pubkey_hex(&dev_keys[0])
+        );
+        assert!(parse_validator_pubkeys_str(&dup_txt).is_err(), "duplicate validator_id must fail");
+
+        let mut st_c13 = TestnetState::new(TestnetConfig::default()).expect("init");
+        assert!(
+            !st_c13.validator_auth_registry.ots_keys.is_empty(),
+            "C-13: TestnetState must never start with empty ValidatorAuthRegistry"
+        );
+        assert!(
+            st_c13.enable_hardened_mode_strict().is_err(),
+            "C-13: hardened mode must fail closed unless explicit validator keys are loaded"
+        );
+        st_c13
+            .set_validator_pubkeys(dev_keys.clone())
+            .expect("set explicit keys");
+        st_c13
+            .enable_hardened_mode_strict()
+            .expect("hardened mode succeeds once explicit keys are loaded");
+
+        // --- 2. H-26: POST /tx/signed rejects amount == 0 and fee < min_fee, applies 20% burn,
+        //              and POST /uss/share enforces 503 freeze + caps + burned-share pruning ---
+        let seed = OtsSecretSeed::from_master_seed(&[0x5Au8; 32]);
+        let tree = OtsMerkleTree::from_seed(&seed, seed.derive_pub_seed(), 4).unwrap();
+        let sender_pk = tree.public_key();
+        let sender_addr = tree.address();
+        let recip_addr = VernamAddress::from_bytes([0x6Bu8; 32]);
+
+        let state = Arc::new(Mutex::new(TestnetState::new(TestnetConfig::default()).unwrap()));
+        state
+            .lock()
+            .unwrap()
+            .address_balances
+            .insert(sender_addr, 200_000);
+
+        let sign_ots = |unsigned: UnsignedTx, leaf_idx: u32| -> String {
+            let msg = unsigned.canonical_signing_bytes_for_tier(AuthTier::OtsHash);
+            let sig = tree
+                .sign_leaf_raw(&seed, leaf_idx, unsigned.domain, unsigned.chain_id, &msg)
+                .unwrap();
+            let signed = SignedTx {
+                tx: unsigned,
+                auth: TxAuthProof::OtsHash {
+                    sender_pubkey: sender_pk.clone(),
+                    sig,
+                },
+            };
+            hex_encode(&signed.to_bytes())
+        };
+
+        // amount == 0 on Express -> 400 Bad Request
+        let zero_amt_hex = sign_ots(
+            UnsignedTx::express(
+                Network::Testnet,
+                sender_addr,
+                recip_addr,
+                0,
+                DEFAULT_EXPRESS_FEE,
+                0,
+                100,
+            ),
+            0,
+        );
+        let r_zero_amt = TestnetServer::route_request(
+            &state,
+            &HttpRequest::post_json("/tx/signed", format!("{{\"signed_tx_hex\":\"{zero_amt_hex}\"}}")),
+        );
+        assert_eq!(r_zero_amt.status_code, 400, "H-26: amount==0 must return 400: {}", r_zero_amt.body);
+
+        // fee == 0 on Express -> 400 Bad Request
+        let zero_fee_hex = sign_ots(
+            UnsignedTx::express(Network::Testnet, sender_addr, recip_addr, 500, 0, 1, 100),
+            1,
+        );
+        let r_zero_fee = TestnetServer::route_request(
+            &state,
+            &HttpRequest::post_json("/tx/signed", format!("{{\"signed_tx_hex\":\"{zero_fee_hex}\"}}")),
+        );
+        assert_eq!(r_zero_fee.status_code, 400, "H-26: fee==0 must return 400: {}", r_zero_fee.body);
+
+        // Valid Express SignedTx with DEFAULT_EXPRESS_FEE -> 200 + 20% fee burn!
+        let burned_before = state.lock().unwrap().tokenomics.total_burned();
+        let valid_hex = sign_ots(
+            UnsignedTx::express(
+                Network::Testnet,
+                sender_addr,
+                recip_addr,
+                5_000,
+                DEFAULT_EXPRESS_FEE,
+                2,
+                100,
+            ),
+            2,
+        );
+        let r_valid = TestnetServer::route_request(
+            &state,
+            &HttpRequest::post_json("/tx/signed", format!("{{\"signed_tx_hex\":\"{valid_hex}\"}}")),
+        );
+        assert_eq!(r_valid.status_code, 200, "valid SignedTx failed: {}", r_valid.body);
+        assert_eq!(parse_json_u64(&r_valid.body, "burned_vern"), Some(2_000));
+        assert_eq!(
+            state.lock().unwrap().tokenomics.total_burned(),
+            burned_before + 2_000
+        );
+
+        // POST /uss/share enforces global cap (429) and Emergency Safety Freeze (503)!
+        let params = UssParams::full_dishonest_majority(4).unwrap();
+        let slot = UssSigningSlot::generate(0, params).unwrap();
+        let v_share = slot.derive_verifier_share(0).unwrap();
+        let share_raw = v_share.to_bytes();
+        let enroll_msg = uss_share_enrollment_message(v_share.verifier_x, &share_raw);
+        let enroll_sig = tree
+            .sign_leaf_raw(&seed, 3, TxDomain::KeyRotate, Network::Testnet.chain_id(), &enroll_msg)
+            .unwrap();
+        let uss_body = format!(
+            "{{\"account_hex\":\"{}\",\"share_hex\":\"{}\",\"owner_pubkey_hex\":\"{}\",\"owner_sig_hex\":\"{}\"}}",
+            sender_addr.to_hex(),
+            hex_encode(&share_raw),
+            hex_encode(&sender_pk.to_bytes()),
+            hex_encode(&enroll_sig.to_bytes()),
+        );
+        // Freeze -> 503 on POST /uss/share!
+        state
+            .lock()
+            .unwrap()
+            .finality_guard
+            .restore_safety_freeze([1u64], Some("h26 freeze".into()), true);
+        let r_uss_frozen = TestnetServer::route_request(
+            &state,
+            &HttpRequest::post_json("/uss/share", uss_body.clone()),
+        );
+        assert_eq!(
+            r_uss_frozen.status_code, 503,
+            "H-26: POST /uss/share Path A must return 503 when frozen"
+        );
+        let r_uss_b_frozen = TestnetServer::route_request(
+            &state,
+            &HttpRequest::post_json("/uss/share", r#"{"tx_id":"t1","share_hex":"abcd"}"#),
+        );
+        assert_eq!(
+            r_uss_b_frozen.status_code, 503,
+            "H-26: POST /uss/share Path B must return 503 when frozen"
+        );
+
+        // --- 3. M-19: Sequence-bound chain.snap + aux_state.bin mismatch rejected & full WAL replay ---
+        let dir = std::env::temp_dir().join(format!(
+            "vernam_m19_wal_aux_test_{}_{}",
+            std::process::id(),
+            random_field_elem() as u64
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = TestnetConfig {
+            data_dir: Some(dir.clone()),
+            ..TestnetConfig::default()
+        };
+        {
+            let mut st = TestnetState::new(cfg.clone()).unwrap();
+            st.faucet(1, 50_000, 1_000).unwrap();
+            let burned_snap = st.tokenomics.total_burned();
+            // Append an uncompacted WAL ExpressTransfer + ShieldedBucketUpdate without calling persist_snapshot.
+            let mut updated_slots = Vec::new();
+            let bucket_shares = st.shielded_ledger.bucket_shares(0).unwrap();
+            updated_slots.push(PersistedShieldedSlot {
+                bucket_id: 0,
+                slot_id: 1,
+                shares: bucket_shares[1].clone(),
+            });
+            let store = st.store.as_mut().unwrap();
+            store
+                .append_wal(&WalDeltaEvent::ExpressTransfer {
+                    sender: 1,
+                    recipient: 2,
+                    amount: 1_000,
+                    sender_nonce: 7,
+                    block_height: st.blocks_finalized + 1,
+                    next_page_id: st.next_page_id + 5,
+                    fee_burned: 2_000,
+                })
+                .unwrap();
+            store
+                .append_wal(&WalDeltaEvent::ShieldedBucketUpdate {
+                    bucket_id: 0,
+                    pss_epoch: 3,
+                    slots: updated_slots,
+                    fee_burned: 50_000,
+                })
+                .unwrap();
+            assert_eq!(st.tokenomics.total_burned(), burned_snap);
+        }
+        // Reopen: WAL replay must restore sender_nonces (7), tokenomics fee burns (+52_000), and pss_epoch (3)!
+        let replayed = TestnetState::new(cfg.clone()).expect("M-19 WAL replay reopen");
+        assert_eq!(replayed.sender_nonces.get(&1).copied(), Some(7));
+        assert_eq!(replayed.tokenomics.total_burned(), 52_000);
+        assert_eq!(replayed.shielded_ledger.epoch(), 3);
+        drop(replayed);
+
+        // Corrupt sequence binding by saving a new chain.snap without updating aux_state.bin -> MUST fail closed!
+        {
+            let mut store = CrashSafeChainStore::open(&dir).unwrap();
+            let (snap_opt, _) = store.load_latest().unwrap();
+            let mut next_snap = snap_opt.unwrap();
+            next_snap.blocks_finalized += 1;
+            store.save_snapshot(&next_snap).unwrap();
+        }
+        let err_mismatch = match TestnetState::new(cfg) {
+            Ok(_) => panic!("M-19: mismatched chain.snap vs aux_state.bin must fail closed"),
+            Err(e) => e,
+        };
+        assert!(
+            err_mismatch.contains("M-19 persistence mismatch"),
+            "M-19: mismatched chain.snap vs aux_state.bin must fail closed, got: {err_mismatch}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

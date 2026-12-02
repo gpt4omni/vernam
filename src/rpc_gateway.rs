@@ -28,7 +28,9 @@ use crate::safety_finality::{
     HashOtsPublicKey, LightClient, QuorumCertificate, SafetyFreezeStatus, SubjectiveCheckpoint,
     ValidatorAuthRegistry, ValidatorVoteSig, VotePhase,
 };
-use crate::testnet_server::{DEFAULT_RATE_LIMIT_PER_SEC, IpRateLimiter, json_escape};
+use crate::testnet_server::{
+    DEFAULT_RATE_LIMIT_PER_SEC, IpRateLimiter, devnet_genesis_validator_pubkeys, json_escape,
+};
 
 /// Hard cap on simultaneous inbound HTTP connections accepted by [`StatelessRpcGateway`].
 pub const MAX_GATEWAY_CONCURRENT_CONNS: usize = 64;
@@ -306,13 +308,33 @@ impl StatelessGatewayState {
                 upstream_nodes.push(norm);
             }
         }
+        // C-13: Auto-bootstrap deterministic devnet genesis validator public keys so the
+        // gateway's LightClient NEVER boots with an empty ValidatorAuthRegistry. Production
+        // deployments replace these via `set_validator_pubkeys` / `--validator-keys`.
+        let mut auth_registry = ValidatorAuthRegistry::new();
+        for pk in devnet_genesis_validator_pubkeys(config.committee_size) {
+            auth_registry.register_public_key(pk);
+        }
         Ok(Self {
             upstream_nodes,
             light_client,
-            auth_registry: ValidatorAuthRegistry::new(),
+            auth_registry,
             broadcast_count: 0,
             fraud_relayed_count: 0,
         })
+    }
+
+    /// Replace the gateway's validator public-key registry with explicit operator keys (`C-13`).
+    pub fn set_validator_pubkeys(&mut self, keys: Vec<HashOtsPublicKey>) -> Result<(), String> {
+        if keys.is_empty() {
+            return Err("gateway validator public key registry must not be empty".to_string());
+        }
+        let mut reg = ValidatorAuthRegistry::new();
+        for pk in keys {
+            reg.register_public_key(pk);
+        }
+        self.auth_registry = reg;
+        Ok(())
     }
 
     /// Register a validator's PUBLIC Hash-OTS key so the embedded [`LightClient`] can
@@ -537,6 +559,28 @@ impl StatelessRpcGateway {
     /// Register a validator's public Hash-OTS key on the gateway's embedded [`LightClient`] (H-24).
     pub fn register_validator_pubkey(&self, pk: HashOtsPublicKey) {
         lock_recover(&self.state).register_validator_pubkey(pk);
+    }
+
+    /// Replace the gateway's validator public-key registry with explicit operator keys (`C-13`).
+    pub fn set_validator_pubkeys(&self, keys: Vec<HashOtsPublicKey>) -> Result<(), String> {
+        lock_recover(&self.state).set_validator_pubkeys(keys)
+    }
+
+    /// Bind a gateway requiring non-empty explicit operator validator public keys (`C-13`).
+    pub fn bind_with_validator_keys(
+        config: RpcGatewayConfig,
+        keys: Vec<HashOtsPublicKey>,
+    ) -> io::Result<Self> {
+        if keys.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "C-13: StatelessRpcGateway requires non-empty explicit validator public keys",
+            ));
+        }
+        let gw = Self::bind(config)?;
+        gw.set_validator_pubkeys(keys)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        Ok(gw)
     }
 
     /// Pull upstream `/p2p/headers` and verify headers/QCs into the embedded [`LightClient`] (H-24).
@@ -1104,6 +1148,7 @@ fn handle_gateway_conn(state: &Arc<Mutex<StatelessGatewayState>>, stream: &mut T
                     ),
                     Ok(fp) => {
                         let mut local_ingested = false;
+                        let mut missing_key_err = false;
                         let mut local_err: Option<String> = None;
                         let upstreams = {
                             let mut guard = lock_recover(state);
@@ -1111,9 +1156,13 @@ fn handle_gateway_conn(state: &Arc<Mutex<StatelessGatewayState>>, stream: &mut T
                                 FraudProof::Equivocation(ep) => {
                                     guard.auth_registry.has_validator(ep.validator_id)
                                 }
-                                _ => false,
+                                _ => !guard.auth_registry.ots_keys.is_empty(),
                             };
-                            if has_key {
+                            // C-13: Strict fail-closed! NEVER skip LightClient verification or
+                            // blindly relay unverified fraud proofs when validator key is missing!
+                            if !has_key {
+                                missing_key_err = true;
+                            } else {
                                 let st_mut = &mut *guard;
                                 match st_mut
                                     .light_client
@@ -1130,7 +1179,14 @@ fn handle_gateway_conn(state: &Arc<Mutex<StatelessGatewayState>>, stream: &mut T
                             guard.upstream_nodes.clone()
                         };
 
-                        if let Some(err_msg) = local_err {
+                        if missing_key_err {
+                            (
+                                "401 Unauthorized",
+                                "application/json",
+                                "{\"error\":\"validator public key not registered in gateway auth_registry; refusing unverified fraud submission\"}"
+                                    .to_string(),
+                            )
+                        } else if let Some(err_msg) = local_err {
                             (
                                 "400 Bad Request",
                                 "application/json",
@@ -1524,6 +1580,93 @@ mod tests {
             );
         }
 
+        gw.stop();
+    }
+
+    #[test]
+    fn test_c13_gateway_never_boots_empty_and_rejects_unregistered_fraud_401() {
+        use crate::safety_finality::HashOtsValidatorKey;
+
+        // 1. bind_with_validator_keys MUST reject empty key list fail-closed!
+        let err_empty = StatelessRpcGateway::bind_with_validator_keys(
+            RpcGatewayConfig::default(),
+            Vec::new(),
+        );
+        assert!(
+            err_empty.is_err(),
+            "C-13: gateway bind_with_validator_keys must fail closed on empty keys"
+        );
+
+        // 2. Default bind auto-bootstraps non-empty devnet validator registry (4 validators).
+        let gw = StatelessRpcGateway::bind(RpcGatewayConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            upstream_nodes: Vec::new(),
+            committee_size: 4,
+            checkpoints: Vec::new(),
+        })
+        .expect("bind gateway");
+        assert_eq!(
+            gw.state().lock().unwrap().auth_registry.ots_keys.len(),
+            4,
+            "C-13: gateway must never boot with an empty ValidatorAuthRegistry"
+        );
+        gw.start().expect("start gateway");
+        let gw_addr = gw.local_addr().to_string();
+
+        // 3. Fraud proof for an UNREGISTERED validator (vid = 99) MUST fail closed with 401
+        //    and NEVER be relayed!
+        let k99 = HashOtsValidatorKey::from_seed_with_height(99, [0x99; 32], 4);
+        let ha = BlockHeader {
+            height: 1,
+            view: 0,
+            epoch: 1,
+            shard_id: 0,
+            proposer_id: 0,
+            prev_header_hash: [0u8; 32],
+            tx_root: [0x11; 32],
+            state_root: [0x11; 32],
+            nullifier_root: [0u8; 32],
+            validator_set_root: [0u8; 32],
+            total_minted: 0,
+            total_burned: 0,
+            circulating_supply: 0,
+            timestamp_secs: 1_700_000_000,
+        };
+        let mut hb = ha.clone();
+        hb.state_root = [0x22; 32];
+        let ep = EquivocationProof {
+            validator_id: 99,
+            height: 1,
+            view_a: 0,
+            view_b: 0,
+            phase: VotePhase::Commit,
+            phase_b: Some(VotePhase::Commit),
+            sig_a: k99.sign_message(&ha.vote_sign_bytes(VotePhase::Commit)),
+            sig_b: k99.sign_message(&hb.vote_sign_bytes(VotePhase::Commit)),
+            header_a: ha,
+            header_b: hb,
+        };
+        let hex_proof: String = ep
+            .to_compact_bytes()
+            .unwrap()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let (st_unreg, body_unreg) = http_post_json(
+            &gw_addr,
+            "/fraud/submit",
+            &format!("{{\"proof_hex\":\"{hex_proof}\"}}"),
+        )
+        .unwrap();
+        assert_eq!(
+            st_unreg, 401,
+            "C-13: fraud proof for unregistered validator must return 401: {body_unreg}"
+        );
+        assert_eq!(
+            gw.state().lock().unwrap().fraud_relayed_count,
+            0,
+            "C-13: unverified fraud proof must NEVER be relayed"
+        );
         gw.stop();
     }
 }

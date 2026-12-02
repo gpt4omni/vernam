@@ -93,6 +93,10 @@ pub const DEFAULT_IN_FLIGHT_WAVES: usize = 16;
 /// Default socket read/write timeout for persistent peer streams.
 pub const DEFAULT_WIRE_IO_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Hard overall wall-clock deadline for receiving a complete frame once its first byte arrives
+/// (closes 1-byte/2.5s Slowloris connection-hold attacks, M-19).
+pub const MAX_FRAME_READ_DURATION: Duration = Duration::from_secs(10);
+
 /// Default per-peer rate limit (frames per 1-second window).
 pub const DEFAULT_WIRE_FRAMES_PER_SEC: u32 = 50_000;
 
@@ -659,12 +663,44 @@ pub fn write_frame_vectored<W: Write>(
     Ok(())
 }
 
-/// Strictly bounded streaming reader that differentiates 0-byte idle socket timeouts (`Ok_idle = true`)
-/// from mid-frame partial timeouts (`false`) so callers can drop desynchronized streams without
-/// banning innocent slow peers (M-20), and decrypts `WIRE_FLAG_OTP_ENCRYPTED` payloads (M-21).
-pub fn read_frame_bounded_checked<R: Read>(
+/// Read `buf.len()` bytes strictly before `deadline`, preventing 1-byte trickle Slowloris holds (M-19).
+fn read_exact_before_deadline<R: Read>(
+    reader: &mut R,
+    mut buf: &mut [u8],
+    deadline: Instant,
+) -> Result<(), WireError> {
+    while !buf.is_empty() {
+        if Instant::now() >= deadline {
+            return Err(WireError::Io(
+                "frame read timed out: overall wall-clock deadline exceeded".into(),
+            ));
+        }
+        match reader.read(buf) {
+            Ok(0) => {
+                return Err(WireError::Io("unexpected EOF mid-frame".into()));
+            }
+            Ok(n) => {
+                buf = &mut buf[n..];
+                if !buf.is_empty() && Instant::now() >= deadline {
+                    return Err(WireError::Io(
+                        "frame read timed out: overall wall-clock deadline exceeded".into(),
+                    ));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(WireError::Io(e.to_string())),
+        }
+    }
+    Ok(())
+}
+
+/// Strictly bounded streaming reader with an explicit shrinking overall wall-clock deadline once
+/// byte 0 arrives (closes Slowloris frame holds across all `read` chunks, M-19), differentiating
+/// 0-byte idle socket timeouts (`Ok_idle = true`) from mid-frame partial timeouts (`false`).
+pub fn read_frame_bounded_with_deadline<R: Read>(
     reader: &mut R,
     link_key: &WireLinkKey,
+    max_frame_duration: Duration,
 ) -> Result<WireFrameV3, (WireError, bool)> {
     let mut hdr_bytes = [0u8; WIRE_HEADER_LEN];
     // Read byte 0 separately so a 0-byte idle timeout leaves the stream 100% synchronized (M-20).
@@ -684,10 +720,10 @@ pub fn read_frame_bounded_checked<R: Read>(
             Err(e) => return Err((WireError::Io(e.to_string()), false)),
         }
     }
+    // M-19: Start the overall wall-clock frame deadline as soon as byte 0 arrives.
+    let deadline = Instant::now() + max_frame_duration;
     // Any timeout after byte 0 means a partial frame is in flight (stream is desynchronized!).
-    reader
-        .read_exact(&mut hdr_bytes[1..])
-        .map_err(|e| (WireError::Io(e.to_string()), false))?;
+    read_exact_before_deadline(reader, &mut hdr_bytes[1..], deadline).map_err(|e| (e, false))?;
     let header = WireHeader::from_bytes(&hdr_bytes).map_err(|e| (e, false))?;
     let payload_len = header.payload_len as usize;
 
@@ -697,17 +733,14 @@ pub fn read_frame_bounded_checked<R: Read>(
     let mut scratch = [0u8; 8192];
     while remaining > 0 {
         let to_read = remaining.min(scratch.len());
-        reader
-            .read_exact(&mut scratch[..to_read])
-            .map_err(|e| (WireError::Io(e.to_string()), false))?;
+        read_exact_before_deadline(reader, &mut scratch[..to_read], deadline)
+            .map_err(|e| (e, false))?;
         payload.extend_from_slice(&scratch[..to_read]);
         remaining -= to_read;
     }
 
     let mut mac = [0u8; WIRE_MAC_LEN];
-    reader
-        .read_exact(&mut mac)
-        .map_err(|e| (WireError::Io(e.to_string()), false))?;
+    read_exact_before_deadline(reader, &mut mac, deadline).map_err(|e| (e, false))?;
     if !link_key.verify_frame_mac(&header, &payload, &mac) {
         return Err((WireError::InvalidMac, false));
     }
@@ -722,6 +755,110 @@ pub fn read_frame_bounded_checked<R: Read>(
         payload,
         mac,
     })
+}
+
+/// Strictly bounded streaming reader for `BufReader<TcpStream>` that ALSO shrinks the OS socket's
+/// `SO_RCVTIMEO` to the remaining overall frame deadline before each read after byte 0 (M-19),
+/// guaranteeing kernel wakeups never overshoot `max_frame_duration` on Slowloris stalls.
+pub fn read_frame_tcp_bounded_checked(
+    reader: &mut BufReader<TcpStream>,
+    link_key: &WireLinkKey,
+    io_timeout: Duration,
+    max_frame_duration: Duration,
+) -> Result<WireFrameV3, (WireError, bool)> {
+    let mut hdr_bytes = [0u8; WIRE_HEADER_LEN];
+    let _ = reader.get_ref().set_read_timeout(Some(io_timeout));
+    loop {
+        match reader.read(&mut hdr_bytes[..1]) {
+            Ok(0) => {
+                return Err((WireError::Io("unexpected EOF before frame header".into()), false));
+            }
+            Ok(_) => break,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock
+                    || e.kind() == io::ErrorKind::TimedOut =>
+            {
+                return Err((WireError::Io(e.to_string()), true));
+            }
+            Err(e) => return Err((WireError::Io(e.to_string()), false)),
+        }
+    }
+
+    let deadline = Instant::now() + max_frame_duration;
+    let res = (|| -> Result<WireFrameV3, WireError> {
+        let read_exact_shrinking =
+            |rdr: &mut BufReader<TcpStream>, mut buf: &mut [u8]| -> Result<(), WireError> {
+                while !buf.is_empty() {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(WireError::Io(
+                            "frame read timed out: overall wall-clock deadline exceeded".into(),
+                        ));
+                    }
+                    let rem = deadline.saturating_duration_since(now).min(io_timeout);
+                    let _ = rdr
+                        .get_ref()
+                        .set_read_timeout(Some(rem.max(Duration::from_millis(1))));
+                    match rdr.read(buf) {
+                        Ok(0) => return Err(WireError::Io("unexpected EOF mid-frame".into())),
+                        Ok(n) => {
+                            buf = &mut buf[n..];
+                            if !buf.is_empty() && Instant::now() >= deadline {
+                                return Err(WireError::Io(
+                                    "frame read timed out: overall wall-clock deadline exceeded"
+                                        .into(),
+                                ));
+                            }
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(WireError::Io(e.to_string())),
+                    }
+                }
+                Ok(())
+            };
+
+        read_exact_shrinking(reader, &mut hdr_bytes[1..])?;
+        let header = WireHeader::from_bytes(&hdr_bytes)?;
+        let payload_len = header.payload_len as usize;
+        let mut payload = Vec::with_capacity(payload_len.min(INITIAL_READ_ALLOC_CAP));
+        let mut remaining = payload_len;
+        let mut scratch = [0u8; 8192];
+        while remaining > 0 {
+            let to_read = remaining.min(scratch.len());
+            read_exact_shrinking(reader, &mut scratch[..to_read])?;
+            payload.extend_from_slice(&scratch[..to_read]);
+            remaining -= to_read;
+        }
+        let mut mac = [0u8; WIRE_MAC_LEN];
+        read_exact_shrinking(reader, &mut mac)?;
+        if !link_key.verify_frame_mac(&header, &payload, &mac) {
+            return Err(WireError::InvalidMac);
+        }
+        if header.kind == WireMsgKind::SpdzBatch && (header.flags & WIRE_FLAG_OTP_ENCRYPTED) == 0 {
+            return Err(WireError::InvalidMac);
+        }
+        if (header.flags & WIRE_FLAG_OTP_ENCRYPTED) != 0 {
+            link_key.otp_xor_payload(header.sender_id, header.seq_no, header.kind, &mut payload);
+        }
+        Ok(WireFrameV3 {
+            header,
+            payload,
+            mac,
+        })
+    })();
+    let _ = reader.get_ref().set_read_timeout(Some(io_timeout));
+    res.map_err(|e| (e, false))
+}
+
+/// Strictly bounded streaming reader that enforces [`MAX_FRAME_READ_DURATION`] overall wall-clock
+/// deadline (M-19), differentiates 0-byte idle socket timeouts (`Ok_idle = true`) from mid-frame
+/// partial timeouts (`false`), and decrypts `WIRE_FLAG_OTP_ENCRYPTED` payloads (M-21).
+pub fn read_frame_bounded_checked<R: Read>(
+    reader: &mut R,
+    link_key: &WireLinkKey,
+) -> Result<WireFrameV3, (WireError, bool)> {
+    read_frame_bounded_with_deadline(reader, link_key, MAX_FRAME_READ_DURATION)
 }
 
 /// Strictly bounded streaming reader verifying header magic, version, opcode, `<= MAX_WIRE_PAYLOAD`
@@ -1235,7 +1372,13 @@ impl PeerTcpPool {
         let Some(conn) = self.conns.get_mut(&key) else {
             return Err(WireError::Io("peer not connected".into()));
         };
-        let frame = match read_frame_bounded_checked(&mut conn.reader, &link_key_ref) {
+        let io_timeout = self.config.io_timeout;
+        let frame = match read_frame_tcp_bounded_checked(
+            &mut conn.reader,
+            &link_key_ref,
+            io_timeout,
+            MAX_FRAME_READ_DURATION,
+        ) {
             Ok(f) => f,
             Err((err, is_idle_zero_byte_timeout)) => {
                 let is_timeout_io = matches!(&err, WireError::Io(msg) if {
@@ -1909,5 +2052,53 @@ mod tests {
         assert!(matches!(err, WireError::InvalidConfig(_)));
         assert_eq!(full_pool.outbound_next_seq.len(), MAX_REPLAY_WINDOWS);
         assert_eq!(full_pool.outbound_next_seq.get("10.0.0.0:9000"), Some(&42));
+    }
+
+    #[test]
+    fn test_m19_slowloris_frame_read_overall_wall_clock_deadline() {
+        let key = WireLinkKey::generate();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind slowloris listener");
+        let addr = listener.local_addr().unwrap();
+
+        // Trickle 1 byte every 25 ms (well below per-syscall 3 s timeout, but exceeds 80 ms frame deadline).
+        let sender = thread::spawn(move || {
+            let mut s = TcpStream::connect(addr).expect("connect slowloris");
+            let mut hdr = [0u8; WIRE_HEADER_LEN];
+            hdr[0..4].copy_from_slice(&WIRE_MAGIC);
+            hdr[4] = WIRE_VERSION;
+            hdr[5] = WireMsgKind::DagBatch as u8;
+            hdr[8..12].copy_from_slice(&(1024u32).to_le_bytes());
+            for &b in &hdr {
+                if s.write_all(&[b]).is_err() {
+                    break;
+                }
+                let _ = s.flush();
+                thread::sleep(Duration::from_millis(25));
+            }
+        });
+
+        let (srv, _) = listener.accept().expect("accept slowloris");
+        let mut reader = BufReader::new(srv);
+        let t0 = Instant::now();
+        let res = read_frame_tcp_bounded_checked(
+            &mut reader,
+            &key,
+            Duration::from_secs(3),
+            Duration::from_millis(80),
+        );
+        let elapsed = t0.elapsed();
+        drop(reader);
+        let _ = sender.join();
+
+        let (err, is_idle) = res.expect_err("M-19: Slowloris trickle must abort on overall deadline");
+        assert!(!is_idle, "mid-frame Slowloris timeout must not be classified as idle");
+        assert!(
+            matches!(err, WireError::Io(_)),
+            "expected WireError::Io deadline timeout, got {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "M-19: Slowloris frame must abort near 80 ms deadline, took {elapsed:?}"
+        );
     }
 }

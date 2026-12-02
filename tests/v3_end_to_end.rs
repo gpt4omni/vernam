@@ -359,7 +359,7 @@ fn test_v3_live_p2p_node_and_stateless_gateway_signed_tx_and_uss_share_roundtrip
     let recip = VernamAddress::from_bytes([0x99u8; 32]);
     let u_path = tmp.join("u_gw.json");
     let s_path = tmp.join("s_gw.json");
-    online_prepare_unsigned_tx(&watch, recip, 500, 10, 0, 100_000, 1, None, &u_path).unwrap();
+    online_prepare_unsigned_tx(&watch, recip, 500, 10_000, 0, 100_000, 1, None, &u_path).unwrap();
     let signed_file = airgapped_sign_hybrid_tx_file(&cold_dir, None, &u_path, &s_path).unwrap();
 
     let tx_resp = gw_rpc
@@ -371,7 +371,7 @@ fn test_v3_live_p2p_node_and_stateless_gateway_signed_tx_and_uss_share_roundtrip
     let acct_after = gw_rpc
         .get_account_state(&watch.address, Network::Testnet)
         .expect("GET /account after spend");
-    assert_eq!(parse_json_u64(&acct_after, "balance"), Some(49_490));
+    assert_eq!(parse_json_u64(&acct_after, "balance"), Some(39_500));
     assert_eq!(parse_json_u64(&acct_after, "min_unused_leaf"), Some(2));
 
     // 4. Replay of the exact same HybridDual SignedTx MUST be rejected by P2pNode!
@@ -410,23 +410,23 @@ fn test_v3_live_testnet_server_bech32m_account_and_ots_signed_tx() {
         .lock()
         .unwrap()
         .address_balances
-        .insert(watch.address, 10_000);
+        .insert(watch.address, 50_000);
     let handle = thread::spawn(move || {
         server.serve_n_requests(5);
     });
 
-    // 1. Pre-spend GET /account/<tvrnm1...> returns min_unused_leaf = 0 and balance = 10_000.
+    // 1. Pre-spend GET /account/<tvrnm1...> returns min_unused_leaf = 0 and balance = 50_000.
     let acct0 = rpc
         .get_account_state(&watch.address, Network::Testnet)
         .expect("get account state 0");
-    assert_eq!(parse_json_u64(&acct0, "balance"), Some(10_000));
+    assert_eq!(parse_json_u64(&acct0, "balance"), Some(50_000));
     assert_eq!(parse_json_u64(&acct0, "min_unused_leaf"), Some(0));
 
-    // 2. Offline prepare + sign + broadcast OtsHash SignedTx.
+    // 2. Offline prepare + sign + broadcast OtsHash SignedTx with Express lane fee (10_000 vern).
     let recip = VernamAddress::from_bytes([0x33u8; 32]);
     let u_path = tmp.join("u_ts.json");
     let s_path = tmp.join("s_ts.json");
-    online_prepare_unsigned_tx(&watch, recip, 1_234, 50, 0, 100_000, 0, None, &u_path).unwrap();
+    online_prepare_unsigned_tx(&watch, recip, 1_234, 10_000, 0, 100_000, 0, None, &u_path).unwrap();
     let signed_file = airgapped_sign_tx_file(&cold_dir, None, &u_path, &s_path).unwrap();
 
     let ok_resp = rpc
@@ -434,11 +434,11 @@ fn test_v3_live_testnet_server_bech32m_account_and_ots_signed_tx() {
         .expect("submit OtsHash tx to TestnetServer");
     assert!(ok_resp.contains("\"status\":\"finalized\""));
 
-    // 3. Post-spend GET /account/<tvrnm1...> now reports min_unused_leaf = 1 and balance = 8_716!
+    // 3. Post-spend GET /account/<tvrnm1...> now reports min_unused_leaf = 1 and balance = 38_766!
     let acct1 = rpc
         .get_account_state(&watch.address, Network::Testnet)
         .expect("get account state 1");
-    assert_eq!(parse_json_u64(&acct1, "balance"), Some(8_716));
+    assert_eq!(parse_json_u64(&acct1, "balance"), Some(38_766));
     assert_eq!(parse_json_u64(&acct1, "min_unused_leaf"), Some(1));
 
     // 4. Replay rejected with HTTP 401!

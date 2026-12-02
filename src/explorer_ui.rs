@@ -1004,7 +1004,7 @@ pub const VERNAM_EXPLORER_HTML: &str = r##"<!DOCTYPE html>
 
       <div class="supply-box">
         <div class="supply-head">
-          <span style="font-weight:700;color:#f8fafc;">Circulating Supply vs. 21,000,000 VRNM Cap</span>
+          <span style="font-weight:700;color:#f8fafc;">Circulating Supply (Smooth Decay + 0.5 VRNM Tail Emission &amp; 20% Fee Burn)</span>
           <span class="c-cyan" style="font-family:var(--mono);font-weight:700;" id="supply-pct">0.00%</span>
         </div>
         <div class="supply-bar-track">
@@ -1013,7 +1013,7 @@ pub const VERNAM_EXPLORER_HTML: &str = r##"<!DOCTYPE html>
         <div class="supply-meta">
           <span id="supply-circ">Circulating: --</span>
           <span id="supply-minted">Minted: --</span>
-          <span>Hard Cap: 21,000,000 VRNM</span>
+          <span>Smooth Decay (1-2^-14)^e -> 0.5 VRNM Tail | 20% Permanent Fee Burn (Ref: 21,000,000 VRNM)</span>
         </div>
       </div>
     </div>
@@ -1184,7 +1184,9 @@ pub const VERNAM_EXPLORER_HTML: &str = r##"<!DOCTYPE html>
 
 <script>
 const VERN_PER_VRNM = 1e8;
-const MAX_SUPPLY_VERN = 21000000 * VERN_PER_VRNM;
+// Initial emission reference scale (21M VRNM); monetary policy uses smooth continuous decay
+// (1 - 2^-14)^e down to 0.5 VRNM perpetual tail emission offset by 20% permanent fee burn.
+const INITIAL_EMISSION_REF_VERN = 21000000 * VERN_PER_VRNM;
 
 // Canonical Carter-Wegman MAC over F_(2^127 - 1) matching Rust bit-for-bit.
 const PRIME_P = (1n << 127n) - 1n;
@@ -1392,7 +1394,7 @@ async function api(path, method = 'GET', body = null) {
 function updateSupplyBar(circulatingVern, totalMintedVern) {
   const circ = Number(circulatingVern || 0);
   const minted = Number(totalMintedVern || circ);
-  const pct = Math.max(0, Math.min(100, (circ / MAX_SUPPLY_VERN) * 100));
+  const pct = Math.max(0, Math.min(100, (circ / INITIAL_EMISSION_REF_VERN) * 100));
   document.getElementById('supply-bar-fill').style.width = Math.max(pct, 1.5).toFixed(2) + '%';
   document.getElementById('supply-pct').textContent = pct.toFixed(3) + '%';
   document.getElementById('supply-circ').textContent = 'Circulating: ' + fmtShortVrnm(circ);
@@ -1804,7 +1806,10 @@ mod tests {
         assert!(VERNAM_EXPLORER_HTML.contains("Vernam (VRNM) Testnet v2.2"));
         assert!(VERNAM_EXPLORER_HTML.contains("100% OTP"));
         assert!(VERNAM_EXPLORER_HTML.contains("Immune to Quantum"));
-        assert!(VERNAM_EXPLORER_HTML.contains("21,000,000 VRNM"));
+        assert!(VERNAM_EXPLORER_HTML.contains("0.5 VRNM"));
+        assert!(VERNAM_EXPLORER_HTML.contains("Smooth Decay"));
+        assert!(VERNAM_EXPLORER_HTML.contains("20% Permanent Fee Burn"));
+        assert!(!VERNAM_EXPLORER_HTML.contains("Hard Cap: 21,000,000 VRNM"));
         assert!(VERNAM_EXPLORER_HTML.contains("MIT License"));
     }
 
