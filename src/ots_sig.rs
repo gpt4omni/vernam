@@ -350,7 +350,28 @@ fn tweakable_hash(pub_seed: &[u8; 32], adrs: &OtsAdrs, data: &[u8]) -> [u8; 32] 
     h.finalize()
 }
 
+/// Volatile RAII zeroizing wrapper for transient 32-byte stack secret buffers inside WOTS+ chains
+/// (zero `unsafe` in this module; delegates volatile write + SeqCst fence to `crate::field::zeroize_slice`).
+struct ZeroizeBuf32([u8; 32]);
+
+impl ZeroizeBuf32 {
+    #[inline]
+    fn new(val: [u8; 32]) -> Self {
+        Self(val)
+    }
+}
+
+impl Drop for ZeroizeBuf32 {
+    #[inline]
+    fn drop(&mut self) {
+        zeroize_slice(&mut self.0);
+    }
+}
+
 /// Evaluate WOTS+ chain function starting at step `start` for `steps` iterations.
+///
+/// All intermediate chain values are held in [`ZeroizeBuf32`] so transient preimage states on the
+/// stack are deterministically volatile-zeroized on every iteration and function exit.
 fn wots_chain(
     input: &[u8; 32],
     start: u32,
@@ -359,7 +380,7 @@ fn wots_chain(
     leaf_index: u32,
     chain_index: u32,
 ) -> [u8; 32] {
-    let mut tmp = *input;
+    let mut tmp = ZeroizeBuf32::new(*input);
     for s in start..(start + steps) {
         let adrs = OtsAdrs {
             domain_tag: ADRS_TAG_WOTS_CHAIN,
@@ -368,9 +389,11 @@ fn wots_chain(
             hash_step: s,
             ..OtsAdrs::default()
         };
-        tmp = tweakable_hash(pub_seed, &adrs, &tmp);
+        let next = ZeroizeBuf32::new(tweakable_hash(pub_seed, &adrs, &tmp.0));
+        tmp.0 = next.0;
+        // `next` drops here and is volatile-zeroized before the next chain step.
     }
-    tmp
+    tmp.0
 }
 
 /// Split a 32-byte digest into `64` base-16 nibbles + `3` big-endian checksum nibbles (`67` total).
@@ -1767,6 +1790,25 @@ pub fn uss_share_enrollment_message(verifier_x: u64, share_bytes: &[u8]) -> Vec<
 mod tests {
     use super::*;
     use crate::uss_it::{UssParams, UssSigningSlot};
+
+    #[test]
+    fn test_wots_chain_zeroize_buf_clears_stack_buffer_and_is_deterministic() {
+        let mut raw = [0xA5u8; 32];
+        zeroize_slice(&mut raw);
+        assert_eq!(raw, [0u8; 32]);
+
+        let mut buf = ZeroizeBuf32::new([0x5Au8; 32]);
+        assert_eq!(buf.0, [0x5Au8; 32]);
+        zeroize_slice(&mut buf.0);
+        assert_eq!(buf.0, [0u8; 32]);
+
+        let pub_seed = [0x33u8; 32];
+        let input = [0x77u8; 32];
+        let full = wots_chain(&input, 0, 15, &pub_seed, 0, 0);
+        let mid = wots_chain(&input, 0, 7, &pub_seed, 0, 0);
+        let resumed = wots_chain(&mid, 7, 8, &pub_seed, 0, 0);
+        assert_eq!(full, resumed, "RAII zeroized wots_chain must preserve exact chain composition");
+    }
 
     #[test]
     fn test_wots_merkle_offline_keygen_sign_verify_and_tamper_rejection() {

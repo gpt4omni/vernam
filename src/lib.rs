@@ -26,6 +26,7 @@ pub mod mpc_defi;
 pub mod mpc_vm;
 pub mod oblivious_shuffle;
 pub mod otp;
+pub mod ots_session;
 pub mod ots_sig;
 pub mod ots_wal;
 pub mod p2p_mesh;
