@@ -83,6 +83,7 @@ const HASH_PREFIX_MSG: u8 = 0x04;
 const HASH_PREFIX_PRF_MSG: u8 = 0x05;
 
 const SPENT_REGISTRY_MAGIC: &[u8; 8] = b"VRNMSL01";
+const SPENT_REGISTRY_MAGIC_V2: &[u8; 8] = b"VRNMSL02";
 
 // ============================================================================
 // Errors & Unified Enums
@@ -1507,7 +1508,14 @@ impl SignedTx {
                     reg.check_unspent(self.tx.sender, ots_sig.leaf_index, self.tx.tx_hash())?;
                 }
                 // Step 3: Verify & burn Pure-IT USS share bound to HybridDual tier.
-                // If `required_tier == Some(AuthTier::HybridDual)`, a missing USS store fails closed.
+                // H-03: Derive effective policy from BOTH explicit `required_tier` AND
+                // `leaf_registry.required_auth_tier(&self.tx.sender)` so missing `uss_store`
+                // fails closed whenever HybridDual is mandatory!
+                let effective_required_hybrid = required_tier == Some(AuthTier::HybridDual)
+                    || leaf_registry
+                        .as_deref()
+                        .and_then(|r| r.required_auth_tier(&self.tx.sender))
+                        == Some(AuthTier::HybridDual);
                 match uss_store {
                     Some(store) => {
                         let limbs = self
@@ -1515,7 +1523,7 @@ impl SignedTx {
                             .to_uss_limbs_for_tier(uss_sig.slot_id, AuthTier::HybridDual);
                         store.verify_and_burn(*self.tx.sender.as_bytes(), &limbs, uss_sig)?;
                     }
-                    None if required_tier == Some(AuthTier::HybridDual) => {
+                    None if effective_required_hybrid => {
                         return Err(OtsError::VerifierShareRequired);
                     }
                     None => {}
@@ -1750,10 +1758,11 @@ impl SpentLeafRegistry {
         signed.verify_full(expected_chain_id, current_height, None, Some(self))
     }
 
-    /// Deterministic binary serialization for crash-safe snapshot persistence.
+    /// Deterministic binary serialization for crash-safe snapshot persistence (v2 includes
+    /// per-account `required_tiers` policies, closing H-03).
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        out.extend_from_slice(SPENT_REGISTRY_MAGIC);
+        out.extend_from_slice(SPENT_REGISTRY_MAGIC_V2);
         out.extend_from_slice(&(self.accounts.len() as u32).to_be_bytes());
         for (addr, bm) in &self.accounts {
             out.extend_from_slice(addr.as_bytes());
@@ -1769,14 +1778,27 @@ impl SpentLeafRegistry {
                 out.extend_from_slice(hash);
             }
         }
+        out.extend_from_slice(&(self.required_tiers.len() as u32).to_be_bytes());
+        for (addr, tier) in &self.required_tiers {
+            out.extend_from_slice(addr.as_bytes());
+            out.push(tier.to_u8());
+        }
         out
     }
 
-    /// Restore from bytes produced by [`Self::to_bytes`].
+    /// Restore from bytes produced by [`Self::to_bytes`] (supports v2 with `required_tiers`
+    /// and legacy v1 format).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, OtsError> {
-        if bytes.len() < 12 || &bytes[0..8] != SPENT_REGISTRY_MAGIC {
+        if bytes.len() < 12 {
             return Err(OtsError::InvalidEncoding("invalid SpentLeafRegistry header".into()));
         }
+        let is_v2 = if &bytes[0..8] == SPENT_REGISTRY_MAGIC_V2 {
+            true
+        } else if &bytes[0..8] == SPENT_REGISTRY_MAGIC {
+            false
+        } else {
+            return Err(OtsError::InvalidEncoding("invalid SpentLeafRegistry header".into()));
+        };
         let acct_count = u32::from_be_bytes(bytes[8..12].try_into().unwrap()) as usize;
         let mut cursor = 12usize;
         let mut accounts = BTreeMap::new();
@@ -1834,12 +1856,34 @@ impl SpentLeafRegistry {
             );
         }
 
+        let mut required_tiers = BTreeMap::new();
+        if is_v2 {
+            if cursor + 4 > bytes.len() {
+                return Err(OtsError::InvalidEncoding("truncated required_tiers count".into()));
+            }
+            let tier_count =
+                u32::from_be_bytes(bytes[cursor..cursor + 4].try_into().unwrap()) as usize;
+            cursor += 4;
+            for _ in 0..tier_count {
+                if cursor + 33 > bytes.len() {
+                    return Err(OtsError::InvalidEncoding("truncated required_tiers entry".into()));
+                }
+                let mut raw_addr = [0u8; 32];
+                raw_addr.copy_from_slice(&bytes[cursor..cursor + 32]);
+                let tier = AuthTier::from_u8(bytes[cursor + 32]).ok_or_else(|| {
+                    OtsError::InvalidEncoding("invalid AuthTier in required_tiers".into())
+                })?;
+                cursor += 33;
+                required_tiers.insert(VernamAddress::from_bytes(raw_addr), tier);
+            }
+        }
+
         if cursor != bytes.len() {
             return Err(OtsError::InvalidEncoding("trailing bytes in SpentLeafRegistry".into()));
         }
         Ok(Self {
             accounts,
-            required_tiers: BTreeMap::new(),
+            required_tiers,
         })
     }
 }
@@ -2335,6 +2379,62 @@ mod tests {
         assert!(matches!(
             verify_ots_signature(&bogus_pk, TxDomain::Express, 1, b"x", &rot_sig),
             Err(OtsError::InvalidSignature)
+        ));
+    }
+
+    #[test]
+    fn test_h03_regression_spent_registry_persists_required_tiers_and_enforces_without_uss_store() {
+        let seed = OtsSecretSeed::from_parts([0x41u8; 32], [0x42u8; 32]);
+        let tree = OtsMerkleTree::from_seed(&seed, seed.derive_pub_seed(), 4).unwrap();
+        let sender = tree.address();
+        let recipient = crate::address::VernamAddress([0x99u8; 32]);
+
+        let mut reg = SpentLeafRegistry::default();
+        reg.set_required_auth_tier(sender, AuthTier::HybridDual);
+        let bytes = reg.to_bytes();
+        let mut reloaded = SpentLeafRegistry::from_bytes(&bytes).expect("v2 registry decode");
+        assert_eq!(reloaded.required_auth_tier(&sender), Some(AuthTier::HybridDual));
+
+        let tx = UnsignedTx {
+            version: OTS_FORMAT_VERSION,
+            domain: TxDomain::Express,
+            chain_id: Network::Mainnet.chain_id(),
+            sender,
+            recipient,
+            amount: 500,
+            fee: 10,
+            nonce: 0,
+            expiry_height: 0,
+            payload_hash: [0u8; 32],
+        };
+        let ots_sig = tree
+            .sign_leaf_raw(
+                &seed,
+                0,
+                tx.domain,
+                tx.chain_id,
+                &tx.canonical_signing_bytes_for_tier(AuthTier::HybridDual),
+            )
+            .unwrap();
+        let forged_uss = crate::uss_it::UssSignature {
+            slot_id: 0,
+            degree_k: 1,
+            coeffs: vec![0u128; 2],
+        };
+        let signed_hybrid = SignedTx {
+            tx,
+            auth: TxAuthProof::HybridDual {
+                sender_pubkey: tree.public_key(),
+                ots_sig,
+                uss_sig: forged_uss,
+            },
+        };
+        // H-03: Even when `uss_store` is `None` AND `required_tier` param is `None`,
+        // `verify_full_with_policy` MUST enforce `reloaded.required_auth_tier(&sender)` and
+        // reject a HybridDual tx with a missing USS verifier store!
+        assert!(matches!(
+            signed_hybrid.verify_full(Network::Mainnet.chain_id(), 10, None, Some(&mut reloaded)),
+            Err(OtsError::VerifierShareRequired)
         ));
     }
 }

@@ -492,11 +492,13 @@ impl CapabilityBreachProof {
     }
 
     /// Stateless self-consistency verification of quantitative header breaches (`EpochOutOfWindow`,
-    /// `DisallowedDomain`, `TotalBudgetExceeded`).
+    /// `DisallowedDomain`, and self-exceeding `TotalBudgetExceeded` where `attempted_amount > max_spend_cap`).
     ///
-    /// H-20: NEVER returns `true` for unverified stateful/signature breach kinds (`_ => false`!).
-    /// Use [`Self::verify_with_cert`] for full cryptographic verification against the registered
-    /// [`AgentCapabilityCert`] and signed [`DelegatedSpendRequest`].
+    /// H-07 / H-20: NEVER returns `true` for unverified stateful/signature breach kinds and NEVER
+    /// trusts unauthenticated `observed_total_spent` / `observed_epoch_spent` counters!
+    /// Use [`Self::verify_with_cert`] for cert-bound stateless breaches or [`Self::verify_with_witness`]
+    /// for stateful breaches (`RevokedCert`, `AgentLeafReplay`, cumulative `PerEpochCapExceeded` /
+    /// `TotalBudgetExceeded`).
     pub fn verify_stateless(&self) -> bool {
         if self.request_digest == [0u8; 32] || self.sig_digest == [0u8; 32] {
             return false;
@@ -510,17 +512,20 @@ impl CapabilityBreachProof {
                 !self.attempted_domain.is_power_of_two()
                     || (self.attempted_domain & !self.header.allowed_lane) != 0
             }
-            CapabilityBreachKind::TotalBudgetExceeded => self
-                .observed_total_spent
-                .checked_add(self.attempted_amount)
-                .map_or(true, |sum| sum > self.header.max_spend_cap),
+            CapabilityBreachKind::TotalBudgetExceeded => {
+                self.attempted_amount > self.header.max_spend_cap
+            }
             _ => false,
         }
     }
 
-    /// Full cryptographic verification of ANY [`CapabilityBreachProof`] against the registered
-    /// [`AgentCapabilityCert`] and signed [`DelegatedSpendRequest`] (H-20).
-    pub fn verify_with_cert(
+    /// Common cryptographic binding check shared by [`Self::verify_with_cert`] and
+    /// [`Self::verify_with_witness`] (H-07):
+    /// - Verifies `cert` structure & root OTS signature for `chain_id`.
+    /// - Enforces `self.cert_id == cert.cert_id` AND `req.cert_id == cert.cert_id` (no cross-cert framing!).
+    /// - Enforces exact field equality between `self` and `req` (epoch, domain, recipient, amount, leaf).
+    /// - Verifies `request_digest`, `sig_digest`, and the agent's genuine WOTS+ signature on `req`.
+    fn verify_common_binding(
         &self,
         cert: &AgentCapabilityCert,
         req: &DelegatedSpendRequest,
@@ -529,7 +534,18 @@ impl CapabilityBreachProof {
         if cert.verify_structure_and_signature(chain_id).is_err() {
             return false;
         }
-        if !ct_eq_32(&self.cert_id, &cert.cert_id) || self.header != cert.header {
+        if !ct_eq_32(&self.cert_id, &cert.cert_id)
+            || !ct_eq_32(&req.cert_id, &cert.cert_id)
+            || self.header != cert.header
+        {
+            return false;
+        }
+        if self.attempted_epoch != req.epoch
+            || self.attempted_domain != req.domain_bit
+            || !ct_eq_32(&self.attempted_recipient, &req.recipient)
+            || self.attempted_amount != req.amount
+            || self.agent_leaf_index != req.agent_sig.leaf_index
+        {
             return false;
         }
         let pre = DelegatedSpendRequest::signing_bytes(
@@ -550,26 +566,31 @@ impl CapabilityBreachProof {
         {
             return false;
         }
-        if self.breach_kind == CapabilityBreachKind::InvalidAgentSignature {
-            return verify_ots_signature(
-                &cert.agent_pubkey,
-                TxDomain::Express,
-                chain_id,
-                &pre,
-                &req.agent_sig,
-            )
-            .is_err();
-        }
         // For ALL policy breaches, the agent MUST have genuinely signed the offending request!
-        if verify_ots_signature(
+        verify_ots_signature(
             &cert.agent_pubkey,
             TxDomain::Express,
             chain_id,
             &pre,
             &req.agent_sig,
         )
-        .is_err()
-        {
+        .is_ok()
+    }
+
+    /// Full cryptographic verification of cert-self-contained [`CapabilityBreachProof`]s against
+    /// the registered [`AgentCapabilityCert`] and signed [`DelegatedSpendRequest`] (H-07, H-20).
+    ///
+    /// Stateful breach kinds (`RevokedCert`, `AgentLeafReplay`, and cumulative `PerEpochCapExceeded`
+    /// / `TotalBudgetExceeded` requiring prior ledger spend) strictly return `false` here and MUST
+    /// be verified via [`Self::verify_with_witness`] with cryptographic evidence (preventing any
+    /// observer of an honest spend from framing the agent!).
+    pub fn verify_with_cert(
+        &self,
+        cert: &AgentCapabilityCert,
+        req: &DelegatedSpendRequest,
+        chain_id: u64,
+    ) -> bool {
+        if !self.verify_common_binding(cert, req, chain_id) {
             return false;
         }
         match self.breach_kind {
@@ -587,20 +608,263 @@ impl CapabilityBreachProof {
             CapabilityBreachKind::PerTxCapExceeded => {
                 req.amount == 0 || req.amount > cert.max_per_tx
             }
-            CapabilityBreachKind::PerEpochCapExceeded => self
-                .observed_epoch_spent
-                .checked_add(req.amount)
-                .map_or(true, |sum| sum > cert.max_per_epoch),
-            CapabilityBreachKind::TotalBudgetExceeded => self
-                .observed_total_spent
-                .checked_add(req.amount)
-                .map_or(true, |sum| sum > cert.header.max_spend_cap),
-            CapabilityBreachKind::RevokedCert | CapabilityBreachKind::AgentLeafReplay => true,
-            CapabilityBreachKind::UnknownCert | CapabilityBreachKind::InvalidAgentSignature => {
-                false
-            }
+            // H-07: Without an authenticated ledger witness, ONLY a single self-exceeding request
+            // can prove PerEpochCapExceeded or TotalBudgetExceeded (never trust self.observed_*!).
+            CapabilityBreachKind::PerEpochCapExceeded => req.amount > cert.max_per_epoch,
+            CapabilityBreachKind::TotalBudgetExceeded => req.amount > cert.header.max_spend_cap,
+            // H-07: Stateful/non-policy breaches NEVER pass without cryptographic witness!
+            CapabilityBreachKind::RevokedCert
+            | CapabilityBreachKind::AgentLeafReplay
+            | CapabilityBreachKind::UnknownCert
+            | CapabilityBreachKind::InvalidAgentSignature => false,
         }
     }
+
+    /// Full cryptographic verification of ANY [`CapabilityBreachProof`], including stateful
+    /// breaches (`RevokedCert`, `AgentLeafReplay`, cumulative `PerEpochCapExceeded`, cumulative
+    /// `TotalBudgetExceeded`), backed by an explicit cryptographic [`CapabilityBreachWitness`]
+    /// (H-07).
+    pub fn verify_with_witness(
+        &self,
+        cert: &AgentCapabilityCert,
+        req: &DelegatedSpendRequest,
+        chain_id: u64,
+        witness: CapabilityBreachWitness<'_>,
+    ) -> bool {
+        if !self.verify_common_binding(cert, req, chain_id) {
+            return false;
+        }
+        match (self.breach_kind, witness) {
+            (CapabilityBreachKind::RevokedCert, CapabilityBreachWitness::Revocation(rev)) => {
+                ct_eq_32(&rev.cert_id, &cert.cert_id)
+                    && rev.revocation_nonce == cert.revocation_nonce
+                    && rev.verify(&cert.owner_pubkey, chain_id).is_ok()
+            }
+            (CapabilityBreachKind::AgentLeafReplay, CapabilityBreachWitness::PriorLeafSpend(prior)) => {
+                if !ct_eq_32(&prior.cert_id, &cert.cert_id)
+                    || prior.agent_sig.leaf_index != req.agent_sig.leaf_index
+                {
+                    return false;
+                }
+                let req_pre = DelegatedSpendRequest::signing_bytes(
+                    &req.cert_id,
+                    req.epoch,
+                    req.domain_bit,
+                    &req.recipient,
+                    req.amount,
+                    &req.memo_hash,
+                );
+                let prior_pre = DelegatedSpendRequest::signing_bytes(
+                    &prior.cert_id,
+                    prior.epoch,
+                    prior.domain_bit,
+                    &prior.recipient,
+                    prior.amount,
+                    &prior.memo_hash,
+                );
+                // H-07: Must be TWO DISTINCT agent-signed messages reusing the SAME WOTS+ leaf
+                // so an observer merely re-broadcasting one honest spend cannot frame the agent!
+                if req_pre == prior_pre {
+                    return false;
+                }
+                verify_ots_signature(
+                    &cert.agent_pubkey,
+                    TxDomain::Express,
+                    chain_id,
+                    &prior_pre,
+                    &prior.agent_sig,
+                )
+                .is_ok()
+            }
+            (
+                CapabilityBreachKind::PerEpochCapExceeded,
+                CapabilityBreachWitness::PriorSignedSpends(priors),
+            ) => {
+                let mut seen_leaves = BTreeSet::new();
+                seen_leaves.insert(req.agent_sig.leaf_index);
+                let mut verified_epoch_spent: u64 = 0;
+                for p in priors {
+                    if !ct_eq_32(&p.cert_id, &cert.cert_id)
+                        || p.epoch != req.epoch
+                        || !seen_leaves.insert(p.agent_sig.leaf_index)
+                    {
+                        return false;
+                    }
+                    let pre = DelegatedSpendRequest::signing_bytes(
+                        &p.cert_id,
+                        p.epoch,
+                        p.domain_bit,
+                        &p.recipient,
+                        p.amount,
+                        &p.memo_hash,
+                    );
+                    if verify_ots_signature(
+                        &cert.agent_pubkey,
+                        TxDomain::Express,
+                        chain_id,
+                        &pre,
+                        &p.agent_sig,
+                    )
+                    .is_err()
+                    {
+                        return false;
+                    }
+                    let Some(next) = verified_epoch_spent.checked_add(p.amount) else {
+                        return false;
+                    };
+                    verified_epoch_spent = next;
+                }
+                verified_epoch_spent == self.observed_epoch_spent
+                    && verified_epoch_spent
+                        .checked_add(req.amount)
+                        .map_or(true, |sum| sum > cert.max_per_epoch)
+            }
+            (
+                CapabilityBreachKind::TotalBudgetExceeded,
+                CapabilityBreachWitness::PriorSignedSpends(priors),
+            ) => {
+                let mut seen_leaves = BTreeSet::new();
+                seen_leaves.insert(req.agent_sig.leaf_index);
+                let mut verified_total_spent: u64 = 0;
+                for p in priors {
+                    if !ct_eq_32(&p.cert_id, &cert.cert_id)
+                        || !seen_leaves.insert(p.agent_sig.leaf_index)
+                    {
+                        return false;
+                    }
+                    let pre = DelegatedSpendRequest::signing_bytes(
+                        &p.cert_id,
+                        p.epoch,
+                        p.domain_bit,
+                        &p.recipient,
+                        p.amount,
+                        &p.memo_hash,
+                    );
+                    if verify_ots_signature(
+                        &cert.agent_pubkey,
+                        TxDomain::Express,
+                        chain_id,
+                        &pre,
+                        &p.agent_sig,
+                    )
+                    .is_err()
+                    {
+                        return false;
+                    }
+                    let Some(next) = verified_total_spent.checked_add(p.amount) else {
+                        return false;
+                    };
+                    verified_total_spent = next;
+                }
+                verified_total_spent == self.observed_total_spent
+                    && verified_total_spent
+                        .checked_add(req.amount)
+                        .map_or(true, |sum| sum > cert.header.max_spend_cap)
+            }
+            (
+                CapabilityBreachKind::RevokedCert
+                | CapabilityBreachKind::PerEpochCapExceeded
+                | CapabilityBreachKind::TotalBudgetExceeded,
+                CapabilityBreachWitness::AuthenticatedLedgerState {
+                    commitment,
+                    state_auth_key,
+                },
+            ) => {
+                if !commitment.verify(state_auth_key)
+                    || commitment.chain_id != chain_id
+                    || !ct_eq_32(&commitment.cert_id, &cert.cert_id)
+                    || commitment.epoch != req.epoch
+                {
+                    return false;
+                }
+                match self.breach_kind {
+                    CapabilityBreachKind::RevokedCert => commitment.revoked,
+                    CapabilityBreachKind::PerEpochCapExceeded => {
+                        commitment.epoch_spent == self.observed_epoch_spent
+                            && commitment
+                                .epoch_spent
+                                .checked_add(req.amount)
+                                .map_or(true, |sum| sum > cert.max_per_epoch)
+                    }
+                    CapabilityBreachKind::TotalBudgetExceeded => {
+                        commitment.total_spent == self.observed_total_spent
+                            && commitment
+                                .total_spent
+                                .checked_add(req.amount)
+                                .map_or(true, |sum| sum > cert.header.max_spend_cap)
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Keyed authenticated snapshot of a capability's consensus ledger state (H-07).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapabilityLedgerStateCommitment {
+    pub chain_id: u64,
+    pub cert_id: [u8; 32],
+    pub epoch: u64,
+    pub revoked: bool,
+    pub total_spent: u64,
+    pub epoch_spent: u64,
+    pub auth_mac: [u8; 32],
+}
+
+impl CapabilityLedgerStateCommitment {
+    fn compute_mac(
+        chain_id: u64,
+        cert_id: &[u8; 32],
+        epoch: u64,
+        revoked: bool,
+        total_spent: u64,
+        epoch_spent: u64,
+        state_auth_key: &[u8; 32],
+    ) -> [u8; 32] {
+        let mut sh = Sha3_256::new();
+        sh.update(b"VRNM_CAP_STATE_COMMIT_V1");
+        sh.update(state_auth_key);
+        sh.update(&chain_id.to_le_bytes());
+        sh.update(cert_id);
+        sh.update(&epoch.to_le_bytes());
+        sh.update(&[u8::from(revoked)]);
+        sh.update(&total_spent.to_le_bytes());
+        sh.update(&epoch_spent.to_le_bytes());
+        sh.finalize()
+    }
+
+    pub fn verify(&self, state_auth_key: &[u8; 32]) -> bool {
+        let expected = Self::compute_mac(
+            self.chain_id,
+            &self.cert_id,
+            self.epoch,
+            self.revoked,
+            self.total_spent,
+            self.epoch_spent,
+            state_auth_key,
+        );
+        ct_eq_32(&self.auth_mac, &expected)
+    }
+}
+
+/// Cryptographic witness proving a stateful [`CapabilityBreachKind`] violation (H-07).
+pub enum CapabilityBreachWitness<'a> {
+    /// Owner-signed [`CapabilityRevocation`] proving `RevokedCert`.
+    Revocation(&'a CapabilityRevocation),
+    /// Second distinct agent-signed [`DelegatedSpendRequest`] on the same WOTS+ leaf proving
+    /// `AgentLeafReplay` (double-signing).
+    PriorLeafSpend(&'a DelegatedSpendRequest),
+    /// Distinct prior agent-signed [`DelegatedSpendRequest`]s whose cumulative sum plus `req.amount`
+    /// exceeds `max_per_epoch` or `max_spend_cap`.
+    PriorSignedSpends(&'a [DelegatedSpendRequest]),
+    /// Consensus-authenticated ledger state commitment for `RevokedCert`, `PerEpochCapExceeded`,
+    /// or `TotalBudgetExceeded`.
+    AuthenticatedLedgerState {
+        commitment: &'a CapabilityLedgerStateCommitment,
+        state_auth_key: &'a [u8; 32],
+    },
 }
 
 impl fmt::Display for CapabilityBreachProof {
@@ -615,6 +879,7 @@ impl fmt::Display for CapabilityBreachProof {
 
 impl std::error::Error for CapabilityBreachProof {}
 
+#[derive(Clone)]
 struct TrackedCapability {
     cert: AgentCapabilityCert,
     revoked: bool,
@@ -624,6 +889,7 @@ struct TrackedCapability {
 }
 
 /// Deterministic consensus ledger tracker enforcing all AGI capability constraints.
+#[derive(Clone)]
 pub struct CapabilityLedgerTracker {
     chain_id: u64,
     shard_id: Option<u16>,
@@ -923,6 +1189,104 @@ impl CapabilityLedgerTracker {
     pub fn total_spent(&self, cert_id: &[u8; 32]) -> Option<u64> {
         self.certs.get(cert_id).map(|e| e.total_spent)
     }
+
+    pub fn is_revoked(&self, cert_id: &[u8; 32]) -> Option<bool> {
+        self.certs.get(cert_id).map(|e| e.revoked)
+    }
+
+    pub fn cert(&self, cert_id: &[u8; 32]) -> Option<&AgentCapabilityCert> {
+        self.certs.get(cert_id).map(|e| &e.cert)
+    }
+
+    /// Produce a consensus-authenticated [`CapabilityLedgerStateCommitment`] for `(cert_id, epoch)`
+    /// usable with [`CapabilityBreachProof::verify_with_witness`] (H-07).
+    pub fn sign_state_commitment(
+        &self,
+        cert_id: &[u8; 32],
+        epoch: u64,
+        state_auth_key: &[u8; 32],
+    ) -> Option<CapabilityLedgerStateCommitment> {
+        let entry = self.certs.get(cert_id)?;
+        let epoch_spent = entry.epoch_spent.get(&epoch).copied().unwrap_or(0);
+        let auth_mac = CapabilityLedgerStateCommitment::compute_mac(
+            self.chain_id,
+            cert_id,
+            epoch,
+            entry.revoked,
+            entry.total_spent,
+            epoch_spent,
+            state_auth_key,
+        );
+        Some(CapabilityLedgerStateCommitment {
+            chain_id: self.chain_id,
+            cert_id: *cert_id,
+            epoch,
+            revoked: entry.revoked,
+            total_spent: entry.total_spent,
+            epoch_spent,
+            auth_mac,
+        })
+    }
+
+    /// Enforce capability policy for an `ObjectOwner::Capability(cert_id)` runtime invocation
+    /// (M-09): checks cert existence, non-revocation, epoch window, single-bit domain bitmask,
+    /// recipient allowlist, per-tx cap, per-epoch cap, and cumulative total budget, and atomically
+    /// records any non-zero outflow.
+    pub fn authorize_and_record_runtime_action(
+        &mut self,
+        cert_id: &[u8; 32],
+        current_epoch: u64,
+        domain_bit: u8,
+        transfers: &[([u8; 32], u64)],
+    ) -> Result<(), CapabilityBreachKind> {
+        let Some(entry) = self.certs.get_mut(cert_id) else {
+            return Err(CapabilityBreachKind::UnknownCert);
+        };
+        if entry.revoked {
+            return Err(CapabilityBreachKind::RevokedCert);
+        }
+        let hdr = entry.cert.header;
+        if current_epoch < hdr.epoch_start || current_epoch > hdr.epoch_end {
+            return Err(CapabilityBreachKind::EpochOutOfWindow);
+        }
+        if !domain_bit.is_power_of_two() || (domain_bit & !hdr.allowed_lane) != 0 {
+            return Err(CapabilityBreachKind::DisallowedDomain);
+        }
+        let mut total_outflow: u64 = 0;
+        for (recip, amt) in transfers {
+            if !entry.cert.allowed_recipients.is_empty()
+                && entry.cert.allowed_recipients.binary_search(recip).is_err()
+            {
+                return Err(CapabilityBreachKind::DisallowedRecipient);
+            }
+            if *amt > entry.cert.max_per_tx {
+                return Err(CapabilityBreachKind::PerTxCapExceeded);
+            }
+            total_outflow = total_outflow
+                .checked_add(*amt)
+                .ok_or(CapabilityBreachKind::PerTxCapExceeded)?;
+        }
+        if total_outflow > entry.cert.max_per_tx {
+            return Err(CapabilityBreachKind::PerTxCapExceeded);
+        }
+        let cur_epoch_spent = entry.epoch_spent.get(&current_epoch).copied().unwrap_or(0);
+        let next_epoch_spent = cur_epoch_spent
+            .checked_add(total_outflow)
+            .ok_or(CapabilityBreachKind::PerEpochCapExceeded)?;
+        if next_epoch_spent > entry.cert.max_per_epoch {
+            return Err(CapabilityBreachKind::PerEpochCapExceeded);
+        }
+        let next_total_spent = entry
+            .total_spent
+            .checked_add(total_outflow)
+            .ok_or(CapabilityBreachKind::TotalBudgetExceeded)?;
+        if next_total_spent > hdr.max_spend_cap {
+            return Err(CapabilityBreachKind::TotalBudgetExceeded);
+        }
+        entry.total_spent = next_total_spent;
+        entry.epoch_spent.insert(current_epoch, next_epoch_spent);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1041,7 +1405,15 @@ mod tests {
             .unwrap();
         let bp7 = tracker.authorize_and_record_spend(&r_tot, 12).unwrap_err();
         assert_eq!(bp7.breach_kind, CapabilityBreachKind::TotalBudgetExceeded);
-        assert!(bp7.verify_stateless());
+        // H-07: Cumulative budget breach MUST NOT pass statelessly or without prior-spend witness!
+        assert!(!bp7.verify_stateless());
+        assert!(!bp7.verify_with_cert(&cert, &r_tot, chain_id));
+        assert!(bp7.verify_with_witness(
+            &cert,
+            &r_tot,
+            chain_id,
+            CapabilityBreachWitness::PriorSignedSpends(&[req1.clone(), req2.clone()]),
+        ));
 
         // Breach 8: Owner revokes capability -> even a tiny 1-vern spend is immediately blocked!
         let rev = CapabilityRevocation::sign(&owner_tree, &owner_seed, 1, chain_id, cert.cert_id, 99)
@@ -1053,6 +1425,14 @@ mod tests {
         let bp8 = tracker.authorize_and_record_spend(&r_rev, 12).unwrap_err();
         assert_eq!(bp8.breach_kind, CapabilityBreachKind::RevokedCert);
         assert!(bp8.to_compact_fraud_bytes().len() <= CAPABILITY_BREACH_PROOF_MAX_BYTES);
+        // H-07: RevokedCert requires cryptographic revocation witness (NEVER unconditional true!).
+        assert!(!bp8.verify_with_cert(&cert, &r_rev, chain_id));
+        assert!(bp8.verify_with_witness(
+            &cert,
+            &r_rev,
+            chain_id,
+            CapabilityBreachWitness::Revocation(&rev),
+        ));
 
         // Total spent NEVER exceeded the authorized 800 vern across all 8 attack vectors!
         assert_eq!(tracker.total_spent(&cert.cert_id), Some(800));
@@ -1146,6 +1526,171 @@ mod tests {
             .unwrap();
         let bp_ovf = tracker.authorize_and_record_spend(&huge2, 10).unwrap_err();
         assert_eq!(bp_ovf.breach_kind, CapabilityBreachKind::PerEpochCapExceeded);
-        assert!(bp_ovf.verify_with_cert(&cert, &huge2, chain_id));
+        // H-07: Cumulative overflow breach requires cryptographic prior-spend or ledger witness!
+        assert!(!bp_ovf.verify_with_cert(&cert, &huge2, chain_id));
+        assert!(bp_ovf.verify_with_witness(
+            &cert,
+            &huge2,
+            chain_id,
+            CapabilityBreachWitness::PriorSignedSpends(&[huge1]),
+        ));
+        let auth_key = [0x99u8; 32];
+        let commit = tracker
+            .sign_state_commitment(&cert.cert_id, 10, &auth_key)
+            .unwrap();
+        assert!(bp_ovf.verify_with_witness(
+            &cert,
+            &huge2,
+            chain_id,
+            CapabilityBreachWitness::AuthenticatedLedgerState {
+                commitment: &commit,
+                state_auth_key: &auth_key,
+            },
+        ));
+    }
+
+    #[test]
+    fn test_h07_regression_observer_cannot_frame_honest_agent_from_single_spend() {
+        let chain_id = 31337u64;
+        let owner_seed = OtsSecretSeed::from_parts([0x71u8; 32], [0x72u8; 32]);
+        let owner_tree =
+            OtsMerkleTree::from_seed(&owner_seed, owner_seed.derive_pub_seed(), 4).unwrap();
+        let agent_seed = OtsSecretSeed::from_parts([0x81u8; 32], [0x82u8; 32]);
+        let agent_tree =
+            OtsMerkleTree::from_seed(&agent_seed, agent_seed.derive_pub_seed(), 4).unwrap();
+        let vendor = [0xAAu8; 32];
+        let other_vendor = [0xBBu8; 32];
+
+        let cert1 = AgentCapabilityCert::issue_signed(
+            &owner_tree,
+            &owner_seed,
+            0,
+            agent_tree.public_key(),
+            chain_id,
+            0,
+            10,
+            20,
+            1_000,
+            500,
+            600,
+            CAP_DOMAIN_EXPRESS,
+            vec![vendor],
+            1,
+        )
+        .unwrap();
+        // Second cert for the SAME agent pubkey with a different allowlist (tests cross-cert framing!).
+        let cert2 = AgentCapabilityCert::issue_signed(
+            &owner_tree,
+            &owner_seed,
+            1,
+            agent_tree.public_key(),
+            chain_id,
+            0,
+            10,
+            20,
+            1_000,
+            500,
+            600,
+            CAP_DOMAIN_EXPRESS,
+            vec![other_vendor],
+            2,
+        )
+        .unwrap();
+
+        let mut wallet = DelegatedAgentWallet::new(cert1.clone(), agent_seed, agent_tree).unwrap();
+        // Single 100% honest spend under cert1!
+        let honest_req = wallet
+            .sign_spend(10, CAP_DOMAIN_EXPRESS, vendor, 50, [0x11u8; 32])
+            .unwrap();
+
+        let pre = DelegatedSpendRequest::signing_bytes(
+            &honest_req.cert_id,
+            honest_req.epoch,
+            honest_req.domain_bit,
+            &honest_req.recipient,
+            honest_req.amount,
+            &honest_req.memo_hash,
+        );
+        let req_digest = sha3_256_domain(b"VRNM_CAP_REQ_V1", &pre);
+        let mut sh = Sha3_256::new();
+        sh.update(b"VRNM_CAP_SIG_V1");
+        sh.update(&honest_req.agent_sig.to_bytes());
+        let sig_digest = sh.finalize();
+
+        // 1. Forging RevokedCert from honest_req MUST fail verify_with_cert!
+        let fake_rev = CapabilityBreachProof {
+            cert_id: cert1.cert_id,
+            header: cert1.header,
+            breach_kind: CapabilityBreachKind::RevokedCert,
+            attempted_epoch: honest_req.epoch,
+            attempted_domain: honest_req.domain_bit,
+            attempted_recipient: honest_req.recipient,
+            attempted_amount: honest_req.amount,
+            observed_total_spent: 0,
+            observed_epoch_spent: 0,
+            agent_leaf_index: honest_req.agent_sig.leaf_index,
+            request_digest: req_digest,
+            sig_digest,
+        };
+        assert!(!fake_rev.verify_with_cert(&cert1, &honest_req, chain_id));
+
+        // 2. Forging AgentLeafReplay (including passing honest_req as its own prior!) MUST fail!
+        let mut fake_replay = fake_rev.clone();
+        fake_replay.breach_kind = CapabilityBreachKind::AgentLeafReplay;
+        assert!(!fake_replay.verify_with_cert(&cert1, &honest_req, chain_id));
+        assert!(!fake_replay.verify_with_witness(
+            &cert1,
+            &honest_req,
+            chain_id,
+            CapabilityBreachWitness::PriorLeafSpend(&honest_req),
+        ));
+
+        // 3. Forging PerEpochCapExceeded / TotalBudgetExceeded with fabricated observed_* = u64::MAX MUST fail!
+        let mut fake_epoch_cap = fake_rev.clone();
+        fake_epoch_cap.breach_kind = CapabilityBreachKind::PerEpochCapExceeded;
+        fake_epoch_cap.observed_epoch_spent = u64::MAX;
+        assert!(!fake_epoch_cap.verify_with_cert(&cert1, &honest_req, chain_id));
+        assert!(!fake_epoch_cap.verify_stateless());
+
+        let mut fake_total_cap = fake_rev.clone();
+        fake_total_cap.breach_kind = CapabilityBreachKind::TotalBudgetExceeded;
+        fake_total_cap.observed_total_spent = u64::MAX;
+        assert!(!fake_total_cap.verify_with_cert(&cert1, &honest_req, chain_id));
+        assert!(!fake_total_cap.verify_stateless());
+
+        // 4. Cross-cert framing: presenting honest_req (signed for cert1) against cert2 MUST fail!
+        let fake_cross_cert = CapabilityBreachProof {
+            cert_id: cert2.cert_id,
+            header: cert2.header,
+            breach_kind: CapabilityBreachKind::DisallowedRecipient,
+            attempted_epoch: honest_req.epoch,
+            attempted_domain: honest_req.domain_bit,
+            attempted_recipient: honest_req.recipient,
+            attempted_amount: honest_req.amount,
+            observed_total_spent: 0,
+            observed_epoch_spent: 0,
+            agent_leaf_index: honest_req.agent_sig.leaf_index,
+            request_digest: req_digest,
+            sig_digest,
+        };
+        assert!(!fake_cross_cert.verify_with_cert(&cert2, &honest_req, chain_id));
+
+        // 5. Forged state commitment with wrong MAC key MUST fail!
+        let wrong_key = [0x11u8; 32];
+        let real_key = [0x22u8; 32];
+        let mut tracker = CapabilityLedgerTracker::new(chain_id);
+        tracker.register_cert(cert1.clone()).unwrap();
+        let bogus_commit = tracker
+            .sign_state_commitment(&cert1.cert_id, 10, &wrong_key)
+            .unwrap();
+        assert!(!fake_epoch_cap.verify_with_witness(
+            &cert1,
+            &honest_req,
+            chain_id,
+            CapabilityBreachWitness::AuthenticatedLedgerState {
+                commitment: &bogus_commit,
+                state_auth_key: &real_key,
+            },
+        ));
     }
 }

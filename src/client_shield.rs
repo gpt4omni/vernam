@@ -17,10 +17,20 @@
 //!   Even if the user (Party `0`) is malicious and tries to inflate `value_0`, the user does NOT
 //!   know `alpha_1..alpha_N` held by the validators, so forged balances or transfers abort with
 //!   probability `1 - 1 / (2^127 - 1)`.
-//! - **Offline Receiving (`ShieldedDepositNote`):**
-//!   When the user is offline, incoming transfers are queued as claimable authenticated deposit
-//!   notes bound to `recipient_addr`. When the user comes online, [`ClientBlindedVault::absorb_deposit_note`]
-//!   atomically folds the note into the `(N + 1)`-party vault and prevents double-claiming.
+//! - **Offline Receiving & Cross-Vault Notes (`ShieldedDepositNote`):**
+//!   - **Same-vault deposit notes ([`ClientBlindedVault::create_deposit_note`]):** Authenticated
+//!     under the full `(N + 1)`-party vault engine including Party `0` (`alpha_0`), preserving
+//!     **100% (`N`-of-`N`) colluding-validator privacy and unforgeability** (H-09).
+//!   - **Cross-vault notes with sender-recipient credential
+//!     ([`ClientBlindedVault::execute_cosigned_spend_authenticated`] /
+//!     [`ClientBlindedVault::absorb_deposit_note_with_sender_auth`]):** Authenticated outside
+//!     `alpha_net` with a sender-recipient key so even 100% (`N`-of-`N`) colluding validators
+//!     cannot forge a note into a victim's vault.
+//!   - **Uncredentialed cross-vault notes ([`ClientBlindedVault::execute_cosigned_spend`]):**
+//!     Because the sender does not know the recipient's offline Party-`0` secret `alpha_0`, the
+//!     in-transit `alpha_net` note provides **`(N - 1)`-of-`N` dishonest-majority** security
+//!     (any `N - 1` colluding validators learn 0 bits and cannot forge), and is upgraded to full
+//!     `N`-of-`N` Party-`0` protection once absorbed by the recipient.
 //!
 //! Zero external crates, 100% `P = NP`-proof information-theoretic core.
 
@@ -170,6 +180,28 @@ fn derive_note_meta_scalar(
     if sc == 0 { 1 } else { sc }
 }
 
+/// Derive an authenticated tag outside `alpha_net` binding `(note_id, sender, recipient, nonce,
+/// amount)` under a pairwise sender-recipient credential so even 100% (`N`-of-`N`) colluding
+/// validators cannot forge a cross-vault deposit note into the recipient's vault (closing H-09).
+fn compute_sender_note_auth_tag(
+    shared_key: &[u8; 32],
+    note_id: &[u8; 32],
+    sender_addr: &[u8; 32],
+    recipient_addr: &[u8; 32],
+    nonce: &[u8; 32],
+    amount: u128,
+) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(b"VRNM_CLIENT_NOTE_AUTH_V1");
+    h.update(shared_key);
+    h.update(note_id);
+    h.update(sender_addr);
+    h.update(recipient_addr);
+    h.update(nonce);
+    h.update(&amount.to_le_bytes());
+    h.finalize()
+}
+
 /// Claimable deposit note enabling offline receiving and cross-vault transfers into a
 /// [`ClientBlindedVault`].
 #[derive(Clone)]
@@ -179,14 +211,19 @@ pub struct ShieldedDepositNote {
     pub recipient_addr: [u8; 32],
     pub nonce: [u8; 32],
     /// Authenticated SPDZ shares of the deposited note amount:
-    /// - `N` shares under the validator committee key `alpha_net` for cross-vault notes (H-15), or
-    /// - `(N + 1)` shares under the vault key for single-validator (`N == 1`) vaults.
+    /// - `(N + 1)` shares under the vault key (`alpha_0 + alpha_net`) for same-vault notes
+    ///   (100% `N`-of-`N` validator collusion immunity, closing H-09), or
+    /// - `N` shares under the validator committee key `alpha_net` for cross-vault notes
+    ///   (`(N - 1)`-of-`N` dishonest-majority in transit unless paired with `sender_auth_tag`).
     pub amount_shares: AuthValue,
     /// Authenticated bit decomposition of `amount` (`range_bits` bits) for C-08 range verification.
     amount_bits: Vec<AuthValue>,
     /// Committee-authenticated SPDZ share of `derive_note_meta_scalar(note_id, sender, recipient, nonce)`
     /// preventing any unauthenticated mutation of `note_id`, `recipient_addr`, or `nonce` (C-07).
     meta_tag_auth: AuthValue,
+    /// Optional sender-recipient authentication tag outside `alpha_net` (H-09) defeating even
+    /// 100% (`N`-of-`N`) colluding-validator cross-vault note forgery.
+    pub sender_auth_tag: Option<[u8; 32]>,
 }
 
 impl fmt::Debug for ShieldedDepositNote {
@@ -509,6 +546,7 @@ impl ClientBlindedVault {
             amount_shares,
             amount_bits,
             meta_tag_auth,
+            sender_auth_tag: None,
         })
     }
 
@@ -544,7 +582,8 @@ impl ClientBlindedVault {
     }
 
     /// Create an authenticated claimable [`ShieldedDepositNote`] destined for `self.client.owner_addr`
-    /// while the user is offline (C-07, C-08, H-15).
+    /// under the full `(N + 1)`-party vault key (`alpha_0 + alpha_net`), preserving **100%
+    /// (`N`-of-`N`) colluding-validator privacy and unforgeability** (closing H-09).
     pub fn create_deposit_note(&self, amount: u128) -> Result<ShieldedDepositNote, VaultError> {
         // C-08: Enforce `0 <= amount <= 2^range_bits - 1` at note creation time!
         if amount > self.max_range_value() {
@@ -552,17 +591,29 @@ impl ClientBlindedVault {
                 "deposit note amount exceeds 2^range_bits - 1",
             ));
         }
-        let note_engine = if self.num_validators >= 2 {
-            self.build_network_engine()?
-        } else {
-            self.build_engine()?
-        };
+        // H-09: Keep Party-0 (`value_0`, `alpha_0`) inside same-vault notes so 100% (`N`-of-`N`)
+        // colluding validators learn 0 bits and cannot forge notes into this vault!
+        let note_engine = self.build_engine()?;
         Self::build_authenticated_note(
             &note_engine,
             self.client.owner_addr,
             self.client.owner_addr,
             amount,
         )
+    }
+
+    /// Absorb an offline-received or cross-vault [`ShieldedDepositNote`] into the `(N + 1)`-party
+    /// vault, verifying a mandatory sender-recipient authentication tag (`expected_sender_key`)
+    /// outside `alpha_net` so even **100% (`N`-of-`N`) colluding validators** cannot forge a
+    /// cross-vault note into this vault (closing H-09).
+    pub fn absorb_deposit_note_with_sender_auth<C: SpdzCommitmentScheme>(
+        &mut self,
+        session_id: u64,
+        note: &ShieldedDepositNote,
+        expected_sender_key: &[u8; 32],
+        commit_scheme: &C,
+    ) -> Result<(), VaultError> {
+        self.absorb_deposit_note_inner(session_id, note, Some(expected_sender_key), commit_scheme)
     }
 
     /// Absorb an offline-received or cross-vault [`ShieldedDepositNote`] into the `(N + 1)`-party
@@ -576,6 +627,16 @@ impl ClientBlindedVault {
         &mut self,
         session_id: u64,
         note: &ShieldedDepositNote,
+        commit_scheme: &C,
+    ) -> Result<(), VaultError> {
+        self.absorb_deposit_note_inner(session_id, note, None, commit_scheme)
+    }
+
+    fn absorb_deposit_note_inner<C: SpdzCommitmentScheme>(
+        &mut self,
+        session_id: u64,
+        note: &ShieldedDepositNote,
+        expected_sender_key: Option<&[u8; 32]>,
         commit_scheme: &C,
     ) -> Result<(), VaultError> {
         if note.recipient_addr != self.client.owner_addr {
@@ -646,6 +707,26 @@ impl ClientBlindedVault {
                 .map_err(VaultError::ValidatorTamperingDetected)?;
             let mut v_plain = sub_mod(u_open, r_mask);
             zeroize_u128(&mut r_mask);
+            // H-09: When a sender-recipient key is supplied, verify the out-of-band credential
+            // against the exact decrypted `v_plain` so even 100% colluding validators cannot forge!
+            if let Some(key) = expected_sender_key {
+                let Some(ref tag) = note.sender_auth_tag else {
+                    zeroize_u128(&mut v_plain);
+                    return Err(VaultError::InvalidNoteCommitment);
+                };
+                let expected_tag = compute_sender_note_auth_tag(
+                    key,
+                    &note.note_id,
+                    &note.sender_addr,
+                    &note.recipient_addr,
+                    &note.nonce,
+                    v_plain,
+                );
+                if !ct_eq_32(tag, &expected_tag) {
+                    zeroize_u128(&mut v_plain);
+                    return Err(VaultError::InvalidNoteCommitment);
+                }
+            }
             let m0 = mul_mod(self.client.alpha_0, v_plain);
             zeroize_u128(&mut v_plain);
 
@@ -784,15 +865,45 @@ impl ClientBlindedVault {
 
         self.write_back_balance(&sender_bal);
 
-        // H-15: Emit cross-vault note authenticated under the `N`-party validator committee key
-        // `alpha_net` (when N >= 2) so ANY recipient vault sharing the validator committee can
-        // absorb it with zero shared user secrets!
+        // H-15 / H-09: Emit cross-vault note authenticated under the `N`-party validator committee
+        // key `alpha_net` (providing `(N - 1)`-of-`N` dishonest-majority security in transit).
+        // For 100% (`N`-of-`N`) colluding-validator cross-vault unforgeability, use
+        // [`Self::execute_cosigned_spend_authenticated`].
         let note_engine = if self.num_validators >= 2 {
             self.build_network_engine()?
         } else {
             engine
         };
         Self::build_authenticated_note(&note_engine, self.client.owner_addr, recipient_addr, amount)
+    }
+
+    /// Co-sign and execute a full `(N + 1)`-party SPDZ confidential spend into a cross-vault
+    /// [`ShieldedDepositNote`] carrying an out-of-band `sender_auth_tag` bound under
+    /// `recipient_shared_key`, preventing even 100% (`N`-of-`N`) colluding validators from forging
+    /// a note into the recipient's vault (closing H-09).
+    pub fn execute_cosigned_spend_authenticated(
+        &mut self,
+        session_id: u64,
+        recipient_addr: [u8; 32],
+        amount: u128,
+        claimed_sender_balance: u128,
+        recipient_shared_key: &[u8; 32],
+    ) -> Result<ShieldedDepositNote, VaultError> {
+        let mut note = self.execute_cosigned_spend(
+            session_id,
+            recipient_addr,
+            amount,
+            claimed_sender_balance,
+        )?;
+        note.sender_auth_tag = Some(compute_sender_note_auth_tag(
+            recipient_shared_key,
+            &note.note_id,
+            &note.sender_addr,
+            &note.recipient_addr,
+            &note.nonce,
+            amount,
+        ));
+        Ok(note)
     }
 
     /// Verify that a standalone blinding split `B = B_client_mask + B_network` preserves zero
@@ -990,5 +1101,25 @@ mod tests {
             })
         ));
         assert_eq!(bob.verify_and_reconstruct_balance(211, &commit).unwrap(), 62_000);
+
+        // H-09 regression: With `execute_cosigned_spend_authenticated` +
+        // `absorb_deposit_note_with_sender_auth`, even 100% (N-of-N) colluding validators holding
+        // `alpha_net` CANNOT forge a valid cross-vault deposit note into Bob's vault!
+        let shared_secret = [0x77u8; 32];
+        let auth_note = alice
+            .execute_cosigned_spend_authenticated(220, bob_addr, 1_000, 3_000, &shared_secret)
+            .unwrap();
+        assert!(auth_note.sender_auth_tag.is_some());
+        // Colluding validators tamper with or forge a note without knowing `shared_secret`:
+        let mut forged_note = auth_note.clone();
+        forged_note.sender_auth_tag = Some([0xDE; 32]);
+        assert_eq!(
+            bob.absorb_deposit_note_with_sender_auth(221, &forged_note, &shared_secret, &commit),
+            Err(VaultError::InvalidNoteCommitment)
+        );
+        // Genuine sender-authenticated note absorbs cleanly!
+        bob.absorb_deposit_note_with_sender_auth(222, &auth_note, &shared_secret, &commit)
+            .unwrap();
+        assert_eq!(bob.verify_and_reconstruct_balance(223, &commit).unwrap(), 63_000);
     }
 }

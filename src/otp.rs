@@ -770,6 +770,9 @@ impl WalPadBook {
             fs::create_dir_all(parent)?;
         }
 
+        // H-02 / M-06: Open without O_TRUNC, acquire exclusive locks on BOTH data_file and
+        // wal_file BEFORE any truncation/write, and fail closed if an existing non-empty pad book
+        // is already present on disk.
         let mut data_file = open_secret_file(&data_path, true)?;
         data_file.try_lock().map_err(|_| {
             io::Error::new(
@@ -778,6 +781,23 @@ impl WalPadBook {
             )
         })?;
         let mut wal_file = open_secret_file(&wal_path, true)?;
+        wal_file.try_lock().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "WalPadBook WAL file is exclusively locked by another active instance",
+            )
+        })?;
+        if data_file.metadata()?.len() > 0 || wal_file.metadata()?.len() > 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "WalPadBook files already exist and are non-empty; refusing to overwrite",
+            )
+            .into());
+        }
+        data_file.set_len(0)?;
+        data_file.seek(SeekFrom::Start(0))?;
+        wal_file.set_len(0)?;
+        wal_file.seek(SeekFrom::Start(0))?;
 
         // Write fixed 24-byte data header.
         let mut header = [0u8; PAD_HEADER_LEN as usize];
@@ -882,12 +902,13 @@ impl WalPadBook {
 
         let mut needs_data_sync = false;
         if valid_len != data_len {
-            // Overwrite any incomplete trailing record bytes with zeros before truncating
-            // so partial key bytes from an interrupted append cannot linger on disk.
+            // Overwrite any incomplete trailing record bytes with zeros and fsync BEFORE
+            // truncating so the OS cannot drop dirty zeroed pages (closing M-02).
             let tail_len = (data_len - valid_len) as usize;
             let zeros = vec![0u8; tail_len];
             data_file.seek(SeekFrom::Start(valid_len))?;
             data_file.write_all(&zeros)?;
+            data_file.sync_all()?;
             data_file.set_len(valid_len)?;
             needs_data_sync = true;
         }
@@ -962,7 +983,14 @@ impl WalPadBook {
         // or empty WAL could mask previously burned pages (catastrophic two-time-pad risk) and
         // MUST fail closed with `CorruptStorage`.
         let mut wal_file = if wal_path.exists() {
-            open_secret_file(&wal_path, false)?
+            let f = open_secret_file(&wal_path, false)?;
+            f.try_lock().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "WalPadBook WAL file is exclusively locked by another active instance",
+                )
+            })?;
+            f
         } else if total_slots > 0 {
             return Err(OtpError::CorruptStorage(
                 "companion WAL file missing for non-empty pad book (refusing to risk pad reuse)"
@@ -970,6 +998,12 @@ impl WalPadBook {
             ));
         } else {
             let mut f = open_secret_file(&wal_path, true)?;
+            f.try_lock().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "WalPadBook WAL file is exclusively locked by another active instance",
+                )
+            })?;
             f.write_all(WAL_MAGIC)?;
             f.sync_all()?;
             sync_parent_dir(&wal_path)?;
@@ -1324,16 +1358,23 @@ impl PadBook for WalPadBook {
     }
 }
 
-/// Open a pad or WAL file with owner-only permissions (`0600`) on Unix.
-fn open_secret_file(path: &Path, create_truncate: bool) -> io::Result<File> {
+/// Open a pad or WAL file with owner-only permissions (`0600`) on Unix WITHOUT `O_TRUNC`
+/// (closing H-02: never truncates an existing locked file prior to acquiring `try_lock()`).
+fn open_secret_file(path: &Path, create: bool) -> io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.read(true).write(true);
-    if create_truncate {
-        opts.create(true).truncate(true);
+    if create {
+        opts.create(true);
     }
     #[cfg(unix)]
     opts.mode(0o600);
-    opts.open(path)
+    let file = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
 }
 
 /// Fsync the parent directory of `path` on Unix so newly created file entries survive power loss.
@@ -1798,6 +1839,8 @@ mod tests {
         {
             let wal_path = WalPadBook::wal_path_for(&path);
             let mut f = open_secret_file(&wal_path, true).unwrap();
+            f.set_len(0).unwrap();
+            f.seek(SeekFrom::Start(0)).unwrap();
             f.write_all(WAL_MAGIC).unwrap();
             f.write_all(&[0xFF; WAL_RECORD_LEN]).unwrap(); // corrupt full record
             f.write_all(&[0x01, 0x02, 0x03]).unwrap(); // trailing bytes after corrupt record
@@ -1882,9 +1925,36 @@ mod tests {
                 matches!(second, Err(OtpError::Io(ref e)) if e.kind() == io::ErrorKind::WouldBlock),
                 "H-09 regression: concurrent WalPadBook::open must be blocked by exclusive flock"
             );
+            // H-02 regression: concurrent WalPadBook::create must fail with WouldBlock and MUST
+            // NOT truncate or corrupt the actively locked pad file!
+            let create_race = WalPadBook::create(
+                &lock_path,
+                FRAME_BYTES,
+                vec![PadPage::generate(99, FRAME_BYTES)],
+            );
+            assert!(
+                matches!(create_race, Err(OtpError::Io(ref e)) if e.kind() == io::ErrorKind::WouldBlock),
+                "H-02 regression: concurrent WalPadBook::create must fail with WouldBlock"
+            );
+            assert!(
+                fs::metadata(&lock_path).unwrap().len() >= PAD_HEADER_LEN,
+                "H-02 regression: locked pad file must NOT be truncated"
+            );
         }
-        // After dropping _book1, reopening succeeds.
-        assert!(WalPadBook::open(&lock_path).is_ok());
+        // After dropping _book1, reopening succeeds and intact page 0 is still present.
+        let reopened = WalPadBook::open(&lock_path).unwrap();
+        assert_eq!(reopened.remaining(), 1);
+        drop(reopened);
+        // M-06 regression: creating over an existing non-empty unlocked pad file fails closed.
+        let overwrite = WalPadBook::create(
+            &lock_path,
+            FRAME_BYTES,
+            vec![PadPage::generate(0, FRAME_BYTES)],
+        );
+        assert!(
+            matches!(overwrite, Err(OtpError::Io(ref e)) if e.kind() == io::ErrorKind::AlreadyExists),
+            "M-06 regression: WalPadBook::create must refuse overwriting an existing pad book"
+        );
         cleanup_wal_files(&lock_path);
     }
 }

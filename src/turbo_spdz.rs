@@ -18,6 +18,11 @@
 //!   ANY committee size `N`, using pre-sacrificed SPDZ Beaver Square Pairs (`([a], [a^2])`) for
 //!   range-proof bits (`b*(b-1) == 0`), blinded `[rho * Z]` zero-checks, and zero per-wire heap
 //!   allocations, parallelized across disjoint shielded account shards via `std::thread::scope`.
+//!
+//! # Offline Preprocessing Scope (L-12)
+//! `TurboSpdzLedger` simulates the SPDZ offline preprocessing phase in-process with a centralized
+//! dealer holding `alpha_i` shares. Production multi-party deployments MUST replace in-process
+//! dealer preprocessing with distributed DKG + OT/MASCOT/LowGear offline preprocessing.
 
 use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -877,8 +882,14 @@ pub fn verify_and_apply_spdz_group8x(
     let mut recip_val = vec![Field8x::ZERO; n];
     let mut recip_mac = vec![Field8x::ZERO; n];
 
-    let mut rlc_open_val = Field8x::ZERO;
-    let mut rlc_open_mac = vec![Field8x::ZERO; n];
+    // C-01: Buffer all `3*W + 3` opened values and per-party MAC shares so the global SPDZ MAC
+    // RLC challenge `mac_chi` is sampled strictly AFTER all openings (including `z_blind_open`)
+    // are committed, never reusing the pre-opening circuit challenge `effective_gamma`!
+    let total_openings = 3 * w + 3;
+    let mut opened_vals: Vec<Field8x> = Vec::with_capacity(total_openings);
+    let mut opened_macs: Vec<Vec<Field8x>> = (0..n)
+        .map(|_| Vec::with_capacity(total_openings))
+        .collect();
 
     let mut fold_bit_check = |bit_wire: &SpdzWire8x, sq: &SpdzBeaverSquare8x| {
         let mut d = Field8x::ZERO;
@@ -886,9 +897,9 @@ pub fn verify_and_apply_spdz_group8x(
             let dv = sub_mod_8x(&bit_wire.val[p], &sq.a.val[p]);
             let dm = sub_mod_8x(&bit_wire.mac[p], &sq.a.mac[p]);
             d = add_mod_8x(&d, &dv);
-            rlc_open_mac[p] = fma_mod_8x(&dm, &rlc_open_mac[p], &gamma_f);
+            opened_macs[p].push(dm);
         }
-        rlc_open_val = fma_mod_8x(&d, &rlc_open_val, &gamma_f);
+        opened_vals.push(d);
 
         let two_d = add_mod_8x(&d, &d);
         let two_d_m1 = sub_mod_8x(&two_d, &one_f);
@@ -963,11 +974,11 @@ pub fn verify_and_apply_spdz_group8x(
         let bm = sub_mod_8x(&z_mac[p], &blind_triple.b.mac[p]);
         alpha_z = add_mod_8x(&alpha_z, &av);
         beta_z = add_mod_8x(&beta_z, &bv);
-        rlc_open_mac[p] = fma_mod_8x(&am, &rlc_open_mac[p], &gamma_f);
-        rlc_open_mac[p] = fma_mod_8x(&bm, &rlc_open_mac[p], &gamma_f);
+        opened_macs[p].push(am);
+        opened_macs[p].push(bm);
     }
-    rlc_open_val = fma_mod_8x(&alpha_z, &rlc_open_val, &gamma_f);
-    rlc_open_val = fma_mod_8x(&beta_z, &rlc_open_val, &gamma_f);
+    opened_vals.push(alpha_z);
+    opened_vals.push(beta_z);
 
     let ab = mul_mod_8x(&alpha_z, &beta_z);
     let mut z_blind_open = Field8x::ZERO;
@@ -982,17 +993,33 @@ pub fn verify_and_apply_spdz_group8x(
         zm = fma_mod_8x(&zm, &committee.alpha_shares[p], &ab);
 
         z_blind_open = add_mod_8x(&z_blind_open, &zv);
-        rlc_open_mac[p] = fma_mod_8x(&zm, &rlc_open_mac[p], &gamma_f);
+        opened_macs[p].push(zm);
     }
-    rlc_open_val = fma_mod_8x(&z_blind_open, &rlc_open_val, &gamma_f);
+    opened_vals.push(z_blind_open);
 
-    // 5. 2-Phase Commit-Then-Reveal Global SPDZ MAC Residual Check (C-04).
-    let sigmas: Vec<Field8x> = (0..n)
-        .map(|p| {
-            let expected_p = mul_mod_8x(&committee.alpha_shares[p], &rlc_open_val);
-            sub_mod_8x(&rlc_open_mac[p], &expected_p)
-        })
-        .collect();
+    // 5. C-01: Sample a strictly fresh post-opening SPDZ MAC RLC challenge `mac_chi` via 2-phase
+    // commit-then-reveal AFTER all `3*W + 3` openings (including `z_blind_open`) are fixed!
+    let mac_chi = commit_reveal_joint_coin(b"GROUP_MAC_CHI", n)?;
+    let mac_chi_f = Field8x::splat(mac_chi);
+    let mut rlc_open_val = Field8x::ZERO;
+    for ov in &opened_vals {
+        rlc_open_val = fma_mod_8x(ov, &rlc_open_val, &mac_chi_f);
+    }
+    let mut sigmas: Vec<Field8x> = Vec::with_capacity(n);
+    for p in 0..n {
+        let mut rlc_mac_p = Field8x::ZERO;
+        for om in &opened_macs[p] {
+            rlc_mac_p = fma_mod_8x(om, &rlc_mac_p, &mac_chi_f);
+        }
+        let expected_p = mul_mod_8x(&committee.alpha_shares[p], &rlc_open_val);
+        sigmas.push(sub_mod_8x(&rlc_mac_p, &expected_p));
+    }
+    // Zeroize buffered per-party MAC shares before checking residuals.
+    for pm in &mut opened_macs {
+        for f in pm.iter_mut() {
+            f.zeroize();
+        }
+    }
     commit_and_verify_mac_residuals_8x(b"GROUP_MAC", &sigmas)?;
 
     // 6. Verify blinded RLC zero-check `Z_blind == 0` across all 8 transfers!
@@ -1075,9 +1102,18 @@ unsafe fn verify_and_apply_spdz_n4_avx512(
     let mut r_mac = [z3; 4];
     let mut recip_val = [z3; 4];
     let mut recip_mac = [z3; 4];
-    let mut rlc_open_val = z3;
-    let mut rlc_open_mac = [z3; 4];
     let mut pub_d_prod_rlc = z3;
+
+    // C-01: Buffer all `3*W + 3` opened values and per-party MAC shares so the global SPDZ MAC
+    // RLC challenge `mac_chi` is sampled strictly AFTER all openings are committed!
+    let total_openings = 3 * w + 3;
+    let mut opened_vals: Vec<Field8x> = Vec::with_capacity(total_openings);
+    let mut opened_macs: [Vec<Field8x>; 4] = [
+        Vec::with_capacity(total_openings),
+        Vec::with_capacity(total_openings),
+        Vec::with_capacity(total_openings),
+        Vec::with_capacity(total_openings),
+    ];
 
     let mut fold_bit = |bit_wire: &SpdzWire8x, sq: &SpdzBeaverSquare8x| unsafe {
         let mut d = z3;
@@ -1089,17 +1125,9 @@ unsafe fn verify_and_apply_spdz_n4_avx512(
             let dv = sub_mod_zmm(bv.0, bv.1, bv.2, av.0, av.1, av.2);
             let dm = sub_mod_zmm(bm.0, bm.1, bm.2, am.0, am.1, am.2);
             d = add_mod_zmm(d.0, d.1, d.2, dv.0, dv.1, dv.2);
-            rlc_open_mac[p] = fma_weak_zmm(
-                dm.0, dm.1, dm.2,
-                rlc_open_mac[p].0, rlc_open_mac[p].1, rlc_open_mac[p].2,
-                g.0, g.1, g.2, g2_s,
-            );
+            opened_macs[p].push(st(canonicalize_zmm(dm.0, dm.1, dm.2)));
         }
-        rlc_open_val = fma_weak_zmm(
-            d.0, d.1, d.2,
-            rlc_open_val.0, rlc_open_val.1, rlc_open_val.2,
-            g.0, g.1, g.2, g2_s,
-        );
+        opened_vals.push(st(canonicalize_zmm(d.0, d.1, d.2)));
 
         let two_d = add_mod_zmm(d.0, d.1, d.2, d.0, d.1, d.2);
         let two_d_m1 = sub_mod_zmm(two_d.0, two_d.1, two_d.2, one3.0, one3.1, one3.2);
@@ -1233,11 +1261,11 @@ unsafe fn verify_and_apply_spdz_n4_avx512(
 
             alpha_z = add_mod_zmm(alpha_z.0, alpha_z.1, alpha_z.2, av.0, av.1, av.2);
             beta_z = add_mod_zmm(beta_z.0, beta_z.1, beta_z.2, bv.0, bv.1, bv.2);
-            rlc_open_mac[p] = fma_weak_zmm(am.0, am.1, am.2, rlc_open_mac[p].0, rlc_open_mac[p].1, rlc_open_mac[p].2, g.0, g.1, g.2, g2_s);
-            rlc_open_mac[p] = fma_weak_zmm(bm.0, bm.1, bm.2, rlc_open_mac[p].0, rlc_open_mac[p].1, rlc_open_mac[p].2, g.0, g.1, g.2, g2_s);
+            opened_macs[p].push(st(canonicalize_zmm(am.0, am.1, am.2)));
+            opened_macs[p].push(st(canonicalize_zmm(bm.0, bm.1, bm.2)));
         }
-        rlc_open_val = fma_weak_zmm(alpha_z.0, alpha_z.1, alpha_z.2, rlc_open_val.0, rlc_open_val.1, rlc_open_val.2, g.0, g.1, g.2, g2_s);
-        rlc_open_val = fma_weak_zmm(beta_z.0, beta_z.1, beta_z.2, rlc_open_val.0, rlc_open_val.1, rlc_open_val.2, g.0, g.1, g.2, g2_s);
+        opened_vals.push(st(canonicalize_zmm(alpha_z.0, alpha_z.1, alpha_z.2)));
+        opened_vals.push(st(canonicalize_zmm(beta_z.0, beta_z.1, beta_z.2)));
 
         let az_2s = _mm512_slli_epi64(alpha_z.2, 29);
         let bz_2s = _mm512_slli_epi64(beta_z.2, 29);
@@ -1262,19 +1290,50 @@ unsafe fn verify_and_apply_spdz_n4_avx512(
             let zm = fma_weak_zmm(zm2.0, zm2.1, zm2.2, ab.0, ab.1, ab.2, alpha[p].0, alpha[p].1, alpha[p].2, alpha_2s[p]);
 
             z_blind_open = add_mod_zmm(z_blind_open.0, z_blind_open.1, z_blind_open.2, zv.0, zv.1, zv.2);
-            rlc_open_mac[p] = fma_weak_zmm(zm.0, zm.1, zm.2, rlc_open_mac[p].0, rlc_open_mac[p].1, rlc_open_mac[p].2, g.0, g.1, g.2, g2_s);
+            opened_macs[p].push(st(canonicalize_zmm(zm.0, zm.1, zm.2)));
         }
-        rlc_open_val = fma_weak_zmm(z_blind_open.0, z_blind_open.1, z_blind_open.2, rlc_open_val.0, rlc_open_val.1, rlc_open_val.2, g.0, g.1, g.2, g2_s);
+        opened_vals.push(st(canonicalize_zmm(z_blind_open.0, z_blind_open.1, z_blind_open.2)));
+
+        // 5. C-01: Sample a strictly fresh post-opening MAC RLC challenge `mac_chi` via 2-phase
+        // commit-then-reveal AFTER all `3*W + 3` openings (including `z_blind_open`) are fixed!
+        let mac_chi = commit_reveal_joint_coin(b"GROUP_MAC_CHI_N4", 4)?;
+        let chi_f = Field8x::splat(mac_chi);
+        let chi = ld(&chi_f);
+        let chi2_s = _mm512_slli_epi64(chi.2, 29);
+
+        let mut rlc_open_val = z3;
+        for ov in &opened_vals {
+            let v = ld(ov);
+            rlc_open_val = fma_weak_zmm(
+                v.0, v.1, v.2,
+                rlc_open_val.0, rlc_open_val.1, rlc_open_val.2,
+                chi.0, chi.1, chi.2, chi2_s,
+            );
+        }
         let rlc_open_val = canonicalize_zmm(rlc_open_val.0, rlc_open_val.1, rlc_open_val.2);
 
-        // 5. 2-Phase Commit-Then-Reveal Global SPDZ MAC Residual Check across all 4 parties (C-04).
+        // 2-Phase Commit-Then-Reveal Global SPDZ MAC Residual Check across all 4 parties (C-04).
         let mut sigmas = [Field8x::ZERO; 4];
         for p in 0..4 {
-            let rm = canonicalize_zmm(rlc_open_mac[p].0, rlc_open_mac[p].1, rlc_open_mac[p].2);
+            let mut rlc_mac_p = z3;
+            for om in &opened_macs[p] {
+                let m = ld(om);
+                rlc_mac_p = fma_weak_zmm(
+                    m.0, m.1, m.2,
+                    rlc_mac_p.0, rlc_mac_p.1, rlc_mac_p.2,
+                    chi.0, chi.1, chi.2, chi2_s,
+                );
+            }
+            let rm = canonicalize_zmm(rlc_mac_p.0, rlc_mac_p.1, rlc_mac_p.2);
             let exp_p = fma_weak_zmm(zero, zero, zero, rlc_open_val.0, rlc_open_val.1, rlc_open_val.2, alpha[p].0, alpha[p].1, alpha[p].2, alpha_2s[p]);
             let exp_p = canonicalize_zmm(exp_p.0, exp_p.1, exp_p.2);
             let sig = sub_mod_zmm(rm.0, rm.1, rm.2, exp_p.0, exp_p.1, exp_p.2);
             sigmas[p] = st(sig);
+        }
+        for pm in &mut opened_macs {
+            for f in pm.iter_mut() {
+                f.zeroize();
+            }
         }
         commit_and_verify_mac_residuals_8x(b"GROUP_MAC_N4", &sigmas)?;
 
@@ -1481,6 +1540,22 @@ pub fn execute_parallel_spdz_transfers(
         return Err(TurboSpdzError::InvalidParameters("gamma == 0 mod PRIME_P"));
     }
     let w = committee.range_bits;
+    let n = committee.num_parties;
+    // L-10: Validate ALL group & wire preconditions BEFORE reserving single-use Beaver cursors!
+    for i in 0..g_count {
+        if sender_bals[i].num_parties() != n
+            || sender_bals[i].mac.len() != n
+            || recipient_bals[i].num_parties() != n
+            || recipient_bals[i].mac.len() != n
+            || groups[i].v_bits.len() != w
+            || groups[i].r_bits.len() != w
+            || groups[i].recip_new_bits.len() != w
+        {
+            return Err(TurboSpdzError::InvalidParameters(
+                "parallel SPDZ group wire length or party count mismatch",
+            ));
+        }
+    }
     let sq_per_group = 3 * w;
     let need_sq = g_count.checked_mul(sq_per_group).ok_or(
         TurboSpdzError::BeaverReservoirExhausted {
@@ -1489,11 +1564,30 @@ pub fn execute_parallel_spdz_transfers(
         },
     )?;
 
-    // M-09: CAS checked reservation prevents cursor wraparound / mutation on exhaustion.
+    // M-09 / L-10: Check triple headroom first and roll back sq_cursor if tr_cursor reservation fails.
+    let tr_avail = reservoir
+        .triples
+        .len()
+        .saturating_sub(reservoir.tr_cursor.load(Ordering::Acquire));
+    if tr_avail < g_count {
+        return Err(TurboSpdzError::BeaverReservoirExhausted {
+            needed: g_count,
+            available: tr_avail,
+        });
+    }
     let sq_start = reserve_cursor_checked(&reservoir.sq_cursor, need_sq, reservoir.squares.len())?;
     let tr_start = match reserve_cursor_checked(&reservoir.tr_cursor, g_count, reservoir.triples.len()) {
         Ok(s) => s,
-        Err(e) => return Err(e),
+        Err(e) => {
+            // Best-effort rollback of unconsumed squares cursor if no concurrent waiter advanced it.
+            let _ = reservoir.sq_cursor.compare_exchange(
+                sq_start + need_sq,
+                sq_start,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            return Err(e);
+        }
     };
 
     // Stage balance clones so partial failures across parallel shards NEVER commit partial state (M-09).
@@ -1736,6 +1830,192 @@ mod tests {
         assert_eq!(
             verify_spdz_wave_macs_soa(&committee, &vals, &party_macs, gamma),
             Err(TurboSpdzError::GlobalMacCheckFailed)
+        );
+    }
+
+    #[test]
+    fn test_c01_regression_post_opening_mac_chi_defeats_1_of_n_corrupt_validator_mint() {
+        // C-01 exploit regression: attacker controls sender + 1-of-4 validator (p = 1) and tries
+        // to forge an overdraft transfer (sender_bal = 0, v = 100, r = 0, recip_new = 100) using
+        // the exact pre-opening challenge `effective_gamma` to inject canceling errors
+        // `e_alpha = -v`, `e_beta = v * effective_gamma` into Step 4 openings `alpha_z, beta_z`.
+        // Under the old reused-gamma RLC, `e_alpha * effective_gamma + e_beta == 0` bypassed the
+        // MAC check with probability 1. With a fresh post-opening `mac_chi != effective_gamma`,
+        // the error residual `e_alpha * mac_chi + e_beta != 0` MUST be caught with probability
+        // 1 - 1/(2^127 - 1)!
+        let committee = TurboSpdzCommittee::new(4, 16).unwrap();
+        let n = 4usize;
+        let w = committee.range_bits;
+        let reservoir = SpdzBeaverReservoir::generate_for_tx_groups(&committee, 1);
+
+        let sender_bal = committee.deal_wire8x(&Field8x::ZERO);
+        let recipient_bal = committee.deal_wire8x(&Field8x::ZERO);
+        let forged_v = [100u64; 8];
+        // Build valid bit wires for v = 100, r = 0, recip_new = 100 while sender_bal = 0 (overdraft!).
+        let group = SpdzTransferGroup8x::prepare(&committee, forged_v, forged_v);
+        let squares = &reservoir.squares[0..3 * w];
+        let blind_triple = &reservoir.triples[0];
+
+        // 1. Direct execution rejects overdraft cleanly (both portable and AVX-512 N=4 paths).
+        let mut s_copy = sender_bal.clone();
+        let mut r_copy = recipient_bal.clone();
+        assert_eq!(
+            verify_and_apply_spdz_group8x(
+                &committee,
+                &mut s_copy,
+                &mut r_copy,
+                &group,
+                squares,
+                blind_triple,
+                random_nonzero_field_elem(),
+            ),
+            Err(TurboSpdzError::BlindedRlcZeroCheckFailed)
+        );
+        assert_eq!(s_copy.open_values_unverified(), [0u128; 8]);
+        assert_eq!(r_copy.open_values_unverified(), [0u128; 8]);
+
+        // 2. Active 1-of-4 corrupt validator Step-4 algebraic forgery attempt:
+        let effective_gamma = random_nonzero_field_elem();
+        let gamma_f = Field8x::splat(effective_gamma);
+        let one_f = Field8x::ONE;
+        let mut rng = BufferedOsCsprng::from_os();
+        let rho_plain = rng.next_nonzero_field8x();
+        let committee_rho = committee.deal_wire8x_with_rng(&rho_plain, &mut rng);
+
+        let mut z_val = vec![Field8x::ZERO; n];
+        let mut z_mac = vec![Field8x::ZERO; n];
+        let mut v_val = vec![Field8x::ZERO; n];
+        let mut v_mac = vec![Field8x::ZERO; n];
+        let mut r_val = vec![Field8x::ZERO; n];
+        let mut r_mac = vec![Field8x::ZERO; n];
+        let mut recip_val = vec![Field8x::ZERO; n];
+        let mut recip_mac = vec![Field8x::ZERO; n];
+        let mut opened_vals = Vec::with_capacity(3 * w + 3);
+        let mut opened_macs: Vec<Vec<Field8x>> =
+            (0..n).map(|_| Vec::with_capacity(3 * w + 3)).collect();
+
+        let mut fold_bit = |bit_wire: &SpdzWire8x, sq: &SpdzBeaverSquare8x| {
+            let mut d = Field8x::ZERO;
+            for p in 0..n {
+                let dv = sub_mod_8x(&bit_wire.val[p], &sq.a.val[p]);
+                let dm = sub_mod_8x(&bit_wire.mac[p], &sq.a.mac[p]);
+                d = add_mod_8x(&d, &dv);
+                opened_macs[p].push(dm);
+            }
+            opened_vals.push(d);
+            let two_d_m1 = sub_mod_8x(&add_mod_8x(&d, &d), &one_f);
+            let d_prod = mul_mod_8x(&d, &sub_mod_8x(&d, &one_f));
+            for p in 0..n {
+                let mut cv = fma_mod_8x(&sq.a_sq.val[p], &two_d_m1, &sq.a.val[p]);
+                if p == 0 {
+                    cv = add_mod_8x(&cv, &d_prod);
+                }
+                let cm = fma_mod_8x(
+                    &fma_mod_8x(&sq.a_sq.mac[p], &two_d_m1, &sq.a.mac[p]),
+                    &committee.alpha_shares[p],
+                    &d_prod,
+                );
+                z_val[p] = fma_mod_8x(&cv, &z_val[p], &gamma_f);
+                z_mac[p] = fma_mod_8x(&cm, &z_mac[p], &gamma_f);
+            }
+        };
+        for j in 0..w {
+            fold_bit(&group.v_bits[j], &squares[j]);
+            let pow2 = Field8x::splat(1u128 << j);
+            for p in 0..n {
+                v_val[p] = fma_mod_8x(&v_val[p], &group.v_bits[j].val[p], &pow2);
+                v_mac[p] = fma_mod_8x(&v_mac[p], &group.v_bits[j].mac[p], &pow2);
+            }
+        }
+        for j in 0..w {
+            fold_bit(&group.r_bits[j], &squares[w + j]);
+            let pow2 = Field8x::splat(1u128 << j);
+            for p in 0..n {
+                r_val[p] = fma_mod_8x(&r_val[p], &group.r_bits[j].val[p], &pow2);
+                r_mac[p] = fma_mod_8x(&r_mac[p], &group.r_bits[j].mac[p], &pow2);
+            }
+        }
+        for j in 0..w {
+            fold_bit(&group.recip_new_bits[j], &squares[2 * w + j]);
+            let pow2 = Field8x::splat(1u128 << j);
+            for p in 0..n {
+                recip_val[p] = fma_mod_8x(&recip_val[p], &group.recip_new_bits[j].val[p], &pow2);
+                recip_mac[p] = fma_mod_8x(&recip_mac[p], &group.recip_new_bits[j].mac[p], &pow2);
+            }
+        }
+        for p in 0..n {
+            let bal_v = sub_mod_8x(&sub_mod_8x(&sender_bal.val[p], &v_val[p]), &r_val[p]);
+            let bal_m = sub_mod_8x(&sub_mod_8x(&sender_bal.mac[p], &v_mac[p]), &r_mac[p]);
+            z_val[p] = fma_mod_8x(&bal_v, &z_val[p], &gamma_f);
+            z_mac[p] = fma_mod_8x(&bal_m, &z_mac[p], &gamma_f);
+            let rbal_v = sub_mod_8x(&add_mod_8x(&recipient_bal.val[p], &v_val[p]), &recip_val[p]);
+            let rbal_m = sub_mod_8x(&add_mod_8x(&recipient_bal.mac[p], &v_mac[p]), &recip_mac[p]);
+            z_val[p] = fma_mod_8x(&rbal_v, &z_val[p], &gamma_f);
+            z_mac[p] = fma_mod_8x(&rbal_m, &z_mac[p], &gamma_f);
+        }
+
+        // Corrupt validator p = 1 computes exact cancellation errors for pre-opening effective_gamma!
+        let v_f = Field8x::splat(100);
+        let e_alpha = sub_mod_8x(&Field8x::ZERO, &v_f); // -v (mod P)
+        let e_beta = mul_mod_8x(&v_f, &gamma_f); // +v * effective_gamma (mod P)
+
+        let mut alpha_z = Field8x::ZERO;
+        let mut beta_z = Field8x::ZERO;
+        for p in 0..n {
+            let mut av = sub_mod_8x(&committee_rho.val[p], &blind_triple.a.val[p]);
+            let am = sub_mod_8x(&committee_rho.mac[p], &blind_triple.a.mac[p]);
+            let mut bv = sub_mod_8x(&z_val[p], &blind_triple.b.val[p]);
+            let bm = sub_mod_8x(&z_mac[p], &blind_triple.b.mac[p]);
+            if p == 1 {
+                av = add_mod_8x(&av, &e_alpha);
+                bv = add_mod_8x(&bv, &e_beta);
+            }
+            alpha_z = add_mod_8x(&alpha_z, &av);
+            beta_z = add_mod_8x(&beta_z, &bv);
+            opened_macs[p].push(am);
+            opened_macs[p].push(bm);
+        }
+        opened_vals.push(alpha_z);
+        opened_vals.push(beta_z);
+
+        let ab = mul_mod_8x(&alpha_z, &beta_z);
+        let mut z_blind_open = Field8x::ZERO;
+        for p in 0..n {
+            let mut zv = fma_mod_8x(&blind_triple.c.val[p], &alpha_z, &blind_triple.b.val[p]);
+            zv = fma_mod_8x(&zv, &beta_z, &blind_triple.a.val[p]);
+            if p == 0 {
+                zv = add_mod_8x(&zv, &ab);
+            }
+            let mut zm = fma_mod_8x(&blind_triple.c.mac[p], &alpha_z, &blind_triple.b.mac[p]);
+            zm = fma_mod_8x(&zm, &beta_z, &blind_triple.a.mac[p]);
+            zm = fma_mod_8x(&zm, &committee.alpha_shares[p], &ab);
+            z_blind_open = add_mod_8x(&z_blind_open, &zv);
+            opened_macs[p].push(zm);
+        }
+        opened_vals.push(z_blind_open);
+        // Confirm the attacker DID zero out z_blind_open!
+        assert_eq!(z_blind_open.to_u128_array(), [0u128; 8]);
+
+        // Now run Step 5 with fresh post-opening `mac_chi`: MUST fail with GlobalMacCheckFailed!
+        let mac_chi = commit_reveal_joint_coin(b"GROUP_MAC_CHI", n).unwrap();
+        let mac_chi_f = Field8x::splat(mac_chi);
+        let mut rlc_open_val = Field8x::ZERO;
+        for ov in &opened_vals {
+            rlc_open_val = fma_mod_8x(ov, &rlc_open_val, &mac_chi_f);
+        }
+        let sigmas: Vec<Field8x> = (0..n)
+            .map(|p| {
+                let mut rlc_mac_p = Field8x::ZERO;
+                for om in &opened_macs[p] {
+                    rlc_mac_p = fma_mod_8x(om, &rlc_mac_p, &mac_chi_f);
+                }
+                sub_mod_8x(&rlc_mac_p, &mul_mod_8x(&committee.alpha_shares[p], &rlc_open_val))
+            })
+            .collect();
+        assert_eq!(
+            commit_and_verify_mac_residuals_8x(b"GROUP_MAC", &sigmas),
+            Err(TurboSpdzError::GlobalMacCheckFailed),
+            "C-01 regression: fresh post-opening mac_chi MUST catch 1-of-N corrupt validator forgery"
         );
     }
 }

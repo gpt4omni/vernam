@@ -30,6 +30,13 @@
 //! Zero external crates, zero computational crypto required in the default `ItCwCommitmentScheme`
 //! tier (`P = NP`-proof), with a pluggable `HashCommitmentScheme` adapter for Minicrypt light
 //! clients.
+//!
+//! # Offline Preprocessing Scope (L-12)
+//! In-process constructors in this prototype simulate the SPDZ offline preprocessing phase using
+//! an in-process trusted dealer holding `alpha_i` shares to generate authenticated Beaver triples
+//! and squares. Production multi-party validator deployments MUST replace this simulated dealer
+//! with distributed DKG + OT/MASCOT/LowGear (or QKD-backed) offline preprocessing before holding
+//! real value.
 
 use std::fmt;
 

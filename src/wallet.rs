@@ -709,6 +709,15 @@ fn save_auth_keys_atomic(path: &Path, keys: &VecDeque<WalletAuthKey>) -> Result<
         return Err(WalletError::Io(err));
     }
 
+    // L-06: Persist permissions and fsync parent directory STRICTLY BEFORE zero-wiping the
+    // previous inode so power loss can never leave the new rename unpersisted while old blocks
+    // are already zeroed.
+    #[cfg(unix)]
+    {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        sync_parent_dir(path)?;
+    }
+
     if let Some(mut old_f) = old_inode
         && old_len > 0
     {
@@ -725,12 +734,6 @@ fn save_auth_keys_atomic(path: &Path, keys: &VecDeque<WalletAuthKey>) -> Result<
             }
             let _ = old_f.sync_all();
         }
-    }
-
-    #[cfg(unix)]
-    {
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-        sync_parent_dir(path)?;
     }
 
     Ok(())
@@ -887,6 +890,33 @@ impl VernamWallet {
             fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
         }
         let lock = acquire_wallet_lock(dir)?;
+
+        // M-06: Fail closed if wallet.meta, auth_keys.bin, or any pad_v*.bin already exists in dir
+        // so recreating a wallet can NEVER overwrite existing pad books or mix stale auth keys.
+        if Self::metadata_path(dir).exists() || Self::auth_keys_path(dir).exists() {
+            return Err(WalletError::Io(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "wallet metadata or auth_keys.bin already exists in {} (refusing to overwrite)",
+                    dir.display()
+                ),
+            )));
+        }
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let fname = entry.file_name();
+            let s = fname.to_string_lossy();
+            if s.starts_with("pad_v") && (s.ends_with(".bin") || s.ends_with(".bin.wal")) {
+                return Err(WalletError::Io(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!(
+                        "existing pad file '{}' found in {} (refusing to overwrite)",
+                        s,
+                        dir.display()
+                    ),
+                )));
+            }
+        }
 
         let mut pad_books = Vec::with_capacity(num_validators);
         for v in 0..num_validators {

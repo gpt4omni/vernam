@@ -106,41 +106,45 @@ impl ShieldedPoolLedger {
             return Err(StateTransitionError::MintExceedsSchedule);
         }
         if claimed_subsidy == 0 {
-            self.last_minted_epoch = Some(epoch);
-            self.check_full_conservation()?;
+            let mut next = *self;
+            next.last_minted_epoch = Some(epoch);
+            next.check_full_conservation()?;
+            *self = next;
             return Ok(0);
         }
         // Apply exact claimed_subsidy (<= scheduled) while preserving MAX_SUPPLY and all invariants.
-        let mut next_supply = self.supply;
-        let new_minted = next_supply
+        let mut next = *self;
+        let new_minted = next
+            .supply
             .total_minted
             .checked_add(claimed_subsidy)
             .ok_or(SupplyError::ArithmeticOverflow)?;
         if new_minted > crate::supply::MAX_SUPPLY {
             return Err(StateTransitionError::Supply(SupplyError::SupplyCapExceeded));
         }
-        let new_circ = next_supply
+        let new_circ = next
+            .supply
             .circulating_supply
             .checked_add(claimed_subsidy)
             .ok_or(SupplyError::ArithmeticOverflow)?;
-        let new_liquid = next_supply
+        let new_liquid = next
+            .supply
             .liquid_supply
             .checked_add(claimed_subsidy)
             .ok_or(SupplyError::ArithmeticOverflow)?;
-        let new_express = self
+        let new_express = next
             .express_balances_sum
             .checked_add(claimed_subsidy)
             .ok_or(StateTransitionError::BalanceOverflow)?;
 
-        next_supply.total_minted = new_minted;
-        next_supply.circulating_supply = new_circ;
-        next_supply.liquid_supply = new_liquid;
-        next_supply.check_invariants()?;
+        next.supply.total_minted = new_minted;
+        next.supply.circulating_supply = new_circ;
+        next.supply.liquid_supply = new_liquid;
+        next.express_balances_sum = new_express;
+        next.last_minted_epoch = Some(epoch);
+        next.check_full_conservation()?;
 
-        self.supply = next_supply;
-        self.express_balances_sum = new_express;
-        self.last_minted_epoch = Some(epoch);
-        self.check_full_conservation()?;
+        *self = next;
         Ok(claimed_subsidy)
     }
 
@@ -160,6 +164,13 @@ impl ShieldedPoolLedger {
         if same_account {
             return Err(StateTransitionError::SelfTransfer);
         }
+        // L-01: Distinct Express accounts cannot exceed the total Express lane supply.
+        let combined_bal = sender_bal
+            .checked_add(recipient_bal)
+            .ok_or(StateTransitionError::ExpressSumMismatch)?;
+        if sender_bal > self.express_balances_sum || combined_bal > self.express_balances_sum {
+            return Err(StateTransitionError::ExpressSumMismatch);
+        }
         let total_debit = amount
             .checked_add(fee_burn)
             .ok_or(StateTransitionError::BalanceOverflow)?;
@@ -170,18 +181,17 @@ impl ShieldedPoolLedger {
             .checked_add(amount)
             .ok_or(StateTransitionError::BalanceOverflow)?;
 
-        let mut next_supply = self.supply;
+        let mut next = *self;
         if fee_burn > 0 {
-            next_supply.burn_from_liquid(fee_burn)?;
+            next.supply.burn_from_liquid(fee_burn)?;
         }
-        let new_express = self
+        next.express_balances_sum = next
             .express_balances_sum
             .checked_sub(fee_burn)
             .ok_or(StateTransitionError::ExpressSumMismatch)?;
+        next.check_full_conservation()?;
 
-        self.supply = next_supply;
-        self.express_balances_sum = new_express;
-        self.check_full_conservation()?;
+        *self = next;
         Ok((new_sender, new_recipient))
     }
 
@@ -196,30 +206,31 @@ impl ShieldedPoolLedger {
         if amount == 0 {
             return Err(StateTransitionError::ZeroAmount);
         }
+        if sender_bal > self.express_balances_sum {
+            return Err(StateTransitionError::ExpressSumMismatch);
+        }
         let total_debit = amount
             .checked_add(fee_burn)
             .ok_or(StateTransitionError::BalanceOverflow)?;
         let new_sender = sender_bal
             .checked_sub(total_debit)
             .ok_or(StateTransitionError::InsufficientBalance)?;
-        let new_express = self
+
+        let mut next = *self;
+        next.express_balances_sum = next
             .express_balances_sum
             .checked_sub(total_debit)
             .ok_or(StateTransitionError::ExpressSumMismatch)?;
-        let new_locked = self
+        next.shielded_pool_locked = next
             .shielded_pool_locked
             .checked_add(amount)
             .ok_or(StateTransitionError::BalanceOverflow)?;
-
-        let mut next_supply = self.supply;
         if fee_burn > 0 {
-            next_supply.burn_from_liquid(fee_burn)?;
+            next.supply.burn_from_liquid(fee_burn)?;
         }
+        next.check_full_conservation()?;
 
-        self.supply = next_supply;
-        self.express_balances_sum = new_express;
-        self.shielded_pool_locked = new_locked;
-        self.check_full_conservation()?;
+        *self = next;
         Ok(new_sender)
     }
 
@@ -236,31 +247,86 @@ impl ShieldedPoolLedger {
         if amount == 0 {
             return Err(StateTransitionError::ZeroAmount);
         }
+        if recipient_bal > self.express_balances_sum {
+            return Err(StateTransitionError::ExpressSumMismatch);
+        }
         let total_pool_debit = amount
             .checked_add(fee_burn)
             .ok_or(StateTransitionError::BalanceOverflow)?;
-        let new_locked = self
+
+        let mut next = *self;
+        next.shielded_pool_locked = next
             .shielded_pool_locked
             .checked_sub(total_pool_debit)
             .ok_or(StateTransitionError::ShieldedPoolOverdraw)?;
         let new_recipient = recipient_bal
             .checked_add(amount)
             .ok_or(StateTransitionError::BalanceOverflow)?;
-        let new_express = self
+        next.express_balances_sum = next
             .express_balances_sum
             .checked_add(amount)
             .ok_or(StateTransitionError::BalanceOverflow)?;
-
-        let mut next_supply = self.supply;
         if fee_burn > 0 {
-            next_supply.burn_from_liquid(fee_burn)?;
+            next.supply.burn_from_liquid(fee_burn)?;
         }
+        next.check_full_conservation()?;
 
-        self.supply = next_supply;
-        self.shielded_pool_locked = new_locked;
-        self.express_balances_sum = new_express;
-        self.check_full_conservation()?;
+        *self = next;
         Ok(new_recipient)
+    }
+
+    /// Bond `amount` vern from an Express account into validator stake while maintaining full
+    /// cross-lane conservation (`express_balances_sum + shielded_pool_locked == liquid_supply`).
+    pub fn bond_express(
+        &mut self,
+        staker_bal: u64,
+        amount: u64,
+    ) -> Result<u64, StateTransitionError> {
+        if amount == 0 {
+            return Err(StateTransitionError::ZeroAmount);
+        }
+        if staker_bal > self.express_balances_sum {
+            return Err(StateTransitionError::ExpressSumMismatch);
+        }
+        let new_staker = staker_bal
+            .checked_sub(amount)
+            .ok_or(StateTransitionError::InsufficientBalance)?;
+        let mut next = *self;
+        next.supply.bond(amount)?;
+        next.express_balances_sum = next
+            .express_balances_sum
+            .checked_sub(amount)
+            .ok_or(StateTransitionError::ExpressSumMismatch)?;
+        next.check_full_conservation()?;
+        *self = next;
+        Ok(new_staker)
+    }
+
+    /// Unbond `amount` vern from validator stake back into an Express account while maintaining
+    /// full cross-lane conservation.
+    pub fn unbond_express(
+        &mut self,
+        staker_bal: u64,
+        amount: u64,
+    ) -> Result<u64, StateTransitionError> {
+        if amount == 0 {
+            return Err(StateTransitionError::ZeroAmount);
+        }
+        if staker_bal > self.express_balances_sum {
+            return Err(StateTransitionError::ExpressSumMismatch);
+        }
+        let new_staker = staker_bal
+            .checked_add(amount)
+            .ok_or(StateTransitionError::BalanceOverflow)?;
+        let mut next = *self;
+        next.supply.unbond(amount)?;
+        next.express_balances_sum = next
+            .express_balances_sum
+            .checked_add(amount)
+            .ok_or(StateTransitionError::BalanceOverflow)?;
+        next.check_full_conservation()?;
+        *self = next;
+        Ok(new_staker)
     }
 }
 

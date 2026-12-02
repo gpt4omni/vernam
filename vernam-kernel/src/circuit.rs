@@ -23,6 +23,12 @@ pub const FEE_PER_TRIPLE_VERN: u64 = 1_000;
 /// Deterministic execution fee in `vern` per persistent confidential state write.
 pub const FEE_PER_STATE_WRITE_VERN: u64 = 500;
 
+/// Base deterministic execution fee in `vern` per circuit invocation (closing L-04).
+pub const BASE_CIRCUIT_FEE_VERN: u64 = 100;
+
+/// Deterministic execution fee in `vern` per circuit operation (linear, reveal, or nonlinear).
+pub const FEE_PER_OP_VERN: u64 = 10;
+
 /// Kernel-level opcode discriminant used for static resource and fee budgeting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KernelCircuitOpKind {
@@ -194,14 +200,21 @@ pub fn validate_circuit_budget(
     let state_writes_u64 =
         u64::try_from(state_writes).map_err(|_| CircuitValidationError::ArithmeticOverflow)?;
 
+    let ops_u64 =
+        u64::try_from(ops.len()).map_err(|_| CircuitValidationError::ArithmeticOverflow)?;
+    let ops_fee = ops_u64
+        .checked_mul(FEE_PER_OP_VERN)
+        .ok_or(CircuitValidationError::ArithmeticOverflow)?;
     let triple_fee = total_beaver_u64
         .checked_mul(FEE_PER_TRIPLE_VERN)
         .ok_or(CircuitValidationError::ArithmeticOverflow)?;
     let write_fee = state_writes_u64
         .checked_mul(FEE_PER_STATE_WRITE_VERN)
         .ok_or(CircuitValidationError::ArithmeticOverflow)?;
-    let fee_vern = triple_fee
-        .checked_add(write_fee)
+    let fee_vern = BASE_CIRCUIT_FEE_VERN
+        .checked_add(ops_fee)
+        .and_then(|v| v.checked_add(triple_fee))
+        .and_then(|v| v.checked_add(write_fee))
         .ok_or(CircuitValidationError::ArithmeticOverflow)?;
 
     Ok(CircuitBudget {
@@ -246,7 +259,10 @@ mod tests {
         assert_eq!(budget.revealed_outputs, 1);
         assert_eq!(
             budget.fee_vern,
-            22 * FEE_PER_TRIPLE_VERN + 2 * FEE_PER_STATE_WRITE_VERN
+            BASE_CIRCUIT_FEE_VERN
+                + 12 * FEE_PER_OP_VERN
+                + 22 * FEE_PER_TRIPLE_VERN
+                + 2 * FEE_PER_STATE_WRITE_VERN
         );
     }
 
@@ -263,7 +279,7 @@ mod tests {
         assert_eq!(budget.beaver_squares, 0);
         assert_eq!(budget.state_writes, 0);
         assert_eq!(budget.revealed_outputs, 1);
-        assert_eq!(budget.fee_vern, 0);
+        assert_eq!(budget.fee_vern, BASE_CIRCUIT_FEE_VERN + 4 * FEE_PER_OP_VERN);
     }
 
     #[test]
@@ -375,7 +391,9 @@ mod proofs {
             assert!(budget.state_writes <= MAX_STATE_KEYS);
 
             let total_beaver = budget.total_beaver_consumptions().unwrap();
-            let expected_fee = (total_beaver as u64) * FEE_PER_TRIPLE_VERN
+            let expected_fee = BASE_CIRCUIT_FEE_VERN
+                + (budget.total_ops as u64) * FEE_PER_OP_VERN
+                + (total_beaver as u64) * FEE_PER_TRIPLE_VERN
                 + (budget.state_writes as u64) * FEE_PER_STATE_WRITE_VERN;
             assert_eq!(budget.fee_vern, expected_fee);
         }

@@ -443,6 +443,15 @@ impl CompiledCircuit {
                     touched[src as usize] = true;
                 }
                 BytecodeOp::LoadInput { dst, index } => {
+                    // M-10: Reject `index >= MAX_REGS` (and specifically `u16::MAX` which would
+                    // saturate `num_inputs = index.saturating_add(1)` and break `index < num_inputs`!).
+                    if (index as usize) >= MAX_REGS {
+                        return Err(BytecodeError::InvalidBitRange {
+                            op_index,
+                            bit_start: (index.min(255)) as u8,
+                            bit_end: 0,
+                        });
+                    }
                     input_indices.insert(index);
                     initialized[dst as usize] = true;
                     touched[dst as usize] = true;

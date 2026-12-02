@@ -1,16 +1,29 @@
 //! Fixed-stack, zero-heap Shamir secret sharing, Lagrange interpolation, degree consistency
 //! checks, and zero-polynomial Proactive Secret Sharing (PSS) refresh over `F_(2^127 - 1)`.
 
+use core::fmt;
+
 use crate::field::{add_mod, inv_mod, is_canonical, mul_mod, sub_mod};
 
 /// Maximum fixed-stack committee size supported by the `no_std` kernel.
 pub const MAX_COMMITTEE: usize = 32;
 
 /// A validated Shamir share `(x, y)` in `F_(2^127 - 1)`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// Redacts the secret share ordinate `y` in `Debug` output (closing L-02).
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Share {
     pub x: u64,
     pub y: u128,
+}
+
+impl fmt::Debug for Share {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Share")
+            .field("x", &self.x)
+            .field("y", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl Share {
@@ -41,6 +54,8 @@ pub enum ShamirError {
     InconsistentShares,
     /// PSS zero-polynomial degree exceeded `threshold - 1` (or `shares.len() - 1`).
     DegreeExceedsThreshold,
+    /// PSS refresh polynomial was empty or identically zero for `threshold >= 2`.
+    ZeroRefreshPolynomial,
 }
 
 /// Fixed-stack Horner polynomial evaluation `sum_{k=0..d} coeffs[k] * x^k mod PRIME_P`.
@@ -161,10 +176,9 @@ pub fn verify_degree_consistency(shares: &[Share], threshold: usize) -> Result<b
 
 /// Zero-polynomial Proactive Secret Sharing (PSS) refresh writing refreshed shares into `out`.
 ///
-/// `zero_poly_higher_coeffs` supplies `[c_1, c_2, ..., c_{t-1}]` for `z(x) = sum_{k=1}^{t-1} c_k x^k`,
-/// guaranteeing `z(0) == 0` so the reconstructed secret is preserved while every share is rotated.
-/// Enforces `zero_poly_higher_coeffs.len() < shares.len()` (or use [`pss_refresh_zero_poly_with_threshold`]
-/// for explicit `< threshold` degree capping).
+/// Deprecated (L-03): defaults degree cap to `shares.len()` instead of explicit `threshold`.
+/// Use [`pss_refresh_zero_poly_with_threshold`] directly.
+#[deprecated(note = "use pss_refresh_zero_poly_with_threshold with an explicit threshold")]
 pub fn pss_refresh_zero_poly(
     shares: &[Share],
     zero_poly_higher_coeffs: &[u128],
@@ -175,7 +189,8 @@ pub fn pss_refresh_zero_poly(
 
 /// Zero-polynomial PSS refresh with explicit threshold degree bound:
 /// enforces `zero_poly_higher_coeffs.len() <= threshold - 1` so refreshing never raises the
-/// sharing polynomial degree above `threshold - 1` (closing L-02).
+/// sharing polynomial degree above `threshold - 1`, and rejects empty or all-zero refresh
+/// polynomials when `threshold >= 2` (closing L-03).
 pub fn pss_refresh_zero_poly_with_threshold(
     shares: &[Share],
     zero_poly_higher_coeffs: &[u128],
@@ -193,11 +208,18 @@ pub fn pss_refresh_zero_poly_with_threshold(
         return Err(ShamirError::LengthMismatch);
     }
     let mut k = 0usize;
+    let mut any_nonzero = false;
     while k < zero_poly_higher_coeffs.len() {
         if !is_canonical(zero_poly_higher_coeffs[k]) {
             return Err(ShamirError::NonCanonicalElement);
         }
+        if zero_poly_higher_coeffs[k] != 0 {
+            any_nonzero = true;
+        }
         k += 1;
+    }
+    if threshold >= 2 && (zero_poly_higher_coeffs.is_empty() || !any_nonzero) {
+        return Err(ShamirError::ZeroRefreshPolynomial);
     }
 
     let mut i = 0usize;
@@ -251,12 +273,23 @@ mod tests {
 
         // Zero-poly PSS refresh preserves f(0) == 42_000 while changing every share!
         let mut refreshed = [Share { x: 1, y: 0 }; 5];
-        pss_refresh_zero_poly(&shares, &[123_456, 789_012], &mut refreshed).unwrap();
+        pss_refresh_zero_poly_with_threshold(&shares, &[123_456, 789_012], 3, &mut refreshed)
+            .unwrap();
         assert!(verify_degree_consistency(&refreshed, 3).unwrap());
         assert_eq!(reconstruct_at_zero(&refreshed, 3).unwrap(), 42_000);
         for i in 0..5 {
             assert_ne!(refreshed[i].y, shares[i].y);
         }
+
+        // L-03 regression: reject empty or all-zero refresh polynomials when threshold >= 2.
+        assert_eq!(
+            pss_refresh_zero_poly_with_threshold(&shares, &[], 3, &mut refreshed),
+            Err(ShamirError::ZeroRefreshPolynomial)
+        );
+        assert_eq!(
+            pss_refresh_zero_poly_with_threshold(&shares, &[0, 0], 3, &mut refreshed),
+            Err(ShamirError::ZeroRefreshPolynomial)
+        );
 
         // Reject duplicate coordinate & non-canonical element.
         let dup = [shares[0], shares[0], shares[2]];
@@ -285,7 +318,7 @@ mod proofs {
         let s: u128 = kani::any();
         let c1: u128 = kani::any();
         let z1: u128 = kani::any();
-        kani::assume(s < PRIME_P && c1 < PRIME_P && z1 < PRIME_P);
+        kani::assume(s < PRIME_P && c1 < PRIME_P && z1 > 0 && z1 < PRIME_P);
 
         let coeffs = [s, c1];
         let s1 = Share::new(1, eval_poly(&coeffs, 1).unwrap()).unwrap();
@@ -295,7 +328,7 @@ mod proofs {
         assert!(verify_degree_consistency(&shares, 2).unwrap());
 
         let mut refreshed = [s1, s2, s3];
-        pss_refresh_zero_poly(&shares, &[z1], &mut refreshed).unwrap();
+        pss_refresh_zero_poly_with_threshold(&shares, &[z1], 2, &mut refreshed).unwrap();
         assert!(verify_degree_consistency(&refreshed, 2).unwrap());
         // Check exact linear combination at 0 for x in {1, 2}: 2*f(1) - f(2) == s.
         let rec = sub_mod(add_mod(refreshed[0].y, refreshed[0].y), refreshed[1].y);

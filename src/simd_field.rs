@@ -81,12 +81,21 @@ pub fn has_avx512ifma() -> bool {
 ///
 /// Memory footprint: 192 bytes (3 contiguous 64-byte cache lines).
 /// Limbs are `pub(crate)` so external callers cannot construct non-canonical limbs (L-01).
+/// Redacts `Debug` output to avoid leaking secret field shares in logs (closing L-02).
 #[repr(C, align(64))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Field8x {
     pub(crate) l0: [u64; 8],
     pub(crate) l1: [u64; 8],
     pub(crate) l2: [u64; 8],
+}
+
+impl std::fmt::Debug for Field8x {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Field8x")
+            .field("lanes", &"[REDACTED; 8]")
+            .finish()
+    }
 }
 
 impl Field8x {
@@ -863,9 +872,12 @@ unsafe fn cw_mac_bytes_avx512(r: u128, s: u128, data: &[u8]) -> [u8; 16] {
         }
     }
 
-    let lanes = unsafe {
+    let mut lanes = unsafe {
         let (c0, c1, c2) = canonicalize_zmm(a0, a1, a2);
-        store_field8x(c0, c1, c2).to_u128_array()
+        let mut stored = store_field8x(c0, c1, c2);
+        let arr = stored.to_u128_array();
+        stored.zeroize();
+        arr
     };
 
     // Note: textbook cw_mac does `acc = (acc + b_i) * r`, so final multiplier after collapsing
@@ -878,9 +890,10 @@ unsafe fn cw_mac_bytes_avx512(r: u128, s: u128, data: &[u8]) -> [u8; 16] {
         acc = mul_mod(acc, r);
     }
 
-    // Scrub secret key powers from stack (M-02).
+    // Scrub secret key powers and intermediate lane accumulators from stack (M-02 / L-02).
     r8_f.zeroize();
     crate::ct_hardening::zeroize_u128_slice(&mut r_pows);
+    crate::ct_hardening::zeroize_u128_slice(&mut lanes);
 
     let rem = &data[safe_full_blocks * 120..];
     for chunk in rem.chunks(15) {
@@ -889,9 +902,12 @@ unsafe fn cw_mac_bytes_avx512(r: u128, s: u128, data: &[u8]) -> [u8; 16] {
         buf[chunk.len()] = 0x01;
         let block = u128::from_le_bytes(buf);
         acc = mul_mod(add_mod(acc, block), r);
+        crate::field::zeroize_slice(&mut buf);
     }
 
-    add_mod(acc, s).to_be_bytes()
+    let out = add_mod(acc, s).to_be_bytes();
+    crate::field::zeroize_u128(&mut acc);
+    out
 }
 
 fn cw_mac_bytes_scalar(r: u128, s: u128, data: &[u8]) -> [u8; 16] {
@@ -902,8 +918,11 @@ fn cw_mac_bytes_scalar(r: u128, s: u128, data: &[u8]) -> [u8; 16] {
         buf[chunk.len()] = 0x01;
         let block = u128::from_le_bytes(buf);
         acc = mul_mod(add_mod(acc, block), r);
+        crate::field::zeroize_slice(&mut buf);
     }
-    add_mod(acc, s).to_be_bytes()
+    let out = add_mod(acc, s).to_be_bytes();
+    crate::field::zeroize_u128(&mut acc);
+    out
 }
 
 // ============================================================================

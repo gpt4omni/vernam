@@ -37,8 +37,9 @@ use crate::field::{
 use crate::keccak::{Shake256Xof, ct_eq_32, sha3_256_domain};
 use crate::spdz_simd_batch::{SpdzField8x, fma_mod_8x};
 
-/// Maximum compact wire size for [`ChannelDisputeProof`] (`<= 256 B`).
-pub const CHANNEL_DISPUTE_PROOF_MAX_BYTES: usize = 256;
+/// Maximum compact wire size for [`ChannelDisputeProof`] (`<= 1,024 B`, including payer-only
+/// 128-bit WOTS+ Merkle checkpoint binding `cumulative_paid` non-repudiably, closing C-03).
+pub const CHANNEL_DISPUTE_PROOF_MAX_BYTES: usize = 1_024;
 
 /// Maximum hashchain length permitted in [`HashchainStream::new`] (H-21).
 pub const MAX_HASHCHAIN_STEPS: usize = 1_048_576;
@@ -46,17 +47,32 @@ pub const MAX_HASHCHAIN_STEPS: usize = 1_048_576;
 /// Maximum step jump `delta = tick.step - last_step` verified per incremental call (H-21 CPU DoS guard).
 pub const MAX_HASHCHAIN_VERIFY_DELTA: u64 = 65_536;
 
+/// Automatic WOTS+ checkpoint cadence so disputes past `seq = 65,536` always verify in
+/// `<= STREAM_CHECKPOINT_INTERVAL` hash steps (closing H-06).
+pub const STREAM_CHECKPOINT_INTERVAL: u64 = 32_768;
+
+/// Compact 128-bit (`n = 16 B`, `w = 16`) Winternitz WOTS+ chain count: 32 data + 3 checksum nibbles.
+const STREAM_WOTS_LEN: usize = 35;
+/// Merkle tree height for per-channel payer WOTS+ checkpoint keys (`2^6 = 64` leaves).
+const STREAM_OTS_HEIGHT: usize = 6;
+const STREAM_OTS_LEAVES: usize = 1 << STREAM_OTS_HEIGHT;
+/// Exact serialized byte length of [`StreamAmountCheckpoint`].
+const STREAM_CHECKPOINT_BYTES: usize = 8 + 8 + 8 + 32 + 2 + STREAM_WOTS_LEN * 16 + STREAM_OTS_HEIGHT * 16 + 32; // 746 B
+
 /// Errors returned by [`ItStreamChannel`] operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChannelError {
     InvalidParameters(&'static str),
     ChannelClosed,
+    EpochOutOfRange { current: u64, start: u64, end: u64 },
     NonMonotonicSequence { expected_gt: u64, got: u64 },
     NonMonotonicCumulative { prev: u64, got: u64 },
     DepositExceeded { cumulative: u64, deposit: u64 },
     PadTapeExhausted { seq: u64, capacity: usize },
+    CheckpointBudgetExhausted,
     InvalidMacTag,
     InvalidHashchainPreimage,
+    InvalidAmountCheckpoint,
     StepDeltaExceeded { delta: u64, max: u64 },
     NotAStaleDispute,
 }
@@ -69,13 +85,400 @@ impl fmt::Display for ChannelError {
 
 impl std::error::Error for ChannelError {}
 
-/// Single Pure-IT (`P = NP`-proof) + non-repudiable hashchain streaming payment tick (`64 B`).
+/// Compute 16-byte truncated `SHA3-256` hash step for compact 128-bit channel WOTS+.
+#[inline]
+fn stream_wots_chain_step(
+    channel_id: u64,
+    leaf_idx: u16,
+    chain_idx: u8,
+    step: u8,
+    val: &[u8; 16],
+) -> [u8; 16] {
+    let mut pre = [0u8; 8 + 2 + 1 + 1 + 16];
+    pre[0..8].copy_from_slice(&channel_id.to_le_bytes());
+    pre[8..10].copy_from_slice(&leaf_idx.to_le_bytes());
+    pre[10] = chain_idx;
+    pre[11] = step;
+    pre[12..28].copy_from_slice(val);
+    let d = sha3_256_domain(b"VRNM_STR_WOTS_F", &pre);
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&d[0..16]);
+    out
+}
+
+#[inline]
+fn stream_wots_sk_elem(
+    channel_id: u64,
+    seed: &[u8; 32],
+    leaf_idx: u16,
+    chain_idx: u8,
+) -> [u8; 16] {
+    let mut pre = [0u8; 8 + 32 + 2 + 1];
+    pre[0..8].copy_from_slice(&channel_id.to_le_bytes());
+    pre[8..40].copy_from_slice(seed);
+    pre[40..42].copy_from_slice(&leaf_idx.to_le_bytes());
+    pre[42] = chain_idx;
+    let d = sha3_256_domain(b"VRNM_STR_WOTS_SK", &pre);
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&d[0..16]);
+    out
+}
+
+#[inline]
+fn stream_wots_leaf_pk(channel_id: u64, leaf_idx: u16, endpoints: &[[u8; 16]; STREAM_WOTS_LEN]) -> [u8; 16] {
+    let mut h = crate::keccak::Sha3_256::new();
+    h.update(b"VRNM_STR_WOTS_PK");
+    h.update(&channel_id.to_le_bytes());
+    h.update(&leaf_idx.to_le_bytes());
+    for ep in endpoints {
+        h.update(ep);
+    }
+    let d = h.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&d[0..16]);
+    out
+}
+
+#[inline]
+fn stream_merkle_parent(channel_id: u64, level: u8, left: &[u8; 16], right: &[u8; 16]) -> [u8; 16] {
+    let mut pre = [0u8; 8 + 1 + 16 + 16];
+    pre[0..8].copy_from_slice(&channel_id.to_le_bytes());
+    pre[8] = level;
+    pre[9..25].copy_from_slice(left);
+    pre[25..41].copy_from_slice(right);
+    let d = sha3_256_domain(b"VRNM_STR_MT_NODE", &pre);
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&d[0..16]);
+    out
+}
+
+#[inline]
+fn stream_wots_nibbles(msg16: &[u8; 16]) -> [u8; STREAM_WOTS_LEN] {
+    let mut out = [0u8; STREAM_WOTS_LEN];
+    let mut csum: u16 = 0;
+    for i in 0..16 {
+        let hi = (msg16[i] >> 4) & 0x0F;
+        let lo = msg16[i] & 0x0F;
+        out[2 * i] = hi;
+        out[2 * i + 1] = lo;
+        csum += (15 - hi as u16) + (15 - lo as u16);
+    }
+    out[32] = ((csum >> 8) & 0x0F) as u8;
+    out[33] = ((csum >> 4) & 0x0F) as u8;
+    out[34] = (csum & 0x0F) as u8;
+    out
+}
+
+#[inline]
+fn stream_anchor_from_parts(channel_id: u64, seq_anchor: &[u8; 32], ots_root: &[u8; 16]) -> [u8; 32] {
+    let mut pre = [0u8; 8 + 32 + 16];
+    pre[0..8].copy_from_slice(&channel_id.to_le_bytes());
+    pre[8..40].copy_from_slice(seq_anchor);
+    pre[40..56].copy_from_slice(ots_root);
+    sha3_256_domain(b"VRNM_CH_ANCHOR_V3", &pre)
+}
+
+#[inline]
+fn stream_checkpoint_msg(
+    channel_id: u64,
+    checkpoint_seq: u64,
+    checkpoint_cumulative: u64,
+    unit_amount: u64,
+    checkpoint_tip: &[u8; 32],
+    seq_anchor: &[u8; 32],
+) -> [u8; 16] {
+    let mut pre = [0u8; 8 + 8 + 8 + 8 + 32 + 32];
+    pre[0..8].copy_from_slice(&channel_id.to_le_bytes());
+    pre[8..16].copy_from_slice(&checkpoint_seq.to_le_bytes());
+    pre[16..24].copy_from_slice(&checkpoint_cumulative.to_le_bytes());
+    pre[24..32].copy_from_slice(&unit_amount.to_le_bytes());
+    pre[32..64].copy_from_slice(checkpoint_tip);
+    pre[64..96].copy_from_slice(seq_anchor);
+    let d = sha3_256_domain(b"VRNM_STREAM_CP_V3", &pre);
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&d[0..16]);
+    out
+}
+
+/// Payer-only non-repudiable 128-bit WOTS+ Merkle checkpoint binding `(channel_id, checkpoint_seq,
+/// checkpoint_cumulative, unit_amount, checkpoint_tip, seq_anchor)` to the channel's on-chain
+/// `payer_hash_anchor` (closing C-03 and H-06).
 ///
-/// Carries BOTH:
-/// - `cw_tag`: 128-bit single-use Carter-Wegman MAC (`P = NP`-proof unforgeability), AND
-/// - `payer_preimage`: 256-bit reverse `SHA3-256` hashchain preimage known ONLY to the payer,
-///   providing asymmetric non-repudiability so a malicious payee holding symmetric `(r, pads)`
-///   can NEVER forge a newer tick to slash an honest payer on L1 (C-24).
+/// A malicious payee holding symmetric `(cw_r, pads)` and any honest tick CANNOT forge an inflated
+/// `cumulative_paid` without breaking `SHA3-256` preimage resistance on the payer's WOTS+ chains.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct StreamAmountCheckpoint {
+    pub checkpoint_seq: u64,
+    pub checkpoint_cumulative: u64,
+    pub unit_amount: u64,
+    pub checkpoint_tip: [u8; 32],
+    pub leaf_index: u16,
+    pub wots_sig: [[u8; 16]; STREAM_WOTS_LEN],
+    pub merkle_path: [[u8; 16]; STREAM_OTS_HEIGHT],
+    pub seq_anchor: [u8; 32],
+}
+
+impl fmt::Debug for StreamAmountCheckpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StreamAmountCheckpoint")
+            .field("checkpoint_seq", &self.checkpoint_seq)
+            .field("checkpoint_cumulative", &self.checkpoint_cumulative)
+            .field("unit_amount", &self.unit_amount)
+            .field("leaf_index", &self.leaf_index)
+            .finish()
+    }
+}
+
+impl StreamAmountCheckpoint {
+    /// Verify the payer's asymmetric WOTS+ Merkle signature against `expected_payer_anchor`.
+    pub fn verify_anchor(&self, channel_id: u64, expected_payer_anchor: &[u8; 32]) -> bool {
+        if (self.leaf_index as usize) >= STREAM_OTS_LEAVES || self.checkpoint_seq == 0 {
+            return false;
+        }
+        let msg16 = stream_checkpoint_msg(
+            channel_id,
+            self.checkpoint_seq,
+            self.checkpoint_cumulative,
+            self.unit_amount,
+            &self.checkpoint_tip,
+            &self.seq_anchor,
+        );
+        let nibbles = stream_wots_nibbles(&msg16);
+        let mut endpoints = [[0u8; 16]; STREAM_WOTS_LEN];
+        for c in 0..STREAM_WOTS_LEN {
+            let mut cur = self.wots_sig[c];
+            let start = nibbles[c];
+            for step in start..15 {
+                cur = stream_wots_chain_step(channel_id, self.leaf_index, c as u8, step, &cur);
+            }
+            endpoints[c] = cur;
+        }
+        let mut node = stream_wots_leaf_pk(channel_id, self.leaf_index, &endpoints);
+        let mut idx = self.leaf_index as usize;
+        for level in 0..STREAM_OTS_HEIGHT {
+            let sib = &self.merkle_path[level];
+            node = if (idx & 1) == 0 {
+                stream_merkle_parent(channel_id, level as u8, &node, sib)
+            } else {
+                stream_merkle_parent(channel_id, level as u8, sib, &node)
+            };
+            idx >>= 1;
+        }
+        let derived_anchor = stream_anchor_from_parts(channel_id, &self.seq_anchor, &node);
+        ct_eq_32(&derived_anchor, expected_payer_anchor)
+    }
+
+    /// Check that `(seq, cumulative_paid)` matches this checkpoint's linear payout schedule:
+    /// `cumulative_paid == checkpoint_cumulative + (seq - checkpoint_seq) * unit_amount`.
+    #[inline]
+    pub fn matches_payout(&self, seq: u64, cumulative_paid: u64) -> bool {
+        let Some(delta) = seq.checked_sub(self.checkpoint_seq) else {
+            return false;
+        };
+        if delta > MAX_HASHCHAIN_VERIFY_DELTA {
+            return false;
+        }
+        let Some(added) = delta.checked_mul(self.unit_amount) else {
+            return false;
+        };
+        let Some(expected_cum) = self.checkpoint_cumulative.checked_add(added) else {
+            return false;
+        };
+        expected_cum == cumulative_paid
+    }
+
+    /// Verify BOTH the payer's asymmetric checkpoint signature AND bounded hashchain reachability
+    /// `H^{seq - checkpoint_seq}(payer_preimage) == checkpoint_tip` (works past `seq = 65,536`!).
+    pub fn verify_tick_non_repudiable(
+        &self,
+        channel_id: u64,
+        seq: u64,
+        cumulative_paid: u64,
+        payer_preimage: &[u8; 32],
+        expected_payer_anchor: &[u8; 32],
+    ) -> bool {
+        if !self.matches_payout(seq, cumulative_paid) {
+            return false;
+        }
+        if !self.verify_anchor(channel_id, expected_payer_anchor) {
+            return false;
+        }
+        let delta = seq - self.checkpoint_seq;
+        let mut cur = *payer_preimage;
+        for _ in 0..delta {
+            cur = HashchainStream::step_hash(channel_id, &cur);
+        }
+        ct_eq_32(&cur, &self.checkpoint_tip)
+    }
+
+    fn encode_into(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.checkpoint_seq.to_le_bytes());
+        out.extend_from_slice(&self.checkpoint_cumulative.to_le_bytes());
+        out.extend_from_slice(&self.unit_amount.to_le_bytes());
+        out.extend_from_slice(&self.checkpoint_tip);
+        out.extend_from_slice(&self.leaf_index.to_le_bytes());
+        for s in &self.wots_sig {
+            out.extend_from_slice(s);
+        }
+        for p in &self.merkle_path {
+            out.extend_from_slice(p);
+        }
+        out.extend_from_slice(&self.seq_anchor);
+    }
+
+    fn decode_from(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != STREAM_CHECKPOINT_BYTES {
+            return None;
+        }
+        let mut off = 0usize;
+        let checkpoint_seq = u64::from_le_bytes(bytes[off..off + 8].try_into().ok()?);
+        off += 8;
+        let checkpoint_cumulative = u64::from_le_bytes(bytes[off..off + 8].try_into().ok()?);
+        off += 8;
+        let unit_amount = u64::from_le_bytes(bytes[off..off + 8].try_into().ok()?);
+        off += 8;
+        let checkpoint_tip: [u8; 32] = bytes[off..off + 32].try_into().ok()?;
+        off += 32;
+        let leaf_index = u16::from_le_bytes(bytes[off..off + 2].try_into().ok()?);
+        off += 2;
+        let mut wots_sig = [[0u8; 16]; STREAM_WOTS_LEN];
+        for slot in &mut wots_sig {
+            slot.copy_from_slice(&bytes[off..off + 16]);
+            off += 16;
+        }
+        let mut merkle_path = [[0u8; 16]; STREAM_OTS_HEIGHT];
+        for slot in &mut merkle_path {
+            slot.copy_from_slice(&bytes[off..off + 16]);
+            off += 16;
+        }
+        let seq_anchor: [u8; 32] = bytes[off..off + 32].try_into().ok()?;
+        Some(Self {
+            checkpoint_seq,
+            checkpoint_cumulative,
+            unit_amount,
+            checkpoint_tip,
+            leaf_index,
+            wots_sig,
+            merkle_path,
+            seq_anchor,
+        })
+    }
+}
+
+/// Payer-only compact 128-bit WOTS+ Merkle tree (`2^6 = 64` checkpoint leaves) stored privately
+/// inside the payer side of `ItStreamChannel`.
+struct StreamPayerOtsTree {
+    channel_id: u64,
+    seed: [u8; 32],
+    /// Complete binary Merkle tree layers (`layers[0]` = 64 leaves, `layers[6][0]` = root).
+    layers: Vec<Vec<[u8; 16]>>,
+    next_leaf: u16,
+}
+
+impl StreamPayerOtsTree {
+    fn generate(channel_id: u64) -> Self {
+        let mut seed = [0u8; 32];
+        fill_os_random(&mut seed);
+        let mut leaves = Vec::with_capacity(STREAM_OTS_LEAVES);
+        for leaf in 0..STREAM_OTS_LEAVES {
+            let mut endpoints = [[0u8; 16]; STREAM_WOTS_LEN];
+            for c in 0..STREAM_WOTS_LEN {
+                let mut cur = stream_wots_sk_elem(channel_id, &seed, leaf as u16, c as u8);
+                for step in 0..15u8 {
+                    cur = stream_wots_chain_step(channel_id, leaf as u16, c as u8, step, &cur);
+                }
+                endpoints[c] = cur;
+            }
+            leaves.push(stream_wots_leaf_pk(channel_id, leaf as u16, &endpoints));
+        }
+        let mut layers = Vec::with_capacity(STREAM_OTS_HEIGHT + 1);
+        layers.push(leaves);
+        for level in 0..STREAM_OTS_HEIGHT {
+            let prev = &layers[level];
+            let mut next = Vec::with_capacity(prev.len() / 2);
+            for pair in prev.chunks_exact(2) {
+                next.push(stream_merkle_parent(channel_id, level as u8, &pair[0], &pair[1]));
+            }
+            layers.push(next);
+        }
+        Self {
+            channel_id,
+            seed,
+            layers,
+            next_leaf: 0,
+        }
+    }
+
+    #[inline]
+    fn root(&self) -> [u8; 16] {
+        self.layers[STREAM_OTS_HEIGHT][0]
+    }
+
+    fn sign_checkpoint(
+        &mut self,
+        checkpoint_seq: u64,
+        checkpoint_cumulative: u64,
+        unit_amount: u64,
+        checkpoint_tip: [u8; 32],
+        seq_anchor: [u8; 32],
+    ) -> Result<StreamAmountCheckpoint, ChannelError> {
+        if (self.next_leaf as usize) >= STREAM_OTS_LEAVES {
+            return Err(ChannelError::CheckpointBudgetExhausted);
+        }
+        let leaf_index = self.next_leaf;
+        self.next_leaf += 1;
+
+        let msg16 = stream_checkpoint_msg(
+            self.channel_id,
+            checkpoint_seq,
+            checkpoint_cumulative,
+            unit_amount,
+            &checkpoint_tip,
+            &seq_anchor,
+        );
+        let nibbles = stream_wots_nibbles(&msg16);
+        let mut wots_sig = [[0u8; 16]; STREAM_WOTS_LEN];
+        for c in 0..STREAM_WOTS_LEN {
+            let mut cur = stream_wots_sk_elem(self.channel_id, &self.seed, leaf_index, c as u8);
+            for step in 0..nibbles[c] {
+                cur = stream_wots_chain_step(self.channel_id, leaf_index, c as u8, step, &cur);
+            }
+            wots_sig[c] = cur;
+        }
+        let mut merkle_path = [[0u8; 16]; STREAM_OTS_HEIGHT];
+        let mut idx = leaf_index as usize;
+        for level in 0..STREAM_OTS_HEIGHT {
+            merkle_path[level] = self.layers[level][idx ^ 1];
+            idx >>= 1;
+        }
+        Ok(StreamAmountCheckpoint {
+            checkpoint_seq,
+            checkpoint_cumulative,
+            unit_amount,
+            checkpoint_tip,
+            leaf_index,
+            wots_sig,
+            merkle_path,
+            seq_anchor,
+        })
+    }
+}
+
+impl Drop for StreamPayerOtsTree {
+    fn drop(&mut self) {
+        zeroize_slice(&mut self.seed);
+    }
+}
+
+/// Single Pure-IT (`P = NP`-proof) + non-repudiable WOTS+-checkpointed streaming payment tick.
+///
+/// Carries:
+/// - `cw_tag`: 128-bit single-use Carter-Wegman MAC (`P = NP`-proof fast-path unforgeability),
+/// - `payer_preimage`: 256-bit reverse `SHA3-256` hashchain preimage known ONLY to the payer, AND
+/// - `checkpoint`: payer-only asymmetric 128-bit WOTS+ Merkle checkpoint binding
+///   `(channel_id, checkpoint_seq, checkpoint_cumulative, unit_amount, checkpoint_tip)` so a
+///   malicious payee holding symmetric `(cw_r, pads)` can NEVER forge an inflated `cumulative_paid`
+///   to steal the channel deposit (closing C-03 & H-06).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ItCwTick {
     pub channel_id: u64,
@@ -83,6 +486,7 @@ pub struct ItCwTick {
     pub cumulative_paid: u64,
     pub cw_tag: u128,
     pub payer_preimage: [u8; 32],
+    pub checkpoint: StreamAmountCheckpoint,
 }
 
 impl ItCwTick {
@@ -396,10 +800,17 @@ pub struct ChannelSettlement {
     pub slashed_cheater: bool,
 }
 
-/// Compact `<= 256 B` stale-state cheater fraud proof proving a malicious payer tried to settle
-/// `stale_tick.seq < newer_tick.seq`, authenticated by BOTH the Pure-IT CW-MAC AND the
-/// non-repudiable payer-only reverse `SHA3-256` hashchain preimage (`H^{newer_seq}(preimage) == anchor`,
-/// C-24), so a malicious payee holding symmetric `(r, pads)` can NEVER forge a dispute!
+/// Compact `<= 1,024 B` stale-state cheater fraud proof proving a malicious payer tried to settle
+/// `stale_tick.seq < newer_tick.seq`, authenticated by:
+/// 1. The Pure-IT Carter-Wegman MAC `newer_tag`,
+/// 2. The payer-only asymmetric 128-bit WOTS+ Merkle checkpoint `newer_checkpoint` binding
+///    `(channel_id, checkpoint_seq, checkpoint_cumulative, unit_amount, checkpoint_tip)` to
+///    `expected_payer_anchor` (closing C-03: payee CANNOT inflate `cumulative_paid`!), AND
+/// 3. The bounded reverse `SHA3-256` hashchain `H^{newer_seq - cp_seq}(newer_payer_preimage) ==
+///    cp.checkpoint_tip` (closing H-06: works past `seq = 65,536` up to `MAX_HASHCHAIN_STEPS`!).
+///
+/// SECURITY NOTE FOR L1 CALLERS: Always pass the registered on-chain `expected_payer_anchor`
+/// stored at channel open into [`Self::verify_dispute`], never self-referential fields from `self`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChannelDisputeProof {
     pub channel_id: u64,
@@ -414,15 +825,18 @@ pub struct ChannelDisputeProof {
     pub revealed_newer_pad: u128,
     pub payer_hash_anchor: [u8; 32],
     pub newer_payer_preimage: [u8; 32],
+    pub newer_checkpoint: StreamAmountCheckpoint,
 }
 
 impl ChannelDisputeProof {
-    /// Deterministic compact wire encoding strictly `<= 256 B` (exact 205 bytes!) for
+    const COMPACT_BYTES_V3: usize = 205 + STREAM_CHECKPOINT_BYTES; // 951 bytes
+
+    /// Deterministic compact wire encoding strictly `<= 1,024 B` (exact 951 bytes) for
     /// `UniversalFraudCert` (`<= 4,096 B`).
     pub fn to_compact_fraud_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(205);
+        let mut out = Vec::with_capacity(Self::COMPACT_BYTES_V3);
         out.extend_from_slice(b"CHDP"); // 4
-        out.push(2u8); // 1 (v2: includes non-repudiable payer hashchain anchor + preimage)
+        out.push(3u8); // 1 (v3: includes payer-only WOTS+ Merkle checkpoint binding cumulative_paid)
         out.extend_from_slice(&self.channel_id.to_le_bytes()); // 8
         out.extend_from_slice(&self.cheater_addr); // 32
         out.extend_from_slice(&self.stale_seq.to_le_bytes()); // 8
@@ -435,15 +849,17 @@ impl ChannelDisputeProof {
         out.extend_from_slice(&self.revealed_newer_pad.to_le_bytes()); // 16
         out.extend_from_slice(&self.payer_hash_anchor); // 32
         out.extend_from_slice(&self.newer_payer_preimage); // 32
-        debug_assert_eq!(out.len(), 205);
+        self.newer_checkpoint.encode_into(&mut out); // 746
+        debug_assert_eq!(out.len(), Self::COMPACT_BYTES_V3);
         debug_assert!(out.len() <= CHANNEL_DISPUTE_PROOF_MAX_BYTES);
         out
     }
 
     pub fn from_compact_fraud_bytes(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() != 205 || &bytes[0..4] != b"CHDP" || bytes[4] != 2 {
+        if bytes.len() != Self::COMPACT_BYTES_V3 || &bytes[0..4] != b"CHDP" || bytes[4] != 3 {
             return None;
         }
+        let newer_checkpoint = StreamAmountCheckpoint::decode_from(&bytes[205..])?;
         Some(Self {
             channel_id: u64::from_le_bytes(bytes[5..13].try_into().ok()?),
             cheater_addr: bytes[13..45].try_into().ok()?,
@@ -457,12 +873,17 @@ impl ChannelDisputeProof {
             revealed_newer_pad: u128::from_le_bytes(bytes[125..141].try_into().ok()?),
             payer_hash_anchor: bytes[141..173].try_into().ok()?,
             newer_payer_preimage: bytes[173..205].try_into().ok()?,
+            newer_checkpoint,
         })
     }
 
     /// Statelessly verify that `newer_seq > stale_seq`, `newer_tag` is a genuine Pure-IT CW MAC
-    /// under `(revealed_r, revealed_newer_pad)`, AND `H^{newer_seq}(newer_payer_preimage) ==
-    /// payer_hash_anchor` (non-repudiable payer-only credential preventing malicious payee forgery!).
+    /// under `(expected_r, expected_pad_for_newer)`, AND `newer_checkpoint` + `newer_payer_preimage`
+    /// cryptographically bind BOTH `newer_seq` AND `newer_cumulative` to the payer's on-chain
+    /// `expected_payer_anchor` (closing C-03 & H-06).
+    ///
+    /// IMPORTANT: L1 callers MUST supply `expected_payer_anchor` from registered on-chain channel
+    /// open state, NOT from untrusted fields of `self`.
     pub fn verify_dispute(
         &self,
         expected_r: u128,
@@ -472,7 +893,7 @@ impl ChannelDisputeProof {
         if self.stale_seq == 0
             || self.newer_seq <= self.stale_seq
             || self.newer_cumulative < self.stale_cumulative
-            || self.newer_seq > MAX_HASHCHAIN_VERIFY_DELTA
+            || self.newer_seq > MAX_HASHCHAIN_STEPS as u64
         {
             return false;
         }
@@ -495,17 +916,19 @@ impl ChannelDisputeProof {
         if !ct_eq_u128(expected_tag, self.newer_tag) {
             return false;
         }
-        // Non-repudiable asymmetric hashchain verification: only the payer could have produced
-        // `newer_payer_preimage` such that `H^{newer_seq}(preimage) == payer_hash_anchor`!
-        let mut cur = self.newer_payer_preimage;
-        for _ in 0..self.newer_seq {
-            cur = HashchainStream::step_hash(self.channel_id, &cur);
-        }
-        ct_eq_32(&cur, expected_payer_anchor)
+        // C-03 & H-06: Verify payer-only WOTS+ Merkle checkpoint binding `newer_cumulative` AND
+        // bounded hashchain reachability from `newer_payer_preimage` to `checkpoint_tip`!
+        self.newer_checkpoint.verify_tick_non_repudiable(
+            self.channel_id,
+            self.newer_seq,
+            self.newer_cumulative,
+            &self.newer_payer_preimage,
+            expected_payer_anchor,
+        )
     }
 }
 
-/// Stateful Pure-IT + Non-Repudiable Hashchain AGI Streaming Payment Channel.
+/// Stateful Pure-IT + Non-Repudiable WOTS+-Checkpointed AGI Streaming Payment Channel.
 pub struct ItStreamChannel {
     pub channel_id: u64,
     pub delegation: SessionDelegationHeader,
@@ -513,15 +936,22 @@ pub struct ItStreamChannel {
     pub payee_addr: [u8; 32],
     pub deposit: u64,
     pub cheater_bond: u64,
+    /// On-chain payer commitment binding BOTH the reverse hashchain anchor AND the payer's
+    /// 128-bit WOTS+ Merkle checkpoint root (`VRNM_CH_ANCHOR_V3`).
     pub payer_hash_anchor: [u8; 32],
+    seq_hash_anchor: [u8; 32],
     cw_r: u128,
     cw_r_8x: SpdzField8x,
     /// Payer's strictly single-use emit pad tape (each slot volatile-zeroized on `emit_tick`).
     payer_emit_pads: ZeroizeU128Vec,
     /// Payee's strictly single-use verify pad tape (each slot volatile-zeroized on `accept_tick`).
     payee_verify_pads: ZeroizeU128Vec,
-    /// Payer-only reverse SHA3-256 preimage chain (`chain[0] = secret seed`, `chain[cap] = anchor`).
+    /// Payer-only reverse SHA3-256 preimage chain (`chain[0] = secret seed`, `chain[cap] = seq_anchor`).
     payer_chain: Vec<[u8; 32]>,
+    /// Payer-only 128-bit WOTS+ Merkle tree signing amount/rate checkpoints non-repudiably (C-03).
+    payer_ots: StreamPayerOtsTree,
+    active_emit_checkpoint: Option<StreamAmountCheckpoint>,
+    last_verified_checkpoint: Option<StreamAmountCheckpoint>,
     last_emitted_seq: u64,
     last_emitted_cumulative: u64,
     last_seq: u64,
@@ -567,9 +997,8 @@ impl ItStreamChannel {
     }
 
     /// Open a new streaming channel with `tape_capacity` cryptographically expanded single-use
-    /// `SHAKE256` OTP pads AND a payer-only non-repudiable `SHA3-256` hashchain commitment (C-24).
-    ///
-    /// Enforces `(delegation.allowed_lane & CAP_DOMAIN_STREAM_CHANNEL) != 0` and checked payout bounds.
+    /// `SHAKE256` OTP pads AND a payer-only non-repudiable WOTS+ Merkle + hashchain commitment
+    /// (closing C-03, H-06, L-09).
     pub fn open(
         channel_id: u64,
         delegation: SessionDelegationHeader,
@@ -579,11 +1008,17 @@ impl ItStreamChannel {
         cheater_bond: u64,
         tape_capacity: usize,
     ) -> Result<Self, ChannelError> {
+        // L-09: Reject out-of-range `tape_capacity` explicitly instead of silently clamping.
+        if tape_capacity == 0 || tape_capacity > MAX_HASHCHAIN_STEPS {
+            return Err(ChannelError::InvalidParameters(
+                "tape_capacity must be in 1..=MAX_HASHCHAIN_STEPS",
+            ));
+        }
         let pads = Self::generate_shake256_otp_pads(
             channel_id,
             &payer_addr,
             &payee_addr,
-            tape_capacity.min(MAX_HASHCHAIN_STEPS),
+            tape_capacity,
         );
         Self::open_with_pre_shared_pads(
             channel_id,
@@ -596,8 +1031,38 @@ impl ItStreamChannel {
         )
     }
 
+    /// Open a channel while enforcing `delegation.epoch_start <= current_epoch <= delegation.epoch_end` (L-09).
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_at_epoch(
+        channel_id: u64,
+        delegation: SessionDelegationHeader,
+        current_epoch: u64,
+        payer_addr: [u8; 32],
+        payee_addr: [u8; 32],
+        deposit: u64,
+        cheater_bond: u64,
+        tape_capacity: usize,
+    ) -> Result<Self, ChannelError> {
+        if current_epoch < delegation.epoch_start || current_epoch > delegation.epoch_end {
+            return Err(ChannelError::EpochOutOfRange {
+                current: current_epoch,
+                start: delegation.epoch_start,
+                end: delegation.epoch_end,
+            });
+        }
+        Self::open(
+            channel_id,
+            delegation,
+            payer_addr,
+            payee_addr,
+            deposit,
+            cheater_bond,
+            tape_capacity,
+        )
+    }
+
     /// Open a Pure-IT (`P = NP`-proof) channel using caller-supplied pre-shared true QRNG/OS OTP
-    /// pads (plus payer-only hashchain commitment for non-repudiable L1 dispute slashing).
+    /// pads plus payer-only WOTS+ Merkle checkpoint tree & reverse hashchain commitment.
     pub fn open_with_pre_shared_pads(
         channel_id: u64,
         delegation: SessionDelegationHeader,
@@ -615,6 +1080,12 @@ impl ItStreamChannel {
         {
             return Err(ChannelError::InvalidParameters(
                 "deposit must be in 1..=delegation.max_spend_cap and tape_capacity in 1..=MAX_HASHCHAIN_STEPS",
+            ));
+        }
+        // L-09: Reject malformed inverted epoch window.
+        if delegation.epoch_start > delegation.epoch_end {
+            return Err(ChannelError::InvalidParameters(
+                "delegation.epoch_start must be <= delegation.epoch_end",
             ));
         }
         if (delegation.allowed_lane & CAP_DOMAIN_STREAM_CHANNEL) == 0 {
@@ -637,7 +1108,7 @@ impl ItStreamChannel {
 
         let payee_pads = ZeroizeU128Vec::new(pre_shared_pads.to_vec());
 
-        // Build payer-only reverse SHA3-256 hashchain for non-repudiable L1 dispute slashing.
+        // Build payer-only reverse SHA3-256 hashchain and 128-bit WOTS+ checkpoint tree (C-03).
         let mut chain_seed = [0u8; 32];
         fill_os_random(&mut chain_seed);
         let mut payer_chain = Vec::with_capacity(tape_capacity + 1);
@@ -647,7 +1118,10 @@ impl ItStreamChannel {
             let prev = *payer_chain.last().unwrap();
             payer_chain.push(HashchainStream::step_hash(channel_id, &prev));
         }
-        let payer_hash_anchor = *payer_chain.last().unwrap();
+        let seq_hash_anchor = *payer_chain.last().unwrap();
+        let payer_ots = StreamPayerOtsTree::generate(channel_id);
+        let payer_hash_anchor =
+            stream_anchor_from_parts(channel_id, &seq_hash_anchor, &payer_ots.root());
 
         Ok(Self {
             channel_id,
@@ -657,16 +1131,20 @@ impl ItStreamChannel {
             deposit,
             cheater_bond,
             payer_hash_anchor,
+            seq_hash_anchor,
             cw_r,
             cw_r_8x,
             payer_emit_pads: pre_shared_pads,
             payee_verify_pads: payee_pads,
             payer_chain,
+            payer_ots,
+            active_emit_checkpoint: None,
+            last_verified_checkpoint: None,
             last_emitted_seq: 0,
             last_emitted_cumulative: 0,
             last_seq: 0,
             cumulative_paid: 0,
-            last_verified_tip: payer_hash_anchor,
+            last_verified_tip: seq_hash_anchor,
             last_accepted_pad: 0,
             last_tick: None,
             closed: false,
@@ -693,9 +1171,27 @@ impl ItStreamChannel {
         self.cw_r
     }
 
+    /// Emit a single sub-microsecond Pure-IT + non-repudiable payment tick while enforcing epoch bounds (L-09).
+    pub fn emit_tick_at_epoch(
+        &mut self,
+        current_epoch: u64,
+        next_seq: u64,
+        new_cumulative: u64,
+    ) -> Result<ItCwTick, ChannelError> {
+        if current_epoch < self.delegation.epoch_start || current_epoch > self.delegation.epoch_end {
+            return Err(ChannelError::EpochOutOfRange {
+                current: current_epoch,
+                start: self.delegation.epoch_start,
+                end: self.delegation.epoch_end,
+            });
+        }
+        self.emit_tick(next_seq, new_cumulative)
+    }
+
     /// Emit a single sub-microsecond Pure-IT + non-repudiable payment tick, strictly enforcing
-    /// monotonic `(next_seq, new_cumulative)` and IMMEDIATELY burning/zeroizing the single-use
-    /// OTP pad and hashchain preimage so two-time pad reuse is impossible (C-24)!
+    /// monotonic `(next_seq, new_cumulative)`, binding `new_cumulative` under a payer-only WOTS+
+    /// Merkle checkpoint (closing C-03 & H-06), and IMMEDIATELY burning/zeroizing the single-use
+    /// OTP pad and hashchain preimage so two-time pad reuse is impossible!
     #[inline]
     pub fn emit_tick(
         &mut self,
@@ -729,14 +1225,46 @@ impl ItStreamChannel {
                 deposit: self.deposit,
             });
         }
-        let idx = (next_seq - 1) as usize;
-        let s_seq = self.payer_emit_pads[idx];
-        // C-24: Burn and volatile-zeroize the emitted pad slot immediately!
-        zeroize_u128(&mut self.payer_emit_pads[idx]);
 
         let cap = self.payer_emit_pads.len();
         let chain_idx = cap - (next_seq as usize);
         let payer_preimage = self.payer_chain[chain_idx];
+
+        // C-03 & H-06: Reuse active WOTS+ checkpoint if `new_cumulative` matches its exact
+        // linear payout schedule within `STREAM_CHECKPOINT_INTERVAL`; otherwise sign a fresh
+        // payer-only WOTS+ Merkle checkpoint binding `(next_seq, new_cumulative, unit_amount,
+        // payer_preimage)` BEFORE burning the pad slot!
+        let checkpoint = match self.active_emit_checkpoint {
+            Some(cp)
+                if next_seq.saturating_sub(cp.checkpoint_seq) < STREAM_CHECKPOINT_INTERVAL
+                    && cp.matches_payout(next_seq, new_cumulative) =>
+            {
+                cp
+            }
+            _ => {
+                let step_delta = next_seq - self.last_emitted_seq;
+                let paid_delta = new_cumulative - self.last_emitted_cumulative;
+                let unit_amount = if step_delta > 0 && paid_delta % step_delta == 0 {
+                    paid_delta / step_delta
+                } else {
+                    0
+                };
+                let cp = self.payer_ots.sign_checkpoint(
+                    next_seq,
+                    new_cumulative,
+                    unit_amount,
+                    payer_preimage,
+                    self.seq_hash_anchor,
+                )?;
+                self.active_emit_checkpoint = Some(cp);
+                cp
+            }
+        };
+
+        let idx = (next_seq - 1) as usize;
+        let s_seq = self.payer_emit_pads[idx];
+        // C-24: Burn and volatile-zeroize the emitted pad slot and chain preimage immediately!
+        zeroize_u128(&mut self.payer_emit_pads[idx]);
         zeroize_slice(&mut self.payer_chain[chain_idx]);
 
         self.last_emitted_seq = next_seq;
@@ -750,11 +1278,28 @@ impl ItStreamChannel {
             cumulative_paid: new_cumulative,
             cw_tag,
             payer_preimage,
+            checkpoint,
         })
     }
 
-    /// Receive and verify a single Pure-IT + non-repudiable hashchain tick in `< 1 us`, updating
-    /// channel state atomically and burning the payee's single-use verify pad slot.
+    /// Receive and verify a tick while enforcing `delegation.epoch_start..=delegation.epoch_end` (L-09).
+    pub fn accept_tick_at_epoch(
+        &mut self,
+        current_epoch: u64,
+        tick: ItCwTick,
+    ) -> Result<(), ChannelError> {
+        if current_epoch < self.delegation.epoch_start || current_epoch > self.delegation.epoch_end {
+            return Err(ChannelError::EpochOutOfRange {
+                current: current_epoch,
+                start: self.delegation.epoch_start,
+                end: self.delegation.epoch_end,
+            });
+        }
+        self.accept_tick(tick)
+    }
+
+    /// Receive and verify a single Pure-IT + non-repudiable WOTS+-checkpointed hashchain tick,
+    /// updating channel state atomically and burning the payee's single-use verify pad slot.
     #[inline]
     pub fn accept_tick(&mut self, tick: ItCwTick) -> Result<(), ChannelError> {
         if self.closed {
@@ -793,6 +1338,32 @@ impl ItStreamChannel {
             return Err(ChannelError::InvalidMacTag);
         }
 
+        // C-03: Verify that `tick.cumulative_paid` is non-repudiably bound by the payer's
+        // WOTS+ Merkle checkpoint (fast-path cached when checkpoint is unchanged).
+        if !tick.checkpoint.matches_payout(tick.seq, tick.cumulative_paid) {
+            return Err(ChannelError::InvalidAmountCheckpoint);
+        }
+        let cp_already_verified = self
+            .last_verified_checkpoint
+            .is_some_and(|prev| prev == tick.checkpoint);
+        if !cp_already_verified {
+            if !tick
+                .checkpoint
+                .verify_anchor(self.channel_id, &self.payer_hash_anchor)
+            {
+                return Err(ChannelError::InvalidAmountCheckpoint);
+            }
+            // Verify `tick.payer_preimage` reaches `tick.checkpoint.checkpoint_tip`.
+            let cp_delta = tick.seq - tick.checkpoint.checkpoint_seq;
+            let mut cur_cp = tick.payer_preimage;
+            for _ in 0..cp_delta {
+                cur_cp = HashchainStream::step_hash(self.channel_id, &cur_cp);
+            }
+            if !ct_eq_32(&cur_cp, &tick.checkpoint.checkpoint_tip) {
+                return Err(ChannelError::InvalidHashchainPreimage);
+            }
+        }
+
         // Verify payer-only non-repudiable hashchain preimage incrementally (O(delta) SHA3-256).
         let delta = tick.seq - self.last_seq;
         if delta > MAX_HASHCHAIN_VERIFY_DELTA {
@@ -814,6 +1385,7 @@ impl ItStreamChannel {
         zeroize_u128(&mut self.payee_verify_pads[idx]);
         self.last_accepted_pad = s_seq;
         self.last_verified_tip = tick.payer_preimage;
+        self.last_verified_checkpoint = Some(tick.checkpoint);
         self.last_seq = tick.seq;
         self.cumulative_paid = tick.cumulative_paid;
         self.last_tick = Some(tick);
@@ -837,9 +1409,10 @@ impl ItStreamChannel {
         })
     }
 
-    /// Generate a compact `<= 256 B` [`ChannelDisputeProof`] if the payer attempts to settle a
-    /// stale older state `stale_tick`, authenticating BOTH `stale_tick` AND `newer` against the
-    /// payer-only hashchain anchor before slashing 100% of deposit + bond (C-24).
+    /// Generate a compact `<= 1,024 B` [`ChannelDisputeProof`] if the payer attempts to settle a
+    /// stale older state `stale_tick`, authenticating BOTH `stale_tick` AND `newer` via their
+    /// payer-only WOTS+ checkpoints and bounded reverse hashchain steps (works past `seq = 65,536`,
+    /// closing C-03 & H-06).
     pub fn contest_stale_close(
         &mut self,
         stale_tick: ItCwTick,
@@ -854,17 +1427,18 @@ impl ItStreamChannel {
             || stale_tick.seq == 0
             || stale_tick.seq >= newer.seq
             || stale_tick.cumulative_paid > newer.cumulative_paid
-            || stale_tick.seq > MAX_HASHCHAIN_VERIFY_DELTA
         {
             return Err(ChannelError::NotAStaleDispute);
         }
-        // C-24: Authenticate `stale_tick` via the payer-only hashchain anchor so fabricated
-        // unauthenticated `stale_tick` values can never trigger a dispute!
-        let mut cur_stale = stale_tick.payer_preimage;
-        for _ in 0..stale_tick.seq {
-            cur_stale = HashchainStream::step_hash(self.channel_id, &cur_stale);
-        }
-        if !ct_eq_32(&cur_stale, &self.payer_hash_anchor) {
+        // C-03 & H-06: Authenticate `stale_tick` via its payer-only WOTS+ checkpoint + bounded
+        // hashchain reachability to `checkpoint_tip` (never breaks past `seq = 65,536`!).
+        if !stale_tick.checkpoint.verify_tick_non_repudiable(
+            self.channel_id,
+            stale_tick.seq,
+            stale_tick.cumulative_paid,
+            &stale_tick.payer_preimage,
+            &self.payer_hash_anchor,
+        ) {
             return Err(ChannelError::InvalidHashchainPreimage);
         }
 
@@ -882,6 +1456,7 @@ impl ItStreamChannel {
             revealed_newer_pad: pad_newer,
             payer_hash_anchor: self.payer_hash_anchor,
             newer_payer_preimage: newer.payer_preimage,
+            newer_checkpoint: newer.checkpoint,
         };
         if !proof.verify_dispute(self.cw_r, pad_newer, &self.payer_hash_anchor) {
             return Err(ChannelError::InvalidMacTag);
@@ -916,43 +1491,45 @@ impl Drop for ItStreamChannel {
     }
 }
 
-/// Measure real SIMD L2 streaming micro-settlement throughput across `num_threads` threads
-/// (for `vrnm bench --hyper` integration — 100% real AVX-512IFMA Carter-Wegman MAC verification
-/// on every single tick, zero skipped verification!).
+/// Measure HONEST end-to-end L2 streaming micro-settlement throughput across `num_threads`
+/// independent channels: every timed tick executes real `SHAKE256` pad expansion, real
+/// Carter-Wegman MAC computation & verification, real `SHA3-256` reverse hashchain verification,
+/// real WOTS+ checkpoint validation, and real monotonic state updates (closing the benchmark
+/// integrity finding: never repeats the same 8 ticks in-register!).
 pub fn benchmark_l2_stream_ticks_per_sec(num_threads: usize, ticks_per_thread: usize) -> f64 {
     let threads = num_threads.max(1);
-    let batches = (ticks_per_thread / 8).max(1);
-    let r_8x = SpdzField8x::splat(random_nonzero_field_elem());
-    let ch_8x = SpdzField8x::splat(0xCAFE_BABEu128);
-    let seq_8x = SpdzField8x::from_u128x8(&[1, 2, 3, 4, 5, 6, 7, 8]);
-    let cum_8x = SpdzField8x::from_u128x8(&[10, 20, 30, 40, 50, 60, 70, 80]);
-    let pads = SpdzField8x::from_u128x8(&[11, 22, 33, 44, 55, 66, 77, 88]);
-    let sample = ChannelTickBatch::create_8x(
-        0xCAFE_BABE,
-        &r_8x,
-        [1, 2, 3, 4, 5, 6, 7, 8],
-        [10, 20, 30, 40, 50, 60, 70, 80],
-        &pads,
-    );
-    let tags = sample.tags;
+    let ticks = ticks_per_thread.clamp(1, 20_000);
+    let deleg = SessionDelegationHeader {
+        chain_id: 31337,
+        shard_id: 0,
+        epoch_start: 1,
+        epoch_end: 100,
+        max_spend_cap: (ticks as u64).saturating_mul(100).max(1_000_000),
+        allowed_lane: CAP_DOMAIN_STREAM_CHANNEL,
+        session_key_root: [0x55u8; 32],
+    };
 
     let t0 = std::time::Instant::now();
     let mut handles = Vec::with_capacity(threads);
-    for _ in 0..threads {
+    for tid in 0..threads {
+        let d = deleg;
         handles.push(std::thread::spawn(move || -> u64 {
+            let mut ch = ItStreamChannel::open(
+                1_000 + tid as u64,
+                d,
+                [0x11u8; 32],
+                [0x22u8; 32],
+                d.max_spend_cap,
+                100_000,
+                ticks,
+            )
+            .expect("open bench channel");
             let mut ok_count = 0u64;
-            let mut s = seq_8x;
-            for _ in 0..batches {
-                let valid = ChannelTickBatch::verify_prepacked_8x(
-                    core::hint::black_box(&ch_8x),
-                    core::hint::black_box(&r_8x),
-                    core::hint::black_box(&s),
-                    core::hint::black_box(&cum_8x),
-                    core::hint::black_box(&pads),
-                    core::hint::black_box(&tags),
-                );
-                ok_count += u64::from(valid) * 8;
-                s = core::hint::black_box(s);
+            for seq in 1..=(ticks as u64) {
+                let tk = ch.emit_tick(seq, seq * 10).expect("emit bench tick");
+                ch.accept_tick(core::hint::black_box(tk))
+                    .expect("accept bench tick");
+                ok_count += 1;
             }
             ok_count
         }));
@@ -1075,10 +1652,11 @@ mod tests {
             Err(ChannelError::InvalidHashchainPreimage)
         );
 
-        // Quick L2 multi-core SIMD micro-settlement throughput measurement.
-        let tps = benchmark_l2_stream_ticks_per_sec(4, 200_000);
-        eprintln!("[it_stream_channel] 4-thread L2 AVX-512IFMA ticks/sec: {:.2}M", tps / 1e6);
-        assert!(tps > 1_000_000.0);
+        // Quick honest end-to-end L2 streaming throughput measurement (real SHAKE256 + WOTS+ +
+        // SHA3-256 hashchain + CW-MAC + state updates on every tick!).
+        let tps = benchmark_l2_stream_ticks_per_sec(4, 2_000);
+        eprintln!("[it_stream_channel] 4-thread honest end-to-end ticks/sec: {:.2}k", tps / 1e3);
+        assert!(tps > 1_000.0);
     }
 
     #[test]
@@ -1089,6 +1667,15 @@ mod tests {
         assert!(matches!(
             ItStreamChannel::open(1, wrong_lane, [1; 32], [2; 32], 1_000, 500, 16),
             Err(ChannelError::InvalidParameters(_))
+        ));
+        // L-09 regression: out-of-range tape_capacity and out-of-range epoch MUST fail!
+        assert!(matches!(
+            ItStreamChannel::open(1, sample_header(), [1; 32], [2; 32], 1_000, 500, MAX_HASHCHAIN_STEPS + 1),
+            Err(ChannelError::InvalidParameters(_))
+        ));
+        assert!(matches!(
+            ItStreamChannel::open_at_epoch(1, sample_header(), 101, [1; 32], [2; 32], 1_000, 500, 16),
+            Err(ChannelError::EpochOutOfRange { .. })
         ));
 
         let mut ch = ItStreamChannel::open(
@@ -1108,10 +1695,48 @@ mod tests {
             ch.emit_tick(1, 200),
             Err(ChannelError::NonMonotonicSequence { expected_gt: 1, got: 1 })
         ));
+
+        // C-03 exploit regression: malicious payee holding symmetric `(cw_r, pad_1)` AND honest
+        // `tk1` (`seq=1, cumulative=100`) attempts to inflate `cumulative_paid = 10_000` (100%
+        // of deposit) and recompute a valid symmetric `cw_tag`! MUST be rejected by BOTH
+        // `accept_tick` AND `ChannelDisputeProof::verify_dispute`!
+        let pad1 = ch.payee_verify_pads[0];
+        let mut inflated_tk1 = tk1;
+        inflated_tk1.cumulative_paid = 10_000;
+        inflated_tk1.cw_tag = ItCwTick::compute_tag(ch.cw_r, pad1, 88, 1, 10_000);
+        assert_eq!(
+            ch.accept_tick(inflated_tk1),
+            Err(ChannelError::InvalidAmountCheckpoint),
+            "C-03 regression: malicious payee MUST NOT forge inflated cumulative_paid on accept_tick"
+        );
         ch.accept_tick(tk1).unwrap();
 
         let tk2 = ch.emit_tick(2, 300).unwrap();
+        let pad2 = ch.payee_verify_pads[1];
         ch.accept_tick(tk2).unwrap();
+
+        // C-03 dispute forgery regression: payee inflates `newer_cumulative = 10_000` with valid CW-MAC
+        // on `seq = 2` using genuine `tk2.payer_preimage` -> MUST fail `verify_dispute`!
+        let inflated_tag2 = ItCwTick::compute_tag(ch.cw_r, pad2, 88, 2, 10_000);
+        let inflated_dispute = ChannelDisputeProof {
+            channel_id: 88,
+            cheater_addr: ch.payer_addr,
+            stale_seq: 1,
+            stale_cumulative: 100,
+            stale_tag: tk1.cw_tag,
+            newer_seq: 2,
+            newer_cumulative: 10_000,
+            newer_tag: inflated_tag2,
+            revealed_r: ch.cw_r,
+            revealed_newer_pad: pad2,
+            payer_hash_anchor: ch.payer_hash_anchor,
+            newer_payer_preimage: tk2.payer_preimage,
+            newer_checkpoint: tk2.checkpoint,
+        };
+        assert!(
+            !inflated_dispute.verify_dispute(ch.cw_r, pad2, &ch.payer_hash_anchor),
+            "C-03 regression: malicious payee MUST NOT forge inflated cumulative_paid in dispute"
+        );
 
         // C-24 #4: Malicious payee knowing symmetric `(cw_r, pad)` CANNOT forge a dispute for an
         // unemitted seq=5 without the payer's private reverse hashchain preimage!
@@ -1130,6 +1755,7 @@ mod tests {
             revealed_newer_pad: forged_pad,
             payer_hash_anchor: ch.payer_hash_anchor,
             newer_payer_preimage: [0xDE; 32], // payee cannot invert SHA3-256!
+            newer_checkpoint: tk2.checkpoint,
         };
         assert!(
             !forged_proof.verify_dispute(ch.cw_r, forged_pad, &ch.payer_hash_anchor),
@@ -1147,6 +1773,36 @@ mod tests {
         // C-24 #4: Once closed cooperatively, contest_stale_close MUST fail with ChannelClosed!
         let _settled = ch.cooperative_close().unwrap();
         assert_eq!(ch.contest_stale_close(tk1), Err(ChannelError::ChannelClosed));
+
+        // H-06 regression: Stale-close disputes MUST keep working past `seq = 65,536`!
+        let mut long_ch = ItStreamChannel::open(
+            99,
+            sample_header(),
+            [0x11; 32],
+            [0x22; 32],
+            1_000_000,
+            500_000,
+            70_000,
+        )
+        .unwrap();
+        let mut stale_long = None;
+        for seq in 1..=66_000u64 {
+            let tk = long_ch.emit_tick(seq, seq * 10).unwrap();
+            long_ch.accept_tick(tk).unwrap();
+            if seq == 1 {
+                stale_long = Some(tk);
+            }
+        }
+        let (long_proof, long_settle) = long_ch
+            .contest_stale_close(stale_long.unwrap())
+            .expect("H-06 regression: dispute past seq=65,536 MUST succeed");
+        assert!(long_settle.slashed_cheater);
+        assert_eq!(long_proof.newer_seq, 66_000);
+        assert!(long_proof.verify_dispute(
+            long_proof.revealed_r,
+            long_proof.revealed_newer_pad,
+            &long_ch.payer_hash_anchor
+        ));
 
         // H-21: HashchainStream::new rejects overflow/huge max_steps; verify_tick_incremental
         // rejects unbounded delta (e.g., u64::MAX) immediately in O(1) without hanging!

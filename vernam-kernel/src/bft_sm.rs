@@ -14,6 +14,27 @@ pub struct BftParams {
     pub threshold: usize,
 }
 
+impl BftParams {
+    /// Validate that `(committee_size, max_faults, threshold)` satisfies all BFT safety and
+    /// quorum-intersection invariants (`N >= 4`, `N >= 3f + 1`, `t >= 2f + 1`, `t > N / 2`,
+    /// `t <= N - f`, `2t >= N + f + 1`) (closing L-04).
+    pub const fn is_valid(&self) -> bool {
+        if self.committee_size < MIN_BFT_COMMITTEE_SIZE {
+            return false;
+        }
+        let n = self.committee_size as u128;
+        let f = self.max_faults as u128;
+        let t = self.threshold as u128;
+        if n < 3 * f + 1 {
+            return false;
+        }
+        if t < 2 * f + 1 || t <= n / 2 || t > n - f {
+            return false;
+        }
+        2 * t >= n + f + 1
+    }
+}
+
 /// Errors produced by the deterministic BFT state machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BftSmError {
@@ -51,6 +72,9 @@ pub const fn compute_bft_params(committee_size: usize) -> Result<BftParams, BftS
 /// Verify that two quorums of sizes `q1` and `q2` within `params` must intersect in at least
 /// `f + 1` validators (guaranteeing at least 1 honest overlapping validator).
 pub const fn quorums_intersect_honestly(params: BftParams, q1: usize, q2: usize) -> bool {
+    if !params.is_valid() {
+        return false;
+    }
     if q1 < params.threshold
         || q2 < params.threshold
         || q1 > params.committee_size
@@ -119,6 +143,9 @@ impl LockState {
         vote_count: usize,
         params: BftParams,
     ) -> Result<(), BftSmError> {
+        if !params.is_valid() {
+            return Err(BftSmError::InvalidCommitteeSize);
+        }
         if vote_count < params.threshold || vote_count > params.committee_size {
             return Err(BftSmError::QuorumNotMet);
         }
@@ -155,6 +182,9 @@ impl LockState {
         vote_count: usize,
         params: BftParams,
     ) -> Result<(), BftSmError> {
+        if !params.is_valid() {
+            return Err(BftSmError::InvalidCommitteeSize);
+        }
         if vote_count < params.threshold || vote_count > params.committee_size {
             return Err(BftSmError::QuorumNotMet);
         }
