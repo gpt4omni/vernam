@@ -1,0 +1,320 @@
+import VernamKernel.Constants
+import VernamKernel.Field127
+import VernamKernel.SupplyTurnstile
+import VernamKernel.SpdzMac
+import VernamKernel.BftBgw
+import VernamKernel.CertifiedRandomness
+import VernamKernel.CommitGate
+
+/-!
+# VernamKernel.Conformance
+
+Deterministic executable conformance vector generator emitting canonical JSON
+covering `Field127`, `IFMA`, `SupplyTurnstile`, `SpdzMac`, `BftBgw`,
+`CertifiedRandomness`, and `CommitGate`/`OtsWindow` for lockstep Lean <-> Rust
+bit-exact parity testing.
+-/
+
+namespace VernamKernel.Conformance
+
+open VernamKernel
+open VernamKernel.Field127
+open VernamKernel.SupplyTurnstile
+open VernamKernel.SpdzMac
+open VernamKernel.BftBgw
+open VernamKernel.CertifiedRandomness
+open VernamKernel.CommitGate
+
+/-- Deterministic 64-bit LCG step (Knuth/MMIX constants, pure Nat). -/
+def nextRand64 (state : Nat) : Nat :=
+  (state * 6364136223846793005 + 1442695040888963407) % (2 ^ 64)
+
+/-- Generate a deterministic 128-bit value from PRNG state. -/
+def nextRand128 (state : Nat) : Nat × Nat :=
+  let s1 := nextRand64 state
+  let s2 := nextRand64 s1
+  (s1 * (2 ^ 64) + s2, s2)
+
+private def jsonStr (s : String) : String :=
+  "\"" ++ s ++ "\""
+
+private def jsonNatStr (n : Nat) : String :=
+  "\"" ++ toString n ++ "\""
+
+private def jsonOptNat : Option Nat → String
+  | none => "null"
+  | some v => jsonNatStr v
+
+private def jsonBool (b : Bool) : String :=
+  if b then "true" else "false"
+
+private def joinComma (xs : List String) : String :=
+  String.intercalate "," xs
+
+/-- Generate `count` Field127 + IFMA vectors (starting with mandatory edge cases). -/
+def genFieldAndIfmaVectors (count seed : Nat) : List String × List String × Nat :=
+  let boundaries : List (Nat × Nat) :=
+    [ (0, 0),
+      (PRIME_P, 0),
+      (PRIME_P - 1, PRIME_P - 1),
+      (PRIME_P - 1, 2),
+      (2 ^ 64, 2 ^ 63),
+      (2 ^ 128 - 1, 2 ^ 128 - 1),
+      (1, PRIME_P - 1),
+      (43, PRIME_P - 2) ]
+  let mkFieldVec (a b : Nat) : String :=
+    let ra := reduceRaw a
+    let rb := reduceRaw b
+    let sum := addModRaw a b
+    let diff := subModRaw a b
+    let prod := mulModRaw a b
+    let powVal := powModRaw a (b % 17)
+    let invVal := invModRaw a
+    "{" ++
+      "\"a\":" ++ jsonNatStr a ++ "," ++
+      "\"b\":" ++ jsonNatStr b ++ "," ++
+      "\"reduce_a\":" ++ jsonNatStr ra ++ "," ++
+      "\"reduce_b\":" ++ jsonNatStr rb ++ "," ++
+      "\"add\":" ++ jsonNatStr sum ++ "," ++
+      "\"sub\":" ++ jsonNatStr diff ++ "," ++
+      "\"mul\":" ++ jsonNatStr prod ++ "," ++
+      "\"pow_exp\":" ++ toString (b % 17) ++ "," ++
+      "\"pow\":" ++ jsonNatStr powVal ++ "," ++
+      "\"inv\":" ++ jsonOptNat invVal ++
+    "}"
+  let mkIfmaVec (a b : Nat) : String :=
+    let la := toLimbs a
+    let lb := toLimbs b
+    let out := ifmaMulModel la lb
+    let unpacked := fromLimbs out
+    "{" ++
+      "\"a\":" ++ jsonNatStr a ++ "," ++
+      "\"b\":" ++ jsonNatStr b ++ "," ++
+      "\"out_l0\":" ++ jsonNatStr out.l0 ++ "," ++
+      "\"out_l1\":" ++ jsonNatStr out.l1 ++ "," ++
+      "\"out_l2\":" ++ jsonNatStr out.l2 ++ "," ++
+      "\"unpacked\":" ++ jsonNatStr unpacked ++
+    "}"
+  let rec loop (rem st : Nat) (accF accI : List String) : List String × List String × Nat :=
+    match rem with
+    | 0 => (accF.reverse, accI.reverse, st)
+    | n + 1 =>
+      let (a, st1) := nextRand128 st
+      let (b, st2) := nextRand128 st1
+      loop n st2 (mkFieldVec a b :: accF) (mkIfmaVec a b :: accI)
+  let initF := boundaries.map (fun (a, b) => mkFieldVec a b)
+  let initI := boundaries.map (fun (a, b) => mkIfmaVec a b)
+  let extra := if count > boundaries.length then count - boundaries.length else 0
+  let (restF, restI, st') := loop extra seed [] []
+  (initF ++ restF, initI ++ restI, st')
+
+/-- Generate SupplyTurnstile conformance vectors. -/
+def genSupplyVectors (count seed : Nat) : List String × Nat :=
+  let boundaryEpochs : List (Nat × Nat) :=
+    [ (0, 0), (1, 100), (1000, 10000), (10000, 999999),
+      (75450, 100000000), (75451, 5000000000), (79999, 123456789),
+      (80000, 1000000000), (80001, 2100000000000000), (210000, 7777777) ]
+  let mkVec (ep fee : Nat) : String :=
+    let rew := smoothEpochReward ep
+    let cap := maxCumulativeSupplyAtEpoch ep
+    let (burned, valShare) := splitFeeBurn fee
+    "{" ++
+      "\"epoch\":" ++ toString ep ++ "," ++
+      "\"reward\":" ++ toString rew ++ "," ++
+      "\"max_supply_cap\":" ++ toString cap ++ "," ++
+      "\"fee\":" ++ toString fee ++ "," ++
+      "\"fee_burned\":" ++ toString burned ++ "," ++
+      "\"fee_validator\":" ++ toString valShare ++
+    "}"
+  let rec loop (rem st : Nat) (acc : List String) : List String × Nat :=
+    match rem with
+    | 0 => (acc.reverse, st)
+    | n + 1 =>
+      let s1 := nextRand64 st
+      let s2 := nextRand64 s1
+      let ep := s1 % 120000
+      let fee := s2 % 1000000000000
+      loop n s2 (mkVec ep fee :: acc)
+  let init := boundaryEpochs.map (fun (e, f) => mkVec e f)
+  let extra := if count > boundaryEpochs.length then count - boundaryEpochs.length else 0
+  let (rest, st') := loop extra seed []
+  (init ++ rest, st')
+
+/-- Generate SpdzMac conformance vectors. -/
+def genSpdzVectors (count seed : Nat) : List String × Nat :=
+  let rec loop (rem st : Nat) (acc : List String) : List String × Nat :=
+    match rem with
+    | 0 => (acc.reverse, st)
+    | n + 1 =>
+      let (macSh, st1) := nextRand128 st
+      let (alphaI, st2) := nextRand128 st1
+      let (opened, st3) := nextRand128 st2
+      let (gammaRaw, st4) := nextRand128 st3
+      let m := reduceRaw macSh
+      let a := reduceRaw alphaI
+      let o := reduceRaw opened
+      let g := if reduceRaw gammaRaw == 0 then 1 else reduceRaw gammaRaw
+      let res := macResidual m a o
+      let rlc := polyEvalModP [m, a, o] g
+      let vec :=
+        "{" ++
+          "\"mac_share\":" ++ jsonNatStr m ++ "," ++
+          "\"alpha_i\":" ++ jsonNatStr a ++ "," ++
+          "\"opened_val\":" ++ jsonNatStr o ++ "," ++
+          "\"residual\":" ++ jsonNatStr res ++ "," ++
+          "\"gamma\":" ++ jsonNatStr g ++ "," ++
+          "\"rlc_eval\":" ++ jsonNatStr rlc ++
+        "}"
+      loop n st4 (vec :: acc)
+  loop count seed []
+
+/-- Generate BftBgw conformance vectors. -/
+def genBftBgwVectors (count seed : Nat) : List String × Nat :=
+  let rec loop (idx rem st : Nat) (acc : List String) : List String × Nat :=
+    match rem with
+    | 0 => (acc.reverse, st)
+    | n + 1 =>
+      let committeeSize := if idx < 29 then idx + 4 else (nextRand64 st % 128) + 4
+      let st1 := nextRand64 st
+      let (c0r, st2) := nextRand128 st1
+      let (c1r, st3) := nextRand128 st2
+      let (z1r, st4) := nextRand128 st3
+      let c0 := reduceRaw c0r
+      let c1 := reduceRaw c1r
+      let z1 := reduceRaw z1r
+      let x := (idx % 31) + 1
+      let y := evalPoly [c0, c1] x
+      let yRef := pssRefreshShare y x [z1]
+      let paramJson :=
+        match computeBftParams committeeSize with
+        | none => "null"
+        | some p =>
+          "{\"n\":" ++ toString p.committeeSize ++
+          ",\"f\":" ++ toString p.maxFaults ++
+          ",\"t\":" ++ toString p.threshold ++
+          ",\"valid\":" ++ jsonBool p.isValid ++
+          ",\"intersect_tt\":" ++ jsonBool (quorumsIntersectHonestly p p.threshold p.threshold) ++ "}"
+      let vec :=
+        "{" ++
+          "\"committee_size\":" ++ toString committeeSize ++ "," ++
+          "\"bft_params\":" ++ paramJson ++ "," ++
+          "\"eval_x\":" ++ toString x ++ "," ++
+          "\"poly_y\":" ++ jsonNatStr y ++ "," ++
+          "\"pss_refreshed_y\":" ++ jsonNatStr yRef ++
+        "}"
+      loop (idx + 1) n st4 (vec :: acc)
+  loop 0 count seed []
+
+/-- Generate CertifiedRandomness conformance vectors. -/
+def genRandomnessVectors (count seed : Nat) : List String × Nat :=
+  let classical : ChshCounts :=
+    { n00 := 1000, w00 := 750, n01 := 1000, w01 := 750,
+      n10 := 1000, w10 := 750, n11 := 1000, w11 := 750 }
+  let quantum : ChshCounts :=
+    { n00 := 1000, w00 := 850, n01 := 1000, w01 := 850,
+      n10 := 1000, w10 := 850, n11 := 1000, w11 := 850 }
+  let mkChsh (c : ChshCounts) (mNum mDen : Nat) (s0 s1 s2 : Nat) : String :=
+    let cert := verifyChshRational c mNum mDen
+    let comb := combineSourcesModP [s0, s1, s2]
+    let ip := innerProductModP [s0, s1] [s1, s2]
+    "{" ++
+      "\"n00\":" ++ toString c.n00 ++ ",\"w00\":" ++ toString c.w00 ++ "," ++
+      "\"n01\":" ++ toString c.n01 ++ ",\"w01\":" ++ toString c.w01 ++ "," ++
+      "\"n10\":" ++ toString c.n10 ++ ",\"w10\":" ++ toString c.w10 ++ "," ++
+      "\"n11\":" ++ toString c.n11 ++ ",\"w11\":" ++ toString c.w11 ++ "," ++
+      "\"margin_num\":" ++ toString mNum ++ ",\"margin_den\":" ++ toString mDen ++ "," ++
+      "\"certified_excess\":" ++ jsonNatStr cert ++ "," ++
+      "\"combined_sources\":" ++ jsonNatStr comb ++ "," ++
+      "\"inner_product\":" ++ jsonNatStr ip ++
+    "}"
+  let rec loop (rem st : Nat) (acc : List String) : List String × Nat :=
+    match rem with
+    | 0 => (acc.reverse, st)
+    | n + 1 =>
+      let s1 := nextRand64 st
+      let s2 := nextRand64 s1
+      let s3 := nextRand64 s2
+      let w := 650 + (s1 % 210)
+      let c : ChshCounts :=
+        { n00 := 1000, w00 := w, n01 := 1000, w01 := w,
+          n10 := 1000, w10 := w, n11 := 1000, w11 := w }
+      loop n s3 (mkChsh c CHSH_DEFAULT_MARGIN_NUM CHSH_MARGIN_SCALE (s1 % P) (s2 % P) (s3 % P) :: acc)
+  let init :=
+    [ mkChsh classical CHSH_DEFAULT_MARGIN_NUM CHSH_MARGIN_SCALE 1 2 3,
+      mkChsh quantum CHSH_DEFAULT_MARGIN_NUM CHSH_MARGIN_SCALE 10 20 30 ]
+  let extra := if count > 2 then count - 2 else 0
+  let (rest, st') := loop extra seed []
+  (init ++ rest, st')
+
+/-- Generate CommitGate OtsWindow conformance vectors (including all HIGH-R2-06 boundaries). -/
+def genOtsVectors (count seed : Nat) : List String × Nat :=
+  let boundaries : List (OtsWindow × Nat) :=
+    [ (OtsWindow.empty, 0),
+      (OtsWindow.empty, 64),
+      (OtsWindow.empty, 65),
+      ({ hwm := 0, window := 1 }, 0),
+      ({ hwm := 0, window := 1 }, 63),
+      ({ hwm := 0, window := 1 }, 64),
+      ({ hwm := 0, window := 1 }, 65),
+      ({ hwm := 63, window := (2 ^ 63) + 1 }, 0),
+      ({ hwm := 63, window := (2 ^ 63) + 1 }, 1),
+      ({ hwm := 64, window := 1 }, 0),
+      ({ hwm := U64_MAX - 1, window := 1 }, U64_MAX),
+      ({ hwm := U64_MAX, window := 3 }, U64_MAX) ]
+  let mkOts (w : OtsWindow) (leaf : Nat) : String :=
+    let resJson :=
+      match w.consumeLeaf leaf with
+      | none => "null"
+      | some w' =>
+        "{\"hwm\":" ++ jsonNatStr w'.hwm ++ ",\"window\":" ++ jsonNatStr w'.window ++ "}"
+    "{" ++
+      "\"hwm\":" ++ jsonNatStr w.hwm ++ "," ++
+      "\"window\":" ++ jsonNatStr w.window ++ "," ++
+      "\"leaf\":" ++ jsonNatStr leaf ++ "," ++
+      "\"next\":" ++ resJson ++
+    "}"
+  let rec loop (rem st : Nat) (cur : OtsWindow) (acc : List String) : List String × Nat :=
+    match rem with
+    | 0 => (acc.reverse, st)
+    | n + 1 =>
+      let s1 := nextRand64 st
+      let leaf :=
+        if cur.window == 0 then s1 % 65
+        else if s1 % 3 == 0 then cur.hwm + 1 + (s1 % 8)
+        else if cur.hwm ≥ (s1 % 65) then cur.hwm - (s1 % 65)
+        else 0
+      let nextCur := match cur.consumeLeaf leaf with | none => cur | some w' => w'
+      loop n s1 nextCur (mkOts cur leaf :: acc)
+  let init := boundaries.map (fun (w, l) => mkOts w l)
+  let extra := if count > boundaries.length then count - boundaries.length else 0
+  let (rest, st') := loop extra seed OtsWindow.empty []
+  (init ++ rest, st')
+
+/-- Generate complete canonical JSON conformance bundle distributed across all 7 subsystems. -/
+def generateConformanceJson (totalCount seed : Nat) : String :=
+  let perSuite := Nat.max 12 ((totalCount + 6) / 7)
+  let (fieldVecs, ifmaVecs, s1) := genFieldAndIfmaVectors perSuite seed
+  let (supplyVecs, s2) := genSupplyVectors perSuite s1
+  let (spdzVecs, s3) := genSpdzVectors perSuite s2
+  let (bftVecs, s4) := genBftBgwVectors perSuite s3
+  let (randVecs, s5) := genRandomnessVectors perSuite s4
+  let (otsVecs, _) := genOtsVectors perSuite s5
+  let actualTotal :=
+    fieldVecs.length + ifmaVecs.length + supplyVecs.length + spdzVecs.length +
+    bftVecs.length + randVecs.length + otsVecs.length
+  "{" ++
+    "\"schema_version\":1," ++
+    "\"lean_toolchain\":" ++ jsonStr "leanprover/lean4:v4.35.0" ++ "," ++
+    "\"seed\":" ++ toString seed ++ "," ++
+    "\"requested_count\":" ++ toString totalCount ++ "," ++
+    "\"total_vectors\":" ++ toString actualTotal ++ "," ++
+    "\"field127\":[" ++ joinComma fieldVecs ++ "]," ++
+    "\"ifma\":[" ++ joinComma ifmaVecs ++ "]," ++
+    "\"supply_turnstile\":[" ++ joinComma supplyVecs ++ "]," ++
+    "\"spdz_mac\":[" ++ joinComma spdzVecs ++ "]," ++
+    "\"bft_bgw\":[" ++ joinComma bftVecs ++ "]," ++
+    "\"certified_randomness\":[" ++ joinComma randVecs ++ "]," ++
+    "\"commit_gate_ots\":[" ++ joinComma otsVecs ++ "]" ++
+  "}"
+
+end VernamKernel.Conformance
