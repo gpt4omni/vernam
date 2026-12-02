@@ -406,10 +406,15 @@ impl ValidatorRegistry {
                 "ejected/exited validator cannot earn PoP credit".into(),
             ));
         }
-        if rec.last_pop_epoch != Some(epoch) {
-            rec.verified_pop_epochs = rec.verified_pop_epochs.saturating_add(1);
-            rec.last_pop_epoch = Some(epoch);
+        if let Some(prev_ep) = rec.last_pop_epoch {
+            if epoch <= prev_ep {
+                return Err(RegistryError::InvalidLifecycleTransition(
+                    "PoP epoch must be strictly monotonically increasing".into(),
+                ));
+            }
         }
+        rec.verified_pop_epochs = rec.verified_pop_epochs.saturating_add(1);
+        rec.last_pop_epoch = Some(epoch);
         Ok(())
     }
 
@@ -426,6 +431,18 @@ impl ValidatorRegistry {
                 "UnbondValidatorTx failed signature check for validator {}",
                 tx.validator_id
             )));
+        }
+        if tx.epoch != self.current_epoch {
+            return Err(RegistryError::InvalidLifecycleTransition(format!(
+                "UnbondValidatorTx epoch {} does not match current_epoch {}",
+                tx.epoch, self.current_epoch
+            )));
+        }
+        let active_core_count = self.active_core_ids().len();
+        if active_core_count <= 4 {
+            return Err(RegistryError::InvalidLifecycleTransition(
+                "cannot unbond when ActiveCore would drop below minimum BFT quorum (4)".into(),
+            ));
         }
         let rec = self
             .records
@@ -627,6 +644,19 @@ impl ValidatorRegistry {
                 rec.slashing_count = rec.slashing_count.saturating_add(1);
                 rec.lifecycle = ValidatorLifecycle::Ejected {
                     slashed_epoch: recovery_epoch,
+                };
+            }
+        }
+        let target_set: std::collections::BTreeSet<ValidatorId> =
+            plan.reconstituted_committee.iter().copied().collect();
+        // Demote any unslashed ActiveCore validator excluded from the reconstituted committee
+        // back to OuterPoolProbation so cartel sleepers cannot linger in ActiveCore (H-26).
+        for (&vid, rec) in self.records.iter_mut() {
+            if matches!(rec.lifecycle, ValidatorLifecycle::ActiveCore { .. })
+                && !target_set.contains(&vid)
+            {
+                rec.lifecycle = ValidatorLifecycle::OuterPoolProbation {
+                    joined_epoch: recovery_epoch,
                 };
             }
         }

@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::address::{Network, VernamAddress};
 use crate::bft::{BftCluster, BftConfig, BinaryTx, WebOfTrustRegistry};
@@ -34,7 +34,7 @@ use crate::ots_sig::{
 use crate::pop_mining::{
     BeaconPairingSchedule, BeaverTriple, BilateralDeliveryReceipt, DEFAULT_CHALLENGE_SLOT_COUNT,
     PeerReceiptKey, PopAuditor, PopChallenge, PopCommitment, PopProof, PopReplayRegistry,
-    QkdTelemetry, compute_batch_commitment_tag,
+    QkdTelemetry, compute_batch_commitment_tag, verify_pop_difficulty,
 };
 use crate::privacy_mpc::{
     BeaverPool, ConfidentialTransferRequest, DEFAULT_BUCKET_SIZE, DEFAULT_NUM_VALIDATORS,
@@ -43,8 +43,9 @@ use crate::privacy_mpc::{
 use crate::protocol_bridge::{compute_tx_nullifier, signed_tx_slot_index};
 use crate::qkd::{Bb84Channel, OsEntropySource, QkdKeyProvider};
 use crate::safety_finality::{
-    ConsensusAuthVerifier, DEFAULT_MAX_REORG_DEPTH, Digest32, FinalityGuard, SubjectiveCheckpoint,
-    ValidatorAuthRegistry, ValidatorVoteSig, domain_digest_256,
+    BlockHeader, ConsensusAuthVerifier, DEFAULT_MAX_REORG_DEPTH, Digest32, EquivocationProof,
+    FinalityGuard, FraudProof, SubjectiveCheckpoint, ValidatorAuthRegistry, ValidatorVoteSig,
+    VotePhase, domain_digest_256,
 };
 use crate::storage::{
     CrashSafeChainStore, PersistedAuthCommitment, PersistedChainSnapshot,
@@ -53,7 +54,8 @@ use crate::storage::{
     SNAPSHOT_FORMAT_VERSION,
 };
 use crate::tokenomics::{
-    EpochContribution, FeeLane, SlashingOffense, TokenomicsEngine, VERN_PER_VRNM, ValidatorStatus,
+    EpochContribution, FeeLane, NetworkDifficultyController, SlashingOffense, TokenomicsEngine,
+    VERN_PER_VRNM, ValidatorStatus,
 };
 use crate::uss_it::{UssVerifierKeyStore, UssVerifierShare};
 
@@ -171,7 +173,7 @@ pub struct TestnetConfig {
 impl Default for TestnetConfig {
     fn default() -> Self {
         let bind_addr =
-            std::env::var("VRNM_BIND").unwrap_or_else(|_| "0.0.0.0:8080".to_string());
+            std::env::var("VRNM_BIND").unwrap_or_else(|_| "127.0.0.1:8080".to_string());
         let data_dir = std::env::var("VRNM_DATA_DIR")
             .ok()
             .filter(|s| !s.is_empty())
@@ -681,6 +683,10 @@ pub struct TestnetState {
     pub chain_id: u64,
     /// Persisted verified equivocation records surviving node restarts.
     pub persisted_equivocations: Vec<PersistedEquivocationRecord>,
+    /// Deduplication set of already-processed fraud proof IDs (bounded at 16,384, C-29).
+    seen_fraud_proof_ids: BTreeSet<Digest32>,
+    /// Clamped LWMA-1 network difficulty controller for Proof-of-Pad mining payouts.
+    pub difficulty_controller: NetworkDifficultyController,
 }
 
 impl TestnetState {
@@ -844,6 +850,12 @@ impl TestnetState {
                 (0, 0, 0, 1, Vec::with_capacity(MAX_RECENT_EVENTS), false)
             };
 
+        let restored_address_balances = config
+            .data_dir
+            .as_ref()
+            .map(|d| load_address_ledger(d))
+            .unwrap_or_default();
+
         let mut state = Self {
             config,
             bft,
@@ -878,9 +890,11 @@ impl TestnetState {
             spent_leaf_registry: SpentLeafRegistry::default(),
             uss_verifier_store: UssVerifierKeyStore::new(1)
                 .expect("valid verifier_x = 1 for TestnetState"),
-            address_balances: BTreeMap::new(),
+            address_balances: restored_address_balances,
             chain_id: Network::Testnet.chain_id(),
             persisted_equivocations: restored_equivocations,
+            seen_fraud_proof_ids: BTreeSet::new(),
+            difficulty_controller: NetworkDifficultyController::testnet_default(),
         };
 
         if restored_flag {
@@ -1022,6 +1036,7 @@ impl TestnetState {
         let snap = self.export_snapshot();
         if let Some(ref mut store) = self.store {
             let _ = store.save_snapshot(&snap);
+            save_address_ledger_atomic(store.data_dir(), &self.address_balances);
         }
     }
 
@@ -1600,6 +1615,7 @@ impl TestnetState {
                 "\"circulating_supply_vern\":{},",
                 "\"total_minted_vern\":{},",
                 "\"faucet_treasury_remaining_vern\":{},",
+                "\"network_difficulty\":{},",
                 "\"last_qber\":{:.6},",
                 "\"qkd_delivered_bytes\":{},",
                 "\"active_validators\":{},",
@@ -1622,6 +1638,7 @@ impl TestnetState {
             self.tokenomics.circulating_supply(),
             self.tokenomics.total_minted(),
             self.faucet_treasury_remaining_vern,
+            self.difficulty_controller.current_difficulty(),
             self.last_qber,
             qkd_status.total_delivered_bytes,
             active_validators,
@@ -2394,30 +2411,91 @@ impl HttpResponse {
         }
     }
 
-    /// Encode this response into an HTTP/1.1 byte buffer with CORS headers.
+    /// Encode this response into an HTTP/1.1 byte buffer.
+    ///
+    /// Never emits wildcard `Access-Control-Allow-Origin: *` by default (M-14); operators must
+    /// explicitly configure `VRNM_CORS_ORIGIN` if browser cross-origin access is required.
     pub fn to_http_bytes(&self) -> Vec<u8> {
-        let cors_origin = std::env::var("VRNM_CORS_ORIGIN")
+        let cors_header = std::env::var("VRNM_CORS_ORIGIN")
             .ok()
             .filter(|s| !s.is_empty() && !s.contains('\r') && !s.contains('\n'))
-            .unwrap_or_else(|| "*".to_string());
+            .map(|origin| {
+                format!(
+                    "Access-Control-Allow-Origin: {origin}\r\n\
+                     Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+                     Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+                )
+            })
+            .unwrap_or_default();
         let header = format!(
             "HTTP/1.1 {} {}\r\n\
              Content-Type: {}\r\n\
              Content-Length: {}\r\n\
-             Access-Control-Allow-Origin: {}\r\n\
-             Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
-             Access-Control-Allow-Headers: Content-Type, Authorization\r\n\
-             Connection: close\r\n\r\n",
+             X-Content-Type-Options: nosniff\r\n\
+             {}Connection: close\r\n\r\n",
             self.status_code,
             self.status_text,
             self.content_type,
             self.body.len(),
-            cors_origin,
+            cors_header,
         );
         let mut buf = Vec::with_capacity(header.len() + self.body.len());
         buf.extend_from_slice(header.as_bytes());
         buf.extend_from_slice(self.body.as_bytes());
         buf
+    }
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn load_address_ledger(data_dir: &std::path::Path) -> BTreeMap<VernamAddress, u64> {
+    let mut map = BTreeMap::new();
+    let path = data_dir.join("address_ledger.dat");
+    let Ok(contents) = std::fs::read_to_string(&path) else {
+        return map;
+    };
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((addr_hex, bal_str)) = trimmed.split_once(':')
+            && let Ok(addr) = VernamAddress::from_hex(addr_hex.trim())
+            && let Ok(bal) = bal_str.trim().parse::<u64>()
+        {
+            map.insert(addr, bal);
+        }
+    }
+    map
+}
+
+fn save_address_ledger_atomic(
+    data_dir: &std::path::Path,
+    balances: &BTreeMap<VernamAddress, u64>,
+) {
+    let path = data_dir.join("address_ledger.dat");
+    let tmp = data_dir.join("address_ledger.dat.tmp");
+    let mut buf = String::with_capacity(balances.len() * 80);
+    for (addr, bal) in balances {
+        buf.push_str(&addr.to_hex());
+        buf.push(':');
+        buf.push_str(&bal.to_string());
+        buf.push('\n');
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&tmp)
+    {
+        if f.write_all(buf.as_bytes()).is_ok() && f.sync_all().is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
     }
 }
 
@@ -2913,7 +2991,7 @@ impl TestnetServer {
             ("GET", "/") => HttpResponse::html(VERNAM_EXPLORER_HTML.to_string()),
 
             ("GET", "/health") => HttpResponse::ok_json(
-                "{\"status\":\"ok\",\"network\":\"vernam-vrnm-testnet\",\"version\":\"3.0.0\"}"
+                "{\"status\":\"ok\",\"network\":\"vernam-vrnm-testnet\",\"version\":\"4.1.0\"}"
                     .to_string(),
             ),
 
@@ -3013,7 +3091,15 @@ impl TestnetServer {
                 }
 
                 // Non-custodial offline keygen commitment registration (zero secret keys sent to node).
+                // H-28: Reject unauthenticated `ots_root` overwrite on an already-registered account!
                 if let Some(ots_root_hex) = ots_root_opt {
+                    if guard.auth_commitments.contains_key(&account_id) {
+                        return HttpResponse::err_json(
+                            409,
+                            "Conflict",
+                            "account_id already has a registered ots_root commitment; unauthenticated overwrite forbidden",
+                        );
+                    }
                     let trimmed = ots_root_hex.trim().strip_prefix("0x").unwrap_or(ots_root_hex.trim());
                     let bytes: Vec<u8> = (0..trimmed.len())
                         .step_by(2)
@@ -3477,6 +3563,7 @@ impl TestnetServer {
                 }
 
                 let hardened = guard.hardened_mode;
+                let current_diff = guard.difficulty_controller.current_difficulty();
                 guard.pending_pop_commits.insert(
                     validator_id,
                     (
@@ -3492,7 +3579,7 @@ impl TestnetServer {
                 if hardened {
                     // Hardened mode NEVER leaks counterparty `peer_key_r`/`peer_key_s` to the miner.
                     HttpResponse::ok_json(format!(
-                        "{{\"status\":\"committed\",\"validator_id\":{},\"epoch\":{},\"beacon_gamma\":\"0x{:032x}\",\"expected_counterparty\":{},\"challenge_r\":\"0x{:032x}\",\"sample_mask_s\":\"0x{:032x}\",\"batch_mask_s\":\"0x{:032x}\",\"slots_mask_s\":\"0x{:032x}\",\"pad_slot_indices\":{},\"beaver_slot_index\":{},\"peer_key_redacted\":true}}",
+                        "{{\"status\":\"committed\",\"validator_id\":{},\"epoch\":{},\"beacon_gamma\":\"0x{:032x}\",\"expected_counterparty\":{},\"challenge_r\":\"0x{:032x}\",\"sample_mask_s\":\"0x{:032x}\",\"batch_mask_s\":\"0x{:032x}\",\"slots_mask_s\":\"0x{:032x}\",\"pad_slot_indices\":{},\"beaver_slot_index\":{},\"network_difficulty\":{},\"peer_key_redacted\":true}}",
                         validator_id,
                         epoch,
                         beacon_gamma,
@@ -3503,10 +3590,11 @@ impl TestnetServer {
                         slots_mask_s,
                         slots_json,
                         beaver_slot_index as u64,
+                        current_diff,
                     ))
                 } else {
                     HttpResponse::ok_json(format!(
-                        "{{\"status\":\"committed\",\"validator_id\":{},\"epoch\":{},\"beacon_gamma\":\"0x{:032x}\",\"expected_counterparty\":{},\"challenge_r\":\"0x{:032x}\",\"sample_mask_s\":\"0x{:032x}\",\"batch_mask_s\":\"0x{:032x}\",\"slots_mask_s\":\"0x{:032x}\",\"pad_slot_indices\":{},\"beaver_slot_index\":{},\"peer_key_r\":\"0x{:032x}\",\"peer_key_s\":\"0x{:032x}\"}}",
+                        "{{\"status\":\"committed\",\"validator_id\":{},\"epoch\":{},\"beacon_gamma\":\"0x{:032x}\",\"expected_counterparty\":{},\"challenge_r\":\"0x{:032x}\",\"sample_mask_s\":\"0x{:032x}\",\"batch_mask_s\":\"0x{:032x}\",\"slots_mask_s\":\"0x{:032x}\",\"pad_slot_indices\":{},\"beaver_slot_index\":{},\"network_difficulty\":{},\"peer_key_r\":\"0x{:032x}\",\"peer_key_s\":\"0x{:032x}\"}}",
                         validator_id,
                         epoch,
                         beacon_gamma,
@@ -3517,6 +3605,7 @@ impl TestnetServer {
                         slots_mask_s,
                         slots_json,
                         beaver_slot_index as u64,
+                        current_diff,
                         peer_key_r,
                         peer_key_s,
                     ))
@@ -3751,7 +3840,7 @@ impl TestnetServer {
                 let Some((
                     session_epoch,
                     beacon_gamma,
-                    _expected_counterparty,
+                    expected_counterparty,
                     commitment,
                     challenge,
                     peer_key,
@@ -3853,6 +3942,88 @@ impl TestnetServer {
                     counterparty_mac,
                 };
 
+                // Optional Bech32m mining payout address + mandatory LWMA-1 difficulty verification!
+                let payout_opt: Option<(String, VernamAddress)> =
+                    if let Some(payout_raw) = parse_json_str(&req.body, "payout_address") {
+                        let trimmed = payout_raw.trim();
+                        if trimmed.is_empty() {
+                            None
+                        } else {
+                            let Ok((_net, addr)) = VernamAddress::from_bech32m(trimmed) else {
+                                guard.pending_pop_commits.insert(
+                                    validator_id,
+                                    (
+                                        session_epoch,
+                                        beacon_gamma,
+                                        expected_counterparty,
+                                        commitment,
+                                        challenge,
+                                        peer_key,
+                                    ),
+                                );
+                                return HttpResponse::json(
+                                    400,
+                                    "Bad Request",
+                                    "{\"error\":\"invalid Bech32m 'payout_address' (expected vrnm1... or tvrnm1...)\",\"payout_vern\":0}"
+                                        .to_string(),
+                                );
+                            };
+                            let required_diff = guard.difficulty_controller.current_difficulty();
+                            let Some(diff_nonce) = parse_json_u64(&req.body, "difficulty_nonce")
+                            else {
+                                guard.pending_pop_commits.insert(
+                                    validator_id,
+                                    (
+                                        session_epoch,
+                                        beacon_gamma,
+                                        expected_counterparty,
+                                        commitment,
+                                        challenge,
+                                        peer_key,
+                                    ),
+                                );
+                                return HttpResponse::json(
+                                    400,
+                                    "Bad Request",
+                                    format!(
+                                        "{{\"error\":\"missing integer 'difficulty_nonce' required for payout at network_difficulty {}\",\"network_difficulty\":{},\"payout_vern\":0}}",
+                                        required_diff, required_diff
+                                    ),
+                                );
+                            };
+                            if !verify_pop_difficulty(
+                                challenge.challenge_r,
+                                &commitment.batch_commitment,
+                                trimmed,
+                                diff_nonce,
+                                required_diff,
+                            ) {
+                                guard.pending_pop_commits.insert(
+                                    validator_id,
+                                    (
+                                        session_epoch,
+                                        beacon_gamma,
+                                        expected_counterparty,
+                                        commitment,
+                                        challenge,
+                                        peer_key,
+                                    ),
+                                );
+                                return HttpResponse::json(
+                                    400,
+                                    "Bad Request",
+                                    format!(
+                                        "{{\"error\":\"difficulty_nonce does not satisfy network_difficulty {}\",\"network_difficulty\":{},\"payout_vern\":0}}",
+                                        required_diff, required_diff
+                                    ),
+                                );
+                            }
+                            Some((trimmed.to_string(), addr))
+                        }
+                    } else {
+                        None
+                    };
+
                 match PopAuditor::verify_beacon_bilateral_proof(
                     &commitment,
                     &challenge,
@@ -3881,19 +4052,43 @@ impl TestnetServer {
                             .pending_pop_commits
                             .retain(|_, (ep, _, _, _, _, _)| *ep > settlement.epoch);
 
+                        // Update LWMA-1 network difficulty on every verified PoP round.
+                        let next_difficulty =
+                            guard.difficulty_controller.record_solve(now_unix_secs());
+
+                        // Credit verified Bech32m payout strictly from settled epoch reward
+                        // (preserving exact conservation circulating + burned == minted!).
+                        let (payout_addr_json, payout_vern) =
+                            if let Some((ref payout_str, payout_addr)) = payout_opt {
+                                let earned = guard
+                                    .tokenomics
+                                    .withdraw_validator_rewards(receipt.validator_id)
+                                    .unwrap_or(0);
+                                if earned > 0 {
+                                    let entry =
+                                        guard.address_balances.entry(payout_addr).or_insert(0);
+                                    *entry = entry.saturating_add(earned);
+                                }
+                                (format!("\"{}\"", json_escape(payout_str)), earned)
+                            } else {
+                                ("null".to_string(), 0u64)
+                            };
+
                         let tracked_pads = guard.pop_replay_registry.tracked_pad_fingerprints();
                         guard.push_event(format!(
-                            "POP SUBMIT VERIFIED: V{} (counterparty V{}) epoch #{} | subsidy={} vern | QBER={:.4}%",
+                            "POP SUBMIT VERIFIED: V{} (counterparty V{}) epoch #{} | subsidy={} vern | payout={} vern | diff={} | QBER={:.4}%",
                             receipt.validator_id,
                             counterparty_id,
                             settlement.epoch,
                             settlement.subsidy_minted,
+                            payout_vern,
+                            next_difficulty,
                             receipt.qkd_telemetry.qber * 100.0,
                         ));
                         guard.persist_snapshot();
 
                         HttpResponse::ok_json(format!(
-                            "{{\"status\":\"verified\",\"validator_id\":{},\"counterparty_id\":{},\"epoch\":{},\"pss_epoch\":{},\"beacon_gamma\":\"0x{:032x}\",\"usable_pad_pages\":{},\"usable_beaver_triples\":{},\"monobit_z\":{:.4},\"runs_z\":{:.4},\"qber\":{:.6},\"anti_replay_tracked_pads\":{},\"subsidy_minted_vern\":{},\"total_burned_vern\":{},\"circulating_supply_vern\":{}}}",
+                            "{{\"status\":\"verified\",\"validator_id\":{},\"counterparty_id\":{},\"epoch\":{},\"pss_epoch\":{},\"beacon_gamma\":\"0x{:032x}\",\"usable_pad_pages\":{},\"usable_beaver_triples\":{},\"monobit_z\":{:.4},\"runs_z\":{:.4},\"qber\":{:.6},\"anti_replay_tracked_pads\":{},\"subsidy_minted_vern\":{},\"payout_address\":{},\"payout_vern\":{},\"network_difficulty\":{},\"total_burned_vern\":{},\"circulating_supply_vern\":{}}}",
                             receipt.validator_id,
                             counterparty_id,
                             settlement.epoch,
@@ -3906,6 +4101,9 @@ impl TestnetServer {
                             receipt.qkd_telemetry.qber,
                             tracked_pads,
                             settlement.subsidy_minted,
+                            payout_addr_json,
+                            payout_vern,
+                            next_difficulty,
                             settlement.total_burned,
                             settlement.circulating_supply,
                         ))
@@ -3935,7 +4133,7 @@ impl TestnetServer {
                             400,
                             "Bad Request",
                             format!(
-                                "{{\"error\":\"{}\",\"slashed\":{},\"slashed_amount_vern\":{},\"remaining_bond_vern\":{}}}",
+                                "{{\"error\":\"{}\",\"slashed\":{},\"slashed_amount_vern\":{},\"remaining_bond_vern\":{},\"payout_vern\":0}}",
                                 json_escape(&pop_err.to_string()),
                                 slashed,
                                 slashed_amount,
@@ -3957,7 +4155,7 @@ impl TestnetServer {
                 }
                 if !state
                     .lock()
-                    .expect("testnet state mutex poisoned")
+                    .unwrap_or_else(|e| e.into_inner())
                     .allow_dev_faucet
                 {
                     return HttpResponse::err_json(
@@ -4170,7 +4368,7 @@ impl TestnetServer {
                 }
                 if !state
                     .lock()
-                    .expect("testnet state mutex poisoned")
+                    .unwrap_or_else(|e| e.into_inner())
                     .allow_dev_epoch_refresh
                 {
                     return HttpResponse::err_json(
@@ -4395,6 +4593,14 @@ impl TestnetServer {
                         }
                     }
                     let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                    // H-28: Refuse balance transfers while Emergency Safety Freeze is active!
+                    if guard.finality_guard.is_safety_frozen() {
+                        return HttpResponse::err_json(
+                            503,
+                            "Service Unavailable",
+                            "EMERGENCY SAFETY FREEZE active: refusing POST /tx/signed",
+                        );
+                    }
                     let chain_id = guard.chain_id;
                     let height = guard.blocks_finalized;
                     let slot_idx = signed_tx_slot_index(&signed);
@@ -4436,10 +4642,15 @@ impl TestnetServer {
                             spent_leaf_registry,
                             ..
                         } = &mut *guard;
+                        // C-17: HybridDual and ItUss MUST NEVER downgrade when USS slots are absent!
                         let uss_opt = if uss_verifier_store
                             .remaining_slots(*signed.tx.sender.as_bytes())
                             > 0
-                            || signed.auth_tier() == crate::ots_sig::AuthTier::ItUss
+                            || matches!(
+                                signed.auth_tier(),
+                                crate::ots_sig::AuthTier::ItUss
+                                    | crate::ots_sig::AuthTier::HybridDual
+                            )
                         {
                             Some(uss_verifier_store)
                         } else {
@@ -4721,7 +4932,10 @@ impl TestnetServer {
                     ));
                 }
 
-                // Path B: Legacy `tx_id` share envelope collection.
+                // Path B: Legacy `tx_id` share envelope collection (API-authenticated & bounded, M-14).
+                if let Err(resp) = check_api_auth(req) {
+                    return resp;
+                }
                 let Some(tx_id) = parse_json_str(&req.body, "tx_id") else {
                     return HttpResponse::err_json(
                         400,
@@ -4733,6 +4947,11 @@ impl TestnetServer {
                     return HttpResponse::err_json(400, "Bad Request", "missing string 'share_hex'");
                 };
                 let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.uss_shares.len() >= 4_096 && !guard.uss_shares.contains_key(&tx_id) {
+                    if let Some(oldest) = guard.uss_shares.keys().next().cloned() {
+                        guard.uss_shares.remove(&oldest);
+                    }
+                }
                 let shares = guard.uss_shares.entry(tx_id.clone()).or_default();
                 if shares.len() < 64 && !shares.iter().any(|s| s == &share_hex) {
                     shares.push(share_hex);
@@ -4746,106 +4965,172 @@ impl TestnetServer {
             }
 
             ("POST", "/fraud/submit") => {
-                // 1-of-N Equivocation / Fraud Proof submission: ANY single honest witness can
-                // submit cryptographic double-sign evidence to slash 100% of the offender's bond
-                // and persist the equivocation record across restarts.
-                let Some(validator_id) = parse_json_u64(&req.body, "validator_id") else {
-                    return HttpResponse::err_json(
-                        400,
-                        "Bad Request",
-                        "missing integer 'validator_id'",
-                    );
+                // C-29: 1-of-N Equivocation / Fraud Proof submission MUST verify a genuine
+                // same-height, same-view, same-phase `EquivocationProof` over canonical
+                // `vote_sign_bytes(phase)` with `proof_id()` deduplication!
+                // NEVER slash on two arbitrary normal blocks at different heights/views.
+                let proof = if let Some(proof_hex) = parse_json_str(&req.body, "proof_hex") {
+                    let Some(raw) = decode_hex_bytes(&proof_hex) else {
+                        return HttpResponse::err_json(
+                            400,
+                            "Bad Request",
+                            "invalid hex field 'proof_hex'",
+                        );
+                    };
+                    match EquivocationProof::from_compact_bytes(&raw) {
+                        Some(p) => p,
+                        None => {
+                            return HttpResponse::err_json(
+                                400,
+                                "Bad Request",
+                                "invalid compact EquivocationProof in 'proof_hex'",
+                            );
+                        }
+                    }
+                } else {
+                    let Some(validator_id) = parse_json_u64(&req.body, "validator_id") else {
+                        return HttpResponse::err_json(
+                            400,
+                            "Bad Request",
+                            "missing 'proof_hex' or integer 'validator_id'",
+                        );
+                    };
+                    let Some(ha_raw) = parse_json_str(&req.body, "header_a_hex")
+                        .and_then(|s| decode_hex_bytes(&s))
+                    else {
+                        return HttpResponse::err_json(
+                            400,
+                            "Bad Request",
+                            "missing canonical serialized 'header_a_hex' (raw hash-only equivocation rejected)",
+                        );
+                    };
+                    let Some(hb_raw) = parse_json_str(&req.body, "header_b_hex")
+                        .and_then(|s| decode_hex_bytes(&s))
+                    else {
+                        return HttpResponse::err_json(
+                            400,
+                            "Bad Request",
+                            "missing canonical serialized 'header_b_hex'",
+                        );
+                    };
+                    let Ok(ha_arr): Result<[u8; 224], _> = ha_raw.try_into() else {
+                        return HttpResponse::err_json(
+                            400,
+                            "Bad Request",
+                            "header_a_hex must decode to exact 224-byte BlockHeader",
+                        );
+                    };
+                    let Ok(hb_arr): Result<[u8; 224], _> = hb_raw.try_into() else {
+                        return HttpResponse::err_json(
+                            400,
+                            "Bad Request",
+                            "header_b_hex must decode to exact 224-byte BlockHeader",
+                        );
+                    };
+                    let header_a = BlockHeader::from_bytes(&ha_arr);
+                    let header_b = BlockHeader::from_bytes(&hb_arr);
+                    let phase = match parse_json_u64(&req.body, "phase").unwrap_or(2) {
+                        1 => VotePhase::Prepare,
+                        2 => VotePhase::Commit,
+                        _ => {
+                            return HttpResponse::err_json(
+                                400,
+                                "Bad Request",
+                                "invalid vote phase (expected 1=Prepare or 2=Commit)",
+                            );
+                        }
+                    };
+                    let Some(sig_a_bytes) = parse_json_str(&req.body, "sig_a_hex")
+                        .and_then(|s| decode_hex_bytes(&s))
+                    else {
+                        return HttpResponse::err_json(400, "Bad Request", "missing hex 'sig_a_hex'");
+                    };
+                    let Some(sig_b_bytes) = parse_json_str(&req.body, "sig_b_hex")
+                        .and_then(|s| decode_hex_bytes(&s))
+                    else {
+                        return HttpResponse::err_json(400, "Bad Request", "missing hex 'sig_b_hex'");
+                    };
+                    EquivocationProof {
+                        validator_id,
+                        height: header_a.height,
+                        view_a: header_a.view,
+                        view_b: header_b.view,
+                        phase,
+                        header_a,
+                        sig_a: ValidatorVoteSig {
+                            validator_id,
+                            ots_sig_bytes: sig_a_bytes,
+                            uss_tag: None,
+                        },
+                        header_b,
+                        sig_b: ValidatorVoteSig {
+                            validator_id,
+                            ots_sig_bytes: sig_b_bytes,
+                            uss_tag: None,
+                        },
+                    }
                 };
-                let Some(height) = parse_json_u64(&req.body, "height") else {
-                    return HttpResponse::err_json(400, "Bad Request", "missing integer 'height'");
-                };
-                let view_a = parse_json_u64(&req.body, "view_a").unwrap_or(0);
-                let view_b = parse_json_u64(&req.body, "view_b").unwrap_or(0);
-                let Some(ha_bytes) = parse_json_str(&req.body, "header_a_hash")
-                    .and_then(|s| decode_hex_bytes(&s))
-                    .filter(|b| b.len() == 32)
-                else {
-                    return HttpResponse::err_json(
-                        400,
-                        "Bad Request",
-                        "missing or invalid 64-hex 'header_a_hash'",
-                    );
-                };
-                let Some(hb_bytes) = parse_json_str(&req.body, "header_b_hash")
-                    .and_then(|s| decode_hex_bytes(&s))
-                    .filter(|b| b.len() == 32)
-                else {
-                    return HttpResponse::err_json(
-                        400,
-                        "Bad Request",
-                        "missing or invalid 64-hex 'header_b_hash'",
-                    );
-                };
-                if ha_bytes == hb_bytes {
-                    return HttpResponse::err_json(
-                        400,
-                        "Bad Request",
-                        "equivocation requires two distinct conflicting header hashes",
-                    );
-                }
-                let Some(sig_a_bytes) =
-                    parse_json_str(&req.body, "sig_a_hex").and_then(|s| decode_hex_bytes(&s))
-                else {
-                    return HttpResponse::err_json(400, "Bad Request", "missing hex 'sig_a_hex'");
-                };
-                let Some(sig_b_bytes) =
-                    parse_json_str(&req.body, "sig_b_hex").and_then(|s| decode_hex_bytes(&s))
-                else {
-                    return HttpResponse::err_json(400, "Bad Request", "missing hex 'sig_b_hex'");
-                };
-
-                let mut header_a_hash = [0u8; 32];
-                header_a_hash.copy_from_slice(&ha_bytes);
-                let mut header_b_hash = [0u8; 32];
-                header_b_hash.copy_from_slice(&hb_bytes);
 
                 let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                let sig_a = ValidatorVoteSig {
-                    validator_id,
-                    ots_sig_bytes: sig_a_bytes,
-                    uss_tag: None,
-                };
-                let sig_b = ValidatorVoteSig {
-                    validator_id,
-                    ots_sig_bytes: sig_b_bytes,
-                    uss_tag: None,
-                };
-                let ok_a = guard.validator_auth_registry.verify_validator_vote(
-                    validator_id,
-                    &header_a_hash,
-                    &sig_a,
-                );
-                let ok_b = guard.validator_auth_registry.verify_validator_vote(
-                    validator_id,
-                    &header_b_hash,
-                    &sig_b,
-                );
-                if !ok_a || !ok_b {
+                let pid = proof.proof_id();
+                if guard.seen_fraud_proof_ids.contains(&pid) {
+                    return HttpResponse::ok_json(format!(
+                        "{{\"status\":\"duplicate\",\"validator_id\":{},\"height\":{},\"equivocation_count\":{}}}",
+                        proof.validator_id,
+                        proof.header_a.height,
+                        guard.persisted_equivocations.len(),
+                    ));
+                }
+                if let Err(e) = proof.verify(&guard.validator_auth_registry) {
                     return HttpResponse::err_json(
                         401,
                         "Unauthorized",
-                        "invalid validator signatures on equivocation proof (rejected without slashing)",
+                        &format!("cryptographic EquivocationProof verification failed (rejected without slashing): {e}"),
                     );
                 }
+
+                let validator_id = proof.validator_id;
+                let height = proof.header_a.height;
+                let view_a = proof.header_a.view;
+                let view_b = proof.header_b.view;
+                let header_a_hash = proof.header_a.header_hash();
+                let header_b_hash = proof.header_b.header_hash();
+
+                // Feed into FinalityGuard so >f equivocators automatically trigger Emergency Safety Freeze!
+                let _ = {
+                    let TestnetState {
+                        finality_guard,
+                        validator_auth_registry,
+                        ..
+                    } = &mut *guard;
+                    finality_guard.submit_fraud_proof(
+                        FraudProof::Equivocation(proof),
+                        validator_auth_registry,
+                    )
+                };
+
+                if guard.seen_fraud_proof_ids.len() >= 16_384 {
+                    if let Some(&first) = guard.seen_fraud_proof_ids.iter().next() {
+                        guard.seen_fraud_proof_ids.remove(&first);
+                    }
+                }
+                guard.seen_fraud_proof_ids.insert(pid);
 
                 let slash_amt = guard
                     .tokenomics
                     .slash_validator(validator_id, SlashingOffense::Equivocation)
                     .map(|r| r.slashed_amount)
                     .unwrap_or(0);
-                guard.persisted_equivocations.push(PersistedEquivocationRecord {
-                    validator_id,
-                    height,
-                    view_a,
-                    view_b,
-                    header_a_hash,
-                    header_b_hash,
-                });
+                if guard.persisted_equivocations.len() < 16_384 {
+                    guard.persisted_equivocations.push(PersistedEquivocationRecord {
+                        validator_id,
+                        height,
+                        view_a,
+                        view_b,
+                        header_a_hash,
+                        header_b_hash,
+                    });
+                }
                 guard.push_event(format!(
                     "EQUIVOCATION PROVEN: V{validator_id} at height {height} | slashed={slash_amt} vern"
                 ));
@@ -5126,10 +5411,11 @@ mod tests {
         // 1. GET /health
         let (code, headers, body) = send_raw_http(addr, "GET", "/health", "");
         assert_eq!(code, 200);
-        assert!(headers.contains("Access-Control-Allow-Origin: *"));
+        assert!(headers.contains("X-Content-Type-Options: nosniff"));
+        assert!(!headers.contains("Access-Control-Allow-Origin: *"));
         assert_eq!(
             body,
-            r#"{"status":"ok","network":"vernam-vrnm-testnet","version":"3.0.0"}"#
+            r#"{"status":"ok","network":"vernam-vrnm-testnet","version":"4.1.0"}"#
         );
 
         // 2. GET / (Dark-mode interactive explorer HTML)
@@ -5412,8 +5698,8 @@ mod tests {
 
         let (code, headers, body) = send_raw_http(addr, "OPTIONS", "/tx/express", "");
         assert_eq!(code, 204);
-        assert!(headers.contains("Access-Control-Allow-Origin: *"));
-        assert!(headers.contains("Access-Control-Allow-Methods: GET, POST, OPTIONS"));
+        assert!(headers.contains("X-Content-Type-Options: nosniff"));
+        assert!(!headers.contains("Access-Control-Allow-Origin: *"));
         assert!(body.is_empty());
 
         handle.join().expect("server thread exited cleanly");
@@ -6583,39 +6869,109 @@ mod tests {
             "honest validator V0 MUST NOT lose a single vern to an unauthenticated /pop/submit!"
         );
 
-        // 5. Verified 1-of-N Equivocation Proof via POST /fraud/submit slashes V0 100% AND
-        //    persists auth_commitments, finality_checkpoints, and equivocation_records across restart!
-        let ha = [0x11u8; 32];
-        let hb = [0x22u8; 32];
-        let sa_hex: String = k0
-            .sign_message(&ha)
-            .ots_sig_bytes
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        let sb_hex: String = k0
-            .sign_message(&hb)
-            .ots_sig_bytes
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        let r_fraud = TestnetServer::route_request(
+        // 5. C-29: Two normal blocks at DIFFERENT heights MUST be rejected without slashing!
+        let mut h_norm_1 = BlockHeader {
+            height: 10,
+            view: 0,
+            epoch: 0,
+            proposer_id: 0,
+            timestamp_secs: 1_700_000_000,
+            prev_header_hash: [0x01; 32],
+            state_root: [0x11; 32],
+            tx_root: [0x21; 32],
+            nullifier_root: [0x31; 32],
+            validator_set_root: [0x41; 32],
+            total_minted: 1_000,
+            total_burned: 0,
+            circulating_supply: 1_000,
+        };
+        let mut h_norm_2 = h_norm_1.clone();
+        h_norm_2.height = 11;
+        h_norm_2.state_root = [0x99; 32];
+        let to_hex = |b: &[u8]| -> String { b.iter().map(|x| format!("{x:02x}")).collect() };
+        let fake_eq = EquivocationProof {
+            validator_id: 0,
+            height: 10,
+            view_a: 0,
+            view_b: 0,
+            phase: VotePhase::Commit,
+            sig_a: k0.sign_message(&h_norm_1.vote_sign_bytes(VotePhase::Commit)),
+            header_a: h_norm_1.clone(),
+            sig_b: k0.sign_message(&h_norm_2.vote_sign_bytes(VotePhase::Commit)),
+            header_b: h_norm_2,
+        };
+        let r_bad_fraud = TestnetServer::route_request(
             &state,
             &HttpRequest {
                 method: "POST".into(),
                 path: "/fraud/submit".into(),
                 body: format!(
-                    "{{\"validator_id\":0,\"height\":10,\"view_a\":0,\"view_b\":0,\"header_a_hash\":\"{}\",\"header_b_hash\":\"{}\",\"sig_a_hex\":\"{}\",\"sig_b_hex\":\"{}\"}}",
-                    "11".repeat(32),
-                    "22".repeat(32),
-                    sa_hex,
-                    sb_hex,
+                    "{{\"proof_hex\":\"{}\"}}",
+                    to_hex(&fake_eq.to_compact_bytes().unwrap())
                 ),
+                auth_header: None,
+            },
+        );
+        assert_eq!(
+            r_bad_fraud.status_code, 401,
+            "different-height blocks must NEVER slash an honest validator: {}",
+            r_bad_fraud.body
+        );
+        assert_eq!(state.lock().unwrap().tokenomics.vault(0).unwrap().bond, bond_before);
+
+        // 5b. Verified 1-of-N Equivocation Proof (same height & view, conflicting state_root)
+        //     via POST /fraud/submit slashes V0 100% AND persists across restart!
+        h_norm_1.height = 10;
+        let mut h_conflict = h_norm_1.clone();
+        h_conflict.state_root = [0x22; 32];
+        let real_eq = EquivocationProof {
+            validator_id: 0,
+            height: 10,
+            view_a: 0,
+            view_b: 0,
+            phase: VotePhase::Commit,
+            sig_a: k0.sign_message(&h_norm_1.vote_sign_bytes(VotePhase::Commit)),
+            header_a: h_norm_1,
+            sig_b: k0.sign_message(&h_conflict.vote_sign_bytes(VotePhase::Commit)),
+            header_b: h_conflict,
+        };
+        let real_eq_hex = to_hex(&real_eq.to_compact_bytes().unwrap());
+        let r_fraud = TestnetServer::route_request(
+            &state,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/fraud/submit".into(),
+                body: format!("{{\"proof_hex\":\"{real_eq_hex}\"}}"),
                 auth_header: None,
             },
         );
         assert_eq!(r_fraud.status_code, 200, "fraud/submit failed: {}", r_fraud.body);
         assert_eq!(state.lock().unwrap().tokenomics.vault(0).unwrap().bond, 0);
+
+        // 5c. Duplicate replay of same EquivocationProof is deduplicated cleanly!
+        let r_fraud_dup = TestnetServer::route_request(
+            &state,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/fraud/submit".into(),
+                body: format!("{{\"proof_hex\":\"{real_eq_hex}\"}}"),
+                auth_header: None,
+            },
+        );
+        assert_eq!(r_fraud_dup.status_code, 200);
+        assert!(r_fraud_dup.body.contains("\"status\":\"duplicate\""));
+
+        // 5d. H-28: Unauthenticated ots_root overwrite on already-registered account 1 MUST be 409!
+        let r_hijack = TestnetServer::route_request(
+            &state,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/account/register".into(),
+                body: format!("{{\"account_id\":1,\"ots_root\":\"{}\"}}", "bb".repeat(32)),
+                auth_header: None,
+            },
+        );
+        assert_eq!(r_hijack.status_code, 409, "ots_root overwrite must be 409 Conflict");
 
         let r_fin = TestnetServer::route_request(
             &state,
@@ -6638,6 +6994,141 @@ mod tests {
         assert!(recovered.finality_guard.checkpoints().contains_key(&10));
         assert_eq!(recovered.persisted_equivocations.len(), 1);
         assert_eq!(recovered.persisted_equivocations[0].validator_id, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_pop_bech32m_payout_lwma1_difficulty_persistence_and_invalid_rejected() {
+        use crate::pop_mining::{PopMiner, grind_pop_difficulty_nonce};
+
+        let dir = std::env::temp_dir().join(format!(
+            "vernam_pop_payout_test_{}_{}",
+            std::process::id(),
+            random_field_elem() as u64
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = TestnetConfig {
+            data_dir: Some(dir.clone()),
+            ..TestnetConfig::default()
+        };
+        let state = Arc::new(Mutex::new(TestnetState::new(cfg.clone()).expect("init")));
+
+        // Derive a valid Bech32m payout address (`vrnm1...`).
+        let payout_addr = VernamAddress::from_bytes([0x7Au8; 32]);
+        let payout_bech32 = payout_addr.to_bech32m(Network::Mainnet);
+
+        // 1. Mine real pad batch & commit via POST /pop/commit.
+        let mut batch = PopMiner::mine_pad_batch(0, 6, 4).expect("mine batch");
+        let commit_r = random_nonzero_field_elem();
+        let commit_s = random_field_elem();
+        let commitment = PopMiner::commit_batch(&batch, commit_r, commit_s);
+        let r_commit = TestnetServer::route_request(
+            &state,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/pop/commit".into(),
+                body: format_pop_commit_body(&commitment),
+                auth_header: None,
+            },
+        );
+        assert_eq!(r_commit.status_code, 200, "commit failed: {}", r_commit.body);
+        let net_diff = parse_json_u64(&r_commit.body, "network_difficulty")
+            .expect("commit must return network_difficulty");
+        assert!(net_diff >= 1);
+
+        let (epoch0, _gamma0, counterparty_id, challenge, peer_key) =
+            parse_challenge_and_peer_key(0, &r_commit.body);
+        let receipt = BilateralDeliveryReceipt::issue_from_peer_pages(
+            0,
+            counterparty_id,
+            epoch0,
+            &batch.pad_pages,
+            batch.beaver_triples.len(),
+            commitment.commit_r,
+            batch.qkd_telemetry,
+            &peer_key,
+        );
+        let proof = PopMiner::answer_challenge(&mut batch, &challenge).with_liveness(1, 1);
+
+        // 2. Submitting with payout_address WITHOUT valid difficulty_nonce is rejected with 0 payout!
+        let mut base_body = format_pop_submit_body(&proof, &receipt);
+        base_body.pop(); // strip trailing '}'
+        let missing_nonce_body = format!("{base_body},\"payout_address\":\"{payout_bech32}\"}}");
+        let r_no_nonce = TestnetServer::route_request(
+            &state,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/pop/submit".into(),
+                body: missing_nonce_body,
+                auth_header: None,
+            },
+        );
+        assert_eq!(r_no_nonce.status_code, 400);
+        assert!(r_no_nonce.body.contains("\"payout_vern\":0"));
+
+        // Balance before valid submit MUST be 0!
+        let r_acct0 = TestnetServer::route_request(
+            &state,
+            &HttpRequest {
+                method: "GET".into(),
+                path: format!("/account/{payout_bech32}"),
+                body: String::new(),
+                auth_header: None,
+            },
+        );
+        assert_eq!(r_acct0.status_code, 200);
+        assert_eq!(parse_json_u64(&r_acct0.body, "balance"), Some(0));
+
+        // 3. Grind valid LWMA-1 difficulty_nonce & submit -> credits Bech32m account!
+        let (nonce, _) = grind_pop_difficulty_nonce(
+            challenge.challenge_r,
+            &commitment.batch_commitment,
+            &payout_bech32,
+            net_diff,
+            0,
+            100_000,
+        )
+        .expect("solve testnet difficulty");
+        let valid_body = format!(
+            "{base_body},\"payout_address\":\"{payout_bech32}\",\"difficulty_nonce\":{nonce}}}"
+        );
+        let r_ok = TestnetServer::route_request(
+            &state,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/pop/submit".into(),
+                body: valid_body,
+                auth_header: None,
+            },
+        );
+        assert_eq!(r_ok.status_code, 200, "valid PoP payout failed: {}", r_ok.body);
+        let payout_vern = parse_json_u64(&r_ok.body, "payout_vern").unwrap();
+        assert!(payout_vern > 0, "valid PoP must pay > 0 vern");
+        assert!(r_ok.body.contains(&payout_bech32));
+
+        // Verify GET /account/<vrnm1...> immediately reflects exact payout!
+        let r_acct1 = TestnetServer::route_request(
+            &state,
+            &HttpRequest {
+                method: "GET".into(),
+                path: format!("/account/{payout_bech32}"),
+                body: String::new(),
+                auth_header: None,
+            },
+        );
+        assert_eq!(r_acct1.status_code, 200);
+        assert_eq!(parse_json_u64(&r_acct1.body, "balance"), Some(payout_vern));
+        state.lock().unwrap().tokenomics.check_invariants().unwrap();
+
+        // 4. Verify payout persists across node restart!
+        drop(state);
+        let recovered = TestnetState::new(cfg).expect("recover after restart");
+        assert_eq!(
+            recovered.address_balances.get(&payout_addr).copied(),
+            Some(payout_vern),
+            "Bech32m PoP mining payout must survive node restart"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

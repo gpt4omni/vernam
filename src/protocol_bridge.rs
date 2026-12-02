@@ -20,23 +20,24 @@
 //!      `FinalityGuard`, `LightClient`, and `StatelessRpcGateway` for automatic slashing and
 //!      Emergency Safety Freeze.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 use crate::agent_capability::{
+    CAP_DOMAIN_AGI_PROGRAM, CAP_DOMAIN_EXPRESS, CAP_DOMAIN_SHIELDED, CAP_DOMAIN_STREAM_CHANNEL,
     CapabilityBreachProof, SessionDelegationHeader as AgentSessionHeader,
 };
 use crate::epoch_ratchet::{EpochRatchetEngine, RatchetError, RatchetedSpdzEpoch};
 use crate::field::{PRIME_P, ct_eq_16, zeroize_u128};
 use crate::fractal_wan_mesh::ShardDeltaFraudProof;
 use crate::glass_break::{
-    GlassBreakError, MAX_UNIVERSAL_FRAUD_CERT_BYTES, RecoveryCommitteePlan, UniversalFraudCert,
-    UniversalFraudKind,
+    GlassBreakError, MAX_UNIVERSAL_FRAUD_CERT_BYTES, RecoveryCommitteePlan, RecoveryGenesisHeader,
+    UniversalFraudCert, UniversalFraudKind,
 };
 use crate::it_stream_channel::ChannelDisputeProof;
 use crate::keccak::{Sha3_256, ct_eq_32};
 use crate::ots_session::{
-    DelegationCapBreachProof, SessionDelegationHeader as OtsSessionHeader,
+    DelegationCapBreachProof, SessionDelegationHeader as OtsSessionHeader, SessionLane,
 };
 use crate::ots_sig::{
     OtsError, OtsPublicKey, OtsSignature, SignedTx, TxAuthProof, TxDomain, verify_ots_signature,
@@ -51,10 +52,16 @@ use crate::spdz_mpc::{AuthValue, BlameCertificate, SpdzCommitmentScheme, SpdzPro
 use crate::state_validity::{
     FraudProofKind, FraudProofVerifyError, NullifierKey, StateFraudProof, StateHash256,
     TxAuthError, TxAuthVerifier as StateTxAuthVerifier, TxKind, ValidatedTx,
-    verify_state_fraud_proof,
+    verify_spdz_blame_transcript, verify_state_fraud_proof,
 };
 use crate::tokenomics::ValidatorId;
 use crate::uss_it::UssVerifierKeyStore;
+
+/// Dedicated capability domain bit for cross-shard teleport sessions (disjoint from 0x01..=0x10).
+pub const CAP_DOMAIN_SHARD_TELEPORT: u8 = 0x20;
+
+/// Maximum entries cached in `WotsConsensusAuthVerifier` IT cache (DoS cap, M-14).
+const MAX_WOTS_VERIFIED_IT_MSGS: usize = 65_536;
 
 // ============================================================================
 // 1. Canonical FIPS 202 SHA3-256 Adapter (`StateHash256`)
@@ -102,7 +109,14 @@ pub fn signed_tx_slot_index(signed: &SignedTx) -> u64 {
 pub fn signed_tx_to_validated_tx(signed: &SignedTx) -> Result<ValidatedTx, OtsError> {
     let kind = match signed.tx.domain {
         TxDomain::Express | TxDomain::P2pTx => TxKind::ExpressTransfer,
-        TxDomain::Shielded => TxKind::ShieldDeposit,
+        TxDomain::Shielded => {
+            // Distinguish ShieldDeposit (recipient == 0) vs ShieldWithdraw (non-zero recipient, H-23).
+            if signed.tx.recipient.as_bytes() == &[0u8; 32] {
+                TxKind::ShieldDeposit
+            } else {
+                TxKind::ShieldWithdraw
+            }
+        }
         other => {
             return Err(OtsError::InvalidEncoding(format!(
                 "TxDomain {other:?} cannot be mapped to Express/Shielded ValidatedTx"
@@ -156,7 +170,7 @@ impl UnifiedTxAuthVerifier {
         let slot = signed_tx_slot_index(signed);
         match &self.uss_store {
             Some(mtx) => {
-                let mut guard = mtx.lock().expect("USS verifier store mutex poisoned");
+                let mut guard = mtx.lock().unwrap_or_else(|e| e.into_inner());
                 signed.verify_full(self.chain_id, self.current_height, Some(&mut guard), None)?;
             }
             None => {
@@ -192,19 +206,18 @@ impl StateTxAuthVerifier for UnifiedTxAuthVerifier {
             return Err(TxAuthError::InvalidSignature);
         }
 
+        // Check field binding AND slot == ots_leaf_index BEFORE burning any one-time USS share (H-23)!
         if !ct_eq_32(signed.tx.sender.as_bytes(), &tx.sender_addr)
             || !ct_eq_32(signed.tx.recipient.as_bytes(), &tx.recipient_addr)
             || signed.tx.amount != tx.amount
             || signed.tx.fee != tx.fee_burn
+            || signed_tx_slot_index(&signed) != tx.ots_leaf_index
         {
             return Err(TxAuthError::InvalidSignature);
         }
         let slot = self
             .verify_signed_inner(&signed)
             .map_err(|_| TxAuthError::InvalidSignature)?;
-        if slot != tx.ots_leaf_index {
-            return Err(TxAuthError::InvalidSignature);
-        }
         Ok((tx.sender_addr, slot))
     }
 }
@@ -228,6 +241,16 @@ impl SafetyTxAuthVerifier for UnifiedTxAuthVerifier {
         }
         let signed = SignedTx::from_bytes(auth_proof)
             .map_err(|e| format!("malformed SignedTx envelope: {e}"))?;
+        // Reject non-transfer domains (KeyRotate / PopCommitment / ValidatorConsensus, H-23).
+        if !matches!(
+            signed.tx.domain,
+            TxDomain::Express | TxDomain::P2pTx | TxDomain::Shielded
+        ) {
+            return Err(format!(
+                "TxDomain {:?} is not authorized for transfer auth verification",
+                signed.tx.domain
+            ));
+        }
         if tx_bytes != signed.tx.canonical_signing_bytes().as_slice() {
             return Err("tx_bytes mismatch against SignedTx canonical signing bytes".to_string());
         }
@@ -247,19 +270,24 @@ impl SafetyTxAuthVerifier for UnifiedTxAuthVerifier {
 // 3. Real WOTS+ Merkle + Optional Pure-IT Consensus Auth Verifier
 // ============================================================================
 
+#[derive(Debug, Default)]
+struct WotsItState {
+    local_it_shares: BTreeMap<ValidatorId, Vec<(u128, u128)>>,
+    verified_it_msgs: BTreeMap<(ValidatorId, Digest32), [u8; 16]>,
+}
+
 /// Production [`ConsensusAuthVerifier`] verifying validator BFT votes & equivocation proofs
 /// with real RFC 8391-style WOTS+ Merkle public keys (`OtsPublicKey`) and optional single-use
 /// Pure-IT split-verifier Carter-Wegman shares (`HybridDual` consensus).
 ///
-/// Each registered `(r, s)` IT share is **burned & zeroized on first message verification**
-/// (never reused across two distinct messages), and OTS verification is always mandatory
-/// (`ots_ok` when `!require_hybrid_dual`; `ots_ok && it_ok` when `require_hybrid_dual`).
+/// Consolidates IT share pool + verified cache under a single mutex (eliminating TOCTOU race, H-23)
+/// and implements `verify_validator_vote_non_repudiable` so Hybrid-Dual equivocators never evade
+/// slashing when their second conflicting vote is checked.
 #[derive(Debug)]
 pub struct WotsConsensusAuthVerifier {
     pub chain_id: u64,
     pub validator_pubkeys: BTreeMap<ValidatorId, OtsPublicKey>,
-    local_it_shares: Mutex<BTreeMap<ValidatorId, Vec<(u128, u128)>>>,
-    verified_it_msgs: Mutex<BTreeMap<(ValidatorId, Digest32), [u8; 16]>>,
+    it_state: Mutex<WotsItState>,
     pub require_hybrid_dual: bool,
 }
 
@@ -268,8 +296,7 @@ impl WotsConsensusAuthVerifier {
         Self {
             chain_id,
             validator_pubkeys: BTreeMap::new(),
-            local_it_shares: Mutex::new(BTreeMap::new()),
-            verified_it_msgs: Mutex::new(BTreeMap::new()),
+            it_state: Mutex::new(WotsItState::default()),
             require_hybrid_dual: false,
         }
     }
@@ -291,9 +318,10 @@ impl WotsConsensusAuthVerifier {
                 "IT share must satisfy 0 < r < PRIME_P and s < PRIME_P",
             ));
         }
-        self.local_it_shares
+        self.it_state
             .lock()
-            .expect("local_it_shares mutex poisoned")
+            .unwrap_or_else(|e| e.into_inner())
+            .local_it_shares
             .entry(validator_id)
             .or_default()
             .push((r, s));
@@ -302,9 +330,10 @@ impl WotsConsensusAuthVerifier {
 
     /// Number of unburned single-use IT shares remaining for `validator_id`.
     pub fn remaining_local_it_shares(&self, validator_id: ValidatorId) -> usize {
-        self.local_it_shares
+        self.it_state
             .lock()
-            .expect("local_it_shares mutex poisoned")
+            .unwrap_or_else(|e| e.into_inner())
+            .local_it_shares
             .get(&validator_id)
             .map_or(0, Vec::len)
     }
@@ -340,7 +369,7 @@ impl WotsConsensusAuthVerifier {
 }
 
 impl ConsensusAuthVerifier for WotsConsensusAuthVerifier {
-    fn verify_validator_vote(
+    fn verify_validator_vote_non_repudiable(
         &self,
         validator_id: ValidatorId,
         msg: &[u8],
@@ -349,13 +378,21 @@ impl ConsensusAuthVerifier for WotsConsensusAuthVerifier {
         if sig.validator_id != validator_id {
             return false;
         }
-        let ots_ok = self.validator_pubkeys.get(&validator_id).is_some_and(|pk| {
+        self.validator_pubkeys.get(&validator_id).is_some_and(|pk| {
             OtsSignature::from_bytes(&sig.ots_sig_bytes).is_ok_and(|ots_sig| {
                 verify_ots_signature(pk, TxDomain::ValidatorConsensus, self.chain_id, msg, &ots_sig)
                     .is_ok()
             })
-        });
-        if !ots_ok {
+        })
+    }
+
+    fn verify_validator_vote(
+        &self,
+        validator_id: ValidatorId,
+        msg: &[u8],
+        sig: &ValidatorVoteSig,
+    ) -> bool {
+        if !self.verify_validator_vote_non_repudiable(validator_id, msg, sig) {
             return false;
         }
         if !self.require_hybrid_dual {
@@ -365,20 +402,11 @@ impl ConsensusAuthVerifier for WotsConsensusAuthVerifier {
             return false;
         };
         let msg_hash = domain_digest_256(b"VRNM_IT_VOTE_MSG_V1", &[msg]);
-        {
-            let verified = self
-                .verified_it_msgs
-                .lock()
-                .expect("verified_it_msgs mutex poisoned");
-            if let Some(cached) = verified.get(&(validator_id, msg_hash)) {
-                return ct_eq_16(cached, tag);
-            }
+        let mut guard = self.it_state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = guard.verified_it_msgs.get(&(validator_id, msg_hash)) {
+            return ct_eq_16(cached, tag);
         }
-        let mut pool_guard = self
-            .local_it_shares
-            .lock()
-            .expect("local_it_shares mutex poisoned");
-        let Some(shares) = pool_guard.get_mut(&validator_id) else {
+        let Some(shares) = guard.local_it_shares.get_mut(&validator_id) else {
             return false;
         };
         if let Some(idx) = shares
@@ -388,11 +416,12 @@ impl ConsensusAuthVerifier for WotsConsensusAuthVerifier {
             let (mut burned_r, mut burned_s) = shares.swap_remove(idx);
             zeroize_u128(&mut burned_r);
             zeroize_u128(&mut burned_s);
-            drop(pool_guard);
-            self.verified_it_msgs
-                .lock()
-                .expect("verified_it_msgs mutex poisoned")
-                .insert((validator_id, msg_hash), *tag);
+            if guard.verified_it_msgs.len() >= MAX_WOTS_VERIFIED_IT_MSGS {
+                if let Some(first_key) = guard.verified_it_msgs.keys().next().copied() {
+                    guard.verified_it_msgs.remove(&first_key);
+                }
+            }
+            guard.verified_it_msgs.insert((validator_id, msg_hash), *tag);
             true
         } else {
             false
@@ -421,27 +450,24 @@ pub const fn map_fraud_kind(kind: FraudProofKind) -> StateViolationKind {
     }
 }
 
-/// Canonical commitment bytes representing a [`StateFraudProof`] bound to a header's `tx_root`.
+/// Canonical compact witness bytes representing a [`StateFraudProof`] (decodable directly by
+/// `InvalidStateFraudProof::verify_with_context` without any SHA3-256 `tx_root` fixed point, H-23).
 pub fn encode_state_fraud_witness(proof: &StateFraudProof) -> Vec<u8> {
-    let mut out = Vec::with_capacity(128);
-    out.extend_from_slice(b"VRNM_BRIDGE_FRAUD_V1");
-    out.extend_from_slice(&proof.offending_height.to_le_bytes());
-    out.extend_from_slice(&proof.offending_block_hash);
-    out.push(proof.kind as u8);
-    out.extend_from_slice(&proof.tx_index.to_le_bytes());
-    out.extend_from_slice(&proof.bad_header.state_root);
-    out.extend_from_slice(&proof.bad_header.tx_root);
-    out.extend_from_slice(&proof.bad_header.nullifier_root);
-    out.extend_from_slice(&proof.bad_header.supply.to_bytes());
-    out
+    proof.to_compact_fraud_bytes()
 }
 
-/// Compute the `tx_root` digest expected by `InvalidStateFraudProof::verify` for a bridged witness.
+/// Legacy compatibility helper returning `state_proof.bad_header.tx_root` directly (no longer
+/// requires an impossible SHA3-256 fixed point, H-23).
 pub fn bridged_fraud_tx_root(witness_bytes: &[u8]) -> Digest32 {
-    domain_digest_256(b"VRNM_FRAUD_WITNESS_V1", &[witness_bytes])
+    if let Some(sfp) = StateFraudProof::from_compact_fraud_bytes(witness_bytes) {
+        sfp.bad_header.tx_root
+    } else {
+        domain_digest_256(b"VRNM_FRAUD_WITNESS_V1", &[witness_bytes])
+    }
 }
 
-/// Verify a 1-honest-node [`StateFraudProof`] under `Sha3StateHash256` and bridge it into a
+/// Verify a 1-honest-node [`StateFraudProof`] under `Sha3StateHash256`, enforce exact header root
+/// equality against `(parent_header, offending_header)`, and bridge it into a
 /// [`FraudProof::InvalidState`] consumable by `FinalityGuard`, `LightClient`, and `StatelessRpcGateway`.
 pub fn bridge_state_fraud_to_safety_fraud<V: StateTxAuthVerifier>(
     state_proof: &StateFraudProof,
@@ -450,8 +476,27 @@ pub fn bridge_state_fraud_to_safety_fraud<V: StateTxAuthVerifier>(
     offending_header: BlockHeader,
     offending_qc: QuorumCertificate,
 ) -> Result<FraudProof, FraudProofVerifyError> {
-    // First independently verify the underlying 1-honest-node state fraud proof!
+    // 1. Independently verify the underlying 1-honest-node state fraud proof!
     verify_state_fraud_proof::<Sha3StateHash256, V>(state_proof, tx_verifier)?;
+    // 2. Enforce exact header field equality between state_proof and consensus BlockHeaders (H-23).
+    if state_proof.offending_height != offending_header.height
+        || state_proof.bad_header.height != offending_header.height
+        || !ct_eq_32(&state_proof.bad_header.tx_root, &offending_header.tx_root)
+        || !ct_eq_32(&state_proof.bad_header.state_root, &offending_header.state_root)
+        || !ct_eq_32(
+            &state_proof.bad_header.nullifier_root,
+            &offending_header.nullifier_root,
+        )
+        || state_proof.prev_header.height != parent_header.height
+        || !ct_eq_32(&state_proof.prev_header.state_root, &parent_header.state_root)
+        || !ct_eq_32(
+            &state_proof.prev_header.nullifier_root,
+            &parent_header.nullifier_root,
+        )
+    {
+        return Err(FraudProofVerifyError::HeaderHashMismatch);
+    }
+
     let witness_bytes = encode_state_fraud_witness(state_proof);
     let violation = map_fraud_kind(state_proof.kind);
     let details = format!(
@@ -472,8 +517,21 @@ pub fn bridge_state_fraud_to_safety_fraud<V: StateTxAuthVerifier>(
 // 5. v4.0 Compact Fraud Proofs -> Glass-Break UniversalFraudCert (<= 4,096 B)
 // ============================================================================
 
-/// Zero-copy conversion from [`OtsSessionHeader`] (`ots_session`) to [`AgentSessionHeader`]
-/// (`agent_capability`) so cold-signed root delegations unify cleanly across all lanes.
+/// Exhaustive, privilege-safe mapping from sequential [`SessionLane`] enum discriminants into
+/// disjoint `CAP_DOMAIN_*` bitmasks (fixes C-28 cross-lane privilege escalation).
+#[inline]
+pub const fn map_session_lane_to_cap_domain(lane: SessionLane) -> u8 {
+    match lane {
+        SessionLane::Express => CAP_DOMAIN_EXPRESS,
+        SessionLane::Shielded => CAP_DOMAIN_SHIELDED,
+        SessionLane::ItStreamChannel => CAP_DOMAIN_STREAM_CHANNEL,
+        SessionLane::AgentCapability => CAP_DOMAIN_AGI_PROGRAM,
+        SessionLane::ShardTeleport => CAP_DOMAIN_SHARD_TELEPORT,
+    }
+}
+
+/// Safe conversion from [`OtsSessionHeader`] (`ots_session`) to [`AgentSessionHeader`]
+/// (`agent_capability`) translating sequential `SessionLane` variants into exact `CAP_DOMAIN_*` bits.
 impl From<&OtsSessionHeader> for AgentSessionHeader {
     #[inline]
     fn from(h: &OtsSessionHeader) -> Self {
@@ -483,7 +541,7 @@ impl From<&OtsSessionHeader> for AgentSessionHeader {
             epoch_start: h.epoch_start,
             epoch_end: h.epoch_end,
             max_spend_cap: h.max_spend_cap,
-            allowed_lane: h.allowed_lane.to_u8(),
+            allowed_lane: map_session_lane_to_cap_domain(h.allowed_lane),
             session_key_root: h.session_key_root,
         }
     }
@@ -496,14 +554,17 @@ impl From<OtsSessionHeader> for AgentSessionHeader {
     }
 }
 
-/// Bridge a compact `state_validity::StateFraudProof` (`<= 3,584 B`) into a `<= 4,096 B`
-/// [`UniversalFraudCert`] consumable by `GlassBreakCoordinator`.
+/// Verify and bridge a compact `state_validity::StateFraudProof` (`<= 3,584 B`) into a
+/// self-verifying `<= 4,096 B` [`UniversalFraudCert`] consumable by `GlassBreakCoordinator` (C-19).
 pub fn bridge_state_fraud_to_universal_cert(
     proof: &StateFraudProof,
     shard_id: u16,
     epoch: u64,
     offenders: Vec<ValidatorId>,
 ) -> Result<UniversalFraudCert, GlassBreakError> {
+    let tx_v = UnifiedTxAuthVerifier::public_ots(1, proof.offending_height);
+    verify_state_fraud_proof::<Sha3StateHash256, _>(proof, &tx_v)
+        .map_err(|e| GlassBreakError::InvalidProof(format!("StateFraudProof invalid: {e:?}")))?;
     let evidence = proof.to_compact_fraud_bytes();
     let digest_a = proof.prev_header.header_hash::<Sha3StateHash256>();
     let mut digest_b = proof.offending_block_hash;
@@ -524,19 +585,30 @@ pub fn bridge_state_fraud_to_universal_cert(
     Ok(cert)
 }
 
-/// Bridge a dishonest-majority SPDZ [`BlameCertificate`] (`<= 160 B`) into a `<= 4,096 B`
-/// [`UniversalFraudCert`] for 100% culprit slashing & Glass-Break recovery.
+/// Verify and bridge a dishonest-majority SPDZ [`BlameCertificate`] (`<= 160 B`) into a
+/// self-verifying `<= 4,096 B` [`UniversalFraudCert`] (C-19).
+///
+/// Rejects `blame.culprit_party == None` (never slashes an unattributed fallback validator!)
+/// and maps `culprit_party` through `committee_map` when provided.
 pub fn bridge_spdz_blame_to_universal_cert(
     blame: &BlameCertificate,
     shard_id: u16,
     epoch: u64,
-    fallback_offender: ValidatorId,
+    committee_map: &[ValidatorId],
 ) -> Result<UniversalFraudCert, GlassBreakError> {
+    verify_spdz_blame_transcript(blame, None).map_err(|e| {
+        GlassBreakError::InvalidProof(format!("SPDZ blame transcript verification failed: {e:?}"))
+    })?;
+    let party_idx = blame.culprit_party.ok_or_else(|| {
+        GlassBreakError::InvalidProof("SPDZ blame without attributed culprit_party cannot slash".into())
+    })? as usize;
+    let culprit = *committee_map.get(party_idx).ok_or_else(|| {
+        GlassBreakError::InvalidProof(format!(
+            "SPDZ culprit_party {party_idx} out of bounds for committee_map len {}",
+            committee_map.len()
+        ))
+    })?;
     let evidence = blame.to_compact_fraud_bytes();
-    let culprit = blame
-        .culprit_party
-        .map(|p| p as ValidatorId)
-        .unwrap_or(fallback_offender);
     let digest_a = domain_digest_256(b"VRNM_SPDZ_SESSION_V4", &[&blame.session_id.to_le_bytes()]);
     let digest_b = domain_digest_256(b"VRNM_SPDZ_BLAME_V4", &[&evidence]);
     UniversalFraudCert::new(
@@ -551,13 +623,18 @@ pub fn bridge_spdz_blame_to_universal_cert(
     )
 }
 
-/// Bridge an AGI prompt-injection [`CapabilityBreachProof`] (`<= 640 B`) into a `<= 4,096 B`
-/// [`UniversalFraudCert`].
+/// Verify and bridge an AGI prompt-injection [`CapabilityBreachProof`] (`<= 640 B`) into a
+/// `<= 4,096 B` [`UniversalFraudCert`] (C-19).
 pub fn bridge_capability_breach_to_universal_cert(
     breach: &CapabilityBreachProof,
     epoch: u64,
     offender_id: ValidatorId,
 ) -> Result<UniversalFraudCert, GlassBreakError> {
+    if breach.sig_digest == [0u8; 32] || !breach.verify_stateless() {
+        return Err(GlassBreakError::InvalidProof(
+            "CapabilityBreachProof failed verification".into(),
+        ));
+    }
     let evidence = breach.to_compact_fraud_bytes();
     let digest_a = breach.cert_id;
     let digest_b = domain_digest_256(b"VRNM_CAP_BREACH_V4", &[&evidence]);
@@ -573,14 +650,24 @@ pub fn bridge_capability_breach_to_universal_cert(
     )
 }
 
-/// Bridge a stale-state `ItStreamChannel` [`ChannelDisputeProof`] (`<= 256 B`) into a `<= 4,096 B`
-/// [`UniversalFraudCert`] slashing the cheating channel counterparty 100%.
+/// Verify and bridge a stale-state `ItStreamChannel` [`ChannelDisputeProof`] (`<= 256 B`) into a
+/// `<= 4,096 B` [`UniversalFraudCert`] of kind [`UniversalFraudKind::ChannelDispute`]
+/// (slashes counterparty ONLY; NEVER maps to `StateFraud` and NEVER freezes the L1 shard, C-19!).
 pub fn bridge_channel_dispute_to_universal_cert(
     dispute: &ChannelDisputeProof,
     shard_id: u16,
     epoch: u64,
     offender_id: ValidatorId,
 ) -> Result<UniversalFraudCert, GlassBreakError> {
+    if dispute.newer_seq <= dispute.stale_seq
+        || dispute.newer_cumulative <= dispute.stale_cumulative
+        || dispute.revealed_r == 0
+        || !dispute.verify_dispute(dispute.revealed_r, dispute.revealed_newer_pad)
+    {
+        return Err(GlassBreakError::InvalidProof(
+            "ChannelDisputeProof failed cryptographic verification".into(),
+        ));
+    }
     let evidence = dispute.to_compact_fraud_bytes();
     let digest_a = domain_digest_256(
         b"VRNM_CHAN_STALE_V4",
@@ -588,7 +675,7 @@ pub fn bridge_channel_dispute_to_universal_cert(
     );
     let digest_b = domain_digest_256(b"VRNM_CHAN_NEWER_V4", &[&evidence]);
     UniversalFraudCert::new(
-        UniversalFraudKind::StateFraud,
+        UniversalFraudKind::ChannelDispute,
         shard_id,
         epoch,
         dispute.newer_seq,
@@ -599,13 +686,21 @@ pub fn bridge_channel_dispute_to_universal_cert(
     )
 }
 
-/// Bridge an offline-delegated OTS session [`DelegationCapBreachProof`] (`<= 3,500 B`) into a
-/// `<= 4,096 B` [`UniversalFraudCert`].
+/// Verify and bridge an offline-delegated OTS session [`DelegationCapBreachProof`] (`<= 3,500 B`)
+/// into a `<= 4,096 B` [`UniversalFraudCert`] (C-19).
 pub fn bridge_delegation_breach_to_universal_cert(
     breach: &DelegationCapBreachProof,
     epoch: u64,
     offender_id: ValidatorId,
 ) -> Result<UniversalFraudCert, GlassBreakError> {
+    if breach.offending_tx_bytes.is_empty() {
+        return Err(GlassBreakError::InvalidProof(
+            "DelegationCapBreachProof requires non-empty offending_tx_bytes".into(),
+        ));
+    }
+    breach
+        .verify()
+        .map_err(|e| GlassBreakError::InvalidProof(e.to_string()))?;
     let evidence = breach
         .to_compact_fraud_bytes()
         .map_err(|e| GlassBreakError::InvalidProof(e.to_string()))?;
@@ -623,13 +718,21 @@ pub fn bridge_delegation_breach_to_universal_cert(
     )
 }
 
-/// Bridge a Fractal WAN Mesh [`ShardDeltaFraudProof`] (`<= 3,500 B`) emitted by any 1 honest DAS
-/// watcher into a `<= 4,096 B` [`UniversalFraudCert`] isolating & slashing ONLY that shard!
+/// Verify and bridge a Fractal WAN Mesh [`ShardDeltaFraudProof`] (`<= 3,500 B`) emitted by any
+/// 1 honest DAS watcher into a self-verifying `<= 4,096 B` [`UniversalFraudCert`] (C-19).
 pub fn bridge_shard_delta_fraud_to_universal_cert(
     proof: &ShardDeltaFraudProof,
+    rlc_gamma: u128,
     offenders: Vec<ValidatorId>,
 ) -> Result<UniversalFraudCert, GlassBreakError> {
-    let evidence = proof.to_compact_fraud_bytes();
+    proof
+        .verify_fraud(rlc_gamma)
+        .map_err(|e| GlassBreakError::InvalidProof(e.to_string()))?;
+    let raw_sdfp = proof.to_compact_fraud_bytes();
+    let mut evidence = Vec::with_capacity(20 + raw_sdfp.len());
+    evidence.extend_from_slice(b"SDFG");
+    evidence.extend_from_slice(&rlc_gamma.to_le_bytes());
+    evidence.extend_from_slice(&raw_sdfp);
     let digest_a = domain_digest_256(b"VRNM_SHARD_HDR_V4", &[&proof.bad_header.to_bytes()]);
     let digest_b = domain_digest_256(b"VRNM_SHARD_DELTA_FRAUD_V4", &[&evidence]);
     UniversalFraudCert::new(
@@ -644,18 +747,53 @@ pub fn bridge_shard_delta_fraud_to_universal_cert(
     )
 }
 
-/// Bridge [`GlassBreakCoordinator`]'s deterministic [`RecoveryCommitteePlan`] directly into
-/// [`EpochRatchetEngine::handover_spdz_committee`], cleanly reconstituting the shard's SPDZ
-/// shielded ledger under a brand-new global MAC key `alpha_new` across the exact surviving +
-/// promoted honest-minority committee size (`plan.reconstituted_committee.len()`).
+/// Bridge an ACTIVATED, quorum-verified [`RecoveryGenesisHeader`] + [`RecoveryCommitteePlan`]
+/// directly into [`EpochRatchetEngine::handover_spdz_committee`], refusing to handover on an
+/// unverified or epoch-mismatched recovery plan (M-10).
+#[allow(clippy::too_many_arguments)]
 pub fn handover_spdz_for_glass_break_plan<C: SpdzCommitmentScheme>(
     ratchet: &mut EpochRatchetEngine,
     plan: &RecoveryCommitteePlan,
+    recovery_header: &RecoveryGenesisHeader,
+    verifier: &dyn ConsensusAuthVerifier,
     session_id: u64,
     old_engine: SpdzProtocolEngine,
     old_slots: Vec<AuthValue>,
     commit_scheme: &C,
 ) -> Result<RatchetedSpdzEpoch, RatchetError> {
+    let expected = plan.build_genesis_header();
+    if recovery_header.shard_id != plan.shard_id
+        || recovery_header.recovery_epoch != plan.recovery_epoch
+        || recovery_header.parent_checkpoint_height != expected.parent_checkpoint_height
+        || recovery_header.parent_checkpoint_hash != expected.parent_checkpoint_hash
+        || recovery_header.parent_state_root != expected.parent_state_root
+        || recovery_header.slashed_offenders_root != expected.slashed_offenders_root
+        || recovery_header.new_validator_set_root != expected.new_validator_set_root
+        || recovery_header.fraud_bundle_root != expected.fraud_bundle_root
+    {
+        return Err(RatchetError::EpochExpired {
+            share_epoch: recovery_header.recovery_epoch,
+            active_epoch: plan.recovery_epoch,
+        });
+    }
+    let new_set: BTreeSet<ValidatorId> = plan.reconstituted_committee.iter().copied().collect();
+    if new_set.len() < 4 {
+        return Err(RatchetError::EmptyCommittee);
+    }
+    let f_new = (new_set.len() - 1) / 3;
+    let q_new = 2 * f_new + 1;
+    let msg = recovery_header.sign_bytes();
+    let mut valid_signers = BTreeSet::new();
+    for sig in &recovery_header.signatures {
+        if new_set.contains(&sig.validator_id)
+            && verifier.verify_validator_vote(sig.validator_id, &msg, sig)
+        {
+            valid_signers.insert(sig.validator_id);
+        }
+    }
+    if valid_signers.len() < q_new {
+        return Err(RatchetError::EmptyCommittee);
+    }
     ratchet.handover_spdz_committee(
         session_id,
         old_engine,
@@ -857,5 +995,48 @@ mod tests {
         let _ = fs::remove_dir_all(&d0);
         let _ = fs::remove_dir_all(&d1);
         let _ = fs::remove_dir_all(&d2);
+    }
+
+    #[test]
+    fn test_c28_regression_session_lane_to_cap_domain_bitmask_exact_mapping() {
+        let make_hdr = |lane: SessionLane| {
+            OtsSessionHeader::new(
+                1,
+                0,
+                1,
+                10,
+                1_000,
+                100,
+                lane,
+                VernamAddress::from_bytes([0x11; 32]),
+                [0x22; 32],
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            AgentSessionHeader::from(&make_hdr(SessionLane::Express)).allowed_lane,
+            CAP_DOMAIN_EXPRESS
+        );
+        assert_eq!(
+            AgentSessionHeader::from(&make_hdr(SessionLane::Shielded)).allowed_lane,
+            CAP_DOMAIN_SHIELDED
+        );
+        // Must be 0x04 (STREAM_CHANNEL), NEVER 0x03 (EXPRESS | SHIELDED)!
+        assert_eq!(
+            AgentSessionHeader::from(&make_hdr(SessionLane::ItStreamChannel)).allowed_lane,
+            CAP_DOMAIN_STREAM_CHANNEL
+        );
+        // Must be 0x10 (AGI_PROGRAM), NEVER 0x04 (STREAM_CHANNEL)!
+        assert_eq!(
+            AgentSessionHeader::from(&make_hdr(SessionLane::AgentCapability)).allowed_lane,
+            CAP_DOMAIN_AGI_PROGRAM
+        );
+        // Must be disjoint 0x20 (SHARD_TELEPORT), NEVER 0x05 (EXPRESS | STREAM_CHANNEL)!
+        let tp_lane = AgentSessionHeader::from(&make_hdr(SessionLane::ShardTeleport)).allowed_lane;
+        assert_eq!(tp_lane, CAP_DOMAIN_SHARD_TELEPORT);
+        assert_eq!(
+            tp_lane & (CAP_DOMAIN_EXPRESS | CAP_DOMAIN_SHIELDED | CAP_DOMAIN_STREAM_CHANNEL | CAP_DOMAIN_AGI_PROGRAM),
+            0
+        );
     }
 }

@@ -97,6 +97,61 @@ pub const DEFAULT_RCT_BIT_CUTOFF: usize = 40;
 /// NIST SP 800-90B Adaptive Proportion Test window size in bytes.
 pub const DEFAULT_APT_WINDOW_BYTES: usize = 512;
 
+/// Compute the canonical SHA3-256 Proof-of-Pad network difficulty digest binding
+/// `(challenge_r, pad_commitment, payout_addr, difficulty_nonce)` under domain `"VRNM_POP_DIFF_V1"`.
+pub fn pop_difficulty_digest(
+    challenge_r: u128,
+    pad_commitment: &[u8; 16],
+    payout_addr: &str,
+    difficulty_nonce: u64,
+) -> [u8; 32] {
+    let mut preimage = Vec::with_capacity(16 + 16 + 16 + payout_addr.len() + 8);
+    preimage.extend_from_slice(b"VRNM_POP_DIFF_V1");
+    preimage.extend_from_slice(&challenge_r.to_le_bytes());
+    preimage.extend_from_slice(pad_commitment);
+    preimage.extend_from_slice(payout_addr.as_bytes());
+    preimage.extend_from_slice(&difficulty_nonce.to_le_bytes());
+    crate::keccak::sha3_256(&preimage)
+}
+
+/// Verify that `difficulty_nonce` satisfies `required_difficulty` under LWMA-1
+/// [`crate::tokenomics::NetworkDifficultyController::meets_target`].
+pub fn verify_pop_difficulty(
+    challenge_r: u128,
+    pad_commitment: &[u8; 16],
+    payout_addr: &str,
+    difficulty_nonce: u64,
+    required_difficulty: u64,
+) -> bool {
+    let digest = pop_difficulty_digest(challenge_r, pad_commitment, payout_addr, difficulty_nonce);
+    crate::tokenomics::NetworkDifficultyController::meets_target(&digest, required_difficulty)
+}
+
+/// Grind a valid `difficulty_nonce` starting from `start_nonce` up to `max_iters` attempts.
+pub fn grind_pop_difficulty_nonce(
+    challenge_r: u128,
+    pad_commitment: &[u8; 16],
+    payout_addr: &str,
+    required_difficulty: u64,
+    start_nonce: u64,
+    max_iters: u64,
+) -> Option<(u64, u64)> {
+    let mut nonce = start_nonce;
+    for attempt in 1..=max_iters {
+        if verify_pop_difficulty(
+            challenge_r,
+            pad_commitment,
+            payout_addr,
+            nonce,
+            required_difficulty,
+        ) {
+            return Some((nonce, attempt));
+        }
+        nonce = nonce.wrapping_add(1);
+    }
+    None
+}
+
 // ============================================================================
 // Errors & Audit Policy
 // ============================================================================
@@ -2848,6 +2903,8 @@ impl PopAuditor {
                 pairing_schedule.epoch, challenge.epoch
             )));
         }
+        // H-28: Always bind challenge_r, pad_slot_indices, and beaver_slot_index to the epoch beacon!
+        Self::verify_beacon_challenge_binding(challenge, pairing_schedule.beacon_gamma)?;
 
         // 1. Require a counterparty bilateral delivery receipt and verification key.
         let receipt = peer_receipt.ok_or(PopError::MissingPeerReceipt(
@@ -4825,5 +4882,50 @@ mod tests {
         )
         .expect("honest authenticated bilateral PoP must succeed");
         assert_eq!(receipt.validator_id, 0);
+
+        // 5. H-28: Tampered challenge_r (not bound to beacon_gamma) MUST be rejected!
+        let mut bad_challenge = challenge.clone();
+        bad_challenge.challenge_r ^= 1;
+        let err_beacon = PopAuditor::verify_authenticated_beacon_bilateral_proof(
+            &sub,
+            &bad_challenge,
+            Some(&peer_key),
+            &schedule,
+            &mut replay,
+            &policy,
+            &auth,
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(err_beacon, PopError::ChallengeMismatch(_)));
+
+        // 6. LWMA-1 PoP difficulty grinding and verification!
+        let pad_commit = sub.authenticated_commitment.commitment.batch_commitment;
+        let payout = "vrnm1qtestpayoutaddress000000000000000000";
+        let (nonce, attempts) =
+            grind_pop_difficulty_nonce(challenge.challenge_r, &pad_commit, payout, 16, 0, 100_000)
+                .expect("difficulty 16 must solve quickly");
+        assert!(attempts >= 1);
+        assert!(verify_pop_difficulty(
+            challenge.challenge_r,
+            &pad_commit,
+            payout,
+            nonce,
+            16
+        ));
+        // Wrong payout address invalidates the difficulty nonce!
+        let mut wrong_passed = 0usize;
+        for d in 0..8u64 {
+            if verify_pop_difficulty(
+                challenge.challenge_r,
+                &pad_commit,
+                "vrnm1qotheraddr",
+                nonce.wrapping_add(d),
+                1_000_000,
+            ) {
+                wrong_passed += 1;
+            }
+        }
+        assert_eq!(wrong_passed, 0, "random nonces must fail high difficulty");
     }
 }

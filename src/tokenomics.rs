@@ -12,7 +12,7 @@
 //!   epoch rewards pay equal honest participation plus capped verified entropy/MPC availability,
 //!   never stake-compounding wealth.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 
 use crate::field::{PRIME_P, add_mod, ct_eq_16, mul_mod, random_field_elem, zeroize_u128};
@@ -20,17 +20,41 @@ use crate::field::{PRIME_P, add_mod, ct_eq_16, mul_mod, random_field_elem, zeroi
 /// Base unit subdivision: `1 VRNM = 100_000_000 vern` (8 decimal places).
 pub const VERN_PER_VRNM: u64 = 100_000_000;
 
-/// Absolute hard supply cap: 21,000,000 VRNM (`2_100_000_000_000_000 vern`).
+/// Initial emission reference scale: 21,000,000 VRNM (`2_100_000_000_000_000 vern`).
+///
+/// Retained as `MAX_SUPPLY` for genesis/reference compatibility across modules while v4.1
+/// monetary policy uses smooth continuous decay down to perpetual [`TAIL_EMISSION_FLOOR`]
+/// offset by permanent 20% fee burn (`DEFAULT_FEE_BURN_BPS = 2_000`).
 pub const MAX_SUPPLY: u64 = 21_000_000 * VERN_PER_VRNM;
 
-/// Number of epochs per halving era (210,000 epochs).
+/// Alias documenting `MAX_SUPPLY` as the initial emission reference scale.
+pub const INITIAL_EMISSION_REFERENCE: u64 = MAX_SUPPLY;
+
+/// Legacy halving era length retained as a reference constant.
 pub const EPOCHS_PER_HALVING: u64 = 210_000;
 
 /// Initial epoch block subsidy: 50 VRNM (`5_000_000_000 vern`).
-///
-/// Exact geometric sum over all halving eras:
-/// `sum_{h=0..64} (INITIAL_EPOCH_REWARD >> h) * EPOCHS_PER_HALVING < MAX_SUPPLY`.
 pub const INITIAL_EPOCH_REWARD: u64 = 50 * VERN_PER_VRNM;
+
+/// Perpetual tail emission floor: 0.5 VRNM (`50_000_000 vern`) per epoch.
+///
+/// Replaces Bitcoin's zero-subsidy halving cliff with a permanent validator security budget
+/// automatically balanced (or turned net deflationary) by permanent 20% fee burn.
+pub const TAIL_EMISSION_FLOOR: u64 = 50_000_000;
+
+/// Integer fixed-point per-epoch smooth decay shift (`r_{e+1} = r_e * (1 - 2^-14)`).
+pub const SMOOTH_DECAY_SHIFT: u32 = 14;
+
+/// Fixed-point Q60 scale (`2^60`) used for overflow-free deterministic integer exponentiation.
+const SMOOTH_DECAY_Q60_SCALE: u128 = 1u128 << 60;
+
+/// Single-epoch Q60 decay multiplier (`1 - 2^-14` in Q60).
+const SMOOTH_DECAY_Q60_STEP: u128 =
+    SMOOTH_DECAY_Q60_SCALE - (SMOOTH_DECAY_Q60_SCALE >> SMOOTH_DECAY_SHIFT);
+
+/// Epoch beyond which `(1 - 2^-14)^epoch * INITIAL_EPOCH_REWARD` is guaranteed below
+/// [`TAIL_EMISSION_FLOOR`] (`ln(100) * 2^14 ~= 75_451` epochs).
+pub const SMOOTH_TAIL_REACHED_EPOCH: u64 = 80_000;
 
 /// Basis-point denominator (100% = 10,000 bps).
 pub const BPS_DENOMINATOR: u16 = 10_000;
@@ -68,32 +92,75 @@ pub type ValidatorId = u64;
 /// 128-bit information-theoretic Carter-Wegman MAC tag over F_(2^127 - 1).
 pub type AuditTag = [u8; 16];
 
-/// Deterministic halving epoch issuance in `vern`.
-///
-/// Guaranteed across all epochs `0..u64::MAX` that the cumulative sum never exceeds `MAX_SUPPLY`.
+/// Deterministic integer-only Q60 exponentiation `(1 - 2^-14)^exp` (zero floating point,
+/// zero overflow, O(log exp) worst-case, O(1) once tail floor is reached).
 #[inline]
-pub const fn epoch_reward(epoch: u64) -> u64 {
-    let halvings = epoch / EPOCHS_PER_HALVING;
-    if halvings >= 64 {
-        0
+const fn smooth_decay_factor_q60(epoch: u64) -> u128 {
+    if epoch == 0 {
+        return SMOOTH_DECAY_Q60_SCALE;
+    }
+    if epoch >= SMOOTH_TAIL_REACHED_EPOCH {
+        return 0;
+    }
+    let mut acc: u128 = SMOOTH_DECAY_Q60_SCALE;
+    let mut base: u128 = SMOOTH_DECAY_Q60_STEP;
+    let mut exp: u64 = epoch;
+    while exp > 0 {
+        if (exp & 1) == 1 {
+            acc = (acc * base) >> 60;
+        }
+        base = (base * base) >> 60;
+        exp >>= 1;
+    }
+    acc
+}
+
+/// Deterministic integer-only smooth continuous decay epoch reward with perpetual
+/// `0.5 VRNM` ([`TAIL_EMISSION_FLOOR`]) security budget floor.
+///
+/// Decays smoothly every epoch from `50 VRNM` (`5_000_000_000 vern`) by factor `(1 - 2^-14)`
+/// with zero 50% halving cliff drops and converges permanently to `0.5 VRNM` (`50_000_000 vern`).
+#[inline]
+pub const fn smooth_epoch_reward(epoch: u64) -> u64 {
+    if epoch == 0 {
+        return INITIAL_EPOCH_REWARD;
+    }
+    if epoch >= SMOOTH_TAIL_REACHED_EPOCH {
+        return TAIL_EMISSION_FLOOR;
+    }
+    let factor = smooth_decay_factor_q60(epoch);
+    let decayed = (((INITIAL_EPOCH_REWARD as u128) * factor) >> 60) as u64;
+    if decayed < TAIL_EMISSION_FLOOR {
+        TAIL_EMISSION_FLOOR
     } else {
-        INITIAL_EPOCH_REWARD >> halvings
+        decayed
     }
 }
 
-/// Exact total issuance across all halving eras under the canonical schedule.
+/// Canonical epoch issuance in `vern`: delegates directly to [`smooth_epoch_reward`].
+#[inline]
+pub const fn epoch_reward(epoch: u64) -> u64 {
+    smooth_epoch_reward(epoch)
+}
+
+/// Cumulative smooth-decay issuance over the initial transition window `0..SMOOTH_TAIL_REACHED_EPOCH`
+/// before steady-state perpetual `TAIL_EMISSION_FLOOR` (`0.5 VRNM` / epoch).
 pub const fn total_scheduled_issuance() -> u64 {
     let mut total: u64 = 0;
-    let mut era: u64 = 0;
-    while era < 64 {
-        let per_epoch = INITIAL_EPOCH_REWARD >> era;
-        if per_epoch == 0 {
-            break;
-        }
-        total += per_epoch * EPOCHS_PER_HALVING;
-        era += 1;
+    let mut ep: u64 = 0;
+    while ep < SMOOTH_TAIL_REACHED_EPOCH {
+        total = total.saturating_add(smooth_epoch_reward(ep));
+        ep += 1;
     }
     total
+}
+
+/// Upper bound on cumulative minted supply at `epoch` (genesis reference `MAX_SUPPLY` plus
+/// perpetual tail emission allowance per elapsed epoch). Used for standalone header checks
+/// while per-epoch transitions enforce the exact 1-vern `smooth_epoch_reward(epoch)` ceiling.
+#[inline]
+pub const fn max_cumulative_supply_at_epoch(epoch: u64) -> u64 {
+    MAX_SUPPLY.saturating_add(epoch.saturating_mul(TAIL_EMISSION_FLOOR))
 }
 
 /// Errors returned by the Vernam tokenomics engine.
@@ -883,15 +950,22 @@ impl TokenomicsEngine {
     }
 
     /// Withdraw a validator's earned Proof-of-Pad rewards into liquid supply.
+    ///
+    /// Permanently ejected equivocators are blocked from withdrawing rewards (M-12).
     pub fn withdraw_validator_rewards(
         &mut self,
         validator_id: ValidatorId,
     ) -> Result<u64, TokenomicsError> {
-        let amount = self
-            .vaults
-            .get(&validator_id)
-            .ok_or(TokenomicsError::ValidatorNotFound(validator_id))?
-            .reward_balance;
+        let (status, amount) = {
+            let v = self
+                .vaults
+                .get(&validator_id)
+                .ok_or(TokenomicsError::ValidatorNotFound(validator_id))?;
+            (v.status, v.reward_balance)
+        };
+        if status == ValidatorStatus::Ejected {
+            return Err(TokenomicsError::ValidatorEjected(validator_id));
+        }
         let new_total_rewards = self
             .total_validator_rewards
             .checked_sub(amount)
@@ -907,6 +981,34 @@ impl TokenomicsEngine {
         self.total_validator_rewards = new_total_rewards;
         self.liquid_supply = new_liquid;
         Ok(amount)
+    }
+
+    /// Mint a deterministic verified Proof-of-Pad mining payout directly into `liquid_supply`,
+    /// strictly capped at `smooth_epoch_reward(self.current_epoch)` and checked against `u64`
+    /// overflow while preserving exact conservation `circulating_supply + total_burned == total_minted`.
+    pub fn mint_pop_mining_payout(&mut self, requested_amount: u64) -> Result<u64, TokenomicsError> {
+        let max_epoch_mint = smooth_epoch_reward(self.current_epoch);
+        if requested_amount == 0 || requested_amount > max_epoch_mint {
+            return Err(TokenomicsError::SupplyCapExceeded);
+        }
+        let new_minted = self
+            .total_minted
+            .checked_add(requested_amount)
+            .ok_or(TokenomicsError::SupplyCapExceeded)?;
+        let new_circ = self
+            .circulating_supply
+            .checked_add(requested_amount)
+            .ok_or(TokenomicsError::InvariantViolation(
+                "circulating_supply overflow",
+            ))?;
+        let new_liquid = self
+            .liquid_supply
+            .checked_add(requested_amount)
+            .ok_or(TokenomicsError::InvariantViolation("liquid_supply overflow"))?;
+        self.total_minted = new_minted;
+        self.circulating_supply = new_circ;
+        self.liquid_supply = new_liquid;
+        Ok(requested_amount)
     }
 
     /// Collect a transaction fee under the Pad-Burn fee model (`Express` vs `Shielded`).
@@ -1003,6 +1105,15 @@ impl TokenomicsEngine {
 
         let slash_amount =
             ((vault.bond as u128 * offense.slash_bps() as u128) / BPS_DENOMINATOR as u128) as u64;
+        // M-12: On permanent ejection (Equivocation), also confiscate & burn any unwithdrawn rewards!
+        let confiscated_rewards = if matches!(offense, SlashingOffense::Equivocation) {
+            vault.reward_balance
+        } else {
+            0
+        };
+        let total_burn_delta = slash_amount
+            .checked_add(confiscated_rewards)
+            .ok_or(TokenomicsError::InvariantViolation("slash burn overflow"))?;
 
         let remaining_bond = vault
             .bond
@@ -1012,20 +1123,29 @@ impl TokenomicsEngine {
             .total_bonded
             .checked_sub(slash_amount)
             .ok_or(TokenomicsError::InvariantViolation("total_bonded underflow"))?;
+        let new_total_rewards = self
+            .total_validator_rewards
+            .checked_sub(confiscated_rewards)
+            .ok_or(TokenomicsError::InvariantViolation(
+                "total_validator_rewards underflow",
+            ))?;
         let new_circ = self
             .circulating_supply
-            .checked_sub(slash_amount)
+            .checked_sub(total_burn_delta)
             .ok_or(TokenomicsError::InvariantViolation(
                 "circulating_supply underflow",
             ))?;
         let new_total_burned = self
             .total_burned
-            .checked_add(slash_amount)
+            .checked_add(total_burn_delta)
             .ok_or(TokenomicsError::InvariantViolation("total_burned overflow"))?;
 
         vault.bond = remaining_bond;
+        if confiscated_rewards > 0 {
+            vault.reward_balance = 0;
+        }
         vault.slashing_events = vault.slashing_events.saturating_add(1);
-        vault.total_slashed = vault.total_slashed.saturating_add(slash_amount);
+        vault.total_slashed = vault.total_slashed.saturating_add(total_burn_delta);
         vault.forfeited_current_epoch = true;
 
         vault.status = match offense {
@@ -1040,8 +1160,9 @@ impl TokenomicsEngine {
         let new_status = vault.status;
 
         self.total_bonded = new_total_bonded;
+        self.total_validator_rewards = new_total_rewards;
         self.total_burned = new_total_burned;
-        self.total_slashed_burned = self.total_slashed_burned.saturating_add(slash_amount);
+        self.total_slashed_burned = self.total_slashed_burned.saturating_add(total_burn_delta);
         self.circulating_supply = new_circ;
 
         Ok(SlashingReceipt {
@@ -1094,22 +1215,27 @@ impl TokenomicsEngine {
         let mut total_distributed: u64 = 0;
 
         if !eligible.is_empty() {
-            let scheduled = epoch_reward(epoch);
-            let remaining_cap = MAX_SUPPLY.saturating_sub(self.total_minted);
-            subsidy_minted = scheduled.min(remaining_cap);
+            let scheduled = smooth_epoch_reward(epoch);
+            let remaining_u64_headroom = u64::MAX.saturating_sub(self.total_minted);
+            let circ_headroom = u64::MAX.saturating_sub(self.circulating_supply);
+            let fee_headroom = u64::MAX.saturating_sub(self.pending_fee_rewards);
+            subsidy_minted = scheduled
+                .min(remaining_u64_headroom)
+                .min(circ_headroom)
+                .min(fee_headroom);
 
             self.total_minted = self
                 .total_minted
                 .checked_add(subsidy_minted)
-                .expect("clamped to MAX_SUPPLY");
+                .expect("clamped to u64 headroom");
             self.circulating_supply = self
                 .circulating_supply
                 .checked_add(subsidy_minted)
-                .expect("bounded by MAX_SUPPLY");
+                .expect("clamped to u64 headroom");
 
             let available_fees = self.pending_fee_rewards;
             let total_pool_u128 = (subsidy_minted as u128) + (available_fees as u128);
-            let total_pool = u64::try_from(total_pool_u128).expect("bounded by MAX_SUPPLY");
+            let total_pool = u64::try_from(total_pool_u128).expect("bounded by u64::MAX");
 
             let count = eligible.len() as u128;
             let total_entropy_score: u128 = eligible.iter().map(|&(_, s)| s as u128).sum();
@@ -1188,9 +1314,6 @@ impl TokenomicsEngine {
 
     /// Verify all supply and accounting invariants to the exact `vern` (panic-free via u128).
     pub fn check_invariants(&self) -> Result<(), TokenomicsError> {
-        if self.total_minted > MAX_SUPPLY {
-            return Err(TokenomicsError::InvariantViolation("total_minted > MAX_SUPPLY"));
-        }
         if (self.circulating_supply as u128) + (self.total_burned as u128)
             != (self.total_minted as u128)
         {
@@ -1339,6 +1462,9 @@ pub struct ShardFeeState {
     pub total_burned_vern: u64,
     /// Cumulative fees routed to honest active validators on this shard (`80%` of collected fees).
     pub total_validator_rewards_vern: u64,
+    /// Fractional basis-point remainder carried across 1-vern micro-fees so even the 1-vern
+    /// floor burns an exact long-run 20% instead of truncating to 0 (M-12).
+    pub burn_remainder_bps: u64,
 }
 
 impl ShardFeeState {
@@ -1349,6 +1475,7 @@ impl ShardFeeState {
             last_utilization_bps: 0,
             total_burned_vern: 0,
             total_validator_rewards_vern: 0,
+            burn_remainder_bps: 0,
         }
     }
 }
@@ -1417,29 +1544,39 @@ impl ShardDynamicFeeMarket {
         base.saturating_mul(mult)
     }
 
+    /// Validate market parameters (`burn_bps <= 10_000`, `max_multiplier >= 1`, M-12).
+    pub fn validate(&self) -> Result<(), TokenomicsError> {
+        if self.burn_bps > BPS_DENOMINATOR {
+            return Err(TokenomicsError::InvalidConfig(
+                "shard fee market burn_bps must be <= 10_000",
+            ));
+        }
+        if self.max_multiplier == 0 {
+            return Err(TokenomicsError::InvalidConfig(
+                "shard fee market max_multiplier must be >= 1",
+            ));
+        }
+        Ok(())
+    }
+
     /// Update ONE shard's congestion multiplier from its observed utilization (`0..=10_000` bps)
     /// without affecting any other shard!
     ///
     /// - `utilization_bps > 5000` (50%): exponential ramp (`2x` per step above 50%, `4x` above 85%),
-    ///   capped safely at `max_multiplier` (zero overflow).
+    ///   capped safely at `max_multiplier.max(1)` (zero overflow, M-12).
     /// - `utilization_bps <= 5000`: exponential decay (`multiplier / 2`, floor `1`) back to `1 vern`.
     pub fn update_shard_utilization(&mut self, shard_id: u16, utilization_bps: u16) -> u64 {
         let clamped_util = utilization_bps.min(BPS_DENOMINATOR);
+        let max_mult = self.max_multiplier.max(1);
         let entry = self
             .shards
             .entry(shard_id)
             .or_insert_with(|| ShardFeeState::new(shard_id));
         entry.last_utilization_bps = clamped_util;
         if clamped_util > 8_500 {
-            entry.multiplier = entry
-                .multiplier
-                .saturating_mul(4)
-                .clamp(1, self.max_multiplier);
+            entry.multiplier = entry.multiplier.saturating_mul(4).clamp(1, max_mult);
         } else if clamped_util > self.congestion_threshold_bps {
-            entry.multiplier = entry
-                .multiplier
-                .saturating_mul(2)
-                .clamp(1, self.max_multiplier);
+            entry.multiplier = entry.multiplier.saturating_mul(2).clamp(1, max_mult);
         } else {
             entry.multiplier = (entry.multiplier / 2).max(1);
         }
@@ -1447,15 +1584,22 @@ impl ShardDynamicFeeMarket {
     }
 
     /// Collect and split a fee on `shard_id` with exact conservation
-    /// (`burned_vern + validator_reward_vern == total_fee_vern`, targeting `20%` burn / `80%` reward).
+    /// (`burned_vern + validator_reward_vern == total_fee_vern`, exact long-run `20%` burn / `80%`
+    /// reward even at the `1 vern` floor via fractional bps accumulation, M-12).
     pub fn collect_shard_fee(&mut self, shard_id: u16, lane: FeeLane) -> ShardFeeReceipt {
         let total = self.quote_fee(shard_id, lane);
-        let burned = ((total as u128 * self.burn_bps as u128) / BPS_DENOMINATOR as u128) as u64;
-        let reward = total - burned; // Exact conservation: burned + reward == total!
+        let effective_burn_bps = self.burn_bps.min(BPS_DENOMINATOR) as u128;
         let entry = self
             .shards
             .entry(shard_id)
             .or_insert_with(|| ShardFeeState::new(shard_id));
+        let denom = BPS_DENOMINATOR as u128;
+        let acc_bps = (entry.burn_remainder_bps as u128)
+            .saturating_add((total as u128).saturating_mul(effective_burn_bps));
+        let burned_raw = (acc_bps / denom) as u64;
+        let burned = burned_raw.min(total);
+        entry.burn_remainder_bps = (acc_bps - (burned as u128 * denom)).min(denom - 1) as u64;
+        let reward = total - burned; // Exact conservation: burned + reward == total!
         entry.total_burned_vern = entry.total_burned_vern.saturating_add(burned);
         entry.total_validator_rewards_vern =
             entry.total_validator_rewards_vern.saturating_add(reward);
@@ -1470,39 +1614,238 @@ impl ShardDynamicFeeMarket {
     }
 }
 
+// ============================================================================
+// v4.1 LWMA-1 Proof-of-Pad Network Difficulty Controller (Integer-Only)
+// ============================================================================
+
+/// Default LWMA-1 rolling window length (60 solved rounds).
+pub const DEFAULT_DIFFICULTY_WINDOW: usize = 60;
+
+/// Default target PoP round interval in seconds (10 seconds).
+pub const DEFAULT_POP_TARGET_INTERVAL_SECS: u64 = 10;
+
+/// Minimum allowed network difficulty floor (`1`).
+pub const MIN_NETWORK_DIFFICULTY: u64 = 1;
+
+/// Default testnet starting difficulty (`4` expected hashes -> <1ms on 1 CPU, scales smoothly up).
+pub const DEFAULT_TESTNET_INITIAL_DIFFICULTY: u64 = 4;
+
+/// Maximum network difficulty ceiling (`u64::MAX / 4`) preventing overflow in LWMA arithmetic.
+pub const MAX_NETWORK_DIFFICULTY: u64 = u64::MAX / 4;
+
+/// Deterministic integer-only clamped **LWMA-1** (Linear Weighted Moving Average) network
+/// difficulty controller for Proof-of-Pad (`PoP`) mining.
+///
+/// - Smoothly scales difficulty UP when fast CPUs / clusters submit rounds faster than
+///   `target_interval_secs` and DOWN when submissions slow down.
+/// - Clamps every inter-round solve time to `[1, 6 * target_interval_secs]` so negative,
+///   reordered, or extreme future timestamps cannot exploit difficulty (time-warp proof).
+/// - Uses zero floating-point operations and overflow-safe `u128` arithmetic.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkDifficultyController {
+    window: usize,
+    target_interval_secs: u64,
+    min_difficulty: u64,
+    max_difficulty: u64,
+    current_difficulty: u64,
+    timestamps: VecDeque<u64>,
+    difficulties: VecDeque<u64>,
+}
+
+impl Default for NetworkDifficultyController {
+    fn default() -> Self {
+        Self::testnet_default()
+    }
+}
+
+impl NetworkDifficultyController {
+    /// Create a new LWMA-1 difficulty controller with explicit parameters.
+    pub fn new(window: usize, target_interval_secs: u64, initial_difficulty: u64) -> Self {
+        let clamped_window = window.clamp(2, 1_024);
+        let target = target_interval_secs.max(1);
+        let init_d = initial_difficulty.clamp(MIN_NETWORK_DIFFICULTY, MAX_NETWORK_DIFFICULTY);
+        Self {
+            window: clamped_window,
+            target_interval_secs: target,
+            min_difficulty: MIN_NETWORK_DIFFICULTY,
+            max_difficulty: MAX_NETWORK_DIFFICULTY,
+            current_difficulty: init_d,
+            timestamps: VecDeque::with_capacity(clamped_window + 1),
+            difficulties: VecDeque::with_capacity(clamped_window + 1),
+        }
+    }
+
+    /// Testnet default: 60-round LWMA window, 10s target interval, initial difficulty 4.
+    pub fn testnet_default() -> Self {
+        Self::new(
+            DEFAULT_DIFFICULTY_WINDOW,
+            DEFAULT_POP_TARGET_INTERVAL_SECS,
+            DEFAULT_TESTNET_INITIAL_DIFFICULTY,
+        )
+    }
+
+    /// Current required difficulty for the next Proof-of-Pad round (`>= 1`).
+    #[inline]
+    pub const fn current_difficulty(&self) -> u64 {
+        self.current_difficulty
+    }
+
+    /// Configured target interval between solved rounds in seconds.
+    #[inline]
+    pub const fn target_interval_secs(&self) -> u64 {
+        self.target_interval_secs
+    }
+
+    /// Configured rolling LWMA window length.
+    #[inline]
+    pub const fn window(&self) -> usize {
+        self.window
+    }
+
+    /// Number of solved rounds currently retained in the rolling window.
+    #[inline]
+    pub fn sample_count(&self) -> usize {
+        self.timestamps.len()
+    }
+
+    /// Record a newly verified PoP round solved at `timestamp_secs` and compute the next
+    /// clamped LWMA-1 difficulty. Returns the updated `current_difficulty`.
+    pub fn record_solve(&mut self, timestamp_secs: u64) -> u64 {
+        let solved_diff = self.current_difficulty;
+        if self.timestamps.len() >= self.window + 1 {
+            self.timestamps.pop_front();
+            self.difficulties.pop_front();
+        }
+        self.timestamps.push_back(timestamp_secs);
+        self.difficulties.push_back(solved_diff);
+
+        let len = self.timestamps.len();
+        if len < 2 {
+            return self.current_difficulty;
+        }
+
+        let max_dt = self.target_interval_secs.saturating_mul(6).max(1);
+        let mut weighted_solvetimes: u128 = 0;
+        let mut sum_difficulties: u128 = 0;
+        let mut sum_weights: u128 = 0;
+
+        for i in 1..len {
+            let prev_t = self.timestamps[i - 1];
+            let cur_t = self.timestamps[i];
+            // Clamp solve time to [1, 6 * T]: defeats negative and huge future timestamp warps.
+            let raw_dt = cur_t.saturating_sub(prev_t);
+            let clamped_dt = raw_dt.clamp(1, max_dt);
+            let w = i as u128;
+            weighted_solvetimes =
+                weighted_solvetimes.saturating_add(w.saturating_mul(clamped_dt as u128));
+            sum_difficulties = sum_difficulties.saturating_add(self.difficulties[i] as u128);
+            sum_weights = sum_weights.saturating_add(w);
+        }
+
+        let k = (len - 1) as u128;
+        let expected_weighted = sum_weights.saturating_mul(self.target_interval_secs as u128);
+        let avg_d = sum_difficulties / k;
+        let rem_d = sum_difficulties % k;
+        let numerator = avg_d
+            .saturating_mul(expected_weighted)
+            .saturating_add(rem_d.saturating_mul(expected_weighted) / k);
+        let denom = weighted_solvetimes.max(1);
+        let raw_next = numerator / denom;
+        let next = raw_next.min(self.max_difficulty as u128) as u64;
+        self.current_difficulty = next.max(self.min_difficulty);
+        self.current_difficulty
+    }
+
+    /// Integer-only deterministic difficulty target check:
+    /// interprets the leading 64 big-endian bits of `digest` and checks
+    /// `top64 <= u64::MAX / difficulty.max(1)`.
+    #[inline]
+    pub fn meets_target(digest: &[u8; 32], difficulty: u64) -> bool {
+        let d = difficulty.max(MIN_NETWORK_DIFFICULTY);
+        let target = u64::MAX / d;
+        let top64 = u64::from_be_bytes([
+            digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+        ]);
+        top64 <= target
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn test_halving_schedule_never_exceeds_max_supply() {
+    fn test_smooth_continuous_decay_tail_emission_and_net_deflation() {
         assert_eq!(MAX_SUPPLY, 2_100_000_000_000_000);
+        assert_eq!(TAIL_EMISSION_FLOOR, 50_000_000);
+        assert_eq!(smooth_epoch_reward(0), INITIAL_EPOCH_REWARD);
         assert_eq!(epoch_reward(0), 50 * VERN_PER_VRNM);
-        assert_eq!(epoch_reward(EPOCHS_PER_HALVING - 1), 50 * VERN_PER_VRNM);
-        assert_eq!(epoch_reward(EPOCHS_PER_HALVING), 25 * VERN_PER_VRNM);
-        assert_eq!(epoch_reward(2 * EPOCHS_PER_HALVING), 1_250_000_000);
-        assert_eq!(epoch_reward(33 * EPOCHS_PER_HALVING), 0);
-        assert_eq!(epoch_reward(64 * EPOCHS_PER_HALVING), 0);
-        assert_eq!(epoch_reward(u64::MAX), 0);
 
-        // Sum every era explicitly and confirm strictly bounded by MAX_SUPPLY.
-        let mut cumulative: u128 = 0;
-        for era in 0u64..100 {
-            let reward_per_epoch = epoch_reward(era * EPOCHS_PER_HALVING);
-            cumulative += (reward_per_epoch as u128) * (EPOCHS_PER_HALVING as u128);
+        // Smooth monotonic decay across epochs with ZERO 50% cliff drops!
+        let mut prev = smooth_epoch_reward(0);
+        for ep in 1..=2_000u64 {
+            let cur = smooth_epoch_reward(ep);
+            assert!(cur <= prev, "decay must be monotonically non-increasing at ep {ep}");
+            let drop = prev - cur;
+            // Per-epoch drop must be tiny (< 0.1% of prev, never a 50% cliff!).
+            assert!(
+                drop * 1_000 < prev,
+                "cliff drop detected at epoch {ep}: prev={prev}, cur={cur}"
+            );
+            prev = cur;
         }
-        assert_eq!(cumulative, total_scheduled_issuance() as u128);
-        assert!(cumulative <= MAX_SUPPLY as u128);
+
+        // Permanent convergence to TAIL_EMISSION_FLOOR (0.5 VRNM) forever (including u64::MAX).
+        assert_eq!(smooth_epoch_reward(SMOOTH_TAIL_REACHED_EPOCH), TAIL_EMISSION_FLOOR);
+        assert_eq!(smooth_epoch_reward(10 * EPOCHS_PER_HALVING), TAIL_EMISSION_FLOOR);
+        assert_eq!(smooth_epoch_reward(u64::MAX), TAIL_EMISSION_FLOOR);
+
+        // Prove net deflation when 20% fee burn exceeds 0.5 VRNM tail emission!
+        let mut engine = TokenomicsEngine::with_defaults();
+        engine.mint_genesis_supply(100_000 * VERN_PER_VRNM).unwrap();
+        engine.register_validator(1, DEFAULT_REQUIRED_BOND).unwrap();
+        engine.current_epoch = SMOOTH_TAIL_REACHED_EPOCH;
+        let circ_before = engine.circulating_supply();
+
+        // 1,500 Shielded txs -> 1,500 * 50,000 vern burned = 75,000,000 vern (0.75 VRNM burned > 0.5 VRNM tail!).
+        for _ in 0..1_500 {
+            engine.collect_fee(FeeLane::Shielded).unwrap();
+        }
+        engine
+            .record_contribution(
+                1,
+                EpochContribution {
+                    pad_pages_supplied: 10,
+                    beaver_triples_contributed: 20,
+                    blocks_finalized: 5,
+                    pss_refreshes_completed: 1,
+                },
+            )
+            .unwrap();
+        let settlement = engine.settle_epoch();
+        assert_eq!(settlement.subsidy_minted, TAIL_EMISSION_FLOOR);
+        assert_eq!(settlement.fees_burned_in_epoch, 75_000_000);
         assert!(
-            cumulative > (20_999_999 * VERN_PER_VRNM) as u128,
-            "issuance should approach 21M VRNM closely"
+            engine.circulating_supply() < circ_before,
+            "net supply must deflate when 20% fee burn ({}) exceeds 0.5 VRNM tail ({})",
+            settlement.fees_burned_in_epoch,
+            settlement.subsidy_minted
         );
+        assert_eq!(
+            circ_before - engine.circulating_supply(),
+            75_000_000 - TAIL_EMISSION_FLOOR
+        );
+        engine.check_invariants().unwrap();
     }
 
     #[test]
-    fn test_supply_cap_clamping_with_genesis_mint() {
+    fn test_supply_cap_genesis_and_perpetual_tail_conservation() {
         let mut engine = TokenomicsEngine::with_defaults();
-        // Mint almost all supply except 10 VRNM, plus one genesis validator.
+        // Genesis mint is still bounded by MAX_SUPPLY.
+        assert_eq!(
+            engine.mint_genesis_supply(MAX_SUPPLY + 1),
+            Err(TokenomicsError::SupplyCapExceeded)
+        );
         let near_cap = MAX_SUPPLY - DEFAULT_REQUIRED_BOND - (10 * VERN_PER_VRNM);
         engine.mint_genesis_supply(near_cap).unwrap();
         engine.register_genesis_validator(1).unwrap();
@@ -1519,13 +1862,13 @@ mod tests {
             )
             .unwrap();
 
-        // Scheduled subsidy is 50 VRNM, but only 10 VRNM remains under MAX_SUPPLY.
+        // Epoch 0 mints exact smooth_epoch_reward(0) = 50 VRNM with exact conservation!
         let settlement = engine.settle_epoch();
-        assert_eq!(settlement.subsidy_minted, 10 * VERN_PER_VRNM);
-        assert_eq!(engine.total_minted(), MAX_SUPPLY);
+        assert_eq!(settlement.subsidy_minted, INITIAL_EPOCH_REWARD);
         engine.check_invariants().unwrap();
 
-        // Subsequent epoch must mint 0.
+        // Advance to tail era: perpetual 0.5 VRNM tail emission continues cleanly.
+        engine.current_epoch = SMOOTH_TAIL_REACHED_EPOCH;
         engine
             .record_contribution(
                 1,
@@ -1538,8 +1881,7 @@ mod tests {
             )
             .unwrap();
         let next = engine.settle_epoch();
-        assert_eq!(next.subsidy_minted, 0);
-        assert_eq!(engine.total_minted(), MAX_SUPPLY);
+        assert_eq!(next.subsidy_minted, TAIL_EMISSION_FLOOR);
         engine.check_invariants().unwrap();
     }
 
@@ -1906,17 +2248,15 @@ mod tests {
             }
 
             let settlement = engine.settle_epoch();
-            assert!(settlement.total_minted <= MAX_SUPPLY);
-            assert!(settlement.circulating_supply <= MAX_SUPPLY);
-            assert!(engine.total_minted() <= MAX_SUPPLY);
+            assert!(settlement.subsidy_minted <= smooth_epoch_reward(settlement.epoch));
             engine.check_invariants().unwrap();
         }
 
-        // 3. Test extreme epoch numbers: halving boundaries, 100+ halvings, u64::MAX / 2, and u64::MAX!
+        // 3. Test extreme epoch numbers: transition boundaries, tail era, u64::MAX / 2, and u64::MAX!
         let extreme_epochs = [
-            EPOCHS_PER_HALVING - 1,
+            SMOOTH_TAIL_REACHED_EPOCH - 1,
+            SMOOTH_TAIL_REACHED_EPOCH,
             EPOCHS_PER_HALVING,
-            EPOCHS_PER_HALVING + 1,
             33 * EPOCHS_PER_HALVING,
             100 * EPOCHS_PER_HALVING,
             u64::MAX / 2,
@@ -1939,10 +2279,12 @@ mod tests {
             }
             let _ = engine.collect_fee(FeeLane::Shielded);
             let s = engine.settle_epoch();
-            if ep >= 33 * EPOCHS_PER_HALVING {
-                assert_eq!(s.subsidy_minted, 0, "post-halving epoch {ep} must mint 0");
+            if ep >= SMOOTH_TAIL_REACHED_EPOCH {
+                assert_eq!(
+                    s.subsidy_minted, TAIL_EMISSION_FLOOR,
+                    "tail-era epoch {ep} must mint exact TAIL_EMISSION_FLOOR"
+                );
             }
-            assert!(engine.total_minted() <= MAX_SUPPLY);
             engine.check_invariants().unwrap();
         }
         // Repeated settle_epoch at u64::MAX must never panic or overflow!
@@ -1959,6 +2301,11 @@ mod tests {
                 .unwrap();
             assert_eq!(receipt.remaining_bond, 0);
             assert_eq!(receipt.new_status, ValidatorStatus::Ejected);
+            // M-12: Ejected validator cannot withdraw confiscated rewards!
+            assert_eq!(
+                engine.withdraw_validator_rewards(id),
+                Err(TokenomicsError::ValidatorEjected(id))
+            );
             // Re-slashing an already-ejected validator must fail cleanly with AlreadyEjected.
             assert_eq!(
                 engine.slash_validator(id, SlashingOffense::Equivocation),
@@ -2017,5 +2364,60 @@ mod tests {
         }
         assert_eq!(mkt.quote_fee(7, FeeLane::Express), 1);
         assert_eq!(mkt.quote_fee(7, FeeLane::Shielded), 25);
+
+        // M-12: Even at the 1-vern floor, 5 Express txs burn exactly 1 vern (exact 20% long-run burn!).
+        let mut floor_burned = 0u64;
+        for _ in 0..5 {
+            let r = mkt.collect_shard_fee(0, FeeLane::Express);
+            assert_eq!(r.burned_vern + r.validator_reward_vern, r.total_fee_vern);
+            floor_burned += r.burned_vern;
+        }
+        assert_eq!(floor_burned, 1, "5x 1-vern txs at 20% burn must burn 1 vern");
+    }
+
+    #[test]
+    fn test_lwma1_network_difficulty_controller_ramps_and_clamps_timewarp() {
+        let mut ctrl = NetworkDifficultyController::new(10, 10, 16);
+        assert_eq!(ctrl.current_difficulty(), 16);
+
+        // 1. Fast submissions (1s intervals vs 10s target) MUST ramp difficulty UP!
+        let mut ts = 1_700_000_000u64;
+        ctrl.record_solve(ts);
+        for _ in 0..10 {
+            ts += 1;
+            ctrl.record_solve(ts);
+        }
+        let fast_diff = ctrl.current_difficulty();
+        assert!(
+            fast_diff > 100,
+            "fast 1s submissions must ramp difficulty sharply UP, got {fast_diff}"
+        );
+
+        // 2. Slow submissions (50s intervals vs 10s target) MUST ramp difficulty DOWN!
+        for _ in 0..15 {
+            ts += 50;
+            ctrl.record_solve(ts);
+        }
+        let slow_diff = ctrl.current_difficulty();
+        assert!(
+            slow_diff < fast_diff,
+            "slow 50s submissions must ramp difficulty DOWN: {slow_diff} vs {fast_diff}"
+        );
+
+        // 3. Negative (backward) and extreme (+100 years) timestamp warps are clamped safely!
+        let before_warp = ctrl.current_difficulty();
+        let after_backwards = ctrl.record_solve(ts.saturating_sub(999_999));
+        assert!(after_backwards >= MIN_NETWORK_DIFFICULTY);
+        let after_future = ctrl.record_solve(ts.saturating_add(3_000_000_000));
+        assert!(after_future >= MIN_NETWORK_DIFFICULTY);
+        assert!(after_future <= before_warp.saturating_mul(10).max(100));
+
+        // 4. meets_target checks leading 64-bit work bound accurately!
+        let zero_digest = [0u8; 32];
+        let max_digest = [0xFFu8; 32];
+        assert!(NetworkDifficultyController::meets_target(&zero_digest, 1_000_000));
+        assert!(NetworkDifficultyController::meets_target(&max_digest, 1));
+        assert!(!NetworkDifficultyController::meets_target(&max_digest, 2));
+        assert!(!NetworkDifficultyController::meets_target(&max_digest, 16));
     }
 }

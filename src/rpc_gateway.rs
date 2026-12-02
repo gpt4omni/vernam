@@ -147,41 +147,16 @@ impl StatelessGatewayState {
     /// Multi-broadcast an already-signed JSON payload to ALL configured upstream P2P nodes so a
     /// subset of censoring nodes cannot suppress a user's offline-signed tx or fraud alert.
     pub fn multi_broadcast_json(&mut self, endpoint: &str, signed_json: &str) -> BroadcastReceipt {
-        let mut accepted = 0usize;
-        let mut responses = Vec::with_capacity(self.upstream_nodes.len());
-        for node in &self.upstream_nodes {
-            match http_post_json(node, endpoint, signed_json) {
-                Ok((status, body)) => {
-                    if (200..300).contains(&status) {
-                        accepted += 1;
-                    }
-                    responses.push((node.clone(), status, body));
-                }
-                Err(e) => {
-                    responses.push((node.clone(), 502, e));
-                }
-            }
-        }
-        if accepted > 0 {
+        let rcpt = multi_broadcast_json_nodes(&self.upstream_nodes, endpoint, signed_json);
+        if rcpt.accepted_nodes > 0 {
             self.broadcast_count = self.broadcast_count.saturating_add(1);
         }
-        BroadcastReceipt {
-            attempted_nodes: self.upstream_nodes.len(),
-            accepted_nodes: accepted,
-            responses,
-        }
+        rcpt
     }
 
     /// Query the first reachable upstream node for a read-only GET endpoint.
     pub fn query_first_healthy(&self, path: &str) -> Result<(u16, String), String> {
-        let mut last_err = "no upstream P2P nodes configured".to_string();
-        for node in &self.upstream_nodes {
-            match http_get(node, path) {
-                Ok(res) => return Ok(res),
-                Err(e) => last_err = e,
-            }
-        }
-        Err(last_err)
+        query_first_healthy_nodes(&self.upstream_nodes, path)
     }
 
     pub fn freeze_status(&self) -> SafetyFreezeStatus {
@@ -343,6 +318,47 @@ impl Drop for StatelessRpcGateway {
     }
 }
 
+fn multi_broadcast_json_nodes(
+    upstream_nodes: &[String],
+    endpoint: &str,
+    signed_json: &str,
+) -> BroadcastReceipt {
+    let mut accepted = 0usize;
+    let mut responses = Vec::with_capacity(upstream_nodes.len());
+    for node in upstream_nodes {
+        match http_post_json(node, endpoint, signed_json) {
+            Ok((status, body)) => {
+                if (200..300).contains(&status) {
+                    accepted += 1;
+                }
+                responses.push((node.clone(), status, body));
+            }
+            Err(e) => {
+                responses.push((node.clone(), 502, e));
+            }
+        }
+    }
+    BroadcastReceipt {
+        attempted_nodes: upstream_nodes.len(),
+        accepted_nodes: accepted,
+        responses,
+    }
+}
+
+fn query_first_healthy_nodes(
+    upstream_nodes: &[String],
+    path: &str,
+) -> Result<(u16, String), String> {
+    let mut last_err = "no upstream P2P nodes configured".to_string();
+    for node in upstream_nodes {
+        match http_get(node, path) {
+            Ok(res) => return Ok(res),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
 fn write_gateway_response(
     stream: &mut TcpStream,
     status_line: &str,
@@ -350,7 +366,7 @@ fn write_gateway_response(
     resp_body: &str,
 ) {
     let http = format!(
-        "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{resp_body}",
+        "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n{resp_body}",
         resp_body.len()
     );
     let _ = stream.write_all(http.as_bytes());
@@ -400,31 +416,66 @@ fn read_gateway_http_request(stream: &mut TcpStream) -> Result<(String, String, 
     }
     let head = std::str::from_utf8(&raw[..hdr_end])
         .map_err(|_| ("400 Bad Request", "non-UTF-8 HTTP headers"))?;
-    let first = head.lines().next().unwrap_or("");
-    let mut parts = first.split_whitespace();
-    let method = parts.next().unwrap_or("GET").to_string();
-    let path = parts
+    let mut lines = head.split("\r\n");
+    let first = lines
         .next()
-        .unwrap_or("/")
+        .ok_or(("400 Bad Request", "missing HTTP request line"))?;
+    let mut parts = first.split_whitespace();
+    let method = parts
+        .next()
+        .ok_or(("400 Bad Request", "missing HTTP method"))?
+        .to_string();
+    let raw_target = parts
+        .next()
+        .ok_or(("400 Bad Request", "missing HTTP target"))?;
+    let http_ver = parts
+        .next()
+        .ok_or(("400 Bad Request", "missing HTTP version"))?;
+    if !http_ver.starts_with("HTTP/1.") || parts.next().is_some() {
+        return Err(("400 Bad Request", "malformed HTTP request line"));
+    }
+    let path = raw_target
         .split('?')
         .next()
         .unwrap_or("/")
         .to_string();
 
-    let mut content_length: usize = 0;
-    for line in head.lines().skip(1) {
-        if let Some((k, v)) = line.split_once(':')
-            && k.trim().eq_ignore_ascii_case("content-length")
-        {
-            content_length = v
+    let mut content_length: Option<usize> = None;
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = line.split_once(':') else {
+            return Err(("400 Bad Request", "malformed HTTP header line"));
+        };
+        let key_trim = k.trim();
+        if key_trim.is_empty() || key_trim.bytes().any(|b| b.is_ascii_whitespace()) {
+            return Err(("400 Bad Request", "invalid HTTP header name"));
+        }
+        if key_trim.eq_ignore_ascii_case("transfer-encoding") {
+            return Err((
+                "400 Bad Request",
+                "Transfer-Encoding is not supported (request smuggling prevention)",
+            ));
+        }
+        if key_trim.eq_ignore_ascii_case("content-length") {
+            if content_length.is_some() {
+                return Err((
+                    "400 Bad Request",
+                    "duplicate Content-Length header rejected",
+                ));
+            }
+            let parsed = v
                 .trim()
                 .parse::<usize>()
                 .map_err(|_| ("400 Bad Request", "invalid Content-Length"))?;
-            if content_length > MAX_GATEWAY_BODY_BYTES {
+            if parsed > MAX_GATEWAY_BODY_BYTES {
                 return Err(("413 Payload Too Large", "body exceeds 256 KiB gateway cap"));
             }
+            content_length = Some(parsed);
         }
     }
+    let content_length = content_length.unwrap_or(0);
 
     let body_start = hdr_end + 4;
     let mut body_bytes = Vec::with_capacity(content_length.min(8192));
@@ -482,7 +533,7 @@ fn handle_gateway_conn(state: &Arc<Mutex<StatelessGatewayState>>, stream: &mut T
         ("GET", "/health") => (
             "200 OK",
             "application/json",
-            "{\"status\":\"ok\",\"mode\":\"stateless-rpc-gateway\",\"custodial_keys\":false}"
+            "{\"status\":\"ok\",\"version\":\"4.1.0\",\"mode\":\"stateless-rpc-gateway\",\"custodial_keys\":false}"
                 .to_string(),
         ),
         ("GET", "/status") | ("GET", "/finality/status") => {
@@ -490,8 +541,9 @@ fn handle_gateway_conn(state: &Arc<Mutex<StatelessGatewayState>>, stream: &mut T
             ("200 OK", "application/json", guard.status_json())
         }
         ("GET", "/p2p/peers") | ("GET", "/p2p/headers") | ("GET", "/validators") => {
-            let guard = lock_recover(state);
-            match guard.query_first_healthy(&path) {
+            // H-29: Snapshot upstream_nodes and DROP Mutex BEFORE blocking TCP I/O!
+            let upstreams = lock_recover(state).upstream_nodes.clone();
+            match query_first_healthy_nodes(&upstreams, &path) {
                 Ok((200, b)) => ("200 OK", "application/json", b),
                 Ok((_, b)) => ("502 Bad Gateway", "application/json", b),
                 Err(e) => (
@@ -502,8 +554,9 @@ fn handle_gateway_conn(state: &Arc<Mutex<StatelessGatewayState>>, stream: &mut T
             }
         }
         ("GET", p) if p.starts_with("/account/") || p.starts_with("/balance/") => {
-            let guard = lock_recover(state);
-            match guard.query_first_healthy(p) {
+            // H-29: Snapshot upstream_nodes and DROP Mutex BEFORE blocking TCP I/O!
+            let upstreams = lock_recover(state).upstream_nodes.clone();
+            match query_first_healthy_nodes(&upstreams, p) {
                 Ok((200, b)) => ("200 OK", "application/json", b),
                 Ok((_, b)) => ("502 Bad Gateway", "application/json", b),
                 Err(e) => (
@@ -524,29 +577,63 @@ fn handle_gateway_conn(state: &Arc<Mutex<StatelessGatewayState>>, stream: &mut T
                 "/fraud/submit" => "/p2p/fraud",
                 other => other,
             };
-            let mut guard = lock_recover(state);
-            if guard.light_client.is_safety_frozen() && path == "/tx/signed" {
+            let trimmed = body.trim();
+            if !(trimmed.starts_with('{') && trimmed.ends_with('}')) {
                 (
-                    "503 Service Unavailable",
+                    "400 Bad Request",
                     "application/json",
-                    "{\"error\":\"EMERGENCY SAFETY FREEZE active: refusing tx broadcast\"}"
+                    "{\"error\":\"request body must be a JSON object\"}".to_string(),
+                )
+            } else if path == "/fraud/submit"
+                && !(trimmed.contains("\"proof_hex\"")
+                    || (trimmed.contains("\"header_a_hex\"") && trimmed.contains("\"header_b_hex\"")))
+            {
+                (
+                    "400 Bad Request",
+                    "application/json",
+                    "{\"error\":\"fraud submission must include verifiable cryptographic proof_hex or signed header_a_hex/header_b_hex\"}"
                         .to_string(),
                 )
             } else {
-                let rcpt = guard.multi_broadcast_json(target, &body);
-                let status = if rcpt.accepted_nodes > 0 {
-                    "200 OK"
-                } else {
-                    "502 Bad Gateway"
+                // H-29: Check freeze status & clone upstreams, then DROP Mutex BEFORE blocking TCP I/O!
+                let (frozen, upstreams) = {
+                    let guard = lock_recover(state);
+                    (
+                        guard.light_client.is_safety_frozen(),
+                        guard.upstream_nodes.clone(),
+                    )
                 };
-                (
-                    status,
-                    "application/json",
-                    format!(
-                        "{{\"status\":\"relayed\",\"attempted_nodes\":{},\"accepted_nodes\":{}}}",
-                        rcpt.attempted_nodes, rcpt.accepted_nodes
-                    ),
-                )
+                if frozen && path == "/tx/signed" {
+                    (
+                        "503 Service Unavailable",
+                        "application/json",
+                        "{\"error\":\"EMERGENCY SAFETY FREEZE active: refusing tx broadcast\"}"
+                            .to_string(),
+                    )
+                } else {
+                    let rcpt = multi_broadcast_json_nodes(&upstreams, target, &body);
+                    if rcpt.accepted_nodes > 0 {
+                        let mut guard = lock_recover(state);
+                        if path == "/fraud/submit" {
+                            guard.fraud_relayed_count = guard.fraud_relayed_count.saturating_add(1);
+                        } else {
+                            guard.broadcast_count = guard.broadcast_count.saturating_add(1);
+                        }
+                    }
+                    let status = if rcpt.accepted_nodes > 0 {
+                        "200 OK"
+                    } else {
+                        "502 Bad Gateway"
+                    };
+                    (
+                        status,
+                        "application/json",
+                        format!(
+                            "{{\"status\":\"relayed\",\"attempted_nodes\":{},\"accepted_nodes\":{}}}",
+                            rcpt.attempted_nodes, rcpt.accepted_nodes
+                        ),
+                    )
+                }
             }
         }
         ("POST", "/faucet") | ("POST", "/account/register") | ("POST", "/epoch/refresh") => (
@@ -642,5 +729,25 @@ mod tests {
             .expect_err("oversized header must be rejected before OOM");
         assert!(status.starts_with("431") || msg.contains("header"), "got ({status}, {msg})");
         let _ = client_handle.join();
+
+        // H-29: Reject Transfer-Encoding and duplicate Content-Length request smuggling!
+        for smuggle in [
+            "POST /tx/signed HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n0\r\n\r\n",
+            "POST /tx/signed HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 4\r\n\r\n{}",
+            "POST /tx/signed HTTP/1.1\r\nMalformedHeaderNoColon\r\n\r\n",
+        ] {
+            let l2 = TcpListener::bind("127.0.0.1:0").expect("bind");
+            let a2 = l2.local_addr().unwrap();
+            let raw_req = smuggle.to_string();
+            let h = thread::spawn(move || {
+                let mut c = TcpStream::connect(a2).expect("connect");
+                let _ = c.write_all(raw_req.as_bytes());
+            });
+            let (mut s2, _) = l2.accept().expect("accept");
+            let err = read_gateway_http_request(&mut s2)
+                .expect_err("smuggled/malformed HTTP request must be rejected");
+            assert!(err.0.starts_with("400"), "expected 400, got {:?}", err);
+            let _ = h.join();
+        }
     }
 }

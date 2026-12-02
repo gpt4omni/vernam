@@ -27,8 +27,7 @@ use vernam_rs::p2p_mesh::{
 use vernam_rs::p2p_node::{P2pNode, P2pNodeConfig};
 use vernam_rs::protocol_bridge::{
     Sha3StateHash256, UnifiedTxAuthVerifier, WotsConsensusAuthVerifier,
-    bridge_state_fraud_to_safety_fraud, bridged_fraud_tx_root, encode_state_fraud_witness,
-    signed_tx_to_validated_tx,
+    bridge_state_fraud_to_safety_fraud, signed_tx_to_validated_tx,
 };
 use vernam_rs::rpc_gateway::{RpcGatewayConfig, StatelessRpcGateway};
 use vernam_rs::safety_finality::{
@@ -176,29 +175,29 @@ fn test_v3_airgapped_cold_wallet_to_state_engine_and_bridged_fraud_freeze() {
     let mut cons_verifier = WotsConsensusAuthVerifier::new(chain_id);
     cons_verifier.register_validator(0, val_ks.public_key());
 
+    let tip = engine.tip_header();
     let parent_hdr = BlockHeader {
         height: 2,
         epoch: 0,
         view: 0,
         proposer_id: 0,
         prev_header_hash: [0u8; 32],
-        tx_root: [0u8; 32],
-        state_root: [0x10u8; 32],
+        tx_root: tip.tx_root,
+        state_root: tip.state_root,
         validator_set_root: [0x20u8; 32],
-        nullifier_root: [0x30u8; 32],
-        total_minted: 10_000,
-        total_burned: 100,
-        circulating_supply: 9_900,
+        nullifier_root: tip.nullifier_root,
+        total_minted: tip.supply.total_minted,
+        total_burned: tip.supply.total_burned,
+        circulating_supply: tip.supply.circulating_supply,
         timestamp_secs: 2,
     };
-    let witness = encode_state_fraud_witness(&state_fp);
     let offending_hdr = BlockHeader {
         height: 3,
         epoch: 0,
         view: 0,
         proposer_id: 0,
         prev_header_hash: parent_hdr.header_hash(),
-        tx_root: bridged_fraud_tx_root(&witness),
+        tx_root: bad_hdr.tx_root,
         state_root: bad_hdr.state_root,
         validator_set_root: [0x20u8; 32],
         nullifier_root: bad_hdr.nullifier_root,

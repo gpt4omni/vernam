@@ -40,7 +40,8 @@ use std::time::{Duration, Instant};
 use crate::field::{add_mod, ct_eq_16, mul_mod, reduce};
 use crate::glass_break::{UniversalFraudCert, UniversalFraudKind};
 use crate::safety_finality::{
-    ConsensusAuthVerifier, Digest32, ValidatorVoteSig, domain_digest_256,
+    ConsensusAuthVerifier, Digest32, HashOtsValidatorKey, ValidatorAuthRegistry, ValidatorVoteSig,
+    domain_digest_256,
 };
 use crate::tokenomics::ValidatorId;
 use crate::wire_transport::{
@@ -490,7 +491,8 @@ pub fn compute_soa_folded_rlc_tag(
 // 2. Narwhal/Mysticeti Pipelined Concurrent DAG Consensus (`MysticetiDagEngine`)
 // ============================================================================
 
-/// DAG vertex header authored concurrently by a shard validator in `round`.
+/// DAG vertex header authored concurrently by a shard validator in `round`, authenticated
+/// with the author's non-repudiable [`ValidatorVoteSig`] (`author_sig`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DagBatchHeader {
     pub shard_id: u16,
@@ -501,21 +503,46 @@ pub struct DagBatchHeader {
     pub tx_count: u32,
     /// Parent vertex digests from `round - 1` (MUST reference `>= 2f + 1` distinct authors for `round > 0`).
     pub parents: Vec<Digest32>,
+    /// Author's non-repudiable cryptographic signature over [`Self::signing_bytes`].
+    pub author_sig: ValidatorVoteSig,
 }
 
 impl DagBatchHeader {
-    /// Deterministic SHA3-256 digest uniquely identifying this DAG vertex.
-    pub fn vertex_digest(&self) -> Digest32 {
-        let raw = self.to_bytes().unwrap_or_default();
-        domain_digest_256(b"VRNM_DAG_VERTEX_V1", &[&raw])
+    /// Construct and cryptographically sign a [`DagBatchHeader`] using `signer`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_signed(
+        shard_id: u16,
+        author: ValidatorId,
+        round: u64,
+        epoch: u64,
+        batch_digest: Digest32,
+        tx_count: u32,
+        parents: Vec<Digest32>,
+        signer: &HashOtsValidatorKey,
+    ) -> Self {
+        let mut hdr = Self {
+            shard_id,
+            author,
+            round,
+            epoch,
+            batch_digest,
+            tx_count,
+            parents,
+            author_sig: ValidatorVoteSig {
+                validator_id: author,
+                ots_sig_bytes: Vec::new(),
+                uss_tag: None,
+            },
+        };
+        let msg = hdr.signing_bytes();
+        hdr.author_sig = signer.sign_message(&msg);
+        hdr
     }
 
-    /// Compact binary serialization.
-    pub fn to_bytes(&self) -> Result<Vec<u8>, DagError> {
-        if self.parents.len() > MAX_DAG_PARENTS {
-            return Err(DagError::InvalidEncoding("too many DAG parents"));
-        }
-        let mut out = Vec::with_capacity(64 + self.parents.len() * 32);
+    /// Canonical domain-separated bytes signed by `self.author` (excludes `author_sig`).
+    pub fn signing_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(80 + self.parents.len() * 32);
+        out.extend_from_slice(b"VRNM_DAG_HDR_SIG_V2");
         out.extend_from_slice(&self.shard_id.to_le_bytes());
         out.extend_from_slice(&self.author.to_le_bytes());
         out.extend_from_slice(&self.round.to_le_bytes());
@@ -526,13 +553,43 @@ impl DagBatchHeader {
         for p in &self.parents {
             out.extend_from_slice(p);
         }
+        out
+    }
+
+    /// Deterministic SHA3-256 digest uniquely identifying this DAG vertex (content-bound).
+    pub fn vertex_digest(&self) -> Digest32 {
+        let raw = self.signing_bytes();
+        domain_digest_256(b"VRNM_DAG_VERTEX_V1", &[&raw])
+    }
+
+    /// Compact binary serialization including `author_sig`.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, DagError> {
+        if self.parents.len() > MAX_DAG_PARENTS {
+            return Err(DagError::InvalidEncoding("too many DAG parents"));
+        }
+        let sig_len = u16::try_from(self.author_sig.ots_sig_bytes.len())
+            .map_err(|_| DagError::InvalidEncoding("DAG author_sig too large"))?;
+        let mut out =
+            Vec::with_capacity(66 + self.parents.len() * 32 + self.author_sig.ots_sig_bytes.len());
+        out.extend_from_slice(&self.shard_id.to_le_bytes());
+        out.extend_from_slice(&self.author.to_le_bytes());
+        out.extend_from_slice(&self.round.to_le_bytes());
+        out.extend_from_slice(&self.epoch.to_le_bytes());
+        out.extend_from_slice(&self.batch_digest);
+        out.extend_from_slice(&self.tx_count.to_le_bytes());
+        out.extend_from_slice(&(self.parents.len() as u16).to_le_bytes());
+        for p in &self.parents {
+            out.extend_from_slice(p);
+        }
+        out.extend_from_slice(&sig_len.to_le_bytes());
+        out.extend_from_slice(&self.author_sig.ots_sig_bytes);
         Ok(out)
     }
 
     /// Zero-panic strict decoder.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, DagError> {
         const FIXED_LEN: usize = 2 + 8 + 8 + 8 + 32 + 4 + 2;
-        if bytes.len() < FIXED_LEN {
+        if bytes.len() < FIXED_LEN + 2 {
             return Err(DagError::InvalidEncoding("DagBatchHeader truncated"));
         }
         let shard_id = u16::from_le_bytes([bytes[0], bytes[1]]);
@@ -552,9 +609,9 @@ impl DagBatchHeader {
         if parent_count > MAX_DAG_PARENTS {
             return Err(DagError::InvalidEncoding("parent_count exceeds MAX_DAG_PARENTS"));
         }
-        let expected_len = FIXED_LEN + parent_count * 32;
-        if bytes.len() != expected_len {
-            return Err(DagError::InvalidEncoding("DagBatchHeader byte length mismatch"));
+        let parents_end = FIXED_LEN + parent_count * 32;
+        if bytes.len() < parents_end + 2 {
+            return Err(DagError::InvalidEncoding("DagBatchHeader truncated before sig_len"));
         }
         let mut parents = Vec::with_capacity(parent_count);
         for i in 0..parent_count {
@@ -563,6 +620,12 @@ impl DagBatchHeader {
             p.copy_from_slice(&bytes[off..off + 32]);
             parents.push(p);
         }
+        let sig_len = u16::from_le_bytes([bytes[parents_end], bytes[parents_end + 1]]) as usize;
+        let expected_len = parents_end + 2 + sig_len;
+        if bytes.len() != expected_len {
+            return Err(DagError::InvalidEncoding("DagBatchHeader byte length mismatch"));
+        }
+        let sig_bytes = bytes[parents_end + 2..expected_len].to_vec();
         Ok(Self {
             shard_id,
             author,
@@ -571,6 +634,11 @@ impl DagBatchHeader {
             batch_digest,
             tx_count,
             parents,
+            author_sig: ValidatorVoteSig {
+                validator_id: author,
+                ots_sig_bytes: sig_bytes,
+                uss_tag: None,
+            },
         })
     }
 }
@@ -670,14 +738,17 @@ impl MysticetiDagEngine {
     }
 
     /// Ingest a [`DagBatchHeader`], checking:
-    /// 1. Shard & author membership,
-    /// 2. Equivocation detection (same `(author, round)` with different digest -> immediately
-    ///    emits a `<= 4 KB` [`UniversalFraudCert`]!),
-    /// 3. Parent threshold (`>= 2f + 1` distinct authors from `round - 1` for `round > 0`),
-    /// 4. 3-round causal wave commit rule (returning any newly committed [`CommittedDagWave`]s).
+    /// 1. Shard, epoch, & committee membership,
+    /// 2. Cryptographic author signature verification (`header.author_sig` via `verifier`) BEFORE
+    ///    any equivocation detection or insertion (C-22),
+    /// 3. Equivocation detection (same `(author, round)` with different digest -> immediately
+    ///    emits a self-verifying `<= 4 KB` [`UniversalFraudCert`] embedding both signed headers),
+    /// 4. Parent threshold (`>= 2f + 1` distinct authors from `round - 1` for `round > 0`),
+    /// 5. 3-round causal wave commit rule with full `>= 2f + 1` r2 certification (H-25).
     pub fn ingest_header(
         &mut self,
         header: DagBatchHeader,
+        verifier: &dyn ConsensusAuthVerifier,
     ) -> Result<Vec<CommittedDagWave>, DagError> {
         if header.shard_id != self.shard_id {
             return Err(DagError::WrongShard {
@@ -691,20 +762,47 @@ impl MysticetiDagEngine {
         if !self.committee_set.contains(&header.author) {
             return Err(DagError::UnknownAuthor(header.author));
         }
+        if header.author_sig.validator_id != header.author {
+            return Err(DagError::InvalidAuth(
+                "DAG vertex author_sig.validator_id mismatch",
+            ));
+        }
+        let sign_msg = header.signing_bytes();
+        if !verifier.verify_validator_vote_non_repudiable(
+            header.author,
+            &sign_msg,
+            &header.author_sig,
+        ) {
+            return Err(DagError::InvalidAuth(
+                "DAG vertex author signature failed verification",
+            ));
+        }
 
         let digest = header.vertex_digest();
         if self.vertices_by_digest.contains_key(&digest) {
             return Ok(Vec::new());
         }
 
-        // 1. Built-in DAG equivocation detector -> immediately construct <= 4 KB UniversalFraudCert!
+        // 1. Built-in DAG equivocation detector -> build self-verifying <= 4 KB UniversalFraudCert!
         if let Some(&existing_digest) = self.author_round_digest.get(&(header.author, header.round))
         {
             if existing_digest != digest {
-                let mut evidence = Vec::with_capacity(48);
-                evidence.extend_from_slice(b"DAG_EQ_V1");
-                evidence.extend_from_slice(&header.round.to_le_bytes());
-                evidence.extend_from_slice(&header.batch_digest);
+                let existing_hdr = self
+                    .vertices_by_digest
+                    .get(&existing_digest)
+                    .ok_or(DagError::InvalidEncoding("missing existing DAG header"))?;
+                let raw_a = existing_hdr.to_bytes()?;
+                let raw_b = header.to_bytes()?;
+                let len_a = u16::try_from(raw_a.len())
+                    .map_err(|_| DagError::InvalidEncoding("DAG header A too large"))?;
+                let len_b = u16::try_from(raw_b.len())
+                    .map_err(|_| DagError::InvalidEncoding("DAG header B too large"))?;
+                let mut evidence = Vec::with_capacity(8 + raw_a.len() + raw_b.len());
+                evidence.extend_from_slice(b"DGEQ");
+                evidence.extend_from_slice(&len_a.to_le_bytes());
+                evidence.extend_from_slice(&raw_a);
+                evidence.extend_from_slice(&len_b.to_le_bytes());
+                evidence.extend_from_slice(&raw_b);
                 let fraud_cert = UniversalFraudCert::new(
                     UniversalFraudKind::Equivocation,
                     self.shard_id,
@@ -790,18 +888,21 @@ impl MysticetiDagEngine {
             return None;
         }
 
-        // Round `anchor_round + 2` vertices certifying >= 2f + 1 causal support for `anchor_digest`.
+        // Round `anchor_round + 2` vertices certifying >= 2f + 1 DISTINCT r1_voters (H-25).
+        let quorum = self.quorum();
         let r2_certifiers = self
             .by_round
             .get(&(anchor_round + 2))?
             .iter()
             .filter(|d| {
                 self.vertices_by_digest.get(*d).is_some_and(|h| {
-                    h.parents.iter().any(|p| r1_voters.contains(p))
+                    let cited_r1: BTreeSet<&Digest32> =
+                        h.parents.iter().filter(|p| r1_voters.contains(*p)).collect();
+                    cited_r1.len() >= quorum
                 })
             })
             .count();
-        if r2_certifiers < self.quorum() {
+        if r2_certifiers < quorum {
             return None;
         }
 
@@ -892,14 +993,15 @@ pub struct OwnedFastPathEngine {
 
 impl OwnedFastPathEngine {
     pub fn new(shard_id: u16, committee: Vec<ValidatorId>) -> Result<Self, DagError> {
-        if committee.len() < 4 {
+        let committee_set: BTreeSet<ValidatorId> = committee.into_iter().collect();
+        if committee_set.len() < 4 {
             return Err(DagError::InvalidConfig(
-                "OwnedFastPathEngine requires >= 4 validators",
+                "OwnedFastPathEngine requires >= 4 distinct validators",
             ));
         }
         Ok(Self {
             shard_id,
-            committee: committee.into_iter().collect(),
+            committee: committee_set,
             object_versions: BTreeMap::new(),
             version_locks: BTreeMap::new(),
             settled_count: 0,
@@ -1294,7 +1396,7 @@ pub fn run_live_tcp_dag_cluster_bench(
 
     let mut pool = PeerTcpPool::new(
         PeerPoolConfig {
-            local_sender_id: 0,
+            local_sender_id: u32::MAX,
             max_in_flight_waves: in_flight_window,
             simulated_one_way_delay: one_way_delay,
             ..PeerPoolConfig::default()
@@ -1308,6 +1410,17 @@ pub fn run_live_tcp_dag_cluster_bench(
 
     let committee: Vec<ValidatorId> = (0..num_validators as u64).collect();
     let mut dag = MysticetiDagEngine::new(0, 1, committee)?;
+    let tree_h = ((num_waves + 4).next_power_of_two().trailing_zeros() as u8).clamp(4, 10);
+    let mut auth_reg = ValidatorAuthRegistry::new();
+    let mut val_keys = Vec::with_capacity(num_validators);
+    for vid in 0..num_validators as u64 {
+        let mut seed = [0u8; 32];
+        seed[0..8].copy_from_slice(&vid.to_le_bytes());
+        seed[8..16].copy_from_slice(b"DAG_TCP!");
+        let k = HashOtsValidatorKey::from_seed_with_height(vid, seed, tree_h);
+        auth_reg.register_public_key(k.public_key());
+        val_keys.push(k);
+    }
 
     let start = Instant::now();
     let eff_win = in_flight_window.clamp(8, 64);
@@ -1356,15 +1469,17 @@ pub fn run_live_tcp_dag_cluster_bench(
             dag.round_digests(round - 1)
         };
         for author in 0..num_validators as u64 {
-            let _ = dag.ingest_header(DagBatchHeader {
-                shard_id: 0,
+            let hdr = DagBatchHeader::new_signed(
+                0,
                 author,
                 round,
-                epoch: 1,
+                1,
                 batch_digest,
-                tx_count: txs_per_wave as u32,
-                parents: parents.clone(),
-            })?;
+                txs_per_wave as u32,
+                parents.clone(),
+                &val_keys[author as usize],
+            );
+            let _ = dag.ingest_header(hdr, &auth_reg)?;
         }
         acked_waves += 1;
     }
@@ -1441,8 +1556,17 @@ mod tests {
     #[test]
     fn test_mysticeti_dag_3_round_commit_and_equivocation_emits_4kb_fraud_cert() {
         let mut dag = MysticetiDagEngine::new(0, 1, vec![0, 1, 2, 3]).unwrap();
+        let mut auth = ValidatorAuthRegistry::new();
+        let mut keys = Vec::new();
+        for vid in 0..4u64 {
+            let mut seed = [0u8; 32];
+            seed[0] = (vid + 1) as u8;
+            let k = HashOtsValidatorKey::from_seed_with_height(vid, seed, 4);
+            auth.register_public_key(k.public_key());
+            keys.push(k);
+        }
 
-        // Round 0..=2 honest proposals across all 4 validators -> round 0 anchor commits!
+        // Round 0..=2 honest signed proposals across all 4 validators -> round 0 anchor commits!
         let mut committed = Vec::new();
         for round in 0..=2u64 {
             let parents = if round == 0 {
@@ -1454,17 +1578,17 @@ mod tests {
                 let mut bd = [0u8; 32];
                 bd[0] = round as u8;
                 bd[1] = author as u8;
-                let waves = dag
-                    .ingest_header(DagBatchHeader {
-                        shard_id: 0,
-                        author,
-                        round,
-                        epoch: 1,
-                        batch_digest: bd,
-                        tx_count: 500,
-                        parents: parents.clone(),
-                    })
-                    .unwrap();
+                let hdr = DagBatchHeader::new_signed(
+                    0,
+                    author,
+                    round,
+                    1,
+                    bd,
+                    500,
+                    parents.clone(),
+                    &keys[author as usize],
+                );
+                let waves = dag.ingest_header(hdr, &auth).unwrap();
                 committed.extend(waves);
             }
         }
@@ -1472,18 +1596,40 @@ mod tests {
         assert_eq!(committed[0].anchor_round, 0);
         assert_eq!(committed[0].total_txs_committed, 500);
 
-        // Byzantine validator 2 equivocates in round 2 -> immediately emits <= 4 KB UniversalFraudCert!
-        let equiv_err = dag
-            .ingest_header(DagBatchHeader {
-                shard_id: 0,
-                author: 2,
-                round: 2,
-                epoch: 1,
-                batch_digest: [0xEE; 32],
-                tx_count: 999,
-                parents: dag.round_digests(1),
-            })
-            .unwrap_err();
+        // C-22 Regression: Unauthenticated / forged header claiming to be author 2 MUST be rejected
+        // BEFORE equivocation detection (zero false fraud certs emitted!).
+        let forged_hdr = DagBatchHeader {
+            shard_id: 0,
+            author: 2,
+            round: 2,
+            epoch: 1,
+            batch_digest: [0x99; 32],
+            tx_count: 999,
+            parents: dag.round_digests(1),
+            author_sig: ValidatorVoteSig {
+                validator_id: 2,
+                ots_sig_bytes: vec![0xAA; 64],
+                uss_tag: None,
+            },
+        };
+        assert!(matches!(
+            dag.ingest_header(forged_hdr, &auth),
+            Err(DagError::InvalidAuth(_))
+        ));
+        assert_eq!(dag.fraud_certs().len(), 0);
+
+        // Genuine signed equivocation by validator 2 in round 2 -> emits self-verifying <= 4 KB UniversalFraudCert!
+        let equiv_hdr = DagBatchHeader::new_signed(
+            0,
+            2,
+            2,
+            1,
+            [0xEE; 32],
+            999,
+            dag.round_digests(1),
+            &keys[2],
+        );
+        let equiv_err = dag.ingest_header(equiv_hdr, &auth).unwrap_err();
         match equiv_err {
             DagError::EquivocationDetected {
                 author,

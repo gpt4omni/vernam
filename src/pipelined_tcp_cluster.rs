@@ -75,6 +75,30 @@ impl From<io::Error> for PipelinedTcpError {
     }
 }
 
+/// Derive a distinct pairwise directed link root key `(r_pair, s_pair)` for `(sender_id -> receiver_id)`
+/// so each directed validator link has strictly independent cryptographic keys (C-15).
+#[inline]
+pub fn derive_pairwise_link_root(
+    r_master: u128,
+    s_master: u128,
+    sender_id: u32,
+    receiver_id: u32,
+) -> (u128, u128) {
+    let digest = domain_digest_256(
+        b"VRNM_VRM3_PAIRWISE_LINK_ROOT_V2",
+        &[
+            &r_master.to_le_bytes(),
+            &s_master.to_le_bytes(),
+            &sender_id.to_le_bytes(),
+            &receiver_id.to_le_bytes(),
+        ],
+    );
+    let r_raw = reduce(u128::from_le_bytes(digest[0..16].try_into().unwrap()));
+    let r = if r_raw == 0 { 1 } else { r_raw };
+    let s = reduce(u128::from_le_bytes(digest[16..32].try_into().unwrap()));
+    (r, s)
+}
+
 /// Derive a strictly unique per-`(sender, seq_no)` one-time Carter-Wegman key `(r_seq, s_seq)`
 /// from a pre-shared pairwise link root `(r_root, s_root)` using domain-separated `SHA3-256`
 /// (matching `wire_transport::WireLinkKey::derive_frame_scalars`) so NO two wire frames —
@@ -197,9 +221,17 @@ pub fn read_and_verify_vrm3_frame<R: Read>(
 
     let total_body = (payload_len as usize) + VRM3_MAC_LEN;
     buf.clear();
-    buf.resize(VRM3_HEADER_LEN + total_body, 0);
-    buf[..VRM3_HEADER_LEN].copy_from_slice(&hdr);
-    reader.read_exact(&mut buf[VRM3_HEADER_LEN..])?;
+    // Incremental bounded reads (64 KiB chunks) prevent pre-auth 4 MiB OOM on Slowloris headers (H-06).
+    buf.reserve(VRM3_HEADER_LEN + total_body.min(64 * 1024));
+    buf.extend_from_slice(&hdr);
+    let mut remaining = total_body;
+    let mut chunk = [0u8; 64 * 1024];
+    while remaining > 0 {
+        let to_read = remaining.min(chunk.len());
+        reader.read_exact(&mut chunk[..to_read])?;
+        buf.extend_from_slice(&chunk[..to_read]);
+        remaining -= to_read;
+    }
 
     let mac_offset = VRM3_HEADER_LEN + (payload_len as usize);
     let (r, s) = derive_frame_cw_key(r_root, s_root, sender_id, seq_no);
@@ -219,14 +251,10 @@ pub fn read_and_verify_vrm3_frame<R: Read>(
     }))
 }
 
-/// Zero-copy `auth_mode = 2` SoA `DagBatchPayload` layout (16B header + 16 B/tx SoA + 16B folded tag).
+/// Safe, zero-UB `auth_mode = 2` SoA `DagBatchPayload` encoder (H-06).
 ///
-/// Layout:
-/// - `[0..4]`   `tx_count: u32`
-/// - `[4..8]`   `shard_id: u32`
-/// - `[8..16]`  `wave_id: u64`
-/// - `[16..32]` `folded_tag: u128` (16B Mode A Stride-8 Poly-CW tag over all `tx_count` txs)
-/// - `[32..]`   contiguous SoA: `senders: [u32; N] | recipients: [u32; N] | amounts: [u64; N]`
+/// Validates slice length parity, `u32` tx count bounds, and `VRM3_MAX_PAYLOAD_BYTES` at runtime
+/// (never relying on `debug_assert_eq!` or unchecked `from_raw_parts`).
 pub fn encode_soa_dag_batch_payload(
     shard_id: u32,
     wave_id: u64,
@@ -235,45 +263,43 @@ pub fn encode_soa_dag_batch_payload(
     recipients: &[u32],
     amounts: &[u64],
     out: &mut Vec<u8>,
-) {
+) -> Result<(), PipelinedTcpError> {
     let n = senders.len();
-    debug_assert_eq!(recipients.len(), n);
-    debug_assert_eq!(amounts.len(), n);
+    if recipients.len() != n || amounts.len() != n {
+        return Err(PipelinedTcpError::InvalidParameters(
+            "mismatched senders/recipients/amounts slice lengths",
+        ));
+    }
+    let n_u32 = u32::try_from(n).map_err(|_| {
+        PipelinedTcpError::InvalidParameters("batch tx_count exceeds u32::MAX")
+    })?;
+    let total_len = n
+        .checked_mul(16)
+        .and_then(|v| v.checked_add(32))
+        .ok_or(PipelinedTcpError::InvalidParameters("batch byte size overflow"))?;
+    if total_len > VRM3_MAX_PAYLOAD_BYTES {
+        return Err(PipelinedTcpError::InvalidFrame(
+            "SoA DagBatchPayload exceeds 4 MiB VRM3 cap",
+        ));
+    }
+
     out.clear();
-    out.reserve(32 + n * 16);
-    out.extend_from_slice(&(n as u32).to_le_bytes());
+    out.reserve(total_len);
+    out.extend_from_slice(&n_u32.to_le_bytes());
     out.extend_from_slice(&shard_id.to_le_bytes());
     out.extend_from_slice(&wave_id.to_le_bytes());
     out.extend_from_slice(&folded_tag.to_le_bytes());
 
-    // SAFETY: Writing little-endian slices directly on x86_64/little-endian architectures.
-    #[cfg(target_endian = "little")]
-    unsafe {
-        out.extend_from_slice(std::slice::from_raw_parts(
-            senders.as_ptr().cast::<u8>(),
-            n * 4,
-        ));
-        out.extend_from_slice(std::slice::from_raw_parts(
-            recipients.as_ptr().cast::<u8>(),
-            n * 4,
-        ));
-        out.extend_from_slice(std::slice::from_raw_parts(
-            amounts.as_ptr().cast::<u8>(),
-            n * 8,
-        ));
+    for &s in senders {
+        out.extend_from_slice(&s.to_le_bytes());
     }
-    #[cfg(not(target_endian = "little"))]
-    {
-        for &s in senders {
-            out.extend_from_slice(&s.to_le_bytes());
-        }
-        for &r in recipients {
-            out.extend_from_slice(&r.to_le_bytes());
-        }
-        for &a in amounts {
-            out.extend_from_slice(&a.to_le_bytes());
-        }
+    for &r in recipients {
+        out.extend_from_slice(&r.to_le_bytes());
     }
+    for &a in amounts {
+        out.extend_from_slice(&a.to_le_bytes());
+    }
+    Ok(())
 }
 
 /// Verify and execute a received `auth_mode = 2` SoA `DagBatchPayload` on a validator's isolated
@@ -293,7 +319,11 @@ pub fn verify_and_execute_wire_soa_batch(
     let wave_id = u64::from_le_bytes(payload[8..16].try_into().unwrap());
     let expected_tag = u128::from_le_bytes(payload[16..32].try_into().unwrap());
 
-    if payload.len() != 32 + n * 16 {
+    let expected_len = n
+        .checked_mul(16)
+        .and_then(|v| v.checked_add(32))
+        .ok_or(PipelinedTcpError::InvalidFrame("DagBatchPayload length overflow"))?;
+    if payload.len() != expected_len {
         return Err(PipelinedTcpError::InvalidFrame("DagBatchPayload length mismatch"));
     }
 
@@ -347,7 +377,10 @@ pub fn verify_and_execute_wire_soa_batch(
             return Err(PipelinedTcpError::InvalidFrame("invalid wire tx"));
         }
         accounts[s].balance -= amt;
-        let page = accounts[s].last_page + 1;
+        let Some(page) = accounts[s].last_page.checked_add(1) else {
+            accounts.copy_from_slice(&backup);
+            return Err(PipelinedTcpError::InvalidFrame("sender page_id overflow"));
+        };
         accounts[s].last_page = page;
         let Some(new_recip) = accounts[r].balance.checked_add(amt) else {
             accounts.copy_from_slice(&backup);
@@ -430,7 +463,9 @@ unsafe fn verify_wire_soa_avx512(
                 return false;
             }
             accounts[s].balance -= amt;
-            let page = accounts[s].last_page + 1;
+            let Some(page) = accounts[s].last_page.checked_add(1) else {
+                return false;
+            };
             accounts[s].last_page = page;
             let (nb, ovf) = accounts[r].balance.overflowing_add(amt);
             if ovf {
@@ -496,7 +531,9 @@ unsafe fn verify_wire_soa_avx512(
             return false;
         }
         accounts[s].balance -= amt;
-        let page = accounts[s].last_page + 1;
+        let Some(page) = accounts[s].last_page.checked_add(1) else {
+            return false;
+        };
         accounts[s].last_page = page;
         let (nb, ovf) = accounts[r].balance.overflowing_add(amt);
         if ovf {
@@ -564,12 +601,16 @@ pub struct PipelinedTcpReport {
     pub steady_state_secs: f64,
     /// End-to-end wall-clock committed TPS over real TCP sockets.
     pub wall_tps: f64,
-    /// Steady-state pipelined TPS over real TCP sockets (proving Little's Law under WAN RTT).
+    /// Honest wall-clock pipelined TPS over real TCP sockets (strictly obeys Little's Law;
+    /// NEVER subtracts fill_secs while counting pre-sent waves, B-03).
     pub steady_state_tps: f64,
     /// Median wave finality latency in milliseconds (from proposer send to `2f + 1` quorum commit).
     pub p50_finality_ms: f64,
     /// Effective per-validator wire bandwidth in Mbps.
     pub wire_mbps: f64,
+    /// True when `wan_rtt_ms > 0`: explicitly indicates delay is injected via a user-space FIFO
+    /// delay queue over loopback TCP (not real WAN TCP congestion control, B-03).
+    pub is_userspace_delay_queue_over_loopback: bool,
 }
 
 /// Asynchronous FIFO fiber-delay queue injecting exact one-way speed-of-light propagation delay
@@ -678,37 +719,41 @@ pub fn run_pipelined_tcp_consensus(
     let s_batch: u128 = 0x55AA_33CC_0F0F_F0F0_1234_5678_9ABC_DEF0u128;
 
     // 1. Bind 3 real follower validator TCP listeners on independent OS ports (proposer = V0,
-    //    followers = V1, V2, V3; quorum = V0 self-vote + >= 2 follower votes = 3-of-4 BFT!).
+    //    followers = V1, V2, V3; quorum = V0 self-vote + >= 2 distinct follower votes = 3-of-4 BFT!).
     let mut listeners = Vec::with_capacity(3);
     let mut addrs: Vec<SocketAddr> = Vec::with_capacity(3);
+    let mut vote_listeners = Vec::with_capacity(3);
+    let mut vote_addrs: Vec<SocketAddr> = Vec::with_capacity(3);
     for _ in 0..3 {
         let l = TcpListener::bind("127.0.0.1:0")?;
         addrs.push(l.local_addr()?);
         listeners.push(l);
-    }
 
-    // Bind proposer's vote-collector TCP listener so follower votes travel over real TCP too!
-    let vote_listener = TcpListener::bind("127.0.0.1:0")?;
-    let vote_addr = vote_listener.local_addr()?;
+        let vl = TcpListener::bind("127.0.0.1:0")?;
+        vote_addrs.push(vl.local_addr()?);
+        vote_listeners.push(vl);
+    }
 
     let shutdown = Arc::new(AtomicBool::new(false));
     let committed_waves = Arc::new(AtomicUsize::new(0));
-    let first_commit_ns = Arc::new(AtomicU64::new(0));
-    let vote_counts: Arc<Vec<AtomicUsize>> = Arc::new(
+    // Per-wave deduplicated validator bitmask (bit 0 = proposer V0 self-vote; kills vote stuffing, C-15!).
+    let vote_masks: Arc<Vec<AtomicU64>> = Arc::new(
         (0..cfg.total_waves)
-            .map(|_| AtomicUsize::new(1)) // Proposer V0 self-votes after verifying locally!
+            .map(|_| AtomicU64::new(1u64 << 0))
             .collect(),
     );
     let wave_send_times: Arc<Mutex<Vec<Option<Instant>>>> =
         Arc::new(Mutex::new(vec![None; cfg.total_waves]));
     let wave_finality_us: Arc<Mutex<Vec<u64>>> =
         Arc::new(Mutex::new(Vec::with_capacity(cfg.total_waves)));
-    let bench_start = Instant::now();
 
-    // 2. Spawn 3 independent follower validator TCP daemons (each with isolated ledger state).
+    // 2. Spawn 3 independent follower validator TCP daemons (distinct pairwise directed keys, C-15!).
     let mut follower_handles = Vec::with_capacity(3);
     for (idx, listener) in listeners.into_iter().enumerate() {
         let validator_id = (idx + 1) as u32;
+        let my_vote_addr = vote_addrs[idx];
+        let (r_in, s_in) = derive_pairwise_link_root(r_link, s_link, 0, validator_id);
+        let (r_out, s_out) = derive_pairwise_link_root(r_link, s_link, validator_id, 0);
         let n_accts = cfg.num_accounts;
         let sd = Arc::clone(&shutdown);
         follower_handles.push(
@@ -719,16 +764,18 @@ pub fn run_pipelined_tcp_consensus(
                         return;
                     };
                     let _ = stream.set_nodelay(true);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
                     let mut reader = BufReader::with_capacity(512 * 1024, stream);
 
-                    // Connect back to proposer's vote port over a real persistent TCP socket.
-                    let Ok(vote_stream) = TcpStream::connect(vote_addr) else {
+                    // Connect back to proposer's dedicated vote port for this validator.
+                    let Ok(vote_stream) = TcpStream::connect(my_vote_addr) else {
                         return;
                     };
                     let _ = vote_stream.set_nodelay(true);
+                    let _ = vote_stream.set_write_timeout(Some(Duration::from_secs(10)));
                     let vote_tx = FiberDelaySender::spawn(vote_stream);
 
-                    // Isolated per-validator ledger!
                     let mut accounts = vec![
                         AccountSlot {
                             balance: 1_000_000_000,
@@ -738,11 +785,17 @@ pub fn run_pipelined_tcp_consensus(
                     ];
                     let mut frame_buf = Vec::with_capacity(256 * 1024);
                     let mut vote_seq = 0u64;
+                    let mut last_rx_seq = 0u64;
+                    let mut next_expected_wave = 0u64;
 
                     while !sd.load(Ordering::Acquire) {
-                        match read_and_verify_vrm3_frame(&mut reader, r_link, s_link, &mut frame_buf)
-                        {
+                        match read_and_verify_vrm3_frame(&mut reader, r_in, s_in, &mut frame_buf) {
                             Ok(Some(hdr)) if hdr.kind == KIND_DAG_BATCH => {
+                                // Enforce expected proposer sender_id == 0 and strict monotonic seq_no (C-15).
+                                if hdr.sender_id != 0 || hdr.seq_no <= last_rx_seq {
+                                    break;
+                                }
+                                last_rx_seq = hdr.seq_no;
                                 let payload =
                                     &frame_buf[VRM3_HEADER_LEN..VRM3_HEADER_LEN + hdr.payload_len as usize];
                                 if let Ok((wave_id, _txs)) = verify_and_execute_wire_soa_batch(
@@ -751,7 +804,10 @@ pub fn run_pipelined_tcp_consensus(
                                     r_batch,
                                     s_batch,
                                 ) {
-                                    // Send real authenticated 8-byte vote payload over TCP!
+                                    if wave_id < next_expected_wave {
+                                        break;
+                                    }
+                                    next_expected_wave = wave_id.saturating_add(1);
                                     vote_seq += 1;
                                     let mut vf = Vec::with_capacity(64);
                                     if encode_vrm3_frame(
@@ -760,8 +816,8 @@ pub fn run_pipelined_tcp_consensus(
                                         validator_id,
                                         vote_seq,
                                         &wave_id.to_le_bytes(),
-                                        r_link,
-                                        s_link,
+                                        r_out,
+                                        s_out,
                                         &mut vf,
                                     )
                                     .is_ok()
@@ -780,21 +836,24 @@ pub fn run_pipelined_tcp_consensus(
         );
     }
 
-    // 3. Connect proposer V0's 3 persistent TCP peer streams + spawn vote-receiver threads.
+    // 3. Connect proposer V0's 3 persistent TCP peer streams + spawn per-validator vote readers.
     let mut peer_senders = Vec::with_capacity(3);
     for addr in &addrs {
         let stream = TcpStream::connect(addr)?;
         let _ = stream.set_nodelay(true);
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
         peer_senders.push(FiberDelaySender::spawn(stream));
     }
 
     let mut vote_readers = Vec::with_capacity(3);
-    for _ in 0..3 {
-        let (vstream, _) = vote_listener.accept()?;
+    for (idx, vl) in vote_listeners.into_iter().enumerate() {
+        let expected_peer_id = (idx + 1) as u32;
+        let (r_vote_in, s_vote_in) = derive_pairwise_link_root(r_link, s_link, expected_peer_id, 0);
+        let (vstream, _) = vl.accept()?;
         let _ = vstream.set_nodelay(true);
-        let vc = Arc::clone(&vote_counts);
+        let _ = vstream.set_read_timeout(Some(Duration::from_secs(10)));
+        let vm = Arc::clone(&vote_masks);
         let cw = Arc::clone(&committed_waves);
-        let fc = Arc::clone(&first_commit_ns);
         let st_times = Arc::clone(&wave_send_times);
         let fin_us = Arc::clone(&wave_finality_us);
         let total_w = cfg.total_waves;
@@ -802,30 +861,29 @@ pub fn run_pipelined_tcp_consensus(
 
         vote_readers.push(
             thread::Builder::new()
-                .name("vrnm-tcp-vote-rx".to_string())
+                .name(format!("vrnm-tcp-vote-rx-{expected_peer_id}"))
                 .spawn(move || {
                     let mut reader = BufReader::with_capacity(64 * 1024, vstream);
                     let mut buf = Vec::with_capacity(128);
+                    let mut last_vote_seq = 0u64;
                     while !sd.load(Ordering::Acquire) {
-                        match read_and_verify_vrm3_frame(&mut reader, r_link, s_link, &mut buf) {
+                        match read_and_verify_vrm3_frame(&mut reader, r_vote_in, s_vote_in, &mut buf)
+                        {
                             Ok(Some(hdr)) if hdr.kind == KIND_DAG_VOTE && hdr.payload_len == 8 => {
+                                // Enforce exact bound peer sender_id + monotonic seq_no (C-15).
+                                if hdr.sender_id != expected_peer_id || hdr.seq_no <= last_vote_seq {
+                                    break;
+                                }
+                                last_vote_seq = hdr.seq_no;
                                 let p = &buf[VRM3_HEADER_LEN..VRM3_HEADER_LEN + 8];
                                 let wave_id = u64::from_le_bytes(p.try_into().unwrap()) as usize;
                                 if wave_id < total_w {
-                                    // Quorum reached at exact transition from 2 -> 3 votes (`2f + 1 = 3`)!
-                                    let prev = vc[wave_id].fetch_add(1, Ordering::AcqRel);
-                                    if prev == 2 {
+                                    // Deduplicated bitmask quorum (2f + 1 = 3 distinct validators, C-15)!
+                                    let bit = 1u64 << expected_peer_id;
+                                    let prev_mask = vm[wave_id].fetch_or(bit, Ordering::AcqRel);
+                                    let new_mask = prev_mask | bit;
+                                    if prev_mask.count_ones() < 3 && new_mask.count_ones() >= 3 {
                                         let now = Instant::now();
-                                        let elapsed_ns = now
-                                            .saturating_duration_since(bench_start)
-                                            .as_nanos()
-                                            as u64;
-                                        let _ = fc.compare_exchange(
-                                            0,
-                                            elapsed_ns,
-                                            Ordering::AcqRel,
-                                            Ordering::Relaxed,
-                                        );
                                         if let Some(sent_at) = st_times.lock().unwrap()[wave_id] {
                                             let us = now
                                                 .saturating_duration_since(sent_at)
@@ -846,8 +904,7 @@ pub fn run_pipelined_tcp_consensus(
         );
     }
 
-    // 4. Pre-build valid authenticated SoA wave payloads (with exact monotonic implicit pages!)
-    //    so benchmark measures REAL TCP transmission + REAL CW-MAC + REAL ledger execution + REAL BFT quorum.
+    // 4. Pre-build valid authenticated SoA wave payloads + distinct per-peer directed link frames.
     let n = cfg.batch_size;
     let n_accts = cfg.num_accounts;
 
@@ -863,9 +920,14 @@ pub fn run_pipelined_tcp_consensus(
     }
 
     let mut sim_pages = vec![0u64; n_accts];
-    let mut prebuilt_frames: Vec<Vec<u8>> = Vec::with_capacity(cfg.total_waves);
-    let mut payload_scratch = Vec::with_capacity(32 + n * 16);
+    let mut prebuilt_payloads: Vec<Vec<u8>> = Vec::with_capacity(cfg.total_waves);
+    let mut prebuilt_peer_frames: Vec<[Vec<u8>; 3]> = Vec::with_capacity(cfg.total_waves);
     let mut pages_scratch = vec![0u64; n];
+    let peer_out_keys: [(u128, u128); 3] = [
+        derive_pairwise_link_root(r_link, s_link, 0, 1),
+        derive_pairwise_link_root(r_link, s_link, 0, 2),
+        derive_pairwise_link_root(r_link, s_link, 0, 3),
+    ];
 
     for w in 0..cfg.total_waves {
         let (r_wave, s_wave) = derive_wave_batch_cw_key(r_batch, s_batch, 0, w as u64);
@@ -883,6 +945,7 @@ pub fn run_pipelined_tcp_consensus(
             wave_key.r_sq,
         );
         let folded_tag = wave_key.finalize_tag(acc0, acc1);
+        let mut payload_buf = Vec::with_capacity(32 + n * 16);
         encode_soa_dag_batch_payload(
             0,
             w as u64,
@@ -890,23 +953,46 @@ pub fn run_pipelined_tcp_consensus(
             &senders,
             &recipients,
             &amounts,
-            &mut payload_scratch,
-        );
-        let mut frame = Vec::with_capacity(VRM3_HEADER_LEN + payload_scratch.len() + VRM3_MAC_LEN);
+            &mut payload_buf,
+        )?;
+        let mut f0 = Vec::with_capacity(VRM3_HEADER_LEN + payload_buf.len() + VRM3_MAC_LEN);
+        let mut f1 = Vec::with_capacity(VRM3_HEADER_LEN + payload_buf.len() + VRM3_MAC_LEN);
+        let mut f2 = Vec::with_capacity(VRM3_HEADER_LEN + payload_buf.len() + VRM3_MAC_LEN);
         encode_vrm3_frame(
             KIND_DAG_BATCH,
-            2, // auth_mode = 2 (16 B/tx implicit-seq SoA!)
+            2,
             0,
             (w + 1) as u64,
-            &payload_scratch,
-            r_link,
-            s_link,
-            &mut frame,
+            &payload_buf,
+            peer_out_keys[0].0,
+            peer_out_keys[0].1,
+            &mut f0,
         )?;
-        prebuilt_frames.push(frame);
+        encode_vrm3_frame(
+            KIND_DAG_BATCH,
+            2,
+            0,
+            (w + 1) as u64,
+            &payload_buf,
+            peer_out_keys[1].0,
+            peer_out_keys[1].1,
+            &mut f1,
+        )?;
+        encode_vrm3_frame(
+            KIND_DAG_BATCH,
+            2,
+            0,
+            (w + 1) as u64,
+            &payload_buf,
+            peer_out_keys[2].0,
+            peer_out_keys[2].1,
+            &mut f2,
+        )?;
+        prebuilt_payloads.push(payload_buf);
+        prebuilt_peer_frames.push([f0, f1, f2]);
     }
 
-    let frame_bytes = prebuilt_frames[0].len() as u64;
+    let frame_bytes = prebuilt_peer_frames[0][0].len() as u64;
     let mut proposer_accounts = vec![
         AccountSlot {
             balance: 1_000_000_000,
@@ -919,24 +1005,26 @@ pub fn run_pipelined_tcp_consensus(
     let t0 = Instant::now();
     let mut total_wire_bytes = 0u64;
 
-    for (w, frame) in prebuilt_frames.into_iter().enumerate() {
-        // Sliding-window backpressure: allow up to `cfg.pipeline_window` waves in flight!
+    for (w, (payload, [f0, f1, f2])) in prebuilt_payloads
+        .into_iter()
+        .zip(prebuilt_peer_frames.into_iter())
+        .enumerate()
+    {
         while w.saturating_sub(committed_waves.load(Ordering::Acquire)) >= cfg.pipeline_window {
             std::hint::spin_loop();
         }
 
         // Proposer V0 verifies & executes locally before broadcasting!
-        let payload = &frame[VRM3_HEADER_LEN..frame.len() - VRM3_MAC_LEN];
-        verify_and_execute_wire_soa_batch(payload, &mut proposer_accounts, r_batch, s_batch)?;
+        verify_and_execute_wire_soa_batch(&payload, &mut proposer_accounts, r_batch, s_batch)?;
 
         wave_send_times.lock().unwrap()[w] = Some(Instant::now());
         total_wire_bytes += frame_bytes;
-        for peer in &peer_senders {
-            peer.send(frame.clone(), one_way);
-        }
+        peer_senders[0].send(f0, one_way);
+        peer_senders[1].send(f1, one_way);
+        peer_senders[2].send(f2, one_way);
     }
 
-    // Wait for all waves to collect >= 2f + 1 = 3 real TCP BFT votes!
+    // Wait for all waves to collect >= 2f + 1 = 3 distinct real TCP BFT votes!
     let deadline = Instant::now() + Duration::from_secs(30);
     while committed_waves.load(Ordering::Acquire) < cfg.total_waves {
         if Instant::now() > deadline {
@@ -955,32 +1043,20 @@ pub fn run_pipelined_tcp_consensus(
     for h in follower_handles {
         let _ = h.join();
     }
-    // Poke vote_listener to release any blocked reads if needed.
-    let _ = TcpStream::connect(vote_addr).map(|s| s.shutdown(Shutdown::Both));
+    for va in &vote_addrs {
+        let _ = TcpStream::connect(va).map(|s| s.shutdown(Shutdown::Both));
+    }
     for h in vote_readers {
         let _ = h.join();
     }
 
+    // Strictly honest wall-clock Little's Law TPS (NEVER subtracts fill_secs while counting
+    // pre-sent waves, B-03!).
     let elapsed_secs = t_end.duration_since(t0).as_secs_f64().max(1e-9);
     let total_txs = cfg.total_waves * cfg.batch_size;
     let wall_tps = (total_txs as f64) / elapsed_secs;
-
-    // Steady-state throughput excludes the initial 1-RTT pipeline fill when simulating WAN RTT.
-    let first_ns = first_commit_ns.load(Ordering::Acquire);
-    let start_offset_ns = t0.duration_since(bench_start).as_nanos() as u64;
-    let steady_secs = if cfg.wan_one_way_ms > 0 && cfg.total_waves > 1 && first_ns > start_offset_ns
-    {
-        let fill_secs = (first_ns - start_offset_ns) as f64 / 1e9;
-        (elapsed_secs - fill_secs).max(1e-6)
-    } else {
-        elapsed_secs
-    };
-    let steady_txs = if cfg.wan_one_way_ms > 0 && cfg.total_waves > 1 {
-        (cfg.total_waves - 1) * cfg.batch_size
-    } else {
-        total_txs
-    };
-    let steady_state_tps = (steady_txs as f64) / steady_secs;
+    let steady_secs = elapsed_secs;
+    let steady_state_tps = wall_tps;
 
     let mut fins = wave_finality_us.lock().unwrap().clone();
     fins.sort_unstable();
@@ -990,7 +1066,7 @@ pub fn run_pipelined_tcp_consensus(
         (fins[fins.len() / 2] as f64) / 1000.0
     };
     let wire_bytes_per_tx = (total_wire_bytes as f64) / (total_txs as f64);
-    let wire_mbps = (total_wire_bytes as f64 * 8.0) / (steady_secs * 1e6);
+    let wire_mbps = (total_wire_bytes as f64 * 8.0) / (elapsed_secs * 1e6);
 
     Ok(PipelinedTcpReport {
         num_validators: 4,
@@ -1006,6 +1082,7 @@ pub fn run_pipelined_tcp_consensus(
         steady_state_tps,
         p50_finality_ms,
         wire_mbps,
+        is_userspace_delay_queue_over_loopback: cfg.wan_one_way_ms > 0,
     })
 }
 
@@ -1143,7 +1220,8 @@ mod tests {
                 &recipients,
                 &amounts,
                 &mut bad_mac_payload,
-            );
+            )
+            .unwrap();
             assert_eq!(
                 verify_and_execute_wire_soa_batch(&bad_mac_payload, &mut accounts, r_root, s_root),
                 Err(PipelinedTcpError::InvalidMac)
@@ -1174,7 +1252,8 @@ mod tests {
                 &recipients,
                 &overdraft_amounts,
                 &mut bad_tx_payload,
-            );
+            )
+            .unwrap();
             assert!(
                 verify_and_execute_wire_soa_batch(&bad_tx_payload, &mut accounts, r_root, s_root)
                     .is_err(),
@@ -1185,5 +1264,36 @@ mod tests {
                 "batch_n={batch_n}: mid-batch overdraft must atomically roll back follower ledger!"
             );
         }
+    }
+
+    #[test]
+    fn test_c15_h06_b03_pipelined_tcp_regressions() {
+        // H-06: mismatched slice lengths return Err cleanly (never release-mode UB!).
+        let mut out = Vec::new();
+        assert!(matches!(
+            encode_soa_dag_batch_payload(0, 1, 0, &[0, 1], &[1], &[10, 20], &mut out),
+            Err(PipelinedTcpError::InvalidParameters(_))
+        ));
+
+        // C-15: pairwise directed link keys are strictly distinct across peers and directions!
+        let rm = 0x1111_2222_3333_4444u128;
+        let sm = 0x5555_6666_7777_8888u128;
+        let k01 = derive_pairwise_link_root(rm, sm, 0, 1);
+        let k10 = derive_pairwise_link_root(rm, sm, 1, 0);
+        let k02 = derive_pairwise_link_root(rm, sm, 0, 2);
+        assert_ne!(k01, k10);
+        assert_ne!(k01, k02);
+
+        // B-03: steady_state_tps MUST strictly equal honest wall_tps (never > wall_tps!).
+        let wan = run_pipelined_tcp_consensus(PipelinedTcpConfig {
+            batch_size: 4_096,
+            total_waves: 8,
+            pipeline_window: 8,
+            wan_one_way_ms: 25,
+            num_accounts: 512,
+        })
+        .unwrap();
+        assert!(wan.is_userspace_delay_queue_over_loopback);
+        assert!((wan.steady_state_tps - wan.wall_tps).abs() < 1e-6);
     }
 }

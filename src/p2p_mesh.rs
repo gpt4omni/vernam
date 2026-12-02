@@ -248,10 +248,19 @@ impl HandshakeResponse {
         if !ct_eq_32(&self.identity_proof_digest, &expected_digest) {
             return Err("handshake identity digest mismatch".to_string());
         }
-        if let (Some(vid), Some(sig), Some(v)) = (self.validator_id, &self.vote_sig, verifier)
-            && !v.verify_validator_vote(vid, &msg, sig)
-        {
-            return Err(format!("validator {vid} failed handshake signature check"));
+        if let Some(vid) = self.validator_id {
+            let sig = self
+                .vote_sig
+                .as_ref()
+                .ok_or_else(|| format!("validator {vid} handshake missing required signature"))?;
+            let v = verifier.ok_or_else(|| {
+                format!("validator {vid} handshake cannot be verified without ConsensusAuthVerifier")
+            })?;
+            if !v.verify_validator_vote(vid, &msg, sig) {
+                return Err(format!("validator {vid} failed handshake signature check"));
+            }
+        } else if self.vote_sig.is_some() {
+            return Err("handshake provided vote_sig without validator_id".to_string());
         }
         Ok(())
     }
@@ -314,6 +323,39 @@ impl BanReason {
     }
 }
 
+/// Maximum tracked peer entries in [`PeerBanManager`] (bounds RAM under Sybil spam, M-14).
+pub const MAX_BAN_TRACKED_PEERS: usize = 16_384;
+
+/// Number of distinct peer bans within one fine subnet (`/24` v4, `/48` v6) before the
+/// entire subnet is automatically blocked (M-14).
+pub const SUBNET_BAN_STRIKE_THRESHOLD: u32 = 4;
+
+/// Normalize a peer address into a canonical ban key.
+/// For non-loopback hosts, strips the ephemeral port so an attacker cannot evade bans by
+/// rotating client source ports; for loopback when `allow_loopback_multi` is enabled, preserves
+/// `host:port` so independent local test nodes on `127.0.0.1` do not cross-ban one another.
+fn normalize_ban_key(peer_addr: &str, allow_loopback_multi: bool) -> String {
+    if allow_loopback_multi && is_loopback_addr(peer_addr) {
+        return peer_addr.trim().to_ascii_lowercase();
+    }
+    if let Some(host) = extract_host(peer_addr) {
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return match ip {
+                IpAddr::V6(v6) => {
+                    if let Some(m) = v6.to_ipv4_mapped() {
+                        m.to_string()
+                    } else {
+                        v6.to_string()
+                    }
+                }
+                IpAddr::V4(v4) => v4.to_string(),
+            };
+        }
+        return host.to_ascii_lowercase();
+    }
+    peer_addr.trim().to_ascii_lowercase()
+}
+
 /// Deterministic per-peer and per-subnet ban manager with bounded memory.
 #[derive(Debug, Clone)]
 pub struct PeerBanManager {
@@ -345,14 +387,43 @@ impl PeerBanManager {
 
     /// Record a misbehavior offense for `peer_addr`. Returns `true` if the peer is now banned.
     pub fn record_offense(&mut self, peer_addr: &str, reason: BanReason, now_secs: u64) -> bool {
-        let entry = self.scores.entry(peer_addr.to_string()).or_insert(0);
+        let key = normalize_ban_key(peer_addr, self.allow_loopback_multi);
+        if self.scores.len() >= MAX_BAN_TRACKED_PEERS && !self.scores.contains_key(&key) {
+            self.prune_expired(now_secs);
+            if self.scores.len() >= MAX_BAN_TRACKED_PEERS {
+                if let Some(evict) = self
+                    .scores
+                    .keys()
+                    .find(|k| !self.banned_until.contains_key(*k))
+                    .cloned()
+                    .or_else(|| self.scores.keys().next().cloned())
+                {
+                    self.scores.remove(&evict);
+                    self.banned_until.remove(&evict);
+                }
+            }
+        }
+        let was_banned = self
+            .banned_until
+            .get(&key)
+            .is_some_and(|&until| now_secs < until);
+        let entry = self.scores.entry(key.clone()).or_insert(0);
         *entry = entry.saturating_add(reason.penalty());
         if *entry >= self.ban_threshold {
             let expiry = now_secs.saturating_add(self.ban_duration_secs);
-            self.banned_until.insert(peer_addr.to_string(), expiry);
-            if let Some(prefix) = fine_prefix_of(peer_addr, self.allow_loopback_multi) {
-                let strikes = self.subnet_strikes.entry(prefix).or_insert(0);
-                *strikes = strikes.saturating_add(1);
+            self.banned_until.insert(key, expiry);
+            if !was_banned {
+                if let Some(prefix) = fine_prefix_of(peer_addr, self.allow_loopback_multi) {
+                    if self.subnet_strikes.len() >= MAX_BAN_TRACKED_PEERS
+                        && !self.subnet_strikes.contains_key(&prefix)
+                    {
+                        if let Some(first_k) = self.subnet_strikes.keys().next().cloned() {
+                            self.subnet_strikes.remove(&first_k);
+                        }
+                    }
+                    let strikes = self.subnet_strikes.entry(prefix).or_insert(0);
+                    *strikes = strikes.saturating_add(1);
+                }
             }
             true
         } else {
@@ -360,16 +431,31 @@ impl PeerBanManager {
         }
     }
 
-    /// True if `peer_addr` is currently under an active ban.
+    /// True if `peer_addr` (by IP/normalized key) or its fine subnet (`>= 4` strikes) is banned.
     pub fn is_banned(&self, peer_addr: &str, now_secs: u64) -> bool {
-        self.banned_until
-            .get(peer_addr)
+        let key = normalize_ban_key(peer_addr, self.allow_loopback_multi);
+        if self
+            .banned_until
+            .get(&key)
             .is_some_and(|&until| now_secs < until)
+        {
+            return true;
+        }
+        if let Some(prefix) = fine_prefix_of(peer_addr, self.allow_loopback_multi)
+            && self
+                .subnet_strikes
+                .get(&prefix)
+                .is_some_and(|&s| s >= SUBNET_BAN_STRIKE_THRESHOLD)
+        {
+            return true;
+        }
+        false
     }
 
     /// Current accumulated misbehavior score for `peer_addr`.
     pub fn score_of(&self, peer_addr: &str) -> u32 {
-        self.scores.get(peer_addr).copied().unwrap_or(0)
+        let key = normalize_ban_key(peer_addr, self.allow_loopback_multi);
+        self.scores.get(&key).copied().unwrap_or(0)
     }
 
     /// Number of banned peers currently recorded.
@@ -825,7 +911,7 @@ impl AuthenticatedGossipEnvelope {
         }
     }
 
-    /// Verify msg_id integrity and optional validator signature.
+    /// Verify msg_id integrity and fail-closed validator consensus signature (H-27).
     pub fn verify(&self, verifier: Option<&dyn ConsensusAuthVerifier>) -> bool {
         let expected = Self::compute_msg_id(
             self.topic,
@@ -836,8 +922,19 @@ impl AuthenticatedGossipEnvelope {
         if !ct_eq_32(&self.msg_id, &expected) {
             return false;
         }
-        if let (Some(vid), Some(sig), Some(v)) = (self.validator_id, &self.sender_sig, verifier) {
+        let requires_validator_sig = matches!(
+            self.topic,
+            GossipTopic::ConsensusVote | GossipTopic::BlockProposal
+        ) || self.validator_id.is_some();
+        if requires_validator_sig {
+            let (Some(vid), Some(sig), Some(v)) = (self.validator_id, &self.sender_sig, verifier)
+            else {
+                return false;
+            };
             return v.verify_validator_vote(vid, &self.msg_id, sig);
+        }
+        if self.sender_sig.is_some() {
+            return false;
         }
         true
     }
@@ -988,5 +1085,49 @@ mod tests {
         let mut forged = resp.clone();
         forged.advertise_addr = "198.51.100.99:8080".to_string();
         assert!(forged.verify(&challenge, Some(&reg)).is_err());
+
+        // H-27: Handshake claiming validator_id without signature or without verifier MUST fail closed!
+        let mut unsigned_val = resp.clone();
+        unsigned_val.vote_sig = None;
+        assert!(unsigned_val.verify(&challenge, Some(&reg)).is_err());
+        assert!(resp.verify(&challenge, None).is_err());
+
+        // H-27: ConsensusVote/BlockProposal gossip without signature or verifier MUST fail closed!
+        let unsigned_vote = AuthenticatedGossipEnvelope::new(
+            GossipTopic::ConsensusVote,
+            responder_id,
+            Some(7),
+            now,
+            b"vote".to_vec(),
+            None,
+        );
+        assert!(!unsigned_vote.verify(Some(&reg)));
+        assert!(!unsigned_vote.verify(None));
+        let unattributed_block = AuthenticatedGossipEnvelope::new(
+            GossipTopic::BlockProposal,
+            responder_id,
+            None,
+            now,
+            b"blk".to_vec(),
+            None,
+        );
+        assert!(!unattributed_block.verify(Some(&reg)));
+
+        // M-14: IP-normalized ban persists across source ports and >=4 subnet bans block the /24!
+        assert!(
+            bans.is_banned("45.77.1.1:54321", now + 10),
+            "port rotation must not evade IP ban"
+        );
+        for host in 2..=4u8 {
+            bans.record_offense(
+                &format!("45.77.1.{host}:8080"),
+                BanReason::InvalidBlockHeader,
+                now,
+            );
+        }
+        assert!(
+            bans.is_banned("45.77.1.200:8080", now + 10),
+            "subnet with >= 4 banned hosts must be auto-blocked"
+        );
     }
 }

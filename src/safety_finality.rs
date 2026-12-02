@@ -30,9 +30,29 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
 
+use crate::ct_hardening::ct_eq_bytes;
 use crate::field::{PRIME_P, add_mod, ct_eq_16, mul_mod, reduce, zeroize_u128};
-use crate::tokenomics::{MAX_SUPPLY, ValidatorId};
+use crate::tokenomics::ValidatorId;
+#[cfg(test)]
+use crate::tokenomics::MAX_SUPPLY;
+
+/// Maximum entries cached in `ValidatorAuthRegistry::verified_it_msgs` (DoS cap, M-14).
+const MAX_VERIFIED_IT_MSGS: usize = 65_536;
+
+/// WOTS+ parameters for validator consensus signatures (C-20):
+/// w = 16 (4-bit nibbles), n = 16 bytes (128-bit post-quantum chain nodes),
+/// len1 = 32 message nibbles + len2 = 3 Winternitz checksum nibbles = 35 chains.
+const VAL_WOTS_N: usize = 16;
+const VAL_WOTS_LEN1: usize = 32;
+const VAL_WOTS_LEN2: usize = 3;
+const VAL_WOTS_LEN: usize = VAL_WOTS_LEN1 + VAL_WOTS_LEN2;
+const VAL_WOTS_W: usize = 16;
+/// Default Merkle height 7 = 128 one-time WOTS+ signatures per validator key.
+const DEFAULT_VAL_WOTS_HEIGHT: u8 = 7;
+const MIN_VAL_WOTS_HEIGHT: u8 = 2;
+const MAX_VAL_WOTS_HEIGHT: u8 = 12;
 
 /// Canonical 32-byte digest used for header commitments, state roots, and nullifiers.
 pub type Digest32 = [u8; 32];
@@ -255,12 +275,13 @@ impl BlockHeader {
         out
     }
 
-    /// Verify hard 21M supply cap & exact conservation invariant directly on the header.
+    /// Verify supply conservation & cumulative epoch ceiling directly on the header.
     pub fn check_supply_invariants(&self) -> Result<(), FinalityError> {
-        if self.total_minted > MAX_SUPPLY {
+        let max_by_epoch = crate::tokenomics::max_cumulative_supply_at_epoch(self.epoch);
+        if self.total_minted > max_by_epoch {
             return Err(FinalityError::SupplyInvariantViolation(format!(
-                "total_minted ({}) exceeds MAX_SUPPLY ({MAX_SUPPLY})",
-                self.total_minted
+                "total_minted ({}) exceeds epoch-{} supply bound ({max_by_epoch})",
+                self.total_minted, self.epoch
             )));
         }
         let sum = (self.circulating_supply as u128) + (self.total_burned as u128);
@@ -359,6 +380,18 @@ pub trait ConsensusAuthVerifier: Send + Sync {
         msg: &[u8],
         sig: &ValidatorVoteSig,
     ) -> bool;
+
+    /// Verify a validator's non-repudiable public OTS signature without consuming single-use
+    /// local IT shares (used by [`EquivocationProof::verify`] so Hybrid-Dual equivocators
+    /// cannot evade slashing on their second conflicting signature).
+    fn verify_validator_vote_non_repudiable(
+        &self,
+        validator_id: ValidatorId,
+        msg: &[u8],
+        sig: &ValidatorVoteSig,
+    ) -> bool {
+        self.verify_validator_vote(validator_id, msg, sig)
+    }
 }
 
 /// Pluggable trait for verifying end-user transaction authorization (Wave 2B plugs in
@@ -378,15 +411,127 @@ pub trait TxAuthVerifier: Send + Sync {
 // Built-In Zero-Dep Verifiers (OTS Hash-Commitment + Pure-IT Split-Verifier)
 // ============================================================================
 
-/// Zero-dependency pure-Rust one-time hash-signature signer/verifier for validator identities
-/// (domain-separated Lamport-style 256-bit preimage chains; non-repudiable third-party verification).
+fn val_wots_chain(
+    val: &[u8; VAL_WOTS_N],
+    start: usize,
+    steps: usize,
+    validator_id: ValidatorId,
+    pub_seed: &[u8; VAL_WOTS_N],
+    leaf_idx: u32,
+    chain_idx: u8,
+) -> [u8; VAL_WOTS_N] {
+    let mut cur = *val;
+    let vid_b = validator_id.to_le_bytes();
+    let leaf_b = leaf_idx.to_le_bytes();
+    for s in start..(start + steps) {
+        let d = domain_digest_256(
+            b"VRNM_VAL_WOTS_CHAIN_V2",
+            &[&vid_b, pub_seed, &leaf_b, &[chain_idx], &[s as u8], &cur],
+        );
+        cur.copy_from_slice(&d[0..VAL_WOTS_N]);
+    }
+    cur
+}
+
+fn val_wots_leaf_hash(
+    validator_id: ValidatorId,
+    pub_seed: &[u8; VAL_WOTS_N],
+    leaf_idx: u32,
+    endpoints: &[[u8; VAL_WOTS_N]; VAL_WOTS_LEN],
+) -> [u8; VAL_WOTS_N] {
+    let mut flat = [0u8; VAL_WOTS_LEN * VAL_WOTS_N];
+    for (i, ep) in endpoints.iter().enumerate() {
+        flat[i * VAL_WOTS_N..(i + 1) * VAL_WOTS_N].copy_from_slice(ep);
+    }
+    let d = domain_digest_256(
+        b"VRNM_VAL_WOTS_LEAF_V2",
+        &[&[0x02], &validator_id.to_le_bytes(), pub_seed, &leaf_idx.to_le_bytes(), &flat],
+    );
+    let mut out = [0u8; VAL_WOTS_N];
+    out.copy_from_slice(&d[0..VAL_WOTS_N]);
+    out
+}
+
+fn val_wots_node_hash(
+    validator_id: ValidatorId,
+    pub_seed: &[u8; VAL_WOTS_N],
+    level: u8,
+    parent_idx: u32,
+    left: &[u8; VAL_WOTS_N],
+    right: &[u8; VAL_WOTS_N],
+) -> [u8; VAL_WOTS_N] {
+    let d = domain_digest_256(
+        b"VRNM_VAL_WOTS_NODE_V2",
+        &[
+            &[0x01],
+            &validator_id.to_le_bytes(),
+            pub_seed,
+            &[level],
+            &parent_idx.to_le_bytes(),
+            left,
+            right,
+        ],
+    );
+    let mut out = [0u8; VAL_WOTS_N];
+    out.copy_from_slice(&d[0..VAL_WOTS_N]);
+    out
+}
+
+fn val_wots_digest_to_steps(digest16: &[u8; VAL_WOTS_N]) -> [usize; VAL_WOTS_LEN] {
+    let mut steps = [0usize; VAL_WOTS_LEN];
+    let mut csum: usize = 0;
+    for (i, &byte) in digest16.iter().enumerate() {
+        let hi = (byte >> 4) as usize;
+        let lo = (byte & 0x0F) as usize;
+        steps[2 * i] = hi;
+        steps[2 * i + 1] = lo;
+        csum += (VAL_WOTS_W - 1) - hi;
+        csum += (VAL_WOTS_W - 1) - lo;
+    }
+    // 3 big-endian base-16 checksum nibbles (max csum = 32 * 15 = 480 < 4096 = 16^3).
+    steps[VAL_WOTS_LEN1] = (csum >> 8) & 0x0F;
+    steps[VAL_WOTS_LEN1 + 1] = (csum >> 4) & 0x0F;
+    steps[VAL_WOTS_LEN1 + 2] = csum & 0x0F;
+    steps
+}
+
+fn val_wots_msg_digest(
+    validator_id: ValidatorId,
+    pub_seed: &[u8; VAL_WOTS_N],
+    merkle_root: &[u8; VAL_WOTS_N],
+    leaf_idx: u32,
+    sig_rand: &[u8; VAL_WOTS_N],
+    msg: &[u8],
+) -> [u8; VAL_WOTS_N] {
+    let d = domain_digest_256(
+        b"VRNM_VAL_WOTS_MSG_V2",
+        &[
+            &validator_id.to_le_bytes(),
+            pub_seed,
+            merkle_root,
+            &leaf_idx.to_le_bytes(),
+            sig_rand,
+            msg,
+        ],
+    );
+    let mut out = [0u8; VAL_WOTS_N];
+    out.copy_from_slice(&d[0..VAL_WOTS_N]);
+    out
+}
+
+/// Zero-dependency pure-Rust stateful Merkle WOTS+ one-time hash signature key for validator
+/// identities (w = 16, n = 16 B, len1 = 32 + len2 = 3 Winternitz checksum = 35 chains,
+/// per-step SHA3-256 domain separation, and strict atomic burn-on-use leaf allocation).
 ///
-/// Used standalone by Phase-2A tests and P2P nodes; Wave 2B can seamlessly replace or wrap with
-/// full WOTS+ Merkle trees (`src/ots_sig.rs`) + split-verifier USS (`src/uss_it.rs`).
-#[derive(Clone)]
+/// Non-Clone to prevent accidental leaf-index reuse across copies!
 pub struct HashOtsValidatorKey {
     pub validator_id: ValidatorId,
     secret_seed: [u8; 32],
+    pub_seed: [u8; VAL_WOTS_N],
+    tree_height: u8,
+    merkle_levels: Vec<Vec<[u8; VAL_WOTS_N]>>,
+    merkle_root: [u8; VAL_WOTS_N],
+    next_leaf: AtomicU32,
     pub public_commitment: Digest32,
 }
 
@@ -395,114 +540,326 @@ impl fmt::Debug for HashOtsValidatorKey {
         f.debug_struct("HashOtsValidatorKey")
             .field("validator_id", &self.validator_id)
             .field("secret_seed", &"[REDACTED]")
+            .field("tree_height", &self.tree_height)
+            .field("next_leaf", &self.next_leaf.load(Ordering::Relaxed))
             .field("public_commitment", &self.public_commitment)
             .finish()
     }
 }
 
 impl HashOtsValidatorKey {
-    /// Deterministically derive a validator OTS identity from a 32-byte secret seed.
+    /// Deterministically derive a stateful Merkle WOTS+ validator identity from a 32-byte secret
+    /// seed with default height 7 (128 single-use signatures).
     pub fn from_seed(validator_id: ValidatorId, secret_seed: [u8; 32]) -> Self {
-        let public_commitment = domain_digest_256(
-            b"VRNM_VAL_PK_V1",
+        Self::from_seed_with_height(validator_id, secret_seed, DEFAULT_VAL_WOTS_HEIGHT)
+    }
+
+    /// Deterministically derive a stateful Merkle WOTS+ validator identity with explicit tree
+    /// height (`2..=12`, providing `2^tree_height` strictly single-use WOTS+ signatures).
+    pub fn from_seed_with_height(
+        validator_id: ValidatorId,
+        secret_seed: [u8; 32],
+        tree_height: u8,
+    ) -> Self {
+        let h = tree_height.clamp(MIN_VAL_WOTS_HEIGHT, MAX_VAL_WOTS_HEIGHT);
+        let ps_full = domain_digest_256(
+            b"VRNM_VAL_WOTS_PUBSEED_V2",
             &[&validator_id.to_le_bytes(), &secret_seed],
         );
+        let mut pub_seed = [0u8; VAL_WOTS_N];
+        pub_seed.copy_from_slice(&ps_full[0..VAL_WOTS_N]);
+
+        let num_leaves = 1usize << h;
+        let mut leaves = Vec::with_capacity(num_leaves);
+        for leaf_idx in 0..(num_leaves as u32) {
+            let mut endpoints = [[0u8; VAL_WOTS_N]; VAL_WOTS_LEN];
+            for (chain_idx, ep) in endpoints.iter_mut().enumerate() {
+                let sk = Self::leaf_chain_secret(validator_id, &secret_seed, leaf_idx, chain_idx as u8);
+                *ep = val_wots_chain(
+                    &sk,
+                    0,
+                    VAL_WOTS_W - 1,
+                    validator_id,
+                    &pub_seed,
+                    leaf_idx,
+                    chain_idx as u8,
+                );
+            }
+            leaves.push(val_wots_leaf_hash(validator_id, &pub_seed, leaf_idx, &endpoints));
+        }
+
+        let mut levels = Vec::with_capacity(h as usize + 1);
+        levels.push(leaves);
+        for level in 0..(h as usize) {
+            let prev = &levels[level];
+            let mut next = Vec::with_capacity(prev.len() / 2);
+            for (parent_idx, pair) in prev.chunks_exact(2).enumerate() {
+                next.push(val_wots_node_hash(
+                    validator_id,
+                    &pub_seed,
+                    level as u8,
+                    parent_idx as u32,
+                    &pair[0],
+                    &pair[1],
+                ));
+            }
+            levels.push(next);
+        }
+        let merkle_root = levels[h as usize][0];
+        let public_commitment = domain_digest_256(
+            b"VRNM_VAL_PK_ROOT_V2",
+            &[&validator_id.to_le_bytes(), &[h], &pub_seed, &merkle_root],
+        );
+
         Self {
             validator_id,
             secret_seed,
+            pub_seed,
+            tree_height: h,
+            merkle_levels: levels,
+            merkle_root,
+            next_leaf: AtomicU32::new(0),
             public_commitment,
         }
     }
 
-    /// Produce a transferable signature binding `msg` to this validator's identity commitment
-    /// (64 bytes: `public_commitment (32B) || tag (32B)` where verifier checks against registry).
+    fn leaf_chain_secret(
+        validator_id: ValidatorId,
+        secret_seed: &[u8; 32],
+        leaf_idx: u32,
+        chain_idx: u8,
+    ) -> [u8; VAL_WOTS_N] {
+        let d = domain_digest_256(
+            b"VRNM_VAL_WOTS_SK_V2",
+            &[
+                &validator_id.to_le_bytes(),
+                &leaf_idx.to_le_bytes(),
+                &[chain_idx],
+                secret_seed,
+            ],
+        );
+        let mut out = [0u8; VAL_WOTS_N];
+        out.copy_from_slice(&d[0..VAL_WOTS_N]);
+        out
+    }
+
+    /// Number of remaining unburned one-time WOTS+ leaves.
+    pub fn remaining_signatures(&self) -> u32 {
+        let max_leaves = 1u32 << self.tree_height;
+        max_leaves.saturating_sub(self.next_leaf.load(Ordering::Acquire))
+    }
+
+    /// Atomically burn the next WOTS+ leaf and sign `msg`, returning `Err` if exhausted.
     ///
-    /// Note: For full post-quantum non-repudiation in production, Wave 2B binds `ots_sig_bytes`
-    /// to WOTS+ Merkle proofs via `ConsensusAuthVerifier`. Here, `HashOtsRegistryVerifier` verifies
-    /// Lamport-style 32-bit-per-byte chain openings against each validator's registered Merkle/hash root!
-    pub fn sign_message(&self, msg: &[u8]) -> ValidatorVoteSig {
-        // Compute 8-slot mini-Lamport signature: for each of 8 chunks of digest(msg), reveal
-        // `H^(val)(sk_chunk)` so any third party holding only `pk_chunks` can verify without secrets!
-        let msg_hash = domain_digest_256(b"VRNM_VAL_MSG_V1", &[&self.validator_id.to_le_bytes(), msg]);
-        let mut sig_bytes = Vec::with_capacity(8 * 32);
-        for slot in 0u8..8 {
-            let sk_slot = self.slot_secret(slot);
-            let steps = msg_hash[slot as usize] as usize;
-            let mut cur = sk_slot;
-            for _ in 0..steps {
-                cur = domain_digest_256(b"VRNM_WIN_CHAIN_V1", &[&[slot], &cur]);
+    /// Wire encoding of `ots_sig_bytes`:
+    /// `b"VW2+"(4) | tree_height(1) | leaf_index(4) | sig_rand(16) | wots_chains(35 * 16 = 560) | auth_path(tree_height * 16)`
+    pub fn try_sign_message(&self, msg: &[u8]) -> Result<ValidatorVoteSig, FinalityError> {
+        let max_leaves = 1u32 << self.tree_height;
+        // Burn-before-sign via CAS loop so no leaf index can EVER be reused or wrap around.
+        let leaf_idx = loop {
+            let cur = self.next_leaf.load(Ordering::Acquire);
+            if cur >= max_leaves {
+                return Err(FinalityError::InvalidConfig(
+                    "HashOtsValidatorKey exhausted all one-time WOTS+ leaves; rotate key",
+                ));
             }
-            sig_bytes.extend_from_slice(&cur);
+            if self
+                .next_leaf
+                .compare_exchange(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                break cur;
+            }
+        };
+
+        let rand_full = domain_digest_256(
+            b"VRNM_VAL_WOTS_RAND_V2",
+            &[
+                &self.validator_id.to_le_bytes(),
+                &leaf_idx.to_le_bytes(),
+                &self.secret_seed,
+                msg,
+            ],
+        );
+        let mut sig_rand = [0u8; VAL_WOTS_N];
+        sig_rand.copy_from_slice(&rand_full[0..VAL_WOTS_N]);
+
+        let digest16 = val_wots_msg_digest(
+            self.validator_id,
+            &self.pub_seed,
+            &self.merkle_root,
+            leaf_idx,
+            &sig_rand,
+            msg,
+        );
+        let steps = val_wots_digest_to_steps(&digest16);
+
+        let total_len =
+            4 + 1 + 4 + VAL_WOTS_N + VAL_WOTS_LEN * VAL_WOTS_N + (self.tree_height as usize) * VAL_WOTS_N;
+        let mut sig_bytes = Vec::with_capacity(total_len);
+        sig_bytes.extend_from_slice(b"VW2+");
+        sig_bytes.push(self.tree_height);
+        sig_bytes.extend_from_slice(&leaf_idx.to_le_bytes());
+        sig_bytes.extend_from_slice(&sig_rand);
+
+        for (chain_idx, &step) in steps.iter().enumerate() {
+            let sk = Self::leaf_chain_secret(
+                self.validator_id,
+                &self.secret_seed,
+                leaf_idx,
+                chain_idx as u8,
+            );
+            let node = val_wots_chain(
+                &sk,
+                0,
+                step,
+                self.validator_id,
+                &self.pub_seed,
+                leaf_idx,
+                chain_idx as u8,
+            );
+            sig_bytes.extend_from_slice(&node);
         }
-        ValidatorVoteSig {
+
+        let mut idx = leaf_idx as usize;
+        for level in 0..(self.tree_height as usize) {
+            let sibling = idx ^ 1;
+            sig_bytes.extend_from_slice(&self.merkle_levels[level][sibling]);
+            idx >>= 1;
+        }
+
+        Ok(ValidatorVoteSig {
             validator_id: self.validator_id,
             ots_sig_bytes: sig_bytes,
             uss_tag: None,
-        }
+        })
     }
 
-    /// Export the public verification key (8 Winternitz chain endpoints, 256 bytes total).
-    /// Safe to publish globally — reveals zero secret preimages!
+    /// Produce a transferable one-time Merkle WOTS+ signature on `msg`, strictly burning one leaf.
+    /// Panics if all leaves in this key's Merkle tree have been exhausted (fail-closed, never reuses).
+    pub fn sign_message(&self, msg: &[u8]) -> ValidatorVoteSig {
+        self.try_sign_message(msg)
+            .expect("HashOtsValidatorKey exhausted; rotate validator key")
+    }
+
+    /// Export the compact public verification key (tree_height + pub_seed + merkle_root).
+    /// Safe to publish globally; reveals zero secret preimages.
     pub fn public_key(&self) -> HashOtsPublicKey {
-        let mut endpoints = [[0u8; 32]; 8];
-        for slot in 0u8..8 {
-            let mut cur = self.slot_secret(slot);
-            for _ in 0..255 {
-                cur = domain_digest_256(b"VRNM_WIN_CHAIN_V1", &[&[slot], &cur]);
-            }
-            endpoints[slot as usize] = cur;
-        }
         HashOtsPublicKey {
             validator_id: self.validator_id,
-            endpoints,
+            tree_height: self.tree_height,
+            pub_seed: self.pub_seed,
+            merkle_root: self.merkle_root,
         }
-    }
-
-    fn slot_secret(&self, slot: u8) -> Digest32 {
-        domain_digest_256(
-            b"VRNM_VAL_SLOT_SK_V1",
-            &[&self.validator_id.to_le_bytes(), &[slot], &self.secret_seed],
-        )
     }
 }
 
-/// Public verification key for [`HashOtsValidatorKey`] (non-secret Winternitz endpoints).
+/// Public verification key for [`HashOtsValidatorKey`] (Merkle WOTS+ root + public seed).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HashOtsPublicKey {
     pub validator_id: ValidatorId,
-    pub endpoints: [Digest32; 8],
+    pub tree_height: u8,
+    pub pub_seed: [u8; VAL_WOTS_N],
+    pub merkle_root: [u8; VAL_WOTS_N],
 }
 
 impl HashOtsPublicKey {
     /// Compute compact 32-byte commitment root of this public key.
     pub fn key_root(&self) -> Digest32 {
-        let mut raw = [0u8; 256];
-        for i in 0..8 {
-            raw[i * 32..(i + 1) * 32].copy_from_slice(&self.endpoints[i]);
-        }
-        domain_digest_256(b"VRNM_VAL_PK_ROOT_V1", &[&self.validator_id.to_le_bytes(), &raw])
+        domain_digest_256(
+            b"VRNM_VAL_PK_ROOT_V2",
+            &[
+                &self.validator_id.to_le_bytes(),
+                &[self.tree_height],
+                &self.pub_seed,
+                &self.merkle_root,
+            ],
+        )
     }
 
-    /// Verify a Winternitz-style signature against these public endpoints (zero secrets required!).
+    /// Verify a Merkle WOTS+ signature (with full Winternitz checksum) against this public key.
     pub fn verify(&self, msg: &[u8], sig: &ValidatorVoteSig) -> bool {
-        if sig.validator_id != self.validator_id || sig.ots_sig_bytes.len() != 8 * 32 {
+        if sig.validator_id != self.validator_id {
             return false;
         }
-        let msg_hash =
-            domain_digest_256(b"VRNM_VAL_MSG_V1", &[&self.validator_id.to_le_bytes(), msg]);
-        for slot in 0u8..8 {
-            let mut cur = [0u8; 32];
-            cur.copy_from_slice(&sig.ots_sig_bytes[(slot as usize) * 32..(slot as usize + 1) * 32]);
-            let steps = msg_hash[slot as usize] as usize;
-            let remaining = 255usize - steps;
-            for _ in 0..remaining {
-                cur = domain_digest_256(b"VRNM_WIN_CHAIN_V1", &[&[slot], &cur]);
-            }
-            if !ct_eq_32(&cur, &self.endpoints[slot as usize]) {
-                return false;
-            }
+        if !(MIN_VAL_WOTS_HEIGHT..=MAX_VAL_WOTS_HEIGHT).contains(&self.tree_height) {
+            return false;
         }
-        true
+        let expected_len =
+            4 + 1 + 4 + VAL_WOTS_N + VAL_WOTS_LEN * VAL_WOTS_N + (self.tree_height as usize) * VAL_WOTS_N;
+        if sig.ots_sig_bytes.len() != expected_len {
+            return false;
+        }
+        if &sig.ots_sig_bytes[0..4] != b"VW2+" || sig.ots_sig_bytes[4] != self.tree_height {
+            return false;
+        }
+        let leaf_idx = u32::from_le_bytes(sig.ots_sig_bytes[5..9].try_into().unwrap());
+        let max_leaves = 1u32 << self.tree_height;
+        if leaf_idx >= max_leaves {
+            return false;
+        }
+        let mut sig_rand = [0u8; VAL_WOTS_N];
+        sig_rand.copy_from_slice(&sig.ots_sig_bytes[9..9 + VAL_WOTS_N]);
+
+        let digest16 = val_wots_msg_digest(
+            self.validator_id,
+            &self.pub_seed,
+            &self.merkle_root,
+            leaf_idx,
+            &sig_rand,
+            msg,
+        );
+        let steps = val_wots_digest_to_steps(&digest16);
+
+        let mut endpoints = [[0u8; VAL_WOTS_N]; VAL_WOTS_LEN];
+        let chains_off = 9 + VAL_WOTS_N;
+        for (chain_idx, (&step, ep)) in steps.iter().zip(endpoints.iter_mut()).enumerate() {
+            let mut node = [0u8; VAL_WOTS_N];
+            let start = chains_off + chain_idx * VAL_WOTS_N;
+            node.copy_from_slice(&sig.ots_sig_bytes[start..start + VAL_WOTS_N]);
+            let remaining = (VAL_WOTS_W - 1) - step;
+            *ep = val_wots_chain(
+                &node,
+                step,
+                remaining,
+                self.validator_id,
+                &self.pub_seed,
+                leaf_idx,
+                chain_idx as u8,
+            );
+        }
+
+        let mut cur = val_wots_leaf_hash(self.validator_id, &self.pub_seed, leaf_idx, &endpoints);
+        let path_off = chains_off + VAL_WOTS_LEN * VAL_WOTS_N;
+        let mut idx = leaf_idx as usize;
+        for level in 0..(self.tree_height as usize) {
+            let mut sib = [0u8; VAL_WOTS_N];
+            let s = path_off + level * VAL_WOTS_N;
+            sib.copy_from_slice(&sig.ots_sig_bytes[s..s + VAL_WOTS_N]);
+            let parent_idx = (idx >> 1) as u32;
+            cur = if (idx & 1) == 0 {
+                val_wots_node_hash(
+                    self.validator_id,
+                    &self.pub_seed,
+                    level as u8,
+                    parent_idx,
+                    &cur,
+                    &sib,
+                )
+            } else {
+                val_wots_node_hash(
+                    self.validator_id,
+                    &self.pub_seed,
+                    level as u8,
+                    parent_idx,
+                    &sib,
+                    &cur,
+                )
+            };
+            idx >>= 1;
+        }
+
+        ct_eq_bytes(&cur, &self.merkle_root)
     }
 }
 
@@ -557,7 +914,7 @@ impl ValidatorAuthRegistry {
         }
         self.local_it_shares
             .lock()
-            .expect("local_it_shares mutex poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .entry(validator_id)
             .or_default()
             .push((r, s));
@@ -568,13 +925,27 @@ impl ValidatorAuthRegistry {
     pub fn remaining_local_it_shares(&self, validator_id: ValidatorId) -> usize {
         self.local_it_shares
             .lock()
-            .expect("local_it_shares mutex poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .get(&validator_id)
             .map_or(0, Vec::len)
     }
 }
 
 impl ConsensusAuthVerifier for ValidatorAuthRegistry {
+    fn verify_validator_vote_non_repudiable(
+        &self,
+        validator_id: ValidatorId,
+        msg: &[u8],
+        sig: &ValidatorVoteSig,
+    ) -> bool {
+        if sig.validator_id != validator_id {
+            return false;
+        }
+        self.ots_keys
+            .get(&validator_id)
+            .is_some_and(|pk| pk.verify(msg, sig))
+    }
+
     fn verify_validator_vote(
         &self,
         validator_id: ValidatorId,
@@ -602,7 +973,7 @@ impl ConsensusAuthVerifier for ValidatorAuthRegistry {
             let verified = self
                 .verified_it_msgs
                 .lock()
-                .expect("verified_it_msgs mutex poisoned");
+                .unwrap_or_else(|e| e.into_inner());
             if let Some(cached) = verified.get(&(validator_id, msg_hash)) {
                 return ct_eq_16(cached, tag);
             }
@@ -610,7 +981,7 @@ impl ConsensusAuthVerifier for ValidatorAuthRegistry {
         let mut pool_guard = self
             .local_it_shares
             .lock()
-            .expect("local_it_shares mutex poisoned");
+            .unwrap_or_else(|e| e.into_inner());
         let Some(shares) = pool_guard.get_mut(&validator_id) else {
             return false;
         };
@@ -622,10 +993,16 @@ impl ConsensusAuthVerifier for ValidatorAuthRegistry {
             zeroize_u128(&mut burned_r);
             zeroize_u128(&mut burned_s);
             drop(pool_guard);
-            self.verified_it_msgs
+            let mut verified = self
+                .verified_it_msgs
                 .lock()
-                .expect("verified_it_msgs mutex poisoned")
-                .insert((validator_id, msg_hash), *tag);
+                .unwrap_or_else(|e| e.into_inner());
+            if verified.len() >= MAX_VERIFIED_IT_MSGS {
+                if let Some(first_key) = verified.keys().next().copied() {
+                    verified.remove(&first_key);
+                }
+            }
+            verified.insert((validator_id, msg_hash), *tag);
             true
         } else {
             false
@@ -695,17 +1072,85 @@ impl EquivocationProof {
         }
         let msg_a = self.header_a.vote_sign_bytes(self.phase);
         let msg_b = self.header_b.vote_sign_bytes(self.phase);
-        if !verifier.verify_validator_vote(self.validator_id, &msg_a, &self.sig_a) {
+        if !verifier.verify_validator_vote_non_repudiable(self.validator_id, &msg_a, &self.sig_a) {
             return Err(FinalityError::InvalidFraudProof(
                 "sig_a failed verification".to_string(),
             ));
         }
-        if !verifier.verify_validator_vote(self.validator_id, &msg_b, &self.sig_b) {
+        if !verifier.verify_validator_vote_non_repudiable(self.validator_id, &msg_b, &self.sig_b) {
             return Err(FinalityError::InvalidFraudProof(
                 "sig_b failed verification".to_string(),
             ));
         }
         Ok(())
+    }
+
+    /// Compact binary serialization carrying full self-verifying headers + OTS signatures
+    /// (`<= 3,584 B` for `UniversalFraudCert` embedding).
+    pub fn to_compact_bytes(&self) -> Result<Vec<u8>, FinalityError> {
+        let sa_len = u16::try_from(self.sig_a.ots_sig_bytes.len())
+            .map_err(|_| FinalityError::InvalidFraudProof("sig_a too large".into()))?;
+        let sb_len = u16::try_from(self.sig_b.ots_sig_bytes.len())
+            .map_err(|_| FinalityError::InvalidFraudProof("sig_b too large".into()))?;
+        let mut out = Vec::with_capacity(
+            4 + 8 + 1 + 224 + 2 + self.sig_a.ots_sig_bytes.len() + 224 + 2 + self.sig_b.ots_sig_bytes.len(),
+        );
+        out.extend_from_slice(b"EQPF");
+        out.extend_from_slice(&self.validator_id.to_le_bytes());
+        out.push(self.phase as u8);
+        out.extend_from_slice(&self.header_a.to_bytes());
+        out.extend_from_slice(&sa_len.to_le_bytes());
+        out.extend_from_slice(&self.sig_a.ots_sig_bytes);
+        out.extend_from_slice(&self.header_b.to_bytes());
+        out.extend_from_slice(&sb_len.to_le_bytes());
+        out.extend_from_slice(&self.sig_b.ots_sig_bytes);
+        Ok(out)
+    }
+
+    /// Decode a self-verifying [`EquivocationProof`] produced by [`Self::to_compact_bytes`].
+    pub fn from_compact_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < 4 + 8 + 1 + 224 + 2 + 224 + 2 || &bytes[0..4] != b"EQPF" {
+            return None;
+        }
+        let validator_id = u64::from_le_bytes(bytes[4..12].try_into().ok()?);
+        let phase = VotePhase::from_u8(bytes[12])?;
+        let mut off = 13usize;
+        let ha_arr: &[u8; 224] = bytes.get(off..off + 224)?.try_into().ok()?;
+        let header_a = BlockHeader::from_bytes(ha_arr);
+        off += 224;
+        let sa_len = u16::from_le_bytes(bytes.get(off..off + 2)?.try_into().ok()?) as usize;
+        off += 2;
+        let sig_a_bytes = bytes.get(off..off + sa_len)?.to_vec();
+        off += sa_len;
+        let hb_arr: &[u8; 224] = bytes.get(off..off + 224)?.try_into().ok()?;
+        let header_b = BlockHeader::from_bytes(hb_arr);
+        off += 224;
+        let sb_len = u16::from_le_bytes(bytes.get(off..off + 2)?.try_into().ok()?) as usize;
+        off += 2;
+        let sig_b_bytes = bytes.get(off..off + sb_len)?.to_vec();
+        off += sb_len;
+        if off != bytes.len() {
+            return None;
+        }
+        Some(Self {
+            validator_id,
+            height: header_a.height,
+            view_a: header_a.view,
+            view_b: header_b.view,
+            phase,
+            header_a,
+            sig_a: ValidatorVoteSig {
+                validator_id,
+                ots_sig_bytes: sig_a_bytes,
+                uss_tag: None,
+            },
+            header_b,
+            sig_b: ValidatorVoteSig {
+                validator_id,
+                ots_sig_bytes: sig_b_bytes,
+                uss_tag: None,
+            },
+        })
     }
 
     /// Unique 32-byte digest identifying this equivocation proof for gossip deduplication.
@@ -754,37 +1199,123 @@ pub struct InvalidStateFraudProof {
 
 impl InvalidStateFraudProof {
     /// Independently verify that `offending_header` truly violates the claimed protocol rule
-    /// AND was signed by at least 1 validator in `offending_qc`.
-    pub fn verify(&self, verifier: &dyn ConsensusAuthVerifier) -> Result<Vec<ValidatorId>, FinalityError> {
+    /// AND was signed by at least 1 active committee validator in `offending_qc`, authenticating
+    /// `parent_header` against `locked_headers` / `checkpoints` (or genesis for height 1).
+    pub fn verify_with_context(
+        &self,
+        verifier: &dyn ConsensusAuthVerifier,
+        locked_headers: &BTreeMap<u64, BlockHeader>,
+        checkpoints: &BTreeMap<u64, SubjectiveCheckpoint>,
+        active_committee: Option<&BTreeSet<ValidatorId>>,
+    ) -> Result<Vec<ValidatorId>, FinalityError> {
         let signers = self.offending_qc.verify(
             &self.offending_header,
             1,
-            None,
+            active_committee,
             &BTreeSet::new(),
             verifier,
         )?;
 
+        let parent_hash = self.parent_header.header_hash();
+        let parent_authenticated = if self.offending_header.height == 1 {
+            self.parent_header.height == 0
+                && ct_eq_32(&parent_hash, &GENESIS_HEADER_HASH)
+        } else if let Some(locked_p) = locked_headers.get(&self.parent_header.height) {
+            ct_eq_32(&locked_p.header_hash(), &parent_hash)
+                && ct_eq_32(&locked_p.state_root, &self.parent_header.state_root)
+                && locked_p.total_minted == self.parent_header.total_minted
+        } else if let Some(cp) = checkpoints.get(&self.parent_header.height) {
+            ct_eq_32(&cp.header_hash, &parent_hash)
+                && ct_eq_32(&cp.state_root, &self.parent_header.state_root)
+        } else {
+            false
+        };
+
         let rule_violated = match self.violation {
             StateViolationKind::SupplyInflation => {
-                self.offending_header.check_supply_invariants().is_err()
-                    || self.offending_header.total_minted < self.parent_header.total_minted
+                // Self-contained header invariant failure needs no parent; monotonic decrease
+                // strictly requires an authenticated parent_header that offending_header links to.
+                if self.offending_header.check_supply_invariants().is_err() {
+                    true
+                } else {
+                    parent_authenticated
+                        && self.offending_header.height
+                            == self.parent_header.height.saturating_add(1)
+                        && ct_eq_32(&self.offending_header.prev_header_hash, &parent_hash)
+                        && (self.offending_header.total_minted < self.parent_header.total_minted
+                            || self
+                                .offending_header
+                                .total_minted
+                                .saturating_sub(self.parent_header.total_minted)
+                                > crate::tokenomics::smooth_epoch_reward(
+                                    self.offending_header.epoch,
+                                ))
+                }
             }
             StateViolationKind::BrokenChainLink => {
-                self.offending_header.height != self.parent_header.height.saturating_add(1)
-                    || !ct_eq_32(
-                        &self.offending_header.prev_header_hash,
-                        &self.parent_header.header_hash(),
-                    )
+                if self.offending_header.height == 0 {
+                    true
+                } else if self.offending_header.height == 1 {
+                    !ct_eq_32(&self.offending_header.prev_header_hash, &GENESIS_HEADER_HASH)
+                } else {
+                    parent_authenticated
+                        && self.parent_header.height + 1 == self.offending_header.height
+                        && !ct_eq_32(&self.offending_header.prev_header_hash, &parent_hash)
+                }
             }
             StateViolationKind::UnauthorizedSpend
             | StateViolationKind::SpentNullifierReplay
             | StateViolationKind::InvalidStateRoot => {
-                // Witness carries canonical offending tx/proof commitment bound to header.tx_root.
-                !self.witness_bytes.is_empty()
-                    && ct_eq_32(
-                        &domain_digest_256(b"VRNM_FRAUD_WITNESS_V1", &[&self.witness_bytes]),
-                        &self.offending_header.tx_root,
+                // Verify parent linkage AND decode + cryptographically verify the compact
+                // StateFraudProof directly against offending_header & parent_header roots
+                // (eliminating both unverified witness forgery and impossible tx_root fixed point).
+                let parent_linked = self.offending_header.height == 1
+                    && ct_eq_32(&self.offending_header.prev_header_hash, &GENESIS_HEADER_HASH)
+                    || (self.offending_header.height
+                        == self.parent_header.height.saturating_add(1)
+                        && ct_eq_32(&self.offending_header.prev_header_hash, &parent_hash)
+                        && (parent_authenticated
+                            || (locked_headers.is_empty() && checkpoints.is_empty())));
+
+                if !parent_linked {
+                    false
+                } else if let Some(sfp) =
+                    crate::state_validity::StateFraudProof::from_compact_fraud_bytes(
+                        &self.witness_bytes,
                     )
+                {
+                    let headers_match = sfp.offending_height == self.offending_header.height
+                        && sfp.bad_header.height == self.offending_header.height
+                        && ct_eq_32(&sfp.bad_header.tx_root, &self.offending_header.tx_root)
+                        && ct_eq_32(&sfp.bad_header.state_root, &self.offending_header.state_root)
+                        && ct_eq_32(
+                            &sfp.bad_header.nullifier_root,
+                            &self.offending_header.nullifier_root,
+                        )
+                        && sfp.prev_header.height == self.parent_header.height
+                        && ct_eq_32(&sfp.prev_header.state_root, &self.parent_header.state_root)
+                        && ct_eq_32(
+                            &sfp.prev_header.nullifier_root,
+                            &self.parent_header.nullifier_root,
+                        )
+                        && crate::protocol_bridge::map_fraud_kind(sfp.kind) == self.violation;
+
+                    if !headers_match {
+                        false
+                    } else {
+                        let tx_v = crate::protocol_bridge::UnifiedTxAuthVerifier::public_ots(
+                            1,
+                            self.offending_header.height,
+                        );
+                        crate::state_validity::verify_state_fraud_proof::<
+                            crate::protocol_bridge::Sha3StateHash256,
+                            _,
+                        >(&sfp, &tx_v)
+                        .is_ok()
+                    }
+                } else {
+                    false
+                }
             }
         };
 
@@ -794,6 +1325,13 @@ impl InvalidStateFraudProof {
             ));
         }
         Ok(signers)
+    }
+
+    /// Independently verify this fraud proof without external locked-header context (only
+    /// self-contained invariants such as `total_minted > MAX_SUPPLY`, height-1 genesis link
+    /// violations, or self-verifying compact `StateFraudProof` witnesses pass without locked parent).
+    pub fn verify(&self, verifier: &dyn ConsensusAuthVerifier) -> Result<Vec<ValidatorId>, FinalityError> {
+        self.verify_with_context(verifier, &BTreeMap::new(), &BTreeMap::new(), None)
     }
 
     pub fn proof_id(&self) -> Digest32 {
@@ -1021,6 +1559,25 @@ impl FinalityGuard {
                 "reconstituted honest committee must contain >= 4 unslashed validators",
             ));
         }
+        // Verify new_validator_set_root matches the canonical sorted reconstituted committee (H-26).
+        let mut raw_ids = Vec::with_capacity(new_set.len() * 8);
+        for &vid in &new_set {
+            raw_ids.extend_from_slice(&vid.to_le_bytes());
+        }
+        let expected_valset_root = domain_digest_256(
+            b"VRNM_RECOVERY_VALSET_ROOT_V1",
+            &[
+                &header.shard_id.to_le_bytes(),
+                &header.recovery_epoch.to_le_bytes(),
+                &raw_ids,
+            ],
+        );
+        if !ct_eq_32(&expected_valset_root, &header.new_validator_set_root) {
+            return Err(FinalityError::InvalidQuorumCertificate(
+                "RecoveryGenesisHeader new_validator_set_root does not match new_committee".into(),
+            ));
+        }
+
         let f_new = (new_set.len() - 1) / 3;
         let q_new = 2 * f_new + 1;
         let msg = header.sign_bytes();
@@ -1040,6 +1597,10 @@ impl FinalityGuard {
         }
         let cp = header.to_subjective_checkpoint();
         self.committee_size = new_set.len();
+        self.active_committee = Some(new_set);
+        // Prune stale cartel headers at or above the recovery checkpoint height (H-26).
+        self.locked_headers.retain(|&h, _| h < cp.height);
+        self.locked_qcs.retain(|&h, _| h < cp.height);
         self.checkpoints.insert(cp.height, cp);
         self.safety_frozen = false;
         self.freeze_reason = None;
@@ -1190,10 +1751,19 @@ impl FinalityGuard {
                 self.slashed_equivocators.insert(offender);
                 self.fraud_log.push(proof);
 
-                if self.slashed_equivocators.len() > self.max_faults() {
+                // Count ONLY active committee members when checking > f safety freeze bound (C-21).
+                let active_slashed_count = match &self.active_committee {
+                    Some(committee) => self
+                        .slashed_equivocators
+                        .iter()
+                        .filter(|v| committee.contains(v))
+                        .count(),
+                    None => self.slashed_equivocators.len(),
+                };
+
+                if active_slashed_count > self.max_faults() {
                     let reason = format!(
-                        "{} validators equivocated (> f={} BFT safety bound at height {height})",
-                        self.slashed_equivocators.len(),
+                        "{active_slashed_count} active validators equivocated (> f={} BFT safety bound at height {height})",
                         self.max_faults()
                     );
                     self.safety_frozen = true;
@@ -1211,17 +1781,31 @@ impl FinalityGuard {
                 }
             }
             FraudProof::InvalidState(sf) => {
-                let signers = sf.verify(verifier)?;
+                let signers = sf.verify_with_context(
+                    verifier,
+                    &self.locked_headers,
+                    &self.checkpoints,
+                    self.active_committee.as_ref(),
+                )?;
                 let height = sf.offending_header.height;
-                let violation = sf.violation.clone();
+                let violation = sf.violation;
                 self.seen_fraud_ids.insert(pid);
                 for &v in &signers {
                     self.slashed_equivocators.insert(v);
                 }
                 self.fraud_log.push(proof);
 
+                let active_slashed_count = match &self.active_committee {
+                    Some(committee) => self
+                        .slashed_equivocators
+                        .iter()
+                        .filter(|v| committee.contains(v))
+                        .count(),
+                    None => self.slashed_equivocators.len(),
+                };
+
                 if signers.len() >= self.quorum()
-                    || self.slashed_equivocators.len() > self.max_faults()
+                    || active_slashed_count > self.max_faults()
                 {
                     let reason = format!(
                         "quorum-signed invalid state transition ({:?}) proven at height {height} by {} signers",
@@ -1359,7 +1943,7 @@ mod tests {
             let mut seed = [0u8; 32];
             seed[0..8].copy_from_slice(&i.to_le_bytes());
             seed[8..16].copy_from_slice(&0xDEAD_BEEF_CAFE_BABEu64.to_le_bytes());
-            let k = HashOtsValidatorKey::from_seed(i, seed);
+            let k = HashOtsValidatorKey::from_seed_with_height(i, seed, 4);
             reg.register_public_key(k.public_key());
             keys.push(k);
         }
@@ -1526,5 +2110,107 @@ mod tests {
         // 1-bit flip in IT tag -> Hybrid-Dual rejects!
         sig.uss_tag.as_mut().unwrap()[0] ^= 0x01;
         assert!(!reg.verify_validator_vote(0, msg, &sig));
+    }
+
+    #[test]
+    fn test_c20_regression_wots_strict_burn_on_use_and_checksum_anti_forgery() {
+        // Height 2 = exactly 4 one-time WOTS+ leaves; 5th sign MUST return Err (never reuse!).
+        let key = HashOtsValidatorKey::from_seed_with_height(7, [0x42; 32], 2);
+        let pk = key.public_key();
+        assert_eq!(key.remaining_signatures(), 4);
+
+        let mut seen_leaves = BTreeSet::new();
+        for i in 0..4u8 {
+            let msg = [i; 16];
+            let sig = key.try_sign_message(&msg).expect("leaf available");
+            assert!(pk.verify(&msg, &sig));
+            // Wrong message MUST fail verification (Winternitz checksum + randomized digest).
+            let bad_msg = [i.wrapping_add(1); 16];
+            assert!(!pk.verify(&bad_msg, &sig));
+            // Mutating any byte in signature MUST fail verification.
+            let mut tampered = sig.clone();
+            tampered.ots_sig_bytes[30] ^= 0x01;
+            assert!(!pk.verify(&msg, &tampered));
+            let leaf_idx = u32::from_le_bytes(sig.ots_sig_bytes[5..9].try_into().unwrap());
+            assert!(seen_leaves.insert(leaf_idx), "each signature must burn a distinct leaf");
+        }
+        assert_eq!(key.remaining_signatures(), 0);
+        assert!(key.try_sign_message(b"overflow").is_err());
+    }
+
+    #[test]
+    fn test_c21_regression_unauthenticated_parent_and_non_committee_freeze_rejected() {
+        let (keys, mut reg) = make_committee(4);
+        let mut fg = FinalityGuard::new(4, 0).unwrap();
+        let committee: BTreeSet<ValidatorId> = (0..4).collect();
+        fg.set_active_committee(committee);
+
+        let all_refs: Vec<&HashOtsValidatorKey> = keys.iter().collect();
+        let h1 = sample_header(1, GENESIS_HEADER_HASH, 0x01);
+        let qc1 = sign_header(&h1, VotePhase::HeaderFinality, &all_refs);
+        fg.check_and_lock_header(&h1, &qc1, &reg).unwrap();
+
+        let h2 = sample_header(2, h1.header_hash(), 0x02);
+        let qc2 = sign_header(&h2, VotePhase::HeaderFinality, &all_refs);
+        fg.check_and_lock_header(&h2, &qc2, &reg).unwrap();
+
+        // Attack 1: Pair honest (h2, qc2) with a fabricated parent_header (total_minted = u64::MAX)
+        // to falsely trigger SupplyInflation or BrokenChainLink -> MUST BE REJECTED!
+        let mut fake_parent = h1.clone();
+        fake_parent.total_minted = MAX_SUPPLY;
+        fake_parent.circulating_supply = MAX_SUPPLY;
+        fake_parent.total_burned = 0;
+        let fake_supply = FraudProof::InvalidState(InvalidStateFraudProof {
+            parent_header: fake_parent.clone(),
+            offending_header: h2.clone(),
+            offending_qc: qc2.clone(),
+            violation: StateViolationKind::SupplyInflation,
+            details: "fake parent".into(),
+            witness_bytes: Vec::new(),
+        });
+        assert!(fg.submit_fraud_proof(fake_supply, &reg).is_err());
+
+        let fake_link = FraudProof::InvalidState(InvalidStateFraudProof {
+            parent_header: fake_parent,
+            offending_header: h2,
+            offending_qc: qc2,
+            violation: StateViolationKind::BrokenChainLink,
+            details: "fake parent link".into(),
+            witness_bytes: Vec::new(),
+        });
+        assert!(fg.submit_fraud_proof(fake_link, &reg).is_err());
+        assert!(!fg.is_safety_frozen());
+
+        // Attack 2: 2 non-committee keys (IDs 100, 101 > f=1) self-equivocate ->
+        // MUST NOT freeze the active committee {0, 1, 2, 3}!
+        for outsider_id in [100u64, 101u64] {
+            let k_out = HashOtsValidatorKey::from_seed_with_height(
+                outsider_id,
+                [outsider_id as u8; 32],
+                4,
+            );
+            reg.register_public_key(k_out.public_key());
+            let ha = sample_header(3, GENESIS_HEADER_HASH, 0x31);
+            let hb = sample_header(3, GENESIS_HEADER_HASH, 0x32);
+            let eq = EquivocationProof {
+                validator_id: outsider_id,
+                height: 3,
+                view_a: 0,
+                view_b: 0,
+                phase: VotePhase::HeaderFinality,
+                sig_a: k_out.sign_message(&ha.vote_sign_bytes(VotePhase::HeaderFinality)),
+                sig_b: k_out.sign_message(&hb.vote_sign_bytes(VotePhase::HeaderFinality)),
+                header_a: ha,
+                header_b: hb,
+            };
+            let action = fg
+                .submit_fraud_proof(FraudProof::Equivocation(eq), &reg)
+                .unwrap();
+            assert!(
+                matches!(action, FraudAction::SlashValidators { .. }),
+                "non-committee equivocation must never freeze active committee"
+            );
+        }
+        assert!(!fg.is_safety_frozen());
     }
 }

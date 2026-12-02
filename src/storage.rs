@@ -66,6 +66,11 @@ pub const MAC_TAG_BYTES: usize = 16;
 /// Maximum number of rotating CW-MAC pad records permitted in a single pad tape.
 pub const MAX_MAC_PAD_RECORDS: usize = 4_000_000;
 
+/// Automatic on-disk compaction threshold for `mac_pads.tape` (M-13).
+/// Once `next_pad_id` reaches this threshold, `save_snapshot` atomically compacts
+/// `mac_pads.tape` down to active epoch pads only so the pad tape never hits `MAX_MAC_PAD_RECORDS`.
+pub const PAD_TAPE_COMPACT_THRESHOLD: usize = 1_024;
+
 /// Maximum number of recent events allowed in a snapshot.
 pub const MAX_RECENT_EVENTS: usize = 64;
 
@@ -653,9 +658,10 @@ impl RotatingCwStorageKey {
             .collect();
         for key in stale_keys {
             if let Some((mut r, mut s)) = self.active_pads.remove(&key) {
+                // M-13: Remove `s` from `used_s` BEFORE zeroizing `s`!
+                self.used_s.remove(&s);
                 zeroize_u128(&mut r);
                 zeroize_u128(&mut s);
-                self.used_s.remove(&s);
                 pruned += 1;
             }
         }
@@ -671,6 +677,44 @@ impl RotatingCwStorageKey {
             }
         }
         pruned
+    }
+
+    /// Atomically compact `mac_pads.tape` on disk to retain ONLY currently active pads (M-13).
+    ///
+    /// Rewrites `active_pads` into a fresh `0600` temp file with sequential `pad_id = 0..active.len()`,
+    /// `fsync`s, atomically renames over `mac_pads.tape`, `fsync`s the parent directory, reopens
+    /// `tape_file` positioned at EOF, and resets `next_pad_id` to `active.len() as u64`.
+    pub fn compact_pad_tape(&mut self) -> Result<usize, StorageError> {
+        let mut sorted: Vec<((u32, u64, u64), (u128, u128))> =
+            self.active_pads.iter().map(|(&k, &v)| (k, v)).collect();
+        sorted.sort_by_key(|((domain, epoch, seq), _)| (*epoch, *domain, *seq));
+
+        let mut buf = ZeroizeVec(Vec::with_capacity(
+            MAC_PADS_HEADER_LEN + sorted.len() * MAC_PADS_RECORD_LEN,
+        ));
+        buf.0.extend_from_slice(MAC_PADS_MAGIC);
+        buf.0.extend_from_slice(&MAC_PADS_VERSION.to_be_bytes());
+        buf.0.extend_from_slice(&MAC_PADS_HEADER_GUARD.to_be_bytes());
+
+        let mut new_pad_id: u64 = 0;
+        for &((domain, epoch, seq), (r, s)) in &sorted {
+            let guard = compute_pad_record_guard(new_pad_id, domain, epoch, seq, r, s);
+            buf.0.extend_from_slice(&new_pad_id.to_be_bytes());
+            buf.0.extend_from_slice(&domain.to_be_bytes());
+            buf.0.extend_from_slice(&epoch.to_be_bytes());
+            buf.0.extend_from_slice(&seq.to_be_bytes());
+            buf.0.extend_from_slice(&r.to_be_bytes());
+            buf.0.extend_from_slice(&s.to_be_bytes());
+            buf.0.extend_from_slice(&guard.to_be_bytes());
+            new_pad_id += 1;
+        }
+
+        write_file_atomic_0600(&self.tape_path, &buf.0)?;
+        let mut new_file = open_secret_file(&self.tape_path, false)?;
+        new_file.seek(SeekFrom::End(0))?;
+        self.tape_file = new_file;
+        self.next_pad_id = new_pad_id;
+        Ok(sorted.len())
     }
 
     /// Rotate the polynomial evaluation key `r` to a fresh non-zero element of `F_(2^127 - 1)`
@@ -1158,6 +1202,9 @@ impl CrashSafeChainStore {
         // older than `new_epoch - 1`, bounding steady-state RAM to O(1) across long uptimes.
         if new_epoch >= 2 {
             self.rotating_key.prune_obsolete_epochs(new_epoch - 1);
+            if (self.rotating_key.allocated_pad_count() as usize) >= PAD_TAPE_COMPACT_THRESHOLD {
+                self.rotating_key.compact_pad_tape()?;
+            }
         }
 
         Ok(())
@@ -3269,6 +3316,19 @@ mod tests {
             "RAM active_pads must stay O(1) after compaction pruning, got {}",
             store.rotating_key.active_pad_count()
         );
+        // M-13: used_s MUST be pruned alongside active_pads (not leaked by post-zeroize remove(0)!).
+        assert_eq!(
+            store.rotating_key.used_s.len(),
+            store.rotating_key.active_pad_count(),
+            "used_s must stay bounded and equal to active_pads after pruning"
+        );
+        // M-13: compact_pad_tape rewrites mac_pads.tape atomically to active pads only and resets next_pad_id.
+        let before_bytes = fs::metadata(store.pad_tape_path()).unwrap().len();
+        let kept = store.rotating_key.compact_pad_tape().unwrap();
+        let after_bytes = fs::metadata(store.pad_tape_path()).unwrap().len();
+        assert_eq!(kept, store.rotating_key.active_pad_count());
+        assert_eq!(store.mac_pad_count(), kept as u64);
+        assert!(after_bytes < before_bytes, "compacted pad tape must shrink on disk");
         drop(store);
 
         let reopened = CrashSafeChainStore::open(dir.path()).unwrap();

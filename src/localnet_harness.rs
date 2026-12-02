@@ -127,15 +127,17 @@ pub fn run_adversarial_parser_fuzz_suite(iterations: usize) -> FuzzSuiteReport {
     .and_then(|b| b.to_bytes())
     .unwrap_or_default();
 
-    let valid_hdr = DagBatchHeader {
-        shard_id: 0,
-        author: 1,
-        round: 0,
-        epoch: 1,
-        batch_digest: [0xAB; 32],
-        tx_count: 2,
-        parents: Vec::new(),
-    }
+    let fuzz_key = HashOtsValidatorKey::from_seed_with_height(1, [0x42; 32], 4);
+    let valid_hdr = DagBatchHeader::new_signed(
+        0,
+        1,
+        0,
+        1,
+        [0xAB; 32],
+        2,
+        Vec::new(),
+        &fuzz_key,
+    )
     .to_bytes()
     .unwrap_or_default();
 
@@ -320,7 +322,7 @@ impl LocalnetController {
 
         let mut pool = PeerTcpPool::new(
             PeerPoolConfig {
-                local_sender_id: 0,
+                local_sender_id: u32::MAX,
                 io_timeout: Duration::from_millis(250),
                 ..PeerPoolConfig::default()
             },
@@ -328,6 +330,24 @@ impl LocalnetController {
         );
         for &a in &addrs {
             pool.connect_peer(a).map_err(|e| e.to_string())?;
+        }
+
+        // Pre-build validator keys & auth registry for authenticated DAG ingestion + Glass-Break!
+        let mut tok = TokenomicsEngine::with_defaults();
+        tok.mint_genesis_supply(200_000 * VERN_PER_VRNM)
+            .map_err(|e| e.to_string())?;
+        let mut auth = ValidatorAuthRegistry::new();
+        let mut keys = Vec::new();
+        for vid in 0..6u64 {
+            if vid < 4 {
+                tok.register_genesis_validator(vid)
+                    .map_err(|e| e.to_string())?;
+            }
+            let mut seed = [0u8; 32];
+            seed[0] = (vid + 31) as u8;
+            let k = HashOtsValidatorKey::from_seed_with_height(vid, seed, 5);
+            auth.register_public_key(k.public_key());
+            keys.push(k);
         }
 
         // Phase 1: Run 5 live TCP waves; V3 crashes after wave 2 (<= f = 1), V0..V2 keep quorum = 3!
@@ -360,15 +380,17 @@ impl LocalnetController {
                     let mut bd = [0u8; 32];
                     bd[0] = w as u8;
                     bd[1] = author as u8;
-                    let _ = dag.ingest_header(DagBatchHeader {
-                        shard_id: 0,
+                    let hdr = DagBatchHeader::new_signed(
+                        0,
                         author,
-                        round: w,
-                        epoch: 1,
-                        batch_digest: bd,
-                        tx_count: 100,
-                        parents: parents.clone(),
-                    });
+                        w,
+                        1,
+                        bd,
+                        100,
+                        parents.clone(),
+                        &keys[author as usize],
+                    );
+                    let _ = dag.ingest_header(hdr, &auth);
                 }
                 if w >= 2 {
                     liveness_waves_under_f_crash += 1;
@@ -400,23 +422,6 @@ impl LocalnetController {
 
         // Phase 3: Inject > f (2 of 4) Byzantine DAG equivocation -> < 4 KB UniversalFraudCert ->
         // 100% bond burn -> Emergency Safety Freeze -> Glass-Break honest-minority recovery!
-        let mut tok = TokenomicsEngine::with_defaults();
-        tok.mint_genesis_supply(200_000 * VERN_PER_VRNM)
-            .map_err(|e| e.to_string())?;
-        let mut auth = ValidatorAuthRegistry::new();
-        let mut keys = Vec::new();
-        for vid in 0..6u64 {
-            if vid < 4 {
-                tok.register_genesis_validator(vid)
-                    .map_err(|e| e.to_string())?;
-            }
-            let mut seed = [0u8; 32];
-            seed[0] = (vid + 31) as u8;
-            let k = HashOtsValidatorKey::from_seed(vid, seed);
-            auth.register_public_key(k.public_key());
-            keys.push(k);
-        }
-
         let safe_cp = SubjectiveCheckpoint {
             height: 4,
             header_hash: [0xAA; 32],
@@ -435,16 +440,18 @@ impl LocalnetController {
         let mut fraud_cert_bytes = 0usize;
         let mut cartel_bonds_burned_vern = 0u64;
         for byz_author in [0u64, 1u64] {
+            let equiv_hdr = DagBatchHeader::new_signed(
+                0,
+                byz_author,
+                4,
+                1,
+                [0xF0 + byz_author as u8; 32],
+                999,
+                dag.round_digests(3),
+                &keys[byz_author as usize],
+            );
             let err = dag
-                .ingest_header(DagBatchHeader {
-                    shard_id: 0,
-                    author: byz_author,
-                    round: 4,
-                    epoch: 1,
-                    batch_digest: [0xF0 + byz_author as u8; 32],
-                    tx_count: 999,
-                    parents: dag.round_digests(3),
-                })
+                .ingest_header(equiv_hdr, &auth)
                 .expect_err("equivocating DAG header must emit UniversalFraudCert");
             let DagError::EquivocationDetected { fraud_cert, .. } = err else {
                 return Err("expected EquivocationDetected".into());
@@ -455,7 +462,7 @@ impl LocalnetController {
             }
             fraud_cert_bytes = raw.len();
             let (slashed, _) = gb
-                .ingest_fraud_cert(*fraud_cert, &mut tok)
+                .ingest_fraud_cert(*fraud_cert, &auth, &mut tok)
                 .map_err(|e| e.to_string())?;
             cartel_bonds_burned_vern = cartel_bonds_burned_vern.saturating_add(slashed);
         }

@@ -40,7 +40,8 @@ use crate::p2p_mesh::{
 use crate::protocol_bridge::{compute_tx_nullifier, signed_tx_slot_index};
 use crate::qkd::{Bb84Channel, Bb84Config, OsEntropySource};
 use crate::safety_finality::{
-    DEFAULT_MAX_REORG_DEPTH, Digest32, FinalityGuard, domain_digest_256,
+    BlockHeader, DEFAULT_MAX_REORG_DEPTH, Digest32, EquivocationProof, FinalityGuard, FraudProof,
+    QuorumCertificate, ValidatorAuthRegistry, domain_digest_256,
 };
 pub use crate::testnet_server::{DEFAULT_RATE_LIMIT_PER_SEC, IpRateLimiter, MAX_TRACKED_IPS};
 use crate::tokenomics::MAX_SUPPLY;
@@ -1039,6 +1040,16 @@ pub struct P2pNodeState {
     pub ban_manager: PeerBanManager,
     /// Client-side finality lock, max-reorg depth cap, and Emergency Safety Freeze guard.
     pub finality_guard: FinalityGuard,
+    /// Validator public keys for cryptographic QC & fraud proof verification (C-29).
+    pub validator_auth_registry: ValidatorAuthRegistry,
+    /// Deduplication set of already-processed fraud proof IDs (bounded at 4,096, C-29).
+    seen_fraud_proof_ids: BTreeSet<Digest32>,
+    /// Verified certified block headers + quorum certificates by height.
+    pub qc_headers: BTreeMap<u64, (BlockHeader, QuorumCertificate)>,
+    /// Optional on-disk persistence directory (`peers.json` and `blocks.json`).
+    data_dir: Option<PathBuf>,
+    /// Optional peer address blocklist for deterministic live-TCP partition/heal testing.
+    partition_blocked_peers: BTreeSet<String>,
     /// Deduplicated verified fraud / equivocation proof JSON payloads observed or gossiped.
     pub fraud_proof_log: Vec<String>,
     /// Split-verifier P=NP-proof IT USS shares received via `POST /uss/share`, keyed by `tx_id`.
@@ -1189,6 +1200,11 @@ impl P2pNodeState {
             mesh_peers,
             ban_manager,
             finality_guard,
+            validator_auth_registry: ValidatorAuthRegistry::new(),
+            seen_fraud_proof_ids: BTreeSet::new(),
+            qc_headers: BTreeMap::new(),
+            data_dir: None,
+            partition_blocked_peers: BTreeSet::new(),
             fraud_proof_log: Vec::new(),
             uss_shares: BTreeMap::new(),
             spent_leaf_registry: SpentLeafRegistry::default(),
@@ -1209,6 +1225,158 @@ impl P2pNodeState {
         ));
 
         Ok(state)
+    }
+
+    /// Enable crash-safe on-disk persistence (`peers.json` + `blocks.json`) in `dir`, immediately
+    /// recovering any previously persisted peers and finalized blocks from disk.
+    pub fn enable_persistence(&mut self, dir: PathBuf) -> io::Result<()> {
+        fs::create_dir_all(&dir)?;
+        #[cfg(unix)]
+        {
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        }
+        self.data_dir = Some(dir.clone());
+
+        // 1. Reload persisted peers.json (seed-free reconnect across restarts).
+        let peers_path = dir.join("peers.json");
+        if let Ok(raw) = fs::read_to_string(&peers_path)
+            && let Ok(peers) = parse_peers_json(&raw)
+        {
+            for p in peers {
+                let addr = p.addr.clone();
+                if self.upsert_peer(p).is_ok()
+                    && !self.config.seeds.contains(&addr)
+                    && !self.is_self(None, &addr)
+                {
+                    self.config.seeds.push(addr);
+                }
+            }
+        }
+
+        // 2. Reload persisted blocks.json and replay cleanly onto genesis state.
+        let blocks_path = dir.join("blocks.json");
+        if let Ok(raw) = fs::read_to_string(&blocks_path)
+            && let Ok(mut saved_blocks) = parse_blocks_json(&raw)
+        {
+            saved_blocks.sort_by_key(|b| b.height);
+            for blk in saved_blocks {
+                if blk.height == self.height + 1 {
+                    let _ = self.apply_persisted_block(blk);
+                }
+            }
+        }
+        self.persist_peers_json();
+        self.persist_blocks_json();
+        Ok(())
+    }
+
+    fn apply_persisted_block(&mut self, block: P2pBlock) -> Result<(), String> {
+        block.verify_tag(&self.seal_key)?;
+        let expected_prev = hex_encode(&self.tip_tag);
+        if block.prev_tag_hex != expected_prev {
+            return Err("persisted block prev_tag mismatch".to_string());
+        }
+        let (next_balances, next_pages, next_faucet_minted) = self
+            .validate_ledger_txs(&block.txs)
+            .map_err(TxReject::into_string)?;
+        let claimed_tag = hex_decode_16(&block.block_tag_hex)
+            .ok_or_else(|| "invalid persisted block_tag".to_string())?;
+        self.balances = next_balances;
+        self.total_faucet_minted = next_faucet_minted;
+        self.used_pages = next_pages;
+        self.height = block.height;
+        self.tip_tag = claimed_tag;
+        self.tx_count += block.txs.len() as u64;
+        self.seen_block_tags.insert(block.block_tag_hex.clone());
+        self.blocks.push(block);
+        Ok(())
+    }
+
+    /// Atomically persist known peers to `<data_dir>/peers.json`.
+    pub fn persist_peers_json(&self) {
+        let Some(ref dir) = self.data_dir else {
+            return;
+        };
+        let peers: Vec<PeerInfo> = self.peers.values().cloned().collect();
+        let json = peers_to_json(&peers);
+        let tmp = dir.join("peers.json.tmp");
+        let dst = dir.join("peers.json");
+        if let Ok(mut f) = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp)
+        {
+            if f.write_all(json.as_bytes()).is_ok() && f.sync_all().is_ok() {
+                let _ = fs::rename(&tmp, &dst);
+            }
+        }
+    }
+
+    /// Atomically persist finalized blocks to `<data_dir>/blocks.json`.
+    pub fn persist_blocks_json(&self) {
+        let Some(ref dir) = self.data_dir else {
+            return;
+        };
+        let json = blocks_to_json(&self.blocks);
+        let tmp = dir.join("blocks.json.tmp");
+        let dst = dir.join("blocks.json");
+        if let Ok(mut f) = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp)
+        {
+            if f.write_all(json.as_bytes()).is_ok() && f.sync_all().is_ok() {
+                let _ = fs::rename(&tmp, &dst);
+            }
+        }
+    }
+
+    /// Check if `addr` is currently isolated by the deterministic partition blocklist.
+    pub fn is_partition_blocked(&self, addr: &str) -> bool {
+        if self.partition_blocked_peers.is_empty() {
+            return false;
+        }
+        if self.partition_blocked_peers.contains(addr) {
+            return true;
+        }
+        if let Ok(norm) = normalize_addr(addr) {
+            return self.partition_blocked_peers.contains(&norm);
+        }
+        false
+    }
+
+    /// Verify a certified `(BlockHeader, QuorumCertificate)` via `FinalityGuard` before accepting
+    /// the accompanying `P2pBlock` (certified QC block sync). Returns `Ok(true)` if newly applied,
+    /// `Ok(false)` if already known duplicate.
+    pub fn certify_and_accept_qc_block(
+        &mut self,
+        block: P2pBlock,
+        header: BlockHeader,
+        qc: QuorumCertificate,
+    ) -> Result<bool, String> {
+        if header.height != block.height {
+            return Err(format!(
+                "QC header height {} != block height {}",
+                header.height, block.height
+            ));
+        }
+        {
+            let P2pNodeState {
+                finality_guard,
+                validator_auth_registry,
+                ..
+            } = self;
+            finality_guard
+                .check_and_lock_header(&header, &qc, validator_auth_registry)
+                .map_err(|e| format!("QC finality verification failed: {e}"))?;
+        }
+        let outcome = self
+            .apply_remote_block_with_peer_auth(block, None, None)
+            .map_err(TxReject::into_string)?;
+        self.qc_headers.insert(header.height, (header, qc));
+        Ok(matches!(outcome, ApplyBlockOutcome::Accepted))
     }
 
     /// Borrow this node's active private [`BlockSealKey`].
@@ -1659,6 +1827,12 @@ impl P2pNodeState {
     /// Verify sender auth, burn the one-time key immediately, validate ledger invariants, and
     /// commit a locally submitted transaction into a new finalized block sealed with `self.seal_key`.
     fn commit_local_tx_typed(&mut self, tx: P2pTx) -> Result<P2pBlock, TxReject> {
+        // L-06: Enforce Emergency Safety Freeze on local tx commits!
+        if self.finality_guard.is_safety_frozen() {
+            return Err(TxReject::Forbidden(
+                "node is in Emergency Safety Freeze: refusing local transaction commit".to_string(),
+            ));
+        }
         if tx.sender == TREASURY_ACCOUNT_ID {
             return Err(TxReject::Unauthorized(
                 "external /p2p/tx cannot spend treasury account".to_string(),
@@ -1700,6 +1874,7 @@ impl P2pNodeState {
             "COMMIT Block #{}: {} -> {} ({} VRNM, page={})",
             block.height, tx.sender, tx.recipient, tx.amount, tx.page_id
         ));
+        self.persist_blocks_json();
         Ok(block)
     }
 
@@ -1715,6 +1890,11 @@ impl P2pNodeState {
     /// Strictly enforces both `MAX_P2P_FAUCET_PER_REQUEST` and the cumulative hard cap
     /// (`TREASURY_INITIAL_BALANCE <= MAX_SUPPLY`) so unlimited minting is impossible.
     pub fn commit_faucet(&mut self, account_id: u32, amount: u64) -> Result<P2pBlock, String> {
+        if self.finality_guard.is_safety_frozen() {
+            return Err(
+                "node is in Emergency Safety Freeze: refusing faucet block commit".to_string(),
+            );
+        }
         if account_id == TREASURY_ACCOUNT_ID {
             return Err("cannot faucet into treasury account".to_string());
         }
@@ -1782,6 +1962,7 @@ impl P2pNodeState {
             "COMMIT Block #{}: FAUCET -> {} ({} VRNM, page={})",
             block.height, tx.recipient, tx.amount, tx.page_id
         ));
+        self.persist_blocks_json();
         Ok(block)
     }
 
@@ -1814,23 +1995,9 @@ impl P2pNodeState {
             return Err(TxReject::BadRequest("invalid block height 0".to_string()));
         }
 
-        if block.height <= self.height {
-            let existing_tag = self.blocks[(block.height - 1) as usize].block_tag_hex.clone();
-            if existing_tag == block.block_tag_hex {
-                self.seen_block_tags.insert(block.block_tag_hex);
-                return Ok(ApplyBlockOutcome::Duplicate);
-            }
-            if let Some(raw_peer) = peer_addr_hdr {
-                self.record_peer_offense(raw_peer, BanReason::Equivocation);
-            }
-            return Err(TxReject::BadRequest(format!(
-                "conflicting block at height {} (local tag {}, incoming tag {})",
-                block.height, existing_tag, block.block_tag_hex
-            )));
-        }
-
-        // Always verify the block's Carter-Wegman authentication BEFORE queueing CatchUpSync or
-        // touching state so unauthenticated/forged future blocks cannot trigger sync amplification.
+        // C-29: Always verify the block's Carter-Wegman authentication FIRST (BEFORE checking
+        // conflicting heights or recording any peer ban offense) so an unauthenticated attacker
+        // spoofing `X-VRNM-Peer-Addr` can NEVER ban an honest validator or trigger sync spam!
         let prev_tag = hex_decode_16(&block.prev_tag_hex)
             .ok_or_else(|| TxReject::BadRequest("invalid 16-byte hex 'prev_tag'".to_string()))?;
         let claimed_block_tag = hex_decode_16(&block.block_tag_hex)
@@ -1886,6 +2053,28 @@ impl P2pNodeState {
                 }
             }
         };
+
+        // C-29: Safe height lookup (never index `self.blocks[height - 1]` which panics on OOB!).
+        if block.height <= self.height {
+            if let Some(existing) = self.blocks.iter().find(|b| b.height == block.height) {
+                let existing_tag = existing.block_tag_hex.clone();
+                if existing_tag == block.block_tag_hex {
+                    self.seen_block_tags.insert(block.block_tag_hex);
+                    return Ok(ApplyBlockOutcome::Duplicate);
+                }
+                // Only ban peer_addr when authentication actually verified THAT peer's pairwise key!
+                if authenticated_via_pairwise
+                    && let Some(raw_peer) = peer_addr_hdr
+                {
+                    self.record_peer_offense(raw_peer, BanReason::Equivocation);
+                }
+                return Err(TxReject::BadRequest(format!(
+                    "conflicting block at height {} (local tag {}, incoming tag {})",
+                    block.height, existing_tag, block.block_tag_hex
+                )));
+            }
+            return Ok(ApplyBlockOutcome::Duplicate);
+        }
 
         if block.height > self.height + 1 {
             return Ok(ApplyBlockOutcome::NeedSync {
@@ -1961,6 +2150,7 @@ impl P2pNodeState {
             block.txs.len(),
             &block.block_tag_hex[..12]
         ));
+        self.persist_blocks_json();
 
         Ok(ApplyBlockOutcome::Accepted)
     }
@@ -1974,7 +2164,7 @@ impl P2pNodeState {
     /// Serialize `GET /health` payload.
     pub fn health_json(&self) -> String {
         format!(
-            "{{\"status\":\"ok\",\"node_id\":{},\"network\":\"vernam-vrnm-p2p\",\"height\":{},\"peers\":{}}}",
+            "{{\"status\":\"ok\",\"version\":\"4.1.0\",\"node_id\":{},\"network\":\"vernam-vrnm-p2p\",\"height\":{},\"peers\":{}}}",
             self.config.node_id,
             self.height,
             self.healthy_peer_count()
@@ -2136,20 +2326,24 @@ impl P2pNode {
         Ok(node)
     }
 
+    /// Enable crash-safe on-disk persistence (`peers.json` + `blocks.json`) for this node.
+    pub fn enable_persistence(&self, dir: PathBuf) -> io::Result<()> {
+        lock_or_recover(&self.state).enable_persistence(dir)
+    }
+
+    /// Configure a deterministic partition blocklist (for live TCP partition/heal simulation).
+    pub fn set_partition_blocked_peers(&self, blocked: BTreeSet<String>) {
+        lock_or_recover(&self.state).partition_blocked_peers = blocked;
+    }
+
     /// Enable or disable the devnet `/faucet` endpoint (`false` on hardened mainnet nodes).
     pub fn set_dev_faucet_enabled(&self, enabled: bool) {
-        self.state
-            .lock()
-            .expect("node state mutex poisoned")
-            .allow_dev_faucet = enabled;
+        lock_or_recover(&self.state).allow_dev_faucet = enabled;
     }
 
     /// Configure the per-IP inbound HTTP/P2P request rate limit (requests per 1-second window).
     pub fn set_rate_limit(&self, max_requests_per_sec: u32) {
-        self.rate_limiter
-            .lock()
-            .expect("rate limiter mutex poisoned")
-            .set_limit(max_requests_per_sec);
+        lock_or_recover(&self.rate_limiter).set_limit(max_requests_per_sec);
     }
 
     /// Return the actual bound local TCP socket address.
@@ -2159,12 +2353,7 @@ impl P2pNode {
 
     /// Return this node's advertised `host:port` address.
     pub fn advertise_addr(&self) -> String {
-        self.state
-            .lock()
-            .expect("node state mutex poisoned")
-            .config
-            .advertise_addr
-            .clone()
+        lock_or_recover(&self.state).config.advertise_addr.clone()
     }
 
     /// Return this node's numeric validator ID.
@@ -2423,11 +2612,11 @@ fn serve_accept_loop(
     while !shutdown.load(Ordering::Acquire) {
         match listener.accept() {
             Ok((mut stream, peer_addr)) => {
-                let _ = stream.set_nonblocking(false);
-                let allowed = rate_limiter
-                    .lock()
-                    .expect("rate limiter mutex poisoned")
-                    .allow(peer_addr.ip());
+                // M-14: Drop stream immediately if restoring blocking mode fails.
+                if stream.set_nonblocking(false).is_err() {
+                    continue;
+                }
+                let allowed = lock_or_recover(rate_limiter.as_ref()).allow(peer_addr.ip());
                 if !allowed {
                     let resp = HttpResponse::err_json(
                         429,
@@ -2562,6 +2751,14 @@ fn route_p2p_request(
         }
 
         ("POST", "/p2p/register") => {
+            // C-29: Disable unauthenticated /p2p/register on hardened mainnet nodes!
+            if !lock_or_recover(state.as_ref()).allow_dev_faucet {
+                return HttpResponse::err_json(
+                    403,
+                    "Forbidden",
+                    "unauthenticated POST /p2p/register is disabled on hardened nodes; sign offline and POST /tx/signed",
+                );
+            }
             let Ok(body_str) = std::str::from_utf8(&req.body) else {
                 return HttpResponse::err_json(400, "Bad Request", "body is not valid UTF-8");
             };
@@ -2935,6 +3132,8 @@ fn route_p2p_request(
         }
 
         ("POST", "/p2p/fraud") => {
+            // C-29: Require a cryptographically verified `EquivocationProof` (`proof_hex`) before
+            // recording fraud or banning any peer! Never trust unverified `{kind, height, peer_addr}`.
             let Ok(body_str) = std::str::from_utf8(&req.body) else {
                 return HttpResponse::err_json(400, "Bad Request", "body is not valid UTF-8");
             };
@@ -2942,35 +3141,87 @@ fn route_p2p_request(
                 Ok(v) => v,
                 Err(e) => return HttpResponse::err_json(400, "Bad Request", &e),
             };
-            let Some(kind) = json.get_str("kind") else {
+            let Some(proof_hex) = json.get_str("proof_hex") else {
                 return HttpResponse::err_json(
                     400,
                     "Bad Request",
-                    "missing string field 'kind' (e.g. 'equivocation' or 'invalid_state')",
+                    "missing hex field 'proof_hex' (cryptographic EquivocationProof required; unverified peer banning rejected)",
                 );
             };
-            if kind != "equivocation" && kind != "invalid_state" {
+            if !proof_hex.len().is_multiple_of(2) {
+                return HttpResponse::err_json(400, "Bad Request", "odd-length 'proof_hex'");
+            }
+            let raw_opt: Option<Vec<u8>> = (0..proof_hex.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&proof_hex[i..i + 2], 16).ok())
+                .collect();
+            let Some(raw) = raw_opt else {
+                return HttpResponse::err_json(400, "Bad Request", "invalid hex 'proof_hex'");
+            };
+            let Some(proof) = EquivocationProof::from_compact_bytes(&raw) else {
                 return HttpResponse::err_json(
                     400,
                     "Bad Request",
-                    "unsupported fraud proof kind (expected 'equivocation' or 'invalid_state')",
+                    "malformed compact EquivocationProof in 'proof_hex'",
                 );
-            }
-            let Some(height) = json.get_u64("height") else {
-                return HttpResponse::err_json(400, "Bad Request", "missing u64 field 'height'");
             };
             let offender_addr = json.get_str("peer_addr").map(|s| s.to_string());
             let mut guard = lock_or_recover(state.as_ref());
-            if !guard.fraud_proof_log.iter().any(|p| p == body_str) {
-                guard.fraud_proof_log.push(body_str.to_string());
-                guard.push_event(format!("FRAUD PROOF ({kind}) ingested at height {height}"));
-                if let Some(addr) = offender_addr {
+            let pid = proof.proof_id();
+            let height = proof.height;
+            let offender_vid = proof.validator_id;
+            if guard.seen_fraud_proof_ids.contains(&pid) {
+                return HttpResponse::ok_json(format!(
+                    "{{\"status\":\"duplicate\",\"kind\":\"equivocation\",\"validator_id\":{},\"height\":{},\"fraud_proof_count\":{}}}",
+                    offender_vid,
+                    height,
+                    guard.fraud_proof_log.len()
+                ));
+            }
+            if let Err(e) = proof.verify(&guard.validator_auth_registry) {
+                return HttpResponse::err_json(
+                    401,
+                    "Unauthorized",
+                    &format!("cryptographic EquivocationProof verification failed: {e}"),
+                );
+            }
+            let _ = {
+                let P2pNodeState {
+                    finality_guard,
+                    validator_auth_registry,
+                    ..
+                } = &mut *guard;
+                finality_guard.submit_fraud_proof(
+                    FraudProof::Equivocation(proof),
+                    validator_auth_registry,
+                )
+            };
+            if guard.seen_fraud_proof_ids.len() >= 4_096 {
+                if let Some(&first) = guard.seen_fraud_proof_ids.iter().next() {
+                    guard.seen_fraud_proof_ids.remove(&first);
+                }
+            }
+            guard.seen_fraud_proof_ids.insert(pid);
+            if guard.fraud_proof_log.len() >= 4_096 {
+                guard.fraud_proof_log.remove(0);
+            }
+            guard.fraud_proof_log.push(body_str.to_string());
+            guard.push_event(format!(
+                "FRAUD PROOF (equivocation) VERIFIED for V{offender_vid} at height {height}"
+            ));
+            // Only ban a peer whose known node_id matches the cryptographically proven offender!
+            if let Some(addr) = offender_addr {
+                let matches_offender = normalize_addr(&addr)
+                    .ok()
+                    .and_then(|norm| guard.peers.get(&norm))
+                    .is_some_and(|p| p.node_id == offender_vid);
+                if matches_offender {
                     guard.record_peer_offense(&addr, BanReason::Equivocation);
                 }
             }
             HttpResponse::ok_json(format!(
-                "{{\"status\":\"accepted\",\"kind\":\"{}\",\"height\":{},\"fraud_proof_count\":{}}}",
-                json_escape(kind),
+                "{{\"status\":\"accepted\",\"kind\":\"equivocation\",\"validator_id\":{},\"height\":{},\"fraud_proof_count\":{}}}",
+                offender_vid,
                 height,
                 guard.fraud_proof_log.len()
             ))
@@ -3076,10 +3327,11 @@ fn route_p2p_request(
                         spent_leaf_registry,
                         ..
                     } = &mut *guard;
+                    // C-17: HybridDual and ItUss MUST NEVER downgrade when USS slots are absent!
                     let uss_opt = if uss_verifier_store
                         .remaining_slots(*signed.tx.sender.as_bytes())
                         > 0
-                        || signed.auth_tier() == AuthTier::ItUss
+                        || matches!(signed.auth_tier(), AuthTier::ItUss | AuthTier::HybridDual)
                     {
                         Some(uss_verifier_store)
                     } else {
@@ -3113,9 +3365,24 @@ fn route_p2p_request(
                     guard.address_balances.insert(signed.tx.recipient, bal);
                     bal
                 };
-                guard.height = guard.height.saturating_add(1);
+                let new_height = guard.height.saturating_add(1);
+                let blk = P2pBlock::seal(
+                    new_height,
+                    guard.config.node_id,
+                    &guard.tip_tag,
+                    now_secs(),
+                    Vec::new(),
+                    &guard.seal_key,
+                );
+                if let Some(new_tip) = hex_decode_16(&blk.block_tag_hex) {
+                    guard.tip_tag = new_tip;
+                }
+                guard.seen_block_tags.insert(blk.block_tag_hex.clone());
+                guard.blocks.push(blk);
+                guard.height = new_height;
                 guard.tx_count = guard.tx_count.saturating_add(1);
                 guard.spent_nullifiers.insert(nullifier);
+                guard.persist_blocks_json();
                 let min_unused_leaf =
                     guard.spent_leaf_registry.min_unused_leaf(&signed.tx.sender);
                 let net = if chain_id == Network::Mainnet.chain_id() {
@@ -3454,11 +3721,11 @@ fn run_announce_and_sync(
         if shutdown.load(Ordering::Acquire) {
             return report;
         }
-        let is_self = {
+        let is_self_or_blocked = {
             let guard = lock_or_recover(state.as_ref());
-            guard.is_self(None, &target)
+            guard.is_self(None, &target) || guard.is_partition_blocked(&target)
         };
-        if is_self {
+        if is_self_or_blocked {
             continue;
         }
 
@@ -3516,6 +3783,43 @@ fn run_announce_and_sync(
         }
     }
 
+    // Pass 2b: Active PEX peer pulling (`GET /p2p/peers`) from healthy peers + persist `peers.json`.
+    let pex_sources: Vec<String> = {
+        let guard = lock_or_recover(state.as_ref());
+        guard
+            .peers
+            .values()
+            .filter(|p| p.healthy && !guard.is_partition_blocked(&p.addr))
+            .take(8)
+            .map(|p| p.addr.clone())
+            .collect()
+    };
+    for pex_peer in pex_sources {
+        if shutdown.load(Ordering::Acquire) {
+            break;
+        }
+        if let Ok((200, body)) = http_request(
+            &pex_peer,
+            "GET",
+            "/p2p/peers",
+            None,
+            None,
+            DEFAULT_PEER_TIMEOUT,
+        ) && let Ok(pulled) = parse_peers_json(&body)
+        {
+            let mut guard = lock_or_recover(state.as_ref());
+            for peer in pulled {
+                if let Ok(true) = guard.upsert_peer(peer) {
+                    report.peers_discovered += 1;
+                }
+            }
+        }
+    }
+    {
+        let guard = lock_or_recover(state.as_ref());
+        guard.persist_peers_json();
+    }
+
     // Pass 3: catch-up block sync from any healthy peer reporting `peer.height > local_height`.
     let sync_candidates: Vec<(String, u64)> = {
         let guard = lock_or_recover(state.as_ref());
@@ -3523,7 +3827,7 @@ fn run_announce_and_sync(
         let mut cands: Vec<(String, u64)> = guard
             .peers
             .values()
-            .filter(|p| p.healthy && p.height > local_h)
+            .filter(|p| p.healthy && p.height > local_h && !guard.is_partition_blocked(&p.addr))
             .map(|p| (p.addr.clone(), p.height))
             .collect();
         // Prefer highest-height peers first.
@@ -3631,7 +3935,11 @@ fn gossip_block_to_peers(
         let list = guard
             .peers
             .values()
-            .filter(|p| p.healthy && Some(p.node_id) != exclude_proposer_id)
+            .filter(|p| {
+                p.healthy
+                    && Some(p.node_id) != exclude_proposer_id
+                    && !guard.is_partition_blocked(&p.addr)
+            })
             .map(|p| {
                 let mac_hdr = guard.pairwise_peer_keys.get(&p.addr).map(|pk| {
                     let mac = compute_block_tag(
@@ -3932,18 +4240,28 @@ impl HttpResponse {
     }
 
     fn to_http_bytes(&self) -> Vec<u8> {
+        let cors_header = std::env::var("VRNM_CORS_ORIGIN")
+            .ok()
+            .filter(|s| !s.is_empty() && !s.contains('\r') && !s.contains('\n'))
+            .map(|origin| {
+                format!(
+                    "Access-Control-Allow-Origin: {origin}\r\n\
+                     Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+                     Access-Control-Allow-Headers: Content-Type, X-VRNM-Peer-Addr, X-VRNM-Peer-Mac\r\n"
+                )
+            })
+            .unwrap_or_default();
         let header = format!(
             "HTTP/1.1 {} {}\r\n\
              Content-Type: {}\r\n\
              Content-Length: {}\r\n\
-             Access-Control-Allow-Origin: *\r\n\
-             Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
-             Access-Control-Allow-Headers: Content-Type, X-VRNM-Peer-Addr, X-VRNM-Peer-Mac\r\n\
-             Connection: close\r\n\r\n",
+             X-Content-Type-Options: nosniff\r\n\
+             {}Connection: close\r\n\r\n",
             self.status_code,
             self.status_text,
             self.content_type,
-            self.body.len()
+            self.body.len(),
+            cors_header,
         );
         let mut buf = Vec::with_capacity(header.len() + self.body.len());
         buf.extend_from_slice(header.as_bytes());
@@ -5577,12 +5895,16 @@ mod tests {
             http_post_json(&addr, "/faucet", r#"{"account_id":1,"amount":1000}"#).expect("faucet");
         assert_eq!(st_faucet, 403, "hardened node must block /faucet with 403");
 
-        // 2. Submitting an equivocation fraud proof ingests it and bans the offending peer.
+        // 2. C-29: Unverified /p2p/fraud MUST be rejected without banning any peer, while a
+        //    cryptographically signed EquivocationProof ingests and bans ONLY the proven offender!
         let evil_peer = "198.51.100.42:8080";
-        node.state()
-            .lock()
-            .unwrap()
-            .upsert_peer(PeerInfo {
+        let evil_key = crate::safety_finality::HashOtsValidatorKey::from_seed(666, [0x66u8; 32]);
+        {
+            let st_arc = node.state();
+            let mut st = st_arc.lock().unwrap();
+            st.validator_auth_registry
+                .register_public_key(evil_key.public_key());
+            st.upsert_peer(PeerInfo {
                 node_id: 666,
                 addr: evil_peer.to_string(),
                 height: 5,
@@ -5592,16 +5914,69 @@ mod tests {
                 healthy: true,
             })
             .expect("insert evil peer");
-        let (st_fraud, body_fraud) = http_post_json(
+        }
+        // Unverified bare JSON is rejected with 400 and does NOT ban the peer!
+        let (st_unverified, _) = http_post_json(
             &addr,
             "/p2p/fraud",
             &format!(
                 "{{\"kind\":\"equivocation\",\"height\":5,\"peer_addr\":\"{evil_peer}\"}}"
             ),
         )
+        .expect("post unverified fraud");
+        assert_eq!(st_unverified, 400, "unverified /p2p/fraud must be rejected");
+        assert!(!node.state().lock().unwrap().ban_manager.is_banned(evil_peer, now_secs()));
+
+        // Real cryptographically verified EquivocationProof succeeds and bans the offender!
+        let h_a = BlockHeader {
+            height: 5,
+            view: 0,
+            epoch: 0,
+            proposer_id: 666,
+            timestamp_secs: now_secs(),
+            prev_header_hash: [0x01; 32],
+            state_root: [0xAA; 32],
+            tx_root: [0x10; 32],
+            nullifier_root: [0x20; 32],
+            validator_set_root: [0x30; 32],
+            total_minted: 1_000,
+            total_burned: 0,
+            circulating_supply: 1_000,
+        };
+        let mut h_b = h_a.clone();
+        h_b.state_root = [0xBB; 32];
+        let eq_proof = EquivocationProof {
+            validator_id: 666,
+            height: 5,
+            view_a: 0,
+            view_b: 0,
+            phase: crate::safety_finality::VotePhase::Commit,
+            sig_a: evil_key.sign_message(&h_a.vote_sign_bytes(crate::safety_finality::VotePhase::Commit)),
+            header_a: h_a,
+            sig_b: evil_key.sign_message(&h_b.vote_sign_bytes(crate::safety_finality::VotePhase::Commit)),
+            header_b: h_b,
+        };
+        let proof_hex: String = eq_proof
+            .to_compact_bytes()
+            .unwrap()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let (st_fraud, body_fraud) = http_post_json(
+            &addr,
+            "/p2p/fraud",
+            &format!(
+                "{{\"kind\":\"equivocation\",\"height\":5,\"peer_addr\":\"{evil_peer}\",\"proof_hex\":\"{proof_hex}\"}}"
+            ),
+        )
         .expect("post fraud");
         assert_eq!(st_fraud, 200, "fraud ingest failed: {body_fraud}");
         assert!(body_fraud.contains("\"fraud_proof_count\":1"));
+
+        // Hardened node ALSO blocks unauthenticated POST /p2p/register with 403!
+        let (st_reg, _) = http_post_json(&addr, "/p2p/register", r#"{"account_id":1,"count":4}"#)
+            .expect("register on hardened");
+        assert_eq!(st_reg, 403, "hardened node must block /p2p/register with 403");
 
         // Offending peer must now be evicted and rejected on re-announce!
         let re_add = node.state().lock().unwrap().upsert_peer(PeerInfo {
