@@ -1152,6 +1152,17 @@ impl AccountAuthKeyBook {
 // 2. Thread-Safe Testnet State Orchestrating All Vernam Engines
 // ============================================================================
 
+/// Metadata tracked for an external peer announced to [`TestnetServer`] (M-23).
+#[derive(Debug, Clone)]
+pub struct ExternalPeerRecord {
+    pub node_id: u64,
+    pub height: u64,
+    pub pop_score: u64,
+    pub qber: f64,
+    /// `false` until outbound reachability verification succeeds (mirrors `P2pNode` H-22).
+    pub verified_healthy: bool,
+}
+
 /// Live state for a Vernam (`VRNM`) testnet node holding all information-theoretically secure
 /// engines inside an `Arc<Mutex<TestnetState>>`.
 pub struct TestnetState {
@@ -1195,8 +1206,8 @@ pub struct TestnetState {
     pub recent_events: Vec<String>,
     /// Per-sender monotonic nonce table for Express transactions.
     sender_nonces: BTreeMap<u32, u64>,
-    /// External P2P nodes discovered via `POST /p2p/announce`: `addr -> (node_id, height, pop_score, qber)`.
-    external_peers: BTreeMap<String, (u64, u64, u64, f64)>,
+    /// External P2P nodes discovered via `POST /p2p/announce`: `normalized_addr -> ExternalPeerRecord` (M-23).
+    external_peers: BTreeMap<String, ExternalPeerRecord>,
     /// Optional crash-safe on-disk Carter-Wegman authenticated snapshot/WAL store.
     store: Option<CrashSafeChainStore>,
     /// Base block height restored from disk so BFT height indices start cleanly on restart.
@@ -1265,14 +1276,14 @@ impl TestnetState {
         }
 
         // 0. Open optional crash-safe on-disk persistence store & load verified snapshot if present.
-        let store = match config.data_dir.as_ref() {
+        let mut store = match config.data_dir.as_ref() {
             Some(dir) => Some(
                 CrashSafeChainStore::open(dir)
                     .map_err(|e| format!("failed to open crash-safe chain store at {}: {e}", dir.display()))?,
             ),
             None => None,
         };
-        let (loaded_snapshot, loaded_wal, loaded_aux_opt, loaded_snapshot_epoch) =
+        let (loaded_snapshot, loaded_wal, loaded_aux_opt, loaded_staged_aux_opt, loaded_snapshot_epoch) =
             if let Some(ref s) = store {
                 let (snap, wal) = s
                     .load_latest()
@@ -1280,23 +1291,105 @@ impl TestnetState {
                 let aux = s
                     .load_aux_blob("aux_state.bin")
                     .map_err(|e| format!("failed to verify on-disk aux_state.bin: {e}"))?;
-                (snap, wal, aux, s.snapshot_epoch())
+                let staged = s
+                    .load_aux_blob("aux_state.staged")
+                    .map_err(|e| format!("failed to verify on-disk aux_state.staged: {e}"))?;
+                (snap, wal, aux, staged, s.snapshot_epoch())
             } else {
-                (None, Vec::new(), None, 0)
+                (None, Vec::new(), None, None, 0)
             };
-        // M-19: Fail closed if chain.snap and aux_state.bin presence diverges (torn persistence).
-        if loaded_snapshot.is_some() && loaded_aux_opt.is_none() {
-            return Err(
-                "M-19 persistence mismatch: chain.snap exists without companion aux_state.bin"
-                    .to_string(),
-            );
-        }
+        // M-19 & H-27: Resolve crash-atomic (chain.snap, aux_state.bin) pair.
+        // If chain.snap is absent, aux_state.bin MUST also be absent (any uncommitted staged blob
+        // from an interrupted genesis Phase-1 write is cleanly ignored).
         if loaded_snapshot.is_none() && loaded_aux_opt.is_some() {
             return Err(
                 "M-19 persistence mismatch: aux_state.bin exists without companion chain.snap"
                     .to_string(),
             );
         }
+        let resolved_aux_state: Option<DecodedTestnetAuxState> = if let Some(ref snap) = loaded_snapshot {
+            let expected_blocks = snap.blocks_finalized;
+            let expected_commit = compute_snapshot_aux_commitment(loaded_snapshot_epoch, snap);
+            let matches_snap = |candidate: &DecodedTestnetAuxState| -> bool {
+                candidate.bound_snapshot_epoch == loaded_snapshot_epoch
+                    && candidate.bound_blocks_finalized == expected_blocks
+                    && ct_eq_32(&candidate.bound_snapshot_commitment, &expected_commit)
+            };
+            match loaded_aux_opt {
+                Some(ref aux_bytes) => {
+                    let aux = decode_testnet_aux_state(aux_bytes)?;
+                    if matches_snap(&aux) {
+                        Some(aux)
+                    } else if aux.bound_snapshot_epoch < loaded_snapshot_epoch {
+                        // H-27: Check if a crash occurred strictly between Phase 2 (chain.snap
+                        // rename) and Phase 3 (aux_state.bin promotion). Only promote if the
+                        // MAC-verified staged blob cryptographically commits to this exact chain.snap!
+                        if let Some(ref staged_bytes) = loaded_staged_aux_opt {
+                            let staged = decode_testnet_aux_state(staged_bytes)?;
+                            if matches_snap(&staged) {
+                                if let Some(ref mut s) = store {
+                                    s.save_aux_blob("aux_state.bin", staged_bytes).map_err(|e| {
+                                        format!("failed to promote staged aux_state.bin on recovery: {e}")
+                                    })?;
+                                }
+                                Some(staged)
+                            } else {
+                                return Err(format!(
+                                    "M-19 persistence mismatch: aux_state.bin (epoch={}, blocks={}) does not match chain.snap (epoch={}, blocks={})",
+                                    aux.bound_snapshot_epoch,
+                                    aux.bound_blocks_finalized,
+                                    loaded_snapshot_epoch,
+                                    expected_blocks
+                                ));
+                            }
+                        } else {
+                            return Err(format!(
+                                "M-19 persistence mismatch: aux_state.bin (epoch={}, blocks={}) does not match chain.snap (epoch={}, blocks={})",
+                                aux.bound_snapshot_epoch,
+                                aux.bound_blocks_finalized,
+                                loaded_snapshot_epoch,
+                                expected_blocks
+                            ));
+                        }
+                    } else {
+                        return Err(format!(
+                            "M-19 persistence mismatch: aux_state.bin (epoch={}, blocks={}) does not match chain.snap (epoch={}, blocks={})",
+                            aux.bound_snapshot_epoch,
+                            aux.bound_blocks_finalized,
+                            loaded_snapshot_epoch,
+                            expected_blocks
+                        ));
+                    }
+                }
+                None => {
+                    // H-27: On first-ever snapshot, if crash occurred between Phase 2 (chain.snap)
+                    // and Phase 3 (aux_state.bin), promote MAC-verified matching aux_state.staged.
+                    if let Some(ref staged_bytes) = loaded_staged_aux_opt {
+                        let staged = decode_testnet_aux_state(staged_bytes)?;
+                        if matches_snap(&staged) {
+                            if let Some(ref mut s) = store {
+                                s.save_aux_blob("aux_state.bin", staged_bytes).map_err(|e| {
+                                    format!("failed to promote staged aux_state.bin on genesis recovery: {e}")
+                                })?;
+                            }
+                            Some(staged)
+                        } else {
+                            return Err(
+                                "M-19 persistence mismatch: chain.snap exists without companion aux_state.bin"
+                                    .to_string(),
+                            );
+                        }
+                    } else {
+                        return Err(
+                            "M-19 persistence mismatch: chain.snap exists without companion aux_state.bin"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+        } else {
+            None
+        };
 
         // 1. Initialize 4-validator Express BFT cluster with accounts 0..max_accounts + Treasury.
         let bft_config = BftConfig::default();
@@ -1377,12 +1470,6 @@ impl TestnetState {
         let mut restored_spent_nullifiers: BTreeMap<Digest32, u64> = BTreeMap::new();
         let mut restored_equivocations: Vec<PersistedEquivocationRecord> = Vec::new();
 
-        // M-19: Snapshot commitment computed before consuming loaded_snapshot so aux_state.bin
-        // sequence/commitment binding can be verified fail-closed!
-        let expected_aux_snap_commitment = loaded_snapshot
-            .as_ref()
-            .map(|snap| (snap.blocks_finalized, compute_snapshot_aux_commitment(loaded_snapshot_epoch, snap)));
-
         let (express_txs, shielded_txs, blocks_finalized, next_page_id, recent_events, restored_flag) =
             if let Some(snap) = loaded_snapshot {
                 let q = f64::from_bits(snap.last_qber_bits);
@@ -1434,24 +1521,9 @@ impl TestnetState {
             UssVerifierKeyStore::new(1).expect("valid verifier_x = 1 for TestnetState");
         let mut difficulty_controller = NetworkDifficultyController::testnet_default();
 
-        // H-21, M-19 & M-21: Restore full MAC-authenticated auxiliary state AND verify strict
-        // sequence + commitment binding to `chain.snap`!
-        if let Some(ref aux_bytes) = loaded_aux_opt {
-            let aux = decode_testnet_aux_state(aux_bytes)?;
-            if let Some((expected_blocks, expected_commit)) = expected_aux_snap_commitment {
-                if aux.bound_snapshot_epoch != loaded_snapshot_epoch
-                    || aux.bound_blocks_finalized != expected_blocks
-                    || !ct_eq_32(&aux.bound_snapshot_commitment, &expected_commit)
-                {
-                    return Err(format!(
-                        "M-19 persistence mismatch: aux_state.bin (epoch={}, blocks={}) does not match chain.snap (epoch={}, blocks={})",
-                        aux.bound_snapshot_epoch,
-                        aux.bound_blocks_finalized,
-                        loaded_snapshot_epoch,
-                        expected_blocks
-                    ));
-                }
-            }
+        // H-21, M-19, M-21 & H-27: Restore full MAC-authenticated auxiliary state (already
+        // sequence + commitment verified against `chain.snap` above).
+        if let Some(aux) = resolved_aux_state {
             tokenomics = aux.tokenomics;
             difficulty_controller = aux.difficulty_controller;
             if aux.safety_frozen || !aux.slashed_equivocators.is_empty() {
@@ -1848,14 +1920,37 @@ impl TestnetState {
         Ok(())
     }
 
-    /// Persist the current node state atomically (including sequence-bound, MAC-authenticated
-    /// `aux_state.bin` covering `TokenomicsEngine`, LWMA-1 difficulty, Emergency Safety Freeze,
-    /// `address_balances`, `spent_leaf_registry`, and `uss_verifier_store`, H-21 & M-19).
+    /// Persist the current node state crash-atomically across `chain.snap` and `aux_state.bin`
+    /// using a 3-phase staged commit protocol (H-21, M-19, H-27):
+    /// 1. Stage MAC-authenticated `aux_state.staged` bound to `next_epoch` + `chain.snap` hash.
+    /// 2. Atomically write + rename + HWM-commit `chain.snap` (single atomic commit point).
+    /// 3. Promote `aux_state.bin` atomically.
+    /// A crash or `ENOSPC` between any two phases recovers cleanly on restart without bricking.
     pub fn persist_snapshot(&mut self) {
         if self.store.is_none() {
             return;
         }
         let snap = self.export_snapshot();
+        let next_epoch = match self
+            .store
+            .as_ref()
+            .expect("store checked above")
+            .next_snapshot_epoch()
+        {
+            Ok(ep) => ep,
+            Err(e) => {
+                self.last_persist_error = Some(format!("next_snapshot_epoch failed: {e}"));
+                return;
+            }
+        };
+        let bound_commit = compute_snapshot_aux_commitment(next_epoch, &snap);
+        let aux_bytes = self.encode_aux_state(next_epoch, snap.blocks_finalized, bound_commit);
+        if let Some(ref mut store) = self.store
+            && let Err(e) = store.save_aux_blob("aux_state.staged", &aux_bytes)
+        {
+            self.last_persist_error = Some(format!("save_aux_blob(staged) failed: {e}"));
+            return;
+        }
         let save_snap_res = self
             .store
             .as_mut()
@@ -1865,13 +1960,6 @@ impl TestnetState {
             self.last_persist_error = Some(format!("save_snapshot failed: {e}"));
             return;
         }
-        let bound_epoch = self
-            .store
-            .as_ref()
-            .expect("store checked above")
-            .snapshot_epoch();
-        let bound_commit = compute_snapshot_aux_commitment(bound_epoch, &snap);
-        let aux_bytes = self.encode_aux_state(bound_epoch, snap.blocks_finalized, bound_commit);
         if let Some(ref mut store) = self.store {
             if let Err(e) = store.save_aux_blob("aux_state.bin", &aux_bytes) {
                 self.last_persist_error = Some(format!("save_aux_blob failed: {e}"));
@@ -4308,14 +4396,76 @@ impl TestnetServer {
         arr.push_str(&format!(
             "{{\"node_id\":0,\"addr\":\"{adv_esc}\",\"height\":{height},\"pop_score\":100,\"qber\":{qber:.6},\"healthy\":true}}"
         ));
-        for (addr, &(nid, ph, ps, pq)) in &guard.external_peers {
+        // M-23: NEVER advertise unprobed announced peers as `"healthy": true`!
+        for (addr, peer) in &guard.external_peers {
+            if !peer.verified_healthy {
+                continue;
+            }
             let esc = json_escape(addr);
             arr.push_str(&format!(
-                ",{{\"node_id\":{nid},\"addr\":\"{esc}\",\"height\":{ph},\"pop_score\":{ps},\"qber\":{pq:.6},\"healthy\":true}}"
+                ",{{\"node_id\":{},\"addr\":\"{esc}\",\"height\":{},\"pop_score\":{},\"qber\":{:.6},\"healthy\":true}}",
+                peer.node_id, peer.height, peer.pop_score, peer.qber
             ));
         }
         arr.push(']');
         arr
+    }
+
+    /// Perform an outbound HTTP `GET /health` reachability probe against an announced external
+    /// peer OUTSIDE the global `TestnetState` lock, promoting `verified_healthy = true` ONLY
+    /// when the remote endpoint responds with HTTP `200 OK` (M-23 / H-22).
+    pub fn probe_external_peer_health(state: &Arc<Mutex<TestnetState>>, addr: &str) -> bool {
+        let norm_key = addr.trim().to_ascii_lowercase();
+        let (host, port) = match parse_peer_host_port(&norm_key) {
+            Ok(hp) => hp,
+            Err(_) => return false,
+        };
+        if is_ssrf_blocked_host(host) {
+            return false;
+        }
+        let hardened = state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .hardened_mode;
+        let resolved_ip = host
+            .parse::<IpAddr>()
+            .ok()
+            .map(crate::p2p_mesh::canonicalize_ip)
+            .or_else(|| crate::p2p_mesh::resolve_peer_ip(&norm_key));
+        let Some(ip) = resolved_ip else {
+            return false;
+        };
+        if crate::p2p_node::is_ssrf_blocked_ip_with_policy(ip, hardened) {
+            return false;
+        }
+        let target_sock = std::net::SocketAddr::new(ip, port);
+        let reachable = match TcpStream::connect_timeout(&target_sock, Duration::from_millis(750)) {
+            Ok(mut stream) => {
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(750)));
+                let _ = stream.set_write_timeout(Some(Duration::from_millis(750)));
+                let req = format!(
+                    "GET /health HTTP/1.1\r\nHost: {norm_key}\r\nConnection: close\r\n\r\n"
+                );
+                if stream.write_all(req.as_bytes()).is_ok() {
+                    let mut buf = [0u8; 256];
+                    match stream.read(&mut buf) {
+                        Ok(n) if n >= 12 => {
+                            let head = std::str::from_utf8(&buf[..n]).unwrap_or("");
+                            head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200")
+                        }
+                        _ => false,
+                    }
+                } else {
+                    false
+                }
+            }
+            Err(_) => false,
+        };
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(peer) = guard.external_peers.get_mut(&norm_key) {
+            peer.verified_healthy = reachable;
+        }
+        reachable
     }
 
     /// Enforce browser CSRF defenses on all mutating HTTP `POST` routes (H-36).
@@ -4446,37 +4596,49 @@ impl TestnetServer {
                     .ok()
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| guard.config.bind_addr.clone());
-                if trimmed != self_adv && trimmed != guard.config.bind_addr {
-                    let is_new = !guard.external_peers.contains_key(trimmed);
-                    if is_new {
-                        if guard.external_peers.len() >= MAX_EXTERNAL_PEERS {
+                let norm_key = trimmed.to_ascii_lowercase();
+                if norm_key != self_adv.to_ascii_lowercase()
+                    && norm_key != guard.config.bind_addr.to_ascii_lowercase()
+                {
+                    // M-23 (mirroring P2pNode H-33): Forbid unauthenticated overwrites of existing
+                    // peer metadata (node_id, height, pop_score, verified_healthy)!
+                    if guard.external_peers.contains_key(&norm_key) {
+                        return HttpResponse::ok_json(Self::peers_json(&guard));
+                    }
+                    if guard.external_peers.len() >= MAX_EXTERNAL_PEERS {
+                        return HttpResponse::err_json(
+                            400,
+                            "Bad Request",
+                            "external peer table full",
+                        );
+                    }
+                    if let Some(subnet) = peer_subnet_key(&norm_key) {
+                        let same_subnet_count = guard
+                            .external_peers
+                            .keys()
+                            .filter(|k| peer_subnet_key(k).as_ref() == Some(&subnet))
+                            .count();
+                        if same_subnet_count >= MAX_PEERS_PER_SUBNET {
                             return HttpResponse::err_json(
                                 400,
                                 "Bad Request",
-                                "external peer table full",
+                                "eclipse protection: per-subnet peer cap exceeded",
                             );
                         }
-                        if let Some(subnet) = peer_subnet_key(trimmed) {
-                            let same_subnet_count = guard
-                                .external_peers
-                                .keys()
-                                .filter(|k| peer_subnet_key(k).as_ref() == Some(&subnet))
-                                .count();
-                            if same_subnet_count >= MAX_PEERS_PER_SUBNET {
-                                return HttpResponse::err_json(
-                                    400,
-                                    "Bad Request",
-                                    "eclipse protection: per-subnet peer cap exceeded",
-                                );
-                            }
-                        }
                     }
-                    guard
-                        .external_peers
-                        .insert(trimmed.to_string(), (node_id, height, pop_score, 0.0));
-                    if is_new {
-                        guard.push_event(format!("P2P PEER JOINED: node #{node_id} ({trimmed})"));
-                    }
+                    // M-23 (mirroring P2pNode H-22): Newly announced peers start with
+                    // `verified_healthy = false` until outbound reachability succeeds!
+                    guard.external_peers.insert(
+                        norm_key,
+                        ExternalPeerRecord {
+                            node_id,
+                            height,
+                            pop_score,
+                            qber: 0.0,
+                            verified_healthy: false,
+                        },
+                    );
+                    guard.push_event(format!("P2P PEER JOINED (unverified): node #{node_id} ({trimmed})"));
                 }
                 HttpResponse::ok_json(Self::peers_json(&guard))
             }
@@ -6369,18 +6531,19 @@ impl TestnetServer {
                             "EMERGENCY SAFETY FREEZE active: refusing POST /tx/signed",
                         );
                     }
-                    // H-26: Enforce minimum lane fee from TokenomicsEngine FeeSchedule!
+                    // H-26 & L-14: Enforce exact lane fee from TokenomicsEngine FeeSchedule so
+                    // fee overpayments are NEVER silently destroyed outside supply accounting!
                     let fee_preview = guard
                         .tokenomics
                         .config()
                         .fee_schedule
                         .breakdown(fee_lane);
-                    if signed.tx.fee < fee_preview.total_fee {
+                    if signed.tx.fee != fee_preview.total_fee {
                         return HttpResponse::err_json(
                             400,
                             "Bad Request",
                             &format!(
-                                "insufficient fee: got {} vern, minimum {:?} lane fee is {} vern",
+                                "invalid fee: got {} vern, exact {:?} lane fee is {} vern",
                                 signed.tx.fee, fee_lane, fee_preview.total_fee
                             ),
                         );
@@ -9953,5 +10116,249 @@ mod tests {
             "M-19: mismatched chain.snap vs aux_state.bin must fail closed, got: {err_mismatch}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_h27_m23_l14_testnet_atomic_persist_announce_hardening_and_exact_fee() {
+        use crate::ots_sig::{
+            AuthTier, OtsMerkleTree, OtsSecretSeed, SignedTx, TxAuthProof, UnsignedTx,
+        };
+
+        // --- 1. H-27: Crash-atomic TestnetState::persist_snapshot across chain.snap + aux_state.bin ---
+        let dir = std::env::temp_dir().join(format!(
+            "vernam_h27_testnet_atomic_{}_{}",
+            std::process::id(),
+            random_field_elem() as u64
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = TestnetConfig {
+            data_dir: Some(dir.clone()),
+            ..TestnetConfig::default()
+        };
+
+        // Phase 1 crash simulation: stage aux_state.staged for next_epoch WITHOUT updating chain.snap.
+        let blocks_v1: u64;
+        {
+            let mut st = TestnetState::new(cfg.clone()).expect("init persisted testnet");
+            st.faucet(1, 25_000, 500).unwrap();
+            st.persist_snapshot();
+            blocks_v1 = st.blocks_finalized;
+
+            // Simulate Phase 1 completing and crashing BEFORE Phase 2 writes chain.snap:
+            st.blocks_finalized += 10;
+            let snap_next = st.export_snapshot();
+            let next_ep = st.store.as_ref().unwrap().next_snapshot_epoch().unwrap();
+            let commit_next = compute_snapshot_aux_commitment(next_ep, &snap_next);
+            let staged_bytes = st.encode_aux_state(next_ep, snap_next.blocks_finalized, commit_next);
+            st.store
+                .as_mut()
+                .unwrap()
+                .save_aux_blob("aux_state.staged", &staged_bytes)
+                .unwrap();
+        }
+        // Recovery MUST cleanly resume at blocks_v1 (ignoring uncommitted aux_state.staged)!
+        {
+            let st_rec1 = TestnetState::new(cfg.clone()).expect("H-27 Phase-1 crash must recover");
+            assert_eq!(st_rec1.blocks_finalized, blocks_v1);
+        }
+
+        // Phase 2 crash simulation: stage aux_state.staged AND commit chain.snap, crashing BEFORE
+        // Phase 3 promotes aux_state.bin!
+        let blocks_v2 = blocks_v1 + 5;
+        {
+            let mut st = TestnetState::new(cfg.clone()).expect("reopen for phase-2 crash");
+            st.blocks_finalized = blocks_v2;
+            let snap_v2 = st.export_snapshot();
+            let next_ep = st.store.as_ref().unwrap().next_snapshot_epoch().unwrap();
+            let commit_v2 = compute_snapshot_aux_commitment(next_ep, &snap_v2);
+            let staged_bytes = st.encode_aux_state(next_ep, snap_v2.blocks_finalized, commit_v2);
+            st.store
+                .as_mut()
+                .unwrap()
+                .save_aux_blob("aux_state.staged", &staged_bytes)
+                .unwrap();
+            st.store.as_mut().unwrap().save_snapshot(&snap_v2).unwrap();
+            // Crash BEFORE Phase 3 (`save_aux_blob("aux_state.bin", ...)`)!
+        }
+        // Recovery MUST promote MAC-verified matching aux_state.staged -> aux_state.bin cleanly!
+        {
+            let st_rec2 = TestnetState::new(cfg.clone()).expect("H-27 Phase-2 crash must recover");
+            assert_eq!(st_rec2.blocks_finalized, blocks_v2);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // --- 2. M-23: POST /p2p/announce forbids overwrites & starts verified_healthy = false ---
+        let state = Arc::new(Mutex::new(
+            TestnetState::new(TestnetConfig {
+                bind_addr: "127.0.0.1:0".to_string(),
+                num_buckets: 2,
+                max_accounts: 32,
+                data_dir: None,
+            })
+            .expect("init state"),
+        ));
+        let ann1 = TestnetServer::route_request(
+            &state,
+            &HttpRequest::post_json(
+                "/p2p/announce",
+                r#"{"addr":"198.51.100.42:9001","node_id":42,"height":10,"pop_score":250}"#,
+            ),
+        );
+        assert_eq!(ann1.status_code, 200);
+        // Unprobed peer MUST NOT appear as `"healthy":true` in GET /p2p/peers!
+        let peers_resp = TestnetServer::route_request(&state, &HttpRequest::get("/p2p/peers"));
+        assert_eq!(peers_resp.status_code, 200);
+        assert!(
+            !peers_resp.body.contains("198.51.100.42:9001"),
+            "M-23: unprobed peer must NEVER be advertised as healthy: {}",
+            peers_resp.body
+        );
+        // Re-announcing same addr with different metadata MUST NOT overwrite node_id/height/pop_score!
+        let ann_overwrite = TestnetServer::route_request(
+            &state,
+            &HttpRequest::post_json(
+                "/p2p/announce",
+                r#"{"addr":"198.51.100.42:9001","node_id":999,"height":99999,"pop_score":1}"#,
+            ),
+        );
+        assert_eq!(ann_overwrite.status_code, 200);
+        {
+            let g = state.lock().unwrap();
+            let rec = g.external_peers.get("198.51.100.42:9001").unwrap();
+            assert_eq!(rec.node_id, 42, "M-23: announce must not overwrite node_id");
+            assert_eq!(rec.height, 10, "M-23: announce must not overwrite height");
+            assert_eq!(rec.pop_score, 250, "M-23: announce must not overwrite pop_score");
+            assert!(!rec.verified_healthy, "M-23: unprobed peer must have verified_healthy=false");
+        }
+        // Outbound reachability probe against a real live HTTP /health listener promotes verified_healthy = true!
+        let live_listener = TcpListener::bind("127.0.0.1:0").expect("bind live peer");
+        let live_peer_addr = live_listener.local_addr().unwrap().to_string();
+        let peer_handle = thread::spawn(move || {
+            if let Ok((mut s, _)) = live_listener.accept() {
+                let mut req_buf = [0u8; 256];
+                let _ = s.read(&mut req_buf);
+                let _ = s.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\n\r\n{\"status\":\"ok\"}",
+                );
+                let _ = s.flush();
+            }
+        });
+        let ann_live = TestnetServer::route_request(
+            &state,
+            &HttpRequest::post_json(
+                "/p2p/announce",
+                format!("{{\"addr\":\"{live_peer_addr}\",\"node_id\":77,\"height\":3}}"),
+            ),
+        );
+        assert_eq!(ann_live.status_code, 200);
+        assert!(
+            !TestnetServer::route_request(&state, &HttpRequest::get("/p2p/peers"))
+                .body
+                .contains(&live_peer_addr),
+            "M-23: live peer must still be hidden before outbound reachability probe"
+        );
+        assert!(
+            TestnetServer::probe_external_peer_health(&state, &live_peer_addr),
+            "M-23: outbound reachability probe to live peer must succeed"
+        );
+        let _ = peer_handle.join();
+        let peers_after = TestnetServer::route_request(&state, &HttpRequest::get("/p2p/peers"));
+        assert!(
+            peers_after.body.contains(&live_peer_addr),
+            "M-23: verified reachable peer must appear in GET /p2p/peers: {}",
+            peers_after.body
+        );
+
+        // --- 3. L-14: POST /tx/signed rejects fee overpayment & preserves exact supply conservation ---
+        let seed_s = OtsSecretSeed::from_master_seed(&[0x77; 32]);
+        let tree_s = OtsMerkleTree::from_seed(&seed_s, seed_s.derive_pub_seed(), 4).unwrap();
+        let sender_pk = tree_s.public_key();
+        let sender_addr = tree_s.address();
+        let recip_addr = VernamAddress::from_bytes([0x88; 32]);
+        let exact_express_fee = {
+            let mut g = state.lock().unwrap();
+            g.address_balances.insert(sender_addr, 500_000);
+            g.tokenomics
+                .config()
+                .fee_schedule
+                .breakdown(FeeLane::Express)
+                .total_fee
+        };
+        let sign_ots = |unsigned: UnsignedTx, leaf_idx: u32| -> String {
+            let msg = unsigned.canonical_signing_bytes_for_tier(AuthTier::OtsHash);
+            let sig = tree_s
+                .sign_leaf_raw(&seed_s, leaf_idx, unsigned.domain, unsigned.chain_id, &msg)
+                .unwrap();
+            let signed = SignedTx {
+                tx: unsigned,
+                auth: TxAuthProof::OtsHash {
+                    sender_pubkey: sender_pk.clone(),
+                    sig,
+                },
+            };
+            hex_encode(&signed.to_bytes())
+        };
+
+        // Fee overpayment (exact_express_fee + 5_000) MUST be rejected with 400 (no silent vern destruction)!
+        let overpay_hex = sign_ots(
+            UnsignedTx::express(
+                Network::Testnet,
+                sender_addr,
+                recip_addr,
+                10_000,
+                exact_express_fee + 5_000,
+                0,
+                100,
+            ),
+            0,
+        );
+        let resp_over = TestnetServer::route_request(
+            &state,
+            &HttpRequest::post_json("/tx/signed", format!("{{\"signed_tx_hex\":\"{overpay_hex}\"}}")),
+        );
+        assert_eq!(
+            resp_over.status_code, 400,
+            "L-14: fee overpayment must be rejected with 400: {}",
+            resp_over.body
+        );
+        assert_eq!(
+            state.lock().unwrap().address_balances.get(&sender_addr).copied(),
+            Some(500_000),
+            "L-14: sender balance must be untouched after overpayment rejection"
+        );
+
+        // Exact lane fee MUST succeed (200 OK) and keep circulating + burned == minted exact!
+        let exact_hex = sign_ots(
+            UnsignedTx::express(
+                Network::Testnet,
+                sender_addr,
+                recip_addr,
+                10_000,
+                exact_express_fee,
+                1,
+                100,
+            ),
+            1,
+        );
+        let resp_ok = TestnetServer::route_request(
+            &state,
+            &HttpRequest::post_json("/tx/signed", format!("{{\"signed_tx_hex\":\"{exact_hex}\"}}")),
+        );
+        assert_eq!(
+            resp_ok.status_code, 200,
+            "L-14: exact lane fee SignedTx must succeed: {}",
+            resp_ok.body
+        );
+        let g = state.lock().unwrap();
+        assert_eq!(
+            g.address_balances.get(&sender_addr).copied(),
+            Some(500_000 - 10_000 - exact_express_fee)
+        );
+        assert_eq!(g.address_balances.get(&recip_addr).copied(), Some(10_000));
+        assert_eq!(
+            g.tokenomics.circulating_supply() + g.tokenomics.total_burned(),
+            g.tokenomics.total_minted(),
+            "L-14: exact supply conservation invariant must hold"
+        );
     }
 }

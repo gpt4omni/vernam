@@ -2936,7 +2936,8 @@ impl PopAuditor {
                 commitment.pad_pages_mined
             )));
         }
-        if commitment.epoch != 0 && commitment.epoch != challenge.epoch {
+        // M-24: Unconditionally enforce exact epoch parity (no epoch-0 exemption!).
+        if commitment.epoch != challenge.epoch {
             return Err(PopError::ChallengeMismatch(format!(
                 "commitment epoch mismatch: challenge={}, commitment={}",
                 challenge.epoch, commitment.epoch
@@ -2968,10 +2969,10 @@ impl PopAuditor {
         }
 
         // Verify the collision-resistant SHA3-256 pre-challenge pad & Beaver commitment roots
-        // in constant time (C-04, C-05).
+        // in constant time strictly bound to `challenge.epoch` (C-04, C-05, M-24).
         let expected_pre_commit = compute_pages_sha3_root(
             commitment.validator_id,
-            commitment.epoch,
+            challenge.epoch,
             &commitment.page_digests,
         );
         if !ct_eq_32(&expected_pre_commit, &commitment.batch_commitment) {
@@ -2979,7 +2980,7 @@ impl PopAuditor {
         }
         let expected_beaver_commit = compute_beaver_sha3_root(
             commitment.validator_id,
-            commitment.epoch,
+            challenge.epoch,
             &commitment.beaver_triple_digests,
         );
         if !ct_eq_32(&expected_beaver_commit, &commitment.beaver_commitment) {
@@ -3234,10 +3235,16 @@ impl PopAuditor {
         }
 
         // 5. Verify counterparty's SHA3-256 received page root AND Beaver commitment root match
-        //    provider's pre-challenge commitment (C-04, C-05).
+        //    provider's pre-challenge commitment strictly bound to `challenge.epoch` (C-04, C-05, M-24).
+        if commitment.epoch != challenge.epoch {
+            return Err(PopError::ChallengeMismatch(format!(
+                "commitment epoch mismatch: challenge={}, commitment={}",
+                challenge.epoch, commitment.epoch
+            )));
+        }
         let expected_pages_root = compute_pages_sha3_root(
             commitment.validator_id,
-            commitment.epoch,
+            challenge.epoch,
             &commitment.page_digests,
         );
         if !ct_eq_32(&expected_pages_root, &receipt.pages_commitment_root) {
@@ -3248,7 +3255,7 @@ impl PopAuditor {
         }
         let expected_beaver_root = compute_beaver_sha3_root(
             commitment.validator_id,
-            commitment.epoch,
+            challenge.epoch,
             &commitment.beaver_triple_digests,
         );
         if !ct_eq_32(&expected_beaver_root, &receipt.beaver_commitment_root) {
@@ -5988,5 +5995,41 @@ mod tests {
         ));
         assert!(report.rejected[0].2.is_none(), "Validator 1 MUST NOT be slashed");
         assert_eq!(engine.vault(1).unwrap().bond, bond_v1_before);
+    }
+
+    #[test]
+    fn test_m24_epoch_zero_commitment_rejected_against_future_epoch_challenge() {
+        let mut batch = PopMiner::mine_pad_batch(1, 8, 8).unwrap();
+        // Build an epoch-0 commitment via commit_batch (epoch == 0).
+        let commit_ep0 = PopMiner::commit_batch(&batch);
+        assert_eq!(commit_ep0.epoch, 0);
+
+        // Issue a challenge for future epoch 5 and answer it.
+        let ch_ep5 = PopAuditor::issue_challenge(1, 5);
+        let proof_ep5 = PopMiner::answer_challenge(&mut batch, &ch_ep5);
+
+        // 1. M-24: Direct verify_proof MUST reject commitment.epoch (0) != challenge.epoch (5)!
+        let err = PopAuditor::verify_proof(&commit_ep0, &ch_ep5, &proof_ep5).unwrap_err();
+        assert!(
+            matches!(err, PopError::ChallengeMismatch(_)),
+            "M-24: epoch-0 commitment against epoch-5 challenge must fail with ChallengeMismatch, got: {err:?}"
+        );
+
+        // 2. M-24: Mutating commitment.epoch to 5 without re-deriving SHA3-256 roots under
+        //    challenge.epoch=5 MUST fail pre_commitment root verification!
+        let mut spoofed_commit = commit_ep0.clone();
+        spoofed_commit.epoch = 5;
+        let err_root = PopAuditor::verify_proof(&spoofed_commit, &ch_ep5, &proof_ep5).unwrap_err();
+        assert_eq!(
+            err_root,
+            PopError::InvalidCommitmentTag("pre_commitment"),
+            "M-24: epoch-spoofed commitment must fail SHA3-256 root check"
+        );
+
+        // 3. Genuine epoch-5 commitment verifies cleanly against epoch-5 challenge.
+        let mut batch_ok = PopMiner::mine_pad_batch(1, 8, 8).unwrap();
+        let commit_ep5 = PopMiner::commit_batch_for_epoch(&batch_ok, 5);
+        let proof_ok = PopMiner::answer_challenge(&mut batch_ok, &ch_ep5);
+        assert!(PopAuditor::verify_proof(&commit_ep5, &ch_ep5, &proof_ok).is_ok());
     }
 }
