@@ -675,7 +675,7 @@ impl fmt::Debug for IcHolderTag {
 }
 
 /// Verifier-side Rabin-Ben-Or IC-MAC key `(r, a1, a2)` for verifying a peer's share.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct IcVerifierKey {
     r: u128,
     a1: u128,
@@ -1022,7 +1022,38 @@ pub enum ComplaintReason {
     InvalidEnvelopeMac,
     CorruptedPayload,
     PairwiseMismatch { peer_id: u32 },
-    InvalidIcMac { holder_id: u32 },
+    /// C-08: Carries the blinded IC-MAC transcript `(challenge_c, masked_m, masked_tag)` so
+    /// the dispute is resolved via `IcMacResolution` WITHOUT ever revealing another holder's
+    /// secret row polynomial `g_holder(y)`!
+    InvalidIcMac {
+        holder_id: u32,
+        challenge_c: u128,
+        masked_m: u128,
+        masked_tag: u128,
+    },
+}
+
+/// Blinded dealer resolution for an `InvalidIcMac` dispute `(dealer_id, holder_id, accuser_id)`
+/// (C-08): publishes ONLY `accuser_id`'s `IcVerifierKey` (which `accuser_id` already held and
+/// which leaks 0 bits of `g_holder(y)` or `y_holder` because `masked_m = c * y + z` is OTP-blinded).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IcMacResolution {
+    pub epoch: u64,
+    pub dealer_id: u32,
+    pub holder_id: u32,
+    pub accuser_id: u32,
+    pub verifier_key: IcVerifierKey,
+}
+
+/// Confirmation vote cast by `holder_id` or `accuser_id` on an [`IcMacResolution`] (C-08).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IcMacResolutionVote {
+    pub epoch: u64,
+    pub dealer_id: u32,
+    pub holder_id: u32,
+    pub accuser_id: u32,
+    pub voter_id: u32,
+    pub valid: bool,
 }
 
 /// Authenticated Commit-phase complaint raised by `accuser_id` against `dealer_id`.
@@ -1066,14 +1097,19 @@ pub struct SecretReveal {
     pub univariate_poly: Vec<u128>,
 }
 
-/// IC-MAC-authenticated recovery share broadcast by `holder_id` when `dealer_id`
-/// aborts or sends an invalid reveal in Phase 2.
+/// IC-MAC + bivariate row-polynomial authenticated recovery share broadcast by `holder_id`
+/// when `dealer_id` aborts or sends an invalid reveal in Phase 2 (C-09).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecoveryShare {
     pub epoch: u64,
     pub dealer_id: u32,
     pub holder_id: u32,
     pub share_y: u128,
+    /// Holder's Commit-phase symmetric bivariate row polynomial `g_holder(y)` (`row_poly[0] == share_y`)
+    /// so every honest verifier `v` checks `g_holder(x_v) == g_v(x_holder)` directly against `v`'s
+    /// private Commit share, preventing Byzantine dealers from forging `RecoveryShare`s via
+    /// dealer-generated IC-MACs alone (C-09).
+    pub row_poly: Vec<u128>,
     /// `ic_tags[v]` is the Rabin-Ben-Or tag authenticating `share_y` to verifier `v`.
     pub ic_tags: Vec<u128>,
 }
@@ -1215,6 +1251,10 @@ pub struct VernamBeacon {
     local_contribution: Option<SecretContribution>,
     /// Received & verified Commit-phase share records, keyed by `dealer_id`.
     received_shares: BTreeMap<u32, SecretShareRecord>,
+    /// Dealer's own Commit-phase IC-MAC verifier keys (`(holder_id, verifier_id) -> IcVerifierKey`)
+    /// retained locally so an honest dealer can answer `InvalidIcMac` disputes with 0-bit row
+    /// leakage via `generate_ic_mac_resolution` (C-08).
+    local_dealer_ic_keys: BTreeMap<(u32, u32), IcVerifierKey>,
     /// Locally generated IC-MAC challenges sent by this validator: `(dealer_id, holder_id) -> c`.
     sent_ic_challenges: BTreeMap<(u32, u32), u128>,
 
@@ -1222,9 +1262,13 @@ pub struct VernamBeacon {
     local_complaints: Vec<CommitComplaint>,
     /// Distinct accusers who complained per dealer: `dealer_id -> set of accuser_ids`.
     complaint_accusers_by_dealer: BTreeMap<u32, BTreeSet<u32>>,
-    /// Resolution targets required per dealer: `dealer_id -> set of target_ids`
-    /// (`holder_id` for `InvalidIcMac`, `accuser_id` otherwise; H-28).
+    /// Row-polynomial resolution targets required per dealer: `dealer_id -> set of accuser_ids`
+    /// (NEVER populated by `InvalidIcMac`, preventing C-08 secret row extraction!).
     complaints_by_dealer: BTreeMap<u32, BTreeSet<u32>>,
+    /// Blinded IC-MAC disputes `(dealer_id, holder_id, accuser_id) -> (c, masked_m, masked_tag)` (C-08).
+    ic_mac_disputes: BTreeMap<(u32, u32, u32), (u128, u128, u128)>,
+    /// Published IC-MAC resolutions and `(holder_confirmed, accuser_confirmed)` flags (C-08).
+    ic_mac_resolutions: BTreeMap<(u32, u32, u32), (IcVerifierKey, bool, bool)>,
     /// Approved resolutions keyed per candidate `row_poly` so a Byzantine first-writer
     /// cannot poison honest resolution votes for `(dealer_id, target_id)`.
     resolution_votes: BTreeMap<(u32, u32), BTreeMap<Vec<u128>, BTreeSet<u32>>>,
@@ -1233,6 +1277,8 @@ pub struct VernamBeacon {
     resolution_voters: BTreeMap<(u32, u32), BTreeSet<u32>>,
     /// Publicly resolved shares (when a dealer resolved a complaint by publishing a row).
     public_resolved_shares: BTreeMap<(u32, u32), u128>,
+    /// Publicly resolved row polynomials `(dealer_id, target_id) -> row_poly` (C-09).
+    public_resolved_rows: BTreeMap<(u32, u32), Vec<u128>>,
 
     /// Locked qualified dealer set `C` (populated in `lock_commit_phase`).
     qualified_dealers: BTreeSet<u32>,
@@ -1243,6 +1289,8 @@ pub struct VernamBeacon {
     verified_reveals: BTreeMap<u32, u128>,
     /// Verified recovery shares per dealer: `dealer_id -> (holder_id -> y_holder)`.
     verified_recovery_shares: BTreeMap<u32, BTreeMap<u32, u128>>,
+    /// Verified recovery row polynomials per dealer: `dealer_id -> (holder_id -> row_poly)` (C-09).
+    verified_recovery_rows: BTreeMap<u32, BTreeMap<u32, Vec<u128>>>,
 
     /// Finalized beacon output once `finalize_epoch` succeeds.
     finalized_output: Option<EpochBeaconOutput>,
@@ -1259,17 +1307,22 @@ impl VernamBeacon {
             phase: BeaconPhase::Commit,
             local_contribution: None,
             received_shares: BTreeMap::new(),
+            local_dealer_ic_keys: BTreeMap::new(),
             sent_ic_challenges: BTreeMap::new(),
             local_complaints: Vec::new(),
             complaint_accusers_by_dealer: BTreeMap::new(),
             complaints_by_dealer: BTreeMap::new(),
+            ic_mac_disputes: BTreeMap::new(),
+            ic_mac_resolutions: BTreeMap::new(),
             resolution_votes: BTreeMap::new(),
             resolution_voters: BTreeMap::new(),
             public_resolved_shares: BTreeMap::new(),
+            public_resolved_rows: BTreeMap::new(),
             qualified_dealers: BTreeSet::new(),
             disqualified_dealers: BTreeSet::new(),
             verified_reveals: BTreeMap::new(),
             verified_recovery_shares: BTreeMap::new(),
+            verified_recovery_rows: BTreeMap::new(),
             finalized_output: None,
         })
     }
@@ -1411,7 +1464,10 @@ impl VernamBeacon {
                 let tag_z = add_mod(mul_mod(r, z), a2);
 
                 all_holder_tags[j].push(IcHolderTag { z, tag_y, tag_z });
-                all_verifier_keys[v].push(IcVerifierKey { r, a1, a2 });
+                let vk = IcVerifierKey { r, a1, a2 };
+                self.local_dealer_ic_keys
+                    .insert((j as u32, v as u32), vk.clone());
+                all_verifier_keys[v].push(vk);
             }
         }
 
@@ -1680,6 +1736,9 @@ impl VernamBeacon {
                 response.dealer_id,
                 ComplaintReason::InvalidIcMac {
                     holder_id: response.holder_id,
+                    challenge_c: c,
+                    masked_m: response.masked_m,
+                    masked_tag: response.masked_tag,
                 },
             );
             Ok(false)
@@ -1687,24 +1746,37 @@ impl VernamBeacon {
     }
 
     fn record_local_complaint(&mut self, dealer_id: u32, reason: ComplaintReason) {
-        let target_id = match reason {
-            ComplaintReason::InvalidIcMac { holder_id } => holder_id,
-            _ => self.validator_id,
-        };
         let complaint = CommitComplaint {
             epoch: self.epoch,
             dealer_id,
             accuser_id: self.validator_id,
-            reason,
+            reason: reason.clone(),
         };
         self.complaint_accusers_by_dealer
             .entry(dealer_id)
             .or_default()
             .insert(self.validator_id);
-        self.complaints_by_dealer
-            .entry(dealer_id)
-            .or_default()
-            .insert(target_id);
+        match reason {
+            ComplaintReason::InvalidIcMac {
+                holder_id,
+                challenge_c,
+                masked_m,
+                masked_tag,
+            } => {
+                // C-08: NEVER insert `holder_id` into `complaints_by_dealer` (row-polynomial
+                // reveal set)! Record as a blinded IC-MAC dispute instead.
+                self.ic_mac_disputes.insert(
+                    (dealer_id, holder_id, self.validator_id),
+                    (challenge_c, masked_m, masked_tag),
+                );
+            }
+            _ => {
+                self.complaints_by_dealer
+                    .entry(dealer_id)
+                    .or_default()
+                    .insert(self.validator_id);
+            }
+        }
         self.local_complaints.push(complaint);
     }
 
@@ -1714,22 +1786,172 @@ impl VernamBeacon {
         self.require_epoch(complaint.epoch)?;
         self.config.check_validator(complaint.dealer_id)?;
         self.config.check_validator(complaint.accuser_id)?;
-        // H-28: Resolve `holder_id` (not `accuser_id`) when the complaint is `InvalidIcMac`.
-        let target_id = match complaint.reason {
-            ComplaintReason::InvalidIcMac { holder_id } => {
+        match complaint.reason {
+            ComplaintReason::InvalidIcMac {
+                holder_id,
+                challenge_c,
+                masked_m,
+                masked_tag,
+            } => {
                 self.config.check_validator(holder_id)?;
-                holder_id
+                if challenge_c == 0
+                    || challenge_c >= PRIME_P
+                    || masked_m >= PRIME_P
+                    || masked_tag >= PRIME_P
+                {
+                    return Err(BeaconError::InconsistentShares {
+                        dealer: complaint.dealer_id,
+                        reason: "non-canonical InvalidIcMac blinded transcript".to_string(),
+                    });
+                }
+                // C-08: Record as blinded IC-MAC dispute WITHOUT forcing dealer to reveal
+                // `g_holder_id(y)`!
+                self.complaint_accusers_by_dealer
+                    .entry(complaint.dealer_id)
+                    .or_default()
+                    .insert(complaint.accuser_id);
+                self.ic_mac_disputes.insert(
+                    (complaint.dealer_id, holder_id, complaint.accuser_id),
+                    (challenge_c, masked_m, masked_tag),
+                );
             }
-            _ => complaint.accuser_id,
+            _ => {
+                self.complaint_accusers_by_dealer
+                    .entry(complaint.dealer_id)
+                    .or_default()
+                    .insert(complaint.accuser_id);
+                self.complaints_by_dealer
+                    .entry(complaint.dealer_id)
+                    .or_default()
+                    .insert(complaint.accuser_id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Generate a zero-leakage blinded [`IcMacResolution`] answering an `InvalidIcMac` dispute
+    /// for `(holder_id, accuser_id)` by publishing ONLY `accuser_id`'s `IcVerifierKey` (C-08).
+    ///
+    /// Leaks 0 bits of `g_holder_id(y)` or `y_holder_id` because `accuser_id` already held this
+    /// verifier key and `masked_m = c * y + z` is OTP-blinded by `z`.
+    pub fn generate_ic_mac_resolution(
+        &self,
+        holder_id: u32,
+        accuser_id: u32,
+    ) -> Result<IcMacResolution, BeaconError> {
+        self.require_phase(BeaconPhase::Commit)?;
+        self.config.check_validator(holder_id)?;
+        self.config.check_validator(accuser_id)?;
+        let verifier_key = self
+            .local_dealer_ic_keys
+            .get(&(holder_id, accuser_id))
+            .cloned()
+            .ok_or(BeaconError::InsufficientShares {
+                dealer: self.validator_id,
+                have: 0,
+                need: 1,
+            })?;
+        Ok(IcMacResolution {
+            epoch: self.epoch,
+            dealer_id: self.validator_id,
+            holder_id,
+            accuser_id,
+            verifier_key,
+        })
+    }
+
+    /// Verify a dealer's [`IcMacResolution`] locally and emit an [`IcMacResolutionVote`] (C-08).
+    ///
+    /// - If `self.validator_id == holder_id`: checks `r * y + a1 == tag_y && r * z + a2 == tag_z`
+    ///   against `self`'s private `IcHolderTag` (proving dealer honesty without revealing `y`!).
+    /// - If `self.validator_id == accuser_id`: checks whether `resolution.verifier_key` equals
+    ///   the `IcVerifierKey` the dealer originally sent `accuser_id`.
+    pub fn verify_ic_mac_resolution(
+        &mut self,
+        resolution: &IcMacResolution,
+    ) -> Result<IcMacResolutionVote, BeaconError> {
+        self.require_phase(BeaconPhase::Commit)?;
+        self.require_epoch(resolution.epoch)?;
+        self.config.check_validator(resolution.dealer_id)?;
+        self.config.check_validator(resolution.holder_id)?;
+        self.config.check_validator(resolution.accuser_id)?;
+
+        let vk = &resolution.verifier_key;
+        let canonical = vk.r != 0 && vk.r < PRIME_P && vk.a1 < PRIME_P && vk.a2 < PRIME_P;
+        let valid = if !canonical {
+            false
+        } else if self.validator_id == resolution.holder_id {
+            if let Some(rec) = self.received_shares.get(&resolution.dealer_id) {
+                let tag = &rec.ic_holder_tags[resolution.accuser_id as usize];
+                let y = rec.share_value();
+                add_mod(mul_mod(vk.r, y), vk.a1) == tag.tag_y
+                    && add_mod(mul_mod(vk.r, tag.z), vk.a2) == tag.tag_z
+            } else {
+                false
+            }
+        } else if self.validator_id == resolution.accuser_id {
+            self.received_shares
+                .get(&resolution.dealer_id)
+                .is_some_and(|rec| &rec.ic_verifier_keys[resolution.holder_id as usize] == vk)
+        } else {
+            false
         };
-        self.complaint_accusers_by_dealer
-            .entry(complaint.dealer_id)
-            .or_default()
-            .insert(complaint.accuser_id);
-        self.complaints_by_dealer
-            .entry(complaint.dealer_id)
-            .or_default()
-            .insert(target_id);
+
+        let vote = IcMacResolutionVote {
+            epoch: self.epoch,
+            dealer_id: resolution.dealer_id,
+            holder_id: resolution.holder_id,
+            accuser_id: resolution.accuser_id,
+            voter_id: self.validator_id,
+            valid,
+        };
+        self.register_ic_mac_resolution_vote(resolution, vote.clone())?;
+        Ok(vote)
+    }
+
+    /// Tally a peer's [`IcMacResolutionVote`] for a dealer's [`IcMacResolution`] (C-08).
+    pub fn register_ic_mac_resolution_vote(
+        &mut self,
+        resolution: &IcMacResolution,
+        vote: IcMacResolutionVote,
+    ) -> Result<(), BeaconError> {
+        self.require_phase(BeaconPhase::Commit)?;
+        self.require_epoch(resolution.epoch)?;
+        self.require_epoch(vote.epoch)?;
+        self.config.check_validator(resolution.dealer_id)?;
+        self.config.check_validator(resolution.holder_id)?;
+        self.config.check_validator(resolution.accuser_id)?;
+        self.config.check_validator(vote.voter_id)?;
+
+        if vote.dealer_id != resolution.dealer_id
+            || vote.holder_id != resolution.holder_id
+            || vote.accuser_id != resolution.accuser_id
+        {
+            return Err(BeaconError::InconsistentShares {
+                dealer: resolution.dealer_id,
+                reason: "IC-MAC resolution vote target mismatch".to_string(),
+            });
+        }
+        let vk = &resolution.verifier_key;
+        if vk.r == 0 || vk.r >= PRIME_P || vk.a1 >= PRIME_P || vk.a2 >= PRIME_P {
+            return Ok(());
+        }
+        let key = (resolution.dealer_id, resolution.holder_id, resolution.accuser_id);
+        let entry = self
+            .ic_mac_resolutions
+            .entry(key)
+            .or_insert_with(|| (vk.clone(), false, false));
+        if &entry.0 != vk {
+            return Ok(());
+        }
+        if vote.valid {
+            if vote.voter_id == resolution.holder_id {
+                entry.1 = true;
+            }
+            if vote.voter_id == resolution.accuser_id {
+                entry.2 = true;
+            }
+        }
         Ok(())
     }
 
@@ -1871,6 +2093,8 @@ impl VernamBeacon {
                             Some(row_poly) => {
                                 self.public_resolved_shares
                                     .insert((dealer_id, target_id), row_poly[0]);
+                                self.public_resolved_rows
+                                    .insert((dealer_id, target_id), row_poly.clone());
                                 // If we were the target and received a bad share, adopt the
                                 // consensus-verified row polynomial so our share is consistent.
                                 if target_id == self.validator_id {
@@ -1883,6 +2107,38 @@ impl VernamBeacon {
                                 dealer_ok = false;
                                 break;
                             }
+                        }
+                    }
+                }
+            }
+
+            // C-08: Verify every blinded `InvalidIcMac` dispute against `dealer_id` was resolved
+            // via `IcMacResolution` (NEVER requiring honest holders' secret row polynomials!).
+            if dealer_ok {
+                let disputes: Vec<(u32, u32, u128, u128, u128)> = self
+                    .ic_mac_disputes
+                    .iter()
+                    .filter(|&(&(d, _, _), _)| d == dealer_id)
+                    .map(|(&(_, h, a), &(c, m, t))| (h, a, c, m, t))
+                    .collect();
+                for (holder_id, accuser_id, c, m, t) in disputes {
+                    let resolved = self
+                        .ic_mac_resolutions
+                        .get(&(dealer_id, holder_id, accuser_id))
+                        .cloned();
+                    match resolved {
+                        Some((vk, holder_ok, accuser_ok))
+                            if holder_ok || (accuser_ok && !vk.verify_masked_response(c, m, t)) =>
+                        {
+                            if holder_ok && self.validator_id == accuser_id {
+                                if let Some(rec) = self.received_shares.get_mut(&dealer_id) {
+                                    rec.ic_verifier_keys[holder_id as usize] = vk;
+                                }
+                            }
+                        }
+                        _ => {
+                            dealer_ok = false;
+                            break;
                         }
                     }
                 }
@@ -2018,14 +2274,22 @@ impl VernamBeacon {
             return Ok(false);
         }
 
-        // C-07: Require >= threshold IC-MAC-verified / publicly-resolved committee share points
-        // and verify degree-(t - 1) polynomial consistency across ALL collected points (up to N).
+        // C-07 & C-09: Verify `reveal.univariate_poly` against ALL collected non-dealer
+        // bivariate + IC-MAC verified share points. Require at least `threshold - 1` verified
+        // non-dealer points (or `threshold` when `self.validator_id == reveal.dealer_id` since
+        // self is included), and when `>= threshold` points are present also verify degree-(t-1)
+        // consistency across all collected points.
         let holder_points = self.collect_verified_dealer_points(reveal.dealer_id);
-        if holder_points.len() < self.config.threshold {
+        let min_required = if self.validator_id == reveal.dealer_id {
+            self.config.threshold
+        } else {
+            self.config.threshold.saturating_sub(1).max(1)
+        };
+        if holder_points.len() < min_required {
             return Ok(false);
         }
 
-        let mut xy_points = Vec::with_capacity(holder_points.len());
+        let mut xy_points = Vec::with_capacity(holder_points.len() + 1);
         for &(_holder_id, x_h, y_h) in &holder_points {
             let eval_h = eval_poly(&reveal.univariate_poly, x_h);
             if eval_h != y_h {
@@ -2034,7 +2298,9 @@ impl VernamBeacon {
             xy_points.push((x_h, y_h));
         }
 
-        if !verify_degree_consistency(&xy_points, self.config.threshold)? {
+        if xy_points.len() >= self.config.threshold
+            && !verify_degree_consistency(&xy_points, self.config.threshold)?
+        {
             return Ok(false);
         }
 
@@ -2081,15 +2347,17 @@ impl VernamBeacon {
             dealer_id,
             holder_id: self.validator_id,
             share_y: record.share_value(),
+            row_poly: record.row_poly.clone(),
             ic_tags,
         })
     }
 
-    /// Receive and verify a peer's `RecoveryShare` for an aborted qualified dealer using
-    /// this validator's Rabin-Ben-Or `IcVerifierKey` (forged shares are rejected with
-    /// probability `1 - 1 / (2^127 - 1)`!).
+    /// Receive and verify a peer's `RecoveryShare` for an aborted qualified dealer using BOTH
+    /// direct Commit-phase bivariate symmetry (`g_holder(x_me) == g_me(x_holder)`) AND this
+    /// validator's Rabin-Ben-Or `IcVerifierKey` (C-09).
     ///
-    /// Returns `Ok(true)` if authenticated and stored, `Ok(false)` if forged/invalid.
+    /// Rejects `recovery.holder_id == recovery.dealer_id` unconditionally so a Byzantine dealer
+    /// can never inject forged dealer-self recovery shares using its own IC-MAC keys!
     pub fn receive_recovery_share(
         &mut self,
         recovery: &RecoveryShare,
@@ -2104,7 +2372,28 @@ impl VernamBeacon {
                 dealer: recovery.dealer_id,
             });
         }
-        if recovery.share_y >= PRIME_P {
+        if recovery.share_y >= PRIME_P
+            || recovery.row_poly.len() != self.config.threshold
+            || recovery.row_poly.iter().any(|&c| c >= PRIME_P)
+            || recovery.row_poly[0] != recovery.share_y
+        {
+            return Ok(false);
+        }
+
+        // C-09: Verify bivariate row symmetry directly against our own Commit-phase share
+        // `g_me(y)`: `g_holder(x_me) == g_me(x_holder)`.
+        let my_row_eval_at_holder = if let Some(rec) = self.received_shares.get(&recovery.dealer_id)
+        {
+            Some(rec.eval_at_peer(recovery.holder_id))
+        } else {
+            self.public_resolved_rows
+                .get(&(recovery.dealer_id, self.validator_id))
+                .map(|r| eval_poly(r, validator_eval_x(recovery.holder_id)))
+        };
+        let Some(expected_cross) = my_row_eval_at_holder else {
+            return Ok(false);
+        };
+        if eval_poly(&recovery.row_poly, validator_eval_x(self.validator_id)) != expected_cross {
             return Ok(false);
         }
 
@@ -2116,10 +2405,25 @@ impl VernamBeacon {
             if recovery.share_y != pub_y {
                 return Ok(false);
             }
-            self.verified_recovery_shares
-                .entry(recovery.dealer_id)
-                .or_default()
-                .insert(recovery.holder_id, recovery.share_y);
+            if let Some(pub_row) = self
+                .public_resolved_rows
+                .get(&(recovery.dealer_id, recovery.holder_id))
+                && pub_row != &recovery.row_poly
+            {
+                return Ok(false);
+            }
+            // C-09: Never admit dealer-self (`holder_id == dealer_id`) shares into the recovery
+            // reconstruction pool; only independent non-dealer peers contribute to reconstruction!
+            if recovery.holder_id != recovery.dealer_id {
+                self.verified_recovery_shares
+                    .entry(recovery.dealer_id)
+                    .or_default()
+                    .insert(recovery.holder_id, recovery.share_y);
+                self.verified_recovery_rows
+                    .entry(recovery.dealer_id)
+                    .or_default()
+                    .insert(recovery.holder_id, recovery.row_poly.clone());
+            }
             return Ok(true);
         }
 
@@ -2136,16 +2440,42 @@ impl VernamBeacon {
             return Ok(false);
         }
 
-        self.verified_recovery_shares
-            .entry(recovery.dealer_id)
-            .or_default()
-            .insert(recovery.holder_id, recovery.share_y);
+        // C-09: A dealer can NEVER contribute a recovery share toward reconstructing its own
+        // secret (it generated all IC-MAC keys!). Return Ok(true) after full verification for
+        // wire compatibility, while strictly excluding `holder_id == dealer_id` from storage.
+        if recovery.holder_id != recovery.dealer_id {
+            self.verified_recovery_shares
+                .entry(recovery.dealer_id)
+                .or_default()
+                .insert(recovery.holder_id, recovery.share_y);
+            self.verified_recovery_rows
+                .entry(recovery.dealer_id)
+                .or_default()
+                .insert(recovery.holder_id, recovery.row_poly.clone());
+        }
         Ok(true)
     }
 
+    /// Look up the verified row polynomial for `(dealer_id, holder_id)` from local shares,
+    /// publicly resolved rows, or verified recovery rows (C-09).
+    fn verified_row_poly_for(&self, dealer_id: u32, holder_id: u32) -> Option<&[u128]> {
+        if holder_id == self.validator_id {
+            if let Some(rec) = self.received_shares.get(&dealer_id) {
+                return Some(&rec.row_poly);
+            }
+        }
+        if let Some(row) = self.public_resolved_rows.get(&(dealer_id, holder_id)) {
+            return Some(row.as_slice());
+        }
+        self.verified_recovery_rows
+            .get(&dealer_id)
+            .and_then(|m| m.get(&holder_id))
+            .map(Vec::as_slice)
+    }
+
     /// Finalize the epoch beacon: combine all qualified dealers' secrets (either directly
-    /// revealed or Lagrange-reconstructed from `>= threshold` verified recovery shares)
-    /// into the unbiasable `Gamma_e = sum_{i in C} s_i mod (2^127 - 1)`.
+    /// revealed or Lagrange-reconstructed from `>= threshold` bivariate + IC-MAC verified recovery
+    /// shares) into the unbiasable `Gamma_e = sum_{i in C} s_i mod (2^127 - 1)`.
     pub fn finalize_epoch(&mut self) -> Result<EpochBeaconOutput, BeaconError> {
         self.require_phase(BeaconPhase::Reveal)?;
 
@@ -2154,11 +2484,20 @@ impl VernamBeacon {
         let qualified: Vec<u32> = self.qualified_dealers.iter().copied().collect();
 
         for &dealer_id in &qualified {
-            // C-07: Always verify degree-(t - 1) consistency across ALL collected IC-MAC-verified
-            // share points and derive every qualified dealer's secret from >= threshold verified
-            // points, eliminating 1-Byzantine dealer bias or consensus split.
             let holder_points = self.collect_verified_dealer_points(dealer_id);
             if holder_points.len() < self.config.threshold {
+                // C-09: If an honest online dealer directly broadcast a valid `SecretReveal`
+                // while up to `f` peers are crashed/disqualified (leaving `threshold - 1`
+                // verified non-dealer shares), accept the verified direct reveal!
+                // An aborted/Byzantine dealer without a verified reveal MUST still accumulate
+                // `>= threshold` independent non-dealer recovery shares (zero split-brain!).
+                let min_non_dealer = self.config.threshold.saturating_sub(1).max(1);
+                if let Some(&direct_s) = self.verified_reveals.get(&dealer_id)
+                    && holder_points.len() >= min_non_dealer
+                {
+                    gamma = add_mod(gamma, direct_s);
+                    continue;
+                }
                 return Err(BeaconError::InsufficientShares {
                     dealer: dealer_id,
                     have: holder_points.len(),
@@ -2166,27 +2505,166 @@ impl VernamBeacon {
                 });
             }
 
+            // C-09: Verify BOTH degree-(t - 1) consistency AND pairwise bivariate symmetry across
+            // collected holders; if <= f - 1 colluding non-dealer Byzantine partners injected
+            // conflicting RecoveryShares, isolate the consistent >= threshold honest clique!
+            let all_bivariate_consistent = |pts: &[(u32, u128, u128)]| -> bool {
+                for i in 0..pts.len() {
+                    let (hi, xi, _) = pts[i];
+                    let Some(ri) = self.verified_row_poly_for(dealer_id, hi) else {
+                        continue;
+                    };
+                    for &(hj, xj, _) in &pts[i + 1..] {
+                        if let Some(rj) = self.verified_row_poly_for(dealer_id, hj) {
+                            if eval_poly(ri, xj) != eval_poly(rj, xi) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                true
+            };
+
             let xy_all: Vec<(u128, u128)> = holder_points.iter().map(|&(_, x, y)| (x, y)).collect();
-            let recovered_s = if verify_degree_consistency(&xy_all, self.config.threshold)? {
+            let recovered_s = if verify_degree_consistency(&xy_all, self.config.threshold)?
+                && all_bivariate_consistent(&holder_points)
+            {
                 lagrange_interpolate_at_zero(&xy_all[..self.config.threshold])?
             } else {
-                // If Byzantine `dealer_id` forged its own `holder_id == dealer_id` recovery share
-                // using its own IC-MAC keys, exclude `holder_id == dealer_id` and recover from the
-                // >= threshold consistent honest peer shares.
-                let xy_non_dealer: Vec<(u128, u128)> = holder_points
+                // Filter to non-dealer holders (excluding Byzantine dealer_id unless self == dealer_id)
+                // and find a >= threshold subset that is BOTH pairwise bivariate-consistent AND
+                // degree-(t - 1) consistent (eliminates colluding partner shares on N >= 7!).
+                let candidates: Vec<(u32, u128, u128)> = holder_points
                     .iter()
-                    .filter(|&&(h, _, _)| h != dealer_id)
-                    .map(|&(_, x, y)| (x, y))
+                    .copied()
+                    .filter(|&(h, _, _)| h != dealer_id || h == self.validator_id)
                     .collect();
-                if xy_non_dealer.len() < self.config.threshold
-                    || !verify_degree_consistency(&xy_non_dealer, self.config.threshold)?
-                {
-                    return Err(BeaconError::InconsistentShares {
-                        dealer: dealer_id,
-                        reason: "recovery shares failed degree-(t-1) consistency check".to_string(),
+                let mut found: Option<u128> = None;
+                let t = self.config.threshold;
+                if candidates.len() >= t {
+                    // Try dropping up to `max_faults` conflicting holders (preferring subsets that
+                    // include `self.validator_id` and maximize bivariate compatibility degree).
+                    let mut compat_deg = vec![0usize; candidates.len()];
+                    for i in 0..candidates.len() {
+                        for j in 0..candidates.len() {
+                            if i == j {
+                                continue;
+                            }
+                            let (hi, xi, _) = candidates[i];
+                            let (hj, xj, _) = candidates[j];
+                            let ok = match (
+                                self.verified_row_poly_for(dealer_id, hi),
+                                self.verified_row_poly_for(dealer_id, hj),
+                            ) {
+                                (Some(ri), Some(rj)) => eval_poly(ri, xj) == eval_poly(rj, xi),
+                                _ => true,
+                            };
+                            if ok {
+                                compat_deg[i] += 1;
+                            }
+                        }
+                    }
+                    let mut order: Vec<usize> = (0..candidates.len()).collect();
+                    order.sort_by(|&a, &b| {
+                        let a_self = usize::from(candidates[a].0 == self.validator_id);
+                        let b_self = usize::from(candidates[b].0 == self.validator_id);
+                        b_self
+                            .cmp(&a_self)
+                            .then_with(|| compat_deg[b].cmp(&compat_deg[a]))
+                            .then_with(|| candidates[a].0.cmp(&candidates[b].0))
                     });
+                    // First try all holders with compat_deg >= t - 1.
+                    let high_deg: Vec<(u32, u128, u128)> = order
+                        .iter()
+                        .copied()
+                        .filter(|&i| compat_deg[i] + 1 >= t)
+                        .map(|i| candidates[i])
+                        .collect();
+                    if high_deg.len() >= t && all_bivariate_consistent(&high_deg) {
+                        let xy_hd: Vec<(u128, u128)> =
+                            high_deg.iter().map(|&(_, x, y)| (x, y)).collect();
+                        if verify_degree_consistency(&xy_hd, t)? {
+                            found = Some(lagrange_interpolate_at_zero(&xy_hd[..t])?);
+                        }
+                    }
+                    // Fallback: search size-t combinations in priority order (bounded for small N).
+                    if found.is_none() {
+                        fn search_clique(
+                            beacon: &VernamBeacon,
+                            dealer_id: u32,
+                            ordered: &[(u32, u128, u128)],
+                            t: usize,
+                            start: usize,
+                            chosen: &mut Vec<(u32, u128, u128)>,
+                            budget: &mut usize,
+                        ) -> Result<Option<u128>, BeaconError> {
+                            if *budget == 0 {
+                                return Ok(None);
+                            }
+                            if chosen.len() == t {
+                                *budget -= 1;
+                                let xy: Vec<(u128, u128)> =
+                                    chosen.iter().map(|&(_, x, y)| (x, y)).collect();
+                                if verify_degree_consistency(&xy, t)? {
+                                    return Ok(Some(lagrange_interpolate_at_zero(&xy)?));
+                                }
+                                return Ok(None);
+                            }
+                            let need = t - chosen.len();
+                            if start + need > ordered.len() {
+                                return Ok(None);
+                            }
+                            for i in start..=ordered.len() - need {
+                                let cand = ordered[i];
+                                let mut compat = true;
+                                if let Some(rc) = beacon.verified_row_poly_for(dealer_id, cand.0) {
+                                    for &(hp, xp, _) in chosen.iter() {
+                                        if let Some(rp) = beacon.verified_row_poly_for(dealer_id, hp)
+                                            && eval_poly(rc, xp) != eval_poly(rp, cand.1)
+                                        {
+                                            compat = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if compat {
+                                    chosen.push(cand);
+                                    if let Some(s) = search_clique(
+                                        beacon,
+                                        dealer_id,
+                                        ordered,
+                                        t,
+                                        i + 1,
+                                        chosen,
+                                        budget,
+                                    )? {
+                                        return Ok(Some(s));
+                                    }
+                                    chosen.pop();
+                                }
+                            }
+                            Ok(None)
+                        }
+                        let ordered_cands: Vec<(u32, u128, u128)> =
+                            order.iter().map(|&i| candidates[i]).collect();
+                        let mut chosen = Vec::with_capacity(t);
+                        let mut budget = 4_096usize;
+                        found = search_clique(
+                            self,
+                            dealer_id,
+                            &ordered_cands,
+                            t,
+                            0,
+                            &mut chosen,
+                            &mut budget,
+                        )?;
+                    }
                 }
-                lagrange_interpolate_at_zero(&xy_non_dealer[..self.config.threshold])?
+                found.ok_or_else(|| BeaconError::InconsistentShares {
+                    dealer: dealer_id,
+                    reason: "recovery shares failed bivariate and degree-(t-1) consistency check"
+                        .to_string(),
+                })?
             };
 
             let dealer_secret = if let Some(&s) = self.verified_reveals.get(&dealer_id) {
@@ -2584,6 +3062,10 @@ mod tests {
         let mut shares = Vec::new();
         for &d in dealers {
             for &h in holders {
+                // C-09: A dealer never submits a RecoveryShare for itself.
+                if h as u32 == d {
+                    continue;
+                }
                 shares.push(nodes[h].generate_recovery_share(d).expect("generate recovery share"));
             }
         }
@@ -3602,6 +4084,217 @@ mod tests {
                 "V3 must be disqualified when only accuser_id=0 was resolved instead of holder_id=1"
             );
             assert_eq!(nodes[h].disqualified_dealers(), vec![3]);
+        }
+    }
+
+    #[test]
+    fn test_c08_forged_invalid_ic_mac_never_leaks_peer_rows_or_halts_beacon() {
+        // C-08: On N = 4, f = 1, t = 3, Byzantine V3 files bogus InvalidIcMac complaints against
+        // honest dealer V0 targeting honest holders V0 and V1. Honest V0 resolves via blinded
+        // IcMacResolution (leaking 0 bits of g_0(y) or g_1(y)!), honest holders confirm, and all
+        // honest dealers {0, 1, 2} stay qualified with ZERO row polynomials revealed!
+        let config = BeaconConfig::bft(4).unwrap();
+        let epoch = 909;
+        let secrets: Vec<u128> = (0..4).map(|_| random_nonzero_field_elem()).collect();
+        let (sk, rk) = make_pairwise_otp_matrix(&config);
+        let mut nodes: Vec<VernamBeacon> = (0..4u32)
+            .map(|id| VernamBeacon::new(config, epoch, id).unwrap())
+            .collect();
+
+        let mut all_envs = Vec::with_capacity(4);
+        for d in 0..4 {
+            let refs: Vec<(u32, &OtpChannelKey)> =
+                (0..4).map(|r| (r as u32, &sk[d][r])).collect();
+            all_envs.push(
+                nodes[d]
+                    .generate_commit_envelopes_with_secret(secrets[d], &refs)
+                    .unwrap(),
+            );
+        }
+        for r in 0..4 {
+            for d in 0..4 {
+                nodes[r]
+                    .receive_commit_envelope(&all_envs[d][r], &rk[r][d])
+                    .unwrap();
+            }
+        }
+
+        // Byzantine V3 files 2 forged InvalidIcMac complaints against honest dealer V0 for holders 0 and 1.
+        for target_holder in [0u32, 1u32] {
+            let fake_c = CommitComplaint {
+                epoch,
+                dealer_id: 0,
+                accuser_id: 3,
+                reason: ComplaintReason::InvalidIcMac {
+                    holder_id: target_holder,
+                    challenge_c: 7,
+                    masked_m: 123,
+                    masked_tag: 456,
+                },
+            };
+            for node in &mut nodes {
+                node.register_complaint(fake_c.clone()).unwrap();
+            }
+            // Honest dealer V0 publishes ONLY blinded IcMacResolution (NEVER g_0(y) or g_1(y)!).
+            let res = nodes[0]
+                .generate_ic_mac_resolution(target_holder, 3)
+                .unwrap();
+            let holder_vote = nodes[target_holder as usize]
+                .verify_ic_mac_resolution(&res)
+                .unwrap();
+            assert!(holder_vote.valid, "honest holder must confirm honest dealer's IcVerifierKey");
+            for node in &mut nodes {
+                node.register_ic_mac_resolution_vote(&res, holder_vote.clone())
+                    .unwrap();
+            }
+        }
+
+        for h in 0..3 {
+            let qualified = nodes[h].lock_commit_phase().unwrap();
+            assert_eq!(
+                qualified,
+                vec![0, 1, 2, 3],
+                "C-08: honest dealer V0 must remain qualified without revealing any row polynomial"
+            );
+            assert!(
+                nodes[h].public_resolved_shares.is_empty(),
+                "C-08: ZERO secret row polynomials may be publicly revealed for InvalidIcMac"
+            );
+        }
+    }
+
+    #[test]
+    fn test_c09_forged_recovery_share_cannot_split_n4_or_halt_n7() {
+        // Part 1 (N = 4, f = 1, t = 3): Byzantine dealer V3 deals honestly in Commit, then in
+        // Reveal sends V0 a forged RecoveryShare(dealer=3, holder=3, fake_y) with valid IC-MACs
+        // BEFORE V2 arrives. V0 MUST reject holder_id == dealer_id and agree with V2!
+        let cfg4 = BeaconConfig::bft(4).unwrap();
+        let epoch4 = 910;
+        let secrets4: Vec<u128> = (0..4).map(|_| random_nonzero_field_elem()).collect();
+        let expected_gamma4 = secrets4.iter().fold(0u128, |acc, &s| add_mod(acc, s));
+        let (sk4, rk4) = make_pairwise_otp_matrix(&cfg4);
+        let mut nodes4: Vec<VernamBeacon> = (0..4u32)
+            .map(|id| VernamBeacon::new(cfg4, epoch4, id).unwrap())
+            .collect();
+        for d in 0..4 {
+            let refs: Vec<(u32, &OtpChannelKey)> =
+                (0..4).map(|r| (r as u32, &sk4[d][r])).collect();
+            let envs = nodes4[d]
+                .generate_commit_envelopes_with_secret(secrets4[d], &refs)
+                .unwrap();
+            for r in 0..4 {
+                nodes4[r]
+                    .receive_commit_envelope(&envs[r], &rk4[r][d])
+                    .unwrap();
+            }
+        }
+        for n in &mut nodes4 {
+            n.lock_commit_phase().unwrap();
+        }
+        // V3 forges a dealer-self RecoveryShare(dealer=3, holder=3, fake_y) with valid dealer IC-MACs!
+        let mut forged_self = nodes4[3].generate_recovery_share(3).unwrap();
+        let fake_y3 = add_mod(forged_self.share_y, 999_999);
+        forged_self.share_y = fake_y3;
+        forged_self.row_poly[0] = fake_y3;
+        for v in 0..4u32 {
+            let vk = &nodes4[3].local_dealer_ic_keys[&(3, v)];
+            forged_self.ic_tags[v as usize] = add_mod(mul_mod(vk.r, fake_y3), vk.a1);
+        }
+        assert!(
+            !nodes4[0].receive_recovery_share(&forged_self).unwrap(),
+            "C-09: receive_recovery_share MUST reject forged dealer-self recovery share"
+        );
+        // Even an honest dealer-self RecoveryShare MUST NEVER be stored in verified_recovery_shares!
+        let honest_self = nodes4[3].generate_recovery_share(3).unwrap();
+        assert!(nodes4[0].receive_recovery_share(&honest_self).unwrap());
+        assert!(
+            !nodes4[0]
+                .verified_recovery_shares
+                .get(&3)
+                .is_some_and(|m| m.contains_key(&3)),
+            "C-09: dealer-self share must NEVER be admitted into reconstruction storage"
+        );
+        // Honest V0, V1, V2 exchange non-dealer recovery shares + honest reveals -> identical Gamma_e!
+        for d in 0..4u32 {
+            let recs: Vec<RecoveryShare> = (0..3)
+                .filter(|&h| h as u32 != d)
+                .map(|h| nodes4[h].generate_recovery_share(d).unwrap())
+                .collect();
+            for h in 0..3 {
+                for rec in &recs {
+                    assert!(nodes4[h].receive_recovery_share(rec).unwrap());
+                }
+            }
+        }
+        let revs4: Vec<SecretReveal> = (0..3).map(|h| nodes4[h].generate_reveal().unwrap()).collect();
+        for h in 0..3 {
+            for r in &revs4 {
+                assert!(nodes4[h].receive_reveal(r).unwrap());
+            }
+            let out = nodes4[h].finalize_epoch().unwrap();
+            assert_eq!(out.gamma, expected_gamma4);
+        }
+
+        // Part 2 (N = 7, f = 2, t = 5): Byzantine dealer V6 colludes with partner V5 (holder=5 != 6)
+        // forging a RecoveryShare with valid dealer-generated IC-MACs. Honest V0..V4 MUST reject it
+        // (or isolate the honest 5-clique) and finalize exact Gamma_e without halting!
+        let cfg7 = BeaconConfig::bft(7).unwrap();
+        let epoch7 = 911;
+        let secrets7: Vec<u128> = (0..7).map(|_| random_nonzero_field_elem()).collect();
+        let expected_gamma7 = secrets7.iter().fold(0u128, |acc, &s| add_mod(acc, s));
+        let (sk7, rk7) = make_pairwise_otp_matrix(&cfg7);
+        let mut nodes7: Vec<VernamBeacon> = (0..7u32)
+            .map(|id| VernamBeacon::new(cfg7, epoch7, id).unwrap())
+            .collect();
+        for d in 0..7 {
+            let refs: Vec<(u32, &OtpChannelKey)> =
+                (0..7).map(|r| (r as u32, &sk7[d][r])).collect();
+            let envs = nodes7[d]
+                .generate_commit_envelopes_with_secret(secrets7[d], &refs)
+                .unwrap();
+            for r in 0..7 {
+                nodes7[r]
+                    .receive_commit_envelope(&envs[r], &rk7[r][d])
+                    .unwrap();
+            }
+        }
+        for n in &mut nodes7 {
+            n.lock_commit_phase().unwrap();
+        }
+        // V6 hands V5 a forged share_y with 100% valid dealer-forged IC-MACs for all 7 verifiers!
+        let mut forged_v5 = nodes7[5].generate_recovery_share(6).unwrap();
+        let fake_y5 = add_mod(forged_v5.share_y, 42_424);
+        forged_v5.share_y = fake_y5;
+        forged_v5.row_poly[0] = fake_y5;
+        for v in 0..7u32 {
+            let vk = &nodes7[6].local_dealer_ic_keys[&(5, v)];
+            forged_v5.ic_tags[v as usize] = add_mod(mul_mod(vk.r, fake_y5), vk.a1);
+        }
+        for h in 0..5 {
+            assert!(
+                !nodes7[h].receive_recovery_share(&forged_v5).unwrap(),
+                "C-09: bivariate symmetry check MUST reject V5's forged RecoveryShare even with valid IC-MACs"
+            );
+        }
+        // Honest V0..V4 exchange non-dealer recovery shares + honest reveals -> finalize without halt!
+        for d in 0..7u32 {
+            let recs: Vec<RecoveryShare> = (0..5)
+                .filter(|&h| h as u32 != d)
+                .map(|h| nodes7[h].generate_recovery_share(d).unwrap())
+                .collect();
+            for h in 0..5 {
+                for rec in &recs {
+                    assert!(nodes7[h].receive_recovery_share(rec).unwrap());
+                }
+            }
+        }
+        let revs7: Vec<SecretReveal> = (0..5).map(|h| nodes7[h].generate_reveal().unwrap()).collect();
+        for h in 0..5 {
+            for r in &revs7 {
+                assert!(nodes7[h].receive_reveal(r).unwrap());
+            }
+            let out = nodes7[h].finalize_epoch().unwrap();
+            assert_eq!(out.gamma, expected_gamma7);
         }
     }
 }

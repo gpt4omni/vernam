@@ -1111,13 +1111,30 @@ pub fn verify_committee_shares(
     // Any honest subset of size `threshold` agrees on all remaining honest shares (inliers > threshold).
     let mut suspected_validators = Vec::new();
     if checked_points >= 2 {
-        let combos = generate_combinations(shares.len(), threshold, 2048);
+        let n = shares.len();
+        // H-10: Never starve index 0 (e.g. N=16, t=11 where C(15,10)=3003 > 2048)!
+        // First probe cyclic single-exclusion windows (localizes any 1-error in <= N steps),
+        // then test all combinations up to a generous cap (covers 100% of C(16,11)=4368),
+        // early-stopping once a unique majority-inlier polynomial `k > (N + t - 1) / 2` is found.
+        let mut candidate_combos: Vec<Vec<usize>> = Vec::new();
+        for skip in 0..n {
+            let mut w = Vec::with_capacity(threshold);
+            for offset in 1..=threshold {
+                w.push((skip + offset) % n);
+            }
+            w.sort_unstable();
+            candidate_combos.push(w);
+        }
+        let lex_combos = generate_combinations(n, threshold, 8_192);
+        candidate_combos.extend(lex_combos);
+
+        let unique_inlier_floor = (n + threshold - 1) / 2;
         let mut best_inlier_count = 0usize;
         let mut best_inlier_sets: BTreeSet<Vec<ValidatorId>> = BTreeSet::new();
 
-        for combo in combos {
+        for combo in candidate_combos {
             let candidate_base: Vec<Share> = combo.iter().map(|&idx| shares[idx].clone()).collect();
-            let mut inliers = Vec::with_capacity(shares.len());
+            let mut inliers = Vec::with_capacity(n);
             for &idx in &combo {
                 inliers.push(shares[idx].x);
             }
@@ -1135,6 +1152,9 @@ pub fn verify_committee_shares(
                 best_inlier_count = inliers.len();
                 best_inlier_sets.clear();
                 best_inlier_sets.insert(inliers);
+                if best_inlier_count > unique_inlier_floor {
+                    break;
+                }
             } else if inliers.len() == best_inlier_count {
                 best_inlier_sets.insert(inliers);
             }
@@ -1402,15 +1422,37 @@ pub fn redistribute_ledger_accounts(
         let shares = &old_ledger[&acct];
         let acct_xs: Vec<ValidatorId> = shares.iter().map(|s| s.x).collect();
         validate_coordinates(&acct_xs)?;
-        // H-26: Verify full-committee degree-(old_t - 1) consistency across ALL shares in
-        // `old_ledger` BEFORE resharing from `old_quorum` so 1 Byzantine validator cannot
-        // silently corrupt reshared balances.
+        // H-10 & H-26: Verify degree-(old_t - 1) consistency BEFORE resharing from `old_quorum`,
+        // while allowing proven non-quorum Byzantine outliers (outside `old_quorum`) to be
+        // filtered out so a single ejected Byzantine share never deadlocks resharing!
         let pre_report = verify_committee_shares(shares, old_quorum.len())?;
         if !pre_report.is_consistent {
-            return Err(DynamicQuorumError::InconsistentShares {
-                failing_checks: pre_report.failing_checks,
-                suspected_validators: pre_report.suspected_validators,
-            });
+            let quorum_set: BTreeSet<ValidatorId> = old_quorum.iter().copied().collect();
+            let outliers_outside_quorum = !pre_report.suspected_validators.is_empty()
+                && pre_report
+                    .suspected_validators
+                    .iter()
+                    .all(|v| !quorum_set.contains(v));
+            if !outliers_outside_quorum {
+                return Err(DynamicQuorumError::InconsistentShares {
+                    failing_checks: pre_report.failing_checks,
+                    suspected_validators: pre_report.suspected_validators,
+                });
+            }
+            let outlier_set: BTreeSet<ValidatorId> =
+                pre_report.suspected_validators.iter().copied().collect();
+            let filtered: Vec<Share> = shares
+                .iter()
+                .filter(|s| !outlier_set.contains(&s.x))
+                .cloned()
+                .collect();
+            let filtered_report = verify_committee_shares(&filtered, old_quorum.len())?;
+            if !filtered_report.is_consistent {
+                return Err(DynamicQuorumError::InconsistentShares {
+                    failing_checks: filtered_report.failing_checks,
+                    suspected_validators: filtered_report.suspected_validators,
+                });
+            }
         }
         for (i, &vid) in old_quorum.iter().enumerate() {
             let found = shares
@@ -2189,8 +2231,9 @@ impl DynamicCommitteeManager {
             missed_epoch_counts.insert(vid, 0);
         }
 
-        let seed = random_nonzero_field_elem();
-        let epoch_beacon = derive_next_epoch_beacon(seed, 0, &committee);
+        // H-10: Derive genesis epoch_beacon deterministically from committee coordinates
+        // (ZERO local OS RNG so every validator starts with the exact same epoch_beacon!).
+        let epoch_beacon = derive_next_epoch_beacon(DOMAIN_EPOCH_BEACON, 0, &committee);
 
         Ok(Self {
             epoch: 0,
@@ -2564,16 +2607,28 @@ impl DynamicCommitteeManager {
         let old_bft = self.bft_params();
         let max_churn = max_churn_per_epoch(old_bft);
         let mut scheduled_ejections = Vec::new();
-        let mut surviving = Vec::new();
+        let mut active_surviving = Vec::new();
 
         for &vid in &self.committee {
             match self.statuses.get(&vid) {
                 Some(ValidatorStatus::ScheduledForEjection { .. }) => {
                     scheduled_ejections.push(vid);
                 }
-                _ => surviving.push(vid),
+                Some(ValidatorStatus::Active) => active_surviving.push(vid),
+                _ => {}
             }
         }
+
+        // H-10: Pick `reshare_quorum` EXCLUSIVELY from `Active` validators BEFORE merging
+        // carried-over `ScheduledForEjection` validators into `surviving`!
+        active_surviving.sort_unstable();
+        if active_surviving.len() < old_bft.threshold {
+            return Err(DynamicQuorumError::InsufficientQuorumForReshare {
+                remaining: active_surviving.len(),
+                required: old_bft.threshold,
+            });
+        }
+        let reshare_quorum = active_surviving[..old_bft.threshold].to_vec();
 
         // H-26: Cap per-epoch executed ejections to `max_churn` while carrying excess
         // `ScheduledForEjection` validators forward in `surviving` (preserving their
@@ -2581,18 +2636,11 @@ impl DynamicCommitteeManager {
         scheduled_ejections.sort_unstable();
         let ejected_validators: Vec<ValidatorId> =
             scheduled_ejections.iter().copied().take(max_churn).collect();
+        let mut surviving = active_surviving;
         if scheduled_ejections.len() > max_churn {
             surviving.extend_from_slice(&scheduled_ejections[max_churn..]);
         }
         surviving.sort_unstable();
-
-        // Preserve resharing liveness: at least `old_bft.threshold` old validators must remain.
-        if surviving.len() < old_bft.threshold {
-            return Err(DynamicQuorumError::InsufficientQuorumForReshare {
-                remaining: surviving.len(),
-                required: old_bft.threshold,
-            });
-        }
 
         let slots_available = self.max_committee_size.saturating_sub(surviving.len());
         let max_candidates = slots_available.min(self.admitted_queue.len());
@@ -2636,8 +2684,6 @@ impl DynamicCommitteeManager {
                 committee_size: new_committee.len(),
             });
         }
-        let reshare_quorum = surviving[..old_bft.threshold].to_vec();
-
         Ok(EpochCommitteePlan {
             from_epoch: self.epoch,
             to_epoch,
@@ -2651,19 +2697,49 @@ impl DynamicCommitteeManager {
         })
     }
 
-    /// Execute the epoch transition atomically:
-    /// 1. Plan the new committee and BFT threshold `(t', N')`.
-    /// 2. Run zero-reconstruction `redistribute_ledger_accounts` from `reshare_quorum` to `new_committee`.
-    /// 3. Finalize ejections, activate newly admitted candidates, advance epoch, and rotate the beacon.
-    pub fn execute_epoch_transition(
+    /// Execute the epoch transition atomically using a consensus-finalized `EpochBeaconOutput::gamma`
+    /// (H-10: zero local OS RNG divergence across validators, and filters ejected/scheduled-for-ejection
+    /// Byzantine shares from `old_ledger` before resharing so 1 Byzantine share never deadlocks!).
+    pub fn execute_epoch_transition_with_beacon(
         &mut self,
         old_ledger: &BTreeMap<AccountId, Vec<Share>>,
+        consensus_beacon_gamma: u128,
     ) -> Result<EpochTransitionReceipt, DynamicQuorumError> {
+        if consensus_beacon_gamma == 0 || consensus_beacon_gamma >= PRIME_P {
+            return Err(DynamicQuorumError::NonCanonicalFieldElement(
+                consensus_beacon_gamma,
+            ));
+        }
         let plan = self.plan_next_epoch_committee()?;
+
+        // H-10: Exclude ScheduledForEjection / Ejected validators (never in `plan.reshare_quorum`)
+        // from the pre-reshare consistency view so 1 corrupted ejected Byzantine share never blocks
+        // its own ejection!
+        let excluded_ejected: BTreeSet<ValidatorId> = self
+            .statuses
+            .iter()
+            .filter_map(|(&vid, st)| match st {
+                ValidatorStatus::ScheduledForEjection { .. } | ValidatorStatus::Ejected { .. } => {
+                    Some(vid)
+                }
+                _ => None,
+            })
+            .collect();
+        let filtered_ledger: BTreeMap<AccountId, Vec<Share>> = old_ledger
+            .iter()
+            .map(|(&acct, shares)| {
+                let kept: Vec<Share> = shares
+                    .iter()
+                    .filter(|s| !excluded_ejected.contains(&s.x))
+                    .cloned()
+                    .collect();
+                (acct, kept)
+            })
+            .collect();
 
         let reshare = redistribute_ledger_accounts(
             plan.to_epoch,
-            old_ledger,
+            &filtered_ledger,
             &plan.reshare_quorum,
             &plan.new_committee,
             plan.new_bft.threshold,
@@ -2697,9 +2773,9 @@ impl DynamicCommitteeManager {
         self.pending_trials.clear();
         self.trial_endorsements.clear();
 
-        let fresh_entropy = random_nonzero_field_elem();
+        // H-10: Deterministic epoch beacon rotation driven strictly by consensus-finalized gamma!
         self.epoch_beacon = derive_next_epoch_beacon(
-            add_mod(self.epoch_beacon, fresh_entropy),
+            add_mod(self.epoch_beacon, consensus_beacon_gamma),
             self.epoch,
             &self.committee,
         );
@@ -2709,6 +2785,21 @@ impl DynamicCommitteeManager {
             reshare,
             new_epoch_beacon: self.epoch_beacon,
         })
+    }
+
+    /// Execute the epoch transition atomically using deterministic state-derived beacon rotation
+    /// (prefer [`Self::execute_epoch_transition_with_beacon`] when a finalized `EpochBeaconOutput`
+    /// is available; never calls local OS RNG so all honest validators stay 100% deterministic, H-10).
+    pub fn execute_epoch_transition(
+        &mut self,
+        old_ledger: &BTreeMap<AccountId, Vec<Share>>,
+    ) -> Result<EpochTransitionReceipt, DynamicQuorumError> {
+        let det_gamma = derive_next_epoch_beacon(
+            self.epoch_beacon,
+            self.epoch.saturating_add(1),
+            &self.committee,
+        );
+        self.execute_epoch_transition_with_beacon(old_ledger, det_gamma)
     }
 
     fn is_active_member(&self, id: ValidatorId) -> bool {
@@ -2934,7 +3025,12 @@ impl PrunedCheckpointLedger {
         }
         initial_committee.sort_unstable();
 
-        let genesis_r = random_nonzero_field_elem();
+        // H-10: Deterministic genesis challenge scalar (ZERO local OS RNG divergence!).
+        let genesis_r = derive_next_epoch_beacon(
+            add_mod(DOMAIN_CHECKPOINT_MAC, blocks_per_epoch as u128),
+            retention_epochs,
+            &initial_committee,
+        );
         let genesis_root = compute_checkpoint_state_root(
             genesis_r,
             0,
@@ -3076,7 +3172,12 @@ impl PrunedCheckpointLedger {
                 .last()
                 .map(|c| c.state_root)
                 .unwrap_or(self.genesis_root);
-            let state_root_r = random_nonzero_field_elem();
+            // H-10: Deterministic checkpoint state_root challenge scalar (ZERO local OS RNG!).
+            let state_root_r = derive_next_epoch_beacon(
+                add_mod(prev_checkpoint_root, end_height as u128),
+                epoch,
+                &self.committee,
+            );
             let cp_state_root = compute_checkpoint_state_root(
                 state_root_r,
                 epoch,
@@ -4268,5 +4369,86 @@ mod tests {
             mgr.slash_and_schedule_ejection(4, EjectionReason::Equivocation, &fake_sigs, &auth),
             Err(DynamicQuorumError::InsufficientEndorsements { provided: 0, required: 3 })
         ));
+    }
+
+    #[test]
+    fn test_h10_ejected_share_reshare_liveness_quorum_exclusion_n16_localization_and_deterministic_beacon() {
+        // 1. N = 16, t = 11: corrupting shares[0] MUST localize suspected_validators == [1]!
+        let ids16: Vec<ValidatorId> = (1..=16).collect();
+        let mut shares16 = split_secret(777_777, 11, &ids16).unwrap();
+        shares16[0] = Share::new(shares16[0].x, add_mod(shares16[0].y(), 123)).unwrap();
+        let rep16 = verify_committee_shares(&shares16, 11).unwrap();
+        assert!(!rep16.is_consistent);
+        assert_eq!(
+            rep16.suspected_validators,
+            vec![1],
+            "H-10: N=16, t=11 must localize corrupted shares[0] cleanly"
+        );
+
+        // 2. ScheduledForEjection > max_churn MUST NEVER be placed into reshare_quorum!
+        // On N=6: f=1, max_churn=1, t=4; with vids 1 & 2 ScheduledForEjection, vid 1 is ejected,
+        // vid 2 is carried forward in surviving, and reshare_quorum MUST be strictly Active [3,4,5,6]!
+        let mut mgr6 = DynamicCommitteeManager::new((1..=6).collect(), 2, 16).unwrap();
+        mgr6.statuses.insert(
+            1,
+            ValidatorStatus::ScheduledForEjection {
+                reason: EjectionReason::Equivocation,
+            },
+        );
+        mgr6.statuses.insert(
+            2,
+            ValidatorStatus::ScheduledForEjection {
+                reason: EjectionReason::Equivocation,
+            },
+        );
+        let plan6 = mgr6.plan_next_epoch_committee().unwrap();
+        assert_eq!(plan6.ejected_validators, vec![1]);
+        assert!(plan6.new_committee.contains(&2));
+        assert_eq!(
+            plan6.reshare_quorum,
+            vec![3, 4, 5, 6],
+            "H-10: reshare_quorum must contain ONLY Active validators, excluding ScheduledForEjection vid 2"
+        );
+
+        // 3. Ejected Byzantine validator with corrupted share MUST NOT deadlock execute_epoch_transition!
+        let mut shares6 = split_secret(99_999, 4, &(1..=6).collect::<Vec<_>>()).unwrap();
+        shares6[0] = Share::new(shares6[0].x, add_mod(shares6[0].y(), 555)).unwrap(); // vid 1 corrupted
+        let mut ledger6 = BTreeMap::new();
+        ledger6.insert(10u64, shares6);
+        let receipt = mgr6
+            .execute_epoch_transition_with_beacon(&ledger6, 0x1234_5678_9ABC_DEF1)
+            .expect("H-10: ejected Byzantine corrupted share must not deadlock resharing");
+        let new_t = receipt.plan.new_bft.threshold;
+        let reconstructed =
+            reconstruct_secret(&receipt.reshare.redistributed_accounts[&10][..new_t], new_t)
+                .unwrap();
+        assert_eq!(reconstructed, 99_999);
+
+        // 4. Two independent nodes MUST derive identical genesis & post-transition epoch_beacon and state_root!
+        let mut m_a = DynamicCommitteeManager::new(vec![1, 2, 3, 4], 2, 16).unwrap();
+        let mut m_b = DynamicCommitteeManager::new(vec![1, 2, 3, 4], 2, 16).unwrap();
+        assert_eq!(m_a.epoch_beacon(), m_b.epoch_beacon());
+        let s4 = split_secret(42_000, 3, &[1, 2, 3, 4]).unwrap();
+        let mut l4 = BTreeMap::new();
+        l4.insert(1u64, s4);
+        let ra = m_a.execute_epoch_transition_with_beacon(&l4, 0xCAFE_BABE).unwrap();
+        let rb = m_b.execute_epoch_transition_with_beacon(&l4, 0xCAFE_BABE).unwrap();
+        assert_eq!(ra.new_epoch_beacon, rb.new_epoch_beacon);
+
+        let mut bal = BTreeMap::new();
+        bal.insert(1u64, 1_000u128);
+        let mut cp_a = PrunedCheckpointLedger::new(2, 2, vec![1, 2, 3, 4], bal.clone()).unwrap();
+        let mut cp_b = PrunedCheckpointLedger::new(2, 2, vec![1, 2, 3, 4], bal).unwrap();
+        assert_eq!(cp_a.genesis_root, cp_b.genesis_root);
+        let fa1 = cp_a.finalize_block(1, &[], b"b1".to_vec()).unwrap();
+        let fb1 = cp_b.finalize_block(1, &[], b"b1".to_vec()).unwrap();
+        assert_eq!(fa1.state_root, fb1.state_root);
+        let fa2 = cp_a.finalize_block(2, &[], b"b2".to_vec()).unwrap();
+        let fb2 = cp_b.finalize_block(2, &[], b"b2".to_vec()).unwrap();
+        assert_eq!(
+            fa2.checkpoint_created.unwrap().state_root,
+            fb2.checkpoint_created.unwrap().state_root,
+            "H-10: PrunedCheckpointLedger checkpoint state_root must be 100% deterministic"
+        );
     }
 }

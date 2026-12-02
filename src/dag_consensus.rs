@@ -84,10 +84,13 @@ pub enum DagError {
     /// Cryptographic folded RLC / signature check failed.
     InvalidAuth(&'static str),
     /// Equivocation detected (validator signed two distinct headers/txs for same slot)!
+    /// C-07: Carries any `committed_waves` finalized when admitting the quarantined sibling
+    /// unblocked buffered `pending_headers` so callers NEVER lose committed waves!
     EquivocationDetected {
         author: ValidatorId,
         round: u64,
         fraud_cert: Box<UniversalFraudCert>,
+        committed_waves: Vec<CommittedDagWave>,
     },
     /// Owned-object version conflict or double-spend attempt on the 1-RTT fast path.
     OwnedObjectConflict {
@@ -893,7 +896,9 @@ impl MysticetiDagEngine {
 
             // Still admit or buffer the validly-signed equivocating vertex (under quarantine in
             // `equivocated_author_rounds`) so honest children referencing `digest` never stall!
-            let mut dummy_waves = Vec::new();
+            // C-07: Preserve any waves committed while draining pending_headers into the returned
+            // EquivocationDetected error instead of discarding them!
+            let mut eq_committed_waves = Vec::new();
             let parents_ready = if header.round == 0 {
                 true
             } else if header.parents.len() >= self.quorum() {
@@ -921,8 +926,8 @@ impl MysticetiDagEngine {
             };
 
             if parents_ready {
-                self.insert_equivocating_vertex(digest, header.clone(), &mut dummy_waves);
-                self.drain_ready_pending(&mut dummy_waves);
+                self.insert_equivocating_vertex(digest, header.clone(), &mut eq_committed_waves);
+                self.drain_ready_pending(&mut eq_committed_waves);
             } else if header.round > 0
                 && header.parents.len() >= self.quorum()
                 && self.can_buffer_pending(header.author)
@@ -934,6 +939,7 @@ impl MysticetiDagEngine {
                 author: header.author,
                 round: header.round,
                 fraud_cert: Box::new(fraud_cert),
+                committed_waves: eq_committed_waves,
             });
         }
 
@@ -1158,8 +1164,8 @@ impl MysticetiDagEngine {
                 r += DAG_ANCHOR_WAVE_STEP - (r % DAG_ANCHOR_WAVE_STEP);
             }
             while r <= max_candidate {
-                if self.anchor_meets_direct_commit_rule(r) {
-                    self.commit_anchor_chain_up_to(r, committed_waves);
+                if let Some(anchor_digest) = self.certified_anchor_digest_at(r) {
+                    self.commit_anchor_chain_up_to(r, anchor_digest, committed_waves);
                     self.highest_committed_anchor_round = r + DAG_ANCHOR_WAVE_STEP;
                 }
                 r += DAG_ANCHOR_WAVE_STEP;
@@ -1167,124 +1173,151 @@ impl MysticetiDagEngine {
         }
     }
 
-    /// Check if wave round `anchor_round`'s leader vertex meets the 3-round Mysticeti direct commit
-    /// rule (`>= quorum` distinct r1 voter authors + `>= quorum` distinct r2 certifier authors
-    /// each referencing `>= quorum` distinct r1 voters).
-    fn anchor_meets_direct_commit_rule(&self, anchor_round: u64) -> bool {
+    /// Deterministically find the unique wave anchor digest at `anchor_round` that meets the
+    /// 3-round Mysticeti direct commit rule (`>= quorum` distinct r1 voter authors + `>= quorum`
+    /// distinct r2 certifier authors each citing `>= quorum` distinct r1 voter authors).
+    ///
+    /// C-07: Depends STRICTLY on committed DAG vertices and quorum certification (NEVER on local
+    /// gossip-dependent `equivocated_author_rounds` or first-seen `author_round_digest`!),
+    /// eliminating ordering split-brain under `f = 1` equivocation!
+    fn certified_anchor_digest_at(&self, anchor_round: u64) -> Option<Digest32> {
         if anchor_round % DAG_ANCHOR_WAVE_STEP != 0 {
-            return false;
+            return None;
         }
         let anchor_author = self.anchor_author(anchor_round);
-        // C-20: Disqualify any anchor author that equivocated at `anchor_round`.
-        if self
-            .equivocated_author_rounds
-            .contains(&(anchor_author, anchor_round))
-        {
-            return false;
-        }
-        let Some(&anchor_digest) = self.author_round_digest.get(&(anchor_author, anchor_round))
-        else {
-            return false;
-        };
-        if self.committed_digests.contains(&anchor_digest) {
-            return false;
-        }
-        let Some(r1_list) = self.by_round.get(&(anchor_round + 1)) else {
-            return false;
-        };
-        let mut r1_voters: BTreeMap<Digest32, ValidatorId> = BTreeMap::new();
-        let mut r1_voter_authors: BTreeSet<ValidatorId> = BTreeSet::new();
-        for &d in r1_list {
-            if let Some(h) = self.vertices_by_digest.get(&d)
-                && h.parents.contains(&anchor_digest)
-            {
-                r1_voters.insert(d, h.author);
-                r1_voter_authors.insert(h.author);
-            }
-        }
+        let r0_list = self.by_round.get(&anchor_round)?;
+        let r1_list = self.by_round.get(&(anchor_round + 1))?;
+        let r2_list = self.by_round.get(&(anchor_round + 2))?;
         let quorum = self.quorum();
-        if r1_voter_authors.len() < quorum {
-            return false;
-        }
-        let Some(r2_list) = self.by_round.get(&(anchor_round + 2)) else {
-            return false;
-        };
-        let mut r2_certifier_authors: BTreeSet<ValidatorId> = BTreeSet::new();
-        for &d in r2_list {
-            if let Some(h) = self.vertices_by_digest.get(&d) {
-                // C-20: Count distinct r1 voter AUTHORS (not raw digests) so an equivocating r1
-                // author can never contribute 2 votes toward r2 certification quorum.
-                let cited_r1_authors: BTreeSet<ValidatorId> = h
-                    .parents
-                    .iter()
-                    .filter_map(|p| r1_voters.get(p).copied())
-                    .collect();
-                if cited_r1_authors.len() >= quorum {
-                    r2_certifier_authors.insert(h.author);
+
+        let mut candidates: Vec<Digest32> = r0_list
+            .iter()
+            .copied()
+            .filter(|d| {
+                !self.committed_digests.contains(d)
+                    && self
+                        .vertices_by_digest
+                        .get(d)
+                        .is_some_and(|h| h.author == anchor_author)
+            })
+            .collect();
+        candidates.sort();
+        candidates.dedup();
+
+        for anchor_digest in candidates {
+            let mut r1_voters: BTreeMap<Digest32, ValidatorId> = BTreeMap::new();
+            let mut r1_voter_authors: BTreeSet<ValidatorId> = BTreeSet::new();
+            for &d in r1_list {
+                if let Some(h) = self.vertices_by_digest.get(&d)
+                    && h.parents.contains(&anchor_digest)
+                {
+                    r1_voters.insert(d, h.author);
+                    r1_voter_authors.insert(h.author);
                 }
             }
+            if r1_voter_authors.len() < quorum {
+                continue;
+            }
+            let mut r2_certifier_authors: BTreeSet<ValidatorId> = BTreeSet::new();
+            for &d in r2_list {
+                if let Some(h) = self.vertices_by_digest.get(&d) {
+                    let cited_r1_authors: BTreeSet<ValidatorId> = h
+                        .parents
+                        .iter()
+                        .filter_map(|p| r1_voters.get(p).copied())
+                        .collect();
+                    if cited_r1_authors.len() >= quorum {
+                        r2_certifier_authors.insert(h.author);
+                    }
+                }
+            }
+            if r2_certifier_authors.len() >= quorum {
+                return Some(anchor_digest);
+            }
         }
-        r2_certifier_authors.len() >= quorum
+        None
     }
 
-    /// Returns true iff `target_digest` is causally reachable from `start_digest` following parents.
-    fn is_causally_reachable(&self, start_digest: Digest32, target_digest: Digest32) -> bool {
-        let target_round = match self.vertices_by_digest.get(&target_digest) {
-            Some(h) => h.round,
-            None => return false,
-        };
+    /// Collect the exact causal past of `start_digest` down to `min_round` (inclusive).
+    /// Because parent completeness is enforced on admission, this sub-DAG is 100% identical on
+    /// every honest node that holds `start_digest`.
+    fn causal_past_down_to(&self, start_digest: Digest32, min_round: u64) -> BTreeSet<Digest32> {
         let mut stack = vec![start_digest];
         let mut visited = BTreeSet::new();
         while let Some(cur) = stack.pop() {
-            if cur == target_digest {
-                return true;
-            }
             if !visited.insert(cur) {
                 continue;
             }
             if let Some(hdr) = self.vertices_by_digest.get(&cur)
-                && hdr.round > target_round
+                && hdr.round > min_round
             {
                 for &p in &hdr.parents {
                     stack.push(p);
                 }
             }
         }
-        false
+        visited
     }
 
-    /// C-08 & C-09: Recursive/iterative indirect causal anchor commit chain!
-    /// Walks backwards across wave-spaced anchors (`DAG_ANCHOR_WAVE_STEP`) from
-    /// `direct_anchor_round` to find every skipped prior anchor causally referenced by the chain,
-    /// then commits those anchors in strict ascending round order before committing
-    /// `direct_anchor_round`.
+    /// C-07, C-08 & C-09: Deterministic indirect causal anchor commit chain!
+    /// Walks backwards across wave-spaced anchors (`DAG_ANCHOR_WAVE_STEP`) strictly within the
+    /// causal past of `cur_digest` (100% independent of local gossip order or local
+    /// `equivocated_author_rounds`), selecting any causally reachable prior anchor deterministically
+    /// by highest distinct r1-voter count within `past` (tie-broken by smallest digest).
     fn commit_anchor_chain_up_to(
         &mut self,
         direct_anchor_round: u64,
+        direct_digest: Digest32,
         committed_waves: &mut Vec<CommittedDagWave>,
     ) {
-        let direct_author = self.anchor_author(direct_anchor_round);
-        let Some(&direct_digest) = self
-            .author_round_digest
-            .get(&(direct_author, direct_anchor_round))
-        else {
-            return;
-        };
-
         let mut chain: Vec<(u64, Digest32)> = vec![(direct_anchor_round, direct_digest)];
         let mut cur_digest = direct_digest;
         let mut r = direct_anchor_round;
         while r >= self.highest_committed_anchor_round.saturating_add(DAG_ANCHOR_WAVE_STEP) {
             r -= DAG_ANCHOR_WAVE_STEP;
             let prev_author = self.anchor_author(r);
-            if !self.equivocated_author_rounds.contains(&(prev_author, r))
-                && let Some(&prev_digest) = self.author_round_digest.get(&(prev_author, r))
-                && !self.committed_digests.contains(&prev_digest)
-                && self.is_causally_reachable(cur_digest, prev_digest)
-            {
-                chain.push((r, prev_digest));
-                cur_digest = prev_digest;
+            let past = self.causal_past_down_to(cur_digest, r);
+            let mut candidates: Vec<Digest32> = past
+                .iter()
+                .copied()
+                .filter(|d| {
+                    !self.committed_digests.contains(d)
+                        && self
+                            .vertices_by_digest
+                            .get(d)
+                            .is_some_and(|h| h.round == r && h.author == prev_author)
+                })
+                .collect();
+            candidates.sort();
+            if candidates.is_empty() {
+                continue;
             }
+            let chosen = if candidates.len() == 1 {
+                candidates[0]
+            } else {
+                // Deterministic tie-breaking strictly inside `past`: maximize distinct r1 voter
+                // authors inside `past`, then smallest digest.
+                let mut best_digest = candidates[0];
+                let mut best_votes = 0usize;
+                for &cand in &candidates {
+                    let mut voters = BTreeSet::new();
+                    for &pd in &past {
+                        if let Some(h) = self.vertices_by_digest.get(&pd)
+                            && h.round == r + 1
+                            && h.parents.contains(&cand)
+                        {
+                            voters.insert(h.author);
+                        }
+                    }
+                    if voters.len() > best_votes {
+                        best_votes = voters.len();
+                        best_digest = cand;
+                    }
+                }
+                best_digest
+            };
+            chain.push((r, chosen));
+            cur_digest = chosen;
         }
         chain.reverse();
         for (anchor_round, anchor_digest) in chain {
@@ -1448,6 +1481,8 @@ pub struct OwnedFastPathEngine {
     chain_id: u64,
     shard_id: u16,
     committee: BTreeSet<ValidatorId>,
+    /// Canonical `object_id -> owner_id` ownership registry enforced BEFORE locking/committing (H-09).
+    object_owners: BTreeMap<u64, u32>,
     object_versions: BTreeMap<u64, u64>,
     version_locks: BTreeMap<(u64, u64), Digest32>,
     settled_count: u64,
@@ -1473,10 +1508,28 @@ impl OwnedFastPathEngine {
             chain_id,
             shard_id,
             committee: committee_set,
+            object_owners: BTreeMap::new(),
             object_versions: BTreeMap::new(),
             version_locks: BTreeMap::new(),
             settled_count: 0,
         })
+    }
+
+    /// Register `object_id`'s canonical `owner_id` (H-09: fails closed on duplicate/re-binding
+    /// unless the object does not exist yet).
+    pub fn register_object(&mut self, object_id: u64, owner_id: u32) -> Result<(), DagError> {
+        if self.object_owners.contains_key(&object_id) {
+            return Err(DagError::InvalidAuth(
+                "OwnedObject is already registered to an owner",
+            ));
+        }
+        self.object_owners.insert(object_id, owner_id);
+        Ok(())
+    }
+
+    /// Query the registered owner of `object_id`, if any.
+    pub fn owner_of(&self, object_id: u64) -> Option<u32> {
+        self.object_owners.get(&object_id).copied()
     }
 
     #[inline]
@@ -1493,8 +1546,8 @@ impl OwnedFastPathEngine {
     }
 
     /// Lock `(tx.object_id, tx.expected_version)` on a validator before casting a 1-RTT vote.
-    /// Verifies `tx.owner_sig` via `verifier` BEFORE locking (M-14) and rejects any conflicting
-    /// `tx_digest` attempting to double-spend the same object version!
+    /// Enforces `object_owners[tx.object_id] == tx.owner_id` (H-09) AND verifies `tx.owner_sig`
+    /// via `verifier` BEFORE locking (M-14), rejecting any conflicting `tx_digest`!
     pub fn validate_and_lock_vote(
         &mut self,
         tx: &OwnedFastTx,
@@ -1508,6 +1561,20 @@ impl OwnedFastPathEngine {
                 expected: self.shard_id,
                 got: tx.shard_id,
             });
+        }
+        // H-09: Strictly enforce object_id -> owner_id registry binding BEFORE signature check or locking!
+        match self.object_owners.get(&tx.object_id) {
+            Some(&registered_owner) if registered_owner == tx.owner_id => {}
+            Some(_) => {
+                return Err(DagError::InvalidAuth(
+                    "OwnedFastTx owner_id does not match registered object owner",
+                ));
+            }
+            None => {
+                return Err(DagError::InvalidAuth(
+                    "OwnedFastTx object_id is not registered in object_owners",
+                ));
+            }
         }
         // M-14: Verify owner cryptographic signature BEFORE mutating version_locks!
         if tx.owner_sig.validator_id != tx.owner_id as u64 {
@@ -1547,8 +1614,9 @@ impl OwnedFastPathEngine {
         Ok(())
     }
 
-    /// Verify a 1-RTT [`OwnedFastCert`] (`>= quorum` valid distinct committee signatures plus
-    /// valid `tx.owner_sig`, M-14) and immediately commit `version -> expected_version + 1`!
+    /// Verify a 1-RTT [`OwnedFastCert`] (`object_owners` match H-09, `>= quorum` valid distinct
+    /// committee signatures, plus valid `tx.owner_sig`, M-14) and immediately commit
+    /// `version -> expected_version + 1`!
     pub fn verify_and_commit_cert(
         &mut self,
         cert: &OwnedFastCert,
@@ -1562,6 +1630,20 @@ impl OwnedFastPathEngine {
                 expected: self.shard_id,
                 got: cert.tx.shard_id,
             });
+        }
+        // H-09: Strictly enforce object_id -> owner_id registry binding before committing!
+        match self.object_owners.get(&cert.tx.object_id) {
+            Some(&registered_owner) if registered_owner == cert.tx.owner_id => {}
+            Some(_) => {
+                return Err(DagError::InvalidAuth(
+                    "OwnedFastCert owner_id does not match registered object owner",
+                ));
+            }
+            None => {
+                return Err(DagError::InvalidAuth(
+                    "OwnedFastCert object_id is not registered in object_owners",
+                ));
+            }
         }
         if cert.tx.owner_sig.validator_id != cert.tx.owner_id as u64 {
             return Err(DagError::InvalidAuth(
@@ -2171,6 +2253,7 @@ mod tests {
                 author,
                 round,
                 fraud_cert,
+                ..
             } => {
                 assert_eq!(author, 2);
                 assert_eq!(round, 2);
@@ -2194,9 +2277,12 @@ mod tests {
             keys.push(k);
         }
 
-        // 1. Owned-Object 1-RTT Fast Path requires owner signature, locks version 0, and rejects double-spend.
+        // 1. Owned-Object 1-RTT Fast Path enforces object_owners binding (H-09), owner signature (M-14),
+        // locks version 0, and rejects double-spend.
         let owner_key = HashOtsValidatorKey::from_seed_with_height(42, [0x42u8; 32], 4);
+        let attacker_key = HashOtsValidatorKey::from_seed_with_height(99, [0x99u8; 32], 4);
         auth.register_public_key(owner_key.public_key());
+        auth.register_public_key(attacker_key.public_key());
         let mut fast = OwnedFastPathEngine::new(1, vec![0, 1, 2, 3]).unwrap();
         let mut tx_a = OwnedFastTx {
             chain_id: 1,
@@ -2211,12 +2297,62 @@ mod tests {
                 uss_tag: None,
             },
         };
-        // M-14: Unsigned / forged owner signature MUST be rejected without locking version 0!
+        // H-09: Unregistered object_id MUST fail closed before locking!
+        tx_a.owner_sig = owner_key.sign_message(&tx_a.owner_sign_bytes());
         assert!(matches!(
             fast.validate_and_lock_vote(&tx_a, &auth),
             Err(DagError::InvalidAuth(_))
         ));
-        tx_a.owner_sig = owner_key.sign_message(&tx_a.owner_sign_bytes());
+        fast.register_object(777, 42).unwrap();
+
+        // H-09: Registered attacker (owner_id = 99) signing its OWN valid sig for victim object 777
+        // MUST fail closed WITHOUT locking version 0!
+        let mut attacker_tx = OwnedFastTx {
+            chain_id: 1,
+            shard_id: 1,
+            object_id: 777,
+            owner_id: 99,
+            expected_version: 0,
+            tx_digest: [0xEE; 32],
+            owner_sig: ValidatorVoteSig {
+                validator_id: 99,
+                ots_sig_bytes: Vec::new(),
+                uss_tag: None,
+            },
+        };
+        attacker_tx.owner_sig = attacker_key.sign_message(&attacker_tx.owner_sign_bytes());
+        assert!(
+            matches!(
+                fast.validate_and_lock_vote(&attacker_tx, &auth),
+                Err(DagError::InvalidAuth(_))
+            ),
+            "H-09: non-owner attacker MUST NOT lock victim's OwnedObject"
+        );
+        let atk_msg = attacker_tx.sign_bytes();
+        let atk_cert = OwnedFastCert {
+            tx: attacker_tx,
+            new_version: 1,
+            signatures: vec![
+                keys[0].sign_message(&atk_msg),
+                keys[1].sign_message(&atk_msg),
+                keys[2].sign_message(&atk_msg),
+            ],
+        };
+        assert!(
+            matches!(
+                fast.verify_and_commit_cert(&atk_cert, &auth),
+                Err(DagError::InvalidAuth(_))
+            ),
+            "H-09: non-owner attacker MUST NOT commit victim's OwnedObject"
+        );
+
+        // M-14: Unsigned / forged owner signature MUST be rejected without locking version 0!
+        let mut unsigned_a = tx_a.clone();
+        unsigned_a.owner_sig.ots_sig_bytes.clear();
+        assert!(matches!(
+            fast.validate_and_lock_vote(&unsigned_a, &auth),
+            Err(DagError::InvalidAuth(_))
+        ));
         let mut tx_conflict = OwnedFastTx {
             tx_digest: [0xBB; 32],
             ..tx_a.clone()
@@ -2678,5 +2814,184 @@ mod tests {
         }
         assert!(!committed_v1.is_empty(), "C-20: N=4 must commit wave 2 under f=1 equivocation + silence");
         assert_eq!(committed_v1, committed_v2, "C-20: honest nodes must commit identical canonical sub-DAG");
+    }
+
+    #[test]
+    fn test_c07_deterministic_anchor_ordering_under_asymmetric_equivocation_and_no_dropped_waves() {
+        let mut auth = ValidatorAuthRegistry::new();
+        let mut keys = Vec::new();
+        for vid in 0..4u64 {
+            let k = HashOtsValidatorKey::from_seed_with_height(vid, [(vid + 51) as u8; 32], 5);
+            auth.register_public_key(k.public_key());
+            keys.push(k);
+        }
+        let mut node_x = MysticetiDagEngine::new(0, 1, vec![0, 1, 2, 3]).unwrap();
+        let mut node_y = MysticetiDagEngine::new(0, 1, vec![0, 1, 2, 3]).unwrap();
+
+        let mut waves_x = Vec::new();
+        let mut waves_y = Vec::new();
+        let mut r_digests: Vec<Vec<Digest32>> = Vec::new();
+        let mut round_hdrs: Vec<Vec<DagBatchHeader>> = Vec::new();
+
+        // Build honest rounds 0..=6 across all 4 validators.
+        // Wave 2 anchor author is (2/2)%4 = 1 (V1).
+        for round in 0..=6u64 {
+            let parents = if round == 0 {
+                Vec::new()
+            } else {
+                r_digests[(round - 1) as usize].clone()
+            };
+            let mut hdrs = Vec::new();
+            let mut digs = Vec::new();
+            for author in 0..4u64 {
+                let mut bd = [0u8; 32];
+                bd[0] = round as u8;
+                bd[1] = author as u8;
+                let h = DagBatchHeader::new_signed(
+                    0,
+                    author,
+                    round,
+                    1,
+                    bd,
+                    10,
+                    parents.clone(),
+                    &keys[author as usize],
+                );
+                digs.push(h.vertex_digest());
+                hdrs.push(h);
+            }
+            r_digests.push(digs);
+            round_hdrs.push(hdrs);
+        }
+
+        // Byzantine V1 creates a second signed sibling `2_1'` at Wave 2 and gossips it ONLY to Node Y
+        // BEFORE Wave 2 or Wave 4 commits!
+        let equiv_2_1 = DagBatchHeader::new_signed(
+            0,
+            1,
+            2,
+            1,
+            [0xEE; 32],
+            10,
+            r_digests[1].clone(),
+            &keys[1],
+        );
+
+        // Ingest rounds 0..=2 on both X and Y.
+        for r in 0..=2usize {
+            for h in &round_hdrs[r] {
+                waves_x.extend(node_x.ingest_header(h.clone(), &auth).unwrap());
+                waves_y.extend(node_y.ingest_header(h.clone(), &auth).unwrap());
+            }
+        }
+        // Only Node Y sees V1's equivocating sibling `2_1'`!
+        match node_y.ingest_header(equiv_2_1, &auth) {
+            Err(DagError::EquivocationDetected { committed_waves, .. }) => {
+                waves_y.extend(committed_waves);
+            }
+            other => panic!("expected EquivocationDetected on node_y, got {other:?}"),
+        }
+
+        // Ingest rounds 3..=6 on both X and Y: BOTH must commit the exact same waves & tx order!
+        for r in 3..=6usize {
+            for h in &round_hdrs[r] {
+                waves_x.extend(node_x.ingest_header(h.clone(), &auth).unwrap());
+                waves_y.extend(node_y.ingest_header(h.clone(), &auth).unwrap());
+            }
+        }
+        let seq_x: Vec<(u64, Vec<Digest32>)> = waves_x
+            .iter()
+            .map(|w| {
+                (
+                    w.anchor_round,
+                    w.ordered_vertices
+                        .iter()
+                        .map(DagBatchHeader::vertex_digest)
+                        .collect(),
+                )
+            })
+            .collect();
+        let seq_y: Vec<(u64, Vec<Digest32>)> = waves_y
+            .iter()
+            .map(|w| {
+                (
+                    w.anchor_round,
+                    w.ordered_vertices
+                        .iter()
+                        .map(DagBatchHeader::vertex_digest)
+                        .collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            seq_x, seq_y,
+            "C-07: asymmetric gossip of equivocating sibling MUST NOT diverge anchor ordering"
+        );
+        assert!(
+            seq_x.iter().any(|(r, _)| *r == 2),
+            "C-07: certified Wave 2 anchor must commit deterministically on both nodes"
+        );
+
+        // C-07 Part 2: When an equivocating vertex unblocks buffered pending_headers that trigger a
+        // wave commit, the committed waves MUST be returned inside EquivocationDetected.committed_waves!
+        let mut node_z = MysticetiDagEngine::new(0, 1, vec![0, 1, 2, 3]).unwrap();
+        let mut waves_z = Vec::new();
+        // Feed round 0 honest vertices (all 4)
+        for h in &round_hdrs[0] {
+            waves_z.extend(node_z.ingest_header(h.clone(), &auth).unwrap());
+        }
+        // Create an equivocating round-0 vertex from V0 that round-1 vertices reference
+        let eq_r0_v0 = DagBatchHeader::new_signed(0, 0, 0, 1, [0xFD; 32], 10, Vec::new(), &keys[0]);
+        let r1_citing_eq: Vec<DagBatchHeader> = (0..4u64)
+            .map(|a| {
+                DagBatchHeader::new_signed(
+                    0,
+                    a,
+                    1,
+                    1,
+                    [(0x80 + a) as u8; 32],
+                    10,
+                    vec![
+                        eq_r0_v0.vertex_digest(),
+                        round_hdrs[0][0].vertex_digest(),
+                        round_hdrs[0][1].vertex_digest(),
+                        round_hdrs[0][2].vertex_digest(),
+                    ],
+                    &keys[a as usize],
+                )
+            })
+            .collect();
+        let r1_eq_digs: Vec<Digest32> = r1_citing_eq.iter().map(DagBatchHeader::vertex_digest).collect();
+        let r2_citing_eq: Vec<DagBatchHeader> = (0..4u64)
+            .map(|a| {
+                DagBatchHeader::new_signed(
+                    0,
+                    a,
+                    2,
+                    1,
+                    [(0x90 + a) as u8; 32],
+                    10,
+                    r1_eq_digs.clone(),
+                    &keys[a as usize],
+                )
+            })
+            .collect();
+        // Feed r1 and r2 BEFORE eq_r0_v0 arrives -> all buffered in pending_headers.
+        for h in r1_citing_eq.iter().chain(&r2_citing_eq) {
+            waves_z.extend(node_z.ingest_header(h.clone(), &auth).unwrap());
+        }
+        assert!(waves_z.is_empty());
+        // Now eq_r0_v0 arrives -> triggers EquivocationDetected AND unblocks r1 + r2 -> commits Wave 0!
+        match node_z.ingest_header(eq_r0_v0, &auth) {
+            Err(DagError::EquivocationDetected { committed_waves, .. }) => {
+                assert!(
+                    !committed_waves.is_empty(),
+                    "C-07: committed_waves unlocked by equivocating sibling MUST NOT be dropped"
+                );
+                waves_z.extend(committed_waves);
+            }
+            other => panic!("expected EquivocationDetected with committed_waves, got {other:?}"),
+        }
+        assert_eq!(waves_z[0].anchor_round, 0);
     }
 }

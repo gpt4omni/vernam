@@ -28,7 +28,7 @@
 //!      non-monetary state counters must be explicitly tagged `OWNED_FLAG_NON_MONETARY_STATE`.
 
 use std::cell::UnsafeCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
@@ -1276,7 +1276,8 @@ pub struct HyperShardedCluster {
     shared: Arc<SharedClusterState>,
     workers: Vec<JoinHandle<()>>,
     height: u64,
-    tip_digest: u128,
+    /// Full 256-bit `SHA3-256` consensus tip commitment (H-23).
+    tip_digest: [u8; 32],
     total_committed_txs: u64,
     initial_supply: u128,
     /// Domain-separated registered Mode A verifier keys for `execute_sharded_batch` (H-12, H-13).
@@ -1285,12 +1286,6 @@ pub struct HyperShardedCluster {
     registered_owned_mode_a_keys: BTreeMap<(usize, usize), ModeAVerifierKey>,
     /// Registered Mode B USS verifier shares (H-13).
     registered_mode_b_shares: BTreeMap<(usize, u64), ModeBUssVerifierShare>,
-    /// C-27: Burned `(sender_id, page_id)` pairs from failed/rolled-back L1 batches so retrying
-    /// a different transaction at the same `(sender, page)` is strictly rejected!
-    burned_failed_sender_pages: BTreeSet<(u32, u64)>,
-    /// C-27: Burned `(shard_id, object_id, expected_version)` tuples from failed/rolled-back
-    /// Owned-Object mutations so retrying a different `delta` at the same version is rejected!
-    burned_failed_owned_versions: BTreeSet<(usize, u64, u64)>,
     require_registered_verifier_keys: bool,
 }
 
@@ -1325,7 +1320,8 @@ impl Drop for BatchDispatchGuard<'_> {
 pub struct HyperBlockReceipt {
     pub height: u64,
     pub txs_committed: usize,
-    pub block_digest: u128,
+    /// Full 256-bit `SHA3-256` consensus block commitment (H-23).
+    pub block_digest: [u8; 32],
     pub simd_backend: &'static str,
 }
 
@@ -1461,14 +1457,12 @@ impl HyperShardedCluster {
             shared,
             workers,
             height: 0,
-            tip_digest: 0,
+            tip_digest: [0u8; 32],
             total_committed_txs: 0,
             initial_supply,
             registered_mode_a_keys: BTreeMap::new(),
             registered_owned_mode_a_keys: BTreeMap::new(),
             registered_mode_b_shares: BTreeMap::new(),
-            burned_failed_sender_pages: BTreeSet::new(),
-            burned_failed_owned_versions: BTreeSet::new(),
             // H-13: Secure-by-default registered verifier keys ON!
             require_registered_verifier_keys: true,
         })
@@ -1712,7 +1706,6 @@ impl HyperShardedCluster {
         // (before any verification/rollback) so rolled-back or failed batches can NEVER reuse keys!
         let req_sender_auth = self.shared.require_per_sender_auth.load(Ordering::Acquire);
         let mut resolved_auths: Vec<ResolvedShardAuth> = Vec::with_capacity(self.shared.num_shards);
-        let mut attempted_pages_for_burn: Vec<(u32, u64)> = Vec::new();
         for (s, b) in batches.iter().enumerate() {
             let n = b.senders.len();
             if b.recipients.len() != n || b.amounts.len() != n {
@@ -1747,52 +1740,6 @@ impl HyperShardedCluster {
                     shard: s,
                     verifier: 0,
                 });
-            }
-            // C-27: Reject any `(sender, page)` already burned by a prior failed/rolled-back attempt
-            // and collect attempted explicit/implicit `(sender, page)` tuples if auth is enabled.
-            if !self.burned_failed_sender_pages.is_empty() || b.per_sender_tags.is_some() {
-                // SAFETY: Workers are idle during upfront validation.
-                let accts = unsafe { &*self.shared.shards[s].accounts.get() };
-                let total_accounts = accts.len() << self.shared.shard_shift;
-                let mut page_sim: BTreeMap<usize, u64> = BTreeMap::new();
-                for i in 0..n {
-                    let sg = b.senders[i];
-                    let page = if let Some(ep) = &b.explicit_pages {
-                        ep[i]
-                    } else if (sg as usize) < total_accounts
-                        && ((sg as usize) & self.shared.shard_mask) == s
-                    {
-                        let local = (sg as usize) >> self.shared.shard_shift;
-                        let cur = page_sim
-                            .entry(local)
-                            .or_insert_with(|| accts[local].last_page);
-                        let next_p = cur.saturating_add(1);
-                        *cur = next_p;
-                        next_p
-                    } else {
-                        0
-                    };
-                    if page != 0 {
-                        if self.burned_failed_sender_pages.contains(&(sg, page)) {
-                            match &b.auth {
-                                ShardBatchAuth::ModeAStride8PolyCw { verifier_id, .. } => {
-                                    self.registered_mode_a_keys.remove(&(s, *verifier_id));
-                                }
-                                ShardBatchAuth::ModeBLinearFoldedUss { verifier_x, .. } => {
-                                    self.registered_mode_b_shares.remove(&(s, *verifier_x));
-                                }
-                            }
-                            return Err(HyperError::InvalidTx {
-                                shard: s,
-                                index: i,
-                                reason: "burned sender page retry forbidden",
-                            });
-                        }
-                        if b.per_sender_tags.is_some() {
-                            attempted_pages_for_burn.push((sg, page));
-                        }
-                    }
-                }
             }
             match &b.auth {
                 ShardBatchAuth::ModeAStride8PolyCw {
@@ -2007,11 +1954,6 @@ impl HyperShardedCluster {
         drop(dispatch_guard);
 
         if let Some(err) = first_err {
-            // C-27: Burn every attempted `(sender, page)` from this rolled-back batch so retrying
-            // a different transaction at the same `(sender, page)` is permanently rejected!
-            for sp in attempted_pages_for_burn {
-                self.burned_failed_sender_pages.insert(sp);
-            }
             return Err(err);
         }
 
@@ -2032,9 +1974,6 @@ impl HyperShardedCluster {
                     accts.copy_from_slice(backup);
                 }
             }
-            for sp in attempted_pages_for_burn {
-                self.burned_failed_sender_pages.insert(sp);
-            }
             return Err(HyperError::InvalidTx {
                 shard: bad_s,
                 index: 0,
@@ -2042,18 +1981,19 @@ impl HyperShardedCluster {
             });
         }
 
-        // H-05: Compute consensus `block_digest` / `tip_digest` strictly from deterministic public
-        // `SHA3-256` commitments over `(prev_tip_digest, next_height, public batch contents)` —
-        // NEVER folding validator-private `seal_word`, so all honest validators agree bit-for-bit!
+        // H-05 & H-23: Compute full 256-bit `SHA3-256` consensus `block_digest` / `tip_digest`
+        // strictly from deterministic public commitments (domain-separating explicit vs implicit
+        // batches so empty batches never collide, and NEVER truncating to 127 bits!).
         let next_height = self.height + 1;
-        let mut digest_in = Vec::with_capacity(32 + batches.len() * 32);
-        digest_in.extend_from_slice(&self.tip_digest.to_le_bytes());
+        let mut digest_in = Vec::with_capacity(48 + batches.len() * 32);
+        digest_in.extend_from_slice(&self.tip_digest);
         digest_in.extend_from_slice(&next_height.to_le_bytes());
         digest_in.extend_from_slice(&(batches.len() as u64).to_le_bytes());
         for (s, b) in batches.iter().enumerate() {
-            let mut shard_raw = Vec::with_capacity(12 + b.senders.len() * 16);
+            let mut shard_raw = Vec::with_capacity(13 + b.senders.len() * 16);
             shard_raw.extend_from_slice(&(s as u32).to_le_bytes());
             shard_raw.extend_from_slice(&(b.senders.len() as u64).to_le_bytes());
+            shard_raw.push(u8::from(b.explicit_pages.is_some()));
             for i in 0..b.senders.len() {
                 shard_raw.extend_from_slice(&b.senders[i].to_le_bytes());
                 shard_raw.extend_from_slice(&b.recipients[i].to_le_bytes());
@@ -2064,12 +2004,10 @@ impl HyperShardedCluster {
                     shard_raw.extend_from_slice(&p.to_le_bytes());
                 }
             }
-            let sh = sha3_256_domain(b"VRNM_HYPER_SHARD_PUBLIC_COMMIT_V3", &shard_raw);
+            let sh = sha3_256_domain(b"VRNM_HYPER_SHARD_PUBLIC_COMMIT_V4", &shard_raw);
             digest_in.extend_from_slice(&sh);
         }
-        let bh = sha3_256_domain(b"VRNM_HYPER_PUBLIC_BLOCK_DIGEST_V3", &digest_in);
-        let block_digest =
-            reduce(u128::from_le_bytes(bh[0..16].try_into().unwrap()) & ((1u128 << 127) - 1));
+        let block_digest = sha3_256_domain(b"VRNM_HYPER_PUBLIC_BLOCK_DIGEST_V4", &digest_in);
 
         self.height = next_height;
         self.tip_digest = block_digest;
@@ -2085,11 +2023,11 @@ impl HyperShardedCluster {
 
     /// Sui-Beating Lock-Free Parallel `OwnedObject` Fast-Path Batch Execution!
     ///
-    /// Hardened against C-27 & H-05:
-    /// - Unconditionally burns registered `owned_mode_a_key` on entry BEFORE verification/rollback.
+    /// Hardened against C-12, C-27 & H-05:
+    /// - Unconditionally burns registered linear `owned_mode_a_key` on entry BEFORE verification/rollback.
     /// - Uses isolated `owned_owner_keys` namespace (strictly separate from L1 `sender_keys`).
-    /// - Verifies per-owner tags BEFORE exposing state-dependent owner/version errors.
-    /// - Burns failed `(shard_id, object_id, expected_version)` tuples against same-version retry.
+    /// - Verifies per-owner keyed `SHA3-256` PRF tags BEFORE exposing state-dependent owner/version
+    ///   errors, and NEVER permanently freezes an `OwnedObjectSlot` on unauthenticated failed attempts (C-12).
     /// - Enforces strict zero-sum monetary conservation (`sum(deltas) == 0`) on monetary objects,
     ///   forbidding unbounded VRNM minting unless explicitly marked `OWNED_FLAG_NON_MONETARY_STATE`.
     #[allow(clippy::too_many_arguments)]
@@ -2145,10 +2083,8 @@ impl HyperShardedCluster {
         let owned_keys = unsafe { &*self.shared.shards[shard_id].owned_owner_keys.get() };
         let backup = objs.clone();
 
-        let mut attempted_versions: Vec<(usize, u64, u64)> = Vec::with_capacity(n);
-
-        // H-05 & C-27 Pass 1: Verify per-owner cryptographic auth AND check burned versions
-        // BEFORE exposing any state-dependent owner/version/balance errors!
+        // H-05 & C-12 Pass 1: Verify per-owner keyed SHA3-256 PRF auth BEFORE exposing any
+        // state-dependent owner/version/balance errors (zero permanent version-freeze DoS!).
         for i in 0..n {
             let idx = object_indices[i];
             let Some(obj_ref) = objs.get(idx) else {
@@ -2157,17 +2093,6 @@ impl HyperShardedCluster {
                 });
             };
             let oid = obj_ref.object_id;
-            if self
-                .burned_failed_owned_versions
-                .contains(&(shard_id, oid, expected_versions[i]))
-            {
-                return Err(HyperError::InvalidTx {
-                    shard: shard_id,
-                    index: i,
-                    reason: "burned owned-object version retry forbidden",
-                });
-            }
-            attempted_versions.push((shard_id, oid, expected_versions[i]));
 
             if let Some(otags) = owner_tags {
                 let claimed_owner = owner_ids[i];
@@ -2190,9 +2115,6 @@ impl HyperShardedCluster {
                     deltas[i],
                 );
                 if owner_key_r == 0 || !ct_eq_u128(expected_owner_tag, otags[i]) {
-                    for av in attempted_versions {
-                        self.burned_failed_owned_versions.insert(av);
-                    }
                     return Err(HyperError::InvalidBatchAuth {
                         shard: shard_id,
                         verifier: verifier_id,
@@ -2210,9 +2132,6 @@ impl HyperShardedCluster {
             let idx = object_indices[i];
             let Some(obj) = objs.get_mut(idx) else {
                 *objs = backup;
-                for av in attempted_versions {
-                    self.burned_failed_owned_versions.insert(av);
-                }
                 return Err(HyperError::ObjectNotFound {
                     object_id: idx as u64,
                 });
@@ -2221,9 +2140,6 @@ impl HyperShardedCluster {
                 let expected = obj.owner_id;
                 let oid = obj.object_id;
                 *objs = backup;
-                for av in attempted_versions {
-                    self.burned_failed_owned_versions.insert(av);
-                }
                 return Err(HyperError::OwnedObjectOwnerMismatch {
                     object_id: oid,
                     expected,
@@ -2234,9 +2150,6 @@ impl HyperShardedCluster {
                 let exp = obj.version;
                 let oid = obj.object_id;
                 *objs = backup;
-                for av in attempted_versions {
-                    self.burned_failed_owned_versions.insert(av);
-                }
                 return Err(HyperError::OwnedObjectVersionMismatch {
                     object_id: oid,
                     expected: exp,
@@ -2255,9 +2168,6 @@ impl HyperShardedCluster {
             };
             let Some(v) = new_val else {
                 *objs = backup;
-                for av in attempted_versions {
-                    self.burned_failed_owned_versions.insert(av);
-                }
                 return Err(HyperError::InvalidTx {
                     shard: shard_id,
                     index: i,
@@ -2266,9 +2176,6 @@ impl HyperShardedCluster {
             };
             let Some(next_ver) = obj.version.checked_add(1) else {
                 *objs = backup;
-                for av in attempted_versions {
-                    self.burned_failed_owned_versions.insert(av);
-                }
                 return Err(HyperError::InvalidTx {
                     shard: shard_id,
                     index: i,
@@ -2293,9 +2200,6 @@ impl HyperShardedCluster {
         let computed = key.finalize_owned_object_tag(acc0, acc1);
         if !ct_eq_u128(computed, expected_tag) {
             *objs = backup;
-            for av in attempted_versions {
-                self.burned_failed_owned_versions.insert(av);
-            }
             return Err(HyperError::InvalidBatchAuth {
                 shard: shard_id,
                 verifier: verifier_id,
@@ -2304,9 +2208,6 @@ impl HyperShardedCluster {
         // H-05: Enforce strict zero-sum conservation on monetary OwnedObjectSlot balances!
         if net_monetary_delta != 0 {
             *objs = backup;
-            for av in attempted_versions {
-                self.burned_failed_owned_versions.insert(av);
-            }
             return Err(HyperError::InvalidTx {
                 shard: shard_id,
                 index: 0,
@@ -3358,5 +3259,75 @@ mod tests {
             })
         ));
         assert_eq!(mint_cluster.owned_objects(0)[0].state_value, 1_000);
+
+        // 5. C-12 regression: Unauthenticated attacker submitting bogus owner_tags MUST NOT
+        // permanently freeze the victim's OwnedObjectSlot; honest owner at version 0 succeeds!
+        let mut dos_cluster = HyperShardedCluster::new(4, 16, 1_000).unwrap();
+        let k_atk = ModeAVerifierKey::try_new(
+            0,
+            crate::field::random_nonzero_field_elem(),
+            crate::field::random_field_elem(),
+        )
+        .unwrap();
+        dos_cluster
+            .register_owned_object_mode_a_key(0, &k_atk)
+            .unwrap();
+        let bogus_tag = dos_cluster.sign_owned_object_fast_batch(0, &[0, 1], &[-10, 10], &k_atk);
+        assert!(
+            dos_cluster
+                .execute_owned_object_fast_batch(
+                    0,
+                    &[0, 1],
+                    &[0, 4],
+                    &[0, 0],
+                    &[-10, 10],
+                    0,
+                    bogus_tag,
+                    Some(&[0xDEAD_BEEF, 0xBAD_C0DE]),
+                )
+                .is_err(),
+            "C-12: bogus owner_tags must be rejected"
+        );
+        // Honest owners submit a legitimate zero-sum transfer at version 0 with a fresh Mode A key -> MUST succeed!
+        let k_ok = ModeAVerifierKey::try_new(
+            0,
+            crate::field::random_nonzero_field_elem(),
+            crate::field::random_field_elem(),
+        )
+        .unwrap();
+        dos_cluster
+            .register_owned_object_mode_a_key(0, &k_ok)
+            .unwrap();
+        let ok0 = dos_cluster.owned_owner_key_for(0).unwrap();
+        let ok4 = dos_cluster.owned_owner_key_for(4).unwrap();
+        let good_otags = vec![
+            compute_per_owner_object_tag(ok0, 0, 0, 0, 0, -10),
+            compute_per_owner_object_tag(ok4, 0, 1, 4, 0, 10),
+        ];
+        let good_tag = dos_cluster.sign_owned_object_fast_batch(0, &[0, 1], &[-10, 10], &k_ok);
+        assert_eq!(
+            dos_cluster
+                .execute_owned_object_fast_batch(
+                    0,
+                    &[0, 1],
+                    &[0, 4],
+                    &[0, 0],
+                    &[-10, 10],
+                    0,
+                    good_tag,
+                    Some(&good_otags),
+                )
+                .unwrap(),
+            2,
+            "C-12: honest owners MUST NOT be permanently frozen by unauthenticated failed attempt"
+        );
+        // C-12 regression for L1 implicit-seq accounts: after rolled-back batch, fresh Mode A keys
+        // let honest senders execute at page = last_page + 1 without permanent freeze!
+        let retry_fresh_keys =
+            build_valid_mode_a_batches(&mut cluster, 4, 16, 4, 0, true, true, true);
+        let rcpt_ok = cluster
+            .execute_sharded_batch(&retry_fresh_keys)
+            .expect("C-12: rolled-back L1 batch must not permanently freeze honest accounts");
+        assert_eq!(rcpt_ok.block_digest.len(), 32);
     }
 }

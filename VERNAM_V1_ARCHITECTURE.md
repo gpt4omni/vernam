@@ -9,12 +9,12 @@
 
 Every deployed cryptocurrency—including Bitcoin, Ethereum, Solana, Monero, Zcash, and NIST post-quantum hash- or lattice-based ledgers—bases its integrity, authentication, or privacy on **unproven computational hardness assumptions** (integer factoring, discrete logarithms, elliptic-curve pairings, lattice shortest-vector problems, or preimage resistance of hash functions). All such assumptions collapse if $P = NP$, if new quantum or classical algebraic attacks emerge, or under long-horizon *"Harvest Now, Decrypt Later"* adversaries.
 
-**Vernam (`VRNM`)** is a dual-lane cryptocurrency core implemented in **zero-dependency Rust** (`vernam-rs`) built around **information-theoretic core primitives** over the Mersenne prime field $\mathbb{F}_{2^{127}-1}$ (OTP encryption, one-time Carter-Wegman MACs, Shamir secret sharing, and SPDZ/Beaver-triple IT-MPC), paired with clearly scoped **post-quantum hash-based and algebraic computational subsystems** where public verifiability or high-rate stream expansion is required (specifically `SHA3-256` hash-based OTS/Merkle commitments in `safety_finality.rs` and `fractal_wan_mesh.rs`, keyed `SHA3-256` PRFs / Fiat-Shamir challenges in `hyper_engine.rs` and `pipelined_tcp_cluster.rs`, and the 4-round $x^5$ algebraic PRG in `key_transport.rs::BsmStreamExpander`). No elliptic curves, RSA, pairings, or lattice assumptions are used anywhere in the stack:
+**Vernam (`VRNM`)** is a dual-lane cryptocurrency core implemented in **zero-dependency Rust** (`vernam-rs`) built around **information-theoretic core primitives** over the Mersenne prime field $\mathbb{F}_{2^{127}-1}$ (OTP encryption, one-time Carter-Wegman MACs, Shamir secret sharing, and SPDZ/Beaver-triple IT-MPC), paired with clearly scoped **post-quantum hash-based and algebraic computational subsystems** where public verifiability or high-rate stream expansion is required (specifically `SHA3-256` hash-based OTS/Merkle commitments in `safety_finality.rs` and `fractal_wan_mesh.rs`, keyed `SHA3-256` split-verifier per-sender auth / 256-bit public block tags / Fiat-Shamir challenges in `fast_engine.rs`, `turbo_express.rs`, `hyper_engine.rs`, and `pipelined_tcp_cluster.rs`, and the 4-round $x^5$ algebraic PRG in `key_transport.rs::BsmStreamExpander`). No elliptic curves, RSA, pairings, or lattice assumptions are used anywhere in the stack:
 
 1. **One-Time Pad (OTP) encryption** with crash-safe Write-Ahead Log (`WalPadBook`) burn-before-transmit discipline and volatile RAM zeroization.
 2. **4-way pipelined Carter-Wegman one-time universal MACs** over $\mathbb{F}_{2^{127}-1}$ ($\Pr[\text{forgery}] \le d / (2^{127}-1)$) with full trailing `* r` absorption and non-zero `r` enforcement.
 3. **Zero-Admin v1.0 Decentralization** combining an unbiasable, unabortable threshold-Shamir **Distributed Entropy Beacon** (`src/entropy_beacon.rs`), **Split-Process Networked Shielded IT-MPC** (`src/distributed_mpc.rs`) settling hidden-balance, hidden-amount, hidden-recipient transfers in 2 batched binary TCP RTTs with zero-leak `[rho] * [Z]` blinded Schwartz-Zippel verification, and **Dynamic Committee Resharing & Pruning** (`src/dynamic_quorum.rs`) scaling committees $(t, N) \to (t', N')$ without ever reconstructing user balances.
-4. **Verified Proof-of-Pad (`PoP`)** entropy mining (`src/pop_mining.rs`), **BB84 + Weak/Vacuum Decoy-State QKD** (`src/qkd.rs`) with `AVX-512 VPOPCNTDQ` Toeplitz privacy amplification, and a 21,000,000 `VRNM` hard-capped anti-plutocratic tokenomics engine (`src/tokenomics.rs`).
+4. **Verified Proof-of-Pad (`PoP`)** entropy mining (`src/pop_mining.rs`), **BB84 + Weak/Vacuum Decoy-State QKD** (`src/qkd.rs`) with `AVX-512 VPOPCNTDQ` Toeplitz privacy amplification, and a smooth continuous-decay + perpetual `0.5 VRNM` tail-emission anti-plutocratic tokenomics engine (`src/tokenomics.rs`, `21,000,000 VRNM` initial emission reference + permanent 20% fee burn).
 
 For performance scoping, the `fast_engine.rs` and `turbo_express.rs` multi-million-TPS numbers (such as historical v1.0 single-host runs up to 77.6M-85.7M TPS on an Intel Core i9-11900 and 5.29M TPS on a 1-vCore ARM64 VPS) are **in-process shared-memory microbenchmarks** (zero TCP sockets, zero disk persistence, small L1-hot synthetic account rings; historical v1.0 runs also predated v4.4 per-sender authentication and directed per-validator keys). Real multi-host WAN consensus throughput is governed by per-sender authentication, 2-phase Prepare+Commit QC networking, disk persistence, and physical WAN bandwidth/RTT. On a live 1-vCore ARM64 VPS (`88.216.62.115`), cross-Atlantic client finality measures **~340 ms** (**+1.3 ms** server IT-MPC compute).
 
@@ -31,19 +31,19 @@ Modern blockchains rely on complexity-theoretic conjectures rather than uncondit
 | **Classical ECC / Hash** | Bitcoin, Ethereum, Solana | secp256k1 / Ed25519 / BLS12-381 ECDLP + SHA-256 / Keccak | Broken in polynomial time by fault-tolerant quantum computers (Shor's algorithm); Grover quadratic speedup on hashes; collapses under $P = NP$. |
 | **Computational Privacy** | Monero, Zcash | RingCT / Pedersen / Bulletproofs (DL), Groth16 / Halo 2 (pairings / DL) | *"Harvest Now, Decrypt Later"* permanently deanonymizes historical chains once DL or pairing assumptions fall; soundness breaks enable undetectable silent inflation. |
 | **Post-Quantum Computational** | QRL (XMSS), ML-DSA / Lattice chains | Hash preimage / collision resistance, Module-LWE / SIS | Still computational assumptions inside $\text{NP}$; vulnerable to $P = NP$, algebraic lattice sieving breakthroughs, or hash structural cryptanalysis. |
-| **Information-Theoretic (`VRNM`)** | **Vernam (`VRNM`)** | **Shannon entropy ($I(M; C) = 0$) + Quantum No-Cloning / Uncertainty** | **Immune to unbounded computation, quantum algorithms, and $P = NP$.** Security reduces solely to threshold collusion bounds ($f < N/3$, $< t$) and physical entropy/channel integrity. |
+| **Hybrid IT Core (`VRNM`)** | **Vernam (`VRNM`)** | **Shannon entropy ($I(M; C) = 0$) + QKD on OTP/CW/Shamir/SPDZ core; PQ `SHA3-256` on public/tx-auth subsystems** | **Core OTP/CW/Shamir/SPDZ primitives are immune to unbounded computation, quantum algorithms, and $P = NP$** (subject to $f < N/3$, $< t$ collusion bounds, and physical QRNG/QKD hardware); `SHA3-256` hash subsystems and `BsmStreamExpander` remain computational. |
 
 ### 1.2 Honest Threat Model & Security Boundaries
 
 A credible engineering specification must distinguish **what is unconditionally guaranteed** from **what depends on network thresholds and physical hardware**.
 
-#### A. Unconditionally Guaranteed Properties (Even Under $P = NP$ & Infinite Compute)
+#### A. Unconditionally Guaranteed Properties (OTP/CW/Shamir/SPDZ Core Only, Even Under $P = NP$ & Infinite Compute)
 Given true uniform entropy and strictly single-use pad consumption:
 - **Perfect Link & Frame Secrecy (`src/otp.rs`, `src/turbo_crypto.rs`)**: Every OTP-encrypted ciphertext satisfies Shannon's criterion $I(M; C) = 0$; every plaintext of equal length is strictly equiprobable given the ciphertext. Fixed-size frames (`FRAME_BYTES = 256` Express / `CoverFrame = 256`, `4096 B` Shielded) eliminate payload-length leakage.
-- **Unconditional Message & Block Authentication (`src/otp.rs`, `src/bft.rs`, `src/turbo_express.rs`)**: A 128-bit single-use Carter–Wegman polynomial MAC over $\mathbb{F}_{2^{127}-1}$ bounds forgery probability to $\le d / (2^{127}-1)$ for a degree-$d$ encoding, independent of attacker compute.
+- **Unconditional Message & Block Authentication (`src/otp.rs`, `src/bft.rs`)**: A 128-bit single-use Carter-Wegman polynomial MAC over $\mathbb{F}_{2^{127}-1}$ bounds forgery probability to $\le d / (2^{127}-1)$ for a degree-$d$ encoding, independent of attacker compute. (In `src/fast_engine.rs` and `src/turbo_express.rs`, directed block seals and pairwise votes use CW/OTP while per-sender auth and 256-bit public block tags use computational `SHA3-256`; see Section 1.2(B) item 6.)
 - **Unconditional Shielded Balance, Amount & Recipient Secrecy (`src/privacy_mpc.rs`, `src/turbo_shielded.rs`, `src/distributed_mpc.rs`)**: Under $(t, N)$ Shamir secret sharing over $\mathbb{F}_{2^{127}-1}$, any coalition of at most $t - 1$ validators observes uniformly random field elements statistically independent of user balances, transfer amounts, and recipient indices.
-- **Unconditional Proof Soundness & Zero-Leak Failure Blinding**: Batched 50-check Schwartz–Zippel Random Linear Combinations (RLC) bound cheating probability to $\le 49 / (2^{127}-2) < 2^{-121}$, while multiplying $[Z]$ by a uniform non-zero secret share $[\rho]$ ensures that any failed proof opens a uniform random element $\rho Z \in \mathbb{F}_p^*$—leaking **zero bits** of sender balance or concurrent deposits.
-- **Unconditional QKD Eavesdropper & PNS Detection (`src/qkd.rs`)**: BB84 QBER sampling ($\text{QBER} \le 0.11$), Weak/Vacuum Decoy-State yield ratios, 128-bit Carter–Wegman reconciliation confirmation tags, and 2-universal Toeplitz privacy amplification extract keys within $\le 2^{-100}$ trace distance of uniform per 256-byte block.
+- **Unconditional Proof Soundness & Zero-Leak Failure Blinding**: Batched 50-check Schwartz-Zippel Random Linear Combinations (RLC) bound cheating probability to $\le 49 / (2^{127}-2) < 2^{-121}$, while multiplying $[Z]$ by a uniform non-zero secret share $[\rho]$ ensures that any failed proof opens a uniform random element $\rho Z \in \mathbb{F}_p^*$, leaking **zero bits** of sender balance or concurrent deposits.
+- **Unconditional QKD Eavesdropper & PNS Detection (`src/qkd.rs`)**: BB84 QBER sampling ($\text{QBER} \le 0.11$), Weak/Vacuum Decoy-State yield ratios, 128-bit Carter-Wegman reconciliation confirmation tags, and 2-universal Toeplitz privacy amplification extract keys within $\le 2^{-100}$ trace distance of uniform per 256-byte block.
 
 #### B. Explicit Non-Unconditional Boundaries (Honest Constraints)
 1. **Byzantine & Privacy Collusion Thresholds**:
@@ -59,7 +59,7 @@ Given true uniform entropy and strictly single-use pad consumption:
    - Uniform-size `CoverFrame` (256 B) and fixed 4096 B shielded frames defeat payload-length fingerprinting, but global passive ISP correlation over public TCP requires constant-rate link-layer cover traffic or dedicated dark-fiber validator meshes.
 6. **Separation of Pure Information-Theoretic vs. Computational Subsystems**:
    - **Pure Information-Theoretic Core** (conditional only on true physical entropy/QKD pads and collusion thresholds): `src/otp.rs` (OTP + CW MAC), `src/turbo_crypto.rs` (SIMD OTP XOR, 4-way CW MAC, Toeplitz PA), `src/privacy_mpc.rs` / `src/turbo_shielded.rs` / `src/distributed_mpc.rs` / `src/turbo_spdz.rs` (Shamir/SPDZ IT-MPC), `src/entropy_beacon.rs` (Shamir commit-reveal), and `src/qkd.rs` (BB84 + decoy-state QKD).
-   - **Post-Quantum Computational / Hash-Based Subsystems** (rely on `SHA3-256` collision/preimage/PRF security or algebraic PRG hardness, NOT pure Shannon information theory): `src/safety_finality.rs` (WOTS+/hash-OTS public validator signatures & Merkle checkpoints), `src/fractal_wan_mesh.rs` (`SHA3-256` DA Merkle trees, Merkle Sum Tree fraud proofs, and nullifiers), `src/hyper_engine.rs` & `src/pipelined_tcp_cluster.rs` (keyed `SHA3-256` per-tx/per-owner/per-frame PRFs and Fiat-Shamir `gamma` derivation), and `src/key_transport.rs::BsmStreamExpander` (4-round $x^5$ algebraic PRG expanding a fixed 128 B seed across epochs).
+   - **Post-Quantum Computational / Hash-Based Subsystems** (rely on `SHA3-256` collision/preimage/PRF security or algebraic PRG hardness, NOT pure Shannon information theory): `src/safety_finality.rs` (WOTS+/hash-OTS public validator signatures & Merkle checkpoints), `src/fractal_wan_mesh.rs` (`SHA3-256` DA Merkle trees, Merkle Sum Tree fraud proofs, and nullifiers), `src/fast_engine.rs` & `src/turbo_express.rs` (keyed `SHA3-256` split-verifier per-sender auth tags and 256-bit `SHA3-256` public block commitment tags, paired with directed CW block seals and OTP+CW BFT votes), `src/hyper_engine.rs` & `src/pipelined_tcp_cluster.rs` (keyed `SHA3-256` per-tx/per-owner/per-frame PRFs, 256-bit block digests, and Fiat-Shamir `gamma` derivation), and `src/key_transport.rs::BsmStreamExpander` (4-round $x^5$ algebraic PRG expanding a fixed 128 B seed across epochs).
 
 ---
 
@@ -299,15 +299,15 @@ Instead of energy-burning SHA-256 Proof-of-Work or plutocratic coin-weighted Pro
          Watermarked asynchronous key ring serves bursts at RAM speed; wipes all raw sifted bits.
 ```
 
-### 4.3 Tokenomics, Hard Supply Cap & Slashing (`src/tokenomics.rs`)
+### 4.3 Tokenomics, Smooth Continuous Decay, Perpetual Tail Emission & Slashing (`src/tokenomics.rs`)
 
 | Parameter | Specification in `src/tokenomics.rs` | Invariant / Purpose |
 | :--- | :--- | :--- |
-| **Base Unit & Hard Cap** | `1 VRNM = 10^8 vern`; `MAX_SUPPLY = 21,000,000 VRNM` | Runtime hard clamp; exact conservation `circulating + burned == minted` |
-| **Halving Schedule** | `INITIAL_EPOCH_REWARD = 50 VRNM`, halving every `210,000` epochs | Exact geometric sum strictly `< MAX_SUPPLY` across all 64 eras |
+| **Base Unit & Supply Ceiling** | `1 VRNM = 10^8 vern`; initial emission reference `MAX_SUPPLY = 21,000,000 VRNM`; dynamic ceiling `max_cumulative_supply_at_epoch(e) = 21,000,000 VRNM + e * 0.5 VRNM` | Exact conservation `circulating + burned == minted`; perpetual validator security budget offset by permanent 20% fee burn |
+| **Smooth Decay + Tail Emission** | `INITIAL_EPOCH_REWARD = 50 VRNM`, smooth deterministic Q60 integer decay `(1 - 2^-14)^e` down to perpetual `TAIL_EMISSION_FLOOR = 0.5 VRNM` (`50,000,000 vern`, reached by epoch `80,000`) | Eliminates discrete halving cliffs and zero-subsidy fee-only insecurity while remaining net deflationary under high transaction demand |
 | **Anti-Plutocracy PoP Rewards** | **70%** (`7,000 bps`) equal split across active honest validators; **30%** (`3,000 bps`) weighted by capped verified entropy score | `DEFAULT_MAX_ENTROPY_SCORE_CAP = 1,000` prevents datacenter monopolization; zero stake-compounding wealth |
 | **Dual-Lane Pad-Burn Fees** | `Express`: 256 B frame, `10,000 vern` (`0.0001 VRNM`); `Shielded`: 4096 B frame + Beaver triples + bucket, `250,000 vern` (`0.0025 VRNM`) | Default **80%** to active honest validators / **20%** (`2,000 bps`) permanently burned |
-| **Flat Validator Bond & Slashing** | Flat `10,000 VRNM` bond per validator (`voting_power() == 1`) | `Equivocation`: **100% burn** + permanent ejection; `InconsistentMpcShare`: **50% burn** + jail; `ExtendedDowntime`: **10% burn** + offline; all receipts authenticated with `OneTimeAuditKey` |
+| **Flat Validator Bond & Slashing** | Flat `10,000 VRNM` bond per validator (`voting_power() == 1`, probation enforced across offline/jail cycles via `probation_end_epoch`) | `Equivocation`: **100% burn** + permanent ejection; `InconsistentMpcShare`: **50% burn** + jail; `ExtendedDowntime`: **10% burn** + offline; all receipts authenticated with `OneTimeAuditKey` |
 
 ---
 
@@ -324,7 +324,7 @@ Every figure below is a historical v1.0 measurement from the `vernam-rs` release
 | **Toeplitz QKD Privacy Amplification** | `avx512f + avx512vpopcntdq` 8-way tiled | **177 - 271.8 Mbps** | In-memory 2-universal GF(2) hashing, 256 B L1-hot blocks |
 | **Turbo Express Lane (`VRNM-Fast`, In-Process Microbench)** | 4 threads in shared RAM, zero TCP/disk | **77.6M - 85.7M TPS** (v1.0 unauth ring) | In-process shared-memory microbenchmark only (16 KiB L1-hot ring, zero networking/disk; predated v4.4 per-sender auth + directed keys + CW trailing `* r` fix) |
 | **Turbo Shielded Lane (`VRNM-Private`, In-Process Microbench)** | 16 threads in shared RAM, 64 buckets | **1.46M - 1.66M TPS** (v1.0 online-only) | In-process shared-memory microbenchmark (0 network RTTs, excludes offline Beaver preprocessing) |
-| **BIP-152 Compact Batch Relay** | 5,000-tx batch wire encoding | **3.00x bandwidth reduction** (v1.0 24B tx) | 8B CW short IDs per pre-propagated tx (v4.4 adds 64B per-sender auth tags to full tx wire format) |
+| **BIP-152 Compact Batch Relay** | 5,000-tx batch wire encoding | **~11x bandwidth reduction** (v4.5 88B signed tx; historical v1.0 24B unsigned tx: 3.00x) | 8B CW short IDs per pre-propagated 88-byte signed `CompactTx`/`TurboTx` (`24B body + 64B 4x16B split-verifier auth`) |
 
 ### 5.2 Live Cloud VPS Measurements (1-vCore ARM64 VPS `88.216.62.115`, Ubuntu 24.04)
 
@@ -342,11 +342,11 @@ Every figure below is a historical v1.0 measurement from the `vernam-rs` release
 
 ### 6.1 Comparative Analysis: Vernam (`VRNM`) vs. Existing Cryptocurrencies
 
-| Dimension | **Vernam (`VRNM` v1.0)** | **Bitcoin (`BTC`)** | **Ethereum (`ETH`)** | **Solana (`SOL`)** | **Monero (`XMR`)** | **Zcash (`ZEC`)** | **QRL (`QRL`)** |
+| Dimension | **Vernam (`VRNM` v4.5)** | **Bitcoin (`BTC`)** | **Ethereum (`ETH`)** | **Solana (`SOL`)** | **Monero (`XMR`)** | **Zcash (`ZEC`)** | **QRL (`QRL`)** |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Security Basis** | **Shannon IT + Quantum Mechanics** | ECDLP (secp256k1) + SHA-256 | BLS12-381 / secp256k1 + Keccak | Ed25519 + SHA-256 | Ed25519 + RingCT / Bulletproofs | Halo 2 / Groth16 (DL / pairings) | XMSS (SHA-256 hash trees) |
-| **Quantum (Shor/Grover) Safe?** | **Yes (Unconditional)** | No (exposed pubkeys / reuse) | No (BLS/ECDSA) | No (Ed25519) | No (DL breaks privacy & sigs) | No (DL/pairings break privacy & soundness) | Yes (against Shor; Grover halves hash bits) |
-| **Immune to $P = NP$?** | **Yes** (with QRNG/QKD HW) | No | No | No | No | No | No (hash preimages $\in \text{NP}$) |
+| **Security Basis** | **Hybrid: Shannon IT core (OTP/CW/Shamir/SPDZ) + QKD + PQ `SHA3-256` hash subsystems** | ECDLP (secp256k1) + SHA-256 | BLS12-381 / secp256k1 + Keccak | Ed25519 + SHA-256 | Ed25519 + RingCT / Bulletproofs | Halo 2 / Groth16 (DL / pairings) | XMSS (SHA-256 hash trees) |
+| **Quantum (Shor/Grover) Safe?** | **Yes** (Unconditional on OTP/CW/Shamir/SPDZ core; Grover-resilient 256-bit `SHA3-256` on hash subsystems) | No (exposed pubkeys / reuse) | No (BLS/ECDSA) | No (Ed25519) | No (DL breaks privacy & sigs) | No (DL/pairings break privacy & soundness) | Yes (against Shor; Grover halves hash bits) |
+| **Immune to $P = NP$?** | **OTP/CW/Shamir/SPDZ core only** (with QRNG/QKD HW; `SHA3-256` tx auth, 256-bit block hashes, DA Merkle trees, WOTS+ wallets & PRG are computational) | No | No | No | No | No | No (hash preimages $\in \text{NP}$) |
 | **Native Confidentiality** | **IT-MPC Shielded** (hidden balance, amount, $K=16$ recipient bucket; $< t$ secrecy) | None (transparent UTXO) | None (transparent accounts) | None (transparent accounts) | Default computational (RingCT + stealth) | Opt-in computational zk-SNARKs | None (transparent) |
 | **Consensus & Sybil Resistance** | 2-phase IT-BFT + flat-bond Proof-of-Pad (`1 seat = 1 vote`) | Nakamoto PoW (SHA-256 ASICs) | Gasper PoS (coin-weighted) | Tower BFT + PoH (coin-weighted) | RandomX PoW | Equihash PoW | RandomX PoW (PoS planned) |
 | **Public Non-Interactive SPV?** | **No** (pairwise CW quorum certs; honest trade-off) | Yes | Yes | Yes | Yes | Yes | Yes (large stateful XMSS sigs) |
@@ -384,7 +384,7 @@ Software alone achieves an **A-** security posture because OS CSPRNGs (`/dev/ura
 | [`src/turbo_crypto.rs`](src/turbo_crypto.rs) | Runtime-dispatched `AVX-512F`/`AVX2`/`u64` OTP XOR, 4-way fused CW MAC, `VPOPCNTDQ` Toeplitz PA |
 | [`src/bft.rs`](src/bft.rs) | Reference 2-phase batched IT-BFT, view changes, offline quorum catch-up, Web-of-Trust registry |
 | [`src/fast_engine.rs`](src/fast_engine.rs) | BIP-152 CW compact batch relay, flat `IndexedLedger` + LIFO undo log, compile-time `Lagrange3Of4` |
-| [`src/turbo_express.rs`](src/turbo_express.rs) | 24-byte `TurboTx`, 4-way CW block seals, persistent 4-thread cache-aligned BFT Express cluster |
+| [`src/turbo_express.rs`](src/turbo_express.rs) | 88-byte signed `TurboTx` (`24B body + 64B split-verifier auth`), 4-way CW block seals, full 256-bit `SHA3-256` block tags, persistent 4-thread cache-aligned BFT Express cluster |
 | [`src/privacy_mpc.rs`](src/privacy_mpc.rs) | `LagrangeCache`, `BeaverPool`, `ShardedPrivateLedger`, Proactive Secret Sharing (PSS), `CoverFrame` |
 | [`src/turbo_shielded.rs`](src/turbo_shielded.rs) | Beaver Square Pairs, `BeaverStar16`, 50-check Schwartz–Zippel RLC + `[rho]*[Z]` blinding, persistent sharded pool |
 | [`src/entropy_beacon.rs`](src/entropy_beacon.rs) | **v1.0** Autonomous unbiasable, unabortable Threshold Shamir Commit-Reveal Entropy Beacon |
@@ -393,6 +393,6 @@ Software alone achieves an **A-** security posture because OS CSPRNGs (`/dev/ura
 | [`src/p2p_node.rs`](src/p2p_node.rs) | Decentralized multi-VPS P2P daemon, DNS/IP seed bootstrap, transitive `/p2p/peers` gossip & block sync |
 | [`src/pop_mining.rs`](src/pop_mining.rs) | Commit-then-challenge Proof-of-Pad audits (monobit, Wald–Wolfowitz runs, Beaver checks, QKD bounds, auto-slash) |
 | [`src/qkd.rs`](src/qkd.rs) | BB84 + Weak/Vacuum Decoy-State QKD, Cascade + 128-bit CW confirmation tag, Toeplitz PA, `BufferedQkdPool`, ETSI 014 trait |
-| [`src/tokenomics.rs`](src/tokenomics.rs) | 21M `VRNM` halving cap, 70/30 anti-plutocratic PoP rewards, 80/20 pad-burn fees, flat-bond slashing |
+| [`src/tokenomics.rs`](src/tokenomics.rs) | Smooth continuous-decay + perpetual `0.5 VRNM` tail emission (`21M VRNM` initial reference), 70/30 anti-plutocratic PoP rewards, 80/20 pad-burn fees, flat-bond slashing |
 | [`src/wallet.rs`](src/wallet.rs) | Crash-safe disk-persisted `VernamWallet` (`0600`) & auto-discovering zero-dependency HTTP/1.1 RPC client |
 | [`src/testnet_server.rs`](src/testnet_server.rs) & [`src/explorer_ui.rs`](src/explorer_ui.rs) | Zero-dependency HTTP/1.1 testnet server and dark-mode explorer UI |

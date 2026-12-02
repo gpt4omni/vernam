@@ -1429,9 +1429,12 @@ impl InvalidStateFraudProof {
         let empty_genesis_root = crate::state_validity::compute_merkle_root::<
             crate::protocol_bridge::Sha3StateHash256,
         >(&[]);
-        // C-09: Authenticate height-1 parent_header strictly against pinned checkpoint[0],
-        // locked_headers[0], or canonical empty-genesis roots/zero-supply (never accept arbitrary
-        // fabricated height-0 parent headers).
+        let empty_genesis_state_supply_root = crate::state_validity::bind_state_and_supply_root(
+            &empty_genesis_root,
+            &crate::state_validity::SupplySnapshot::default(),
+        );
+        // C-02 & C-09: Authenticate height-1 parent_header strictly against pinned checkpoint[0],
+        // locked_headers[0], or canonical empty-genesis roots/zero-supply (bound via state_root).
         let parent_authenticated = if self.offending_header.height == 1 {
             if let Some(cp0) = checkpoints.get(&0) {
                 self.parent_header.height == 0
@@ -1448,7 +1451,7 @@ impl InvalidStateFraudProof {
                     && self.parent_header.total_minted == 0
                     && self.parent_header.total_burned == 0
                     && self.parent_header.circulating_supply == 0
-                    && ct_eq_32(&self.parent_header.state_root, &empty_genesis_root)
+                    && ct_eq_32(&self.parent_header.state_root, &empty_genesis_state_supply_root)
                     && ct_eq_32(&self.parent_header.nullifier_root, &empty_genesis_root)
             }
         } else if let Some(locked_p) = locked_headers.get(&self.parent_header.height) {
@@ -1481,11 +1484,20 @@ impl InvalidStateFraudProof {
             if sfp.kind == crate::state_validity::FraudProofKind::SpdzMacCheaterBlame {
                 return false;
             }
+            // C-02: Bind ALL 7 SupplySnapshot sub-fields for both bad_header and prev_header!
+            let expected_bad_state_root = crate::state_validity::bind_state_and_supply_root(
+                &sfp.bad_header.state_root,
+                &sfp.bad_header.supply,
+            );
+            let expected_prev_state_root = crate::state_validity::bind_state_and_supply_root(
+                &sfp.prev_header.state_root,
+                &sfp.prev_header.supply,
+            );
             let headers_match = sfp.offending_height == self.offending_header.height
                 && sfp.bad_header.height == self.offending_header.height
                 && sfp.bad_header.epoch == self.offending_header.epoch
                 && ct_eq_32(&sfp.bad_header.tx_root, &self.offending_header.tx_root)
-                && ct_eq_32(&sfp.bad_header.state_root, &self.offending_header.state_root)
+                && ct_eq_32(&expected_bad_state_root, &self.offending_header.state_root)
                 && ct_eq_32(
                     &sfp.bad_header.nullifier_root,
                     &self.offending_header.nullifier_root,
@@ -1496,7 +1508,7 @@ impl InvalidStateFraudProof {
                     == self.offending_header.circulating_supply
                 && sfp.prev_header.height == self.parent_header.height
                 && sfp.prev_header.epoch == self.parent_header.epoch
-                && ct_eq_32(&sfp.prev_header.state_root, &self.parent_header.state_root)
+                && ct_eq_32(&expected_prev_state_root, &self.parent_header.state_root)
                 && ct_eq_32(
                     &sfp.prev_header.nullifier_root,
                     &self.parent_header.nullifier_root,
@@ -1537,9 +1549,11 @@ impl InvalidStateFraudProof {
                 >(&sfp, &DynTxAuthRef(custom_tx_v))
                 .is_ok()
             } else {
-                let tx_v = crate::protocol_bridge::UnifiedTxAuthVerifier::public_ots(
+                // H-08: Wire active_committee + consensus verifier into ShieldWithdraw auth check!
+                let tx_v = crate::protocol_bridge::BorrowedPublicTxAuthVerifier::new(
                     chain_id,
                     self.offending_header.height,
+                    active_committee.map(|c| (c, verifier)),
                 );
                 crate::state_validity::verify_state_fraud_proof::<
                     crate::protocol_bridge::Sha3StateHash256,
@@ -2150,9 +2164,11 @@ impl FinalityGuard {
         self.active_committee = Some(new_set);
         self.current_epoch = header.recovery_epoch;
         self.shard_id = Some(header.shard_id);
-        // Prune stale cartel headers strictly above the recovery checkpoint height (H-26).
-        self.locked_headers.retain(|&h, _| h <= cp.height);
-        self.locked_qcs.retain(|&h, _| h <= cp.height);
+        // H-07: Prune stale pre-recovery locked header/QC AT AND ABOVE cp.height (`h < cp.height`)
+        // so full nodes and newly synced light clients both anchor `cp.height + 1` to the new
+        // RecoveryGenesisHeader checkpoint and its recovery_epoch without partitioning!
+        self.locked_headers.retain(|&h, _| h < cp.height);
+        self.locked_qcs.retain(|&h, _| h < cp.height);
         if let Some((_ep, minted)) = anchored_supply {
             self.checkpoint_supply
                 .insert(cp.height, (header.recovery_epoch, minted));
@@ -3149,5 +3165,83 @@ mod tests {
                 .is_err(),
             "C-23: arbitrary unpinned committee & height-0 history wipe MUST be rejected"
         );
+    }
+
+    #[test]
+    fn test_h07_glass_break_recovery_prunes_stale_locked_header_at_cp_height() {
+        let (keys, mut reg) = make_committee(4);
+        let new_keys: Vec<HashOtsValidatorKey> = (10..14u64)
+            .map(|id| HashOtsValidatorKey::from_seed_with_height(id, [id as u8; 32], 4))
+            .collect();
+        for k in &new_keys {
+            reg.register_public_key(k.public_key());
+        }
+
+        let mut fg = FinalityGuard::new(4, 0).unwrap();
+        fg.set_active_committee((0..4).collect());
+        let old_refs: Vec<&HashOtsValidatorKey> = keys.iter().collect();
+
+        let h1 = sample_header(1, GENESIS_HEADER_HASH, 0x01);
+        fg.check_and_lock_header(&h1, &sign_header(&h1, VotePhase::Commit, &old_refs), &reg)
+            .unwrap();
+        let h2 = sample_header(2, h1.header_hash(), 0x02);
+        fg.check_and_lock_header(&h2, &sign_header(&h2, VotePhase::Commit, &old_refs), &reg)
+            .unwrap();
+
+        // Trigger safety freeze via 2 equivocators at height 2.
+        let mut h2_evil = h2.clone();
+        h2_evil.state_root = [0xEE; 32];
+        let _ = fg.check_and_lock_header(
+            &h2_evil,
+            &sign_header(&h2_evil, VotePhase::Commit, &old_refs[0..3]),
+            &reg,
+        );
+        assert!(fg.is_safety_frozen());
+
+        // Build pinned RecoveryCommitteePlan at last_safe_checkpoint.height = 2 with recovery_epoch = 2 (> old_epoch + 1 = 1, <= height 3).
+        let plan = crate::glass_break::RecoveryCommitteePlan {
+            shard_id: 0,
+            compromised_epoch: 0,
+            recovery_epoch: 2,
+            last_safe_checkpoint: SubjectiveCheckpoint {
+                height: 2,
+                header_hash: h2.header_hash(),
+                state_root: h2.state_root,
+                validator_set_root: h2.validator_set_root,
+            },
+            reconstituted_committee: vec![10, 11, 12, 13],
+            slashed_offenders: fg.slashed_equivocators().iter().copied().collect(),
+            recovery_seed: [0x44; 32],
+            fraud_bundle_root: [0x55; 32],
+        };
+        fg.pin_recovery_plan(&plan);
+        let mut rec_hdr = plan.build_genesis_header();
+        let rec_msg = rec_hdr.sign_bytes();
+        rec_hdr.signatures = new_keys.iter().map(|k| k.sign_message(&rec_msg)).collect();
+
+        fg.apply_glass_break_recovery(&rec_hdr, &reg, &[10, 11, 12, 13])
+            .expect("pinned glass-break recovery must succeed");
+        assert!(
+            fg.locked_header(2).is_none(),
+            "H-07: stale locked_headers[cp.height] MUST be pruned on recovery"
+        );
+
+        // Height cp.height + 1 (3) anchored to rec_hdr.header_hash() with epoch = 2 MUST succeed
+        // on BOTH the recovered full node AND a newly synced light client!
+        let new_refs: Vec<&HashOtsValidatorKey> = new_keys.iter().collect();
+        let mut h3 = sample_header(3, rec_hdr.header_hash(), 0x33);
+        h3.epoch = 2;
+        h3.total_minted = h2.total_minted;
+        h3.circulating_supply = h2.circulating_supply;
+        h3.total_burned = h2.total_burned;
+        let qc3 = sign_header(&h3, VotePhase::Commit, &new_refs);
+        fg.check_and_lock_header(&h3, &qc3, &reg)
+            .expect("H-07: recovered full node must accept cp.height + 1 anchored to RecoveryGenesisHeader");
+
+        let mut lc = LightClient::new_with_committee(10..14u64).unwrap();
+        lc.pin_checkpoint_with_supply(rec_hdr.to_subjective_checkpoint(), 2, h2.total_minted)
+            .unwrap();
+        lc.verify_and_accept_header(&h3, &qc3, &reg)
+            .expect("H-07: newly synced light client must agree with full node at cp.height + 1");
     }
 }

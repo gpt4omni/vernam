@@ -250,6 +250,21 @@ impl SupplySnapshot {
     }
 }
 
+/// Canonical 256-bit state-plus-supply commitment binding an account-tree `account_state_root`
+/// and ALL 7 [`SupplySnapshot`] fields (`total_minted`, `circulating_supply`, `total_burned`,
+/// `total_bonded`, `liquid_supply`, `shielded_pool_locked`, `express_balances_sum`) into
+/// `safety_finality::BlockHeader.state_root` (C-02).
+pub fn bind_state_and_supply_root(
+    account_state_root: &[u8; 32],
+    supply: &SupplySnapshot,
+) -> [u8; 32] {
+    let mut preimage = [0u8; 27 + 32 + 56];
+    preimage[0..27].copy_from_slice(b"VRNM_STATE_SUPPLY_COMMIT_V1");
+    preimage[27..59].copy_from_slice(account_state_root);
+    preimage[59..115].copy_from_slice(&supply.to_bytes());
+    crate::keccak::sha3_256(&preimage)
+}
+
 /// Publicly verifiable block header committing to height, epoch, state root, tx root, nullifier root, and supply.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlockValidityHeader {
@@ -275,6 +290,12 @@ impl BlockValidityHeader {
         buf.extend_from_slice(&self.nullifier_root);
         buf.extend_from_slice(&self.supply.to_bytes());
         H::hash(b"VRNM-BLOCK-HDR", &buf)
+    }
+
+    /// Compute the consensus `BlockHeader.state_root` binding both `self.state_root` and all 7
+    /// `self.supply` sub-fields (C-02).
+    pub fn consensus_state_root(&self) -> [u8; 32] {
+        bind_state_and_supply_root(&self.state_root, &self.supply)
     }
 }
 
@@ -1450,20 +1471,50 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
     }
 }
 
-/// Encode a cryptographically verifiable BDOZ pairwise MAC mismatch transcript (100 bytes)
-/// bound to `bad_header_hash` for inclusion in [`BlameCertificate::transcript_bytes`].
+/// Anchored pre-opening BDOZ pairwise key commitment registry:
+/// `(session_id, victim_vid, culprit_vid) -> SHA3-256 commitment` (C-03).
+pub type BdozKeyCommitmentMap = BTreeMap<(u64, u64, u64), [u8; 32]>;
+
+/// Compute the blinded pre-opening commitment anchoring a BDOZ pairwise MAC key `(k, s)` for
+/// `(session_id, victim_vid, culprit_vid)` prior to SPDZ opening (C-03).
+pub fn compute_bdoz_key_commitment(
+    session_id: u64,
+    victim_vid: u64,
+    culprit_vid: u64,
+    k: u128,
+    s: u128,
+    rho: &[u8; 16],
+) -> [u8; 32] {
+    let mut preimage = [0u8; 22 + 8 + 8 + 8 + 16 + 16 + 16];
+    preimage[0..22].copy_from_slice(b"VRNM_BDOZ_KEY_COMMIT_1");
+    preimage[22..30].copy_from_slice(&session_id.to_le_bytes());
+    preimage[30..38].copy_from_slice(&victim_vid.to_le_bytes());
+    preimage[38..46].copy_from_slice(&culprit_vid.to_le_bytes());
+    preimage[46..62].copy_from_slice(&k.to_le_bytes());
+    preimage[62..78].copy_from_slice(&s.to_le_bytes());
+    preimage[78..94].copy_from_slice(rho);
+    crate::keccak::sha3_256(&preimage)
+}
+
+/// Encode a cryptographically verifiable, pre-committed BDOZ pairwise MAC mismatch transcript
+/// (124 bytes, fitting inline inside `BlameCertificate::to_compact_fraud_bytes` <= 128 B)
+/// bound to `bad_header_hash`, `victim_vid`, and 128-bit blinding nonce `rho` (C-03).
 ///
-/// Layout: `b"SBDZ"(4) | bad_header_hash(32) | k(16) | s(16) | x_i(16) | bad_tag(16)` (100 B).
+/// Layout: `b"SBD2"(4) | bad_header_hash(32) | victim_vid(8) | rho(16) | k(16) | s(16) | x_i(16) | bad_tag(16)` (124 B).
 pub fn encode_verifiable_spdz_bdoz_blame_transcript(
     bad_header_hash: [u8; 32],
+    victim_vid: u64,
+    rho: [u8; 16],
     k: u128,
     s: u128,
     x_i: u128,
     bad_tag: u128,
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(100);
-    out.extend_from_slice(b"SBDZ");
+    let mut out = Vec::with_capacity(124);
+    out.extend_from_slice(b"SBD2");
     out.extend_from_slice(&bad_header_hash);
+    out.extend_from_slice(&victim_vid.to_le_bytes());
+    out.extend_from_slice(&rho);
     out.extend_from_slice(&k.to_le_bytes());
     out.extend_from_slice(&s.to_le_bytes());
     out.extend_from_slice(&x_i.to_le_bytes());
@@ -1485,31 +1536,47 @@ pub fn encode_verifiable_spdz_noncanon_blame_transcript(
 }
 
 /// Verify a structured SPDZ blame transcript cryptographically against `expected_bad_header_hash`
-/// (optionally passing `None` when checking standalone blame transcripts outside a block context).
+/// AND (for `SBD2`) against pre-committed BDOZ key commitments `bdoz_key_commitments` (C-03).
+///
+/// Fails closed whenever a BDOZ `(k, s)` transcript is uncommitted or mismatches its pre-opening
+/// commitment, preventing zero-stake forgery of `SpdzBlame` against honest validators.
 pub fn verify_spdz_blame_transcript(
     cert: &BlameCertificate,
     expected_bad_header_hash: Option<&[u8; 32]>,
+    culprit_vid: u64,
+    bdoz_key_commitments: Option<&BdozKeyCommitmentMap>,
 ) -> Result<(), FraudProofVerifyError> {
     if cert.culprit_party.is_none() {
         return Err(FraudProofVerifyError::ProofDoesNotDemonstrateFraud);
     }
     let tb = &cert.transcript_bytes;
-    if tb.len() == 100 && &tb[0..4] == b"SBDZ" {
+    if tb.len() == 124 && &tb[0..4] == b"SBD2" {
         if let Some(exp) = expected_bad_header_hash {
             if !crate::keccak::ct_eq_32(exp, tb[4..36].try_into().unwrap()) {
                 return Err(FraudProofVerifyError::ProofDoesNotDemonstrateFraud);
             }
         }
-        let k = u128::from_le_bytes(tb[36..52].try_into().unwrap());
-        let s = u128::from_le_bytes(tb[52..68].try_into().unwrap());
-        let x_i = u128::from_le_bytes(tb[68..84].try_into().unwrap());
-        let bad_tag = u128::from_le_bytes(tb[84..100].try_into().unwrap());
+        let victim_vid = u64::from_le_bytes(tb[36..44].try_into().unwrap());
+        let rho: [u8; 16] = tb[44..60].try_into().unwrap();
+        let k = u128::from_le_bytes(tb[60..76].try_into().unwrap());
+        let s = u128::from_le_bytes(tb[76..92].try_into().unwrap());
+        let x_i = u128::from_le_bytes(tb[92..108].try_into().unwrap());
+        let bad_tag = u128::from_le_bytes(tb[108..124].try_into().unwrap());
         if k == 0
             || k >= crate::field::PRIME_P
             || s >= crate::field::PRIME_P
             || x_i >= crate::field::PRIME_P
             || bad_tag >= crate::field::PRIME_P
         {
+            return Err(FraudProofVerifyError::ProofDoesNotDemonstrateFraud);
+        }
+        // C-03: Strict fail-closed verification of pre-opening BDOZ key commitment!
+        let commitments = bdoz_key_commitments.ok_or(FraudProofVerifyError::MissingWitness)?;
+        let anchored = commitments
+            .get(&(cert.session_id, victim_vid, culprit_vid))
+            .ok_or(FraudProofVerifyError::MissingWitness)?;
+        let computed = compute_bdoz_key_commitment(cert.session_id, victim_vid, culprit_vid, k, s, &rho);
+        if !crate::keccak::ct_eq_32(anchored, &computed) {
             return Err(FraudProofVerifyError::ProofDoesNotDemonstrateFraud);
         }
         let expected_tag = crate::field::add_mod(crate::field::mul_mod(k, x_i), s);
@@ -1568,16 +1635,16 @@ pub fn spdz_pre_opening_noncanon_sign_bytes(
     out
 }
 
-/// Derive the culprit's pre-opening SPDZ signing bytes directly from a structured `SBDZ`/`SNOC`
-/// transcript, excluding the victim's secret `(k, s)` keys (H-25).
+/// Derive the culprit's pre-opening SPDZ signing bytes directly from a structured `SBD2`/`SNOC`
+/// transcript, excluding the victim's secret `(k, s)` keys (H-25, C-03).
 pub fn spdz_blame_culprit_sign_bytes(
     bad_header_hash: &[u8; 32],
     culprit_vid: u64,
     transcript_bytes: &[u8],
 ) -> Result<Vec<u8>, FraudProofVerifyError> {
-    if transcript_bytes.len() == 100 && &transcript_bytes[0..4] == b"SBDZ" {
-        let x_i = u128::from_le_bytes(transcript_bytes[68..84].try_into().unwrap());
-        let bad_tag = u128::from_le_bytes(transcript_bytes[84..100].try_into().unwrap());
+    if transcript_bytes.len() == 124 && &transcript_bytes[0..4] == b"SBD2" {
+        let x_i = u128::from_le_bytes(transcript_bytes[92..108].try_into().unwrap());
+        let bad_tag = u128::from_le_bytes(transcript_bytes[108..124].try_into().unwrap());
         Ok(spdz_pre_opening_bdoz_sign_bytes(
             bad_header_hash,
             culprit_vid,
@@ -1597,12 +1664,14 @@ pub fn spdz_blame_culprit_sign_bytes(
 }
 
 /// Cryptographically verify a `StateFraudProof` of kind `SpdzMacCheaterBlame` by validating BOTH
-/// the algebraic BDOZ/SNOC transcript AND the culprit's pre-opening broadcast signature (C-09, H-25).
+/// the pre-committed algebraic BDOZ/SNOC transcript AND the culprit's pre-opening broadcast
+/// signature (C-03, C-09, H-25).
 pub fn verify_authenticated_spdz_blame_proof<H: StateHash256>(
     proof: &StateFraudProof,
     culprit_vid: u64,
     culprit_sig: &crate::safety_finality::ValidatorVoteSig,
     verifier: &dyn crate::safety_finality::ConsensusAuthVerifier,
+    bdoz_key_commitments: Option<&BdozKeyCommitmentMap>,
 ) -> Result<(), FraudProofVerifyError> {
     if proof.kind != FraudProofKind::SpdzMacCheaterBlame {
         return Err(FraudProofVerifyError::ProofDoesNotDemonstrateFraud);
@@ -1615,7 +1684,7 @@ pub fn verify_authenticated_spdz_blame_proof<H: StateHash256>(
         .blame_cert
         .as_ref()
         .ok_or(FraudProofVerifyError::MissingWitness)?;
-    verify_spdz_blame_transcript(cert, Some(&bad_hash))?;
+    verify_spdz_blame_transcript(cert, Some(&bad_hash), culprit_vid, bdoz_key_commitments)?;
     if culprit_sig.validator_id != culprit_vid {
         return Err(FraudProofVerifyError::ProofDoesNotDemonstrateFraud);
     }
@@ -2273,15 +2342,19 @@ mod tests {
         assert_eq!(fp_root.kind, FraudProofKind::InvalidStateRoot);
         assert!(verify_state_fraud_proof::<DefaultFieldSpongeHash256, _>(&fp_root, &verifier).is_ok());
 
-        // 7. FraudProofKind::SpdzMacCheaterBlame (C-09: unauthenticated stateless verify MUST FAIL;
-        // culprit-signed verify_authenticated_spdz_blame_proof MUST SUCCEED!)
+        // 7. FraudProofKind::SpdzMacCheaterBlame (C-03, C-09: unauthenticated stateless verify
+        // AND uncommitted BDOZ (k, s) MUST FAIL; pre-committed + culprit-signed MUST SUCCEED!)
         let bad_hash = bad_hdr_root.header_hash::<DefaultFieldSpongeHash256>();
         let k = 0x1234_5678_9ABC_DEF1u128;
         let s = 0xFEDC_BA98_7654_3210u128;
+        let victim_vid = 0u64;
+        let rho = [0x5Au8; 16];
         let x_i = 42u128;
         let valid_tag = crate::field::add_mod(crate::field::mul_mod(k, x_i), s);
         let bad_tag = crate::field::add_mod(valid_tag, 1);
-        let tb = encode_verifiable_spdz_bdoz_blame_transcript(bad_hash, k, s, x_i, bad_tag);
+        let tb = encode_verifiable_spdz_bdoz_blame_transcript(
+            bad_hash, victim_vid, rho, k, s, x_i, bad_tag,
+        );
         let blame = BlameCertificate::new(
             77,
             Some(9),
@@ -2297,7 +2370,7 @@ mod tests {
         assert_eq!(fp_spdz.kind, FraudProofKind::SpdzMacCheaterBlame);
         // C-09: Stateless unauthenticated verification MUST reject!
         assert!(verify_state_fraud_proof::<DefaultFieldSpongeHash256, _>(&fp_spdz, &verifier).is_err());
-        // Culprit-signed verification MUST succeed!
+        // Culprit-signed verification with anchored pre-opening BDOZ key commitment MUST succeed!
         let culprit_key = crate::safety_finality::HashOtsValidatorKey::from_seed_with_height(
             9,
             [0x99; 32],
@@ -2312,14 +2385,65 @@ mod tests {
             spdz_blame_culprit_sign_bytes(&bad_hash, 9, &tb).unwrap()
         );
         let culprit_sig = culprit_key.sign_message(&blame_msg);
+        // C-03: Without anchored BDOZ commitment, verification MUST fail closed!
         assert!(
             verify_authenticated_spdz_blame_proof::<DefaultFieldSpongeHash256>(
                 &fp_spdz,
                 9,
                 &culprit_sig,
                 &auth_reg,
+                None,
+            )
+            .is_err(),
+            "C-03: uncommitted BDOZ (k, s) MUST fail closed"
+        );
+        let mut bdoz_commits = BdozKeyCommitmentMap::new();
+        bdoz_commits.insert(
+            (77, victim_vid, 9),
+            compute_bdoz_key_commitment(77, victim_vid, 9, k, s, &rho),
+        );
+        assert!(
+            verify_authenticated_spdz_blame_proof::<DefaultFieldSpongeHash256>(
+                &fp_spdz,
+                9,
+                &culprit_sig,
+                &auth_reg,
+                Some(&bdoz_commits),
             )
             .is_ok()
+        );
+        // C-03 adversarial regression: zero-stake attacker observing honest broadcast (x_i, valid_tag)
+        // and fabricating (k_fake, s_fake) MUST be rejected because commitment does not match!
+        let honest_sig = culprit_key.sign_message(&spdz_pre_opening_bdoz_sign_bytes(
+            &bad_hash, 9, x_i, valid_tag,
+        ));
+        let k_fake = 1u128;
+        let s_fake = crate::field::sub_mod(crate::field::add_mod(valid_tag, 1), x_i);
+        let forged_tb = encode_verifiable_spdz_bdoz_blame_transcript(
+            bad_hash, victim_vid, rho, k_fake, s_fake, x_i, valid_tag,
+        );
+        let forged_blame = BlameCertificate::new(
+            77,
+            Some(9),
+            Some(15),
+            CheaterReason::PairwiseItMacMismatch,
+            forged_tb,
+        );
+        let fp_forged = DeterministicStateEngine::<DefaultFieldSpongeHash256>::build_spdz_blame_fraud_proof(
+            hdr1.clone(),
+            bad_hdr_root.clone(),
+            forged_blame,
+        );
+        assert!(
+            verify_authenticated_spdz_blame_proof::<DefaultFieldSpongeHash256>(
+                &fp_forged,
+                9,
+                &honest_sig,
+                &auth_reg,
+                Some(&bdoz_commits),
+            )
+            .is_err(),
+            "C-03: fabricated (k_fake, s_fake) against honest broadcast MUST be rejected"
         );
 
         // H-22 Regressions: (a) absent unfunded sender InsufficientBalance,
@@ -2387,7 +2511,9 @@ mod tests {
             Some(9),
             Some(15),
             CheaterReason::PairwiseItMacMismatch,
-            encode_verifiable_spdz_bdoz_blame_transcript(bad_hash, k, s, x_i, valid_tag),
+            encode_verifiable_spdz_bdoz_blame_transcript(
+                bad_hash, victim_vid, rho, k, s, x_i, valid_tag,
+            ),
         );
         let fp_honest_tag = DeterministicStateEngine::<DefaultFieldSpongeHash256>::build_spdz_blame_fraud_proof(
             hdr1.clone(),

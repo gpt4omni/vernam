@@ -38,6 +38,7 @@ use crate::field::{
     PRIME_P, add_mod, ct_eq_16, fill_os_random, mul_mod, random_field_elem,
     random_nonzero_field_elem, reduce, sub_mod, zeroize_slice, zeroize_u128,
 };
+use crate::keccak::ct_eq_32;
 use crate::safety_finality::domain_digest_256;
 
 // ============================================================================
@@ -54,11 +55,11 @@ pub const MAX_FAST_MEMPOOL_TXS: usize = 131_072;
 const MAX_SHORT_ID_BUCKET_DEPTH: usize = 8;
 
 /// Fixed wire size of a [`CompactBatchProposal`] header:
-/// `height (8) + view (8) + leader_id (4) + tx_count (4) + prev_tag (16) + block_tag (16) = 56 bytes`.
-pub const COMPACT_HEADER_SIZE: usize = 56;
+/// `height (8) + view (8) + leader_id (4) + tx_count (4) + prev_tag (32) + block_tag (32) = 88 bytes`.
+pub const COMPACT_HEADER_SIZE: usize = 88;
 
-/// Genesis chain integrity tag (height 0).
-pub const FAST_GENESIS_TAG: [u8; 16] = [0u8; 16];
+/// Genesis chain integrity tag (height 0, full 256-bit SHA3-256 digest space, H-23).
+pub const FAST_GENESIS_TAG: [u8; 32] = [0u8; 32];
 
 /// Fixed validator count for the `(3, 4)` BFT and Shamir IT-MPC engine.
 pub const FAST_NUM_VALIDATORS: usize = 4;
@@ -73,15 +74,16 @@ pub const FAST_RANGE_BITS: usize = 16;
 pub const FAST_BUCKET_SIZE: usize = 16;
 
 /// Exact number of single-use Beaver triples consumed per 16-bit shielded transfer
-/// (`16` amount bits + `16` remainder bits + `16` selector bits + `16` blinded credits + `3`
-/// multiplicative `[rho]` blinding triples for zero-leak range, balance, and selector checks = `67`).
-pub const TRIPLES_PER_SHIELDED_TX: usize = 2 * FAST_RANGE_BITS + 2 * FAST_BUCKET_SIZE + 3;
+/// (`16` amount bits + `16` remainder bits + `16` selector bits + `16` blinded credits + `4`
+/// multiplicative `[rho]` blinding triples for zero-leak range, balance, non-zero amount `v != 0`,
+/// and selector checks = `68`).
+pub const TRIPLES_PER_SHIELDED_TX: usize = 2 * FAST_RANGE_BITS + 2 * FAST_BUCKET_SIZE + 4;
 
 /// Fixed-size stack-allocated `(3, 4)` Shamir share tuple `[P(1), P(2), P(3), P(4)]`.
 pub type Share4 = [u128; FAST_NUM_VALIDATORS];
 
-/// Fixed wire payload length for a fast BFT vote (`kind(1) + pad(3) + voter(4) + height(8) + view(8) + tag(16)`).
-const FAST_VOTE_PAYLOAD_LEN: usize = 40;
+/// Fixed wire payload length for a fast BFT vote (`kind(1) + pad(3) + voter(4) + height(8) + view(8) + tag(32)`).
+const FAST_VOTE_PAYLOAD_LEN: usize = 56;
 
 // Compile-time layout guarantee for CompactTx.
 const _: () = assert!(std::mem::size_of::<CompactTx>() == COMPACT_TX_SIZE);
@@ -203,13 +205,10 @@ fn fill_random_field_elems(out: &mut [u128]) {
 }
 
 // ============================================================================
-// 1. Ultra-Compact 24-Byte Binary Transaction (`CompactTx`)
+// 1. Compact 88-Byte Binary Transaction (`CompactTx`: 24B body + 64B split auth)
 // ============================================================================
 
-/// Ultra-compact 24-byte `#[repr(C)]` binary transaction for Vernam's Express lane.
-///
-/// By replacing both the separate `nonce` and unbounded `used_pages` set with a strictly
-/// Compute one validator's 16-byte split-verifier sender authorization tag for a [`CompactTx`].
+/// Compute one validator's 16-byte split-verifier sender authorization tag for an 88-byte [`CompactTx`].
 /// Each validator holds its own independent per-account verifier secret so compromising 1
 /// validator leaks zero key material for any other validator (C-26).
 #[inline]
@@ -237,17 +236,17 @@ pub fn compute_compact_tx_validator_auth(
     tag
 }
 
-/// Compute the deterministic public 16-byte block commitment tag over header + batch transactions
-/// so all 4 validators vote on the exact same `block_tag` while verifying independent directed
-/// leader-to-follower Carter-Wegman seals (C-26).
+/// Compute the deterministic public 256-bit (`SHA3-256`) block commitment tag over header + batch
+/// transactions so all 4 validators vote on the exact same collision-resistant 256-bit `block_tag`
+/// (H-23) while verifying independent directed leader-to-follower Carter-Wegman seals (C-26).
 pub fn compute_fast_public_block_tag(
-    prev_tag: &[u8; 16],
+    prev_tag: &[u8; 32],
     height: u64,
     view: u64,
     leader_id: u32,
     txs: &[CompactTx],
-) -> [u8; 16] {
-    let mut raw = Vec::with_capacity(44 + txs.len() * COMPACT_TX_SIZE);
+) -> [u8; 32] {
+    let mut raw = Vec::with_capacity(60 + txs.len() * COMPACT_TX_SIZE);
     raw.extend_from_slice(prev_tag);
     raw.extend_from_slice(&height.to_le_bytes());
     raw.extend_from_slice(&view.to_le_bytes());
@@ -256,10 +255,7 @@ pub fn compute_fast_public_block_tag(
     for tx in txs {
         raw.extend_from_slice(&tx.to_bytes());
     }
-    let digest = domain_digest_256(b"VRNM_FAST_BLOCK_COMMIT_V2", &[&raw]);
-    let mut out = [0u8; 16];
-    out.copy_from_slice(&digest[..16]);
-    out
+    domain_digest_256(b"VRNM_FAST_BLOCK_COMMIT_V3", &[&raw])
 }
 
 /// 88-byte transaction carrying 24B body + 4x16B per-validator split-verifier sender auth tags.
@@ -507,10 +503,10 @@ impl FastCwKey {
 
     /// Consume this single-use key to seal `prev_tag || height || view || leader_id || len || txs`
     /// with trailing `* r` before `+ s` so every message word (including the last) is blinded by `r`
-    /// (C-01).
+    /// (C-01, H-23: binds all 32 bytes of the 256-bit `prev_tag`).
     pub fn seal_batch_consume(
         self,
-        prev_tag: &[u8; 16],
+        prev_tag: &[u8; 32],
         height: u64,
         view: u64,
         leader_id: u32,
@@ -521,10 +517,11 @@ impl FastCwKey {
         // Drop consumes and zeroizes `self.r` and `self.s`.
         drop(self);
 
-        let prev_lo = u64::from_le_bytes(prev_tag[0..8].try_into().unwrap()) as u128;
-        let prev_hi = u64::from_le_bytes(prev_tag[8..16].try_into().unwrap()) as u128;
-
-        let mut acc = add_mod(mul_mod(prev_lo, r), prev_hi);
+        let mut acc = 0u128;
+        for chunk in prev_tag.chunks_exact(8) {
+            let w = u64::from_le_bytes(chunk.try_into().unwrap()) as u128;
+            acc = add_mod(mul_mod(acc, r), w);
+        }
         acc = add_mod(mul_mod(acc, r), height as u128);
         acc = add_mod(mul_mod(acc, r), view as u128);
         acc = add_mod(mul_mod(acc, r), leader_id as u128);
@@ -547,7 +544,7 @@ impl FastCwKey {
         tag.to_le_bytes()
     }
 
-    /// Consume this single-use key to authenticate a fixed 40-byte vote frame header + ciphertext
+    /// Consume this single-use key to authenticate a fixed 56-byte vote frame header + ciphertext
     /// with mandatory trailing `* r` before `+ s` (C-01).
     fn mac_vote_consume(
         self,
@@ -564,7 +561,7 @@ impl FastCwKey {
         let hdr_hi = (from as u128) | ((to as u128) << 32);
 
         let mut acc = add_mod(mul_mod(hdr_lo, r), hdr_hi);
-        // 40 bytes = 5 x 8-byte words (< 2^64 < PRIME_P).
+        // 56 bytes = 7 x 8-byte words (< 2^64 < PRIME_P).
         for chunk in ct.chunks_exact(8) {
             let w = u64::from_le_bytes(chunk.try_into().unwrap()) as u128;
             acc = add_mod(mul_mod(acc, r), w);
@@ -590,15 +587,15 @@ impl Drop for FastCwKey {
 // ============================================================================
 
 /// Bitcoin Core BIP-152-inspired compact block proposal transmitting 8-byte universal-hash
-/// `short_ids` instead of 24-byte full [`CompactTx`] bodies (~3x wire bandwidth reduction on
-/// mempool hits, ~4x vs 32-byte `BinaryTx`).
+/// `short_ids` instead of 88-byte full [`CompactTx`] entries (~11x wire bandwidth reduction on
+/// mempool hits for signed transactions; 24B body + 64B split-verifier sender auth).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompactBatchProposal {
     pub height: u64,
     pub view: u64,
     pub leader_id: u32,
-    pub prev_tag: [u8; 16],
-    pub block_tag: [u8; 16],
+    pub prev_tag: [u8; 32],
+    pub block_tag: [u8; 32],
     /// 8-byte per-round Carter-Wegman short IDs in canonical batch order.
     pub short_ids: Vec<u64>,
     /// Optional pre-filled transactions `(batch_index, tx)` for txs unlikely to be in peer mempools.
@@ -668,11 +665,11 @@ impl CompactBatchProposal {
         let view = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
         let leader_id = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
         let short_count = u32::from_le_bytes(bytes[20..24].try_into().unwrap()) as usize;
-        let mut prev_tag = [0u8; 16];
-        prev_tag.copy_from_slice(&bytes[24..40]);
-        let mut block_tag = [0u8; 16];
-        block_tag.copy_from_slice(&bytes[40..56]);
-        let prefilled_count = u32::from_le_bytes(bytes[56..60].try_into().unwrap()) as usize;
+        let mut prev_tag = [0u8; 32];
+        prev_tag.copy_from_slice(&bytes[24..56]);
+        let mut block_tag = [0u8; 32];
+        block_tag.copy_from_slice(&bytes[56..88]);
+        let prefilled_count = u32::from_le_bytes(bytes[88..92].try_into().unwrap()) as usize;
 
         let short_bytes = short_count
             .checked_mul(8)
@@ -694,7 +691,7 @@ impl CompactBatchProposal {
             return Err(FastEngineError::InvalidEncoding("compact proposal length mismatch"));
         }
 
-        let mut offset = 60;
+        let mut offset = COMPACT_HEADER_SIZE + 4;
         let mut short_ids = Vec::with_capacity(short_count);
         for _ in 0..short_count {
             short_ids.push(u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap()));
@@ -901,31 +898,35 @@ impl FastMempool {
         }
     }
 
-    /// Build a [`CompactBatchProposal`] from an ordered transaction slice and a single-use
-    /// Carter-Wegman sealing key (binding `leader_id`, C-01).
+    /// Build a [`CompactBatchProposal`] with a full 256-bit `SHA3-256` `block_tag` (H-23)
+    /// alongside a directed single-use Carter-Wegman seal tag (binding `leader_id`, C-01).
     pub fn build_compact_proposal(
         &self,
         height: u64,
         view: u64,
         leader_id: u32,
-        prev_tag: [u8; 16],
+        prev_tag: [u8; 32],
         txs: &[CompactTx],
         seal_key: FastCwKey,
-    ) -> CompactBatchProposal {
-        let block_tag = seal_key.seal_batch_consume(&prev_tag, height, view, leader_id, txs);
+    ) -> (CompactBatchProposal, [u8; 16]) {
+        let block_tag = compute_fast_public_block_tag(&prev_tag, height, view, leader_id, txs);
+        let cw_seal = seal_key.seal_batch_consume(&prev_tag, height, view, leader_id, txs);
         let mut short_ids = Vec::with_capacity(txs.len());
         for tx in txs {
             short_ids.push(self.round_key.short_id(tx));
         }
-        CompactBatchProposal {
-            height,
-            view,
-            leader_id,
-            prev_tag,
-            block_tag,
-            short_ids,
-            prefilled_txs: Vec::new(),
-        }
+        (
+            CompactBatchProposal {
+                height,
+                view,
+                leader_id,
+                prev_tag,
+                block_tag,
+                short_ids,
+                prefilled_txs: Vec::new(),
+            },
+            cw_seal,
+        )
     }
 
     /// Reconstruct a full transaction batch in O(N) from a [`CompactBatchProposal`].
@@ -1049,7 +1050,7 @@ impl FastMempool {
 #[derive(Debug, Clone)]
 pub struct IndexedLedger {
     pub height: u64,
-    pub tip_tag: [u8; 16],
+    pub tip_tag: [u8; 32],
     verifier_id: usize,
     balances: Vec<u64>,
     last_page_id: Vec<u64>,
@@ -1169,7 +1170,7 @@ impl IndexedLedger {
     pub fn stage_batch(
         &mut self,
         height: u64,
-        prev_tag: &[u8; 16],
+        prev_tag: &[u8; 32],
         txs: &[CompactTx],
     ) -> Result<(), FastEngineError> {
         if !self.undo_log.is_empty() {
@@ -1184,7 +1185,7 @@ impl IndexedLedger {
                 expected_height: u64::MAX,
                 got_height: height,
             })?;
-        if height != expected_height || !ct_eq_16(prev_tag, &self.tip_tag) {
+        if height != expected_height || !ct_eq_32(prev_tag, &self.tip_tag) {
             return Err(FastEngineError::ChainLinkMismatch {
                 expected_height,
                 got_height: height,
@@ -1282,7 +1283,7 @@ impl IndexedLedger {
 
     /// Finalize the currently staged batch in O(1), advancing `height` and `tip_tag`.
     #[inline]
-    pub fn commit_staged(&mut self, height: u64, block_tag: [u8; 16]) {
+    pub fn commit_staged(&mut self, height: u64, block_tag: [u8; 32]) {
         self.height = height;
         self.tip_tag = block_tag;
         self.undo_log.clear();
@@ -1298,8 +1299,8 @@ impl IndexedLedger {
     pub fn apply_batch_atomic(
         &mut self,
         height: u64,
-        prev_tag: &[u8; 16],
-        block_tag: [u8; 16],
+        prev_tag: &[u8; 32],
+        block_tag: [u8; 32],
         txs: &[CompactTx],
     ) -> Result<(), FastEngineError> {
         self.stage_batch(height, prev_tag, txs)?;
@@ -1476,14 +1477,14 @@ fn encode_vote(
     voter_id: u32,
     height: u64,
     view: u64,
-    block_tag: &[u8; 16],
+    block_tag: &[u8; 32],
 ) -> [u8; FAST_VOTE_PAYLOAD_LEN] {
     let mut buf = [0u8; FAST_VOTE_PAYLOAD_LEN];
     buf[0] = kind as u8;
     buf[4..8].copy_from_slice(&voter_id.to_le_bytes());
     buf[8..16].copy_from_slice(&height.to_le_bytes());
     buf[16..24].copy_from_slice(&view.to_le_bytes());
-    buf[24..40].copy_from_slice(block_tag);
+    buf[24..56].copy_from_slice(block_tag);
     buf
 }
 
@@ -1494,7 +1495,7 @@ fn decode_and_check_vote(
     expected_voter: u32,
     expected_height: u64,
     expected_view: u64,
-    expected_tag: &[u8; 16],
+    expected_tag: &[u8; 32],
 ) -> bool {
     if buf[0] != expected_kind as u8 {
         return false;
@@ -1502,12 +1503,12 @@ fn decode_and_check_vote(
     let voter = u32::from_le_bytes(buf[4..8].try_into().unwrap());
     let height = u64::from_le_bytes(buf[8..16].try_into().unwrap());
     let view = u64::from_le_bytes(buf[16..24].try_into().unwrap());
-    let mut tag = [0u8; 16];
-    tag.copy_from_slice(&buf[24..40]);
+    let mut tag = [0u8; 32];
+    tag.copy_from_slice(&buf[24..56]);
     voter == expected_voter
         && height == expected_height
         && view == expected_view
-        && ct_eq_16(&tag, expected_tag)
+        && ct_eq_32(&tag, expected_tag)
 }
 
 /// Quorum certificate returned when a batch is finalized across `FastExpressCluster`.
@@ -1516,8 +1517,8 @@ pub struct FastBlockCert {
     pub height: u64,
     pub view: u64,
     pub leader_id: u32,
-    pub prev_tag: [u8; 16],
-    pub block_tag: [u8; 16],
+    pub prev_tag: [u8; 32],
+    pub block_tag: [u8; 32],
     pub tx_count: usize,
     pub commit_voters: [bool; FAST_NUM_VALIDATORS],
     pub commit_quorum: usize,
@@ -1729,9 +1730,9 @@ impl FastExpressCluster {
         self.validators[0].ledger.height
     }
 
-    /// Current chain integrity tip tag.
+    /// Current chain integrity tip tag (full 256-bit SHA3-256 digest, H-23).
     #[inline]
-    pub fn tip_tag(&self) -> [u8; 16] {
+    pub fn tip_tag(&self) -> [u8; 32] {
         self.validators[0].ledger.tip_tag
     }
 
@@ -2000,8 +2001,8 @@ impl FastExpressCluster {
         height: u64,
         view: u64,
         leader_id: usize,
-        prev_tag: [u8; 16],
-        block_tag: [u8; 16],
+        prev_tag: [u8; 32],
+        block_tag: [u8; 32],
         peer_seals: [[u8; 16]; FAST_NUM_VALIDATORS],
         compact_proposal: Option<&CompactBatchProposal>,
         fallback_txs: Option<&[CompactTx]>,
@@ -2083,7 +2084,7 @@ impl FastExpressCluster {
                             leader_id as u32,
                             &v.tx_scratch,
                         );
-                        if !ct_eq_16(&expected_public_tag, &block_tag) {
+                        if !ct_eq_32(&expected_public_tag, &block_tag) {
                             return Err(FastEngineError::InvalidBlockSeal { height });
                         }
                     }
@@ -2896,15 +2897,16 @@ fn verify_blinded_zero_3_of_4(
 }
 
 /// Execute and verify a single confidential transfer against a mutable stack copy of one bucket's
-/// 16 balance shares, consuming exactly `TRIPLES_PER_SHIELDED_TX = 67` single-use Beaver triples
-/// zero-copy directly from `triples[0..67]`.
+/// 16 balance shares, consuming exactly `TRIPLES_PER_SHIELDED_TX = 68` single-use Beaver triples
+/// zero-copy directly from `triples[0..68]`.
 ///
 /// Enforces (with multiplicative `[rho]` blinding on EVERY opened check -> 0-bit leakage!):
 /// 1. `v_j * (v_j - 1) == 0` and `r_j * (r_j - 1) == 0` via blinded `[rho_1 * Z_range] == 0`.
 /// 2. `B_sender - v - r == 0` via blinded `[rho_2 * (B_sender - v - r)] == 0`.
-/// 3. `s_k * (s_k - 1) == 0` and `sum(s_k) - 1 == 0` via blinded `[rho_3 * Z_sel] == 0`.
-/// 4. Degree-2 Lagrange consistency across all 4 validators on every opening.
-/// 5. Blinded credit `+[s_k * v]` applied to EVERY slot in the bucket to hide the recipient.
+/// 3. `v != 0` via blinded `[rho_nz * v] != 0` (B-05: enforces non-zero transfer in MPC even on raw shares).
+/// 4. `s_k * (s_k - 1) == 0` and `sum(s_k) - 1 == 0` via blinded `[rho_3 * Z_sel] == 0`.
+/// 5. Degree-2 Lagrange consistency across all 4 validators on every opening.
+/// 6. Blinded credit `+[s_k * v]` applied to EVERY slot in the bucket to hide the recipient.
 fn execute_transfer_on_bucket_state(
     balances: &mut [Share4; FAST_BUCKET_SIZE],
     req: &FastTransferRequest,
@@ -2963,6 +2965,38 @@ fn execute_transfer_on_bucket_state(
     if let Err(e) = eq_res {
         zeroize_share4(&mut v_shares);
         return Err(e);
+    }
+
+    // 3b. B-05: Zero-leakage blinded `v != 0` check via `[rho_nz * v] != 0` so crafted raw
+    //     zero-amount requests are strictly rejected inside the MPC circuit as well.
+    {
+        let mut rho_nz = random_nonzero_share4();
+        let blinded_res = mpc_mul_3_of_4_in_place(&rho_nz, &v_shares, &mut triples[t_idx]);
+        t_idx += 1;
+        zeroize_share4(&mut rho_nz);
+        let mut blinded_v = match blinded_res {
+            Ok(b) => b,
+            Err(e) => {
+                zeroize_share4(&mut v_shares);
+                return Err(e);
+            }
+        };
+        let opened_v = Lagrange3Of4::reconstruct_and_verify(&blinded_v);
+        zeroize_share4(&mut blinded_v);
+        match opened_v {
+            Ok(0) => {
+                zeroize_share4(&mut v_shares);
+                return Err(FastEngineError::InvalidTx {
+                    index: 0,
+                    reason: "zero shielded transfer amount",
+                });
+            }
+            Ok(_) => {}
+            Err(e) => {
+                zeroize_share4(&mut v_shares);
+                return Err(e);
+            }
+        }
     }
 
     // 4. Blinded one-hot recipient selector check: fold all 16 bit checks + `(sum(s_k) - 1)` into
@@ -3444,23 +3478,31 @@ impl FastShieldedCluster {
 /// Real measured throughput and bandwidth telemetry produced by [`run_speed_benchmarks`].
 #[derive(Debug, Clone)]
 pub struct SpeedBenchmarkReport {
-    /// Measured Express-lane 4-validator 2-phase BFT throughput (transactions per second).
+    /// Measured Express-lane 4-validator 2-phase BFT execution throughput (tx/s, excl. prep).
     pub express_tps: f64,
-    /// Measured Shielded-lane multi-core `(3, 4)` IT-MPC throughput (transactions per second).
+    /// Combined Express-lane throughput including batch signing + mempool gossip prep (B-02).
+    pub express_total_tps: f64,
+    /// Express-lane prep duration (batch construction + split-verifier signing + mempool gossip).
+    pub express_prep_secs: f64,
+    /// Measured Shielded-lane multi-core `(3, 4)` IT-MPC online-only throughput (tx/s, excl. offline triples).
     pub shielded_tps: f64,
+    /// Combined Shielded-lane throughput including offline Beaver triple generation + client signing (B-02).
+    pub shielded_total_tps: f64,
+    /// Shielded-lane offline prep duration (Beaver pool provisioning + Shamir request generation + signing).
+    pub shielded_prep_secs: f64,
     /// Measured BIP-152 compact batch relay bandwidth reduction ratio (`full_bytes / compact_bytes`).
     pub compact_relay_bandwidth_ratio: f64,
     /// Number of hardware CPU threads used by parallel workers.
     pub cores_used: usize,
     /// Total Express transactions committed during the timed benchmark.
     pub express_txs_committed: usize,
-    /// Wall-clock duration of the Express benchmark in seconds.
+    /// Wall-clock duration of the Express execution loop in seconds.
     pub express_elapsed_secs: f64,
     /// Total Shielded 16-bit confidential transfers committed during the timed benchmark.
     pub shielded_txs_committed: usize,
-    /// Wall-clock duration of the Shielded benchmark in seconds.
+    /// Wall-clock duration of the Shielded online MPC phase in seconds.
     pub shielded_elapsed_secs: f64,
-    /// Full wire size in bytes of a 24-byte `CompactTx` batch.
+    /// Full wire size in bytes of an 88-byte `CompactTx` batch (24B body + 64B split-verifier auth).
     pub full_batch_bytes: usize,
     /// Compact wire size in bytes of the corresponding 8-byte short-ID [`CompactBatchProposal`].
     pub compact_batch_bytes: usize,
@@ -3475,26 +3517,34 @@ impl fmt::Display for SpeedBenchmarkReport {
         )?;
         writeln!(
             f,
-            "  Express 4-Val BFT (in-RAM) : {:>12.0} tx/s ({} txs in {:.4}s; per-sender auth + directed CW seals)",
-            self.express_tps, self.express_txs_committed, self.express_elapsed_secs
+            "  Express 4-Val BFT (in-RAM) : {:>12.0} tx/s exec-only ({} txs in {:.4}s) | {:>10.0} tx/s prep+exec (prep {:.4}s)",
+            self.express_tps,
+            self.express_txs_committed,
+            self.express_elapsed_secs,
+            self.express_total_tps,
+            self.express_prep_secs
         )?;
         writeln!(
             f,
-            "  Shielded IT-MPC (in-RAM)   : {:>12.0} tx/s ({} txs in {:.4}s; online-only, excl. offline triples)",
-            self.shielded_tps, self.shielded_txs_committed, self.shielded_elapsed_secs
+            "  Shielded IT-MPC (in-RAM)   : {:>12.0} tx/s online-only ({} txs in {:.4}s) | {:>10.0} tx/s prep+online (offline prep {:.4}s)",
+            self.shielded_tps,
+            self.shielded_txs_committed,
+            self.shielded_elapsed_secs,
+            self.shielded_total_tps,
+            self.shielded_prep_secs
         )?;
         write!(
             f,
-            "  Compact Relay Ratio        : {:>12.2}x ({} B full -> {} B compact)",
+            "  Compact Relay Ratio        : {:>12.2}x ({} B full 88B signed txs -> {} B compact 8B short-IDs)",
             self.compact_relay_bandwidth_ratio, self.full_batch_bytes, self.compact_batch_bytes
         )
     }
 }
 
 /// Run in-process shared-memory microbenchmarks (B-06: zero TCP sockets, zero disk persistence)
-/// for:
+/// reporting BOTH execution-only and combined `prep + exec` throughput (B-02) for:
 /// 1. 4-validator in-memory 2-phase batched BFT Express lane (`FastExpressCluster` with per-sender
-///    split-verifier auth, directed CW block seals, and BIP-152 compact relay),
+///    split-verifier auth, directed CW block seals, full 256-bit block tags, and BIP-152 compact relay),
 /// 2. Multi-core sharded `(3, 4)` 16-bit IT-MPC Shielded lane (`FastShieldedCluster` + pre-MPC
 ///    sender auth + `FastBeaverPool`),
 /// 3. BIP-152 compact relay wire bandwidth compression ratio.
@@ -3514,7 +3564,8 @@ pub fn run_speed_benchmarks() -> SpeedBenchmarkReport {
     let initial_balances = vec![1_000_000u64; num_accounts];
     let mut express = FastExpressCluster::new(initial_balances, num_batches + 2);
 
-    // Pre-build deterministic valid signed batches with strictly monotonic page_ids per sender.
+    // Pre-build deterministic valid signed batches with strictly monotonic page_ids per sender (timed for B-02).
+    let express_prep_start = Instant::now();
     let mut next_page = vec![1u64; num_accounts];
     let mut batches: Vec<Vec<CompactTx>> = Vec::with_capacity(num_batches);
     for b in 0..num_batches {
@@ -3534,6 +3585,7 @@ pub fn run_speed_benchmarks() -> SpeedBenchmarkReport {
             .expect("mempool gossip must succeed");
         batches.push(txs);
     }
+    let express_prep_secs = express_prep_start.elapsed().as_secs_f64().max(1e-9);
 
     let mut full_batch_bytes = 0usize;
     let mut compact_batch_bytes = 0usize;
@@ -3552,6 +3604,7 @@ pub fn run_speed_benchmarks() -> SpeedBenchmarkReport {
     }
     let express_elapsed_secs = express_start.elapsed().as_secs_f64().max(1e-9);
     let express_tps = (total_express_txs as f64) / express_elapsed_secs;
+    let express_total_tps = (total_express_txs as f64) / (express_prep_secs + express_elapsed_secs);
 
     // ------------------------------------------------------------------------
     // Benchmark 2: Shielded Lane (In-process multi-core parallel (3, 4) 16-bit IT-MPC)
@@ -3571,7 +3624,8 @@ pub fn run_speed_benchmarks() -> SpeedBenchmarkReport {
         }
     }
 
-    // Offline client request generation + signing + offline Beaver triple pool provisioning.
+    // Offline client request generation + signing + offline Beaver triple pool provisioning (timed for B-02).
+    let shielded_prep_start = Instant::now();
     let mut pool = FastBeaverPool::new(total_shielded_txs * TRIPLES_PER_SHIELDED_TX);
     let mut requests = Vec::with_capacity(total_shielded_txs);
     let mut tracked_bal = vec![[initial_bal; FAST_BUCKET_SIZE]; num_buckets];
@@ -3594,6 +3648,7 @@ pub fn run_speed_benchmarks() -> SpeedBenchmarkReport {
             requests.push(req);
         }
     }
+    let shielded_prep_secs = shielded_prep_start.elapsed().as_secs_f64().max(1e-9);
 
     let shielded_start = Instant::now();
     let committed = shielded
@@ -3601,10 +3656,15 @@ pub fn run_speed_benchmarks() -> SpeedBenchmarkReport {
         .expect("parallel shielded batch must succeed");
     let shielded_elapsed_secs = shielded_start.elapsed().as_secs_f64().max(1e-9);
     let shielded_tps = (committed as f64) / shielded_elapsed_secs;
+    let shielded_total_tps = (committed as f64) / (shielded_prep_secs + shielded_elapsed_secs);
 
     SpeedBenchmarkReport {
         express_tps,
+        express_total_tps,
+        express_prep_secs,
         shielded_tps,
+        shielded_total_tps,
+        shielded_prep_secs,
         compact_relay_bandwidth_ratio,
         cores_used,
         express_txs_committed: total_express_txs,
@@ -3658,7 +3718,7 @@ mod tests {
         follower_mp.insert_batch(&txs[..998]).unwrap();
 
         let (seal_key, verify_key) = FastCwKey::generate_directed_pair();
-        let proposal = leader_mp.build_compact_proposal(
+        let (proposal, cw_seal) = leader_mp.build_compact_proposal(
             1,
             0,
             1,
@@ -3691,10 +3751,13 @@ mod tests {
             .unwrap();
         assert_eq!(reconstructed, txs);
 
-        // Verify single-use Carter-Wegman block seal on reconstructed batch (binding leader_id=1).
+        // Verify both full 256-bit public block_tag (H-23) and single-use CW seal (binding leader_id=1).
+        let expected_public =
+            compute_fast_public_block_tag(&FAST_GENESIS_TAG, 1, 0, 1, &reconstructed);
+        assert!(ct_eq_32(&expected_public, &decoded_prop.block_tag));
         let computed =
             verify_key.seal_batch_consume(&FAST_GENESIS_TAG, 1, 0, 1, &reconstructed);
-        assert!(ct_eq_16(&computed, &decoded_prop.block_tag));
+        assert!(ct_eq_16(&computed, &cw_seal));
 
         // Now with 100% mempool hit, reconstruction succeeds immediately with zero misses.
         let mut hit_buf = Vec::new();
@@ -4006,7 +4069,9 @@ mod tests {
     fn test_run_speed_benchmarks_smoke() {
         let report = run_speed_benchmarks();
         assert!(report.express_tps > 0.0);
+        assert!(report.express_total_tps > 0.0 && report.express_total_tps <= report.express_tps);
         assert!(report.shielded_tps > 0.0);
+        assert!(report.shielded_total_tps > 0.0 && report.shielded_total_tps <= report.shielded_tps);
         assert!(report.compact_relay_bandwidth_ratio > 2.9);
         assert!(report.cores_used >= 1);
         assert_eq!(report.express_txs_committed, 50_000);
@@ -4018,7 +4083,8 @@ mod tests {
         // 1. Crafted overflowing header counts must fail cleanly without panic.
         let mut malformed = vec![0u8; COMPACT_HEADER_SIZE + 4];
         malformed[20..24].copy_from_slice(&u32::MAX.to_le_bytes()); // short_count
-        malformed[56..60].copy_from_slice(&u32::MAX.to_le_bytes()); // prefilled_count
+        malformed[COMPACT_HEADER_SIZE..COMPACT_HEADER_SIZE + 4]
+            .copy_from_slice(&u32::MAX.to_le_bytes()); // prefilled_count
         assert!(matches!(
             CompactBatchProposal::from_bytes(&malformed),
             Err(FastEngineError::InvalidEncoding(_))
@@ -4038,7 +4104,7 @@ mod tests {
             view: 0,
             leader_id: 0,
             prev_tag: FAST_GENESIS_TAG,
-            block_tag: [0u8; 16],
+            block_tag: [0u8; 32],
             short_ids: vec![key.short_id(&tx1), key.short_id(&tx2)],
             prefilled_txs: vec![(0, tx0)],
         };
@@ -4076,14 +4142,14 @@ mod tests {
         let tag_l1 = kv2.seal_batch_consume(&FAST_GENESIS_TAG, 1, 0, 1, &[tx]);
         assert!(!ct_eq_16(&tag_l0, &tag_l1), "C-01: leader_id must be bound into block seal");
 
-        // C-01: Zero-key OTP-malleable vote MAC forgery on last 8 bytes ct[32..40] MUST fail!
+        // C-01: Zero-key OTP-malleable vote MAC forgery on last 8 bytes ct[48..56] MUST fail!
         let (mut out_d, mut in_d) = FastLinkDeck::create_pair(4);
-        let vote_pt = encode_vote(FastVoteKind::Prepare, 0, 1, 0, &[0x11; 16]);
+        let vote_pt = encode_vote(FastVoteKind::Prepare, 0, 1, 0, &[0x11; 32]);
         let mut frame = out_d.seal_vote(0, 1, &vote_pt).unwrap();
-        let w4_old = u64::from_le_bytes(frame.ciphertext[32..40].try_into().unwrap()) as u128;
-        frame.ciphertext[32] ^= 0x01;
-        let w4_new = u64::from_le_bytes(frame.ciphertext[32..40].try_into().unwrap()) as u128;
-        let delta_v = sub_mod(w4_new, w4_old);
+        let w_last_old = u64::from_le_bytes(frame.ciphertext[48..56].try_into().unwrap()) as u128;
+        frame.ciphertext[48] ^= 0x01;
+        let w_last_new = u64::from_le_bytes(frame.ciphertext[48..56].try_into().unwrap()) as u128;
+        let delta_v = sub_mod(w_last_new, w_last_old);
         frame.tag = add_mod(u128::from_le_bytes(frame.tag), delta_v).to_le_bytes();
         assert_eq!(
             in_d.open_vote(&frame, 0, 1),
@@ -4152,7 +4218,32 @@ mod tests {
             "C-26: replayed shielded tx must consume ZERO Beaver triples"
         );
 
-        // 5. M-13: Mempool cap & prefilled miss-index mapping.
+        // 4b. B-05: Crafted raw zero-amount shielded request (`v = 0, r = balance`) MUST be
+        //     rejected inside the MPC circuit via blinded `[rho_nz * v] != 0`!
+        let cur_bal = shielded.reconstruct_balance(0, 0).unwrap();
+        let mut zero_v = [[0u128; 4]; FAST_RANGE_BITS];
+        let mut full_r = [[0u128; 4]; FAST_RANGE_BITS];
+        let mut sel_z = [[0u128; 4]; FAST_BUCKET_SIZE];
+        for j in 0..FAST_RANGE_BITS {
+            zero_v[j] = Lagrange3Of4::split_secret(0).unwrap();
+            full_r[j] = Lagrange3Of4::split_secret((cur_bal >> j) & 1).unwrap();
+        }
+        for k in 0..FAST_BUCKET_SIZE {
+            sel_z[k] = Lagrange3Of4::split_secret(if k == 1 { 1 } else { 0 }).unwrap();
+        }
+        let mut zero_raw_req = FastTransferRequest::new_raw(0, 0, zero_v, full_r, sel_z);
+        shielded.sign_request(&mut zero_raw_req, 2).unwrap();
+        assert_eq!(
+            shielded.execute_single_transfer(&zero_raw_req, &mut pool),
+            Err(FastEngineError::InvalidTx {
+                index: 0,
+                reason: "zero shielded transfer amount",
+            }),
+            "B-05: raw v=0 shielded request must be rejected in-circuit"
+        );
+        assert_eq!(shielded.reconstruct_balance(0, 0).unwrap(), cur_bal);
+
+        // 5. M-13: Mempool cap & prefilled miss-index mapping + H-23 32-byte block_tag check.
         let rkey = RoundShortIdKey::generate();
         let mut capped = FastMempool::with_max_txs(rkey.duplicate_for_round(), 2);
         capped.insert(CompactTx::new(0, 1, 1, 1)).unwrap();
@@ -4163,10 +4254,12 @@ mod tests {
             view: 0,
             leader_id: 0,
             prev_tag: FAST_GENESIS_TAG,
-            block_tag: [0u8; 16],
+            block_tag: [0u8; 32],
             short_ids: vec![111, 222],
             prefilled_txs: vec![(0, CompactTx::new(0, 1, 1, 1))],
         };
+        assert_eq!(cert.block_tag.len(), 32);
+        assert_ne!(cert.block_tag[16..32], [0u8; 16]);
         assert_eq!(FastMempool::short_id_for_missing_batch_index(&prop, 0), None);
         assert_eq!(FastMempool::short_id_for_missing_batch_index(&prop, 1), Some(111));
         assert_eq!(FastMempool::short_id_for_missing_batch_index(&prop, 2), Some(222));

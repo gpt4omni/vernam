@@ -538,6 +538,16 @@ impl CwFastKey {
         ok
     }
 
+    /// Checked 4-way pipelined Carter-Wegman MAC over a native `&[u128]` stream rejecting any
+    /// non-canonical field element `>= PRIME_P` (L-02: prevents `&[PRIME_P]` and `&[0]` collisions).
+    #[inline]
+    pub fn try_mac_u128_stream(&self, words: &[u128]) -> Result<[u8; 16], &'static str> {
+        if words.iter().any(|&w| w >= PRIME_P) {
+            return Err("non-canonical field element >= PRIME_P in Carter-Wegman u128 stream");
+        }
+        Ok(self.mac_u128_stream(words))
+    }
+
     /// 4-way pipelined Carter-Wegman MAC over a native `&[u128]` stream (e.g. binary transaction
     /// arrays), evaluating:
     ///
@@ -546,6 +556,8 @@ impl CwFastKey {
     ///
     /// The trailing length term `n * r` makes the hash strictly injective across slices of
     /// differing lengths (preventing leading-zero collisions).
+    /// Prefer [`Self::try_mac_u128_stream`] for security-critical callers requiring strict
+    /// canonical `< PRIME_P` element checking (L-02).
     #[inline]
     pub fn mac_u128_stream(&self, words: &[u128]) -> [u8; 16] {
         #[cfg(target_arch = "x86_64")]
@@ -1801,5 +1813,20 @@ mod tests {
         assert!(CwFastKey::try_new(1, 0).is_ok());
         assert!(std::panic::catch_unwind(|| CwFastKey::new(0, 7)).is_err());
         assert!(std::panic::catch_unwind(|| CwFastKey::new(crate::field::PRIME_P, 7)).is_err());
+    }
+
+    #[test]
+    fn test_l02_try_mac_u128_stream_rejects_non_canonical_elements() {
+        let key = CwFastKey::try_new(0x1234_5678_9ABC_DEF1, 0xFEDC_BA98_7654_3210).unwrap();
+        let canonical = [0u128, 1, 42, crate::field::PRIME_P - 1];
+        assert_eq!(
+            key.try_mac_u128_stream(&canonical).unwrap(),
+            key.mac_u128_stream(&canonical)
+        );
+        assert!(
+            key.try_mac_u128_stream(&[crate::field::PRIME_P]).is_err(),
+            "L-02: &[PRIME_P] must be rejected so it cannot collide with &[0]"
+        );
+        assert!(key.try_mac_u128_stream(&[1, crate::field::PRIME_P + 5]).is_err());
     }
 }

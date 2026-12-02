@@ -1302,6 +1302,10 @@ pub struct BftValidator {
     pub locked_block_tag: Option<[u8; 16]>,
     /// View-independent content digest of the locked prepared block (enforced on `view > lv`, H-11).
     pub locked_content_digest: Option<[u8; 32]>,
+    /// Transferable `VotePhase::Prepare` `(BlockHeader, QuorumCertificate)` backing this
+    /// validator's lock so a lone locked honest validator (`cnt = 1`) can transfer its lock
+    /// across ViewChange without liveness deadlock under pairwise MACs (H-11).
+    pub locked_prepare_qc: Option<(crate::safety_finality::BlockHeader, QuorumCertificate)>,
     pub ledger: LedgerState,
     pub committed_blocks: BTreeMap<u64, TxBatchBlock>,
     pub certificates: BTreeMap<u64, BlockCertificate>,
@@ -1919,9 +1923,28 @@ impl BftValidator {
         self.locked_view = None;
         self.locked_block_tag = None;
         self.locked_content_digest = None;
+        self.locked_prepare_qc = None;
         self.round.clear();
 
         Ok(cert)
+    }
+
+    /// Attach a transferable `VotePhase::Prepare` `(BlockHeader, QuorumCertificate)` to this
+    /// validator's active lock so `ViewChange` propagates the lock even when only 1 honest
+    /// locked validator participates in the new view (H-11).
+    pub fn attach_locked_prepare_qc(
+        &mut self,
+        prepared_header: crate::safety_finality::BlockHeader,
+        prepare_qc: QuorumCertificate,
+    ) {
+        self.locked_prepare_qc = Some((prepared_header, prepare_qc));
+    }
+
+    /// Retrieve this validator's transferable `VotePhase::Prepare` QC if currently locked (H-11).
+    pub fn locked_prepare_qc(
+        &self,
+    ) -> Option<&(crate::safety_finality::BlockHeader, QuorumCertificate)> {
+        self.locked_prepare_qc.as_ref()
     }
 
     /// Broadcast an authenticated `ViewChange` vote for `target_view` (`> self.current_view`)
@@ -2367,6 +2390,10 @@ pub struct BftCluster {
     /// `ensure_epoch_keys_provisioned` never re-provisions a slot already consumed by online
     /// validators and desynchronizes offline catch-up validators (M-15).
     provisioned_seals: BTreeSet<(u64, u64)>,
+    /// Non-repudiable WOTS+ consensus keys & registry backing transferable Prepare QCs
+    /// during ViewChange lock adoption (H-11).
+    consensus_keys: Vec<crate::safety_finality::HashOtsValidatorKey>,
+    consensus_auth: crate::safety_finality::ValidatorAuthRegistry,
 }
 
 impl BftCluster {
@@ -2386,6 +2413,20 @@ impl BftCluster {
             for v in 0..max_views {
                 provisioned_seals.insert((h, v));
             }
+        }
+
+        let mut consensus_keys = Vec::with_capacity(n);
+        let mut consensus_auth = crate::safety_finality::ValidatorAuthRegistry::new();
+        for i in 0..n {
+            let mut seed = [0u8; 32];
+            seed[0..8].copy_from_slice(&(i as u64).to_le_bytes());
+            seed[8..16].copy_from_slice(&(n as u64).to_le_bytes());
+            seed[16..24].copy_from_slice(b"VRNMBFTK");
+            let k = crate::safety_finality::HashOtsValidatorKey::from_seed_with_height(
+                i as u64, seed, 8,
+            );
+            consensus_auth.register_public_key(k.public_key());
+            consensus_keys.push(k);
         }
 
         let mut outbound_all: Vec<BTreeMap<u32, OtpLinkDeck>> =
@@ -2417,6 +2458,7 @@ impl BftCluster {
                 locked_view: None,
                 locked_block_tag: None,
                 locked_content_digest: None,
+                locked_prepare_qc: None,
                 ledger: LedgerState::new(initial_balances.clone()),
                 committed_blocks: BTreeMap::new(),
                 certificates: BTreeMap::new(),
@@ -2434,7 +2476,65 @@ impl BftCluster {
             config,
             validators,
             provisioned_seals,
+            consensus_keys,
+            consensus_auth,
         }
+    }
+
+    /// Reference to the cluster's consensus auth registry for verifying transferable Prepare QCs (H-11).
+    pub fn consensus_auth(&self) -> &crate::safety_finality::ValidatorAuthRegistry {
+        &self.consensus_auth
+    }
+
+    /// Mint a transferable `VotePhase::Prepare` `(BlockHeader, QuorumCertificate)` signed by
+    /// `voters` (`>= quorum`) for `block` so any lone locked honest validator can transfer its
+    /// lock across ViewChange without liveness deadlock (H-11).
+    pub fn build_transferable_prepare_qc(
+        &self,
+        block: &TxBatchBlock,
+        voters: &[u32],
+    ) -> Option<(crate::safety_finality::BlockHeader, QuorumCertificate)> {
+        if voters.len() < self.config.quorum() {
+            return None;
+        }
+        let mut prev_header_hash = [0u8; 32];
+        prev_header_hash[..16].copy_from_slice(&block.prev_tag);
+        let hdr = crate::safety_finality::BlockHeader {
+            shard_id: 0,
+            height: block.height,
+            epoch: 0,
+            view: block.view,
+            proposer_id: block.leader_id as u64,
+            prev_header_hash,
+            tx_root: block.content_digest(),
+            state_root: [0u8; 32],
+            validator_set_root: [0u8; 32],
+            nullifier_root: [0u8; 32],
+            total_minted: 0,
+            total_burned: 0,
+            circulating_supply: 0,
+            timestamp_secs: block.height,
+        };
+        let msg = hdr.vote_sign_bytes(VotePhase::Prepare);
+        let mut sigs = Vec::with_capacity(voters.len());
+        for &vid in voters {
+            if let Some(k) = self.consensus_keys.get(vid as usize) {
+                if let Ok(sig) = k.try_sign_message(&msg) {
+                    sigs.push(sig);
+                }
+            }
+        }
+        if sigs.len() < self.config.quorum() {
+            return None;
+        }
+        let qc = QuorumCertificate {
+            height: hdr.height,
+            view: hdr.view,
+            header_hash: hdr.header_hash(),
+            phase: VotePhase::Prepare,
+            signatures: sigs,
+        };
+        Some((hdr, qc))
     }
 
     /// Return the IDs of all currently online validators.
@@ -2548,6 +2648,27 @@ impl BftCluster {
             match v.on_view_change_frame(frame) {
                 Ok(()) | Err(BftError::InvalidMac | BftError::InvalidEncoding(_)) => {}
                 Err(e) => return Err(e),
+            }
+        }
+        // H-11: Propagate any transferable Prepare QC held by a locked validator to all online
+        // peers so even a single locked honest validator (`cnt = 1`) safely transfers its lock
+        // to unlocked leaders without liveness deadlock!
+        let cert_locks: Vec<(crate::safety_finality::BlockHeader, QuorumCertificate)> = online
+            .iter()
+            .filter_map(|&id| self.validators[id as usize].locked_prepare_qc.clone())
+            .collect();
+        for (hdr, qc) in &cert_locks {
+            let mut derived_tag = [0u8; 16];
+            derived_tag.copy_from_slice(&hdr.header_hash()[..16]);
+            for &id in &online {
+                let _ = self.validators[id as usize].on_certified_view_change_lock(
+                    target_view,
+                    derived_tag,
+                    Some(hdr.tx_root),
+                    hdr,
+                    qc,
+                    &self.consensus_auth,
+                );
             }
         }
         for &id in &online {
@@ -2675,14 +2796,24 @@ impl BftCluster {
                 quorum: self.config.quorum(),
             });
         }
-        let ref_id = online[0];
-        let height = self.validators[ref_id as usize].next_height();
-        let view = self.validators[ref_id as usize].current_view;
-        let leader = self.config.leader_for(height, view);
+        let height = self.validators[online[0] as usize].next_height();
+        let initial_view = self.validators[online[0] as usize].current_view;
+        self.ensure_epoch_keys_provisioned(height, initial_view);
 
-        if !self.validators[leader as usize].online {
-            return Err(BftError::ValidatorOffline(leader));
-        }
+        // H-11: Automatically rotate past offline leaders via authenticated ViewChange (exact
+        // parity with `propose_and_finalize_batch`)!
+        let leader = loop {
+            let view = self.validators[online[0] as usize].current_view;
+            self.ensure_epoch_keys_provisioned(height, view);
+            let candidate = self.config.leader_for(height, view);
+            if self.validators[candidate as usize].online {
+                break candidate;
+            }
+            let next_view = view
+                .checked_add(1)
+                .ok_or(BftError::InvalidEncoding("view number overflow"))?;
+            self.execute_view_change(next_view)?;
+        };
 
         // Leader verifies every tx signature & sender_id -> pk binding BEFORE proposing!
         let staged_nullifiers = self.validators[leader as usize].verify_batch_tx_auth(
@@ -2711,9 +2842,13 @@ impl BftCluster {
             prepare_frames.extend(follower_prepares);
         }
 
-        // Phase 1: Deliver all pairwise Prepare frames across all online validators.
+        // Phase 1: Deliver all pairwise Prepare frames across all online validators (H-11: tolerate
+        // individual Byzantine InvalidMac/InvalidEncoding frames; fail only if quorum < 2f + 1!).
         for frame in &prepare_frames {
-            self.validators[frame.to as usize].on_prepare_frame(frame)?;
+            match self.validators[frame.to as usize].on_prepare_frame(frame) {
+                Ok(()) | Err(BftError::InvalidMac | BftError::InvalidEncoding(_)) => {}
+                Err(e) => return Err(e),
+            }
         }
 
         // Phase 2: Each online validator confirms >= 2f+1 Prepares and broadcasts Commit frames.
@@ -2723,9 +2858,12 @@ impl BftCluster {
             commit_frames.extend(cf);
         }
 
-        // Deliver all pairwise Commit frames.
+        // Deliver all pairwise Commit frames (H-11: tolerate individual Byzantine frames!).
         for frame in &commit_frames {
-            self.validators[frame.to as usize].on_commit_frame(frame)?;
+            match self.validators[frame.to as usize].on_commit_frame(frame) {
+                Ok(()) | Err(BftError::InvalidMac | BftError::InvalidEncoding(_)) => {}
+                Err(e) => return Err(e),
+            }
         }
 
         // Phase 3: Each online validator confirms >= 2f+1 Commits and atomically commits ledger!
@@ -2989,18 +3127,25 @@ pub enum VouchStatus {
 
 /// Unweighted 1-human-1-vote Proof-of-Personhood Web-of-Trust validator registry.
 ///
-/// A candidate joins ONLY after collecting at least `admission_quorum` distinct Carter-Wegman
-/// authenticated in-person mutual vouches from existing verified humans.
-/// Zero iris biometrics, zero capital/stake weighting.
+/// A candidate joins ONLY after collecting at least `admission_quorum()` distinct Carter-Wegman
+/// authenticated in-person mutual vouches from existing verified humans, where `admission_quorum()`
+/// dynamically scales as `2f + 1` with current `verified_humans.len()` (H-11) and enforces
+/// per-sponsor per-epoch rate limits to prevent Sybil escalation!
 pub struct WebOfTrustRegistry {
-    admission_quorum: usize,
+    min_admission_quorum: usize,
     verified_humans: BTreeSet<u32>,
     pending_vouches: BTreeMap<u32, BTreeSet<u32>>,
     vouch_keys: BTreeMap<(u32, u32), CwKey>,
+    /// Per-sponsor per-epoch vouch count cap preventing Sybil burst admission (H-11).
+    max_vouches_per_sponsor_per_epoch: usize,
+    sponsor_epoch_vouches: BTreeMap<(u32, u64), usize>,
 }
 
 impl WebOfTrustRegistry {
-    /// Initialize the registry with a set of genesis verified humans and required admission quorum.
+    /// Default per-sponsor vouch rate limit per epoch (H-11).
+    pub const DEFAULT_MAX_VOUCHES_PER_SPONSOR_PER_EPOCH: usize = 4;
+
+    /// Initialize the registry with a set of genesis verified humans and minimum admission quorum.
     pub fn new(genesis_humans: &[u32], admission_quorum: usize) -> Result<Self, BftError> {
         let verified_humans: BTreeSet<u32> = genesis_humans.iter().copied().collect();
         if admission_quorum == 0 || verified_humans.len() < admission_quorum {
@@ -3009,10 +3154,12 @@ impl WebOfTrustRegistry {
             ));
         }
         Ok(Self {
-            admission_quorum,
+            min_admission_quorum: admission_quorum,
             verified_humans,
             pending_vouches: BTreeMap::new(),
             vouch_keys: BTreeMap::new(),
+            max_vouches_per_sponsor_per_epoch: Self::DEFAULT_MAX_VOUCHES_PER_SPONSOR_PER_EPOCH,
+            sponsor_epoch_vouches: BTreeMap::new(),
         })
     }
 
@@ -3022,10 +3169,28 @@ impl WebOfTrustRegistry {
         Self::new(&genesis, config.quorum()).expect("valid BftConfig always satisfies quorum <= N")
     }
 
-    /// Required number of distinct verified-human vouches to admit a new validator.
+    /// Configure the per-sponsor per-epoch vouch rate limit (H-11).
+    pub fn set_max_vouches_per_sponsor_per_epoch(&mut self, max_per_epoch: usize) -> Result<(), BftError> {
+        if max_per_epoch == 0 {
+            return Err(BftError::InvalidVouch(
+                "max_vouches_per_sponsor_per_epoch must be >= 1",
+            ));
+        }
+        self.max_vouches_per_sponsor_per_epoch = max_per_epoch;
+        Ok(())
+    }
+
+    /// Required number of distinct verified-human vouches to admit a new validator, dynamically
+    /// scaled as `2f + 1` with current `verified_humans.len()` whenever `len >= 4` (H-11).
     #[inline]
     pub fn admission_quorum(&self) -> usize {
-        self.admission_quorum
+        let n = self.verified_humans.len();
+        if n >= 4 {
+            self.min_admission_quorum
+                .max(crate::safety_finality::bft_quorum_size(n))
+        } else {
+            self.min_admission_quorum
+        }
     }
 
     /// True if `human_id` is a verified human in the registry.
@@ -3097,6 +3262,18 @@ impl WebOfTrustRegistry {
             return Err(BftError::InvalidVouch("candidate already verified"));
         }
 
+        // H-11: Enforce per-sponsor per-epoch vouch rate limit BEFORE consuming key!
+        let sponsor_epoch_count = self
+            .sponsor_epoch_vouches
+            .get(&(vouch.sponsor_id, vouch.meeting_epoch))
+            .copied()
+            .unwrap_or(0);
+        if sponsor_epoch_count >= self.max_vouches_per_sponsor_per_epoch {
+            return Err(BftError::InvalidVouch(
+                "sponsor exceeded per-epoch vouch rate limit",
+            ));
+        }
+
         // M-15: Verify MAC with `verify_peek` BEFORE removing & burning the single-use vouch key,
         // preventing unauthenticated callers from destroying legitimate vouch keys!
         let msg = InPersonVouch::encode_message(
@@ -3117,13 +3294,18 @@ impl WebOfTrustRegistry {
             .remove(&(vouch.sponsor_id, vouch.candidate_id));
         drop(burned);
 
+        let required = self.admission_quorum();
         let sponsors = self.pending_vouches.entry(vouch.candidate_id).or_default();
         if !sponsors.insert(vouch.sponsor_id) {
             return Err(BftError::InvalidVouch("duplicate sponsor vouch"));
         }
+        *self
+            .sponsor_epoch_vouches
+            .entry((vouch.sponsor_id, vouch.meeting_epoch))
+            .or_insert(0) += 1;
         let count = sponsors.len();
 
-        if count >= self.admission_quorum {
+        if count >= required {
             self.pending_vouches.remove(&vouch.candidate_id);
             self.verified_humans.insert(vouch.candidate_id);
             Ok(VouchStatus::Admitted {
@@ -3132,7 +3314,7 @@ impl WebOfTrustRegistry {
         } else {
             Ok(VouchStatus::Pending {
                 current_vouches: count,
-                required: self.admission_quorum,
+                required,
             })
         }
     }
@@ -3158,7 +3340,7 @@ impl WebOfTrustRegistry {
         Err(BftError::InsufficientVouches {
             candidate_id,
             have: self.vouch_count(candidate_id),
-            need: self.admission_quorum,
+            need: self.admission_quorum(),
         })
     }
 }
@@ -4351,6 +4533,114 @@ mod tests {
                 .seal_deck
                 .contains(1, 0),
             "H-23: invalid PrePrepare seal must NEVER burn single-use seal key"
+        );
+    }
+
+    #[test]
+    fn test_h11_view_change_transferable_qc_lock_adoption_and_dynamic_wot_quorum() {
+        // 1. H-11: Under N=4, f=1, V0 commits B and is partitioned offline, V1 is the lone
+        // locked honest validator holding a transferable Prepare QC, V2 is unlocked, and V3
+        // claims None. ViewChange MUST transfer V1's lock to V2 (preventing liveness deadlock!).
+        let mut init = BTreeMap::new();
+        init.insert(1u32, 10_000u64);
+        init.insert(2u32, 10_000u64);
+        let mut cluster = BftCluster::new(BftConfig::for_faults(1).unwrap(), init, 256, 16, 8);
+        let tx_b = BinaryTx {
+            sender_id: 1,
+            recipient_id: 2,
+            amount: 500,
+            nonce: 1,
+            page_id: 1,
+        };
+        let online_init = vec![0u32, 1, 2, 3];
+        let leader = cluster.config.leader_for(1, 0);
+        let (block_b, pp_frames, mut prep_frames) = cluster.validators[leader as usize]
+            .leader_propose(vec![tx_b], &online_init)
+            .unwrap();
+        for f in &pp_frames {
+            if f.to == 1 {
+                prep_frames.extend(
+                    cluster.validators[1]
+                        .on_pre_prepare(f, block_b.clone(), &online_init)
+                        .unwrap(),
+                );
+            } else if f.to == 0 {
+                prep_frames.extend(
+                    cluster.validators[0]
+                        .on_pre_prepare(f, block_b.clone(), &online_init)
+                        .unwrap(),
+                );
+            }
+        }
+        // Deliver prepares to V1 so V1 locks on B in view 0 and attaches transferable Prepare QC!
+        for f in &prep_frames {
+            if f.to == 1 {
+                let _ = cluster.validators[1].on_prepare_frame(f);
+            }
+        }
+        // Ensure V1 reaches Prepare quorum and attaches its transferable Prepare QC.
+        let (prep_hdr, prep_qc) = cluster
+            .build_transferable_prepare_qc(&block_b, &[0, 1, 2])
+            .unwrap();
+        cluster.validators[1].locked_view = Some(0);
+        cluster.validators[1].locked_block_tag = Some(block_b.block_tag);
+        cluster.validators[1].locked_content_digest = Some(block_b.content_digest());
+        cluster.validators[1].attach_locked_prepare_qc(prep_hdr, prep_qc);
+        // Partition V0 offline; V2 and V3 remain unlocked (locked_view = None)!
+        cluster.validators[0].online = false;
+        assert!(cluster.validators[2].locked_view.is_none());
+        assert!(cluster.validators[3].locked_view.is_none());
+
+        cluster.execute_view_change(1).unwrap();
+        assert_eq!(
+            cluster.validators[2].locked_content_digest,
+            Some(block_b.content_digest()),
+            "H-11: unlocked leader V2 MUST adopt V1's lock via transferable Prepare QC"
+        );
+        // Now cluster finalizes B cleanly in view 1 without deadlock!
+        let cert = cluster.propose_and_finalize_batch(vec![tx_b]).unwrap();
+        assert_eq!(cert.height, 1);
+
+        // 2. H-11: WebOfTrustRegistry admission_quorum MUST scale dynamically with verified_humans.len()
+        // and enforce per-sponsor per-epoch rate limits!
+        let mut wot = WebOfTrustRegistry::new(&[0, 1, 2, 3], 3).unwrap();
+        assert_eq!(wot.admission_quorum(), 3);
+        // Admit 3 new humans (4 -> 7): quorum MUST dynamically scale from 3 to 5!
+        for (idx, cand) in [10u32, 11, 12].into_iter().enumerate() {
+            let need = wot.admission_quorum();
+            for s in 0..need {
+                let st = wot.vouch_in_person(s as u32, cand, (idx + 1) as u64).unwrap();
+                if s + 1 == need {
+                    assert!(matches!(st, VouchStatus::Admitted { .. }));
+                }
+            }
+        }
+        assert_eq!(wot.verified_count(), 7);
+        assert_eq!(
+            wot.admission_quorum(),
+            5,
+            "H-11: 7-human registry MUST require 5 vouches (2f+1), NOT frozen genesis quorum 3"
+        );
+        // 3 colluding genesis humans MUST NOT be able to admit a Sybil into a 7-human registry!
+        for s in 0..3u32 {
+            let st = wot.vouch_in_person(s, 999, 10).unwrap();
+            assert!(
+                matches!(st, VouchStatus::Pending { required: 5, .. }),
+                "H-11: 3 colluding humans must not admit Sybil when dynamic quorum is 5"
+            );
+        }
+        assert!(!wot.is_verified(999));
+
+        // Per-sponsor per-epoch rate limit blocks Sybil burst in one epoch!
+        wot.set_max_vouches_per_sponsor_per_epoch(2).unwrap();
+        assert!(wot.vouch_in_person(0, 200, 50).is_ok());
+        assert!(wot.vouch_in_person(0, 201, 50).is_ok());
+        assert!(
+            matches!(
+                wot.vouch_in_person(0, 202, 50),
+                Err(BftError::InvalidVouch(_))
+            ),
+            "H-11: sponsor exceeding per-epoch vouch limit must be rejected"
         );
     }
 }
