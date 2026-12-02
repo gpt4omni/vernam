@@ -1,5 +1,5 @@
 //! Mainnet-Grade Adversarial Parser Fuzz Suite, Live Multi-Node TCP Fault-Injection Chaos
-//! Localnet, and Empirical Speed-of-Light 100 ms WAN-RTT Pipelined TCP Proof for Vernam (VRNM).
+//! Localnet, and Emulated 100 ms Loopback Delay-Queue Pipelined TCP Benchmark for Vernam (VRNM).
 //!
 //! Zero external crates (`std` only), zero `unsafe` code.
 //!
@@ -7,17 +7,19 @@
 //! 1. [`run_adversarial_parser_fuzz_suite`]: Deterministic xorshift64* PRNG fuzzer bombarding
 //!    `wire_transport`, `dag_consensus`, `glass_break`, `p2p_node` (`P2pTx::from_bytes`),
 //!    `testnet_server` JSON helpers, and `storage` with random truncation, bit-flips, `u32::MAX`
-//!    length prefixes, JSON nesting bombs, and forged MACs — asserting **0 panics, 0 OOMs,
+//!    length prefixes, JSON nesting bombs, and forged MACs, asserting **0 panics, 0 OOMs,
 //!    0 accepted invalid frames**.
 //! 2. [`LocalnetController`]: Live multi-node TCP chaos harness spawning real TCP validator nodes
 //!    over `PeerTcpPool` + `MysticetiDagEngine` + `GlassBreakCoordinator`, blasting authenticated
 //!    batches, injecting mid-flight crashes (`<= f`), corrupted/oversized TCP frames, and `> f`
 //!    Byzantine equivocation -> verifying uninterrupted liveness under `<= f` crashes and full
 //!    `< 4 KB` `UniversalFraudCert` -> 100% bond slashing -> Glass-Break recovery under `> f`!
-//! 3. [`run_wan_sol_tcp_proof`]: Honest empirical comparison of `0 ms` loopback vs **`100 ms`
-//!    simulated Speed-of-Light cross-continent WAN RTT** over real TCP sockets using sliding-window
-//!    pipelined `VRM3` `auth_mode = 2` (16 B/tx) batches, reporting measured TCP TPS, exact
-//!    wire bytes/tx, per-shard Mbps NIC budget, and honest linear `M`-shard WAN scaling math.
+//! 3. [`run_wan_sol_tcp_proof`]: Matched-window comparison of `0 ms` loopback vs **`100 ms`
+//!    emulated loopback delay-queue** (`50 ms` each way via user-space `WanDelayPipe` over
+//!    `127.0.0.1`, NOT real multi-host WAN TCP/netem) using identical `W = 32` pipelined `VRM3`
+//!    `auth_mode = 2` (16 B/tx) batches, reporting measured loopback-delay TCP TPS, exact
+//!    multi-link `3x` validator fanout + `RS(8,12)` DA Mbps NIC budgets, and clearly labeled
+//!    analytical `1,024`-shard linear extrapolation (NOT measured WAN TPS).
 
 use std::io::{BufReader, BufWriter, Write};
 use std::net::TcpListener;
@@ -92,7 +94,7 @@ pub struct FuzzSuiteReport {
 /// Mainnet-grade deterministic adversarial parser fuzzing suite attacking every binary & JSON
 /// parser surface (`wire_transport`, `dag_consensus`, `glass_break`, `p2p_node`, `testnet_server`)
 /// with random truncation, bit-flips, `u32::MAX` length prefixes, deeply nested JSON bombs, and
-/// forged MACs — verifying ZERO panics, ZERO OOMs, and ZERO forged-frame acceptances.
+/// forged MACs, verifying ZERO panics, ZERO OOMs, and ZERO forged-frame acceptances.
 pub fn run_adversarial_parser_fuzz_suite(iterations: usize) -> FuzzSuiteReport {
     let mut rng = FuzzRng::new(0x5652_4E4D_F022_0003);
     let link_key = WireLinkKey::generate();
@@ -555,50 +557,102 @@ impl LocalnetController {
 }
 
 // ============================================================================
-// Empirical Speed-of-Light 100 ms WAN-RTT Pipelined TCP Proof
+// Emulated 100 ms Loopback Delay-Queue Pipelined TCP Benchmark (Matched Windows)
 // ============================================================================
 
-/// Honest empirical WAN scaling report separating measured real-socket TCP TPS (at both `0 ms`
-/// loopback and `100 ms` simulated cross-continent RTT) from linear `M`-shard WAN projection.
+/// Honest loopback vs emulated 100 ms delay-queue scaling report (BENCH-02).
+///
+/// Explicitly separates:
+/// 1. Matched-window (`W = 32` vs `W = 32`) loopback `0 ms` vs emulated `100 ms` user-space
+///    `WanDelayPipe` loopback delay-queue measurements (NOT real multi-host WAN TCP / `tc netem`),
+/// 2. Full multi-link per-shard bandwidth math (`3x` validator fanout and `3x * 1.5x RS(8,12)` DA
+///    parity, alongside raw single-link wire Mbps), and
+/// 3. Analytical `1,024`-shard linear extrapolation (explicitly NOT measured multi-shard WAN TPS).
 #[derive(Debug, Clone)]
 pub struct WanSolProofReport {
     pub local_0ms_bench: DagTcpBenchReport,
     pub wan_100ms_bench: DagTcpBenchReport,
-    /// Per-shard steady-state NIC bandwidth at 1,000,000 TPS (in Mbps) with `auth_mode = 2` (16 B/tx).
+    /// Matched sliding-window pipeline depth used for BOTH `0 ms` and `100 ms` runs (BENCH-02).
+    pub matched_pipeline_window: usize,
+    /// Raw single-link wire bandwidth at 1,000,000 TPS (Mbps, before 3x fanout or RS-DA).
+    pub per_shard_1m_tps_single_link_mbps: f64,
+    /// Exact 3-peer validator fanout bandwidth at 1,000,000 TPS for a 4-validator shard (Mbps).
+    pub per_shard_1m_tps_3x_fanout_mbps: f64,
+    /// Exact full multi-link per-shard NIC budget at 1,000,000 TPS including BOTH 3x validator
+    /// fanout AND `RS(8,12)` (`1.5x`) DA erasure-coding overhead (Mbps).
+    pub per_shard_1m_tps_3x_fanout_rs_da_mbps: f64,
+    /// Per-shard steady-state NIC bandwidth at 1,000,000 TPS (Mbps) including full `3x` validator
+    /// fanout and `RS(8,12)` DA overhead (retained under legacy field name for CLI compatibility).
     pub per_shard_1m_tps_raw_mbps: f64,
     /// Global beacon bandwidth across `1,024` autonomous geo-shards (112 B checkpoint @ 10 Hz, Mbps).
     pub global_1024_shard_beacon_mbps: f64,
-    /// Projected aggregate global WAN TPS across `1,024` independent commodity shards (`M * per_shard`).
+    /// ANALYTICAL linear extrapolation (`1,024 * wan_100ms_bench.real_tcp_tps`) from single-process
+    /// emulated loopback delay-queue throughput (NOT measured multi-host WAN TPS; BENCH-02).
     pub projected_1024_shard_wan_tps: f64,
+    /// Explicitly `true`: `wan_100ms_bench` uses an in-process user-space `WanDelayPipe` over
+    /// loopback `127.0.0.1` (omitting WAN TCP congestion control, packet loss, and BDP throttling).
+    pub is_emulated_loopback_delay_queue: bool,
+    /// Explicitly `true`: `projected_1024_shard_wan_tps` is a linear `1,024x` calculation only.
+    pub is_analytical_linear_extrapolation: bool,
+    /// Honest scope disclaimer describing emulated loopback delay-queue & extrapolation limits.
+    pub scope_disclaimer: &'static str,
 }
 
-/// Empirical Speed-of-Light WAN Proof:
-/// Runs our real 4-validator `VRM3` `PeerTcpPool` + `MysticetiDagEngine` benchmark at BOTH:
+/// Matched-Window Emulated 100 ms Loopback Delay-Queue TCP Benchmark (BENCH-02):
+/// Runs the 4-validator `VRM3` `PeerTcpPool` + `MysticetiDagEngine` benchmark with IDENTICAL
+/// pipeline windows (`W = 32` vs `W = 32`, `32` waves x `4,096` txs) at BOTH:
 /// 1. `0 ms` loopback RTT, and
-/// 2. **`100 ms` real Speed-of-Light cross-continent RTT** (`50 ms` each way via `WanDelayPipe`)
-///    with `W = 32` sliding-window pipelined `auth_mode = 2` (16 B/tx) batches!
+/// 2. **`100 ms` emulated loopback delay-queue RTT** (`50 ms` each way via user-space
+///    `WanDelayPipe` over `127.0.0.1`; NOT real cross-continent WAN TCP or `tc netem`).
 ///
-/// Proves empirically that pipelined throughput stays high across 100 ms WAN RTT (decoupling
-/// throughput from speed-of-light latency via Little's Law), and computes exact honest NIC budgets.
+/// Computes exact multi-link NIC budgets (`3x` validator fanout + `RS(8,12)` `1.5x` DA overhead)
+/// and labels the `1,024`-shard product strictly as an analytical linear extrapolation.
 pub fn run_wan_sol_tcp_proof() -> Result<WanSolProofReport, String> {
-    let local_0ms_bench = run_live_tcp_dag_cluster_bench(4, 32, 4_096, 16, Duration::ZERO)
-        .map_err(|e| format!("0ms TCP DAG bench failed: {e}"))?;
-    let wan_100ms_bench =
-        run_live_tcp_dag_cluster_bench(4, 32, 4_096, 32, Duration::from_millis(50))
-            .map_err(|e| format!("100ms WAN TCP DAG bench failed: {e}"))?;
+    const MATCHED_WINDOW: usize = 32;
+    const NUM_VALIDATORS: usize = 4;
+    const FANOUT_PEERS: f64 = (NUM_VALIDATORS - 1) as f64; // 3x validator fanout
+    const RS_8_12_OVERHEAD: f64 = 12.0 / 8.0; // 1.5x RS(8,12) DA parity
 
-    // Honest wire math: 16 B/tx * 1,000,000 tx/s = 16 MB/s = 128 Mbps raw (+ ~192 Mbps w/ (8,12) RS).
-    let per_shard_1m_tps_raw_mbps = (wan_100ms_bench.bytes_per_tx_wire * 1_000_000.0 * 8.0) / 1e6;
-    // Global beacon: 1,024 shards * 112 B checkpoint * 10 Hz * 8 bits = 9.175 Mbps (< 10 Mbps!).
+    let local_0ms_bench =
+        run_live_tcp_dag_cluster_bench(NUM_VALIDATORS, 32, 4_096, MATCHED_WINDOW, Duration::ZERO)
+            .map_err(|e| format!("0ms loopback TCP DAG bench failed: {e}"))?;
+    let wan_100ms_bench = run_live_tcp_dag_cluster_bench(
+        NUM_VALIDATORS,
+        32,
+        4_096,
+        MATCHED_WINDOW,
+        Duration::from_millis(50),
+    )
+    .map_err(|e| format!("100ms emulated loopback delay-queue TCP DAG bench failed: {e}"))?;
+
+    // Exact multi-link wire math (BENCH-02):
+    // - single link: bytes_per_tx_wire * 1,000,000 tx/s * 8 bits / 1e6 (~128 Mbps raw)
+    // - 3x validator fanout (proposer -> 3 peers): 3 * single_link (~384 Mbps)
+    // - 3x fanout + RS(8,12) 1.5x DA parity: 4.5 * single_link (~576 Mbps)
+    let per_shard_1m_tps_single_link_mbps =
+        (wan_100ms_bench.bytes_per_tx_wire * 1_000_000.0 * 8.0) / 1e6;
+    let per_shard_1m_tps_3x_fanout_mbps = per_shard_1m_tps_single_link_mbps * FANOUT_PEERS;
+    let per_shard_1m_tps_3x_fanout_rs_da_mbps =
+        per_shard_1m_tps_3x_fanout_mbps * RS_8_12_OVERHEAD;
+    let per_shard_1m_tps_raw_mbps = per_shard_1m_tps_3x_fanout_rs_da_mbps;
+
+    // Global beacon: 1,024 shards * 112 B checkpoint * 10 Hz * 8 bits = 9.175 Mbps (< 10 Mbps).
     let global_1024_shard_beacon_mbps = (1_024.0 * 112.0 * 10.0 * 8.0) / 1e6;
     let projected_1024_shard_wan_tps = wan_100ms_bench.real_tcp_tps * 1_024.0;
 
     Ok(WanSolProofReport {
         local_0ms_bench,
         wan_100ms_bench,
+        matched_pipeline_window: MATCHED_WINDOW,
+        per_shard_1m_tps_single_link_mbps,
+        per_shard_1m_tps_3x_fanout_mbps,
+        per_shard_1m_tps_3x_fanout_rs_da_mbps,
         per_shard_1m_tps_raw_mbps,
         global_1024_shard_beacon_mbps,
         projected_1024_shard_wan_tps,
+        is_emulated_loopback_delay_queue: true,
+        is_analytical_linear_extrapolation: true,
+        scope_disclaimer: "Emulated 100ms loopback delay-queue (127.0.0.1 WanDelayPipe, not real WAN TCP/netem); 1024-shard figure is an analytical linear extrapolation, not measured WAN TPS.",
     })
 }
 
@@ -646,27 +700,52 @@ mod tests {
 
     #[test]
     fn test_empirical_100ms_speed_of_light_wan_pipelined_tcp_proof() {
-        let rep = run_wan_sol_tcp_proof().expect("100ms WAN speed-of-light TCP proof");
+        let rep = run_wan_sol_tcp_proof().expect("100ms emulated loopback delay-queue TCP proof");
         assert_eq!(rep.local_0ms_bench.waves_committed, 32);
         assert_eq!(rep.wan_100ms_bench.waves_committed, 32);
+        assert_eq!(rep.matched_pipeline_window, 32);
         assert_eq!(rep.wan_100ms_bench.simulated_rtt_ms, 100);
-        // Even with real 100 ms cross-continent RTT, 32 pipelined 4,096-tx waves (131,072 txs)
-        // complete in ~1-2 RTTs -> hundreds of thousands of real socket TPS!
+        assert!(rep.is_emulated_loopback_delay_queue);
+        assert!(rep.is_analytical_linear_extrapolation);
+        assert!(rep.scope_disclaimer.contains("emulated") || rep.scope_disclaimer.contains("Emulated"));
+        assert!(!rep.scope_disclaimer.contains('\u{2014}') && !rep.scope_disclaimer.contains('\u{2013}'));
+        // Even with 100 ms emulated loopback delay-queue RTT, 32 pipelined 4,096-tx waves
+        // (131,072 txs) complete in ~1-2 RTTs -> high pipelined socket TPS!
         assert!(
             rep.wan_100ms_bench.real_tcp_tps > 150_000.0,
-            "100ms WAN pipelined TCP TPS unexpectedly low: {:.0} TPS",
+            "100ms emulated loopback delay-queue pipelined TCP TPS unexpectedly low: {:.0} TPS",
             rep.wan_100ms_bench.real_tcp_tps
         );
-        assert!(rep.per_shard_1m_tps_raw_mbps < 135.0);
+        // BENCH-02 exact multi-link math verification (single-link, 3x fanout, 3x + RS(8,12) 1.5x).
+        assert!(rep.per_shard_1m_tps_single_link_mbps < 135.0);
+        assert!(
+            (rep.per_shard_1m_tps_3x_fanout_mbps - 3.0 * rep.per_shard_1m_tps_single_link_mbps)
+                .abs()
+                < 1e-6
+        );
+        assert!(
+            (rep.per_shard_1m_tps_3x_fanout_rs_da_mbps
+                - 4.5 * rep.per_shard_1m_tps_single_link_mbps)
+                .abs()
+                < 1e-6
+        );
+        assert!(
+            (rep.per_shard_1m_tps_raw_mbps - rep.per_shard_1m_tps_3x_fanout_rs_da_mbps).abs()
+                < 1e-6
+        );
+        assert!(rep.per_shard_1m_tps_raw_mbps < 620.0);
         assert!(rep.global_1024_shard_beacon_mbps < 10.0);
         println!(
-            "[WAN-SOL] 0ms_tcp_tps={:.0} (avg_wave={:.2}ms) | 100ms_wan_tcp_tps={:.0} (avg_wave={:.2}ms) | wire={:.3} B/tx | 1M_tps_raw={:.2} Mbps | 1024_shard_beacon={:.3} Mbps | projected_1024_shard_wan_tps={:.0}",
+            "[LOOPBACK-DELAY-QUEUE W={}] 0ms_tcp_tps={:.0} (avg_wave={:.2}ms) | 100ms_delay_queue_tps={:.0} (avg_wave={:.2}ms) | wire={:.3} B/tx | 1M_tps_single_link={:.2} Mbps | 3x_fanout={:.2} Mbps | 3x_fanout+RS(8,12)={:.2} Mbps | 1024_shard_beacon={:.3} Mbps | analytical_1024_shard_calc={:.0} TPS (NOT measured WAN TPS)",
+            rep.matched_pipeline_window,
             rep.local_0ms_bench.real_tcp_tps,
             rep.local_0ms_bench.avg_wave_latency_ms,
             rep.wan_100ms_bench.real_tcp_tps,
             rep.wan_100ms_bench.avg_wave_latency_ms,
             rep.wan_100ms_bench.bytes_per_tx_wire,
-            rep.per_shard_1m_tps_raw_mbps,
+            rep.per_shard_1m_tps_single_link_mbps,
+            rep.per_shard_1m_tps_3x_fanout_mbps,
+            rep.per_shard_1m_tps_3x_fanout_rs_da_mbps,
             rep.global_1024_shard_beacon_mbps,
             rep.projected_1024_shard_wan_tps,
         );

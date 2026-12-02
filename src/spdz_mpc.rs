@@ -1,25 +1,36 @@
-//! Dishonest-Majority `(N - 1)`-of-`N` SPDZ Information-Theoretic MPC Engine over `F_(2^127 - 1)`.
+//! Dishonest-Majority `(N - 1)`-of-`N` SPDZ MPC Engine over `F_(2^127 - 1)` (Hybrid IT Core +
+//! Post-Quantum Computational `SHA3-256` Commit-Then-Reveal).
 //!
-//! Replaces honest-majority `(3, 4)` Shamir secret sharing with full-threshold additive secret
-//! sharing authenticated by SPDZ global information-theoretic MACs (`[alpha] * [x]`) and optional
-//! BDOZ pairwise IT-MACs (`t_{i->j} = k_{j,i} * x_i + s_{j,i}`).
+//! Replaces honest-majority `(2, 4)` / `(3, 4)` Shamir secret sharing with full-threshold additive
+//! secret sharing authenticated by SPDZ global information-theoretic MACs (`[alpha] * [x]`) and
+//! optional BDOZ pairwise IT-MACs (`t_{i->j} = k_{j,i} * x_i + s_{j,i}`).
 //!
-//! # Security Guarantees (100% P=NP-Proof Information-Theoretic Core)
-//! - **Privacy against `N - 1` of `N` corrupt validators (99.9% dishonest majority):**
-//!   Every secret `x` is split as `x = sum_{i=0}^{N-1} x_i (mod PRIME_P)`. Any coalition of
-//!   `N - 1` corrupt parties observes `N - 1` uniformly random field elements: strictly `0` bits
-//!   of Shannon mutual information, even against computationally unbounded adversaries (`P = NP`).
-//! - **Active malicious integrity with abort (soundness `<= 1 / (2^127 - 1)` per MAC check):**
-//!   Every wire carries additive MAC shares `sum_{i=0}^{N-1} m_i = alpha * x (mod PRIME_P)` under
-//!   an additively shared global MAC key `alpha = sum_{i=0}^{N-1} alpha_i (mod PRIME_P)`.
-//!   Openings use a 2-phase commit-then-reveal MAC check on `sigma_i = m_i - alpha_i * x_open`,
-//!   eliminating rushing-adversary forgery.
-//! - **Identifiable cheater blame (`BlameCertificate`):**
-//!   Non-canonical shares, commitment-opening mismatches, and BDOZ pairwise IT-MAC mismatches
-//!   pinpoint the exact cheating party ID (`culprit_party`) for slashing and ejection.
-//! - **Malicious Beaver triple dealer detection (`sacrifice_verify_triple`):**
-//!   Sacrifices a second triple under a commit-then-reveal challenge `t in F_p^*` so even an
-//!   untrusted dealer cannot inject a corrupt triple (`a * b != c`).
+//! # Security Guarantees & Honest Cryptographic Boundary
+//! - **Information-Theoretic (`P = NP`-proof) Core:**
+//!   - **Privacy against `N - 1` of `N` corrupt validators (99.9% dishonest majority):**
+//!     Every secret `x` is split as `x = sum_{i=0}^{N-1} x_i (mod PRIME_P)`. Any coalition of
+//!     `N - 1` corrupt parties observes `N - 1` uniformly random field elements: strictly `0` bits
+//!     of Shannon mutual information, even against computationally unbounded adversaries (`P = NP`).
+//!   - **Active malicious MAC soundness (`<= 1 / (2^127 - 1)` per MAC check):**
+//!     Every wire carries additive MAC shares `sum_{i=0}^{N-1} m_i = alpha * x (mod PRIME_P)` under
+//!     an additively shared global MAC key `alpha = sum_{i=0}^{N-1} alpha_i (mod PRIME_P)`.
+//!   - **BDOZ pairwise IT-MAC blame (`BdozPairwiseKey`):**
+//!     Verify-only pairwise tags `t = k * x_i + s (mod PRIME_P)` pinpoint the exact cheating party
+//!     with unconditional soundness `1 / (2^127 - 1)`.
+//! - **Post-Quantum Computational (Minicrypt) `SHA3-256` Layer:**
+//!   - **2-phase commit-then-reveal (`ItCwCommitmentScheme` / `Sha3CommitmentScheme` &
+//!     `HashCommitmentScheme`):** Non-interactive unconditionally hiding AND unconditionally binding
+//!     commitments are mathematically impossible. The default built-in commitment scheme uses
+//!     domain-separated `SHA3-256` with 256-bit OS salt (post-quantum Minicrypt) to defeat rushing
+//!     adversaries in `joint_coin_flip`, `open_and_mac_check`, and `open_batch_and_mac_check`.
+//!     Deployments requiring an unconditionally hiding+binding commitment phase must supply a
+//!     custom interactive/OTP+CW [`SpdzCommitmentScheme`] adapter.
+//!   - **Compact blame digests, sub-session domain separation, and Beaver sacrifice seals:**
+//!     Use domain-separated `SHA3-256` (delegated to `vernam_primitives::keccak256::Sha3_256`).
+//! - **Enforced Malicious Beaver Dealer Verification (`sacrifice_verify_triple` / `sacrifice_verify_square`):**
+//!   Every [`AuthBeaverTriple`] and [`AuthBeaverSquare`] must carry a valid engine-bound sacrifice
+//!   seal minted by sacrifice verification; unsacrificed, cross-engine, or post-sacrifice-tampered
+//!   Beaver material is rejected with `CheaterReason::BeaverSacrificeFailed` before any opening.
 //! - **Authenticated PSS Refresh (`authenticated_pss_refresh`):**
 //!   Zero-sum share rotation verified against a fresh masked SPDZ MAC RLC so even 1 corrupt
 //!   validator injecting a non-zero delta aborts immediately instead of silently inflating balances.
@@ -27,9 +38,9 @@
 //!   Covers the full `21,000,000 * 10^8 = 2.1e15 < 2^51` vern supply cap and checks sender
 //!   non-negativity AND recipient non-overflow (`B_recipient + v < 2^W`).
 //!
-//! Zero external crates, zero computational crypto required in the default `ItCwCommitmentScheme`
-//! tier (`P = NP`-proof), with a pluggable `HashCommitmentScheme` adapter for Minicrypt light
-//! clients.
+//! Zero external crates; field math, SPDZ MAC residual checks, `EpochTaintLatch`, `SHA3-256`,
+//! constant-time byte comparison, and volatile zeroization delegate directly to Ring 0
+//! (`vernam_primitives` and `vernam_mem`).
 //!
 //! # Offline Preprocessing Scope (L-12)
 //! In-process constructors in this prototype simulate the SPDZ offline preprocessing phase using
@@ -40,14 +51,17 @@
 
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use vernam_mem::{
+    ct_eq_bytes_barrier, volatile_zero_bytes, volatile_zero_u128, volatile_zero_u128_slice,
+};
+use vernam_primitives::field::{PRIME_P, add_mod, ct_eq_u128, mul_mod, sub_mod};
+use vernam_primitives::keccak256::Sha3_256;
+use vernam_primitives::spdz::EpochTaintLatch;
 
 use crate::ct_hardening::ct_nonzero_or_one;
-use crate::keccak::Sha3_256;
-use crate::field::{
-    PRIME_P, add_mod, ct_eq_u128, mul_mod, random_field_elem, random_nonzero_field_elem, sub_mod,
-    zeroize_u128,
-};
+use crate::field::{random_field_elem, random_nonzero_field_elem};
 
 /// Default range-proof bit width covering the entire 21M VRNM supply (`2.1e15 < 2^51` vern).
 pub const DEFAULT_SPDZ_RANGE_BITS: usize = 52;
@@ -306,7 +320,7 @@ impl fmt::Debug for SpdzPartyKey {
 
 impl Drop for SpdzPartyKey {
     fn drop(&mut self) {
-        zeroize_u128(&mut self.alpha_i);
+        volatile_zero_u128(&mut self.alpha_i);
     }
 }
 
@@ -354,8 +368,8 @@ impl fmt::Debug for SpdzShare {
 
 impl Drop for SpdzShare {
     fn drop(&mut self) {
-        zeroize_u128(&mut self.value);
-        zeroize_u128(&mut self.mac);
+        volatile_zero_u128(&mut self.value);
+        volatile_zero_u128(&mut self.mac);
     }
 }
 
@@ -511,18 +525,108 @@ impl fmt::Debug for AuthValue {
     }
 }
 
+impl Drop for AuthValue {
+    fn drop(&mut self) {
+        for s in &mut self.shares {
+            volatile_zero_u128(&mut s.value);
+            volatile_zero_u128(&mut s.mac);
+        }
+    }
+}
+
+/// Derive a collision-free domain-separated sub-session ID from `(base_session_id, domain_tag,
+/// step, sub_idx)` via Ring 0 `SHA3-256` (MED-14: eliminates additive `session_id + k` collisions
+/// across consecutive protocol sessions and multi-step sub-protocols).
+#[inline]
+pub fn derive_sub_session_id(
+    base_session_id: u64,
+    domain_tag: &[u8; 8],
+    step: u32,
+    sub_idx: u32,
+) -> u64 {
+    let mut h = Sha3_256::new();
+    h.update(b"VRNM-SPDZ-SID-V1");
+    h.update(&base_session_id.to_le_bytes());
+    h.update(domain_tag);
+    h.update(&step.to_le_bytes());
+    h.update(&sub_idx.to_le_bytes());
+    let d = h.finalize();
+    u64::from_le_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]])
+}
+
 /// Strictly single-use authenticated SPDZ Beaver multiplication triple `([a], [b], [c])`
 /// with `a * b == c (mod PRIME_P)`. Omits `Copy`/`Clone`; scrubbed on `Drop`.
+///
+/// MED-14: Carries a private engine-bound cryptographic `sacrifice_seal` stamped ONLY by
+/// [`SpdzProtocolEngine::sacrifice_verify_triple`]. Unsacrificed, cross-engine, or
+/// post-sacrifice-tampered triples are rejected by `mul_auth` and `execute_verified_*transfer`.
 pub struct AuthBeaverTriple {
     pub a: AuthValue,
     pub b: AuthValue,
     pub c: AuthValue,
+    sacrifice_seal: Option<[u8; 32]>,
+}
+
+impl AuthBeaverTriple {
+    /// Construct an explicitly UNSACRIFICED Beaver triple (`is_sacrificed() == false`).
+    /// Must pass [`SpdzProtocolEngine::sacrifice_verify_triple`] before SPDZ execution.
+    pub fn from_unverified(a: AuthValue, b: AuthValue, c: AuthValue) -> Result<Self, SpdzError> {
+        if a.len() != b.len() || a.len() != c.len() {
+            return Err(SpdzError::PartyMismatch);
+        }
+        Ok(Self {
+            a,
+            b,
+            c,
+            sacrifice_seal: None,
+        })
+    }
+
+    /// Returns `true` iff this triple carries a sacrifice seal (note: full tamper & engine-binding
+    /// check is enforced via [`SpdzProtocolEngine::verify_triple_sacrificed`]).
+    #[inline]
+    pub fn is_sacrificed(&self) -> bool {
+        self.sacrifice_seal.is_some()
+    }
 }
 
 impl fmt::Debug for AuthBeaverTriple {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AuthBeaverTriple")
             .field("num_parties", &self.a.len())
+            .field("sacrificed", &self.sacrifice_seal.is_some())
+            .field("shares", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for AuthBeaverTriple {
+    fn drop(&mut self) {
+        if let Some(ref mut seal) = self.sacrifice_seal {
+            volatile_zero_bytes(seal);
+        }
+    }
+}
+
+/// Sealed typestate wrapper guaranteeing at compile time that the inner [`AuthBeaverTriple`]
+/// was minted by [`SpdzProtocolEngine::sacrifice_verify_triple_sealed`] (MED-14).
+#[must_use = "SacrificedBeaverTriple is single-use and must be consumed by mul_auth_sacrificed"]
+pub struct SacrificedBeaverTriple {
+    inner: AuthBeaverTriple,
+}
+
+impl SacrificedBeaverTriple {
+    /// Consume this sealed wrapper and return the underlying sacrifice-sealed [`AuthBeaverTriple`].
+    #[inline]
+    pub fn into_inner(self) -> AuthBeaverTriple {
+        self.inner
+    }
+}
+
+impl fmt::Debug for SacrificedBeaverTriple {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SacrificedBeaverTriple")
+            .field("num_parties", &self.inner.a.len())
             .field("shares", &"<redacted>")
             .finish()
     }
@@ -530,30 +634,102 @@ impl fmt::Debug for AuthBeaverTriple {
 
 /// Strictly single-use authenticated SPDZ Beaver square pair `([a], [a^2])`.
 /// Omits `Copy`/`Clone`; scrubbed on `Drop`.
+///
+/// MED-14: Carries a private engine-bound cryptographic `sacrifice_seal` stamped ONLY by
+/// [`SpdzProtocolEngine::sacrifice_verify_square`]. Unsacrificed, cross-engine, or
+/// post-sacrifice-tampered squares are rejected by `bool_check_auth` and `execute_verified_*transfer`.
 pub struct AuthBeaverSquare {
     pub a: AuthValue,
     pub a_sq: AuthValue,
+    sacrifice_seal: Option<[u8; 32]>,
+}
+
+impl AuthBeaverSquare {
+    /// Construct an explicitly UNSACRIFICED Beaver square (`is_sacrificed() == false`).
+    /// Must pass [`SpdzProtocolEngine::sacrifice_verify_square`] before SPDZ execution.
+    pub fn from_unverified(a: AuthValue, a_sq: AuthValue) -> Result<Self, SpdzError> {
+        if a.len() != a_sq.len() {
+            return Err(SpdzError::PartyMismatch);
+        }
+        Ok(Self {
+            a,
+            a_sq,
+            sacrifice_seal: None,
+        })
+    }
+
+    /// Returns `true` iff this square carries a sacrifice seal (note: full tamper & engine-binding
+    /// check is enforced via [`SpdzProtocolEngine::verify_square_sacrificed`]).
+    #[inline]
+    pub fn is_sacrificed(&self) -> bool {
+        self.sacrifice_seal.is_some()
+    }
 }
 
 impl fmt::Debug for AuthBeaverSquare {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AuthBeaverSquare")
             .field("num_parties", &self.a.len())
+            .field("sacrificed", &self.sacrifice_seal.is_some())
+            .field("shares", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for AuthBeaverSquare {
+    fn drop(&mut self) {
+        if let Some(ref mut seal) = self.sacrifice_seal {
+            volatile_zero_bytes(seal);
+        }
+    }
+}
+
+/// Sealed typestate wrapper guaranteeing at compile time that the inner [`AuthBeaverSquare`]
+/// was minted by [`SpdzProtocolEngine::sacrifice_verify_square_sealed`] (MED-14).
+#[must_use = "SacrificedBeaverSquare is single-use and must be consumed by bool_check_auth_sacrificed"]
+pub struct SacrificedBeaverSquare {
+    inner: AuthBeaverSquare,
+}
+
+impl SacrificedBeaverSquare {
+    /// Consume this sealed wrapper and return the underlying sacrifice-sealed [`AuthBeaverSquare`].
+    #[inline]
+    pub fn into_inner(self) -> AuthBeaverSquare {
+        self.inner
+    }
+}
+
+impl fmt::Debug for SacrificedBeaverSquare {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SacrificedBeaverSquare")
+            .field("num_parties", &self.inner.a.len())
             .field("shares", &"<redacted>")
             .finish()
     }
 }
 
 // ============================================================================
-// BDOZ Pairwise IT-MAC Layer (100% P=NP-Proof Identifiable Blame on Openings)
+// BDOZ Pairwise IT-MAC Layer (Unconditional Identifiable Blame on Openings)
 // ============================================================================
 
 /// Pairwise information-theoretic BDOZ MAC tag `tag = k * x_i + s (mod PRIME_P)`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// MED-15: Redacts secret MAC `tag` in `Debug` output.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct BdozPairwiseMac {
     pub sender_id: u16,
     pub verifier_id: u16,
     pub tag: u128,
+}
+
+impl fmt::Debug for BdozPairwiseMac {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BdozPairwiseMac")
+            .field("sender_id", &self.sender_id)
+            .field("verifier_id", &self.verifier_id)
+            .field("tag", &"<redacted>")
+            .finish()
+    }
 }
 
 /// Sender-held pre-authenticated BDOZ share (`(value, tag)` ONLY; NEVER holds verifier `(k, s)`).
@@ -578,8 +754,8 @@ impl fmt::Debug for BdozAuthenticatedShare {
 
 impl Drop for BdozAuthenticatedShare {
     fn drop(&mut self) {
-        zeroize_u128(&mut self.value);
-        zeroize_u128(&mut self.mac.tag);
+        volatile_zero_u128(&mut self.value);
+        volatile_zero_u128(&mut self.mac.tag);
     }
 }
 
@@ -626,8 +802,8 @@ impl BdozPairwiseKey {
             k,
             s,
         };
-        zeroize_u128(&mut k);
-        zeroize_u128(&mut s);
+        volatile_zero_u128(&mut k);
+        volatile_zero_u128(&mut s);
         Ok((sender_share, verifier))
     }
 
@@ -676,8 +852,8 @@ impl BdozPairwiseKey {
 
 impl Drop for BdozPairwiseKey {
     fn drop(&mut self) {
-        zeroize_u128(&mut self.k);
-        zeroize_u128(&mut self.s);
+        volatile_zero_u128(&mut self.k);
+        volatile_zero_u128(&mut self.s);
     }
 }
 
@@ -693,7 +869,7 @@ impl fmt::Debug for BdozPairwiseKey {
 }
 
 // ============================================================================
-// Commit-Then-Reveal Schemes (P=NP-Proof IT-CW + Pluggable Hash Minicrypt)
+// Commit-Then-Reveal Schemes (Post-Quantum Computational SHA3-256 / Minicrypt)
 // ============================================================================
 
 /// Pluggable 2-phase commit-then-reveal scheme preventing rushing-adversary attacks on SPDZ MAC
@@ -714,22 +890,24 @@ pub trait SpdzCommitmentScheme {
     ) -> Result<u128, BlameCertificate>;
 }
 
-/// Cryptographically hiding and binding commitment scheme for dishonest-majority SPDZ
-/// commit-then-reveal rounds (closes C-01 0-bit hiding / static-key reuse break).
+/// Post-quantum computational (Minicrypt) `SHA3-256` hiding and binding commitment scheme for
+/// dishonest-majority SPDZ commit-then-reveal rounds (retained as `ItCwCommitmentScheme` for API
+/// compatibility; also exported as [`Sha3CommitmentScheme`]).
 ///
-/// Non-interactive unconditionally hiding AND unconditionally binding commitments are
-/// information-theoretically impossible. This scheme uses domain-separated `SHA3-256` with
-/// fresh 256-bit OS entropy salt per commitment (`salt: [u8; 32]`) and per-instance domain key
-/// (`domain_key: [u8; 32]`), ensuring:
-/// - **Zero Phase-1 leakage**: Even a rushing adversary holding the scheme instance and observing
-///   all prior openings learns 0 bits about `value` in Phase 1 (preventing `joint_coin_flip`
-///   bias and global SPDZ MAC residual forgery).
-/// - **256-bit collision-resistant binding**: A committer cannot open a commitment to `v' != v`.
-/// - **Safe multi-party / multi-round reuse**: Every commitment draws independent 256-bit salt.
+/// MED-13 honest labeling: Non-interactive unconditionally hiding AND unconditionally binding
+/// commitments are information-theoretically impossible. This scheme uses Ring 0
+/// `vernam_primitives::keccak256::Sha3_256` with fresh 256-bit OS entropy salt per commitment
+/// (`salt: [u8; 32]`) and per-instance domain key (`domain_key: [u8; 32]`), providing post-quantum
+/// computational hiding and 256-bit collision-resistant binding (Minicrypt, NOT `P = NP`-proof).
+/// Deployments needing pure IT commitments must plug in a custom interactive/OTP+CW
+/// [`SpdzCommitmentScheme`].
 #[derive(Clone)]
 pub struct ItCwCommitmentScheme {
     domain_key: [u8; 32],
 }
+
+/// Honest alias for [`ItCwCommitmentScheme`] explicitly reflecting its `SHA3-256` Minicrypt design.
+pub type Sha3CommitmentScheme = ItCwCommitmentScheme;
 
 impl ItCwCommitmentScheme {
     /// Sample a fresh session commitment domain key from OS/hardware entropy.
@@ -740,7 +918,7 @@ impl ItCwCommitmentScheme {
     }
 
     fn eval_digest(&self, session_id: u64, party_id: u16, value: u128, salt: &[u8; 32]) -> [u8; 32] {
-        let mut h = crate::keccak::Sha3_256::new();
+        let mut h = Sha3_256::new();
         h.update(b"VRNM_SPDZ_COMMIT_V2");
         h.update(&self.domain_key);
         h.update(&session_id.to_le_bytes());
@@ -753,7 +931,7 @@ impl ItCwCommitmentScheme {
 
 impl Drop for ItCwCommitmentScheme {
     fn drop(&mut self) {
-        crate::field::zeroize_slice(&mut self.domain_key);
+        volatile_zero_bytes(&mut self.domain_key);
     }
 }
 
@@ -772,16 +950,27 @@ pub struct ItCwCommitment {
 }
 
 /// Opening payload for [`ItCwCommitmentScheme`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// MED-15: Redacts secret `value` and `salt` in `Debug` output and volatile-zeroizes on `Drop`.
+#[derive(Clone, PartialEq, Eq)]
 pub struct ItCwOpening {
     pub value: u128,
     pub salt: [u8; 32],
 }
 
+impl fmt::Debug for ItCwOpening {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ItCwOpening")
+            .field("value", &"<redacted>")
+            .field("salt", &"<redacted>")
+            .finish()
+    }
+}
+
 impl Drop for ItCwOpening {
     fn drop(&mut self) {
-        zeroize_u128(&mut self.value);
-        crate::field::zeroize_slice(&mut self.salt);
+        volatile_zero_u128(&mut self.value);
+        volatile_zero_bytes(&mut self.salt);
     }
 }
 
@@ -816,7 +1005,7 @@ impl SpdzCommitmentScheme for ItCwCommitmentScheme {
             ));
         }
         let expected = self.eval_digest(session_id, party_id, opening.value, &opening.salt);
-        if crate::keccak::ct_eq_32(&expected, &commitment.digest) {
+        if ct_eq_bytes_barrier(&expected, &commitment.digest) {
             Ok(opening.value)
         } else {
             let mut transcript = Vec::with_capacity(80);
@@ -835,7 +1024,8 @@ impl SpdzCommitmentScheme for ItCwCommitmentScheme {
 }
 
 /// Minicrypt / Post-Quantum hash-based commitment adapter plugging in any 256-bit pure-Rust hash
-/// (e.g. `SHA3-256` from `crate::keccak`) with 256-bit OS salt for zero-setup verification.
+/// (e.g. `SHA3-256` from `vernam_primitives::keccak256`) with 256-bit OS salt for zero-setup
+/// verification.
 #[derive(Clone, Copy)]
 pub struct HashCommitmentScheme {
     hash_fn: fn(&[u8]) -> [u8; 32],
@@ -853,22 +1043,34 @@ impl HashCommitmentScheme {
         preimage[12..14].copy_from_slice(&party_id.to_le_bytes());
         preimage[14..30].copy_from_slice(&value.to_le_bytes());
         preimage[30..62].copy_from_slice(salt);
-        (self.hash_fn)(&preimage)
+        let out = (self.hash_fn)(&preimage);
+        volatile_zero_bytes(&mut preimage);
+        out
     }
 }
 
 /// Opening payload for [`HashCommitmentScheme`].
-/// L-05: Volatile-zeroizes secret value and salt on drop.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// MED-15: Redacts secret `value` and `salt` in `Debug` output and volatile-zeroizes on `Drop`.
+#[derive(Clone, PartialEq, Eq)]
 pub struct HashOpening {
     pub value: u128,
     pub salt: [u8; 32],
 }
 
+impl fmt::Debug for HashOpening {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HashOpening")
+            .field("value", &"<redacted>")
+            .field("salt", &"<redacted>")
+            .finish()
+    }
+}
+
 impl Drop for HashOpening {
     fn drop(&mut self) {
-        zeroize_u128(&mut self.value);
-        crate::field::zeroize_slice(&mut self.salt);
+        volatile_zero_u128(&mut self.value);
+        volatile_zero_bytes(&mut self.salt);
     }
 }
 
@@ -900,7 +1102,7 @@ impl SpdzCommitmentScheme for HashCommitmentScheme {
             ));
         }
         let expected = self.compute(session_id, party_id, opening.value, &opening.salt);
-        if crate::keccak::ct_eq_32(&expected, commitment) {
+        if ct_eq_bytes_barrier(&expected, commitment) {
             Ok(opening.value)
         } else {
             let mut transcript = Vec::with_capacity(64);
@@ -950,6 +1152,9 @@ pub struct SpdzProtocolEngine {
     config: SpdzCommitteeConfig,
     party_keys: Vec<SpdzPartyKey>,
     tainted: Arc<AtomicBool>,
+    latch: EpochTaintLatch,
+    seal_key: [u8; 32],
+    internal_seq: AtomicU64,
 }
 
 impl fmt::Debug for SpdzProtocolEngine {
@@ -958,29 +1163,43 @@ impl fmt::Debug for SpdzProtocolEngine {
             .field("config", &self.config)
             .field("tainted", &self.is_tainted())
             .field("party_keys", &"<redacted>")
+            .field("seal_key", &"<redacted>")
             .finish()
     }
 }
 
+impl Drop for SpdzProtocolEngine {
+    fn drop(&mut self) {
+        volatile_zero_bytes(&mut self.seal_key);
+    }
+}
+
 impl SpdzProtocolEngine {
+    fn fresh_seal_key() -> [u8; 32] {
+        let mut seal_key = [0u8; 32];
+        crate::field::fill_os_random(&mut seal_key);
+        seal_key
+    }
+
     /// Initialize an `N`-party SPDZ committee with a fresh uniform non-zero additively shared
     /// global MAC key `alpha = sum_{i=0}^{N-1} alpha_i (mod PRIME_P)`.
     pub fn new(config: SpdzCommitteeConfig) -> Result<Self, SpdzError> {
         let mut alpha = random_nonzero_field_elem();
         let mut alpha_shares = split_additive_raw(alpha, config.num_parties)?;
-        zeroize_u128(&mut alpha);
+        volatile_zero_u128(&mut alpha);
 
         let mut party_keys = Vec::with_capacity(config.num_parties);
         for (i, &ai) in alpha_shares.iter().enumerate() {
             party_keys.push(SpdzPartyKey::new(i as u16, ai)?);
         }
-        for a in &mut alpha_shares {
-            zeroize_u128(a);
-        }
+        volatile_zero_u128_slice(&mut alpha_shares);
         Ok(Self {
             config,
             party_keys,
             tainted: Arc::new(AtomicBool::new(false)),
+            latch: EpochTaintLatch::new(0, 0),
+            seal_key: Self::fresh_seal_key(),
+            internal_seq: AtomicU64::new(1),
         })
     }
 
@@ -1005,6 +1224,7 @@ impl SpdzProtocolEngine {
         let mut alpha_sum = 0u128;
         for (i, k) in party_keys.iter().enumerate() {
             if k.party_id as usize != i {
+                volatile_zero_u128(&mut alpha_sum);
                 return Err(SpdzError::PartyMismatch);
             }
             alpha_sum = add_mod(alpha_sum, k.alpha_i);
@@ -1012,11 +1232,18 @@ impl SpdzProtocolEngine {
         if alpha_sum == 0 {
             return Err(SpdzError::InvalidParameters("global SPDZ MAC key alpha cannot be 0"));
         }
-        zeroize_u128(&mut alpha_sum);
+        volatile_zero_u128(&mut alpha_sum);
+        let latch = EpochTaintLatch::new(0, 0);
+        if tainted.load(Ordering::Acquire) {
+            latch.taint();
+        }
         Ok(Self {
             config,
             party_keys,
             tainted,
+            latch,
+            seal_key: Self::fresh_seal_key(),
+            internal_seq: AtomicU64::new(1),
         })
     }
 
@@ -1024,12 +1251,13 @@ impl SpdzProtocolEngine {
     /// (closing C-01: global SPDZ key `alpha` must never be reused after any abort).
     #[inline]
     pub fn is_tainted(&self) -> bool {
-        self.tainted.load(Ordering::Acquire)
+        self.tainted.load(Ordering::Acquire) || self.latch.is_tainted()
     }
 
     /// Permanently invalidate this MAC key epoch so all subsequent operations fail closed (C-01).
     #[inline]
     pub fn mark_tainted(&self) {
+        self.latch.taint();
         self.tainted.store(true, Ordering::Release);
     }
 
@@ -1037,6 +1265,67 @@ impl SpdzProtocolEngine {
     #[inline]
     pub(crate) fn tainted_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.tainted)
+    }
+
+    fn compute_triple_seal(&self, triple: &AuthBeaverTriple) -> [u8; 32] {
+        let mut h = Sha3_256::new();
+        h.update(b"VRNM-SPDZ-TRIPLE-SAC-SEAL-V1");
+        h.update(&self.seal_key);
+        h.update(&(self.config.num_parties as u64).to_le_bytes());
+        for val in [&triple.a, &triple.b, &triple.c] {
+            h.update(&(val.len() as u64).to_le_bytes());
+            for s in val.shares() {
+                h.update(&s.party_id.to_le_bytes());
+                h.update(&s.value.to_le_bytes());
+                h.update(&s.mac.to_le_bytes());
+            }
+        }
+        h.finalize()
+    }
+
+    fn compute_square_seal(&self, sq: &AuthBeaverSquare) -> [u8; 32] {
+        let mut h = Sha3_256::new();
+        h.update(b"VRNM-SPDZ-SQUARE-SAC-SEAL-V1");
+        h.update(&self.seal_key);
+        h.update(&(self.config.num_parties as u64).to_le_bytes());
+        for val in [&sq.a, &sq.a_sq] {
+            h.update(&(val.len() as u64).to_le_bytes());
+            for s in val.shares() {
+                h.update(&s.party_id.to_le_bytes());
+                h.update(&s.value.to_le_bytes());
+                h.update(&s.mac.to_le_bytes());
+            }
+        }
+        h.finalize()
+    }
+
+    /// Verify in constant time that `triple` was sacrifice-verified under THIS engine instance
+    /// and has not been mutated post-sacrifice (MED-14).
+    pub fn verify_triple_sacrificed(&self, triple: &AuthBeaverTriple) -> bool {
+        let Some(ref seal) = triple.sacrifice_seal else {
+            return false;
+        };
+        if triple.a.len() != self.config.num_parties
+            || triple.b.len() != self.config.num_parties
+            || triple.c.len() != self.config.num_parties
+        {
+            return false;
+        }
+        let expected = self.compute_triple_seal(triple);
+        ct_eq_bytes_barrier(seal, &expected)
+    }
+
+    /// Verify in constant time that `sq` was sacrifice-verified under THIS engine instance
+    /// and has not been mutated post-sacrifice (MED-14).
+    pub fn verify_square_sacrificed(&self, sq: &AuthBeaverSquare) -> bool {
+        let Some(ref seal) = sq.sacrifice_seal else {
+            return false;
+        };
+        if sq.a.len() != self.config.num_parties || sq.a_sq.len() != self.config.num_parties {
+            return false;
+        }
+        let expected = self.compute_square_seal(sq);
+        ct_eq_bytes_barrier(seal, &expected)
     }
 
     #[inline]
@@ -1122,38 +1411,74 @@ impl SpdzProtocolEngine {
                 mac: mac_i,
             });
         }
-        for v in &mut val_shares {
-            zeroize_u128(v);
-        }
-        for m in &mut mac_zero_masks {
-            zeroize_u128(m);
-        }
+        volatile_zero_u128_slice(&mut val_shares);
+        volatile_zero_u128_slice(&mut mac_zero_masks);
         AuthValue::from_shares(shares)
     }
 
-    /// Generate a fresh authenticated Beaver multiplication triple `([a], [b], [c = a*b])`.
-    pub fn generate_beaver_triple(&self) -> Result<AuthBeaverTriple, SpdzError> {
+    /// Generate a raw UNSACRIFICED Beaver multiplication triple `([a], [b], [c = a*b])`.
+    ///
+    /// MED-14: The returned triple has `is_sacrificed() == false` and is rejected by `mul_auth`
+    /// and `execute_verified_*transfer` until verified via [`Self::sacrifice_verify_triple`].
+    pub fn generate_unverified_beaver_triple(&self) -> Result<AuthBeaverTriple, SpdzError> {
         let mut a0 = random_field_elem();
         let mut b0 = random_field_elem();
         let mut c0 = mul_mod(a0, b0);
         let a = self.deal_secret(a0)?;
         let b = self.deal_secret(b0)?;
         let c = self.deal_secret(c0)?;
-        zeroize_u128(&mut a0);
-        zeroize_u128(&mut b0);
-        zeroize_u128(&mut c0);
-        Ok(AuthBeaverTriple { a, b, c })
+        volatile_zero_u128(&mut a0);
+        volatile_zero_u128(&mut b0);
+        volatile_zero_u128(&mut c0);
+        Ok(AuthBeaverTriple {
+            a,
+            b,
+            c,
+            sacrifice_seal: None,
+        })
     }
 
-    /// Generate a fresh authenticated Beaver square pair `([a], [a^2])`.
-    pub fn generate_beaver_square(&self) -> Result<AuthBeaverSquare, SpdzError> {
+    /// Generate a fresh authenticated AND sacrifice-verified Beaver multiplication triple
+    /// `([a], [b], [c = a*b])` sealed to this engine instance (MED-14).
+    pub fn generate_beaver_triple(&self) -> Result<AuthBeaverTriple, SpdzError> {
+        let primary = self.generate_unverified_beaver_triple()?;
+        let sacrifice = self.generate_unverified_beaver_triple()?;
+        let commit = ItCwCommitmentScheme::new_random();
+        let seq = self.internal_seq.fetch_add(1, Ordering::Relaxed);
+        let sid = derive_sub_session_id(seq, b"GENBTRIP", 0, 0);
+        let t_chal = random_nonzero_field_elem();
+        self.sacrifice_verify_triple(sid, primary, sacrifice, t_chal, &commit)
+    }
+
+    /// Generate a raw UNSACRIFICED Beaver square pair `([a], [a^2])`.
+    ///
+    /// MED-14: The returned square has `is_sacrificed() == false` and is rejected by
+    /// `bool_check_auth` and `execute_verified_*transfer` until verified via
+    /// [`Self::sacrifice_verify_square`].
+    pub fn generate_unverified_beaver_square(&self) -> Result<AuthBeaverSquare, SpdzError> {
         let mut a0 = random_field_elem();
         let mut sq0 = mul_mod(a0, a0);
         let a = self.deal_secret(a0)?;
         let a_sq = self.deal_secret(sq0)?;
-        zeroize_u128(&mut a0);
-        zeroize_u128(&mut sq0);
-        Ok(AuthBeaverSquare { a, a_sq })
+        volatile_zero_u128(&mut a0);
+        volatile_zero_u128(&mut sq0);
+        Ok(AuthBeaverSquare {
+            a,
+            a_sq,
+            sacrifice_seal: None,
+        })
+    }
+
+    /// Generate a fresh authenticated AND sacrifice-verified Beaver square pair `([a], [a^2])`
+    /// sealed to this engine instance (MED-14).
+    pub fn generate_beaver_square(&self) -> Result<AuthBeaverSquare, SpdzError> {
+        let primary = self.generate_unverified_beaver_square()?;
+        let sacrifice = self.generate_unverified_beaver_square()?;
+        let commit = ItCwCommitmentScheme::new_random();
+        let seq = self.internal_seq.fetch_add(1, Ordering::Relaxed);
+        let sid = derive_sub_session_id(seq, b"GENBSQUR", 0, 0);
+        let t_chal = random_nonzero_field_elem();
+        self.sacrifice_verify_square(sid, primary, sacrifice, t_chal, &commit)
     }
 
     /// 2-phase commit-then-reveal joint random coin-flip across all `N` parties.
@@ -1289,7 +1614,7 @@ impl SpdzProtocolEngine {
                 Ok(v) => v,
                 Err(cert) => {
                     self.mark_tainted();
-                    zeroize_u128(&mut residual_sum);
+                    volatile_zero_u128(&mut residual_sum);
                     return Err(cert);
                 }
             };
@@ -1307,7 +1632,7 @@ impl SpdzProtocolEngine {
             h.update(&opened.to_le_bytes());
             h.update(&residual_sum.to_le_bytes());
             let abort_digest = h.finalize();
-            zeroize_u128(&mut residual_sum);
+            volatile_zero_u128(&mut residual_sum);
             return Err(BlameCertificate::new(
                 session_id,
                 None,
@@ -1316,6 +1641,7 @@ impl SpdzProtocolEngine {
                 abort_digest.to_vec(),
             ));
         }
+        volatile_zero_u128(&mut residual_sum);
 
         Ok(opened)
     }
@@ -1389,9 +1715,6 @@ impl SpdzProtocolEngine {
         // C-01 Phase 1: Validate all shares AND fix all opened value shares via commit-then-reveal
         // BEFORE sampling the RLC challenge `effective_gamma`!
         let mut opened_vals = Vec::with_capacity(items.len());
-        let val_commit_base = session_id
-            .wrapping_mul(0xD6E8_FEB8_6659_FD93)
-            .wrapping_add(0x11);
         for (item_idx, item) in items.iter().enumerate() {
             if item.len() != n {
                 return Err(BlameCertificate::new(
@@ -1402,7 +1725,7 @@ impl SpdzProtocolEngine {
                     Vec::new(),
                 ));
             }
-            let item_sid = val_commit_base.wrapping_add(item_idx as u64);
+            let item_sid = derive_sub_session_id(session_id, b"OPENBATV", 0, item_idx as u32);
             let mut val_commits = Vec::with_capacity(n);
             let mut val_openings = Vec::with_capacity(n);
             for (i, s) in item.shares().iter().enumerate() {
@@ -1443,14 +1766,11 @@ impl SpdzProtocolEngine {
 
         // C-01 Phase 2: Sample post-opening commit-then-reveal joint coin flip AFTER `opened_vals`
         // is completely fixed so no 1-of-N adversary can craft canceling value offsets!
-        let rands: Vec<u128> = (0..n).map(|_| random_field_elem()).collect();
-        let coin = self.joint_coin_flip(
-            session_id
-                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                .wrapping_add(0x51),
-            &rands,
-            commit_scheme,
-        )?;
+        let mut rands: Vec<u128> = (0..n).map(|_| random_field_elem()).collect();
+        let coin_sid = derive_sub_session_id(session_id, b"OPENBATC", 1, 0);
+        let coin_res = self.joint_coin_flip(coin_sid, &rands, commit_scheme);
+        volatile_zero_u128_slice(&mut rands);
+        let coin = coin_res?;
         let effective_gamma = ct_nonzero_or_one(mul_mod(gamma, coin));
 
         // C-01 Phase 3: Fold the fixed `opened_vals` and MAC shares by `effective_gamma^1..k`.
@@ -1465,6 +1785,7 @@ impl SpdzProtocolEngine {
             weight = mul_mod(weight, effective_gamma);
         }
 
+        let mac_sid = derive_sub_session_id(session_id, b"OPENBATM", 2, 0);
         let mut commits = Vec::with_capacity(n);
         let mut openings = Vec::with_capacity(n);
         for i in 0..n {
@@ -1482,7 +1803,7 @@ impl SpdzProtocolEngine {
                     Vec::new(),
                 )
             })?;
-            let (c, o) = commit_scheme.commit(session_id, i as u16, sigma_i);
+            let (c, o) = commit_scheme.commit(mac_sid, i as u16, sigma_i);
             commits.push(c);
             openings.push(o);
         }
@@ -1492,7 +1813,7 @@ impl SpdzProtocolEngine {
         for i in 0..n {
             // H-04: Taint epoch immediately on any Phase-2 opening mismatch after reveal begins.
             let sigma_i = match commit_scheme.verify_opening(
-                session_id,
+                mac_sid,
                 i as u16,
                 &commits[i],
                 &openings[i],
@@ -1500,7 +1821,7 @@ impl SpdzProtocolEngine {
                 Ok(v) => v,
                 Err(cert) => {
                     self.mark_tainted();
-                    zeroize_u128(&mut residual_sum);
+                    volatile_zero_u128(&mut residual_sum);
                     return Err(cert);
                 }
             };
@@ -1518,7 +1839,7 @@ impl SpdzProtocolEngine {
             h.update(&combined_opened.to_le_bytes());
             h.update(&residual_sum.to_le_bytes());
             let abort_digest = h.finalize();
-            zeroize_u128(&mut residual_sum);
+            volatile_zero_u128(&mut residual_sum);
             return Err(BlameCertificate::new(
                 session_id,
                 None,
@@ -1527,11 +1848,13 @@ impl SpdzProtocolEngine {
                 abort_digest.to_vec(),
             ));
         }
+        volatile_zero_u128(&mut residual_sum);
 
         Ok(opened_vals)
     }
 
-    /// Authenticated Beaver multiplication `[x * y]` consuming a single-use [`AuthBeaverTriple`].
+    /// Authenticated Beaver multiplication `[x * y]` consuming a single-use, sacrifice-verified
+    /// [`AuthBeaverTriple`] (MED-14: rejects unsacrificed, cross-engine, or tampered triples!).
     pub fn mul_auth<C: SpdzCommitmentScheme>(
         &self,
         session_id: u64,
@@ -1540,10 +1863,23 @@ impl SpdzProtocolEngine {
         triple: AuthBeaverTriple,
         commit_scheme: &C,
     ) -> Result<AuthValue, SpdzError> {
+        self.ensure_not_tainted(session_id)?;
+        if !self.verify_triple_sacrificed(&triple) {
+            return Err(BlameCertificate::new(
+                session_id,
+                None,
+                None,
+                CheaterReason::BeaverSacrificeFailed,
+                b"UNSACRIFICED_OR_TAMPERED_BEAVER_TRIPLE".to_vec(),
+            )
+            .into());
+        }
         let d_val = x.sub(&triple.a)?;
         let e_val = y.sub(&triple.b)?;
-        let d = self.open_and_mac_check(session_id, &d_val, commit_scheme)?;
-        let e = self.open_and_mac_check(session_id.wrapping_add(1), &e_val, commit_scheme)?;
+        let sid_d = derive_sub_session_id(session_id, b"MULAUTHD", 0, 0);
+        let sid_e = derive_sub_session_id(session_id, b"MULAUTHE", 1, 0);
+        let d = self.open_and_mac_check(sid_d, &d_val, commit_scheme)?;
+        let e = self.open_and_mac_check(sid_e, &e_val, commit_scheme)?;
         let de = mul_mod(d, e);
 
         let d_b = triple.b.scale(d)?;
@@ -1553,7 +1889,20 @@ impl SpdzProtocolEngine {
         s2.add_const(de, &self.party_keys)
     }
 
-    /// Authenticated Boolean check `[x * (x - 1)]` consuming a single-use [`AuthBeaverSquare`].
+    /// Compile-time typestate variant of [`Self::mul_auth`] accepting a [`SacrificedBeaverTriple`].
+    pub fn mul_auth_sacrificed<C: SpdzCommitmentScheme>(
+        &self,
+        session_id: u64,
+        x: &AuthValue,
+        y: &AuthValue,
+        triple: SacrificedBeaverTriple,
+        commit_scheme: &C,
+    ) -> Result<AuthValue, SpdzError> {
+        self.mul_auth(session_id, x, y, triple.into_inner(), commit_scheme)
+    }
+
+    /// Authenticated Boolean check `[x * (x - 1)]` consuming a single-use, sacrifice-verified
+    /// [`AuthBeaverSquare`] (MED-14: rejects unsacrificed, cross-engine, or tampered squares!).
     pub fn bool_check_auth<C: SpdzCommitmentScheme>(
         &self,
         session_id: u64,
@@ -1561,8 +1910,20 @@ impl SpdzProtocolEngine {
         sq: AuthBeaverSquare,
         commit_scheme: &C,
     ) -> Result<AuthValue, SpdzError> {
+        self.ensure_not_tainted(session_id)?;
+        if !self.verify_square_sacrificed(&sq) {
+            return Err(BlameCertificate::new(
+                session_id,
+                None,
+                None,
+                CheaterReason::BeaverSacrificeFailed,
+                b"UNSACRIFICED_OR_TAMPERED_BEAVER_SQUARE".to_vec(),
+            )
+            .into());
+        }
         let diff = bit.sub(&sq.a)?;
-        let d = self.open_and_mac_check(session_id, &diff, commit_scheme)?;
+        let sid_d = derive_sub_session_id(session_id, b"BOOLCHKD", 0, 0);
+        let d = self.open_and_mac_check(sid_d, &diff, commit_scheme)?;
         let two_d_m1 = sub_mod(add_mod(d, d), 1);
         let d_dm1 = mul_mod(d, sub_mod(d, 1));
         let lin = sq.a.scale(two_d_m1)?;
@@ -1570,42 +1931,54 @@ impl SpdzProtocolEngine {
         sum.add_const(d_dm1, &self.party_keys)
     }
 
+    /// Compile-time typestate variant of [`Self::bool_check_auth`] accepting a [`SacrificedBeaverSquare`].
+    pub fn bool_check_auth_sacrificed<C: SpdzCommitmentScheme>(
+        &self,
+        session_id: u64,
+        bit: &AuthValue,
+        sq: SacrificedBeaverSquare,
+        commit_scheme: &C,
+    ) -> Result<AuthValue, SpdzError> {
+        self.bool_check_auth(session_id, bit, sq.into_inner(), commit_scheme)
+    }
+
     /// Verify an untrusted primary Beaver triple `primary` by sacrificing `sacrifice` under a
     /// commit-then-reveal challenge `t_chal in F_p^*`.
     ///
-    /// Returns `Ok(primary)` iff `primary` passes `t*c - c' - sigma*a' - rho*b' - rho*sigma == 0`
-    /// with valid SPDZ MACs; otherwise returns `Err(BlameCertificate)` with `BeaverSacrificeFailed`.
+    /// Returns `Ok(primary)` with an engine-bound cryptographic `sacrifice_seal` iff `primary`
+    /// passes `t*c - c' - sigma*a' - rho*b' - rho*sigma == 0` with valid SPDZ MACs; otherwise
+    /// returns `Err(BlameCertificate)` with `BeaverSacrificeFailed`.
     pub fn sacrifice_verify_triple<C: SpdzCommitmentScheme>(
         &self,
         session_id: u64,
-        primary: AuthBeaverTriple,
+        mut primary: AuthBeaverTriple,
         sacrifice: AuthBeaverTriple,
         t_chal: u128,
         commit_scheme: &C,
     ) -> Result<AuthBeaverTriple, SpdzError> {
+        self.ensure_not_tainted(session_id)?;
         if t_chal == 0 || t_chal >= PRIME_P {
             return Err(SpdzError::InvalidParameters("t_chal must be in [1, PRIME_P)"));
         }
         // H-10: Mix caller challenge with a fresh post-input commit-then-reveal joint coin flip
         // so a malicious dealer knowing `t_chal` ahead of time cannot forge `c_sac = f*g + t*Delta`.
-        let rands: Vec<u128> = (0..self.config.num_parties)
+        let mut rands: Vec<u128> = (0..self.config.num_parties)
             .map(|_| random_field_elem())
             .collect();
-        let coin = self.joint_coin_flip(
-            session_id
-                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                .wrapping_add(0x63),
-            &rands,
-            commit_scheme,
-        )?;
+        let coin_sid = derive_sub_session_id(session_id, b"SACTRCOI", 0, 0);
+        let coin_res = self.joint_coin_flip(coin_sid, &rands, commit_scheme);
+        volatile_zero_u128_slice(&mut rands);
+        let coin = coin_res?;
         let effective_t = ct_nonzero_or_one(mul_mod(t_chal, coin));
 
         let t_a = primary.a.scale(effective_t)?;
         let rho_val = t_a.sub(&sacrifice.a)?;
         let sigma_val = primary.b.sub(&sacrifice.b)?;
 
-        let rho = self.open_and_mac_check(session_id, &rho_val, commit_scheme)?;
-        let sigma = self.open_and_mac_check(session_id.wrapping_add(1), &sigma_val, commit_scheme)?;
+        let sid_rho = derive_sub_session_id(session_id, b"SACTRRHO", 1, 0);
+        let sid_sig = derive_sub_session_id(session_id, b"SACTRSIG", 2, 0);
+        let rho = self.open_and_mac_check(sid_rho, &rho_val, commit_scheme)?;
+        let sigma = self.open_and_mac_check(sid_sig, &sigma_val, commit_scheme)?;
 
         let t_c = primary.c.scale(effective_t)?;
         let d1 = t_c.sub(&sacrifice.c)?;
@@ -1615,7 +1988,8 @@ impl SpdzProtocolEngine {
         let d3 = d2.sub(&rho_b)?;
         let z_val = d3.sub_const(mul_mod(rho, sigma), &self.party_keys)?;
 
-        let z_open = self.open_and_mac_check(session_id.wrapping_add(2), &z_val, commit_scheme)?;
+        let sid_z = derive_sub_session_id(session_id, b"SACTRZCK", 3, 0);
+        let z_open = self.open_and_mac_check(sid_z, &z_val, commit_scheme)?;
         if !ct_eq_u128(z_open, 0) {
             return Err(BlameCertificate::new(
                 session_id,
@@ -1626,7 +2000,104 @@ impl SpdzProtocolEngine {
             )
             .into());
         }
+        primary.sacrifice_seal = Some(self.compute_triple_seal(&primary));
         Ok(primary)
+    }
+
+    /// Typestate variant of [`Self::sacrifice_verify_triple`] returning a sealed
+    /// [`SacrificedBeaverTriple`].
+    pub fn sacrifice_verify_triple_sealed<C: SpdzCommitmentScheme>(
+        &self,
+        session_id: u64,
+        primary: AuthBeaverTriple,
+        sacrifice: AuthBeaverTriple,
+        t_chal: u128,
+        commit_scheme: &C,
+    ) -> Result<SacrificedBeaverTriple, SpdzError> {
+        let verified = self.sacrifice_verify_triple(
+            session_id,
+            primary,
+            sacrifice,
+            t_chal,
+            commit_scheme,
+        )?;
+        Ok(SacrificedBeaverTriple { inner: verified })
+    }
+
+    /// Verify an untrusted primary Beaver square `primary = ([a], [a^2])` by sacrificing
+    /// `sacrifice = ([a'], [a'^2])` under a commit-then-reveal challenge `t_chal in F_p^*` (MED-14).
+    ///
+    /// Opens `rho = t * [a] - [a']` and checks `t^2 * [a^2] - [a'^2] - 2*rho*[a'] - rho^2 == 0`
+    /// with SPDZ MAC verification. Stamps an engine-bound `sacrifice_seal` on success.
+    pub fn sacrifice_verify_square<C: SpdzCommitmentScheme>(
+        &self,
+        session_id: u64,
+        mut primary: AuthBeaverSquare,
+        sacrifice: AuthBeaverSquare,
+        t_chal: u128,
+        commit_scheme: &C,
+    ) -> Result<AuthBeaverSquare, SpdzError> {
+        self.ensure_not_tainted(session_id)?;
+        if t_chal == 0 || t_chal >= PRIME_P {
+            return Err(SpdzError::InvalidParameters("t_chal must be in [1, PRIME_P)"));
+        }
+        let mut rands: Vec<u128> = (0..self.config.num_parties)
+            .map(|_| random_field_elem())
+            .collect();
+        let coin_sid = derive_sub_session_id(session_id, b"SACSQCOI", 0, 0);
+        let coin_res = self.joint_coin_flip(coin_sid, &rands, commit_scheme);
+        volatile_zero_u128_slice(&mut rands);
+        let coin = coin_res?;
+        let effective_t = ct_nonzero_or_one(mul_mod(t_chal, coin));
+        let t_sq = mul_mod(effective_t, effective_t);
+
+        let t_a = primary.a.scale(effective_t)?;
+        let rho_val = t_a.sub(&sacrifice.a)?;
+        let sid_rho = derive_sub_session_id(session_id, b"SACSQRHO", 1, 0);
+        let rho = self.open_and_mac_check(sid_rho, &rho_val, commit_scheme)?;
+
+        let two_rho = add_mod(rho, rho);
+        let rho_sq = mul_mod(rho, rho);
+        let t2_asq = primary.a_sq.scale(t_sq)?;
+        let d1 = t2_asq.sub(&sacrifice.a_sq)?;
+        let two_rho_ap = sacrifice.a.scale(two_rho)?;
+        let d2 = d1.sub(&two_rho_ap)?;
+        let z_val = d2.sub_const(rho_sq, &self.party_keys)?;
+
+        let sid_z = derive_sub_session_id(session_id, b"SACSQZCK", 2, 0);
+        let z_open = self.open_and_mac_check(sid_z, &z_val, commit_scheme)?;
+        if !ct_eq_u128(z_open, 0) {
+            return Err(BlameCertificate::new(
+                session_id,
+                None,
+                None,
+                CheaterReason::BeaverSacrificeFailed,
+                z_open.to_le_bytes().to_vec(),
+            )
+            .into());
+        }
+        primary.sacrifice_seal = Some(self.compute_square_seal(&primary));
+        Ok(primary)
+    }
+
+    /// Typestate variant of [`Self::sacrifice_verify_square`] returning a sealed
+    /// [`SacrificedBeaverSquare`].
+    pub fn sacrifice_verify_square_sealed<C: SpdzCommitmentScheme>(
+        &self,
+        session_id: u64,
+        primary: AuthBeaverSquare,
+        sacrifice: AuthBeaverSquare,
+        t_chal: u128,
+        commit_scheme: &C,
+    ) -> Result<SacrificedBeaverSquare, SpdzError> {
+        let verified = self.sacrifice_verify_square(
+            session_id,
+            primary,
+            sacrifice,
+            t_chal,
+            commit_scheme,
+        )?;
+        Ok(SacrificedBeaverSquare { inner: verified })
     }
 
     /// Generate honest zero-sum PSS refresh delta matrices `(val_deltas, mac_deltas)` for `num_slots`
@@ -1731,18 +2202,17 @@ impl SpdzProtocolEngine {
         for s in &staged {
             let mut r_plain = random_field_elem();
             let r_auth = self.deal_secret(r_plain)?;
-            zeroize_u128(&mut r_plain);
+            volatile_zero_u128(&mut r_plain);
             masked_slots.push(s.add(&r_auth)?);
         }
         // C-04: Sample a fresh post-delta commit-then-reveal challenge via `joint_coin_flip`
         // AFTER all PSS deltas are staged so no party knowing `gamma` ahead of time can craft
         // canceling PSS errors `e_0 + e_1 * gamma == 0 (mod P)`.
-        let party_rands: Vec<u128> = (0..n).map(|_| random_field_elem()).collect();
-        let joint_gamma = self.joint_coin_flip(
-            session_id ^ 0x5053_535F_4741_4D4D,
-            &party_rands,
-            commit_scheme,
-        )?;
+        let mut party_rands: Vec<u128> = (0..n).map(|_| random_field_elem()).collect();
+        let pss_coin_sid = derive_sub_session_id(session_id, b"PSSCOINF", 0, 0);
+        let joint_gamma_res = self.joint_coin_flip(pss_coin_sid, &party_rands, commit_scheme);
+        volatile_zero_u128_slice(&mut party_rands);
+        let joint_gamma = joint_gamma_res?;
         let effective_gamma = crate::ct_hardening::ct_nonzero_or_one(mul_mod(gamma, joint_gamma));
 
         // C-01: Cross-refresh zero-delta conservation check against pre-refresh `slots` BEFORE
@@ -1766,11 +2236,8 @@ impl SpdzProtocolEngine {
             cons_rlc = cons_rlc.add(&scaled)?;
             cons_w = mul_mod(cons_w, effective_gamma);
         }
-        let cons_open = match self.open_and_mac_check(
-            session_id.wrapping_add(0x5053),
-            &cons_rlc,
-            commit_scheme,
-        ) {
+        let cons_sid = derive_sub_session_id(session_id, b"PSSCONSV", 1, 0);
+        let cons_open = match self.open_and_mac_check(cons_sid, &cons_rlc, commit_scheme) {
             Ok(v) => v,
             Err(mut cert) => {
                 cert.reason = CheaterReason::RefreshMacFailed;
@@ -1788,9 +2255,10 @@ impl SpdzProtocolEngine {
             .into());
         }
 
+        let batch_sid = derive_sub_session_id(session_id, b"PSSBATCH", 2, 0);
         let refs: Vec<&AuthValue> = masked_slots.iter().collect();
         if let Err(mut cert) =
-            self.open_batch_and_mac_check(session_id, &refs, effective_gamma, commit_scheme)
+            self.open_batch_and_mac_check(batch_sid, &refs, effective_gamma, commit_scheme)
         {
             cert.reason = CheaterReason::RefreshMacFailed;
             return Err(cert.into());
@@ -1891,16 +2359,44 @@ impl SpdzProtocolEngine {
         if epoch_offset >= PRIME_P {
             return Err(SpdzError::FieldElementOutOfRange);
         }
+        // MED-14: Enforce upfront sacrifice verification on EVERY Beaver square and the blinding
+        // triple BEFORE opening any wire shares or running any protocol round.
+        if !self.verify_triple_sacrificed(&blind_triple) {
+            return Err(BlameCertificate::new(
+                session_id,
+                None,
+                None,
+                CheaterReason::BeaverSacrificeFailed,
+                b"UNSACRIFICED_OR_TAMPERED_BLIND_TRIPLE".to_vec(),
+            )
+            .into());
+        }
+        for sq in &squares[..needed_sq] {
+            if !self.verify_square_sacrificed(sq) {
+                return Err(BlameCertificate::new(
+                    session_id,
+                    None,
+                    None,
+                    CheaterReason::BeaverSacrificeFailed,
+                    b"UNSACRIFICED_OR_TAMPERED_RANGE_SQUARE".to_vec(),
+                )
+                .into());
+            }
+        }
 
         let mut residuals = Vec::with_capacity(3 * w + 2);
         let mut sq_iter = squares.into_iter();
-        let mut sub_sess = session_id;
 
-        for group in [v_bits, sender_rem_bits, recip_new_bits] {
-            for bit in group {
+        for (group_idx, group) in [v_bits, sender_rem_bits, recip_new_bits].iter().enumerate() {
+            for (bit_idx, bit) in group.iter().enumerate() {
                 let sq = sq_iter.next().expect("checked length above");
-                residuals.push(self.bool_check_auth(sub_sess, bit, sq, commit_scheme)?);
-                sub_sess = sub_sess.wrapping_add(1);
+                let bit_sid = derive_sub_session_id(
+                    session_id,
+                    b"TXBOOLCK",
+                    group_idx as u32,
+                    bit_idx as u32,
+                );
+                residuals.push(self.bool_check_auth(bit_sid, bit, sq, commit_scheme)?);
             }
         }
 
@@ -1930,14 +2426,13 @@ impl SpdzProtocolEngine {
         // C-04: Sample a fresh post-input commit-then-reveal `joint_gamma` AFTER all input
         // bits and bool-check residuals are fixed so a prover knowing caller-supplied `gamma`
         // ahead of time can NEVER forge canceling residuals `r_0 + gamma * r_1 == 0 (mod P)`!
-        let party_rands: Vec<u128> = (0..self.config.num_parties)
+        let mut party_rands: Vec<u128> = (0..self.config.num_parties)
             .map(|_| random_field_elem())
             .collect();
-        let joint_gamma = self.joint_coin_flip(
-            sub_sess ^ 0x5458_5F47_414D_4D41,
-            &party_rands,
-            commit_scheme,
-        )?;
+        let gamma_sid = derive_sub_session_id(session_id, b"TXGAMMAC", 3, 0);
+        let joint_gamma_res = self.joint_coin_flip(gamma_sid, &party_rands, commit_scheme);
+        volatile_zero_u128_slice(&mut party_rands);
+        let joint_gamma = joint_gamma_res?;
         let effective_gamma = crate::ct_hardening::ct_nonzero_or_one(mul_mod(gamma, joint_gamma));
 
         // Fold all `3*W + 2` residuals into `[Z] = sum effective_gamma^i * [res_i]`.
@@ -1952,11 +2447,12 @@ impl SpdzProtocolEngine {
         // Blind `[Z_blind] = [rho] * [Z]` with uniform non-zero `[rho]` so failed checks leak 0 bits.
         let mut rho_plain = random_nonzero_field_elem();
         let rho = self.deal_secret(rho_plain)?;
-        zeroize_u128(&mut rho_plain);
+        volatile_zero_u128(&mut rho_plain);
 
-        let z_blind = self.mul_auth(sub_sess, &rho, &z, blind_triple, commit_scheme)?;
-        let z_open =
-            self.open_and_mac_check(sub_sess.wrapping_add(10), &z_blind, commit_scheme)?;
+        let mul_sid = derive_sub_session_id(session_id, b"TXZBLIND", 4, 0);
+        let open_sid = derive_sub_session_id(session_id, b"TXZOPEN0", 5, 0);
+        let z_blind = self.mul_auth(mul_sid, &rho, &z, blind_triple, commit_scheme)?;
+        let z_open = self.open_and_mac_check(open_sid, &z_blind, commit_scheme)?;
         if !ct_eq_u128(z_open, 0) {
             return Err(BlameCertificate::new(
                 session_id,
@@ -2434,13 +2930,14 @@ mod tests {
         assert_eq!(vals, vec![100, 200]);
 
         let sids = rec.commit_sids.lock().unwrap().clone();
-        let expected_val0_sid = sid.wrapping_mul(0xD6E8_FEB8_6659_FD93).wrapping_add(0x11);
-        let expected_val1_sid = expected_val0_sid.wrapping_add(1);
-        let expected_coin_sid = sid.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(0x51);
+        let expected_val0_sid = derive_sub_session_id(sid, b"OPENBATV", 0, 0);
+        let expected_val1_sid = derive_sub_session_id(sid, b"OPENBATV", 0, 1);
+        let expected_coin_sid = derive_sub_session_id(sid, b"OPENBATC", 1, 0);
+        let expected_mac_sid = derive_sub_session_id(sid, b"OPENBATM", 2, 0);
         let pos_val0 = sids.iter().position(|&s| s == expected_val0_sid).unwrap();
         let pos_val1 = sids.iter().position(|&s| s == expected_val1_sid).unwrap();
         let pos_coin = sids.iter().position(|&s| s == expected_coin_sid).unwrap();
-        let pos_mac = sids.iter().position(|&s| s == sid).unwrap();
+        let pos_mac = sids.iter().position(|&s| s == expected_mac_sid).unwrap();
         assert!(
             pos_val0 < pos_coin && pos_val1 < pos_coin && pos_coin < pos_mac,
             "C-01: all value openings MUST be committed before sampling effective_gamma and before MAC check"
@@ -2458,5 +2955,143 @@ mod tests {
             .expect_err("C-01: canceling offsets against caller gamma must abort");
         assert_eq!(err.reason, CheaterReason::GlobalMacCheckAbort);
         assert!(engine.is_tainted());
+    }
+
+    #[test]
+    fn test_med14_unsacrificed_and_tampered_beaver_rejected_and_sid_collision_free() {
+        let cfg = SpdzCommitteeConfig::new(4, 8).unwrap();
+        let engine_a = SpdzProtocolEngine::new(cfg).unwrap();
+        let engine_b = SpdzProtocolEngine::new(cfg).unwrap();
+        let commit = Sha3CommitmentScheme::new_random();
+
+        let x = engine_a.deal_secret(11).unwrap();
+        let y = engine_a.deal_secret(13).unwrap();
+
+        // 1. Unsacrificed triple from generate_unverified_beaver_triple MUST be rejected by mul_auth!
+        let raw_triple = engine_a.generate_unverified_beaver_triple().unwrap();
+        assert!(!raw_triple.is_sacrificed());
+        let err = engine_a.mul_auth(100, &x, &y, raw_triple, &commit).unwrap_err();
+        assert!(matches!(
+            err,
+            SpdzError::Blame(BlameCertificate {
+                reason: CheaterReason::BeaverSacrificeFailed,
+                ..
+            })
+        ));
+
+        // 2. Unsacrificed square MUST be rejected by bool_check_auth!
+        let bit = engine_a.deal_secret(1).unwrap();
+        let raw_sq = engine_a.generate_unverified_beaver_square().unwrap();
+        assert!(!raw_sq.is_sacrificed());
+        let err_sq = engine_a.bool_check_auth(101, &bit, raw_sq, &commit).unwrap_err();
+        assert!(matches!(
+            err_sq,
+            SpdzError::Blame(BlameCertificate {
+                reason: CheaterReason::BeaverSacrificeFailed,
+                ..
+            })
+        ));
+
+        // 3. Post-sacrifice tampering MUST invalidate the seal and be rejected!
+        let mut tampered = engine_a.generate_beaver_triple().unwrap();
+        assert!(tampered.is_sacrificed());
+        tampered.c = tampered.c.add_const(1, engine_a.party_keys()).unwrap();
+        assert!(!engine_a.verify_triple_sacrificed(&tampered));
+        let err_tamper = engine_a.mul_auth(102, &x, &y, tampered, &commit).unwrap_err();
+        assert!(matches!(
+            err_tamper,
+            SpdzError::Blame(BlameCertificate {
+                reason: CheaterReason::BeaverSacrificeFailed,
+                ..
+            })
+        ));
+
+        // 4. Cross-engine sacrificed triple (Engine B -> Engine A) MUST be rejected!
+        let other_triple = engine_b.generate_beaver_triple().unwrap();
+        assert!(!engine_a.verify_triple_sacrificed(&other_triple));
+        let err_cross = engine_a.mul_auth(103, &x, &y, other_triple, &commit).unwrap_err();
+        assert!(matches!(
+            err_cross,
+            SpdzError::Blame(BlameCertificate {
+                reason: CheaterReason::BeaverSacrificeFailed,
+                ..
+            })
+        ));
+
+        // 5. Sealed typestate sacrifice_verify_triple_sealed & sacrifice_verify_square_sealed work
+        //    and catch corrupt a_sq = a^2 + 1!
+        let p_sq = engine_a.generate_unverified_beaver_square().unwrap();
+        let s_sq = engine_a.generate_unverified_beaver_square().unwrap();
+        let sealed_sq = engine_a
+            .sacrifice_verify_square_sealed(104, p_sq, s_sq, 77, &commit)
+            .expect("honest square must pass sacrifice");
+        let bres = engine_a.bool_check_auth_sacrificed(105, &bit, sealed_sq, &commit).unwrap();
+        assert_eq!(engine_a.open_and_mac_check(106, &bres, &commit).unwrap(), 0);
+
+        let mut bad_sq = engine_a.generate_unverified_beaver_square().unwrap();
+        bad_sq.a_sq = bad_sq.a_sq.add_const(1, engine_a.party_keys()).unwrap();
+        let s_sq2 = engine_a.generate_unverified_beaver_square().unwrap();
+        assert!(matches!(
+            engine_a.sacrifice_verify_square(107, bad_sq, s_sq2, 77, &commit),
+            Err(SpdzError::Blame(BlameCertificate {
+                reason: CheaterReason::BeaverSacrificeFailed,
+                ..
+            }))
+        ));
+
+        let p_tr = engine_a.generate_unverified_beaver_triple().unwrap();
+        let s_tr = engine_a.generate_unverified_beaver_triple().unwrap();
+        let sealed_tr = engine_a
+            .sacrifice_verify_triple_sealed(108, p_tr, s_tr, 88, &commit)
+            .expect("honest triple must pass sacrifice");
+        let prod = engine_a.mul_auth_sacrificed(109, &x, &y, sealed_tr, &commit).unwrap();
+        assert_eq!(engine_a.open_and_mac_check(110, &prod, &commit).unwrap(), 143);
+
+        // 6. Sub-session IDs across consecutive base session_ids have zero collisions.
+        let mut seen = std::collections::HashSet::new();
+        for base in 0..8u64 {
+            for tag in [b"MULAUTHD", b"MULAUTHE", b"BOOLCHKD", b"OPENBATV", b"OPENBATC", b"OPENBATM"] {
+                assert!(seen.insert(derive_sub_session_id(base, tag, 0, 0)));
+            }
+        }
+    }
+
+    #[test]
+    fn test_med15_debug_redacts_secret_mac_keys_and_openings() {
+        let cfg = SpdzCommitteeConfig::new(4, 16).unwrap();
+        let engine = SpdzProtocolEngine::new(cfg).unwrap();
+        let secret_val = 0x1234_5678_9ABC_DEF0u128;
+        let auth = engine.deal_secret(secret_val).unwrap();
+        let (bdoz_share, bdoz_key) =
+            BdozPairwiseKey::preprocess_authenticated_share(0, 1, secret_val).unwrap();
+        let commit = Sha3CommitmentScheme::new_random();
+        let (_, opening) = commit.commit(1, 0, secret_val);
+        let hash_commit = HashCommitmentScheme::new(vernam_primitives::keccak256::sha3_256);
+        let (_, hash_opening) = hash_commit.commit(1, 0, secret_val);
+
+        let tag_str = bdoz_share.mac.tag.to_string();
+        let val_str = secret_val.to_string();
+        let alpha_str = engine.party_keys()[0].alpha_share().to_string();
+
+        let dbg_mac = format!("{:?}", bdoz_share.mac);
+        assert!(!dbg_mac.contains(&tag_str), "BdozPairwiseMac Debug leaked secret tag");
+        assert!(dbg_mac.contains("<redacted>"));
+
+        let dbg_open = format!("{:?}", opening);
+        assert!(!dbg_open.contains(&val_str), "ItCwOpening Debug leaked secret value");
+        assert!(dbg_open.contains("<redacted>"));
+
+        let dbg_hopen = format!("{:?}", hash_opening);
+        assert!(!dbg_hopen.contains(&val_str), "HashOpening Debug leaked secret value");
+        assert!(dbg_hopen.contains("<redacted>"));
+
+        let dbg_eng = format!("{:?}", engine);
+        assert!(!dbg_eng.contains(&alpha_str), "SpdzProtocolEngine Debug leaked alpha");
+        assert!(dbg_eng.contains("<redacted>"));
+
+        let dbg_key = format!("{:?}", bdoz_key);
+        assert!(dbg_key.contains("<redacted>"));
+        let dbg_auth = format!("{:?}", auth);
+        assert!(dbg_auth.contains("<redacted>"));
     }
 }
