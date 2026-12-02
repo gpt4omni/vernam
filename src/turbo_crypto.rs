@@ -1243,11 +1243,13 @@ pub struct TurboCryptoBench {
 
 /// Run an in-process microbenchmark of all turbo crypto primitives using `std::hint::black_box`.
 ///
-/// Scope & Honest Methodology (B-01):
+/// Scope & Honest Methodology (B-01, B-03):
 /// - OTP XOR measures SIMD XOR kernel speed over a 64 KiB L2-cached pad reused across 8,192
 ///   iterations (512 MiB logical traffic; not single-use RAM/WAL OTP pad consumption).
-/// - Carter-Wegman 4-way MAC constructs and volatile-zeroizes (`Drop`) a fresh single-use
-///   `CwFastKey` per frame across a pre-allocated ring of distinct `(r, s)` key pairs.
+/// - Carter-Wegman 4-way MAC constructs and volatile-zeroizes (`Drop`) a `CwFastKey` per frame
+///   using a pre-allocated 4,096-entry deterministic L2-cached `(r, s)` ring (`CW_RING_LEN = 4_096`,
+///   cycled ~122x across `FRAME_ITERS = 500_000` frames; measures MAC + key-setup + zeroization
+///   kernel throughput only, excluding OS-CSPRNG / WAL single-use pad generation cost).
 pub fn run_turbo_crypto_bench() -> TurboCryptoBench {
     // 1. OTP XOR benchmark (64 KiB L2-cached pad reused x 8,192 iterations = 512 MiB;
     //    measures SIMD XOR kernel bandwidth, not single-use RAM/WAL pad consumption).
@@ -1264,8 +1266,9 @@ pub fn run_turbo_crypto_bench() -> TurboCryptoBench {
     let xor_gb_per_sec = (XOR_BUF_LEN as f64 * XOR_ITERS as f64) / xor_secs / 1e9;
     black_box(&xor_data);
 
-    // Pre-allocate a ring of distinct single-use (r, s) field key pairs for honest per-frame
-    // CwFastKey construction + Drop volatile zeroization inside the timed loop (B-01).
+    // Pre-allocate a 4,096-entry deterministic L2-cached `(r, s)` ring (`CW_RING_LEN = 4_096`,
+    // cycled ~122x across `FRAME_ITERS = 500_000`) for per-frame CwFastKey construction + Drop
+    // volatile zeroization inside the timed loop (B-01, B-03: excludes CSPRNG/WAL pad generation).
     const CW_RING_LEN: usize = 4_096;
     let cw_key_ring: Vec<(u128, u128)> = (0..CW_RING_LEN)
         .map(|i| {
@@ -1283,7 +1286,7 @@ pub fn run_turbo_crypto_bench() -> TurboCryptoBench {
         .collect();
 
     // 2. Carter-Wegman 4-way MAC ops/sec on 256-byte Vernam frames (500,000 ops), constructing
-    //    and volatile-zeroizing a fresh single-use CwFastKey per frame (B-01).
+    //    and volatile-zeroizing a CwFastKey per frame cycling ~122x over the 4,096-entry L2 ring (B-01, B-03).
     const FRAME_LEN: usize = 256;
     const FRAME_ITERS: usize = 500_000;
     let frame = [0x3Cu8; FRAME_LEN];
@@ -1300,7 +1303,7 @@ pub fn run_turbo_crypto_bench() -> TurboCryptoBench {
     black_box(sink);
 
     // 3. Carter-Wegman 4-way MAC streaming GB/s on 64 KiB buffers (4,096 iterations = 256 MiB),
-    //    constructing and volatile-zeroizing a fresh single-use CwFastKey per buffer (B-01).
+    //    constructing and volatile-zeroizing a CwFastKey per buffer from the 4,096-entry deterministic ring (B-01, B-03).
     const CW_BUF_LEN: usize = 64 * 1024;
     const CW_ITERS: usize = 4_096;
     let cw_buf = vec![0x7Du8; CW_BUF_LEN];

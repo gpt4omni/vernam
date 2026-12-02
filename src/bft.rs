@@ -563,6 +563,20 @@ impl BlockSealDeck {
             .ok_or(BftError::MissingBlockSealKey { height, view })
     }
 
+    /// Peek-verify a block's seal for `(height, view)` WITHOUT consuming the key (M-19).
+    pub fn peek_verify_block_seal(
+        &self,
+        height: u64,
+        view: u64,
+        block: &TxBatchBlock,
+    ) -> Result<bool, BftError> {
+        let key = self
+            .keys
+            .get(&(height, view))
+            .ok_or(BftError::MissingBlockSealKey { height, view })?;
+        Ok(block.verify_seal_ref(key))
+    }
+
     /// Peek and verify a block's seal for `(height, view)` BEFORE burning the single-use key (H-23).
     /// Only consumes and zeroizes the key if the seal is valid; invalid seals leave the key intact
     /// so a Byzantine leader cannot brick honest validators with a corrupted proposal.
@@ -572,13 +586,7 @@ impl BlockSealDeck {
         view: u64,
         block: &TxBatchBlock,
     ) -> Result<bool, BftError> {
-        let valid = {
-            let key = self
-                .keys
-                .get(&(height, view))
-                .ok_or(BftError::MissingBlockSealKey { height, view })?;
-            block.verify_seal_ref(key)
-        };
+        let valid = self.peek_verify_block_seal(height, view, block)?;
         if valid {
             let _ = self.keys.remove(&(height, view));
         }
@@ -1549,8 +1557,9 @@ impl BftValidator {
         Ok(staged_nullifiers)
     }
 
-    /// **Phase 0 (Follower, Authenticated):** Verify `PrePrepare` frame + block seal + per-tx
-    /// cryptographic sender auth (`H-15`) BEFORE casting a `Prepare` vote!
+    /// **Phase 0 (Follower, Authenticated):** Verify leader `WireFrame` MAC, bounds, and peek-verify
+    /// block seal STRICTLY BEFORE verifying per-tx cryptographic sender auth (`H-15`, `M-19`) so
+    /// unauthenticated forged frames can NEVER burn one-time USS shares or waste CPU!
     pub fn on_pre_prepare_authenticated(
         &mut self,
         frame: &WireFrame,
@@ -1560,8 +1569,12 @@ impl BftValidator {
         spent_nullifiers: &BTreeSet<Digest32>,
         online_peers: &[u32],
     ) -> Result<Vec<WireFrame>, BftError> {
-        self.verify_batch_tx_auth(&block.txs, auth_proofs, verifier, spent_nullifiers)?;
-        self.on_pre_prepare(frame, block, online_peers)
+        self.on_pre_prepare_inner(
+            frame,
+            block,
+            Some((auth_proofs, verifier, spent_nullifiers)),
+            online_peers,
+        )
     }
 
     /// **Phase 0 (Follower):** Verify an incoming `PrePrepare` frame + `TxBatchBlock` from the
@@ -1571,6 +1584,16 @@ impl BftValidator {
         &mut self,
         frame: &WireFrame,
         block: TxBatchBlock,
+        online_peers: &[u32],
+    ) -> Result<Vec<WireFrame>, BftError> {
+        self.on_pre_prepare_inner(frame, block, None, online_peers)
+    }
+
+    fn on_pre_prepare_inner(
+        &mut self,
+        frame: &WireFrame,
+        block: TxBatchBlock,
+        tx_auth: Option<(&[(&[u8], &[u8])], &dyn TxAuthVerifier, &BTreeSet<Digest32>)>,
         online_peers: &[u32],
     ) -> Result<Vec<WireFrame>, BftError> {
         if !self.online {
@@ -1631,10 +1654,16 @@ impl BftValidator {
             return Ok(Vec::new());
         }
 
-        // H-23: Validate batch semantics and peek-verify the block seal BEFORE consuming
-        // the single-use seal key so a Byzantine leader sending an invalid or forged PrePrepare
-        // can never burn the honest validator's (height, view) key.
+        // H-23 & M-19: Validate batch semantics and peek-verify the block seal strictly BEFORE
+        // verifying per-tx auth (protecting one-time USS shares from unauthenticated frames) and
+        // BEFORE consuming the single-use seal key.
         self.ledger.validate_batch_readonly(&block)?;
+        if !self.seal_deck.peek_verify_block_seal(height, view, &block)? {
+            return Err(BftError::InvalidBlockSeal { height, view });
+        }
+        if let Some((auth_proofs, verifier, spent_nullifiers)) = tx_auth {
+            self.verify_batch_tx_auth(&block.txs, auth_proofs, verifier, spent_nullifiers)?;
+        }
         if !self.seal_deck.verify_and_consume_block_seal(height, view, &block)? {
             return Err(BftError::InvalidBlockSeal { height, view });
         }
@@ -2233,11 +2262,17 @@ pub fn sync_validator_from_quorum(
     // strictly inside the sync loop AFTER a verified higher certified block advances height.
     validators[idx].online = true;
 
-    let max_peer_height = validators
+    // M-18: Use the (f + 1)-th highest online peer height so <= f Byzantine peers claiming
+    // bogus heights (e.g. u64::MAX) can NEVER break quorum sync!
+    let mut peer_heights: Vec<u64> = validators
         .iter()
         .filter(|v| v.id != target_id && v.online)
         .map(|v| v.ledger.height)
-        .max()
+        .collect();
+    peer_heights.sort_unstable_by(|a, b| b.cmp(a));
+    let max_peer_height = peer_heights
+        .get(config.max_faults())
+        .copied()
         .unwrap_or(0);
 
     let mut synced = 0usize;
@@ -2253,13 +2288,16 @@ pub fn sync_validator_from_quorum(
             })?;
 
         // Step 1: Every online peer holding height `h` sends an OTP+CW authenticated SyncCert frame.
+        // M-18: Ignore per-peer OtpDeckExhausted errors so 1 exhausted peer cannot abort quorum sync.
         let mut outbound_frames: Vec<WireFrame> = Vec::new();
         for peer in validators.iter_mut() {
             if peer.id == target_id || !peer.online {
                 continue;
             }
-            if let Some(frame) = peer.send_sync_cert_frame(target_id, h)? {
-                outbound_frames.push(frame);
+            match peer.send_sync_cert_frame(target_id, h) {
+                Ok(Some(frame)) => outbound_frames.push(frame),
+                Ok(None) | Err(BftError::OtpDeckExhausted { .. }) => {}
+                Err(e) => return Err(e),
             }
         }
 
@@ -4827,6 +4865,82 @@ mod tests {
         assert!(
             cluster.validators[1].locked_prepare_qc().is_none(),
             "H-25: sync_validator_from_quorum MUST clear stale locked_prepare_qc"
+        );
+    }
+
+    #[test]
+    fn test_m18_m19_byzantine_sync_height_and_unauth_pre_prepare_zero_tx_auth_burn() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // M-18: On N = 7 (f = 2, quorum = 5), 1 Byzantine peer claiming height = u64::MAX AND
+        // 1 peer with an exhausted OTP deck MUST NOT break sync_validator_from_quorum!
+        let mut balances = BTreeMap::new();
+        balances.insert(1, 10_000);
+        balances.insert(2, 0);
+        let mut cluster = BftCluster::new(BftConfig::for_faults(2).unwrap(), balances, 64, 8, 4);
+        cluster.set_online(6, false).unwrap();
+        let tx = BinaryTx {
+            sender_id: 1,
+            recipient_id: 2,
+            amount: 50,
+            nonce: 1,
+            page_id: 1,
+        };
+        cluster.propose_and_finalize_batch(vec![tx]).unwrap();
+        // Byzantine peer V0 lies about its height (u64::MAX), and V5 has exhausted outbound deck to V6.
+        cluster.validators[0].ledger.height = u64::MAX;
+        if let Some(deck) = cluster.validators[5].outbound_links.get_mut(&6) {
+            deck.slots.clear();
+        }
+        // V1..V4 (4 peers) + V0 (still has committed_blocks[1]) = 5 >= quorum(5) healthy attestations!
+        let synced = cluster.sync_validator_from_quorum(6).unwrap();
+        assert_eq!(synced, 1, "M-18: quorum sync must ignore <= f bogus heights and exhausted decks");
+        assert_eq!(cluster.validators[6].ledger.height, 1);
+
+        // M-19: Unauthenticated forged WireFrame into on_pre_prepare_authenticated MUST reject
+        // BEFORE invoking TxAuthVerifier (zero one-time USS share burn!).
+        struct CountingVerifier(AtomicUsize);
+        impl TxAuthVerifier for CountingVerifier {
+            fn verify_tx_auth(
+                &self,
+                _tx_bytes: &[u8],
+                _sender_pk: &[u8],
+                _sig_proof: &[u8],
+            ) -> Result<Digest32, String> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok([0xAA; 32])
+            }
+        }
+        let mut b2 = BTreeMap::new();
+        b2.insert(1, 10_000);
+        b2.insert(2, 0);
+        let mut c4 = BftCluster::new(BftConfig::for_faults(1).unwrap(), b2, 32, 4, 4);
+        for v in &mut c4.validators {
+            v.ledger.register_account_pubkey(1, vec![0x01; 32]);
+        }
+        let online_all = vec![0u32, 1, 2, 3];
+        let leader = c4.config.leader_for(1, 0);
+        let (block, pp_frames, _) = c4.validators[leader as usize]
+            .leader_propose(vec![tx], &online_all)
+            .unwrap();
+        let target = (leader + 1) % 4;
+        let mut forged_frame = pp_frames.into_iter().find(|f| f.to == target).unwrap();
+        forged_frame.tag[0] ^= 0xFF; // Tamper pairwise leader WireFrame MAC!
+        let counter = CountingVerifier(AtomicUsize::new(0));
+        let pk = [0x01u8; 32];
+        let sig = [0x02u8; 32];
+        let res = c4.validators[target as usize].on_pre_prepare_authenticated(
+            &forged_frame,
+            block,
+            &[(&pk[..], &sig[..])],
+            &counter,
+            &BTreeSet::new(),
+            &online_all,
+        );
+        assert!(res.is_err());
+        assert_eq!(
+            counter.0.load(Ordering::SeqCst),
+            0,
+            "M-19: forged leader WireFrame MUST NOT invoke TxAuthVerifier or burn USS shares"
         );
     }
 }

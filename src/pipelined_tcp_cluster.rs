@@ -1464,9 +1464,59 @@ struct StagedWaveEntry {
     voted_commit: bool,
 }
 
+/// Maximum distinct QC candidates buffered per future wave_id (H-27).
+const MAX_QC_CANDIDATES_PER_WAVE: usize = 4;
+
+/// Maximum distinct split-tag override batch candidates buffered per wave_id (H-28).
+const MAX_OVERRIDE_CANDIDATES_PER_WAVE: usize = 4;
+
+#[inline]
+fn qc_voter_count(payload: &[u8]) -> u32 {
+    if payload.len() < 52 {
+        return 0;
+    }
+    u32::from_le_bytes(payload[48..52].try_into().unwrap()).count_ones()
+}
+
+fn insert_qc_candidate(
+    map: &mut BTreeMap<u64, Vec<Vec<u8>>>,
+    wave_id: u64,
+    payload: &[u8],
+    max_waves: usize,
+    cap_err_msg: &'static str,
+) -> Result<(), PipelinedTcpError> {
+    if !map.contains_key(&wave_id) && map.len() >= max_waves {
+        return Err(PipelinedTcpError::InvalidFrame(cap_err_msg));
+    }
+    let candidates = map.entry(wave_id).or_default();
+    if candidates.iter().any(|existing| existing.as_slice() == payload) {
+        return Ok(());
+    }
+    if candidates.len() < MAX_QC_CANDIDATES_PER_WAVE {
+        candidates.push(payload.to_vec());
+    } else {
+        let incoming_voters = qc_voter_count(payload);
+        if let Some((min_idx, min_voters)) = candidates
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (i, qc_voter_count(c)))
+            .min_by_key(|&(_, v)| v)
+        {
+            if incoming_voters > min_voters {
+                candidates[min_idx] = payload.to_vec();
+            }
+        }
+    }
+    // H-27: Try highest-voter-count QC candidates first (so clean 4-voter H-18 recovery QCs
+    // are never shadowed by buffered poisoned 3-voter QCs!).
+    candidates.sort_by(|a, b| qc_voter_count(b).cmp(&qc_voter_count(a)));
+    Ok(())
+}
+
 /// Deterministic 2-phase BFT follower state machine supporting bounded staging (`MAX_STAGED_WAVES`,
-/// M-13), compact per-wave diffs, and clean out-of-order buffering of `KIND_DAG_PRECOMMIT` and
-/// `KIND_DAG_COMMIT` frames without crashing honest followers (H-22).
+/// M-13), compact per-wave diffs, clean out-of-order buffering of `KIND_DAG_PRECOMMIT` and
+/// `KIND_DAG_COMMIT` frames without crashing honest followers (H-22, H-27), and pipelined H-20
+/// quorum commit-override replay (H-28, C-20).
 pub struct FollowerConsensusState {
     validator_id: u32,
     shard_id: u32,
@@ -1479,11 +1529,19 @@ pub struct FollowerConsensusState {
     pub committed_accounts: Vec<AccountSlot>,
     speculative_accounts: Vec<AccountSlot>,
     staged_waves: BTreeMap<u64, StagedWaveEntry>,
-    /// Split-tag candidate batches whose local per-validator auth failed, held for H-20 quorum
-    /// commit-override iff >= 3 OTHER validators cryptographically certify a CommitQC!
-    quorum_override_candidates: BTreeMap<u64, ([u8; 32], Vec<u8>)>,
-    pending_precommits: BTreeMap<u64, Vec<u8>>,
-    pending_commits: BTreeMap<u64, Vec<u8>>,
+    /// H-28: Split-tag candidate batches keyed by `(wave_id -> batch_digest -> payload)`, capped
+    /// at `MAX_OVERRIDE_CANDIDATES_PER_WAVE` per wave so a bogus bad-MAC batch cannot shadow a
+    /// real split-tag batch awaiting H-20 3-of-4 quorum commit-override.
+    quorum_override_candidates: BTreeMap<u64, BTreeMap<[u8; 32], Vec<u8>>>,
+    /// H-28: Bounded buffer of future pipelined `KIND_DAG_BATCH` payloads (`wave > next_stage_wave`)
+    /// replayed sequentially once an earlier wave commits via H-20 quorum override.
+    pending_batches: BTreeMap<u64, Vec<u8>>,
+    /// Auth context captured only while `pending_batches` is non-empty (zero steady-path overhead).
+    pending_batch_auth_ctx: Option<(Vec<[u8; 32]>, u128, u128)>,
+    /// H-27: Multi-candidate out-of-order PrepareQC buffer (sorted descending by voter count).
+    pending_precommits: BTreeMap<u64, Vec<Vec<u8>>>,
+    /// H-27: Multi-candidate out-of-order CommitQC buffer (sorted descending by voter count).
+    pending_commits: BTreeMap<u64, Vec<Vec<u8>>>,
     pub next_stage_wave: u64,
     pub next_commit_wave: u64,
     max_staged_waves: usize,
@@ -1495,6 +1553,15 @@ pub struct FollowerStepOutput {
     pub prepare_votes: Vec<[u8; DAG_VOTE_PAYLOAD_LEN]>,
     pub commit_votes: Vec<[u8; DAG_VOTE_PAYLOAD_LEN]>,
     pub commit_acks: Vec<[u8; DAG_COMMIT_ACK_PAYLOAD_LEN]>,
+}
+
+impl FollowerStepOutput {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.prepare_votes.is_empty()
+            && self.commit_votes.is_empty()
+            && self.commit_acks.is_empty()
+    }
 }
 
 impl FollowerConsensusState {
@@ -1524,6 +1591,8 @@ impl FollowerConsensusState {
             speculative_accounts,
             staged_waves: BTreeMap::new(),
             quorum_override_candidates: BTreeMap::new(),
+            pending_batches: BTreeMap::new(),
+            pending_batch_auth_ctx: None,
             pending_precommits: BTreeMap::new(),
             pending_commits: BTreeMap::new(),
             next_stage_wave: 0,
@@ -1569,9 +1638,104 @@ impl FollowerConsensusState {
         vote_payload
     }
 
+    fn try_stage_single_batch(
+        &mut self,
+        payload: &[u8],
+        sender_verifier_keys: &[[u8; 32]],
+        r_batch: u128,
+        s_batch: u128,
+        out: &mut FollowerStepOutput,
+    ) -> Result<(), PipelinedTcpError> {
+        let peeked_wave = peek_soa_batch_wave_id(payload)?;
+        let batch_digest = compute_soa_batch_content_digest(payload)?;
+        let (wave_id, _txs, compact_diff) =
+            match verify_and_execute_wire_soa_batch_for_shard_with_diff(
+                payload,
+                self.shard_id,
+                self.validator_id,
+                sender_verifier_keys,
+                &mut self.speculative_accounts,
+                r_batch,
+                s_batch,
+            ) {
+                Ok(v) => v,
+                Err(err) => {
+                    // H-20 & H-28: On a split-verifier auth/MAC mismatch, stash candidate keyed by
+                    // `(wave_id, batch_digest)` (capped at MAX_OVERRIDE_CANDIDATES_PER_WAVE per
+                    // wave) so a bogus bad-MAC batch cannot shadow a real split-tag batch awaiting
+                    // 3-of-4 quorum commit-override!
+                    if matches!(
+                        err,
+                        PipelinedTcpError::InvalidMac
+                            | PipelinedTcpError::InvalidFrame(
+                                "invalid per-sender wire tx authorization"
+                            )
+                    ) && (self.quorum_override_candidates.contains_key(&peeked_wave)
+                        || self.quorum_override_candidates.len() < self.max_staged_waves)
+                    {
+                        let wave_map = self
+                            .quorum_override_candidates
+                            .entry(peeked_wave)
+                            .or_default();
+                        if !wave_map.contains_key(&batch_digest)
+                            && wave_map.len() < MAX_OVERRIDE_CANDIDATES_PER_WAVE
+                        {
+                            wave_map.insert(batch_digest, payload.to_vec());
+                        }
+                    }
+                    return Err(err);
+                }
+            };
+        self.quorum_override_candidates.remove(&wave_id);
+        self.staged_waves.insert(
+            wave_id,
+            StagedWaveEntry {
+                digest: batch_digest,
+                compact_diff,
+                voted_prepare: true,
+                locked_prepare_qc: false,
+                voted_commit: false,
+            },
+        );
+        self.next_stage_wave = wave_id.saturating_add(1);
+        out.prepare_votes
+            .push(self.build_vote_payload(PHASE_PREPARE, wave_id, &batch_digest));
+        Ok(())
+    }
+
+    fn replay_pending_batches(&mut self, out: &mut FollowerStepOutput) -> bool {
+        let mut progressed = false;
+        self.pending_batches
+            .retain(|&w, _| w >= self.next_stage_wave);
+        while self.staged_waves.len() < self.max_staged_waves {
+            let next_w = self.next_stage_wave;
+            let Some(payload) = self.pending_batches.remove(&next_w) else {
+                break;
+            };
+            let Some((ref keys, r_batch, s_batch)) = self.pending_batch_auth_ctx else {
+                break;
+            };
+            let keys_cloned = keys.clone();
+            if self
+                .try_stage_single_batch(&payload, &keys_cloned, r_batch, s_batch, out)
+                .is_ok()
+            {
+                progressed = true;
+            } else {
+                // Next buffered wave also failed local auth (stashed for H-20 override); wait for its CommitQC.
+                break;
+            }
+        }
+        if self.pending_batches.is_empty() {
+            self.pending_batch_auth_ctx = None;
+        }
+        progressed
+    }
+
     /// Stage an incoming `KIND_DAG_BATCH` onto `speculative_accounts` (leaving `committed_accounts`
-    /// untouched), storing ONLY the compact account diff (M-13), enforcing `max_staged_waves`, and
-    /// draining any buffered out-of-order PreCommit/Commit QCs (H-22).
+    /// untouched), storing ONLY the compact account diff (M-13), enforcing `max_staged_waves`,
+    /// buffering future pipelined waves within window during H-20 overrides (H-28), and draining
+    /// buffered out-of-order PreCommit/Commit QCs without ever dropping emitted votes (C-20, H-22).
     pub fn on_batch(
         &mut self,
         payload: &[u8],
@@ -1585,60 +1749,58 @@ impl FollowerConsensusState {
             ));
         }
         let peeked_wave = peek_soa_batch_wave_id(payload)?;
-        if peeked_wave != self.next_stage_wave {
+        if peeked_wave < self.next_stage_wave {
             return Err(PipelinedTcpError::InvalidFrame(
                 "non-sequential KIND_DAG_BATCH wave_id",
             ));
         }
-        let batch_digest = compute_soa_batch_content_digest(payload)?;
-        let (wave_id, _txs, compact_diff) = match verify_and_execute_wire_soa_batch_for_shard_with_diff(
-            payload,
-            self.shard_id,
-            self.validator_id,
-            sender_verifier_keys,
-            &mut self.speculative_accounts,
-            r_batch,
-            s_batch,
-        ) {
-            Ok(v) => v,
-            Err(err) => {
-                // H-20: On a split-verifier auth/MAC mismatch, stash candidate for quorum
-                // commit-override (without voting Prepare!) so a 3-of-4 certified CommitQC from
-                // the other 3 validators keeps this 4th honest follower synced!
-                if matches!(
-                    err,
-                    PipelinedTcpError::InvalidMac
-                        | PipelinedTcpError::InvalidFrame("invalid per-sender wire tx authorization")
-                ) && self.quorum_override_candidates.len() < self.max_staged_waves
-                {
-                    self.quorum_override_candidates
-                        .entry(peeked_wave)
-                        .or_insert_with(|| (batch_digest, payload.to_vec()));
-                }
-                return Err(err);
+        if peeked_wave > self.next_stage_wave {
+            // H-28: Under pipelining (W > 1), future waves w+1..w+W-1 arrive while wave w awaits
+            // H-20 quorum commit-override. Buffer within `max_staged_waves` window instead of
+            // permanently dropping them!
+            if peeked_wave >= self.next_commit_wave.saturating_add(self.max_staged_waves as u64) {
+                return Err(PipelinedTcpError::InvalidFrame(
+                    "non-sequential KIND_DAG_BATCH wave_id",
+                ));
             }
-        };
-        self.quorum_override_candidates.remove(&wave_id);
-        self.staged_waves.insert(
-            wave_id,
-            StagedWaveEntry {
-                digest: batch_digest,
-                compact_diff,
-                voted_prepare: true,
-                locked_prepare_qc: false,
-                voted_commit: false,
-            },
-        );
-        self.next_stage_wave = wave_id.saturating_add(1);
+            // Validate SoA payload framing before buffering.
+            let _ = compute_soa_batch_content_digest(payload)?;
+            if !self.pending_batches.contains_key(&peeked_wave)
+                && self.pending_batches.len() < self.max_staged_waves
+            {
+                self.pending_batches.insert(peeked_wave, payload.to_vec());
+                if self.pending_batch_auth_ctx.is_none() {
+                    self.pending_batch_auth_ctx =
+                        Some((sender_verifier_keys.to_vec(), r_batch, s_batch));
+                }
+            }
+            return Ok(FollowerStepOutput::default());
+        }
 
         let mut out = FollowerStepOutput::default();
-        out.prepare_votes
-            .push(self.build_vote_payload(PHASE_PREPARE, wave_id, &batch_digest));
-        self.drain_ready_qcs(&mut out)?;
+        if let Err(err) = self.try_stage_single_batch(
+            payload,
+            sender_verifier_keys,
+            r_batch,
+            s_batch,
+            &mut out,
+        ) {
+            // If a matching 3-of-4 CommitQC was already buffered for this split-tag candidate,
+            // drain it immediately; otherwise propagate the auth error.
+            let _ = self.drain_ready_qcs(&mut out);
+            if !out.is_empty() {
+                return Ok(out);
+            }
+            return Err(err);
+        }
+
+        // C-20: NEVER `?`-propagate a poisoned buffered QC error and swallow `out.prepare_votes`!
+        let _ = self.drain_ready_qcs(&mut out);
         Ok(out)
     }
 
-    /// Process (or cleanly buffer if out-of-order) a Phase-1 `KIND_DAG_PRECOMMIT` PrepareQC (H-22, M-17).
+    /// Process (or cleanly buffer if out-of-order) a Phase-1 `KIND_DAG_PRECOMMIT` PrepareQC
+    /// (C-20, H-22, H-27, M-17).
     pub fn on_precommit(&mut self, payload: &[u8]) -> Result<FollowerStepOutput, PipelinedTcpError> {
         if payload.len() != DAG_QC_PAYLOAD_LEN {
             return Err(PipelinedTcpError::InvalidFrame("invalid KIND_DAG_PRECOMMIT length"));
@@ -1654,22 +1816,34 @@ impl FollowerConsensusState {
                 "KIND_DAG_PRECOMMIT wave_id exceeds max_staged_waves window (M-17)",
             ));
         }
-        // M-17: Never overwrite an already-buffered QC for `wave_id`.
-        if self.pending_precommits.contains_key(&wave_id) {
-            self.drain_ready_qcs(&mut out)?;
+        if self
+            .staged_waves
+            .get(&wave_id)
+            .is_some_and(|st| st.locked_prepare_qc)
+        {
+            let _ = self.drain_ready_qcs(&mut out);
             return Ok(out);
         }
-        if self.pending_precommits.len() >= self.max_staged_waves {
-            return Err(PipelinedTcpError::InvalidFrame(
-                "pending_precommits buffer cap exceeded (M-13)",
-            ));
+        insert_qc_candidate(
+            &mut self.pending_precommits,
+            wave_id,
+            payload,
+            self.max_staged_waves,
+            "pending_precommits buffer cap exceeded (M-13)",
+        )?;
+        // C-20: Always return any newly emitted votes/acks even if a later buffered QC is poisoned.
+        let drain_err = self.drain_ready_qcs(&mut out);
+        if !out.is_empty() {
+            return Ok(out);
         }
-        self.pending_precommits.insert(wave_id, payload.to_vec());
-        self.drain_ready_qcs(&mut out)?;
+        if let Some(err) = drain_err {
+            return Err(err);
+        }
         Ok(out)
     }
 
-    /// Process (or cleanly buffer if out-of-order) a Phase-2 `KIND_DAG_COMMIT` CommitQC (H-22, M-17).
+    /// Process (or cleanly buffer if out-of-order) a Phase-2 `KIND_DAG_COMMIT` CommitQC
+    /// (C-20, H-22, H-27, H-28, M-17).
     pub fn on_commit(&mut self, payload: &[u8]) -> Result<FollowerStepOutput, PipelinedTcpError> {
         if payload.len() != DAG_QC_PAYLOAD_LEN {
             return Err(PipelinedTcpError::InvalidFrame("invalid KIND_DAG_COMMIT length"));
@@ -1685,139 +1859,253 @@ impl FollowerConsensusState {
                 "KIND_DAG_COMMIT wave_id exceeds max_staged_waves window (M-17)",
             ));
         }
-        // M-17: Never overwrite an already-buffered QC for `wave_id`.
-        if self.pending_commits.contains_key(&wave_id) {
-            self.drain_ready_qcs(&mut out)?;
+        insert_qc_candidate(
+            &mut self.pending_commits,
+            wave_id,
+            payload,
+            self.max_staged_waves,
+            "pending_commits buffer cap exceeded (M-13)",
+        )?;
+        // C-20: Always return any newly emitted votes/acks even if a later buffered QC is poisoned.
+        let drain_err = self.drain_ready_qcs(&mut out);
+        if !out.is_empty() {
             return Ok(out);
         }
-        if self.pending_commits.len() >= self.max_staged_waves {
-            return Err(PipelinedTcpError::InvalidFrame(
-                "pending_commits buffer cap exceeded (M-13)",
-            ));
+        if let Some(err) = drain_err {
+            return Err(err);
         }
-        self.pending_commits.insert(wave_id, payload.to_vec());
-        self.drain_ready_qcs(&mut out)?;
         Ok(out)
     }
 
     /// Drain all buffered PreCommit QCs for staged waves (locking them and emitting Phase-2 Commit
     /// votes), then drain sequential Commit QCs starting at `next_commit_wave` (applying compact
-    /// diffs to `committed_accounts` and emitting `KIND_DAG_COMMIT_ACK`).
-    fn drain_ready_qcs(&mut self, out: &mut FollowerStepOutput) -> Result<(), PipelinedTcpError> {
-        // 1. Apply any pending PrepareQC whose wave is already staged (never crashing on out-of-order!).
-        let ready_pre: Vec<u64> = self
-            .pending_precommits
-            .keys()
-            .copied()
-            .filter(|w| self.staged_waves.contains_key(w))
-            .collect();
-        for w in ready_pre {
-            let Some(pre_bytes) = self.pending_precommits.remove(&w) else {
-                continue;
-            };
-            let entry = self.staged_waves.get_mut(&w).expect("staged wave present");
-            if entry.locked_prepare_qc {
-                continue;
-            }
-            verify_follower_qc(
-                self.validator_id,
-                self.shard_id,
-                self.view,
-                PHASE_PREPARE,
-                w,
-                &entry.digest,
-                entry.voted_prepare,
-                &pre_bytes,
-                &self.inbound_pair_keys,
-            )?;
-            entry.locked_prepare_qc = true;
-            entry.voted_commit = true;
-            let digest = entry.digest;
-            out.commit_votes
-                .push(self.build_vote_payload(PHASE_COMMIT, w, &digest));
-        }
+    /// diffs to `committed_accounts` and emitting `KIND_DAG_COMMIT_ACK`), and replay any buffered
+    /// future pipelined batches once H-20 commit-override advances `next_stage_wave`.
+    ///
+    /// C-20: Never aborts or swallows already-generated outbound votes/acks on a poisoned QC;
+    /// discards only the invalid QC candidate and returns the first encountered verification error
+    /// only for callers whose `out` remained empty.
+    fn drain_ready_qcs(&mut self, out: &mut FollowerStepOutput) -> Option<PipelinedTcpError> {
+        let mut first_err: Option<PipelinedTcpError> = None;
 
-        // 2. Commit sequentially in strict `next_commit_wave` order ONLY after PrepareQC lock + CommitQC
-        //    (or H-20 quorum commit-override when >= 3 OTHER validators certify a split-tag batch)!
-        while self.pending_commits.contains_key(&self.next_commit_wave) {
-            let w = self.next_commit_wave;
-            let ready_staged = self
-                .staged_waves
-                .get(&w)
-                .is_some_and(|st| st.locked_prepare_qc);
-            let has_override_cand = !ready_staged && self.quorum_override_candidates.contains_key(&w);
-            if !ready_staged && !has_override_cand {
-                // Out-of-order CommitQC arrived before batch or PrepareQC: keep buffered safely!
-                break;
+        loop {
+            let mut progressed = false;
+
+            if self.replay_pending_batches(out) {
+                progressed = true;
             }
-            // M-17: Remove from `pending_commits` BEFORE verifying so a poisoned CommitQC can
-            // never stay stuck in `pending_commits` forever!
-            let commit_bytes = self
-                .pending_commits
-                .remove(&w)
-                .expect("pending commit present");
-            if ready_staged {
-                let st = self.staged_waves.get(&w).expect("staged wave present");
-                verify_follower_qc(
-                    self.validator_id,
-                    self.shard_id,
-                    self.view,
-                    PHASE_COMMIT,
-                    w,
-                    &st.digest,
-                    st.voted_commit,
-                    &commit_bytes,
-                    &self.inbound_pair_keys,
-                )?;
-                // Verified CommitQC -> atomically apply compact diff onto `committed_accounts`!
-                let committed_entry = self.staged_waves.remove(&w).expect("staged wave present");
-                apply_compact_account_diff(
-                    &mut self.committed_accounts,
-                    &committed_entry.compact_diff,
-                );
-                let mut ack = [0u8; DAG_COMMIT_ACK_PAYLOAD_LEN];
-                ack[0..8].copy_from_slice(&w.to_le_bytes());
-                ack[8..40].copy_from_slice(&committed_entry.digest);
-                out.commit_acks.push(ack);
-                self.next_commit_wave = w.saturating_add(1);
-            } else {
-                // H-20: Quorum commit-override for split-tag batch: require >= 3 OTHER
-                // cryptographically verified voters (`local_voted_in_phase = false`)!
-                let (cand_digest, cand_payload) = self
-                    .quorum_override_candidates
-                    .get(&w)
-                    .expect("override candidate present")
-                    .clone();
-                verify_follower_qc(
-                    self.validator_id,
-                    self.shard_id,
-                    self.view,
-                    PHASE_COMMIT,
-                    w,
-                    &cand_digest,
-                    false,
-                    &commit_bytes,
-                    &self.inbound_pair_keys,
-                )?;
-                execute_wire_soa_batch_quorum_override(
-                    &cand_payload,
-                    self.shard_id,
-                    &mut self.committed_accounts,
-                )?;
-                self.quorum_override_candidates.remove(&w);
-                self.speculative_accounts = self.committed_accounts.clone();
-                self.staged_waves.clear();
-                let mut ack = [0u8; DAG_COMMIT_ACK_PAYLOAD_LEN];
-                ack[0..8].copy_from_slice(&w.to_le_bytes());
-                ack[8..40].copy_from_slice(&cand_digest);
-                out.commit_acks.push(ack);
-                self.next_commit_wave = w.saturating_add(1);
-                if self.next_stage_wave <= w {
-                    self.next_stage_wave = w.saturating_add(1);
+
+            // 1. Apply any pending PrepareQC whose wave is already staged (H-27: try highest-voter
+            //    candidates first; C-20: discard only bad candidates without aborting!).
+            let ready_pre: Vec<u64> = self
+                .pending_precommits
+                .keys()
+                .copied()
+                .filter(|w| self.staged_waves.contains_key(w))
+                .collect();
+            for w in ready_pre {
+                let Some(candidates) = self.pending_precommits.remove(&w) else {
+                    continue;
+                };
+                let (digest, voted_prepare, already_locked) = {
+                    let entry = self.staged_waves.get(&w).expect("staged wave present");
+                    (entry.digest, entry.voted_prepare, entry.locked_prepare_qc)
+                };
+                if already_locked {
+                    continue;
+                }
+                let mut verified = false;
+                for pre_bytes in candidates {
+                    match verify_follower_qc(
+                        self.validator_id,
+                        self.shard_id,
+                        self.view,
+                        PHASE_PREPARE,
+                        w,
+                        &digest,
+                        voted_prepare,
+                        &pre_bytes,
+                        &self.inbound_pair_keys,
+                    ) {
+                        Ok(()) => {
+                            verified = true;
+                            break;
+                        }
+                        Err(e) => {
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                            }
+                        }
+                    }
+                }
+                if verified {
+                    let entry = self.staged_waves.get_mut(&w).expect("staged wave present");
+                    entry.locked_prepare_qc = true;
+                    entry.voted_commit = true;
+                    out.commit_votes
+                        .push(self.build_vote_payload(PHASE_COMMIT, w, &digest));
+                    progressed = true;
                 }
             }
+
+            // 2. Commit sequentially in strict `next_commit_wave` order ONLY after PrepareQC lock
+            //    + CommitQC (or H-20/H-28 quorum commit-override when >= 3 OTHER validators
+            //    certify a split-tag batch)!
+            while self.pending_commits.contains_key(&self.next_commit_wave) {
+                let w = self.next_commit_wave;
+                let ready_staged = self
+                    .staged_waves
+                    .get(&w)
+                    .is_some_and(|st| st.locked_prepare_qc);
+                let has_override_cand = !ready_staged
+                    && self
+                        .quorum_override_candidates
+                        .get(&w)
+                        .is_some_and(|m| !m.is_empty());
+                if !ready_staged && !has_override_cand {
+                    // Out-of-order CommitQC arrived before batch or PrepareQC: keep buffered safely!
+                    break;
+                }
+
+                // M-17 & H-27: Pop candidate CommitQCs for `w` and try highest-voter-count first.
+                let candidates = self
+                    .pending_commits
+                    .remove(&w)
+                    .expect("pending commit present");
+
+                if ready_staged {
+                    let (st_digest, st_voted_commit) = {
+                        let st = self.staged_waves.get(&w).expect("staged wave present");
+                        (st.digest, st.voted_commit)
+                    };
+                    let mut verified = false;
+                    for commit_bytes in candidates {
+                        match verify_follower_qc(
+                            self.validator_id,
+                            self.shard_id,
+                            self.view,
+                            PHASE_COMMIT,
+                            w,
+                            &st_digest,
+                            st_voted_commit,
+                            &commit_bytes,
+                            &self.inbound_pair_keys,
+                        ) {
+                            Ok(()) => {
+                                verified = true;
+                                break;
+                            }
+                            Err(e) => {
+                                if first_err.is_none() {
+                                    first_err = Some(e);
+                                }
+                            }
+                        }
+                    }
+                    if verified {
+                        let committed_entry =
+                            self.staged_waves.remove(&w).expect("staged wave present");
+                        apply_compact_account_diff(
+                            &mut self.committed_accounts,
+                            &committed_entry.compact_diff,
+                        );
+                        let mut ack = [0u8; DAG_COMMIT_ACK_PAYLOAD_LEN];
+                        ack[0..8].copy_from_slice(&w.to_le_bytes());
+                        ack[8..40].copy_from_slice(&committed_entry.digest);
+                        out.commit_acks.push(ack);
+                        self.next_commit_wave = w.saturating_add(1);
+                        progressed = true;
+                    } else {
+                        // All buffered CommitQCs for `w` were poisoned and evicted; stop sequential drain.
+                        break;
+                    }
+                } else {
+                    // H-20 & H-28: Match each buffered CommitQC's digest against stashed split-tag
+                    // candidates for `w`, requiring >= 3 OTHER verified voters (`local_voted = false`)!
+                    let mut committed_override = false;
+                    let mut unmatched_qcs: Vec<Vec<u8>> = Vec::new();
+                    for commit_bytes in candidates {
+                        let mut qc_digest = [0u8; 32];
+                        qc_digest.copy_from_slice(&commit_bytes[8..40]);
+                        let maybe_payload = self
+                            .quorum_override_candidates
+                            .get(&w)
+                            .and_then(|m| m.get(&qc_digest))
+                            .cloned();
+                        let Some(cand_payload) = maybe_payload else {
+                            // Keep unmatched CommitQC buffered in case the matching split-tag batch
+                            // arrives after a bogus shadow batch.
+                            unmatched_qcs.push(commit_bytes);
+                            continue;
+                        };
+                        match verify_follower_qc(
+                            self.validator_id,
+                            self.shard_id,
+                            self.view,
+                            PHASE_COMMIT,
+                            w,
+                            &qc_digest,
+                            false,
+                            &commit_bytes,
+                            &self.inbound_pair_keys,
+                        ) {
+                            Ok(()) => {
+                                match execute_wire_soa_batch_quorum_override(
+                                    &cand_payload,
+                                    self.shard_id,
+                                    &mut self.committed_accounts,
+                                ) {
+                                    Ok(_) => {
+                                        self.quorum_override_candidates.remove(&w);
+                                        self.speculative_accounts =
+                                            self.committed_accounts.clone();
+                                        self.staged_waves.clear();
+                                        let mut ack = [0u8; DAG_COMMIT_ACK_PAYLOAD_LEN];
+                                        ack[0..8].copy_from_slice(&w.to_le_bytes());
+                                        ack[8..40].copy_from_slice(&qc_digest);
+                                        out.commit_acks.push(ack);
+                                        self.next_commit_wave = w.saturating_add(1);
+                                        if self.next_stage_wave <= w {
+                                            self.next_stage_wave = w.saturating_add(1);
+                                        }
+                                        committed_override = true;
+                                        progressed = true;
+                                        break;
+                                    }
+                                    Err(e) => {
+                                        if first_err.is_none() {
+                                            first_err = Some(e);
+                                        }
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                if first_err.is_none() {
+                                    first_err = Some(e);
+                                }
+                            }
+                        }
+                    }
+                    if committed_override {
+                        // Replay buffered future pipelined batches before continuing commit drain.
+                        if self.replay_pending_batches(out) {
+                            progressed = true;
+                        }
+                    } else {
+                        if !unmatched_qcs.is_empty() {
+                            self.pending_commits.insert(w, unmatched_qcs);
+                        }
+                        break;
+                    }
+                }
+            }
+
+            if !progressed {
+                break;
+            }
         }
-        Ok(())
+
+        first_err
     }
 }
 
@@ -3513,5 +3801,207 @@ mod tests {
         assert_eq!(f1.next_commit_wave, 2);
         assert_eq!(f1.committed_accounts[2].balance, 9_925);
         assert_eq!(f1.committed_accounts[3].balance, 10_075);
+    }
+
+    #[test]
+    fn test_c20_h27_h28_no_swallowed_votes_multicandidate_qc_and_pipelined_override() {
+        let accounts = vec![AccountSlot { balance: 10_000, last_page: 0 }; 8];
+        let (rl, sl) = (0x1234_5678_9ABC_DEF0u128, 0x0FED_CBA9_8765_4321u128);
+        let (rm, sm) = (0xAAAA_BBBB_CCCC_DDDDu128, 0x1111_2222_3333_4444u128);
+        let sender_keys: Vec<[u8; 32]> = (0..8u32)
+            .map(|a| {
+                let mut k = [0u8; 32];
+                k[0..4].copy_from_slice(&a.to_le_bytes());
+                k[4] = 0x77;
+                k
+            })
+            .collect();
+        let v1_in: [(u128, u128); 4] = std::array::from_fn(|u| {
+            if u == 1 { (0, 0) } else { derive_pairwise_link_root(rl, sl, u as u32, 1) }
+        });
+        let p12 = derive_pairwise_link_root(rl, sl, 1, 2);
+        let p13 = derive_pairwise_link_root(rl, sl, 1, 3);
+
+        let build_payload = |wave_id: u64, s: u32, r: u32, amt: u64, page: u64| -> Vec<u8> {
+            let tag = compute_wire_tx_sender_auth(1, &sender_keys[s as usize], 0, s, r, amt, page);
+            let (rw, sw) = derive_wave_batch_cw_key(rm, sm, 0, wave_id);
+            let wk = ModeAVerifierKey::new(1, rw, sw);
+            let (a0, a1) = compute_batch_poly_words_scalar(&[s], &[r], &[amt], &[page], wk.r_sq());
+            let mut p = Vec::new();
+            encode_soa_dag_batch_payload(
+                0,
+                wave_id,
+                wk.finalize_tag(a0, a1),
+                &[s],
+                &[r],
+                &[amt],
+                &[tag],
+                &mut p,
+            )
+            .unwrap();
+            p
+        };
+        let make_clean_3_qc = |phase: u8, wave_id: u64, dig: &[u8; 32]| -> [u8; DAG_QC_PAYLOAD_LEN] {
+            let t21 = compute_pairwise_wave_vote_tag(
+                v1_in[2].0, v1_in[2].1, 2, 1, 0, 0, phase, wave_id, dig,
+            );
+            encode_follower_qc_payload(
+                1, 0, 0, phase, wave_id, dig, 0b0111, &[None, None, Some(t21), None], v1_in[0],
+            )
+            .unwrap()
+        };
+
+        // 1. C-20(a & b): Premature poisoned PreCommit and Commit QCs MUST NOT swallow Prepare/Commit votes!
+        let mut fc = FollowerConsensusState::new(1, 0, 0, accounts.clone(), v1_in, p12, p13, 4);
+        let p0 = build_payload(0, 0, 1, 50, 1);
+        let dig0 = compute_soa_batch_content_digest(&p0).unwrap();
+        let poisoned_pre0 = encode_follower_qc_payload(
+            1, 0, 0, PHASE_PREPARE, 0, &dig0, 0b0111, &[None, None, Some([0xEE; 16]), None], v1_in[0],
+        )
+        .unwrap();
+        let poisoned_com0 = encode_follower_qc_payload(
+            1, 0, 0, PHASE_COMMIT, 0, &dig0, 0b0111, &[None, None, Some([0xDD; 16]), None], v1_in[0],
+        )
+        .unwrap();
+        // Deliver premature poisoned PreCommit(0) and Commit(0) before Batch(0).
+        assert!(fc.on_precommit(&poisoned_pre0).unwrap().is_empty());
+        assert!(fc.on_commit(&poisoned_com0).unwrap().is_empty());
+        // Now Batch(0) arrives -> MUST emit Prepare vote (never swallowed by poisoned PreCommit(0)!).
+        let out_b0 = fc
+            .on_batch(&p0, &sender_keys, rm, sm)
+            .expect("C-20(a): premature poisoned PreCommit must NOT swallow Prepare vote");
+        assert_eq!(out_b0.prepare_votes.len(), 1);
+        // Now valid PreCommit(0) arrives while poisoned Commit(0) is still buffered -> MUST emit Commit vote!
+        let clean_pre0 = make_clean_3_qc(PHASE_PREPARE, 0, &dig0);
+        let out_p0 = fc
+            .on_precommit(&clean_pre0)
+            .expect("C-20(b): premature poisoned Commit must NOT swallow Commit vote");
+        assert_eq!(out_p0.commit_votes.len(), 1);
+        assert!(out_p0.commit_acks.is_empty());
+
+        // 2. H-27: Out-of-order poisoned 3-voter CommitQC(1) buffered while wave 0 is pending MUST NOT
+        //    prevent clean 4-voter H-18 recovery CommitQC(1) from committing once wave 0 finishes!
+        let p1 = build_payload(1, 2, 3, 60, 1);
+        let dig1 = compute_soa_batch_content_digest(&p1).unwrap();
+        assert_eq!(fc.on_batch(&p1, &sender_keys, rm, sm).unwrap().prepare_votes.len(), 1);
+        let clean_pre1 = make_clean_3_qc(PHASE_PREPARE, 1, &dig1);
+        assert_eq!(fc.on_precommit(&clean_pre1).unwrap().commit_votes.len(), 1);
+        // Deliver poisoned 3-voter CommitQC(1) first, then clean 4-voter CommitQC(1) while wave 0 uncommitted.
+        let poisoned_3_com1 = encode_follower_qc_payload(
+            1, 0, 0, PHASE_COMMIT, 1, &dig1, 0b0111, &[None, None, Some([0xAA; 16]), None], v1_in[0],
+        )
+        .unwrap();
+        let good_t31_com1 = compute_pairwise_wave_vote_tag(
+            v1_in[3].0, v1_in[3].1, 3, 1, 0, 0, PHASE_COMMIT, 1, &dig1,
+        );
+        let clean_4_com1 = encode_follower_qc_payload(
+            1,
+            0,
+            0,
+            PHASE_COMMIT,
+            1,
+            &dig1,
+            0b1111,
+            &[None, None, Some([0xAA; 16]), Some(good_t31_com1)],
+            v1_in[0],
+        )
+        .unwrap();
+        assert!(fc.on_commit(&poisoned_3_com1).unwrap().is_empty());
+        assert!(fc.on_commit(&clean_4_com1).unwrap().is_empty());
+        // Now commit wave 0 -> both wave 0 and wave 1 MUST commit via clean 4-voter CommitQC(1)!
+        let clean_com0 = make_clean_3_qc(PHASE_COMMIT, 0, &dig0);
+        let out_c0 = fc
+            .on_commit(&clean_com0)
+            .expect("H-27: clean 4-voter buffered CommitQC(1) must commit after wave 0");
+        assert_eq!(out_c0.commit_acks.len(), 2);
+        assert_eq!(fc.next_commit_wave, 2);
+        assert_eq!(fc.committed_accounts[0].balance, 9_950);
+        assert_eq!(fc.committed_accounts[2].balance, 9_940);
+
+        // 3. H-28: Pipelined W=4 split-tag H-20 override + first-candidate shadowing resistance!
+        let mut fh = FollowerConsensusState::new(1, 0, 0, accounts, v1_in, p12, p13, 4);
+        // Bogus bad-MAC shadow batch for wave 0 arrives FIRST.
+        let mut bogus_w0 = build_payload(0, 4, 5, 10, 1);
+        bogus_w0[32 + 16] ^= 0x55;
+        assert!(fh.on_batch(&bogus_w0, &sender_keys, rm, sm).is_err());
+        // Real split-tag batch for wave 0 arrives SECOND (must NOT be shadowed by bogus_w0!).
+        let mut real_split_w0 = build_payload(0, 0, 1, 75, 1);
+        real_split_w0[32 + 16] ^= 0xFF;
+        let dig_real0 = compute_soa_batch_content_digest(&real_split_w0).unwrap();
+        assert!(fh.on_batch(&real_split_w0, &sender_keys, rm, sm).is_err());
+
+        // Pipelined waves 1 and 2 arrive IMMEDIATELY while wave 0 awaits H-20 CommitQC!
+        let pipe_w1 = build_payload(1, 0, 1, 25, 2);
+        let dig_w1 = compute_soa_batch_content_digest(&pipe_w1).unwrap();
+        let pipe_w2 = build_payload(2, 2, 3, 40, 1);
+        let dig_w2 = compute_soa_batch_content_digest(&pipe_w2).unwrap();
+        assert!(
+            fh.on_batch(&pipe_w1, &sender_keys, rm, sm)
+                .expect("H-28: future pipelined wave 1 must buffer cleanly")
+                .is_empty()
+        );
+        assert!(
+            fh.on_batch(&pipe_w2, &sender_keys, rm, sm)
+                .expect("H-28: future pipelined wave 2 must buffer cleanly")
+                .is_empty()
+        );
+
+        // 3-of-4 CommitQC from {V0, V2, V3} for REAL wave 0 arrives -> overrides wave 0 AND replays waves 1 & 2!
+        let t21_c0 = compute_pairwise_wave_vote_tag(
+            v1_in[2].0, v1_in[2].1, 2, 1, 0, 0, PHASE_COMMIT, 0, &dig_real0,
+        );
+        let t31_c0 = compute_pairwise_wave_vote_tag(
+            v1_in[3].0, v1_in[3].1, 3, 1, 0, 0, PHASE_COMMIT, 0, &dig_real0,
+        );
+        let ov_com0 = encode_follower_qc_payload(
+            1, 0, 0, PHASE_COMMIT, 0, &dig_real0, 0b1101, &[None, None, Some(t21_c0), Some(t31_c0)], v1_in[0],
+        )
+        .unwrap();
+        let out_ov0 = fh
+            .on_commit(&ov_com0)
+            .expect("H-28: H-20 override must match real split-tag digest and replay pipelined waves");
+        assert_eq!(out_ov0.commit_acks.len(), 1);
+        assert_eq!(
+            out_ov0.prepare_votes.len(),
+            2,
+            "H-28: buffered pipelined waves 1 and 2 must be staged immediately after H-20 override"
+        );
+        assert_eq!(fh.next_commit_wave, 1);
+        assert_eq!(fh.next_stage_wave, 3);
+
+        // Now waves 1 and 2 complete normal 2-phase BFT commit cleanly with zero stall!
+        assert_eq!(
+            fh.on_precommit(&make_clean_3_qc(PHASE_PREPARE, 1, &dig_w1))
+                .unwrap()
+                .commit_votes
+                .len(),
+            1
+        );
+        assert_eq!(
+            fh.on_precommit(&make_clean_3_qc(PHASE_PREPARE, 2, &dig_w2))
+                .unwrap()
+                .commit_votes
+                .len(),
+            1
+        );
+        assert_eq!(
+            fh.on_commit(&make_clean_3_qc(PHASE_COMMIT, 1, &dig_w1))
+                .unwrap()
+                .commit_acks
+                .len(),
+            1
+        );
+        assert_eq!(
+            fh.on_commit(&make_clean_3_qc(PHASE_COMMIT, 2, &dig_w2))
+                .unwrap()
+                .commit_acks
+                .len(),
+            1
+        );
+        assert_eq!(fh.next_commit_wave, 3);
+        assert_eq!(fh.committed_accounts[0].balance, 10_000 - 75 - 25);
+        assert_eq!(fh.committed_accounts[1].balance, 10_000 + 75 + 25);
+        assert_eq!(fh.committed_accounts[2].balance, 10_000 - 40);
+        assert_eq!(fh.committed_accounts[3].balance, 10_000 + 40);
     }
 }

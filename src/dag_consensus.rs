@@ -675,11 +675,12 @@ const MAX_PENDING_DAG_HEADERS: usize = 4_096;
 /// Maximum committed rounds retained before automatic GC pruning (M-18).
 const DAG_PRUNE_KEEP_ROUNDS: u64 = 64;
 
-/// Wave spacing between Mysticeti/Bullshark anchor rounds (C-08).
-/// Spacing anchors by 2 rounds (`0, 2, 4, ...`) guarantees via quorum intersection that any
-/// directly committed anchor `A_r` is causally reachable from EVERY vertex at round `>= r + 2`,
-/// preventing honest-node split-brain under asynchronous network reordering.
-const DAG_ANCHOR_WAVE_STEP: u64 = 2;
+/// Wave spacing between Mysticeti/Bullshark anchor rounds (C-05).
+/// Spacing anchors by 3 rounds (`0, 3, 6, ...`) matches the 3-round direct commit rule
+/// (`r -> r+1 voters -> r+2 certifiers`), guaranteeing via quorum intersection that any directly
+/// committed anchor `A_r` has at least one round `r + 2` certifier inside the causal past of
+/// EVERY vertex at round `>= r + 3`, preventing honest-node split-brain under `f = 1` equivocation.
+const DAG_ANCHOR_WAVE_STEP: u64 = 3;
 
 #[derive(Debug, Clone)]
 pub struct MysticetiDagEngine {
@@ -1019,11 +1020,6 @@ impl MysticetiDagEngine {
         self.insert_ready_vertex(digest, header, &mut committed_waves);
         self.drain_ready_pending(&mut committed_waves);
 
-        // M-18: Automatically prune finalized old rounds so memory stays bounded.
-        if self.by_round.len() > (DAG_PRUNE_KEEP_ROUNDS as usize * 4) {
-            self.prune_committed_below(DAG_PRUNE_KEEP_ROUNDS);
-        }
-
         Ok(committed_waves)
     }
 
@@ -1181,11 +1177,10 @@ impl MysticetiDagEngine {
     }
 
     fn try_commit_ready_anchors(&mut self, committed_waves: &mut Vec<CommittedDagWave>) {
-        // C-08 & C-09: Scan wave-spaced candidate anchor rounds (`r % DAG_ANCHOR_WAVE_STEP == 0`)
-        // from `highest_committed_anchor_round` up to `max_round_seen - 2`. Spacing anchors by 2
-        // rounds guarantees by quorum intersection that every vertex at round `>= r + 2` (and
-        // therefore every subsequent anchor) causally reaches a directly committed anchor `A_r`,
-        // eliminating consecutive-round honest-node split-brain.
+        // C-05: Scan 3-round wave-spaced candidate anchor rounds (`r % DAG_ANCHOR_WAVE_STEP == 0`)
+        // from `highest_committed_anchor_round` up to `max_round_seen - 2`. Spacing anchors by 3
+        // rounds matches the 3-round direct commit rule so every vertex at round `>= r + 3`
+        // causally reaches at least one round `r + 2` certifier of any directly committed `A_r`.
         if self.max_round_seen >= 2 {
             let max_candidate = self.max_round_seen - 2;
             let mut r = self.highest_committed_anchor_round;
@@ -1195,7 +1190,6 @@ impl MysticetiDagEngine {
             while r <= max_candidate {
                 if let Some(anchor_digest) = self.certified_anchor_digest_at(r) {
                     self.commit_anchor_chain_up_to(r, anchor_digest, committed_waves);
-                    self.highest_committed_anchor_round = r + DAG_ANCHOR_WAVE_STEP;
                 }
                 r += DAG_ANCHOR_WAVE_STEP;
             }
@@ -1288,11 +1282,13 @@ impl MysticetiDagEngine {
         visited
     }
 
-    /// C-07, C-08 & C-09: Deterministic indirect causal anchor commit chain!
-    /// Walks backwards across wave-spaced anchors (`DAG_ANCHOR_WAVE_STEP`) strictly within the
-    /// causal past of `cur_digest` (100% independent of local gossip order or local
-    /// `equivocated_author_rounds`), selecting any causally reachable prior anchor deterministically
-    /// by highest distinct r1-voter count within `past` (tie-broken by smallest digest).
+    /// C-05 & H-21: Deterministic Mysticeti indirect causal anchor commit chain!
+    /// Walks backwards across 3-round wave-spaced anchors (`DAG_ANCHOR_WAVE_STEP = 3`) strictly
+    /// within the causal past of `cur_digest`. An indirect round-`r` candidate is admitted ONLY
+    /// when `past` contains at least one round-`r + 2` certifier vertex citing `>= quorum` distinct
+    /// round-`r + 1` voter authors for that candidate (unique under `<= f` Byzantine faults by
+    /// quorum intersection). After each committed anchor, `highest_committed_anchor_round` advances
+    /// and deterministic pruning runs identically on every honest node.
     fn commit_anchor_chain_up_to(
         &mut self,
         direct_anchor_round: u64,
@@ -1302,6 +1298,7 @@ impl MysticetiDagEngine {
         let mut chain: Vec<(u64, Digest32)> = vec![(direct_anchor_round, direct_digest)];
         let mut cur_digest = direct_digest;
         let mut r = direct_anchor_round;
+        let quorum = self.quorum();
         while r >= self.highest_committed_anchor_round.saturating_add(DAG_ANCHOR_WAVE_STEP) {
             r -= DAG_ANCHOR_WAVE_STEP;
             let prev_author = self.anchor_author(r);
@@ -1321,38 +1318,56 @@ impl MysticetiDagEngine {
             if candidates.is_empty() {
                 continue;
             }
-            let chosen = if candidates.len() == 1 {
-                candidates[0]
-            } else {
-                // Deterministic tie-breaking strictly inside `past`: maximize distinct r1 voter
-                // authors inside `past`, then smallest digest.
-                let mut best_digest = candidates[0];
-                let mut best_votes = 0usize;
-                for &cand in &candidates {
-                    let mut voters = BTreeSet::new();
-                    for &pd in &past {
-                        if let Some(h) = self.vertices_by_digest.get(&pd)
-                            && h.round == r + 1
-                            && h.parents.contains(&cand)
-                        {
-                            voters.insert(h.author);
-                        }
-                    }
-                    if voters.len() > best_votes {
-                        best_votes = voters.len();
-                        best_digest = cand;
+            let mut chosen: Option<Digest32> = None;
+            for &cand in &candidates {
+                let mut r1_voters: BTreeMap<Digest32, ValidatorId> = BTreeMap::new();
+                for &pd in &past {
+                    if let Some(h) = self.vertices_by_digest.get(&pd)
+                        && h.round == r + 1
+                        && h.parents.contains(&cand)
+                    {
+                        r1_voters.insert(pd, h.author);
                     }
                 }
-                best_digest
-            };
-            chain.push((r, chosen));
-            cur_digest = chosen;
+                let r1_voter_authors: BTreeSet<ValidatorId> = r1_voters.values().copied().collect();
+                if r1_voter_authors.len() < quorum {
+                    continue;
+                }
+                let has_r2_certifier = past.iter().any(|&pd| {
+                    if let Some(h) = self.vertices_by_digest.get(&pd)
+                        && h.round == r + 2
+                    {
+                        let cited_r1_authors: BTreeSet<ValidatorId> = h
+                            .parents
+                            .iter()
+                            .filter_map(|p| r1_voters.get(p).copied())
+                            .collect();
+                        cited_r1_authors.len() >= quorum
+                    } else {
+                        false
+                    }
+                });
+                if has_r2_certifier {
+                    chosen = Some(cand);
+                    break;
+                }
+            }
+            if let Some(cert_cand) = chosen {
+                chain.push((r, cert_cand));
+                cur_digest = cert_cand;
+            }
         }
         chain.reverse();
         for (anchor_round, anchor_digest) in chain {
             if let Some(wave) = self.commit_single_anchor_subdag(anchor_round, anchor_digest) {
                 committed_waves.push(wave);
             }
+            let next_round = anchor_round + DAG_ANCHOR_WAVE_STEP;
+            if next_round > self.highest_committed_anchor_round {
+                self.highest_committed_anchor_round = next_round;
+            }
+            // H-21: Deterministic committed-anchor-driven pruning (never gossip-dependent).
+            self.prune_committed_below(DAG_PRUNE_KEEP_ROUNDS);
         }
     }
 
@@ -2818,7 +2833,7 @@ mod tests {
         assert_eq!(node_v1.pending_count(), 0);
         assert_eq!(node_v1.round_digests(1).len(), 3);
 
-        // Now V0 goes completely silent! Honest V1, V2, V3 advance rounds 2, 3, 4 and commit wave 2!
+        // Now V0 goes completely silent! Honest V1, V2, V3 advance rounds 2, 3, 4, 5 and commit wave 3!
         let p_r1 = vec![r1_1.vertex_digest(), r1_2.vertex_digest(), r1_3.vertex_digest()];
         let r2_hdrs: Vec<DagBatchHeader> = [1u64, 2, 3]
             .iter()
@@ -2834,14 +2849,19 @@ mod tests {
             .iter()
             .map(|&a| DagBatchHeader::new_signed(0, a, 4, 1, [(0x40 + a) as u8; 32], 5, p_r3.clone(), &keys[a as usize]))
             .collect();
+        let p_r4: Vec<Digest32> = r4_hdrs.iter().map(DagBatchHeader::vertex_digest).collect();
+        let r5_hdrs: Vec<DagBatchHeader> = [1u64, 2, 3]
+            .iter()
+            .map(|&a| DagBatchHeader::new_signed(0, a, 5, 1, [(0x50 + a) as u8; 32], 5, p_r4.clone(), &keys[a as usize]))
+            .collect();
 
         let mut committed_v1 = Vec::new();
         let mut committed_v2 = Vec::new();
-        for h in r2_hdrs.iter().chain(&r3_hdrs).chain(&r4_hdrs) {
+        for h in r2_hdrs.iter().chain(&r3_hdrs).chain(&r4_hdrs).chain(&r5_hdrs) {
             committed_v1.extend(node_v1.ingest_header(h.clone(), &auth).unwrap());
             committed_v2.extend(node_v2.ingest_header(h.clone(), &auth).unwrap());
         }
-        assert!(!committed_v1.is_empty(), "C-20: N=4 must commit wave 2 under f=1 equivocation + silence");
+        assert!(!committed_v1.is_empty(), "C-20: N=4 must commit wave 3 under f=1 equivocation + silence");
         assert_eq!(committed_v1, committed_v2, "C-20: honest nodes must commit identical canonical sub-DAG");
     }
 
@@ -2863,7 +2883,7 @@ mod tests {
         let mut round_hdrs: Vec<Vec<DagBatchHeader>> = Vec::new();
 
         // Build honest rounds 0..=6 across all 4 validators.
-        // Wave 2 anchor author is (2/2)%4 = 1 (V1).
+        // Wave 1 (round 3) anchor author is (3/3)%4 = 1 (V1).
         for round in 0..=6u64 {
             let parents = if round == 0 {
                 Vec::new()
@@ -2893,36 +2913,36 @@ mod tests {
             round_hdrs.push(hdrs);
         }
 
-        // Byzantine V1 creates a second signed sibling `2_1'` at Wave 2 and gossips it ONLY to Node Y
-        // BEFORE Wave 2 or Wave 4 commits!
-        let equiv_2_1 = DagBatchHeader::new_signed(
+        // Byzantine V1 creates a second signed sibling `3_1'` at Wave 1 (round 3) and gossips it
+        // ONLY to Node Y BEFORE Wave 1 or Wave 2 commits!
+        let equiv_3_1 = DagBatchHeader::new_signed(
             0,
             1,
-            2,
+            3,
             1,
             [0xEE; 32],
             10,
-            r_digests[1].clone(),
+            r_digests[2].clone(),
             &keys[1],
         );
 
-        // Ingest rounds 0..=2 on both X and Y.
-        for r in 0..=2usize {
+        // Ingest rounds 0..=3 on both X and Y.
+        for r in 0..=3usize {
             for h in &round_hdrs[r] {
                 waves_x.extend(node_x.ingest_header(h.clone(), &auth).unwrap());
                 waves_y.extend(node_y.ingest_header(h.clone(), &auth).unwrap());
             }
         }
-        // Only Node Y sees V1's equivocating sibling `2_1'`!
-        match node_y.ingest_header(equiv_2_1, &auth) {
+        // Only Node Y sees V1's equivocating sibling `3_1'`!
+        match node_y.ingest_header(equiv_3_1, &auth) {
             Err(DagError::EquivocationDetected { committed_waves, .. }) => {
                 waves_y.extend(committed_waves);
             }
             other => panic!("expected EquivocationDetected on node_y, got {other:?}"),
         }
 
-        // Ingest rounds 3..=6 on both X and Y: BOTH must commit the exact same waves & tx order!
-        for r in 3..=6usize {
+        // Ingest rounds 4..=6 on both X and Y: BOTH must commit the exact same waves & tx order!
+        for r in 4..=6usize {
             for h in &round_hdrs[r] {
                 waves_x.extend(node_x.ingest_header(h.clone(), &auth).unwrap());
                 waves_y.extend(node_y.ingest_header(h.clone(), &auth).unwrap());
@@ -2957,8 +2977,8 @@ mod tests {
             "C-07: asymmetric gossip of equivocating sibling MUST NOT diverge anchor ordering"
         );
         assert!(
-            seq_x.iter().any(|(r, _)| *r == 2),
-            "C-07: certified Wave 2 anchor must commit deterministically on both nodes"
+            seq_x.iter().any(|(r, _)| *r == 3),
+            "C-07: certified Wave 1 (round 3) anchor must commit deterministically on both nodes"
         );
 
         // C-07 Part 2: When an equivocating vertex unblocks buffered pending_headers that trigger a
@@ -3164,5 +3184,217 @@ mod tests {
         assert_eq!(committed_x[0].anchor_digest, r0_b.vertex_digest());
         assert_eq!(committed_y[0].anchor_digest, r0_b.vertex_digest());
         assert_eq!(committed_x[0].ordered_vertices, committed_y[0].ordered_vertices);
+    }
+
+    #[test]
+    fn test_c05_f1_equivocation_no_split_brain_with_3_round_wave_and_r2_cert_indirect() {
+        // Exact C-05 exploit reproduction: N = 4, f = 1, Q = 3.
+        // Byzantine V0 equivocates at round 0 (A and B) and round 1 (v0_1_A citing A, v0_1_B citing B).
+        // Round 1: V1, V2 cite A; V3 cites B. So A has 3 r1 voters (V0, V1, V2), B has 2 (V0, V3).
+        // Round 2: V1 cites {v0_1_B, v1_1, v3_1} (2 votes for B vs 1 for A);
+        //          V0, V2, V3 cite {v0_1_A, v1_1, v2_1} (3 r2 certifiers for A!).
+        // Round 3..5: V1's round-3 anchor cites {v1_2, v2_2, v3_2} and is directly committed at round 5.
+        // Node X sees v0_2 early (direct commit of A at round 0); Node Y skips v0_2 and directly commits
+        // Wave 1 (round 3). Both MUST commit Wave 0 = A first, then Wave 3 containing B (A before B)!
+        let mut auth = ValidatorAuthRegistry::new();
+        let mut keys = Vec::new();
+        for vid in 0..4u64 {
+            let k = HashOtsValidatorKey::from_seed_with_height(vid, [(vid + 140) as u8; 32], 5);
+            auth.register_public_key(k.public_key());
+            keys.push(k);
+        }
+
+        let r0_a = DagBatchHeader::new_signed(0, 0, 0, 1, [0xA0; 32], 1, vec![], &keys[0]);
+        let r0_b = DagBatchHeader::new_signed(0, 0, 0, 1, [0xB0; 32], 1, vec![], &keys[0]);
+        let r0_1 = DagBatchHeader::new_signed(0, 1, 0, 1, [0x01; 32], 1, vec![], &keys[1]);
+        let r0_2 = DagBatchHeader::new_signed(0, 2, 0, 1, [0x02; 32], 1, vec![], &keys[2]);
+        let r0_3 = DagBatchHeader::new_signed(0, 3, 0, 1, [0x03; 32], 1, vec![], &keys[3]);
+
+        let v0_1_a = DagBatchHeader::new_signed(
+            0, 0, 1, 1, [0x1A; 32], 1,
+            vec![r0_a.vertex_digest(), r0_1.vertex_digest(), r0_2.vertex_digest()],
+            &keys[0],
+        );
+        let v0_1_b = DagBatchHeader::new_signed(
+            0, 0, 1, 1, [0x1B; 32], 1,
+            vec![r0_b.vertex_digest(), r0_1.vertex_digest(), r0_3.vertex_digest()],
+            &keys[0],
+        );
+        let v1_1 = DagBatchHeader::new_signed(
+            0, 1, 1, 1, [0x11; 32], 1,
+            vec![r0_a.vertex_digest(), r0_1.vertex_digest(), r0_2.vertex_digest()],
+            &keys[1],
+        );
+        let v2_1 = DagBatchHeader::new_signed(
+            0, 2, 1, 1, [0x12; 32], 1,
+            vec![r0_a.vertex_digest(), r0_1.vertex_digest(), r0_2.vertex_digest()],
+            &keys[2],
+        );
+        let v3_1 = DagBatchHeader::new_signed(
+            0, 3, 1, 1, [0x13; 32], 1,
+            vec![r0_b.vertex_digest(), r0_2.vertex_digest(), r0_3.vertex_digest()],
+            &keys[3],
+        );
+
+        let v1_2 = DagBatchHeader::new_signed(
+            0, 1, 2, 1, [0x21; 32], 1,
+            vec![v0_1_b.vertex_digest(), v1_1.vertex_digest(), v3_1.vertex_digest()],
+            &keys[1],
+        );
+        let v2_2 = DagBatchHeader::new_signed(
+            0, 2, 2, 1, [0x22; 32], 1,
+            vec![v0_1_a.vertex_digest(), v1_1.vertex_digest(), v2_1.vertex_digest()],
+            &keys[2],
+        );
+        let v3_2 = DagBatchHeader::new_signed(
+            0, 3, 2, 1, [0x23; 32], 1,
+            vec![v0_1_a.vertex_digest(), v1_1.vertex_digest(), v2_1.vertex_digest()],
+            &keys[3],
+        );
+        let v0_2 = DagBatchHeader::new_signed(
+            0, 0, 2, 1, [0x20; 32], 1,
+            vec![v0_1_a.vertex_digest(), v1_1.vertex_digest(), v2_1.vertex_digest()],
+            &keys[0],
+        );
+
+        // Round 3..5 built from {v1_2, v2_2, v3_2} (note Node Y never receives v0_2 before Wave 3 commits!).
+        let r3: Vec<DagBatchHeader> = [1u64, 2, 3]
+            .iter()
+            .map(|&a| {
+                DagBatchHeader::new_signed(
+                    0, a, 3, 1, [(0x30 + a) as u8; 32], 1,
+                    vec![v1_2.vertex_digest(), v2_2.vertex_digest(), v3_2.vertex_digest()],
+                    &keys[a as usize],
+                )
+            })
+            .collect();
+        let d3: Vec<Digest32> = r3.iter().map(DagBatchHeader::vertex_digest).collect();
+        let r4: Vec<DagBatchHeader> = [1u64, 2, 3]
+            .iter()
+            .map(|&a| DagBatchHeader::new_signed(0, a, 4, 1, [(0x40 + a) as u8; 32], 1, d3.clone(), &keys[a as usize]))
+            .collect();
+        let d4: Vec<Digest32> = r4.iter().map(DagBatchHeader::vertex_digest).collect();
+        let r5: Vec<DagBatchHeader> = [1u64, 2, 3]
+            .iter()
+            .map(|&a| DagBatchHeader::new_signed(0, a, 5, 1, [(0x50 + a) as u8; 32], 1, d4.clone(), &keys[a as usize]))
+            .collect();
+
+        let ingest_any = |eng: &mut MysticetiDagEngine, h: DagBatchHeader, out: &mut Vec<Digest32>| {
+            match eng.ingest_header(h, &auth) {
+                Ok(ws) => {
+                    for w in ws {
+                        for v in w.ordered_vertices {
+                            out.push(v.vertex_digest());
+                        }
+                    }
+                }
+                Err(DagError::EquivocationDetected { committed_waves, .. }) => {
+                    for w in committed_waves {
+                        for v in w.ordered_vertices {
+                            out.push(v.vertex_digest());
+                        }
+                    }
+                }
+                Err(e) => panic!("unexpected DAG error: {e:?}"),
+            }
+        };
+
+        let mut node_x = MysticetiDagEngine::new(0, 1, vec![0, 1, 2, 3]).unwrap();
+        let mut node_y = MysticetiDagEngine::new(0, 1, vec![0, 1, 2, 3]).unwrap();
+        let mut order_x = Vec::new();
+        let mut order_y = Vec::new();
+
+        // Node X receives v0_2 early (direct commit of A at Wave 0), then rounds 3..5.
+        for h in [
+            r0_a.clone(), r0_b.clone(), r0_1.clone(), r0_2.clone(), r0_3.clone(),
+            v0_1_a.clone(), v0_1_b.clone(), v1_1.clone(), v2_1.clone(), v3_1.clone(),
+            v1_2.clone(), v2_2.clone(), v3_2.clone(), v0_2.clone(),
+        ]
+        .into_iter()
+        .chain(r3.clone())
+        .chain(r4.clone())
+        .chain(r5.clone())
+        {
+            ingest_any(&mut node_x, h, &mut order_x);
+        }
+
+        // Node Y does NOT receive v0_2 at all; it commits Wave 3 directly and Wave 0 indirectly!
+        for h in [
+            r0_a.clone(), r0_b.clone(), r0_1.clone(), r0_2.clone(), r0_3.clone(),
+            v0_1_a.clone(), v0_1_b.clone(), v1_1.clone(), v2_1.clone(), v3_1.clone(),
+            v1_2.clone(), v2_2.clone(), v3_2.clone(),
+        ]
+        .into_iter()
+        .chain(r3)
+        .chain(r4)
+        .chain(r5)
+        {
+            ingest_any(&mut node_y, h, &mut order_y);
+        }
+
+        let pos_a_x = order_x.iter().position(|d| *d == r0_a.vertex_digest()).expect("A committed on X");
+        let pos_b_x = order_x.iter().position(|d| *d == r0_b.vertex_digest()).expect("B committed on X");
+        let pos_a_y = order_y.iter().position(|d| *d == r0_a.vertex_digest()).expect("A committed on Y");
+        let pos_b_y = order_y.iter().position(|d| *d == r0_b.vertex_digest()).expect("B committed on Y");
+        assert!(pos_a_x < pos_b_x, "C-05: Node X must order A before B");
+        assert!(pos_a_y < pos_b_y, "C-05: Node Y must ALSO order A before B (no split-brain!)");
+        assert_eq!(order_x, order_y, "C-05: honest nodes must produce bit-identical commit order");
+    }
+
+    #[test]
+    fn test_h21_deterministic_pruning_independent_of_local_gossip() {
+        // H-21: Two honest nodes with different local uncommitted round counts MUST keep identical
+        // `min_accepted_round` driven solely by committed anchors (never gossip `by_round.len()`).
+        let mut auth = ValidatorAuthRegistry::new();
+        let mut keys = Vec::new();
+        for vid in 0..4u64 {
+            let k = HashOtsValidatorKey::from_seed_with_height(vid, [(vid + 160) as u8; 32], 9);
+            auth.register_public_key(k.public_key());
+            keys.push(k);
+        }
+        let mut node_a = MysticetiDagEngine::new(0, 1, vec![0, 1, 2, 3]).unwrap();
+        let mut node_b = MysticetiDagEngine::new(0, 1, vec![0, 1, 2, 3]).unwrap();
+
+        let mut all_rounds: Vec<Vec<DagBatchHeader>> = Vec::new();
+        let mut digests: Vec<Vec<Digest32>> = Vec::new();
+        for r in 0..=80u64 {
+            let parents = if r == 0 { Vec::new() } else { digests[(r - 1) as usize].clone() };
+            let mut hdrs = Vec::new();
+            let mut digs = Vec::new();
+            for vid in 0..4u64 {
+                let mut bd = [0u8; 32];
+                bd[0..8].copy_from_slice(&r.to_le_bytes());
+                bd[8] = vid as u8;
+                let h = DagBatchHeader::new_signed(0, vid, r, 1, bd, 1, parents.clone(), &keys[vid as usize]);
+                digs.push(h.vertex_digest());
+                hdrs.push(h);
+            }
+            digests.push(digs);
+            all_rounds.push(hdrs);
+        }
+
+        // Feed rounds 0..=71 to both nodes (committed anchor round advances past DAG_PRUNE_KEEP_ROUNDS = 64).
+        for r in 0..=71usize {
+            for h in &all_rounds[r] {
+                let _ = node_a.ingest_header(h.clone(), &auth).unwrap();
+                let _ = node_b.ingest_header(h.clone(), &auth).unwrap();
+            }
+        }
+        // Deterministically pruned purely by committed anchors!
+        assert!(
+            node_a.min_accepted_round() > 0,
+            "H-21: deterministic pruning must advance min_accepted_round once committed anchor > keep"
+        );
+        assert_eq!(node_a.min_accepted_round(), node_b.min_accepted_round());
+
+        // Now feed extra uncommitted round-72 vertices ONLY to node_a (still below next direct commit at round 74).
+        for h in &all_rounds[72] {
+            let _ = node_a.ingest_header(h.clone(), &auth).unwrap();
+        }
+        assert_eq!(
+            node_a.min_accepted_round(),
+            node_b.min_accepted_round(),
+            "H-21: uncommitted local gossip MUST NOT advance min_accepted_round differently across honest nodes"
+        );
     }
 }

@@ -3507,7 +3507,9 @@ impl FastShieldedCluster {
             [Share4; FAST_BUCKET_SIZE],
             Vec<&FastTransferRequest>,
             &mut [FastBeaverTriple],
+            usize,
         )> = Vec::new();
+        let mut rel_offset = 0usize;
         for (bucket_id, bucket_reqs) in per_bucket.into_iter().enumerate() {
             if bucket_reqs.is_empty() {
                 continue;
@@ -3516,7 +3518,8 @@ impl FastShieldedCluster {
             let (bucket_triples, rest) = triple_tail.split_at_mut(needed);
             triple_tail = rest;
             let staged_balances = self.buckets[bucket_id].balances;
-            active_jobs.push((bucket_id, staged_balances, bucket_reqs, bucket_triples));
+            active_jobs.push((bucket_id, staged_balances, bucket_reqs, bucket_triples, rel_offset));
+            rel_offset += needed;
         }
 
         let cores = std::thread::available_parallelism()
@@ -3526,58 +3529,104 @@ impl FastShieldedCluster {
         let chunk_size = active_jobs.len().div_ceil(worker_count);
 
         // 4. Execute all disjoint bucket lanes simultaneously across `worker_count` OS threads.
-        let worker_errors: Vec<Vec<(usize, usize, u64, FastEngineError)>> =
-            std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(worker_count);
-                for job_chunk in active_jobs.chunks_mut(chunk_size) {
-                    handles.push(scope.spawn(move || {
-                        let mut errs = Vec::new();
-                        for (bucket_id, staged_balances, bucket_reqs, triples_slice) in
-                            job_chunk.iter_mut()
+        //    Track exact `txs_attempted` per bucket so unexecuted post-break triples and nonces
+        //    are preserved while consumed triples and disjoint valid buckets commit cleanly (M-17).
+        struct BucketExecResult {
+            bucket_id: usize,
+            rel_offset: usize,
+            total_triples: usize,
+            consumed_triples: usize,
+            txs_attempted: usize,
+            err: Option<FastEngineError>,
+        }
+        let worker_results: Vec<Vec<BucketExecResult>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(worker_count);
+            for job_chunk in active_jobs.chunks_mut(chunk_size) {
+                handles.push(scope.spawn(move || {
+                    let mut out = Vec::with_capacity(job_chunk.len());
+                    for (bucket_id, staged_balances, bucket_reqs, triples_slice, job_offset) in
+                        job_chunk.iter_mut()
+                    {
+                        let mut attempted = 0usize;
+                        let mut bucket_err: Option<FastEngineError> = None;
+                        for (req, tx_triples) in bucket_reqs
+                            .iter()
+                            .zip(triples_slice.chunks_exact_mut(TRIPLES_PER_SHIELDED_TX))
                         {
-                            for (req, tx_triples) in bucket_reqs
-                                .iter()
-                                .zip(triples_slice.chunks_exact_mut(TRIPLES_PER_SHIELDED_TX))
-                            {
-                                if let Err(e) = execute_transfer_on_bucket_state(
-                                    staged_balances,
-                                    req,
-                                    tx_triples,
-                                ) {
-                                    errs.push((*bucket_id, req.sender_slot, req.nonce, e));
-                                    break;
-                                }
+                            attempted += 1;
+                            if let Err(e) = execute_transfer_on_bucket_state(
+                                staged_balances,
+                                req,
+                                tx_triples,
+                            ) {
+                                bucket_err = Some(e);
+                                break;
                             }
                         }
-                        errs
-                    }));
-                }
-                handles
-                    .into_iter()
-                    .map(|h| h.join().expect("shielded MPC worker thread panicked"))
-                    .collect()
-            });
-
-        // 5. Commit or abort staged balances, then unconditionally truncate consumed triples.
-        let all_errs: Vec<(usize, usize, u64, FastEngineError)> =
-            worker_errors.into_iter().flatten().collect();
-        if let Some((_, _, _, first_err)) = all_errs.first().cloned() {
-            // M-19: Restore `last_seen_nonce` for ALL innocent buckets/slots while keeping ONLY
-            // the failing transfer(s)' nonces burned against replay Beaver-triple draining!
-            self.last_seen_nonce = prev_nonces;
-            for (bad_bucket, bad_slot, bad_nonce, _) in all_errs {
-                if bad_nonce > self.last_seen_nonce[bad_bucket][bad_slot] {
-                    self.last_seen_nonce[bad_bucket][bad_slot] = bad_nonce;
-                }
+                        out.push(BucketExecResult {
+                            bucket_id: *bucket_id,
+                            rel_offset: *job_offset,
+                            total_triples: bucket_reqs.len() * TRIPLES_PER_SHIELDED_TX,
+                            consumed_triples: attempted * TRIPLES_PER_SHIELDED_TX,
+                            txs_attempted: attempted,
+                            err: bucket_err,
+                        });
+                    }
+                    out
+                }));
             }
-            for (_, mut staged, _, _) in active_jobs {
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("shielded MPC worker thread panicked"))
+                .collect()
+        });
+
+        // 5. M-17: Commit disjoint valid buckets independently (only rolling back failing buckets),
+        //    burn nonces ONLY for executed/committed requests (preventing replay Beaver drain),
+        //    and preserve all unexecuted post-break Beaver triples back into `pool.triples`!
+        let flat_results: Vec<BucketExecResult> = worker_results.into_iter().flatten().collect();
+        let first_err = flat_results.iter().find_map(|r| r.err.clone());
+
+        if let Some(err) = first_err {
+            let mut triple_ranges: Vec<(usize, usize, usize)> =
+                Vec::with_capacity(flat_results.len());
+            for (job, res) in active_jobs.into_iter().zip(flat_results.into_iter()) {
+                let (bucket_id, mut staged, bucket_reqs, _, _) = job;
+                debug_assert_eq!(bucket_id, res.bucket_id);
+                triple_ranges.push((res.rel_offset, res.consumed_triples, res.total_triples));
+                if res.err.is_none() {
+                    // Valid disjoint bucket commits independently (balances + nonces stay burned).
+                    self.buckets[bucket_id].balances = staged;
+                } else {
+                    // Failing bucket rolls back its balances, restores unexecuted post-break nonces,
+                    // and burns ONLY the nonces of requests whose Beaver triples were actually consumed.
+                    self.last_seen_nonce[bucket_id] = prev_nonces[bucket_id];
+                    for req in bucket_reqs.iter().take(res.txs_attempted) {
+                        if req.nonce > self.last_seen_nonce[bucket_id][req.sender_slot] {
+                            self.last_seen_nonce[bucket_id][req.sender_slot] = req.nonce;
+                        }
+                    }
+                }
                 zeroize_share4_slice(&mut staged);
             }
-            pool.triples.truncate(new_pool_len);
-            return Err(first_err);
+            // Compact untouched post-break triples leftward (`write_pos <= src` invariant holds
+            // strictly) and truncate ONLY the actually consumed triples!
+            let mut write_pos = new_pool_len;
+            for &(job_offset, consumed, total) in &triple_ranges {
+                let unused_start = new_pool_len + job_offset + consumed;
+                let unused_end = new_pool_len + job_offset + total;
+                for src in unused_start..unused_end {
+                    if write_pos != src {
+                        pool.triples.swap(write_pos, src);
+                    }
+                    write_pos += 1;
+                }
+            }
+            pool.triples.truncate(write_pos);
+            return Err(err);
         }
 
-        for (bucket_id, mut staged, _, _) in active_jobs {
+        for (bucket_id, mut staged, _, _, _) in active_jobs {
             self.buckets[bucket_id].balances = staged;
             zeroize_share4_slice(&mut staged);
         }
@@ -3677,11 +3726,14 @@ pub fn run_speed_benchmarks() -> SpeedBenchmarkReport {
     let batch_size = 5_000usize;
     let total_express_txs = num_batches * batch_size;
 
+    // B-04: Start `express_prep_start` BEFORE `FastExpressCluster::new(...)` so `express_prep_secs`
+    // and `express_total_tps` honestly include cluster OTP/CW link-deck & seal-key provisioning
+    // as well as batch construction, per-sender signing, and mempool gossip.
+    let express_prep_start = Instant::now();
     let initial_balances = vec![1_000_000u64; num_accounts];
     let mut express = FastExpressCluster::new(initial_balances, num_batches + 2);
 
-    // Pre-build deterministic valid signed batches with strictly monotonic page_ids per sender (timed for B-02).
-    let express_prep_start = Instant::now();
+    // Pre-build deterministic valid signed batches with strictly monotonic page_ids per sender (timed for B-02/B-04).
     let mut next_page = vec![1u64; num_accounts];
     let mut batches: Vec<Vec<CompactTx>> = Vec::with_capacity(num_batches);
     for b in 0..num_batches {
@@ -4161,7 +4213,8 @@ mod tests {
         assert_eq!(cluster.reconstruct_balance(0, 0).unwrap(), b0_s0_bal);
 
         // --------------------------------------------------------------------
-        // Adversarial Attack 4: Tampered degree-2 share in parallel batch -> full rollback
+        // Adversarial Attack 4: Tampered degree-2 share in parallel batch -> failing bucket rolls
+        // back while disjoint valid bucket commits independently (M-17: prevents replay drain!)
         // --------------------------------------------------------------------
         let mut valid_b1 = FastTransferRequest::new(1, 0, expected[1][0], 1, 5).unwrap();
         let n_b1 = next_nonce[1][0];
@@ -4176,8 +4229,9 @@ mod tests {
             cluster.execute_parallel_batch(&[valid_b1, tampered_b0], &mut pool),
             Err(FastEngineError::InconsistentShares)
         );
-        // Verify bucket 1 was NOT mutated either (atomic parallel rollback).
-        assert_eq!(cluster.reconstruct_balance(1, 0).unwrap(), expected[1][0]);
+        // M-17: Disjoint valid bucket 1 committed independently, while failing bucket 0 rolled back!
+        assert_eq!(cluster.reconstruct_balance(1, 0).unwrap(), expected[1][0] - 5);
+        assert_eq!(cluster.reconstruct_balance(1, 1).unwrap(), expected[1][1] + 5);
         assert_eq!(cluster.reconstruct_balance(0, 0).unwrap(), b0_s0_bal);
     }
 
@@ -4396,18 +4450,21 @@ mod tests {
             assert_eq!(m18_cluster.validators[v].ledger.balances[1], 10_100);
         }
 
-        // 7. M-19: FastShieldedCluster::execute_parallel_batch restores innocent buckets'
-        //    `last_seen_nonce` on rollback when another bucket fails MPC!
-        let mut m19_shielded = FastShieldedCluster::new(2).unwrap();
-        m19_shielded.mint_balance(0, 0, 10_000).unwrap();
-        m19_shielded.mint_balance(1, 0, 10_000).unwrap();
-        let mut m19_pool = FastBeaverPool::new(64 * TRIPLES_PER_SHIELDED_TX);
-        // Bucket 0: valid transfer (sender 0, balance 10_000 -> slot 1, amount 100, nonce 1).
+        // 7. M-17: `FastShieldedCluster::execute_parallel_batch` commits disjoint valid buckets
+        //    independently (blocking replay Beaver-triple drain amplification!), rolls back only
+        //    the failing bucket, and preserves unexecuted post-break triples & nonces!
+        let mut m17_shielded = FastShieldedCluster::new(2).unwrap();
+        m17_shielded.mint_balance(0, 0, 10_000).unwrap();
+        m17_shielded.mint_balance(1, 0, 10_000).unwrap();
+        m17_shielded.mint_balance(1, 2, 10_000).unwrap();
+        let mut m17_pool = FastBeaverPool::new(10 * TRIPLES_PER_SHIELDED_TX);
+        let triples_before = m17_pool.triples.len();
+        // Bucket 0: valid transfer (sender 0 -> slot 1, amount 100, nonce 1).
         let mut req_b0 = FastTransferRequest::new(0, 0, 10_000, 1, 100).unwrap();
-        m19_shielded.sign_request(&mut req_b0, 1).unwrap();
-        let mut req_b0_retry = FastTransferRequest::new(0, 0, 10_000, 1, 100).unwrap();
-        m19_shielded.sign_request(&mut req_b0_retry, 1).unwrap();
-        // Bucket 1: invalid raw zero-amount transfer (fails in-circuit MPC).
+        m17_shielded.sign_request(&mut req_b0, 1).unwrap();
+        let mut req_b0_replay = FastTransferRequest::new(0, 0, 10_000, 1, 100).unwrap();
+        m17_shielded.sign_request(&mut req_b0_replay, 1).unwrap();
+        // Bucket 1 tx 0: invalid raw zero-amount transfer (fails in-circuit MPC and breaks bucket 1).
         let mut zv = [[0u128; 4]; FAST_RANGE_BITS];
         let mut fr = [[0u128; 4]; FAST_RANGE_BITS];
         let mut sel1 = [[0u128; 4]; FAST_BUCKET_SIZE];
@@ -4419,17 +4476,41 @@ mod tests {
             sel1[k] = Lagrange3Of4::split_secret(if k == 1 { 1 } else { 0 }).unwrap();
         }
         let mut req_b1_bad = FastTransferRequest::new_raw(1, 0, zv, fr, sel1);
-        m19_shielded.sign_request(&mut req_b1_bad, 1).unwrap();
+        m17_shielded.sign_request(&mut req_b1_bad, 1).unwrap();
+        // Bucket 1 tx 1 (post-break unexecuted): valid transfer for innocent slot 2 -> slot 3.
+        let mut req_b1_post = FastTransferRequest::new(1, 2, 10_000, 3, 50).unwrap();
+        m17_shielded.sign_request(&mut req_b1_post, 1).unwrap();
+        let mut req_b1_post_retry = FastTransferRequest::new(1, 2, 10_000, 3, 50).unwrap();
+        m17_shielded.sign_request(&mut req_b1_post_retry, 1).unwrap();
         assert!(
-            m19_shielded
-                .execute_parallel_batch(&[req_b0, req_b1_bad], &mut m19_pool)
+            m17_shielded
+                .execute_parallel_batch(&[req_b0, req_b1_bad, req_b1_post], &mut m17_pool)
                 .is_err()
         );
-        // Innocent bucket 0's signed nonce 1 MUST NOT be burned by bucket 1's failure!
-        m19_shielded
-            .execute_single_transfer(&req_b0_retry, &mut m19_pool)
-            .expect("M-19: innocent bucket 0 nonce 1 must be restored on batch rollback");
-        assert_eq!(m19_shielded.reconstruct_balance(0, 0).unwrap(), 9_900);
-        assert_eq!(m19_shielded.reconstruct_balance(0, 1).unwrap(), 100);
+        // Exactly 2 requests executed (`req_b0` + `req_b1_bad`); post-break `req_b1_post` triples MUST remain intact!
+        assert_eq!(
+            triples_before - m17_pool.triples.len(),
+            2 * TRIPLES_PER_SHIELDED_TX,
+            "M-17: unexecuted post-break Beaver triples must NOT be truncated"
+        );
+        // Valid disjoint bucket 0 committed immediately; replaying `req_b0_replay` MUST fail with 0 triple burn!
+        assert_eq!(m17_shielded.reconstruct_balance(0, 0).unwrap(), 9_900);
+        assert_eq!(m17_shielded.reconstruct_balance(0, 1).unwrap(), 100);
+        let triples_before_replay = m17_pool.triples.len();
+        assert!(
+            m17_shielded
+                .execute_single_transfer(&req_b0_replay, &mut m17_pool)
+                .is_err(),
+            "M-17: committed disjoint bucket nonce must NOT be replayable for Beaver drain"
+        );
+        assert_eq!(m17_pool.triples.len(), triples_before_replay);
+        // Failing bucket 1 rolled back, AND unexecuted post-break slot 2 nonce 1 was restored so it succeeds cleanly!
+        assert_eq!(m17_shielded.reconstruct_balance(1, 0).unwrap(), 10_000);
+        assert_eq!(m17_shielded.reconstruct_balance(1, 2).unwrap(), 10_000);
+        m17_shielded
+            .execute_single_transfer(&req_b1_post_retry, &mut m17_pool)
+            .expect("M-17: unexecuted post-break transfer nonce & preserved triples must succeed cleanly");
+        assert_eq!(m17_shielded.reconstruct_balance(1, 2).unwrap(), 9_950);
+        assert_eq!(m17_shielded.reconstruct_balance(1, 3).unwrap(), 50);
     }
 }
