@@ -1,0 +1,7 @@
+[package]
+name = "vernam-rdtsc"
+version = "0.1.0"
+edition = "2024"
+description = "Isolated no_std leaf crate for hardware cycle counter and RDSEED entropy reads"
+
+[dependencies]

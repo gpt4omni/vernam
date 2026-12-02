@@ -2,7 +2,11 @@
 name = "vernam-kernel"
 version = "1.0.0"
 edition = "2024"
-description = "Minimal formally-verifiable no_std, forbid(unsafe_code) information-theoretic cryptographic kernel for Vernam (VRNM)"
+description = "Ring 2 private no_std + alloc forbid(unsafe_code) microkernel state machine for Vernam Nest"
+
+[dependencies]
+vernam-mem = { path = "../vernam-mem" }
+vernam-primitives = { path = "../vernam-primitives" }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

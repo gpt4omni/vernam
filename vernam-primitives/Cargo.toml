@@ -1,0 +1,11 @@
+[package]
+name = "vernam-primitives"
+version = "0.1.0"
+edition = "2024"
+description = "Ring 0 no_std forbid(unsafe_code) cryptographic primitives, linear tokens, and domain types for Vernam Nest"
+
+[dependencies]
+vernam-mem = { path = "../vernam-mem" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

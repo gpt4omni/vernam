@@ -5,6 +5,34 @@ version = 4
 [[package]]
 name = "vernam-kernel"
 version = "1.0.0"
+dependencies = [
+ "vernam-mem",
+ "vernam-primitives",
+]
+
+[[package]]
+name = "vernam-mem"
+version = "0.1.0"
+
+[[package]]
+name = "vernam-persist"
+version = "0.1.0"
+dependencies = [
+ "vernam-kernel",
+ "vernam-mem",
+ "vernam-primitives",
+]
+
+[[package]]
+name = "vernam-primitives"
+version = "0.1.0"
+dependencies = [
+ "vernam-mem",
+]
+
+[[package]]
+name = "vernam-rdtsc"
+version = "0.1.0"
 
 [[package]]
 name = "vernam-rs"
@@ -12,3 +40,7 @@ version = "4.7.0"
 dependencies = [
  "vernam-kernel",
 ]
+
+[[package]]
+name = "vernam-simd"
+version = "0.1.0"

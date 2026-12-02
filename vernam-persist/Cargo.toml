@@ -1,0 +1,10 @@
+[package]
+name = "vernam-persist"
+version = "0.1.0"
+edition = "2024"
+description = "Ring 2 sealed atomic persistence facade, DurableKernel, and fsync-gated OtsWalStore for Vernam Nest"
+
+[dependencies]
+vernam-kernel = { path = "../vernam-kernel" }
+vernam-mem = { path = "../vernam-mem" }
+vernam-primitives = { path = "../vernam-primitives" }

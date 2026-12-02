@@ -1,0 +1,7 @@
+[package]
+name = "vernam-simd"
+version = "0.1.0"
+edition = "2024"
+description = "Isolated no_std pure fixed-size 8-wide AVX-512IFMA and scalar F_(2^127-1) SIMD leaf crate"
+
+[dependencies]

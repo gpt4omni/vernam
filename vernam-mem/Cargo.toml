@@ -1,0 +1,7 @@
+[package]
+name = "vernam-mem"
+version = "0.1.0"
+edition = "2024"
+description = "Audited no_std leaf crate for volatile memory zeroization and constant-time barriers"
+
+[dependencies]

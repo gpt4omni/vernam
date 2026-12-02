@@ -1,5 +1,13 @@
 [workspace]
-members = [".", "vernam-kernel"]
+members = [
+    ".",
+    "vernam-mem",
+    "vernam-rdtsc",
+    "vernam-simd",
+    "vernam-primitives",
+    "vernam-kernel",
+    "vernam-persist",
+]
 
 [package]
 name = "vernam-rs"
