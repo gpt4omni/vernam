@@ -153,6 +153,23 @@ pub fn fill_os_random(buf: &mut [u8]) {
     f.read_exact(buf).expect("failed to read from /dev/urandom");
 }
 
+/// Fill buffer using the best available physical QRNG (`/dev/hwrng` or `VRNM_QRNG_DEVICE` gated
+/// by NIST SP 800-90B continuous health tests and XOR-mixed with OS CSPRNG), cleanly falling back
+/// to [`fill_os_random`] when no hardware entropy device is present.
+///
+/// Recommended for offline key generation (`OtsSecretSeed`, `UssSigningSlot`) where startup
+/// hardware probing cost is negligible.
+pub fn fill_best_entropy(buf: &mut [u8]) {
+    use crate::qkd::EntropySource;
+    if buf.is_empty() {
+        return;
+    }
+    let mut src = crate::hw_entropy::discover_best_entropy_source();
+    if src.fill_random(buf).is_err() {
+        fill_os_random(buf);
+    }
+}
+
 /// Uniform random element in [0, PRIME_P) using rejection sampling (zero modulo bias).
 pub fn random_field_elem() -> u128 {
     let mut bytes = [0u8; 16];

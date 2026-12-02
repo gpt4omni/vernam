@@ -1,0 +1,1092 @@
+//! Crash-Safe Burn-Before-Sign Monotonic WAL Keystore (`OtsKeystoreWal`) for Vernam (`VRNM`).
+//!
+//! Zero external crates, zero `unsafe` code.
+//!
+//! # Two-Time-Signature Prevention Guarantees
+//! Reusing a single WOTS+ leaf across two **distinct** messages leaks intermediate hash chain
+//! preimages. `OtsKeystoreWal` enforces 5 interlocking crash-safety barriers:
+//! 1. **Exclusive Process Lock (`.ots.lock`)**: Atomic `OpenOptions::create_new(true)` prevents
+//!    two concurrent CLI processes from ever racing on the same leaf index.
+//! 2. **Burn-Before-Sign WAL (`ots_state.wal`, mode `0600`)**: Every signature appends a
+//!    MAC-authenticated `[0xD1 | leaf_index | !leaf_index | seq | tx_hash | record_mac]` record
+//!    and calls `File::sync_all()` (`fsync`) **STRICTLY BEFORE** computing any WOTS+ chain!
+//! 3. **Fail-Closed WAL Integrity**: Missing WAL for an existing keystore or any mid-WAL tampering
+//!    fails closed (`OtsError::CorruptKeystore`); only incomplete torn trailing EOF bytes are
+//!    truncated cleanly on crash recovery.
+//! 4. **Backup-Restore Fast-Forward Guard**: When an online watch-only node supplies the on-chain
+//!    `min_unused_leaf` high-water mark, `OtsKeystoreWal` automatically fast-forwards and `fsync`s
+//!    its WAL to `max(local_next, min_unused_leaf)` BEFORE signing — preventing accidental leaf
+//!    reuse after restoring an older wallet backup!
+//! 5. **Idempotent Crash-Retry Safety**: If a crash occurred immediately after WAL `fsync` and
+//!    before emitting the signed transaction, re-signing the **exact identical `tx_hash`** re-derives
+//!    the bit-identical deterministic signature (zero extra preimages revealed), whereas ANY
+//!    different `tx_hash` strictly burns the next unused leaf.
+//!
+//! Optional at-rest encryption protects `(sk_seed, sk_prf)` using a pure-Rust iterated `SHA3-256`
+//! KDF + `SHAKE256` stream cipher + `SHA3-256` encrypt-then-MAC tag.
+
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+use crate::address::{Network, VernamAddress};
+use crate::field::zeroize_slice;
+use crate::hw_entropy::discover_best_entropy_source;
+use crate::keccak::{Sha3_256, ct_eq_32, shake256};
+use crate::ots_sig::{
+    AuthTier, OtsError, OtsMerkleTree, OtsPublicKey, OtsSecretSeed, OtsSignature, SignedTx,
+    TxAuthProof, TxDomain, UnsignedTx, VernamSigner,
+};
+use crate::qkd::EntropySource;
+use crate::uss_it::UssWalBook;
+
+const KEYSTORE_FILENAME: &str = "ots_keystore.bin";
+const WAL_FILENAME: &str = "ots_state.wal";
+const CACHE_FILENAME: &str = "ots_tree.cache";
+const LOCK_FILENAME: &str = ".ots.lock";
+
+const KEYSTORE_MAGIC: &[u8; 8] = b"VRNMOTS1";
+const KEYSTORE_VERSION: u32 = 1;
+const FLAG_ENCRYPTED: u32 = 0x0000_0001;
+const KEYSTORE_LEN: usize = 8 + 4 + 4 + 4 + 1 + 1 + 2 + 32 + 32 + 32 + 64 + 32; // 216 bytes
+
+const WAL_MAGIC: &[u8; 8] = b"VRNMOW01";
+const WAL_HEADER_LEN: u64 = 8;
+const WAL_OP_SIGN_BURN: u8 = 0xD1;
+const WAL_OP_FAST_FORWARD: u8 = 0xD2;
+const WAL_RECORD_LEN: usize = 1 + 4 + 4 + 4 + 32 + 32; // 77 bytes
+
+/// Default iterated `SHA3-256` KDF rounds for passphrase-protected keystores (~25 ms in release).
+pub const DEFAULT_KDF_ROUNDS: u32 = 50_000;
+
+/// Public watch-only export emitted during offline keygen (holds ZERO spend secrets!).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchOnlyExport {
+    pub network: Network,
+    pub address: VernamAddress,
+    pub pubkey: OtsPublicKey,
+    /// Optional domain-isolated view key for watch-only shielded scanning (never grants spend rights).
+    pub view_key: Option<[u8; 32]>,
+    pub total_leaves: u32,
+}
+
+struct OtsLockGuard {
+    path: PathBuf,
+}
+
+impl OtsLockGuard {
+    fn acquire(dir: &Path) -> Result<Self, OtsError> {
+        fs::create_dir_all(dir)?;
+        #[cfg(unix)]
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        let path = dir.join(LOCK_FILENAME);
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let mut f = opts.open(&path).map_err(|e| {
+            if e.kind() == io::ErrorKind::AlreadyExists {
+                OtsError::LockContention(format!(
+                    "keystore lock {} is already held by another process",
+                    path.display()
+                ))
+            } else {
+                OtsError::Io(e)
+            }
+        })?;
+        let _ = writeln!(f, "pid={}", std::process::id());
+        let _ = f.sync_all();
+        Ok(Self { path })
+    }
+}
+
+impl Drop for OtsLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Crash-safe air-gapped OTS Merkle Tree keystore with monotonic burn-before-sign WAL.
+pub struct OtsKeystoreWal {
+    dir: PathBuf,
+    _lock: OtsLockGuard,
+    network: Network,
+    seed: OtsSecretSeed,
+    tree: OtsMerkleTree,
+    wal_mac_key: [u8; 32],
+    wal_file: File,
+    next_leaf_index: u32,
+    next_wal_seq: u32,
+    /// Most recently committed `(leaf_index, tx_hash)` for idempotent crash-retry safety.
+    last_signed: Option<(u32, [u8; 32])>,
+}
+
+impl OtsKeystoreWal {
+    /// Create a brand-new `OtsKeystoreWal` **100% offline** using hardware QRNG / OS entropy.
+    pub fn create_offline(
+        dir: impl AsRef<Path>,
+        network: Network,
+        tree_height: u8,
+        passphrase: Option<&[u8]>,
+    ) -> Result<Self, OtsError> {
+        let seed = OtsSecretSeed::generate_offline();
+        Self::create_from_seed_with_kdf(dir, seed, network, tree_height, passphrase, DEFAULT_KDF_ROUNDS)
+    }
+
+    /// Deterministically create/recover an `OtsKeystoreWal` offline from a 32-byte recovery seed.
+    pub fn from_master_seed_offline(
+        dir: impl AsRef<Path>,
+        master_seed: &[u8; 32],
+        network: Network,
+        tree_height: u8,
+        passphrase: Option<&[u8]>,
+    ) -> Result<Self, OtsError> {
+        let seed = OtsSecretSeed::from_master_seed(master_seed);
+        Self::create_from_seed_with_kdf(dir, seed, network, tree_height, passphrase, DEFAULT_KDF_ROUNDS)
+    }
+
+    /// Create a keystore from an explicit [`OtsSecretSeed`] and configurable KDF iteration count.
+    pub fn create_from_seed_with_kdf(
+        dir: impl AsRef<Path>,
+        seed: OtsSecretSeed,
+        network: Network,
+        tree_height: u8,
+        passphrase: Option<&[u8]>,
+        kdf_rounds: u32,
+    ) -> Result<Self, OtsError> {
+        let dir = dir.as_ref().to_path_buf();
+        let lock = OtsLockGuard::acquire(&dir)?;
+
+        let pub_seed = seed.derive_pub_seed();
+        let tree = OtsMerkleTree::from_seed(&seed, pub_seed, tree_height)?;
+        let pk = tree.public_key();
+
+        let mut salt = [0u8; 32];
+        let mut entropy = discover_best_entropy_source();
+        if entropy.fill_random(&mut salt).is_err() {
+            crate::field::fill_os_random(&mut salt);
+        }
+
+        let ks_bytes = encode_keystore_file(&seed, &pk, network, &salt, passphrase, kdf_rounds);
+        write_atomic_owner_file(&dir.join(KEYSTORE_FILENAME), &ks_bytes)?;
+
+        // Initialize companion append-only WAL file (`0600`) with magic header + fsync.
+        let wal_path = dir.join(WAL_FILENAME);
+        let mut wal_file = open_owner_rw(&wal_path, true)?;
+        wal_file.write_all(WAL_MAGIC)?;
+        wal_file.sync_all()?;
+        sync_dir(&dir)?;
+
+        // Persist public Merkle tree cache so subsequent opens/signs are instant (< 1 ms).
+        let cache_bytes = tree.to_cache_bytes();
+        let _ = write_atomic_owner_file(&dir.join(CACHE_FILENAME), &cache_bytes);
+
+        let wal_mac_key = derive_wal_mac_key(&seed);
+
+        Ok(Self {
+            dir,
+            _lock: lock,
+            network,
+            seed,
+            tree,
+            wal_mac_key,
+            wal_file,
+            next_leaf_index: 0,
+            next_wal_seq: 0,
+            last_signed: None,
+        })
+    }
+
+    /// Open and crash-recover an existing `OtsKeystoreWal`, authenticating the keystore MAC,
+    /// replaying & verifying every WAL record, truncating only torn EOF bytes, and failing closed
+    /// on missing WAL or mid-WAL tampering.
+    pub fn open(dir: impl AsRef<Path>, passphrase: Option<&[u8]>) -> Result<Self, OtsError> {
+        let dir = dir.as_ref().to_path_buf();
+        let lock = OtsLockGuard::acquire(&dir)?;
+
+        let ks_path = dir.join(KEYSTORE_FILENAME);
+        let mut ks_raw = fs::read(&ks_path)?;
+        let decoded = decode_keystore_file(&ks_raw, passphrase);
+        zeroize_slice(&mut ks_raw);
+        let (seed, pk, network) = decoded?;
+
+        // Companion WAL MUST exist for an existing keystore (missing WAL risks leaf reuse!).
+        let wal_path = dir.join(WAL_FILENAME);
+        if !wal_path.exists() {
+            return Err(OtsError::CorruptKeystore(
+                "ots_state.wal missing for existing keystore (refusing to risk leaf reuse)".into(),
+            ));
+        }
+
+        let wal_mac_key = derive_wal_mac_key(&seed);
+        let mut wal_file = open_owner_rw(&wal_path, false)?;
+        let wal_len = wal_file.metadata()?.len();
+        if wal_len < WAL_HEADER_LEN {
+            return Err(OtsError::CorruptKeystore("ots_state.wal shorter than magic header".into()));
+        }
+        let mut wal_hdr = [0u8; WAL_HEADER_LEN as usize];
+        wal_file.seek(SeekFrom::Start(0))?;
+        wal_file.read_exact(&mut wal_hdr)?;
+        if &wal_hdr != WAL_MAGIC {
+            return Err(OtsError::CorruptKeystore("invalid ots_state.wal magic".into()));
+        }
+
+        let wal_body = wal_len - WAL_HEADER_LEN;
+        let num_recs = wal_body / WAL_RECORD_LEN as u64;
+        let has_partial_tail = wal_body % (WAL_RECORD_LEN as u64) != 0;
+        let mut valid_end = WAL_HEADER_LEN;
+        let mut rec_buf = [0u8; WAL_RECORD_LEN];
+
+        let mut next_leaf_index: u32 = 0;
+        let mut next_wal_seq: u32 = 0;
+        let mut last_signed: Option<(u32, [u8; 32])> = None;
+
+        for i in 0..num_recs {
+            wal_file.read_exact(&mut rec_buf)?;
+            let parsed = parse_and_verify_wal_record(&rec_buf, &wal_mac_key, next_wal_seq);
+            match parsed {
+                Ok((op, leaf_idx, tx_hash)) => {
+                    if leaf_idx >= pk.max_signatures() {
+                        return Err(OtsError::CorruptKeystore(format!(
+                            "WAL leaf_index {leaf_idx} exceeds tree capacity {}",
+                            pk.max_signatures()
+                        )));
+                    }
+                    let advanced = leaf_idx.saturating_add(1);
+                    if advanced > next_leaf_index {
+                        next_leaf_index = advanced;
+                    }
+                    if op == WAL_OP_SIGN_BURN {
+                        last_signed = Some((leaf_idx, tx_hash));
+                    } else {
+                        last_signed = None;
+                    }
+                    next_wal_seq = next_wal_seq.saturating_add(1);
+                    valid_end = WAL_HEADER_LEN + (i + 1) * WAL_RECORD_LEN as u64;
+                }
+                Err(_) if i + 1 == num_recs && !has_partial_tail => {
+                    // Only tolerate an interrupted torn write at the very last record.
+                    break;
+                }
+                Err(msg) => {
+                    return Err(OtsError::CorruptKeystore(format!(
+                        "corrupt mid-WAL record #{i}: {msg}"
+                    )));
+                }
+            }
+        }
+
+        if valid_end != wal_len {
+            wal_file.set_len(valid_end)?;
+            wal_file.sync_all()?;
+        }
+
+        // Load public Merkle tree cache if valid, else deterministically rebuild from `seed`.
+        let cache_path = dir.join(CACHE_FILENAME);
+        let tree = match fs::read(&cache_path)
+            .ok()
+            .and_then(|b| OtsMerkleTree::from_cache_bytes(&b).ok())
+        {
+            Some(t) if t.public_key() == pk => t,
+            _ => {
+                let rebuilt = OtsMerkleTree::from_seed(&seed, pk.pub_seed, pk.tree_height)?;
+                if rebuilt.public_key() != pk {
+                    return Err(OtsError::CorruptKeystore(
+                        "rebuilt Merkle root does not match keystore public key".into(),
+                    ));
+                }
+                let _ = write_atomic_owner_file(&cache_path, &rebuilt.to_cache_bytes());
+                rebuilt
+            }
+        };
+
+        Ok(Self {
+            dir,
+            _lock: lock,
+            network,
+            seed,
+            tree,
+            wal_mac_key,
+            wal_file,
+            next_leaf_index,
+            next_wal_seq,
+            last_signed,
+        })
+    }
+
+    /// Keystore directory path.
+    #[inline]
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Configured network (`Mainnet` or `Testnet`).
+    #[inline]
+    pub fn network(&self) -> Network {
+        self.network
+    }
+
+    /// 66-byte public key of this Merkle tree.
+    #[inline]
+    pub fn public_key(&self) -> OtsPublicKey {
+        self.tree.public_key()
+    }
+
+    /// Deterministic offline [`VernamAddress`] (`vrnm1...` / `tvrnm1...`).
+    #[inline]
+    pub fn address(&self) -> VernamAddress {
+        self.tree.address()
+    }
+
+    /// Domain-isolated 32-byte view key (grants watch-only scanning only; zero spend authority).
+    #[inline]
+    pub fn view_key(&self) -> [u8; 32] {
+        self.seed.view_key()
+    }
+
+    /// Next unburned one-time leaf index.
+    #[inline]
+    pub fn next_leaf_index(&self) -> u32 {
+        self.next_leaf_index
+    }
+
+    /// Number of unused one-time signatures remaining in this Merkle tree.
+    #[inline]
+    pub fn remaining_signatures(&self) -> u32 {
+        self.tree
+            .public_key()
+            .max_signatures()
+            .saturating_sub(self.next_leaf_index)
+    }
+
+    /// Export safe watch-only public metadata (contains ZERO spend keys!).
+    pub fn export_watch_only(&self, include_view_key: bool) -> WatchOnlyExport {
+        WatchOnlyExport {
+            network: self.network,
+            address: self.address(),
+            pubkey: self.public_key(),
+            view_key: if include_view_key {
+                Some(self.view_key())
+            } else {
+                None
+            },
+            total_leaves: self.public_key().max_signatures(),
+        }
+    }
+
+    /// Backup-restore guard: durably advance the monotonic WAL high-water mark to at least
+    /// `min_unused_leaf` (`fsync`ed) so restored backups never reuse leaves already spent on-chain.
+    pub fn fast_forward_to(&mut self, min_unused_leaf: u32) -> Result<(), OtsError> {
+        if min_unused_leaf <= self.next_leaf_index {
+            return Ok(());
+        }
+        let max_leaves = self.tree.public_key().max_signatures();
+        if min_unused_leaf > max_leaves {
+            return Err(OtsError::TreeExhausted);
+        }
+        let target_burned = min_unused_leaf - 1;
+        self.append_wal_record_fsync(WAL_OP_FAST_FORWARD, target_burned, [0u8; 32])?;
+        self.next_leaf_index = min_unused_leaf;
+        self.last_signed = None;
+        Ok(())
+    }
+
+    /// Crash-safe burn-before-sign for an [`UnsignedTx`] (`AuthTier::OtsHash`).
+    ///
+    /// - Fast-forwards WAL if `min_onchain_leaf > self.next_leaf_index`.
+    /// - Re-emits the bit-identical deterministic signature on crash-retry of the exact same `tx_hash`.
+    /// - Otherwise `fsync`s the WAL burn record BEFORE computing any WOTS+ chain!
+    pub fn sign_tx_crash_safe(
+        &mut self,
+        tx: &UnsignedTx,
+        min_onchain_leaf: Option<u32>,
+    ) -> Result<SignedTx, OtsError> {
+        if tx.sender != self.address() {
+            return Err(OtsError::AddressMismatch);
+        }
+        if let Some(min_leaf) = min_onchain_leaf {
+            self.fast_forward_to(min_leaf)?;
+        }
+
+        let tx_hash = tx.tx_hash();
+        let msg = tx.canonical_signing_bytes();
+
+        // Idempotent crash-retry: if the immediately preceding WAL burn was for this EXACT tx_hash,
+        // re-deriving with deterministic `sig_rand` produces the bit-identical signature (0 bits leaked!).
+        let leaf_index = if let Some((prev_leaf, prev_hash)) = self.last_signed
+            && ct_eq_32(&prev_hash, &tx_hash)
+        {
+            prev_leaf
+        } else {
+            let max_leaves = self.tree.public_key().max_signatures();
+            if self.next_leaf_index >= max_leaves {
+                return Err(OtsError::TreeExhausted);
+            }
+            let leaf = self.next_leaf_index;
+            // DURABILITY FIRST: fsync WAL burn record BEFORE computing any WOTS+ chain!
+            self.append_wal_record_fsync(WAL_OP_SIGN_BURN, leaf, tx_hash)?;
+            self.next_leaf_index = leaf.saturating_add(1);
+            self.last_signed = Some((leaf, tx_hash));
+            leaf
+        };
+
+        let sig = self
+            .tree
+            .sign_leaf_raw(&self.seed, leaf_index, tx.domain, tx.chain_id, &msg)?;
+
+        Ok(SignedTx {
+            tx: tx.clone(),
+            auth: TxAuthProof::OtsHash {
+                sender_pubkey: self.public_key(),
+                sig,
+            },
+        })
+    }
+
+    /// Crash-safe burn-before-sign for an `AuthTier::HybridDual` transaction combining BOTH:
+    /// 1. Pure-IT (`P = NP`-proof) `ItUss` polynomial signature from `uss_book` (WAL-burned + wiped), AND
+    /// 2. Minicrypt PQ `OtsHash` WOTS+ Merkle signature from `self` (WAL-burned).
+    pub fn sign_hybrid_tx_crash_safe(
+        &mut self,
+        tx: &UnsignedTx,
+        uss_book: &mut UssWalBook,
+        min_onchain_leaf: Option<u32>,
+    ) -> Result<SignedTx, OtsError> {
+        if tx.sender != self.address() {
+            return Err(OtsError::AddressMismatch);
+        }
+        if let Some(min_leaf) = min_onchain_leaf {
+            self.fast_forward_to(min_leaf)?;
+        }
+        let max_leaves = self.tree.public_key().max_signatures();
+        if self.next_leaf_index >= max_leaves {
+            return Err(OtsError::TreeExhausted);
+        }
+        let Some(uss_slot_id) = uss_book.peek_next_slot_id() else {
+            return Err(OtsError::Uss(crate::uss_it::UssError::SlotsExhausted));
+        };
+
+        // Step 1: Burn Pure-IT USS slot (WAL fsync + disk zero-wipe) and compute UssSignature.
+        let uss_limbs = tx.to_uss_limbs(uss_slot_id);
+        let uss_sig = uss_book.sign_slot_crash_safe(uss_slot_id, &uss_limbs)?;
+
+        // Step 2: Burn OTS leaf (WAL fsync) and compute WOTS+ Merkle signature.
+        let tx_hash = tx.tx_hash();
+        let leaf = self.next_leaf_index;
+        self.append_wal_record_fsync(WAL_OP_SIGN_BURN, leaf, tx_hash)?;
+        self.next_leaf_index = leaf.saturating_add(1);
+        self.last_signed = Some((leaf, tx_hash));
+
+        let ots_sig = self.tree.sign_leaf_raw(
+            &self.seed,
+            leaf,
+            tx.domain,
+            tx.chain_id,
+            &tx.canonical_signing_bytes(),
+        )?;
+
+        Ok(SignedTx {
+            tx: tx.clone(),
+            auth: TxAuthProof::HybridDual {
+                uss_sig,
+                sender_pubkey: self.public_key(),
+                ots_sig,
+            },
+        })
+    }
+
+    /// Crash-safe burn-before-sign for an arbitrary domain-separated protocol message (e.g., BFT
+    /// validator header/vote or PoP commitment under `TxDomain::ValidatorConsensus` / `PopCommitment`).
+    pub fn sign_message_crash_safe(
+        &mut self,
+        domain: TxDomain,
+        chain_id: u64,
+        msg: &[u8],
+    ) -> Result<OtsSignature, OtsError> {
+        let max_leaves = self.tree.public_key().max_signatures();
+        if self.next_leaf_index >= max_leaves {
+            return Err(OtsError::TreeExhausted);
+        }
+        let mut h = Sha3_256::new();
+        h.update(b"VRNM_MSG_BURN_V1");
+        h.update(&[domain.to_u8()]);
+        h.update(&chain_id.to_be_bytes());
+        h.update(msg);
+        let msg_hash = h.finalize();
+
+        let leaf = self.next_leaf_index;
+        self.append_wal_record_fsync(WAL_OP_SIGN_BURN, leaf, msg_hash)?;
+        self.next_leaf_index = leaf.saturating_add(1);
+        self.last_signed = None;
+
+        self.tree
+            .sign_leaf_raw(&self.seed, leaf, domain, chain_id, msg)
+    }
+
+    fn append_wal_record_fsync(
+        &mut self,
+        op: u8,
+        leaf_index: u32,
+        tx_hash: [u8; 32],
+    ) -> Result<(), OtsError> {
+        let seq = self.next_wal_seq;
+        let rec = encode_wal_record(op, leaf_index, seq, &tx_hash, &self.wal_mac_key);
+        self.wal_file.seek(SeekFrom::End(0))?;
+        self.wal_file.write_all(&rec)?;
+        self.wal_file.sync_all()?;
+        self.next_wal_seq = seq.saturating_add(1);
+        Ok(())
+    }
+}
+
+impl VernamSigner for OtsKeystoreWal {
+    fn auth_tier(&self) -> AuthTier {
+        AuthTier::OtsHash
+    }
+
+    fn address(&self) -> VernamAddress {
+        self.address()
+    }
+
+    fn remaining_signatures(&self) -> u32 {
+        self.remaining_signatures()
+    }
+
+    fn sign_tx(
+        &mut self,
+        tx: &UnsignedTx,
+        min_onchain_leaf: Option<u32>,
+    ) -> Result<SignedTx, OtsError> {
+        self.sign_tx_crash_safe(tx, min_onchain_leaf)
+    }
+}
+
+impl Drop for OtsKeystoreWal {
+    fn drop(&mut self) {
+        zeroize_slice(&mut self.wal_mac_key);
+    }
+}
+
+impl fmt::Debug for OtsKeystoreWal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OtsKeystoreWal")
+            .field("dir", &self.dir)
+            .field("network", &self.network)
+            .field("address", &self.address())
+            .field("next_leaf_index", &self.next_leaf_index)
+            .field("remaining_signatures", &self.remaining_signatures())
+            .field("seed", &"[REDACTED]")
+            .finish()
+    }
+}
+
+// ============================================================================
+// Pure-Rust Keystore KDF, Stream Encryption, & WAL MAC Helpers
+// ============================================================================
+
+fn derive_wal_mac_key(seed: &OtsSecretSeed) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(b"VRNM_OTS_WAL_MAC_KEY_V1");
+    h.update(seed.sk_seed());
+    h.update(seed.sk_prf());
+    h.finalize()
+}
+
+fn derive_keystore_keys(
+    passphrase: Option<&[u8]>,
+    salt: &[u8; 32],
+    kdf_rounds: u32,
+) -> ([u8; 32], [u8; 32]) {
+    let rounds = kdf_rounds.max(1);
+    let mut state = {
+        let mut h = Sha3_256::new();
+        h.update(b"VRNM_KS_KDF_V1");
+        h.update(salt);
+        if let Some(pw) = passphrase {
+            h.update(&[1u8]);
+            h.update(pw);
+        } else {
+            h.update(&[0u8]);
+        }
+        h.finalize()
+    };
+    if passphrase.is_some() {
+        for r in 0..rounds {
+            let mut h = Sha3_256::new();
+            h.update(&state);
+            h.update(salt);
+            h.update(&r.to_be_bytes());
+            state = h.finalize();
+        }
+    }
+    let mut enc_h = Sha3_256::new();
+    enc_h.update(b"VRNM_KS_ENC_V1");
+    enc_h.update(&state);
+    let enc_key = enc_h.finalize();
+
+    let mut mac_h = Sha3_256::new();
+    mac_h.update(b"VRNM_KS_MAC_V1");
+    mac_h.update(&state);
+    let mac_key = mac_h.finalize();
+
+    zeroize_slice(&mut state);
+    (enc_key, mac_key)
+}
+
+fn encode_keystore_file(
+    seed: &OtsSecretSeed,
+    pk: &OtsPublicKey,
+    network: Network,
+    salt: &[u8; 32],
+    passphrase: Option<&[u8]>,
+    kdf_rounds: u32,
+) -> [u8; KEYSTORE_LEN] {
+    let flags = if passphrase.is_some() { FLAG_ENCRYPTED } else { 0 };
+    let rounds = if passphrase.is_some() { kdf_rounds.max(1) } else { 0 };
+    let (mut enc_key, mut mac_key) = derive_keystore_keys(passphrase, salt, rounds);
+
+    let mut payload = [0u8; 64];
+    payload[..32].copy_from_slice(seed.sk_seed());
+    payload[32..].copy_from_slice(seed.sk_prf());
+
+    if passphrase.is_some() {
+        let mut ks_input = [0u8; 17 + 32 + 32];
+        ks_input[..17].copy_from_slice(b"VRNM_KS_STREAM_V1");
+        ks_input[17..49].copy_from_slice(&enc_key);
+        ks_input[49..81].copy_from_slice(salt);
+        let mut mask = [0u8; 64];
+        shake256(&ks_input, &mut mask);
+        for (p, &m) in payload.iter_mut().zip(mask.iter()) {
+            *p ^= m;
+        }
+        zeroize_slice(&mut ks_input);
+        zeroize_slice(&mut mask);
+    }
+
+    let mut out = [0u8; KEYSTORE_LEN];
+    out[0..8].copy_from_slice(KEYSTORE_MAGIC);
+    out[8..12].copy_from_slice(&KEYSTORE_VERSION.to_be_bytes());
+    out[12..16].copy_from_slice(&flags.to_be_bytes());
+    out[16..20].copy_from_slice(&rounds.to_be_bytes());
+    out[20] = network.to_u8();
+    out[21] = pk.tree_height;
+    out[24..56].copy_from_slice(salt);
+    out[56..88].copy_from_slice(&pk.pub_seed);
+    out[88..120].copy_from_slice(&pk.root);
+    out[120..184].copy_from_slice(&payload);
+
+    let mut mac_h = Sha3_256::new();
+    mac_h.update(b"VRNM_KS_TAG_V1");
+    mac_h.update(&mac_key);
+    mac_h.update(&out[..184]);
+    let mac = mac_h.finalize();
+    out[184..216].copy_from_slice(&mac);
+
+    zeroize_slice(&mut payload);
+    zeroize_slice(&mut enc_key);
+    zeroize_slice(&mut mac_key);
+    out
+}
+
+fn decode_keystore_file(
+    raw: &[u8],
+    passphrase: Option<&[u8]>,
+) -> Result<(OtsSecretSeed, OtsPublicKey, Network), OtsError> {
+    if raw.len() != KEYSTORE_LEN || &raw[0..8] != KEYSTORE_MAGIC {
+        return Err(OtsError::CorruptKeystore("invalid ots_keystore.bin header or length".into()));
+    }
+    let ver = u32::from_be_bytes(raw[8..12].try_into().unwrap());
+    if ver != KEYSTORE_VERSION {
+        return Err(OtsError::CorruptKeystore(format!("unsupported keystore version {ver}")));
+    }
+    let flags = u32::from_be_bytes(raw[12..16].try_into().unwrap());
+    let rounds = u32::from_be_bytes(raw[16..20].try_into().unwrap());
+    let network = Network::from_u8(raw[20])
+        .ok_or_else(|| OtsError::CorruptKeystore("invalid network tag in keystore".into()))?;
+    let tree_height = raw[21];
+
+    let encrypted = (flags & FLAG_ENCRYPTED) != 0;
+    if encrypted && passphrase.is_none() {
+        return Err(OtsError::CorruptKeystore("keystore is passphrase-encrypted".into()));
+    }
+    if !encrypted && passphrase.is_some() {
+        return Err(OtsError::CorruptKeystore(
+            "passphrase supplied for unencrypted keystore".into(),
+        ));
+    }
+
+    let mut salt = [0u8; 32];
+    let mut pub_seed = [0u8; 32];
+    let mut root = [0u8; 32];
+    let mut stored_mac = [0u8; 32];
+    salt.copy_from_slice(&raw[24..56]);
+    pub_seed.copy_from_slice(&raw[56..88]);
+    root.copy_from_slice(&raw[88..120]);
+    stored_mac.copy_from_slice(&raw[184..216]);
+
+    let (mut enc_key, mut mac_key) = derive_keystore_keys(passphrase, &salt, rounds);
+    let mut mac_h = Sha3_256::new();
+    mac_h.update(b"VRNM_KS_TAG_V1");
+    mac_h.update(&mac_key);
+    mac_h.update(&raw[..184]);
+    let expected_mac = mac_h.finalize();
+    zeroize_slice(&mut mac_key);
+
+    if !ct_eq_32(&expected_mac, &stored_mac) {
+        zeroize_slice(&mut enc_key);
+        return Err(OtsError::CorruptKeystore(
+            "keystore MAC verification failed (wrong passphrase or corrupted file)".into(),
+        ));
+    }
+
+    let mut payload = [0u8; 64];
+    payload.copy_from_slice(&raw[120..184]);
+    if encrypted {
+        let mut ks_input = [0u8; 17 + 32 + 32];
+        ks_input[..17].copy_from_slice(b"VRNM_KS_STREAM_V1");
+        ks_input[17..49].copy_from_slice(&enc_key);
+        ks_input[49..81].copy_from_slice(&salt);
+        let mut mask = [0u8; 64];
+        shake256(&ks_input, &mut mask);
+        for (p, &m) in payload.iter_mut().zip(mask.iter()) {
+            *p ^= m;
+        }
+        zeroize_slice(&mut ks_input);
+        zeroize_slice(&mut mask);
+    }
+    zeroize_slice(&mut enc_key);
+
+    let mut sk_seed = [0u8; 32];
+    let mut sk_prf = [0u8; 32];
+    sk_seed.copy_from_slice(&payload[..32]);
+    sk_prf.copy_from_slice(&payload[32..]);
+    zeroize_slice(&mut payload);
+
+    let pk = OtsPublicKey::from_bytes(&{
+        let mut b = [0u8; 66];
+        b[0] = crate::ots_sig::OTS_FORMAT_VERSION;
+        b[1] = tree_height;
+        b[2..34].copy_from_slice(&root);
+        b[34..66].copy_from_slice(&pub_seed);
+        b
+    })?;
+
+    Ok((OtsSecretSeed::from_parts(sk_seed, sk_prf), pk, network))
+}
+
+fn encode_wal_record(
+    op: u8,
+    leaf_index: u32,
+    seq: u32,
+    tx_hash: &[u8; 32],
+    wal_mac_key: &[u8; 32],
+) -> [u8; WAL_RECORD_LEN] {
+    let mut rec = [0u8; WAL_RECORD_LEN];
+    rec[0] = op;
+    rec[1..5].copy_from_slice(&leaf_index.to_be_bytes());
+    rec[5..9].copy_from_slice(&(!leaf_index).to_be_bytes());
+    rec[9..13].copy_from_slice(&seq.to_be_bytes());
+    rec[13..45].copy_from_slice(tx_hash);
+
+    let mut h = Sha3_256::new();
+    h.update(b"VRNM_WAL_REC_V1");
+    h.update(wal_mac_key);
+    h.update(&rec[..45]);
+    let mac = h.finalize();
+    rec[45..77].copy_from_slice(&mac);
+    rec
+}
+
+fn parse_and_verify_wal_record(
+    rec: &[u8; WAL_RECORD_LEN],
+    wal_mac_key: &[u8; 32],
+    expected_seq: u32,
+) -> Result<(u8, u32, [u8; 32]), &'static str> {
+    let op = rec[0];
+    if op != WAL_OP_SIGN_BURN && op != WAL_OP_FAST_FORWARD {
+        return Err("unknown WAL opcode");
+    }
+    let leaf_idx = u32::from_be_bytes(rec[1..5].try_into().unwrap());
+    let leaf_inv = u32::from_be_bytes(rec[5..9].try_into().unwrap());
+    if leaf_inv != !leaf_idx {
+        return Err("leaf_index complement mismatch");
+    }
+    let seq = u32::from_be_bytes(rec[9..13].try_into().unwrap());
+    if seq != expected_seq {
+        return Err("non-monotonic WAL sequence number");
+    }
+    let mut tx_hash = [0u8; 32];
+    let mut stored_mac = [0u8; 32];
+    tx_hash.copy_from_slice(&rec[13..45]);
+    stored_mac.copy_from_slice(&rec[45..77]);
+
+    let mut h = Sha3_256::new();
+    h.update(b"VRNM_WAL_REC_V1");
+    h.update(wal_mac_key);
+    h.update(&rec[..45]);
+    let expected_mac = h.finalize();
+    if !ct_eq_32(&expected_mac, &stored_mac) {
+        return Err("WAL record MAC verification failed");
+    }
+    Ok((op, leaf_idx, tx_hash))
+}
+
+fn open_owner_rw(path: &Path, create_trunc: bool) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true);
+    if create_trunc {
+        opts.create(true).truncate(true);
+    }
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let f = opts.open(path)?;
+    #[cfg(unix)]
+    f.set_permissions(fs::Permissions::from_mode(0o600))?;
+    Ok(f)
+}
+
+fn write_atomic_owner_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let mut f = open_owner_rw(&tmp, true)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    drop(f);
+    fs::rename(&tmp, path)?;
+    #[cfg(unix)]
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    if let Some(parent) = path.parent() {
+        sync_dir(parent)?;
+    }
+    Ok(())
+}
+
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        if let Ok(d) = File::open(dir) {
+            d.sync_all()?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ots_sig::{MultiTierAuthVerifier, VernamAuthVerifier};
+    use crate::uss_it::{UssParams, UssVerifierKeyStore};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let seq = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+            let p = std::env::temp_dir().join(format!(
+                "vernam_ots_wal_{}_{}_{}",
+                label,
+                std::process::id(),
+                seq
+            ));
+            let _ = fs::remove_dir_all(&p);
+            Self(p)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn test_wal_passphrase_encryption_lock_and_crash_recovery() {
+        let tmp = TempDir::new("enc_crash");
+        let pw = b"correct-horse-vernam-pad";
+        let recip = VernamAddress::from_bytes([0x55u8; 32]);
+
+        let (addr, tx0, sig0) = {
+            let mut ks = OtsKeystoreWal::create_from_seed_with_kdf(
+                tmp.path(),
+                OtsSecretSeed::from_master_seed(&[0x42u8; 32]),
+                Network::Mainnet,
+                4,
+                Some(pw),
+                1_000, // fast KDF for unit tests
+            )
+            .expect("create encrypted keystore");
+
+            // Exclusive lockfile blocks concurrent open!
+            assert!(matches!(
+                OtsKeystoreWal::open(tmp.path(), Some(pw)),
+                Err(OtsError::LockContention(_))
+            ));
+
+            let tx = UnsignedTx::express(Network::Mainnet, ks.address(), recip, 250, 10, 0, 0);
+            let signed = ks.sign_tx_crash_safe(&tx, None).expect("sign leaf 0");
+            assert_eq!(ks.next_leaf_index(), 1);
+            assert_eq!(ks.remaining_signatures(), 15);
+
+            // Idempotent crash-retry on EXACT SAME tx_hash returns bit-identical signature without burning leaf 1!
+            let signed_retry = ks.sign_tx_crash_safe(&tx, None).expect("idempotent retry");
+            assert_eq!(signed_retry, signed);
+            assert_eq!(ks.next_leaf_index(), 1);
+
+            (ks.address(), tx, signed)
+        };
+
+        // Wrong passphrase MUST fail closed!
+        assert!(matches!(
+            OtsKeystoreWal::open(tmp.path(), Some(b"wrong-passphrase")),
+            Err(OtsError::CorruptKeystore(_))
+        ));
+        assert!(matches!(
+            OtsKeystoreWal::open(tmp.path(), None),
+            Err(OtsError::CorruptKeystore(_))
+        ));
+
+        // Append torn trailing bytes to WAL simulating power loss mid-write.
+        {
+            let mut wf = OpenOptions::new()
+                .append(true)
+                .open(tmp.path().join(WAL_FILENAME))
+                .unwrap();
+            wf.write_all(&[0xDE, 0xAD, 0xBE, 0xEF]).unwrap();
+            wf.sync_all().unwrap();
+        }
+
+        // Reopen recovers leaf_index=1 cleanly and truncates torn tail!
+        let mut reopened = OtsKeystoreWal::open(tmp.path(), Some(pw)).expect("reopen keystore");
+        assert_eq!(reopened.address(), addr);
+        assert_eq!(reopened.next_leaf_index(), 1);
+        sig0.verify_public(Network::Mainnet.chain_id(), 1).unwrap();
+
+        // Different tx MUST burn leaf 1 (never reuse leaf 0!).
+        let tx1 = UnsignedTx::express(Network::Mainnet, addr, recip, 251, 10, 1, 0);
+        let sig1 = reopened.sign_tx_crash_safe(&tx1, None).expect("sign leaf 1");
+        if let TxAuthProof::OtsHash { ref sig, .. } = sig1.auth {
+            assert_eq!(sig.leaf_index, 1);
+        } else {
+            panic!("expected OtsHash");
+        }
+        assert_eq!(reopened.next_leaf_index(), 2);
+
+        // Backup-restore fast-forward guard: on-chain reports min_unused_leaf = 7 -> auto-advances to 7!
+        let tx_ff = UnsignedTx::express(Network::Mainnet, addr, recip, 300, 10, 7, 0);
+        let sig_ff = reopened
+            .sign_tx_crash_safe(&tx_ff, Some(7))
+            .expect("fast-forward sign");
+        if let TxAuthProof::OtsHash { ref sig, .. } = sig_ff.auth {
+            assert_eq!(sig.leaf_index, 7);
+        }
+        assert_eq!(reopened.next_leaf_index(), 8);
+        sig_ff.verify_public(Network::Mainnet.chain_id(), 1).unwrap();
+
+        // Re-signing old tx0 AFTER advancing must NOT reuse leaf 0; it burns leaf 8!
+        let sig_old_again = reopened.sign_tx_crash_safe(&tx0, None).unwrap();
+        if let TxAuthProof::OtsHash { ref sig, .. } = sig_old_again.auth {
+            assert_eq!(sig.leaf_index, 8);
+        }
+    }
+
+    #[test]
+    fn test_wal_missing_or_tampered_mid_record_fails_closed() {
+        let tmp = TempDir::new("tamper");
+        {
+            let mut ks = OtsKeystoreWal::create_from_seed_with_kdf(
+                tmp.path(),
+                OtsSecretSeed::from_master_seed(&[0xABu8; 32]),
+                Network::Testnet,
+                4,
+                None,
+                0,
+            )
+            .unwrap();
+            let r = VernamAddress::from_bytes([0x01u8; 32]);
+            for i in 0..3u64 {
+                let tx = UnsignedTx::express(Network::Testnet, ks.address(), r, 10 + i, 1, i, 0);
+                ks.sign_tx_crash_safe(&tx, None).unwrap();
+            }
+        }
+
+        // Flip 1 byte inside WAL record #0 (mid-WAL corruption) -> MUST fail closed!
+        let wal_path = tmp.path().join(WAL_FILENAME);
+        let mut wal_bytes = fs::read(&wal_path).unwrap();
+        let backup = wal_bytes.clone();
+        wal_bytes[WAL_HEADER_LEN as usize + 15] ^= 0x01;
+        fs::write(&wal_path, &wal_bytes).unwrap();
+        assert!(matches!(
+            OtsKeystoreWal::open(tmp.path(), None),
+            Err(OtsError::CorruptKeystore(_))
+        ));
+
+        // Deleting WAL completely while keystore exists -> MUST fail closed (never reset cursor to 0!).
+        fs::remove_file(&wal_path).unwrap();
+        assert!(matches!(
+            OtsKeystoreWal::open(tmp.path(), None),
+            Err(OtsError::CorruptKeystore(_))
+        ));
+
+        // Restoring authentic WAL reopens cleanly at leaf 3.
+        fs::write(&wal_path, &backup).unwrap();
+        let reopened = OtsKeystoreWal::open(tmp.path(), None).unwrap();
+        assert_eq!(reopened.next_leaf_index(), 3);
+    }
+
+    #[test]
+    fn test_hybrid_dual_wal_signing_and_full_verification() {
+        let tmp = TempDir::new("hybrid_wal");
+        let mut ks = OtsKeystoreWal::create_from_seed_with_kdf(
+            tmp.path(),
+            OtsSecretSeed::from_master_seed(&[0xCDu8; 32]),
+            Network::Mainnet,
+            4,
+            None,
+            0,
+        )
+        .unwrap();
+
+        let uss_path = tmp.path().join("uss_slots.bin");
+        let params = UssParams::full_dishonest_majority(4).unwrap();
+        let (mut uss_book, per_verifier_shares) =
+            UssWalBook::create_offline(&uss_path, params, 2).unwrap();
+
+        // Install ONLY validator 2's (x=3) independent shares in honest verifier's store.
+        let mut v2_store = UssVerifierKeyStore::new(3).unwrap();
+        for share in &per_verifier_shares[2] {
+            v2_store
+                .install_share(*ks.address().as_bytes(), share.clone())
+                .unwrap();
+        }
+        let mut verifier = MultiTierAuthVerifier::with_uss_store(v2_store);
+
+        let tx = UnsignedTx::express(
+            Network::Mainnet,
+            ks.address(),
+            VernamAddress::from_bytes([0xEFu8; 32]),
+            9_999,
+            10_000,
+            0,
+            0,
+        );
+        let signed = ks
+            .sign_hybrid_tx_crash_safe(&tx, &mut uss_book, None)
+            .expect("hybrid WAL sign");
+        assert_eq!(signed.auth_tier(), AuthTier::HybridDual);
+        assert_eq!(ks.next_leaf_index(), 1);
+        assert_eq!(uss_book.remaining(), 1);
+
+        verifier
+            .verify_signed_tx(&signed, Network::Mainnet.chain_id(), 1)
+            .expect("honest verifier accepts HybridDual");
+    }
+}

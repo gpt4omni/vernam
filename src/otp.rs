@@ -16,8 +16,8 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::field::{
-    PRIME_P, add_mod, ct_eq_16, fill_os_random, mul_mod, random_field_elem, reduce, zeroize_slice,
-    zeroize_u128,
+    PRIME_P, add_mod, ct_eq_16, fill_os_random, mul_mod, random_field_elem,
+    random_nonzero_field_elem, reduce, zeroize_slice, zeroize_u128,
 };
 
 /// Fixed frame size in bytes (hides plaintext length up to `MAX_PAYLOAD_BYTES`).
@@ -63,6 +63,9 @@ pub enum OtpError {
     InvalidFramePadding,
     /// Carter-Wegman MAC verification failed (forgery or corruption).
     AuthenticationFailed,
+    /// Carter-Wegman evaluation key `mac_r == 0 (mod PRIME_P)` collapses the polynomial MAC to a
+    /// message-independent constant `s` and is strictly forbidden.
+    DegenerateMacKey,
     /// PadBook has no remaining unused pages.
     PadExhausted,
     /// Page ID has already been burned and can never be reused.
@@ -102,6 +105,10 @@ impl fmt::Display for OtpError {
             }
             OtpError::InvalidFramePadding => write!(f, "non-zero padding bytes in frame"),
             OtpError::AuthenticationFailed => write!(f, "Carter-Wegman MAC verification failed"),
+            OtpError::DegenerateMacKey => write!(
+                f,
+                "degenerate Carter-Wegman MAC key: mac_r == 0 mod PRIME_P is forbidden"
+            ),
             OtpError::PadExhausted => write!(f, "pad book exhausted: no unused pages remaining"),
             OtpError::PageAlreadyBurned(id) => {
                 write!(f, "pad page {id} has already been burned (two-time pad forbidden)")
@@ -145,12 +152,14 @@ pub struct PadPage {
 
 impl PadPage {
     /// Generate a fresh `PadPage` using OS cryptographic randomness (`/dev/urandom`).
+    ///
+    /// Samples `mac_r` strictly in `[1, PRIME_P)` so the Carter-Wegman polynomial key is never zero.
     pub fn generate(page_id: u64, enc_key_bytes: usize) -> Self {
         let mut enc_key = vec![0u8; enc_key_bytes];
         if enc_key_bytes > 0 {
             fill_os_random(&mut enc_key);
         }
-        let mac_r = random_field_elem();
+        let mac_r = random_nonzero_field_elem();
         let mac_s = random_field_elem();
         Self {
             page_id,
@@ -161,6 +170,8 @@ impl PadPage {
     }
 
     /// Construct a `PadPage` from raw key material, reducing MAC scalars into `[0, PRIME_P)`.
+    ///
+    /// Prefer [`Self::from_raw_checked`] for untrusted/external inputs to reject `mac_r == 0`.
     pub fn from_raw(page_id: u64, enc_key: Vec<u8>, mac_r: u128, mac_s: u128) -> Self {
         Self {
             page_id,
@@ -168,6 +179,26 @@ impl PadPage {
             mac_r: reduce(mac_r),
             mac_s: reduce(mac_s),
         }
+    }
+
+    /// Construct a validated `PadPage`, strictly rejecting degenerate `reduce(mac_r) == 0`
+    /// (which would collapse `carter_wegman_mac` to constant `s` independent of message bytes).
+    pub fn from_raw_checked(
+        page_id: u64,
+        enc_key: Vec<u8>,
+        mac_r: u128,
+        mac_s: u128,
+    ) -> Result<Self, OtpError> {
+        let r = reduce(mac_r);
+        if r == 0 {
+            return Err(OtpError::DegenerateMacKey);
+        }
+        Ok(Self {
+            page_id,
+            enc_key,
+            mac_r: r,
+            mac_s: reduce(mac_s),
+        })
     }
 
     /// Access the one-time encryption key bytes.
@@ -1746,5 +1777,25 @@ mod tests {
         }
 
         cleanup_wal_files(&path);
+    }
+
+    #[test]
+    fn test_pad_page_from_raw_checked_rejects_degenerate_mac_r_zero() {
+        assert!(matches!(
+            PadPage::from_raw_checked(0, vec![0xAA; 32], 0, 123),
+            Err(OtpError::DegenerateMacKey)
+        ));
+        assert!(matches!(
+            PadPage::from_raw_checked(1, vec![0xAA; 32], PRIME_P, 123),
+            Err(OtpError::DegenerateMacKey)
+        ));
+        let ok = PadPage::from_raw_checked(2, vec![0xAA; 32], 1, 0).expect("valid mac_r=1");
+        assert_eq!(ok.mac_r(), 1);
+        assert_eq!(ok.mac_s(), 0);
+
+        for i in 0..32u64 {
+            let p = PadPage::generate(i, 32);
+            assert_ne!(p.mac_r(), 0, "PadPage::generate must never emit mac_r == 0");
+        }
     }
 }

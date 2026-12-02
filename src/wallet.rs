@@ -18,17 +18,20 @@ use std::time::{Duration, Instant};
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
+use crate::address::{Network, VernamAddress};
 use crate::field::{
     PRIME_P, add_mod, mul_mod, random_field_elem, reduce, zeroize_slice, zeroize_u128,
 };
 use crate::otp::{
     FRAME_BYTES, MAC_TAG_BYTES, OtpError, PadPage, WalPadBook, open_frame, seal_frame,
 };
+use crate::ots_sig::SignedTx;
 use crate::privacy_mpc::{
     ConfidentialTransferRequest, DEFAULT_BUCKET_SIZE, DEFAULT_RANGE_BITS, DEFAULT_THRESHOLD,
     MpcError,
 };
 use crate::qkd::{Bb84Channel, QkdError};
+use crate::uss_it::UssVerifierShare;
 
 /// Default Vernam node RPC endpoint.
 pub const DEFAULT_NODE_URL: &str = "http://127.0.0.1:8080";
@@ -89,12 +92,17 @@ pub const AUTH_DOMAIN_SHIELDED: u64 = 2;
 /// Domain separator for Private Balance query Carter-Wegman authentication tags.
 pub const AUTH_DOMAIN_BALANCE: u64 = 3;
 
-/// Domain separator for P2P transaction sender Carter-Wegman authentication tags.
-pub const AUTH_DOMAIN_P2P_TX: u64 = 4;
+/// Domain separator for legacy authenticated key refill (`POST /account/register`, matching
+/// `testnet_server::AUTH_DOMAIN_REGISTER = 4`).
+pub const AUTH_DOMAIN_REGISTER: u64 = 4;
+
+/// Domain separator for P2P transaction sender Carter-Wegman authentication tags (`5` — strictly
+/// disjoint from `AUTH_DOMAIN_REGISTER = 4` to prevent cross-domain tag collisions!).
+pub const AUTH_DOMAIN_P2P_TX: u64 = 5;
 
 /// Compute the canonical 127-bit Carter-Wegman wallet authentication tag over `F_(2^127 - 1)`
-/// matching `testnet_server` and `p2p_node` (`AUTH_DOMAIN_EXPRESS = 1`, `AUTH_DOMAIN_SHIELDED = 2`,
-/// `AUTH_DOMAIN_BALANCE = 3`, `AUTH_DOMAIN_P2P_TX = 4`).
+/// matching `testnet_server` (`AUTH_DOMAIN_EXPRESS = 1`, `AUTH_DOMAIN_SHIELDED = 2`,
+/// `AUTH_DOMAIN_BALANCE = 3`, `AUTH_DOMAIN_REGISTER = 4`) and disjoint `AUTH_DOMAIN_P2P_TX = 5`.
 pub fn compute_wallet_auth_tag(
     domain: u64,
     account_id: u32,
@@ -1071,8 +1079,15 @@ impl VernamWallet {
         self.sign_and_burn_auth(AUTH_DOMAIN_BALANCE, 0, 0, 0)
     }
 
+    /// Pop and burn 1 one-time auth key to authenticate a legacy key refill
+    /// (`AUTH_DOMAIN_REGISTER = 4`), returning `(pad_id, 32-char lowercase hex tag)`.
+    pub fn sign_register_auth(&mut self, count_or_pad_id: u64) -> Result<(u64, String), WalletError> {
+        self.sign_and_burn_auth(AUTH_DOMAIN_REGISTER, count_or_pad_id, 0, 0)
+    }
+
     /// Pop and burn 1 one-time auth key to authenticate a P2P transfer
-    /// (`AUTH_DOMAIN_P2P_TX = 4`), returning `(pad_id, 32-char lowercase hex tag)`.
+    /// (`AUTH_DOMAIN_P2P_TX = 5`, disjoint from `AUTH_DOMAIN_REGISTER = 4`), returning
+    /// `(pad_id, 32-char lowercase hex tag)`.
     pub fn sign_p2p_tx_auth(
         &mut self,
         recipient: u32,
@@ -1495,6 +1510,47 @@ impl WalletRpcClient {
             "{{\"account_id\":{account_id},\"auth_pad_id\":{auth_pad_id},\"auth_tag\":\"{escaped_tag}\",\"auth_tag_hex\":\"{escaped_tag}\"}}"
         );
         self.request("POST", "/balance/private", Some(&body))
+    }
+
+    /// `POST /tx/signed` — broadcast a self-authenticating offline-signed [`SignedTx`]
+    /// (`AuthTier::ItUss`, `AuthTier::OtsHash`, or `AuthTier::HybridDual`) through any untrusted node.
+    pub fn submit_signed_tx(&self, signed: &SignedTx) -> Result<String, WalletError> {
+        let hex = bytes_to_hex(&signed.to_bytes());
+        let tx_hash_hex = bytes_to_hex(&signed.tx_hash());
+        let body = format!(
+            "{{\"auth_tier\":{},\"tx_hash\":\"{}\",\"signed_tx_hex\":\"{}\"}}",
+            signed.auth_tier().to_u8(),
+            tx_hash_hex,
+            hex
+        );
+        self.request("POST", "/tx/signed", Some(&body))
+    }
+
+    /// `GET /account/<bech32m_addr>` — query public balance, nonce, and `min_unused_leaf` high-water
+    /// mark for a deterministic offline [`VernamAddress`] without holding any spend secret.
+    pub fn get_account_state(
+        &self,
+        address: &VernamAddress,
+        network: Network,
+    ) -> Result<String, WalletError> {
+        let encoded = address.to_bech32m(network);
+        self.request("GET", &format!("/account/{encoded}"), None)
+    }
+
+    /// `POST /uss/share` — deliver ONE verifier's independent Pure-IT [`UssVerifierShare`] to that
+    /// specific validator (zero central custodian; no other verifier ever receives this share).
+    pub fn submit_uss_verifier_share(
+        &self,
+        account: &VernamAddress,
+        share: &UssVerifierShare,
+    ) -> Result<String, WalletError> {
+        let acct_hex = account.to_hex();
+        let share_hex = bytes_to_hex(&share.to_bytes());
+        let body = format!(
+            "{{\"account_hex\":\"{}\",\"verifier_x\":{},\"slot_id\":{},\"share_hex\":\"{}\"}}",
+            acct_hex, share.verifier_x, share.slot_id, share_hex
+        );
+        self.request("POST", "/uss/share", Some(&body))
     }
 
     /// `POST /pop/commit` — submit a Proof-of-Pad (PoP) miner commitment to receive a challenge.
@@ -2942,5 +2998,116 @@ mod tests {
         );
 
         server.join().expect("mock auth server finished");
+    }
+
+    #[test]
+    fn test_auth_domain_separation_and_signed_tx_rpc_methods() {
+        use crate::ots_sig::{OtsMerkleTree, OtsSecretSeed, TxAuthProof, UnsignedTx};
+        use crate::uss_it::{UssParams, UssSigningSlot};
+
+        // Historical domain collision MUST remain permanently eliminated:
+        // AUTH_DOMAIN_REGISTER (4) != AUTH_DOMAIN_P2P_TX (5).
+        assert_eq!(AUTH_DOMAIN_REGISTER, 4);
+        assert_eq!(AUTH_DOMAIN_P2P_TX, 5);
+        assert_ne!(AUTH_DOMAIN_REGISTER, AUTH_DOMAIN_P2P_TX);
+        let reg_tag = compute_wallet_auth_tag(AUTH_DOMAIN_REGISTER, 7, 16, 0, 0, 1, 12345, 67890);
+        let p2p_tag = compute_wallet_auth_tag(AUTH_DOMAIN_P2P_TX, 7, 16, 0, 0, 1, 12345, 67890);
+        assert_ne!(reg_tag, p2p_tag, "register and p2p_tx domains must never collide");
+
+        let seed = OtsSecretSeed::from_master_seed(&[0x5Au8; 32]);
+        let tree = OtsMerkleTree::from_seed(&seed, seed.derive_pub_seed(), 4).unwrap();
+        let sender = tree.address();
+        let recip = VernamAddress::from_bytes([0x6Bu8; 32]);
+        let tx = UnsignedTx::express(Network::Testnet, sender, recip, 500, 10_000, 0, 0);
+        let sig = tree
+            .sign_leaf_raw(&seed, 0, tx.domain, tx.chain_id, &tx.canonical_signing_bytes())
+            .unwrap();
+        let signed = SignedTx {
+            tx,
+            auth: TxAuthProof::OtsHash {
+                sender_pubkey: tree.public_key(),
+                sig,
+            },
+        };
+
+        let uss_params = UssParams::full_dishonest_majority(4).unwrap();
+        let uss_slot = UssSigningSlot::generate(0, uss_params).unwrap();
+        let uss_share = uss_slot.derive_verifier_share(0).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let expected_addr_path = format!("GET /account/{} ", sender.to_bech32m(Network::Testnet));
+
+        let server = thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req_buf = Vec::new();
+                let mut tmp_buf = [0u8; 4096];
+                loop {
+                    let n = stream.read(&mut tmp_buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    req_buf.extend_from_slice(&tmp_buf[..n]);
+                    if let Some(hdr_end) = find_subslice(&req_buf, b"\r\n\r\n") {
+                        let headers = std::str::from_utf8(&req_buf[..hdr_end]).unwrap();
+                        let content_len: usize = headers
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    v.trim().parse().ok()
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0);
+                        if req_buf.len() >= hdr_end + 4 + content_len {
+                            break;
+                        }
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&req_buf);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let body_part = req_str.split("\r\n\r\n").nth(1).unwrap_or("");
+
+                let (status_line, resp_body) = if first_line.starts_with("POST /tx/signed ") {
+                    assert!(body_part.contains("\"auth_tier\":2"));
+                    assert!(body_part.contains("\"signed_tx_hex\":\""));
+                    ("HTTP/1.1 200 OK", "{\"accepted\":true}".to_string())
+                } else if first_line.starts_with(&expected_addr_path) {
+                    (
+                        "HTTP/1.1 200 OK",
+                        "{\"balance\":5000,\"min_unused_leaf\":1}".to_string(),
+                    )
+                } else if first_line.starts_with("POST /uss/share ") {
+                    assert!(body_part.contains("\"verifier_x\":1"));
+                    assert!(body_part.contains("\"slot_id\":0"));
+                    ("HTTP/1.1 200 OK", "{\"installed\":true}".to_string())
+                } else {
+                    ("HTTP/1.1 404 Not Found", "{\"error\":\"unexpected\"}".to_string())
+                };
+                let response = format!(
+                    "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                stream.write_all(response.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+
+        let rpc = WalletRpcClient::new(&format!("http://{addr}")).unwrap();
+        assert!(rpc.submit_signed_tx(&signed).unwrap().contains("\"accepted\":true"));
+        assert!(
+            rpc.get_account_state(&sender, Network::Testnet)
+                .unwrap()
+                .contains("\"min_unused_leaf\":1")
+        );
+        assert!(
+            rpc.submit_uss_verifier_share(&sender, &uss_share)
+                .unwrap()
+                .contains("\"installed\":true")
+        );
+        server.join().unwrap();
     }
 }

@@ -1,0 +1,1560 @@
+//! Pure Information-Theoretic (`P = NP`-Proof) Unconditionally Secure One-Time Signatures (`ItUss`)
+//! over the Mersenne prime field `F_(2^127 - 1)` (Hanaoka–Shikata–Zheng–Imai / Desmedt–Frankel–Yung
+//! Multireceiver Polynomial Authentication).
+//!
+//! # Honest Threat Model & Mathematical Guarantee
+//! - **Zero computational assumptions**: Zero SHA/Keccak, zero ECC, zero RSA, zero lattices, zero
+//!   external crates. Security rests strictly on Shannon information theory over `F_(2^127 - 1)`.
+//! - **Survives `N - 1` of `N` (99.9%) colluding verifiers + `P = NP` + infinite quantum compute**:
+//!   * For `N` verifiers at distinct public points `v_j = j` (`1..=N`) and polynomial degree
+//!     `k = N - 1` (default [`UssParams::full_dishonest_majority`]):
+//!   * Signer generates `L + 1` uniform degree-`k` polynomials `A_0(X), ..., A_L(X) in F_p[X]`
+//!     **100% offline** on an air-gapped machine, using hardware QRNG / OS CSPRNG.
+//!   * Each verifier `V_j` receives **ONLY** its independent evaluation vector
+//!     `vk_j = (v_j, A_0(v_j), ..., A_L(v_j))` (176 bytes/slot) over a private pairwise channel
+//!     (QKD / TieredKeyMesh / offline split courier). No central server ever generates user keys
+//!     or observes another verifier's share.
+//!   * To sign a canonical injective message vector `M = (m_1, ..., m_L) in F_p^L` (zero hashing!),
+//!     the signer durably burns `slot_id` in [`UssWalBook`] (`fsync` + disk zero-wipe BEFORE emit)
+//!     and outputs a single degree-`k` polynomial:
+//!     `sigma(X) = A_0(X) + sum_{l=1..L} m_l * A_l(X) mod (2^127 - 1)`.
+//!   * Honest verifier `V_h` evaluates `sigma(v_h)` via Horner's rule and checks in constant time
+//!     (`ct_eq_u128`): `sigma(v_h) == A_0(v_h) + sum_{l=1..L} m_l * A_l(v_h) mod (2^127 - 1)`,
+//!     permanently burning `slot_id`.
+//!   * **Exact Unconditional Forgery Bound**: Even if `N - 1` corrupt verifiers pool ALL their
+//!     `vk_j` shares, observe 1 valid signature `(sigma, M)`, and possess unbounded compute (`P = NP`),
+//!     forging a valid signature for ANY `M' != M` accepted by the single remaining honest verifier
+//!     `V_h` succeeds with probability **exactly `1 / (2^127 - 1) < 2^-126.99`**.
+//! - **Honest Trade-off**: Because zero-setup public-key cryptography mathematically implies
+//!   one-way functions, pure-IT `ItUss` requires delivering each verifier's independent `vk_j`
+//!   share before spending. For zero-contact offline receiving without pre-distributed shares,
+//!   pair with `AuthTier::OtsHash` or `AuthTier::HybridDual` (`crate::ots_sig`).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::error::Error;
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+use crate::field::{
+    PRIME_P, add_mod, ct_eq_u128, mul_mod, random_field_elem, zeroize_slice, zeroize_u128,
+};
+use crate::hw_entropy::discover_best_entropy_source;
+use crate::qkd::EntropySource;
+
+/// Number of canonical 120-bit field message limbs per `ItUss` signature (`10 * 15 = 150` bytes
+/// injective capacity — zero hashing required for canonical Vernam transactions!).
+pub const USS_MSG_LIMBS: usize = 10;
+
+/// Number of polynomials per one-time signing slot (`A_0` pad polynomial + `A_1..A_10` message polynomials).
+pub const USS_NUM_POLYS: usize = USS_MSG_LIMBS + 1;
+
+/// Maximum byte length directly packable via [`UssMessageLimbs::pack_bytes_injective`]
+/// (`2` length bytes + `148` payload bytes = `150` bytes = `10` limbs strictly `< 2^120 < PRIME_P`).
+pub const USS_MAX_INJECTIVE_BYTES: usize = USS_MSG_LIMBS * 15 - 2;
+
+/// Maximum verifier committee size supported by `ItUss` (DoS / memory guard).
+pub const USS_MAX_VERIFIERS: usize = 1_024;
+
+// Binary storage constants for `UssWalBook`.
+const USS_DATA_MAGIC: &[u8; 8] = b"VRNMUSS1";
+const USS_DATA_VERSION: u32 = 1;
+const USS_DATA_HEADER_LEN: u64 = 24; // 8 magic + 4 version + 4 num_verifiers + 4 degree_k + 4 reserved
+const USS_SLOT_BURNED: u8 = 0x00;
+const USS_SLOT_ACTIVE: u8 = 0x01;
+
+const USS_WAL_MAGIC: &[u8; 8] = b"VRNMUW01";
+const USS_WAL_HEADER_LEN: u64 = 8;
+const USS_WAL_OP_BURN: u8 = 0xC1;
+const USS_WAL_RECORD_LEN: usize = 1 + 8 + 8; // op + slot_id + !slot_id
+
+const USS_STORE_MAGIC: &[u8; 8] = b"VRNMUV01";
+
+/// Errors returned by Pure-IT Unconditionally Secure One-Time Signatures (`ItUss`).
+#[derive(Debug)]
+pub enum UssError {
+    /// Invalid `UssParams` (e.g., `num_verifiers == 0`, `k >= num_verifiers`, or `> USS_MAX_VERIFIERS`).
+    InvalidParams(String),
+    /// Message byte slice exceeded [`USS_MAX_INJECTIVE_BYTES`].
+    MessageTooLong { len: usize, max: usize },
+    /// Field scalar was non-canonical (`>= PRIME_P = 2^127 - 1`).
+    NonCanonicalFieldElement,
+    /// Verifier coordinate `verifier_x` is zero or out of range `1..=num_verifiers`.
+    InvalidVerifierPoint { verifier_x: u64, max: usize },
+    /// Signature slot ID did not match the verifier share's slot ID.
+    SlotIdMismatch { expected: u64, got: u64 },
+    /// Signature polynomial degree did not match the expected threshold `k`.
+    DegreeMismatch { expected_k: usize, got_k: usize },
+    /// Constant-time polynomial verification failed (forgery or tampering detected).
+    VerificationFailed,
+    /// Slot ID was already burned (replay or two-time-sign forbidden).
+    SlotAlreadyBurned(u64),
+    /// Requested slot ID was not found in the verifier store or WAL book.
+    SlotNotFound(u64),
+    /// Duplicate slot ID rejected during insertion.
+    DuplicateSlotId(u64),
+    /// No unused one-time USS slots remain in the WAL book.
+    SlotsExhausted,
+    /// Malformed binary encoding.
+    InvalidEncoding(String),
+    /// Another process already holds the exclusive `.uss.lock` file on this keystore.
+    LockContention(String),
+    /// On-disk WAL or data file is corrupted or missing its companion WAL.
+    CorruptStorage(String),
+    /// Underlying filesystem I/O error.
+    Io(io::Error),
+}
+
+impl fmt::Display for UssError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidParams(msg) => write!(f, "invalid USS parameters: {msg}"),
+            Self::MessageTooLong { len, max } => {
+                write!(f, "USS injective message length {len} exceeds max {max}")
+            }
+            Self::NonCanonicalFieldElement => {
+                write!(f, "non-canonical F_(2^127 - 1) field element (>= PRIME_P)")
+            }
+            Self::InvalidVerifierPoint { verifier_x, max } => {
+                write!(f, "invalid verifier point x={verifier_x} (must be in 1..={max})")
+            }
+            Self::SlotIdMismatch { expected, got } => {
+                write!(f, "USS slot_id mismatch: expected {expected}, got {got}")
+            }
+            Self::DegreeMismatch { expected_k, got_k } => {
+                write!(f, "USS polynomial degree mismatch: expected k={expected_k}, got {got_k}")
+            }
+            Self::VerificationFailed => {
+                write!(f, "information-theoretic USS signature verification failed")
+            }
+            Self::SlotAlreadyBurned(id) => {
+                write!(f, "USS one-time slot {id} already burned (replay/reuse forbidden)")
+            }
+            Self::SlotNotFound(id) => write!(f, "USS slot {id} not found"),
+            Self::DuplicateSlotId(id) => write!(f, "duplicate USS slot_id {id}"),
+            Self::SlotsExhausted => write!(f, "USS WAL book exhausted: no unused slots remaining"),
+            Self::InvalidEncoding(msg) => write!(f, "invalid USS encoding: {msg}"),
+            Self::LockContention(msg) => write!(f, "USS exclusive lock contention: {msg}"),
+            Self::CorruptStorage(msg) => write!(f, "corrupt USS storage: {msg}"),
+            Self::Io(err) => write!(f, "USS storage I/O error: {err}"),
+        }
+    }
+}
+
+impl Error for UssError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Io(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for UssError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+/// Draw `count` unbiased uniform elements in `[0, PRIME_P)` from the best available physical QRNG
+/// (`/dev/hwrng` or `VRNM_QRNG_DEVICE` with NIST SP 800-90B continuous health tests) mixed with OS
+/// entropy, falling back cleanly to OS CSPRNG.
+fn sample_best_field_elems(count: usize) -> Vec<u128> {
+    let mut source = discover_best_entropy_source();
+    let mut raw = vec![0u8; count * 16];
+    let hw_ok = source.fill_random(&mut raw).is_ok();
+    let mut out = Vec::with_capacity(count);
+    if hw_ok {
+        for chunk in raw.chunks_exact(16) {
+            let mut arr = [0u8; 16];
+            arr.copy_from_slice(chunk);
+            let cand = u128::from_le_bytes(arr) & PRIME_P;
+            zeroize_slice(&mut arr);
+            out.push(if cand < PRIME_P {
+                cand
+            } else {
+                random_field_elem()
+            });
+        }
+    } else {
+        for _ in 0..count {
+            out.push(random_field_elem());
+        }
+    }
+    zeroize_slice(&mut raw);
+    out
+}
+
+/// Evaluate polynomial `coeffs[0] + coeffs[1]*x + ... + coeffs[k]*x^k (mod PRIME_P)` via Horner's rule.
+#[inline]
+fn eval_poly_horner(coeffs: &[u128], x: u128) -> u128 {
+    let mut acc = 0u128;
+    for &c in coeffs.iter().rev() {
+        acc = add_mod(mul_mod(acc, x), c);
+    }
+    acc
+}
+
+/// Parameters for a Pure-IT Unconditionally Secure One-Time Signature committee.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UssParams {
+    /// Total number of verifiers `N` (`1..=USS_MAX_VERIFIERS`).
+    pub num_verifiers: usize,
+    /// Polynomial degree `k` = maximum number of colluding malicious verifiers tolerated unconditionally.
+    /// Setting `k = num_verifiers - 1` achieves full `(N - 1)-of-N` dishonest-majority security!
+    pub collusion_threshold_k: usize,
+}
+
+impl UssParams {
+    /// Construct maximum dishonest-majority parameters `k = num_verifiers - 1` surviving up to
+    /// `N - 1` of `N` (99.9%) colluding verifiers against a `P = NP` unbounded adversary.
+    pub fn full_dishonest_majority(num_verifiers: usize) -> Result<Self, UssError> {
+        if num_verifiers == 0 || num_verifiers > USS_MAX_VERIFIERS {
+            return Err(UssError::InvalidParams(format!(
+                "num_verifiers must be in 1..={USS_MAX_VERIFIERS}, got {num_verifiers}"
+            )));
+        }
+        Ok(Self {
+            num_verifiers,
+            collusion_threshold_k: num_verifiers - 1,
+        })
+    }
+
+    /// Construct custom `(num_verifiers, collusion_threshold_k)` parameters with `k < num_verifiers`.
+    pub fn new(num_verifiers: usize, collusion_threshold_k: usize) -> Result<Self, UssError> {
+        if num_verifiers == 0 || num_verifiers > USS_MAX_VERIFIERS {
+            return Err(UssError::InvalidParams(format!(
+                "num_verifiers must be in 1..={USS_MAX_VERIFIERS}, got {num_verifiers}"
+            )));
+        }
+        if collusion_threshold_k >= num_verifiers {
+            return Err(UssError::InvalidParams(format!(
+                "collusion_threshold_k ({collusion_threshold_k}) must be < num_verifiers ({num_verifiers})"
+            )));
+        }
+        Ok(Self {
+            num_verifiers,
+            collusion_threshold_k,
+        })
+    }
+
+    /// Number of coefficients per degree-`k` polynomial (`k + 1`).
+    #[inline]
+    pub const fn poly_len(&self) -> usize {
+        self.collusion_threshold_k + 1
+    }
+}
+
+/// Strictly injective fixed-width message vector `M = (m_1, ..., m_10) in F_(2^127 - 1)^10`.
+///
+/// Packs up to `148` arbitrary message bytes (length-prefixed into 15-byte limbs strictly `< 2^120`)
+/// with **zero hashing** so even an adversary with `P = NP` / unbounded compute cannot find a
+/// message collision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UssMessageLimbs(pub [u128; USS_MSG_LIMBS]);
+
+impl UssMessageLimbs {
+    /// Injectively pack `bytes` (`<= 148` bytes) with a 2-byte big-endian length prefix into 10
+    /// canonical `F_(2^127 - 1)` elements strictly `< 2^120`.
+    pub fn pack_bytes_injective(bytes: &[u8]) -> Result<Self, UssError> {
+        if bytes.len() > USS_MAX_INJECTIVE_BYTES {
+            return Err(UssError::MessageTooLong {
+                len: bytes.len(),
+                max: USS_MAX_INJECTIVE_BYTES,
+            });
+        }
+        let mut padded = [0u8; USS_MSG_LIMBS * 15];
+        padded[0..2].copy_from_slice(&(bytes.len() as u16).to_be_bytes());
+        padded[2..2 + bytes.len()].copy_from_slice(bytes);
+
+        let mut limbs = [0u128; USS_MSG_LIMBS];
+        for (i, chunk) in padded.chunks_exact(15).enumerate() {
+            let mut buf = [0u8; 16];
+            buf[..15].copy_from_slice(chunk);
+            limbs[i] = u128::from_le_bytes(buf);
+        }
+        Ok(Self(limbs))
+    }
+
+    /// Construct directly from 10 canonical `F_(2^127 - 1)` elements (`< PRIME_P`).
+    pub fn from_canonical(limbs: [u128; USS_MSG_LIMBS]) -> Result<Self, UssError> {
+        if limbs.iter().any(|&v| v >= PRIME_P) {
+            return Err(UssError::NonCanonicalFieldElement);
+        }
+        Ok(Self(limbs))
+    }
+
+    /// Borrow the 10 canonical field elements.
+    #[inline]
+    pub const fn as_limbs(&self) -> &[u128; USS_MSG_LIMBS] {
+        &self.0
+    }
+}
+
+/// One verifier's independent private verification vector `vk_j = (v_j, A_0(v_j), ..., A_L(v_j))`
+/// for a single one-time slot `slot_id`.
+///
+/// Redacted in `Debug` and volatile-zeroized on `Drop`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct UssVerifierShare {
+    pub slot_id: u64,
+    /// Non-zero public evaluation coordinate `v_j in 1..=num_verifiers`.
+    pub verifier_x: u64,
+    pub params: UssParams,
+    /// `[A_0(v_j), A_1(v_j), ..., A_10(v_j)]` in `F_(2^127 - 1)`.
+    evals: [u128; USS_NUM_POLYS],
+}
+
+impl UssVerifierShare {
+    /// Serialized binary byte length of one `UssVerifierShare`:
+    /// `slot_id(8) + verifier_x(8) + num_verifiers(4) + degree_k(4) + 11 * 16 = 200` bytes.
+    pub const BYTE_LEN: usize = 8 + 8 + 4 + 4 + USS_NUM_POLYS * 16;
+
+    /// Construct a validated verifier share from raw canonical evaluations.
+    pub fn from_raw(
+        slot_id: u64,
+        verifier_x: u64,
+        params: UssParams,
+        evals: [u128; USS_NUM_POLYS],
+    ) -> Result<Self, UssError> {
+        if verifier_x == 0 || (verifier_x as usize) > params.num_verifiers {
+            return Err(UssError::InvalidVerifierPoint {
+                verifier_x,
+                max: params.num_verifiers,
+            });
+        }
+        if evals.iter().any(|&v| v >= PRIME_P) {
+            return Err(UssError::NonCanonicalFieldElement);
+        }
+        Ok(Self {
+            slot_id,
+            verifier_x,
+            params,
+            evals,
+        })
+    }
+
+    /// Borrow the private evaluation vector `[A_0(v_j), ..., A_L(v_j)]` (for testing/auditing).
+    #[inline]
+    pub fn evals(&self) -> &[u128; USS_NUM_POLYS] {
+        &self.evals
+    }
+
+    /// Verify a `UssSignature` against `msg` in constant time (`ct_eq_u128`).
+    ///
+    /// Checks `sigma(v_j) == A_0(v_j) + sum_{l=1..L} m_l * A_l(v_j) (mod 2^127 - 1)`.
+    pub fn verify(&self, msg: &UssMessageLimbs, sig: &UssSignature) -> Result<(), UssError> {
+        if sig.slot_id != self.slot_id {
+            return Err(UssError::SlotIdMismatch {
+                expected: self.slot_id,
+                got: sig.slot_id,
+            });
+        }
+        if (sig.degree_k as usize) != self.params.collusion_threshold_k
+            || sig.coeffs.len() != self.params.poly_len()
+        {
+            return Err(UssError::DegreeMismatch {
+                expected_k: self.params.collusion_threshold_k,
+                got_k: sig.degree_k as usize,
+            });
+        }
+        if sig.coeffs.iter().any(|&c| c >= PRIME_P) {
+            return Err(UssError::NonCanonicalFieldElement);
+        }
+
+        let lhs = eval_poly_horner(&sig.coeffs, self.verifier_x as u128);
+        let mut rhs = self.evals[0];
+        for (i, &m_l) in msg.0.iter().enumerate() {
+            if m_l >= PRIME_P {
+                return Err(UssError::NonCanonicalFieldElement);
+            }
+            rhs = add_mod(rhs, mul_mod(m_l, self.evals[i + 1]));
+        }
+
+        if ct_eq_u128(lhs, rhs) {
+            Ok(())
+        } else {
+            Err(UssError::VerificationFailed)
+        }
+    }
+
+    /// Serialize this verifier share into canonical big-endian bytes.
+    pub fn to_bytes(&self) -> [u8; Self::BYTE_LEN] {
+        let mut out = [0u8; Self::BYTE_LEN];
+        out[0..8].copy_from_slice(&self.slot_id.to_be_bytes());
+        out[8..16].copy_from_slice(&self.verifier_x.to_be_bytes());
+        out[16..20].copy_from_slice(&(self.params.num_verifiers as u32).to_be_bytes());
+        out[20..24].copy_from_slice(&(self.params.collusion_threshold_k as u32).to_be_bytes());
+        for (i, &v) in self.evals.iter().enumerate() {
+            let off = 24 + i * 16;
+            out[off..off + 16].copy_from_slice(&v.to_be_bytes());
+        }
+        out
+    }
+
+    /// Deserialize and validate a canonical `UssVerifierShare`.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, UssError> {
+        if bytes.len() != Self::BYTE_LEN {
+            return Err(UssError::InvalidEncoding(format!(
+                "UssVerifierShare length {} != expected {}",
+                bytes.len(),
+                Self::BYTE_LEN
+            )));
+        }
+        let slot_id = u64::from_be_bytes(bytes[0..8].try_into().unwrap());
+        let verifier_x = u64::from_be_bytes(bytes[8..16].try_into().unwrap());
+        let num_verifiers = u32::from_be_bytes(bytes[16..20].try_into().unwrap()) as usize;
+        let degree_k = u32::from_be_bytes(bytes[20..24].try_into().unwrap()) as usize;
+        let params = UssParams::new(num_verifiers, degree_k)?;
+        let mut evals = [0u128; USS_NUM_POLYS];
+        for (i, dst) in evals.iter_mut().enumerate() {
+            let off = 24 + i * 16;
+            *dst = u128::from_be_bytes(bytes[off..off + 16].try_into().unwrap());
+        }
+        Self::from_raw(slot_id, verifier_x, params, evals)
+    }
+}
+
+impl fmt::Debug for UssVerifierShare {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UssVerifierShare")
+            .field("slot_id", &self.slot_id)
+            .field("verifier_x", &self.verifier_x)
+            .field("params", &self.params)
+            .field("evals", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Drop for UssVerifierShare {
+    fn drop(&mut self) {
+        for v in &mut self.evals {
+            zeroize_u128(v);
+        }
+    }
+}
+
+/// Public degree-`k` polynomial signature `sigma(X) = A_0(X) + sum(m_l * A_l(X))` over `F_(2^127 - 1)`.
+///
+/// Wire size is `10 + (k + 1) * 16` bytes (e.g., `74` bytes for `N=4, k=3`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UssSignature {
+    pub slot_id: u64,
+    pub degree_k: u16,
+    /// Coefficients `[c_0, c_1, ..., c_k]` in `F_(2^127 - 1)`.
+    pub coeffs: Vec<u128>,
+}
+
+impl UssSignature {
+    /// Serialize into canonical big-endian bytes (`slot_id(8) || degree_k(2) || coeffs((k+1)*16)`).
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(10 + self.coeffs.len() * 16);
+        out.extend_from_slice(&self.slot_id.to_be_bytes());
+        out.extend_from_slice(&self.degree_k.to_be_bytes());
+        for &c in &self.coeffs {
+            out.extend_from_slice(&c.to_be_bytes());
+        }
+        out
+    }
+
+    /// Deserialize and validate canonical field bounds and coefficient count.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, UssError> {
+        if bytes.len() < 10 {
+            return Err(UssError::InvalidEncoding("UssSignature truncated header".into()));
+        }
+        let slot_id = u64::from_be_bytes(bytes[0..8].try_into().unwrap());
+        let degree_k = u16::from_be_bytes(bytes[8..10].try_into().unwrap());
+        let poly_len = (degree_k as usize) + 1;
+        if poly_len > USS_MAX_VERIFIERS {
+            return Err(UssError::InvalidEncoding(format!(
+                "UssSignature degree_k={degree_k} exceeds max verifiers {USS_MAX_VERIFIERS}"
+            )));
+        }
+        let expected_len = 10 + poly_len * 16;
+        if bytes.len() != expected_len {
+            return Err(UssError::InvalidEncoding(format!(
+                "UssSignature length {} != expected {expected_len}",
+                bytes.len()
+            )));
+        }
+        let mut coeffs = Vec::with_capacity(poly_len);
+        for i in 0..poly_len {
+            let off = 10 + i * 16;
+            let c = u128::from_be_bytes(bytes[off..off + 16].try_into().unwrap());
+            if c >= PRIME_P {
+                return Err(UssError::NonCanonicalFieldElement);
+            }
+            coeffs.push(c);
+        }
+        Ok(Self {
+            slot_id,
+            degree_k,
+            coeffs,
+        })
+    }
+}
+
+/// One-time secret signing slot holding `L + 1 = 11` uniform degree-`k` polynomials over `F_(2^127 - 1)`.
+///
+/// Intentionally does **NOT** implement `Clone` or `Copy`: [`Self::sign_and_consume`] moves and
+/// volatile-zeroizes all secret polynomial coefficients immediately after producing one signature.
+pub struct UssSigningSlot {
+    pub slot_id: u64,
+    pub params: UssParams,
+    /// Flat row-major `(USS_NUM_POLYS) x (k + 1)` polynomial coefficients in `[0, PRIME_P)`.
+    coeffs: Vec<u128>,
+}
+
+impl UssSigningSlot {
+    /// Generate a fresh one-time `UssSigningSlot` **100% offline** using hardware QRNG / OS entropy.
+    pub fn generate(slot_id: u64, params: UssParams) -> Result<Self, UssError> {
+        let total = USS_NUM_POLYS * params.poly_len();
+        let coeffs = sample_best_field_elems(total);
+        Ok(Self {
+            slot_id,
+            params,
+            coeffs,
+        })
+    }
+
+    /// Construct from validated raw row-major coefficients (`USS_NUM_POLYS * (k + 1)` scalars).
+    pub fn from_raw(slot_id: u64, params: UssParams, coeffs: Vec<u128>) -> Result<Self, UssError> {
+        let expected = USS_NUM_POLYS * params.poly_len();
+        if coeffs.len() != expected {
+            return Err(UssError::InvalidEncoding(format!(
+                "UssSigningSlot coeff len {} != expected {expected}",
+                coeffs.len()
+            )));
+        }
+        if coeffs.iter().any(|&c| c >= PRIME_P) {
+            return Err(UssError::NonCanonicalFieldElement);
+        }
+        Ok(Self {
+            slot_id,
+            params,
+            coeffs,
+        })
+    }
+
+    /// Derive a single verifier's independent private share `vk_j` at point `verifier_x = verifier_id + 1`.
+    pub fn derive_verifier_share(&self, verifier_id: usize) -> Result<UssVerifierShare, UssError> {
+        if verifier_id >= self.params.num_verifiers {
+            return Err(UssError::InvalidVerifierPoint {
+                verifier_x: (verifier_id as u64) + 1,
+                max: self.params.num_verifiers,
+            });
+        }
+        let verifier_x = (verifier_id as u64) + 1;
+        let x = verifier_x as u128;
+        let poly_len = self.params.poly_len();
+        let mut evals = [0u128; USS_NUM_POLYS];
+        for (l, dst) in evals.iter_mut().enumerate() {
+            let start = l * poly_len;
+            *dst = eval_poly_horner(&self.coeffs[start..start + poly_len], x);
+        }
+        UssVerifierShare::from_raw(self.slot_id, verifier_x, self.params, evals)
+    }
+
+    /// Derive all `N` independent verifier shares `[vk_1, ..., vk_N]` offline for split delivery.
+    pub fn derive_all_verifier_shares(&self) -> Result<Vec<UssVerifierShare>, UssError> {
+        let mut shares = Vec::with_capacity(self.params.num_verifiers);
+        for vid in 0..self.params.num_verifiers {
+            shares.push(self.derive_verifier_share(vid)?);
+        }
+        Ok(shares)
+    }
+
+    /// Consume this one-time signing slot to sign `msg`, immediately volatile-zeroizing all secret
+    /// polynomial coefficients on drop.
+    pub fn sign_and_consume(self, msg: &UssMessageLimbs) -> UssSignature {
+        let poly_len = self.params.poly_len();
+        let mut sig_coeffs = vec![0u128; poly_len];
+
+        // Start with A_0(X) (the uniform one-time pad polynomial).
+        sig_coeffs.copy_from_slice(&self.coeffs[..poly_len]);
+
+        // Add sum_{l=1..=10} m_l * A_l(X) mod PRIME_P.
+        for (l, &m_l) in msg.0.iter().enumerate() {
+            let base = (l + 1) * poly_len;
+            for (dst, &a_coeff) in sig_coeffs.iter_mut().zip(&self.coeffs[base..base + poly_len]) {
+                *dst = add_mod(*dst, mul_mod(m_l, a_coeff));
+            }
+        }
+
+        let sig = UssSignature {
+            slot_id: self.slot_id,
+            degree_k: self.params.collusion_threshold_k as u16,
+            coeffs: sig_coeffs,
+        };
+        // `self` drops here and volatile-zeroizes every coefficient!
+        drop(self);
+        sig
+    }
+
+    fn raw_coeffs(&self) -> &[u128] {
+        &self.coeffs
+    }
+}
+
+impl fmt::Debug for UssSigningSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UssSigningSlot")
+            .field("slot_id", &self.slot_id)
+            .field("params", &self.params)
+            .field("coeffs", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Drop for UssSigningSlot {
+    fn drop(&mut self) {
+        for c in &mut self.coeffs {
+            zeroize_u128(c);
+        }
+    }
+}
+
+/// Per-verifier single-use USS key registry holding ONLY this single verifier's independent shares.
+///
+/// Enforces strict one-time burning (`burned_slots`) and serializes cleanly for crash-safe
+/// persistence inside `CrashSafeChainStore`.
+pub struct UssVerifierKeyStore {
+    verifier_x: u64,
+    active_shares: BTreeMap<([u8; 32], u64), UssVerifierShare>,
+    burned_slots: BTreeSet<([u8; 32], u64)>,
+}
+
+impl UssVerifierKeyStore {
+    /// Create a new single-verifier key store for evaluation coordinate `verifier_x >= 1`.
+    pub fn new(verifier_x: u64) -> Result<Self, UssError> {
+        if verifier_x == 0 || (verifier_x as usize) > USS_MAX_VERIFIERS {
+            return Err(UssError::InvalidVerifierPoint {
+                verifier_x,
+                max: USS_MAX_VERIFIERS,
+            });
+        }
+        Ok(Self {
+            verifier_x,
+            active_shares: BTreeMap::new(),
+            burned_slots: BTreeSet::new(),
+        })
+    }
+
+    /// This verifier's evaluation point `v_h >= 1`.
+    #[inline]
+    pub fn verifier_x(&self) -> u64 {
+        self.verifier_x
+    }
+
+    /// Install a user-provisioned verifier share for `account_id`, rejecting wrong `verifier_x`,
+    /// duplicates, or previously burned slots.
+    pub fn install_share(
+        &mut self,
+        account_id: [u8; 32],
+        share: UssVerifierShare,
+    ) -> Result<(), UssError> {
+        if share.verifier_x != self.verifier_x {
+            return Err(UssError::InvalidVerifierPoint {
+                verifier_x: share.verifier_x,
+                max: self.verifier_x as usize,
+            });
+        }
+        let key = (account_id, share.slot_id);
+        if self.burned_slots.contains(&key) {
+            return Err(UssError::SlotAlreadyBurned(share.slot_id));
+        }
+        if self.active_shares.contains_key(&key) {
+            return Err(UssError::DuplicateSlotId(share.slot_id));
+        }
+        self.active_shares.insert(key, share);
+        Ok(())
+    }
+
+    /// Verify `sig` over `msg` for `account_id` in constant time, IMMEDIATELY removing (and
+    /// volatile-zeroizing on drop) and marking `(account_id, sig.slot_id)` permanently burned.
+    pub fn verify_and_burn(
+        &mut self,
+        account_id: [u8; 32],
+        msg: &UssMessageLimbs,
+        sig: &UssSignature,
+    ) -> Result<(), UssError> {
+        let key = (account_id, sig.slot_id);
+        if self.burned_slots.contains(&key) {
+            return Err(UssError::SlotAlreadyBurned(sig.slot_id));
+        }
+        let Some(share) = self.active_shares.get(&key) else {
+            return Err(UssError::SlotNotFound(sig.slot_id));
+        };
+        share.verify(msg, sig)?;
+
+        // Verified in constant time — permanently burn and zeroize share immediately!
+        let consumed = self.active_shares.remove(&key);
+        drop(consumed);
+        self.burned_slots.insert(key);
+        Ok(())
+    }
+
+    /// Returns `true` if `(account_id, slot_id)` has already been permanently burned.
+    pub fn is_burned(&self, account_id: [u8; 32], slot_id: u64) -> bool {
+        self.burned_slots.contains(&(account_id, slot_id))
+    }
+
+    /// Number of active unused shares stored for `account_id`.
+    pub fn remaining_slots(&self, account_id: [u8; 32]) -> usize {
+        self.active_shares
+            .keys()
+            .filter(|(acct, _)| *acct == account_id)
+            .count()
+    }
+
+    /// Serialize entire verifier store (active shares + burned set) for crash-safe persistence.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(USS_STORE_MAGIC);
+        out.extend_from_slice(&self.verifier_x.to_be_bytes());
+        out.extend_from_slice(&(self.active_shares.len() as u32).to_be_bytes());
+        out.extend_from_slice(&(self.burned_slots.len() as u32).to_be_bytes());
+        for (&(acct, _), share) in &self.active_shares {
+            out.extend_from_slice(&acct);
+            out.extend_from_slice(&share.to_bytes());
+        }
+        for &(acct, slot_id) in &self.burned_slots {
+            out.extend_from_slice(&acct);
+            out.extend_from_slice(&slot_id.to_be_bytes());
+        }
+        out
+    }
+
+    /// Restore verifier store from bytes produced by [`Self::to_bytes`].
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, UssError> {
+        if bytes.len() < 24 || &bytes[0..8] != USS_STORE_MAGIC {
+            return Err(UssError::InvalidEncoding("invalid UssVerifierKeyStore header".into()));
+        }
+        let verifier_x = u64::from_be_bytes(bytes[8..16].try_into().unwrap());
+        let active_count = u32::from_be_bytes(bytes[16..20].try_into().unwrap()) as usize;
+        let burned_count = u32::from_be_bytes(bytes[20..24].try_into().unwrap()) as usize;
+
+        let active_entry_len = 32 + UssVerifierShare::BYTE_LEN;
+        let burned_entry_len = 32 + 8;
+        let expected_len = 24usize
+            .checked_add(
+                active_count
+                    .checked_mul(active_entry_len)
+                    .ok_or_else(|| UssError::InvalidEncoding("active_count overflow".into()))?,
+            )
+            .and_then(|v| {
+                v.checked_add(
+                    burned_count
+                        .checked_mul(burned_entry_len)
+                        .ok_or_else(|| UssError::InvalidEncoding("burned_count overflow".into()))
+                        .ok()?,
+                )
+            })
+            .ok_or_else(|| UssError::InvalidEncoding("store size overflow".into()))?;
+        if bytes.len() != expected_len {
+            return Err(UssError::InvalidEncoding(format!(
+                "UssVerifierKeyStore len {} != expected {expected_len}",
+                bytes.len()
+            )));
+        }
+
+        let mut store = Self::new(verifier_x)?;
+        let mut cursor = 24;
+        for _ in 0..active_count {
+            let mut acct = [0u8; 32];
+            acct.copy_from_slice(&bytes[cursor..cursor + 32]);
+            cursor += 32;
+            let share = UssVerifierShare::from_bytes(&bytes[cursor..cursor + UssVerifierShare::BYTE_LEN])?;
+            cursor += UssVerifierShare::BYTE_LEN;
+            store.install_share(acct, share)?;
+        }
+        for _ in 0..burned_count {
+            let mut acct = [0u8; 32];
+            acct.copy_from_slice(&bytes[cursor..cursor + 32]);
+            cursor += 32;
+            let slot_id = u64::from_be_bytes(bytes[cursor..cursor + 8].try_into().unwrap());
+            cursor += 8;
+            store.burned_slots.insert((acct, slot_id));
+        }
+        Ok(store)
+    }
+}
+
+impl fmt::Debug for UssVerifierKeyStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UssVerifierKeyStore")
+            .field("verifier_x", &self.verifier_x)
+            .field("active_shares", &self.active_shares.len())
+            .field("burned_slots", &self.burned_slots.len())
+            .finish()
+    }
+}
+
+/// Exclusive pure-std advisory lockfile guard (`create_new(true)`), automatically removed on `Drop`.
+struct ExclusiveLockGuard {
+    path: PathBuf,
+}
+
+impl ExclusiveLockGuard {
+    fn acquire(path: PathBuf) -> Result<Self, UssError> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let mut file = opts.open(&path).map_err(|e| {
+            if e.kind() == io::ErrorKind::AlreadyExists {
+                UssError::LockContention(format!(
+                    "lockfile {} already held by another process",
+                    path.display()
+                ))
+            } else {
+                UssError::Io(e)
+            }
+        })?;
+        let _ = writeln!(file, "pid={}", std::process::id());
+        let _ = file.sync_all();
+        Ok(Self { path })
+    }
+}
+
+impl Drop for ExclusiveLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Crash-safe, burn-before-sign WAL keystore for Pure-IT `UssSigningSlot`s (`0600` files,
+/// exclusive `.uss.lock`, WAL `fsync` + in-place disk zeroization BEFORE releasing any slot).
+pub struct UssWalBook {
+    data_path: PathBuf,
+    wal_path: PathBuf,
+    _lock: ExclusiveLockGuard,
+    data_file: File,
+    wal_file: File,
+    params: UssParams,
+    slots: BTreeMap<u64, UssSigningSlot>,
+    slot_offsets: BTreeMap<u64, u64>,
+    burned: BTreeSet<u64>,
+    total_records: u64,
+    next_slot_id: u64,
+}
+
+impl UssWalBook {
+    /// Companion WAL path (`<path>.wal`).
+    pub fn wal_path_for(path: &Path) -> PathBuf {
+        let mut os = path.as_os_str().to_os_string();
+        os.push(".wal");
+        PathBuf::from(os)
+    }
+
+    /// Companion exclusive lockfile path (`<path>.lock`).
+    pub fn lock_path_for(path: &Path) -> PathBuf {
+        let mut os = path.as_os_str().to_os_string();
+        os.push(".lock");
+        PathBuf::from(os)
+    }
+
+    #[inline]
+    fn record_bytes_for(params: UssParams) -> usize {
+        // slot_id(8) + state(1) + USS_NUM_POLYS * (k + 1) * 16
+        9 + USS_NUM_POLYS * params.poly_len() * 16
+    }
+
+    /// Create a fresh crash-safe `UssWalBook` with `num_slots` offline-generated one-time slots,
+    /// returning `(book, per_verifier_shares)` where `per_verifier_shares[v]` holds ONLY verifier
+    /// `v`'s independent shares across all `num_slots` slots.
+    pub fn create_offline(
+        path: impl AsRef<Path>,
+        params: UssParams,
+        num_slots: usize,
+    ) -> Result<(Self, Vec<Vec<UssVerifierShare>>), UssError> {
+        let data_path = path.as_ref().to_path_buf();
+        let wal_path = Self::wal_path_for(&data_path);
+        let lock_path = Self::lock_path_for(&data_path);
+        if let Some(parent) = data_path.parent()
+            && !parent.as_os_str().is_empty()
+            && !parent.exists()
+        {
+            fs::create_dir_all(parent)?;
+            #[cfg(unix)]
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+        let lock = ExclusiveLockGuard::acquire(lock_path)?;
+
+        let mut data_file = open_owner_file(&data_path, true)?;
+        let mut wal_file = open_owner_file(&wal_path, true)?;
+
+        let mut hdr = [0u8; USS_DATA_HEADER_LEN as usize];
+        hdr[0..8].copy_from_slice(USS_DATA_MAGIC);
+        hdr[8..12].copy_from_slice(&USS_DATA_VERSION.to_be_bytes());
+        hdr[12..16].copy_from_slice(&(params.num_verifiers as u32).to_be_bytes());
+        hdr[16..20].copy_from_slice(&(params.collusion_threshold_k as u32).to_be_bytes());
+        data_file.write_all(&hdr)?;
+        data_file.sync_all()?;
+
+        wal_file.write_all(USS_WAL_MAGIC)?;
+        wal_file.sync_all()?;
+        sync_parent_dir(&data_path)?;
+
+        let mut book = Self {
+            data_path,
+            wal_path,
+            _lock: lock,
+            data_file,
+            wal_file,
+            params,
+            slots: BTreeMap::new(),
+            slot_offsets: BTreeMap::new(),
+            burned: BTreeSet::new(),
+            total_records: 0,
+            next_slot_id: 0,
+        };
+
+        let mut per_verifier: Vec<Vec<UssVerifierShare>> = (0..params.num_verifiers)
+            .map(|_| Vec::with_capacity(num_slots))
+            .collect();
+        let mut initial_slots = Vec::with_capacity(num_slots);
+        for i in 0..num_slots {
+            let slot = UssSigningSlot::generate(i as u64, params)?;
+            for (v, bucket) in per_verifier.iter_mut().enumerate() {
+                bucket.push(slot.derive_verifier_share(v)?);
+            }
+            initial_slots.push(slot);
+        }
+        book.append_slots(initial_slots)?;
+        Ok((book, per_verifier))
+    }
+
+    /// Open and crash-recover an existing `UssWalBook`, replaying `.wal` and zeroing any
+    /// interrupted burn slots on disk before returning.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, UssError> {
+        let data_path = path.as_ref().to_path_buf();
+        let wal_path = Self::wal_path_for(&data_path);
+        let lock = ExclusiveLockGuard::acquire(Self::lock_path_for(&data_path))?;
+
+        let mut data_file = open_owner_file(&data_path, false)?;
+        let data_len = data_file.metadata()?.len();
+        if data_len < USS_DATA_HEADER_LEN {
+            return Err(UssError::CorruptStorage("USS data file shorter than header".into()));
+        }
+
+        let mut hdr = [0u8; USS_DATA_HEADER_LEN as usize];
+        data_file.seek(SeekFrom::Start(0))?;
+        data_file.read_exact(&mut hdr)?;
+        if &hdr[0..8] != USS_DATA_MAGIC {
+            return Err(UssError::CorruptStorage("invalid USS data magic".into()));
+        }
+        let ver = u32::from_be_bytes(hdr[8..12].try_into().unwrap());
+        if ver != USS_DATA_VERSION {
+            return Err(UssError::CorruptStorage(format!("unsupported USS version {ver}")));
+        }
+        let num_verifiers = u32::from_be_bytes(hdr[12..16].try_into().unwrap()) as usize;
+        let degree_k = u32::from_be_bytes(hdr[16..20].try_into().unwrap()) as usize;
+        let params = UssParams::new(num_verifiers, degree_k)?;
+
+        let rec_bytes = Self::record_bytes_for(params);
+        let body_len = data_len - USS_DATA_HEADER_LEN;
+        let total_records = body_len / rec_bytes as u64;
+        let valid_len = USS_DATA_HEADER_LEN + total_records * rec_bytes as u64;
+
+        let mut needs_sync = false;
+        if valid_len != data_len {
+            let tail_len = (data_len - valid_len) as usize;
+            let zeros = vec![0u8; tail_len];
+            data_file.seek(SeekFrom::Start(valid_len))?;
+            data_file.write_all(&zeros)?;
+            data_file.set_len(valid_len)?;
+            needs_sync = true;
+        }
+
+        let mut slots = BTreeMap::new();
+        let mut slot_offsets = BTreeMap::new();
+        let mut burned = BTreeSet::new();
+        let mut next_slot_id: u64 = 0;
+        let mut wipe_indices: Vec<u64> = Vec::new();
+        let mut rec_buf = vec![0u8; rec_bytes];
+
+        data_file.seek(SeekFrom::Start(USS_DATA_HEADER_LEN))?;
+        for rec_idx in 0..total_records {
+            data_file.read_exact(&mut rec_buf)?;
+            let slot_id = u64::from_be_bytes(rec_buf[0..8].try_into().unwrap());
+            let state = rec_buf[8];
+            let next = slot_id.saturating_add(1);
+            if next > next_slot_id {
+                next_slot_id = next;
+            }
+            match state {
+                USS_SLOT_BURNED => {
+                    if burned.contains(&slot_id) || slots.contains_key(&slot_id) {
+                        zeroize_slice(&mut rec_buf);
+                        return Err(UssError::CorruptStorage(format!("duplicate slot_id {slot_id}")));
+                    }
+                    burned.insert(slot_id);
+                    if rec_buf[9..].iter().any(|&b| b != 0) {
+                        wipe_indices.push(rec_idx);
+                    }
+                }
+                USS_SLOT_ACTIVE => {
+                    if burned.contains(&slot_id) || slots.contains_key(&slot_id) {
+                        zeroize_slice(&mut rec_buf);
+                        return Err(UssError::CorruptStorage(format!("duplicate slot_id {slot_id}")));
+                    }
+                    let coeff_count = USS_NUM_POLYS * params.poly_len();
+                    let mut coeffs = Vec::with_capacity(coeff_count);
+                    for i in 0..coeff_count {
+                        let off = 9 + i * 16;
+                        coeffs.push(u128::from_be_bytes(rec_buf[off..off + 16].try_into().unwrap()));
+                    }
+                    let slot = UssSigningSlot::from_raw(slot_id, params, coeffs)?;
+                    slots.insert(slot_id, slot);
+                    slot_offsets.insert(slot_id, rec_idx);
+                }
+                other => {
+                    zeroize_slice(&mut rec_buf);
+                    return Err(UssError::CorruptStorage(format!(
+                        "invalid USS slot state 0x{other:02x}"
+                    )));
+                }
+            }
+        }
+        zeroize_slice(&mut rec_buf);
+
+        // Fail closed if companion WAL is missing for a non-empty book.
+        let mut wal_file = if wal_path.exists() {
+            open_owner_file(&wal_path, false)?
+        } else if total_records > 0 {
+            return Err(UssError::CorruptStorage(
+                "companion USS WAL file missing for non-empty keystore (refusing to risk reuse)"
+                    .into(),
+            ));
+        } else {
+            let mut f = open_owner_file(&wal_path, true)?;
+            f.write_all(USS_WAL_MAGIC)?;
+            f.sync_all()?;
+            sync_parent_dir(&wal_path)?;
+            f
+        };
+
+        let wal_len = wal_file.metadata()?.len();
+        let mut wal_burned = BTreeSet::new();
+        if wal_len < USS_WAL_HEADER_LEN {
+            return Err(UssError::CorruptStorage("USS WAL shorter than header".into()));
+        }
+        let mut wal_hdr = [0u8; USS_WAL_HEADER_LEN as usize];
+        wal_file.seek(SeekFrom::Start(0))?;
+        wal_file.read_exact(&mut wal_hdr)?;
+        if &wal_hdr != USS_WAL_MAGIC {
+            return Err(UssError::CorruptStorage("invalid USS WAL magic".into()));
+        }
+
+        let wal_body = wal_len - USS_WAL_HEADER_LEN;
+        let num_wal_recs = wal_body / USS_WAL_RECORD_LEN as u64;
+        let has_partial = wal_body % (USS_WAL_RECORD_LEN as u64) != 0;
+        let mut valid_wal_end = USS_WAL_HEADER_LEN;
+        let mut wal_rec = [0u8; USS_WAL_RECORD_LEN];
+
+        for i in 0..num_wal_recs {
+            wal_file.read_exact(&mut wal_rec)?;
+            let op = wal_rec[0];
+            let sid = u64::from_be_bytes(wal_rec[1..9].try_into().unwrap());
+            let sid_inv = u64::from_be_bytes(wal_rec[9..17].try_into().unwrap());
+            if op == USS_WAL_OP_BURN && sid_inv == !sid {
+                wal_burned.insert(sid);
+                valid_wal_end = USS_WAL_HEADER_LEN + (i + 1) * USS_WAL_RECORD_LEN as u64;
+            } else if i + 1 == num_wal_recs && !has_partial {
+                break;
+            } else {
+                return Err(UssError::CorruptStorage(format!(
+                    "corrupt mid-WAL USS record at index {i}"
+                )));
+            }
+        }
+
+        if valid_wal_end != wal_len {
+            wal_file.set_len(valid_wal_end)?;
+            wal_file.sync_all()?;
+        }
+
+        for sid in wal_burned {
+            burned.insert(sid);
+            if sid.saturating_add(1) > next_slot_id {
+                next_slot_id = sid.saturating_add(1);
+            }
+            if let Some(slot) = slots.remove(&sid) {
+                drop(slot);
+            }
+            if let Some(rec_idx) = slot_offsets.remove(&sid) {
+                wipe_indices.push(rec_idx);
+            }
+        }
+
+        if !wipe_indices.is_empty() {
+            let zeros = vec![0u8; rec_bytes - 8];
+            for rec_idx in wipe_indices {
+                let off = USS_DATA_HEADER_LEN + rec_idx * rec_bytes as u64 + 8;
+                data_file.seek(SeekFrom::Start(off))?;
+                data_file.write_all(&zeros)?;
+            }
+            needs_sync = true;
+        }
+        if needs_sync {
+            data_file.sync_all()?;
+        }
+
+        Ok(Self {
+            data_path,
+            wal_path,
+            _lock: lock,
+            data_file,
+            wal_file,
+            params,
+            slots,
+            slot_offsets,
+            burned,
+            total_records,
+            next_slot_id,
+        })
+    }
+
+    /// Configured USS parameters.
+    #[inline]
+    pub fn params(&self) -> UssParams {
+        self.params
+    }
+
+    /// Path to the binary data file.
+    #[inline]
+    pub fn data_path(&self) -> &Path {
+        &self.data_path
+    }
+
+    /// Path to the companion WAL file.
+    #[inline]
+    pub fn wal_path(&self) -> &Path {
+        &self.wal_path
+    }
+
+    /// Remaining unused one-time signing slots.
+    #[inline]
+    pub fn remaining(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Returns `true` if `slot_id` has been permanently burned.
+    #[inline]
+    pub fn is_burned(&self, slot_id: u64) -> bool {
+        self.burned.contains(&slot_id)
+    }
+
+    /// Next monotonic `slot_id` to allocate when appending new slots.
+    #[inline]
+    pub fn next_slot_id(&self) -> u64 {
+        self.next_slot_id
+    }
+
+    /// Lowest unused `slot_id` currently available for signing.
+    #[inline]
+    pub fn peek_next_slot_id(&self) -> Option<u64> {
+        self.slots.keys().next().copied()
+    }
+
+    /// Append newly generated `UssSigningSlot`s atomically (`fsync`ed).
+    pub fn append_slots(&mut self, new_slots: Vec<UssSigningSlot>) -> Result<(), UssError> {
+        if new_slots.is_empty() {
+            return Ok(());
+        }
+        let mut seen = BTreeSet::new();
+        for s in &new_slots {
+            if s.params != self.params {
+                return Err(UssError::InvalidParams("slot params mismatch".into()));
+            }
+            if self.burned.contains(&s.slot_id)
+                || self.slots.contains_key(&s.slot_id)
+                || !seen.insert(s.slot_id)
+            {
+                return Err(UssError::DuplicateSlotId(s.slot_id));
+            }
+        }
+        let rec_bytes = Self::record_bytes_for(self.params);
+        let mut buf = vec![0u8; rec_bytes * new_slots.len()];
+        for (i, slot) in new_slots.iter().enumerate() {
+            let base = i * rec_bytes;
+            buf[base..base + 8].copy_from_slice(&slot.slot_id.to_be_bytes());
+            buf[base + 8] = USS_SLOT_ACTIVE;
+            for (j, &c) in slot.raw_coeffs().iter().enumerate() {
+                let off = base + 9 + j * 16;
+                buf[off..off + 16].copy_from_slice(&c.to_be_bytes());
+            }
+        }
+        let res = (|| -> io::Result<()> {
+            self.data_file.seek(SeekFrom::End(0))?;
+            self.data_file.write_all(&buf)?;
+            self.data_file.sync_all()?;
+            Ok(())
+        })();
+        zeroize_slice(&mut buf);
+        res?;
+
+        for slot in new_slots {
+            let rec_idx = self.total_records;
+            self.total_records += 1;
+            let next = slot.slot_id.saturating_add(1);
+            if next > self.next_slot_id {
+                self.next_slot_id = next;
+            }
+            self.slot_offsets.insert(slot.slot_id, rec_idx);
+            self.slots.insert(slot.slot_id, slot);
+        }
+        Ok(())
+    }
+
+    /// Crash-safe burn-before-sign:
+    /// 1. Append `[0xC1 | slot_id | !slot_id]` to `.wal` and `fsync`.
+    /// 2. Remove slot from RAM and overwrite disk record with zeros + `fsync`.
+    /// 3. ONLY THEN compute `UssSignature` and volatile-zeroize the slot on drop.
+    pub fn sign_next_crash_safe(&mut self, msg: &UssMessageLimbs) -> Result<UssSignature, UssError> {
+        let Some(&slot_id) = self.slots.keys().next() else {
+            return Err(UssError::SlotsExhausted);
+        };
+        let slot = self.pop_and_burn_slot(slot_id)?;
+        Ok(slot.sign_and_consume(msg))
+    }
+
+    /// Crash-safe burn-before-sign for a specific `slot_id`.
+    pub fn sign_slot_crash_safe(
+        &mut self,
+        slot_id: u64,
+        msg: &UssMessageLimbs,
+    ) -> Result<UssSignature, UssError> {
+        let slot = self.pop_and_burn_slot(slot_id)?;
+        Ok(slot.sign_and_consume(msg))
+    }
+
+    /// Burn-before-emit: durably commits WAL burn + disk wipe before returning the slot.
+    pub fn pop_and_burn_slot(&mut self, slot_id: u64) -> Result<UssSigningSlot, UssError> {
+        if self.burned.contains(&slot_id) {
+            return Err(UssError::SlotAlreadyBurned(slot_id));
+        }
+        let Some(&rec_idx) = self.slot_offsets.get(&slot_id) else {
+            return Err(UssError::SlotNotFound(slot_id));
+        };
+
+        // Step 1: WAL burn + fsync FIRST!
+        let mut wal_rec = [0u8; USS_WAL_RECORD_LEN];
+        wal_rec[0] = USS_WAL_OP_BURN;
+        wal_rec[1..9].copy_from_slice(&slot_id.to_be_bytes());
+        wal_rec[9..17].copy_from_slice(&(!slot_id).to_be_bytes());
+        self.wal_file.seek(SeekFrom::End(0))?;
+        self.wal_file.write_all(&wal_rec)?;
+        self.wal_file.sync_all()?;
+
+        // Immediately retire from RAM before wiping disk.
+        self.slot_offsets.remove(&slot_id);
+        self.burned.insert(slot_id);
+        let slot = self.slots.remove(&slot_id).expect("slots/offsets in sync");
+
+        // Step 2: Overwrite state + all polynomial coefficients on disk with zeros + fsync.
+        let rec_bytes = Self::record_bytes_for(self.params);
+        let wipe_off = USS_DATA_HEADER_LEN + rec_idx * rec_bytes as u64 + 8;
+        let zeros = vec![0u8; rec_bytes - 8];
+        self.data_file.seek(SeekFrom::Start(wipe_off))?;
+        self.data_file.write_all(&zeros)?;
+        self.data_file.sync_all()?;
+
+        Ok(slot)
+    }
+}
+
+impl fmt::Debug for UssWalBook {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UssWalBook")
+            .field("data_path", &self.data_path)
+            .field("params", &self.params)
+            .field("remaining", &self.slots.len())
+            .field("burned", &self.burned.len())
+            .finish()
+    }
+}
+
+fn open_owner_file(path: &Path, create_new_trunc: bool) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true);
+    if create_new_trunc {
+        opts.create(true).truncate(true);
+    }
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let file = opts.open(path)?;
+    #[cfg(unix)]
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    Ok(file)
+}
+
+fn sync_parent_dir(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        if let Some(parent) = path.parent() {
+            let dir = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            if let Ok(d) = File::open(dir) {
+                d.sync_all()?;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::field::{inv_mod, sub_mod};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_path(label: &str) -> PathBuf {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "vernam_uss_test_{}_{}_{}.bin",
+            label,
+            std::process::id(),
+            seq
+        ))
+    }
+
+    fn cleanup_book(path: &Path) {
+        let _ = fs::remove_file(path);
+        let _ = fs::remove_file(UssWalBook::wal_path_for(path));
+        let _ = fs::remove_file(UssWalBook::lock_path_for(path));
+    }
+
+    #[test]
+    fn test_it_uss_n_minus_1_collusion_unconditional_forgery_resistance() {
+        // N = 16 verifiers, k = 15 (93.75% dishonest majority — 15 of 16 colluding verifiers!).
+        let n = 16usize;
+        let params = UssParams::full_dishonest_majority(n).expect("valid params");
+        assert_eq!(params.collusion_threshold_k, 15);
+
+        let slot = UssSigningSlot::generate(42, params).expect("generate slot");
+        let all_shares = slot.derive_all_verifier_shares().expect("derive shares");
+        assert_eq!(all_shares.len(), n);
+
+        let msg = UssMessageLimbs::pack_bytes_injective(b"transfer:alice->bob:500:nonce=1")
+            .expect("pack msg");
+        let sig = slot.sign_and_consume(&msg);
+
+        // Every verifier (including the single honest verifier V_15 at x=16) accepts valid sig.
+        for share in &all_shares {
+            share.verify(&msg, &sig).expect("honest verify");
+        }
+
+        // Now suppose 15 corrupt verifiers (V_0..V_14) pool ALL their shares AND observe (sig, msg)
+        // and attempt to forge a valid signature for a DIFFERENT message `forged_msg` against the
+        // single remaining honest verifier V_15 (x = 16)!
+        // Algebraically: even knowing all 15 corrupt evaluations A_l(1..15) AND sigma(1..16),
+        // the adversary tries substituting any degree-15 polynomial matching all 15 corrupt verifiers'
+        // expected target values on `forged_msg` — its value at x = 16 is information-theoretically
+        // independent of V_15's true target (only 1 / (2^127 - 1) chance of matching!).
+        let forged_msg = UssMessageLimbs::pack_bytes_injective(b"transfer:alice->mallory:999999:nonce=1")
+            .expect("pack forged");
+        let honest_share = &all_shares[n - 1];
+
+        // Corrupt coalition interpolates a degree-15 polynomial matching all 15 corrupt points on
+        // `forged_msg` plus an arbitrary guessed value at x = 0.
+        let mut points: Vec<(u128, u128)> = Vec::with_capacity(n);
+        points.push((0u128, 123_456_789u128));
+        for corrupt in &all_shares[..n - 1] {
+            let mut target = corrupt.evals()[0];
+            for (l, &m_l) in forged_msg.as_limbs().iter().enumerate() {
+                target = add_mod(target, mul_mod(m_l, corrupt.evals()[l + 1]));
+            }
+            points.push((corrupt.verifier_x as u128, target));
+        }
+        // Build exact degree-15 Lagrange polynomial through those 16 points.
+        let mut forged_coeffs = vec![0u128; n];
+        for i in 0..n {
+            let (xi, yi) = points[i];
+            let mut basis = vec![1u128];
+            let mut denom = 1u128;
+            for j in 0..n {
+                if i == j {
+                    continue;
+                }
+                let xj = points[j].0;
+                denom = mul_mod(denom, sub_mod(xi, xj));
+                // multiply basis by (X - xj)
+                let mut next = vec![0u128; basis.len() + 1];
+                let neg_xj = sub_mod(0, xj);
+                for (d, &c) in basis.iter().enumerate() {
+                    next[d] = add_mod(next[d], mul_mod(c, neg_xj));
+                    next[d + 1] = add_mod(next[d + 1], c);
+                }
+                basis = next;
+            }
+            let scale = mul_mod(yi, inv_mod(denom));
+            for (d, &c) in basis.iter().enumerate() {
+                forged_coeffs[d] = add_mod(forged_coeffs[d], mul_mod(c, scale));
+            }
+        }
+        let forged_sig = UssSignature {
+            slot_id: 42,
+            degree_k: (n - 1) as u16,
+            coeffs: forged_coeffs,
+        };
+
+        // Every single corrupt verifier accepts the forged polynomial...
+        for corrupt in &all_shares[..n - 1] {
+            corrupt
+                .verify(&forged_msg, &forged_sig)
+                .expect("corrupt verifier point matches");
+        }
+        // ...and the ONE remaining honest verifier UNCONDITIONALLY REJECTS it!
+        assert!(matches!(
+            honest_share.verify(&forged_msg, &forged_sig),
+            Err(UssError::VerificationFailed)
+        ));
+    }
+
+    #[test]
+    fn test_it_uss_99_percent_adversary_100_verifiers() {
+        // 99 of 100 verifiers corrupt (99% dishonest majority)!
+        let params = UssParams::full_dishonest_majority(100).expect("100 verifiers");
+        let slot = UssSigningSlot::generate(7, params).expect("generate slot");
+        let honest_v99 = slot.derive_verifier_share(99).expect("honest share");
+        let msg = UssMessageLimbs::pack_bytes_injective(b"99-percent-test").unwrap();
+        let mut sig = slot.sign_and_consume(&msg);
+
+        honest_v99.verify(&msg, &sig).expect("valid sig passes");
+        sig.coeffs[0] = add_mod(sig.coeffs[0], 1);
+        assert!(matches!(
+            honest_v99.verify(&msg, &sig),
+            Err(UssError::VerificationFailed)
+        ));
+    }
+
+    #[test]
+    fn test_uss_verifier_store_single_use_and_persistence() {
+        let params = UssParams::full_dishonest_majority(4).unwrap();
+        let slot = UssSigningSlot::generate(1, params).unwrap();
+        let share_v0 = slot.derive_verifier_share(0).unwrap();
+        let acct = [0xABu8; 32];
+
+        let mut store = UssVerifierKeyStore::new(1).unwrap();
+        store.install_share(acct, share_v0).unwrap();
+        assert_eq!(store.remaining_slots(acct), 1);
+
+        let msg = UssMessageLimbs::pack_bytes_injective(b"spend-100").unwrap();
+        let sig = slot.sign_and_consume(&msg);
+
+        // First verification succeeds and permanently burns slot 1.
+        store.verify_and_burn(acct, &msg, &sig).expect("first verify");
+        assert!(store.is_burned(acct, 1));
+        assert_eq!(store.remaining_slots(acct), 0);
+
+        // Replay rejected immediately.
+        assert!(matches!(
+            store.verify_and_burn(acct, &msg, &sig),
+            Err(UssError::SlotAlreadyBurned(1))
+        ));
+
+        // Serialization roundtrip preserves burned set across node restart!
+        let raw = store.to_bytes();
+        let mut restored = UssVerifierKeyStore::from_bytes(&raw).expect("restore store");
+        assert!(restored.is_burned(acct, 1));
+        assert!(matches!(
+            restored.verify_and_burn(acct, &msg, &sig),
+            Err(UssError::SlotAlreadyBurned(1))
+        ));
+    }
+
+    #[test]
+    fn test_uss_wal_book_crash_recovery_and_lock_guard() {
+        let path = temp_path("wal_crash");
+        cleanup_book(&path);
+
+        let params = UssParams::full_dishonest_majority(4).unwrap();
+        let shares = {
+            let (mut book, per_v) = UssWalBook::create_offline(&path, params, 3).expect("create");
+            assert_eq!(book.remaining(), 3);
+
+            // Second concurrent open must fail closed due to exclusive .lock file.
+            assert!(matches!(
+                UssWalBook::open(&path),
+                Err(UssError::LockContention(_))
+            ));
+
+            let msg = UssMessageLimbs::pack_bytes_injective(b"wal-tx-0").unwrap();
+            let sig0 = book.sign_next_crash_safe(&msg).expect("sign slot 0");
+            assert_eq!(sig0.slot_id, 0);
+            for v in 0..4 {
+                per_v[v][0].verify(&msg, &sig0).expect("verify slot 0");
+            }
+            assert!(book.is_burned(0));
+            assert_eq!(book.remaining(), 2);
+            per_v
+        };
+
+        // Simulate crash AFTER WAL burn record for slot 1 was fsynced BEFORE disk slot 1 was wiped,
+        // plus torn trailing garbage bytes in WAL!
+        {
+            let wal_path = UssWalBook::wal_path_for(&path);
+            let mut wf = OpenOptions::new().append(true).open(&wal_path).unwrap();
+            let mut rec = [0u8; USS_WAL_RECORD_LEN];
+            rec[0] = USS_WAL_OP_BURN;
+            rec[1..9].copy_from_slice(&1u64.to_be_bytes());
+            rec[9..17].copy_from_slice(&(!1u64).to_be_bytes());
+            wf.write_all(&rec).unwrap();
+            wf.write_all(&[0xDE, 0xAD, 0xBE]).unwrap(); // torn tail
+            wf.sync_all().unwrap();
+        }
+
+        let mut reopened = UssWalBook::open(&path).expect("crash-recover USS WAL");
+        assert!(reopened.is_burned(0));
+        assert!(reopened.is_burned(1), "WAL-committed burn for slot 1 MUST stay burned");
+        assert_eq!(reopened.remaining(), 1);
+        assert_eq!(reopened.peek_next_slot_id(), Some(2));
+
+        let msg2 = UssMessageLimbs::pack_bytes_injective(b"wal-tx-2").unwrap();
+        let sig2 = reopened.sign_next_crash_safe(&msg2).expect("sign slot 2");
+        assert_eq!(sig2.slot_id, 2);
+        shares[3][2].verify(&msg2, &sig2).expect("verify slot 2");
+        assert!(matches!(
+            reopened.sign_next_crash_safe(&msg2),
+            Err(UssError::SlotsExhausted)
+        ));
+
+        drop(reopened);
+        cleanup_book(&path);
+    }
+
+    #[test]
+    fn test_uss_signature_and_share_binary_roundtrip() {
+        let params = UssParams::full_dishonest_majority(5).unwrap();
+        let slot = UssSigningSlot::generate(99, params).unwrap();
+        let share = slot.derive_verifier_share(4).unwrap();
+        let share_bytes = share.to_bytes();
+        let share_dec = UssVerifierShare::from_bytes(&share_bytes).unwrap();
+        assert_eq!(share, share_dec);
+
+        let msg = UssMessageLimbs::pack_bytes_injective(b"roundtrip-payload").unwrap();
+        let sig = slot.sign_and_consume(&msg);
+        let sig_bytes = sig.to_bytes();
+        let sig_dec = UssSignature::from_bytes(&sig_bytes).unwrap();
+        assert_eq!(sig, sig_dec);
+        share_dec.verify(&msg, &sig_dec).unwrap();
+    }
+}
