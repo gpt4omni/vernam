@@ -156,6 +156,8 @@ const MSG_PEER_GAMMA_REVEAL: u8 = 0x17;
 const MSG_PEER_PSS_COMMIT: u8 = 0x18;
 const MSG_PEER_PSS_ECHO: u8 = 0x19;
 const MSG_PEER_TX_ECHO: u8 = 0x1A;
+// HIGH-11: Pre-turnstile unanimous bucket_seq echo preventing single-V0 equivocation deadlocks.
+const MSG_PEER_SEQ_ECHO: u8 = 0x1B;
 // H-05: Bracha 2-round Reliable Broadcast (`ECHO` + `READY`) wire tags for TX, PSS, and MINT.
 const MSG_PEER_TX_READY: u8 = 0x1C;
 const MSG_PEER_PSS_READY: u8 = 0x1D;
@@ -165,6 +167,9 @@ const MSG_CLIENT_MINT: u8 = 0x20;
 const MSG_CLIENT_TRANSFER: u8 = 0x21;
 const MSG_CLIENT_QUERY_BALANCE: u8 = 0x22;
 const MSG_CLIENT_PSS_REFRESH: u8 = 0x23;
+// HIGH-11: Peer Bracha decision state-sync request/response for recovering lagged/partitioned peers.
+const MSG_PEER_BRACHA_SYNC_REQ: u8 = 0x24;
+const MSG_PEER_BRACHA_SYNC_RESP: u8 = 0x25;
 const MSG_DAEMON_MINT_ACK: u8 = 0x30;
 const MSG_DAEMON_TX_REPLY: u8 = 0x31;
 const MSG_DAEMON_BALANCE_REPLY: u8 = 0x32;
@@ -181,10 +186,20 @@ const ROUND_PSS_VERIFY: u8 = 6;
 const ROUND_PSS_COMMIT: u8 = 7;
 const ROUND_PSS_ECHO: u8 = 8;
 const ROUND_TX_ECHO: u8 = 9;
+const ROUND_SEQ_ECHO: u8 = 10;
 const ROUND_TX_READY: u8 = 11;
 const ROUND_PSS_READY: u8 = 12;
 const ROUND_MINT_ECHO: u8 = 13;
 const ROUND_MINT_READY: u8 = 14;
+
+// HIGH-11: Status tags for peer Bracha state-sync replies.
+const BRACHA_SYNC_STATUS_ABSENT: u8 = 0;
+const BRACHA_SYNC_STATUS_COMMITTED: u8 = 1;
+const BRACHA_SYNC_STATUS_PENDING: u8 = 2;
+const BRACHA_SYNC_STATUS_UNKNOWN: u8 = 3;
+
+/// Maximum retained unresolved Bracha sync-log entries before latching global fail-closed quarantine.
+const MAX_BRACHA_SYNC_LOG_ENTRIES: usize = MAX_PENDING_MAILBOXES * 4;
 
 // Reply status codes for `MSG_DAEMON_TX_REPLY`.
 const TX_STATUS_COMMITTED: u8 = 0;
@@ -347,6 +362,44 @@ fn fill_random_field_elems(out: &mut [u128]) {
 fn zeroize_u128_slice(slice: &mut [u128]) {
     for v in slice.iter_mut() {
         zeroize_u128(v);
+    }
+}
+
+/// MED-15: RAII volatile-zeroizing wrapper for a single secret `u128` field element.
+struct ZeroizeU128(u128);
+
+impl Drop for ZeroizeU128 {
+    fn drop(&mut self) {
+        zeroize_u128(&mut self.0);
+    }
+}
+
+/// MED-15: RAII volatile-zeroizing wrapper for a fixed-size array of secret `u128` elements.
+struct ZeroizeU128Array<const N: usize>([u128; N]);
+
+impl<const N: usize> Drop for ZeroizeU128Array<N> {
+    fn drop(&mut self) {
+        zeroize_u128_slice(&mut self.0);
+    }
+}
+
+/// MED-15: RAII volatile-zeroizing wrapper for a heap `Vec<u128>` of secret elements.
+struct ZeroizeU128Vec(Vec<u128>);
+
+impl Drop for ZeroizeU128Vec {
+    fn drop(&mut self) {
+        zeroize_u128_slice(&mut self.0);
+    }
+}
+
+/// MED-15: RAII volatile-zeroizing wrapper for a 2D `[ [u128; M]; N ]` share matrix.
+struct ZeroizeU128Matrix<const ROWS: usize, const COLS: usize>([[u128; COLS]; ROWS]);
+
+impl<const ROWS: usize, const COLS: usize> Drop for ZeroizeU128Matrix<ROWS, COLS> {
+    fn drop(&mut self) {
+        for row in &mut self.0 {
+            zeroize_u128_slice(row);
+        }
     }
 }
 
@@ -691,6 +744,9 @@ fn max_payload_for_msg_type(msg_type: u8) -> Result<usize, DistributedMpcError> 
         | MSG_PEER_PSS_READY
         | MSG_PEER_MINT_ECHO
         | MSG_PEER_MINT_READY => Ok(BrachaDigestPayload::BYTE_LEN),
+        MSG_PEER_SEQ_ECHO => Ok(SeqEchoPayload::BYTE_LEN),
+        MSG_PEER_BRACHA_SYNC_REQ => Ok(BrachaSyncReqPayload::BYTE_LEN),
+        MSG_PEER_BRACHA_SYNC_RESP => Ok(BrachaSyncRespPayload::BYTE_LEN),
         MSG_PEER_GAMMA_REVEAL => Ok(GammaRevealPayload::BYTE_LEN),
         MSG_CLIENT_MINT => Ok(64),
         MSG_CLIENT_TRANSFER => Ok(MAX_CLIENT_PAYLOAD_BYTES),
@@ -1121,10 +1177,10 @@ impl LocalBeaverBank {
         // - 1 triple: 8
         // - 1 rho: 2 (r1, r2) + 1 non-zero rho0
         const ELEMS_PER_TX: usize = DIST_SQUARES_PER_TX * 5 + (3 + DIST_BUCKET_SIZE * 5) + 8 + 2;
-        let mut entropy = vec![0u128; ELEMS_PER_TX];
+        let mut entropy = ZeroizeU128Vec(vec![0u128; ELEMS_PER_TX]);
 
         for _ in 0..tx_capacity {
-            fill_random_field_elems(&mut entropy);
+            fill_random_field_elems(&mut entropy.0);
             let mut off = 0usize;
 
             let mut per_val_sq: [Vec<LocalBeaverSquare>; DIST_NUM_VALIDATORS] = [
@@ -1134,36 +1190,40 @@ impl LocalBeaverBank {
                 Vec::with_capacity(DIST_SQUARES_PER_TX),
             ];
             for _ in 0..DIST_SQUARES_PER_TX {
-                let mut a0 = entropy[off];
+                let mut a0 = entropy.0[off];
                 let mut sq0 = mul_mod(a0, a0);
-                let a = eval_poly_3_of_4(a0, entropy[off + 1], entropy[off + 2]);
-                let a_sq = eval_poly_3_of_4(sq0, entropy[off + 3], entropy[off + 4]);
+                let mut a = eval_poly_3_of_4(a0, entropy.0[off + 1], entropy.0[off + 2]);
+                let mut a_sq = eval_poly_3_of_4(sq0, entropy.0[off + 3], entropy.0[off + 4]);
                 for i in 0..DIST_NUM_VALIDATORS {
                     per_val_sq[i].push(LocalBeaverSquare {
                         a_i: a[i],
                         a_sq_i: a_sq[i],
                     });
                 }
+                zeroize_u128_slice(&mut a);
+                zeroize_u128_slice(&mut a_sq);
                 zeroize_u128(&mut a0);
                 zeroize_u128(&mut sq0);
                 off += 5;
             }
 
             // Shared-Factor Beaver Star16.
-            let mut bv0 = entropy[off];
-            let bv_shares = eval_poly_3_of_4(bv0, entropy[off + 1], entropy[off + 2]);
+            let mut bv0 = entropy.0[off];
+            let mut bv_shares = eval_poly_3_of_4(bv0, entropy.0[off + 1], entropy.0[off + 2]);
             off += 3;
-            let mut star_a = [[0u128; DIST_BUCKET_SIZE]; DIST_NUM_VALIDATORS];
-            let mut star_c = [[0u128; DIST_BUCKET_SIZE]; DIST_NUM_VALIDATORS];
+            let mut star_a = ZeroizeU128Matrix([[0u128; DIST_BUCKET_SIZE]; DIST_NUM_VALIDATORS]);
+            let mut star_c = ZeroizeU128Matrix([[0u128; DIST_BUCKET_SIZE]; DIST_NUM_VALIDATORS]);
             for k in 0..DIST_BUCKET_SIZE {
-                let mut ak0 = entropy[off];
+                let mut ak0 = entropy.0[off];
                 let mut ck0 = mul_mod(ak0, bv0);
-                let ak = eval_poly_3_of_4(ak0, entropy[off + 1], entropy[off + 2]);
-                let ck = eval_poly_3_of_4(ck0, entropy[off + 3], entropy[off + 4]);
+                let mut ak = eval_poly_3_of_4(ak0, entropy.0[off + 1], entropy.0[off + 2]);
+                let mut ck = eval_poly_3_of_4(ck0, entropy.0[off + 3], entropy.0[off + 4]);
                 for i in 0..DIST_NUM_VALIDATORS {
-                    star_a[i][k] = ak[i];
-                    star_c[i][k] = ck[i];
+                    star_a.0[i][k] = ak[i];
+                    star_c.0[i][k] = ck[i];
                 }
+                zeroize_u128_slice(&mut ak);
+                zeroize_u128_slice(&mut ck);
                 zeroize_u128(&mut ak0);
                 zeroize_u128(&mut ck0);
                 off += 5;
@@ -1171,12 +1231,12 @@ impl LocalBeaverBank {
             zeroize_u128(&mut bv0);
 
             // Blinding Beaver Triple (ta, tb, tc).
-            let mut ta0 = entropy[off];
-            let mut tb0 = entropy[off + 1];
+            let mut ta0 = entropy.0[off];
+            let mut tb0 = entropy.0[off + 1];
             let mut tc0 = mul_mod(ta0, tb0);
-            let ta = eval_poly_3_of_4(ta0, entropy[off + 2], entropy[off + 3]);
-            let tb = eval_poly_3_of_4(tb0, entropy[off + 4], entropy[off + 5]);
-            let tc = eval_poly_3_of_4(tc0, entropy[off + 6], entropy[off + 7]);
+            let mut ta = eval_poly_3_of_4(ta0, entropy.0[off + 2], entropy.0[off + 3]);
+            let mut tb = eval_poly_3_of_4(tb0, entropy.0[off + 4], entropy.0[off + 5]);
+            let mut tc = eval_poly_3_of_4(tc0, entropy.0[off + 6], entropy.0[off + 7]);
             zeroize_u128(&mut ta0);
             zeroize_u128(&mut tb0);
             zeroize_u128(&mut tc0);
@@ -1184,7 +1244,7 @@ impl LocalBeaverBank {
 
             // Uniform non-zero blinding scalar [rho].
             let mut rho0 = random_nonzero_field_elem_fast();
-            let rho = eval_poly_3_of_4(rho0, entropy[off], entropy[off + 1]);
+            let mut rho = eval_poly_3_of_4(rho0, entropy.0[off], entropy.0[off + 1]);
             zeroize_u128(&mut rho0);
 
             let [sq0, sq1, sq2, sq3] = per_val_sq;
@@ -1194,8 +1254,8 @@ impl LocalBeaverBank {
                     squares,
                     star: LocalBeaverStar16 {
                         b_v_i: bv_shares[i],
-                        a_i: star_a[i],
-                        c_i: star_c[i],
+                        a_i: star_a.0[i],
+                        c_i: star_c.0[i],
                     },
                     triple: LocalBeaverTriple {
                         ta_i: ta[i],
@@ -1205,12 +1265,16 @@ impl LocalBeaverBank {
                     rho_i: rho[i],
                 }));
             }
-            for i in 0..DIST_NUM_VALIDATORS {
-                zeroize_u128_slice(&mut star_a[i]);
-                zeroize_u128_slice(&mut star_c[i]);
-            }
+            // MED-15: Volatile-zeroize every split Beaver share array on the stack immediately.
+            zeroize_u128_slice(&mut bv_shares);
+            zeroize_u128_slice(&mut ta);
+            zeroize_u128_slice(&mut tb);
+            zeroize_u128_slice(&mut tc);
+            zeroize_u128_slice(&mut rho);
+            drop(star_a);
+            drop(star_c);
         }
-        zeroize_u128_slice(&mut entropy);
+        drop(entropy);
 
         let [b0, b1, b2, b3] = banks;
         [
@@ -1389,7 +1453,9 @@ fn compute_gamma_commit(tx_id: u64, validator_id: usize, gamma_contrib: u128, sa
     pre[8] = validator_id as u8;
     pre[9..25].copy_from_slice(&gamma_contrib.to_le_bytes());
     pre[25..41].copy_from_slice(&salt.to_le_bytes());
-    sha3_256_domain(b"VRNM-DIST-GAMMA-COMMIT-V2", &pre)
+    let digest = sha3_256_domain(b"VRNM-DIST-GAMMA-COMMIT-V2", &pre);
+    zeroize_slice(&mut pre);
+    digest
 }
 
 /// Compact RTT #1 inter-validator payload: `tx_id`, bound `(epoch, bucket_id, sender_slot, client_id)`
@@ -1402,6 +1468,26 @@ struct Rtt1Payload {
     client_id: u16,
     gamma_commit: [u8; 32],
     openings: [u128; DIST_RTT1_OPENINGS],
+}
+
+impl fmt::Debug for Rtt1Payload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Rtt1Payload")
+            .field("tx_id", &self.tx_id)
+            .field("epoch", &self.epoch)
+            .field("bucket_id", &self.bucket_id)
+            .field("sender_slot", &self.sender_slot)
+            .field("client_id", &self.client_id)
+            .field("openings", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for Rtt1Payload {
+    fn drop(&mut self) {
+        zeroize_slice(&mut self.gamma_commit);
+        zeroize_u128_slice(&mut self.openings);
+    }
 }
 
 impl Rtt1Payload {
@@ -1463,6 +1549,23 @@ struct GammaRevealPayload {
     bucket_seq: u64,
 }
 
+impl fmt::Debug for GammaRevealPayload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GammaRevealPayload")
+            .field("tx_id", &self.tx_id)
+            .field("bucket_seq", &self.bucket_seq)
+            .field("gamma_secret", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for GammaRevealPayload {
+    fn drop(&mut self) {
+        zeroize_u128(&mut self.gamma_contrib);
+        zeroize_u128(&mut self.gamma_salt);
+    }
+}
+
 impl GammaRevealPayload {
     const BYTE_LEN: usize = 8 + 16 + 16 + 8;
 
@@ -1491,6 +1594,115 @@ impl GammaRevealPayload {
     }
 }
 
+/// HIGH-11: Pre-turnstile unanimous `bucket_seq` echo payload so a single Byzantine `V0` sending
+/// conflicting `bucket_seq` values to honest peers is detected and rejected BEFORE locking
+/// `BucketTurnstile`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SeqEchoPayload {
+    tx_id: u64,
+    bucket_id: u32,
+    bucket_seq: u64,
+}
+
+impl SeqEchoPayload {
+    const BYTE_LEN: usize = 8 + 4 + 8;
+
+    fn encode(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(Self::BYTE_LEN);
+        push_u64(&mut buf, self.tx_id);
+        push_u32(&mut buf, self.bucket_id);
+        push_u64(&mut buf, self.bucket_seq);
+        buf
+    }
+
+    fn decode(data: &[u8]) -> Result<Self, DistributedMpcError> {
+        if data.len() != Self::BYTE_LEN {
+            return Err(DistributedMpcError::ProtocolError(
+                "invalid SEQ_ECHO payload length".to_string(),
+            ));
+        }
+        let mut off = 0usize;
+        Ok(Self {
+            tx_id: read_u64(data, &mut off)?,
+            bucket_id: read_u32(data, &mut off)?,
+            bucket_seq: read_u64(data, &mut off)?,
+        })
+    }
+}
+
+/// HIGH-11: Peer Bracha decision state-sync query payload `(key, ready_round)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BrachaSyncReqPayload {
+    key: u64,
+    ready_round: u8,
+}
+
+impl BrachaSyncReqPayload {
+    const BYTE_LEN: usize = 8 + 1;
+
+    fn encode(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(Self::BYTE_LEN);
+        push_u64(&mut buf, self.key);
+        buf.push(self.ready_round);
+        buf
+    }
+
+    fn decode(data: &[u8]) -> Result<Self, DistributedMpcError> {
+        if data.len() != Self::BYTE_LEN {
+            return Err(DistributedMpcError::ProtocolError(
+                "invalid BRACHA_SYNC_REQ payload length".to_string(),
+            ));
+        }
+        let mut off = 0usize;
+        Ok(Self {
+            key: read_u64(data, &mut off)?,
+            ready_round: read_u8(data, &mut off)?,
+        })
+    }
+}
+
+/// HIGH-11: Peer Bracha decision state-sync response carrying commit proof or absence status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BrachaSyncRespPayload {
+    key: u64,
+    ready_round: u8,
+    status: u8,
+    decision_digest: [u8; 32],
+}
+
+impl BrachaSyncRespPayload {
+    const BYTE_LEN: usize = 8 + 1 + 1 + 32;
+
+    fn encode(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(Self::BYTE_LEN);
+        push_u64(&mut buf, self.key);
+        buf.push(self.ready_round);
+        buf.push(self.status);
+        buf.extend_from_slice(&self.decision_digest);
+        buf
+    }
+
+    fn decode(data: &[u8]) -> Result<Self, DistributedMpcError> {
+        if data.len() != Self::BYTE_LEN {
+            return Err(DistributedMpcError::ProtocolError(
+                "invalid BRACHA_SYNC_RESP payload length".to_string(),
+            ));
+        }
+        let mut off = 0usize;
+        let key = read_u64(data, &mut off)?;
+        let ready_round = read_u8(data, &mut off)?;
+        let status = read_u8(data, &mut off)?;
+        let mut decision_digest = [0u8; 32];
+        decision_digest.copy_from_slice(&data[off..off + 32]);
+        Ok(Self {
+            key,
+            ready_round,
+            status,
+            decision_digest,
+        })
+    }
+}
+
 /// Binding 256-bit salted `SHA3-256` commitment for a validator's PSS challenge contribution (C-09, M-05).
 fn compute_pss_gamma_commit(
     refresh_id: u64,
@@ -1503,7 +1715,9 @@ fn compute_pss_gamma_commit(
     pre[8] = validator_id as u8;
     pre[9..25].copy_from_slice(&gamma_contrib.to_le_bytes());
     pre[25..41].copy_from_slice(&salt.to_le_bytes());
-    sha3_256_domain(b"VRNM-DIST-PSS-GAMMA-COMMIT-V2", &pre)
+    let digest = sha3_256_domain(b"VRNM-DIST-PSS-GAMMA-COMMIT-V2", &pre);
+    zeroize_slice(&mut pre);
+    digest
 }
 
 /// Phase-1 binding commitment to a validator's PSS challenge contribution (C-09).
@@ -1544,6 +1758,22 @@ struct PssChalPayload {
     refresh_id: u64,
     gamma_contrib: u128,
     gamma_salt: u128,
+}
+
+impl fmt::Debug for PssChalPayload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PssChalPayload")
+            .field("refresh_id", &self.refresh_id)
+            .field("gamma_secret", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for PssChalPayload {
+    fn drop(&mut self) {
+        zeroize_u128(&mut self.gamma_contrib);
+        zeroize_u128(&mut self.gamma_salt);
+    }
 }
 
 impl PssChalPayload {
@@ -1638,24 +1868,28 @@ impl BrachaDigestPayload {
     }
 }
 
-/// H-05 / M-05 / C-04: Authenticated `SHA3-256` Bracha decision digest for RTT #2b transfer
-/// commit agreement, binding `(tx_id, bucket_id, sender_slot, client_id, z_blind_shares)`.
+/// H-05 / M-05 / C-04 / HIGH-11: Authenticated `SHA3-256` Bracha decision digest for RTT #2b
+/// transfer commit agreement, binding `(tx_id, bucket_id, sender_slot, client_id, bucket_seq, z_blind_shares)`.
 fn compute_tx_decision_digest(
     tx_id: u64,
     bucket_id: u32,
     sender_slot: u8,
     client_id: u16,
+    bucket_seq: u64,
     z_blind_shares: &[u128; DIST_NUM_VALIDATORS],
 ) -> [u8; 32] {
-    let mut pre = [0u8; 8 + 4 + 1 + 2 + DIST_NUM_VALIDATORS * 16];
+    let mut pre = [0u8; 8 + 4 + 1 + 2 + 8 + DIST_NUM_VALIDATORS * 16];
     pre[0..8].copy_from_slice(&tx_id.to_le_bytes());
     pre[8..12].copy_from_slice(&bucket_id.to_le_bytes());
     pre[12] = sender_slot;
     pre[13..15].copy_from_slice(&client_id.to_le_bytes());
+    pre[15..23].copy_from_slice(&bucket_seq.to_le_bytes());
     for (i, &z) in z_blind_shares.iter().enumerate() {
-        pre[15 + i * 16..15 + (i + 1) * 16].copy_from_slice(&z.to_le_bytes());
+        pre[23 + i * 16..23 + (i + 1) * 16].copy_from_slice(&z.to_le_bytes());
     }
-    sha3_256_domain(b"VRNM-DIST-TX-DECISION-V3", &pre)
+    let digest = sha3_256_domain(b"VRNM-DIST-TX-DECISION-V4", &pre);
+    zeroize_slice(&mut pre);
+    digest
 }
 
 /// RLC evaluation vector `[R_0(my_id), R_1(my_id), R_2(my_id), R_3(my_id)]` proving every peer's
@@ -1663,6 +1897,21 @@ fn compute_tx_decision_digest(
 struct PssVerifyPayload {
     refresh_id: u64,
     rlc_evals: [u128; DIST_NUM_VALIDATORS],
+}
+
+impl fmt::Debug for PssVerifyPayload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PssVerifyPayload")
+            .field("refresh_id", &self.refresh_id)
+            .field("rlc_evals", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for PssVerifyPayload {
+    fn drop(&mut self) {
+        zeroize_u128_slice(&mut self.rlc_evals);
+    }
 }
 
 impl PssVerifyPayload {
@@ -1735,6 +1984,22 @@ struct Rtt2aPayload {
     beta_z_i: u128,
 }
 
+impl fmt::Debug for Rtt2aPayload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Rtt2aPayload")
+            .field("tx_id", &self.tx_id)
+            .field("openings", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for Rtt2aPayload {
+    fn drop(&mut self) {
+        zeroize_u128(&mut self.alpha_z_i);
+        zeroize_u128(&mut self.beta_z_i);
+    }
+}
+
 impl Rtt2aPayload {
     const BYTE_LEN: usize = 8 + 16 + 16;
 
@@ -1765,6 +2030,21 @@ impl Rtt2aPayload {
 struct Rtt2bPayload {
     tx_id: u64,
     z_blind_i: u128,
+}
+
+impl fmt::Debug for Rtt2bPayload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Rtt2bPayload")
+            .field("tx_id", &self.tx_id)
+            .field("z_blind_i", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for Rtt2bPayload {
+    fn drop(&mut self) {
+        zeroize_u128(&mut self.z_blind_i);
+    }
 }
 
 impl Rtt2bPayload {
@@ -1810,6 +2090,7 @@ impl Drop for LocalAnonymityBucket {
 enum PeerRoundMsg {
     Rtt1(Rtt1Payload),
     GammaReveal(GammaRevealPayload),
+    SeqEcho(SeqEchoPayload),
     Rtt2a(Rtt2aPayload),
     Rtt2b(Rtt2bPayload),
     PssCommit(PssCommitPayload),
@@ -1831,9 +2112,10 @@ impl PeerRoundMsg {
 
 /// Authorization & anti-abuse policy enforced by each independent [`MpcValidatorDaemon`].
 ///
-/// Standalone daemons default to [`Self::safe_default`] (disabling unauthenticated client minting,
-/// closing C-05). In strict production mode (`DaemonSecurityPolicy::strict`), disables permissionless
-/// client minting and PSS refreshes, and requires `client_id` to own `(bucket_id, slot)`.
+/// Standalone daemons and clusters default to [`Self::safe_default`], which disables unauthenticated
+/// client minting and PSS refreshes and enforces per-slot ownership by default (closing C-05 and
+/// HIGH-07). Use [`Self::strict`] to register explicit slot owners, or [`Self::permissive`] for
+/// opt-in local transport/protocol test harnesses.
 #[derive(Debug, Clone)]
 pub struct DaemonSecurityPolicy {
     pub allow_client_mint: bool,
@@ -1843,13 +2125,14 @@ pub struct DaemonSecurityPolicy {
 }
 
 impl DaemonSecurityPolicy {
-    /// Safe default policy for standalone `MpcValidatorDaemon::spawn`: disables unauthenticated
-    /// client minting and PSS refresh by default (closing C-05).
+    /// Safe default policy for `MpcValidatorDaemon::spawn` and `DistributedMpcCluster::spawn`:
+    /// disables unauthenticated client minting and PSS refresh and enforces per-slot ownership
+    /// by default (closing C-05 and HIGH-07).
     pub fn safe_default() -> Self {
         Self {
             allow_client_mint: false,
             allow_client_pss_refresh: false,
-            enforce_slot_ownership: false,
+            enforce_slot_ownership: true,
             slot_owners: HashMap::new(),
         }
     }
@@ -2052,14 +2335,21 @@ struct PendingBrachaEntry {
     ready_msg_type: u8,
     sent_ready: bool,
     created_at: Instant,
+    /// HIGH-11: Tracks whether `PendingBrachaDelta::Mint` still holds `in_flight_supply`
+    /// reservation so reaping or delayed sync commit never double-decrements `in_flight_supply`.
+    supply_reserved: bool,
+    /// HIGH-11: Tracks distinct peers that confirmed `BRACHA_SYNC_STATUS_ABSENT` for this entry.
+    absent_peers: [bool; DIST_NUM_VALIDATORS],
     delta: PendingBrachaDelta,
 }
 
-/// Bounded ring of completed Bracha `(key, round)` identifiers so late 3rd-peer `READY`/`ECHO`
-/// frames can NEVER re-create zombie mailbox entries (closing H-13).
+/// Bounded ring of completed Bracha `(key, round) -> decision_digest` entries so late 3rd-peer
+/// `READY`/`ECHO` frames can NEVER re-create zombie mailbox entries (H-13) and lagged peers can
+/// recover committed decision proofs via `MSG_PEER_BRACHA_SYNC_REQ` (HIGH-11).
 struct CompletedBrachaRing {
     order: VecDeque<(u64, u8)>,
-    set: HashSet<(u64, u8)>,
+    map: HashMap<(u64, u8), [u8; 32]>,
+    evicted_any: bool,
 }
 
 impl CompletedBrachaRing {
@@ -2068,16 +2358,19 @@ impl CompletedBrachaRing {
     fn new() -> Self {
         Self {
             order: VecDeque::with_capacity(256),
-            set: HashSet::with_capacity(256),
+            map: HashMap::with_capacity(256),
+            evicted_any: false,
         }
     }
 
-    fn insert(&mut self, key: (u64, u8)) {
-        if self.set.insert(key) {
+    fn insert(&mut self, key: (u64, u8), digest: [u8; 32]) {
+        if let std::collections::hash_map::Entry::Vacant(e) = self.map.entry(key) {
+            e.insert(digest);
             self.order.push_back(key);
             while self.order.len() > Self::MAX_ENTRIES {
                 if let Some(old) = self.order.pop_front() {
-                    self.set.remove(&old);
+                    self.map.remove(&old);
+                    self.evicted_any = true;
                 }
             }
         }
@@ -2085,7 +2378,17 @@ impl CompletedBrachaRing {
 
     #[inline]
     fn contains(&self, key: &(u64, u8)) -> bool {
-        self.set.contains(key)
+        self.map.contains_key(key)
+    }
+
+    #[inline]
+    fn get_digest(&self, key: &(u64, u8)) -> Option<[u8; 32]> {
+        self.map.get(key).copied()
+    }
+
+    #[inline]
+    fn has_evicted(&self) -> bool {
+        self.evicted_any
     }
 }
 
@@ -2139,6 +2442,20 @@ pub struct ValidatorDaemonConfig {
     pub io_timeout: Duration,
 }
 
+impl fmt::Debug for ValidatorDaemonConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ValidatorDaemonConfig")
+            .field("validator_id", &self.validator_id)
+            .field("bind_addr", &self.bind_addr)
+            .field("num_buckets", &self.num_buckets)
+            .field("beaver_bank", &self.beaver_bank)
+            .field("client_count", &self.client_in_tapes.len())
+            .field("io_timeout", &self.io_timeout)
+            .field("tapes", &"<redacted>")
+            .finish()
+    }
+}
+
 struct DaemonInner {
     validator_id: usize,
     listen_addr: SocketAddr,
@@ -2156,6 +2473,16 @@ struct DaemonInner {
     /// C-05: Staged Bracha commit deltas retained across local timeouts so late `>= 3` READY
     /// quorums still apply atomically in the peer reader loop (preventing 1-of-4 state splits).
     pending_bracha_commits: Mutex<HashMap<(u64, u8), PendingBrachaEntry>>,
+    /// HIGH-11: Durable sync log holding expired or overflowed unresolved Bracha deltas until
+    /// peer state-sync proves either COMMITTED (applying the delta) or unanimous ABSENT.
+    bracha_sync_log: Mutex<HashMap<(u64, u8), PendingBrachaEntry>>,
+    /// HIGH-11: Per-bucket fail-closed quarantine flags blocking consensus on any bucket with
+    /// unresolved deltas in `bracha_sync_log` until peer state-sync catches up.
+    quarantined_buckets: Vec<AtomicBool>,
+    /// HIGH-11: Global fail-closed quarantine flag for unresolved PSS refresh or sync-log overflow.
+    global_pss_quarantined: AtomicBool,
+    /// HIGH-11: Latched if `bracha_sync_log` ever exceeds `MAX_BRACHA_SYNC_LOG_ENTRIES`.
+    sync_log_overflowed: AtomicBool,
     pss_mailboxes: Mutex<HashMap<u64, PssMailbox>>,
     pss_cv: Condvar,
     peers_connected_in: AtomicUsize,
@@ -2287,6 +2614,12 @@ impl MpcValidatorDaemon {
             mailbox_cv: Condvar::new(),
             completed_bracha: Mutex::new(CompletedBrachaRing::new()),
             pending_bracha_commits: Mutex::new(HashMap::new()),
+            bracha_sync_log: Mutex::new(HashMap::new()),
+            quarantined_buckets: (0..config.num_buckets)
+                .map(|_| AtomicBool::new(false))
+                .collect(),
+            global_pss_quarantined: AtomicBool::new(false),
+            sync_log_overflowed: AtomicBool::new(false),
             pss_mailboxes: Mutex::new(HashMap::new()),
             pss_cv: Condvar::new(),
             peers_connected_in: AtomicUsize::new(0),
@@ -2445,23 +2778,30 @@ impl MpcValidatorDaemon {
     ) -> [Vec<[u128; DIST_BUCKET_SIZE]>; DIST_NUM_VALIDATORS] {
         let mut init_zero_shares: [Vec<[u128; DIST_BUCKET_SIZE]>; DIST_NUM_VALIDATORS] =
             std::array::from_fn(|_| vec![[0u128; DIST_BUCKET_SIZE]; num_buckets]);
-        let mut zero_rands = vec![0u128; num_buckets * DIST_BUCKET_SIZE * 2];
-        fill_random_field_elems(&mut zero_rands);
+        let mut zero_rands = ZeroizeU128Vec(vec![0u128; num_buckets * DIST_BUCKET_SIZE * 2]);
+        fill_random_field_elems(&mut zero_rands.0);
         let mut r_off = 0usize;
         for b in 0..num_buckets {
             for s in 0..DIST_BUCKET_SIZE {
                 // H-17: Enforce non-zero leading coefficient `r2` so every genesis zero-sharing
                 // has exact full degree `t - 1 = 2`.
-                let r1 = zero_rands[r_off];
-                let r2 = if zero_rands[r_off + 1] == 0 { 1 } else { zero_rands[r_off + 1] };
-                let zs = eval_poly_3_of_4(0, r1, r2);
+                let mut r1 = zero_rands.0[r_off];
+                let mut r2 = if zero_rands.0[r_off + 1] == 0 {
+                    1
+                } else {
+                    zero_rands.0[r_off + 1]
+                };
+                let mut zs = eval_poly_3_of_4(0, r1, r2);
                 r_off += 2;
                 for v in 0..DIST_NUM_VALIDATORS {
                     init_zero_shares[v][b][s] = zs[v];
                 }
+                zeroize_u128_slice(&mut zs);
+                zeroize_u128(&mut r1);
+                zeroize_u128(&mut r2);
             }
         }
-        zeroize_u128_slice(&mut zero_rands);
+        drop(zero_rands);
         init_zero_shares
     }
 
@@ -2473,11 +2813,37 @@ impl MpcValidatorDaemon {
             self.inner.num_buckets,
             "genesis bucket share count must match num_buckets"
         );
-        for (bucket_mu, shares) in self.inner.buckets.iter().zip(initial.into_iter()) {
+        for (bucket_mu, mut shares) in self.inner.buckets.iter().zip(initial.into_iter()) {
             let mut b = bucket_mu.lock().unwrap_or_else(|e| e.into_inner());
+            zeroize_u128_slice(&mut b.shares);
             b.shares = shares;
+            zeroize_u128_slice(&mut shares);
         }
         self.inner.genesis_initialized.store(true, Ordering::Release);
+    }
+
+    /// HIGH-11: Returns `true` if `bucket_id` is fail-closed quarantined awaiting peer Bracha
+    /// state-sync resolution (either bucket-specific or global PSS quarantine).
+    pub fn is_bucket_quarantined(&self, bucket_id: usize) -> bool {
+        if self.inner.global_pss_quarantined.load(Ordering::Acquire) {
+            return true;
+        }
+        self.inner
+            .quarantined_buckets
+            .get(bucket_id)
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+
+    /// HIGH-11: Number of unresolved parked Bracha deltas currently preserved in the sync log.
+    pub fn pending_sync_log_len(&self) -> usize {
+        lock_recover(&self.inner.bracha_sync_log).len()
+    }
+
+    /// HIGH-11: Query live peers via `MSG_PEER_BRACHA_SYNC_REQ` for every unresolved entry in
+    /// `bracha_sync_log` and `pending_bracha_commits`, allowing a partitioned/lagged daemon to
+    /// catch up atomically and exit quarantine before rejoining consensus.
+    pub fn sync_pending_bracha_from_peers(&self) -> usize {
+        request_peer_bracha_sync_for_all(&self.inner)
     }
 
     /// Update this validator daemon's runtime authorization and ownership security policy.
@@ -2814,6 +3180,28 @@ fn run_peer_reader_loop(mut stream: TcpStream, inner: Arc<DaemonInner>, peer_id:
                     );
                 }
             }
+            MSG_PEER_SEQ_ECHO => {
+                if let Ok(msg) = SeqEchoPayload::decode(&payload) {
+                    let tx_id = msg.tx_id;
+                    deposit_peer_round_msg(
+                        &inner,
+                        tx_id,
+                        ROUND_SEQ_ECHO,
+                        peer_id,
+                        PeerRoundMsg::SeqEcho(msg),
+                    );
+                }
+            }
+            MSG_PEER_BRACHA_SYNC_REQ => {
+                if let Ok(req) = BrachaSyncReqPayload::decode(&payload) {
+                    handle_peer_bracha_sync_req(&inner, peer_id, req);
+                }
+            }
+            MSG_PEER_BRACHA_SYNC_RESP => {
+                if let Ok(resp) = BrachaSyncRespPayload::decode(&payload) {
+                    handle_peer_bracha_sync_resp(&inner, peer_id, resp);
+                }
+            }
             MSG_PEER_PSS_COMMIT => {
                 if let Ok(msg) = PssCommitPayload::decode(&payload) {
                     let refresh_id = msg.refresh_id;
@@ -3068,6 +3456,7 @@ fn deposit_peer_round_msg(
         round,
         ROUND_RTT1
             | ROUND_GAMMA_REVEAL
+            | ROUND_SEQ_ECHO
             | ROUND_RTT2A
             | ROUND_RTT2B
             | ROUND_TX_ECHO
@@ -3130,48 +3519,320 @@ fn deposit_peer_round_msg(
     }
 }
 
-/// H-07: Explicitly reap expired parked Bracha entries and ALWAYS release `in_flight_supply`
-/// for every evicted uncommitted `PendingBrachaDelta::Mint` so timed-out mints can never
-/// permanently leak supply capacity.
-fn reap_expired_pending_bracha(inner: &DaemonInner, now: Instant) {
-    let reap_ttl = inner.io_timeout.saturating_mul(16);
-    let mut pending = lock_recover(&inner.pending_bracha_commits);
-    let expired_keys: Vec<(u64, u8)> = pending
-        .iter()
-        .filter(|(_, e)| now.saturating_duration_since(e.created_at) >= reap_ttl)
-        .map(|(&k, _)| k)
-        .collect();
-    let mut released_mint_supply = 0u64;
-    for k in expired_keys {
-        if let Some(entry) = pending.remove(&k)
-            && let PendingBrachaDelta::Mint { public_amount, .. } = entry.delta
-        {
-            released_mint_supply = released_mint_supply.saturating_add(public_amount);
+/// HIGH-11: Mark the bucket (or global PSS state) touched by `delta` as fail-closed quarantined
+/// until peer state-sync proves either COMMITTED or unanimous ABSENT.
+fn mark_delta_quarantined(inner: &DaemonInner, delta: &PendingBrachaDelta) {
+    match delta {
+        PendingBrachaDelta::Mint { bucket_id, .. }
+        | PendingBrachaDelta::Transfer { bucket_id, .. } => {
+            if let Some(flag) = inner.quarantined_buckets.get(*bucket_id) {
+                flag.store(true, Ordering::Release);
+            }
+        }
+        PendingBrachaDelta::PssRefresh { .. } => {
+            inner.global_pss_quarantined.store(true, Ordering::Release);
         }
     }
-    drop(pending);
+}
+
+/// HIGH-11: Recompute per-bucket and global quarantine flags strictly from remaining unresolved
+/// entries in `bracha_sync_log` (and `sync_log_overflowed`). Must be called AFTER `apply_bracha_delta`.
+fn recompute_quarantine_flags(inner: &DaemonInner) {
+    let sync_log = lock_recover(&inner.bracha_sync_log);
+    let mut bucket_flags = vec![false; inner.num_buckets];
+    let mut global_flag = inner.sync_log_overflowed.load(Ordering::Acquire);
+    for entry in sync_log.values() {
+        match &entry.delta {
+            PendingBrachaDelta::Mint { bucket_id, .. }
+            | PendingBrachaDelta::Transfer { bucket_id, .. } => {
+                if *bucket_id < bucket_flags.len() {
+                    bucket_flags[*bucket_id] = true;
+                }
+            }
+            PendingBrachaDelta::PssRefresh { .. } => {
+                global_flag = true;
+            }
+        }
+    }
+    for (b_idx, &flag) in bucket_flags.iter().enumerate() {
+        inner.quarantined_buckets[b_idx].store(flag, Ordering::Release);
+    }
+    inner
+        .global_pss_quarantined
+        .store(global_flag, Ordering::Release);
+}
+
+/// HIGH-11: Best-effort peer query for a parked/logged Bracha decision `(key, ready_round)`.
+fn send_bracha_sync_req(inner: &DaemonInner, key: u64, ready_round: u8) {
+    let pkt = BrachaSyncReqPayload { key, ready_round };
+    let enc = pkt.encode();
+    let _ = broadcast_to_peers_best_effort(inner, MSG_PEER_BRACHA_SYNC_REQ, &enc);
+}
+
+/// HIGH-11: Dispatch peer state-sync requests for every unresolved entry in `bracha_sync_log`
+/// and `pending_bracha_commits`.
+fn request_peer_bracha_sync_for_all(inner: &DaemonInner) -> usize {
+    let mut keys: Vec<(u64, u8)> = Vec::new();
+    {
+        let pending = lock_recover(&inner.pending_bracha_commits);
+        keys.extend(pending.keys().copied());
+    }
+    {
+        let sync_log = lock_recover(&inner.bracha_sync_log);
+        for &k in sync_log.keys() {
+            if !keys.contains(&k) {
+                keys.push(k);
+            }
+        }
+    }
+    let count = keys.len();
+    for (key, ready_round) in keys {
+        if try_resolve_pending_bracha_commit(inner, key, ready_round).is_none() {
+            send_bracha_sync_req(inner, key, ready_round);
+        }
+    }
+    count
+}
+
+/// HIGH-11: Respond to a peer's `MSG_PEER_BRACHA_SYNC_REQ(key, ready_round)` with our local
+/// commit digest (`COMMITTED`), `PENDING`, `ABSENT`, or `UNKNOWN` (if history was evicted).
+fn handle_peer_bracha_sync_req(inner: &DaemonInner, peer_id: usize, req: BrachaSyncReqPayload) {
+    if !matches!(
+        req.ready_round,
+        ROUND_TX_READY | ROUND_MINT_READY | ROUND_PSS_READY
+    ) {
+        return;
+    }
+    if req.ready_round == ROUND_TX_READY && (req.key as usize) >= inner.bank_capacity {
+        return;
+    }
+    let lookup_key = (req.key, req.ready_round);
+    let (status, digest) = {
+        let done = lock_recover(&inner.completed_bracha);
+        if let Some(d) = done.get_digest(&lookup_key) {
+            (BRACHA_SYNC_STATUS_COMMITTED, d)
+        } else {
+            let evicted = done.has_evicted();
+            drop(done);
+            let in_pending = lock_recover(&inner.pending_bracha_commits).contains_key(&lookup_key);
+            let in_sync_log = lock_recover(&inner.bracha_sync_log).contains_key(&lookup_key);
+            if in_pending || in_sync_log {
+                (BRACHA_SYNC_STATUS_PENDING, [0u8; 32])
+            } else if evicted {
+                (BRACHA_SYNC_STATUS_UNKNOWN, [0u8; 32])
+            } else {
+                (BRACHA_SYNC_STATUS_ABSENT, [0u8; 32])
+            }
+        }
+    };
+    let resp = BrachaSyncRespPayload {
+        key: req.key,
+        ready_round: req.ready_round,
+        status,
+        decision_digest: digest,
+    };
+    let enc = resp.encode();
+    let _ = send_to_peer(inner, peer_id, MSG_PEER_BRACHA_SYNC_RESP, &enc);
+}
+
+/// HIGH-11: Process a peer's `MSG_PEER_BRACHA_SYNC_RESP` to either commit a synced delta via
+/// Bracha amplification (`COMMITTED`) or safely clear a unanimously uncommitted delta (`ABSENT`).
+fn handle_peer_bracha_sync_resp(inner: &DaemonInner, peer_id: usize, resp: BrachaSyncRespPayload) {
+    if !matches!(
+        resp.ready_round,
+        ROUND_TX_READY | ROUND_MINT_READY | ROUND_PSS_READY
+    ) {
+        return;
+    }
+    match resp.status {
+        BRACHA_SYNC_STATUS_COMMITTED => {
+            deposit_peer_round_msg(
+                inner,
+                resp.key,
+                resp.ready_round,
+                peer_id,
+                PeerRoundMsg::BrachaDigest(resp.decision_digest),
+            );
+        }
+        BRACHA_SYNC_STATUS_ABSENT => {
+            record_bracha_sync_absent(inner, resp.key, resp.ready_round, peer_id);
+        }
+        _ => {}
+    }
+}
+
+/// HIGH-11: Record a peer's `BRACHA_SYNC_STATUS_ABSENT` attestation. Only when ALL 3 other peers
+/// (`DIST_NUM_VALIDATORS - 1`) confirm `ABSENT` (proving zero honest quorum committed) is an
+/// unresolved entry safely cleared from `bracha_sync_log` or `pending_bracha_commits`.
+fn record_bracha_sync_absent(inner: &DaemonInner, key: u64, ready_round: u8, peer_id: usize) {
+    if peer_id >= DIST_NUM_VALIDATORS || peer_id == inner.validator_id {
+        return;
+    }
+    let mut release_supply = 0u64;
+    let mut cleared_sync_log = false;
+
+    {
+        let mut sync_log = lock_recover(&inner.bracha_sync_log);
+        if let Some(entry) = sync_log.get_mut(&(key, ready_round)) {
+            entry.absent_peers[peer_id] = true;
+            let absent_count = entry.absent_peers.iter().filter(|&&b| b).count();
+            if absent_count >= DIST_NUM_VALIDATORS - 1
+                && let Some(removed) = sync_log.remove(&(key, ready_round))
+            {
+                if removed.supply_reserved
+                    && let PendingBrachaDelta::Mint { public_amount, .. } = removed.delta
+                {
+                    release_supply = release_supply.saturating_add(public_amount);
+                }
+                cleared_sync_log = true;
+            }
+        }
+    }
+
+    if !cleared_sync_log {
+        let mut pending = lock_recover(&inner.pending_bracha_commits);
+        if let Some(entry) = pending.get_mut(&(key, ready_round)) {
+            entry.absent_peers[peer_id] = true;
+            let absent_count = entry.absent_peers.iter().filter(|&&b| b).count();
+            if absent_count >= DIST_NUM_VALIDATORS - 1
+                && let Some(removed) = pending.remove(&(key, ready_round))
+                && removed.supply_reserved
+                && let PendingBrachaDelta::Mint { public_amount, .. } = removed.delta
+            {
+                release_supply = release_supply.saturating_add(public_amount);
+            }
+        }
+    }
+
+    if release_supply > 0 {
+        let mut sup = lock_recover(&inner.mint_supply);
+        sup.in_flight_supply = sup.in_flight_supply.saturating_sub(release_supply);
+    }
+    if cleared_sync_log {
+        recompute_quarantine_flags(inner);
+    }
+}
+
+/// H-07 / HIGH-11: Move expired parked Bracha entries out of active `pending_bracha_commits` into
+/// the durable `bracha_sync_log` and fail-closed quarantine their affected buckets instead of
+/// silently discarding them (preventing permanent 1-of-4 state splits after transient partitions).
+/// Also releases `in_flight_supply` for quarantined `Mint` entries (marking `supply_reserved = false`
+/// so delayed sync commits never double-decrement) and triggers peer state-sync requests.
+fn reap_expired_pending_bracha(inner: &DaemonInner, now: Instant) {
+    let reap_ttl = inner.io_timeout.saturating_mul(16);
+    let expired_keys: Vec<(u64, u8)> = {
+        let pending = lock_recover(&inner.pending_bracha_commits);
+        pending
+            .iter()
+            .filter(|(_, e)| now.saturating_duration_since(e.created_at) >= reap_ttl)
+            .map(|(&k, _)| k)
+            .collect()
+    };
+    if expired_keys.is_empty() {
+        return;
+    }
+
+    // First attempt to resolve any expired entries whose late READY quorums already arrived.
+    for &(key, ready_round) in &expired_keys {
+        let _ = try_resolve_pending_bracha_commit(inner, key, ready_round);
+    }
+
+    let mut released_mint_supply = 0u64;
+    let mut sync_reqs_to_send: Vec<(u64, u8)> = Vec::new();
+    {
+        let mut pending = lock_recover(&inner.pending_bracha_commits);
+        let mut sync_log = lock_recover(&inner.bracha_sync_log);
+        for k in expired_keys {
+            if let Some(mut entry) = pending.remove(&k) {
+                if entry.supply_reserved
+                    && let PendingBrachaDelta::Mint { public_amount, .. } = entry.delta
+                {
+                    entry.supply_reserved = false;
+                    released_mint_supply = released_mint_supply.saturating_add(public_amount);
+                }
+                // HIGH-11: Quarantine the bucket BEFORE dropping `pending` so no concurrent
+                // request can observe a gap and read stale pre-commit shares.
+                mark_delta_quarantined(inner, &entry.delta);
+                if sync_log.len() < MAX_BRACHA_SYNC_LOG_ENTRIES {
+                    sync_log.insert(k, entry);
+                } else {
+                    inner.sync_log_overflowed.store(true, Ordering::Release);
+                    inner.global_pss_quarantined.store(true, Ordering::Release);
+                }
+                sync_reqs_to_send.push(k);
+            }
+        }
+    }
     if released_mint_supply > 0 {
         let mut sup = lock_recover(&inner.mint_supply);
         sup.in_flight_supply = sup.in_flight_supply.saturating_sub(released_mint_supply);
     }
+    for (key, ready_round) in sync_reqs_to_send {
+        send_bracha_sync_req(inner, key, ready_round);
+    }
 }
 
-/// H-07: Returns `true` if `bucket_id` still has an unresolved parked Bracha commit delta
-/// (after reaping expired entries), preventing subsequent transfers or mints from reading stale
-/// pre-commit bucket shares.
+/// H-07 / HIGH-11: Returns `true` if `bucket_id` has ANY unresolved parked Bracha delta, any
+/// logged sync entry, or an active bucket/global quarantine flag, preventing subsequent transfers,
+/// mints, or queries from operating on stale pre-commit shares.
 fn has_pending_bracha_for_bucket(inner: &DaemonInner, bucket_id: usize, now: Instant) -> bool {
     reap_expired_pending_bracha(inner, now);
-    let pending = lock_recover(&inner.pending_bracha_commits);
-    pending.values().any(|entry| match &entry.delta {
+    if inner.global_pss_quarantined.load(Ordering::Acquire) {
+        return true;
+    }
+    if inner
+        .quarantined_buckets
+        .get(bucket_id)
+        .is_some_and(|flag| flag.load(Ordering::Acquire))
+    {
+        return true;
+    }
+    let pending_hit = {
+        let pending = lock_recover(&inner.pending_bracha_commits);
+        pending.values().any(|entry| match &entry.delta {
+            PendingBrachaDelta::Mint { bucket_id: b, .. }
+            | PendingBrachaDelta::Transfer { bucket_id: b, .. } => *b == bucket_id,
+            PendingBrachaDelta::PssRefresh { .. } => true,
+        })
+    };
+    if pending_hit {
+        return true;
+    }
+    let sync_log = lock_recover(&inner.bracha_sync_log);
+    sync_log.values().any(|entry| match &entry.delta {
         PendingBrachaDelta::Mint { bucket_id: b, .. }
         | PendingBrachaDelta::Transfer { bucket_id: b, .. } => *b == bucket_id,
         PendingBrachaDelta::PssRefresh { .. } => true,
     })
 }
 
-/// Atomically apply a verified Bracha-committed delta to local daemon state (C-05).
+/// HIGH-11: Returns `true` if ANY bucket or global PSS state has unresolved or quarantined Bracha
+/// deltas (blocks PSS refresh from rotating stale shares).
+fn has_any_pending_bracha(inner: &DaemonInner, now: Instant) -> bool {
+    reap_expired_pending_bracha(inner, now);
+    if inner.global_pss_quarantined.load(Ordering::Acquire) {
+        return true;
+    }
+    if inner
+        .quarantined_buckets
+        .iter()
+        .any(|flag| flag.load(Ordering::Acquire))
+    {
+        return true;
+    }
+    if !lock_recover(&inner.pending_bracha_commits).is_empty() {
+        return true;
+    }
+    !lock_recover(&inner.bracha_sync_log).is_empty()
+}
+
+/// Atomically apply a verified Bracha-committed delta to local daemon state (C-05 / HIGH-11).
 /// Returns `Some(new_epoch)` for `PssRefresh`, else `None`.
-fn apply_bracha_delta(inner: &DaemonInner, delta: PendingBrachaDelta) -> Option<u64> {
+fn apply_bracha_delta(
+    inner: &DaemonInner,
+    delta: PendingBrachaDelta,
+    supply_reserved: bool,
+) -> Option<u64> {
     let out = match &delta {
         &PendingBrachaDelta::Mint {
             bucket_id,
@@ -3180,7 +3841,9 @@ fn apply_bracha_delta(inner: &DaemonInner, delta: PendingBrachaDelta) -> Option<
         } => {
             {
                 let mut sup = lock_recover(&inner.mint_supply);
-                sup.in_flight_supply = sup.in_flight_supply.saturating_sub(public_amount);
+                if supply_reserved {
+                    sup.in_flight_supply = sup.in_flight_supply.saturating_sub(public_amount);
+                }
                 sup.committed_supply = sup.committed_supply.saturating_add(public_amount);
             }
             let _ep_read = inner.epoch_rwlock.read().unwrap_or_else(|e| e.into_inner());
@@ -3225,21 +3888,18 @@ fn apply_bracha_delta(inner: &DaemonInner, delta: PendingBrachaDelta) -> Option<
     out
 }
 
-/// C-05 / H-05: Attempt to advance or finalize a parked Bracha commit entry upon receiving late
-/// `ECHO`/`READY` peer messages so 1-of-4 Byzantine staggered delays NEVER split cluster state.
-///
-/// Returns `Some(res)` if this call resolved and committed the entry, or `None` if it remains
-/// parked or absent. Records `(key, echo_round)` / `(key, ready_round)` into `completed_bracha`
-/// BEFORE dropping `pending_bracha_commits` so callers checking `pending || completed` never
-/// observe a race gap (`H-05`).
-fn try_resolve_pending_bracha_commit(
+/// Internal helper advancing or finalizing a parked Bracha entry stored in `store_mu`
+/// (`pending_bracha_commits` or `bracha_sync_log`).
+fn try_resolve_bracha_in_map(
     inner: &DaemonInner,
+    store_mu: &Mutex<HashMap<(u64, u8), PendingBrachaEntry>>,
+    is_sync_log: bool,
     key: u64,
     ready_round: u8,
 ) -> Option<Option<u64>> {
     let my_id = inner.validator_id;
-    let mut pending = lock_recover(&inner.pending_bracha_commits);
-    let entry = pending.get_mut(&(key, ready_round))?;
+    let mut store = lock_recover(store_mu);
+    let entry = store.get_mut(&(key, ready_round))?;
     let my_digest = entry.decision_digest;
     let echo_round = entry.echo_round;
     let ready_msg_type = entry.ready_msg_type;
@@ -3288,17 +3948,20 @@ fn try_resolve_pending_bracha_commit(
     }
 
     let committed_entry = if should_commit {
-        let removed = pending.remove(&(key, ready_round));
-        if removed.is_some() {
+        let removed = store.remove(&(key, ready_round));
+        if let Some(ref rem) = removed {
+            // Keep bucket quarantined across apply_bracha_delta so no concurrent reader observes
+            // pre-commit state during the window after removing from the map.
+            mark_delta_quarantined(inner, &rem.delta);
             let mut done = lock_recover(&inner.completed_bracha);
-            done.insert((key, echo_round));
-            done.insert((key, ready_round));
+            done.insert((key, echo_round), my_digest);
+            done.insert((key, ready_round), my_digest);
         }
         removed
     } else {
         None
     };
-    drop(pending);
+    drop(store);
 
     if should_broadcast_ready {
         let pkt = BrachaDigestPayload {
@@ -3316,10 +3979,34 @@ fn try_resolve_pending_bracha_commit(
             let _ = map.remove(&(key, echo_round));
             let _ = map.remove(&(key, ready_round));
         }
-        let res = apply_bracha_delta(inner, entry.delta);
+        let res = apply_bracha_delta(inner, entry.delta, entry.supply_reserved);
+        if is_sync_log || inner.global_pss_quarantined.load(Ordering::Acquire)
+            || inner
+                .quarantined_buckets
+                .iter()
+                .any(|f| f.load(Ordering::Acquire))
+        {
+            recompute_quarantine_flags(inner);
+        }
         return Some(res);
     }
     None
+}
+
+/// C-05 / H-05 / HIGH-11: Attempt to advance or finalize a parked or sync-logged Bracha commit
+/// entry upon receiving late `ECHO`/`READY` or `BRACHA_SYNC_RESP` peer messages so 1-of-4
+/// Byzantine staggered delays or transient partitions NEVER split cluster state.
+fn try_resolve_pending_bracha_commit(
+    inner: &DaemonInner,
+    key: u64,
+    ready_round: u8,
+) -> Option<Option<u64>> {
+    if let Some(res) =
+        try_resolve_bracha_in_map(inner, &inner.pending_bracha_commits, false, key, ready_round)
+    {
+        return Some(res);
+    }
+    try_resolve_bracha_in_map(inner, &inner.bracha_sync_log, true, key, ready_round)
 }
 
 /// Send a binary payload encrypted under ONE pairwise OTP+MAC link to `peer_id` (H-14 / M-08).
@@ -3547,39 +4234,55 @@ fn bracha_commit_agreement(
             let _ = map.remove(&(key, echo_round));
             let _ = map.remove(&(key, ready_round));
             drop(map);
-            // H-13: Record completed Bracha keys so late 3rd-peer READY frames never create zombies!
+            // H-13 / HIGH-11: Record completed Bracha keys + decision digest so late 3rd-peer
+            // READY frames never create zombies and lagged peers can state-sync commit proofs.
             let mut done = lock_recover(&inner.completed_bracha);
-            done.insert((key, echo_round));
-            done.insert((key, ready_round));
+            done.insert((key, echo_round), my_digest);
+            done.insert((key, ready_round), my_digest);
             drop(done);
-            let res = apply_bracha_delta(inner, staged_delta);
+            let is_mint = matches!(staged_delta, PendingBrachaDelta::Mint { .. });
+            let res = apply_bracha_delta(inner, staged_delta, is_mint);
             return Ok(res);
         }
 
         let now = Instant::now();
         if now >= deadline {
             drop(map);
-            // C-05 / H-07: Reap expired parked deltas cleanly (releasing `in_flight_supply` for
-            // any expired uncommitted Mint!), then park this verified delta so late `>= 3` READY
-            // quorums still apply atomically if honest peers commit after staggered delay.
+            // C-05 / H-07 / HIGH-11: Move any expired parked deltas into `bracha_sync_log` with
+            // fail-closed quarantine, then park this verified delta (or route directly to
+            // `bracha_sync_log` + quarantine on capacity overflow so NO committed delta is EVER
+            // silently dropped!).
             reap_expired_pending_bracha(inner, now);
-            let mut pending = lock_recover(&inner.pending_bracha_commits);
-            if pending.len() < MAX_PENDING_MAILBOXES {
-                pending.insert(
-                    (key, ready_round),
-                    PendingBrachaEntry {
-                        decision_digest: my_digest,
-                        echo_round,
-                        ready_msg_type,
-                        sent_ready,
-                        created_at: now,
-                        delta: staged_delta,
-                    },
-                );
+            let is_mint = matches!(staged_delta, PendingBrachaDelta::Mint { .. });
+            let entry = PendingBrachaEntry {
+                decision_digest: my_digest,
+                echo_round,
+                ready_msg_type,
+                sent_ready,
+                created_at: now,
+                supply_reserved: is_mint,
+                absent_peers: [false; DIST_NUM_VALIDATORS],
+                delta: staged_delta,
+            };
+            {
+                let mut pending = lock_recover(&inner.pending_bracha_commits);
+                if pending.len() < MAX_PENDING_MAILBOXES {
+                    pending.insert((key, ready_round), entry);
+                } else {
+                    // HIGH-11: Overflow MUST NOT drop `staged_delta`; quarantine the affected
+                    // bucket and preserve the delta in `bracha_sync_log` for peer catch-up.
+                    let mut sync_log = lock_recover(&inner.bracha_sync_log);
+                    mark_delta_quarantined(inner, &entry.delta);
+                    if sync_log.len() < MAX_BRACHA_SYNC_LOG_ENTRIES {
+                        sync_log.insert((key, ready_round), entry);
+                    } else {
+                        inner.sync_log_overflowed.store(true, Ordering::Release);
+                        inner.global_pss_quarantined.store(true, Ordering::Release);
+                    }
+                }
             }
-            drop(pending);
-            // H-05: If the parked entry resolved and committed at the deadline boundary, return
-            // `Ok(res)` so callers know the commit succeeded and never double-decrement supply.
+            // H-05: If the parked/logged entry resolved and committed at the deadline boundary,
+            // return `Ok(res)` so callers know the commit succeeded and never double-decrement supply.
             if let Some(res) = try_resolve_pending_bracha_commit(inner, key, ready_round) {
                 return Ok(res);
             }
@@ -3931,13 +4634,16 @@ fn handle_client_mint(
             supply_guard.committed = true;
         }
         Err(e) => {
-            // H-05: Keep supply reserved / avoid double-decrement if delta was either parked in
-            // `pending_bracha_commits` OR already committed in `completed_bracha`!
+            // H-05 / HIGH-11: Keep supply reserved / avoid double-decrement if delta was parked in
+            // `pending_bracha_commits`, preserved in `bracha_sync_log`, OR already committed in
+            // `completed_bracha`!
             let is_parked = lock_recover(&inner.pending_bracha_commits)
+                .contains_key(&(mint_key, ROUND_MINT_READY));
+            let is_sync_logged = lock_recover(&inner.bracha_sync_log)
                 .contains_key(&(mint_key, ROUND_MINT_READY));
             let is_committed = lock_recover(&inner.completed_bracha)
                 .contains(&(mint_key, ROUND_MINT_READY));
-            if is_parked || is_committed {
+            if is_parked || is_sync_logged || is_committed {
                 supply_guard.committed = true;
             }
             return send_client_error(stream, inner, client_id, &e);
@@ -4002,9 +4708,19 @@ fn handle_client_query_balance(
             );
         }
     }
+    // HIGH-11: Refuse balance reads on a bucket with unresolved/quarantined Bracha commits so
+    // a lagged daemon never serves stale pre-commit shares.
+    if has_pending_bracha_for_bucket(inner, bucket_id, Instant::now()) {
+        return send_client_error(
+            stream,
+            inner,
+            client_id,
+            &DistributedMpcError::InconsistentShares,
+        );
+    }
     // M-08: Hold `epoch_rwlock.read()` across BOTH share read and epoch read so concurrent PSS
     // refresh can NEVER produce a torn `(share_i_old, epoch_new)` pair!
-    let (epoch, share_i) = {
+    let (epoch, mut share_i) = {
         let ep_guard = inner.epoch_rwlock.read().unwrap_or_else(|e| e.into_inner());
         let bucket = inner.buckets[bucket_id]
             .lock()
@@ -4014,6 +4730,7 @@ fn handle_client_query_balance(
     let mut reply = Vec::with_capacity(24);
     push_u64(&mut reply, epoch);
     push_u128(&mut reply, share_i);
+    zeroize_u128(&mut share_i);
     let res = send_client_reply(stream, inner, client_id, MSG_DAEMON_BALANCE_REPLY, &reply);
     zeroize_slice(&mut reply);
     res
@@ -4269,12 +4986,12 @@ fn execute_daemon_transfer(
         }
     };
 
-    // Local zero-mul Horner bit recomposition: [v]_i and [r]_i.
-    let mut v_i = 0u128;
-    let mut r_i = 0u128;
+    // Local zero-mul Horner bit recomposition: [v]_i and [r]_i (MED-15: RAII drop-zeroized).
+    let mut v_i = ZeroizeU128(0u128);
+    let mut r_i = ZeroizeU128(0u128);
     for j in (0..DIST_RANGE_BITS).rev() {
-        v_i = add_mod(add_mod(v_i, v_i), sub.v_bits_i[j]);
-        r_i = add_mod(add_mod(r_i, r_i), sub.r_bits_i[j]);
+        v_i.0 = add_mod(add_mod(v_i.0, v_i.0), sub.v_bits_i[j]);
+        r_i.0 = add_mod(add_mod(r_i.0, r_i.0), sub.r_bits_i[j]);
     }
 
     // Compute local RTT #1 opening shares:
@@ -4283,26 +5000,26 @@ fn execute_daemon_transfer(
     // [2*DIST_RANGE_BITS..DIST_SQUARES_PER_TX]: selector - sq.a
     // [DIST_SQUARES_PER_TX]: beta = v - star.b_v
     // [DIST_SQUARES_PER_TX + 1..DIST_RTT1_OPENINGS]: alpha_k = selector_k - star.a_k
-    let mut my_rtt1 = [0u128; DIST_RTT1_OPENINGS];
+    let mut my_rtt1 = ZeroizeU128Array([0u128; DIST_RTT1_OPENINGS]);
     for j in 0..DIST_RANGE_BITS {
-        my_rtt1[j] = sub_mod(sub.v_bits_i[j], bundle.squares[j].a_i);
+        my_rtt1.0[j] = sub_mod(sub.v_bits_i[j], bundle.squares[j].a_i);
     }
     for j in 0..DIST_RANGE_BITS {
-        my_rtt1[DIST_RANGE_BITS + j] =
+        my_rtt1.0[DIST_RANGE_BITS + j] =
             sub_mod(sub.r_bits_i[j], bundle.squares[DIST_RANGE_BITS + j].a_i);
     }
     for k in 0..DIST_BUCKET_SIZE {
-        my_rtt1[2 * DIST_RANGE_BITS + k] =
+        my_rtt1.0[2 * DIST_RANGE_BITS + k] =
             sub_mod(sub.selector_i[k], bundle.squares[2 * DIST_RANGE_BITS + k].a_i);
     }
-    my_rtt1[DIST_SQUARES_PER_TX] = sub_mod(v_i, bundle.star.b_v_i);
+    my_rtt1.0[DIST_SQUARES_PER_TX] = sub_mod(v_i.0, bundle.star.b_v_i);
     for k in 0..DIST_BUCKET_SIZE {
-        my_rtt1[DIST_SQUARES_PER_TX + 1 + k] = sub_mod(sub.selector_i[k], bundle.star.a_i[k]);
+        my_rtt1.0[DIST_SQUARES_PER_TX + 1 + k] = sub_mod(sub.selector_i[k], bundle.star.a_i[k]);
     }
 
-    let my_gamma_contrib = random_field_elem_fast();
-    let my_gamma_salt = random_field_elem_fast();
-    let my_gamma_commit = compute_gamma_commit(tx_id, my_id, my_gamma_contrib, my_gamma_salt);
+    let my_gamma_contrib = ZeroizeU128(random_field_elem_fast());
+    let my_gamma_salt = ZeroizeU128(random_field_elem_fast());
+    let my_gamma_commit = compute_gamma_commit(tx_id, my_id, my_gamma_contrib.0, my_gamma_salt.0);
 
     // ---- Network RTT #1: single compact OTP+MAC binary packet with COMMITTED `gamma` and
     //      bound `(epoch, bucket_id, sender_slot, client_id)` (closing C-04, L-11 & M-12) ----
@@ -4314,19 +5031,22 @@ fn execute_daemon_transfer(
         sender_slot: sub.sender_slot as u8,
         client_id: client_id as u16,
         gamma_commit: my_gamma_commit,
-        openings: my_rtt1,
+        openings: my_rtt1.0,
     };
     let mut rtt1_bytes = rtt1_pkt.encode();
-    broadcast_to_peers(inner, MSG_PEER_RTT1, &rtt1_bytes)?;
+    let rtt1_bcast = broadcast_to_peers(inner, MSG_PEER_RTT1, &rtt1_bytes);
     zeroize_slice(&mut rtt1_bytes);
+    drop(rtt1_pkt);
+    rtt1_bcast?;
 
     let mut rtt1_mb = wait_for_peer_round(inner, tx_id, ROUND_RTT1)?;
 
     // Assemble all 4 validators' RTT #1 opening shares and binding gamma commitments.
-    let mut all_rtt1 = [[0u128; DIST_RTT1_OPENINGS]; DIST_NUM_VALIDATORS];
+    let mut all_rtt1 = ZeroizeU128Matrix([[0u128; DIST_RTT1_OPENINGS]; DIST_NUM_VALIDATORS]);
     let mut gamma_commits = [[0u8; 32]; DIST_NUM_VALIDATORS];
-    all_rtt1[my_id] = my_rtt1;
+    all_rtt1.0[my_id] = my_rtt1.0;
     gamma_commits[my_id] = my_gamma_commit;
+    drop(my_rtt1);
 
     for peer_id in 0..DIST_NUM_VALIDATORS {
         if peer_id == my_id {
@@ -4341,16 +5061,12 @@ fn execute_daemon_transfer(
                     || p.sender_slot != sub.sender_slot as u8
                     || p.client_id != client_id as u16
                 {
-                    zeroize_u128(&mut v_i);
-                    zeroize_u128(&mut r_i);
                     return Err(DistributedMpcError::InconsistentShares);
                 }
-                all_rtt1[peer_id] = p.openings;
+                all_rtt1.0[peer_id] = p.openings;
                 gamma_commits[peer_id] = p.gamma_commit;
             }
             _ => {
-                zeroize_u128(&mut v_i);
-                zeroize_u128(&mut r_i);
                 return Err(DistributedMpcError::ProtocolError(
                     "missing peer RTT1 message".to_string(),
                 ));
@@ -4394,18 +5110,23 @@ fn execute_daemon_transfer(
     };
     let reveal_pkt = GammaRevealPayload {
         tx_id,
-        gamma_contrib: my_gamma_contrib,
-        gamma_salt: my_gamma_salt,
+        gamma_contrib: my_gamma_contrib.0,
+        gamma_salt: my_gamma_salt.0,
         bucket_seq: my_bucket_seq,
     };
     let mut reveal_bytes = reveal_pkt.encode();
-    broadcast_to_peers(inner, MSG_PEER_GAMMA_REVEAL, &reveal_bytes)?;
+    let reveal_bcast = broadcast_to_peers(inner, MSG_PEER_GAMMA_REVEAL, &reveal_bytes);
     zeroize_slice(&mut reveal_bytes);
+    drop(reveal_pkt);
+    reveal_bcast?;
 
     let mut reveal_mb = wait_for_peer_round(inner, tx_id, ROUND_GAMMA_REVEAL)?;
-    let mut gamma_contribs = [0u128; DIST_NUM_VALIDATORS];
-    gamma_contribs[my_id] = my_gamma_contrib;
+    let mut gamma_contribs = ZeroizeU128Array([0u128; DIST_NUM_VALIDATORS]);
+    gamma_contribs.0[my_id] = my_gamma_contrib.0;
+    drop(my_gamma_contrib);
+    drop(my_gamma_salt);
 
+    let mut proposed_bucket_seq = my_bucket_seq;
     for peer_id in 0..DIST_NUM_VALIDATORS {
         if peer_id == my_id {
             continue;
@@ -4414,33 +5135,25 @@ fn execute_daemon_transfer(
             Some(PeerRoundMsg::GammaReveal(p)) => {
                 if peer_id == 0 {
                     if p.bucket_seq == 0 || p.bucket_seq == u64::MAX {
-                        zeroize_u128(&mut v_i);
-                        zeroize_u128(&mut r_i);
                         return Err(DistributedMpcError::ProtocolError(
                             "validator 0 sent invalid bucket_seq (0 or u64::MAX) in GAMMA_REVEAL"
                                 .to_string(),
                         ));
                     }
-                    seq_guard.assigned_seq = p.bucket_seq;
+                    proposed_bucket_seq = p.bucket_seq;
                 }
                 if p.gamma_contrib >= PRIME_P || p.gamma_salt >= PRIME_P {
-                    zeroize_u128(&mut v_i);
-                    zeroize_u128(&mut r_i);
                     return Err(DistributedMpcError::FieldElementOutOfRange);
                 }
                 let expected = compute_gamma_commit(tx_id, peer_id, p.gamma_contrib, p.gamma_salt);
                 if !ct_eq_32(&expected, &gamma_commits[peer_id]) {
-                    zeroize_u128(&mut v_i);
-                    zeroize_u128(&mut r_i);
                     return Err(DistributedMpcError::ProtocolError(format!(
                         "validator {peer_id} violated gamma commitment opening"
                     )));
                 }
-                gamma_contribs[peer_id] = p.gamma_contrib;
+                gamma_contribs.0[peer_id] = p.gamma_contrib;
             }
             _ => {
-                zeroize_u128(&mut v_i);
-                zeroize_u128(&mut r_i);
                 return Err(DistributedMpcError::ProtocolError(
                     "missing peer GAMMA_REVEAL message".to_string(),
                 ));
@@ -4448,61 +5161,96 @@ fn execute_daemon_transfer(
         }
     }
 
-    // Independently check degree-2 Lagrange parity `[1, P - 3, 3, P - 1]` and reconstruct all 65.
-    let mut opened = [0u128; DIST_RTT1_OPENINGS];
-    for idx in 0..DIST_RTT1_OPENINGS {
-        let shares = [
-            all_rtt1[0][idx],
-            all_rtt1[1][idx],
-            all_rtt1[2][idx],
-            all_rtt1[3][idx],
-        ];
-        match reconstruct_4_verified(&shares) {
-            Ok(val) => opened[idx] = val,
-            Err(e) => {
-                zeroize_u128(&mut v_i);
-                zeroize_u128(&mut r_i);
-                zeroize_u128_slice(&mut opened);
-                return Err(e);
+    if proposed_bucket_seq == 0 || proposed_bucket_seq == u64::MAX {
+        return Err(DistributedMpcError::ProtocolError(
+            "missing valid bucket_seq proposal from validator 0".to_string(),
+        ));
+    }
+
+    // ---- HIGH-11: Pre-Turnstile Unanimous `bucket_seq` Echo (`ROUND_SEQ_ECHO`) ----
+    // Every validator echoes `(tx_id, bucket_id, proposed_bucket_seq)` BEFORE registering or
+    // locking `BucketTurnstile`. If a Byzantine `V0` equivocated conflicting `bucket_seq` values
+    // across peers, honest validators detect the mismatch immediately and abort with zero deadlock!
+    let seq_echo_pkt = SeqEchoPayload {
+        tx_id,
+        bucket_id: sub.bucket_id as u32,
+        bucket_seq: proposed_bucket_seq,
+    };
+    let seq_echo_bytes = seq_echo_pkt.encode();
+    broadcast_to_peers(inner, MSG_PEER_SEQ_ECHO, &seq_echo_bytes)?;
+
+    let mut seq_echo_mb = wait_for_peer_round(inner, tx_id, ROUND_SEQ_ECHO)?;
+    for peer_id in 0..DIST_NUM_VALIDATORS {
+        if peer_id == my_id {
+            continue;
+        }
+        match seq_echo_mb.received[peer_id].take() {
+            Some(PeerRoundMsg::SeqEcho(p)) => {
+                if p.bucket_id != sub.bucket_id as u32 || p.bucket_seq != proposed_bucket_seq {
+                    return Err(DistributedMpcError::ProtocolError(format!(
+                        "V0 bucket_seq equivocation detected: local ({}, {}) vs peer {peer_id} ({}, {})",
+                        sub.bucket_id, proposed_bucket_seq, p.bucket_id, p.bucket_seq
+                    )));
+                }
+            }
+            _ => {
+                return Err(DistributedMpcError::ProtocolError(
+                    "missing peer SEQ_ECHO message".to_string(),
+                ));
             }
         }
     }
+    let agreed_bucket_seq = proposed_bucket_seq;
+    seq_guard.assigned_seq = agreed_bucket_seq;
+
+    // Independently check degree-2 Lagrange parity `[1, P - 3, 3, P - 1]` and reconstruct all openings.
+    let mut opened = ZeroizeU128Array([0u128; DIST_RTT1_OPENINGS]);
+    for idx in 0..DIST_RTT1_OPENINGS {
+        let mut shares = [
+            all_rtt1.0[0][idx],
+            all_rtt1.0[1][idx],
+            all_rtt1.0[2][idx],
+            all_rtt1.0[3][idx],
+        ];
+        let res = reconstruct_4_verified(&shares);
+        zeroize_u128_slice(&mut shares);
+        opened.0[idx] = res?;
+    }
+    drop(all_rtt1);
 
     // Joint unpredictability: `gamma = sum(gamma_contrib_i) mod P` (fallback 1 if 0).
     let mut gamma = add_mod(
-        add_mod(gamma_contribs[0], gamma_contribs[1]),
-        add_mod(gamma_contribs[2], gamma_contribs[3]),
+        add_mod(gamma_contribs.0[0], gamma_contribs.0[1]),
+        add_mod(gamma_contribs.0[2], gamma_contribs.0[3]),
     );
+    drop(gamma_contribs);
     if gamma == 0 {
         gamma = 1;
     }
 
-    // ---- Local Schwartz-Zippel RLC evaluation across all 50 invariant checks ----
-    let mut z_i = 0u128;
+    // ---- Local Schwartz-Zippel RLC evaluation across all invariant checks ----
+    let mut z_i = ZeroizeU128(0u128);
     let mut z_const = 0u128;
 
-    // Checks #1..#48: Boolean checks x*(x - 1) = a^2 + (2*d - 1)*a + d*(d - 1) == 0.
+    // Checks #1..#120: Boolean checks x*(x - 1) = a^2 + (2*d - 1)*a + d*(d - 1) == 0.
     for m in 0..DIST_SQUARES_PER_TX {
-        let d = opened[m];
+        let d = opened.0[m];
         let two_d_minus_1 = sub_mod(add_mod(d, d), 1);
         let d_dm1 = mul_mod(d, sub_mod(d, 1));
         let sq = &bundle.squares[m];
         let term_i = add_mod(mul_mod(two_d_minus_1, sq.a_i), sq.a_sq_i);
-        z_i = add_mod(mul_mod(z_i, gamma), term_i);
+        z_i.0 = add_mod(mul_mod(z_i.0, gamma), term_i);
         z_const = add_mod(mul_mod(z_const, gamma), d_dm1);
     }
 
     // H-15 / C-03 / H-06 / M-06: Exclusive consensus-sequenced bucket turnstile with duplicate
     // seq rejection, bounded gap recovery, and mint mutual exclusion!
     {
-        let target_seq = seq_guard.assigned_seq;
+        let target_seq = agreed_bucket_seq;
         let (ref q_mu, ref q_cv) = inner.bucket_order[sub.bucket_id];
         let mut ts = lock_recover(q_mu);
         if !ts.register_seq(target_seq) {
             seq_guard.assigned_seq = 0;
-            zeroize_u128(&mut v_i);
-            zeroize_u128(&mut r_i);
-            zeroize_u128_slice(&mut opened);
             return Err(DistributedMpcError::ProtocolError(
                 "stale or duplicate bucket_seq from V0".to_string(),
             ));
@@ -4512,9 +5260,6 @@ fn execute_daemon_transfer(
         let mut gap_wait_start: Option<Instant> = None;
         while ts.next_turn_seq != target_seq || ts.active_mints > 0 || ts.active_transfer.is_some() {
             if inner.shutdown.load(Ordering::Acquire) {
-                zeroize_u128(&mut v_i);
-                zeroize_u128(&mut r_i);
-                zeroize_u128_slice(&mut opened);
                 return Err(DistributedMpcError::Shutdown);
             }
             let now = Instant::now();
@@ -4536,9 +5281,6 @@ fn execute_daemon_transfer(
                 gap_wait_start = None;
             }
             if now >= turn_deadline {
-                zeroize_u128(&mut v_i);
-                zeroize_u128(&mut r_i);
-                zeroize_u128_slice(&mut opened);
                 return Err(DistributedMpcError::Timeout("waiting for bucket turnstile"));
             }
             let wait_dur = match gap_wait_start {
@@ -4557,74 +5299,73 @@ fn execute_daemon_transfer(
         seq_guard.claimed = true;
     }
 
-    // H-07: Block new bucket transfers whenever any unresolved parked Bracha commit delta
-    // exists for `sub.bucket_id`, preventing reads of stale pre-commit bucket balance shares!
+    // H-07 / HIGH-11: Block new bucket transfers whenever any unresolved parked or sync-logged
+    // Bracha commit delta exists for `sub.bucket_id`, preventing reads of stale pre-commit shares!
     if has_pending_bracha_for_bucket(inner, sub.bucket_id, Instant::now()) {
-        zeroize_u128(&mut v_i);
-        zeroize_u128(&mut r_i);
-        zeroize_u128_slice(&mut opened);
         return Err(DistributedMpcError::InconsistentShares);
     }
 
     // M-12: Acquire transient `epoch_rwlock.read()` when reading `sender_bal_i` and abort cleanly
     // if a PSS epoch refresh rotated shares since RTT #1!
-    let sender_bal_i = {
+    let sender_bal_i = ZeroizeU128({
         let ep_read = inner.epoch_rwlock.read().unwrap_or_else(|e| e.into_inner());
         if *ep_read != start_epoch {
-            zeroize_u128(&mut v_i);
-            zeroize_u128(&mut r_i);
-            zeroize_u128_slice(&mut opened);
             return Err(DistributedMpcError::InconsistentShares);
         }
         lock_recover(&inner.buckets[sub.bucket_id]).shares[sub.sender_slot]
-    };
-    let eq_i = sub_mod(sub_mod(sender_bal_i, v_i), r_i);
-    zeroize_u128(&mut r_i);
-    z_i = add_mod(mul_mod(z_i, gamma), eq_i);
+    });
+    let eq_i = ZeroizeU128(sub_mod(sub_mod(sender_bal_i.0, v_i.0), r_i.0));
+    drop(sender_bal_i);
+    drop(r_i);
+    z_i.0 = add_mod(mul_mod(z_i.0, gamma), eq_i.0);
+    drop(eq_i);
     z_const = mul_mod(z_const, gamma);
 
-    // Check #50: One-hot selector sum `sum(s_k) - 1 == 0`.
-    let mut sum_s_i = 0u128;
+    // Check #122: One-hot selector sum `sum(s_k) - 1 == 0`.
+    let mut sum_s_i = ZeroizeU128(0u128);
     for &sk in &sub.selector_i {
-        sum_s_i = add_mod(sum_s_i, sk);
+        sum_s_i.0 = add_mod(sum_s_i.0, sk);
     }
-    z_i = add_mod(mul_mod(z_i, gamma), sum_s_i);
+    z_i.0 = add_mod(mul_mod(z_i.0, gamma), sum_s_i.0);
+    drop(sum_s_i);
     z_const = add_mod(mul_mod(z_const, gamma), PRIME_P - 1);
 
-    let mut z_final_i = add_mod(z_i, z_const);
-    zeroize_u128(&mut z_i);
+    let z_final_i = ZeroizeU128(add_mod(z_i.0, z_const));
+    drop(z_i);
 
     // ---- Network RTT #2a: Tiny 2-field blinding triple openings (alpha_z, beta_z) ----
-    let alpha_z_i = sub_mod(bundle.rho_i, bundle.triple.ta_i);
-    let beta_z_i = sub_mod(z_final_i, bundle.triple.tb_i);
-    zeroize_u128(&mut z_final_i);
+    let alpha_z_i = ZeroizeU128(sub_mod(bundle.rho_i, bundle.triple.ta_i));
+    let beta_z_i = ZeroizeU128(sub_mod(z_final_i.0, bundle.triple.tb_i));
+    drop(z_final_i);
 
     let rtt2a_pkt = Rtt2aPayload {
         tx_id,
-        alpha_z_i,
-        beta_z_i,
+        alpha_z_i: alpha_z_i.0,
+        beta_z_i: beta_z_i.0,
     };
     let mut rtt2a_bytes = rtt2a_pkt.encode();
-    broadcast_to_peers(inner, MSG_PEER_RTT2A, &rtt2a_bytes)?;
+    let rtt2a_bcast = broadcast_to_peers(inner, MSG_PEER_RTT2A, &rtt2a_bytes);
     zeroize_slice(&mut rtt2a_bytes);
+    drop(rtt2a_pkt);
+    rtt2a_bcast?;
 
     let mut rtt2a_mb = wait_for_peer_round(inner, tx_id, ROUND_RTT2A)?;
-    let mut alpha_z_shares = [0u128; DIST_NUM_VALIDATORS];
-    let mut beta_z_shares = [0u128; DIST_NUM_VALIDATORS];
-    alpha_z_shares[my_id] = alpha_z_i;
-    beta_z_shares[my_id] = beta_z_i;
+    let mut alpha_z_shares = ZeroizeU128Array([0u128; DIST_NUM_VALIDATORS]);
+    let mut beta_z_shares = ZeroizeU128Array([0u128; DIST_NUM_VALIDATORS]);
+    alpha_z_shares.0[my_id] = alpha_z_i.0;
+    beta_z_shares.0[my_id] = beta_z_i.0;
+    drop(alpha_z_i);
+    drop(beta_z_i);
     for peer_id in 0..DIST_NUM_VALIDATORS {
         if peer_id == my_id {
             continue;
         }
         match rtt2a_mb.received[peer_id].take() {
             Some(PeerRoundMsg::Rtt2a(p)) => {
-                alpha_z_shares[peer_id] = p.alpha_z_i;
-                beta_z_shares[peer_id] = p.beta_z_i;
+                alpha_z_shares.0[peer_id] = p.alpha_z_i;
+                beta_z_shares.0[peer_id] = p.beta_z_i;
             }
             _ => {
-                zeroize_u128(&mut v_i);
-                zeroize_u128_slice(&mut opened);
                 return Err(DistributedMpcError::ProtocolError(
                     "missing peer RTT2a message".to_string(),
                 ));
@@ -4632,53 +5373,45 @@ fn execute_daemon_transfer(
         }
     }
 
-    let alpha_z = match reconstruct_4_verified(&alpha_z_shares) {
-        Ok(v) => v,
-        Err(e) => {
-            zeroize_u128(&mut v_i);
-            zeroize_u128_slice(&mut opened);
-            return Err(e);
-        }
-    };
-    let beta_z = match reconstruct_4_verified(&beta_z_shares) {
-        Ok(v) => v,
-        Err(e) => {
-            zeroize_u128(&mut v_i);
-            zeroize_u128_slice(&mut opened);
-            return Err(e);
-        }
-    };
+    let alpha_z = reconstruct_4_verified(&alpha_z_shares.0)?;
+    let beta_z = reconstruct_4_verified(&beta_z_shares.0)?;
+    drop(alpha_z_shares);
+    drop(beta_z_shares);
 
     // Local share of `[Z_blind] = [rho] * [Z]`:
     // `tc_i + alpha_z * tb_i + beta_z * ta_i + alpha_z * beta_z (mod PRIME_P)`.
-    let z_blind_i = add_mod(
+    let z_blind_i = ZeroizeU128(add_mod(
         add_mod(bundle.triple.tc_i, mul_mod(alpha_z, bundle.triple.tb_i)),
         add_mod(
             mul_mod(beta_z, bundle.triple.ta_i),
             mul_mod(alpha_z, beta_z),
         ),
-    );
+    ));
 
     // ---- Network RTT #2b: Tiny 1-field blinded zero-check opening `Z_blind` ----
-    let rtt2b_pkt = Rtt2bPayload { tx_id, z_blind_i };
+    let rtt2b_pkt = Rtt2bPayload {
+        tx_id,
+        z_blind_i: z_blind_i.0,
+    };
     let mut rtt2b_bytes = rtt2b_pkt.encode();
-    broadcast_to_peers(inner, MSG_PEER_RTT2B, &rtt2b_bytes)?;
+    let rtt2b_bcast = broadcast_to_peers(inner, MSG_PEER_RTT2B, &rtt2b_bytes);
     zeroize_slice(&mut rtt2b_bytes);
+    drop(rtt2b_pkt);
+    rtt2b_bcast?;
 
     let mut rtt2b_mb = wait_for_peer_round(inner, tx_id, ROUND_RTT2B)?;
-    let mut z_blind_shares = [0u128; DIST_NUM_VALIDATORS];
-    z_blind_shares[my_id] = z_blind_i;
+    let mut z_blind_shares = ZeroizeU128Array([0u128; DIST_NUM_VALIDATORS]);
+    z_blind_shares.0[my_id] = z_blind_i.0;
+    drop(z_blind_i);
     for peer_id in 0..DIST_NUM_VALIDATORS {
         if peer_id == my_id {
             continue;
         }
         match rtt2b_mb.received[peer_id].take() {
             Some(PeerRoundMsg::Rtt2b(p)) => {
-                z_blind_shares[peer_id] = p.z_blind_i;
+                z_blind_shares.0[peer_id] = p.z_blind_i;
             }
             _ => {
-                zeroize_u128(&mut v_i);
-                zeroize_u128_slice(&mut opened);
                 return Err(DistributedMpcError::ProtocolError(
                     "missing peer RTT2b message".to_string(),
                 ));
@@ -4686,31 +5419,21 @@ fn execute_daemon_transfer(
         }
     }
 
-    let z_blind = match reconstruct_4_verified(&z_blind_shares) {
-        Ok(v) => v,
-        Err(e) => {
-            zeroize_u128(&mut v_i);
-            zeroize_u128_slice(&mut opened);
-            return Err(e);
-        }
-    };
+    let z_blind = reconstruct_4_verified(&z_blind_shares.0)?;
 
     if z_blind != 0 {
-        zeroize_u128(&mut v_i);
-        zeroize_u128_slice(&mut opened);
         return Err(DistributedMpcError::RlcCheckFailed {
             blinded_residual: z_blind,
         });
     }
 
-    // ---- C-05 / H-05 / C-04: Bracha 2-round Reliable Broadcast (`TX_ECHO` 4/4 + `TX_READY` >= 3) ----
-    // Precompute exact per-slot credit deltas so `bracha_commit_agreement` can apply them atomically
-    // on quorum READY (or park them in `pending_bracha_commits` if local timeout fires first).
-    let beta = opened[DIST_SQUARES_PER_TX];
-    let mut credit_deltas = [0u128; DIST_BUCKET_SIZE];
+    // ---- C-05 / H-05 / C-04 / HIGH-11: Bracha 2-round Reliable Broadcast (`TX_ECHO` 4/4 +
+    //      `TX_READY` >= 3) binding `agreed_bucket_seq` into the decision digest ----
+    let beta = opened.0[DIST_SQUARES_PER_TX];
+    let mut credit_deltas = ZeroizeU128Array([0u128; DIST_BUCKET_SIZE]);
     for k in 0..DIST_BUCKET_SIZE {
-        let alpha_k = opened[DIST_SQUARES_PER_TX + 1 + k];
-        credit_deltas[k] = add_mod(
+        let alpha_k = opened.0[DIST_SQUARES_PER_TX + 1 + k];
+        credit_deltas.0[k] = add_mod(
             add_mod(
                 bundle.star.c_i[k],
                 mul_mod(alpha_k, bundle.star.b_v_i),
@@ -4727,17 +5450,19 @@ fn execute_daemon_transfer(
         sub.bucket_id as u32,
         sub.sender_slot as u8,
         client_id as u16,
-        &z_blind_shares,
+        agreed_bucket_seq,
+        &z_blind_shares.0,
     );
+    drop(z_blind_shares);
     let tx_delta = PendingBrachaDelta::Transfer {
         bucket_id: sub.bucket_id,
         sender_slot: sub.sender_slot,
-        v_i,
-        credit_deltas,
+        v_i: v_i.0,
+        credit_deltas: credit_deltas.0,
     };
-    zeroize_u128(&mut v_i);
-    zeroize_u128_slice(&mut credit_deltas);
-    zeroize_u128_slice(&mut opened);
+    drop(v_i);
+    drop(credit_deltas);
+    drop(opened);
 
     bracha_commit_agreement(
         inner,
@@ -4789,6 +5514,16 @@ fn handle_client_pss_refresh(
                 ),
             );
         }
+    }
+
+    // HIGH-11: Refuse PSS refresh while any bucket has unresolved/quarantined Bracha commits.
+    if has_any_pending_bracha(inner, Instant::now()) {
+        return send_client_error(
+            stream,
+            inner,
+            client_id,
+            &DistributedMpcError::InconsistentShares,
+        );
     }
 
     let mut off = 0usize;
@@ -4848,19 +5583,22 @@ fn handle_client_pss_refresh(
     ]);
 
     for a in 0..total_accounts {
-        let r1 = rands.0[2 * a];
-        let r2 = if rands.0[2 * a + 1] == 0 {
+        let mut r1 = rands.0[2 * a];
+        let mut r2 = if rands.0[2 * a + 1] == 0 {
             1
         } else {
             rands.0[2 * a + 1]
         };
-        let evals = eval_poly_3_of_4(0, r1, r2);
+        let mut evals = eval_poly_3_of_4(0, r1, r2);
         my_self_deltas.0.push(evals[my_id]);
         for j in 0..DIST_NUM_VALIDATORS {
             if j != my_id {
                 outgoing.0[j].push(evals[j]);
             }
         }
+        zeroize_u128_slice(&mut evals);
+        zeroize_u128(&mut r1);
+        zeroize_u128(&mut r2);
     }
     drop(rands);
 
@@ -4920,16 +5658,17 @@ fn handle_client_pss_refresh(
     // ---- C-09: Commit-then-Reveal PSS Zero-Polynomial Challenge (prevents 1-of-4 rushing bias!) ----
     // Step 1a: Commit to `(my_pss_gamma, my_pss_salt)` via binding 256-bit sponge digest AFTER all
     // peer delta vectors are frozen in `mb`, and wait for all 3 peer commitments before revealing.
-    let my_pss_gamma = random_field_elem_fast();
-    let my_pss_salt = random_field_elem_fast();
-    let my_pss_commit = compute_pss_gamma_commit(refresh_id, my_id, my_pss_gamma, my_pss_salt);
+    let my_pss_gamma = ZeroizeU128(random_field_elem_fast());
+    let my_pss_salt = ZeroizeU128(random_field_elem_fast());
+    let my_pss_commit = compute_pss_gamma_commit(refresh_id, my_id, my_pss_gamma.0, my_pss_salt.0);
     let commit_pkt = PssCommitPayload {
         refresh_id,
         gamma_commit: my_pss_commit,
     };
     let mut commit_bytes = commit_pkt.encode();
-    broadcast_to_peers(inner, MSG_PEER_PSS_COMMIT, &commit_bytes)?;
+    let commit_bcast = broadcast_to_peers(inner, MSG_PEER_PSS_COMMIT, &commit_bytes);
     zeroize_slice(&mut commit_bytes);
+    commit_bcast?;
 
     let mut commit_mb = wait_for_peer_round(inner, refresh_id, ROUND_PSS_COMMIT)?;
     let mut pss_commits = [[0u8; 32]; DIST_NUM_VALIDATORS];
@@ -4956,15 +5695,19 @@ fn handle_client_pss_refresh(
     // Step 1b: Reveal `(my_pss_gamma, my_pss_salt)` and verify every peer's commitment opening!
     let chal_pkt = PssChalPayload {
         refresh_id,
-        gamma_contrib: my_pss_gamma,
-        gamma_salt: my_pss_salt,
+        gamma_contrib: my_pss_gamma.0,
+        gamma_salt: my_pss_salt.0,
     };
     let mut chal_bytes = chal_pkt.encode();
-    broadcast_to_peers(inner, MSG_PEER_PSS_CHAL, &chal_bytes)?;
+    let chal_bcast = broadcast_to_peers(inner, MSG_PEER_PSS_CHAL, &chal_bytes);
     zeroize_slice(&mut chal_bytes);
+    drop(chal_pkt);
+    chal_bcast?;
 
     let mut chal_mb = wait_for_peer_round(inner, refresh_id, ROUND_PSS_CHAL)?;
-    let mut pss_gamma = my_pss_gamma;
+    let mut pss_gamma = my_pss_gamma.0;
+    drop(my_pss_gamma);
+    drop(my_pss_salt);
     for peer_id in 0..DIST_NUM_VALIDATORS {
         if peer_id == my_id {
             continue;
@@ -5002,7 +5745,7 @@ fn handle_client_pss_refresh(
     }
 
     // Step 2: Evaluate RLC `R_src(my_id) = sum_a pss_gamma^a * delta_{src->my_id}[a]` for all 4 sources.
-    let mut my_rlc_evals = [0u128; DIST_NUM_VALIDATORS];
+    let mut my_rlc_evals = ZeroizeU128Array([0u128; DIST_NUM_VALIDATORS]);
     for src in 0..DIST_NUM_VALIDATORS {
         let vec_ref: &[u128] = if src == my_id {
             &my_self_deltas.0
@@ -5015,27 +5758,30 @@ fn handle_client_pss_refresh(
             acc = add_mod(acc, mul_mod(d, power));
             power = mul_mod(power, pss_gamma);
         }
-        my_rlc_evals[src] = acc;
+        my_rlc_evals.0[src] = acc;
     }
 
     let verify_pkt = PssVerifyPayload {
         refresh_id,
-        rlc_evals: my_rlc_evals,
+        rlc_evals: my_rlc_evals.0,
     };
     let mut verify_bytes = verify_pkt.encode();
-    broadcast_to_peers(inner, MSG_PEER_PSS_VERIFY, &verify_bytes)?;
+    let verify_bcast = broadcast_to_peers(inner, MSG_PEER_PSS_VERIFY, &verify_bytes);
     zeroize_slice(&mut verify_bytes);
+    drop(verify_pkt);
+    verify_bcast?;
 
     let mut verify_mb = wait_for_peer_round(inner, refresh_id, ROUND_PSS_VERIFY)?;
-    let mut all_rlc_evals = [[0u128; DIST_NUM_VALIDATORS]; DIST_NUM_VALIDATORS];
-    all_rlc_evals[my_id] = my_rlc_evals;
+    let mut all_rlc_evals = ZeroizeU128Matrix([[0u128; DIST_NUM_VALIDATORS]; DIST_NUM_VALIDATORS]);
+    all_rlc_evals.0[my_id] = my_rlc_evals.0;
+    drop(my_rlc_evals);
     for peer_id in 0..DIST_NUM_VALIDATORS {
         if peer_id == my_id {
             continue;
         }
         match verify_mb.received[peer_id].take() {
             Some(PeerRoundMsg::PssVerify(p)) => {
-                all_rlc_evals[peer_id] = p.rlc_evals;
+                all_rlc_evals.0[peer_id] = p.rlc_evals;
             }
             _ => {
                 return send_client_error(
@@ -5050,13 +5796,15 @@ fn handle_client_pss_refresh(
 
     // Step 3: Verify degree-2 parity AND `R_src(0) == 0` for EVERY source validator before mutating state!
     for src in 0..DIST_NUM_VALIDATORS {
-        let shares = [
-            all_rlc_evals[0][src],
-            all_rlc_evals[1][src],
-            all_rlc_evals[2][src],
-            all_rlc_evals[3][src],
+        let mut shares = [
+            all_rlc_evals.0[0][src],
+            all_rlc_evals.0[1][src],
+            all_rlc_evals.0[2][src],
+            all_rlc_evals.0[3][src],
         ];
-        match reconstruct_4_verified(&shares) {
+        let v_res = reconstruct_4_verified(&shares);
+        zeroize_u128_slice(&mut shares);
+        match v_res {
             Ok(0) => {}
             _ => {
                 return send_client_error(
@@ -5089,7 +5837,8 @@ fn handle_client_pss_refresh(
 
     // Step 4 (C-05 / H-05): Bracha 2-round Reliable Broadcast (`PSS_ECHO` 4/4 + `PSS_READY` >= 3)
     // over verified `all_rlc_evals` so 1 Byzantine peer can NEVER split cluster PSS epoch state!
-    let my_pss_digest = compute_pss_decision_digest(refresh_id, &all_rlc_evals);
+    let my_pss_digest = compute_pss_decision_digest(refresh_id, &all_rlc_evals.0);
+    drop(all_rlc_evals);
     let new_epoch = match bracha_commit_agreement(
         inner,
         refresh_id,
@@ -5784,15 +6533,28 @@ impl DistributedWalletClient {
         }
         for i in 0..DIST_NUM_VALIDATORS {
             let link = &mut self.links[i];
-            let frame = encrypt_and_mac_frame(
+            let frame = match encrypt_and_mac_frame(
                 &mut link.out_tape,
                 MSG_CLIENT_PSS_REFRESH,
                 0xFF,
                 self.client_id as u16,
                 &req,
-            )?;
+            ) {
+                Ok(f) => f,
+                Err(e) => {
+                    for l in &mut self.links {
+                        l.stream = None;
+                    }
+                    return Err(e);
+                }
+            };
             let stream = link.stream.as_mut().expect("checked connected above");
-            write_all_frame(stream, &frame)?;
+            if let Err(e) = write_all_frame(stream, &frame) {
+                for l in &mut self.links {
+                    l.stream = None;
+                }
+                return Err(e);
+            }
         }
 
         let deadline = Instant::now() + self.io_timeout;
@@ -5800,7 +6562,9 @@ impl DistributedWalletClient {
         let mut accounts = 0usize;
         let mut first_err: Option<DistributedMpcError> = None;
 
-        // M-08: Drain ALL 4 daemon replies before returning any error so streams stay synchronized!
+        // M-08 / LOW-04: Drain ALL 4 daemon replies before returning any error, and NEVER early
+        // `?`-return on a truncated or malformed `MSG_DAEMON_PSS_ACK`; reset any desynchronized
+        // link's `TcpStream` (`stream = None`) while keeping remaining streams synchronized!
         for i in 0..DIST_NUM_VALIDATORS {
             match self.read_reply_from(i, deadline) {
                 Ok((hdr, payload)) => {
@@ -5809,6 +6573,7 @@ impl DistributedWalletClient {
                             first_err = Some(decode_error_payload(&payload));
                         }
                     } else if hdr.msg_type != MSG_DAEMON_PSS_ACK {
+                        self.links[i].stream = None;
                         if first_err.is_none() {
                             first_err = Some(DistributedMpcError::ProtocolError(
                                 "unexpected PSS ack msg_type".to_string(),
@@ -5816,26 +6581,41 @@ impl DistributedWalletClient {
                         }
                     } else {
                         let mut off = 0usize;
-                        let ack_id = read_u64(&payload, &mut off)?;
-                        let new_epoch = read_u64(&payload, &mut off)?;
-                        let acc_count = read_u32(&payload, &mut off)? as usize;
-                        if ack_id != refresh_id {
-                            if first_err.is_none() {
-                                first_err = Some(DistributedMpcError::ProtocolError(
-                                    "mismatched refresh_id in PSS ack".to_string(),
-                                ));
+                        match (
+                            read_u64(&payload, &mut off),
+                            read_u64(&payload, &mut off),
+                            read_u32(&payload, &mut off),
+                        ) {
+                            (Ok(ack_id), Ok(new_epoch), Ok(acc_count)) if off == payload.len() => {
+                                if ack_id != refresh_id {
+                                    self.links[i].stream = None;
+                                    if first_err.is_none() {
+                                        first_err = Some(DistributedMpcError::ProtocolError(
+                                            "mismatched refresh_id in PSS ack".to_string(),
+                                        ));
+                                    }
+                                } else if i == 0 {
+                                    agreed_epoch = new_epoch;
+                                    accounts = acc_count as usize;
+                                } else if agreed_epoch != new_epoch && first_err.is_none() {
+                                    first_err = Some(DistributedMpcError::ProtocolError(
+                                        "validators diverged on PSS epoch".to_string(),
+                                    ));
+                                }
                             }
-                        } else if i == 0 {
-                            agreed_epoch = new_epoch;
-                            accounts = acc_count;
-                        } else if agreed_epoch != new_epoch && first_err.is_none() {
-                            first_err = Some(DistributedMpcError::ProtocolError(
-                                "validators diverged on PSS epoch".to_string(),
-                            ));
+                            _ => {
+                                self.links[i].stream = None;
+                                if first_err.is_none() {
+                                    first_err = Some(DistributedMpcError::ProtocolError(
+                                        "malformed or truncated PSS ack payload".to_string(),
+                                    ));
+                                }
+                            }
                         }
                     }
                 }
                 Err(e) => {
+                    self.links[i].stream = None;
                     if first_err.is_none() {
                         first_err = Some(e);
                     }
@@ -5933,26 +6713,29 @@ fn build_split_submissions(
     let mut idx = 0usize;
     for j in 0..DIST_RANGE_BITS {
         let vb = (amount >> j) & 1;
-        let shares = eval_poly_3_of_4(vb, rands[idx], rands[idx + 1]);
+        let mut shares = eval_poly_3_of_4(vb, rands[idx], rands[idx + 1]);
         for i in 0..DIST_NUM_VALIDATORS {
             v_bits[i][j] = shares[i];
         }
+        zeroize_u128_slice(&mut shares);
         idx += 2;
     }
     for j in 0..DIST_RANGE_BITS {
         let rb = (remainder >> j) & 1;
-        let shares = eval_poly_3_of_4(rb, rands[idx], rands[idx + 1]);
+        let mut shares = eval_poly_3_of_4(rb, rands[idx], rands[idx + 1]);
         for i in 0..DIST_NUM_VALIDATORS {
             r_bits[i][j] = shares[i];
         }
+        zeroize_u128_slice(&mut shares);
         idx += 2;
     }
     for k in 0..DIST_BUCKET_SIZE {
         let sk = if k == recipient_slot { 1u128 } else { 0u128 };
-        let shares = eval_poly_3_of_4(sk, rands[idx], rands[idx + 1]);
+        let mut shares = eval_poly_3_of_4(sk, rands[idx], rands[idx + 1]);
         for i in 0..DIST_NUM_VALIDATORS {
             selectors[i][k] = shares[i];
         }
+        zeroize_u128_slice(&mut shares);
         idx += 2;
     }
     zeroize_u128_slice(&mut rands);
@@ -6046,12 +6829,13 @@ impl DistributedMpcCluster {
             .ok_or(DistributedMpcError::InvalidParameters("mint_headroom overflow"))?;
         let peer_mac_keys = config
             .beaver_tx_capacity
-            .checked_mul(7)
-            .and_then(|v| v.checked_add(512))
+            .checked_mul(8)
+            .and_then(|v| v.checked_add(1024))
             .and_then(|v| v.checked_add(mint_headroom.checked_mul(4)?))
             .ok_or(DistributedMpcError::InvalidParameters("peer_mac_keys overflow"))?;
         let per_tx_bytes = Rtt1Payload::BYTE_LEN
             + GammaRevealPayload::BYTE_LEN
+            + SeqEchoPayload::BYTE_LEN
             + Rtt2aPayload::BYTE_LEN
             + Rtt2bPayload::BYTE_LEN
             + 2 * BrachaDigestPayload::BYTE_LEN
@@ -6134,23 +6918,9 @@ impl DistributedMpcCluster {
         let [c_out0, c_out1, c_out2, c_out3] = daemon_client_out;
         let mut c_out_iter = [c_out0, c_out1, c_out2, c_out3].into_iter();
 
-        // C-04: Initialize every empty bucket slot with fresh correlated random degree-2
-        // zero-sharings across the 4 daemons instead of deterministic `[0, 0, 0, 0]`.
-        let mut init_zero_shares: [Vec<[u128; DIST_BUCKET_SIZE]>; DIST_NUM_VALIDATORS] =
-            std::array::from_fn(|_| vec![[0u128; DIST_BUCKET_SIZE]; config.num_buckets]);
-        let mut zero_rands = vec![0u128; config.num_buckets * DIST_BUCKET_SIZE * 2];
-        fill_random_field_elems(&mut zero_rands);
-        let mut r_off = 0usize;
-        for b in 0..config.num_buckets {
-            for s in 0..DIST_BUCKET_SIZE {
-                let zs = eval_poly_3_of_4(0, zero_rands[r_off], zero_rands[r_off + 1]);
-                r_off += 2;
-                for v in 0..DIST_NUM_VALIDATORS {
-                    init_zero_shares[v][b][s] = zs[v];
-                }
-            }
-        }
-        zeroize_u128_slice(&mut zero_rands);
+        // C-04 / MED-15: Initialize every empty bucket slot with fresh correlated full-degree-2
+        // zero-sharings across the 4 daemons (with volatile zeroization of all intermediates).
+        let init_zero_shares = MpcValidatorDaemon::generate_genesis_zero_shares(config.num_buckets);
         let mut init_iter = init_zero_shares.into_iter();
 
         for (i, bank) in banks.into_iter().enumerate() {
@@ -7201,15 +7971,17 @@ mod tests {
 
     #[test]
     fn test_c04_c05_regression_safe_default_mint_policy_digest_binding_and_share_consistency() {
-        // C-04: Decision echo digest MUST bind (client_id, bucket_id, sender_slot)!
+        // C-04 / HIGH-11: Decision echo digest MUST bind (client_id, bucket_id, sender_slot, bucket_seq)!
         let z = [42u128, 7, 11, 13];
-        let d_base = compute_tx_decision_digest(1, 0, 0, 0, &z);
-        assert_ne!(d_base, compute_tx_decision_digest(1, 1, 0, 0, &z));
-        assert_ne!(d_base, compute_tx_decision_digest(1, 0, 1, 0, &z));
-        assert_ne!(d_base, compute_tx_decision_digest(1, 0, 0, 1, &z));
+        let d_base = compute_tx_decision_digest(1, 0, 0, 0, 1, &z);
+        assert_ne!(d_base, compute_tx_decision_digest(1, 1, 0, 0, 1, &z));
+        assert_ne!(d_base, compute_tx_decision_digest(1, 0, 1, 0, 1, &z));
+        assert_ne!(d_base, compute_tx_decision_digest(1, 0, 0, 1, 1, &z));
+        assert_ne!(d_base, compute_tx_decision_digest(1, 0, 0, 0, 2, &z));
 
-        // C-05: safe_default() disables unauthenticated client minting!
+        // C-05 / HIGH-07: safe_default() disables unauthenticated client minting AND enforces slot ownership!
         assert!(!DaemonSecurityPolicy::safe_default().allow_client_mint);
+        assert!(DaemonSecurityPolicy::safe_default().enforce_slot_ownership);
 
         let config = DistributedClusterConfig {
             num_buckets: 2,
@@ -7400,10 +8172,11 @@ mod tests {
         // H-13: CompletedBrachaRing ignores late frames and caps memory cleanly over >9000 rounds.
         let mut ring = CompletedBrachaRing::new();
         for key in 0u64..9_000 {
-            ring.insert((key, 0));
+            ring.insert((key, 0), [key as u8; 32]);
         }
         assert!(ring.contains(&(8_999, 0)));
         assert!(!ring.contains(&(0, 0)));
+        assert!(ring.has_evicted());
 
         cluster.stop_all();
     }
@@ -7513,6 +8286,8 @@ mod tests {
                     ready_msg_type: MSG_PEER_MINT_READY,
                     sent_ready: false,
                     created_at: expired_at,
+                    supply_reserved: true,
+                    absent_peers: [false; DIST_NUM_VALIDATORS],
                     delta: PendingBrachaDelta::Mint {
                         bucket_id: 0,
                         slot: 0,
@@ -7528,6 +8303,8 @@ mod tests {
                     ready_msg_type: MSG_PEER_TX_READY,
                     sent_ready: false,
                     created_at: Instant::now(),
+                    supply_reserved: false,
+                    absent_peers: [false; DIST_NUM_VALIDATORS],
                     delta: PendingBrachaDelta::Transfer {
                         bucket_id: 0,
                         sender_slot: 0,
@@ -7544,6 +8321,8 @@ mod tests {
             "H-07: expired parked mint must release in_flight_supply on reap"
         );
         lock_recover(&d0.pending_bracha_commits).clear();
+        lock_recover(&d0.bracha_sync_log).clear();
+        recompute_quarantine_flags(d0);
 
         cluster.stop_all();
     }
@@ -7624,6 +8403,8 @@ mod tests {
                     ready_msg_type: MSG_PEER_MINT_READY,
                     sent_ready: true,
                     created_at: Instant::now(),
+                    supply_reserved: true,
+                    absent_peers: [false; DIST_NUM_VALIDATORS],
                     delta: PendingBrachaDelta::Mint {
                         bucket_id: 0,
                         slot: 2,
@@ -7643,6 +8424,407 @@ mod tests {
         assert_eq!(lock_recover(&d0.mint_supply).in_flight_supply, 0);
 
         cluster.stop_all();
+    }
+
+    #[test]
+    fn test_r8_high07_high11_low04_med15_regressions_distributed_mpc() {
+        // ---- 1. HIGH-07: safe_default() enforces slot ownership by default ----
+        let default_policy = DaemonSecurityPolicy::safe_default();
+        assert!(!default_policy.allow_client_mint);
+        assert!(!default_policy.allow_client_pss_refresh);
+        assert!(
+            default_policy.enforce_slot_ownership,
+            "HIGH-07: safe_default must enforce slot ownership"
+        );
+
+        let config = DistributedClusterConfig {
+            num_buckets: 2,
+            beaver_tx_capacity: 16,
+            num_clients: 2,
+            io_timeout: Duration::from_secs(3),
+        };
+        let (cluster, mut clients) = DistributedMpcCluster::spawn(config).unwrap();
+
+        // Out of the box (without calling set_security_policy), cross-client mint, balance query,
+        // and transfer are ALL rejected fail-closed by safe_default()!
+        assert!(clients[0].mint_split_shares(0, 0, 500).is_err());
+        assert!(clients[0].query_balance(0, 0).is_err());
+        assert!(clients[1].query_balance(0, 0).is_err());
+        assert!(clients[1].send_shielded(0, 0, 0, 1, 0).is_err());
+
+        // Seed slot 0 under permissive setup, then enforce strict ownership (client 0 owns slot 0).
+        cluster.set_security_policy(DaemonSecurityPolicy::permissive());
+        clients[0].mint_split_shares(0, 0, 1_000).unwrap();
+        let mut owners = HashMap::new();
+        owners.insert((0usize, 0usize), 0usize);
+        owners.insert((0usize, 1usize), 1usize);
+        cluster.set_security_policy(DaemonSecurityPolicy::strict(owners));
+
+        // Client 1 cannot read or drain Client 0's slot; Client 0 can spend cleanly.
+        assert!(clients[1].query_balance(0, 0).is_err());
+        assert!(clients[1].send_shielded(0, 0, 1_000, 1, 100).is_err());
+        assert_eq!(clients[0].query_balance(0, 0).unwrap(), 1_000);
+        let rcpt = clients[0].send_shielded(0, 0, 1_000, 1, 250).unwrap();
+        assert_eq!(rcpt.committed_validators, 4);
+        assert_eq!(clients[0].query_balance(0, 0).unwrap(), 750);
+        assert_eq!(clients[1].query_balance(0, 1).unwrap(), 250);
+
+        // ---- 2. HIGH-11 Part 1: bucket_seq binding & SeqEchoPayload ----
+        let z = [11u128, 22, 33, 44];
+        assert_ne!(
+            compute_tx_decision_digest(7, 0, 0, 0, 1, &z),
+            compute_tx_decision_digest(7, 0, 0, 0, 2, &z),
+            "HIGH-11: compute_tx_decision_digest must bind bucket_seq"
+        );
+        let seq_pkt = SeqEchoPayload {
+            tx_id: 42,
+            bucket_id: 1,
+            bucket_seq: 9,
+        };
+        assert_eq!(SeqEchoPayload::decode(&seq_pkt.encode()).unwrap(), seq_pkt);
+        assert!(SeqEchoPayload::decode(&[0u8; 4]).is_err());
+
+        // Live TCP V0 bucket_seq equivocation detection: conflicting SEQ_ECHO causes all honest
+        // peers to abort immediately BEFORE locking BucketTurnstile, and the next honest transfer
+        // on the same bucket still commits cleanly with zero deadlock!
+        let eq_tx_id = clients[0].allocate_tx_id();
+        for vid in [0usize, 1, 2] {
+            deposit_peer_round_msg(
+                &cluster.daemon(vid).inner,
+                eq_tx_id,
+                ROUND_SEQ_ECHO,
+                3,
+                PeerRoundMsg::SeqEcho(SeqEchoPayload {
+                    tx_id: eq_tx_id,
+                    bucket_id: 0,
+                    bucket_seq: 999,
+                }),
+            );
+        }
+        deposit_peer_round_msg(
+            &cluster.daemon(3).inner,
+            eq_tx_id,
+            ROUND_SEQ_ECHO,
+            1,
+            PeerRoundMsg::SeqEcho(SeqEchoPayload {
+                tx_id: eq_tx_id,
+                bucket_id: 0,
+                bucket_seq: 999,
+            }),
+        );
+        let eq_subs = build_split_submissions(eq_tx_id, 0, 0, 100, 650, 1);
+        assert!(
+            clients[0].send_raw_submissions(eq_subs).is_err(),
+            "HIGH-11: V0 bucket_seq equivocation must be rejected in ROUND_SEQ_ECHO"
+        );
+        assert_eq!(clients[0].query_balance(0, 0).unwrap(), 750);
+        // Subsequent honest transfer on bucket 0 MUST succeed with zero turnstile deadlock!
+        let post_eq = clients[0].send_shielded(0, 0, 750, 1, 50).unwrap();
+        assert_eq!(post_eq.committed_validators, 4);
+        assert_eq!(clients[0].query_balance(0, 0).unwrap(), 700);
+        assert_eq!(clients[1].query_balance(0, 1).unwrap(), 300);
+
+        // ---- 3. HIGH-11 Part 2: Expired parked Bracha delta NEVER silently dropped; catches up via peer sync ----
+        cluster.set_security_policy(DaemonSecurityPolicy::permissive());
+        let d0 = &cluster.daemon(0).inner;
+        let sync_mint_key = 888_001u64;
+        let sync_digest = compute_mint_decision_digest(sync_mint_key, 0, 0, 3, 777);
+        // Simulate V1, V2, V3 having committed `sync_mint_key` while V0 timed out and expired.
+        for peer in 1..DIST_NUM_VALIDATORS {
+            let dp = &cluster.daemon(peer).inner;
+            {
+                let mut done = lock_recover(&dp.completed_bracha);
+                done.insert((sync_mint_key, ROUND_MINT_ECHO), sync_digest);
+                done.insert((sync_mint_key, ROUND_MINT_READY), sync_digest);
+            }
+            let mut b = lock_recover(&dp.buckets[0]);
+            b.shares[3] = add_mod(b.shares[3], 777u128);
+        }
+        let v0_share_before = cluster.daemon(0).local_balance_share(0, 3).unwrap();
+        {
+            let mut pend = lock_recover(&d0.pending_bracha_commits);
+            pend.insert(
+                (sync_mint_key, ROUND_MINT_READY),
+                PendingBrachaEntry {
+                    decision_digest: sync_digest,
+                    echo_round: ROUND_MINT_ECHO,
+                    ready_msg_type: MSG_PEER_MINT_READY,
+                    sent_ready: false,
+                    created_at: Instant::now() - d0.io_timeout.saturating_mul(20),
+                    supply_reserved: false,
+                    absent_peers: [false; DIST_NUM_VALIDATORS],
+                    delta: PendingBrachaDelta::Mint {
+                        bucket_id: 0,
+                        slot: 3,
+                        public_amount: 777,
+                    },
+                },
+            );
+        }
+        // Trigger reap -> V0 moves delta into bracha_sync_log, quarantines bucket 0, and sends
+        // MSG_PEER_BRACHA_SYNC_REQ to V1, V2, V3 over real OTP+MAC TCP links.
+        reap_expired_pending_bracha(d0, Instant::now());
+        // Wait for async peer BRACHA_SYNC_RESP catch-up to apply delta and lift quarantine.
+        let sync_deadline = Instant::now() + Duration::from_secs(2);
+        while (cluster.daemon(0).pending_sync_log_len() > 0
+            || cluster.daemon(0).is_bucket_quarantined(0))
+            && Instant::now() < sync_deadline
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(cluster.daemon(0).pending_sync_log_len(), 0);
+        assert!(!cluster.daemon(0).is_bucket_quarantined(0));
+        assert_eq!(
+            cluster.daemon(0).local_balance_share(0, 3).unwrap(),
+            add_mod(v0_share_before, 777u128),
+            "HIGH-11: V0 must apply synced committed delta instead of dropping it"
+        );
+        // Full 4-of-4 degree-2 verified reconstruction MUST now succeed with exact balance 777!
+        assert_eq!(clients[0].query_balance(0, 3).unwrap(), 777);
+
+        // Unanimous ABSENT test: an expired entry that NO peer committed is safely cleared once
+        // all 3 peers confirm BRACHA_SYNC_STATUS_ABSENT.
+        let fake_key = 888_999u64;
+        {
+            let mut pend = lock_recover(&d0.pending_bracha_commits);
+            pend.insert(
+                (fake_key, ROUND_MINT_READY),
+                PendingBrachaEntry {
+                    decision_digest: [0xEE; 32],
+                    echo_round: ROUND_MINT_ECHO,
+                    ready_msg_type: MSG_PEER_MINT_READY,
+                    sent_ready: false,
+                    created_at: Instant::now() - d0.io_timeout.saturating_mul(20),
+                    supply_reserved: false,
+                    absent_peers: [false; DIST_NUM_VALIDATORS],
+                    delta: PendingBrachaDelta::Mint {
+                        bucket_id: 1,
+                        slot: 0,
+                        public_amount: 100,
+                    },
+                },
+            );
+        }
+        reap_expired_pending_bracha(d0, Instant::now());
+        let absent_deadline = Instant::now() + Duration::from_secs(2);
+        while (cluster.daemon(0).pending_sync_log_len() > 0
+            || cluster.daemon(0).is_bucket_quarantined(1))
+            && Instant::now() < absent_deadline
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(cluster.daemon(0).pending_sync_log_len(), 0);
+        assert!(!cluster.daemon(0).is_bucket_quarantined(1));
+
+        // Partitioned fail-closed test: when peers are offline, an expired parked delta stays
+        // preserved in bracha_sync_log and bucket stays quarantined (NEVER silently dropped!).
+        cluster.stop_daemon(1);
+        cluster.stop_daemon(2);
+        cluster.stop_daemon(3);
+        thread::sleep(Duration::from_millis(40));
+        let part_key = 888_777u64;
+        {
+            let mut pend = lock_recover(&d0.pending_bracha_commits);
+            pend.insert(
+                (part_key, ROUND_MINT_READY),
+                PendingBrachaEntry {
+                    decision_digest: [0xCC; 32],
+                    echo_round: ROUND_MINT_ECHO,
+                    ready_msg_type: MSG_PEER_MINT_READY,
+                    sent_ready: false,
+                    created_at: Instant::now() - d0.io_timeout.saturating_mul(20),
+                    supply_reserved: false,
+                    absent_peers: [false; DIST_NUM_VALIDATORS],
+                    delta: PendingBrachaDelta::Mint {
+                        bucket_id: 1,
+                        slot: 2,
+                        public_amount: 55,
+                    },
+                },
+            );
+        }
+        assert!(has_pending_bracha_for_bucket(d0, 1, Instant::now()));
+        assert_eq!(cluster.daemon(0).pending_sync_log_len(), 1);
+        assert!(
+            cluster.daemon(0).is_bucket_quarantined(1),
+            "HIGH-11: expired unresolved entry while partitioned must quarantine bucket fail-closed"
+        );
+        cluster.stop_all();
+
+        // ---- 4. LOW-04: Truncated MSG_DAEMON_PSS_ACK resets offending stream and drains peers ----
+        let bind_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let mut listeners = Vec::with_capacity(DIST_NUM_VALIDATORS);
+        let mut addrs = [bind_addr; DIST_NUM_VALIDATORS];
+        let mut client_out = Vec::with_capacity(DIST_NUM_VALIDATORS);
+        let mut client_in = Vec::with_capacity(DIST_NUM_VALIDATORS);
+        let mut server_handles = Vec::with_capacity(DIST_NUM_VALIDATORS);
+
+        for i in 0..DIST_NUM_VALIDATORS {
+            let l = TcpListener::bind(bind_addr).unwrap();
+            addrs[i] = l.local_addr().unwrap();
+            let (c_out, mut s_in) = OtpPadTape::generate_pair(4096, 16);
+            let (mut s_out, c_in) = OtpPadTape::generate_pair(4096, 16);
+            client_out.push(c_out);
+            client_in.push(c_in);
+            let h = thread::spawn(move || {
+                let (mut stream, _) = l.accept().unwrap();
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                // Consume MSG_CLIENT_HELLO.
+                let raw_hello = read_raw_frame(&mut stream, None, None, Some(Duration::from_secs(2)), 64)
+                    .unwrap()
+                    .unwrap();
+                let _ = verify_and_decrypt_frame(&mut s_in, &raw_hello).unwrap();
+                // Consume MSG_CLIENT_PSS_REFRESH.
+                let raw_req = read_raw_frame(&mut stream, None, None, Some(Duration::from_secs(2)), 64)
+                    .unwrap()
+                    .unwrap();
+                let (_, req_payload) = verify_and_decrypt_frame(&mut s_in, &raw_req).unwrap();
+                let mut off = 0usize;
+                let rid = read_u64(&req_payload, &mut off).unwrap();
+                let reply_payload = if i == 1 {
+                    // Truncated 4-byte MSG_DAEMON_PSS_ACK from daemon 1!
+                    vec![0xAA; 4]
+                } else {
+                    let mut ack = Vec::with_capacity(20);
+                    push_u64(&mut ack, rid);
+                    push_u64(&mut ack, 2);
+                    push_u32(&mut ack, 16);
+                    ack
+                };
+                let frame = encrypt_and_mac_frame(
+                    &mut s_out,
+                    MSG_DAEMON_PSS_ACK,
+                    i as u8,
+                    0,
+                    &reply_payload,
+                )
+                .unwrap();
+                write_all_frame(&mut stream, &frame).unwrap();
+                // For healthy peers (0, 2, 3), send one follow-up frame proving the previous reply
+                // was completely drained and stream framing stayed synchronized!
+                if i != 1 {
+                    let mut bal = Vec::with_capacity(24);
+                    push_u64(&mut bal, 2);
+                    push_u128(&mut bal, 123u128);
+                    let f2 = encrypt_and_mac_frame(
+                        &mut s_out,
+                        MSG_DAEMON_BALANCE_REPLY,
+                        i as u8,
+                        0,
+                        &bal,
+                    )
+                    .unwrap();
+                    let _ = write_all_frame(&mut stream, &f2);
+                }
+            });
+            listeners.push(addrs[i]);
+            server_handles.push(h);
+        }
+        let mut mock_client = DistributedWalletClient::connect(
+            0,
+            addrs,
+            client_out.try_into().unwrap(),
+            client_in.try_into().unwrap(),
+            Arc::new(AtomicU64::new(0)),
+            1,
+            Arc::new(AtomicU64::new(1)),
+            Arc::new(AtomicU64::new(1)),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let pss_err = mock_client.trigger_distributed_pss_refresh();
+        assert!(pss_err.is_err(), "LOW-04: truncated PSS ack must return Err");
+        assert!(
+            mock_client.links[1].stream.is_none(),
+            "LOW-04: offending link 1 stream must be closed/reset on truncated PSS ack"
+        );
+        for healthy in [0usize, 2, 3] {
+            assert!(
+                mock_client.links[healthy].stream.is_some(),
+                "LOW-04: healthy link {healthy} must stay open and synchronized"
+            );
+            let (hdr, payload) = mock_client
+                .read_reply_from(healthy, Instant::now() + Duration::from_secs(2))
+                .expect("healthy link must decode follow-up frame cleanly in sync");
+            assert_eq!(hdr.msg_type, MSG_DAEMON_BALANCE_REPLY);
+            let mut off = 0usize;
+            assert_eq!(read_u64(&payload, &mut off).unwrap(), 2);
+            assert_eq!(read_u128(&payload, &mut off).unwrap(), 123);
+        }
+        for h in server_handles {
+            h.join().unwrap();
+        }
+
+        // ---- 5. MED-15: Redacted Debug impls never leak raw shares/secrets ----
+        let rtt1_dbg = format!(
+            "{:?}",
+            Rtt1Payload {
+                tx_id: 1,
+                epoch: 1,
+                bucket_id: 0,
+                sender_slot: 0,
+                client_id: 0,
+                gamma_commit: [0xAB; 32],
+                openings: [987_654_321u128; DIST_RTT1_OPENINGS],
+            }
+        );
+        assert!(rtt1_dbg.contains("<redacted>"));
+        assert!(!rtt1_dbg.contains("987654321"));
+
+        let gamma_dbg = format!(
+            "{:?}",
+            GammaRevealPayload {
+                tx_id: 1,
+                gamma_contrib: 555_666_777,
+                gamma_salt: 888_999_111,
+                bucket_seq: 3,
+            }
+        );
+        assert!(gamma_dbg.contains("<redacted>"));
+        assert!(!gamma_dbg.contains("555666777"));
+        assert!(!gamma_dbg.contains("888999111"));
+
+        let rtt2a_dbg = format!(
+            "{:?}",
+            Rtt2aPayload {
+                tx_id: 1,
+                alpha_z_i: 111_222_333,
+                beta_z_i: 444_555_666,
+            }
+        );
+        assert!(rtt2a_dbg.contains("<redacted>"));
+        assert!(!rtt2a_dbg.contains("111222333"));
+
+        let rtt2b_dbg = format!(
+            "{:?}",
+            Rtt2bPayload {
+                tx_id: 1,
+                z_blind_i: 333_222_111,
+            }
+        );
+        assert!(rtt2b_dbg.contains("<redacted>"));
+        assert!(!rtt2b_dbg.contains("333222111"));
+
+        let pss_chal_dbg = format!(
+            "{:?}",
+            PssChalPayload {
+                refresh_id: 2,
+                gamma_contrib: 777_888_999,
+                gamma_salt: 666_555_444,
+            }
+        );
+        assert!(pss_chal_dbg.contains("<redacted>"));
+        assert!(!pss_chal_dbg.contains("777888999"));
+
+        let pss_ver_dbg = format!(
+            "{:?}",
+            PssVerifyPayload {
+                refresh_id: 2,
+                rlc_evals: [246_813_579; DIST_NUM_VALIDATORS],
+            }
+        );
+        assert!(pss_ver_dbg.contains("<redacted>"));
+        assert!(!pss_ver_dbg.contains("246813579"));
     }
 }
 
