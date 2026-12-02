@@ -101,17 +101,32 @@ fn test_v4_all_compact_fraud_proofs_bridge_to_universal_cert_under_4096b() {
     assert!(b1.len() <= MAX_UNIVERSAL_FRAUD_CERT_BYTES);
     assert_eq!(UniversalFraudCert::from_bytes(&b1).unwrap(), c1);
 
-    // 2. SPDZ BlameCertificate -> UniversalFraudCert
+    // 2. SPDZ BlameCertificate -> UniversalFraudCert (cryptographically verifiable BDOZ blame transcript!)
+    let spdz_k = 0x1122_3344_5566_7789u128;
+    let spdz_s = 0x99AA_BBCC_DDEE_FF01u128;
+    let spdz_x = 123u128;
+    let spdz_bad_tag = vernam_rs::field::add_mod(
+        vernam_rs::field::add_mod(vernam_rs::field::mul_mod(spdz_k, spdz_x), spdz_s),
+        1,
+    );
     let blame = BlameCertificate::new(
         99,
         Some(3),
         Some(0),
         CheaterReason::PairwiseItMacMismatch,
-        vec![0xAA; 32],
+        vernam_rs::state_validity::encode_verifiable_spdz_bdoz_blame_transcript(
+            [0xBB; 32],
+            spdz_k,
+            spdz_s,
+            spdz_x,
+            spdz_bad_tag,
+        ),
     );
-    let c2 = bridge_spdz_blame_to_universal_cert(&blame, 2, 5, 3).unwrap();
+    let committee_map = [10u64, 11, 12, 13];
+    let c2 = bridge_spdz_blame_to_universal_cert(&blame, 2, 5, &committee_map).unwrap();
     let b2 = c2.to_bytes().unwrap();
     assert_eq!(c2.kind, UniversalFraudKind::SpdzBlame);
+    assert_eq!(c2.offenders, vec![13]);
     assert!(b2.len() <= MAX_UNIVERSAL_FRAUD_CERT_BYTES);
     assert_eq!(UniversalFraudCert::from_bytes(&b2).unwrap(), c2);
 
@@ -215,28 +230,47 @@ fn test_v4_all_compact_fraud_proofs_bridge_to_universal_cert_under_4096b() {
     assert!(b5.len() <= MAX_UNIVERSAL_FRAUD_CERT_BYTES);
     assert_eq!(UniversalFraudCert::from_bytes(&b5).unwrap(), c5);
 
-    // 6. FractalShardMesh ShardDeltaFraudProof -> UniversalFraudCert
-    let pkg = HomomorphicDeltaNetter::net_epoch_batch(
-        7,
-        12,
-        [0u8; 16],
-        8,
-        12,
-        [0u8; 16],
-        &[1, 2],
-        &[2, 3],
-        &[500, 250],
-        0x1234_5678_9ABC_DEF1u128,
-    )
-    .unwrap();
-    let mut bad_deltas = pkg.deltas.clone();
-    bad_deltas[0].net_delta += 100; // corrupt supply conservation!
+    // 6. FractalShardMesh ShardDeltaFraudProof -> UniversalFraudCert (self-verifying SDFG!)
+    let rlc_gamma = 0x1234_5678_9ABC_DEF1u128;
+    // Build a genuinely fraudulent header whose delta_cw_digest commits to unbalanced deltas:
+    let bad_deltas = vec![
+        vernam_rs::fractal_wan_mesh::AccountNetDelta {
+            account_id: 1,
+            net_delta: 500,
+        },
+        vernam_rs::fractal_wan_mesh::AccountNetDelta {
+            account_id: 2,
+            net_delta: -400, // +100 supply inflation!
+        },
+    ];
+    let mut bad_limbs = Vec::new();
+    for d in &bad_deltas {
+        bad_limbs.push(d.account_id as u128);
+        bad_limbs.push(HomomorphicDeltaNetter::signed_to_field(d.net_delta));
+    }
+    let (pows, g8) = vernam_rs::simd_field::precompute_r_pows_8(vernam_rs::field::reduce(rlc_gamma));
+    let bad_digest = vernam_rs::simd_field::horner_stride8_batch_f127(&bad_limbs, &pows, g8);
+    let bad_shard_hdr = vernam_rs::fractal_wan_mesh::ShardCheckpointHeader {
+        shard_id: 7,
+        flags: 1,
+        tx_count: 2,
+        epoch: 12,
+        net_delta_count: 2,
+        da_k: 8,
+        da_n: 12,
+        prev_root: [0u8; 16],
+        new_root: bad_digest.to_le_bytes(),
+        delta_cw_digest: bad_digest.to_le_bytes(),
+        rlc_proof_tag: [0u8; 16],
+        da_root: [0u8; 16],
+        supply_zero_tag: [0u8; 8],
+    };
     let shard_fp = ShardDeltaFraudProof {
-        bad_header: pkg.header,
+        bad_header: bad_shard_hdr,
         claimed_supply_sum_mod_p: 100,
         sample_deltas: bad_deltas,
     };
-    let c6 = bridge_shard_delta_fraud_to_universal_cert(&shard_fp, vec![10, 11]).unwrap();
+    let c6 = bridge_shard_delta_fraud_to_universal_cert(&shard_fp, rlc_gamma, vec![10, 11]).unwrap();
     let b6 = c6.to_bytes().unwrap();
     assert_eq!(c6.kind, UniversalFraudKind::ShardDeltaFraud);
     assert!(b6.len() <= MAX_UNIVERSAL_FRAUD_CERT_BYTES);
@@ -272,16 +306,32 @@ fn test_v4_glass_break_plan_to_epoch_ratchet_spdz_handover() {
         fraud_bundle_root: [0xAAu8; 32],
     };
 
+    // Sign RecoveryGenesisHeader with >= 2f_new + 1 (4 of 5) reconstituted honest validators (M-10).
+    let mut auth = vernam_rs::safety_finality::ValidatorAuthRegistry::new();
+    let mut rec_hdr = plan.build_genesis_header();
+    let rec_msg = rec_hdr.sign_bytes();
+    for &vid in &[9u64, 10, 11, 12, 13] {
+        let mut seed = [0u8; 32];
+        seed[0] = vid as u8;
+        let k = vernam_rs::safety_finality::HashOtsValidatorKey::from_seed_with_height(vid, seed, 4);
+        auth.register_public_key(k.public_key());
+        if vid <= 12 {
+            rec_hdr.signatures.push(k.sign_message(&rec_msg));
+        }
+    }
+
     let mut ratchet = EpochRatchetEngine::new(10);
     let handed = handover_spdz_for_glass_break_plan(
         &mut ratchet,
         &plan,
+        &rec_hdr,
+        &auth,
         5000,
         old_engine,
         old_slots,
         &commit,
     )
-    .expect("SPDZ committee handover from Glass-Break RecoveryCommitteePlan");
+    .expect("SPDZ committee handover from verified Glass-Break RecoveryGenesisHeader");
 
     assert_eq!(handed.receipt.old_num_parties, 10);
     assert_eq!(handed.receipt.new_num_parties, 5);
@@ -475,4 +525,220 @@ fn test_v4_agi_runtime_dark_pool_and_blind_compute_escrow_integration() {
         Err(AgiRuntimeError::SlippageGuardFailed { .. })
     ));
     assert_eq!(rt.balance_of(&treasury), 50_000);
+}
+
+#[test]
+fn test_4node_sync_offline_restart_partition_recovery() {
+    use std::collections::BTreeSet;
+    use std::thread;
+    use std::time::{Duration, Instant};
+    use vernam_rs::p2p_node::{
+        BlockSealKey, P2pNode, P2pNodeConfig, P2pTx, http_get, http_post_json,
+    };
+
+    let tmp_root = std::env::temp_dir().join(format!(
+        "vernam_4node_resilience_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp_root);
+    fs::create_dir_all(&tmp_root).unwrap();
+
+    let cluster_key = BlockSealKey::generate();
+    let dirs: Vec<_> = (0..4)
+        .map(|i| tmp_root.join(format!("node{i}")))
+        .collect();
+
+    // 1. Start 4 independent live-TCP P2P validator nodes with on-disk persistence (peers.json + blocks.json).
+    let n0 = P2pNode::bind(P2pNodeConfig {
+        node_id: 0,
+        bind_addr: "127.0.0.1:0".into(),
+        advertise_addr: "127.0.0.1:0".into(),
+        seeds: Vec::new(),
+        gossip_interval_ms: 80,
+        cluster_seal_key: Some(cluster_key.clone()),
+    })
+    .unwrap();
+    n0.enable_persistence(dirs[0].clone()).unwrap();
+    let addr0 = n0.advertise_addr();
+    n0.start().unwrap();
+
+    let mut peers = vec![n0];
+    let mut addrs = vec![addr0.clone()];
+    for i in 1..4u64 {
+        let node = P2pNode::bind(P2pNodeConfig {
+            node_id: i,
+            bind_addr: "127.0.0.1:0".into(),
+            advertise_addr: "127.0.0.1:0".into(),
+            seeds: vec![addr0.clone()],
+            gossip_interval_ms: 80,
+            cluster_seal_key: Some(cluster_key.clone()),
+        })
+        .unwrap();
+        node.enable_persistence(dirs[i as usize].clone()).unwrap();
+        let a = node.advertise_addr();
+        node.start().unwrap();
+        addrs.push(a);
+        peers.push(node);
+    }
+
+    // Wait for full 4-node mesh convergence over live TCP (including active PEX!).
+    let wait_until = |cond: &dyn Fn() -> bool, msg: &str| {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < deadline {
+            if cond() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(30));
+        }
+        panic!("timeout waiting for: {msg}");
+    };
+
+    wait_until(
+        &|| {
+            peers
+                .iter()
+                .all(|n| n.state().lock().unwrap().healthy_peer_count() >= 3)
+        },
+        "4-node full mesh discovery",
+    );
+
+    // Verify peers.json persisted on disk for every node!
+    for d in &dirs {
+        assert!(d.join("peers.json").exists(), "peers.json must persist at {}", d.display());
+    }
+
+    // Fund account 1 on node 0 -> ALL 4 nodes sync to height 1 with identical tip_tag & balance!
+    let (st, _) = http_post_json(&addrs[0], "/faucet", r#"{"account_id":1,"amount":5000}"#).unwrap();
+    assert_eq!(st, 200);
+    wait_until(
+        &|| peers.iter().all(|n| n.state().lock().unwrap().height == 1),
+        "all 4 nodes sync height 1",
+    );
+    let tip1 = peers[0].state().lock().unwrap().tip_tag;
+    for n in &peers {
+        let arc = n.state();
+        let st = arc.lock().unwrap();
+        assert_eq!(st.tip_tag, tip1);
+        assert_eq!(st.balances.get(&1).copied(), Some(5000));
+    }
+
+    // 2. Take Node 3 OFFLINE -> remaining 3 nodes stay alive & finalize heights 2 and 3!
+    let node3_dir = dirs[3].clone();
+    let node3_addr = addrs[3].clone();
+    let node3_offline = peers.pop().unwrap();
+    node3_offline.stop();
+    drop(node3_offline);
+
+    // Register one-time CW-MAC auth keys for account 1 on the 3 surviving nodes and submit real P2P txs.
+    let key1_r = vernam_rs::field::random_nonzero_field_elem();
+    let key1_s = vernam_rs::field::random_field_elem();
+    let key2_r = vernam_rs::field::random_nonzero_field_elem();
+    let key2_s = vernam_rs::field::random_field_elem();
+    for n in &peers {
+        n.state()
+            .lock()
+            .unwrap()
+            .register_sender_auth_keys(1, &[(1, key1_r, key1_s), (2, key2_r, key2_s)])
+            .unwrap();
+    }
+    let tx1 = P2pTx::new_authenticated(1, 2, 1000, 1, 1, key1_r, key1_s);
+    let (st_tx1, _) = http_post_json(&addrs[1], "/p2p/tx", &tx1.to_json()).unwrap();
+    assert_eq!(st_tx1, 200);
+    wait_until(
+        &|| peers.iter().all(|n| n.state().lock().unwrap().height == 2),
+        "3 surviving nodes finalize height 2 while node 3 is offline",
+    );
+    let tx2 = P2pTx::new_authenticated(1, 3, 500, 2, 2, key2_r, key2_s);
+    let (st_tx2, _) = http_post_json(&addrs[2], "/p2p/tx", &tx2.to_json()).unwrap();
+    assert_eq!(st_tx2, 200);
+    wait_until(
+        &|| peers.iter().all(|n| n.state().lock().unwrap().height == 3),
+        "3 surviving nodes finalize height 3 while node 3 is offline",
+    );
+
+    // 3. Restart Node 3 from disk with ZERO explicit CLI seeds (relies on persisted peers.json + blocks.json)!
+    let node3_restarted = P2pNode::bind(P2pNodeConfig {
+        node_id: 3,
+        bind_addr: node3_addr.clone(),
+        advertise_addr: node3_addr.clone(),
+        seeds: Vec::new(), // reloaded automatically from peers.json!
+        gossip_interval_ms: 80,
+        cluster_seal_key: Some(cluster_key.clone()),
+    })
+    .unwrap();
+    node3_restarted.enable_persistence(node3_dir).unwrap();
+    // Register sender auth keys for replay validation during catch-up sync.
+    node3_restarted
+        .state()
+        .lock()
+        .unwrap()
+        .register_sender_auth_keys(1, &[(1, key1_r, key1_s), (2, key2_r, key2_s)])
+        .unwrap();
+    // Restored height 1 immediately from disk before network catch-up!
+    assert_eq!(node3_restarted.state().lock().unwrap().height, 1);
+    node3_restarted.start().unwrap();
+    peers.push(node3_restarted);
+
+    wait_until(
+        &|| peers[3].state().lock().unwrap().height == 3,
+        "restarted node 3 catches up to height 3 from peers via persisted peers.json",
+    );
+    let tip3 = peers[0].state().lock().unwrap().tip_tag;
+    for n in &peers {
+        let arc = n.state();
+        let st = arc.lock().unwrap();
+        assert_eq!(st.height, 3);
+        assert_eq!(st.tip_tag, tip3);
+        assert_eq!(st.balances.get(&1).copied(), Some(3500));
+        assert_eq!(st.balances.get(&2).copied(), Some(1000));
+        assert_eq!(st.balances.get(&3).copied(), Some(500));
+    }
+
+    // 4. Temporary network partition ({N0, N1, N2} isolated from {N3}) -> majority finalizes height 4,
+    //    then partition heals -> ALL 4 nodes converge cleanly to height 4 with ZERO safety violations!
+    let block_n3: BTreeSet<String> = [addrs[3].clone()].into_iter().collect();
+    let block_maj: BTreeSet<String> = [addrs[0].clone(), addrs[1].clone(), addrs[2].clone()]
+        .into_iter()
+        .collect();
+    for n in &peers[0..3] {
+        n.set_partition_blocked_peers(block_n3.clone());
+    }
+    peers[3].set_partition_blocked_peers(block_maj);
+
+    let (st_f2, _) = http_post_json(&addrs[0], "/faucet", r#"{"account_id":4,"amount":2000}"#).unwrap();
+    assert_eq!(st_f2, 200);
+    wait_until(
+        &|| peers[0..3].iter().all(|n| n.state().lock().unwrap().height == 4),
+        "majority partition finalizes height 4",
+    );
+    // Partitioned minority node 3 is still at height 3 during the split.
+    assert_eq!(peers[3].state().lock().unwrap().height, 3);
+
+    // Heal partition!
+    for n in &peers {
+        n.set_partition_blocked_peers(BTreeSet::new());
+    }
+    wait_until(
+        &|| peers.iter().all(|n| n.state().lock().unwrap().height == 4),
+        "all 4 nodes converge to height 4 after partition heal",
+    );
+    let tip4 = peers[0].state().lock().unwrap().tip_tag;
+    for (idx, n) in peers.iter().enumerate() {
+        {
+            let arc = n.state();
+            let st = arc.lock().unwrap();
+            assert_eq!(st.height, 4, "node {idx} height mismatch after heal");
+            assert_eq!(st.tip_tag, tip4, "node {idx} tip_tag diverged after heal");
+            assert!(!st.finality_guard.is_safety_frozen(), "zero safety violations expected");
+            assert_eq!(st.balances.get(&4).copied(), Some(2000));
+        }
+        let (code, body) = http_get(&addrs[idx], "/health").unwrap();
+        assert_eq!(code, 200);
+        assert!(body.contains("\"version\":\"4.1.0\""));
+    }
+
+    for n in peers {
+        n.stop();
+    }
+    let _ = fs::remove_dir_all(&tmp_root);
 }

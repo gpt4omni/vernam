@@ -152,6 +152,15 @@ impl CwKey {
         h.finalize(self.s)
     }
 
+    /// Verify `expected_tag` in constant time WITHOUT consuming this key (prevents pre-MAC
+    /// slot-burning DoS in `OtpLinkDeck::open_frame`, H-24).
+    pub(crate) fn verify_peek(&self, msg: &[u8], expected_tag: &[u8; 16]) -> bool {
+        let mut h = CwHasher::new(self.r);
+        h.update(msg);
+        let computed = h.finalize(self.s);
+        ct_eq_16(&computed, expected_tag)
+    }
+
     /// Consume this one-time key to verify `expected_tag` in constant time, zeroizing the key.
     pub fn verify_consume(self, msg: &[u8], expected_tag: &[u8; 16]) -> bool {
         let computed = self.mac_consume(msg);
@@ -448,8 +457,11 @@ impl OtpLinkDeck {
         Ok(frame)
     }
 
-    /// Authenticate (constant-time CW-MAC) and OTP-decrypt an inbound fixed-size [`WireFrame`],
-    /// consuming and zeroizing its slot permanently (even on MAC failure).
+    /// Authenticate (constant-time CW-MAC) and OTP-decrypt an inbound fixed-size [`WireFrame`].
+    ///
+    /// Verifies the Carter-Wegman MAC BEFORE removing/burning the slot so an unauthenticated
+    /// attacker guessing `slot_id` cannot destroy validator OTP decks (H-24). Once MAC passes,
+    /// the slot is permanently removed and zeroized immediately to prevent replay.
     pub fn open_frame(
         &mut self,
         frame: &WireFrame,
@@ -465,6 +477,20 @@ impl OtpLinkDeck {
             });
         }
 
+        let auth_bytes = frame.authenticated_header_and_ct();
+        {
+            let slot_ref = self.slots.get(&frame.slot_id).ok_or(
+                BftError::ReplayOrMissingKeySlot {
+                    from: frame.from,
+                    to: frame.to,
+                    slot_id: frame.slot_id,
+                },
+            )?;
+            if !slot_ref.cw_key.verify_peek(&auth_bytes, &frame.tag) {
+                return Err(BftError::InvalidMac);
+            }
+        }
+
         let slot = self.slots.remove(&frame.slot_id).ok_or(
             BftError::ReplayOrMissingKeySlot {
                 from: frame.from,
@@ -472,13 +498,8 @@ impl OtpLinkDeck {
                 slot_id: frame.slot_id,
             },
         )?;
-
-        let auth_bytes = frame.authenticated_header_and_ct();
         let LinkKeySlot { otp_pad, cw_key } = slot;
-        if !cw_key.verify_consume(&auth_bytes, &frame.tag) {
-            drop(otp_pad);
-            return Err(BftError::InvalidMac);
-        }
+        drop(cw_key);
 
         let mut plaintext = [0u8; WIRE_PAYLOAD_LEN];
         for i in 0..WIRE_PAYLOAD_LEN {
@@ -646,6 +667,25 @@ pub struct TxBatchBlock {
 }
 
 impl TxBatchBlock {
+    /// Deterministic view-independent SHA3-256 content digest of `(height, prev_tag, txs)`
+    /// used to enforce PBFT/HotStuff lock-safety across `ViewChange` view transitions (H-24).
+    pub fn content_digest(&self) -> [u8; 32] {
+        Self::compute_content_digest(self.height, &self.prev_tag, &self.txs)
+    }
+
+    /// Compute the canonical content digest for `(height, prev_tag, txs)`.
+    pub fn compute_content_digest(height: u64, prev_tag: &[u8; 16], txs: &[BinaryTx]) -> [u8; 32] {
+        let mut h = crate::keccak::Sha3_256::new();
+        h.update(b"VRNM_BFT_BLOCK_CONTENT_V1");
+        h.update(&height.to_le_bytes());
+        h.update(prev_tag);
+        h.update(&(txs.len() as u64).to_le_bytes());
+        for tx in txs {
+            h.update(&tx.to_bytes());
+        }
+        h.finalize()
+    }
+
     /// Compute the single-use Carter-Wegman integrity tag chaining
     /// `prev_tag (16B) || height (8B LE) || batch_bytes (32B * len)` with zero heap allocation.
     pub fn compute_chain_tag(
@@ -1151,6 +1191,8 @@ pub struct BftValidator {
     pub locked_view: Option<u64>,
     /// Block integrity tag locked at `locked_view` (preserved safely across `ViewChange`s).
     pub locked_block_tag: Option<[u8; 16]>,
+    /// View-independent content digest of the locked prepared block (enforced on `view > lv`, H-24).
+    pub locked_content_digest: Option<[u8; 32]>,
     pub ledger: LedgerState,
     pub committed_blocks: BTreeMap<u64, TxBatchBlock>,
     pub certificates: BTreeMap<u64, BlockCertificate>,
@@ -1262,6 +1304,15 @@ impl BftValidator {
         if self.locked_view.is_some_and(|lv| view <= lv) {
             return Err(BftError::ConflictingPrePrepare { height, view });
         }
+        // BFT lock-safety invariant (H-24): after ViewChange (`view > lv`), leader MUST propose
+        // the exact locked batch content digest if locked!
+        if let Some(locked_digest) = self.locked_content_digest {
+            let candidate_digest =
+                TxBatchBlock::compute_content_digest(height, &self.ledger.tip_tag, &txs);
+            if !crate::keccak::ct_eq_32(&candidate_digest, &locked_digest) {
+                return Err(BftError::ConflictingPrePrepare { height, view });
+            }
+        }
 
         if txs.len() > self.config.max_batch_txs {
             return Err(BftError::BatchTooLarge {
@@ -1370,9 +1421,15 @@ impl BftValidator {
             });
         }
 
-        // BFT Safety lock rule: never accept a PrePrepare at or below an already-locked view.
+        // BFT Safety lock rule (H-24): never accept a PrePrepare at or below an already-locked
+        // view, AND for `view > lv`, enforce exact content digest match against any locked block!
         if self.locked_view.is_some_and(|lv| view <= lv) {
             return Err(BftError::ConflictingPrePrepare { height, view });
+        }
+        if let Some(locked_digest) = self.locked_content_digest {
+            if !crate::keccak::ct_eq_32(&block.content_digest(), &locked_digest) {
+                return Err(BftError::ConflictingPrePrepare { height, view });
+            }
         }
 
         if let Some(existing) = &self.round.proposed_block {
@@ -1520,6 +1577,9 @@ impl BftValidator {
         // Lock on this prepared block so safety is preserved across any subsequent ViewChange.
         self.locked_view = Some(view);
         self.locked_block_tag = Some(tag);
+        if let Some(ref prop) = self.round.proposed_block {
+            self.locked_content_digest = Some(prop.content_digest());
+        }
         self.round
             .commit_votes
             .entry(tag)
@@ -1673,6 +1733,7 @@ impl BftValidator {
         self.current_view = 0;
         self.locked_view = None;
         self.locked_block_tag = None;
+        self.locked_content_digest = None;
         self.round.clear();
 
         Ok(cert)
@@ -1764,13 +1825,21 @@ impl BftValidator {
                 quorum: self.config.quorum(),
             });
         }
-        // Preserve highest-view lock strictly below target_view reported by the ViewChange quorum.
-        // Uses strict `>` so an equal-view claim from another peer cannot overwrite our existing lock.
+        // Preserve highest-view lock strictly below target_view ONLY when attested by >= f + 1
+        // distinct validators in the ViewChange quorum (proving >= 1 honest validator locked it,
+        // preventing a single Byzantine peer from injecting a forged higher lock, H-24).
+        let min_honest_attestations = self.config.max_faults() + 1;
         if let Some(map) = votes {
+            let mut lock_counts: BTreeMap<(u64, [u8; 16]), usize> = BTreeMap::new();
             for lock in map.values().flatten() {
-                if lock.0 < target_view && self.locked_view.is_none_or(|cur| lock.0 > cur) {
-                    self.locked_view = Some(lock.0);
-                    self.locked_block_tag = Some(lock.1);
+                if lock.0 < target_view {
+                    *lock_counts.entry(*lock).or_insert(0) += 1;
+                }
+            }
+            for ((lv, tag), cnt) in lock_counts {
+                if cnt >= min_honest_attestations && self.locked_view.is_none_or(|cur| lv > cur) {
+                    self.locked_view = Some(lv);
+                    self.locked_block_tag = Some(tag);
                 }
             }
         }
@@ -1839,6 +1908,7 @@ pub fn sync_validator_from_quorum(
     validators[idx].current_view = 0;
     validators[idx].locked_view = None;
     validators[idx].locked_block_tag = None;
+    validators[idx].locked_content_digest = None;
     validators[idx].round.clear();
 
     let max_peer_height = validators
@@ -2029,6 +2099,7 @@ impl BftCluster {
                 current_view: 0,
                 locked_view: None,
                 locked_block_tag: None,
+                locked_content_digest: None,
                 ledger: LedgerState::new(initial_balances.clone()),
                 committed_blocks: BTreeMap::new(),
                 certificates: BTreeMap::new(),
@@ -2790,14 +2861,14 @@ mod tests {
             Err(BftError::ReplayOrMissingKeySlot { .. })
         ));
 
-        // Tampered ciphertext fails constant-time Carter-Wegman MAC and burns the slot.
+        // Tampered ciphertext fails constant-time Carter-Wegman MAC and MUST NOT burn the slot (H-24).
         let mut tampered = out_deck.seal_frame(1, 2, &payload).unwrap();
         tampered.ciphertext[0] ^= 0x01;
         assert_eq!(
             in_deck.open_frame(&tampered, 1, 2),
             Err(BftError::InvalidMac)
         );
-        assert_eq!(in_deck.remaining(), 2);
+        assert_eq!(in_deck.remaining(), 3);
     }
 
     #[test]
@@ -2868,16 +2939,25 @@ mod tests {
         }
 
         // Honest validators perform authenticated ViewChange (view 0 -> view 1, rotating leader
-        // from Byzantine V1 to honest V2 = (1 + 1) % 4) and finalize cleanly!
+        // from Byzantine V1 to honest V2 = (1 + 1) % 4).
+        // H-24 Lock-Safety Proof: because V2 and V3 validly collected 2f+1 Prepares for `batch_b`
+        // in view 0, proposing a conflicting `honest_batch` at view 1 MUST be rejected!
         cluster.execute_view_change(1).unwrap();
-        let honest_batch = vec![BinaryTx::new(0, 3, 25_000, 10, 10)];
-        let cert = cluster.propose_and_finalize_batch(honest_batch).unwrap();
+        let conflicting_batch = vec![BinaryTx::new(0, 3, 25_000, 10, 10)];
+        assert!(matches!(
+            cluster.propose_and_finalize_batch(conflicting_batch),
+            Err(BftError::ConflictingPrePrepare { height: 1, view: 1 })
+        ));
+
+        // Re-proposing the locked `batch_b` at view 1 finalizes cleanly with 100% safety!
+        let locked_batch_b = vec![BinaryTx::new(0, 2, 50_000, 1, 1)];
+        let cert = cluster.propose_and_finalize_batch(locked_batch_b).unwrap();
         assert_eq!(cert.height, 1);
         assert_eq!(cert.view, 1);
         assert_eq!(cert.leader_id, 2);
         for v in &cluster.validators {
-            assert_eq!(v.ledger.balance_of(0), 975_000);
-            assert_eq!(v.ledger.balance_of(3), 1_025_000);
+            assert_eq!(v.ledger.balance_of(0), 950_000);
+            assert_eq!(v.ledger.balance_of(2), 1_050_000);
         }
     }
 
@@ -3065,10 +3145,13 @@ mod tests {
         assert!(cluster.execute_view_change(1).is_err());
         assert!(cluster.execute_view_change(0).is_err());
 
-        // C-3: Locked state is carried in ViewChange votes and preserved across view transitions.
+        // H-24: A single validator (<= f) claiming a lock MUST NOT overwrite honest validators;
+        // once >= f + 1 (2 of 4) validators attest the lock, it IS safely preserved across ViewChange!
         let lock_tag = [0x77u8; 16];
         cluster.validators[0].locked_view = Some(1);
         cluster.validators[0].locked_block_tag = Some(lock_tag);
+        cluster.validators[1].locked_view = Some(1);
+        cluster.validators[1].locked_block_tag = Some(lock_tag);
         cluster.execute_view_change(2).unwrap();
         for v in &cluster.validators {
             assert_eq!(v.current_view, 2);
@@ -3213,8 +3296,21 @@ mod tests {
             );
         }
 
-        // Bring V3 offline for view 4 commit (quorum 3 of 4 commits the locked batch cleanly!).
+        // Bring V3 offline for view 4 commit: proposing a DIFFERENT batch while locked MUST fail (H-24)!
         cluster.set_online(3, false).unwrap();
+        let conflicting_batch = vec![BinaryTx {
+            sender_id: 0,
+            recipient_id: 2,
+            amount: 99_999,
+            nonce: 0,
+            page_id: 0,
+        }];
+        assert!(matches!(
+            cluster.propose_and_finalize_batch(conflicting_batch),
+            Err(BftError::ConflictingPrePrepare { height: 1, view: 4 })
+        ));
+
+        // Proposing the EXACT locked batch at view 4 commits cleanly!
         let cert = cluster.propose_and_finalize_batch(batch_locked).unwrap();
         assert_eq!(cert.height, 1);
         assert_eq!(cert.view, 4);
@@ -3310,7 +3406,8 @@ mod tests {
                 }
                 let tx_a = vec![BinaryTx::new(0, 1, 500, next_page_nonce[0], next_page_nonce[0])];
                 let tx_b = vec![BinaryTx::new(0, 2, 500, next_page_nonce[0], next_page_nonce[0])];
-                let eq_res = cluster.simulate_byzantine_equivocation(tx_a, &group_a, tx_b, &group_b);
+                let eq_res =
+                    cluster.simulate_byzantine_equivocation(tx_a.clone(), &group_a, tx_b.clone(), &group_b);
                 assert!(
                     matches!(eq_res, Err(BftError::QuorumNotReached { .. })),
                     "Byzantine equivocation at round {round} must never reach quorum"
@@ -3324,6 +3421,29 @@ mod tests {
                 cluster.execute_view_change(cur_view + 1).unwrap();
                 equivocations_blocked += 1;
                 view_changes_triggered += 1;
+
+                // H-24 Lock-Safety: if >= 1 honest validator prepared tx_a or tx_b during the
+                // equivocation round, finalize that locked batch cleanly on the new view!
+                let any_locked = cluster
+                    .validators
+                    .iter()
+                    .find_map(|v| v.locked_content_digest);
+                if let Some(locked_d) = any_locked {
+                    let next_h = expected_height + 1;
+                    let locked_txs = if TxBatchBlock::compute_content_digest(next_h, &pre_tip, &tx_a)
+                        == locked_d
+                    {
+                        tx_a
+                    } else {
+                        tx_b
+                    };
+                    let locked_cert = cluster
+                        .propose_and_finalize_batch(locked_txs)
+                        .expect("locked batch from equivocation round must finalize safely");
+                    expected_height += 1;
+                    next_page_nonce[0] += 1;
+                    assert_eq!(locked_cert.height, expected_height);
+                }
             }
             let online_before = cluster.online_ids();
             assert!(online_before.len() >= config.quorum());
@@ -3441,7 +3561,8 @@ mod tests {
             catchup_syncs_completed += 1;
         }
         let final_ref = &cluster.validators[0].ledger;
-        assert_eq!(final_ref.height, 64);
+        assert_eq!(final_ref.height, expected_height);
+        assert!(final_ref.height >= 64);
         assert_eq!(
             final_ref.balances.values().sum::<u64>(),
             initial_total_supply

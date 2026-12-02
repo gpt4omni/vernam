@@ -41,15 +41,16 @@
 //!      bursts while preserving immutable security invariants.
 
 use std::cell::UnsafeCell;
+use std::collections::BTreeMap;
 use std::fmt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 
 use crate::field::{PRIME_P, add_mod, ct_eq_u128, mul_mod, reduce, zeroize_u128};
-use crate::simd_field::{
-    Field8x, MASK_52, active_field_simd_backend, has_avx512ifma, precompute_r_pows_8,
-};
+use crate::keccak::sha3_256_domain;
+use crate::simd_field::{active_field_simd_backend, precompute_r_pows_8};
 
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::{
@@ -60,7 +61,7 @@ use std::arch::x86_64::{
 };
 
 #[cfg(target_arch = "x86_64")]
-use crate::simd_field::{canonicalize_zmm, fma_weak_zmm};
+use crate::simd_field::{Field8x, MASK_52, canonicalize_zmm, fma_weak_zmm, has_avx512ifma};
 
 // ============================================================================
 // Errors & Routing Types
@@ -109,13 +110,20 @@ pub enum ExecutionRoute {
 }
 
 /// Deterministically route an object access to either the lock-free Owned-Object Fast Path
-/// or the pipelined Shared-Object DAG path.
+/// or the pipelined Shared-Object DAG path (safe for any `num_shards`, including non-power-of-2, M-07).
 #[inline(always)]
 pub const fn route_object_access(access: ObjectAccessKind, num_shards: usize) -> ExecutionRoute {
     match access {
-        ObjectAccessKind::Owned { owner_id, .. } => ExecutionRoute::OwnedFastPath {
-            shard_id: (owner_id as usize) & (num_shards - 1),
-        },
+        ObjectAccessKind::Owned { owner_id, .. } => {
+            let shard_id = if num_shards == 0 {
+                0
+            } else if num_shards.is_power_of_two() {
+                (owner_id as usize) & (num_shards - 1)
+            } else {
+                (owner_id as usize) % num_shards
+            };
+            ExecutionRoute::OwnedFastPath { shard_id }
+        }
         ObjectAccessKind::Shared { .. } => ExecutionRoute::SharedDagOrdered,
     }
 }
@@ -170,7 +178,19 @@ pub struct ModeAVerifierKey {
 }
 
 impl ModeAVerifierKey {
+    /// Checked constructor rejecting degenerate `reduce(r) == 0` (C-13).
+    pub fn try_new(verifier_id: usize, r: u128, s_batch: u128) -> Result<Self, HyperError> {
+        let r_canon = reduce(r);
+        if r_canon == 0 {
+            return Err(HyperError::InvalidParameters(
+                "ModeAVerifierKey r must be non-zero mod PRIME_P",
+            ));
+        }
+        Ok(Self::new(verifier_id, r_canon, s_batch))
+    }
+
     /// Construct a single-use batch verification key for validator `verifier_id`.
+    /// Note: if `reduce(r) == 0`, `verify_shard_auth` strictly rejects it!
     pub fn new(verifier_id: usize, r: u128, s_batch: u128) -> Self {
         let r = reduce(r);
         let r_sq = mul_mod(r, r);
@@ -288,18 +308,52 @@ pub enum ShardBatchAuth {
     },
 }
 
+/// Compute a per-sender single-use Carter-Wegman transaction authentication tag over
+/// `F_(2^127 - 1)` using a per-page domain-separated pad derived from `(sender_key_r, sender, page)`
+/// so observing tags never leaks `sender_key_r` (C-13).
+#[inline]
+pub fn compute_per_sender_tx_tag(
+    sender_key_r: u128,
+    sender: u32,
+    recipient: u32,
+    amount: u64,
+    page: u64,
+) -> u128 {
+    let r = reduce(sender_key_r);
+    if r == 0 {
+        return 0;
+    }
+    let mut pad_in = [0u8; 28];
+    pad_in[0..16].copy_from_slice(&r.to_le_bytes());
+    pad_in[16..20].copy_from_slice(&sender.to_le_bytes());
+    pad_in[20..28].copy_from_slice(&page.to_le_bytes());
+    let h = sha3_256_domain(b"VRNM_HYPER_SENDER_PAD_V1", &pad_in);
+    let s_page = reduce(u128::from_le_bytes(h[0..16].try_into().unwrap()) & ((1u128 << 127) - 1));
+
+    let w0 = (sender as u128)
+        | ((recipient as u128) << 32)
+        | (((amount & 0x00FF_FFFF_FFFF_FFFF) as u128) << 64);
+    let w1 = ((amount >> 56) as u128) | ((page as u128) << 8);
+    // Monic polynomial evaluation: (((1 * r + w0) * r) + w1) * r + s_page (mod PRIME_P).
+    let acc = add_mod(mul_mod(add_mod(r, w0), r), w1);
+    add_mod(mul_mod(acc, r), s_page)
+}
+
 /// Zero-copy Structure-of-Arrays (SoA) batch for one execution shard.
 ///
 /// Supports BOTH:
 /// - **Compact Implicit-Seq (`auth_mode = 2`, 16 B/tx)**: `explicit_pages` is `None`; verifier
 ///   synthesizes `page_id = accounts[sender].last_page + 1` inside the fused SIMD register loop!
 /// - **Explicit-Page (24 B/tx)**: `explicit_pages` is `Some(vec)` checking `page_id > last_page`.
+/// - **Optional Per-Sender Auth (`per_sender_tags`)**: When `Some(tags)`, every individual
+///   transaction debit is authenticated against the sender's registered per-account key (C-13)!
 #[derive(Clone)]
 pub struct ShardTxBatchSoA {
     pub senders: Vec<u32>,
     pub recipients: Vec<u32>,
     pub amounts: Vec<u64>,
     pub explicit_pages: Option<Vec<u64>>,
+    pub per_sender_tags: Option<Vec<u128>>,
     pub auth: ShardBatchAuth,
 }
 
@@ -760,16 +814,53 @@ fn execute_shard_phase1_scalar(
     shard_mask: usize,
     shard_shift: u32,
     accounts: &mut [AccountSlot],
+    sender_keys: &[u128],
+    require_per_sender_auth: bool,
     outbox: &mut [Vec<CrossShardCredit>],
     batch: &ShardTxBatchSoA,
 ) -> ShardPhase1Result {
     let n = batch.senders.len();
     let total_accounts = accounts.len() << shard_shift;
     let step = match &batch.auth {
-        ShardBatchAuth::ModeAStride8PolyCw { key, .. } => key.r_sq,
-        ShardBatchAuth::ModeBLinearFoldedUss { folded_poly, .. } => folded_poly.gamma,
+        ShardBatchAuth::ModeAStride8PolyCw { key, .. } => {
+            if key.r == 0 {
+                return ShardPhase1Result {
+                    ok: false,
+                    err_index: 0,
+                    err_reason: "degenerate Mode A key r == 0",
+                    auth_ok: false,
+                    seal_word: 0,
+                    txs_executed: 0,
+                };
+            }
+            key.r_sq
+        }
+        ShardBatchAuth::ModeBLinearFoldedUss { folded_poly, .. } => {
+            if reduce(folded_poly.gamma) == 0 {
+                return ShardPhase1Result {
+                    ok: false,
+                    err_index: 0,
+                    err_reason: "degenerate Mode B gamma == 0",
+                    auth_ok: false,
+                    seal_word: 0,
+                    txs_executed: 0,
+                };
+            }
+            reduce(folded_poly.gamma)
+        }
     };
     let explicit_pages = batch.explicit_pages.as_deref();
+    let per_sender_tags = batch.per_sender_tags.as_deref();
+    if require_per_sender_auth && per_sender_tags.is_none() {
+        return ShardPhase1Result {
+            ok: false,
+            err_index: 0,
+            err_reason: "per-sender authentication required but per_sender_tags is None",
+            auth_ok: false,
+            seal_word: 0,
+            txs_executed: 0,
+        };
+    }
 
     let mut acc_w0 = 0u128;
     let mut acc_w1 = 0u128;
@@ -822,6 +913,20 @@ fn execute_shard_phase1_scalar(
                 }
             },
         };
+        if let Some(tags) = per_sender_tags {
+            let expected_sender_tag =
+                compute_per_sender_tx_tag(sender_keys[s_local], s_global, r_global, amt, page);
+            if !ct_eq_u128(expected_sender_tag, tags[i]) {
+                return ShardPhase1Result {
+                    ok: false,
+                    err_index: i,
+                    err_reason: "per-sender tx authentication failed",
+                    auth_ok: false,
+                    seal_word: 0,
+                    txs_executed: i,
+                };
+            }
+        }
         let Some(new_s_bal) = accounts[s_local].balance.checked_sub(amt) else {
             return ShardPhase1Result {
                 ok: false,
@@ -880,13 +985,27 @@ fn execute_shard_phase1_scalar(
 fn verify_shard_auth(auth: &ShardBatchAuth, acc_w0: u128, acc_w1: u128) -> (bool, u128) {
     match auth {
         ShardBatchAuth::ModeAStride8PolyCw { key, expected_tag } => {
-            if *expected_tag >= PRIME_P {
+            // Forbid degenerate key.r == 0 and non-canonical elements (C-13).
+            if key.r == 0 || key.r >= PRIME_P || key.s_batch >= PRIME_P || *expected_tag >= PRIME_P {
                 return (false, 0);
             }
             let computed = key.finalize_tag(acc_w0, acc_w1);
             (ct_eq_u128(computed, *expected_tag), computed)
         }
         ShardBatchAuth::ModeBLinearFoldedUss { share, folded_poly } => {
+            // Forbid gamma == 0, non-canonical gamma/coeffs, empty coeffs, or invalid verifier_x (C-13).
+            if folded_poly.gamma == 0
+                || folded_poly.gamma >= PRIME_P
+                || folded_poly.coeffs.is_empty()
+                || share.verifier_x == 0
+                || (share.verifier_x as usize) > folded_poly.coeffs.len()
+                || share.a0_eval >= PRIME_P
+                || share.a1_eval >= PRIME_P
+                || share.a2_eval >= PRIME_P
+                || folded_poly.coeffs.iter().any(|&c| c >= PRIME_P)
+            {
+                return (false, 0);
+            }
             let expected = share.expected_eval(acc_w0, acc_w1);
             let poly_eval = folded_poly.evaluate_at(share.verifier_x);
             (ct_eq_u128(expected, poly_eval), poly_eval)
@@ -900,13 +1019,28 @@ fn execute_shard_phase1(
     shard_mask: usize,
     shard_shift: u32,
     accounts: &mut [AccountSlot],
+    sender_keys: &[u128],
+    require_per_sender_auth: bool,
     outbox: &mut [Vec<CrossShardCredit>],
     batch: &ShardTxBatchSoA,
 ) -> ShardPhase1Result {
+    // Use scalar path when per-sender tags are verified; AVX-512 path for batch-sealed mode.
+    if require_per_sender_auth || batch.per_sender_tags.is_some() {
+        return execute_shard_phase1_scalar(
+            shard_id,
+            shard_mask,
+            shard_shift,
+            accounts,
+            sender_keys,
+            require_per_sender_auth,
+            outbox,
+            batch,
+        );
+    }
     #[cfg(target_arch = "x86_64")]
     {
         if has_avx512ifma() {
-            // SAFETY: AVX-512F + AVX-512IFMA checked at runtime.
+            // SAFETY: AVX-512F + AVX-512IFMA checked at runtime, and slice lengths validated upfront.
             return unsafe {
                 execute_shard_phase1_avx512(
                     shard_id,
@@ -919,7 +1053,16 @@ fn execute_shard_phase1(
             };
         }
     }
-    execute_shard_phase1_scalar(shard_id, shard_mask, shard_shift, accounts, outbox, batch)
+    execute_shard_phase1_scalar(
+        shard_id,
+        shard_mask,
+        shard_shift,
+        accounts,
+        sender_keys,
+        require_per_sender_auth,
+        outbox,
+        batch,
+    )
 }
 
 // ============================================================================
@@ -931,6 +1074,7 @@ fn execute_shard_phase1(
 struct ShardSlot {
     accounts: UnsafeCell<Vec<AccountSlot>>,
     backup: UnsafeCell<Vec<AccountSlot>>,
+    sender_keys: Vec<u128>,
     outbox: UnsafeCell<Vec<Vec<CrossShardCredit>>>,
     owned_objects: UnsafeCell<Vec<OwnedObjectSlot>>,
     phase1_res: UnsafeCell<ShardPhase1Result>,
@@ -952,13 +1096,15 @@ struct SharedClusterState {
 
     // Current batch pointer (valid while workers execute generation `gen`).
     current_batches: UnsafeCell<*const ShardTxBatchSoA>,
+    require_per_sender_auth: AtomicBool,
 
-    // Lock-free generation spin barriers (sub-microsecond latency).
+    // Lock-free generation spin barriers (sub-microsecond latency) + panic-safe abort flag (H-05).
     cmd_gen: AtomicU64,
     phase1_done: AtomicUsize,
     phase2_go: AtomicU64,
     phase2_rollback: AtomicBool,
     phase2_done: AtomicUsize,
+    worker_panicked: AtomicBool,
     shutdown: AtomicBool,
 }
 
@@ -967,11 +1113,6 @@ unsafe impl Send for SharedClusterState {}
 unsafe impl Sync for SharedClusterState {}
 
 /// Persistent multi-core lock-free sharded authenticated execution cluster.
-///
-/// Spawns `num_shards` (power-of-2, e.g. 8 or 16) persistent OS worker threads ONCE at startup.
-/// Each committed block verifies 100% of transaction cryptographic proofs (Mode A Stride-8 Poly-CW
-/// or Mode B Linear Folded USS), executes real balance updates & anti-replay checks across
-/// arbitrary intra-shard and cross-shard graphs, and guarantees O(1) atomic all-or-nothing rollback.
 pub struct HyperShardedCluster {
     shared: Arc<SharedClusterState>,
     workers: Vec<JoinHandle<()>>,
@@ -979,6 +1120,8 @@ pub struct HyperShardedCluster {
     tip_digest: u128,
     total_committed_txs: u64,
     initial_supply: u128,
+    registered_mode_a_keys: BTreeMap<(usize, usize), (u128, u128)>,
+    require_registered_verifier_keys: bool,
 }
 
 /// Summary of one committed sharded block.
@@ -1008,6 +1151,12 @@ impl HyperShardedCluster {
                 "accounts_per_shard must be >= 1",
             ));
         }
+        let total_accounts_u128 = (num_shards as u128) * (accounts_per_shard as u128);
+        if total_accounts_u128 > (u32::MAX as u128) {
+            return Err(HyperError::InvalidParameters(
+                "total_accounts (num_shards * accounts_per_shard) must fit in u32",
+            ));
+        }
 
         let shard_shift = num_shards.trailing_zeros();
         let shard_mask = num_shards - 1;
@@ -1022,6 +1171,14 @@ impl HyperShardedCluster {
                 accounts_per_shard
             ];
             let backup = accts.clone();
+            let mut sender_keys = Vec::with_capacity(accounts_per_shard);
+            for local in 0..accounts_per_shard {
+                let g = ((local << shard_shift) | s) as u32;
+                let kh = sha3_256_domain(b"VRNM_HYPER_ACCT_KEY_V1", &g.to_le_bytes());
+                let raw = u128::from_le_bytes(kh[0..16].try_into().unwrap()) & ((1u128 << 127) - 1);
+                let kr = reduce(raw);
+                sender_keys.push(if kr == 0 { 1 } else { kr });
+            }
             let mut outbox = Vec::with_capacity(num_shards);
             for _ in 0..num_shards {
                 outbox.push(Vec::with_capacity(1024));
@@ -1040,6 +1197,7 @@ impl HyperShardedCluster {
             shards.push(ShardSlot {
                 accounts: UnsafeCell::new(accts),
                 backup: UnsafeCell::new(backup),
+                sender_keys,
                 outbox: UnsafeCell::new(outbox),
                 owned_objects: UnsafeCell::new(objs),
                 phase1_res: UnsafeCell::new(ShardPhase1Result {
@@ -1054,8 +1212,7 @@ impl HyperShardedCluster {
             });
         }
 
-        let total_accounts = (num_shards as u128) * (accounts_per_shard as u128);
-        let initial_supply = total_accounts * (initial_balance as u128);
+        let initial_supply = total_accounts_u128 * (initial_balance as u128);
 
         let shared = Arc::new(SharedClusterState {
             num_shards,
@@ -1063,17 +1220,16 @@ impl HyperShardedCluster {
             shard_shift,
             shards,
             current_batches: UnsafeCell::new(std::ptr::null()),
+            require_per_sender_auth: AtomicBool::new(false),
             cmd_gen: AtomicU64::new(0),
             phase1_done: AtomicUsize::new(0),
             phase2_go: AtomicU64::new(0),
             phase2_rollback: AtomicBool::new(false),
             phase2_done: AtomicUsize::new(0),
+            worker_panicked: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
         });
 
-        // Spawn ONLY `num_shards - 1` background workers (shards 1..num_shards); the caller thread
-        // executes Shard 0 directly so total active threads == `num_shards` (ZERO oversubscription
-        // or Linux CFS timeslice preemption on 16-thread CPUs!).
         let mut workers = Vec::with_capacity(num_shards.saturating_sub(1));
         for shard_id in 1..num_shards {
             let st = Arc::clone(&shared);
@@ -1091,7 +1247,48 @@ impl HyperShardedCluster {
             tip_digest: 0,
             total_committed_txs: 0,
             initial_supply,
+            registered_mode_a_keys: BTreeMap::new(),
+            require_registered_verifier_keys: false,
         })
+    }
+
+    /// Enable or disable strict per-sender transaction authentication on every debit (C-13).
+    pub fn set_require_per_sender_auth(&mut self, require: bool) {
+        self.shared
+            .require_per_sender_auth
+            .store(require, Ordering::Release);
+    }
+
+    /// Enable or disable strict cluster-registered single-use verifier keys (rejects untrusted
+    /// self-supplied batch verifier keys, C-13).
+    pub fn set_require_registered_verifier_keys(&mut self, require: bool) {
+        self.require_registered_verifier_keys = require;
+    }
+
+    /// Register a trusted single-use Mode A verifier key `(r, s_batch)` for `(shard_id, key.verifier_id)`.
+    pub fn register_shard_mode_a_key(
+        &mut self,
+        shard_id: usize,
+        key: &ModeAVerifierKey,
+    ) -> Result<(), HyperError> {
+        if shard_id >= self.shared.num_shards {
+            return Err(HyperError::InvalidParameters("shard_id out of range"));
+        }
+        if key.r == 0 || key.r >= PRIME_P || key.s_batch >= PRIME_P {
+            return Err(HyperError::InvalidParameters(
+                "registered ModeAVerifierKey must have 0 < r < PRIME_P and s_batch < PRIME_P",
+            ));
+        }
+        self.registered_mode_a_keys
+            .insert((shard_id, key.verifier_id), (key.r, key.s_batch));
+        Ok(())
+    }
+
+    /// Query the registered per-account sender authentication key `r_acct` for `account_id`.
+    pub fn sender_key_for(&self, account_id: u32) -> Option<u128> {
+        let shard = (account_id as usize) & self.shared.shard_mask;
+        let local = (account_id as usize) >> self.shared.shard_shift;
+        self.shared.shards[shard].sender_keys.get(local).copied()
     }
 
     #[inline]
@@ -1114,13 +1311,19 @@ impl HyperShardedCluster {
         self.initial_supply
     }
 
-    /// Query the current balance and monotonic `last_page` of global account `account_id`.
-    pub fn account_slot(&self, account_id: u32) -> AccountSlot {
+    /// Safe bounds-checked query of `AccountSlot` for `account_id` (M-07).
+    pub fn try_account_slot(&self, account_id: u32) -> Option<AccountSlot> {
         let shard = (account_id as usize) & self.shared.shard_mask;
         let local = (account_id as usize) >> self.shared.shard_shift;
         // SAFETY: No batch is currently in flight while `&self` is borrowed exclusively by caller.
         let accts = unsafe { &*self.shared.shards[shard].accounts.get() };
-        accts[local]
+        accts.get(local).copied()
+    }
+
+    /// Query the current balance and monotonic `last_page` of global account `account_id`.
+    /// Returns default empty slot if out of bounds (never panics on OOB `account_id`, M-07).
+    pub fn account_slot(&self, account_id: u32) -> AccountSlot {
+        self.try_account_slot(account_id).unwrap_or_default()
     }
 
     /// Compute the exact sum of all account balances across every shard (supply conservation check).
@@ -1147,13 +1350,92 @@ impl HyperShardedCluster {
         &mut self,
         batches: &[ShardTxBatchSoA],
     ) -> Result<HyperBlockReceipt, HyperError> {
-        if self.shared.shutdown.load(Ordering::Acquire) {
+        if self.shared.shutdown.load(Ordering::Acquire)
+            || self.shared.worker_panicked.load(Ordering::Acquire)
+        {
             return Err(HyperError::ClusterShutdown);
         }
         if batches.len() != self.shared.num_shards {
             return Err(HyperError::InvalidParameters(
                 "batches.len() must equal num_shards",
             ));
+        }
+
+        // Upfront validation across ALL shards BEFORE dispatching to AVX-512 / worker threads
+        // (eliminates heap buffer over-read UB in H-05 and degenerate/unregistered keys in C-13!).
+        let req_sender_auth = self.shared.require_per_sender_auth.load(Ordering::Acquire);
+        for (s, b) in batches.iter().enumerate() {
+            let n = b.senders.len();
+            if b.recipients.len() != n || b.amounts.len() != n {
+                return Err(HyperError::InvalidParameters(
+                    "mismatched senders/recipients/amounts lengths in ShardTxBatchSoA",
+                ));
+            }
+            if let Some(ep) = &b.explicit_pages {
+                if ep.len() != n {
+                    return Err(HyperError::InvalidParameters(
+                        "mismatched explicit_pages length in ShardTxBatchSoA",
+                    ));
+                }
+            }
+            if let Some(stags) = &b.per_sender_tags {
+                if stags.len() != n {
+                    return Err(HyperError::InvalidParameters(
+                        "mismatched per_sender_tags length in ShardTxBatchSoA",
+                    ));
+                }
+            } else if req_sender_auth {
+                return Err(HyperError::InvalidBatchAuth {
+                    shard: s,
+                    verifier: 0,
+                });
+            }
+            match &b.auth {
+                ShardBatchAuth::ModeAStride8PolyCw { key, expected_tag } => {
+                    if key.r == 0
+                        || key.r >= PRIME_P
+                        || key.s_batch >= PRIME_P
+                        || *expected_tag >= PRIME_P
+                    {
+                        return Err(HyperError::InvalidBatchAuth {
+                            shard: s,
+                            verifier: key.verifier_id,
+                        });
+                    }
+                    if let Some(&(reg_r, reg_s)) =
+                        self.registered_mode_a_keys.get(&(s, key.verifier_id))
+                    {
+                        if !ct_eq_u128(reg_r, key.r) || !ct_eq_u128(reg_s, key.s_batch) {
+                            return Err(HyperError::InvalidBatchAuth {
+                                shard: s,
+                                verifier: key.verifier_id,
+                            });
+                        }
+                    } else if self.require_registered_verifier_keys {
+                        return Err(HyperError::InvalidBatchAuth {
+                            shard: s,
+                            verifier: key.verifier_id,
+                        });
+                    }
+                }
+                ShardBatchAuth::ModeBLinearFoldedUss { share, folded_poly } => {
+                    if folded_poly.gamma == 0
+                        || folded_poly.gamma >= PRIME_P
+                        || folded_poly.coeffs.is_empty()
+                        || share.verifier_x == 0
+                        || (share.verifier_x as usize) > folded_poly.coeffs.len()
+                        || share.a0_eval >= PRIME_P
+                        || share.a1_eval >= PRIME_P
+                        || share.a2_eval >= PRIME_P
+                        || folded_poly.coeffs.iter().any(|&c| c >= PRIME_P)
+                    {
+                        return Err(HyperError::InvalidBatchAuth {
+                            shard: s,
+                            verifier: share.verifier_x as usize,
+                        });
+                    }
+                }
+            }
         }
 
         let next_gen = self.shared.cmd_gen.load(Ordering::Relaxed) + 1;
@@ -1166,15 +1448,22 @@ impl HyperShardedCluster {
         self.shared.phase2_rollback.store(false, Ordering::Relaxed);
 
         // Release Phase 1 across background workers (shards 1..num_shards) AND execute Shard 0
-        // inline on the coordinator thread (total active threads == num_shards, zero oversubscription!).
+        // inline on the coordinator thread.
         self.shared.cmd_gen.store(next_gen, Ordering::Release);
 
         // Coordinator executes Shard 0 Phase 1 directly!
         run_shard_phase1_work(&self.shared, 0);
 
-        // Wait for background workers (shards 1..num_shards) to finish Phase 1.
+        // Wait for background workers (shards 1..num_shards) to finish Phase 1 (abort cleanly on panic!).
         let bg_workers = self.shared.num_shards - 1;
         while self.shared.phase1_done.load(Ordering::Acquire) < bg_workers {
+            if self.shared.worker_panicked.load(Ordering::Acquire) {
+                self.shared.shutdown.store(true, Ordering::Release);
+                unsafe {
+                    *self.shared.current_batches.get() = std::ptr::null();
+                }
+                return Err(HyperError::ClusterShutdown);
+            }
             std::hint::spin_loop();
         }
 
@@ -1212,6 +1501,13 @@ impl HyperShardedCluster {
         run_shard_phase2_work(&self.shared, 0, need_rollback);
 
         while self.shared.phase2_done.load(Ordering::Acquire) < bg_workers {
+            if self.shared.worker_panicked.load(Ordering::Acquire) {
+                self.shared.shutdown.store(true, Ordering::Release);
+                unsafe {
+                    *self.shared.current_batches.get() = std::ptr::null();
+                }
+                return Err(HyperError::ClusterShutdown);
+            }
             std::hint::spin_loop();
         }
 
@@ -1222,6 +1518,13 @@ impl HyperShardedCluster {
 
         if let Some(err) = first_err {
             return Err(err);
+        }
+
+        // Burn any single-use registered Mode A verifier keys consumed by this committed batch!
+        for (s, b) in batches.iter().enumerate() {
+            if let ShardBatchAuth::ModeAStride8PolyCw { key, .. } = &b.auth {
+                self.registered_mode_a_keys.remove(&(s, key.verifier_id));
+            }
         }
 
         // Verify no Phase-2 cross-shard credit overflow occurred; if one did, roll back all shards!
@@ -1279,6 +1582,12 @@ impl HyperShardedCluster {
         if shard_id >= self.shared.num_shards {
             return Err(HyperError::InvalidParameters("shard_id out of range"));
         }
+        if key.r == 0 || key.r >= PRIME_P || key.s_batch >= PRIME_P || expected_tag >= PRIME_P {
+            return Err(HyperError::InvalidBatchAuth {
+                shard: shard_id,
+                verifier: key.verifier_id,
+            });
+        }
         let n = object_indices.len();
         if owner_ids.len() != n || expected_versions.len() != n || deltas.len() != n {
             return Err(HyperError::InvalidParameters("mismatched owned-object slice lengths"));
@@ -1331,10 +1640,22 @@ impl HyperShardedCluster {
                     reason: "owned object balance underflow/overflow",
                 });
             };
+            let Some(next_ver) = obj.version.checked_add(1) else {
+                *objs = backup;
+                return Err(HyperError::InvalidTx {
+                    shard: shard_id,
+                    index: i,
+                    reason: "owned object version overflow",
+                });
+            };
             obj.state_value = v;
-            obj.version += 1;
+            obj.version = next_ver;
 
-            let w0 = (obj.object_id as u128) | ((obj.owner_id as u128) << 64);
+            // Fold ALL 64 bits of state_value: top 8 bits (v >> 56) into w0[96..104],
+            // bottom 56 bits into w1[64..120] (fixes C-14 2^56-multiple inflation!).
+            let w0 = (obj.object_id as u128)
+                | ((obj.owner_id as u128) << 64)
+                | (((v >> 56) as u128) << 96);
             let w1 = (obj.version as u128) | (((v & 0x00FF_FFFF_FFFF_FFFF) as u128) << 64);
             acc0 = add_mod(mul_mod(acc0, key.r_sq), w0);
             acc1 = add_mod(mul_mod(acc1, key.r_sq), w1);
@@ -1351,7 +1672,8 @@ impl HyperShardedCluster {
         Ok(n)
     }
 
-    /// Compute the exact Mode A auth tag for an [`execute_owned_object_fast_batch`] call.
+    /// Compute the exact Mode A auth tag for an [`execute_owned_object_fast_batch`] call,
+    /// binding all 64 bits of `state_value` (`v >> 56` in `w0[96..104]`, C-14).
     pub fn sign_owned_object_fast_batch(
         &self,
         shard_id: usize,
@@ -1375,8 +1697,10 @@ impl HyperShardedCluster {
                 vals[idx].wrapping_sub(deltas[i].unsigned_abs())
             };
             vals[idx] = v;
-            versions[idx] += 1;
-            let w0 = (obj.object_id as u128) | ((obj.owner_id as u128) << 64);
+            versions[idx] = versions[idx].wrapping_add(1);
+            let w0 = (obj.object_id as u128)
+                | ((obj.owner_id as u128) << 64)
+                | (((v >> 56) as u128) << 96);
             let w1 = (versions[idx] as u128) | (((v & 0x00FF_FFFF_FFFF_FFFF) as u128) << 64);
             acc0 = add_mod(mul_mod(acc0, key.r_sq), w0);
             acc1 = add_mod(mul_mod(acc1, key.r_sq), w1);
@@ -1414,11 +1738,14 @@ fn run_shard_phase1_work(shared: &SharedClusterState, shard_id: usize) {
 
         let batch_ptr = *shared.current_batches.get();
         let batch = &*batch_ptr.add(shard_id);
+        let req_sender_auth = shared.require_per_sender_auth.load(Ordering::Acquire);
         let res = execute_shard_phase1(
             shard_id,
             shared.shard_mask,
             shared.shard_shift,
             accts,
+            &slot.sender_keys,
+            req_sender_auth,
             outbox,
             batch,
         );
@@ -1493,21 +1820,35 @@ fn shard_worker_loop(shared: Arc<SharedClusterState>, shard_id: usize) {
         spins = 0;
         seen_gen = cur_gen;
 
-        run_shard_phase1_work(&shared, shard_id);
+        if catch_unwind(AssertUnwindSafe(|| run_shard_phase1_work(&shared, shard_id))).is_err() {
+            shared.worker_panicked.store(true, Ordering::Release);
+            shared.phase1_done.fetch_add(1, Ordering::Release);
+            return;
+        }
 
         // Signal Phase 1 finished.
         shared.phase1_done.fetch_add(1, Ordering::Release);
 
         // Wait for Phase 2 decision (commit cross-shard credits vs atomic rollback).
         while shared.phase2_go.load(Ordering::Acquire) < seen_gen {
-            if shared.shutdown.load(Ordering::Acquire) {
+            if shared.shutdown.load(Ordering::Acquire)
+                || shared.worker_panicked.load(Ordering::Acquire)
+            {
                 return;
             }
             std::hint::spin_loop();
         }
 
         let rollback = shared.phase2_rollback.load(Ordering::Relaxed);
-        run_shard_phase2_work(&shared, shard_id, rollback);
+        if catch_unwind(AssertUnwindSafe(|| {
+            run_shard_phase2_work(&shared, shard_id, rollback)
+        }))
+        .is_err()
+        {
+            shared.worker_panicked.store(true, Ordering::Release);
+            shared.phase2_done.fetch_add(1, Ordering::Release);
+            return;
+        }
 
         shared.phase2_done.fetch_add(1, Ordering::Release);
     }
@@ -1589,10 +1930,12 @@ impl AdaptiveLaneController {
         let extra = self.total_cores.saturating_sub(4);
 
         if extra > 0 && total_q > 0 {
-            let add_e = (extra * t.express_queue) / total_q;
-            let add_o = (extra * t.owned_obj_queue) / total_q;
-            let add_s = (extra * t.spdz_queue) / total_q;
-            let used = add_e + add_o + add_s;
+            let ex128 = extra as u128;
+            let tq128 = total_q as u128;
+            let add_e = ((ex128 * (t.express_queue as u128)) / tq128) as usize;
+            let add_o = ((ex128 * (t.owned_obj_queue as u128)) / tq128) as usize;
+            let add_s = ((ex128 * (t.spdz_queue as u128)) / tq128) as usize;
+            let used = add_e.saturating_add(add_o).saturating_add(add_s);
             let add_a = extra.saturating_sub(used);
             express += add_e;
             owned += add_o;
@@ -1685,6 +2028,7 @@ mod tests {
                 recipients,
                 amounts,
                 explicit_pages: if implicit_seq { None } else { Some(pages) },
+                per_sender_tags: None,
                 auth: ShardBatchAuth::ModeAStride8PolyCw { key, expected_tag },
             });
         }
@@ -1797,6 +2141,7 @@ mod tests {
                 recipients,
                 amounts,
                 explicit_pages: None, // 16 B/tx implicit-seq!
+                per_sender_tags: None,
                 auth: ShardBatchAuth::ModeBLinearFoldedUss { share, folded_poly },
             });
         }
@@ -1874,5 +2219,118 @@ mod tests {
             alloc.express_cores + alloc.owned_fast_cores + alloc.spdz_cores + alloc.agi_vm_cores,
             16
         );
+    }
+
+    #[test]
+    fn test_c13_c14_h05_m07_hyper_engine_regressions() {
+        let mut cluster = HyperShardedCluster::new(4, 32, 10_000).unwrap();
+
+        // H-05: Mismatched slice lengths MUST return Err cleanly (never AVX-512 UB or spin deadlock!).
+        let mut bad_len = build_valid_mode_a_batches(&cluster, 4, 32, 16, 0, true);
+        bad_len[1].amounts.pop();
+        assert!(matches!(
+            cluster.execute_sharded_batch(&bad_len),
+            Err(HyperError::InvalidParameters(_))
+        ));
+
+        // C-13 (a): Degenerate Mode A key.r == 0 MUST be rejected!
+        assert!(ModeAVerifierKey::try_new(0, 0, 123).is_err());
+        let mut zero_r = build_valid_mode_a_batches(&cluster, 4, 32, 16, 0, true);
+        zero_r[0].auth = ShardBatchAuth::ModeAStride8PolyCw {
+            key: ModeAVerifierKey::new(0, 0, 777),
+            expected_tag: 777,
+        };
+        assert!(matches!(
+            cluster.execute_sharded_batch(&zero_r),
+            Err(HyperError::InvalidBatchAuth { shard: 0, .. })
+        ));
+
+        // C-13 (b): Degenerate Mode B gamma == 0 MUST be rejected!
+        let mut zero_g = build_valid_mode_a_batches(&cluster, 4, 32, 16, 0, true);
+        zero_g[0].auth = ShardBatchAuth::ModeBLinearFoldedUss {
+            share: ModeBUssVerifierShare::new(1, 0, 1, 1),
+            folded_poly: FoldedUssBatchPoly {
+                gamma: 0,
+                coeffs: vec![0, 0, 0, 0],
+            },
+        };
+        assert!(matches!(
+            cluster.execute_sharded_batch(&zero_g),
+            Err(HyperError::InvalidBatchAuth { shard: 0, .. })
+        ));
+
+        // C-13 (c): Bound registered verifier keys & per-sender auth enforcement!
+        cluster.set_require_registered_verifier_keys(true);
+        let unregistered = build_valid_mode_a_batches(&cluster, 4, 32, 16, 0, true);
+        assert!(matches!(
+            cluster.execute_sharded_batch(&unregistered),
+            Err(HyperError::InvalidBatchAuth { .. })
+        ));
+        for (s, b) in unregistered.iter().enumerate() {
+            if let ShardBatchAuth::ModeAStride8PolyCw { key, .. } = &b.auth {
+                cluster.register_shard_mode_a_key(s, key).unwrap();
+            }
+        }
+        // Enable per-sender auth -> missing per_sender_tags MUST be rejected!
+        cluster.set_require_per_sender_auth(true);
+        assert!(matches!(
+            cluster.execute_sharded_batch(&unregistered),
+            Err(HyperError::InvalidBatchAuth { .. })
+        ));
+        // Attach valid per-sender tags -> commits cleanly and burns registered verifier keys!
+        let mut with_sender_auth = unregistered;
+        for b in &mut with_sender_auth {
+            let mut sim_p = BTreeMap::<u32, u64>::new();
+            let mut tags = Vec::with_capacity(b.senders.len());
+            for i in 0..b.senders.len() {
+                let s = b.senders[i];
+                let r = b.recipients[i];
+                let a = b.amounts[i];
+                let p = sim_p
+                    .entry(s)
+                    .or_insert_with(|| cluster.account_slot(s).last_page);
+                *p += 1;
+                let k = cluster.sender_key_for(s).unwrap();
+                tags.push(compute_per_sender_tx_tag(k, s, r, a, *p));
+            }
+            b.per_sender_tags = Some(tags);
+        }
+        let rcpt = cluster.execute_sharded_batch(&with_sender_auth).unwrap();
+        assert_eq!(rcpt.txs_committed, 64);
+
+        // C-14: Adding 1 << 56 to owned-object delta MUST break Mode A auth tag!
+        let key = ModeAVerifierKey::try_new(0, 0x1234_5678_9ABC_DEF1u128, 0x9988_7766u128).unwrap();
+        let indices = vec![0usize];
+        let owners = vec![0u32];
+        let versions = vec![0u64];
+        let deltas_honest = vec![10i64];
+        let tag = cluster.sign_owned_object_fast_batch(0, &indices, &deltas_honest, &key);
+        let deltas_inflated = vec![10i64 + (1i64 << 56)];
+        assert!(matches!(
+            cluster.execute_owned_object_fast_batch(
+                0,
+                &indices,
+                &owners,
+                &versions,
+                &deltas_inflated,
+                &key,
+                tag
+            ),
+            Err(HyperError::InvalidBatchAuth { shard: 0, .. })
+        ));
+
+        // M-07: Non-power-of-2 route_object_access & OOB account_slot do not panic!
+        assert_eq!(
+            route_object_access(
+                ObjectAccessKind::Owned {
+                    object_id: 1,
+                    owner_id: 7,
+                    expected_version: 0
+                },
+                3
+            ),
+            ExecutionRoute::OwnedFastPath { shard_id: 1 }
+        );
+        assert_eq!(cluster.try_account_slot(u32::MAX), None);
     }
 }

@@ -92,7 +92,7 @@ use vernam_rs::privacy_mpc::{
 };
 use vernam_rs::protocol_bridge::{
     Sha3StateHash256, UnifiedTxAuthVerifier, WotsConsensusAuthVerifier,
-    bridge_state_fraud_to_safety_fraud, bridged_fraud_tx_root, encode_state_fraud_witness,
+    bridge_state_fraud_to_safety_fraud,
 };
 use vernam_rs::qkd::{
     AttackProfile, Bb84Channel, BufferedQkdPool, EntropySource, PoolConfig, QkdKeyProvider,
@@ -141,9 +141,9 @@ fn print_help() {
 USAGE:
   vrnm [COMMAND] [OPTIONS]
 
-OFFLINE-FIRST WALLET (Bitcoin-Simple Default — Zero Network Required):
+OFFLINE-FIRST WALLET (Bitcoin-Simple Default - Zero Network Required):
   wallet keygen   [--name default] [--dir <path>] [--height 10] [--network mainnet|testnet]
-                  [--passphrase <p>] [--uss] [--hybrid] [--validators 4] [--uss-slots 16]
+                  [--passphrase <p>] [--uss] [--hybrid] [--validators 4] [--uss-slots 16] [--force]
                                         Generate an air-gapped offline `vrnm1...` OTS wallet + `watch_only.json`
                                         (zero flags needed! Add --hybrid or --uss for Pure-IT P=NP-proof USS)
   wallet import-watch --file <watch_only.json> [--name <n>] [--dir <path>] [--node <url>]
@@ -158,25 +158,29 @@ OFFLINE-FIRST WALLET (Bitcoin-Simple Default — Zero Network Required):
                                         Verify locally & broadcast signed transaction to any node/gateway
   wallet verify-tx --in <signed_tx.json> [--chain-id <u64>]
                                         Independently verify a signed transaction 100% offline
+  wallet install-gui [--gui-dir <path>] [--system]
+                                        Build & install the Vernam Wallet Qt desktop GUI + launcher icon
 
-v4.0 BENCHMARKS, SECURITY AUDIT, AGI RUNTIME & CHAOS HARNESS:
-  bench --hyper                         Run honest 1B+ TPS AVX-512IFMA, SPDZ, Real-TCP, 100ms WAN, L2 Stream & Fractal Mesh suite
+v4.1 BENCHMARKS, SECURITY AUDIT, AGI RUNTIME & CHAOS HARNESS:
+  bench --hyper                         Run honest AVX-512IFMA, SPDZ, Real-TCP, 100ms WAN, L2 Stream & Fractal Mesh suite
   bench --wan-sol                       Run empirical 100ms cross-continent Speed-of-Light WAN-RTT pipelined TCP proof
-  security-check                        Run live 10-pillar v4.0 security self-audit (OTS, 99/100 USS, 15/16 SPDZ, 100% Vault, Epoch Ratchet, Glass-Break, Anti-MEV, Mode A/B, 1-vern Fee Isolation)
+  security-check                        Run live 10-pillar v4.1 security self-audit (OTS, 99/100 USS, 15/16 SPDZ, 100% Vault, Epoch Ratchet, Glass-Break, Anti-MEV, Mode A/B, 1-vern Fee Isolation)
   agi-demo                              Run live Adaptive AGI Runtime (.vca v2 Express+SPDZ VM, Atomic Intents, Prompt-Injection-Blocked Agent Wallet, ItStreamChannel, BlindComputeEscrow)
   localnet-chaos                        Run live 4-node TCP fault-injection chaos + Glass-Break recovery + 2,000-iter adversarial parser fuzz suite
 
 NETWORK & GATEWAY COMMANDS:
   gateway --upstream <host:port,...> [--bind 127.0.0.1:8081] [--port <p>] [--committee 4]
                                         Start a replaceable stateless RPC & Explorer gateway (ZERO keys, embedded 1-of-N LightClient)
-  node    [--id 0] [--bind 0.0.0.0:8080] [--advertise <IP:PORT>] [--seed <HOST:PORT> ...] [--seal-key-file <path>]
+  node    [--id 0] [--bind 127.0.0.1:8080] [--advertise <IP:PORT>] [--seed <HOST:PORT> ...] [--data-dir <path>] [--seal-key-file <path>] [--hardened]
                                         Start an independent decentralized P2P validator node
-  validator [--id 0] [--committee 4] [--bind 0.0.0.0:9100] [--http 127.0.0.1:9200] [--peers 1=ip:port,...] [--max-epochs N]
+  validator [--id 0] [--committee 4] [--bind 127.0.0.1:9100] [--http 127.0.0.1:9200] [--peers 1=ip:port,...] [--max-epochs N]
                                         Start a single-share multi-host IT-MPC validator daemon
-  testnet [--bind 0.0.0.0:8080] [--data-dir <path>]
+  testnet [--bind 127.0.0.1:8080] [--data-dir <path>] [--hardened]
                                         Start all-in-one local 4-validator dev testnet + web explorer
-  miner   [--id 0] [--cores 1] [--node <url>] [--rounds 1] [--interval 15] [--pages 16] [--triples 32]
-                                        Run a remote Proof-of-Pad entropy & Beaver miner
+  miner   [--id 0] [--cores 1] [--node <url>] [--payout <vrnm1...>] [--rounds 1] [--interval 15] [--pages 16] [--triples 32]
+                                        Run a remote Proof-of-Pad entropy & Beaver miner with LWMA-1 difficulty & Bech32m payouts
+  install-gui [--gui-dir <path>] [--system]
+                                        Build & install the Vernam Wallet desktop GUI (~/.local/bin/vernam-wallet + icon)
   pop-mine                              Run a standalone beacon-paired bilateral Proof-of-Pad (PoP) audit
   hw-entropy                            Probe hardware QRNG (/dev/hwrng, VRNM_QRNG_DEVICE) + NIST SP 800-90B health test
 
@@ -185,8 +189,9 @@ LEGACY / ONLINE WALLET & DEMO COMMANDS:
   bench | demo | v1-demo | v2-demo | circuits-demo | help
 
 ENVIRONMENT:
-  VRNM_BIND         Default listen address (default: 0.0.0.0:8080)
-  VRNM_DATA_DIR     Crash-safe on-disk persistence directory for `vrnm testnet`
+  VRNM_BIND         Default listen address (default: 127.0.0.1:8080)
+  VRNM_DATA_DIR     Crash-safe on-disk persistence directory for `vrnm testnet` / `vrnm node`
+  VRNM_GUI_DIR      Optional path to vernam-wallet GUI source directory for `install-gui`
   VRNM_P2P_SEAL_KEY Private 254-bit Carter-Wegman block-sealing key (`<r_hex>:<s_hex>`) for `vrnm node`
   VRNM_QRNG_DEVICE  Hardware QRNG device path (e.g. /dev/hwrng, /dev/TrueRNG)
   VRNM_NODE         Default RPC/seed node URL for wallet commands (default: http://127.0.0.1:8080)
@@ -669,9 +674,20 @@ fn cmd_security_check() -> Result<(), String> {
         .audit_proposed_block(&bad_hdr, &[bad_mint], &pub_tx_v)
         .expect_err("over-mint must produce StateFraudProof");
     assert_eq!(state_fp.kind, FraudProofKind::SupplyInflation);
-    let witness = encode_state_fraud_witness(&state_fp);
+    let tip = state_eng.tip_header();
+    let mut parent_for_bridge = parent_hdr;
+    parent_for_bridge.height = tip.height;
+    parent_for_bridge.tx_root = tip.tx_root;
+    parent_for_bridge.state_root = tip.state_root;
+    parent_for_bridge.nullifier_root = tip.nullifier_root;
+    parent_for_bridge.total_minted = tip.supply.total_minted;
+    parent_for_bridge.total_burned = tip.supply.total_burned;
+    parent_for_bridge.circulating_supply = tip.supply.circulating_supply;
     let mut bad_block_hdr = hdr_a.clone();
-    bad_block_hdr.tx_root = bridged_fraud_tx_root(&witness);
+    bad_block_hdr.prev_header_hash = parent_for_bridge.header_hash();
+    bad_block_hdr.tx_root = bad_hdr.tx_root;
+    bad_block_hdr.state_root = bad_hdr.state_root;
+    bad_block_hdr.nullifier_root = bad_hdr.nullifier_root;
     bad_block_hdr.total_minted = MAX_SUPPLY + 1;
     bad_block_hdr.circulating_supply = MAX_SUPPLY + 1;
     let qc_msg = bad_block_hdr.vote_sign_bytes(VotePhase::Commit);
@@ -680,7 +696,7 @@ fn cmd_security_check() -> Result<(), String> {
     let bridged = bridge_state_fraud_to_safety_fraud(
         &state_fp,
         &pub_tx_v,
-        parent_hdr,
+        parent_for_bridge,
         bad_block_hdr.clone(),
         QuorumCertificate {
             height: 1,
@@ -1158,8 +1174,12 @@ fn cmd_node(args: &[String]) -> Result<(), String> {
     };
     let bind_addr = get_flag(args, "--bind")
         .or_else(|| env::var("VRNM_BIND").ok().filter(|s| !s.is_empty()))
-        .unwrap_or_else(|| "0.0.0.0:8080".to_string());
+        .unwrap_or_else(|| "127.0.0.1:8080".to_string());
     let advertise_addr = get_flag(args, "--advertise").unwrap_or_else(|| bind_addr.clone());
+    let hardened = has_flag(args, "--hardened");
+    let data_dir = get_flag(args, "--data-dir")
+        .or_else(|| env::var("VRNM_DATA_DIR").ok().filter(|s| !s.is_empty()))
+        .map(PathBuf::from);
     let mut seeds = Vec::new();
     for raw in get_all_flags(args, "--seed") {
         for part in raw.split(',') {
@@ -1190,16 +1210,28 @@ fn cmd_node(args: &[String]) -> Result<(), String> {
         gossip_interval_ms,
         cluster_seal_key,
     };
-    let node = P2pNode::bind(cfg).map_err(|e| format!("failed to bind P2P node: {e}"))?;
+    let node = if hardened {
+        P2pNode::bind_hardened(cfg)
+    } else {
+        P2pNode::bind(cfg)
+    }
+    .map_err(|e| format!("failed to bind P2P node: {e}"))?;
+    if let Some(dir) = data_dir {
+        node.enable_persistence(dir)
+            .map_err(|e| format!("failed to enable P2P persistence: {e}"))?;
+    }
     println!("========================================================================");
-    println!("  VERNAM (VRNM) v3.0 DECENTRALIZED P2P VALIDATOR NODE RUNNING");
+    println!(
+        "  VERNAM (VRNM) v4.1 DECENTRALIZED P2P VALIDATOR NODE RUNNING{}",
+        if hardened { " [HARDENED]" } else { "" }
+    );
     println!("  Node ID         : {node_id}");
     println!("  Listen Address  : http://{}/", node.local_addr());
     println!("  Advertised Addr : {}", node.advertise_addr());
     println!(
         "  Bootstrap Seeds : {}",
         if seeds.is_empty() {
-            "(none — acting as seed node)".to_string()
+            "(none - acting as seed node)".to_string()
         } else {
             seeds.join(", ")
         }
@@ -1389,7 +1421,11 @@ fn format_pop_commit_json(commit: &PopCommitment) -> String {
     )
 }
 
-fn format_pop_submit_json(proof: &PopProof, receipt: &BilateralDeliveryReceipt) -> String {
+fn format_pop_submit_json(
+    proof: &PopProof,
+    receipt: &BilateralDeliveryReceipt,
+    payout_opt: Option<(&str, u64)>,
+) -> String {
     let mut samples_json = String::from("[");
     for (i, (_, sample)) in proof.audited_pad_samples.iter().enumerate() {
         if i > 0 {
@@ -1409,6 +1445,13 @@ fn format_pop_submit_json(proof: &PopProof, receipt: &BilateralDeliveryReceipt) 
         digests_json.push_str(&format!("\"0x{:032x}\"", d));
     }
     digests_json.push(']');
+
+    let payout_extra = match payout_opt {
+        Some((addr, nonce)) => {
+            format!(",\"payout_address\":\"{addr}\",\"difficulty_nonce\":{nonce}")
+        }
+        None => String::new(),
+    };
 
     format!(
         concat!(
@@ -1431,7 +1474,7 @@ fn format_pop_submit_json(proof: &PopProof, receipt: &BilateralDeliveryReceipt) 
             "\"y1_bits\":{},",
             "\"counterparty_id\":{},",
             "\"pages_commitment_digest\":\"0x{:032x}\",",
-            "\"counterparty_mac\":\"{}\"",
+            "\"counterparty_mac\":\"{}\"{}",
             "}}"
         ),
         proof.validator_id,
@@ -1453,21 +1496,93 @@ fn format_pop_submit_json(proof: &PopProof, receipt: &BilateralDeliveryReceipt) 
         receipt.counterparty_id,
         receipt.pages_commitment_digest,
         hex_encode_bytes(&receipt.counterparty_mac),
+        payout_extra,
     )
+}
+
+/// Grind a valid LWMA-1 `difficulty_nonce` across `cores` OS threads using `sha3_256`.
+/// Returns `(winning_nonce, total_hashes_tried, grind_secs)`.
+fn grind_difficulty_multithreaded(
+    challenge_r: u128,
+    pad_commitment: [u8; 16],
+    payout_addr: &str,
+    difficulty: u64,
+    cores: usize,
+) -> (u64, u64, f64) {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    let t0 = Instant::now();
+    let workers = cores.max(1);
+    let found = AtomicBool::new(false);
+    let winner = AtomicU64::new(0);
+    let total_hashes = AtomicU64::new(0);
+
+    std::thread::scope(|s| {
+        for tid in 0..workers {
+            let found_ref = &found;
+            let winner_ref = &winner;
+            let hashes_ref = &total_hashes;
+            s.spawn(move || {
+                let mut nonce = tid as u64;
+                let step = workers as u64;
+                let mut local_count = 0u64;
+                while !found_ref.load(Ordering::Relaxed) {
+                    local_count += 1;
+                    if vernam_rs::pop_mining::verify_pop_difficulty(
+                        challenge_r,
+                        &pad_commitment,
+                        payout_addr,
+                        nonce,
+                        difficulty,
+                    ) {
+                        if !found_ref.swap(true, Ordering::AcqRel) {
+                            winner_ref.store(nonce, Ordering::Release);
+                        }
+                        break;
+                    }
+                    nonce = nonce.wrapping_add(step);
+                    if (local_count & 0x3FF) == 0 {
+                        hashes_ref.fetch_add(1024, Ordering::Relaxed);
+                        local_count = 0;
+                    }
+                }
+                if local_count > 0 {
+                    hashes_ref.fetch_add(local_count, Ordering::Relaxed);
+                }
+            });
+        }
+    });
+
+    (
+        winner.load(Ordering::Acquire),
+        total_hashes.load(Ordering::Relaxed).max(1),
+        t0.elapsed().as_secs_f64().max(1e-6),
+    )
+}
+
+struct RemotePopRoundResult {
+    qber: f64,
+    json: String,
+    network_difficulty: u64,
+    hashes_tried: u64,
+    hashrate_hps: f64,
+    payout_vern: u64,
 }
 
 /// Execute a real interactive remote Proof-of-Pad round against a Vernam testnet node:
 /// 1. Mine fresh OTP pages + Beaver triples locally (`PopMiner::mine_pad_batch`).
-/// 2. Pre-commit page digests to `POST /pop/commit`.
-/// 3. Receive server's threshold-beacon-derived `PopChallenge`, Sattolo counterparty, and `PeerReceiptKey`.
+/// 2. Pre-commit page digests to `POST /pop/commit` and read `network_difficulty`.
+/// 3. Grind LWMA-1 `difficulty_nonce` across `cores` threads when `payout_address` is set.
 /// 4. Open ONLY the challenged slots + sacrificed Beaver triple and co-sign the bilateral receipt.
-/// 5. Submit the proof to `POST /pop/submit` for real server-side verification & epoch settlement.
+/// 5. Submit the proof to `POST /pop/submit` for real server-side verification & payout!
 fn submit_remote_pop_round(
     rpc: &WalletRpcClient,
     validator_id: u64,
     pages: usize,
     triples: usize,
-) -> Result<(f64, String), String> {
+    cores: usize,
+    payout_address: Option<&str>,
+) -> Result<RemotePopRoundResult, String> {
     let mut batch = PopMiner::mine_pad_batch(validator_id, pages, triples)
         .map_err(|e| format!("local PoP mine failed: {e}"))?;
     let qber = batch.qkd_telemetry.qber;
@@ -1484,6 +1599,7 @@ fn submit_remote_pop_round(
         .ok_or_else(|| format!("missing 'epoch' in /pop/commit response: {commit_resp}"))?;
     let expected_counterparty = parse_json_u64(&commit_resp, "expected_counterparty")
         .ok_or_else(|| "missing 'expected_counterparty' in /pop/commit response".to_string())?;
+    let network_difficulty = parse_json_u64(&commit_resp, "network_difficulty").unwrap_or(1);
     let challenge_r = parse_json_str(&commit_resp, "challenge_r")
         .and_then(|s| parse_hex_u128(&s))
         .ok_or_else(|| "missing/invalid 'challenge_r'".to_string())?;
@@ -1533,11 +1649,35 @@ fn submit_remote_pop_round(
         &peer_key,
     );
     let proof = PopMiner::answer_challenge(&mut batch, &challenge).with_liveness(1, 1);
-    let submit_body = format_pop_submit_json(&proof, &peer_receipt);
+
+    let (payout_payload, hashes_tried, hashrate_hps) = if let Some(addr) = payout_address {
+        let (nonce, tried, secs) = grind_difficulty_multithreaded(
+            challenge.challenge_r,
+            commit.batch_commitment,
+            addr,
+            network_difficulty,
+            cores,
+        );
+        (Some((addr, nonce)), tried, tried as f64 / secs)
+    } else {
+        (None, 0, 0.0)
+    };
+
+    let submit_body = format_pop_submit_json(&proof, &peer_receipt, payout_payload);
     let submit_resp = rpc
         .pop_submit(&submit_body)
         .map_err(|e| format!("POST /pop/submit failed: {e}"))?;
-    Ok((qber, submit_resp))
+    let updated_diff =
+        parse_json_u64(&submit_resp, "network_difficulty").unwrap_or(network_difficulty);
+    let payout_vern = parse_json_u64(&submit_resp, "payout_vern").unwrap_or(0);
+    Ok(RemotePopRoundResult {
+        qber,
+        json: submit_resp,
+        network_difficulty: updated_diff,
+        hashes_tried,
+        hashrate_hps,
+        payout_vern,
+    })
 }
 
 fn cmd_miner(args: &[String]) -> Result<(), String> {
@@ -1568,30 +1708,66 @@ fn cmd_miner(args: &[String]) -> Result<(), String> {
         Some(s) => s.parse::<u64>().map_err(|_| "invalid --interval <u64>")?,
         None => 15,
     };
+    let payout_address: Option<String> = match get_flag(args, "--payout") {
+        Some(raw) => {
+            let trimmed = raw.trim().to_string();
+            VernamAddress::from_bech32m(&trimmed).map_err(|e| {
+                format!("invalid --payout Bech32m address '{trimmed}' (expected vrnm1... or tvrnm1...): {e}")
+            })?;
+            Some(trimmed)
+        }
+        None => None,
+    };
     let node_url = resolve_node_url(args, None);
     let rpc = WalletRpcClient::new(&node_url).map_err(|e| format!("rpc: {e}"))?;
 
     println!("========================================================================");
-    println!("  VERNAM (VRNM) v3.0 INTERACTIVE PROOF-OF-PAD (PoP) ENTROPY MINER");
+    println!("  VERNAM (VRNM) v4.1 INTERACTIVE PROOF-OF-PAD (PoP) ENTROPY MINER");
     println!("  Validator ID : V{validator_id} | Worker Cores : {cores}");
     println!("  Target Node  : {node_url} (POST /pop/commit -> POST /pop/submit)");
-    println!("  Batch Size   : {pages} OTP pages ({} B) + {triples} Beaver triples / round", pages * FRAME_BYTES);
+    if let Some(ref addr) = payout_address {
+        println!("  Payout Addr  : {addr} (Bech32m verified)");
+    }
+    println!(
+        "  Batch Size   : {pages} OTP pages ({} B) + {triples} Beaver triples / round",
+        pages * FRAME_BYTES
+    );
     println!("========================================================================");
 
     let mut round: usize = 0;
     loop {
         round += 1;
         let t0 = Instant::now();
-        let res = submit_remote_pop_round(&rpc, validator_id, pages, triples);
+        let res = submit_remote_pop_round(
+            &rpc,
+            validator_id,
+            pages,
+            triples,
+            cores,
+            payout_address.as_deref(),
+        );
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1_000.0;
         let pads_per_sec = pages as f64 / (elapsed_ms / 1_000.0).max(1e-6);
 
         match res {
-            Ok((qber, json)) => {
-                println!(
-                    "[Round #{round}] Real PoP commit->challenge->submit OK ({elapsed_ms:.1} ms, {pads_per_sec:.0} pads/s, QBER={:.2}%) -> {json}",
-                    qber * 100.0,
-                );
+            Ok(out) => {
+                if let Some(ref addr) = payout_address {
+                    let vrnm_paid = out.payout_vern as f64 / VERN_PER_VRNM as f64;
+                    println!(
+                        "[Round #{round}] PoP OK ({elapsed_ms:.1} ms, {pads_per_sec:.0} pads/s, {:.0} H/s, hashes={}, diff={}, QBER={:.2}%) | Paid {vrnm_paid:.8} VRNM -> {addr}",
+                        out.hashrate_hps,
+                        out.hashes_tried,
+                        out.network_difficulty,
+                        out.qber * 100.0,
+                    );
+                } else {
+                    println!(
+                        "[Round #{round}] Real PoP commit->challenge->submit OK ({elapsed_ms:.1} ms, {pads_per_sec:.0} pads/s, diff={}, QBER={:.2}%) -> {}",
+                        out.network_difficulty,
+                        out.qber * 100.0,
+                        out.json,
+                    );
+                }
             }
             Err(e) => {
                 println!("[Round #{round}] Remote PoP round failed ({elapsed_ms:.1} ms): {e}");
@@ -1603,6 +1779,66 @@ fn cmd_miner(args: &[String]) -> Result<(), String> {
         }
         std::thread::sleep(std::time::Duration::from_secs(interval_secs));
     }
+    Ok(())
+}
+
+fn cmd_install_gui(args: &[String]) -> Result<(), String> {
+    let want_system = has_flag(args, "--system");
+    let script_name = if want_system { "install" } else { "install-local" };
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(explicit) = get_flag(args, "--gui-dir") {
+        candidates.push(PathBuf::from(explicit));
+    }
+    if let Ok(env_dir) = env::var("VRNM_GUI_DIR")
+        && !env_dir.trim().is_empty()
+    {
+        candidates.push(PathBuf::from(env_dir));
+    }
+    if let Ok(cwd) = env::current_dir() {
+        candidates.push(cwd.join("gui"));
+        candidates.push(cwd.join("vernam-wallet"));
+        if let Some(parent) = cwd.parent() {
+            candidates.push(parent.join("vernam-wallet"));
+            candidates.push(parent.join("Work").join("vernam-wallet"));
+        }
+    }
+    if let Ok(home) = env::var("HOME") {
+        let h = PathBuf::from(home);
+        candidates.push(h.join("Work").join("vernam-wallet"));
+        candidates.push(h.join("vernam-wallet"));
+    }
+
+    let gui_dir = candidates
+        .into_iter()
+        .find(|d| d.join("bin").join(script_name).is_file())
+        .ok_or_else(|| {
+            format!(
+                "Vernam Wallet GUI source directory not found (expected bin/{script_name}). Pass --gui-dir <path> or set VRNM_GUI_DIR."
+            )
+        })?;
+
+    let script_path = gui_dir.join("bin").join(script_name);
+    let current_exe = env::current_exe()
+        .map_err(|e| format!("failed to resolve current vernam-rs binary path: {e}"))?;
+
+    println!("Installing Vernam Wallet GUI from {} ...", gui_dir.display());
+    println!("  Backend binary : {}", current_exe.display());
+    println!("  Installer      : {}", script_path.display());
+
+    let status = process::Command::new("sh")
+        .arg(&script_path)
+        .env("VERNAM_RS_BIN", &current_exe)
+        .status()
+        .map_err(|e| format!("failed to launch {}: {e}", script_path.display()))?;
+
+    if !status.success() {
+        return Err(format!(
+            "GUI installer exited with status {} (verify Qt6 / qmake6 is installed)",
+            status
+        ));
+    }
+    println!("Vernam Wallet GUI installed cleanly.");
     Ok(())
 }
 
@@ -1677,20 +1913,31 @@ fn cmd_testnet(args: &[String]) -> Result<(), String> {
     if let Some(data_dir) = get_flag(args, "--data-dir") {
         cfg.data_dir = Some(PathBuf::from(data_dir));
     }
+    let hardened = has_flag(args, "--hardened");
     let server = TestnetServer::bind(cfg.clone())
         .map_err(|e| format!("failed to bind testnet server on {}: {e}", cfg.bind_addr))?;
+    if hardened {
+        server
+            .state()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .enable_hardened_mode();
+    }
     let addr = server
         .local_addr()
         .map_err(|e| format!("local_addr error: {e}"))?;
     println!("========================================================================");
-    println!("  VERNAM (VRNM) v3.0 LIVE TESTNET NODE RUNNING");
+    println!(
+        "  VERNAM (VRNM) v4.1 LIVE TESTNET NODE RUNNING{}",
+        if hardened { " [HARDENED]" } else { "" }
+    );
     println!("  Web Explorer & Faucet : http://{addr}/");
     println!(
         "  Crash-Safe Storage    : {}",
         cfg.data_dir
             .as_ref()
             .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "(in-memory — pass --data-dir or VRNM_DATA_DIR to persist)".to_string())
+            .unwrap_or_else(|| "(in-memory - pass --data-dir or VRNM_DATA_DIR to persist)".to_string())
     );
     println!("  Health Check          : http://{addr}/health");
     println!("  JSON Telemetry        : http://{addr}/status");
@@ -1705,6 +1952,7 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
     let rest = if args.len() > 1 { &args[1..] } else { &[] };
 
     match sub {
+        "install-gui" => cmd_install_gui(rest),
         "keygen" => {
             // Bitcoin-simple default: ZERO mode flags and ZERO network required!
             let name = get_flag(rest, "--name").unwrap_or_else(|| "default".to_string());
@@ -1714,6 +1962,13 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
             } else {
                 wallet_base_dir().join(valid_name)
             };
+            // M-03: Fail closed if an OTS keystore already exists unless --force is explicitly passed!
+            if dir.join("ots_keystore.bin").exists() && !has_flag(rest, "--force") {
+                return Err(format!(
+                    "wallet keystore already exists at {} (pass --force to overwrite)",
+                    dir.join("ots_keystore.bin").display()
+                ));
+            }
             let network = parse_network_flag(rest)?;
             let height: u8 = match get_flag(rest, "--height") {
                 Some(s) => s.parse::<u8>().map_err(|_| "invalid --height <u8>")?,
@@ -1773,7 +2028,7 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
                 println!("  OTS Capacity     : {} one-time signatures (height={height})", 1u64 << height);
                 println!("  Cold Directory   : {}", dir.display());
                 println!("  Watch-Only File  : {} (safe to copy to online machine)", watch_path.display());
-                println!("  Next Step        : Share your address to receive funds immediately — zero registration needed!");
+                println!("  Next Step        : Share your address to receive funds immediately - zero registration needed!");
                 println!("========================================================================");
             }
             Ok(())
@@ -1829,14 +2084,20 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
             let min_unused_leaf: u32 = if let Some(s) = get_flag(rest, "--min-leaf") {
                 s.parse::<u32>().map_err(|_| "invalid --min-leaf <u32>")?
             } else {
-                // Best-effort online sync of min_unused_leaf when --node is reachable; 0 offline.
+                // H-08: Validate fetched min_unused_leaf via u32::try_from + tree capacity guard!
                 let node_url = get_flag(rest, "--node").unwrap_or_else(|| watch.node_url.clone());
-                let fetched = WalletRpcClient::new(&node_url)
+                let fetched_opt = WalletRpcClient::new(&node_url)
                     .ok()
                     .and_then(|rpc| rpc.get_account_state(&watch.address, watch.network).ok())
-                    .and_then(|json| parse_json_u64(&json, "min_unused_leaf"))
-                    .unwrap_or(0);
-                fetched as u32
+                    .and_then(|json| parse_json_u64(&json, "min_unused_leaf"));
+                match fetched_opt {
+                    Some(v) => u32::try_from(v).map_err(|_| {
+                        format!(
+                            "untrusted node returned out-of-range min_unused_leaf ({v} > u32::MAX); refusing to truncate"
+                        )
+                    })?,
+                    None => 0,
+                }
             };
             let out_path = get_flag(rest, "--out").unwrap_or_else(|| "unsigned_tx.json".to_string());
             let note = get_flag(rest, "--note");
@@ -2108,11 +2369,18 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
                     .map_err(|e| format!("open OTS wallet: {e}"))?;
                 let node_url = resolve_node_url(rest, None);
                 let rpc = WalletRpcClient::new(&node_url).map_err(|e| format!("rpc: {e}"))?;
-                let min_leaf = rpc
+                let min_leaf = match rpc
                     .get_account_state(&ks.address(), ks.network())
                     .ok()
                     .and_then(|j| parse_json_u64(&j, "min_unused_leaf"))
-                    .map(|v| v as u32);
+                {
+                    Some(v) => Some(u32::try_from(v).map_err(|_| {
+                        format!(
+                            "untrusted node returned out-of-range min_unused_leaf ({v}); refusing to brick wallet"
+                        )
+                    })?),
+                    None => None,
+                };
                 let unsigned = UnsignedTx::express(
                     ks.network(),
                     ks.address(),
@@ -2236,11 +2504,18 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
                 let payload_hash = h.finalize();
                 let node_url = resolve_node_url(rest, None);
                 let rpc = WalletRpcClient::new(&node_url).map_err(|e| format!("rpc: {e}"))?;
-                let min_leaf = rpc
+                let min_leaf = match rpc
                     .get_account_state(&ks.address(), ks.network())
                     .ok()
                     .and_then(|j| parse_json_u64(&j, "min_unused_leaf"))
-                    .map(|v| v as u32);
+                {
+                    Some(v) => Some(u32::try_from(v).map_err(|_| {
+                        format!(
+                            "untrusted node returned out-of-range min_unused_leaf ({v}); refusing to brick wallet"
+                        )
+                    })?),
+                    None => None,
+                };
                 let unsigned = UnsignedTx::shielded(
                     ks.network(),
                     ks.address(),
@@ -2368,14 +2643,31 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
                 Some(s) => s.parse::<usize>().map_err(|_| "invalid --triples <usize>")?,
                 None => 8,
             };
+            let payout_address: Option<String> = match get_flag(rest, "--payout") {
+                Some(raw) => {
+                    let trimmed = raw.trim().to_string();
+                    VernamAddress::from_bech32m(&trimmed)
+                        .map_err(|e| format!("invalid --payout Bech32m address '{trimmed}': {e}"))?;
+                    Some(trimmed)
+                }
+                None => None,
+            };
             let node_url = resolve_node_url(rest, None);
             let rpc = WalletRpcClient::new(&node_url).map_err(|e| format!("rpc: {e}"))?;
-            let (qber, resp) = submit_remote_pop_round(&rpc, validator_id, pages, triples)?;
+            let out = submit_remote_pop_round(
+                &rpc,
+                validator_id,
+                pages,
+                triples,
+                1,
+                payout_address.as_deref(),
+            )?;
             println!(
-                "Verified Remote Proof-of-Pad (PoP) Epoch Mined @ {node_url} (V{validator_id}, QBER={:.2}%):",
-                qber * 100.0
+                "Verified Remote Proof-of-Pad (PoP) Epoch Mined @ {node_url} (V{validator_id}, diff={}, QBER={:.2}%):",
+                out.network_difficulty,
+                out.qber * 100.0
             );
-            println!("{resp}");
+            println!("{}", out.json);
             Ok(())
         }
         "refresh-epoch" => {
@@ -3122,6 +3414,7 @@ fn main() {
         "node" => cmd_node(rest),
         "pop-mine" => cmd_pop_mine(),
         "miner" => cmd_miner(rest),
+        "install-gui" => cmd_install_gui(rest),
         "hw-entropy" => cmd_hw_entropy(),
         "wallet" => cmd_wallet(rest),
         "help" | "-h" | "--help" => {
