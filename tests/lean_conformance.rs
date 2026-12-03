@@ -2120,22 +2120,35 @@ fn verify_sovereign_modular_vectors(vectors: &[JsonVal]) -> usize {
             "f02_f05_turnstile_pruning_and_drain" => {
                 let asset = [1u8; 32];
                 let mut t = SubnetAssetTurnstile::<4, 2>::new_with_retention(7, asset, 60, 600);
-                let nf = |seq: u64| TeleportNullifier::derive(1, 7, &asset, seq, &[0x11u8; 32], 1);
+                let nf = |seq: u64, ts: u64| {
+                    TeleportNullifier::derive_timestamped(1, 7, &asset, seq, &[0x11u8; 32], 1, ts)
+                };
+                let nf_ref = |seq: u64, ts: u64| {
+                    TeleportNullifier::derive_refund_timestamped(
+                        1,
+                        7,
+                        &asset,
+                        seq,
+                        &[0x11u8; 32],
+                        1,
+                        ts,
+                    )
+                };
                 t.deposit(1_000).unwrap();
-                t.initiate_exit(nf(101), 1, 1_000).unwrap();
+                t.initiate_exit(nf(101, 1_000), 1, 1_000).unwrap();
                 assert_eq!(
-                    t.finalize_exit(nf(101), 1_059).is_err(),
+                    t.finalize_exit(nf(101, 1_000), 1_059).is_err(),
                     vec.get("premature_rejected").as_bool()
                 );
-                t.finalize_exit(nf(101), 1_060).unwrap();
-                t.initiate_exit(nf(102), 1, 1_000).unwrap();
-                t.finalize_exit(nf(102), 1_060).unwrap();
+                t.finalize_exit(nf(101, 1_000), 1_060).unwrap();
+                t.initiate_exit(nf(102, 1_000), 1, 1_000).unwrap();
+                t.finalize_exit(nf(102, 1_000), 1_060).unwrap();
                 assert_eq!(
                     t.deposit(100) == Err(MultiAssetTurnstileError::NullifierTableFull),
                     vec.get("full_deposit_rejected").as_bool()
                 );
                 assert_eq!(
-                    t.initiate_exit(nf(103), 10, 1_100)
+                    t.initiate_exit(nf(103, 1_100), 10, 1_100)
                         == Err(MultiAssetTurnstileError::NullifierTableFull),
                     vec.get("full_init_rejected").as_bool()
                 );
@@ -2151,8 +2164,16 @@ fn verify_sovereign_modular_vectors(vectors: &[JsonVal]) -> usize {
                 );
                 assert_eq!(t.min_accepted_secs(), vec.get("min_accepted_secs").as_u64());
                 assert_eq!(
-                    t.initiate_exit(nf(101), 1, 1_000).is_err(),
+                    t.initiate_exit(nf(101, 1_000), 1, 1_000).is_err(),
                     vec.get("stale_init_rejected").as_bool()
+                );
+                assert_eq!(
+                    t.initiate_exit(nf(101, 1_000), 1, 1_700).is_err(),
+                    vec.get("forged_replay_rejected").as_bool()
+                );
+                assert_eq!(
+                    t.record_refund(nf_ref(106, 500), 10, 500).is_err(),
+                    vec.get("stale_refund_rejected").as_bool()
                 );
                 t.freeze_subnet();
                 assert_eq!(t.status(), TurnstileStatus::DrainOnly);
@@ -2161,12 +2182,12 @@ fn verify_sovereign_modular_vectors(vectors: &[JsonVal]) -> usize {
                     vec.get("frozen_deposit_rejected").as_bool()
                 );
                 assert_eq!(
-                    t.initiate_exit(nf(104), 10, 1_700)
+                    t.initiate_exit(nf(104, 1_700), 10, 1_700)
                         == Err(MultiAssetTurnstileError::SubnetFrozen(7)),
                     vec.get("frozen_init_rejected").as_bool()
                 );
                 assert_eq!(
-                    t.record_refund(nf(105), 400).is_ok(),
+                    t.record_refund(nf_ref(105, 1_700), 400, 1_700).is_ok(),
                     vec.get("drain_refund_ok").as_bool()
                 );
                 assert_eq!(

@@ -24,11 +24,20 @@ Verified by `formal/scripts/verify_axioms.sh` to confirm:
 #print axioms VernamKernel.Field127.add_mod_exact
 #print axioms VernamKernel.Field127.sub_mod_exact
 #print axioms VernamKernel.Field127.mul_mod_no_overflow_and_exact
+#print axioms VernamKernel.Field127.toLimbs_val_and_bounded
 #print axioms VernamKernel.Field127.ifma_fma_weak_exact
 #print axioms VernamKernel.Field127.ifma_canonicalize_exact
 #print axioms VernamKernel.Field127.ifma_mul_model_exact
 #print axioms VernamKernel.Field127.ifma_52_52_23_mul_exact
+#print axioms VernamKernel.Field127.powModAux_eq
+#print axioms VernamKernel.Field127.prime_dvd_mul
+#print axioms VernamKernel.Field127.prime_dvd_pow
+#print axioms VernamKernel.Field127.prime_dvd_prodPow
+#print axioms VernamKernel.Field127.exists_prime_factor
 #print axioms VernamKernel.Field127.pratt_primality_and_fermat
+#print axioms VernamKernel.Field127.checkPrattFactors_sound
+#print axioms VernamKernel.Field127.pratt_from_cert
+#print axioms VernamKernel.Field127.prime_2
 #print axioms VernamKernel.Field127.m127_pratt_and_fermat
 #print axioms VernamKernel.Field127.m127_is_prime
 #print axioms VernamKernel.Field127.m127_fermat
@@ -37,6 +46,12 @@ Verified by `formal/scripts/verify_axioms.sh` to confirm:
 #print axioms VernamKernel.Field127.mul_mod_eq_zero_iff
 
 -- SupplyTurnstile + Ironwood Draining Map + SPDZ Sum Audit
+#print axioms VernamKernel.SupplyTurnstile.q60Mul_mono_left
+#print axioms VernamKernel.SupplyTurnstile.q60Mul_le_left
+#print axioms VernamKernel.SupplyTurnstile.max_cumulative_supply_monotone
+#print axioms VernamKernel.SupplyTurnstile.smoothDecayFactorQ60_le_scale
+#print axioms VernamKernel.SupplyTurnstile.smoothDecayFactorQ60_antitone_step
+#print axioms VernamKernel.SupplyTurnstile.smoothEpochReward_antitone_step
 #print axioms VernamKernel.SupplyTurnstile.smooth_decay_monotone_and_floored
 #print axioms VernamKernel.SupplyTurnstile.fee_burn_exact_conservation
 #print axioms VernamKernel.SupplyTurnstile.genesis_valid
@@ -45,6 +60,11 @@ Verified by `formal/scripts/verify_axioms.sh` to confirm:
 #print axioms VernamKernel.SupplyTurnstile.drain_only_zero_escape_inflation
 #print axioms VernamKernel.SupplyTurnstile.spdz_sum_audit_soundness
 #print axioms VernamKernel.SupplyTurnstile.next_pool_id_nonzero_preserved
+#print axioms VernamKernel.SupplyTurnstile.uniqueKeys_of_bool
+#print axioms VernamKernel.SupplyTurnstile.assocGet_le_assocSum
+#print axioms VernamKernel.SupplyTurnstile.assocSet_preserves_uniqueKeys
+#print axioms VernamKernel.SupplyTurnstile.assocGet_assocSet_ne
+#print axioms VernamKernel.SupplyTurnstile.assocSum_assocSet_exact
 #print axioms VernamKernel.SupplyTurnstile.bonded_custody_conservation
 #print axioms VernamKernel.SupplyTurnstile.skipped_epoch_mint_never_bricks
 
@@ -68,6 +88,7 @@ Verified by `formal/scripts/verify_axioms.sh` to confirm:
 #print axioms VernamKernel.BftBgw.f1_byzantine_boot_ack_cannot_poison_tip
 #print axioms VernamKernel.BftBgw.boot_quorum_prevents_stale_tip_unlock
 #print axioms VernamKernel.BftBgw.complete_boot_sync_rejects_local_ahead_of_quorum
+#print axioms VernamKernel.BftBgw.evalPoly_at_zero
 #print axioms VernamKernel.BftBgw.pss_refresh_preserves_secret
 #print axioms VernamKernel.BftBgw.bgw_unique_decoding_and_pss
 

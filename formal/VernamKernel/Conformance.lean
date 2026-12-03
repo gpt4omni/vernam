@@ -426,30 +426,38 @@ def genSovereignModularVectors : List String :=
   let pausedRej := (stepMultiAsset l4 (.transfer 1 10 20 100)).isNone
   let l5 := (stepMultiAsset l4 (.setPaused 1 false)).getD l4
   let unpausedOk := (stepMultiAsset l5 (.transfer 1 10 20 100)).isSome
-  -- 3. F-02 & F-05: Watermark pruning + DrainOnly recovery
+  -- 3. F-02 & F-05 & SLICE-A-01: Watermark pruning + cross-prune replay immunity + DrainOnly recovery
+  let nf101 : TeleportNullifier := { payloadId := 101, issuedSecs := 1000 }
+  let nf102 : TeleportNullifier := { payloadId := 102, issuedSecs := 1000 }
+  let nf103 : TeleportNullifier := { payloadId := 103, issuedSecs := 1100 }
+  let nf104 : TeleportNullifier := { payloadId := 104, issuedSecs := 1700 }
+  let nf105 : TeleportNullifier := { payloadId := 105, issuedSecs := 1700 }
+  let nf106 : TeleportNullifier := { payloadId := 106, issuedSecs := 500 }
   let t0 : SubnetAssetTurnstile :=
     { subnetId := 7, assetId := 1, escrowedBalance := 0, grossDeposited := 0,
       grossWithdrawn := 0, cumRefunded := 0, maturitySecs := 60, retentionSecs := 600,
       minAcceptedSecs := 0, maxNullifiers := 2, status := .active,
       pendingExits := [], spentNullifiers := [], exitSeqWindow := OtsWindow.empty }
   let t1 := (t0.deposit 1000).getD t0
-  let t2 := (t1.initiateExit 101 1 1000).getD t1
-  let prematureRej := (t2.finalizeExit 101 1059).isNone
-  let t3 := (t2.finalizeExit 101 1060).getD t2
-  let t4 := (t3.initiateExit 102 1 1000).getD t3
-  let t5 := (t4.finalizeExit 102 1060).getD t4
+  let t2 := (t1.initiateExit nf101 1 1000).getD t1
+  let prematureRej := (t2.finalizeExit nf101 1059).isNone
+  let t3 := (t2.finalizeExit nf101 1060).getD t2
+  let t4 := (t3.initiateExit nf102 1 1000).getD t3
+  let t5 := (t4.finalizeExit nf102 1060).getD t4
   let fullDepRej := (t5.deposit 100).isNone
-  let fullInitRej := (t5.initiateExit 103 10 1100).isNone
+  let fullInitRej := (t5.initiateExit nf103 10 1100).isNone
   let seqWhileFullOk := (t5.recordRefundSequenced 0 100).isSome
   let t6 := (t5.recordRefundSequenced 0 100).getD t5
   let t7 := t6.pruneExpiredNullifiers 1601
   let prunedEmpty := t7.spentNullifiers.isEmpty
-  let staleRej := (t7.initiateExit 101 1 1000).isNone
+  let staleRej := (t7.initiateExit nf101 1 1000).isNone
+  let forgedReplayRej := (t7.initiateExit nf101 1 1700).isNone
+  let staleRefundRej := (t7.recordRefund nf106 10 500).isNone
   let t8 := t7.freeze
   let frozenDepRej := (t8.deposit 10).isNone
-  let frozenInitRej := (t8.initiateExit 104 10 1700).isNone
-  let drainRefundOk := (t8.recordRefund 105 400).isSome
-  let t9 := (t8.recordRefund 105 400).getD t8
+  let frozenInitRej := (t8.initiateExit nf104 10 1700).isNone
+  let drainRefundOk := (t8.recordRefund nf105 400 1700).isSome
+  let t9 := (t8.recordRefund nf105 400 1700).getD t8
   let drainSeqOk := (t9.recordRefundSequenced 1 498).isSome
   let t10 := (t9.recordRefundSequenced 1 498).getD t9
   let drainOverdrawRej := (t10.recordRefundSequenced 2 1).isNone
@@ -484,6 +492,8 @@ def genSovereignModularVectors : List String :=
       "\"pruned_empty\":" ++ jsonBool prunedEmpty ++ "," ++
       "\"min_accepted_secs\":" ++ toString t7.minAcceptedSecs ++ "," ++
       "\"stale_init_rejected\":" ++ jsonBool staleRej ++ "," ++
+      "\"forged_replay_rejected\":" ++ jsonBool forgedReplayRej ++ "," ++
+      "\"stale_refund_rejected\":" ++ jsonBool staleRefundRej ++ "," ++
       "\"frozen_deposit_rejected\":" ++ jsonBool frozenDepRej ++ "," ++
       "\"frozen_init_rejected\":" ++ jsonBool frozenInitRej ++ "," ++
       "\"drain_refund_ok\":" ++ jsonBool drainRefundOk ++ "," ++

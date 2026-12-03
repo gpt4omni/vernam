@@ -519,22 +519,17 @@ impl DurableKernel {
             return Err(PersistError::CorruptManifest);
         }
         // Crash recovery window: MANIFEST.current advanced by 1 before MANIFEST.anchor rename.
-        if rec.seq > anchor_seq {
+        // SLICE-A-04: Validate step bound now, but DO NOT advance MANIFEST.anchor until AFTER
+        // all referenced payload files, SHA3-256 digests, header, ledger, aux state, and boot
+        // invariants are 100% verified!
+        let needs_anchor_advance = if rec.seq > anchor_seq {
             if rec.seq != anchor_seq.saturating_add(1) {
                 return Err(PersistError::CorruptManifest);
             }
-            Self::write_and_verify_anchor(
-                &dir,
-                chain_id,
-                &manifest_key,
-                rec.seq,
-                sha3_256(&manifest_bytes),
-            )?;
-        }
-
-        // HIGH-03: Remove any uncommitted orphan payload/temp files with seq > rec.seq left by
-        // a crash or transient I/O error before MANIFEST.current rename, preserving all k <= rec.seq.
-        cleanup_orphan_files_above_seq(&dir, rec.seq)?;
+            true
+        } else {
+            false
+        };
 
         let header =
             KernelStateHeader::from_verified_manifest_bytes(&rec.header_bytes, chain_id, rec.seq)
@@ -561,8 +556,9 @@ impl DurableKernel {
             slashed_accounts,
             spent_shield_nullifiers,
             bonded_balances,
+            sovereign,
         ) = decode_aux_state_bytes(&state_bytes).map_err(|_| PersistError::CorruptManifest)?;
-        let engine = KernelEngine::from_verified_boot_state(
+        let engine = KernelEngine::from_verified_boot_state_with_sovereign(
             header,
             ledger,
             turnstiles,
@@ -570,9 +566,26 @@ impl DurableKernel {
             slashed_accounts,
             spent_shield_nullifiers,
             bonded_balances,
+            sovereign,
             boot_nonce,
         )
         .map_err(|e| PersistError::Kernel(format!("{e:?}")))?;
+
+        // SLICE-A-04: All payload files, SHA3-256 digests, and boot invariants verified.
+        // Only now is it safe to advance MANIFEST.anchor and prune orphan files above rec.seq.
+        if needs_anchor_advance {
+            Self::write_and_verify_anchor(
+                &dir,
+                chain_id,
+                &manifest_key,
+                rec.seq,
+                sha3_256(&manifest_bytes),
+            )?;
+        }
+
+        // HIGH-03: Remove any uncommitted orphan payload/temp files with seq > rec.seq left by
+        // a crash or transient I/O error before MANIFEST.current rename, preserving all k <= rec.seq.
+        cleanup_orphan_files_above_seq(&dir, rec.seq)?;
 
         Ok(Self {
             engine,
@@ -626,6 +639,10 @@ impl DurableKernel {
                 sf.write_all(state)?;
                 sf.sync_all()?;
             }
+            // SLICE-A-04: Fsync parent directory AFTER syncing all newly created payload files
+            // and STRICTLY BEFORE atomic MANIFEST.current rename so POSIX directory entries
+            // for delta/hwm/state are durable before MANIFEST.current can reference them.
+            File::open(dir)?.sync_all()?;
             Ok((sha3_256(delta), sha3_256(hwm), sha3_256(state)))
         })();
 
@@ -1551,6 +1568,99 @@ mod tests {
         assert!(!dk2.is_io_halted());
 
         drop(dk2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_slice_a04_open_verifies_payloads_before_advancing_manifest_anchor() {
+        let dir = temp_dir("slice_a04_anchor_before_payload");
+        let (signers, pubkeys, comm_root) =
+            make_sorted_committee([[1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32]]);
+        let seed = [0x88u8; 32];
+
+        {
+            let mut dk = DurableKernel::open_or_genesis(
+                &dir,
+                1,
+                comm_root,
+                seed,
+                [0u8; 32],
+                &[([1u8; 32], 100_000)],
+            )
+            .unwrap();
+            let mut p1 = WaveProposal {
+                proposed_header_hash: [0u8; 32],
+                claimed_header_bytes: None,
+                new_height: 1,
+                new_view: 0,
+                slash_actions: &[],
+                unbond_txs: &[],
+                bond_txs: &[],
+                mint_epoch: None,
+                express_txs: &[],
+                create_and_fund_txs: &[],
+                fee_recipient: AccountId(0),
+                open_pools: &[],
+                shield_deposits: &[],
+                shield_withdrawals: &[],
+                spdz_solvency_anomalies: &[],
+                spdz_f1_rotations: &[],
+                pop_submission: None,
+                circuit_ops: None,
+                commit_checkpoint_mst: true,
+                epoch_barrier: None,
+            };
+            p1.proposed_header_hash = dk
+                .preview_candidate_header(&p1)
+                .unwrap()
+                .compute_header_hash();
+            let qc1 = sign_qc(1, 0, 1, 0, p1.proposed_header_hash, comm_root, &signers, &pubkeys, 0);
+
+            // Simulate crash AFTER MANIFEST.current rename (seq=1) and BEFORE MANIFEST.anchor advance (seq=0).
+            let anchor_blocker = dir.join("MANIFEST.anchor.tmp.1");
+            fs::create_dir(&anchor_blocker).unwrap();
+            assert!(matches!(dk.commit_wave(&p1, &qc1), Err(PersistError::Io(_))));
+            fs::remove_dir(&anchor_blocker).unwrap();
+        }
+
+        // Snapshot MANIFEST.anchor bytes at seq=0 and temporarily move state_1.bin aside
+        // (simulating missing/corrupt payload when MANIFEST.current=1, MANIFEST.anchor=0).
+        let anchor_before = fs::read(dir.join("MANIFEST.anchor")).unwrap();
+        let saved_state_1 = fs::read(dir.join("state_1.bin")).unwrap();
+        fs::remove_file(dir.join("state_1.bin")).unwrap();
+
+        // 1. Missing payload MUST fail open_existing AND MUST NOT advance MANIFEST.anchor!
+        assert!(matches!(
+            DurableKernel::open_existing(&dir, 1, seed, [0xB1u8; 32]),
+            Err(PersistError::Io(_))
+        ));
+        assert_eq!(
+            fs::read(dir.join("MANIFEST.anchor")).unwrap(),
+            anchor_before,
+            "SLICE-A-04: MANIFEST.anchor must NEVER advance when payload files are missing"
+        );
+
+        // 2. Corrupted payload digest MUST fail open_existing AND MUST NOT advance MANIFEST.anchor!
+        let mut corrupt_state_1 = saved_state_1.clone();
+        corrupt_state_1[0] ^= 0xFF;
+        fs::write(dir.join("state_1.bin"), &corrupt_state_1).unwrap();
+        assert!(matches!(
+            DurableKernel::open_existing(&dir, 1, seed, [0xB2u8; 32]),
+            Err(PersistError::PayloadDigestMismatch)
+        ));
+        assert_eq!(
+            fs::read(dir.join("MANIFEST.anchor")).unwrap(),
+            anchor_before,
+            "SLICE-A-04: MANIFEST.anchor must NEVER advance on PayloadDigestMismatch"
+        );
+
+        // 3. Restoring valid state_1.bin succeeds and advances MANIFEST.anchor to seq=1.
+        fs::write(dir.join("state_1.bin"), &saved_state_1).unwrap();
+        let dk_ok = DurableKernel::open_existing(&dir, 1, seed, [0xB3u8; 32]).unwrap();
+        assert_eq!(dk_ok.header().manifest_seq(), 1);
+        assert_ne!(fs::read(dir.join("MANIFEST.anchor")).unwrap(), anchor_before);
+
+        drop(dk_ok);
         let _ = fs::remove_dir_all(&dir);
     }
 }

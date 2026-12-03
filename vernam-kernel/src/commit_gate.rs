@@ -903,13 +903,15 @@ pub fn encode_aux_state_bytes_with_sovereign(
     out
 }
 
-/// Decoded kernel auxiliary state tuple from `state_<s>.bin`.
+/// Decoded kernel auxiliary state tuple from `state_<s>.bin` including the authenticated
+/// v6.0 [`SovereignKernelCommitment`] (`SLICE-A-06`).
 pub type DecodedAuxState = (
     TurnstileRegistry,
     BTreeSet<[u8; 32]>,
     BTreeSet<AccountId>,
     BTreeSet<[u8; 32]>,
     BTreeMap<AccountId, u64>,
+    SovereignKernelCommitment,
 );
 
 /// Strictly decode and re-verify persisted kernel auxiliary state (`state_<s>.bin`)
@@ -1087,7 +1089,7 @@ pub fn decode_aux_state_bytes(bytes: &[u8]) -> Result<DecodedAuxState, CommitGat
     let _ = bonded_sum;
     let mut sov_raw = [0u8; SovereignKernelCommitment::CANONICAL_BYTES];
     sov_raw.copy_from_slice(&bytes[off..off + SovereignKernelCommitment::CANONICAL_BYTES]);
-    let _sovereign = SovereignKernelCommitment::from_verified_bytes(&sov_raw)?;
+    let sovereign = SovereignKernelCommitment::from_verified_bytes(&sov_raw)?;
 
     Ok((
         turnstiles,
@@ -1095,6 +1097,7 @@ pub fn decode_aux_state_bytes(bytes: &[u8]) -> Result<DecodedAuxState, CommitGat
         slashed_accounts,
         spent_shield_nullifiers,
         bonded_balances,
+        sovereign,
     ))
 }
 
@@ -1307,6 +1310,34 @@ impl KernelEngine {
         bonded_balances: BTreeMap<AccountId, u64>,
         boot_nonce: [u8; 32],
     ) -> Result<Self, CommitGateError> {
+        Self::from_verified_boot_state_with_sovereign(
+            header,
+            ledger,
+            turnstiles,
+            pop_replay_nonces,
+            slashed_accounts,
+            spent_shield_nullifiers,
+            bonded_balances,
+            SovereignKernelCommitment::default_v6(),
+            boot_nonce,
+        )
+    }
+
+    /// Restore a kernel from verified persisted state including its authenticated v6.0
+    /// [`SovereignKernelCommitment`] (`SLICE-A-06`), restoring `sovereign_crypto_policy`
+    /// and strictly verifying sovereign registry roots against `header.aux_state_root`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_verified_boot_state_with_sovereign(
+        header: KernelStateHeader,
+        ledger: SealedShardLedger,
+        turnstiles: TurnstileRegistry,
+        pop_replay_nonces: BTreeSet<[u8; 32]>,
+        slashed_accounts: BTreeSet<AccountId>,
+        spent_shield_nullifiers: BTreeSet<[u8; 32]>,
+        bonded_balances: BTreeMap<AccountId, u64>,
+        sovereign: SovereignKernelCommitment,
+        boot_nonce: [u8; 32],
+    ) -> Result<Self, CommitGateError> {
         header.verify_invariants()?;
         if ledger.express_balances_sum() != header.express_balances_sum {
             return Err(CommitGateError::ConservationMismatch);
@@ -1331,12 +1362,23 @@ impl KernelEngine {
                 return Err(CommitGateError::CorruptAuxState);
             }
         }
-        let aux_bytes = encode_aux_state_bytes(
+        let sovereign_assets = Box::new(AssetPolicyRegistry::new());
+        let sovereign_turnstiles = Box::new(MultiSubnetTurnstileRouter::new());
+        if !ct_eq_32(&sovereign.asset_registry_root, &sovereign_assets.state_root())
+            || !ct_eq_32(
+                &sovereign.subnet_turnstiles_root,
+                &sovereign_turnstiles.state_root(),
+            )
+        {
+            return Err(CommitGateError::CorruptAuxState);
+        }
+        let aux_bytes = encode_aux_state_bytes_with_sovereign(
             &turnstiles,
             &pop_replay_nonces,
             &slashed_accounts,
             &spent_shield_nullifiers,
             &bonded_balances,
+            &sovereign,
         );
         let computed_aux_root = compute_aux_state_root(&aux_bytes);
         if !ct_eq_32(&computed_aux_root, &header.aux_state_root) {
@@ -1371,9 +1413,9 @@ impl KernelEngine {
             slashed_accounts,
             spent_shield_nullifiers,
             bonded_balances,
-            sovereign_crypto_policy: CryptoSuitePolicy::default_v6(),
-            sovereign_assets: Box::new(AssetPolicyRegistry::new()),
-            sovereign_turnstiles: Box::new(MultiSubnetTurnstileRouter::new()),
+            sovereign_crypto_policy: sovereign.crypto_policy,
+            sovereign_assets,
+            sovereign_turnstiles,
         })
     }
 
@@ -2255,12 +2297,14 @@ impl KernelEngine {
             next_pop_nonces.insert(nonce);
         }
 
-        let state_bytes = encode_aux_state_bytes(
+        let sovereign_commitment = self.sovereign_commitment();
+        let state_bytes = encode_aux_state_bytes_with_sovereign(
             &next_turnstiles,
             &next_pop_nonces,
             &next_slashed,
             &next_spent_nulls,
             &next_bonded,
+            &sovereign_commitment,
         );
 
         next.height = proposal.new_height;
@@ -2602,12 +2646,14 @@ impl KernelEngine {
             if let Some((_, _, nonce)) = proposal.pop_submission {
                 next_pop_nonces.insert(nonce);
             }
-            let state_bytes = encode_aux_state_bytes(
+            let sovereign_commitment = self.sovereign_commitment();
+            let state_bytes = encode_aux_state_bytes_with_sovereign(
                 &next_turnstiles,
                 &next_pop_nonces,
                 &next_slashed,
                 &next_spent_nulls,
                 &next_bonded,
+                &sovereign_commitment,
             );
 
             next.height = proposal.new_height;
@@ -3901,5 +3947,105 @@ mod tests {
         let ok_raw = ok_hdr.to_canonical_bytes();
         let ok_decoded = KernelStateHeader::from_verified_manifest_bytes(&ok_raw, 1, 0).unwrap();
         assert_eq!(ok_decoded, ok_hdr);
+    }
+
+    #[test]
+    fn test_slice_a06_sovereign_crypto_policy_preserved_across_boot_and_waves() {
+        let (signers, pubkeys, comm_root) =
+            make_sorted_committee([[1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32]]);
+        let eng = KernelEngine::from_genesis(1, comm_root, &[([1u8; 32], 10_000)]).unwrap();
+
+        // Construct a persisted state with non-default strict_hybrid_v6() crypto policy.
+        let strict_policy = CryptoSuitePolicy::strict_hybrid_v6();
+        let strict_sov = SovereignKernelCommitment {
+            crypto_policy: strict_policy,
+            asset_registry_root: eng.sovereign_assets().state_root(),
+            subnet_turnstiles_root: eng.sovereign_turnstiles().state_root(),
+        };
+        let aux_bytes = encode_aux_state_bytes_with_sovereign(
+            eng.turnstiles(),
+            eng.pop_replay_nonces(),
+            eng.slashed_accounts(),
+            eng.spent_shield_nullifiers(),
+            eng.bonded_balances(),
+            &strict_sov,
+        );
+        let (ts, pops, slashed, nulls, bonded, decoded_sov) =
+            decode_aux_state_bytes(&aux_bytes).unwrap();
+        assert_eq!(decoded_sov, strict_sov);
+
+        let mut hdr = *eng.header();
+        hdr.aux_state_root = compute_aux_state_root(&aux_bytes);
+
+        let rebooted_ledger = SealedShardLedger::from_verified_snapshot_bytes(
+            &eng.ledger().encode_dirty_snapshot_bytes(),
+        )
+        .unwrap();
+        let mut rebooted = KernelEngine::from_verified_boot_state_with_sovereign(
+            hdr,
+            rebooted_ledger,
+            ts,
+            pops,
+            slashed,
+            nulls,
+            bonded,
+            decoded_sov,
+            [0x11u8; 32],
+        )
+        .unwrap();
+
+        // 1. Boot restored strict_hybrid_v6() instead of downgrading to default_v6()!
+        assert_eq!(rebooted.sovereign_crypto_policy(), strict_policy);
+        assert!(rebooted
+            .validate_crypto_suite(
+                vernam_primitives::crypto_suite::CRYPTO_SUITE_PROTOCOL_VERSION,
+                CryptoSuiteId::WotsSha3_256.as_u16()
+            )
+            .is_err());
+
+        // 2. preview_candidate_header and stage_wave preserve strict_hybrid_v6() in aux_state_root!
+        let mut p1 = empty_proposal(1, 0);
+        let cand = rebooted.preview_candidate_header(&p1).unwrap();
+        p1.proposed_header_hash = cand.compute_header_hash();
+        let qc1 = sign_qc(1, 0, 1, 0, p1.proposed_header_hash, comm_root, &signers, &pubkeys, 1);
+        let staged = rebooted.stage_wave(&p1, &qc1).unwrap();
+        let (_, _, _, _, _, staged_sov) = decode_aux_state_bytes(staged.state_bytes()).unwrap();
+        assert_eq!(staged_sov.crypto_policy, strict_policy);
+        assert_eq!(staged.next_header().aux_state_root(), cand.aux_state_root());
+        let nonce = staged.commit_nonce();
+        rebooted.finalize_staged_infallible(staged, nonce);
+        assert_eq!(rebooted.sovereign_crypto_policy(), strict_policy);
+
+        // 3. Mismatched sovereign asset/turnstile root fails boot closed with CorruptAuxState.
+        let mut bad_sov = strict_sov;
+        bad_sov.asset_registry_root[0] ^= 0xFF;
+        let bad_aux = encode_aux_state_bytes_with_sovereign(
+            eng.turnstiles(),
+            eng.pop_replay_nonces(),
+            eng.slashed_accounts(),
+            eng.spent_shield_nullifiers(),
+            eng.bonded_balances(),
+            &bad_sov,
+        );
+        let mut bad_hdr = *eng.header();
+        bad_hdr.aux_state_root = compute_aux_state_root(&bad_aux);
+        let bad_ledger = SealedShardLedger::from_verified_snapshot_bytes(
+            &eng.ledger().encode_dirty_snapshot_bytes(),
+        )
+        .unwrap();
+        assert!(matches!(
+            KernelEngine::from_verified_boot_state_with_sovereign(
+                bad_hdr,
+                bad_ledger,
+                eng.turnstiles().clone(),
+                eng.pop_replay_nonces().clone(),
+                eng.slashed_accounts().clone(),
+                eng.spent_shield_nullifiers().clone(),
+                eng.bonded_balances().clone(),
+                bad_sov,
+                [0x22u8; 32],
+            ),
+            Err(CommitGateError::CorruptAuxState)
+        ));
     }
 }
