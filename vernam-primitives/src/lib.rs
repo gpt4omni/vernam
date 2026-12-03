@@ -13,11 +13,13 @@
 
 pub mod bft_sm;
 pub mod circuit;
+pub mod crypto_suite;
 pub mod cw_mac;
 pub mod domains;
 pub mod field;
 pub mod keccak256;
 pub mod mpc_checks;
+pub mod multi_asset_turnstile;
 pub mod otp_token;
 pub mod ots_window;
 pub mod proof_tokens;

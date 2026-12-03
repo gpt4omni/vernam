@@ -5,4 +5,5 @@ import VernamKernel.SpdzMac
 import VernamKernel.BftBgw
 import VernamKernel.CertifiedRandomness
 import VernamKernel.CommitGate
+import VernamKernel.SovereignModular
 import VernamKernel.Conformance
