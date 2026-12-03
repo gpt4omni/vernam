@@ -23,20 +23,23 @@ use vernam_primitives::proof_tokens::{
     BootQuorumMode, BootStatusAck, PhaseHeaderFinality, PhasePrepare, VerifiedQuorumCert,
 };
 
-use crate::fs_guard::{DirLockGuard, open_0600_create_new, open_0600_write_truncate};
+use crate::fs_guard::{
+    DirLockGuard, generate_fresh_mac_salt, open_0600_create_new, open_0600_write_truncate,
+};
 
-/// Single-manifest format magic header (`VRNMMNF2`, authenticating `delta`, `hwm`, and `state`).
-pub const MANIFEST_MAGIC: [u8; 8] = *b"VRNMMNF2";
+/// Single-manifest format magic header (`VRNMMNF3`, authenticating `delta`, `hwm`, `state`,
+/// and per-attempt 128-bit `mac_salt` preventing one-time CW-MAC key reuse across crashes, `PRS-01`).
+pub const MANIFEST_MAGIC: [u8; 8] = *b"VRNMMNF3";
 
-const MANIFEST_ANCHOR_MAGIC: [u8; 8] = *b"VRNMANC1";
-const MANIFEST_ANCHOR_BYTES: usize = 8 + 8 + 8 + 32 + 16; // magic(8) + seq(8) + chain_id(8) + manifest_sha3(32) + mac(16) = 72
+const MANIFEST_ANCHOR_MAGIC: [u8; 8] = *b"VRNMANC2";
+const MANIFEST_ANCHOR_BYTES: usize = 8 + 8 + 8 + 32 + 16 + 16; // magic(8) + seq(8) + chain_id(8) + manifest_sha3(32) + mac_salt(16) + mac(16) = 88
 const KERNEL_LOCK_FILE: &str = ".nest_kernel.lock";
 
 /// Exact byte length of a serialized `MANIFEST.current` file:
-/// `magic(8) + seq(8) + payload_seq(8) + commit_nonce(16) + header_len(4)
-///  + header(351) + delta_sha3(32) + hwm_sha3(32) + state_sha3(32) + cw_mac(16) = 507` bytes.
+/// `magic(8) + seq(8) + payload_seq(8) + commit_nonce(16) + mac_salt(16) + header_len(4)
+///  + header(351) + delta_sha3(32) + hwm_sha3(32) + state_sha3(32) + cw_mac(16) = 523` bytes.
 pub const MANIFEST_TOTAL_BYTES: usize =
-    8 + 8 + 8 + 16 + 4 + KERNEL_HEADER_BYTES + 32 + 32 + 32 + 16;
+    8 + 8 + 8 + 16 + 16 + 4 + KERNEL_HEADER_BYTES + 32 + 32 + 32 + 16;
 
 fn read_u64_le(bytes: &[u8], off: usize) -> Result<u64, PersistError> {
     if bytes.len() < off + 8 {
@@ -130,6 +133,7 @@ impl RotatingManifestKey {
         &self,
         chain_id: u64,
         seq: u64,
+        mac_salt: &[u8; 16],
         label_r: &[u8],
         label_s: &[u8],
     ) -> Result<OneTimeCwKey, PersistError> {
@@ -138,6 +142,7 @@ impl RotatingManifestKey {
         hr.update(&self.master_seed);
         hr.update(&chain_id.to_le_bytes());
         hr.update(&seq.to_le_bytes());
+        hr.update(mac_salt);
         let mut r_hash = hr.finalize();
 
         let mut hs = Sha3_256::new();
@@ -145,6 +150,7 @@ impl RotatingManifestKey {
         hs.update(&self.master_seed);
         hs.update(&chain_id.to_le_bytes());
         hs.update(&seq.to_le_bytes());
+        hs.update(mac_salt);
         let mut s_hash = hs.finalize();
 
         let mut r_raw = reduce(read_u128_le_16(&r_hash));
@@ -161,26 +167,53 @@ impl RotatingManifestKey {
         Ok(OneTimeCwKey::from_secrets(r, s))
     }
 
-    /// Derive a fresh single-use `OneTimeCwKey` bound strictly to `(chain_id, seq)`.
+    /// Derive a fresh single-use `OneTimeCwKey` bound strictly to `(chain_id, seq, mac_salt)`
+    /// (`PRS-01`), guaranteeing unique `(r, s)` across pre-rename crashes and reboots.
+    pub fn derive_key_for_seq_with_salt(
+        &self,
+        chain_id: u64,
+        seq: u64,
+        mac_salt: &[u8; 16],
+    ) -> Result<OneTimeCwKey, PersistError> {
+        if *mac_salt == [0u8; 16] {
+            return Err(PersistError::CorruptManifest);
+        }
+        self.derive_tagged_key(
+            chain_id,
+            seq,
+            mac_salt,
+            b"VRNM-MANIFEST-KEY-R-V2",
+            b"VRNM-MANIFEST-KEY-S-V2",
+        )
+    }
+
+    /// Legacy deterministic helper retained for compatibility; internal writes always use
+    /// [`Self::derive_key_for_seq_with_salt`] with a fresh 128-bit per-attempt OS CSPRNG salt.
     pub fn derive_key_for_seq(&self, chain_id: u64, seq: u64) -> Result<OneTimeCwKey, PersistError> {
         self.derive_tagged_key(
             chain_id,
             seq,
+            &[0u8; 16],
             b"VRNM-MANIFEST-KEY-R-V1",
             b"VRNM-MANIFEST-KEY-S-V1",
         )
     }
 
-    fn derive_anchor_key_for_seq(
+    fn derive_anchor_key_for_seq_with_salt(
         &self,
         chain_id: u64,
         seq: u64,
+        mac_salt: &[u8; 16],
     ) -> Result<OneTimeCwKey, PersistError> {
+        if *mac_salt == [0u8; 16] {
+            return Err(PersistError::CorruptManifest);
+        }
         self.derive_tagged_key(
             chain_id,
             seq,
-            b"VRNM-ANCHOR-KEY-R-V1",
-            b"VRNM-ANCHOR-KEY-S-V1",
+            mac_salt,
+            b"VRNM-ANCHOR-KEY-R-V2",
+            b"VRNM-ANCHOR-KEY-S-V2",
         )
     }
 }
@@ -578,18 +611,20 @@ impl DurableKernel {
         seq: u64,
         manifest_sha3: [u8; 32],
     ) -> Result<(), PersistError> {
+        let mac_salt = generate_fresh_mac_salt()?;
         let mut buf = [0u8; MANIFEST_ANCHOR_BYTES];
         buf[..8].copy_from_slice(&MANIFEST_ANCHOR_MAGIC);
         buf[8..16].copy_from_slice(&seq.to_le_bytes());
         buf[16..24].copy_from_slice(&chain_id.to_le_bytes());
         buf[24..56].copy_from_slice(&manifest_sha3);
+        buf[56..72].copy_from_slice(&mac_salt);
 
-        let key = manifest_key.derive_anchor_key_for_seq(chain_id, seq)?;
+        let key = manifest_key.derive_anchor_key_for_seq_with_salt(chain_id, seq, &mac_salt)?;
         let ctx = ReplayContext::new(chain_id, 1, seq, 0, DomainTag::ManifestStorageMac);
         let mac = key
-            .mac_context_bytes(&ctx, &buf[..56])
+            .mac_context_bytes(&ctx, &buf[..72])
             .map_err(|_| PersistError::CorruptManifest)?;
-        buf[56..72].copy_from_slice(&mac);
+        buf[72..88].copy_from_slice(&mac);
 
         let tmp_path = dir.join(format!("MANIFEST.anchor.tmp.{seq}"));
         let final_path = dir.join("MANIFEST.anchor");
@@ -624,12 +659,14 @@ impl DurableKernel {
         }
         let mut manifest_sha3 = [0u8; 32];
         manifest_sha3.copy_from_slice(&bytes[24..56]);
+        let mut mac_salt = [0u8; 16];
+        mac_salt.copy_from_slice(&bytes[56..72]);
         let mut mac = [0u8; 16];
-        mac.copy_from_slice(&bytes[56..72]);
+        mac.copy_from_slice(&bytes[72..88]);
 
-        let key = manifest_key.derive_anchor_key_for_seq(chain_id, seq)?;
+        let key = manifest_key.derive_anchor_key_for_seq_with_salt(chain_id, seq, &mac_salt)?;
         let ctx = ReplayContext::new(chain_id, 1, seq, 0, DomainTag::ManifestStorageMac);
-        key.verify_context_bytes(&ctx, &bytes[..56], &mac)
+        key.verify_context_bytes(&ctx, &bytes[..72], &mac)
             .map_err(|_| PersistError::MacVerificationFailed)?;
         Ok((seq, manifest_sha3))
     }
@@ -649,6 +686,7 @@ impl DurableKernel {
         mac_started: &mut bool,
         renamed: &mut bool,
     ) -> Result<[u8; 16], PersistError> {
+        let mac_salt = generate_fresh_mac_salt()?;
         let mut buf = [0u8; MANIFEST_TOTAL_BYTES];
         let mut o = 0usize;
         let mut put = |s: &[u8]| {
@@ -659,6 +697,7 @@ impl DurableKernel {
         put(&seq.to_le_bytes());
         put(&payload_seq.to_le_bytes());
         put(&commit_nonce);
+        put(&mac_salt);
         put(&(KERNEL_HEADER_BYTES as u32).to_le_bytes());
         put(header_bytes);
         put(&delta_sha3);
@@ -667,9 +706,9 @@ impl DurableKernel {
         let mac_offset = o;
         debug_assert_eq!(mac_offset + 16, MANIFEST_TOTAL_BYTES);
 
-        // HIGH-03: Latch boundary strictly BEFORE deriving seq's one-time CW-MAC key!
+        // HIGH-03 / PRS-01: Latch boundary strictly BEFORE deriving seq's fresh salted CW-MAC key!
         *mac_started = true;
-        let key = manifest_key.derive_key_for_seq(chain_id, seq)?;
+        let key = manifest_key.derive_key_for_seq_with_salt(chain_id, seq, &mac_salt)?;
         let ctx = ReplayContext::new(chain_id, 0, seq, 0, DomainTag::ManifestStorageMac);
         let mac = key
             .mac_context_bytes(&ctx, &buf[..mac_offset])
@@ -719,13 +758,15 @@ impl DurableKernel {
         let payload_seq = read_u64_le(bytes, 16)?;
         let mut commit_nonce = [0u8; 16];
         commit_nonce.copy_from_slice(&bytes[24..40]);
-        let header_len = read_u32_le(bytes, 40)? as usize;
+        let mut mac_salt = [0u8; 16];
+        mac_salt.copy_from_slice(&bytes[40..56]);
+        let header_len = read_u32_le(bytes, 56)? as usize;
         if header_len != KERNEL_HEADER_BYTES {
             return Err(PersistError::CorruptManifest);
         }
         let mut header_bytes = [0u8; KERNEL_HEADER_BYTES];
-        header_bytes.copy_from_slice(&bytes[44..44 + KERNEL_HEADER_BYTES]);
-        let d_off = 44 + KERNEL_HEADER_BYTES;
+        header_bytes.copy_from_slice(&bytes[60..60 + KERNEL_HEADER_BYTES]);
+        let d_off = 60 + KERNEL_HEADER_BYTES;
         let mut delta_sha3 = [0u8; 32];
         delta_sha3.copy_from_slice(&bytes[d_off..d_off + 32]);
         let mut hwm_sha3 = [0u8; 32];
@@ -736,7 +777,7 @@ impl DurableKernel {
         let mut mac = [0u8; 16];
         mac.copy_from_slice(&bytes[mac_off..mac_off + 16]);
 
-        let key = manifest_key.derive_key_for_seq(chain_id, seq)?;
+        let key = manifest_key.derive_key_for_seq_with_salt(chain_id, seq, &mac_salt)?;
         let ctx = ReplayContext::new(chain_id, 0, seq, 0, DomainTag::ManifestStorageMac);
         key.verify_context_bytes(&ctx, &bytes[..mac_off], &mac)
             .map_err(|_| PersistError::MacVerificationFailed)?;
@@ -760,15 +801,18 @@ impl DurableKernel {
         }
     }
 
-    /// Complete or anchor the Boot Catch-Up Barrier using `>= f + 1` active-committee or
-    /// `>= 2f + 1` total-restart fresh-nonce [`BootStatusAck`] tokens (`CRIT-R2-04`, `HIGH-01`,
-    /// `HIGH-05`).
+    /// Complete or anchor the Boot Catch-Up Barrier using `>= params.threshold` (`>= 2f + 1`)
+    /// fresh-nonce active-committee [`BootStatusAck`] tokens (`CRIT-R2-04`, `HIGH-01`,
+    /// `HIGH-05`, `KRN-03`, `KRN-04`).
     pub fn complete_boot_sync(
         &mut self,
         acks: &[BootStatusAck],
         params: BftParams,
         mode: BootQuorumMode,
     ) -> Result<u64, PersistError> {
+        if self.io_halted {
+            return Err(PersistError::IoHaltedRequiresReload);
+        }
         self.engine
             .complete_boot_sync_with_acks(acks, params, mode)
             .map_err(|e| match e {
@@ -800,6 +844,9 @@ impl DurableKernel {
         extra_accounts: usize,
         max_wave_txs: usize,
     ) -> Result<(), PersistError> {
+        if self.io_halted {
+            return Err(PersistError::IoHaltedRequiresReload);
+        }
         self.engine
             .try_reserve_for_wave(extra_accounts, max_wave_txs)
             .map_err(|e| match e {
@@ -968,16 +1015,14 @@ impl DurableKernel {
                     cleanup_uncommitted_seq_files(&self.storage_dir, seq, !mac_started);
                 }
                 if mac_started || manifest_renamed {
-                    // HIGH-03: Once seq's one-time CW-MAC key was used or MANIFEST.current
-                    // was renamed, NEVER allow retrying another wave at `seq` on this handle!
-                    // Poison the handle so caller MUST reload monotonically from disk.
+                    // HIGH-03 / KRN-04: Once seq's CW-MAC key was derived or MANIFEST.current
+                    // was renamed, poison the handle so caller MUST reload monotonically from disk.
                     self.io_halted = true;
-                    if !manifest_renamed {
-                        self.engine.rollback_staged_infallible(staged);
-                    }
-                } else {
-                    self.engine.rollback_staged_infallible(staged);
                 }
+                // KRN-04: Always roll back staged in-memory ledger mutations so `ledger()` and
+                // `header()` remain 100% mutually consistent (never torn half-applied state)
+                // even if queried before drop/reload after a post-rename anchor/read-back failure.
+                self.engine.rollback_staged_infallible(staged);
                 Err(err)
             }
         }
@@ -1297,7 +1342,14 @@ mod tests {
                 1, boot_ctx, boot_nonce, 0, tip_hash, comm_root, &pubkeys, &sig1,
             )
             .unwrap();
-            dk2.complete_boot_sync(&[a0, a1], params, BootQuorumMode::ActiveCommitteeCatchUp)
+            let sig2 = signers[2]
+                .sign_boot_ack(1, &boot_ctx, 2, &boot_nonce, 0, &tip_hash, &comm_root)
+                .unwrap();
+            let a2 = BootStatusAck::verify_and_mint(
+                2, boot_ctx, boot_nonce, 0, tip_hash, comm_root, &pubkeys, &sig2,
+            )
+            .unwrap();
+            dk2.complete_boot_sync(&[a0, a1, a2], params, BootQuorumMode::ActiveCommitteeCatchUp)
                 .unwrap();
             assert!(dk2.boot_sync_gate().is_active());
             assert!(matches!(

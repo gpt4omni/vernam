@@ -179,17 +179,10 @@ impl SupplyLedger {
     }
 
     pub fn mint_epoch(&mut self, epoch: u64) -> Result<u64, SupplyError> {
-        let expected_epoch = match self.last_minted_epoch {
-            Some(last) => {
-                if epoch <= last {
-                    return Err(SupplyError::DuplicateEpochMint);
-                }
-                last.checked_add(1).ok_or(SupplyError::NonContiguousEpoch)?
+        if let Some(last) = self.last_minted_epoch {
+            if epoch <= last {
+                return Err(SupplyError::DuplicateEpochMint);
             }
-            None => 0,
-        };
-        if epoch != expected_epoch {
-            return Err(SupplyError::NonContiguousEpoch);
         }
         let subsidy = epoch_reward(epoch);
         let new_minted = self
@@ -327,5 +320,27 @@ mod tests {
         ledger.unbond(15 * VERN_PER_VRNM).unwrap();
         assert!(ledger.check_invariants_at_epoch(0).is_ok());
         assert_eq!(epoch_reward(SMOOTH_TAIL_REACHED_EPOCH), TAIL_EMISSION_FLOOR);
+    }
+
+    #[test]
+    fn test_krn02_skipped_epoch_mint_remains_monotonic_and_never_bricks() {
+        // Skipping genesis epoch 0 and minting epoch 1 must succeed.
+        let mut ledger = SupplyLedger::new();
+        let r1 = ledger.mint_epoch(1).unwrap();
+        assert_eq!(r1, epoch_reward(1));
+        assert_eq!(ledger.last_minted_epoch, Some(1));
+        assert!(ledger.check_invariants_at_epoch(1).is_ok());
+
+        // Duplicate or regressing epoch mints remain strictly forbidden.
+        assert_eq!(ledger.mint_epoch(0), Err(SupplyError::DuplicateEpochMint));
+        assert_eq!(ledger.mint_epoch(1), Err(SupplyError::DuplicateEpochMint));
+
+        // Skipping epochs 2 and 3 and minting epoch 4 must succeed while staying under cap.
+        let r4 = ledger.mint_epoch(4).unwrap();
+        assert_eq!(r4, epoch_reward(4));
+        assert_eq!(ledger.last_minted_epoch, Some(4));
+        assert_eq!(ledger.total_minted, r1 + r4);
+        assert!(ledger.total_minted <= max_cumulative_supply_at_epoch(4));
+        assert!(ledger.check_invariants_at_epoch(4).is_ok());
     }
 }

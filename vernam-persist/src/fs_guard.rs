@@ -4,9 +4,12 @@
 
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{self, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+
+use vernam_primitives::keccak256::Sha3_256;
 
 use crate::durable_kernel::PersistError;
 
@@ -22,6 +25,44 @@ fn held_locks() -> &'static Mutex<BTreeSet<PathBuf>> {
 fn canonical_lock_key(dir: &Path, lock_file_name: &str) -> PathBuf {
     let base = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     base.join(lock_file_name)
+}
+
+/// Generate a fresh, unpredictable, strictly non-zero 128-bit per-attempt salt for one-time
+/// Carter-Wegman MAC key derivation (`PRS-01`), guaranteeing that even after a pre-rename I/O
+/// failure + reboot at the same `seq` / `next_leaf`, a completely fresh independent `(r, s)` key
+/// is derived. Zero external crates, `#![forbid(unsafe_code)]`.
+pub(crate) fn generate_fresh_mac_salt() -> Result<[u8; 16], PersistError> {
+    static ATTEMPT_CTR: AtomicU64 = AtomicU64::new(1);
+
+    let mut os_rand = [0u8; 32];
+    #[cfg(unix)]
+    {
+        let mut f = File::open("/dev/urandom")?;
+        f.read_exact(&mut os_rand)?;
+    }
+    #[cfg(not(unix))]
+    {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        os_rand[..16].copy_from_slice(&now.to_le_bytes());
+        os_rand[16..24].copy_from_slice(&(std::process::id() as u64).to_le_bytes());
+    }
+
+    let ctr = ATTEMPT_CTR.fetch_add(1, Ordering::Relaxed);
+    let mut h = Sha3_256::new();
+    h.update(b"VRNM-CW-MAC-SALT-V1");
+    h.update(&os_rand);
+    h.update(&ctr.to_le_bytes());
+    h.update(&(std::process::id() as u64).to_le_bytes());
+    let digest = h.finalize();
+    let mut salt = [0u8; 16];
+    salt.copy_from_slice(&digest[..16]);
+    if salt == [0u8; 16] {
+        salt[0] = 1;
+    }
+    Ok(salt)
 }
 
 /// Open a sensitive state file for writing (`create + truncate`) with strict `0o600`

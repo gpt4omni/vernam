@@ -1378,19 +1378,26 @@ impl BootStatusAck {
     }
 }
 
-/// Boot catch-up quorum requirement (`CRIT-R2-04`).
+/// Boot catch-up quorum requirement (`CRIT-R2-04`, `KRN-03`).
+///
+/// Both modes enforce strict BFT quorum intersection (`>= params.threshold`, where
+/// `params.threshold >= 2f + 1` and `2 * params.threshold >= N + f + 1`), guaranteeing
+/// `|Q_final intersect Q_boot| >= f + 1` (at least 1 honest validator who observed any
+/// finalized tip `H_tip`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BootQuorumMode {
-    /// Normal single-node rejoin: requires `>= f + 1` distinct active-committee acks
-    /// (guaranteeing at least 1 honest active validator).
+    /// Normal single-node rejoin: requires `>= params.threshold` (`>= 2f + 1`) distinct
+    /// active-committee acks with verified tip evidence (`tip_qc` or `>= params.threshold`
+    /// agreeing supporters) to prevent stale-tip unlock (`KRN-03`).
     ActiveCommitteeCatchUp,
-    /// Coordinated total-network restart: requires `>= 2f + 1` distinct active-committee acks
-    /// (guaranteeing at least `f + 1` honest validators at the true network tip).
+    /// Coordinated total-network restart: requires `>= params.threshold` (`>= 2f + 1`)
+    /// distinct active-committee acks (guaranteeing at least `f + 1` honest validators at
+    /// the true network tip).
     CoordinatedTotalRestart,
 }
 
 /// Verified peer tip `(peer_tip_height, peer_tip_qc_hash)` returned by [`verify_boot_ack_quorum`]
-/// (`HIGH-05`, `HIGH-01`).
+/// (`HIGH-05`, `HIGH-01`, `KRN-03`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VerifiedBootTip {
     pub peer_tip_height: u64,
@@ -1399,17 +1406,23 @@ pub struct VerifiedBootTip {
 
 /// Verify a set of sealed [`BootStatusAck`] tokens against `(params, expected_chain_id,
 /// expected_shard_id, expected_boot_nonce, expected_committee_root)`, enforcing strict
-/// cross-shard isolation, 32-bit safe `validator_id` bounds (`MEDIUM-01`), and `f`-Byzantine
-/// tip-poisoning immunity (`HIGH-01`):
+/// cross-shard isolation, 32-bit safe `validator_id` bounds (`MEDIUM-01`), BFT quorum
+/// intersection against any finalized tip (`KRN-03`), and `f`-Byzantine tip-poisoning
+/// immunity (`HIGH-01`):
 ///
-/// A claimed `(peer_tip_height, peer_tip_qc_hash)` is trusted ONLY if EITHER:
-/// 1. `peer_tip_height > 0` and backed by a verified [`VerifiedQuorumCert<PhaseHeaderFinality>`]
-///    matching `(params, expected_chain_id, expected_shard_id, expected_committee_root)`, OR
-/// 2. At least `f + 1` distinct valid committee validators in `acks` attest the exact same
-///    `(peer_tip_height, peer_tip_qc_hash)` (guaranteeing >= 1 honest validator).
-///
-/// Consequently, up to `f` Byzantine validators can NEVER poison `peer_tip_height` (e.g. via
-/// unproven `u64::MAX`) and can NEVER DoS an honest quorum with a fabricated equal-height hash.
+/// 1. Requires at least `params.threshold` (`>= 2f + 1` and `2 * threshold >= N + f + 1`)
+///    distinct valid-participant committee validators so `|Q_final intersect Q_boot| >= f + 1`
+///    (guaranteeing at least 1 honest validator from every finalized quorum `Q_final`).
+/// 2. A claimed `(peer_tip_height, peer_tip_qc_hash)` is trusted ONLY if EITHER:
+///    - `peer_tip_height > 0` and backed by a verified [`VerifiedQuorumCert<PhaseHeaderFinality>`]
+///      matching `(params, expected_chain_id, expected_shard_id, expected_committee_root)`, OR
+///    - `tip_qc.is_none()` and at least `params.threshold` distinct valid committee validators
+///      in `acks` attest the exact same `(peer_tip_height, peer_tip_qc_hash)`.
+/// 3. An ack counts toward the `params.threshold` valid-participant quorum iff it is trusted OR
+///    attests genesis `(peer_tip_height == 0, tip_qc == None)`. Thus stripping `tip_qc` from an
+///    honest validator at `H_tip > 0` CANNOT downgrade `max_tip` to a stale historical QC, and
+///    up to `f` Byzantine validators with unproven heights CANNOT poison `max_tip` or DoS an
+///    honest `params.threshold` quorum.
 pub fn verify_boot_ack_quorum(
     acks: &[BootStatusAck],
     params: BftParams,
@@ -1425,8 +1438,9 @@ pub fn verify_boot_ack_quorum(
         ));
     }
     let required = match mode {
-        BootQuorumMode::ActiveCommitteeCatchUp => params.max_faults + 1,
-        BootQuorumMode::CoordinatedTotalRestart => 2 * params.max_faults + 1,
+        BootQuorumMode::ActiveCommitteeCatchUp | BootQuorumMode::CoordinatedTotalRestart => {
+            params.threshold
+        }
     };
     if acks.len() < required || acks.len() > params.committee_size {
         return Err(ProofTokenError::QuorumNotMet);
@@ -1459,15 +1473,7 @@ pub fn verify_boot_ack_quorum(
         i += 1;
     }
 
-    // Pass 2: Evaluate ONLY trusted tips (QC-verified OR >= f + 1 agreeing distinct validators).
-    let honest_quorum = params.max_faults + 1;
-    let mut max_tip = 0u64;
-    let mut max_tip_qc_hash = [0u8; 32];
-    let mut have_trusted_tip = false;
-
-    let mut i = 0usize;
-    while i < acks.len() {
-        let ack = &acks[i];
+    let is_ack_trusted = |ack: &BootStatusAck| -> bool {
         let qc_verified = match ack.tip_qc {
             Some(qc) => {
                 let qc_ctx = qc.context();
@@ -1481,38 +1487,64 @@ pub fn verify_boot_ack_quorum(
             }
             None => false,
         };
-
-        let is_trusted = if qc_verified {
-            true
-        } else {
-            let mut supporters = 0usize;
-            let mut k = 0usize;
-            while k < acks.len() {
-                if acks[k].peer_tip_height == ack.peer_tip_height
-                    && ct_eq_32(&acks[k].peer_tip_qc_hash, &ack.peer_tip_qc_hash)
-                {
-                    supporters += 1;
-                }
-                k += 1;
+        if qc_verified {
+            return true;
+        }
+        if ack.tip_qc.is_some() {
+            return false;
+        }
+        let mut supporters = 0usize;
+        let mut k = 0usize;
+        while k < acks.len() {
+            if acks[k].peer_tip_height == ack.peer_tip_height
+                && ct_eq_32(&acks[k].peer_tip_qc_hash, &ack.peer_tip_qc_hash)
+            {
+                supporters += 1;
             }
-            supporters >= honest_quorum
-        };
+            k += 1;
+        }
+        supporters >= required
+    };
 
-        if is_trusted {
+    // Pass 2: Count valid participants, check equal-height trusted equivocation, and select
+    // maximum trusted tip height.
+    let mut valid_participants = 0usize;
+    let mut max_tip = 0u64;
+    let mut max_tip_qc_hash = [0u8; 32];
+    let mut have_trusted_tip = false;
+
+    let mut i = 0usize;
+    while i < acks.len() {
+        let ack = &acks[i];
+        let trusted = is_ack_trusted(ack);
+        let valid_participant = trusted || (ack.peer_tip_height == 0 && ack.tip_qc.is_none());
+        if valid_participant {
+            valid_participants += 1;
+        }
+        if trusted {
+            let mut m = 0usize;
+            while m < i {
+                let prev = &acks[m];
+                if is_ack_trusted(prev)
+                    && prev.peer_tip_height == ack.peer_tip_height
+                    && !ct_eq_32(&prev.peer_tip_qc_hash, &ack.peer_tip_qc_hash)
+                {
+                    return Err(ProofTokenError::BootAckMismatch);
+                }
+                m += 1;
+            }
             if !have_trusted_tip || ack.peer_tip_height > max_tip {
                 max_tip = ack.peer_tip_height;
                 max_tip_qc_hash = ack.peer_tip_qc_hash;
                 have_trusted_tip = true;
-            } else if ack.peer_tip_height == max_tip
-                && !ct_eq_32(&ack.peer_tip_qc_hash, &max_tip_qc_hash)
-            {
-                // Two distinct trusted tips at the exact same height prove >= f + 1 equivocation!
-                return Err(ProofTokenError::BootAckMismatch);
             }
         }
         i += 1;
     }
 
+    if valid_participants < required {
+        return Err(ProofTokenError::QuorumNotMet);
+    }
     if !have_trusted_tip {
         return Err(ProofTokenError::BootAckMismatch);
     }
@@ -1743,15 +1775,32 @@ mod tests {
         let sig_a2 = signers[2]
             .sign_boot_ack(1, &boot_ctx, 2, &nonce, 12, &hash_12, &comm_root)
             .unwrap();
-        let a2 = BootStatusAck::verify_and_mint(
+        let a2 = BootStatusAck::verify_and_mint_with_tip_qc(
+            2, boot_ctx, nonce, 12, hash_12, comm_root, &pubkeys, &sig_a2, qc_12,
+        )
+        .unwrap();
+        let a2_unproven = BootStatusAck::verify_and_mint(
             2, boot_ctx, nonce, 12, hash_12, comm_root, &pubkeys, &sig_a2,
         )
         .unwrap();
 
-        // QC-backed tip (12, hash_12) wins cleanly over lower QC-backed tip (10, hash_10).
+        // KRN-03: f + 1 (2 of 4) acks MUST be rejected even for ActiveCommitteeCatchUp!
         assert_eq!(
             verify_boot_ack_quorum(
                 &[a0, a1],
+                params,
+                BootQuorumMode::ActiveCommitteeCatchUp,
+                1,
+                0,
+                &nonce,
+                &comm_root
+            ),
+            Err(ProofTokenError::QuorumNotMet)
+        );
+        // QC-backed tip (12, hash_12) wins cleanly over lower QC-backed tip (10, hash_10) with >= 2f+1 (3 of 4).
+        assert_eq!(
+            verify_boot_ack_quorum(
+                &[a0, a1, a2],
                 params,
                 BootQuorumMode::ActiveCommitteeCatchUp,
                 1,
@@ -1767,7 +1816,7 @@ mod tests {
         // HIGH-05: Cross-shard replay (acks signed for shard 0 verified against shard 1) MUST fail!
         assert_eq!(
             verify_boot_ack_quorum(
-                &[a0, a1],
+                &[a0, a1, a2],
                 params,
                 BootQuorumMode::ActiveCommitteeCatchUp,
                 1,
@@ -1777,11 +1826,32 @@ mod tests {
             ),
             Err(ProofTokenError::BootAckMismatch)
         );
-        // HIGH-01: Unproven conflicting acks without a QC or >= f+1 agreement MUST fail!
+        // KRN-03: Stripping tip_qc from an honest validator at height 12 CANNOT allow 1 lagging
+        // honest + 1 Byzantine at height 10 (with historical qc_10) to downgrade max_tip to 10!
         let a1_unproven = BootStatusAck::verify_and_mint(
             1, boot_ctx, nonce, 12, hash_12, comm_root, &pubkeys, &sig_a1,
         )
         .unwrap();
+        let sig_byz_10 = signers[3]
+            .sign_boot_ack(0, &boot_ctx, 3, &nonce, 10, &hash_10, &comm_root)
+            .unwrap();
+        let a3_byz_10 = BootStatusAck::verify_and_mint_with_tip_qc(
+            3, boot_ctx, nonce, 10, hash_10, comm_root, &pubkeys, &sig_byz_10, qc_10,
+        )
+        .unwrap();
+        assert_eq!(
+            verify_boot_ack_quorum(
+                &[a0, a3_byz_10, a1_unproven],
+                params,
+                BootQuorumMode::ActiveCommitteeCatchUp,
+                1,
+                0,
+                &nonce,
+                &comm_root
+            ),
+            Err(ProofTokenError::QuorumNotMet)
+        );
+        // HIGH-01: Unproven conflicting acks without a QC or >= 2f+1 agreement MUST fail!
         let sig_a2_conflict = signers[2]
             .sign_boot_ack(2, &boot_ctx, 2, &nonce, 12, &hash_12_conflict, &comm_root)
             .unwrap();
@@ -1798,7 +1868,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             verify_boot_ack_quorum(
-                &[a1_unproven, a2_conflict],
+                &[a0, a1_unproven, a2_conflict],
                 params,
                 BootQuorumMode::ActiveCommitteeCatchUp,
                 1,
@@ -1806,13 +1876,20 @@ mod tests {
                 &nonce,
                 &comm_root
             ),
-            Err(ProofTokenError::BootAckMismatch)
+            Err(ProofTokenError::QuorumNotMet)
         );
         // HIGH-01: A single (f = 1) Byzantine ack claiming a conflicting hash at height 12
-        // CANNOT DoS a QC-backed honest ack a1!
+        // CANNOT DoS a 2f+1 QC-backed honest quorum!
+        let sig_a3_12 = signers[3]
+            .sign_boot_ack(2, &boot_ctx, 3, &nonce, 12, &hash_12, &comm_root)
+            .unwrap();
+        let a3_12 = BootStatusAck::verify_and_mint_with_tip_qc(
+            3, boot_ctx, nonce, 12, hash_12, comm_root, &pubkeys, &sig_a3_12, qc_12,
+        )
+        .unwrap();
         assert_eq!(
             verify_boot_ack_quorum(
-                &[a1, a2_conflict],
+                &[a0, a1, a3_12, a2_conflict],
                 params,
                 BootQuorumMode::ActiveCommitteeCatchUp,
                 1,
@@ -1843,7 +1920,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             verify_boot_ack_quorum(
-                &[a0, a3_byz_max],
+                &[a0, a1, a2, a3_byz_max],
                 params,
                 BootQuorumMode::ActiveCommitteeCatchUp,
                 1,
@@ -1852,16 +1929,47 @@ mod tests {
                 &comm_root
             ),
             Ok(VerifiedBootTip {
-                peer_tip_height: 10,
-                peer_tip_qc_hash: hash_10,
+                peer_tip_height: 12,
+                peer_tip_qc_hash: hash_12,
             })
         );
-        // Also when >= f+1 honest validators agree on (12, hash_12) without QC + 1 Byzantine u64::MAX:
+        // When >= 2f+1 (3 of 4) honest validators agree on (12, hash_12) without QC + 1 Byzantine u64::MAX:
+        let sig_a0_12 = signers[0]
+            .sign_boot_ack(2, &boot_ctx, 0, &nonce, 12, &hash_12, &comm_root)
+            .unwrap();
+        let a0_12_unproven = BootStatusAck::verify_and_mint(
+            0, boot_ctx, nonce, 12, hash_12, comm_root, &pubkeys, &sig_a0_12,
+        )
+        .unwrap();
         assert_eq!(
             verify_boot_ack_quorum(
-                &[a1_unproven, a2, a3_byz_max],
+                &[a0_12_unproven, a1_unproven, a2_unproven, a3_byz_max],
                 params,
                 BootQuorumMode::CoordinatedTotalRestart,
+                1,
+                0,
+                &nonce,
+                &comm_root
+            ),
+            Ok(VerifiedBootTip {
+                peer_tip_height: 12,
+                peer_tip_qc_hash: hash_12,
+            })
+        );
+
+        // KRN-03: Staggered honest heights (0, 10 with qc_10, 12 with qc_12) never deadlock!
+        let sig_a2_0 = signers[2]
+            .sign_boot_ack(3, &boot_ctx, 2, &nonce, 0, &[0x01u8; 32], &comm_root)
+            .unwrap();
+        let a2_genesis = BootStatusAck::verify_and_mint(
+            2, boot_ctx, nonce, 0, [0x01u8; 32], comm_root, &pubkeys, &sig_a2_0,
+        )
+        .unwrap();
+        assert_eq!(
+            verify_boot_ack_quorum(
+                &[a0, a1, a2_genesis],
+                params,
+                BootQuorumMode::ActiveCommitteeCatchUp,
                 1,
                 0,
                 &nonce,

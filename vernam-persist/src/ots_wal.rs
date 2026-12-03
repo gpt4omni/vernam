@@ -19,7 +19,7 @@ use vernam_primitives::field::{NonZeroSecretField, PRIME_P, SecretField, reduce}
 use vernam_primitives::keccak256::{Sha3_256, ct_eq_32};
 
 use crate::durable_kernel::PersistError;
-use crate::fs_guard::{DirLockGuard, open_0600_write_truncate};
+use crate::fs_guard::{DirLockGuard, generate_fresh_mac_salt, open_0600_write_truncate};
 
 /// Primary Nest OTS WAL filename (distinct from legacy `src/ots_wal.rs` `ots_state.wal`).
 pub const NEST_OTS_WAL_FILE: &str = "nest_ots_wal.bin";
@@ -29,11 +29,11 @@ pub const NEST_OTS_HWM_FILE: &str = "nest_ots_hwm.bin";
 
 const NEST_OTS_LOCK_FILE: &str = ".nest_ots_wal.lock";
 
-const OTS_WAL_MAGIC: [u8; 8] = *b"VRNMOTS1";
-const OTS_WAL_RECORD_LEN: usize = 8 + 8 + 32 + 1 + 16; // magic(8) + next_leaf(8) + digest(32) + tier(1) + mac(16) = 65
+const OTS_WAL_MAGIC: [u8; 8] = *b"VRNMOTS2";
+const OTS_WAL_RECORD_LEN: usize = 8 + 8 + 32 + 1 + 16 + 16; // magic(8) + next_leaf(8) + digest(32) + tier(1) + mac_salt(16) + mac(16) = 81
 
-const OTS_HWM_MAGIC: [u8; 8] = *b"VRNMOHW1";
-const OTS_HWM_RECORD_LEN: usize = 8 + 8 + 16; // magic(8) + hwm_next_leaf(8) + mac(16) = 32
+const OTS_HWM_MAGIC: [u8; 8] = *b"VRNMOHW2";
+const OTS_HWM_RECORD_LEN: usize = 8 + 8 + 16 + 16; // magic(8) + hwm_next_leaf(8) + mac_salt(16) + mac(16) = 48
 
 fn read_u64_le(bytes: &[u8], off: usize) -> Result<u64, PersistError> {
     if bytes.len() < off + 8 {
@@ -121,19 +121,25 @@ impl fmt::Debug for OneTimeOtsLeaf {
 fn derive_ots_wal_cw_key(
     seed: &[u8; 32],
     seq: u64,
+    mac_salt: &[u8; 16],
     label_r: &[u8],
     label_s: &[u8],
 ) -> Result<OneTimeCwKey, PersistError> {
+    if *mac_salt == [0u8; 16] {
+        return Err(PersistError::CorruptWal);
+    }
     let mut h1 = Sha3_256::new();
     h1.update(label_r);
     h1.update(seed);
     h1.update(&seq.to_le_bytes());
+    h1.update(mac_salt);
     let mut r_bytes = h1.finalize();
 
     let mut h2 = Sha3_256::new();
     h2.update(label_s);
     h2.update(seed);
     h2.update(&seq.to_le_bytes());
+    h2.update(mac_salt);
     let mut s_bytes = h2.finalize();
 
     let mut r_raw = reduce(read_u128_le_16(&r_bytes));
@@ -169,6 +175,25 @@ fn has_ots_tmp_residue(dir: &Path) -> Result<bool, PersistError> {
         }
     }
     Ok(false)
+}
+
+/// Remove stale `nest_ots_wal.bin.tmp.*` and `nest_ots_hwm.bin.tmp.*` temporary files left behind
+/// by a pre-rename crash or I/O error (`PRS-01`).
+fn cleanup_ots_tmp_files(dir: &Path) -> Result<(), PersistError> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if let Some(name) = entry.file_name().to_str() {
+            if name.starts_with("nest_ots_wal.bin.tmp.")
+                || name.starts_with("nest_ots_hwm.bin.tmp.")
+            {
+                let path = entry.path();
+                if path.is_file() {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Durable, exclusively locked, MAC-authenticated monotonic OTS burn WAL (`nest_ots_wal.bin` +
@@ -284,6 +309,9 @@ impl OtsWalStore {
             Self::write_and_verify_hwm_record(&dir, chain_id, &key_seed, wal_next)?;
         }
 
+        // PRS-01: Remove stale pre-rename temporary WAL/HWM files after verified recovery.
+        cleanup_ots_tmp_files(&dir)?;
+
         Ok(Self {
             dir,
             chain_id,
@@ -306,17 +334,20 @@ impl OtsWalStore {
         let mut digest = [0u8; 32];
         digest.copy_from_slice(&bytes[16..48]);
         let tier = bytes[48];
+        let mut mac_salt = [0u8; 16];
+        mac_salt.copy_from_slice(&bytes[49..65]);
         let mut mac = [0u8; 16];
-        mac.copy_from_slice(&bytes[49..65]);
+        mac.copy_from_slice(&bytes[65..81]);
 
         let key = derive_ots_wal_cw_key(
             key_seed,
             next_leaf,
-            b"VRNM-OTS-WAL-KEY-R-V1",
-            b"VRNM-OTS-WAL-KEY-S-V1",
+            &mac_salt,
+            b"VRNM-OTS-WAL-KEY-R-V2",
+            b"VRNM-OTS-WAL-KEY-S-V2",
         )?;
         let ctx = ots_wal_context(chain_id, next_leaf);
-        key.verify_context_bytes(&ctx, &bytes[..49], &mac)
+        key.verify_context_bytes(&ctx, &bytes[..65], &mac)
             .map_err(|_| PersistError::MacVerificationFailed)?;
         Ok((next_leaf, digest, tier))
     }
@@ -330,17 +361,20 @@ impl OtsWalStore {
             return Err(PersistError::CorruptWal);
         }
         let hwm_next = read_u64_le(bytes, 8)?;
+        let mut mac_salt = [0u8; 16];
+        mac_salt.copy_from_slice(&bytes[16..32]);
         let mut mac = [0u8; 16];
-        mac.copy_from_slice(&bytes[16..32]);
+        mac.copy_from_slice(&bytes[32..48]);
 
         let key = derive_ots_wal_cw_key(
             key_seed,
             hwm_next,
-            b"VRNM-OTS-HWM-KEY-R-V1",
-            b"VRNM-OTS-HWM-KEY-S-V1",
+            &mac_salt,
+            b"VRNM-OTS-HWM-KEY-R-V2",
+            b"VRNM-OTS-HWM-KEY-S-V2",
         )?;
         let ctx = ots_hwm_context(chain_id, hwm_next);
-        key.verify_context_bytes(&ctx, &bytes[..16], &mac)
+        key.verify_context_bytes(&ctx, &bytes[..32], &mac)
             .map_err(|_| PersistError::MacVerificationFailed)?;
         Ok(hwm_next)
     }
@@ -356,19 +390,22 @@ impl OtsWalStore {
         mac_started: &mut bool,
         renamed: &mut bool,
     ) -> Result<(), PersistError> {
-        let mut body = [0u8; 49];
+        let mac_salt = generate_fresh_mac_salt()?;
+        let mut body = [0u8; 65];
         body[..8].copy_from_slice(&OTS_WAL_MAGIC);
         body[8..16].copy_from_slice(&next_leaf.to_le_bytes());
         body[16..48].copy_from_slice(&msg_digest);
         body[48] = tier;
+        body[49..65].copy_from_slice(&mac_salt);
 
-        // HIGH-03: Mark boundary BEFORE deriving the one-time CW-MAC key for `next_leaf`.
+        // HIGH-03 / PRS-01: Mark boundary BEFORE deriving the fresh salted CW-MAC key!
         *mac_started = true;
         let key = derive_ots_wal_cw_key(
             key_seed,
             next_leaf,
-            b"VRNM-OTS-WAL-KEY-R-V1",
-            b"VRNM-OTS-WAL-KEY-S-V1",
+            &mac_salt,
+            b"VRNM-OTS-WAL-KEY-R-V2",
+            b"VRNM-OTS-WAL-KEY-S-V2",
         )?;
         let ctx = ots_wal_context(chain_id, next_leaf);
         let mac = key
@@ -376,8 +413,8 @@ impl OtsWalStore {
             .map_err(|_| PersistError::CorruptWal)?;
 
         let mut record = [0u8; OTS_WAL_RECORD_LEN];
-        record[..49].copy_from_slice(&body);
-        record[49..65].copy_from_slice(&mac);
+        record[..65].copy_from_slice(&body);
+        record[65..81].copy_from_slice(&mac);
 
         let tmp_path = dir.join(format!("nest_ots_wal.bin.tmp.{next_leaf}"));
         let final_path = dir.join(NEST_OTS_WAL_FILE);
@@ -405,15 +442,18 @@ impl OtsWalStore {
         key_seed: &[u8; 32],
         hwm_next: u64,
     ) -> Result<(), PersistError> {
-        let mut body = [0u8; 16];
+        let mac_salt = generate_fresh_mac_salt()?;
+        let mut body = [0u8; 32];
         body[..8].copy_from_slice(&OTS_HWM_MAGIC);
         body[8..16].copy_from_slice(&hwm_next.to_le_bytes());
+        body[16..32].copy_from_slice(&mac_salt);
 
         let key = derive_ots_wal_cw_key(
             key_seed,
             hwm_next,
-            b"VRNM-OTS-HWM-KEY-R-V1",
-            b"VRNM-OTS-HWM-KEY-S-V1",
+            &mac_salt,
+            b"VRNM-OTS-HWM-KEY-R-V2",
+            b"VRNM-OTS-HWM-KEY-S-V2",
         )?;
         let ctx = ots_hwm_context(chain_id, hwm_next);
         let mac = key
@@ -421,8 +461,8 @@ impl OtsWalStore {
             .map_err(|_| PersistError::CorruptWal)?;
 
         let mut record = [0u8; OTS_HWM_RECORD_LEN];
-        record[..16].copy_from_slice(&body);
-        record[16..32].copy_from_slice(&mac);
+        record[..32].copy_from_slice(&body);
+        record[32..48].copy_from_slice(&mac);
 
         let tmp_path = dir.join(format!("nest_ots_hwm.bin.tmp.{hwm_next}"));
         let final_path = dir.join(NEST_OTS_HWM_FILE);

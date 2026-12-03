@@ -232,63 +232,159 @@ theorem lock_state_safety :
                 refine ⟨hlock, by dsimp only; omega, htag_eq, rfl, fun hc => by cases hc⟩
 
 -- ============================================================================
--- 3. Fresh-Nonce Active-Committee BootStatusAck Safety & Catch-Up (`HIGH-01`, `HIGH-05`)
+-- 3. Fresh-Nonce Active-Committee BootStatusAck Safety & Catch-Up (`HIGH-01`, `HIGH-05`, `KRN-03`)
 -- ============================================================================
 
+/-- Unified `BootStatusAck` model mirroring Rust `vernam_primitives::proof_tokens::BootStatusAck`,
+    carrying full replay context and optional Finality QC verification flag (`KRN-03`, `FRM-01`). -/
 structure BootStatusAck where
   validatorId : Nat
+  chainId : Nat
   shardId : Nat
   bootNonce : Nat
   activeCommitteeRoot : Nat
   peerTipHeight : Nat
   peerTipQcHash : Nat
+  hasVerifiedTipQc : Bool
   deriving Repr, DecidableEq
 
-/-- Strict per-ack context check binding `shardId`, `bootNonce`, `activeCommitteeRoot`,
+/-- Boot catch-up quorum mode mirroring Rust `BootQuorumMode` (`KRN-03`).
+    Both modes require `>= p.threshold` (`>= 2f + 1` and `2 * threshold >= N + f + 1`). -/
+inductive BootQuorumMode where
+  | activeCommitteeCatchUp
+  | coordinatedTotalRestart
+  deriving Repr, DecidableEq
+
+/-- Required quorum threshold for `BootQuorumMode` (`KRN-03`): strictly `p.threshold` for both modes. -/
+def bootQuorumRequired (p : BftParams) : BootQuorumMode → Nat
+  | .activeCommitteeCatchUp => p.threshold
+  | .coordinatedTotalRestart => p.threshold
+
+/-- Strict per-ack context check binding `chainId`, `shardId`, `bootNonce`, `activeCommitteeRoot`,
     and committee range (`HIGH-05`). -/
 def BootStatusAck.matchesContext (ack : BootStatusAck) (p : BftParams)
-    (expectedShardId expectedNonce expectedCommRoot : Nat) : Bool :=
+    (expectedChainId expectedShardId expectedNonce expectedCommRoot : Nat) : Bool :=
   (ack.validatorId < p.committeeSize) &&
+  (ack.chainId == expectedChainId) &&
   (ack.shardId == expectedShardId) &&
   (ack.bootNonce == expectedNonce) &&
   (ack.activeCommitteeRoot == expectedCommRoot)
 
-/-- Verify a list of `BootStatusAck` tokens for shard isolation and consistent `peerTipQcHash`
-    at equal heights (`HIGH-05`). -/
-def verifyBootAckQuorum (acks : List BootStatusAck) (p : BftParams)
-    (expectedShardId expectedNonce expectedCommRoot : Nat) : Bool :=
+/-- Check that all `validatorId`s in `acks` are pairwise distinct. -/
+def distinctValidatorIds : List BootStatusAck → Bool
+  | [] => true
+  | a :: rest => rest.all (fun b => b.validatorId != a.validatorId) && distinctValidatorIds rest
+
+/-- Count how many acks in `acks` attest the exact same `(height, hash)` tip (`HIGH-01`, `KRN-03`). -/
+def countTipSupporters (acks : List BootStatusAck) (h hash : Nat) : Nat :=
+  (acks.filter (fun a => a.peerTipHeight == h && a.peerTipQcHash == hash)).length
+
+/-- Exact Rust tip-trust predicate mirroring `verify_boot_ack_quorum` (`KRN-03`):
+    a claimed tip is trusted ONLY if backed by a verified Finality QC (`hasVerifiedTipQc = true`
+    with `peerTipHeight > 0`) OR (`hasVerifiedTipQc = false` and attested by `>= p.threshold`
+    distinct acks in `acks`). -/
+def isTrustedBootTip (acks : List BootStatusAck) (p : BftParams) (a : BootStatusAck) : Bool :=
+  (a.hasVerifiedTipQc && decide (a.peerTipHeight > 0)) ||
+  (!a.hasVerifiedTipQc && decide (countTipSupporters acks a.peerTipHeight a.peerTipQcHash ≥ p.threshold))
+
+/-- Valid boot-quorum participant predicate mirroring Rust `verify_boot_ack_quorum` (`KRN-03`):
+    either trusted (`qc_verified` or `>= p.threshold` agreeing supporters) or genesis `(height = 0, no QC)`. -/
+def isValidBootParticipant (acks : List BootStatusAck) (p : BftParams) (a : BootStatusAck) : Bool :=
+  isTrustedBootTip acks p a || (a.peerTipHeight == 0 && !a.hasVerifiedTipQc)
+
+/-- Unified `verifyBootAckQuorum` matching Rust `vernam_primitives::proof_tokens::verify_boot_ack_quorum`
+    (`KRN-03`, `FRM-01`):
+    1. Enforces `p.isValid`, `p.threshold <= acks.length <= p.committeeSize`, strict context match,
+       and pairwise distinct signer `validatorId`s.
+    2. Requires `>= p.threshold` valid participants (`isValidBootParticipant`) and at least one
+       trusted tip (`isTrustedBootTip`).
+    3. Rejects equal-height hash conflicts ONLY among **trusted** acks (unproven Byzantine acks
+       cannot DoS an honest quorum). -/
+def verifyBootAckQuorum (acks : List BootStatusAck) (p : BftParams) (mode : BootQuorumMode)
+    (expectedChainId expectedShardId expectedNonce expectedCommRoot : Nat) : Bool :=
+  let req := bootQuorumRequired p mode
+  let validCount := (acks.filter (isValidBootParticipant acks p)).length
+  let trusted := acks.filter (isTrustedBootTip acks p)
   p.isValid &&
-  (acks.length ≥ p.maxFaults + 1) &&
-  (acks.length ≤ p.committeeSize) &&
-  acks.all (fun a => a.matchesContext p expectedShardId expectedNonce expectedCommRoot) &&
-  acks.all (fun a => acks.all (fun b =>
+  decide (acks.length ≥ req) &&
+  decide (acks.length ≤ p.committeeSize) &&
+  acks.all (fun a => a.matchesContext p expectedChainId expectedShardId expectedNonce expectedCommRoot) &&
+  distinctValidatorIds acks &&
+  decide (validCount ≥ req) &&
+  decide (trusted.length > 0) &&
+  trusted.all (fun a => trusted.all (fun b =>
     !(a.peerTipHeight == b.peerTipHeight) || (a.peerTipQcHash == b.peerTipQcHash)))
 
-/-- Theorem (`boot_ack_cross_shard_rejected`, `HIGH-05`):
+/-- Maximum trusted tip height selected across all trusted acks in `acks` (`HIGH-01`, `KRN-03`). -/
+def selectTrustedMaxTipHeight (acks : List BootStatusAck) (p : BftParams) : Nat :=
+  (acks.filter (isTrustedBootTip acks p)).foldl (fun acc a => max acc a.peerTipHeight) 0
+
+/-- Verified boot tip `(maxTipHeight, maxTipHash)` mirroring Rust `verify_boot_ack_quorum` (`KRN-03`). -/
+def selectVerifiedBootTip (acks : List BootStatusAck) (p : BftParams) (mode : BootQuorumMode)
+    (expectedChainId expectedShardId expectedNonce expectedCommRoot : Nat) : Option (Nat × Nat) :=
+  if !verifyBootAckQuorum acks p mode expectedChainId expectedShardId expectedNonce expectedCommRoot then
+    none
+  else
+    let trusted := acks.filter (isTrustedBootTip acks p)
+    match trusted with
+    | [] => none
+    | first :: rest =>
+      some (rest.foldl
+        (fun acc a => if a.peerTipHeight > acc.1 then (a.peerTipHeight, a.peerTipQcHash) else acc)
+        (first.peerTipHeight, first.peerTipQcHash))
+
+/-- Theorem (`boot_ack_cross_shard_rejected`, `HIGH-05`, `FRM-01`):
     Any `BootStatusAck` signed for a different shard (`ack.shardId ≠ expectedShardId`)
     is strictly rejected by `verifyBootAckQuorum`, closing cross-shard boot-ack replay! -/
 theorem boot_ack_cross_shard_rejected (acks : List BootStatusAck) (bad : BootStatusAck)
-    (p : BftParams) (expectedShardId expectedNonce expectedCommRoot : Nat)
+    (p : BftParams) (mode : BootQuorumMode)
+    (expectedChainId expectedShardId expectedNonce expectedCommRoot : Nat)
     (hmem : bad ∈ acks) (hshard : bad.shardId ≠ expectedShardId) :
-    verifyBootAckQuorum acks p expectedShardId expectedNonce expectedCommRoot = false := by
+    verifyBootAckQuorum acks p mode expectedChainId expectedShardId expectedNonce expectedCommRoot = false := by
   unfold verifyBootAckQuorum
-  have hbad : bad.matchesContext p expectedShardId expectedNonce expectedCommRoot = false := by
+  have hbad : bad.matchesContext p expectedChainId expectedShardId expectedNonce expectedCommRoot = false := by
     unfold BootStatusAck.matchesContext
     have hne : (bad.shardId == expectedShardId) = false := beq_false_of_ne hshard
     simp [hne]
-  have hall : acks.all (fun a => a.matchesContext p expectedShardId expectedNonce expectedCommRoot) = false := by
-    cases h : acks.all (fun a => a.matchesContext p expectedShardId expectedNonce expectedCommRoot)
+  have hall : acks.all (fun a => a.matchesContext p expectedChainId expectedShardId expectedNonce expectedCommRoot) = false := by
+    cases h : acks.all (fun a => a.matchesContext p expectedChainId expectedShardId expectedNonce expectedCommRoot)
     · rfl
     · have ht := List.all_eq_true.mp h bad hmem
       rw [hbad] at ht
       cases ht
   simp [hall]
 
-/-- Boot catch-up state machine modeling `BootMode::BootSyncOnly` -> `BootMode::Active` (`HIGH-01`). -/
+/-- Boot catch-up state machine modeling `BootMode::BootSyncOnly` -> `BootMode::Active` (`HIGH-01`, `KRN-03`). -/
 inductive BootSyncMode where
   | active
   | bootSyncOnly (targetHeight targetHash : Nat)
   deriving Repr, DecidableEq
+
+/-- Modeling `KernelEngine::complete_boot_sync_with_acks` (`KRN-03`):
+    - `peerTipHeight > localHeight`: stay in `bootSyncOnly peerTipHeight peerTipHash`.
+    - `peerTipHeight < localHeight`: fail closed (`none`)!
+    - `peerTipHeight = localHeight`: unlock `.active` ONLY if `peerTipHash = localHash`. -/
+def completeBootSyncMode (localHeight localHash peerTipHeight peerTipHash : Nat) :
+    Option BootSyncMode :=
+  if peerTipHeight > localHeight then
+    some (.bootSyncOnly peerTipHeight peerTipHash)
+  else if peerTipHeight < localHeight then
+    none
+  else if peerTipHash == localHash then
+    some .active
+  else
+    none
+
+/-- Theorem (`complete_boot_sync_rejects_local_ahead_of_quorum`, `KRN-03` formal closure):
+    When `peerTipHeight < localHeight`, `completeBootSyncMode` ALWAYS fails closed (`none`)
+    and NEVER blindly promotes the node into `BootSyncMode.active`! -/
+theorem complete_boot_sync_rejects_local_ahead_of_quorum
+    (localHeight localHash peerTipHeight peerTipHash : Nat)
+    (hahead : peerTipHeight < localHeight) :
+    completeBootSyncMode localHeight localHash peerTipHeight peerTipHash = none := by
+  unfold completeBootSyncMode
+  have hnotgt : ¬(peerTipHeight > localHeight) := by omega
+  simp [hnotgt, hahead]
 
 /-- Apply one QC-verified historical catch-up wave during `bootSyncOnly` (`HIGH-01`). -/
 def stepBootCatchup (mode : BootSyncMode) (curHeight newHash : Nat) : BootSyncMode × Nat :=
@@ -299,22 +395,48 @@ def stepBootCatchup (mode : BootSyncMode) (curHeight newHash : Nat) : BootSyncMo
     if nextH ≥ targetH && newHash == targetHash then (.active, nextH)
     else (.bootSyncOnly targetH targetHash, nextH)
 
-/-- Theorem (`boot_sync_catchup_liveness`, `HIGH-01`):
-    A lagging rebooted node at `curHeight < targetHeight` is NEVER deadlocked in
-    `bootSyncOnly`: applying `targetHeight - curHeight` QC-verified catch-up waves reaches
-    `targetHeight` and transitions smoothly into `BootSyncMode.active` upon matching
-    `targetHash`! -/
-theorem boot_sync_catchup_liveness (curHeight targetHeight targetHash : Nat)
-    (hlag : curHeight < targetHeight) :
-    ∃ steps : Nat,
-      steps = targetHeight - curHeight ∧
-      steps > 0 ∧
-      (stepBootCatchup (.bootSyncOnly targetHeight targetHash) (targetHeight - 1) targetHash =
-        (.active, targetHeight)) := by
-  refine ⟨targetHeight - curHeight, rfl, by omega, ?_⟩
-  unfold stepBootCatchup
-  have hEq : targetHeight - 1 + 1 = targetHeight := by omega
-  simp [hEq]
+/-- Apply `n` sequential QC-verified historical catch-up waves where wave `h` commits header hash
+    `hashAt h` (`FRM-01` inductive catch-up iterator). -/
+def stepBootCatchupN : Nat → BootSyncMode → Nat → (Nat → Nat) → BootSyncMode × Nat
+  | 0, mode, curHeight, _ => (mode, curHeight)
+  | n + 1, mode, curHeight, hashAt =>
+    let (mode', nextH) := stepBootCatchup mode curHeight (hashAt (curHeight + 1))
+    stepBootCatchupN n mode' nextH hashAt
+
+private theorem stepBootCatchupN_reaches_active (k curHeight targetHash : Nat) (hashAt : Nat → Nat)
+    (hk : k > 0) (htarget : hashAt (curHeight + k) = targetHash) :
+    stepBootCatchupN k (.bootSyncOnly (curHeight + k) targetHash) curHeight hashAt =
+      (.active, curHeight + k) := by
+  induction k generalizing curHeight with
+  | zero => omega
+  | succ m ih =>
+    cases m with
+    | zero =>
+      simp only [stepBootCatchupN, stepBootCatchup]
+      have hheq : (hashAt (curHeight + 1) == targetHash) = true := beq_iff_eq.mpr htarget
+      simp [hheq]
+    | succ r =>
+      simp only [stepBootCatchupN, stepBootCatchup]
+      have hlt : ¬(curHeight + 1 ≥ curHeight + (r + 1 + 1)) := by omega
+      simp only [hlt, decide_false, Bool.false_and, Bool.false_eq_true, ↓reduceIte]
+      have hrew : curHeight + (r + 1 + 1) = (curHeight + 1) + (r + 1) := by omega
+      rw [hrew] at htarget ⊢
+      exact ih (curHeight + 1) (by omega) htarget
+
+/-- Inductive Theorem (`boot_sync_catchup_liveness`, `HIGH-01`, `FRM-01`):
+    A lagging rebooted node at ANY `curHeight < targetHeight` is NEVER deadlocked in
+    `bootSyncOnly`: iterating `stepBootCatchupN` for `steps = targetHeight - curHeight`
+    QC-verified catch-up waves provably reaches `(.active, targetHeight)` by induction! -/
+theorem boot_sync_catchup_liveness (curHeight targetHeight targetHash : Nat) (hashAt : Nat → Nat)
+    (hlag : curHeight < targetHeight) (htarget : hashAt targetHeight = targetHash) :
+    stepBootCatchupN (targetHeight - curHeight)
+      (.bootSyncOnly targetHeight targetHash) curHeight hashAt =
+      (.active, targetHeight) := by
+  have hsum : curHeight + (targetHeight - curHeight) = targetHeight := by omega
+  have hres := stepBootCatchupN_reaches_active (targetHeight - curHeight) curHeight targetHash hashAt
+    (by omega) (by rw [hsum]; exact htarget)
+  rw [hsum] at hres
+  exact hres
 
 /-- Counting intersection lemma (pigeonhole over finite subsets of `N` committee members):
     If `ackCount` distinct active-committee members sign a fresh-nonce `BootStatusAck`,
@@ -331,30 +453,7 @@ theorem boot_status_ack_honest_intersection (p : BftParams) (ackCount byzCount h
   · intro h1; omega
   · intro h2; omega
 
-/-- Boot status ack tip claim modeling `BootStatusAck` + optional QC proof (`HIGH-01`). -/
-structure BootAckClaim where
-  validatorId : Nat
-  peerTipHeight : Nat
-  peerTipQcHash : Nat
-  hasVerifiedTipQc : Bool
-  deriving Repr, DecidableEq
-
-/-- Count how many acks in `acks` attest the exact same `(height, hash)` tip (`HIGH-01`). -/
-def countTipSupporters (acks : List BootAckClaim) (h hash : Nat) : Nat :=
-  (acks.filter (fun a => a.peerTipHeight == h && a.peerTipQcHash == hash)).length
-
-/-- Exact Rust tip-trust predicate mirroring `verify_boot_ack_quorum` (`HIGH-01`):
-    a claimed tip is trusted ONLY if backed by a verified Finality QC (`hasVerifiedTipQc = true`
-    with `peerTipHeight > 0`) OR attested by `>= f + 1` distinct acks in `acks`. -/
-def isTrustedBootTip (acks : List BootAckClaim) (p : BftParams) (a : BootAckClaim) : Bool :=
-  (a.hasVerifiedTipQc && decide (a.peerTipHeight > 0)) ||
-  decide (countTipSupporters acks a.peerTipHeight a.peerTipQcHash ≥ p.maxFaults + 1)
-
-/-- Maximum trusted tip height selected across all trusted acks in `acks` (`HIGH-01`). -/
-def selectTrustedMaxTipHeight (acks : List BootAckClaim) (p : BftParams) : Nat :=
-  (acks.filter (isTrustedBootTip acks p)).foldl (fun acc a => max acc a.peerTipHeight) 0
-
-private theorem foldl_max_le (xs : List BootAckClaim) (init bound : Nat)
+private theorem foldl_max_le (xs : List BootStatusAck) (init bound : Nat)
     (hinit : init ≤ bound) (hxs : ∀ a ∈ xs, a.peerTipHeight ≤ bound) :
     xs.foldl (fun acc a => max acc a.peerTipHeight) init ≤ bound := by
   induction xs generalizing init with
@@ -364,6 +463,26 @@ private theorem foldl_max_le (xs : List BootAckClaim) (init bound : Nat)
     have hx : x.peerTipHeight ≤ bound := hxs x (List.mem_cons_self ..)
     have hnext : max init x.peerTipHeight ≤ bound := by omega
     exact ih (max init x.peerTipHeight) hnext (fun a ha => hxs a (List.mem_cons_of_mem _ ha))
+
+private theorem foldl_max_ge_init (xs : List BootStatusAck) (init : Nat) :
+    init ≤ xs.foldl (fun acc a => max acc a.peerTipHeight) init := by
+  induction xs generalizing init with
+  | nil => exact Nat.le_refl _
+  | cons x rest ih =>
+    simp only [List.foldl_cons]
+    have h1 : init ≤ max init x.peerTipHeight := Nat.le_max_left _ _
+    exact Nat.le_trans h1 (ih _)
+
+private theorem foldl_max_ge_mem (xs : List BootStatusAck) (init : Nat) (a : BootStatusAck)
+    (ha : a ∈ xs) :
+    a.peerTipHeight ≤ xs.foldl (fun acc x => max acc x.peerTipHeight) init := by
+  induction xs generalizing init with
+  | nil => cases ha
+  | cons x rest ih =>
+    simp only [List.foldl_cons]
+    rcases List.mem_cons.mp ha with rfl | htl
+    · exact Nat.le_trans (Nat.le_max_right init a.peerTipHeight) (foldl_max_ge_init rest _)
+    · exact ih (max init x.peerTipHeight) htl
 
 private theorem filter_empty_of_all_false {α : Type} (xs : List α) (f : α → Bool)
     (hfalse : ∀ x ∈ xs, f x = false) : xs.filter f = [] := by
@@ -382,19 +501,22 @@ private theorem filter_length_le {α : Type} (xs : List α) (f : α → Bool) :
     simp only [List.filter_cons]
     cases f x <;> simp <;> omega
 
-/-- Theorem (`f1_byzantine_boot_ack_cannot_poison_tip`, `HIGH-01` formal closure):
-    Under standard BFT `N = 3f + 1` (`p.maxFaults >= 1`), up to `f` Byzantine validators
+/-- Theorem (`f1_byzantine_boot_ack_cannot_poison_tip`, `HIGH-01`, `KRN-03`, `FRM-01`):
+    Under any valid BFT parameters (`p.threshold >= 2f + 1 > f`), up to `f` Byzantine validators
     submitting unproven `BootStatusAck` claims (`hasVerifiedTipQc = false`) with fabricated
-    heights `> honestMaxHeight` (e.g. `u64::MAX` or `honestMaxHeight + 1`) can NEVER satisfy
-    `isTrustedBootTip` and can NEVER poison `selectTrustedMaxTipHeight` above `honestMaxHeight`! -/
+    heights `> honestMaxHeight` (e.g. `u64::MAX`) can NEVER satisfy `isTrustedBootTip` and can
+    NEVER poison `selectTrustedMaxTipHeight` above `honestMaxHeight`! -/
 theorem f1_byzantine_boot_ack_cannot_poison_tip
-    (honestAcks byzAcks : List BootAckClaim) (p : BftParams) (honestMaxHeight : Nat)
+    (honestAcks byzAcks : List BootStatusAck) (p : BftParams) (honestMaxHeight : Nat)
     (hvalid : p.isValid = true)
     (hbyz_len : byzAcks.length ≤ p.maxFaults)
     (hhonest_bound : ∀ a ∈ honestAcks, a.peerTipHeight ≤ honestMaxHeight)
     (hbyz_unproven : ∀ b ∈ byzAcks, b.hasVerifiedTipQc = false ∧ b.peerTipHeight > honestMaxHeight) :
     selectTrustedMaxTipHeight (honestAcks ++ byzAcks) p ≤ honestMaxHeight := by
-  have _ := hvalid
+  have hthr : p.threshold ≥ 2 * p.maxFaults + 1 := by
+    unfold BftParams.isValid at hvalid
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hvalid
+    omega
   unfold selectTrustedMaxTipHeight
   apply foldl_max_le _ 0 honestMaxHeight (Nat.zero_le _)
   intro a ha
@@ -405,7 +527,7 @@ theorem f1_byzantine_boot_ack_cannot_poison_tip
   · rcases hbyz_unproven a hbyz with ⟨hnoqc, hgt⟩
     unfold isTrustedBootTip at htrust
     rw [hnoqc] at htrust
-    simp only [Bool.false_and, Bool.false_or, decide_eq_true_eq] at htrust
+    simp only [Bool.false_and, Bool.false_or, Bool.not_false, Bool.true_and, decide_eq_true_eq] at htrust
     unfold countTipSupporters at htrust
     rw [List.filter_append] at htrust
     have hhon_empty :
@@ -419,6 +541,40 @@ theorem f1_byzantine_boot_ack_cannot_poison_tip
     have hle := filter_length_le byzAcks
       (fun x => x.peerTipHeight == a.peerTipHeight && x.peerTipQcHash == a.peerTipQcHash)
     omega
+
+/-- Theorem (`boot_quorum_prevents_stale_tip_unlock`, `KRN-03` formal closure):
+    Under any valid BFT parameters (`2 * p.threshold >= p.committeeSize + p.maxFaults + 1`),
+    a finalized quorum `qFinal >= p.threshold` and a valid-participant boot quorum `qBoot >= p.threshold`
+    MUST overlap in at least `p.maxFaults + 1` validators (at least 1 honest validator `v*`).
+    Whenever that overlapping honest validator `v* ∈ acks` is a valid participant at
+    `v*.peerTipHeight >= finalizedTipHeight > 0`, `v*` MUST be trusted (`isTrustedBootTip = true`)
+    and `selectTrustedMaxTipHeight acks p >= finalizedTipHeight`, defeating stale-tip unlocks! -/
+theorem boot_quorum_prevents_stale_tip_unlock
+    (p : BftParams) (qFinal qBoot : Nat) (acks : List BootStatusAck)
+    (vStar : BootStatusAck) (finalizedTipHeight : Nat)
+    (hvalid : p.isValid = true)
+    (hqf : qFinal ≥ p.threshold) (_hqf_le : qFinal ≤ p.committeeSize)
+    (hqb : qBoot ≥ p.threshold) (_hqb_le : qBoot ≤ p.committeeSize)
+    (hfinal_pos : finalizedTipHeight > 0)
+    (hv_mem : vStar ∈ acks)
+    (hv_part : isValidBootParticipant acks p vStar = true)
+    (hv_height : vStar.peerTipHeight ≥ finalizedTipHeight) :
+    (qFinal + qBoot ≥ p.committeeSize + p.maxFaults + 1) ∧
+    selectTrustedMaxTipHeight acks p ≥ finalizedTipHeight := by
+  have hinter : qFinal + qBoot ≥ p.committeeSize + p.maxFaults + 1 := by
+    unfold BftParams.isValid at hvalid
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hvalid
+    omega
+  refine ⟨hinter, ?_⟩
+  unfold isValidBootParticipant at hv_part
+  have hne0 : (vStar.peerTipHeight == 0) = false := beq_false_of_ne (by omega)
+  rw [hne0] at hv_part
+  simp only [Bool.false_and, Bool.or_false] at hv_part
+  have hv_filt : vStar ∈ acks.filter (isTrustedBootTip acks p) :=
+    List.mem_filter.mpr ⟨hv_mem, hv_part⟩
+  have hge := foldl_max_ge_mem (acks.filter (isTrustedBootTip acks p)) 0 vStar hv_filt
+  unfold selectTrustedMaxTipHeight
+  omega
 
 -- ============================================================================
 -- 4. BGW Unique Decoding Bound & PSS Zero-Polynomial Refresh (`shamir.rs`)

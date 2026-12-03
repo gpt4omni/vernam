@@ -292,7 +292,102 @@ def genOtsVectors (count seed : Nat) : List String × Nat :=
   let (rest, st') := loop extra seed OtsWindow.empty []
   (init ++ rest, st')
 
-/-- Generate complete canonical JSON conformance bundle distributed across all 7 subsystems. -/
+/-- Generate CommitGate wave-transition, freeze-gate, skipped-epoch mint, and boot-ack quorum
+    conformance vectors (`FRM-01`, `KRN-01`, `KRN-02`, `KRN-03`). -/
+def genCommitGateWaveAndFreezeVectors : List String :=
+  let p4 : BftParams := { committeeSize := 4, maxFaults := 1, threshold := 3 }
+  let baseSt : KernelStateHeader := KernelStateHeader.genesis 1 0 p4
+  let lockedSt : KernelStateHeader :=
+    { baseSt with
+      lockState := { baseSt.lockState with hasLock := true, lockedHeight := 1, lockedView := 5 } }
+  let qcCtx : ReplayContext := { chainId := 1, shardId := 0, epoch := 0, poolId := 0, domainTag := 1 }
+  let qcOk : VerifiedQuorumCert := { digest := 9001, voteCount := 3, ctx := qcCtx }
+  let honestOps : WaveOpsInput :=
+    { authPayloadDigest := 111
+      authSignerAddr := 222
+      authOtsLeaf := 0
+      authContext := { chainId := 1, shardId := 0, epoch := 0, poolId := 0, domainTag := 10 }
+      withdrawQcDigest := 333
+      withdrawQcHeight := 1
+      withdrawQcView := 0
+      withdrawQcContext := { chainId := 1, shardId := 0, epoch := 0, poolId := 1, domainTag := 11 }
+      withdrawQcCommitteeRoot := 777 }
+  let swappedAuthCtxOps : WaveOpsInput :=
+    { honestOps with authContext := { honestOps.authContext with epoch := 999 } }
+  let swappedWithdrawCommOps : WaveOpsInput :=
+    { honestOps with withdrawQcCommitteeRoot := 888 }
+  let chBound : ClaimedHeaderCheck :=
+    { headerHash := 9001
+      chainId := 1
+      height := 1
+      view := 0
+      prevHeaderHash := 42
+      txRoot := computeWaveOpsRoot honestOps }
+  let decisionStr : StageFreezeDecision → String
+    | .accepted => "accepted"
+    | .rejectUnbound => "reject_unbound"
+    | .rejectStaleHeight => "reject_stale_height"
+    | .rejectStaleView => "reject_stale_view"
+    | .freezeByzantineQuorum _ => "freeze_byzantine_quorum"
+  let mkFreezeVec (name : String) (d : StageFreezeDecision) (stepFreezes : Bool) : String :=
+    "{" ++
+      "\"case\":" ++ jsonStr name ++ "," ++
+      "\"decision\":" ++ jsonStr (decisionStr d) ++ "," ++
+      "\"step_freezes\":" ++ jsonBool stepFreezes ++
+    "}"
+  let dAccepted :=
+    evaluateStageWaveFreezeGate baseSt 42 qcOk 1 0 9001 (computeWaveOpsRoot honestOps) (some chBound) true
+  let dSwapAuth :=
+    evaluateStageWaveFreezeGate baseSt 42 qcOk 1 0 9001 (computeWaveOpsRoot swappedAuthCtxOps) (some chBound) false
+  let sSwapAuth :=
+    (stepCommitGate baseSt (.emergencySafetyFreeze 42 qcOk 1 0 9001 swappedAuthCtxOps (some chBound))).isSome
+  let dSwapWithdraw :=
+    evaluateStageWaveFreezeGate baseSt 42 qcOk 1 0 9001 (computeWaveOpsRoot swappedWithdrawCommOps) (some chBound) false
+  let sSwapWithdraw :=
+    (stepCommitGate baseSt (.emergencySafetyFreeze 42 qcOk 1 0 9001 swappedWithdrawCommOps (some chBound))).isSome
+  let dStaleHeight :=
+    evaluateStageWaveFreezeGate baseSt 42 qcOk 2 0 9001 (computeWaveOpsRoot honestOps) (some chBound) false
+  let sStaleHeight :=
+    (stepCommitGate baseSt (.emergencySafetyFreeze 42 qcOk 2 0 9001 honestOps (some chBound))).isSome
+  let dStaleView :=
+    evaluateStageWaveFreezeGate lockedSt 42 qcOk 1 0 9001 (computeWaveOpsRoot honestOps) (some chBound) false
+  let sStaleView :=
+    (stepCommitGate lockedSt (.emergencySafetyFreeze 42 qcOk 1 0 9001 honestOps (some chBound))).isSome
+  let dFreezeBound :=
+    evaluateStageWaveFreezeGate baseSt 42 qcOk 1 0 9001 (computeWaveOpsRoot honestOps) (some chBound) false
+  let sFreezeBound :=
+    (stepCommitGate baseSt (.emergencySafetyFreeze 42 qcOk 1 0 9001 honestOps (some chBound))).isSome
+  -- Skipped-epoch mint check (KRN-02): advance epoch 0 -> 1 without minting, then mint epoch 1
+  let skippedMintOk : Bool :=
+    match stepLedger LedgerState.genesis .advanceEpoch with
+    | none => false
+    | some l1 =>
+      match stepLedger l1 (.mintEpoch 1 (smoothEpochReward 1)) with
+      | none => false
+      | some l2 => l2.supply.lastMintedEpoch == some 1 && l2.supply.totalMinted == smoothEpochReward 1
+  -- Boot-ack quorum check (KRN-03): f + 1 (2 of 4) rejected, 2f + 1 (3 of 4) accepted, local ahead rejected
+  let mkAck (vid h hash : Nat) (hasQc : Bool) : BootStatusAck :=
+    { validatorId := vid, chainId := 1, shardId := 0, bootNonce := 77,
+      activeCommitteeRoot := 777, peerTipHeight := h, peerTipQcHash := hash, hasVerifiedTipQc := hasQc }
+  let bootF1Rejected :=
+    !verifyBootAckQuorum [mkAck 0 10 555 true, mkAck 1 10 555 true] p4 .activeCommitteeCatchUp 1 0 77 777
+  let boot2F1Accepted :=
+    verifyBootAckQuorum [mkAck 0 10 555 true, mkAck 1 10 555 true, mkAck 2 10 555 true]
+      p4 .activeCommitteeCatchUp 1 0 77 777
+  let bootAheadRejected := (completeBootSyncMode 10 555 9 444).isNone
+  [ mkFreezeVec "accepted_valid" dAccepted false,
+    mkFreezeVec "krn01_swap_auth_context" dSwapAuth sSwapAuth,
+    mkFreezeVec "krn01_swap_withdraw_qc_committee" dSwapWithdraw sSwapWithdraw,
+    mkFreezeVec "stale_height_never_freezes" dStaleHeight sStaleHeight,
+    mkFreezeVec "stale_view_never_freezes" dStaleView sStaleView,
+    mkFreezeVec "quorum_bound_invalid_freezes" dFreezeBound sFreezeBound,
+    "{\"case\":\"krn02_skipped_epoch_mint\",\"ok\":" ++ jsonBool skippedMintOk ++
+      ",\"epoch1_reward\":" ++ toString (smoothEpochReward 1) ++ "}",
+    "{\"case\":\"krn03_boot_quorum_and_ahead\",\"f1_rejected\":" ++ jsonBool bootF1Rejected ++
+      ",\"quorum_2f1_accepted\":" ++ jsonBool boot2F1Accepted ++
+      ",\"local_ahead_rejected\":" ++ jsonBool bootAheadRejected ++ "}" ]
+
+/-- Generate complete canonical JSON conformance bundle distributed across all subsystems. -/
 def generateConformanceJson (totalCount seed : Nat) : String :=
   let perSuite := Nat.max 12 ((totalCount + 6) / 7)
   let (fieldVecs, ifmaVecs, s1) := genFieldAndIfmaVectors perSuite seed
@@ -301,9 +396,10 @@ def generateConformanceJson (totalCount seed : Nat) : String :=
   let (bftVecs, s4) := genBftBgwVectors perSuite s3
   let (randVecs, s5) := genRandomnessVectors perSuite s4
   let (otsVecs, _) := genOtsVectors perSuite s5
+  let waveFreezeVecs := genCommitGateWaveAndFreezeVectors
   let actualTotal :=
     fieldVecs.length + ifmaVecs.length + supplyVecs.length + spdzVecs.length +
-    bftVecs.length + randVecs.length + otsVecs.length
+    bftVecs.length + randVecs.length + otsVecs.length + waveFreezeVecs.length
   "{" ++
     "\"schema_version\":1," ++
     "\"lean_toolchain\":" ++ jsonStr "leanprover/lean4:v4.35.0" ++ "," ++
@@ -316,7 +412,8 @@ def generateConformanceJson (totalCount seed : Nat) : String :=
     "\"spdz_mac\":[" ++ joinComma spdzVecs ++ "]," ++
     "\"bft_bgw\":[" ++ joinComma bftVecs ++ "]," ++
     "\"certified_randomness\":[" ++ joinComma randVecs ++ "]," ++
-    "\"commit_gate_ots\":[" ++ joinComma otsVecs ++ "]" ++
+    "\"commit_gate_ots\":[" ++ joinComma otsVecs ++ "]," ++
+    "\"commit_gate_wave_freeze\":[" ++ joinComma waveFreezeVecs ++ "]" ++
   "}"
 
 end VernamKernel.Conformance

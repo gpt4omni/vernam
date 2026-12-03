@@ -266,12 +266,21 @@ pub fn sum_bonded_balances(bonded: &BTreeMap<AccountId, u64>) -> Option<u64> {
     Some(sum)
 }
 
+fn hash_verified_auth<T>(h: &mut Sha3_256, auth: &VerifiedAuth<T>) {
+    h.update(&auth.auth_digest());
+    h.update(&auth.context().to_canonical_bytes());
+    h.update(&auth.payload_digest());
+    h.update(&auth.signer_addr());
+    h.update(&auth.ots_leaf().to_le_bytes());
+}
+
 /// Compute the complete canonical SHA3-256 commitment over ALL fields of [`WaveProposal`]
-/// (`CRIT-02`, `HIGH-02`), eliminating post-QC payload substitution on both checkpoint and
-/// micro-waves.
+/// (`CRIT-02`, `HIGH-02`, `KRN-01`), including `VerifiedAuth::context()` across all 6
+/// authenticated transaction lists and `withdraw_qc.{context, committee_root, bft_params}` on
+/// `shield_withdrawals`, eliminating post-QC payload or auth-context substitution.
 pub fn compute_wave_ops_root(proposal: &WaveProposal<'_>) -> [u8; 32] {
     let mut h = Sha3_256::new();
-    h.update(b"VRNM-WAVE-OPS-ROOT-V3");
+    h.update(b"VRNM-WAVE-OPS-ROOT-V4");
     h.update(&proposal.new_height.to_le_bytes());
     h.update(&proposal.new_view.to_le_bytes());
 
@@ -283,16 +292,12 @@ pub fn compute_wave_ops_root(proposal: &WaveProposal<'_>) -> [u8; 32] {
 
     h.update(&(proposal.unbond_txs.len() as u64).to_le_bytes());
     for auth in proposal.unbond_txs {
-        h.update(&auth.payload_digest());
-        h.update(&auth.signer_addr());
-        h.update(&auth.ots_leaf().to_le_bytes());
+        hash_verified_auth(&mut h, auth);
     }
 
     h.update(&(proposal.bond_txs.len() as u64).to_le_bytes());
     for auth in proposal.bond_txs {
-        h.update(&auth.payload_digest());
-        h.update(&auth.signer_addr());
-        h.update(&auth.ots_leaf().to_le_bytes());
+        hash_verified_auth(&mut h, auth);
     }
     match proposal.mint_epoch {
         None => h.update(&[0u8]),
@@ -306,16 +311,12 @@ pub fn compute_wave_ops_root(proposal: &WaveProposal<'_>) -> [u8; 32] {
 
     h.update(&(proposal.express_txs.len() as u64).to_le_bytes());
     for auth in proposal.express_txs {
-        h.update(&auth.payload_digest());
-        h.update(&auth.signer_addr());
-        h.update(&auth.ots_leaf().to_le_bytes());
+        hash_verified_auth(&mut h, auth);
     }
 
     h.update(&(proposal.create_and_fund_txs.len() as u64).to_le_bytes());
     for auth in proposal.create_and_fund_txs {
-        h.update(&auth.payload_digest());
-        h.update(&auth.signer_addr());
-        h.update(&auth.ots_leaf().to_le_bytes());
+        hash_verified_auth(&mut h, auth);
     }
 
     h.update(&(proposal.open_pools.len() as u64).to_le_bytes());
@@ -325,24 +326,29 @@ pub fn compute_wave_ops_root(proposal: &WaveProposal<'_>) -> [u8; 32] {
 
     h.update(&(proposal.shield_deposits.len() as u64).to_le_bytes());
     for auth in proposal.shield_deposits {
-        h.update(&auth.payload_digest());
-        h.update(&auth.signer_addr());
-        h.update(&auth.ots_leaf().to_le_bytes());
+        hash_verified_auth(&mut h, auth);
     }
 
     h.update(&(proposal.shield_withdrawals.len() as u64).to_le_bytes());
     for wd in proposal.shield_withdrawals {
-        h.update(&wd.auth.payload_digest());
-        h.update(&wd.auth.signer_addr());
-        h.update(&wd.auth.ots_leaf().to_le_bytes());
+        hash_verified_auth(&mut h, &wd.auth);
         h.update(&wd.withdraw_qc.digest());
         h.update(&wd.withdraw_qc.height().to_le_bytes());
         h.update(&wd.withdraw_qc.view().to_le_bytes());
+        h.update(&wd.withdraw_qc.context().to_canonical_bytes());
+        h.update(&wd.withdraw_qc.committee_root());
+        h.update(&(wd.withdraw_qc.bft_params().committee_size as u64).to_le_bytes());
+        h.update(&(wd.withdraw_qc.bft_params().threshold as u64).to_le_bytes());
     }
 
     h.update(&(proposal.spdz_solvency_anomalies.len() as u64).to_le_bytes());
     for anomaly in proposal.spdz_solvency_anomalies {
         h.update(&anomaly.transcript_digest());
+        h.update(&anomaly.chain_id().to_le_bytes());
+        h.update(&anomaly.shard_id().to_le_bytes());
+        h.update(&anomaly.audit_epoch().to_le_bytes());
+        h.update(&anomaly.committee_root());
+        h.update(&anomaly.pool_id().0.to_le_bytes());
     }
 
     h.update(&(proposal.spdz_f1_rotations.len() as u64).to_le_bytes());
@@ -1258,12 +1264,14 @@ impl KernelEngine {
         )
     }
 
-    /// Complete or anchor the Boot Catch-Up Barrier (`CRIT-R2-04`, `HIGH-01`, `HIGH-05`) using
-    /// `>= f + 1` (active rejoin) or `>= 2f + 1` (coordinated total-network restart) fresh-nonce
-    /// active-committee acks strictly bound to `(chain_id, shard_id, boot_nonce, committee_root)`.
+    /// Complete or anchor the Boot Catch-Up Barrier (`CRIT-R2-04`, `HIGH-01`, `HIGH-05`, `KRN-03`)
+    /// using `>= params.threshold` (`>= 2f + 1`) fresh-nonce active-committee acks strictly bound
+    /// to `(chain_id, shard_id, boot_nonce, committee_root)`.
     ///
-    /// - If `peer_tip_height <= self.header.height`: verifies `peer_tip_qc_hash` against local
-    ///   header hash when at equal height and transitions to `BootMode::Active`.
+    /// - If `peer_tip_height == self.header.height`: verifies `peer_tip_qc_hash` against local
+    ///   header hash and transitions to `BootMode::Active`.
+    /// - If `peer_tip_height < self.header.height`: fails closed with `BootAckMismatch` (`KRN-03`),
+    ///   never blindly promoting a lone node claiming to be ahead of a `2f + 1` quorum.
     /// - If `peer_tip_height > self.header.height`: records `observed_peer_tip` so subsequent
     ///   `stage_catchup_wave` commits advance height to `peer_tip_height` and automatically exit
     ///   `BootSyncOnly` upon matching `peer_tip_qc_hash` (`HIGH-01`), returning `BootSyncRequired`
@@ -1298,13 +1306,16 @@ impl KernelEngine {
             };
             return Err(CommitGateError::BootSyncRequired);
         }
-        if verified_tip.peer_tip_height == self.header.height {
-            let local_hash = self.header.compute_header_hash();
-            if !ct_eq_32(&verified_tip.peer_tip_qc_hash, &local_hash) {
-                return Err(CommitGateError::ProofToken(
-                    ProofTokenError::BootAckMismatch,
-                ));
-            }
+        if verified_tip.peer_tip_height < self.header.height {
+            return Err(CommitGateError::ProofToken(
+                ProofTokenError::BootAckMismatch,
+            ));
+        }
+        let local_hash = self.header.compute_header_hash();
+        if !ct_eq_32(&verified_tip.peer_tip_qc_hash, &local_hash) {
+            return Err(CommitGateError::ProofToken(
+                ProofTokenError::BootAckMismatch,
+            ));
         }
         self.boot_mode = BootMode::Active;
         Ok(verified_tip.peer_tip_height)
@@ -2019,7 +2030,10 @@ impl KernelEngine {
         }
         for &pid in proposal.spdz_f1_rotations {
             // f=1 SPDZ abort rotates spdz_epoch WITHOUT freezing L1 or flipping drain_only!
-            let _ = next_turnstiles.rotate_spdz_epoch(pid);
+            // KRN-06: Reject nonexistent/draining pool IDs or spdz_epoch overflow explicitly.
+            if next_turnstiles.rotate_spdz_epoch(pid).is_err() {
+                return Err(self.fail_or_freeze(quorum_bound_to_proposal, 119, qc.digest()));
+            }
         }
         for anomaly in proposal.spdz_solvency_anomalies {
             if self.validate_anomaly_context(anomaly).is_err()
@@ -2221,6 +2235,9 @@ impl KernelEngine {
         &mut self,
         proposal: &WaveProposal<'_>,
     ) -> Result<KernelStateHeader, CommitGateError> {
+        if self.staged_nonce.is_some() {
+            return Err(CommitGateError::StageAlreadyInFlight);
+        }
         if matches!(self.header.freeze_state, SafetyFreezeState::Frozen { .. }) {
             return Err(CommitGateError::KernelFrozen(self.header.freeze_state));
         }
@@ -2377,7 +2394,9 @@ impl KernelEngine {
                     .map_err(map_led)?;
             }
             for &pid in proposal.spdz_f1_rotations {
-                let _ = next_turnstiles.rotate_spdz_epoch(pid);
+                next_turnstiles
+                    .rotate_spdz_epoch(pid)
+                    .map_err(CommitGateError::Turnstile)?;
             }
             for anomaly in proposal.spdz_solvency_anomalies {
                 self.validate_anomaly_context(anomaly)?;
@@ -3252,5 +3271,398 @@ mod tests {
         honest.finalize_staged_infallible(staged, nonce);
         assert_eq!(honest.header().height(), 1);
         assert_eq!(honest.header().freeze_state(), SafetyFreezeState::Active);
+    }
+
+    #[test]
+    fn test_krn01_context_or_withdraw_qc_swap_never_freezes_l1() {
+        let (signers, pubkeys, comm_root) =
+            make_sorted_committee([[1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32]]);
+        let (evil_signers, evil_pubkeys, evil_comm_root) =
+            make_sorted_committee([[91u8; 32], [92u8; 32], [93u8; 32], [94u8; 32]]);
+        let alice = PqSignerKey::from_seed([0xA1u8; 32], 4).unwrap();
+        let bob = PqSignerKey::from_seed([0xB2u8; 32], 4).unwrap();
+        let accts = [(alice.signer_addr(), 100_000), (bob.signer_addr(), 100_000)];
+
+        // Variant B: Burner-account VerifiedAuth::context() swap on ExpressTx MUST change
+        // compute_wave_ops_root and fail Step 0c with non-freezing UnboundPayload!
+        let mut eng_b = KernelEngine::from_genesis(1, comm_root, &accts).unwrap();
+        let tx = ExpressTx {
+            sender_id: AccountId(0),
+            recipient_id: AccountId(1),
+            amount: 500,
+            fee: 10,
+            ots_leaf: 0,
+        };
+        let good_ctx = ReplayContext::new(1, 0, 0, 0, DomainTag::ExpressTxAuth);
+        let good_sig = alice
+            .sign_auth(0, &good_ctx, &tx.canonical_payload_digest())
+            .unwrap();
+        let good_auth = VerifiedAuth::verify_and_mint(
+            tx,
+            good_ctx,
+            DomainTag::ExpressTxAuth,
+            alice.signer_addr(),
+            &alice.public_key(),
+            0,
+            &good_sig,
+        )
+        .unwrap();
+        let good_slice = [good_auth];
+        let mut honest_p = empty_proposal(1, 0);
+        honest_p.express_txs = &good_slice;
+        let cand_hdr = eng_b.preview_candidate_header(&honest_p).unwrap();
+        let cand_bytes = cand_hdr.to_canonical_bytes();
+        let cand_hash = cand_hdr.compute_header_hash();
+        let honest_qc = sign_qc(1, 0, 1, 0, cand_hash, comm_root, &signers, &pubkeys, 0);
+
+        let bad_ctx = ReplayContext::new(1, 0, 999, 0, DomainTag::ExpressTxAuth);
+        let bad_sig = alice
+            .sign_auth(0, &bad_ctx, &tx.canonical_payload_digest())
+            .unwrap();
+        let bad_auth = VerifiedAuth::verify_and_mint(
+            tx,
+            bad_ctx,
+            DomainTag::ExpressTxAuth,
+            alice.signer_addr(),
+            &alice.public_key(),
+            0,
+            &bad_sig,
+        )
+        .unwrap();
+        let bad_slice = [bad_auth];
+        let mut poisoned_p = empty_proposal(1, 0);
+        poisoned_p.express_txs = &bad_slice;
+        poisoned_p.proposed_header_hash = cand_hash;
+        poisoned_p.claimed_header_bytes = Some(cand_bytes);
+        assert_ne!(
+            compute_wave_ops_root(&honest_p),
+            compute_wave_ops_root(&poisoned_p),
+            "KRN-01: VerifiedAuth::context() swap MUST alter compute_wave_ops_root"
+        );
+        assert!(matches!(
+            eng_b.stage_wave(&poisoned_p, &honest_qc),
+            Err(CommitGateError::UnboundPayload)
+        ));
+        assert_eq!(eng_b.header().freeze_state(), SafetyFreezeState::Active);
+
+        // Variant A: Anonymous zero-key withdraw_qc swap with throwaway committee MUST change
+        // compute_wave_ops_root and fail Step 0c with non-freezing UnboundPayload!
+        let mut eng_a = KernelEngine::from_genesis(1, comm_root, &accts).unwrap();
+        // Wave 1: open pool 1 + deposit 10_000
+        let open_caps = [50_000u64];
+        let dep = ShieldDepositTx {
+            sender_id: AccountId(0),
+            pool_id: ShieldedPoolId(1),
+            amount: 10_000,
+            ots_leaf: 0,
+        };
+        let dep_ctx = ReplayContext::new(1, 0, 0, 1, DomainTag::ShieldDepositAuth);
+        let dep_sig = alice
+            .sign_auth(0, &dep_ctx, &dep.canonical_payload_digest())
+            .unwrap();
+        let dep_auth = VerifiedAuth::verify_and_mint(
+            dep,
+            dep_ctx,
+            DomainTag::ShieldDepositAuth,
+            alice.signer_addr(),
+            &alice.public_key(),
+            0,
+            &dep_sig,
+        )
+        .unwrap();
+        let dep_slice = [dep_auth];
+        let mut p1 = empty_proposal(1, 0);
+        p1.open_pools = &open_caps;
+        p1.shield_deposits = &dep_slice;
+        let h1 = eng_a.preview_candidate_header(&p1).unwrap().compute_header_hash();
+        p1.proposed_header_hash = h1;
+        let qc1 = sign_qc(1, 0, 1, 0, h1, comm_root, &signers, &pubkeys, 1);
+        let st1 = eng_a.stage_wave(&p1, &qc1).unwrap();
+        let n1 = st1.commit_nonce();
+        eng_a.finalize_staged_infallible(st1, n1);
+
+        // Wave 2: legitimate shield withdrawal
+        let wd = ShieldWithdrawTx {
+            recipient_id: AccountId(1),
+            pool_id: ShieldedPoolId(1),
+            amount: 500,
+            ots_leaf: 0,
+            withdraw_nullifier: [0x55u8; 32],
+        };
+        let wd_ctx = ReplayContext::new(1, 0, 0, 1, DomainTag::ShieldWithdrawAuth);
+        let wd_sig = bob
+            .sign_auth(0, &wd_ctx, &wd.canonical_payload_digest())
+            .unwrap();
+        let wd_auth = VerifiedAuth::verify_and_mint(
+            wd,
+            wd_ctx,
+            DomainTag::ShieldWithdrawAuth,
+            bob.signer_addr(),
+            &bob.public_key(),
+            0,
+            &wd_sig,
+        )
+        .unwrap();
+        let honest_wd_qc = sign_withdraw_qc(
+            1,
+            0,
+            ShieldedPoolId(1),
+            2,
+            0,
+            wd_auth.payload_digest(),
+            comm_root,
+            &signers,
+            &pubkeys,
+            2,
+        );
+        let honest_wd_slice = [AuthenticatedShieldWithdraw {
+            auth: wd_auth.clone(),
+            withdraw_qc: honest_wd_qc,
+        }];
+        let mut p2_honest = empty_proposal(2, 0);
+        p2_honest.shield_withdrawals = &honest_wd_slice;
+        let h2_hdr = eng_a.preview_candidate_header(&p2_honest).unwrap();
+        let h2_bytes = h2_hdr.to_canonical_bytes();
+        let h2_hash = h2_hdr.compute_header_hash();
+        let qc2 = sign_qc(1, 0, 2, 0, h2_hash, comm_root, &signers, &pubkeys, 3);
+
+        // Attacker with 0 keys generates throwaway committee QC over exact same (digest, height, view)!
+        let fake_wd_qc = sign_withdraw_qc(
+            1,
+            0,
+            ShieldedPoolId(1),
+            2,
+            0,
+            wd_auth.payload_digest(),
+            evil_comm_root,
+            &evil_signers,
+            &evil_pubkeys,
+            0,
+        );
+        let poisoned_wd_slice = [AuthenticatedShieldWithdraw {
+            auth: wd_auth,
+            withdraw_qc: fake_wd_qc,
+        }];
+        let mut p2_poisoned = empty_proposal(2, 0);
+        p2_poisoned.shield_withdrawals = &poisoned_wd_slice;
+        p2_poisoned.proposed_header_hash = h2_hash;
+        p2_poisoned.claimed_header_bytes = Some(h2_bytes);
+        assert_ne!(
+            compute_wave_ops_root(&p2_honest),
+            compute_wave_ops_root(&p2_poisoned),
+            "KRN-01: withdraw_qc committee_root swap MUST alter compute_wave_ops_root"
+        );
+        assert!(matches!(
+            eng_a.stage_wave(&p2_poisoned, &qc2),
+            Err(CommitGateError::UnboundPayload)
+        ));
+        assert_eq!(
+            eng_a.header().freeze_state(),
+            SafetyFreezeState::Active,
+            "KRN-01: Variant A anonymous withdraw_qc swap MUST NOT freeze L1"
+        );
+    }
+
+    #[test]
+    fn test_krn02_skipped_mint_epoch_rotation_never_bricks_future_minting() {
+        let (signers, pubkeys, comm_root) =
+            make_sorted_committee([[1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32]]);
+        let alice = PqSignerKey::from_seed([0xA1u8; 32], 4).unwrap();
+        let mut eng = KernelEngine::from_genesis(1, comm_root, &[(alice.signer_addr(), 1_000)]).unwrap();
+
+        let commit_empty_step = |eng: &mut KernelEngine,
+                                 h: u64,
+                                 ep: u64,
+                                 barrier: Option<EpochBarrierAction>,
+                                 mint: Option<(u64, AccountId)>,
+                                 leaf: u64| {
+            let mut p = empty_proposal(h, 0);
+            p.epoch_barrier = barrier;
+            p.mint_epoch = mint;
+            let cand = eng.preview_candidate_header(&p).unwrap();
+            p.proposed_header_hash = cand.compute_header_hash();
+            p.claimed_header_bytes = Some(cand.to_canonical_bytes());
+            let qc = sign_qc(1, ep, h, 0, p.proposed_header_hash, comm_root, &signers, &pubkeys, leaf);
+            let st = eng.stage_wave(&p, &qc).unwrap();
+            let nonce = st.commit_nonce();
+            eng.finalize_staged_infallible(st, nonce);
+        };
+
+        // Rotate epoch 0 -> 1 WITHOUT minting epoch 0.
+        commit_empty_step(&mut eng, 1, 0, Some(EpochBarrierAction::BeginResharingDrain), None, 0);
+        commit_empty_step(&mut eng, 2, 0, Some(EpochBarrierAction::FinalizeEpochRotation), None, 1);
+        assert_eq!(eng.header().epoch(), 1);
+        assert_eq!(eng.header().supply().last_minted_epoch, None);
+
+        // Minting epoch 1 after skipping epoch 0 MUST succeed!
+        commit_empty_step(&mut eng, 3, 1, None, Some((1, AccountId(0))), 2);
+        assert_eq!(eng.header().supply().last_minted_epoch, Some(1));
+        assert!(eng.header().supply().total_minted > 0);
+
+        // Rotate epoch 1 -> 2 -> 3 skipping epoch 2 mint, then mint epoch 3.
+        commit_empty_step(&mut eng, 4, 1, Some(EpochBarrierAction::BeginResharingDrain), None, 3);
+        commit_empty_step(&mut eng, 5, 1, Some(EpochBarrierAction::FinalizeEpochRotation), None, 4);
+        commit_empty_step(&mut eng, 6, 2, Some(EpochBarrierAction::BeginResharingDrain), None, 5);
+        commit_empty_step(&mut eng, 7, 2, Some(EpochBarrierAction::FinalizeEpochRotation), None, 6);
+        assert_eq!(eng.header().epoch(), 3);
+        commit_empty_step(&mut eng, 8, 3, None, Some((3, AccountId(0))), 7);
+        assert_eq!(eng.header().supply().last_minted_epoch, Some(3));
+        assert_eq!(eng.header().freeze_state(), SafetyFreezeState::Active);
+    }
+
+    #[test]
+    fn test_krn03_complete_boot_sync_rejects_f_plus_1_and_local_ahead_of_quorum() {
+        let (signers, pubkeys, comm_root) =
+            make_sorted_committee([[1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32]]);
+        let params = compute_bft_params(4).unwrap();
+        let alice = PqSignerKey::from_seed([0xA1u8; 32], 4).unwrap();
+        let mut eng = KernelEngine::from_genesis(1, comm_root, &[(alice.signer_addr(), 10_000)]).unwrap();
+
+        // Advance to height 2.
+        for h in 1..=2u64 {
+            let mut p = empty_proposal(h, 0);
+            let cand = eng.preview_candidate_header(&p).unwrap();
+            p.proposed_header_hash = cand.compute_header_hash();
+            let qc = sign_qc(1, 0, h, 0, p.proposed_header_hash, comm_root, &signers, &pubkeys, h);
+            let st = eng.stage_wave(&p, &qc).unwrap();
+            let nonce = st.commit_nonce();
+            eng.finalize_staged_infallible(st, nonce);
+        }
+        let h2_hash = eng.header().compute_header_hash();
+        let h1_hash = eng.header().prev_header_hash();
+        let boot_nonce = [0x44u8; 32];
+        let rebooted_ledger = SealedShardLedger::from_verified_snapshot_bytes(
+            &eng.ledger().encode_dirty_snapshot_bytes(),
+        )
+        .unwrap();
+        let mut rebooted = KernelEngine::from_verified_boot_state(
+            *eng.header(),
+            rebooted_ledger,
+            eng.turnstiles().clone(),
+            eng.pop_replay_nonces().clone(),
+            eng.slashed_accounts().clone(),
+            eng.spent_shield_nullifiers().clone(),
+            eng.bonded_balances().clone(),
+            boot_nonce,
+        )
+        .unwrap();
+
+        let boot_ctx = ReplayContext::new(1, 0, 0, 0, DomainTag::BootStatusAck);
+        let qc_h1 = sign_qc(1, 0, 1, 0, h1_hash, comm_root, &signers, &pubkeys, 5);
+        let qc_h2 = sign_qc(1, 0, 2, 0, h2_hash, comm_root, &signers, &pubkeys, 6);
+
+        let mk_ack = |vid: u64, leaf: u64, h: u64, hash: [u8; 32], qc: VerifiedQuorumCert<PhaseHeaderFinality>| {
+            let sig = signers[vid as usize]
+                .sign_boot_ack(leaf, &boot_ctx, vid, &boot_nonce, h, &hash, &comm_root)
+                .unwrap();
+            BootStatusAck::verify_and_mint_with_tip_qc(
+                vid, boot_ctx, boot_nonce, h, hash, comm_root, &pubkeys, &sig, qc,
+            )
+            .unwrap()
+        };
+
+        // 1. Only f + 1 = 2 acks at height 2 MUST fail with QuorumNotMet!
+        let a0_h2 = mk_ack(0, 7, 2, h2_hash, qc_h2);
+        let a1_h2 = mk_ack(1, 7, 2, h2_hash, qc_h2);
+        assert!(matches!(
+            rebooted.complete_boot_sync_with_acks(&[a0_h2, a1_h2], params, BootQuorumMode::ActiveCommitteeCatchUp),
+            Err(CommitGateError::ProofToken(ProofTokenError::QuorumNotMet))
+        ));
+
+        // 2. 2f + 1 = 3 acks at stale height 1 < local height 2 MUST fail closed (BootAckMismatch)!
+        let a0_h1 = mk_ack(0, 8, 1, h1_hash, qc_h1);
+        let a1_h1 = mk_ack(1, 8, 1, h1_hash, qc_h1);
+        let a2_h1 = mk_ack(2, 8, 1, h1_hash, qc_h1);
+        assert!(matches!(
+            rebooted.complete_boot_sync_with_acks(&[a0_h1, a1_h1, a2_h1], params, BootQuorumMode::ActiveCommitteeCatchUp),
+            Err(CommitGateError::ProofToken(ProofTokenError::BootAckMismatch))
+        ));
+        assert!(matches!(rebooted.boot_mode(), BootMode::BootSyncOnly { .. }));
+
+        // 3. 2f + 1 = 3 acks at exact matching height 2 + hash MUST unlock Active!
+        let a2_h2 = mk_ack(2, 7, 2, h2_hash, qc_h2);
+        assert!(matches!(
+            rebooted.complete_boot_sync_with_acks(
+                &[a0_h2, a1_h2, a2_h2],
+                params,
+                BootQuorumMode::ActiveCommitteeCatchUp,
+            ),
+            Ok(2)
+        ));
+        assert_eq!(rebooted.boot_mode(), BootMode::Active);
+    }
+
+    #[test]
+    fn test_krn05_preview_candidate_header_rejects_when_stage_in_flight() {
+        let (signers, pubkeys, comm_root) =
+            make_sorted_committee([[1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32]]);
+        let alice = PqSignerKey::from_seed([0xA1u8; 32], 4).unwrap();
+        let bob = PqSignerKey::from_seed([0xB2u8; 32], 4).unwrap();
+        let mut eng = KernelEngine::from_genesis(
+            1,
+            comm_root,
+            &[(alice.signer_addr(), 10_000), (bob.signer_addr(), 5_000)],
+        )
+        .unwrap();
+
+        let tx = ExpressTx {
+            sender_id: AccountId(0),
+            recipient_id: AccountId(1),
+            amount: 1_000,
+            fee: 10,
+            ots_leaf: 0,
+        };
+        let ctx = ReplayContext::new(1, 0, 0, 0, DomainTag::ExpressTxAuth);
+        let sig = alice.sign_auth(0, &ctx, &tx.canonical_payload_digest()).unwrap();
+        let auth = VerifiedAuth::verify_and_mint(
+            tx, ctx, DomainTag::ExpressTxAuth, alice.signer_addr(), &alice.public_key(), 0, &sig,
+        )
+        .unwrap();
+        let txs = [auth];
+        let mut prop = empty_proposal(1, 0);
+        prop.express_txs = &txs;
+        let cand = eng.preview_candidate_header(&prop).unwrap();
+        prop.proposed_header_hash = cand.compute_header_hash();
+        let qc = sign_qc(1, 0, 1, 0, prop.proposed_header_hash, comm_root, &signers, &pubkeys, 0);
+
+        // Stage wave (leaving StagedKernelCommit in flight).
+        let staged = eng.stage_wave(&prop, &qc).unwrap();
+        // KRN-05: preview_candidate_header MUST return StageAlreadyInFlight without wiping undo_journal!
+        assert!(matches!(
+            eng.preview_candidate_header(&prop),
+            Err(CommitGateError::StageAlreadyInFlight)
+        ));
+        // Rolling back staged commit MUST restore exact pre-wave balances!
+        eng.rollback_staged_infallible(staged);
+        assert_eq!(eng.ledger().balance_of(AccountId(0)), Some(10_000));
+        assert_eq!(eng.ledger().balance_of(AccountId(1)), Some(5_000));
+    }
+
+    #[test]
+    fn test_krn06_spdz_f1_rotations_rejects_invalid_pool_id() {
+        let (signers, pubkeys, comm_root) =
+            make_sorted_committee([[1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32]]);
+        let alice = PqSignerKey::from_seed([0xA1u8; 32], 4).unwrap();
+        let mut eng = KernelEngine::from_genesis(1, comm_root, &[(alice.signer_addr(), 10_000)]).unwrap();
+
+        let bad_rotations = [ShieldedPoolId(999)];
+        let mut prop = empty_proposal(1, 0);
+        prop.spdz_f1_rotations = &bad_rotations;
+
+        // preview_candidate_header MUST explicitly fail with Turnstile(PoolNotFound) instead of no-op!
+        assert!(matches!(
+            eng.preview_candidate_header(&prop),
+            Err(CommitGateError::Turnstile(vernam_primitives::turnstile::TurnstileError::PoolNotFound))
+        ));
+
+        // stage_wave MUST also reject invalid spdz_f1_rotations (non-freezing when unbound)!
+        let fake_hash = [0x77u8; 32];
+        prop.proposed_header_hash = fake_hash;
+        let qc = sign_qc(1, 0, 1, 0, fake_hash, comm_root, &signers, &pubkeys, 0);
+        assert!(matches!(
+            eng.stage_wave(&prop, &qc),
+            Err(CommitGateError::UnboundPayload)
+        ));
+        assert_eq!(eng.header().freeze_state(), SafetyFreezeState::Active);
     }
 }

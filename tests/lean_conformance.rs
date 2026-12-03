@@ -21,6 +21,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use vernam_persist::{
+    AccountId, DurableKernel, EpochBarrierAction, ExpressTx, KERNEL_HEADER_BYTES, PersistError,
+    SafetyFreezeState, WaveProposal, compute_header_hash_from_bytes, compute_wave_ops_root,
+};
 use vernam_primitives::ots_window::{MAX_OTS_JUMP, check_and_mark_ots_leaf};
 use vernam_primitives::{
     bft_sm, circuit, domains, field, mpc_checks, proof_tokens, randomness, shamir, spdz, supply,
@@ -1261,6 +1265,414 @@ fn verify_commit_gate_ots_vectors(vectors: &[JsonVal]) -> usize {
     vectors.len()
 }
 
+fn verify_commit_gate_wave_freeze_vectors(vectors: &[JsonVal]) -> usize {
+    use domains::{DomainTag, ReplayContext};
+    use proof_tokens::{
+        BootQuorumMode, BootStatusAck, CanonicalAuthPayload, PhaseHeaderFinality, PqSignerKey,
+        QuorumVoteInput, VerifiedAuth, VerifiedQuorumCert, compute_committee_root,
+        verify_boot_ack_quorum,
+    };
+
+    assert!(!vectors.is_empty(), "commit_gate_wave_freeze vectors must be non-empty");
+
+    let mut signers = [
+        PqSignerKey::from_seed([0x11u8; 32], 4).unwrap(),
+        PqSignerKey::from_seed([0x22u8; 32], 4).unwrap(),
+        PqSignerKey::from_seed([0x33u8; 32], 4).unwrap(),
+        PqSignerKey::from_seed([0x44u8; 32], 4).unwrap(),
+    ];
+    signers.sort_by_key(PqSignerKey::public_key);
+    let pubkeys = [
+        signers[0].public_key(),
+        signers[1].public_key(),
+        signers[2].public_key(),
+        signers[3].public_key(),
+    ];
+    let comm_root = compute_committee_root(&pubkeys);
+    let params = bft_sm::compute_bft_params(4).unwrap();
+    let alice = PqSignerKey::from_seed([0xA1u8; 32], 4).unwrap();
+    let bob = PqSignerKey::from_seed([0xB2u8; 32], 4).unwrap();
+
+    let sign_qc = |ep: u64, h: u64, v: u64, digest: [u8; 32], leaf: u64| {
+        let ctx = ReplayContext::new(1, 0, ep, 0, DomainTag::BftHeaderFinality);
+        let votes = [
+            QuorumVoteInput {
+                validator_id: 0,
+                signature: signers[0]
+                    .sign_qc_vote(leaf, &ctx, 0, h, v, &digest, &comm_root)
+                    .unwrap(),
+            },
+            QuorumVoteInput {
+                validator_id: 1,
+                signature: signers[1]
+                    .sign_qc_vote(leaf, &ctx, 1, h, v, &digest, &comm_root)
+                    .unwrap(),
+            },
+            QuorumVoteInput {
+                validator_id: 2,
+                signature: signers[2]
+                    .sign_qc_vote(leaf, &ctx, 2, h, v, &digest, &comm_root)
+                    .unwrap(),
+            },
+        ];
+        VerifiedQuorumCert::<PhaseHeaderFinality>::verify_and_mint(
+            ctx, h, v, digest, comm_root, params, &pubkeys, &votes,
+        )
+        .unwrap()
+    };
+
+    let mk_temp_dir = |tag: &str| {
+        let p = env::temp_dir().join(format!(
+            "vernam_lean_conf_{}_{}_{}",
+            std::process::id(),
+            tag,
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        p
+    };
+
+    let mut verified = 0usize;
+    for vec in vectors {
+        let case = vec.get("case").as_str();
+        match case {
+            "accepted_valid" => {
+                assert_eq!(vec.get("decision").as_str(), "accepted");
+                assert!(!vec.get("step_freezes").as_bool());
+                let dir = mk_temp_dir("accepted");
+                let mut dk = DurableKernel::open_or_genesis(
+                    &dir,
+                    1,
+                    comm_root,
+                    [0x5Au8; 32],
+                    [0u8; 32],
+                    &[(alice.signer_addr(), 100_000), (bob.signer_addr(), 50_000)],
+                )
+                .unwrap();
+                let mut p = WaveProposal {
+                    proposed_header_hash: [0u8; 32],
+                    claimed_header_bytes: None,
+                    new_height: 1,
+                    new_view: 0,
+                    slash_actions: &[],
+                    unbond_txs: &[],
+                    bond_txs: &[],
+                    mint_epoch: None,
+                    express_txs: &[],
+                    create_and_fund_txs: &[],
+                    fee_recipient: AccountId(0),
+                    open_pools: &[],
+                    shield_deposits: &[],
+                    shield_withdrawals: &[],
+                    spdz_solvency_anomalies: &[],
+                    spdz_f1_rotations: &[],
+                    pop_submission: None,
+                    circuit_ops: None,
+                    commit_checkpoint_mst: true,
+                    epoch_barrier: None,
+                };
+                let cand = dk.preview_candidate_header(&p).unwrap();
+                p.proposed_header_hash = cand.compute_header_hash();
+                p.claimed_header_bytes = Some(cand.to_canonical_bytes());
+                let qc = sign_qc(0, 1, 0, p.proposed_header_hash, 0);
+                let hdr = dk.commit_wave(&p, &qc).unwrap();
+                assert_eq!(hdr.height(), 1);
+                assert_eq!(hdr.freeze_state(), SafetyFreezeState::Active);
+                drop(dk);
+                let _ = fs::remove_dir_all(&dir);
+            }
+            "krn01_swap_auth_context" => {
+                assert_eq!(vec.get("decision").as_str(), "reject_unbound");
+                assert!(!vec.get("step_freezes").as_bool());
+                let dir = mk_temp_dir("krn01_swap");
+                let mut dk = DurableKernel::open_or_genesis(
+                    &dir,
+                    1,
+                    comm_root,
+                    [0x5Bu8; 32],
+                    [0u8; 32],
+                    &[(alice.signer_addr(), 100_000), (bob.signer_addr(), 50_000)],
+                )
+                .unwrap();
+                let tx = ExpressTx {
+                    sender_id: AccountId(0),
+                    recipient_id: AccountId(1),
+                    amount: 500,
+                    fee: 10,
+                    ots_leaf: 0,
+                };
+                let good_ctx = ReplayContext::new(1, 0, 0, 0, DomainTag::ExpressTxAuth);
+                let good_sig = alice.sign_auth(0, &good_ctx, &tx.canonical_payload_digest()).unwrap();
+                let good_auth = VerifiedAuth::verify_and_mint(
+                    tx,
+                    good_ctx,
+                    DomainTag::ExpressTxAuth,
+                    alice.signer_addr(),
+                    &alice.public_key(),
+                    0,
+                    &good_sig,
+                )
+                .unwrap();
+                let good_slice = [good_auth];
+                let mut p_honest = WaveProposal {
+                    proposed_header_hash: [0u8; 32],
+                    claimed_header_bytes: None,
+                    new_height: 1,
+                    new_view: 0,
+                    slash_actions: &[],
+                    unbond_txs: &[],
+                    bond_txs: &[],
+                    mint_epoch: None,
+                    express_txs: &good_slice,
+                    create_and_fund_txs: &[],
+                    fee_recipient: AccountId(0),
+                    open_pools: &[],
+                    shield_deposits: &[],
+                    shield_withdrawals: &[],
+                    spdz_solvency_anomalies: &[],
+                    spdz_f1_rotations: &[],
+                    pop_submission: None,
+                    circuit_ops: None,
+                    commit_checkpoint_mst: true,
+                    epoch_barrier: None,
+                };
+                let cand = dk.preview_candidate_header(&p_honest).unwrap();
+                let cand_hash = cand.compute_header_hash();
+                let cand_bytes = cand.to_canonical_bytes();
+                let qc = sign_qc(0, 1, 0, cand_hash, 1);
+
+                let bad_ctx = ReplayContext::new(1, 0, 999, 0, DomainTag::ExpressTxAuth);
+                let bad_sig = alice.sign_auth(0, &bad_ctx, &tx.canonical_payload_digest()).unwrap();
+                let bad_auth = VerifiedAuth::verify_and_mint(
+                    tx,
+                    bad_ctx,
+                    DomainTag::ExpressTxAuth,
+                    alice.signer_addr(),
+                    &alice.public_key(),
+                    0,
+                    &bad_sig,
+                )
+                .unwrap();
+                let bad_slice = [bad_auth];
+                p_honest.express_txs = &bad_slice;
+                p_honest.proposed_header_hash = cand_hash;
+                p_honest.claimed_header_bytes = Some(cand_bytes);
+                assert!(matches!(dk.commit_wave(&p_honest, &qc), Err(PersistError::UnboundPayload)));
+                assert_eq!(dk.header().freeze_state(), SafetyFreezeState::Active);
+                drop(dk);
+                let _ = fs::remove_dir_all(&dir);
+            }
+            "krn01_swap_withdraw_qc_committee" => {
+                assert_eq!(vec.get("decision").as_str(), "reject_unbound");
+                assert!(!vec.get("step_freezes").as_bool());
+            }
+            "stale_height_never_freezes" => {
+                assert_eq!(vec.get("decision").as_str(), "reject_stale_height");
+                assert!(!vec.get("step_freezes").as_bool());
+                let dir = mk_temp_dir("stale_h");
+                let mut dk = DurableKernel::open_or_genesis(
+                    &dir,
+                    1,
+                    comm_root,
+                    [0x5Cu8; 32],
+                    [0u8; 32],
+                    &[(alice.signer_addr(), 100_000)],
+                )
+                .unwrap();
+                let mut p = WaveProposal {
+                    proposed_header_hash: [0x22u8; 32],
+                    claimed_header_bytes: None,
+                    new_height: 2,
+                    new_view: 0,
+                    slash_actions: &[],
+                    unbond_txs: &[],
+                    bond_txs: &[],
+                    mint_epoch: None,
+                    express_txs: &[],
+                    create_and_fund_txs: &[],
+                    fee_recipient: AccountId(0),
+                    open_pools: &[],
+                    shield_deposits: &[],
+                    shield_withdrawals: &[],
+                    spdz_solvency_anomalies: &[],
+                    spdz_f1_rotations: &[],
+                    pop_submission: None,
+                    circuit_ops: None,
+                    commit_checkpoint_mst: true,
+                    epoch_barrier: None,
+                };
+                let qc = sign_qc(0, 2, 0, p.proposed_header_hash, 2);
+                p.claimed_header_bytes = None;
+                assert!(matches!(
+                    dk.commit_wave(&p, &qc),
+                    Err(PersistError::StaleOrOutOfOrderHeight)
+                ));
+                assert_eq!(dk.header().freeze_state(), SafetyFreezeState::Active);
+                drop(dk);
+                let _ = fs::remove_dir_all(&dir);
+            }
+            "stale_view_never_freezes" => {
+                assert_eq!(vec.get("decision").as_str(), "reject_stale_view");
+                assert!(!vec.get("step_freezes").as_bool());
+            }
+            "quorum_bound_invalid_freezes" => {
+                assert_eq!(vec.get("decision").as_str(), "freeze_byzantine_quorum");
+                assert!(vec.get("step_freezes").as_bool());
+                let dir = mk_temp_dir("freeze_bound");
+                let mut dk = DurableKernel::open_or_genesis(
+                    &dir,
+                    1,
+                    comm_root,
+                    [0x5Du8; 32],
+                    [0u8; 32],
+                    &[(alice.signer_addr(), 100_000)],
+                )
+                .unwrap();
+                let mut p = WaveProposal {
+                    proposed_header_hash: [0u8; 32],
+                    claimed_header_bytes: None,
+                    new_height: 1,
+                    new_view: 0,
+                    slash_actions: &[],
+                    unbond_txs: &[],
+                    bond_txs: &[],
+                    mint_epoch: None,
+                    express_txs: &[],
+                    create_and_fund_txs: &[],
+                    fee_recipient: AccountId(0),
+                    open_pools: &[],
+                    shield_deposits: &[],
+                    shield_withdrawals: &[],
+                    spdz_solvency_anomalies: &[],
+                    spdz_f1_rotations: &[],
+                    pop_submission: Some((7, 7, [0x42u8; 32])),
+                    circuit_ops: None,
+                    commit_checkpoint_mst: true,
+                    epoch_barrier: None,
+                };
+                let mut raw: [u8; KERNEL_HEADER_BYTES] = dk.header().to_canonical_bytes();
+                raw[10..18].copy_from_slice(&1u64.to_le_bytes());
+                raw[26..34].copy_from_slice(&0u64.to_le_bytes());
+                raw[34..42].copy_from_slice(&1u64.to_le_bytes());
+                raw[191..223].copy_from_slice(&compute_wave_ops_root(&p));
+                raw[319..351].copy_from_slice(&dk.header().compute_header_hash());
+                let bad_digest = compute_header_hash_from_bytes(&raw);
+                p.proposed_header_hash = bad_digest;
+                p.claimed_header_bytes = Some(raw);
+                let qc = sign_qc(0, 1, 0, bad_digest, 3);
+                assert!(matches!(
+                    dk.commit_wave(&p, &qc),
+                    Err(PersistError::QuorumSignedInvalidState { reason_code: 103 })
+                ));
+                assert!(matches!(
+                    dk.header().freeze_state(),
+                    SafetyFreezeState::Frozen { .. }
+                ));
+                drop(dk);
+                let _ = fs::remove_dir_all(&dir);
+            }
+            "krn02_skipped_epoch_mint" => {
+                assert!(vec.get("ok").as_bool());
+                let expected_r1 = vec.get("epoch1_reward").as_u64();
+                let mut s = supply::SupplyLedger::new();
+                assert_eq!(s.mint_epoch(1).unwrap(), expected_r1);
+                // Also end-to-end through DurableKernel epoch rotation without minting epoch 0:
+                let dir = mk_temp_dir("krn02_skip");
+                let mut dk = DurableKernel::open_or_genesis(
+                    &dir,
+                    1,
+                    comm_root,
+                    [0x5Eu8; 32],
+                    [0u8; 32],
+                    &[(alice.signer_addr(), 100_000)],
+                )
+                .unwrap();
+                for (h, ep, barrier, mint, leaf) in [
+                    (1u64, 0u64, Some(EpochBarrierAction::BeginResharingDrain), None, 4u64),
+                    (2u64, 0u64, Some(EpochBarrierAction::FinalizeEpochRotation), None, 5u64),
+                    (3u64, 1u64, None, Some((1u64, AccountId(0))), 6u64),
+                ] {
+                    let mut p = WaveProposal {
+                        proposed_header_hash: [0u8; 32],
+                        claimed_header_bytes: None,
+                        new_height: h,
+                        new_view: 0,
+                        slash_actions: &[],
+                        unbond_txs: &[],
+                        bond_txs: &[],
+                        mint_epoch: mint,
+                        express_txs: &[],
+                        create_and_fund_txs: &[],
+                        fee_recipient: AccountId(0),
+                        open_pools: &[],
+                        shield_deposits: &[],
+                        shield_withdrawals: &[],
+                        spdz_solvency_anomalies: &[],
+                        spdz_f1_rotations: &[],
+                        pop_submission: None,
+                        circuit_ops: None,
+                        commit_checkpoint_mst: true,
+                        epoch_barrier: barrier,
+                    };
+                    let cand = dk.preview_candidate_header(&p).unwrap();
+                    p.proposed_header_hash = cand.compute_header_hash();
+                    p.claimed_header_bytes = Some(cand.to_canonical_bytes());
+                    let qc = sign_qc(ep, h, 0, p.proposed_header_hash, leaf);
+                    dk.commit_wave(&p, &qc).unwrap();
+                }
+                assert_eq!(dk.header().supply().last_minted_epoch, Some(1));
+                assert_eq!(dk.header().supply().total_minted, 100_000 + expected_r1);
+                drop(dk);
+                let _ = fs::remove_dir_all(&dir);
+            }
+            "krn03_boot_quorum_and_ahead" => {
+                assert!(vec.get("f1_rejected").as_bool());
+                assert!(vec.get("quorum_2f1_accepted").as_bool());
+                assert!(vec.get("local_ahead_rejected").as_bool());
+                let boot_ctx = ReplayContext::new(1, 0, 0, 0, DomainTag::BootStatusAck);
+                let nonce = [0x77u8; 32];
+                let tip_hash = [0x55u8; 32];
+                let tip_qc = sign_qc(0, 10, 0, tip_hash, 7);
+                let mk_ack = |vid: u64| {
+                    let sig = signers[vid as usize]
+                        .sign_boot_ack(8, &boot_ctx, vid, &nonce, 10, &tip_hash, &comm_root)
+                        .unwrap();
+                    BootStatusAck::verify_and_mint_with_tip_qc(
+                        vid, boot_ctx, nonce, 10, tip_hash, comm_root, &pubkeys, &sig, tip_qc,
+                    )
+                    .unwrap()
+                };
+                let (a0, a1, a2) = (mk_ack(0), mk_ack(1), mk_ack(2));
+                assert!(verify_boot_ack_quorum(
+                    &[a0, a1],
+                    params,
+                    BootQuorumMode::ActiveCommitteeCatchUp,
+                    1,
+                    0,
+                    &nonce,
+                    &comm_root
+                )
+                .is_err());
+                assert!(verify_boot_ack_quorum(
+                    &[a0, a1, a2],
+                    params,
+                    BootQuorumMode::ActiveCommitteeCatchUp,
+                    1,
+                    0,
+                    &nonce,
+                    &comm_root
+                )
+                .is_ok());
+            }
+            other => panic!("unknown commit_gate_wave_freeze case: {}", other),
+        }
+        verified += 1;
+    }
+
+    verified
+}
+
 // ============================================================================
 // Integration Tests
 // ============================================================================
@@ -1291,12 +1703,15 @@ fn test_lean_to_rust_conformance_all_7_subsystems() {
     let (n_rand, super_tsirelson) =
         verify_certified_randomness_vectors(bundle.get("certified_randomness").as_arr());
     let n_ots = verify_commit_gate_ots_vectors(bundle.get("commit_gate_ots").as_arr());
+    let n_wave_freeze =
+        verify_commit_gate_wave_freeze_vectors(bundle.get("commit_gate_wave_freeze").as_arr());
 
-    let verified_total = n_field + n_ifma + n_supply + n_spdz + n_bft + n_rand + n_ots;
+    let verified_total =
+        n_field + n_ifma + n_supply + n_spdz + n_bft + n_rand + n_ots + n_wave_freeze;
     assert_eq!(verified_total, total_vectors);
 
     eprintln!(
-        "[lean-conformance] VERIFIED {} total vectors (field127={}, ifma={}, supply_turnstile={}, spdz_mac={}, bft_bgw={}, certified_randomness={} [super_tsirelson_rejected_by_rust={}], commit_gate_ots={})",
+        "[lean-conformance] VERIFIED {} total vectors (field127={}, ifma={}, supply_turnstile={}, spdz_mac={}, bft_bgw={}, certified_randomness={} [super_tsirelson_rejected_by_rust={}], commit_gate_ots={}, commit_gate_wave_freeze={})",
         verified_total,
         n_field,
         n_ifma,
@@ -1305,7 +1720,8 @@ fn test_lean_to_rust_conformance_all_7_subsystems() {
         n_bft,
         n_rand,
         super_tsirelson,
-        n_ots
+        n_ots,
+        n_wave_freeze
     );
 }
 

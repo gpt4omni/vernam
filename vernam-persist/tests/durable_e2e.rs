@@ -850,11 +850,25 @@ fn test_high01_lagging_rebooted_node_catches_up_via_commit_catchup_wave_without_
     // honest QC-backed ack anchors the true tip (3, h3_hash) and NEVER poisons BootSyncOnly!
     let params = compute_bft_params(4).unwrap();
     let boot_ctx = ReplayContext::new(1, 0, 0, 0, DomainTag::BootStatusAck);
-    let sig_honest = signers[0]
+    let sig_honest0 = signers[0]
         .sign_boot_ack(3, &boot_ctx, 0, &boot_nonce, 3, &h3_hash, &comm_root)
         .unwrap();
-    let ack_honest = BootStatusAck::verify_and_mint_with_tip_qc(
-        0, boot_ctx, boot_nonce, 3, h3_hash, comm_root, &pubkeys, &sig_honest, qc3,
+    let ack_honest0 = BootStatusAck::verify_and_mint_with_tip_qc(
+        0, boot_ctx, boot_nonce, 3, h3_hash, comm_root, &pubkeys, &sig_honest0, qc3,
+    )
+    .unwrap();
+    let sig_honest2 = signers[2]
+        .sign_boot_ack(3, &boot_ctx, 2, &boot_nonce, 3, &h3_hash, &comm_root)
+        .unwrap();
+    let ack_honest2 = BootStatusAck::verify_and_mint_with_tip_qc(
+        2, boot_ctx, boot_nonce, 3, h3_hash, comm_root, &pubkeys, &sig_honest2, qc3,
+    )
+    .unwrap();
+    let sig_honest3 = signers[3]
+        .sign_boot_ack(3, &boot_ctx, 3, &boot_nonce, 3, &h3_hash, &comm_root)
+        .unwrap();
+    let ack_honest3 = BootStatusAck::verify_and_mint_with_tip_qc(
+        3, boot_ctx, boot_nonce, 3, h3_hash, comm_root, &pubkeys, &sig_honest3, qc3,
     )
     .unwrap();
     let sig_byz = signers[1]
@@ -873,7 +887,7 @@ fn test_high01_lagging_rebooted_node_catches_up_via_commit_catchup_wave_without_
     .unwrap();
     assert!(matches!(
         rejoined.complete_boot_sync(
-            &[ack_honest, ack_byz_poison],
+            &[ack_honest0, ack_honest2, ack_honest3, ack_byz_poison],
             params,
             BootQuorumMode::ActiveCommitteeCatchUp
         ),
@@ -1122,10 +1136,10 @@ fn test_high03_orphan_payload_cleanup_on_pre_rename_error_and_reboot() {
         assert!(!dir.join("MANIFEST.anchor.tmp.2").exists());
         assert!(!dir.join("delta_3.bin").exists());
 
-        // Complete boot sync at height 1 and commit Wave 2 (seq = 2) cleanly!
+        // Complete boot sync at height 1 with >= 2f+1 (3 of 4) acks and commit Wave 2 cleanly!
         let params = compute_bft_params(4).unwrap();
         let boot_ctx = ReplayContext::new(1, 0, 0, 0, DomainTag::BootStatusAck);
-        let acks: Vec<BootStatusAck> = (0..2u64)
+        let acks: Vec<BootStatusAck> = (0..3u64)
             .map(|vid| {
                 let sig = signers[vid as usize]
                     .sign_boot_ack(1, &boot_ctx, vid, &boot_nonce, 1, &h1_hash, &comm_root)
@@ -1190,6 +1204,233 @@ fn test_high03_orphan_payload_cleanup_on_pre_rename_error_and_reboot() {
     assert_eq!(dk3.header().manifest_seq(), 2);
     assert_eq!(dk3.balance_of(AccountId(0)), Some(100_000 - 1_010 - 2_020));
     drop(dk3);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_prs01_salted_cw_mac_prevents_key_reuse_across_pre_rename_crash_and_cleans_ots_tmp() {
+    // 1. DurableKernel: simulate two distinct writes at seq = 1 (pre-rename crash + reboot)
+    // and assert their 16-byte mac_salt fields (bytes 40..56) are strictly distinct and non-zero!
+    let dir1 = temp_dir("prs01_manifest_a");
+    let dir2 = temp_dir("prs01_manifest_b");
+    let (signers, pubkeys, comm_root) =
+        make_sorted_committee([[0x11u8; 32], [0x22u8; 32], [0x33u8; 32], [0x44u8; 32]]);
+    let seed = [0xABu8; 32];
+    let alice = PqSignerKey::from_seed([0xA1u8; 32], 4).unwrap();
+    let bob = PqSignerKey::from_seed([0xB2u8; 32], 4).unwrap();
+
+    let commit_wave1 = |dir: &std::path::Path, amount: u64, leaf: u64| -> Vec<u8> {
+        let mut dk = DurableKernel::open_or_genesis(
+            dir,
+            1,
+            comm_root,
+            seed,
+            [0u8; 32],
+            &[(alice.signer_addr(), 100_000), (bob.signer_addr(), 50_000)],
+        )
+        .unwrap();
+        let tx = [sign_auth(
+            ExpressTx {
+                sender_id: AccountId(0),
+                recipient_id: AccountId(1),
+                amount,
+                fee: 10,
+                ots_leaf: 0,
+            },
+            ReplayContext::new(1, 0, 0, 0, DomainTag::ExpressTxAuth),
+            DomainTag::ExpressTxAuth,
+            &alice,
+            0,
+        )];
+        let mut p = WaveProposal {
+            proposed_header_hash: [0u8; 32],
+            claimed_header_bytes: None,
+            new_height: 1,
+            new_view: 0,
+            slash_actions: &[],
+            unbond_txs: &[],
+            bond_txs: &[],
+            mint_epoch: None,
+            express_txs: &tx,
+            create_and_fund_txs: &[],
+            fee_recipient: AccountId(1),
+            open_pools: &[],
+            shield_deposits: &[],
+            shield_withdrawals: &[],
+            spdz_solvency_anomalies: &[],
+            spdz_f1_rotations: &[],
+            pop_submission: None,
+            circuit_ops: None,
+            commit_checkpoint_mst: true,
+            epoch_barrier: None,
+        };
+        let cand = dk.preview_candidate_header(&p).unwrap();
+        p.proposed_header_hash = cand.compute_header_hash();
+        p.claimed_header_bytes = Some(cand.to_canonical_bytes());
+        let qc = sign_header_qc(1, 0, 1, 0, p.proposed_header_hash, comm_root, &signers, &pubkeys, leaf);
+        dk.commit_wave(&p, &qc).unwrap();
+        drop(dk);
+        fs::read(dir.join("MANIFEST.current")).unwrap()
+    };
+
+    let m1 = commit_wave1(&dir1, 1_000, 0);
+    let m2 = commit_wave1(&dir2, 2_000, 1);
+    assert_eq!(m1.len(), vernam_persist::durable_kernel::MANIFEST_TOTAL_BYTES);
+    assert_eq!(m2.len(), vernam_persist::durable_kernel::MANIFEST_TOTAL_BYTES);
+    let salt1 = &m1[40..56];
+    let salt2 = &m2[40..56];
+    assert_ne!(salt1, &[0u8; 16]);
+    assert_ne!(salt2, &[0u8; 16]);
+    assert_ne!(
+        salt1, salt2,
+        "PRS-01: two manifest attempts at the exact same seq MUST use fresh distinct CW-MAC salts"
+    );
+
+    // Tampering with mac_salt on disk MUST fail MAC verification!
+    let mut tampered = m1.clone();
+    tampered[40] ^= 0x01;
+    fs::write(dir1.join("MANIFEST.current"), &tampered).unwrap();
+    assert!(matches!(
+        DurableKernel::open_existing(&dir1, 1, seed, [0x99u8; 32]),
+        Err(PersistError::MacVerificationFailed)
+    ));
+
+    // 2. OtsWalStore: stale tmp files MUST be cleaned on open_existing, and two attempts at
+    // next_leaf = 1 with the same seed MUST derive distinct salted CW-MAC keys!
+    let odir1 = temp_dir("prs01_ots_a");
+    let odir2 = temp_dir("prs01_ots_b");
+    {
+        let mut w1 = OtsWalStore::open(&odir1, 1, seed).unwrap();
+        let _ = w1.burn_leaf_and_fsync([0x11u8; 32], 1).unwrap();
+    }
+    // Plant stale tmp files and verify reopen cleans them up cleanly!
+    fs::write(odir1.join("nest_ots_wal.bin.tmp.2"), b"stale_wal_tmp").unwrap();
+    fs::write(odir1.join("nest_ots_hwm.bin.tmp.2"), b"stale_hwm_tmp").unwrap();
+    {
+        let w1_reopen = OtsWalStore::open(&odir1, 1, seed).unwrap();
+        assert_eq!(w1_reopen.next_leaf_index(), 1);
+        assert!(!odir1.join("nest_ots_wal.bin.tmp.2").exists());
+        assert!(!odir1.join("nest_ots_hwm.bin.tmp.2").exists());
+    }
+    {
+        let mut w2 = OtsWalStore::open(&odir2, 1, seed).unwrap();
+        let _ = w2.burn_leaf_and_fsync([0x22u8; 32], 1).unwrap();
+    }
+    let wal1 = fs::read(odir1.join(NEST_OTS_WAL_FILE)).unwrap();
+    let wal2 = fs::read(odir2.join(NEST_OTS_WAL_FILE)).unwrap();
+    assert_ne!(
+        &wal1[49..65],
+        &wal2[49..65],
+        "PRS-01: two OTS WAL writes at same next_leaf MUST use fresh distinct CW-MAC salts"
+    );
+
+    let _ = fs::remove_dir_all(&dir1);
+    let _ = fs::remove_dir_all(&dir2);
+    let _ = fs::remove_dir_all(&odir1);
+    let _ = fs::remove_dir_all(&odir2);
+}
+
+#[test]
+fn test_krn04_post_rename_anchor_failure_leaves_consistent_in_memory_state_and_blocks_all_ops() {
+    let dir = temp_dir("krn04_post_rename_anchor_fail");
+    let (signers, pubkeys, comm_root) =
+        make_sorted_committee([[0x51u8; 32], [0x52u8; 32], [0x53u8; 32], [0x54u8; 32]]);
+    let seed = [0xCDu8; 32];
+    let alice = PqSignerKey::from_seed([0xA1u8; 32], 4).unwrap();
+    let bob = PqSignerKey::from_seed([0xB2u8; 32], 4).unwrap();
+
+    {
+        let mut dk = DurableKernel::open_or_genesis(
+            &dir,
+            1,
+            comm_root,
+            seed,
+            [0u8; 32],
+            &[(alice.signer_addr(), 100_000), (bob.signer_addr(), 50_000)],
+        )
+        .unwrap();
+
+        let tx1 = [sign_auth(
+            ExpressTx {
+                sender_id: AccountId(0),
+                recipient_id: AccountId(1),
+                amount: 10_000,
+                fee: 100,
+                ots_leaf: 0,
+            },
+            ReplayContext::new(1, 0, 0, 0, DomainTag::ExpressTxAuth),
+            DomainTag::ExpressTxAuth,
+            &alice,
+            0,
+        )];
+        let mut p1 = WaveProposal {
+            proposed_header_hash: [0u8; 32],
+            claimed_header_bytes: None,
+            new_height: 1,
+            new_view: 0,
+            slash_actions: &[],
+            unbond_txs: &[],
+            bond_txs: &[],
+            mint_epoch: None,
+            express_txs: &tx1,
+            create_and_fund_txs: &[],
+            fee_recipient: AccountId(1),
+            open_pools: &[],
+            shield_deposits: &[],
+            shield_withdrawals: &[],
+            spdz_solvency_anomalies: &[],
+            spdz_f1_rotations: &[],
+            pop_submission: None,
+            circuit_ops: None,
+            commit_checkpoint_mst: true,
+            epoch_barrier: None,
+        };
+        let cand1 = dk.preview_candidate_header(&p1).unwrap();
+        p1.proposed_header_hash = cand1.compute_header_hash();
+        p1.claimed_header_bytes = Some(cand1.to_canonical_bytes());
+        let qc1 = sign_header_qc(1, 0, 1, 0, p1.proposed_header_hash, comm_root, &signers, &pubkeys, 0);
+
+        // Block `MANIFEST.anchor.tmp.1` with a directory so `MANIFEST.current` rename succeeds
+        // (`manifest_renamed == true`), and then `write_and_verify_anchor` fails with Io!
+        let anchor_blocker = dir.join("MANIFEST.anchor.tmp.1");
+        fs::create_dir(&anchor_blocker).unwrap();
+        assert!(matches!(dk.commit_wave(&p1, &qc1), Err(PersistError::Io(_))));
+
+        // KRN-04: Handle MUST be io_halted AND in-memory ledger() vs header() MUST NOT be torn!
+        assert!(dk.is_io_halted());
+        assert_eq!(dk.header().height(), 0);
+        assert_eq!(
+            dk.balance_of(AccountId(0)),
+            Some(100_000),
+            "KRN-04: balance_of must stay consistent with header() height 0 after post-rename anchor failure"
+        );
+        assert_eq!(dk.balance_of(AccountId(1)), Some(50_000));
+
+        // KRN-04: complete_boot_sync AND try_reserve_for_wave MUST check io_halted!
+        let params = compute_bft_params(4).unwrap();
+        assert!(matches!(
+            dk.complete_boot_sync(&[], params, BootQuorumMode::ActiveCommitteeCatchUp),
+            Err(PersistError::IoHaltedRequiresReload)
+        ));
+        assert!(matches!(
+            dk.try_reserve_for_wave(1, 1),
+            Err(PersistError::IoHaltedRequiresReload)
+        ));
+        assert!(matches!(
+            dk.commit_wave(&p1, &qc1),
+            Err(PersistError::IoHaltedRequiresReload)
+        ));
+
+        fs::remove_dir(&anchor_blocker).unwrap();
+    }
+
+    // Reopen monotonically recovers MANIFEST.current at seq=1 and advances MANIFEST.anchor!
+    let dk2 = DurableKernel::open_existing(&dir, 1, seed, [0x77u8; 32]).unwrap();
+    assert_eq!(dk2.header().height(), 1);
+    assert_eq!(dk2.header().manifest_seq(), 1);
+    assert_eq!(dk2.balance_of(AccountId(0)), Some(100_000 - 10_100));
+    drop(dk2);
 
     let _ = fs::remove_dir_all(&dir);
 }

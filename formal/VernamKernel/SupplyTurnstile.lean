@@ -568,8 +568,8 @@ inductive LedgerAction where
 def stepLedger (st : LedgerState) (act : LedgerAction) : Option LedgerState :=
   match act with
   | .mintEpoch ep claimed =>
-    let expectedEp := st.supply.lastMintedEpoch.elim 0 (· + 1)
-    if ep ≠ expectedEp ∨ ep ≠ st.epoch then none
+    let monotonicOk : Bool := st.supply.lastMintedEpoch.elim true (fun last => decide (last < ep))
+    if !monotonicOk ∨ ep ≠ st.epoch then none
     else if claimed > smoothEpochReward ep then none
     else if st.supply.totalMinted + claimed > maxCumulativeSupplyAtEpoch ep then none
     else
@@ -744,7 +744,8 @@ theorem stepLedger_preserves_invariant (st st' : LedgerState) (act : LedgerActio
         · cases hstep
         · injection hstep with hEq; subst hEq
           rename_i hcond1 _ hcap'
-          have hep_eq : ep = st.epoch := by omega
+          have hep_eq : ep = st.epoch :=
+            Classical.byContradiction (fun hne => hcond1 (Or.inr hne))
           subst hep_eq
           refine ⟨⟨⟨by dsimp only; omega, by dsimp only; omega⟩, by dsimp only; omega⟩, hlen, by dsimp only; omega, hact, hdrain⟩
   | expressTransfer feeAmount =>
@@ -1352,7 +1353,25 @@ def uniqueKeys : List (Nat × Nat) → Prop
   | [] => True
   | (k, _) :: rest => (∀ p ∈ rest, p.1 ≠ k) ∧ uniqueKeys rest
 
-private theorem assocGet_le_assocSum (m : List (Nat × Nat)) (acct : Nat) :
+/-- Executable boolean check for strict key uniqueness over an association list. -/
+def uniqueKeysBool : List (Nat × Nat) → Bool
+  | [] => true
+  | (k, _) :: rest => rest.all (fun p => p.1 != k) && uniqueKeysBool rest
+
+theorem uniqueKeys_of_bool (m : List (Nat × Nat)) (hb : uniqueKeysBool m = true) :
+    uniqueKeys m := by
+  induction m with
+  | nil => trivial
+  | cons kv rest ih =>
+    rcases kv with ⟨k, v⟩
+    simp only [uniqueKeysBool, Bool.and_eq_true] at hb
+    refine ⟨?_, ih hb.2⟩
+    intro p hp hpk
+    have hall := List.all_eq_true.mp hb.1 p hp
+    simp only [bne_iff_ne, ne_eq] at hall
+    exact hall hpk
+
+theorem assocGet_le_assocSum (m : List (Nat × Nat)) (acct : Nat) :
     assocGet m acct ≤ assocSum m := by
   induction m with
   | nil => simp [assocGet, assocSum]
@@ -1386,7 +1405,7 @@ private theorem assocSet_mem_keys (m : List (Nat × Nat)) (acct val : Nat) (p : 
         · exact Or.inl heq
         · exact Or.inr ⟨q, List.mem_cons_of_mem _ hq, hqeq⟩
 
-private theorem assocSet_preserves_uniqueKeys (m : List (Nat × Nat)) (acct val : Nat)
+theorem assocSet_preserves_uniqueKeys (m : List (Nat × Nat)) (acct val : Nat)
     (hu : uniqueKeys m) : uniqueKeys (assocSet m acct val) := by
   induction m with
   | nil =>
@@ -1406,7 +1425,7 @@ private theorem assocSet_preserves_uniqueKeys (m : List (Nat × Nat)) (acct val 
       · have hqk := hnotk q hq
         omega
 
-private theorem assocGet_assocSet_ne (m : List (Nat × Nat)) (acct other val : Nat)
+theorem assocGet_assocSet_ne (m : List (Nat × Nat)) (acct other val : Nat)
     (hne : other ≠ acct) : assocGet (assocSet m acct val) other = assocGet m other := by
   induction m with
   | nil =>
@@ -1425,7 +1444,7 @@ private theorem assocGet_assocSet_ne (m : List (Nat × Nat)) (acct other val : N
       · rfl
       · exact ih
 
-private theorem assocSum_assocSet_exact (m : List (Nat × Nat)) (acct val : Nat)
+theorem assocSum_assocSet_exact (m : List (Nat × Nat)) (acct val : Nat)
     (hu : uniqueKeys m) :
     assocSum (assocSet m acct val) + assocGet m acct = assocSum m + val := by
   induction m with
@@ -1600,5 +1619,52 @@ theorem bonded_custody_conservation :
         exact ⟨rfl, assocGet_assocSet_ne _ _ _ _ hne⟩
   · intro c signer acct amount hne
     constructor <;> simp [stepCustody, hne]
+
+/-- Theorem (`skipped_epoch_mint_never_bricks`, `KRN-02` formal closure):
+    Advancing an epoch via `.advanceEpoch` without having minted the skipped epoch NEVER
+    bricks future subsidy minting: for any valid ledger whose `lastMintedEpoch` (if any) is
+    `≤ st.epoch`, rotating to `st.epoch + 1` and minting any `claimed ≤ smoothEpochReward (st.epoch + 1)`
+    within the cumulative schedule ceiling succeeds and preserves `ValidInvariant`! -/
+theorem skipped_epoch_mint_never_bricks (st : LedgerState) (claimed : Nat)
+    (hinv : ValidInvariant st)
+    (hlast : match st.supply.lastMintedEpoch with | none => True | some last => last ≤ st.epoch)
+    (hsched : claimed ≤ smoothEpochReward (st.epoch + 1))
+    (hcap : st.supply.totalMinted + claimed ≤ maxCumulativeSupplyAtEpoch (st.epoch + 1)) :
+    ∃ st1 st2,
+      stepLedger st .advanceEpoch = some st1 ∧
+      stepLedger st1 (.mintEpoch (st.epoch + 1) claimed) = some st2 ∧
+      st2.supply.lastMintedEpoch = some (st.epoch + 1) ∧
+      ValidInvariant st2 := by
+  let st1 : LedgerState :=
+    { st with
+      activePools := st.activePools.map (fun p =>
+        { p with lockedAtEpochStart := p.locked, withdrawnThisEpoch := 0 })
+      epoch := st.epoch + 1 }
+  have h1 : stepLedger st .advanceEpoch = some st1 := rfl
+  have hinv1 : ValidInvariant st1 := stepLedger_preserves_invariant st st1 .advanceEpoch hinv h1
+  have hmono : st1.supply.lastMintedEpoch.elim true (fun last => decide (last < st.epoch + 1)) = true := by
+    cases hl : st.supply.lastMintedEpoch with
+    | none => simp
+    | some last =>
+      rw [hl] at hlast
+      simp only [Option.elim_some, decide_eq_true_eq]
+      omega
+  let st2 : LedgerState :=
+    { st1 with
+      supply := { st1.supply with
+        totalMinted := st1.supply.totalMinted + claimed
+        circulatingSupply := st1.supply.circulatingSupply + claimed
+        liquidSupply := st1.supply.liquidSupply + claimed
+        lastMintedEpoch := some (st.epoch + 1) }
+      expressBalancesSum := st1.expressBalancesSum + claimed }
+  have h2 : stepLedger st1 (.mintEpoch (st.epoch + 1) claimed) = some st2 := by
+    unfold stepLedger
+    simp only [hmono, Bool.not_true, Bool.false_eq_true, false_or]
+    have hnot1 : ¬(st.epoch + 1 ≠ st1.epoch) := by simp [st1]
+    have hnot2 : ¬(claimed > smoothEpochReward (st.epoch + 1)) := by omega
+    have hnot3 : ¬(st1.supply.totalMinted + claimed > maxCumulativeSupplyAtEpoch (st.epoch + 1)) := by
+      simpa [st1] using (Nat.not_lt.mpr hcap)
+    simp [hnot1, hnot2, hnot3, st2]
+  exact ⟨st1, st2, h1, h2, rfl, stepLedger_preserves_invariant st1 st2 _ hinv1 h2⟩
 
 end VernamKernel.SupplyTurnstile
