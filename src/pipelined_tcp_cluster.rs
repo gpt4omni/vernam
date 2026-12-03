@@ -2152,16 +2152,22 @@ impl FollowerConsensusState {
                         let total_buffered = self
                             .pending_batches_bytes
                             .saturating_add(self.override_candidates_bytes);
-                        let wave_map = self
-                            .quorum_override_candidates
-                            .entry(peeked_wave)
-                            .or_default();
-                        if !wave_map.contains_key(&batch_digest)
-                            && wave_map.len() < MAX_OVERRIDE_CANDIDATES_PER_WAVE
+                        // R15 LOW-08: Verify budget and per-wave cap BEFORE calling
+                        // `entry(peeked_wave).or_default()` so a rejected candidate NEVER leaves
+                        // an empty map entry that bypasses the M-26 future-wave gate!
+                        let existing_wave = self.quorum_override_candidates.get(&peeked_wave);
+                        let already_present = existing_wave
+                            .is_some_and(|m| m.contains_key(&batch_digest));
+                        let wave_len = existing_wave.map_or(0, BTreeMap::len);
+                        if !already_present
+                            && wave_len < MAX_OVERRIDE_CANDIDATES_PER_WAVE
                             && total_buffered.saturating_add(payload.len())
                                 <= MAX_PENDING_BATCH_TOTAL_BYTES
                         {
-                            wave_map.insert(batch_digest, payload.to_vec());
+                            self.quorum_override_candidates
+                                .entry(peeked_wave)
+                                .or_default()
+                                .insert(batch_digest, payload.to_vec());
                             self.override_candidates_bytes =
                                 self.override_candidates_bytes.saturating_add(payload.len());
                         }
@@ -2273,7 +2279,8 @@ impl FollowerConsensusState {
             // BEFORE buffering a single byte!
             if !self
                 .quorum_override_candidates
-                .contains_key(&self.next_stage_wave)
+                .get(&self.next_stage_wave)
+                .is_some_and(|m| !m.is_empty())
             {
                 return Err(PipelinedTcpError::InvalidFrame(
                     "M-26: non-sequential future KIND_DAG_BATCH rejected without pending H-20 override",
@@ -2612,6 +2619,8 @@ impl FollowerConsensusState {
                         ack[8..40].copy_from_slice(&committed_entry.digest);
                         out.commit_acks.push(ack);
                         self.next_commit_wave = w.saturating_add(1);
+                        self.pending_precommits
+                            .retain(|&pw, _| pw >= self.next_commit_wave);
                         progressed = true;
                     } else {
                         // All buffered CommitQCs for `w` were poisoned and evicted; stop sequential drain.
@@ -2671,6 +2680,12 @@ impl FollowerConsensusState {
                                         ack[8..40].copy_from_slice(&qc_digest);
                                         out.commit_acks.push(ack);
                                         self.next_commit_wave = w.saturating_add(1);
+                                        // R15 HIGH-10: Prune stale `pending_precommits` below
+                                        // `next_commit_wave` so H-20 quorum overrides NEVER leak
+                                        // entries and permanently brick the follower after
+                                        // `max_staged_waves` overrides!
+                                        self.pending_precommits
+                                            .retain(|&pw, _| pw >= self.next_commit_wave);
                                         if self.next_stage_wave <= w {
                                             self.next_stage_wave = w.saturating_add(1);
                                         }
@@ -3012,7 +3027,7 @@ pub fn run_pipelined_tcp_consensus(
                     let mut frame_buf = Vec::with_capacity(512 * 1024);
                     let mut last_rx_seq = 0u64;
 
-                    let emit_outputs = |out: FollowerStepOutput| -> bool {
+                    let mut emit_outputs = |out: FollowerStepOutput| -> bool {
                         for vp in out.prepare_votes {
                             match vote_tx.send_vrm3(KIND_DAG_VOTE, 0, validator_id, &vp, one_way) {
                                 Ok(vb) => {
@@ -3061,6 +3076,75 @@ pub fn run_pipelined_tcp_consensus(
                         true
                     };
 
+                    // R15 MED-08: Bounded per-follower overflow queues prevent a transiently slow
+                    // 3rd follower from silently dropping `next_stage_wave` batches or ahead-of-window
+                    // QCs when `staged_waves` hits `max_staged_waves` while 2 fast followers advance.
+                    let mut deferred_batches: VecDeque<Vec<u8>> = VecDeque::new();
+                    let mut deferred_qcs: VecDeque<(u8, Vec<u8>)> = VecDeque::new();
+                    let mut deferred_bytes: usize = 0;
+                    let replay_deferred = |state: &mut FollowerConsensusState,
+                                               deferred_batches: &mut VecDeque<Vec<u8>>,
+                                               deferred_qcs: &mut VecDeque<(u8, Vec<u8>)>,
+                                               deferred_bytes: &mut usize,
+                                               emit: &mut dyn FnMut(FollowerStepOutput) -> bool|
+                     -> bool {
+                        loop {
+                            let mut progressed = false;
+                            while state.staged_len() < state.max_staged_waves {
+                                let Some(batch_payload) = deferred_batches.pop_front() else {
+                                    break;
+                                };
+                                *deferred_bytes = deferred_bytes.saturating_sub(batch_payload.len());
+                                if let Ok(out) = state.on_batch(
+                                    &batch_payload,
+                                    &my_sender_keys,
+                                    r_batch_v,
+                                    s_batch_v,
+                                ) {
+                                    progressed = true;
+                                    if !emit(out) {
+                                        return false;
+                                    }
+                                }
+                            }
+                            let window_end = state
+                                .next_commit_wave
+                                .saturating_add(state.max_staged_waves as u64);
+                            let qc_count = deferred_qcs.len();
+                            for _ in 0..qc_count {
+                                let Some((kind, qc_payload)) = deferred_qcs.pop_front() else {
+                                    break;
+                                };
+                                let w_id = if qc_payload.len() >= 8 {
+                                    u64::from_le_bytes(qc_payload[0..8].try_into().unwrap())
+                                } else {
+                                    *deferred_bytes = deferred_bytes.saturating_sub(qc_payload.len());
+                                    continue;
+                                };
+                                if w_id >= window_end {
+                                    deferred_qcs.push_back((kind, qc_payload));
+                                    continue;
+                                }
+                                *deferred_bytes = deferred_bytes.saturating_sub(qc_payload.len());
+                                let res = if kind == KIND_DAG_PRECOMMIT {
+                                    state.on_precommit(&qc_payload)
+                                } else {
+                                    state.on_commit(&qc_payload)
+                                };
+                                if let Ok(out) = res {
+                                    progressed = true;
+                                    if !emit(out) {
+                                        return false;
+                                    }
+                                }
+                            }
+                            if !progressed {
+                                break;
+                            }
+                        }
+                        true
+                    };
+
                     while !sd.load(Ordering::Acquire) {
                         // H-08 / H-22 / L-27 / L-07: Retry idle inter-frame waits while checking
                         // `sd`, and arm shrinking SO_RCVTIMEO strictly after byte 0 arrives.
@@ -3079,16 +3163,40 @@ pub fn run_pipelined_tcp_consensus(
                             Ok(Some(hdr)) if hdr.kind == KIND_DAG_BATCH => {
                                 let payload = &frame_buf
                                     [VRM3_HEADER_LEN..VRM3_HEADER_LEN + hdr.payload_len as usize];
-                                match state.on_batch(payload, &my_sender_keys, r_batch_v, s_batch_v)
-                                {
-                                    Ok(out) => {
-                                        if !emit_outputs(out) {
-                                            break;
-                                        }
+                                if !deferred_batches.is_empty() {
+                                    if deferred_bytes.saturating_add(payload.len())
+                                        <= MAX_PENDING_BATCH_TOTAL_BYTES
+                                    {
+                                        deferred_bytes = deferred_bytes.saturating_add(payload.len());
+                                        deferred_batches.push_back(payload.to_vec());
                                     }
-                                    // H-20: Do not kill an honest follower thread on a split-tag
-                                    // batch; stay alive for potential quorum-certified CommitQC!
-                                    Err(_) => {}
+                                } else {
+                                    match state.on_batch(
+                                        payload,
+                                        &my_sender_keys,
+                                        r_batch_v,
+                                        s_batch_v,
+                                    ) {
+                                        Ok(out) => {
+                                            if !emit_outputs(out) {
+                                                break;
+                                            }
+                                        }
+                                        Err(PipelinedTcpError::InvalidFrame(
+                                            "staged_waves capacity exceeded (M-13)",
+                                        )) => {
+                                            if deferred_bytes.saturating_add(payload.len())
+                                                <= MAX_PENDING_BATCH_TOTAL_BYTES
+                                            {
+                                                deferred_bytes =
+                                                    deferred_bytes.saturating_add(payload.len());
+                                                deferred_batches.push_back(payload.to_vec());
+                                            }
+                                        }
+                                        // H-20: Do not kill an honest follower thread on a split-tag
+                                        // batch; stay alive for potential quorum-certified CommitQC!
+                                        Err(_) => {}
+                                    }
                                 }
                             }
                             Ok(Some(hdr)) if hdr.kind == KIND_DAG_PRECOMMIT => {
@@ -3098,6 +3206,27 @@ pub fn run_pipelined_tcp_consensus(
                                     Ok(out) => {
                                         if !emit_outputs(out) {
                                             break;
+                                        }
+                                        if !replay_deferred(
+                                            &mut state,
+                                            &mut deferred_batches,
+                                            &mut deferred_qcs,
+                                            &mut deferred_bytes,
+                                            &mut emit_outputs,
+                                        ) {
+                                            break;
+                                        }
+                                    }
+                                    Err(PipelinedTcpError::InvalidFrame(
+                                        "KIND_DAG_PRECOMMIT wave_id exceeds max_staged_waves window (M-17)",
+                                    )) => {
+                                        if deferred_bytes.saturating_add(payload.len())
+                                            <= MAX_PENDING_BATCH_TOTAL_BYTES
+                                        {
+                                            deferred_bytes =
+                                                deferred_bytes.saturating_add(payload.len());
+                                            deferred_qcs
+                                                .push_back((KIND_DAG_PRECOMMIT, payload.to_vec()));
                                         }
                                     }
                                     // H-18: Discard poisoned peer PrepareQC and stay alive for the
@@ -3112,6 +3241,27 @@ pub fn run_pipelined_tcp_consensus(
                                     Ok(out) => {
                                         if !emit_outputs(out) {
                                             break;
+                                        }
+                                        if !replay_deferred(
+                                            &mut state,
+                                            &mut deferred_batches,
+                                            &mut deferred_qcs,
+                                            &mut deferred_bytes,
+                                            &mut emit_outputs,
+                                        ) {
+                                            break;
+                                        }
+                                    }
+                                    Err(PipelinedTcpError::InvalidFrame(
+                                        "KIND_DAG_COMMIT wave_id exceeds max_staged_waves window (M-17)",
+                                    )) => {
+                                        if deferred_bytes.saturating_add(payload.len())
+                                            <= MAX_PENDING_BATCH_TOTAL_BYTES
+                                        {
+                                            deferred_bytes =
+                                                deferred_bytes.saturating_add(payload.len());
+                                            deferred_qcs
+                                                .push_back((KIND_DAG_COMMIT, payload.to_vec()));
                                         }
                                     }
                                     // H-18: Discard poisoned peer CommitQC and stay alive for the
@@ -4922,5 +5072,118 @@ mod tests {
         assert_eq!(hdr.kind, KIND_DAG_BATCH);
         assert_eq!(&rx_buf[VRM3_HEADER_LEN..VRM3_HEADER_LEN + 7], b"idle_ok");
         sender_h.join().unwrap();
+    }
+
+    #[test]
+    fn test_r15_high10_pending_precommits_pruned_on_h20_overrides_and_low08_no_empty_override_entry() {
+        let accounts = vec![
+            AccountSlot { balance: 100_000, last_page: 0 },
+            AccountSlot { balance: 100_000, last_page: 0 },
+        ];
+        let sender_keys = vec![[0x31u8; 32], [0x32u8; 32]];
+        let rm = 111_111u128;
+        let sm = 222_222u128;
+        let v1_in: [(u128, u128); 4] =
+            std::array::from_fn(|u| derive_pairwise_link_root(rm, sm, u as u32, 1));
+        let v1_to_2 = derive_pairwise_link_root(rm, sm, 1, 2);
+        let v1_to_3 = derive_pairwise_link_root(rm, sm, 1, 3);
+
+        // max_staged_waves = 2 so WITHOUT the HIGH-10 fix, 2 H-20 override waves would fill
+        // `pending_precommits` to capacity (2) and permanently brick wave 2's `on_precommit`!
+        let mut f1 =
+            FollowerConsensusState::new(1, 0, 0, accounts, v1_in, v1_to_2, v1_to_3, 2);
+
+        let build_split_wave = |w: u64| -> (Vec<u8>, [u8; 32]) {
+            let mut p = Vec::new();
+            let bad_tag = [0xEEu8; 16];
+            encode_soa_dag_batch_payload(
+                0,
+                w,
+                0,
+                &[0u32],
+                &[1u32],
+                &[5u64],
+                &[bad_tag],
+                &mut p,
+            )
+            .unwrap();
+            let dig = compute_soa_batch_content_digest(&p).unwrap();
+            (p, dig)
+        };
+        let make_other_3_qc = |phase: u8, w: u64, dig: &[u8; 32]| -> [u8; DAG_QC_PAYLOAD_LEN] {
+            let t21 = compute_pairwise_wave_vote_tag(
+                v1_in[2].0,
+                v1_in[2].1,
+                2,
+                1,
+                0,
+                0,
+                phase,
+                w,
+                dig,
+            );
+            let t31 = compute_pairwise_wave_vote_tag(
+                v1_in[3].0,
+                v1_in[3].1,
+                3,
+                1,
+                0,
+                0,
+                phase,
+                w,
+                dig,
+            );
+            encode_follower_qc_payload(
+                1,
+                0,
+                0,
+                phase,
+                w,
+                dig,
+                0b1101, // V0, V2, V3 (3 other validators, excluding V1)
+                &[None, None, Some(t21), Some(t31)],
+                v1_in[0],
+            )
+            .unwrap()
+        };
+
+        // Run 5 consecutive H-20 split-tag override waves (> 2 * max_staged_waves = 4) where each
+        // wave receives a Phase-1 PreCommit QC BEFORE its Phase-2 Commit QC!
+        for w in 0..5u64 {
+            let (payload, dig) = build_split_wave(w);
+            // Local per-sender tag is intentionally bad -> stashed in quorum_override_candidates.
+            assert!(f1.on_batch(&payload, &sender_keys, rm, sm).is_err());
+            let pre_qc = make_other_3_qc(PHASE_PREPARE, w, &dig);
+            f1.on_precommit(&pre_qc)
+                .expect("HIGH-10: on_precommit must NEVER brick after max_staged_waves overrides!");
+            assert_eq!(f1.pending_precommits.len(), 1);
+            let commit_qc = make_other_3_qc(PHASE_COMMIT, w, &dig);
+            let out = f1.on_commit(&commit_qc).unwrap();
+            assert_eq!(out.commit_acks.len(), 1);
+            assert_eq!(f1.next_commit_wave, w + 1);
+            assert!(
+                f1.pending_precommits.is_empty(),
+                "HIGH-10: pending_precommits must be pruned on H-20 override commit for wave {w}"
+            );
+        }
+        assert_eq!(f1.committed_accounts[0].balance, 100_000 - 25);
+        assert_eq!(f1.committed_accounts[1].balance, 100_000 + 25);
+
+        // LOW-08: When byte budget is already saturated, a rejected override candidate for wave 5
+        // MUST NOT insert an empty BTreeMap entry into `quorum_override_candidates` that bypasses
+        // the M-26 future-wave gate for wave 6!
+        f1.override_candidates_bytes = MAX_PENDING_BATCH_TOTAL_BYTES;
+        let (p5, _) = build_split_wave(5);
+        assert!(f1.on_batch(&p5, &sender_keys, rm, sm).is_err());
+        assert!(
+            !f1.quorum_override_candidates.contains_key(&5),
+            "LOW-08: budget-rejected split-tag candidate must NOT create empty map entry"
+        );
+        let (p6, _) = build_split_wave(6);
+        let err = f1.on_batch(&p6, &sender_keys, rm, sm).unwrap_err();
+        assert!(
+            matches!(err, PipelinedTcpError::InvalidFrame(m) if m.contains("M-26")),
+            "LOW-08: future wave 6 must still be rejected by M-26 gate, got {err:?}"
+        );
     }
 }

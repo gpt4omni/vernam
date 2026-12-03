@@ -2037,17 +2037,21 @@ pub struct VernamBeacon {
     local_dealer_encoded_records: BTreeMap<u32, Vec<u8>>,
     /// Zero-leak pairwise mismatch disputes `(dealer_id, accuser_id, peer_id)` (C-10, C-11).
     pairwise_disputes: BTreeSet<(u32, u32, u32)>,
-    /// Authenticated pairwise cross-point resolution votes:
-    /// `(dealer_id, accuser_id, peer_id) -> cross_point -> (accuser_vote, peer_vote)` (C-07, C-10, C-12).
-    pairwise_resolutions: BTreeMap<(u32, u32, u32), BTreeMap<u128, (Option<bool>, Option<bool>)>>,
+    /// Authenticated pairwise cross-point resolution votes stored as an order-independent
+    /// join-semilattice: `(dealer_id, accuser_id, peer_id) -> cross_point -> ((acc_saw_true,
+    /// acc_saw_false), (peer_saw_true, peer_saw_false))` (R15 CRIT-08: eliminates first-writer-wins
+    /// arrival-order forks under Byzantine voter equivocation!).
+    pairwise_resolutions:
+        BTreeMap<(u32, u32, u32), BTreeMap<u128, ((bool, bool), (bool, bool))>>,
     /// Distinct dealer-signed `PairwiseDisputeResolution` cross-points observed per canonical
     /// unordered pair `(dealer_id, min(a, p), max(a, p))` (C-01 / C-07: `len() > 1` is
     /// non-repudiable cryptographic proof of dealer equivocation -> disqualify dealer without
     /// disclosing any honest peer's row!).
     pairwise_signed_by_dealer: BTreeMap<(u32, u32, u32), BTreeSet<u128>>,
-    /// Per `(dealer_id, accuser_id, peer_id, cross_point)` voters who already cast an authenticated
-    /// pairwise vote on that specific candidate cross-point (CRIT-07).
-    pairwise_resolution_voters: BTreeMap<(u32, u32, u32, u128), BTreeSet<u32>>,
+    /// Validators proven by non-repudiable WOTS+ signatures to have equivocated by signing BOTH
+    /// `valid = true` and `valid = false` on the same pairwise resolution cross-point (R15 CRIT-08:
+    /// deterministically detected and disqualified independent of message arrival order).
+    equivocating_voters: BTreeSet<u32>,
     /// Distinct dealer-signed `DealerResolution` row polynomials observed per `(dealer_id,
     /// target_id)` (H-01: `len() > 1` proves dealer equivocation -> disqualify dealer!).
     dealer_resolution_signed_by_dealer: BTreeMap<(u32, u32), BTreeSet<Vec<u128>>>,
@@ -2118,7 +2122,7 @@ impl VernamBeacon {
             pairwise_disputes: BTreeSet::new(),
             pairwise_resolutions: BTreeMap::new(),
             pairwise_signed_by_dealer: BTreeMap::new(),
-            pairwise_resolution_voters: BTreeMap::new(),
+            equivocating_voters: BTreeSet::new(),
             dealer_resolution_signed_by_dealer: BTreeMap::new(),
             ic_mac_disputes: BTreeMap::new(),
             ic_mac_resolutions: BTreeMap::new(),
@@ -2148,6 +2152,12 @@ impl VernamBeacon {
 
     pub fn validator_id(&self) -> u32 {
         self.validator_id
+    }
+
+    /// Validators proven by non-repudiable signatures to have equivocated on pairwise dispute
+    /// resolution votes during the Commit phase (R15 CRIT-08).
+    pub fn equivocating_voters(&self) -> &BTreeSet<u32> {
+        &self.equivocating_voters
     }
 
     pub fn phase(&self) -> BeaconPhase {
@@ -3129,8 +3139,11 @@ impl VernamBeacon {
                 have: 0,
                 need: 1,
             })?;
-        let row = contrib.row_poly_for_validator(accuser_id);
+        let mut row = contrib.row_poly_for_validator(accuser_id);
         let cross_point = eval_poly(&row, validator_eval_x(peer_id));
+        for c in row.iter_mut() {
+            zeroize_u128(c);
+        }
         let res = PairwiseDisputeResolution {
             epoch: self.epoch,
             dealer_id: self.validator_id,
@@ -3289,24 +3302,33 @@ impl VernamBeacon {
         if !cands_map.contains_key(&resolution.cross_point) && cands_map.len() >= 4 {
             return Ok(());
         }
-        let voter_key = (
-            resolution.dealer_id,
-            resolution.accuser_id,
-            resolution.peer_id,
-            resolution.cross_point,
-        );
-        let voters_seen = self.pairwise_resolution_voters.entry(voter_key).or_default();
-        if !voters_seen.insert(vote.voter_id) {
-            return Ok(());
-        }
+        // R15 CRIT-08: Order-independent join-semilattice `(saw_true, saw_false)` per participant.
+        // Never drop a conflicting second vote (first-writer-wins): if a Byzantine validator signs
+        // BOTH `valid = true` and `valid = false` on distinct WOTS+ leaves for the same
+        // `(dealer, accuser, peer, cross_point)`, record both bits and slash/disqualify the
+        // equivocating validator identically on every honest node regardless of arrival order!
         let entry = cands_map
             .entry(resolution.cross_point)
-            .or_insert((None, None));
+            .or_insert(((false, false), (false, false)));
         if vote.voter_id == resolution.accuser_id {
-            entry.0 = Some(vote.valid);
+            if vote.valid {
+                entry.0.0 = true;
+            } else {
+                entry.0.1 = true;
+            }
+            if entry.0.0 && entry.0.1 {
+                self.equivocating_voters.insert(vote.voter_id);
+            }
         }
         if vote.voter_id == resolution.peer_id {
-            entry.1 = Some(vote.valid);
+            if vote.valid {
+                entry.1.0 = true;
+            } else {
+                entry.1.1 = true;
+            }
+            if entry.1.0 && entry.1.1 {
+                self.equivocating_voters.insert(vote.voter_id);
+            }
         }
         Ok(())
     }
@@ -3713,6 +3735,10 @@ impl VernamBeacon {
         let mut qualified = BTreeSet::new();
         let mut disqualified = BTreeSet::new();
         let quorum = self.config.quorum();
+        // R15 MED-06: Stage all per-dealer row and IC-VK mutations locally until EVERY fallible
+        // check across all dealers succeeds, keeping `self` 100% atomic on error.
+        let mut commit_staged_rows: Vec<(u32, BTreeMap<u32, Vec<u128>>)> = Vec::new();
+        let mut commit_ic_vk_updates: Vec<(u32, Vec<(u32, IcVerifierKey)>)> = Vec::new();
 
         for dealer_id in 0..self.config.num_validators as u32 {
             // C-11: Count ONLY direct envelope/payload complaints (`InvalidEnvelopeMac` /
@@ -3734,6 +3760,12 @@ impl VernamBeacon {
                 })
                 .unwrap_or_default();
             let mut dealer_ok = direct_targets.len() <= self.config.max_faults;
+
+            // R15 CRIT-08: Deterministically disqualify any validator proven to have equivocated on
+            // pairwise dispute resolution votes (signed both `valid = true` and `valid = false`).
+            if self.equivocating_voters.contains(&dealer_id) {
+                dealer_ok = false;
+            }
 
             // H-01 / C-01: Disqualify immediately if `dealer_id` equivocated by signing >= 2
             // distinct `DealerResolution` row polynomials for any target OR >= 2 distinct
@@ -3810,10 +3842,25 @@ impl VernamBeacon {
                         dealer_ok = false;
                         break;
                     }
+                    let project_vote = |(saw_true, saw_false): (bool, bool)| -> Option<bool> {
+                        if saw_true {
+                            Some(true)
+                        } else if saw_false {
+                            Some(false)
+                        } else {
+                            None
+                        }
+                    };
                     let cands: Vec<(Option<bool>, Option<bool>)> = self
                         .pairwise_resolutions
                         .get(&(dealer_id, accuser_id, peer_id))
-                        .map(|m| m.values().copied().collect())
+                        .map(|m| {
+                            m.values()
+                                .map(|&(acc_lat, peer_lat)| {
+                                    (project_vote(acc_lat), project_vote(peer_lat))
+                                })
+                                .collect()
+                        })
                         .unwrap_or_default();
                     let acc_pos_count = cands.iter().filter(|&&(a, _)| a == Some(true)).count();
                     let peer_pos_count = cands.iter().filter(|&&(_, p)| p == Some(true)).count();
@@ -3972,22 +4019,11 @@ impl VernamBeacon {
             }
 
             if dealer_ok {
-                for (t_id, row_poly) in staged_rows {
-                    self.public_resolved_shares.insert((dealer_id, t_id), row_poly[0]);
-                    self.public_resolved_rows
-                        .insert((dealer_id, t_id), row_poly.clone());
-                    if t_id == self.validator_id {
-                        if let Some(rec) = self.received_shares.get_mut(&dealer_id) {
-                            rec.row_poly = row_poly;
-                        }
-                    }
+                if !staged_rows.is_empty() {
+                    commit_staged_rows.push((dealer_id, staged_rows));
                 }
-                if let Some(rec) = self.received_shares.get_mut(&dealer_id) {
-                    for (holder_id, vk) in pending_ic_vk_updates {
-                        if let Some(slot) = rec.ic_verifier_keys.get_mut(holder_id as usize) {
-                            *slot = vk;
-                        }
-                    }
+                if !pending_ic_vk_updates.is_empty() {
+                    commit_ic_vk_updates.push((dealer_id, pending_ic_vk_updates));
                 }
                 qualified.insert(dealer_id);
             } else {
@@ -4003,6 +4039,29 @@ impl VernamBeacon {
                 have: qualified.len(),
                 need: min_qualified,
             });
+        }
+
+        // R15 MED-06: All fallible checks have succeeded; now commit staged mutations atomically.
+        for (dealer_id, staged_rows) in commit_staged_rows {
+            for (t_id, row_poly) in staged_rows {
+                self.public_resolved_shares.insert((dealer_id, t_id), row_poly[0]);
+                self.public_resolved_rows
+                    .insert((dealer_id, t_id), row_poly.clone());
+                if t_id == self.validator_id
+                    && let Some(rec) = self.received_shares.get_mut(&dealer_id)
+                {
+                    rec.row_poly = row_poly;
+                }
+            }
+        }
+        for (dealer_id, pending_ic_vk_updates) in commit_ic_vk_updates {
+            if let Some(rec) = self.received_shares.get_mut(&dealer_id) {
+                for (holder_id, vk) in pending_ic_vk_updates {
+                    if let Some(slot) = rec.ic_verifier_keys.get_mut(holder_id as usize) {
+                        *slot = vk;
+                    }
+                }
+            }
         }
 
         // Purge any share material for disqualified dealers and Commit-only retransmission cache.
@@ -4855,9 +4914,38 @@ impl VernamBeacon {
             disqualified_validators: self.disqualified_dealers.iter().copied().collect(),
         };
 
-        // Zeroize local secret material immediately after finalization.
+        // Zeroize local secret material and per-epoch auth keys immediately after finalization
+        // (R15 LOW-06).
         self.local_contribution = None;
         self.received_shares.clear();
+        for vk in self.local_dealer_ic_keys.values_mut() {
+            zeroize_u128(&mut vk.r);
+            zeroize_u128(&mut vk.a1);
+            zeroize_u128(&mut vk.a2);
+        }
+        self.local_dealer_ic_keys.clear();
+        for (r, s) in self.outbound_pairwise_auth.values_mut() {
+            zeroize_u128(r);
+            zeroize_u128(s);
+        }
+        self.outbound_pairwise_auth.clear();
+        for (r, s) in self.inbound_pairwise_auth.values_mut() {
+            zeroize_u128(r);
+            zeroize_u128(s);
+        }
+        self.inbound_pairwise_auth.clear();
+        for c in self.sent_ic_challenges.values_mut() {
+            zeroize_u128(c);
+        }
+        self.sent_ic_challenges.clear();
+        for candidates in self.pending_reveals.values_mut() {
+            for poly in candidates.iter_mut() {
+                for c in poly.iter_mut() {
+                    zeroize_u128(c);
+                }
+            }
+        }
+        self.pending_reveals.clear();
 
         self.phase = BeaconPhase::Finalized;
         self.finalized_output = Some(output.clone());
@@ -4869,6 +4957,12 @@ impl Drop for VernamBeacon {
     fn drop(&mut self) {
         self.local_contribution = None;
         self.received_shares.clear();
+        for vk in self.local_dealer_ic_keys.values_mut() {
+            zeroize_u128(&mut vk.r);
+            zeroize_u128(&mut vk.a1);
+            zeroize_u128(&mut vk.a2);
+        }
+        self.local_dealer_ic_keys.clear();
         for (r, s) in self.outbound_pairwise_auth.values_mut() {
             zeroize_u128(r);
             zeroize_u128(s);
@@ -8446,6 +8540,228 @@ mod tests {
         assert!(
             nodes[1].verify_ic_response(&resp_0_to_1).unwrap(),
             "H-18: V0 -> V1 IC response must authenticate cleanly after retransmit!"
+        );
+    }
+
+    #[test]
+    fn test_r15_crit08_med06_low06_pairwise_vote_equivocation_atomic_lock_and_zeroize() {
+        // --- Part 1 (CRIT-08): Byzantine V3 signs BOTH valid=true and valid=false on distinct
+        // WOTS+ leaves for honest dealer V0's PairwiseDisputeResolution. Honest nodes V0, V1, V2
+        // receive the two votes in OPPOSITE arrival orders: all honest nodes MUST converge on the
+        // EXACT same qualified_dealers (keeping honest V0 qualified and disqualifying equivocating
+        // V3) and finalize the EXACT same EpochBeaconOutput.gamma!
+        let config = BeaconConfig::bft(4).unwrap();
+        let epoch = 6108u64;
+        let (bkeys, bauth) = make_beacon_auth(4, 108);
+        let (sk, rk) = make_pairwise_otp_matrix(&config);
+        let secrets = [10_001u128, 20_002, 30_003, 40_004];
+        let mut nodes: Vec<VernamBeacon> = (0..4u32)
+            .map(|id| VernamBeacon::new(config, epoch, id).unwrap())
+            .collect();
+        for d in 0..4usize {
+            let refs: Vec<(u32, &OtpChannelKey)> =
+                (0..4).map(|r| (r as u32, &sk[d][r])).collect();
+            let envs = nodes[d]
+                .generate_commit_envelopes_with_secret(secrets[d], &refs)
+                .unwrap();
+            for (r, env) in envs.into_iter().enumerate() {
+                nodes[r].receive_commit_envelope(&env, &rk[r][d]).unwrap();
+            }
+        }
+        // Byzantine V3 files a PairwiseMismatch dispute (dealer=0, accuser=3, peer=1).
+        let fake_dispute = CommitComplaint {
+            epoch,
+            dealer_id: 0,
+            accuser_id: 3,
+            reason: ComplaintReason::PairwiseMismatch { peer_id: 1 },
+            sig: crate::safety_finality::ValidatorVoteSig {
+                validator_id: 3,
+                ots_sig_bytes: Vec::new(),
+                uss_tag: None,
+            },
+        }
+        .signed_with(&bkeys[3]);
+        for node in &mut nodes {
+            node.register_complaint(fake_dispute.clone(), &bauth).unwrap();
+        }
+        // Honest dealer V0 publishes the zero-leakage PairwiseDisputeResolution for (3, 1).
+        let pw_res = nodes[0]
+            .generate_pairwise_resolution(3, 1, &bkeys[0])
+            .unwrap();
+        // Honest peer V1 votes valid=true.
+        let v1_vote = nodes[1]
+            .verify_pairwise_resolution(&pw_res, &bkeys[1], &bauth)
+            .unwrap();
+        assert!(v1_vote.valid);
+
+        // Byzantine V3 signs BOTH valid=true AND valid=false on distinct WOTS+ leaves!
+        let mut v3_vote_true = PairwiseDisputeVote {
+            epoch,
+            dealer_id: 0,
+            accuser_id: 3,
+            peer_id: 1,
+            voter_id: 3,
+            valid: true,
+            sig: crate::safety_finality::ValidatorVoteSig {
+                validator_id: 3,
+                ots_sig_bytes: Vec::new(),
+                uss_tag: None,
+            },
+        };
+        let msg_true = v3_vote_true.sign_bytes(pw_res.cross_point);
+        v3_vote_true.sig = bkeys[3].sign_message(&msg_true);
+
+        let mut v3_vote_false = PairwiseDisputeVote {
+            valid: false,
+            ..v3_vote_true.clone()
+        };
+        let msg_false = v3_vote_false.sign_bytes(pw_res.cross_point);
+        v3_vote_false.sig = bkeys[3].sign_message(&msg_false);
+
+        // Deliver v1_vote to all honest nodes, and deliver (v3_vote_true, v3_vote_false) in
+        // OPPOSITE orders to V0/V1 vs V2!
+        for h in 0..3usize {
+            if h != 1 {
+                nodes[h]
+                    .register_pairwise_resolution_vote(&pw_res, v1_vote.clone(), &bauth)
+                    .unwrap();
+            }
+        }
+        // V0 and V1 receive true THEN false:
+        for h in [0usize, 1] {
+            nodes[h]
+                .register_pairwise_resolution_vote(&pw_res, v3_vote_true.clone(), &bauth)
+                .unwrap();
+            nodes[h]
+                .register_pairwise_resolution_vote(&pw_res, v3_vote_false.clone(), &bauth)
+                .unwrap();
+        }
+        // V2 receives false THEN true (previously forked V2 to disqualify honest V0!):
+        nodes[2]
+            .register_pairwise_resolution_vote(&pw_res, v3_vote_false.clone(), &bauth)
+            .unwrap();
+        nodes[2]
+            .register_pairwise_resolution_vote(&pw_res, v3_vote_true.clone(), &bauth)
+            .unwrap();
+
+        for h in 0..3usize {
+            assert!(
+                nodes[h].equivocating_voters().contains(&3),
+                "CRIT-08: honest node V{h} must detect Byzantine V3 equivocation independent of arrival order"
+            );
+            let qual = nodes[h].lock_commit_phase().unwrap();
+            assert_eq!(
+                qual,
+                vec![0, 1, 2],
+                "CRIT-08: all honest nodes must keep honest V0 qualified and disqualify equivocating V3"
+            );
+        }
+
+        // Complete Reveal + Recovery + Finalize and verify identical gamma + LOW-06 key clearing!
+        let reveals: Vec<SecretReveal> = (0..3)
+            .map(|h| nodes[h].generate_reveal_signed(&bkeys[h]).unwrap())
+            .collect();
+        for h in 0..3usize {
+            for rev in &reveals {
+                let _ = nodes[h].receive_reveal_verified(rev, &bauth).unwrap();
+            }
+        }
+        for dealer in 0..3u32 {
+            let recs: Vec<RecoveryShare> = (0..3)
+                .map(|h| {
+                    nodes[h]
+                        .generate_recovery_share_signed(dealer, &bkeys[h])
+                        .unwrap()
+                })
+                .collect();
+            for h in 0..3usize {
+                for rec in &recs {
+                    assert!(
+                        nodes[h].receive_recovery_share_verified(rec, &bauth).unwrap(),
+                        "CRIT-08: honest recovery share for dealer {dealer} must verify"
+                    );
+                }
+            }
+        }
+        let outputs: Vec<EpochBeaconOutput> = (0..3)
+            .map(|h| nodes[h].finalize_epoch().unwrap())
+            .collect();
+        assert_eq!(outputs[0].gamma, outputs[1].gamma);
+        assert_eq!(outputs[1].gamma, outputs[2].gamma);
+        // LOW-06: Per-epoch auth keys MUST be cleared immediately upon finalize_epoch.
+        for h in 0..3usize {
+            assert!(nodes[h].local_dealer_ic_keys.is_empty());
+            assert!(nodes[h].outbound_pairwise_auth.is_empty());
+            assert!(nodes[h].inbound_pairwise_auth.is_empty());
+            assert!(nodes[h].sent_ic_challenges.is_empty());
+        }
+
+        // --- Part 2 (MED-06): lock_commit_phase failure MUST NOT partially mutate Commit state ---
+        let epoch2 = 6109u64;
+        let (bkeys2, bauth2) = make_beacon_auth(4, 109);
+        let (sk2, rk2) = make_pairwise_otp_matrix(&config);
+        let mut nodes2: Vec<VernamBeacon> = (0..4u32)
+            .map(|id| VernamBeacon::new(config, epoch2, id).unwrap())
+            .collect();
+        // Deliver envelopes from dealers 0, 1, 2 to all; withhold dealer 3's envelope from V1 so
+        // dealer 3 triggers Err(InsufficientShares) AFTER dealer 0's resolution is evaluated!
+        for d in 0..4usize {
+            let refs: Vec<(u32, &OtpChannelKey)> =
+                (0..4).map(|r| (r as u32, &sk2[d][r])).collect();
+            let envs = nodes2[d]
+                .generate_commit_envelopes_with_secret(secrets[d], &refs)
+                .unwrap();
+            for (r, env) in envs.into_iter().enumerate() {
+                if d == 3 && r == 1 {
+                    continue;
+                }
+                nodes2[r].receive_commit_envelope(&env, &rk2[r][d]).unwrap();
+            }
+        }
+        // File a direct complaint against dealer 0 from V2 and resolve it via quorum votes so
+        // dealer 0 produces a staged row update before dealer 3 errors on V1.
+        let c0 = CommitComplaint {
+            epoch: epoch2,
+            dealer_id: 0,
+            accuser_id: 2,
+            reason: ComplaintReason::CorruptedPayload,
+            sig: crate::safety_finality::ValidatorVoteSig {
+                validator_id: 2,
+                ots_sig_bytes: Vec::new(),
+                uss_tag: None,
+            },
+        }
+        .signed_with(&bkeys2[2]);
+        for node in &mut nodes2 {
+            node.register_complaint(c0.clone(), &bauth2).unwrap();
+        }
+        let res0 = nodes2[0]
+            .generate_complaint_resolution(2, &bkeys2[0])
+            .unwrap();
+        let votes0: Vec<ResolutionVote> = (0..4)
+            .map(|h| {
+                nodes2[h]
+                    .verify_complaint_resolution(&res0, &bkeys2[h], &bauth2)
+                    .unwrap()
+            })
+            .collect();
+        for v in &votes0 {
+            nodes2[1]
+                .register_resolution_vote(&res0, v.clone(), &bauth2)
+                .unwrap();
+        }
+        assert!(matches!(
+            nodes2[1].lock_commit_phase(),
+            Err(BeaconError::InsufficientShares { dealer: 3, .. })
+        ));
+        assert_eq!(nodes2[1].phase(), BeaconPhase::Commit);
+        assert!(
+            nodes2[1].public_resolved_shares.is_empty(),
+            "MED-06: failed lock_commit_phase must NOT leak partial public_resolved_shares!"
+        );
+        assert!(
+            nodes2[1].public_resolved_rows.is_empty(),
+            "MED-06: failed lock_commit_phase must NOT leak partial public_resolved_rows!"
         );
     }
 }

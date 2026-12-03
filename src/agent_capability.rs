@@ -19,7 +19,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::path::Path;
 
+use crate::field::zeroize_slice;
 use crate::keccak::{Sha3_256, ct_eq_32, sha3_256_domain};
 use crate::ots_sig::{
     OtsError, OtsMerkleTree, OtsPublicKey, OtsSecretSeed, OtsSignature, TxDomain,
@@ -119,7 +121,81 @@ impl AgentCapabilityCert {
         out
     }
 
-    /// Issue and sign an [`AgentCapabilityCert`] offline from the owner's root WOTS+ Merkle tree.
+    /// Issue and sign an [`AgentCapabilityCert`] offline from the owner's root WOTS+ Merkle tree
+    /// using a crash-safe WAL-burned [`vernam_persist::OneTimeOtsLeaf`] (R15 HIGH-12: required on
+    /// `--features mainnet`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn issue_signed_with_verified_leaf(
+        owner_tree: &OtsMerkleTree,
+        owner_seed: &OtsSecretSeed,
+        owner_leaf: vernam_persist::OneTimeOtsLeaf,
+        agent_pubkey: OtsPublicKey,
+        chain_id: u64,
+        shard_id: u16,
+        epoch_start: u64,
+        epoch_end: u64,
+        max_total_budget: u64,
+        max_per_tx: u64,
+        max_per_epoch: u64,
+        allowed_domains: u8,
+        mut allowed_recipients: Vec<[u8; 32]>,
+        revocation_nonce: u64,
+    ) -> Result<Self, OtsError> {
+        if epoch_start > epoch_end
+            || max_per_tx > max_per_epoch
+            || max_per_epoch > max_total_budget
+            || allowed_recipients.len() > u16::MAX as usize
+            || allowed_domains == 0
+            || (allowed_domains & !CAP_DOMAIN_ALL) != 0
+        {
+            return Err(OtsError::InvalidSignature);
+        }
+        allowed_recipients.sort();
+        allowed_recipients.dedup();
+        let owner_pubkey = owner_tree.public_key();
+        let header = SessionDelegationHeader {
+            chain_id,
+            shard_id,
+            epoch_start,
+            epoch_end,
+            max_spend_cap: max_total_budget,
+            allowed_lane: allowed_domains,
+            session_key_root: agent_pubkey.root,
+        };
+        let body = Self::canonical_body_bytes(
+            &header,
+            &owner_pubkey,
+            &agent_pubkey,
+            max_per_tx,
+            max_per_epoch,
+            &allowed_recipients,
+            revocation_nonce,
+        );
+        let cert_id = sha3_256_domain(b"VRNM_AGENT_CAP_ID_V1", &body);
+        let owner_sig = owner_tree.sign_with_verified_leaf(
+            owner_seed,
+            owner_leaf,
+            TxDomain::KeyRotate,
+            chain_id,
+            &body,
+        )?;
+        Ok(Self {
+            cert_id,
+            header,
+            owner_pubkey,
+            agent_pubkey,
+            max_per_tx,
+            max_per_epoch,
+            allowed_recipients,
+            revocation_nonce,
+            owner_sig,
+        })
+    }
+
+    /// Issue and sign an [`AgentCapabilityCert`] using raw `owner_leaf_index` (gated out of
+    /// `--features mainnet` builds by R15 HIGH-12; mainnet callers MUST burn a WAL leaf via
+    /// [`vernam_persist::OtsWalStore`] and call [`Self::issue_signed_with_verified_leaf`]).
+    #[cfg(any(test, not(feature = "mainnet")))]
     #[allow(clippy::too_many_arguments)]
     pub fn issue_signed(
         owner_tree: &OtsMerkleTree,
@@ -255,6 +331,37 @@ impl CapabilityRevocation {
         out
     }
 
+    /// Sign a capability revocation using a crash-safe WAL-burned [`vernam_persist::OneTimeOtsLeaf`]
+    /// (R15 HIGH-12: required on `--features mainnet`).
+    pub fn sign_with_verified_leaf(
+        owner_tree: &OtsMerkleTree,
+        owner_seed: &OtsSecretSeed,
+        owner_leaf: vernam_persist::OneTimeOtsLeaf,
+        chain_id: u64,
+        cert_id: [u8; 32],
+        revocation_nonce: u64,
+        effective_epoch: u64,
+    ) -> Result<Self, OtsError> {
+        let msg = Self::preimage(&cert_id, revocation_nonce, effective_epoch);
+        let owner_sig = owner_tree.sign_with_verified_leaf(
+            owner_seed,
+            owner_leaf,
+            TxDomain::KeyRotate,
+            chain_id,
+            &msg,
+        )?;
+        Ok(Self {
+            cert_id,
+            revocation_nonce,
+            effective_epoch,
+            owner_pubkey: owner_tree.public_key(),
+            owner_sig,
+        })
+    }
+
+    /// Sign a capability revocation using raw `owner_leaf_index` (gated out of `--features mainnet`
+    /// by R15 HIGH-12; mainnet callers MUST use [`Self::sign_with_verified_leaf`]).
+    #[cfg(any(test, not(feature = "mainnet")))]
     pub fn sign(
         owner_tree: &OtsMerkleTree,
         owner_seed: &OtsSecretSeed,
@@ -330,14 +437,56 @@ impl DelegatedSpendRequest {
 }
 
 /// Hot delegated sub-wallet held by an autonomous AI agent (holds ZERO access to root cold keys).
+///
+/// R15 HIGH-12: Mainnet builds enforce crash-safe WAL leaf persistence via [`Self::open_with_wal`]
+/// and [`Self::sign_spend_with_wal`] (or caller-managed [`Self::sign_spend_with_verified_leaf`]),
+/// eliminating volatile RAM `next_leaf = 0` resets that cause WOTS+ two-time signature compromise
+/// across agent restarts.
 pub struct DelegatedAgentWallet {
     cert: AgentCapabilityCert,
     agent_seed: OtsSecretSeed,
     agent_tree: OtsMerkleTree,
+    wal: Option<vernam_persist::OtsWalStore>,
+    #[cfg(any(test, not(feature = "mainnet")))]
     next_leaf: u32,
 }
 
 impl DelegatedAgentWallet {
+    /// Open or initialize a crash-safe WAL-backed [`DelegatedAgentWallet`] persisting monotonic
+    /// WOTS+ leaf indices via [`vernam_persist::OtsWalStore`] (`fsync` BEFORE signing, R15 HIGH-12).
+    pub fn open_with_wal(
+        cert: AgentCapabilityCert,
+        agent_seed: OtsSecretSeed,
+        agent_tree: OtsMerkleTree,
+        wal_dir: impl AsRef<Path>,
+    ) -> Result<Self, OtsError> {
+        if agent_tree.public_key() != cert.agent_pubkey {
+            return Err(OtsError::AddressMismatch);
+        }
+        let mut h = Sha3_256::new();
+        h.update(b"VRNM_AGENT_CAP_WAL_KEY_V1");
+        h.update(agent_seed.sk_prf());
+        h.update(&cert.agent_pubkey.root);
+        let mut wal_key_seed = h.finalize();
+        let wal_res =
+            vernam_persist::OtsWalStore::open(wal_dir, cert.header.chain_id, wal_key_seed);
+        zeroize_slice(&mut wal_key_seed);
+        let wal = wal_res.map_err(|e| OtsError::CorruptKeystore(format!("agent WAL open failed: {e:?}")))?;
+        #[cfg(any(test, not(feature = "mainnet")))]
+        let next_leaf = u32::try_from(wal.next_leaf_index()).unwrap_or(u32::MAX);
+        Ok(Self {
+            cert,
+            agent_seed,
+            agent_tree,
+            wal: Some(wal),
+            #[cfg(any(test, not(feature = "mainnet")))]
+            next_leaf,
+        })
+    }
+
+    /// Construct a volatile in-memory [`DelegatedAgentWallet`] (gated out of `--features mainnet`
+    /// by R15 HIGH-12; mainnet agents MUST use [`Self::open_with_wal`]).
+    #[cfg(any(test, not(feature = "mainnet")))]
     pub fn new(
         cert: AgentCapabilityCert,
         agent_seed: OtsSecretSeed,
@@ -350,6 +499,7 @@ impl DelegatedAgentWallet {
             cert,
             agent_seed,
             agent_tree,
+            wal: None,
             next_leaf: 0,
         })
     }
@@ -359,7 +509,116 @@ impl DelegatedAgentWallet {
         &self.cert
     }
 
-    /// Sign a spend request with the agent's next monotonic one-time leaf.
+    /// Next unused monotonic WOTS+ leaf index (reads the durable WAL when backed by `OtsWalStore`).
+    #[inline]
+    pub fn next_leaf_index(&self) -> u64 {
+        if let Some(ref wal) = self.wal {
+            wal.next_leaf_index()
+        } else {
+            #[cfg(any(test, not(feature = "mainnet")))]
+            {
+                self.next_leaf as u64
+            }
+            #[cfg(all(not(test), feature = "mainnet"))]
+            {
+                u64::MAX
+            }
+        }
+    }
+
+    /// Burn the next WOTS+ leaf durably to disk (`fsync` + HWM) via the attached `OtsWalStore`
+    /// and sign a spend request (R15 HIGH-12: crash-safe mainnet signing entrypoint).
+    pub fn sign_spend_with_wal(
+        &mut self,
+        epoch: u64,
+        domain_bit: u8,
+        recipient: [u8; 32],
+        amount: u64,
+        memo_hash: [u8; 32],
+    ) -> Result<DelegatedSpendRequest, OtsError> {
+        let Some(wal) = self.wal.as_mut() else {
+            return Err(OtsError::CorruptKeystore(
+                "DelegatedAgentWallet requires crash-safe OtsWalStore (open via open_with_wal)"
+                    .into(),
+            ));
+        };
+        if wal.next_leaf_index() >= self.agent_tree.public_key().max_signatures() as u64 {
+            return Err(OtsError::TreeExhausted);
+        }
+        let msg = DelegatedSpendRequest::signing_bytes(
+            &self.cert.cert_id,
+            epoch,
+            domain_bit,
+            &recipient,
+            amount,
+            &memo_hash,
+        );
+        let msg_digest = sha3_256_domain(b"VRNM_AGENT_SPEND_WAL_V1", &msg);
+        let leaf = wal
+            .burn_leaf_and_fsync(msg_digest, 0)
+            .map_err(|e| OtsError::CorruptKeystore(format!("agent WAL burn failed: {e:?}")))?;
+        #[cfg(any(test, not(feature = "mainnet")))]
+        {
+            self.next_leaf = u32::try_from(wal.next_leaf_index()).unwrap_or(u32::MAX);
+        }
+        let agent_sig = self.agent_tree.sign_with_verified_leaf(
+            &self.agent_seed,
+            leaf,
+            TxDomain::Express,
+            self.cert.header.chain_id,
+            &msg,
+        )?;
+        Ok(DelegatedSpendRequest {
+            cert_id: self.cert.cert_id,
+            epoch,
+            domain_bit,
+            recipient,
+            amount,
+            memo_hash,
+            agent_sig,
+        })
+    }
+
+    /// Sign a spend request consuming a caller-burned [`vernam_persist::OneTimeOtsLeaf`]
+    /// (R15 HIGH-12: mainnet-safe entrypoint for external WAL-managed agent keys).
+    pub fn sign_spend_with_verified_leaf(
+        &self,
+        leaf: vernam_persist::OneTimeOtsLeaf,
+        epoch: u64,
+        domain_bit: u8,
+        recipient: [u8; 32],
+        amount: u64,
+        memo_hash: [u8; 32],
+    ) -> Result<DelegatedSpendRequest, OtsError> {
+        let msg = DelegatedSpendRequest::signing_bytes(
+            &self.cert.cert_id,
+            epoch,
+            domain_bit,
+            &recipient,
+            amount,
+            &memo_hash,
+        );
+        let agent_sig = self.agent_tree.sign_with_verified_leaf(
+            &self.agent_seed,
+            leaf,
+            TxDomain::Express,
+            self.cert.header.chain_id,
+            &msg,
+        )?;
+        Ok(DelegatedSpendRequest {
+            cert_id: self.cert.cert_id,
+            epoch,
+            domain_bit,
+            recipient,
+            amount,
+            memo_hash,
+            agent_sig,
+        })
+    }
+
+    /// Sign a spend request with the agent's next monotonic one-time leaf (uses WAL automatically if
+    /// opened via [`Self::open_with_wal`]; gated out of `--features mainnet` by R15 HIGH-12).
+    #[cfg(any(test, not(feature = "mainnet")))]
     pub fn sign_spend(
         &mut self,
         epoch: u64,
@@ -368,6 +627,9 @@ impl DelegatedAgentWallet {
         amount: u64,
         memo_hash: [u8; 32],
     ) -> Result<DelegatedSpendRequest, OtsError> {
+        if self.wal.is_some() {
+            return self.sign_spend_with_wal(epoch, domain_bit, recipient, amount, memo_hash);
+        }
         let leaf = self.next_leaf;
         if leaf >= self.agent_tree.public_key().max_signatures() {
             return Err(OtsError::TreeExhausted);
@@ -1028,7 +1290,10 @@ pub struct CapabilityLedgerTracker {
     /// Monotonic consensus epoch watermark (H-16: prevents backward epoch regression!).
     last_epoch: u64,
     certs: BTreeMap<[u8; 32], TrackedCapability>,
-    spent_owner_leaves: BTreeSet<([u8; 32], u32)>,
+    /// R15 HIGH-13: Unified global WOTS+ spent-leaf registry keyed by `(pubkey.root, leaf_index)`
+    /// across ALL owner cert-issuance leaves, ALL owner revocation leaves, AND ALL agent spend
+    /// leaves across EVERY registered certificate (eliminating cross-cert & owner/agent reuse!).
+    spent_leaves: BTreeSet<([u8; 32], u32)>,
 }
 
 impl CapabilityLedgerTracker {
@@ -1038,7 +1303,7 @@ impl CapabilityLedgerTracker {
             shard_id: None,
             last_epoch: 0,
             certs: BTreeMap::new(),
-            spent_owner_leaves: BTreeSet::new(),
+            spent_leaves: BTreeSet::new(),
         }
     }
 
@@ -1050,8 +1315,16 @@ impl CapabilityLedgerTracker {
             shard_id: Some(shard_id),
             last_epoch: 0,
             certs: BTreeMap::new(),
-            spent_owner_leaves: BTreeSet::new(),
+            spent_leaves: BTreeSet::new(),
         }
+    }
+
+    /// Read-only O(log N) query checking whether `(pubkey_root, leaf_index)` has already been
+    /// burned ANYWHERE in this tracker (owner issuance, owner revocation, or any active/expired
+    /// cert's agent spend; R15 HIGH-13 & HIGH-14).
+    #[inline]
+    pub fn is_leaf_spent(&self, pubkey_root: &[u8; 32], leaf_index: u32) -> bool {
+        self.spent_leaves.contains(&(*pubkey_root, leaf_index))
     }
 
     /// Consensus chain ID bound to this capability ledger tracker.
@@ -1090,10 +1363,10 @@ impl CapabilityLedgerTracker {
             return Err(OtsError::InvalidSignature);
         }
         let owner_key = (cert.owner_pubkey.root, cert.owner_sig.leaf_index);
-        if self.spent_owner_leaves.contains(&owner_key) {
+        if self.spent_leaves.contains(&owner_key) {
             return Err(OtsError::InvalidSignature);
         }
-        self.spent_owner_leaves.insert(owner_key);
+        self.spent_leaves.insert(owner_key);
         self.certs.insert(
             cert.cert_id,
             TrackedCapability {
@@ -1142,10 +1415,10 @@ impl CapabilityLedgerTracker {
         }
         rev.verify(&entry.cert.owner_pubkey, self.chain_id)?;
         let owner_key = (rev.owner_pubkey.root, rev.owner_sig.leaf_index);
-        if self.spent_owner_leaves.contains(&owner_key) {
+        if self.spent_leaves.contains(&owner_key) {
             return Err(OtsError::InvalidSignature);
         }
-        self.spent_owner_leaves.insert(owner_key);
+        self.spent_leaves.insert(owner_key);
         entry.revoked = true;
         entry.revoked_at_epoch = Some(rev.effective_epoch);
         if current_epoch > self.last_epoch {
@@ -1250,8 +1523,13 @@ impl CapabilityLedgerTracker {
         }
 
         // 2. Monotonic OTS leaf anti-replay check BEFORE revocation/caps so replayed historical
-        //    spends are always classified accurately as `AgentLeafReplay` (L-10).
-        if entry.spent_agent_leaves.contains(&req.agent_sig.leaf_index) {
+        //    spends are always classified accurately as `AgentLeafReplay` (L-10 & R15 HIGH-13:
+        //    checks BOTH per-cert spent leaves AND unified global `(pubkey_root, leaf_index)` set
+        //    to block cross-cert and owner/agent WOTS+ leaf reuse!).
+        let agent_leaf_key = (entry.cert.agent_pubkey.root, req.agent_sig.leaf_index);
+        if entry.spent_agent_leaves.contains(&req.agent_sig.leaf_index)
+            || self.spent_leaves.contains(&agent_leaf_key)
+        {
             return Err(Self::build_breach(
                 hdr,
                 req,
@@ -1370,7 +1648,8 @@ impl CapabilityLedgerTracker {
             ));
         }
 
-        // Commit state atomically, recording committed request digest (H-15) and monotonic epoch (H-16).
+        // Commit state atomically, recording committed request digest (H-15), unified global
+        // spent leaf (R15 HIGH-13), and monotonic epoch (H-16).
         let committed_digest = sha3_256_domain(b"VRNM_CAP_REQ_V1", &pre);
         entry.spent_agent_leaves.insert(req.agent_sig.leaf_index);
         entry
@@ -1378,6 +1657,7 @@ impl CapabilityLedgerTracker {
             .insert(req.agent_sig.leaf_index, committed_digest);
         entry.total_spent = next_total_spent;
         entry.epoch_spent.insert(current_epoch, next_epoch_spent);
+        self.spent_leaves.insert(agent_leaf_key);
         if current_epoch > self.last_epoch {
             self.last_epoch = current_epoch;
         }
@@ -1442,10 +1722,13 @@ impl CapabilityLedgerTracker {
         state_auth_key: &[u8; 32],
     ) -> Option<CapabilityLedgerStateCommitment> {
         let entry = self.certs.get(&rejected_req.cert_id)?;
-        // H-09: NEVER sign a breach state commitment for a leaf already settled honestly!
+        // H-09 / R15 HIGH-13: NEVER sign a breach state commitment for a leaf already settled honestly!
         if entry
             .spent_agent_leaves
             .contains(&rejected_req.agent_sig.leaf_index)
+            || self
+                .spent_leaves
+                .contains(&(entry.cert.agent_pubkey.root, rejected_req.agent_sig.leaf_index))
         {
             return None;
         }
@@ -2634,5 +2917,200 @@ mod tests {
                 .is_none(),
             "HIGH-17: sign_state_commitment must reject epoch outside cert window"
         );
+    }
+
+    #[test]
+    fn test_r15_high12_wal_crash_restart_and_high13_unified_cross_cert_owner_agent_leaves() {
+        let chain_id = 77_012u64;
+        let owner_seed = OtsSecretSeed::from_master_seed(&[0xC1u8; 32]);
+        let owner_tree =
+            OtsMerkleTree::from_seed(&owner_seed, owner_seed.derive_pub_seed(), 4).unwrap();
+        let agent_seed = OtsSecretSeed::from_master_seed(&[0xC2u8; 32]);
+        let agent_tree =
+            OtsMerkleTree::from_seed(&agent_seed, agent_seed.derive_pub_seed(), 4).unwrap();
+        let recip = [0xD1u8; 32];
+
+        // --- HIGH-12: Mainnet WAL-backed cert issuance, revocation, and DelegatedAgentWallet ---
+        let base_tmp = std::env::temp_dir().join(format!(
+            "vernam_r15_high12_cap_wal_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base_tmp);
+        let owner_wal_dir = base_tmp.join("owner_wal");
+        let agent_wal_dir = base_tmp.join("agent_wal");
+
+        let mut owner_wal =
+            vernam_persist::OtsWalStore::open(&owner_wal_dir, chain_id, [0xE1u8; 32]).unwrap();
+        let owner_leaf_0 = owner_wal.burn_leaf_and_fsync([0x01u8; 32], 0).unwrap();
+        let cert_a = AgentCapabilityCert::issue_signed_with_verified_leaf(
+            &owner_tree,
+            &owner_seed,
+            owner_leaf_0,
+            agent_tree.public_key(),
+            chain_id,
+            0,
+            10,
+            20,
+            1_000,
+            400,
+            600,
+            CAP_DOMAIN_EXPRESS,
+            vec![recip],
+            1,
+        )
+        .unwrap();
+        assert_eq!(cert_a.owner_sig.leaf_index, 0);
+
+        let owner_leaf_1 = owner_wal.burn_leaf_and_fsync([0x02u8; 32], 0).unwrap();
+        let cert_b = AgentCapabilityCert::issue_signed_with_verified_leaf(
+            &owner_tree,
+            &owner_seed,
+            owner_leaf_1,
+            agent_tree.public_key(),
+            chain_id,
+            0,
+            10,
+            20,
+            1_000,
+            400,
+            600,
+            CAP_DOMAIN_EXPRESS,
+            vec![recip],
+            2,
+        )
+        .unwrap();
+        assert_eq!(cert_b.owner_sig.leaf_index, 1);
+
+        // Open WAL-backed DelegatedAgentWallet, sign leaf 0, DROP (simulating crash/restart!),
+        // reopen against the SAME WAL directory, and verify next spend strictly burns leaf 1!
+        let req0 = {
+            let mut wallet = DelegatedAgentWallet::open_with_wal(
+                cert_a.clone(),
+                agent_seed.clone(),
+                agent_tree.clone(),
+                &agent_wal_dir,
+            )
+            .unwrap();
+            assert_eq!(wallet.next_leaf_index(), 0);
+            let r = wallet
+                .sign_spend_with_wal(10, CAP_DOMAIN_EXPRESS, recip, 100, [0xA0u8; 32])
+                .unwrap();
+            assert_eq!(r.agent_sig.leaf_index, 0);
+            assert_eq!(wallet.next_leaf_index(), 1);
+            r
+        };
+        let req1 = {
+            let mut restarted = DelegatedAgentWallet::open_with_wal(
+                cert_a.clone(),
+                agent_seed.clone(),
+                agent_tree.clone(),
+                &agent_wal_dir,
+            )
+            .unwrap();
+            assert_eq!(
+                restarted.next_leaf_index(),
+                1,
+                "HIGH-12: crash/restarted WAL wallet must resume at leaf 1 (never reset to 0!)"
+            );
+            let r = restarted
+                .sign_spend_with_wal(10, CAP_DOMAIN_EXPRESS, recip, 100, [0xA1u8; 32])
+                .unwrap();
+            assert_eq!(r.agent_sig.leaf_index, 1);
+            r
+        };
+
+        let mut tracker = CapabilityLedgerTracker::new(chain_id);
+        tracker.register_cert(cert_a.clone()).unwrap();
+        tracker.register_cert(cert_b.clone()).unwrap();
+        tracker.authorize_and_record_spend(&req0, 10).unwrap();
+        tracker.authorize_and_record_spend(&req1, 10).unwrap();
+
+        // --- HIGH-13 #1: Cross-cert agent WOTS+ leaf reuse MUST be rejected as AgentLeafReplay ---
+        // A rogue volatile wallet on cert_b starts at leaf 0 (same agent_pubkey as cert_a!).
+        let mut rogue_b_wallet =
+            DelegatedAgentWallet::new(cert_b.clone(), agent_seed.clone(), agent_tree.clone())
+                .unwrap();
+        let cross_cert_reuse = rogue_b_wallet
+            .sign_spend(10, CAP_DOMAIN_EXPRESS, recip, 50, [0xB0u8; 32])
+            .unwrap();
+        assert_eq!(cross_cert_reuse.agent_sig.leaf_index, 0);
+        let breach = tracker
+            .authorize_and_record_spend(&cross_cert_reuse, 10)
+            .unwrap_err();
+        assert_eq!(
+            breach.breach_kind,
+            CapabilityBreachKind::AgentLeafReplay,
+            "HIGH-13: reusing agent leaf 0 across cert_a and cert_b MUST fail as AgentLeafReplay"
+        );
+        assert!(tracker.is_leaf_spent(&agent_tree.public_key().root, 0));
+        assert!(tracker.is_leaf_spent(&agent_tree.public_key().root, 1));
+        assert!(tracker.is_leaf_spent(&owner_tree.public_key().root, 0));
+        assert!(tracker.is_leaf_spent(&owner_tree.public_key().root, 1));
+
+        // --- HIGH-13 #2: Owner/Agent cross-role leaf reuse MUST be rejected in BOTH directions ---
+        // Issue self-delegated cert_c where owner_pubkey == agent_pubkey using owner leaf 2:
+        let owner_leaf_2 = owner_wal.burn_leaf_and_fsync([0x03u8; 32], 0).unwrap();
+        let cert_self = AgentCapabilityCert::issue_signed_with_verified_leaf(
+            &owner_tree,
+            &owner_seed,
+            owner_leaf_2,
+            owner_tree.public_key(),
+            chain_id,
+            0,
+            10,
+            20,
+            1_000,
+            400,
+            600,
+            CAP_DOMAIN_EXPRESS,
+            vec![recip],
+            3,
+        )
+        .unwrap();
+        tracker.register_cert(cert_self.clone()).unwrap();
+        // Attempting an agent spend with owner leaf 0 (already burned registering cert_a!) MUST fail!
+        let mut self_wallet =
+            DelegatedAgentWallet::new(cert_self.clone(), owner_seed.clone(), owner_tree.clone())
+                .unwrap();
+        let owner_leaf_as_agent = self_wallet
+            .sign_spend(10, CAP_DOMAIN_EXPRESS, recip, 10, [0xC0u8; 32])
+            .unwrap();
+        assert_eq!(owner_leaf_as_agent.agent_sig.leaf_index, 0);
+        assert_eq!(
+            tracker
+                .authorize_and_record_spend(&owner_leaf_as_agent, 10)
+                .unwrap_err()
+                .breach_kind,
+            CapabilityBreachKind::AgentLeafReplay,
+            "HIGH-13: owner leaf 0 already burned in register_cert must NOT be usable as agent leaf"
+        );
+        // Conversely, spend leaf 3 as agent first, then attempt to revoke cert_self using leaf 3 as owner -> MUST fail!
+        // Advance self_wallet past leaves 1, 2 to burn leaf 3 as an agent spend:
+        let _ = self_wallet.sign_spend(10, CAP_DOMAIN_EXPRESS, recip, 10, [0xC1u8; 32]).unwrap();
+        let _ = self_wallet.sign_spend(10, CAP_DOMAIN_EXPRESS, recip, 10, [0xC2u8; 32]).unwrap();
+        let agent_leaf_3 = self_wallet
+            .sign_spend(10, CAP_DOMAIN_EXPRESS, recip, 10, [0xC3u8; 32])
+            .unwrap();
+        assert_eq!(agent_leaf_3.agent_sig.leaf_index, 3);
+        tracker.authorize_and_record_spend(&agent_leaf_3, 10).unwrap();
+
+        let owner_leaf_3 = owner_wal.burn_leaf_and_fsync([0x04u8; 32], 0).unwrap();
+        let rev_reusing_agent_leaf_3 = CapabilityRevocation::sign_with_verified_leaf(
+            &owner_tree,
+            &owner_seed,
+            owner_leaf_3,
+            chain_id,
+            cert_self.cert_id,
+            3,
+            11,
+        )
+        .unwrap();
+        assert_eq!(rev_reusing_agent_leaf_3.owner_sig.leaf_index, 3);
+        assert!(
+            tracker.apply_revocation(&rev_reusing_agent_leaf_3, 10).is_err(),
+            "HIGH-13: leaf 3 already burned by agent spend must NOT be usable by owner apply_revocation"
+        );
+
+        let _ = std::fs::remove_dir_all(&base_tmp);
     }
 }
