@@ -36,9 +36,9 @@ use crate::ots_sig::{
 use crate::pop_mining::DEFAULT_CHALLENGE_SLOT_COUNT;
 use crate::pop_mining::{
     BeaconPairingSchedule, BeaverTriple, BilateralDeliveryReceipt,
-    PeerReceiptKey, PopAuditor, PopChallenge, PopCommitment, PopProof, PopReplayRegistry,
-    QkdTelemetry, compute_beaver_sha3_root, compute_pages_sha3_root, sha3_page_digest,
-    verify_pop_difficulty,
+    PeerReceiptKey, PopAuditPolicy, PopAuditor, PopChallenge, PopCommitment, PopProof,
+    PopReplayRegistry, QkdTelemetry, compute_beaver_sha3_root, compute_pages_sha3_root,
+    sha3_page_digest, sha3_triple_digest, verify_pop_difficulty,
 };
 use crate::privacy_mpc::{
     BeaverPool, ConfidentialTransferRequest, DEFAULT_BUCKET_SIZE, DEFAULT_NUM_VALIDATORS,
@@ -142,8 +142,14 @@ pub const MAX_FAUCET_SHIELDED: u64 = 10_000;
 /// Maximum concurrent inbound HTTP connections before returning HTTP 503.
 const MAX_CONCURRENT_CONNS: usize = 64;
 
+/// Maximum simultaneous in-flight TCP connections permitted from a single IP address (`H-6`).
+const MAX_CONNS_PER_IP: usize = 8;
+
 /// Maximum external P2P peer entries retained from `POST /p2p/announce`.
 const MAX_EXTERNAL_PEERS: usize = 64;
+
+/// Probation TTL (seconds) after which unverified `POST /p2p/announce` peers are evicted (`M-3`).
+const UNVERIFIED_PEER_TTL_SECS: u64 = 120;
 
 /// Maximum peers permitted from any single non-loopback IPv4 `/24` (or IPv6 `/48`) subnet
 /// to prevent P2P eclipse attacks.
@@ -1208,6 +1214,8 @@ pub struct ExternalPeerRecord {
     /// Permanently stored canonical resolved `IpAddr` so subnet diversity checks never fall back
     /// to raw hostname strings on `peer_ip_cache` expiry or eviction (H-29).
     pub resolved_ip: Option<IpAddr>,
+    /// Unix timestamp when this peer was announced (enables TTL eviction of dead unverified entries, `M-3`).
+    pub announced_at_secs: u64,
 }
 
 /// Keyed SHA3-256 settlement authenticator binding already-authorized `TestnetState`
@@ -1356,8 +1364,10 @@ pub struct TestnetState {
     pub finality_guard: FinalityGuard,
     /// Public per-account OTS/USS auth commitments persisted in v2 snapshots (zero secrets).
     pub auth_commitments: BTreeMap<u32, PersistedAuthCommitment>,
-    /// Persisted spent transaction auth nullifiers preventing post-restart replays.
+    /// Persisted spent transaction auth nullifiers preventing post-restart replays (strictly Path A).
     pub spent_nullifiers: BTreeMap<Digest32, u64>,
+    /// Disjoint replay-protection namespace for legacy Path B `POST /tx/signed` transfers (`H-4`).
+    spent_legacy_path_b_nullifiers: BTreeMap<Digest32, u64>,
     /// Split-verifier P=NP-proof IT USS shares received via `POST /uss/share`.
     pub uss_shares: BTreeMap<String, Vec<String>>,
     /// Real cryptographic spent-OTS leaf bitmap registry (`VernamAddress -> SpentLeafBitmap`).
@@ -1930,6 +1940,7 @@ impl TestnetState {
             finality_guard,
             auth_commitments: restored_auth_commitments,
             spent_nullifiers: restored_spent_nullifiers,
+            spent_legacy_path_b_nullifiers: BTreeMap::new(),
             uss_shares: BTreeMap::new(),
             spent_leaf_registry,
             uss_verifier_store,
@@ -2860,13 +2871,15 @@ impl TestnetState {
         .authenticate(&sender_owner_key);
         zeroize_slice(&mut sender_owner_key);
 
-        self.shielded_ledger
-            .execute_sharded_transfer(&req, &mut self.beaver_pool)
-            .map_err(|e| format!("IT-MPC shielded transfer failed: {e}"))?;
-
-        // H-34 & HIGH-08: Debit the Shielded fee from sender's Express gas balance through real
-        // 2-phase BFT consensus (never mutating `v.ledger.balances` outside BFT!) and commit
-        // `collect_fee` ONLY after MPC + BFT execution succeed!
+        // H-5: Enforce BFT validator quorum AND settle the Express gas fee via real 2-phase BFT
+        // consensus BEFORE mutating `self.shielded_ledger` so any BFT quorum/settlement failure
+        // leaves `self.shielded_ledger` 100% untouched (preventing zero-quorum, zero-fee commits)!
+        let online_validators = self.bft.validators.iter().filter(|v| v.online).count();
+        if online_validators < 3 {
+            return Err(format!(
+                "H-5: BFT quorum not reached for shielded transfer ({online_validators}/4 validators online; need >= 3)"
+            ));
+        }
         if fee_preview.total_fee > 0 {
             let (fee_page_id, fee_nonce) = self.alloc_page_and_nonce(sender_u32);
             let fee_tx = BinaryTx::new(
@@ -2884,6 +2897,11 @@ impl TestnetState {
                 .saturating_add(1)
                 .max(self.restored_blocks_base.saturating_add(cert.height));
         }
+
+        self.shielded_ledger
+            .execute_sharded_transfer(&req, &mut self.beaver_pool)
+            .map_err(|e| format!("IT-MPC shielded transfer failed: {e}"))?;
+
         let fee = self
             .tokenomics
             .collect_fee(FeeLane::Shielded)
@@ -4020,10 +4038,14 @@ impl HttpResponse {
         }
     }
 
-    /// Encode this response into an HTTP/1.1 byte buffer.
-    ///
-    /// Never emits wildcard `Access-Control-Allow-Origin: *` by default (M-14); operators must
-    /// explicitly configure `VRNM_CORS_ORIGIN` if browser cross-origin access is required.
+    /// Encode this response into an HTTP/1.1 byte buffer with defense-in-depth security headers:
+    /// - `X-Content-Type-Options: nosniff`
+    /// - `X-Frame-Options: DENY` (clickjacking defense, `M-4`)
+    /// - `Referrer-Policy: no-referrer` (`M-4`)
+    /// - `Content-Security-Policy` (`frame-ancestors 'none'; object-src 'none'; base-uri 'none'`,
+    ///   with a fresh per-response cryptographic script nonce on HTML explorer responses, `M-4`)
+    /// - `Cache-Control: no-store` on JSON/API responses (`M-4`)
+    /// - Never emits wildcard `Access-Control-Allow-Origin: *` by default (`M-14`).
     pub fn to_http_bytes(&self) -> Vec<u8> {
         let cors_header = std::env::var("VRNM_CORS_ORIGIN")
             .ok()
@@ -4036,21 +4058,43 @@ impl HttpResponse {
                 )
             })
             .unwrap_or_default();
+
+        let (body_cow, csp_header, cache_header): (std::borrow::Cow<'_, str>, String, &'static str) =
+            if self.content_type.starts_with("text/html") {
+                let mut nonce_bytes = [0u8; 16];
+                crate::field::fill_os_random(&mut nonce_bytes);
+                let nonce = hex_encode(&nonce_bytes);
+                let replaced = self
+                    .body
+                    .replacen("<script>", &format!("<script nonce=\"{nonce}\">"), 1);
+                let csp = format!(
+                    "Content-Security-Policy: default-src 'self'; script-src 'nonce-{nonce}'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'\r\n"
+                );
+                (std::borrow::Cow::Owned(replaced), csp, "Cache-Control: no-store\r\n")
+            } else {
+                let csp = "Content-Security-Policy: default-src 'none'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'\r\n".to_string();
+                (std::borrow::Cow::Borrowed(&self.body), csp, "Cache-Control: no-store\r\n")
+            };
+
         let header = format!(
             "HTTP/1.1 {} {}\r\n\
              Content-Type: {}\r\n\
              Content-Length: {}\r\n\
              X-Content-Type-Options: nosniff\r\n\
-             {}Connection: close\r\n\r\n",
+             X-Frame-Options: DENY\r\n\
+             Referrer-Policy: no-referrer\r\n\
+             {}{}{}Connection: close\r\n\r\n",
             self.status_code,
             self.status_text,
             self.content_type,
-            self.body.len(),
+            body_cow.len(),
+            csp_header,
+            cache_header,
             cors_header,
         );
-        let mut buf = Vec::with_capacity(header.len() + self.body.len());
+        let mut buf = Vec::with_capacity(header.len() + body_cow.len());
         buf.extend_from_slice(header.as_bytes());
-        buf.extend_from_slice(self.body.as_bytes());
+        buf.extend_from_slice(body_cow.as_bytes());
         buf
     }
 }
@@ -4623,19 +4667,54 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
 
 struct ConnSlotGuard {
     active: Arc<AtomicUsize>,
+    per_ip: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    ip: Option<IpAddr>,
 }
 
 impl Drop for ConnSlotGuard {
     fn drop(&mut self) {
+        if let Some(ip) = self.ip {
+            let mut map = self.per_ip.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cnt) = map.get_mut(&ip) {
+                *cnt = cnt.saturating_sub(1);
+                if *cnt == 0 {
+                    map.remove(&ip);
+                }
+            }
+        }
         self.active.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
-fn try_acquire_conn_slot(active: &Arc<AtomicUsize>) -> Option<ConnSlotGuard> {
+/// Acquire both a per-IP active connection slot (`<= MAX_CONNS_PER_IP`, `H-6`) AND a global
+/// active connection slot (`<= MAX_CONCURRENT_CONNS`), returning `Err(true)` on per-IP saturation
+/// and `Err(false)` on global saturation.
+fn try_acquire_conn_slot(
+    active: &Arc<AtomicUsize>,
+    per_ip: &Arc<Mutex<HashMap<IpAddr, usize>>>,
+    ip: Option<IpAddr>,
+) -> Result<ConnSlotGuard, bool> {
+    if let Some(addr) = ip {
+        let mut map = per_ip.lock().unwrap_or_else(|e| e.into_inner());
+        let cnt = map.get(&addr).copied().unwrap_or(0);
+        if cnt >= MAX_CONNS_PER_IP {
+            return Err(true);
+        }
+        map.insert(addr, cnt + 1);
+    }
     let mut current = active.load(Ordering::Acquire);
     loop {
         if current >= MAX_CONCURRENT_CONNS {
-            return None;
+            if let Some(addr) = ip {
+                let mut map = per_ip.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(cnt) = map.get_mut(&addr) {
+                    *cnt = cnt.saturating_sub(1);
+                    if *cnt == 0 {
+                        map.remove(&addr);
+                    }
+                }
+            }
+            return Err(false);
         }
         match active.compare_exchange_weak(
             current,
@@ -4644,8 +4723,10 @@ fn try_acquire_conn_slot(active: &Arc<AtomicUsize>) -> Option<ConnSlotGuard> {
             Ordering::Acquire,
         ) {
             Ok(_) => {
-                return Some(ConnSlotGuard {
+                return Ok(ConnSlotGuard {
                     active: Arc::clone(active),
+                    per_ip: Arc::clone(per_ip),
+                    ip,
                 });
             }
             Err(observed) => current = observed,
@@ -4659,6 +4740,7 @@ pub struct TestnetServer {
     state: Arc<Mutex<TestnetState>>,
     rate_limiter: Arc<Mutex<IpRateLimiter>>,
     active_conns: Arc<AtomicUsize>,
+    per_ip_conns: Arc<Mutex<HashMap<IpAddr, usize>>>,
 }
 
 impl TestnetServer {
@@ -4673,6 +4755,7 @@ impl TestnetServer {
             state: Arc::new(Mutex::new(state)),
             rate_limiter: Arc::new(Mutex::new(IpRateLimiter::new(DEFAULT_RATE_LIMIT_PER_SEC))),
             active_conns: Arc::new(AtomicUsize::new(0)),
+            per_ip_conns: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -4724,7 +4807,8 @@ impl TestnetServer {
     }
 
     /// Accept and serve HTTP/1.1 connections indefinitely with bounded concurrency
-    /// (`MAX_CONCURRENT_CONNS`) and per-IP rate limiting, returning HTTP 429 / 503 when exceeded.
+    /// (`MAX_CONCURRENT_CONNS`), per-IP concurrent connection cap (`MAX_CONNS_PER_IP`, `H-6`),
+    /// and per-IP rate limiting, returning HTTP 429 / 503 when exceeded.
     pub fn serve_forever(&self) {
         for stream in self.listener.incoming() {
             match stream {
@@ -4732,15 +4816,33 @@ impl TestnetServer {
                     if !self.check_rate_limit(&mut tcp) {
                         continue;
                     }
-                    let Some(slot_guard) = try_acquire_conn_slot(&self.active_conns) else {
-                        let resp = HttpResponse::err_json(
-                            503,
-                            "Service Unavailable",
-                            "server saturated: too many concurrent connections",
-                        )
-                        .to_http_bytes();
-                        Self::write_early_error_and_close(&mut tcp, &resp);
-                        continue;
+                    let peer_ip = tcp.peer_addr().ok().map(|sa| sa.ip());
+                    let slot_guard = match try_acquire_conn_slot(
+                        &self.active_conns,
+                        &self.per_ip_conns,
+                        peer_ip,
+                    ) {
+                        Ok(g) => g,
+                        Err(true) => {
+                            let resp = HttpResponse::err_json(
+                                429,
+                                "Too Many Requests",
+                                "per-IP concurrent connection limit exceeded",
+                            )
+                            .to_http_bytes();
+                            Self::write_early_error_and_close(&mut tcp, &resp);
+                            continue;
+                        }
+                        Err(false) => {
+                            let resp = HttpResponse::err_json(
+                                503,
+                                "Service Unavailable",
+                                "server saturated: too many concurrent connections",
+                            )
+                            .to_http_bytes();
+                            Self::write_early_error_and_close(&mut tcp, &resp);
+                            continue;
+                        }
                     };
                     let state = Arc::clone(&self.state);
                     thread::spawn(move || {
@@ -4862,8 +4964,22 @@ impl TestnetServer {
             Err(_) => false,
         };
         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(peer) = guard.external_peers.get_mut(&norm_key) {
-            peer.verified_healthy = reachable;
+        if reachable {
+            if let Some(peer) = guard.external_peers.get_mut(&norm_key) {
+                peer.verified_healthy = true;
+            }
+        } else {
+            // M-3: Prune unreachable unverified peers immediately so dead announcements cannot
+            // permanently occupy `external_peers` slots!
+            if guard
+                .external_peers
+                .get(&norm_key)
+                .is_some_and(|p| !p.verified_healthy)
+            {
+                guard.external_peers.remove(&norm_key);
+            } else if let Some(peer) = guard.external_peers.get_mut(&norm_key) {
+                peer.verified_healthy = false;
+            }
         }
         reachable
     }
@@ -5010,6 +5126,13 @@ impl TestnetServer {
                     if guard.external_peers.contains_key(&norm_key) {
                         return HttpResponse::ok_json(Self::peers_json(&guard));
                     }
+                    // M-3: Evict expired unverified probation peers before checking global/subnet caps
+                    // so dead unauthenticated announcements can NEVER permanently exhaust `external_peers`.
+                    let now_ts = now_unix_secs();
+                    guard.external_peers.retain(|_, rec| {
+                        rec.verified_healthy
+                            || now_ts.saturating_sub(rec.announced_at_secs) < UNVERIFIED_PEER_TTL_SECS
+                    });
                     if guard.external_peers.len() >= MAX_EXTERNAL_PEERS {
                         return HttpResponse::err_json(
                             400,
@@ -5047,6 +5170,7 @@ impl TestnetServer {
                             qber: 0.0,
                             verified_healthy: false,
                             resolved_ip: Some(resolved_ip),
+                            announced_at_secs: now_ts,
                         },
                     );
                     guard.push_event(format!("P2P PEER JOINED (unverified): node #{node_id} ({trimmed})"));
@@ -5736,9 +5860,20 @@ impl TestnetServer {
 
             ("POST", "/pop/cosign") => {
                 // C-12: Local devnet in-process counterparty receipt co-signing endpoint (disabled
-                // in hardened mode!). Verifies the actually delivered pad pages against the
-                // pre-committed `commitment.page_digests` and returns ONLY the resulting
+                // in hardened mode!). Verifies the actually delivered pad pages and Beaver triples
+                // against the pre-committed SHA3-256 digests and returns ONLY the resulting
                 // `BilateralDeliveryReceipt` MAC/digest, NEVER leaking `peer_key_r` or `peer_key_s`!
+                if state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .hardened_mode
+                {
+                    return HttpResponse::err_json(
+                        403,
+                        "Forbidden",
+                        "devnet /pop/cosign is disabled in hardened mode; obtain receipt directly from peer counterparty",
+                    );
+                }
                 if let Err(resp) = check_api_auth(req) {
                     return resp;
                 }
@@ -5789,6 +5924,39 @@ impl TestnetServer {
                     delivered_pages.push(bytes);
                 }
 
+                let Some(beaver_hexes) = parse_json_str_array(
+                    &req.body,
+                    "beaver_triples_hex",
+                    MAX_REMOTE_POP_BEAVER_TRIPLES,
+                ) else {
+                    return HttpResponse::err_json(
+                        400,
+                        "Bad Request",
+                        "M-6: missing or invalid array field 'beaver_triples_hex' (required for full Beaver triple verification)",
+                    );
+                };
+                let mut delivered_triples = Vec::with_capacity(beaver_hexes.len());
+                for bh in &beaver_hexes {
+                    let Some(bytes) = decode_hex_bytes(bh) else {
+                        return HttpResponse::err_json(
+                            400,
+                            "Bad Request",
+                            "invalid hex entry in 'beaver_triples_hex'",
+                        );
+                    };
+                    if bytes.len() != 48 {
+                        return HttpResponse::err_json(
+                            400,
+                            "Bad Request",
+                            "each 'beaver_triples_hex' entry must be 48 bytes (a || b || c LE)",
+                        );
+                    }
+                    let a = u128::from_le_bytes(bytes[0..16].try_into().unwrap());
+                    let b = u128::from_le_bytes(bytes[16..32].try_into().unwrap());
+                    let c = u128::from_le_bytes(bytes[32..48].try_into().unwrap());
+                    delivered_triples.push(BeaverTriple { a, b, c });
+                }
+
                 let guard = state.lock().unwrap_or_else(|e| e.into_inner());
                 if guard.hardened_mode {
                     return HttpResponse::err_json(
@@ -5823,7 +5991,15 @@ impl TestnetServer {
                         "delivered pad_pages_hex count does not match committed pad_pages_mined",
                     );
                 }
-                // Counterparty verifies every delivered page matches the SHA3-256 pre-committed digest!
+                if delivered_triples.len() != commitment.beaver_triples_mined {
+                    return HttpResponse::err_json(
+                        400,
+                        "Bad Request",
+                        "delivered beaver_triples_hex count does not match committed beaver_triples_mined",
+                    );
+                }
+                // Counterparty verifies every delivered page AND every delivered Beaver triple
+                // matches the SHA3-256 pre-committed digests!
                 for (i, page) in delivered_pages.iter().enumerate() {
                     let d = sha3_page_digest(page);
                     if !ct_eq_32(&d, &commitment.page_digests[i]) {
@@ -5831,6 +6007,16 @@ impl TestnetServer {
                             400,
                             "Bad Request",
                             "delivered pad page does not match pre-committed SHA3-256 page_digest",
+                        );
+                    }
+                }
+                for (i, triple) in delivered_triples.iter().enumerate() {
+                    let d = sha3_triple_digest(triple);
+                    if !ct_eq_32(&d, &commitment.beaver_triple_digests[i]) {
+                        return HttpResponse::err_json(
+                            400,
+                            "Bad Request",
+                            "delivered Beaver triple does not match pre-committed SHA3-256 beaver_triple_digest",
                         );
                     }
                 }
@@ -5843,15 +6029,17 @@ impl TestnetServer {
                     decoy_yield_ratio: f64::from_bits(decoy_ratio_bits),
                     single_photon_yield_lower_bound: f64::from_bits(y1_bits),
                 };
-                let rcpt = match BilateralDeliveryReceipt::issue_from_peer_pages(
+                // M-6: Always use `issue_from_peer_batch_with_policy` so every Beaver triple's
+                // algebraic relation (a * b == c mod P), uniqueness, caps, and QKD telemetry are verified!
+                let rcpt = match BilateralDeliveryReceipt::issue_from_peer_batch_with_policy(
                     validator_id,
                     *expected_counterparty,
                     epoch,
                     &delivered_pages,
-                    commitment.beaver_triples_mined,
-                    commitment.beaver_commitment,
+                    &delivered_triples,
                     observed_qkd,
                     peer_key,
+                    &PopAuditPolicy::default(),
                 ) {
                     Ok(r) => r,
                     Err(e) => {
@@ -7351,7 +7539,17 @@ impl TestnetServer {
                         "legacy CW-MAC POST /tx/signed Path B is disabled in hardened mode; submit cryptographic 'signed_tx_hex'",
                     );
                 }
-                if guard.spent_nullifiers.contains_key(&nullifier) {
+                // H-4: Namespace legacy Path B nullifiers separately from Path A Bech32m account
+                // `spent_nullifiers` under a disjoint domain separator so untrusted Path B inputs
+                // can NEVER poison or permanently freeze any victim Bech32m account!
+                let path_b_nullifier = domain_digest_256(
+                    b"VRNM_LEGACY_PATH_B_NULLIFIER_V1",
+                    &[&sender.to_le_bytes(), &nullifier],
+                );
+                if guard
+                    .spent_legacy_path_b_nullifiers
+                    .contains_key(&path_b_nullifier)
+                {
                     return HttpResponse::err_json(
                         401,
                         "Unauthorized",
@@ -7366,7 +7564,9 @@ impl TestnetServer {
                     &auth_tag,
                 ) {
                     Ok(rcpt) => {
-                        guard.spent_nullifiers.insert(nullifier, rcpt.block_height);
+                        guard
+                            .spent_legacy_path_b_nullifiers
+                            .insert(path_b_nullifier, rcpt.block_height);
                         guard.persist_snapshot();
                         HttpResponse::ok_json(format!(
                             "{{\"status\":\"finalized\",\"mode\":\"signed_self_verifying\",\"block_height\":{},\"sender\":{},\"recipient\":{},\"amount\":{},\"sender_balance\":{},\"recipient_balance\":{}}}",
@@ -8104,11 +8304,26 @@ mod tests {
             pages_json.push('"');
         }
         pages_json.push(']');
+        let mut triples_json = String::from("[");
+        for (i, t) in batch.beaver_triples.iter().enumerate() {
+            if i > 0 {
+                triples_json.push(',');
+            }
+            let mut raw = [0u8; 48];
+            raw[0..16].copy_from_slice(&t.a.to_le_bytes());
+            raw[16..32].copy_from_slice(&t.b.to_le_bytes());
+            raw[32..48].copy_from_slice(&t.c.to_le_bytes());
+            triples_json.push('"');
+            triples_json.push_str(&hex_encode(&raw));
+            triples_json.push('"');
+        }
+        triples_json.push(']');
         let body = format!(
-            "{{\"validator_id\":{},\"epoch\":{},\"pad_pages_hex\":{},\"qber_bits\":{},\"sifted_bits\":{},\"decoy_ratio_bits\":{},\"y1_bits\":{}}}",
+            "{{\"validator_id\":{},\"epoch\":{},\"pad_pages_hex\":{},\"beaver_triples_hex\":{},\"qber_bits\":{},\"sifted_bits\":{},\"decoy_ratio_bits\":{},\"y1_bits\":{}}}",
             validator_id,
             epoch,
             pages_json,
+            triples_json,
             batch.qkd_telemetry.qber.to_bits(),
             batch.qkd_telemetry.sifted_bits,
             batch.qkd_telemetry.decoy_yield_ratio.to_bits(),
@@ -11179,6 +11394,7 @@ mod tests {
                             resolved_ip: Some(IpAddr::V4(std::net::Ipv4Addr::new(
                                 203, 0, 113, i as u8,
                             ))),
+                            announced_at_secs: now_unix_secs(),
                         },
                     );
                 }
@@ -11620,5 +11836,76 @@ mod tests {
             assert_eq!(r_hard.status_code, 403, "HIGH-08: hardened /tx/signed Path A must return 403");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_r10_h4_h5_m4_testnet_regressions() {
+        // M-4: Security headers (X-Frame-Options, Referrer-Policy, CSP frame-ancestors, Cache-Control)
+        // AND zero inline onclick/onchange/oninput handlers in VERNAM_EXPLORER_HTML!
+        let html_resp = HttpResponse::html(VERNAM_EXPLORER_HTML.to_string()).to_http_bytes();
+        let html_str = String::from_utf8(html_resp).unwrap();
+        assert!(html_str.contains("X-Frame-Options: DENY"));
+        assert!(html_str.contains("Referrer-Policy: no-referrer"));
+        assert!(html_str.contains("frame-ancestors 'none'"));
+        assert!(html_str.contains("Cache-Control: no-store"));
+        assert!(!VERNAM_EXPLORER_HTML.contains("onclick="));
+        assert!(!VERNAM_EXPLORER_HTML.contains("onchange="));
+        assert!(!VERNAM_EXPLORER_HTML.contains("oninput="));
+
+        // H-5: shielded_transfer MUST NOT mutate shielded_ledger when < 3 BFT validators are online!
+        let mut st = TestnetState::new(TestnetConfig::default()).unwrap();
+        st.faucet(1, 50_000, 500).unwrap();
+        let before_s1 = st.shielded_ledger.reconstruct_balance(1).unwrap();
+        let before_s2 = st.shielded_ledger.reconstruct_balance(2).unwrap();
+        st.bft.validators[2].online = false;
+        st.bft.validators[3].online = false;
+        assert!(
+            st.shielded_transfer(1, 0, 2, 100).is_err(),
+            "H-5: shielded_transfer must fail when < 3 BFT validators are online"
+        );
+        assert_eq!(
+            st.shielded_ledger.reconstruct_balance(1).unwrap(),
+            before_s1,
+            "H-5: sender shielded balance must remain untouched on BFT quorum failure"
+        );
+        assert_eq!(
+            st.shielded_ledger.reconstruct_balance(2).unwrap(),
+            before_s2,
+            "H-5: recipient shielded balance must remain untouched on BFT quorum failure"
+        );
+
+        // H-4: Path B nullifier MUST NOT poison Path A spent_nullifiers!
+        st.bft.validators[2].online = true;
+        st.bft.validators[3].online = true;
+        let state = Arc::new(Mutex::new(st));
+        let victim_nullifier = [0xEEu8; 32];
+        let (pad_id, tag) = {
+            let mut g = state.lock().unwrap();
+            let (pid, r, s) = (1001u64, random_nonzero_field_elem(), random_field_elem());
+            g.auth_keys.register_new_explicit(1, pid, r, s).unwrap();
+            let t = compute_account_auth_tag(AUTH_DOMAIN_EXPRESS, 1, 2, 50, 0, pid, r, s);
+            (pid, t)
+        };
+        let resp = TestnetServer::route_request(
+            &state,
+            &HttpRequest::post_json(
+                "/tx/signed",
+                format!(
+                    "{{\"sender\":1,\"recipient\":2,\"amount\":50,\"nullifier\":\"{}\",\"auth_pad_id\":{},\"auth_tag\":\"{}\"}}",
+                    hex_encode(&victim_nullifier),
+                    pad_id,
+                    hex_encode(&tag)
+                ),
+            ),
+        );
+        assert_eq!(resp.status_code, 200);
+        assert!(
+            !state
+                .lock()
+                .unwrap()
+                .spent_nullifiers
+                .contains_key(&victim_nullifier),
+            "H-4: Path B nullifier must NEVER enter Path A spent_nullifiers namespace"
+        );
     }
 }

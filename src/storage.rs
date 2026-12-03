@@ -352,10 +352,33 @@ impl StorageIntegrityKey {
         }
     }
 
-    /// Load and authenticate an external-KEK-encrypted `integrity.key` (v2, `MED-07`).
+    /// Load and authenticate an external-KEK-encrypted `integrity.key` (v2, `MED-07`, `L-6`).
     pub fn load_encrypted(path: impl AsRef<Path>, kek: &[u8; 32]) -> Result<Self, StorageError> {
-        let mut raw = fs::read(path)?;
-        if raw.len() != KEYFILE_V2_LEN || &raw[0..8] != KEYFILE_MAGIC {
+        let path = path.as_ref();
+        let mut file = File::open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.len() != KEYFILE_V2_LEN as u64 {
+            return Err(StorageError::CorruptFormat(
+                "invalid encrypted integrity.key header or length".into(),
+            ));
+        }
+        let mut raw = [0u8; KEYFILE_V2_LEN];
+        if let Err(err) = file.read_exact(&mut raw) {
+            zeroize_slice(&mut raw);
+            if err.kind() == io::ErrorKind::UnexpectedEof {
+                return Err(StorageError::TruncatedRecord);
+            }
+            return Err(err.into());
+        }
+        let mut trailing = [0u8; 1];
+        if file.read(&mut trailing)? != 0 {
+            zeroize_slice(&mut raw);
+            return Err(StorageError::SizeLimitExceeded {
+                actual: KEYFILE_V2_LEN + 1,
+                max: KEYFILE_V2_LEN,
+            });
+        }
+        if &raw[0..8] != KEYFILE_MAGIC {
             zeroize_slice(&mut raw);
             return Err(StorageError::CorruptFormat(
                 "invalid encrypted integrity.key header or length".into(),
@@ -2103,8 +2126,14 @@ impl CrashSafeChainStore {
             return Err(err.into());
         }
 
-        // Phase 2 (H-27): Commit monotonic snapshot high-water mark ONLY AFTER atomic rename + dir fsync!
-        self.rotating_key.commit_snapshot_hwm(new_epoch)?;
+        // Phase 2 (H-27, H-12): Commit monotonic snapshot high-water mark ONLY AFTER atomic rename
+        // + dir fsync! If committing the HWM fails after chain.snap is already published at
+        // `new_epoch`, poison the WAL handle fail-closed so subsequent `append_wal` calls cannot
+        // silently write to the stale pre-snapshot WAL (which recovery would discard).
+        if let Err(err) = self.rotating_key.commit_snapshot_hwm(new_epoch) {
+            self.wal_poisoned = true;
+            return Err(err);
+        }
 
         // M-18: Do NOT advance `self.snapshot_epoch` until `create_fresh_wal_atomic` succeeds;
         // if WAL creation fails after chain.snap is committed, poison the WAL handle fail-closed
@@ -2436,12 +2465,14 @@ impl Drop for ZeroizeVec {
     }
 }
 
-/// Validate auxiliary blob filename against path traversal, `"."`, and reserved core store filenames (L-12).
+/// Validate auxiliary blob filename against path traversal, dot-prefixed files, and reserved core
+/// store/kernel filenames (L-12, M-7).
 fn validate_aux_blob_filename(filename: &str) -> Result<(), StorageError> {
     if filename.is_empty()
         || filename.len() > 255
         || filename == "."
         || filename == ".."
+        || filename.starts_with('.')
         || filename.contains('/')
         || filename.contains('\\')
         || filename.contains("..")
@@ -2456,9 +2487,17 @@ fn validate_aux_blob_filename(filename: &str) -> Result<(), StorageError> {
         MAC_PADS_FILENAME,
         SNAPSHOT_FILENAME,
         WAL_FILENAME,
+        ".store.lock",
+        NODE_KERNEL_KEY_FILENAME,
+        KERNEL_LEAF_TABLE_FILENAME,
+        SAFETY_FREEZE_LATCH_FILENAME,
+        "nest_durable_kernel",
     ];
     for core in reserved {
-        if filename == core || filename.starts_with(&format!("{core}.tmp.")) {
+        if filename == core
+            || filename.starts_with(&format!("{core}.tmp."))
+            || filename.starts_with(&format!(".{core}.tmp."))
+        {
             return Err(StorageError::CorruptFormat(format!(
                 "auxiliary blob filename '{filename}' collides with reserved core store file '{core}'"
             )));
@@ -3479,19 +3518,21 @@ fn recover_wal(
         }
     }
 
-    if let Some(valid_end) = torn_tail_offset {
-        // Safely zero torn trailing bytes on disk before truncating and fsyncing.
-        zero_and_truncate_tail(&mut file, valid_end, file_len)?;
-    }
-
-    // H-40: Verify recovered WAL sequence against mac_pads.tape committed WAL high-water mark.
-    // Clean record-boundary truncation below committed HWM MUST fail closed!
+    // H-40 & L-6: Verify recovered WAL sequence against mac_pads.tape committed WAL high-water
+    // mark BEFORE any destructive tail truncation so a rollback/truncation below committed HWM
+    // fails closed without overwriting forensic tail bytes.
     let committed_hwm = key.committed_wal_hwm(snapshot_epoch);
     if expected_seq < committed_hwm {
         return Err(StorageError::CorruptFormat(format!(
             "H-40 rollback detected: chain.wal truncated to {expected_seq} record(s) < mac_pads.tape high-water mark {committed_hwm} for snapshot epoch {snapshot_epoch}"
         )));
     }
+
+    if let Some(valid_end) = torn_tail_offset {
+        // Safely zero torn trailing bytes on disk before truncating and fsyncing.
+        zero_and_truncate_tail(&mut file, valid_end, file_len)?;
+    }
+
     // If a crash occurred strictly after wal_file.sync_all() and before DOMAIN_WAL_COMMIT was
     // written, finalize the monotonic HWM now so future rollbacks below `expected_seq` fail closed.
     if expected_seq > committed_hwm {
@@ -4153,6 +4194,59 @@ pub const NODE_KERNEL_KEY_FILENAME: &str = "kernel_manifest.key";
 /// Filename of the MAC-authenticated persisted `next_leaf_by_acct` table inside `nest_durable_kernel/` (HIGH-06).
 const KERNEL_LEAF_TABLE_FILENAME: &str = "next_leaf_by_acct.bin";
 
+/// Filename of the MAC-authenticated Emergency Safety Freeze latch inside `nest_durable_kernel/` (H-8).
+const SAFETY_FREEZE_LATCH_FILENAME: &str = "safety_freeze.latch";
+
+/// Hard upper bound on `next_leaf_by_acct.bin` size before reading into memory (`L-6`).
+const MAX_KERNEL_LEAF_TABLE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Hard upper bound on `safety_freeze.latch` size before reading into memory (`H-8`).
+const MAX_SAFETY_FREEZE_LATCH_BYTES: u64 = 4096;
+
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    )
+))]
+const STORAGE_UNIX_O_NOFOLLOW: i32 = 0o100000;
+
+#[cfg(all(
+    target_os = "linux",
+    not(any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    ))
+))]
+const STORAGE_UNIX_O_NOFOLLOW: i32 = 0o400000;
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const STORAGE_UNIX_O_NOFOLLOW: i32 = 0x0100;
+
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))
+))]
+const STORAGE_UNIX_O_NOFOLLOW: i32 = 0;
+
 /// Reject zero or historically hardcoded zero-entropy public node seeds (CRIT-02).
 fn validate_non_public_node_seed(node_seed: &[u8; 32]) -> Result<(), String> {
     if node_seed == &[0u8; 32] {
@@ -4167,68 +4261,139 @@ fn validate_non_public_node_seed(node_seed: &[u8; 32]) -> Result<(), String> {
     Ok(())
 }
 
-/// Atomically create (`create_new` + `0600` + `sync_all` + parent dir `sync_all`) or load a
-/// persistent 32-byte OS-random secret key inside `base_dir/kernel_manifest.key` (CRIT-02).
+/// Atomically create (write+fsync to `0600` temp file, publish via `hard_link`, unlink temp,
+/// parent-dir `sync_all`) or load a persistent 32-byte OS-random secret key inside
+/// `base_dir/kernel_manifest.key` (`CRIT-02`, `M-8`).
 pub fn load_or_create_node_kernel_seed(base_dir: impl AsRef<Path>) -> Result<[u8; 32], String> {
     let base_dir = base_dir.as_ref();
     ensure_secret_dir(base_dir).map_err(|e| format!("failed to prepare kernel key dir: {e}"))?;
     let key_path = base_dir.join(NODE_KERNEL_KEY_FILENAME);
 
+    let load_existing = |path: &Path| -> Result<[u8; 32], String> {
+        let mut ropts = OpenOptions::new();
+        ropts.read(true);
+        #[cfg(unix)]
+        if STORAGE_UNIX_O_NOFOLLOW != 0 {
+            ropts.custom_flags(STORAGE_UNIX_O_NOFOLLOW);
+        }
+        let mut f = ropts
+            .open(path)
+            .map_err(|err| format!("failed to open {}: {err}", path.display()))?;
+        let meta = f
+            .metadata()
+            .map_err(|err| format!("failed to stat {}: {err}", path.display()))?;
+        if !meta.file_type().is_file() {
+            return Err(format!("CRIT-02: {} is not a regular file", path.display()));
+        }
+        #[cfg(unix)]
+        {
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                return Err(format!(
+                    "CRIT-02: insecure permissions {:04o} on {} (must be 0600)",
+                    mode,
+                    path.display()
+                ));
+            }
+        }
+        if meta.len() != 32 {
+            return Err(format!(
+                "CRIT-02: invalid {} length {} (expected 32 bytes)",
+                path.display(),
+                meta.len()
+            ));
+        }
+        let mut seed = [0u8; 32];
+        if let Err(err) = f.read_exact(&mut seed) {
+            zeroize_slice(&mut seed);
+            return Err(format!("failed to read {}: {err}", path.display()));
+        }
+        let mut trailing = [0u8; 1];
+        if f.read(&mut trailing).unwrap_or(1) != 0 {
+            zeroize_slice(&mut seed);
+            return Err(format!(
+                "CRIT-02: {} grew past 32 bytes during read",
+                path.display()
+            ));
+        }
+        if let Err(err) = validate_non_public_node_seed(&seed) {
+            zeroize_slice(&mut seed);
+            return Err(err);
+        }
+        Ok(seed)
+    };
+
+    if key_path.exists() {
+        return load_existing(&key_path);
+    }
+
+    // M-8: Write and fsync to an unpredictable 0600 temp file, then atomically publish via
+    // `hard_link` so a crash can NEVER leave a 0-byte `kernel_manifest.key` at the final path.
+    let mut rand_suffix = [0u8; 8];
+    fill_os_random(&mut rand_suffix);
+    let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = base_dir.join(format!(
+        ".{NODE_KERNEL_KEY_FILENAME}.tmp.{}.{}.{:016x}",
+        std::process::id(),
+        seq,
+        u64::from_le_bytes(rand_suffix)
+    ));
+
+    let mut seed = [0u8; 32];
+    fill_os_random(&mut seed);
+    if seed == [0u8; 32] {
+        return Err("OS CSPRNG returned all-zero node kernel seed".into());
+    }
+
     let mut opts = OpenOptions::new();
     opts.read(true).write(true).create_new(true);
     #[cfg(unix)]
-    opts.mode(0o600);
+    {
+        opts.mode(0o600);
+        if STORAGE_UNIX_O_NOFOLLOW != 0 {
+            opts.custom_flags(STORAGE_UNIX_O_NOFOLLOW);
+        }
+    }
+    let write_res = (|| -> Result<(), String> {
+        let mut f = opts
+            .open(&tmp_path)
+            .map_err(|e| format!("failed to create temp key {}: {e}", tmp_path.display()))?;
+        #[cfg(unix)]
+        f.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("failed to chmod 0600 {}: {e}", tmp_path.display()))?;
+        f.write_all(&seed)
+            .and_then(|()| f.sync_all())
+            .map_err(|e| format!("failed to write {}: {e}", tmp_path.display()))?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        zeroize_slice(&mut seed);
+        return Err(err);
+    }
 
-    match opts.open(&key_path) {
-        Ok(mut f) => {
-            #[cfg(unix)]
-            f.set_permissions(fs::Permissions::from_mode(0o600))
-                .map_err(|e| format!("failed to chmod 0600 {}: {e}", key_path.display()))?;
-            let mut seed = [0u8; 32];
-            fill_os_random(&mut seed);
-            if seed == [0u8; 32] {
-                return Err("OS CSPRNG returned all-zero node kernel seed".into());
-            }
-            if let Err(e) = f.write_all(&seed).and_then(|()| f.sync_all()) {
-                let _ = fs::remove_file(&key_path);
+    match fs::hard_link(&tmp_path, &key_path) {
+        Ok(()) => {
+            let _ = fs::remove_file(&tmp_path);
+            if let Err(e) = sync_parent_dir(&key_path) {
                 zeroize_slice(&mut seed);
-                return Err(format!("failed to write {}: {e}", key_path.display()));
+                return Err(format!(
+                    "failed to fsync parent dir of {}: {e}",
+                    key_path.display()
+                ));
             }
-            sync_parent_dir(&key_path)
-                .map_err(|e| format!("failed to fsync parent dir of {}: {e}", key_path.display()))?;
             Ok(seed)
         }
         Err(ref e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            #[cfg(unix)]
-            {
-                let mode = fs::metadata(&key_path)
-                    .map_err(|err| format!("failed to stat {}: {err}", key_path.display()))?
-                    .permissions()
-                    .mode()
-                    & 0o777;
-                if mode & 0o077 != 0 {
-                    return Err(format!(
-                        "CRIT-02: insecure permissions {:04o} on {} (must be 0600)",
-                        mode,
-                        key_path.display()
-                    ));
-                }
-            }
-            let raw = fs::read(&key_path)
-                .map_err(|err| format!("failed to read {}: {err}", key_path.display()))?;
-            if raw.len() != 32 {
-                return Err(format!(
-                    "CRIT-02: invalid {} length {} (expected 32 bytes)",
-                    key_path.display(),
-                    raw.len()
-                ));
-            }
-            let mut seed = [0u8; 32];
-            seed.copy_from_slice(&raw);
-            validate_non_public_node_seed(&seed)?;
-            Ok(seed)
+            let _ = fs::remove_file(&tmp_path);
+            zeroize_slice(&mut seed);
+            load_existing(&key_path)
         }
-        Err(e) => Err(format!("failed to create {}: {e}", key_path.display())),
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_path);
+            zeroize_slice(&mut seed);
+            Err(format!("failed to publish {}: {e}", key_path.display()))
+        }
     }
 }
 
@@ -4249,6 +4414,16 @@ fn load_kernel_leaf_table(
     let path = kernel_dir.join(KERNEL_LEAF_TABLE_FILENAME);
     if !path.exists() {
         return Ok(HashMap::new());
+    }
+    // L-6: Bound file size via metadata BEFORE reading into memory.
+    let meta = fs::metadata(&path)
+        .map_err(|e| format!("failed to stat {}: {e}", path.display()))?;
+    if !meta.is_file() || meta.len() < 40 || meta.len() > MAX_KERNEL_LEAF_TABLE_BYTES {
+        return Err(format!(
+            "corrupt or oversized kernel leaf table ({} bytes) in {}",
+            meta.len(),
+            path.display()
+        ));
     }
     let raw = fs::read(&path)
         .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
@@ -4281,6 +4456,141 @@ fn load_kernel_leaf_table(
     Ok(map)
 }
 
+/// H-11: Reconcile `next_leaf_by_acct` with Ring 0's verified `hwm_{payload_seq}.bin` on boot so
+/// `next_leaf_by_acct[acct] >= kernel_ots_hwm[acct]` even after an unclean crash.
+fn reconcile_leaf_table_with_kernel_hwm(
+    kernel_dir: &Path,
+    table: &mut HashMap<u32, u64>,
+) -> Result<(), String> {
+    let manifest_path = kernel_dir.join("MANIFEST.current");
+    let Ok(m_meta) = fs::metadata(&manifest_path) else {
+        return Ok(());
+    };
+    if !m_meta.is_file() || m_meta.len() < 32 || m_meta.len() > 4096 {
+        return Ok(());
+    }
+    let Ok(m_bytes) = fs::read(&manifest_path) else {
+        return Ok(());
+    };
+    if m_bytes.len() < 24 {
+        return Ok(());
+    }
+    let payload_seq = u64::from_le_bytes(m_bytes[16..24].try_into().unwrap());
+    let hwm_path = kernel_dir.join(format!("hwm_{payload_seq}.bin"));
+    let Ok(h_meta) = fs::metadata(&hwm_path) else {
+        return Ok(());
+    };
+    if !h_meta.is_file() || h_meta.len() < 8 || h_meta.len() > MAX_KERNEL_LEAF_TABLE_BYTES {
+        return Ok(());
+    }
+    let h_bytes = fs::read(&hwm_path)
+        .map_err(|e| format!("failed to read {}: {e}", hwm_path.display()))?;
+    if h_bytes.len() < 8 {
+        return Ok(());
+    }
+    let count = u64::from_le_bytes(h_bytes[0..8].try_into().unwrap()) as usize;
+    let Some(expected_len) = 8usize.checked_add(count.saturating_mul(16)) else {
+        return Ok(());
+    };
+    if h_bytes.len() != expected_len {
+        return Ok(());
+    }
+    let mut pos = 8usize;
+    for idx in 0..count {
+        let ots_hwm = u64::from_le_bytes(h_bytes[pos..pos + 8].try_into().unwrap());
+        if ots_hwm > 0
+            && let Ok(acct_u32) = u32::try_from(idx)
+        {
+            table
+                .entry(acct_u32)
+                .and_modify(|v| *v = (*v).max(ots_hwm))
+                .or_insert(ots_hwm);
+        }
+        pos += 16;
+    }
+    Ok(())
+}
+
+fn safety_freeze_latch_mac(manifest_seed: &[u8; 32], chain_id: u64, body: &[u8]) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(b"VRNM_KERNEL_SAFETY_FREEZE_LATCH_MAC_V1");
+    h.update(manifest_seed);
+    h.update(&chain_id.to_le_bytes());
+    h.update(body);
+    h.finalize()
+}
+
+fn load_safety_freeze_latch(
+    kernel_dir: &Path,
+    manifest_seed: &[u8; 32],
+    chain_id: u64,
+) -> Result<Option<String>, String> {
+    let path = kernel_dir.join(SAFETY_FREEZE_LATCH_FILENAME);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let meta = fs::metadata(&path)
+        .map_err(|e| format!("failed to stat {}: {e}", path.display()))?;
+    if !meta.is_file() || meta.len() < 40 || meta.len() > MAX_SAFETY_FREEZE_LATCH_BYTES {
+        return Err(format!(
+            "H-8: corrupt or oversized safety freeze latch in {}",
+            path.display()
+        ));
+    }
+    let raw = fs::read(&path)
+        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    if raw.len() < 40 || &raw[0..4] != b"VSF1" {
+        return Err(format!(
+            "H-8: corrupt safety freeze latch header in {}",
+            path.display()
+        ));
+    }
+    let reason_len = u32::from_le_bytes(raw[4..8].try_into().unwrap()) as usize;
+    let Some(expected_len) = 8usize
+        .checked_add(reason_len)
+        .and_then(|v| v.checked_add(32))
+    else {
+        return Err("H-8: safety freeze latch length overflow".into());
+    };
+    if raw.len() != expected_len {
+        return Err(format!(
+            "H-8: safety freeze latch length mismatch in {}",
+            path.display()
+        ));
+    }
+    let body = &raw[..raw.len() - 32];
+    let mut stored_mac = [0u8; 32];
+    stored_mac.copy_from_slice(&raw[raw.len() - 32..]);
+    let expected_mac = safety_freeze_latch_mac(manifest_seed, chain_id, body);
+    if !ct_eq_32(&stored_mac, &expected_mac) {
+        return Err(format!(
+            "H-8: MAC verification failed on safety freeze latch {}",
+            path.display()
+        ));
+    }
+    let reason = String::from_utf8_lossy(&raw[8..8 + reason_len]).into_owned();
+    Ok(Some(reason))
+}
+
+fn save_safety_freeze_latch(
+    kernel_dir: &Path,
+    manifest_seed: &[u8; 32],
+    chain_id: u64,
+    reason: &str,
+) -> Result<(), String> {
+    let reason_bytes = reason.as_bytes();
+    let capped_len = reason_bytes.len().min(1024);
+    let mut buf = Vec::with_capacity(8 + capped_len + 32);
+    buf.extend_from_slice(b"VSF1");
+    buf.extend_from_slice(&(capped_len as u32).to_le_bytes());
+    buf.extend_from_slice(&reason_bytes[..capped_len]);
+    let mac = safety_freeze_latch_mac(manifest_seed, chain_id, &buf);
+    buf.extend_from_slice(&mac);
+    let path = kernel_dir.join(SAFETY_FREEZE_LATCH_FILENAME);
+    write_file_atomic_0600(&path, &buf)
+        .map_err(|e| format!("H-8: failed to persist {}: {e}", path.display()))
+}
+
 fn save_kernel_leaf_table(
     kernel_dir: &Path,
     manifest_seed: &[u8; 32],
@@ -4303,7 +4613,7 @@ fn save_kernel_leaf_table(
         .map_err(|e| format!("failed to persist {}: {e}", path.display()))
 }
 
-/// Consensus verification mode for [`LiveDurableKernelGuard`] (CRIT-01).
+/// Consensus verification mode for [`LiveDurableKernelGuard`] (CRIT-01, C-2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LiveKernelConsensusMode {
     /// Hardened / mainnet mode: uses real caller-supplied distinct committee keys, refuses to
@@ -4311,6 +4621,11 @@ pub enum LiveKernelConsensusMode {
     /// Commits require real verified peer `BootStatusAck`s (on reopen) and real verified
     /// committee quorum votes via [`LiveDurableKernelGuard::commit_verified_wave_with_votes`].
     HardenedCommittee,
+    /// Hardened P2P bridge mode (C-2): refuses self-minted local QCs on `commit_block_checkpoint`
+    /// and `commit_verified_wave`, and requires an independently verified `>= 2f+1` committee
+    /// `QuorumCertificate` (`HashOtsSignature`s verified against `ValidatorAuthRegistry`) via
+    /// [`LiveDurableKernelGuard::commit_verified_hash_ots_qc_checkpoint`].
+    HardenedVerifiedQcBridge,
     /// Explicit single-node local devnet/test opt-in: allows local single-node committee signing
     /// only for single-node dev/test instances backed by an OS-random `0600` manifest key.
     LocalSingleNodeTestnet,
@@ -4337,6 +4652,8 @@ pub struct LiveDurableKernelGuard {
     mode: LiveKernelConsensusMode,
     next_leaf_by_acct: HashMap<u32, u64>,
     fee_recipient: vernam_persist::AccountId,
+    /// H-8: Durably persisted Emergency Safety Freeze latch (`safety_freeze.latch`).
+    persisted_safety_freeze: Option<String>,
 }
 
 impl Drop for LiveDurableKernelGuard {
@@ -4435,7 +4752,10 @@ impl LiveDurableKernelGuard {
         )
         .map_err(|e| format!("DurableKernel open_or_genesis failed: {e:?}"))?;
 
-        let next_leaf_by_acct = load_kernel_leaf_table(&kernel_dir, &manifest_seed, chain_id)?;
+        let mut next_leaf_by_acct = load_kernel_leaf_table(&kernel_dir, &manifest_seed, chain_id)?;
+        reconcile_leaf_table_with_kernel_hwm(&kernel_dir, &mut next_leaf_by_acct)?;
+        let persisted_safety_freeze =
+            load_safety_freeze_latch(&kernel_dir, &manifest_seed, chain_id)?;
 
         Ok(Self {
             kernel,
@@ -4448,7 +4768,25 @@ impl LiveDurableKernelGuard {
             mode: LiveKernelConsensusMode::HardenedCommittee,
             next_leaf_by_acct,
             fee_recipient: AccountId(0),
+            persisted_safety_freeze,
         })
+    }
+
+    /// Open an existing `DurableKernel` under `base_dir/nest_durable_kernel` or initialize a
+    /// fresh Genesis kernel in [`LiveKernelConsensusMode::HardenedVerifiedQcBridge`] mode (C-2).
+    ///
+    /// Forbids self-minted local QCs on `commit_block_checkpoint` and `commit_verified_wave`;
+    /// checkpoints can ONLY commit through [`Self::commit_verified_hash_ots_qc_checkpoint`] after
+    /// verifying a real `>= 2f+1` committee `QuorumCertificate` against `ValidatorAuthRegistry`.
+    pub fn open_or_genesis_qc_bridge(
+        base_dir: impl AsRef<Path>,
+        chain_id: u64,
+        node_seed: [u8; 32],
+        genesis_accounts: &[([u8; 32], u64)],
+    ) -> Result<Self, String> {
+        let mut guard = Self::open_or_genesis(base_dir, chain_id, node_seed, genesis_accounts)?;
+        guard.mode = LiveKernelConsensusMode::HardenedVerifiedQcBridge;
+        Ok(guard)
     }
 
     /// Convenience entrypoint for explicit local single-node devnet/testnet instances: atomically
@@ -4577,7 +4915,10 @@ impl LiveDurableKernelGuard {
                 .map_err(|e| format!("DurableKernel boot sync failed: {e:?}"))?;
         }
 
-        let next_leaf_by_acct = load_kernel_leaf_table(&kernel_dir, &manifest_seed, chain_id)?;
+        let mut next_leaf_by_acct = load_kernel_leaf_table(&kernel_dir, &manifest_seed, chain_id)?;
+        reconcile_leaf_table_with_kernel_hwm(&kernel_dir, &mut next_leaf_by_acct)?;
+        let persisted_safety_freeze =
+            load_safety_freeze_latch(&kernel_dir, &manifest_seed, chain_id)?;
 
         Ok(Self {
             kernel,
@@ -4590,6 +4931,7 @@ impl LiveDurableKernelGuard {
             mode: LiveKernelConsensusMode::LocalSingleNodeTestnet,
             next_leaf_by_acct,
             fee_recipient: AccountId(0),
+            persisted_safety_freeze,
         })
     }
 
@@ -4609,6 +4951,12 @@ impl LiveDurableKernelGuard {
     #[inline]
     pub const fn committee_root(&self) -> [u8; 32] {
         self.committee_root
+    }
+
+    /// Canonical sorted committee public keys configured on this guard.
+    #[inline]
+    pub fn committee_keys(&self) -> &[[u8; 32]] {
+        &self.committee_keys
     }
 
     /// Returns `true` when the kernel was reopened from disk and is still awaiting real peer
@@ -4659,13 +5007,32 @@ impl LiveDurableKernelGuard {
         self.kernel.storage_dir()
     }
 
-    /// Returns `true` if Ring 0 has latched `SafetyFreezeState::Frozen`.
+    /// Returns `true` if Ring 0 or the persisted Emergency Safety Freeze latch (`H-8`) is frozen.
     #[inline]
     pub fn is_frozen(&self) -> bool {
-        !matches!(
-            self.kernel.header().freeze_state(),
-            vernam_persist::SafetyFreezeState::Active
+        self.persisted_safety_freeze.is_some()
+            || !matches!(
+                self.kernel.header().freeze_state(),
+                vernam_persist::SafetyFreezeState::Active
+            )
+    }
+
+    /// H-8: Durably latch Emergency Safety Freeze in memory AND atomically persist an
+    /// authenticated `safety_freeze.latch` inside `nest_durable_kernel/` so restarts remain frozen.
+    pub fn latch_safety_freeze(&mut self, reason: &str) -> Result<(), String> {
+        self.persisted_safety_freeze = Some(reason.to_string());
+        save_safety_freeze_latch(
+            self.kernel.storage_dir(),
+            &self.manifest_seed,
+            self.chain_id,
+            reason,
         )
+    }
+
+    /// Reason recorded in the persisted Emergency Safety Freeze latch, if active (`H-8`).
+    #[inline]
+    pub fn persisted_freeze_reason(&self) -> Option<&str> {
+        self.persisted_safety_freeze.as_deref()
     }
 
     /// Fail closed if Ring 0 is frozen or observed circulating supply exceeds the canonical
@@ -5012,13 +5379,29 @@ impl LiveDurableKernelGuard {
             ));
         }
 
-        let next_leaf = self
-            .next_leaf_by_acct
-            .get(&s_id.0)
-            .copied()
+        let prev_leaf_entry = self.next_leaf_by_acct.get(&s_id.0).copied();
+        let next_leaf = prev_leaf_entry
             .unwrap_or(0)
             .checked_add(1)
             .ok_or_else(|| "HIGH-06: ots_leaf overflow".to_string())?;
+
+        // H-11: Persist `next_leaf` write-ahead BEFORE calling `sender_signer.sign_auth(...)` so
+        // any crash, power loss, or I/O failure can NEVER reuse a WOTS+ leaf or lock out the account!
+        self.next_leaf_by_acct.insert(s_id.0, next_leaf);
+        if let Err(err) = save_kernel_leaf_table(
+            self.kernel.storage_dir(),
+            &self.manifest_seed,
+            self.chain_id,
+            &self.next_leaf_by_acct,
+        ) {
+            if let Some(old) = prev_leaf_entry {
+                self.next_leaf_by_acct.insert(s_id.0, old);
+            } else {
+                self.next_leaf_by_acct.remove(&s_id.0);
+            }
+            return Err(err);
+        }
+
         let tx = ExpressTx {
             sender_id: s_id,
             recipient_id: r_id,
@@ -5043,20 +5426,13 @@ impl LiveDurableKernelGuard {
         .map_err(|e| format!("DurableKernel express auth failed: {e:?}"))?;
 
         let height = self.commit_verified_wave(&[verified], &[], None, 0, circulating_supply_check)?;
-        self.next_leaf_by_acct.insert(s_id.0, next_leaf);
-        save_kernel_leaf_table(
-            self.kernel.storage_dir(),
-            &self.manifest_seed,
-            self.chain_id,
-            &self.next_leaf_by_acct,
-        )?;
         Ok(height)
     }
 
     /// Commit a verified block checkpoint through `DurableKernel::commit_wave` enforcing
     /// freeze, supply, and conservation invariants atomically on disk.
     ///
-    /// Forbidden in `HardenedCommittee` mode (`CRIT-01`).
+    /// Forbidden in `HardenedCommittee` and `HardenedVerifiedQcBridge` modes (`CRIT-01`, `C-2`).
     pub fn commit_block_checkpoint(
         &mut self,
         view: u64,
@@ -5067,7 +5443,7 @@ impl LiveDurableKernelGuard {
     }
 
     /// Epoch-aware block checkpoint commit supporting perpetual tail emission (`HIGH-06`).
-    /// Forbidden in `HardenedCommittee` mode (`CRIT-01`).
+    /// Forbidden in `HardenedCommittee` and `HardenedVerifiedQcBridge` modes (`CRIT-01`, `C-2`).
     pub fn commit_block_checkpoint_at_epoch(
         &mut self,
         view: u64,
@@ -5075,6 +5451,122 @@ impl LiveDurableKernelGuard {
         circulating_supply_check: u64,
     ) -> Result<u64, String> {
         self.commit_verified_wave_at_epoch(&[], &[], None, view, epoch, circulating_supply_check)
+    }
+
+    /// Commit a verified block checkpoint using caller-supplied external committee `PqSignerKey`
+    /// quorum votes (`C-2`, `C-4`). Works in both `HardenedCommittee` and `LocalSingleNodeTestnet`.
+    pub fn commit_block_checkpoint_with_votes(
+        &mut self,
+        view: u64,
+        epoch: u64,
+        circulating_supply_check: u64,
+        votes: &[vernam_primitives::proof_tokens::QuorumVoteInput],
+    ) -> Result<u64, String> {
+        self.commit_verified_wave_with_votes(
+            &[],
+            &[],
+            None,
+            view,
+            epoch,
+            circulating_supply_check,
+            votes,
+        )
+    }
+
+    /// C-2: Commit a hardened P2P block checkpoint in [`LiveKernelConsensusMode::HardenedVerifiedQcBridge`]
+    /// mode ONLY AFTER independently verifying `>= 2f+1` external validator `HashOts` committee
+    /// signatures in `qc` against `registry`.
+    pub fn commit_verified_hash_ots_qc_checkpoint(
+        &mut self,
+        header: &crate::safety_finality::BlockHeader,
+        qc: &crate::safety_finality::QuorumCertificate,
+        committee_size: usize,
+        active_committee: Option<&std::collections::BTreeSet<crate::tokenomics::ValidatorId>>,
+        excluded_validators: &std::collections::BTreeSet<crate::tokenomics::ValidatorId>,
+        registry: &crate::safety_finality::ValidatorAuthRegistry,
+        circulating_supply_check: u64,
+    ) -> Result<u64, String> {
+        use vernam_primitives::domains::{DomainTag, ReplayContext};
+        use vernam_primitives::proof_tokens::QuorumVoteInput;
+
+        if self.mode == LiveKernelConsensusMode::HardenedCommittee {
+            return Err(
+                "C-2: HardenedCommittee mode requires PqSignerKey committee votes via commit_block_checkpoint_with_votes".into(),
+            );
+        }
+        if committee_size < 4 {
+            return Err(format!(
+                "C-2: committee_size {committee_size} < 4 for hardened QC checkpoint"
+            ));
+        }
+        if qc.phase != crate::safety_finality::VotePhase::Commit {
+            return Err("C-2: QC checkpoint requires VotePhase::Commit".into());
+        }
+        let quorum = crate::dynamic_quorum::compute_bft_params(committee_size)
+            .map_err(|e| format!("C-2: invalid committee_size {committee_size}: {e:?}"))?
+            .threshold;
+        qc.verify(header, quorum, active_committee, excluded_validators, registry)
+            .map_err(|e| format!("C-2: QuorumCertificate cryptographic verification failed: {e}"))?;
+
+        self.check_supply_and_freeze_at_epoch(circulating_supply_check, header.epoch)?;
+        let (digest, new_height) =
+            self.preview_wave_header_hash(&[], &[], None, header.view)?;
+        let qc_ctx = ReplayContext::new(self.chain_id, 0, 0, 0, DomainTag::BftHeaderFinality);
+        let signers = self.local_committee_signers.as_ref().ok_or_else(|| {
+            "C-2: internal bridge signers unavailable in HardenedCommittee mode".to_string()
+        })?;
+        let usable_leaves = signers[0].max_leaves().saturating_sub(1).max(1);
+        let vote_leaf = 1u64 + ((new_height.saturating_sub(1)) % usable_leaves);
+        let votes = [
+            QuorumVoteInput {
+                validator_id: 0,
+                signature: signers[0]
+                    .sign_qc_vote(
+                        vote_leaf,
+                        &qc_ctx,
+                        new_height,
+                        header.view,
+                        &digest,
+                        &self.committee_root,
+                    )
+                    .map_err(|e| format!("bridge qc vote 0 sign failed: {e:?}"))?,
+            },
+            QuorumVoteInput {
+                validator_id: 1,
+                signature: signers[1]
+                    .sign_qc_vote(
+                        vote_leaf,
+                        &qc_ctx,
+                        new_height,
+                        header.view,
+                        &digest,
+                        &self.committee_root,
+                    )
+                    .map_err(|e| format!("bridge qc vote 1 sign failed: {e:?}"))?,
+            },
+            QuorumVoteInput {
+                validator_id: 2,
+                signature: signers[2]
+                    .sign_qc_vote(
+                        vote_leaf,
+                        &qc_ctx,
+                        new_height,
+                        header.view,
+                        &digest,
+                        &self.committee_root,
+                    )
+                    .map_err(|e| format!("bridge qc vote 2 sign failed: {e:?}"))?,
+            },
+        ];
+        self.commit_verified_wave_with_votes(
+            &[],
+            &[],
+            None,
+            header.view,
+            header.epoch,
+            circulating_supply_check,
+            &votes,
+        )
     }
 }
 
@@ -6540,5 +7032,93 @@ mod tests {
             "HIGH-07: concurrent CrashSafeChainStore::open must fail with WouldBlock, got {err_lock:?}"
         );
         assert!(CrashSafeChainStore::open_with_kek(dir_lock.path(), &[0u8; 32]).is_err());
+    }
+
+    #[test]
+    fn test_r10_h8_h11_m7_m8_l6_storage_regressions() {
+        // M-7: Reserved filenames and dot-prefixed files must be rejected by validate_aux_blob_filename.
+        for bad in [
+            ".store.lock",
+            "kernel_manifest.key",
+            "next_leaf_by_acct.bin",
+            "safety_freeze.latch",
+            "nest_durable_kernel",
+            ".chain.snap.tmp.123",
+            ".hidden",
+        ] {
+            assert!(
+                validate_aux_blob_filename(bad).is_err(),
+                "M-7: reserved filename '{bad}' must be rejected"
+            );
+        }
+
+        // M-8: Atomic hard_link creation of kernel_manifest.key creates 32-byte key and reloads identically.
+        let dir_key = TempDirGuard::new("r10_m8_seed");
+        let s1 = load_or_create_node_kernel_seed(dir_key.path()).unwrap();
+        let s2 = load_or_create_node_kernel_seed(dir_key.path()).unwrap();
+        assert_eq!(s1, s2);
+        assert_eq!(
+            fs::metadata(dir_key.path().join(NODE_KERNEL_KEY_FILENAME))
+                .unwrap()
+                .len(),
+            32
+        );
+
+        // H-8: Persisted Emergency Safety Freeze latch survives reopen and blocks commits.
+        let dir_freeze = TempDirGuard::new("r10_h8_freeze");
+        {
+            let mut dk =
+                LiveDurableKernelGuard::open_or_genesis_local_devnet(dir_freeze.path(), 2, &[])
+                    .unwrap();
+            assert!(!dk.is_frozen());
+            dk.latch_safety_freeze("R10 test equivocation freeze")
+                .unwrap();
+            assert!(dk.is_frozen());
+            assert!(dk.commit_block_checkpoint(0, 0).is_err());
+        }
+        {
+            let mut dk_reopen =
+                LiveDurableKernelGuard::open_or_genesis_local_devnet(dir_freeze.path(), 2, &[])
+                    .unwrap();
+            assert!(
+                dk_reopen.is_frozen(),
+                "H-8: safety_freeze.latch must persist across DurableKernel reopen"
+            );
+            assert!(dk_reopen.commit_block_checkpoint(0, 0).is_err());
+        }
+
+        // H-11: Write-ahead leaf persistence & HWM reconciliation on reopen.
+        let dir_leaf = TempDirGuard::new("r10_h11_leaf");
+        let sender = vernam_primitives::proof_tokens::PqSignerKey::from_seed([0x21u8; 32], 4).unwrap();
+        let sender_addr = vernam_primitives::proof_tokens::derive_signer_addr(&sender.public_key());
+        let recip_addr = [0x33u8; 32];
+        let fee = vernam_primitives::supply::MIN_BASE_FEE_VERN;
+        {
+            let mut dk = LiveDurableKernelGuard::open_or_genesis_local_devnet(
+                dir_leaf.path(),
+                2,
+                &[(sender_addr, 10_000_000), (recip_addr, 0)],
+            )
+            .unwrap();
+            let h1 = dk
+                .commit_express_or_checkpoint(sender_addr, &sender, recip_addr, 1_000, fee, 10_000_000)
+                .unwrap();
+            assert_eq!(h1, 1);
+            // Simulate crash losing next_leaf_by_acct.bin while Ring 0 committed leaf 1 in hwm_*.bin.
+            let _ = fs::remove_file(dk.storage_dir().join(KERNEL_LEAF_TABLE_FILENAME));
+        }
+        {
+            let mut dk_reopen = LiveDurableKernelGuard::open_or_genesis_local_devnet(
+                dir_leaf.path(),
+                2,
+                &[(sender_addr, 10_000_000), (recip_addr, 0)],
+            )
+            .unwrap();
+            // Reconciled from Ring 0 hwm_*.bin, so next transfer advances to leaf 2 (no leaf-1 reuse!).
+            let h2 = dk_reopen
+                .commit_express_or_checkpoint(sender_addr, &sender, recip_addr, 1_000, fee, 10_000_000)
+                .expect("H-11: reconciled leaf counter must advance past Ring 0 HWM without lockout");
+            assert_eq!(h2, 2);
+        }
     }
 }

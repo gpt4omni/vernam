@@ -900,17 +900,17 @@ pub const VERNAM_EXPLORER_HTML: &str = r##"<!DOCTYPE html>
     <div class="row-4" style="align-items:end;">
       <div>
         <label for="reg-acct">Account ID (0-63)</label>
-        <input id="reg-acct" type="number" value="1" min="0" max="63" onchange="updateSessionKeySummary()">
+        <input id="reg-acct" type="number" value="1" min="0" max="63">
       </div>
       <div>
         <label for="reg-count">One-Time Keys Batch (1-64)</label>
         <input id="reg-count" type="number" value="8" min="1" max="64">
       </div>
       <div>
-        <button class="btn-cyan" id="btn-reg-keys" onclick="registerAccountAuthKeys()">Register Account Auth Keys (POST /account/register)</button>
+        <button class="btn-cyan" id="btn-reg-keys">Register Account Auth Keys (POST /account/register)</button>
       </div>
       <div>
-        <button class="btn-amber" onclick="clearSessionAuthKeys()">Zero &amp; Wipe Session Keys</button>
+        <button class="btn-amber" id="btn-clear-keys">Zero &amp; Wipe Session Keys</button>
       </div>
     </div>
     <div class="out-box" id="reg-out">No keys registered yet in this browser session. Register one-time keys for an Account ID to sign Express transfers (domain=1), Shielded transfers (domain=2), and Private Balance queries (domain=3).</div>
@@ -966,7 +966,7 @@ pub const VERNAM_EXPLORER_HTML: &str = r##"<!DOCTYPE html>
       <div class="cmd-block" style="margin-bottom:12px;">
         <div class="cmd-head">
           <span class="cmd-label">Run Authenticated Remote PoP Miner (<code>/pop/commit</code> &rarr; <code>/pop/submit</code>)</span>
-          <button class="copy-btn" onclick="copySnippet('cmd-pop-miner', this)">Copy</button>
+          <button class="copy-btn" data-copy-target="cmd-pop-miner">Copy</button>
         </div>
         <pre class="cmd-code" id="cmd-pop-miner">vrnm miner --cores 1 --node "$VRNM_NODE"</pre>
       </div>
@@ -1029,7 +1029,7 @@ pub const VERNAM_EXPLORER_HTML: &str = r##"<!DOCTYPE html>
         <div><label for="f-exp">Express Amt</label><input id="f-exp" type="number" value="1000" min="0"></div>
         <div><label for="f-sh">Shielded Amt</label><input id="f-sh" type="number" value="500" min="0" max="65535"></div>
       </div>
-      <button class="btn-emerald" onclick="doFaucet()">Mint / Drip Testnet VRNM</button>
+      <button class="btn-emerald" id="btn-faucet">Mint / Drip Testnet VRNM</button>
       <div class="out-box" id="f-out">Ready.</div>
     </div>
 
@@ -1041,7 +1041,7 @@ pub const VERNAM_EXPLORER_HTML: &str = r##"<!DOCTYPE html>
         <div><label for="e-to">Recipient ID</label><input id="e-to" type="number" value="2" min="0" max="63"></div>
         <div><label for="e-amt">Amount</label><input id="e-amt" type="number" value="50" min="1"></div>
       </div>
-      <button class="btn-cyan" onclick="doExpress()">Sign &amp; Send Express BFT Tx</button>
+      <button class="btn-cyan" id="btn-express">Sign &amp; Send Express BFT Tx</button>
       <div class="out-box" id="e-out">Requires a registered session CW-MAC key for Sender ID.</div>
     </div>
 
@@ -1053,10 +1053,10 @@ pub const VERNAM_EXPLORER_HTML: &str = r##"<!DOCTYPE html>
         <div><label for="s-amt">Amount (Hidden)</label><input id="s-amt" type="number" value="25" min="1" max="65535"></div>
       </div>
       <div class="row-2">
-        <div><label for="s-bkt">Recipient Bucket (0-3)</label><input id="s-bkt" type="number" value="0" min="0" max="3" oninput="updateShieldedHint()"></div>
-        <div><label for="s-slot">Recipient Slot (0-15)</label><input id="s-slot" type="number" value="2" min="0" max="15" oninput="updateShieldedHint()"></div>
+        <div><label for="s-bkt">Recipient Bucket (0-3)</label><input id="s-bkt" type="number" value="0" min="0" max="3"></div>
+        <div><label for="s-slot">Recipient Slot (0-15)</label><input id="s-slot" type="number" value="2" min="0" max="15"></div>
       </div>
-      <button class="btn-violet" onclick="doShielded()">Sign &amp; Send Blinded Shielded Tx</button>
+      <button class="btn-violet" id="btn-shielded">Sign &amp; Send Blinded Shielded Tx</button>
       <div class="out-box" id="s-out">Target Account #2 (Bucket 0, Slot 2) &mdash; requires registered CW-MAC key for Sender ID.</div>
     </div>
   </section>
@@ -1075,13 +1075,13 @@ pub const VERNAM_EXPLORER_HTML: &str = r##"<!DOCTYPE html>
       <div class="row-3" style="margin-top:12px;align-items:end;">
         <div>
           <label for="i-acct">Account ID (0-63)</label>
-          <input id="i-acct" type="number" value="1" min="0" max="63" onchange="loadBalance(true)">
+          <input id="i-acct" type="number" value="1" min="0" max="63">
         </div>
         <div>
-          <button class="btn-cyan" onclick="loadBalance(true)">Inspect Public Balance</button>
+          <button class="btn-cyan" id="btn-inspect-bal">Inspect Public Balance</button>
         </div>
         <div>
-          <button class="btn-violet" id="btn-unlock-bal" onclick="unlockPrivateBalance()">Unlock Private Balance (POST /balance/private)</button>
+          <button class="btn-violet" id="btn-unlock-bal">Unlock Private Balance (POST /balance/private)</button>
         </div>
       </div>
 
@@ -1132,7 +1132,7 @@ pub const VERNAM_EXPLORER_HTML: &str = r##"<!DOCTYPE html>
       <div class="cmd-block">
         <div class="cmd-head">
           <span class="cmd-label">1. Clone &amp; Build Offline (0 External Crates)</span>
-          <button class="copy-btn" onclick="copySnippet('cmd-install', this)">Copy</button>
+          <button class="copy-btn" data-copy-target="cmd-install">Copy</button>
         </div>
         <pre class="cmd-code" id="cmd-install">Loading...</pre>
       </div>
@@ -1140,7 +1140,7 @@ pub const VERNAM_EXPLORER_HTML: &str = r##"<!DOCTYPE html>
       <div class="cmd-block">
         <div class="cmd-head">
           <span class="cmd-label">2. Create Wallet &amp; Claim Faucet</span>
-          <button class="copy-btn" onclick="copySnippet('cmd-wallet', this)">Copy</button>
+          <button class="copy-btn" data-copy-target="cmd-wallet">Copy</button>
         </div>
         <pre class="cmd-code" id="cmd-wallet">Loading...</pre>
       </div>
@@ -1148,7 +1148,7 @@ pub const VERNAM_EXPLORER_HTML: &str = r##"<!DOCTYPE html>
       <div class="cmd-block">
         <div class="cmd-head">
           <span class="cmd-label">3. Run CW-MAC Signed Shielded IT-MPC Transfer</span>
-          <button class="copy-btn" onclick="copySnippet('cmd-shielded', this)">Copy</button>
+          <button class="copy-btn" data-copy-target="cmd-shielded">Copy</button>
         </div>
         <pre class="cmd-code" id="cmd-shielded">Loading...</pre>
       </div>
@@ -1156,7 +1156,7 @@ pub const VERNAM_EXPLORER_HTML: &str = r##"<!DOCTYPE html>
       <div class="cmd-block">
         <div class="cmd-head">
           <span class="cmd-label">4. Join P2P Mesh or Run Interactive PoP Miner</span>
-          <button class="copy-btn" onclick="copySnippet('cmd-node', this)">Copy</button>
+          <button class="copy-btn" data-copy-target="cmd-node">Copy</button>
         </div>
         <pre class="cmd-code" id="cmd-node">Loading...</pre>
       </div>
@@ -1785,6 +1785,31 @@ async function tick() {
   await Promise.all([refreshPeers(), loadBalance()]);
 }
 
+function bindExplorerEvents() {
+  const on = (id, ev, fn) => {
+    const el = document.getElementById(id);
+    if (el) el.addEventListener(ev, fn);
+  };
+  on('reg-acct', 'change', () => updateSessionKeySummary());
+  on('btn-reg-keys', 'click', () => registerAccountAuthKeys());
+  on('btn-clear-keys', 'click', () => clearSessionAuthKeys());
+  on('btn-faucet', 'click', () => doFaucet());
+  on('btn-express', 'click', () => doExpress());
+  on('s-bkt', 'input', () => updateShieldedHint());
+  on('s-slot', 'input', () => updateShieldedHint());
+  on('btn-shielded', 'click', () => doShielded());
+  on('i-acct', 'change', () => loadBalance(true));
+  on('btn-inspect-bal', 'click', () => loadBalance(true));
+  on('btn-unlock-bal', 'click', () => unlockPrivateBalance());
+  document.querySelectorAll('.copy-btn[data-copy-target]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const targetId = btn.getAttribute('data-copy-target');
+      if (targetId) copySnippet(targetId, btn);
+    });
+  });
+}
+
+bindExplorerEvents();
 initQuickConnect();
 updateSessionKeySummary();
 tick();

@@ -671,10 +671,39 @@ fn resolve_validator_chain_id() -> Result<u64, String> {
     Ok(crate::address::Network::Testnet.chain_id())
 }
 
+/// Parse optional `VRNM_COMMITTEE_PUBKEYS` (comma-separated 64-hex 32-byte `PqSignerKey`
+/// public keys) for hardened Ring 2 `DurableKernel` committee verification (`C-4`).
+fn parse_committee_pubkeys_env() -> Result<Option<Vec<[u8; 32]>>, String> {
+    let Ok(raw) = std::env::var("VRNM_COMMITTEE_PUBKEYS") else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let mut keys = Vec::new();
+    for part in trimmed.split(',') {
+        let hex = part.trim().strip_prefix("0x").unwrap_or(part.trim());
+        if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!(
+                "C-4: malformed 64-hex committee pubkey entry in VRNM_COMMITTEE_PUBKEYS: '{part}'"
+            ));
+        }
+        let mut arr = [0u8; 32];
+        for i in 0..32 {
+            arr[i] = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16)
+                .map_err(|_| "C-4: invalid hex byte in VRNM_COMMITTEE_PUBKEYS".to_string())?;
+        }
+        keys.push(arr);
+    }
+    Ok(Some(keys))
+}
+
 fn init_validator_durable_kernel(
     validator_id: u32,
     explicit_dir: Option<&Path>,
     chain_id: u64,
+    committee_pubkeys: Option<Vec<[u8; 32]>>,
 ) -> Result<(crate::storage::LiveDurableKernelGuard, Option<PathBuf>), String> {
     let (base_dir, ephemeral_dir) = if let Some(d) = explicit_dir {
         (d.to_path_buf(), None)
@@ -694,13 +723,37 @@ fn init_validator_durable_kernel(
         ));
         (p.clone(), Some(p))
     };
-    // CRIT-02: Never use hardcoded public `VALDAEMN` seed! Generate/load a persistent OS-random
-    // `0600` keyfile (`kernel_manifest.key`) inside `base_dir`.
-    let guard = crate::storage::LiveDurableKernelGuard::open_or_genesis_local_devnet(
-        &base_dir,
-        chain_id,
-        &[],
-    )?;
+
+    // C-4: Whenever canonical committee public keys are supplied (or under `--features mainnet`),
+    // strictly open `DurableKernel` in `HardenedCommittee` mode (NEVER `LocalSingleNodeTestnet`).
+    let effective_committee = match committee_pubkeys {
+        Some(keys) => Some(keys),
+        None => parse_committee_pubkeys_env()?,
+    };
+    let guard = if let Some(ckeys) = effective_committee {
+        let mut seed = crate::storage::load_or_create_node_kernel_seed(&base_dir)?;
+        let res = crate::storage::LiveDurableKernelGuard::open_or_genesis_hardened(
+            &base_dir,
+            chain_id,
+            seed,
+            ckeys,
+            &[],
+        );
+        crate::field::zeroize_slice(&mut seed);
+        res?
+    } else if cfg!(feature = "mainnet") {
+        return Err(
+            "C-4: --features mainnet forbids LocalSingleNodeTestnet DurableKernel; supply >= 4 distinct committee public keys via enable_hardened_durable_kernel or VRNM_COMMITTEE_PUBKEYS"
+                .to_string(),
+        );
+    } else {
+        // Explicit non-mainnet devnet/test opt-in backed by OS-random `0600` kernel_manifest.key.
+        crate::storage::LiveDurableKernelGuard::open_or_genesis_local_devnet(
+            &base_dir,
+            chain_id,
+            &[],
+        )?
+    };
     Ok((guard, ephemeral_dir))
 }
 
@@ -831,7 +884,14 @@ impl ValidatorDaemon {
             config.validator_id,
             None,
             chain_id,
+            None,
         )?;
+        let initially_frozen = dk.is_frozen();
+        if initially_frozen {
+            if let MpcBackend::Owned(ref mpc) = backend {
+                mpc.stop();
+            }
+        }
 
         Ok(Self {
             config,
@@ -844,7 +904,7 @@ impl ValidatorDaemon {
             http_server,
             durable_kernel: Some(dk),
             ephemeral_kernel_dir,
-            safety_frozen: false,
+            safety_frozen: initially_frozen,
             stopped: false,
         })
     }
@@ -981,7 +1041,12 @@ impl ValidatorDaemon {
             config.validator_id,
             None,
             chain_id,
+            None,
         )?;
+        let initially_frozen = dk.is_frozen();
+        if initially_frozen {
+            mpc.stop();
+        }
 
         Ok(Self {
             config,
@@ -994,7 +1059,7 @@ impl ValidatorDaemon {
             http_server,
             durable_kernel: Some(dk),
             ephemeral_kernel_dir,
-            safety_frozen: false,
+            safety_frozen: initially_frozen,
             stopped: false,
         })
     }
@@ -1042,7 +1107,9 @@ impl ValidatorDaemon {
             config.validator_id,
             None,
             chain_id,
+            None,
         )?;
+        let initially_frozen = dk.is_frozen();
 
         Ok(Self {
             config,
@@ -1055,7 +1122,7 @@ impl ValidatorDaemon {
             http_server,
             durable_kernel: Some(dk),
             ephemeral_kernel_dir,
-            safety_frozen: false,
+            safety_frozen: initially_frozen,
             stopped: false,
         })
     }
@@ -1185,7 +1252,10 @@ impl ValidatorDaemon {
     }
 
     /// Attach or re-open this validator daemon's Ring 2 sealed [`vernam_persist::DurableKernel`]
-    /// at an explicit persistent `data_dir` (`CRIT-01`).
+    /// at an explicit persistent `data_dir` (`CRIT-01`, `C-4`).
+    ///
+    /// Under `--features mainnet`, refuses `LocalSingleNodeTestnet` unless `VRNM_COMMITTEE_PUBKEYS`
+    /// is configured (prefer [`Self::enable_hardened_durable_kernel`] directly).
     pub fn enable_durable_kernel(
         &mut self,
         data_dir: impl AsRef<Path>,
@@ -1195,12 +1265,56 @@ impl ValidatorDaemon {
             self.config.validator_id,
             Some(data_dir.as_ref()),
             chain_id,
+            None,
         )?;
+        if dk.is_frozen() {
+            self.safety_frozen = true;
+            self.halt_live_mpc_backend();
+        }
         self.durable_kernel = Some(dk);
         if let Some(eph) = self.ephemeral_kernel_dir.take() {
             let _ = std::fs::remove_dir_all(eph);
         }
         Ok(())
+    }
+
+    /// Attach or re-open this validator daemon's Ring 2 sealed [`vernam_persist::DurableKernel`]
+    /// in strict [`crate::storage::LiveKernelConsensusMode::HardenedCommittee`] mode with explicit
+    /// canonical `PqSignerKey` committee public keys (`C-4`).
+    pub fn enable_hardened_durable_kernel(
+        &mut self,
+        data_dir: impl AsRef<Path>,
+        chain_id: u64,
+        committee_pubkeys: Vec<[u8; 32]>,
+    ) -> Result<(), String> {
+        let (dk, _) = init_validator_durable_kernel(
+            self.config.validator_id,
+            Some(data_dir.as_ref()),
+            chain_id,
+            Some(committee_pubkeys),
+        )?;
+        if dk.is_frozen() {
+            self.safety_frozen = true;
+            self.halt_live_mpc_backend();
+        }
+        self.durable_kernel = Some(dk);
+        if let Some(eph) = self.ephemeral_kernel_dir.take() {
+            let _ = std::fs::remove_dir_all(eph);
+        }
+        Ok(())
+    }
+
+    /// Satisfy the Ring 2 `HardenedCommittee` Boot Catch-Up Barrier on restart using real peer
+    /// `BootStatusAck`s (`C-4`).
+    pub fn complete_kernel_boot_sync(
+        &mut self,
+        peer_acks: &[vernam_primitives::proof_tokens::BootStatusAck],
+    ) -> Result<(), String> {
+        let dk = self
+            .durable_kernel
+            .as_mut()
+            .ok_or_else(|| "no DurableKernel attached to ValidatorDaemon".to_string())?;
+        dk.complete_boot_sync_with_peer_acks(peer_acks)
     }
 
     /// Borrow the authoritative Ring 2 [`vernam_persist::DurableKernel`] guard, if active.
@@ -1209,24 +1323,72 @@ impl ValidatorDaemon {
     }
 
     /// Returns `true` if either this daemon's latched safety freeze OR its Ring 2 `DurableKernel`
-    /// has entered Emergency Safety Freeze (`HIGH-09`).
+    /// has entered Emergency Safety Freeze (`HIGH-09`, `H-8`).
     pub fn is_safety_or_kernel_frozen(&self) -> bool {
         self.safety_frozen
             || self.durable_kernel.as_ref().is_some_and(|dk| dk.is_frozen())
     }
 
-    /// Latch Emergency Safety Freeze on this daemon (`HIGH-09`).
+    /// Immediately halt the live TCP `MpcValidatorDaemon` backend so direct TCP clients can NEVER
+    /// mutate shielded state or run PSS refreshes while frozen (`H-8`).
+    fn halt_live_mpc_backend(&mut self) {
+        match &mut self.backend {
+            MpcBackend::Owned(mpc) => mpc.stop(),
+            #[cfg(test)]
+            MpcBackend::Extended(ext) => ext.stop(),
+            MpcBackend::ClusterAttached { .. } => {}
+        }
+    }
+
+    /// Latch Emergency Safety Freeze in memory, durably persist it into Ring 2 `DurableKernel`
+    /// (`safety_freeze.latch`) so restarts remain frozen, and immediately halt the live TCP
+    /// `MpcValidatorDaemon` backend (`HIGH-09`, `H-8`).
     pub fn latch_safety_freeze(&mut self) {
         self.safety_frozen = true;
+        if let Some(ref mut dk) = self.durable_kernel {
+            let _ = dk.latch_safety_freeze("ValidatorDaemon Emergency Safety Freeze");
+        }
+        self.halt_live_mpc_backend();
+    }
+
+    /// Commit a finalized block checkpoint into this daemon's Ring 2 `DurableKernel` using real
+    /// external committee quorum votes (`C-4`, `HIGH-09`). Works in `HardenedCommittee` and
+    /// `LocalSingleNodeTestnet` modes.
+    pub fn commit_block_to_kernel_with_votes(
+        &mut self,
+        view: u64,
+        circulating_supply: u64,
+        votes: &[vernam_primitives::proof_tokens::QuorumVoteInput],
+    ) -> Result<u64, String> {
+        if self.is_safety_or_kernel_frozen() {
+            return Err(
+                "HIGH-09: daemon safety freeze active; refusing DurableKernel commit".to_string(),
+            );
+        }
+        let epoch = self.epoch_clock.current_epoch();
+        if let Some(ref mut dk) = self.durable_kernel {
+            dk.commit_block_checkpoint_with_votes(view, epoch, circulating_supply, votes)
+        } else {
+            Ok(0)
+        }
     }
 
     /// Commit a finalized block checkpoint into this daemon's Ring 2 `DurableKernel`, enforcing
-    /// freeze, supply, conservation, and atomic `MANIFEST.current` durability (`CRIT-01`, `HIGH-09`).
+    /// freeze, supply, conservation, and atomic `MANIFEST.current` durability (`CRIT-01`, `HIGH-09`, `C-4`).
+    ///
+    /// Strictly forbidden under `--features mainnet` or `HardenedCommittee` mode: callers must use
+    /// [`Self::commit_block_to_kernel_with_votes`] with verified committee quorum votes.
     pub fn commit_block_to_kernel(
         &mut self,
         view: u64,
         circulating_supply: u64,
     ) -> Result<u64, String> {
+        if cfg!(feature = "mainnet") {
+            return Err(
+                "C-4: --features mainnet forbids local self-minted QCs; call commit_block_to_kernel_with_votes with real committee votes"
+                    .to_string(),
+            );
+        }
         if self.is_safety_or_kernel_frozen() {
             return Err(
                 "HIGH-09: daemon safety freeze active; refusing DurableKernel commit".to_string(),
@@ -1936,13 +2098,17 @@ impl ValidatorClusterOrchestrator {
                 .tokenomics
                 .slash_validator(vid, SlashingOffense::Equivocation);
         }
-        // HIGH-09: Propagate Emergency Safety Freeze onto every daemon so no daemon or
-        // DurableKernel commit can execute while frozen!
+        // HIGH-09 & H-8: Propagate Emergency Safety Freeze onto every daemon (persisting
+        // `safety_freeze.latch` inside each daemon's Ring 2 DurableKernel) AND halt every live TCP
+        // `MpcValidatorDaemon` socket in the cluster so no client can mutate shielded state!
         if matches!(action, FraudAction::SlashAndSafetyFreeze { .. })
             || self.finality_guard.is_safety_frozen()
         {
             for d in &mut self.daemons {
                 d.latch_safety_freeze();
+            }
+            if let Some(ref cluster) = self.mpc_cluster {
+                cluster.stop_all();
             }
         }
         Ok(action)
@@ -2797,6 +2963,25 @@ pub fn run_standalone_daemon_cli_with_options(
     max_epochs: Option<u64>,
     dev_simulate: bool,
 ) -> Result<(), String> {
+    // M-5: Strictly forbid synthetic dev simulation under `--features mainnet` and whenever a
+    // persistent `VRNM_VALIDATOR_DATA_DIR` is configured so simulated epochs can NEVER corrupt
+    // or diverge persistent mainnet/operator kernel state!
+    if dev_simulate && cfg!(feature = "mainnet") {
+        return Err(
+            "M-5: VRNM_DEV_SIMULATE / dev_simulate=true is strictly forbidden under --features mainnet"
+                .to_string(),
+        );
+    }
+    if dev_simulate
+        && std::env::var("VRNM_VALIDATOR_DATA_DIR")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+    {
+        return Err(
+            "M-5: refusing dev_simulate=true with persistent VRNM_VALIDATOR_DATA_DIR configured"
+                .to_string(),
+        );
+    }
     config.validate()?;
     if config.committee_size != DIST_NUM_VALIDATORS {
         return Err(format!(
@@ -2884,8 +3069,7 @@ pub fn run_standalone_daemon_cli_with_options(
                     .epoch_clock
                     .complete_pss_refresh()
                     .map_err(|e| format!("standalone pss transition failed: {e}"))?;
-                // CRIT-01: Commit settled epoch checkpoint into Ring 2 DurableKernel on disk!
-                daemon.commit_block_to_kernel(0, 0)?;
+                // M-5: Do NOT commit synthetic unaudited simulated epochs to persistent DurableKernel!
 
                 daemon.update_metrics(|m| {
                     m.current_epoch = ep;
@@ -3665,5 +3849,101 @@ mod tests {
             "HIGH-09: freeze must propagate to every ValidatorDaemon"
         );
         cluster.shutdown();
+    }
+
+    #[test]
+    fn test_r10_c4_h8_hardened_committee_and_persisted_freeze() {
+        use vernam_primitives::domains::{DomainTag, ReplayContext};
+        use vernam_primitives::proof_tokens::{PqSignerKey, QuorumVoteInput};
+
+        let dir = std::env::temp_dir().join(format!(
+            "vernam_r10_c4_h8_{}_{}",
+            std::process::id(),
+            crate::field::random_field_elem() as u64
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut csigners = vec![
+            PqSignerKey::from_seed([0xA1u8; 32], 4).unwrap(),
+            PqSignerKey::from_seed([0xA2u8; 32], 4).unwrap(),
+            PqSignerKey::from_seed([0xA3u8; 32], 4).unwrap(),
+            PqSignerKey::from_seed([0xA4u8; 32], 4).unwrap(),
+        ];
+        csigners.sort_by_key(PqSignerKey::public_key);
+        let ckeys: Vec<[u8; 32]> = csigners.iter().map(PqSignerKey::public_key).collect();
+
+        // C-4: ValidatorDaemon attaches HardenedCommittee DurableKernel, rejects local self-minting,
+        // and commits cleanly with real committee QuorumVoteInputs!
+        {
+            let mut d = ValidatorDaemon::start(ValidatorDaemonConfig {
+                validator_id: 0,
+                committee_size: 4,
+                mpc_bind_addr: "127.0.0.1:0".into(),
+                http_bind_addr: None,
+                peer_mpc_addrs: Vec::new(),
+                num_buckets: 2,
+                epoch_block_interval: 10,
+            })
+            .unwrap();
+            d.enable_hardened_durable_kernel(&dir, 2, ckeys.clone())
+                .unwrap();
+            assert_eq!(
+                d.durable_kernel().unwrap().consensus_mode(),
+                crate::storage::LiveKernelConsensusMode::HardenedCommittee
+            );
+            assert!(
+                d.commit_block_to_kernel(0, 0).is_err(),
+                "C-4: HardenedCommittee daemon must reject local self-minted QCs"
+            );
+            let (digest, new_h) = d
+                .durable_kernel
+                .as_mut()
+                .unwrap()
+                .preview_wave_header_hash(&[], &[], None, 1)
+                .unwrap();
+            let croot = d.durable_kernel().unwrap().committee_root();
+            let qc_ctx = ReplayContext::new(2, 0, 0, 0, DomainTag::BftHeaderFinality);
+            let votes: Vec<QuorumVoteInput> = (0..3u64)
+                .map(|vid| QuorumVoteInput {
+                    validator_id: vid,
+                    signature: csigners[vid as usize]
+                        .sign_qc_vote(1, &qc_ctx, new_h, 1, &digest, &croot)
+                        .unwrap(),
+                })
+                .collect();
+            let committed_h = d.commit_block_to_kernel_with_votes(1, 0, &votes).unwrap();
+            assert_eq!(committed_h, 1);
+
+            // H-8: latch_safety_freeze persists safety_freeze.latch into DurableKernel!
+            d.latch_safety_freeze();
+            assert!(d.is_safety_or_kernel_frozen());
+            assert!(d.durable_kernel().unwrap().is_frozen());
+            d.shutdown();
+        }
+
+        // Reopen at same data_dir: MUST remain frozen AND boot sync MUST remain pending!
+        {
+            let mut d2 = ValidatorDaemon::start(ValidatorDaemonConfig {
+                validator_id: 0,
+                committee_size: 4,
+                mpc_bind_addr: "127.0.0.1:0".into(),
+                http_bind_addr: None,
+                peer_mpc_addrs: Vec::new(),
+                num_buckets: 2,
+                epoch_block_interval: 10,
+            })
+            .unwrap();
+            d2.enable_hardened_durable_kernel(&dir, 2, ckeys).unwrap();
+            assert!(
+                d2.is_safety_or_kernel_frozen(),
+                "H-8: Emergency Safety Freeze must survive ValidatorDaemon restart"
+            );
+            assert!(
+                d2.durable_kernel().unwrap().is_boot_sync_pending(),
+                "C-4: HardenedCommittee must leave boot sync pending on restart"
+            );
+            d2.shutdown();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
