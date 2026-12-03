@@ -2149,7 +2149,8 @@ impl InvalidStateFraudProof {
                     chain_id,
                     self.offending_header.height,
                     historical_committee.map(|c| (c, verifier)),
-                );
+                )
+                .with_shard_id(self.offending_header.shard_id);
                 crate::state_validity::verify_state_fraud_proof::<
                     crate::protocol_bridge::Sha3StateHash256,
                     _,
@@ -2207,7 +2208,7 @@ impl InvalidStateFraudProof {
                     })
                 });
                 let links_valid_pre_recovery_parent = recovery_anchor.is_some_and(|anchor| {
-                    self.offending_header.epoch < anchor.recovery_epoch
+                    self.offending_header.epoch <= anchor.recovery_epoch
                         && (ct_eq_32(
                             &self.offending_header.prev_header_hash,
                             &anchor.pre_recovery_parent_hash,
@@ -5571,9 +5572,11 @@ mod tests {
             assert!(!fg.slashed_equivocators().contains(&s));
         }
 
-        // C-01 Soundness: A post-recovery header (epoch 2) linking to old h1 instead of rec_cp IS caught!
+        // C-01 & R16-HIGH-02 Soundness: A post-recovery header at `epoch = 3 > recovery_epoch (2)`
+        // linking to old h1 instead of rec_cp IS caught (while `epoch <= recovery_epoch` linking
+        // to `pre_recovery_parent_hash` protects honest survivors who signed pre-recovery at E+1)!
         let mut post_bad_link = sample_header(2, h1.header_hash(), 0x88);
-        post_bad_link.epoch = 2;
+        post_bad_link.epoch = 3;
         post_bad_link.total_minted = 0;
         post_bad_link.total_burned = 0;
         post_bad_link.circulating_supply = 0;
@@ -6839,5 +6842,105 @@ mod tests {
             "R15-CRIT-04: same-epoch EquivocationProof straddling pre/post-recovery parent link MUST NOT slash survivor"
         );
         assert!(!fg_c4.slashed_equivocators().contains(&0));
+    }
+
+    #[test]
+    fn test_r16_high02_broken_chain_link_same_recovery_epoch_protects_honest_survivors() {
+        let mut reg = ValidatorAuthRegistry::new();
+        let mut keys = Vec::new();
+        for id in 0..6u64 {
+            let k = HashOtsValidatorKey::from_seed_with_height(id, [(id as u8) + 61; 32], 6);
+            reg.register_public_key(k.public_key());
+            keys.push(k);
+        }
+        let mut fg = FinalityGuard::new(4, 3).unwrap();
+        let c0: BTreeSet<ValidatorId> = [0, 1, 2, 3].into_iter().collect();
+        fg.set_active_committee(c0);
+
+        let mut h1 = sample_header(1, GENESIS_HEADER_HASH, 0x11);
+        h1.epoch = 1;
+        h1.total_minted = 0;
+        h1.total_burned = 0;
+        h1.circulating_supply = 0;
+        let qc1 = sign_header(&h1, VotePhase::Commit, &[&keys[0], &keys[1], &keys[2]]);
+        fg.check_and_lock_header(&h1, &qc1, &reg).unwrap();
+        let cp1 = SubjectiveCheckpoint {
+            height: 1,
+            header_hash: h1.header_hash(),
+            state_root: h1.state_root,
+            validator_set_root: h1.validator_set_root,
+        };
+        fg.pin_checkpoint(cp1.clone()).unwrap();
+
+        // Freeze fg via >= f+1 (2) equivocations from Byzantine validators {2, 3} before recovery.
+        for &evil in &[2u64, 3u64] {
+            let mut ha = sample_header(2, h1.header_hash(), 0xE1);
+            ha.epoch = 1;
+            let mut hb = sample_header(2, h1.header_hash(), 0xE2);
+            hb.epoch = 1;
+            let eq = EquivocationProof {
+                validator_id: evil,
+                height: 2,
+                view_a: 0,
+                view_b: 0,
+                phase: VotePhase::Commit,
+                phase_b: None,
+                sig_a: keys[evil as usize].sign_message(&ha.vote_sign_bytes(VotePhase::Commit)),
+                header_a: ha,
+                sig_b: keys[evil as usize].sign_message(&hb.vote_sign_bytes(VotePhase::Commit)),
+                header_b: hb,
+            };
+            fg.submit_fraud_proof(FraudProof::Equivocation(eq), &reg)
+                .unwrap();
+        }
+        assert!(fg.is_safety_frozen());
+
+        // Honest survivors {0, 1} legitimately signed pre-recovery block at (height=2, epoch=2)
+        // linking to h1.header_hash() BEFORE Glass-Break recovered at checkpoint h1 with recovery_epoch=2!
+        let mut pre_h2_ep2 = sample_header(2, h1.header_hash(), 0x22);
+        pre_h2_ep2.epoch = 2;
+        pre_h2_ep2.total_minted = 0;
+        pre_h2_ep2.total_burned = 0;
+        pre_h2_ep2.circulating_supply = 0;
+        let qc_pre_ep2 = sign_header(&pre_h2_ep2, VotePhase::Commit, &[&keys[0], &keys[1]]);
+
+        let c_new = vec![0, 1, 4, 5];
+        let plan = crate::glass_break::RecoveryCommitteePlan {
+            shard_id: 0,
+            compromised_epoch: 1,
+            recovery_epoch: 2,
+            last_safe_checkpoint: cp1,
+            slashed_offenders: vec![2, 3],
+            reconstituted_committee: c_new.clone(),
+            recovery_seed: [0x55; 32],
+            fraud_bundle_root: [0x77; 32],
+        };
+        let mut rec_hdr = plan.build_genesis_header();
+        let rmsg = rec_hdr.sign_bytes();
+        for &vid in &c_new {
+            rec_hdr
+                .signatures
+                .push(keys[vid as usize].sign_message(&rmsg));
+        }
+        fg.pin_recovery_plan(&plan);
+        fg.apply_glass_break_recovery(&rec_hdr, &reg, &c_new)
+            .unwrap();
+
+        let attack_high02 = InvalidStateFraudProof {
+            parent_header: h1,
+            offending_header: pre_h2_ep2,
+            offending_qc: qc_pre_ep2,
+            violation: StateViolationKind::BrokenChainLink,
+            details: "R16-HIGH-02 false BrokenChainLink at epoch == recovery_epoch".into(),
+            witness_bytes: Vec::new(),
+        };
+        assert!(
+            fg.submit_fraud_proof(FraudProof::InvalidState(attack_high02), &reg)
+                .is_err(),
+            "R16-HIGH-02: pre-recovery (H+1, epoch == recovery_epoch) linking to pre_recovery_parent_hash MUST NOT falsely slash honest survivors!"
+        );
+        assert!(!fg.is_safety_frozen());
+        assert!(!fg.slashed_equivocators().contains(&0));
+        assert!(!fg.slashed_equivocators().contains(&1));
     }
 }

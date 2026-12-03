@@ -389,14 +389,15 @@ impl ValidatedTx {
         out
     }
 
-    /// 32-byte domain-separated commitment to `self.auth_payload` (`H-15`, `R15-HIGH-02`).
+    /// 32-byte domain-separated commitment to `self.auth_payload` (`H-15`, `R15-HIGH-02`, `R16-CRIT-02`).
     ///
-    /// For canonical Merkle-committed `VSW3` `ShieldWithdraw` payloads (full Mode `0x00` OR compact
-    /// `O(log N)` fraud witness Modes `0x01`/`0x02`), hashes the immutable `VSW3` header bytes so
-    /// shrunk 1-of-N fraud witnesses share the EXACT same `ValidatedTx::leaf_hash` as full block txs!
+    /// Only full Mode `0x00` canonical `VSW3` `ShieldWithdraw` payloads hash under
+    /// `VRNM-VSW3-AUTH`. Compact Mode `0x01`/`0x02` fraud witnesses are bound strictly to their
+    /// raw payload bytes under `VRNM-TX-AUTH` so a zero-signature Mode `0x02` payload placed in a
+    /// block can never impersonate a Mode `0x00` commitment.
     pub fn auth_payload_hash<H: StateHash256>(&self) -> [u8; 32] {
         if self.kind == TxKind::ShieldWithdraw
-            && let Some((hdr, _, _)) = parse_vsw3_canonical_header(&self.auth_payload)
+            && let Some((hdr, _, 0)) = parse_vsw3_canonical_header(&self.auth_payload)
         {
             return H::hash(b"VRNM-VSW3-AUTH", hdr);
         }
@@ -404,10 +405,10 @@ impl ValidatedTx {
     }
 
     /// Convert to fixed 125-byte [`CompactTxSummary`] sharing the exact same `leaf_hash`
-    /// (`H-15`, `C-04`, `R15-HIGH-02`).
+    /// (`H-15`, `C-04`, `R15-HIGH-02`, `R16-CRIT-02`).
     pub fn to_compact_summary<H: StateHash256>(&self) -> CompactTxSummary {
         let (auth_payload_hash, auth_payload_len) = if self.kind == TxKind::ShieldWithdraw
-            && let Some((hdr, full_len, _)) = parse_vsw3_canonical_header(&self.auth_payload)
+            && let Some((hdr, full_len, 0)) = parse_vsw3_canonical_header(&self.auth_payload)
         {
             (H::hash(b"VRNM-VSW3-AUTH", hdr), full_len | VSW3_LEN_FLAG)
         } else {
@@ -426,6 +427,32 @@ impl ValidatedTx {
             auth_payload_hash,
             auth_payload_len,
         }
+    }
+
+    /// Compute the Mode `0x00` `VSW3` leaf hash corresponding to a compact `O(log N)` fraud
+    /// witness (`Mode 0x01` or `Mode 0x02`) shrunk from an on-chain Mode `0x00` `ShieldWithdraw`
+    /// transaction (`R16-CRIT-02`). Returns `None` for non-`ShieldWithdraw` or non-compact payloads.
+    pub fn vsw3_compact_witness_leaf_hash<H: StateHash256>(&self) -> Option<[u8; 32]> {
+        if self.kind != TxKind::ShieldWithdraw {
+            return None;
+        }
+        let (hdr, full_len, mode) = parse_vsw3_canonical_header(&self.auth_payload)?;
+        if mode != 1 && mode != 2 {
+            return None;
+        }
+        Some(
+            CompactTxSummary {
+                kind: self.kind,
+                sender_addr: self.sender_addr,
+                recipient_addr: self.recipient_addr,
+                amount: self.amount,
+                fee_burn: self.fee_burn,
+                ots_leaf_index: self.ots_leaf_index,
+                auth_payload_hash: H::hash(b"VRNM-VSW3-AUTH", hdr),
+                auth_payload_len: full_len | VSW3_LEN_FLAG,
+            }
+            .leaf_hash::<H>(),
+        )
     }
 
     /// Hash of this transaction as a Merkle leaf (commits to both body fields and `auth_payload`).
@@ -4090,26 +4117,50 @@ pub fn verify_state_fraud_proof_with_epoch_minted<H: StateHash256, V: TxAuthVeri
                 .tx_witness
                 .as_ref()
                 .ok_or(FraudProofVerifyError::MissingWitness)?;
-            if tx_w.leaf_index != proof.tx_index as u64
-                || tx_w.leaf_hash != tx.leaf_hash::<H>()
-                || !verify_merkle_witness::<H>(tx_w, &proof.bad_header.tx_root)
+            if tx_w.leaf_index != proof.tx_index as u64 {
+                return Err(FraudProofVerifyError::InvalidMerkleWitness);
+            }
+            // R16-CRIT-02: Separate raw block transactions (`tx_w.leaf_hash == tx.leaf_hash()`)
+            // from compact O(log N) VSW3 fraud witnesses shrunk from an on-chain Mode 0x00 VSW3
+            // payload (`tx_w.leaf_hash == tx.vsw3_compact_witness_leaf_hash()`). A Mode 0x01/0x02
+            // payload placed directly into a block hashes under raw `VRNM-TX-AUTH`, so
+            // `is_shrunk_vsw3_witness` is `false` and `verify_shield_withdraw_auth_at_epoch`
+            // strictly rejects it (proving fraud).
+            let is_shrunk_vsw3_witness = if tx_w.leaf_hash == tx.leaf_hash::<H>() {
+                false
+            } else if tx
+                .vsw3_compact_witness_leaf_hash::<H>()
+                .is_some_and(|h| h == tx_w.leaf_hash)
             {
+                true
+            } else {
+                return Err(FraudProofVerifyError::InvalidMerkleWitness);
+            };
+            if !verify_merkle_witness::<H>(tx_w, &proof.bad_header.tx_root) {
                 return Err(FraudProofVerifyError::InvalidMerkleWitness);
             }
             if tx.kind == TxKind::MintSubsidy {
                 return Err(FraudProofVerifyError::ProofDoesNotDemonstrateFraud);
             }
-            // C-09, R15-HIGH-02 & R15-MED-02: For ShieldWithdraw, ALWAYS verify the publicly-verifiable
-            // VSW3/VSW2 committee withdrawal certificate at `(height, epoch)` (including O(log N)
-            // Mode 0x01/0x02 witnesses) BEFORE checking `verify_tx_auth_for_fraud_proof` so an
-            // `AuthTier::ItUss` wrapper can NEVER short-circuit and immunize a missing/forged
-            // committee withdrawal quorum against stateless 1-of-N fraud proofs!
+            // C-09, R15-HIGH-02, R15-MED-02 & R16-CRIT-02: For ShieldWithdraw, ALWAYS verify the
+            // publicly-verifiable VSW3/VSW2 committee withdrawal certificate at `(height, epoch)`
+            // BEFORE checking `verify_tx_auth_for_fraud_proof` so an `AuthTier::ItUss` wrapper can
+            // NEVER short-circuit and immunize a missing/forged committee withdrawal quorum!
             let shield_withdraw_local_missing = if tx.kind == TxKind::ShieldWithdraw {
-                match verifier.verify_shield_withdraw_auth_for_fraud_proof(
-                    tx,
-                    proof.bad_header.height,
-                    proof.bad_header.epoch,
-                ) {
+                let sw_res = if is_shrunk_vsw3_witness {
+                    verifier.verify_shield_withdraw_auth_for_fraud_proof(
+                        tx,
+                        proof.bad_header.height,
+                        proof.bad_header.epoch,
+                    )
+                } else {
+                    verifier.verify_shield_withdraw_auth_at_epoch(
+                        tx,
+                        proof.bad_header.height,
+                        proof.bad_header.epoch,
+                    )
+                };
+                match sw_res {
                     Ok(()) => false,
                     Err(e) if e.is_non_slashable_local_state() => true,
                     Err(_) => return Ok(()),

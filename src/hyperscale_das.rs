@@ -3316,12 +3316,57 @@ impl InboundClaimSumNode {
     }
 }
 
-/// Domain-separated hash of inbound-claim leaf `(leaf_index, amount)`.
-pub fn hash_inbound_sum_leaf(leaf_index: u32, amount: u128) -> [u8; 32] {
+/// Canonical source-bound inbound teleport claim leaf committed in a destination shard's
+/// `inbound_claims_root` Merkle Sum Tree (`R16-HIGH-11`).
+///
+/// Binds `(src_shard_id, src_checkpoint_seq, outbox_index, amount)` cryptographically into every
+/// inbound claim leaf so a malicious destination shard cannot fabricate unbacked `cum_in` leaves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InboundClaimLeaf {
+    pub src_shard_id: u16,
+    pub src_checkpoint_seq: u64,
+    pub outbox_index: u64,
+    pub amount: u128,
+}
+
+impl InboundClaimLeaf {
+    pub const WIRE_LEN: usize = 2 + 8 + 8 + 16; // 34 bytes
+
+    pub fn to_bytes(&self) -> [u8; Self::WIRE_LEN] {
+        let mut out = [0u8; Self::WIRE_LEN];
+        out[0..2].copy_from_slice(&self.src_shard_id.to_le_bytes());
+        out[2..10].copy_from_slice(&self.src_checkpoint_seq.to_le_bytes());
+        out[10..18].copy_from_slice(&self.outbox_index.to_le_bytes());
+        out[18..34].copy_from_slice(&self.amount.to_le_bytes());
+        out
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Result<Self, HyperscaleDasError> {
+        if b.len() != Self::WIRE_LEN {
+            return Err(HyperscaleDasError::WireLengthMismatch {
+                expected: Self::WIRE_LEN,
+                actual: b.len(),
+            });
+        }
+        Ok(Self {
+            src_shard_id: u16::from_le_bytes([b[0], b[1]]),
+            src_checkpoint_seq: u64::from_le_bytes(b[2..10].try_into().expect("8 bytes")),
+            outbox_index: u64::from_le_bytes(b[10..18].try_into().expect("8 bytes")),
+            amount: u128::from_le_bytes(b[18..34].try_into().expect("16 bytes")),
+        })
+    }
+}
+
+/// Domain-separated hash of source-bound inbound-claim leaf
+/// `(leaf_index, src_shard_id, src_checkpoint_seq, outbox_index, amount)` (`R16-HIGH-11`).
+pub fn hash_inbound_sum_leaf(leaf_index: u32, claim: &InboundClaimLeaf) -> [u8; 32] {
     let mut h = Sha3_256::new();
     h.update(INBOUND_SUM_LEAF_DOMAIN);
     h.update(&leaf_index.to_le_bytes());
-    h.update(&amount.to_le_bytes());
+    h.update(&claim.src_shard_id.to_le_bytes());
+    h.update(&claim.src_checkpoint_seq.to_le_bytes());
+    h.update(&claim.outbox_index.to_le_bytes());
+    h.update(&claim.amount.to_le_bytes());
     h.finalize()
 }
 
@@ -3358,18 +3403,18 @@ pub fn combine_inbound_sum_nodes(
     }
 }
 
-/// Build all levels of the canonical left-complete inbound-claims Merkle Sum Tree.
-pub fn build_inbound_sum_tree_levels(claim_amounts: &[u128]) -> Vec<Vec<InboundClaimSumNode>> {
-    if claim_amounts.is_empty() {
+/// Build all levels of the canonical left-complete source-bound inbound-claims Merkle Sum Tree (`R16-HIGH-11`).
+pub fn build_inbound_sum_tree_levels(claims: &[InboundClaimLeaf]) -> Vec<Vec<InboundClaimSumNode>> {
+    if claims.is_empty() {
         return Vec::new();
     }
     let mut levels: Vec<Vec<InboundClaimSumNode>> = Vec::new();
-    let leaves: Vec<InboundClaimSumNode> = claim_amounts
+    let leaves: Vec<InboundClaimSumNode> = claims
         .iter()
         .enumerate()
-        .map(|(i, &amt)| InboundClaimSumNode {
-            hash: hash_inbound_sum_leaf(i as u32, amt),
-            sum: amt,
+        .map(|(i, claim)| InboundClaimSumNode {
+            hash: hash_inbound_sum_leaf(i as u32, claim),
+            sum: claim.amount,
             count: 1,
             height: 0,
         })
@@ -3430,12 +3475,12 @@ pub fn walk_inbound_sum_path(
     (cur, overflowed)
 }
 
-/// Compute the canonical O(log N) Merkle Sum Tree root over `claim_amounts` (`C-03`).
-pub fn compute_inbound_claims_sum_root(claim_amounts: &[u128]) -> [u8; 32] {
-    if claim_amounts.is_empty() {
+/// Compute the canonical O(log N) Merkle Sum Tree root over source-bound `claims` (`C-03`, `R16-HIGH-11`).
+pub fn compute_inbound_claims_sum_root(claims: &[InboundClaimLeaf]) -> [u8; 32] {
+    if claims.is_empty() {
         return empty_inbound_claims_root();
     }
-    let levels = build_inbound_sum_tree_levels(claim_amounts);
+    let levels = build_inbound_sum_tree_levels(claims);
     let root = levels.last().expect("non-empty")[0];
     hash_inbound_sum_root(&root)
 }
@@ -3533,7 +3578,7 @@ pub fn merkle_path_padded(
     Ok(path)
 }
 
-fn hash_bitmap_word_leaf(word_idx: u64, word_value: u64) -> [u8; 32] {
+pub fn hash_bitmap_word_leaf(word_idx: u64, word_value: u64) -> [u8; 32] {
     let mut h = Sha3_256::new();
     h.update(BITMAP_WORD_LEAF_DOMAIN);
     h.update(&word_idx.to_le_bytes());
@@ -3541,7 +3586,7 @@ fn hash_bitmap_word_leaf(word_idx: u64, word_value: u64) -> [u8; 32] {
     h.finalize()
 }
 
-fn hash_bitmap_words_root(capacity_bits: u64, num_words: u64, tree_root: &[u8; 32]) -> [u8; 32] {
+pub fn hash_bitmap_words_root(capacity_bits: u64, num_words: u64, tree_root: &[u8; 32]) -> [u8; 32] {
     let mut h = Sha3_256::new();
     h.update(BITMAP_WORDS_ROOT_DOMAIN);
     h.update(&capacity_bits.to_le_bytes());
@@ -3683,17 +3728,25 @@ impl TeleportOutboxRecord {
         h.finalize()
     }
 
-    /// Compute the canonical `outbox_root` over a shard's ordered outbound teleport records.
-    pub fn compute_outbox_root(records: &[Self]) -> Result<[u8; 32], HyperscaleDasError> {
+    /// Compute the canonical `outbox_root` directly from `(outbox_len, optional_tree_root)` (`R16-HIGH-11`).
+    pub fn hash_outbox_root(outbox_len: u64, tree_root: Option<&[u8; 32]>) -> [u8; 32] {
         let mut h = Sha3_256::new();
         h.update(TELEPORT_OUTBOX_ROOT_DOMAIN);
-        h.update(&(records.len() as u64).to_le_bytes());
-        if !records.is_empty() {
-            let leaves: Vec<[u8; 32]> = records.iter().map(Self::hash_leaf).collect();
-            let tree_root = merkle_root_padded(&leaves)?;
-            h.update(&tree_root);
+        h.update(&outbox_len.to_le_bytes());
+        if let Some(root) = tree_root {
+            h.update(root);
         }
-        Ok(h.finalize())
+        h.finalize()
+    }
+
+    /// Compute the canonical `outbox_root` over a shard's ordered outbound teleport records.
+    pub fn compute_outbox_root(records: &[Self]) -> Result<[u8; 32], HyperscaleDasError> {
+        if records.is_empty() {
+            return Ok(Self::hash_outbox_root(0, None));
+        }
+        let leaves: Vec<[u8; 32]> = records.iter().map(Self::hash_leaf).collect();
+        let tree_root = merkle_root_padded(&leaves)?;
+        Ok(Self::hash_outbox_root(records.len() as u64, Some(&tree_root)))
     }
 }
 
@@ -3851,7 +3904,7 @@ impl SpentBitmapMapEntry {
     }
 }
 
-fn hash_spent_map_root(len: u64, tree_root: Option<&[u8; 32]>) -> [u8; 32] {
+pub fn hash_spent_map_root(len: u64, tree_root: Option<&[u8; 32]>) -> [u8; 32] {
     let mut h = Sha3_256::new();
     h.update(SPENT_MAP_ROOT_DOMAIN);
     h.update(&len.to_le_bytes());
@@ -3979,7 +4032,12 @@ impl DestinationNonClaimProof {
                 right_entry,
                 right_path,
             } => {
-                if self.spent_map_len < 2 || *left_index + 1 >= self.spent_map_len {
+                let Some(right_index) = left_index.checked_add(1) else {
+                    return Err(HyperscaleDasError::InvalidNonClaimProof(
+                        "KeyBetweenAdjacent index overflow",
+                    ));
+                };
+                if self.spent_map_len < 2 || right_index >= self.spent_map_len {
                     return Err(HyperscaleDasError::InvalidNonClaimProof(
                         "KeyBetweenAdjacent index out of bounds",
                     ));
@@ -4002,7 +4060,7 @@ impl DestinationNonClaimProof {
                 )?;
                 let root_right = fold_merkle_path_slice(
                     right_entry.hash_leaf(),
-                    (*left_index + 1) as usize,
+                    right_index as usize,
                     right_path,
                 )?;
                 if !ct_eq_32(&root_left, &root_right) {
@@ -4104,8 +4162,8 @@ pub struct ShardTurnstileState {
     /// Checkpoint-scoped refunded outbound outbox bitmaps keyed by `src_checkpoint_seq`.
     pub refunded_outbox_bitmaps: BTreeMap<u64, TeleportNullifierBitmap>,
     refunded_outbox_meta: BTreeMap<u64, (u64, u64)>,
-    /// Verified inbound teleport claim amounts accumulated in the current checkpoint (C-03).
-    pub inbound_claim_amounts_this_ckpt: Vec<u128>,
+    /// Verified source-bound inbound teleport claims accumulated in the current checkpoint (`C-03`, `R16-HIGH-11`).
+    pub inbound_claims_this_ckpt: Vec<InboundClaimLeaf>,
 }
 
 impl ShardTurnstileState {
@@ -4148,13 +4206,13 @@ impl ShardTurnstileState {
             spent_nullifiers_meta: BTreeMap::new(),
             refunded_outbox_bitmaps: BTreeMap::new(),
             refunded_outbox_meta: BTreeMap::new(),
-            inbound_claim_amounts_this_ckpt: Vec::new(),
+            inbound_claims_this_ckpt: Vec::new(),
         })
     }
 
-    /// Compute this shard's O(log N) Merkle Sum Tree root over `inbound_claim_amounts_this_ckpt` (`C-03`).
+    /// Compute this shard's O(log N) Merkle Sum Tree root over source-bound `inbound_claims_this_ckpt` (`C-03`, `R16-HIGH-11`).
     pub fn inbound_claims_root(&self) -> [u8; 32] {
-        compute_inbound_claims_sum_root(&self.inbound_claim_amounts_this_ckpt)
+        compute_inbound_claims_sum_root(&self.inbound_claims_this_ckpt)
     }
 
     /// Compute this shard's unified 4-component canonical `shard_state_root` (`C-03`).
@@ -4559,7 +4617,7 @@ impl ShardTurnstileState {
         self.staged_in_this_ckpt = 0;
         self.staged_refunded_this_ckpt = 0;
         self.per_account_out_this_ckpt.clear();
-        self.inbound_claim_amounts_this_ckpt.clear();
+        self.inbound_claims_this_ckpt.clear();
         let _ = self.refresh_spent_nullifiers_cache();
         Ok(())
     }
@@ -4756,7 +4814,12 @@ impl ShardTurnstileState {
             },
         );
         self.staged_in_this_ckpt = next_staged_in;
-        self.inbound_claim_amounts_this_ckpt.push(rec.amount);
+        self.inbound_claims_this_ckpt.push(InboundClaimLeaf {
+            src_shard_id: rec.src_shard_id,
+            src_checkpoint_seq: rec.src_checkpoint_seq.0,
+            outbox_index: rec.outbox_index,
+            amount: rec.amount,
+        });
         Ok(projected_cum_in)
     }
 
@@ -7944,6 +8007,71 @@ mod tests {
                 1_800,
             ),
             Err(HyperscaleDasError::NonMonotonicCounter(_))
+        ));
+    }
+
+    #[test]
+    fn test_r16_high11_and_low04_inbound_leaf_source_binding_and_u64_max_no_overflow() {
+        // 1. HIGH-11: Inbound claim leaves cryptographically bind (src_shard_id, src_checkpoint_seq, outbox_index, amount).
+        let c1 = InboundClaimLeaf {
+            src_shard_id: 1,
+            src_checkpoint_seq: 10,
+            outbox_index: 0,
+            amount: 500,
+        };
+        let c2 = InboundClaimLeaf {
+            src_shard_id: 2,
+            src_checkpoint_seq: 10,
+            outbox_index: 0,
+            amount: 500,
+        };
+        let c3 = InboundClaimLeaf {
+            src_shard_id: 1,
+            src_checkpoint_seq: 11,
+            outbox_index: 0,
+            amount: 500,
+        };
+        let c4 = InboundClaimLeaf {
+            src_shard_id: 1,
+            src_checkpoint_seq: 10,
+            outbox_index: 1,
+            amount: 500,
+        };
+        let h1 = hash_inbound_sum_leaf(0, &c1);
+        assert_ne!(h1, hash_inbound_sum_leaf(0, &c2));
+        assert_ne!(h1, hash_inbound_sum_leaf(0, &c3));
+        assert_ne!(h1, hash_inbound_sum_leaf(0, &c4));
+
+        // 2. LOW-04: KeyBetweenAdjacent with left_index == u64::MAX MUST return Err cleanly without panic or wrap!
+        let mut tree = FractalSumTree::new();
+        let ckpt = tree
+            .finalize_checkpoint(CheckpointSeq(1), 1_000, EmissionEpoch(0))
+            .unwrap();
+        let incl = tree.build_shard_inclusion_proof(0).unwrap();
+        let dummy_entry = SpentBitmapMapEntry {
+            src_shard_id: 1,
+            src_checkpoint_seq: 1,
+            capacity_bits: 64,
+            word_merkle_root: [0u8; 32],
+        };
+        let bad_nc = DestinationNonClaimProof {
+            dst_shard_id: 0,
+            spent_map_len: 2,
+            witness: DestinationNonClaimWitness::KeyBetweenAdjacent {
+                left_index: u64::MAX,
+                left_entry: dummy_entry,
+                left_path: vec![[0u8; 32]],
+                right_entry: dummy_entry,
+                right_path: vec![[0u8; 32]],
+            },
+            dst_accounts_root: [0u8; 32],
+            dst_outbox_root: [0u8; 32],
+            dst_inbound_claims_root: [0u8; 32],
+            dst_shard_inclusion_proof: incl,
+        };
+        assert!(matches!(
+            bad_nc.verify(0, 1, CheckpointSeq(1), 0, &ckpt, &ckpt.global_root),
+            Err(HyperscaleDasError::InvalidNonClaimProof(_))
         ));
     }
 }

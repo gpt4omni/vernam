@@ -1281,7 +1281,8 @@ impl UniversalFraudCert {
                         ctx.chain_id,
                         effective_sfp.offending_height,
                         historical_committee.map(|c| (c, verifier)),
-                    );
+                    )
+                    .with_shard_id(offending_header.shard_id);
                     crate::state_validity::verify_state_fraud_proof::<
                         crate::protocol_bridge::Sha3StateHash256,
                         _,
@@ -2068,8 +2069,10 @@ impl GlassBreakCoordinator {
 
     /// Record any observed pre-recovery consensus epoch (e.g. from `FinalityGuard::current_epoch`)
     /// so `propose_reconstitution` selects `recovery_epoch > max_observed_epoch` (`R15-CRIT-04`).
+    /// Bounded to `<= current_epoch + 1` and `< u64::MAX` (`R16-CRIT-04`).
     pub fn observe_epoch(&mut self, epoch: u64) {
-        if epoch > self.max_observed_epoch {
+        let max_allowed = self.current_epoch.saturating_add(1);
+        if epoch > self.max_observed_epoch && epoch <= max_allowed && epoch < u64::MAX {
             self.max_observed_epoch = epoch;
         }
     }
@@ -2160,6 +2163,15 @@ impl GlassBreakCoordinator {
                 "non-genesis recovery parent anchor requires pre_recovery_parent_header".into(),
             ));
         }
+        let pre_recovery_parent_hash = pre_recovery_parent_header
+            .as_ref()
+            .map(crate::safety_finality::BlockHeader::header_hash)
+            .or_else(|| {
+                (parent_checkpoint_height == 0).then(|| {
+                    self.genesis_hash
+                        .unwrap_or(crate::safety_finality::GENESIS_HEADER_HASH)
+                })
+            });
         self.recovery_parent_anchors.insert(
             recovery_header_hash,
             RecoveryParentAnchorEntry {
@@ -2167,7 +2179,7 @@ impl GlassBreakCoordinator {
                 parent_checkpoint_height,
                 recovery_epoch,
                 pre_recovery_parent_header,
-                pre_recovery_parent_hash: None,
+                pre_recovery_parent_hash,
             },
         );
         Ok(())
@@ -2341,6 +2353,20 @@ impl GlassBreakCoordinator {
                 cert.shard_id, self.shard_id
             )));
         }
+        // R16-CRIT-04: Strictly bound `cert.epoch` to `<= current_epoch + 1` and `< u64::MAX`
+        // BEFORE verification or state mutation so no validator or zero-bond outsider can jump
+        // `max_observed_epoch` ahead or brick recovery at `u64::MAX`!
+        let max_allowed_cert_epoch = self
+            .current_epoch
+            .checked_add(1)
+            .ok_or_else(|| GlassBreakError::InvalidProof("current_epoch overflow".into()))?;
+        if cert.epoch > max_allowed_cert_epoch || cert.epoch == u64::MAX {
+            return Err(GlassBreakError::InvalidProof(format!(
+                "R16-CRIT-04: cert.epoch {} exceeds allowed bound <= {}",
+                cert.epoch, max_allowed_cert_epoch
+            )));
+        }
+
         // MANDATORY full cryptographic & context-anchored verification BEFORE slashing or freezing (C-02, C-03, C-06, C-07, C-11, H-08, M-04, R15-CRIT-04, R15-HIGH-03, R15-HIGH-05)!
         let ctx = UniversalFraudVerifyContext {
             chain_id: self.chain_id,
@@ -2357,18 +2383,6 @@ impl GlassBreakCoordinator {
             recovery_boundaries: Some(&self.recovery_boundaries),
         };
         cert.verify_with_context(verifier, &ctx)?;
-        // R15-CRIT-04: Track the highest verified consensus fraud epoch so Glass-Break recovery
-        // selects `recovery_epoch > max_observed_epoch`, preventing recovery epoch collision!
-        if matches!(
-            cert.kind,
-            UniversalFraudKind::Equivocation
-                | UniversalFraudKind::StateFraud
-                | UniversalFraudKind::SpdzBlame
-                | UniversalFraudKind::ShardDeltaFraud
-        ) && cert.epoch > self.max_observed_epoch
-        {
-            self.max_observed_epoch = cert.epoch;
-        }
         // C-07: Deduplicate by canonical non-malleable offense identity key so mutating unchecked
         // fields or swapping headers can NEVER exhaust MAX_STORED_FRAUD_CERTS or split fraud_bundle_root.
         let offense_key = cert.canonical_offense_key();
@@ -2519,6 +2533,12 @@ impl GlassBreakCoordinator {
                 self.proven_offense_keys.insert(k);
             }
             if self.fraud_certs.len() < MAX_STORED_FRAUD_CERTS {
+                // R15-CRIT-04 & R16-CRIT-04: Only advance `max_observed_epoch` after passing ALL
+                // active-committee, capacity, and outsider no-op gates so zero-bond outsiders can
+                // never cause split-brain `recovery_epoch` divergence across partitions!
+                if cert.epoch > self.max_observed_epoch {
+                    self.max_observed_epoch = cert.epoch;
+                }
                 self.fraud_certs.insert(offense_key, cert);
             }
         } else if !slashed_vids.is_empty() || touches_reconstituting {
@@ -2760,7 +2780,10 @@ impl GlassBreakCoordinator {
         let recovery_epoch = compromised_epoch
             .max(self.max_observed_epoch)
             .max(max_fraud_epoch)
-            .saturating_add(1);
+            .checked_add(1)
+            .ok_or(GlassBreakError::InvalidTransition(
+                "R16-CRIT-04: recovery_epoch overflow",
+            ))?;
         let plan = RecoveryCommitteePlan {
             shard_id: self.shard_id,
             compromised_epoch,
@@ -5643,5 +5666,160 @@ mod tests {
             .ingest_fraud_cert(sf_cert, &auth, &mut tok_h5)
             .expect("R15-HIGH-05: GlassBreakCoordinator with cp0=genesis_hash MUST ingest height-1 StateFraud");
         assert!(froze_h5);
+    }
+
+    #[test]
+    fn test_r16_crit04_low02_epoch_bound_no_premature_mutation_and_u64_max_guard() {
+        let mut auth = ValidatorAuthRegistry::new();
+        let mut keys = BTreeMap::new();
+        for vid in 0..9u64 {
+            let k = HashOtsValidatorKey::from_seed_with_height(vid, [(vid as u8) + 41; 32], 6);
+            auth.register_public_key(k.public_key());
+            keys.insert(vid, k);
+        }
+        let cp0 = SubjectiveCheckpoint {
+            height: 0,
+            header_hash: GENESIS_HEADER_HASH,
+            state_root: [0x11; 32],
+            validator_set_root: [0x22; 32],
+        };
+        let mut coord_a = GlassBreakCoordinator::new(
+            0,
+            5,
+            vec![0, 1, 2, 3],
+            cp0.clone(),
+            QuorumDiversityPolicy::default(),
+        )
+        .unwrap();
+        let mut coord_b = GlassBreakCoordinator::new(
+            0,
+            5,
+            vec![0, 1, 2, 3],
+            cp0,
+            QuorumDiversityPolicy::default(),
+        )
+        .unwrap();
+        let mut tok_a = TokenomicsEngine::with_defaults();
+        let mut tok_b = TokenomicsEngine::with_defaults();
+        tok_a.mint_genesis_supply(500_000 * VERN_PER_VRNM).unwrap();
+        tok_b.mint_genesis_supply(500_000 * VERN_PER_VRNM).unwrap();
+        for vid in 0..8u64 {
+            tok_a.register_genesis_validator(vid).unwrap();
+            tok_b.register_genesis_validator(vid).unwrap();
+        }
+        // Outsider vid=8 has 0 bond (unregistered in tokenomics) and is NOT in active_committee!
+        let make_eq_cert = |vid: u64, ep: u64, tag: u8| -> UniversalFraudCert {
+            let ha = BlockHeader {
+                shard_id: 0,
+                height: 1,
+                epoch: ep,
+                view: 0,
+                proposer_id: vid,
+                prev_header_hash: GENESIS_HEADER_HASH,
+                tx_root: [tag; 32],
+                state_root: [0x11; 32],
+                validator_set_root: [0x22; 32],
+                nullifier_root: [0x33; 32],
+                total_minted: 0,
+                total_burned: 0,
+                circulating_supply: 0,
+                timestamp_secs: 1_100,
+            };
+            let mut hb = ha.clone();
+            hb.tx_root = [tag ^ 0xFF; 32];
+            let eq = EquivocationProof {
+                validator_id: vid,
+                height: 1,
+                view_a: 0,
+                view_b: 0,
+                phase: VotePhase::Commit,
+                phase_b: None,
+                sig_a: keys[&vid].sign_message(&ha.vote_sign_bytes(VotePhase::Commit)),
+                header_a: ha,
+                sig_b: keys[&vid].sign_message(&hb.vote_sign_bytes(VotePhase::Commit)),
+                header_b: hb,
+            };
+            UniversalFraudCert::from_verified_equivocation(0, &eq, &auth).unwrap()
+        };
+
+        // 1. CRIT-04: Far-future cert.epoch (current_epoch + 100) AND u64::MAX MUST be rejected!
+        assert!(
+            coord_a
+                .ingest_fraud_cert(make_eq_cert(8, 105, 0x10), &auth, &mut tok_a)
+                .is_err(),
+            "R16-CRIT-04: cert.epoch > current_epoch + 1 MUST be rejected"
+        );
+        assert!(
+            coord_a
+                .ingest_fraud_cert(make_eq_cert(8, u64::MAX, 0x20), &auth, &mut tok_a)
+                .is_err(),
+            "R16-CRIT-04: cert.epoch == u64::MAX MUST be rejected"
+        );
+        coord_a.observe_epoch(u64::MAX);
+
+        // 2. CRIT-04: Zero-bond outsider equivocating at epoch = current_epoch + 1 (6) ONLY on
+        //    Partition A hits the no-op gate and MUST NOT mutate max_observed_epoch!
+        let (slashed_out, frozen_out) = coord_a
+            .ingest_fraud_cert(make_eq_cert(8, 6, 0x30), &auth, &mut tok_a)
+            .unwrap();
+        assert_eq!(slashed_out, 0);
+        assert!(!frozen_out);
+
+        // Now active offenders {2, 3} equivocate at epoch 5 on BOTH Partition A and Partition B.
+        for offender in [2u64, 3u64] {
+            let c = make_eq_cert(offender, 5, 0x40 + offender as u8);
+            coord_a.ingest_fraud_cert(c.clone(), &auth, &mut tok_a).unwrap();
+            coord_b.ingest_fraud_cert(c, &auth, &mut tok_b).unwrap();
+        }
+        let prof = |i: usize| QuorumDiversityProfile {
+            os_family: (i % 4) as u8,
+            cpu_isa: (i % 4) as u8,
+            compiler_lineage: (i % 4) as u8,
+            asn: 65_200 + i as u32,
+            geo_cell_id: (300 + i) as u16,
+        };
+        let cands: Vec<RecoveryCandidate> = [0u64, 1, 4, 5, 6, 7]
+            .into_iter()
+            .map(|vid| RecoveryCandidate {
+                validator_id: vid,
+                was_honest_core_survivor: vid < 4,
+                verified_pop_epochs: 10,
+                diversity: prof(vid as usize),
+            })
+            .collect();
+        let plan_a = coord_a.propose_reconstitution(&cands, 4).unwrap();
+        let plan_b = coord_b.propose_reconstitution(&cands, 4).unwrap();
+        assert_eq!(
+            plan_a.recovery_epoch, 6,
+            "R16-CRIT-04: outsider no-op MUST NOT advance max_observed_epoch or split partitions!"
+        );
+        assert_eq!(plan_a.recovery_epoch, plan_b.recovery_epoch);
+
+        // 3. LOW-02: record_recovery_parent_anchor MUST populate pre_recovery_parent_hash!
+        let pre_h1 = BlockHeader {
+            shard_id: 0,
+            height: 1,
+            epoch: 5,
+            view: 0,
+            proposer_id: 0,
+            prev_header_hash: GENESIS_HEADER_HASH,
+            tx_root: [0x55; 32],
+            state_root: [0x66; 32],
+            validator_set_root: [0x22; 32],
+            nullifier_root: [0x77; 32],
+            total_minted: 0,
+            total_burned: 0,
+            circulating_supply: 0,
+            timestamp_secs: 1_200,
+        };
+        let rec_hash = [0x99; 32];
+        coord_a
+            .record_recovery_parent_anchor(rec_hash, 1, 6, Some(pre_h1.clone()))
+            .unwrap();
+        assert_eq!(
+            coord_a.recovery_parent_anchors()[&rec_hash].pre_recovery_parent_hash,
+            Some(pre_h1.header_hash()),
+            "R16-LOW-02: record_recovery_parent_anchor MUST populate pre_recovery_parent_hash"
+        );
     }
 }
