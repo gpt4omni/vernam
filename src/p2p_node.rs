@@ -9516,9 +9516,11 @@ mod tests {
 
     #[test]
     fn test_hardened_p2p_node_blocks_dev_faucet_and_enforces_ban_scoring_and_fraud_gossip() {
-        let op_keys: Vec<HashOtsPublicKey> = (0..4u64)
+        let evil_key = crate::safety_finality::HashOtsValidatorKey::from_seed(666, [0x66u8; 32]);
+        let mut op_keys: Vec<HashOtsPublicKey> = (0..4u64)
             .map(|vid| HashOtsValidatorKey::from_seed_with_height(vid, [0x90 + vid as u8; 32], 4).public_key())
             .collect();
+        op_keys.push(evil_key.public_key());
         let node = P2pNode::bind_hardened(
             P2pNodeConfig {
                 node_id: 77,
@@ -9543,12 +9545,9 @@ mod tests {
         //    cryptographically signed EquivocationProof ingests and bans ONLY a peer whose
         //    validator_id was cryptographically authenticated via handshake!
         let evil_peer = "198.51.100.42:8080";
-        let evil_key = crate::safety_finality::HashOtsValidatorKey::from_seed(666, [0x66u8; 32]);
         {
             let st_arc = node.state();
             let mut st = st_arc.lock().unwrap();
-            st.validator_auth_registry
-                .register_public_key(evil_key.public_key());
             st.upsert_peer(PeerInfo {
                 node_id: 666,
                 addr: evil_peer.to_string(),

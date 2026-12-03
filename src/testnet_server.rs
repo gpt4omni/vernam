@@ -7218,16 +7218,130 @@ impl TestnetServer {
                             "EMERGENCY SAFETY FREEZE active: refusing POST /tx/signed",
                         );
                     }
-                    // HIGH-08: Forbid unilateral single-node BFT-bypass settlement in hardened mode,
-                    // and require live BFT quorum (>= 3 online validators) in devnet/testnet mode!
+                    // HIGH-08: Forbid unilateral single-node BFT-bypass settlement in hardened mode!
+                    // Hardened `POST /tx/signed` requires a cryptographically verified `2f+1`
+                    // validator-signed `QuorumCertificate` in `bft_qc_hex` bound to `(raw, height, view)`,
+                    // while unilateral unsigned settlement remains strictly rejected with 403.
                     if guard.hardened_mode {
-                        return HttpResponse::err_json(
-                            403,
-                            "Forbidden",
-                            "HIGH-08: unilateral single-node POST /tx/signed settlement is forbidden in hardened mode without BFT quorum certification",
+                        let Some(qc_hex) = parse_json_str(&req.body, "bft_qc_hex") else {
+                            return HttpResponse::err_json(
+                                403,
+                                "Forbidden",
+                                "HIGH-08: unilateral single-node POST /tx/signed settlement is forbidden in hardened mode without BFT quorum certification (provide 2f+1 validator-signed 'bft_qc_hex')",
+                            );
+                        };
+                        let Some(qc_bytes) = decode_hex_bytes(&qc_hex) else {
+                            return HttpResponse::err_json(
+                                400,
+                                "Bad Request",
+                                "invalid hex field 'bft_qc_hex'",
+                            );
+                        };
+                        let Some(qc) = crate::safety_finality::QuorumCertificate::from_bytes(&qc_bytes) else {
+                            return HttpResponse::err_json(
+                                400,
+                                "Bad Request",
+                                "malformed bft_qc_hex QuorumCertificate",
+                            );
+                        };
+                        if qc.phase != crate::safety_finality::VotePhase::Commit {
+                            return HttpResponse::err_json(
+                                403,
+                                "Forbidden",
+                                "bft_qc_hex must carry VotePhase::Commit",
+                            );
+                        }
+                        let expected_height = guard.blocks_finalized.saturating_add(1);
+                        if qc.height != expected_height {
+                            return HttpResponse::err_json(
+                                403,
+                                "Forbidden",
+                                &format!(
+                                    "bft_qc_hex height mismatch: got {}, expected {}",
+                                    qc.height, expected_height
+                                ),
+                            );
+                        }
+                        let expected_tx_hash = domain_digest_256(
+                            b"VRNM_HARDENED_SIGNED_TX_QC_V1",
+                            &[&raw, &qc.height.to_le_bytes(), &qc.view.to_le_bytes()],
                         );
-                    }
-                    if guard.bft.online_ids().len() < 3 {
+                        if !crate::safety_finality::ct_eq_32(&qc.header_hash, &expected_tx_hash) {
+                            return HttpResponse::err_json(
+                                403,
+                                "Forbidden",
+                                "bft_qc_hex header_hash does not match canonical signed_tx_hex binding",
+                            );
+                        }
+                        let n_reg = guard.validator_auth_registry.ots_keys.len();
+                        if n_reg == 0 {
+                            return HttpResponse::err_json(
+                                503,
+                                "Service Unavailable",
+                                "hardened validator registry is empty; refusing bft_qc_hex",
+                            );
+                        }
+                        let quorum = if n_reg >= 4 {
+                            (2 * n_reg) / 3 + 1
+                        } else {
+                            n_reg
+                        };
+                        if qc.signatures.len() > n_reg {
+                            return HttpResponse::err_json(
+                                400,
+                                "Bad Request",
+                                "bft_qc_hex exceeds registered validator count",
+                            );
+                        }
+                        let vote_msg = domain_digest_256(
+                            b"VRNM_HARDENED_SIGNED_TX_VOTE_V1",
+                            &[&qc.height.to_le_bytes(), &qc.view.to_le_bytes(), &qc.header_hash],
+                        );
+                        let mut seen_signers = std::collections::BTreeSet::new();
+                        let slashed = guard.finality_guard.slashed_equivocators();
+                        for sig in &qc.signatures {
+                            if !seen_signers.insert(sig.validator_id) {
+                                return HttpResponse::err_json(
+                                    403,
+                                    "Forbidden",
+                                    "duplicate validator_id in bft_qc_hex",
+                                );
+                            }
+                            if slashed.contains(&sig.validator_id) {
+                                return HttpResponse::err_json(
+                                    403,
+                                    "Forbidden",
+                                    "slashed validator signature rejected in bft_qc_hex",
+                                );
+                            }
+                            if !crate::safety_finality::ConsensusAuthVerifier::verify_validator_vote_non_repudiable(
+                                &guard.validator_auth_registry,
+                                sig.validator_id,
+                                &vote_msg,
+                                sig,
+                            ) {
+                                return HttpResponse::err_json(
+                                    403,
+                                    "Forbidden",
+                                    &format!(
+                                        "invalid non-repudiable validator signature for validator {} in bft_qc_hex",
+                                        sig.validator_id
+                                    ),
+                                );
+                            }
+                        }
+                        if seen_signers.len() < quorum {
+                            return HttpResponse::err_json(
+                                403,
+                                "Forbidden",
+                                &format!(
+                                    "bft_qc_hex insufficient validator quorum: got {} < required {}",
+                                    seen_signers.len(),
+                                    quorum
+                                ),
+                            );
+                        }
+                    } else if guard.bft.online_ids().len() < 3 {
                         return HttpResponse::err_json(
                             503,
                             "Service Unavailable",
@@ -11906,6 +12020,146 @@ mod tests {
                 .spent_nullifiers
                 .contains_key(&victim_nullifier),
             "H-4: Path B nullifier must NEVER enter Path A spent_nullifiers namespace"
+        );
+    }
+
+    #[test]
+    fn test_v53_hardened_signed_tx_succeeds_with_real_bft_qc_and_rejects_unilateral() {
+        use crate::address::{Network, VernamAddress};
+        use crate::ots_sig::{OtsMerkleTree, OtsSecretSeed, SignedTx, TxAuthProof, TxDomain, UnsignedTx};
+        use crate::safety_finality::{HashOtsValidatorKey, QuorumCertificate, VotePhase};
+
+        let mut st = TestnetState::new(TestnetConfig {
+            bind_addr: "127.0.0.1:0".to_string(),
+            num_buckets: 2,
+            max_accounts: 32,
+            data_dir: None,
+        })
+        .unwrap();
+
+        // Install 4 explicit operator validator keys and fund sender BEFORE enabling hardened mode.
+        let vkeys: Vec<HashOtsValidatorKey> = (0..4u64)
+            .map(|vid| HashOtsValidatorKey::from_seed_with_height(vid, [0x40 + vid as u8; 32], 4))
+            .collect();
+        let pubkeys: Vec<_> = vkeys.iter().map(|k| k.public_key()).collect();
+        st.set_validator_pubkeys(pubkeys).unwrap();
+
+        let seed = OtsSecretSeed::from_master_seed(&[0x99u8; 32]);
+        let pub_seed = seed.derive_pub_seed();
+        let tree = OtsMerkleTree::from_seed(&seed, pub_seed, 4).expect("ots tree");
+        let sender_addr = tree.address();
+        let recip_addr = VernamAddress::from_bytes([0x22u8; 32]);
+        let sender_before = 500_000u64;
+        st.address_balances.insert(sender_addr, sender_before);
+        let recip_before = 0u64;
+
+        st.enable_hardened_mode().unwrap();
+        let expected_h = st.blocks_finalized + 1;
+        let state = Arc::new(Mutex::new(st));
+
+        let fee = crate::tokenomics::DEFAULT_EXPRESS_FEE;
+        let amount = 50_000u64;
+        let unsigned = UnsignedTx::express(
+            Network::Testnet,
+            sender_addr,
+            recip_addr,
+            amount,
+            fee,
+            0,
+            100,
+        );
+        let sign_bytes = unsigned.canonical_signing_bytes();
+        let sig = tree
+            .sign_leaf_raw(&seed, 0, TxDomain::Express, Network::Testnet.chain_id(), &sign_bytes)
+            .unwrap();
+        let signed = SignedTx {
+            tx: unsigned,
+            auth: TxAuthProof::OtsHash {
+                sender_pubkey: tree.public_key(),
+                sig,
+            },
+        };
+        let raw = signed.to_bytes();
+
+        // 1. Unilateral POST /tx/signed without bft_qc_hex MUST still fail with 403.
+        let r_no_qc = TestnetServer::route_request(
+            &state,
+            &HttpRequest::post_json(
+                "/tx/signed",
+                format!("{{\"signed_tx_hex\":\"{}\"}}", hex_encode(&raw)),
+            ),
+        );
+        assert_eq!(r_no_qc.status_code, 403);
+
+        // 2. Insufficient 2-of-4 QC MUST fail with 403.
+        let view = 0u64;
+        let tx_hash = domain_digest_256(
+            b"VRNM_HARDENED_SIGNED_TX_QC_V1",
+            &[&raw, &expected_h.to_le_bytes(), &view.to_le_bytes()],
+        );
+        let vote_msg = domain_digest_256(
+            b"VRNM_HARDENED_SIGNED_TX_VOTE_V1",
+            &[&expected_h.to_le_bytes(), &view.to_le_bytes(), &tx_hash],
+        );
+        let qc_2 = QuorumCertificate {
+            height: expected_h,
+            view,
+            header_hash: tx_hash,
+            phase: VotePhase::Commit,
+            signatures: vec![
+                vkeys[0].sign_message(&vote_msg),
+                vkeys[1].sign_message(&vote_msg),
+            ],
+        };
+        let r_qc2 = TestnetServer::route_request(
+            &state,
+            &HttpRequest::post_json(
+                "/tx/signed",
+                format!(
+                    "{{\"signed_tx_hex\":\"{}\",\"bft_qc_hex\":\"{}\"}}",
+                    hex_encode(&raw),
+                    hex_encode(&qc_2.to_bytes())
+                ),
+            ),
+        );
+        assert_eq!(r_qc2.status_code, 403, "2-of-4 QC must fail: {}", r_qc2.body);
+
+        // 3. Real 3-of-4 validator-signed QuorumCertificate MUST settle cleanly in hardened mode!
+        let qc_3 = QuorumCertificate {
+            height: expected_h,
+            view,
+            header_hash: tx_hash,
+            phase: VotePhase::Commit,
+            signatures: vec![
+                vkeys[0].sign_message(&vote_msg),
+                vkeys[1].sign_message(&vote_msg),
+                vkeys[2].sign_message(&vote_msg),
+            ],
+        };
+        let r_qc3 = TestnetServer::route_request(
+            &state,
+            &HttpRequest::post_json(
+                "/tx/signed",
+                format!(
+                    "{{\"signed_tx_hex\":\"{}\",\"bft_qc_hex\":\"{}\"}}",
+                    hex_encode(&raw),
+                    hex_encode(&qc_3.to_bytes())
+                ),
+            ),
+        );
+        assert_eq!(
+            r_qc3.status_code, 200,
+            "3-of-4 certified hardened POST /tx/signed must succeed: {}",
+            r_qc3.body
+        );
+        let g = state.lock().unwrap();
+        assert_eq!(
+            *g.address_balances.get(&sender_addr).unwrap_or(&0),
+            sender_before - amount - fee
+        );
+        assert_eq!(
+            *g.address_balances.get(&recip_addr).unwrap_or(&0),
+            recip_before + amount
         );
     }
 }

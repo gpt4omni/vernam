@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Vernam (VRNM) v2.2.0 Testnet — ROOT VPS PROVISIONING SCRIPT
+# Vernam (VRNM) v5.3.0 Testnet - ROOT VPS PROVISIONING SCRIPT
 #
 # NOTE: This is a root server provisioning script for Ubuntu/Debian VPS hosts
 # (installs system packages, builds /usr/local/bin/vrnm, creates the `vernam`
 # system user, installs a hardened systemd service, and configures UFW).
-# It is NOT a desktop/client installer — for user-space CLI installation without
+# It is NOT a desktop/client installer - for user-space CLI installation without
 # sudo, inspect and run `deploy/install.sh` instead.
 #
 # Inspect-first usage (do NOT pipe unverified remote scripts to sudo bash):
@@ -101,9 +101,9 @@ ensure_rust() {
         warn "Rust / Cargo toolchain not found. This script does NOT execute unverified remote curl|sh installers."
         cat >&2 <<'EOF'
 
-Please install Rust >= 1.85 (edition 2024) manually first — e.g. via your OS
+Please install Rust >= 1.85 (edition 2024) manually first - e.g. via your OS
 package manager (`apt install rustc cargo` if >= 1.85) or a verified rustup
-installer from https://rustup.rs — then re-run:
+installer from https://rustup.rs - then re-run:
 
   sudo bash deploy/vps-setup.sh
 EOF
@@ -243,7 +243,8 @@ StateDirectory=vernam
 StateDirectoryMode=0700
 Environment=VRNM_BIND=${VRNM_BIND}
 Environment=VRNM_DATA_DIR=${VRNM_DATA_DIR}
-ExecStart=${VRNM_BIN} testnet --bind ${VRNM_BIND}
+Environment=VRNM_VALIDATOR_KEYS=/etc/vernam/validators.json
+ExecStart=${VRNM_BIN} testnet --hardened --validator-keys /etc/vernam/validators.json --bind ${VRNM_BIND}
 Restart=on-failure
 RestartSec=3
 TimeoutStopSec=15

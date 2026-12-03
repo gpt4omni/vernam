@@ -4063,14 +4063,12 @@ pub fn run_prod_l1_durable_kernel_bench_in_dir(
 
             let mut proposal = WaveProposal {
                 proposed_header_hash: [0u8; 32],
+                claimed_header_bytes: None,
                 new_height,
                 new_view: 0,
-                slash_bond_amount: 0,
-                slashed_validators: &[],
-                unbond_amount: 0,
-                unbond_recipient: None,
-                bond_amount: 0,
-                bond_sender: None,
+                slash_actions: &[],
+                unbond_txs: &[],
+                bond_txs: &[],
                 mint_epoch: None,
                 express_txs: &batch,
                 create_and_fund_txs: &[],
@@ -4090,24 +4088,25 @@ pub fn run_prod_l1_durable_kernel_bench_in_dir(
                 .map_err(|e| format!("preview wave {new_height}: {e:?}"))?;
             let digest = candidate.compute_header_hash();
             proposal.proposed_header_hash = digest;
+            proposal.claimed_header_bytes = Some(candidate.to_canonical_bytes());
 
             let votes = [
                 QuorumVoteInput {
                     validator_id: 0,
                     signature: val_signers[0]
-                        .sign_qc_vote(val_leaf, &qc_ctx, new_height, 0, &digest, &comm_root)
+                        .sign_qc_vote(val_leaf, &qc_ctx, 0, new_height, 0, &digest, &comm_root)
                         .map_err(|e| format!("sign qc vote 0 wave {new_height}: {e:?}"))?,
                 },
                 QuorumVoteInput {
                     validator_id: 1,
                     signature: val_signers[1]
-                        .sign_qc_vote(val_leaf, &qc_ctx, new_height, 0, &digest, &comm_root)
+                        .sign_qc_vote(val_leaf, &qc_ctx, 1, new_height, 0, &digest, &comm_root)
                         .map_err(|e| format!("sign qc vote 1 wave {new_height}: {e:?}"))?,
                 },
                 QuorumVoteInput {
                     validator_id: 2,
                     signature: val_signers[2]
-                        .sign_qc_vote(val_leaf, &qc_ctx, new_height, 0, &digest, &comm_root)
+                        .sign_qc_vote(val_leaf, &qc_ctx, 2, new_height, 0, &digest, &comm_root)
                         .map_err(|e| format!("sign qc vote 2 wave {new_height}: {e:?}"))?,
                 },
             ];
@@ -5088,14 +5087,12 @@ impl LiveDurableKernelGuard {
             .ok_or_else(|| "DurableKernel height overflow".to_string())?;
         let proposal = WaveProposal {
             proposed_header_hash: [0u8; 32],
+            claimed_header_bytes: None,
             new_height,
             new_view,
-            slash_bond_amount: 0,
-            slashed_validators: &[],
-            unbond_amount: 0,
-            unbond_recipient: None,
-            bond_amount: 0,
-            bond_sender: None,
+            slash_actions: &[],
+            unbond_txs: &[],
+            bond_txs: &[],
             mint_epoch,
             express_txs,
             create_and_fund_txs,
@@ -5161,14 +5158,12 @@ impl LiveDurableKernelGuard {
 
         let mut proposal = WaveProposal {
             proposed_header_hash: [0u8; 32],
+            claimed_header_bytes: None,
             new_height,
             new_view,
-            slash_bond_amount: 0,
-            slashed_validators: &[],
-            unbond_amount: 0,
-            unbond_recipient: None,
-            bond_amount: 0,
-            bond_sender: None,
+            slash_actions: &[],
+            unbond_txs: &[],
+            bond_txs: &[],
             mint_epoch,
             express_txs,
             create_and_fund_txs,
@@ -5188,6 +5183,7 @@ impl LiveDurableKernelGuard {
             .kernel
             .preview_candidate_header(&proposal)
             .map_err(|e| format!("DurableKernel preview_candidate_header failed: {e:?}"))?;
+        proposal.claimed_header_bytes = Some(candidate.to_canonical_bytes());
         let digest = candidate.compute_header_hash();
         proposal.proposed_header_hash = digest;
 
@@ -5278,6 +5274,7 @@ impl LiveDurableKernelGuard {
                     .sign_qc_vote(
                         vote_leaf,
                         &qc_ctx,
+                        0,
                         new_height,
                         new_view,
                         &digest,
@@ -5291,6 +5288,7 @@ impl LiveDurableKernelGuard {
                     .sign_qc_vote(
                         vote_leaf,
                         &qc_ctx,
+                        1,
                         new_height,
                         new_view,
                         &digest,
@@ -5304,6 +5302,7 @@ impl LiveDurableKernelGuard {
                     .sign_qc_vote(
                         vote_leaf,
                         &qc_ctx,
+                        2,
                         new_height,
                         new_view,
                         &digest,
@@ -5524,6 +5523,7 @@ impl LiveDurableKernelGuard {
                     .sign_qc_vote(
                         vote_leaf,
                         &qc_ctx,
+                        0,
                         new_height,
                         header.view,
                         &digest,
@@ -5537,6 +5537,7 @@ impl LiveDurableKernelGuard {
                     .sign_qc_vote(
                         vote_leaf,
                         &qc_ctx,
+                        1,
                         new_height,
                         header.view,
                         &digest,
@@ -5550,6 +5551,7 @@ impl LiveDurableKernelGuard {
                     .sign_qc_vote(
                         vote_leaf,
                         &qc_ctx,
+                        2,
                         new_height,
                         header.view,
                         &digest,
@@ -6979,7 +6981,7 @@ mod tests {
                 .map(|vid| QuorumVoteInput {
                     validator_id: vid,
                     signature: csigners[vid as usize]
-                        .sign_qc_vote(1, &qc_ctx, new_h, 1, &digest, &croot)
+                        .sign_qc_vote(1, &qc_ctx, vid, new_h, 1, &digest, &croot)
                         .unwrap(),
                 })
                 .collect();

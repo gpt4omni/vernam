@@ -4059,7 +4059,7 @@ fn cmd_testnet(args: &[String]) -> Result<(), String> {
         .map_err(|e| format!("local_addr error: {e}"))?;
     println!("========================================================================");
     println!(
-        "  VERNAM (VRNM) v4.5 LIVE TESTNET NODE RUNNING{}",
+        "  VERNAM (VRNM) v5.3 LIVE TESTNET NODE RUNNING{}",
         if hardened { " [HARDENED]" } else { "" }
     );
     println!("  Web Explorer & Faucet : http://{addr}/");

@@ -1,6 +1,6 @@
-# Vernam (VRNM) Testnet — Docker Compose Deployment
+# Vernam (VRNM) Testnet - Docker Compose Deployment
 #
-# Quick start (HTTP on port 8080):
+# Quick start (hardened mode, loopback-bound by default; supply operator validator keys):
 #   docker compose -f deploy/docker-compose.yml up -d --build
 #
 # Automatic Let's Encrypt HTTPS (with Caddy reverse proxy):
@@ -16,12 +16,13 @@ services:
     container_name: vernam-testnet
     restart: unless-stopped
     ports:
-      - "${VRNM_PORT:-8080}:8080"
+      - "${VRNM_PORT:-127.0.0.1:8080}:8080"
     environment:
       VRNM_BIND: "0.0.0.0:8080"
       VRNM_DATA_DIR: "/var/lib/vernam"
     volumes:
       - vernam-data:/var/lib/vernam
+      - "${VRNM_VALIDATOR_KEYS:-./validators.json}:/etc/vernam/validators.json:ro"
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=64m

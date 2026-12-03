@@ -3907,7 +3907,7 @@ mod tests {
                 .map(|vid| QuorumVoteInput {
                     validator_id: vid,
                     signature: csigners[vid as usize]
-                        .sign_qc_vote(1, &qc_ctx, new_h, 1, &digest, &croot)
+                        .sign_qc_vote(1, &qc_ctx, vid, new_h, 1, &digest, &croot)
                         .unwrap(),
                 })
                 .collect();

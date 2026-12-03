@@ -1,5 +1,5 @@
-# Vernam (VRNM) Testnet — Hardened Multi-Stage Dockerfile
-# Zero external crate dependencies: builds completely offline from Cargo.toml + src/.
+# Vernam (VRNM) Testnet - Hardened Multi-Stage Dockerfile
+# Zero external crate dependencies: builds completely offline from Cargo.toml, src/, and workspace crates.
 #
 # Build from repository root:
 #   docker build -f deploy/Dockerfile -t vernam-testnet:latest .
@@ -14,9 +14,15 @@ FROM rust:1-slim AS builder
 
 WORKDIR /build
 
-# Copy manifest and source (zero external crates; no network fetch needed)
+# Copy manifest, root source, and all 6 workspace crates (zero external crates; no network fetch needed)
 COPY Cargo.toml Cargo.lock* ./
 COPY src ./src
+COPY vernam-mem ./vernam-mem
+COPY vernam-rdtsc ./vernam-rdtsc
+COPY vernam-simd ./vernam-simd
+COPY vernam-primitives ./vernam-primitives
+COPY vernam-kernel ./vernam-kernel
+COPY vernam-persist ./vernam-persist
 
 # Build optimized release binary offline and normalize name to `vrnm`
 RUN cargo build --release --offline && \
@@ -62,4 +68,6 @@ HEALTHCHECK --interval=15s --timeout=3s --start-period=5s --retries=3 \
     CMD curl -fsS http://127.0.0.1:8080/health >/dev/null || exit 1
 
 ENTRYPOINT ["/usr/local/bin/vrnm"]
-CMD ["testnet", "--bind", "0.0.0.0:8080"]
+# Hardened mode is the default for non-loopback binds; mount operator validator keys at /etc/vernam/validators.json
+# or override CMD with `testnet --bind 127.0.0.1:8080` for local loopback-only devnet testing.
+CMD ["testnet", "--hardened", "--validator-keys", "/etc/vernam/validators.json", "--bind", "0.0.0.0:8080"]
