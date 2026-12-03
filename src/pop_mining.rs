@@ -4,7 +4,7 @@
 //! Zero external crates, zero computational cryptography (no SHA-256, RSA, ECDSA, or AES).
 //!
 //! Instead of energy-wasting Proof-of-Work hash puzzles, validators ("pad miners") earn
-//! `VRNM` epoch rewards by proving — via interactive information-theoretic audits — that
+//! `VRNM` epoch rewards by proving - via interactive information-theoretic audits - that
 //! they produced genuine, fresh, high-entropy OTP pad batches, algebraically valid MPC
 //! Beaver triples over `F_(2^127 - 1)`, and clean low-QBER BB84/Decoy-State QKD key
 //! replenishment:
@@ -1779,41 +1779,43 @@ impl PopReplayRegistry {
             .retain(|_, &mut (_, ep)| ep >= cutoff);
     }
 
-    /// H-10: Enforce strict global serialized size cap (`<= Self::MAX_SERIALIZED_BYTES`) by
-    /// evicting oldest epochs `< current_epoch` first, and if a single epoch still exceeds the
-    /// budget, deterministically capping per-page/per-triple digest entries while always preserving
-    /// compact batch commitments, Beaver commitments, receipt MACs, and sampled pad fingerprints.
+    /// H-10 / M-09: Enforce strict global serialized size cap (`<= Self::MAX_SERIALIZED_BYTES`)
+    /// while preserving the full `max_history_epochs` (64-epoch) cross-epoch anti-replay window!
+    ///
+    /// Eviction priority (M-09):
+    /// 1. First evict bulky unopened per-triple (`seen_beaver_fingerprints`) and per-page
+    ///    (`seen_page_digests`) tables from the oldest prior epochs `< current_epoch`, leaving
+    ///    compact cross-epoch anchors (`seen_batch_commitments`, `seen_beaver_commitments`,
+    ///    `seen_receipt_macs`, `seen_pad_fingerprints`) 100% intact across all 64 epochs.
+    /// 2. If the current epoch's bulky per-item digest tables alone exceed the remaining budget
+    ///    (e.g. `>= 69` validators submitting max-size batches in one epoch), trim current-epoch
+    ///    `seen_beaver_fingerprints` and `seen_page_digests` BEFORE touching any prior-epoch
+    ///    compact anchors, preventing single-epoch eviction from collapsing the 64-epoch window.
+    /// 3. Only as an extreme last resort (if compact anchors alone exceed `MAX_SERIALIZED_BYTES`),
+    ///    evict oldest prior epochs `< current_epoch` from the compact maps.
     pub fn prune_to_budget(&mut self, current_epoch: u64) {
+        // Tier 1: Evict oldest prior epochs from bulky per-item maps ONLY.
         while self.estimated_serialized_bytes() > Self::MAX_SERIALIZED_BYTES {
-            // Find the oldest epoch strictly less than `current_epoch` across all maps.
-            let min_old_epoch = self
-                .seen_page_digests
+            let min_bulky_old_epoch = self
+                .seen_beaver_fingerprints
                 .values()
-                .chain(self.seen_beaver_fingerprints.values())
-                .chain(self.seen_pad_fingerprints.values())
-                .chain(self.seen_batch_commitments.values())
-                .chain(self.seen_beaver_commitments.values())
-                .chain(self.seen_receipt_macs.values())
+                .chain(self.seen_page_digests.values())
                 .map(|&(_, ep)| ep)
                 .filter(|&ep| ep < current_epoch)
                 .min();
-            let Some(evict_ep) = min_old_epoch else {
+            let Some(evict_ep) = min_bulky_old_epoch else {
                 break;
             };
-            self.seen_page_digests.retain(|_, &mut (_, ep)| ep > evict_ep);
             self.seen_beaver_fingerprints
                 .retain(|_, &mut (_, ep)| ep > evict_ep);
-            self.seen_pad_fingerprints
-                .retain(|_, &mut (_, ep)| ep > evict_ep);
-            self.seen_batch_commitments
-                .retain(|_, &mut (_, ep)| ep > evict_ep);
-            self.seen_beaver_commitments
-                .retain(|_, &mut (_, ep)| ep > evict_ep);
-            self.seen_receipt_macs.retain(|_, &mut (_, ep)| ep > evict_ep);
+            if self.estimated_serialized_bytes() > Self::MAX_SERIALIZED_BYTES {
+                self.seen_page_digests
+                    .retain(|_, &mut (_, ep)| ep > evict_ep);
+            }
         }
 
-        // Fallback if even the single current epoch exceeds MAX_SERIALIZED_BYTES: trim raw
-        // page/triple digest tables deterministically until strictly within budget.
+        // Tier 2: Trim remaining bulky per-item maps (including current epoch) deterministically
+        // while keeping ALL compact cross-epoch anchors across the 64-epoch window intact.
         while self.estimated_serialized_bytes() > Self::MAX_SERIALIZED_BYTES {
             let excess_entries =
                 (self.estimated_serialized_bytes() - Self::MAX_SERIALIZED_BYTES).div_ceil(48);
@@ -1842,6 +1844,31 @@ impl PopReplayRegistry {
             } else {
                 break;
             }
+        }
+
+        // Tier 3 (last resort): If compact anchors alone still exceed MAX_SERIALIZED_BYTES,
+        // evict the oldest prior epoch `< current_epoch` from compact maps.
+        while self.estimated_serialized_bytes() > Self::MAX_SERIALIZED_BYTES {
+            let min_compact_old_epoch = self
+                .seen_pad_fingerprints
+                .values()
+                .chain(self.seen_batch_commitments.values())
+                .chain(self.seen_beaver_commitments.values())
+                .chain(self.seen_receipt_macs.values())
+                .map(|&(_, ep)| ep)
+                .filter(|&ep| ep < current_epoch)
+                .min();
+            let Some(evict_ep) = min_compact_old_epoch else {
+                break;
+            };
+            self.seen_pad_fingerprints
+                .retain(|_, &mut (_, ep)| ep > evict_ep);
+            self.seen_batch_commitments
+                .retain(|_, &mut (_, ep)| ep > evict_ep);
+            self.seen_beaver_commitments
+                .retain(|_, &mut (_, ep)| ep > evict_ep);
+            self.seen_receipt_macs
+                .retain(|_, &mut (_, ep)| ep > evict_ep);
         }
     }
 
@@ -3374,17 +3401,37 @@ impl PopAuditor {
 
     /// Verify a validator's `PopProof` against its pre-challenge `PopCommitment` and issued
     /// `PopChallenge` using default information-theoretic audit bounds.
+    ///
+    /// M-11: Unsigned PoP verification is gated out of `mainnet` builds.
+    #[cfg(not(feature = "mainnet"))]
     pub fn verify_proof(
         commitment: &PopCommitment,
         challenge: &PopChallenge,
         proof: &PopProof,
     ) -> Result<PopVerificationReceipt, PopError> {
-        Self::verify_proof_with_policy(commitment, challenge, proof, &PopAuditPolicy::default())
+        Self::verify_proof_with_policy_inner(
+            commitment,
+            challenge,
+            proof,
+            &PopAuditPolicy::default(),
+        )
     }
 
     /// Verify a validator's `PopProof` against its pre-challenge `PopCommitment` and
     /// `PopChallenge` with an explicit `PopAuditPolicy`.
+    ///
+    /// M-11: Unsigned PoP verification is gated out of `mainnet` builds.
+    #[cfg(not(feature = "mainnet"))]
     pub fn verify_proof_with_policy(
+        commitment: &PopCommitment,
+        challenge: &PopChallenge,
+        proof: &PopProof,
+        policy: &PopAuditPolicy,
+    ) -> Result<PopVerificationReceipt, PopError> {
+        Self::verify_proof_with_policy_inner(commitment, challenge, proof, policy)
+    }
+
+    fn verify_proof_with_policy_inner(
         commitment: &PopCommitment,
         challenge: &PopChallenge,
         proof: &PopProof,
@@ -3651,6 +3698,19 @@ impl PopAuditor {
             .pad_pages_mined
             .saturating_sub(proof.audited_pad_samples.len());
         let usable_beaver_triples = proof.beaver_triples_mined.saturating_sub(1);
+        // M-10: Reject batches that yield 0 usable pad pages or 0 usable Beaver triples after
+        // audit sacrifice so validators cannot farm the 70% equal-participation subsidy pool
+        // with zero net cryptographic resource contribution.
+        if usable_pad_pages == 0 {
+            return Err(PopError::EmptyBatch(
+                "M-10: batch yields 0 usable pad pages after audit sacrifice (requires pad_pages_mined > audited_pad_samples)",
+            ));
+        }
+        if usable_beaver_triples == 0 {
+            return Err(PopError::EmptyBatch(
+                "M-10: batch yields 0 usable Beaver triples after audit sacrifice (requires beaver_triples_mined >= 2)",
+            ));
+        }
 
         // H-41: Never trust self-reported `proof.blocks_finalized` or `proof.pss_refreshes_completed`.
         // Liveness counts are populated exclusively by the ledger/epoch coordinator from verified
@@ -3685,6 +3745,9 @@ impl PopAuditor {
     /// 4. All interactive commit-then-challenge, statistical entropy, Beaver triple, duplicate-page,
     ///    and QKD checks.
     /// 5. Sliding-window cross-epoch & cross-validator anti-replay enforcement via [`PopReplayRegistry`].
+    ///
+    /// M-11: Unsigned PoP verification is gated out of `mainnet` builds.
+    #[cfg(not(feature = "mainnet"))]
     pub fn verify_bilateral_proof(
         commitment: &PopCommitment,
         challenge: &PopChallenge,
@@ -3693,18 +3756,21 @@ impl PopAuditor {
         peer_key: Option<&PeerReceiptKey>,
         replay_registry: &mut PopReplayRegistry,
     ) -> Result<PopVerificationReceipt, PopError> {
-        Self::verify_bilateral_proof_with_policy(
+        Self::verify_bilateral_proof_with_policy_inner(
             commitment,
             challenge,
             proof,
             peer_receipt,
             peer_key,
-            replay_registry,
+            Some(replay_registry),
             &PopAuditPolicy::default(),
         )
     }
 
     /// Full bilateral + anti-replay Proof-of-Pad verification against an explicit [`PopAuditPolicy`].
+    ///
+    /// M-11: Unsigned PoP verification is gated out of `mainnet` builds.
+    #[cfg(not(feature = "mainnet"))]
     pub fn verify_bilateral_proof_with_policy(
         commitment: &PopCommitment,
         challenge: &PopChallenge,
@@ -3712,6 +3778,26 @@ impl PopAuditor {
         peer_receipt: Option<&BilateralDeliveryReceipt>,
         peer_key: Option<&PeerReceiptKey>,
         replay_registry: &mut PopReplayRegistry,
+        policy: &PopAuditPolicy,
+    ) -> Result<PopVerificationReceipt, PopError> {
+        Self::verify_bilateral_proof_with_policy_inner(
+            commitment,
+            challenge,
+            proof,
+            peer_receipt,
+            peer_key,
+            Some(replay_registry),
+            policy,
+        )
+    }
+
+    fn verify_bilateral_proof_with_policy_inner(
+        commitment: &PopCommitment,
+        challenge: &PopChallenge,
+        proof: &PopProof,
+        peer_receipt: Option<&BilateralDeliveryReceipt>,
+        peer_key: Option<&PeerReceiptKey>,
+        replay_registry: Option<&mut PopReplayRegistry>,
         policy: &PopAuditPolicy,
     ) -> Result<PopVerificationReceipt, PopError> {
         // 1. Require a counterparty bilateral delivery receipt and verification key.
@@ -3804,10 +3890,13 @@ impl PopAuditor {
         }
 
         // 7. Run full commit-then-challenge, entropy, Beaver triple, duplicate-page, and QKD checks.
-        let mut verified = Self::verify_proof_with_policy(commitment, challenge, proof, policy)?;
+        let mut verified =
+            Self::verify_proof_with_policy_inner(commitment, challenge, proof, policy)?;
 
-        // 8. Enforce cross-epoch & cross-validator anti-replay sliding window.
-        replay_registry.check_and_record(proof.epoch, commitment, proof, receipt)?;
+        // 8. Enforce cross-epoch & cross-validator anti-replay sliding window when recording.
+        if let Some(reg) = replay_registry {
+            reg.check_and_record(proof.epoch, commitment, proof, receipt)?;
+        }
 
         verified.counterparty_id = Some(receipt.counterparty_id);
         Ok(verified)
@@ -3816,10 +3905,8 @@ impl PopAuditor {
     /// Anti-collusion Proof-of-Pad verification enforcing the epoch's unbiasable
     /// [`BeaconPairingSchedule`] BEFORE accepting any bilateral proof.
     ///
-    /// Defeats 2-node Sybil collusion rings (`V_A <-> V_B`): if the beacon assigned
-    /// `V_A -> V_honest` but `V_A` submits a receipt co-signed by its colluding buddy `V_B`,
-    /// verification immediately fails with [`PopError::UnauthorizedCounterparty`] (triggering a
-    /// **50% bond burn + jail**) without recording anything into `replay_registry`.
+    /// M-11: Unsigned PoP verification is gated out of `mainnet` builds.
+    #[cfg(not(feature = "mainnet"))]
     #[allow(clippy::too_many_arguments)]
     pub fn verify_beacon_bilateral_proof(
         commitment: &PopCommitment,
@@ -3831,7 +3918,7 @@ impl PopAuditor {
         challenge_beacon_gamma: u128,
         replay_registry: &mut PopReplayRegistry,
     ) -> Result<PopVerificationReceipt, PopError> {
-        Self::verify_beacon_bilateral_proof_with_policy(
+        Self::verify_beacon_bilateral_proof_with_policy_inner(
             commitment,
             challenge,
             proof,
@@ -3839,7 +3926,7 @@ impl PopAuditor {
             peer_key,
             pairing_schedule,
             challenge_beacon_gamma,
-            replay_registry,
+            Some(replay_registry),
             &PopAuditPolicy::default(),
         )
     }
@@ -3847,6 +3934,9 @@ impl PopAuditor {
     /// Anti-collusion beacon-paired bilateral Proof-of-Pad verification against an explicit
     /// [`PopAuditPolicy`] enforcing commit-before-beacon challenge separation (`challenge_beacon_gamma`
     /// revealed strictly after commitment lock, distinct from `pairing_schedule.beacon_gamma`, C-14).
+    ///
+    /// M-11: Unsigned PoP verification is gated out of `mainnet` builds.
+    #[cfg(not(feature = "mainnet"))]
     #[allow(clippy::too_many_arguments)]
     pub fn verify_beacon_bilateral_proof_with_policy(
         commitment: &PopCommitment,
@@ -3857,6 +3947,31 @@ impl PopAuditor {
         pairing_schedule: &BeaconPairingSchedule,
         challenge_beacon_gamma: u128,
         replay_registry: &mut PopReplayRegistry,
+        policy: &PopAuditPolicy,
+    ) -> Result<PopVerificationReceipt, PopError> {
+        Self::verify_beacon_bilateral_proof_with_policy_inner(
+            commitment,
+            challenge,
+            proof,
+            peer_receipt,
+            peer_key,
+            pairing_schedule,
+            challenge_beacon_gamma,
+            Some(replay_registry),
+            policy,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify_beacon_bilateral_proof_with_policy_inner(
+        commitment: &PopCommitment,
+        challenge: &PopChallenge,
+        proof: &PopProof,
+        peer_receipt: Option<&BilateralDeliveryReceipt>,
+        peer_key: Option<&PeerReceiptKey>,
+        pairing_schedule: &BeaconPairingSchedule,
+        challenge_beacon_gamma: u128,
+        replay_registry: Option<&mut PopReplayRegistry>,
         policy: &PopAuditPolicy,
     ) -> Result<PopVerificationReceipt, PopError> {
         validate_beacon_gamma(pairing_schedule.beacon_gamma)?;
@@ -3908,8 +4023,8 @@ impl PopAuditor {
         pairing_schedule.verify_assignment(challenge.validator_id, receipt.counterparty_id)?;
 
         // 5. Run complete bilateral MAC + commit-then-challenge + entropy + Beaver triple + QKD
-        //    + cross-epoch/cross-validator anti-replay verification.
-        Self::verify_bilateral_proof_with_policy(
+        //    + optional cross-epoch/cross-validator anti-replay verification.
+        Self::verify_bilateral_proof_with_policy_inner(
             commitment,
             challenge,
             proof,
@@ -3946,6 +4061,31 @@ impl PopAuditor {
         verifier: &dyn crate::safety_finality::ConsensusAuthVerifier,
         allow_simulated_provenance: bool,
     ) -> Result<PopVerificationReceipt, PopError> {
+        Self::verify_authenticated_beacon_bilateral_proof_inner(
+            submission,
+            challenge,
+            commit_window,
+            peer_keys,
+            pairing_schedule,
+            Some(replay_registry),
+            policy,
+            verifier,
+            allow_simulated_provenance,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify_authenticated_beacon_bilateral_proof_inner(
+        submission: &AuthenticatedPopSubmission,
+        challenge: &PopChallenge,
+        commit_window: &PopPreBeaconCommitWindow,
+        peer_keys: &BTreeMap<(ValidatorId, ValidatorId), PeerReceiptKey>,
+        pairing_schedule: &BeaconPairingSchedule,
+        replay_registry: Option<&mut PopReplayRegistry>,
+        policy: &PopAuditPolicy,
+        verifier: &dyn crate::safety_finality::ConsensusAuthVerifier,
+        allow_simulated_provenance: bool,
+    ) -> Result<PopVerificationReceipt, PopError> {
         // 0. Ensure the pre-beacon commit window is sealed with a post-commit challenge beacon (C-14).
         let Some(challenge_gamma) = commit_window.challenge_beacon_gamma() else {
             return Err(PopError::CoordinatorRejected(
@@ -3962,6 +4102,39 @@ impl PopAuditor {
         if commit_window.pairing_gamma() != pairing_schedule.beacon_gamma {
             return Err(PopError::CoordinatorRejected(
                 "commit window pairing_gamma does not match pairing_schedule.beacon_gamma".into(),
+            ));
+        }
+
+        // H-03: Enforce strict upper bounds on commitment and proof vectors BEFORE allocating or
+        // hashing `canonical_sign_bytes()` / `proof_sign_bytes()` to prevent memory/CPU DoS.
+        let raw_commit = &submission.authenticated_commitment.commitment;
+        if raw_commit.pad_pages_mined > MAX_POP_PAD_PAGES
+            || raw_commit.page_digests.len() > MAX_POP_PAD_PAGES
+            || submission.proof.pad_pages_mined > MAX_POP_PAD_PAGES
+            || submission.proof.page_digests.len() > MAX_POP_PAD_PAGES
+            || submission.proof.audited_pad_samples.len() > MAX_POP_PAD_PAGES
+        {
+            return Err(PopError::InvalidParameter(
+                "H-03: submission pad_pages exceeds MAX_POP_PAD_PAGES",
+            ));
+        }
+        if raw_commit.beaver_triples_mined > MAX_POP_BEAVER_TRIPLES
+            || raw_commit.beaver_triple_digests.len() > MAX_POP_BEAVER_TRIPLES
+            || submission.proof.beaver_triples_mined > MAX_POP_BEAVER_TRIPLES
+        {
+            return Err(PopError::InvalidParameter(
+                "H-03: submission beaver_triples exceeds MAX_POP_BEAVER_TRIPLES",
+            ));
+        }
+        if submission.proof.audit_pad_sample.len() > PAD_PAGE_BYTES
+            || submission
+                .proof
+                .audited_pad_samples
+                .iter()
+                .any(|(_, s)| s.len() > PAD_PAGE_BYTES)
+        {
+            return Err(PopError::InvalidParameter(
+                "H-03: submission audit pad sample exceeds PAD_PAGE_BYTES",
             ));
         }
 
@@ -4100,7 +4273,7 @@ impl PopAuditor {
         }
 
         // 8. Delegate to full beacon-paired bilateral PoP verification.
-        let mut verified = Self::verify_beacon_bilateral_proof_with_policy(
+        let mut verified = Self::verify_beacon_bilateral_proof_with_policy_inner(
             &submission.authenticated_commitment.commitment,
             &canonical_challenge,
             &submission.proof,
@@ -4123,6 +4296,16 @@ impl PopAuditor {
             .beaver_triples_contributed
             .saturating_mul(weight_bps as u64)
             / 10_000;
+        // M-10: For non-simulated transport tiers (`weight_bps > 0`), ensure provenance scaling
+        // still yields positive usable pad and Beaver contribution.
+        if weight_bps > 0
+            && (verified.contribution.pad_pages_supplied == 0
+                || verified.contribution.beaver_triples_contributed == 0)
+        {
+            return Err(PopError::EmptyBatch(
+                "M-10: provenance-weighted usable pad or Beaver contribution is zero",
+            ));
+        }
 
         Ok(verified)
     }
@@ -4204,9 +4387,9 @@ impl PopPreBeaconCommitWindow {
                 c.epoch, self.epoch
             )));
         }
-        if c.pad_pages_mined == 0 || c.beaver_triples_mined == 0 {
+        if c.pad_pages_mined < 2 || c.beaver_triples_mined < 2 {
             return Err(PopError::EmptyBatch(
-                "pre-beacon commitment must contain > 0 pad pages and > 0 Beaver triples",
+                "M-10: pre-beacon commitment must contain >= 2 pad pages and >= 2 Beaver triples so >= 1 usable resource remains after audit sacrifice",
             ));
         }
         // MED-07: Enforce strict protocol upper bounds before hashing/verifying digests.
@@ -4634,39 +4817,104 @@ impl PopEpochCoordinator {
             commit_window.pairing_gamma(),
         )?;
 
-        // C-3: Phase 1: Two-phase order-independent intra-epoch digest collision scan BEFORE
-        // mutating `replay_registry`. Detects any cross-validator page or Beaver triple digest
-        // hijack across the entire epoch and attributes causal fault strictly to counterparty B
-        // whenever `schedule[A] == B` (the party that necessarily received A's raw batch),
-        // ensuring honest provider A is NEVER slashed regardless of submission order or validator ID!
-        let mut intra_page_owners: BTreeMap<[u8; 32], BTreeSet<ValidatorId>> = BTreeMap::new();
-        let mut intra_beaver_owners: BTreeMap<[u8; 32], BTreeSet<ValidatorId>> = BTreeMap::new();
-        for (&vid, locked_ac) in commit_window.locked_commitments() {
-            for &d in &locked_ac.commitment.page_digests {
-                intra_page_owners.entry(d).or_default().insert(vid);
-            }
-            for &d in &locked_ac.commitment.beaver_triple_digests {
-                intra_beaver_owners.entry(d).or_default().insert(vid);
-            }
-        }
+        // C-01 & H-03: Phase 1 runs full pre-replay verification STRICTLY over active current-epoch
+        // submissions (with MAX_POP_PAD_PAGES / MAX_POP_BEAVER_TRIPLES bounds checked BEFORE any
+        // signature/hash/map work). NEVER ingest raw unverified `commit_window.locked_commitments()`
+        // or failed/unopened submissions into intra-epoch collision maps!
+        let active_set: BTreeSet<ValidatorId> = active_validators.iter().copied().collect();
+        let mut verified_page_owners: BTreeMap<[u8; 32], BTreeSet<ValidatorId>> = BTreeMap::new();
+        let mut verified_beaver_owners: BTreeMap<[u8; 32], BTreeSet<ValidatorId>> = BTreeMap::new();
+        let mut opened_page_owners: BTreeMap<[u8; 32], BTreeSet<ValidatorId>> = BTreeMap::new();
+        let mut opened_beaver_owners: BTreeMap<[u8; 32], BTreeSet<ValidatorId>> = BTreeMap::new();
+
+        let mut pre_replay_results: Vec<Result<PopVerificationReceipt, PopError>> =
+            Vec::with_capacity(submissions.len());
+        let mut phase1_seen_validators: BTreeSet<ValidatorId> = BTreeSet::new();
+
         for sub in submissions {
-            let ac = &sub.submission.authenticated_commitment;
-            let vid = ac.commitment.validator_id;
-            let msg = ac.canonical_sign_bytes();
-            if verifier.verify_validator_vote(vid, &msg, &ac.validator_sig) {
-                for &d in &ac.commitment.page_digests {
-                    intra_page_owners.entry(d).or_default().insert(vid);
+            let validator_id = sub.challenge.validator_id;
+            let pre_res = if sub.challenge.epoch != current_epoch {
+                Err(PopError::CoordinatorRejected(format!(
+                    "stale or future challenge epoch {} != current epoch {current_epoch}",
+                    sub.challenge.epoch
+                )))
+            } else if !active_set.contains(&validator_id) {
+                Err(PopError::CoordinatorRejected(format!(
+                    "C-01: validator {validator_id} is not in active_validators for epoch {current_epoch}"
+                )))
+            } else if phase1_seen_validators.contains(&validator_id) {
+                Err(PopError::CoordinatorRejected(format!(
+                    "duplicate PoP submission for validator {validator_id} in epoch {current_epoch}"
+                )))
+            } else {
+                let res = PopAuditor::verify_authenticated_beacon_bilateral_proof_inner(
+                    &sub.submission,
+                    &sub.challenge,
+                    commit_window,
+                    peer_keys,
+                    &schedule,
+                    None,
+                    policy,
+                    verifier,
+                    allow_simulated_provenance,
+                );
+                if !matches!(
+                    res,
+                    Err(PopError::UnauthenticatedSubmission(_))
+                        | Err(PopError::CoordinatorRejected(_))
+                        | Err(PopError::InvalidParameter(_))
+                ) {
+                    phase1_seen_validators.insert(validator_id);
                 }
-                for &d in &ac.commitment.beaver_triple_digests {
-                    intra_beaver_owners.entry(d).or_default().insert(vid);
+                res
+            };
+
+            if pre_res.is_ok() {
+                let c = &sub.submission.authenticated_commitment.commitment;
+                for &d in &c.page_digests {
+                    verified_page_owners.entry(d).or_default().insert(validator_id);
+                }
+                for &d in &c.beaver_triple_digests {
+                    verified_beaver_owners
+                        .entry(d)
+                        .or_default()
+                        .insert(validator_id);
+                }
+                for (slot_idx, _) in &sub.submission.proof.audited_pad_samples {
+                    if let Some(&d) = c.page_digests.get(*slot_idx) {
+                        opened_page_owners.entry(d).or_default().insert(validator_id);
+                    }
+                }
+                if let Some(&d) = c
+                    .beaver_triple_digests
+                    .get(sub.submission.proof.audited_triple_index)
+                {
+                    opened_beaver_owners
+                        .entry(d)
+                        .or_default()
+                        .insert(validator_id);
                 }
             }
+            pre_replay_results.push(pre_res);
         }
+
+        // C-01: Attribute intra-epoch collisions ONLY among fully verified active submissions, and
+        // NEVER slash on an unopened non-adjacent public commitment hash collision!
         let mut intra_epoch_hijack_faults: BTreeMap<ValidatorId, ValidatorId> = BTreeMap::new();
-        for colliders in intra_page_owners
-            .values()
-            .chain(intra_beaver_owners.values())
+        let mut intra_epoch_unopened_disputes: BTreeSet<ValidatorId> = BTreeSet::new();
+
+        for (digest, colliders) in verified_page_owners
+            .iter()
+            .map(|(d, c)| (d, c, opened_page_owners.get(d)))
+            .chain(
+                verified_beaver_owners
+                    .iter()
+                    .map(|(d, c)| (d, c, opened_beaver_owners.get(d))),
+            )
+            .map(|(d, c, o)| (d, (c, o)))
         {
+            let _ = digest;
+            let (colliders, opened_opt) = colliders;
             if colliders.len() < 2 {
                 continue;
             }
@@ -4676,19 +4924,38 @@ impl PopEpochCoordinator {
                     && colliders.contains(&b)
                     && schedule.expected_counterparty(b) != Some(a)
                 {
-                    // Directed Sattolo edge A -> B (B received A's raw batch, A did not receive B's):
-                    // provably attribute digest hijack fault to counterparty B, never honest A!
+                    // Directed Sattolo edge A -> B where BOTH A and B passed full bilateral
+                    // verification (including B's own signed BilateralDeliveryReceipt proving A
+                    // delivered its raw batch to B): provably attribute hijack fault strictly to B!
                     intra_epoch_hijack_faults.entry(b).or_insert(a);
                     blamed_any_directed = true;
                 }
             }
             if !blamed_any_directed {
-                // Symmetric collision (non-adjacent validators or N=2 2-cycle): fault all colliders
-                // symmetrically so outcome NEVER depends on slice order or validator ID!
-                let ids: Vec<ValidatorId> = colliders.iter().copied().collect();
-                for (idx, &v) in ids.iter().enumerate() {
-                    let other = ids[(idx + 1) % ids.len()];
-                    intra_epoch_hijack_faults.entry(v).or_insert(other);
+                // Non-adjacent validators or N=2 2-cycle: ONLY slash if preimage opening proves
+                // fault! If exactly one validator opened the preimage, never blame the prover and
+                // blame the non-prover copiers; if >= 2 opened the identical preimage, both
+                // provably duplicated raw entropy; if NEITHER opened it, never slash based solely
+                // on unopened public hashes (reject non-slashably as CoordinatorRejected).
+                let opened_count = opened_opt.map(|s| s.len()).unwrap_or(0);
+                if opened_count == 1 {
+                    let prover = *opened_opt.unwrap().iter().next().unwrap();
+                    for &v in colliders {
+                        if v != prover {
+                            intra_epoch_hijack_faults.entry(v).or_insert(prover);
+                        }
+                    }
+                } else if opened_count >= 2 {
+                    let opened_ids: Vec<ValidatorId> =
+                        opened_opt.unwrap().iter().copied().collect();
+                    for (idx, &v) in opened_ids.iter().enumerate() {
+                        let other = opened_ids[(idx + 1) % opened_ids.len()];
+                        intra_epoch_hijack_faults.entry(v).or_insert(other);
+                    }
+                } else {
+                    for &v in colliders {
+                        intra_epoch_unopened_disputes.insert(v);
+                    }
                 }
             }
         }
@@ -4696,62 +4963,36 @@ impl PopEpochCoordinator {
         let mut accepted = Vec::new();
         let mut rejected = Vec::new();
         let mut outcomes = Vec::with_capacity(submissions.len());
-        let mut seen_validators = BTreeSet::new();
 
-        for sub in submissions {
+        for (sub, pre_res) in submissions.iter().zip(pre_replay_results.into_iter()) {
             let validator_id = sub.challenge.validator_id;
 
-            // H-38: Check `seen_validators.contains` BEFORE verification, and insert ONLY AFTER
-            // cryptographic validator authentication succeeds (never on UnauthenticatedSubmission)!
-            let audit_result = if sub.challenge.epoch != current_epoch {
-                Err(PopError::CoordinatorRejected(format!(
-                    "stale or future challenge epoch {} != current epoch {current_epoch}",
-                    sub.challenge.epoch
-                )))
-            } else if seen_validators.contains(&validator_id) {
-                Err(PopError::CoordinatorRejected(format!(
-                    "duplicate PoP submission for validator {validator_id} in epoch {current_epoch}"
-                )))
-            } else if let Some(&victim_id) = intra_epoch_hijack_faults.get(&validator_id) {
-                // C-3: Verify submitter actually signed this commitment before slashing so an
-                // unauthenticated forged submission cannot trigger slashing on an innocent ID.
-                let ac = &sub.submission.authenticated_commitment;
-                let commit_msg = ac.canonical_sign_bytes();
-                if ac.commitment.validator_id == validator_id
-                    && verifier.verify_validator_vote(validator_id, &commit_msg, &ac.validator_sig)
-                {
-                    seen_validators.insert(validator_id);
-                    Err(PopError::CrossEpochPadReplay {
-                        validator_id,
-                        prior_validator_id: victim_id,
-                        prior_epoch: current_epoch,
-                        current_epoch,
-                    })
-                } else {
-                    Err(PopError::UnauthenticatedSubmission(format!(
-                        "invalid validator signature for validator {validator_id}"
-                    )))
+            let audit_result = match pre_res {
+                Err(err) => Err(err),
+                Ok(receipt) => {
+                    if let Some(&victim_id) = intra_epoch_hijack_faults.get(&validator_id) {
+                        Err(PopError::CrossEpochPadReplay {
+                            validator_id,
+                            prior_validator_id: victim_id,
+                            prior_epoch: current_epoch,
+                            current_epoch,
+                        })
+                    } else if intra_epoch_unopened_disputes.contains(&validator_id) {
+                        Err(PopError::CoordinatorRejected(format!(
+                            "C-01: unopened non-adjacent intra-epoch digest collision for validator {validator_id} (non-slashable)"
+                        )))
+                    } else {
+                        match replay_registry.check_and_record(
+                            current_epoch,
+                            &sub.submission.authenticated_commitment.commitment,
+                            &sub.submission.proof,
+                            &sub.submission.peer_receipt,
+                        ) {
+                            Ok(()) => Ok(receipt),
+                            Err(err) => Err(err),
+                        }
+                    }
                 }
-            } else {
-                let res = PopAuditor::verify_authenticated_beacon_bilateral_proof(
-                    &sub.submission,
-                    &sub.challenge,
-                    commit_window,
-                    peer_keys,
-                    &schedule,
-                    replay_registry,
-                    policy,
-                    verifier,
-                    allow_simulated_provenance,
-                );
-                if !matches!(
-                    res,
-                    Err(PopError::UnauthenticatedSubmission(_))
-                        | Err(PopError::CoordinatorRejected(_))
-                ) {
-                    seen_validators.insert(validator_id);
-                }
-                res
             };
 
             match audit_result {
@@ -5761,8 +6002,9 @@ mod tests {
             &key_e1,
         )
         .unwrap();
-        // Use all 6 slots so at least one of Epoch 0's opened pages is deterministically sampled.
-        let ch_e1 = PopAuditor::issue_challenge_with_slots(1, 1, 6);
+        // Use 4 slots out of 6 pages: by pigeonhole (4 + 4 > 6) at least 2 of Epoch 0's opened
+        // pages are deterministically sampled while retaining 2 usable pages after sacrifice (M-10).
+        let ch_e1 = PopAuditor::issue_challenge_with_slots(1, 1, 4);
         let proof_e1 = PopMiner::answer_challenge(&mut recycled_batch, &ch_e1);
 
         // Also simulate Validator 2 STEALING Validator 1's pads in Epoch 1!
@@ -5785,7 +6027,7 @@ mod tests {
             &key_theft,
         )
         .unwrap();
-        let ch_theft = PopAuditor::issue_challenge_with_slots(2, 1, 6);
+        let ch_theft = PopAuditor::issue_challenge_with_slots(2, 1, 4);
         let proof_theft = PopMiner::answer_challenge(&mut stolen_batch, &ch_theft);
 
         let r1 = PopEpochCoordinator::run_bilateral_audited_epoch(
@@ -7830,5 +8072,267 @@ mod tests {
         // H-10: PopReplayRegistry serialized size is strictly bounded <= MAX_SERIALIZED_BYTES (16 MiB).
         assert!(replay.estimated_serialized_bytes() <= PopReplayRegistry::MAX_SERIALIZED_BYTES);
         assert!(replay.to_bytes().len() <= PopReplayRegistry::MAX_SERIALIZED_BYTES);
+    }
+
+    #[test]
+    fn test_r11_pop_c01_h03_m09_m10_adversarial_regressions() {
+        use crate::safety_finality::{HashOtsValidatorKey, ValidatorAuthRegistry, ValidatorVoteSig};
+        use crate::tokenomics::{TokenomicsConfig, TokenomicsEngine};
+
+        let placeholder_sig = |validator_id: u64| ValidatorVoteSig {
+            validator_id,
+            ots_sig_bytes: Vec::new(),
+            uss_tag: None,
+        };
+        let sign_ac = |commitment: PopCommitment, key: &HashOtsValidatorKey| {
+            let mut ac = AuthenticatedPopCommitment {
+                commitment,
+                validator_sig: placeholder_sig(key.validator_id),
+            };
+            let msg = ac.canonical_sign_bytes();
+            ac.validator_sig = key.sign_message(&msg);
+            ac
+        };
+        let sign_sub = |ac: AuthenticatedPopCommitment,
+                        proof: PopProof,
+                        peer_receipt: BilateralDeliveryReceipt,
+                        prov_key: &HashOtsValidatorKey,
+                        cp_key: &HashOtsValidatorKey| {
+            let mut sub = AuthenticatedPopSubmission {
+                authenticated_commitment: ac,
+                proof,
+                proof_sig: placeholder_sig(prov_key.validator_id),
+                peer_receipt,
+                counterparty_sig: placeholder_sig(cp_key.validator_id),
+                provenance: PopTransportProvenance::SimulatedDevnet,
+            };
+            let r_msg = sub.receipt_sign_bytes();
+            sub.counterparty_sig = cp_key.sign_message(&r_msg);
+            let p_msg = sub.proof_sign_bytes();
+            sub.proof_sig = prov_key.sign_message(&p_msg);
+            sub
+        };
+
+        // 1. C-01: Malicious validator (both an active validator omitting its submission AND an
+        //    unbonded/exited key registered in auth) copies 1 public digest from EVERY honest
+        //    validator into its own signed commitment in commit_window -> 0% slashing of honest
+        //    validators, all honest validators accepted!
+        let epoch = 1u64;
+        let pairing_gamma = 0x55AA_1122_3344_5566u128;
+        let challenge_gamma = 0x77BB_8899_AABB_CCDDu128;
+        let active_validators = vec![0u64, 1, 2, 3];
+        let exited_attacker = 99u64;
+        let schedule =
+            BeaconPairingSchedule::derive(epoch, &active_validators, pairing_gamma).unwrap();
+
+        let mut vkeys: BTreeMap<u64, HashOtsValidatorKey> = BTreeMap::new();
+        let mut auth = ValidatorAuthRegistry::new();
+        for &vid in active_validators.iter().chain(std::iter::once(&exited_attacker)) {
+            let vk = HashOtsValidatorKey::from_seed_with_height(vid, [0x20 + (vid as u8); 32], 5);
+            auth.register_public_key(vk.public_key());
+            vkeys.insert(vid, vk);
+        }
+
+        let tok_cfg = TokenomicsConfig::default();
+        let req_bond = tok_cfg.required_bond;
+        let mut tok = TokenomicsEngine::new(tok_cfg).unwrap();
+        for &v in &active_validators {
+            tok.register_genesis_validator(v).unwrap();
+        }
+        let _ = tok.settle_epoch();
+        assert_eq!(tok.current_epoch(), epoch);
+
+        let mut peer_keys = BTreeMap::new();
+        for &v in &active_validators {
+            let cp = schedule.expected_counterparty(v).unwrap();
+            peer_keys.insert((v, cp), PeerReceiptKey::generate());
+        }
+
+        let mut win = PopPreBeaconCommitWindow::open(epoch, pairing_gamma).unwrap();
+        let mut honest_data = Vec::new();
+        let mut stolen_public_digests = Vec::new();
+
+        for &v in &[0u64, 1, 2] {
+            let cp = schedule.expected_counterparty(v).unwrap();
+            let (batch, commit, rcpt) = PopMiner::mine_bilateral_pad_batch(
+                v,
+                cp,
+                epoch,
+                8,
+                8,
+                peer_keys.get(&(v, cp)).unwrap(),
+            )
+            .unwrap();
+            stolen_public_digests.push(commit.page_digests[0]);
+            let ac = sign_ac(commit, &vkeys[&v]);
+            win.register_commitment(ac.clone(), &auth).unwrap();
+            honest_data.push((v, cp, batch, ac, rcpt));
+        }
+
+        // Active attacker v=3 copies 1 public digest from EVERY honest validator (0, 1, 2)
+        // into its locked commitment, then omits itself from submissions!
+        let mut evil_batch_3 = PopMiner::mine_pad_batch(3, 8, 8).unwrap();
+        let mut evil_commit_3 = PopMiner::commit_batch_for_epoch(&evil_batch_3, epoch);
+        for (idx, &d) in stolen_public_digests.iter().enumerate() {
+            evil_commit_3.page_digests[idx] = d;
+        }
+        evil_commit_3.batch_commitment =
+            compute_pages_sha3_root(3, epoch, &evil_commit_3.page_digests);
+        let ac_evil_3 = sign_ac(evil_commit_3, &vkeys[&3]);
+        win.register_commitment(ac_evil_3, &auth).unwrap();
+
+        // Exited/unbonded attacker v=99 ALSO copies every honest validator's public digest!
+        let evil_batch_99 = PopMiner::mine_pad_batch(exited_attacker, 8, 8).unwrap();
+        let mut evil_commit_99 = PopMiner::commit_batch_for_epoch(&evil_batch_99, epoch);
+        for (idx, &d) in stolen_public_digests.iter().enumerate() {
+            evil_commit_99.page_digests[idx] = d;
+        }
+        evil_commit_99.batch_commitment =
+            compute_pages_sha3_root(exited_attacker, epoch, &evil_commit_99.page_digests);
+        let ac_evil_99 = sign_ac(evil_commit_99, &vkeys[&exited_attacker]);
+        win.register_commitment(ac_evil_99, &auth).unwrap();
+
+        win.seal_with_challenge_beacon(challenge_gamma).unwrap();
+
+        let mut subs = Vec::new();
+        for (v, cp, mut batch, ac, rcpt) in honest_data {
+            let ch = win.issue_challenge_for(v).unwrap();
+            let proof = PopMiner::answer_challenge(&mut batch, &ch);
+            let sub = sign_sub(ac, proof, rcpt, &vkeys[&v], &vkeys[&cp]);
+            subs.push(AuthenticatedBeaconPopSubmission {
+                challenge: ch,
+                submission: sub,
+            });
+        }
+
+        // Also inject an H-03 oversized-digest DoS submission from v=3 with mismatched epoch
+        // and huge page_digests vector -> must be rejected immediately without OOM or slashing.
+        let mut dos_commit = PopMiner::commit_batch_for_epoch(&evil_batch_3, epoch);
+        dos_commit.page_digests = vec![[0xAAu8; 32]; MAX_POP_PAD_PAGES + 64];
+        dos_commit.pad_pages_mined = dos_commit.page_digests.len();
+        let dos_ch = win.issue_challenge_for(3).unwrap();
+        let dos_proof = PopMiner::answer_challenge(&mut evil_batch_3, &dos_ch);
+        let dos_rcpt = BilateralDeliveryReceipt::issue_from_peer_batch(
+            3,
+            schedule.expected_counterparty(3).unwrap(),
+            epoch,
+            &evil_batch_3.pad_pages,
+            &evil_batch_3.beaver_triples,
+            evil_batch_3.qkd_telemetry,
+            peer_keys
+                .get(&(3, schedule.expected_counterparty(3).unwrap()))
+                .unwrap(),
+        )
+        .unwrap();
+        subs.push(AuthenticatedBeaconPopSubmission {
+            challenge: dos_ch,
+            submission: AuthenticatedPopSubmission {
+                authenticated_commitment: AuthenticatedPopCommitment {
+                    commitment: dos_commit,
+                    validator_sig: placeholder_sig(3),
+                },
+                proof: dos_proof,
+                proof_sig: placeholder_sig(3),
+                peer_receipt: dos_rcpt,
+                counterparty_sig: placeholder_sig(schedule.expected_counterparty(3).unwrap()),
+                provenance: PopTransportProvenance::SimulatedDevnet,
+            },
+        });
+
+        let mut replay = PopReplayRegistry::default();
+        let report =
+            PopEpochCoordinator::run_authenticated_beacon_bilateral_audited_epoch_with_policy(
+                &win,
+                &active_validators,
+                &peer_keys,
+                &BTreeMap::new(),
+                &mut tok,
+                &mut replay,
+                &subs,
+                &PopAuditPolicy::default(),
+                &auth,
+                true,
+            )
+            .unwrap();
+
+        assert_eq!(
+            report.accepted.len(),
+            3,
+            "C-01: all 3 honest validators must be accepted despite commitment digest copying"
+        );
+        for &v in &[0u64, 1, 2] {
+            assert_eq!(
+                tok.vault(v).unwrap().bond,
+                req_bond,
+                "C-01: honest validator {v} must suffer 0% slashing"
+            );
+            assert!(tok.vault(v).unwrap().is_eligible_for_consensus());
+        }
+        assert!(
+            report
+                .rejected
+                .iter()
+                .any(|(vid, err, _)| *vid == 3 && matches!(err, PopError::InvalidParameter(_))),
+            "H-03: oversized digest submission must be rejected with InvalidParameter"
+        );
+
+        // 2. M-10: Batch with 1 pad page and 1 Beaver triple (0 usable resources after sacrifice)
+        //    must be rejected in both commit window and proof verifier.
+        let mut tiny_batch = PopMiner::mine_pad_batch(0, 1, 1).unwrap();
+        let tiny_commit = PopMiner::commit_batch_for_epoch(&tiny_batch, 2);
+        let tiny_ch = PopAuditor::issue_challenge(0, 2);
+        let tiny_proof = PopMiner::answer_challenge(&mut tiny_batch, &tiny_ch);
+        let tiny_err = PopAuditor::verify_proof(&tiny_commit, &tiny_ch, &tiny_proof).unwrap_err();
+        assert!(
+            matches!(tiny_err, PopError::EmptyBatch(_)),
+            "M-10: zero-usable-resource batch (1 page, 1 triple) must be rejected, got {tiny_err:?}"
+        );
+        let mut win_m10 = PopPreBeaconCommitWindow::open(2, pairing_gamma).unwrap();
+        let ac_tiny = sign_ac(tiny_commit, &vkeys[&0]);
+        assert!(
+            matches!(
+                win_m10.register_commitment(ac_tiny, &auth),
+                Err(PopError::EmptyBatch(_))
+            ),
+            "M-10: commit window must reject < 2 pages or < 2 triples"
+        );
+
+        // 3. M-09: PopReplayRegistry::prune_to_budget must preserve prior-epoch compact anchors
+        //    (seen_batch_commitments, seen_beaver_commitments, seen_receipt_macs, seen_pad_fingerprints)
+        //    even when a single later epoch saturates MAX_SERIALIZED_BYTES with bulky per-item digests.
+        let mut reg = PopReplayRegistry::default();
+        let prior_batch_tag = [0x11u8; 32];
+        let prior_beaver_tag = [0x22u8; 32];
+        let prior_rcpt_mac = [0x33u8; 16];
+        reg.seen_batch_commitments.insert(prior_batch_tag, (1, 10));
+        reg.seen_beaver_commitments.insert(prior_beaver_tag, (1, 10));
+        reg.seen_receipt_macs.insert(prior_rcpt_mac, (1, 10));
+        reg.seen_pad_fingerprints.insert((111u128, 222u128), (1, 10));
+        // Flood epoch 11 with 360,000 bulky per-triple digests (~17.28 MiB > 16 MiB MAX_SERIALIZED_BYTES).
+        for i in 0u32..360_000 {
+            let mut d = [0u8; 32];
+            d[0..4].copy_from_slice(&i.to_le_bytes());
+            d[4] = 0xEE;
+            reg.seen_beaver_fingerprints.insert(d, (2, 11));
+        }
+        assert!(reg.estimated_serialized_bytes() > PopReplayRegistry::MAX_SERIALIZED_BYTES);
+        reg.prune_to_budget(11);
+        assert!(reg.estimated_serialized_bytes() <= PopReplayRegistry::MAX_SERIALIZED_BYTES);
+        assert!(
+            reg.seen_batch_commitments.contains_key(&prior_batch_tag),
+            "M-09: prior-epoch batch commitment anchor must NOT be evicted by bulky current-epoch digests"
+        );
+        assert!(
+            reg.seen_beaver_commitments.contains_key(&prior_beaver_tag),
+            "M-09: prior-epoch beaver commitment anchor must NOT be evicted"
+        );
+        assert!(
+            reg.seen_receipt_macs.contains_key(&prior_rcpt_mac),
+            "M-09: prior-epoch receipt MAC anchor must NOT be evicted"
+        );
+        assert!(
+            reg.seen_pad_fingerprints.contains_key(&(111u128, 222u128)),
+            "M-09: prior-epoch pad sample fingerprint must NOT be evicted"
+        );
     }
 }

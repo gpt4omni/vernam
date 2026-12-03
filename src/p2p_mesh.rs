@@ -749,6 +749,24 @@ impl PeerBanManager {
         false
     }
 
+    /// M-03: Returns `true` ONLY when the peer's `/24` (IPv4) or `/48` (IPv6) subnet prefix has
+    /// reached `SUBNET_BAN_STRIKE_THRESHOLD` active strikes.
+    pub fn is_subnet_banned_with_ip(
+        &self,
+        peer_addr: &str,
+        resolved_ip: Option<IpAddr>,
+        now_secs: u64,
+    ) -> bool {
+        let Ok(Some(prefix)) =
+            fine_prefix_of_peer(peer_addr, resolved_ip, self.allow_loopback_multi)
+        else {
+            return false;
+        };
+        self.subnet_strikes
+            .get(&prefix)
+            .is_some_and(|&(s, exp)| now_secs < exp && s >= SUBNET_BAN_STRIKE_THRESHOLD)
+    }
+
     /// Current accumulated misbehavior score for `peer_addr`.
     pub fn score_of(&self, peer_addr: &str) -> u32 {
         let key = normalize_ban_key(peer_addr, self.allow_loopback_multi);
@@ -1060,8 +1078,17 @@ impl AntiEclipsePeerTable {
         bans: &PeerBanManager,
         now_secs: u64,
     ) -> Result<bool, String> {
+        // M-04: Preserve any previously stored `resolved_ip` across table entries so expiring
+        // `peer_ip_cache` never overwrites a known IP with `None`!
         if peer.resolved_ip.is_none() {
-            peer.resolved_ip = cached_or_literal_peer_ip(&peer.addr);
+            peer.resolved_ip = self
+                .new_table
+                .get(&peer.addr)
+                .and_then(|p| p.resolved_ip)
+                .or_else(|| self.tried.get(&peer.addr).and_then(|p| p.resolved_ip))
+                .or_else(|| self.inbound.get(&peer.addr).and_then(|p| p.resolved_ip))
+                .or_else(|| self.outbound.get(&peer.addr).and_then(|p| p.resolved_ip))
+                .or_else(|| cached_or_literal_peer_ip(&peer.addr));
         }
         if bans.is_banned_with_ip(&peer.addr, peer.resolved_ip, now_secs) {
             return Err("peer is banned".to_string());
@@ -1222,8 +1249,17 @@ impl AntiEclipsePeerTable {
         bans: &PeerBanManager,
         now_secs: u64,
     ) -> Result<(), String> {
+        // M-04: Preserve any previously stored `resolved_ip` across table entries so expiring
+        // `peer_ip_cache` never overwrites a known IP with `None`!
         if peer.resolved_ip.is_none() {
-            peer.resolved_ip = cached_or_literal_peer_ip(&peer.addr);
+            peer.resolved_ip = self
+                .inbound
+                .get(&peer.addr)
+                .and_then(|p| p.resolved_ip)
+                .or_else(|| self.tried.get(&peer.addr).and_then(|p| p.resolved_ip))
+                .or_else(|| self.new_table.get(&peer.addr).and_then(|p| p.resolved_ip))
+                .or_else(|| self.outbound.get(&peer.addr).and_then(|p| p.resolved_ip))
+                .or_else(|| cached_or_literal_peer_ip(&peer.addr));
         }
         if bans.is_banned_with_ip(&peer.addr, peer.resolved_ip, now_secs) {
             return Err("inbound peer is banned".to_string());
@@ -1337,9 +1373,21 @@ impl AntiEclipsePeerTable {
         self.new_table.remove(addr);
     }
 
-    /// Remove a banned peer AND any non-anchor entries sharing its resolved IP or fine subnet
-    /// prefix from every table immediately (M-15, H-29).
+    /// Remove a banned peer AND any non-anchor entries sharing its exact resolved IP (without
+    /// collateral `/24` or `/48` subnet eviction on a single strike, `M-03`).
     pub fn evict_banned(&mut self, addr: &str) {
+        self.evict_banned_inner(addr, false);
+    }
+
+    /// M-03: Remove a banned peer (and exact-IP aliases), purging same-`/24` (IPv4) / `/48` (IPv6)
+    /// non-anchor neighbors ONLY when `bans` has reached `SUBNET_BAN_STRIKE_THRESHOLD` (4 strikes)
+    /// for that subnet!
+    pub fn evict_banned_with_manager(
+        &mut self,
+        addr: &str,
+        bans: &PeerBanManager,
+        now_secs: u64,
+    ) {
         let target_ip = self
             .new_table
             .get(addr)
@@ -1348,9 +1396,26 @@ impl AntiEclipsePeerTable {
             .or_else(|| self.outbound.get(addr))
             .and_then(|p| p.resolved_ip)
             .or_else(|| cached_or_literal_peer_ip(addr));
-        let target_fine = fine_prefix_of_peer(addr, target_ip, self.policy.allow_loopback_multi)
-            .ok()
-            .flatten();
+        let subnet_banned = bans.is_subnet_banned_with_ip(addr, target_ip, now_secs);
+        self.evict_banned_inner(addr, subnet_banned);
+    }
+
+    fn evict_banned_inner(&mut self, addr: &str, purge_subnet: bool) {
+        let target_ip = self
+            .new_table
+            .get(addr)
+            .or_else(|| self.tried.get(addr))
+            .or_else(|| self.inbound.get(addr))
+            .or_else(|| self.outbound.get(addr))
+            .and_then(|p| p.resolved_ip)
+            .or_else(|| cached_or_literal_peer_ip(addr));
+        let target_fine = if purge_subnet {
+            fine_prefix_of_peer(addr, target_ip, self.policy.allow_loopback_multi)
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
         let matches = |candidate: &str, cand_ip: Option<IpAddr>| -> bool {
             if candidate == addr {
                 return true;
@@ -1361,7 +1426,8 @@ impl AntiEclipsePeerTable {
             {
                 return true;
             }
-            if let Some(ref tf) = target_fine
+            if purge_subnet
+                && let Some(ref tf) = target_fine
                 && fine_prefix_of_peer(candidate, eff_cand_ip, self.policy.allow_loopback_multi)
                     .ok()
                     .flatten()
@@ -1885,21 +1951,74 @@ mod tests {
         tbl.promote_verified_dialback(p_b, &bans, now).unwrap();
         tbl.promote_verified_dialback(p_c, &bans, now).unwrap();
 
-        // Ban peer A -> evict_banned MUST purge BOTH peer A and same-subnet peer B, keeping peer C!
+        // M-03: A single peer ban (1 strike < SUBNET_BAN_STRIKE_THRESHOLD = 4) MUST evict ONLY
+        // banned peer A (and exact-IP aliases), keeping innocent datacenter /24 neighbor B alive!
         bans.record_offense("198.51.100.10:8080", BanReason::Equivocation, now);
         assert!(bans.is_banned("198.51.100.10:8080", now));
-        tbl.evict_banned("198.51.100.10:8080");
+        tbl.evict_banned_with_manager("198.51.100.10:8080", &bans, now);
         assert!(
             !tbl.tried.contains_key("198.51.100.10:8080"),
             "banned peer must be evicted"
         );
         assert!(
-            !tbl.tried.contains_key("198.51.100.11:8080"),
-            "M-15: evict_banned must purge matching /24 subnet alias"
+            tbl.tried.contains_key("198.51.100.11:8080"),
+            "M-03: single-strike ban must NOT collaterally evict innocent /24 neighbor"
         );
         assert!(
             tbl.tried.contains_key("203.0.113.20:8080"),
             "unrelated /24 peer must remain"
+        );
+
+        // Once the /24 subnet accumulates SUBNET_BAN_STRIKE_THRESHOLD (4) strikes, subnet-wide
+        // eviction MUST purge same-subnet non-anchor peer B while keeping unrelated peer C!
+        for host_octet in [12u8, 13, 14] {
+            bans.record_offense(
+                &format!("198.51.100.{host_octet}:8080"),
+                BanReason::Equivocation,
+                now,
+            );
+        }
+        tbl.evict_banned_with_manager("198.51.100.14:8080", &bans, now);
+        assert!(
+            !tbl.tried.contains_key("198.51.100.11:8080"),
+            "M-03: /24 subnet eviction must trigger once SUBNET_BAN_STRIKE_THRESHOLD is reached"
+        );
+        assert!(
+            tbl.tried.contains_key("203.0.113.20:8080"),
+            "unrelated /24 peer must remain"
+        );
+
+        // M-04: insert_unverified and admit_inbound must preserve stored resolved_ip even after
+        // peer_ip_cache expires/clears so IP-keyed bans and subnet caps are never bypassed!
+        let m04_host = "m04-sticky.example:8080";
+        let m04_ip: IpAddr = "198.51.101.42".parse().unwrap();
+        cache_resolved_peer_ip(m04_host, m04_ip);
+        let p_in = make_peer(40, m04_host);
+        assert_eq!(p_in.resolved_ip, Some(m04_ip));
+        tbl.insert_unverified(p_in.clone(), &bans, now).unwrap();
+        tbl.admit_inbound(p_in, &bans, now).unwrap();
+        peer_ip_cache().lock().unwrap().clear();
+        // Re-insert / re-admit with resolved_ip == None after cache expiry.
+        let mut p_refresh = make_peer(40, m04_host);
+        assert_eq!(p_refresh.resolved_ip, None);
+        tbl.insert_unverified(p_refresh.clone(), &bans, now).unwrap();
+        tbl.admit_inbound(p_refresh.clone(), &bans, now).unwrap();
+        assert_eq!(
+            tbl.new_table.get(m04_host).and_then(|p| p.resolved_ip),
+            Some(m04_ip),
+            "M-04: insert_unverified must preserve stored resolved_ip after cache expiry"
+        );
+        assert_eq!(
+            tbl.inbound.get(m04_host).and_then(|p| p.resolved_ip),
+            Some(m04_ip),
+            "M-04: admit_inbound must preserve stored resolved_ip after cache expiry"
+        );
+        // Ban by IP: re-admit with None resolved_ip must STILL be rejected using preserved IP!
+        bans.record_offense("198.51.101.42:9999", BanReason::Equivocation, now);
+        p_refresh.resolved_ip = None;
+        assert!(
+            tbl.admit_inbound(p_refresh, &bans, now).is_err(),
+            "M-04: preserved resolved_ip must keep IP-banned hostname rejected after cache expiry"
         );
     }
 
