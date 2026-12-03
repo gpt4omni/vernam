@@ -2132,6 +2132,17 @@ pub struct PendingMultiAssetStreamClose {
     pub mature_at_epoch: u64,
 }
 
+/// Minimum allowed challenge window for multi-asset stream unilateral closes (epochs, `HIGH-16`).
+pub const MIN_STREAM_CHALLENGE_EPOCHS: u64 = 5;
+
+/// Maximum allowed challenge window for multi-asset stream unilateral closes (epochs, `HIGH-16`).
+pub const MAX_STREAM_CHALLENGE_EPOCHS: u64 = 10_000;
+
+/// Maximum total chain length (including the base asset) for nested `BackedTurnstile` assets
+/// (`MED-10`). A chain of 64 assets (base + 63 wrappers) is valid across create, mint, transfer,
+/// and burn; depth 65 (64th wrapper) is rejected at creation time.
+pub const MAX_BACKED_TURNSTILE_DEPTH: usize = 64;
+
 /// Active or settled multi-asset [`vernam_rs::it_stream_channel::ItStreamChannel`] L1 escrow record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MultiAssetStreamEscrow {
@@ -2141,6 +2152,8 @@ pub struct MultiAssetStreamEscrow {
     pub payee: VernamAddress,
     pub deposit: u64,
     pub cheater_bond: u64,
+    /// Fixed bounded challenge window pinned at channel open (`HIGH-16`).
+    pub challenge_window_epochs: u64,
     pub settled: bool,
     pub pending_unilateral: Option<PendingMultiAssetStreamClose>,
 }
@@ -2494,7 +2507,7 @@ impl SignedStreamUnilateralCloseAuth {
     }
 }
 
-/// Payer WOTS+-signed authorization to open a multi-asset streaming channel escrow (`CRIT-08`).
+/// Payer WOTS+-signed authorization to open a multi-asset streaming channel escrow (`CRIT-08`, `HIGH-16`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignedStreamOpenAuth {
     pub chain_id: u64,
@@ -2504,6 +2517,8 @@ pub struct SignedStreamOpenAuth {
     pub payee: VernamAddress,
     pub deposit: u64,
     pub cheater_bond: u64,
+    /// Bounded unilateral close challenge window pinned immutably at open (`HIGH-16`).
+    pub challenge_window_epochs: u64,
     pub payer_sig: OtsSignature,
 }
 
@@ -2518,6 +2533,7 @@ impl SignedStreamOpenAuth {
         payee: VernamAddress,
         deposit: u64,
         cheater_bond: u64,
+        challenge_window_epochs: u64,
     ) -> [u8; 32] {
         let mut h = Sha3_256::new();
         h.update(ASSET_STREAM_OPEN_DOMAIN_V1);
@@ -2528,6 +2544,7 @@ impl SignedStreamOpenAuth {
         h.update(payee.as_bytes());
         h.update(&deposit.to_le_bytes());
         h.update(&cheater_bond.to_le_bytes());
+        h.update(&challenge_window_epochs.to_le_bytes());
         h.finalize()
     }
 
@@ -2543,7 +2560,15 @@ impl SignedStreamOpenAuth {
         payee: VernamAddress,
         deposit: u64,
         cheater_bond: u64,
+        challenge_window_epochs: u64,
     ) -> Result<Self, SovereignAssetError> {
+        if !(MIN_STREAM_CHALLENGE_EPOCHS..=MAX_STREAM_CHALLENGE_EPOCHS)
+            .contains(&challenge_window_epochs)
+        {
+            return Err(SovereignAssetError::StreamEscrowError(format!(
+                "challenge_window_epochs {challenge_window_epochs} outside [{MIN_STREAM_CHALLENGE_EPOCHS}, {MAX_STREAM_CHALLENGE_EPOCHS}]"
+            )));
+        }
         let payer_pubkey = payer_tree.public_key();
         let digest = Self::canonical_digest(
             chain_id,
@@ -2553,6 +2578,7 @@ impl SignedStreamOpenAuth {
             payee,
             deposit,
             cheater_bond,
+            challenge_window_epochs,
         );
         let payer_sig = payer_tree.sign_with_verified_leaf(
             payer_seed,
@@ -2569,6 +2595,7 @@ impl SignedStreamOpenAuth {
             payee,
             deposit,
             cheater_bond,
+            challenge_window_epochs,
             payer_sig,
         })
     }
@@ -2586,7 +2613,15 @@ impl SignedStreamOpenAuth {
         payee: VernamAddress,
         deposit: u64,
         cheater_bond: u64,
+        challenge_window_epochs: u64,
     ) -> Result<Self, SovereignAssetError> {
+        if !(MIN_STREAM_CHALLENGE_EPOCHS..=MAX_STREAM_CHALLENGE_EPOCHS)
+            .contains(&challenge_window_epochs)
+        {
+            return Err(SovereignAssetError::StreamEscrowError(format!(
+                "challenge_window_epochs {challenge_window_epochs} outside [{MIN_STREAM_CHALLENGE_EPOCHS}, {MAX_STREAM_CHALLENGE_EPOCHS}]"
+            )));
+        }
         let payer_pubkey = payer_tree.public_key();
         let digest = Self::canonical_digest(
             chain_id,
@@ -2596,6 +2631,7 @@ impl SignedStreamOpenAuth {
             payee,
             deposit,
             cheater_bond,
+            challenge_window_epochs,
         );
         let payer_sig = payer_tree.sign_leaf_raw(
             payer_seed,
@@ -2612,11 +2648,12 @@ impl SignedStreamOpenAuth {
             payee,
             deposit,
             cheater_bond,
+            challenge_window_epochs,
             payer_sig,
         })
     }
 
-    /// Verify chain binding and payer WOTS+ signature, returning `(payer_addr, digest)`.
+    /// Verify chain binding, bounded challenge window, and payer WOTS+ signature, returning `(payer_addr, digest)`.
     pub fn verify(
         &self,
         expected_chain_id: u64,
@@ -2627,6 +2664,14 @@ impl SignedStreamOpenAuth {
                 got: self.chain_id,
             });
         }
+        if !(MIN_STREAM_CHALLENGE_EPOCHS..=MAX_STREAM_CHALLENGE_EPOCHS)
+            .contains(&self.challenge_window_epochs)
+        {
+            return Err(SovereignAssetError::StreamEscrowError(format!(
+                "challenge_window_epochs {} outside [{MIN_STREAM_CHALLENGE_EPOCHS}, {MAX_STREAM_CHALLENGE_EPOCHS}]",
+                self.challenge_window_epochs
+            )));
+        }
         let digest = Self::canonical_digest(
             self.chain_id,
             self.channel_id,
@@ -2635,6 +2680,7 @@ impl SignedStreamOpenAuth {
             self.payee,
             self.deposit,
             self.cheater_bond,
+            self.challenge_window_epochs,
         );
         verify_ots_signature(
             &self.payer_pubkey,
@@ -3173,10 +3219,12 @@ impl MultiAssetLedger {
             if backing_asset.ct_eq(&asset_id) || !self.assets.contains_key(&backing_asset) {
                 return Err(SovereignAssetError::AssetNotFound(backing_asset));
             }
-            // L-03: Walk the backing chain and forbid wrapping any asset whose immutable controls
-            // disallow turnstile wrapping (default false when burn_bps > 0 to prevent fee evasion).
+            // L-03 & MED-10: Walk the backing chain, forbidding wrapping any asset whose immutable
+            // controls disallow turnstile wrapping AND strictly failing closed if adding this
+            // wrapper would exceed MAX_BACKED_TURNSTILE_DEPTH (64 total chain nodes including base).
             let mut cur_backing = backing_asset;
-            for _ in 0..64 {
+            let mut reached_base = false;
+            for _ in 0..(MAX_BACKED_TURNSTILE_DEPTH - 1) {
                 let backing = self
                     .assets
                     .get(&cur_backing)
@@ -3193,8 +3241,16 @@ impl MultiAssetLedger {
                     } => {
                         cur_backing = next_backing;
                     }
-                    _ => break,
+                    _ => {
+                        reached_base = true;
+                        break;
+                    }
                 }
+            }
+            if !reached_base {
+                return Err(SovereignAssetError::PolicyViolation(
+                    "BackedTurnstile nesting depth exceeds safe limit".into(),
+                ));
             }
         }
         let initial_minted = match manifest.supply_policy {
@@ -3283,7 +3339,7 @@ impl MultiAssetLedger {
         participants: &[VernamAddress],
     ) -> Result<(), SovereignAssetError> {
         let mut cur_id = asset_id;
-        for _ in 0..64 {
+        for _ in 0..MAX_BACKED_TURNSTILE_DEPTH {
             let asset = self
                 .assets
                 .get(&cur_id)
@@ -3512,9 +3568,9 @@ impl MultiAssetLedger {
                 ratio_num,
                 ratio_den,
             } => {
-                // CRIT-09: Enforce backing_asset (and any transitive backing chain) paused,
-                // allowlist_only (for both depositor signer and minted recipient), and burn_bps.
-                self.check_backing_chain_controls(backing_asset, &[signer, to])?;
+                // CRIT-09 & MED-10: Check `asset_id` uniformly across create/mint/transfer/burn
+                // so depth-limit enforcement is 100% consistent.
+                self.check_backing_chain_controls(asset_id, &[signer, to])?;
                 let backing = self
                     .assets
                     .get(&backing_asset)
@@ -3965,6 +4021,7 @@ impl MultiAssetLedger {
                 payee,
                 deposit,
                 cheater_bond,
+                challenge_window_epochs: open_auth.challenge_window_epochs,
                 settled: false,
                 pending_unilateral: None,
             },
@@ -4185,10 +4242,11 @@ impl MultiAssetLedger {
         claim: &SignedStreamUnilateralCloseAuth,
         current_epoch: u64,
     ) -> Result<(), SovereignAssetError> {
-        if claim.challenge_window_epochs == 0 {
-            return Err(SovereignAssetError::StreamEscrowError(
-                "challenge_window_epochs must be >= 1".into(),
-            ));
+        if current_epoch < self.last_observed_epoch {
+            return Err(SovereignAssetError::PolicyViolation(format!(
+                "consensus epoch regression: {current_epoch} < {}",
+                self.last_observed_epoch
+            )));
         }
         let (initiator, claim_digest) = claim.verify(self.chain_id)?;
         let escrow_key = stream_escrow_key(claim.payer, claim.payee, claim.asset_id, claim.channel_id);
@@ -4211,6 +4269,13 @@ impl MultiAssetLedger {
             return Err(SovereignAssetError::StreamEscrowError(
                 "unilateral close already pending on this stream channel".into(),
             ));
+        }
+        // HIGH-16: Enforce exact match against the bounded challenge window pinned at open.
+        if claim.challenge_window_epochs != escrow.challenge_window_epochs {
+            return Err(SovereignAssetError::StreamEscrowError(format!(
+                "unilateral claim challenge_window_epochs {} does not match channel pinned window {}",
+                claim.challenge_window_epochs, escrow.challenge_window_epochs
+            )));
         }
         let is_payer = ct_eq_32(initiator.as_bytes(), escrow.payer.as_bytes());
         let is_payee = ct_eq_32(initiator.as_bytes(), escrow.payee.as_bytes());
@@ -4254,8 +4319,13 @@ impl MultiAssetLedger {
             .check_unspent(initiator, claim.initiator_sig.leaf_index, claim_digest)
             .map_err(|e| SovereignAssetError::ReplayDetected(e.to_string()))?;
         let mature_at_epoch = current_epoch
-            .checked_add(claim.challenge_window_epochs)
+            .checked_add(escrow.challenge_window_epochs)
             .ok_or(SovereignAssetError::ArithmeticOverflow("mature_at_epoch"))?;
+        if mature_at_epoch == u64::MAX {
+            return Err(SovereignAssetError::ArithmeticOverflow(
+                "mature_at_epoch_unreachable",
+            ));
+        }
         self.spent_leaves
             .mark_spent(initiator, claim.initiator_sig.leaf_index, claim_digest)
             .map_err(|e| SovereignAssetError::ReplayDetected(e.to_string()))?;
@@ -4269,12 +4339,13 @@ impl MultiAssetLedger {
                 mature_at_epoch,
             });
         }
+        self.last_observed_epoch = current_epoch;
         Ok(())
     }
 
     /// Contest a cheating payer's stale unilateral close with a strictly higher payer-signed
     /// [`SignedStreamCheckpoint`] during the inclusive challenge window (`current_epoch <= mature_at_epoch`),
-    /// slashing 100% of `deposit + cheater_bond` to the honest payee (`H-01`).
+    /// slashing 100% of `deposit + cheater_bond` to the honest payee (`H-01`, `MED-11`).
     pub fn contest_unilateral_stream_close_and_slash(
         &mut self,
         channel_id: u64,
@@ -4284,6 +4355,12 @@ impl MultiAssetLedger {
         newer_checkpoint: &SignedStreamCheckpoint,
         current_epoch: u64,
     ) -> Result<(), SovereignAssetError> {
+        if current_epoch < self.last_observed_epoch {
+            return Err(SovereignAssetError::PolicyViolation(format!(
+                "consensus epoch regression: {current_epoch} < {}",
+                self.last_observed_epoch
+            )));
+        }
         let escrow_key = stream_escrow_key(payer, payee, asset_id, channel_id);
         let escrow = self
             .stream_escrows
@@ -4341,11 +4418,12 @@ impl MultiAssetLedger {
             e.settled = true;
             e.pending_unilateral = None;
         }
+        self.last_observed_epoch = current_epoch;
         Ok(())
     }
 
     /// Finalize an uncontested unilateral stream close strictly after the challenge window matures
-    /// (`current_epoch > mature_at_epoch`) (`H-01`).
+    /// (`current_epoch > mature_at_epoch`) (`H-01`, `MED-11`).
     pub fn finalize_unilateral_stream_close(
         &mut self,
         channel_id: u64,
@@ -4354,6 +4432,12 @@ impl MultiAssetLedger {
         payee: VernamAddress,
         current_epoch: u64,
     ) -> Result<(), SovereignAssetError> {
+        if current_epoch < self.last_observed_epoch {
+            return Err(SovereignAssetError::PolicyViolation(format!(
+                "consensus epoch regression: {current_epoch} < {}",
+                self.last_observed_epoch
+            )));
+        }
         let escrow_key = stream_escrow_key(payer, payee, asset_id, channel_id);
         let escrow = self
             .stream_escrows
@@ -4398,6 +4482,7 @@ impl MultiAssetLedger {
             e.settled = true;
             e.pending_unilateral = None;
         }
+        self.last_observed_epoch = current_epoch;
         Ok(())
     }
 
@@ -5184,6 +5269,7 @@ mod tests {
             payee,
             10_000,
             1_000,
+            5,
         )
         .expect("sign open stream");
         ledger
@@ -5679,6 +5765,7 @@ mod tests {
             payee,
             1_000,
             100,
+            5,
         )
         .unwrap();
         assert!(ledger.open_stream_channel(&atk_open).is_err());
@@ -5694,6 +5781,7 @@ mod tests {
             payee,
             10_000,
             1_000,
+            5,
         )
         .unwrap();
         ledger.open_stream_channel(&open_auth).unwrap();
@@ -6203,6 +6291,7 @@ mod tests {
             payee,
             1_000,
             100,
+            5,
         )
         .unwrap();
         ledger.open_stream_channel(&squat_open).unwrap();
@@ -6217,6 +6306,7 @@ mod tests {
             payee,
             10_000,
             2_000,
+            5,
         )
         .unwrap();
         ledger.open_stream_channel(&honest_open).unwrap();
@@ -6366,5 +6456,262 @@ mod tests {
             ledger.apply_signed_op(&create_wrap, 1),
             Err(SovereignAssetError::PolicyViolation(_))
         ));
+    }
+
+    #[test]
+    fn test_r15_high16_med10_med11_bounded_window_nesting_depth_and_epoch_monotonicity() {
+        let (payer_seed, payer_tree, payer) = make_keypair(0xF1);
+        let (payee_seed, payee_tree, payee) = make_keypair(0xF2);
+        let creator_seed = OtsSecretSeed::from_master_seed(&[0xF3; 32]);
+        let creator_tree =
+            OtsMerkleTree::from_seed(&creator_seed, creator_seed.derive_pub_seed(), 8).unwrap();
+        let creator = creator_tree.address();
+
+        let mut ledger = MultiAssetLedger::new(1);
+        ledger.genesis_mint_vrnm(payer, 50_000).unwrap();
+        ledger.genesis_mint_vrnm(creator, 50_000).unwrap();
+
+        // HIGH-16: Out-of-bounds challenge_window_epochs rejected at open (1 < 5 and > 10_000)
+        assert!(SignedStreamOpenAuth::sign(
+            &payer_tree,
+            &payer_seed,
+            0,
+            1,
+            900,
+            AssetId::VRNM,
+            payee,
+            10_000,
+            1_000,
+            1,
+        )
+        .is_err());
+        assert!(SignedStreamOpenAuth::sign(
+            &payer_tree,
+            &payer_seed,
+            0,
+            1,
+            900,
+            AssetId::VRNM,
+            payee,
+            10_000,
+            1_000,
+            MAX_STREAM_CHALLENGE_EPOCHS + 1,
+        )
+        .is_err());
+
+        let open = SignedStreamOpenAuth::sign(
+            &payer_tree,
+            &payer_seed,
+            0,
+            1,
+            900,
+            AssetId::VRNM,
+            payee,
+            10_000,
+            1_000,
+            10,
+        )
+        .unwrap();
+        ledger.open_stream_channel(&open).unwrap();
+
+        // HIGH-16: Attempting to inflate window to u64::MAX - 50 or compress to 1 MUST fail!
+        let lockup_claim = SignedStreamUnilateralCloseAuth::sign(
+            &payee_tree,
+            &payee_seed,
+            0,
+            1,
+            900,
+            AssetId::VRNM,
+            payer,
+            payee,
+            0,
+            0,
+            10_000,
+            u64::MAX - 50,
+            None,
+        )
+        .unwrap();
+        assert!(ledger.initiate_unilateral_stream_close(&lockup_claim, 50).is_err());
+
+        let compressed_claim = SignedStreamUnilateralCloseAuth::sign(
+            &payer_tree,
+            &payer_seed,
+            1,
+            1,
+            900,
+            AssetId::VRNM,
+            payer,
+            payee,
+            0,
+            0,
+            10_000,
+            1,
+            None,
+        )
+        .unwrap();
+        assert!(ledger.initiate_unilateral_stream_close(&compressed_claim, 50).is_err());
+
+        // Valid pinned window = 10 advances last_observed_epoch to 50
+        let valid_claim = SignedStreamUnilateralCloseAuth::sign(
+            &payer_tree,
+            &payer_seed,
+            2,
+            1,
+            900,
+            AssetId::VRNM,
+            payer,
+            payee,
+            0,
+            0,
+            10_000,
+            10,
+            None,
+        )
+        .unwrap();
+        ledger.initiate_unilateral_stream_close(&valid_claim, 50).unwrap();
+
+        // MED-11: Regressed epoch 49 (< 50) MUST be rejected on contest and finalize!
+        let newer_ckpt = SignedStreamCheckpoint::sign(
+            &payer_tree,
+            &payer_seed,
+            3,
+            1,
+            900,
+            AssetId::VRNM,
+            payee,
+            1,
+            2_000,
+        )
+        .unwrap();
+        assert!(ledger
+            .contest_unilateral_stream_close_and_slash(
+                900,
+                AssetId::VRNM,
+                payer,
+                payee,
+                &newer_ckpt,
+                49,
+            )
+            .is_err());
+        assert!(ledger
+            .finalize_unilateral_stream_close(900, AssetId::VRNM, payer, payee, 49)
+            .is_err());
+        ledger
+            .finalize_unilateral_stream_close(900, AssetId::VRNM, payer, payee, 61)
+            .unwrap();
+
+        // Regressed epoch 60 (< 61) on initiate MUST also be rejected!
+        let open2 = SignedStreamOpenAuth::sign(
+            &payer_tree,
+            &payer_seed,
+            4,
+            1,
+            901,
+            AssetId::VRNM,
+            payee,
+            5_000,
+            500,
+            10,
+        )
+        .unwrap();
+        ledger.open_stream_channel(&open2).unwrap();
+        let claim2 = SignedStreamUnilateralCloseAuth::sign(
+            &payer_tree,
+            &payer_seed,
+            5,
+            1,
+            901,
+            AssetId::VRNM,
+            payer,
+            payee,
+            0,
+            0,
+            5_000,
+            10,
+            None,
+        )
+        .unwrap();
+        assert!(ledger.initiate_unilateral_stream_close(&claim2, 60).is_err());
+
+        // MED-10: Chain MAX_BACKED_TURNSTILE_DEPTH - 1 (63) wrappers over VRNM (64 total nodes).
+        // 64th node is valid across create/mint/transfer/burn; 65th node fails at CreateAsset!
+        let mut cur_backing = AssetId::VRNM;
+        let mut nonce = 0u64;
+        let mut leaf = 0u32;
+        for depth in 1..MAX_BACKED_TURNSTILE_DEPTH {
+            let mut controls = AssetControls::trustless_immutable(0);
+            controls.allow_turnstile_wrapping = true;
+            let m = AssetManifest {
+                version: ASSET_MANIFEST_VERSION,
+                symbol: format!("W{depth}"),
+                name: format!("Wrapped{depth}"),
+                decimals: 0,
+                creator,
+                creator_nonce: depth as u64,
+                supply_policy: AssetSupplyPolicy::BackedTurnstile {
+                    backing_asset: cur_backing,
+                    ratio_num: 1,
+                    ratio_den: 1,
+                },
+                privacy_mode: AssetPrivacyMode::ExpressPublic,
+                controls,
+                metadata_hash: [depth as u8; 32],
+            };
+            let op = SignedAssetOp::sign(
+                &creator_tree,
+                &creator_seed,
+                leaf,
+                1,
+                nonce,
+                AssetOpPayload::CreateAsset {
+                    manifest: m.clone(),
+                    initial_recipient: creator,
+                },
+            )
+            .unwrap();
+            ledger.apply_signed_op(&op, 100).unwrap();
+            cur_backing = m.derive_asset_id().unwrap();
+            nonce += 1;
+            leaf += 1;
+        }
+        // 64th wrapper (65th node) MUST fail closed at creation time!
+        let mut deep_controls = AssetControls::trustless_immutable(0);
+        deep_controls.allow_turnstile_wrapping = true;
+        let too_deep = AssetManifest {
+            version: ASSET_MANIFEST_VERSION,
+            symbol: "W64".to_owned(),
+            name: "Wrapped64".to_owned(),
+            decimals: 0,
+            creator,
+            creator_nonce: 64,
+            supply_policy: AssetSupplyPolicy::BackedTurnstile {
+                backing_asset: cur_backing,
+                ratio_num: 1,
+                ratio_den: 1,
+            },
+            privacy_mode: AssetPrivacyMode::ExpressPublic,
+            controls: deep_controls,
+            metadata_hash: [64u8; 32],
+        };
+        let bad_create = SignedAssetOp::sign(
+            &creator_tree,
+            &creator_seed,
+            leaf,
+            1,
+            nonce,
+            AssetOpPayload::CreateAsset {
+                manifest: too_deep,
+                initial_recipient: creator,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            ledger.apply_signed_op(&bad_create, 100),
+            Err(SovereignAssetError::PolicyViolation(_))
+        ));
+        ledger
+            .check_backing_chain_controls(cur_backing, &[creator])
+            .unwrap();
+        ledger.verify_all_conservation().unwrap();
     }
 }
