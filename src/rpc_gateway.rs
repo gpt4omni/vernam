@@ -318,6 +318,12 @@ pub struct StatelessGatewayState {
     /// H-7: Proof IDs that were ACTUALLY accepted by at least one upstream P2P node
     /// (`accepted_nodes > 0`). Only proofs in this set short-circuit as `already_processed`.
     relayed_fraud_ids: BTreeSet<[u8; 32]>,
+    /// M-02: Validator IDs whose equivocation proof has already been accepted by >= 1 upstream
+    /// P2P node, preventing distinct-proof_id or post-eviction upstream fanout amplification.
+    relayed_slashed_validators: BTreeSet<u64>,
+    /// M-01: Monotonic state version incremented on every mutation to `light_client` or
+    /// `auth_registry`, preventing TOCTOU clobbering during lock-free header sync.
+    state_version: u64,
 }
 
 impl StatelessGatewayState {
@@ -349,6 +355,8 @@ impl StatelessGatewayState {
             broadcast_count: 0,
             fraud_relayed_count: 0,
             relayed_fraud_ids: BTreeSet::new(),
+            relayed_slashed_validators: BTreeSet::new(),
+            state_version: 0,
         })
     }
 
@@ -392,7 +400,23 @@ impl StatelessGatewayState {
             self.light_client = new_lc;
         }
         self.auth_registry = reg;
+        self.state_version = self.state_version.wrapping_add(1);
         Ok(())
+    }
+
+    /// Pin an operator [`SubjectiveCheckpoint`] into the embedded [`LightClient`] and advance
+    /// `state_version` so concurrent lock-free header sync cannot clobber it (`M-01`).
+    pub fn pin_checkpoint(&mut self, cp: SubjectiveCheckpoint) -> Result<(), String> {
+        self.light_client
+            .pin_checkpoint(cp)
+            .map_err(|e| format!("checkpoint pin: {e}"))?;
+        self.state_version = self.state_version.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Current monotonic state version covering `light_client` and `auth_registry` (`M-01`).
+    pub fn state_version(&self) -> u64 {
+        self.state_version
     }
 
     /// Register a validator's PUBLIC Hash-OTS key so the embedded [`LightClient`] can
@@ -406,6 +430,7 @@ impl StatelessGatewayState {
             );
         }
         self.auth_registry.register_public_key(pk);
+        self.state_version = self.state_version.wrapping_add(1);
         Ok(())
     }
 
@@ -433,6 +458,9 @@ impl StatelessGatewayState {
                 accepted += 1;
             }
         }
+        if accepted > 0 {
+            self.state_version = self.state_version.wrapping_add(1);
+        }
         accepted
     }
 
@@ -450,7 +478,9 @@ impl StatelessGatewayState {
     ) -> Result<(), String> {
         self.light_client
             .verify_and_accept_header(header, qc, verifier)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        self.state_version = self.state_version.wrapping_add(1);
+        Ok(())
     }
 
     /// Verify and ingest a 1-of-N [`FraudProof`] into the embedded [`LightClient`].
@@ -464,6 +494,7 @@ impl StatelessGatewayState {
             .apply_fraud_proof(proof, verifier)
             .map_err(|e| e.to_string())?;
         self.fraud_relayed_count = self.fraud_relayed_count.saturating_add(1);
+        self.state_version = self.state_version.wrapping_add(1);
         Ok(action)
     }
 
@@ -836,16 +867,28 @@ fn sync_upstream_headers_paginated(
             if shutdown.is_some_and(|sd| sd.load(Ordering::Acquire)) {
                 return total;
             }
-            let (tip_before, fraud_len_before, ots_keys_before, mut staged_lc, snapshot_reg) = {
+            let (
+                version_before,
+                tip_before,
+                fraud_len_before,
+                checkpoints_before,
+                frozen_before,
+                slashed_before,
+                mut staged_lc,
+                snapshot_reg,
+            ) = {
                 let guard = lock_recover(state);
                 let mut reg = ValidatorAuthRegistry::new();
                 for pk in guard.auth_registry.ots_keys.values() {
                     reg.register_public_key(pk.clone());
                 }
                 (
+                    guard.state_version,
                     guard.light_client.tip_height(),
                     guard.light_client.guard().fraud_log().len(),
-                    guard.auth_registry.ots_keys.len(),
+                    guard.light_client.guard().checkpoints().len(),
+                    guard.light_client.is_safety_frozen(),
+                    guard.light_client.guard().slashed_equivocators().len(),
                     guard.light_client.clone(),
                     reg,
                 )
@@ -870,12 +913,20 @@ fn sync_upstream_headers_paginated(
                     }
                     let (accepted, tip_after) = {
                         let mut guard = lock_recover(state);
-                        if guard.light_client.tip_height() == tip_before
+                        // M-01: Commit staged_lc ONLY if state_version AND all direct light_client
+                        // invariants match pre-I/O snapshots (detects same-size key rotations,
+                        // pinned checkpoints, and fraud/freeze changes even at fraud_log cap!).
+                        if guard.state_version == version_before
+                            && guard.light_client.tip_height() == tip_before
                             && guard.light_client.guard().fraud_log().len() == fraud_len_before
-                            && guard.auth_registry.ots_keys.len() == ots_keys_before
+                            && guard.light_client.guard().checkpoints().len() == checkpoints_before
+                            && guard.light_client.is_safety_frozen() == frozen_before
+                            && guard.light_client.guard().slashed_equivocators().len()
+                                == slashed_before
                         {
                             let n = verified_batch.len();
                             guard.light_client = staged_lc;
+                            guard.state_version = guard.state_version.wrapping_add(1);
                             (n, guard.light_client.tip_height())
                         } else {
                             let mut n = 0usize;
@@ -888,6 +939,9 @@ fn sync_upstream_headers_paginated(
                                 {
                                     n += 1;
                                 }
+                            }
+                            if n > 0 {
+                                st_mut.state_version = st_mut.state_version.wrapping_add(1);
                             }
                             (n, st_mut.light_client.tip_height())
                         }
@@ -1551,57 +1605,91 @@ fn handle_gateway_conn(state: &Arc<Mutex<StatelessGatewayState>>, stream: &mut T
                             ),
                             Ok(relay_body) => {
                                 let pid = fp.proof_id();
+                                let eq_vid = match &fp {
+                                    FraudProof::Equivocation(ep) => Some(ep.validator_id),
+                                    _ => None,
+                                };
                                 let mut local_ingested = false;
                                 let mut already_processed = false;
                                 let mut missing_key_err = false;
                                 let mut auth_sig_err: Option<String> = None;
                                 let mut local_err: Option<String> = None;
-                                let upstreams = {
-                                    let mut guard = lock_recover(state);
-                                    let has_key = match &fp {
+                                // M-02: Clone ONLY the target validator's public key under the
+                                // mutex, then run expensive WOTS+ `ep.verify()` COMPLETELY OUTSIDE
+                                // the global gateway mutex so invalid proof floods never stall
+                                // concurrent /health, /status, or /tx/signed routes!
+                                let (has_key, verify_reg_opt) = {
+                                    let guard = lock_recover(state);
+                                    match &fp {
                                         FraudProof::Equivocation(ep) => {
-                                            guard.auth_registry.has_validator(ep.validator_id)
+                                            if let Some(pk) =
+                                                guard.auth_registry.ots_keys.get(&ep.validator_id)
+                                            {
+                                                let mut temp_reg = ValidatorAuthRegistry::new();
+                                                temp_reg.register_public_key(pk.clone());
+                                                (true, Some(temp_reg))
+                                            } else {
+                                                (false, None)
+                                            }
                                         }
-                                        _ => !guard.auth_registry.ots_keys.is_empty(),
+                                        _ => (!guard.auth_registry.ots_keys.is_empty(), None),
+                                    }
+                                };
+                                // C-13: Strict fail-closed! NEVER skip LightClient verification or
+                                // blindly relay unverified fraud proofs when validator key is missing!
+                                if !has_key {
+                                    missing_key_err = true;
+                                } else if let (FraudProof::Equivocation(ep), Some(temp_reg)) =
+                                    (&fp, verify_reg_opt.as_ref())
+                                {
+                                    // H-18 & M-02: Verify cryptographic WOTS+ signatures OUTSIDE
+                                    // the global mutex before mutating LightClient!
+                                    if let Err(e) = ep.verify(temp_reg) {
+                                        auth_sig_err = Some(e.to_string());
+                                    }
+                                }
+
+                                let upstreams = if missing_key_err || auth_sig_err.is_some() {
+                                    Vec::new()
+                                } else {
+                                    let mut guard = lock_recover(state);
+                                    let st_mut = &mut *guard;
+                                    // Re-check key presence in case of concurrent committee rotation.
+                                    let still_has_key = match &fp {
+                                        FraudProof::Equivocation(ep) => {
+                                            st_mut.auth_registry.has_validator(ep.validator_id)
+                                        }
+                                        _ => !st_mut.auth_registry.ots_keys.is_empty(),
                                     };
-                                    // C-13: Strict fail-closed! NEVER skip LightClient verification or
-                                    // blindly relay unverified fraud proofs when validator key is missing!
-                                    if !has_key {
+                                    if !still_has_key {
                                         missing_key_err = true;
                                     } else {
-                                        // H-18: Explicitly verify cryptographic signatures BEFORE
-                                        // `apply_fraud_proof` so a forged proof targeting an
-                                        // already-slashed validator can NEVER short-circuit via
-                                        // `AlreadyProcessed` and get amplified/relayed upstream!
-                                        let sig_check = match &fp {
-                                            FraudProof::Equivocation(ep) => {
-                                                ep.verify(&guard.auth_registry)
-                                                    .map_err(|e| e.to_string())
+                                        match st_mut
+                                            .light_client
+                                            .apply_fraud_proof(fp, &st_mut.auth_registry)
+                                        {
+                                            Ok(FraudAction::AlreadyProcessed) => {
+                                                // H-7, MED-03 & M-02: Short-circuit if this proof_id
+                                                // OR this already-slashed validator was previously
+                                                // accepted by >= 1 upstream node, preventing distinct
+                                                // proof_id or post-eviction upstream amplification!
+                                                already_processed = st_mut
+                                                    .relayed_fraud_ids
+                                                    .contains(&pid)
+                                                    || eq_vid.is_some_and(|v| {
+                                                        st_mut
+                                                            .relayed_slashed_validators
+                                                            .contains(&v)
+                                                    });
+                                                local_ingested = true;
                                             }
-                                            _ => Ok(()),
-                                        };
-                                        if let Err(e) = sig_check {
-                                            auth_sig_err = Some(e);
-                                        } else {
-                                            let st_mut = &mut *guard;
-                                            match st_mut
-                                                .light_client
-                                                .apply_fraud_proof(fp, &st_mut.auth_registry)
-                                            {
-                                                Ok(FraudAction::AlreadyProcessed) => {
-                                                    // H-7 & MED-03: Short-circuit ONLY if this proof_id
-                                                    // was previously accepted by >= 1 upstream node!
-                                                    // If a prior upstream relay failed (502), allow retry!
-                                                    already_processed =
-                                                        st_mut.relayed_fraud_ids.contains(&pid);
-                                                    local_ingested = true;
-                                                }
-                                                Ok(_) => {
-                                                    local_ingested = true;
-                                                }
-                                                Err(e) => {
-                                                    local_err = Some(e.to_string());
-                                                }
+                                            Ok(_) => {
+                                                st_mut.state_version =
+                                                    st_mut.state_version.wrapping_add(1);
+                                                local_ingested = true;
+                                            }
+                                            Err(e) => {
+                                                local_err = Some(e.to_string());
                                             }
                                         }
                                     }
@@ -1650,6 +1738,9 @@ fn handle_gateway_conn(state: &Arc<Mutex<StatelessGatewayState>>, stream: &mut T
                                             guard.relayed_fraud_ids.remove(&first);
                                         }
                                         guard.relayed_fraud_ids.insert(pid);
+                                        if let Some(vid) = eq_vid {
+                                            guard.relayed_slashed_validators.insert(vid);
+                                        }
                                         guard.fraud_relayed_count =
                                             guard.fraud_relayed_count.saturating_add(1);
                                         (
@@ -2961,6 +3052,242 @@ mod tests {
 
         gw.stop();
         up_running.store(false, Ordering::Relaxed);
+        let _ = up_handle.join();
+    }
+
+    #[test]
+    fn test_r12_rpc_gateway_m01_m02_regressions() {
+        use crate::safety_finality::{EquivocationProof, HashOtsValidatorKey};
+
+        // 1. M-01: Concurrent same-size committee rotation & checkpoint pin during in-flight
+        //    sync_upstream_headers_paginated must NEVER be clobbered by stale staged_lc!
+        let old_keys: Vec<HashOtsValidatorKey> = (0..4u64)
+            .map(|vid| HashOtsValidatorKey::from_seed_with_height(vid, [0xA0 + vid as u8; 32], 5))
+            .collect();
+        let old_pks: Vec<HashOtsPublicKey> = old_keys.iter().map(|k| k.public_key()).collect();
+        let new_keys: Vec<HashOtsValidatorKey> = (0..4u64)
+            .map(|vid| HashOtsValidatorKey::from_seed_with_height(vid, [0xB0 + vid as u8; 32], 5))
+            .collect();
+        let new_pks: Vec<HashOtsPublicKey> = new_keys.iter().map(|k| k.public_key()).collect();
+
+        let h1 = BlockHeader {
+            shard_id: 0,
+            height: 1,
+            view: 0,
+            epoch: 1,
+            proposer_id: 0,
+            timestamp_secs: 1_700_000_001,
+            prev_header_hash: [0u8; 32],
+            state_root: [0x11; 32],
+            tx_root: [0x22; 32],
+            nullifier_root: [0x33; 32],
+            validator_set_root: [0x44; 32],
+            total_minted: 0,
+            total_burned: 0,
+            circulating_supply: 0,
+        };
+        let msg = h1.vote_sign_bytes(VotePhase::HeaderFinality);
+        let old_qc = QuorumCertificate {
+            height: 1,
+            view: 0,
+            phase: VotePhase::HeaderFinality,
+            header_hash: h1.header_hash(),
+            signatures: (0..3).map(|i| old_keys[i].sign_message(&msg)).collect(),
+        };
+        let old_hdr_body = format!(
+            "[{{\"header_hex\":\"{}\",\"qc_hex\":\"{}\"}}]",
+            encode_hex_gateway(&h1.to_bytes()),
+            encode_hex_gateway(&old_qc.to_bytes()),
+        );
+
+        let sync_hit = Arc::new(AtomicBool::new(false));
+        let release_sync = Arc::new(AtomicBool::new(false));
+        let up_running = Arc::new(AtomicBool::new(true));
+        let slow_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        slow_listener.set_nonblocking(true).unwrap();
+        let slow_addr = slow_listener.local_addr().unwrap().to_string();
+
+        let sync_hit_t = Arc::clone(&sync_hit);
+        let release_sync_t = Arc::clone(&release_sync);
+        let up_running_t = Arc::clone(&up_running);
+        let body_t = old_hdr_body;
+        let slow_handle = thread::spawn(move || {
+            while up_running_t.load(Ordering::Relaxed) {
+                if let Ok((mut s, _)) = slow_listener.accept() {
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf);
+                    sync_hit_t.store(true, Ordering::Release);
+                    while !release_sync_t.load(Ordering::Acquire) && up_running_t.load(Ordering::Relaxed) {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        body_t.len(),
+                        body_t
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                } else {
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+        });
+
+        let gw = StatelessRpcGateway::bind(
+            RpcGatewayConfig {
+                bind_addr: "127.0.0.1:0".into(),
+                upstream_nodes: vec![slow_addr],
+                committee_size: 4,
+                checkpoints: Vec::new(),
+            },
+            old_pks,
+        )
+        .unwrap();
+        let state_arc = gw.state();
+        let state_sync = Arc::clone(&state_arc);
+        let sync_thread = thread::spawn(move || sync_upstream_headers_paginated(&state_sync, None));
+
+        // Wait until sync has snapshotted old_pks and is blocked in upstream HTTP GET.
+        let wait_start = Instant::now();
+        while !sync_hit.load(Ordering::Acquire) {
+            assert!(wait_start.elapsed() < Duration::from_secs(3));
+            thread::sleep(Duration::from_millis(5));
+        }
+        // Perform a SAME-SIZE (4 -> 4) committee key rotation AND pin a checkpoint mid-sync!
+        let cp = SubjectiveCheckpoint {
+            height: 5,
+            header_hash: [0x55; 32],
+            state_root: [0x66; 32],
+            validator_set_root: [0u8; 32],
+        };
+        {
+            let mut g = state_arc.lock().unwrap();
+            let v_before = g.state_version();
+            g.set_validator_pubkeys(new_pks.clone()).unwrap();
+            g.pin_checkpoint(cp.clone()).unwrap();
+            assert!(g.state_version() >= v_before + 2);
+        }
+        release_sync.store(true, Ordering::Release);
+        let synced = sync_thread.join().unwrap();
+        assert_eq!(
+            synced, 0,
+            "M-01: old-committee headers must not be accepted after same-size key rotation"
+        );
+        {
+            let g = state_arc.lock().unwrap();
+            assert_eq!(
+                g.light_client.tip_height(),
+                0,
+                "M-01: stale staged_lc must never overwrite rotated LightClient"
+            );
+            assert!(
+                g.light_client.guard().checkpoints().contains_key(&5),
+                "M-01: concurrent pinned checkpoint must survive in-flight sync"
+            );
+        }
+        up_running.store(false, Ordering::Relaxed);
+        let _ = slow_handle.join();
+
+        // 2. M-02: Distinct valid EquivocationProof for an already-slashed & already-relayed
+        //    validator must short-circuit locally without upstream fanout amplification!
+        let upstream_hits = Arc::new(AtomicUsize::new(0));
+        let m02_running = Arc::new(AtomicBool::new(true));
+        let up_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        up_listener.set_nonblocking(true).unwrap();
+        let up_addr = up_listener.local_addr().unwrap().to_string();
+        let hits_t = Arc::clone(&upstream_hits);
+        let run_t = Arc::clone(&m02_running);
+        let up_handle = thread::spawn(move || {
+            while run_t.load(Ordering::Relaxed) {
+                if let Ok((mut s, _)) = up_listener.accept() {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.starts_with("POST /p2p/fraud") {
+                        hits_t.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let body = if req.starts_with("GET /p2p/headers") {
+                        "[]"
+                    } else {
+                        r#"{"status":"ok"}"#
+                    };
+                    let _ = s.write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                        .as_bytes(),
+                    );
+                } else {
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+        });
+
+        let gw2 = StatelessRpcGateway::bind(
+            RpcGatewayConfig {
+                bind_addr: "127.0.0.1:0".into(),
+                upstream_nodes: vec![up_addr],
+                committee_size: 4,
+                checkpoints: Vec::new(),
+            },
+            new_pks,
+        )
+        .unwrap();
+        gw2.start().unwrap();
+        let gw2_addr = gw2.local_addr().to_string();
+
+        let make_eq_hex = |height: u64, sr_b: u8| -> String {
+            let mut ha = h1.clone();
+            ha.height = height;
+            let mut hb = ha.clone();
+            hb.state_root = [sr_b; 32];
+            let ep = EquivocationProof {
+                validator_id: 0,
+                height,
+                view_a: 0,
+                view_b: 0,
+                phase: VotePhase::Commit,
+                phase_b: Some(VotePhase::Commit),
+                sig_a: new_keys[0].sign_message(&ha.vote_sign_bytes(VotePhase::Commit)),
+                sig_b: new_keys[0].sign_message(&hb.vote_sign_bytes(VotePhase::Commit)),
+                header_a: ha,
+                header_b: hb,
+            };
+            encode_hex_gateway(&ep.to_compact_bytes().unwrap())
+        };
+
+        let hex1 = make_eq_hex(1, 0xAA);
+        let (st1, body1) = http_post_json(
+            &gw2_addr,
+            "/fraud/submit",
+            &format!("{{\"proof_hex\":\"{hex1}\"}}"),
+        )
+        .unwrap();
+        assert_eq!(st1, 200, "first valid equivocation proof failed: {body1}");
+        assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
+
+        // Distinct valid proof for the SAME already-slashed validator 0 (brand new proof_id)!
+        let hex2 = make_eq_hex(2, 0xBB);
+        let (st2, body2) = http_post_json(
+            &gw2_addr,
+            "/fraud/submit",
+            &format!("{{\"proof_hex\":\"{hex2}\"}}"),
+        )
+        .unwrap();
+        assert_eq!(st2, 200, "second proof for already-slashed validator failed: {body2}");
+        assert!(
+            body2.contains("\"status\":\"already_processed\""),
+            "M-02: distinct proof for already-slashed validator must short-circuit: {body2}"
+        );
+        assert_eq!(
+            upstream_hits.load(Ordering::SeqCst),
+            1,
+            "M-02: must NOT amplify upstream fanout for already-relayed slashed validator"
+        );
+
+        gw2.stop();
+        m02_running.store(false, Ordering::Relaxed);
         let _ = up_handle.join();
     }
 }

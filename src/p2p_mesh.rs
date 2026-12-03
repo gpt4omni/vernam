@@ -194,21 +194,38 @@ pub fn cached_or_literal_peer_ip(addr: &str) -> Option<IpAddr> {
     })
 }
 
+/// Resolve a `host:port` peer address to ALL canonical deduplicated `IpAddr`s returned by DNS
+/// (preventing multi-A-record TOCTOU bypasses where record #1 is a decoy and record #2 is an
+/// attacker/banned IP, `H-09`). Call OUTSIDE global state `Mutex` locks!
+pub fn resolve_peer_ips_all(addr: &str) -> Vec<IpAddr> {
+    let trimmed = addr.trim();
+    if let Some(host) = extract_host(trimmed)
+        && let Ok(ip) = host.parse::<IpAddr>()
+    {
+        return vec![canonicalize_ip(ip)];
+    }
+    let mut out = Vec::new();
+    if let Ok(iter) = trimmed.to_socket_addrs() {
+        for sa in iter {
+            let ip = canonicalize_ip(sa.ip());
+            if !out.contains(&ip) {
+                out.push(ip);
+            }
+        }
+    }
+    if let Some(&first) = out.first() {
+        cache_resolved_peer_ip(trimmed, first);
+    }
+    out
+}
+
 /// Resolve a `host:port` peer address to its canonical `IpAddr` and populate the non-blocking
 /// IP cache. Call this OUTSIDE global state `Mutex` locks before admitting DNS peers (M-15).
 pub fn resolve_peer_ip(addr: &str) -> Option<IpAddr> {
     if let Some(ip) = cached_or_literal_peer_ip(addr) {
         return Some(ip);
     }
-    let resolved = addr
-        .trim()
-        .to_socket_addrs()
-        .ok()
-        .and_then(|mut iter| iter.next().map(|sa| canonicalize_ip(sa.ip())));
-    if let Some(ip) = resolved {
-        cache_resolved_peer_ip(addr, ip);
-    }
-    resolved
+    resolve_peer_ips_all(addr).into_iter().next()
 }
 
 /// Returns `true` if `addr` is syntactically or cached-resolved to a loopback host (non-blocking).
@@ -1056,6 +1073,18 @@ impl AntiEclipsePeerTable {
         self
     }
 
+    pub fn contains_new(&self, addr: &str) -> bool {
+        self.new_table.contains_key(addr)
+    }
+
+    pub fn get_new(&self, addr: &str) -> Option<&MeshPeer> {
+        self.new_table.get(addr)
+    }
+
+    pub fn is_tried_anchor(&self, addr: &str) -> bool {
+        self.anchors.contains(addr) || self.tried.get(addr).is_some_and(|p| p.is_anchor)
+    }
+
     /// Pin an anchor peer (survives gossip floods and restart rotation).
     pub fn pin_anchor(&mut self, mut peer: MeshPeer) {
         if peer.resolved_ip.is_none() {
@@ -1165,6 +1194,9 @@ impl AntiEclipsePeerTable {
         }
         peer.dialback_verified = true;
         peer.last_seen_secs = now_secs;
+        // L-02: Preserve pinned anchor status across re-promotions so callers passing
+        // `is_anchor: false` can never strip eviction protection from a pinned anchor peer!
+        peer.is_anchor |= self.anchors.contains(&peer.addr);
 
         let already_tried = self.tried.contains_key(&peer.addr);
         if already_tried {
@@ -1222,11 +1254,15 @@ impl AntiEclipsePeerTable {
             }
 
             if self.tried.len() >= self.max_tried {
-                // Evict stalest non-anchor, non-outbound tried peer.
+                // Evict stalest non-anchor, non-outbound tried peer (L-02: check self.anchors too).
                 let evict_cand = self
                     .tried
                     .iter()
-                    .filter(|(addr, p)| !p.is_anchor && !self.outbound.contains_key(*addr))
+                    .filter(|(addr, p)| {
+                        !p.is_anchor
+                            && !self.anchors.contains(*addr)
+                            && !self.outbound.contains_key(*addr)
+                    })
                     .min_by_key(|(_, p)| p.last_seen_secs)
                     .map(|(k, _)| k.clone());
                 match evict_cand {
@@ -2116,5 +2152,72 @@ mod tests {
             .load_from_bytes(&bytes)
             .expect("L-3: serialized long ban key must reload cleanly");
         assert!(reloaded.is_banned(&long_host, 1_001));
+    }
+
+    #[test]
+    fn test_r12_p2p_mesh_l02_anchor_preservation_and_h09_multi_ip_resolution() {
+        let self_id = derive_node_id(b"self", 0);
+        let mut table = AntiEclipsePeerTable::new(self_id, SubnetDiversityPolicy::default())
+            .with_limits(4, 4, 2, 16);
+        let bans = PeerBanManager::new(100, 3600, false);
+
+        // L-02: Pin an anchor peer, disconnect it transiently from `outbound`, re-promote it with
+        // `is_anchor: false`, then fill `tried` to capacity -> anchor MUST NOT lose `is_anchor`
+        // and MUST NOT be evicted!
+        let anchor_addr = "198.51.100.10:8080".to_string();
+        let anchor_peer = MeshPeer {
+            node_id: derive_node_id(b"anchor", 1),
+            addr: anchor_addr.clone(),
+            resolved_ip: Some("198.51.100.10".parse().unwrap()),
+            validator_id: Some(1),
+            verified_height: 1,
+            verified_tip_hash: [1u8; 32],
+            last_seen_secs: 100,
+            dialback_verified: true,
+            is_anchor: true,
+        };
+        table.pin_anchor(anchor_peer.clone());
+        table.outbound.remove(&anchor_addr);
+        let mut repromote = anchor_peer;
+        repromote.is_anchor = false;
+        table.promote_verified_dialback(repromote, &bans, 101).unwrap();
+        assert!(
+            table.tried.get(&anchor_addr).unwrap().is_anchor,
+            "L-02: re-promoting a pinned anchor with is_anchor=false must preserve is_anchor=true"
+        );
+
+        // Add peer #2 (filling max_tried=2) and peer #3 (forcing eviction of non-anchor peer #2, NOT anchor!).
+        let p2 = MeshPeer {
+            node_id: derive_node_id(b"peer", 2),
+            addr: "203.0.113.20:8080".to_string(),
+            resolved_ip: Some("203.0.113.20".parse().unwrap()),
+            validator_id: Some(2),
+            verified_height: 1,
+            verified_tip_hash: [2u8; 32],
+            last_seen_secs: 200,
+            dialback_verified: true,
+            is_anchor: false,
+        };
+        table.promote_verified_dialback(p2, &bans, 200).unwrap();
+        let p3 = MeshPeer {
+            node_id: derive_node_id(b"peer", 3),
+            addr: "192.0.2.30:8080".to_string(),
+            resolved_ip: Some("192.0.2.30".parse().unwrap()),
+            validator_id: Some(3),
+            verified_height: 1,
+            verified_tip_hash: [3u8; 32],
+            last_seen_secs: 300,
+            dialback_verified: true,
+            is_anchor: false,
+        };
+        table.promote_verified_dialback(p3, &bans, 300).unwrap();
+        assert!(
+            table.tried.contains_key(&anchor_addr),
+            "L-02: pinned anchor must never be evicted from tried table"
+        );
+
+        // H-09: resolve_peer_ips_all returns canonical IP for literals cleanly.
+        let ips = resolve_peer_ips_all("127.0.0.1:8080");
+        assert_eq!(ips, vec!["127.0.0.1".parse::<IpAddr>().unwrap()]);
     }
 }

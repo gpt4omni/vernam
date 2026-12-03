@@ -1008,6 +1008,30 @@ impl RotatingCwStorageKey {
         (self.allocated_pads_count as usize).saturating_sub(self.active_pads.len())
     }
 
+    /// Exact number of live records that would remain in `mac_pads.tape` after compaction:
+    /// active pads plus live snapshot/aux/WAL high-water mark markers (`H-02`).
+    #[inline]
+    pub fn live_tape_record_count(&self) -> usize {
+        let snap_commit_cnt = usize::from(self.max_snapshot_epoch > 0);
+        let wal_hwm_cnt = self
+            .max_wal_committed_count
+            .iter()
+            .filter(|&(&ep, &cnt)| cnt > 0 && ep >= self.max_snapshot_epoch)
+            .count();
+        self.active_pads
+            .len()
+            .saturating_add(snap_commit_cnt)
+            .saturating_add(self.max_aux_seq.len())
+            .saturating_add(wal_hwm_cnt)
+    }
+
+    /// Total reclaimable records in `mac_pads.tape`, counting both pruned pads AND superseded
+    /// `DOMAIN_*_COMMIT` HWM markers so HWM churn can never deadlock the tape (`H-02`).
+    #[inline]
+    pub fn reclaimable_tape_records(&self) -> usize {
+        (self.next_pad_id as usize).saturating_sub(self.live_tape_record_count())
+    }
+
     /// Volatile-zeroize and prune obsolete one-time `(r, s)` pads and old epoch evaluation
     /// scalars strictly older than `keep_from_epoch` from RAM after snapshot compaction.
     ///
@@ -2048,12 +2072,13 @@ impl CrashSafeChainStore {
         frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
         frame.extend_from_slice(&body);
 
-        // M-18 & H-27: Pre-check that mac_pads.tape has headroom for the snapshot pad, post-rename
-        // HWM commit marker, AND the new WAL header pad BEFORE writing chain.snap.
+        // M-18, H-27, H-02: Pre-check that mac_pads.tape has headroom for the snapshot pad,
+        // post-rename HWM commit marker, AND the new WAL header pad BEFORE writing chain.snap.
+        // Reclaim both dead pads AND superseded DOMAIN_*_COMMIT HWM records before failing.
         if (self.rotating_key.tape_record_count() as usize).saturating_add(3)
             > MAX_MAC_PAD_RECORDS
         {
-            if self.rotating_key.dead_pad_count() > 0 {
+            if self.rotating_key.reclaimable_tape_records() > 0 {
                 self.rotating_key.compact_pad_tape()?;
             }
             if (self.rotating_key.tape_record_count() as usize).saturating_add(3)
@@ -2172,11 +2197,12 @@ impl CrashSafeChainStore {
         rec.extend_from_slice(&guard.to_be_bytes());
         rec.extend_from_slice(&payload);
 
-        // H-40: Ensure headroom for both the WAL record pad and post-fsync WAL HWM commit marker.
+        // H-40 & H-02: Ensure headroom for both the WAL record pad and post-fsync WAL HWM commit
+        // marker, reclaiming superseded DOMAIN_*_COMMIT HWM records as well as dead pads.
         if (self.rotating_key.tape_record_count() as usize).saturating_add(2)
             > MAX_MAC_PAD_RECORDS
         {
-            if self.rotating_key.dead_pad_count() > 0 {
+            if self.rotating_key.reclaimable_tape_records() > 0 {
                 self.rotating_key.compact_pad_tape()?;
             }
             if (self.rotating_key.tape_record_count() as usize).saturating_add(2)
@@ -2299,11 +2325,12 @@ impl CrashSafeChainStore {
         }
         let file_id = aux_blob_file_id(filename);
         let auth_input = build_aux_blob_auth_input(filename, payload);
-        // H-27: Ensure headroom for both the aux pad record and its post-rename HWM commit marker.
+        // H-27 & H-02: Ensure headroom for both the aux pad record and its post-rename HWM commit
+        // marker, reclaiming dead pads and superseded HWM markers before failing.
         if (self.rotating_key.tape_record_count() as usize).saturating_add(2)
             > MAX_MAC_PAD_RECORDS
         {
-            if self.rotating_key.dead_pad_count() > 0 {
+            if self.rotating_key.reclaimable_tape_records() > 0 {
                 self.rotating_key.compact_pad_tape()?;
             }
             if (self.rotating_key.tape_record_count() as usize).saturating_add(2)
@@ -3504,8 +3531,35 @@ fn read_and_verify_wal_strict(
     key: &RotatingCwStorageKey,
     expected_epoch: u64,
 ) -> Result<Vec<WalDeltaEvent>, StorageError> {
-    let mut file = File::open(wal_path)?;
-    let file_len = file.metadata()?.len();
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    if STORAGE_UNIX_O_NOFOLLOW != 0 {
+        opts.custom_flags(STORAGE_UNIX_O_NOFOLLOW);
+    }
+    let mut file = opts.open(wal_path)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(StorageError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("M-07: {} is not a regular file", wal_path.display()),
+        )));
+    }
+    #[cfg(unix)]
+    {
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(StorageError::Io(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "M-07: insecure permissions {:04o} on {} (must be owner-only 0600)",
+                    mode,
+                    wal_path.display()
+                ),
+            )));
+        }
+    }
+    let file_len = meta.len();
     if file_len < WAL_HEADER_LEN as u64 {
         let mut partial = vec![0u8; file_len as usize];
         file.read_exact(&mut partial)?;
@@ -3679,18 +3733,76 @@ fn read_regular_file_bounded_nofollow(
 }
 
 fn ensure_secret_dir(dir: &Path) -> io::Result<()> {
-    let existed = dir.exists();
-    if !existed {
-        // M-08: Atomically create directories with mode 0700 on Unix (no 0755 -> 0700 race).
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        builder.mode(0o700);
-        builder.create(dir)?;
-        sync_parent_dir(dir)?;
+    // M-08: Use `symlink_metadata` (never `exists()`, which follows symlinks) to reject
+    // pre-existing symlinks or non-directory paths before opening/creating.
+    match fs::symlink_metadata(dir) {
+        Ok(lmeta) => {
+            if lmeta.file_type().is_symlink() || !lmeta.file_type().is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "M-08: secret storage path {} is a symlink or not a directory",
+                        dir.display()
+                    ),
+                ));
+            }
+        }
+        Err(ref e) if e.kind() == io::ErrorKind::NotFound => {
+            // M-08: Atomically create directories with mode 0700 on Unix (no 0755 -> 0700 race).
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            builder.mode(0o700);
+            match builder.create(dir) {
+                Ok(()) => {}
+                Err(ref ce) if ce.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(ce) => return Err(ce),
+            }
+            sync_parent_dir(dir)?;
+        }
+        Err(e) => return Err(e),
     }
-    sync_dir(dir)?;
-    Ok(())
+
+    // M-08: Open the directory FD with O_NOFOLLOW, verify it is a real directory, harden/verify
+    // owner-only 0700 permissions via FD-level fchmod (zero symlink TOCTOU), and fsync.
+    #[cfg(unix)]
+    {
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        if STORAGE_UNIX_O_NOFOLLOW != 0 {
+            opts.custom_flags(STORAGE_UNIX_O_NOFOLLOW);
+        }
+        let f = opts.open(dir)?;
+        let meta = f.metadata()?;
+        if !meta.file_type().is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("M-08: {} is not a directory", dir.display()),
+            ));
+        }
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            f.set_permissions(fs::Permissions::from_mode(0o700))?;
+            let after_mode = f.metadata()?.permissions().mode() & 0o777;
+            if after_mode & 0o077 != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "M-08: insecure permissions {:04o} on {} (must be owner-only 0700)",
+                        after_mode,
+                        dir.display()
+                    ),
+                ));
+            }
+        }
+        f.sync_all()?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        sync_dir(dir)?;
+        Ok(())
+    }
 }
 
 fn open_secret_file(path: &Path, create_truncate: bool) -> io::Result<File> {
@@ -3785,7 +3897,18 @@ fn write_file_atomic_0600(target: &Path, data: &[u8]) -> io::Result<()> {
 
 #[cfg(unix)]
 fn sync_dir(dir: &Path) -> io::Result<()> {
-    let f = File::open(dir)?;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    if STORAGE_UNIX_O_NOFOLLOW != 0 {
+        opts.custom_flags(STORAGE_UNIX_O_NOFOLLOW);
+    }
+    let f = opts.open(dir)?;
+    if !f.metadata()?.file_type().is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("M-08: {} is not a directory", dir.display()),
+        ));
+    }
     f.sync_all()
 }
 
@@ -4612,12 +4735,34 @@ fn load_safety_freeze_latch(
     Ok(Some(reason))
 }
 
-/// Persisted MAC-authenticated monotonic guard anchor (`H-02`, `M-07`, `L-03`).
+/// Write-ahead pending commit metadata persisted in `kernel_guard_anchor.bin` BEFORE calling
+/// `DurableKernel::commit_wave` so a crash between `commit_wave` and post-commit anchor update
+/// reconciles deterministically against `MANIFEST.current` on reboot (`H-01`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingAnchorCommit {
+    generation: u64,
+    target_kernel_height: u64,
+    epoch: u64,
+    qc_header_hash: Option<[u8; 32]>,
+}
+
+/// Persisted MAC-authenticated monotonic guard anchor (`C-01`, `H-01`, `H-02`, `M-07`, `L-03`).
 #[derive(Debug, Clone, Default)]
 struct KernelGuardAnchor {
     last_verified_epoch: u64,
     last_qc_header_hash: Option<[u8; 32]>,
     freeze_reason: Option<String>,
+    /// Current bridge/local signer generation (rotates cleanly before WOTS+ leaf exhaustion, `C-01`).
+    bridge_generation: u64,
+    /// Strictly monotonic next unused WOTS+ leaf index within `bridge_generation` (never reuses
+    /// leaf 0 across restarts, `C-01`).
+    next_bridge_leaf: u64,
+    /// Cumulative chain height committed in prior bridge generations `0..bridge_generation` (`C-01`).
+    base_height: u64,
+    /// Cryptographic anchor to the previous generation's final Ring 0 header hash (`C-01`).
+    prev_gen_manifest_hash: [u8; 32],
+    /// Pending write-ahead commit reconciled against `MANIFEST.current` height on restart (`H-01`).
+    pending_commit: Option<PendingAnchorCommit>,
 }
 
 fn kernel_guard_anchor_mac(manifest_seed: &[u8; 32], chain_id: u64, body: &[u8]) -> [u8; 32] {
@@ -4641,9 +4786,10 @@ fn load_kernel_guard_anchor(
         Err(e) => return Err(format!("L-03: failed to read {}: {e}", path.display())),
     };
     // Magic(4) + epoch(8) + has_qc(1) + qc_hash(32) + has_freeze(1) + reason_len(4) + mac(32) = 82 min
-    if raw.len() < 82 || &raw[0..4] != b"VGA1" {
+    if raw.len() < 82 || (&raw[0..4] != b"VGA1" && &raw[0..4] != b"VGA2") {
         return Err(format!("L-03: corrupt guard anchor header in {}", path.display()));
     }
+    let is_v2 = &raw[0..4] == b"VGA2";
     let body = &raw[..raw.len() - 32];
     let mut stored_mac = [0u8; 32];
     stored_mac.copy_from_slice(&raw[raw.len() - 32..]);
@@ -4660,24 +4806,86 @@ fn load_kernel_guard_anchor(
     qc_hash.copy_from_slice(&raw[13..45]);
     let has_freeze = raw[45];
     let reason_len = u32::from_le_bytes(raw[46..50].try_into().unwrap()) as usize;
-    let Some(expected_len) = 50usize
+    let reason_end = 50usize
         .checked_add(reason_len)
-        .and_then(|v| v.checked_add(32))
-    else {
-        return Err("L-03: guard anchor length overflow".into());
-    };
-    if raw.len() != expected_len {
+        .ok_or_else(|| "L-03: guard anchor length overflow".to_string())?;
+    if reason_end > body.len() {
         return Err(format!("L-03: guard anchor length mismatch in {}", path.display()));
     }
     let freeze_reason = if has_freeze != 0 {
-        Some(String::from_utf8_lossy(&raw[50..50 + reason_len]).into_owned())
+        Some(String::from_utf8_lossy(&raw[50..reason_end]).into_owned())
     } else {
         None
     };
+
+    if !is_v2 {
+        if reason_end != body.len() {
+            return Err(format!("L-03: guard anchor length mismatch in {}", path.display()));
+        }
+        return Ok(Some(KernelGuardAnchor {
+            last_verified_epoch,
+            last_qc_header_hash: if has_qc != 0 { Some(qc_hash) } else { None },
+            freeze_reason,
+            bridge_generation: 0,
+            next_bridge_leaf: 0,
+            base_height: 0,
+            prev_gen_manifest_hash: [0u8; 32],
+            pending_commit: None,
+        }));
+    }
+
+    // VGA2 trailing fields: gen(8) + next_leaf(8) + base_h(8) + prev_gen_hash(32) + has_pending(1) [=57]
+    let mut pos = reason_end;
+    if body.len().saturating_sub(pos) < 57 {
+        return Err(format!("L-03: truncated VGA2 guard anchor in {}", path.display()));
+    }
+    let bridge_generation = u64::from_le_bytes(body[pos..pos + 8].try_into().unwrap());
+    pos += 8;
+    let next_bridge_leaf = u64::from_le_bytes(body[pos..pos + 8].try_into().unwrap());
+    pos += 8;
+    let base_height = u64::from_le_bytes(body[pos..pos + 8].try_into().unwrap());
+    pos += 8;
+    let mut prev_gen_manifest_hash = [0u8; 32];
+    prev_gen_manifest_hash.copy_from_slice(&body[pos..pos + 32]);
+    pos += 32;
+    let has_pending = body[pos];
+    pos += 1;
+    let pending_commit = if has_pending != 0 {
+        if body.len().saturating_sub(pos) != 57 {
+            return Err(format!("L-03: corrupt VGA2 pending commit in {}", path.display()));
+        }
+        let generation = u64::from_le_bytes(body[pos..pos + 8].try_into().unwrap());
+        pos += 8;
+        let target_kernel_height = u64::from_le_bytes(body[pos..pos + 8].try_into().unwrap());
+        pos += 8;
+        let epoch = u64::from_le_bytes(body[pos..pos + 8].try_into().unwrap());
+        pos += 8;
+        let has_pqc = body[pos];
+        pos += 1;
+        let mut pqc = [0u8; 32];
+        pqc.copy_from_slice(&body[pos..pos + 32]);
+        Some(PendingAnchorCommit {
+            generation,
+            target_kernel_height,
+            epoch,
+            qc_header_hash: if has_pqc != 0 { Some(pqc) } else { None },
+        })
+    } else {
+        if pos != body.len() {
+            return Err(format!("L-03: trailing bytes in VGA2 guard anchor {}", path.display()));
+        }
+        None
+    };
+
     Ok(Some(KernelGuardAnchor {
         last_verified_epoch,
         last_qc_header_hash: if has_qc != 0 { Some(qc_hash) } else { None },
         freeze_reason,
+        bridge_generation,
+        next_bridge_leaf,
+        base_height,
+        prev_gen_manifest_hash,
+        pending_commit,
     }))
 }
 
@@ -4693,8 +4901,9 @@ fn save_kernel_guard_anchor(
         .unwrap_or("")
         .as_bytes();
     let capped_len = reason_bytes.len().min(1024);
-    let mut buf = Vec::with_capacity(50 + capped_len + 32);
-    buf.extend_from_slice(b"VGA1");
+    let pending_extra = if anchor.pending_commit.is_some() { 57 } else { 0 };
+    let mut buf = Vec::with_capacity(50 + capped_len + 57 + pending_extra + 32);
+    buf.extend_from_slice(b"VGA2");
     buf.extend_from_slice(&anchor.last_verified_epoch.to_le_bytes());
     match anchor.last_qc_header_hash {
         Some(h) => {
@@ -4709,6 +4918,31 @@ fn save_kernel_guard_anchor(
     buf.push(u8::from(anchor.freeze_reason.is_some()));
     buf.extend_from_slice(&(capped_len as u32).to_le_bytes());
     buf.extend_from_slice(&reason_bytes[..capped_len]);
+    buf.extend_from_slice(&anchor.bridge_generation.to_le_bytes());
+    buf.extend_from_slice(&anchor.next_bridge_leaf.to_le_bytes());
+    buf.extend_from_slice(&anchor.base_height.to_le_bytes());
+    buf.extend_from_slice(&anchor.prev_gen_manifest_hash);
+    match &anchor.pending_commit {
+        Some(p) => {
+            buf.push(1);
+            buf.extend_from_slice(&p.generation.to_le_bytes());
+            buf.extend_from_slice(&p.target_kernel_height.to_le_bytes());
+            buf.extend_from_slice(&p.epoch.to_le_bytes());
+            match p.qc_header_hash {
+                Some(h) => {
+                    buf.push(1);
+                    buf.extend_from_slice(&h);
+                }
+                None => {
+                    buf.push(0);
+                    buf.extend_from_slice(&[0u8; 32]);
+                }
+            }
+        }
+        None => {
+            buf.push(0);
+        }
+    }
     let mac = kernel_guard_anchor_mac(manifest_seed, chain_id, &buf);
     buf.extend_from_slice(&mac);
     let path = kernel_dir.join(KERNEL_GUARD_ANCHOR_FILENAME);
@@ -4716,13 +4950,62 @@ fn save_kernel_guard_anchor(
         .map_err(|e| format!("L-03: failed to persist {}: {e}", path.display()))
 }
 
+fn derive_bridge_signers_for_generation(
+    chain_id: u64,
+    node_seed: &[u8; 32],
+    generation: u64,
+) -> Result<(Vec<vernam_primitives::proof_tokens::PqSignerKey>, Vec<[u8; 32]>, [u8; 32]), String> {
+    use vernam_primitives::proof_tokens::{PqSignerKey, compute_committee_root};
+
+    let mut validator_signers: Vec<PqSignerKey> = Vec::with_capacity(4);
+    for i in 0..4u64 {
+        let mut h = Sha3_256::new();
+        if generation == 0 {
+            h.update(b"VRNM_LIVE_VAL_KEY_V1");
+            h.update(&chain_id.to_le_bytes());
+            h.update(node_seed);
+            h.update(&i.to_le_bytes());
+        } else {
+            h.update(b"VRNM_LIVE_VAL_KEY_GEN_V2");
+            h.update(&chain_id.to_le_bytes());
+            h.update(node_seed);
+            h.update(&generation.to_le_bytes());
+            h.update(&i.to_le_bytes());
+        }
+        let mut val_seed = h.finalize();
+        let signer = PqSignerKey::from_seed(val_seed, LOCAL_BRIDGE_OTS_TREE_HEIGHT)
+            .map_err(|e| format!("bridge committee signer gen={generation} idx={i}: {e:?}"))?;
+        zeroize_slice(&mut val_seed);
+        validator_signers.push(signer);
+    }
+    validator_signers.sort_by_key(PqSignerKey::public_key);
+    let validator_pubkeys: Vec<[u8; 32]> = validator_signers
+        .iter()
+        .map(PqSignerKey::public_key)
+        .collect();
+    let committee_root = compute_committee_root(&validator_pubkeys);
+    Ok((validator_signers, validator_pubkeys, committee_root))
+}
+
+fn generation_kernel_dir(root_kernel_dir: &Path, generation: u64) -> PathBuf {
+    if generation == 0 {
+        root_kernel_dir.to_path_buf()
+    } else {
+        root_kernel_dir.join(format!("gen_{generation}"))
+    }
+}
+
 fn qc_bridge_binding_digest(
     chain_id: u64,
     header: &crate::safety_finality::BlockHeader,
+    bridge_generation: u64,
+    prev_gen_manifest_hash: &[u8; 32],
 ) -> [u8; 32] {
     let mut h = Sha3_256::new();
-    h.update(b"VRNM_QC_BRIDGE_BIND_V1");
+    h.update(b"VRNM_QC_BRIDGE_BIND_V2");
     h.update(&chain_id.to_le_bytes());
+    h.update(&bridge_generation.to_le_bytes());
+    h.update(prev_gen_manifest_hash);
     h.update(&header.height.to_le_bytes());
     h.update(&header.view.to_le_bytes());
     h.update(&header.epoch.to_le_bytes());
@@ -4802,8 +5085,14 @@ pub enum LiveKernelConsensusMode {
 ///   dir `sync_all` + read-back verification) in `<data_dir>/nest_durable_kernel/`.
 pub struct LiveDurableKernelGuard {
     kernel: vernam_persist::DurableKernel,
+    /// Top-level `base_dir/nest_durable_kernel` directory storing `kernel_guard_anchor.bin`,
+    /// `safety_freeze.latch`, `next_leaf_by_acct.bin`, and gen-0 `MANIFEST.current`.
+    root_kernel_dir: PathBuf,
     chain_id: u64,
     manifest_seed: [u8; 32],
+    /// Private node seed retained solely for deterministic bridge/local generation rotation (`C-01`),
+    /// volatile-zeroized on `Drop`. Always `None` in `HardenedCommittee` mode.
+    node_seed: Option<[u8; 32]>,
     boot_nonce: [u8; 32],
     committee_root: [u8; 32],
     committee_keys: Vec<[u8; 32]>,
@@ -4811,6 +5100,8 @@ pub struct LiveDurableKernelGuard {
     mode: LiveKernelConsensusMode,
     next_leaf_by_acct: HashMap<u32, u64>,
     fee_recipient: vernam_persist::AccountId,
+    /// Known genesis/created account addresses carried forward on bridge generation rotation (`C-01`).
+    known_account_addrs: Vec<[u8; 32]>,
     /// H-8 / L-03: Durably persisted Emergency Safety Freeze latch dual-anchored in
     /// `safety_freeze.latch` and `kernel_guard_anchor.bin`.
     persisted_safety_freeze: Option<String>,
@@ -4819,11 +5110,24 @@ pub struct LiveDurableKernelGuard {
     last_verified_epoch: u64,
     /// H-02: Last committed QC bridge `BlockHeader::header_hash()` for contiguous parent linkage.
     last_qc_header_hash: Option<[u8; 32]>,
+    /// C-01: Current bridge/local signer generation (rotates cleanly before WOTS+ leaf exhaustion).
+    bridge_generation: u64,
+    /// C-01: Strictly monotonic next unused WOTS+ leaf index within `bridge_generation`.
+    next_bridge_leaf: u64,
+    /// C-01: Cumulative height committed across prior generations `0..bridge_generation`.
+    base_height: u64,
+    /// C-01: Previous generation's final Ring 0 header hash binding generation continuity.
+    prev_gen_manifest_hash: [u8; 32],
+    /// H-01: Write-ahead pending commit metadata reconciled against `MANIFEST.current` on restart.
+    pending_commit: Option<PendingAnchorCommit>,
 }
 
 impl Drop for LiveDurableKernelGuard {
     fn drop(&mut self) {
         zeroize_slice(&mut self.manifest_seed);
+        if let Some(ref mut seed) = self.node_seed {
+            zeroize_slice(seed);
+        }
         for key in &mut self.committee_keys {
             zeroize_slice(key);
         }
@@ -4837,10 +5141,12 @@ impl fmt::Debug for LiveDurableKernelGuard {
             .field("chain_id", &self.chain_id)
             .field("mode", &self.mode)
             .field("committee_size", &self.committee_keys.len())
-            .field("height", &self.kernel.header().height())
+            .field("height", &self.height())
+            .field("bridge_generation", &self.bridge_generation)
+            .field("next_bridge_leaf", &self.next_bridge_leaf)
             .field("manifest_seq", &self.kernel.header().manifest_seq())
             .field("freeze_state", &self.kernel.header().freeze_state())
-            .field("storage_dir", &self.kernel.storage_dir())
+            .field("storage_dir", &self.root_kernel_dir)
             .finish()
     }
 }
@@ -4906,6 +5212,7 @@ impl LiveDurableKernelGuard {
         } else {
             genesis_accounts
         };
+        let known_account_addrs: Vec<[u8; 32]> = accts_slice.iter().map(|(a, _)| *a).collect();
 
         let kernel = DurableKernel::open_or_genesis(
             &kernel_dir,
@@ -4936,13 +5243,25 @@ impl LiveDurableKernelGuard {
             )),
             (None, None) => None,
         };
-        let last_verified_epoch = anchor.last_verified_epoch.max(kernel.header().epoch());
-        let last_qc_header_hash = anchor.last_qc_header_hash;
+        let mut last_verified_epoch = anchor.last_verified_epoch.max(kernel.header().epoch());
+        let mut last_qc_header_hash = anchor.last_qc_header_hash;
+        // H-01: Reconcile any write-ahead pending commit against MANIFEST.current's actual height.
+        if let Some(pending) = anchor.pending_commit
+            && pending.generation == 0
+            && kernel.header().height() == pending.target_kernel_height
+        {
+            last_verified_epoch = last_verified_epoch.max(pending.epoch);
+            if let Some(h) = pending.qc_header_hash {
+                last_qc_header_hash = Some(h);
+            }
+        }
 
         let guard = Self {
             kernel,
+            root_kernel_dir: kernel_dir,
             chain_id,
             manifest_seed,
+            node_seed: None,
             boot_nonce,
             committee_root,
             committee_keys,
@@ -4950,25 +5269,31 @@ impl LiveDurableKernelGuard {
             mode: LiveKernelConsensusMode::HardenedCommittee,
             next_leaf_by_acct,
             fee_recipient: AccountId(0),
+            known_account_addrs,
             persisted_safety_freeze,
             last_verified_epoch,
             last_qc_header_hash,
+            bridge_generation: 0,
+            next_bridge_leaf: 0,
+            base_height: 0,
+            prev_gen_manifest_hash: [0u8; 32],
+            pending_commit: None,
         };
         guard.persist_guard_anchor()?;
         Ok(guard)
     }
 
     /// Open an existing `DurableKernel` under `base_dir/nest_durable_kernel` or initialize a
-    /// fresh Genesis kernel in [`LiveKernelConsensusMode::HardenedVerifiedQcBridge`] mode (`C-2`, `H-01`).
+    /// fresh Genesis kernel in [`LiveKernelConsensusMode::HardenedVerifiedQcBridge`] mode (`C-01`, `C-2`, `H-01`).
     ///
     /// H-01: Opens `DurableKernel` directly WITHOUT self-minting local `BootStatusAck`s on
     /// restart, keeping Ring 0's Boot Catch-Up Barrier active until externally verified peer boot
     /// sync completes via [`Self::complete_boot_sync_with_verified_qc`] or
     /// [`Self::complete_boot_sync_with_peer_acks`].
     ///
-    /// Forbids self-minted local QCs on `commit_block_checkpoint` and `commit_verified_wave`;
-    /// checkpoints can ONLY commit through [`Self::commit_verified_hash_ots_qc_checkpoint`] after
-    /// verifying a real `>= 2f+1` committee `QuorumCertificate` against `ValidatorAuthRegistry`.
+    /// C-01: Tracks a strictly monotonic persisted `next_bridge_leaf` (never reusing leaf 0 across
+    /// restarts) and automatically rotates to fresh deterministic generation sub-kernels before
+    /// WOTS+ leaf exhaustion.
     pub fn open_or_genesis_qc_bridge(
         base_dir: impl AsRef<Path>,
         chain_id: u64,
@@ -4976,13 +5301,11 @@ impl LiveDurableKernelGuard {
         genesis_accounts: &[([u8; 32], u64)],
     ) -> Result<Self, String> {
         use vernam_persist::{AccountId, DurableKernel};
-        use vernam_primitives::proof_tokens::{
-            PqSignerKey, compute_committee_root, derive_signer_addr,
-        };
+        use vernam_primitives::proof_tokens::derive_signer_addr;
 
         validate_non_public_node_seed(&node_seed)?;
 
-        let kernel_dir = base_dir.as_ref().join("nest_durable_kernel");
+        let root_kernel_dir = base_dir.as_ref().join("nest_durable_kernel");
         let manifest_seed = {
             let mut h = Sha3_256::new();
             h.update(b"VRNM_LIVE_MANIFEST_SEED_V1");
@@ -4990,25 +5313,14 @@ impl LiveDurableKernelGuard {
             h.update(&node_seed);
             h.finalize()
         };
-        let mut validator_signers: Vec<PqSignerKey> = Vec::with_capacity(4);
-        for i in 0..4u64 {
-            let mut h = Sha3_256::new();
-            h.update(b"VRNM_LIVE_VAL_KEY_V1");
-            h.update(&chain_id.to_le_bytes());
-            h.update(&node_seed);
-            h.update(&i.to_le_bytes());
-            let mut val_seed = h.finalize();
-            let signer = PqSignerKey::from_seed(val_seed, LOCAL_BRIDGE_OTS_TREE_HEIGHT)
-                .map_err(|e| format!("bridge committee signer {i}: {e:?}"))?;
-            zeroize_slice(&mut val_seed);
-            validator_signers.push(signer);
-        }
-        validator_signers.sort_by_key(PqSignerKey::public_key);
-        let validator_pubkeys: Vec<[u8; 32]> = validator_signers
-            .iter()
-            .map(PqSignerKey::public_key)
-            .collect();
-        let committee_root = compute_committee_root(&validator_pubkeys);
+
+        let anchor_opt = load_kernel_guard_anchor(&root_kernel_dir, &manifest_seed, chain_id)?;
+        let active_gen = anchor_opt
+            .as_ref()
+            .map(|a| a.bridge_generation)
+            .unwrap_or(0);
+        let (validator_signers, validator_pubkeys, committee_root) =
+            derive_bridge_signers_for_generation(chain_id, &node_seed, active_gen)?;
 
         let mut boot_nonce = [0u8; 32];
         fill_os_random(&mut boot_nonce);
@@ -5023,24 +5335,27 @@ impl LiveDurableKernelGuard {
         } else {
             genesis_accounts
         };
+        let known_account_addrs: Vec<[u8; 32]> = accts_slice.iter().map(|(a, _)| *a).collect();
 
         // H-01: Open DurableKernel directly WITHOUT calling the local self-minted BootStatusAck
         // bypass! On restart (`MANIFEST.current` exists), Ring 0 remains in BootSyncOnly until
         // an externally verified peer QC or peer BootStatusAcks complete boot sync.
-        let kernel = DurableKernel::open_or_genesis(
-            &kernel_dir,
-            chain_id,
-            committee_root,
-            manifest_seed,
-            boot_nonce,
-            accts_slice,
-        )
-        .map_err(|e| format!("DurableKernel open_or_genesis failed: {e:?}"))?;
+        let active_dir = generation_kernel_dir(&root_kernel_dir, active_gen);
+        let kernel = if active_gen == 0 {
+            DurableKernel::open_or_genesis(
+                &active_dir,
+                chain_id,
+                committee_root,
+                manifest_seed,
+                boot_nonce,
+                accts_slice,
+            )
+            .map_err(|e| format!("DurableKernel open_or_genesis failed: {e:?}"))?
+        } else {
+            DurableKernel::open_existing(&active_dir, chain_id, manifest_seed, boot_nonce)
+                .map_err(|e| format!("DurableKernel open_existing gen={active_gen} failed: {e:?}"))?
+        };
 
-        let mut next_leaf_by_acct = load_kernel_leaf_table(&kernel_dir, &manifest_seed, chain_id)?;
-        reconcile_leaf_table_with_kernel_hwm(&kernel_dir, &mut next_leaf_by_acct)?;
-        let latch_freeze = load_safety_freeze_latch(&kernel_dir, &manifest_seed, chain_id)?;
-        let anchor_opt = load_kernel_guard_anchor(&kernel_dir, &manifest_seed, chain_id)?;
         if anchor_opt.is_none() && kernel.header().height() > 0 {
             return Err(format!(
                 "L-03: missing {} for non-genesis DurableKernel at height {}",
@@ -5048,6 +5363,11 @@ impl LiveDurableKernelGuard {
                 kernel.header().height()
             ));
         }
+
+        let mut next_leaf_by_acct =
+            load_kernel_leaf_table(&root_kernel_dir, &manifest_seed, chain_id)?;
+        reconcile_leaf_table_with_kernel_hwm(kernel.storage_dir(), &mut next_leaf_by_acct)?;
+        let latch_freeze = load_safety_freeze_latch(&root_kernel_dir, &manifest_seed, chain_id)?;
         let anchor = anchor_opt.unwrap_or_default();
         let persisted_safety_freeze = match (latch_freeze, anchor.freeze_reason) {
             (Some(r), _) => Some(r),
@@ -5056,13 +5376,32 @@ impl LiveDurableKernelGuard {
             )),
             (None, None) => None,
         };
-        let last_verified_epoch = anchor.last_verified_epoch.max(kernel.header().epoch());
-        let last_qc_header_hash = anchor.last_qc_header_hash;
+        let mut last_verified_epoch = anchor.last_verified_epoch.max(kernel.header().epoch());
+        let mut last_qc_header_hash = anchor.last_qc_header_hash;
+        // H-01: Reconcile any write-ahead pending commit against MANIFEST.current's actual height.
+        if let Some(pending) = anchor.pending_commit
+            && pending.generation == active_gen
+            && kernel.header().height() == pending.target_kernel_height
+        {
+            last_verified_epoch = last_verified_epoch.max(pending.epoch);
+            if let Some(h) = pending.qc_header_hash {
+                last_qc_header_hash = Some(h);
+            }
+        }
+        // C-01: Ensure next_bridge_leaf never regresses below already-used leaves in this generation.
+        let min_leaf = if active_gen == 0 && kernel.header().height() > 0 {
+            kernel.header().height().saturating_add(1)
+        } else {
+            kernel.header().height()
+        };
+        let next_bridge_leaf = anchor.next_bridge_leaf.max(min_leaf);
 
         let guard = Self {
             kernel,
+            root_kernel_dir,
             chain_id,
             manifest_seed,
+            node_seed: Some(node_seed),
             boot_nonce,
             committee_root,
             committee_keys: validator_pubkeys,
@@ -5070,9 +5409,15 @@ impl LiveDurableKernelGuard {
             mode: LiveKernelConsensusMode::HardenedVerifiedQcBridge,
             next_leaf_by_acct,
             fee_recipient: AccountId(0),
+            known_account_addrs,
             persisted_safety_freeze,
             last_verified_epoch,
             last_qc_header_hash,
+            bridge_generation: active_gen,
+            next_bridge_leaf,
+            base_height: anchor.base_height,
+            prev_gen_manifest_hash: anchor.prev_gen_manifest_hash,
+            pending_commit: None,
         };
         guard.persist_guard_anchor()?;
         Ok(guard)
@@ -5081,11 +5426,18 @@ impl LiveDurableKernelGuard {
     /// Convenience entrypoint for explicit local single-node devnet/testnet instances: atomically
     /// creates or loads a persistent OS-random `0600` manifest key inside `base_dir` (eliminating
     /// hardcoded public seeds, CRIT-02) and opens in [`LiveKernelConsensusMode::LocalSingleNodeTestnet`].
+    ///
+    /// H-03: Unconditionally rejected when compiled with `--features mainnet`.
     pub fn open_or_genesis_local_devnet(
         base_dir: impl AsRef<Path>,
         chain_id: u64,
         genesis_accounts: &[([u8; 32], u64)],
     ) -> Result<Self, String> {
+        if cfg!(feature = "mainnet") {
+            return Err(
+                "H-03: LocalSingleNodeTestnet is forbidden in mainnet builds; use open_or_genesis_hardened or open_or_genesis_qc_bridge".into(),
+            );
+        }
         let mut seed = load_or_create_node_kernel_seed(&base_dir)?;
         let res = Self::open_or_genesis(base_dir, chain_id, seed, genesis_accounts);
         zeroize_slice(&mut seed);
@@ -5097,6 +5449,8 @@ impl LiveDurableKernelGuard {
     ///
     /// Strictly rejects all-zero and publicly hardcoded `node_seed` values (`VALDAEMN` / `TESTNETK`).
     /// For multi-validator or hardened/mainnet nodes, use [`Self::open_or_genesis_hardened`].
+    ///
+    /// H-03: Unconditionally rejected when compiled with `--features mainnet`.
     pub fn open_or_genesis(
         base_dir: impl AsRef<Path>,
         chain_id: u64,
@@ -5107,12 +5461,17 @@ impl LiveDurableKernelGuard {
         use vernam_primitives::bft_sm::compute_bft_params;
         use vernam_primitives::domains::{DomainTag, ReplayContext};
         use vernam_primitives::proof_tokens::{
-            BootQuorumMode, BootStatusAck, PqSignerKey, compute_committee_root, derive_signer_addr,
+            BootQuorumMode, BootStatusAck, derive_signer_addr,
         };
 
+        if cfg!(feature = "mainnet") {
+            return Err(
+                "H-03: LocalSingleNodeTestnet is forbidden in mainnet builds; use open_or_genesis_hardened or open_or_genesis_qc_bridge".into(),
+            );
+        }
         validate_non_public_node_seed(&node_seed)?;
 
-        let kernel_dir = base_dir.as_ref().join("nest_durable_kernel");
+        let root_kernel_dir = base_dir.as_ref().join("nest_durable_kernel");
         let manifest_seed = {
             let mut h = Sha3_256::new();
             h.update(b"VRNM_LIVE_MANIFEST_SEED_V1");
@@ -5120,26 +5479,14 @@ impl LiveDurableKernelGuard {
             h.update(&node_seed);
             h.finalize()
         };
-        let mut validator_signers: Vec<PqSignerKey> = Vec::with_capacity(4);
-        for i in 0..4u64 {
-            let mut h = Sha3_256::new();
-            h.update(b"VRNM_LIVE_VAL_KEY_V1");
-            h.update(&chain_id.to_le_bytes());
-            h.update(&node_seed);
-            h.update(&i.to_le_bytes());
-            let mut val_seed = h.finalize();
-            let signer = PqSignerKey::from_seed(val_seed, LOCAL_BRIDGE_OTS_TREE_HEIGHT)
-                .map_err(|e| format!("local committee signer {i}: {e:?}"))?;
-            zeroize_slice(&mut val_seed);
-            validator_signers.push(signer);
-        }
-        // CRIT-03 / CRIT-04: Canonical committees must be strictly ascending by 32-byte public key.
-        validator_signers.sort_by_key(PqSignerKey::public_key);
-        let validator_pubkeys: Vec<[u8; 32]> = validator_signers
-            .iter()
-            .map(PqSignerKey::public_key)
-            .collect();
-        let committee_root = compute_committee_root(&validator_pubkeys);
+
+        let anchor_opt = load_kernel_guard_anchor(&root_kernel_dir, &manifest_seed, chain_id)?;
+        let active_gen = anchor_opt
+            .as_ref()
+            .map(|a| a.bridge_generation)
+            .unwrap_or(0);
+        let (validator_signers, validator_pubkeys, committee_root) =
+            derive_bridge_signers_for_generation(chain_id, &node_seed, active_gen)?;
 
         let mut boot_nonce = [0u8; 32];
         fill_os_random(&mut boot_nonce);
@@ -5154,60 +5501,24 @@ impl LiveDurableKernelGuard {
         } else {
             genesis_accounts
         };
+        let known_account_addrs: Vec<[u8; 32]> = accts_slice.iter().map(|(a, _)| *a).collect();
 
-        let mut kernel = DurableKernel::open_or_genesis(
-            &kernel_dir,
-            chain_id,
-            committee_root,
-            manifest_seed,
-            boot_nonce,
-            accts_slice,
-        )
-        .map_err(|e| format!("DurableKernel open_or_genesis failed: {e:?}"))?;
+        let active_dir = generation_kernel_dir(&root_kernel_dir, active_gen);
+        let kernel = if active_gen == 0 {
+            DurableKernel::open_or_genesis(
+                &active_dir,
+                chain_id,
+                committee_root,
+                manifest_seed,
+                boot_nonce,
+                accts_slice,
+            )
+            .map_err(|e| format!("DurableKernel open_or_genesis failed: {e:?}"))?
+        } else {
+            DurableKernel::open_existing(&active_dir, chain_id, manifest_seed, boot_nonce)
+                .map_err(|e| format!("DurableKernel open_existing gen={active_gen} failed: {e:?}"))?
+        };
 
-        // Only in explicit LocalSingleNodeTestnet opt-in mode do we complete the local
-        // single-node catch-up barrier on restart. HardenedCommittee and HardenedVerifiedQcBridge
-        // modes NEVER do this!
-        if !kernel.boot_sync_gate().is_active() {
-            let params = compute_bft_params(4).map_err(|e| format!("bft params: {e:?}"))?;
-            let tip_h = kernel.header().height();
-            let tip_hash = kernel.header().compute_header_hash();
-            let boot_ctx = ReplayContext::new(chain_id, 0, 0, 0, DomainTag::BootStatusAck);
-            let mut acks = Vec::with_capacity(3);
-            for vid in 0..3u64 {
-                let sig = validator_signers[vid as usize]
-                    .sign_boot_ack(
-                        0,
-                        &boot_ctx,
-                        vid,
-                        &boot_nonce,
-                        tip_h,
-                        &tip_hash,
-                        &committee_root,
-                    )
-                    .map_err(|e| format!("boot ack sign failed: {e:?}"))?;
-                let ack = BootStatusAck::verify_and_mint(
-                    vid,
-                    boot_ctx,
-                    boot_nonce,
-                    tip_h,
-                    tip_hash,
-                    committee_root,
-                    &validator_pubkeys,
-                    &sig,
-                )
-                .map_err(|e| format!("boot ack mint failed: {e:?}"))?;
-                acks.push(ack);
-            }
-            kernel
-                .complete_boot_sync(&acks, params, BootQuorumMode::ActiveCommitteeCatchUp)
-                .map_err(|e| format!("DurableKernel boot sync failed: {e:?}"))?;
-        }
-
-        let mut next_leaf_by_acct = load_kernel_leaf_table(&kernel_dir, &manifest_seed, chain_id)?;
-        reconcile_leaf_table_with_kernel_hwm(&kernel_dir, &mut next_leaf_by_acct)?;
-        let latch_freeze = load_safety_freeze_latch(&kernel_dir, &manifest_seed, chain_id)?;
-        let anchor_opt = load_kernel_guard_anchor(&kernel_dir, &manifest_seed, chain_id)?;
         if anchor_opt.is_none() && kernel.header().height() > 0 {
             return Err(format!(
                 "L-03: missing {} for non-genesis DurableKernel at height {}",
@@ -5215,6 +5526,11 @@ impl LiveDurableKernelGuard {
                 kernel.header().height()
             ));
         }
+
+        let mut next_leaf_by_acct =
+            load_kernel_leaf_table(&root_kernel_dir, &manifest_seed, chain_id)?;
+        reconcile_leaf_table_with_kernel_hwm(kernel.storage_dir(), &mut next_leaf_by_acct)?;
+        let latch_freeze = load_safety_freeze_latch(&root_kernel_dir, &manifest_seed, chain_id)?;
         let anchor = anchor_opt.unwrap_or_default();
         let persisted_safety_freeze = match (latch_freeze, anchor.freeze_reason) {
             (Some(r), _) => Some(r),
@@ -5223,13 +5539,30 @@ impl LiveDurableKernelGuard {
             )),
             (None, None) => None,
         };
-        let last_verified_epoch = anchor.last_verified_epoch.max(kernel.header().epoch());
-        let last_qc_header_hash = anchor.last_qc_header_hash;
+        let mut last_verified_epoch = anchor.last_verified_epoch.max(kernel.header().epoch());
+        let mut last_qc_header_hash = anchor.last_qc_header_hash;
+        if let Some(pending) = anchor.pending_commit
+            && pending.generation == active_gen
+            && kernel.header().height() == pending.target_kernel_height
+        {
+            last_verified_epoch = last_verified_epoch.max(pending.epoch);
+            if let Some(h) = pending.qc_header_hash {
+                last_qc_header_hash = Some(h);
+            }
+        }
+        let min_leaf = if active_gen == 0 && kernel.header().height() > 0 {
+            kernel.header().height().saturating_add(1)
+        } else {
+            kernel.header().height()
+        };
+        let next_bridge_leaf = anchor.next_bridge_leaf.max(min_leaf);
 
-        let guard = Self {
+        let mut guard = Self {
             kernel,
+            root_kernel_dir,
             chain_id,
             manifest_seed,
+            node_seed: Some(node_seed),
             boot_nonce,
             committee_root,
             committee_keys: validator_pubkeys,
@@ -5237,10 +5570,78 @@ impl LiveDurableKernelGuard {
             mode: LiveKernelConsensusMode::LocalSingleNodeTestnet,
             next_leaf_by_acct,
             fee_recipient: AccountId(0),
+            known_account_addrs,
             persisted_safety_freeze,
             last_verified_epoch,
             last_qc_header_hash,
+            bridge_generation: active_gen,
+            next_bridge_leaf,
+            base_height: anchor.base_height,
+            prev_gen_manifest_hash: anchor.prev_gen_manifest_hash,
+            pending_commit: None,
         };
+
+        // Only in explicit LocalSingleNodeTestnet opt-in mode do we complete the local
+        // single-node catch-up barrier on restart. HardenedCommittee and HardenedVerifiedQcBridge
+        // modes NEVER do this!
+        // C-01: Allocate a strictly monotonic persisted leaf (NEVER reusing leaf 0), or rotate
+        // to the next bridge generation if the current tree is exhausted.
+        if !guard.kernel.boot_sync_gate().is_active() {
+            let max_leaves = guard
+                .local_committee_signers
+                .as_ref()
+                .map(|s| s[0].max_leaves())
+                .unwrap_or(0);
+            if guard.next_bridge_leaf >= max_leaves {
+                guard.rotate_bridge_generation()?;
+            } else {
+                let boot_leaf = guard.next_bridge_leaf;
+                guard.next_bridge_leaf = boot_leaf
+                    .checked_add(1)
+                    .ok_or_else(|| "C-01: bridge leaf overflow".to_string())?;
+                // Write-ahead persist incremented leaf BEFORE signing so no crash can reuse it.
+                guard.persist_guard_anchor()?;
+                let params = compute_bft_params(4).map_err(|e| format!("bft params: {e:?}"))?;
+                let tip_h = guard.kernel.header().height();
+                let tip_hash = guard.kernel.header().compute_header_hash();
+                let boot_ctx = ReplayContext::new(chain_id, 0, 0, 0, DomainTag::BootStatusAck);
+                let signers = guard
+                    .local_committee_signers
+                    .as_ref()
+                    .ok_or_else(|| "local committee signers unavailable".to_string())?;
+                let mut acks = Vec::with_capacity(3);
+                for vid in 0..3u64 {
+                    let sig = signers[vid as usize]
+                        .sign_boot_ack(
+                            boot_leaf,
+                            &boot_ctx,
+                            vid,
+                            &guard.boot_nonce,
+                            tip_h,
+                            &tip_hash,
+                            &guard.committee_root,
+                        )
+                        .map_err(|e| format!("boot ack sign failed: {e:?}"))?;
+                    let ack = BootStatusAck::verify_and_mint(
+                        vid,
+                        boot_ctx,
+                        guard.boot_nonce,
+                        tip_h,
+                        tip_hash,
+                        guard.committee_root,
+                        &guard.committee_keys,
+                        &sig,
+                    )
+                    .map_err(|e| format!("boot ack mint failed: {e:?}"))?;
+                    acks.push(ack);
+                }
+                guard
+                    .kernel
+                    .complete_boot_sync(&acks, params, BootQuorumMode::ActiveCommitteeCatchUp)
+                    .map_err(|e| format!("DurableKernel boot sync failed: {e:?}"))?;
+            }
+        }
+
         guard.persist_guard_anchor()?;
         Ok(guard)
     }
@@ -5250,19 +5651,116 @@ impl LiveDurableKernelGuard {
             last_verified_epoch: self.last_verified_epoch,
             last_qc_header_hash: self.last_qc_header_hash,
             freeze_reason: self.persisted_safety_freeze.clone(),
+            bridge_generation: self.bridge_generation,
+            next_bridge_leaf: self.next_bridge_leaf,
+            base_height: self.base_height,
+            prev_gen_manifest_hash: self.prev_gen_manifest_hash,
+            pending_commit: self.pending_commit.clone(),
         };
         save_kernel_guard_anchor(
-            self.kernel.storage_dir(),
+            &self.root_kernel_dir,
             &self.manifest_seed,
             self.chain_id,
             &anchor,
         )
     }
 
+    /// C-01: Deterministically rotate internal bridge/local signers to `bridge_generation + 1`
+    /// with a fresh Ring 0 sub-kernel anchored to the prior generation's final header hash and
+    /// cumulative height, eliminating the 32-block WOTS+ leaf-exhaustion halt without reusing any leaf.
+    fn rotate_bridge_generation(&mut self) -> Result<(), String> {
+        use vernam_persist::DurableKernel;
+        use vernam_primitives::proof_tokens::derive_signer_addr;
+
+        if self.mode == LiveKernelConsensusMode::HardenedCommittee {
+            return Err(
+                "C-01: HardenedCommittee uses external committee keys and cannot locally rotate".into(),
+            );
+        }
+        let node_seed = self
+            .node_seed
+            .ok_or_else(|| "C-01: node_seed unavailable for bridge generation rotation".to_string())?;
+        let new_gen = self
+            .bridge_generation
+            .checked_add(1)
+            .ok_or_else(|| "C-01: bridge_generation overflow".to_string())?;
+        let new_base_height = self
+            .base_height
+            .checked_add(self.kernel.header().height())
+            .ok_or_else(|| "C-01: base_height overflow".to_string())?;
+        let prev_gen_hash = self.kernel.header().compute_header_hash();
+
+        let (new_signers, new_pubkeys, new_committee_root) =
+            derive_bridge_signers_for_generation(self.chain_id, &node_seed, new_gen)?;
+
+        // Carry forward exact account balances known to the current generation's Ring 0 ledger.
+        let mut carry_accounts: Vec<([u8; 32], u64)> = Vec::new();
+        for addr in &self.known_account_addrs {
+            if let Some(id) = self.kernel.lookup_addr(addr)
+                && let Some(bal) = self.kernel.balance_of(id)
+            {
+                carry_accounts.push((*addr, bal));
+            }
+        }
+        if carry_accounts.is_empty() {
+            let mut treasury_key = [0u8; 32];
+            treasury_key[0..8].copy_from_slice(b"TREASURY");
+            carry_accounts.push((derive_signer_addr(&treasury_key), 1_000_000_000u64));
+        }
+
+        let new_dir = generation_kernel_dir(&self.root_kernel_dir, new_gen);
+        // If a prior rotation crashed before updating `kernel_guard_anchor.bin`, `new_gen` was
+        // never activated; safely clean any uncommitted directory before creating genesis.
+        if new_dir.exists() {
+            fs::remove_dir_all(&new_dir).map_err(|e| {
+                format!(
+                    "C-01: failed to clean uncommitted generation dir {}: {e}",
+                    new_dir.display()
+                )
+            })?;
+        }
+        let mut fresh_boot_nonce = [0u8; 32];
+        fill_os_random(&mut fresh_boot_nonce);
+        let new_kernel = DurableKernel::open_or_genesis(
+            &new_dir,
+            self.chain_id,
+            new_committee_root,
+            self.manifest_seed,
+            fresh_boot_nonce,
+            &carry_accounts,
+        )
+        .map_err(|e| format!("C-01: DurableKernel rotation to gen={new_gen} failed: {e:?}"))?;
+
+        self.kernel = new_kernel;
+        self.boot_nonce = fresh_boot_nonce;
+        self.committee_root = new_committee_root;
+        self.committee_keys = new_pubkeys;
+        self.local_committee_signers = Some(new_signers);
+        self.bridge_generation = new_gen;
+        self.next_bridge_leaf = 0;
+        self.base_height = new_base_height;
+        self.prev_gen_manifest_hash = prev_gen_hash;
+        self.pending_commit = None;
+        self.persist_guard_anchor()?;
+        Ok(())
+    }
+
     /// Consensus mode active on this guard (`HardenedCommittee` vs `LocalSingleNodeTestnet`).
     #[inline]
     pub const fn consensus_mode(&self) -> LiveKernelConsensusMode {
         self.mode
+    }
+
+    /// Current active bridge signer generation (`C-01`).
+    #[inline]
+    pub const fn bridge_generation(&self) -> u64 {
+        self.bridge_generation
+    }
+
+    /// Next monotonic unused WOTS+ leaf index within the current bridge generation (`C-01`).
+    #[inline]
+    pub const fn next_bridge_leaf(&self) -> u64 {
+        self.next_bridge_leaf
     }
 
     /// Fresh per-boot 32-byte nonce that peers must sign in `BootStatusAck` messages (CRIT-01).
@@ -5307,10 +5805,11 @@ impl LiveDurableKernelGuard {
             .map_err(|e| format!("DurableKernel peer boot sync failed: {e:?}"))
     }
 
-    /// H-01: Satisfy the Ring 0 Boot Catch-Up Barrier in `HardenedVerifiedQcBridge` mode ONLY
-    /// after verifying a real external `>= 2f+1` committee `HashOts` `QuorumCertificate` at
+    /// H-01 / C-01: Satisfy the Ring 0 Boot Catch-Up Barrier in `HardenedVerifiedQcBridge` mode
+    /// ONLY after verifying a real external `>= 2f+1` committee `HashOts` `QuorumCertificate` at
     /// `header.height >= self.height()` against `registry` (and matching `last_qc_header_hash`
-    /// when `header.height == self.height()`).
+    /// when `header.height == self.height()`). Uses a strictly monotonic persisted WOTS+ leaf
+    /// (never reusing leaf 0 across restarts) or rotates to the next bridge generation if exhausted.
     pub fn complete_boot_sync_with_verified_qc(
         &mut self,
         header: &crate::safety_finality::BlockHeader,
@@ -5362,22 +5861,42 @@ impl LiveDurableKernelGuard {
         qc.verify(header, quorum, active_committee, excluded_validators, registry)
             .map_err(|e| format!("H-01: peer boot QC verification failed: {e}"))?;
 
+        let max_leaves = self
+            .local_committee_signers
+            .as_ref()
+            .ok_or_else(|| "H-01: internal bridge signers unavailable".to_string())?[0]
+            .max_leaves();
+        if self.next_bridge_leaf >= max_leaves {
+            // External peer QC is already cryptographically verified; rotate cleanly to a fresh
+            // generation instead of reusing any exhausted WOTS+ leaf.
+            self.rotate_bridge_generation()?;
+            return Ok(());
+        }
+
+        let boot_leaf = self.next_bridge_leaf;
+        self.next_bridge_leaf = boot_leaf
+            .checked_add(1)
+            .ok_or_else(|| "C-01: bridge boot leaf overflow".to_string())?;
+        // Write-ahead persist incremented leaf BEFORE signing so a crash can NEVER reuse it.
+        self.persist_guard_anchor()?;
+
         let signers = self.local_committee_signers.as_ref().ok_or_else(|| {
             "H-01: internal bridge signers unavailable".to_string()
         })?;
         let params = compute_bft_params(self.committee_keys.len())
             .map_err(|e| format!("bft params: {e:?}"))?;
+        let kernel_h = self.kernel.header().height();
         let tip_hash = self.kernel.header().compute_header_hash();
         let boot_ctx = ReplayContext::new(self.chain_id, 0, 0, 0, DomainTag::BootStatusAck);
         let mut acks = Vec::with_capacity(3);
         for vid in 0..3u64 {
             let sig = signers[vid as usize]
                 .sign_boot_ack(
-                    0,
+                    boot_leaf,
                     &boot_ctx,
                     vid,
                     &self.boot_nonce,
-                    local_h,
+                    kernel_h,
                     &tip_hash,
                     &self.committee_root,
                 )
@@ -5386,7 +5905,7 @@ impl LiveDurableKernelGuard {
                 vid,
                 boot_ctx,
                 self.boot_nonce,
-                local_h,
+                kernel_h,
                 tip_hash,
                 self.committee_root,
                 &self.committee_keys,
@@ -5407,10 +5926,10 @@ impl LiveDurableKernelGuard {
         self.kernel.header()
     }
 
-    /// Current durable kernel committed height.
+    /// Current durable kernel committed cumulative height across all bridge generations (`C-01`).
     #[inline]
     pub fn height(&self) -> u64 {
-        self.kernel.header().height()
+        self.base_height.saturating_add(self.kernel.header().height())
     }
 
     /// Current durable kernel `MANIFEST.current` monotonic sequence number.
@@ -5419,10 +5938,10 @@ impl LiveDurableKernelGuard {
         self.kernel.header().manifest_seq()
     }
 
-    /// Backing storage directory containing `MANIFEST.current`.
+    /// Top-level backing storage directory (`<base_dir>/nest_durable_kernel`).
     #[inline]
     pub fn storage_dir(&self) -> &Path {
-        self.kernel.storage_dir()
+        &self.root_kernel_dir
     }
 
     /// Returns `true` if Ring 0 or the persisted Emergency Safety Freeze latch (`H-8`) is frozen.
@@ -5441,12 +5960,39 @@ impl LiveDurableKernelGuard {
     pub fn latch_safety_freeze(&mut self, reason: &str) -> Result<(), String> {
         self.persisted_safety_freeze = Some(reason.to_string());
         save_safety_freeze_latch(
-            self.kernel.storage_dir(),
+            &self.root_kernel_dir,
             &self.manifest_seed,
             self.chain_id,
             reason,
         )?;
         self.persist_guard_anchor()
+    }
+
+    /// H-12: Preflight every invariant checked by `commit_block_checkpoint_at_epoch` BEFORE
+    /// writing outer snapshot files to disk.
+    pub fn preflight_block_checkpoint_at_epoch(
+        &self,
+        circulating_supply: u64,
+        epoch: u64,
+    ) -> Result<(), String> {
+        if cfg!(feature = "mainnet") {
+            return Err(
+                "H-03: local block checkpoint commit is forbidden in mainnet builds".into(),
+            );
+        }
+        if self.mode != LiveKernelConsensusMode::LocalSingleNodeTestnet {
+            return Err(
+                "CRIT-01: local block checkpoint commit requires LocalSingleNodeTestnet mode".into(),
+            );
+        }
+        if self.is_boot_sync_pending() {
+            return Err("DurableKernel Boot Catch-Up Barrier is active".into());
+        }
+        if self.kernel.is_io_halted() {
+            return Err("DurableKernel is IO-halted".into());
+        }
+        self.check_supply_and_freeze_at_epoch(circulating_supply, epoch)?;
+        Ok(())
     }
 
     /// Reason recorded in the persisted Emergency Safety Freeze latch, if active (`H-8`).
@@ -5642,23 +6188,37 @@ impl LiveDurableKernelGuard {
         )
         .map_err(|e| format!("DurableKernel QC verify failed: {e:?}"))?;
 
-        let (committed_h, committed_ep) = {
-            let committed = self
-                .kernel
-                .commit_wave(&proposal, &qc)
-                .map_err(|e| format!("DurableKernel commit_wave failed: {e:?}"))?;
-            (committed.height(), committed.epoch())
-        };
-        self.last_verified_epoch = self.last_verified_epoch.max(epoch).max(committed_ep);
+        // H-01: Write-ahead persist pending commit metadata BEFORE `commit_wave` so any crash
+        // between `commit_wave` and post-commit anchor persistence reconciles `last_verified_epoch`
+        // deterministically against `MANIFEST.current` on restart.
+        let target_epoch = self.last_verified_epoch.max(epoch);
+        self.pending_commit = Some(PendingAnchorCommit {
+            generation: self.bridge_generation,
+            target_kernel_height: new_height,
+            epoch: target_epoch,
+            qc_header_hash: None,
+        });
         self.persist_guard_anchor()?;
-        Ok(committed_h)
+
+        let committed_ep = match self.kernel.commit_wave(&proposal, &qc) {
+            Ok(committed) => committed.epoch(),
+            Err(e) => {
+                self.pending_commit = None;
+                let _ = self.persist_guard_anchor();
+                return Err(format!("DurableKernel commit_wave failed: {e:?}"));
+            }
+        };
+        self.last_verified_epoch = target_epoch.max(committed_ep);
+        self.pending_commit = None;
+        self.persist_guard_anchor()?;
+        Ok(self.height())
     }
 
     /// Commit a verified wave through [`vernam_persist::DurableKernel::commit_wave`] using local
     /// single-node quorum signing.
     ///
-    /// Strictly **forbidden** in [`LiveKernelConsensusMode::HardenedCommittee`] (CRIT-01): hardened
-    /// nodes must supply real external committee votes via [`Self::commit_verified_wave_with_votes`].
+    /// Strictly **forbidden** in [`LiveKernelConsensusMode::HardenedCommittee`] and in mainnet
+    /// builds (`CRIT-01`, `H-03`).
     pub fn commit_verified_wave(
         &mut self,
         express_txs: &[vernam_primitives::proof_tokens::VerifiedAuth<vernam_persist::ExpressTx>],
@@ -5669,9 +6229,14 @@ impl LiveDurableKernelGuard {
         new_view: u64,
         circulating_supply_check: u64,
     ) -> Result<u64, String> {
+        if cfg!(feature = "mainnet") {
+            return Err(
+                "H-03: local self-minted wave commit is forbidden in mainnet builds".into(),
+            );
+        }
         let epoch = mint_epoch
             .map(|(ep, _)| ep)
-            .unwrap_or_else(|| self.kernel.header().epoch());
+            .unwrap_or_else(|| self.last_verified_epoch.max(self.kernel.header().epoch()));
         self.commit_verified_wave_at_epoch(
             express_txs,
             create_and_fund_txs,
@@ -5683,7 +6248,9 @@ impl LiveDurableKernelGuard {
     }
 
     /// Epoch-aware variant of [`Self::commit_verified_wave`] supporting smooth perpetual tail
-    /// emission past `MAX_SUPPLY` (`HIGH-06`). Forbidden in `HardenedCommittee` mode (`CRIT-01`).
+    /// emission past `MAX_SUPPLY` (`HIGH-06`). Forbidden in `HardenedCommittee` mode and mainnet
+    /// builds (`CRIT-01`, `H-03`). Automatically rotates bridge generations before WOTS+ leaf
+    /// exhaustion (`C-01`).
     pub fn commit_verified_wave_at_epoch(
         &mut self,
         express_txs: &[vernam_primitives::proof_tokens::VerifiedAuth<vernam_persist::ExpressTx>],
@@ -5698,26 +6265,47 @@ impl LiveDurableKernelGuard {
         use vernam_primitives::domains::{DomainTag, ReplayContext};
         use vernam_primitives::proof_tokens::QuorumVoteInput;
 
+        if cfg!(feature = "mainnet") {
+            return Err(
+                "H-03: local self-minted wave commit is forbidden in mainnet builds".into(),
+            );
+        }
         if self.mode != LiveKernelConsensusMode::LocalSingleNodeTestnet {
             return Err(
                 "CRIT-01: HardenedCommittee mode forbids self-minting local QCs; call commit_verified_wave_with_votes with real committee votes".into(),
             );
         }
-        let (digest, new_height) =
+        self.check_supply_and_freeze_at_epoch(circulating_supply_check, epoch)?;
+        if self.is_boot_sync_pending() {
+            return Err("DurableKernel Boot Catch-Up Barrier is active".into());
+        }
+
+        // C-01: Rotate to a fresh bridge generation before WOTS+ leaf exhaustion so local nodes
+        // never halt at height 32 and never reuse any leaf.
+        let max_leaves = self
+            .local_committee_signers
+            .as_ref()
+            .ok_or_else(|| {
+                "CRIT-01: local committee signers unavailable in HardenedCommittee mode".to_string()
+            })?[0]
+            .max_leaves();
+        if self.next_bridge_leaf >= max_leaves {
+            self.rotate_bridge_generation()?;
+        }
+
+        let (digest, local_new_height) =
             self.preview_wave_header_hash(express_txs, create_and_fund_txs, mint_epoch, new_view)?;
+        let vote_leaf = self.next_bridge_leaf;
+        self.next_bridge_leaf = vote_leaf
+            .checked_add(1)
+            .ok_or_else(|| "C-01: bridge vote leaf overflow".to_string())?;
+        // Write-ahead persist incremented leaf BEFORE signing so a crash can never reuse it.
+        self.persist_guard_anchor()?;
+
         let qc_ctx = ReplayContext::new(self.chain_id, 0, 0, 0, DomainTag::BftHeaderFinality);
         let signers = self.local_committee_signers.as_ref().ok_or_else(|| {
             "CRIT-01: local committee signers unavailable in HardenedCommittee mode".to_string()
         })?;
-        // H-02: Strictly monotonic non-wrapping WOTS+ leaf index (leaf 0 reserved for boot ack).
-        // Fail closed on leaf exhaustion; NEVER wrap modulo usable_leaves!
-        let vote_leaf = new_height;
-        if vote_leaf >= signers[0].max_leaves() {
-            return Err(format!(
-                "H-02: local committee WOTS+ signer leaves exhausted at height {new_height} (max_leaves={}); rotate signer keys",
-                signers[0].max_leaves()
-            ));
-        }
         let votes = [
             QuorumVoteInput {
                 validator_id: 0,
@@ -5726,7 +6314,7 @@ impl LiveDurableKernelGuard {
                         vote_leaf,
                         &qc_ctx,
                         0,
-                        new_height,
+                        local_new_height,
                         new_view,
                         &digest,
                         &self.committee_root,
@@ -5740,7 +6328,7 @@ impl LiveDurableKernelGuard {
                         vote_leaf,
                         &qc_ctx,
                         1,
-                        new_height,
+                        local_new_height,
                         new_view,
                         &digest,
                         &self.committee_root,
@@ -5754,7 +6342,7 @@ impl LiveDurableKernelGuard {
                         vote_leaf,
                         &qc_ctx,
                         2,
-                        new_height,
+                        local_new_height,
                         new_view,
                         &digest,
                         &self.committee_root,
@@ -5776,7 +6364,7 @@ impl LiveDurableKernelGuard {
     /// Commit an express transfer inside Ring 0 `DurableKernel`, failing closed on any invalid
     /// amount, fee, signer mismatch, missing account, or insufficient balance (`HIGH-06`: never
     /// silently drops transfers into an empty checkpoint, and durably persists `next_leaf_by_acct`
-    /// across restarts!).
+    /// across restarts!). Forbidden in mainnet builds (`H-03`).
     pub fn commit_express_or_checkpoint(
         &mut self,
         sender_addr: [u8; 32],
@@ -5793,6 +6381,12 @@ impl LiveDurableKernelGuard {
         };
         use vernam_primitives::supply::MIN_BASE_FEE_VERN;
 
+        if cfg!(feature = "mainnet") {
+            return Err(
+                "H-03: local express commit_express_or_checkpoint is forbidden in mainnet builds"
+                    .into(),
+            );
+        }
         // L-03: Check consensus mode, boot sync barrier, freeze state, and supply invariant
         // STRICTLY BEFORE advancing `next_leaf_by_acct` or burning a WOTS+ leaf!
         if self.mode != LiveKernelConsensusMode::LocalSingleNodeTestnet {
@@ -5820,6 +6414,14 @@ impl LiveDurableKernelGuard {
         if derive_signer_addr(&sender_pubkey) != sender_addr {
             return Err("HIGH-06: sender_signer public key does not match sender_addr".into());
         }
+        // Rotate before looking up AccountIds if bridge signer leaves are exhausted so
+        // ExpressTx AccountIds match the active generation's Ring 0 ledger.
+        if let Some(signers) = self.local_committee_signers.as_ref()
+            && self.next_bridge_leaf >= signers[0].max_leaves()
+        {
+            self.rotate_bridge_generation()?;
+        }
+
         let s_id = self
             .kernel
             .lookup_addr(&sender_addr)
@@ -5854,7 +6456,7 @@ impl LiveDurableKernelGuard {
         // any crash, power loss, or I/O failure can NEVER reuse a WOTS+ leaf or lock out the account!
         self.next_leaf_by_acct.insert(s_id.0, next_leaf);
         if let Err(err) = save_kernel_leaf_table(
-            self.kernel.storage_dir(),
+            &self.root_kernel_dir,
             &self.manifest_seed,
             self.chain_id,
             &self.next_leaf_by_acct,
@@ -5897,18 +6499,18 @@ impl LiveDurableKernelGuard {
     /// Commit a verified block checkpoint through `DurableKernel::commit_wave` enforcing
     /// freeze, supply, and conservation invariants atomically on disk.
     ///
-    /// Forbidden in `HardenedCommittee` and `HardenedVerifiedQcBridge` modes (`CRIT-01`, `C-2`).
+    /// Forbidden in `HardenedCommittee`, `HardenedVerifiedQcBridge`, and mainnet builds (`CRIT-01`, `C-2`, `H-03`).
     pub fn commit_block_checkpoint(
         &mut self,
         view: u64,
         circulating_supply_check: u64,
     ) -> Result<u64, String> {
-        let epoch = self.kernel.header().epoch();
+        let epoch = self.last_verified_epoch.max(self.kernel.header().epoch());
         self.commit_block_checkpoint_at_epoch(view, epoch, circulating_supply_check)
     }
 
     /// Epoch-aware block checkpoint commit supporting perpetual tail emission (`HIGH-06`).
-    /// Forbidden in `HardenedCommittee` and `HardenedVerifiedQcBridge` modes (`CRIT-01`, `C-2`).
+    /// Forbidden in `HardenedCommittee`, `HardenedVerifiedQcBridge`, and mainnet builds (`CRIT-01`, `C-2`, `H-03`).
     pub fn commit_block_checkpoint_at_epoch(
         &mut self,
         view: u64,
@@ -5938,15 +6540,17 @@ impl LiveDurableKernelGuard {
         )
     }
 
-    /// C-2 / H-01 / H-02: Commit a hardened P2P block checkpoint in
+    /// C-01 / C-2 / H-01 / H-02: Commit a hardened P2P block checkpoint in
     /// [`LiveKernelConsensusMode::HardenedVerifiedQcBridge`] mode ONLY AFTER:
     /// 1. Boot Catch-Up Barrier is satisfied (`!self.is_boot_sync_pending()`, `H-01`),
     /// 2. `header.height == self.height() + 1` and contiguous `prev_header_hash` (`H-02`),
     /// 3. `>= 2f+1` external validator `HashOts` committee signatures in `qc` verify against `registry`,
-    /// 4. `(header.header_hash(), header.state_root)` is committed into Ring 0's `tx_root` and
-    ///    `pop_replay_nonces` (`H-02`), and
-    /// 5. Monotonic non-wrapping internal bridge WOTS+ leaf index (`vote_leaf = new_height`, fail
-    ///    closed on exhaustion, `H-02`).
+    /// 4. `(header.header_hash(), header.state_root)` and generation continuity anchor are
+    ///    committed into Ring 0's `tx_root` and `pop_replay_nonces` (`H-02`, `C-01`),
+    /// 5. Strictly monotonic persisted bridge WOTS+ leaf allocation with automatic generation
+    ///    rotation before exhaustion (`C-01`), and
+    /// 6. Write-ahead pending anchor persisted before `commit_wave` so crash recovery reconciles
+    ///    `last_qc_header_hash` and `last_verified_epoch` atomically against `MANIFEST.current` (`H-01`).
     pub fn commit_verified_hash_ots_qc_checkpoint(
         &mut self,
         header: &crate::safety_finality::BlockHeader,
@@ -6012,14 +6616,38 @@ impl LiveDurableKernelGuard {
 
         self.check_supply_and_freeze_at_epoch(circulating_supply_check, header.epoch)?;
 
-        // H-02: Cryptographically bind `(header.header_hash(), header.state_root)` directly into
-        // Ring 0's `WaveProposal::pop_submission` (committed in `tx_root`, `aux_state_root`, and
-        // `pop_replay_nonces`) so Ring 0 permanently records and deduplicates every bridged QC!
-        let binding_digest = qc_bridge_binding_digest(self.chain_id, header);
+        // C-01: Rotate to a fresh bridge generation before WOTS+ leaf exhaustion so hardened QC
+        // bridge nodes never halt at height 32 and never reuse any WOTS+ leaf.
+        let max_leaves = self
+            .local_committee_signers
+            .as_ref()
+            .ok_or_else(|| {
+                "C-2: internal bridge signers unavailable in HardenedCommittee mode".to_string()
+            })?[0]
+            .max_leaves();
+        if self.next_bridge_leaf >= max_leaves {
+            self.rotate_bridge_generation()?;
+        }
+
+        let local_new_height = self
+            .kernel
+            .header()
+            .height()
+            .checked_add(1)
+            .ok_or_else(|| "DurableKernel local generation height overflow".to_string())?;
+
+        // H-02 / C-01: Cryptographically bind `(header.header_hash(), header.state_root)` and
+        // generation continuity directly into Ring 0's `WaveProposal::pop_submission`.
+        let binding_digest = qc_bridge_binding_digest(
+            self.chain_id,
+            header,
+            self.bridge_generation,
+            &self.prev_gen_manifest_hash,
+        );
         let mut proposal = WaveProposal {
             proposed_header_hash: [0u8; 32],
             claimed_header_bytes: None,
-            new_height: expected_height,
+            new_height: local_new_height,
             new_view: header.view,
             slash_actions: &[],
             unbond_txs: &[],
@@ -6046,18 +6674,26 @@ impl LiveDurableKernelGuard {
         let digest = candidate.compute_header_hash();
         proposal.proposed_header_hash = digest;
 
+        // C-01 / H-01: Atomically write-ahead persist BOTH the incremented monotonic WOTS+ leaf
+        // index AND the pending commit anchor BEFORE signing or calling `commit_wave`!
+        let vote_leaf = self.next_bridge_leaf;
+        self.next_bridge_leaf = vote_leaf
+            .checked_add(1)
+            .ok_or_else(|| "C-01: QC bridge vote leaf overflow".to_string())?;
+        let target_epoch = self.last_verified_epoch.max(header.epoch);
+        let target_qc_hash = header.header_hash();
+        self.pending_commit = Some(PendingAnchorCommit {
+            generation: self.bridge_generation,
+            target_kernel_height: local_new_height,
+            epoch: target_epoch,
+            qc_header_hash: Some(target_qc_hash),
+        });
+        self.persist_guard_anchor()?;
+
         let qc_ctx = ReplayContext::new(self.chain_id, 0, 0, 0, DomainTag::BftHeaderFinality);
         let signers = self.local_committee_signers.as_ref().ok_or_else(|| {
             "C-2: internal bridge signers unavailable in HardenedCommittee mode".to_string()
         })?;
-        // H-02: Strictly monotonic non-wrapping WOTS+ leaf index (fail closed on exhaustion!).
-        let vote_leaf = expected_height;
-        if vote_leaf >= signers[0].max_leaves() {
-            return Err(format!(
-                "H-02: QC bridge WOTS+ signer leaves exhausted at height {expected_height} (max_leaves={}); rotate signer keys",
-                signers[0].max_leaves()
-            ));
-        }
         let votes = [
             QuorumVoteInput {
                 validator_id: 0,
@@ -6066,7 +6702,7 @@ impl LiveDurableKernelGuard {
                         vote_leaf,
                         &qc_ctx,
                         0,
-                        expected_height,
+                        local_new_height,
                         header.view,
                         &digest,
                         &self.committee_root,
@@ -6080,7 +6716,7 @@ impl LiveDurableKernelGuard {
                         vote_leaf,
                         &qc_ctx,
                         1,
-                        expected_height,
+                        local_new_height,
                         header.view,
                         &digest,
                         &self.committee_root,
@@ -6094,7 +6730,7 @@ impl LiveDurableKernelGuard {
                         vote_leaf,
                         &qc_ctx,
                         2,
-                        expected_height,
+                        local_new_height,
                         header.view,
                         &digest,
                         &self.committee_root,
@@ -6107,7 +6743,7 @@ impl LiveDurableKernelGuard {
         let kernel_qc: VerifiedQuorumCert<PhaseHeaderFinality> =
             VerifiedQuorumCert::verify_and_mint(
                 qc_ctx,
-                expected_height,
+                local_new_height,
                 header.view,
                 digest,
                 self.committee_root,
@@ -6117,20 +6753,19 @@ impl LiveDurableKernelGuard {
             )
             .map_err(|e| format!("DurableKernel QC verify failed: {e:?}"))?;
 
-        let (committed_h, committed_ep) = {
-            let committed = self
-                .kernel
-                .commit_wave(&proposal, &kernel_qc)
-                .map_err(|e| format!("DurableKernel commit_wave failed: {e:?}"))?;
-            (committed.height(), committed.epoch())
+        let committed_ep = match self.kernel.commit_wave(&proposal, &kernel_qc) {
+            Ok(committed) => committed.epoch(),
+            Err(e) => {
+                self.pending_commit = None;
+                let _ = self.persist_guard_anchor();
+                return Err(format!("DurableKernel commit_wave failed: {e:?}"));
+            }
         };
-        self.last_verified_epoch = self
-            .last_verified_epoch
-            .max(header.epoch)
-            .max(committed_ep);
-        self.last_qc_header_hash = Some(header.header_hash());
+        self.last_verified_epoch = target_epoch.max(committed_ep);
+        self.last_qc_header_hash = Some(target_qc_hash);
+        self.pending_commit = None;
         self.persist_guard_anchor()?;
-        Ok(committed_h)
+        Ok(self.height())
     }
 }
 
@@ -7922,5 +8557,359 @@ mod tests {
                 "M-08: symlinked integrity.key must be rejected via O_NOFOLLOW"
             );
         }
+    }
+
+    #[test]
+    fn test_r12_storage_c01_h01_h02_m07_m08_regressions() {
+        use crate::safety_finality::{
+            BlockHeader, HashOtsValidatorKey, QuorumCertificate, ValidatorAuthRegistry, VotePhase,
+        };
+        use std::collections::BTreeSet;
+
+        let vkeys: Vec<HashOtsValidatorKey> = (0..4u64)
+            .map(|id| HashOtsValidatorKey::from_seed_with_height(id, [0x90u8.wrapping_add(id as u8); 32], 6))
+            .collect();
+        let mut auth = ValidatorAuthRegistry::new();
+        let mut active = BTreeSet::new();
+        for k in &vkeys {
+            auth.register_public_key(k.public_key());
+            active.insert(k.validator_id);
+        }
+        let excluded = BTreeSet::new();
+
+        let make_header = |height: u64, prev: [u8; 32], epoch: u64| BlockHeader {
+            shard_id: 0,
+            height,
+            epoch,
+            view: height,
+            proposer_id: height % 4,
+            prev_header_hash: prev,
+            tx_root: [0x22u8; 32],
+            state_root: [height as u8; 32],
+            validator_set_root: [0x11u8; 32],
+            nullifier_root: [0u8; 32],
+            total_minted: 1_000_000,
+            total_burned: 0,
+            circulating_supply: 1_000_000,
+            timestamp_secs: 1_700_000_000 + height,
+        };
+        let make_qc = |hdr: &BlockHeader, keys: &[HashOtsValidatorKey]| -> QuorumCertificate {
+            let msg = hdr.vote_sign_bytes(VotePhase::Commit);
+            let signatures = keys[0..3].iter().map(|k| k.sign_message(&msg)).collect();
+            QuorumCertificate {
+                height: hdr.height,
+                view: hdr.view,
+                header_hash: hdr.header_hash(),
+                phase: VotePhase::Commit,
+                signatures,
+            }
+        };
+
+        // 1. C-01: HardenedVerifiedQcBridge commits past height 32 (36 blocks) via automatic
+        //    bridge generation rotation AND never reuses leaf 0 across multiple restarts!
+        let dir_c01 = TempDirGuard::new("r12_c01_qc_bridge_rotation");
+        let seed = load_or_create_node_kernel_seed(dir_c01.path()).unwrap();
+        let mut last_hash = [0u8; 32];
+        let mut last_hdr = None;
+        let mut last_qc = None;
+        {
+            let mut dk =
+                LiveDurableKernelGuard::open_or_genesis_qc_bridge(dir_c01.path(), 2, seed, &[])
+                    .unwrap();
+            for h in 1..=36u64 {
+                let hdr = make_header(h, last_hash, 0);
+                let qc = make_qc(&hdr, &vkeys);
+                let ch = dk
+                    .commit_verified_hash_ots_qc_checkpoint(
+                        &hdr,
+                        &qc,
+                        4,
+                        Some(&active),
+                        &excluded,
+                        &auth,
+                        1_000_000,
+                    )
+                    .expect("C-01: QC bridge must rotate seamlessly past height 32");
+                assert_eq!(ch, h);
+                last_hash = hdr.header_hash();
+                last_hdr = Some(hdr);
+                last_qc = Some(qc);
+            }
+            assert!(
+                dk.bridge_generation() >= 1,
+                "C-01: committing 36 blocks must rotate into generation >= 1"
+            );
+            assert_eq!(dk.height(), 36);
+        }
+
+        // Restart #1 and #2: verify next_bridge_leaf strictly advances on each boot ack (never leaf 0)
+        // and committing block 37 succeeds cleanly after boot sync.
+        let leaf_after_boot_1;
+        {
+            let mut dk =
+                LiveDurableKernelGuard::open_or_genesis_qc_bridge(dir_c01.path(), 2, seed, &[])
+                    .unwrap();
+            assert!(dk.is_boot_sync_pending());
+            assert_eq!(dk.height(), 36);
+            let leaf_before = dk.next_bridge_leaf();
+            assert!(leaf_before > 0);
+            dk.complete_boot_sync_with_verified_qc(
+                last_hdr.as_ref().unwrap(),
+                last_qc.as_ref().unwrap(),
+                4,
+                Some(&active),
+                &excluded,
+                &auth,
+            )
+            .unwrap();
+            leaf_after_boot_1 = dk.next_bridge_leaf();
+            assert_eq!(
+                leaf_after_boot_1,
+                leaf_before + 1,
+                "C-01: boot ack must consume a fresh monotonic leaf, never leaf 0"
+            );
+        }
+        {
+            let mut dk =
+                LiveDurableKernelGuard::open_or_genesis_qc_bridge(dir_c01.path(), 2, seed, &[])
+                    .unwrap();
+            dk.complete_boot_sync_with_verified_qc(
+                last_hdr.as_ref().unwrap(),
+                last_qc.as_ref().unwrap(),
+                4,
+                Some(&active),
+                &excluded,
+                &auth,
+            )
+            .unwrap();
+            assert_eq!(
+                dk.next_bridge_leaf(),
+                leaf_after_boot_1 + 1,
+                "C-01: second restart must advance monotonic boot leaf again"
+            );
+            let hdr37 = make_header(37, last_hash, 0);
+            let qc37 = make_qc(&hdr37, &vkeys);
+            let ch37 = dk
+                .commit_verified_hash_ots_qc_checkpoint(
+                    &hdr37,
+                    &qc37,
+                    4,
+                    Some(&active),
+                    &excluded,
+                    &auth,
+                    1_000_000,
+                )
+                .unwrap();
+            assert_eq!(ch37, 37);
+            last_hash = hdr37.header_hash();
+        }
+
+        // 2. H-01: Crash right after `commit_wave` BEFORE post-commit `persist_guard_anchor`
+        //    must reconcile `last_qc_header_hash` and `last_verified_epoch` from `pending_commit`
+        //    on reboot instead of permanently bricking height H+2!
+        let dir_h01 = TempDirGuard::new("r12_h01_crash_reconcile");
+        let seed_h01 = load_or_create_node_kernel_seed(dir_h01.path()).unwrap();
+        let hdr1 = make_header(1, [0u8; 32], 0);
+        let qc1 = make_qc(&hdr1, &vkeys);
+        let hdr2 = make_header(2, hdr1.header_hash(), 1);
+        let qc2 = make_qc(&hdr2, &vkeys);
+        {
+            let mut dk =
+                LiveDurableKernelGuard::open_or_genesis_qc_bridge(dir_h01.path(), 2, seed_h01, &[])
+                    .unwrap();
+            dk.commit_verified_hash_ots_qc_checkpoint(
+                &hdr1,
+                &qc1,
+                4,
+                Some(&active),
+                &excluded,
+                &auth,
+                1_000_000,
+            )
+            .unwrap();
+            dk.commit_verified_hash_ots_qc_checkpoint(
+                &hdr2,
+                &qc2,
+                4,
+                Some(&active),
+                &excluded,
+                &auth,
+                1_000_000,
+            )
+            .unwrap();
+            // Simulate crash right after commit_wave(height 2): anchor still holds height-1 hash
+            // and epoch 0, plus the write-ahead pending_commit for height 2!
+            let simulated_pre_commit_anchor = KernelGuardAnchor {
+                last_verified_epoch: 0,
+                last_qc_header_hash: Some(hdr1.header_hash()),
+                freeze_reason: None,
+                bridge_generation: dk.bridge_generation(),
+                next_bridge_leaf: dk.next_bridge_leaf(),
+                base_height: 0,
+                prev_gen_manifest_hash: [0u8; 32],
+                pending_commit: Some(PendingAnchorCommit {
+                    generation: dk.bridge_generation(),
+                    target_kernel_height: 2,
+                    epoch: 1,
+                    qc_header_hash: Some(hdr2.header_hash()),
+                }),
+            };
+            save_kernel_guard_anchor(
+                dk.storage_dir(),
+                &dk.manifest_seed,
+                2,
+                &simulated_pre_commit_anchor,
+            )
+            .unwrap();
+        }
+        {
+            let mut dk_reopen =
+                LiveDurableKernelGuard::open_or_genesis_qc_bridge(dir_h01.path(), 2, seed_h01, &[])
+                    .unwrap();
+            assert_eq!(dk_reopen.height(), 2);
+            assert_eq!(
+                dk_reopen.last_verified_epoch(),
+                1,
+                "H-01: reboot must reconcile pending epoch from MANIFEST.current height"
+            );
+            dk_reopen
+                .complete_boot_sync_with_verified_qc(
+                    &hdr2,
+                    &qc2,
+                    4,
+                    Some(&active),
+                    &excluded,
+                    &auth,
+                )
+                .expect("H-01: boot sync at height 2 must accept reconciled hdr2 hash");
+            let hdr3 = make_header(3, hdr2.header_hash(), 1);
+            let qc3 = make_qc(&hdr3, &vkeys);
+            let ch3 = dk_reopen
+                .commit_verified_hash_ots_qc_checkpoint(
+                    &hdr3,
+                    &qc3,
+                    4,
+                    Some(&active),
+                    &excluded,
+                    &auth,
+                    1_000_000,
+                )
+                .expect("H-01: height 3 must commit cleanly after crash reconciliation");
+            assert_eq!(ch3, 3);
+        }
+
+        // 3. H-02: Superseded DOMAIN_WAL_COMMIT HWM records filling mac_pads.tape with
+        //    dead_pad_count() == 0 must trigger reclaimable compaction instead of deadlocking!
+        {
+            let dir_h02 = TempDirGuard::new("r12_h02_hwm_deadlock");
+            let mut store = CrashSafeChainStore::open(dir_h02.path()).unwrap();
+            for i in 0..8u64 {
+                store
+                    .append_wal(&WalDeltaEvent::FaucetCredit {
+                        account_id: 1,
+                        express_amount: 100,
+                        shielded_amount: 0,
+                        block_height: Some(i + 1),
+                        next_page_id: i + 1,
+                    })
+                    .unwrap();
+            }
+            assert_eq!(store.rotating_key.dead_pad_count(), 0);
+            assert!(
+                store.rotating_key.reclaimable_tape_records() >= 7,
+                "H-02: superseded WAL HWM markers must be counted as reclaimable"
+            );
+            // Simulate tape at capacity boundary with dead_pad_count == 0.
+            store.rotating_key.next_pad_id = (MAX_MAC_PAD_RECORDS - 1) as u64;
+            store
+                .append_wal(&WalDeltaEvent::FaucetCredit {
+                    account_id: 1,
+                    express_amount: 200,
+                    shielded_amount: 0,
+                    block_height: Some(9),
+                    next_page_id: 9,
+                })
+                .expect("H-02: append_wal must compact reclaimable HWM records instead of deadlocking");
+            assert!(
+                (store.rotating_key.tape_record_count() as usize) < 32,
+                "H-02: compaction must shrink tape to live records only"
+            );
+            let (_, evs) = store.load_latest().unwrap();
+            assert_eq!(evs.len(), 9);
+        }
+
+        // 4. C-01 LocalSingleNodeTestnet rotation past 32 blocks + multi-restart monotonic leaves.
+        #[cfg(not(feature = "mainnet"))]
+        {
+            let dir_local = TempDirGuard::new("r12_c01_local_rotation");
+            let mut dk =
+                LiveDurableKernelGuard::open_or_genesis_local_devnet(dir_local.path(), 2, &[])
+                    .unwrap();
+            for h in 1..=35u64 {
+                let ch = dk.commit_block_checkpoint_at_epoch(h, 0, 1_000_000).unwrap();
+                assert_eq!(ch, h);
+            }
+            assert!(dk.bridge_generation() >= 1);
+            let leaf_before = dk.next_bridge_leaf();
+            drop(dk);
+            let dk2 =
+                LiveDurableKernelGuard::open_or_genesis_local_devnet(dir_local.path(), 2, &[])
+                    .unwrap();
+            assert_eq!(dk2.height(), 35);
+            assert_eq!(dk2.next_bridge_leaf(), leaf_before + 1);
+        }
+
+        // 5. M-07 & M-08: Reject symlinked/world-readable chain.wal in read_and_verify_wal_strict
+        //    and reject symlinked data_dir / harden 0755 data_dir to 0700 in ensure_secret_dir!
+        #[cfg(unix)]
+        {
+            let dir_m07 = TempDirGuard::new("r12_m07_wal_perms");
+            let mut store = CrashSafeChainStore::open(dir_m07.path()).unwrap();
+            store
+                .append_wal(&WalDeltaEvent::FaucetCredit {
+                    account_id: 1,
+                    express_amount: 50,
+                    shielded_amount: 0,
+                    block_height: Some(1),
+                    next_page_id: 1,
+                })
+                .unwrap();
+            fs::set_permissions(store.wal_path(), fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(
+                store.load_latest().is_err(),
+                "M-07: world-readable 0644 chain.wal must be rejected by read_and_verify_wal_strict"
+            );
+            fs::set_permissions(store.wal_path(), fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(store.load_latest().is_ok());
+
+            let dir_m08 = TempDirGuard::new("r12_m08_dir_hardening");
+            fs::create_dir_all(dir_m08.path()).unwrap();
+            fs::set_permissions(dir_m08.path(), fs::Permissions::from_mode(0o755)).unwrap();
+            ensure_secret_dir(dir_m08.path()).unwrap();
+            let hardened_mode = fs::symlink_metadata(dir_m08.path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                hardened_mode & 0o077,
+                0,
+                "M-08: pre-existing 0755 data_dir must be hardened to 0700"
+            );
+            let sym_dir = dir_m08.path().parent().unwrap().join(format!(
+                "vernam_m08_symdir_{}_{}",
+                std::process::id(),
+                TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::os::unix::fs::symlink(dir_m08.path(), &sym_dir).unwrap();
+            let sym_res = ensure_secret_dir(&sym_dir);
+            let _ = fs::remove_file(&sym_dir);
+            assert!(
+                sym_res.is_err(),
+                "M-08: symlinked data_dir must be rejected by ensure_secret_dir"
+            );
+        }
+
+        let _ = last_hash;
     }
 }
