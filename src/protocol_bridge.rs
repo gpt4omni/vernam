@@ -940,6 +940,40 @@ pub fn bridge_state_fraud_to_universal_cert(
     consensus_verifier: &dyn ConsensusAuthVerifier,
     historical_epoch_committee: Option<&BTreeSet<ValidatorId>>,
 ) -> Result<UniversalFraudCert, GlassBreakError> {
+    bridge_state_fraud_to_universal_cert_with_recovery(
+        proof,
+        parent_header,
+        None,
+        offending_header,
+        vote_phase,
+        chain_id,
+        offender_vote_sigs,
+        consensus_verifier,
+        historical_epoch_committee,
+    )
+}
+
+/// Bridge a [`StateFraudProof`] into a compact [`UniversalFraudCert`] (`SFAQ`), supporting
+/// post-Glass-Break blocks at height `cp.height + 1` whose `offending_header.prev_header_hash`
+/// links to `recovery_parent = Some((recovery_header_hash, recovery_epoch))` (HIGH-10).
+///
+/// When `recovery_parent` is `Some((rec_hash, rec_ep))`, enforces `offending_header.epoch >= rec_ep`,
+/// binds `offending_header.prev_header_hash == rec_hash`, anchors `proof.prev_header` to
+/// `parent_header` (or canonical empty genesis at height 1), and normalizes ONLY
+/// `FraudProofKind::SupplyInflation` to `rec_ep` during verification so genuine inflation,
+/// `ShieldedPoolOverdraw`, nullifier replays, and unauthorized spends remain 100% provable.
+#[allow(clippy::too_many_arguments)]
+pub fn bridge_state_fraud_to_universal_cert_with_recovery(
+    proof: &StateFraudProof,
+    parent_header: Option<&BlockHeader>,
+    recovery_parent: Option<(&Digest32, u64)>,
+    offending_header: &BlockHeader,
+    vote_phase: VotePhase,
+    chain_id: u64,
+    offender_vote_sigs: &[ValidatorVoteSig],
+    consensus_verifier: &dyn ConsensusAuthVerifier,
+    historical_epoch_committee: Option<&BTreeSet<ValidatorId>>,
+) -> Result<UniversalFraudCert, GlassBreakError> {
     if proof.kind == FraudProofKind::SpdzMacCheaterBlame {
         return Err(GlassBreakError::InvalidProof(
             "SpdzMacCheaterBlame must use bridge_spdz_blame_to_universal_cert".into(),
@@ -951,12 +985,36 @@ pub fn bridge_state_fraud_to_universal_cert(
             "StateFraud requires VotePhase::Commit or VotePhase::HeaderFinality".into(),
         ));
     }
+    let effective_proof_owned: Option<StateFraudProof> =
+        if let Some((_rec_hash, rec_ep)) = recovery_parent {
+            if offending_header.epoch < rec_ep {
+                return Err(GlassBreakError::InvalidProof(
+                    "post-recovery offending_header.epoch is below recovery_epoch".into(),
+                ));
+            }
+            if proof.kind == FraudProofKind::SupplyInflation {
+                let adj = crate::safety_finality::normalize_recovery_supply_inflation_sfp(
+                    proof, rec_ep,
+                )
+                .ok_or_else(|| {
+                    GlassBreakError::InvalidProof(
+                        "failed to normalize post-recovery SupplyInflation StateFraudProof".into(),
+                    )
+                })?;
+                Some(adj)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+    let proof_for_verify = effective_proof_owned.as_ref().unwrap_or(proof);
     let tx_v = BorrowedPublicTxAuthVerifier::new(
         chain_id,
-        proof.offending_height,
+        proof_for_verify.offending_height,
         historical_epoch_committee.map(|c| (c, consensus_verifier)),
     );
-    verify_state_fraud_proof::<Sha3StateHash256, _>(proof, &tx_v)
+    verify_state_fraud_proof::<Sha3StateHash256, _>(proof_for_verify, &tx_v)
         .map_err(|e| GlassBreakError::InvalidProof(format!("StateFraudProof invalid: {e:?}")))?;
     let expected_bad_state_root = crate::state_validity::bind_state_and_supply_root(
         &proof.bad_header.state_root,
@@ -979,18 +1037,18 @@ pub fn bridge_state_fraud_to_universal_cert(
             "StateFraudProof bad_header mismatches offending BlockHeader".into(),
         ));
     }
-    // C-09 & H-16: Strictly anchor proof.prev_header (including tx_root and genesis prev_block_hash)
-    // against authenticated parent_header (or canonical empty genesis at height 1) and verify
-    // exact offending_header.prev_header_hash linkage!
-    if let Some(parent_hdr) = parent_header {
+    // C-09, H-16 & HIGH-10: Strictly anchor proof.prev_header (including tx_root and genesis
+    // prev_block_hash) against authenticated parent_header (or canonical empty genesis at height 1)
+    // and verify exact offending_header.prev_header_hash linkage against either
+    // `parent_hdr.header_hash()` or the post-Glass-Break `recovery_hash`!
+    let check_parent_fields = |parent_hdr: &BlockHeader| -> Result<(), GlassBreakError> {
         let expected_prev_state_root = crate::state_validity::bind_state_and_supply_root(
             &proof.prev_header.state_root,
             &proof.prev_header.supply,
         );
         let prev_genesis_link_ok =
             parent_hdr.height != 0 || proof.prev_header.prev_block_hash == [0u8; 32];
-        if !ct_eq_32(&offending_header.prev_header_hash, &parent_hdr.header_hash())
-            || offending_header.shard_id != parent_hdr.shard_id
+        if offending_header.shard_id != parent_hdr.shard_id
             || parent_hdr.height.checked_add(1) != Some(offending_header.height)
             || proof.prev_header.height != parent_hdr.height
             || proof.prev_header.epoch != parent_hdr.epoch
@@ -1006,12 +1064,9 @@ pub fn bridge_state_fraud_to_universal_cert(
                 "StateFraudProof prev_header mismatches authenticated parent BlockHeader".into(),
             ));
         }
-    } else if offending_header.height == 1
-        && ct_eq_32(
-            &offending_header.prev_header_hash,
-            &crate::safety_finality::GENESIS_HEADER_HASH,
-        )
-    {
+        Ok(())
+    };
+    let check_empty_genesis_fields = || -> Result<(), GlassBreakError> {
         let empty_genesis_root =
             crate::state_validity::compute_merkle_root::<Sha3StateHash256>(&[]);
         if proof.prev_header.height != 0
@@ -1026,6 +1081,40 @@ pub fn bridge_state_fraud_to_universal_cert(
                 "height-1 StateFraudProof prev_header must match canonical empty genesis".into(),
             ));
         }
+        Ok(())
+    };
+    if let Some((rec_hash, _rec_ep)) = recovery_parent {
+        if !ct_eq_32(&offending_header.prev_header_hash, rec_hash) {
+            return Err(GlassBreakError::InvalidProof(
+                "post-recovery offending_header.prev_header_hash mismatches recovery_header_hash"
+                    .into(),
+            ));
+        }
+        if let Some(parent_hdr) = parent_header {
+            check_parent_fields(parent_hdr)?;
+        } else if offending_header.height == 1 {
+            check_empty_genesis_fields()?;
+        } else {
+            return Err(GlassBreakError::InvalidProof(
+                "post-recovery StateFraudProof at height > 1 requires authenticated parent_header"
+                    .into(),
+            ));
+        }
+    } else if let Some(parent_hdr) = parent_header {
+        if !ct_eq_32(&offending_header.prev_header_hash, &parent_hdr.header_hash()) {
+            return Err(GlassBreakError::InvalidProof(
+                "StateFraudProof offending_header.prev_header_hash mismatches parent BlockHeader"
+                    .into(),
+            ));
+        }
+        check_parent_fields(parent_hdr)?;
+    } else if offending_header.height == 1
+        && ct_eq_32(
+            &offending_header.prev_header_hash,
+            &crate::safety_finality::GENESIS_HEADER_HASH,
+        )
+    {
+        check_empty_genesis_fields()?;
     } else {
         return Err(GlassBreakError::InvalidProof(
             "StateFraudProof requires authenticated parent_header (or canonical genesis at height 1)"

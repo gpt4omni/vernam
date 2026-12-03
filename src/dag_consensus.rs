@@ -1404,8 +1404,9 @@ impl MysticetiDagEngine {
     }
 
     /// Evict one unreferenced equivocating sibling of `(author, round)` while preserving the
-    /// canonical `author_round_digest`, any committed vertex, any vertex cited by a DISTINCT-author
-    /// admitted `round + 1` vertex, and any vertex needed by distinct-author pending children (C-06, H-01).
+    /// canonical `author_round_digest`, any committed vertex, any vertex cited by ANY already-admitted
+    /// `round + 1` vertex (preserving DAG parent-completeness across all nodes, CRIT-17), and any
+    /// vertex needed by distinct-author pending children (C-06, H-01).
     fn evict_unreferenced_equiv_sibling(
         &mut self,
         author: ValidatorId,
@@ -1417,17 +1418,15 @@ impl MysticetiDagEngine {
             return false;
         };
         let next_round = round.checked_add(1);
-        // H-01: Only protect admitted siblings cited by a DISTINCT author (`ch.author != author`)
-        // so an equivocating author can NEVER permanently pin its own spam siblings via its own
-        // `round + 1` vertices!
+        // CRIT-17: Protect ALL parents of ANY already-admitted `round + 1` vertex (including
+        // same-author children!) so an already-admitted vertex can NEVER be left with a dangling
+        // parent and split-brain sub-DAG commits across nodes.
         let mut admitted_cited: BTreeSet<Digest32> = BTreeSet::new();
         if let Some(nr) = next_round
             && let Some(children) = self.by_round.get(&nr)
         {
             for &cd in children {
-                if let Some(ch) = self.vertices_by_digest.get(&cd)
-                    && ch.author != author
-                {
+                if let Some(ch) = self.vertices_by_digest.get(&cd) {
                     for &p in &ch.parents {
                         admitted_cited.insert(p);
                     }
@@ -1507,8 +1506,11 @@ impl MysticetiDagEngine {
             let evicted = self.evict_unreferenced_equiv_sibling(author, round, false)
                 || self.evict_unreferenced_equiv_sibling(author, round, true);
             if !evicted {
+                // CRIT-17: Size O(N) hard_cap (`4 + 3*N > N + 4*f - 1` for all N >= 4) so
+                // self-pinned admitted siblings never block honest distinct-author pending children
+                // even under f colluding Byzantine validators.
                 let hard_cap = MAX_EQUIV_SIBLINGS_PER_AUTHOR_ROUND
-                    .saturating_add(self.committee.len().saturating_mul(2));
+                    .saturating_add(self.committee.len().saturating_mul(3));
                 if cur_count >= hard_cap {
                     return;
                 }
@@ -4400,6 +4402,170 @@ mod tests {
         assert!(
             tv.verify_and_absorb(&r2, &src_comm, &auth).is_err(),
             "M-03: net inflow exceeding MAX_SUPPLY MUST still be rejected"
+        );
+    }
+
+    #[test]
+    fn test_r13_crit17_self_cited_admitted_equiv_sibling_never_evicted_no_split_brain() {
+        // CRIT-17: Under N = 4, f = 1 (validators 0, 1, 2 honest; 3 Byzantine):
+        // Byzantine 3 sends E0..E4 (filling MAX_EQUIV_SIBLINGS_PER_AUTHOR_ROUND = 4) to Node A,
+        // and sends E1 first to Node B. Then 3 authors canonical round-1 vertex C3_1 citing its
+        // own round-0 sibling E1 (admitted into by_round[1] on both nodes). When honest 2's pending
+        // round-1 vertex citing E5 triggers eviction on Node A, Node A MUST NOT evict E1 (leaving
+        // C3_1 with a dangling parent), so both Node A and Node B commit the exact same sub-DAG!
+        let committee: Vec<ValidatorId> = vec![0, 1, 2, 3];
+        let mut auth = ValidatorAuthRegistry::new();
+        let mut keys = Vec::new();
+        for &vid in &committee {
+            let k = HashOtsValidatorKey::from_seed_with_height(vid, [(vid + 77) as u8; 32], 5);
+            auth.register_public_key(k.public_key());
+            keys.push(k);
+        }
+
+        let mut node_a = MysticetiDagEngine::new(0, 1, committee.clone()).unwrap();
+        let mut node_b = MysticetiDagEngine::new(0, 1, committee.clone()).unwrap();
+
+        // Honest validators 0, 1, 2 produce canonical round-0 vertices on both nodes.
+        let mut r0_honest = Vec::new();
+        for vid in 0..3u64 {
+            let h = DagBatchHeader::new_signed(
+                0,
+                vid,
+                0,
+                1,
+                [0x10 + vid as u8; 32],
+                1,
+                Vec::new(),
+                &keys[vid as usize],
+            );
+            r0_honest.push(h.vertex_digest());
+            node_a.ingest_header(h.clone(), &auth).unwrap();
+            node_b.ingest_header(h, &auth).unwrap();
+        }
+
+        // Byzantine 3 builds 6 equivocating round-0 vertices E0..E5.
+        let mut e_v3 = Vec::new();
+        for k in 0..6u8 {
+            e_v3.push(DagBatchHeader::new_signed(
+                0,
+                3,
+                0,
+                1,
+                [0xE0 + k; 32],
+                1,
+                Vec::new(),
+                &keys[3],
+            ));
+        }
+        let e1_digest = e_v3[1].vertex_digest();
+        let e5_digest = e_v3[5].vertex_digest();
+
+        // Node A receives E0 (canonical) then E1..E4 (4 equivocating siblings = cap).
+        node_a.ingest_header(e_v3[0].clone(), &auth).unwrap();
+        for k in 1..=4usize {
+            let err = node_a.ingest_header(e_v3[k].clone(), &auth).unwrap_err();
+            assert!(matches!(err, DagError::EquivocationDetected { .. }));
+        }
+        // Node B receives E1 first (canonical on Node B!).
+        node_b.ingest_header(e_v3[1].clone(), &auth).unwrap();
+
+        // Byzantine 3 authors canonical round-1 vertex C3_1 citing honest {0, 1} + its own E1.
+        let c3_1 = DagBatchHeader::new_signed(
+            0,
+            3,
+            1,
+            1,
+            [0xC3; 32],
+            1,
+            vec![r0_honest[0], r0_honest[1], e1_digest],
+            &keys[3],
+        );
+        let c3_1_digest = c3_1.vertex_digest();
+        node_a.ingest_header(c3_1.clone(), &auth).unwrap();
+        node_b.ingest_header(c3_1, &auth).unwrap();
+
+        // Honest 0 and 1 produce round-1 vertices citing {0, 1, 2}.
+        let mut r1_digests = Vec::new();
+        for vid in 0..2u64 {
+            let h1 = DagBatchHeader::new_signed(
+                0,
+                vid,
+                1,
+                1,
+                [0x20 + vid as u8; 32],
+                1,
+                r0_honest.clone(),
+                &keys[vid as usize],
+            );
+            r1_digests.push(h1.vertex_digest());
+            node_a.ingest_header(h1.clone(), &auth).unwrap();
+            node_b.ingest_header(h1, &auth).unwrap();
+        }
+        // Honest 2 produces round-1 vertex citing {0, 1, E5} (pending until E5 arrives!).
+        let h2_r1 = DagBatchHeader::new_signed(
+            0,
+            2,
+            1,
+            1,
+            [0x22; 32],
+            1,
+            vec![r0_honest[0], r0_honest[1], e5_digest],
+            &keys[2],
+        );
+        let h2_r1_digest = h2_r1.vertex_digest();
+        node_a.ingest_header(h2_r1.clone(), &auth).unwrap();
+        node_b.ingest_header(h2_r1, &auth).unwrap();
+
+        // Deliver E5 to both nodes (triggers eviction on Node A!).
+        let _ = node_a.ingest_header(e_v3[5].clone(), &auth);
+        let _ = node_b.ingest_header(e_v3[5].clone(), &auth);
+        assert!(
+            node_a.vertices_by_digest.contains_key(&e1_digest),
+            "CRIT-17: self-cited admitted sibling E1 MUST NOT be evicted from Node A"
+        );
+        assert!(
+            node_a.vertices_by_digest.contains_key(&e5_digest),
+            "CRIT-17: honest-cited sibling E5 MUST be admitted on Node A"
+        );
+        assert!(node_a.author_round_digest.contains_key(&(2, 1)));
+        assert!(node_b.author_round_digest.contains_key(&(2, 1)));
+
+        // Advance rounds 2, 3, 4, 5 citing C3_1 (and all round-1 vertices) identically on both nodes
+        // until a wave anchor commits C3_1's sub-DAG, and assert BIT-FOR-BIT identical commits!
+        let mut prev_round_parents = vec![r1_digests[0], r1_digests[1], h2_r1_digest, c3_1_digest];
+        let mut committed_a: Vec<Digest32> = Vec::new();
+        let mut committed_b: Vec<Digest32> = Vec::new();
+        for round in 2..=6u64 {
+            let mut next_parents = Vec::new();
+            for vid in 0..3u64 {
+                let hr = DagBatchHeader::new_signed(
+                    0,
+                    vid,
+                    round,
+                    1,
+                    [(round as u8) * 16 + (vid as u8); 32],
+                    1,
+                    prev_round_parents.clone(),
+                    &keys[vid as usize],
+                );
+                next_parents.push(hr.vertex_digest());
+                for w in node_a.ingest_header(hr.clone(), &auth).unwrap() {
+                    committed_a.extend(w.ordered_vertices.iter().map(DagBatchHeader::vertex_digest));
+                }
+                for w in node_b.ingest_header(hr, &auth).unwrap() {
+                    committed_b.extend(w.ordered_vertices.iter().map(DagBatchHeader::vertex_digest));
+                }
+            }
+            prev_round_parents = next_parents;
+        }
+        assert!(!committed_a.is_empty(), "wave anchor must commit sub-DAG");
+        assert!(
+            committed_a.contains(&c3_1_digest) && committed_a.contains(&e1_digest),
+            "CRIT-17: Node A MUST commit both C3_1 and its parent E1"
+        );
+        assert_eq!(
+            committed_a, committed_b,
+            "CRIT-17: Node A and Node B MUST commit bit-for-bit identical ordered sub-DAGs (no split-brain)"
         );
     }
 }
