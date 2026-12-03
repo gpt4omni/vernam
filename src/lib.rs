@@ -92,6 +92,7 @@ pub mod wire_json {
     };
 }
 pub mod tokenomics;
+pub mod trillion_stream_mesh;
 pub mod turbo_crypto;
 pub mod turbo_express;
 pub mod turbo_spdz;
