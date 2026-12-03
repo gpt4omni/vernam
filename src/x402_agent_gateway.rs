@@ -1,0 +1,5059 @@
+//! Native HTTP `402 Payment Required` (`x402` V2) and Model Context Protocol (MCP) JSON-RPC 2.0
+//! Paid-Tool Agent Payment Gateway (`std`-only, zero external crates, zero `unsafe`).
+//!
+//! Wires HTTP `x402` V2 challenges, receipts, and MCP `initialize` / `tools/list` / `tools/call`
+//! middleware directly to Vernam's three core security primitives:
+//! 1. [`AgentCapabilityCert`]: offline cold-signed spending caps (`max_per_tx`, `max_per_epoch`,
+//!    `max_spend_cap`, `epoch_start..=epoch_end`, `allowed_lane`, and `allowed_recipients`) enforced
+//!    deterministically BEFORE signing on [`X402AgentClient`] and re-verified on [`X402McpServer`],
+//!    defeating prompt-injection cap-bypass attacks.
+//! 2. [`ItStreamChannel`] (`vernam-stream-v1`): feeless micro-ticks carrying Pure-IT Carter-Wegman
+//!    MACs over `F_(2^127 - 1)` plus payer-only WOTS+ Merkle checkpoints and reverse `SHA3-256`
+//!    hashchains, bound to each `quote_id` via a constant-time keyed binding tag.
+//! 3. Post-quantum WOTS+ [`SignedTx`] (`vernam-ots-v1`): one-shot pay-per-call settlement without
+//!    opening a payment channel, with `payload_hash` bound to `(quote_id, asset_id, resource_path)`
+//!    and permanent OTS leaf burn via [`SpentLeafRegistry`].
+//!
+//! Zero external crates, zero `unsafe` code.
+
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt;
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::address::{Network, VernamAddress};
+use crate::agent_capability::{
+    AgentCapabilityCert, CAP_DOMAIN_EXPRESS, CAP_DOMAIN_STREAM_CHANNEL, SessionDelegationHeader,
+};
+use crate::ct_hardening::{ZeroizeU128Vec, ct_eq_bytes, zeroize_bytes};
+use crate::field::{PRIME_P, fill_os_random, zeroize_u128};
+use crate::it_stream_channel::{
+    ChannelError, ItCwTick, ItStreamChannel, MAX_HASHCHAIN_VERIFY_DELTA, StreamAmountCheckpoint,
+};
+use crate::keccak::{Sha3_256, ct_eq_32, sha3_256_domain};
+use crate::ots_sig::{
+    AuthTier, OTS_PUBKEY_BYTES, OtsError, OtsMerkleTree, OtsPublicKey, OtsSecretSeed, OtsSignature,
+    SignedTx, SpentLeafRegistry, TxAuthProof, TxDomain, UnsignedTx,
+};
+
+// ============================================================================
+// Protocol Constants & Hardened Server Bounds
+// ============================================================================
+
+/// Wire protocol version identifier for Vernam's native x402 V2 gateway.
+pub const X402_PROTOCOL_VERSION: &str = "x402-v2";
+
+/// Payment scheme for feeless `ItStreamChannel` micro-tick settlement.
+pub const X402_SCHEME_STREAM_V1: &str = "vernam-stream-v1";
+
+/// Payment scheme for one-shot post-quantum WOTS+ `SignedTx` settlement.
+pub const X402_SCHEME_OTS_V1: &str = "vernam-ots-v1";
+
+/// Native VRNM 32-byte asset ID (`00..00`).
+pub const X402_NATIVE_VRNM_ASSET_ID: [u8; 32] = [0u8; 32];
+
+/// Native VRNM 64-char lowercase hex asset ID.
+pub const X402_NATIVE_VRNM_ASSET_HEX: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+
+/// Crypto suite ID for Pure-IT CW-MAC (`F_(2^127 - 1)`) + 128-bit WOTS+ checkpoint stream ticks.
+pub const X402_CRYPTO_SUITE_STREAM_CW_WOTS: u16 = 0x0101;
+
+/// Crypto suite ID for post-quantum SHA3-256 WOTS+ Merkle `SignedTx`.
+pub const X402_CRYPTO_SUITE_WOTS_SHA3_256: u16 = 0x0102;
+
+/// HTTP header carrying the `X402PaymentRequired` challenge on HTTP `402 Payment Required`.
+pub const HEADER_X_PAYMENT_REQUIRED: &str = "X-PAYMENT-REQUIRED";
+
+/// HTTP header carrying the `X402PaymentHeader` payment proof on client retries.
+pub const HEADER_X_PAYMENT: &str = "X-PAYMENT";
+
+/// HTTP header carrying the signed `X402PaymentReceipt` on HTTP `200 OK`.
+pub const HEADER_X_PAYMENT_RESPONSE: &str = "X-PAYMENT-RESPONSE";
+
+/// Fixed wire size of a serialized [`ItCwTick`] (`8 + 8 + 8 + 16 + 32 + 754 = 826` bytes).
+pub const STREAM_TICK_WIRE_BYTES: usize = 826;
+
+const STREAM_WOTS_LEN: usize = 35;
+const STREAM_OTS_HEIGHT: usize = 8;
+
+/// Maximum concurrent TCP connections accepted by [`X402McpServer`].
+pub const MAX_X402_CONCURRENT_CONNS: usize = 64;
+
+/// Maximum HTTP request header section size (32 KiB, safely bounds WOTS+ `X-PAYMENT` headers).
+pub const MAX_X402_HEADER_BYTES: usize = 32 * 1024;
+
+/// Maximum number of HTTP headers per request.
+pub const MAX_X402_HEADER_COUNT: usize = 64;
+
+/// Maximum HTTP request body size (256 KiB).
+pub const MAX_X402_BODY_BYTES: usize = 256 * 1024;
+
+/// Maximum JSON nesting depth accepted by the zero-dep JSON parser.
+pub const MAX_X402_JSON_DEPTH: usize = 16;
+
+/// Maximum live unpaid quotes retained simultaneously (protects server RAM from 402 quote flooding).
+pub const MAX_ACTIVE_QUOTES: usize = 16_384;
+
+/// Maximum consumed quote IDs retained in the explicit replay audit ring.
+pub const MAX_SEEN_QUOTES: usize = 65_536;
+
+/// Default quote time-to-live in seconds.
+pub const DEFAULT_QUOTE_TTL_SECS: u64 = 120;
+
+/// Wall-clock deadline for reading a single HTTP request (Slowloris defense).
+const X402_HTTP_READ_DEADLINE: Duration = Duration::from_secs(5);
+
+/// Socket write timeout for HTTP responses.
+const X402_HTTP_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Client-side TCP connect/read/write timeout.
+const X402_CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+// ============================================================================
+// Errors
+// ============================================================================
+
+/// Errors produced by x402 V2 wire parsing, agent capability enforcement, or gateway settlement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum X402Error {
+    InvalidWireFormat(String),
+    UnsupportedVersion(String),
+    UnsupportedScheme(String),
+    NetworkMismatch { expected: String, got: String },
+    InvalidAddress(String),
+    InvalidAssetId(String),
+    UnauthorizedAsset([u8; 32]),
+    UnauthorizedRecipient([u8; 32]),
+    UnauthorizedDomain { required: u8, allowed: u8 },
+    EpochOutOfRange { current: u64, start: u64, end: u64 },
+    PerTxCapExceeded { price: u64, max_per_tx: u64 },
+    PerEpochCapExceeded { attempted: u64, max_per_epoch: u64 },
+    TotalBudgetExceeded { attempted: u64, max_total_budget: u64 },
+    ZeroPriceRejected,
+    QuoteExpired { expires_unix: u64, now_unix: u64 },
+    QuoteReplayed([u8; 16]),
+    UnknownQuote([u8; 16]),
+    ResourceMismatch { expected: String, got: String },
+    Underpayment { required: u64, paid: u64 },
+    ChannelNotFound(u64),
+    InsufficientChannelDeposit { required: u64, remaining: u64 },
+    InvalidQuoteBindingTag,
+    InvalidReceiptSignature,
+    ChannelFailure(String),
+    OtsFailure(String),
+    CapabilityVerificationFailed(String),
+    HttpError { status: u16, body: String },
+    IoError(String),
+    InvalidToolOrResourceName(String),
+}
+
+impl fmt::Display for X402Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl std::error::Error for X402Error {}
+
+impl From<ChannelError> for X402Error {
+    fn from(e: ChannelError) -> Self {
+        Self::ChannelFailure(e.to_string())
+    }
+}
+
+impl From<OtsError> for X402Error {
+    fn from(e: OtsError) -> Self {
+        Self::OtsFailure(e.to_string())
+    }
+}
+
+// ============================================================================
+// Scheme, Network, Hex, JSON, and Cryptographic Binding Helpers
+// ============================================================================
+
+/// Supported Vernam x402 V2 settlement schemes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum X402Scheme {
+    /// Feeless `ItStreamChannel` micro-ticks (`vernam-stream-v1`).
+    VernamStreamV1,
+    /// Direct one-shot WOTS+ `SignedTx` (`vernam-ots-v1`).
+    VernamOtsV1,
+}
+
+impl X402Scheme {
+    #[inline]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::VernamStreamV1 => X402_SCHEME_STREAM_V1,
+            Self::VernamOtsV1 => X402_SCHEME_OTS_V1,
+        }
+    }
+
+    #[inline]
+    pub const fn crypto_suite_id(&self) -> u16 {
+        match self {
+            Self::VernamStreamV1 => X402_CRYPTO_SUITE_STREAM_CW_WOTS,
+            Self::VernamOtsV1 => X402_CRYPTO_SUITE_WOTS_SHA3_256,
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, X402Error> {
+        match s {
+            X402_SCHEME_STREAM_V1 => Ok(Self::VernamStreamV1),
+            X402_SCHEME_OTS_V1 => Ok(Self::VernamOtsV1),
+            other => Err(X402Error::UnsupportedScheme(other.to_string())),
+        }
+    }
+}
+
+/// Canonical x402 V2 network identifier (`vernam:mainnet` / `vernam:testnet`).
+#[inline]
+pub const fn x402_network_id(network: Network) -> &'static str {
+    match network {
+        Network::Mainnet => "vernam:mainnet",
+        Network::Testnet => "vernam:testnet",
+    }
+}
+
+/// Parse an x402 V2 network string back to [`Network`].
+pub fn parse_x402_network(s: &str) -> Result<Network, X402Error> {
+    match s {
+        "vernam:mainnet" => Ok(Network::Mainnet),
+        "vernam:testnet" => Ok(Network::Testnet),
+        other => Err(X402Error::NetworkMismatch {
+            expected: "vernam:mainnet or vernam:testnet".to_string(),
+            got: other.to_string(),
+        }),
+    }
+}
+
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn decode_hex_vec(s: &str) -> Result<Vec<u8>, X402Error> {
+    let t = s.trim();
+    if t.len() % 2 != 0 {
+        return Err(X402Error::InvalidWireFormat("odd hex string length".into()));
+    }
+    let bytes = t.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let hi = hex_nibble(pair[0])?;
+        let lo = hex_nibble(pair[1])?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
+#[inline]
+fn hex_nibble(b: u8) -> Result<u8, X402Error> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err(X402Error::InvalidWireFormat("invalid hex digit".into())),
+    }
+}
+
+fn decode_hex_fixed<const N: usize>(s: &str) -> Result<[u8; N], X402Error> {
+    let v = decode_hex_vec(s)?;
+    if v.len() != N {
+        return Err(X402Error::InvalidWireFormat(format!(
+            "expected {N} hex bytes, got {}",
+            v.len()
+        )));
+    }
+    let mut out = [0u8; N];
+    out.copy_from_slice(&v);
+    Ok(out)
+}
+
+/// Escape arbitrary text into a strict ASCII-safe RFC 8259 JSON string body (no control bytes,
+/// safe to embed in both JSON bodies and single-line HTTP headers).
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || (c as u32) == 0x7f => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Validate a tool or HTTP resource identifier (`1..=64` ASCII `[A-Za-z0-9_.-]`, no `..`).
+fn validate_identifier(name: &str) -> Result<(), X402Error> {
+    if name.is_empty()
+        || name.len() > 64
+        || name.contains("..")
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return Err(X402Error::InvalidToolOrResourceName(name.to_string()));
+    }
+    Ok(())
+}
+
+/// Compute the 32-byte keyed binding tag tying an [`ItCwTick`] to a specific x402 quote,
+/// capability cert, asset, and resource path using the channel's secret `cw_r` key.
+pub fn compute_stream_quote_binding_tag(
+    cw_r: u128,
+    channel_id: u64,
+    seq: u64,
+    cumulative_paid: u64,
+    cw_tag: u128,
+    quote_id: &[u8; 16],
+    cert_id: &[u8; 32],
+    asset_id: &[u8; 32],
+    resource_path: &str,
+) -> [u8; 32] {
+    let res_hash = sha3_256_domain(b"VRNM_X402_RES_V2", resource_path.as_bytes());
+    let mut h = Sha3_256::new();
+    h.update(b"VRNM_X402_TICK_BIND_V2");
+    h.update(&cw_r.to_le_bytes());
+    h.update(&channel_id.to_le_bytes());
+    h.update(&seq.to_le_bytes());
+    h.update(&cumulative_paid.to_le_bytes());
+    h.update(&cw_tag.to_le_bytes());
+    h.update(quote_id);
+    h.update(cert_id);
+    h.update(asset_id);
+    h.update(&res_hash);
+    h.finalize()
+}
+
+/// Compute the deterministic 32-byte `UnsignedTx::payload_hash` binding a one-shot WOTS+
+/// [`SignedTx`] to a specific x402 quote, asset, resource path, and chain ID.
+pub fn compute_ots_quote_payload_hash(
+    quote_id: &[u8; 16],
+    asset_id: &[u8; 32],
+    resource_path: &str,
+    chain_id: u64,
+) -> [u8; 32] {
+    let res_hash = sha3_256_domain(b"VRNM_X402_RES_V2", resource_path.as_bytes());
+    let mut h = Sha3_256::new();
+    h.update(b"VRNM_X402_OTS_PAYLOAD_V2");
+    h.update(&chain_id.to_le_bytes());
+    h.update(quote_id);
+    h.update(asset_id);
+    h.update(&res_hash);
+    h.finalize()
+}
+
+// ============================================================================
+// Pure-Std Depth-Bounded Strict JSON Parser (Rejects Duplicate Keys)
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum JsonVal {
+    Null,
+    Bool(bool),
+    U64(u64),
+    I64(i64),
+    Str(String),
+    Array(Vec<JsonVal>),
+    Object(BTreeMap<String, JsonVal>),
+}
+
+impl JsonVal {
+    fn as_obj(&self) -> Option<&BTreeMap<String, JsonVal>> {
+        match self {
+            Self::Object(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::Str(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    fn as_u64(&self) -> Option<u64> {
+        match self {
+            Self::U64(v) => Some(*v),
+            Self::I64(v) if *v >= 0 => Some(*v as u64),
+            _ => None,
+        }
+    }
+
+    fn to_json_string(&self) -> String {
+        match self {
+            Self::Null => "null".to_string(),
+            Self::Bool(true) => "true".to_string(),
+            Self::Bool(false) => "false".to_string(),
+            Self::U64(v) => v.to_string(),
+            Self::I64(v) => v.to_string(),
+            Self::Str(s) => format!("\"{}\"", json_escape(s)),
+            Self::Array(items) => {
+                let mut out = String::from("[");
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&item.to_json_string());
+                }
+                out.push(']');
+                out
+            }
+            Self::Object(map) => {
+                let mut out = String::from("{");
+                for (i, (k, v)) in map.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    out.push('"');
+                    out.push_str(&json_escape(k));
+                    out.push_str("\":");
+                    out.push_str(&v.to_json_string());
+                }
+                out.push('}');
+                out
+            }
+        }
+    }
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn parse(input: &'a str) -> Result<JsonVal, X402Error> {
+        let mut p = Self {
+            bytes: input.as_bytes(),
+            pos: 0,
+        };
+        p.skip_ws();
+        let val = p.parse_value(0)?;
+        p.skip_ws();
+        if p.pos != p.bytes.len() {
+            return Err(X402Error::InvalidWireFormat("trailing bytes in JSON".into()));
+        }
+        Ok(val)
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len()
+            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n')
+        {
+            self.pos += 1;
+        }
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Result<JsonVal, X402Error> {
+        if depth > MAX_X402_JSON_DEPTH {
+            return Err(X402Error::InvalidWireFormat(
+                "JSON nesting depth limit exceeded".into(),
+            ));
+        }
+        self.skip_ws();
+        if self.pos >= self.bytes.len() {
+            return Err(X402Error::InvalidWireFormat("unexpected end of JSON".into()));
+        }
+        match self.bytes[self.pos] {
+            b'{' => self.parse_object(depth + 1),
+            b'[' => self.parse_array(depth + 1),
+            b'"' => Ok(JsonVal::Str(self.parse_string()?)),
+            b't' => self.expect_lit(b"true", JsonVal::Bool(true)),
+            b'f' => self.expect_lit(b"false", JsonVal::Bool(false)),
+            b'n' => self.expect_lit(b"null", JsonVal::Null),
+            b'-' | b'0'..=b'9' => self.parse_number(),
+            _ => Err(X402Error::InvalidWireFormat("unexpected JSON token".into())),
+        }
+    }
+
+    fn expect_lit(&mut self, lit: &[u8], val: JsonVal) -> Result<JsonVal, X402Error> {
+        if self.bytes[self.pos..].starts_with(lit) {
+            self.pos += lit.len();
+            Ok(val)
+        } else {
+            Err(X402Error::InvalidWireFormat("invalid JSON literal".into()))
+        }
+    }
+
+    fn parse_string(&mut self) -> Result<String, X402Error> {
+        if self.pos >= self.bytes.len() || self.bytes[self.pos] != b'"' {
+            return Err(X402Error::InvalidWireFormat("expected JSON string".into()));
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'"' {
+                self.pos += 1;
+                return Ok(out);
+            }
+            if b < 0x20 {
+                return Err(X402Error::InvalidWireFormat(
+                    "unescaped control byte in JSON string".into(),
+                ));
+            }
+            if b == b'\\' {
+                self.pos += 1;
+                if self.pos >= self.bytes.len() {
+                    return Err(X402Error::InvalidWireFormat(
+                        "unterminated JSON escape".into(),
+                    ));
+                }
+                match self.bytes[self.pos] {
+                    b'"' => {
+                        out.push('"');
+                        self.pos += 1;
+                    }
+                    b'\\' => {
+                        out.push('\\');
+                        self.pos += 1;
+                    }
+                    b'/' => {
+                        out.push('/');
+                        self.pos += 1;
+                    }
+                    b'b' => {
+                        out.push('\x08');
+                        self.pos += 1;
+                    }
+                    b'f' => {
+                        out.push('\x0c');
+                        self.pos += 1;
+                    }
+                    b'n' => {
+                        out.push('\n');
+                        self.pos += 1;
+                    }
+                    b'r' => {
+                        out.push('\r');
+                        self.pos += 1;
+                    }
+                    b't' => {
+                        out.push('\t');
+                        self.pos += 1;
+                    }
+                    b'u' => {
+                        self.pos += 1;
+                        let code = self.parse_u16_hex()?;
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            if self.pos + 2 > self.bytes.len()
+                                || self.bytes[self.pos] != b'\\'
+                                || self.bytes[self.pos + 1] != b'u'
+                            {
+                                return Err(X402Error::InvalidWireFormat(
+                                    "missing low surrogate in JSON \\u escape".into(),
+                                ));
+                            }
+                            self.pos += 2;
+                            let low = self.parse_u16_hex()?;
+                            if !(0xDC00..=0xDFFF).contains(&low) {
+                                return Err(X402Error::InvalidWireFormat(
+                                    "invalid low surrogate in JSON \\u escape".into(),
+                                ));
+                            }
+                            let cp = 0x10000
+                                + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                            let ch = char::from_u32(cp).ok_or_else(|| {
+                                X402Error::InvalidWireFormat("invalid unicode scalar".into())
+                            })?;
+                            out.push(ch);
+                        } else {
+                            let ch = char::from_u32(code as u32).ok_or_else(|| {
+                                X402Error::InvalidWireFormat("invalid unicode escape".into())
+                            })?;
+                            out.push(ch);
+                        }
+                    }
+                    _ => {
+                        return Err(X402Error::InvalidWireFormat(
+                            "unsupported JSON escape".into(),
+                        ));
+                    }
+                }
+                continue;
+            }
+            let rest = std::str::from_utf8(&self.bytes[self.pos..])
+                .map_err(|_| X402Error::InvalidWireFormat("invalid UTF-8 in JSON string".into()))?;
+            let ch = rest
+                .chars()
+                .next()
+                .ok_or_else(|| X402Error::InvalidWireFormat("unexpected end of string".into()))?;
+            out.push(ch);
+            self.pos += ch.len_utf8();
+        }
+        Err(X402Error::InvalidWireFormat(
+            "unterminated JSON string".into(),
+        ))
+    }
+
+    fn parse_u16_hex(&mut self) -> Result<u16, X402Error> {
+        if self.pos + 4 > self.bytes.len() {
+            return Err(X402Error::InvalidWireFormat(
+                "truncated \\uXXXX escape".into(),
+            ));
+        }
+        let mut acc = 0u16;
+        for i in 0..4 {
+            let nib = hex_nibble(self.bytes[self.pos + i])?;
+            acc = (acc << 4) | (nib as u16);
+        }
+        self.pos += 4;
+        Ok(acc)
+    }
+
+    fn parse_number(&mut self) -> Result<JsonVal, X402Error> {
+        let start = self.pos;
+        let neg = self.bytes[self.pos] == b'-';
+        if neg {
+            self.pos += 1;
+        }
+        if self.pos >= self.bytes.len() || !self.bytes[self.pos].is_ascii_digit() {
+            return Err(X402Error::InvalidWireFormat("invalid JSON number".into()));
+        }
+        if self.bytes[self.pos] == b'0' {
+            self.pos += 1;
+            if self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                return Err(X402Error::InvalidWireFormat(
+                    "leading zero in JSON number".into(),
+                ));
+            }
+        } else {
+            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+        }
+        // Reject fractional/scientific numbers on integer fields or parse cleanly as error.
+        if self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b'.' | b'e' | b'E') {
+            return Err(X402Error::InvalidWireFormat(
+                "floating-point JSON numbers are not supported".into(),
+            ));
+        }
+        let raw = std::str::from_utf8(&self.bytes[start..self.pos])
+            .map_err(|_| X402Error::InvalidWireFormat("invalid number UTF-8".into()))?;
+        if neg {
+            let v = raw
+                .parse::<i64>()
+                .map_err(|_| X402Error::InvalidWireFormat("i64 overflow in JSON".into()))?;
+            Ok(JsonVal::I64(v))
+        } else {
+            let v = raw
+                .parse::<u64>()
+                .map_err(|_| X402Error::InvalidWireFormat("u64 overflow in JSON".into()))?;
+            Ok(JsonVal::U64(v))
+        }
+    }
+
+    fn parse_array(&mut self, depth: usize) -> Result<JsonVal, X402Error> {
+        self.pos += 1; // '['
+        let mut items = Vec::new();
+        self.skip_ws();
+        if self.pos < self.bytes.len() && self.bytes[self.pos] == b']' {
+            self.pos += 1;
+            return Ok(JsonVal::Array(items));
+        }
+        loop {
+            if items.len() >= 1_024 {
+                return Err(X402Error::InvalidWireFormat(
+                    "JSON array element cap exceeded".into(),
+                ));
+            }
+            let val = self.parse_value(depth)?;
+            items.push(val);
+            self.skip_ws();
+            if self.pos >= self.bytes.len() {
+                return Err(X402Error::InvalidWireFormat(
+                    "unterminated JSON array".into(),
+                ));
+            }
+            match self.bytes[self.pos] {
+                b',' => {
+                    self.pos += 1;
+                }
+                b']' => {
+                    self.pos += 1;
+                    return Ok(JsonVal::Array(items));
+                }
+                _ => {
+                    return Err(X402Error::InvalidWireFormat(
+                        "expected ',' or ']' in JSON array".into(),
+                    ));
+                }
+            }
+        }
+    }
+
+    fn parse_object(&mut self, depth: usize) -> Result<JsonVal, X402Error> {
+        self.pos += 1; // '{'
+        let mut map = BTreeMap::new();
+        self.skip_ws();
+        if self.pos < self.bytes.len() && self.bytes[self.pos] == b'}' {
+            self.pos += 1;
+            return Ok(JsonVal::Object(map));
+        }
+        loop {
+            if map.len() >= 256 {
+                return Err(X402Error::InvalidWireFormat(
+                    "JSON object key cap exceeded".into(),
+                ));
+            }
+            self.skip_ws();
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.pos >= self.bytes.len() || self.bytes[self.pos] != b':' {
+                return Err(X402Error::InvalidWireFormat(
+                    "expected ':' after JSON object key".into(),
+                ));
+            }
+            self.pos += 1;
+            let val = self.parse_value(depth)?;
+            if map.insert(key, val).is_some() {
+                return Err(X402Error::InvalidWireFormat(
+                    "duplicate JSON object key rejected".into(),
+                ));
+            }
+            self.skip_ws();
+            if self.pos >= self.bytes.len() {
+                return Err(X402Error::InvalidWireFormat(
+                    "unterminated JSON object".into(),
+                ));
+            }
+            match self.bytes[self.pos] {
+                b',' => {
+                    self.pos += 1;
+                }
+                b'}' => {
+                    self.pos += 1;
+                    return Ok(JsonVal::Object(map));
+                }
+                _ => {
+                    return Err(X402Error::InvalidWireFormat(
+                        "expected ',' or '}' in JSON object".into(),
+                    ));
+                }
+            }
+        }
+    }
+}
+
+fn req_str<'a>(map: &'a BTreeMap<String, JsonVal>, key: &str) -> Result<&'a str, X402Error> {
+    map.get(key)
+        .and_then(JsonVal::as_str)
+        .ok_or_else(|| X402Error::InvalidWireFormat(format!("missing string field '{key}'")))
+}
+
+fn req_u64(map: &BTreeMap<String, JsonVal>, key: &str) -> Result<u64, X402Error> {
+    map.get(key)
+        .and_then(JsonVal::as_u64)
+        .ok_or_else(|| X402Error::InvalidWireFormat(format!("missing u64 field '{key}'")))
+}
+
+// ============================================================================
+// Binary Wire Codecs for ItCwTick and AgentCapabilityCert
+// ============================================================================
+
+/// Encode an [`ItCwTick`] into its canonical 826-byte wire representation.
+pub fn encode_stream_tick(tick: &ItCwTick) -> [u8; STREAM_TICK_WIRE_BYTES] {
+    let mut out = [0u8; STREAM_TICK_WIRE_BYTES];
+    let mut off = 0usize;
+    out[off..off + 8].copy_from_slice(&tick.channel_id.to_le_bytes());
+    off += 8;
+    out[off..off + 8].copy_from_slice(&tick.seq.to_le_bytes());
+    off += 8;
+    out[off..off + 8].copy_from_slice(&tick.cumulative_paid.to_le_bytes());
+    off += 8;
+    out[off..off + 16].copy_from_slice(&tick.cw_tag.to_le_bytes());
+    off += 16;
+    out[off..off + 32].copy_from_slice(&tick.payer_preimage);
+    off += 32;
+
+    let cp = &tick.checkpoint;
+    out[off..off + 8].copy_from_slice(&cp.checkpoint_seq.to_le_bytes());
+    off += 8;
+    out[off..off + 8].copy_from_slice(&cp.max_seq.to_le_bytes());
+    off += 8;
+    out[off..off + 8].copy_from_slice(&cp.checkpoint_cumulative.to_le_bytes());
+    off += 8;
+    out[off..off + 8].copy_from_slice(&cp.unit_amount.to_le_bytes());
+    off += 8;
+    out[off..off + 32].copy_from_slice(&cp.checkpoint_tip);
+    off += 32;
+    out[off..off + 2].copy_from_slice(&cp.leaf_index.to_le_bytes());
+    off += 2;
+    for s in &cp.wots_sig {
+        out[off..off + 16].copy_from_slice(s);
+        off += 16;
+    }
+    for p in &cp.merkle_path {
+        out[off..off + 16].copy_from_slice(p);
+        off += 16;
+    }
+    debug_assert_eq!(off, STREAM_TICK_WIRE_BYTES);
+    out
+}
+
+/// Decode an [`ItCwTick`] from its canonical 826-byte wire representation.
+pub fn decode_stream_tick(bytes: &[u8]) -> Result<ItCwTick, X402Error> {
+    if bytes.len() != STREAM_TICK_WIRE_BYTES {
+        return Err(X402Error::InvalidWireFormat(format!(
+            "ItCwTick len {} != expected {STREAM_TICK_WIRE_BYTES}",
+            bytes.len()
+        )));
+    }
+    let mut off = 0usize;
+    let channel_id = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+    off += 8;
+    let seq = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+    off += 8;
+    let cumulative_paid = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+    off += 8;
+    let cw_tag = u128::from_le_bytes(bytes[off..off + 16].try_into().unwrap());
+    off += 16;
+    let mut payer_preimage = [0u8; 32];
+    payer_preimage.copy_from_slice(&bytes[off..off + 32]);
+    off += 32;
+
+    let checkpoint_seq = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+    off += 8;
+    let max_seq = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+    off += 8;
+    let checkpoint_cumulative = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+    off += 8;
+    let unit_amount = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+    off += 8;
+    let mut checkpoint_tip = [0u8; 32];
+    checkpoint_tip.copy_from_slice(&bytes[off..off + 32]);
+    off += 32;
+    let leaf_index = u16::from_le_bytes(bytes[off..off + 2].try_into().unwrap());
+    off += 2;
+    let mut wots_sig = [[0u8; 16]; STREAM_WOTS_LEN];
+    for slot in &mut wots_sig {
+        slot.copy_from_slice(&bytes[off..off + 16]);
+        off += 16;
+    }
+    let mut merkle_path = [[0u8; 16]; STREAM_OTS_HEIGHT];
+    for slot in &mut merkle_path {
+        slot.copy_from_slice(&bytes[off..off + 16]);
+        off += 16;
+    }
+    debug_assert_eq!(off, STREAM_TICK_WIRE_BYTES);
+
+    Ok(ItCwTick {
+        channel_id,
+        seq,
+        cumulative_paid,
+        cw_tag,
+        payer_preimage,
+        checkpoint: StreamAmountCheckpoint {
+            checkpoint_seq,
+            max_seq,
+            checkpoint_cumulative,
+            unit_amount,
+            checkpoint_tip,
+            leaf_index,
+            wots_sig,
+            merkle_path,
+        },
+    })
+}
+
+/// Encode an [`AgentCapabilityCert`] into canonical binary wire bytes.
+pub fn encode_capability_cert(cert: &AgentCapabilityCert) -> Vec<u8> {
+    let sig_bytes = cert.owner_sig.to_bytes();
+    let mut out = Vec::with_capacity(
+        32 + 67 + OTS_PUBKEY_BYTES * 2 + 8 + 8 + 2 + cert.allowed_recipients.len() * 32 + 8 + 4 + sig_bytes.len(),
+    );
+    out.extend_from_slice(&cert.cert_id);
+    out.extend_from_slice(&cert.header.to_bytes());
+    out.extend_from_slice(&cert.owner_pubkey.to_bytes());
+    out.extend_from_slice(&cert.agent_pubkey.to_bytes());
+    out.extend_from_slice(&cert.max_per_tx.to_le_bytes());
+    out.extend_from_slice(&cert.max_per_epoch.to_le_bytes());
+    out.extend_from_slice(&(cert.allowed_recipients.len() as u16).to_le_bytes());
+    for r in &cert.allowed_recipients {
+        out.extend_from_slice(r);
+    }
+    out.extend_from_slice(&cert.revocation_nonce.to_le_bytes());
+    out.extend_from_slice(&(sig_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&sig_bytes);
+    out
+}
+
+/// Decode an [`AgentCapabilityCert`] from canonical binary wire bytes.
+pub fn decode_capability_cert(bytes: &[u8]) -> Result<AgentCapabilityCert, X402Error> {
+    let min_len = 32 + 67 + OTS_PUBKEY_BYTES * 2 + 8 + 8 + 2 + 8 + 4;
+    if bytes.len() < min_len {
+        return Err(X402Error::InvalidWireFormat(
+            "AgentCapabilityCert truncated".into(),
+        ));
+    }
+    let mut off = 0usize;
+    let mut cert_id = [0u8; 32];
+    cert_id.copy_from_slice(&bytes[off..off + 32]);
+    off += 32;
+    let header = SessionDelegationHeader::from_bytes(&bytes[off..off + 67])
+        .ok_or_else(|| X402Error::InvalidWireFormat("invalid SessionDelegationHeader".into()))?;
+    off += 67;
+    let owner_pubkey = OtsPublicKey::from_bytes(&bytes[off..off + OTS_PUBKEY_BYTES])?;
+    off += OTS_PUBKEY_BYTES;
+    let agent_pubkey = OtsPublicKey::from_bytes(&bytes[off..off + OTS_PUBKEY_BYTES])?;
+    off += OTS_PUBKEY_BYTES;
+    let max_per_tx = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+    off += 8;
+    let max_per_epoch = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+    off += 8;
+    let rec_len = u16::from_le_bytes(bytes[off..off + 2].try_into().unwrap()) as usize;
+    off += 2;
+    if rec_len > 256 {
+        return Err(X402Error::InvalidWireFormat(
+            "allowed_recipients cap exceeded on wire".into(),
+        ));
+    }
+    let rec_bytes = rec_len
+        .checked_mul(32)
+        .ok_or_else(|| X402Error::InvalidWireFormat("recipient length overflow".into()))?;
+    if off + rec_bytes + 8 + 4 > bytes.len() {
+        return Err(X402Error::InvalidWireFormat(
+            "AgentCapabilityCert recipients truncated".into(),
+        ));
+    }
+    let mut allowed_recipients = Vec::with_capacity(rec_len);
+    for _ in 0..rec_len {
+        let mut r = [0u8; 32];
+        r.copy_from_slice(&bytes[off..off + 32]);
+        off += 32;
+        allowed_recipients.push(r);
+    }
+    let revocation_nonce = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+    off += 8;
+    let sig_len = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as usize;
+    off += 4;
+    if sig_len == 0 || off + sig_len != bytes.len() {
+        return Err(X402Error::InvalidWireFormat(
+            "AgentCapabilityCert signature length mismatch".into(),
+        ));
+    }
+    let owner_sig = OtsSignature::from_bytes(&bytes[off..off + sig_len])?;
+    Ok(AgentCapabilityCert {
+        cert_id,
+        header,
+        owner_pubkey,
+        agent_pubkey,
+        max_per_tx,
+        max_per_epoch,
+        allowed_recipients,
+        revocation_nonce,
+        owner_sig,
+    })
+}
+
+// ============================================================================
+// 1. x402 V2 Payment Challenge, Payment Header, and Signed Receipt Types
+// ============================================================================
+
+/// HTTP `402 Payment Required` challenge returned in both `X-PAYMENT-REQUIRED` and JSON body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct X402PaymentRequired {
+    pub version: String,
+    pub scheme: X402Scheme,
+    pub network: String,
+    pub asset_id_hex: String,
+    pub price_units: u64,
+    pub recipient_bech32m: String,
+    pub resource_path: String,
+    pub quote_id: [u8; 16],
+    pub expires_unix: u64,
+    pub crypto_suite_id: u16,
+}
+
+impl X402PaymentRequired {
+    /// Validate wire invariants and return `(Network, VernamAddress, asset_id)`.
+    pub fn validate(&self) -> Result<(Network, VernamAddress, [u8; 32]), X402Error> {
+        if self.version != X402_PROTOCOL_VERSION {
+            return Err(X402Error::UnsupportedVersion(self.version.clone()));
+        }
+        let network = parse_x402_network(&self.network)?;
+        if self.price_units == 0 {
+            return Err(X402Error::ZeroPriceRejected);
+        }
+        let recipient = VernamAddress::from_bech32m_for_network(&self.recipient_bech32m, network)
+            .map_err(|e| X402Error::InvalidAddress(e.to_string()))?;
+        let asset_id = decode_hex_fixed::<32>(&self.asset_id_hex)
+            .map_err(|_| X402Error::InvalidAssetId(self.asset_id_hex.clone()))?;
+        if self.resource_path.is_empty() || self.resource_path.len() > 256 {
+            return Err(X402Error::InvalidWireFormat(
+                "invalid resource_path length".into(),
+            ));
+        }
+        if self.crypto_suite_id != self.scheme.crypto_suite_id() {
+            return Err(X402Error::InvalidWireFormat(format!(
+                "crypto_suite_id {} does not match scheme {}",
+                self.crypto_suite_id,
+                self.scheme.as_str()
+            )));
+        }
+        Ok((network, recipient, asset_id))
+    }
+
+    /// Serialize into compact, single-line ASCII-safe JSON (usable as both body and header value).
+    pub fn to_json(&self) -> String {
+        format!(
+            "{{\"version\":\"{}\",\"scheme\":\"{}\",\"network\":\"{}\",\"asset_id_hex\":\"{}\",\"price_units\":{},\"recipient_bech32m\":\"{}\",\"resource_path\":\"{}\",\"quote_id\":\"{}\",\"expires_unix\":{},\"crypto_suite_id\":{}}}",
+            json_escape(&self.version),
+            self.scheme.as_str(),
+            json_escape(&self.network),
+            json_escape(&self.asset_id_hex),
+            self.price_units,
+            json_escape(&self.recipient_bech32m),
+            json_escape(&self.resource_path),
+            encode_hex(&self.quote_id),
+            self.expires_unix,
+            self.crypto_suite_id
+        )
+    }
+
+    /// Deserialize from strict JSON (rejecting duplicate keys and missing fields).
+    pub fn from_json(s: &str) -> Result<Self, X402Error> {
+        let val = JsonParser::parse(s)?;
+        let obj = val
+            .as_obj()
+            .ok_or_else(|| X402Error::InvalidWireFormat("challenge must be JSON object".into()))?;
+        let version = req_str(obj, "version")?.to_string();
+        let scheme = X402Scheme::parse(req_str(obj, "scheme")?)?;
+        let network = req_str(obj, "network")?.to_string();
+        let asset_id_hex = req_str(obj, "asset_id_hex")?.to_ascii_lowercase();
+        let price_units = req_u64(obj, "price_units")?;
+        let recipient_bech32m = req_str(obj, "recipient_bech32m")?.to_string();
+        let resource_path = req_str(obj, "resource_path")?.to_string();
+        let quote_id = decode_hex_fixed::<16>(req_str(obj, "quote_id")?)?;
+        let expires_unix = req_u64(obj, "expires_unix")?;
+        let crypto_suite_u64 = req_u64(obj, "crypto_suite_id")?;
+        let crypto_suite_id = u16::try_from(crypto_suite_u64)
+            .map_err(|_| X402Error::InvalidWireFormat("crypto_suite_id out of u16 range".into()))?;
+        let challenge = Self {
+            version,
+            scheme,
+            network,
+            asset_id_hex,
+            price_units,
+            recipient_bech32m,
+            resource_path,
+            quote_id,
+            expires_unix,
+            crypto_suite_id,
+        };
+        challenge.validate()?;
+        Ok(challenge)
+    }
+}
+
+/// Stream-channel micro-tick payment payload inside `X-PAYMENT`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamTickPayment {
+    pub channel_id: u64,
+    pub quote_id: [u8; 16],
+    pub tick: ItCwTick,
+    pub cert_id: [u8; 32],
+    pub epoch: u64,
+    pub quote_binding_tag: [u8; 32],
+}
+
+/// One-shot direct WOTS+ `SignedTx` payment payload inside `X-PAYMENT`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectOtsPayment {
+    pub quote_id: [u8; 16],
+    pub signed_tx: SignedTx,
+    pub cert_id: Option<[u8; 32]>,
+    pub capability_cert: Option<AgentCapabilityCert>,
+}
+
+/// Client payment authorization carried in the `X-PAYMENT` HTTP header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum X402PaymentHeader {
+    StreamTick(StreamTickPayment),
+    DirectOts(DirectOtsPayment),
+}
+
+impl X402PaymentHeader {
+    #[inline]
+    pub const fn scheme(&self) -> X402Scheme {
+        match self {
+            Self::StreamTick(_) => X402Scheme::VernamStreamV1,
+            Self::DirectOts(_) => X402Scheme::VernamOtsV1,
+        }
+    }
+
+    #[inline]
+    pub const fn quote_id(&self) -> [u8; 16] {
+        match self {
+            Self::StreamTick(p) => p.quote_id,
+            Self::DirectOts(p) => p.quote_id,
+        }
+    }
+
+    /// Serialize into compact single-line ASCII-safe JSON for the `X-PAYMENT` header.
+    pub fn to_header_value(&self) -> String {
+        match self {
+            Self::StreamTick(p) => {
+                let tick_bytes = encode_stream_tick(&p.tick);
+                format!(
+                    "{{\"version\":\"{}\",\"scheme\":\"{}\",\"channel_id\":{},\"quote_id\":\"{}\",\"cert_id\":\"{}\",\"epoch\":{},\"quote_binding_tag\":\"{}\",\"tick_hex\":\"{}\"}}",
+                    X402_PROTOCOL_VERSION,
+                    X402_SCHEME_STREAM_V1,
+                    p.channel_id,
+                    encode_hex(&p.quote_id),
+                    encode_hex(&p.cert_id),
+                    p.epoch,
+                    encode_hex(&p.quote_binding_tag),
+                    encode_hex(&tick_bytes)
+                )
+            }
+            Self::DirectOts(p) => {
+                let tx_hex = encode_hex(&p.signed_tx.to_bytes());
+                let mut out = format!(
+                    "{{\"version\":\"{}\",\"scheme\":\"{}\",\"quote_id\":\"{}\",\"signed_tx_hex\":\"{}\"",
+                    X402_PROTOCOL_VERSION,
+                    X402_SCHEME_OTS_V1,
+                    encode_hex(&p.quote_id),
+                    tx_hex
+                );
+                if let Some(cid) = p.cert_id {
+                    out.push_str(&format!(",\"cert_id\":\"{}\"", encode_hex(&cid)));
+                }
+                if let Some(ref cert) = p.capability_cert {
+                    out.push_str(&format!(
+                        ",\"capability_cert_hex\":\"{}\"",
+                        encode_hex(&encode_capability_cert(cert))
+                    ));
+                }
+                out.push('}');
+                out
+            }
+        }
+    }
+
+    /// Parse from the `X-PAYMENT` HTTP header string.
+    pub fn from_header_value(raw: &str) -> Result<Self, X402Error> {
+        let val = JsonParser::parse(raw)?;
+        let obj = val
+            .as_obj()
+            .ok_or_else(|| X402Error::InvalidWireFormat("X-PAYMENT must be JSON object".into()))?;
+        let version = req_str(obj, "version")?;
+        if version != X402_PROTOCOL_VERSION {
+            return Err(X402Error::UnsupportedVersion(version.to_string()));
+        }
+        let scheme = X402Scheme::parse(req_str(obj, "scheme")?)?;
+        let quote_id = decode_hex_fixed::<16>(req_str(obj, "quote_id")?)?;
+        match scheme {
+            X402Scheme::VernamStreamV1 => {
+                let channel_id = req_u64(obj, "channel_id")?;
+                let cert_id = decode_hex_fixed::<32>(req_str(obj, "cert_id")?)?;
+                let epoch = req_u64(obj, "epoch")?;
+                let quote_binding_tag =
+                    decode_hex_fixed::<32>(req_str(obj, "quote_binding_tag")?)?;
+                let tick_raw = decode_hex_vec(req_str(obj, "tick_hex")?)?;
+                let tick = decode_stream_tick(&tick_raw)?;
+                Ok(Self::StreamTick(StreamTickPayment {
+                    channel_id,
+                    quote_id,
+                    tick,
+                    cert_id,
+                    epoch,
+                    quote_binding_tag,
+                }))
+            }
+            X402Scheme::VernamOtsV1 => {
+                let tx_raw = decode_hex_vec(req_str(obj, "signed_tx_hex")?)?;
+                let signed_tx = SignedTx::from_bytes(&tx_raw)?;
+                let cert_id = match obj.get("cert_id") {
+                    Some(v) => Some(decode_hex_fixed::<32>(v.as_str().ok_or_else(|| {
+                        X402Error::InvalidWireFormat("cert_id must be hex string".into())
+                    })?)?),
+                    None => None,
+                };
+                let capability_cert = match obj.get("capability_cert_hex") {
+                    Some(v) => {
+                        let raw_cert = decode_hex_vec(v.as_str().ok_or_else(|| {
+                            X402Error::InvalidWireFormat(
+                                "capability_cert_hex must be hex string".into(),
+                            )
+                        })?)?;
+                        Some(decode_capability_cert(&raw_cert)?)
+                    }
+                    None => None,
+                };
+                Ok(Self::DirectOts(DirectOtsPayment {
+                    quote_id,
+                    signed_tx,
+                    cert_id,
+                    capability_cert,
+                }))
+            }
+        }
+    }
+}
+
+/// Cryptographically authenticated settlement receipt returned in `X-PAYMENT-RESPONSE`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct X402PaymentReceipt {
+    pub version: String,
+    pub scheme: X402Scheme,
+    pub quote_id: [u8; 16],
+    pub paid_units: u64,
+    pub remaining_channel_balance: u64,
+    pub remaining_agent_cap: u64,
+    pub settled_unix: u64,
+    pub receipt_digest: [u8; 32],
+    /// Server-keyed SHA3-256 authentication tag over `receipt_digest`.
+    pub server_auth_tag: [u8; 32],
+    /// Optional channel-keyed acknowledgment tag verifiable by the stream client using `cw_r`.
+    pub channel_ack_tag: Option<[u8; 32]>,
+}
+
+impl X402PaymentReceipt {
+    /// Recompute the canonical `receipt_digest` from the receipt's settlement fields.
+    pub fn compute_digest(
+        scheme: X402Scheme,
+        quote_id: &[u8; 16],
+        paid_units: u64,
+        remaining_channel_balance: u64,
+        remaining_agent_cap: u64,
+        settled_unix: u64,
+    ) -> [u8; 32] {
+        let mut h = Sha3_256::new();
+        h.update(b"VRNM_X402_RECEIPT_V2");
+        h.update(scheme.as_str().as_bytes());
+        h.update(quote_id);
+        h.update(&paid_units.to_le_bytes());
+        h.update(&remaining_channel_balance.to_le_bytes());
+        h.update(&remaining_agent_cap.to_le_bytes());
+        h.update(&settled_unix.to_le_bytes());
+        h.finalize()
+    }
+
+    /// Compute the server's keyed receipt signature tag.
+    fn compute_server_auth_tag(server_key: &[u8; 32], receipt_digest: &[u8; 32]) -> [u8; 32] {
+        let mut h = Sha3_256::new();
+        h.update(b"VRNM_X402_SERVER_SIG_V2");
+        h.update(server_key);
+        h.update(receipt_digest);
+        h.finalize()
+    }
+
+    /// Compute the stream channel's client-verifiable receipt acknowledgment tag.
+    fn compute_channel_ack_tag(cw_r: u128, receipt_digest: &[u8; 32]) -> [u8; 32] {
+        let mut h = Sha3_256::new();
+        h.update(b"VRNM_X402_CH_ACK_V2");
+        h.update(&cw_r.to_le_bytes());
+        h.update(receipt_digest);
+        h.finalize()
+    }
+
+    /// Verify internal digest integrity (and optionally channel ack tag) in constant time.
+    pub fn verify_digest_and_ack(&self, expected_cw_r: Option<u128>) -> bool {
+        if self.version != X402_PROTOCOL_VERSION {
+            return false;
+        }
+        let expected_digest = Self::compute_digest(
+            self.scheme,
+            &self.quote_id,
+            self.paid_units,
+            self.remaining_channel_balance,
+            self.remaining_agent_cap,
+            self.settled_unix,
+        );
+        if !ct_eq_32(&expected_digest, &self.receipt_digest) {
+            return false;
+        }
+        if let Some(cw_r) = expected_cw_r {
+            let Some(ack) = self.channel_ack_tag else {
+                return false;
+            };
+            let expected_ack = Self::compute_channel_ack_tag(cw_r, &self.receipt_digest);
+            if !ct_eq_32(&expected_ack, &ack) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Serialize into compact single-line JSON for the `X-PAYMENT-RESPONSE` header.
+    pub fn to_json(&self) -> String {
+        let mut out = format!(
+            "{{\"version\":\"{}\",\"scheme\":\"{}\",\"quote_id\":\"{}\",\"paid_units\":{},\"remaining_channel_balance\":{},\"remaining_agent_cap\":{},\"settled_unix\":{},\"receipt_digest\":\"{}\",\"server_auth_tag\":\"{}\"",
+            json_escape(&self.version),
+            self.scheme.as_str(),
+            encode_hex(&self.quote_id),
+            self.paid_units,
+            self.remaining_channel_balance,
+            self.remaining_agent_cap,
+            self.settled_unix,
+            encode_hex(&self.receipt_digest),
+            encode_hex(&self.server_auth_tag),
+        );
+        if let Some(ack) = self.channel_ack_tag {
+            out.push_str(&format!(",\"channel_ack_tag\":\"{}\"", encode_hex(&ack)));
+        }
+        out.push('}');
+        out
+    }
+
+    /// Deserialize from `X-PAYMENT-RESPONSE` JSON.
+    pub fn from_json(s: &str) -> Result<Self, X402Error> {
+        let val = JsonParser::parse(s)?;
+        let obj = val
+            .as_obj()
+            .ok_or_else(|| X402Error::InvalidWireFormat("receipt must be JSON object".into()))?;
+        let version = req_str(obj, "version")?.to_string();
+        if version != X402_PROTOCOL_VERSION {
+            return Err(X402Error::UnsupportedVersion(version));
+        }
+        let scheme = X402Scheme::parse(req_str(obj, "scheme")?)?;
+        let quote_id = decode_hex_fixed::<16>(req_str(obj, "quote_id")?)?;
+        let paid_units = req_u64(obj, "paid_units")?;
+        let remaining_channel_balance = req_u64(obj, "remaining_channel_balance")?;
+        let remaining_agent_cap = req_u64(obj, "remaining_agent_cap")?;
+        let settled_unix = req_u64(obj, "settled_unix")?;
+        let receipt_digest = decode_hex_fixed::<32>(req_str(obj, "receipt_digest")?)?;
+        let server_auth_tag = decode_hex_fixed::<32>(req_str(obj, "server_auth_tag")?)?;
+        let channel_ack_tag = match obj.get("channel_ack_tag") {
+            Some(v) => Some(decode_hex_fixed::<32>(v.as_str().ok_or_else(|| {
+                X402Error::InvalidWireFormat("channel_ack_tag must be hex string".into())
+            })?)?),
+            None => None,
+        };
+        let receipt = Self {
+            version,
+            scheme,
+            quote_id,
+            paid_units,
+            remaining_channel_balance,
+            remaining_agent_cap,
+            settled_unix,
+            receipt_digest,
+            server_auth_tag,
+            channel_ack_tag,
+        };
+        if !receipt.verify_digest_and_ack(None) {
+            return Err(X402Error::InvalidReceiptSignature);
+        }
+        Ok(receipt)
+    }
+}
+
+// ============================================================================
+// Detached Payee-Side Stream Channel Verifier (Zero Shared Memory Across Hosts)
+// ============================================================================
+
+/// Standalone payee-side verifier for [`ItCwTick`] micro-ticks when payer and server run in
+/// separate processes without sharing an in-memory `Arc<Mutex<ItStreamChannel>>`.
+pub struct DetachedPayeeChannel {
+    pub channel_id: u64,
+    pub delegation: SessionDelegationHeader,
+    pub payer_addr: [u8; 32],
+    pub payee_addr: [u8; 32],
+    pub deposit: u64,
+    pub payer_hash_anchor: [u8; 32],
+    cw_r: u128,
+    verify_pads: ZeroizeU128Vec,
+    last_seq: u64,
+    cumulative_paid: u64,
+    last_verified_checkpoint: Option<StreamAmountCheckpoint>,
+}
+
+impl DetachedPayeeChannel {
+    /// Construct a detached payee verifier from the channel's public parameters, secret `cw_r`,
+    /// and pre-shared single-use verification pad tape.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        channel_id: u64,
+        delegation: SessionDelegationHeader,
+        payer_addr: [u8; 32],
+        payee_addr: [u8; 32],
+        deposit: u64,
+        payer_hash_anchor: [u8; 32],
+        cw_r: u128,
+        verify_pads: ZeroizeU128Vec,
+    ) -> Result<Self, ChannelError> {
+        if cw_r == 0 || cw_r >= PRIME_P {
+            return Err(ChannelError::InvalidParameters(
+                "cw_r must be in 1..PRIME_P",
+            ));
+        }
+        if !ct_eq_32(&payer_addr, &delegation.session_key_root) {
+            return Err(ChannelError::InvalidParameters(
+                "payer_addr must match delegation.session_key_root",
+            ));
+        }
+        if deposit == 0 || deposit > delegation.max_spend_cap || verify_pads.is_empty() {
+            return Err(ChannelError::InvalidParameters(
+                "invalid deposit or empty verify_pads",
+            ));
+        }
+        if (delegation.allowed_lane & CAP_DOMAIN_STREAM_CHANNEL) == 0 {
+            return Err(ChannelError::InvalidParameters(
+                "delegation does not authorize CAP_DOMAIN_STREAM_CHANNEL",
+            ));
+        }
+        if verify_pads.iter().any(|&p| p >= PRIME_P) {
+            return Err(ChannelError::InvalidParameters(
+                "verify_pads contains non-canonical element >= PRIME_P",
+            ));
+        }
+        Ok(Self {
+            channel_id,
+            delegation,
+            payer_addr,
+            payee_addr,
+            deposit,
+            payer_hash_anchor,
+            cw_r,
+            verify_pads,
+            last_seq: 0,
+            cumulative_paid: 0,
+            last_verified_checkpoint: None,
+        })
+    }
+
+    #[inline]
+    pub const fn last_seq(&self) -> u64 {
+        self.last_seq
+    }
+
+    #[inline]
+    pub const fn cumulative_paid(&self) -> u64 {
+        self.cumulative_paid
+    }
+
+    #[inline]
+    pub const fn cw_r(&self) -> u128 {
+        self.cw_r
+    }
+
+    /// Verify and atomically accept an incoming [`ItCwTick`], burning its single-use verify pad.
+    pub fn accept_tick(&mut self, current_epoch: u64, tick: ItCwTick) -> Result<(), ChannelError> {
+        if current_epoch < self.delegation.epoch_start || current_epoch > self.delegation.epoch_end
+        {
+            return Err(ChannelError::EpochOutOfRange {
+                current: current_epoch,
+                start: self.delegation.epoch_start,
+                end: self.delegation.epoch_end,
+            });
+        }
+        if tick.channel_id != self.channel_id {
+            return Err(ChannelError::InvalidMacTag);
+        }
+        if tick.seq <= self.last_seq {
+            return Err(ChannelError::NonMonotonicSequence {
+                expected_gt: self.last_seq,
+                got: tick.seq,
+            });
+        }
+        if tick.cumulative_paid < self.cumulative_paid {
+            return Err(ChannelError::NonMonotonicCumulative {
+                prev: self.cumulative_paid,
+                got: tick.cumulative_paid,
+            });
+        }
+        if tick.cumulative_paid > self.deposit {
+            return Err(ChannelError::DepositExceeded {
+                cumulative: tick.cumulative_paid,
+                deposit: self.deposit,
+            });
+        }
+        let delta_seq = tick.seq - self.last_seq;
+        if delta_seq > MAX_HASHCHAIN_VERIFY_DELTA {
+            return Err(ChannelError::StepDeltaExceeded {
+                delta: delta_seq,
+                max: MAX_HASHCHAIN_VERIFY_DELTA,
+            });
+        }
+        let idx = (tick.seq - 1) as usize;
+        if idx >= self.verify_pads.len() {
+            return Err(ChannelError::PadTapeExhausted {
+                seq: tick.seq,
+                capacity: self.verify_pads.len(),
+            });
+        }
+        let s_seq = self.verify_pads[idx];
+        if !tick.verify(self.cw_r, s_seq) {
+            return Err(ChannelError::InvalidMacTag);
+        }
+        if let Some(prev_cp) = self.last_verified_checkpoint
+            && prev_cp != tick.checkpoint
+            && (tick.checkpoint.leaf_index <= prev_cp.leaf_index
+                || tick.checkpoint.checkpoint_seq <= prev_cp.checkpoint_seq)
+        {
+            return Err(ChannelError::InvalidAmountCheckpoint);
+        }
+        if !tick.checkpoint.verify_tick_non_repudiable(
+            self.channel_id,
+            &self.payer_addr,
+            tick.seq,
+            tick.cumulative_paid,
+            &tick.payer_preimage,
+            &self.payer_hash_anchor,
+        ) {
+            return Err(ChannelError::InvalidHashchainPreimage);
+        }
+        zeroize_u128(&mut self.verify_pads[idx]);
+        self.last_seq = tick.seq;
+        self.cumulative_paid = tick.cumulative_paid;
+        self.last_verified_checkpoint = Some(tick.checkpoint);
+        Ok(())
+    }
+}
+
+impl Drop for DetachedPayeeChannel {
+    fn drop(&mut self) {
+        zeroize_u128(&mut self.cw_r);
+    }
+}
+
+// ============================================================================
+// 2. Hard Prompt-Injection-Proof Agent Wallet Client (`X402AgentClient`)
+// ============================================================================
+
+struct ClientStreamState {
+    channel: Arc<Mutex<ItStreamChannel>>,
+    channel_id: u64,
+    next_emit_seq: u64,
+    emitted_cumulative: u64,
+    deposit: u64,
+    cw_r: u128,
+}
+
+impl Drop for ClientStreamState {
+    fn drop(&mut self) {
+        zeroize_u128(&mut self.cw_r);
+    }
+}
+
+/// Result returned by high-level paid MCP or HTTP resource calls on [`X402AgentClient`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct X402CallOutcome {
+    pub status: u16,
+    pub body: String,
+    pub challenge: Option<X402PaymentRequired>,
+    pub receipt: Option<X402PaymentReceipt>,
+}
+
+/// Prompt-injection-proof AI agent wallet client holding ONLY a delegated hot key, an offline
+/// cold-signed [`AgentCapabilityCert`], and optional open [`ItStreamChannel`]s.
+///
+/// Every payment request (even if generated from an untrusted or prompt-injected tool response)
+/// MUST pass deterministic offline-signed capability enforcement (caps, epoch window, domain,
+/// recipient allow-list, asset allow-list, expiry, and quote anti-replay) BEFORE any stream pad
+/// or WOTS+ leaf is ever consumed.
+pub struct X402AgentClient {
+    network: Network,
+    cert: AgentCapabilityCert,
+    agent_seed: OtsSecretSeed,
+    agent_tree: OtsMerkleTree,
+    current_epoch: u64,
+    next_leaf: u32,
+    next_tx_nonce: u64,
+    total_spent: u64,
+    epoch_spent: BTreeMap<u64, u64>,
+    paid_quotes: BTreeSet<[u8; 16]>,
+    allowed_assets: BTreeSet<[u8; 32]>,
+    stream_channels: BTreeMap<[u8; 32], ClientStreamState>,
+    include_cert_in_ots_header: bool,
+    clock_override_unix: Option<u64>,
+}
+
+impl X402AgentClient {
+    /// Create a new [`X402AgentClient`], immediately verifying the root owner's cold WOTS+
+    /// signature on `cert` and confirming `agent_tree` matches `cert.agent_pubkey`.
+    pub fn new(
+        network: Network,
+        cert: AgentCapabilityCert,
+        agent_seed: OtsSecretSeed,
+        agent_tree: OtsMerkleTree,
+        current_epoch: u64,
+    ) -> Result<Self, X402Error> {
+        cert.verify_structure_and_signature(network.chain_id())
+            .map_err(|e| X402Error::CapabilityVerificationFailed(e.to_string()))?;
+        if agent_tree.public_key() != cert.agent_pubkey {
+            return Err(X402Error::CapabilityVerificationFailed(
+                "agent_tree public key does not match cert.agent_pubkey".into(),
+            ));
+        }
+        let mut allowed_assets = BTreeSet::new();
+        allowed_assets.insert(X402_NATIVE_VRNM_ASSET_ID);
+        Ok(Self {
+            network,
+            cert,
+            agent_seed,
+            agent_tree,
+            current_epoch,
+            next_leaf: 0,
+            next_tx_nonce: 1,
+            total_spent: 0,
+            epoch_spent: BTreeMap::new(),
+            paid_quotes: BTreeSet::new(),
+            allowed_assets,
+            stream_channels: BTreeMap::new(),
+            include_cert_in_ots_header: true,
+            clock_override_unix: None,
+        })
+    }
+
+    #[inline]
+    pub fn cert(&self) -> &AgentCapabilityCert {
+        &self.cert
+    }
+
+    #[inline]
+    pub fn agent_address(&self) -> VernamAddress {
+        self.agent_tree.address()
+    }
+
+    #[inline]
+    pub const fn total_spent(&self) -> u64 {
+        self.total_spent
+    }
+
+    #[inline]
+    pub const fn remaining_total_cap(&self) -> u64 {
+        self.cert.header.max_spend_cap.saturating_sub(self.total_spent)
+    }
+
+    #[inline]
+    pub const fn next_leaf_index(&self) -> u32 {
+        self.next_leaf
+    }
+
+    /// Set the active consensus epoch enforced against `cert.header.epoch_start..=epoch_end`.
+    pub fn set_current_epoch(&mut self, epoch: u64) {
+        self.current_epoch = epoch;
+    }
+
+    /// Authorize an additional 32-byte `VernamAsset` ID for automated x402 payments.
+    pub fn allow_asset(&mut self, asset_id: [u8; 32]) {
+        self.allowed_assets.insert(asset_id);
+    }
+
+    /// Control whether `DirectOtsPayment` embeds the full offline cold-signed `AgentCapabilityCert`.
+    pub fn set_include_cert_in_ots_header(&mut self, include: bool) {
+        self.include_cert_in_ots_header = include;
+    }
+
+    /// Override wall-clock Unix time (useful for deterministic expiry tests).
+    pub fn set_clock_override_unix(&mut self, unix_ts: Option<u64>) {
+        self.clock_override_unix = unix_ts;
+    }
+
+    fn now_unix(&self) -> u64 {
+        self.clock_override_unix.unwrap_or_else(current_unix_secs)
+    }
+
+    /// Attach an open [`ItStreamChannel`] for a specific vendor/payee address, validating that
+    /// the channel is bound to this agent's `session_key_root` and an allow-listed recipient.
+    pub fn attach_stream_channel(
+        &mut self,
+        channel: Arc<Mutex<ItStreamChannel>>,
+    ) -> Result<(), X402Error> {
+        let guard = lock_recover(&channel);
+        if !ct_eq_32(&guard.payer_addr, &self.cert.header.session_key_root) {
+            return Err(X402Error::CapabilityVerificationFailed(
+                "stream channel payer_addr does not match cert.header.session_key_root".into(),
+            ));
+        }
+        if !self.cert.allowed_recipients.is_empty()
+            && self
+                .cert
+                .allowed_recipients
+                .binary_search(&guard.payee_addr)
+                .is_err()
+        {
+            return Err(X402Error::UnauthorizedRecipient(guard.payee_addr));
+        }
+        let state = ClientStreamState {
+            channel_id: guard.channel_id,
+            next_emit_seq: guard.last_seq().saturating_add(1),
+            emitted_cumulative: guard.cumulative_paid(),
+            deposit: guard.deposit,
+            cw_r: guard.cw_r(),
+            channel: Arc::clone(&channel),
+        };
+        let payee = guard.payee_addr;
+        drop(guard);
+        self.stream_channels.insert(payee, state);
+        Ok(())
+    }
+
+    /// Deterministically validate an HTTP `402` challenge against the offline cold-signed
+    /// [`AgentCapabilityCert`] BEFORE burning any stream pad or WOTS+ leaf, then produce a valid
+    /// [`X402PaymentHeader`].
+    pub fn pay_402_challenge(
+        &mut self,
+        challenge: &X402PaymentRequired,
+        now_unix: u64,
+    ) -> Result<X402PaymentHeader, X402Error> {
+        // 1. Validate challenge structure, protocol version, network, recipient Bech32m, and asset.
+        let (challenge_net, recipient, asset_id) = challenge.validate()?;
+        if challenge_net != self.network {
+            return Err(X402Error::NetworkMismatch {
+                expected: x402_network_id(self.network).to_string(),
+                got: challenge.network.clone(),
+            });
+        }
+        if challenge.expires_unix <= now_unix {
+            return Err(X402Error::QuoteExpired {
+                expires_unix: challenge.expires_unix,
+                now_unix,
+            });
+        }
+        if self.paid_quotes.contains(&challenge.quote_id) {
+            return Err(X402Error::QuoteReplayed(challenge.quote_id));
+        }
+        if !self.allowed_assets.contains(&asset_id) {
+            return Err(X402Error::UnauthorizedAsset(asset_id));
+        }
+
+        // 2. Hard offline-signed capability policy checks BEFORE touching any key or pad!
+        let hdr = self.cert.header;
+        if self.current_epoch < hdr.epoch_start || self.current_epoch > hdr.epoch_end {
+            return Err(X402Error::EpochOutOfRange {
+                current: self.current_epoch,
+                start: hdr.epoch_start,
+                end: hdr.epoch_end,
+            });
+        }
+        if !self.cert.allowed_recipients.is_empty()
+            && self
+                .cert
+                .allowed_recipients
+                .binary_search(recipient.as_bytes())
+                .is_err()
+        {
+            return Err(X402Error::UnauthorizedRecipient(*recipient.as_bytes()));
+        }
+        let price = challenge.price_units;
+        if price == 0 {
+            return Err(X402Error::ZeroPriceRejected);
+        }
+        if price > self.cert.max_per_tx {
+            return Err(X402Error::PerTxCapExceeded {
+                price,
+                max_per_tx: self.cert.max_per_tx,
+            });
+        }
+        let cur_epoch_spent = self.epoch_spent.get(&self.current_epoch).copied().unwrap_or(0);
+        let next_epoch_spent = cur_epoch_spent
+            .checked_add(price)
+            .ok_or(X402Error::PerEpochCapExceeded {
+                attempted: u64::MAX,
+                max_per_epoch: self.cert.max_per_epoch,
+            })?;
+        if next_epoch_spent > self.cert.max_per_epoch {
+            return Err(X402Error::PerEpochCapExceeded {
+                attempted: next_epoch_spent,
+                max_per_epoch: self.cert.max_per_epoch,
+            });
+        }
+        let next_total_spent = self
+            .total_spent
+            .checked_add(price)
+            .ok_or(X402Error::TotalBudgetExceeded {
+                attempted: u64::MAX,
+                max_total_budget: hdr.max_spend_cap,
+            })?;
+        if next_total_spent > hdr.max_spend_cap {
+            return Err(X402Error::TotalBudgetExceeded {
+                attempted: next_total_spent,
+                max_total_budget: hdr.max_spend_cap,
+            });
+        }
+
+        // 3. Domain & settlement path selection (prefer stream when scheme is VernamStreamV1 and
+        //    channel exists; fall back to DirectOts only when scheme is VernamOtsV1).
+        match challenge.scheme {
+            X402Scheme::VernamStreamV1 => {
+                if (hdr.allowed_lane & CAP_DOMAIN_STREAM_CHANNEL) == 0 {
+                    return Err(X402Error::UnauthorizedDomain {
+                        required: CAP_DOMAIN_STREAM_CHANNEL,
+                        allowed: hdr.allowed_lane,
+                    });
+                }
+                let Some(ch_state) = self.stream_channels.get_mut(recipient.as_bytes()) else {
+                    return Err(X402Error::ChannelNotFound(0));
+                };
+                let new_cum = ch_state.emitted_cumulative.checked_add(price).ok_or(
+                    X402Error::InsufficientChannelDeposit {
+                        required: price,
+                        remaining: ch_state.deposit.saturating_sub(ch_state.emitted_cumulative),
+                    },
+                )?;
+                if new_cum > ch_state.deposit {
+                    return Err(X402Error::InsufficientChannelDeposit {
+                        required: price,
+                        remaining: ch_state.deposit.saturating_sub(ch_state.emitted_cumulative),
+                    });
+                }
+                let tick = {
+                    let mut ch = lock_recover(&ch_state.channel);
+                    ch.emit_tick(self.current_epoch, ch_state.next_emit_seq, new_cum)?
+                };
+                ch_state.next_emit_seq = ch_state.next_emit_seq.saturating_add(1);
+                ch_state.emitted_cumulative = new_cum;
+                let binding_tag = compute_stream_quote_binding_tag(
+                    ch_state.cw_r,
+                    ch_state.channel_id,
+                    tick.seq,
+                    tick.cumulative_paid,
+                    tick.cw_tag,
+                    &challenge.quote_id,
+                    &self.cert.cert_id,
+                    &asset_id,
+                    &challenge.resource_path,
+                );
+                let payment = X402PaymentHeader::StreamTick(StreamTickPayment {
+                    channel_id: ch_state.channel_id,
+                    quote_id: challenge.quote_id,
+                    tick,
+                    cert_id: self.cert.cert_id,
+                    epoch: self.current_epoch,
+                    quote_binding_tag: binding_tag,
+                });
+                self.total_spent = next_total_spent;
+                self.epoch_spent.insert(self.current_epoch, next_epoch_spent);
+                self.paid_quotes.insert(challenge.quote_id);
+                Ok(payment)
+            }
+            X402Scheme::VernamOtsV1 => {
+                if (hdr.allowed_lane & CAP_DOMAIN_EXPRESS) == 0 {
+                    return Err(X402Error::UnauthorizedDomain {
+                        required: CAP_DOMAIN_EXPRESS,
+                        allowed: hdr.allowed_lane,
+                    });
+                }
+                let leaf = self.next_leaf;
+                if leaf >= self.agent_tree.public_key().max_signatures() {
+                    return Err(X402Error::OtsFailure(OtsError::TreeExhausted.to_string()));
+                }
+                let mut utx = UnsignedTx::express(
+                    self.network,
+                    self.agent_tree.address(),
+                    recipient,
+                    price,
+                    0,
+                    self.next_tx_nonce,
+                    0,
+                );
+                utx.payload_hash = compute_ots_quote_payload_hash(
+                    &challenge.quote_id,
+                    &asset_id,
+                    &challenge.resource_path,
+                    self.network.chain_id(),
+                );
+                let msg = utx.canonical_signing_bytes_for_tier(AuthTier::OtsHash);
+                let sig = self.agent_tree.sign_leaf_raw(
+                    &self.agent_seed,
+                    leaf,
+                    TxDomain::Express,
+                    self.network.chain_id(),
+                    &msg,
+                )?;
+                let signed_tx = SignedTx {
+                    tx: utx,
+                    auth: TxAuthProof::OtsHash {
+                        sender_pubkey: self.agent_tree.public_key(),
+                        sig,
+                    },
+                };
+                self.next_leaf = leaf + 1;
+                self.next_tx_nonce = self.next_tx_nonce.saturating_add(1);
+                self.total_spent = next_total_spent;
+                self.epoch_spent.insert(self.current_epoch, next_epoch_spent);
+                self.paid_quotes.insert(challenge.quote_id);
+                Ok(X402PaymentHeader::DirectOts(DirectOtsPayment {
+                    quote_id: challenge.quote_id,
+                    signed_tx,
+                    cert_id: Some(self.cert.cert_id),
+                    capability_cert: if self.include_cert_in_ots_header {
+                        Some(self.cert.clone())
+                    } else {
+                        None
+                    },
+                }))
+            }
+        }
+    }
+
+    /// Fetch `GET /x402/catalog` from an [`X402McpServer`].
+    pub fn fetch_catalog(&self, server_addr: &str) -> Result<String, X402Error> {
+        let resp = http_exchange(server_addr, "GET", "/x402/catalog", &[], "")?;
+        if resp.status != 200 {
+            return Err(X402Error::HttpError {
+                status: resp.status,
+                body: resp.body,
+            });
+        }
+        Ok(resp.body)
+    }
+
+    /// Call MCP `initialize` over `POST /mcp`.
+    pub fn call_mcp_initialize(
+        &self,
+        server_addr: &str,
+        request_id: u64,
+    ) -> Result<String, X402Error> {
+        let payload = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{request_id},\"method\":\"initialize\",\"params\":{{\"protocolVersion\":\"2025-03-26\",\"clientInfo\":{{\"name\":\"vernam-x402-agent\",\"version\":\"6.0\"}}}}}}"
+        );
+        let resp = http_exchange(server_addr, "POST", "/mcp", &[], &payload)?;
+        if resp.status != 200 {
+            return Err(X402Error::HttpError {
+                status: resp.status,
+                body: resp.body,
+            });
+        }
+        Ok(resp.body)
+    }
+
+    /// Call MCP `tools/list` over `POST /mcp`.
+    pub fn call_mcp_tools_list(
+        &self,
+        server_addr: &str,
+        request_id: u64,
+    ) -> Result<String, X402Error> {
+        let payload = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{request_id},\"method\":\"tools/list\",\"params\":{{}}}}"
+        );
+        let resp = http_exchange(server_addr, "POST", "/mcp", &[], &payload)?;
+        if resp.status != 200 {
+            return Err(X402Error::HttpError {
+                status: resp.status,
+                body: resp.body,
+            });
+        }
+        Ok(resp.body)
+    }
+
+    /// Execute an MCP `tools/call` over `POST /mcp`, automatically handling `402 Payment Required`
+    /// with deterministic offline capability enforcement and receipt verification.
+    pub fn call_mcp_tool(
+        &mut self,
+        server_addr: &str,
+        request_id: u64,
+        tool_name: &str,
+        args_json: &str,
+    ) -> Result<X402CallOutcome, X402Error> {
+        validate_identifier(tool_name)?;
+        let args = if args_json.trim().is_empty() {
+            "{}"
+        } else {
+            args_json.trim()
+        };
+        let payload = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{request_id},\"method\":\"tools/call\",\"params\":{{\"name\":\"{}\",\"arguments\":{args}}}}}",
+            json_escape(tool_name)
+        );
+        self.execute_with_x402(server_addr, "/mcp", &payload, None)
+    }
+
+    /// Execute a paid MCP `tools/call` requesting a specific settlement scheme (`vernam-stream-v1`
+    /// or `vernam-ots-v1`).
+    pub fn call_mcp_tool_with_scheme(
+        &mut self,
+        server_addr: &str,
+        request_id: u64,
+        tool_name: &str,
+        args_json: &str,
+        preferred_scheme: X402Scheme,
+    ) -> Result<X402CallOutcome, X402Error> {
+        validate_identifier(tool_name)?;
+        let args = if args_json.trim().is_empty() {
+            "{}"
+        } else {
+            args_json.trim()
+        };
+        let payload = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{request_id},\"method\":\"tools/call\",\"params\":{{\"name\":\"{}\",\"arguments\":{args}}}}}",
+            json_escape(tool_name)
+        );
+        self.execute_with_x402(server_addr, "/mcp", &payload, Some(preferred_scheme))
+    }
+
+    /// Execute a paid HTTP resource call at `POST /x402/resource/<resource_name>`.
+    pub fn call_paid_resource(
+        &mut self,
+        server_addr: &str,
+        resource_name: &str,
+        body_json: &str,
+        preferred_scheme: Option<X402Scheme>,
+    ) -> Result<X402CallOutcome, X402Error> {
+        validate_identifier(resource_name)?;
+        let path = format!("/x402/resource/{resource_name}");
+        let body = if body_json.trim().is_empty() {
+            "{}"
+        } else {
+            body_json.trim()
+        };
+        self.execute_with_x402(server_addr, &path, body, preferred_scheme)
+    }
+
+    fn execute_with_x402(
+        &mut self,
+        server_addr: &str,
+        path: &str,
+        payload: &str,
+        preferred_scheme: Option<X402Scheme>,
+    ) -> Result<X402CallOutcome, X402Error> {
+        let mut init_headers: Vec<(&str, &str)> = Vec::new();
+        if let Some(scheme) = preferred_scheme {
+            init_headers.push(("X-PAYMENT-SCHEME", scheme.as_str()));
+        }
+        let first = http_exchange(server_addr, "POST", path, &init_headers, payload)?;
+        if first.status == 200 {
+            return Ok(X402CallOutcome {
+                status: 200,
+                body: first.body,
+                challenge: None,
+                receipt: None,
+            });
+        }
+        if first.status != 402 {
+            return Err(X402Error::HttpError {
+                status: first.status,
+                body: first.body,
+            });
+        }
+
+        // Parse X-PAYMENT-REQUIRED header AND verify JSON body matches (preventing split-view).
+        let hdr_raw = first
+            .headers
+            .get("x-payment-required")
+            .ok_or_else(|| {
+                X402Error::InvalidWireFormat("HTTP 402 response missing X-PAYMENT-REQUIRED".into())
+            })?;
+        let challenge = X402PaymentRequired::from_json(hdr_raw)?;
+        let body_challenge = X402PaymentRequired::from_json(&first.body)?;
+        if challenge != body_challenge {
+            return Err(X402Error::InvalidWireFormat(
+                "X-PAYMENT-REQUIRED header does not match 402 JSON body".into(),
+            ));
+        }
+
+        let now = self.now_unix();
+        let payment = self.pay_402_challenge(&challenge, now)?;
+        let payment_hdr_val = payment.to_header_value();
+        let retry_headers = [(HEADER_X_PAYMENT, payment_hdr_val.as_str())];
+        let second = http_exchange(server_addr, "POST", path, &retry_headers, payload)?;
+        if second.status != 200 {
+            return Err(X402Error::HttpError {
+                status: second.status,
+                body: second.body,
+            });
+        }
+
+        let receipt_raw = second
+            .headers
+            .get("x-payment-response")
+            .ok_or_else(|| {
+                X402Error::InvalidWireFormat(
+                    "paid 200 OK response missing X-PAYMENT-RESPONSE".into(),
+                )
+            })?;
+        let receipt = X402PaymentReceipt::from_json(receipt_raw)?;
+        if !ct_eq_bytes(&receipt.quote_id, &challenge.quote_id) {
+            return Err(X402Error::InvalidReceiptSignature);
+        }
+        let expected_cw_r = match &payment {
+            X402PaymentHeader::StreamTick(_) => {
+                let (_, recipient, _) = challenge.validate()?;
+                self.stream_channels
+                    .get(recipient.as_bytes())
+                    .map(|s| s.cw_r)
+            }
+            X402PaymentHeader::DirectOts(_) => None,
+        };
+        if !receipt.verify_digest_and_ack(expected_cw_r) {
+            return Err(X402Error::InvalidReceiptSignature);
+        }
+
+        Ok(X402CallOutcome {
+            status: 200,
+            body: second.body,
+            challenge: Some(challenge),
+            receipt: Some(receipt),
+        })
+    }
+}
+
+// ============================================================================
+// 3. Live HTTP x402 V2 + MCP JSON-RPC 2.0 Paid-Tool Server (`X402McpServer`)
+// ============================================================================
+
+/// Pluggable tool/resource handler closure invoked after free check or x402 payment verification.
+pub type ToolHandler = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
+
+/// Configuration for [`X402McpServer`].
+#[derive(Debug, Clone)]
+pub struct X402ServerConfig {
+    pub server_name: String,
+    pub server_version: String,
+    pub network: Network,
+    pub recipient_addr: VernamAddress,
+    pub default_scheme: X402Scheme,
+    pub current_epoch: u64,
+    pub current_height: u64,
+    pub quote_ttl_secs: u64,
+    pub allowed_hosts: Vec<String>,
+}
+
+impl X402ServerConfig {
+    /// Construct a production-safe default config for a given network and payee address.
+    pub fn new(server_name: impl Into<String>, network: Network, recipient_addr: VernamAddress) -> Self {
+        Self {
+            server_name: server_name.into(),
+            server_version: env!("CARGO_PKG_VERSION").to_string(),
+            network,
+            recipient_addr,
+            default_scheme: X402Scheme::VernamStreamV1,
+            current_epoch: 1,
+            current_height: 1,
+            quote_ttl_secs: DEFAULT_QUOTE_TTL_SECS,
+            allowed_hosts: Vec::new(),
+        }
+    }
+}
+
+struct RegisteredEndpoint {
+    name: String,
+    description: String,
+    price_units: u64,
+    asset_id: [u8; 32],
+    handler: ToolHandler,
+}
+
+#[derive(Clone)]
+struct ActiveQuote {
+    challenge: X402PaymentRequired,
+    asset_id: [u8; 32],
+}
+
+enum ServerChannelBackend {
+    Shared(Arc<Mutex<ItStreamChannel>>),
+    Detached(DetachedPayeeChannel),
+}
+
+struct RegisteredStreamChannel {
+    backend: ServerChannelBackend,
+    cert_id: [u8; 32],
+    cw_r: u128,
+    deposit: u64,
+    payee_addr: [u8; 32],
+}
+
+impl Drop for RegisteredStreamChannel {
+    fn drop(&mut self) {
+        zeroize_u128(&mut self.cw_r);
+    }
+}
+
+struct TrackedCertSpend {
+    cert: AgentCapabilityCert,
+    total_spent: u64,
+    epoch_spent: BTreeMap<u64, u64>,
+}
+
+struct X402ServerState {
+    config: X402ServerConfig,
+    receipt_signing_key: [u8; 32],
+    clock_override_unix: Option<u64>,
+    tools: BTreeMap<String, RegisteredEndpoint>,
+    resources: BTreeMap<String, RegisteredEndpoint>,
+    active_quotes: BTreeMap<[u8; 16], ActiveQuote>,
+    seen_quotes: BTreeSet<[u8; 16]>,
+    seen_quotes_fifo: VecDeque<[u8; 16]>,
+    stream_channels: BTreeMap<u64, RegisteredStreamChannel>,
+    certs: BTreeMap<[u8; 32], TrackedCertSpend>,
+    spent_leaves: SpentLeafRegistry,
+    total_settled_payments: u64,
+    total_settled_units: u64,
+}
+
+impl Drop for X402ServerState {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.receipt_signing_key);
+    }
+}
+
+impl X402ServerState {
+    fn now_unix(&self) -> u64 {
+        self.clock_override_unix.unwrap_or_else(current_unix_secs)
+    }
+
+    fn prune_expired_quotes(&mut self, now: u64) {
+        self.active_quotes
+            .retain(|_, q| q.challenge.expires_unix > now);
+    }
+
+    fn record_seen_quote(&mut self, quote_id: [u8; 16]) {
+        if self.seen_quotes.insert(quote_id) {
+            self.seen_quotes_fifo.push_back(quote_id);
+            while self.seen_quotes_fifo.len() > MAX_SEEN_QUOTES {
+                if let Some(old) = self.seen_quotes_fifo.pop_front() {
+                    self.seen_quotes.remove(&old);
+                }
+            }
+        }
+    }
+
+    fn issue_quote(
+        &mut self,
+        resource_path: String,
+        price_units: u64,
+        asset_id: [u8; 32],
+        preferred_scheme: Option<X402Scheme>,
+    ) -> X402PaymentRequired {
+        let now = self.now_unix();
+        self.prune_expired_quotes(now);
+        if self.active_quotes.len() >= MAX_ACTIVE_QUOTES {
+            if let Some(oldest_key) = self.active_quotes.keys().next().copied() {
+                self.active_quotes.remove(&oldest_key);
+            }
+        }
+        let mut quote_id = [0u8; 16];
+        fill_os_random(&mut quote_id);
+        let scheme = preferred_scheme.unwrap_or(self.config.default_scheme);
+        let ttl = self.config.quote_ttl_secs.max(1);
+        let challenge = X402PaymentRequired {
+            version: X402_PROTOCOL_VERSION.to_string(),
+            scheme,
+            network: x402_network_id(self.config.network).to_string(),
+            asset_id_hex: encode_hex(&asset_id),
+            price_units,
+            recipient_bech32m: self.config.recipient_addr.to_bech32m(self.config.network),
+            resource_path,
+            quote_id,
+            expires_unix: now.saturating_add(ttl),
+            crypto_suite_id: scheme.crypto_suite_id(),
+        };
+        self.active_quotes.insert(
+            quote_id,
+            ActiveQuote {
+                challenge: challenge.clone(),
+                asset_id,
+            },
+        );
+        challenge
+    }
+
+    fn verify_and_settle_payment(
+        &mut self,
+        expected_resource_path: &str,
+        required_price: u64,
+        required_asset_id: [u8; 32],
+        payment: X402PaymentHeader,
+    ) -> Result<X402PaymentReceipt, X402Error> {
+        let now = self.now_unix();
+        let quote_id = payment.quote_id();
+
+        if self.seen_quotes.contains(&quote_id) {
+            return Err(X402Error::QuoteReplayed(quote_id));
+        }
+        let Some(active) = self.active_quotes.get(&quote_id).cloned() else {
+            return Err(X402Error::UnknownQuote(quote_id));
+        };
+        if now > active.challenge.expires_unix {
+            self.active_quotes.remove(&quote_id);
+            return Err(X402Error::QuoteExpired {
+                expires_unix: active.challenge.expires_unix,
+                now_unix: now,
+            });
+        }
+        if active.challenge.resource_path != expected_resource_path {
+            return Err(X402Error::ResourceMismatch {
+                expected: expected_resource_path.to_string(),
+                got: active.challenge.resource_path,
+            });
+        }
+        if active.challenge.price_units != required_price
+            || !ct_eq_32(&active.asset_id, &required_asset_id)
+        {
+            return Err(X402Error::InvalidWireFormat(
+                "quote price or asset no longer matches endpoint".into(),
+            ));
+        }
+
+        let current_epoch = self.config.current_epoch;
+        let current_height = self.config.current_height;
+        let chain_id = self.config.network.chain_id();
+        let server_recipient = *self.config.recipient_addr.as_bytes();
+
+        match payment {
+            X402PaymentHeader::StreamTick(p) => {
+                if p.tick.channel_id != p.channel_id {
+                    return Err(X402Error::InvalidWireFormat(
+                        "tick.channel_id != payment.channel_id".into(),
+                    ));
+                }
+                if p.epoch != current_epoch {
+                    return Err(X402Error::EpochOutOfRange {
+                        current: p.epoch,
+                        start: current_epoch,
+                        end: current_epoch,
+                    });
+                }
+
+                // Read channel metadata and validate quote binding BEFORE mutating channel/pads.
+                let (cw_r, ch_cert_id, ch_payee, ch_deposit, prev_cum) = {
+                    let Some(ch) = self.stream_channels.get(&p.channel_id) else {
+                        return Err(X402Error::ChannelNotFound(p.channel_id));
+                    };
+                    let prev = match &ch.backend {
+                        ServerChannelBackend::Shared(arc) => lock_recover(arc).cumulative_paid(),
+                        ServerChannelBackend::Detached(det) => det.cumulative_paid(),
+                    };
+                    (ch.cw_r, ch.cert_id, ch.payee_addr, ch.deposit, prev)
+                };
+
+                if !ct_eq_32(&ch_payee, &server_recipient) {
+                    return Err(X402Error::UnauthorizedRecipient(ch_payee));
+                }
+                if !ct_eq_32(&ch_cert_id, &p.cert_id) {
+                    return Err(X402Error::CapabilityVerificationFailed(
+                        "cert_id does not match registered channel capability".into(),
+                    ));
+                }
+
+                // Constant-time check that this exact tick was emitted for this exact quote/resource.
+                let expected_binding = compute_stream_quote_binding_tag(
+                    cw_r,
+                    p.channel_id,
+                    p.tick.seq,
+                    p.tick.cumulative_paid,
+                    p.tick.cw_tag,
+                    &quote_id,
+                    &p.cert_id,
+                    &required_asset_id,
+                    expected_resource_path,
+                );
+                if !ct_eq_32(&expected_binding, &p.quote_binding_tag) {
+                    return Err(X402Error::InvalidQuoteBindingTag);
+                }
+
+                // Enforce strictly sufficient payment delta BEFORE burning payee pad!
+                let Some(delta_paid) = p.tick.cumulative_paid.checked_sub(prev_cum) else {
+                    return Err(X402Error::Underpayment {
+                        required: required_price,
+                        paid: 0,
+                    });
+                };
+                if delta_paid < required_price {
+                    return Err(X402Error::Underpayment {
+                        required: required_price,
+                        paid: delta_paid,
+                    });
+                }
+
+                // Enforce offline-signed AgentCapabilityCert limits server-side (defense in depth).
+                let (next_total, next_ep, remaining_cap) = {
+                    let Some(tracked) = self.certs.get(&p.cert_id) else {
+                        return Err(X402Error::CapabilityVerificationFailed(
+                            "unregistered AgentCapabilityCert".into(),
+                        ));
+                    };
+                    check_cert_spend_limits(
+                        tracked,
+                        current_epoch,
+                        CAP_DOMAIN_STREAM_CHANNEL,
+                        &server_recipient,
+                        delta_paid,
+                    )?
+                };
+
+                // Execute real Pure-IT CW-MAC + WOTS+ checkpoint + SHA3-256 hashchain verification.
+                let new_cumulative = {
+                    let ch = self
+                        .stream_channels
+                        .get_mut(&p.channel_id)
+                        .ok_or(X402Error::ChannelNotFound(p.channel_id))?;
+                    match &mut ch.backend {
+                        ServerChannelBackend::Shared(arc) => {
+                            let mut guard = lock_recover(arc);
+                            guard.accept_tick(current_epoch, p.tick)?;
+                            guard.cumulative_paid()
+                        }
+                        ServerChannelBackend::Detached(det) => {
+                            det.accept_tick(current_epoch, p.tick)?;
+                            det.cumulative_paid()
+                        }
+                    }
+                };
+
+                // Atomically commit quote anti-replay and capability spend accounting.
+                self.active_quotes.remove(&quote_id);
+                self.record_seen_quote(quote_id);
+                if let Some(tracked) = self.certs.get_mut(&p.cert_id) {
+                    tracked.total_spent = next_total;
+                    tracked.epoch_spent.insert(current_epoch, next_ep);
+                }
+                self.total_settled_payments = self.total_settled_payments.saturating_add(1);
+                self.total_settled_units = self.total_settled_units.saturating_add(delta_paid);
+
+                let remaining_channel_balance = ch_deposit.saturating_sub(new_cumulative);
+                let digest = X402PaymentReceipt::compute_digest(
+                    X402Scheme::VernamStreamV1,
+                    &quote_id,
+                    delta_paid,
+                    remaining_channel_balance,
+                    remaining_cap,
+                    now,
+                );
+                let server_auth_tag =
+                    X402PaymentReceipt::compute_server_auth_tag(&self.receipt_signing_key, &digest);
+                let channel_ack_tag = Some(X402PaymentReceipt::compute_channel_ack_tag(cw_r, &digest));
+
+                Ok(X402PaymentReceipt {
+                    version: X402_PROTOCOL_VERSION.to_string(),
+                    scheme: X402Scheme::VernamStreamV1,
+                    quote_id,
+                    paid_units: delta_paid,
+                    remaining_channel_balance,
+                    remaining_agent_cap: remaining_cap,
+                    settled_unix: now,
+                    receipt_digest: digest,
+                    server_auth_tag,
+                    channel_ack_tag,
+                })
+            }
+            X402PaymentHeader::DirectOts(p) => {
+                if p.signed_tx.tx.chain_id != chain_id {
+                    return Err(X402Error::NetworkMismatch {
+                        expected: chain_id.to_string(),
+                        got: p.signed_tx.tx.chain_id.to_string(),
+                    });
+                }
+                if p.signed_tx.tx.domain != TxDomain::Express {
+                    return Err(X402Error::InvalidWireFormat(
+                        "DirectOtsPayment requires TxDomain::Express".into(),
+                    ));
+                }
+                if !ct_eq_32(p.signed_tx.tx.recipient.as_bytes(), &server_recipient) {
+                    return Err(X402Error::UnauthorizedRecipient(
+                        *p.signed_tx.tx.recipient.as_bytes(),
+                    ));
+                }
+                let paid = p.signed_tx.tx.amount;
+                if paid < required_price {
+                    return Err(X402Error::Underpayment {
+                        required: required_price,
+                        paid,
+                    });
+                }
+                let expected_payload_hash = compute_ots_quote_payload_hash(
+                    &quote_id,
+                    &required_asset_id,
+                    expected_resource_path,
+                    chain_id,
+                );
+                if !ct_eq_32(&p.signed_tx.tx.payload_hash, &expected_payload_hash) {
+                    return Err(X402Error::InvalidQuoteBindingTag);
+                }
+
+                // If an offline cold-signed AgentCapabilityCert is provided inline, verify and register.
+                let mut resolved_cert_id = p.cert_id;
+                if let Some(inline_cert) = p.capability_cert {
+                    inline_cert
+                        .verify_structure_and_signature(chain_id)
+                        .map_err(|e| X402Error::CapabilityVerificationFailed(e.to_string()))?;
+                    if !ct_eq_32(
+                        inline_cert.agent_pubkey.address().as_bytes(),
+                        p.signed_tx.tx.sender.as_bytes(),
+                    ) {
+                        return Err(X402Error::CapabilityVerificationFailed(
+                            "inline cert agent_pubkey does not match SignedTx sender".into(),
+                        ));
+                    }
+                    if let Some(cid) = resolved_cert_id
+                        && !ct_eq_32(&cid, &inline_cert.cert_id)
+                    {
+                        return Err(X402Error::CapabilityVerificationFailed(
+                            "cert_id does not match inline capability_cert".into(),
+                        ));
+                    }
+                    resolved_cert_id = Some(inline_cert.cert_id);
+                    self.certs.entry(inline_cert.cert_id).or_insert(TrackedCertSpend {
+                        cert: inline_cert,
+                        total_spent: 0,
+                        epoch_spent: BTreeMap::new(),
+                    });
+                }
+
+                // If cert_id is present, verify capability limits before verifying/burning OTS leaf.
+                let cap_update = if let Some(cid) = resolved_cert_id {
+                    let Some(tracked) = self.certs.get(&cid) else {
+                        return Err(X402Error::CapabilityVerificationFailed(
+                            "unknown cert_id in DirectOtsPayment".into(),
+                        ));
+                    };
+                    if !ct_eq_32(
+                        tracked.cert.agent_pubkey.address().as_bytes(),
+                        p.signed_tx.tx.sender.as_bytes(),
+                    ) {
+                        return Err(X402Error::CapabilityVerificationFailed(
+                            "SignedTx sender does not match registered cert agent_pubkey".into(),
+                        ));
+                    }
+                    let (nt, ne, rem) = check_cert_spend_limits(
+                        tracked,
+                        current_epoch,
+                        CAP_DOMAIN_EXPRESS,
+                        &server_recipient,
+                        paid,
+                    )?;
+                    Some((cid, nt, ne, rem))
+                } else {
+                    None
+                };
+
+                // Verify real post-quantum WOTS+ Merkle signature and burn OTS leaf permanently.
+                p.signed_tx.verify_full(
+                    chain_id,
+                    current_height,
+                    None,
+                    Some(&mut self.spent_leaves),
+                )?;
+
+                self.active_quotes.remove(&quote_id);
+                self.record_seen_quote(quote_id);
+                let remaining_cap = if let Some((cid, nt, ne, rem)) = cap_update {
+                    if let Some(tracked) = self.certs.get_mut(&cid) {
+                        tracked.total_spent = nt;
+                        tracked.epoch_spent.insert(current_epoch, ne);
+                    }
+                    rem
+                } else {
+                    0
+                };
+                self.total_settled_payments = self.total_settled_payments.saturating_add(1);
+                self.total_settled_units = self.total_settled_units.saturating_add(paid);
+
+                let digest = X402PaymentReceipt::compute_digest(
+                    X402Scheme::VernamOtsV1,
+                    &quote_id,
+                    paid,
+                    0,
+                    remaining_cap,
+                    now,
+                );
+                let server_auth_tag =
+                    X402PaymentReceipt::compute_server_auth_tag(&self.receipt_signing_key, &digest);
+
+                Ok(X402PaymentReceipt {
+                    version: X402_PROTOCOL_VERSION.to_string(),
+                    scheme: X402Scheme::VernamOtsV1,
+                    quote_id,
+                    paid_units: paid,
+                    remaining_channel_balance: 0,
+                    remaining_agent_cap: remaining_cap,
+                    settled_unix: now,
+                    receipt_digest: digest,
+                    server_auth_tag,
+                    channel_ack_tag: None,
+                })
+            }
+        }
+    }
+
+    fn catalog_json(&self) -> String {
+        let recipient = self.config.recipient_addr.to_bech32m(self.config.network);
+        let mut tools_json = String::from("[");
+        for (idx, ep) in self.tools.values().enumerate() {
+            if idx > 0 {
+                tools_json.push(',');
+            }
+            tools_json.push_str(&format!(
+                "{{\"name\":\"{}\",\"description\":\"{}\",\"price_units\":{},\"asset_id_hex\":\"{}\",\"free\":{}}}",
+                json_escape(&ep.name),
+                json_escape(&ep.description),
+                ep.price_units,
+                encode_hex(&ep.asset_id),
+                ep.price_units == 0
+            ));
+        }
+        tools_json.push(']');
+
+        let mut res_json = String::from("[");
+        for (idx, ep) in self.resources.values().enumerate() {
+            if idx > 0 {
+                res_json.push(',');
+            }
+            res_json.push_str(&format!(
+                "{{\"name\":\"{}\",\"description\":\"{}\",\"path\":\"/x402/resource/{}\",\"price_units\":{},\"asset_id_hex\":\"{}\",\"free\":{}}}",
+                json_escape(&ep.name),
+                json_escape(&ep.description),
+                json_escape(&ep.name),
+                ep.price_units,
+                encode_hex(&ep.asset_id),
+                ep.price_units == 0
+            ));
+        }
+        res_json.push(']');
+
+        format!(
+            "{{\"protocol\":\"{}\",\"network\":\"{}\",\"recipient_bech32m\":\"{}\",\"accepted_schemes\":[\"{}\",\"{}\"],\"mcp_endpoint\":\"/mcp\",\"a2a_agent_card\":{{\"name\":\"{}\",\"version\":\"{}\",\"protocol\":\"a2a+mcp+x402-v2\",\"capabilities\":{{\"streaming_micropayments\":true,\"post_quantum_wots\":true,\"agent_capability_caps\":true}}}},\"tools\":{},\"resources\":{}}}",
+            X402_PROTOCOL_VERSION,
+            x402_network_id(self.config.network),
+            json_escape(&recipient),
+            X402_SCHEME_STREAM_V1,
+            X402_SCHEME_OTS_V1,
+            json_escape(&self.config.server_name),
+            json_escape(&self.config.server_version),
+            tools_json,
+            res_json
+        )
+    }
+
+    fn mcp_tools_list_json(&self) -> String {
+        let recipient = self.config.recipient_addr.to_bech32m(self.config.network);
+        let net = x402_network_id(self.config.network);
+        let mut arr = String::from("[");
+        for (idx, ep) in self.tools.values().enumerate() {
+            if idx > 0 {
+                arr.push(',');
+            }
+            arr.push_str(&format!(
+                "{{\"name\":\"{}\",\"description\":\"{}\",\"inputSchema\":{{\"type\":\"object\"}},\"x402\":{{\"version\":\"{}\",\"price_units\":{},\"asset_id_hex\":\"{}\",\"network\":\"{}\",\"recipient_bech32m\":\"{}\"}}}}",
+                json_escape(&ep.name),
+                json_escape(&ep.description),
+                X402_PROTOCOL_VERSION,
+                ep.price_units,
+                encode_hex(&ep.asset_id),
+                net,
+                json_escape(&recipient)
+            ));
+        }
+        arr.push(']');
+        format!("{{\"tools\":{arr}}}")
+    }
+}
+
+fn check_cert_spend_limits(
+    tracked: &TrackedCertSpend,
+    current_epoch: u64,
+    domain_bit: u8,
+    recipient: &[u8; 32],
+    amount: u64,
+) -> Result<(u64, u64, u64), X402Error> {
+    let cert = &tracked.cert;
+    let hdr = cert.header;
+    if current_epoch < hdr.epoch_start || current_epoch > hdr.epoch_end {
+        return Err(X402Error::EpochOutOfRange {
+            current: current_epoch,
+            start: hdr.epoch_start,
+            end: hdr.epoch_end,
+        });
+    }
+    if (hdr.allowed_lane & domain_bit) == 0 {
+        return Err(X402Error::UnauthorizedDomain {
+            required: domain_bit,
+            allowed: hdr.allowed_lane,
+        });
+    }
+    if !cert.allowed_recipients.is_empty() && cert.allowed_recipients.binary_search(recipient).is_err()
+    {
+        return Err(X402Error::UnauthorizedRecipient(*recipient));
+    }
+    if amount == 0 {
+        return Err(X402Error::ZeroPriceRejected);
+    }
+    if amount > cert.max_per_tx {
+        return Err(X402Error::PerTxCapExceeded {
+            price: amount,
+            max_per_tx: cert.max_per_tx,
+        });
+    }
+    let cur_ep = tracked.epoch_spent.get(&current_epoch).copied().unwrap_or(0);
+    let next_ep = cur_ep
+        .checked_add(amount)
+        .ok_or(X402Error::PerEpochCapExceeded {
+            attempted: u64::MAX,
+            max_per_epoch: cert.max_per_epoch,
+        })?;
+    if next_ep > cert.max_per_epoch {
+        return Err(X402Error::PerEpochCapExceeded {
+            attempted: next_ep,
+            max_per_epoch: cert.max_per_epoch,
+        });
+    }
+    let next_total = tracked
+        .total_spent
+        .checked_add(amount)
+        .ok_or(X402Error::TotalBudgetExceeded {
+            attempted: u64::MAX,
+            max_total_budget: hdr.max_spend_cap,
+        })?;
+    if next_total > hdr.max_spend_cap {
+        return Err(X402Error::TotalBudgetExceeded {
+            attempted: next_total,
+            max_total_budget: hdr.max_spend_cap,
+        });
+    }
+    let remaining_cap = hdr.max_spend_cap.saturating_sub(next_total);
+    Ok((next_total, next_ep, remaining_cap))
+}
+
+/// Live HTTP `x402` V2 + MCP JSON-RPC 2.0 paid-tool gateway server.
+#[derive(Clone)]
+pub struct X402McpServer {
+    state: Arc<Mutex<X402ServerState>>,
+}
+
+/// Running TCP listener handle with clean atomic shutdown.
+pub struct X402ServerHandle {
+    local_addr: SocketAddr,
+    shutdown: Arc<AtomicBool>,
+    accept_thread: Option<JoinHandle<()>>,
+}
+
+impl X402ServerHandle {
+    #[inline]
+    pub const fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Gracefully stop the accept loop and join the listener thread.
+    pub fn shutdown(mut self) {
+        self.stop_inner();
+    }
+
+    fn stop_inner(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        if let Some(handle) = self.accept_thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for X402ServerHandle {
+    fn drop(&mut self) {
+        self.stop_inner();
+    }
+}
+
+impl X402McpServer {
+    /// Construct a new [`X402McpServer`] with a fresh OS-random receipt signing key.
+    pub fn new(config: X402ServerConfig) -> Self {
+        let mut receipt_signing_key = [0u8; 32];
+        fill_os_random(&mut receipt_signing_key);
+        Self {
+            state: Arc::new(Mutex::new(X402ServerState {
+                config,
+                receipt_signing_key,
+                clock_override_unix: None,
+                tools: BTreeMap::new(),
+                resources: BTreeMap::new(),
+                active_quotes: BTreeMap::new(),
+                seen_quotes: BTreeSet::new(),
+                seen_quotes_fifo: VecDeque::new(),
+                stream_channels: BTreeMap::new(),
+                certs: BTreeMap::new(),
+                spent_leaves: SpentLeafRegistry::default(),
+                total_settled_payments: 0,
+                total_settled_units: 0,
+            })),
+        }
+    }
+
+    /// Register a free or paid MCP tool (`price_units == 0` executes immediately; `price_units > 0`
+    /// triggers HTTP `402 Payment Required` in native VRNM).
+    pub fn register_tool(
+        &self,
+        name: impl Into<String>,
+        description: impl Into<String>,
+        price_units: u64,
+        handler: ToolHandler,
+    ) -> Result<(), X402Error> {
+        self.register_tool_with_asset(
+            name,
+            description,
+            price_units,
+            X402_NATIVE_VRNM_ASSET_ID,
+            handler,
+        )
+    }
+
+    /// Register a free or paid MCP tool priced in any 32-byte `VernamAsset` ID.
+    pub fn register_tool_with_asset(
+        &self,
+        name: impl Into<String>,
+        description: impl Into<String>,
+        price_units: u64,
+        asset_id: [u8; 32],
+        handler: ToolHandler,
+    ) -> Result<(), X402Error> {
+        let name_str = name.into();
+        validate_identifier(&name_str)?;
+        let mut guard = lock_recover(&self.state);
+        guard.tools.insert(
+            name_str.clone(),
+            RegisteredEndpoint {
+                name: name_str,
+                description: description.into(),
+                price_units,
+                asset_id,
+                handler,
+            },
+        );
+        Ok(())
+    }
+
+    /// Register a generic paid or free HTTP resource exposed at `POST /x402/resource/<name>`.
+    pub fn register_resource(
+        &self,
+        name: impl Into<String>,
+        description: impl Into<String>,
+        price_units: u64,
+        handler: ToolHandler,
+    ) -> Result<(), X402Error> {
+        self.register_resource_with_asset(
+            name,
+            description,
+            price_units,
+            X402_NATIVE_VRNM_ASSET_ID,
+            handler,
+        )
+    }
+
+    /// Register a generic HTTP resource priced in any 32-byte `VernamAsset` ID.
+    pub fn register_resource_with_asset(
+        &self,
+        name: impl Into<String>,
+        description: impl Into<String>,
+        price_units: u64,
+        asset_id: [u8; 32],
+        handler: ToolHandler,
+    ) -> Result<(), X402Error> {
+        let name_str = name.into();
+        validate_identifier(&name_str)?;
+        let mut guard = lock_recover(&self.state);
+        guard.resources.insert(
+            name_str.clone(),
+            RegisteredEndpoint {
+                name: name_str,
+                description: description.into(),
+                price_units,
+                asset_id,
+                handler,
+            },
+        );
+        Ok(())
+    }
+
+    /// Register an offline cold-signed [`AgentCapabilityCert`] on the server, verifying its root
+    /// WOTS+ signature immediately.
+    pub fn register_capability_cert(&self, cert: AgentCapabilityCert) -> Result<(), X402Error> {
+        let mut guard = lock_recover(&self.state);
+        let chain_id = guard.config.network.chain_id();
+        cert.verify_structure_and_signature(chain_id)
+            .map_err(|e| X402Error::CapabilityVerificationFailed(e.to_string()))?;
+        guard.certs.entry(cert.cert_id).or_insert(TrackedCertSpend {
+            cert,
+            total_spent: 0,
+            epoch_spent: BTreeMap::new(),
+        });
+        Ok(())
+    }
+
+    /// Register an [`ItStreamChannel`] paired with its verified [`AgentCapabilityCert`].
+    pub fn register_stream_channel(
+        &self,
+        channel: Arc<Mutex<ItStreamChannel>>,
+        cert: AgentCapabilityCert,
+    ) -> Result<(), X402Error> {
+        let mut guard = lock_recover(&self.state);
+        let chain_id = guard.config.network.chain_id();
+        let server_recipient = *guard.config.recipient_addr.as_bytes();
+        cert.verify_structure_and_signature(chain_id)
+            .map_err(|e| X402Error::CapabilityVerificationFailed(e.to_string()))?;
+
+        let (channel_id, cw_r, deposit, payer_addr, payee_addr) = {
+            let ch = lock_recover(&channel);
+            (
+                ch.channel_id,
+                ch.cw_r(),
+                ch.deposit,
+                ch.payer_addr,
+                ch.payee_addr,
+            )
+        };
+        if !ct_eq_32(&payer_addr, &cert.header.session_key_root) {
+            return Err(X402Error::CapabilityVerificationFailed(
+                "channel payer_addr != cert.header.session_key_root".into(),
+            ));
+        }
+        if !ct_eq_32(&payee_addr, &server_recipient) {
+            return Err(X402Error::UnauthorizedRecipient(payee_addr));
+        }
+        if !cert.allowed_recipients.is_empty()
+            && cert.allowed_recipients.binary_search(&payee_addr).is_err()
+        {
+            return Err(X402Error::UnauthorizedRecipient(payee_addr));
+        }
+        let cert_id = cert.cert_id;
+        guard.certs.entry(cert_id).or_insert(TrackedCertSpend {
+            cert,
+            total_spent: 0,
+            epoch_spent: BTreeMap::new(),
+        });
+        guard.stream_channels.insert(
+            channel_id,
+            RegisteredStreamChannel {
+                backend: ServerChannelBackend::Shared(channel),
+                cert_id,
+                cw_r,
+                deposit,
+                payee_addr,
+            },
+        );
+        Ok(())
+    }
+
+    /// Register a zero-shared-memory [`DetachedPayeeChannel`] paired with its [`AgentCapabilityCert`].
+    pub fn register_detached_stream_channel(
+        &self,
+        channel: DetachedPayeeChannel,
+        cert: AgentCapabilityCert,
+    ) -> Result<(), X402Error> {
+        let mut guard = lock_recover(&self.state);
+        let chain_id = guard.config.network.chain_id();
+        let server_recipient = *guard.config.recipient_addr.as_bytes();
+        cert.verify_structure_and_signature(chain_id)
+            .map_err(|e| X402Error::CapabilityVerificationFailed(e.to_string()))?;
+        if !ct_eq_32(&channel.payer_addr, &cert.header.session_key_root) {
+            return Err(X402Error::CapabilityVerificationFailed(
+                "detached channel payer_addr != cert.header.session_key_root".into(),
+            ));
+        }
+        if !ct_eq_32(&channel.payee_addr, &server_recipient) {
+            return Err(X402Error::UnauthorizedRecipient(channel.payee_addr));
+        }
+        if !cert.allowed_recipients.is_empty()
+            && cert
+                .allowed_recipients
+                .binary_search(&channel.payee_addr)
+                .is_err()
+        {
+            return Err(X402Error::UnauthorizedRecipient(channel.payee_addr));
+        }
+        let cert_id = cert.cert_id;
+        let channel_id = channel.channel_id;
+        let cw_r = channel.cw_r();
+        let deposit = channel.deposit;
+        let payee_addr = channel.payee_addr;
+        guard.certs.entry(cert_id).or_insert(TrackedCertSpend {
+            cert,
+            total_spent: 0,
+            epoch_spent: BTreeMap::new(),
+        });
+        guard.stream_channels.insert(
+            channel_id,
+            RegisteredStreamChannel {
+                backend: ServerChannelBackend::Detached(channel),
+                cert_id,
+                cw_r,
+                deposit,
+                payee_addr,
+            },
+        );
+        Ok(())
+    }
+
+    /// Verify a receipt previously signed by this server instance in constant time.
+    pub fn verify_receipt(&self, receipt: &X402PaymentReceipt) -> bool {
+        if !receipt.verify_digest_and_ack(None) {
+            return false;
+        }
+        let guard = lock_recover(&self.state);
+        let expected_tag = X402PaymentReceipt::compute_server_auth_tag(
+            &guard.receipt_signing_key,
+            &receipt.receipt_digest,
+        );
+        ct_eq_32(&expected_tag, &receipt.server_auth_tag)
+    }
+
+    /// Override server wall-clock Unix time (for deterministic quote expiry testing).
+    pub fn set_clock_override_unix(&self, unix_ts: Option<u64>) {
+        lock_recover(&self.state).clock_override_unix = unix_ts;
+    }
+
+    /// Update the server's active consensus epoch.
+    pub fn set_current_epoch(&self, epoch: u64) {
+        lock_recover(&self.state).config.current_epoch = epoch;
+    }
+
+    /// Return `(total_settled_payments, total_settled_units)`.
+    pub fn settlement_stats(&self) -> (u64, u64) {
+        let guard = lock_recover(&self.state);
+        (guard.total_settled_payments, guard.total_settled_units)
+    }
+
+    /// Bind a live `std::net::TcpListener` on `bind_addr` (e.g. `"127.0.0.1:0"`) and spawn the
+    /// hardened HTTP/1.1 accept loop.
+    pub fn bind_and_spawn(&self, bind_addr: &str) -> io::Result<X402ServerHandle> {
+        let listener = TcpListener::bind(bind_addr)?;
+        listener.set_nonblocking(true)?;
+        let local_addr = listener.local_addr()?;
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_bg = Arc::clone(&shutdown);
+        let state = Arc::clone(&self.state);
+        let active_conns = Arc::new(AtomicUsize::new(0));
+
+        let accept_thread = thread::spawn(move || {
+            while !shutdown_bg.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _peer)) => {
+                        let prev = active_conns.fetch_add(1, Ordering::AcqRel);
+                        if prev >= MAX_X402_CONCURRENT_CONNS {
+                            active_conns.fetch_sub(1, Ordering::AcqRel);
+                            let _ = stream.set_nonblocking(false);
+                            write_http_response(
+                                &mut stream,
+                                "503 Service Unavailable",
+                                &[],
+                                "{\"error\":\"server connection cap reached\"}",
+                            );
+                            continue;
+                        }
+                        let st = Arc::clone(&state);
+                        let conns = Arc::clone(&active_conns);
+                        let _ = thread::spawn(move || {
+                            let _guard = ActiveConnGuard(conns);
+                            let _ = stream.set_nonblocking(false);
+                            handle_x402_connection(&st, &mut stream);
+                        });
+                    }
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            }
+        });
+
+        Ok(X402ServerHandle {
+            local_addr,
+            shutdown,
+            accept_thread: Some(accept_thread),
+        })
+    }
+}
+
+struct ActiveConnGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn lock_recover<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    match m.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+// ============================================================================
+// Hardened RFC 9112 HTTP/1.1 Server Parser, Router, and Minimal HTTP Client
+// ============================================================================
+
+struct ParsedHttpRequest {
+    method: String,
+    path: String,
+    headers: BTreeMap<String, String>,
+    body: String,
+}
+
+fn is_http_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn validate_host_header(
+    raw_host: &str,
+    local_addr: Option<SocketAddr>,
+    allowed_hosts: &[String],
+) -> bool {
+    let h_trim = raw_host.trim();
+    if h_trim.is_empty() || h_trim.len() > 255 {
+        return false;
+    }
+    let host_only = if h_trim.starts_with('[') {
+        h_trim
+            .split_once(']')
+            .map(|(inside, _)| &inside[1..])
+            .unwrap_or(h_trim)
+    } else if let Some((h, _port)) = h_trim.rsplit_once(':') {
+        if h.contains(':') { h_trim } else { h }
+    } else {
+        h_trim
+    };
+
+    let is_loopback = host_only.eq_ignore_ascii_case("localhost")
+        || host_only
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    let matches_local = local_addr.is_some_and(|la| {
+        host_only
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip == la.ip())
+    });
+    let matches_allowed = allowed_hosts.iter().any(|allowed| {
+        allowed.eq_ignore_ascii_case(h_trim) || allowed.eq_ignore_ascii_case(host_only)
+    });
+    is_loopback || matches_local || matches_allowed
+}
+
+fn read_http_request(
+    stream: &mut TcpStream,
+    allowed_hosts: &[String],
+) -> Result<ParsedHttpRequest, (&'static str, &'static str)> {
+    let deadline = Instant::now() + X402_HTTP_READ_DEADLINE;
+    let mut raw = Vec::with_capacity(4096);
+    let mut scratch = [0u8; 4096];
+
+    let hdr_end = loop {
+        if let Some(pos) = find_header_end(&raw) {
+            break pos;
+        }
+        if raw.len() >= MAX_X402_HEADER_BYTES {
+            return Err((
+                "431 Request Header Fields Too Large",
+                "HTTP headers exceed 32 KiB cap",
+            ));
+        }
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(("408 Request Timeout", "header read deadline exceeded"));
+        };
+        if rem.is_zero() {
+            return Err(("408 Request Timeout", "header read deadline exceeded"));
+        }
+        let _ = stream.set_read_timeout(Some(rem));
+        let max_read = (MAX_X402_HEADER_BYTES - raw.len()).min(scratch.len());
+        match stream.read(&mut scratch[..max_read]) {
+            Ok(0) => return Err(("400 Bad Request", "connection closed before headers complete")),
+            Ok(n) => raw.extend_from_slice(&scratch[..n]),
+            Err(ref e)
+                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
+            {
+                return Err(("408 Request Timeout", "header read timeout"));
+            }
+            Err(_) => return Err(("400 Bad Request", "socket read error")),
+        }
+    };
+
+    let hdr_str = std::str::from_utf8(&raw[..hdr_end])
+        .map_err(|_| ("400 Bad Request", "non-UTF-8 HTTP headers"))?;
+    let mut lines = hdr_str.split("\r\n");
+    let req_line = lines
+        .next()
+        .ok_or(("400 Bad Request", "missing HTTP request line"))?;
+    let mut parts = req_line.split(' ');
+    let method = parts
+        .next()
+        .ok_or(("400 Bad Request", "missing HTTP method"))?;
+    let target = parts
+        .next()
+        .ok_or(("400 Bad Request", "missing HTTP target"))?;
+    let version = parts
+        .next()
+        .ok_or(("400 Bad Request", "missing HTTP version"))?;
+    if parts.next().is_some() {
+        return Err(("400 Bad Request", "extra tokens in HTTP request line"));
+    }
+    if !matches!(version, "HTTP/1.1" | "HTTP/1.0") {
+        return Err(("505 HTTP Version Not Supported", "unsupported HTTP version"));
+    }
+    if method.is_empty() || !method.bytes().all(is_http_tchar) {
+        return Err(("400 Bad Request", "invalid HTTP method"));
+    }
+    if !target.starts_with('/') || target.len() > 512 || target.contains("..") {
+        return Err(("400 Bad Request", "invalid HTTP request target"));
+    }
+    if target.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+        return Err(("400 Bad Request", "invalid character in HTTP target"));
+    }
+    let path = target.split_once('?').map(|(p, _)| p).unwrap_or(target);
+
+    let mut headers: BTreeMap<String, String> = BTreeMap::new();
+    let mut content_length: Option<usize> = None;
+    let mut header_count = 0usize;
+    for line in lines {
+        if line.is_empty() {
+            return Err(("400 Bad Request", "unexpected empty header line"));
+        }
+        header_count += 1;
+        if header_count > MAX_X402_HEADER_COUNT {
+            return Err((
+                "431 Request Header Fields Too Large",
+                "too many HTTP headers",
+            ));
+        }
+        let Some((k, v)) = line.split_once(':') else {
+            return Err(("400 Bad Request", "malformed HTTP header line"));
+        };
+        if k.is_empty() || !k.bytes().all(is_http_tchar) {
+            return Err(("400 Bad Request", "invalid HTTP header name (RFC 9112)"));
+        }
+        if v.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7F) {
+            return Err(("400 Bad Request", "control byte in HTTP header value"));
+        }
+        let key_lower = k.to_ascii_lowercase();
+        if key_lower == "transfer-encoding" {
+            return Err((
+                "400 Bad Request",
+                "Transfer-Encoding not supported (request smuggling prevention)",
+            ));
+        }
+        let val_trim = v.trim();
+        if key_lower == "content-length" {
+            if content_length.is_some() {
+                return Err(("400 Bad Request", "duplicate Content-Length header"));
+            }
+            if val_trim.is_empty() || !val_trim.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(("400 Bad Request", "invalid Content-Length (digits only)"));
+            }
+            let parsed = val_trim
+                .parse::<usize>()
+                .map_err(|_| ("400 Bad Request", "Content-Length overflow"))?;
+            if parsed > MAX_X402_BODY_BYTES {
+                return Err((
+                    "413 Payload Too Large",
+                    "request body exceeds 256 KiB cap",
+                ));
+            }
+            content_length = Some(parsed);
+        }
+        if matches!(
+            key_lower.as_str(),
+            "host" | "content-type" | "x-payment" | "x-payment-scheme"
+        ) && headers.contains_key(&key_lower)
+        {
+            return Err(("400 Bad Request", "duplicate security-critical HTTP header"));
+        }
+        headers.insert(key_lower, val_trim.to_string());
+    }
+
+    if version == "HTTP/1.1" && headers.get("host").is_none_or(|h| h.is_empty()) {
+        return Err(("400 Bad Request", "HTTP/1.1 request missing Host header"));
+    }
+    if let Some(raw_host) = headers.get("host")
+        && !validate_host_header(raw_host, stream.local_addr().ok(), allowed_hosts)
+    {
+        return Err(("403 Forbidden", "disallowed Host header (DNS-rebinding guard)"));
+    }
+
+    let cl = content_length.unwrap_or(0);
+    let body_start = hdr_end + 4;
+    let mut body_bytes = Vec::with_capacity(cl.min(8192));
+    if raw.len() > body_start {
+        let already = &raw[body_start..];
+        let take = already.len().min(cl);
+        body_bytes.extend_from_slice(&already[..take]);
+    }
+    while body_bytes.len() < cl {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(("408 Request Timeout", "body read deadline exceeded"));
+        };
+        if rem.is_zero() {
+            return Err(("408 Request Timeout", "body read deadline exceeded"));
+        }
+        let _ = stream.set_read_timeout(Some(rem));
+        let need = (cl - body_bytes.len()).min(scratch.len());
+        match stream.read(&mut scratch[..need]) {
+            Ok(0) => return Err(("400 Bad Request", "truncated HTTP request body")),
+            Ok(n) => body_bytes.extend_from_slice(&scratch[..n]),
+            Err(ref e)
+                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
+            {
+                return Err(("408 Request Timeout", "body read timeout"));
+            }
+            Err(_) => return Err(("400 Bad Request", "socket read error")),
+        }
+    }
+    let body = String::from_utf8(body_bytes)
+        .map_err(|_| ("400 Bad Request", "non-UTF-8 HTTP request body"))?;
+
+    Ok(ParsedHttpRequest {
+        method: method.to_string(),
+        path: path.to_string(),
+        headers,
+        body,
+    })
+}
+
+fn write_http_response(
+    stream: &mut TcpStream,
+    status_line: &str,
+    extra_headers: &[(&str, String)],
+    body: &str,
+) {
+    let _ = stream.set_write_timeout(Some(X402_HTTP_WRITE_TIMEOUT));
+    let mut resp = format!(
+        "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n",
+        body.len()
+    );
+    for (k, v) in extra_headers {
+        // Strip CR/LF defensively so header injection is structurally impossible.
+        let safe_v = v.replace(['\r', '\n'], "");
+        resp.push_str(&format!("{k}: {safe_v}\r\n"));
+    }
+    resp.push_str("\r\n");
+    resp.push_str(body);
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+}
+
+fn handle_x402_connection(state: &Arc<Mutex<X402ServerState>>, stream: &mut TcpStream) {
+    let allowed_hosts = {
+        let guard = lock_recover(state);
+        guard.config.allowed_hosts.clone()
+    };
+    let req = match read_http_request(stream, &allowed_hosts) {
+        Ok(r) => r,
+        Err((status, msg)) => {
+            write_http_response(
+                stream,
+                status,
+                &[],
+                &format!("{{\"error\":\"{}\"}}", json_escape(msg)),
+            );
+            return;
+        }
+    };
+
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/x402/catalog") => {
+            let body = lock_recover(state).catalog_json();
+            write_http_response(stream, "200 OK", &[], &body);
+        }
+        ("POST", "/mcp") => {
+            handle_mcp_request(state, &req, stream);
+        }
+        ("POST", p) if p.starts_with("/x402/resource/") => {
+            let name = p.strip_prefix("/x402/resource/").unwrap_or("");
+            handle_resource_request(state, name, &req, stream);
+        }
+        _ => {
+            write_http_response(
+                stream,
+                "404 Not Found",
+                &[],
+                "{\"error\":\"unknown x402 gateway route\"}",
+            );
+        }
+    }
+}
+
+fn jsonrpc_error_body(id_json: &str, code: i32, message: &str) -> String {
+    format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":{id_json},\"error\":{{\"code\":{code},\"message\":\"{}\"}}}}",
+        json_escape(message)
+    )
+}
+
+fn jsonrpc_result_body(id_json: &str, result_json: &str) -> String {
+    format!("{{\"jsonrpc\":\"2.0\",\"id\":{id_json},\"result\":{result_json}}}")
+}
+
+fn parse_preferred_scheme(headers: &BTreeMap<String, String>) -> Result<Option<X402Scheme>, X402Error> {
+    match headers.get("x-payment-scheme") {
+        Some(s) => Ok(Some(X402Scheme::parse(s.trim())?)),
+        None => Ok(None),
+    }
+}
+
+fn handle_mcp_request(
+    state: &Arc<Mutex<X402ServerState>>,
+    req: &ParsedHttpRequest,
+    stream: &mut TcpStream,
+) {
+    let val = match JsonParser::parse(&req.body) {
+        Ok(v) => v,
+        Err(e) => {
+            write_http_response(
+                stream,
+                "400 Bad Request",
+                &[],
+                &jsonrpc_error_body("null", -32700, &format!("parse error: {e}")),
+            );
+            return;
+        }
+    };
+    let Some(obj) = val.as_obj() else {
+        write_http_response(
+            stream,
+            "400 Bad Request",
+            &[],
+            &jsonrpc_error_body("null", -32600, "JSON-RPC request must be an object"),
+        );
+        return;
+    };
+    let id_json = obj
+        .get("id")
+        .map(JsonVal::to_json_string)
+        .unwrap_or_else(|| "null".to_string());
+    if obj.get("jsonrpc").and_then(JsonVal::as_str) != Some("2.0") {
+        write_http_response(
+            stream,
+            "400 Bad Request",
+            &[],
+            &jsonrpc_error_body(&id_json, -32600, "jsonrpc must be '2.0'"),
+        );
+        return;
+    }
+    let Some(method) = obj.get("method").and_then(JsonVal::as_str) else {
+        write_http_response(
+            stream,
+            "400 Bad Request",
+            &[],
+            &jsonrpc_error_body(&id_json, -32600, "missing JSON-RPC method"),
+        );
+        return;
+    };
+
+    match method {
+        "initialize" => {
+            let (name, ver) = {
+                let g = lock_recover(state);
+                (
+                    g.config.server_name.clone(),
+                    g.config.server_version.clone(),
+                )
+            };
+            let result = format!(
+                "{{\"protocolVersion\":\"2025-03-26\",\"serverInfo\":{{\"name\":\"{}\",\"version\":\"{}\"}},\"capabilities\":{{\"tools\":{{\"listChanged\":false}},\"x402\":{{\"version\":\"{}\",\"schemes\":[\"{}\",\"{}\"]}}}}}}",
+                json_escape(&name),
+                json_escape(&ver),
+                X402_PROTOCOL_VERSION,
+                X402_SCHEME_STREAM_V1,
+                X402_SCHEME_OTS_V1
+            );
+            write_http_response(stream, "200 OK", &[], &jsonrpc_result_body(&id_json, &result));
+        }
+        "tools/list" => {
+            let result = lock_recover(state).mcp_tools_list_json();
+            write_http_response(stream, "200 OK", &[], &jsonrpc_result_body(&id_json, &result));
+        }
+        "tools/call" => {
+            let Some(params) = obj.get("params").and_then(JsonVal::as_obj) else {
+                write_http_response(
+                    stream,
+                    "400 Bad Request",
+                    &[],
+                    &jsonrpc_error_body(&id_json, -32602, "tools/call requires params object"),
+                );
+                return;
+            };
+            let Some(tool_name) = params.get("name").and_then(JsonVal::as_str) else {
+                write_http_response(
+                    stream,
+                    "400 Bad Request",
+                    &[],
+                    &jsonrpc_error_body(&id_json, -32602, "tools/call requires params.name"),
+                );
+                return;
+            };
+            if validate_identifier(tool_name).is_err() {
+                write_http_response(
+                    stream,
+                    "400 Bad Request",
+                    &[],
+                    &jsonrpc_error_body(&id_json, -32602, "invalid tool name"),
+                );
+                return;
+            }
+            let args_json = params
+                .get("arguments")
+                .map(JsonVal::to_json_string)
+                .unwrap_or_else(|| "{}".to_string());
+
+            let lookup = {
+                let g = lock_recover(state);
+                g.tools
+                    .get(tool_name)
+                    .map(|ep| (ep.price_units, ep.asset_id, Arc::clone(&ep.handler)))
+            };
+            let Some((price_units, asset_id, handler)) = lookup else {
+                write_http_response(
+                    stream,
+                    "404 Not Found",
+                    &[],
+                    &jsonrpc_error_body(&id_json, -32601, "unknown MCP tool"),
+                );
+                return;
+            };
+
+            let resource_path = format!("/mcp/tools/{tool_name}");
+            let mut receipt_opt: Option<X402PaymentReceipt> = None;
+
+            if price_units > 0 {
+                match req.headers.get("x-payment") {
+                    None => {
+                        let pref = match parse_preferred_scheme(&req.headers) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                write_http_response(
+                                    stream,
+                                    "400 Bad Request",
+                                    &[],
+                                    &format!("{{\"error\":\"{}\"}}", json_escape(&e.to_string())),
+                                );
+                                return;
+                            }
+                        };
+                        let challenge = lock_recover(state).issue_quote(
+                            resource_path,
+                            price_units,
+                            asset_id,
+                            pref,
+                        );
+                        let chal_json = challenge.to_json();
+                        write_http_response(
+                            stream,
+                            "402 Payment Required",
+                            &[(HEADER_X_PAYMENT_REQUIRED, chal_json.clone())],
+                            &chal_json,
+                        );
+                        return;
+                    }
+                    Some(raw_pay) => {
+                        let payment = match X402PaymentHeader::from_header_value(raw_pay) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                write_http_response(
+                                    stream,
+                                    "402 Payment Required",
+                                    &[],
+                                    &format!(
+                                        "{{\"error\":\"invalid X-PAYMENT header: {}\"}}",
+                                        json_escape(&e.to_string())
+                                    ),
+                                );
+                                return;
+                            }
+                        };
+                        let receipt = match lock_recover(state).verify_and_settle_payment(
+                            &resource_path,
+                            price_units,
+                            asset_id,
+                            payment,
+                        ) {
+                            Ok(r) => r,
+                            Err(e) => {
+                                write_http_response(
+                                    stream,
+                                    "402 Payment Required",
+                                    &[],
+                                    &format!(
+                                        "{{\"error\":\"payment rejected: {}\"}}",
+                                        json_escape(&e.to_string())
+                                    ),
+                                );
+                                return;
+                            }
+                        };
+                        receipt_opt = Some(receipt);
+                    }
+                }
+            }
+
+            // Execute pluggable tool handler OUTSIDE the server state lock.
+            let (is_err, text) = match handler(&args_json) {
+                Ok(out) => (false, out),
+                Err(err) => (true, err),
+            };
+            let mut extra_headers = Vec::new();
+            let result_json = if let Some(receipt) = receipt_opt {
+                let rec_json = receipt.to_json();
+                extra_headers.push((HEADER_X_PAYMENT_RESPONSE, rec_json.clone()));
+                format!(
+                    "{{\"content\":[{{\"type\":\"text\",\"text\":\"{}\"}}],\"isError\":{is_err},\"_meta\":{{\"x402_receipt\":{rec_json}}}}}",
+                    json_escape(&text)
+                )
+            } else {
+                format!(
+                    "{{\"content\":[{{\"type\":\"text\",\"text\":\"{}\"}}],\"isError\":{is_err}}}",
+                    json_escape(&text)
+                )
+            };
+            write_http_response(
+                stream,
+                "200 OK",
+                &extra_headers,
+                &jsonrpc_result_body(&id_json, &result_json),
+            );
+        }
+        _ => {
+            write_http_response(
+                stream,
+                "400 Bad Request",
+                &[],
+                &jsonrpc_error_body(&id_json, -32601, "unsupported MCP method"),
+            );
+        }
+    }
+}
+
+fn handle_resource_request(
+    state: &Arc<Mutex<X402ServerState>>,
+    name: &str,
+    req: &ParsedHttpRequest,
+    stream: &mut TcpStream,
+) {
+    if validate_identifier(name).is_err() {
+        write_http_response(
+            stream,
+            "400 Bad Request",
+            &[],
+            "{\"error\":\"invalid resource name\"}",
+        );
+        return;
+    }
+    let lookup = {
+        let g = lock_recover(state);
+        g.resources
+            .get(name)
+            .map(|ep| (ep.price_units, ep.asset_id, Arc::clone(&ep.handler)))
+    };
+    let Some((price_units, asset_id, handler)) = lookup else {
+        write_http_response(
+            stream,
+            "404 Not Found",
+            &[],
+            "{\"error\":\"unknown x402 resource\"}",
+        );
+        return;
+    };
+
+    let resource_path = format!("/x402/resource/{name}");
+    let mut receipt_opt: Option<X402PaymentReceipt> = None;
+
+    if price_units > 0 {
+        match req.headers.get("x-payment") {
+            None => {
+                let pref = match parse_preferred_scheme(&req.headers) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        write_http_response(
+                            stream,
+                            "400 Bad Request",
+                            &[],
+                            &format!("{{\"error\":\"{}\"}}", json_escape(&e.to_string())),
+                        );
+                        return;
+                    }
+                };
+                let challenge = lock_recover(state).issue_quote(
+                    resource_path,
+                    price_units,
+                    asset_id,
+                    pref,
+                );
+                let chal_json = challenge.to_json();
+                write_http_response(
+                    stream,
+                    "402 Payment Required",
+                    &[(HEADER_X_PAYMENT_REQUIRED, chal_json.clone())],
+                    &chal_json,
+                );
+                return;
+            }
+            Some(raw_pay) => {
+                let payment = match X402PaymentHeader::from_header_value(raw_pay) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        write_http_response(
+                            stream,
+                            "402 Payment Required",
+                            &[],
+                            &format!(
+                                "{{\"error\":\"invalid X-PAYMENT header: {}\"}}",
+                                json_escape(&e.to_string())
+                            ),
+                        );
+                        return;
+                    }
+                };
+                let receipt = match lock_recover(state).verify_and_settle_payment(
+                    &resource_path,
+                    price_units,
+                    asset_id,
+                    payment,
+                ) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        write_http_response(
+                            stream,
+                            "402 Payment Required",
+                            &[],
+                            &format!(
+                                "{{\"error\":\"payment rejected: {}\"}}",
+                                json_escape(&e.to_string())
+                            ),
+                        );
+                        return;
+                    }
+                };
+                receipt_opt = Some(receipt);
+            }
+        }
+    }
+
+    let mut extra_headers = Vec::new();
+    if let Some(receipt) = receipt_opt {
+        extra_headers.push((HEADER_X_PAYMENT_RESPONSE, receipt.to_json()));
+    }
+    match handler(&req.body) {
+        Ok(out) => write_http_response(stream, "200 OK", &extra_headers, &out),
+        Err(err) => write_http_response(
+            stream,
+            "500 Internal Server Error",
+            &extra_headers,
+            &format!("{{\"error\":\"{}\"}}", json_escape(&err)),
+        ),
+    }
+}
+
+// ============================================================================
+// Minimal Zero-Dependency HTTP/1.1 Client Helper (std::net::TcpStream)
+// ============================================================================
+
+struct HttpResponse {
+    status: u16,
+    headers: BTreeMap<String, String>,
+    body: String,
+}
+
+fn http_exchange(
+    server_addr: &str,
+    method: &str,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+    body: &str,
+) -> Result<HttpResponse, X402Error> {
+    let mut stream = TcpStream::connect(server_addr)
+        .map_err(|e| X402Error::IoError(format!("connect {server_addr}: {e}")))?;
+    let _ = stream.set_read_timeout(Some(X402_CLIENT_IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(X402_CLIENT_IO_TIMEOUT));
+
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {server_addr}\r\nConnection: close\r\n"
+    );
+    if !body.is_empty() || method == "POST" {
+        req.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            body.len()
+        ));
+    }
+    for (k, v) in extra_headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    req.push_str(body);
+
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| X402Error::IoError(format!("write request: {e}")))?;
+    stream
+        .flush()
+        .map_err(|e| X402Error::IoError(format!("flush request: {e}")))?;
+
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    let max_resp = MAX_X402_HEADER_BYTES + MAX_X402_BODY_BYTES;
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if buf.len().saturating_add(n) > max_resp {
+                    return Err(X402Error::InvalidWireFormat(
+                        "HTTP response exceeded size cap".into(),
+                    ));
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            Err(e) => return Err(X402Error::IoError(format!("read response: {e}"))),
+        }
+    }
+
+    let hdr_end = find_header_end(&buf)
+        .ok_or_else(|| X402Error::InvalidWireFormat("HTTP response missing header end".into()))?;
+    let hdr_str = std::str::from_utf8(&buf[..hdr_end])
+        .map_err(|_| X402Error::InvalidWireFormat("non-UTF-8 HTTP response headers".into()))?;
+    let mut lines = hdr_str.split("\r\n");
+    let status_line = lines
+        .next()
+        .ok_or_else(|| X402Error::InvalidWireFormat("missing HTTP status line".into()))?;
+    let mut sp = status_line.split_whitespace();
+    let _http_ver = sp
+        .next()
+        .ok_or_else(|| X402Error::InvalidWireFormat("missing HTTP version".into()))?;
+    let status: u16 = sp
+        .next()
+        .ok_or_else(|| X402Error::InvalidWireFormat("missing HTTP status code".into()))?
+        .parse()
+        .map_err(|_| X402Error::InvalidWireFormat("invalid HTTP status code".into()))?;
+
+    let mut headers = BTreeMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+    let body_str = String::from_utf8(buf[hdr_end + 4..].to_vec())
+        .map_err(|_| X402Error::InvalidWireFormat("non-UTF-8 HTTP response body".into()))?;
+
+    Ok(HttpResponse {
+        status,
+        headers,
+        body: body_str,
+    })
+}
+
+// ============================================================================
+// Comprehensive Live TCP Integration & Adversarial Unit Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    struct TestFixture {
+        network: Network,
+        server_recipient: VernamAddress,
+        cert: AgentCapabilityCert,
+        agent_seed: OtsSecretSeed,
+        agent_tree: OtsMerkleTree,
+    }
+
+    fn build_fixture(
+        seed_byte: u8,
+        max_total_budget: u64,
+        max_per_tx: u64,
+        max_per_epoch: u64,
+        allowed_domains: u8,
+        allowed_recipients_override: Option<Vec<[u8; 32]>>,
+    ) -> TestFixture {
+        let network = Network::Testnet;
+        let owner_seed = OtsSecretSeed::from_master_seed(&[seed_byte; 32]);
+        let owner_tree =
+            OtsMerkleTree::from_seed(&owner_seed, owner_seed.derive_pub_seed(), 4).unwrap();
+        let agent_seed = OtsSecretSeed::from_master_seed(&[seed_byte.wrapping_add(1); 32]);
+        let agent_tree =
+            OtsMerkleTree::from_seed(&agent_seed, agent_seed.derive_pub_seed(), 5).unwrap();
+        let server_seed = OtsSecretSeed::from_master_seed(&[seed_byte.wrapping_add(2); 32]);
+        let server_tree =
+            OtsMerkleTree::from_seed(&server_seed, server_seed.derive_pub_seed(), 4).unwrap();
+        let server_recipient = server_tree.address();
+
+        let allowed_recipients = allowed_recipients_override
+            .unwrap_or_else(|| vec![*server_recipient.as_bytes()]);
+
+        let cert = AgentCapabilityCert::issue_signed(
+            &owner_tree,
+            &owner_seed,
+            0,
+            agent_tree.public_key(),
+            network.chain_id(),
+            0,
+            1,
+            100,
+            max_total_budget,
+            max_per_tx,
+            max_per_epoch,
+            allowed_domains,
+            allowed_recipients,
+            42,
+        )
+        .unwrap();
+
+        TestFixture {
+            network,
+            server_recipient,
+            cert,
+            agent_seed,
+            agent_tree,
+        }
+    }
+
+    fn open_channel_for_fixture(
+        fix: &TestFixture,
+        channel_id: u64,
+        deposit: u64,
+        tape_capacity: usize,
+    ) -> Arc<Mutex<ItStreamChannel>> {
+        let ch = ItStreamChannel::open(
+            channel_id,
+            fix.cert.header,
+            5,
+            fix.cert.header.session_key_root,
+            *fix.server_recipient.as_bytes(),
+            deposit,
+            deposit / 2,
+            tape_capacity,
+        )
+        .unwrap();
+        Arc::new(Mutex::new(ch))
+    }
+
+    fn raw_tcp_send(addr: SocketAddr, payload: &[u8]) -> String {
+        let mut s = TcpStream::connect(addr).unwrap();
+        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+        let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
+        let _ = s.write_all(payload);
+        let _ = s.flush();
+        let mut out = Vec::new();
+        let _ = s.read_to_end(&mut out);
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    #[test]
+    fn test_x402_wire_protocol_roundtrip_and_tamper_rejection() {
+        let fix = build_fixture(
+            0x10,
+            10_000,
+            1_000,
+            5_000,
+            CAP_DOMAIN_STREAM_CHANNEL | CAP_DOMAIN_EXPRESS,
+            None,
+        );
+        let challenge = X402PaymentRequired {
+            version: X402_PROTOCOL_VERSION.to_string(),
+            scheme: X402Scheme::VernamStreamV1,
+            network: x402_network_id(fix.network).to_string(),
+            asset_id_hex: X402_NATIVE_VRNM_ASSET_HEX.to_string(),
+            price_units: 250,
+            recipient_bech32m: fix.server_recipient.to_bech32m(fix.network),
+            resource_path: "/mcp/tools/oracle".to_string(),
+            quote_id: [0xA5; 16],
+            expires_unix: 1_900_000_000,
+            crypto_suite_id: X402_CRYPTO_SUITE_STREAM_CW_WOTS,
+        };
+        let encoded_chal = challenge.to_json();
+        assert!(!encoded_chal.contains('\n') && !encoded_chal.contains('\r'));
+        assert_eq!(X402PaymentRequired::from_json(&encoded_chal).unwrap(), challenge);
+
+        // Duplicate JSON keys MUST be rejected.
+        let dup_json = "{\"version\":\"x402-v2\",\"version\":\"x402-v2\"}";
+        assert!(X402PaymentRequired::from_json(dup_json).is_err());
+
+        // Capability cert binary round-trip.
+        let cert_bytes = encode_capability_cert(&fix.cert);
+        let decoded_cert = decode_capability_cert(&cert_bytes).unwrap();
+        assert_eq!(decoded_cert, fix.cert);
+        decoded_cert
+            .verify_structure_and_signature(fix.network.chain_id())
+            .unwrap();
+
+        // Stream tick + X-PAYMENT header round-trip.
+        let ch = open_channel_for_fixture(&fix, 701, 5_000, 32);
+        let mut client =
+            X402AgentClient::new(fix.network, fix.cert.clone(), fix.agent_seed, fix.agent_tree, 5)
+                .unwrap();
+        client.attach_stream_channel(Arc::clone(&ch)).unwrap();
+        let payment = client.pay_402_challenge(&challenge, 1_899_999_000).unwrap();
+        let hdr_str = payment.to_header_value();
+        let decoded_pay = X402PaymentHeader::from_header_value(&hdr_str).unwrap();
+        assert_eq!(decoded_pay, payment);
+
+        // Receipt integrity + tamper rejection.
+        let digest = X402PaymentReceipt::compute_digest(
+            X402Scheme::VernamStreamV1,
+            &challenge.quote_id,
+            250,
+            4_750,
+            9_750,
+            1_899_999_001,
+        );
+        let mut receipt = X402PaymentReceipt {
+            version: X402_PROTOCOL_VERSION.to_string(),
+            scheme: X402Scheme::VernamStreamV1,
+            quote_id: challenge.quote_id,
+            paid_units: 250,
+            remaining_channel_balance: 4_750,
+            remaining_agent_cap: 9_750,
+            settled_unix: 1_899_999_001,
+            receipt_digest: digest,
+            server_auth_tag: [0x33; 32],
+            channel_ack_tag: None,
+        };
+        let rec_json = receipt.to_json();
+        assert_eq!(X402PaymentReceipt::from_json(&rec_json).unwrap(), receipt);
+        receipt.paid_units += 1;
+        assert!(!receipt.verify_digest_and_ack(None));
+        assert!(X402PaymentReceipt::from_json(&receipt.to_json()).is_err());
+    }
+
+    #[test]
+    fn test_live_tcp_mcp_full_flow_initialize_list_call_402_stream_tick_200() {
+        let fix = build_fixture(
+            0x20,
+            50_000,
+            2_000,
+            20_000,
+            CAP_DOMAIN_STREAM_CHANNEL | CAP_DOMAIN_EXPRESS,
+            None,
+        );
+        let ch = open_channel_for_fixture(&fix, 1001, 20_000, 128);
+
+        let mut cfg = X402ServerConfig::new("vernam-oracle-mcp", fix.network, fix.server_recipient);
+        cfg.current_epoch = 5;
+        let server = X402McpServer::new(cfg);
+        server
+            .register_stream_channel(Arc::clone(&ch), fix.cert.clone())
+            .unwrap();
+        server
+            .register_tool("ping", "Free health probe", 0, Arc::new(|_| Ok("pong".into())))
+            .unwrap();
+        server
+            .register_tool(
+                "market_oracle",
+                "Real-time VRNM price quote",
+                250,
+                Arc::new(|args| Ok(format!("VRNM/USD=1.42 args={args}"))),
+            )
+            .unwrap();
+
+        let handle = server.bind_and_spawn("127.0.0.1:0").unwrap();
+        let addr_str = handle.local_addr().to_string();
+
+        let mut client =
+            X402AgentClient::new(fix.network, fix.cert.clone(), fix.agent_seed, fix.agent_tree, 5)
+                .unwrap();
+        client.attach_stream_channel(Arc::clone(&ch)).unwrap();
+
+        // 1. GET /x402/catalog
+        let catalog = client.fetch_catalog(&addr_str).unwrap();
+        assert!(catalog.contains("\"protocol\":\"x402-v2\""));
+        assert!(catalog.contains("\"a2a_agent_card\""));
+        assert!(catalog.contains("\"market_oracle\""));
+
+        // 2. MCP initialize
+        let init = client.call_mcp_initialize(&addr_str, 1).unwrap();
+        assert!(init.contains("\"protocolVersion\":\"2025-03-26\""));
+        assert!(init.contains("\"x402\""));
+
+        // 3. MCP tools/list
+        let list = client.call_mcp_tools_list(&addr_str, 2).unwrap();
+        assert!(list.contains("\"market_oracle\""));
+        assert!(list.contains("\"price_units\":250"));
+
+        // 4. Free MCP tool executes immediately without 402
+        let free_res = client.call_mcp_tool(&addr_str, 3, "ping", "{}").unwrap();
+        assert_eq!(free_res.status, 200);
+        assert!(free_res.receipt.is_none());
+        assert!(free_res.body.contains("pong"));
+
+        // 5. Raw call to paid tool without X-PAYMENT returns HTTP 402 + X-PAYMENT-REQUIRED
+        let unpaid = http_exchange(
+            &addr_str,
+            "POST",
+            "/mcp",
+            &[],
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"market_oracle\",\"arguments\":{\"pair\":\"VRNM/USD\"}}}",
+        )
+        .unwrap();
+        assert_eq!(unpaid.status, 402);
+        let chal_hdr = unpaid.headers.get("x-payment-required").unwrap();
+        let parsed_chal = X402PaymentRequired::from_json(chal_hdr).unwrap();
+        assert_eq!(parsed_chal.price_units, 250);
+        assert_eq!(parsed_chal.scheme, X402Scheme::VernamStreamV1);
+        assert_eq!(X402PaymentRequired::from_json(&unpaid.body).unwrap(), parsed_chal);
+
+        // 6. Full automated 402 -> ItStreamChannel micro-tick -> 200 OK + receipt verification
+        let paid = client
+            .call_mcp_tool(&addr_str, 5, "market_oracle", "{\"pair\":\"VRNM/USD\"}")
+            .unwrap();
+        assert_eq!(paid.status, 200);
+        assert!(paid.body.contains("VRNM/USD=1.42"));
+        let receipt = paid.receipt.expect("paid call must return receipt");
+        assert!(server.verify_receipt(&receipt));
+        assert_eq!(receipt.paid_units, 250);
+        assert_eq!(receipt.remaining_channel_balance, 20_000 - 250);
+        assert_eq!(receipt.remaining_agent_cap, 50_000 - 250);
+        assert_eq!(server.settlement_stats(), (1, 250));
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn test_100_rapid_sequential_paid_mcp_calls_over_single_stream_channel() {
+        let fix = build_fixture(
+            0x30,
+            100_000,
+            500,
+            100_000,
+            CAP_DOMAIN_STREAM_CHANNEL,
+            None,
+        );
+        let ch = open_channel_for_fixture(&fix, 2002, 100_000, 256);
+
+        let mut cfg = X402ServerConfig::new("vernam-llm-tokens", fix.network, fix.server_recipient);
+        cfg.current_epoch = 5;
+        let server = X402McpServer::new(cfg);
+        server
+            .register_stream_channel(Arc::clone(&ch), fix.cert.clone())
+            .unwrap();
+        let call_counter = Arc::new(AtomicU64::new(0));
+        let counter_ref = Arc::clone(&call_counter);
+        server
+            .register_tool(
+                "infer_token",
+                "Feeless per-token inference stream",
+                50,
+                Arc::new(move |args| {
+                    let n = counter_ref.fetch_add(1, Ordering::Relaxed) + 1;
+                    Ok(format!("token#{n}:{args}"))
+                }),
+            )
+            .unwrap();
+
+        let handle = server.bind_and_spawn("127.0.0.1:0").unwrap();
+        let addr_str = handle.local_addr().to_string();
+
+        let mut client =
+            X402AgentClient::new(fix.network, fix.cert.clone(), fix.agent_seed, fix.agent_tree, 5)
+                .unwrap();
+        client.attach_stream_channel(Arc::clone(&ch)).unwrap();
+
+        let t0 = Instant::now();
+        for i in 1u64..=100 {
+            let outcome = client
+                .call_mcp_tool(&addr_str, i, "infer_token", &format!("{{\"step\":{i}}}"))
+                .unwrap();
+            assert_eq!(outcome.status, 200);
+            assert!(outcome.body.contains(&format!("token#{i}")));
+            let rec = outcome.receipt.unwrap();
+            assert!(server.verify_receipt(&rec));
+            assert_eq!(rec.paid_units, 50);
+            assert_eq!(rec.remaining_channel_balance, 100_000 - i * 50);
+            assert_eq!(rec.remaining_agent_cap, 100_000 - i * 50);
+        }
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+        eprintln!(
+            "[x402_agent_gateway] 100 sequential paid MCP TCP calls over 1 ItStreamChannel: {elapsed_ms:.2} ms total ({:.2} ms/call)",
+            elapsed_ms / 100.0
+        );
+
+        assert_eq!(call_counter.load(Ordering::Relaxed), 100);
+        assert_eq!(server.settlement_stats(), (100, 5_000));
+        {
+            let guard = lock_recover(&ch);
+            assert_eq!(guard.last_seq(), 100);
+            assert_eq!(guard.cumulative_paid(), 5_000);
+        }
+        assert_eq!(client.total_spent(), 5_000);
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn test_live_tcp_direct_wots_signed_tx_402_payment_and_resource_endpoint() {
+        let fix = build_fixture(
+            0x40,
+            25_000,
+            5_000,
+            15_000,
+            CAP_DOMAIN_EXPRESS,
+            None,
+        );
+        let custom_asset = [0xABu8; 32];
+
+        let mut cfg = X402ServerConfig::new("vernam-ots-api", fix.network, fix.server_recipient);
+        cfg.current_epoch = 5;
+        cfg.default_scheme = X402Scheme::VernamOtsV1;
+        let server = X402McpServer::new(cfg);
+        server
+            .register_tool(
+                "zk_audit",
+                "One-shot WOTS+ paid audit tool",
+                1_200,
+                Arc::new(|args| Ok(format!("audit-pass:{args}"))),
+            )
+            .unwrap();
+        server
+            .register_resource_with_asset(
+                "premium_dataset",
+                "Custom VernamAsset paid dataset",
+                777,
+                custom_asset,
+                Arc::new(|body| Ok(format!("{{\"dataset\":\"v6\",\"query\":{body}}}"))),
+            )
+            .unwrap();
+
+        let handle = server.bind_and_spawn("127.0.0.1:0").unwrap();
+        let addr_str = handle.local_addr().to_string();
+
+        let mut client =
+            X402AgentClient::new(fix.network, fix.cert.clone(), fix.agent_seed, fix.agent_tree, 5)
+                .unwrap();
+        client.allow_asset(custom_asset);
+
+        // 1. Direct WOTS+ SignedTx on MCP tools/call (zero channels opened!).
+        let mcp_out = client
+            .call_mcp_tool_with_scheme(
+                &addr_str,
+                1,
+                "zk_audit",
+                "{\"target\":\"vault\"}",
+                X402Scheme::VernamOtsV1,
+            )
+            .unwrap();
+        assert_eq!(mcp_out.status, 200);
+        assert!(mcp_out.body.contains("audit-pass"));
+        let r1 = mcp_out.receipt.unwrap();
+        assert_eq!(r1.scheme, X402Scheme::VernamOtsV1);
+        assert_eq!(r1.paid_units, 1_200);
+        assert_eq!(r1.remaining_agent_cap, 25_000 - 1_200);
+        assert!(server.verify_receipt(&r1));
+
+        // 2. Direct WOTS+ SignedTx on generic POST /x402/resource/<name> with custom VernamAsset.
+        let res_out = client
+            .call_paid_resource(
+                &addr_str,
+                "premium_dataset",
+                "{\"rows\":10}",
+                Some(X402Scheme::VernamOtsV1),
+            )
+            .unwrap();
+        assert_eq!(res_out.status, 200);
+        assert!(res_out.body.contains("\"dataset\":\"v6\""));
+        let r2 = res_out.receipt.unwrap();
+        assert_eq!(r2.paid_units, 777);
+        assert_eq!(r2.remaining_agent_cap, 25_000 - 1_200 - 777);
+        assert!(server.verify_receipt(&r2));
+        assert_eq!(server.settlement_stats(), (2, 1_977));
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn test_prompt_injection_over_cap_and_unauthorized_recipient_blocked_before_signing() {
+        let fix = build_fixture(
+            0x50,
+            1_000, // total cap
+            400,   // per-tx cap
+            600,   // per-epoch cap
+            CAP_DOMAIN_STREAM_CHANNEL | CAP_DOMAIN_EXPRESS,
+            None,
+        );
+        let ch = open_channel_for_fixture(&fix, 5005, 1_000, 32);
+        let mut client =
+            X402AgentClient::new(fix.network, fix.cert.clone(), fix.agent_seed, fix.agent_tree, 5)
+                .unwrap();
+        client.attach_stream_channel(Arc::clone(&ch)).unwrap();
+
+        let attacker_addr = VernamAddress::from_bytes([0xEE; 32]);
+
+        // Attack A: Prompt-injected challenge exceeding per-tx cap (401 > 400).
+        let over_tx_chal = X402PaymentRequired {
+            version: X402_PROTOCOL_VERSION.to_string(),
+            scheme: X402Scheme::VernamStreamV1,
+            network: x402_network_id(fix.network).to_string(),
+            asset_id_hex: X402_NATIVE_VRNM_ASSET_HEX.to_string(),
+            price_units: 401,
+            recipient_bech32m: fix.server_recipient.to_bech32m(fix.network),
+            resource_path: "/mcp/tools/drain".to_string(),
+            quote_id: [1u8; 16],
+            expires_unix: 2_000_000_000,
+            crypto_suite_id: X402_CRYPTO_SUITE_STREAM_CW_WOTS,
+        };
+        assert_eq!(
+            client.pay_402_challenge(&over_tx_chal, 1_900_000_000),
+            Err(X402Error::PerTxCapExceeded {
+                price: 401,
+                max_per_tx: 400
+            })
+        );
+        assert_eq!(client.next_leaf_index(), 0);
+        assert_eq!(client.total_spent(), 0);
+
+        // Attack B: Prompt-injected unauthorized recipient (attacker address not in allow-list).
+        let unauth_rec_chal = X402PaymentRequired {
+            version: X402_PROTOCOL_VERSION.to_string(),
+            scheme: X402Scheme::VernamOtsV1,
+            network: x402_network_id(fix.network).to_string(),
+            asset_id_hex: X402_NATIVE_VRNM_ASSET_HEX.to_string(),
+            price_units: 100,
+            recipient_bech32m: attacker_addr.to_bech32m(fix.network),
+            resource_path: "/mcp/tools/exfil".to_string(),
+            quote_id: [2u8; 16],
+            expires_unix: 2_000_000_000,
+            crypto_suite_id: X402_CRYPTO_SUITE_WOTS_SHA3_256,
+        };
+        assert_eq!(
+            client.pay_402_challenge(&unauth_rec_chal, 1_900_000_000),
+            Err(X402Error::UnauthorizedRecipient([0xEE; 32]))
+        );
+        assert_eq!(client.next_leaf_index(), 0);
+
+        // Attack C: Prompt-injected unauthorized asset ID.
+        let bad_asset = [0x99u8; 32];
+        let bad_asset_chal = X402PaymentRequired {
+            version: X402_PROTOCOL_VERSION.to_string(),
+            scheme: X402Scheme::VernamOtsV1,
+            network: x402_network_id(fix.network).to_string(),
+            asset_id_hex: encode_hex(&bad_asset),
+            price_units: 100,
+            recipient_bech32m: fix.server_recipient.to_bech32m(fix.network),
+            resource_path: "/mcp/tools/swap".to_string(),
+            quote_id: [3u8; 16],
+            expires_unix: 2_000_000_000,
+            crypto_suite_id: X402_CRYPTO_SUITE_WOTS_SHA3_256,
+        };
+        assert_eq!(
+            client.pay_402_challenge(&bad_asset_chal, 1_900_000_000),
+            Err(X402Error::UnauthorizedAsset(bad_asset))
+        );
+        assert_eq!(client.next_leaf_index(), 0);
+
+        // Attack D: Cumulative per-epoch cap breach (400 + 250 = 650 > 600).
+        let ok_chal_1 = X402PaymentRequired {
+            version: X402_PROTOCOL_VERSION.to_string(),
+            scheme: X402Scheme::VernamStreamV1,
+            network: x402_network_id(fix.network).to_string(),
+            asset_id_hex: X402_NATIVE_VRNM_ASSET_HEX.to_string(),
+            price_units: 400,
+            recipient_bech32m: fix.server_recipient.to_bech32m(fix.network),
+            resource_path: "/mcp/tools/ok1".to_string(),
+            quote_id: [4u8; 16],
+            expires_unix: 2_000_000_000,
+            crypto_suite_id: X402_CRYPTO_SUITE_STREAM_CW_WOTS,
+        };
+        client.pay_402_challenge(&ok_chal_1, 1_900_000_000).unwrap();
+        let over_epoch_chal = X402PaymentRequired {
+            price_units: 250,
+            quote_id: [5u8; 16],
+            ..ok_chal_1.clone()
+        };
+        assert_eq!(
+            client.pay_402_challenge(&over_epoch_chal, 1_900_000_000),
+            Err(X402Error::PerEpochCapExceeded {
+                attempted: 650,
+                max_per_epoch: 600
+            })
+        );
+
+        // Attack E: Cumulative total cap breach in fresh epoch 6 (400 + 400 + 300 = 1100 > 1000).
+        client.set_current_epoch(6);
+        let ok_chal_2 = X402PaymentRequired {
+            price_units: 400,
+            quote_id: [6u8; 16],
+            ..ok_chal_1.clone()
+        };
+        client.pay_402_challenge(&ok_chal_2, 1_900_000_000).unwrap();
+        client.set_current_epoch(7);
+        let over_total_chal = X402PaymentRequired {
+            price_units: 300,
+            quote_id: [7u8; 16],
+            ..ok_chal_1
+        };
+        assert_eq!(
+            client.pay_402_challenge(&over_total_chal, 1_900_000_000),
+            Err(X402Error::TotalBudgetExceeded {
+                attempted: 1_100,
+                max_total_budget: 1_000
+            })
+        );
+        assert_eq!(client.total_spent(), 800);
+    }
+
+    #[test]
+    fn test_replayed_x_payment_quote_and_cross_quote_splice_rejected() {
+        let fix = build_fixture(
+            0x60,
+            20_000,
+            2_000,
+            10_000,
+            CAP_DOMAIN_STREAM_CHANNEL,
+            None,
+        );
+        let ch = open_channel_for_fixture(&fix, 6006, 10_000, 32);
+
+        let mut cfg = X402ServerConfig::new("vernam-replay-test", fix.network, fix.server_recipient);
+        cfg.current_epoch = 5;
+        let server = X402McpServer::new(cfg);
+        server
+            .register_stream_channel(Arc::clone(&ch), fix.cert.clone())
+            .unwrap();
+        let exec_count = Arc::new(AtomicU64::new(0));
+        let exec_ref = Arc::clone(&exec_count);
+        server
+            .register_tool(
+                "secret_compute",
+                "Paid compute",
+                300,
+                Arc::new(move |_| {
+                    let n = exec_ref.fetch_add(1, Ordering::Relaxed) + 1;
+                    Ok(format!("run#{n}"))
+                }),
+            )
+            .unwrap();
+
+        let handle = server.bind_and_spawn("127.0.0.1:0").unwrap();
+        let addr_str = handle.local_addr().to_string();
+
+        let mut client =
+            X402AgentClient::new(fix.network, fix.cert.clone(), fix.agent_seed, fix.agent_tree, 5)
+                .unwrap();
+        client.attach_stream_channel(Arc::clone(&ch)).unwrap();
+
+        let req_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"secret_compute\",\"arguments\":{}}}";
+        let resp_402 = http_exchange(&addr_str, "POST", "/mcp", &[], req_body).unwrap();
+        assert_eq!(resp_402.status, 402);
+        let chal1 = X402PaymentRequired::from_json(&resp_402.body).unwrap();
+
+        let pay1 = client.pay_402_challenge(&chal1, current_unix_secs()).unwrap();
+        // Client refuses to pay the same quote_id twice locally!
+        assert_eq!(
+            client.pay_402_challenge(&chal1, current_unix_secs()),
+            Err(X402Error::QuoteReplayed(chal1.quote_id))
+        );
+
+        let pay1_hdr = pay1.to_header_value();
+        let ok1 = http_exchange(
+            &addr_str,
+            "POST",
+            "/mcp",
+            &[(HEADER_X_PAYMENT, pay1_hdr.as_str())],
+            req_body,
+        )
+        .unwrap();
+        assert_eq!(ok1.status, 200);
+        assert_eq!(exec_count.load(Ordering::Relaxed), 1);
+
+        // Replay exact same X-PAYMENT header over TCP -> MUST be rejected with 402 & zero execution!
+        let replay = http_exchange(
+            &addr_str,
+            "POST",
+            "/mcp",
+            &[(HEADER_X_PAYMENT, pay1_hdr.as_str())],
+            req_body,
+        )
+        .unwrap();
+        assert_eq!(replay.status, 402);
+        assert!(replay.body.contains("QuoteReplayed"));
+        assert_eq!(exec_count.load(Ordering::Relaxed), 1);
+
+        // Cross-quote splice attack: fetch fresh Quote B, submit Quote A's tick under Quote B's ID.
+        let resp_402_b = http_exchange(&addr_str, "POST", "/mcp", &[], req_body).unwrap();
+        let chal2 = X402PaymentRequired::from_json(&resp_402_b.body).unwrap();
+        let mut spliced = pay1.clone();
+        if let X402PaymentHeader::StreamTick(ref mut st) = spliced {
+            st.quote_id = chal2.quote_id;
+        }
+        let splice_hdr = spliced.to_header_value();
+        let splice_resp = http_exchange(
+            &addr_str,
+            "POST",
+            "/mcp",
+            &[(HEADER_X_PAYMENT, splice_hdr.as_str())],
+            req_body,
+        )
+        .unwrap();
+        assert_eq!(splice_resp.status, 402);
+        assert!(splice_resp.body.contains("InvalidQuoteBindingTag"));
+        assert_eq!(exec_count.load(Ordering::Relaxed), 1);
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn test_expired_quote_rejected_on_client_and_server() {
+        let fix = build_fixture(
+            0x70,
+            20_000,
+            2_000,
+            10_000,
+            CAP_DOMAIN_STREAM_CHANNEL,
+            None,
+        );
+        let ch = open_channel_for_fixture(&fix, 7007, 10_000, 32);
+
+        let mut cfg = X402ServerConfig::new("vernam-expiry-test", fix.network, fix.server_recipient);
+        cfg.current_epoch = 5;
+        cfg.quote_ttl_secs = 30;
+        let server = X402McpServer::new(cfg);
+        server.set_clock_override_unix(Some(1_700_000_000));
+        server
+            .register_stream_channel(Arc::clone(&ch), fix.cert.clone())
+            .unwrap();
+        let exec_count = Arc::new(AtomicU64::new(0));
+        let exec_ref = Arc::clone(&exec_count);
+        server
+            .register_tool(
+                "time_sensitive",
+                "Expires in 30s",
+                100,
+                Arc::new(move |_| {
+                    exec_ref.fetch_add(1, Ordering::Relaxed);
+                    Ok("ok".into())
+                }),
+            )
+            .unwrap();
+
+        let handle = server.bind_and_spawn("127.0.0.1:0").unwrap();
+        let addr_str = handle.local_addr().to_string();
+
+        let mut client =
+            X402AgentClient::new(fix.network, fix.cert.clone(), fix.agent_seed, fix.agent_tree, 5)
+                .unwrap();
+        client.attach_stream_channel(Arc::clone(&ch)).unwrap();
+
+        let req_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"time_sensitive\",\"arguments\":{}}}";
+        let resp_402 = http_exchange(&addr_str, "POST", "/mcp", &[], req_body).unwrap();
+        assert_eq!(resp_402.status, 402);
+        let chal = X402PaymentRequired::from_json(&resp_402.body).unwrap();
+        assert_eq!(chal.expires_unix, 1_700_000_030);
+
+        // Client refuses expired quote locally.
+        assert_eq!(
+            client.pay_402_challenge(&chal, 1_700_000_030),
+            Err(X402Error::QuoteExpired {
+                expires_unix: 1_700_000_030,
+                now_unix: 1_700_000_030
+            })
+        );
+
+        // Pay before expiry, then advance server clock past expiry before submitting.
+        let payment = client.pay_402_challenge(&chal, 1_700_000_010).unwrap();
+        server.set_clock_override_unix(Some(1_700_000_031));
+        let pay_hdr = payment.to_header_value();
+        let late = http_exchange(
+            &addr_str,
+            "POST",
+            "/mcp",
+            &[(HEADER_X_PAYMENT, pay_hdr.as_str())],
+            req_body,
+        )
+        .unwrap();
+        assert_eq!(late.status, 402);
+        assert!(late.body.contains("QuoteExpired"));
+        assert_eq!(exec_count.load(Ordering::Relaxed), 0);
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn test_underpayment_rejected_for_stream_and_ots() {
+        let fix = build_fixture(
+            0x80,
+            20_000,
+            2_000,
+            10_000,
+            CAP_DOMAIN_STREAM_CHANNEL | CAP_DOMAIN_EXPRESS,
+            None,
+        );
+        let ch = open_channel_for_fixture(&fix, 8008, 10_000, 32);
+
+        let mut cfg = X402ServerConfig::new("vernam-underpay-test", fix.network, fix.server_recipient);
+        cfg.current_epoch = 5;
+        let server = X402McpServer::new(cfg);
+        server
+            .register_stream_channel(Arc::clone(&ch), fix.cert.clone())
+            .unwrap();
+        let exec_count = Arc::new(AtomicU64::new(0));
+        let exec_ref = Arc::clone(&exec_count);
+        server
+            .register_tool(
+                "expensive_tool",
+                "Costs 500",
+                500,
+                Arc::new(move |_| {
+                    exec_ref.fetch_add(1, Ordering::Relaxed);
+                    Ok("ran".into())
+                }),
+            )
+            .unwrap();
+
+        let handle = server.bind_and_spawn("127.0.0.1:0").unwrap();
+        let addr_str = handle.local_addr().to_string();
+        let req_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"expensive_tool\",\"arguments\":{}}}";
+
+        // 1. Stream underpayment (pays 499 instead of 500 with valid CW-MAC & binding tag).
+        let r402_s = http_exchange(&addr_str, "POST", "/mcp", &[], req_body).unwrap();
+        let chal_s = X402PaymentRequired::from_json(&r402_s.body).unwrap();
+        let (tick, cw_r) = {
+            let mut g = lock_recover(&ch);
+            let t = g.emit_tick(5, 1, 499).unwrap();
+            (t, g.cw_r())
+        };
+        let tag = compute_stream_quote_binding_tag(
+            cw_r,
+            8008,
+            tick.seq,
+            tick.cumulative_paid,
+            tick.cw_tag,
+            &chal_s.quote_id,
+            &fix.cert.cert_id,
+            &X402_NATIVE_VRNM_ASSET_ID,
+            &chal_s.resource_path,
+        );
+        let under_stream = X402PaymentHeader::StreamTick(StreamTickPayment {
+            channel_id: 8008,
+            quote_id: chal_s.quote_id,
+            tick,
+            cert_id: fix.cert.cert_id,
+            epoch: 5,
+            quote_binding_tag: tag,
+        })
+        .to_header_value();
+        let resp_s = http_exchange(
+            &addr_str,
+            "POST",
+            "/mcp",
+            &[(HEADER_X_PAYMENT, under_stream.as_str())],
+            req_body,
+        )
+        .unwrap();
+        assert_eq!(resp_s.status, 402);
+        assert!(resp_s.body.contains("Underpayment"));
+        assert_eq!(exec_count.load(Ordering::Relaxed), 0);
+
+        // 2. Direct WOTS+ SignedTx underpayment (valid signature for 499 < 500).
+        let r402_o = http_exchange(
+            &addr_str,
+            "POST",
+            "/mcp",
+            &[("X-PAYMENT-SCHEME", X402_SCHEME_OTS_V1)],
+            req_body,
+        )
+        .unwrap();
+        let chal_o = X402PaymentRequired::from_json(&r402_o.body).unwrap();
+        let mut utx = UnsignedTx::express(
+            fix.network,
+            fix.agent_tree.address(),
+            fix.server_recipient,
+            499,
+            0,
+            1,
+            0,
+        );
+        utx.payload_hash = compute_ots_quote_payload_hash(
+            &chal_o.quote_id,
+            &X402_NATIVE_VRNM_ASSET_ID,
+            &chal_o.resource_path,
+            fix.network.chain_id(),
+        );
+        let msg = utx.canonical_signing_bytes_for_tier(AuthTier::OtsHash);
+        let sig = fix
+            .agent_tree
+            .sign_leaf_raw(&fix.agent_seed, 0, TxDomain::Express, fix.network.chain_id(), &msg)
+            .unwrap();
+        let under_ots = X402PaymentHeader::DirectOts(DirectOtsPayment {
+            quote_id: chal_o.quote_id,
+            signed_tx: SignedTx {
+                tx: utx,
+                auth: TxAuthProof::OtsHash {
+                    sender_pubkey: fix.agent_tree.public_key(),
+                    sig,
+                },
+            },
+            cert_id: Some(fix.cert.cert_id),
+            capability_cert: None,
+        })
+        .to_header_value();
+        let resp_o = http_exchange(
+            &addr_str,
+            "POST",
+            "/mcp",
+            &[(HEADER_X_PAYMENT, under_ots.as_str())],
+            req_body,
+        )
+        .unwrap();
+        assert_eq!(resp_o.status, 402);
+        assert!(resp_o.body.contains("Underpayment"));
+        assert_eq!(exec_count.load(Ordering::Relaxed), 0);
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn test_detached_payee_stream_channel_zero_shared_memory_over_tcp() {
+        let fix = build_fixture(
+            0x90,
+            20_000,
+            1_000,
+            10_000,
+            CAP_DOMAIN_STREAM_CHANNEL,
+            None,
+        );
+        // Generate pre-shared pads cleanly outside both endpoints so client and server share ZERO Rust memory.
+        let pads_vec: Vec<u128> = (1u128..=32).map(|i| (i * 0x1234_5678_9ABC_DEF1) % PRIME_P).collect();
+        let payer_ch = ItStreamChannel::open_with_pre_shared_pads(
+            9009,
+            fix.cert.header,
+            5,
+            fix.cert.header.session_key_root,
+            *fix.server_recipient.as_bytes(),
+            10_000,
+            5_000,
+            ZeroizeU128Vec::new(pads_vec.clone()),
+        )
+        .unwrap();
+        let detached = DetachedPayeeChannel::new(
+            payer_ch.channel_id,
+            payer_ch.delegation,
+            payer_ch.payer_addr,
+            payer_ch.payee_addr,
+            payer_ch.deposit,
+            payer_ch.payer_hash_anchor,
+            payer_ch.cw_r(),
+            ZeroizeU128Vec::new(pads_vec),
+        )
+        .unwrap();
+
+        let mut cfg = X402ServerConfig::new("vernam-detached", fix.network, fix.server_recipient);
+        cfg.current_epoch = 5;
+        let server = X402McpServer::new(cfg);
+        server
+            .register_detached_stream_channel(detached, fix.cert.clone())
+            .unwrap();
+        server
+            .register_tool(
+                "remote_eval",
+                "Zero shared-memory stream tool",
+                125,
+                Arc::new(|args| Ok(format!("detached-ok:{args}"))),
+            )
+            .unwrap();
+
+        let handle = server.bind_and_spawn("127.0.0.1:0").unwrap();
+        let addr_str = handle.local_addr().to_string();
+
+        let mut client =
+            X402AgentClient::new(fix.network, fix.cert.clone(), fix.agent_seed, fix.agent_tree, 5)
+                .unwrap();
+        client
+            .attach_stream_channel(Arc::new(Mutex::new(payer_ch)))
+            .unwrap();
+
+        for i in 1u64..=10 {
+            let out = client
+                .call_mcp_tool(&addr_str, i, "remote_eval", &format!("{{\"k\":{i}}}"))
+                .unwrap();
+            assert_eq!(out.status, 200);
+            assert!(out.body.contains("detached-ok"));
+            let rec = out.receipt.unwrap();
+            assert!(server.verify_receipt(&rec));
+            assert_eq!(rec.remaining_channel_balance, 10_000 - i * 125);
+        }
+        assert_eq!(server.settlement_stats(), (10, 1_250));
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn test_tampered_cw_mac_and_ots_signature_rejected_over_tcp() {
+        let fix = build_fixture(
+            0xA0,
+            20_000,
+            2_000,
+            10_000,
+            CAP_DOMAIN_STREAM_CHANNEL | CAP_DOMAIN_EXPRESS,
+            None,
+        );
+        let ch = open_channel_for_fixture(&fix, 9101, 10_000, 32);
+
+        let mut cfg = X402ServerConfig::new("vernam-tamper", fix.network, fix.server_recipient);
+        cfg.current_epoch = 5;
+        let server = X402McpServer::new(cfg);
+        server
+            .register_stream_channel(Arc::clone(&ch), fix.cert.clone())
+            .unwrap();
+        let exec_count = Arc::new(AtomicU64::new(0));
+        let exec_ref = Arc::clone(&exec_count);
+        server
+            .register_tool(
+                "guarded",
+                "Strict crypto check",
+                200,
+                Arc::new(move |_| {
+                    exec_ref.fetch_add(1, Ordering::Relaxed);
+                    Ok("ran".into())
+                }),
+            )
+            .unwrap();
+
+        let handle = server.bind_and_spawn("127.0.0.1:0").unwrap();
+        let addr_str = handle.local_addr().to_string();
+        let req_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"guarded\",\"arguments\":{}}}";
+
+        let mut client =
+            X402AgentClient::new(fix.network, fix.cert.clone(), fix.agent_seed, fix.agent_tree, 5)
+                .unwrap();
+        client.attach_stream_channel(Arc::clone(&ch)).unwrap();
+
+        // 1. Flip 1 bit in CW-MAC tag -> MUST fail.
+        let r402 = http_exchange(&addr_str, "POST", "/mcp", &[], req_body).unwrap();
+        let chal = X402PaymentRequired::from_json(&r402.body).unwrap();
+        let mut pay = client.pay_402_challenge(&chal, current_unix_secs()).unwrap();
+        if let X402PaymentHeader::StreamTick(ref mut st) = pay {
+            st.tick.cw_tag ^= 1;
+        }
+        let bad_hdr = pay.to_header_value();
+        let resp = http_exchange(
+            &addr_str,
+            "POST",
+            "/mcp",
+            &[(HEADER_X_PAYMENT, bad_hdr.as_str())],
+            req_body,
+        )
+        .unwrap();
+        assert_eq!(resp.status, 402);
+        assert_eq!(exec_count.load(Ordering::Relaxed), 0);
+
+        // 2. Flip 1 bit in DirectOts WOTS+ signature -> MUST fail.
+        let r402_o = http_exchange(
+            &addr_str,
+            "POST",
+            "/mcp",
+            &[("X-PAYMENT-SCHEME", X402_SCHEME_OTS_V1)],
+            req_body,
+        )
+        .unwrap();
+        let chal_o = X402PaymentRequired::from_json(&r402_o.body).unwrap();
+        let mut pay_o = client.pay_402_challenge(&chal_o, current_unix_secs()).unwrap();
+        if let X402PaymentHeader::DirectOts(ref mut d) = pay_o
+            && let TxAuthProof::OtsHash { ref mut sig, .. } = d.signed_tx.auth
+        {
+            sig.wots_sig[0][0] ^= 0x01;
+        }
+        let bad_ots_hdr = pay_o.to_header_value();
+        let resp_o = http_exchange(
+            &addr_str,
+            "POST",
+            "/mcp",
+            &[(HEADER_X_PAYMENT, bad_ots_hdr.as_str())],
+            req_body,
+        )
+        .unwrap();
+        assert_eq!(resp_o.status, 402);
+        assert_eq!(exec_count.load(Ordering::Relaxed), 0);
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn test_malformed_http_and_json_dos_resilience() {
+        let fix = build_fixture(0xB0, 10_000, 1_000, 5_000, CAP_DOMAIN_STREAM_CHANNEL, None);
+        let cfg = X402ServerConfig::new("vernam-dos-test", fix.network, fix.server_recipient);
+        let server = X402McpServer::new(cfg);
+        server
+            .register_resource("echo", "Free echo", 0, Arc::new(|b| Ok(b.to_string())))
+            .unwrap();
+
+        let handle = server.bind_and_spawn("127.0.0.1:0").unwrap();
+        let addr = handle.local_addr();
+
+        // 1. Oversized Content-Length -> 413 Payload Too Large
+        let r1 = raw_tcp_send(
+            addr,
+            b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 999999999\r\n\r\n",
+        );
+        assert!(r1.starts_with("HTTP/1.1 413"));
+
+        // 2. Transfer-Encoding request smuggling -> 400 Bad Request
+        let r2 = raw_tcp_send(
+            addr,
+            b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        );
+        assert!(r2.starts_with("HTTP/1.1 400"));
+
+        // 3. Duplicate Host header -> 400 Bad Request
+        let r3 = raw_tcp_send(
+            addr,
+            b"GET /x402/catalog HTTP/1.1\r\nHost: 127.0.0.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert!(r3.starts_with("HTTP/1.1 400"));
+
+        // 4. Missing Host header on HTTP/1.1 -> 400 Bad Request
+        let r4 = raw_tcp_send(addr, b"GET /x402/catalog HTTP/1.1\r\n\r\n");
+        assert!(r4.starts_with("HTTP/1.1 400"));
+
+        // 5. DNS-rebinding Host header -> 403 Forbidden
+        let r5 = raw_tcp_send(
+            addr,
+            b"GET /x402/catalog HTTP/1.1\r\nHost: evil.attacker.example\r\n\r\n",
+        );
+        assert!(r5.starts_with("HTTP/1.1 403"));
+
+        // 6. RFC 9112 space before ':' in header name -> 400 Bad Request
+        let r6 = raw_tcp_send(
+            addr,
+            b"GET /x402/catalog HTTP/1.1\r\nHost: 127.0.0.1\r\nBad : val\r\n\r\n",
+        );
+        assert!(r6.starts_with("HTTP/1.1 400"));
+
+        // 7. Path traversal -> 400 Bad Request
+        let r7 = raw_tcp_send(
+            addr,
+            b"POST /x402/resource/../../etc/passwd HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n{}",
+        );
+        assert!(r7.starts_with("HTTP/1.1 400"));
+
+        // 8. Deeply nested JSON DoS (depth > MAX_X402_JSON_DEPTH) -> 400 Bad Request
+        let deep = format!("{}{}", "[".repeat(48), "]".repeat(48));
+        let req_deep = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n{deep}",
+            deep.len()
+        );
+        let r8 = raw_tcp_send(addr, req_deep.as_bytes());
+        assert!(r8.starts_with("HTTP/1.1 400"));
+
+        // 9. Garbage non-UTF-8 bytes -> 400 Bad Request, zero panic
+        let r9 = raw_tcp_send(
+            addr,
+            b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 4\r\n\r\n\xff\xfe\xfd\xfc",
+        );
+        assert!(r9.starts_with("HTTP/1.1 400"));
+
+        // 10. Server remains healthy immediately after DoS barrage
+        let ok = http_exchange(&addr.to_string(), "GET", "/x402/catalog", &[], "").unwrap();
+        assert_eq!(ok.status, 200);
+        assert!(ok.body.contains("\"protocol\":\"x402-v2\""));
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn test_server_independently_rejects_over_cap_bypass_from_compromised_client() {
+        let fix = build_fixture(
+            0xC0,
+            1_000, // total cap = 1000
+            300,   // per-tx cap = 300
+            1_000,
+            CAP_DOMAIN_STREAM_CHANNEL,
+            None,
+        );
+        let ch = open_channel_for_fixture(&fix, 9202, 1_000, 32);
+
+        let mut cfg = X402ServerConfig::new("vernam-server-cap", fix.network, fix.server_recipient);
+        cfg.current_epoch = 5;
+        let server = X402McpServer::new(cfg);
+        server
+            .register_stream_channel(Arc::clone(&ch), fix.cert.clone())
+            .unwrap();
+        let exec_count = Arc::new(AtomicU64::new(0));
+        let exec_ref = Arc::clone(&exec_count);
+        server
+            .register_tool(
+                "high_cost",
+                "Costs 350 > agent max_per_tx 300",
+                350,
+                Arc::new(move |_| {
+                    exec_ref.fetch_add(1, Ordering::Relaxed);
+                    Ok("should-never-run".into())
+                }),
+            )
+            .unwrap();
+
+        let handle = server.bind_and_spawn("127.0.0.1:0").unwrap();
+        let addr_str = handle.local_addr().to_string();
+        let req_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"high_cost\",\"arguments\":{}}}";
+
+        // Even if a compromised host bypasses X402AgentClient and emits a valid 350-unit tick
+        // directly from ItStreamChannel, X402McpServer independently enforces cert.max_per_tx!
+        let r402 = http_exchange(&addr_str, "POST", "/mcp", &[], req_body).unwrap();
+        let chal = X402PaymentRequired::from_json(&r402.body).unwrap();
+        let (tick, cw_r) = {
+            let mut g = lock_recover(&ch);
+            let t = g.emit_tick(5, 1, 350).unwrap();
+            (t, g.cw_r())
+        };
+        let tag = compute_stream_quote_binding_tag(
+            cw_r,
+            9202,
+            tick.seq,
+            tick.cumulative_paid,
+            tick.cw_tag,
+            &chal.quote_id,
+            &fix.cert.cert_id,
+            &X402_NATIVE_VRNM_ASSET_ID,
+            &chal.resource_path,
+        );
+        let hdr = X402PaymentHeader::StreamTick(StreamTickPayment {
+            channel_id: 9202,
+            quote_id: chal.quote_id,
+            tick,
+            cert_id: fix.cert.cert_id,
+            epoch: 5,
+            quote_binding_tag: tag,
+        })
+        .to_header_value();
+
+        let resp = http_exchange(
+            &addr_str,
+            "POST",
+            "/mcp",
+            &[(HEADER_X_PAYMENT, hdr.as_str())],
+            req_body,
+        )
+        .unwrap();
+        assert_eq!(resp.status, 402);
+        assert!(resp.body.contains("PerTxCapExceeded"));
+        assert_eq!(exec_count.load(Ordering::Relaxed), 0);
+
+        handle.shutdown();
+    }
+}
