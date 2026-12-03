@@ -63,6 +63,13 @@ validate_config() {
     if [[ ! "${VRNM_USER}" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then
         err "Invalid VRNM_USER='${VRNM_USER}': must be a valid POSIX system username."
     fi
+    # L-03: Validate VRNM_REPO_URL (https:// allowlist) and VRNM_BRANCH before any git invocation.
+    if [[ ! "${VRNM_REPO_URL}" =~ ^https://[A-Za-z0-9._:/-]+$ ]] || [[ "${VRNM_REPO_URL}" == *".."* ]]; then
+        err "Invalid VRNM_REPO_URL='${VRNM_REPO_URL}': must be an https:// URL without '..' or metacharacters."
+    fi
+    if [[ ! "${VRNM_BRANCH}" =~ ^[A-Za-z0-9._/-]+$ ]] || [[ "${VRNM_BRANCH}" == -* ]] || [[ "${VRNM_BRANCH}" == *".."* ]]; then
+        err "Invalid VRNM_BRANCH='${VRNM_BRANCH}': must match ^[A-Za-z0-9._/-]+$ and not start with '-' or contain '..'."
+    fi
     # M-29: Strictly validate VRNM_SRC_DIR, VRNM_DATA_DIR, and VRNM_VALIDATOR_KEYS before any chown/mkdir!
     validate_abs_safe_dir "VRNM_SRC_DIR" "${VRNM_SRC_DIR}"
     validate_abs_safe_dir "VRNM_DATA_DIR" "${VRNM_DATA_DIR}"
@@ -180,8 +187,8 @@ resolve_source_dir() {
         if [[ "${EUID}" -ne 0 ]]; then
             run_root chown -R --no-dereference "$(id -u):$(id -g)" "${VRNM_SRC_DIR}"
         fi
-        git -C "${VRNM_SRC_DIR}" fetch --depth 1 origin "${VRNM_BRANCH}"
-        git -C "${VRNM_SRC_DIR}" checkout -B "${VRNM_BRANCH}" "origin/${VRNM_BRANCH}"
+        git -C "${VRNM_SRC_DIR}" fetch --depth 1 -- origin "${VRNM_BRANCH}"
+        git -C "${VRNM_SRC_DIR}" checkout -B "${VRNM_BRANCH}" "origin/${VRNM_BRANCH}" --
     else
         log "Cloning ${VRNM_REPO_URL} (branch: ${VRNM_BRANCH}) into ${VRNM_SRC_DIR}..."
         run_root mkdir -p "${VRNM_SRC_DIR}"
@@ -191,7 +198,7 @@ resolve_source_dir() {
         if [[ "${EUID}" -ne 0 ]]; then
             run_root chown --no-dereference "$(id -u):$(id -g)" "${VRNM_SRC_DIR}"
         fi
-        git clone --depth 1 --branch "${VRNM_BRANCH}" "${VRNM_REPO_URL}" "${VRNM_SRC_DIR}"
+        git clone --depth 1 --branch "${VRNM_BRANCH}" -- "${VRNM_REPO_URL}" "${VRNM_SRC_DIR}"
     fi
 
     if [[ -f "${VRNM_SRC_DIR}/Cargo.toml" ]]; then

@@ -28,7 +28,7 @@ sudo bash deploy/vps-setup.sh
 What `vps-setup.sh` does (idempotently):
 1. Installs `build-essential`, `curl`, and `git` if missing.
 2. Verifies an existing Rust >= 1.85 toolchain (refuses unverified remote `curl|sh` installers).
-3. Compiles `cargo build --release --offline` and installs `/usr/local/bin/vrnm` (plus `/usr/local/bin/vernam-rs`).
+3. Compiles `cargo build --release --offline --no-default-features --features mainnet,simd` and installs `/usr/local/bin/vrnm` (plus `/usr/local/bin/vernam-rs`).
 4. Creates a dedicated non-login system user `vernam` and `/var/lib/vernam` (`0700`).
 5. Verifies `/etc/vernam/validators.json` exists and installs the hardened `vernam-testnet.service` (`ProtectSystem=strict`, `ReadWritePaths=${VRNM_DATA_DIR}`, `NoNewPrivileges=true`, `PrivateTmp=true`, `ProtectHome=true`, `UMask=0077`) bound to `127.0.0.1:8080` by default.
 6. Keeps plaintext `8080/tcp` closed on UFW by default, verifies `http://127.0.0.1:8080/health`, and prints next steps to front port `8080` with HTTPS (Caddy).
@@ -96,7 +96,7 @@ docker compose -f deploy/docker-compose.yml up -d --build
 
 ## Connecting Your Local `vrnm` CLI Wallet Over HTTPS
 
-Install `vrnm` locally (`cargo build --release --offline` -> `target/release/vernam-rs`, or symlink to `vrnm`), generate an air-gapped OTS/Hybrid wallet, and connect over HTTPS (or an SSH/TLS tunnel to `127.0.0.1:8080`):
+Install `vrnm` locally (`cargo build --release --offline --no-default-features --features mainnet,simd` -> `target/release/vernam-rs`, or symlink to `vrnm`), generate an air-gapped OTS/Hybrid wallet, and connect over HTTPS (or an SSH/TLS tunnel to `127.0.0.1:8080`):
 
 ```bash
 export VRNM_NODE="https://testnet.yourdomain.com"
