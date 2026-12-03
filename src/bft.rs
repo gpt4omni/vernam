@@ -1313,6 +1313,12 @@ struct RoundState {
     prepare_qc_voter_hdr: BTreeMap<u32, Digest32>,
     commit_votes: BTreeMap<[u8; 16], BTreeSet<u32>>,
     commit_voter_tag: BTreeMap<u32, [u8; 16]>,
+    /// Verified transferable `VotePhase::Commit` signatures collected per authenticated
+    /// `BlockHeader::header_hash()` so `try_finalize_commit` ALWAYS emits a non-repudiable
+    /// Commit QC (`BlockCertificate::qc = Some(...)`) enabling single-peer catch-up (`R15-HIGH-07`).
+    commit_qc_sigs: BTreeMap<Digest32, BTreeMap<u32, crate::safety_finality::ValidatorVoteSig>>,
+    /// Per-voter authenticated `header_hash` already accepted in `commit_qc_sigs` (`R15-HIGH-07`).
+    commit_qc_voter_hdr: BTreeMap<u32, Digest32>,
     prepared_tag: Option<[u8; 16]>,
     /// Highest `target_view` for which this validator has already broadcast a `ViewChange` vote at
     /// the current height; freezes `leader_propose`, `on_pre_prepare_inner`, and `try_enter_commit`
@@ -1345,6 +1351,8 @@ impl RoundState {
         self.prepare_qc_voter_hdr.clear();
         self.commit_votes.clear();
         self.commit_voter_tag.clear();
+        self.commit_qc_sigs.clear();
+        self.commit_qc_voter_hdr.clear();
         self.prepared_tag = None;
         self.view_change_votes.clear();
         self.certified_view_change_locks.clear();
@@ -1360,6 +1368,8 @@ impl RoundState {
         self.prepare_qc_voter_hdr.clear();
         self.commit_votes.clear();
         self.commit_voter_tag.clear();
+        self.commit_qc_sigs.clear();
+        self.commit_qc_voter_hdr.clear();
         self.prepared_tag = None;
         self.view_change_votes.retain(|&v, _| v > active_view);
         self.certified_view_change_locks
@@ -2011,29 +2021,50 @@ impl BftValidator {
             });
         }
 
+        // R15-HIGH-06: Require a genuine transferable non-repudiable `VotePhase::Prepare` QC
+        // (`>= 2f + 1` verified WOTS+ signatures keyed by `prep_hdr.header_hash()`) BEFORE setting
+        // `locked_*` or emitting `Commit` votes! This eliminates un-transferable pairwise locks
+        // that allowed `f = 1` Byzantine validator to permanently deadlock consensus liveness.
+        let prep_hdr = Self::build_prepare_qc_header(block);
+        let prep_hash = prep_hdr.header_hash();
+        let prep_qc_count = self
+            .round
+            .prepare_qc_sigs
+            .get(&prep_hash)
+            .map(BTreeMap::len)
+            .unwrap_or(0);
+        if prep_qc_count < self.config.quorum() {
+            return Err(BftError::QuorumNotReached {
+                phase: "PrepareQC",
+                height,
+                view,
+                max_votes: prep_qc_count,
+                quorum: self.config.quorum(),
+            });
+        }
+        let prep_qc = QuorumCertificate {
+            height: prep_hdr.height,
+            view: prep_hdr.view,
+            header_hash: prep_hash,
+            phase: VotePhase::Prepare,
+            signatures: self
+                .round
+                .prepare_qc_sigs
+                .get(&prep_hash)
+                .expect("checked quorum above")
+                .values()
+                .cloned()
+                .collect(),
+        };
+
+        let content_digest = block.content_digest();
         self.round.prepared_tag = Some(tag);
-        // Lock on this prepared block so safety is preserved across any subsequent ViewChange.
+        // Lock on this prepared block WITH its mandatory transferable Prepare QC so safety AND
+        // liveness are preserved across any subsequent ViewChange.
         self.locked_view = Some(view);
         self.locked_block_tag = Some(tag);
-        if let Some(ref prop) = self.round.proposed_block {
-            self.locked_content_digest = Some(prop.content_digest());
-            // MED-03 & H-11: Assemble transferable Prepare QC strictly from signatures keyed by
-            // `prep_hdr.header_hash()` so every collected signature matches `prep_hdr`!
-            let prep_hdr = Self::build_prepare_qc_header(prop);
-            let prep_hash = prep_hdr.header_hash();
-            if let Some(sig_map) = self.round.prepare_qc_sigs.get(&prep_hash)
-                && sig_map.len() >= self.config.quorum()
-            {
-                let prep_qc = QuorumCertificate {
-                    height: prep_hdr.height,
-                    view: prep_hdr.view,
-                    header_hash: prep_hash,
-                    phase: VotePhase::Prepare,
-                    signatures: sig_map.values().cloned().collect(),
-                };
-                self.locked_prepare_qc = Some((prep_hdr, prep_qc));
-            }
-        }
+        self.locked_content_digest = Some(content_digest);
+        self.locked_prepare_qc = Some((prep_hdr, prep_qc));
         self.round
             .commit_votes
             .entry(tag)
@@ -2053,6 +2084,74 @@ impl BftValidator {
             locked_content_digest: None,
         };
         self.broadcast_vote(online_peers, &commit_vote)
+    }
+
+    /// Sign a transferable `VotePhase::Commit` vote for `block` using `key` (`R15-HIGH-07`).
+    pub fn sign_commit_qc_vote(
+        block: &TxBatchBlock,
+        key: &crate::safety_finality::HashOtsValidatorKey,
+    ) -> Result<crate::safety_finality::ValidatorVoteSig, BftError> {
+        let hdr = Self::build_prepare_qc_header(block);
+        let msg = hdr.vote_sign_bytes(VotePhase::Commit);
+        key.try_sign_message(&msg)
+            .map_err(|_| BftError::InvalidEncoding("Commit QC OTS signing key exhausted"))
+    }
+
+    /// Verify and record a peer's transferable `VotePhase::Commit` WOTS+ signature for `block` so
+    /// [`Self::try_finalize_commit`] assembles a non-repudiable Commit `QuorumCertificate`
+    /// enabling single-peer catch-up under asymmetric finalization (`R15-HIGH-07`).
+    pub fn on_commit_qc_signature(
+        &mut self,
+        block: &TxBatchBlock,
+        sig: crate::safety_finality::ValidatorVoteSig,
+        verifier: &dyn crate::safety_finality::ConsensusAuthVerifier,
+    ) -> Result<(), BftError> {
+        if !self.online {
+            return Err(BftError::ValidatorOffline(self.id));
+        }
+        if block.height != self.next_height() || block.view != self.current_view {
+            return Err(BftError::InvalidEncoding(
+                "Commit QC signature height/view mismatch",
+            ));
+        }
+        if !ct_eq_16(&block.prev_tag, &self.ledger.tip_tag) {
+            return Err(BftError::InvalidEncoding(
+                "Commit QC signature prev_tag does not match local tip_tag",
+            ));
+        }
+        let expected_leader = self.config.leader_for(block.height, block.view);
+        if block.leader_id != expected_leader {
+            return Err(BftError::WrongLeader {
+                expected: expected_leader,
+                got: block.leader_id,
+            });
+        }
+        let voter_u32 = u32::try_from(sig.validator_id)
+            .map_err(|_| BftError::UnknownValidator(u32::MAX))?;
+        if (voter_u32 as usize) >= self.config.num_validators {
+            return Err(BftError::UnknownValidator(voter_u32));
+        }
+        let hdr = Self::build_prepare_qc_header(block);
+        let hdr_hash = hdr.header_hash();
+        let msg = hdr.vote_sign_bytes(VotePhase::Commit);
+        if !verifier.verify_validator_vote_non_repudiable(sig.validator_id, &msg, &sig) {
+            return Err(BftError::InvalidMac);
+        }
+        if let Some(&prev_hdr) = self.round.commit_qc_voter_hdr.get(&voter_u32) {
+            if prev_hdr != hdr_hash {
+                return Err(BftError::InvalidEncoding(
+                    "equivocating Commit QC signature for same (height, view)",
+                ));
+            }
+            return Ok(());
+        }
+        self.round.commit_qc_voter_hdr.insert(voter_u32, hdr_hash);
+        self.round
+            .commit_qc_sigs
+            .entry(hdr_hash)
+            .or_default()
+            .insert(voter_u32, sig);
+        Ok(())
     }
 
     /// **Phase 2 (Commit):** Ingest an inbound OTP+CW authenticated `Commit` frame, rejecting
@@ -2167,6 +2266,42 @@ impl BftValidator {
             return Err(BftError::ConflictingPrePrepare { height, view });
         }
 
+        // R15-HIGH-07: Assemble a mandatory transferable non-repudiable `VotePhase::Commit` QC
+        // BEFORE finalizing and advancing `next_height()` so asymmetric finalization by 1 honest
+        // validator can ALWAYS catch up all remaining honest validators in a single hop!
+        let commit_hdr = Self::build_prepare_qc_header(&block);
+        let commit_hash = commit_hdr.header_hash();
+        let commit_qc_count = self
+            .round
+            .commit_qc_sigs
+            .get(&commit_hash)
+            .map(BTreeMap::len)
+            .unwrap_or(0);
+        if commit_qc_count < self.config.quorum() {
+            self.round.proposed_block = Some(block);
+            return Err(BftError::QuorumNotReached {
+                phase: "CommitQC",
+                height,
+                view,
+                max_votes: commit_qc_count,
+                quorum: self.config.quorum(),
+            });
+        }
+        let commit_qc = QuorumCertificate {
+            height: commit_hdr.height,
+            view: commit_hdr.view,
+            header_hash: commit_hash,
+            phase: VotePhase::Commit,
+            signatures: self
+                .round
+                .commit_qc_sigs
+                .get(&commit_hash)
+                .expect("checked CommitQC quorum above")
+                .values()
+                .cloned()
+                .collect(),
+        };
+
         if let Err(err) = self.ledger.apply_committed_block(&block) {
             self.round.proposed_block = Some(block);
             return Err(err);
@@ -2180,7 +2315,7 @@ impl BftValidator {
             prev_tag: block.prev_tag,
             tx_count: block.txs.len() as u32,
             commit_voters: voters,
-            qc: None,
+            qc: Some(commit_qc),
         };
         self.committed_blocks.insert(block.height, block);
         self.certificates.insert(cert.height, cert.clone());
@@ -2193,6 +2328,108 @@ impl BftValidator {
         self.round.highest_vc_sent_view = None;
         self.round.clear();
 
+        Ok(cert)
+    }
+
+    /// Catch up this validator by a single height using a transferable non-repudiable
+    /// `VotePhase::Commit` [`QuorumCertificate`] and matching [`TxBatchBlock`] from ANY single
+    /// honest peer (`R15-HIGH-07`), eliminating asymmetric-finalization liveness deadlocks!
+    pub fn catch_up_block_with_commit_qc(
+        &mut self,
+        block: TxBatchBlock,
+        commit_qc: QuorumCertificate,
+        verifier: &dyn crate::safety_finality::ConsensusAuthVerifier,
+    ) -> Result<BlockCertificate, BftError> {
+        let expected_h = self.next_height();
+        if block.height != expected_h {
+            return Err(BftError::ChainLinkMismatch {
+                expected_height: expected_h,
+                got_height: block.height,
+            });
+        }
+        if !ct_eq_16(&block.prev_tag, &self.ledger.tip_tag) {
+            return Err(BftError::InvalidEncoding(
+                "Commit QC catch-up block prev_tag disagrees with local tip_tag",
+            ));
+        }
+        let expected_leader = self.config.leader_for(block.height, block.view);
+        if block.leader_id != expected_leader {
+            return Err(BftError::WrongLeader {
+                expected: expected_leader,
+                got: block.leader_id,
+            });
+        }
+        if commit_qc.phase != VotePhase::Commit
+            || commit_qc.height != block.height
+            || commit_qc.view != block.view
+        {
+            return Err(BftError::InvalidEncoding(
+                "Commit QC phase/height/view disagrees with catch-up block",
+            ));
+        }
+        let commit_hdr = Self::build_prepare_qc_header(&block);
+        let commit_hash = commit_hdr.header_hash();
+        if commit_qc.header_hash != commit_hash {
+            return Err(BftError::InvalidEncoding(
+                "Commit QC header_hash disagrees with catch-up block content digest",
+            ));
+        }
+        let committee: BTreeSet<u64> = (0..self.config.num_validators as u64).collect();
+        let empty_slashed = BTreeSet::new();
+        commit_qc
+            .verify(
+                &commit_hdr,
+                self.config.quorum(),
+                Some(&committee),
+                &empty_slashed,
+                verifier,
+            )
+            .map_err(|_| BftError::InvalidMac)?;
+
+        // Verify local seal if still unconsumed (preserving single-use seal check when available).
+        let already_verified = self
+            .verified_seals
+            .get(&(block.height, block.view))
+            .is_some_and(|cached_tag| ct_eq_16(cached_tag, &block.block_tag));
+        if !already_verified && self.seal_deck.contains(block.height, block.view) {
+            if !self
+                .seal_deck
+                .verify_and_consume_block_seal(block.height, block.view, &block)?
+            {
+                return Err(BftError::InvalidBlockSeal {
+                    height: block.height,
+                    view: block.view,
+                });
+            }
+        }
+
+        self.ledger.apply_committed_block(&block)?;
+        let commit_voters: Vec<u32> = commit_qc
+            .signatures
+            .iter()
+            .filter_map(|s| u32::try_from(s.validator_id).ok())
+            .collect();
+        let cert = BlockCertificate {
+            height: block.height,
+            view: block.view,
+            leader_id: block.leader_id,
+            block_tag: block.block_tag,
+            prev_tag: block.prev_tag,
+            tx_count: block.txs.len() as u32,
+            commit_voters,
+            qc: Some(commit_qc),
+        };
+        let h = block.height;
+        self.committed_blocks.insert(h, block);
+        self.certificates.insert(h, cert.clone());
+        self.verified_seals.retain(|&(sh, _), _| sh > h);
+        self.current_view = 0;
+        self.locked_view = None;
+        self.locked_block_tag = None;
+        self.locked_content_digest = None;
+        self.locked_prepare_qc = None;
+        self.round.highest_vc_sent_view = None;
+        self.round.clear();
         Ok(cert)
     }
 
@@ -2724,6 +2961,111 @@ pub fn sync_validator_from_quorum(
     Ok(synced)
 }
 
+/// Catch up a validator (`target_id`) using transferable non-repudiable `VotePhase::Commit`
+/// [`QuorumCertificate`]s from ANY single online honest peer (`R15-HIGH-07`), with automatic
+/// fallback to the `>= 2f + 1` pairwise OTP+CW `SyncCert` quorum path when a peer's historical
+/// Commit QC predates a consensus key rotation.
+///
+/// Crucially, this eliminates asymmetric-finalization liveness deadlocks where a Byzantine
+/// validator delivers Commit votes to only 1 honest validator and goes silent: the other `2f`
+/// honest validators verify the single honest peer's transferable Commit QC and catch up
+/// immediately without needing `2f + 1` peers to already be at height `h`.
+pub fn sync_validator_from_quorum_with_verifier(
+    target_id: u32,
+    validators: &mut [BftValidator],
+    verifier: &dyn crate::safety_finality::ConsensusAuthVerifier,
+) -> Result<usize, BftError> {
+    let idx = target_id as usize;
+    if idx >= validators.len() {
+        return Err(BftError::UnknownValidator(target_id));
+    }
+
+    let config = validators[idx].config;
+    let required_body_matches = config.max_faults() + 1;
+
+    // H-20: Bring validator online WITHOUT wiping BFT lock state!
+    validators[idx].online = true;
+
+    let mut synced = 0usize;
+
+    // Phase A (R15-HIGH-07): Catch up as many consecutive heights as possible from ANY single
+    // online peer carrying a cryptographically verified transferable `VotePhase::Commit` QC.
+    loop {
+        let h = validators[idx].next_height();
+        let candidates: Vec<(u32, TxBatchBlock, QuorumCertificate)> = validators
+            .iter()
+            .filter(|p| p.id != target_id && p.online)
+            .filter_map(|p| {
+                let blk = p.committed_blocks.get(&h)?;
+                let cert = p.certificates.get(&h)?;
+                let qc = cert.qc.as_ref()?;
+                if qc.phase == VotePhase::Commit {
+                    Some((p.id, blk.clone(), qc.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        let mut advanced_with_peer: Option<u32> = None;
+        for (peer_id, blk, qc) in candidates {
+            if validators[idx]
+                .catch_up_block_with_commit_qc(blk, qc, verifier)
+                .is_ok()
+            {
+                advanced_with_peer = Some(peer_id);
+                break;
+            }
+        }
+
+        let Some(qc_peer_id) = advanced_with_peer else {
+            break;
+        };
+
+        // Synchronize `account_pubkeys`: prefer `>= f + 1` peer agreement across online peers at
+        // height `>= h`, and if only `1..=f` peers hold height `h` (asymmetric single-honest-peer
+        // finalization), only populate missing local pubkeys from the verified QC peer without
+        // ever overwriting an existing local binding.
+        let peers_at_h: Vec<u32> = validators
+            .iter()
+            .filter(|p| p.id != target_id && p.online && p.ledger.height >= h)
+            .map(|p| p.id)
+            .collect();
+        if peers_at_h.len() >= required_body_matches {
+            let mut pk_tallies: BTreeMap<(u32, Vec<u8>), usize> = BTreeMap::new();
+            for &pid in &peers_at_h {
+                for (&acct_id, pk) in &validators[pid as usize].ledger.account_pubkeys {
+                    *pk_tallies.entry((acct_id, pk.clone())).or_insert(0) += 1;
+                }
+            }
+            for ((acct_id, pk), cnt) in pk_tallies {
+                if cnt >= required_body_matches {
+                    validators[idx].ledger.register_account_pubkey(acct_id, pk);
+                }
+            }
+        } else {
+            let peer_pks: Vec<(u32, Vec<u8>)> = validators[qc_peer_id as usize]
+                .ledger
+                .account_pubkeys
+                .iter()
+                .map(|(&acct_id, pk)| (acct_id, pk.clone()))
+                .collect();
+            for (acct_id, pk) in peer_pks {
+                if validators[idx].ledger.account_pubkey(acct_id).is_none() {
+                    validators[idx].ledger.register_account_pubkey(acct_id, pk);
+                }
+            }
+        }
+
+        synced += 1;
+    }
+
+    // Phase B: Fall back to pairwise `>= 2f + 1` `SyncCert` quorum sync for any remaining heights
+    // (for example after long offline periods spanning a consensus WOTS+ key rotation).
+    let fallback_synced = sync_validator_from_quorum(target_id, validators)?;
+    Ok(synced.saturating_add(fallback_synced))
+}
+
 // ============================================================================
 // 6. BFT Cluster Orchestrator (In-Process Multi-Validator Network)
 // ============================================================================
@@ -3124,22 +3466,34 @@ impl BftCluster {
             }
         }
 
-        // Validators reaching 2f + 1 Prepares emit pairwise Commit frames and attach a transferable
-        // Prepare QC so locks survive view changes even with a single locked survivor (H-25).
+        // Phase 1b (R15-HIGH-06): Sign and exchange non-repudiable WOTS+ Prepare QC votes BEFORE
+        // entering Commit so every validator atomically verifies and stores `locked_prepare_qc`
+        // inside `try_enter_commit`.
+        let mut prepare_qc_votes = Vec::with_capacity(online.len());
+        for &id in &online {
+            let sig = BftValidator::sign_prepare_qc_vote(&block, &self.consensus_keys[id as usize])
+                .map_err(|_| BftError::InvalidMac)?;
+            prepare_qc_votes.push(sig);
+        }
+        for &id in &online {
+            for sig in &prepare_qc_votes {
+                match self.validators[id as usize].on_prepare_qc_signature(
+                    &block,
+                    sig.clone(),
+                    &self.consensus_auth,
+                ) {
+                    Ok(()) | Err(BftError::InvalidMac | BftError::InvalidEncoding(_)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+
+        // Validators reaching >= 2f + 1 Prepares AND >= 2f + 1 verified Prepare QC votes lock
+        // atomically with `locked_prepare_qc = Some(...)` and emit pairwise Commit frames.
         let mut commit_frames = Vec::new();
-        let mut prepared_voters = Vec::with_capacity(online.len());
         for &id in &online {
             let frames = self.validators[id as usize].try_enter_commit(&online)?;
-            prepared_voters.push(id);
             commit_frames.extend(frames);
-        }
-        if let Some((prep_hdr, prep_qc)) =
-            self.build_transferable_prepare_qc(&block, &prepared_voters)
-        {
-            for &id in &prepared_voters {
-                self.validators[id as usize]
-                    .attach_locked_prepare_qc(prep_hdr.clone(), prep_qc.clone());
-            }
         }
 
         // Phase 2: Deliver all Commit frames over pairwise OTP+CW links (tolerate Byzantine frames).
@@ -3150,6 +3504,27 @@ impl BftCluster {
             match v.on_commit_frame(frame) {
                 Ok(()) | Err(BftError::InvalidMac | BftError::InvalidEncoding(_)) => {}
                 Err(e) => return Err(e),
+            }
+        }
+
+        // Phase 2b (R15-HIGH-07): Sign and exchange non-repudiable WOTS+ Commit QC votes so
+        // `try_finalize_commit` ALWAYS emits a transferable `cert.qc = Some(commit_qc)`.
+        let mut commit_qc_votes = Vec::with_capacity(online.len());
+        for &id in &online {
+            let sig = BftValidator::sign_commit_qc_vote(&block, &self.consensus_keys[id as usize])
+                .map_err(|_| BftError::InvalidMac)?;
+            commit_qc_votes.push(sig);
+        }
+        for &id in &online {
+            for sig in &commit_qc_votes {
+                match self.validators[id as usize].on_commit_qc_signature(
+                    &block,
+                    sig.clone(),
+                    &self.consensus_auth,
+                ) {
+                    Ok(()) | Err(BftError::InvalidMac | BftError::InvalidEncoding(_)) => {}
+                    Err(e) => return Err(e),
+                }
             }
         }
 
@@ -3246,22 +3621,33 @@ impl BftCluster {
             }
         }
 
-        // Phase 2: Each online validator confirms >= 2f+1 Prepares, attaches a transferable
-        // Prepare QC (H-25), and broadcasts Commit frames.
+        // Phase 1b (R15-HIGH-06): Sign and deliver transferable WOTS+ Prepare QC votes BEFORE
+        // entering Commit so every validator atomically locks with a transferable Prepare QC.
+        let mut prepare_qc_votes = Vec::with_capacity(online.len());
+        for &id in &online {
+            let sig = BftValidator::sign_prepare_qc_vote(&block, &self.consensus_keys[id as usize])
+                .map_err(|_| BftError::InvalidMac)?;
+            prepare_qc_votes.push(sig);
+        }
+        for &id in &online {
+            for sig in &prepare_qc_votes {
+                match self.validators[id as usize].on_prepare_qc_signature(
+                    &block,
+                    sig.clone(),
+                    &self.consensus_auth,
+                ) {
+                    Ok(()) | Err(BftError::InvalidMac | BftError::InvalidEncoding(_)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+
+        // Phase 2: Each online validator confirms >= 2f+1 Prepares AND >= 2f+1 verified Prepare QC
+        // votes, locks atomically with `locked_prepare_qc`, and broadcasts Commit frames.
         let mut commit_frames = Vec::new();
-        let mut prepared_voters = Vec::with_capacity(online.len());
         for &id in &online {
             let cf = self.validators[id as usize].try_enter_commit(&online)?;
-            prepared_voters.push(id);
             commit_frames.extend(cf);
-        }
-        if let Some((prep_hdr, prep_qc)) =
-            self.build_transferable_prepare_qc(&block, &prepared_voters)
-        {
-            for &id in &prepared_voters {
-                self.validators[id as usize]
-                    .attach_locked_prepare_qc(prep_hdr.clone(), prep_qc.clone());
-            }
         }
 
         // Deliver all pairwise Commit frames (H-11: tolerate individual Byzantine frames!).
@@ -3272,7 +3658,29 @@ impl BftCluster {
             }
         }
 
-        // Phase 3: Each online validator confirms >= 2f+1 Commits and atomically commits ledger!
+        // Phase 2b (R15-HIGH-07): Sign and deliver transferable WOTS+ Commit QC votes so
+        // `try_finalize_commit` ALWAYS emits `cert.qc = Some(commit_qc)`.
+        let mut commit_qc_votes = Vec::with_capacity(online.len());
+        for &id in &online {
+            let sig = BftValidator::sign_commit_qc_vote(&block, &self.consensus_keys[id as usize])
+                .map_err(|_| BftError::InvalidMac)?;
+            commit_qc_votes.push(sig);
+        }
+        for &id in &online {
+            for sig in &commit_qc_votes {
+                match self.validators[id as usize].on_commit_qc_signature(
+                    &block,
+                    sig.clone(),
+                    &self.consensus_auth,
+                ) {
+                    Ok(()) | Err(BftError::InvalidMac | BftError::InvalidEncoding(_)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+
+        // Phase 3: Each online validator confirms >= 2f+1 Commits AND >= 2f+1 Commit QC votes
+        // and atomically commits the ledger with a transferable Commit QC!
         let mut last_cert = None;
         for &id in &online {
             let cert = self.validators[id as usize].try_finalize_commit()?;
@@ -3307,9 +3715,14 @@ impl BftCluster {
         Ok(())
     }
 
-    /// Catch up an offline validator using [`sync_validator_from_quorum`].
+    /// Catch up an offline or lagging validator using transferable Commit QCs (`R15-HIGH-07`)
+    /// with automatic fallback to [`sync_validator_from_quorum`].
     pub fn sync_validator_from_quorum(&mut self, target_id: u32) -> Result<usize, BftError> {
-        sync_validator_from_quorum(target_id, &mut self.validators)
+        sync_validator_from_quorum_with_verifier(
+            target_id,
+            &mut self.validators,
+            &self.consensus_auth,
+        )
     }
 
     /// Simulate a Byzantine leader equivocation attack where the current leader sends conflicting
@@ -3498,18 +3911,84 @@ impl BftCluster {
             let _ = self.validators[frame.to as usize].on_prepare_frame(frame);
         }
 
+        // Deliver transferable WOTS+ Prepare QC votes matching each partition's PrePrepare
+        // (with the Byzantine leader equivocating by signing both `block_a` and `block_b`).
+        let mut prep_sigs_a = Vec::new();
+        for &vid in group_a {
+            if let Ok(sig) =
+                BftValidator::sign_prepare_qc_vote(&block_a, &self.consensus_keys[vid as usize])
+            {
+                prep_sigs_a.push(sig);
+            }
+        }
+        let mut prep_sigs_b = Vec::new();
+        if let Ok(sig) =
+            BftValidator::sign_prepare_qc_vote(&block_b, &self.consensus_keys[leader_id as usize])
+        {
+            prep_sigs_b.push(sig);
+        }
+        for &vid in group_b {
+            if vid == leader_id {
+                continue;
+            }
+            if let Ok(sig) =
+                BftValidator::sign_prepare_qc_vote(&block_b, &self.consensus_keys[vid as usize])
+            {
+                prep_sigs_b.push(sig);
+            }
+        }
+        for &id in group_a {
+            for sig in &prep_sigs_a {
+                let _ = self.validators[id as usize].on_prepare_qc_signature(
+                    &block_a,
+                    sig.clone(),
+                    &self.consensus_auth,
+                );
+            }
+        }
+        for &id in group_b {
+            for sig in &prep_sigs_b {
+                let _ = self.validators[id as usize].on_prepare_qc_signature(
+                    &block_b,
+                    sig.clone(),
+                    &self.consensus_auth,
+                );
+            }
+        }
+
         // Attempt to enter Commit on every online validator.
         let mut commit_frames = Vec::new();
+        let mut commit_qc_votes: Vec<(TxBatchBlock, crate::safety_finality::ValidatorVoteSig)> =
+            Vec::new();
         let mut last_err = None;
         for &id in &online {
             match self.validators[id as usize].try_enter_commit(&online) {
-                Ok(frames) => commit_frames.extend(frames),
+                Ok(frames) => {
+                    if let Some(blk) = self.validators[id as usize].round.proposed_block.clone() {
+                        if let Ok(sig) = BftValidator::sign_commit_qc_vote(
+                            &blk,
+                            &self.consensus_keys[id as usize],
+                        ) {
+                            commit_qc_votes.push((blk, sig));
+                        }
+                    }
+                    commit_frames.extend(frames);
+                }
                 Err(e) => last_err = Some(e),
             }
         }
 
         for frame in &commit_frames {
             let _ = self.validators[frame.to as usize].on_commit_frame(frame);
+        }
+        for (blk, sig) in &commit_qc_votes {
+            for &id in &online {
+                let _ = self.validators[id as usize].on_commit_qc_signature(
+                    blk,
+                    sig.clone(),
+                    &self.consensus_auth,
+                );
+            }
         }
 
         let mut committed = None;
@@ -4361,7 +4840,19 @@ mod tests {
         for f in &prep_frames {
             cluster.validators[f.to as usize].on_prepare_frame(f).unwrap();
         }
+        let prep_qc_sigs: Vec<_> = online
+            .iter()
+            .map(|&id| {
+                BftValidator::sign_prepare_qc_vote(&block0, &cluster.consensus_keys[id as usize])
+                    .unwrap()
+            })
+            .collect();
         for &id in &online {
+            for sig in &prep_qc_sigs {
+                cluster.validators[id as usize]
+                    .on_prepare_qc_signature(&block0, sig.clone(), &cluster.consensus_auth)
+                    .unwrap();
+            }
             let _ = cluster.validators[id as usize].try_enter_commit(&online).unwrap();
             assert_eq!(cluster.validators[id as usize].locked_view, Some(0));
             assert_eq!(
@@ -6026,5 +6517,178 @@ mod tests {
             1_199,
             "M-05: FIFO eviction MUST retain newest equivocation records"
         );
+    }
+
+    #[test]
+    fn test_r15_high06_high07_mandatory_transferable_prepare_and_commit_qcs_prevent_liveness_deadlock()
+    {
+        // =========================================================================
+        // R15-HIGH-06: Byzantine validator V0 delivers pairwise OTP Prepare frames
+        // ONLY to honest V1 and WITHHOLDS its WOTS+ Prepare QC signature, then goes
+        // silent. V1 MUST NOT enter Commit or acquire a non-transferable lock!
+        // =========================================================================
+        let config = BftConfig::default(); // N=4, f=1, quorum=3
+        let mut cluster = BftCluster::new(config, initial_test_balances(), 128, 16, 8);
+        let online = cluster.online_ids();
+
+        // Height 1, View 0: leader = 1 (honest V1).
+        let batch_a = vec![BinaryTx::new(0, 1, 7_000, 1, 1)];
+        let (block_a, pp_frames, mut prep_frames) = cluster.validators[1]
+            .leader_propose(batch_a.clone(), &online)
+            .unwrap();
+        for f in &pp_frames {
+            let fp =
+                on_pre_prepare_auth_test(&mut cluster, f.to as usize, f, block_a.clone(), &online)
+                    .unwrap();
+            prep_frames.extend(fp);
+        }
+        // Deliver pairwise Prepare frames from {V0, V1, V2} ONLY to V1 (3 >= quorum),
+        // while withholding V0's WOTS+ Prepare QC signature from V1 (only V1 and V2 sign).
+        for f in &prep_frames {
+            if f.to == 1 && (f.from == 0 || f.from == 2) {
+                cluster.validators[1].on_prepare_frame(f).unwrap();
+            }
+        }
+        for &voter in &[1usize, 2usize] {
+            let sig = BftValidator::sign_prepare_qc_vote(&block_a, &cluster.consensus_keys[voter])
+                .unwrap();
+            cluster.validators[1]
+                .on_prepare_qc_signature(&block_a, sig, &cluster.consensus_auth)
+                .unwrap();
+        }
+
+        // R15-HIGH-06: V1 has 3 pairwise Prepares but only 2 Prepare QC signatures (< 3).
+        // `try_enter_commit` MUST fail closed and leave V1 completely UNLOCKED!
+        let err = cluster.validators[1]
+            .try_enter_commit(&online)
+            .expect_err("HIGH-06: must refuse to lock without >= 2f+1 transferable Prepare QC sigs");
+        assert!(matches!(
+            err,
+            BftError::QuorumNotReached {
+                phase: "PrepareQC",
+                max_votes: 2,
+                quorum: 3,
+                ..
+            }
+        ));
+        assert_eq!(cluster.validators[1].locked_view, None);
+        assert_eq!(cluster.validators[1].locked_block_tag, None);
+        assert!(cluster.validators[1].locked_prepare_qc.is_none());
+
+        // Now Byzantine V0 goes offline permanently. Because V1 never acquired an un-transferable
+        // lock, honest survivors {V1, V2, V3} cleanly view-change to view 1 and finalize!
+        cluster.set_online(0, false).unwrap();
+        cluster.execute_view_change(1).unwrap();
+        let batch_honest = vec![BinaryTx::new(0, 2, 9_000, 2, 2)];
+        let cert1 = propose_auth_test_batch(&mut cluster, batch_honest).unwrap();
+        assert_eq!(cert1.height, 1);
+        assert_eq!(cert1.view, 1);
+        assert!(
+            cert1.qc.is_some(),
+            "HIGH-07: finalized BlockCertificate MUST embed a transferable Commit QC"
+        );
+        assert_eq!(cert1.qc.as_ref().unwrap().phase, VotePhase::Commit);
+
+        // =========================================================================
+        // R15-HIGH-07: Asymmetric Commit Finalization Attack.
+        // Byzantine V0 participates through Prepare + Commit QC ONLY toward honest V1,
+        // so ONLY V1 finalizes height 1 (while V2 and V3 remain at height 0), and then
+        // V0 goes permanently offline!
+        // Because V1's certificate embeds a transferable WOTS+ Commit QC, V2 and V3 catch
+        // up directly from V1 alone via `sync_validator_from_quorum` and continue to height 2!
+        // =========================================================================
+        let mut cluster2 = BftCluster::new(config, initial_test_balances(), 128, 16, 8);
+        let online2 = cluster2.online_ids();
+        let tx_h1 = vec![BinaryTx::new(0, 3, 15_000, 1, 1)];
+        let (blk1, pp1, mut prep1) = cluster2.validators[1]
+            .leader_propose(tx_h1.clone(), &online2)
+            .unwrap();
+        for f in &pp1 {
+            let fp =
+                on_pre_prepare_auth_test(&mut cluster2, f.to as usize, f, blk1.clone(), &online2)
+                    .unwrap();
+            prep1.extend(fp);
+        }
+        for f in &prep1 {
+            cluster2.validators[f.to as usize]
+                .on_prepare_frame(f)
+                .unwrap();
+        }
+        // Deliver Prepare QC votes from {V0, V1, V2} to {V0, V1, V2} so V0, V1, V2 enter Commit.
+        let prep_sigs_012: Vec<_> = [0usize, 1, 2]
+            .iter()
+            .map(|&v| BftValidator::sign_prepare_qc_vote(&blk1, &cluster2.consensus_keys[v]).unwrap())
+            .collect();
+        for &target in &[0usize, 1, 2] {
+            for sig in &prep_sigs_012 {
+                cluster2.validators[target]
+                    .on_prepare_qc_signature(&blk1, sig.clone(), &cluster2.consensus_auth)
+                    .unwrap();
+            }
+        }
+        let mut commit_frames = Vec::new();
+        for &vid in &[0u32, 1, 2] {
+            commit_frames.extend(
+                cluster2.validators[vid as usize]
+                    .try_enter_commit(&online2)
+                    .unwrap(),
+            );
+        }
+        // Deliver pairwise Commit frames from {V0, V2} ONLY to V1 (V1 already has its own self-vote).
+        for f in &commit_frames {
+            if f.to == 1 {
+                cluster2.validators[1].on_commit_frame(f).unwrap();
+            }
+        }
+        // Deliver Commit QC sigs from {V1, V2} first -> V1 still cannot finalize (2 < 3).
+        let c_sig0 = BftValidator::sign_commit_qc_vote(&blk1, &cluster2.consensus_keys[0]).unwrap();
+        let c_sig1 = BftValidator::sign_commit_qc_vote(&blk1, &cluster2.consensus_keys[1]).unwrap();
+        let c_sig2 = BftValidator::sign_commit_qc_vote(&blk1, &cluster2.consensus_keys[2]).unwrap();
+        cluster2.validators[1]
+            .on_commit_qc_signature(&blk1, c_sig1, &cluster2.consensus_auth)
+            .unwrap();
+        cluster2.validators[1]
+            .on_commit_qc_signature(&blk1, c_sig2, &cluster2.consensus_auth)
+            .unwrap();
+        assert!(matches!(
+            cluster2.validators[1].try_finalize_commit(),
+            Err(BftError::QuorumNotReached {
+                phase: "CommitQC",
+                max_votes: 2,
+                quorum: 3,
+                ..
+            })
+        ));
+        // Now V0 delivers its Commit QC sig ONLY to V1 and disappears offline!
+        cluster2.validators[1]
+            .on_commit_qc_signature(&blk1, c_sig0, &cluster2.consensus_auth)
+            .unwrap();
+        let v1_cert = cluster2.validators[1].try_finalize_commit().unwrap();
+        assert_eq!(v1_cert.height, 1);
+        assert!(v1_cert.qc.is_some());
+        cluster2.set_online(0, false).unwrap();
+
+        // V1 is at height 1, while V2 and V3 are still at height 0!
+        assert_eq!(cluster2.validators[1].ledger.height, 1);
+        assert_eq!(cluster2.validators[2].ledger.height, 0);
+        assert_eq!(cluster2.validators[3].ledger.height, 0);
+
+        // V2 and V3 catch up cleanly from V1's single transferable Commit QC!
+        assert_eq!(cluster2.sync_validator_from_quorum(2).unwrap(), 1);
+        assert_eq!(cluster2.sync_validator_from_quorum(3).unwrap(), 1);
+        for &vid in &[1usize, 2, 3] {
+            assert_eq!(cluster2.validators[vid].ledger.height, 1);
+            assert_eq!(cluster2.validators[vid].ledger.balance_of(3), 1_015_000);
+        }
+
+        // All 3 honest survivors {V1, V2, V3} immediately produce height 2 with zero deadlock!
+        let tx_h2 = vec![BinaryTx::new(3, 4, 5_000, 2, 2)];
+        let cert2 = propose_auth_test_batch(&mut cluster2, tx_h2).unwrap();
+        assert_eq!(cert2.height, 2);
+        assert!(cert2.qc.is_some());
+        for &vid in &[1usize, 2, 3] {
+            assert_eq!(cluster2.validators[vid].ledger.height, 2);
+            assert_eq!(cluster2.validators[vid].ledger.balance_of(4), 1_005_000);
+        }
     }
 }

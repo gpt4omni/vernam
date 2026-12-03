@@ -321,6 +321,10 @@ pub struct ValidatorRegistry {
     /// Applied Glass-Break recovery boundaries `(last_safe_checkpoint_height, recovery_epoch)` so
     /// cross-epoch `EquivocationProof`s straddling a recovery cannot slash honest survivors (CRIT-16).
     recovery_boundaries: Vec<(u64, u64)>,
+    /// Applied Glass-Break recovery parent-link pairs `(cp.height, pre_recovery_parent_hash,
+    /// recovery_header_hash)` so even same-epoch headers at `cp.height + 1` linking pre-recovery
+    /// vs post-recovery parents never falsely slash honest survivors (`R15-CRIT-04`).
+    recovery_link_pairs: Vec<(u64, Digest32, Digest32)>,
 }
 
 impl ValidatorRegistry {
@@ -418,6 +422,7 @@ impl ValidatorRegistry {
             recent_rotations: Vec::new(),
             recent_exits: Vec::new(),
             recovery_boundaries: Vec::new(),
+            recovery_link_pairs: Vec::new(),
         };
         reg.genesis_validator_set_root = reg.validator_set_root();
         Ok(reg)
@@ -648,12 +653,14 @@ impl ValidatorRegistry {
             .records
             .get_mut(&validator_id)
             .ok_or(RegistryError::ValidatorNotFound(validator_id))?;
-        if matches!(
+        // R15-LOW-01: Restrict PoP credit strictly to ActiveCore and OuterPoolProbation
+        // (forbidding Jailed, Unbonding, Ejected, and Exited validators from accruing PoP credit).
+        if !matches!(
             rec.lifecycle,
-            ValidatorLifecycle::Ejected { .. } | ValidatorLifecycle::Exited { .. }
+            ValidatorLifecycle::ActiveCore { .. } | ValidatorLifecycle::OuterPoolProbation { .. }
         ) {
             return Err(RegistryError::InvalidLifecycleTransition(
-                "ejected/exited validator cannot earn PoP credit".into(),
+                "only ActiveCore or OuterPoolProbation validators can earn PoP credit".into(),
             ));
         }
         if let Some(prev_ep) = rec.last_pop_epoch {
@@ -887,6 +894,9 @@ impl ValidatorRegistry {
         let new_bond = vault.bond;
         *tokenomics = staged_tok;
         rec.bond_locked = new_bond;
+        // R15-LOW-01: Reset verified_pop_epochs on unjail so a jailed validator must re-earn fresh
+        // probation PoP epochs before Glass-Break or ActiveCore promotion.
+        rec.verified_pop_epochs = 0;
         rec.lifecycle = ValidatorLifecycle::OuterPoolProbation {
             joined_epoch: self.current_epoch,
         };
@@ -908,21 +918,37 @@ impl ValidatorRegistry {
                 proof.header_a.shard_id, proof.header_b.shard_id, self.shard_id
             )));
         }
-        // CRIT-16: Reject cross-epoch equivocation proofs whose headers straddle an applied
-        // Glass-Break recovery boundary `(rec_height, rec_epoch)` with `rec_height < proof.height`
-        // and `min_ep < rec_epoch <= max_ep`. Honest surviving Core validators legitimately sign
-        // heights `> rec_height` under `recovery_epoch` after recovery.
-        if proof.header_a.epoch != proof.header_b.epoch {
+        // CRIT-16 & R15-CRIT-04: Reject equivocation proofs whose headers straddle an applied
+        // Glass-Break recovery boundary:
+        // 1. Cross-epoch headers `(min_ep < rec_epoch <= max_ep)` at `height > rec_height`, OR
+        // 2. Same-epoch or cross-epoch headers at `rec_height + 1` linking pre-recovery parent
+        //    vs post-recovery genesis!
+        let straddles_epoch_boundary = if proof.header_a.epoch != proof.header_b.epoch {
             let min_ep = proof.header_a.epoch.min(proof.header_b.epoch);
             let max_ep = proof.header_a.epoch.max(proof.header_b.epoch);
-            if self.recovery_boundaries.iter().any(|&(rec_height, rec_epoch)| {
+            self.recovery_boundaries.iter().any(|&(rec_height, rec_epoch)| {
                 rec_height < proof.height && min_ep < rec_epoch && rec_epoch <= max_ep
-            }) {
-                return Err(RegistryError::FraudVerificationFailed(format!(
-                    "cross-epoch signatures at height {} (epochs {} and {}) straddle a Glass-Break recovery boundary",
-                    proof.height, proof.header_a.epoch, proof.header_b.epoch
-                )));
-            }
+            })
+        } else {
+            false
+        };
+        let straddles_link_pair = self.recovery_link_pairs.iter().any(
+            |&(rec_height, pre_hash, rec_hash)| {
+                rec_height.checked_add(1) == Some(proof.height)
+                    && ((crate::keccak::ct_eq_32(&proof.header_a.prev_header_hash, &pre_hash)
+                        && crate::keccak::ct_eq_32(&proof.header_b.prev_header_hash, &rec_hash))
+                        || (crate::keccak::ct_eq_32(&proof.header_a.prev_header_hash, &rec_hash)
+                            && crate::keccak::ct_eq_32(
+                                &proof.header_b.prev_header_hash,
+                                &pre_hash,
+                            )))
+            },
+        );
+        if straddles_epoch_boundary || straddles_link_pair {
+            return Err(RegistryError::FraudVerificationFailed(format!(
+                "signatures at height {} (epochs {} and {}) straddle a Glass-Break recovery boundary",
+                proof.height, proof.header_a.epoch, proof.header_b.epoch
+            )));
         }
         proof
             .verify(verifier)
@@ -1340,12 +1366,23 @@ impl ValidatorRegistry {
         tokenomics: &mut TokenomicsEngine,
     ) -> Result<Vec<ValidatorId>, RegistryError> {
         let recovery_epoch = plan.recovery_epoch;
-        let expected_next_epoch = self.current_epoch.checked_add(1).ok_or_else(|| {
+        // R15-CRIT-04: Require `recovery_epoch` strictly greater than BOTH `self.current_epoch`
+        // AND every fraud cert's epoch (preventing recovery epoch collision when pre-recovery
+        // blocks at `cp.height + 1` advanced to `current_epoch + 1`!), while strictly bounding
+        // `recovery_epoch <= max(current_epoch, max_cert_epoch) + 2` to block epoch-skip inflation.
+        let max_cert_epoch = fraud_certs
+            .iter()
+            .map(|c| c.epoch)
+            .max()
+            .unwrap_or(self.current_epoch);
+        let base_epoch = self.current_epoch.max(max_cert_epoch);
+        let min_recovery_epoch = base_epoch.checked_add(1).ok_or_else(|| {
             RegistryError::InvalidLifecycleTransition("current_epoch overflow".into())
         })?;
-        if recovery_epoch != expected_next_epoch {
+        let max_recovery_epoch = base_epoch.saturating_add(2);
+        if recovery_epoch < min_recovery_epoch || recovery_epoch > max_recovery_epoch {
             return Err(RegistryError::InvalidLifecycleTransition(format!(
-                "Glass-Break recovery_epoch {recovery_epoch} must equal current_epoch + 1 ({expected_next_epoch})"
+                "Glass-Break recovery_epoch {recovery_epoch} must be in {min_recovery_epoch}..={max_recovery_epoch}"
             )));
         }
         if plan.compromised_epoch != self.current_epoch {
@@ -1463,7 +1500,14 @@ impl ValidatorRegistry {
                     _ => {}
                 }
             }
-            cert.verify_with_context(verifier, fraud_ctx)
+            let effective_ctx = crate::glass_break::UniversalFraudVerifyContext {
+                genesis_hash: fraud_ctx.genesis_hash.or(Some(self.genesis_hash)),
+                recovery_boundaries: fraud_ctx
+                    .recovery_boundaries
+                    .or(Some(&self.recovery_boundaries)),
+                ..*fraud_ctx
+            };
+            cert.verify_with_context(verifier, &effective_ctx)
                 .map_err(|e| RegistryError::InvalidSignature(e.to_string()))?;
             for &vid in &cert.offenders {
                 proven_offenders.insert(vid);
@@ -1941,13 +1985,20 @@ impl ValidatorRegistry {
         self.current_epoch = recovery_epoch;
         self.epoch_core_committee = target_set;
         self.voluntarily_unbonded_this_epoch.clear();
-        // CRIT-16: Record applied Glass-Break recovery boundary `(cp.height, recovery_epoch)` so
+        // CRIT-16 & R15-CRIT-04: Record applied Glass-Break recovery boundary `(cp.height,
+        // recovery_epoch)` AND parent-link pair `(cp.height, pre_parent_hash, recovery_hash)` so
         // pre-recovery vs post-recovery votes at heights `> cp.height` never falsely slash survivors.
+        let rec_cp = recovery_header.to_subjective_checkpoint();
         self.recovery_boundaries
             .push((plan.last_safe_checkpoint.height, recovery_epoch));
+        self.recovery_link_pairs.push((
+            plan.last_safe_checkpoint.height,
+            plan.last_safe_checkpoint.header_hash,
+            rec_cp.header_hash,
+        ));
         // R12 H-05: Anchor the activated recovery checkpoint so consecutive Glass-Break recoveries
         // (anchored to `recovery_header.to_subjective_checkpoint()`) never deadlock in ValidatorRegistry!
-        self.record_safe_checkpoint(recovery_header.to_subjective_checkpoint());
+        self.record_safe_checkpoint(rec_cp);
         Ok(activated)
     }
 }
@@ -4531,6 +4582,106 @@ mod tests {
             )
             .is_err(),
             "H-08: already-ejected prior-epoch validator cert MUST be rejected"
+        );
+    }
+
+    #[test]
+    fn test_r15_low01_pop_lifecycle_guard_and_unjail_resets_pop_epochs() {
+        let mut tok = TokenomicsEngine::with_defaults();
+        tok.mint_genesis_supply(500_000 * VERN_PER_VRNM).unwrap();
+        let mut auth = ValidatorAuthRegistry::new();
+        let mut keys = BTreeMap::new();
+        for vid in 1..=6u64 {
+            let k = HashOtsValidatorKey::from_seed_with_height(vid, [(vid + 170) as u8; 32], 5);
+            auth.register_public_key(k.public_key());
+            keys.insert(vid, k);
+        }
+        let gen_vals: Vec<ValidatorIdentity> = (1..=6u64)
+            .map(|id| ValidatorIdentity {
+                validator_id: id,
+                node_id: derive_node_id(b"r15_low01", id),
+                ots_merkle_root: keys[&id].public_key().key_root(),
+                uss_commitment: None,
+                diversity: diverse_profile((id - 1) as usize),
+            })
+            .collect();
+        let mut bond_policy = CoreBondPolicy::default();
+        bond_policy.max_bond_per_seat = Some(DEFAULT_REQUIRED_BOND);
+        bond_policy.outer_pool_probation_epochs = 2;
+        let mut reg = ValidatorRegistry::from_genesis(
+            GenesisConfig {
+                chain_id: "vernam-r15-low01".into(),
+                genesis_timestamp_secs: 1_700_000_000,
+                genesis_validators: gen_vals,
+                bond_policy,
+                diversity_policy: QuorumDiversityPolicy::default(),
+                allow_simulated_pop: true,
+                max_core_seats: 8,
+            },
+            &mut tok,
+        )
+        .unwrap();
+
+        // Give validator 1 verified PoP credit in epoch 0 while ActiveCore.
+        reg.record_verified_pop(1, 0, PopTransportProvenance::SimulatedDevnet)
+            .unwrap();
+        assert_eq!(reg.record(1).unwrap().verified_pop_epochs, 1);
+
+        // Jail validator 1 via ExtendedDowntime + epoch sync (advances to epoch 1).
+        let rcpt = tok
+            .slash_validator(1, SlashingOffense::ExtendedDowntime)
+            .unwrap();
+        let beacon = EpochBeaconOutput {
+            epoch: 1,
+            gamma: 0xBEEF,
+            qualified_validators: vec![2, 3, 4, 5],
+            reconstructed_validators: vec![2, 3, 4, 5],
+            disqualified_validators: Vec::new(),
+        };
+        reg.rotate_epoch_committee_with_tokenomics(&beacon, [0x42; 32], &mut tok)
+            .unwrap();
+        assert!(matches!(
+            reg.record(1).unwrap().lifecycle,
+            ValidatorLifecycle::Jailed { .. }
+        ));
+
+        // R15-LOW-01: Jailed validator MUST NOT accumulate verified_pop_epochs!
+        assert!(
+            reg.record_verified_pop(1, 1, PopTransportProvenance::SimulatedDevnet)
+                .is_err(),
+            "R15-LOW-01: Jailed validator MUST be rejected by record_verified_pop"
+        );
+
+        // Unbond validator 5 -> Unbonding validator MUST NOT accumulate verified_pop_epochs!
+        let mut utx5 = UnbondValidatorTx {
+            chain_id: "vernam-r15-low01".into(),
+            validator_id: 5,
+            epoch: 1,
+            sig: keys[&5].sign_message(&[0u8]),
+        };
+        utx5.sig = keys[&5].sign_message(&utx5.sign_bytes());
+        reg.submit_unbond_tx(&utx5, &auth, &mut tok).unwrap();
+        assert!(
+            reg.record_verified_pop(5, 1, PopTransportProvenance::SimulatedDevnet)
+                .is_err(),
+            "R15-LOW-01: Unbonding validator MUST be rejected by record_verified_pop"
+        );
+
+        // Unjail validator 1 -> verified_pop_epochs MUST reset to 0!
+        let top_up = tok.config().required_bond - rcpt.remaining_bond;
+        let mut unjail_tx = UnjailValidatorTx {
+            chain_id: "vernam-r15-low01".into(),
+            epoch: reg.current_epoch(),
+            validator_id: 1,
+            top_up_amount: top_up,
+            sig: keys[&1].sign_message(&[0u8]),
+        };
+        unjail_tx.sig = keys[&1].sign_message(&unjail_tx.sign_bytes());
+        reg.unjail_validator(&unjail_tx, &auth, &mut tok).unwrap();
+        assert_eq!(
+            reg.record(1).unwrap().verified_pop_epochs,
+            0,
+            "R15-LOW-01: unjail_validator MUST reset verified_pop_epochs to 0"
         );
     }
 }
