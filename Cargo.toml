@@ -17,6 +17,8 @@ description = "Vernam (VRNM) v5.2 The Vernam Nest: Zero-dependency 5-ring Lean 4
 
 [features]
 default = ["simd", "agi", "mpc-vm", "testnet-http", "bench-sim"]
+# H-17: Enabling `mainnet` strictly excludes `testnet-http`, `bench-sim`, and dev/faucet/demo CLI routes
+# via `all(feature = "...", not(feature = "mainnet"))` even when additive default features are present.
 mainnet = []
 simd = ["dep:vernam-simd"]
 agi = []

@@ -1088,6 +1088,7 @@ impl PeerTcpPool {
     pub fn connect_peer(&mut self, peer_addr: SocketAddr) -> Result<(), WireError> {
         let key = peer_addr.to_string();
         if self.bans.is_banned(&key, now_secs()) {
+            self.conns.remove(&key);
             return Err(WireError::PeerBanned(key));
         }
         if self.conns.contains_key(&key) {
@@ -1274,6 +1275,7 @@ impl PeerTcpPool {
     ) -> Result<u64, WireError> {
         let key = peer_addr.to_string();
         if self.bans.is_banned(&key, now_secs()) {
+            self.conns.remove(&key);
             return Err(WireError::PeerBanned(key));
         }
         if !self.conns.contains_key(&key) {
@@ -1370,10 +1372,13 @@ impl PeerTcpPool {
     pub fn recv_frame(&mut self, peer_addr: SocketAddr) -> Result<WireFrameV3, WireError> {
         let key = peer_addr.to_string();
         if self.bans.is_banned(&key, now_secs()) {
+            self.conns.remove(&key);
             return Err(WireError::PeerBanned(key));
         }
         if !self.rate_limiter.allow(&key) {
-            self.bans.record_offense(&key, BanReason::RateLimitAbuse, now_secs());
+            if self.bans.record_offense(&key, BanReason::RateLimitAbuse, now_secs()) {
+                self.conns.remove(&key);
+            }
             return Err(WireError::RateLimited(key));
         }
         let link_key_ref = self.key_for_peer(&key).clone();
@@ -1440,7 +1445,9 @@ impl PeerTcpPool {
         }
         let replay = self.replay_windows.entry(key.clone()).or_default();
         if let Err(e) = replay.check_and_mark(frame.header.sender_id, frame.header.seq_no) {
-            self.bans.record_offense(&key, BanReason::RateLimitAbuse, now_secs());
+            if self.bans.record_offense(&key, BanReason::RateLimitAbuse, now_secs()) {
+                self.conns.remove(&key);
+            }
             return Err(e);
         }
         Ok(frame)

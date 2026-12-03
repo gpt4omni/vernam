@@ -896,8 +896,10 @@ impl UssVerifierKeyStore {
             return Err(UssError::InvalidEncoding("invalid UssVerifierKeyStore header".into()));
         };
         let verifier_x = u64::from_be_bytes(bytes[8..16].try_into().unwrap());
-        let active_count = u32::from_be_bytes(bytes[16..20].try_into().unwrap()) as usize;
-        let burned_count = u32::from_be_bytes(bytes[20..24].try_into().unwrap()) as usize;
+        let active_count = usize::try_from(u32::from_be_bytes(bytes[16..20].try_into().unwrap()))
+            .map_err(|_| UssError::InvalidEncoding("active_count exceeds usize".into()))?;
+        let burned_count = usize::try_from(u32::from_be_bytes(bytes[20..24].try_into().unwrap()))
+            .map_err(|_| UssError::InvalidEncoding("burned_count exceeds usize".into()))?;
 
         let active_entry_len = 32 + UssVerifierShare::BYTE_LEN;
         let burned_entry_len = 32 + 8;
@@ -917,7 +919,10 @@ impl UssVerifierKeyStore {
             })
             .ok_or_else(|| UssError::InvalidEncoding("store size overflow".into()))?;
         if is_v2 {
-            if bytes.len() < base_len + 4 {
+            let v2_min_len = base_len
+                .checked_add(4)
+                .ok_or_else(|| UssError::InvalidEncoding("v2 header size overflow".into()))?;
+            if bytes.len() < v2_min_len {
                 return Err(UssError::InvalidEncoding(
                     "truncated UssVerifierKeyStore v2 required_tiers header".into(),
                 ));
@@ -1173,6 +1178,13 @@ impl UssWalBook {
         let wal_mac_key_guard = crate::ct_hardening::ZeroizeBuf::new(raw_wmk);
         zeroize_slice(&mut raw_wmk);
 
+        if let Some(pw) = passphrase
+            && pw.is_empty()
+        {
+            return Err(UssError::InvalidEncoding(
+                "USS keystore passphrase must not be empty".into(),
+            ));
+        }
         let encrypted = passphrase.is_some();
         if encrypted && kdf_rounds < crate::ots_wal::MIN_KDF_ROUNDS {
             return Err(UssError::InvalidEncoding(format!(
@@ -1634,6 +1646,30 @@ impl UssWalBook {
     #[inline]
     pub fn peek_next_slot_id(&self) -> Option<u64> {
         self.slots.keys().next().copied()
+    }
+
+    /// Backup-restore guard (H-13): durably burn and zero-wipe every active slot with
+    /// `slot_id < min_unused_slot` so restoring an older hybrid cold-wallet backup can NEVER
+    /// reuse an already-spent Pure-IT USS polynomial slot.
+    ///
+    /// Bounded strictly by the existing active slots in the book. Returns the number of slots
+    /// skipped and permanently wiped.
+    pub fn fast_forward_to(&mut self, min_unused_slot: u64) -> Result<usize, UssError> {
+        let to_burn: Vec<u64> = self
+            .slots
+            .keys()
+            .take_while(|&&sid| sid < min_unused_slot)
+            .copied()
+            .collect();
+        let skipped = to_burn.len();
+        for sid in to_burn {
+            let slot = self.pop_and_burn_slot(sid)?;
+            drop(slot);
+        }
+        if self.next_slot_id < min_unused_slot {
+            self.next_slot_id = min_unused_slot;
+        }
+        Ok(skipped)
     }
 
     /// Append newly generated `UssSigningSlot`s atomically (`fsync`ed).

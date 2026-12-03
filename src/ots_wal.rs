@@ -153,6 +153,9 @@ pub struct OtsKeystoreWal {
     next_wal_seq: u32,
     /// Most recently committed `(leaf_index, tx_hash)` for idempotent crash-retry safety.
     last_signed: Option<(u32, [u8; 32])>,
+    /// L-9: Latched `true` if `ots_state.wal` fails after `nest_wal` already burned a leaf,
+    /// forcing reload so repeated I/O errors can never push `nest_wal` >= 2 leaves ahead.
+    io_halted: bool,
 }
 
 impl OtsKeystoreWal {
@@ -241,6 +244,13 @@ impl OtsKeystoreWal {
         passphrase: Option<&[u8]>,
         kdf_rounds: u32,
     ) -> Result<Self, OtsError> {
+        if let Some(pw) = passphrase
+            && pw.is_empty()
+        {
+            return Err(OtsError::InvalidEncoding(
+                "keystore passphrase must not be empty".into(),
+            ));
+        }
         if kdf_rounds > MAX_KDF_ROUNDS {
             return Err(OtsError::InvalidEncoding(format!(
                 "kdf_rounds {kdf_rounds} exceeds MAX_KDF_ROUNDS ({MAX_KDF_ROUNDS})"
@@ -321,6 +331,7 @@ impl OtsKeystoreWal {
             next_leaf_index: 0,
             next_wal_seq: 0,
             last_signed: None,
+            io_halted: false,
         })
     }
 
@@ -543,6 +554,7 @@ impl OtsKeystoreWal {
             next_leaf_index,
             next_wal_seq,
             last_signed,
+            io_halted: false,
         })
     }
 
@@ -632,6 +644,11 @@ impl OtsKeystoreWal {
         min_unused_leaf: u32,
         allow_emergency_leaf: bool,
     ) -> Result<(), OtsError> {
+        if self.io_halted {
+            return Err(OtsError::CorruptKeystore(
+                "OtsKeystoreWal halted after WAL I/O failure; reopen keystore to recover".into(),
+            ));
+        }
         if min_unused_leaf <= self.next_leaf_index {
             return Ok(());
         }
@@ -689,6 +706,11 @@ impl OtsKeystoreWal {
         tx: &UnsignedTx,
         min_onchain_leaf: Option<u32>,
     ) -> Result<SignedTx, OtsError> {
+        if self.io_halted {
+            return Err(OtsError::CorruptKeystore(
+                "OtsKeystoreWal halted after WAL I/O failure; reopen keystore to recover".into(),
+            ));
+        }
         // H-02 / M-09: Never allow any non-OtsHash keystore (`ItUss` or `HybridDual`) to silently
         // downgrade to standalone `OtsHash`!
         if self.auth_tier != AuthTier::OtsHash {
@@ -763,6 +785,23 @@ impl OtsKeystoreWal {
         uss_book: &mut UssWalBook,
         min_onchain_leaf: Option<u32>,
     ) -> Result<SignedTx, OtsError> {
+        self.sign_hybrid_tx_crash_safe_with_uss_hwm(tx, uss_book, min_onchain_leaf, None)
+    }
+
+    /// Crash-safe burn-before-sign for `AuthTier::HybridDual` with both OTS leaf AND Pure-IT USS
+    /// slot backup-restore fast-forward high-water marks (H-13).
+    pub fn sign_hybrid_tx_crash_safe_with_uss_hwm(
+        &mut self,
+        tx: &UnsignedTx,
+        uss_book: &mut UssWalBook,
+        min_onchain_leaf: Option<u32>,
+        min_unused_uss_slot: Option<u64>,
+    ) -> Result<SignedTx, OtsError> {
+        if self.io_halted {
+            return Err(OtsError::CorruptKeystore(
+                "OtsKeystoreWal halted after WAL I/O failure; reopen keystore to recover".into(),
+            ));
+        }
         // MED-08: Enforce pinned auth_tier (an ItUss-pinned keystore must never emit OTS signatures).
         if self.auth_tier == AuthTier::ItUss {
             return Err(OtsError::AuthTierDowngrade {
@@ -779,6 +818,11 @@ impl OtsKeystoreWal {
                 expected: self.network.chain_id(),
                 got: tx.chain_id,
             });
+        }
+        // H-13: Fast-forward USS slot book BEFORE checking availability or burning OTS leaves so
+        // restored hybrid backups can NEVER reuse an already-spent Pure-IT USS polynomial slot!
+        if let Some(min_uss) = min_unused_uss_slot {
+            uss_book.fast_forward_to(min_uss)?;
         }
         // L-03: Check USS slot availability BEFORE fast-forwarding/burning OTS leaves so an
         // exhausted USS book never wastes OTS leaves on a doomed hybrid sign call.
@@ -843,6 +887,11 @@ impl OtsKeystoreWal {
         msg: &[u8],
         min_onchain_leaf: Option<u32>,
     ) -> Result<OtsSignature, OtsError> {
+        if self.io_halted {
+            return Err(OtsError::CorruptKeystore(
+                "OtsKeystoreWal halted after WAL I/O failure; reopen keystore to recover".into(),
+            ));
+        }
         // M-02 / M-09: Reject standalone OtsHash spend-domain AND KeyRotate/session-delegation
         // signing on `ItUss` or `HybridDual` keystores (except explicit `VRNM_USS_ENROLL_V1`
         // share-enrollment proofs) so `sign_message_crash_safe_with_min_leaf` can never bypass
@@ -934,10 +983,18 @@ impl OtsKeystoreWal {
         digest: [u8; 32],
         tier: AuthTier,
     ) -> Result<vernam_persist::OneTimeOtsLeaf, OtsError> {
+        if self.io_halted {
+            return Err(OtsError::CorruptKeystore(
+                "OtsKeystoreWal halted after WAL I/O failure; reopen keystore to recover".into(),
+            ));
+        }
         let one_time_leaf = self.burn_nest_leaf_exact(leaf, digest, tier)?;
         if let Err(e) = self.append_wal_record_fsync(op, leaf, digest) {
             self.next_leaf_index = self.next_leaf_index.max(leaf.saturating_add(1));
             self.last_signed = None;
+            // L-9: Halt further burns on this handle so repeated ots_state.wal I/O errors can
+            // never push nest_wal >= 2 leaves ahead of ots_state.wal and brick reopen.
+            self.io_halted = true;
             return Err(e);
         }
         self.next_leaf_index = self.next_leaf_index.max(leaf.saturating_add(1));
