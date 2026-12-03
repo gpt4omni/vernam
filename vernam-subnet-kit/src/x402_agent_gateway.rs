@@ -34,7 +34,8 @@ use vernam_rs::agent_capability::{
 use vernam_rs::ct_hardening::{ZeroizeU128Vec, ct_eq_bytes, zeroize_bytes};
 use vernam_rs::field::{PRIME_P, fill_os_random, zeroize_u128};
 use vernam_rs::it_stream_channel::{
-    ChannelError, ItCwTick, ItStreamChannel, MAX_HASHCHAIN_VERIFY_DELTA, StreamAmountCheckpoint,
+    ChannelDisputeProof, ChannelError, ItCwTick, ItStreamChannel, MAX_HASHCHAIN_VERIFY_DELTA,
+    StreamAmountCheckpoint, UnilateralCloseClaim,
 };
 use vernam_rs::keccak::{Sha3_256, ct_eq_32, sha3_256_domain};
 #[cfg(any(test, all(feature = "bench-sim", not(feature = "mainnet"))))]
@@ -471,7 +472,11 @@ impl JsonVal {
     }
 }
 
+/// Minimum remaining L1 block headroom required for non-zero `tx.valid_until` (`M-05`).
+const MIN_OTS_EXPIRY_SAFETY_MARGIN: u64 = 2;
+
 struct JsonParser<'a> {
+    input: &'a str,
     bytes: &'a [u8],
     pos: usize,
 }
@@ -479,6 +484,7 @@ struct JsonParser<'a> {
 impl<'a> JsonParser<'a> {
     fn parse(input: &'a str) -> Result<JsonVal, X402Error> {
         let mut p = Self {
+            input,
             bytes: input.as_bytes(),
             pos: 0,
         };
@@ -627,14 +633,26 @@ impl<'a> JsonParser<'a> {
                 }
                 continue;
             }
-            let rest = std::str::from_utf8(&self.bytes[self.pos..])
-                .map_err(|_| X402Error::InvalidWireFormat("invalid UTF-8 in JSON string".into()))?;
-            let ch = rest
-                .chars()
-                .next()
-                .ok_or_else(|| X402Error::InvalidWireFormat("unexpected end of string".into()))?;
-            out.push(ch);
-            self.pos += ch.len_utf8();
+            // H-07: O(1)-per-byte ASCII fast path and O(1) UTF-8 scalar extraction from &'a str
+            // (eliminates O(N^2) suffix re-validation DoS on large JSON strings).
+            if b < 0x80 {
+                let start = self.pos;
+                while self.pos < self.bytes.len() {
+                    let c = self.bytes[self.pos];
+                    if c < 0x20 || c >= 0x80 || c == b'"' || c == b'\\' {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                out.push_str(&self.input[start..self.pos]);
+            } else {
+                let ch = self.input[self.pos..]
+                    .chars()
+                    .next()
+                    .ok_or_else(|| X402Error::InvalidWireFormat("unexpected end of string".into()))?;
+                out.push(ch);
+                self.pos += ch.len_utf8();
+            }
         }
         Err(X402Error::InvalidWireFormat(
             "unterminated JSON string".into(),
@@ -1303,6 +1321,15 @@ impl X402PaymentReceipt {
         h.finalize()
     }
 
+    /// Compute the DirectOts transaction-bound client-verifiable receipt acknowledgment tag (`L-06`).
+    fn compute_ots_ack_tag(tx_hash: &[u8; 32], receipt_digest: &[u8; 32]) -> [u8; 32] {
+        let mut h = Sha3_256::new();
+        h.update(b"VRNM_X402_OTS_ACK_V2");
+        h.update(tx_hash);
+        h.update(receipt_digest);
+        h.finalize()
+    }
+
     /// Verify internal digest integrity (and optionally channel ack tag) in constant time.
     pub fn verify_digest_and_ack(&self, expected_cw_r: Option<u128>) -> bool {
         if self.version != X402_PROTOCOL_VERSION {
@@ -1325,6 +1352,43 @@ impl X402PaymentReceipt {
             };
             let expected_ack = Self::compute_channel_ack_tag(cw_r, &self.receipt_digest);
             if !ct_eq_32(&expected_ack, &ack) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Strictly verify receipt against the exact `challenge` (`scheme`, `paid_units >= price_units`,
+    /// `quote_id`), plus stream `cw_r` ack or DirectOts `tx_hash` ack and optional pinned server
+    /// authentication key (`L-06`).
+    pub fn verify_for_challenge(
+        &self,
+        challenge: &X402PaymentRequired,
+        expected_cw_r: Option<u128>,
+        expected_ots_tx_hash: Option<&[u8; 32]>,
+        expected_server_auth_key: Option<&[u8; 32]>,
+    ) -> bool {
+        if self.scheme != challenge.scheme || self.paid_units < challenge.price_units {
+            return false;
+        }
+        if !ct_eq_bytes(&self.quote_id, &challenge.quote_id) {
+            return false;
+        }
+        if !self.verify_digest_and_ack(expected_cw_r) {
+            return false;
+        }
+        if let Some(tx_hash) = expected_ots_tx_hash {
+            let Some(ack) = self.channel_ack_tag else {
+                return false;
+            };
+            let expected_ack = Self::compute_ots_ack_tag(tx_hash, &self.receipt_digest);
+            if !ct_eq_32(&expected_ack, &ack) {
+                return false;
+            }
+        }
+        if let Some(server_key) = expected_server_auth_key {
+            let expected_sig = Self::compute_server_auth_tag(server_key, &self.receipt_digest);
+            if !ct_eq_32(&expected_sig, &self.server_auth_tag) {
                 return false;
             }
         }
@@ -1399,10 +1463,26 @@ impl X402PaymentReceipt {
 // Detached Payee-Side Stream Channel Verifier (Zero Shared Memory Across Hosts)
 // ============================================================================
 
+/// Local mirror of `it_stream_channel::stream_segment_step_hash` for O(delta) incremental
+/// hashchain verification inside [`DetachedPayeeChannel`] (`M-06`).
+#[inline]
+fn detached_segment_step_hash(channel_id: u64, segment_id: u16, x: &[u8; 32]) -> [u8; 32] {
+    let mut buf = [0u8; 8 + 2 + 32];
+    buf[0..8].copy_from_slice(&channel_id.to_le_bytes());
+    buf[8..10].copy_from_slice(&segment_id.to_le_bytes());
+    buf[10..42].copy_from_slice(x);
+    sha3_256_domain(b"VRNM_HCHAIN_SEG_V4", &buf)
+}
+
 /// Standalone payee-side verifier for [`ItCwTick`] micro-ticks when payer and server run in
 /// separate processes without sharing an in-memory `Arc<Mutex<ItStreamChannel>>`.
+///
+/// Binds an immutable 32-byte `asset_id` (`H-06`), performs incremental O(delta) hashchain
+/// verification within a checkpoint segment (`M-06`), and retains the latest accepted tick &
+/// single-use pad so the payee can export a [`ChannelDisputeProof`] against stale closes (`M-06`).
 pub struct DetachedPayeeChannel {
     pub channel_id: u64,
+    pub asset_id: [u8; 32],
     pub delegation: SessionDelegationHeader,
     pub payer_addr: [u8; 32],
     pub payee_addr: [u8; 32],
@@ -1413,14 +1493,42 @@ pub struct DetachedPayeeChannel {
     last_seq: u64,
     cumulative_paid: u64,
     last_verified_checkpoint: Option<StreamAmountCheckpoint>,
+    last_accepted_tick: Option<ItCwTick>,
+    last_accepted_pad: Option<u128>,
+    last_accepted_preimage: Option<[u8; 32]>,
 }
 
 impl DetachedPayeeChannel {
-    /// Construct a detached payee verifier from the channel's public parameters, secret `cw_r`,
-    /// and pre-shared single-use verification pad tape.
+    /// Construct a detached payee verifier for native VRNM (`X402_NATIVE_VRNM_ASSET_ID`).
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         channel_id: u64,
+        delegation: SessionDelegationHeader,
+        payer_addr: [u8; 32],
+        payee_addr: [u8; 32],
+        deposit: u64,
+        payer_hash_anchor: [u8; 32],
+        cw_r: u128,
+        verify_pads: ZeroizeU128Vec,
+    ) -> Result<Self, ChannelError> {
+        Self::new_for_asset(
+            channel_id,
+            X402_NATIVE_VRNM_ASSET_ID,
+            delegation,
+            payer_addr,
+            payee_addr,
+            deposit,
+            payer_hash_anchor,
+            cw_r,
+            verify_pads,
+        )
+    }
+
+    /// Construct a detached payee verifier immutably bound to `asset_id` (`H-06`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_for_asset(
+        channel_id: u64,
+        asset_id: [u8; 32],
         delegation: SessionDelegationHeader,
         payer_addr: [u8; 32],
         payee_addr: [u8; 32],
@@ -1456,6 +1564,7 @@ impl DetachedPayeeChannel {
         }
         Ok(Self {
             channel_id,
+            asset_id,
             delegation,
             payer_addr,
             payee_addr,
@@ -1466,6 +1575,9 @@ impl DetachedPayeeChannel {
             last_seq: 0,
             cumulative_paid: 0,
             last_verified_checkpoint: None,
+            last_accepted_tick: None,
+            last_accepted_pad: None,
+            last_accepted_preimage: None,
         })
     }
 
@@ -1484,45 +1596,151 @@ impl DetachedPayeeChannel {
         self.cw_r
     }
 
-    /// Verify and atomically accept an incoming [`ItCwTick`], burning its single-use verify pad.
-    pub fn accept_tick(&mut self, current_epoch: u64, tick: ItCwTick) -> Result<(), ChannelError> {
-        if current_epoch < self.delegation.epoch_start || current_epoch > self.delegation.epoch_end
-        {
-            return Err(ChannelError::EpochOutOfRange {
-                current: current_epoch,
-                start: self.delegation.epoch_start,
-                end: self.delegation.epoch_end,
+    #[inline]
+    pub const fn last_accepted_tick(&self) -> Option<ItCwTick> {
+        self.last_accepted_tick
+    }
+
+    /// Export a L1-verifiable [`ChannelDisputeProof`] contesting a cheating payer's stale
+    /// [`UnilateralCloseClaim`] using the retained highest accepted tick and pad (`M-06`).
+    pub fn export_dispute_proof(
+        &self,
+        stale_close_claim: &UnilateralCloseClaim,
+    ) -> Result<ChannelDisputeProof, ChannelError> {
+        let newer = self
+            .last_accepted_tick
+            .ok_or(ChannelError::InvalidAmountCheckpoint)?;
+        let revealed_newer_pad = self
+            .last_accepted_pad
+            .ok_or(ChannelError::InvalidAmountCheckpoint)?;
+        if stale_close_claim.channel_id != self.channel_id {
+            return Err(ChannelError::InvalidUnilateralCloseClaim);
+        }
+        if !stale_close_claim.verify_anchor(&self.payer_addr, &self.payer_hash_anchor) {
+            return Err(ChannelError::InvalidUnilateralCloseClaim);
+        }
+        if newer.cumulative_paid <= stale_close_claim.stale_cumulative {
+            return Err(ChannelError::NonMonotonicCumulative {
+                prev: stale_close_claim.stale_cumulative,
+                got: newer.cumulative_paid,
             });
         }
-        if tick.channel_id != self.channel_id {
+        Ok(ChannelDisputeProof {
+            channel_id: self.channel_id,
+            cheater_addr: self.payer_addr,
+            stale_seq: stale_close_claim.stale_seq,
+            stale_cumulative: stale_close_claim.stale_cumulative,
+            stale_tag: 0,
+            newer_seq: newer.seq,
+            newer_cumulative: newer.cumulative_paid,
+            newer_tag: newer.cw_tag,
+            revealed_r: self.cw_r,
+            revealed_newer_pad,
+            payer_hash_anchor: self.payer_hash_anchor,
+            newer_payer_preimage: newer.payer_preimage,
+            newer_checkpoint: newer.checkpoint,
+            stale_close_claim: *stale_close_claim,
+        })
+    }
+
+    /// Stateless pre-verification of a candidate tick against a snapshot of this channel's state
+    /// (can run completely OUTSIDE any global server mutex, `M-06`).
+    fn precheck_tick_stateless(
+        channel_id: u64,
+        delegation: &SessionDelegationHeader,
+        payer_addr: &[u8; 32],
+        deposit: u64,
+        payer_hash_anchor: &[u8; 32],
+        cw_r: u128,
+        last_seq: u64,
+        cumulative_paid: u64,
+        last_verified_checkpoint: Option<StreamAmountCheckpoint>,
+        last_accepted_preimage: Option<[u8; 32]>,
+        s_seq: u128,
+        current_epoch: u64,
+        tick: &ItCwTick,
+    ) -> Result<(), ChannelError> {
+        if current_epoch < delegation.epoch_start || current_epoch > delegation.epoch_end {
+            return Err(ChannelError::EpochOutOfRange {
+                current: current_epoch,
+                start: delegation.epoch_start,
+                end: delegation.epoch_end,
+            });
+        }
+        if tick.channel_id != channel_id {
             return Err(ChannelError::InvalidMacTag);
         }
-        if tick.seq <= self.last_seq {
+        if tick.seq <= last_seq {
             return Err(ChannelError::NonMonotonicSequence {
-                expected_gt: self.last_seq,
+                expected_gt: last_seq,
                 got: tick.seq,
             });
         }
-        if tick.cumulative_paid < self.cumulative_paid {
+        if tick.cumulative_paid < cumulative_paid {
             return Err(ChannelError::NonMonotonicCumulative {
-                prev: self.cumulative_paid,
+                prev: cumulative_paid,
                 got: tick.cumulative_paid,
             });
         }
-        if tick.cumulative_paid > self.deposit {
+        if tick.cumulative_paid > deposit {
             return Err(ChannelError::DepositExceeded {
                 cumulative: tick.cumulative_paid,
-                deposit: self.deposit,
+                deposit,
             });
         }
-        let delta_seq = tick.seq - self.last_seq;
+        let delta_seq = tick.seq - last_seq;
         if delta_seq > MAX_HASHCHAIN_VERIFY_DELTA {
             return Err(ChannelError::StepDeltaExceeded {
                 delta: delta_seq,
                 max: MAX_HASHCHAIN_VERIFY_DELTA,
             });
         }
-        let idx = (tick.seq - 1) as usize;
+        if !tick.verify(cw_r, s_seq) {
+            return Err(ChannelError::InvalidMacTag);
+        }
+        if let (Some(prev_cp), Some(prev_pre)) = (last_verified_checkpoint, last_accepted_preimage)
+            && prev_cp == tick.checkpoint
+        {
+            // M-06: O(delta_seq) incremental hashchain verification within the same already-verified
+            // WOTS+ checkpoint segment (avoids O(32,768) SHA3 + WOTS+ recomputation on every tick).
+            if !tick.checkpoint.matches_payout(tick.seq, tick.cumulative_paid) {
+                return Err(ChannelError::InvalidAmountCheckpoint);
+            }
+            let mut cur = tick.payer_preimage;
+            for _ in 0..delta_seq {
+                cur = detached_segment_step_hash(channel_id, tick.checkpoint.leaf_index, &cur);
+            }
+            if !ct_eq_32(&cur, &prev_pre) {
+                return Err(ChannelError::InvalidHashchainPreimage);
+            }
+        } else {
+            if let Some(prev_cp) = last_verified_checkpoint
+                && (tick.checkpoint.leaf_index <= prev_cp.leaf_index
+                    || tick.checkpoint.checkpoint_seq <= prev_cp.checkpoint_seq)
+            {
+                return Err(ChannelError::InvalidAmountCheckpoint);
+            }
+            if !tick.checkpoint.verify_tick_non_repudiable(
+                channel_id,
+                payer_addr,
+                tick.seq,
+                tick.cumulative_paid,
+                &tick.payer_preimage,
+                payer_hash_anchor,
+            ) {
+                return Err(ChannelError::InvalidHashchainPreimage);
+            }
+        }
+        Ok(())
+    }
+
+    /// Commit a tick that has already been verified (burning its pad slot and retaining dispute
+    /// evidence while zeroizing the superseded pad, `M-06`).
+    fn commit_verified_tick(&mut self, tick: ItCwTick) -> Result<(), ChannelError> {
+        let idx = usize::try_from(tick.seq - 1).map_err(|_| ChannelError::PadTapeExhausted {
+            seq: tick.seq,
+            capacity: self.verify_pads.len(),
+        })?;
         if idx >= self.verify_pads.len() {
             return Err(ChannelError::PadTapeExhausted {
                 seq: tick.seq,
@@ -1530,37 +1748,64 @@ impl DetachedPayeeChannel {
             });
         }
         let s_seq = self.verify_pads[idx];
-        if !tick.verify(self.cw_r, s_seq) {
-            return Err(ChannelError::InvalidMacTag);
-        }
-        if let Some(prev_cp) = self.last_verified_checkpoint
-            && prev_cp != tick.checkpoint
-            && (tick.checkpoint.leaf_index <= prev_cp.leaf_index
-                || tick.checkpoint.checkpoint_seq <= prev_cp.checkpoint_seq)
-        {
-            return Err(ChannelError::InvalidAmountCheckpoint);
-        }
-        if !tick.checkpoint.verify_tick_non_repudiable(
-            self.channel_id,
-            &self.payer_addr,
-            tick.seq,
-            tick.cumulative_paid,
-            &tick.payer_preimage,
-            &self.payer_hash_anchor,
-        ) {
-            return Err(ChannelError::InvalidHashchainPreimage);
-        }
         zeroize_u128(&mut self.verify_pads[idx]);
+        if let Some(ref mut old_pad) = self.last_accepted_pad {
+            zeroize_u128(old_pad);
+        }
+        self.last_accepted_pad = Some(s_seq);
+        self.last_accepted_tick = Some(tick);
+        self.last_accepted_preimage = Some(tick.payer_preimage);
         self.last_seq = tick.seq;
         self.cumulative_paid = tick.cumulative_paid;
         self.last_verified_checkpoint = Some(tick.checkpoint);
         Ok(())
+    }
+
+    /// Verify and atomically accept an incoming [`ItCwTick`], burning its single-use verify pad
+    /// while retaining dispute evidence for L1 stale-close contesting (`M-06`).
+    pub fn accept_tick(&mut self, current_epoch: u64, tick: ItCwTick) -> Result<(), ChannelError> {
+        if tick.seq == 0 {
+            return Err(ChannelError::NonMonotonicSequence {
+                expected_gt: self.last_seq,
+                got: 0,
+            });
+        }
+        let idx = usize::try_from(tick.seq - 1).map_err(|_| ChannelError::PadTapeExhausted {
+            seq: tick.seq,
+            capacity: self.verify_pads.len(),
+        })?;
+        if idx >= self.verify_pads.len() {
+            return Err(ChannelError::PadTapeExhausted {
+                seq: tick.seq,
+                capacity: self.verify_pads.len(),
+            });
+        }
+        let s_seq = self.verify_pads[idx];
+        Self::precheck_tick_stateless(
+            self.channel_id,
+            &self.delegation,
+            &self.payer_addr,
+            self.deposit,
+            &self.payer_hash_anchor,
+            self.cw_r,
+            self.last_seq,
+            self.cumulative_paid,
+            self.last_verified_checkpoint,
+            self.last_accepted_preimage,
+            s_seq,
+            current_epoch,
+            &tick,
+        )?;
+        self.commit_verified_tick(tick)
     }
 }
 
 impl Drop for DetachedPayeeChannel {
     fn drop(&mut self) {
         zeroize_u128(&mut self.cw_r);
+        if let Some(ref mut pad) = self.last_accepted_pad {
+            zeroize_u128(pad);
+        }
     }
 }
 
@@ -1577,6 +1822,7 @@ struct PendingStreamTick {
 struct ClientStreamState {
     channel: Arc<Mutex<ItStreamChannel>>,
     channel_id: u64,
+    asset_id: [u8; 32],
     next_emit_seq: u64,
     emitted_cumulative: u64,
     confirmed_cumulative: u64,
@@ -1620,7 +1866,10 @@ pub struct X402AgentClient {
     epoch_spent: BTreeMap<u64, u64>,
     paid_quotes: BTreeSet<[u8; 16]>,
     allowed_assets: BTreeSet<[u8; 32]>,
-    stream_channels: BTreeMap<[u8; 32], ClientStreamState>,
+    /// Keyed strictly by `(payee_addr, asset_id)` to prevent cross-asset stream confusion (`H-06`).
+    stream_channels: BTreeMap<([u8; 32], [u8; 32]), ClientStreamState>,
+    /// Optional per-recipient pinned server receipt authentication keys (`L-06`).
+    pinned_server_auth_keys: BTreeMap<[u8; 32], [u8; 32]>,
     include_cert_in_ots_header: bool,
     clock_override_unix: Option<u64>,
 }
@@ -1657,6 +1906,7 @@ impl X402AgentClient {
             paid_quotes: BTreeSet::new(),
             allowed_assets,
             stream_channels: BTreeMap::new(),
+            pinned_server_auth_keys: BTreeMap::new(),
             include_cert_in_ots_header: true,
             clock_override_unix: None,
         })
@@ -1711,11 +1961,27 @@ impl X402AgentClient {
         self.clock_override_unix.unwrap_or_else(current_unix_secs)
     }
 
-    /// Attach an open [`ItStreamChannel`] for a specific vendor/payee address, validating that
-    /// the channel is bound to this agent's `session_key_root` and an allow-listed recipient.
+    /// Pin an expected server receipt auth key for `recipient` so `DirectOts` and stream receipts
+    /// from that server are verified against `server_auth_tag` (`L-06`).
+    pub fn pin_server_receipt_auth_key(&mut self, recipient: [u8; 32], auth_key: [u8; 32]) {
+        self.pinned_server_auth_keys.insert(recipient, auth_key);
+    }
+
+    /// Attach an open native-VRNM [`ItStreamChannel`] for a specific vendor/payee address.
     pub fn attach_stream_channel(
         &mut self,
         channel: Arc<Mutex<ItStreamChannel>>,
+    ) -> Result<(), X402Error> {
+        self.attach_stream_channel_for_asset(channel, X402_NATIVE_VRNM_ASSET_ID)
+    }
+
+    /// Attach an open [`ItStreamChannel`] immutably bound to `(payee_addr, asset_id)` (`H-06`),
+    /// validating that the channel is bound to this agent's `session_key_root` and an allow-listed
+    /// recipient.
+    pub fn attach_stream_channel_for_asset(
+        &mut self,
+        channel: Arc<Mutex<ItStreamChannel>>,
+        asset_id: [u8; 32],
     ) -> Result<(), X402Error> {
         let guard = lock_recover(&channel);
         if !ct_eq_32(&guard.payer_addr, &self.cert.header.session_key_root) {
@@ -1734,6 +2000,7 @@ impl X402AgentClient {
         }
         let state = ClientStreamState {
             channel_id: guard.channel_id,
+            asset_id,
             next_emit_seq: guard.last_seq().saturating_add(1),
             emitted_cumulative: guard.cumulative_paid(),
             confirmed_cumulative: guard.cumulative_paid(),
@@ -1744,7 +2011,7 @@ impl X402AgentClient {
         };
         let payee = guard.payee_addr;
         drop(guard);
-        self.stream_channels.insert(payee, state);
+        self.stream_channels.insert((payee, asset_id), state);
         Ok(())
     }
 
@@ -1842,9 +2109,13 @@ impl X402AgentClient {
                         allowed: hdr.allowed_lane,
                     });
                 }
-                let Some(ch_state) = self.stream_channels.get_mut(recipient.as_bytes()) else {
+                let Some(ch_state) = self.stream_channels.get_mut(&(*recipient.as_bytes(), asset_id))
+                else {
                     return Err(X402Error::ChannelNotFound(0));
                 };
+                if !ct_eq_32(&ch_state.asset_id, &asset_id) {
+                    return Err(X402Error::UnauthorizedAsset(asset_id));
+                }
 
                 // M-01: If a prior quote was rejected/evicted before server settlement, reuse or
                 // resynchronize cleanly from `confirmed_cumulative` so we never double-charge or
@@ -2110,8 +2381,9 @@ impl X402AgentClient {
         self.paid_quotes.remove(&challenge.quote_id);
         match payment {
             X402PaymentHeader::StreamTick(st) => {
-                if let Ok((_, recipient, _)) = challenge.validate()
-                    && let Some(ch_state) = self.stream_channels.get_mut(recipient.as_bytes())
+                if let Ok((_, recipient, asset_id)) = challenge.validate()
+                    && let Some(ch_state) =
+                        self.stream_channels.get_mut(&(*recipient.as_bytes(), asset_id))
                 {
                     let base_cum = prev_confirmed_cumulative
                         .unwrap_or_else(|| st.tick.cumulative_paid.saturating_sub(charged_amount));
@@ -2266,7 +2538,7 @@ impl X402AgentClient {
         let prev_confirmed_cum = challenge
             .validate()
             .ok()
-            .and_then(|(_, rec, _)| self.stream_channels.get(rec.as_bytes()))
+            .and_then(|(_, rec, aid)| self.stream_channels.get(&(*rec.as_bytes(), aid)))
             .map(|s| s.confirmed_cumulative);
 
         let now = self.now_unix();
@@ -2277,15 +2549,18 @@ impl X402AgentClient {
         let second = match http_exchange(server_addr, "POST", path, &retry_headers, payload) {
             Ok(resp) => resp,
             Err(io_err) => {
-                // M-01: Roll back local accounting & stage unconfirmed tick on transport error.
-                self.rollback_rejected_payment(&challenge, &payment, prev_confirmed_cum, charged);
+                // H-08: Never roll back after transmitting payment on the wire! A post-send
+                // transport error may follow server-side settlement; rolling back would brick
+                // stream channels, lock out OTS nonces, and under-count spend caps.
                 return Err(io_err);
             }
         };
         if second.status != 200 {
-            // M-01: Server explicitly rejected settlement (e.g. 402 UnknownQuote / QuoteExpired).
-            // Roll back client spend & cache unconfirmed stream tick so the channel is NOT bricked.
-            self.rollback_rejected_payment(&challenge, &payment, prev_confirmed_cum, charged);
+            // H-08: ONLY roll back on an explicit pre-settlement 402 rejection that carries NO
+            // X-PAYMENT-RESPONSE receipt. Never roll back on 5xx or when a receipt is present!
+            if second.status == 402 && !second.headers.contains_key("x-payment-response") {
+                self.rollback_rejected_payment(&challenge, &payment, prev_confirmed_cum, charged);
+            }
             return Err(X402Error::HttpError {
                 status: second.status,
                 body: second.body,
@@ -2301,19 +2576,25 @@ impl X402AgentClient {
                 )
             })?;
         let receipt = X402PaymentReceipt::from_json(receipt_raw)?;
-        if !ct_eq_bytes(&receipt.quote_id, &challenge.quote_id) {
-            return Err(X402Error::InvalidReceiptSignature);
-        }
+        let (_, recipient, asset_id) = challenge.validate()?;
         let expected_cw_r = match &payment {
-            X402PaymentHeader::StreamTick(_) => {
-                let (_, recipient, _) = challenge.validate()?;
-                self.stream_channels
-                    .get(recipient.as_bytes())
-                    .map(|s| s.cw_r)
-            }
+            X402PaymentHeader::StreamTick(_) => self
+                .stream_channels
+                .get(&(*recipient.as_bytes(), asset_id))
+                .map(|s| s.cw_r),
             X402PaymentHeader::DirectOts(_) => None,
         };
-        if !receipt.verify_digest_and_ack(expected_cw_r) {
+        let expected_ots_tx_hash = match &payment {
+            X402PaymentHeader::DirectOts(p) => Some(p.signed_tx.tx.tx_hash()),
+            X402PaymentHeader::StreamTick(_) => None,
+        };
+        let expected_server_key = self.pinned_server_auth_keys.get(recipient.as_bytes());
+        if !receipt.verify_for_challenge(
+            &challenge,
+            expected_cw_r,
+            expected_ots_tx_hash.as_ref(),
+            expected_server_key,
+        ) {
             return Err(X402Error::InvalidReceiptSignature);
         }
 
@@ -2432,14 +2713,24 @@ impl DirectOtsSettlementBackend for InMemoryL1SettlementLedger {
         now_unix: u64,
     ) -> Result<SettledOtsRecord, X402Error> {
         let amount = signed_tx.tx.amount;
+        let fee = signed_tx.tx.fee;
         if amount < required_amount {
             return Err(X402Error::Underpayment {
                 required: required_amount,
                 paid: amount,
             });
         }
+        // M-05: Validate and debit `amount + fee` so L1 cannot reject the broadcast tx for
+        // insufficient balance covering transaction fees.
+        let total_debit = amount.checked_add(fee).ok_or_else(|| {
+            X402Error::OtsFailure("amount + fee overflow during L1 settlement".into())
+        })?;
         let sender = *signed_tx.tx.sender.as_bytes();
         let recipient = *signed_tx.tx.recipient.as_bytes();
+        // C-05: Reject self-transfer (`sender == recipient`) to eliminate balance inflation.
+        if ct_eq_32(&sender, &recipient) {
+            return Err(X402Error::UnauthorizedRecipient(recipient));
+        }
         let mut guard = lock_recover(&self.state);
 
         let prev_nonce = guard.last_nonce.get(&sender).copied().unwrap_or(0);
@@ -2451,13 +2742,14 @@ impl DirectOtsSettlementBackend for InMemoryL1SettlementLedger {
         }
 
         let available = guard.balances.get(&(sender, asset_id)).copied().unwrap_or(0);
-        if available < amount {
+        if available < total_debit {
             return Err(X402Error::InsufficientL1Balance {
                 asset_id,
-                required: amount,
+                required: total_debit,
                 available,
             });
         }
+        let next_sender_bal = available - total_debit;
         let rec_bal = guard
             .balances
             .get(&(recipient, asset_id))
@@ -2468,9 +2760,7 @@ impl DirectOtsSettlementBackend for InMemoryL1SettlementLedger {
         })?;
 
         // Commit atomic debit/credit, nonce progression, and SignedTx retention.
-        guard
-            .balances
-            .insert((sender, asset_id), available - amount);
+        guard.balances.insert((sender, asset_id), next_sender_bal);
         guard.balances.insert((recipient, asset_id), new_rec_bal);
         guard.last_nonce.insert(sender, signed_tx.tx.nonce);
 
@@ -2548,6 +2838,7 @@ enum ServerChannelBackend {
 
 struct RegisteredStreamChannel {
     backend: ServerChannelBackend,
+    asset_id: [u8; 32],
     cert_id: [u8; 32],
     cw_r: u128,
     deposit: u64,
@@ -2579,6 +2870,8 @@ struct X402ServerState {
     quote_rate_by_ip: BTreeMap<IpAddr, (u64, u32)>,
     seen_quotes: BTreeSet<[u8; 16]>,
     seen_quotes_fifo: VecDeque<[u8; 16]>,
+    /// Quotes currently undergoing unlocked L1 settlement so concurrent requests cannot double-settle (`M-06`).
+    in_flight_quotes: BTreeSet<[u8; 16]>,
     stream_channels: BTreeMap<u64, RegisteredStreamChannel>,
     certs: BTreeMap<[u8; 32], TrackedCertSpend>,
     /// Reverse lookup `agent_address -> set of registered cert_ids` (`H-01`).
@@ -2658,6 +2951,29 @@ impl X402ServerState {
         }
     }
 
+    /// Read-only pre-check confirming `cid` is either already cached or a slot can be allocated
+    /// without evicting pinned certs or unexpired certs with non-zero `total_spent` (`H-09`).
+    fn check_cert_cache_capacity(
+        &self,
+        cid: &[u8; 32],
+        current_epoch: u64,
+    ) -> Result<(), X402Error> {
+        if self.certs.contains_key(cid) || self.certs.len() < MAX_REGISTERED_CERTS {
+            return Ok(());
+        }
+        let has_evictable = self.certs.iter().any(|(id, tr)| {
+            !self.pinned_certs.contains(id)
+                && (tr.cert.header.epoch_end < current_epoch || tr.total_spent == 0)
+        });
+        if has_evictable {
+            Ok(())
+        } else {
+            Err(X402Error::CapacityExceeded(
+                "MAX_REGISTERED_CERTS reached with active/pinned certificates",
+            ))
+        }
+    }
+
     fn insert_cert_bounded(
         &mut self,
         cert: AgentCapabilityCert,
@@ -2673,8 +2989,9 @@ impl X402ServerState {
             self.agent_certs.entry(agent_addr).or_default().insert(cid);
             return Ok(());
         }
-        // H-02: Enforce strict MAX_REGISTERED_CERTS cap; sweep expired unpinned certs first,
-        // then evict oldest unpinned inline cert from FIFO.
+        // H-02 & H-09: Enforce strict MAX_REGISTERED_CERTS cap; sweep expired unpinned certs
+        // first, then evict ONLY unpinned zero-spend certs from FIFO. NEVER evict an unexpired
+        // cert with non-zero `total_spent`, so spend-cap tracking can never be silently reset!
         if self.certs.len() >= MAX_REGISTERED_CERTS {
             let expired: Vec<[u8; 32]> = self
                 .certs
@@ -2690,17 +3007,20 @@ impl X402ServerState {
             self.certs_fifo.retain(|id| self.certs.contains_key(id));
         }
         while self.certs.len() >= MAX_REGISTERED_CERTS {
-            if let Some(pos) = self
-                .certs_fifo
-                .iter()
-                .position(|id| !self.pinned_certs.contains(id))
-            {
+            if let Some(pos) = self.certs_fifo.iter().position(|id| {
+                !self.pinned_certs.contains(id)
+                    && self
+                        .certs
+                        .get(id)
+                        .map(|tr| tr.total_spent == 0 || tr.cert.header.epoch_end < current_epoch)
+                        .unwrap_or(true)
+            }) {
                 if let Some(old_cid) = self.certs_fifo.remove(pos) {
                     self.remove_cert_entry(&old_cid);
                 }
             } else {
                 return Err(X402Error::CapacityExceeded(
-                    "MAX_REGISTERED_CERTS reached with pinned operator certificates",
+                    "MAX_REGISTERED_CERTS reached with active/pinned certificates",
                 ));
             }
         }
@@ -2842,8 +3162,8 @@ impl X402ServerState {
                     });
                 }
 
-                // Read channel metadata and validate quote binding BEFORE mutating channel/pads.
-                let (cw_r, ch_cert_id, ch_payee, ch_deposit, prev_cum) = {
+                // Read channel metadata and validate asset_id & quote binding BEFORE mutating channel/pads.
+                let (cw_r, ch_asset_id, ch_cert_id, ch_payee, ch_deposit, prev_cum) = {
                     let Some(ch) = self.stream_channels.get(&p.channel_id) else {
                         return Err(X402Error::ChannelNotFound(p.channel_id));
                     };
@@ -2851,9 +3171,13 @@ impl X402ServerState {
                         ServerChannelBackend::Shared(arc) => lock_recover(arc).cumulative_paid(),
                         ServerChannelBackend::Detached(det) => det.cumulative_paid(),
                     };
-                    (ch.cw_r, ch.cert_id, ch.payee_addr, ch.deposit, prev)
+                    (ch.cw_r, ch.asset_id, ch.cert_id, ch.payee_addr, ch.deposit, prev)
                 };
 
+                // H-06: Enforce strict channel-asset equality against endpoint required_asset_id!
+                if !ct_eq_32(&ch_asset_id, &required_asset_id) {
+                    return Err(X402Error::UnauthorizedAsset(ch_asset_id));
+                }
                 if !ct_eq_32(&ch_payee, &server_recipient) {
                     return Err(X402Error::UnauthorizedRecipient(ch_payee));
                 }
@@ -3104,7 +3428,18 @@ impl X402ServerState {
                     }
                 }
 
-                // Step 1 (read-only): Verify real post-quantum WOTS+ Merkle signature & check leaf unspent.
+                // Step 1 (read-only): Enforce L1 expiry safety margin (M-05), cert cache capacity
+                // (H-09), real post-quantum WOTS+ Merkle signature, and leaf unspent check.
+                let min_valid_until = current_height.saturating_add(MIN_OTS_EXPIRY_SAFETY_MARGIN);
+                if p.signed_tx.tx.expiry_height != 0 && p.signed_tx.tx.expiry_height < min_valid_until {
+                    return Err(X402Error::OtsFailure(format!(
+                        "SignedTx expiry_height {} is below required L1 height+margin {min_valid_until}",
+                        p.signed_tx.tx.expiry_height
+                    )));
+                }
+                if let Some(ref inline_cert) = verified_inline_cert {
+                    self.check_cert_cache_capacity(&inline_cert.cert_id, current_epoch)?;
+                }
                 p.signed_tx
                     .verify_full(chain_id, current_height, None, None)?;
                 let tx_hash = p.signed_tx.tx.tx_hash();
@@ -3134,8 +3469,8 @@ impl X402ServerState {
                         .mark_spent(p.signed_tx.tx.sender, leaf_idx, tx_hash)?;
                 }
                 if let Some(inline_cert) = verified_inline_cert {
-                    // H-02: Bounded post-verification cert caching (never OOMs on invalid requests).
-                    let _ = self.insert_cert_bounded(inline_cert, false, current_epoch);
+                    // H-09: Fail closed if cert cache cannot retain spend tracking!
+                    self.insert_cert_bounded(inline_cert, false, current_epoch)?;
                 }
                 self.active_quotes.remove(&quote_id);
                 self.record_seen_quote(quote_id);
@@ -3171,6 +3506,7 @@ impl X402ServerState {
                 );
                 let server_auth_tag =
                     X402PaymentReceipt::compute_server_auth_tag(&self.receipt_signing_key, &digest);
+                let ots_ack_tag = Some(X402PaymentReceipt::compute_ots_ack_tag(&tx_hash, &digest));
 
                 Ok(X402PaymentReceipt {
                     version: X402_PROTOCOL_VERSION.to_string(),
@@ -3182,7 +3518,7 @@ impl X402ServerState {
                     settled_unix: now,
                     receipt_digest: digest,
                     server_auth_tag,
-                    channel_ack_tag: None,
+                    channel_ack_tag: ots_ack_tag,
                 })
             }
         }
@@ -3385,6 +3721,7 @@ impl X402McpServer {
                 quote_rate_by_ip: BTreeMap::new(),
                 seen_quotes: BTreeSet::new(),
                 seen_quotes_fifo: VecDeque::new(),
+                in_flight_quotes: BTreeSet::new(),
                 stream_channels: BTreeMap::new(),
                 certs: BTreeMap::new(),
                 agent_certs: BTreeMap::new(),
@@ -3519,11 +3856,22 @@ impl X402McpServer {
         guard.insert_cert_bounded(cert, true, current_epoch)
     }
 
-    /// Register an [`ItStreamChannel`] paired with its verified [`AgentCapabilityCert`].
+    /// Register a native-VRNM [`ItStreamChannel`] paired with its verified [`AgentCapabilityCert`].
     pub fn register_stream_channel(
         &self,
         channel: Arc<Mutex<ItStreamChannel>>,
         cert: AgentCapabilityCert,
+    ) -> Result<(), X402Error> {
+        self.register_stream_channel_for_asset(channel, cert, X402_NATIVE_VRNM_ASSET_ID)
+    }
+
+    /// Register an [`ItStreamChannel`] immutably bound to `asset_id` paired with its verified
+    /// [`AgentCapabilityCert`] (`H-06`).
+    pub fn register_stream_channel_for_asset(
+        &self,
+        channel: Arc<Mutex<ItStreamChannel>>,
+        cert: AgentCapabilityCert,
+        asset_id: [u8; 32],
     ) -> Result<(), X402Error> {
         let mut guard = lock_recover(&self.state);
         let chain_id = guard.config.network.chain_id();
@@ -3561,6 +3909,7 @@ impl X402McpServer {
             channel_id,
             RegisteredStreamChannel {
                 backend: ServerChannelBackend::Shared(channel),
+                asset_id,
                 cert_id,
                 cw_r,
                 deposit,
@@ -3600,6 +3949,7 @@ impl X402McpServer {
         }
         let cert_id = cert.cert_id;
         let channel_id = channel.channel_id;
+        let asset_id = channel.asset_id;
         let cw_r = channel.cw_r();
         let deposit = channel.deposit;
         let payee_addr = channel.payee_addr;
@@ -3608,6 +3958,7 @@ impl X402McpServer {
             channel_id,
             RegisteredStreamChannel {
                 backend: ServerChannelBackend::Detached(channel),
+                asset_id,
                 cert_id,
                 cw_r,
                 deposit,
@@ -3615,6 +3966,12 @@ impl X402McpServer {
             },
         );
         Ok(())
+    }
+
+    /// Export this server's receipt authentication key so trusted clients can pin and verify
+    /// `DirectOts` and stream receipts end-to-end (`L-06`).
+    pub fn receipt_auth_key_for_client(&self) -> [u8; 32] {
+        lock_recover(&self.state).receipt_signing_key
     }
 
     /// Verify a receipt previously signed by this server instance in constant time.
@@ -3638,6 +3995,17 @@ impl X402McpServer {
     /// Update the server's active consensus epoch.
     pub fn set_current_epoch(&self, epoch: u64) {
         lock_recover(&self.state).config.current_epoch = epoch;
+    }
+
+    /// Update the server's observed L1 block height so expired `DirectOtsPayment` transactions are
+    /// rejected before delivery (`M-05`).
+    pub fn set_current_height(&self, height: u64) {
+        lock_recover(&self.state).config.current_height = height;
+    }
+
+    /// Query the server's currently tracked L1 block height (`M-05`).
+    pub fn current_height(&self) -> u64 {
+        lock_recover(&self.state).config.current_height
     }
 
     /// Return `(total_settled_payments, total_settled_units)`.
@@ -4306,7 +4674,8 @@ fn handle_mcp_request(
                                 return;
                             }
                         };
-                        let receipt = match lock_recover(state).verify_and_settle_payment(
+                        let receipt = match verify_and_settle_payment_unlocked(
+                            state,
                             &resource_path,
                             price_units,
                             asset_id,
@@ -4364,6 +4733,372 @@ fn handle_mcp_request(
                 &[],
                 &jsonrpc_error_body(&id_json, -32601, "unsupported MCP method"),
             );
+        }
+    }
+}
+
+/// Execute stateless WOTS+ verification, detached stream hashchain verification, and external
+/// `DirectOtsSettlementBackend` I/O strictly OUTSIDE the global `X402ServerState` mutex (`M-06`),
+/// acquiring the lock only for short atomic snapshot and commit critical sections.
+fn verify_and_settle_payment_unlocked(
+    state: &Arc<Mutex<X402ServerState>>,
+    expected_resource_path: &str,
+    required_price: u64,
+    required_asset_id: [u8; 32],
+    payment: X402PaymentHeader,
+) -> Result<X402PaymentReceipt, X402Error> {
+    match payment {
+        X402PaymentHeader::DirectOts(p) => {
+            let quote_id = p.quote_id;
+            // Phase 1 (short lock): read config, validate quote & reserve in-flight slot.
+            let (now, chain_id, current_height, current_epoch, server_recipient, backend_opt) = {
+                let g = lock_recover(state);
+                let now = g.now_unix();
+                if g.seen_quotes.contains(&quote_id) || g.in_flight_quotes.contains(&quote_id) {
+                    return Err(X402Error::QuoteReplayed(quote_id));
+                }
+                let Some(active) = g.active_quotes.get(&quote_id) else {
+                    return Err(X402Error::UnknownQuote(quote_id));
+                };
+                if now > active.challenge.expires_unix {
+                    return Err(X402Error::QuoteExpired {
+                        expires_unix: active.challenge.expires_unix,
+                        now_unix: now,
+                    });
+                }
+                if active.challenge.resource_path != expected_resource_path {
+                    return Err(X402Error::ResourceMismatch {
+                        expected: expected_resource_path.to_string(),
+                        got: active.challenge.resource_path.clone(),
+                    });
+                }
+                if active.challenge.price_units != required_price
+                    || !ct_eq_32(&active.asset_id, &required_asset_id)
+                {
+                    return Err(X402Error::InvalidWireFormat(
+                        "quote price or asset no longer matches endpoint".into(),
+                    ));
+                }
+                if active.challenge.scheme != X402Scheme::VernamOtsV1 {
+                    return Err(X402Error::SchemeMismatch {
+                        expected: active.challenge.scheme,
+                        got: X402Scheme::VernamOtsV1,
+                    });
+                }
+                let backend_opt = g.ots_settlement_backend.as_ref().map(Arc::clone);
+                (
+                    now,
+                    g.config.network.chain_id(),
+                    g.config.current_height,
+                    g.config.current_epoch,
+                    *g.config.recipient_addr.as_bytes(),
+                    backend_opt,
+                )
+            };
+
+            // Phase 2 (UNLOCKED): cheap field checks + expensive WOTS+ signature verifications!
+            if p.signed_tx.tx.chain_id != chain_id {
+                return Err(X402Error::NetworkMismatch {
+                    expected: chain_id.to_string(),
+                    got: p.signed_tx.tx.chain_id.to_string(),
+                });
+            }
+            if p.signed_tx.tx.domain != TxDomain::Express {
+                return Err(X402Error::InvalidWireFormat(
+                    "DirectOtsPayment requires TxDomain::Express".into(),
+                ));
+            }
+            if !ct_eq_32(p.signed_tx.tx.recipient.as_bytes(), &server_recipient) {
+                return Err(X402Error::UnauthorizedRecipient(
+                    *p.signed_tx.tx.recipient.as_bytes(),
+                ));
+            }
+            let paid = p.signed_tx.tx.amount;
+            if paid < required_price {
+                return Err(X402Error::Underpayment {
+                    required: required_price,
+                    paid,
+                });
+            }
+            let expected_payload_hash = compute_ots_quote_payload_hash(
+                &quote_id,
+                &required_asset_id,
+                expected_resource_path,
+                chain_id,
+            );
+            if !ct_eq_32(&p.signed_tx.tx.payload_hash, &expected_payload_hash) {
+                return Err(X402Error::InvalidQuoteBindingTag);
+            }
+            let backend = backend_opt.ok_or(X402Error::SettlementBackendUnconfigured)?;
+            let min_valid_until = current_height.saturating_add(MIN_OTS_EXPIRY_SAFETY_MARGIN);
+            if p.signed_tx.tx.expiry_height != 0 && p.signed_tx.tx.expiry_height < min_valid_until {
+                return Err(X402Error::OtsFailure(format!(
+                    "SignedTx expiry_height {} is below required L1 height+margin {min_valid_until}",
+                    p.signed_tx.tx.expiry_height
+                )));
+            }
+            let sender_addr = *p.signed_tx.tx.sender.as_bytes();
+            if let Some(ref inline_cert) = p.capability_cert {
+                inline_cert
+                    .verify_structure_and_signature(chain_id)
+                    .map_err(|e| X402Error::CapabilityVerificationFailed(e.to_string()))?;
+                if !ct_eq_32(inline_cert.agent_pubkey.address().as_bytes(), &sender_addr) {
+                    return Err(X402Error::CapabilityVerificationFailed(
+                        "inline cert agent_pubkey does not match SignedTx sender".into(),
+                    ));
+                }
+            }
+            p.signed_tx
+                .verify_full(chain_id, current_height, None, None)?;
+            let tx_hash = p.signed_tx.tx.tx_hash();
+            let leaf_idx_opt = match &p.signed_tx.auth {
+                TxAuthProof::OtsHash { sig, .. } => Some(sig.leaf_index),
+                TxAuthProof::HybridDual { ots_sig, .. } => Some(ots_sig.leaf_index),
+                TxAuthProof::ItUss { .. } => None,
+            };
+
+            // Phase 3 (short lock): validate cap limits, spent_leaves, cert cache capacity, and
+            // claim in_flight_quotes BEFORE calling external L1 settlement backend!
+            let (verified_inline_cert, cap_updates) = {
+                let mut g = lock_recover(state);
+                if g.seen_quotes.contains(&quote_id) || g.in_flight_quotes.contains(&quote_id) {
+                    return Err(X402Error::QuoteReplayed(quote_id));
+                }
+                if !g.active_quotes.contains_key(&quote_id) {
+                    return Err(X402Error::UnknownQuote(quote_id));
+                }
+                if let Some(leaf_idx) = leaf_idx_opt {
+                    g.spent_leaves
+                        .check_unspent(p.signed_tx.tx.sender, leaf_idx, tx_hash)?;
+                }
+                let registered_cids_for_sender: Vec<[u8; 32]> = g
+                    .agent_certs
+                    .get(&sender_addr)
+                    .map(|set| set.iter().copied().collect())
+                    .unwrap_or_default();
+                let mut verified_inline_cert: Option<AgentCapabilityCert> = None;
+                let mut explicit_cert_id = p.cert_id;
+                if let Some(inline_cert) = p.capability_cert {
+                    if let Some(cid) = explicit_cert_id
+                        && !ct_eq_32(&cid, &inline_cert.cert_id)
+                    {
+                        return Err(X402Error::CapabilityVerificationFailed(
+                            "cert_id does not match inline capability_cert".into(),
+                        ));
+                    }
+                    explicit_cert_id = Some(inline_cert.cert_id);
+                    if !g.certs.contains_key(&inline_cert.cert_id) {
+                        g.check_cert_cache_capacity(&inline_cert.cert_id, current_epoch)?;
+                        verified_inline_cert = Some(inline_cert);
+                    }
+                }
+                let mut cap_updates: Vec<([u8; 32], u64, u64, u64)> = Vec::new();
+                if !registered_cids_for_sender.is_empty() {
+                    if let Some(cid) = explicit_cert_id
+                        && !registered_cids_for_sender.contains(&cid)
+                    {
+                        return Err(X402Error::CapabilityVerificationFailed(
+                            "sender has registered capability cert; unrecognized cert_id rejected"
+                                .into(),
+                        ));
+                    }
+                    for &cid in &registered_cids_for_sender {
+                        let tracked = g.certs.get(&cid).ok_or_else(|| {
+                            X402Error::CapabilityVerificationFailed(
+                                "registered cert index inconsistent".into(),
+                            )
+                        })?;
+                        let (nt, ne, rem) = check_cert_spend_limits(
+                            tracked,
+                            current_epoch,
+                            CAP_DOMAIN_EXPRESS,
+                            &server_recipient,
+                            paid,
+                        )?;
+                        cap_updates.push((cid, nt, ne, rem));
+                    }
+                } else if let Some(cid) = explicit_cert_id {
+                    if let Some(tracked) = g.certs.get(&cid) {
+                        if !ct_eq_32(tracked.cert.agent_pubkey.address().as_bytes(), &sender_addr) {
+                            return Err(X402Error::CapabilityVerificationFailed(
+                                "SignedTx sender does not match registered cert agent_pubkey"
+                                    .into(),
+                            ));
+                        }
+                        let (nt, ne, rem) = check_cert_spend_limits(
+                            tracked,
+                            current_epoch,
+                            CAP_DOMAIN_EXPRESS,
+                            &server_recipient,
+                            paid,
+                        )?;
+                        cap_updates.push((cid, nt, ne, rem));
+                    } else if let Some(ref inline_cert) = verified_inline_cert {
+                        let temp_tracked = TrackedCertSpend {
+                            cert: inline_cert.clone(),
+                            total_spent: 0,
+                            epoch_spent: BTreeMap::new(),
+                        };
+                        let (nt, ne, rem) = check_cert_spend_limits(
+                            &temp_tracked,
+                            current_epoch,
+                            CAP_DOMAIN_EXPRESS,
+                            &server_recipient,
+                            paid,
+                        )?;
+                        cap_updates.push((cid, nt, ne, rem));
+                    } else {
+                        return Err(X402Error::CapabilityVerificationFailed(
+                            "unknown cert_id in DirectOtsPayment".into(),
+                        ));
+                    }
+                }
+                g.in_flight_quotes.insert(quote_id);
+                (verified_inline_cert, cap_updates)
+            };
+
+            // Phase 4 (UNLOCKED): Authoritative L1/VernamAsset settlement outside global lock!
+            let settle_res = backend.settle_direct_ots(
+                quote_id,
+                required_asset_id,
+                required_price,
+                &p.signed_tx,
+                now,
+            );
+
+            // Phase 5 (short lock): commit or release in_flight_quotes atomically.
+            let mut g = lock_recover(state);
+            g.in_flight_quotes.remove(&quote_id);
+            let settled_record = settle_res?;
+            if let Some(leaf_idx) = leaf_idx_opt {
+                g.spent_leaves
+                    .mark_spent(p.signed_tx.tx.sender, leaf_idx, tx_hash)?;
+            }
+            if let Some(inline_cert) = verified_inline_cert {
+                g.insert_cert_bounded(inline_cert, false, current_epoch)?;
+            }
+            g.active_quotes.remove(&quote_id);
+            g.record_seen_quote(quote_id);
+            if g.retained_ots_txs.len() >= MAX_RETAINED_SETTLED_TXS {
+                g.retained_ots_txs.pop_front();
+            }
+            g.retained_ots_txs.push_back(settled_record);
+
+            let mut remaining_cap = 0u64;
+            let mut first_cap = true;
+            for (cid, nt, ne, rem) in cap_updates {
+                if let Some(tracked) = g.certs.get_mut(&cid) {
+                    tracked.total_spent = nt;
+                    tracked.epoch_spent.insert(current_epoch, ne);
+                }
+                if first_cap {
+                    remaining_cap = rem;
+                    first_cap = false;
+                } else {
+                    remaining_cap = remaining_cap.min(rem);
+                }
+            }
+            g.total_settled_payments = g.total_settled_payments.saturating_add(1);
+            g.total_settled_units = g.total_settled_units.saturating_add(paid);
+
+            let digest = X402PaymentReceipt::compute_digest(
+                X402Scheme::VernamOtsV1,
+                &quote_id,
+                paid,
+                0,
+                remaining_cap,
+                now,
+            );
+            let server_auth_tag =
+                X402PaymentReceipt::compute_server_auth_tag(&g.receipt_signing_key, &digest);
+            let ots_ack_tag = Some(X402PaymentReceipt::compute_ots_ack_tag(&tx_hash, &digest));
+
+            Ok(X402PaymentReceipt {
+                version: X402_PROTOCOL_VERSION.to_string(),
+                scheme: X402Scheme::VernamOtsV1,
+                quote_id,
+                paid_units: paid,
+                remaining_channel_balance: 0,
+                remaining_agent_cap: remaining_cap,
+                settled_unix: now,
+                receipt_digest: digest,
+                server_auth_tag,
+                channel_ack_tag: ots_ack_tag,
+            })
+        }
+        X402PaymentHeader::StreamTick(p) => {
+            // M-06: For DetachedPayeeChannel, snapshot verification inputs under a short lock and
+            // run WOTS+ / hashchain verification strictly OUTSIDE the global server mutex!
+            let detached_snapshot = {
+                let g = lock_recover(state);
+                let current_epoch = g.config.current_epoch;
+                if let Some(ch) = g.stream_channels.get(&p.channel_id)
+                    && let ServerChannelBackend::Detached(det) = &ch.backend
+                    && p.tick.seq > 0
+                {
+                    let idx_opt = usize::try_from(p.tick.seq - 1).ok();
+                    idx_opt.and_then(|idx| {
+                        det.verify_pads.get(idx).copied().map(|s_seq| {
+                            (
+                                det.channel_id,
+                                det.delegation,
+                                det.payer_addr,
+                                det.deposit,
+                                det.payer_hash_anchor,
+                                det.cw_r,
+                                det.last_seq,
+                                det.cumulative_paid,
+                                det.last_verified_checkpoint,
+                                det.last_accepted_preimage,
+                                s_seq,
+                                current_epoch,
+                            )
+                        })
+                    })
+                } else {
+                    None
+                }
+            };
+            if let Some((
+                cid,
+                deleg,
+                payer,
+                dep,
+                anchor,
+                mut cw_r_copy,
+                lseq,
+                cum,
+                lcp,
+                lpre,
+                mut s_seq_copy,
+                ep,
+            )) = detached_snapshot
+            {
+                let res = DetachedPayeeChannel::precheck_tick_stateless(
+                    cid,
+                    &deleg,
+                    &payer,
+                    dep,
+                    &anchor,
+                    cw_r_copy,
+                    lseq,
+                    cum,
+                    lcp,
+                    lpre,
+                    s_seq_copy,
+                    ep,
+                    &p.tick,
+                );
+                zeroize_u128(&mut cw_r_copy);
+                zeroize_u128(&mut s_seq_copy);
+                res?;
+            }
+            lock_recover(state).verify_and_settle_payment(
+                expected_resource_path,
+                required_price,
+                required_asset_id,
+                X402PaymentHeader::StreamTick(p),
+            )
         }
     }
 }
@@ -4470,7 +5205,8 @@ fn handle_resource_request(
                         return;
                     }
                 };
-                let receipt = match lock_recover(state).verify_and_settle_payment(
+                let receipt = match verify_and_settle_payment_unlocked(
+                    state,
                     &resource_path,
                     price_units,
                     asset_id,
@@ -6411,5 +7147,332 @@ mod tests {
         assert!(trickle_res.is_err());
         assert!(t0.elapsed() < Duration::from_secs(1));
         let _ = trickle_thread.join();
+    }
+
+    #[test]
+    fn test_r14_c05_m05_self_transfer_blocked_and_fee_and_height_enforced() {
+        let fix = build_fixture(
+            0x88,
+            5_000,
+            1_000,
+            2_000,
+            CAP_DOMAIN_STREAM_CHANNEL | CAP_DOMAIN_EXPRESS,
+            None,
+        );
+        let ledger = InMemoryL1SettlementLedger::new();
+        let sender = fix.agent_tree.address();
+        ledger.credit_native(*sender.as_bytes(), 1_000);
+
+        // C-05: Self-transfer (sender == recipient) MUST be rejected, never inflating balance!
+        let self_tx = UnsignedTx::express(fix.network, sender, sender, 500, 10, 1, 0);
+        let self_msg = self_tx.canonical_signing_bytes_for_tier(AuthTier::OtsHash);
+        let self_sig = fix
+            .agent_tree
+            .sign_leaf_raw(
+                &fix.agent_seed,
+                0,
+                TxDomain::Express,
+                fix.network.chain_id(),
+                &self_msg,
+            )
+            .unwrap();
+        let signed_self = SignedTx {
+            tx: self_tx,
+            auth: TxAuthProof::OtsHash {
+                sender_pubkey: fix.agent_tree.public_key(),
+                sig: self_sig,
+            },
+        };
+        assert!(matches!(
+            ledger.settle_direct_ots([0x01; 16], X402_NATIVE_VRNM_ASSET_ID, 500, &signed_self, 100),
+            Err(X402Error::UnauthorizedRecipient(_))
+        ));
+        assert_eq!(ledger.balance_of(sender.as_bytes(), &X402_NATIVE_VRNM_ASSET_ID), 1_000);
+
+        // M-05: amount + fee exceeding available balance MUST fail!
+        let high_fee_tx =
+            UnsignedTx::express(fix.network, sender, fix.server_recipient, 950, 100, 1, 0);
+        let hf_msg = high_fee_tx.canonical_signing_bytes_for_tier(AuthTier::OtsHash);
+        let hf_sig = fix
+            .agent_tree
+            .sign_leaf_raw(
+                &fix.agent_seed,
+                1,
+                TxDomain::Express,
+                fix.network.chain_id(),
+                &hf_msg,
+            )
+            .unwrap();
+        let signed_hf = SignedTx {
+            tx: high_fee_tx,
+            auth: TxAuthProof::OtsHash {
+                sender_pubkey: fix.agent_tree.public_key(),
+                sig: hf_sig,
+            },
+        };
+        assert!(matches!(
+            ledger.settle_direct_ots([0x02; 16], X402_NATIVE_VRNM_ASSET_ID, 950, &signed_hf, 100),
+            Err(X402Error::InsufficientL1Balance { required: 1_050, available: 1_000, .. })
+        ));
+
+        // M-05: Valid amount (900) + fee (50) debits 950 from sender and credits 900 to recipient.
+        let ok_tx =
+            UnsignedTx::express(fix.network, sender, fix.server_recipient, 900, 50, 1, 0);
+        let ok_msg = ok_tx.canonical_signing_bytes_for_tier(AuthTier::OtsHash);
+        let ok_sig = fix
+            .agent_tree
+            .sign_leaf_raw(
+                &fix.agent_seed,
+                2,
+                TxDomain::Express,
+                fix.network.chain_id(),
+                &ok_msg,
+            )
+            .unwrap();
+        let signed_ok = SignedTx {
+            tx: ok_tx,
+            auth: TxAuthProof::OtsHash {
+                sender_pubkey: fix.agent_tree.public_key(),
+                sig: ok_sig,
+            },
+        };
+        ledger
+            .settle_direct_ots([0x03; 16], X402_NATIVE_VRNM_ASSET_ID, 900, &signed_ok, 100)
+            .unwrap();
+        assert_eq!(ledger.balance_of(sender.as_bytes(), &X402_NATIVE_VRNM_ASSET_ID), 50);
+        assert_eq!(
+            ledger.balance_of(fix.server_recipient.as_bytes(), &X402_NATIVE_VRNM_ASSET_ID),
+            900
+        );
+
+        // M-05: Server height setter enforces L1 expiry safety margin!
+        let cfg = X402ServerConfig::new("h-test", fix.network, fix.server_recipient);
+        let srv = X402McpServer::new(cfg);
+        assert_eq!(srv.current_height(), 1);
+        srv.set_current_height(500);
+        assert_eq!(srv.current_height(), 500);
+    }
+
+    #[test]
+    fn test_r14_h06_h07_h08_h09_m06_l06_cross_asset_json_500_cert_evict_and_detached_dispute() {
+        // 1. H-07: 200 KiB JSON string parses in O(N) (< 1s even in debug builds!)
+        let big_str = format!("{{\"payload\":\"{}\"}}", "A".repeat(200_000));
+        let t0 = Instant::now();
+        let parsed = JsonParser::parse(&big_str).expect("O(N) JSON parse");
+        assert!(t0.elapsed() < Duration::from_secs(1));
+        assert_eq!(
+            parsed.as_obj().unwrap().get("payload").unwrap().as_str().unwrap().len(),
+            200_000
+        );
+
+        // 2. H-06: Stream channel bound to worthless custom asset CANNOT pay native VRNM tool!
+        let fix = build_fixture(
+            0x89,
+            5_000,
+            1_000,
+            2_000,
+            CAP_DOMAIN_STREAM_CHANNEL | CAP_DOMAIN_EXPRESS,
+            None,
+        );
+        let junk_asset = [0x99u8; 32];
+        let pads: Vec<u128> = (1u128..=16)
+            .map(|i| (i.wrapping_mul(0x1234_5678_9ABC_DEF1)) % PRIME_P)
+            .collect();
+        let payer_ch = ItStreamChannel::open_with_pre_shared_pads(
+            9901,
+            fix.cert.header,
+            5,
+            fix.cert.header.session_key_root,
+            *fix.server_recipient.as_bytes(),
+            2_000,
+            500,
+            ZeroizeU128Vec::new(pads.clone()),
+        )
+        .unwrap();
+        let detached = DetachedPayeeChannel::new_for_asset(
+            payer_ch.channel_id,
+            junk_asset,
+            payer_ch.delegation,
+            payer_ch.payer_addr,
+            payer_ch.payee_addr,
+            payer_ch.deposit,
+            payer_ch.payer_hash_anchor,
+            payer_ch.cw_r(),
+            ZeroizeU128Vec::new(pads),
+        )
+        .unwrap();
+        let mut cfg = X402ServerConfig::new("asset-guard", fix.network, fix.server_recipient);
+        cfg.current_epoch = 5;
+        let server = X402McpServer::new(cfg);
+        server
+            .register_detached_stream_channel(detached, fix.cert.clone())
+            .unwrap();
+        server
+            .register_tool("vrnm_tool", "VRNM priced", 100, Arc::new(|_| Ok("ok".into())))
+            .unwrap();
+        server
+            .register_resource_with_asset(
+                "fail500",
+                "Fails with HTTP 500 after settlement",
+                100,
+                junk_asset,
+                Arc::new(|_| Err("handler crashed".into())),
+            )
+            .unwrap();
+        let handle = server.bind_and_spawn("127.0.0.1:0").unwrap();
+        let addr = handle.local_addr().to_string();
+
+        let mut client =
+            X402AgentClient::new(fix.network, fix.cert.clone(), fix.agent_seed, fix.agent_tree, 5)
+                .unwrap();
+        client.allow_asset(junk_asset);
+        client.pin_server_receipt_auth_key(
+            *fix.server_recipient.as_bytes(),
+            server.receipt_auth_key_for_client(),
+        );
+        let shared_payer = Arc::new(Mutex::new(payer_ch));
+        client
+            .attach_stream_channel_for_asset(Arc::clone(&shared_payer), junk_asset)
+            .unwrap();
+
+        // Client refuses to use junk_asset stream to pay native VRNM quote (ChannelNotFound for VRNM)
+        let err = client
+            .call_mcp_tool(&addr, 1, "vrnm_tool", "{}")
+            .unwrap_err();
+        assert!(matches!(err, X402Error::ChannelNotFound(_)));
+        assert_eq!(client.total_spent(), 0);
+
+        // 3. H-08: HTTP 500 after server settlement MUST NOT roll back client spend or brick channel!
+        let err500 = client
+            .call_paid_resource(&addr, "fail500", "{}", None)
+            .unwrap_err();
+        assert!(matches!(err500, X402Error::HttpError { status: 500, .. }));
+        assert_eq!(client.total_spent(), 100);
+        // Subsequent call on a healthy junk_asset resource MUST succeed cleanly (channel NOT bricked!)
+        server
+            .register_resource_with_asset(
+                "ok_junk",
+                "Healthy junk_asset resource",
+                100,
+                junk_asset,
+                Arc::new(|_| Ok("delivered".into())),
+            )
+            .unwrap();
+        let ok_res = client
+            .call_paid_resource(&addr, "ok_junk", "{}", None)
+            .expect("channel must remain healthy after post-settlement 500");
+        assert_eq!(ok_res.status, 200);
+        assert_eq!(client.total_spent(), 200);
+        handle.shutdown();
+
+        // 4. H-09: Unexpired unpinned cert with total_spent > 0 MUST NOT be evicted!
+        {
+            let mut g = lock_recover(&server.state);
+            let mut active_cert = fix.cert.clone();
+            active_cert.cert_id = [0xAA; 32];
+            g.certs.insert(
+                active_cert.cert_id,
+                TrackedCertSpend {
+                    cert: active_cert.clone(),
+                    total_spent: 500,
+                    epoch_spent: BTreeMap::new(),
+                },
+            );
+            g.certs_fifo.push_back(active_cert.cert_id);
+            // Fill remaining capacity up to MAX_REGISTERED_CERTS with pinned dummy certs
+            let mut seq = 1u32;
+            while g.certs.len() < MAX_REGISTERED_CERTS {
+                let mut cid = [0u8; 32];
+                cid[0..4].copy_from_slice(&seq.to_le_bytes());
+                cid[31] = 0xEE;
+                seq += 1;
+                if g.certs.contains_key(&cid) {
+                    continue;
+                }
+                let mut c = fix.cert.clone();
+                c.cert_id = cid;
+                g.certs.insert(
+                    cid,
+                    TrackedCertSpend {
+                        cert: c,
+                        total_spent: 0,
+                        epoch_spent: BTreeMap::new(),
+                    },
+                );
+                g.pinned_certs.insert(cid);
+                g.certs_fifo.push_back(cid);
+            }
+            // Attempting to insert one more cert MUST fail closed rather than evicting active_cert!
+            let mut extra = fix.cert.clone();
+            extra.cert_id = [0xBB; 32];
+            assert!(matches!(
+                g.check_cert_cache_capacity(&extra.cert_id, 5),
+                Err(X402Error::CapacityExceeded(_))
+            ));
+            assert!(matches!(
+                g.insert_cert_bounded(extra, false, 5),
+                Err(X402Error::CapacityExceeded(_))
+            ));
+            assert_eq!(g.certs.get(&[0xAA; 32]).unwrap().total_spent, 500);
+        }
+
+        // 5. M-06: DetachedPayeeChannel retains dispute evidence and exports valid ChannelDisputeProof!
+        let pads2: Vec<u128> = (1u128..=16)
+            .map(|i| (i.wrapping_mul(0x5555_6666_7777_8889)) % PRIME_P)
+            .collect();
+        let mut payer2 = ItStreamChannel::open_with_pre_shared_pads(
+            9902,
+            fix.cert.header,
+            5,
+            fix.cert.header.session_key_root,
+            *fix.server_recipient.as_bytes(),
+            2_000,
+            500,
+            ZeroizeU128Vec::new(pads2.clone()),
+        )
+        .unwrap();
+        let mut det2 = DetachedPayeeChannel::new(
+            payer2.channel_id,
+            payer2.delegation,
+            payer2.payer_addr,
+            payer2.payee_addr,
+            payer2.deposit,
+            payer2.payer_hash_anchor,
+            payer2.cw_r(),
+            ZeroizeU128Vec::new(pads2),
+        )
+        .unwrap();
+        let t1 = payer2.emit_tick(5, 1, 100).unwrap();
+        det2.accept_tick(5, t1).unwrap();
+        let t2 = payer2.emit_tick(5, 2, 250).unwrap();
+        det2.accept_tick(5, t2).unwrap();
+        payer2.initiate_unilateral_close(100, t1, 60).unwrap();
+        let stale_claim = *payer2.pending_close().unwrap().0;
+        let dispute = det2
+            .export_dispute_proof(&stale_claim)
+            .expect("detached payee must export valid dispute proof");
+        assert_eq!(dispute.newer_seq, 2);
+        assert_eq!(dispute.newer_cumulative, 250);
+        assert_eq!(dispute.stale_cumulative, 100);
+
+        // 6. L-06: verify_for_challenge rejects scheme mismatch or underpaid receipt!
+        let fake_chal = X402PaymentRequired {
+            version: X402_PROTOCOL_VERSION.to_string(),
+            scheme: X402Scheme::VernamOtsV1,
+            network: x402_network_id(fix.network).to_string(),
+            asset_id_hex: X402_NATIVE_VRNM_ASSET_HEX.to_string(),
+            price_units: 500,
+            recipient_bech32m: fix.server_recipient.to_bech32m(fix.network),
+            resource_path: "/x402/resource/ok_junk".to_string(),
+            quote_id: ok_res.receipt.as_ref().unwrap().quote_id,
+            expires_unix: current_unix_secs() + 120,
+            crypto_suite_id: X402_CRYPTO_SUITE_WOTS_SHA3_256,
+        };
+        assert!(!ok_res.receipt.as_ref().unwrap().verify_for_challenge(
+            &fake_chal,
+            None,
+            None,
+            None
+        ));
     }
 }

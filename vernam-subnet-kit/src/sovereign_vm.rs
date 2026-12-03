@@ -35,7 +35,7 @@ use vernam_rs::ots_sig::{
 use crate::sovereign_assets::is_safe_ascii_name;
 use crate::sovereign_subnet::{
     CustomStateMachine, MAX_ADAPTER_ID_LEN, MAX_STF_PAYLOAD_BYTES, SovereignSubnetError, StfInput,
-    StfOutput, compute_stf_state_root,
+    StfOutput, SubnetId, compute_stf_state_root,
 };
 
 /// Number of general-purpose 128-bit registers (`r0..r31`).
@@ -89,8 +89,11 @@ const VM_PROGRAM_VERSION: u8 = 1;
 /// Canonical binary magic header for [`VmKvStore`].
 const VM_KV_MAGIC: [u8; 4] = *b"VKV1";
 
-/// Canonical binary magic header for [`VmBlockPayload`].
-const VM_PAYLOAD_MAGIC: [u8; 4] = *b"VPL1";
+/// Canonical binary magic header for [`VmSubnetState`] (`C-03`, `C-04`, `H-04`).
+const VM_SUBNET_STATE_MAGIC: [u8; 4] = *b"VMS2";
+
+/// Canonical binary magic header for [`VmBlockPayload`] (`C-04`).
+const VM_PAYLOAD_MAGIC: [u8; 4] = *b"VPL2";
 
 /// Domain tag for deterministic [`VmProgram::program_id`] derivation.
 const VM_PROGRAM_ID_DOMAIN: &[u8] = b"VRNM-VM-PROG-V1";
@@ -102,7 +105,7 @@ const VM_SHA3_OP_DOMAIN: &[u8] = b"VRNM-VM-HASH2-V1";
 const VM_RECEIPTS_DOMAIN: &[u8] = b"VRNM-VM-RCPT-V1";
 
 /// Domain tag for deterministic `VmSubnetEngine` adapter hash.
-const VM_ENGINE_HASH_DOMAIN: &[u8] = b"VRNM-VM-ENGINE-V1";
+const VM_ENGINE_HASH_DOMAIN: &[u8] = b"VRNM-VM-ENGINE-V2";
 
 /// Domain tag for root capability grant signing and ID derivation.
 const VM_CAP_ROOT_DOMAIN: &[u8] = b"VRNM-CAP-ROOT-V1";
@@ -116,11 +119,8 @@ const VM_CAP_SPEND_DOMAIN: &[u8] = b"VRNM-CAP-SPEND-V1";
 /// Domain tag for WOTS+-authenticated capability tree revocation requests (`HIGH-05`).
 const VM_CAP_REVOKE_DOMAIN: &[u8] = b"VRNM-CAP-REVOKE-V1";
 
-/// Domain tag for WOTS+-authenticated [`VmBlockPayload`] execution requests (`MED-07`).
-const VM_PAYLOAD_SIGN_DOMAIN: &[u8] = b"VRNM-VM-PAYLOAD-V1";
-
-/// Domain tag for deterministic in-KV balance settlement keys (`MED-07`).
-const VM_BAL_KEY_DOMAIN: &[u8] = b"VRNM-VM-BAL-V1";
+/// Domain tag for WOTS+-authenticated [`VmBlockPayload`] execution requests (`C-04`, `MED-07`).
+const VM_PAYLOAD_SIGN_DOMAIN: &[u8] = b"VRNM-VM-PAYLOAD-V2";
 
 // ============================================================================
 // Errors
@@ -1627,7 +1627,13 @@ impl VmKvStore {
         self.entries.get(&key).copied().unwrap_or(0)
     }
 
+    /// Store `value` at `key`. Writing `0` evicts `key` to free capacity while preserving
+    /// `get_or_zero(key) == 0` semantics, preventing permanent `MAX_VM_KV_ENTRIES` bricking (`H-05`).
     pub fn put(&mut self, key: u64, value: u128) -> Result<(), VmError> {
+        if value == 0 {
+            self.entries.remove(&key);
+            return Ok(());
+        }
         if !self.entries.contains_key(&key) && self.entries.len() >= MAX_VM_KV_ENTRIES {
             return Err(VmError::KvCapacityExceeded {
                 max: MAX_VM_KV_ENTRIES,
@@ -1796,25 +1802,40 @@ impl VmScratchpad {
         &mut self,
         store: &VmKvStore,
         base_kv_len: usize,
-        new_kv_keys: &mut usize,
+        delta_kv_keys: &mut isize,
         key: u64,
         value: u128,
     ) -> Result<(), VmError> {
         if self.kv_large.is_empty() {
             for i in 0..self.kv_small_len {
                 if self.kv_small[i].0 == key {
+                    let prev_nonzero = self.kv_small[i].1 != 0;
+                    let next_nonzero = value != 0;
+                    if prev_nonzero != next_nonzero {
+                        let next_delta = *delta_kv_keys + if next_nonzero { 1 } else { -1 };
+                        let projected = (base_kv_len as isize) + next_delta;
+                        if projected > MAX_VM_KV_ENTRIES as isize {
+                            return Err(VmError::KvCapacityExceeded {
+                                max: MAX_VM_KV_ENTRIES,
+                            });
+                        }
+                        *delta_kv_keys = next_delta;
+                    }
                     self.kv_small[i].1 = value;
                     return Ok(());
                 }
             }
-            if store.get(key).is_none() {
-                let projected = base_kv_len + *new_kv_keys + 1;
-                if projected > MAX_VM_KV_ENTRIES {
+            let prev_nonzero = store.get(key).is_some();
+            let next_nonzero = value != 0;
+            if prev_nonzero != next_nonzero {
+                let next_delta = *delta_kv_keys + if next_nonzero { 1 } else { -1 };
+                let projected = (base_kv_len as isize) + next_delta;
+                if projected > MAX_VM_KV_ENTRIES as isize {
                     return Err(VmError::KvCapacityExceeded {
                         max: MAX_VM_KV_ENTRIES,
                     });
                 }
-                *new_kv_keys += 1;
+                *delta_kv_keys = next_delta;
             }
             if self.kv_small_len < VM_KV_SMALL_CAP {
                 self.kv_small[self.kv_small_len] = (key, value);
@@ -1831,17 +1852,32 @@ impl VmScratchpad {
             Ok(())
         } else {
             if let Some(slot) = self.kv_large.get_mut(&key) {
+                let prev_nonzero = *slot != 0;
+                let next_nonzero = value != 0;
+                if prev_nonzero != next_nonzero {
+                    let next_delta = *delta_kv_keys + if next_nonzero { 1 } else { -1 };
+                    let projected = (base_kv_len as isize) + next_delta;
+                    if projected > MAX_VM_KV_ENTRIES as isize {
+                        return Err(VmError::KvCapacityExceeded {
+                            max: MAX_VM_KV_ENTRIES,
+                        });
+                    }
+                    *delta_kv_keys = next_delta;
+                }
                 *slot = value;
                 return Ok(());
             }
-            if store.get(key).is_none() {
-                let projected = base_kv_len + *new_kv_keys + 1;
-                if projected > MAX_VM_KV_ENTRIES {
+            let prev_nonzero = store.get(key).is_some();
+            let next_nonzero = value != 0;
+            if prev_nonzero != next_nonzero {
+                let next_delta = *delta_kv_keys + if next_nonzero { 1 } else { -1 };
+                let projected = (base_kv_len as isize) + next_delta;
+                if projected > MAX_VM_KV_ENTRIES as isize {
                     return Err(VmError::KvCapacityExceeded {
                         max: MAX_VM_KV_ENTRIES,
                     });
                 }
-                *new_kv_keys += 1;
+                *delta_kv_keys = next_delta;
             }
             self.kv_large.insert(key, value);
             Ok(())
@@ -1854,13 +1890,21 @@ impl VmScratchpad {
             let count = self.kv_small_len;
             for i in 0..count {
                 let (k, v) = self.kv_small[i];
-                store.entries.insert(k, v);
+                if v == 0 {
+                    store.entries.remove(&k);
+                } else {
+                    store.entries.insert(k, v);
+                }
             }
             count
         } else {
             let count = self.kv_large.len();
             for (&k, &v) in &self.kv_large {
-                store.entries.insert(k, v);
+                if v == 0 {
+                    store.entries.remove(&k);
+                } else {
+                    store.entries.insert(k, v);
+                }
             }
             count
         }
@@ -1967,7 +2011,7 @@ impl VernamCustomVm {
 
         let mut pc: usize = 0;
         let mut gas_used: u64 = 0;
-        let mut new_kv_keys: usize = 0;
+        let mut delta_kv_keys: isize = 0;
 
         // Keep registers in a stack array for maximum L1/register-file speed.
         let mut regs = [0u128; VM_NUM_REGS];
@@ -2127,7 +2171,7 @@ impl VernamCustomVm {
                     scratch.kv_overlay_put(
                         store,
                         base_kv_len,
-                        &mut new_kv_keys,
+                        &mut delta_kv_keys,
                         key,
                         regs[usize::from(src)],
                     )?;
@@ -2147,7 +2191,7 @@ impl VernamCustomVm {
                     scratch.kv_overlay_put(
                         store,
                         base_kv_len,
-                        &mut new_kv_keys,
+                        &mut delta_kv_keys,
                         key,
                         regs[usize::from(src)],
                     )?;
@@ -2280,15 +2324,269 @@ impl ProgramRegistry {
     }
 }
 
-/// Derive the deterministic in-KV balance key for `(asset_id, account_id)` used to settle
-/// emitted [`VmTransfer`]s inside [`VmSubnetEngine::execute_step`] (`MED-07`).
-pub fn vm_balance_key(asset_id: &[u8; 32], account_id: u128) -> u64 {
-    let mut h = Sha3_256::new();
-    h.update(VM_BAL_KEY_DOMAIN);
-    h.update(asset_id);
-    h.update(&account_id.to_le_bytes());
-    let d = h.finalize();
-    u64::from_le_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]])
+/// Maximum system balance entries permitted in a single [`VmSubnetState`] snapshot.
+const MAX_VM_BALANCE_ENTRIES: usize = 16_384;
+
+/// Maximum per-program KV namespaces permitted in a single [`VmSubnetState`] snapshot.
+const MAX_VM_PROGRAM_NAMESPACES: usize = 256;
+
+/// Maximum tracked sender nonce / spent-leaf entries permitted in a single [`VmSubnetState`].
+const MAX_VM_AUTH_ENTRIES: usize = 16_384;
+
+/// Isolated, program-inaccessible system state for [`VmSubnetEngine`] (`C-03`, `C-04`, `H-04`, `H-05`).
+///
+/// Guarantees:
+/// 1. Native and custom token balances live in `balances: BTreeMap<([u8; 32], u128), u128>`
+///    keyed by full 32-byte `asset_id` and 128-bit `account_id` (zero 64-bit hash truncation,
+///    100% unreachable from VM `KvPut`/`KvPutReg` opcodes).
+/// 2. Every deployed program receives its own isolated [`VmKvStore`] under `program_kv[program_id]`,
+///    preventing cross-program state corruption and enforcing per-program storage quotas.
+/// 3. Per-sender monotonic nonces (`nonces`) and spent WOTS+ leaves (`spent_leaves`) prevent
+///    block/transaction replay across blocks.
+/// 4. Consensus block time watermark (`last_block_timestamp_secs`) prevents `LOAD_TIMESTAMP`
+///    backdating or forgery.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VmSubnetState {
+    balances: BTreeMap<([u8; 32], u128), u128>,
+    program_kv: BTreeMap<[u8; 32], VmKvStore>,
+    nonces: BTreeMap<VernamAddress, u64>,
+    spent_leaves: BTreeSet<(VernamAddress, u32)>,
+    last_block_timestamp_secs: u64,
+}
+
+impl VmSubnetState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Read balance of `(asset_id, account_id)` (0 if absent).
+    #[inline]
+    pub fn balance_of(&self, asset_id: &[u8; 32], account_id: u128) -> u128 {
+        self.balances
+            .get(&(*asset_id, account_id))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Credit `amount` to `(asset_id, account_id)` in system balance storage (used for genesis
+    /// funding or L1 turnstile deposits).
+    pub fn credit_balance(
+        &mut self,
+        asset_id: [u8; 32],
+        account_id: u128,
+        amount: u128,
+    ) -> Result<(), VmError> {
+        if amount == 0 {
+            return Ok(());
+        }
+        let key = (asset_id, account_id);
+        let cur = self.balances.get(&key).copied().unwrap_or(0);
+        if cur == 0 && self.balances.len() >= MAX_VM_BALANCE_ENTRIES {
+            return Err(VmError::KvCapacityExceeded {
+                max: MAX_VM_BALANCE_ENTRIES,
+            });
+        }
+        let next = cur
+            .checked_add(amount)
+            .ok_or(VmError::ArithmeticOverflow("vm_balance_credit"))?;
+        self.balances.insert(key, next);
+        Ok(())
+    }
+
+    /// Inspect a program's isolated [`VmKvStore`].
+    #[inline]
+    pub fn program_kv(&self, program_id: &[u8; 32]) -> Option<&VmKvStore> {
+        self.program_kv.get(program_id)
+    }
+
+    /// Mutably access a program's isolated [`VmKvStore`] (e.g., for genesis seeding).
+    pub fn program_kv_mut(&mut self, program_id: [u8; 32]) -> Result<&mut VmKvStore, VmError> {
+        if !self.program_kv.contains_key(&program_id)
+            && self.program_kv.len() >= MAX_VM_PROGRAM_NAMESPACES
+        {
+            return Err(VmError::KvCapacityExceeded {
+                max: MAX_VM_PROGRAM_NAMESPACES,
+            });
+        }
+        Ok(self.program_kv.entry(program_id).or_default())
+    }
+
+    /// Query next expected anti-replay nonce for `sender`.
+    #[inline]
+    pub fn nonce_of(&self, sender: VernamAddress) -> u64 {
+        self.nonces.get(&sender).copied().unwrap_or(0)
+    }
+
+    /// Query last consensus block timestamp observed by this subnet state.
+    #[inline]
+    pub const fn last_block_timestamp_secs(&self) -> u64 {
+        self.last_block_timestamp_secs
+    }
+
+    /// Canonical bounded binary encoding with deterministic ascending BTree ordering.
+    pub fn to_canonical_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(
+            64 + self.balances.len() * 64 + self.nonces.len() * 40 + self.spent_leaves.len() * 36,
+        );
+        out.extend_from_slice(&VM_SUBNET_STATE_MAGIC);
+        out.extend_from_slice(&self.last_block_timestamp_secs.to_le_bytes());
+
+        out.extend_from_slice(&(self.balances.len() as u32).to_le_bytes());
+        for (&(asset_id, acct), &bal) in &self.balances {
+            out.extend_from_slice(&asset_id);
+            out.extend_from_slice(&acct.to_le_bytes());
+            out.extend_from_slice(&bal.to_le_bytes());
+        }
+
+        out.extend_from_slice(&(self.program_kv.len() as u32).to_le_bytes());
+        for (prog_id, kv) in &self.program_kv {
+            out.extend_from_slice(prog_id);
+            let kv_bytes = kv.to_canonical_bytes();
+            out.extend_from_slice(&(kv_bytes.len() as u32).to_le_bytes());
+            out.extend_from_slice(&kv_bytes);
+        }
+
+        out.extend_from_slice(&(self.nonces.len() as u32).to_le_bytes());
+        for (addr, &nonce) in &self.nonces {
+            out.extend_from_slice(addr.as_bytes());
+            out.extend_from_slice(&nonce.to_le_bytes());
+        }
+
+        out.extend_from_slice(&(self.spent_leaves.len() as u32).to_le_bytes());
+        for &(addr, leaf_idx) in &self.spent_leaves {
+            out.extend_from_slice(addr.as_bytes());
+            out.extend_from_slice(&leaf_idx.to_le_bytes());
+        }
+        out
+    }
+
+    /// Decode a canonical binary [`VmSubnetState`] with strict ascending-key checks and zero
+    /// trailing bytes. An empty slice decodes to an empty genesis state.
+    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, VmError> {
+        if bytes.is_empty() {
+            return Ok(Self::new());
+        }
+        let mut cursor = SliceCursor::new(bytes);
+        let magic = cursor.read_bytes(4)?;
+        if magic != VM_SUBNET_STATE_MAGIC {
+            return Err(VmError::InvalidEncoding(
+                "bad VmSubnetState magic".into(),
+            ));
+        }
+        let last_block_timestamp_secs = cursor.read_u64()?;
+
+        let bal_count = cursor.read_u32()? as usize;
+        if bal_count > MAX_VM_BALANCE_ENTRIES {
+            return Err(VmError::KvCapacityExceeded {
+                max: MAX_VM_BALANCE_ENTRIES,
+            });
+        }
+        let mut balances = BTreeMap::new();
+        let mut prev_bal_key: Option<([u8; 32], u128)> = None;
+        for _ in 0..bal_count {
+            let asset_id = cursor.read_array_32()?;
+            let acct = cursor.read_u128()?;
+            let bal = cursor.read_u128()?;
+            if bal == 0 {
+                return Err(VmError::InvalidEncoding(
+                    "VmSubnetState balance entries must be non-zero".into(),
+                ));
+            }
+            let key = (asset_id, acct);
+            if let Some(prev) = prev_bal_key
+                && key <= prev
+            {
+                return Err(VmError::InvalidEncoding(
+                    "VmSubnetState balance keys must be strictly ascending".into(),
+                ));
+            }
+            prev_bal_key = Some(key);
+            balances.insert(key, bal);
+        }
+
+        let ns_count = cursor.read_u32()? as usize;
+        if ns_count > MAX_VM_PROGRAM_NAMESPACES {
+            return Err(VmError::KvCapacityExceeded {
+                max: MAX_VM_PROGRAM_NAMESPACES,
+            });
+        }
+        let mut program_kv = BTreeMap::new();
+        let mut prev_prog: Option<[u8; 32]> = None;
+        for _ in 0..ns_count {
+            let prog_id = cursor.read_array_32()?;
+            if let Some(prev) = prev_prog
+                && prog_id <= prev
+            {
+                return Err(VmError::InvalidEncoding(
+                    "VmSubnetState program_kv keys must be strictly ascending".into(),
+                ));
+            }
+            prev_prog = Some(prog_id);
+            let kv_len = cursor.read_u32()? as usize;
+            if kv_len > MAX_STF_PAYLOAD_BYTES as usize {
+                return Err(VmError::InvalidEncoding(
+                    "VmSubnetState program_kv blob exceeds limit".into(),
+                ));
+            }
+            let kv_bytes = cursor.read_bytes(kv_len)?;
+            let kv = VmKvStore::from_canonical_bytes(kv_bytes)?;
+            program_kv.insert(prog_id, kv);
+        }
+
+        let nonce_count = cursor.read_u32()? as usize;
+        if nonce_count > MAX_VM_AUTH_ENTRIES {
+            return Err(VmError::KvCapacityExceeded {
+                max: MAX_VM_AUTH_ENTRIES,
+            });
+        }
+        let mut nonces = BTreeMap::new();
+        let mut prev_addr: Option<VernamAddress> = None;
+        for _ in 0..nonce_count {
+            let addr = VernamAddress::from_bytes(cursor.read_array_32()?);
+            let nonce = cursor.read_u64()?;
+            if let Some(prev) = prev_addr
+                && addr <= prev
+            {
+                return Err(VmError::InvalidEncoding(
+                    "VmSubnetState nonce keys must be strictly ascending".into(),
+                ));
+            }
+            prev_addr = Some(addr);
+            nonces.insert(addr, nonce);
+        }
+
+        let leaf_count = cursor.read_u32()? as usize;
+        if leaf_count > MAX_VM_AUTH_ENTRIES {
+            return Err(VmError::KvCapacityExceeded {
+                max: MAX_VM_AUTH_ENTRIES,
+            });
+        }
+        let mut spent_leaves = BTreeSet::new();
+        let mut prev_leaf: Option<(VernamAddress, u32)> = None;
+        for _ in 0..leaf_count {
+            let addr = VernamAddress::from_bytes(cursor.read_array_32()?);
+            let leaf_idx = cursor.read_u32()?;
+            let key = (addr, leaf_idx);
+            if let Some(prev) = prev_leaf
+                && key <= prev
+            {
+                return Err(VmError::InvalidEncoding(
+                    "VmSubnetState spent_leaves must be strictly ascending".into(),
+                ));
+            }
+            prev_leaf = Some(key);
+            spent_leaves.insert(key);
+        }
+
+        cursor.finish()?;
+        Ok(Self {
+            balances,
+            program_kv,
+            nonces,
+            spent_leaves,
+            last_block_timestamp_secs,
+        })
+    }
 }
 
 /// Derive the canonical 128-bit `sender_id` bound to an [`OtsPublicKey`]'s [`VernamAddress`]
@@ -2303,14 +2601,18 @@ pub fn vm_sender_id_from_pubkey(pubkey: &OtsPublicKey) -> u128 {
 }
 
 /// Canonical WOTS+-authenticated block payload handed to [`VmSubnetEngine`] inside
-/// `StfInput::payload` (`MED-07`).
+/// `StfInput::payload` (`C-04`, `MED-07`).
+///
+/// Cryptographically binds `chain_id`, `subnet_id`, `nonce`, `program_id`, `sender_id`,
+/// `gas_limit`, `args`, `capabilities`, and `sender_pubkey` so payloads can never be replayed
+/// across blocks, chains, or subnets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VmBlockPayload {
     pub chain_id: u64,
+    pub subnet_id: SubnetId,
     pub nonce: u64,
     pub program_id: [u8; 32],
     pub sender_id: u128,
-    pub timestamp_secs: u64,
     pub gas_limit: u64,
     pub args: Vec<u128>,
     pub capabilities: Vec<VmAssetCapability>,
@@ -2323,10 +2625,10 @@ impl VmBlockPayload {
     #[allow(clippy::too_many_arguments)]
     fn write_unsigned_body(
         chain_id: u64,
+        subnet_id: SubnetId,
         nonce: u64,
         program_id: &[u8; 32],
         sender_id: u128,
-        timestamp_secs: u64,
         gas_limit: u64,
         args: &[u128],
         capabilities: &[VmAssetCapability],
@@ -2346,10 +2648,10 @@ impl VmBlockPayload {
             });
         }
         out.extend_from_slice(&chain_id.to_le_bytes());
+        out.extend_from_slice(subnet_id.as_bytes());
         out.extend_from_slice(&nonce.to_le_bytes());
         out.extend_from_slice(program_id);
         out.extend_from_slice(&sender_id.to_le_bytes());
-        out.extend_from_slice(&timestamp_secs.to_le_bytes());
         out.extend_from_slice(&gas_limit.to_le_bytes());
         out.push(args.len() as u8);
         for &arg in args {
@@ -2370,27 +2672,28 @@ impl VmBlockPayload {
         Ok(())
     }
 
-    /// Compute the canonical signing digest binding sender, program, args, and capabilities.
+    /// Compute the canonical signing digest binding chain_id, subnet_id, nonce, sender, program,
+    /// args, and capabilities (`C-04`).
     #[allow(clippy::too_many_arguments)]
     pub fn canonical_signing_digest(
         chain_id: u64,
+        subnet_id: SubnetId,
         nonce: u64,
         program_id: &[u8; 32],
         sender_id: u128,
-        timestamp_secs: u64,
         gas_limit: u64,
         args: &[u128],
         capabilities: &[VmAssetCapability],
         sender_pubkey: &OtsPublicKey,
     ) -> Result<[u8; 32], VmError> {
-        let mut body = Vec::with_capacity(192 + args.len() * 16 + capabilities.len() * 48);
+        let mut body = Vec::with_capacity(224 + args.len() * 16 + capabilities.len() * 48);
         body.extend_from_slice(VM_PAYLOAD_SIGN_DOMAIN);
         Self::write_unsigned_body(
             chain_id,
+            subnet_id,
             nonce,
             program_id,
             sender_id,
-            timestamp_secs,
             gas_limit,
             args,
             capabilities,
@@ -2401,16 +2704,16 @@ impl VmBlockPayload {
     }
 
     /// Production constructor signing a [`VmBlockPayload`] with a durably WAL-burned
-    /// [`vernam_rs::vernam_persist::OneTimeOtsLeaf`] (`MED-03`, `MED-07`).
+    /// [`vernam_rs::vernam_persist::OneTimeOtsLeaf`] (`C-04`, `MED-03`, `MED-07`).
     #[allow(clippy::too_many_arguments)]
     pub fn sign_with_verified_leaf(
         sender_tree: &OtsMerkleTree,
         sender_seed: &OtsSecretSeed,
         leaf: vernam_rs::vernam_persist::OneTimeOtsLeaf,
         chain_id: u64,
+        subnet_id: SubnetId,
         nonce: u64,
         program_id: [u8; 32],
-        timestamp_secs: u64,
         gas_limit: u64,
         args: Vec<u128>,
         capabilities: Vec<VmAssetCapability>,
@@ -2419,10 +2722,10 @@ impl VmBlockPayload {
         let sender_id = vm_sender_id_from_pubkey(&sender_pubkey);
         let digest = Self::canonical_signing_digest(
             chain_id,
+            subnet_id,
             nonce,
             &program_id,
             sender_id,
-            timestamp_secs,
             gas_limit,
             &args,
             &capabilities,
@@ -2437,10 +2740,10 @@ impl VmBlockPayload {
         )?;
         Ok(Self {
             chain_id,
+            subnet_id,
             nonce,
             program_id,
             sender_id,
-            timestamp_secs,
             gas_limit,
             args,
             capabilities,
@@ -2457,9 +2760,9 @@ impl VmBlockPayload {
         sender_seed: &OtsSecretSeed,
         leaf_index: u32,
         chain_id: u64,
+        subnet_id: SubnetId,
         nonce: u64,
         program_id: [u8; 32],
-        timestamp_secs: u64,
         gas_limit: u64,
         args: Vec<u128>,
         capabilities: Vec<VmAssetCapability>,
@@ -2468,10 +2771,10 @@ impl VmBlockPayload {
         let sender_id = vm_sender_id_from_pubkey(&sender_pubkey);
         let digest = Self::canonical_signing_digest(
             chain_id,
+            subnet_id,
             nonce,
             &program_id,
             sender_id,
-            timestamp_secs,
             gas_limit,
             &args,
             &capabilities,
@@ -2486,10 +2789,10 @@ impl VmBlockPayload {
         )?;
         Ok(Self {
             chain_id,
+            subnet_id,
             nonce,
             program_id,
             sender_id,
-            timestamp_secs,
             gas_limit,
             args,
             capabilities,
@@ -2498,8 +2801,24 @@ impl VmBlockPayload {
         })
     }
 
-    /// Verify sender identity binding and WOTS+ signature on this block payload (`MED-07`).
-    pub fn verify_auth(&self) -> Result<[u8; 32], VmError> {
+    /// Verify verifier-pinned `(expected_chain_id, expected_subnet_id)`, sender identity binding,
+    /// and WOTS+ signature on this block payload (`C-04`).
+    pub fn verify_auth(
+        &self,
+        expected_chain_id: u64,
+        expected_subnet_id: SubnetId,
+    ) -> Result<[u8; 32], VmError> {
+        if self.chain_id != expected_chain_id {
+            return Err(VmError::CapTreeError(format!(
+                "VmBlockPayload chain_id mismatch: expected {expected_chain_id}, got {}",
+                self.chain_id
+            )));
+        }
+        if !self.subnet_id.ct_eq(&expected_subnet_id) {
+            return Err(VmError::CapTreeError(
+                "VmBlockPayload subnet_id mismatch".into(),
+            ));
+        }
         let expected_sender_id = vm_sender_id_from_pubkey(&self.sender_pubkey);
         if self.sender_id != expected_sender_id {
             return Err(VmError::CapTreeError(
@@ -2507,11 +2826,11 @@ impl VmBlockPayload {
             ));
         }
         let digest = Self::canonical_signing_digest(
-            self.chain_id,
+            expected_chain_id,
+            expected_subnet_id,
             self.nonce,
             &self.program_id,
             self.sender_id,
-            self.timestamp_secs,
             self.gas_limit,
             &self.args,
             &self.capabilities,
@@ -2520,7 +2839,7 @@ impl VmBlockPayload {
         verify_ots_signature(
             &self.sender_pubkey,
             TxDomain::Express,
-            self.chain_id,
+            expected_chain_id,
             &digest,
             &self.sender_sig,
         )?;
@@ -2533,15 +2852,15 @@ impl VmBlockPayload {
         let sig_len = u32::try_from(sig_bytes.len())
             .map_err(|_| VmError::InvalidEncoding("signature exceeds u32 length".into()))?;
         let mut out = Vec::with_capacity(
-            160 + self.args.len() * 16 + self.capabilities.len() * 48 + sig_bytes.len(),
+            192 + self.args.len() * 16 + self.capabilities.len() * 48 + sig_bytes.len(),
         );
         out.extend_from_slice(&VM_PAYLOAD_MAGIC);
         Self::write_unsigned_body(
             self.chain_id,
+            self.subnet_id,
             self.nonce,
             &self.program_id,
             self.sender_id,
-            self.timestamp_secs,
             self.gas_limit,
             &self.args,
             &self.capabilities,
@@ -2561,10 +2880,10 @@ impl VmBlockPayload {
             return Err(VmError::InvalidEncoding("bad VmBlockPayload magic".into()));
         }
         let chain_id = cursor.read_u64()?;
+        let subnet_id = SubnetId::from_bytes(cursor.read_array_32()?);
         let nonce = cursor.read_u64()?;
         let program_id = cursor.read_array_32()?;
         let sender_id = cursor.read_u128()?;
-        let timestamp_secs = cursor.read_u64()?;
         let gas_limit = cursor.read_u64()?;
         let arg_count = usize::from(cursor.read_u8()?);
         if arg_count > MAX_VM_ARGS {
@@ -2630,10 +2949,10 @@ impl VmBlockPayload {
         cursor.finish()?;
         Ok(Self {
             chain_id,
+            subnet_id,
             nonce,
             program_id,
             sender_id,
-            timestamp_secs,
             gas_limit,
             args,
             capabilities,
@@ -2645,12 +2964,14 @@ impl VmBlockPayload {
 
 /// First-class [`CustomStateMachine`] adapter that plugs any compiled [`VmProgram`] directly
 /// into [`crate::sovereign_subnet::OptimisticSubnetRollup`] with genesis-frozen registry
-/// determinism, WOTS+-authenticated payloads, in-state transfer settlement, deterministic
-/// SHA3-256 `state_root` + `receipts_root`, and 1-of-N `OptimisticStfFraudProof` verification
-/// (`MED-07`).
+/// determinism, verifier-pinned `expected_chain_id`, `subnet_id`-bound WOTS+ auth, monotonic
+/// nonces + spent-leaf replay protection, isolated system balances & per-program KV namespaces,
+/// consensus block timestamps, and 1-of-N `OptimisticStfFraudProof` verification (`C-03`, `C-04`,
+/// `H-04`, `H-05`).
 #[derive(Debug, Clone)]
 pub struct VmSubnetEngine {
     adapter_id: String,
+    expected_chain_id: u64,
     registry: ProgramRegistry,
     frozen: bool,
     max_payload_bytes: usize,
@@ -2658,15 +2979,30 @@ pub struct VmSubnetEngine {
 }
 
 impl VmSubnetEngine {
-    /// Create a new VM subnet engine ready for microsecond genesis program deployment.
+    /// Create a new VM subnet engine pinned to `chain_id = 1` by default (override via
+    /// [`Self::new_for_chain`] or [`Self::with_chain_id`]).
     pub fn new(
         adapter_id: impl Into<String>,
+        max_gas_limit: u64,
+    ) -> Result<Self, SovereignSubnetError> {
+        Self::new_for_chain(adapter_id, 1, max_gas_limit)
+    }
+
+    /// Create a new VM subnet engine pinned to an explicit non-zero `expected_chain_id` (`C-04`).
+    pub fn new_for_chain(
+        adapter_id: impl Into<String>,
+        expected_chain_id: u64,
         max_gas_limit: u64,
     ) -> Result<Self, SovereignSubnetError> {
         let adapter_id = adapter_id.into();
         if !is_safe_ascii_name(&adapter_id, 1, MAX_ADAPTER_ID_LEN) {
             return Err(SovereignSubnetError::InvalidManifest(
                 "VmSubnetEngine adapter_id invalid".into(),
+            ));
+        }
+        if expected_chain_id == 0 {
+            return Err(SovereignSubnetError::InvalidManifest(
+                "VmSubnetEngine expected_chain_id must be > 0".into(),
             ));
         }
         if max_gas_limit == 0 || max_gas_limit > MAX_VM_GAS_LIMIT {
@@ -2676,11 +3012,18 @@ impl VmSubnetEngine {
         }
         Ok(Self {
             adapter_id,
+            expected_chain_id,
             registry: ProgramRegistry::new(),
             frozen: false,
             max_payload_bytes: MAX_STF_PAYLOAD_BYTES as usize,
             max_gas_limit,
         })
+    }
+
+    /// Query the verifier-pinned `expected_chain_id` (`C-04`).
+    #[inline]
+    pub const fn expected_chain_id(&self) -> u64 {
+        self.expected_chain_id
     }
 
     /// Freeze the `ProgramRegistry` at genesis so sequencers and fraud-proof challengers are
@@ -2749,6 +3092,7 @@ impl CustomStateMachine for VmSubnetEngine {
         h.update(VM_ENGINE_HASH_DOMAIN);
         h.update(&(self.adapter_id.len() as u32).to_le_bytes());
         h.update(self.adapter_id.as_bytes());
+        h.update(&self.expected_chain_id.to_le_bytes());
         h.update(&self.max_gas_limit.to_le_bytes());
         h.update(&[u8::from(self.frozen)]);
         h.update(&(self.registry.programs.len() as u32).to_le_bytes());
@@ -2776,14 +3120,54 @@ impl CustomStateMachine for VmSubnetEngine {
                 max: self.max_payload_bytes,
             });
         }
-        let mut kv = VmKvStore::from_canonical_bytes(&input.prev_state)
+        let mut state = VmSubnetState::from_canonical_bytes(&input.prev_state)
             .map_err(|e| SovereignSubnetError::StfExecutionFailed(e.to_string()))?;
+
+        // H-04: Enforce monotonic consensus-validated block timestamp.
+        if input.block_timestamp_secs < state.last_block_timestamp_secs {
+            return Err(SovereignSubnetError::StfExecutionFailed(format!(
+                "consensus block_timestamp_secs {} regressed below last_block_timestamp_secs {}",
+                input.block_timestamp_secs, state.last_block_timestamp_secs
+            )));
+        }
+
         let block_payload = VmBlockPayload::from_canonical_bytes(&input.payload)
             .map_err(|e| SovereignSubnetError::StfExecutionFailed(e.to_string()))?;
-        // MED-07: Authenticate sender identity and declared capabilities via WOTS+.
+
+        // C-04: Authenticate sender, verifier-pinned expected_chain_id, and input.subnet_id via WOTS+.
         block_payload
-            .verify_auth()
+            .verify_auth(self.expected_chain_id, input.subnet_id)
             .map_err(|e| SovereignSubnetError::StfExecutionFailed(e.to_string()))?;
+
+        // C-04: Enforce strictly monotonic per-sender nonce and permanent WOTS+ leaf uniqueness.
+        let sender_addr = block_payload.sender_pubkey.address();
+        let expected_nonce = state.nonce_of(sender_addr);
+        if block_payload.nonce != expected_nonce {
+            return Err(SovereignSubnetError::ReplayDetected(format!(
+                "VmBlockPayload nonce mismatch: expected {expected_nonce}, got {}",
+                block_payload.nonce
+            )));
+        }
+        let leaf_key = (sender_addr, block_payload.sender_sig.leaf_index);
+        if state.spent_leaves.contains(&leaf_key) {
+            return Err(SovereignSubnetError::ReplayDetected(format!(
+                "WOTS+ leaf {} already spent by sender",
+                block_payload.sender_sig.leaf_index
+            )));
+        }
+        let next_nonce = expected_nonce
+            .checked_add(1)
+            .ok_or(SovereignSubnetError::ArithmeticOverflow("vm_sender_nonce"))?;
+        if !state.nonces.contains_key(&sender_addr) && state.nonces.len() >= MAX_VM_AUTH_ENTRIES {
+            return Err(SovereignSubnetError::StfExecutionFailed(
+                "VmSubnetState nonce table capacity exceeded".into(),
+            ));
+        }
+        if state.spent_leaves.len() >= MAX_VM_AUTH_ENTRIES {
+            return Err(SovereignSubnetError::StfExecutionFailed(
+                "VmSubnetState spent_leaves capacity exceeded".into(),
+            ));
+        }
 
         let program = self
             .registry
@@ -2794,37 +3178,60 @@ impl CustomStateMachine for VmSubnetEngine {
         let capped_gas = block_payload.gas_limit.min(self.max_gas_limit);
         let ctx = VmExecutionContext {
             sender_id: block_payload.sender_id,
-            timestamp_secs: block_payload.timestamp_secs,
+            // H-04: Bind LOAD_TIMESTAMP strictly to consensus input.block_timestamp_secs.
+            timestamp_secs: input.block_timestamp_secs,
             block_height: input.block_height,
             gas_limit: capped_gas,
             args: block_payload.args,
             capabilities: block_payload.capabilities,
         };
-        let result = VernamCustomVm::execute(program, &ctx, &mut kv)
-            .map_err(|e| SovereignSubnetError::StfExecutionFailed(e.to_string()))?;
 
-        // MED-07: Settle every emitted VmTransfer deterministically into KV balance state.
+        // C-03: Execute strictly inside this program's isolated KV namespace (cannot touch
+        // balances or any other program's KV state!).
+        let prog_kv = state
+            .program_kv_mut(block_payload.program_id)
+            .map_err(|e| SovereignSubnetError::StfExecutionFailed(e.to_string()))?;
+        let result = VernamCustomVm::execute(program, &ctx, prog_kv)
+            .map_err(|e| SovereignSubnetError::StfExecutionFailed(e.to_string()))?;
+        if prog_kv.is_empty() {
+            state.program_kv.remove(&block_payload.program_id);
+        }
+
+        // C-03 & H-05: Settle every emitted VmTransfer strictly in program-inaccessible system
+        // `balances` (keyed by full 32-byte asset_id + 128-bit account_id), evicting zero balances.
         for t in &result.transfers {
             let amt = u128::from(t.amount);
-            let sender_key = vm_balance_key(&t.asset_id, ctx.sender_id);
-            let recip_key = vm_balance_key(&t.asset_id, t.recipient);
-            let sender_bal = kv.get_or_zero(sender_key);
+            let sender_key = (t.asset_id, ctx.sender_id);
+            let recip_key = (t.asset_id, t.recipient);
+            let sender_bal = state.balances.get(&sender_key).copied().unwrap_or(0);
             let next_sender = sender_bal.checked_sub(amt).ok_or_else(|| {
                 SovereignSubnetError::StfExecutionFailed(
                     "insufficient sender balance to settle emitted VmTransfer".into(),
                 )
             })?;
-            kv.put(sender_key, next_sender)
-                .map_err(|e| SovereignSubnetError::StfExecutionFailed(e.to_string()))?;
-            let recip_bal = kv.get_or_zero(recip_key);
+            if next_sender == 0 {
+                state.balances.remove(&sender_key);
+            } else {
+                state.balances.insert(sender_key, next_sender);
+            }
+            let recip_bal = state.balances.get(&recip_key).copied().unwrap_or(0);
+            if recip_bal == 0 && state.balances.len() >= MAX_VM_BALANCE_ENTRIES {
+                return Err(SovereignSubnetError::StfExecutionFailed(
+                    "VmSubnetState balance table capacity exceeded".into(),
+                ));
+            }
             let next_recip = recip_bal
                 .checked_add(amt)
                 .ok_or(SovereignSubnetError::ArithmeticOverflow("vm_transfer_credit"))?;
-            kv.put(recip_key, next_recip)
-                .map_err(|e| SovereignSubnetError::StfExecutionFailed(e.to_string()))?;
+            state.balances.insert(recip_key, next_recip);
         }
 
-        let new_state = kv.to_canonical_bytes();
+        // Commit anti-replay state and monotonic timestamp only after execution & settlement succeed.
+        state.nonces.insert(sender_addr, next_nonce);
+        state.spent_leaves.insert(leaf_key);
+        state.last_block_timestamp_secs = input.block_timestamp_secs;
+
+        let new_state = state.to_canonical_bytes();
         if new_state.len() > self.max_payload_bytes {
             return Err(SovereignSubnetError::StfOutputTooLarge {
                 max: self.max_payload_bytes,
@@ -4343,7 +4750,7 @@ mod tests {
         };
         let subnet_id = manifest.derive_subnet_id().expect("subnet_id");
 
-        let genesis_state = VmKvStore::new().to_canonical_bytes();
+        let genesis_state = VmSubnetState::new().to_canonical_bytes();
         let mut rollup =
             OptimisticSubnetRollup::from_manifest(&manifest, &genesis_state, 1_000_000)
                 .expect("rollup");
@@ -4353,9 +4760,9 @@ mod tests {
             &user_seed,
             0,
             1,
+            subnet_id,
             0,
             prog_id,
-            1_000,
             5_000,
             vec![250],
             vec![],
@@ -4370,6 +4777,7 @@ mod tests {
             .execute_step(&StfInput {
                 subnet_id,
                 block_height: 1,
+                block_timestamp_secs: 1_000,
                 prev_state_root: genesis_root,
                 prev_state: genesis_state.clone(),
                 payload: block_payload.clone(),
@@ -4400,13 +4808,27 @@ mod tests {
             .submit_anchor(lying_anchor.clone(), 1_000)
             .expect("submit anchor");
 
-        // 1-of-N challenger submits OptimisticStfFraudProof; L1 re-executes VmSubnetEngine
-        // and slashes 100% of the lying sequencer's bond!
+        // 1-of-N challenger commits then reveals OptimisticStfFraudProof; L1 re-executes
+        // VmSubnetEngine and slashes 100% of the lying sequencer's bond!
+        let salt = [0x66; 32];
+        let anchor_digest = lying_anchor.verify_signature(1).unwrap();
+        rollup
+            .commit_fraud_proof(
+                challenger,
+                crate::sovereign_subnet::compute_fraud_proof_commitment(
+                    challenger,
+                    &salt,
+                    &anchor_digest,
+                ),
+                1_050,
+            )
+            .unwrap();
         let fraud_proof = OptimisticStfFraudProof {
             anchor: lying_anchor,
             prev_state: genesis_state,
             payload: block_payload,
             challenger,
+            challenger_salt: salt,
         };
         let slash = rollup
             .verify_and_slash_fraud_proof(&fraud_proof, &engine, 1_100, None)
@@ -4763,9 +5185,9 @@ mod tests {
             &u_seed,
             0,
             1,
+            SubnetId::from_bytes([0x22u8; 32]),
             0,
             [0x11u8; 32],
-            42,
             500,
             vec![1, 2],
             vec![],
@@ -5154,7 +5576,9 @@ mod tests {
         let t0 = Instant::now();
         let res = VernamCustomVm::execute(&dos_prog, &dos_ctx, &mut dos_kv).expect("O(log N) exec");
         assert_eq!(res.return_value, 1_999);
-        assert_eq!(dos_kv.len(), 2_000);
+        // H-05: key 0 received value 0 and is evicted while preserving get_or_zero(0) == 0.
+        assert_eq!(dos_kv.len(), 1_999);
+        assert_eq!(dos_kv.get_or_zero(0), 0);
         assert!(
             t0.elapsed() < Duration::from_secs(2),
             "KV overlay lookup regressed to quadratic: {:?}",
@@ -5183,9 +5607,9 @@ mod tests {
             .unwrap();
 
         let subnet_id = crate::sovereign_subnet::SubnetId::from_bytes([0x12; 32]);
-        let mut kv = VmKvStore::new();
-        kv.put(vm_balance_key(&asset_id, sender_id), 1_000).unwrap();
-        let prev_state = kv.to_canonical_bytes();
+        let mut state = VmSubnetState::new();
+        state.credit_balance(asset_id, sender_id, 1_000).unwrap();
+        let prev_state = state.to_canonical_bytes();
         let prev_root = compute_stf_state_root(subnet_id, 0, &prev_state);
 
         let payload = VmBlockPayload::sign(
@@ -5193,9 +5617,9 @@ mod tests {
             &sender_seed,
             0,
             1,
+            subnet_id,
             0,
             prog_id,
-            1_000,
             10_000,
             vec![recip_id, 400],
             vec![VmAssetCapability {
@@ -5213,6 +5637,7 @@ mod tests {
             .execute_step(&StfInput {
                 subnet_id,
                 block_height: 1,
+                block_timestamp_secs: 1_000,
                 prev_state_root: prev_root,
                 prev_state: prev_state.clone(),
                 payload: payload_bytes.clone(),
@@ -5231,30 +5656,236 @@ mod tests {
             .execute_step(&StfInput {
                 subnet_id,
                 block_height: 1,
+                block_timestamp_secs: 1_000,
                 prev_state_root: prev_root,
                 prev_state: prev_state.clone(),
                 payload: tampered_bytes,
             })
             .is_err());
 
-        // 4. Valid authenticated payload settles VmTransfer directly into KV balances!
+        // 4. Valid authenticated payload settles VmTransfer directly into isolated system balances!
         let out = engine
             .execute_step(&StfInput {
                 subnet_id,
                 block_height: 1,
+                block_timestamp_secs: 1_000,
                 prev_state_root: prev_root,
                 prev_state,
                 payload: payload_bytes,
             })
             .expect("settled transfer step");
-        let settled_kv = VmKvStore::from_canonical_bytes(&out.new_state).unwrap();
-        assert_eq!(
-            settled_kv.get_or_zero(vm_balance_key(&asset_id, sender_id)),
-            600
-        );
-        assert_eq!(
-            settled_kv.get_or_zero(vm_balance_key(&asset_id, recip_id)),
-            400
-        );
+        let settled_state = VmSubnetState::from_canonical_bytes(&out.new_state).unwrap();
+        assert_eq!(settled_state.balance_of(&asset_id, sender_id), 600);
+        assert_eq!(settled_state.balance_of(&asset_id, recip_id), 400);
+        assert_eq!(settled_state.nonce_of(sender_tree.address()), 1);
+    }
+
+    #[test]
+    fn test_r14_c03_c04_h04_h05_isolated_balances_per_program_kv_replay_timestamp_and_eviction() {
+        let (alice_seed, alice_tree, alice_addr) = make_keypair(0xE1);
+        let alice_id = vm_sender_id_from_pubkey(&alice_tree.public_key());
+        let asset_id = [0xAAu8; 32];
+        let subnet_a = SubnetId::from_bytes([0x11; 32]);
+        let subnet_b = SubnetId::from_bytes([0x22; 32]);
+
+        // Pin engine to chain_id = 777
+        let mut engine = VmSubnetEngine::new_for_chain("r14-vm", 777, 200_000).unwrap();
+        let prog_a = engine
+            .deploy_program_fast(
+                r#"
+                LOAD_ARG r0, 0
+                LOAD_ARG r1, 1
+                KV_PUT_REG r0, r1
+                LOAD_TIMESTAMP r2
+                KV_PUT 999, r2
+                MOV r0, r2
+                HALT
+            "#,
+            )
+            .unwrap();
+        let prog_b = engine
+            .deploy_program_fast(
+                r#"
+                LOAD_ARG r0, 0
+                KV_GET_REG r1, r0
+                KV_PUT_REG r0, r1
+                MOV r0, r1
+                HALT
+            "#,
+            )
+            .unwrap();
+        engine.freeze_registry();
+
+        let mut init_state = VmSubnetState::new();
+        init_state.credit_balance(asset_id, alice_id, 500).unwrap();
+        let s0 = init_state.to_canonical_bytes();
+
+        // C-03: Program A attempts to mint u128::MAX via KV_PUT_REG at arbitrary key 42;
+        // balances MUST remain completely untouched and Program B's KV MUST stay isolated!
+        let p0 = VmBlockPayload::sign(
+            &alice_tree,
+            &alice_seed,
+            0,
+            777,
+            subnet_a,
+            0,
+            prog_a,
+            50_000,
+            vec![42, u128::MAX],
+            vec![],
+        )
+        .unwrap()
+        .to_canonical_bytes()
+        .unwrap();
+        let out1 = engine
+            .execute_step(&StfInput {
+                subnet_id: subnet_a,
+                block_height: 1,
+                block_timestamp_secs: 5_000,
+                prev_state_root: compute_stf_state_root(subnet_a, 0, &s0),
+                prev_state: s0.clone(),
+                payload: p0.clone(),
+            })
+            .expect("prog_a step");
+        let st1 = VmSubnetState::from_canonical_bytes(&out1.new_state).unwrap();
+        assert_eq!(st1.balance_of(&asset_id, alice_id), 500);
+        assert_eq!(st1.program_kv(&prog_a).unwrap().get_or_zero(42), u128::MAX);
+        // H-04: LOAD_TIMESTAMP recorded consensus input.block_timestamp_secs = 5_000
+        assert_eq!(st1.program_kv(&prog_a).unwrap().get_or_zero(999), 5_000);
+        // C-03: Program B cannot see Program A's KV key 42!
+        assert!(st1.program_kv(&prog_b).is_none());
+
+        // C-04 (1): Replaying exact same payload p0 at block 2 MUST fail (nonce + spent leaf)!
+        assert!(engine
+            .execute_step(&StfInput {
+                subnet_id: subnet_a,
+                block_height: 2,
+                block_timestamp_secs: 5_010,
+                prev_state_root: out1.new_state_root,
+                prev_state: out1.new_state.clone(),
+                payload: p0.clone(),
+            })
+            .is_err());
+
+        // C-04 (2): Cross-subnet replay of p0 (signed for subnet_a) on subnet_b MUST fail!
+        assert!(engine
+            .execute_step(&StfInput {
+                subnet_id: subnet_b,
+                block_height: 1,
+                block_timestamp_secs: 5_000,
+                prev_state_root: compute_stf_state_root(subnet_b, 0, &s0),
+                prev_state: s0.clone(),
+                payload: p0,
+            })
+            .is_err());
+
+        // C-04 (3): Wrong chain_id (999 != pinned 777) MUST fail!
+        let wrong_chain = VmBlockPayload::sign(
+            &alice_tree,
+            &alice_seed,
+            1,
+            999,
+            subnet_a,
+            1,
+            prog_b,
+            50_000,
+            vec![42],
+            vec![],
+        )
+        .unwrap()
+        .to_canonical_bytes()
+        .unwrap();
+        assert!(engine
+            .execute_step(&StfInput {
+                subnet_id: subnet_a,
+                block_height: 2,
+                block_timestamp_secs: 5_010,
+                prev_state_root: out1.new_state_root,
+                prev_state: out1.new_state.clone(),
+                payload: wrong_chain,
+            })
+            .is_err());
+
+        // C-04 (4): Reusing spent WOTS+ leaf 0 even with next nonce=1 MUST fail!
+        let reused_leaf = VmBlockPayload::sign(
+            &alice_tree,
+            &alice_seed,
+            0,
+            777,
+            subnet_a,
+            1,
+            prog_b,
+            50_000,
+            vec![42],
+            vec![],
+        )
+        .unwrap()
+        .to_canonical_bytes()
+        .unwrap();
+        assert!(engine
+            .execute_step(&StfInput {
+                subnet_id: subnet_a,
+                block_height: 2,
+                block_timestamp_secs: 5_010,
+                prev_state_root: out1.new_state_root,
+                prev_state: out1.new_state.clone(),
+                payload: reused_leaf,
+            })
+            .is_err());
+
+        // H-04: Consensus timestamp regression (4_999 < 5_000) MUST fail!
+        let valid_next = VmBlockPayload::sign(
+            &alice_tree,
+            &alice_seed,
+            2,
+            777,
+            subnet_a,
+            1,
+            prog_a,
+            50_000,
+            vec![42, 0], // H-05: writing 0 evicts key 42!
+            vec![],
+        )
+        .unwrap()
+        .to_canonical_bytes()
+        .unwrap();
+        assert!(engine
+            .execute_step(&StfInput {
+                subnet_id: subnet_a,
+                block_height: 2,
+                block_timestamp_secs: 4_999,
+                prev_state_root: out1.new_state_root,
+                prev_state: out1.new_state.clone(),
+                payload: valid_next.clone(),
+            })
+            .is_err());
+
+        // H-05: Writing 0 to key 42 evicts it from prog_a's KV store cleanly!
+        let out2 = engine
+            .execute_step(&StfInput {
+                subnet_id: subnet_a,
+                block_height: 2,
+                block_timestamp_secs: 5_010,
+                prev_state_root: out1.new_state_root,
+                prev_state: out1.new_state,
+                payload: valid_next,
+            })
+            .expect("eviction step");
+        let st2 = VmSubnetState::from_canonical_bytes(&out2.new_state).unwrap();
+        assert_eq!(st2.nonce_of(alice_addr), 2);
+        assert!(st2.program_kv(&prog_a).unwrap().get(42).is_none());
+        assert_eq!(st2.program_kv(&prog_a).unwrap().get_or_zero(42), 0);
+
+        // H-05: Direct VmKvStore capacity ceiling recovery via zero-eviction
+        let mut full_kv = VmKvStore::new();
+        for k in 0..MAX_VM_KV_ENTRIES as u64 {
+            full_kv.put(k, 1).unwrap();
+        }
+        assert!(full_kv.put(999_999, 1).is_err());
+        // Writing 0 frees a slot so new key insertion succeeds!
+        full_kv.put(0, 0).unwrap();
+        assert_eq!(full_kv.len(), MAX_VM_KV_ENTRIES - 1);
+        full_kv.put(999_999, 7).unwrap();
+        assert_eq!(full_kv.get_or_zero(999_999), 7);
     }
 }

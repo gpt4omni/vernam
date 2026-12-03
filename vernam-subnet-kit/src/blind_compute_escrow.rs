@@ -163,22 +163,112 @@ pub struct BlindComputeEscrow {
     committed_bias: Option<AuthValue>,
 }
 
+/// Outcome returned by single-step [`BlindComputeEscrow::lock_verified`] and
+/// [`BlindComputeEscrow::lock_verified_authenticated`] (`M-09`).
+///
+/// Retains the bonded [`BlindComputeEscrow`] in [`EscrowState::AbortedBuyerInputTamper`]
+/// whenever buyer MAC tampering taints the shared SPDZ epoch so the caller can immediately
+/// execute [`BlindComputeEscrow::slash_buyer_tamper_bond`] (never dropping the bonded escrow
+/// on error and re-opening zero-cost SPDZ epoch tainting DoS).
+pub enum VerifiedEscrowLock {
+    /// Escrow locked and all inputs + model commitments passed zero-leak blinded SPDZ MAC checks.
+    Verified(BlindComputeEscrow),
+    /// Buyer supplied MAC-tampered inputs or unauthenticated model shares; the shared SPDZ epoch
+    /// is tainted and `escrow` is retained in `EscrowState::AbortedBuyerInputTamper` for immediate
+    /// bond slashing via `escrow.slash_buyer_tamper_bond(&provider_addr)`.
+    BuyerTamperSlashable {
+        escrow: BlindComputeEscrow,
+        penalty_slashed: u64,
+        buyer_refund_after_deadline: u64,
+        blame: BlameCertificate,
+    },
+}
+
+impl std::fmt::Debug for VerifiedEscrowLock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Verified(esc) => f
+                .debug_struct("VerifiedEscrowLock::Verified")
+                .field("escrow_id", &esc.escrow_id)
+                .field("state", &esc.state)
+                .finish(),
+            Self::BuyerTamperSlashable {
+                escrow,
+                penalty_slashed,
+                buyer_refund_after_deadline,
+                blame,
+            } => f
+                .debug_struct("VerifiedEscrowLock::BuyerTamperSlashable")
+                .field("escrow_id", &escrow.escrow_id)
+                .field("state", &escrow.state)
+                .field("penalty_slashed", penalty_slashed)
+                .field("buyer_refund_after_deadline", buyer_refund_after_deadline)
+                .field("blame", blame)
+                .finish(),
+        }
+    }
+}
+
+impl VerifiedEscrowLock {
+    /// Unwrap a verified escrow, returning `Err(BlindEscrowError::BuyerInputTamperSlashed)` if
+    /// the buyer's inputs failed MAC verification (callers wishing to collect the 20% bond slash
+    /// immediately should match on `VerifiedEscrowLock::BuyerTamperSlashable { mut escrow, .. }`).
+    pub fn into_verified(self) -> Result<BlindComputeEscrow, BlindEscrowError> {
+        match self {
+            Self::Verified(esc) => Ok(esc),
+            Self::BuyerTamperSlashable {
+                escrow,
+                penalty_slashed,
+                buyer_refund_after_deadline,
+                blame,
+            } => Err(BlindEscrowError::BuyerInputTamperSlashed {
+                escrow_id: escrow.escrow_id,
+                penalty_slashed,
+                buyer_refund_after_deadline,
+                blame,
+            }),
+        }
+    }
+}
+
+/// Returns `true` when `cert` indicates validator equivocation OR external SPDZ epoch taint /
+/// concurrent opening contention (`SPDZ_MAC_KEY_EPOCH_TAINTED` emitted for `EpochTainted`,
+/// `ReceiptMismatch`, and `OpeningBusy`), which MUST abort penalty-free
+/// (`EscrowState::AbortedMacTamper`, 100% buyer refund) and NEVER slash an innocent buyer (`H-13`).
+#[inline]
+fn is_non_buyer_mac_abort(cert: &BlameCertificate) -> bool {
+    matches!(
+        cert.reason,
+        vernam_rs::spdz_mpc::CheaterReason::CommitmentOpeningMismatch
+            | vernam_rs::spdz_mpc::CheaterReason::PairwiseItMacMismatch
+            | vernam_rs::spdz_mpc::CheaterReason::MissingPartyShare
+    ) || cert.transcript_bytes.as_slice() == b"SPDZ_MAC_KEY_EPOCH_TAINTED"
+}
+
 impl BlindComputeEscrow {
     /// Compute the canonical domain-separated digest of a provider model commitment bound to
-    /// `(chain_id, escrow_id, provider_addr, spdz_epoch_fingerprint)` (`H-13` / `LOW-04`).
+    /// `(chain_id, escrow_id, buyer_addr, provider_addr, payment_amount, deadline_epoch,
+    /// spdz_epoch_fingerprint, committed_weights, committed_bias)` (`H-13`, `LOW-04`, `H-14`).
+    #[allow(clippy::too_many_arguments)]
     pub fn compute_model_commitment_digest(
         chain_id: u64,
         escrow_id: u64,
+        buyer_addr: &[u8; 32],
         provider_addr: &[u8; 32],
+        payment_amount: u64,
+        deadline_epoch: u64,
         spdz_epoch_fingerprint: &[u8; 32],
         committed_weights: &[AuthValue],
         committed_bias: &AuthValue,
     ) -> [u8; 32] {
         let mut h = vernam_rs::keccak::Sha3_256::new();
-        h.update(b"VRNM_BCE_MODEL_COMMIT_V2");
+        h.update(b"VRNM_BCE_MODEL_COMMIT_V3");
         h.update(&chain_id.to_le_bytes());
         h.update(&escrow_id.to_le_bytes());
+        h.update(buyer_addr);
         h.update(provider_addr);
+        h.update(&payment_amount.to_le_bytes());
+        h.update(&deadline_epoch.to_le_bytes());
         h.update(spdz_epoch_fingerprint);
         h.update(&(committed_weights.len() as u64).to_le_bytes());
         for w in committed_weights {
@@ -198,8 +288,9 @@ impl BlindComputeEscrow {
         h.finalize()
     }
 
-    /// Sign a provider model commitment `(committed_weights, committed_bias)` using a crash-safe
-    /// WAL-burned [`vernam_rs::vernam_persist::OneTimeOtsLeaf`] (required in `mainnet` builds).
+    /// Sign a provider model commitment `(committed_weights, committed_bias)` bound to the full
+    /// commercial terms `(chain_id, escrow_id, buyer_addr, payment_amount, deadline_epoch)` using
+    /// a crash-safe WAL-burned [`vernam_rs::vernam_persist::OneTimeOtsLeaf`] (`H-14`).
     #[allow(clippy::too_many_arguments)]
     pub fn sign_model_commitment_with_verified_leaf(
         provider_tree: &OtsMerkleTree,
@@ -207,6 +298,9 @@ impl BlindComputeEscrow {
         leaf: vernam_rs::vernam_persist::OneTimeOtsLeaf,
         chain_id: u64,
         escrow_id: u64,
+        buyer_addr: &[u8; 32],
+        payment_amount: u64,
+        deadline_epoch: u64,
         engine: &SpdzProtocolEngine,
         committed_weights: &[AuthValue],
         committed_bias: &AuthValue,
@@ -216,7 +310,10 @@ impl BlindComputeEscrow {
         let digest = Self::compute_model_commitment_digest(
             chain_id,
             escrow_id,
+            buyer_addr,
             &provider_pubkey.root,
+            payment_amount,
+            deadline_epoch,
             &fp,
             committed_weights,
             committed_bias,
@@ -234,7 +331,8 @@ impl BlindComputeEscrow {
     }
 
     /// Sign a provider model commitment `(committed_weights, committed_bias)` bound to
-    /// `(chain_id, escrow_id, spdz_epoch_fingerprint)` using the provider's WOTS+ Merkle tree (`H-13` / `LOW-04`).
+    /// `(chain_id, escrow_id, buyer_addr, payment_amount, deadline_epoch, spdz_epoch_fingerprint)`
+    /// using the provider's WOTS+ Merkle tree (`H-13`, `LOW-04`, `H-14`).
     #[cfg(any(test, all(feature = "bench-sim", not(feature = "mainnet"))))]
     #[allow(clippy::too_many_arguments)]
     pub fn sign_model_commitment(
@@ -243,6 +341,9 @@ impl BlindComputeEscrow {
         leaf_index: u32,
         chain_id: u64,
         escrow_id: u64,
+        buyer_addr: &[u8; 32],
+        payment_amount: u64,
+        deadline_epoch: u64,
         engine: &SpdzProtocolEngine,
         committed_weights: &[AuthValue],
         committed_bias: &AuthValue,
@@ -252,7 +353,10 @@ impl BlindComputeEscrow {
         let digest = Self::compute_model_commitment_digest(
             chain_id,
             escrow_id,
+            buyer_addr,
             &provider_pubkey.root,
+            payment_amount,
+            deadline_epoch,
             &fp,
             committed_weights,
             committed_bias,
@@ -270,11 +374,15 @@ impl BlindComputeEscrow {
     }
 
     /// Verify a provider's non-repudiable WOTS+ model-commitment signature strictly bound to
-    /// `expected_chain_id` (`H-13` / `LOW-04`).
+    /// `(expected_chain_id, escrow_id, buyer_addr, provider_addr, payment_amount, deadline_epoch)` (`H-14`).
+    #[allow(clippy::too_many_arguments)]
     pub fn verify_provider_model_commitment_auth(
         expected_chain_id: u64,
         escrow_id: u64,
+        buyer_addr: &[u8; 32],
         provider_addr: &[u8; 32],
+        payment_amount: u64,
+        deadline_epoch: u64,
         spdz_epoch_fingerprint: &[u8; 32],
         committed_weights: &[AuthValue],
         committed_bias: &AuthValue,
@@ -288,7 +396,10 @@ impl BlindComputeEscrow {
         let digest = Self::compute_model_commitment_digest(
             expected_chain_id,
             escrow_id,
+            buyer_addr,
             provider_addr,
+            payment_amount,
+            deadline_epoch,
             spdz_epoch_fingerprint,
             committed_weights,
             committed_bias,
@@ -542,7 +653,10 @@ impl BlindComputeEscrow {
         Self::verify_provider_model_commitment_auth(
             expected_chain_id,
             escrow_id,
+            &buyer_addr,
             &provider_addr,
+            payment_amount,
+            deadline_epoch,
             &fp,
             &committed_weights,
             &committed_bias,
@@ -564,8 +678,9 @@ impl BlindComputeEscrow {
     }
 
     /// Lock escrow bond on-chain with a verified provider WOTS+ model commitment signature
-    /// (`H-13`, `LOW-04`) AND execute zero-leak blinded SPDZ MAC verification on all locked inputs
-    /// and commitments.
+    /// (`H-13`, `LOW-04`, `H-14`) AND execute zero-leak blinded SPDZ MAC verification on all locked
+    /// inputs and commitments, returning [`VerifiedEscrowLock`] so a buyer-tampered escrow is
+    /// ALWAYS retained for immediate bond slashing (`M-09`).
     #[allow(clippy::too_many_arguments)]
     pub fn lock_verified_authenticated<C: SpdzCommitmentScheme>(
         expected_chain_id: u64,
@@ -581,7 +696,7 @@ impl BlindComputeEscrow {
         provider_auth: &ProviderModelCommitmentAuth,
         engine: &SpdzProtocolEngine,
         commit_scheme: &C,
-    ) -> Result<Self, BlindEscrowError> {
+    ) -> Result<VerifiedEscrowLock, BlindEscrowError> {
         let mut esc = Self::lock_bonded_authenticated(
             expected_chain_id,
             escrow_id,
@@ -595,8 +710,21 @@ impl BlindComputeEscrow {
             provider_auth,
             engine,
         )?;
-        esc.verify_locked_inputs(session_id, engine, commit_scheme)?;
-        Ok(esc)
+        match esc.verify_locked_inputs(session_id, engine, commit_scheme) {
+            Ok(()) => Ok(VerifiedEscrowLock::Verified(esc)),
+            Err(BlindEscrowError::BuyerInputTamperSlashed {
+                penalty_slashed,
+                buyer_refund_after_deadline,
+                blame,
+                ..
+            }) => Ok(VerifiedEscrowLock::BuyerTamperSlashable {
+                escrow: esc,
+                penalty_slashed,
+                buyer_refund_after_deadline,
+                blame,
+            }),
+            Err(e) => Err(e),
+        }
     }
 
     /// Compute the deterministic buyer griefing penalty (`BUYER_TAMPER_PENALTY_BPS`, min 1, max
@@ -670,13 +798,7 @@ impl BlindComputeEscrow {
             zeroize_u128(&mut r_mask);
             let masked = target.add(&r_auth)?;
             if let Err(cert) = engine.open_and_mac_check(sid, &masked, commit_scheme) {
-                let is_validator_equivocation = matches!(
-                    cert.reason,
-                    vernam_rs::spdz_mpc::CheaterReason::CommitmentOpeningMismatch
-                        | vernam_rs::spdz_mpc::CheaterReason::PairwiseItMacMismatch
-                        | vernam_rs::spdz_mpc::CheaterReason::MissingPartyShare
-                );
-                if is_validator_equivocation {
+                if is_non_buyer_mac_abort(&cert) {
                     self.state = EscrowState::AbortedMacTamper;
                     return Err(BlindEscrowError::Blame(cert));
                 }
@@ -698,13 +820,7 @@ impl BlindComputeEscrow {
             zeroize_u128(&mut r_mask);
             let masked = target.add(&r_auth)?;
             if let Err(cert) = engine.open_and_mac_check(sid, &masked, commit_scheme) {
-                let is_validator_equivocation = matches!(
-                    cert.reason,
-                    vernam_rs::spdz_mpc::CheaterReason::CommitmentOpeningMismatch
-                        | vernam_rs::spdz_mpc::CheaterReason::PairwiseItMacMismatch
-                        | vernam_rs::spdz_mpc::CheaterReason::MissingPartyShare
-                );
-                if is_validator_equivocation {
+                if is_non_buyer_mac_abort(&cert) {
                     self.state = EscrowState::AbortedMacTamper;
                     return Err(BlindEscrowError::Blame(cert));
                 }
@@ -763,10 +879,10 @@ impl BlindComputeEscrow {
 
     /// Lock escrow bond on-chain first via [`Self::lock_bonded`] AND execute zero-leak blinded
     /// SPDZ MAC verification on ALL `buyer_inputs`, `committed_weights`, and `committed_bias`
-    /// via [`Self::verify_locked_inputs`] (closing H-16, H-17, H-18, H-21, M-10, M-13).
+    /// via [`Self::verify_locked_inputs`] (closing H-16, H-17, H-18, H-21, M-09, M-10, M-13).
     ///
-    /// On buyer MAC tamper, returns [`BlindEscrowError::BuyerInputTamperSlashed`] recording the
-    /// exact `BUYER_TAMPER_PENALTY_BPS` bond slash (so no zero-cost epoch tainting is possible).
+    /// Returns [`VerifiedEscrowLock::BuyerTamperSlashable`] retaining the bonded escrow on buyer
+    /// MAC tamper so callers can immediately execute [`Self::slash_buyer_tamper_bond`] (`M-09`).
     #[allow(clippy::too_many_arguments)]
     pub fn lock_verified<C: SpdzCommitmentScheme>(
         escrow_id: u64,
@@ -780,7 +896,7 @@ impl BlindComputeEscrow {
         committed_bias: AuthValue,
         engine: &SpdzProtocolEngine,
         commit_scheme: &C,
-    ) -> Result<Self, BlindEscrowError> {
+    ) -> Result<VerifiedEscrowLock, BlindEscrowError> {
         if engine.is_tainted() {
             return Err(BlindEscrowError::Spdz(SpdzError::InvalidParameters(
                 "SPDZ engine epoch is tainted after a prior MAC abort",
@@ -804,8 +920,21 @@ impl BlindComputeEscrow {
             committed_bias,
             engine,
         )?;
-        esc.verify_locked_inputs(session_id, engine, commit_scheme)?;
-        Ok(esc)
+        match esc.verify_locked_inputs(session_id, engine, commit_scheme) {
+            Ok(()) => Ok(VerifiedEscrowLock::Verified(esc)),
+            Err(BlindEscrowError::BuyerInputTamperSlashed {
+                penalty_slashed,
+                buyer_refund_after_deadline,
+                blame,
+                ..
+            }) => Ok(VerifiedEscrowLock::BuyerTamperSlashable {
+                escrow: esc,
+                penalty_slashed,
+                buyer_refund_after_deadline,
+                blame,
+            }),
+            Err(e) => Err(e),
+        }
     }
 
     /// Internal escrow lock helper binding model commitment (privatized for M-13 so external
@@ -988,18 +1117,22 @@ impl BlindComputeEscrow {
             zeroize_u128(&mut r_mask);
             let masked = buyer_in.add(&r_auth)?;
             if let Err(cert) = engine.open_and_mac_check(sid, &masked, commit_scheme) {
-                let is_validator_equivocation = matches!(
-                    cert.reason,
-                    vernam_rs::spdz_mpc::CheaterReason::CommitmentOpeningMismatch
-                        | vernam_rs::spdz_mpc::CheaterReason::PairwiseItMacMismatch
-                        | vernam_rs::spdz_mpc::CheaterReason::MissingPartyShare
-                );
-                if self.buyer_inputs_verified_at_lock || is_validator_equivocation {
+                // H-13 + L-08: Classify validator equivocation and external SPDZ epoch taint /
+                // OpeningBusy (`SPDZ_MAC_KEY_EPOCH_TAINTED`) as penalty-free `AbortedMacTamper`;
+                // on genuine buyer input MAC tamper, set `AbortedBuyerInputTamper` and return
+                // consistent `Err(BuyerInputTamperSlashed { .. })`!
+                if self.buyer_inputs_verified_at_lock || is_non_buyer_mac_abort(&cert) {
                     self.state = EscrowState::AbortedMacTamper;
-                } else {
-                    self.state = EscrowState::AbortedBuyerInputTamper;
+                    return Err(BlindEscrowError::Blame(cert));
                 }
-                return Err(BlindEscrowError::Blame(cert));
+                self.state = EscrowState::AbortedBuyerInputTamper;
+                let penalty = self.buyer_tamper_penalty_amount();
+                return Err(BlindEscrowError::BuyerInputTamperSlashed {
+                    escrow_id: self.escrow_id,
+                    penalty_slashed: penalty,
+                    buyer_refund_after_deadline: self.payment_amount - penalty,
+                    blame: cert,
+                });
             }
             sid = sid.wrapping_add(4);
         }
@@ -1011,13 +1144,7 @@ impl BlindComputeEscrow {
                 zeroize_u128(&mut r_mask);
                 let masked = target.add(&r_auth)?;
                 if let Err(cert) = engine.open_and_mac_check(sid, &masked, commit_scheme) {
-                    let is_validator_equivocation = matches!(
-                        cert.reason,
-                        vernam_rs::spdz_mpc::CheaterReason::CommitmentOpeningMismatch
-                            | vernam_rs::spdz_mpc::CheaterReason::PairwiseItMacMismatch
-                            | vernam_rs::spdz_mpc::CheaterReason::MissingPartyShare
-                    );
-                    if self.model_commitment_verified_at_lock || is_validator_equivocation {
+                    if self.model_commitment_verified_at_lock || is_non_buyer_mac_abort(&cert) {
                         self.state = EscrowState::AbortedMacTamper;
                         return Err(BlindEscrowError::Blame(cert));
                     } else if self.provider_model_commitment_authenticated {
@@ -1780,29 +1907,39 @@ mod tests {
         let w = vec![engine.deal_secret(3).unwrap(), engine.deal_secret(5).unwrap()];
         let b = engine.deal_secret(2).unwrap();
 
-        // H-21: `lock_verified` locks buyer funds first, catches tampered buyer input, AND
-        // enforces the BUYER_TAMPER_PENALTY_BPS (20%) bond slash (zero free epoch tainting!).
-        assert!(matches!(
-            BlindComputeEscrow::lock_verified(
-                20,
-                9_100,
-                buyer,
-                provider,
-                10_000,
-                50,
-                bad_inputs,
-                w,
-                b,
-                &engine,
-                &commit,
-            ),
-            Err(BlindEscrowError::BuyerInputTamperSlashed {
-                escrow_id: 20,
-                penalty_slashed: 2_000,
-                buyer_refund_after_deadline: 8_000,
+        // H-21 + M-09: `lock_verified` locks buyer funds first, catches tampered buyer input, AND
+        // returns `VerifiedEscrowLock::BuyerTamperSlashable` retaining the bonded escrow so the
+        // provider can IMMEDIATELY collect the 20% bond slash (never dropping the escrow!).
+        let lock_res = BlindComputeEscrow::lock_verified(
+            20,
+            9_100,
+            buyer,
+            provider,
+            10_000,
+            50,
+            bad_inputs,
+            w,
+            b,
+            &engine,
+            &commit,
+        )
+        .expect("M-09: lock_verified must retain slashable escrow instead of dropping it on Err");
+        match lock_res {
+            VerifiedEscrowLock::BuyerTamperSlashable {
+                mut escrow,
+                penalty_slashed,
+                buyer_refund_after_deadline,
                 ..
-            })
-        ));
+            } => {
+                assert_eq!(escrow.escrow_id, 20);
+                assert_eq!(penalty_slashed, 2_000);
+                assert_eq!(buyer_refund_after_deadline, 8_000);
+                let slashed = escrow.slash_buyer_tamper_bond(&provider).unwrap();
+                assert_eq!(slashed.provider_payout, 2_000);
+                assert_eq!(slashed.buyer_refund, 8_000);
+            }
+            other => panic!("expected BuyerTamperSlashable, got {other:?}"),
+        }
 
         // C-01: Fresh untainted engine epoch after MAC abort.
         let engine2 = SpdzProtocolEngine::new(cfg).unwrap();
@@ -1855,7 +1992,15 @@ mod tests {
                 &commit,
             )
             .expect_err("tampered buyer input MUST fail MAC check");
-        assert!(matches!(err, BlindEscrowError::Blame(_)));
+        assert!(matches!(
+            err,
+            BlindEscrowError::BuyerInputTamperSlashed {
+                escrow_id: 21,
+                penalty_slashed: 2_000,
+                buyer_refund_after_deadline: 8_000,
+                ..
+            }
+        ));
         assert_eq!(esc.state, EscrowState::AbortedBuyerInputTamper);
         assert!(matches!(
             esc.refund_after_abort(&buyer),
@@ -1889,8 +2034,8 @@ mod tests {
         bad_committed_b.shares_mut()[0].mac =
             vernam_rs::field::add_mod(bad_committed_b.shares()[0].mac, 777);
 
-        // H-13: Unauthenticated `lock_verified` with tampered `committed_bias` slashes the buyer
-        // (20% bond) to prevent zero-cost SPDZ epoch tainting DoS.
+        // H-13 + M-09: Unauthenticated `lock_verified` with tampered `committed_bias` returns
+        // `BuyerTamperSlashable` retaining the escrow for immediate 20% bond slashing!
         let engine_unauth = SpdzProtocolEngine::new(cfg.clone()).unwrap();
         let enc_x_u = vec![
             engine_unauth.deal_secret(4).unwrap(),
@@ -1916,16 +2061,16 @@ mod tests {
                 &engine_unauth,
                 &commit,
             ),
-            Err(BlindEscrowError::BuyerInputTamperSlashed {
-                escrow_id: 30,
+            Ok(VerifiedEscrowLock::BuyerTamperSlashable {
                 penalty_slashed: 2_000,
                 buyer_refund_after_deadline: 8_000,
                 ..
             })
         ));
 
-        // H-16 / H-11 / H-13: When `provider` cryptographically signs the tampered `committed_bias`
-        // via `lock_verified_authenticated`, it returns `ProviderModelTamperAborted` (100% buyer refund!).
+        // H-16 / H-11 / H-13 / H-14: When `provider` cryptographically signs the tampered `committed_bias`
+        // bound to `(chain_id, escrow_id, buyer, payment_amount, deadline_epoch)` via `lock_verified_authenticated`,
+        // it returns `ProviderModelTamperAborted` (100% buyer refund!).
         let prov_seed = OtsSecretSeed::from_parts([0x61u8; 32], [0x62u8; 32]);
         let prov_tree =
             OtsMerkleTree::from_seed(&prov_seed, prov_seed.derive_pub_seed(), 4).unwrap();
@@ -1936,6 +2081,9 @@ mod tests {
             0,
             1,
             30,
+            &buyer,
+            10_000,
+            50,
             &engine,
             &good_w,
             &bad_committed_b,
@@ -2023,6 +2171,9 @@ mod tests {
             1,
             1,
             31,
+            &buyer,
+            10_000,
+            50,
             &engine2,
             &good_w2,
             &bad_committed_b2,
@@ -2128,6 +2279,8 @@ mod tests {
             &engine,
             &commit,
         )
+        .unwrap()
+        .into_verified()
         .unwrap();
         let y = engine.deal_secret(4 * 3 + 9 * 5 + 2).unwrap();
         let out = esc
@@ -2263,6 +2416,9 @@ mod tests {
             0,
             1,
             201,
+            &buyer,
+            50_000,
+            100,
             &engine_h11,
             &poisoned_w,
             &bias,
@@ -2330,6 +2486,8 @@ mod tests {
             &engine_l13,
             &commit,
         )
+        .unwrap()
+        .into_verified()
         .unwrap();
         let mut noncanon_y = engine_l13.deal_secret(7 * 3 + 11 * 5 + 2).unwrap();
         noncanon_y.shares_mut()[0].value += PRIME_P; // congruent mod P, but non-canonical!
@@ -2479,6 +2637,9 @@ mod tests {
             0,
             1,
             999, // wrong escrow_id!
+            &buyer,
+            10_000,
+            100,
             &engine3,
             &w3,
             &b3,
@@ -2509,6 +2670,9 @@ mod tests {
             1,
             1,
             903,
+            &buyer,
+            10_000,
+            100,
             &engine3,
             &w3,
             &b3,
@@ -2532,5 +2696,187 @@ mod tests {
             Some(BlindEscrowError::UnauthorizedCaller)
         );
         assert!(!engine3.is_tainted());
+    }
+
+    #[test]
+    fn test_r14_h13_h14_m09_l08_external_taint_no_false_slash_commercial_binding_and_retained_escrow() {
+        let cfg = SpdzCommitteeConfig::new(4, 16).unwrap();
+        let commit = ItCwCommitmentScheme::new_random();
+        let buyer = [0xA1u8; 32];
+        let attacker_buyer = [0xEEu8; 32];
+        let prov_seed = OtsSecretSeed::from_parts([0xC1u8; 32], [0xC2u8; 32]);
+        let prov_tree =
+            OtsMerkleTree::from_seed(&prov_seed, prov_seed.derive_pub_seed(), 4).unwrap();
+        let provider = prov_tree.public_key().root;
+
+        // 1. H-14: ProviderModelCommitmentAuth MUST cryptographically bind buyer_addr,
+        // payment_amount, and deadline_epoch under VRNM_BCE_MODEL_COMMIT_V3!
+        let engine = SpdzProtocolEngine::new(cfg.clone()).unwrap();
+        let x = vec![engine.deal_secret(5).unwrap(), engine.deal_secret(9).unwrap()];
+        let w = vec![engine.deal_secret(3).unwrap(), engine.deal_secret(7).unwrap()];
+        let b = engine.deal_secret(4).unwrap();
+        let auth = BlindComputeEscrow::sign_model_commitment(
+            &prov_tree,
+            &prov_seed,
+            0,
+            1,
+            1001,
+            &buyer,
+            50_000,
+            200,
+            &engine,
+            &w,
+            &b,
+        )
+        .unwrap();
+
+        // Substituting buyer_addr -> REJECTED!
+        assert_eq!(
+            BlindComputeEscrow::lock_bonded_authenticated(
+                1,
+                1001,
+                attacker_buyer,
+                provider,
+                50_000,
+                200,
+                x.clone(),
+                w.clone(),
+                b.clone(),
+                &auth,
+                &engine,
+            )
+            .err(),
+            Some(BlindEscrowError::UnauthorizedCaller)
+        );
+        // Substituting payment_amount = 1 instead of 50_000 -> REJECTED!
+        assert_eq!(
+            BlindComputeEscrow::lock_bonded_authenticated(
+                1,
+                1001,
+                buyer,
+                provider,
+                1,
+                200,
+                x.clone(),
+                w.clone(),
+                b.clone(),
+                &auth,
+                &engine,
+            )
+            .err(),
+            Some(BlindEscrowError::UnauthorizedCaller)
+        );
+        // Substituting deadline_epoch = 1 instead of 200 -> REJECTED!
+        assert_eq!(
+            BlindComputeEscrow::lock_bonded_authenticated(
+                1,
+                1001,
+                buyer,
+                provider,
+                50_000,
+                1,
+                x.clone(),
+                w.clone(),
+                b.clone(),
+                &auth,
+                &engine,
+            )
+            .err(),
+            Some(BlindEscrowError::UnauthorizedCaller)
+        );
+        // Exact matching commercial terms succeed cleanly!
+        let ok_esc = BlindComputeEscrow::lock_bonded_authenticated(
+            1,
+            1001,
+            buyer,
+            provider,
+            50_000,
+            200,
+            x,
+            w,
+            b,
+            &auth,
+            &engine,
+        );
+        assert!(ok_esc.is_ok());
+
+        // 2. H-13: External SPDZ EpochTaintLatch / OpeningBusy certificate (`SPDZ_MAC_KEY_EPOCH_TAINTED`)
+        // MUST classify as non-buyer abort (`is_non_buyer_mac_abort == true`) so an innocent buyer
+        // is NEVER falsely slashed 20%!
+        let external_taint_cert = vernam_rs::spdz_mpc::BlameCertificate::new(
+            777,
+            None,
+            None,
+            vernam_rs::spdz_mpc::CheaterReason::GlobalMacCheckAbort,
+            b"SPDZ_MAC_KEY_EPOCH_TAINTED".to_vec(),
+        );
+        assert!(is_non_buyer_mac_abort(&external_taint_cert));
+        let real_buyer_mac_cert = vernam_rs::spdz_mpc::BlameCertificate::new(
+            777,
+            None,
+            None,
+            vernam_rs::spdz_mpc::CheaterReason::GlobalMacCheckAbort,
+            b"OPENED_VALUE_AND_RESIDUAL".to_vec(),
+        );
+        assert!(!is_non_buyer_mac_abort(&real_buyer_mac_cert));
+
+        // 3. M-09: `lock_verified_authenticated` retains the slashable escrow on buyer input MAC
+        // tamper even while tainting `SpdzProtocolEngine`, enabling immediate provider slashing!
+        let engine_m09 = SpdzProtocolEngine::new(cfg).unwrap();
+        let mut bad_x = vec![
+            engine_m09.deal_secret(5).unwrap(),
+            engine_m09.deal_secret(9).unwrap(),
+        ];
+        bad_x[0].shares_mut()[0].mac = vernam_rs::field::add_mod(bad_x[0].shares()[0].mac, 42);
+        let w_m09 = vec![
+            engine_m09.deal_secret(3).unwrap(),
+            engine_m09.deal_secret(7).unwrap(),
+        ];
+        let b_m09 = engine_m09.deal_secret(4).unwrap();
+        let auth_m09 = BlindComputeEscrow::sign_model_commitment(
+            &prov_tree,
+            &prov_seed,
+            2,
+            1,
+            1002,
+            &buyer,
+            25_000,
+            200,
+            &engine_m09,
+            &w_m09,
+            &b_m09,
+        )
+        .unwrap();
+        let locked = BlindComputeEscrow::lock_verified_authenticated(
+            1,
+            1002,
+            10_002,
+            buyer,
+            provider,
+            25_000,
+            200,
+            bad_x,
+            w_m09,
+            b_m09,
+            &auth_m09,
+            &engine_m09,
+            &commit,
+        )
+        .expect("M-09: must retain slashable escrow");
+        assert!(engine_m09.is_tainted());
+        match locked {
+            VerifiedEscrowLock::BuyerTamperSlashable {
+                mut escrow,
+                penalty_slashed,
+                ..
+            } => {
+                assert_eq!(penalty_slashed, 5_000);
+                assert_eq!(escrow.state, EscrowState::AbortedBuyerInputTamper);
+                let out = escrow.slash_buyer_tamper_bond(&provider).unwrap();
+                assert_eq!(out.provider_payout, 5_000);
+                assert_eq!(out.buyer_refund, 20_000);
+            }
+            other => panic!("expected BuyerTamperSlashable, got {other:?}"),
+        }
     }
 }

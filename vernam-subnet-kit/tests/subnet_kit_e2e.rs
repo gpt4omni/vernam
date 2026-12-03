@@ -83,6 +83,8 @@ fn test_v4_agi_runtime_dark_pool_and_blind_compute_escrow_integration() {
         &spdz,
         &commit,
     )
+    .unwrap()
+    .into_verified()
     .unwrap();
     let settled = esc_ok
         .execute_and_settle(
@@ -113,6 +115,8 @@ fn test_v4_agi_runtime_dark_pool_and_blind_compute_escrow_integration() {
         &spdz,
         &commit,
     )
+    .unwrap()
+    .into_verified()
     .unwrap();
     let refunded = esc_bad
         .execute_and_settle(
