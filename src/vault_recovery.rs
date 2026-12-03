@@ -29,9 +29,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use crate::ct_hardening::ct_eq_bytes;
 use crate::field::{
     PRIME_P, add_mod, mul_mod, random_field_elem, sub_mod, try_inv_mod, zeroize_u128,
 };
+use crate::keccak::sha3_256_domain;
 use crate::otp::{FRAME_BYTES, OtpError, PadPage, WalPadBook};
 use crate::storage::{
     CrashSafeChainStore, PersistedChainSnapshot, PersistedShieldedSlot, PersistedValidatorVault,
@@ -66,7 +68,7 @@ pub enum VaultRecoveryError {
     NonCanonicalFieldElement,
     /// Invalid recovery or vault parameter.
     InvalidParameters(String),
-    /// Attempted to use `target_x == 0` (which would reconstruct the secret `P(0)` — forbidden!).
+    /// Attempted to use `target_x == 0` (which would reconstruct the secret `P(0)`, forbidden!).
     InvalidTargetX,
     /// Duplicate helper evaluation coordinate `x_j`.
     DuplicateEvaluationPoint(u64),
@@ -233,6 +235,12 @@ impl CompilerLineage {
     }
 }
 
+/// Canonicalize a jurisdiction identifier by trimming whitespace and ASCII case-folding (L-05).
+#[inline]
+fn normalize_jurisdiction(raw: &str) -> String {
+    raw.trim().to_ascii_lowercase()
+}
+
 /// 4-Dimensional validator diversity profile (OS kernel, CPU architecture, compiler lineage,
 /// and operational/geographic jurisdiction fault domain).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -282,7 +290,8 @@ impl DiversityProfile {
         if self.compiler != other.compiler {
             diff += 1;
         }
-        if self.jurisdiction != other.jurisdiction {
+        if normalize_jurisdiction(&self.jurisdiction) != normalize_jurisdiction(&other.jurisdiction)
+        {
             diff += 1;
         }
         diff
@@ -309,17 +318,26 @@ pub struct CommitteeDiversityReport {
 
 impl CommitteeDiversityReport {
     /// Evaluate a committee's 4D diversity against Shamir reconstruction `threshold`.
+    ///
+    /// Trims and ASCII-case-folds `jurisdiction` strings and rejects empty/whitespace-only
+    /// jurisdictions so `"US-East"` vs `"us-east"` or blank strings cannot bypass monoculture
+    /// concentration bounds (L-05).
     pub fn evaluate(profiles: &[DiversityProfile], threshold: usize) -> Self {
         let mut os_counts: BTreeMap<OsKernelFamily, usize> = BTreeMap::new();
         let mut arch_counts: BTreeMap<CpuArchFamily, usize> = BTreeMap::new();
         let mut comp_counts: BTreeMap<CompilerLineage, usize> = BTreeMap::new();
-        let mut jur_counts: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut jur_counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut has_empty_jurisdiction = false;
 
         for p in profiles {
             *os_counts.entry(p.os_kernel).or_insert(0) += 1;
             *arch_counts.entry(p.cpu_arch).or_insert(0) += 1;
             *comp_counts.entry(p.compiler).or_insert(0) += 1;
-            *jur_counts.entry(p.jurisdiction.as_str()).or_insert(0) += 1;
+            let norm_jur = normalize_jurisdiction(&p.jurisdiction);
+            if norm_jur.is_empty() {
+                has_empty_jurisdiction = true;
+            }
+            *jur_counts.entry(norm_jur).or_insert(0) += 1;
         }
 
         let max_os = os_counts.values().copied().max().unwrap_or(0);
@@ -327,7 +345,8 @@ impl CommitteeDiversityReport {
         let max_comp = comp_counts.values().copied().max().unwrap_or(0);
         let max_jur = jur_counts.values().copied().max().unwrap_or(0);
 
-        let resists = threshold > 0
+        let resists = !has_empty_jurisdiction
+            && threshold > 0
             && profiles.len() >= threshold
             && max_os < threshold
             && max_arch < threshold
@@ -450,7 +469,18 @@ impl SingleShareVault {
         let (snapshot_opt, wal_events) = chain_store.load_latest()?;
         let mut pss_epoch: u64 = 0;
         let mut bucket_pss_epochs: BTreeMap<u32, u64> = BTreeMap::new();
-        let mut slots: BTreeMap<(u32, u32), u128> = BTreeMap::new();
+        // L-04: Guard loaded secret share map so any `?` early error path volatile-zeroizes all
+        // already-loaded shares before unwinding.
+        struct SlotsZeroizeGuard(BTreeMap<(u32, u32), u128>);
+        impl Drop for SlotsZeroizeGuard {
+            fn drop(&mut self) {
+                for v in self.0.values_mut() {
+                    zeroize_u128(v);
+                }
+                self.0.clear();
+            }
+        }
+        let mut slots_guard = SlotsZeroizeGuard(BTreeMap::new());
 
         // H-21: Enforce strict pre-snapshot validator_x ownership binding.
         let mut needs_genesis_snapshot = false;
@@ -468,7 +498,9 @@ impl SingleShareVault {
             for persisted in snap.shielded_slots {
                 let single = extract_strict_single_share(&persisted)?;
                 bucket_pss_epochs.entry(single.bucket_id).or_insert(snap.pss_epoch);
-                slots.insert((single.bucket_id, single.slot_id), single.share_i);
+                slots_guard
+                    .0
+                    .insert((single.bucket_id, single.slot_id), single.share_i);
             }
         } else {
             if !wal_events.is_empty() {
@@ -501,7 +533,13 @@ impl SingleShareVault {
                 }
                 for persisted in ev_slots {
                     let single = extract_strict_single_share(&persisted)?;
-                    slots.insert((single.bucket_id, single.slot_id), single.share_i);
+                    if let Some(old) = slots_guard
+                        .0
+                        .insert((single.bucket_id, single.slot_id), single.share_i)
+                    {
+                        let mut old_mut = old;
+                        zeroize_u128(&mut old_mut);
+                    }
                 }
             }
         }
@@ -524,7 +562,7 @@ impl SingleShareVault {
             diversity,
             chain_store,
             pad_book,
-            slots,
+            slots: std::mem::take(&mut slots_guard.0),
             compact_threshold: DEFAULT_VAULT_COMPACT_THRESHOLD,
         };
         if needs_genesis_snapshot {
@@ -1027,17 +1065,25 @@ pub fn prepare_recovery_blinding(
     Ok(rows)
 }
 
-/// Verify every dealer's bivariate Herzberg blinding rows (C-16):
-/// 1. `row_coeffs.len() == threshold` and all coefficients `< PRIME_P`,
-/// 2. `f_{k,j}(target_x) == 0` for every helper `j` (blocks constant offset `C != 0` injection),
-/// 3. Pairwise symmetry `f_{k,j}(x_i) == f_{k,i}(x_j)` for all helper pairs `(i, j)` (blocks
-///    inconsistent/non-degree-`(t-1)` Byzantine blinds and isolates Byzantine dealers without DoS).
+/// Simulation/devnet-only centralized verifier for bivariate Herzberg blinding rows (C-16, M-09).
+///
+/// SECURITY (M-09): Calling this helper in production centralizes every helper's private blind
+/// `f_{k,j}(0)` in one process, breaking Herzberg zero-reconstruction secrecy if invoked by a
+/// coordinator or receiver. On `feature = "mainnet"`, this function fails closed; production
+/// deployments MUST use the decentralized per-helper protocol
+/// (`emit_authenticated_peer_cross_evaluations` + `emit_blinding_complaints` +
+/// `answer_blinding_complaints` + `resolve_distributed_blinding_round`).
 pub fn verify_bivariate_blinding_round(
     target_x: u64,
     helper_xs: &[u64],
     threshold: usize,
     dealer_rows: &[Vec<BivariateBlindingRow>],
 ) -> Result<VerifiedBivariateBlinding, VaultRecoveryError> {
+    if cfg!(feature = "mainnet") {
+        return Err(VaultRecoveryError::InvalidParameters(
+            "verify_bivariate_blinding_round centralizes private helper blinds and is forbidden on mainnet; use distributed Herzberg blinding API (M-09)".into(),
+        ));
+    }
     validate_recovery_coordinates(target_x, helper_xs, threshold)?;
     let m = helper_xs.len();
     let xr = target_x as u128;
@@ -1123,7 +1169,7 @@ pub fn verify_bivariate_blinding_round(
 }
 
 /// Single scalar peer cross-evaluation `f_{dealer_x, from_helper_x}(to_helper_x)` exchanged
-/// directly between helper validators during distributed Herzberg bivariate blinding (`H-06`).
+/// directly between helper validators during distributed Herzberg bivariate blinding (`H-06`, `H-04`).
 ///
 /// Sending ONLY the single intersection scalar `f_{k,i}(x_j)` to helper `j` leaks 0 bits of
 /// helper `i`'s blinding polynomial `f_{k,i}(X)` or `f_{k,i}(0)` (because helper `j` already knows
@@ -1135,6 +1181,144 @@ pub struct PeerCrossEvaluation {
     pub from_helper_x: u64,
     pub to_helper_x: u64,
     pub eval_value: u128,
+    /// Sender-authenticated MAC binding `(round_id, dealer_x, from_helper_x, to_helper_x, eval_value)`.
+    pub auth_tag: [u8; 32],
+}
+
+impl PeerCrossEvaluation {
+    fn compute_auth_tag(&self, auth_key: &[u8; 32], round_id: u64) -> [u8; 32] {
+        let mut msg = [0u8; 32 + 8 * 4 + 16];
+        msg[0..32].copy_from_slice(auth_key);
+        msg[32..40].copy_from_slice(&round_id.to_le_bytes());
+        msg[40..48].copy_from_slice(&self.dealer_x.to_le_bytes());
+        msg[48..56].copy_from_slice(&self.from_helper_x.to_le_bytes());
+        msg[56..64].copy_from_slice(&self.to_helper_x.to_le_bytes());
+        msg[64..80].copy_from_slice(&self.eval_value.to_le_bytes());
+        let tag = sha3_256_domain(b"VRNM_HERZBERG_XEVAL_V1", &msg);
+        crate::field::zeroize_slice(&mut msg);
+        tag
+    }
+
+    /// Authenticate this cross-evaluation with `from_helper_x`'s key for `round_id` (H-04).
+    pub fn authenticate(&mut self, auth_key: &[u8; 32], round_id: u64) {
+        self.auth_tag = self.compute_auth_tag(auth_key, round_id);
+    }
+
+    /// Verify sender authenticity in constant time against `auth_key` and `round_id` (H-04).
+    pub fn verify_auth(&self, auth_key: &[u8; 32], round_id: u64) -> bool {
+        let mut expected = self.compute_auth_tag(auth_key, round_id);
+        let ok = ct_eq_bytes(&self.auth_tag, &expected);
+        crate::field::zeroize_slice(&mut expected);
+        ok
+    }
+}
+
+/// Authenticated broadcast complaint emitted by a helper during distributed Herzberg blinding (H-04).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlindingComplaint {
+    pub round_id: u64,
+    pub dealer_x: u64,
+    pub accuser_x: u64,
+    /// `None` for malformed/missing row or `row(target_x) != 0`; `Some(peer_x)` for pairwise
+    /// cross-evaluation disagreement against `peer_x`.
+    pub peer_x: Option<u64>,
+    pub auth_tag: [u8; 32],
+}
+
+impl BlindingComplaint {
+    fn compute_auth_tag(&self, auth_key: &[u8; 32]) -> [u8; 32] {
+        let mut msg = [0u8; 32 + 8 * 3 + 1 + 8];
+        msg[0..32].copy_from_slice(auth_key);
+        msg[32..40].copy_from_slice(&self.round_id.to_le_bytes());
+        msg[40..48].copy_from_slice(&self.dealer_x.to_le_bytes());
+        msg[48..56].copy_from_slice(&self.accuser_x.to_le_bytes());
+        if let Some(px) = self.peer_x {
+            msg[56] = 1;
+            msg[57..65].copy_from_slice(&px.to_le_bytes());
+        }
+        let tag = sha3_256_domain(b"VRNM_HERZBERG_COMPLAINT_V1", &msg);
+        crate::field::zeroize_slice(&mut msg);
+        tag
+    }
+
+    pub fn new_signed(
+        round_id: u64,
+        dealer_x: u64,
+        accuser_x: u64,
+        peer_x: Option<u64>,
+        auth_key: &[u8; 32],
+    ) -> Self {
+        let mut c = Self {
+            round_id,
+            dealer_x,
+            accuser_x,
+            peer_x,
+            auth_tag: [0u8; 32],
+        };
+        c.auth_tag = c.compute_auth_tag(auth_key);
+        c
+    }
+
+    pub fn verify_auth(&self, auth_key: &[u8; 32]) -> bool {
+        let mut expected = self.compute_auth_tag(auth_key);
+        let ok = ct_eq_bytes(&self.auth_tag, &expected);
+        crate::field::zeroize_slice(&mut expected);
+        ok
+    }
+}
+
+/// Authenticated broadcast dealer resolution answering a [`BlindingComplaint`] (H-04).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlindingResolution {
+    pub round_id: u64,
+    pub dealer_x: u64,
+    pub target_helper_x: u64,
+    pub resolved_row: BivariateBlindingRow,
+    pub auth_tag: [u8; 32],
+}
+
+impl BlindingResolution {
+    fn compute_auth_tag(&self, dealer_auth_key: &[u8; 32]) -> [u8; 32] {
+        let mut msg = Vec::with_capacity(32 + 8 * 5 + self.resolved_row.row_coeffs.len() * 16);
+        msg.extend_from_slice(dealer_auth_key);
+        msg.extend_from_slice(&self.round_id.to_le_bytes());
+        msg.extend_from_slice(&self.dealer_x.to_le_bytes());
+        msg.extend_from_slice(&self.target_helper_x.to_le_bytes());
+        msg.extend_from_slice(&self.resolved_row.dealer_x.to_le_bytes());
+        msg.extend_from_slice(&self.resolved_row.recipient_x.to_le_bytes());
+        msg.extend_from_slice(&(self.resolved_row.row_coeffs.len() as u64).to_le_bytes());
+        for &c in &self.resolved_row.row_coeffs {
+            msg.extend_from_slice(&c.to_le_bytes());
+        }
+        let tag = sha3_256_domain(b"VRNM_HERZBERG_RESOLVE_V1", &msg);
+        crate::field::zeroize_slice(&mut msg);
+        tag
+    }
+
+    pub fn new_signed(
+        round_id: u64,
+        dealer_x: u64,
+        target_helper_x: u64,
+        resolved_row: BivariateBlindingRow,
+        dealer_auth_key: &[u8; 32],
+    ) -> Self {
+        let mut r = Self {
+            round_id,
+            dealer_x,
+            target_helper_x,
+            resolved_row,
+            auth_tag: [0u8; 32],
+        };
+        r.auth_tag = r.compute_auth_tag(dealer_auth_key);
+        r
+    }
+
+    pub fn verify_auth(&self, dealer_auth_key: &[u8; 32]) -> bool {
+        let mut expected = self.compute_auth_tag(dealer_auth_key);
+        let ok = ct_eq_bytes(&self.auth_tag, &expected);
+        crate::field::zeroize_slice(&mut expected);
+        ok
+    }
 }
 
 /// Emit per-peer scalar cross-evaluations `f_{k, own_x}(peer_x)` from helper `own_x`'s private
@@ -1169,16 +1353,445 @@ pub fn emit_peer_cross_evaluations(
                 from_helper_x: own_x,
                 to_helper_x: peer_x,
                 eval_value: row.eval_at(peer_x as u128),
+                auth_tag: [0u8; 32],
             });
         }
     }
     Ok(out)
 }
 
-/// Distributed per-helper dealer qualification (`H-06`): filters `incoming_rows` using ONLY
-/// helper `own_x`'s private rows and peer-exchanged scalar cross-evaluations `f_{k,i}(own_x)`,
-/// disqualifying any Byzantine dealer that fails `dealer_x in helper_xs`, degree `t - 1`,
-/// `f_{k,own}(target_x) == 0`, or pairwise symmetry `f_{k,own}(x_i) == f_{k,i}(own_x)`.
+/// Emit sender-authenticated per-peer scalar cross-evaluations bound to `round_id` (H-04).
+pub fn emit_authenticated_peer_cross_evaluations(
+    own_x: u64,
+    round_id: u64,
+    helper_xs: &[u64],
+    incoming_rows: &[BivariateBlindingRow],
+    own_auth_key: &[u8; 32],
+) -> Result<Vec<PeerCrossEvaluation>, VaultRecoveryError> {
+    let mut out = emit_peer_cross_evaluations(own_x, helper_xs, incoming_rows)?;
+    for ev in &mut out {
+        ev.authenticate(own_auth_key, round_id);
+    }
+    Ok(out)
+}
+
+/// Build a quarantined per-sender cross-evaluation map for `own_x` without aborting globally on
+/// non-canonical scalars or unknown senders (H-04).
+fn collect_quarantined_cross_map(
+    own_x: u64,
+    helper_set: &BTreeSet<u64>,
+    peer_cross_evals: &[PeerCrossEvaluation],
+    auth_ctx: Option<(u64, &BTreeMap<u64, [u8; 32]>)>,
+) -> BTreeMap<(u64, u64), Option<u128>> {
+    let mut cross_map: BTreeMap<(u64, u64), Option<u128>> = BTreeMap::new();
+    for ev in peer_cross_evals {
+        if ev.to_helper_x != own_x
+            || !helper_set.contains(&ev.from_helper_x)
+            || !helper_set.contains(&ev.dealer_x)
+            || ev.from_helper_x == own_x
+        {
+            continue;
+        }
+        if let Some((round_id, keys)) = auth_ctx {
+            let Some(k) = keys.get(&ev.from_helper_x) else {
+                continue;
+            };
+            if !ev.verify_auth(k, round_id) {
+                // Unauthenticated/spoofed cross-eval is dropped without poisoning the sender slot.
+                continue;
+            }
+        }
+        if ev.eval_value >= PRIME_P {
+            // Quarantine non-canonical sender value for this (dealer, sender) pair without
+            // globally aborting honest dealers (H-04).
+            cross_map.insert((ev.dealer_x, ev.from_helper_x), None);
+            continue;
+        }
+        cross_map
+            .entry((ev.dealer_x, ev.from_helper_x))
+            .and_modify(|slot| {
+                if *slot != Some(ev.eval_value) {
+                    *slot = None;
+                }
+            })
+            .or_insert(Some(ev.eval_value));
+    }
+    cross_map
+}
+
+/// Emit authenticated [`BlindingComplaint`]s for any dealer whose row to `own_x` is missing,
+/// structurally invalid, fails `f(target_x) == 0`, or disagrees with an authenticated peer's
+/// cross-evaluation (H-04).
+pub fn emit_blinding_complaints(
+    own_x: u64,
+    target_x: u64,
+    round_id: u64,
+    helper_xs: &[u64],
+    threshold: usize,
+    incoming_rows: &[BivariateBlindingRow],
+    peer_cross_evals: &[PeerCrossEvaluation],
+    helper_auth_keys: &BTreeMap<u64, [u8; 32]>,
+    own_auth_key: &[u8; 32],
+) -> Result<Vec<BlindingComplaint>, VaultRecoveryError> {
+    validate_recovery_coordinates(target_x, helper_xs, threshold)?;
+    if own_x == 0 || own_x == target_x || !helper_xs.contains(&own_x) {
+        return Err(VaultRecoveryError::InvalidParameters(
+            "own_x must be a valid helper coordinate distinct from 0 and target_x".into(),
+        ));
+    }
+    let helper_set: BTreeSet<u64> = helper_xs.iter().copied().collect();
+    let xr = target_x as u128;
+    let cross_map = collect_quarantined_cross_map(
+        own_x,
+        &helper_set,
+        peer_cross_evals,
+        Some((round_id, helper_auth_keys)),
+    );
+
+    let mut row_by_dealer: BTreeMap<u64, &BivariateBlindingRow> = BTreeMap::new();
+    for row in incoming_rows {
+        if helper_set.contains(&row.dealer_x) && row.recipient_x == own_x {
+            row_by_dealer.entry(row.dealer_x).or_insert(row);
+        }
+    }
+
+    let m = helper_xs.len();
+    let f_max = (m - threshold) / 2;
+    let required_peer_matches = (m - 1).saturating_sub(f_max);
+    let mut complaints = Vec::new();
+    for &dx in helper_xs {
+        let Some(row) = row_by_dealer.get(&dx) else {
+            complaints.push(BlindingComplaint::new_signed(
+                round_id,
+                dx,
+                own_x,
+                None,
+                own_auth_key,
+            ));
+            continue;
+        };
+        let row_ok = row.row_coeffs.len() == threshold
+            && row.row_coeffs.iter().all(|&c| c < PRIME_P)
+            && row.eval_at(xr) == 0;
+        if !row_ok {
+            complaints.push(BlindingComplaint::new_signed(
+                round_id,
+                dx,
+                own_x,
+                None,
+                own_auth_key,
+            ));
+            continue;
+        }
+        let mut matches = 0usize;
+        let mut first_mismatch: Option<u64> = None;
+        for &peer_x in helper_xs {
+            if peer_x == own_x {
+                continue;
+            }
+            let expected = row.eval_at(peer_x as u128);
+            match cross_map.get(&(dx, peer_x)).copied().flatten() {
+                Some(peer_val) if peer_val == expected => matches += 1,
+                _ => {
+                    if first_mismatch.is_none() {
+                        first_mismatch = Some(peer_x);
+                    }
+                }
+            }
+        }
+        if matches < required_peer_matches {
+            complaints.push(BlindingComplaint::new_signed(
+                round_id,
+                dx,
+                own_x,
+                first_mismatch,
+                own_auth_key,
+            ));
+        }
+    }
+    Ok(complaints)
+}
+
+/// Answer authenticated broadcast [`BlindingComplaint`]s directed at `dealer_x` by broadcasting
+/// the complainant's row (bounded by `f_max = (m - threshold) / 2 < threshold`, preserving
+/// zero-reconstruction secrecy of `F_{dealer_x}(X, Y)`) (H-04).
+pub fn answer_blinding_complaints(
+    dealer_x: u64,
+    round_id: u64,
+    helper_xs: &[u64],
+    threshold: usize,
+    dealer_rows: &[BivariateBlindingRow],
+    complaints: &[BlindingComplaint],
+    helper_auth_keys: &BTreeMap<u64, [u8; 32]>,
+    dealer_auth_key: &[u8; 32],
+) -> Result<Vec<BlindingResolution>, VaultRecoveryError> {
+    let f_max = helper_xs.len().saturating_sub(threshold) / 2;
+    let helper_set: BTreeSet<u64> = helper_xs.iter().copied().collect();
+    let mut complainants = BTreeSet::new();
+    for c in complaints {
+        if c.round_id != round_id
+            || c.dealer_x != dealer_x
+            || !helper_set.contains(&c.accuser_x)
+        {
+            continue;
+        }
+        if let Some(k) = helper_auth_keys.get(&c.accuser_x) {
+            if c.verify_auth(k) {
+                complainants.insert(c.accuser_x);
+            }
+        }
+    }
+    // Never reveal > f_max rows (if > f_max helpers complain, dealer is already disqualified).
+    if complainants.len() > f_max {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::with_capacity(complainants.len());
+    for target_h in complainants {
+        if let Some(row) = dealer_rows
+            .iter()
+            .find(|r| r.dealer_x == dealer_x && r.recipient_x == target_h)
+        {
+            out.push(BlindingResolution::new_signed(
+                round_id,
+                dealer_x,
+                target_h,
+                row.clone(),
+                dealer_auth_key,
+            ));
+        }
+    }
+    Ok(out)
+}
+
+/// Deterministic BGW/Herzberg distributed blinding round resolution (H-04):
+///
+/// Authenticates `peer_cross_evals`, `complaints`, and `resolutions` against `helper_auth_keys`,
+/// quarantines non-canonical/spoofed cross-evals per sender, resolves up to `f_max = (m - t) / 2`
+/// complaints per dealer via broadcast dealer resolutions, and computes the **exact same**
+/// qualified dealer set across all honest helpers so a single Byzantine helper/dealer can NEVER
+/// DoS or desynchronize blinded recovery polynomials.
+pub fn resolve_distributed_blinding_round(
+    own_x: u64,
+    target_x: u64,
+    round_id: u64,
+    helper_xs: &[u64],
+    threshold: usize,
+    incoming_rows: &[BivariateBlindingRow],
+    peer_cross_evals: &[PeerCrossEvaluation],
+    complaints: &[BlindingComplaint],
+    resolutions: &[BlindingResolution],
+    helper_auth_keys: &BTreeMap<u64, [u8; 32]>,
+) -> Result<(Vec<BivariateBlindingRow>, Vec<u64>), VaultRecoveryError> {
+    validate_recovery_coordinates(target_x, helper_xs, threshold)?;
+    if own_x == 0 || own_x == target_x || !helper_xs.contains(&own_x) {
+        return Err(VaultRecoveryError::InvalidParameters(
+            "own_x must be a valid helper coordinate distinct from 0 and target_x".into(),
+        ));
+    }
+    let m = helper_xs.len();
+    let f_max = (m - threshold) / 2;
+    let required_peer_matches = (m - 1).saturating_sub(f_max);
+    let helper_set: BTreeSet<u64> = helper_xs.iter().copied().collect();
+    let xr = target_x as u128;
+
+    let cross_map = collect_quarantined_cross_map(
+        own_x,
+        &helper_set,
+        peer_cross_evals,
+        Some((round_id, helper_auth_keys)),
+    );
+
+    // Collect authenticated complaints per dealer -> set of distinct complaining helpers.
+    let mut dealer_complainants: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+    for c in complaints {
+        if c.round_id != round_id
+            || !helper_set.contains(&c.dealer_x)
+            || !helper_set.contains(&c.accuser_x)
+        {
+            continue;
+        }
+        if let Some(k) = helper_auth_keys.get(&c.accuser_x) {
+            if c.verify_auth(k) {
+                dealer_complainants
+                    .entry(c.dealer_x)
+                    .or_default()
+                    .insert(c.accuser_x);
+            }
+        }
+    }
+
+    // Collect authenticated resolutions per (dealer_x, target_helper_x); detect dealer equivocation.
+    let mut dealer_resolutions: BTreeMap<(u64, u64), Option<BivariateBlindingRow>> = BTreeMap::new();
+    let mut equivocated_dealers: BTreeSet<u64> = BTreeSet::new();
+    for res in resolutions {
+        if res.round_id != round_id
+            || !helper_set.contains(&res.dealer_x)
+            || !helper_set.contains(&res.target_helper_x)
+        {
+            continue;
+        }
+        let Some(dk) = helper_auth_keys.get(&res.dealer_x) else {
+            continue;
+        };
+        if !res.verify_auth(dk) {
+            continue;
+        }
+        let row = &res.resolved_row;
+        let valid_row = row.dealer_x == res.dealer_x
+            && row.recipient_x == res.target_helper_x
+            && row.row_coeffs.len() == threshold
+            && row.row_coeffs.iter().all(|&c| c < PRIME_P)
+            && row.eval_at(xr) == 0;
+        if !valid_row {
+            equivocated_dealers.insert(res.dealer_x);
+            continue;
+        }
+        match dealer_resolutions.get(&(res.dealer_x, res.target_helper_x)) {
+            None => {
+                dealer_resolutions.insert(
+                    (res.dealer_x, res.target_helper_x),
+                    Some(row.clone()),
+                );
+            }
+            Some(Some(prev)) if prev == row => {}
+            _ => {
+                equivocated_dealers.insert(res.dealer_x);
+                dealer_resolutions.insert((res.dealer_x, res.target_helper_x), None);
+            }
+        }
+    }
+
+    let mut local_rows: BTreeMap<u64, BivariateBlindingRow> = BTreeMap::new();
+    for row in incoming_rows {
+        if helper_set.contains(&row.dealer_x) && row.recipient_x == own_x {
+            local_rows.entry(row.dealer_x).or_insert_with(|| row.clone());
+        }
+    }
+
+    let mut qualified = Vec::new();
+    let mut disqualified = Vec::new();
+
+    for &dx in helper_xs {
+        if equivocated_dealers.contains(&dx) {
+            disqualified.push(dx);
+            continue;
+        }
+        let complainants = dealer_complainants.get(&dx);
+        let num_complaints = complainants.map(BTreeSet::len).unwrap_or(0);
+        if num_complaints > f_max {
+            disqualified.push(dx);
+            continue;
+        }
+
+        // Verify that every complainant received a valid, mutually symmetric broadcast resolution.
+        let mut resolved_for_dealer: Vec<BivariateBlindingRow> = Vec::new();
+        let mut resolutions_ok = true;
+        if let Some(comp_set) = complainants {
+            for &acc in comp_set {
+                match dealer_resolutions.get(&(dx, acc)).and_then(|o| o.as_ref()) {
+                    Some(r) => resolved_for_dealer.push(r.clone()),
+                    None => {
+                        resolutions_ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if resolutions_ok {
+            'res_pair: for i in 0..resolved_for_dealer.len() {
+                for j in (i + 1)..resolved_for_dealer.len() {
+                    let lhs = resolved_for_dealer[i]
+                        .eval_at(resolved_for_dealer[j].recipient_x as u128);
+                    let rhs = resolved_for_dealer[j]
+                        .eval_at(resolved_for_dealer[i].recipient_x as u128);
+                    if lhs != rhs {
+                        resolutions_ok = false;
+                        break 'res_pair;
+                    }
+                }
+            }
+        }
+        if !resolutions_ok {
+            disqualified.push(dx);
+            continue;
+        }
+
+        // Select own_x's effective row: broadcast resolution overrides local row if own_x complained.
+        let effective_row = if let Some(resolved_own) = resolved_for_dealer
+            .iter()
+            .find(|r| r.recipient_x == own_x)
+        {
+            resolved_own.clone()
+        } else if let Some(local) = local_rows.get(&dx) {
+            local.clone()
+        } else {
+            disqualified.push(dx);
+            continue;
+        };
+
+        let structurally_ok = effective_row.dealer_x == dx
+            && effective_row.recipient_x == own_x
+            && effective_row.row_coeffs.len() == threshold
+            && effective_row.row_coeffs.iter().all(|&c| c < PRIME_P)
+            && effective_row.eval_at(xr) == 0;
+        if !structurally_ok {
+            disqualified.push(dx);
+            continue;
+        }
+
+        // Check consistency of effective_row with every broadcast resolution for this dealer.
+        let consistent_with_resolutions = resolved_for_dealer.iter().all(|r| {
+            r.recipient_x == own_x
+                || effective_row.eval_at(r.recipient_x as u128) == r.eval_at(own_x as u128)
+        });
+        if !consistent_with_resolutions {
+            disqualified.push(dx);
+            continue;
+        }
+
+        // Verify >= m - 1 - f_max peers agree (either via authenticated cross-eval or valid
+        // broadcast resolution), tolerating up to f_max silent/lying Byzantine helpers!
+        let mut matches = 0usize;
+        for &peer_x in helper_xs {
+            if peer_x == own_x {
+                continue;
+            }
+            let expected = effective_row.eval_at(peer_x as u128);
+            let matched_by_res = resolved_for_dealer
+                .iter()
+                .any(|r| r.recipient_x == peer_x && r.eval_at(own_x as u128) == expected);
+            let matched_by_cross = matches!(
+                cross_map.get(&(dx, peer_x)).copied().flatten(),
+                Some(v) if v == expected
+            );
+            if matched_by_res || matched_by_cross {
+                matches += 1;
+            }
+        }
+        if matches >= required_peer_matches {
+            qualified.push(effective_row);
+        } else {
+            disqualified.push(dx);
+        }
+    }
+
+    if qualified.len() < threshold {
+        return Err(VaultRecoveryError::ByzantineRecoveryFailed {
+            total_helpers: m,
+            threshold,
+        });
+    }
+    Ok((qualified, disqualified))
+}
+
+/// Distributed per-helper dealer qualification (`H-06`, `H-04`): filters `incoming_rows` using ONLY
+/// helper `own_x`'s private rows and peer-exchanged scalar cross-evaluations `f_{k,i}(own_x)`.
+///
+/// Quarantines non-canonical or conflicting cross-evals per sender without globally aborting
+/// honest dealers, and requires `>= (m - 1) - floor((m - threshold) / 2)` agreeing peers so up
+/// to `f = floor((m - threshold) / 2)` Byzantine helpers cannot DoS honest dealers.
+/// For full consensus agreement across helpers under Byzantine dealer equivocation, use
+/// [`resolve_distributed_blinding_round`] with authenticated complaints/resolutions.
 pub fn filter_verified_helper_rows(
     own_x: u64,
     target_x: u64,
@@ -1193,26 +1806,13 @@ pub fn filter_verified_helper_rows(
             "own_x must be a valid helper coordinate distinct from 0 and target_x".into(),
         ));
     }
+    let m = helper_xs.len();
+    let f_max = (m - threshold) / 2;
+    let required_peer_matches = (m - 1).saturating_sub(f_max);
     let helper_set: BTreeSet<u64> = helper_xs.iter().copied().collect();
     let xr = target_x as u128;
 
-    let mut cross_map: BTreeMap<(u64, u64), Option<u128>> = BTreeMap::new();
-    for ev in peer_cross_evals {
-        if ev.to_helper_x != own_x {
-            continue;
-        }
-        if ev.eval_value >= PRIME_P {
-            return Err(VaultRecoveryError::NonCanonicalFieldElement);
-        }
-        cross_map
-            .entry((ev.dealer_x, ev.from_helper_x))
-            .and_modify(|slot| {
-                if *slot != Some(ev.eval_value) {
-                    *slot = None; // Conflicting duplicate cross-eval invalidates this pair.
-                }
-            })
-            .or_insert(Some(ev.eval_value));
-    }
+    let cross_map = collect_quarantined_cross_map(own_x, &helper_set, peer_cross_evals, None);
 
     let mut seen_dealers = BTreeSet::new();
     let mut qualified = Vec::new();
@@ -1231,19 +1831,20 @@ pub fn filter_verified_helper_rows(
 
         let mut sym_ok = structurally_ok;
         if sym_ok {
+            let mut matches = 0usize;
             for &peer_x in helper_xs {
                 if peer_x == own_x {
                     continue;
                 }
                 let expected = row.eval_at(peer_x as u128);
-                match cross_map.get(&(dx, peer_x)).copied().flatten() {
-                    Some(peer_val) if peer_val == expected => {}
-                    _ => {
-                        sym_ok = false;
-                        break;
-                    }
+                if matches!(
+                    cross_map.get(&(dx, peer_x)).copied().flatten(),
+                    Some(peer_val) if peer_val == expected
+                ) {
+                    matches += 1;
                 }
             }
+            sym_ok = matches >= required_peer_matches;
         }
 
         if sym_ok {
@@ -1257,7 +1858,7 @@ pub fn filter_verified_helper_rows(
 
     if qualified.len() < threshold {
         return Err(VaultRecoveryError::ByzantineRecoveryFailed {
-            total_helpers: helper_xs.len(),
+            total_helpers: m,
             threshold,
         });
     }
@@ -1265,14 +1866,14 @@ pub fn filter_verified_helper_rows(
 }
 
 /// Combine a helper validator's own Shamir share `P(own_x)` with distributed pairwise-symmetry-
-/// verified bivariate blinding rows `incoming_rows` in `F_(2^127 - 1)` (`H-06`, `C-10`, `C-16`):
+/// verified bivariate blinding rows `incoming_rows` in `F_(2^127 - 1)` (`H-06`, `H-04`, `C-10`, `C-16`):
 ///
 /// Enforces STRICTLY FAIL-CLOSED without centralizing any other helper's row:
 /// 1. `own_x in helper_xs`, `own_x != 0`, `own_x != target_x`, `helper_xs.len() >= threshold >= 2`,
 /// 2. Every row has `dealer_x in helper_xs`, unique `dealer_x`, `recipient_x == own_x`, exact
 ///    degree `threshold - 1`, canonical coeffs `< PRIME_P`, and `f_{k,own}(target_x) == 0`,
 /// 3. Pairwise symmetry `f_{k,own}(x_i) == f_{k,i}(own_x)` verified directly against
-///    `peer_cross_evals` for EVERY peer `x_i in helper_xs` (`x_i != own_x`),
+///    quarantined `peer_cross_evals` for at least `(m - 1) - floor((m - threshold) / 2)` peers,
 /// 4. At least `threshold` distinct verified dealers contribute.
 ///
 /// Computes `P'(own_x) = (own_share + sum_k f_{k,own}(0)) mod PRIME_P`.
@@ -1302,24 +1903,11 @@ pub fn compute_blinded_helper_share(
         ));
     }
 
+    let m = helper_xs.len();
+    let f_max = (m - threshold) / 2;
+    let required_peer_matches = (m - 1).saturating_sub(f_max);
     let helper_set: BTreeSet<u64> = helper_xs.iter().copied().collect();
-    let mut cross_map: BTreeMap<(u64, u64), Option<u128>> = BTreeMap::new();
-    for ev in peer_cross_evals {
-        if ev.to_helper_x != own_x {
-            continue;
-        }
-        if ev.eval_value >= PRIME_P {
-            return Err(VaultRecoveryError::NonCanonicalFieldElement);
-        }
-        cross_map
-            .entry((ev.dealer_x, ev.from_helper_x))
-            .and_modify(|slot| {
-                if *slot != Some(ev.eval_value) {
-                    *slot = None;
-                }
-            })
-            .or_insert(Some(ev.eval_value));
-    }
+    let cross_map = collect_quarantined_cross_map(own_x, &helper_set, peer_cross_evals, None);
 
     let xr = target_x as u128;
     let mut seen_dealers: BTreeSet<u64> = BTreeSet::new();
@@ -1348,21 +1936,25 @@ pub fn compute_blinded_helper_share(
                 helper_count: incoming_rows.len(),
             });
         }
-        // H-06: Enforce pairwise symmetry f_{k,own}(peer_x) == f_{k,peer}(own_x) for EVERY peer!
+        // H-04 / H-06: Enforce f-tolerant pairwise symmetry f_{k,own}(peer_x) == f_{k,peer}(own_x).
+        let mut matches = 0usize;
         for &peer_x in helper_xs {
             if peer_x == own_x {
                 continue;
             }
             let local_val = row.eval_at(peer_x as u128);
-            match cross_map.get(&(row.dealer_x, peer_x)).copied().flatten() {
-                Some(peer_val) if peer_val == local_val => {}
-                _ => {
-                    return Err(VaultRecoveryError::InconsistentShares {
-                        expected_degree: threshold - 1,
-                        helper_count: incoming_rows.len(),
-                    });
-                }
+            if matches!(
+                cross_map.get(&(row.dealer_x, peer_x)).copied().flatten(),
+                Some(peer_val) if peer_val == local_val
+            ) {
+                matches += 1;
             }
+        }
+        if matches < required_peer_matches {
+            return Err(VaultRecoveryError::InconsistentShares {
+                expected_degree: threshold - 1,
+                helper_count: incoming_rows.len(),
+            });
         }
         acc = add_mod(acc, row.blind_at_zero());
     }
@@ -1446,10 +2038,11 @@ pub fn recover_with_byzantine_filtering(
         });
     }
 
-    // H-21: Polynomial-time O(m^3) Berlekamp-Welch Reed-Solomon decoding over F_(2^127 - 1).
-    // Replaces exponential C(m, t) subset enumeration (which hung for days on m = 32, t = 16).
+    // H-21 / L-04: Polynomial-time O(m^3) Berlekamp-Welch Reed-Solomon decoding over F_(2^127 - 1)
+    // with volatile zeroization of temporary polynomial coefficients `p_coeffs` on all paths.
     let max_errors = (m - threshold) / 2;
-    if let Some(p_coeffs) = berlekamp_welch_decode(blinded_helper_shares, threshold, max_errors) {
+    if let Some(mut p_coeffs) = berlekamp_welch_decode(blinded_helper_shares, threshold, max_errors)
+    {
         let mut honest_xs = Vec::with_capacity(m);
         let mut byzantine_xs = Vec::new();
         for &(xj, yj) in blinded_helper_shares {
@@ -1461,11 +2054,17 @@ pub fn recover_with_byzantine_filtering(
         }
         if honest_xs.len() >= min_honest {
             let recovered_share = eval_poly_horner(&p_coeffs, target_x as u128);
+            for c in &mut p_coeffs {
+                zeroize_u128(c);
+            }
             return Ok(ByzantineRecoveryResult {
                 recovered_share,
                 honest_helper_xs: honest_xs,
                 byzantine_helper_xs: byzantine_xs,
             });
+        }
+        for c in &mut p_coeffs {
+            zeroize_u128(c);
         }
     }
 
@@ -2611,5 +3210,177 @@ mod tests {
         // Current-epoch recovered share at epoch 5 succeeds!
         vault.apply_recovered_slot(0, 0, 5, 777).unwrap();
         assert_eq!(vault.get_slot(0, 0).unwrap().share_i, 777);
+    }
+
+    #[test]
+    fn test_r9_h04_and_l05_byzantine_herzberg_resilience_and_jurisdiction_normalization() {
+        // L-05: Case-folded / whitespace-padded jurisdictions cannot bypass monoculture cap,
+        // and empty/whitespace jurisdictions fail closed.
+        let spoofed_monoculture = vec![
+            DiversityProfile::new(OsKernelFamily::Linux, CpuArchFamily::X86_64, CompilerLineage::RustcLlvm, "US-East"),
+            DiversityProfile::new(OsKernelFamily::FreeBsd, CpuArchFamily::Aarch64, CompilerLineage::RustcCranelift, " us-east "),
+            DiversityProfile::new(OsKernelFamily::OpenBsd, CpuArchFamily::RiscV64, CompilerLineage::GccRs, "US-EAST"),
+            DiversityProfile::new(OsKernelFamily::MacOs, CpuArchFamily::Other(1), CompilerLineage::Other(1), "EU-Central"),
+        ];
+        let rep = CommitteeDiversityReport::evaluate(&spoofed_monoculture, 3);
+        assert_eq!(rep.distinct_jurisdictions, 2);
+        assert_eq!(rep.max_jurisdiction_concentration, 3);
+        assert!(!rep.resists_single_dimension_compromise);
+        assert_eq!(
+            spoofed_monoculture[0].distinct_dimensions_from(&spoofed_monoculture[1]),
+            3
+        );
+
+        let empty_jur = vec![
+            DiversityProfile::new(OsKernelFamily::Linux, CpuArchFamily::X86_64, CompilerLineage::RustcLlvm, "   "),
+            DiversityProfile::new(OsKernelFamily::FreeBsd, CpuArchFamily::Aarch64, CompilerLineage::RustcCranelift, "CH"),
+            DiversityProfile::new(OsKernelFamily::OpenBsd, CpuArchFamily::RiscV64, CompilerLineage::GccRs, "SG"),
+            DiversityProfile::new(OsKernelFamily::MacOs, CpuArchFamily::Other(1), CompilerLineage::Other(1), "JP"),
+        ];
+        let rep_empty = CommitteeDiversityReport::evaluate(&empty_jur, 3);
+        assert!(!rep_empty.resists_single_dimension_compromise);
+
+        // H-04: m = 5 helpers, t = 3 (f_max = 1). Byzantine helper x = 6 sends:
+        // (a) non-canonical eval_value >= PRIME_P + bogus cross-evals for honest dealers, AND
+        // (b) a valid row to helpers {2,3,4} but a CORRUPT row to honest helper 5 (desync attack!).
+        let target_x = 1u64;
+        let helper_xs = [2u64, 3, 4, 5, 6];
+        let threshold = 3usize;
+        let round_id = 42u64;
+        let secret = 0xCAFE_BABE_1234_5678u128;
+        let c1 = 0x1111_2222u128;
+        let c2 = 0x3333_4444u128;
+        let eval_secret = |x: u64| {
+            let xm = x as u128;
+            add_mod(
+                secret,
+                add_mod(mul_mod(c1, xm), mul_mod(c2, mul_mod(xm, xm))),
+            )
+        };
+        let expected_target = eval_secret(target_x);
+
+        let mut auth_keys: BTreeMap<u64, [u8; 32]> = BTreeMap::new();
+        for &hx in &helper_xs {
+            auth_keys.insert(hx, [hx as u8; 32]);
+        }
+
+        // Honest dealers 2, 3, 4, 5 deal honest symmetric bivariate rows.
+        let mut honest_dealer_rows: BTreeMap<u64, Vec<BivariateBlindingRow>> = BTreeMap::new();
+        for &dx in &[2u64, 3, 4, 5] {
+            honest_dealer_rows.insert(
+                dx,
+                prepare_recovery_blinding(dx, target_x, &helper_xs, threshold).unwrap(),
+            );
+        }
+        // Byzantine dealer 6 deals a valid symmetric bivariate polynomial to 2, 3, 4, 6,
+        // then corrupts helper 5's row (index 3) to try to desync honest helpers!
+        let mut evil_d6 = prepare_recovery_blinding(6, target_x, &helper_xs, threshold).unwrap();
+        evil_d6[3].row_coeffs[0] = add_mod(evil_d6[3].row_coeffs[0], 777);
+
+        let mut per_helper_rows: BTreeMap<u64, Vec<BivariateBlindingRow>> = BTreeMap::new();
+        for (idx, &hx) in helper_xs.iter().enumerate() {
+            let mut rows = Vec::new();
+            for &dx in &[2u64, 3, 4, 5] {
+                rows.push(honest_dealer_rows[&dx][idx].clone());
+            }
+            rows.push(evil_d6[idx].clone());
+            per_helper_rows.insert(hx, rows);
+        }
+
+        // Emit authenticated cross-evals from honest helpers 2, 3, 4, 5.
+        let mut all_cross = Vec::new();
+        for &hx in &[2u64, 3, 4, 5] {
+            all_cross.extend(
+                emit_authenticated_peer_cross_evaluations(
+                    hx,
+                    round_id,
+                    &helper_xs,
+                    &per_helper_rows[&hx],
+                    &auth_keys[&hx],
+                )
+                .unwrap(),
+            );
+        }
+        // Byzantine helper 6 injects non-canonical (>= PRIME_P) and poisoned cross-evals!
+        for &honest_h in &[2u64, 3, 4, 5] {
+            let mut bad_nc = PeerCrossEvaluation {
+                dealer_x: 2,
+                from_helper_x: 6,
+                to_helper_x: honest_h,
+                eval_value: PRIME_P + 5,
+                auth_tag: [0u8; 32],
+            };
+            bad_nc.authenticate(&auth_keys[&6], round_id);
+            all_cross.push(bad_nc);
+        }
+
+        // Stage 1: Honest helpers emit authenticated complaints.
+        let mut all_complaints = Vec::new();
+        for &hx in &[2u64, 3, 4, 5] {
+            all_complaints.extend(
+                emit_blinding_complaints(
+                    hx,
+                    target_x,
+                    round_id,
+                    &helper_xs,
+                    threshold,
+                    &per_helper_rows[&hx],
+                    &all_cross,
+                    &auth_keys,
+                    &auth_keys[&hx],
+                )
+                .unwrap(),
+            );
+        }
+
+        // Stage 2: Honest dealers 2, 3, 4, 5 answer complaints; Byzantine dealer 6 withholds!
+        let mut all_resolutions = Vec::new();
+        for &dx in &[2u64, 3, 4, 5] {
+            all_resolutions.extend(
+                answer_blinding_complaints(
+                    dx,
+                    round_id,
+                    &helper_xs,
+                    threshold,
+                    &honest_dealer_rows[&dx],
+                    &all_complaints,
+                    &auth_keys,
+                    &auth_keys[&dx],
+                )
+                .unwrap(),
+            );
+        }
+
+        // Stage 3: ALL 4 honest helpers deterministically synchronize on qualified dealers {2,3,4,5}
+        // (disqualifying Byzantine dealer 6 identically!) and recover EXACT P(target_x)!
+        let mut blinded_shares = Vec::new();
+        for &hx in &[2u64, 3, 4, 5] {
+            let (q_rows, disq) = resolve_distributed_blinding_round(
+                hx,
+                target_x,
+                round_id,
+                &helper_xs,
+                threshold,
+                &per_helper_rows[&hx],
+                &all_cross,
+                &all_complaints,
+                &all_resolutions,
+                &auth_keys,
+            )
+            .unwrap();
+            assert_eq!(disq, vec![6], "H-04: all honest helpers must identically disqualify dealer 6");
+            let mut acc = eval_secret(hx);
+            for r in &q_rows {
+                acc = add_mod(acc, r.blind_at_zero());
+            }
+            blinded_shares.push((hx, acc));
+        }
+        // Byzantine helper 6 submits a garbage blinded share too; Berlekamp-Welch filters it out!
+        blinded_shares.push((6, 0xDEAD_BEEFu128));
+
+        let rec = recover_with_byzantine_filtering(target_x, &blinded_shares, threshold)
+            .expect("H-04: distributed Herzberg recovery must succeed under f=1 Byzantine helper");
+        assert_eq!(rec.recovered_share, expected_target);
+        assert_eq!(rec.byzantine_helper_xs, vec![6]);
     }
 }

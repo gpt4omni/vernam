@@ -1555,7 +1555,9 @@ impl CapabilityLedgerTracker {
         Ok(next_bundle_outflow)
     }
 
-    /// M-09: Commit pre-validated aggregated bundle outflow for `cert_id` at `current_epoch`.
+    /// M-09 / M-26: Commit aggregated bundle outflow for `cert_id` at `current_epoch`, enforcing
+    /// revocation, `epoch_start..=epoch_end`, `max_per_tx`, `max_per_epoch`, and `max_spend_cap`
+    /// unconditionally so direct callers can NEVER bypass certificate bounds.
     pub fn commit_runtime_outflow(
         &mut self,
         cert_id: &[u8; 32],
@@ -1568,6 +1570,16 @@ impl CapabilityLedgerTracker {
         let Some(entry) = self.certs.get_mut(cert_id) else {
             return Err(CapabilityBreachKind::UnknownCert);
         };
+        if entry.revoked {
+            return Err(CapabilityBreachKind::RevokedCert);
+        }
+        let hdr = &entry.cert.header;
+        if current_epoch < hdr.epoch_start || current_epoch > hdr.epoch_end {
+            return Err(CapabilityBreachKind::EpochOutOfWindow);
+        }
+        if total_bundle_outflow > entry.cert.max_per_tx {
+            return Err(CapabilityBreachKind::PerTxCapExceeded);
+        }
         let cur_epoch_spent = entry.epoch_spent.get(&current_epoch).copied().unwrap_or(0);
         let next_epoch_spent = cur_epoch_spent
             .checked_add(total_bundle_outflow)
@@ -1579,7 +1591,7 @@ impl CapabilityLedgerTracker {
         if next_epoch_spent > entry.cert.max_per_epoch {
             return Err(CapabilityBreachKind::PerEpochCapExceeded);
         }
-        if next_total_spent > entry.cert.header.max_spend_cap {
+        if next_total_spent > hdr.max_spend_cap {
             return Err(CapabilityBreachKind::TotalBudgetExceeded);
         }
         entry.total_spent = next_total_spent;
@@ -1590,25 +1602,37 @@ impl CapabilityLedgerTracker {
         Ok(())
     }
 
-    /// Enforce capability policy for an `ObjectOwner::Capability(cert_id)` runtime invocation
-    /// (M-09): checks cert existence, non-revocation, epoch window, single-bit domain bitmask,
-    /// recipient allowlist, per-tx cap, per-epoch cap, and cumulative total budget, and atomically
-    /// records any non-zero outflow.
+    /// Enforce capability policy AND cryptographic WOTS+ agent signature verification for an
+    /// `ObjectOwner::Capability(cert_id)` runtime invocation (M-09 / M-26): verifies the agent's
+    /// signed [`DelegatedSpendRequest`] (burning its one-time WOTS+ leaf), checks cert existence,
+    /// non-revocation, epoch window, single-bit domain bitmask, recipient allowlist, per-tx cap,
+    /// per-epoch cap, and cumulative total budget, and atomically records the outflow.
     pub fn authorize_and_record_runtime_action(
         &mut self,
-        cert_id: &[u8; 32],
+        spend_req: &DelegatedSpendRequest,
         current_epoch: u64,
         domain_bit: u8,
         transfers: &[([u8; 32], u64)],
     ) -> Result<(), CapabilityBreachKind> {
         let total_outflow = self.validate_runtime_action_with_bundle_outflow(
-            cert_id,
+            &spend_req.cert_id,
             current_epoch,
             domain_bit,
             transfers,
             0,
         )?;
-        self.commit_runtime_outflow(cert_id, current_epoch, total_outflow)
+        if spend_req.domain_bit != domain_bit
+            || spend_req.epoch != current_epoch
+            || spend_req.amount != total_outflow
+        {
+            return Err(CapabilityBreachKind::InvalidAgentSignature);
+        }
+        if transfers.len() == 1 && !crate::keccak::ct_eq_32(&spend_req.recipient, &transfers[0].0) {
+            return Err(CapabilityBreachKind::DisallowedRecipient);
+        }
+        self.authorize_and_record_spend(spend_req, current_epoch)
+            .map_err(|proof| proof.breach_kind)?;
+        Ok(())
     }
 }
 
@@ -2323,6 +2347,49 @@ mod tests {
                 0
             ),
             Err(CapabilityBreachKind::EpochOutOfWindow)
+        );
+
+        // R9 M-26: commit_runtime_outflow enforces epoch window, max_per_tx, and revocation;
+        // authorize_and_record_runtime_action enforces cryptographic WOTS+ agent signature!
+        assert_eq!(
+            tracker.commit_runtime_outflow(&cert.cert_id, 12, 999_999),
+            Err(CapabilityBreachKind::PerTxCapExceeded),
+            "M-26: commit_runtime_outflow must enforce max_per_tx"
+        );
+        assert_eq!(
+            tracker.commit_runtime_outflow(&cert.cert_id, 999, 100),
+            Err(CapabilityBreachKind::EpochOutOfWindow),
+            "M-26: commit_runtime_outflow must enforce epoch_end"
+        );
+        let mut forged_req = wallet
+            .sign_spend(12, CAP_DOMAIN_EXPRESS, vendor, 100, [4u8; 32])
+            .unwrap();
+        forged_req.agent_sig.wots_sig[0][0] ^= 0xFF;
+        assert_eq!(
+            tracker.authorize_and_record_runtime_action(
+                &forged_req,
+                12,
+                CAP_DOMAIN_EXPRESS,
+                &[(vendor, 100)]
+            ),
+            Err(CapabilityBreachKind::InvalidAgentSignature),
+            "M-26: authorize_and_record_runtime_action must verify agent WOTS+ signature"
+        );
+        let rev = CapabilityRevocation::sign(
+            &owner_tree,
+            &owner_seed,
+            2,
+            chain_id,
+            cert.cert_id,
+            cert.revocation_nonce,
+            12,
+        )
+        .unwrap();
+        tracker.apply_revocation(&rev, 12).unwrap();
+        assert_eq!(
+            tracker.commit_runtime_outflow(&cert.cert_id, 12, 100),
+            Err(CapabilityBreachKind::RevokedCert),
+            "M-26: commit_runtime_outflow must reject revoked certs"
         );
     }
 }

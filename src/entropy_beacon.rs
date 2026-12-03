@@ -749,32 +749,39 @@ impl ShareEnvelope {
                 recipient: self.recipient_id,
             });
         }
-        let Some(secret) = key.take_secret() else {
-            return Err(BeaconError::OtpKeyAlreadyConsumed {
-                dealer: self.dealer_id,
-                recipient: self.recipient_id,
-            });
+        // H-02: Peek and verify Carter-Wegman MAC under the mutex lock BEFORE consuming
+        // `OtpChannelSecret` so 1 spoofed network packet can NEVER destroy an honest dealer's
+        // single-use OTP channel key!
+        let secret = {
+            let mut guard = key.secret.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(ref peeked) = *guard else {
+                return Err(BeaconError::OtpKeyAlreadyConsumed {
+                    dealer: self.dealer_id,
+                    recipient: self.recipient_id,
+                });
+            };
+            if peeked.otp_pad.len() < self.ciphertext.len() {
+                return Err(BeaconError::CorruptedPayload {
+                    dealer: self.dealer_id,
+                    recipient: self.recipient_id,
+                });
+            }
+            let expected_tag = cw_mac_envelope(
+                peeked.cw_r,
+                peeked.cw_mask,
+                self.epoch,
+                self.dealer_id,
+                self.recipient_id,
+                &self.ciphertext,
+            );
+            if !ct_eq_16(&expected_tag, &self.mac_tag) {
+                return Err(BeaconError::MacVerificationFailed {
+                    dealer: self.dealer_id,
+                    recipient: self.recipient_id,
+                });
+            }
+            guard.take().expect("secret verified present under mutex lock")
         };
-        if secret.otp_pad.len() < self.ciphertext.len() {
-            return Err(BeaconError::CorruptedPayload {
-                dealer: self.dealer_id,
-                recipient: self.recipient_id,
-            });
-        }
-        let expected_tag = cw_mac_envelope(
-            secret.cw_r,
-            secret.cw_mask,
-            self.epoch,
-            self.dealer_id,
-            self.recipient_id,
-            &self.ciphertext,
-        );
-        if !ct_eq_16(&expected_tag, &self.mac_tag) {
-            return Err(BeaconError::MacVerificationFailed {
-                dealer: self.dealer_id,
-                recipient: self.recipient_id,
-            });
-        }
         let mut plaintext = vec![0u8; self.ciphertext.len()];
         for i in 0..self.ciphertext.len() {
             plaintext[i] = self.ciphertext[i] ^ secret.otp_pad[i];
@@ -791,12 +798,15 @@ impl ShareEnvelope {
 
 /// Holder-side Rabin-Ben-Or IC-MAC record for authenticating a share `y_j` to a verifier `v`.
 ///
-/// Holds blinding scalar `z`, share tag `tag_y = r*y_j + a1`, and mask tag `tag_z = r*z + a2`.
+/// Holds single-use blinding scalar `z`, share tag `tag_y = r*y_j + a1`, mask tag
+/// `tag_z = r*z + a2`, and one-time consumption flag `used` (C-04: `z` and `tag_z` are
+/// immediately volatile-zeroized on the first `answer_ic_challenge`).
 #[derive(Clone)]
 pub struct IcHolderTag {
     z: u128,
     tag_y: u128,
     tag_z: u128,
+    used: bool,
 }
 
 impl IcHolderTag {
@@ -891,7 +901,35 @@ impl fmt::Debug for IcVerifierKey {
     }
 }
 
-/// Commit-phase zero-knowledge challenge sent by `verifier_id` to `holder_id` for `dealer_id`.
+/// Derive a pairwise authentication tag for an [`IcChallenge`] using the shared
+/// `(verifier_id -> holder_id)` channel secret (C-04).
+fn compute_ic_challenge_tag(
+    cw_r: u128,
+    cw_mask: u128,
+    epoch: u64,
+    dealer_id: u32,
+    holder_id: u32,
+    verifier_id: u32,
+    challenge_c: u128,
+) -> [u8; 16] {
+    let mut pre = [0u8; 22 + 16 + 16 + 8 + 4 + 4 + 4 + 16];
+    pre[0..22].copy_from_slice(b"VRNM_BEACON_IC_CH_V1__");
+    pre[22..38].copy_from_slice(&cw_r.to_le_bytes());
+    pre[38..54].copy_from_slice(&cw_mask.to_le_bytes());
+    pre[54..62].copy_from_slice(&epoch.to_le_bytes());
+    pre[62..66].copy_from_slice(&dealer_id.to_le_bytes());
+    pre[66..70].copy_from_slice(&holder_id.to_le_bytes());
+    pre[70..74].copy_from_slice(&verifier_id.to_le_bytes());
+    pre[74..90].copy_from_slice(&challenge_c.to_le_bytes());
+    let digest = crate::keccak::sha3_256(&pre);
+    zeroize_slice(&mut pre);
+    let mut tag = [0u8; 16];
+    tag.copy_from_slice(&digest[..16]);
+    tag
+}
+
+/// Commit-phase zero-knowledge challenge sent by `verifier_id` to `holder_id` for `dealer_id`,
+/// sender-authenticated under the `(verifier_id -> holder_id)` pairwise channel secret (C-04).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IcChallenge {
     pub epoch: u64,
@@ -899,6 +937,8 @@ pub struct IcChallenge {
     pub holder_id: u32,
     pub verifier_id: u32,
     pub challenge_c: u128,
+    /// Pairwise authentication tag proving `verifier_id` authored this challenge (C-04).
+    pub auth_tag: [u8; 16],
 }
 
 /// Commit-phase zero-knowledge response proving `dealer_id` gave `holder_id` a valid IC-MAC
@@ -1102,7 +1142,12 @@ impl SecretShareRecord {
             let z = read_elem(&mut offset)?;
             let tag_y = read_elem(&mut offset)?;
             let tag_z = read_elem(&mut offset)?;
-            ic_holder_tags.push(IcHolderTag { z, tag_y, tag_z });
+            ic_holder_tags.push(IcHolderTag {
+                z,
+                tag_y,
+                tag_z,
+                used: false,
+            });
         }
 
         let mut ic_verifier_keys = Vec::with_capacity(config.num_validators);
@@ -1214,10 +1259,9 @@ pub enum ComplaintReason {
     },
 }
 
-/// Zero-leakage dealer resolution for a `PairwiseMismatch` dispute `(dealer_id, accuser_id, peer_id)`
-/// (C-10): publishes ONLY the single disputed cross-evaluation scalar `F_dealer(x_accuser, x_peer)`
-/// (already known to both honest parties and to any Byzantine peer), leaking ZERO bits of an honest
-/// accuser's secret row polynomial `g_accuser(y)` or share `g_accuser(0)`!
+/// Zero-leakage, dealer-signed resolution for a `PairwiseMismatch` dispute
+/// `(dealer_id, accuser_id, peer_id)` (C-07, C-10): publishes ONLY the single disputed
+/// cross-evaluation scalar `F_dealer(x_accuser, x_peer)` signed non-repudiably by `dealer_id`!
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PairwiseDisputeResolution {
     pub epoch: u64,
@@ -1225,6 +1269,31 @@ pub struct PairwiseDisputeResolution {
     pub accuser_id: u32,
     pub peer_id: u32,
     pub cross_point: u128,
+    /// Non-repudiable signature from `dealer_id` preventing third-party cap-poisoning & fake
+    /// equivocation (C-07).
+    pub sig: crate::safety_finality::ValidatorVoteSig,
+}
+
+impl PairwiseDisputeResolution {
+    pub fn sign_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(64);
+        out.extend_from_slice(b"VRNM_BEACON_PW_RES_V2");
+        out.extend_from_slice(&self.epoch.to_le_bytes());
+        out.extend_from_slice(&self.dealer_id.to_le_bytes());
+        out.extend_from_slice(&self.accuser_id.to_le_bytes());
+        out.extend_from_slice(&self.peer_id.to_le_bytes());
+        out.extend_from_slice(&self.cross_point.to_le_bytes());
+        out
+    }
+
+    pub fn signed_with(
+        mut self,
+        signer: &crate::safety_finality::HashOtsValidatorKey,
+    ) -> Self {
+        let msg = self.sign_bytes();
+        self.sig = signer.sign_message(&msg);
+        self
+    }
 }
 
 /// Cryptographically signed confirmation vote cast by `accuser_id` or `peer_id` on a
@@ -1255,9 +1324,9 @@ impl PairwiseDisputeVote {
     }
 }
 
-/// Blinded dealer resolution for an `InvalidIcMac` dispute `(dealer_id, holder_id, accuser_id)`
-/// (C-08): publishes ONLY `accuser_id`'s `IcVerifierKey` (which `accuser_id` already held and
-/// which leaks 0 bits of `g_holder(y)` or `y_holder` because `masked_m = c * y + z` is OTP-blinded).
+/// Blinded, dealer-signed resolution for an `InvalidIcMac` dispute `(dealer_id, holder_id, accuser_id)`
+/// (C-06, C-08): publishes ONLY `accuser_id`'s `IcVerifierKey` signed non-repudiably by `dealer_id`
+/// so a Byzantine holder can NEVER fabricate an `IcMacResolution` to overwrite honest verifiers' keys!
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IcMacResolution {
     pub epoch: u64,
@@ -1265,6 +1334,32 @@ pub struct IcMacResolution {
     pub holder_id: u32,
     pub accuser_id: u32,
     pub verifier_key: IcVerifierKey,
+    /// Non-repudiable signature from `dealer_id` (C-06).
+    pub sig: crate::safety_finality::ValidatorVoteSig,
+}
+
+impl IcMacResolution {
+    pub fn sign_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(96);
+        out.extend_from_slice(b"VRNM_BEACON_ICMAC_RES_V2");
+        out.extend_from_slice(&self.epoch.to_le_bytes());
+        out.extend_from_slice(&self.dealer_id.to_le_bytes());
+        out.extend_from_slice(&self.holder_id.to_le_bytes());
+        out.extend_from_slice(&self.accuser_id.to_le_bytes());
+        out.extend_from_slice(&self.verifier_key.r.to_le_bytes());
+        out.extend_from_slice(&self.verifier_key.a1.to_le_bytes());
+        out.extend_from_slice(&self.verifier_key.a2.to_le_bytes());
+        out
+    }
+
+    pub fn signed_with(
+        mut self,
+        signer: &crate::safety_finality::HashOtsValidatorKey,
+    ) -> Self {
+        let msg = self.sign_bytes();
+        self.sig = signer.sign_message(&msg);
+        self
+    }
 }
 
 /// Cryptographically signed confirmation vote cast by `holder_id` or `accuser_id` on an
@@ -1389,17 +1484,115 @@ impl ResolutionVote {
     }
 }
 
-/// Direct Phase-2 reveal broadcast by a qualified dealer `dealer_id`.
+/// Derive a pairwise authentication tag for a [`SecretReveal`] using the shared
+/// `(dealer_id -> verifier_id)` channel secret (C-05).
+fn compute_secret_reveal_auth_tag(
+    cw_r: u128,
+    cw_mask: u128,
+    epoch: u64,
+    dealer_id: u32,
+    verifier_id: u32,
+    univariate_poly: &[u128],
+) -> [u8; 16] {
+    let mut pre = Vec::with_capacity(64 + univariate_poly.len() * 16);
+    pre.extend_from_slice(b"VRNM_BEACON_REVEAL_AUTH_V1");
+    pre.extend_from_slice(&cw_r.to_le_bytes());
+    pre.extend_from_slice(&cw_mask.to_le_bytes());
+    pre.extend_from_slice(&epoch.to_le_bytes());
+    pre.extend_from_slice(&dealer_id.to_le_bytes());
+    pre.extend_from_slice(&verifier_id.to_le_bytes());
+    pre.extend_from_slice(&(univariate_poly.len() as u32).to_le_bytes());
+    for &c in univariate_poly {
+        pre.extend_from_slice(&c.to_le_bytes());
+    }
+    let digest = crate::keccak::sha3_256(&pre);
+    zeroize_slice(&mut pre);
+    let mut tag = [0u8; 16];
+    tag.copy_from_slice(&digest[..16]);
+    tag
+}
+
+/// Derive a pairwise authentication tag for a [`RecoveryShare`] using the independent
+/// `(holder_id -> verifier_id)` channel secret (unknown to `dealer_id` when `holder_id != dealer_id`)
+/// (C-05: defeats Byzantine dealer spoofing of honest holders' recovery shares!).
+#[allow(clippy::too_many_arguments)]
+fn compute_recovery_share_auth_tag(
+    cw_r: u128,
+    cw_mask: u128,
+    epoch: u64,
+    dealer_id: u32,
+    holder_id: u32,
+    verifier_id: u32,
+    share_y: u128,
+    row_poly: &[u128],
+    ic_tags: &[u128],
+) -> [u8; 16] {
+    let mut pre = Vec::with_capacity(80 + (row_poly.len() + ic_tags.len()) * 16);
+    pre.extend_from_slice(b"VRNM_BEACON_RECSHARE_AUTH_V1");
+    pre.extend_from_slice(&cw_r.to_le_bytes());
+    pre.extend_from_slice(&cw_mask.to_le_bytes());
+    pre.extend_from_slice(&epoch.to_le_bytes());
+    pre.extend_from_slice(&dealer_id.to_le_bytes());
+    pre.extend_from_slice(&holder_id.to_le_bytes());
+    pre.extend_from_slice(&verifier_id.to_le_bytes());
+    pre.extend_from_slice(&share_y.to_le_bytes());
+    pre.extend_from_slice(&(row_poly.len() as u32).to_le_bytes());
+    for &c in row_poly {
+        pre.extend_from_slice(&c.to_le_bytes());
+    }
+    pre.extend_from_slice(&(ic_tags.len() as u32).to_le_bytes());
+    for &t in ic_tags {
+        pre.extend_from_slice(&t.to_le_bytes());
+    }
+    let digest = crate::keccak::sha3_256(&pre);
+    zeroize_slice(&mut pre);
+    let mut tag = [0u8; 16];
+    tag.copy_from_slice(&digest[..16]);
+    tag
+}
+
+/// Direct Phase-2 reveal broadcast by a qualified dealer `dealer_id`, cryptographically
+/// authenticated to every verifier via per-peer channel tags AND optional non-repudiable
+/// `ValidatorVoteSig` (C-05).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SecretReveal {
     pub epoch: u64,
     pub dealer_id: u32,
     /// Univariate secret polynomial `f_dealer(x) = F_dealer(x, 0)` of length `threshold`.
     pub univariate_poly: Vec<u128>,
+    /// Per-verifier pairwise channel authentication tags (`peer_auth_tags[v]` authenticates
+    /// `dealer_id -> v`; C-05).
+    pub peer_auth_tags: Vec<[u8; 16]>,
+    /// Optional non-repudiable `ValidatorVoteSig` from `dealer_id` (required by
+    /// `receive_reveal_verified`; C-05).
+    pub sig: Option<crate::safety_finality::ValidatorVoteSig>,
 }
 
-/// IC-MAC + bivariate row-polynomial authenticated recovery share broadcast by `holder_id`
-/// when `dealer_id` aborts or sends an invalid reveal in Phase 2 (C-09).
+impl SecretReveal {
+    pub fn sign_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(48 + self.univariate_poly.len() * 16);
+        out.extend_from_slice(b"VRNM_BEACON_REVEAL_SIG_V1");
+        out.extend_from_slice(&self.epoch.to_le_bytes());
+        out.extend_from_slice(&self.dealer_id.to_le_bytes());
+        out.extend_from_slice(&(self.univariate_poly.len() as u32).to_le_bytes());
+        for &c in &self.univariate_poly {
+            out.extend_from_slice(&c.to_le_bytes());
+        }
+        out
+    }
+
+    pub fn signed_with(
+        mut self,
+        signer: &crate::safety_finality::HashOtsValidatorKey,
+    ) -> Self {
+        let msg = self.sign_bytes();
+        self.sig = Some(signer.sign_message(&msg));
+        self
+    }
+}
+
+/// IC-MAC + bivariate row-polynomial + holder-authenticated recovery share broadcast by `holder_id`
+/// when `dealer_id` aborts or sends an invalid reveal in Phase 2 (C-05, C-09).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecoveryShare {
     pub epoch: u64,
@@ -1413,6 +1606,41 @@ pub struct RecoveryShare {
     pub row_poly: Vec<u128>,
     /// `ic_tags[v]` is the Rabin-Ben-Or tag authenticating `share_y` to verifier `v`.
     pub ic_tags: Vec<u128>,
+    /// Per-verifier pairwise authentication tags (`peer_auth_tags[v]` uses the independent
+    /// `holder_id -> v` channel secret unknown to `dealer_id`; C-05).
+    pub peer_auth_tags: Vec<[u8; 16]>,
+    /// Optional non-repudiable `ValidatorVoteSig` from `holder_id` (required by
+    /// `receive_recovery_share_verified`; C-05).
+    pub sig: Option<crate::safety_finality::ValidatorVoteSig>,
+}
+
+impl RecoveryShare {
+    pub fn sign_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(64 + (self.row_poly.len() + self.ic_tags.len()) * 16);
+        out.extend_from_slice(b"VRNM_BEACON_RECSHARE_SIG_V1");
+        out.extend_from_slice(&self.epoch.to_le_bytes());
+        out.extend_from_slice(&self.dealer_id.to_le_bytes());
+        out.extend_from_slice(&self.holder_id.to_le_bytes());
+        out.extend_from_slice(&self.share_y.to_le_bytes());
+        out.extend_from_slice(&(self.row_poly.len() as u32).to_le_bytes());
+        for &c in &self.row_poly {
+            out.extend_from_slice(&c.to_le_bytes());
+        }
+        out.extend_from_slice(&(self.ic_tags.len() as u32).to_le_bytes());
+        for &t in &self.ic_tags {
+            out.extend_from_slice(&t.to_le_bytes());
+        }
+        out
+    }
+
+    pub fn signed_with(
+        mut self,
+        signer: &crate::safety_finality::HashOtsValidatorKey,
+    ) -> Self {
+        let msg = self.sign_bytes();
+        self.sig = Some(signer.sign_message(&msg));
+        self
+    }
 }
 
 // ============================================================================
@@ -1564,9 +1792,16 @@ pub struct VernamBeacon {
     local_dealer_ic_keys: BTreeMap<(u32, u32), IcVerifierKey>,
     /// Locally generated IC-MAC challenges sent by this validator: `(dealer_id, holder_id) -> c`.
     sent_ic_challenges: BTreeMap<(u32, u32), u128>,
+    /// Public blinded IC-MAC transcripts `(c, masked_m, masked_tag)` recorded when this holder
+    /// answered `(dealer_id, verifier_id)` (allows `verify_ic_mac_resolution` after `tag.z` and
+    /// `tag.tag_z` are immediately volatile-zeroized on single-use `answer_ic_challenge`; C-04).
+    answered_ic_transcripts: BTreeMap<(u32, u32), (u128, u128, u128)>,
 
-    /// Complaints filed locally by this validator.
+    /// Complaints filed locally by this validator (deduplicated by `local_complaint_keys`; M-01).
     local_complaints: Vec<CommitComplaint>,
+    /// Deduplication keys `(dealer_id, reason_kind, peer_or_holder_id)` bounding `local_complaints`
+    /// to `O(N^2)` and preventing OTS leaf exhaustion from repeated invalid peer messages (M-01).
+    local_complaint_keys: BTreeSet<(u32, u8, u32)>,
     /// Distinct accusers who complained per dealer: `dealer_id -> set of accuser_ids`.
     complaint_accusers_by_dealer: BTreeMap<u32, BTreeSet<u32>>,
     /// Direct envelope/payload row-polynomial resolution targets per dealer (`InvalidEnvelopeMac` /
@@ -1575,18 +1810,23 @@ pub struct VernamBeacon {
     /// Zero-leak pairwise mismatch disputes `(dealer_id, accuser_id, peer_id)` (C-10, C-11).
     pairwise_disputes: BTreeSet<(u32, u32, u32)>,
     /// Authenticated pairwise cross-point resolution votes:
-    /// `(dealer_id, accuser_id, peer_id) -> cross_point -> (accuser_vote, peer_vote)` (C-10, C-12).
+    /// `(dealer_id, accuser_id, peer_id) -> cross_point -> (accuser_vote, peer_vote)` (C-07, C-10, C-12).
     pairwise_resolutions: BTreeMap<(u32, u32, u32), BTreeMap<u128, (Option<bool>, Option<bool>)>>,
+    /// Distinct dealer-signed `PairwiseDisputeResolution` cross-points observed per dispute (C-07:
+    /// `len() > 1` is non-repudiable cryptographic proof of dealer equivocation -> disqualify dealer
+    /// without disclosing any honest peer's row!).
+    pairwise_signed_by_dealer: BTreeMap<(u32, u32, u32), BTreeSet<u128>>,
     /// Per `(dealer_id, accuser_id, peer_id, cross_point)` voters who already cast an authenticated
-    /// pairwise vote on that specific candidate cross-point (CRIT-07: prevents equivocating dealer
-    /// from silencing a voter's rejection on a second conflicting cross-point).
+    /// pairwise vote on that specific candidate cross-point (CRIT-07).
     pairwise_resolution_voters: BTreeMap<(u32, u32, u32, u128), BTreeSet<u32>>,
     /// Blinded IC-MAC disputes `(dealer_id, holder_id, accuser_id) -> (c, masked_m, masked_tag)` (C-08).
     ic_mac_disputes: BTreeMap<(u32, u32, u32), (u128, u128, u128)>,
-    /// Published IC-MAC resolutions keyed per candidate `(vk.r, vk.a1, vk.a2)` -> `(holder_ok, accuser_ok)`
-    /// so a Byzantine first-writer submitting a bogus `vk` or `valid: false` vote can NEVER drop
-    /// honest resolutions or halt the beacon (C-06, C-08).
+    /// Published dealer-signed IC-MAC resolutions keyed per candidate `(vk.r, vk.a1, vk.a2)` ->
+    /// `(holder_ok, accuser_ok)` (C-06, C-08).
     ic_mac_resolutions: BTreeMap<(u32, u32, u32), BTreeMap<(u128, u128, u128), (bool, bool)>>,
+    /// Distinct dealer-signed `IcMacResolution` keys observed per dispute (C-06: `len() > 1` is
+    /// non-repudiable proof of dealer equivocation -> disqualify dealer!).
+    ic_mac_signed_by_dealer: BTreeMap<(u32, u32, u32), BTreeSet<(u128, u128, u128)>>,
     /// Per `(dealer_id, holder_id, accuser_id)` voters who already cast a `valid == true` IC-MAC
     /// resolution vote (bounds candidates per dispute to at most 2: holder and accuser, C-06).
     ic_mac_resolution_voters: BTreeMap<(u32, u32, u32), BTreeSet<u32>>,
@@ -1632,14 +1872,18 @@ impl VernamBeacon {
             received_shares: BTreeMap::new(),
             local_dealer_ic_keys: BTreeMap::new(),
             sent_ic_challenges: BTreeMap::new(),
+            answered_ic_transcripts: BTreeMap::new(),
             local_complaints: Vec::new(),
+            local_complaint_keys: BTreeSet::new(),
             complaint_accusers_by_dealer: BTreeMap::new(),
             complaints_by_dealer: BTreeMap::new(),
             pairwise_disputes: BTreeSet::new(),
             pairwise_resolutions: BTreeMap::new(),
+            pairwise_signed_by_dealer: BTreeMap::new(),
             pairwise_resolution_voters: BTreeMap::new(),
             ic_mac_disputes: BTreeMap::new(),
             ic_mac_resolutions: BTreeMap::new(),
+            ic_mac_signed_by_dealer: BTreeMap::new(),
             ic_mac_resolution_voters: BTreeMap::new(),
             resolution_votes: BTreeMap::new(),
             resolution_voters: BTreeMap::new(),
@@ -1821,7 +2065,12 @@ impl VernamBeacon {
                 let tag_y = add_mod(mul_mod(r, y_j), a1);
                 let tag_z = add_mod(mul_mod(r, z), a2);
 
-                all_holder_tags[j].push(IcHolderTag { z, tag_y, tag_z });
+                all_holder_tags[j].push(IcHolderTag {
+                    z,
+                    tag_y,
+                    tag_z,
+                    used: false,
+                });
                 let vk = IcVerifierKey { r, a1, a2 };
                 self.local_dealer_ic_keys
                     .insert((j as u32, v as u32), vk.clone());
@@ -1935,6 +2184,36 @@ impl VernamBeacon {
 
         match decoded {
             Ok(record) => {
+                // H-02: If a spoofed network packet previously triggered a tentative
+                // `InvalidEnvelopeMac` complaint before the honest dealer's real envelope arrived,
+                // clear that tentative complaint now that the authenticated envelope succeeded!
+                if self
+                    .local_complaint_keys
+                    .remove(&(envelope.dealer_id, 1, self.validator_id))
+                {
+                    self.local_complaints.retain(|c| {
+                        !(c.dealer_id == envelope.dealer_id
+                            && c.accuser_id == self.validator_id
+                            && matches!(c.reason, ComplaintReason::InvalidEnvelopeMac))
+                    });
+                    if !self
+                        .local_complaint_keys
+                        .contains(&(envelope.dealer_id, 2, self.validator_id))
+                    {
+                        if let Some(s) = self.complaints_by_dealer.get_mut(&envelope.dealer_id) {
+                            s.remove(&self.validator_id);
+                        }
+                    }
+                    let has_any_local = self
+                        .local_complaints
+                        .iter()
+                        .any(|c| c.dealer_id == envelope.dealer_id && c.accuser_id == self.validator_id);
+                    if !has_any_local {
+                        if let Some(s) = self.complaint_accusers_by_dealer.get_mut(&envelope.dealer_id) {
+                            s.remove(&self.validator_id);
+                        }
+                    }
+                }
                 self.received_shares.insert(envelope.dealer_id, record);
                 Ok(())
             }
@@ -2045,7 +2324,8 @@ impl VernamBeacon {
         }
     }
 
-    /// Generate Rabin-Ben-Or zero-knowledge IC-MAC challenges for every `(dealer, holder)` pair.
+    /// Generate sender-authenticated Rabin-Ben-Or zero-knowledge IC-MAC challenges for every
+    /// `(dealer, holder)` pair (C-04).
     pub fn generate_ic_challenges(&mut self) -> Vec<IcChallenge> {
         let mut challenges = Vec::new();
         if self.phase != BeaconPhase::Commit {
@@ -2054,22 +2334,44 @@ impl VernamBeacon {
         let dealers: Vec<u32> = self.received_shares.keys().copied().collect();
         for dealer_id in dealers {
             for holder_id in 0..self.config.num_validators as u32 {
+                let Some(&(cw_r, cw_mask)) = self.outbound_pairwise_auth.get(&holder_id) else {
+                    continue;
+                };
                 let c = random_nonzero_field_elem();
                 self.sent_ic_challenges.insert((dealer_id, holder_id), c);
+                let auth_tag = compute_ic_challenge_tag(
+                    cw_r,
+                    cw_mask,
+                    self.epoch,
+                    dealer_id,
+                    holder_id,
+                    self.validator_id,
+                    c,
+                );
                 challenges.push(IcChallenge {
                     epoch: self.epoch,
                     dealer_id,
                     holder_id,
                     verifier_id: self.validator_id,
                     challenge_c: c,
+                    auth_tag,
                 });
             }
         }
         challenges
     }
 
-    /// Answer a verifier's Commit-phase IC-MAC challenge without revealing our share `y_j`.
-    pub fn answer_ic_challenge(&self, challenge: &IcChallenge) -> Result<IcResponse, BeaconError> {
+    /// Answer a sender-authenticated verifier's Commit-phase IC-MAC challenge strictly ONCE per
+    /// `(dealer_id, verifier_id)` without revealing our share `y_j` (C-04).
+    ///
+    /// Authenticates `challenge.verifier_id` against `inbound_pairwise_auth` in constant time,
+    /// rejects any second query against the same `(dealer_id, verifier_id)` (preventing two-query
+    /// OTP blinding cancellation `y = (m1 - m2)/(c1 - c2)`), and immediately volatile-zeroizes
+    /// `IcHolderTag.z` and `IcHolderTag.tag_z` after computing the single blinded response.
+    pub fn answer_ic_challenge(
+        &mut self,
+        challenge: &IcChallenge,
+    ) -> Result<IcResponse, BeaconError> {
         self.require_phase(BeaconPhase::Commit)?;
         self.require_epoch(challenge.epoch)?;
         self.config.check_validator(challenge.dealer_id)?;
@@ -2085,21 +2387,62 @@ impl VernamBeacon {
                 "IC challenge scalar c must satisfy 0 < c < PRIME_P".to_string(),
             ));
         }
+
+        // C-04: Authenticate `challenge.verifier_id` via pairwise channel secret BEFORE touching
+        // any one-time blinding scalar `IcHolderTag.z`!
+        let &(cw_r, cw_mask) = self
+            .inbound_pairwise_auth
+            .get(&challenge.verifier_id)
+            .ok_or(BeaconError::MacVerificationFailed {
+                dealer: challenge.verifier_id,
+                recipient: self.validator_id,
+            })?;
+        let expected_tag = compute_ic_challenge_tag(
+            cw_r,
+            cw_mask,
+            challenge.epoch,
+            challenge.dealer_id,
+            challenge.holder_id,
+            challenge.verifier_id,
+            challenge.challenge_c,
+        );
+        if !ct_eq_16(&challenge.auth_tag, &expected_tag) {
+            return Err(BeaconError::MacVerificationFailed {
+                dealer: challenge.verifier_id,
+                recipient: self.validator_id,
+            });
+        }
+
         let c = challenge.challenge_c;
 
         let record = self
             .received_shares
-            .get(&challenge.dealer_id)
+            .get_mut(&challenge.dealer_id)
             .ok_or(BeaconError::InsufficientShares {
                 dealer: challenge.dealer_id,
                 have: 0,
                 need: 1,
             })?;
-        let tag = &record.ic_holder_tags[challenge.verifier_id as usize];
         let y = record.share_value();
+        let tag = &mut record.ic_holder_tags[challenge.verifier_id as usize];
+        if tag.used {
+            return Err(BeaconError::DuplicateSubmission {
+                validator_id: challenge.verifier_id,
+            });
+        }
 
         let masked_m = add_mod(mul_mod(c, y), tag.z);
         let masked_tag = add_mod(mul_mod(c, tag.tag_y), tag.tag_z);
+
+        // C-04: Consume and immediately volatile-zeroize one-time blinding scalars `z` and `tag_z`!
+        tag.used = true;
+        zeroize_u128(&mut tag.z);
+        zeroize_u128(&mut tag.tag_z);
+
+        self.answered_ic_transcripts.insert(
+            (challenge.dealer_id, challenge.verifier_id),
+            (c, masked_m, masked_tag),
+        );
 
         Ok(IcResponse {
             epoch: self.epoch,
@@ -2155,6 +2498,17 @@ impl VernamBeacon {
     }
 
     fn record_local_complaint(&mut self, dealer_id: u32, reason: ComplaintReason) {
+        // M-01: Deduplicate local complaints by `(dealer_id, reason_kind, peer_or_holder_id)` so
+        // repeated invalid peer messages can NEVER grow memory unboundedly or exhaust OTS leaves!
+        let dedup_key = match &reason {
+            ComplaintReason::InvalidEnvelopeMac => (dealer_id, 1u8, self.validator_id),
+            ComplaintReason::CorruptedPayload => (dealer_id, 2u8, self.validator_id),
+            ComplaintReason::PairwiseMismatch { peer_id } => (dealer_id, 3u8, *peer_id),
+            ComplaintReason::InvalidIcMac { holder_id, .. } => (dealer_id, 4u8, *holder_id),
+        };
+        if !self.local_complaint_keys.insert(dedup_key) {
+            return;
+        }
         let complaint = CommitComplaint {
             epoch: self.epoch,
             dealer_id,
@@ -2282,13 +2636,14 @@ impl VernamBeacon {
         Ok(())
     }
 
-    /// Generate a zero-leakage [`PairwiseDisputeResolution`] answering a `PairwiseMismatch`
-    /// dispute `(accuser_id, peer_id)` by publishing ONLY the single cross-point scalar
-    /// `F_dealer(x_accuser, x_peer)` (NEVER broadcasting `g_accuser(y)`, C-10)!
+    /// Generate a zero-leakage, dealer-signed [`PairwiseDisputeResolution`] answering a
+    /// `PairwiseMismatch` dispute `(accuser_id, peer_id)` by publishing ONLY the single
+    /// cross-point scalar `F_dealer(x_accuser, x_peer)` signed by `dealer_id` (C-07, C-10).
     pub fn generate_pairwise_resolution(
         &self,
         accuser_id: u32,
         peer_id: u32,
+        signer: &crate::safety_finality::HashOtsValidatorKey,
     ) -> Result<PairwiseDisputeResolution, BeaconError> {
         self.require_phase(BeaconPhase::Commit)?;
         self.config.check_validator(accuser_id)?;
@@ -2303,17 +2658,24 @@ impl VernamBeacon {
             })?;
         let row = contrib.row_poly_for_validator(accuser_id);
         let cross_point = eval_poly(&row, validator_eval_x(peer_id));
-        Ok(PairwiseDisputeResolution {
+        let res = PairwiseDisputeResolution {
             epoch: self.epoch,
             dealer_id: self.validator_id,
             accuser_id,
             peer_id,
             cross_point,
-        })
+            sig: crate::safety_finality::ValidatorVoteSig {
+                validator_id: self.validator_id as u64,
+                ots_sig_bytes: Vec::new(),
+                uss_tag: None,
+            },
+        }
+        .signed_with(signer);
+        Ok(res)
     }
 
-    /// Verify a dealer's [`PairwiseDisputeResolution`] locally and emit a signed
-    /// [`PairwiseDisputeVote`] (C-10, C-12).
+    /// Verify a dealer-signed [`PairwiseDisputeResolution`] locally and emit a signed
+    /// [`PairwiseDisputeVote`] (C-07, C-10, C-12).
     pub fn verify_pairwise_resolution(
         &mut self,
         resolution: &PairwiseDisputeResolution,
@@ -2325,6 +2687,20 @@ impl VernamBeacon {
         self.config.check_validator(resolution.dealer_id)?;
         self.config.check_validator(resolution.accuser_id)?;
         self.config.check_validator(resolution.peer_id)?;
+
+        // C-07: Strictly verify dealer's non-repudiable signature on `resolution` FIRST!
+        if resolution.sig.validator_id != resolution.dealer_id as u64
+            || !verifier.verify_validator_vote_non_repudiable(
+                resolution.dealer_id as u64,
+                &resolution.sign_bytes(),
+                &resolution.sig,
+            )
+        {
+            return Err(BeaconError::MacVerificationFailed {
+                dealer: resolution.dealer_id,
+                recipient: self.validator_id,
+            });
+        }
 
         let valid = if resolution.cross_point >= PRIME_P {
             false
@@ -2359,7 +2735,8 @@ impl VernamBeacon {
         Ok(vote)
     }
 
-    /// Authenticate and tally a participant's [`PairwiseDisputeVote`] (C-10, C-12).
+    /// Authenticate both `resolution` (signed by `dealer_id`) and `vote` (signed by `voter_id`),
+    /// and tally the participant's [`PairwiseDisputeVote`] (C-07, C-10, C-12).
     pub fn register_pairwise_resolution_vote(
         &mut self,
         resolution: &PairwiseDisputeResolution,
@@ -2373,6 +2750,22 @@ impl VernamBeacon {
         self.config.check_validator(resolution.accuser_id)?;
         self.config.check_validator(resolution.peer_id)?;
         self.config.check_validator(vote.voter_id)?;
+
+        // C-07: Strictly verify `resolution.sig` from `dealer_id` BEFORE touching ANY map!
+        // Prevents Byzantine accusers from poisoning the candidate cap or fabricating fake
+        // equivocations on behalf of honest dealers!
+        if resolution.sig.validator_id != resolution.dealer_id as u64
+            || !verifier.verify_validator_vote_non_repudiable(
+                resolution.dealer_id as u64,
+                &resolution.sign_bytes(),
+                &resolution.sig,
+            )
+        {
+            return Err(BeaconError::MacVerificationFailed {
+                dealer: resolution.dealer_id,
+                recipient: vote.voter_id,
+            });
+        }
 
         if vote.dealer_id != resolution.dealer_id
             || vote.accuser_id != resolution.accuser_id
@@ -2400,14 +2793,16 @@ impl VernamBeacon {
         if resolution.cross_point >= PRIME_P {
             return Ok(());
         }
+        let key = (resolution.dealer_id, resolution.accuser_id, resolution.peer_id);
+        // C-07: Record distinct dealer-signed cross-points (cap at 2; >= 2 proves dealer equivocation!).
+        let signed_cps = self.pairwise_signed_by_dealer.entry(key).or_default();
+        if signed_cps.len() < 2 {
+            signed_cps.insert(resolution.cross_point);
+        }
+
         if vote.voter_id != resolution.accuser_id && vote.voter_id != resolution.peer_id {
             return Ok(());
         }
-        let key = (resolution.dealer_id, resolution.accuser_id, resolution.peer_id);
-        // CRIT-07: Key voter deduplication by `(dealer, accuser, peer, cross_point)` so a voter's
-        // rejection on a second conflicting cross-point is NEVER dropped by an equivocating dealer!
-        // Bound distinct candidate cross-points per dispute to at most 4 (while still allowing votes
-        // on already-registered candidates) to prevent memory DoS.
         let cands_map = self.pairwise_resolutions.entry(key).or_default();
         if !cands_map.contains_key(&resolution.cross_point) && cands_map.len() >= 4 {
             return Ok(());
@@ -2434,15 +2829,14 @@ impl VernamBeacon {
         Ok(())
     }
 
-    /// Generate a zero-leakage blinded [`IcMacResolution`] answering an `InvalidIcMac` dispute
-    /// for `(holder_id, accuser_id)` by publishing ONLY `accuser_id`'s `IcVerifierKey` (C-08).
-    ///
-    /// Leaks 0 bits of `g_holder_id(y)` or `y_holder_id` because `accuser_id` already held this
-    /// verifier key and `masked_m = c * y + z` is OTP-blinded by `z`.
+    /// Generate a zero-leakage, dealer-signed blinded [`IcMacResolution`] answering an
+    /// `InvalidIcMac` dispute for `(holder_id, accuser_id)` by publishing ONLY `accuser_id`'s
+    /// `IcVerifierKey` signed by `dealer_id` (C-06, C-08).
     pub fn generate_ic_mac_resolution(
         &self,
         holder_id: u32,
         accuser_id: u32,
+        signer: &crate::safety_finality::HashOtsValidatorKey,
     ) -> Result<IcMacResolution, BeaconError> {
         self.require_phase(BeaconPhase::Commit)?;
         self.config.check_validator(holder_id)?;
@@ -2456,19 +2850,30 @@ impl VernamBeacon {
                 have: 0,
                 need: 1,
             })?;
-        Ok(IcMacResolution {
+        let res = IcMacResolution {
             epoch: self.epoch,
             dealer_id: self.validator_id,
             holder_id,
             accuser_id,
             verifier_key,
-        })
+            sig: crate::safety_finality::ValidatorVoteSig {
+                validator_id: self.validator_id as u64,
+                ots_sig_bytes: Vec::new(),
+                uss_tag: None,
+            },
+        }
+        .signed_with(signer);
+        Ok(res)
     }
 
-    /// Verify a dealer's [`IcMacResolution`] locally and emit a signed [`IcMacResolutionVote`] (C-08, C-12).
+    /// Verify a dealer-signed [`IcMacResolution`] locally and emit a signed [`IcMacResolutionVote`]
+    /// (C-04, C-06, C-08, C-12).
     ///
-    /// - If `self.validator_id == holder_id`: checks `r * y + a1 == tag_y && r * z + a2 == tag_z`
-    ///   against `self`'s private `IcHolderTag` (proving dealer honesty without revealing `y`!).
+    /// - Strictly verifies `resolution.sig` from `dealer_id` first (C-06).
+    /// - If `self.validator_id == holder_id`: checks `r * y + a1 == tag_y` AND either
+    ///   `r * z + a2 == tag_z` (if not yet challenged) OR `vk.verify_masked_response(c, m, tag_m)`
+    ///   using the recorded single-use transcript (since `z` and `tag_z` were volatile-zeroized
+    ///   upon `answer_ic_challenge`; algebraically 100% equivalent!).
     /// - If `self.validator_id == accuser_id`: checks whether `resolution.verifier_key` equals
     ///   the `IcVerifierKey` the dealer originally sent `accuser_id`.
     pub fn verify_ic_mac_resolution(
@@ -2483,6 +2888,20 @@ impl VernamBeacon {
         self.config.check_validator(resolution.holder_id)?;
         self.config.check_validator(resolution.accuser_id)?;
 
+        // C-06: Strictly verify dealer's non-repudiable signature on `resolution` FIRST!
+        if resolution.sig.validator_id != resolution.dealer_id as u64
+            || !verifier.verify_validator_vote_non_repudiable(
+                resolution.dealer_id as u64,
+                &resolution.sign_bytes(),
+                &resolution.sig,
+            )
+        {
+            return Err(BeaconError::MacVerificationFailed {
+                dealer: resolution.dealer_id,
+                recipient: self.validator_id,
+            });
+        }
+
         let vk = &resolution.verifier_key;
         let canonical = vk.r != 0 && vk.r < PRIME_P && vk.a1 < PRIME_P && vk.a2 < PRIME_P;
         let valid = if !canonical {
@@ -2491,8 +2910,17 @@ impl VernamBeacon {
             if let Some(rec) = self.received_shares.get(&resolution.dealer_id) {
                 let tag = &rec.ic_holder_tags[resolution.accuser_id as usize];
                 let y = rec.share_value();
-                add_mod(mul_mod(vk.r, y), vk.a1) == tag.tag_y
-                    && add_mod(mul_mod(vk.r, tag.z), vk.a2) == tag.tag_z
+                let tag_y_ok = add_mod(mul_mod(vk.r, y), vk.a1) == tag.tag_y;
+                let tag_z_ok = if tag.used {
+                    self.answered_ic_transcripts
+                        .get(&(resolution.dealer_id, resolution.accuser_id))
+                        .is_some_and(|&(c, masked_m, masked_tag)| {
+                            vk.verify_masked_response(c, masked_m, masked_tag)
+                        })
+                } else {
+                    add_mod(mul_mod(vk.r, tag.z), vk.a2) == tag.tag_z
+                };
+                tag_y_ok && tag_z_ok
             } else {
                 false
             }
@@ -2523,7 +2951,8 @@ impl VernamBeacon {
         Ok(vote)
     }
 
-    /// Authenticate and tally a peer's [`IcMacResolutionVote`] for a dealer's [`IcMacResolution`] (C-08, C-12).
+    /// Authenticate both `resolution` (signed by `dealer_id`) and `vote` (signed by `voter_id`),
+    /// and tally the peer's [`IcMacResolutionVote`] (C-06, C-08, C-12).
     pub fn register_ic_mac_resolution_vote(
         &mut self,
         resolution: &IcMacResolution,
@@ -2537,6 +2966,21 @@ impl VernamBeacon {
         self.config.check_validator(resolution.holder_id)?;
         self.config.check_validator(resolution.accuser_id)?;
         self.config.check_validator(vote.voter_id)?;
+
+        // C-06: Strictly authenticate `resolution.sig` from `dealer_id` BEFORE touching state!
+        // Prevents Byzantine holders from fabricating `IcMacResolution`s with bogus `vk`!
+        if resolution.sig.validator_id != resolution.dealer_id as u64
+            || !verifier.verify_validator_vote_non_repudiable(
+                resolution.dealer_id as u64,
+                &resolution.sign_bytes(),
+                &resolution.sig,
+            )
+        {
+            return Err(BeaconError::MacVerificationFailed {
+                dealer: resolution.dealer_id,
+                recipient: vote.voter_id,
+            });
+        }
 
         if vote.dealer_id != resolution.dealer_id
             || vote.holder_id != resolution.holder_id
@@ -2565,22 +3009,24 @@ impl VernamBeacon {
         if vk.r == 0 || vk.r >= PRIME_P || vk.a1 >= PRIME_P || vk.a2 >= PRIME_P {
             return Ok(());
         }
-        // C-06: Ignore negative votes (`!vote.valid`) and non-participant voters without allocating
-        // or pinning any candidate `vk`, and store verified `valid == true` votes per candidate
-        // `(vk.r, vk.a1, vk.a2)` (at most 1 positive vote per distinct participant) so a Byzantine
-        // accuser can NEVER first-writer poison honest dealers' IC-MAC resolutions!
+        let key = (resolution.dealer_id, resolution.holder_id, resolution.accuser_id);
+        let vk_tuple = (vk.r, vk.a1, vk.a2);
+        // C-06: Track distinct dealer-signed `vk`s (cap at 2; >= 2 proves dealer equivocation!).
+        let signed_vks = self.ic_mac_signed_by_dealer.entry(key).or_default();
+        if signed_vks.len() < 2 {
+            signed_vks.insert(vk_tuple);
+        }
+
         if !vote.valid {
             return Ok(());
         }
         if vote.voter_id != resolution.holder_id && vote.voter_id != resolution.accuser_id {
             return Ok(());
         }
-        let key = (resolution.dealer_id, resolution.holder_id, resolution.accuser_id);
         let voters_seen = self.ic_mac_resolution_voters.entry(key).or_default();
         if !voters_seen.insert(vote.voter_id) {
             return Ok(());
         }
-        let vk_tuple = (vk.r, vk.a1, vk.a2);
         let entry = self
             .ic_mac_resolutions
             .entry(key)
@@ -2802,6 +3248,17 @@ impl VernamBeacon {
                     .map(|&(_, a, p)| (a, p))
                     .collect();
                 for (accuser_id, peer_id) in pw_disputes {
+                    // C-07: If `dealer_id` signed >= 2 distinct cross-points for this dispute,
+                    // dealer equivocation is non-repudiably proven -> disqualify immediately
+                    // WITHOUT disclosing any honest peer's row during Commit!
+                    let dealer_equivocated = self
+                        .pairwise_signed_by_dealer
+                        .get(&(dealer_id, accuser_id, peer_id))
+                        .is_some_and(|s| s.len() > 1);
+                    if dealer_equivocated {
+                        dealer_ok = false;
+                        break;
+                    }
                     let cands: Vec<(Option<bool>, Option<bool>)> = self
                         .pairwise_resolutions
                         .get(&(dealer_id, accuser_id, peer_id))
@@ -2840,10 +3297,10 @@ impl VernamBeacon {
                             }
                         }
                     }
-                    // Fallback (including dealer equivocation): require quorum-approved row
-                    // resolutions for BOTH disputed parties so all honest validators share
-                    // identical repaired rows (or deterministically disqualify the corrupt dealer).
+                    // Fallback (only if neither party confirmed cleanly without dealer equivocation):
+                    // require quorum-approved row resolutions for BOTH disputed parties.
                     if !resolved
+                        && !equivocated_cross_point
                         && adopt_approved_row(self, dealer_id, accuser_id)
                         && adopt_approved_row(self, dealer_id, peer_id)
                     {
@@ -2856,15 +3313,15 @@ impl VernamBeacon {
                 }
             }
 
-            // C-08, C-11 & CRIT-08: Verify every blinded `InvalidIcMac` dispute against `dealer_id`.
-            // NEVER clear a dealer on `accuser_ok && !vk.verify_masked_response(...)` alone when
-            // `holder_ok == false`: a corrupt dealer (f = 1) controls `vk_fake` and would self-vindicate
-            // without repairing `accuser_id`'s verifier key, splitting/halting Reveal!
-            // - If `holder_ok == true`, adopt that holder-verified `vk` on `accuser_id` (0 rows leaked!).
-            // - If `holder_ok == false` (e.g. corrupt dealer published `vk_fake` or Byzantine holder
-            //   stayed silent), require quorum-approved `DealerResolution` on `holder_id` so either
-            //   the corrupt dealer is disqualified OR `holder_id`'s share is committed into
-            //   `public_resolved_shares` (bypassing `vk_fake` cleanly in Reveal/Recovery).
+            // C-06, C-08, C-11 & CRIT-08: Verify every blinded `InvalidIcMac` dispute against
+            // `dealer_id`. Every `IcMacResolution` is non-repudiably signed by `dealer_id`.
+            // - Dealer equivocation (>= 2 distinct signed `vk`s) immediately disqualifies `dealer_id`.
+            // - NEVER overwrite `accuser_id`'s `ic_verifier_keys` on `holder_ok` alone when
+            //   `accuser_ok == false` (C-06).
+            // - If `holder_ok == true` on the unique dealer-signed `vk`, resolve with 0 row leaks
+            //   (when `accuser_ok == true`, `accuser_id` already holds that exact `vk`; when
+            //   `accuser_ok == false`, `accuser_id` itself never has its key overwritten!).
+            // - If `holder_ok == false`, require quorum-approved `DealerResolution` on `holder_id`.
             if dealer_ok {
                 let disputes: Vec<(u32, u32)> = self
                     .ic_mac_disputes
@@ -2873,20 +3330,36 @@ impl VernamBeacon {
                     .map(|&(_, h, a)| (h, a))
                     .collect();
                 for (holder_id, accuser_id) in disputes {
-                    let holder_confirmed_vk = self
+                    let dealer_equivocated = self
+                        .ic_mac_signed_by_dealer
+                        .get(&(dealer_id, holder_id, accuser_id))
+                        .is_some_and(|s| s.len() > 1);
+                    if dealer_equivocated {
+                        dealer_ok = false;
+                        break;
+                    }
+                    let confirmed = self
                         .ic_mac_resolutions
                         .get(&(dealer_id, holder_id, accuser_id))
                         .and_then(|cands| {
                             cands
                                 .iter()
                                 .find(|(_, (holder_ok, _))| *holder_ok)
-                                .map(|(&(r, a1, a2), _)| IcVerifierKey { r, a1, a2 })
+                                .map(|(&(r, a1, a2), &(_, accuser_ok))| {
+                                    (IcVerifierKey { r, a1, a2 }, accuser_ok)
+                                })
                         });
-                    if let Some(vk) = holder_confirmed_vk {
-                        if self.validator_id == accuser_id {
-                            if let Some(rec) = self.received_shares.get_mut(&dealer_id) {
-                                rec.ic_verifier_keys[holder_id as usize] = vk;
-                            }
+                    if let Some((_vk, accuser_ok)) = confirmed {
+                        // C-06: NEVER overwrite honest accuser's `ic_verifier_keys` on holder_ok
+                        // alone! If we are `accuser_id` and we did NOT confirm `vk`, require an
+                        // approved public row resolution rather than letting a holder/dealer
+                        // overwrite our Commit-phase verifier key!
+                        if self.validator_id == accuser_id
+                            && !accuser_ok
+                            && !adopt_approved_row(self, dealer_id, holder_id)
+                        {
+                            dealer_ok = false;
+                            break;
                         }
                     } else if !adopt_approved_row(self, dealer_id, holder_id) {
                         dealer_ok = false;
@@ -2936,7 +3409,8 @@ impl VernamBeacon {
     // Phase 2: Reveal & Unabortable Lagrange Recovery
     // ------------------------------------------------------------------------
 
-    /// Generate this validator's Phase-2 `SecretReveal` (its univariate polynomial `f_i(x)`).
+    /// Generate this validator's Phase-2 `SecretReveal` (its univariate polynomial `f_i(x)`),
+    /// authenticated to every verifier via pairwise channel tags (C-05).
     pub fn generate_reveal(&self) -> Result<SecretReveal, BeaconError> {
         self.require_phase(BeaconPhase::Reveal)?;
         if !self.qualified_dealers.contains(&self.validator_id) {
@@ -2951,11 +3425,38 @@ impl VernamBeacon {
                 dealer: self.validator_id,
                 reason: "local contribution not initialized".to_string(),
             })?;
+        let univariate_poly = contrib.secret_univariate_poly();
+        let n = self.config.num_validators;
+        let mut peer_auth_tags = Vec::with_capacity(n);
+        for v in 0..n as u32 {
+            let tag = match self.outbound_pairwise_auth.get(&v) {
+                Some(&(cw_r, cw_mask)) => compute_secret_reveal_auth_tag(
+                    cw_r,
+                    cw_mask,
+                    self.epoch,
+                    self.validator_id,
+                    v,
+                    &univariate_poly,
+                ),
+                None => [0u8; 16],
+            };
+            peer_auth_tags.push(tag);
+        }
         Ok(SecretReveal {
             epoch: self.epoch,
             dealer_id: self.validator_id,
-            univariate_poly: contrib.secret_univariate_poly(),
+            univariate_poly,
+            peer_auth_tags,
+            sig: None,
         })
+    }
+
+    /// Generate this validator's Phase-2 `SecretReveal` signed non-repudiably with `signer` (C-05).
+    pub fn generate_reveal_signed(
+        &self,
+        signer: &crate::safety_finality::HashOtsValidatorKey,
+    ) -> Result<SecretReveal, BeaconError> {
+        Ok(self.generate_reveal()?.signed_with(signer))
     }
 
     /// Collect all locally verified `(holder_id, eval_x, share_y)` points for `dealer_id`
@@ -2986,14 +3487,31 @@ impl VernamBeacon {
             .collect()
     }
 
-    /// Verify and accept a qualified dealer's direct `SecretReveal` (C-07).
+    /// Verify and accept a qualified dealer's direct `SecretReveal` with cryptographic
+    /// dealer authentication (C-05, C-07).
     ///
-    /// Performs full-committee degree-`(t - 1)` polynomial consistency verification across
-    /// all IC-MAC-verified / publicly-resolved committee share points (`>= threshold` distinct
-    /// points, up to all `N`), NEVER accepting a 1-point local check alone. Returns `Ok(true)`
-    /// iff every verified point matches `eval_poly(&reveal.univariate_poly, x_h) == y_h` and
-    /// degree-`(t - 1)` consistency holds across all verified committee points.
+    /// Authenticates `reveal` against `inbound_pairwise_auth[dealer_id]` (when a Commit envelope
+    /// was received), rejects conflicting overwrites of already-verified reveals, and performs
+    /// full-committee degree-`(t - 1)` polynomial consistency verification.
     pub fn receive_reveal(&mut self, reveal: &SecretReveal) -> Result<bool, BeaconError> {
+        self.receive_reveal_inner(reveal, None)
+    }
+
+    /// Verify and accept a qualified dealer's direct `SecretReveal` requiring BOTH non-repudiable
+    /// `ValidatorVoteSig` from `dealer_id` via `verifier` AND committee degree checks (C-05).
+    pub fn receive_reveal_verified(
+        &mut self,
+        reveal: &SecretReveal,
+        verifier: &dyn crate::safety_finality::ConsensusAuthVerifier,
+    ) -> Result<bool, BeaconError> {
+        self.receive_reveal_inner(reveal, Some(verifier))
+    }
+
+    fn receive_reveal_inner(
+        &mut self,
+        reveal: &SecretReveal,
+        verifier: Option<&dyn crate::safety_finality::ConsensusAuthVerifier>,
+    ) -> Result<bool, BeaconError> {
         self.require_phase(BeaconPhase::Reveal)?;
         self.require_epoch(reveal.epoch)?;
         self.config.check_validator(reveal.dealer_id)?;
@@ -3007,6 +3525,52 @@ impl VernamBeacon {
             || reveal.univariate_poly.iter().any(|&c| c >= PRIME_P)
         {
             return Ok(false);
+        }
+
+        // C-05: Cryptographically authenticate `dealer_id` authorship of `SecretReveal`!
+        if let Some(v) = verifier {
+            let Some(ref sig) = reveal.sig else {
+                return Err(BeaconError::MacVerificationFailed {
+                    dealer: reveal.dealer_id,
+                    recipient: self.validator_id,
+                });
+            };
+            if sig.validator_id != reveal.dealer_id as u64
+                || !v.verify_validator_vote_non_repudiable(
+                    reveal.dealer_id as u64,
+                    &reveal.sign_bytes(),
+                    sig,
+                )
+            {
+                return Err(BeaconError::MacVerificationFailed {
+                    dealer: reveal.dealer_id,
+                    recipient: self.validator_id,
+                });
+            }
+        }
+        if let Some(&(cw_r, cw_mask)) = self.inbound_pairwise_auth.get(&reveal.dealer_id) {
+            if reveal.peer_auth_tags.len() != self.config.num_validators {
+                return Ok(false);
+            }
+            let expected_tag = compute_secret_reveal_auth_tag(
+                cw_r,
+                cw_mask,
+                reveal.epoch,
+                reveal.dealer_id,
+                self.validator_id,
+                &reveal.univariate_poly,
+            );
+            if !ct_eq_16(
+                &reveal.peer_auth_tags[self.validator_id as usize],
+                &expected_tag,
+            ) {
+                return Ok(false);
+            }
+        }
+
+        // C-05: Forbid overwriting an already-verified reveal with a conflicting secret!
+        if let Some(&existing_s) = self.verified_reveals.get(&reveal.dealer_id) {
+            return Ok(existing_s == reveal.univariate_poly[0]);
         }
 
         let expected_my_share = if let Some(rec) = self.received_shares.get(&reveal.dealer_id) {
@@ -3073,8 +3637,8 @@ impl VernamBeacon {
             .collect()
     }
 
-    /// Broadcast this validator's IC-MAC-authenticated `RecoveryShare` to forcibly
-    /// reconstruct an aborted (or lying) qualified dealer's secret.
+    /// Broadcast this validator's holder-authenticated, IC-MAC + bivariate-bound `RecoveryShare`
+    /// to forcibly reconstruct an aborted (or lying) qualified dealer's secret (C-05, C-09).
     pub fn generate_recovery_share(&self, dealer_id: u32) -> Result<RecoveryShare, BeaconError> {
         self.require_phase(BeaconPhase::Reveal)?;
         self.config.check_validator(dealer_id)?;
@@ -3082,50 +3646,93 @@ impl VernamBeacon {
             return Err(BeaconError::DealerDisqualified { dealer: dealer_id });
         }
 
-        if let Some(record) = self.received_shares.get(&dealer_id) {
+        let (share_y, row_poly, ic_tags) = if let Some(record) = self.received_shares.get(&dealer_id)
+        {
             let ic_tags: Vec<u128> = record
                 .ic_holder_tags
                 .iter()
                 .map(IcHolderTag::share_tag)
                 .collect();
-            return Ok(RecoveryShare {
-                epoch: self.epoch,
-                dealer_id,
-                holder_id: self.validator_id,
-                share_y: record.share_value(),
-                row_poly: record.row_poly.clone(),
-                ic_tags,
-            });
-        }
-        if let Some(pub_row) = self
+            (record.share_value(), record.row_poly.clone(), ic_tags)
+        } else if let Some(pub_row) = self
             .public_resolved_rows
             .get(&(dealer_id, self.validator_id))
         {
-            return Ok(RecoveryShare {
-                epoch: self.epoch,
-                dealer_id,
-                holder_id: self.validator_id,
-                share_y: pub_row[0],
-                row_poly: pub_row.clone(),
-                ic_tags: Vec::new(),
+            (pub_row[0], pub_row.clone(), Vec::new())
+        } else {
+            return Err(BeaconError::InsufficientShares {
+                dealer: dealer_id,
+                have: 0,
+                need: 1,
             });
+        };
+
+        let n = self.config.num_validators;
+        let mut peer_auth_tags = Vec::with_capacity(n);
+        for v in 0..n as u32 {
+            let tag = match self.outbound_pairwise_auth.get(&v) {
+                Some(&(cw_r, cw_mask)) => compute_recovery_share_auth_tag(
+                    cw_r,
+                    cw_mask,
+                    self.epoch,
+                    dealer_id,
+                    self.validator_id,
+                    v,
+                    share_y,
+                    &row_poly,
+                    &ic_tags,
+                ),
+                None => [0u8; 16],
+            };
+            peer_auth_tags.push(tag);
         }
-        Err(BeaconError::InsufficientShares {
-            dealer: dealer_id,
-            have: 0,
-            need: 1,
+
+        Ok(RecoveryShare {
+            epoch: self.epoch,
+            dealer_id,
+            holder_id: self.validator_id,
+            share_y,
+            row_poly,
+            ic_tags,
+            peer_auth_tags,
+            sig: None,
         })
     }
 
-    /// Receive and verify a peer's `RecoveryShare` for an aborted qualified dealer using BOTH
-    /// direct Commit-phase bivariate symmetry (`g_holder(x_me) == g_me(x_holder)`) AND this
-    /// validator's Rabin-Ben-Or `IcVerifierKey` (C-09).
-    ///
-    /// Rejects `recovery.holder_id == recovery.dealer_id` unconditionally so a Byzantine dealer
-    /// can never inject forged dealer-self recovery shares using its own IC-MAC keys!
+    /// Broadcast this validator's `RecoveryShare` signed non-repudiably with `signer` (C-05).
+    pub fn generate_recovery_share_signed(
+        &self,
+        dealer_id: u32,
+        signer: &crate::safety_finality::HashOtsValidatorKey,
+    ) -> Result<RecoveryShare, BeaconError> {
+        Ok(self.generate_recovery_share(dealer_id)?.signed_with(signer))
+    }
+
+    /// Receive and verify a peer's holder-authenticated `RecoveryShare` for a qualified dealer
+    /// using holder authentication (`holder_id -> self` independent channel secret), direct
+    /// Commit-phase bivariate symmetry (`g_holder(x_me) == g_me(x_holder)`), write-once
+    /// non-overwrite enforcement, and Rabin-Ben-Or `IcVerifierKey` (C-05, C-09, H-01).
     pub fn receive_recovery_share(
         &mut self,
         recovery: &RecoveryShare,
+    ) -> Result<bool, BeaconError> {
+        self.receive_recovery_share_inner(recovery, None)
+    }
+
+    /// Receive and verify a peer's `RecoveryShare` requiring non-repudiable `ValidatorVoteSig`
+    /// from `holder_id` via `verifier` in addition to bivariate & IC-MAC verification (C-05, H-01).
+    pub fn receive_recovery_share_verified(
+        &mut self,
+        recovery: &RecoveryShare,
+        verifier: &dyn crate::safety_finality::ConsensusAuthVerifier,
+    ) -> Result<bool, BeaconError> {
+        self.receive_recovery_share_inner(recovery, Some(verifier))
+    }
+
+    fn receive_recovery_share_inner(
+        &mut self,
+        recovery: &RecoveryShare,
+        verifier: Option<&dyn crate::safety_finality::ConsensusAuthVerifier>,
     ) -> Result<bool, BeaconError> {
         self.require_phase(BeaconPhase::Reveal)?;
         self.require_epoch(recovery.epoch)?;
@@ -3143,6 +3750,78 @@ impl VernamBeacon {
             || recovery.row_poly[0] != recovery.share_y
         {
             return Ok(false);
+        }
+
+        // C-05: Cryptographically authenticate `recovery.holder_id` authorship BEFORE accepting!
+        // When `verifier` is provided, require a valid non-repudiable `ValidatorVoteSig` from
+        // `holder_id`. Always verify the independent `(holder_id -> self)` pairwise channel MAC
+        // when `holder_id` established an inbound channel (unknown to `dealer_id` when
+        // `holder_id != dealer_id`, defeating Byzantine dealer spoofing of honest holders!).
+        let mut sig_verified = false;
+        if let Some(v) = verifier {
+            let Some(ref sig) = recovery.sig else {
+                return Err(BeaconError::MacVerificationFailed {
+                    dealer: recovery.dealer_id,
+                    recipient: recovery.holder_id,
+                });
+            };
+            if sig.validator_id != recovery.holder_id as u64
+                || !v.verify_validator_vote_non_repudiable(
+                    recovery.holder_id as u64,
+                    &recovery.sign_bytes(),
+                    sig,
+                )
+            {
+                return Err(BeaconError::MacVerificationFailed {
+                    dealer: recovery.dealer_id,
+                    recipient: recovery.holder_id,
+                });
+            }
+            sig_verified = true;
+        }
+        let is_publicly_resolved_holder = self
+            .public_resolved_shares
+            .contains_key(&(recovery.dealer_id, recovery.holder_id));
+        if let Some(&(cw_r, cw_mask)) = self.inbound_pairwise_auth.get(&recovery.holder_id) {
+            if recovery.peer_auth_tags.len() != self.config.num_validators {
+                return Ok(false);
+            }
+            let expected_tag = compute_recovery_share_auth_tag(
+                cw_r,
+                cw_mask,
+                recovery.epoch,
+                recovery.dealer_id,
+                recovery.holder_id,
+                self.validator_id,
+                recovery.share_y,
+                &recovery.row_poly,
+                &recovery.ic_tags,
+            );
+            if !ct_eq_16(
+                &recovery.peer_auth_tags[self.validator_id as usize],
+                &expected_tag,
+            ) {
+                return Ok(false);
+            }
+        } else if !sig_verified && !is_publicly_resolved_holder {
+            // Neither a verified ValidatorVoteSig, nor a pairwise holder channel, nor a consensus
+            // public resolution exists -> reject unauthenticated RecoveryShare fail-closed!
+            return Ok(false);
+        }
+
+        // C-05: Forbid overwriting an already-verified recovery share with a conflicting value!
+        if let Some(existing_y) = self
+            .verified_recovery_shares
+            .get(&recovery.dealer_id)
+            .and_then(|m| m.get(&recovery.holder_id))
+            .copied()
+        {
+            let existing_row = self
+                .verified_recovery_rows
+                .get(&recovery.dealer_id)
+                .and_then(|m| m.get(&recovery.holder_id));
+            return Ok(existing_y == recovery.share_y
+                && existing_row.is_some_and(|r| r == &recovery.row_poly));
         }
 
         // C-09: Verify bivariate row symmetry directly against our own Commit-phase share
@@ -3192,16 +3871,24 @@ impl VernamBeacon {
             return Ok(true);
         }
 
-        // Otherwise verify the Rabin-Ben-Or IC-MAC tag destined for this validator.
-        if recovery.ic_tags.len() != self.config.num_validators {
-            return Ok(false);
-        }
-        let Some(record) = self.received_shares.get(&recovery.dealer_id) else {
-            return Ok(false);
-        };
-        let key = &record.ic_verifier_keys[recovery.holder_id as usize];
-        let tag_for_me = recovery.ic_tags[self.validator_id as usize];
-        if tag_for_me >= PRIME_P || !key.verify_share_tag(recovery.share_y, tag_for_me) {
+        // H-01: If this validator's own share from `dealer_id` was publicly resolved via
+        // `DealerResolution` (so `received_shares.get(&dealer_id)` is `None` while
+        // `public_resolved_rows` IS present), we ALREADY verified holder authentication AND
+        // bivariate symmetry against our consensus-approved `public_resolved_rows[(dealer_id, me)]`,
+        // so accept the RecoveryShare cleanly instead of permanently bricking Phase 2!
+        if let Some(record) = self.received_shares.get(&recovery.dealer_id) {
+            if recovery.ic_tags.len() != self.config.num_validators {
+                return Ok(false);
+            }
+            let key = &record.ic_verifier_keys[recovery.holder_id as usize];
+            let tag_for_me = recovery.ic_tags[self.validator_id as usize];
+            if tag_for_me >= PRIME_P || !key.verify_share_tag(recovery.share_y, tag_for_me) {
+                return Ok(false);
+            }
+        } else if !self
+            .public_resolved_rows
+            .contains_key(&(recovery.dealer_id, self.validator_id))
+        {
             return Ok(false);
         }
 
@@ -3348,7 +4035,11 @@ impl VernamBeacon {
                         }
                     }
                     // Exact maximum-cardinality clique search from `candidates.len()` down to `min_clique`.
+                    // C-06: Never let a tied `target_k`-clique override a `SecretReveal` when
+                    // another `target_k`-clique agrees with `preferred_reveal`!
+                    let preferred_reveal = self.verified_reveals.get(&dealer_id).copied();
                     if found.is_none() {
+                        #[allow(clippy::too_many_arguments)]
                         fn search_clique_of_size(
                             beacon: &VernamBeacon,
                             dealer_id: u32,
@@ -3358,6 +4049,8 @@ impl VernamBeacon {
                             start: usize,
                             chosen: &mut Vec<(u32, u128, u128)>,
                             budget: &mut usize,
+                            preferred_reveal: Option<u128>,
+                            fallback: &mut Option<u128>,
                         ) -> Result<Option<u128>, BeaconError> {
                             if *budget == 0 {
                                 return Ok(None);
@@ -3367,7 +4060,13 @@ impl VernamBeacon {
                                 let xy: Vec<(u128, u128)> =
                                     chosen.iter().map(|&(_, x, y)| (x, y)).collect();
                                 if verify_degree_consistency(&xy, t)? {
-                                    return Ok(Some(lagrange_interpolate_at_zero(&xy[..t])?));
+                                    let s = lagrange_interpolate_at_zero(&xy[..t])?;
+                                    if preferred_reveal.is_none() || preferred_reveal == Some(s) {
+                                        return Ok(Some(s));
+                                    }
+                                    if fallback.is_none() {
+                                        *fallback = Some(s);
+                                    }
                                 }
                                 return Ok(None);
                             }
@@ -3399,6 +4098,8 @@ impl VernamBeacon {
                                         i + 1,
                                         chosen,
                                         budget,
+                                        preferred_reveal,
+                                        fallback,
                                     )? {
                                         return Ok(Some(s));
                                     }
@@ -3412,6 +4113,7 @@ impl VernamBeacon {
                         for target_k in (min_clique..=ordered_cands.len()).rev() {
                             let mut chosen = Vec::with_capacity(target_k);
                             let mut budget = 4_096usize;
+                            let mut fallback = None;
                             if let Some(s) = search_clique_of_size(
                                 self,
                                 dealer_id,
@@ -3421,7 +4123,13 @@ impl VernamBeacon {
                                 0,
                                 &mut chosen,
                                 &mut budget,
+                                preferred_reveal,
+                                &mut fallback,
                             )? {
+                                found = Some(s);
+                                break;
+                            }
+                            if let Some(s) = fallback {
                                 found = Some(s);
                                 break;
                             }
@@ -4076,6 +4784,8 @@ mod tests {
                 epoch,
                 dealer_id: 3,
                 univariate_poly: vec![add_mod(secrets[3], 999), 123],
+                peer_auth_tags: vec![[0u8; 16]; 4],
+                sig: None,
             };
             assert!(
                 !nodes[h].receive_reveal(&forged_reveal).unwrap(),
@@ -4353,6 +5063,8 @@ mod tests {
                     .unwrap();
             }
         }
+        let re_sealed_auth = nodes[0].inbound_pairwise_auth[&3];
+        nodes[3].outbound_pairwise_auth.insert(0, re_sealed_auth);
 
         // Byzantine V3 files a signed FALSE complaint against honest dealer V0!
         let (bkeys, bauth) = make_beacon_auth(4, 21);
@@ -4642,6 +5354,8 @@ mod tests {
                     .unwrap();
             }
         }
+        let re_sealed_auth = nodes[0].inbound_pairwise_auth[&3];
+        nodes[3].outbound_pairwise_auth.insert(0, re_sealed_auth);
         // Non-canonical pairwise eval_point >= PRIME_P:
         // (a) Tampered without sender's pairwise key -> Err(MacVerificationFailed) (C-12)!
         let mut bad_pw = nodes[1].generate_pairwise_checks()[0].clone();
@@ -4797,6 +5511,8 @@ mod tests {
             epoch,
             dealer_id: 3,
             univariate_poly: forged_poly,
+            peer_auth_tags: vec![[0u8; 16]; 4],
+            sig: None,
         };
 
         // 1. Before committee recovery shares arrive, V0, V1, V2 MUST NOT accept single-point reveal!
@@ -4868,6 +5584,8 @@ mod tests {
                     .unwrap();
             }
         }
+        let re_sealed_auth = nodes[0].inbound_pairwise_auth[&3];
+        nodes[3].outbound_pairwise_auth.insert(0, re_sealed_auth);
 
         // Run IC-MAC challenges: V0 catches bad IC-MAC for dealer=3, holder=1!
         let all_challenges: Vec<Vec<IcChallenge>> = nodes
@@ -4954,6 +5672,8 @@ mod tests {
                     .unwrap();
             }
         }
+        let re_sealed_auth = nodes[0].inbound_pairwise_auth[&3];
+        nodes[3].outbound_pairwise_auth.insert(0, re_sealed_auth);
 
         // Byzantine V3 files 2 signed forged InvalidIcMac complaints against honest dealer V0 for holders 0 and 1.
         let (bkeys, bauth) = make_beacon_auth(4, 51);
@@ -4978,9 +5698,9 @@ mod tests {
             for node in &mut nodes {
                 node.register_complaint(fake_c.clone(), &bauth).unwrap();
             }
-            // Honest dealer V0 publishes ONLY blinded IcMacResolution (NEVER g_0(y) or g_1(y)!).
+            // Honest dealer V0 publishes ONLY blinded dealer-signed IcMacResolution (NEVER g_0(y) or g_1(y)!).
             let res = nodes[0]
-                .generate_ic_mac_resolution(target_holder, 3)
+                .generate_ic_mac_resolution(target_holder, 3, &bkeys[0])
                 .unwrap();
             let holder_vote = nodes[target_holder as usize]
                 .verify_ic_mac_resolution(&res, &bkeys[target_holder as usize], &bauth)
@@ -5192,6 +5912,21 @@ mod tests {
             let vk = &nodes[1].local_dealer_ic_keys[&(0, v)];
             forged_tags.push(add_mod(mul_mod(vk.r, fake_y0), vk.a1));
         }
+        let mut forged_peer_tags = Vec::with_capacity(7);
+        for v in 0..7u32 {
+            let (cw_r, cw_mask) = nodes[0].outbound_pairwise_auth[&v];
+            forged_peer_tags.push(compute_recovery_share_auth_tag(
+                cw_r,
+                cw_mask,
+                epoch,
+                1,
+                0,
+                v,
+                fake_y0,
+                &forged_row,
+                &forged_tags,
+            ));
+        }
         let forged_rec_v0 = RecoveryShare {
             epoch,
             dealer_id: 1,
@@ -5199,6 +5934,8 @@ mod tests {
             share_y: fake_y0,
             row_poly: forged_row,
             ic_tags: forged_tags,
+            peer_auth_tags: forged_peer_tags,
+            sig: None,
         };
 
         // Honest V2, V3 actually accept V0's forged share individually (cross-point matches!),
@@ -5289,6 +6026,11 @@ mod tests {
                     a1: 43,
                     a2: 44,
                 },
+                sig: crate::safety_finality::ValidatorVoteSig {
+                    validator_id: dealer as u64,
+                    ots_sig_bytes: Vec::new(),
+                    uss_tag: None,
+                },
             };
             let mut poison_neg_vote = IcMacResolutionVote {
                 epoch,
@@ -5320,19 +6062,23 @@ mod tests {
             poison_accuser_pos_vote.sig =
                 bkeys[3].sign_message(&poison_accuser_pos_vote.sign_bytes(&dummy_res.verifier_key));
             let real_res = nodes[dealer as usize]
-                .generate_ic_mac_resolution(1, 3)
+                .generate_ic_mac_resolution(1, 3, &bkeys[dealer as usize])
                 .unwrap();
             for node in &mut nodes {
                 node.register_complaint(fake_complaint.clone(), &bauth).unwrap();
-                // Poison attempts arrive FIRST before honest holder's vote!
-                node.register_ic_mac_resolution_vote(&dummy_res, poison_neg_vote.clone(), &bauth)
-                    .unwrap();
-                node.register_ic_mac_resolution_vote(
-                    &dummy_res,
-                    poison_accuser_pos_vote.clone(),
-                    &bauth,
-                )
-                .unwrap();
+                // C-06: Unsigned fabricated `dummy_res` from Byzantine V3 MUST be rejected upfront!
+                assert!(
+                    node.register_ic_mac_resolution_vote(&dummy_res, poison_neg_vote.clone(), &bauth)
+                        .is_err()
+                );
+                assert!(
+                    node.register_ic_mac_resolution_vote(
+                        &dummy_res,
+                        poison_accuser_pos_vote.clone(),
+                        &bauth,
+                    )
+                    .is_err()
+                );
             }
             let holder_vote = nodes[1]
                 .verify_ic_mac_resolution(&real_res, &bkeys[1], &bauth)
@@ -5393,6 +6139,8 @@ mod tests {
                     .unwrap();
             }
         }
+        let re_sealed_auth = nodes[0].inbound_pairwise_auth[&3];
+        nodes[3].outbound_pairwise_auth.insert(0, re_sealed_auth);
 
         // C-12: Spoofed unauthenticated CommitComplaint claiming accuser_id = 0 MUST fail!
         let spoofed_c = CommitComplaint {
@@ -5491,7 +6239,7 @@ mod tests {
         for d in 0..3u32 {
             for target_v in [0u32, 1u32] {
                 let pw_res = nodes[d as usize]
-                    .generate_pairwise_resolution(target_v, 3)
+                    .generate_pairwise_resolution(target_v, 3, &bkeys[d as usize])
                     .unwrap();
                 let acc_vote = nodes[target_v as usize]
                     .verify_pairwise_resolution(&pw_res, &bkeys[target_v as usize], &bauth)
@@ -5503,7 +6251,7 @@ mod tests {
                 }
 
                 let ic_res = nodes[d as usize]
-                    .generate_ic_mac_resolution(3, target_v)
+                    .generate_ic_mac_resolution(3, target_v, &bkeys[d as usize])
                     .unwrap();
                 let ic_acc_vote = nodes[target_v as usize]
                     .verify_ic_mac_resolution(&ic_res, &bkeys[target_v as usize], &bauth)
@@ -5595,6 +6343,8 @@ mod tests {
                     .unwrap();
             }
         }
+        let re_sealed_auth = nodes[0].inbound_pairwise_auth[&3];
+        nodes[3].outbound_pairwise_auth.insert(0, re_sealed_auth);
         for target in [0u32, 1u32, 2u32] {
             let auth = nodes[target as usize].inbound_pairwise_auth[&3];
             nodes[3].outbound_pairwise_auth.insert(target, auth);
@@ -5638,14 +6388,26 @@ mod tests {
                 accuser_id: a,
                 peer_id: p,
                 cross_point: ca,
-            };
+                sig: crate::safety_finality::ValidatorVoteSig {
+                    validator_id: 3,
+                    ots_sig_bytes: Vec::new(),
+                    uss_tag: None,
+                },
+            }
+            .signed_with(&bkeys[3]);
             let res_p = PairwiseDisputeResolution {
                 epoch,
                 dealer_id: 3,
                 accuser_id: a,
                 peer_id: p,
                 cross_point: cp,
-            };
+                sig: crate::safety_finality::ValidatorVoteSig {
+                    validator_id: 3,
+                    ots_sig_bytes: Vec::new(),
+                    uss_tag: None,
+                },
+            }
+            .signed_with(&bkeys[3]);
             let vote_a_pos = nodes[a as usize]
                 .verify_pairwise_resolution(&res_a, &bkeys[a as usize], &bauth)
                 .unwrap();
@@ -5742,6 +6504,8 @@ mod tests {
                     .unwrap();
             }
         }
+        let re_sealed_auth = nodes[0].inbound_pairwise_auth[&3];
+        nodes[3].outbound_pairwise_auth.insert(0, re_sealed_auth);
 
         // Honest IC challenges & responses: V0 detects InvalidIcMac against D = 3 for holders 1 and 2.
         let challenges: Vec<Vec<IcChallenge>> =
@@ -5774,7 +6538,13 @@ mod tests {
                 holder_id,
                 accuser_id: 0,
                 verifier_key: vk_fake,
-            };
+                sig: crate::safety_finality::ValidatorVoteSig {
+                    validator_id: 3,
+                    ots_sig_bytes: Vec::new(),
+                    uss_tag: None,
+                },
+            }
+            .signed_with(&bkeys[3]);
             let acc_vote = nodes[0]
                 .verify_ic_mac_resolution(&fake_res, &bkeys[0], &bauth)
                 .unwrap();
@@ -5854,5 +6624,271 @@ mod tests {
         ));
         // Second key set was NOT consumed because repeatable dealing was rejected upfront!
         assert!(!sk2[0][0].is_consumed());
+    }
+
+    #[test]
+    fn test_r9_c04_c05_c06_c07_h01_h02_m01_beacon_security_regressions() {
+        let cfg = BeaconConfig::bft(4).unwrap();
+        let epoch = 2026;
+        let secrets = vec![1001u128, 2002, 3003, 4004];
+        let expected_gamma = secrets.iter().fold(0u128, |acc, &s| add_mod(acc, s));
+        let (sk, rk) = make_pairwise_otp_matrix(&cfg);
+        let (bkeys, bauth) = make_beacon_auth(4, 123);
+        let mut nodes: Vec<VernamBeacon> = (0..4u32)
+            .map(|id| VernamBeacon::new(cfg, epoch, id).unwrap())
+            .collect();
+
+        let mut all_envs = Vec::with_capacity(4);
+        for d in 0..4 {
+            let refs: Vec<(u32, &OtpChannelKey)> =
+                (0..4).map(|r| (r as u32, &sk[d][r])).collect();
+            all_envs.push(
+                nodes[d]
+                    .generate_commit_envelopes_with_secret(secrets[d], &refs)
+                    .unwrap(),
+            );
+        }
+
+        // H-02: Active network attacker injects a bogus ShareEnvelope with bad MAC BEFORE honest
+        // dealer 0's real envelope arrives at V1 -> MUST NOT burn rk[1][0], and real envelope MUST
+        // succeed and clear tentative InvalidEnvelopeMac complaint!
+        let mut spoofed_env = all_envs[0][1].clone();
+        spoofed_env.mac_tag[0] ^= 0xFF;
+        assert!(matches!(
+            nodes[1].receive_commit_envelope(&spoofed_env, &rk[1][0]),
+            Err(BeaconError::MacVerificationFailed { .. })
+        ));
+        assert!(
+            !rk[1][0].is_consumed(),
+            "H-02: invalid CW-MAC must NOT consume single-use OtpChannelKey"
+        );
+        // Real envelope from dealer 0 succeeds cleanly on the unconsumed key!
+        nodes[1]
+            .receive_commit_envelope(&all_envs[0][1], &rk[1][0])
+            .expect("H-02: honest envelope must open after spoofed packet");
+        assert!(rk[1][0].is_consumed());
+        assert!(
+            nodes[1].local_complaints().is_empty(),
+            "H-02: tentative InvalidEnvelopeMac complaint must clear once real envelope opens"
+        );
+
+        // Deliver remaining envelopes, EXCEPT corrupt dealer 3's envelope to honest V2 (testing H-01!).
+        for r in 0..4 {
+            for d in 0..4 {
+                if r == 1 && d == 0 {
+                    continue;
+                }
+                if r == 2 && d == 3 {
+                    let mut bad_env = all_envs[3][2].clone();
+                    bad_env.mac_tag[0] ^= 0x55;
+                    assert!(nodes[2].receive_commit_envelope(&bad_env, &rk[2][3]).is_err());
+                    continue;
+                }
+                nodes[r]
+                    .receive_commit_envelope(&all_envs[d][r], &rk[r][d])
+                    .unwrap();
+            }
+        }
+
+        // C-04: Single-use + sender-authenticated `answer_ic_challenge`!
+        let chs_v3 = nodes[3].generate_ic_challenges();
+        let ch_d0_h1 = chs_v3
+            .iter()
+            .find(|c| c.dealer_id == 0 && c.holder_id == 1)
+            .unwrap()
+            .clone();
+        // Spoofed challenge with bad auth_tag rejected BEFORE touching IcHolderTag.z!
+        let mut spoofed_ch = ch_d0_h1.clone();
+        spoofed_ch.auth_tag[0] ^= 0xFF;
+        assert!(matches!(
+            nodes[1].answer_ic_challenge(&spoofed_ch),
+            Err(BeaconError::MacVerificationFailed { .. })
+        ));
+        // First genuine challenge succeeds and immediately consumes + zeroizes IcHolderTag.z!
+        let resp1 = nodes[1].answer_ic_challenge(&ch_d0_h1).unwrap();
+        assert!(nodes[3].verify_ic_response(&resp1).unwrap());
+        // Second challenge c2 != c1 from same verifier MUST fail DuplicateSubmission (zero share leak)!
+        let c2 = add_mod(ch_d0_h1.challenge_c, 1);
+        let (cw_r, cw_mask) = nodes[3].outbound_pairwise_auth[&1];
+        let ch2 = IcChallenge {
+            epoch,
+            dealer_id: 0,
+            holder_id: 1,
+            verifier_id: 3,
+            challenge_c: c2,
+            auth_tag: compute_ic_challenge_tag(cw_r, cw_mask, epoch, 0, 1, 3, c2),
+        };
+        assert!(matches!(
+            nodes[1].answer_ic_challenge(&ch2),
+            Err(BeaconError::DuplicateSubmission { validator_id: 3 })
+        ));
+
+        // M-01: Repeated invalid PairwiseConsistencyCheck messages MUST deduplicate local_complaints!
+        let (pw_r, pw_mask) = nodes[3].outbound_pairwise_auth[&0];
+        let bad_pw = PairwiseConsistencyCheck {
+            epoch,
+            dealer_id: 0,
+            from_id: 3,
+            to_id: 0,
+            eval_point: 999_999,
+            auth_tag: compute_pairwise_check_tag(pw_r, pw_mask, epoch, 0, 3, 0, 999_999),
+        };
+        for _ in 0..20 {
+            assert!(!nodes[0].verify_pairwise_check(&bad_pw).unwrap());
+        }
+        assert_eq!(
+            nodes[0].local_complaints().len(),
+            1,
+            "M-01: repeated invalid checks must not grow local_complaints unboundedly"
+        );
+
+        // C-07: Unsigned fabricated PairwiseDisputeResolution from Byzantine V3 MUST be rejected
+        // (cannot poison 4-candidate cap or force honest peer row disclosure)!
+        let fake_pw_res = PairwiseDisputeResolution {
+            epoch,
+            dealer_id: 0,
+            accuser_id: 0,
+            peer_id: 3,
+            cross_point: 12_345,
+            sig: crate::safety_finality::ValidatorVoteSig {
+                validator_id: 0,
+                ots_sig_bytes: vec![0xAA; 64],
+                uss_tag: None,
+            },
+        };
+        let mut fake_pw_vote = PairwiseDisputeVote {
+            epoch,
+            dealer_id: 0,
+            accuser_id: 0,
+            peer_id: 3,
+            voter_id: 3,
+            valid: false,
+            sig: crate::safety_finality::ValidatorVoteSig {
+                validator_id: 3,
+                ots_sig_bytes: Vec::new(),
+                uss_tag: None,
+            },
+        };
+        fake_pw_vote.sig = bkeys[3].sign_message(&fake_pw_vote.sign_bytes(12_345));
+        assert!(
+            nodes[1]
+                .register_pairwise_resolution_vote(&fake_pw_res, fake_pw_vote, &bauth)
+                .is_err(),
+            "C-07: unsigned/forged PairwiseDisputeResolution must be rejected"
+        );
+
+        // Resolve V0's pairwise dispute against D=0 (V3 silent -> escalate V3's row) AND V2's direct
+        // complaint against D=3 (H-01: V2 has NO received_shares[3], only public_resolved_rows[(3,2)]!).
+        let c_v0 = nodes[0].sign_local_complaints(&bkeys[0]);
+        let c_v2 = nodes[2].sign_local_complaints(&bkeys[2]);
+        for node in &mut nodes {
+            for c in c_v0.iter().chain(c_v2.iter()) {
+                node.register_complaint(c.clone(), &bauth).unwrap();
+            }
+        }
+        // D=0 resolves pairwise dispute with signed cross_point + escalates silent V3's row.
+        let pw_res_0 = nodes[0].generate_pairwise_resolution(0, 3, &bkeys[0]).unwrap();
+        let pw_v0 = nodes[0]
+            .verify_pairwise_resolution(&pw_res_0, &bkeys[0], &bauth)
+            .unwrap();
+        for node in &mut nodes {
+            node.register_pairwise_resolution_vote(&pw_res_0, pw_v0.clone(), &bauth)
+                .unwrap();
+        }
+        let d0_v3_row = nodes[0].generate_complaint_resolution(3).unwrap();
+        for voter in 0..3usize {
+            let rv = nodes[voter]
+                .verify_complaint_resolution(&d0_v3_row, &bkeys[voter], &bauth)
+                .unwrap();
+            for node in &mut nodes {
+                node.register_resolution_vote(&d0_v3_row, rv.clone(), &bauth)
+                    .unwrap();
+            }
+        }
+        // D=3 resolves V2's direct InvalidEnvelopeMac complaint via DealerResolution(3, 2, row_2).
+        let d3_v2_row = nodes[3].generate_complaint_resolution(2).unwrap();
+        for voter in [0usize, 1, 3] {
+            let rv = nodes[voter]
+                .verify_complaint_resolution(&d3_v2_row, &bkeys[voter], &bauth)
+                .unwrap();
+            assert!(rv.valid);
+            for node in &mut nodes {
+                node.register_resolution_vote(&d3_v2_row, rv.clone(), &bauth)
+                    .unwrap();
+            }
+        }
+
+        // Lock Commit on all honest nodes V0, V1, V2!
+        for h in 0..3 {
+            let q = nodes[h].lock_commit_phase().unwrap();
+            assert_eq!(q, vec![0, 1, 2, 3]);
+        }
+        assert!(
+            !nodes[2].received_shares.contains_key(&3),
+            "H-01 setup: V2 has no private received_shares[3], only public_resolved_rows[(3,2)]"
+        );
+
+        // C-05: Byzantine dealer 3 tries to spoof a RecoveryShare claiming holder_id = 0 (honest V0)
+        // with forged row matching V1's cross-point and dealer-forged IC-MAC -> REJECTED because D=3
+        // lacks V0->V1 pairwise channel auth AND cannot overwrite V0's verified recovery share!
+        let honest_rec_v0_for_d3 = nodes[0].generate_recovery_share_signed(3, &bkeys[0]).unwrap();
+        let mut spoofed_rec = honest_rec_v0_for_d3.clone();
+        spoofed_rec.share_y = add_mod(spoofed_rec.share_y, 777);
+        spoofed_rec.row_poly[0] = spoofed_rec.share_y;
+        spoofed_rec.peer_auth_tags = vec![[0u8; 16]; 4];
+        assert!(
+            !nodes[1].receive_recovery_share(&spoofed_rec).unwrap(),
+            "C-05: dealer-spoofed RecoveryShare under honest holder_id must be rejected"
+        );
+        assert!(
+            nodes[1]
+                .receive_recovery_share_verified(&spoofed_rec, &bauth)
+                .is_err(),
+            "C-05: tampered RecoveryShare must fail non-repudiable ValidatorVoteSig check"
+        );
+        // Accept honest V0's signed RecoveryShare, then prove conflicting overwrite is forbidden!
+        assert!(
+            nodes[1]
+                .receive_recovery_share_verified(&honest_rec_v0_for_d3, &bauth)
+                .unwrap()
+        );
+        let mut conflicting_same_holder = honest_rec_v0_for_d3.clone();
+        conflicting_same_holder.share_y = add_mod(conflicting_same_holder.share_y, 1);
+        conflicting_same_holder.row_poly[0] = conflicting_same_holder.share_y;
+        assert!(
+            !nodes[1].receive_recovery_share(&conflicting_same_holder).unwrap(),
+            "C-05: conflicting RecoveryShare must NEVER overwrite already-verified share"
+        );
+
+        // H-01: Honest V0, V1, V2 exchange RecoveryShares for all dealers (D=3 aborts Reveal!).
+        // Even V2 (whose Commit envelope from D=3 failed and was publicly resolved!) MUST accept
+        // honest V0 and V1's RecoveryShares and finalize the EXACT SAME expected_gamma!
+        for d in 0..4u32 {
+            let recs: Vec<RecoveryShare> = (0..3)
+                .map(|h| nodes[h].generate_recovery_share_signed(d, &bkeys[h]).unwrap())
+                .collect();
+            for h in 0..3 {
+                for r in &recs {
+                    assert!(
+                        nodes[h].receive_recovery_share_verified(r, &bauth).unwrap(),
+                        "H-01: honest V{h} (including publicly resolved V2) must accept signed RecoveryShare from holder {} for dealer {d}",
+                        r.holder_id
+                    );
+                }
+            }
+        }
+        let honest_revs: Vec<SecretReveal> = (0..3)
+            .map(|h| nodes[h].generate_reveal_signed(&bkeys[h]).unwrap())
+            .collect();
+        for h in 0..3 {
+            for rev in &honest_revs {
+                assert!(nodes[h].receive_reveal_verified(rev, &bauth).unwrap());
+            }
+            let out = nodes[h]
+                .finalize_epoch()
+                .expect("H-01: all honest nodes including publicly resolved V2 must finalize!");
+            assert_eq!(out.gamma, expected_gamma);
+            assert_eq!(out.reconstructed_validators, vec![3]);
+        }
     }
 }

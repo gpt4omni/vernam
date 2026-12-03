@@ -25,6 +25,7 @@
 //!   verifying startup health before returning a live hardware+OS [`XorEntropyMixer`] or cleanly
 //!   falling back to [`OsEntropySource`] with diagnostics.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
 use std::fs::File;
@@ -32,9 +33,10 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crate::field::zeroize_slice;
+use crate::ct_hardening::ct_eq_bytes;
+use crate::field::{ct_eq_16, zeroize_slice};
 use crate::qkd::{EntropySource, OsEntropySource, QkdError, QkdKeyProvider, QkdLinkStatus};
 
 pub use vernam_primitives::randomness::{
@@ -250,7 +252,10 @@ pub struct HealthCheckReport {
 /// across chunk boundaries, combined with per-chunk monobit z-score, Wald-Wolfowitz bit-runs,
 /// and distinct-byte alphabet checks. Once any test detects a hardware RNG fault, the monitor
 /// latches into a faulted state and rejects all future chunks until explicitly [`Self::reset`].
-#[derive(Debug, Clone)]
+///
+/// Implements redacted [`fmt::Debug`] and volatile zeroization on [`Drop`] so raw stream anchor
+/// bytes (`last_byte`, `apt_anchor`) are never logged or left in freed memory (L-03).
+#[derive(Clone)]
 pub struct ContinuousHealthMonitor {
     config: HealthMonitorConfig,
     last_byte: Option<u8>,
@@ -261,6 +266,35 @@ pub struct ContinuousHealthMonitor {
     total_bytes_checked: u64,
     total_chunks_checked: u64,
     last_fault: Option<HwEntropyError>,
+}
+
+impl fmt::Debug for ContinuousHealthMonitor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ContinuousHealthMonitor")
+            .field("config", &self.config)
+            .field("last_byte", &self.last_byte.map(|_| "[REDACTED]"))
+            .field("rct_run_len", &self.rct_run_len)
+            .field("apt_anchor", &self.apt_anchor.map(|_| "[REDACTED]"))
+            .field("apt_seen_in_window", &self.apt_seen_in_window)
+            .field("apt_anchor_count", &self.apt_anchor_count)
+            .field("total_bytes_checked", &self.total_bytes_checked)
+            .field("total_chunks_checked", &self.total_chunks_checked)
+            .field("last_fault", &self.last_fault)
+            .finish()
+    }
+}
+
+impl Drop for ContinuousHealthMonitor {
+    fn drop(&mut self) {
+        if let Some(ref mut b) = self.last_byte {
+            zeroize_slice(std::slice::from_mut(b));
+        }
+        self.last_byte = None;
+        if let Some(ref mut b) = self.apt_anchor {
+            zeroize_slice(std::slice::from_mut(b));
+        }
+        self.apt_anchor = None;
+    }
 }
 
 impl ContinuousHealthMonitor {
@@ -797,6 +831,7 @@ impl<E: EntropySource> EntropySource for FailClosedEntropySource<E> {
             if let Err(err) = self.inner.fill_random(&mut self.staging) {
                 zeroize_slice(&mut self.staging);
                 zeroize_slice(buf);
+                self.monitor.latch_fault(HwEntropyError::Io(err.to_string()));
                 return Err(err);
             }
             if let Err(err) = self.monitor.gate(&mut self.staging) {
@@ -811,6 +846,7 @@ impl<E: EntropySource> EntropySource for FailClosedEntropySource<E> {
 
         if let Err(err) = self.inner.fill_random(buf) {
             zeroize_slice(buf);
+            self.monitor.latch_fault(HwEntropyError::Io(err.to_string()));
             return Err(err);
         }
         // Apply tail-balancing chunk split so no trailing remainder is < MIN_HEALTH_CHUNK_BYTES
@@ -1548,11 +1584,7 @@ pub fn unwrap_etsi014_transport_frame(
     let mut nonce = [0u8; 16];
     nonce.copy_from_slice(&frame[4..20]);
     if let Some(exp) = expected_nonce {
-        let mut diff = 0u8;
-        for i in 0..16 {
-            diff |= nonce[i] ^ exp[i];
-        }
-        if diff != 0 {
+        if !ct_eq_16(&nonce, exp) {
             return Err(HwEntropyError::InvalidResponse(
                 "ETSI 014 authenticated transport response nonce mismatch".into(),
             ));
@@ -1574,14 +1606,12 @@ pub fn unwrap_etsi014_transport_frame(
     mac_in.push(dir);
     mac_in.extend_from_slice(&(ct.len() as u64).to_be_bytes());
     mac_in.extend_from_slice(ct);
-    let expected_mac = crate::keccak::sha3_256(&mac_in);
+    let mut expected_mac = crate::keccak::sha3_256(&mac_in);
     zeroize_slice(&mut mac_in);
 
-    let mut mac_diff = 0u8;
-    for i in 0..32 {
-        mac_diff |= recv_mac[i] ^ expected_mac[i];
-    }
-    if mac_diff != 0 {
+    let mac_ok = ct_eq_bytes(recv_mac, &expected_mac);
+    zeroize_slice(&mut expected_mac);
+    if !mac_ok {
         return Err(HwEntropyError::InvalidResponse(
             "ETSI 014 authenticated transport MAC verification failed".into(),
         ));
@@ -1816,15 +1846,26 @@ impl Drop for Etsi014Key {
     }
 }
 
+/// Cross-request consumed ETSI 014 key history guarding against two-time-pad reuse (H-03).
+#[derive(Default)]
+struct ConsumedKeyHistory {
+    enc_ids: BTreeMap<String, [u8; 32]>,
+    enc_digests: BTreeSet<[u8; 32]>,
+    dec_ids: BTreeSet<String>,
+    dec_digests: BTreeSet<[u8; 32]>,
+}
+
 /// Zero-dependency HTTP/1.1 TCP client for **ETSI GS QKD 014** KME servers.
 ///
 /// Every key retrieved via [`Self::request_enc_keys`] or [`Self::request_dec_keys`] is strictly
-/// RFC 4648 Base64-decoded, length-validated, and gated through a continuous NIST SP 800-90B
-/// [`ContinuousHealthMonitor`] before release. Raw HTTP wire buffers and intermediate JSON
-/// strings containing Base64 key material are volatile-zeroized before returning.
+/// RFC 4648 Base64-decoded, length-validated, deduplicated across all requests (H-03), and gated
+/// through a continuous NIST SP 800-90B [`ContinuousHealthMonitor`] before release. Raw HTTP wire
+/// buffers and intermediate JSON strings containing Base64 key material are volatile-zeroized
+/// before returning.
 pub struct Etsi014QkdClient {
     config: Etsi014Config,
     monitor: Mutex<ContinuousHealthMonitor>,
+    consumed_keys: Mutex<ConsumedKeyHistory>,
     total_delivered_bytes: Mutex<u64>,
 }
 
@@ -1856,6 +1897,7 @@ impl Etsi014QkdClient {
         Ok(Self {
             config,
             monitor: Mutex::new(monitor),
+            consumed_keys: Mutex::new(ConsumedKeyHistory::default()),
             total_delivered_bytes: Mutex::new(0),
         })
     }
@@ -1943,7 +1985,7 @@ impl Etsi014QkdClient {
         let expected_bytes = size_bits / 8;
         let path = format!("/api/v1/keys/{slave_sae_id}/enc_keys?number={number}&size={size_bits}");
         let mut body = self.http_request("GET", &path, None)?;
-        let res = self.decode_and_gate_keys(&body, Some(number), Some(expected_bytes), None);
+        let res = self.decode_and_gate_keys(&body, Some(number), Some(expected_bytes), None, false);
         zeroize_slice(&mut body);
         if let Ok(ref keys) = res {
             let delivered: u64 = keys.iter().map(|k| k.len() as u64).sum();
@@ -2004,7 +2046,7 @@ impl Etsi014QkdClient {
 
         let path = format!("/api/v1/keys/{master_sae_id}/dec_keys");
         let mut body = self.http_request("POST", &path, Some(req_json.as_bytes()))?;
-        let res = self.decode_and_gate_keys(&body, Some(key_ids.len()), None, Some(key_ids));
+        let res = self.decode_and_gate_keys(&body, Some(key_ids.len()), None, Some(key_ids), true);
         zeroize_slice(&mut body);
         if let Ok(ref keys) = res {
             let delivered: u64 = keys.iter().map(|k| k.len() as u64).sum();
@@ -2021,6 +2063,7 @@ impl Etsi014QkdClient {
         expected_count: Option<usize>,
         expected_len_bytes: Option<usize>,
         expected_ids: Option<&[&str]>,
+        is_dec_request: bool,
     ) -> Result<Vec<Etsi014Key>, HwEntropyError> {
         let text = std::str::from_utf8(body).map_err(|_| {
             HwEntropyError::InvalidResponse("key response is not valid UTF-8".into())
@@ -2049,10 +2092,15 @@ impl Etsi014QkdClient {
         if let Some(fault) = monitor.last_fault().cloned() {
             return Err(fault);
         }
+        let mut history = self
+            .consumed_keys
+            .lock()
+            .map_err(|_| HwEntropyError::Io("consumed QKD key history mutex poisoned".into()))?;
 
         let mut out = Vec::with_capacity(keys_arr.len());
-        let mut seen_ids = std::collections::BTreeSet::new();
-        let mut seen_key_digests = std::collections::BTreeSet::new();
+        let mut batch_ids = BTreeSet::new();
+        let mut batch_digests = BTreeSet::new();
+        let mut staged_records: Vec<(String, [u8; 32])> = Vec::with_capacity(keys_arr.len());
         for entry in keys_arr {
             let key_id = entry
                 .get("key_ID")
@@ -2062,10 +2110,26 @@ impl Etsi014QkdClient {
                 })?;
             validate_etsi_identifier("key_ID", key_id)?;
 
-            if !seen_ids.insert(key_id.to_string()) {
-                return Err(HwEntropyError::InvalidResponse(format!(
+            if !batch_ids.insert(key_id.to_string()) {
+                let err = HwEntropyError::InvalidResponse(format!(
                     "KME returned duplicate key_ID '{key_id}' in batch"
-                )));
+                ));
+                monitor.latch_fault(err.clone());
+                return Err(err);
+            }
+
+            // H-03: Enforce persistent cross-request key_ID deduplication to defeat two-time-pad reuse.
+            let id_reused = if is_dec_request {
+                history.dec_ids.contains(key_id)
+            } else {
+                history.enc_ids.contains_key(key_id) || history.dec_ids.contains(key_id)
+            };
+            if id_reused {
+                let err = HwEntropyError::InvalidResponse(format!(
+                    "KME replayed previously consumed key_ID '{key_id}' across requests (H-03)"
+                ));
+                monitor.latch_fault(err.clone());
+                return Err(err);
             }
 
             if let Some(ids) = expected_ids {
@@ -2101,11 +2165,37 @@ impl Etsi014QkdClient {
             }
 
             let key_digest = crate::keccak::sha3_256(&key_bytes);
-            if !seen_key_digests.insert(key_digest) {
+            if !batch_digests.insert(key_digest) {
                 zeroize_slice(&mut key_bytes);
-                return Err(HwEntropyError::InvalidResponse(format!(
+                let err = HwEntropyError::InvalidResponse(format!(
                     "KME returned duplicate key material in batch for key_ID '{key_id}'"
-                )));
+                ));
+                monitor.latch_fault(err.clone());
+                return Err(err);
+            }
+
+            // H-03: Enforce persistent cross-request key-material digest deduplication.
+            let digest_reused = if is_dec_request {
+                if history.dec_digests.contains(&key_digest) {
+                    true
+                } else if history.enc_digests.contains(&key_digest) {
+                    // Only allow matching digest if this client previously retrieved the exact
+                    // same key_ID via enc_keys (same-client loopback Master+Slave test).
+                    history.enc_ids.get(key_id) != Some(&key_digest)
+                } else {
+                    false
+                }
+            } else {
+                history.enc_digests.contains(&key_digest)
+                    || history.dec_digests.contains(&key_digest)
+            };
+            if digest_reused {
+                zeroize_slice(&mut key_bytes);
+                let err = HwEntropyError::InvalidResponse(format!(
+                    "KME replayed previously consumed key material across requests for key_ID '{key_id}' (H-03)"
+                ));
+                monitor.latch_fault(err.clone());
+                return Err(err);
             }
 
             // Gate EVERY decoded key through the continuous NIST SP 800-90B monitor.
@@ -2113,10 +2203,21 @@ impl Etsi014QkdClient {
             // entries in `out` are wiped automatically when `out` drops on early return.
             monitor.gate(&mut key_bytes)?;
 
+            staged_records.push((key_id.to_string(), key_digest));
             out.push(Etsi014Key {
                 key_id: key_id.to_string(),
                 key_bytes,
             });
+        }
+
+        for (id, digest) in staged_records {
+            if is_dec_request {
+                history.dec_ids.insert(id);
+                history.dec_digests.insert(digest);
+            } else {
+                history.enc_ids.insert(id, digest);
+                history.enc_digests.insert(digest);
+            }
         }
 
         Ok(out)
@@ -2223,16 +2324,31 @@ impl Etsi014QkdClient {
         }
         stream.flush().map_err(HwEntropyError::from)?;
 
-        // Read response under strict byte ceiling to defeat memory-exhaustion KME attacks.
+        // Read response under strict byte ceiling AND total wall-clock read deadline to defeat
+        // both memory-exhaustion and Slowloris 1-byte trickle KME attacks (M-04).
         let limit = self.config.max_response_bytes;
         let wire_limit = if self.config.authenticated_transport_key.is_some() {
             limit.saturating_add(56)
         } else {
             limit
         };
+        let read_deadline = Instant::now() + self.config.read_timeout;
         let mut raw = Vec::with_capacity(wire_limit.min(4096));
         let mut scratch = [0u8; 4096];
         loop {
+            let remaining = read_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                zeroize_slice(&mut scratch);
+                zeroize_slice(&mut raw);
+                return Err(HwEntropyError::Timeout(
+                    "ETSI 014 HTTP response exceeded total wall-clock read deadline (M-04)".into(),
+                ));
+            }
+            if let Err(e) = stream.set_read_timeout(Some(remaining)) {
+                zeroize_slice(&mut scratch);
+                zeroize_slice(&mut raw);
+                return Err(HwEntropyError::from(e));
+            }
             match stream.read(&mut scratch) {
                 Ok(0) => break,
                 Ok(n) => {
@@ -2475,9 +2591,17 @@ impl QkdKeyProvider for Etsi014QkdClient {
             peer_id
         };
         // M-09: Chunk large requests into <= 16 KiB KME calls so requests > 48 KiB never fail
-        // with ResponseTooLarge!
+        // with ResponseTooLarge. Guard `out` so any `?` early return volatile-zeroizes all
+        // previously accumulated live QKD key bytes (M-03).
+        struct OutZeroizeGuard(Vec<u8>);
+        impl Drop for OutZeroizeGuard {
+            fn drop(&mut self) {
+                zeroize_slice(&mut self.0);
+                self.0.clear();
+            }
+        }
         const MAX_ETSI_CHUNK_BYTES: usize = 16_384;
-        let mut out = Vec::with_capacity(num_bytes);
+        let mut out = OutZeroizeGuard(Vec::with_capacity(num_bytes));
         let mut remaining = num_bytes;
         while remaining > 0 {
             let take = remaining.min(MAX_ETSI_CHUNK_BYTES);
@@ -2494,16 +2618,15 @@ impl QkdKeyProvider for Etsi014QkdClient {
             let mut full = key.take_bytes();
             if full.len() < take {
                 zeroize_slice(&mut full);
-                zeroize_slice(&mut out);
                 return Err(QkdError::EntropyFailure(
                     "KME returned fewer key bytes than requested".into(),
                 ));
             }
-            out.extend_from_slice(&full[..take]);
+            out.0.extend_from_slice(&full[..take]);
             zeroize_slice(&mut full);
             remaining -= take;
         }
-        Ok(out)
+        Ok(std::mem::take(&mut out.0))
     }
 
     fn status(&self, peer_id: &str) -> QkdLinkStatus {
@@ -3599,11 +3722,103 @@ mod tests {
         let bad_client = Etsi014QkdClient {
             config: unauth_cfg,
             monitor: Mutex::new(ContinuousHealthMonitor::new()),
+            consumed_keys: Mutex::new(ConsumedKeyHistory::default()),
             total_delivered_bytes: Mutex::new(0),
         };
         let err = bad_client
             .get_status()
             .expect_err("non-loopback without key must fail");
         assert!(matches!(err, HwEntropyError::InvalidResponse(_)));
+    }
+
+    #[test]
+    fn test_r9_h03_m04_m05_l03_qkd_replay_slowloris_and_monitor_hardening() {
+        // L-03: ContinuousHealthMonitor redacts last_byte and apt_anchor in Debug.
+        let mut mon = ContinuousHealthMonitor::new();
+        let mut sample = [0u8; 64];
+        OsEntropySource.fill_random(&mut sample).unwrap();
+        mon.gate(&mut sample).unwrap();
+        let dbg = format!("{mon:?}");
+        assert!(dbg.contains("[REDACTED]"));
+
+        // M-05: FailClosedEntropySource latches fault on inner Err.
+        struct FailingSource;
+        impl EntropySource for FailingSource {
+            fn fill_random(&mut self, _buf: &mut [u8]) -> Result<(), QkdError> {
+                Err(QkdError::EntropyFailure("hardware disconnect".into()))
+            }
+        }
+        let mut fc = FailClosedEntropySource::new(FailingSource);
+        assert!(fc.is_healthy());
+        let mut small = [0xAAu8; 16];
+        assert!(fc.fill_random(&mut small).is_err());
+        assert_eq!(small, [0u8; 16]);
+        assert!(!fc.is_healthy(), "M-05: inner error must latch monitor fault");
+
+        // H-03: Cross-request QKD key_ID / digest replay MUST fail closed and latch fault.
+        let mut fixed_key = [0u8; 32];
+        OsEntropySource.fill_random(&mut fixed_key).unwrap();
+        let fixed_b64 = encode_base64(&fixed_key);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let b64_clone = fixed_b64.clone();
+        let server = thread::spawn(move || {
+            for req_idx in 0..2usize {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut req_buf = [0u8; 1024];
+                let _ = s.read(&mut req_buf);
+                // First call returns key-1 with fixed_b64; second call replays same key material
+                // under a fresh key_ID key-2!
+                let body = format!(
+                    "{{\"keys\":[{{\"key_ID\":\"key-{}\",\"key\":\"{}\"}}]}}",
+                    req_idx + 1,
+                    b64_clone
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+            }
+        });
+        let client = Etsi014QkdClient::new(&addr, "slave-sae-01", "master-sae-01").unwrap();
+        let k1 = client.request_enc_key_with_id(256).expect("first key ok");
+        assert_eq!(k1.key_id(), "key-1");
+        let err = client
+            .request_enc_key_with_id(256)
+            .expect_err("H-03: cross-request key material replay must be rejected");
+        assert!(matches!(err, HwEntropyError::InvalidResponse(_)));
+        assert!(!client.is_healthy(), "H-03: replay must latch health fault");
+        server.join().unwrap();
+
+        // M-04: Slowloris 1-byte trickle exceeding total wall-clock read deadline must abort.
+        let slow_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let slow_addr = slow_listener.local_addr().unwrap().to_string();
+        let slow_server = thread::spawn(move || {
+            let (mut s, _) = slow_listener.accept().unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = s.read(&mut req_buf);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
+            let _ = s.flush();
+            for _ in 0..20 {
+                thread::sleep(Duration::from_millis(25));
+                if s.write_all(b"{").is_err() {
+                    break;
+                }
+                let _ = s.flush();
+            }
+        });
+        let mut slow_cfg = Etsi014Config::new(&slow_addr, "slave-sae-01", "master-sae-01");
+        slow_cfg.read_timeout = Duration::from_millis(80);
+        let slow_client = Etsi014QkdClient::with_config(slow_cfg).unwrap();
+        let t0 = Instant::now();
+        let slow_err = slow_client
+            .get_status()
+            .expect_err("M-04: Slowloris trickle must abort on total read deadline");
+        assert!(matches!(slow_err, HwEntropyError::Timeout(_)));
+        assert!(t0.elapsed() < Duration::from_millis(500));
+        let _ = slow_server.join();
     }
 }

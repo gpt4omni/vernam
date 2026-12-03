@@ -12,7 +12,7 @@
 //! - **Guaranteed Halting & Zero Panics**: Strict bounded fuel (`<= 65,536`), 64 registers,
 //!   forward-only deterministic ISA, zero unbounded loops, zero panics on adversarial bytecode.
 //! - **Strict Supply Conservation**: Programs can ONLY disburse from their object's pre-funded
-//!   `escrowed_vern` — programs can NEVER mint VRNM.
+//!   `escrowed_vern`: programs can NEVER mint VRNM.
 //! - **All-or-Nothing Atomic `AgiIntentBundle`**: Multi-leg composable intents with slippage/MEV
 //!   guards roll back 100% of state mutations if ANY leg fails.
 //! - **Sui-Beating `Owned` vs `Shared` Routing (`#30`)**: `BundleRoutingClass` statically routes
@@ -59,6 +59,10 @@ pub const MAX_IDENTIFIER_BYTES: usize = 256;
 
 /// Maximum legs permitted in a single [`AgiIntentBundle`] (M-10).
 pub const MAX_BUNDLE_LEGS: usize = 64;
+
+/// Fuel cost metered per principal WOTS+ signature verified in [`AgiRuntime::execute_intent_bundle`]
+/// (H-22: prevents zero-fuel WOTS+ verification CPU DoS).
+pub const PRINCIPAL_SIG_VERIFY_FUEL: u32 = NON_VM_LEG_FUEL;
 
 /// Maximum aggregate fuel permitted across all legs of a single [`AgiIntentBundle`] (M-10).
 pub const MAX_BUNDLE_FUEL: u32 = 131_072;
@@ -917,9 +921,16 @@ impl AgiRuntime {
 
     /// Attach a [`CapabilityLedgerTracker`] enforcing revocation, epoch window, domain bit,
     /// recipient allowlist, and spend caps on every `ObjectOwner::Capability(cert_id)` invocation
-    /// (M-09).
-    pub fn attach_capability_tracker(&mut self, tracker: CapabilityLedgerTracker) {
+    /// (M-09 / L-11: strictly requires `tracker.chain_id() == self.chain_id`).
+    pub fn attach_capability_tracker(
+        &mut self,
+        tracker: CapabilityLedgerTracker,
+    ) -> Result<(), AgiRuntimeError> {
+        if tracker.chain_id() != self.chain_id {
+            return Err(AgiRuntimeError::UnauthorizedOwner);
+        }
         self.capability_tracker = Some(tracker);
+        Ok(())
     }
 
     pub fn capability_tracker(&self) -> Option<&CapabilityLedgerTracker> {
@@ -1327,40 +1338,48 @@ impl AgiRuntime {
         let mut regs: Vec<AuthValue> = (0..AGI_VM_NUM_REGS).map(|_| zero_auth.clone()).collect();
         let mut fields: Vec<AuthValue> = secret_fields.to_vec();
         let mut fuel_used = 0u32;
-        let mut sid = session_id;
+        // M-25: Derive every SPDZ sub-session ID via collision-free `derive_sub_session_id`
+        // rather than additive `sid.wrapping_add(4|8)` to eliminate cross-session collisions!
+        let mut sid_step: u32 = 0;
+        let next_sid = |step: &mut u32, sub_idx: u32| -> u64 {
+            let s = crate::spdz_mpc::derive_sub_session_id(session_id, b"AGISPDZ1", *step, sub_idx);
+            *step = step.wrapping_add(1);
+            s
+        };
         let mut pending_zero_checks: Vec<AuthValue> = Vec::new();
 
         // C-12: Zero-leak blinded SPDZ MAC verification on ALL incoming `secret_fields` and
         // `secret_inputs` BEFORE execution so linear-only circuits and Select branch MAC
         // cancellation can NEVER smuggle forged shares!
-        let verify_wires_blinded = |sid: &mut u64, wires: &[AuthValue]| -> Result<(), AgiRuntimeError> {
-            if wires.is_empty() {
-                return Ok(());
-            }
-            let mut masked = Vec::with_capacity(wires.len());
-            for w in wires {
-                let mut r_mask = crate::field::random_field_elem();
-                let r_auth = engine.deal_secret(r_mask)?;
-                crate::field::zeroize_u128(&mut r_mask);
-                masked.push(w.add(&r_auth)?);
-            }
-            let rands: Vec<u128> = (0..engine.num_parties())
-                .map(|_| crate::field::random_field_elem())
-                .collect();
-            let gamma = crate::ct_hardening::ct_nonzero_or_one(
-                engine.joint_coin_flip(*sid, &rands, commit_scheme)?,
-            );
-            *sid = sid.wrapping_add(4);
-            let masked_refs: Vec<&AuthValue> = masked.iter().collect();
-            engine.open_batch_and_mac_check(*sid, &masked_refs, gamma, commit_scheme)?;
-            *sid = sid.wrapping_add(8);
-            Ok(())
-        };
+        let verify_wires_blinded =
+            |step: &mut u32, wires: &[AuthValue]| -> Result<(), AgiRuntimeError> {
+                if wires.is_empty() {
+                    return Ok(());
+                }
+                let mut masked = Vec::with_capacity(wires.len());
+                for w in wires {
+                    let mut r_mask = crate::field::random_field_elem();
+                    let r_auth = engine.deal_secret(r_mask)?;
+                    crate::field::zeroize_u128(&mut r_mask);
+                    masked.push(w.add(&r_auth)?);
+                }
+                let rands: Vec<u128> = (0..engine.num_parties())
+                    .map(|_| crate::field::random_field_elem())
+                    .collect();
+                let coin_sid = next_sid(step, 1);
+                let gamma = crate::ct_hardening::ct_nonzero_or_one(
+                    engine.joint_coin_flip(coin_sid, &rands, commit_scheme)?,
+                );
+                let open_sid = next_sid(step, 2);
+                let masked_refs: Vec<&AuthValue> = masked.iter().collect();
+                engine.open_batch_and_mac_check(open_sid, &masked_refs, gamma, commit_scheme)?;
+                Ok(())
+            };
 
         let mut entry_wires = Vec::with_capacity(secret_fields.len() + secret_inputs.len());
         entry_wires.extend(secret_fields.iter().cloned());
         entry_wires.extend(secret_inputs.iter().cloned());
-        verify_wires_blinded(&mut sid, &entry_wires)?;
+        verify_wires_blinded(&mut sid_step, &entry_wires)?;
 
         for op in &program.code {
             fuel_used = fuel_used.saturating_add(op.fuel_cost());
@@ -1399,9 +1418,9 @@ impl AgiRuntime {
                 }
                 AgiOp::Mul { dst, a, b } => {
                     let triple = beaver_triples.pop().unwrap();
+                    let op_sid = next_sid(&mut sid_step, 3);
                     regs[dst as usize] =
-                        engine.mul_auth(sid, &regs[a as usize], &regs[b as usize], triple, commit_scheme)?;
-                    sid = sid.wrapping_add(4);
+                        engine.mul_auth(op_sid, &regs[a as usize], &regs[b as usize], triple, commit_scheme)?;
                 }
                 AgiOp::AddConst { dst, a, c } => {
                     regs[dst as usize] = regs[a as usize].add_const(c, engine.party_keys())?;
@@ -1419,22 +1438,22 @@ impl AgiRuntime {
                     // instead of opening individually (prevents leaking which `Select` failed!).
                     let cond_minus_1 = regs[cond as usize].sub_const(1, engine.party_keys())?;
                     let bool_triple = beaver_triples.pop().unwrap();
+                    let bool_sid = next_sid(&mut sid_step, 4);
                     let bool_err = engine.mul_auth(
-                        sid,
+                        bool_sid,
                         &regs[cond as usize],
                         &cond_minus_1,
                         bool_triple,
                         commit_scheme,
                     )?;
-                    sid = sid.wrapping_add(4);
                     pending_zero_checks.push(bool_err);
 
                     // Oblivious SPDZ mux: `[dst] = [if_zero] + [cond] * ([if_nonzero] - [if_zero])`.
                     let diff = regs[if_nonzero as usize].sub(&regs[if_zero as usize])?;
                     let mux_triple = beaver_triples.pop().unwrap();
+                    let mux_sid = next_sid(&mut sid_step, 5);
                     let masked =
-                        engine.mul_auth(sid, &regs[cond as usize], &diff, mux_triple, commit_scheme)?;
-                    sid = sid.wrapping_add(4);
+                        engine.mul_auth(mux_sid, &regs[cond as usize], &diff, mux_triple, commit_scheme)?;
                     regs[dst as usize] = regs[if_zero as usize].add(&masked)?;
                 }
                 AgiOp::AssertZero { reg } => {
@@ -1457,10 +1476,10 @@ impl AgiRuntime {
             let rands: Vec<u128> = (0..engine.num_parties())
                 .map(|_| crate::field::random_field_elem())
                 .collect();
+            let coin_sid = next_sid(&mut sid_step, 6);
             let gamma = crate::ct_hardening::ct_nonzero_or_one(
-                engine.joint_coin_flip(sid, &rands, commit_scheme)?,
+                engine.joint_coin_flip(coin_sid, &rands, commit_scheme)?,
             );
-            sid = sid.wrapping_add(4);
 
             let mut z_acc = zero_auth.clone();
             let mut g_pow = gamma;
@@ -1473,9 +1492,10 @@ impl AgiRuntime {
             let rho = engine.deal_secret(rho_plain)?;
             crate::field::zeroize_u128(&mut rho_plain);
             let rlc_triple = beaver_triples.pop().unwrap();
-            let blinded = engine.mul_auth(sid, &rho, &z_acc, rlc_triple, commit_scheme)?;
-            let opened = engine.open_and_mac_check(sid.wrapping_add(4), &blinded, commit_scheme)?;
-            sid = sid.wrapping_add(8);
+            let rlc_mul_sid = next_sid(&mut sid_step, 7);
+            let blinded = engine.mul_auth(rlc_mul_sid, &rho, &z_acc, rlc_triple, commit_scheme)?;
+            let rlc_open_sid = next_sid(&mut sid_step, 8);
+            let opened = engine.open_and_mac_check(rlc_open_sid, &blinded, commit_scheme)?;
             if !ct_eq_u128(opened, 0) {
                 return Err(AgiRuntimeError::ConfidentialAssertionFailed);
             }
@@ -1488,7 +1508,7 @@ impl AgiRuntime {
         let mut exit_wires = Vec::with_capacity(fields.len() + 1);
         exit_wires.extend(fields.iter().cloned());
         exit_wires.push(output_reg0.clone());
-        verify_wires_blinded(&mut sid, &exit_wires)?;
+        verify_wires_blinded(&mut sid_step, &exit_wires)?;
 
         Ok(ConfidentialExecReceipt {
             fuel_used,
@@ -1565,39 +1585,36 @@ impl AgiRuntime {
             return Err(AgiRuntimeError::BundleReplayDetected(bundle.bundle_id));
         }
 
-        // C-16: Verify all principal WOTS+ signatures over `bundle_digest` and stage leaf burns.
-        let mut authenticated_principals: BTreeSet<[u8; 32]> = BTreeSet::new();
-        let mut staged_principal_leaves: BTreeSet<([u8; 32], u32)> = BTreeSet::new();
-        for ps in &auth.principal_sigs {
-            let leaf_key = (ps.pubkey.root, ps.sig.leaf_index);
-            if self.spent_principal_leaves.contains(&leaf_key)
-                || !staged_principal_leaves.insert(leaf_key)
-            {
-                return Err(AgiRuntimeError::UnauthorizedOwner);
+        // H-22: Strictly cap `principal_sigs` and `capability_spends` BEFORE any WOTS+ Merkle
+        // verification, reject duplicate `pubkey.root` and unreferenced principals, and meter
+        // verification fuel per signature inside the loop!
+        if auth.principal_sigs.len() > MAX_BUNDLE_LEGS
+            || auth.capability_spends.len() > MAX_BUNDLE_LEGS
+        {
+            return Err(AgiRuntimeError::TooManyBundleLegs {
+                count: auth.principal_sigs.len().max(auth.capability_spends.len()),
+                max: MAX_BUNDLE_LEGS,
+            });
+        }
+        let mut referenced_principals: BTreeSet<[u8; 32]> = BTreeSet::new();
+        for leg in &bundle.legs {
+            match leg {
+                IntentLeg::Transfer { from, .. } => {
+                    referenced_principals.insert(*from);
+                }
+                IntentLeg::CreateObject { creator, .. }
+                | IntentLeg::CreateProgramBoundObject { creator, .. } => {
+                    referenced_principals.insert(*creator);
+                }
+                IntentLeg::InvokeProgram { caller, .. }
+                | IntentLeg::ReclaimCapabilityEscrow { caller, .. } => {
+                    referenced_principals.insert(*caller);
+                }
+                IntentLeg::AssertMinBalance { .. } => {}
             }
-            verify_ots_signature(
-                &ps.pubkey,
-                TxDomain::Express,
-                self.chain_id,
-                &bundle_digest,
-                &ps.sig,
-            )
-            .map_err(|_| AgiRuntimeError::UnauthorizedOwner)?;
-            authenticated_principals.insert(ps.pubkey.root);
         }
 
-        let routing_class = self.classify_bundle_routing(bundle);
-
-        // M-09: Sparse transactional write overlay (touches ONLY modified balances, objects, and
-        // staged capability tracker; NEVER deep-clones `schemas`, `programs`, or untouched state!).
-        let mut overlay_balances: BTreeMap<[u8; 32], u64> = BTreeMap::new();
-        let mut overlay_objects: BTreeMap<u64, AgiObject> = BTreeMap::new();
-        let mut staged_cap_tracker = self.capability_tracker.clone();
-        let mut cap_spend_cursor: usize = 0;
-        // M-08: Cumulative per-cert outflow aggregated across all `InvokeProgram` legs in this bundle.
-        let mut bundle_cap_outflows: BTreeMap<[u8; 32], u64> = BTreeMap::new();
         let mut total_fuel_used = 0u32;
-
         let charge_fuel = |acc: &mut u32, delta: u32| -> Result<(), AgiRuntimeError> {
             let next = acc
                 .checked_add(delta)
@@ -1612,6 +1629,45 @@ impl AgiRuntime {
             *acc = next;
             Ok(())
         };
+
+        // C-16 / H-22: Verify all principal WOTS+ signatures over `bundle_digest` with strict
+        // fuel metering, duplicate-principal rejection, and referenced-principal filtering.
+        let mut authenticated_principals: BTreeSet<[u8; 32]> = BTreeSet::new();
+        let mut staged_principal_leaves: BTreeSet<([u8; 32], u32)> = BTreeSet::new();
+        for ps in &auth.principal_sigs {
+            if !referenced_principals.contains(&ps.pubkey.root) {
+                return Err(AgiRuntimeError::UnauthorizedOwner);
+            }
+            if !authenticated_principals.insert(ps.pubkey.root) {
+                return Err(AgiRuntimeError::UnauthorizedOwner);
+            }
+            charge_fuel(&mut total_fuel_used, PRINCIPAL_SIG_VERIFY_FUEL)?;
+            let leaf_key = (ps.pubkey.root, ps.sig.leaf_index);
+            if self.spent_principal_leaves.contains(&leaf_key)
+                || !staged_principal_leaves.insert(leaf_key)
+            {
+                return Err(AgiRuntimeError::UnauthorizedOwner);
+            }
+            verify_ots_signature(
+                &ps.pubkey,
+                TxDomain::Express,
+                self.chain_id,
+                &bundle_digest,
+                &ps.sig,
+            )
+            .map_err(|_| AgiRuntimeError::UnauthorizedOwner)?;
+        }
+
+        let routing_class = self.classify_bundle_routing(bundle);
+
+        // M-09: Sparse transactional write overlay (touches ONLY modified balances, objects, and
+        // staged capability tracker; NEVER deep-clones `schemas`, `programs`, or untouched state!).
+        let mut overlay_balances: BTreeMap<[u8; 32], u64> = BTreeMap::new();
+        let mut overlay_objects: BTreeMap<u64, AgiObject> = BTreeMap::new();
+        let mut staged_cap_tracker = self.capability_tracker.clone();
+        let mut cap_spend_cursor: usize = 0;
+        // M-08: Cumulative per-cert outflow aggregated across all `InvokeProgram` legs in this bundle.
+        let mut bundle_cap_outflows: BTreeMap<[u8; 32], u64> = BTreeMap::new();
 
         for leg in &bundle.legs {
             match leg {
@@ -1969,12 +2025,15 @@ impl AgiRuntime {
                         ObjectOwner::Capability(cid) => cid,
                         _ => return Err(AgiRuntimeError::UnauthorizedOwner),
                     };
-                    // H-17 / C-16: Strictly require an attached capability tracker and verify
-                    // `caller == cert.owner_pubkey.root` + verified WOTS+ signature so ONLY the
-                    // delegating root owner can reclaim remaining escrowed vern!
+                    // H-17 / C-16 / L-11: Strictly require an attached capability tracker on the
+                    // SAME chain_id and verify `caller == cert.owner_pubkey.root` + verified WOTS+
+                    // signature so ONLY the delegating root owner can reclaim remaining escrowed vern!
                     let tracker = staged_cap_tracker
                         .as_ref()
                         .ok_or(AgiRuntimeError::UnauthorizedOwner)?;
+                    if tracker.chain_id() != self.chain_id {
+                        return Err(AgiRuntimeError::UnauthorizedOwner);
+                    }
                     let cert = tracker
                         .cert(&cert_id)
                         .ok_or(AgiRuntimeError::UnauthorizedOwner)?;
@@ -2815,7 +2874,7 @@ mod tests {
         let mut tracker = CapabilityLedgerTracker::new(chain_id);
         tracker.register_cert(cert.clone()).unwrap();
         tracker.register_cert(express_only_cert).unwrap();
-        rt.attach_capability_tracker(tracker);
+        rt.attach_capability_tracker(tracker).unwrap();
 
         // L-09 regression: passing raw `cert_id` as `caller` (instead of `cert.agent_pubkey.root`)
         // MUST be rejected!
@@ -3343,5 +3402,65 @@ mod tests {
                 .unwrap(),
             7
         );
+
+        // R9 H-22 & L-11: Reject wrong-chain capability tracker, cap principal_sigs <= MAX_BUNDLE_LEGS,
+        // reject duplicate pubkey.root and unreferenced principals, and meter verification fuel!
+        let wrong_chain_tracker = CapabilityLedgerTracker::new(rt.chain_id() ^ 1);
+        assert!(matches!(
+            rt.attach_capability_tracker(wrong_chain_tracker),
+            Err(AgiRuntimeError::UnauthorizedOwner)
+        ));
+
+        let alice_seed = OtsSecretSeed::from_master_seed(&[0x41u8; 32]);
+        let alice_tree = OtsMerkleTree::from_seed(&alice_seed, [0x11u8; 32], 4).unwrap();
+        let alice = alice_tree.public_key().root;
+        let bob_seed = OtsSecretSeed::from_master_seed(&[0x42u8; 32]);
+        let bob_tree = OtsMerkleTree::from_seed(&bob_seed, [0x22u8; 32], 4).unwrap();
+        let bob = bob_tree.public_key().root;
+        rt.credit_account(alice, 1_000);
+        let bundle = AgiIntentBundle {
+            bundle_id: 99_001,
+            legs: vec![IntentLeg::Transfer {
+                from: alice,
+                to: bob,
+                amount: 100,
+            }],
+        };
+        let sig_alice_0 =
+            PrincipalBundleSig::sign(&alice_tree, &alice_seed, 0, rt.chain_id(), &bundle).unwrap();
+        let sig_alice_1 =
+            PrincipalBundleSig::sign(&alice_tree, &alice_seed, 1, rt.chain_id(), &bundle).unwrap();
+        let sig_bob_unref =
+            PrincipalBundleSig::sign(&bob_tree, &bob_seed, 0, rt.chain_id(), &bundle).unwrap();
+
+        // Duplicate principal root rejected BEFORE state bloat!
+        let dup_auth = BundleAuth::new()
+            .with_principal_sig(sig_alice_0.clone())
+            .with_principal_sig(sig_alice_1);
+        assert!(matches!(
+            rt.execute_intent_bundle(&bundle, &dup_auth),
+            Err(AgiRuntimeError::UnauthorizedOwner)
+        ));
+        // Unreferenced principal rejected BEFORE signature verification or state bloat!
+        let unref_auth = BundleAuth::new()
+            .with_principal_sig(sig_alice_0.clone())
+            .with_principal_sig(sig_bob_unref);
+        assert!(matches!(
+            rt.execute_intent_bundle(&bundle, &unref_auth),
+            Err(AgiRuntimeError::UnauthorizedOwner)
+        ));
+        // Excess principal_sigs (> MAX_BUNDLE_LEGS) rejected in O(1)!
+        let mut flood_auth = BundleAuth::new();
+        for _ in 0..(MAX_BUNDLE_LEGS + 1) {
+            flood_auth.principal_sigs.push(sig_alice_0.clone());
+        }
+        assert!(matches!(
+            rt.execute_intent_bundle(&bundle, &flood_auth),
+            Err(AgiRuntimeError::TooManyBundleLegs { .. })
+        ));
+        // Clean single referenced principal succeeds and meters PRINCIPAL_SIG_VERIFY_FUEL!
+        let good_auth = BundleAuth::new().with_principal_sig(sig_alice_0);
+        let rcpt = rt.execute_intent_bundle(&bundle, &good_auth).unwrap();
+        assert_eq!(rcpt.total_fuel_used, PRINCIPAL_SIG_VERIFY_FUEL + NON_VM_LEG_FUEL);
     }
 }

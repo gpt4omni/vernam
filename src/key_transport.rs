@@ -138,7 +138,7 @@ fn kt_fold_bytes_field(bytes: &[u8], r: u128) -> u128 {
 // Errors & Transport Tiers
 // ============================================================================
 
-/// Errors returned by Tier 1–4 key transport, relay selection, BSM expansion, courier vaults,
+/// Errors returned by Tier 1-4 key transport, relay selection, BSM expansion, courier vaults,
 /// and `TieredKeyMesh` replenishment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyTransportError {
@@ -716,11 +716,14 @@ impl SplitPadSharePacket {
     }
 
     /// Returns `true` iff every field element carried in this packet (`share_x`, `e2e_mac`,
-    /// `relay_hop_mac`, and all `share_limbs`) is strictly canonical `< PRIME_P` (and `share_x != 0`),
-    /// closing C-07 (`+ PRIME_P` CW-MAC forgery & `e2e_mac` cohort splitting).
+    /// `relay_hop_mac`, and all `share_limbs`) is strictly canonical `< PRIME_P` and
+    /// `1 <= share_x <= total_m`, closing C-07 and M-08 (prevents out-of-range `share_x > u64::MAX`
+    /// from disabling Berlekamp-Welch decoding for the cohort).
     #[inline]
     pub fn has_canonical_fields(&self) -> bool {
-        self.share_x != 0
+        self.total_m > 0
+            && self.share_x != 0
+            && self.share_x <= (self.total_m as u128)
             && self.share_x < PRIME_P
             && u128::from_be_bytes(self.e2e_mac) < PRIME_P
             && u128::from_be_bytes(self.relay_hop_mac) < PRIME_P
@@ -1084,7 +1087,7 @@ fn generate_recovery_subsets(
             points.push((x64, folded));
         }
         if all_u64_x {
-            if let Some(p_coeffs) =
+            if let Some(mut p_coeffs) =
                 crate::vault_recovery::berlekamp_welch_decode(&points, threshold_t, max_errors)
             {
                 let mut inliers = Vec::with_capacity(m);
@@ -1093,10 +1096,14 @@ fn generate_recovery_subsets(
                         inliers.push(idx);
                     }
                 }
+                zeroize_u128_slice(&mut p_coeffs);
                 if inliers.len() >= threshold_t {
                     push_unique(inliers[..threshold_t].to_vec());
                 }
             }
+        }
+        for (_, y) in &mut points {
+            zeroize_u128(y);
         }
     }
 
@@ -1749,13 +1756,14 @@ impl BsmStreamExpander {
     }
 
     /// Initialize a streaming BSM expander from shared `(K_1, K_2)` and epoch block count
-    /// (`>= MIN_BSM_BLOCKS_PER_EPOCH = 64`, closing H-21).
+    /// (`>= MIN_BSM_BLOCKS_PER_EPOCH = 64`, closing H-21 and L-04).
     pub fn new(
-        sampler_seed_k1: [u8; BSM_SAMPLER_SEED_BYTES],
+        mut sampler_seed_k1: [u8; BSM_SAMPLER_SEED_BYTES],
         mut toeplitz_seed_k2: [u8; BSM_TOEPLITZ_SEED_BYTES],
         blocks_per_epoch: usize,
     ) -> Result<Self, KeyTransportError> {
         if blocks_per_epoch < MIN_BSM_BLOCKS_PER_EPOCH {
+            zeroize_slice(&mut sampler_seed_k1);
             zeroize_slice(&mut toeplitz_seed_k2);
             return Err(KeyTransportError::InvalidParameter(format!(
                 "blocks_per_epoch must be >= {MIN_BSM_BLOCKS_PER_EPOCH}, got {blocks_per_epoch}"
@@ -2133,6 +2141,50 @@ fn compute_courier_vault_mac(
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SplitCourierVault;
 
+/// Sealed provenance-verified offline courier vault produced exclusively by
+/// [`SplitCourierVault::merge_verified`] (M-07).
+///
+/// External callers cannot fabricate a `VerifiedCourierVault` from raw [`PadPage`]s, closing
+/// the `Tier4OfflineCourier` provenance bypass while preserving redacted `Debug` and zeroization.
+pub struct VerifiedCourierVault {
+    pages: Vec<PadPage>,
+}
+
+impl VerifiedCourierVault {
+    /// Borrow the verified [`PadPage`]s reconstructed from the `k`-of-`k` courier split.
+    #[inline]
+    pub fn pages(&self) -> &[PadPage] {
+        &self.pages
+    }
+
+    /// Number of verified [`PadPage`]s in this vault.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.pages.len()
+    }
+
+    /// Returns `true` if the vault contains zero pages.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.pages.is_empty()
+    }
+
+    /// Consume this sealed vault and take ownership of the underlying [`PadPage`] vector.
+    #[inline]
+    pub fn into_pages(self) -> Vec<PadPage> {
+        self.pages
+    }
+}
+
+impl fmt::Debug for VerifiedCourierVault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VerifiedCourierVault")
+            .field("num_pages", &self.pages.len())
+            .field("pages", &"[REDACTED]")
+            .finish()
+    }
+}
+
 impl SplitCourierVault {
     /// Generate `num_couriers >= 2` offline XOR share vaults (`V = V_1 ^ ... ^ V_k`) encoding
     /// `num_pages` standard `FRAME_BYTES` (256 B) `PadPage`s plus a one-time CW-MAC manifest.
@@ -2226,12 +2278,12 @@ impl SplitCourierVault {
     }
 
     /// Merge ALL `k` courier XOR shares and verify the one-time Carter-Wegman manifest MAC in
-    /// constant time, consuming `manifest_key` by value (zeroized on Drop) before reconstructing
-    /// the exact [`PadPage`] batch.
+    /// constant time, consuming `manifest_key` by value (zeroized on Drop) before returning a
+    /// sealed [`VerifiedCourierVault`] (M-07, L-04).
     pub fn merge_verified(
         shares: &[CourierShareVault],
         manifest_key: CourierManifestKey,
-    ) -> Result<Vec<PadPage>, KeyTransportError> {
+    ) -> Result<VerifiedCourierVault, KeyTransportError> {
         if shares.is_empty() {
             return Err(KeyTransportError::MissingCourierShares {
                 expected: 2,
@@ -2321,7 +2373,8 @@ impl SplitCourierVault {
             return Err(KeyTransportError::VaultManifestMacFailed);
         }
 
-        // Parse verified canonical PadPage records (L-06: zeroize `combined` on every early Err!).
+        // Parse verified canonical PadPage records (L-06 / L-04: zeroize `combined` and `enc_key`
+        // on every early Err!).
         let mut pages = Vec::with_capacity(manifest.num_pages);
         for (i, rec) in combined.chunks_exact(record_bytes).enumerate() {
             let Some(page_id) = manifest.start_page_id.checked_add(i as u64) else {
@@ -2330,26 +2383,31 @@ impl SplitCourierVault {
                     "page_id overflow".into(),
                 ));
             };
-            let enc_key = rec[..manifest.enc_key_bytes].to_vec();
-            let mac_r = u128::from_le_bytes(
+            let mut enc_key = rec[..manifest.enc_key_bytes].to_vec();
+            let mut mac_r = u128::from_le_bytes(
                 rec[manifest.enc_key_bytes..manifest.enc_key_bytes + 16]
                     .try_into()
                     .expect("16-byte mac_r"),
             );
-            let mac_s = u128::from_le_bytes(
+            let mut mac_s = u128::from_le_bytes(
                 rec[manifest.enc_key_bytes + 16..manifest.enc_key_bytes + 32]
                     .try_into()
                     .expect("16-byte mac_s"),
             );
             if mac_r == 0 || mac_r >= PRIME_P || mac_s >= PRIME_P {
+                zeroize_slice(&mut enc_key);
+                zeroize_u128(&mut mac_r);
+                zeroize_u128(&mut mac_s);
                 zeroize_slice(&mut combined);
                 return Err(KeyTransportError::VaultManifestMacFailed);
             }
             pages.push(PadPage::from_raw(page_id, enc_key, mac_r, mac_s));
+            zeroize_u128(&mut mac_r);
+            zeroize_u128(&mut mac_s);
         }
 
         zeroize_slice(&mut combined);
-        Ok(pages)
+        Ok(VerifiedCourierVault { pages })
     }
 }
 
@@ -2401,11 +2459,11 @@ impl TierKeyContribution {
         )
     }
 
-    /// Construct a Tier-4 Offline Courier Vault contribution strictly from verified
-    /// [`SplitCourierVault::merge_verified`] [`PadPage`]s (`M-08`).
-    pub fn from_courier_vault(pages: &[PadPage]) -> Self {
+    /// Construct a Tier-4 Offline Courier Vault contribution strictly from a sealed
+    /// [`VerifiedCourierVault`] produced by [`SplitCourierVault::merge_verified`] (M-07 / M-08).
+    pub fn from_courier_vault(vault: &VerifiedCourierVault) -> Self {
         let mut buf = Vec::new();
-        for p in pages {
+        for p in vault.pages() {
             buf.extend_from_slice(p.enc_key());
         }
         Self::new(KeyTransportTier::Tier4OfflineCourier, buf)
@@ -2635,22 +2693,29 @@ impl TieredKeyMesh {
         let start_page_id = book.next_page_id();
         let mut pages = Vec::with_capacity(num_pages);
         for (i, rec) in composed.chunks_exact(page_stride).enumerate() {
-            let page_id = start_page_id
-                .checked_add(i as u64)
-                .ok_or_else(|| KeyTransportError::InvalidParameter("page_id overflow".into()))?;
-            let enc_key = rec[..enc_key_bytes].to_vec();
-            let raw_r = u128::from_le_bytes(
+            let Some(page_id) = start_page_id.checked_add(i as u64) else {
+                zeroize_slice(&mut composed);
+                return Err(KeyTransportError::InvalidParameter(
+                    "page_id overflow".into(),
+                ));
+            };
+            let mut enc_key = rec[..enc_key_bytes].to_vec();
+            let mut raw_r = u128::from_le_bytes(
                 rec[enc_key_bytes..enc_key_bytes + 16]
                     .try_into()
                     .expect("16-byte mac_r"),
             );
-            let raw_s = u128::from_le_bytes(
+            let mut raw_s = u128::from_le_bytes(
                 rec[enc_key_bytes + 16..enc_key_bytes + 32]
                     .try_into()
                     .expect("16-byte mac_s"),
             );
-            let mac_r = reduce(raw_r);
+            let mut mac_r = reduce(raw_r);
+            zeroize_u128(&mut raw_r);
             if mac_r == 0 {
+                zeroize_slice(&mut enc_key);
+                zeroize_u128(&mut mac_r);
+                zeroize_u128(&mut raw_s);
                 zeroize_slice(&mut composed);
                 return Err(KeyTransportError::EntropyHealthRejected(
                     "composed PadPage produced degenerate zero mac_r == 0".into(),
@@ -2658,6 +2723,8 @@ impl TieredKeyMesh {
             }
             // `PadPage::from_raw` reduces scalars canonically into [0, PRIME_P).
             pages.push(PadPage::from_raw(page_id, enc_key, mac_r, raw_s));
+            zeroize_u128(&mut mac_r);
+            zeroize_u128(&mut raw_s);
         }
         zeroize_slice(&mut composed);
 
@@ -3001,10 +3068,16 @@ mod tests {
             Err(KeyTransportError::InvalidCourierShare(_))
         ));
 
-        // Reconstruct in arbitrary courier arrival order -> exact PadPage batch!
+        // Reconstruct in arbitrary courier arrival order -> exact sealed VerifiedCourierVault!
         let shuffled = vec![shares[2].clone(), shares[0].clone(), shares[1].clone()];
-        let pages_a = SplitCourierVault::merge_verified(&shares, manifest_key).unwrap();
-        let pages_b = SplitCourierVault::merge_verified(&shuffled, make_mk()).unwrap();
+        let vault_a = SplitCourierVault::merge_verified(&shares, manifest_key).unwrap();
+        let vault_b = SplitCourierVault::merge_verified(&shuffled, make_mk()).unwrap();
+        assert!(format!("{vault_a:?}").contains("[REDACTED]"));
+        // M-07: Sealed VerifiedCourierVault constructs a Tier4OfflineCourier contribution.
+        let courier_contrib = TierKeyContribution::from_courier_vault(&vault_a);
+        assert_eq!(courier_contrib.tier(), KeyTransportTier::Tier4OfflineCourier);
+        let pages_a = vault_a.pages();
+        let pages_b = vault_b.pages();
         assert_eq!(pages_a.len(), num_pages);
         for (pa, pb) in pages_a.iter().zip(pages_b.iter()) {
             assert_eq!(pa.page_id, pb.page_id);
@@ -3485,6 +3558,15 @@ mod tests {
         assert_eq!(
             TieredKeyMesh::mainnet().compose_bytes(&[c_sim], 64).unwrap_err(),
             KeyTransportError::SimulatedTierForbiddenOnMainnet
+        );
+
+        // R9 M-08: A Byzantine relay setting share_x = u64::MAX + 1 (> total_m) MUST fail
+        // has_canonical_fields() so it is rejected before Berlekamp-Welch cohort decoding.
+        let mut bad_x_pkt = packets[1].clone();
+        bad_x_pkt.share_x = (u64::MAX as u128) + 1;
+        assert!(
+            !bad_x_pkt.has_canonical_fields(),
+            "M-08: share_x > total_m must be rejected by has_canonical_fields()"
         );
     }
 }
