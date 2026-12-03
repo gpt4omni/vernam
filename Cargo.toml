@@ -13,12 +13,12 @@ members = [
 
 [package]
 name = "vernam-rs"
-version = "6.1.0"
+version = "6.2.0"
 edition = "2024"
-description = "Vernam (VRNM) v6.1: Zero-dependency post-quantum L1 ledger core with 86 audited Lean 4 theorems, 2D-RS-DAS hyperscale DA, and modular vernam-subnet-kit / vernam-bench workspace crates"
+description = "Vernam (VRNM) v6.2: Zero-dependency post-quantum L1 ledger core with 86 audited Lean 4 theorems, permissionless LWMA-1 mining, 2D-RS-DAS hyperscale DA, and modular vernam-subnet-kit / vernam-bench workspace crates"
 
 [features]
-default = ["simd", "agi", "mpc-vm", "testnet-http", "bench-sim"]
+default = ["simd", "agi", "mpc-vm", "testnet-http", "bench-sim", "hyperscale"]
 # H-17: Enabling `mainnet` strictly excludes `testnet-http`, `bench-sim`, and dev/faucet/demo CLI routes
 # via `all(feature = "...", not(feature = "mainnet"))` even when additive default features are present.
 mainnet = []
@@ -27,6 +27,7 @@ agi = []
 mpc-vm = []
 testnet-http = []
 bench-sim = []
+hyperscale = []
 
 [dependencies]
 vernam-primitives = { path = "vernam-primitives" }

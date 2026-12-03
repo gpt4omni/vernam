@@ -23,7 +23,7 @@ use std::path::Path;
 #[cfg(not(feature = "mainnet"))]
 use std::path::PathBuf;
 #[cfg(not(feature = "mainnet"))]
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 #[cfg(not(feature = "mainnet"))]
 use std::sync::{Arc, Mutex};
 #[cfg(not(feature = "mainnet"))]
@@ -88,12 +88,56 @@ use crate::storage::{
     SNAPSHOT_FORMAT_VERSION,
 };
 #[cfg(not(feature = "mainnet"))]
+use crate::p2p_mesh::{
+    BanReason, DEFAULT_BAN_DURATION_SECS, DEFAULT_BAN_THRESHOLD, PeerBanManager,
+};
+#[cfg(not(feature = "mainnet"))]
 use crate::tokenomics::{
     EpochContribution, FeeLane, NetworkDifficultyController, SlashingOffense, TokenomicsEngine,
-    VERN_PER_VRNM, ValidatorStatus,
+    VERN_PER_VRNM, ValidatorStatus, max_cumulative_supply_at_epoch, smooth_epoch_reward,
 };
 #[cfg(not(feature = "mainnet"))]
 use crate::uss_it::{UssVerifierKeyStore, UssVerifierShare};
+
+/// Default per-block public LWMA-1 CPU mining reward (`10 VRNM = 1_000_000_000 vern`),
+/// always capped against the remaining `smooth_epoch_reward(epoch)` budget and cumulative cap.
+pub const PUBLIC_MINING_BLOCK_REWARD_VERN: u64 = 1_000_000_000;
+
+/// Minimum LWMA-1 SHA3-256 public mining difficulty on local non-hardened devnet.
+pub const PUBLIC_MINING_MIN_DIFF_DEVNET: u64 = 16;
+
+/// Minimum LWMA-1 SHA3-256 public mining difficulty on hardened public nodes.
+pub const PUBLIC_MINING_MIN_DIFF_HARDENED: u64 = 256;
+
+/// Compute the canonical domain-separated public mining challenge:
+/// `SHA3-256("VRNM-PUB-MINE-CHAL-V1" || chain_id_le || height_le || prev_work_hash)`.
+pub fn compute_public_mining_challenge(
+    chain_id: u64,
+    height: u64,
+    prev_work_hash: &[u8; 32],
+) -> [u8; 32] {
+    let mut preimage = Vec::with_capacity(21 + 8 + 8 + 32);
+    preimage.extend_from_slice(b"VRNM-PUB-MINE-CHAL-V1");
+    preimage.extend_from_slice(&chain_id.to_le_bytes());
+    preimage.extend_from_slice(&height.to_le_bytes());
+    preimage.extend_from_slice(prev_work_hash);
+    sha3_256(&preimage)
+}
+
+/// Compute the canonical domain-separated SHA3-256 PoW digest for permissionless public mining:
+/// `SHA3-256("VRNM-PUB-MINE-POW-V1" || challenge(32B) || payout_address.as_bytes() || nonce_le(8B))`.
+pub fn compute_public_mining_pow_digest(
+    challenge: &[u8; 32],
+    payout_address: &str,
+    nonce: u64,
+) -> [u8; 32] {
+    let mut preimage = Vec::with_capacity(20 + 32 + payout_address.len() + 8);
+    preimage.extend_from_slice(b"VRNM-PUB-MINE-POW-V1");
+    preimage.extend_from_slice(challenge);
+    preimage.extend_from_slice(payout_address.as_bytes());
+    preimage.extend_from_slice(&nonce.to_le_bytes());
+    sha3_256(&preimage)
+}
 
 /// Dedicated treasury account ID in the Express BFT ledger used to fund faucet payouts
 /// through real 2-phase BFT consensus without colliding with user account IDs `0..max_accounts`.
@@ -1331,6 +1375,10 @@ pub struct ExternalPeerRecord {
     pub resolved_ip: Option<IpAddr>,
     /// Unix timestamp when this peer was announced (enables TTL eviction of dead unverified entries, `M-3`).
     pub announced_at_secs: u64,
+    /// Unix timestamp of the most recent outbound health probe (`0` if never probed).
+    pub last_probe_secs: u64,
+    /// Consecutive failed outbound health probes (used for exponential probe backoff).
+    pub consecutive_failures: u32,
 }
 
 /// Keyed SHA3-256 settlement authenticator binding already-authorized `TestnetState`
@@ -1880,6 +1928,14 @@ pub struct TestnetState {
     used_pop_commit_digests: BTreeSet<[u8; 32]>,
     /// Anti-replay set of authenticated `/pop/submit` signing digests (C-02, persisted in `aux_state.bin`).
     used_pop_submit_digests: BTreeSet<[u8; 32]>,
+    /// Current height of permissionless public LWMA-1 SHA3-256 CPU mining (persisted in `VTNAUX10`).
+    pub public_mining_height: u64,
+    /// Work digest of the previous accepted public mined block (`[0u8; 32]` at genesis, persisted in `VTNAUX10`).
+    pub prev_work_hash: [u8; 32],
+    /// Monotonic node startup instant used for `vernam_uptime_seconds` in `GET /metrics`.
+    started_at: Instant,
+    /// Peer misbehavior & backoff tracker respected by the background peer health probe loop.
+    peer_ban_manager: PeerBanManager,
     /// Most recent storage persistence error, if any (H-21: never silently swallow errors).
     pub last_persist_error: Option<String>,
 }
@@ -2164,6 +2220,8 @@ impl TestnetState {
         let mut restored_staged_epoch_pop_submissions: BTreeMap<u64, StagedHttpPopSubmission> =
             BTreeMap::new();
         let mut restored_cosigned_pop_sessions: BTreeSet<(u64, u64)> = BTreeSet::new();
+        let mut restored_public_mining_height: u64 = 0;
+        let mut restored_prev_work_hash: [u8; 32] = [0u8; 32];
         let mut spent_leaf_registry = SpentLeafRegistry::default();
         let mut uss_verifier_store =
             UssVerifierKeyStore::new(1).expect("valid verifier_x = 1 for TestnetState");
@@ -2223,6 +2281,8 @@ impl TestnetState {
             restored_epoch_pop_payouts = aux.epoch_pop_payout_targets;
             restored_staged_epoch_pop_submissions = aux.staged_epoch_pop_submissions;
             restored_cosigned_pop_sessions = aux.cosigned_pop_sessions;
+            restored_public_mining_height = aux.public_mining_height;
+            restored_prev_work_hash = aux.prev_work_hash;
         }
 
         // H-21 & M-19: Complete WAL delta replay after the latest snapshot (balances, nonces,
@@ -2471,6 +2531,14 @@ impl TestnetState {
             persisted_burned_uss: restored_burned_uss,
             used_pop_commit_digests: restored_used_commit_digests,
             used_pop_submit_digests: restored_used_submit_digests,
+            public_mining_height: restored_public_mining_height,
+            prev_work_hash: restored_prev_work_hash,
+            started_at: Instant::now(),
+            peer_ban_manager: PeerBanManager::new(
+                DEFAULT_BAN_THRESHOLD,
+                DEFAULT_BAN_DURATION_SECS,
+                true,
+            ),
             last_persist_error: None,
         };
 
@@ -2752,6 +2820,7 @@ impl TestnetState {
         self.hardened_mode = true;
         self.allow_dev_faucet = false;
         self.allow_dev_epoch_refresh = false;
+        self.peer_ban_manager.set_allow_loopback_multi(false);
         Ok(())
     }
 
@@ -2889,6 +2958,8 @@ impl TestnetState {
             self.used_pop_submit_digests = aux.used_pop_submit_digests;
             self.seen_fraud_proof_ids = aux.seen_fraud_proof_ids;
             self.spent_legacy_path_b_nullifiers = aux.spent_legacy_path_b_nullifiers;
+            self.public_mining_height = aux.public_mining_height;
+            self.prev_work_hash = aux.prev_work_hash;
             if let Some(ref reg_bytes) = aux.spent_leaf_registry_bytes
                 && let Ok(reg) = SpentLeafRegistry::from_bytes(reg_bytes)
             {
@@ -3114,7 +3185,7 @@ impl TestnetState {
                     + self.seen_fraud_proof_ids.len())
                     * 32,
         );
-        out.extend_from_slice(b"VTNAUX09");
+        out.extend_from_slice(b"VTNAUX10");
         out.extend_from_slice(&bound_snapshot_epoch.to_le_bytes());
         out.extend_from_slice(&bound_blocks_finalized.to_le_bytes());
         out.extend_from_slice(&bound_snapshot_commitment);
@@ -3210,12 +3281,15 @@ impl TestnetState {
             out.extend_from_slice(&vid.to_le_bytes());
             out.extend_from_slice(&ep.to_le_bytes());
         }
-        // HIGH-7: Persist staged verified HTTP PoP submissions in VTNAUX09 so mid-epoch restarts
+        // HIGH-7: Persist staged verified HTTP PoP submissions in VTNAUX09+ so mid-epoch restarts
         // preserve batch Sattolo hijack attribution, PopReplayRegistry recording, and epoch rewards!
         out.extend_from_slice(&(self.staged_epoch_pop_submissions.len() as u32).to_le_bytes());
         for staged in self.staged_epoch_pop_submissions.values() {
             staged.encode_to(&mut out);
         }
+        // v6.2: Persist permissionless public mining tip (`public_mining_height`, `prev_work_hash`) in VTNAUX10.
+        out.extend_from_slice(&self.public_mining_height.to_le_bytes());
+        out.extend_from_slice(&self.prev_work_hash);
         out
     }
 
@@ -3997,10 +4071,143 @@ impl TestnetState {
         })
     }
 
+    /// Effective required LWMA-1 SHA3-256 difficulty for permissionless public CPU mining.
+    pub fn public_mining_required_difficulty(&self) -> u64 {
+        let min_public_diff = if self.hardened_mode {
+            PUBLIC_MINING_MIN_DIFF_HARDENED
+        } else {
+            PUBLIC_MINING_MIN_DIFF_DEVNET
+        };
+        self.difficulty_controller
+            .current_difficulty()
+            .max(min_public_diff)
+    }
+
+    /// Deterministic public mining block reward in `vern`, strictly bounded by the remaining
+    /// `smooth_epoch_reward(epoch)` budget and cumulative supply ceiling.
+    pub fn public_mining_reward_vern(&self) -> u64 {
+        let epoch = self.tokenomics.current_epoch();
+        let max_epoch = smooth_epoch_reward(epoch);
+        let remaining_epoch = max_epoch.saturating_sub(self.tokenomics.minted_in_current_epoch());
+        let (eff_epoch, epoch_budget) = if remaining_epoch == 0 {
+            let next_ep = epoch.saturating_add(1);
+            (next_ep, smooth_epoch_reward(next_ep))
+        } else {
+            (epoch, remaining_epoch)
+        };
+        let cap = max_cumulative_supply_at_epoch(eff_epoch);
+        let supply_headroom = cap.saturating_sub(self.tokenomics.total_minted());
+        PUBLIC_MINING_BLOCK_REWARD_VERN
+            .min(epoch_budget)
+            .min(supply_headroom)
+    }
+
+    /// JSON work template for `GET /mine/work` (and `409 Conflict` resync responses).
+    pub fn public_mining_work_json(&self) -> String {
+        let height = self.public_mining_height;
+        let epoch = self.tokenomics.current_epoch();
+        let challenge = compute_public_mining_challenge(self.chain_id, height, &self.prev_work_hash);
+        let diff = self.public_mining_required_difficulty();
+        let reward = self.public_mining_reward_vern();
+        let enabled = !self.is_safety_or_kernel_frozen();
+        format!(
+            concat!(
+                "{{",
+                "\"mining_enabled\":{},",
+                "\"height\":{},",
+                "\"epoch\":{},",
+                "\"challenge_hex\":\"{}\",",
+                "\"prev_work_hash\":\"{}\",",
+                "\"network_difficulty\":{},",
+                "\"reward_vern\":{},",
+                "\"hardened_mode\":{}",
+                "}}"
+            ),
+            enabled,
+            height,
+            epoch,
+            hex_encode(&challenge),
+            hex_encode(&self.prev_work_hash),
+            diff,
+            reward,
+            self.hardened_mode,
+        )
+    }
+
+    /// Render Prometheus 0.0.4 text exposition metrics for `GET /metrics`.
+    pub fn prometheus_metrics(&self) -> String {
+        let verified_peers = self
+            .external_peers
+            .values()
+            .filter(|p| p.verified_healthy)
+            .count();
+        let announced_peers = self.external_peers.len();
+        let active_validators = self.bft.online_ids().len();
+        let safety_frozen = u8::from(self.is_safety_or_kernel_frozen());
+        let hardened = u8::from(self.hardened_mode);
+        let uptime_secs = self.started_at.elapsed().as_secs();
+        let net_diff = self.public_mining_required_difficulty();
+        format!(
+            concat!(
+                "# HELP vernam_block_height Total finalized blocks on this Vernam node.\n",
+                "# TYPE vernam_block_height counter\n",
+                "vernam_block_height {}\n",
+                "# HELP vernam_public_mining_height Current permissionless LWMA-1 public mining height.\n",
+                "# TYPE vernam_public_mining_height counter\n",
+                "vernam_public_mining_height {}\n",
+                "# HELP vernam_safety_frozen 1 if Emergency Safety Freeze is active, else 0.\n",
+                "# TYPE vernam_safety_frozen gauge\n",
+                "vernam_safety_frozen {}\n",
+                "# HELP vernam_peers_verified Number of outbound-verified healthy external peers.\n",
+                "# TYPE vernam_peers_verified gauge\n",
+                "vernam_peers_verified {}\n",
+                "# HELP vernam_peers_announced Total external peers tracked in peer table.\n",
+                "# TYPE vernam_peers_announced gauge\n",
+                "vernam_peers_announced {}\n",
+                "# HELP vernam_circulating_supply_vern Current circulating VRNM supply in vern.\n",
+                "# TYPE vernam_circulating_supply_vern gauge\n",
+                "vernam_circulating_supply_vern {}\n",
+                "# HELP vernam_total_burned_vern Cumulative permanently burned VRNM in vern.\n",
+                "# TYPE vernam_total_burned_vern counter\n",
+                "vernam_total_burned_vern {}\n",
+                "# HELP vernam_total_minted_vern Cumulative minted VRNM supply in vern.\n",
+                "# TYPE vernam_total_minted_vern counter\n",
+                "vernam_total_minted_vern {}\n",
+                "# HELP vernam_network_difficulty Current LWMA-1 network mining difficulty.\n",
+                "# TYPE vernam_network_difficulty gauge\n",
+                "vernam_network_difficulty {}\n",
+                "# HELP vernam_active_validators Number of online active BFT validators.\n",
+                "# TYPE vernam_active_validators gauge\n",
+                "vernam_active_validators {}\n",
+                "# HELP vernam_hardened_mode 1 if node runs in hardened mode, else 0.\n",
+                "# TYPE vernam_hardened_mode gauge\n",
+                "vernam_hardened_mode {}\n",
+                "# HELP vernam_uptime_seconds Node process uptime in seconds.\n",
+                "# TYPE vernam_uptime_seconds counter\n",
+                "vernam_uptime_seconds {}\n",
+            ),
+            self.blocks_finalized,
+            self.public_mining_height,
+            safety_frozen,
+            verified_peers,
+            announced_peers,
+            self.tokenomics.circulating_supply(),
+            self.tokenomics.total_burned(),
+            self.tokenomics.total_minted(),
+            net_diff,
+            active_validators,
+            hardened,
+            uptime_secs,
+        )
+    }
+
     /// Serialize complete live node telemetry as JSON for `GET /status`.
     pub fn status_json(&self) -> String {
         let active_validators = self.bft.online_ids().len();
         let qkd_status = self.qkd_channel.status("testnet-mesh");
+        let public_mining_diff = self.public_mining_required_difficulty();
+        let public_mining_reward = self.public_mining_reward_vern();
+        let public_mining_enabled = !self.is_safety_or_kernel_frozen();
 
         let mut validators_json = String::from("[");
         for (i, v) in self.bft.validators.iter().enumerate() {
@@ -4040,6 +4247,10 @@ impl TestnetState {
             concat!(
                 "{{",
                 "\"blocks_finalized\":{},",
+                "\"public_mining_height\":{},",
+                "\"public_mining_difficulty\":{},",
+                "\"public_mining_reward_vern\":{},",
+                "\"public_mining_enabled\":{},",
                 "\"express_txs\":{},",
                 "\"shielded_txs\":{},",
                 "\"pss_epoch\":{},",
@@ -4064,6 +4275,10 @@ impl TestnetState {
                 "}}"
             ),
             self.blocks_finalized,
+            self.public_mining_height,
+            public_mining_diff,
+            public_mining_reward,
+            public_mining_enabled,
             self.express_txs,
             self.shielded_txs,
             self.shielded_ledger.epoch(),
@@ -4814,7 +5029,23 @@ pub fn pop_http_commit_sign_bytes(
     )
 }
 
-/// Canonical SHA3-256 signing digest for `POST /pop/submit` (`VRNM_HTTP_POP_SUBMIT_V3`, C-04, C-05, C-06).
+/// Canonical wire tag for `PopTransportProvenance` bound into both `VRNM_HTTP_POP_SUBMIT_V4`
+/// (`H-15`) and `VRNM_POP_RECEIPT_V3`.
+#[cfg(not(feature = "mainnet"))]
+pub const fn pop_provenance_wire_tag(provenance: PopTransportProvenance) -> u8 {
+    match provenance {
+        PopTransportProvenance::SimulatedDevnet => 0,
+        PopTransportProvenance::Tier1EtsiQkd => 1,
+        PopTransportProvenance::Tier2MultiPath => 2,
+        PopTransportProvenance::Tier3Bsm => 3,
+        PopTransportProvenance::Tier4CourierVault => 4,
+    }
+}
+
+/// Canonical SHA3-256 signing digest for `POST /pop/submit` (`VRNM_HTTP_POP_SUBMIT_V4`, C-04, C-05,
+/// C-06, H-15). Binds QKD yield telemetry (`signal_yield`, `decoy_yield`, `vacuum_yield`) and
+/// transport `provenance_tag` so Byzantine counterparties and MITMs can never downgrade provenance
+/// or tamper yields under the provider's signature.
 #[allow(clippy::too_many_arguments)]
 pub fn pop_http_submit_sign_bytes(
     validator_id: u64,
@@ -4833,6 +5064,9 @@ pub fn pop_http_submit_sign_bytes(
     challenged_slots_tag: &[u8; 16],
     qber_bits: u64,
     sifted_bits: u64,
+    signal_yield_bits: u64,
+    decoy_yield_bits: u64,
+    vacuum_yield_bits: u64,
     decoy_ratio_bits: u64,
     y1_bits: u64,
     counterparty_id: u64,
@@ -4843,9 +5077,10 @@ pub fn pop_http_submit_sign_bytes(
     pss_refreshes_completed: u64,
     raw_payout_str: &str,
     diff_nonce_opt: Option<u64>,
+    provenance_tag: Option<u8>,
 ) -> [u8; 32] {
-    let mut submit_preimage = Vec::with_capacity(608);
-    submit_preimage.extend_from_slice(b"VRNM_HTTP_POP_SUBMIT_V3");
+    let mut submit_preimage = Vec::with_capacity(640);
+    submit_preimage.extend_from_slice(b"VRNM_HTTP_POP_SUBMIT_V4");
     submit_preimage.extend_from_slice(&validator_id.to_le_bytes());
     submit_preimage.extend_from_slice(&epoch.to_le_bytes());
     submit_preimage.extend_from_slice(&(pad_pages_mined as u64).to_le_bytes());
@@ -4869,6 +5104,9 @@ pub fn pop_http_submit_sign_bytes(
     submit_preimage.extend_from_slice(challenged_slots_tag);
     submit_preimage.extend_from_slice(&qber_bits.to_le_bytes());
     submit_preimage.extend_from_slice(&sifted_bits.to_le_bytes());
+    submit_preimage.extend_from_slice(&signal_yield_bits.to_le_bytes());
+    submit_preimage.extend_from_slice(&decoy_yield_bits.to_le_bytes());
+    submit_preimage.extend_from_slice(&vacuum_yield_bits.to_le_bytes());
     submit_preimage.extend_from_slice(&decoy_ratio_bits.to_le_bytes());
     submit_preimage.extend_from_slice(&y1_bits.to_le_bytes());
     submit_preimage.extend_from_slice(&counterparty_id.to_le_bytes());
@@ -4881,6 +5119,8 @@ pub fn pop_http_submit_sign_bytes(
     submit_preimage.extend_from_slice(raw_payout_str.as_bytes());
     submit_preimage.extend_from_slice(&diff_nonce_opt.unwrap_or(0).to_le_bytes());
     submit_preimage.push(u8::from(diff_nonce_opt.is_some()));
+    submit_preimage.push(u8::from(provenance_tag.is_some()));
+    submit_preimage.push(provenance_tag.unwrap_or(0));
     sha3_256(&submit_preimage)
 }
 
@@ -5076,6 +5316,15 @@ impl HttpResponse {
         }
     }
 
+    fn prometheus(body: String) -> Self {
+        Self {
+            status_code: 200,
+            status_text: "OK",
+            content_type: "text/plain; version=0.0.4; charset=utf-8",
+            body,
+        }
+    }
+
     fn no_content() -> Self {
         Self {
             status_code: 204,
@@ -5202,6 +5451,8 @@ struct DecodedTestnetAuxState {
     epoch_pop_payout_targets: BTreeMap<u64, (String, VernamAddress)>,
     staged_epoch_pop_submissions: BTreeMap<u64, StagedHttpPopSubmission>,
     cosigned_pop_sessions: BTreeSet<(u64, u64)>,
+    public_mining_height: u64,
+    prev_work_hash: [u8; 32],
 }
 
 #[cfg(not(feature = "mainnet"))]
@@ -5209,23 +5460,25 @@ fn decode_testnet_aux_state(bytes: &[u8]) -> Result<DecodedTestnetAuxState, Stri
     if bytes.len() < 8 + 8 + 8 + 32 {
         return Err("invalid aux_state.bin length".to_string());
     }
-    // M-19, M-23, CRIT-03, L-06, M-17, HIGH-7: Strict fail-closed sequence-bound VTNAUX09..04 format.
+    // M-19, M-23, CRIT-03, L-06, M-17, HIGH-7, v6.2: Strict fail-closed sequence-bound VTNAUX10..04 format.
     let (
         has_seen_fraud_ids,
         has_v2_auth_stores,
         has_path_b_nullifiers,
         has_epoch_pop_state,
         has_staged_pop_subs,
+        has_public_mining_state,
     ) = match &bytes[0..8] {
-        b"VTNAUX09" => (true, true, true, true, true),
-        b"VTNAUX08" => (true, true, true, true, false),
-        b"VTNAUX07" => (true, true, true, false, false),
-        b"VTNAUX06" => (true, true, false, false, false),
-        b"VTNAUX05" => (true, false, false, false, false),
-        b"VTNAUX04" => (false, false, false, false, false),
+        b"VTNAUX10" => (true, true, true, true, true, true),
+        b"VTNAUX09" => (true, true, true, true, true, false),
+        b"VTNAUX08" => (true, true, true, true, false, false),
+        b"VTNAUX07" => (true, true, true, false, false, false),
+        b"VTNAUX06" => (true, true, false, false, false, false),
+        b"VTNAUX05" => (true, false, false, false, false, false),
+        b"VTNAUX04" => (false, false, false, false, false, false),
         _ => {
             return Err(
-                "invalid aux_state.bin magic (expected sequence-bound VTNAUX09/VTNAUX08/VTNAUX07/VTNAUX06/VTNAUX05)"
+                "invalid aux_state.bin magic (expected sequence-bound VTNAUX10/VTNAUX09/VTNAUX08/VTNAUX07/VTNAUX06/VTNAUX05)"
                     .to_string(),
             );
         }
@@ -5454,6 +5707,13 @@ fn decode_testnet_aux_state(bytes: &[u8]) -> Result<DecodedTestnetAuxState, Stri
         }
     }
 
+    let mut public_mining_height = 0u64;
+    let mut prev_work_hash = [0u8; 32];
+    if has_public_mining_state {
+        public_mining_height = read_u64(&mut off)?;
+        prev_work_hash.copy_from_slice(read_slice(&mut off, 32)?);
+    }
+
     if off != bytes.len() {
         return Err("trailing bytes in aux_state.bin".to_string());
     }
@@ -5483,6 +5743,8 @@ fn decode_testnet_aux_state(bytes: &[u8]) -> Result<DecodedTestnetAuxState, Stri
         epoch_pop_payout_targets,
         staged_epoch_pop_submissions,
         cosigned_pop_sessions,
+        public_mining_height,
+        prev_work_hash,
     })
 }
 
@@ -5909,6 +6171,29 @@ fn try_acquire_conn_slot(
     }
 }
 
+/// Default wake cadence for the background external peer health probe loop (`10s`).
+#[cfg(not(feature = "mainnet"))]
+const PEER_HEALTH_PROBE_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Maximum number of peers probed per background health-check cycle.
+#[cfg(not(feature = "mainnet"))]
+const PEER_HEALTH_MAX_PER_CYCLE: usize = 8;
+
+/// Age in seconds after which a verified peer is re-probed to confirm live health.
+#[cfg(not(feature = "mainnet"))]
+const PEER_HEALTH_STALE_SECS: u64 = 30;
+
+/// Maximum peers targeted per mined block gossip fan-out.
+#[cfg(not(feature = "mainnet"))]
+const MAX_MINED_BLOCK_GOSSIP_PEERS: usize = 16;
+
+/// Maximum concurrent background gossip fan-out tasks.
+#[cfg(not(feature = "mainnet"))]
+const MAX_CONCURRENT_GOSSIP_TASKS: usize = 4;
+
+#[cfg(not(feature = "mainnet"))]
+static ACTIVE_MINED_BLOCK_GOSSIP_TASKS: AtomicUsize = AtomicUsize::new(0);
+
 /// Zero-external-crate, VPS-ready live Vernam (`VRNM`) Testnet HTTP/1.1 Server + Web Explorer.
 #[cfg(not(feature = "mainnet"))]
 pub struct TestnetServer {
@@ -5917,6 +6202,15 @@ pub struct TestnetServer {
     rate_limiter: Arc<Mutex<IpRateLimiter>>,
     active_conns: Arc<AtomicUsize>,
     per_ip_conns: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    shutdown: Arc<AtomicBool>,
+    probe_thread: Mutex<Option<thread::JoinHandle<()>>>,
+}
+
+#[cfg(not(feature = "mainnet"))]
+impl Drop for TestnetServer {
+    fn drop(&mut self) {
+        self.stop_peer_health_probe_loop();
+    }
 }
 
 #[cfg(not(feature = "mainnet"))]
@@ -5933,7 +6227,111 @@ impl TestnetServer {
             rate_limiter: Arc::new(Mutex::new(IpRateLimiter::new(DEFAULT_RATE_LIMIT_PER_SEC))),
             active_conns: Arc::new(AtomicUsize::new(0)),
             per_ip_conns: Arc::new(Mutex::new(HashMap::new())),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            probe_thread: Mutex::new(None),
         })
+    }
+
+    /// Start the background peer health probe loop and serve HTTP/1.1 connections indefinitely.
+    pub fn start(&self) {
+        self.start_peer_health_probe_loop();
+        self.serve_forever();
+    }
+
+    /// Spawn the shutdown-aware background peer health probe loop (default 10s cadence).
+    /// Idempotent: calling multiple times never spawns duplicate threads.
+    pub fn start_peer_health_probe_loop(&self) {
+        self.start_peer_health_probe_loop_with_interval(PEER_HEALTH_PROBE_INTERVAL);
+    }
+
+    /// Spawn the shutdown-aware background peer health probe loop with a custom wake interval
+    /// (used in tests for fast deterministic verification).
+    pub fn start_peer_health_probe_loop_with_interval(&self, interval: Duration) {
+        let mut slot = self.probe_thread.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_some() {
+            return;
+        }
+        self.shutdown.store(false, Ordering::Release);
+        let state = Arc::clone(&self.state);
+        let shutdown = Arc::clone(&self.shutdown);
+        let sleep_slice = Duration::from_millis(50);
+        if let Ok(handle) = thread::Builder::new()
+            .name("vernam-peer-probe".to_string())
+            .spawn(move || {
+                while !shutdown.load(Ordering::Acquire) {
+                    let _ = Self::run_peer_health_probe_cycle(&state, now_unix_secs());
+                    let mut waited = Duration::ZERO;
+                    while waited < interval && !shutdown.load(Ordering::Acquire) {
+                        let step = (interval - waited).min(sleep_slice);
+                        thread::sleep(step);
+                        waited += step;
+                    }
+                }
+            })
+        {
+            *slot = Some(handle);
+        }
+    }
+
+    /// Signal the background peer health probe thread to stop and join it cleanly.
+    pub fn stop_peer_health_probe_loop(&self) {
+        self.shutdown.store(true, Ordering::Release);
+        if let Some(handle) = self
+            .probe_thread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = handle.join();
+        }
+    }
+
+    /// Execute one bounded peer health probe cycle (at most `PEER_HEALTH_MAX_PER_CYCLE` peers),
+    /// respecting `PeerBanManager` and exponential failure backoff.
+    pub fn run_peer_health_probe_cycle(
+        state: &Arc<Mutex<TestnetState>>,
+        now_secs: u64,
+    ) -> usize {
+        let candidates: Vec<String> = {
+            let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut due: Vec<(bool, u64, String)> = guard
+                .external_peers
+                .iter()
+                .filter_map(|(addr, rec)| {
+                    if guard
+                        .peer_ban_manager
+                        .is_banned_with_ip(addr, rec.resolved_ip, now_secs)
+                    {
+                        return None;
+                    }
+                    let needs_probe = !rec.verified_healthy
+                        || now_secs.saturating_sub(rec.last_probe_secs) >= PEER_HEALTH_STALE_SECS;
+                    if !needs_probe {
+                        return None;
+                    }
+                    if rec.consecutive_failures > 0 {
+                        let shift = rec.consecutive_failures.min(5);
+                        let backoff = 10u64.saturating_mul(1u64 << shift).min(300);
+                        if now_secs < rec.last_probe_secs.saturating_add(backoff) {
+                            return None;
+                        }
+                    }
+                    // Sort unverified peers first (`false < true`), then oldest probe timestamp.
+                    Some((rec.verified_healthy, rec.last_probe_secs, addr.clone()))
+                })
+                .collect();
+            due.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+            due.into_iter()
+                .take(PEER_HEALTH_MAX_PER_CYCLE)
+                .map(|(_, _, addr)| addr)
+                .collect()
+        };
+        let mut probed = 0usize;
+        for peer_addr in candidates {
+            let _ = Self::probe_external_peer_health(state, &peer_addr);
+            probed += 1;
+        }
+        probed
     }
 
     /// Return the actual bound local socket address (useful when binding `127.0.0.1:0` in tests).
@@ -5987,6 +6385,7 @@ impl TestnetServer {
     /// (`MAX_CONCURRENT_CONNS`), per-IP concurrent connection cap (`MAX_CONNS_PER_IP`, `H-6`),
     /// and per-IP rate limiting, returning HTTP 429 / 503 when exceeded.
     pub fn serve_forever(&self) {
+        self.start_peer_health_probe_loop();
         for stream in self.listener.incoming() {
             match stream {
                 Ok(mut tcp) => {
@@ -6159,10 +6558,17 @@ impl TestnetServer {
         if is_ssrf_blocked_host(host) {
             return false;
         }
-        let hardened = state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .hardened_mode;
+        let (hardened, is_banned) = {
+            let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            let now_secs = now_unix_secs();
+            let banned = guard
+                .peer_ban_manager
+                .is_banned_with_ip(&norm_key, None, now_secs);
+            (guard.hardened_mode, banned)
+        };
+        if is_banned {
+            return false;
+        }
         let resolved_ip = host
             .parse::<IpAddr>()
             .ok()
@@ -6173,6 +6579,15 @@ impl TestnetServer {
         };
         if crate::p2p_node::is_ssrf_blocked_ip_with_policy(ip, hardened) {
             return false;
+        }
+        {
+            let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard
+                .peer_ban_manager
+                .is_banned_with_ip(&norm_key, Some(ip), now_unix_secs())
+            {
+                return false;
+            }
         }
         let target_sock = std::net::SocketAddr::new(ip, port);
         let reachable = match TcpStream::connect_timeout(&target_sock, Duration::from_millis(750)) {
@@ -6197,10 +6612,13 @@ impl TestnetServer {
             }
             Err(_) => false,
         };
+        let now_secs = now_unix_secs();
         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
         if reachable {
             if let Some(peer) = guard.external_peers.get_mut(&norm_key) {
                 peer.verified_healthy = true;
+                peer.last_probe_secs = now_secs;
+                peer.consecutive_failures = 0;
             }
         } else {
             // M-3: Prune unreachable unverified peers immediately so dead announcements cannot
@@ -6213,9 +6631,91 @@ impl TestnetServer {
                 guard.external_peers.remove(&norm_key);
             } else if let Some(peer) = guard.external_peers.get_mut(&norm_key) {
                 peer.verified_healthy = false;
+                peer.last_probe_secs = now_secs;
+                peer.consecutive_failures = peer.consecutive_failures.saturating_add(1);
+                let failures = peer.consecutive_failures;
+                if failures >= 4 {
+                    guard.peer_ban_manager.record_offense_with_ip(
+                        &norm_key,
+                        Some(ip),
+                        BanReason::MalformedMessage,
+                        now_secs,
+                    );
+                }
             }
         }
         reachable
+    }
+
+    /// Best-effort bounded background gossip push of a newly mined public block
+    /// (`POST /p2p/mined_block`) to known external peers with strict SSRF enforcement.
+    fn spawn_mined_block_gossip(
+        peers: Vec<(String, Option<IpAddr>)>,
+        hardened: bool,
+        payload_json: String,
+    ) {
+        if peers.is_empty() {
+            return;
+        }
+        let prev = ACTIVE_MINED_BLOCK_GOSSIP_TASKS.fetch_add(1, Ordering::AcqRel);
+        if prev >= MAX_CONCURRENT_GOSSIP_TASKS {
+            ACTIVE_MINED_BLOCK_GOSSIP_TASKS.fetch_sub(1, Ordering::AcqRel);
+            return;
+        }
+        let spawn_res = thread::Builder::new()
+            .name("vernam-mine-gossip".to_string())
+            .spawn(move || {
+                struct ActiveReset;
+                impl Drop for ActiveReset {
+                    fn drop(&mut self) {
+                        ACTIVE_MINED_BLOCK_GOSSIP_TASKS.fetch_sub(1, Ordering::AcqRel);
+                    }
+                }
+                let _reset = ActiveReset;
+                for (peer_addr, cached_ip) in peers.into_iter().take(MAX_MINED_BLOCK_GOSSIP_PEERS) {
+                    let norm_key = peer_addr.trim().to_ascii_lowercase();
+                    let (host, port) = match parse_peer_host_port(&norm_key) {
+                        Ok(hp) => hp,
+                        Err(_) => continue,
+                    };
+                    if is_ssrf_blocked_host(host) {
+                        continue;
+                    }
+                    let resolved_ip = cached_ip
+                        .or_else(|| {
+                            host.parse::<IpAddr>()
+                                .ok()
+                                .map(crate::p2p_mesh::canonicalize_ip)
+                        })
+                        .or_else(|| crate::p2p_mesh::resolve_peer_ip(&norm_key));
+                    let Some(ip) = resolved_ip else {
+                        continue;
+                    };
+                    if crate::p2p_node::is_ssrf_blocked_ip_with_policy(ip, hardened) {
+                        continue;
+                    }
+                    let sock = std::net::SocketAddr::new(ip, port);
+                    if let Ok(mut stream) =
+                        TcpStream::connect_timeout(&sock, Duration::from_millis(750))
+                    {
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(750)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_millis(750)));
+                        let req = format!(
+                            "POST /p2p/mined_block HTTP/1.1\r\nHost: {norm_key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            payload_json.len(),
+                            payload_json
+                        );
+                        if stream.write_all(req.as_bytes()).is_ok() {
+                            let _ = stream.flush();
+                            let mut buf = [0u8; 256];
+                            let _ = stream.read(&mut buf);
+                        }
+                    }
+                }
+            });
+        if spawn_res.is_err() {
+            ACTIVE_MINED_BLOCK_GOSSIP_TASKS.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 
     /// Enforce browser CSRF defenses on all mutating HTTP `POST` routes (H-36).
@@ -6286,6 +6786,374 @@ impl TestnetServer {
                 )
                 .to_string(),
             ),
+
+            ("GET", "/healthz") => HttpResponse::ok_json(
+                concat!(
+                    "{\"status\":\"alive\",\"version\":\"",
+                    env!("CARGO_PKG_VERSION"),
+                    "\"}"
+                )
+                .to_string(),
+            ),
+
+            ("GET", "/ready") => {
+                let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.is_safety_or_kernel_frozen() {
+                    HttpResponse::json(
+                        503,
+                        "Service Unavailable",
+                        "{\"status\":\"not_ready\",\"safety_frozen\":true,\"error\":\"chain halted under Emergency Safety Freeze\"}".to_string(),
+                    )
+                } else {
+                    HttpResponse::ok_json(format!(
+                        "{{\"status\":\"ready\",\"safety_frozen\":false,\"blocks_finalized\":{},\"public_mining_height\":{}}}",
+                        guard.blocks_finalized, guard.public_mining_height
+                    ))
+                }
+            }
+
+            ("GET", "/metrics") => {
+                let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                HttpResponse::prometheus(guard.prometheus_metrics())
+            }
+
+            ("GET", "/mine/work") => {
+                let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                HttpResponse::ok_json(guard.public_mining_work_json())
+            }
+
+            ("POST", "/mine/submit") => {
+                let Some(height) = parse_json_u64(&req.body, "height") else {
+                    return HttpResponse::err_json(400, "Bad Request", "missing integer field 'height'");
+                };
+                let Some(challenge_hex) = parse_json_str(&req.body, "challenge_hex") else {
+                    return HttpResponse::err_json(400, "Bad Request", "missing string field 'challenge_hex'");
+                };
+                let Some(challenge) = parse_hex_32(&challenge_hex) else {
+                    return HttpResponse::err_json(400, "Bad Request", "invalid 64-char hex 'challenge_hex'");
+                };
+                let Some(raw_payout) = parse_json_str(&req.body, "payout_address") else {
+                    return HttpResponse::err_json(400, "Bad Request", "missing string field 'payout_address'");
+                };
+                let payout_str = raw_payout.trim().to_string();
+                let Ok((_, payout_addr)) = VernamAddress::from_bech32m(&payout_str) else {
+                    return HttpResponse::err_json(
+                        400,
+                        "Bad Request",
+                        "invalid Bech32m 'payout_address' (expected vrnm1... or tvrnm1...)",
+                    );
+                };
+                if payout_addr.as_bytes().iter().all(|&b| b == 0) {
+                    return HttpResponse::err_json(
+                        400,
+                        "Bad Request",
+                        "zero 'payout_address' is forbidden",
+                    );
+                }
+                let Some(nonce) = parse_json_u64(&req.body, "nonce") else {
+                    return HttpResponse::err_json(400, "Bad Request", "missing integer field 'nonce'");
+                };
+
+                let (resp, gossip_job) = {
+                    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.is_safety_or_kernel_frozen() {
+                        return HttpResponse::err_json(
+                            503,
+                            "Service Unavailable",
+                            "chain halted under Emergency Safety Freeze; /mine/submit suspended",
+                        );
+                    }
+                    let expected_height = guard.public_mining_height;
+                    let expected_prev = guard.prev_work_hash;
+                    let expected_chal = compute_public_mining_challenge(
+                        guard.chain_id,
+                        expected_height,
+                        &expected_prev,
+                    );
+                    if height != expected_height || !ct_eq_32(&challenge, &expected_chal) {
+                        let fresh = guard.public_mining_work_json();
+                        let fresh_inner = fresh.trim_start_matches('{');
+                        return HttpResponse::json(
+                            409,
+                            "Conflict",
+                            format!(
+                                "{{\"error\":\"stale mining height or challenge; resync immediately\",{fresh_inner}"
+                            ),
+                        );
+                    }
+                    let required_diff = guard.public_mining_required_difficulty();
+                    let digest = compute_public_mining_pow_digest(&expected_chal, &payout_str, nonce);
+                    if !NetworkDifficultyController::meets_target(&digest, required_diff) {
+                        return HttpResponse::err_json(
+                            400,
+                            "Bad Request",
+                            "invalid PoW: SHA3-256 digest does not meet required network difficulty",
+                        );
+                    }
+
+                    let rollback_cp = guard.capture_rollback_checkpoint();
+                    let cur_epoch = guard.tokenomics.current_epoch();
+                    let rem_epoch_budget = smooth_epoch_reward(cur_epoch)
+                        .saturating_sub(guard.tokenomics.minted_in_current_epoch());
+                    if rem_epoch_budget == 0 {
+                        let _ = guard.tokenomics.settle_epoch();
+                    }
+                    let reward_vern = guard.public_mining_reward_vern();
+                    if reward_vern == 0 {
+                        if let Some(cp) = rollback_cp {
+                            guard.restore_rollback_checkpoint(cp);
+                        }
+                        return HttpResponse::err_json(
+                            503,
+                            "Service Unavailable",
+                            "supply cap reached; no remaining mining reward budget",
+                        );
+                    }
+                    if let Err(e) = guard.tokenomics.mint_pop_mining_payout(reward_vern) {
+                        if let Some(cp) = rollback_cp {
+                            guard.restore_rollback_checkpoint(cp);
+                        }
+                        return HttpResponse::err_json(
+                            503,
+                            "Service Unavailable",
+                            &format!("tokenomics payout rejected: {e}"),
+                        );
+                    }
+                    let new_bal = {
+                        let entry = guard.address_balances.entry(payout_addr).or_insert(0);
+                        *entry = entry.saturating_add(reward_vern);
+                        *entry
+                    };
+                    let active_ep = guard.tokenomics.current_epoch();
+                    if guard.tokenomics.minted_in_current_epoch() >= smooth_epoch_reward(active_ep) {
+                        let _ = guard.tokenomics.settle_epoch();
+                    }
+                    let solve_ts = now_unix_secs();
+                    let next_diff_raw = guard.difficulty_controller.record_solve(solve_ts);
+                    guard.public_mining_height = guard.public_mining_height.saturating_add(1);
+                    guard.blocks_finalized = guard.blocks_finalized.saturating_add(1);
+                    guard.prev_work_hash = digest;
+                    let next_diff = guard.public_mining_required_difficulty().max(next_diff_raw);
+                    guard.push_event(format!(
+                        "PUBLIC MINE: height #{height} mined by {payout_str} (+{reward_vern} vern, diff={required_diff})"
+                    ));
+                    if let Err(e) = guard.try_persist_snapshot() {
+                        if let Some(cp) = rollback_cp {
+                            guard.restore_rollback_checkpoint(cp);
+                        }
+                        return HttpResponse::err_json(500, "Internal Server Error", &e);
+                    }
+
+                    // Collect peer targets (verified first, then announced) for bounded gossip.
+                    let mut peers: Vec<(bool, String, Option<IpAddr>)> = guard
+                        .external_peers
+                        .iter()
+                        .map(|(a, rec)| (!rec.verified_healthy, a.clone(), rec.resolved_ip))
+                        .collect();
+                    peers.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                    let gossip_peers: Vec<(String, Option<IpAddr>)> = peers
+                        .into_iter()
+                        .take(MAX_MINED_BLOCK_GOSSIP_PEERS)
+                        .map(|(_, a, ip)| (a, ip))
+                        .collect();
+                    let gossip_payload = format!(
+                        concat!(
+                            "{{",
+                            "\"height\":{},",
+                            "\"challenge_hex\":\"{}\",",
+                            "\"prev_work_hash\":\"{}\",",
+                            "\"payout_address\":\"{}\",",
+                            "\"nonce\":{},",
+                            "\"required_diff\":{},",
+                            "\"solve_timestamp_secs\":{}",
+                            "}}"
+                        ),
+                        height,
+                        hex_encode(&expected_chal),
+                        hex_encode(&expected_prev),
+                        json_escape(&payout_str),
+                        nonce,
+                        required_diff,
+                        solve_ts,
+                    );
+                    let resp = HttpResponse::ok_json(format!(
+                        concat!(
+                            "{{",
+                            "\"accepted\":true,",
+                            "\"height\":{},",
+                            "\"next_height\":{},",
+                            "\"epoch\":{},",
+                            "\"work_hash\":\"{}\",",
+                            "\"payout_address\":\"{}\",",
+                            "\"payout_vern\":{},",
+                            "\"new_balance_vern\":{},",
+                            "\"network_difficulty\":{},",
+                            "\"next_difficulty\":{},",
+                            "\"total_minted_vern\":{},",
+                            "\"circulating_supply_vern\":{}",
+                            "}}"
+                        ),
+                        height,
+                        guard.public_mining_height,
+                        guard.tokenomics.current_epoch(),
+                        hex_encode(&digest),
+                        json_escape(&payout_str),
+                        reward_vern,
+                        new_bal,
+                        required_diff,
+                        next_diff,
+                        guard.tokenomics.total_minted(),
+                        guard.tokenomics.circulating_supply(),
+                    ));
+                    (resp, (gossip_peers, guard.hardened_mode, gossip_payload))
+                };
+                Self::spawn_mined_block_gossip(gossip_job.0, gossip_job.1, gossip_job.2);
+                resp
+            }
+
+            ("POST", "/p2p/mined_block") => {
+                let Some(height) = parse_json_u64(&req.body, "height") else {
+                    return HttpResponse::err_json(400, "Bad Request", "missing integer field 'height'");
+                };
+                let Some(challenge_hex) = parse_json_str(&req.body, "challenge_hex") else {
+                    return HttpResponse::err_json(400, "Bad Request", "missing string field 'challenge_hex'");
+                };
+                let Some(challenge) = parse_hex_32(&challenge_hex) else {
+                    return HttpResponse::err_json(400, "Bad Request", "invalid 64-char hex 'challenge_hex'");
+                };
+                let Some(prev_hex) = parse_json_str(&req.body, "prev_work_hash") else {
+                    return HttpResponse::err_json(400, "Bad Request", "missing string field 'prev_work_hash'");
+                };
+                let Some(prev_hash) = parse_hex_32(&prev_hex) else {
+                    return HttpResponse::err_json(400, "Bad Request", "invalid 64-char hex 'prev_work_hash'");
+                };
+                let Some(raw_payout) = parse_json_str(&req.body, "payout_address") else {
+                    return HttpResponse::err_json(400, "Bad Request", "missing string field 'payout_address'");
+                };
+                let payout_str = raw_payout.trim().to_string();
+                let Ok((_, payout_addr)) = VernamAddress::from_bech32m(&payout_str) else {
+                    return HttpResponse::err_json(400, "Bad Request", "invalid Bech32m 'payout_address'");
+                };
+                if payout_addr.as_bytes().iter().all(|&b| b == 0) {
+                    return HttpResponse::err_json(400, "Bad Request", "zero 'payout_address' is forbidden");
+                }
+                let Some(nonce) = parse_json_u64(&req.body, "nonce") else {
+                    return HttpResponse::err_json(400, "Bad Request", "missing integer field 'nonce'");
+                };
+                let claimed_diff = parse_json_u64(&req.body, "required_diff").unwrap_or(0);
+                let solve_ts_opt = parse_json_u64(&req.body, "solve_timestamp_secs");
+
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.is_safety_or_kernel_frozen() {
+                    return HttpResponse::err_json(
+                        503,
+                        "Service Unavailable",
+                        "chain halted under Emergency Safety Freeze; /p2p/mined_block suspended",
+                    );
+                }
+                if height < guard.public_mining_height {
+                    return HttpResponse::ok_json(format!(
+                        "{{\"accepted\":false,\"duplicate\":true,\"local_height\":{}}}",
+                        guard.public_mining_height
+                    ));
+                }
+                if height != guard.public_mining_height || !ct_eq_32(&prev_hash, &guard.prev_work_hash) {
+                    return HttpResponse::json(
+                        409,
+                        "Conflict",
+                        format!(
+                            "{{\"error\":\"mined block height or prev_work_hash mismatch\",\"local_height\":{},\"local_prev_work_hash\":\"{}\"}}",
+                            guard.public_mining_height,
+                            hex_encode(&guard.prev_work_hash),
+                        ),
+                    );
+                }
+                let expected_chal = compute_public_mining_challenge(
+                    guard.chain_id,
+                    height,
+                    &guard.prev_work_hash,
+                );
+                if !ct_eq_32(&challenge, &expected_chal) {
+                    return HttpResponse::err_json(
+                        400,
+                        "Bad Request",
+                        "gossiped mined block challenge does not match local chain_id/height/prev_work_hash",
+                    );
+                }
+                let local_diff = guard.public_mining_required_difficulty();
+                let verify_diff = local_diff.max(claimed_diff);
+                let digest = compute_public_mining_pow_digest(&expected_chal, &payout_str, nonce);
+                if !NetworkDifficultyController::meets_target(&digest, verify_diff) {
+                    return HttpResponse::err_json(
+                        400,
+                        "Bad Request",
+                        "gossiped mined block failed independent SHA3-256 PoW verification",
+                    );
+                }
+
+                let rollback_cp = guard.capture_rollback_checkpoint();
+                let cur_epoch = guard.tokenomics.current_epoch();
+                let rem_epoch_budget = smooth_epoch_reward(cur_epoch)
+                    .saturating_sub(guard.tokenomics.minted_in_current_epoch());
+                if rem_epoch_budget == 0 {
+                    let _ = guard.tokenomics.settle_epoch();
+                }
+                let reward_vern = guard.public_mining_reward_vern();
+                if reward_vern == 0 {
+                    if let Some(cp) = rollback_cp {
+                        guard.restore_rollback_checkpoint(cp);
+                    }
+                    return HttpResponse::err_json(
+                        503,
+                        "Service Unavailable",
+                        "supply cap reached; cannot apply gossiped mined block",
+                    );
+                }
+                if let Err(e) = guard.tokenomics.mint_pop_mining_payout(reward_vern) {
+                    if let Some(cp) = rollback_cp {
+                        guard.restore_rollback_checkpoint(cp);
+                    }
+                    return HttpResponse::err_json(
+                        503,
+                        "Service Unavailable",
+                        &format!("tokenomics payout rejected on gossiped block: {e}"),
+                    );
+                }
+                let new_bal = {
+                    let entry = guard.address_balances.entry(payout_addr).or_insert(0);
+                    *entry = entry.saturating_add(reward_vern);
+                    *entry
+                };
+                let active_ep = guard.tokenomics.current_epoch();
+                if guard.tokenomics.minted_in_current_epoch() >= smooth_epoch_reward(active_ep) {
+                    let _ = guard.tokenomics.settle_epoch();
+                }
+                let now_secs = now_unix_secs();
+                let mtp = guard.difficulty_controller.median_time_past();
+                let max_ts = now_secs.saturating_add(crate::tokenomics::MAX_FUTURE_DRIFT_SECS);
+                let bounded_ts = solve_ts_opt.unwrap_or(now_secs).clamp(mtp, max_ts);
+                let _ = guard.difficulty_controller.record_solve(bounded_ts);
+                guard.public_mining_height = guard.public_mining_height.saturating_add(1);
+                guard.blocks_finalized = guard.blocks_finalized.saturating_add(1);
+                guard.prev_work_hash = digest;
+                guard.push_event(format!(
+                    "P2P MINED BLOCK: height #{height} synced for {payout_str} (+{reward_vern} vern, diff={verify_diff})"
+                ));
+                if let Err(e) = guard.try_persist_snapshot() {
+                    if let Some(cp) = rollback_cp {
+                        guard.restore_rollback_checkpoint(cp);
+                    }
+                    return HttpResponse::err_json(500, "Internal Server Error", &e);
+                }
+                HttpResponse::ok_json(format!(
+                    "{{\"accepted\":true,\"duplicate\":false,\"height\":{},\"next_height\":{},\"work_hash\":\"{}\",\"payout_vern\":{},\"new_balance_vern\":{}}}",
+                    height,
+                    guard.public_mining_height,
+                    hex_encode(&digest),
+                    reward_vern,
+                    new_bal,
+                ))
+            }
 
             ("GET", "/p2p/peers") => {
                 let guard = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -6409,6 +7277,8 @@ impl TestnetServer {
                             verified_healthy: false,
                             resolved_ip: Some(resolved_ip),
                             announced_at_secs: now_ts,
+                            last_probe_secs: 0,
+                            consecutive_failures: 0,
                         },
                     );
                     guard.push_event(format!("P2P PEER JOINED (unverified): node #{node_id} ({trimmed})"));
@@ -7718,6 +8588,14 @@ impl TestnetServer {
                     None => None,
                 };
                 let counterparty_sig_hex_opt = parse_json_str(&req.body, "counterparty_sig_hex");
+                // H-15: Parse QKD yield fields BEFORE computing `submit_msg` so `validator_sig_hex`
+                // cryptographically binds both QKD yields and transport provenance!
+                let signal_yield_bits = parse_json_u64(&req.body, "signal_yield_bits")
+                    .unwrap_or_else(|| 0.40_f64.to_bits());
+                let decoy_yield_bits = parse_json_u64(&req.body, "decoy_yield_bits")
+                    .unwrap_or_else(|| 0.16_f64.to_bits());
+                let vacuum_yield_bits = parse_json_u64(&req.body, "vacuum_yield_bits")
+                    .unwrap_or_else(|| 0.0_f64.to_bits());
 
                 let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
                 // M-20 & HIGH-09: Block PoP settlement while FinalityGuard OR DurableKernel is frozen!
@@ -7750,8 +8628,8 @@ impl TestnetServer {
                 // `used_pop_submit_digests` or removing `pending_pop_commits`!
                 let rollback_cp = guard.capture_rollback_checkpoint();
 
-                // C-02, H-29 & C-13: ALWAYS cryptographically authenticate /pop/submit against
-                // `validator_auth_registry` (strict fail-closed; zero unauthenticated bypass!).
+                // C-02, H-29, C-13 & H-15: ALWAYS cryptographically authenticate /pop/submit
+                // against `validator_auth_registry`, binding QKD yields + provenance tag!
                 let submit_msg = pop_http_submit_sign_bytes(
                     validator_id,
                     epoch,
@@ -7769,6 +8647,9 @@ impl TestnetServer {
                     &challenged_slots_tag,
                     qber_bits,
                     sifted_bits_u64,
+                    signal_yield_bits,
+                    decoy_yield_bits,
+                    vacuum_yield_bits,
                     decoy_ratio_bits,
                     y1_bits,
                     counterparty_id,
@@ -7779,6 +8660,7 @@ impl TestnetServer {
                     pss_refreshes_completed,
                     &raw_payout_str,
                     diff_nonce_opt,
+                    provenance.map(pop_provenance_wire_tag),
                 );
                 if guard.used_pop_submit_digests.contains(&submit_msg) {
                     return HttpResponse::err_json(
@@ -7829,12 +8711,6 @@ impl TestnetServer {
                     }
                 }
 
-                let signal_yield_bits = parse_json_u64(&req.body, "signal_yield_bits")
-                    .unwrap_or_else(|| 0.40_f64.to_bits());
-                let decoy_yield_bits = parse_json_u64(&req.body, "decoy_yield_bits")
-                    .unwrap_or_else(|| 0.16_f64.to_bits());
-                let vacuum_yield_bits = parse_json_u64(&req.body, "vacuum_yield_bits")
-                    .unwrap_or_else(|| 0.0_f64.to_bits());
                 let qkd_telemetry = QkdTelemetry {
                     qber: f64::from_bits(qber_bits),
                     sifted_bits: sifted_bits_u64 as usize,
@@ -8128,8 +9004,8 @@ impl TestnetServer {
 
                 match verify_res {
                     Ok(mut receipt) => {
-                        // H-23: Scale pad/Beaver credit by transport provenance weight_bps when
-                        // explicit provenance was supplied (or in hardened mode).
+                        // H-23 & H-15: Scale pad/Beaver credit by transport provenance weight_bps
+                        // when explicit provenance was supplied (and reject zero-weight provenance).
                         if let Some(prov) = provenance {
                             let w_bps = prov.weight_bps();
                             receipt.contribution.pad_pages_supplied = receipt
@@ -8142,9 +9018,9 @@ impl TestnetServer {
                                 .beaver_triples_contributed
                                 .saturating_mul(w_bps as u64)
                                 / 10_000;
-                            if w_bps > 0
-                                && (receipt.contribution.pad_pages_supplied == 0
-                                    || receipt.contribution.beaver_triples_contributed == 0)
+                            if w_bps == 0
+                                || receipt.contribution.pad_pages_supplied == 0
+                                || receipt.contribution.beaver_triples_contributed == 0
                             {
                                 // MED-2: Atomically roll back `used_pop_submit_digests` and
                                 // `pending_pop_commits` on error so RAM and disk never diverge!
@@ -10582,10 +11458,24 @@ mod tests {
         difficulty_nonce: Option<u64>,
         key: &HashOtsValidatorKey,
     ) -> String {
+        sign_pop_submit_body_with_provenance(proof, receipt, payout_str, difficulty_nonce, None, key)
+    }
+
+    fn sign_pop_submit_body_with_provenance(
+        proof: &PopProof,
+        receipt: &BilateralDeliveryReceipt,
+        payout_str: &str,
+        difficulty_nonce: Option<u64>,
+        provenance: Option<(&str, PopTransportProvenance)>,
+        key: &HashOtsValidatorKey,
+    ) -> String {
         let mut body = format_pop_submit_body_opt_nonce(proof, receipt, difficulty_nonce);
         body.pop(); // strip trailing '}'
         if !payout_str.is_empty() {
             body.push_str(&format!(",\"payout_address\":\"{payout_str}\""));
+        }
+        if let Some((prov_str, _)) = provenance {
+            body.push_str(&format!(",\"provenance\":\"{prov_str}\""));
         }
         let raw_samples: Vec<Vec<u8>> = proof
             .audited_pad_samples
@@ -10609,6 +11499,9 @@ mod tests {
             &proof.challenged_slots_tag,
             proof.qkd_telemetry.qber.to_bits(),
             proof.qkd_telemetry.sifted_bits as u64,
+            proof.qkd_telemetry.signal_yield.to_bits(),
+            proof.qkd_telemetry.decoy_yield.to_bits(),
+            proof.qkd_telemetry.vacuum_yield.to_bits(),
             proof.qkd_telemetry.decoy_yield_ratio.to_bits(),
             proof.qkd_telemetry.single_photon_yield_lower_bound.to_bits(),
             receipt.counterparty_id,
@@ -10619,6 +11512,7 @@ mod tests {
             proof.pss_refreshes_completed,
             payout_str,
             difficulty_nonce,
+            provenance.map(|(_, p)| pop_provenance_wire_tag(p)),
         );
         let sig_hex = hex_encode(&key.sign_message(&msg).ots_sig_bytes);
         body.push_str(&format!(",\"validator_sig_hex\":\"{sig_hex}\"}}"));
@@ -12622,6 +13516,9 @@ mod tests {
             &proof.challenged_slots_tag,
             proof.qkd_telemetry.qber.to_bits(),
             proof.qkd_telemetry.sifted_bits as u64,
+            proof.qkd_telemetry.signal_yield.to_bits(),
+            proof.qkd_telemetry.decoy_yield.to_bits(),
+            proof.qkd_telemetry.vacuum_yield.to_bits(),
             proof.qkd_telemetry.decoy_yield_ratio.to_bits(),
             proof.qkd_telemetry.single_photon_yield_lower_bound.to_bits(),
             rcpt.counterparty_id,
@@ -12632,6 +13529,7 @@ mod tests {
             1,
             "",
             Some(0),
+            None,
         );
         let sig_submit = k0.sign_message(&submit_msg);
         let sig_submit_hex: String = sig_submit
@@ -13622,6 +14520,8 @@ mod tests {
                                 203, 0, 113, i as u8,
                             ))),
                             announced_at_secs: now_unix_secs(),
+                            last_probe_secs: 0,
+                            consecutive_failures: 0,
                         },
                     );
                 }
@@ -15040,9 +15940,16 @@ mod tests {
             let cp_msg =
                 pop_http_receipt_sign_bytes(&tampered_rcpt, PopTransportProvenance::Tier1EtsiQkd);
             let cp_sig = keys[cp_id as usize].sign_message(&cp_msg);
-            let base_json = sign_pop_submit_body(&proof, &tampered_rcpt, "", Some(nonce), keys[0]);
+            let base_json = sign_pop_submit_body_with_provenance(
+                &proof,
+                &tampered_rcpt,
+                "",
+                Some(nonce),
+                Some(("tier1_etsi_qkd", PopTransportProvenance::Tier1EtsiQkd)),
+                keys[0],
+            );
             let enriched_json = format!(
-                "{},\"provenance\":\"tier1_etsi_qkd\",\"counterparty_sig_hex\":\"{}\"}}",
+                "{},\"counterparty_sig_hex\":\"{}\"}}",
                 &base_json[..base_json.len() - 1],
                 hex_encode(&cp_sig.ots_sig_bytes),
             );
@@ -15276,5 +16183,470 @@ mod tests {
             assert_eq!(restored.verified_receipt.contribution.pad_pages_supplied, 5);
         }
         let _ = std::fs::remove_dir_all(&dir_h7);
+    }
+
+    #[test]
+    fn test_v62_public_mining_work_submit_persist_and_freeze() {
+        let dir = std::env::temp_dir().join(format!(
+            "vernam_v62_pubmine_{}_{}",
+            std::process::id(),
+            random_field_elem() as u64
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = TestnetConfig {
+            bind_addr: "127.0.0.1:0".to_string(),
+            num_buckets: 4,
+            max_accounts: 64,
+            data_dir: Some(dir.clone()),
+        };
+        let payout_addr = VernamAddress::from_bytes([0x42; 32]);
+        let payout_bech32 = payout_addr.to_bech32m(Network::Testnet);
+        let zero_bech32 = VernamAddress::from_bytes([0u8; 32]).to_bech32m(Network::Testnet);
+
+        let (mined_work_hash, mined_reward) = {
+            let state = Arc::new(Mutex::new(TestnetState::new(cfg.clone()).unwrap()));
+            let work_resp = TestnetServer::route_request(&state, &HttpRequest::get("/mine/work"));
+            assert_eq!(work_resp.status_code, 200);
+            assert!(work_resp.body.contains("\"mining_enabled\":true"));
+            let height = parse_json_u64(&work_resp.body, "height").unwrap();
+            assert_eq!(height, 0);
+            let diff = parse_json_u64(&work_resp.body, "network_difficulty").unwrap();
+            assert!(diff >= PUBLIC_MINING_MIN_DIFF_DEVNET);
+            let reward = parse_json_u64(&work_resp.body, "reward_vern").unwrap();
+            assert_eq!(reward, PUBLIC_MINING_BLOCK_REWARD_VERN);
+            let chal_hex = parse_json_str(&work_resp.body, "challenge_hex").unwrap();
+            let chal = parse_hex_32(&chal_hex).unwrap();
+
+            // Zero address rejected (400).
+            let r_zero = TestnetServer::route_request(
+                &state,
+                &HttpRequest::post_json(
+                    "/mine/submit",
+                    format!(
+                        "{{\"height\":0,\"challenge_hex\":\"{chal_hex}\",\"payout_address\":\"{zero_bech32}\",\"nonce\":0}}"
+                    ),
+                ),
+            );
+            assert_eq!(r_zero.status_code, 400);
+
+            // Find an invalid nonce and a valid nonce.
+            let mut bad_nonce = None;
+            let mut good_nonce = None;
+            for n in 0..100_000u64 {
+                let d = compute_public_mining_pow_digest(&chal, &payout_bech32, n);
+                if NetworkDifficultyController::meets_target(&d, diff) {
+                    if good_nonce.is_none() {
+                        good_nonce = Some((n, d));
+                    }
+                } else if bad_nonce.is_none() {
+                    bad_nonce = Some(n);
+                }
+                if bad_nonce.is_some() && good_nonce.is_some() {
+                    break;
+                }
+            }
+            let bad_n = bad_nonce.expect("must find non-matching nonce");
+            let (good_n, good_digest) = good_nonce.expect("must find matching PoW nonce");
+
+            // Bad PoW rejected (400).
+            let r_bad = TestnetServer::route_request(
+                &state,
+                &HttpRequest::post_json(
+                    "/mine/submit",
+                    format!(
+                        "{{\"height\":0,\"challenge_hex\":\"{chal_hex}\",\"payout_address\":\"{payout_bech32}\",\"nonce\":{bad_n}}}"
+                    ),
+                ),
+            );
+            assert_eq!(r_bad.status_code, 400);
+
+            // Valid PoW accepted (200), credits balance, conserves supply.
+            let r_ok = TestnetServer::route_request(
+                &state,
+                &HttpRequest::post_json(
+                    "/mine/submit",
+                    format!(
+                        "{{\"height\":0,\"challenge_hex\":\"{chal_hex}\",\"payout_address\":\"{payout_bech32}\",\"nonce\":{good_n}}}"
+                    ),
+                ),
+            );
+            assert_eq!(r_ok.status_code, 200, "valid PoW must succeed: {}", r_ok.body);
+            assert_eq!(parse_json_u64(&r_ok.body, "payout_vern"), Some(reward));
+            assert_eq!(parse_json_u64(&r_ok.body, "next_height"), Some(1));
+
+            // Stale height 0 rejected with 409 Conflict + fresh work template.
+            let r_stale = TestnetServer::route_request(
+                &state,
+                &HttpRequest::post_json(
+                    "/mine/submit",
+                    format!(
+                        "{{\"height\":0,\"challenge_hex\":\"{chal_hex}\",\"payout_address\":\"{payout_bech32}\",\"nonce\":{good_n}}}"
+                    ),
+                ),
+            );
+            assert_eq!(r_stale.status_code, 409, "stale height must return 409: {}", r_stale.body);
+            assert_eq!(parse_json_u64(&r_stale.body, "height"), Some(1));
+
+            {
+                let g = state.lock().unwrap();
+                assert_eq!(g.public_mining_height, 1);
+                assert_eq!(g.prev_work_hash, good_digest);
+                assert_eq!(g.address_balances.get(&payout_addr).copied(), Some(reward));
+                assert!(g.tokenomics.check_invariants().is_ok());
+            }
+            (good_digest, reward)
+        };
+
+        // Restart from disk: VTNAUX10 restores public_mining_height, prev_work_hash, and balance!
+        {
+            let state2 = Arc::new(Mutex::new(TestnetState::new(cfg).unwrap()));
+            {
+                let mut g = state2.lock().unwrap();
+                assert_eq!(g.public_mining_height, 1);
+                assert_eq!(g.prev_work_hash, mined_work_hash);
+                assert_eq!(g.address_balances.get(&payout_addr).copied(), Some(mined_reward));
+                assert!(g.tokenomics.check_invariants().is_ok());
+
+                // Trigger Emergency Safety Freeze -> POST /mine/submit MUST return 503!
+                g.finality_guard.restore_safety_freeze(
+                    vec![0, 1],
+                    Some("test freeze".to_string()),
+                    true,
+                );
+            }
+            let work_frozen = TestnetServer::route_request(&state2, &HttpRequest::get("/mine/work"));
+            assert_eq!(work_frozen.status_code, 200);
+            assert!(work_frozen.body.contains("\"mining_enabled\":false"));
+            let chal1 = parse_json_str(&work_frozen.body, "challenge_hex").unwrap();
+            let r_frozen = TestnetServer::route_request(
+                &state2,
+                &HttpRequest::post_json(
+                    "/mine/submit",
+                    format!(
+                        "{{\"height\":1,\"challenge_hex\":\"{chal1}\",\"payout_address\":\"{payout_bech32}\",\"nonce\":0}}"
+                    ),
+                ),
+            );
+            assert_eq!(r_frozen.status_code, 503, "frozen chain must reject /mine/submit with 503");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_v62_cross_node_mined_block_gossip_sync() {
+        let server_a = TestnetServer::bind(TestnetConfig {
+            bind_addr: "127.0.0.1:0".to_string(),
+            num_buckets: 4,
+            max_accounts: 64,
+            data_dir: None,
+        })
+        .expect("bind node A");
+        let server_b = TestnetServer::bind(TestnetConfig {
+            bind_addr: "127.0.0.1:0".to_string(),
+            num_buckets: 4,
+            max_accounts: 64,
+            data_dir: None,
+        })
+        .expect("bind node B");
+        let addr_b = server_b.local_addr().unwrap().to_string();
+        let state_a = server_a.state();
+        let state_b = server_b.state();
+
+        // Run Node B to serve /health (probe) + /p2p/mined_block (gossip).
+        let b_handle = thread::spawn(move || {
+            server_b.serve_n_requests(2);
+        });
+
+        let ann = TestnetServer::route_request(
+            &state_a,
+            &HttpRequest::post_json(
+                "/p2p/announce",
+                format!("{{\"addr\":\"{addr_b}\",\"node_id\":2,\"height\":0}}"),
+            ),
+        );
+        assert_eq!(ann.status_code, 200);
+        assert!(TestnetServer::probe_external_peer_health(&state_a, &addr_b));
+
+        // Mine a real block on Node A.
+        let payout_addr = VernamAddress::from_bytes([0x55; 32]);
+        let payout_bech32 = payout_addr.to_bech32m(Network::Testnet);
+        let work = TestnetServer::route_request(&state_a, &HttpRequest::get("/mine/work"));
+        let chal_hex = parse_json_str(&work.body, "challenge_hex").unwrap();
+        let chal = parse_hex_32(&chal_hex).unwrap();
+        let diff = parse_json_u64(&work.body, "network_difficulty").unwrap();
+        let reward = parse_json_u64(&work.body, "reward_vern").unwrap();
+
+        let mut winning_nonce = 0u64;
+        for n in 0..100_000u64 {
+            let d = compute_public_mining_pow_digest(&chal, &payout_bech32, n);
+            if NetworkDifficultyController::meets_target(&d, diff) {
+                winning_nonce = n;
+                break;
+            }
+        }
+        let submit = TestnetServer::route_request(
+            &state_a,
+            &HttpRequest::post_json(
+                "/mine/submit",
+                format!(
+                    "{{\"height\":0,\"challenge_hex\":\"{chal_hex}\",\"payout_address\":\"{payout_bech32}\",\"nonce\":{winning_nonce}}}"
+                ),
+            ),
+        );
+        assert_eq!(submit.status_code, 200, "Node A submit failed: {}", submit.body);
+
+        // Wait for Node B to receive and process the gossiped /p2p/mined_block.
+        let _ = b_handle.join();
+        let (a_height, a_prev, a_bal) = {
+            let ga = state_a.lock().unwrap();
+            (
+                ga.public_mining_height,
+                ga.prev_work_hash,
+                ga.address_balances.get(&payout_addr).copied().unwrap_or(0),
+            )
+        };
+        let (b_height, b_prev, b_bal, b_inv_ok) = {
+            let gb = state_b.lock().unwrap();
+            (
+                gb.public_mining_height,
+                gb.prev_work_hash,
+                gb.address_balances.get(&payout_addr).copied().unwrap_or(0),
+                gb.tokenomics.check_invariants().is_ok(),
+            )
+        };
+        assert_eq!(a_height, 1);
+        assert_eq!(b_height, 1, "Node B must sync public_mining_height via /p2p/mined_block");
+        assert_eq!(a_prev, b_prev, "Node B prev_work_hash must match Node A");
+        assert_eq!(a_bal, reward);
+        assert_eq!(b_bal, reward, "Node B must credit exact mined payout to miner address");
+        assert!(b_inv_ok, "Node B tokenomics conservation must hold");
+
+        // Re-delivering the same mined block to Node B is idempotent (duplicate:true, no double credit).
+        let dup_resp = TestnetServer::route_request(
+            &state_b,
+            &HttpRequest::post_json(
+                "/p2p/mined_block",
+                format!(
+                    "{{\"height\":0,\"challenge_hex\":\"{chal_hex}\",\"prev_work_hash\":\"{}\",\"payout_address\":\"{payout_bech32}\",\"nonce\":{winning_nonce},\"required_diff\":{diff}}}",
+                    hex_encode(&[0u8; 32])
+                ),
+            ),
+        );
+        assert_eq!(dup_resp.status_code, 200);
+        assert!(dup_resp.body.contains("\"duplicate\":true"));
+        assert_eq!(
+            state_b.lock().unwrap().address_balances.get(&payout_addr).copied(),
+            Some(reward)
+        );
+    }
+
+    #[test]
+    fn test_v62_background_peer_health_probe_loop_promotes_live_peer() {
+        let server = TestnetServer::bind(TestnetConfig {
+            bind_addr: "127.0.0.1:0".to_string(),
+            num_buckets: 4,
+            max_accounts: 64,
+            data_dir: None,
+        })
+        .expect("bind server");
+        let state = server.state();
+
+        let live_peer = TcpListener::bind("127.0.0.1:0").expect("bind live peer");
+        let live_peer_addr = live_peer.local_addr().unwrap().to_string();
+        let stop_peer = Arc::new(AtomicBool::new(false));
+        let stop_peer_c = Arc::clone(&stop_peer);
+        let _ = live_peer.set_nonblocking(true);
+        let peer_handle = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !stop_peer_c.load(Ordering::Acquire) && Instant::now() < deadline {
+                if let Ok((mut s, _)) = live_peer.accept() {
+                    let _ = s.set_nonblocking(false);
+                    let _ = s.set_read_timeout(Some(Duration::from_millis(200)));
+                    let mut buf = [0u8; 256];
+                    let _ = s.read(&mut buf);
+                    let _ = s.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\n\r\n{\"status\":\"ok\"}",
+                    );
+                    let _ = s.flush();
+                } else {
+                    thread::sleep(Duration::from_millis(15));
+                }
+            }
+        });
+
+        let ann = TestnetServer::route_request(
+            &state,
+            &HttpRequest::post_json(
+                "/p2p/announce",
+                format!("{{\"addr\":\"{live_peer_addr}\",\"node_id\":88,\"height\":1}}"),
+            ),
+        );
+        assert_eq!(ann.status_code, 200);
+        assert!(
+            !TestnetServer::route_request(&state, &HttpRequest::get("/p2p/peers"))
+                .body
+                .contains(&live_peer_addr)
+        );
+
+        server.start_peer_health_probe_loop_with_interval(Duration::from_millis(50));
+        let mut promoted = false;
+        for _ in 0..40 {
+            let peers = TestnetServer::route_request(&state, &HttpRequest::get("/p2p/peers"));
+            if peers.body.contains(&live_peer_addr) {
+                promoted = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        server.stop_peer_health_probe_loop();
+        stop_peer.store(true, Ordering::Release);
+        let _ = peer_handle.join();
+        assert!(
+            promoted,
+            "background peer health probe loop must automatically promote live peer to GET /p2p/peers"
+        );
+    }
+
+    #[test]
+    fn test_v62_observability_healthz_ready_and_metrics() {
+        let state = Arc::new(Mutex::new(TestnetState::new(TestnetConfig::default()).unwrap()));
+
+        let hz = TestnetServer::route_request(&state, &HttpRequest::get("/healthz"));
+        assert_eq!(hz.status_code, 200);
+        assert!(hz.body.contains("\"status\":\"alive\""));
+        assert!(hz.body.contains(env!("CARGO_PKG_VERSION")));
+
+        let ready_ok = TestnetServer::route_request(&state, &HttpRequest::get("/ready"));
+        assert_eq!(ready_ok.status_code, 200);
+        assert!(ready_ok.body.contains("\"status\":\"ready\""));
+
+        let metrics = TestnetServer::route_request(&state, &HttpRequest::get("/metrics"));
+        assert_eq!(metrics.status_code, 200);
+        assert_eq!(metrics.content_type, "text/plain; version=0.0.4; charset=utf-8");
+        for name in [
+            "vernam_block_height",
+            "vernam_public_mining_height",
+            "vernam_safety_frozen",
+            "vernam_peers_verified",
+            "vernam_peers_announced",
+            "vernam_circulating_supply_vern",
+            "vernam_total_burned_vern",
+            "vernam_total_minted_vern",
+            "vernam_network_difficulty",
+            "vernam_active_validators",
+            "vernam_hardened_mode",
+            "vernam_uptime_seconds",
+        ] {
+            assert!(
+                metrics.body.contains(name),
+                "GET /metrics missing required Prometheus metric: {name}"
+            );
+        }
+
+        // Freeze chain -> GET /ready MUST return 503 and /metrics MUST report vernam_safety_frozen 1!
+        state.lock().unwrap().finality_guard.restore_safety_freeze(
+            vec![0, 1],
+            Some("obs freeze test".to_string()),
+            true,
+        );
+        let ready_frozen = TestnetServer::route_request(&state, &HttpRequest::get("/ready"));
+        assert_eq!(ready_frozen.status_code, 503);
+        let metrics_frozen = TestnetServer::route_request(&state, &HttpRequest::get("/metrics"));
+        assert!(metrics_frozen.body.contains("vernam_safety_frozen 1"));
+    }
+
+    #[test]
+    fn test_v62_h15_signed_provenance_and_qkd_yields() {
+        let keys = [
+            devnet_genesis_validator_key(0),
+            devnet_genesis_validator_key(1),
+            devnet_genesis_validator_key(2),
+            devnet_genesis_validator_key(3),
+        ];
+        let state = Arc::new(Mutex::new(TestnetState::new(TestnetConfig::default()).unwrap()));
+        let req_bond = state.lock().unwrap().tokenomics.config().required_bond;
+
+        let mut batch = PopMiner::mine_pad_batch(0, 8, 8).unwrap();
+        let commit = PopMiner::commit_batch_for_epoch(&batch, 0);
+        let r_c = TestnetServer::route_request(
+            &state,
+            &HttpRequest::post_json("/pop/commit", sign_pop_commit_body(&commit, &keys[0])),
+        );
+        assert_eq!(r_c.status_code, 200);
+        let (ep, _, cp_id, ch, diff) = parse_challenge_only(0, &r_c.body);
+        let rcpt = request_devnet_cosign(&state, 0, ep, &batch);
+        let proof = PopMiner::answer_challenge(&mut batch, &ch).with_liveness(1, 1);
+        let (nonce, _) = crate::pop_mining::grind_pop_difficulty_nonce(
+            ch.challenge_r,
+            &commit.batch_commitment,
+            "",
+            diff,
+            0,
+            100_000,
+        )
+        .unwrap();
+
+        let signed_tier1 = sign_pop_submit_body_with_provenance(
+            &proof,
+            &rcpt,
+            "",
+            Some(nonce),
+            Some(("tier1_etsi_qkd", PopTransportProvenance::Tier1EtsiQkd)),
+            &keys[0],
+        );
+
+        // 1. Byzantine counterparty / MITM downgrades provenance tier1_etsi_qkd -> tier4_courier_vault:
+        //    MUST fail 401 without slashing or consuming the pending PoP commit!
+        let downgraded = signed_tier1.replace("tier1_etsi_qkd", "tier4_courier_vault");
+        let r_down = TestnetServer::route_request(
+            &state,
+            &HttpRequest::post_json("/pop/submit", downgraded),
+        );
+        assert_eq!(r_down.status_code, 401, "H-15: downgraded provenance MUST fail 401");
+        assert!(state.lock().unwrap().pending_pop_commits.contains_key(&0));
+        assert_eq!(state.lock().unwrap().tokenomics.vault(0).unwrap().bond, req_bond);
+
+        // 2. MITM mutates signal_yield_bits / decoy_yield_bits / vacuum_yield_bits:
+        //    MUST fail 401 without slashing or consuming the pending PoP commit!
+        let old_sig_y = format!("\"signal_yield_bits\":{}", proof.qkd_telemetry.signal_yield.to_bits());
+        let new_sig_y = format!("\"signal_yield_bits\":{}", proof.qkd_telemetry.signal_yield.to_bits() ^ 1);
+        let tampered_yield = signed_tier1.replace(&old_sig_y, &new_sig_y);
+        assert_ne!(tampered_yield, signed_tier1);
+        let r_yield = TestnetServer::route_request(
+            &state,
+            &HttpRequest::post_json("/pop/submit", tampered_yield),
+        );
+        assert_eq!(r_yield.status_code, 401, "H-15: mutated signal_yield_bits MUST fail 401");
+        assert!(state.lock().unwrap().pending_pop_commits.contains_key(&0));
+
+        // 3. Explicit zero-weight simulated_devnet provenance (even when validly signed) MUST fail 400 + rollback!
+        let signed_sim = sign_pop_submit_body_with_provenance(
+            &proof,
+            &rcpt,
+            "",
+            Some(nonce),
+            Some(("simulated_devnet", PopTransportProvenance::SimulatedDevnet)),
+            &keys[0],
+        );
+        let r_sim = TestnetServer::route_request(
+            &state,
+            &HttpRequest::post_json("/pop/submit", signed_sim),
+        );
+        assert_eq!(r_sim.status_code, 400, "H-15: explicit simulated_devnet (0 bps) MUST be rejected with 400: {}", r_sim.body);
+        assert!(state.lock().unwrap().pending_pop_commits.contains_key(&0));
+
+        // 4. Genuine untampered tier1_etsi_qkd submission with counterparty_sig_hex MUST succeed 200!
+        let cp_msg = pop_http_receipt_sign_bytes(&rcpt, PopTransportProvenance::Tier1EtsiQkd);
+        let cp_sig = keys[cp_id as usize].sign_message(&cp_msg);
+        let full_valid = format!(
+            "{},\"counterparty_sig_hex\":\"{}\"}}",
+            &signed_tier1[..signed_tier1.len() - 1],
+            hex_encode(&cp_sig.ots_sig_bytes),
+        );
+        let r_ok = TestnetServer::route_request(
+            &state,
+            &HttpRequest::post_json("/pop/submit", full_valid),
+        );
+        assert_eq!(r_ok.status_code, 200, "H-15: genuine signed tier1_etsi_qkd must succeed: {}", r_ok.body);
     }
 }
