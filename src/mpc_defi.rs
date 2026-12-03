@@ -20,7 +20,7 @@
 //!    verified via a single blinded RLC enforcing binary one-hot constraints, while tally
 //!    accumulation is 100% linear (`mpc_add` / `mpc_scale`, 0 Beaver triples per tally addition).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 
 use crate::field::{add_mod, mul_mod, random_nonzero_field_elem, zeroize_slice, zeroize_u128};
@@ -2171,9 +2171,18 @@ pub struct ConfidentialBallotBox {
     registered_total_weight: u64,
     /// Snapshot voter registry (`voter_id -> (authorized_weight, auth_key)`; C-13).
     registered_voters: BTreeMap<u64, (u64, [u8; 32])>,
-    seen_voters: HashSet<u64>,
+    /// Disjoint voter domain permitted to cast directly into this box/shard (`None` = unsharded root; H-12).
+    active_voter_domain: Option<BTreeSet<u64>>,
+    /// Voters delegated to active disjoint shards and awaiting `merge_linear` (H-12).
+    delegated_voters: BTreeSet<u64>,
+    /// Anti-Beaver-drain guard inserted pre-RLC (never poisons `merge_linear`; H-12).
+    attempted_voters: HashSet<u64>,
+    /// Voters whose ballots passed RLC and were committed to `tally_shares` (checked in `merge_linear`; H-12).
+    cast_voters: HashSet<u64>,
     seen_ballot_commitments: HashSet<[u8; 32]>,
     tally_shares: Vec<Vec<u128>>,
+    /// One-way latch freezing `registered_voters` once sharding starts or explicitly frozen (M-06).
+    snapshot_frozen: bool,
     /// One-way latch set on `tally_and_reveal(&mut self)` to prevent differential ballot leaks (H-23).
     tallied: bool,
     cached_tally: Option<BallotTallyResult>,
@@ -2243,9 +2252,13 @@ impl ConfidentialBallotBox {
             total_weight: 0,
             registered_total_weight: 0,
             registered_voters: BTreeMap::new(),
-            seen_voters: HashSet::new(),
+            active_voter_domain: None,
+            delegated_voters: BTreeSet::new(),
+            attempted_voters: HashSet::new(),
+            cast_voters: HashSet::new(),
             seen_ballot_commitments: HashSet::new(),
             tally_shares,
+            snapshot_frozen: false,
             tallied: false,
             cached_tally: None,
         })
@@ -2263,10 +2276,16 @@ impl ConfidentialBallotBox {
         self.tallied
     }
 
-    /// Register an authorized snapshot voter `(voter_id, authorized_weight, auth_key)` (C-13).
+    /// Permanently freeze the snapshot voter registry against any further registrations (M-06).
+    pub fn freeze_snapshot(&mut self) {
+        self.snapshot_frozen = true;
+    }
+
+    /// Register an authorized snapshot voter `(voter_id, authorized_weight, auth_key)` (C-13, M-06).
     ///
-    /// Enforces `authorized_weight >= 1` and checked total registered weight `<= u64::MAX`,
-    /// zeroizes any replaced key, and rejects registration once tallied.
+    /// Enforces `authorized_weight >= 1`, strict immutability of already-registered voters (no
+    /// post-registration or post-vote weight mutation), snapshot freeze once sharded, and checked
+    /// total registered weight `<= u64::MAX`.
     pub fn register_voter(
         &mut self,
         voter_id: u64,
@@ -2276,27 +2295,32 @@ impl ConfidentialBallotBox {
         if self.tallied {
             return Err(MpcDefiError::BallotBoxAlreadyTallied);
         }
+        if self.snapshot_frozen {
+            return Err(MpcDefiError::InvalidBallot(
+                "M-06: snapshot voter registry is frozen after sharding or explicit freeze",
+            ));
+        }
         if authorized_weight == 0 {
             return Err(MpcDefiError::InvalidBallot(
                 "registered voter authorized_weight must be >= 1",
             ));
         }
-        let prev_weight = self
-            .registered_voters
-            .get(&voter_id)
-            .map_or(0u64, |&(w, _)| w);
-        let base_weight = self.registered_total_weight.saturating_sub(prev_weight);
-        let next_reg_weight = base_weight
+        if self.registered_voters.contains_key(&voter_id)
+            || self.cast_voters.contains(&voter_id)
+            || self.attempted_voters.contains(&voter_id)
+        {
+            return Err(MpcDefiError::InvalidBallot(
+                "M-06: registered voter weight and auth_key are immutable",
+            ));
+        }
+        let next_reg_weight = self
+            .registered_total_weight
             .checked_add(authorized_weight)
             .ok_or(MpcDefiError::InvalidBallot(
                 "C-13: registered snapshot voter weight exceeds u64::MAX",
             ))?;
-        if let Some((_, mut old_key)) = self
-            .registered_voters
-            .insert(voter_id, (authorized_weight, auth_key))
-        {
-            zeroize_slice(&mut old_key);
-        }
+        self.registered_voters
+            .insert(voter_id, (authorized_weight, auth_key));
         self.registered_total_weight = next_reg_weight;
         Ok(())
     }
@@ -2311,13 +2335,54 @@ impl ConfidentialBallotBox {
         )
     }
 
-    /// Create an independent shard [`ConfidentialBallotBox`] inheriting `self`'s exact
-    /// `proposal_id`, committee parameters, and snapshot voter registry (`C-13`), ready for
-    /// parallel ballot accumulation and zero-Beaver-triple [`Self::merge_linear`].
-    pub fn new_shard(&self) -> Result<Self, MpcDefiError> {
+    /// Carve out an independent shard [`ConfidentialBallotBox`] owning the strictly disjoint
+    /// subset `shard_voters` of `self`'s registered snapshot voters (`C-13`, `H-12`, `M-06`).
+    ///
+    /// Freezes `self`'s snapshot registry, removes `shard_voters` from `self`'s active voting
+    /// domain so no voter can cast or poison two shards, and restricts the returned shard to accept
+    /// ballots ONLY from `shard_voters` for zero-Beaver-triple [`Self::merge_linear`].
+    pub fn new_shard(
+        &mut self,
+        shard_voters: impl IntoIterator<Item = u64>,
+    ) -> Result<Self, MpcDefiError> {
         if self.tallied {
             return Err(MpcDefiError::BallotBoxAlreadyTallied);
         }
+        let shard_set: BTreeSet<u64> = shard_voters.into_iter().collect();
+        if shard_set.is_empty() {
+            return Err(MpcDefiError::InvalidParameters(
+                "H-12: shard must own at least one registered voter",
+            ));
+        }
+        let mut shard_registered = BTreeMap::new();
+        let mut shard_total_weight: u64 = 0;
+        for &vid in &shard_set {
+            let Some(&(w, k)) = self.registered_voters.get(&vid) else {
+                return Err(MpcDefiError::InvalidParameters(
+                    "H-12: shard voter is not in snapshot voter registry",
+                ));
+            };
+            if self.delegated_voters.contains(&vid) {
+                return Err(MpcDefiError::InvalidParameters(
+                    "H-12: voter is already delegated to another disjoint shard",
+                ));
+            }
+            if let Some(ref active) = self.active_voter_domain
+                && !active.contains(&vid)
+            {
+                return Err(MpcDefiError::InvalidParameters(
+                    "H-12: voter is outside parent box active domain",
+                ));
+            }
+            if self.cast_voters.contains(&vid) || self.attempted_voters.contains(&vid) {
+                return Err(MpcDefiError::DuplicateVoter { voter_id: vid });
+            }
+            shard_total_weight = shard_total_weight
+                .checked_add(w)
+                .ok_or(MpcDefiError::InvalidBallot("shard voter weight overflow"))?;
+            shard_registered.insert(vid, (w, k));
+        }
+
         let cache = LagrangeCache::new(self.cache.threshold(), self.cache.num_validators())?;
         let mut tally_shares = Vec::with_capacity(self.num_options);
         for _ in 0..self.num_options {
@@ -2327,6 +2392,17 @@ impl ConfidentialBallotBox {
                 self.cache.num_validators(),
             )?);
         }
+
+        // Freeze parent snapshot and remove delegated voters from parent's active domain atomically.
+        self.snapshot_frozen = true;
+        let active_dom = self
+            .active_voter_domain
+            .get_or_insert_with(|| self.registered_voters.keys().copied().collect());
+        for &vid in &shard_set {
+            active_dom.remove(&vid);
+            self.delegated_voters.insert(vid);
+        }
+
         Ok(Self {
             proposal_id: self.proposal_id,
             cache,
@@ -2335,14 +2411,63 @@ impl ConfidentialBallotBox {
             pss_epoch: self.pss_epoch,
             ballots_cast: 0,
             total_weight: 0,
-            registered_total_weight: self.registered_total_weight,
-            registered_voters: self.registered_voters.clone(),
-            seen_voters: HashSet::new(),
+            registered_total_weight: shard_total_weight,
+            registered_voters: shard_registered,
+            active_voter_domain: Some(shard_set),
+            delegated_voters: BTreeSet::new(),
+            attempted_voters: HashSet::new(),
+            cast_voters: HashSet::new(),
             seen_ballot_commitments: HashSet::new(),
             tally_shares,
+            snapshot_frozen: true,
             tallied: false,
             cached_tally: None,
         })
+    }
+
+    /// Deterministically partition all remaining unvoted active voters in `self` into up to
+    /// `num_shards` strictly disjoint parallel shards (`H-12`, `M-06`).
+    pub fn partition_shards(&mut self, num_shards: usize) -> Result<Vec<Self>, MpcDefiError> {
+        if self.tallied {
+            return Err(MpcDefiError::BallotBoxAlreadyTallied);
+        }
+        if num_shards == 0 {
+            return Err(MpcDefiError::InvalidParameters(
+                "num_shards must be >= 1",
+            ));
+        }
+        let eligible: Vec<u64> = match &self.active_voter_domain {
+            Some(dom) => dom
+                .iter()
+                .copied()
+                .filter(|v| !self.cast_voters.contains(v) && !self.attempted_voters.contains(v))
+                .collect(),
+            None => self
+                .registered_voters
+                .keys()
+                .copied()
+                .filter(|v| {
+                    !self.delegated_voters.contains(v)
+                        && !self.cast_voters.contains(v)
+                        && !self.attempted_voters.contains(v)
+                })
+                .collect(),
+        };
+        if eligible.is_empty() {
+            return Err(MpcDefiError::InvalidParameters(
+                "H-12: no eligible unvoted voters to partition into shards",
+            ));
+        }
+        let actual_shards = num_shards.min(eligible.len());
+        let mut buckets: Vec<Vec<u64>> = vec![Vec::new(); actual_shards];
+        for (idx, vid) in eligible.into_iter().enumerate() {
+            buckets[idx % actual_shards].push(vid);
+        }
+        let mut shards = Vec::with_capacity(actual_shards);
+        for bucket in buckets {
+            shards.push(self.new_shard(bucket)?);
+        }
+        Ok(shards)
     }
 
     /// Number of proposal options in this ballot box.
@@ -2435,6 +2560,13 @@ impl ConfidentialBallotBox {
                 "C-13: unregistered voter_id; call register_voter + authenticate",
             ));
         };
+        if let Some(ref domain) = self.active_voter_domain
+            && !domain.contains(&ballot.voter_id)
+        {
+            return Err(MpcDefiError::InvalidParameters(
+                "H-12: voter_id is outside this shard's disjoint voter domain",
+            ));
+        }
         let mut expected_auth = ballot.compute_voter_auth_tag(&self.proposal_id, voter_key);
         let auth_ok = ct_eq_32(&expected_auth, &ballot.voter_auth_tag);
         zeroize_slice(&mut expected_auth);
@@ -2458,7 +2590,9 @@ impl ConfidentialBallotBox {
                 "BeaverPool threshold or committee size mismatch with ballot box LagrangeCache",
             ));
         }
-        if self.seen_voters.contains(&ballot.voter_id) {
+        if self.cast_voters.contains(&ballot.voter_id)
+            || self.attempted_voters.contains(&ballot.voter_id)
+        {
             return Err(MpcDefiError::DuplicateVoter {
                 voter_id: ballot.voter_id,
             });
@@ -2493,9 +2627,9 @@ impl ConfidentialBallotBox {
             .into());
         }
 
-        // C-13: Consume voter anti-replay slot BEFORE popping Beaver triples so a registered voter
-        // cannot repeatedly submit failing one-hot ballots to drain `BeaverPool`!
-        self.seen_voters.insert(ballot.voter_id);
+        // C-13 / H-12: Consume voter anti-Beaver-drain attempt slot BEFORE popping Beaver triples,
+        // keeping `cast_voters` strictly post-RLC so a rejected malformed ballot never poisons merges.
+        self.attempted_voters.insert(ballot.voter_id);
 
         let n = self.cache.num_validators();
         let mut zero_checks = ZeroizeMatrix(Vec::with_capacity(self.num_options + 1));
@@ -2542,20 +2676,21 @@ impl ConfidentialBallotBox {
             let mut old = std::mem::replace(dst, std::mem::take(src));
             zeroize_u128_slice(&mut old);
         }
+        self.cast_voters.insert(ballot.voter_id);
         self.seen_ballot_commitments.insert(witness_commit);
         self.ballots_cast += 1;
         self.total_weight = next_total_weight;
         Ok(())
     }
 
-    /// Homomorphically merge another compatible [`ConfidentialBallotBox`] shard into `self` using
-    /// pure linear `mpc_add` (**0 Beaver triples**).
+    /// Homomorphically merge another compatible disjoint [`ConfidentialBallotBox`] shard into `self`
+    /// using pure linear `mpc_add` (**0 Beaver triples**).
     ///
     /// Enforces `C-13` (`proposal_id` domain binding, snapshot voter registry membership with
     /// matching `(authorized_weight, auth_key)`, `registered_total_weight` cap, duplicate voter
-    /// and duplicate ballot-commitment rejection, checked arithmetic) and `H-19` (atomically seals
-    /// `other.tallied = true` and volatile-zeroizes `other.tally_shares` so merged shards can
-    /// never be independently tallied, appended to, or replayed).
+    /// and duplicate ballot-commitment rejection, checked arithmetic), `H-12` (strictly disjoint
+    /// delegated shard voter domains and post-RLC `cast_voters` tracking), and `H-19` (atomically
+    /// seals `other.tallied = true` and volatile-zeroizes `other.tally_shares`).
     pub fn merge_linear(&mut self, other: &mut Self) -> Result<(), MpcDefiError> {
         if self.tallied || other.tallied {
             return Err(MpcDefiError::BallotBoxAlreadyTallied);
@@ -2574,20 +2709,37 @@ impl ConfidentialBallotBox {
                 "cannot merge ballot boxes with mismatched options or committee parameters",
             ));
         }
-        let mut other_seen_max_weight: u64 = 0;
-        for &voter_id in &other.seen_voters {
-            if self.seen_voters.contains(&voter_id) {
-                return Err(MpcDefiError::DuplicateVoter { voter_id });
+        // H-12: Verify `other` owns a strictly disjoint delegated voter domain carved from `self`.
+        let Some(ref other_domain) = other.active_voter_domain else {
+            return Err(MpcDefiError::InvalidParameters(
+                "H-12: cannot merge unpartitioned ballot box; create shards via new_shard or partition_shards",
+            ));
+        };
+        if !other.delegated_voters.is_empty()
+            || other_domain.is_empty()
+            || other.registered_voters.len() != other_domain.len()
+        {
+            return Err(MpcDefiError::InvalidParameters(
+                "H-12: merged shard has invalid or non-disjoint voter domain",
+            ));
+        }
+        for &vid in other_domain {
+            if !self.delegated_voters.contains(&vid) {
+                return Err(MpcDefiError::InvalidParameters(
+                    "H-12: merged shard voter was not delegated or overlaps an already-merged shard",
+                ));
             }
-            let Some(&(self_weight, ref self_key)) = self.registered_voters.get(&voter_id) else {
+            if self.cast_voters.contains(&vid) {
+                return Err(MpcDefiError::DuplicateVoter { voter_id: vid });
+            }
+            let Some(&(self_weight, ref self_key)) = self.registered_voters.get(&vid) else {
                 return Err(MpcDefiError::InvalidParameters(
                     "C-13: merged shard contains voter not in snapshot voter registry",
                 ));
             };
-            let Some(&(other_weight, ref other_key)) = other.registered_voters.get(&voter_id)
-            else {
+            let Some(&(other_weight, ref other_key)) = other.registered_voters.get(&vid) else {
                 return Err(MpcDefiError::InvalidParameters(
-                    "C-13: merged shard seen voter missing from shard snapshot registry",
+                    "C-13: merged shard domain voter missing from shard snapshot registry",
                 ));
             };
             if self_weight == 0 || self_weight != other_weight || !ct_eq_32(self_key, other_key) {
@@ -2595,13 +2747,29 @@ impl ConfidentialBallotBox {
                     "C-13: merged shard voter weight or auth_key does not match snapshot registry",
                 ));
             }
-            other_seen_max_weight = other_seen_max_weight
+        }
+        let mut other_cast_max_weight: u64 = 0;
+        for &voter_id in &other.cast_voters {
+            if !other_domain.contains(&voter_id) {
+                return Err(MpcDefiError::InvalidParameters(
+                    "H-12: merged shard cast voter is outside shard domain",
+                ));
+            }
+            if self.cast_voters.contains(&voter_id) {
+                return Err(MpcDefiError::DuplicateVoter { voter_id });
+            }
+            let &(self_weight, _) = self.registered_voters.get(&voter_id).ok_or(
+                MpcDefiError::InvalidParameters(
+                    "C-13: merged shard contains voter not in snapshot voter registry",
+                ),
+            )?;
+            other_cast_max_weight = other_cast_max_weight
                 .checked_add(self_weight)
                 .ok_or(MpcDefiError::InvalidBallot("merged vote weight overflow"))?;
         }
-        if other.total_weight > other_seen_max_weight {
+        if other.total_weight > other_cast_max_weight {
             return Err(MpcDefiError::InvalidBallot(
-                "C-13: merged shard total_weight exceeds authorized weight of its seen voters",
+                "C-13: merged shard total_weight exceeds authorized weight of its cast voters",
             ));
         }
         for commit in &other.seen_ballot_commitments {
@@ -2635,7 +2803,12 @@ impl ConfidentialBallotBox {
             let mut old = std::mem::replace(dst, std::mem::take(src));
             zeroize_u128_slice(&mut old);
         }
-        self.seen_voters.extend(other.seen_voters.iter().copied());
+        self.cast_voters.extend(other.cast_voters.iter().copied());
+        self.attempted_voters
+            .extend(other.attempted_voters.iter().copied());
+        for &vid in other_domain {
+            self.delegated_voters.remove(&vid);
+        }
         self.seen_ballot_commitments
             .extend(other.seen_ballot_commitments.iter().copied());
         self.ballots_cast = next_ballots_cast;
@@ -3322,10 +3495,10 @@ mod tests {
         box_main.proactive_refresh_epoch().unwrap();
         assert_eq!(box_main.pss_epoch(), 2);
 
-        // Demonstrate 0-Beaver-triple linear merging of a snapshot-compatible shard box!
+        // Demonstrate 0-Beaver-triple linear merging of a snapshot-compatible disjoint shard box!
         let k6 = vkey(6);
         box_main.register_voter(6, 2, k6).unwrap();
-        let mut box_shard = box_main.new_shard().unwrap();
+        let mut box_shard = box_main.new_shard([6]).unwrap();
         let weighted_ballot = ConfidentialBallot::build_weighted(6, 2, 1, 4, t, n)
             .unwrap()
             .authenticate(box_shard.proposal_id(), &k6);
@@ -3718,5 +3891,133 @@ mod tests {
             .authenticate(amm.pool_id(), s2, &k2);
         amm.execute_swap(&good_s2, &mut amm_pool)
             .expect("M-27: sender s2 must not be blocked by sender s1's nonce 77");
+    }
+
+    #[test]
+    fn test_r12_h12_and_m06_disjoint_governance_shards_and_immutable_voter_snapshot() {
+        let t = DEFAULT_THRESHOLD;
+        let n = DEFAULT_NUM_VALIDATORS;
+        let mut main_box = ConfidentialBallotBox::new_default(3, 1).unwrap();
+        let mut pool = BeaverPool::new_3_of_4(400);
+        let pid = main_box.proposal_id();
+        let vkey = |id: u64| -> [u8; 32] {
+            let mut k = [0u8; 32];
+            k[..8].copy_from_slice(&id.to_le_bytes());
+            k[31] = 0xA5;
+            k
+        };
+
+        // Register voters 1, 2, 3, 4 before partitioning.
+        for vid in 1..=4u64 {
+            main_box.register_voter(vid, 10, vkey(vid)).unwrap();
+        }
+        // M-06: Modifying an already-registered voter's weight/key MUST fail!
+        assert!(
+            main_box.register_voter(1, 1, vkey(1)).is_err(),
+            "M-06: lowering registered voter weight must be rejected"
+        );
+
+        // H-12: Partition into two strictly disjoint shards.
+        let mut shards = main_box.partition_shards(2).unwrap();
+        assert_eq!(shards.len(), 2);
+
+        // M-06: Registering any new voter after sharding freezes snapshot MUST fail!
+        assert!(
+            main_box.register_voter(99, 1, vkey(99)).is_err(),
+            "M-06: register_voter after sharding must fail"
+        );
+        assert!(
+            shards[0].register_voter(99, 1, vkey(99)).is_err(),
+            "M-06: register_voter on shard must fail"
+        );
+
+        // Identify which shard owns voter 1 and which is the other shard.
+        let (owner_idx, other_idx) = if shards[0].registered_voters.contains_key(&1) {
+            (0, 1)
+        } else {
+            (1, 0)
+        };
+
+        // H-12 Variant A & B: Voter 1 tries to submit a valid ballot AND a malformed ballot to the
+        // OTHER shard -> rejected cleanly before touching RLC/cast_voters because domains are disjoint!
+        let v1_valid = ConfidentialBallot::build_weighted(1, 10, 0, 3, t, n)
+            .unwrap()
+            .authenticate(pid, &vkey(1));
+        assert!(
+            shards[other_idx].cast_ballot(&v1_valid, &mut pool).is_err(),
+            "H-12: cross-shard valid ballot must be rejected by disjoint voter domain"
+        );
+        let v1_malformed = ConfidentialBallot {
+            voter_id: 1,
+            weight: 10,
+            option_shares: vec![
+                split_secret(1, t, n).unwrap(),
+                split_secret(1, t, n).unwrap(),
+                split_secret(0, t, n).unwrap(),
+            ],
+            proposal_id: [0u8; 32],
+            voter_auth_tag: [0u8; 32],
+        }
+        .authenticate(pid, &vkey(1));
+        assert!(
+            shards[other_idx].cast_ballot(&v1_malformed, &mut pool).is_err(),
+            "H-12: cross-shard malformed ballot must be rejected"
+        );
+
+        // Voter 1 casts a valid ballot into its own shard; another voter in other_idx submits a
+        // malformed ballot (rejected by RLC, still enters attempted_voters but NOT cast_voters),
+        // while honest voters cast valid ballots. Both shards merge cleanly!
+        shards[owner_idx].cast_ballot(&v1_valid, &mut pool).unwrap();
+        let other_voters: Vec<u64> = shards[other_idx].registered_voters.keys().copied().collect();
+        let bad_vid = other_voters[0];
+        let bad_ballot = ConfidentialBallot {
+            voter_id: bad_vid,
+            weight: 10,
+            option_shares: vec![
+                split_secret(1, t, n).unwrap(),
+                split_secret(1, t, n).unwrap(),
+                split_secret(0, t, n).unwrap(),
+            ],
+            proposal_id: [0u8; 32],
+            voter_auth_tag: [0u8; 32],
+        }
+        .authenticate(pid, &vkey(bad_vid));
+        assert!(matches!(
+            shards[other_idx].cast_ballot(&bad_ballot, &mut pool),
+            Err(MpcDefiError::InvalidBallot(_))
+        ));
+        // Anti-Beaver-drain still holds on same shard:
+        assert_eq!(
+            shards[other_idx].cast_ballot(&bad_ballot, &mut pool),
+            Err(MpcDefiError::DuplicateVoter { voter_id: bad_vid })
+        );
+        // Yet bad_vid is NOT in cast_voters, and honest voter in other_idx succeeds and merges!
+        assert!(!shards[other_idx].cast_voters.contains(&bad_vid));
+        if let Some(&honest_vid) = other_voters.get(1) {
+            let honest_b = ConfidentialBallot::build_weighted(honest_vid, 10, 1, 3, t, n)
+                .unwrap()
+                .authenticate(pid, &vkey(honest_vid));
+            shards[other_idx].cast_ballot(&honest_b, &mut pool).unwrap();
+        }
+
+        let (s0, s1) = shards.split_at_mut(1);
+        main_box.merge_linear(&mut s0[0]).unwrap();
+        main_box.merge_linear(&mut s1[0]).unwrap();
+        let res = main_box.tally_and_reveal().unwrap();
+        assert_eq!(res.option_totals[0], 10);
+        assert_eq!(res.option_totals[1], 10);
+
+        // M-06 Trigger 2: Cannot lower v1 from u64::MAX - 10 to 1 after voting to bypass u64::MAX cap.
+        let mut cap_box = ConfidentialBallotBox::new_default(2, 1).unwrap();
+        let cpid = cap_box.proposal_id();
+        cap_box
+            .register_voter(1, u64::MAX - 10, vkey(1))
+            .unwrap();
+        let b1 = ConfidentialBallot::build_weighted(1, u64::MAX - 10, 0, 2, t, n)
+            .unwrap()
+            .authenticate(cpid, &vkey(1));
+        cap_box.cast_ballot(&b1, &mut pool).unwrap();
+        assert!(cap_box.register_voter(1, 1, vkey(1)).is_err());
+        assert!(cap_box.register_voter(2, 20, vkey(2)).is_err());
     }
 }

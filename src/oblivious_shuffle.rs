@@ -2556,6 +2556,14 @@ impl ObliviousEpochMixer {
                 ));
             }
         }
+        // L-01: Atomically verify that at least 2 Beaver triples are available before popping either.
+        if bank.available_triples() < 2 {
+            return Err(TurboShieldedError::BeaverTriplesExhausted {
+                needed: 2,
+                available: bank.available_triples(),
+            }
+            .into());
+        }
         // Reserve the 2 Beaver triples needed for final SPDZ-IT MAC RLC upfront.
         let mac_triple = bank.pop_triple()?;
         let blind_triple = bank.pop_triple()?;
@@ -2661,6 +2669,14 @@ impl ObliviousEpochMixer {
         }
         verify_nonzero_mac_key_share4(mac_key)?;
 
+        // L-01: Atomically verify that at least 2 Beaver triples are available before popping either.
+        if bank.available_triples() < 2 {
+            return Err(TurboShieldedError::BeaverTriplesExhausted {
+                needed: 2,
+                available: bank.available_triples(),
+            }
+            .into());
+        }
         let mac_triple = bank.pop_triple()?;
         let blind_triple = bank.pop_triple()?;
 
@@ -3143,6 +3159,53 @@ mod tests {
         assert!(AuthenticatedLedgerState::from_shares(bals.clone(), tags.clone(), [0u128; 4]).is_err());
         let zero_shared_kappa = TurboLagrange2Of4::split_secret(0).unwrap();
         assert!(AuthenticatedLedgerState::from_shares(bals, tags, zero_shared_kappa).is_err());
+    }
+
+    #[test]
+    fn test_l01_atomic_beaver_triple_reservation_preserves_single_remaining_triple() {
+        let size = 4;
+        let num_hops = 2;
+        let mixer = ObliviousEpochMixer::new(size, num_hops).unwrap();
+        let mut state = AuthenticatedLedgerState::new_from_plaintext(&[10, 20, 30, 40]).unwrap();
+        let dealers: Vec<DealerShuffleSecret> = (0..num_hops)
+            .map(|k| DealerShuffleSecret::random(k, size).unwrap())
+            .collect();
+        let mut fwd_corrs = Vec::with_capacity(num_hops);
+        let mut inv_corrs = Vec::with_capacity(num_hops);
+        for d in &dealers {
+            let (fwd, inv) = ShuffleMaskCorrelation::generate(d).unwrap().into_parts();
+            fwd_corrs.push(fwd);
+            inv_corrs.push(inv);
+        }
+
+        // Provision exactly 1 Beaver triple (fewer than the 2 required by RLC verification).
+        let mut bank = TurboBeaverBank::new(0, 0, 1);
+        assert_eq!(bank.available_triples(), 1);
+
+        let err_fwd = mixer
+            .execute_shuffle(&mut state, fwd_corrs, &dealers, &mut bank)
+            .unwrap_err();
+        assert_eq!(
+            err_fwd,
+            ObliviousShuffleError::BeaverError(TurboShieldedError::BeaverTriplesExhausted {
+                needed: 2,
+                available: 1,
+            })
+        );
+        // The single remaining triple must still be intact.
+        assert_eq!(bank.available_triples(), 1);
+
+        let err_inv = mixer
+            .compose_client_slot_map(inv_corrs, &dealers, state.mac_key(), &mut bank)
+            .unwrap_err();
+        assert_eq!(
+            err_inv,
+            ObliviousShuffleError::BeaverError(TurboShieldedError::BeaverTriplesExhausted {
+                needed: 2,
+                available: 1,
+            })
+        );
+        assert_eq!(bank.available_triples(), 1);
     }
 }
 

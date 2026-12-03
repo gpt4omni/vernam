@@ -893,12 +893,21 @@ impl TurboCompactBatch {
     }
 }
 
+/// Collision-safe mempool bucket storing contiguous transactions alongside monotonic admission
+/// sequence numbers so stale FIFO entries never evict newly re-inserted transactions (`L-03`).
+#[derive(Default)]
+struct TurboMempoolBucket {
+    txs: Vec<TurboTx>,
+    seqs: Vec<u64>,
+}
+
 /// Bounded, collision-safe O(1) short-ID-indexed mempool supporting BIP-152 compact batch relay
 /// with validator-local sender authentication and bounded FIFO eviction (M-13).
 pub struct TurboMempool {
     round_key: TurboShortIdKey,
-    by_short_id: HashMap<u64, Vec<TurboTx>>,
-    fifo_order: VecDeque<u64>,
+    by_short_id: HashMap<u64, TurboMempoolBucket>,
+    fifo_order: VecDeque<(u64, u64)>,
+    next_admission_seq: u64,
     total_txs: usize,
     max_txs: usize,
     evict_oldest_on_full: bool,
@@ -923,6 +932,7 @@ impl TurboMempool {
             round_key,
             by_short_id: HashMap::new(),
             fifo_order: VecDeque::new(),
+            next_admission_seq: 0,
             total_txs: 0,
             max_txs: MAX_TURBO_MEMPOOL_TXS,
             evict_oldest_on_full: false,
@@ -948,6 +958,7 @@ impl TurboMempool {
             round_key,
             by_short_id: HashMap::with_capacity(cap.min(4096)),
             fifo_order: VecDeque::with_capacity(cap.min(4096)),
+            next_admission_seq: 0,
             total_txs: 0,
             max_txs: cap,
             evict_oldest_on_full: false,
@@ -962,6 +973,7 @@ impl TurboMempool {
             round_key,
             by_short_id: HashMap::with_capacity(cap),
             fifo_order: VecDeque::with_capacity(cap.min(4096)),
+            next_admission_seq: 0,
             total_txs: 0,
             max_txs: MAX_TURBO_MEMPOOL_TXS,
             evict_oldest_on_full: false,
@@ -976,6 +988,7 @@ impl TurboMempool {
             round_key,
             by_short_id: HashMap::with_capacity(cap.min(4096)),
             fifo_order: VecDeque::with_capacity(cap.min(4096)),
+            next_admission_seq: 0,
             total_txs: 0,
             max_txs: cap,
             evict_oldest_on_full: false,
@@ -988,20 +1001,21 @@ impl TurboMempool {
         self.evict_oldest_on_full = enabled;
     }
 
-    /// Evict up to `count` oldest admitted transactions in O(count) amortized time (M-13).
+    /// Evict up to `count` oldest admitted transactions in O(count) amortized time (M-13, L-03).
     pub fn evict_oldest(&mut self, count: usize) -> usize {
         let mut evicted = 0usize;
         while evicted < count {
-            let Some(old_sid) = self.fifo_order.pop_front() else {
+            let Some((old_seq, old_sid)) = self.fifo_order.pop_front() else {
                 break;
             };
             if let Some(bucket) = self.by_short_id.get_mut(&old_sid) {
-                if !bucket.is_empty() {
-                    bucket.remove(0);
+                if let Some(pos) = bucket.seqs.iter().position(|&s| s == old_seq) {
+                    bucket.txs.remove(pos);
+                    bucket.seqs.remove(pos);
                     self.total_txs = self.total_txs.saturating_sub(1);
                     evicted += 1;
                 }
-                if bucket.is_empty() {
+                if bucket.txs.is_empty() {
                     self.by_short_id.remove(&old_sid);
                 }
             }
@@ -1086,9 +1100,56 @@ impl TurboMempool {
         Ok(())
     }
 
+    fn validate_batch_admission(
+        &self,
+        txs: &[TurboTx],
+        explicit_auth: Option<(usize, &[[u8; 32]])>,
+    ) -> Result<Vec<u64>, TurboExpressError> {
+        let mut sids = Vec::with_capacity(txs.len());
+        let mut seen_first: HashMap<u64, usize> = HashMap::with_capacity(txs.len());
+        let mut seen_extra: HashMap<u64, Vec<usize>> = HashMap::new();
+        let mut new_count = 0usize;
+        for (index, tx) in txs.iter().enumerate() {
+            self.validate_tx_for_admission(index, tx, explicit_auth)?;
+            let sid = self.round_key.short_id(tx);
+            sids.push(sid);
+            let existing_bucket = self.by_short_id.get(&sid);
+            if existing_bucket.is_some_and(|b| b.txs.contains(tx)) {
+                continue;
+            }
+            let existing_len = existing_bucket.map_or(0, |b| b.txs.len());
+            let pending_for_sid = if let Some(&first_idx) = seen_first.get(&sid) {
+                if &txs[first_idx] == tx {
+                    continue;
+                }
+                let extra = seen_extra.entry(sid).or_default();
+                if extra.iter().any(|&idx| &txs[idx] == tx) {
+                    continue;
+                }
+                extra.push(index);
+                1 + extra.len()
+            } else {
+                seen_first.insert(sid, index);
+                1
+            };
+            if existing_len.saturating_add(pending_for_sid) > MAX_TURBO_SHORT_ID_BUCKET_DEPTH {
+                return Err(TurboExpressError::InvalidParameters(
+                    "turbo mempool short-ID collision bucket full",
+                ));
+            }
+            new_count += 1;
+        }
+        if !self.evict_oldest_on_full && self.total_txs.saturating_add(new_count) > self.max_txs {
+            return Err(TurboExpressError::InvalidParameters(
+                "turbo mempool capacity exceeded",
+            ));
+        }
+        Ok(sids)
+    }
+
     fn insert_bucketed(&mut self, sid: u64, tx: TurboTx) -> Result<(), TurboExpressError> {
         if let Some(bucket) = self.by_short_id.get(&sid)
-            && bucket.contains(&tx)
+            && bucket.txs.contains(&tx)
         {
             return Ok(());
         }
@@ -1102,13 +1163,16 @@ impl TurboMempool {
             }
         }
         let bucket = self.by_short_id.entry(sid).or_default();
-        if bucket.len() >= MAX_TURBO_SHORT_ID_BUCKET_DEPTH {
+        if bucket.txs.len() >= MAX_TURBO_SHORT_ID_BUCKET_DEPTH {
             return Err(TurboExpressError::InvalidParameters(
                 "turbo mempool short-ID collision bucket full",
             ));
         }
-        bucket.push(tx);
-        self.fifo_order.push_back(sid);
+        let seq = self.next_admission_seq;
+        self.next_admission_seq = self.next_admission_seq.wrapping_add(1);
+        bucket.txs.push(tx);
+        bucket.seqs.push(seq);
+        self.fifo_order.push_back((seq, sid));
         self.total_txs += 1;
         Ok(())
     }
@@ -1135,40 +1199,29 @@ impl TurboMempool {
         Ok(sid)
     }
 
-    /// Admit and index a slice of transactions in O(N), returning their 8-byte short IDs.
+    /// Admit and index a slice of transactions in O(N), returning their 8-byte short IDs (L-02).
     pub fn insert_batch(&mut self, txs: &[TurboTx]) -> Result<Vec<u64>, TurboExpressError> {
-        // Pre-validate all transactions before mutating mempool state.
-        for (index, tx) in txs.iter().enumerate() {
-            self.validate_tx_for_admission(index, tx, None)?;
-        }
+        let sids = self.validate_batch_admission(txs, None)?;
         let reserve_n = txs.len().min(self.max_txs.saturating_sub(self.total_txs));
         self.by_short_id.reserve(reserve_n);
-        let mut sids = Vec::with_capacity(txs.len());
-        for &tx in txs {
-            let sid = self.round_key.short_id(&tx);
+        for (&tx, &sid) in txs.iter().zip(sids.iter()) {
             self.insert_bucketed(sid, tx)?;
-            sids.push(sid);
         }
         Ok(sids)
     }
 
-    /// Admit and index a slice of transactions after verifying validator-local sender authentication (M-13).
+    /// Admit and index a slice of transactions after verifying validator-local sender authentication (M-13, L-02).
     pub fn insert_batch_authenticated(
         &mut self,
         txs: &[TurboTx],
         verifier_id: usize,
         sender_auth_keys: &[[u8; 32]],
     ) -> Result<Vec<u64>, TurboExpressError> {
-        for (index, tx) in txs.iter().enumerate() {
-            self.validate_tx_for_admission(index, tx, Some((verifier_id, sender_auth_keys)))?;
-        }
+        let sids = self.validate_batch_admission(txs, Some((verifier_id, sender_auth_keys)))?;
         let reserve_n = txs.len().min(self.max_txs.saturating_sub(self.total_txs));
         self.by_short_id.reserve(reserve_n);
-        let mut sids = Vec::with_capacity(txs.len());
-        for &tx in txs {
-            let sid = self.round_key.short_id(&tx);
+        for (&tx, &sid) in txs.iter().zip(sids.iter()) {
             self.insert_bucketed(sid, tx)?;
-            sids.push(sid);
         }
         Ok(sids)
     }
@@ -1177,8 +1230,8 @@ impl TurboMempool {
     #[inline(always)]
     pub fn get(&self, short_id: u64) -> Option<TurboTx> {
         let bucket = self.by_short_id.get(&short_id)?;
-        if bucket.len() == 1 {
-            Some(bucket[0])
+        if bucket.txs.len() == 1 {
+            Some(bucket.txs[0])
         } else {
             None
         }
@@ -1188,14 +1241,17 @@ impl TurboMempool {
     pub fn evict_short_ids(&mut self, short_ids: &[u64]) {
         for &sid in short_ids {
             if let Some(removed) = self.by_short_id.remove(&sid) {
-                self.total_txs = self.total_txs.saturating_sub(removed.len());
+                self.total_txs = self.total_txs.saturating_sub(removed.txs.len());
             }
         }
         if self.total_txs == 0 {
             self.fifo_order.clear();
         } else if self.fifo_order.len() > self.total_txs.saturating_mul(2).max(1024) {
-            self.fifo_order
-                .retain(|sid| self.by_short_id.contains_key(sid));
+            self.fifo_order.retain(|&(seq, sid)| {
+                self.by_short_id
+                    .get(&sid)
+                    .is_some_and(|b| b.seqs.contains(&seq))
+            });
         }
     }
 
@@ -1227,7 +1283,7 @@ impl TurboMempool {
         compact: &TurboCompactBatch,
         out: &mut Vec<TurboTx>,
     ) -> Result<(), Vec<usize>> {
-        reconstruct_batch_bucketed(&self.by_short_id, compact, out)
+        reconstruct_batch_with_lookup(|sid| self.get(sid), compact, out)
     }
 
     /// Patch missing indices returned by [`reconstruct_batch`] and index them into the mempool
@@ -1285,10 +1341,8 @@ pub fn build_compact_batch(
     )
 }
 
-/// Reconstruct a full transaction batch from a BIP-152 [`TurboCompactBatch`] against a
-/// collision-safe bucketed `short_id -> Vec<TurboTx>` mempool table (M-13).
-pub fn reconstruct_batch_bucketed(
-    mempool: &HashMap<u64, Vec<TurboTx>>,
+fn reconstruct_batch_with_lookup(
+    lookup_unique: impl Fn(u64) -> Option<TurboTx>,
     compact: &TurboCompactBatch,
     out: &mut Vec<TurboTx>,
 ) -> Result<(), Vec<usize>> {
@@ -1301,15 +1355,6 @@ pub fn reconstruct_batch_bucketed(
     };
     out.clear();
     out.reserve(total);
-
-    let lookup_unique = |sid: u64| -> Option<TurboTx> {
-        let bucket = mempool.get(&sid)?;
-        if bucket.len() == 1 {
-            Some(bucket[0])
-        } else {
-            None
-        }
-    };
 
     if compact.prefilled_txs.is_empty() {
         let mut missing = Vec::new();
@@ -1362,6 +1407,27 @@ pub fn reconstruct_batch_bucketed(
 }
 
 /// Reconstruct a full transaction batch from a BIP-152 [`TurboCompactBatch`] against a
+/// collision-safe bucketed `short_id -> Vec<TurboTx>` mempool table (M-13).
+pub fn reconstruct_batch_bucketed(
+    mempool: &HashMap<u64, Vec<TurboTx>>,
+    compact: &TurboCompactBatch,
+    out: &mut Vec<TurboTx>,
+) -> Result<(), Vec<usize>> {
+    reconstruct_batch_with_lookup(
+        |sid| {
+            let bucket = mempool.get(&sid)?;
+            if bucket.len() == 1 {
+                Some(bucket[0])
+            } else {
+                None
+            }
+        },
+        compact,
+        out,
+    )
+}
+
+/// Reconstruct a full transaction batch from a BIP-152 [`TurboCompactBatch`] against a
 /// `short_id -> TurboTx` map (compatibility wrapper).
 pub fn reconstruct_batch(
     mempool: &HashMap<u64, TurboTx>,
@@ -1397,6 +1463,8 @@ pub struct TurboLedger {
     /// Pre-allocated LIFO undo log `(tagged_account_id, prev_balance, prev_page_id)`.
     undo_log: Vec<(u32, u64, u64)>,
     undo_len: usize,
+    /// Target height of the currently staged uncommitted batch, if any (L-04).
+    staged_height: Option<u64>,
 }
 
 impl fmt::Debug for TurboLedger {
@@ -1466,6 +1534,7 @@ impl TurboLedger {
             sender_auth_keys,
             undo_log: vec![(0u32, 0u64, 0u64); 20_480],
             undo_len: 0,
+            staged_height: None,
         }
     }
 
@@ -1525,6 +1594,7 @@ impl TurboLedger {
     fn rollback_undo_log(&mut self) {
         let len = self.undo_len;
         if len == 0 {
+            self.staged_height = None;
             return;
         }
         let balances = self.balances.as_mut_slice();
@@ -1540,6 +1610,7 @@ impl TurboLedger {
             }
         }
         self.undo_len = 0;
+        self.staged_height = None;
     }
 
     /// Speculatively validate and stage `txs` in-place with zero heap allocations on the steady
@@ -1552,7 +1623,7 @@ impl TurboLedger {
         prev_tag: &[u8; 32],
         txs: &[TurboTx],
     ) -> Result<(), TurboExpressError> {
-        if self.undo_len != 0 {
+        if self.staged_height.is_some() || self.undo_len != 0 {
             return Err(TurboExpressError::InvalidParameters(
                 "cannot stage_batch while a previous staged batch is still uncommitted",
             ));
@@ -1676,6 +1747,7 @@ impl TurboLedger {
             self.rollback_undo_log();
             return Err(err);
         }
+        self.staged_height = Some(height);
         Ok(())
     }
 
@@ -1700,9 +1772,9 @@ impl TurboLedger {
                 quorum: TURBO_QUORUM,
             });
         }
-        // M-16: Mirror `stage_batch` uncommitted-staging guard and checked arithmetic so a prior
-        // uncommitted `undo_log` can never be overwritten or corrupted on rollback.
-        if self.undo_len != 0 {
+        // M-16 / L-04: Mirror `stage_batch` uncommitted-staging guard and checked arithmetic so a prior
+        // uncommitted `undo_log` or empty staged batch can never be overwritten.
+        if self.staged_height.is_some() || self.undo_len != 0 {
             return Err(TurboExpressError::InvalidParameters(
                 "cannot stage_batch_quorum_override while a previous staged batch is still uncommitted",
             ));
@@ -1814,20 +1886,40 @@ impl TurboLedger {
             self.rollback_undo_log();
             return Err(err);
         }
+        self.staged_height = Some(expected_height);
         Ok(())
     }
 
-    /// Finalize the currently staged batch in O(1), advancing `height` and `tip_tag`.
+    /// Finalize the currently staged batch in O(1), advancing `height` and `tip_tag` (L-04).
     #[inline]
-    pub fn commit_staged(&mut self, height: u64, block_tag: [u8; 32]) {
-        assert_eq!(
-            height,
-            self.height.saturating_add(1),
-            "H-10: commit_staged height must advance strictly by +1"
-        );
+    pub fn commit_staged(
+        &mut self,
+        height: u64,
+        block_tag: [u8; 32],
+    ) -> Result<(), TurboExpressError> {
+        let expected_height = self
+            .height
+            .checked_add(1)
+            .ok_or(TurboExpressError::ChainLinkMismatch {
+                expected_height: u64::MAX,
+                got_height: height,
+            })?;
+        if self.staged_height != Some(height) {
+            return Err(TurboExpressError::InvalidParameters(
+                "cannot commit_staged without a matching staged batch",
+            ));
+        }
+        if height != expected_height {
+            return Err(TurboExpressError::ChainLinkMismatch {
+                expected_height,
+                got_height: height,
+            });
+        }
         self.height = height;
         self.tip_tag = block_tag;
         self.undo_len = 0;
+        self.staged_height = None;
+        Ok(())
     }
 
     /// Abort the currently staged batch, restoring exact pre-batch balances and `last_pages`.
@@ -1982,14 +2074,22 @@ impl TurboLinkDeck {
             .get_mut(rel)
             .and_then(Option::take)
             .ok_or(TurboExpressError::OtpDeckExhausted)?;
-        self.drain_consumed_prefix();
 
         let TurboLinkSlot { otp_pad, cw_key } = slot;
         let computed = cw_key.mac_vote_consume(frame.slot_id, frame.from, frame.to, &frame.ciphertext);
         if !ct_eq_16(&computed, &frame.tag) {
             drop(otp_pad);
+            self.drain_consumed_prefix();
             return Err(TurboExpressError::InvalidMac);
         }
+
+        // M-07: Strictly after Carter-Wegman MAC verification succeeds, drop and zeroize any
+        // skipped prior slots in `0..rel` before draining the prefix so unconsumed skipped votes
+        // can never jam prefix draining or retain secret OTP/CW keys forever.
+        for skipped in 0..rel {
+            drop(self.slots[skipped].take());
+        }
+        self.drain_consumed_prefix();
 
         let mut pt = [0u8; VOTE_PAYLOAD_LEN];
         for i in 0..VOTE_PAYLOAD_LEN {
@@ -2677,12 +2777,17 @@ impl PersistentValidator {
             }
 
             if commit_votes >= TURBO_QUORUM {
-                self.ledger.commit_staged(height, proposed_tag);
-                // M-14: Prune unused view seal keys for finalized `height` in O(views).
-                let max_v = view.max(INITIAL_VIEWS_PER_HEIGHT as u64 - 1);
-                for v in 0..=max_v {
-                    self.out_seal_keys.remove(&(height, v));
-                    self.in_seal_keys.remove(&(height, v));
+                if let Err(commit_err) = self.ledger.commit_staged(height, proposed_tag) {
+                    self.ledger.abort_staged();
+                    voters = [false; TURBO_NUM_VALIDATORS];
+                    local_err = Some(commit_err);
+                } else {
+                    // M-14: Prune unused view seal keys for finalized `height` in O(views).
+                    let max_v = view.max(INITIAL_VIEWS_PER_HEIGHT as u64 - 1);
+                    for v in 0..=max_v {
+                        self.out_seal_keys.remove(&(height, v));
+                        self.in_seal_keys.remove(&(height, v));
+                    }
                 }
             } else {
                 self.ledger.abort_staged();
@@ -2740,14 +2845,19 @@ impl PersistentValidator {
                     .stage_batch_quorum_override(proof, height, &prev_tag, batch)
                 {
                     Ok(()) => {
-                        self.ledger.commit_staged(height, proposed_tag);
-                        // M-14: Prune unused view seal keys for finalized `height`.
-                        let max_v = view.max(INITIAL_VIEWS_PER_HEIGHT as u64 - 1);
-                        for v in 0..=max_v {
-                            self.out_seal_keys.remove(&(height, v));
-                            self.in_seal_keys.remove(&(height, v));
+                        if let Err(commit_err) = self.ledger.commit_staged(height, proposed_tag) {
+                            self.ledger.abort_staged();
+                            voters = [false; TURBO_NUM_VALIDATORS];
+                            local_err = Some(commit_err);
+                        } else {
+                            // M-14: Prune unused view seal keys for finalized `height`.
+                            let max_v = view.max(INITIAL_VIEWS_PER_HEIGHT as u64 - 1);
+                            for v in 0..=max_v {
+                                self.out_seal_keys.remove(&(height, v));
+                                self.in_seal_keys.remove(&(height, v));
+                            }
+                            local_err = None;
                         }
-                        local_err = None;
                     }
                     Err(override_err) => {
                         voters = [false; TURBO_NUM_VALIDATORS];
@@ -4051,5 +4161,92 @@ mod tests {
         let dbg = format!("{ledger:?}");
         assert!(dbg.contains("<REDACTED>"));
         assert_eq!(TurboCompactBatch::full_block_wire_bytes(usize::MAX), usize::MAX);
+    }
+
+    #[test]
+    fn test_r12_turbo_express_m07_l02_l03_l04_regressions() {
+        // M-07: Skipped inbound vote slots are zeroized/drained only after MAC verification succeeds.
+        let (mut out_d, mut in_d) = TurboLinkDeck::create_pair(6);
+        let vp0 = [0x11u8; VOTE_PAYLOAD_LEN];
+        let vp1 = [0x22u8; VOTE_PAYLOAD_LEN];
+        let vp2 = [0x33u8; VOTE_PAYLOAD_LEN];
+        let f0 = out_d.seal_vote(0, 1, &vp0).unwrap();
+        let f1 = out_d.seal_vote(0, 1, &vp1).unwrap();
+        let mut f2_forged = out_d.seal_vote(0, 1, &vp2).unwrap();
+        f2_forged.tag[0] ^= 0xFF;
+        assert_eq!(
+            in_d.open_vote(&f2_forged, 0, 1),
+            Err(TurboExpressError::InvalidMac)
+        );
+        assert_eq!(in_d.base_slot_id, 0);
+        assert_eq!(in_d.open_vote(&f1, 0, 1).unwrap(), vp1);
+        assert_eq!(in_d.base_slot_id, 3);
+        assert_eq!(in_d.slots.len(), 3);
+        assert!(in_d.open_vote(&f0, 0, 1).is_err());
+
+        // L-02: Both insert_batch and insert_batch_authenticated are atomic on capacity error.
+        let mut mp_unauth = TurboMempool::with_max_txs(TurboShortIdKey::generate(), 2);
+        let raw_txs = vec![
+            TurboTx::new(0, 1, 10, 1),
+            TurboTx::new(1, 2, 10, 1),
+            TurboTx::new(2, 3, 10, 1),
+        ];
+        assert!(mp_unauth.insert_batch(&raw_txs).is_err());
+        assert_eq!(mp_unauth.len(), 0);
+
+        let auth_keys = vec![[0x55u8; 32]; 4];
+        let mut mp_auth = TurboMempool::new_authenticated(
+            TurboShortIdKey::generate(),
+            2,
+            0,
+            auth_keys.clone(),
+        )
+        .unwrap();
+        let mut signed_txs = Vec::new();
+        for i in 0..3u32 {
+            let mut tx = TurboTx::new(i, (i + 1) % 4, 10, 1);
+            tx.auth_tags[0] = compute_turbo_tx_validator_auth(
+                0,
+                &auth_keys[i as usize],
+                tx.sender_id,
+                tx.recipient_id,
+                tx.amount,
+                tx.page_id,
+            );
+            signed_txs.push(tx);
+        }
+        assert!(mp_auth
+            .insert_batch_authenticated(&signed_txs, 0, &auth_keys)
+            .is_err());
+        assert_eq!(mp_auth.len(), 0);
+
+        // L-03: Stale fifo_order entry after evict_short_ids must not evict re-inserted tx.
+        let mut mp3 = TurboMempool::with_max_txs(TurboShortIdKey::generate(), 2);
+        mp3.set_evict_oldest_on_full(true);
+        let tx_a = TurboTx::new(0, 1, 10, 1);
+        let tx_b = TurboTx::new(1, 2, 10, 1);
+        let tx_c = TurboTx::new(2, 3, 10, 1);
+        let sid_a = mp3.insert(tx_a).unwrap();
+        let sid_b = mp3.insert(tx_b).unwrap();
+        mp3.evict_short_ids(&[sid_a]);
+        assert_eq!(mp3.insert(tx_a).unwrap(), sid_a);
+        let sid_c = mp3.insert(tx_c).unwrap();
+        assert_eq!(mp3.len(), 2);
+        assert!(mp3.get(sid_b).is_none());
+        assert_eq!(mp3.get(sid_a), Some(tx_a));
+        assert_eq!(mp3.get(sid_c), Some(tx_c));
+
+        // L-04: TurboLedger rejects overlapping empty stage_batch, unstaged commit, and u64::MAX.
+        let mut ledger = TurboLedger::new(vec![100, 100]);
+        assert!(ledger.commit_staged(1, [0xAA; 32]).is_err());
+        ledger.stage_batch(1, &TURBO_GENESIS_TAG, &[]).unwrap();
+        assert!(ledger.stage_batch(1, &TURBO_GENESIS_TAG, &[]).is_err());
+        assert!(ledger.commit_staged(2, [0xAA; 32]).is_err());
+        ledger.commit_staged(1, [0xAA; 32]).unwrap();
+        assert_eq!(ledger.height, 1);
+        assert!(ledger.commit_staged(1, [0xBB; 32]).is_err());
+        ledger.height = u64::MAX;
+        assert!(ledger.stage_batch(u64::MAX, &[0xAA; 32], &[]).is_err());
+        assert!(ledger.commit_staged(u64::MAX, [0xCC; 32]).is_err());
     }
 }

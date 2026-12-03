@@ -721,13 +721,23 @@ impl CompactBatchProposal {
     }
 }
 
+/// Collision-safe mempool bucket storing contiguous transactions alongside their monotonic
+/// admission sequence numbers so stale FIFO queue entries can never evict newly inserted
+/// transactions sharing a recycled short ID (`L-03`).
+#[derive(Default)]
+struct FastMempoolBucket {
+    txs: Vec<CompactTx>,
+    seqs: Vec<u64>,
+}
+
 /// High-speed bounded, collision-safe mempool supporting BIP-152-style compact batch relay
 /// using per-round Carter-Wegman universal-hash 64-bit short IDs with validator-local sender
 /// authentication and bounded FIFO eviction (M-13).
 pub struct FastMempool {
     round_key: RoundShortIdKey,
-    by_short_id: HashMap<u64, Vec<CompactTx>>,
-    fifo_order: VecDeque<u64>,
+    by_short_id: HashMap<u64, FastMempoolBucket>,
+    fifo_order: VecDeque<(u64, u64)>,
+    next_admission_seq: u64,
     total_txs: usize,
     max_txs: usize,
     evict_oldest_on_full: bool,
@@ -752,6 +762,7 @@ impl FastMempool {
             round_key,
             by_short_id: HashMap::new(),
             fifo_order: VecDeque::new(),
+            next_admission_seq: 0,
             total_txs: 0,
             max_txs: MAX_FAST_MEMPOOL_TXS,
             evict_oldest_on_full: false,
@@ -777,6 +788,7 @@ impl FastMempool {
             round_key,
             by_short_id: HashMap::with_capacity(cap.min(4096)),
             fifo_order: VecDeque::with_capacity(cap.min(4096)),
+            next_admission_seq: 0,
             total_txs: 0,
             max_txs: cap,
             evict_oldest_on_full: false,
@@ -791,6 +803,7 @@ impl FastMempool {
             round_key,
             by_short_id: HashMap::with_capacity(cap),
             fifo_order: VecDeque::with_capacity(cap.min(4096)),
+            next_admission_seq: 0,
             total_txs: 0,
             max_txs: MAX_FAST_MEMPOOL_TXS,
             evict_oldest_on_full: false,
@@ -805,6 +818,7 @@ impl FastMempool {
             round_key,
             by_short_id: HashMap::with_capacity(cap.min(4096)),
             fifo_order: VecDeque::with_capacity(cap.min(4096)),
+            next_admission_seq: 0,
             total_txs: 0,
             max_txs: cap,
             evict_oldest_on_full: false,
@@ -817,20 +831,21 @@ impl FastMempool {
         self.evict_oldest_on_full = enabled;
     }
 
-    /// Evict up to `count` oldest admitted transactions in O(count) amortized time (M-13).
+    /// Evict up to `count` oldest admitted transactions in O(count) amortized time (M-13, L-03).
     pub fn evict_oldest(&mut self, count: usize) -> usize {
         let mut evicted = 0usize;
         while evicted < count {
-            let Some(old_sid) = self.fifo_order.pop_front() else {
+            let Some((old_seq, old_sid)) = self.fifo_order.pop_front() else {
                 break;
             };
             if let Some(bucket) = self.by_short_id.get_mut(&old_sid) {
-                if !bucket.is_empty() {
-                    bucket.remove(0);
+                if let Some(pos) = bucket.seqs.iter().position(|&s| s == old_seq) {
+                    bucket.txs.remove(pos);
+                    bucket.seqs.remove(pos);
                     self.total_txs = self.total_txs.saturating_sub(1);
                     evicted += 1;
                 }
-                if bucket.is_empty() {
+                if bucket.txs.is_empty() {
                     self.by_short_id.remove(&old_sid);
                 }
             }
@@ -915,34 +930,56 @@ impl FastMempool {
         Ok(())
     }
 
-    fn validate_batch_admission(&self, txs: &[CompactTx]) -> Result<(), FastEngineError> {
+    fn validate_batch_admission(
+        &self,
+        txs: &[CompactTx],
+        explicit_auth: Option<(usize, &[[u8; 32]])>,
+    ) -> Result<Vec<u64>, FastEngineError> {
+        let mut sids = Vec::with_capacity(txs.len());
+        let mut seen_first: HashMap<u64, usize> = HashMap::with_capacity(txs.len());
+        let mut seen_extra: HashMap<u64, Vec<usize>> = HashMap::new();
+        let mut new_count = 0usize;
         for (i, tx) in txs.iter().enumerate() {
-            self.validate_tx_for_admission(i, tx, None)?;
-        }
-        if !self.evict_oldest_on_full {
-            let mut new_count = 0usize;
-            for tx in txs {
-                let sid = self.round_key.short_id(tx);
-                let exists = self
-                    .by_short_id
-                    .get(&sid)
-                    .is_some_and(|b| b.contains(tx));
-                if !exists {
-                    new_count += 1;
-                }
+            self.validate_tx_for_admission(i, tx, explicit_auth)?;
+            let sid = self.round_key.short_id(tx);
+            sids.push(sid);
+            let existing_bucket = self.by_short_id.get(&sid);
+            if existing_bucket.is_some_and(|b| b.txs.contains(tx)) {
+                continue;
             }
-            if self.total_txs.saturating_add(new_count) > self.max_txs {
+            let existing_len = existing_bucket.map_or(0, |b| b.txs.len());
+            let pending_for_sid = if let Some(&first_idx) = seen_first.get(&sid) {
+                if &txs[first_idx] == tx {
+                    continue;
+                }
+                let extra = seen_extra.entry(sid).or_default();
+                if extra.iter().any(|&idx| &txs[idx] == tx) {
+                    continue;
+                }
+                extra.push(i);
+                1 + extra.len()
+            } else {
+                seen_first.insert(sid, i);
+                1
+            };
+            if existing_len.saturating_add(pending_for_sid) > MAX_SHORT_ID_BUCKET_DEPTH {
                 return Err(FastEngineError::InvalidParameters(
-                    "fast mempool capacity exceeded",
+                    "fast mempool short-ID collision bucket full",
                 ));
             }
+            new_count += 1;
         }
-        Ok(())
+        if !self.evict_oldest_on_full && self.total_txs.saturating_add(new_count) > self.max_txs {
+            return Err(FastEngineError::InvalidParameters(
+                "fast mempool capacity exceeded",
+            ));
+        }
+        Ok(sids)
     }
 
     fn insert_bucketed(&mut self, sid: u64, tx: CompactTx) -> Result<(), FastEngineError> {
         if let Some(bucket) = self.by_short_id.get(&sid)
-            && bucket.contains(&tx)
+            && bucket.txs.contains(&tx)
         {
             return Ok(());
         }
@@ -956,13 +993,16 @@ impl FastMempool {
             }
         }
         let bucket = self.by_short_id.entry(sid).or_default();
-        if bucket.len() >= MAX_SHORT_ID_BUCKET_DEPTH {
+        if bucket.txs.len() >= MAX_SHORT_ID_BUCKET_DEPTH {
             return Err(FastEngineError::InvalidParameters(
                 "fast mempool short-ID collision bucket full",
             ));
         }
-        bucket.push(tx);
-        self.fifo_order.push_back(sid);
+        let seq = self.next_admission_seq;
+        self.next_admission_seq = self.next_admission_seq.wrapping_add(1);
+        bucket.txs.push(tx);
+        bucket.seqs.push(seq);
+        self.fifo_order.push_back((seq, sid));
         self.total_txs += 1;
         Ok(())
     }
@@ -993,35 +1033,27 @@ impl FastMempool {
 
     /// Admit and index a slice of transactions in O(N), returning their 64-bit short IDs.
     pub fn insert_batch(&mut self, txs: &[CompactTx]) -> Result<Vec<u64>, FastEngineError> {
-        self.validate_batch_admission(txs)?;
+        let sids = self.validate_batch_admission(txs, None)?;
         let reserve_n = txs.len().min(self.max_txs.saturating_sub(self.total_txs));
         self.by_short_id.reserve(reserve_n);
-        let mut sids = Vec::with_capacity(txs.len());
-        for &tx in txs {
-            let sid = self.round_key.short_id(&tx);
+        for (&tx, &sid) in txs.iter().zip(sids.iter()) {
             self.insert_bucketed(sid, tx)?;
-            sids.push(sid);
         }
         Ok(sids)
     }
 
-    /// Admit and index a slice of transactions after verifying validator-local sender auth (M-13).
+    /// Admit and index a slice of transactions after verifying validator-local sender auth (M-13, L-02).
     pub fn insert_batch_authenticated(
         &mut self,
         txs: &[CompactTx],
         verifier_id: usize,
         sender_auth_keys: &[[u8; 32]],
     ) -> Result<Vec<u64>, FastEngineError> {
-        for (i, tx) in txs.iter().enumerate() {
-            self.validate_tx_for_admission(i, tx, Some((verifier_id, sender_auth_keys)))?;
-        }
+        let sids = self.validate_batch_admission(txs, Some((verifier_id, sender_auth_keys)))?;
         let reserve_n = txs.len().min(self.max_txs.saturating_sub(self.total_txs));
         self.by_short_id.reserve(reserve_n);
-        let mut sids = Vec::with_capacity(txs.len());
-        for &tx in txs {
-            let sid = self.round_key.short_id(&tx);
+        for (&tx, &sid) in txs.iter().zip(sids.iter()) {
             self.insert_bucketed(sid, tx)?;
-            sids.push(sid);
         }
         Ok(sids)
     }
@@ -1031,8 +1063,8 @@ impl FastMempool {
     #[inline(always)]
     pub fn get(&self, short_id: u64) -> Option<CompactTx> {
         let bucket = self.by_short_id.get(&short_id)?;
-        if bucket.len() == 1 {
-            Some(bucket[0])
+        if bucket.txs.len() == 1 {
+            Some(bucket.txs[0])
         } else {
             None
         }
@@ -1041,23 +1073,33 @@ impl FastMempool {
     /// Read all transactions sharing `short_id` (for collision inspection).
     #[inline]
     pub fn get_bucket(&self, short_id: u64) -> Option<&[CompactTx]> {
-        self.by_short_id.get(&short_id).map(Vec::as_slice)
+        self.by_short_id
+            .get(&short_id)
+            .map(|b| b.txs.as_slice())
     }
 
     /// Rotate to a fresh per-round Carter-Wegman session key, re-indexing all remaining
     /// mempool transactions in O(M) without losing colliding entries.
     pub fn rotate_round_key(&mut self, new_key: RoundShortIdKey) {
-        let mut next_map: HashMap<u64, Vec<CompactTx>> =
-            HashMap::with_capacity(self.by_short_id.len());
-        let mut next_fifo: VecDeque<u64> = VecDeque::with_capacity(self.total_txs);
+        let mut old_map = std::mem::take(&mut self.by_short_id);
+        let old_fifo = std::mem::take(&mut self.fifo_order);
+        let mut next_map: HashMap<u64, FastMempoolBucket> = HashMap::with_capacity(old_map.len());
+        let mut next_fifo: VecDeque<(u64, u64)> = VecDeque::with_capacity(self.total_txs);
         let mut count = 0usize;
-        for (_, bucket) in self.by_short_id.drain() {
-            for tx in bucket {
-                let sid = new_key.short_id(&tx);
-                let dst = next_map.entry(sid).or_default();
-                if !dst.contains(&tx) && dst.len() < MAX_SHORT_ID_BUCKET_DEPTH {
-                    dst.push(tx);
-                    next_fifo.push_back(sid);
+        for (old_seq, old_sid) in old_fifo {
+            if let Some(bucket) = old_map.get_mut(&old_sid)
+                && let Some(pos) = bucket.seqs.iter().position(|&s| s == old_seq)
+            {
+                let tx = bucket.txs.remove(pos);
+                bucket.seqs.remove(pos);
+                let new_sid = new_key.short_id(&tx);
+                let dst = next_map.entry(new_sid).or_default();
+                if !dst.txs.contains(&tx) && dst.txs.len() < MAX_SHORT_ID_BUCKET_DEPTH {
+                    let seq = self.next_admission_seq;
+                    self.next_admission_seq = self.next_admission_seq.wrapping_add(1);
+                    dst.txs.push(tx);
+                    dst.seqs.push(seq);
+                    next_fifo.push_back((seq, new_sid));
                     count += 1;
                 }
             }
@@ -1072,14 +1114,17 @@ impl FastMempool {
     pub fn evict_short_ids(&mut self, short_ids: &[u64]) {
         for &sid in short_ids {
             if let Some(removed) = self.by_short_id.remove(&sid) {
-                self.total_txs = self.total_txs.saturating_sub(removed.len());
+                self.total_txs = self.total_txs.saturating_sub(removed.txs.len());
             }
         }
         if self.total_txs == 0 {
             self.fifo_order.clear();
         } else if self.fifo_order.len() > self.total_txs.saturating_mul(2).max(1024) {
-            self.fifo_order
-                .retain(|sid| self.by_short_id.contains_key(sid));
+            self.fifo_order.retain(|&(seq, sid)| {
+                self.by_short_id
+                    .get(&sid)
+                    .is_some_and(|b| b.seqs.contains(&seq))
+            });
         }
     }
 
@@ -1247,6 +1292,8 @@ pub struct IndexedLedger {
     sender_auth_keys: Vec<[u8; 32]>,
     /// Reusable LIFO undo log `(account_id, prev_balance, prev_page_id)` for atomic rollback.
     undo_log: Vec<(u32, u64, u64)>,
+    /// Target height of the currently staged uncommitted batch, if any (L-04).
+    staged_height: Option<u64>,
 }
 
 impl fmt::Debug for IndexedLedger {
@@ -1311,6 +1358,7 @@ impl IndexedLedger {
             last_page_id: vec![0u64; n],
             sender_auth_keys,
             undo_log: Vec::with_capacity(4096),
+            staged_height: None,
         }
     }
 
@@ -1371,6 +1419,7 @@ impl IndexedLedger {
             self.last_page_id[idx] = old_page;
         }
         self.undo_log.clear();
+        self.staged_height = None;
     }
 
     /// Speculatively execute a batch in-place, rolling back automatically via the undo log if ANY
@@ -1382,7 +1431,7 @@ impl IndexedLedger {
         prev_tag: &[u8; 32],
         txs: &[CompactTx],
     ) -> Result<(), FastEngineError> {
-        if !self.undo_log.is_empty() {
+        if self.staged_height.is_some() || !self.undo_log.is_empty() {
             return Err(FastEngineError::InvalidParameters(
                 "cannot stage_batch while a previous staged batch is still uncommitted",
             ));
@@ -1487,15 +1536,40 @@ impl IndexedLedger {
             self.balances[r] = new_r_bal;
         }
 
+        self.staged_height = Some(height);
         Ok(())
     }
 
-    /// Finalize the currently staged batch in O(1), advancing `height` and `tip_tag`.
+    /// Finalize the currently staged batch in O(1), advancing `height` and `tip_tag` (L-04).
     #[inline]
-    pub fn commit_staged(&mut self, height: u64, block_tag: [u8; 32]) {
+    pub fn commit_staged(
+        &mut self,
+        height: u64,
+        block_tag: [u8; 32],
+    ) -> Result<(), FastEngineError> {
+        let expected_height = self
+            .height
+            .checked_add(1)
+            .ok_or(FastEngineError::ChainLinkMismatch {
+                expected_height: u64::MAX,
+                got_height: height,
+            })?;
+        if self.staged_height != Some(height) {
+            return Err(FastEngineError::InvalidParameters(
+                "cannot commit_staged without a matching staged batch",
+            ));
+        }
+        if height != expected_height {
+            return Err(FastEngineError::ChainLinkMismatch {
+                expected_height,
+                got_height: height,
+            });
+        }
         self.height = height;
         self.tip_tag = block_tag;
         self.undo_log.clear();
+        self.staged_height = None;
+        Ok(())
     }
 
     /// Abort the currently staged batch, restoring exact pre-batch state.
@@ -1513,7 +1587,7 @@ impl IndexedLedger {
         txs: &[CompactTx],
     ) -> Result<(), FastEngineError> {
         self.stage_batch(height, prev_tag, txs)?;
-        self.commit_staged(height, block_tag);
+        self.commit_staged(height, block_tag)?;
         Ok(())
     }
 }
@@ -1666,14 +1740,22 @@ impl FastLinkDeck {
             .get_mut(rel)
             .and_then(Option::take)
             .ok_or(FastEngineError::OtpDeckExhausted)?;
-        self.drain_consumed_prefix();
 
         let FastLinkSlot { otp_pad, cw_key } = slot;
         let computed = cw_key.mac_vote_consume(frame.slot_id, frame.from, frame.to, &frame.ciphertext);
         if !ct_eq_16(&computed, &frame.tag) {
             drop(otp_pad);
+            self.drain_consumed_prefix();
             return Err(FastEngineError::InvalidMac);
         }
+
+        // M-07: Strictly after Carter-Wegman MAC verification succeeds, drop and zeroize any
+        // skipped prior slots in `0..rel` before draining the prefix so unconsumed skipped votes
+        // can never jam prefix draining or retain secret OTP/CW keys forever.
+        for skipped in 0..rel {
+            drop(self.slots[skipped].take());
+        }
+        self.drain_consumed_prefix();
 
         let mut pt = [0u8; FAST_VOTE_PAYLOAD_LEN];
         for i in 0..FAST_VOTE_PAYLOAD_LEN {
@@ -2016,7 +2098,7 @@ impl FastExpressCluster {
     /// error can never desynchronize peer mempools (M-13).
     pub fn gossip_to_mempools(&mut self, txs: &[CompactTx]) -> Result<Vec<u64>, FastEngineError> {
         for v in self.validators.iter() {
-            v.mempool.validate_batch_admission(txs)?;
+            v.mempool.validate_batch_admission(txs, None)?;
         }
         let mut first_sids = Vec::new();
         for (i, v) in self.validators.iter_mut().enumerate() {
@@ -2602,7 +2684,7 @@ impl FastExpressCluster {
         let mut donor_idx: Option<usize> = None;
         for i in 0..FAST_NUM_VALIDATORS {
             if phase2_ok[i] && phase3_ok[i] {
-                self.validators[i].ledger.commit_staged(height, block_tag);
+                self.validators[i].ledger.commit_staged(height, block_tag)?;
                 if donor_idx.is_none() {
                     donor_idx = Some(i);
                 }
@@ -5008,5 +5090,84 @@ mod tests {
             CompactBatchProposal::full_block_wire_bytes(usize::MAX),
             usize::MAX
         );
+    }
+
+    #[test]
+    fn test_r12_fast_engine_m07_l02_l03_l04_regressions() {
+        // M-07: Skipped inbound vote slots must be zeroized/drained after an authenticated later
+        // vote opens, while a forged frame at a higher slot must NOT wipe unconsumed prior slots.
+        let (mut out_d, mut in_d) = FastLinkDeck::create_pair(6);
+        let vp0 = [0x11u8; FAST_VOTE_PAYLOAD_LEN];
+        let vp1 = [0x22u8; FAST_VOTE_PAYLOAD_LEN];
+        let vp2 = [0x33u8; FAST_VOTE_PAYLOAD_LEN];
+        let f0 = out_d.seal_vote(0, 1, &vp0).unwrap();
+        let f1 = out_d.seal_vote(0, 1, &vp1).unwrap();
+        let mut f2_forged = out_d.seal_vote(0, 1, &vp2).unwrap();
+        f2_forged.tag[0] ^= 0xFF;
+        // Forged frame at slot 2 fails MAC and MUST NOT wipe slots 0 or 1.
+        assert_eq!(
+            in_d.open_vote(&f2_forged, 0, 1),
+            Err(FastEngineError::InvalidMac)
+        );
+        assert_eq!(in_d.base_slot_id, 0);
+        // Skipping f0 and opening valid f1 drains both slot 0 and slot 1 cleanly.
+        assert_eq!(in_d.open_vote(&f1, 0, 1).unwrap(), vp1);
+        assert_eq!(in_d.base_slot_id, 3); // slot 2 was also already burned by forged attempt
+        assert_eq!(in_d.slots.len(), 3);
+        assert!(in_d.open_vote(&f0, 0, 1).is_err());
+
+        // L-02: insert_batch_authenticated must be atomic on capacity overflow (zero partial insert).
+        let auth_keys = vec![[0x44u8; 32]; 4];
+        let mut mp = FastMempool::new_authenticated(
+            RoundShortIdKey::generate(),
+            2,
+            0,
+            auth_keys.clone(),
+        )
+        .unwrap();
+        let mut txs = Vec::new();
+        for i in 0..3u32 {
+            let mut tx = CompactTx::new(i, (i + 1) % 4, 10, 1);
+            tx.auth_tags[0] =
+                compute_compact_tx_validator_auth(0, &auth_keys[i as usize], tx.sender_id, tx.recipient_id, tx.amount, tx.page_id);
+            txs.push(tx);
+        }
+        assert!(mp.insert_batch_authenticated(&txs, 0, &auth_keys).is_err());
+        assert_eq!(mp.len(), 0, "L-02: failed authenticated batch must not partially mutate mempool");
+
+        // L-03: Stale fifo_order entries after evict_short_ids must never evict a re-inserted tx.
+        let mut mp3 = FastMempool::with_max_txs(RoundShortIdKey::generate(), 2);
+        mp3.set_evict_oldest_on_full(true);
+        let tx_a = CompactTx::new(0, 1, 10, 1);
+        let tx_b = CompactTx::new(1, 2, 10, 1);
+        let tx_c = CompactTx::new(2, 3, 10, 1);
+        let sid_a = mp3.insert(tx_a).unwrap();
+        let sid_b = mp3.insert(tx_b).unwrap();
+        // Evict tx_a via evict_short_ids (leaves stale entry in fifo_order), then re-insert tx_a.
+        mp3.evict_short_ids(&[sid_a]);
+        let sid_a2 = mp3.insert(tx_a).unwrap();
+        assert_eq!(sid_a, sid_a2);
+        // Now tx_b is older than re-inserted tx_a. Inserting tx_c must evict tx_b, NOT tx_a!
+        let sid_c = mp3.insert(tx_c).unwrap();
+        assert_eq!(mp3.len(), 2);
+        assert!(mp3.get(sid_b).is_none(), "L-03: oldest tx_b must be evicted");
+        assert_eq!(mp3.get(sid_a), Some(tx_a), "L-03: re-inserted tx_a must survive");
+        assert_eq!(mp3.get(sid_c), Some(tx_c));
+
+        // L-04: IndexedLedger must reject commit_staged without stage_batch, overlapping empty stage_batch,
+        // and height regression/overflow.
+        let mut ledger = IndexedLedger::new(vec![100, 100]);
+        assert!(ledger.commit_staged(1, [0xAA; 32]).is_err());
+        // Empty batch staging must set staged_height and block overlapping stage_batch.
+        ledger.stage_batch(1, &FAST_GENESIS_TAG, &[]).unwrap();
+        assert!(ledger.stage_batch(1, &FAST_GENESIS_TAG, &[]).is_err());
+        assert!(ledger.commit_staged(2, [0xAA; 32]).is_err());
+        ledger.commit_staged(1, [0xAA; 32]).unwrap();
+        assert_eq!(ledger.height, 1);
+        assert!(ledger.commit_staged(1, [0xBB; 32]).is_err());
+        // Check u64::MAX height guard.
+        ledger.height = u64::MAX;
+        assert!(ledger.stage_batch(u64::MAX, &[0xAA; 32], &[]).is_err());
+        assert!(ledger.commit_staged(u64::MAX, [0xCC; 32]).is_err());
     }
 }
