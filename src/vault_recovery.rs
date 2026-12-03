@@ -51,6 +51,36 @@ pub const MAX_RECOVERY_HELPERS: usize = 32;
 pub const DEFAULT_RECOVERY_PAD_KEY_BYTES: usize = FRAME_BYTES;
 
 const CHAIN_STORE_SUBDIR: &str = "chain_store";
+
+/// R15 LOW-07: RAII guard ensuring temporary `WalDeltaEvent` copies holding plaintext `u128`
+/// Shamir shares are volatile-zeroized on both normal exit and early `?` error returns.
+struct ZeroizingWalEvent(WalDeltaEvent);
+
+impl Drop for ZeroizingWalEvent {
+    fn drop(&mut self) {
+        if let WalDeltaEvent::ShieldedBucketUpdate { ref mut slots, .. } = self.0 {
+            for s in slots {
+                for sh in &mut s.shares {
+                    zeroize_u128(sh);
+                }
+            }
+        }
+    }
+}
+
+/// R15 LOW-07: RAII guard ensuring temporary `PersistedChainSnapshot` copies holding plaintext
+/// `u128` Shamir shares are volatile-zeroized on drop.
+struct ZeroizingSnapshot(PersistedChainSnapshot);
+
+impl Drop for ZeroizingSnapshot {
+    fn drop(&mut self) {
+        for s in &mut self.0.shielded_slots {
+            for sh in &mut s.shares {
+                zeroize_u128(sh);
+            }
+        }
+    }
+}
 const RECOVERY_PADBOOK_FILENAME: &str = "recovery_pads.book";
 
 // =============================================================================
@@ -674,7 +704,7 @@ impl SingleShareVault {
             .copied()
             .unwrap_or(self.pss_epoch);
 
-        let event = WalDeltaEvent::ShieldedBucketUpdate {
+        let event = ZeroizingWalEvent(WalDeltaEvent::ShieldedBucketUpdate {
             bucket_id: slot.bucket_id,
             pss_epoch: bucket_epoch,
             slots: vec![PersistedShieldedSlot {
@@ -683,12 +713,15 @@ impl SingleShareVault {
                 shares: vec![slot.share_i],
             }],
             fee_burned: 0,
-        };
-        self.chain_store.append_wal(&event)?;
+        });
+        self.chain_store.append_wal(&event.0)?;
+        drop(event);
         self.bucket_pss_epochs
             .entry(slot.bucket_id)
             .or_insert(bucket_epoch);
-        self.slots.insert((slot.bucket_id, slot.slot_id), slot.share_i);
+        if let Some(mut old_share) = self.slots.insert((slot.bucket_id, slot.slot_id), slot.share_i) {
+            zeroize_u128(&mut old_share);
+        }
         self.maybe_compact()?;
         Ok(())
     }
@@ -714,15 +747,25 @@ impl SingleShareVault {
                 "stale pss_epoch {pss_epoch} < current bucket {bucket_id} pss_epoch {cur_bucket_epoch}"
             )));
         }
-        let mut persisted_slots = Vec::with_capacity(slots.len());
+        let mut persisted_slots: Vec<PersistedShieldedSlot> = Vec::with_capacity(slots.len());
         for s in slots {
             if s.bucket_id != bucket_id {
+                for ps in &mut persisted_slots {
+                    for sh in &mut ps.shares {
+                        zeroize_u128(sh);
+                    }
+                }
                 return Err(VaultRecoveryError::InvalidParameters(format!(
                     "slot bucket_id {} does not match batch bucket_id {bucket_id}",
                     s.bucket_id
                 )));
             }
             if s.share_i >= PRIME_P {
+                for ps in &mut persisted_slots {
+                    for sh in &mut ps.shares {
+                        zeroize_u128(sh);
+                    }
+                }
                 return Err(VaultRecoveryError::NonCanonicalFieldElement);
             }
             persisted_slots.push(PersistedShieldedSlot {
@@ -732,19 +775,22 @@ impl SingleShareVault {
             });
         }
 
-        let event = WalDeltaEvent::ShieldedBucketUpdate {
+        let event = ZeroizingWalEvent(WalDeltaEvent::ShieldedBucketUpdate {
             bucket_id,
             pss_epoch,
             slots: persisted_slots,
             fee_burned: 0,
-        };
-        self.chain_store.append_wal(&event)?;
+        });
+        self.chain_store.append_wal(&event.0)?;
+        drop(event);
         self.bucket_pss_epochs.insert(bucket_id, pss_epoch);
         if pss_epoch > self.pss_epoch {
             self.pss_epoch = pss_epoch;
         }
         for s in slots {
-            self.slots.insert((s.bucket_id, s.slot_id), s.share_i);
+            if let Some(mut old_share) = self.slots.insert((s.bucket_id, s.slot_id), s.share_i) {
+                zeroize_u128(&mut old_share);
+            }
         }
         self.maybe_compact()?;
         Ok(())
@@ -803,8 +849,8 @@ impl SingleShareVault {
                 "cannot checkpoint SingleShareVault while buckets have mixed PSS epochs".into(),
             ));
         }
-        let snap = self.build_snapshot();
-        self.chain_store.save_snapshot(&snap)?;
+        let snap = ZeroizingSnapshot(self.build_snapshot());
+        self.chain_store.save_snapshot(&snap.0)?;
         Ok(())
     }
 
@@ -812,9 +858,9 @@ impl SingleShareVault {
         if self.has_uniform_pss_epoch()
             && (self.chain_store.wal_record_count() as usize) >= self.compact_threshold
         {
-            let snap = self.build_snapshot();
+            let snap = ZeroizingSnapshot(self.build_snapshot());
             self.chain_store
-                .compact_if_needed(&snap, self.compact_threshold)?;
+                .compact_if_needed(&snap.0, self.compact_threshold)?;
         }
         Ok(())
     }
@@ -2087,6 +2133,173 @@ pub fn answer_pairwise_blinding_complaints(
     Ok(out)
 }
 
+/// R15 HIGH-11: Answer BOTH direct complaints (`peer_x == None` or `Some(dealer_x)`) AND
+/// pairwise cross-evaluation disputes whose [`PairwiseBlindingResolution`] was rejected or left
+/// unconfirmed by one or both participants (`full_row_escalation_forbidden == false` regimes).
+///
+/// Uses the exact same order-independent join-semilattice vote projection as
+/// [`resolve_distributed_blinding_round_verified`] and strictly enforces the `max_public =
+/// min(f_max, threshold - 2)` full-row disclosure cap so `delta_dealer(Y)` NEVER leaks.
+#[allow(clippy::too_many_arguments)]
+pub fn answer_escalated_pairwise_blinding_complaints(
+    dealer_x: u64,
+    round_id: u64,
+    helper_xs: &[u64],
+    threshold: usize,
+    dealer_rows: &[BivariateBlindingRow],
+    complaints: &[BlindingComplaint],
+    pairwise_resolutions: &[PairwiseBlindingResolution],
+    pairwise_votes: &[PairwiseBlindingVote],
+    verifier: &dyn crate::safety_finality::ConsensusAuthVerifier,
+    dealer_signer: &crate::safety_finality::HashOtsValidatorKey,
+) -> Result<Vec<BlindingResolution>, VaultRecoveryError> {
+    let max_public = max_public_blinding_complaints(helper_xs.len(), threshold);
+    let helper_set: BTreeSet<u64> = helper_xs.iter().copied().collect();
+
+    let mut targets: BTreeSet<u64> = BTreeSet::new();
+    let mut pw_disputes: BTreeSet<(u64, u64)> = BTreeSet::new();
+    for c in complaints {
+        if c.round_id != round_id
+            || c.dealer_x != dealer_x
+            || c.accuser_x == dealer_x
+            || !helper_set.contains(&c.accuser_x)
+        {
+            continue;
+        }
+        if !c.verify_auth(verifier) {
+            continue;
+        }
+        match c.peer_x {
+            None => {
+                targets.insert(c.accuser_x);
+            }
+            Some(px) if px == dealer_x => {
+                targets.insert(c.accuser_x);
+            }
+            Some(px) if px != c.accuser_x && helper_set.contains(&px) => {
+                pw_disputes.insert((c.accuser_x, px));
+            }
+            _ => {}
+        }
+    }
+
+    // Collect authenticated dealer-signed pairwise resolutions for `dealer_x`.
+    let mut pw_res_value: BTreeMap<(u64, u64), Option<u128>> = BTreeMap::new();
+    for pr in pairwise_resolutions {
+        if pr.round_id != round_id
+            || pr.dealer_x != dealer_x
+            || pr.accuser_x == dealer_x
+            || pr.peer_x == dealer_x
+            || pr.accuser_x == pr.peer_x
+            || !helper_set.contains(&pr.accuser_x)
+            || !helper_set.contains(&pr.peer_x)
+            || pr.cross_value >= PRIME_P
+        {
+            continue;
+        }
+        if !pr.verify_auth(verifier) {
+            continue;
+        }
+        match pw_res_value.get(&(pr.accuser_x, pr.peer_x)) {
+            None => {
+                pw_res_value.insert((pr.accuser_x, pr.peer_x), Some(pr.cross_value));
+            }
+            Some(Some(prev)) if *prev == pr.cross_value => {}
+            _ => {
+                pw_res_value.insert((pr.accuser_x, pr.peer_x), None);
+            }
+        }
+    }
+
+    // Order-independent join-semilattice `(saw_true, saw_false)` per participant.
+    let mut pw_vote_lat: BTreeMap<(u64, u64, u128), ((bool, bool), (bool, bool))> = BTreeMap::new();
+    for pv in pairwise_votes {
+        if pv.round_id != round_id
+            || pv.dealer_x != dealer_x
+            || pv.accuser_x == dealer_x
+            || pv.peer_x == dealer_x
+            || pv.accuser_x == pv.peer_x
+            || (pv.voter_x != pv.accuser_x && pv.voter_x != pv.peer_x)
+            || !helper_set.contains(&pv.accuser_x)
+            || !helper_set.contains(&pv.peer_x)
+        {
+            continue;
+        }
+        if !pv.verify_auth(verifier) {
+            continue;
+        }
+        let entry = pw_vote_lat
+            .entry((pv.accuser_x, pv.peer_x, pv.cross_value))
+            .or_insert(((false, false), (false, false)));
+        if pv.voter_x == pv.accuser_x {
+            if pv.valid {
+                entry.0.0 = true;
+            } else {
+                entry.0.1 = true;
+            }
+        } else if pv.voter_x == pv.peer_x {
+            if pv.valid {
+                entry.1.0 = true;
+            } else {
+                entry.1.1 = true;
+            }
+        }
+    }
+    let project = |(saw_true, saw_false): (bool, bool)| -> Option<bool> {
+        if saw_true {
+            Some(true)
+        } else if saw_false {
+            Some(false)
+        } else {
+            None
+        }
+    };
+
+    for (acc_x, px) in pw_disputes {
+        let Some(Some(cv)) = pw_res_value.get(&(acc_x, px)) else {
+            targets.insert(acc_x);
+            targets.insert(px);
+            continue;
+        };
+        let proj = pw_vote_lat
+            .get(&(acc_x, px, *cv))
+            .map(|&(a, p)| (project(a), project(p)));
+        match proj {
+            Some((Some(true), Some(true))) => {}
+            Some((Some(true), Some(false))) | Some((Some(true), None)) => {
+                targets.insert(px);
+            }
+            Some((Some(false), Some(true))) | Some((None, Some(true))) => {
+                targets.insert(acc_x);
+            }
+            _ => {
+                targets.insert(acc_x);
+                targets.insert(px);
+            }
+        }
+    }
+
+    if targets.len() > max_public {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::with_capacity(targets.len());
+    for target_h in targets {
+        if let Some(row) = dealer_rows
+            .iter()
+            .find(|r| r.dealer_x == dealer_x && r.recipient_x == target_h)
+        {
+            out.push(BlindingResolution::new_signed(
+                round_id,
+                dealer_x,
+                target_h,
+                row.clone(),
+                dealer_signer,
+            ));
+        }
+    }
+    Ok(out)
+}
+
 /// Emit non-repudiably signed confirmation votes on broadcast [`PairwiseBlindingResolution`]s
 /// involving `own_x` (`own_x == accuser_x` or `own_x == peer_x`) (`H-08`).
 #[allow(clippy::too_many_arguments)]
@@ -2382,8 +2595,10 @@ pub fn resolve_distributed_blinding_round_verified(
         }
     }
 
-    // Collect authenticated pairwise confirmation votes `(dealer, accuser, peer, cross_value) -> (acc_vote, peer_vote)`.
-    let mut pw_vote_map: BTreeMap<(u64, u64, u64, u128), (Option<bool>, Option<bool>)> =
+    // R15 MED-07: Collect authenticated pairwise confirmation votes into an order-independent
+    // join-semilattice `(saw_true, saw_false)` per participant (eliminating first-vote-wins
+    // arrival-order forks under Byzantine voter equivocation!).
+    let mut pw_vote_lat: BTreeMap<(u64, u64, u64, u128), ((bool, bool), (bool, bool))> =
         BTreeMap::new();
     for pv in pairwise_votes {
         if pv.round_id != round_id
@@ -2400,15 +2615,42 @@ pub fn resolve_distributed_blinding_round_verified(
         if !pv.verify_auth(verifier) {
             continue;
         }
-        let entry = pw_vote_map
+        let entry = pw_vote_lat
             .entry((pv.dealer_x, pv.accuser_x, pv.peer_x, pv.cross_value))
-            .or_insert((None, None));
-        if pv.voter_x == pv.accuser_x && entry.0.is_none() {
-            entry.0 = Some(pv.valid);
-        } else if pv.voter_x == pv.peer_x && entry.1.is_none() {
-            entry.1 = Some(pv.valid);
+            .or_insert(((false, false), (false, false)));
+        if pv.voter_x == pv.accuser_x {
+            if pv.valid {
+                entry.0.0 = true;
+            } else {
+                entry.0.1 = true;
+            }
+            if entry.0.0 && entry.0.1 {
+                equivocated_dealers.insert(pv.voter_x);
+            }
+        } else if pv.voter_x == pv.peer_x {
+            if pv.valid {
+                entry.1.0 = true;
+            } else {
+                entry.1.1 = true;
+            }
+            if entry.1.0 && entry.1.1 {
+                equivocated_dealers.insert(pv.voter_x);
+            }
         }
     }
+    let project_pw_vote = |(saw_true, saw_false): (bool, bool)| -> Option<bool> {
+        if saw_true {
+            Some(true)
+        } else if saw_false {
+            Some(false)
+        } else {
+            None
+        }
+    };
+    let pw_vote_map: BTreeMap<(u64, u64, u64, u128), (Option<bool>, Option<bool>)> = pw_vote_lat
+        .into_iter()
+        .map(|(k, (a, p))| (k, (project_pw_vote(a), project_pw_vote(p))))
+        .collect();
 
     // C-03 / C-04 / C-06: Collect non-repudiably signed full-row dealer resolutions; reject
     // self-resolutions, detect dealer equivocation, and track distinct resolved targets per dealer.
@@ -2456,11 +2698,12 @@ pub fn resolve_distributed_blinding_round_verified(
         }
     }
 
-    // C-06: Collect authenticated second-round `BlindingResolutionVote`s per `(dealer, target, digest)`.
-    // First-vote-wins per `(dealer, target, digest, voter)` so a Byzantine voter cannot double-vote.
+    // C-06 / R15 MED-07: Collect authenticated second-round `BlindingResolutionVote`s per
+    // `(dealer, target, digest)` using order-independent set tracking. Any voter signing BOTH
+    // `approve = true` and `approve = false` for the same `(dealer, target, digest)` is a proven
+    // equivocator: disqualified as a dealer and stripped from BOTH tallies independent of order!
     let mut res_approve_voters: BTreeMap<(u64, u64, [u8; 32]), BTreeSet<u64>> = BTreeMap::new();
     let mut res_reject_voters: BTreeMap<(u64, u64, [u8; 32]), BTreeSet<u64>> = BTreeMap::new();
-    let mut res_seen_voter: BTreeSet<(u64, u64, [u8; 32], u64)> = BTreeSet::new();
     for rv in resolution_votes {
         if rv.round_id != round_id
             || rv.target_helper_x == rv.dealer_x
@@ -2475,15 +2718,21 @@ pub fn resolve_distributed_blinding_round_verified(
         if !rv.verify_auth(verifier) {
             continue;
         }
-        let vkey = (rv.dealer_x, rv.target_helper_x, rv.row_digest, rv.voter_x);
-        if !res_seen_voter.insert(vkey) {
-            continue;
-        }
         let rkey = (rv.dealer_x, rv.target_helper_x, rv.row_digest);
         if rv.approve {
             res_approve_voters.entry(rkey).or_default().insert(rv.voter_x);
         } else {
             res_reject_voters.entry(rkey).or_default().insert(rv.voter_x);
+        }
+    }
+    for (rkey, app_set) in &mut res_approve_voters {
+        if let Some(rej_set) = res_reject_voters.get_mut(rkey) {
+            let equivs: Vec<u64> = app_set.intersection(rej_set).copied().collect();
+            for ev in equivs {
+                equivocated_dealers.insert(ev);
+                app_set.remove(&ev);
+                rej_set.remove(&ev);
+            }
         }
     }
 
@@ -2496,35 +2745,28 @@ pub fn resolve_distributed_blinding_round_verified(
         pairwise_peer_keys,
     );
 
-    let mut qualified = Vec::new();
-    let mut disqualified = Vec::new();
-
+    // R15 HIGH-11: Precompute per-dealer `required_row_targets` from the public broadcast
+    // transcript BEFORE per-dealer qualification. Under `<= f_max` Byzantine dealers, an honest
+    // helper can demand full-row escalation from at most `f_max` distinct dealers; any helper
+    // demanding full-row escalation from `> f_max` distinct dealers is deterministically proven
+    // Byzantine from the public transcript alone, disqualified as a dealer, and stripped from
+    // `required_row_targets` so a single Byzantine helper (`f = 1`) can NEVER disqualify all
+    // honest dealers across ANY `f_max >= 1` regime!
+    let mut per_dealer_required_targets: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
     for &dx in helper_xs {
-        if equivocated_dealers.contains(&dx) {
-            disqualified.push(dx);
-            continue;
-        }
-
-        // Start with direct row complaints (`peer_x == None`).
         let mut required_row_targets: BTreeSet<u64> = direct_complainants
             .get(&dx)
             .cloned()
             .unwrap_or_default();
-
-        // H-08: Resolve every pairwise dispute (`peer_x == Some(px)`) via zero-leakage cross-point
-        // resolution first; escalate to a full-row resolution ONLY for a disagreeing party.
         if let Some(pw_set) = pairwise_disputes.get(&dx) {
             for &(acc_x, px) in pw_set {
                 let Some(Some(cv)) = pw_res_value.get(&(dx, acc_x, px)) else {
-                    // Dealer failed to answer pairwise dispute: require full-row resolution of both.
                     required_row_targets.insert(acc_x);
                     required_row_targets.insert(px);
                     continue;
                 };
                 match pw_vote_map.get(&(dx, acc_x, px, *cv)).copied() {
-                    Some((Some(true), Some(true))) => {
-                        // Resolved with 0 bits of delta_k(Y) leaked!
-                    }
+                    Some((Some(true), Some(true))) => {}
                     Some((Some(true), Some(false))) | Some((Some(true), None)) => {
                         required_row_targets.insert(px);
                     }
@@ -2538,6 +2780,42 @@ pub fn resolve_distributed_blinding_round_verified(
                 }
             }
         }
+        per_dealer_required_targets.insert(dx, required_row_targets);
+    }
+    if f_max > 0 {
+        let mut demand_count_by_helper: BTreeMap<u64, usize> = BTreeMap::new();
+        for targets in per_dealer_required_targets.values() {
+            for &h in targets {
+                *demand_count_by_helper.entry(h).or_insert(0) += 1;
+            }
+        }
+        let byzantine_escalators: BTreeSet<u64> = demand_count_by_helper
+            .into_iter()
+            .filter(|&(_, cnt)| cnt > f_max)
+            .map(|(h, _)| h)
+            .collect();
+        if !byzantine_escalators.is_empty() {
+            for &bad_h in &byzantine_escalators {
+                equivocated_dealers.insert(bad_h);
+            }
+            for targets in per_dealer_required_targets.values_mut() {
+                targets.retain(|h| !byzantine_escalators.contains(h));
+            }
+        }
+    }
+
+    let mut qualified = Vec::new();
+    let mut disqualified = Vec::new();
+
+    for &dx in helper_xs {
+        if equivocated_dealers.contains(&dx) {
+            disqualified.push(dx);
+            continue;
+        }
+
+        let required_row_targets = per_dealer_required_targets
+            .remove(&dx)
+            .unwrap_or_default();
 
         let num_resolved_targets = dealer_resolved_targets
             .get(&dx)
@@ -5926,5 +6204,311 @@ mod tests {
         .expect("H-20: spurious dealer-signed BlindingResolution must disqualify ONLY offending dealer");
         assert_eq!(ok_spurious.disqualified_dealers(), &[1]);
         assert_eq!(ok_spurious.qualified_rows().len(), 4);
+    }
+
+    #[test]
+    fn test_r15_high11_single_byzantine_cannot_dos_any_regime_and_med07_order_independent_votes() {
+        let target_x = 1u64;
+
+        // Helper closure to set up an authenticated blinding round for arbitrary (helper_xs, threshold).
+        let setup_round = |round_id: u64, helper_xs: &[u64], threshold: usize| {
+            let mut pairwise_maps: BTreeMap<u64, BTreeMap<u64, [u8; 32]>> = BTreeMap::new();
+            let mut signers: BTreeMap<u64, crate::safety_finality::HashOtsValidatorKey> =
+                BTreeMap::new();
+            let mut verifier = crate::safety_finality::ValidatorAuthRegistry::new();
+            for &hx in helper_xs {
+                let mut m = BTreeMap::new();
+                for &peer in helper_xs {
+                    let lo = hx.min(peer);
+                    let hi = hx.max(peer);
+                    let mut pre = [0u8; 24];
+                    pre[0..8].copy_from_slice(&round_id.to_le_bytes());
+                    pre[8..16].copy_from_slice(&lo.to_le_bytes());
+                    pre[16..24].copy_from_slice(&hi.to_le_bytes());
+                    m.insert(peer, sha3_256_domain(b"TEST_R15_HIGH11", &pre));
+                }
+                pairwise_maps.insert(hx, m);
+                let signer = crate::safety_finality::HashOtsValidatorKey::from_seed_with_height(
+                    hx,
+                    [(round_id as u8).wrapping_add(hx as u8); 32],
+                    5,
+                );
+                verifier.register_public_key(signer.public_key());
+                signers.insert(hx, signer);
+            }
+            let mut dealer_rows: BTreeMap<u64, Vec<BivariateBlindingRow>> = BTreeMap::new();
+            for &dx in helper_xs {
+                dealer_rows.insert(
+                    dx,
+                    prepare_authenticated_recovery_blinding(
+                        dx,
+                        target_x,
+                        round_id,
+                        helper_xs,
+                        threshold,
+                        &pairwise_maps[&dx],
+                    )
+                    .unwrap(),
+                );
+            }
+            let mut per_helper_rows: BTreeMap<u64, Vec<BivariateBlindingRow>> = BTreeMap::new();
+            for (idx, &hx) in helper_xs.iter().enumerate() {
+                per_helper_rows.insert(
+                    hx,
+                    helper_xs.iter().map(|dx| dealer_rows[dx][idx].clone()).collect(),
+                );
+            }
+            let mut all_cross = Vec::new();
+            for &hx in helper_xs {
+                all_cross.extend(
+                    emit_authenticated_peer_cross_evaluations(
+                        hx,
+                        round_id,
+                        helper_xs,
+                        &per_helper_rows[&hx],
+                        &pairwise_maps[&hx],
+                    )
+                    .unwrap(),
+                );
+            }
+            (pairwise_maps, signers, verifier, dealer_rows, per_helper_rows, all_cross)
+        };
+
+        // --- Part 1 (HIGH-11): `full_row_escalation_forbidden == true` regimes ---
+        // Test (m=4, t=2, f_max=1), (m=5, t=3, f_max=1), AND (m=7, t=3, f_max=2)!
+        // A single Byzantine helper B = last helper files direct complaints against ALL honest
+        // dealers. Previously this disqualified 100% of honest dealers and aborted recovery!
+        for (idx, (helper_xs, threshold)) in [
+            (vec![2u64, 3, 4, 5], 2usize),
+            (vec![2u64, 3, 4, 5, 6], 3usize),
+            (vec![2u64, 3, 4, 5, 6, 7, 8], 3usize),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let round_id = 7100 + idx as u64;
+            let byz_x = *helper_xs.last().unwrap();
+            let honest_xs: Vec<u64> = helper_xs.iter().copied().filter(|&x| x != byz_x).collect();
+            let (pairwise_maps, signers, verifier, _dealer_rows, per_helper_rows, all_cross) =
+                setup_round(round_id, &helper_xs, threshold);
+
+            let spam_complaints: Vec<BlindingComplaint> = honest_xs
+                .iter()
+                .map(|&dx| {
+                    BlindingComplaint::new_signed(round_id, dx, byz_x, None, &signers[&byz_x])
+                })
+                .collect();
+
+            for &hx in &honest_xs {
+                let resolved = resolve_distributed_blinding_round_verified(
+                    hx,
+                    target_x,
+                    round_id,
+                    &helper_xs,
+                    threshold,
+                    &per_helper_rows[&hx],
+                    &all_cross,
+                    &spam_complaints,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &pairwise_maps[&hx],
+                    &verifier,
+                )
+                .expect("HIGH-11: single Byzantine helper spamming direct complaints must NEVER DoS recovery!");
+                assert_eq!(resolved.disqualified_dealers(), &[byz_x]);
+                assert_eq!(resolved.qualified_rows().len(), honest_xs.len());
+            }
+        }
+
+        // --- Part 2 (HIGH-11): `full_row_escalation_forbidden == false` (m=6, t=3, f_max=1) ---
+        // Single Byzantine helper B=7 files a pairwise complaint (dealer=2, accuser=7, peer=3)
+        // and votes `valid = false` (staying <= f_max = 1 so escalation is required). Honest
+        // dealer 2 answers via `answer_escalated_pairwise_blinding_complaints`, honest peers
+        // approve, and dealer 2 stays qualified!
+        {
+            let helper_xs = [2u64, 3, 4, 5, 6, 7];
+            let threshold = 3usize;
+            let round_id = 7200u64;
+            let (pairwise_maps, signers, verifier, dealer_rows, per_helper_rows, all_cross) =
+                setup_round(round_id, &helper_xs, threshold);
+
+            let pw_complaints = vec![BlindingComplaint::new_signed(
+                round_id,
+                2,
+                7,
+                Some(3),
+                &signers[&7],
+            )];
+            let pw_res = answer_pairwise_blinding_complaints(
+                2,
+                round_id,
+                &helper_xs,
+                &dealer_rows[&2],
+                &pw_complaints,
+                &verifier,
+                &signers[&2],
+            )
+            .unwrap();
+            assert_eq!(pw_res.len(), 1);
+            // Honest peer 3 votes valid = true; Byzantine accuser 7 votes valid = false.
+            let mut pw_votes = emit_pairwise_blinding_votes(
+                3,
+                round_id,
+                &helper_xs,
+                &per_helper_rows[&3],
+                &pw_res,
+                &pairwise_maps[&3],
+                &verifier,
+                &signers[&3],
+            )
+            .unwrap();
+            pw_votes.push(PairwiseBlindingVote::new_signed(
+                round_id,
+                2,
+                7,
+                3,
+                pw_res[0].cross_value,
+                7,
+                false,
+                &signers[&7],
+            ));
+
+            // Dealer 2 escalates the unconfirmed pairwise complaint to a full-row BlindingResolution!
+            let esc_res = answer_escalated_pairwise_blinding_complaints(
+                2,
+                round_id,
+                &helper_xs,
+                threshold,
+                &dealer_rows[&2],
+                &pw_complaints,
+                &pw_res,
+                &pw_votes,
+                &verifier,
+                &signers[&2],
+            )
+            .unwrap();
+            assert_eq!(esc_res.len(), 1);
+            assert_eq!(esc_res[0].target_helper_x, 7);
+
+            let mut res_votes = Vec::new();
+            for &hx in &[3u64, 4, 5, 6] {
+                res_votes.extend(
+                    emit_blinding_resolution_votes(
+                        hx,
+                        target_x,
+                        round_id,
+                        &helper_xs,
+                        threshold,
+                        &per_helper_rows[&hx],
+                        &esc_res,
+                        &pairwise_maps[&hx],
+                        &verifier,
+                        &signers[&hx],
+                    )
+                    .unwrap(),
+                );
+            }
+
+            // Also test MED-07: Byzantine helper 7 equivocates by signing BOTH valid=true AND
+            // valid=false on pw_res[0] AND BOTH approve=true AND approve=false on esc_res[0]!
+            // Deliver votes in forward order to helper 3 and REVERSED order to helper 4:
+            // both MUST compute the EXACT same qualified/disqualified dealer sets!
+            let mut pw_votes_eq = pw_votes.clone();
+            pw_votes_eq.push(PairwiseBlindingVote::new_signed(
+                round_id,
+                2,
+                7,
+                3,
+                pw_res[0].cross_value,
+                7,
+                true,
+                &signers[&7],
+            ));
+            let mut pw_votes_eq_rev = pw_votes_eq.clone();
+            pw_votes_eq_rev.reverse();
+
+            let mut res_votes_eq = res_votes.clone();
+            // Helper 6 equivocates on BlindingResolutionVote (approve=true AND approve=false).
+            res_votes_eq.push(BlindingResolutionVote::new_signed(
+                round_id,
+                2,
+                7,
+                esc_res[0].row_digest(),
+                6,
+                false,
+                &signers[&6],
+            ));
+            let mut res_votes_eq_rev = res_votes_eq.clone();
+            res_votes_eq_rev.reverse();
+
+            // First verify non-equivocating escalation path qualifies dealer 2:
+            let r_clean = resolve_distributed_blinding_round_verified(
+                3,
+                target_x,
+                round_id,
+                &helper_xs,
+                threshold,
+                &per_helper_rows[&3],
+                &all_cross,
+                &pw_complaints,
+                &esc_res,
+                &res_votes,
+                &pw_res,
+                &pw_votes,
+                &pairwise_maps[&3],
+                &verifier,
+            )
+            .expect("HIGH-11: escalated pairwise full-row resolution must keep honest dealer 2 qualified");
+            assert!(
+                !r_clean.disqualified_dealers().contains(&2),
+                "HIGH-11: dealer 2 must stay qualified after escalated pairwise resolution"
+            );
+
+            // Second verify MED-07 arrival-order independence under voter equivocation!
+            let r_fwd = resolve_distributed_blinding_round_verified(
+                3,
+                target_x,
+                round_id,
+                &helper_xs,
+                threshold,
+                &per_helper_rows[&3],
+                &all_cross,
+                &pw_complaints,
+                &esc_res,
+                &res_votes_eq,
+                &pw_res,
+                &pw_votes_eq,
+                &pairwise_maps[&3],
+                &verifier,
+            )
+            .unwrap();
+            let r_rev = resolve_distributed_blinding_round_verified(
+                4,
+                target_x,
+                round_id,
+                &helper_xs,
+                threshold,
+                &per_helper_rows[&4],
+                &all_cross,
+                &pw_complaints,
+                &esc_res,
+                &res_votes_eq_rev,
+                &pw_res,
+                &pw_votes_eq_rev,
+                &pairwise_maps[&4],
+                &verifier,
+            )
+            .unwrap();
+            assert_eq!(
+                r_fwd.disqualified_dealers(),
+                r_rev.disqualified_dealers(),
+                "MED-07: voter equivocation must produce identical disqualified dealers independent of arrival order"
+            );
+            assert!(r_fwd.disqualified_dealers().contains(&7));
+            assert!(r_fwd.disqualified_dealers().contains(&6));
+            assert!(!r_fwd.disqualified_dealers().contains(&2));
+        }
     }
 }

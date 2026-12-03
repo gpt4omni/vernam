@@ -1074,13 +1074,21 @@ impl TurboSpdzCommittee {
         if target.sacrifice_started.swap(true, Ordering::AcqRel) {
             return Err(TurboSpdzError::SacrificeCheckFailed);
         }
-        // H-10 / MED-14: Mix caller challenge with a collision-free post-input joint coin flip.
-        let coin_dom = self.next_session_domain(b"SAC_TR_CHAL");
-        let coin = commit_reveal_joint_coin(&coin_dom, n)?;
-        let effective_t = ct_nonzero_or_one(mul_mod(t_red, coin));
+        // H-10 / MED-14 / R15 HIGH-09: Sample TWO independent collision-free post-input joint
+        // coin flips `(effective_t, effective_s)` in `F_p^*` scaling BOTH `rho = t*a - f` AND
+        // `sigma = s*b - g` (with `ts = t*s` scaling `c`), closing the unscaled-sigma MAC offset
+        // bypass `(e_b, e_b, a1*e_b, a2*e_b)` across all 8 SIMD lanes with error `<= 2^-126`.
+        let coin_t_dom = self.next_session_domain(b"SAC_TR_CHAL");
+        let coin_t = commit_reveal_joint_coin(&coin_t_dom, n)?;
+        let effective_t = ct_nonzero_or_one(mul_mod(t_red, coin_t));
+        let coin_s_dom = self.next_session_domain(b"SAC_TR_CHAL_S");
+        let coin_s = commit_reveal_joint_coin(&coin_s_dom, n)?;
+        let effective_s = ct_nonzero_or_one(coin_s);
         let t_f = Field8x::splat(effective_t);
+        let s_f = Field8x::splat(effective_s);
+        let ts_f = Field8x::splat(mul_mod(effective_t, effective_s));
 
-        // Open rho = t*a - f and sigma = b - g.
+        // Open rho = t*a - f and sigma = s*b - g.
         let mut rho = Field8x::ZERO;
         let mut sigma = Field8x::ZERO;
         let mut rho_mac_p = Vec::with_capacity(n);
@@ -1089,8 +1097,8 @@ impl TurboSpdzCommittee {
         for p in 0..n {
             let rv = sub_mod_8x(&mul_mod_8x(&target.a.val[p], &t_f), &sac.a.val[p]);
             let rm = sub_mod_8x(&mul_mod_8x(&target.a.mac[p], &t_f), &sac.a.mac[p]);
-            let sv = sub_mod_8x(&target.b.val[p], &sac.b.val[p]);
-            let sm = sub_mod_8x(&target.b.mac[p], &sac.b.mac[p]);
+            let sv = sub_mod_8x(&mul_mod_8x(&target.b.val[p], &s_f), &sac.b.val[p]);
+            let sm = sub_mod_8x(&mul_mod_8x(&target.b.mac[p], &s_f), &sac.b.mac[p]);
             rho = add_mod_8x(&rho, &rv);
             sigma = add_mod_8x(&sigma, &sv);
             rho_mac_p.push(rm);
@@ -1122,18 +1130,18 @@ impl TurboSpdzCommittee {
         }
         sig_res?;
 
-        // Compute check = t*c - h - sigma*f - rho*g - rho*sigma (must equal 0 in all 8 lanes!).
+        // Compute check = (t*s)*c - h - sigma*f - rho*g - rho*sigma (must equal 0 in all 8 lanes!).
         let rho_sigma = mul_mod_8x(&rho, &sigma);
         let mut z_val = Field8x::ZERO;
         let mut z_mac_p = Vec::with_capacity(n);
         for p in 0..n {
-            let mut v = sub_mod_8x(&mul_mod_8x(&target.c.val[p], &t_f), &sac.c.val[p]);
+            let mut v = sub_mod_8x(&mul_mod_8x(&target.c.val[p], &ts_f), &sac.c.val[p]);
             v = sub_mod_8x(&v, &mul_mod_8x(&sigma, &sac.a.val[p]));
             v = sub_mod_8x(&v, &mul_mod_8x(&rho, &sac.b.val[p]));
             if p == 0 {
                 v = sub_mod_8x(&v, &rho_sigma);
             }
-            let mut m = sub_mod_8x(&mul_mod_8x(&target.c.mac[p], &t_f), &sac.c.mac[p]);
+            let mut m = sub_mod_8x(&mul_mod_8x(&target.c.mac[p], &ts_f), &sac.c.mac[p]);
             m = sub_mod_8x(&m, &mul_mod_8x(&sigma, &sac.a.mac[p]));
             m = sub_mod_8x(&m, &mul_mod_8x(&rho, &sac.b.mac[p]));
             m = sub_mod_8x(&m, &mul_mod_8x(&self.alpha_shares[p], &rho_sigma));
@@ -3181,5 +3189,44 @@ mod tests {
             "M-08: tampered post-sacrifice triple must fail closed"
         );
         assert_eq!(c1.session_seq.load(Ordering::Acquire), ctr_tr);
+    }
+
+    #[test]
+    fn test_r15_high09_dual_challenge_triple8x_sacrifice_blocks_unscaled_sigma_bypass() {
+        let c = TurboSpdzCommittee::new(4, 32).unwrap();
+        let mut target = c.try_generate_unverified_beaver_triple8x().unwrap();
+        let mut sac = c.try_generate_unverified_beaver_triple8x().unwrap();
+
+        // Reconstruct a1, a2 across all 8 lanes and inject correlated MAC errors:
+        //   target.b.mac[0] += e_b, sac.b.mac[0] += e_b
+        //   target.c.mac[0] += a1 * e_b, sac.c.mac[0] += a2 * e_b
+        // Previously passed sacrifice_verify_triple8x with probability 1!
+        let mut a1 = Field8x::ZERO;
+        let mut a2 = Field8x::ZERO;
+        for p in 0..4 {
+            a1 = add_mod_8x(&a1, &target.a.val[p]);
+            a2 = add_mod_8x(&a2, &sac.a.val[p]);
+        }
+        let e_b = Field8x::splat(0xCAFE_BABE_9999u128);
+        target.b.mac[0] = add_mod_8x(&target.b.mac[0], &e_b);
+        sac.b.mac[0] = add_mod_8x(&sac.b.mac[0], &e_b);
+        target.c.mac[0] = add_mod_8x(&target.c.mac[0], &mul_mod_8x(&a1, &e_b));
+        sac.c.mac[0] = add_mod_8x(&sac.c.mac[0], &mul_mod_8x(&a2, &e_b));
+
+        assert_eq!(
+            c.sacrifice_verify_triple8x(&target, sac, 55),
+            Err(TurboSpdzError::GlobalMacCheckFailed),
+            "HIGH-09: correlated (e_b, a*e_b) MAC corruption must be caught across all 8 lanes"
+        );
+        assert!(!target.is_sacrificed());
+
+        // Honest 8-lane triple sacrifice still succeeds cleanly on a fresh committee.
+        let c_ok = TurboSpdzCommittee::new(4, 32).unwrap();
+        let tr_ok = c_ok.try_generate_unverified_beaver_triple8x().unwrap();
+        let sac_ok = c_ok.try_generate_unverified_beaver_triple8x().unwrap();
+        let sealed = c_ok
+            .sacrifice_verify_triple8x_sealed(tr_ok, sac_ok, 77)
+            .unwrap();
+        assert!(c_ok.verify_triple8x_sacrificed(&sealed.inner));
     }
 }

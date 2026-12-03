@@ -4964,17 +4964,48 @@ fn wait_for_peer_round(
     }
 }
 
-/// C-05: Wait for a degree-2 peer round `(tx_id, round)`, returning immediately when all 3 peers
-/// arrive OR when 2 peers (`3/4` total shares) have arrived AND `>= 2` distinct peers (`>= 1`
-/// honest) have already progressed into `next_round` (allowing unique degree-2 Lagrange parity
-/// reconstruction of the withheld 4th share so a Byzantine peer selectively withholding a final-round
-/// share from 1 honest node can NEVER cause a 1-of-4 state split!).
-fn wait_for_peer_round_with_3of4_hint(
+/// R15 CRIT-07: Check whether `>= 2` distinct remote peers in `nmb` agree on the EXACT same
+/// Bracha decision digest (`PeerRoundMsg::BrachaDigest`), preventing a single Byzantine peer's
+/// forged digest + 1 honest peer's real digest from unlocking an early 3-of-4 mailbox pop.
+fn has_matching_bracha_echo_pair(nmb: &RoundMailbox, my_id: usize) -> bool {
+    let mut seen: [[u8; 32]; DIST_NUM_VALIDATORS] = [[0u8; 32]; DIST_NUM_VALIDATORS];
+    let mut len = 0usize;
+    for pid in 0..DIST_NUM_VALIDATORS {
+        if pid == my_id {
+            continue;
+        }
+        if let Some(d) = nmb.received[pid]
+            .as_ref()
+            .and_then(PeerRoundMsg::decision_digest)
+        {
+            if seen[..len].iter().any(|prev| prev == d) {
+                return true;
+            }
+            if len < DIST_NUM_VALIDATORS {
+                seen[len] = *d;
+                len += 1;
+            }
+        }
+    }
+    false
+}
+
+/// C-05 / R15 CRIT-07: Wait for a degree-2 peer round `(tx_id, round)`, returning immediately when
+/// all 3 peers arrive OR when 2 peers (`3/4` total shares) have arrived AND `can_accept_3of4`
+/// validates both `next_round` agreement and canonical degree-2 share consistency BEFORE popping
+/// the mailbox. Leaving the mailbox intact when `can_accept_3of4` returns `false` guarantees an
+/// in-flight 3rd (honest) peer share is NEVER discarded when 1 of the 2 arrived peers is Byzantine,
+/// preserving full 4-share C-06 subset recovery in `RTT2B` and `PSS_VERIFY`.
+fn wait_for_peer_round_with_3of4_hint<F>(
     inner: &DaemonInner,
     tx_id: u64,
     round: u8,
     next_round: u8,
-) -> Result<(RoundMailbox, Option<usize>), DistributedMpcError> {
+    can_accept_3of4: F,
+) -> Result<(RoundMailbox, Option<usize>), DistributedMpcError>
+where
+    F: Fn(&RoundMailbox, &RoundMailbox, usize) -> bool,
+{
     let my_id = inner.validator_id;
     let deadline = Instant::now() + inner.io_timeout;
     let mut map = lock_recover(&inner.mailboxes);
@@ -4993,18 +5024,16 @@ fn wait_for_peer_round_with_3of4_hint(
                     .expect("mailbox just checked present");
                 return Ok((removed, None));
             }
-            if mb.count == DIST_NUM_VALIDATORS - 2 {
-                let next_peers = map
-                    .get(&(tx_id, next_round))
-                    .map_or(0usize, |nmb| nmb.count);
-                if next_peers >= 2 {
-                    let removed = map
-                        .remove(&(tx_id, round))
-                        .expect("mailbox just checked present");
-                    let missing = (0..DIST_NUM_VALIDATORS)
-                        .find(|&pid| pid != my_id && removed.received[pid].is_none());
-                    return Ok((removed, missing));
-                }
+            if mb.count == DIST_NUM_VALIDATORS - 2
+                && let Some(nmb) = map.get(&(tx_id, next_round))
+                && let Some(missing) = (0..DIST_NUM_VALIDATORS)
+                    .find(|&pid| pid != my_id && mb.received[pid].is_none())
+                && can_accept_3of4(mb, nmb, missing)
+            {
+                let removed = map
+                    .remove(&(tx_id, round))
+                    .expect("mailbox just checked present");
+                return Ok((removed, Some(missing)));
             }
         }
         let now = Instant::now();
@@ -5154,7 +5183,21 @@ fn wait_for_mint_seq_echo_quorum(
                 let _ = map.remove(&(expected.mint_key, ROUND_MINT_SEQ_ECHO));
                 return Ok((alt_seq, true));
             }
-            if conflicts >= 2 {
+            // R15 CRIT-06: NEVER abort early on `conflicts >= 2` while unseen peers can still
+            // form a 2-peer `matches` or `alt_seq` quorum! Only abort once reaching quorum on
+            // both `expected.bucket_seq` and any valid `alt_seq` is mathematically impossible.
+            let remaining = (DIST_NUM_VALIDATORS - 1).saturating_sub(mb.count);
+            let can_match = expected.bucket_seq > 0
+                && expected.bucket_seq != u64::MAX
+                && matches.saturating_add(remaining) >= DIST_THRESHOLD - 1;
+            let max_alt = alt_seq_counts[..alt_len]
+                .iter()
+                .map(|&(_, cnt)| cnt)
+                .max()
+                .unwrap_or(0);
+            let can_alt = max_alt.saturating_add(remaining) >= DIST_THRESHOLD - 1
+                || remaining >= DIST_THRESHOLD - 1;
+            if conflicts >= 2 && !can_match && !can_alt {
                 let _ = map.remove(&(expected.mint_key, ROUND_MINT_SEQ_ECHO));
                 return Err(DistributedMpcError::ProtocolError(
                     "V0 mint bucket_seq or mint tuple equivocation detected in MINT_SEQ_ECHO"
@@ -5906,9 +5949,41 @@ fn handle_client_mint(
                     break (removed, None);
                 }
                 if mb.count == DIST_NUM_VALIDATORS - 2 {
-                    let next_peers = map
-                        .get(&(mint_key, ROUND_MINT_SEQ_ECHO))
-                        .map_or(0usize, |nmb| nmb.count);
+                    // R15 CRIT-06: Only count `ROUND_MINT_SEQ_ECHO` peers whose full mint tuple
+                    // matches ours AND that agree on the same valid `bucket_seq` (`>= 2` peers),
+                    // preventing 1 Byzantine bogus `MINT_SEQ_ECHO` + 1 honest `MINT_SEQ_ECHO` from
+                    // triggering premature early exit from `ROUND_MINT_SEQ`.
+                    let mut agreed_echo_peers = 0usize;
+                    if let Some(nmb) = map.get(&(mint_key, ROUND_MINT_SEQ_ECHO)) {
+                        let mut echo_seq_counts: [(u64, usize); DIST_NUM_VALIDATORS] =
+                            [(0, 0); DIST_NUM_VALIDATORS];
+                        let mut echo_seq_len = 0usize;
+                        for pid in 0..DIST_NUM_VALIDATORS {
+                            if pid == my_id {
+                                continue;
+                            }
+                            if let Some(PeerRoundMsg::MintSeq(p)) = nmb.received[pid].as_ref()
+                                && p.client_id == client_id as u16
+                                && p.bucket_id == bucket_id as u32
+                                && p.slot == slot as u8
+                                && p.public_amount == public_amount
+                                && p.bucket_seq > 0
+                                && p.bucket_seq != u64::MAX
+                            {
+                                if let Some(entry) = echo_seq_counts[..echo_seq_len]
+                                    .iter_mut()
+                                    .find(|(s, _)| *s == p.bucket_seq)
+                                {
+                                    entry.1 += 1;
+                                    agreed_echo_peers = agreed_echo_peers.max(entry.1);
+                                } else if echo_seq_len < DIST_NUM_VALIDATORS {
+                                    echo_seq_counts[echo_seq_len] = (p.bucket_seq, 1);
+                                    echo_seq_len += 1;
+                                    agreed_echo_peers = agreed_echo_peers.max(1);
+                                }
+                            }
+                        }
+                    }
                     let matching_arrived = (0..DIST_NUM_VALIDATORS)
                         .filter(|&pid| {
                             pid != my_id
@@ -5922,7 +5997,9 @@ fn handle_client_mint(
                                 )
                         })
                         .count();
-                    if next_peers >= 2 && matching_arrived >= DIST_THRESHOLD - 1 {
+                    if agreed_echo_peers >= DIST_THRESHOLD - 1
+                        && matching_arrived >= DIST_THRESHOLD - 1
+                    {
                         let removed = map
                             .remove(&(mint_key, ROUND_MINT_SEQ))
                             .expect("mailbox just checked present");
@@ -6887,8 +6964,55 @@ fn execute_daemon_transfer(
     drop(rtt2a_pkt);
     rtt2a_bcast?;
 
-    let (mut rtt2a_mb, missing_rtt2a) =
-        wait_for_peer_round_with_3of4_hint(inner, tx_id, ROUND_RTT2A, ROUND_RTT2B)?;
+    let (mut rtt2a_mb, missing_rtt2a) = wait_for_peer_round_with_3of4_hint(
+        inner,
+        tx_id,
+        ROUND_RTT2A,
+        ROUND_RTT2B,
+        |mb, nmb, missing| {
+            let valid_next = (0..DIST_NUM_VALIDATORS)
+                .filter(|&pid| {
+                    pid != my_id
+                        && matches!(
+                            nmb.received[pid].as_ref(),
+                            Some(PeerRoundMsg::Rtt2b(p)) if p.z_blind_i < PRIME_P
+                        )
+                })
+                .count();
+            if valid_next < DIST_THRESHOLD - 1 {
+                return false;
+            }
+            let mut a_shares = [0u128; DIST_NUM_VALIDATORS];
+            let mut b_shares = [0u128; DIST_NUM_VALIDATORS];
+            a_shares[my_id] = alpha_z_i.0;
+            b_shares[my_id] = beta_z_i.0;
+            for pid in 0..DIST_NUM_VALIDATORS {
+                if pid == my_id || pid == missing {
+                    continue;
+                }
+                match mb.received[pid].as_ref() {
+                    Some(PeerRoundMsg::Rtt2a(p))
+                        if p.alpha_z_i < PRIME_P && p.beta_z_i < PRIME_P =>
+                    {
+                        a_shares[pid] = p.alpha_z_i;
+                        b_shares[pid] = p.beta_z_i;
+                    }
+                    _ => {
+                        zeroize_u128_slice(&mut a_shares);
+                        zeroize_u128_slice(&mut b_shares);
+                        return false;
+                    }
+                }
+            }
+            let ok = complete_degree2_share(&mut a_shares, missing).is_ok()
+                && complete_degree2_share(&mut b_shares, missing).is_ok()
+                && reconstruct_4_verified(&a_shares).is_ok()
+                && reconstruct_4_verified(&b_shares).is_ok();
+            zeroize_u128_slice(&mut a_shares);
+            zeroize_u128_slice(&mut b_shares);
+            ok
+        },
+    )?;
     let mut alpha_z_shares = ZeroizeU128Array([0u128; DIST_NUM_VALIDATORS]);
     let mut beta_z_shares = ZeroizeU128Array([0u128; DIST_NUM_VALIDATORS]);
     alpha_z_shares.0[my_id] = alpha_z_i.0;
@@ -6942,8 +7066,42 @@ fn execute_daemon_transfer(
     drop(rtt2b_pkt);
     rtt2b_bcast?;
 
-    let (mut rtt2b_mb, missing_rtt2b) =
-        wait_for_peer_round_with_3of4_hint(inner, tx_id, ROUND_RTT2B, ROUND_TX_ECHO)?;
+    let my_z_blind = z_blind_i.0;
+    let (mut rtt2b_mb, missing_rtt2b) = wait_for_peer_round_with_3of4_hint(
+        inner,
+        tx_id,
+        ROUND_RTT2B,
+        ROUND_TX_ECHO,
+        |mb, nmb, missing| {
+            // R15 CRIT-07: Only accept the 3-of-4 early shortcut when `>= 2` peers agree on the
+            // exact same `ROUND_TX_ECHO` Bracha digest AND the 2 arrived `RTT2B` shares + local
+            // share are canonical and reconstruct to `z_blind == 0`. Otherwise keep the mailbox
+            // intact so the 3rd (honest) peer arrives and C-06 subset recovery sees all 4 shares.
+            if !has_matching_bracha_echo_pair(nmb, my_id) {
+                return false;
+            }
+            let mut shares = [0u128; DIST_NUM_VALIDATORS];
+            shares[my_id] = my_z_blind;
+            for pid in 0..DIST_NUM_VALIDATORS {
+                if pid == my_id || pid == missing {
+                    continue;
+                }
+                match mb.received[pid].as_ref() {
+                    Some(PeerRoundMsg::Rtt2b(p)) if p.z_blind_i < PRIME_P => {
+                        shares[pid] = p.z_blind_i;
+                    }
+                    _ => {
+                        zeroize_u128_slice(&mut shares);
+                        return false;
+                    }
+                }
+            }
+            let ok = complete_degree2_share(&mut shares, missing).is_ok()
+                && matches!(reconstruct_4_verified(&shares), Ok(0));
+            zeroize_u128_slice(&mut shares);
+            ok
+        },
+    )?;
     let mut z_blind_shares = ZeroizeU128Array([0u128; DIST_NUM_VALIDATORS]);
     z_blind_shares.0[my_id] = z_blind_i.0;
     drop(z_blind_i);
@@ -7362,8 +7520,46 @@ fn handle_client_pss_refresh(
     drop(verify_pkt);
     verify_bcast?;
 
-    let (mut verify_mb, missing_verify) =
-        wait_for_peer_round_with_3of4_hint(inner, refresh_id, ROUND_PSS_VERIFY, ROUND_PSS_ECHO)?;
+    let (mut verify_mb, missing_verify) = wait_for_peer_round_with_3of4_hint(
+        inner,
+        refresh_id,
+        ROUND_PSS_VERIFY,
+        ROUND_PSS_ECHO,
+        |mb, nmb, missing| {
+            // R15 CRIT-07: Only take the 3-of-4 early shortcut when `>= 2` peers agree on the exact
+            // same `ROUND_PSS_ECHO` Bracha digest AND every source column of the 2 arrived
+            // `PSS_VERIFY` rows + local row is canonical and reconstructs to `R_src(0) == 0`.
+            // Otherwise keep the mailbox intact so the 3rd (honest) peer arrives for C-06 recovery.
+            if !has_matching_bracha_echo_pair(nmb, my_id) {
+                return false;
+            }
+            for src in 0..DIST_NUM_VALIDATORS {
+                let mut col = [0u128; DIST_NUM_VALIDATORS];
+                col[my_id] = my_rlc_evals.0[src];
+                for pid in 0..DIST_NUM_VALIDATORS {
+                    if pid == my_id || pid == missing {
+                        continue;
+                    }
+                    match mb.received[pid].as_ref() {
+                        Some(PeerRoundMsg::PssVerify(p)) if p.rlc_evals[src] < PRIME_P => {
+                            col[pid] = p.rlc_evals[src];
+                        }
+                        _ => {
+                            zeroize_u128_slice(&mut col);
+                            return false;
+                        }
+                    }
+                }
+                let ok = complete_degree2_share(&mut col, missing).is_ok()
+                    && matches!(reconstruct_4_verified(&col), Ok(0));
+                zeroize_u128_slice(&mut col);
+                if !ok {
+                    return false;
+                }
+            }
+            true
+        },
+    )?;
     let mut all_rlc_evals = ZeroizeU128Matrix([[0u128; DIST_NUM_VALIDATORS]; DIST_NUM_VALIDATORS]);
     all_rlc_evals.0[my_id] = my_rlc_evals.0;
     drop(my_rlc_evals);
@@ -11828,6 +12024,328 @@ mod tests {
             reconstruct_4_verified(&s_vals).unwrap(),
             0,
             "C-07: all 4 Shamir shares must remain degree-2 consistent with value 0"
+        );
+
+        cluster.stop_all();
+    }
+
+    #[test]
+    fn test_r15_crit06_mint_seq_echo_waits_for_third_peer_on_byzantine_conflict() {
+        let config = DistributedClusterConfig {
+            num_buckets: 1,
+            beaver_tx_capacity: 4,
+            num_clients: 1,
+            io_timeout: Duration::from_millis(600),
+        };
+        let (cluster, _clients) = DistributedMpcCluster::spawn(config).unwrap();
+        cluster.set_security_policy(DaemonSecurityPolicy::permissive());
+        let d3 = Arc::clone(&cluster.daemon(3).inner);
+
+        // Case 1: V3 enters passive adoption (`expected.bucket_seq == 0`). Byzantine V0 sends
+        // bogus `seq = 99` and honest V1 sends `seq = 1`. Previously `conflicts >= 2` aborted
+        // immediately before honest V2's `seq = 1` could arrive. Now V3 MUST wait for V2 and
+        // adopt `Ok((1, true))`.
+        let mint_key = 900_001u64;
+        let expected = MintSeqPayload {
+            mint_key,
+            client_id: 0,
+            bucket_id: 0,
+            slot: 0,
+            public_amount: 500,
+            bucket_seq: 0,
+            local_turn_seq: 1,
+        };
+        deposit_peer_round_msg(
+            &d3,
+            mint_key,
+            ROUND_MINT_SEQ_ECHO,
+            0,
+            PeerRoundMsg::MintSeq(MintSeqPayload {
+                bucket_seq: 99,
+                ..expected
+            }),
+        );
+        deposit_peer_round_msg(
+            &d3,
+            mint_key,
+            ROUND_MINT_SEQ_ECHO,
+            1,
+            PeerRoundMsg::MintSeq(MintSeqPayload {
+                bucket_seq: 1,
+                ..expected
+            }),
+        );
+        let d3_sender = Arc::clone(&d3);
+        let feeder = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(40));
+            deposit_peer_round_msg(
+                &d3_sender,
+                mint_key,
+                ROUND_MINT_SEQ_ECHO,
+                2,
+                PeerRoundMsg::MintSeq(MintSeqPayload {
+                    bucket_seq: 1,
+                    ..expected
+                }),
+            );
+        });
+        let res = wait_for_mint_seq_echo_quorum(&d3, expected).unwrap();
+        feeder.join().unwrap();
+        assert_eq!(
+            res,
+            (1, true),
+            "CRIT-06: V3 must wait for V2 and adopt honest alt_seq=1 instead of aborting on 2 conflicts"
+        );
+
+        // Case 2: All 3 peers report 3 distinct conflicting seqs (99, 1, 77) -> quorum is
+        // mathematically impossible, so V3 MUST fail closed with ProtocolError.
+        let mint_key_2 = 900_002u64;
+        let expected_2 = MintSeqPayload {
+            mint_key: mint_key_2,
+            ..expected
+        };
+        deposit_peer_round_msg(
+            &d3,
+            mint_key_2,
+            ROUND_MINT_SEQ_ECHO,
+            0,
+            PeerRoundMsg::MintSeq(MintSeqPayload {
+                bucket_seq: 99,
+                ..expected_2
+            }),
+        );
+        deposit_peer_round_msg(
+            &d3,
+            mint_key_2,
+            ROUND_MINT_SEQ_ECHO,
+            1,
+            PeerRoundMsg::MintSeq(MintSeqPayload {
+                bucket_seq: 1,
+                ..expected_2
+            }),
+        );
+        deposit_peer_round_msg(
+            &d3,
+            mint_key_2,
+            ROUND_MINT_SEQ_ECHO,
+            2,
+            PeerRoundMsg::MintSeq(MintSeqPayload {
+                bucket_seq: 77,
+                ..expected_2
+            }),
+        );
+        let err = wait_for_mint_seq_echo_quorum(&d3, expected_2).unwrap_err();
+        assert!(
+            matches!(err, DistributedMpcError::ProtocolError(_)),
+            "CRIT-06: 3-way conflict with 0 remaining peers must still abort, got {err:?}"
+        );
+
+        cluster.stop_all();
+    }
+
+    #[test]
+    fn test_r15_crit07_3of4_hint_rejects_corrupted_share_and_preserves_mailbox_for_c06() {
+        let config = DistributedClusterConfig {
+            num_buckets: 1,
+            beaver_tx_capacity: 4,
+            num_clients: 1,
+            io_timeout: Duration::from_millis(600),
+        };
+        let (cluster, _clients) = DistributedMpcCluster::spawn(config).unwrap();
+        cluster.set_security_policy(DaemonSecurityPolicy::permissive());
+        let d2 = Arc::clone(&cluster.daemon(2).inner);
+        let my_id = 2usize;
+
+        // Build honest degree-2 Shamir shares of 0 across x = 1, 2, 3, 4:
+        // P(x) = 7*x + 11*x^2 (mod PRIME_P), so P(0) = 0.
+        let honest_z = [
+            add_mod(mul_mod(7, 1), mul_mod(11, 1)),
+            add_mod(mul_mod(7, 2), mul_mod(11, 4)),
+            add_mod(mul_mod(7, 3), mul_mod(11, 9)),
+            add_mod(mul_mod(7, 4), mul_mod(11, 16)),
+        ];
+        assert_eq!(reconstruct_4_verified(&honest_z).unwrap(), 0);
+        let corrupt_v3 = add_mod(honest_z[3], 12345);
+        let digest = [0xABu8; 32];
+
+        // Attack scenario (RTT2B): V0 sends honest share + ECHO(digest), Byzantine V3 sends
+        // corrupted share + ECHO(digest), and honest V1's share arrives 40 ms later.
+        // `wait_for_peer_round_with_3of4_hint` MUST NOT pop at mb.count == 2!
+        let tx_id = 0u64;
+        deposit_peer_round_msg(
+            &d2,
+            tx_id,
+            ROUND_RTT2B,
+            0,
+            PeerRoundMsg::Rtt2b(Rtt2bPayload {
+                tx_id,
+                z_blind_i: honest_z[0],
+            }),
+        );
+        deposit_peer_round_msg(
+            &d2,
+            tx_id,
+            ROUND_RTT2B,
+            3,
+            PeerRoundMsg::Rtt2b(Rtt2bPayload {
+                tx_id,
+                z_blind_i: corrupt_v3,
+            }),
+        );
+        deposit_peer_round_msg(
+            &d2,
+            tx_id,
+            ROUND_TX_ECHO,
+            0,
+            PeerRoundMsg::BrachaDigest(digest),
+        );
+        deposit_peer_round_msg(
+            &d2,
+            tx_id,
+            ROUND_TX_ECHO,
+            3,
+            PeerRoundMsg::BrachaDigest(digest),
+        );
+        let d2_sender = Arc::clone(&d2);
+        let feeder = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(40));
+            deposit_peer_round_msg(
+                &d2_sender,
+                tx_id,
+                ROUND_RTT2B,
+                1,
+                PeerRoundMsg::Rtt2b(Rtt2bPayload {
+                    tx_id,
+                    z_blind_i: honest_z[1],
+                }),
+            );
+        });
+        let my_z = honest_z[my_id];
+        let (mut mb, missing) = wait_for_peer_round_with_3of4_hint(
+            &d2,
+            tx_id,
+            ROUND_RTT2B,
+            ROUND_TX_ECHO,
+            |mb, nmb, miss| {
+                if !has_matching_bracha_echo_pair(nmb, my_id) {
+                    return false;
+                }
+                let mut shares = [0u128; DIST_NUM_VALIDATORS];
+                shares[my_id] = my_z;
+                for pid in 0..DIST_NUM_VALIDATORS {
+                    if pid == my_id || pid == miss {
+                        continue;
+                    }
+                    match mb.received[pid].as_ref() {
+                        Some(PeerRoundMsg::Rtt2b(p)) if p.z_blind_i < PRIME_P => {
+                            shares[pid] = p.z_blind_i;
+                        }
+                        _ => return false,
+                    }
+                }
+                complete_degree2_share(&mut shares, miss).is_ok()
+                    && matches!(reconstruct_4_verified(&shares), Ok(0))
+            },
+        )
+        .unwrap();
+        feeder.join().unwrap();
+        assert_eq!(
+            missing, None,
+            "CRIT-07: corrupted 2-peer mailbox must NOT be popped early; must wait for honest V1"
+        );
+        // Verify C-06 subset recovery cleanly identifies V3 and recovers z_blind == 0:
+        let mut all_z = [0u128; DIST_NUM_VALIDATORS];
+        all_z[my_id] = my_z;
+        for pid in [0usize, 1, 3] {
+            let Some(PeerRoundMsg::Rtt2b(p)) = mb.received[pid].take() else {
+                panic!("missing peer {pid}");
+            };
+            all_z[pid] = p.z_blind_i;
+        }
+        assert!(reconstruct_4_verified(&all_z).is_err());
+        let mut recovered_bad = None;
+        for cand_bad in 0..DIST_NUM_VALIDATORS {
+            if cand_bad == my_id {
+                continue;
+            }
+            let mut cand = all_z;
+            if complete_degree2_share(&mut cand, cand_bad).is_ok()
+                && matches!(reconstruct_4_verified(&cand), Ok(0))
+            {
+                assert!(recovered_bad.is_none(), "unique bad peer expected");
+                recovered_bad = Some(cand_bad);
+            }
+        }
+        assert_eq!(recovered_bad, Some(3), "CRIT-07: C-06 must isolate Byzantine V3");
+
+        // Honest withholding scenario: V3 withholds RTT2B, V0 and V1 deliver honest RTT2B + matching
+        // ECHO(digest). 3-of-4 shortcut MUST succeed immediately with missing = Some(3).
+        let tx_id_2 = 1u64;
+        deposit_peer_round_msg(
+            &d2,
+            tx_id_2,
+            ROUND_RTT2B,
+            0,
+            PeerRoundMsg::Rtt2b(Rtt2bPayload {
+                tx_id: tx_id_2,
+                z_blind_i: honest_z[0],
+            }),
+        );
+        deposit_peer_round_msg(
+            &d2,
+            tx_id_2,
+            ROUND_RTT2B,
+            1,
+            PeerRoundMsg::Rtt2b(Rtt2bPayload {
+                tx_id: tx_id_2,
+                z_blind_i: honest_z[1],
+            }),
+        );
+        deposit_peer_round_msg(
+            &d2,
+            tx_id_2,
+            ROUND_TX_ECHO,
+            0,
+            PeerRoundMsg::BrachaDigest(digest),
+        );
+        deposit_peer_round_msg(
+            &d2,
+            tx_id_2,
+            ROUND_TX_ECHO,
+            1,
+            PeerRoundMsg::BrachaDigest(digest),
+        );
+        let (_mb2, missing2) = wait_for_peer_round_with_3of4_hint(
+            &d2,
+            tx_id_2,
+            ROUND_RTT2B,
+            ROUND_TX_ECHO,
+            |mb, nmb, miss| {
+                if !has_matching_bracha_echo_pair(nmb, my_id) {
+                    return false;
+                }
+                let mut shares = [0u128; DIST_NUM_VALIDATORS];
+                shares[my_id] = my_z;
+                for pid in 0..DIST_NUM_VALIDATORS {
+                    if pid == my_id || pid == miss {
+                        continue;
+                    }
+                    match mb.received[pid].as_ref() {
+                        Some(PeerRoundMsg::Rtt2b(p)) if p.z_blind_i < PRIME_P => {
+                            shares[pid] = p.z_blind_i;
+                        }
+                        _ => return false,
+                    }
+                }
+                complete_degree2_share(&mut shares, miss).is_ok()
+                    && matches!(reconstruct_4_verified(&shares), Ok(0))
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            missing2,
+            Some(3),
+            "CRIT-07: genuine 3-of-4 withholding shortcut must still succeed immediately"
         );
 
         cluster.stop_all();

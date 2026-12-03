@@ -202,8 +202,16 @@ impl BlameCertificate {
         }
         let session_id = u64::from_le_bytes(bytes[4..12].try_into().ok()?);
         let flags = bytes[12];
+        // R15 LOW-03: Enforce strict canonical encoding (reject reserved flag bits, non-zero
+        // unused party IDs, and non-32-byte digest payloads in mode 2).
+        if flags & !0x03 != 0 {
+            return None;
+        }
         let culprit_raw = u16::from_le_bytes(bytes[13..15].try_into().ok()?);
         let detector_raw = u16::from_le_bytes(bytes[15..17].try_into().ok()?);
+        if (flags & 0x01 == 0 && culprit_raw != 0) || (flags & 0x02 == 0 && detector_raw != 0) {
+            return None;
+        }
         let reason = match bytes[17] {
             1 => CheaterReason::NonCanonicalElement,
             2 => CheaterReason::CommitmentOpeningMismatch,
@@ -221,6 +229,9 @@ impl BlameCertificate {
         }
         let payload_len = u16::from_le_bytes(bytes[19..21].try_into().ok()?) as usize;
         if payload_len > 128 || bytes.len() != 21 + payload_len {
+            return None;
+        }
+        if mode == 2 && payload_len != 32 {
             return None;
         }
         Some(Self {
@@ -2282,28 +2293,42 @@ impl SpdzProtocolEngine {
         if t_chal == 0 || t_chal >= PRIME_P {
             return Err(SpdzError::InvalidParameters("t_chal must be in [1, PRIME_P)"));
         }
-        // H-10: Mix caller challenge with a fresh post-input commit-then-reveal joint coin flip
-        // so a malicious dealer knowing `t_chal` ahead of time cannot forge `c_sac = f*g + t*Delta`.
-        let mut rands: Vec<u128> = (0..self.config.num_parties)
+        // H-10 / R15 HIGH-08: Mix caller challenge with TWO independent post-input
+        // commit-then-reveal joint coin flips `(effective_t, effective_s)` in `F_p^*` scaling BOTH
+        // `rho = t * primary.a - sacrifice.a` AND `sigma = s * primary.b - sacrifice.b`, closing
+        // the unscaled-sigma MAC-offset cancellation oracle `(e_b, e_b, a1*e_b, a2*e_b)` with
+        // soundness error `<= 2^-126`.
+        let mut rands_t: Vec<u128> = (0..self.config.num_parties)
             .map(|_| random_field_elem())
             .collect();
-        let coin_sid = derive_sub_session_id(session_id, b"SACTRCOI", 0, 0);
-        let coin_res = self.joint_coin_flip(coin_sid, &rands, commit_scheme);
-        volatile_zero_u128_slice(&mut rands);
-        let coin = coin_res?;
-        let effective_t = ct_nonzero_or_one(mul_mod(t_chal, coin));
+        let coin_t_sid = derive_sub_session_id(session_id, b"SACTRCOI", 0, 0);
+        let coin_t_res = self.joint_coin_flip(coin_t_sid, &rands_t, commit_scheme);
+        volatile_zero_u128_slice(&mut rands_t);
+        let coin_t = coin_t_res?;
+        let effective_t = ct_nonzero_or_one(mul_mod(t_chal, coin_t));
+
+        let mut rands_s: Vec<u128> = (0..self.config.num_parties)
+            .map(|_| random_field_elem())
+            .collect();
+        let coin_s_sid = derive_sub_session_id(session_id, b"SACTRCOS", 0, 1);
+        let coin_s_res = self.joint_coin_flip(coin_s_sid, &rands_s, commit_scheme);
+        volatile_zero_u128_slice(&mut rands_s);
+        let coin_s = coin_s_res?;
+        let effective_s = ct_nonzero_or_one(coin_s);
+        let effective_ts = mul_mod(effective_t, effective_s);
 
         let t_a = primary.a.scale(effective_t)?;
         let rho_val = t_a.sub(&sacrifice.a)?;
-        let sigma_val = primary.b.sub(&sacrifice.b)?;
+        let s_b = primary.b.scale(effective_s)?;
+        let sigma_val = s_b.sub(&sacrifice.b)?;
 
         let sid_rho = derive_sub_session_id(session_id, b"SACTRRHO", 1, 0);
         let sid_sig = derive_sub_session_id(session_id, b"SACTRSIG", 2, 0);
         let rho = self.open_and_mac_check(sid_rho, &rho_val, commit_scheme)?;
         let sigma = self.open_and_mac_check(sid_sig, &sigma_val, commit_scheme)?;
 
-        let t_c = primary.c.scale(effective_t)?;
-        let d1 = t_c.sub(&sacrifice.c)?;
+        let ts_c = primary.c.scale(effective_ts)?;
+        let d1 = ts_c.sub(&sacrifice.c)?;
         let sig_a = sacrifice.a.scale(sigma)?;
         let d2 = d1.sub(&sig_a)?;
         let rho_b = sacrifice.b.scale(rho)?;
@@ -3646,5 +3671,80 @@ mod tests {
             pss_eng.is_tainted(),
             "L-03: non-zero conservation delta passing MAC check MUST permanently taint alpha!"
         );
+    }
+
+    #[test]
+    fn test_r15_high08_dual_challenge_sacrifice_and_low03_canonical_blame() {
+        let cfg = SpdzCommitteeConfig::default_for_parties(4).unwrap();
+        let engine = SpdzProtocolEngine::new(cfg).unwrap();
+        let commit = ItCwCommitmentScheme::new_random();
+
+        // HIGH-08: Malicious dealer constructs two valid triples (a1, b1, c1) and (a2, b2, c2)
+        // and injects correlated MAC offsets:
+        //   primary.b.mac[0] += e_b, sacrifice.b.mac[0] += e_b
+        //   primary.c.mac[0] += a1 * e_b, sacrifice.c.mac[0] += a2 * e_b
+        // Under single-challenge sacrifice (unscaled sigma = b1 - b2), this bypassed EVERY
+        // check with probability 1! With dual independent challenges (effective_t, effective_s),
+        // `sigma = s * b1 - b2` has MAC error `(s - 1) * e_b != 0` and MUST fail!
+        let mut primary = engine.generate_unverified_beaver_triple().unwrap();
+        let mut sacrifice = engine.generate_unverified_beaver_triple().unwrap();
+        let a1 = primary
+            .a
+            .shares()
+            .iter()
+            .fold(0u128, |acc, s| add_mod(acc, s.value));
+        let a2 = sacrifice
+            .a
+            .shares()
+            .iter()
+            .fold(0u128, |acc, s| add_mod(acc, s.value));
+        let e_b = 0xDEAD_BEEF_1234_5678u128;
+
+        primary.b.shares[0].mac = add_mod(primary.b.shares[0].mac, e_b);
+        sacrifice.b.shares[0].mac = add_mod(sacrifice.b.shares[0].mac, e_b);
+        primary.c.shares[0].mac = add_mod(primary.c.shares[0].mac, mul_mod(a1, e_b));
+        sacrifice.c.shares[0].mac = add_mod(sacrifice.c.shares[0].mac, mul_mod(a2, e_b));
+
+        let err = engine
+            .sacrifice_verify_triple(9908, primary, sacrifice, 12345, &commit)
+            .unwrap_err();
+        assert!(
+            matches!(err, SpdzError::Blame(_)),
+            "HIGH-08: correlated (e_b, a*e_b) MAC corruption must be caught by dual-challenge sacrifice, got {err:?}"
+        );
+
+        // Verify honest triple sacrifice still succeeds cleanly on a fresh engine!
+        let honest_eng = SpdzProtocolEngine::new(cfg).unwrap();
+        let p_ok = honest_eng.generate_unverified_beaver_triple().unwrap();
+        let s_ok = honest_eng.generate_unverified_beaver_triple().unwrap();
+        let sealed = honest_eng
+            .sacrifice_verify_triple_sealed(9909, p_ok, s_ok, 777, &commit)
+            .unwrap();
+        assert!(honest_eng.verify_triple_sacrificed(&sealed.inner));
+
+        // LOW-03: BlameCertificate::from_compact_fraud_bytes must reject non-canonical bytes!
+        let cert = BlameCertificate::new(42, None, None, CheaterReason::GlobalMacCheckAbort, vec![1, 2, 3]);
+        let canon = cert.to_compact_fraud_bytes();
+        assert_eq!(BlameCertificate::from_compact_fraud_bytes(&canon), Some(cert));
+
+        // Reserved flag bit set -> rejected
+        let mut bad_flags = canon.clone();
+        bad_flags[12] |= 0x80;
+        assert!(BlameCertificate::from_compact_fraud_bytes(&bad_flags).is_none());
+
+        // Non-zero culprit_raw when flags & 0x01 == 0 -> rejected
+        let mut bad_culprit = canon.clone();
+        bad_culprit[13] = 1;
+        assert!(BlameCertificate::from_compact_fraud_bytes(&bad_culprit).is_none());
+
+        // Non-zero detector_raw when flags & 0x02 == 0 -> rejected
+        let mut bad_detector = canon.clone();
+        bad_detector[15] = 2;
+        assert!(BlameCertificate::from_compact_fraud_bytes(&bad_detector).is_none());
+
+        // mode == 2 with payload_len != 32 -> rejected
+        let mut bad_mode2 = canon.clone();
+        bad_mode2[18] = 2;
+        assert!(BlameCertificate::from_compact_fraud_bytes(&bad_mode2).is_none());
     }
 }

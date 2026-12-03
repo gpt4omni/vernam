@@ -945,12 +945,20 @@ impl AgiRuntime {
 
     /// Attach a [`CapabilityLedgerTracker`] enforcing revocation, epoch window, domain bit,
     /// recipient allowlist, and spend caps on every `ObjectOwner::Capability(cert_id)` invocation
-    /// (M-09 / L-11: strictly requires `tracker.chain_id() == self.chain_id`).
+    /// (M-09 / L-11 / R15 HIGH-14: strictly requires `tracker.chain_id() == self.chain_id` and
+    /// zero overlap with already-burned `spent_principal_leaves`).
     pub fn attach_capability_tracker(
         &mut self,
         tracker: CapabilityLedgerTracker,
     ) -> Result<(), AgiRuntimeError> {
         if tracker.chain_id() != self.chain_id {
+            return Err(AgiRuntimeError::UnauthorizedOwner);
+        }
+        if self
+            .spent_principal_leaves
+            .iter()
+            .any(|(root, leaf)| tracker.is_leaf_spent(root, *leaf))
+        {
             return Err(AgiRuntimeError::UnauthorizedOwner);
         }
         self.capability_tracker = Some(tracker);
@@ -959,10 +967,6 @@ impl AgiRuntime {
 
     pub fn capability_tracker(&self) -> Option<&CapabilityLedgerTracker> {
         self.capability_tracker.as_ref()
-    }
-
-    pub fn capability_tracker_mut(&mut self) -> Option<&mut CapabilityLedgerTracker> {
-        self.capability_tracker.as_mut()
     }
 
     /// H-22: Register an [`AgentCapabilityCert`] through `AgiRuntime` while enforcing unified
@@ -1014,60 +1018,6 @@ impl AgiRuntime {
             .map_err(|_| AgiRuntimeError::UnauthorizedOwner)?;
         self.spent_principal_leaves.insert(owner_leaf_key);
         Ok(())
-    }
-
-    /// H-22: Check whether `(pubkey_root, leaf_index)` is already burned in the unified
-    /// `AgiRuntime` spent-leaf registry or in any tracked capability certificate on the attached
-    /// `CapabilityLedgerTracker`.
-    fn is_leaf_burned_in_capability_tracker(
-        &self,
-        tracker: &CapabilityLedgerTracker,
-        extra_cert_ids: &BTreeSet<[u8; 32]>,
-        pubkey_root: &[u8; 32],
-        leaf_index: u32,
-        sig_probe: &OtsSignature,
-    ) -> bool {
-        let mut cert_ids: BTreeSet<[u8; 32]> = extra_cert_ids.clone();
-        for obj in self.objects.values() {
-            if let ObjectOwner::Capability(cid) = obj.owner {
-                cert_ids.insert(cid);
-            }
-        }
-        for cid in cert_ids {
-            let Some(cert) = tracker.cert(&cid) else {
-                continue;
-            };
-            // Check owner cert-issuance WOTS+ leaf.
-            if ct_eq_32(&cert.owner_pubkey.root, pubkey_root)
-                && cert.owner_sig.leaf_index == leaf_index
-            {
-                return true;
-            }
-            // Check agent spent leaves in `TrackedCapability::spent_agent_leaves` via the
-            // read-only `sign_state_commitment` probe (returns `None` iff `leaf_index` is spent
-            // when `probe_epoch` is within `[max(epoch_start, last_epoch)..=epoch_end]`).
-            if ct_eq_32(&cert.agent_pubkey.root, pubkey_root) {
-                let probe_epoch = cert.header.epoch_start.max(tracker.last_epoch());
-                if probe_epoch <= cert.header.epoch_end {
-                    let probe_req = DelegatedSpendRequest {
-                        cert_id: cid,
-                        epoch: probe_epoch,
-                        domain_bit: CAP_DOMAIN_AGI_PROGRAM,
-                        recipient: [0u8; 32],
-                        amount: 1,
-                        memo_hash: [0u8; 32],
-                        agent_sig: sig_probe.clone(),
-                    };
-                    if tracker
-                        .sign_state_commitment(&probe_req, probe_epoch, &[0u8; 32])
-                        .is_none()
-                    {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
     }
 
     /// Monotonically advance the consensus epoch enforced on `ObjectOwner::Capability` invocations
@@ -1765,32 +1715,11 @@ impl AgiRuntime {
             Ok(())
         };
 
-        // H-22: Collect all capability `cert_id`s referenced in this bundle (in addition to
-        // `self.objects`) so principal signature verification cross-checks owner & agent leaves
-        // already burned in `self.capability_tracker`!
-        let mut bundle_cert_ids: BTreeSet<[u8; 32]> = BTreeSet::new();
-        for leg in &bundle.legs {
-            match leg {
-                IntentLeg::CreateObject {
-                    owner: ObjectOwner::Capability(cid),
-                    ..
-                }
-                | IntentLeg::CreateProgramBoundObject {
-                    owner: ObjectOwner::Capability(cid),
-                    ..
-                } => {
-                    bundle_cert_ids.insert(*cid);
-                }
-                _ => {}
-            }
-        }
-        for cap_req in &auth.capability_spends {
-            bundle_cert_ids.insert(cap_req.cert_id);
-        }
-
-        // C-16 / H-22: Verify all principal WOTS+ signatures over `bundle_digest` with strict
-        // fuel metering, duplicate-principal rejection, referenced-principal filtering, and
-        // unified cross-registry WOTS+ spent-leaf enforcement.
+        // C-16 / H-22 / R15 HIGH-14: Verify all principal WOTS+ signatures over `bundle_digest`
+        // with strict fuel metering, duplicate-principal rejection, referenced-principal filtering,
+        // and direct unified O(log N) cross-registry WOTS+ spent-leaf enforcement via
+        // `CapabilityLedgerTracker::is_leaf_spent` (covering expired certs, owner revocations,
+        // and unreferenced certs identically!).
         let mut authenticated_principals: BTreeSet<[u8; 32]> = BTreeSet::new();
         let mut staged_principal_leaves: BTreeSet<([u8; 32], u32)> = BTreeSet::new();
         for ps in &auth.principal_sigs {
@@ -1808,13 +1737,7 @@ impl AgiRuntime {
                 return Err(AgiRuntimeError::UnauthorizedOwner);
             }
             if let Some(tracker) = self.capability_tracker.as_ref()
-                && self.is_leaf_burned_in_capability_tracker(
-                    tracker,
-                    &bundle_cert_ids,
-                    &ps.pubkey.root,
-                    ps.sig.leaf_index,
-                    &ps.sig,
-                )
+                && tracker.is_leaf_spent(&ps.pubkey.root, ps.sig.leaf_index)
             {
                 return Err(AgiRuntimeError::UnauthorizedOwner);
             }
@@ -2069,6 +1992,10 @@ impl AgiRuntime {
                                     (cert.agent_pubkey.root, cap_req.agent_sig.leaf_index);
                                 if self.spent_principal_leaves.contains(&agent_leaf_key)
                                     || staged_principal_leaves.contains(&agent_leaf_key)
+                                    || tracker.is_leaf_spent(
+                                        &cert.agent_pubkey.root,
+                                        cap_req.agent_sig.leaf_index,
+                                    )
                                 {
                                     return Err(AgiRuntimeError::UnauthorizedOwner);
                                 }
@@ -3244,10 +3171,7 @@ mod tests {
             11,
         )
         .unwrap();
-        rt.capability_tracker_mut()
-            .unwrap()
-            .apply_revocation(&rev, 10)
-            .unwrap();
+        rt.apply_capability_revocation(&rev).unwrap();
         let b107 = invoke(107, 1, 50, allowed_vendor);
         let a107 = sign_cap(&mut agent_wallet, &b107, 11, allowed_vendor, 50);
         assert_eq!(
@@ -3958,6 +3882,210 @@ mod tests {
             err_l08,
             AgiRuntimeError::InvalidFieldValue,
             "L-08: > 256 secret_inputs must be rejected before pre-fuel SPDZ verify_wires_blinded"
+        );
+    }
+
+    #[test]
+    fn test_r15_high14_all_cross_registry_spent_leaf_bypasses_blocked() {
+        use crate::agent_capability::{
+            AgentCapabilityCert, CAP_DOMAIN_AGI_PROGRAM, CAP_DOMAIN_EXPRESS,
+            CapabilityLedgerTracker, CapabilityRevocation, DelegatedAgentWallet,
+        };
+
+        let chain_id = DEFAULT_AGI_CHAIN_ID;
+        let owner_seed = OtsSecretSeed::from_master_seed(&[0xE1u8; 32]);
+        let owner_tree =
+            OtsMerkleTree::from_seed(&owner_seed, owner_seed.derive_pub_seed(), 4).unwrap();
+        let owner_root = owner_tree.public_key().root;
+
+        let agent_seed = OtsSecretSeed::from_master_seed(&[0xE2u8; 32]);
+        let agent_tree =
+            OtsMerkleTree::from_seed(&agent_seed, agent_seed.derive_pub_seed(), 4).unwrap();
+        let agent_root = agent_tree.public_key().root;
+        let recip = [0xF1u8; 32];
+
+        // Pre-populate a CapabilityLedgerTracker BEFORE attaching to AgiRuntime so we test ALL
+        // cross-registry vectors even without `AgiRuntime::spent_principal_leaves` having seen them:
+        let mut tracker = CapabilityLedgerTracker::new(chain_id);
+
+        // 1. Expired cert (epoch 10..=12): owner leaf 0 issues, agent leaf 0 spends in epoch 10,
+        //    owner leaf 1 revokes at epoch 11, then epoch advances to 15 (cert expired!).
+        let cert_expired = AgentCapabilityCert::issue_signed(
+            &owner_tree,
+            &owner_seed,
+            0,
+            agent_tree.public_key(),
+            chain_id,
+            0,
+            10,
+            12,
+            1_000,
+            400,
+            600,
+            CAP_DOMAIN_AGI_PROGRAM | CAP_DOMAIN_EXPRESS,
+            vec![recip],
+            1,
+        )
+        .unwrap();
+        tracker.register_cert(cert_expired.clone()).unwrap();
+        let mut exp_wallet = DelegatedAgentWallet::new(
+            cert_expired.clone(),
+            agent_seed.clone(),
+            agent_tree.clone(),
+        )
+        .unwrap();
+        let spend_leaf_0 = exp_wallet
+            .sign_spend(10, CAP_DOMAIN_EXPRESS, recip, 50, [0x10u8; 32])
+            .unwrap();
+        assert_eq!(spend_leaf_0.agent_sig.leaf_index, 0);
+        tracker.authorize_and_record_spend(&spend_leaf_0, 10).unwrap();
+
+        let rev_leaf_1 = CapabilityRevocation::sign(
+            &owner_tree,
+            &owner_seed,
+            1,
+            chain_id,
+            cert_expired.cert_id,
+            1,
+            11,
+        )
+        .unwrap();
+        tracker.apply_revocation(&rev_leaf_1, 10).unwrap();
+
+        // 2. Unreferenced cert (owns ZERO AgiObjects in rt.objects, never referenced in bundle):
+        //    owner leaf 2 issues; agent leaf 1 spends!
+        let cert_unref = AgentCapabilityCert::issue_signed(
+            &owner_tree,
+            &owner_seed,
+            2,
+            agent_tree.public_key(),
+            chain_id,
+            0,
+            10,
+            20,
+            1_000,
+            400,
+            600,
+            CAP_DOMAIN_EXPRESS,
+            vec![recip],
+            2,
+        )
+        .unwrap();
+        tracker.register_cert(cert_unref.clone()).unwrap();
+        let mut unref_wallet = DelegatedAgentWallet::new(
+            cert_unref.clone(),
+            agent_seed.clone(),
+            agent_tree.clone(),
+        )
+        .unwrap();
+        let _ = unref_wallet
+            .sign_spend(10, CAP_DOMAIN_EXPRESS, recip, 10, [0x20u8; 32])
+            .unwrap(); // skip leaf 0
+        let spend_unref_leaf_1 = unref_wallet
+            .sign_spend(10, CAP_DOMAIN_EXPRESS, recip, 50, [0x21u8; 32])
+            .unwrap();
+        assert_eq!(spend_unref_leaf_1.agent_sig.leaf_index, 1);
+        tracker
+            .authorize_and_record_spend(&spend_unref_leaf_1, 10)
+            .unwrap();
+
+        // Advance tracker past cert_expired.epoch_end (15 > 12)!
+        tracker.advance_epoch(15).unwrap();
+
+        let mut rt = AgiRuntime::from_genesis_balances(
+            chain_id,
+            &[(owner_root, 10_000), (agent_root, 10_000)],
+        )
+        .unwrap();
+        rt.set_current_epoch(15).unwrap();
+        rt.attach_capability_tracker(tracker).unwrap();
+
+        let xfer_from = |id: u64, from: [u8; 32]| AgiIntentBundle {
+            bundle_id: id,
+            legs: vec![IntentLeg::Transfer {
+                from,
+                to: recip,
+                amount: 10,
+            }],
+        };
+
+        // Bypass #1 (Expired-cert agent leaf 0): MUST be rejected!
+        let b1 = xfer_from(1, agent_root);
+        let a1 = BundleAuth::new().with_principal_sig(
+            PrincipalBundleSig::sign(&agent_tree, &agent_seed, 0, chain_id, &b1).unwrap(),
+        );
+        assert_eq!(
+            rt.execute_intent_bundle(&b1, &a1),
+            Err(AgiRuntimeError::UnauthorizedOwner),
+            "HIGH-14 #1: expired-cert spent agent leaf 0 MUST be rejected as PrincipalBundleSig"
+        );
+
+        // Bypass #2 (Owner revocation leaf 1): MUST be rejected!
+        let b2 = xfer_from(2, owner_root);
+        let a2 = BundleAuth::new().with_principal_sig(
+            PrincipalBundleSig::sign(&owner_tree, &owner_seed, 1, chain_id, &b2).unwrap(),
+        );
+        assert_eq!(
+            rt.execute_intent_bundle(&b2, &a2),
+            Err(AgiRuntimeError::UnauthorizedOwner),
+            "HIGH-14 #2: owner revocation leaf 1 MUST be rejected as PrincipalBundleSig"
+        );
+
+        // Bypass #3a (Unreferenced cert owner issuance leaf 2): MUST be rejected!
+        let b3 = xfer_from(3, owner_root);
+        let a3 = BundleAuth::new().with_principal_sig(
+            PrincipalBundleSig::sign(&owner_tree, &owner_seed, 2, chain_id, &b3).unwrap(),
+        );
+        assert_eq!(
+            rt.execute_intent_bundle(&b3, &a3),
+            Err(AgiRuntimeError::UnauthorizedOwner),
+            "HIGH-14 #3a: unreferenced-cert owner leaf 2 MUST be rejected as PrincipalBundleSig"
+        );
+
+        // Bypass #3b (Unreferenced cert agent leaf 1): MUST be rejected!
+        let b4 = xfer_from(4, agent_root);
+        let a4 = BundleAuth::new().with_principal_sig(
+            PrincipalBundleSig::sign(&agent_tree, &agent_seed, 1, chain_id, &b4).unwrap(),
+        );
+        assert_eq!(
+            rt.execute_intent_bundle(&b4, &a4),
+            Err(AgiRuntimeError::UnauthorizedOwner),
+            "HIGH-14 #3b: unreferenced-cert spent agent leaf 1 MUST be rejected as PrincipalBundleSig"
+        );
+
+        // Fresh unused leaf 5 on owner & agent STILL succeeds cleanly!
+        let b5 = xfer_from(5, owner_root);
+        let a5 = BundleAuth::new().with_principal_sig(
+            PrincipalBundleSig::sign(&owner_tree, &owner_seed, 5, chain_id, &b5).unwrap(),
+        );
+        rt.execute_intent_bundle(&b5, &a5).unwrap();
+        assert_eq!(rt.balance_of(&recip), 10);
+
+        // Bypass #4: Attaching a tracker whose spent leaves overlap already-burned
+        // `spent_principal_leaves` (owner leaf 5) MUST be rejected by `attach_capability_tracker`!
+        let mut overlapping_tracker = CapabilityLedgerTracker::new(chain_id);
+        let overlap_cert = AgentCapabilityCert::issue_signed(
+            &owner_tree,
+            &owner_seed,
+            5,
+            agent_tree.public_key(),
+            chain_id,
+            0,
+            10,
+            20,
+            1_000,
+            400,
+            600,
+            CAP_DOMAIN_EXPRESS,
+            vec![recip],
+            9,
+        )
+        .unwrap();
+        overlapping_tracker.register_cert(overlap_cert).unwrap();
+        assert_eq!(
+            rt.attach_capability_tracker(overlapping_tracker),
+            Err(AgiRuntimeError::UnauthorizedOwner),
+            "HIGH-14 #4: attach_capability_tracker must reject overlapping spent leaves"
         );
     }
 }
