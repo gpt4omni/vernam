@@ -75,6 +75,10 @@ pub enum BlindEscrowError {
     InsufficientTriples { needed: usize, available: usize },
     Spdz(SpdzError),
     Blame(BlameCertificate),
+    /// H-17: Escrow was locked under a different SPDZ MAC-key epoch than the engine supplied to
+    /// `verify_locked_inputs` or `execute_and_settle`. Aborts penalty-free (100% buyer refund,
+    /// zero tainting of the new SPDZ engine).
+    SpdzEpochMismatch,
     /// H-21: Buyer-supplied inputs or model commitment failed SPDZ MAC verification AFTER buyer
     /// funds were locked on-chain, transitioning the escrow to `AbortedBuyerInputTamper` and
     /// slashing `penalty_slashed` (`BUYER_TAMPER_PENALTY_BPS` of `payment_amount`).
@@ -120,13 +124,34 @@ pub struct BlindComputeEscrow {
     buyer_inputs: Vec<AuthValue>,
     buyer_inputs_verified_at_lock: bool,
     model_commitment_verified_at_lock: bool,
+    locked_spdz_epoch_fingerprint: Option<[u8; 32]>,
     committed_weights: Option<Vec<AuthValue>>,
     committed_bias: Option<AuthValue>,
 }
 
 impl BlindComputeEscrow {
+    /// Compute a zero-leak cryptographic fingerprint of the SPDZ engine's active global MAC-key
+    /// epoch (H-17), zeroizing the temporary key-share preimage immediately after hashing.
+    pub fn compute_spdz_epoch_fingerprint(engine: &SpdzProtocolEngine) -> [u8; 32] {
+        let mut preimage = Vec::with_capacity(8 + engine.party_keys().len() * 18);
+        preimage.extend_from_slice(&(engine.num_parties() as u64).to_le_bytes());
+        for pk in engine.party_keys() {
+            preimage.extend_from_slice(&pk.party_id().to_le_bytes());
+            preimage.extend_from_slice(&pk.alpha_share().to_le_bytes());
+        }
+        let fp = crate::keccak::sha3_256_domain(b"VRNM_BCE_SPDZ_EPOCH_V1", &preimage);
+        crate::ct_hardening::zeroize_bytes(&mut preimage);
+        fp
+    }
+
+    /// Return the bound SPDZ MAC-key epoch fingerprint recorded when this escrow was locked.
+    #[inline]
+    pub fn spdz_epoch_fingerprint(&self) -> Option<[u8; 32]> {
+        self.locked_spdz_epoch_fingerprint
+    }
+
     /// Internal escrow lock constructor (private, H-20: every public constructor requires a
-    /// binding model commitment via [`Self::lock_with_model_commitment`] or [`Self::lock_verified`]
+    /// binding model commitment via [`Self::lock_bonded`] or [`Self::lock_verified`]
     /// so uncommitted escrows can never be hijacked by a malicious provider).
     fn lock_inner(
         escrow_id: u64,
@@ -156,6 +181,7 @@ impl BlindComputeEscrow {
             buyer_inputs,
             buyer_inputs_verified_at_lock: false,
             model_commitment_verified_at_lock: false,
+            locked_spdz_epoch_fingerprint: None,
             committed_weights: None,
             committed_bias: None,
         })
@@ -255,8 +281,21 @@ impl BlindComputeEscrow {
         buyer_inputs: Vec<AuthValue>,
         committed_weights: Vec<AuthValue>,
         committed_bias: AuthValue,
+        engine: &SpdzProtocolEngine,
     ) -> Result<Self, BlindEscrowError> {
-        Self::lock_with_model_commitment(
+        if engine.is_tainted() {
+            return Err(BlindEscrowError::Spdz(SpdzError::InvalidParameters(
+                "SPDZ engine epoch is tainted after a prior MAC abort",
+            )));
+        }
+        Self::validate_buyer_inputs_structure(engine.num_parties(), &buyer_inputs)?;
+        Self::validate_model_commitment_structure(
+            engine.num_parties(),
+            buyer_inputs.len(),
+            &committed_weights,
+            &committed_bias,
+        )?;
+        let mut esc = Self::lock_with_model_commitment(
             escrow_id,
             buyer_addr,
             provider_addr,
@@ -265,7 +304,10 @@ impl BlindComputeEscrow {
             buyer_inputs,
             committed_weights,
             committed_bias,
-        )
+        )?;
+        // H-17: Bind escrow to the active SPDZ MAC-key epoch fingerprint at lock time.
+        esc.locked_spdz_epoch_fingerprint = Some(Self::compute_spdz_epoch_fingerprint(engine));
+        Ok(esc)
     }
 
     /// Compute the deterministic buyer griefing penalty (`BUYER_TAMPER_PENALTY_BPS`, min 1, max
@@ -299,6 +341,15 @@ impl BlindComputeEscrow {
         }
         if self.state != EscrowState::Locked {
             return Err(BlindEscrowError::AlreadySettled(self.state));
+        }
+        // H-17: Reject cross-epoch SPDZ engine rotation BEFORE running any `open_and_mac_check`,
+        // aborting penalty-free (100% buyer refund, zero engine taint) instead of slashing the buyer.
+        if let Some(expected_fp) = self.locked_spdz_epoch_fingerprint {
+            let current_fp = Self::compute_spdz_epoch_fingerprint(engine);
+            if !crate::keccak::ct_eq_32(&expected_fp, &current_fp) {
+                self.state = EscrowState::AbortedMacTamper;
+                return Err(BlindEscrowError::SpdzEpochMismatch);
+            }
         }
         Self::validate_buyer_inputs_structure(engine.num_parties(), &self.buyer_inputs)?;
         let (cw, cb) = match (&self.committed_weights, &self.committed_bias) {
@@ -422,6 +473,7 @@ impl BlindComputeEscrow {
             buyer_inputs,
             committed_weights,
             committed_bias,
+            engine,
         )?;
         esc.verify_locked_inputs(session_id, engine, commit_scheme)?;
         Ok(esc)
@@ -543,6 +595,15 @@ impl BlindComputeEscrow {
         }
         if self.state != EscrowState::Locked {
             return Err(BlindEscrowError::AlreadySettled(self.state));
+        }
+        // H-17: Reject cross-epoch SPDZ engine rotation BEFORE running any `open_and_mac_check`,
+        // aborting penalty-free (100% buyer refund, zero engine taint).
+        if let Some(expected_fp) = self.locked_spdz_epoch_fingerprint {
+            let current_fp = Self::compute_spdz_epoch_fingerprint(engine);
+            if !crate::keccak::ct_eq_32(&expected_fp, &current_fp) {
+                self.state = EscrowState::AbortedMacTamper;
+                return Err(BlindEscrowError::SpdzEpochMismatch);
+            }
         }
         if current_epoch > self.deadline_epoch {
             return Err(BlindEscrowError::DeadlineExpired {
@@ -1503,6 +1564,7 @@ mod tests {
             enc_x_h21,
             good_w_h21,
             bad_b_h21,
+            &engine_h21,
         )
         .unwrap();
         assert!(!engine_h21.is_tainted(), "H-21: lock_bonded must not taint engine");
@@ -1632,5 +1694,88 @@ mod tests {
             .unwrap();
         assert_eq!(out.state, EscrowState::ReleasedToProvider);
         assert_eq!(out.provider_payout, 10_000);
+    }
+
+    #[test]
+    fn test_h17_spdz_epoch_rotation_aborts_penalty_free_without_tainting_new_engine() {
+        let cfg = SpdzCommitteeConfig::new(4, 52).unwrap();
+        let engine_1 = SpdzProtocolEngine::new(cfg.clone()).unwrap();
+        let engine_2 = SpdzProtocolEngine::new(cfg).unwrap();
+        let commit = ItCwCommitmentScheme::new_random();
+        let buyer = [0x11u8; 32];
+        let provider = [0x22u8; 32];
+
+        let enc_x = vec![engine_1.deal_secret(7).unwrap(), engine_1.deal_secret(11).unwrap()];
+        let w = vec![engine_1.deal_secret(3).unwrap(), engine_1.deal_secret(5).unwrap()];
+        let b = engine_1.deal_secret(2).unwrap();
+
+        // Phase 1: Honest buyer locks bonded inputs under engine_1.
+        let mut bonded = BlindComputeEscrow::lock_bonded(
+            99,
+            buyer,
+            provider,
+            10_000,
+            50,
+            enc_x.clone(),
+            w.clone(),
+            b.clone(),
+            &engine_1,
+        )
+        .unwrap();
+
+        // Phase 2 runs after epoch rotation to engine_2 (different alpha): MUST NOT slash buyer
+        // and MUST NOT taint engine_2!
+        assert_eq!(
+            bonded.verify_locked_inputs(10_999, &engine_2, &commit),
+            Err(BlindEscrowError::SpdzEpochMismatch)
+        );
+        assert!(
+            !engine_2.is_tainted(),
+            "H-17: epoch mismatch must not taint newly rotated SPDZ engine"
+        );
+        assert_eq!(bonded.state, EscrowState::AbortedMacTamper);
+        assert_eq!(
+            bonded.slash_buyer_tamper_bond(&provider),
+            Err(BlindEscrowError::AlreadySettled(EscrowState::AbortedMacTamper)),
+            "H-17: provider must not steal 20% bond on epoch rotation"
+        );
+        let refund = bonded.refund_after_abort(&buyer).unwrap();
+        assert_eq!(refund.buyer_refund, 10_000);
+        assert_eq!(refund.provider_payout, 0);
+
+        // Same protection in execute_and_settle when called with rotated engine_2.
+        let mut bonded2 = BlindComputeEscrow::lock_bonded(
+            100,
+            buyer,
+            provider,
+            10_000,
+            50,
+            enc_x,
+            w,
+            b,
+            &engine_1,
+        )
+        .unwrap();
+        let w2 = vec![engine_2.deal_secret(3).unwrap(), engine_2.deal_secret(5).unwrap()];
+        let b2 = engine_2.deal_secret(2).unwrap();
+        let y2 = engine_2.deal_secret(7 * 3 + 11 * 5 + 2).unwrap();
+        assert_eq!(
+            bonded2.execute_and_settle(
+                &provider,
+                11_000,
+                10,
+                &engine_2,
+                &w2,
+                &b2,
+                y2,
+                make_triples(&engine_2, 5, &commit),
+                &commit,
+            ),
+            Err(BlindEscrowError::SpdzEpochMismatch)
+        );
+        assert!(!engine_2.is_tainted());
+        assert_eq!(bonded2.state, EscrowState::AbortedMacTamper);
+        let refund2 = bonded2.refund_after_abort(&buyer).unwrap();
+        assert_eq!(refund2.buyer_refund, 10_000);
     }
 }

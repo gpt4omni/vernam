@@ -155,34 +155,73 @@ fn committee_epoch_fingerprint(committee_keys: &[SpdzPartyKey]) -> [u8; 32] {
     fp
 }
 
+/// Shared committee-wide anti-replay & taint state bound to an `alpha_net` epoch fingerprint
+/// (`C-04`: ensures ALL vaults on the same `alpha_net` share one taint latch, one claimed-note
+/// nullifier set, and one claimed L1-deposit nullifier set!).
+#[derive(Clone)]
+struct SharedCommitteeState {
+    network_tainted: Arc<AtomicBool>,
+    claimed_notes: Arc<Mutex<BTreeSet<[u8; 32]>>>,
+    claimed_l1_deposits: Arc<Mutex<BTreeSet<[u8; 32]>>>,
+}
+
 /// Process-wide registry mapping each `alpha_net` committee epoch fingerprint to its shared
-/// `Arc<AtomicBool>` taint latch so aborting on ANY throwaway vault immediately taints `alpha_net`
-/// across ALL vaults sharing that committee (`C-04`).
-fn shared_network_taint_for_committee(committee_keys: &[SpdzPartyKey]) -> Arc<AtomicBool> {
-    static REGISTRY: OnceLock<Mutex<BTreeMap<[u8; 32], Arc<AtomicBool>>>> = OnceLock::new();
+/// taint latch and anti-replay nullifier sets (`C-04`).
+fn shared_committee_state(committee_keys: &[SpdzPartyKey]) -> SharedCommitteeState {
+    static REGISTRY: OnceLock<Mutex<BTreeMap<[u8; 32], SharedCommitteeState>>> = OnceLock::new();
     let fp = committee_epoch_fingerprint(committee_keys);
     let mut guard = REGISTRY
         .get_or_init(|| Mutex::new(BTreeMap::new()))
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    Arc::clone(
-        guard
-            .entry(fp)
-            .or_insert_with(|| Arc::new(AtomicBool::new(false))),
-    )
+    guard
+        .entry(fp)
+        .or_insert_with(|| SharedCommitteeState {
+            network_tainted: Arc::new(AtomicBool::new(false)),
+            claimed_notes: Arc::new(Mutex::new(BTreeSet::new())),
+            claimed_l1_deposits: Arc::new(Mutex::new(BTreeSet::new())),
+        })
+        .clone()
 }
 
-/// Shared validator committee MAC epoch holding `committee_keys` (`alpha_1..alpha_N`) and a single
-/// network-wide `Arc<AtomicBool>` taint latch (`C-04`).
+/// Process-wide persistent L1 turnstile deposit nullifier registry so a quorum-signed
+/// `L1TurnstileDepositReceipt` can NEVER be replayed across vaults or across rotated
+/// `NetworkAlphaEpoch`s (`C-04`).
+fn global_claimed_l1_deposits() -> &'static Mutex<BTreeSet<[u8; 32]>> {
+    static GLOBAL_L1_NULLIFIERS: OnceLock<Mutex<BTreeSet<[u8; 32]>>> = OnceLock::new();
+    GLOBAL_L1_NULLIFIERS.get_or_init(|| Mutex::new(BTreeSet::new()))
+}
+
+/// Shared validator committee MAC epoch holding `committee_keys` (`alpha_1..alpha_N`), a single
+/// network-wide `Arc<AtomicBool>` taint latch, and shared cross-vault nullifier sets (`C-04`).
 #[derive(Clone)]
 pub struct NetworkAlphaEpoch {
+    epoch_id: Option<u64>,
     committee_keys: Vec<SpdzPartyKey>,
     network_tainted: Arc<AtomicBool>,
+    claimed_notes: Arc<Mutex<BTreeSet<[u8; 32]>>>,
+    claimed_l1_deposits: Arc<Mutex<BTreeSet<[u8; 32]>>>,
 }
 
 impl NetworkAlphaEpoch {
     /// Construct a validated shared committee MAC epoch (`N >= 2`, `sum alpha_i != 0 mod P`).
     pub fn new(committee_keys: Vec<SpdzPartyKey>) -> Result<Self, VaultError> {
+        Self::new_inner(None, committee_keys)
+    }
+
+    /// Construct a validated shared committee MAC epoch bound to a specific L1 epoch number
+    /// (`C-04`: enforces `receipt.epoch == epoch_id` on L1 turnstile deposit minting).
+    pub fn new_with_epoch(
+        epoch_id: u64,
+        committee_keys: Vec<SpdzPartyKey>,
+    ) -> Result<Self, VaultError> {
+        Self::new_inner(Some(epoch_id), committee_keys)
+    }
+
+    fn new_inner(
+        epoch_id: Option<u64>,
+        committee_keys: Vec<SpdzPartyKey>,
+    ) -> Result<Self, VaultError> {
         if committee_keys.len() < 2 {
             return Err(VaultError::InvalidParameters(
                 "committee_keys must have >= 2 validators",
@@ -198,11 +237,19 @@ impl NetworkAlphaEpoch {
             ));
         }
         zeroize_u128(&mut net_alpha_sum);
-        let network_tainted = shared_network_taint_for_committee(&committee_keys);
+        let state = shared_committee_state(&committee_keys);
         Ok(Self {
+            epoch_id,
             committee_keys,
-            network_tainted,
+            network_tainted: state.network_tainted,
+            claimed_notes: state.claimed_notes,
+            claimed_l1_deposits: state.claimed_l1_deposits,
         })
+    }
+
+    #[inline]
+    pub fn epoch_id(&self) -> Option<u64> {
+        self.epoch_id
     }
 
     #[inline]
@@ -311,6 +358,17 @@ fn derive_note_meta_scalar(
     if sc == 0 { 1 } else { sc }
 }
 
+/// Derive a vault-local self-authentication key from the client's secret `alpha_0` (`H-05`),
+/// preventing unauthenticated forged same-vault notes from reaching `open_and_mac_check` and
+/// bricking the shared `NetworkAlphaEpoch`.
+fn derive_self_note_auth_key(owner_addr: &[u8; 32], alpha_0: u128) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(b"VRNM_SELF_NOTE_AUTH_V1");
+    h.update(owner_addr);
+    h.update(&alpha_0.to_le_bytes());
+    h.finalize()
+}
+
 /// Derive an authenticated tag outside `alpha_net` binding `(note_id, sender, recipient, nonce)`
 /// under a pairwise sender-recipient credential (`H-02` / `H-09`). Because `note_id` commits
 /// cryptographically to `amount_shares`, `amount_bits`, and `meta_tag_auth`, this tag can be
@@ -384,7 +442,7 @@ impl ValidatorVaultShares {
         self.validator_shares.len()
     }
 
-    /// Combine all `N` validator value shares (`sum_{i=1}^N value_i mod P`) — simulates 100%
+    /// Combine all `N` validator value shares (`sum_{i=1}^N value_i mod P`) - simulates 100%
     /// validator collusion.
     pub fn colluding_validator_value_sum(&self) -> u128 {
         let mut acc = 0u128;
@@ -457,8 +515,11 @@ pub struct ClientBlindedVault {
     pub range_bits: usize,
     pub client: ClientVaultShare,
     pub validators: ValidatorVaultShares,
-    claimed_notes: BTreeSet<[u8; 32]>,
-    claimed_l1_deposits: BTreeSet<[u8; 32]>,
+    active_epoch: Option<u64>,
+    /// Shared committee-wide claimed-note nullifier set (`C-04`: blocks cross-vault double-spend).
+    claimed_notes: Arc<Mutex<BTreeSet<[u8; 32]>>>,
+    /// Shared committee-wide claimed L1-deposit nullifier set (`C-04`: blocks cross-vault replay).
+    claimed_l1_deposits: Arc<Mutex<BTreeSet<[u8; 32]>>>,
     tainted: AtomicBool,
     /// Shared committee-wide taint latch across all vaults using the same `alpha_net` (`C-04`).
     network_tainted: Arc<AtomicBool>,
@@ -507,22 +568,24 @@ impl ClientBlindedVault {
             validator_shares: auth_bal.shares()[1..].to_vec(),
             validator_alpha_keys: keys[1..].to_vec(),
         };
-        let network_tainted = shared_network_taint_for_committee(&validators.validator_alpha_keys);
+        let shared_state = shared_committee_state(&validators.validator_alpha_keys);
 
         Ok(Self {
             num_validators,
             range_bits,
             client,
             validators,
-            claimed_notes: BTreeSet::new(),
-            claimed_l1_deposits: BTreeSet::new(),
+            active_epoch: None,
+            claimed_notes: shared_state.claimed_notes,
+            claimed_l1_deposits: shared_state.claimed_l1_deposits,
             tainted: AtomicBool::new(false),
-            network_tainted,
+            network_tainted: shared_state.network_tainted,
         })
     }
 
     /// Open a new `(N + 1)`-party vault bound to a shared [`NetworkAlphaEpoch`] (`C-04`), ensuring
-    /// any `alpha_net` MAC abort on any vault immediately taints the entire committee epoch.
+    /// any `alpha_net` MAC abort on any vault immediately taints the entire committee epoch and
+    /// sharing note and L1-deposit nullifiers across all vaults in the epoch.
     pub fn open_vault_with_network_epoch(
         owner_addr: [u8; 32],
         epoch: &NetworkAlphaEpoch,
@@ -546,7 +609,10 @@ impl ClientBlindedVault {
             range_bits,
             initial_balance,
         )?;
+        vault.active_epoch = epoch.epoch_id;
         vault.network_tainted = epoch.tainted_flag();
+        vault.claimed_notes = Arc::clone(&epoch.claimed_notes);
+        vault.claimed_l1_deposits = Arc::clone(&epoch.claimed_l1_deposits);
         Ok(vault)
     }
 
@@ -565,7 +631,8 @@ impl ClientBlindedVault {
                 "committee_keys must have >= 2 validators",
             ));
         }
-        let network_tainted = shared_network_taint_for_committee(&committee_keys);
+        let shared_state = shared_committee_state(&committee_keys);
+        let network_tainted = shared_state.network_tainted;
         if network_tainted.load(Ordering::Acquire) {
             return Err(VaultError::ValidatorTamperingDetected(
                 BlameCertificate::new(
@@ -639,11 +706,25 @@ impl ClientBlindedVault {
             range_bits,
             client,
             validators,
-            claimed_notes: BTreeSet::new(),
-            claimed_l1_deposits: BTreeSet::new(),
+            active_epoch: None,
+            claimed_notes: shared_state.claimed_notes,
+            claimed_l1_deposits: shared_state.claimed_l1_deposits,
             tainted: AtomicBool::new(false),
             network_tainted,
         })
+    }
+
+    fn compute_self_note_auth_tag(&self, note: &ShieldedDepositNote) -> [u8; 32] {
+        let mut k_self = derive_self_note_auth_key(&self.client.owner_addr, self.client.alpha_0);
+        let tag = compute_sender_note_auth_tag(
+            &k_self,
+            &note.note_id,
+            &note.sender_addr,
+            &note.recipient_addr,
+            &note.nonce,
+        );
+        crate::ct_hardening::zeroize_bytes(&mut k_self);
+        tag
     }
 
     fn max_range_value(&self) -> u128 {
@@ -1007,6 +1088,11 @@ impl ClientBlindedVault {
         if receipt.recipient_addr != self.client.owner_addr {
             return Err(VaultError::RecipientMismatch);
         }
+        if let Some(active_ep) = self.active_epoch
+            && receipt.epoch != active_ep
+        {
+            return Err(VaultError::InvalidNoteCommitment);
+        }
         if receipt.amount == 0 || receipt.amount > self.max_range_value() {
             return Err(VaultError::InvalidParameters(
                 "deposit note amount must be in 1..=2^range_bits - 1",
@@ -1017,10 +1103,26 @@ impl ClientBlindedVault {
                 "L1 deposit verification requires committee.len() >= 4",
             ));
         }
-        if self.claimed_l1_deposits.contains(&receipt.deposit_nonce) {
-            return Err(VaultError::NoteAlreadyClaimed {
-                note_id: receipt.deposit_nonce,
-            });
+        {
+            let claimed = self
+                .claimed_l1_deposits
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if claimed.contains(&receipt.deposit_nonce) {
+                return Err(VaultError::NoteAlreadyClaimed {
+                    note_id: receipt.deposit_nonce,
+                });
+            }
+        }
+        {
+            let global = global_claimed_l1_deposits()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if global.contains(&receipt.deposit_nonce) {
+                return Err(VaultError::NoteAlreadyClaimed {
+                    note_id: receipt.deposit_nonce,
+                });
+            }
         }
         let quorum = crate::safety_finality::bft_quorum_size(committee.len());
         let msg = receipt.sign_bytes();
@@ -1036,13 +1138,32 @@ impl ClientBlindedVault {
             return Err(VaultError::InvalidNoteCommitment);
         }
         let note_engine = self.build_engine()?;
-        let note = Self::build_authenticated_note(
+        let mut note = Self::build_authenticated_note(
             &note_engine,
             self.client.owner_addr,
             self.client.owner_addr,
             receipt.amount,
         )?;
-        self.claimed_l1_deposits.insert(receipt.deposit_nonce);
+        // H-05: Authenticate same-vault notes under self.client.alpha_0 before any SPDZ MAC check.
+        note.sender_auth_tag = Some(self.compute_self_note_auth_tag(&note));
+        // C-04: Atomically claim deposit_nonce across both this epoch and global cross-epoch state.
+        {
+            let mut global = global_claimed_l1_deposits()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !global.insert(receipt.deposit_nonce) {
+                return Err(VaultError::NoteAlreadyClaimed {
+                    note_id: receipt.deposit_nonce,
+                });
+            }
+        }
+        {
+            let mut claimed = self
+                .claimed_l1_deposits
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            claimed.insert(receipt.deposit_nonce);
+        }
         Ok(note)
     }
 
@@ -1054,12 +1175,14 @@ impl ClientBlindedVault {
             ));
         }
         let note_engine = self.build_engine()?;
-        Self::build_authenticated_note(
+        let mut note = Self::build_authenticated_note(
             &note_engine,
             self.client.owner_addr,
             self.client.owner_addr,
             amount,
-        )
+        )?;
+        note.sender_auth_tag = Some(self.compute_self_note_auth_tag(&note));
+        Ok(note)
     }
 
     /// Absorb an offline-received or cross-vault [`ShieldedDepositNote`] into the `(N + 1)`-party
@@ -1115,10 +1238,16 @@ impl ClientBlindedVault {
         if !ct_eq_32(&note.note_id, &expected_note_id) {
             return Err(VaultError::InvalidNoteCommitment);
         }
-        if self.claimed_notes.contains(&note.note_id) {
-            return Err(VaultError::NoteAlreadyClaimed {
-                note_id: note.note_id,
-            });
+        {
+            let claimed = self
+                .claimed_notes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if claimed.contains(&note.note_id) {
+                return Err(VaultError::NoteAlreadyClaimed {
+                    note_id: note.note_id,
+                });
+            }
         }
         // HIGH-12: Cross-vault notes (`sender_addr != owner_addr` or `N`-party `alpha_net` notes)
         // MUST carry a verified `expected_sender_key` + `sender_auth_tag` outside `alpha_net` so
@@ -1129,22 +1258,26 @@ impl ClientBlindedVault {
             return Err(VaultError::InvalidNoteCommitment);
         }
 
-        // H-02: Verify out-of-band `sender_auth_tag` STRICTLY BEFORE any tainting SPDZ MAC check
-        // so an unauthenticated attacker or MitM flipping bits can NEVER brick/taint the vault!
-        if let Some(key) = expected_sender_key {
-            let Some(ref tag) = note.sender_auth_tag else {
-                return Err(VaultError::InvalidNoteCommitment);
-            };
-            let expected_tag = compute_sender_note_auth_tag(
+        // H-02 / H-05: Verify `sender_auth_tag` STRICTLY BEFORE any tainting SPDZ MAC check.
+        // Cross-vault notes authenticate under `expected_sender_key`; same-vault notes without an
+        // explicit external key authenticate under `K_self = SHA3-256("VRNM_SELF_NOTE_AUTH_V1" ||
+        // owner_addr || alpha_0)` so an unauthenticated attacker cannot brick `NetworkAlphaEpoch`!
+        let Some(ref tag) = note.sender_auth_tag else {
+            return Err(VaultError::InvalidNoteCommitment);
+        };
+        let expected_tag = if let Some(key) = expected_sender_key {
+            compute_sender_note_auth_tag(
                 key,
                 &note.note_id,
                 &note.sender_addr,
                 &note.recipient_addr,
                 &note.nonce,
-            );
-            if !ct_eq_32(tag, &expected_tag) {
-                return Err(VaultError::InvalidNoteCommitment);
-            }
+            )
+        } else {
+            self.compute_self_note_auth_tag(note)
+        };
+        if !ct_eq_32(tag, &expected_tag) {
+            return Err(VaultError::InvalidNoteCommitment);
         }
 
         let expected_meta = derive_note_meta_scalar(
@@ -1338,8 +1471,18 @@ impl ClientBlindedVault {
             return Err(err.into());
         }
 
+        {
+            let mut claimed = self
+                .claimed_notes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !claimed.insert(note.note_id) {
+                return Err(VaultError::NoteAlreadyClaimed {
+                    note_id: note.note_id,
+                });
+            }
+        }
         self.write_back_balance(&slots[0]);
-        self.claimed_notes.insert(note.note_id);
         Ok(())
     }
 
@@ -1434,8 +1577,11 @@ impl ClientBlindedVault {
         } else {
             engine
         };
-        let note =
+        let mut note =
             Self::build_authenticated_note(&note_engine, self.client.owner_addr, recipient_addr, amount)?;
+        if recipient_addr == self.client.owner_addr {
+            note.sender_auth_tag = Some(self.compute_self_note_auth_tag(&note));
+        }
 
         self.write_back_balance(&sender_bal);
         Ok(note)
@@ -2046,5 +2192,131 @@ mod tests {
                 assert!(seen.insert(derive_sub_session_id(sid, tag, phase, 0)));
             }
         }
+    }
+
+    #[test]
+    fn test_c04_and_h05_shared_nullifiers_and_self_note_auth_stop_double_spend_and_dos() {
+        let commit = ItCwCommitmentScheme::new_random();
+        let committee_engine =
+            SpdzProtocolEngine::new(SpdzCommitteeConfig::new(4, 16).unwrap()).unwrap();
+        let epoch = NetworkAlphaEpoch::new_with_epoch(7, committee_engine.party_keys().to_vec()).unwrap();
+        let alice_addr = [0xA1u8; 32];
+        let bob_addr = [0xB2u8; 32];
+        let shared_key = [0x5Au8; 32];
+
+        let mut alice =
+            ClientBlindedVault::open_vault_with_network_epoch(alice_addr, &epoch, 16, 10_000)
+                .unwrap();
+        let mut bob_v1 =
+            ClientBlindedVault::open_vault_with_network_epoch(bob_addr, &epoch, 16, 0).unwrap();
+        let mut bob_v2 =
+            ClientBlindedVault::open_vault_with_network_epoch(bob_addr, &epoch, 16, 0).unwrap();
+
+        // C-04 vector 1: Cross-vault note absorbed into bob_v1 MUST be rejected on bob_v2!
+        let note = alice
+            .execute_cosigned_spend_authenticated(901, bob_addr, 4_000, 10_000, &shared_key)
+            .unwrap();
+        bob_v1
+            .absorb_deposit_note_with_sender_auth(902, &note, &shared_key, &commit)
+            .unwrap();
+        assert_eq!(
+            bob_v2.absorb_deposit_note_with_sender_auth(903, &note, &shared_key, &commit),
+            Err(VaultError::NoteAlreadyClaimed {
+                note_id: note.note_id
+            }),
+            "C-04: cross-vault note must not be double-spent across sibling vaults on same epoch"
+        );
+
+        // C-04 vector 2: L1TurnstileDepositReceipt claimed on bob_v1 MUST be rejected on bob_v2
+        // AND across a rotated epoch, AND mismatched receipt.epoch MUST be rejected!
+        let mut auth = crate::safety_finality::ValidatorAuthRegistry::new();
+        let mut l1_committee = BTreeSet::new();
+        let mut l1_keys = Vec::new();
+        for vid in 1u64..=4 {
+            let seed = [0x70u8 + vid as u8; 32];
+            let k = crate::safety_finality::HashOtsValidatorKey::from_seed_with_height(vid, seed, 4);
+            auth.register_public_key(k.public_key());
+            l1_committee.insert(vid);
+            l1_keys.push(k);
+        }
+        let mut wrong_epoch_receipt = L1TurnstileDepositReceipt {
+            epoch: 6, // != epoch_id 7
+            deposit_nonce: [0xC4u8; 32],
+            recipient_addr: bob_addr,
+            amount: 500,
+            quorum_signatures: Vec::new(),
+        };
+        let wmsg = wrong_epoch_receipt.sign_bytes();
+        wrong_epoch_receipt.quorum_signatures =
+            (0..3).map(|i| l1_keys[i].sign_message(&wmsg)).collect();
+        assert!(
+            matches!(
+                bob_v1.create_deposit_note_from_l1_receipt(&wrong_epoch_receipt, &l1_committee, &auth),
+                Err(VaultError::InvalidNoteCommitment)
+            ),
+            "C-04: mismatched receipt.epoch must be rejected"
+        );
+
+        let mut receipt = L1TurnstileDepositReceipt {
+            epoch: 7,
+            deposit_nonce: [0xC5u8; 32],
+            recipient_addr: bob_addr,
+            amount: 500,
+            quorum_signatures: Vec::new(),
+        };
+        let rmsg = receipt.sign_bytes();
+        receipt.quorum_signatures = (0..3).map(|i| l1_keys[i].sign_message(&rmsg)).collect();
+        let l1_note = bob_v1
+            .create_deposit_note_from_l1_receipt(&receipt, &l1_committee, &auth)
+            .unwrap();
+        assert!(
+            matches!(
+                bob_v2.create_deposit_note_from_l1_receipt(&receipt, &l1_committee, &auth),
+                Err(VaultError::NoteAlreadyClaimed { note_id }) if note_id == receipt.deposit_nonce
+            ),
+            "C-04: L1 deposit receipt must not be replayed across sibling vaults"
+        );
+        // Also rejected on a rotated epoch!
+        let committee_engine2 =
+            SpdzProtocolEngine::new(SpdzCommitteeConfig::new(4, 16).unwrap()).unwrap();
+        let epoch_rot =
+            NetworkAlphaEpoch::new_with_epoch(7, committee_engine2.party_keys().to_vec()).unwrap();
+        let mut bob_rot =
+            ClientBlindedVault::open_vault_with_network_epoch(bob_addr, &epoch_rot, 16, 0).unwrap();
+        assert!(
+            matches!(
+                bob_rot.create_deposit_note_from_l1_receipt(&receipt, &l1_committee, &auth),
+                Err(VaultError::NoteAlreadyClaimed { note_id }) if note_id == receipt.deposit_nonce
+            ),
+            "C-04: L1 deposit receipt must not be replayed after epoch rotation"
+        );
+        // Genuine same-vault L1 note absorbs cleanly!
+        bob_v1.absorb_deposit_note(904, &l1_note, &commit).unwrap();
+
+        // H-05: Unauthenticated forged same-vault (N+1)-share note MUST be rejected BEFORE
+        // open_and_mac_check without tainting the vault or NetworkAlphaEpoch!
+        let mut forged_same = l1_note.clone();
+        forged_same.nonce = [0xFEu8; 32];
+        forged_same.amount_shares.shares_mut()[0].mac =
+            add_mod(forged_same.amount_shares.shares()[0].mac, 12345);
+        let (_, recomputed_id) = derive_note_id(
+            &forged_same.sender_addr,
+            &forged_same.recipient_addr,
+            &forged_same.nonce,
+            &forged_same.amount_shares,
+            &forged_same.amount_bits,
+            &forged_same.meta_tag_auth,
+        );
+        forged_same.note_id = recomputed_id;
+        forged_same.sender_auth_tag = None;
+        assert_eq!(
+            bob_v1.absorb_deposit_note(905, &forged_same, &commit),
+            Err(VaultError::InvalidNoteCommitment),
+            "H-05: forged same-vault note without self auth tag must fail before MAC check"
+        );
+        assert!(
+            !epoch.is_tainted() && !bob_v1.is_tainted() && !alice.is_tainted(),
+            "H-05: forged same-vault note must NOT taint NetworkAlphaEpoch"
+        );
     }
 }

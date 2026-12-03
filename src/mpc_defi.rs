@@ -2311,6 +2311,40 @@ impl ConfidentialBallotBox {
         )
     }
 
+    /// Create an independent shard [`ConfidentialBallotBox`] inheriting `self`'s exact
+    /// `proposal_id`, committee parameters, and snapshot voter registry (`C-13`), ready for
+    /// parallel ballot accumulation and zero-Beaver-triple [`Self::merge_linear`].
+    pub fn new_shard(&self) -> Result<Self, MpcDefiError> {
+        if self.tallied {
+            return Err(MpcDefiError::BallotBoxAlreadyTallied);
+        }
+        let cache = LagrangeCache::new(self.cache.threshold(), self.cache.num_validators())?;
+        let mut tally_shares = Vec::with_capacity(self.num_options);
+        for _ in 0..self.num_options {
+            tally_shares.push(split_secret(
+                0,
+                self.cache.threshold(),
+                self.cache.num_validators(),
+            )?);
+        }
+        Ok(Self {
+            proposal_id: self.proposal_id,
+            cache,
+            num_options: self.num_options,
+            quorum_threshold: self.quorum_threshold,
+            pss_epoch: self.pss_epoch,
+            ballots_cast: 0,
+            total_weight: 0,
+            registered_total_weight: self.registered_total_weight,
+            registered_voters: self.registered_voters.clone(),
+            seen_voters: HashSet::new(),
+            seen_ballot_commitments: HashSet::new(),
+            tally_shares,
+            tallied: false,
+            cached_tally: None,
+        })
+    }
+
     /// Number of proposal options in this ballot box.
     #[inline]
     pub fn num_options(&self) -> usize {
@@ -2514,30 +2548,82 @@ impl ConfidentialBallotBox {
         Ok(())
     }
 
-    /// Homomorphically merge another compatible [`ConfidentialBallotBox`] into `self` using pure
-    /// linear `mpc_add` (**0 Beaver triples**). Rejects overlapping voter IDs or already-tallied
-    /// boxes atomically (H-23).
-    pub fn merge_linear(&mut self, other: &Self) -> Result<(), MpcDefiError> {
+    /// Homomorphically merge another compatible [`ConfidentialBallotBox`] shard into `self` using
+    /// pure linear `mpc_add` (**0 Beaver triples**).
+    ///
+    /// Enforces `C-13` (`proposal_id` domain binding, snapshot voter registry membership with
+    /// matching `(authorized_weight, auth_key)`, `registered_total_weight` cap, duplicate voter
+    /// and duplicate ballot-commitment rejection, checked arithmetic) and `H-19` (atomically seals
+    /// `other.tallied = true` and volatile-zeroizes `other.tally_shares` so merged shards can
+    /// never be independently tallied, appended to, or replayed).
+    pub fn merge_linear(&mut self, other: &mut Self) -> Result<(), MpcDefiError> {
         if self.tallied || other.tallied {
             return Err(MpcDefiError::BallotBoxAlreadyTallied);
+        }
+        if !ct_eq_32(&self.proposal_id, &other.proposal_id) {
+            return Err(MpcDefiError::InvalidParameters(
+                "C-13: cannot merge ballot boxes with mismatched proposal_id",
+            ));
         }
         if self.num_options != other.num_options
             || self.cache.threshold() != other.cache.threshold()
             || self.cache.num_validators() != other.cache.num_validators()
+            || other.tally_shares.len() != self.num_options
         {
             return Err(MpcDefiError::InvalidParameters(
                 "cannot merge ballot boxes with mismatched options or committee parameters",
             ));
         }
+        let mut other_seen_max_weight: u64 = 0;
         for &voter_id in &other.seen_voters {
             if self.seen_voters.contains(&voter_id) {
                 return Err(MpcDefiError::DuplicateVoter { voter_id });
+            }
+            let Some(&(self_weight, ref self_key)) = self.registered_voters.get(&voter_id) else {
+                return Err(MpcDefiError::InvalidParameters(
+                    "C-13: merged shard contains voter not in snapshot voter registry",
+                ));
+            };
+            let Some(&(other_weight, ref other_key)) = other.registered_voters.get(&voter_id)
+            else {
+                return Err(MpcDefiError::InvalidParameters(
+                    "C-13: merged shard seen voter missing from shard snapshot registry",
+                ));
+            };
+            if self_weight == 0 || self_weight != other_weight || !ct_eq_32(self_key, other_key) {
+                return Err(MpcDefiError::InvalidParameters(
+                    "C-13: merged shard voter weight or auth_key does not match snapshot registry",
+                ));
+            }
+            other_seen_max_weight = other_seen_max_weight
+                .checked_add(self_weight)
+                .ok_or(MpcDefiError::InvalidBallot("merged vote weight overflow"))?;
+        }
+        if other.total_weight > other_seen_max_weight {
+            return Err(MpcDefiError::InvalidBallot(
+                "C-13: merged shard total_weight exceeds authorized weight of its seen voters",
+            ));
+        }
+        for commit in &other.seen_ballot_commitments {
+            if self.seen_ballot_commitments.contains(commit) {
+                return Err(MpcDefiError::InvalidBallot(
+                    "C-13: duplicate ballot share witness rejected during linear merge",
+                ));
             }
         }
         let next_total_weight = self
             .total_weight
             .checked_add(other.total_weight)
             .ok_or(MpcDefiError::InvalidBallot("merged vote weight overflow"))?;
+        if next_total_weight > self.registered_total_weight {
+            return Err(MpcDefiError::InvalidBallot(
+                "C-13: merged total_weight exceeds snapshot registered_total_weight",
+            ));
+        }
+        let next_ballots_cast = self
+            .ballots_cast
+            .checked_add(other.ballots_cast)
+            .ok_or(MpcDefiError::InvalidBallot("merged ballots_cast overflow"))?;
 
         let mut merged = ZeroizeMatrix(Vec::with_capacity(self.num_options));
         for (a, b) in self.tally_shares.iter().zip(other.tally_shares.iter()) {
@@ -2552,8 +2638,16 @@ impl ConfidentialBallotBox {
         self.seen_voters.extend(other.seen_voters.iter().copied());
         self.seen_ballot_commitments
             .extend(other.seen_ballot_commitments.iter().copied());
-        self.ballots_cast += other.ballots_cast;
+        self.ballots_cast = next_ballots_cast;
         self.total_weight = next_total_weight;
+
+        // H-19: Atomically seal and volatile-zeroize the merged shard to prevent differential
+        // single-ballot disclosure, post-merge appending, or multi-box shard replay.
+        for row in &mut other.tally_shares {
+            zeroize_u128_slice(row);
+        }
+        other.tallied = true;
+        other.cached_tally = None;
         Ok(())
     }
 
@@ -2566,6 +2660,9 @@ impl ConfidentialBallotBox {
     pub fn tally_and_reveal(&mut self) -> Result<BallotTallyResult, MpcDefiError> {
         if let Some(ref cached) = self.cached_tally {
             return Ok(cached.clone());
+        }
+        if self.tallied {
+            return Err(MpcDefiError::BallotBoxAlreadyTallied);
         }
         let mut option_totals = Vec::with_capacity(self.num_options);
         let mut sum: u64 = 0;
@@ -3225,18 +3322,46 @@ mod tests {
         box_main.proactive_refresh_epoch().unwrap();
         assert_eq!(box_main.pss_epoch(), 2);
 
-        // Demonstrate 0-Beaver-triple linear merging of a weighted shard box!
-        let mut box_shard = ConfidentialBallotBox::new_default(4, 5).unwrap();
+        // Demonstrate 0-Beaver-triple linear merging of a snapshot-compatible shard box!
         let k6 = vkey(6);
-        box_shard.register_voter(6, 2, k6).unwrap();
+        box_main.register_voter(6, 2, k6).unwrap();
+        let mut box_shard = box_main.new_shard().unwrap();
         let weighted_ballot = ConfidentialBallot::build_weighted(6, 2, 1, 4, t, n)
             .unwrap()
             .authenticate(box_shard.proposal_id(), &k6);
         box_shard.cast_ballot(&weighted_ballot, &mut pool).unwrap();
 
+        // C-13: Rogue shard with mismatched proposal_id or synthetic voter MUST be rejected!
+        let mut rogue_shard = ConfidentialBallotBox::new_default(4, 5).unwrap();
+        rogue_shard.register_voter(99, 1_000_000, [0x99u8; 32]).unwrap();
+        let rogue_ballot = ConfidentialBallot::build_weighted(99, 1_000_000, 0, 4, t, n)
+            .unwrap()
+            .authenticate(rogue_shard.proposal_id(), &[0x99u8; 32]);
+        rogue_shard.cast_ballot(&rogue_ballot, &mut pool).unwrap();
+        assert!(
+            matches!(
+                box_main.merge_linear(&mut rogue_shard),
+                Err(MpcDefiError::InvalidParameters(_))
+            ),
+            "C-13: rogue shard with mismatched proposal_id must be rejected"
+        );
+
         let triples_before_linear_merge = pool.len();
-        box_main.merge_linear(&box_shard).unwrap();
+        box_main.merge_linear(&mut box_shard).unwrap();
         assert_eq!(pool.len(), triples_before_linear_merge); // 0 Beaver triples consumed!
+
+        // H-19: Merged shard MUST be sealed and zeroized (cannot tally, append, or re-merge)!
+        assert!(box_shard.is_tallied());
+        assert_eq!(
+            box_shard.tally_and_reveal(),
+            Err(MpcDefiError::BallotBoxAlreadyTallied),
+            "H-19: merged shard must not be independently talliable"
+        );
+        assert_eq!(
+            box_main.merge_linear(&mut box_shard),
+            Err(MpcDefiError::BallotBoxAlreadyTallied),
+            "H-19: merged shard must not be replayable"
+        );
 
         let tally = box_main.tally_and_reveal().unwrap();
         assert_eq!(
