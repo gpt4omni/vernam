@@ -68,10 +68,12 @@ pub mod safety_finality;
 pub mod simd_field;
 pub mod sovereign_assets;
 pub mod sovereign_subnet;
+pub mod sovereign_vm;
 pub mod spdz_mpc;
 pub mod spdz_simd_batch;
 pub mod state_validity;
 pub mod storage;
+pub mod subnet_router;
 #[cfg(all(feature = "testnet-http", not(feature = "mainnet")))]
 pub mod testnet_server;
 #[cfg(not(all(feature = "testnet-http", not(feature = "mainnet"))))]
