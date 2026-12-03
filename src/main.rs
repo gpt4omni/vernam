@@ -3063,11 +3063,13 @@ fn format_pop_submit_json(
     )
 }
 
-/// Grind a valid permissionless public mining SHA3-256 PoW nonce across `cores` OS threads.
+/// Grind a valid permissionless public mining SHA3-256 PoW nonce across `cores` OS threads,
+/// cryptographically binding `solve_timestamp_secs` into the PoW digest (CRIT-01).
 /// Returns `(winning_nonce, total_hashes_tried, grind_secs)`.
 fn grind_public_mine_multithreaded(
     challenge: &[u8; 32],
     payout_addr: &str,
+    solve_timestamp_secs: u64,
     difficulty: u64,
     cores: usize,
 ) -> (u64, u64, f64) {
@@ -3090,7 +3092,12 @@ fn grind_public_mine_multithreaded(
                 let mut local_count = 0u64;
                 while !found_ref.load(Ordering::Relaxed) {
                     local_count += 1;
-                    let digest = compute_public_mining_pow_digest(challenge, payout_addr, nonce);
+                    let digest = compute_public_mining_pow_digest(
+                        challenge,
+                        payout_addr,
+                        solve_timestamp_secs,
+                        nonce,
+                    );
                     if NetworkDifficultyController::meets_target(&digest, difficulty) {
                         if !found_ref.swap(true, Ordering::AcqRel) {
                             winner_ref.store(nonce, Ordering::Release);
@@ -4352,12 +4359,25 @@ fn run_public_cpu_miner(
             ));
         }
 
-        let (nonce, hashes_tried, secs) =
-            grind_public_mine_multithreaded(&challenge, payout_addr, network_difficulty, cores);
+        let local_now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let solve_ts = parse_json_u64(&work_body, "solve_timestamp_secs")
+            .unwrap_or(local_now)
+            .max(parse_json_u64(&work_body, "min_solve_timestamp_secs").unwrap_or(0));
+
+        let (nonce, hashes_tried, secs) = grind_public_mine_multithreaded(
+            &challenge,
+            payout_addr,
+            solve_ts,
+            network_difficulty,
+            cores,
+        );
         let hashrate_hps = hashes_tried as f64 / secs;
 
         let submit_body = format!(
-            "{{\"height\":{height},\"challenge_hex\":\"{chal_hex}\",\"payout_address\":\"{payout_addr}\",\"nonce\":{nonce}}}"
+            "{{\"height\":{height},\"challenge_hex\":\"{chal_hex}\",\"payout_address\":\"{payout_addr}\",\"nonce\":{nonce},\"solve_timestamp_secs\":{solve_ts}}}"
         );
         match http_request_with_status("POST", node_url, "/mine/submit", Some(&submit_body)) {
             Ok((200, resp_body)) => {
@@ -5904,14 +5924,20 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     if has_flag(args, "--prod-l1") {
         let waves = get_flag(args, "--waves")
             .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(20);
+            .unwrap_or(10);
         let txs_per_wave = get_flag(args, "--txs-per-wave")
             .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(500);
+            .unwrap_or(2_048);
         let data_dir = get_flag(args, "--data-dir").map(PathBuf::from);
+        let hw_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
         println!("========================================================================");
-        println!("  VERNAM (VRNM) v5.1 - TRACK G PRODUCTION L1 DURABLE KERNEL BENCHMARK");
-        println!("  DurableKernel + Per-Tx VerifiedAuth + SealedShardLedger + MANIFEST.current");
+        println!("  VERNAM (VRNM) v6.2 - TRACK G MULTI-CORE PQ WOTS+ DURABLE KERNEL BENCH");
+        println!(
+            "  Parallel VerifiedAuth ({hw_threads} CPU threads) + DurableKernel MANIFEST.current fsync + Reboot Verify"
+        );
+        println!("  Config: {waves} waves x {txs_per_wave} txs/wave");
         println!("========================================================================");
         let prod = run_prod_l1_durable_kernel_bench_in_dir(waves, txs_per_wave, data_dir.as_deref())?;
         println!("{}", prod.format_summary());
@@ -8152,9 +8178,11 @@ mod cli_tests {
         // 3. Multi-core public miner PoW grinder finds a valid SHA3-256 solution.
         let chal = [0xABu8; 32];
         let payout = VernamAddress::from_bytes([0x33u8; 32]).to_bech32m(Network::Testnet);
-        let (nonce, hashes, _secs) = grind_public_mine_multithreaded(&chal, &payout, 16, 2);
+        let solve_ts = 1_750_000_000u64;
+        let (nonce, hashes, _secs) =
+            grind_public_mine_multithreaded(&chal, &payout, solve_ts, 16, 2);
         assert!(hashes >= 1);
-        let digest = compute_public_mining_pow_digest(&chal, &payout, nonce);
+        let digest = compute_public_mining_pow_digest(&chal, &payout, solve_ts, nonce);
         assert!(NetworkDifficultyController::meets_target(&digest, 16));
 
         let _ = fs::remove_dir_all(&dir);

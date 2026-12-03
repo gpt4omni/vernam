@@ -1284,8 +1284,11 @@ pub struct X402PaymentReceipt {
     pub remaining_agent_cap: u64,
     pub settled_unix: u64,
     pub receipt_digest: [u8; 32],
-    /// Server-keyed SHA3-256 authentication tag over `receipt_digest`.
+    /// Server-keyed SHA3-256 authentication tag over `receipt_digest` (strictly server-private).
     pub server_auth_tag: [u8; 32],
+    /// Isolated per-client SHA3-256 authentication tag over `receipt_digest` derived from
+    /// `SHA3-256("VRNM-X402-CLIENT-RCPT-V1" || global_receipt_key || client_addr)` (`MED-03`).
+    pub client_auth_tag: Option<[u8; 32]>,
     /// Optional channel-keyed acknowledgment tag verifiable by the stream client using `cw_r`.
     pub channel_ack_tag: Option<[u8; 32]>,
 }
@@ -1311,11 +1314,33 @@ impl X402PaymentReceipt {
         h.finalize()
     }
 
-    /// Compute the server's keyed receipt signature tag.
+    /// Compute the server's strictly private keyed receipt signature tag.
     fn compute_server_auth_tag(server_key: &[u8; 32], receipt_digest: &[u8; 32]) -> [u8; 32] {
         let mut h = Sha3_256::new();
         h.update(b"VRNM_X402_SERVER_SIG_V2");
         h.update(server_key);
+        h.update(receipt_digest);
+        h.finalize()
+    }
+
+    /// Derive an isolated per-client receipt verification key (`MED-03`):
+    /// `SHA3-256("VRNM-X402-CLIENT-RCPT-V1" || global_receipt_key || client_addr)`.
+    pub fn derive_client_receipt_key(
+        global_receipt_key: &[u8; 32],
+        client_addr: &[u8; 32],
+    ) -> [u8; 32] {
+        let mut h = Sha3_256::new();
+        h.update(b"VRNM-X402-CLIENT-RCPT-V1");
+        h.update(global_receipt_key);
+        h.update(client_addr);
+        h.finalize()
+    }
+
+    /// Compute the isolated per-client receipt verification tag (`MED-03`).
+    fn compute_client_auth_tag(client_key: &[u8; 32], receipt_digest: &[u8; 32]) -> [u8; 32] {
+        let mut h = Sha3_256::new();
+        h.update(b"VRNM_X402_CLIENT_SIG_V2");
+        h.update(client_key);
         h.update(receipt_digest);
         h.finalize()
     }
@@ -1394,9 +1419,12 @@ impl X402PaymentReceipt {
                 return false;
             }
         }
-        if let Some(server_key) = expected_server_auth_key {
-            let expected_sig = Self::compute_server_auth_tag(server_key, &self.receipt_digest);
-            if !ct_eq_32(&expected_sig, &self.server_auth_tag) {
+        if let Some(client_key) = expected_server_auth_key {
+            let Some(client_tag) = self.client_auth_tag else {
+                return false;
+            };
+            let expected_sig = Self::compute_client_auth_tag(client_key, &self.receipt_digest);
+            if !ct_eq_32(&expected_sig, &client_tag) {
                 return false;
             }
         }
@@ -1417,6 +1445,9 @@ impl X402PaymentReceipt {
             encode_hex(&self.receipt_digest),
             encode_hex(&self.server_auth_tag),
         );
+        if let Some(client_tag) = self.client_auth_tag {
+            out.push_str(&format!(",\"client_auth_tag\":\"{}\"", encode_hex(&client_tag)));
+        }
         if let Some(ack) = self.channel_ack_tag {
             out.push_str(&format!(",\"channel_ack_tag\":\"{}\"", encode_hex(&ack)));
         }
@@ -1442,6 +1473,12 @@ impl X402PaymentReceipt {
         let settled_unix = req_u64(obj, "settled_unix")?;
         let receipt_digest = decode_hex_fixed::<32>(req_str(obj, "receipt_digest")?)?;
         let server_auth_tag = decode_hex_fixed::<32>(req_str(obj, "server_auth_tag")?)?;
+        let client_auth_tag = match obj.get("client_auth_tag") {
+            Some(v) => Some(decode_hex_fixed::<32>(v.as_str().ok_or_else(|| {
+                X402Error::InvalidWireFormat("client_auth_tag must be hex string".into())
+            })?)?),
+            None => None,
+        };
         let channel_ack_tag = match obj.get("channel_ack_tag") {
             Some(v) => Some(decode_hex_fixed::<32>(v.as_str().ok_or_else(|| {
                 X402Error::InvalidWireFormat("channel_ack_tag must be hex string".into())
@@ -1458,6 +1495,7 @@ impl X402PaymentReceipt {
             settled_unix,
             receipt_digest,
             server_auth_tag,
+            client_auth_tag,
             channel_ack_tag,
         };
         if !receipt.verify_digest_and_ack(None) {
@@ -3288,19 +3326,20 @@ impl X402ServerState {
                 }
 
                 // Enforce offline-signed AgentCapabilityCert limits server-side (defense in depth).
-                let (next_total, next_ep, remaining_cap) = {
+                let (next_total, next_ep, remaining_cap, client_addr) = {
                     let Some(tracked) = self.certs.get(&p.cert_id) else {
                         return Err(X402Error::CapabilityVerificationFailed(
                             "unregistered AgentCapabilityCert".into(),
                         ));
                     };
-                    check_cert_spend_limits(
+                    let (nt, ne, rem) = check_cert_spend_limits(
                         tracked,
                         current_epoch,
                         CAP_DOMAIN_STREAM_CHANNEL,
                         &server_recipient,
                         delta_paid,
-                    )?
+                    )?;
+                    (nt, ne, rem, *tracked.cert.agent_pubkey.address().as_bytes())
                 };
 
                 // Execute real Pure-IT CW-MAC + WOTS+ checkpoint + SHA3-256 hashchain verification.
@@ -3343,6 +3382,13 @@ impl X402ServerState {
                 );
                 let server_auth_tag =
                     X402PaymentReceipt::compute_server_auth_tag(&self.receipt_signing_key, &digest);
+                let mut client_key = X402PaymentReceipt::derive_client_receipt_key(
+                    &self.receipt_signing_key,
+                    &client_addr,
+                );
+                let client_auth_tag =
+                    Some(X402PaymentReceipt::compute_client_auth_tag(&client_key, &digest));
+                zeroize_bytes(&mut client_key);
                 let channel_ack_tag = Some(X402PaymentReceipt::compute_channel_ack_tag(cw_r, &digest));
 
                 Ok(X402PaymentReceipt {
@@ -3355,6 +3401,7 @@ impl X402ServerState {
                     settled_unix: now,
                     receipt_digest: digest,
                     server_auth_tag,
+                    client_auth_tag,
                     channel_ack_tag,
                 })
             }
@@ -3582,6 +3629,13 @@ impl X402ServerState {
                 );
                 let server_auth_tag =
                     X402PaymentReceipt::compute_server_auth_tag(&self.receipt_signing_key, &digest);
+                let mut client_key = X402PaymentReceipt::derive_client_receipt_key(
+                    &self.receipt_signing_key,
+                    &sender_addr,
+                );
+                let client_auth_tag =
+                    Some(X402PaymentReceipt::compute_client_auth_tag(&client_key, &digest));
+                zeroize_bytes(&mut client_key);
                 let ots_ack_tag = Some(X402PaymentReceipt::compute_ots_ack_tag(&tx_hash, &digest));
 
                 Ok(X402PaymentReceipt {
@@ -3594,6 +3648,7 @@ impl X402ServerState {
                     settled_unix: now,
                     receipt_digest: digest,
                     server_auth_tag,
+                    client_auth_tag,
                     channel_ack_tag: ots_ack_tag,
                 })
             }
@@ -4046,13 +4101,19 @@ impl X402McpServer {
         Ok(())
     }
 
-    /// Export this server's receipt authentication key so trusted clients can pin and verify
-    /// `DirectOts` and stream receipts end-to-end (`L-06`).
-    pub fn receipt_auth_key_for_client(&self) -> [u8; 32] {
-        lock_recover(&self.state).receipt_signing_key
+    /// Export an isolated per-client receipt verification key derived from
+    /// `SHA3-256("VRNM-X402-CLIENT-RCPT-V1" || global_receipt_key || client_addr)` (`MED-03`).
+    ///
+    /// NEVER exports the server's raw global `receipt_signing_key`, so a client holding its
+    /// derived key can NEVER forge receipts for another client nor forge `server_auth_tag`
+    /// accepted by [`Self::verify_receipt`].
+    pub fn receipt_auth_key_for_client(&self, client_addr: &[u8; 32]) -> [u8; 32] {
+        let guard = lock_recover(&self.state);
+        X402PaymentReceipt::derive_client_receipt_key(&guard.receipt_signing_key, client_addr)
     }
 
-    /// Verify a receipt previously signed by this server instance in constant time.
+    /// Verify a receipt previously signed by this server instance in constant time against the
+    /// strictly server-private global `receipt_signing_key`.
     pub fn verify_receipt(&self, receipt: &X402PaymentReceipt) -> bool {
         if !receipt.verify_digest_and_ack(None) {
             return false;
@@ -4063,6 +4124,30 @@ impl X402McpServer {
             &receipt.receipt_digest,
         );
         ct_eq_32(&expected_tag, &receipt.server_auth_tag)
+    }
+
+    /// Verify both the server-private global `server_auth_tag` AND the isolated per-client
+    /// `client_auth_tag` bound to `client_addr` (`MED-03`).
+    pub fn verify_receipt_for_client(
+        &self,
+        receipt: &X402PaymentReceipt,
+        client_addr: &[u8; 32],
+    ) -> bool {
+        if !self.verify_receipt(receipt) {
+            return false;
+        }
+        let Some(client_tag) = receipt.client_auth_tag else {
+            return false;
+        };
+        let guard = lock_recover(&self.state);
+        let mut client_key = X402PaymentReceipt::derive_client_receipt_key(
+            &guard.receipt_signing_key,
+            client_addr,
+        );
+        let expected_client_tag =
+            X402PaymentReceipt::compute_client_auth_tag(&client_key, &receipt.receipt_digest);
+        zeroize_bytes(&mut client_key);
+        ct_eq_32(&expected_client_tag, &client_tag)
     }
 
     /// Override server wall-clock Unix time (for deterministic quote expiry testing).
@@ -5222,6 +5307,13 @@ fn verify_and_settle_payment_unlocked(
             );
             let server_auth_tag =
                 X402PaymentReceipt::compute_server_auth_tag(&g.receipt_signing_key, &digest);
+            let mut client_key = X402PaymentReceipt::derive_client_receipt_key(
+                &g.receipt_signing_key,
+                &sender_addr,
+            );
+            let client_auth_tag =
+                Some(X402PaymentReceipt::compute_client_auth_tag(&client_key, &digest));
+            zeroize_bytes(&mut client_key);
             let ots_ack_tag = Some(X402PaymentReceipt::compute_ots_ack_tag(&tx_hash, &digest));
 
             Ok(X402PaymentReceipt {
@@ -5234,6 +5326,7 @@ fn verify_and_settle_payment_unlocked(
                 settled_unix: now,
                 receipt_digest: digest,
                 server_auth_tag,
+                client_auth_tag,
                 channel_ack_tag: ots_ack_tag,
             })
         }
@@ -5759,6 +5852,7 @@ mod tests {
             settled_unix: 1_899_999_001,
             receipt_digest: digest,
             server_auth_tag: [0x33; 32],
+            client_auth_tag: Some([0x44; 32]),
             channel_ack_tag: None,
         };
         let rec_json = receipt.to_json();
@@ -7540,7 +7634,7 @@ mod tests {
         client.allow_asset(junk_asset);
         client.pin_server_receipt_auth_key(
             *fix.server_recipient.as_bytes(),
-            server.receipt_auth_key_for_client(),
+            server.receipt_auth_key_for_client(client.agent_address().as_bytes()),
         );
         let shared_payer = Arc::new(Mutex::new(payer_ch));
         client
@@ -7985,5 +8079,128 @@ mod tests {
         op_pinned.header.epoch_end = u64::MAX;
         g.insert_cert_bounded(op_pinned, true, 5)
             .expect("MED-14: full inline cache must NEVER block operator-pinned certs");
+    }
+
+    #[test]
+    fn test_r17_med03_isolated_per_client_receipt_keys_prevent_forgery() {
+        let fix_a = build_fixture(
+            0xA1,
+            50_000,
+            10_000,
+            50_000,
+            CAP_DOMAIN_STREAM_CHANNEL | CAP_DOMAIN_EXPRESS,
+            None,
+        );
+        let fix_b = build_fixture(
+            0xB2,
+            50_000,
+            10_000,
+            50_000,
+            CAP_DOMAIN_STREAM_CHANNEL | CAP_DOMAIN_EXPRESS,
+            None,
+        );
+        let mut cfg = X402ServerConfig::new("med03-srv", fix_a.network, fix_a.server_recipient);
+        cfg.current_epoch = 5;
+        let server = X402McpServer::new(cfg);
+        server
+            .register_resource("res_a", "Paid resource", 100, Arc::new(|_| Ok("ok".into())))
+            .unwrap();
+        let ch_a = open_channel_for_fixture(&fix_a, 7701, 5_000, 16);
+        server
+            .register_stream_channel(Arc::clone(&ch_a), fix_a.cert.clone())
+            .unwrap();
+        let handle = server.bind_and_spawn("127.0.0.1:0").unwrap();
+        let addr = handle.local_addr().to_string();
+
+        let client_a_addr = *fix_a.agent_tree.address().as_bytes();
+        let client_b_addr = *fix_b.agent_tree.address().as_bytes();
+        assert_ne!(client_a_addr, client_b_addr);
+
+        let key_a = server.receipt_auth_key_for_client(&client_a_addr);
+        let key_b = server.receipt_auth_key_for_client(&client_b_addr);
+        let raw_global_key = lock_recover(&server.state).receipt_signing_key;
+
+        // 1. Exported per-client keys MUST be isolated from raw global key AND from each other!
+        assert_ne!(key_a, raw_global_key, "MED-03: must NEVER export raw global receipt_signing_key");
+        assert_ne!(key_b, raw_global_key, "MED-03: must NEVER export raw global receipt_signing_key");
+        assert_ne!(key_a, key_b, "MED-03: per-client derived receipt keys must be isolated");
+        assert_eq!(
+            key_a,
+            X402PaymentReceipt::derive_client_receipt_key(&raw_global_key, &client_a_addr)
+        );
+
+        // 2. Client A pinning `key_a` completes a live paid call and verifies its receipt!
+        let mut client_a = X402AgentClient::new(
+            fix_a.network,
+            fix_a.cert.clone(),
+            fix_a.agent_seed,
+            fix_a.agent_tree,
+            5,
+        )
+        .unwrap();
+        client_a.attach_stream_channel(ch_a).unwrap();
+        client_a.pin_server_receipt_auth_key(*fix_a.server_recipient.as_bytes(), key_a);
+
+        let outcome_a = client_a
+            .call_paid_resource(&addr, "res_a", "{}", None)
+            .expect("Client A with derived per-client key must verify server receipt");
+        let receipt_a = outcome_a.receipt.expect("paid call returns receipt");
+        let chal_a = outcome_a.challenge.expect("paid call returns challenge");
+
+        assert!(server.verify_receipt(&receipt_a));
+        assert!(server.verify_receipt_for_client(&receipt_a, &client_a_addr));
+        assert!(
+            !server.verify_receipt_for_client(&receipt_a, &client_b_addr),
+            "MED-03: Client A receipt must NOT verify under Client B's derived key"
+        );
+        assert!(
+            !receipt_a.verify_for_challenge(&chal_a, None, None, Some(&key_b)),
+            "MED-03: Client A receipt must fail Client B's pinned verification key"
+        );
+
+        // 3. Adversarial forgery: Client A holding `key_a` tries to forge an unpaid receipt
+        //    for itself (targeting `server.verify_receipt`) AND for Client B (targeting `key_b`).
+        let forged_digest = X402PaymentReceipt::compute_digest(
+            X402Scheme::VernamOtsV1,
+            &[0xEE; 16],
+            999_999,
+            0,
+            0,
+            1_899_999_999,
+        );
+        let forged_receipt = X402PaymentReceipt {
+            version: X402_PROTOCOL_VERSION.to_string(),
+            scheme: X402Scheme::VernamOtsV1,
+            quote_id: [0xEE; 16],
+            paid_units: 999_999,
+            remaining_channel_balance: 0,
+            remaining_agent_cap: 0,
+            settled_unix: 1_899_999_999,
+            receipt_digest: forged_digest,
+            // Attacker attempts to use exported `key_a` as `server_auth_tag` key:
+            server_auth_tag: X402PaymentReceipt::compute_server_auth_tag(&key_a, &forged_digest),
+            client_auth_tag: Some(X402PaymentReceipt::compute_client_auth_tag(
+                &key_a,
+                &forged_digest,
+            )),
+            channel_ack_tag: None,
+        };
+        assert!(
+            !server.verify_receipt(&forged_receipt),
+            "MED-03: Client A MUST NEVER forge a receipt accepted by server.verify_receipt"
+        );
+        assert!(
+            !server.verify_receipt_for_client(&forged_receipt, &client_a_addr),
+            "MED-03: forged receipt without private server_auth_tag must fail verify_receipt_for_client"
+        );
+        let mut fake_chal_b = chal_a;
+        fake_chal_b.scheme = X402Scheme::VernamOtsV1;
+        fake_chal_b.quote_id = [0xEE; 16];
+        assert!(
+            !forged_receipt.verify_for_challenge(&fake_chal_b, None, None, Some(&key_b)),
+            "MED-03: Client A MUST NEVER forge a receipt verifiable by Client B"
+        );
+
+        handle.shutdown();
     }
 }
