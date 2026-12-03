@@ -2,7 +2,7 @@
 //!
 //! Zero external crates (`std` only), zero `unsafe` code.
 //!
-//! # Security Invariant — Zero Custody / Zero Authority
+//! # Security Invariant - Zero Custody / Zero Authority
 //! Unlike the legacy single-process `TestnetServer`, [`StatelessRpcGateway`] holds:
 //! - **ZERO user private keys or symmetric CW-MAC secrets**,
 //! - **ZERO validator Shamir shares or block-sealing keys**,
@@ -15,7 +15,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
@@ -30,11 +30,15 @@ use crate::safety_finality::{
     ValidatorAuthRegistry, ValidatorVoteSig, VotePhase,
 };
 use crate::testnet_server::{
-    DEFAULT_RATE_LIMIT_PER_SEC, IpRateLimiter, is_devnet_genesis_validator_pubkey, json_escape,
+    DEFAULT_RATE_LIMIT_PER_SEC, IpRateLimiter, MAX_TRACKED_IPS,
+    is_devnet_genesis_validator_pubkey, json_escape,
 };
 
 /// Hard cap on simultaneous inbound HTTP connections accepted by [`StatelessRpcGateway`].
 pub const MAX_GATEWAY_CONCURRENT_CONNS: usize = 64;
+
+/// Hard cap on simultaneous inbound HTTP connections from any single client IP (H-17).
+pub const MAX_GATEWAY_CONNS_PER_IP: usize = 8;
 
 /// Hard wall-clock deadline for reading a single HTTP request (Slowloris DoS defense).
 const GATEWAY_HTTP_READ_DEADLINE: Duration = Duration::from_secs(5);
@@ -54,7 +58,10 @@ const MAX_GATEWAY_QUERY_BYTES: usize = 256;
 /// Maximum paginated header pages pulled per upstream node per sync cycle (HIGH-15).
 const MAX_HEADER_SYNC_PAGES_PER_NODE: usize = 64;
 
-/// Total wall-clock budget for multi-node upstream fanout per request (MED-03).
+/// Maximum header JSON objects parsed per upstream `/p2p/headers` page (M-14).
+const MAX_HEADERS_PER_SYNC_PAGE: usize = 128;
+
+/// Total wall-clock budget for multi-node upstream fanout and read failover per request (MED-03, M-14).
 const GATEWAY_FANOUT_DEADLINE: Duration = Duration::from_secs(4);
 
 fn is_http_tchar(b: u8) -> bool {
@@ -346,11 +353,18 @@ impl StatelessGatewayState {
     }
 
     /// Replace the gateway's validator public-key registry with explicit operator keys (`C-13`),
-    /// and resize/re-initialize the embedded [`LightClient`] whenever `N >= 4` distinct validator
-    /// keys are installed while preserving pinned checkpoints and fraud state (`H-30`).
+    /// strictly rejecting publicly derivable devnet genesis keys (`L-07`), and resize/re-initialize
+    /// the embedded [`LightClient`] whenever `N >= 4` distinct validator keys are installed while
+    /// preserving pinned checkpoints and fraud state (`H-30`).
     pub fn set_validator_pubkeys(&mut self, keys: Vec<HashOtsPublicKey>) -> Result<(), String> {
         if keys.is_empty() {
             return Err("gateway validator public key registry must not be empty".to_string());
+        }
+        if keys.iter().any(is_devnet_genesis_validator_pubkey) {
+            return Err(
+                "L-07: publicly derivable devnet genesis validator keys are forbidden in gateway set_validator_pubkeys"
+                    .to_string(),
+            );
         }
         let mut reg = ValidatorAuthRegistry::new();
         let mut committee_ids = BTreeSet::new();
@@ -383,84 +397,41 @@ impl StatelessGatewayState {
 
     /// Register a validator's PUBLIC Hash-OTS key so the embedded [`LightClient`] can
     /// independently verify upstream headers/QCs and 1-of-N fraud proofs (H-24).
-    pub fn register_validator_pubkey(&mut self, pk: HashOtsPublicKey) {
+    /// Rejects publicly derivable devnet genesis keys (`L-07`).
+    pub fn try_register_validator_pubkey(&mut self, pk: HashOtsPublicKey) -> Result<(), String> {
+        if is_devnet_genesis_validator_pubkey(&pk) {
+            return Err(
+                "L-07: publicly derivable devnet genesis validator key rejected in gateway"
+                    .to_string(),
+            );
+        }
         self.auth_registry.register_public_key(pk);
+        Ok(())
+    }
+
+    /// Register a validator's PUBLIC Hash-OTS key so the embedded [`LightClient`] can
+    /// independently verify upstream headers/QCs and 1-of-N fraud proofs (H-24).
+    /// Silently refuses publicly derivable devnet genesis keys (`L-07`); prefer
+    /// [`Self::try_register_validator_pubkey`] to inspect errors.
+    pub fn register_validator_pubkey(&mut self, pk: HashOtsPublicKey) {
+        let _ = self.try_register_validator_pubkey(pk);
     }
 
     /// Parse and cryptographically verify any `(header_hex, qc_hex)` objects returned by an
     /// upstream `/p2p/headers` JSON payload (supporting BOTH raw arrays `[...]` AND wrapped
-    /// objects `{"headers":[...]}`) into the embedded [`LightClient`] (H-24, H-36).
+    /// objects `{"headers":[...]}`) into the embedded [`LightClient`] (H-24, H-36, M-14).
     /// Returns the number of newly accepted verified headers.
     pub fn sync_headers_from_json(&mut self, json: &str) -> usize {
-        // H-36: If `json` is a wrapped object like `{"headers":[{...},{...}]}`, descend into
-        // the inner array rather than jumping past the entire outer `{...}` object!
-        let trimmed = json.trim();
-        let scan_slice = if trimmed.starts_with('{')
-            && extract_json_string_strict(trimmed, "header_hex").is_none()
-        {
-            if let Some(arr_start) = trimmed.find('[') {
-                &trimmed[arr_start..]
-            } else {
-                trimmed
-            }
-        } else {
-            trimmed
-        };
-
+        let parsed = parse_headers_from_json_bounded(json, MAX_HEADERS_PER_SYNC_PAGE);
         let mut accepted = 0usize;
-        let bytes = scan_slice.as_bytes();
-        let mut pos = 0usize;
-        while let Some(rel) = scan_slice[pos..].find('{') {
-            let start = pos + rel;
-            let mut depth = 0usize;
-            let mut end = None;
-            let mut in_str = false;
-            let mut esc = false;
-            for (offset, &b) in bytes[start..].iter().enumerate() {
-                if in_str {
-                    if esc {
-                        esc = false;
-                    } else if b == b'\\' {
-                        esc = true;
-                    } else if b == b'"' {
-                        in_str = false;
-                    }
-                    continue;
-                }
-                match b {
-                    b'"' => in_str = true,
-                    b'{' => depth += 1,
-                    b'}' => {
-                        depth = depth.saturating_sub(1);
-                        if depth == 0 {
-                            end = Some(start + offset + 1);
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            let Some(obj_end) = end else {
-                break;
-            };
-            let obj = &scan_slice[start..obj_end];
-            if let (Some(h_hex), Some(q_hex)) = (
-                extract_json_string_strict(obj, "header_hex"),
-                extract_json_string_strict(obj, "qc_hex"),
-            ) && let (Some(h_bytes), Some(q_bytes)) = (
-                decode_hex_strict_gateway(&h_hex),
-                decode_hex_strict_gateway(&q_hex),
-            ) && let (Some(hdr), Some(qc)) = (
-                BlockHeader::from_slice(&h_bytes),
-                QuorumCertificate::from_bytes(&q_bytes),
-            ) && self
+        for (hdr, qc) in parsed {
+            if self
                 .light_client
                 .verify_and_accept_header(&hdr, &qc, &self.auth_registry)
                 .is_ok()
             {
                 accepted += 1;
             }
-            pos = obj_end;
         }
         accepted
     }
@@ -546,29 +517,59 @@ pub struct StatelessRpcGateway {
 
 struct GatewayConnSlotGuard {
     active: Arc<AtomicUsize>,
+    per_ip: Arc<Mutex<BTreeMap<IpAddr, usize>>>,
+    peer_ip: IpAddr,
 }
 
 impl Drop for GatewayConnSlotGuard {
     fn drop(&mut self) {
+        {
+            let mut map = lock_recover(&self.per_ip);
+            if let Some(cnt) = map.get_mut(&self.peer_ip) {
+                if *cnt <= 1 {
+                    map.remove(&self.peer_ip);
+                } else {
+                    *cnt -= 1;
+                }
+            }
+        }
         self.active.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
-fn try_acquire_gateway_slot(active: &Arc<AtomicUsize>) -> Option<GatewayConnSlotGuard> {
+fn try_acquire_gateway_slot(
+    active: &Arc<AtomicUsize>,
+    per_ip: &Arc<Mutex<BTreeMap<IpAddr, usize>>>,
+    peer_ip: IpAddr,
+) -> Option<GatewayConnSlotGuard> {
     let mut cur = active.load(Ordering::Acquire);
     loop {
         if cur >= MAX_GATEWAY_CONCURRENT_CONNS {
             return None;
         }
         match active.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => {
-                return Some(GatewayConnSlotGuard {
-                    active: Arc::clone(active),
-                });
-            }
+            Ok(_) => break,
             Err(observed) => cur = observed,
         }
     }
+    // H-17: Enforce per-IP concurrent connection cap so a single slow-client IP cannot
+    // exhaust all 64 global gateway slots.
+    {
+        let mut map = lock_recover(per_ip);
+        let cur_ip = map.get(&peer_ip).copied().unwrap_or(0);
+        if cur_ip >= MAX_GATEWAY_CONNS_PER_IP
+            || (cur_ip == 0 && map.len() >= MAX_TRACKED_IPS)
+        {
+            active.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        map.insert(peer_ip, cur_ip + 1);
+    }
+    Some(GatewayConnSlotGuard {
+        active: Arc::clone(active),
+        per_ip: Arc::clone(per_ip),
+        peer_ip,
+    })
 }
 
 impl StatelessRpcGateway {
@@ -623,6 +624,12 @@ impl StatelessRpcGateway {
     }
 
     /// Register a validator's public Hash-OTS key on the gateway's embedded [`LightClient`] (H-24).
+    /// Rejects publicly derivable devnet genesis keys (`L-07`).
+    pub fn try_register_validator_pubkey(&self, pk: HashOtsPublicKey) -> Result<(), String> {
+        lock_recover(&self.state).try_register_validator_pubkey(pk)
+    }
+
+    /// Register a validator's public Hash-OTS key on the gateway's embedded [`LightClient`] (H-24).
     pub fn register_validator_pubkey(&self, pk: HashOtsPublicKey) {
         lock_recover(&self.state).register_validator_pubkey(pk);
     }
@@ -670,6 +677,8 @@ impl StatelessRpcGateway {
             });
 
             let active_conns = Arc::new(AtomicUsize::new(0));
+            let per_ip_conns: Arc<Mutex<BTreeMap<IpAddr, usize>>> =
+                Arc::new(Mutex::new(BTreeMap::new()));
             let mut workers: Vec<JoinHandle<()>> = Vec::new();
             while !shutdown.load(Ordering::Acquire) {
                 match listener.accept() {
@@ -685,12 +694,14 @@ impl StatelessRpcGateway {
                             );
                             continue;
                         }
-                        let Some(slot_guard) = try_acquire_gateway_slot(&active_conns) else {
+                        let Some(slot_guard) =
+                            try_acquire_gateway_slot(&active_conns, &per_ip_conns, peer_addr.ip())
+                        else {
                             write_gateway_response(
                                 &mut stream,
                                 "503 Service Unavailable",
                                 "application/json",
-                                "{\"error\":\"gateway saturated: max concurrent connections reached\"}",
+                                "{\"error\":\"gateway saturated: max global or per-IP concurrent connections reached\"}",
                             );
                             continue;
                         };
@@ -732,8 +743,88 @@ impl Drop for StatelessRpcGateway {
     }
 }
 
-/// HIGH-15: Paginate `/p2p/headers?from=<tip+1>` across each upstream node until caught up
-/// or no further headers advance `LightClient::tip_height()`.
+/// M-14: Parse at most `max_items` `(BlockHeader, QuorumCertificate)` tuples from an upstream
+/// `/p2p/headers` JSON payload (raw array `[...]` or wrapped `{"headers":[...]}`) strictly
+/// OUTSIDE the global gateway mutex.
+fn parse_headers_from_json_bounded(
+    json: &str,
+    max_items: usize,
+) -> Vec<(BlockHeader, QuorumCertificate)> {
+    let trimmed = json.trim();
+    let scan_slice = if trimmed.starts_with('{')
+        && extract_json_string_strict(trimmed, "header_hex").is_none()
+    {
+        if let Some(arr_start) = trimmed.find('[') {
+            &trimmed[arr_start..]
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+
+    let mut parsed = Vec::new();
+    let bytes = scan_slice.as_bytes();
+    let mut pos = 0usize;
+    let mut scanned = 0usize;
+    while scanned < max_items
+        && let Some(rel) = scan_slice[pos..].find('{')
+    {
+        let start = pos + rel;
+        let mut depth = 0usize;
+        let mut end = None;
+        let mut in_str = false;
+        let mut esc = false;
+        for (offset, &b) in bytes[start..].iter().enumerate() {
+            if in_str {
+                if esc {
+                    esc = false;
+                } else if b == b'\\' {
+                    esc = true;
+                } else if b == b'"' {
+                    in_str = false;
+                }
+                continue;
+            }
+            match b {
+                b'"' => in_str = true,
+                b'{' => depth += 1,
+                b'}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        end = Some(start + offset + 1);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(obj_end) = end else {
+            break;
+        };
+        scanned += 1;
+        let obj = &scan_slice[start..obj_end];
+        if let (Some(h_hex), Some(q_hex)) = (
+            extract_json_string_strict(obj, "header_hex"),
+            extract_json_string_strict(obj, "qc_hex"),
+        ) && let (Some(h_bytes), Some(q_bytes)) = (
+            decode_hex_strict_gateway(&h_hex),
+            decode_hex_strict_gateway(&q_hex),
+        ) && let (Some(hdr), Some(qc)) = (
+            BlockHeader::from_slice(&h_bytes),
+            QuorumCertificate::from_bytes(&q_bytes),
+        ) {
+            parsed.push((hdr, qc));
+        }
+        pos = obj_end;
+    }
+    parsed
+}
+
+/// HIGH-15 & M-14: Paginate `/p2p/headers?from=<tip+1>` across each upstream node until caught up
+/// or no further headers advance `LightClient::tip_height()`. Performs ALL untrusted JSON parsing
+/// AND WOTS+ QC signature verification OUTSIDE the global gateway mutex so a malicious or slow
+/// upstream can never starve concurrent `/health`, `/status`, or `/tx/signed` traffic.
 fn sync_upstream_headers_paginated(
     state: &Arc<Mutex<StatelessGatewayState>>,
     shutdown: Option<&AtomicBool>,
@@ -745,13 +836,63 @@ fn sync_upstream_headers_paginated(
             if shutdown.is_some_and(|sd| sd.load(Ordering::Acquire)) {
                 return total;
             }
-            let tip_before = lock_recover(state).light_client.tip_height();
+            let (tip_before, fraud_len_before, ots_keys_before, mut staged_lc, snapshot_reg) = {
+                let guard = lock_recover(state);
+                let mut reg = ValidatorAuthRegistry::new();
+                for pk in guard.auth_registry.ots_keys.values() {
+                    reg.register_public_key(pk.clone());
+                }
+                (
+                    guard.light_client.tip_height(),
+                    guard.light_client.guard().fraud_log().len(),
+                    guard.auth_registry.ots_keys.len(),
+                    guard.light_client.clone(),
+                    reg,
+                )
+            };
             let path = format!("/p2p/headers?from={}", tip_before.saturating_add(1));
             match http_get(node, &path) {
                 Ok((200, body)) => {
-                    let accepted = lock_recover(state).sync_headers_from_json(&body);
+                    // M-14: Parse and verify completely outside the global mutex!
+                    let candidates =
+                        parse_headers_from_json_bounded(&body, MAX_HEADERS_PER_SYNC_PAGE);
+                    let mut verified_batch: Vec<(BlockHeader, QuorumCertificate)> = Vec::new();
+                    for (hdr, qc) in candidates {
+                        if staged_lc
+                            .verify_and_accept_header(&hdr, &qc, &snapshot_reg)
+                            .is_ok()
+                        {
+                            verified_batch.push((hdr, qc));
+                        }
+                    }
+                    if verified_batch.is_empty() {
+                        break;
+                    }
+                    let (accepted, tip_after) = {
+                        let mut guard = lock_recover(state);
+                        if guard.light_client.tip_height() == tip_before
+                            && guard.light_client.guard().fraud_log().len() == fraud_len_before
+                            && guard.auth_registry.ots_keys.len() == ots_keys_before
+                        {
+                            let n = verified_batch.len();
+                            guard.light_client = staged_lc;
+                            (n, guard.light_client.tip_height())
+                        } else {
+                            let mut n = 0usize;
+                            let st_mut = &mut *guard;
+                            for (hdr, qc) in verified_batch {
+                                if st_mut
+                                    .light_client
+                                    .verify_and_accept_header(&hdr, &qc, &st_mut.auth_registry)
+                                    .is_ok()
+                                {
+                                    n += 1;
+                                }
+                            }
+                            (n, st_mut.light_client.tip_height())
+                        }
+                    };
                     total += accepted;
-                    let tip_after = lock_recover(state).light_client.tip_height();
                     if accepted == 0 || tip_after <= tip_before {
                         break;
                     }
@@ -803,9 +944,16 @@ fn query_first_healthy_nodes(
     upstream_nodes: &[String],
     path: &str,
 ) -> Result<(u16, String), String> {
+    // M-14: Enforce aggregate wall-clock deadline across read failover attempts so a long list
+    // of dead/slow upstreams cannot tie up worker slots for minutes.
+    let deadline = Instant::now() + GATEWAY_FANOUT_DEADLINE;
     let mut last_err = "no upstream P2P nodes configured".to_string();
     let mut last_non_200: Option<(u16, String)> = None;
     for node in upstream_nodes {
+        if Instant::now() >= deadline {
+            last_err = "M-14: gateway read failover deadline exceeded".to_string();
+            break;
+        }
         match http_get(node, path) {
             // MED-02: Only treat HTTP 200 as a healthy upstream response; fail over on 429/500/503/etc.
             Ok((200, body)) => return Ok((200, body)),
@@ -828,9 +976,26 @@ fn write_gateway_response(
     content_type: &str,
     resp_body: &str,
 ) {
+    // M-15: Defense-in-depth browser security headers (clickjacking, CSP with per-response
+    // cryptographic script nonce on HTML explorer responses, Referrer-Policy, Cache-Control).
+    let (body_cow, csp_header): (std::borrow::Cow<'_, str>, String) =
+        if content_type.starts_with("text/html") {
+            let mut nonce_bytes = [0u8; 16];
+            crate::field::fill_os_random(&mut nonce_bytes);
+            let nonce = encode_hex_gateway(&nonce_bytes);
+            let replaced =
+                resp_body.replacen("<script>", &format!("<script nonce=\"{nonce}\">"), 1);
+            let csp = format!(
+                "Content-Security-Policy: default-src 'self'; script-src 'nonce-{nonce}'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'\r\n"
+            );
+            (std::borrow::Cow::Owned(replaced), csp)
+        } else {
+            let csp = "Content-Security-Policy: default-src 'none'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'\r\n".to_string();
+            (std::borrow::Cow::Borrowed(resp_body), csp)
+        };
     let http = format!(
-        "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n{resp_body}",
-        resp_body.len()
+        "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\n{csp_header}Connection: close\r\n\r\n{body_cow}",
+        body_cow.len()
     );
     let _ = stream.write_all(http.as_bytes());
     let _ = stream.flush();
@@ -963,12 +1128,24 @@ fn read_gateway_http_request(
             ));
         }
         if k.eq_ignore_ascii_case("content-type") {
+            if content_type.is_some() {
+                return Err(("400 Bad Request", "L-07: duplicate Content-Type header rejected"));
+            }
             content_type = Some(v.trim().to_string());
         } else if k.eq_ignore_ascii_case("host") {
+            if host.is_some() {
+                return Err(("400 Bad Request", "L-07: duplicate Host header rejected"));
+            }
             host = Some(v.trim().to_string());
         } else if k.eq_ignore_ascii_case("origin") {
+            if origin.is_some() {
+                return Err(("400 Bad Request", "L-07: duplicate Origin header rejected"));
+            }
             origin = Some(v.trim().to_string());
         } else if k.eq_ignore_ascii_case("sec-fetch-site") {
+            if sec_fetch_site.is_some() {
+                return Err(("400 Bad Request", "L-07: duplicate Sec-Fetch-Site header rejected"));
+            }
             sec_fetch_site = Some(v.trim().to_string());
         }
         if k.eq_ignore_ascii_case("content-length") {
@@ -1023,6 +1200,11 @@ fn read_gateway_http_request(
     }
     let body = String::from_utf8(body_bytes)
         .map_err(|_| ("400 Bad Request", "non-UTF-8 HTTP body"))?;
+
+    // L-07: RFC 9112 requires a non-empty Host header on all HTTP/1.1 requests.
+    if http_ver == "HTTP/1.1" && host.as_deref().is_none_or(|h| h.is_empty()) {
+        return Err(("400 Bad Request", "L-07: HTTP/1.1 request missing Host header"));
+    }
 
     // L-1: Validate `Host` header against loopback / local socket / configured allowlist
     // (`VRNM_GATEWAY_ALLOWED_HOSTS`) to defeat DNS-rebinding bypasses of browser Origin checks!
@@ -1132,8 +1314,12 @@ fn handle_gateway_conn(state: &Arc<Mutex<StatelessGatewayState>>, stream: &mut T
         ("GET", "/health") => (
             "200 OK",
             "application/json",
-            "{\"status\":\"ok\",\"version\":\"4.1.0\",\"mode\":\"stateless-rpc-gateway\",\"custodial_keys\":false}"
-                .to_string(),
+            concat!(
+                "{\"status\":\"ok\",\"version\":\"",
+                env!("CARGO_PKG_VERSION"),
+                "\",\"mode\":\"stateless-rpc-gateway\",\"custodial_keys\":false}"
+            )
+            .to_string(),
         ),
         ("GET", "/status") | ("GET", "/finality/status") => {
             let guard = lock_recover(state);
@@ -1168,30 +1354,49 @@ fn handle_gateway_conn(state: &Arc<Mutex<StatelessGatewayState>>, stream: &mut T
             }
         }
         ("GET", p) if p.starts_with("/account/") || p.starts_with("/balance/") => {
-            // H-36: Block account/balance read queries with 503 when Emergency Safety Freeze is active!
-            let (frozen, upstreams) = {
-                let guard = lock_recover(state);
+            // L-07: Strictly validate path suffix to prevent upstream path-traversal, percent
+            // encoding tricks, fragment/query smuggling, or oversized proxy paths.
+            let suffix = p
+                .strip_prefix("/account/")
+                .or_else(|| p.strip_prefix("/balance/"))
+                .unwrap_or("");
+            let suffix_valid = !suffix.is_empty()
+                && suffix.len() <= 128
+                && suffix
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+            if !suffix_valid {
                 (
-                    guard.light_client.is_safety_frozen(),
-                    guard.upstream_nodes.clone(),
-                )
-            };
-            if frozen {
-                (
-                    "503 Service Unavailable",
+                    "400 Bad Request",
                     "application/json",
-                    "{\"error\":\"EMERGENCY SAFETY FREEZE active: refusing account/balance read\",\"safety_frozen\":true}"
-                        .to_string(),
+                    "{\"error\":\"L-07: invalid account or balance path identifier\"}".to_string(),
                 )
             } else {
-                match query_first_healthy_nodes(&upstreams, &upstream_read_target) {
-                    Ok((200, b)) => ("200 OK", "application/json", b),
-                    Ok((_, b)) => ("502 Bad Gateway", "application/json", b),
-                    Err(e) => (
-                        "502 Bad Gateway",
+                // H-36: Block account/balance read queries with 503 when Emergency Safety Freeze is active!
+                let (frozen, upstreams) = {
+                    let guard = lock_recover(state);
+                    (
+                        guard.light_client.is_safety_frozen(),
+                        guard.upstream_nodes.clone(),
+                    )
+                };
+                if frozen {
+                    (
+                        "503 Service Unavailable",
                         "application/json",
-                        format!("{{\"error\":\"{}\"}}", json_escape(&e)),
-                    ),
+                        "{\"error\":\"EMERGENCY SAFETY FREEZE active: refusing account/balance read\",\"safety_frozen\":true}"
+                            .to_string(),
+                    )
+                } else {
+                    match query_first_healthy_nodes(&upstreams, &upstream_read_target) {
+                        Ok((200, b)) => ("200 OK", "application/json", b),
+                        Ok((_, b)) => ("502 Bad Gateway", "application/json", b),
+                        Err(e) => (
+                            "502 Bad Gateway",
+                            "application/json",
+                            format!("{{\"error\":\"{}\"}}", json_escape(&e)),
+                        ),
+                    }
                 }
             }
         }
@@ -1349,6 +1554,7 @@ fn handle_gateway_conn(state: &Arc<Mutex<StatelessGatewayState>>, stream: &mut T
                                 let mut local_ingested = false;
                                 let mut already_processed = false;
                                 let mut missing_key_err = false;
+                                let mut auth_sig_err: Option<String> = None;
                                 let mut local_err: Option<String> = None;
                                 let upstreams = {
                                     let mut guard = lock_recover(state);
@@ -1363,24 +1569,39 @@ fn handle_gateway_conn(state: &Arc<Mutex<StatelessGatewayState>>, stream: &mut T
                                     if !has_key {
                                         missing_key_err = true;
                                     } else {
-                                        let st_mut = &mut *guard;
-                                        match st_mut
-                                            .light_client
-                                            .apply_fraud_proof(fp, &st_mut.auth_registry)
-                                        {
-                                            Ok(FraudAction::AlreadyProcessed) => {
-                                                // H-7 & MED-03: Short-circuit ONLY if this proof_id
-                                                // was previously accepted by >= 1 upstream node!
-                                                // If a prior upstream relay failed (502), allow retry!
-                                                already_processed =
-                                                    st_mut.relayed_fraud_ids.contains(&pid);
-                                                local_ingested = true;
+                                        // H-18: Explicitly verify cryptographic signatures BEFORE
+                                        // `apply_fraud_proof` so a forged proof targeting an
+                                        // already-slashed validator can NEVER short-circuit via
+                                        // `AlreadyProcessed` and get amplified/relayed upstream!
+                                        let sig_check = match &fp {
+                                            FraudProof::Equivocation(ep) => {
+                                                ep.verify(&guard.auth_registry)
+                                                    .map_err(|e| e.to_string())
                                             }
-                                            Ok(_) => {
-                                                local_ingested = true;
-                                            }
-                                            Err(e) => {
-                                                local_err = Some(e.to_string());
+                                            _ => Ok(()),
+                                        };
+                                        if let Err(e) = sig_check {
+                                            auth_sig_err = Some(e);
+                                        } else {
+                                            let st_mut = &mut *guard;
+                                            match st_mut
+                                                .light_client
+                                                .apply_fraud_proof(fp, &st_mut.auth_registry)
+                                            {
+                                                Ok(FraudAction::AlreadyProcessed) => {
+                                                    // H-7 & MED-03: Short-circuit ONLY if this proof_id
+                                                    // was previously accepted by >= 1 upstream node!
+                                                    // If a prior upstream relay failed (502), allow retry!
+                                                    already_processed =
+                                                        st_mut.relayed_fraud_ids.contains(&pid);
+                                                    local_ingested = true;
+                                                }
+                                                Ok(_) => {
+                                                    local_ingested = true;
+                                                }
+                                                Err(e) => {
+                                                    local_err = Some(e.to_string());
+                                                }
                                             }
                                         }
                                     }
@@ -1393,6 +1614,15 @@ fn handle_gateway_conn(state: &Arc<Mutex<StatelessGatewayState>>, stream: &mut T
                                         "application/json",
                                         "{\"error\":\"validator public key not registered in gateway auth_registry; refusing unverified fraud submission\"}"
                                             .to_string(),
+                                    )
+                                } else if let Some(err_msg) = auth_sig_err {
+                                    (
+                                        "401 Unauthorized",
+                                        "application/json",
+                                        format!(
+                                            "{{\"error\":\"H-18: cryptographic fraud signature verification failed: {}\"}}",
+                                            json_escape(&err_msg)
+                                        ),
                                     )
                                 } else if let Some(err_msg) = local_err {
                                     (
@@ -2484,5 +2714,253 @@ mod tests {
 
         let _ = h_up.join();
         gw.stop();
+    }
+
+    #[test]
+    fn test_r11_gateway_h17_h18_m14_m15_l07_regressions() {
+        use crate::safety_finality::HashOtsValidatorKey;
+
+        let vk0 = HashOtsValidatorKey::from_seed_with_height(0, [0x61; 32], 4);
+        let vk1 = HashOtsValidatorKey::from_seed_with_height(1, [0x62; 32], 4);
+        let vk2 = HashOtsValidatorKey::from_seed_with_height(2, [0x63; 32], 4);
+        let vk3 = HashOtsValidatorKey::from_seed_with_height(3, [0x64; 32], 4);
+        let pks = vec![
+            vk0.public_key(),
+            vk1.public_key(),
+            vk2.public_key(),
+            vk3.public_key(),
+        ];
+
+        // Track how many times our upstream receives POST /p2p/fraud (proves H-18 never amplifies!).
+        let upstream_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&upstream_hits);
+        let up_running = Arc::new(AtomicBool::new(true));
+        let up_flag = Arc::clone(&up_running);
+        let up_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        up_listener.set_nonblocking(true).unwrap();
+        let up_addr = up_listener.local_addr().unwrap().to_string();
+        let up_handle = thread::spawn(move || {
+            while up_flag.load(Ordering::Relaxed) {
+                match up_listener.accept() {
+                    Ok((mut s, _)) => {
+                        let mut buf = [0u8; 4096];
+                        let n = s.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        if req.starts_with("POST /p2p/fraud") {
+                            hits_clone.fetch_add(1, Ordering::SeqCst);
+                        }
+                        let body = r#"{"status":"accepted"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = s.write_all(resp.as_bytes());
+                    }
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let gw = StatelessRpcGateway::bind(
+            RpcGatewayConfig {
+                bind_addr: "127.0.0.1:0".into(),
+                upstream_nodes: vec![up_addr],
+                committee_size: 4,
+                checkpoints: Vec::new(),
+            },
+            pks,
+        )
+        .unwrap();
+
+        // L-07: Post-bind set_validator_pubkeys and try_register_validator_pubkey MUST reject
+        // publicly derivable devnet genesis keys!
+        let devnet_pks = crate::testnet_server::devnet_genesis_validator_pubkeys(4);
+        assert!(
+            gw.set_validator_pubkeys(devnet_pks.clone()).is_err(),
+            "L-07: post-bind set_validator_pubkeys must reject devnet genesis keys"
+        );
+        assert!(
+            gw.try_register_validator_pubkey(devnet_pks[0].clone()).is_err(),
+            "L-07: try_register_validator_pubkey must reject devnet genesis keys"
+        );
+
+        gw.set_rate_limit(1000);
+        gw.start().unwrap();
+        let gw_addr = gw.local_addr().to_string();
+
+        // M-15: Verify GET / and GET /health emit X-Frame-Options, Referrer-Policy, Cache-Control,
+        // and nonce-bound Content-Security-Policy!
+        {
+            let mut s = TcpStream::connect(&gw_addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            s.write_all(format!("GET / HTTP/1.1\r\nHost: {gw_addr}\r\nConnection: close\r\n\r\n").as_bytes())
+                .unwrap();
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp);
+            assert!(resp.starts_with("HTTP/1.1 200 OK"));
+            assert!(resp.contains("X-Frame-Options: DENY"), "M-15 missing X-Frame-Options");
+            assert!(resp.contains("Referrer-Policy: no-referrer"), "M-15 missing Referrer-Policy");
+            assert!(resp.contains("Cache-Control: no-store"), "M-15 missing Cache-Control");
+            assert!(
+                resp.contains("Content-Security-Policy: default-src 'self'; script-src 'nonce-"),
+                "M-15 missing nonce-bound CSP on HTML response"
+            );
+            assert!(resp.contains("<script nonce=\""), "M-15 missing script nonce attribute");
+        }
+        {
+            let mut s = TcpStream::connect(&gw_addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            s.write_all(format!("GET /health HTTP/1.1\r\nHost: {gw_addr}\r\nConnection: close\r\n\r\n").as_bytes())
+                .unwrap();
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp);
+            assert!(resp.contains("X-Frame-Options: DENY"));
+            assert!(resp.contains("Content-Security-Policy: default-src 'none'"));
+            assert!(resp.contains(env!("CARGO_PKG_VERSION")));
+        }
+
+        // L-07: Missing Host on HTTP/1.1, duplicate Host, and path traversal on /account/* -> 400!
+        for bad_req in [
+            "GET /health HTTP/1.1\r\nConnection: close\r\n\r\n".to_string(),
+            format!("GET /health HTTP/1.1\r\nHost: {gw_addr}\r\nHost: {gw_addr}\r\nConnection: close\r\n\r\n"),
+            format!("GET /account/../../p2p/peers HTTP/1.1\r\nHost: {gw_addr}\r\nConnection: close\r\n\r\n"),
+            format!("GET /balance/foo%2fbar HTTP/1.1\r\nHost: {gw_addr}\r\nConnection: close\r\n\r\n"),
+        ] {
+            let mut s = TcpStream::connect(&gw_addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            s.write_all(bad_req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp);
+            assert!(
+                resp.starts_with("HTTP/1.1 400"),
+                "L-07: bad request must return 400, got: {resp}"
+            );
+        }
+
+        // H-18: First submit a VALID equivocation proof for validator 0 (slashes V0 locally + relays once).
+        let ha = BlockHeader {
+            shard_id: 0,
+            height: 1,
+            view: 0,
+            epoch: 1,
+            proposer_id: 0,
+            timestamp_secs: 1_700_000_000,
+            prev_header_hash: [0u8; 32],
+            state_root: [0x11; 32],
+            tx_root: [0x22; 32],
+            nullifier_root: [0x33; 32],
+            validator_set_root: [0x44; 32],
+            total_minted: 0,
+            total_burned: 0,
+            circulating_supply: 0,
+        };
+        let mut hb = ha.clone();
+        hb.state_root = [0x99; 32];
+        let valid_ep = EquivocationProof {
+            validator_id: 0,
+            height: 1,
+            view_a: 0,
+            view_b: 0,
+            phase: VotePhase::Commit,
+            phase_b: Some(VotePhase::Commit),
+            sig_a: vk0.sign_message(&ha.vote_sign_bytes(VotePhase::Commit)),
+            sig_b: vk0.sign_message(&hb.vote_sign_bytes(VotePhase::Commit)),
+            header_a: ha.clone(),
+            header_b: hb.clone(),
+        };
+        let valid_hex = encode_hex_gateway(&valid_ep.to_compact_bytes().unwrap());
+        let (st_ok, _) = http_post_json(
+            &gw_addr,
+            "/fraud/submit",
+            &format!("{{\"proof_hex\":\"{valid_hex}\"}}"),
+        )
+        .unwrap();
+        assert_eq!(st_ok, 200);
+        assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
+
+        // Now submit a FORGED equivocation proof for ALREADY-SLASHED validator 0 (unique proof_id,
+        // garbage signatures)! MUST return 401 locally and NEVER relay upstream!
+        let mut forged_hb = hb.clone();
+        forged_hb.state_root = [0xEE; 32];
+        let forged_ep = EquivocationProof {
+            validator_id: 0,
+            height: 1,
+            view_a: 0,
+            view_b: 0,
+            phase: VotePhase::Commit,
+            phase_b: Some(VotePhase::Commit),
+            sig_a: ValidatorVoteSig {
+                validator_id: 0,
+                ots_sig_bytes: vec![0xDE; 64],
+                uss_tag: None,
+            },
+            sig_b: ValidatorVoteSig {
+                validator_id: 0,
+                ots_sig_bytes: vec![0xAD; 64],
+                uss_tag: None,
+            },
+            header_a: ha,
+            header_b: forged_hb,
+        };
+        let forged_hex = encode_hex_gateway(&forged_ep.to_compact_bytes().unwrap());
+        let (st_forged, body_forged) = http_post_json(
+            &gw_addr,
+            "/fraud/submit",
+            &format!("{{\"proof_hex\":\"{forged_hex}\"}}"),
+        )
+        .unwrap();
+        assert_eq!(
+            st_forged, 401,
+            "H-18: forged fraud proof for already-slashed validator must return 401: {body_forged}"
+        );
+        assert_eq!(
+            upstream_hits.load(Ordering::SeqCst),
+            1,
+            "H-18: forged fraud proof must NEVER be relayed upstream"
+        );
+
+        // H-17: Hold MAX_GATEWAY_CONNS_PER_IP slow connections from 127.0.0.1 and verify the
+        // (MAX_GATEWAY_CONNS_PER_IP + 1)-th connection is rejected immediately with 503!
+        let mut held = Vec::new();
+        for _ in 0..MAX_GATEWAY_CONNS_PER_IP {
+            let mut s = TcpStream::connect(&gw_addr).unwrap();
+            let _ = s.write_all(b"GET /health "); // incomplete request line holds slot open
+            held.push(s);
+        }
+        thread::sleep(Duration::from_millis(80));
+        {
+            let mut extra = TcpStream::connect(&gw_addr).unwrap();
+            extra.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let _ = extra.write_all(
+                format!("GET /health HTTP/1.1\r\nHost: {gw_addr}\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            );
+            let mut resp = String::new();
+            let _ = extra.read_to_string(&mut resp);
+            assert!(
+                resp.starts_with("HTTP/1.1 503"),
+                "H-17: per-IP cap ({MAX_GATEWAY_CONNS_PER_IP}) must reject excess concurrent conn with 503, got: {resp}"
+            );
+        }
+        drop(held);
+
+        // M-14: parse_headers_from_json_bounded enforces MAX_HEADERS_PER_SYNC_PAGE cap cleanly.
+        let mut spam_json = String::from("[");
+        for i in 0..200 {
+            if i > 0 {
+                spam_json.push(',');
+            }
+            spam_json.push_str(r#"{"header_hex":"00","qc_hex":"00"}"#);
+        }
+        spam_json.push(']');
+        assert!(parse_headers_from_json_bounded(&spam_json, MAX_HEADERS_PER_SYNC_PAGE).is_empty());
+
+        gw.stop();
+        up_running.store(false, Ordering::Relaxed);
+        let _ = up_handle.join();
     }
 }

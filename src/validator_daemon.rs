@@ -1,6 +1,6 @@
 //! Unified Multi-Host Single-Share Validator Daemon & Cluster Orchestrator for Vernam (VRNM).
 //!
-//! Runs 4–16 physically independent TCP validator servers where **each server holds strictly
+//! Runs 4-16 physically independent TCP validator servers where **each server holds strictly
 //! its single Shamir secret share** and NEVER receives or inspects any peer's share, while
 //! coordinating the complete Vernam information-theoretic protocol stack:
 //!
@@ -281,11 +281,16 @@ impl HttpMonitorServer {
         if self.shutdown.swap(true, Ordering::AcqRel) {
             return;
         }
-        // Wake blocking `TcpListener::accept` cleanly via loopback connect.
-        let wake_addr = if self.listen_addr.ip().is_unspecified() {
-            SocketAddr::from(([127, 0, 0, 1], self.listen_addr.port()))
-        } else {
-            self.listen_addr
+        // L-02: Wake blocking `TcpListener::accept` cleanly via matching-family loopback connect
+        // (`[::1]` for IPv6 `[::]`, `127.0.0.1` for IPv4 `0.0.0.0`).
+        let wake_addr = match self.listen_addr {
+            SocketAddr::V4(v4) if v4.ip().is_unspecified() => {
+                SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, v4.port()))
+            }
+            SocketAddr::V6(v6) if v6.ip().is_unspecified() => {
+                SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, v6.port()))
+            }
+            other => other,
         };
         let _ = TcpStream::connect_timeout(&wake_addr, Duration::from_millis(50));
         if let Some(h) = self.handle.take() {
@@ -608,7 +613,12 @@ enum MpcBackend {
     Owned(MpcValidatorDaemon),
     /// Cluster-attached single-share server whose `MpcValidatorDaemon` lives in the
     /// orchestrator's `DistributedMpcCluster` so `DistributedWalletClient` communicates over TCP.
-    ClusterAttached { listen_addr: SocketAddr },
+    /// Holds a `Weak` stop handle so `halt_live_mpc_backend()` immediately shuts down the live
+    /// TCP cluster listeners whenever a freeze is latched (H-07).
+    ClusterAttached {
+        listen_addr: SocketAddr,
+        cluster: std::sync::Weak<DistributedMpcCluster>,
+    },
     /// Extended-committee (`5..=16`) single-host test simulation backend (M-31: test-only).
     #[cfg(test)]
     Extended(SingleShareExtendedState),
@@ -699,6 +709,41 @@ fn parse_committee_pubkeys_env() -> Result<Option<Vec<[u8; 32]>>, String> {
     Ok(Some(keys))
 }
 
+fn create_ephemeral_kernel_dir_secure(validator_id: u32) -> Result<PathBuf, String> {
+    let base = std::env::temp_dir();
+    for _ in 0..16 {
+        let seq = EPHEMERAL_VAL_KERNEL_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut rnd = [0u8; 8];
+        crate::field::fill_os_random(&mut rnd);
+        let rand_u64 = u64::from_le_bytes(rnd);
+        let p = base.join(format!(
+            "vernam_val_kernel_v{validator_id}_{}_{seq}_{rand_u64:016x}",
+            std::process::id()
+        ));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        // L-02: Non-recursive `create` maps to atomic `mkdir` (`EEXIST` on pre-created symlink/dir).
+        match builder.create(&p) {
+            Ok(()) => return Ok(p),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("L-02: failed to create secure ephemeral dir: {e}")),
+        }
+    }
+    Err("L-02: failed to allocate unique secure ephemeral kernel directory".to_string())
+}
+
+fn parse_non_empty_env_dir(raw: Option<String>) -> Option<String> {
+    raw.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+}
+
+fn non_empty_validator_data_dir_env() -> Option<String> {
+    parse_non_empty_env_dir(std::env::var("VRNM_VALIDATOR_DATA_DIR").ok())
+}
+
 fn init_validator_durable_kernel(
     validator_id: u32,
     explicit_dir: Option<&Path>,
@@ -707,20 +752,16 @@ fn init_validator_durable_kernel(
 ) -> Result<(crate::storage::LiveDurableKernelGuard, Option<PathBuf>), String> {
     let (base_dir, ephemeral_dir) = if let Some(d) = explicit_dir {
         (d.to_path_buf(), None)
-    } else if let Ok(env_dir) = std::env::var("VRNM_VALIDATOR_DATA_DIR") {
+    } else if let Some(env_dir) = non_empty_validator_data_dir_env() {
         let p = PathBuf::from(env_dir).join(format!("validator_{validator_id}"));
         (p, None)
     } else if cfg!(feature = "mainnet") {
         return Err(
-            "CRIT-02: persistent data_dir (or VRNM_VALIDATOR_DATA_DIR) is required under --features mainnet; refusing ephemeral /tmp storage"
+            "CRIT-02: persistent data_dir (or non-empty VRNM_VALIDATOR_DATA_DIR) is required under --features mainnet; refusing ephemeral /tmp storage"
                 .to_string(),
         );
     } else {
-        let seq = EPHEMERAL_VAL_KERNEL_SEQ.fetch_add(1, Ordering::Relaxed);
-        let p = std::env::temp_dir().join(format!(
-            "vernam_val_kernel_v{validator_id}_{}_{seq}",
-            std::process::id()
-        ));
+        let p = create_ephemeral_kernel_dir_secure(validator_id)?;
         (p.clone(), Some(p))
     };
 
@@ -773,7 +814,7 @@ impl ValidatorDaemon {
     /// Start an independent single-share [`ValidatorDaemon`] bound to `config.mpc_bind_addr`
     /// (and optional `config.http_bind_addr`).
     ///
-    /// Strictly holds **ONLY validator `config.validator_id`'s single Shamir share** — never
+    /// Strictly holds **ONLY validator `config.validator_id`'s single Shamir share** - never
     /// retains any other validator's shares or Beaver bundles.
     pub fn start(config: ValidatorDaemonConfig) -> Result<Self, String> {
         config.validate()?;
@@ -794,6 +835,27 @@ impl ValidatorDaemon {
                 config.committee_size
             ));
         }
+
+        // M-05: Open Ring 2 DurableKernel and inspect its persisted Emergency Safety Freeze latch
+        // STRICTLY BEFORE binding any live TCP `MpcValidatorDaemon` socket so a frozen validator
+        // never briefly accepts plaintext/MPC frames during startup!
+        let chain_id = resolve_validator_chain_id()?;
+        let (dk, ephemeral_kernel_dir) = init_validator_durable_kernel(
+            config.validator_id,
+            None,
+            chain_id,
+            None,
+        )?;
+        if dk.is_frozen() {
+            if let Some(eph) = ephemeral_kernel_dir {
+                let _ = std::fs::remove_dir_all(eph);
+            }
+            return Err(format!(
+                "M-05: validator {} DurableKernel is in persisted Emergency Safety Freeze; refusing to bind TCP MPC listener",
+                config.validator_id
+            ));
+        }
+
         let (backend, actual_mpc_addr, counterparty_tapes) = {
             // Provision strictly ONLY this validator's single-share LocalBeaverBank;
             // all other 3 banks are dropped & volatile-zeroized immediately.
@@ -879,20 +941,6 @@ impl ValidatorDaemon {
             None
         };
 
-        let chain_id = resolve_validator_chain_id()?;
-        let (dk, ephemeral_kernel_dir) = init_validator_durable_kernel(
-            config.validator_id,
-            None,
-            chain_id,
-            None,
-        )?;
-        let initially_frozen = dk.is_frozen();
-        if initially_frozen {
-            if let MpcBackend::Owned(ref mpc) = backend {
-                mpc.stop();
-            }
-        }
-
         Ok(Self {
             config,
             beacon_config,
@@ -904,7 +952,7 @@ impl ValidatorDaemon {
             http_server,
             durable_kernel: Some(dk),
             ephemeral_kernel_dir,
-            safety_frozen: initially_frozen,
+            safety_frozen: false,
             stopped: false,
         })
     }
@@ -999,6 +1047,24 @@ impl ValidatorDaemon {
             BeaconConfig::bft(config.committee_size).map_err(|e| format!("beacon config: {e}"))?;
         let epoch_clock = AutonomousEpochClock::new(config.epoch_block_interval)
             .map_err(|e| format!("epoch clock: {e}"))?;
+        // M-05: Open Ring 2 DurableKernel and inspect persisted Emergency Safety Freeze latch
+        // STRICTLY BEFORE binding the live TCP `MpcValidatorDaemon` socket!
+        let chain_id = resolve_validator_chain_id()?;
+        let (dk, ephemeral_kernel_dir) = init_validator_durable_kernel(
+            config.validator_id,
+            None,
+            chain_id,
+            None,
+        )?;
+        if dk.is_frozen() {
+            if let Some(eph) = ephemeral_kernel_dir {
+                let _ = std::fs::remove_dir_all(eph);
+            }
+            return Err(format!(
+                "M-05: validator {} DurableKernel is in persisted Emergency Safety Freeze; refusing to bind TCP MPC listener",
+                config.validator_id
+            ));
+        }
         let mpc = MpcValidatorDaemon::spawn(MpcDaemonConfig {
             validator_id: config.validator_id as usize,
             bind_addr,
@@ -1036,17 +1102,6 @@ impl ValidatorDaemon {
         } else {
             None
         };
-        let chain_id = resolve_validator_chain_id()?;
-        let (dk, ephemeral_kernel_dir) = init_validator_durable_kernel(
-            config.validator_id,
-            None,
-            chain_id,
-            None,
-        )?;
-        let initially_frozen = dk.is_frozen();
-        if initially_frozen {
-            mpc.stop();
-        }
 
         Ok(Self {
             config,
@@ -1059,16 +1114,20 @@ impl ValidatorDaemon {
             http_server,
             durable_kernel: Some(dk),
             ephemeral_kernel_dir,
-            safety_frozen: initially_frozen,
+            safety_frozen: false,
             stopped: false,
         })
     }
 
     /// Internal constructor used by [`ValidatorClusterOrchestrator`] to wrap a live TCP
-    /// [`MpcValidatorDaemon`] belonging to a [`DistributedMpcCluster`].
+    /// [`MpcValidatorDaemon`] belonging to a [`DistributedMpcCluster`] after its Ring 2
+    /// `DurableKernel` has already been verified unfrozen (H-07).
     fn attach_cluster_mpc(
         config: ValidatorDaemonConfig,
         listen_addr: SocketAddr,
+        cluster: std::sync::Weak<DistributedMpcCluster>,
+        dk: crate::storage::LiveDurableKernelGuard,
+        ephemeral_kernel_dir: Option<PathBuf>,
     ) -> Result<Self, String> {
         config.validate()?;
         let beacon_config =
@@ -1102,14 +1161,10 @@ impl ValidatorDaemon {
             None
         };
 
-        let chain_id = resolve_validator_chain_id()?;
-        let (dk, ephemeral_kernel_dir) = init_validator_durable_kernel(
-            config.validator_id,
-            None,
-            chain_id,
-            None,
-        )?;
         let initially_frozen = dk.is_frozen();
+        if initially_frozen && let Some(c) = cluster.upgrade() {
+            c.stop_all();
+        }
 
         Ok(Self {
             config,
@@ -1117,7 +1172,10 @@ impl ValidatorDaemon {
             epoch_clock,
             replay_registry: PopReplayRegistry::default(),
             metrics,
-            backend: MpcBackend::ClusterAttached { listen_addr },
+            backend: MpcBackend::ClusterAttached {
+                listen_addr,
+                cluster,
+            },
             counterparty_tapes: None,
             http_server,
             durable_kernel: Some(dk),
@@ -1136,7 +1194,7 @@ impl ValidatorDaemon {
     pub fn mpc_addr(&self) -> SocketAddr {
         match &self.backend {
             MpcBackend::Owned(mpc) => mpc.listen_addr(),
-            MpcBackend::ClusterAttached { listen_addr } => *listen_addr,
+            MpcBackend::ClusterAttached { listen_addr, .. } => *listen_addr,
             #[cfg(test)]
             MpcBackend::Extended(ext) => ext.listen_addr,
         }
@@ -1211,6 +1269,12 @@ impl ValidatorDaemon {
         &self,
         peer_addrs: [SocketAddr; DIST_NUM_VALIDATORS],
     ) -> Result<(), String> {
+        if self.is_safety_or_kernel_frozen() {
+            return Err(
+                "M-05: daemon is in Emergency Safety Freeze; refusing connect_mpc_peers"
+                    .to_string(),
+            );
+        }
         match &self.backend {
             MpcBackend::Owned(mpc) => mpc
                 .connect_peers(peer_addrs)
@@ -1330,13 +1394,17 @@ impl ValidatorDaemon {
     }
 
     /// Immediately halt the live TCP `MpcValidatorDaemon` backend so direct TCP clients can NEVER
-    /// mutate shielded state or run PSS refreshes while frozen (`H-8`).
+    /// mutate shielded state or run PSS refreshes while frozen (`H-8`, `H-07`).
     fn halt_live_mpc_backend(&mut self) {
         match &mut self.backend {
             MpcBackend::Owned(mpc) => mpc.stop(),
             #[cfg(test)]
             MpcBackend::Extended(ext) => ext.stop(),
-            MpcBackend::ClusterAttached { .. } => {}
+            MpcBackend::ClusterAttached { cluster, .. } => {
+                if let Some(c) = cluster.upgrade() {
+                    c.stop_all();
+                }
+            }
         }
     }
 
@@ -1499,7 +1567,8 @@ pub struct ValidatorClusterOrchestrator {
     epoch_block_interval: u64,
     daemons: Vec<ValidatorDaemon>,
     /// Live 4-daemon real TCP IT-MPC cluster (used when `num_validators == 4`).
-    mpc_cluster: Option<DistributedMpcCluster>,
+    /// Shared via `Arc` so `MpcBackend::ClusterAttached` holds a `Weak` stop handle (`H-07`).
+    mpc_cluster: Option<Arc<DistributedMpcCluster>>,
     /// Real pairwise OTP+MAC TCP wallet client connected to all 4 independent MPC daemons.
     wallet_client: Option<DistributedWalletClient>,
     /// Optional Express BFT cluster (active whenever `N = 3f + 1`: 4, 7, 10, 13, 16).
@@ -1611,20 +1680,56 @@ impl ValidatorClusterOrchestrator {
         }
 
         let (daemons, mpc_cluster, wallet_client) = if num_validators == DIST_NUM_VALIDATORS {
-            let (cluster, mut clients) = DistributedMpcCluster::spawn(DistributedClusterConfig {
-                num_buckets,
-                beaver_tx_capacity: DEFAULT_CLUSTER_BEAVER_CAPACITY,
-                num_clients: 1,
-                io_timeout: MPC_IO_TIMEOUT,
-            })
-            .map_err(|e| format!("failed to spawn 4-daemon TCP MPC cluster: {e}"))?;
+            // H-07: Open ALL 4 Ring 2 DurableKernels and verify NONE are in persisted Emergency
+            // Safety Freeze STRICTLY BEFORE binding any live TCP `MpcValidatorDaemon` listeners!
+            let chain_id = resolve_validator_chain_id()?;
+            let mut preopened_kernels = Vec::with_capacity(DIST_NUM_VALIDATORS);
+            for i in 0..DIST_NUM_VALIDATORS {
+                let opened = init_validator_durable_kernel(i as u32, None, chain_id, None);
+                match opened {
+                    Ok((dk, eph)) => {
+                        if dk.is_frozen() {
+                            if let Some(p) = eph {
+                                let _ = std::fs::remove_dir_all(p);
+                            }
+                            for (_, prev_eph) in preopened_kernels {
+                                if let Some(p) = prev_eph {
+                                    let _ = std::fs::remove_dir_all(p);
+                                }
+                            }
+                            return Err(format!(
+                                "H-07: validator {i} DurableKernel is in persisted Emergency Safety Freeze; refusing to bind live TCP MPC cluster"
+                            ));
+                        }
+                        preopened_kernels.push((dk, eph));
+                    }
+                    Err(e) => {
+                        for (_, prev_eph) in preopened_kernels {
+                            if let Some(p) = prev_eph {
+                                let _ = std::fs::remove_dir_all(p);
+                            }
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+
+            let (cluster_raw, mut clients) =
+                DistributedMpcCluster::spawn(DistributedClusterConfig {
+                    num_buckets,
+                    beaver_tx_capacity: DEFAULT_CLUSTER_BEAVER_CAPACITY,
+                    num_clients: 1,
+                    io_timeout: MPC_IO_TIMEOUT,
+                })
+                .map_err(|e| format!("failed to spawn 4-daemon TCP MPC cluster: {e}"))?;
+            let cluster = Arc::new(cluster_raw);
             let peer_addrs = cluster.peer_addrs();
             let wallet = clients
                 .pop()
                 .ok_or_else(|| "DistributedMpcCluster returned no wallet client".to_string())?;
 
             let mut daemons = Vec::with_capacity(DIST_NUM_VALIDATORS);
-            for i in 0..DIST_NUM_VALIDATORS {
+            for (i, (dk, eph)) in preopened_kernels.into_iter().enumerate() {
                 let peers: Vec<(u32, String)> = (0..DIST_NUM_VALIDATORS)
                     .filter(|&j| j != i)
                     .map(|j| (j as u32, peer_addrs[j].to_string()))
@@ -1638,7 +1743,13 @@ impl ValidatorClusterOrchestrator {
                     num_buckets,
                     epoch_block_interval,
                 };
-                daemons.push(ValidatorDaemon::attach_cluster_mpc(cfg, peer_addrs[i])?);
+                daemons.push(ValidatorDaemon::attach_cluster_mpc(
+                    cfg,
+                    peer_addrs[i],
+                    Arc::downgrade(&cluster),
+                    dk,
+                    eph,
+                )?);
             }
             (daemons, Some(cluster), Some(wallet))
         } else {
@@ -1740,10 +1851,12 @@ impl ValidatorClusterOrchestrator {
         })
     }
 
-    /// Explicit opt-in for devnet/test simulated BB84 QKD provenance (`CRIT-07`).
+    /// Explicit opt-in for devnet/test simulated BB84 QKD provenance (`CRIT-07`, `M-06`).
     ///
     /// Defaults to `false` so software-simulated `Bb84Channel` PoP batches (accurately tagged
     /// `PopTransportProvenance::SimulatedDevnet`) NEVER bypass `allow_simulated_provenance = false`.
+    /// Compiled out completely under `--features mainnet` (`M-06`).
+    #[cfg(not(feature = "mainnet"))]
     pub fn set_allow_simulated_provenance(&mut self, allow: bool) {
         self.allow_simulated_provenance = allow;
     }
@@ -2172,16 +2285,18 @@ impl ValidatorClusterOrchestrator {
     ///    across all independent TCP daemons so every server's Shamir share rotates to epoch
     ///    `e + 1` with zero balance reconstruction.
     pub fn run_autonomous_epoch_cycle(&mut self) -> Result<EpochCycleReport, String> {
-        self.run_autonomous_epoch_cycle_with_pairing_policy(|_vid, expected| expected)
+        self.run_autonomous_epoch_cycle_inner(|_vid, expected| expected)
     }
 
     /// Execute an autonomous epoch cycle while overriding specific providers' chosen counterparties
     /// via a `(provider_id -> actual_counterparty_id)` map (useful for adversarial Sybil testing).
+    /// Compiled out under `--features mainnet` (`M-06`).
+    #[cfg(not(feature = "mainnet"))]
     pub fn run_autonomous_epoch_cycle_with_counterparty_overrides(
         &mut self,
         overrides: &BTreeMap<u32, u32>,
     ) -> Result<EpochCycleReport, String> {
-        self.run_autonomous_epoch_cycle_with_pairing_policy(|vid, expected| {
+        self.run_autonomous_epoch_cycle_inner(|vid, expected| {
             overrides.get(&vid).copied().unwrap_or(expected)
         })
     }
@@ -2190,7 +2305,19 @@ impl ValidatorClusterOrchestrator {
     /// `selector(provider_id, beacon_expected_counterparty) -> actual_counterparty` (honest
     /// validators always return `beacon_expected_counterparty`; adversarial tests can return an
     /// unauthorized colluding buddy to verify deterministic 50% slashing).
+    /// Compiled out under `--features mainnet` (`M-06`).
+    #[cfg(not(feature = "mainnet"))]
     pub fn run_autonomous_epoch_cycle_with_pairing_policy<F>(
+        &mut self,
+        counterparty_selector: F,
+    ) -> Result<EpochCycleReport, String>
+    where
+        F: FnMut(u32, u32) -> u32,
+    {
+        self.run_autonomous_epoch_cycle_inner(counterparty_selector)
+    }
+
+    fn run_autonomous_epoch_cycle_inner<F>(
         &mut self,
         mut counterparty_selector: F,
     ) -> Result<EpochCycleReport, String>
@@ -3108,6 +3235,12 @@ pub fn run_standalone_daemon_cli_with_options(
 /// own bound `self_addr` into a complete `[SocketAddr; DIST_NUM_VALIDATORS]` table and actively
 /// wire outgoing OTP+MAC TCP links via [`ValidatorDaemon::connect_mpc_peers`] (M-31).
 pub fn wire_standalone_daemon_peers(daemon: &ValidatorDaemon) -> Result<(), String> {
+    if daemon.is_safety_or_kernel_frozen() {
+        return Err(
+            "M-05: daemon is in Emergency Safety Freeze; refusing wire_standalone_daemon_peers"
+                .to_string(),
+        );
+    }
     let cfg = daemon.config();
     if cfg.committee_size != DIST_NUM_VALIDATORS {
         return Err(format!(
@@ -3945,5 +4078,113 @@ mod tests {
             d2.shutdown();
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_r11_validator_daemon_h07_m05_m06_l02_regressions() {
+        // 1. H-07: Latching Emergency Safety Freeze directly on a `ClusterAttached` daemon MUST
+        //    immediately shut down the underlying `DistributedMpcCluster` TCP listeners via its
+        //    real `Weak<DistributedMpcCluster>` stop handle (no longer a no-op!).
+        {
+            let mut cluster = ValidatorClusterOrchestrator::spawn_local_tcp_cluster(4, 1)
+                .expect("spawn 4-daemon cluster");
+            cluster
+                .set_mpc_security_policy(crate::distributed_mpc::DaemonSecurityPolicy::permissive());
+            cluster
+                .mint_shielded_balance_over_tcp(0, 500)
+                .expect("initial mint over live TCP MPC");
+
+            // Freeze ONLY via daemon 0's `latch_safety_freeze()` (not orchestrator's ingest_fraud_proof).
+            cluster.daemons[0].latch_safety_freeze();
+            assert!(cluster.daemons[0].is_safety_or_kernel_frozen());
+            assert!(cluster.is_safety_or_kernel_frozen());
+
+            // Underlying TCP MPC cluster MUST now be stopped so even a direct wallet_client TCP
+            // call fails closed instead of mutating live shielded state!
+            let direct_res = cluster
+                .wallet_client
+                .as_mut()
+                .expect("wallet_client")
+                .mint_split_shares(0, 1, 100);
+            assert!(
+                direct_res.is_err(),
+                "H-07: ClusterAttached latch_safety_freeze must halt underlying TCP MPC listeners"
+            );
+            cluster.shutdown();
+        }
+
+        // 2. M-05: A frozen standalone daemon MUST refuse `wire_standalone_daemon_peers` and
+        //    `connect_mpc_peers` fail-closed.
+        {
+            let mut d = ValidatorDaemon::start(ValidatorDaemonConfig {
+                validator_id: 0,
+                committee_size: 4,
+                mpc_bind_addr: "127.0.0.1:0".into(),
+                http_bind_addr: None,
+                peer_mpc_addrs: vec![
+                    (1, "127.0.0.1:9101".into()),
+                    (2, "127.0.0.1:9102".into()),
+                    (3, "127.0.0.1:9103".into()),
+                ],
+                num_buckets: 1,
+                epoch_block_interval: 5,
+            })
+            .expect("start standalone daemon");
+            d.latch_safety_freeze();
+            let err = wire_standalone_daemon_peers(&d)
+                .expect_err("M-05: frozen daemon must refuse wire_standalone_daemon_peers");
+            assert!(err.contains("Emergency Safety Freeze"));
+            let addr = d.mpc_addr();
+            let err2 = d
+                .connect_mpc_peers([addr, addr, addr, addr])
+                .expect_err("M-05: frozen daemon must refuse connect_mpc_peers");
+            assert!(err2.contains("Emergency Safety Freeze"));
+            d.shutdown();
+        }
+
+        // 3. L-02: Whitespace/empty VRNM_VALIDATOR_DATA_DIR is treated as unset; secure ephemeral
+        //    dir creation uses unpredictable OS-random suffix with 0700 perms; IPv6 HttpMonitorServer
+        //    stop wakes `[::1]` cleanly without hanging!
+        assert_eq!(parse_non_empty_env_dir(None), None);
+        assert_eq!(parse_non_empty_env_dir(Some(String::new())), None);
+        assert_eq!(parse_non_empty_env_dir(Some("   \t\n ".to_string())), None);
+        assert_eq!(
+            parse_non_empty_env_dir(Some(" /var/lib/vrnm ".to_string())),
+            Some("/var/lib/vrnm".to_string())
+        );
+
+        let eph = create_ephemeral_kernel_dir_secure(3).expect("secure ephemeral dir");
+        assert!(eph.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&eph).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "L-02: ephemeral dir must be mode 0700");
+        }
+        let _ = std::fs::remove_dir_all(&eph);
+
+        if let Ok(mut mon) = HttpMonitorServer::spawn(
+            0,
+            SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0)),
+            Arc::new(Mutex::new(ValidatorDaemonMetrics {
+                validator_id: 0,
+                mpc_addr: "[::1]:0".to_string(),
+                current_epoch: 0,
+                pss_epoch: 1,
+                blocks_finalized: 0,
+                shielded_txs_processed: 0,
+                last_beacon_gamma: None,
+                last_assigned_counterparty: None,
+                bilateral_pop_passes: 0,
+                anti_replay_tracked_pads: 0,
+            })),
+        ) {
+            let t0 = Instant::now();
+            mon.stop();
+            assert!(
+                t0.elapsed() < Duration::from_secs(2),
+                "L-02: IPv6 [::] HttpMonitorServer::stop must wake [::1] cleanly without hanging"
+            );
+        }
     }
 }
