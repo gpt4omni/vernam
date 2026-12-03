@@ -124,20 +124,19 @@ use vernam_rs::testnet_server::{TestnetConfig, TestnetServer};
 #[cfg(not(feature = "mainnet"))]
 use vernam_rs::testnet_server::devnet_genesis_validator_pubkeys;
 #[cfg(not(feature = "mainnet"))]
+use vernam_rs::wire_json::{parse_hex_u128, parse_json_u64_array};
 use vernam_rs::wire_json::{
-    parse_hex_32, parse_hex_u128, parse_json_str, parse_json_u64_array,
-};
-use vernam_rs::wire_json::{
-    format_validator_pubkeys_json, is_devnet_genesis_validator_pubkey, load_checkpoints_file,
-    load_validator_pubkeys_file, parse_json_u64,
+    compute_public_mining_pow_digest, format_validator_pubkeys_json,
+    is_devnet_genesis_validator_pubkey, load_checkpoints_file, load_validator_pubkeys_file,
+    parse_hex_32, parse_json_str, parse_json_u64,
 };
 #[cfg(not(feature = "mainnet"))]
 use vernam_rs::tokenomics::{
     EpochContribution, OneTimeAuditKey, SlashingOffense, TokenomicsEngine,
 };
 use vernam_rs::tokenomics::{
-    DEFAULT_EXPRESS_FEE, FeeLane, MAX_SUPPLY, SHARD_MAX_FEE_MULTIPLIER, ShardDynamicFeeMarket,
-    VERN_PER_VRNM,
+    DEFAULT_EXPRESS_FEE, FeeLane, MAX_SUPPLY, NetworkDifficultyController,
+    SHARD_MAX_FEE_MULTIPLIER, ShardDynamicFeeMarket, TAIL_EMISSION_FLOOR, VERN_PER_VRNM,
 };
 #[cfg(not(feature = "mainnet"))]
 use vernam_rs::simd_field::Field8x;
@@ -166,7 +165,7 @@ fn fmt_vrnm(verns: u64) -> String {
 
 fn print_help() {
     println!(
-        r#"Vernam (VRNM) v6.1 - Zero-Dependency Post-Quantum L1 Ledger Core & 1B+ TPS 2D-RS-DAS Engine
+        r#"Vernam (VRNM) v6.2 - Zero-Dependency Post-Quantum L1 Ledger Core & Permissionless LWMA-1 Mining
 
 USAGE:
   vrnm [COMMAND] [OPTIONS]
@@ -191,8 +190,9 @@ OFFLINE-FIRST WALLET (Bitcoin-Simple Default - Zero Network Required):
   wallet install-gui [--gui-dir <path>] [--system]
                                         Build & install the Vernam Wallet Qt desktop GUI + launcher icon
 
-CORE L1 AUDIT, HYPERSCALE & DURABLE BENCHMARKS:
-  hyperscale-demo                       Run live v6.1 1.024B Global L1 TPS core proof (2D-RS-DAS + 3 DA fraud proofs +
+CORE L1 AUDIT, GENESIS & DURABLE BENCHMARKS:
+  genesis verify <path>                 Verify canonical genesis JSON parameters and print its SHA-256 digest
+  hyperscale-demo                       Run live v6.2 1.024B Global L1 TPS core proof (2D-RS-DAS + 3 DA fraud proofs +
                                         3-level Fractal Sum-Tree + gross Delta_out turnstile + 10x256 Beacon + w=48 watchtowers + NIC budgets)
   bench --prod-l1                       Run Track G production L1 DurableKernel + SealedShardLedger + MST + atomic MANIFEST.current benchmark
   security-check                        Run live 10-pillar security self-audit (OTS, 99/100 USS, 15/16 SPDZ, 100% Vault, Epoch Ratchet, Glass-Break, Anti-MEV, Mode A/B, 1-vern Fee Isolation)
@@ -213,8 +213,10 @@ NETWORK & GATEWAY COMMANDS:
                                         Start a single-share multi-host IT-MPC validator daemon
   testnet [--bind 127.0.0.1:8080] [--data-dir <path>] [--hardened]
                                         Start all-in-one local 4-validator dev testnet + web explorer
-  miner   [--id 0] [--cores 1] [--node <url>] [--payout <vrnm1...>] [--rounds 1] [--interval 15] [--pages 16] [--triples 32]
-                                        Run a remote Proof-of-Pad entropy & Beaver miner with LWMA-1 difficulty & Bech32m payouts
+  miner   --payout <vrnm1...> [--cores 4] [--node <url>] [--rounds 0] [--interval 0]
+                                        Permissionless public LWMA-1 SHA3-256 CPU miner (no keystore required!)
+          [--validator-keystore <path>] [--id 0] [--pages 16] [--triples 32] [--interval 15]
+                                        Hardened validator Proof-of-Pad (PoP) miner when --validator-keystore is supplied
   install-gui [--gui-dir <path>] [--system]
                                         Build & install the Vernam Wallet desktop GUI (~/.local/bin/vernam-wallet + icon)
   pop-mine                              Run a standalone beacon-paired bilateral Proof-of-Pad (PoP) audit
@@ -1184,6 +1186,308 @@ fn http_post_json_checked(
         return Err(format!("HTTP {status} from {path}: {resp_body}"));
     }
     Ok(resp_body.to_string())
+}
+
+/// Minimal zero-dependency HTTP/1.1 GET/POST helper returning `(status_code, body)` for
+/// permissionless public mining (`/mine/work`, `/mine/submit`) in all builds.
+fn http_request_with_status(
+    method: &str,
+    base_url: &str,
+    path: &str,
+    body_opt: Option<&str>,
+) -> Result<(u16, String), String> {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+
+    let trimmed = base_url.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+        || path.chars().any(|c| c.is_control() || c.is_whitespace())
+        || !path.starts_with('/')
+        || path.contains("..")
+        || path.contains('?')
+        || path.contains('#')
+    {
+        return Err(
+            "invalid URL or path (CR/LF/NUL/whitespace/control bytes or path traversal rejected)"
+                .to_string(),
+        );
+    }
+    if trimmed.to_ascii_lowercase().starts_with("https://") {
+        return Err(
+            "refusing silent https:// -> plaintext HTTP downgrade; use explicit http:// endpoint or local TLS reverse proxy"
+                .to_string(),
+        );
+    }
+    let stripped = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("HTTP://"))
+        .unwrap_or(trimmed);
+    let host_port = stripped.split('/').next().unwrap_or(stripped);
+    let addrs: Vec<SocketAddr> = host_port
+        .to_socket_addrs()
+        .map_err(|e| format!("resolve {host_port} for {path} failed: {e}"))?
+        .collect();
+    let target_sa = *addrs
+        .first()
+        .ok_or_else(|| format!("no socket address resolved for {host_port}"))?;
+    let mut stream = TcpStream::connect_timeout(&target_sa, Duration::from_secs(10))
+        .map_err(|e| format!("connect {host_port} for {path} failed: {e}"))?;
+    let total_deadline = Duration::from_secs(15);
+    let _ = stream.set_read_timeout(Some(total_deadline));
+    let _ = stream.set_write_timeout(Some(total_deadline));
+    let req = match body_opt {
+        Some(body) => format!(
+            "{method} {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        ),
+        None => format!(
+            "{method} {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n"
+        ),
+    };
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("write {path} failed: {e}"))?;
+    const MAX_RESP_BYTES: usize = 16 * 1024 * 1024;
+    let deadline = Instant::now() + total_deadline;
+    let mut raw = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    loop {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(format!("read {path} response wall-clock deadline exceeded"));
+        };
+        if remaining.is_zero() {
+            return Err(format!("read {path} response wall-clock deadline exceeded"));
+        }
+        let _ = stream.set_read_timeout(Some(remaining));
+        let n = stream
+            .read(&mut chunk)
+            .map_err(|e| format!("read {path} response failed: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        if raw.len().saturating_add(n) > MAX_RESP_BYTES {
+            return Err(format!(
+                "read {path} response exceeded maximum size ({MAX_RESP_BYTES} bytes)"
+            ));
+        }
+        raw.extend_from_slice(&chunk[..n]);
+    }
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let Some((head, resp_body)) = text.split_once("\r\n\r\n") else {
+        return Err(format!("malformed HTTP response from {path}"));
+    };
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(0);
+    Ok((status, resp_body.to_string()))
+}
+
+/// Pure zero-dependency FIPS 180-4 SHA-256 digest used by `vernam-rs genesis verify <path>`.
+fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = Vec::with_capacity(((data.len() + 9 + 63) / 64) * 64);
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for block in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+/// Extract an unquoted top-level `u128` JSON integer for `key` (supports `prime_p` as integer).
+fn parse_json_u128_raw(json: &str, key: &str) -> Option<u128> {
+    let needle = format!("\"{key}\"");
+    let pos = json.find(&needle)?;
+    let after_key = json[pos + needle.len()..].trim_start();
+    let after_colon = after_key.strip_prefix(':')?.trim_start();
+    let bytes = after_colon.as_bytes();
+    if bytes.is_empty() || !bytes[0].is_ascii_digit() {
+        return None;
+    }
+    let mut end = 0;
+    while end < bytes.len() && bytes[end].is_ascii_digit() {
+        end += 1;
+    }
+    if end < bytes.len()
+        && !matches!(
+            bytes[end],
+            b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n'
+        )
+    {
+        return None;
+    }
+    after_colon[..end].parse::<u128>().ok()
+}
+
+/// Verify a canonical Vernam genesis JSON file (bounded <= 1 MiB read) and return
+/// `(chain_id, sha256_hex)`.
+fn verify_genesis_file(path: &Path) -> Result<(u64, String), String> {
+    use std::io::Read;
+    const MAX_GENESIS_BYTES: u64 = 1_048_576;
+    let file = fs::File::open(path)
+        .map_err(|e| format!("failed to open genesis file '{}': {e}", path.display()))?;
+    let mut raw = Vec::new();
+    file.take(MAX_GENESIS_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("failed to read genesis file '{}': {e}", path.display()))?;
+    if raw.len() as u64 > MAX_GENESIS_BYTES {
+        return Err(format!(
+            "genesis file '{}' exceeds maximum bounded size ({MAX_GENESIS_BYTES} bytes)",
+            path.display()
+        ));
+    }
+    let text = std::str::from_utf8(&raw)
+        .map_err(|_| format!("genesis file '{}' is not valid UTF-8", path.display()))?;
+
+    let chain_id = parse_json_u64(text, "chain_id")
+        .filter(|&id| id > 0)
+        .ok_or_else(|| "genesis JSON missing valid positive integer 'chain_id'".to_string())?;
+    let address_hrp = parse_json_str(text, "address_hrp")
+        .ok_or_else(|| "genesis JSON missing string 'address_hrp'".to_string())?;
+    if address_hrp != "vrnm" && address_hrp != "tvrnm" {
+        return Err(format!(
+            "genesis JSON invalid 'address_hrp'='{address_hrp}' (expected 'vrnm' or 'tvrnm')"
+        ));
+    }
+    const EXPECTED_PRIME_P: u128 = vernam_rs::field::PRIME_P;
+    let prime_ok = if let Some(p_str) = parse_json_str(text, "prime_p") {
+        let norm = p_str.trim().to_ascii_lowercase().replace([' ', '_'], "");
+        norm == EXPECTED_PRIME_P.to_string()
+            || norm == "2^127-1"
+            || norm == "0x7fffffffffffffffffffffffffffffff"
+            || norm.parse::<u128>().ok() == Some(EXPECTED_PRIME_P)
+    } else {
+        parse_json_u128_raw(text, "prime_p") == Some(EXPECTED_PRIME_P)
+    };
+    if !prime_ok {
+        return Err(format!(
+            "genesis JSON missing or invalid 'prime_p' (expected Mersenne prime 2^127-1 = {EXPECTED_PRIME_P})"
+        ));
+    }
+    let max_supply_vern = parse_json_u64(text, "max_supply_vern")
+        .ok_or_else(|| "genesis JSON missing integer 'max_supply_vern'".to_string())?;
+    if max_supply_vern != MAX_SUPPLY {
+        return Err(format!(
+            "genesis JSON 'max_supply_vern'={max_supply_vern} does not match canonical MAX_SUPPLY ({MAX_SUPPLY})"
+        ));
+    }
+    let tail_emission_vern = parse_json_u64(text, "tail_emission_vern")
+        .ok_or_else(|| "genesis JSON missing integer 'tail_emission_vern'".to_string())?;
+    if tail_emission_vern != TAIL_EMISSION_FLOOR {
+        return Err(format!(
+            "genesis JSON 'tail_emission_vern'={tail_emission_vern} does not match canonical TAIL_EMISSION_FLOOR ({TAIL_EMISSION_FLOOR})"
+        ));
+    }
+    let fee_burn_bps = parse_json_u64(text, "fee_burn_bps")
+        .ok_or_else(|| "genesis JSON missing integer 'fee_burn_bps'".to_string())?;
+    let expected_burn_bps = vernam_rs::vernam_primitives::supply::DEFAULT_FEE_BURN_BPS as u64;
+    if fee_burn_bps != expected_burn_bps {
+        return Err(format!(
+            "genesis JSON 'fee_burn_bps'={fee_burn_bps} does not match canonical {expected_burn_bps} bps (20%)"
+        ));
+    }
+    let min_validators = parse_json_u64(text, "min_validators")
+        .ok_or_else(|| "genesis JSON missing integer 'min_validators'".to_string())?;
+    if min_validators < 4 {
+        return Err(format!(
+            "genesis JSON 'min_validators'={min_validators} must be >= 4 (N=3f+1 BFT minimum)"
+        ));
+    }
+    let digest = sha256_bytes(&raw);
+    Ok((chain_id, hex_encode_bytes(&digest)))
+}
+
+fn cmd_genesis(args: &[String]) -> Result<(), String> {
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("");
+    match sub {
+        "verify" => {
+            let path_str = get_flag(&args[1..], "--file")
+                .or_else(|| {
+                    args.get(1)
+                        .filter(|s| !s.starts_with('-'))
+                        .cloned()
+                })
+                .ok_or_else(|| "usage: vernam-rs genesis verify <path>".to_string())?;
+            let (chain_id, sha256_hex) = verify_genesis_file(Path::new(&path_str))?;
+            println!("PASS | chain_id={chain_id} | sha256={sha256_hex}");
+            Ok(())
+        }
+        _ => Err("usage: vernam-rs genesis verify <path>".to_string()),
+    }
 }
 
 fn get_all_flags(args: &[String], flag: &str) -> Vec<String> {
@@ -2672,6 +2976,13 @@ fn format_pop_submit_json(
     digests_json.push(']');
 
     let prov_label = format!("{provenance:?}");
+    let prov_canonical: Option<&'static str> = match provenance {
+        PopTransportProvenance::Tier1EtsiQkd => Some("tier1_etsi_qkd"),
+        PopTransportProvenance::Tier2MultiPath => Some("tier2_multi_path"),
+        PopTransportProvenance::Tier3Bsm => Some("tier3_bsm"),
+        PopTransportProvenance::Tier4CourierVault => Some("tier4_courier_vault"),
+        PopTransportProvenance::SimulatedDevnet => None,
+    };
     let mut extra = match payout_addr_opt {
         Some(addr) => {
             format!(
@@ -2682,6 +2993,9 @@ fn format_pop_submit_json(
             ",\"difficulty_nonce\":{difficulty_nonce},\"transport_provenance\":\"{prov_label}\""
         ),
     };
+    if let Some(p_str) = prov_canonical {
+        extra.push_str(&format!(",\"provenance\":\"{p_str}\""));
+    }
     if let Some(hex) = validator_sig_hex {
         extra.push_str(&format!(",\"validator_sig_hex\":\"{hex}\""));
     }
@@ -2705,6 +3019,9 @@ fn format_pop_submit_json(
             "\"challenged_slots_tag\":\"{}\",",
             "\"qber_bits\":{},",
             "\"sifted_bits\":{},",
+            "\"signal_yield_bits\":{},",
+            "\"decoy_yield_bits\":{},",
+            "\"vacuum_yield_bits\":{},",
             "\"decoy_ratio_bits\":{},",
             "\"y1_bits\":{},",
             "\"counterparty_id\":{},",
@@ -2731,6 +3048,9 @@ fn format_pop_submit_json(
         hex_encode_bytes(&proof.challenged_slots_tag),
         proof.qkd_telemetry.qber.to_bits(),
         proof.qkd_telemetry.sifted_bits,
+        proof.qkd_telemetry.signal_yield.to_bits(),
+        proof.qkd_telemetry.decoy_yield.to_bits(),
+        proof.qkd_telemetry.vacuum_yield.to_bits(),
         proof.qkd_telemetry.decoy_yield_ratio.to_bits(),
         proof.qkd_telemetry.single_photon_yield_lower_bound.to_bits(),
         receipt.counterparty_id,
@@ -2740,6 +3060,60 @@ fn format_pop_submit_json(
         proof.blocks_finalized,
         proof.pss_refreshes_completed,
         extra,
+    )
+}
+
+/// Grind a valid permissionless public mining SHA3-256 PoW nonce across `cores` OS threads.
+/// Returns `(winning_nonce, total_hashes_tried, grind_secs)`.
+fn grind_public_mine_multithreaded(
+    challenge: &[u8; 32],
+    payout_addr: &str,
+    difficulty: u64,
+    cores: usize,
+) -> (u64, u64, f64) {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    let t0 = Instant::now();
+    let workers = cores.max(1);
+    let found = AtomicBool::new(false);
+    let winner = AtomicU64::new(0);
+    let total_hashes = AtomicU64::new(0);
+
+    std::thread::scope(|s| {
+        for tid in 0..workers {
+            let found_ref = &found;
+            let winner_ref = &winner;
+            let hashes_ref = &total_hashes;
+            s.spawn(move || {
+                let mut nonce = tid as u64;
+                let step = workers as u64;
+                let mut local_count = 0u64;
+                while !found_ref.load(Ordering::Relaxed) {
+                    local_count += 1;
+                    let digest = compute_public_mining_pow_digest(challenge, payout_addr, nonce);
+                    if NetworkDifficultyController::meets_target(&digest, difficulty) {
+                        if !found_ref.swap(true, Ordering::AcqRel) {
+                            winner_ref.store(nonce, Ordering::Release);
+                        }
+                        break;
+                    }
+                    nonce = nonce.wrapping_add(step);
+                    if (local_count & 0x3FF) == 0 {
+                        hashes_ref.fetch_add(1024, Ordering::Relaxed);
+                        local_count = 0;
+                    }
+                }
+                if local_count > 0 {
+                    hashes_ref.fetch_add(local_count, Ordering::Relaxed);
+                }
+            });
+        }
+    });
+
+    (
+        winner.load(Ordering::Acquire),
+        total_hashes.load(Ordering::Relaxed).max(1),
+        t0.elapsed().as_secs_f64().max(1e-6),
     )
 }
 
@@ -3849,6 +4223,13 @@ fn submit_remote_pop_round(
             .iter()
             .map(|(_, s)| s.clone())
             .collect();
+        let provenance_tag: Option<u8> = match provenance {
+            PopTransportProvenance::Tier1EtsiQkd => Some(1),
+            PopTransportProvenance::Tier2MultiPath => Some(2),
+            PopTransportProvenance::Tier3Bsm => Some(3),
+            PopTransportProvenance::Tier4CourierVault => Some(4),
+            PopTransportProvenance::SimulatedDevnet => None,
+        };
         let submit_msg = vernam_rs::wire_json::pop_http_submit_sign_bytes(
             proof.validator_id,
             proof.epoch,
@@ -3866,6 +4247,9 @@ fn submit_remote_pop_round(
             &proof.challenged_slots_tag,
             proof.qkd_telemetry.qber.to_bits(),
             proof.qkd_telemetry.sifted_bits as u64,
+            proof.qkd_telemetry.signal_yield.to_bits(),
+            proof.qkd_telemetry.decoy_yield.to_bits(),
+            proof.qkd_telemetry.vacuum_yield.to_bits(),
             proof.qkd_telemetry.decoy_yield_ratio.to_bits(),
             proof.qkd_telemetry.single_photon_yield_lower_bound.to_bits(),
             peer_receipt.counterparty_id,
@@ -3876,6 +4260,7 @@ fn submit_remote_pop_round(
             proof.pss_refreshes_completed,
             payout_bind,
             Some(nonce),
+            provenance_tag,
         );
         let sig = signer.sign_message_crash_safe(&submit_msg)?;
         Some(hex_encode_bytes(&sig.ots_sig_bytes))
@@ -3907,6 +4292,109 @@ fn submit_remote_pop_round(
     })
 }
 
+/// Run Permissionless Public LWMA-1 SHA3-256 CPU Mining (`GET /mine/work` -> multi-core grind ->
+/// `POST /mine/submit`). Works against both local devnet and `--hardened` public VPS nodes with
+/// ZERO validator keystore and ZERO `--dev-simulate` required!
+fn run_public_cpu_miner(
+    node_url: &str,
+    payout_addr: &str,
+    cores: usize,
+    rounds: usize,
+    interval_secs: u64,
+) -> Result<(), String> {
+    const MAX_CLIENT_PUBLIC_DIFF: u64 = 10_000_000;
+    println!("========================================================================");
+    println!("  VERNAM (VRNM) v6.2 PERMISSIONLESS PUBLIC LWMA-1 SHA3-256 CPU MINER");
+    println!("  Target Node  : {node_url} (GET /mine/work -> POST /mine/submit)");
+    println!("  Payout Addr  : {payout_addr} (Bech32m verified)");
+    println!("  Worker Cores : {cores} | Mode: Permissionless CPU (no keystore required)");
+    println!("========================================================================");
+
+    let mut accepted: usize = 0;
+    loop {
+        let (work_status, work_body) = match http_request_with_status("GET", node_url, "/mine/work", None) {
+            Ok(v) => v,
+            Err(e) => {
+                println!("[Work Fetch Error] {e}; retrying in 2s...");
+                std::thread::sleep(Duration::from_secs(interval_secs.max(2)));
+                continue;
+            }
+        };
+        if work_status != 200 {
+            println!("[Work Fetch HTTP {work_status}] {work_body}; retrying in 2s...");
+            std::thread::sleep(Duration::from_secs(interval_secs.max(2)));
+            continue;
+        }
+        if work_body.contains("\"mining_enabled\":false") {
+            println!("[Mining Paused] node reported mining_enabled=false (safety freeze); retrying in 5s...");
+            std::thread::sleep(Duration::from_secs(interval_secs.max(5)));
+            continue;
+        }
+        let Some(height) = parse_json_u64(&work_body, "height") else {
+            println!("[Work Parse Error] missing 'height' in /mine/work response; retrying...");
+            std::thread::sleep(Duration::from_secs(2));
+            continue;
+        };
+        let Some(chal_hex) = parse_json_str(&work_body, "challenge_hex") else {
+            println!("[Work Parse Error] missing 'challenge_hex' in /mine/work response; retrying...");
+            std::thread::sleep(Duration::from_secs(2));
+            continue;
+        };
+        let Some(challenge) = parse_hex_32(&chal_hex) else {
+            println!("[Work Parse Error] invalid 64-hex 'challenge_hex'; retrying...");
+            std::thread::sleep(Duration::from_secs(2));
+            continue;
+        };
+        let network_difficulty = parse_json_u64(&work_body, "network_difficulty").unwrap_or(16);
+        if network_difficulty == 0 || network_difficulty > MAX_CLIENT_PUBLIC_DIFF {
+            return Err(format!(
+                "untrusted node returned out-of-range network_difficulty={network_difficulty} (allowed 1..={MAX_CLIENT_PUBLIC_DIFF})"
+            ));
+        }
+
+        let (nonce, hashes_tried, secs) =
+            grind_public_mine_multithreaded(&challenge, payout_addr, network_difficulty, cores);
+        let hashrate_hps = hashes_tried as f64 / secs;
+
+        let submit_body = format!(
+            "{{\"height\":{height},\"challenge_hex\":\"{chal_hex}\",\"payout_address\":\"{payout_addr}\",\"nonce\":{nonce}}}"
+        );
+        match http_request_with_status("POST", node_url, "/mine/submit", Some(&submit_body)) {
+            Ok((200, resp_body)) => {
+                accepted += 1;
+                let payout_vern = parse_json_u64(&resp_body, "payout_vern").unwrap_or(0);
+                let next_diff =
+                    parse_json_u64(&resp_body, "next_difficulty").unwrap_or(network_difficulty);
+                let vrnm_paid = payout_vern as f64 / VERN_PER_VRNM as f64;
+                println!(
+                    "[Block #{height}] Paid {vrnm_paid:.8} VRNM (diff={network_difficulty}, {hashrate_hps:.0} H/s, hashes={hashes_tried}, next_diff={next_diff}) -> {payout_addr}"
+                );
+                if rounds > 0 && accepted >= rounds {
+                    break;
+                }
+                if interval_secs > 0 {
+                    std::thread::sleep(Duration::from_secs(interval_secs));
+                }
+            }
+            Ok((409, _)) => {
+                println!(
+                    "[Stale Tip] height #{height} already mined ({hashrate_hps:.0} H/s); resyncing immediately..."
+                );
+                continue;
+            }
+            Ok((code, resp_body)) => {
+                println!("[Submit HTTP {code}] {resp_body}; retrying in 2s...");
+                std::thread::sleep(Duration::from_secs(interval_secs.max(2)));
+            }
+            Err(e) => {
+                println!("[Submit Error] {e}; retrying in 2s...");
+                std::thread::sleep(Duration::from_secs(interval_secs.max(2)));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn cmd_miner(args: &[String]) -> Result<(), String> {
     let validator_id: u64 = match get_flag(args, "--id") {
         Some(s) => s.parse::<u64>().map_err(|_| "invalid --id <u64>")?,
@@ -3931,16 +4419,19 @@ fn cmd_miner(args: &[String]) -> Result<(), String> {
         Some(s) => s.parse::<usize>().map_err(|_| "invalid --rounds <usize>")?,
         None => 0, // 0 = run forever until Ctrl+C
     };
-    let interval_secs: u64 = match get_flag(args, "--interval") {
-        Some(s) => s.parse::<u64>().map_err(|_| "invalid --interval <u64>")?,
-        None => 15,
+    let explicit_interval: Option<u64> = match get_flag(args, "--interval") {
+        Some(s) => Some(s.parse::<u64>().map_err(|_| "invalid --interval <u64>")?),
+        None => None,
     };
     let payout_address: Option<String> = match get_flag(args, "--payout") {
         Some(raw) => {
             let trimmed = raw.trim().to_string();
-            let (payout_net, _) = VernamAddress::from_bech32m(&trimmed).map_err(|e| {
+            let (payout_net, payout_raw) = VernamAddress::from_bech32m(&trimmed).map_err(|e| {
                 format!("invalid --payout Bech32m address '{trimmed}' (expected vrnm1... or tvrnm1...): {e}")
             })?;
+            if payout_raw.as_bytes().iter().all(|&b| b == 0) {
+                return Err("zero --payout address is forbidden".to_string());
+            }
             // L-25: Enforce Bech32m network HRP on mainnet builds (reject tvrnm1...!).
             #[cfg(feature = "mainnet")]
             if payout_net != Network::Mainnet {
@@ -3953,6 +4444,27 @@ fn cmd_miner(args: &[String]) -> Result<(), String> {
         }
         None => None,
     };
+    let node_url = resolve_node_url(args, None);
+
+    // v6.2: Default to Permissionless Public LWMA-1 SHA3-256 CPU Mining whenever
+    // `--validator-keystore` (and `VRNM_VALIDATOR_KEY_SEED`) are NOT supplied!
+    let validator_mode = get_flag(args, "--validator-keystore").is_some()
+        || env::var("VRNM_VALIDATOR_KEY_SEED").is_ok_and(|s| !s.trim().is_empty());
+    if !validator_mode {
+        let payout = payout_address.ok_or_else(|| {
+            "permissionless public mining requires --payout <vrnm1...|tvrnm1...> (generate one with `vernam-rs wallet keygen`, or pass --validator-keystore <path> for validator PoP mode)"
+                .to_string()
+        })?;
+        return run_public_cpu_miner(
+            &node_url,
+            &payout,
+            cores,
+            rounds,
+            explicit_interval.unwrap_or(0),
+        );
+    }
+
+    let interval_secs = explicit_interval.unwrap_or(15);
     let transport = resolve_pop_miner_transport(args)?;
     // L-24: Fail fast before entering infinite `--rounds 0` loop when ETSI QKD 014 hardware
     // attestation adapter is not enabled (never loop forever or deplete hardware KME pools!).
@@ -3961,13 +4473,12 @@ fn cmd_miner(args: &[String]) -> Result<(), String> {
             "L-24: ETSI GS QKD 014 hardware key-attestation adapter is not yet enabled for KME '{kme_url}' (peer={peer_id}); aborting before entering miner loop"
         ));
     }
-    let node_url = resolve_node_url(args, None);
     let cosign_url = get_flag(args, "--counterparty-url").unwrap_or_else(|| node_url.clone());
     let mut validator_signer = load_miner_validator_key(args, validator_id)?;
     let rpc = WalletRpcClient::new(&node_url).map_err(|e| format!("rpc: {e}"))?;
 
     println!("========================================================================");
-    println!("  VERNAM (VRNM) v4.3 INTERACTIVE PROOF-OF-PAD (PoP) ENTROPY MINER");
+    println!("  VERNAM (VRNM) v6.2 INTERACTIVE PROOF-OF-PAD (PoP) VALIDATOR MINER");
     println!("  Validator ID : V{validator_id} | Worker Cores : {cores}");
     println!("  Target Node  : {node_url} (POST /pop/commit -> /pop/cosign -> /pop/submit)");
     match &transport {
@@ -4405,10 +4916,10 @@ fn cmd_testnet(args: &[String]) -> Result<(), String> {
         .map_err(|e| format!("local_addr error: {e}"))?;
     println!("========================================================================");
     println!(
-        "  VERNAM (VRNM) v6.1 LIVE TESTNET NODE RUNNING{}",
+        "  VERNAM (VRNM) v6.2 LIVE TESTNET NODE RUNNING{}",
         if hardened { " [HARDENED]" } else { "" }
     );
-    println!("  Web Explorer & Faucet : http://{addr}/");
+    println!("  Web Explorer & Mining : http://{addr}/");
     println!(
         "  Validator Keys        : {} loaded ({})",
         validator_keys.len(),
@@ -4425,11 +4936,12 @@ fn cmd_testnet(args: &[String]) -> Result<(), String> {
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "(in-memory - pass --data-dir or VRNM_DATA_DIR to persist)".to_string())
     );
-    println!("  Health Check          : http://{addr}/health");
+    println!("  Public Mining Work    : http://{addr}/mine/work");
+    println!("  Health / Ready / Prom : http://{addr}/healthz | /ready | /metrics");
     println!("  JSON Telemetry        : http://{addr}/status");
     println!("  Validators            : 4 (V0..V3, N=3f+1, quorum=3, 100% pure OTP)");
     println!("========================================================================");
-    server.serve_forever();
+    server.start();
     Ok(())
 }
 
@@ -6061,7 +6573,7 @@ fn cmd_demo() {
     println!("Tip: Run `vernam-bench hyper` for full multi-track benchmarks, or `vernam-kit help` for sovereign assets/subnets/x402/VM.");
 }
 
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(feature = "hyperscale", not(feature = "mainnet")))]
 fn demo_das_merkle_root(leaves: &[[u8; 32]]) -> [u8; 32] {
     use vernam_rs::hyperscale_das::hash_das_node;
     let mut cur = leaves.to_vec();
@@ -6075,7 +6587,7 @@ fn demo_das_merkle_root(leaves: &[[u8; 32]]) -> [u8; 32] {
     cur[0]
 }
 
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(feature = "hyperscale", not(feature = "mainnet")))]
 fn demo_das_merkle_path<const D: usize>(leaves: &[[u8; 32]], mut idx: usize) -> [[u8; 32]; D] {
     use vernam_rs::hyperscale_das::hash_das_node;
     let mut cur = leaves.to_vec();
@@ -6092,7 +6604,7 @@ fn demo_das_merkle_path<const D: usize>(leaves: &[[u8; 32]], mut idx: usize) -> 
     path
 }
 
-#[cfg(not(feature = "mainnet"))]
+#[cfg(all(feature = "hyperscale", not(feature = "mainnet")))]
 fn cmd_hyperscale_demo() -> Result<(), String> {
     use vernam_rs::hyperscale_beacon::{
         BEACON_BFT_QUORUM, BEACON_SUBCOMMITTEES_K, BEACON_SUBCOMMITTEE_SIZE, BEACON_THRESHOLD_T,
@@ -6784,6 +7296,7 @@ fn main() {
         "miner" => cmd_miner(rest),
         "install-gui" => cmd_install_gui(rest),
         "hw-entropy" => cmd_hw_entropy(),
+        "genesis" => cmd_genesis(rest),
         "wallet" => cmd_wallet(rest),
         "asset" | "subnet" | "vm-bench" | "x402-demo" | "trillion-bench" => {
             println!(
@@ -6791,10 +7304,10 @@ fn main() {
             );
             Ok(())
         }
-        #[cfg(not(feature = "mainnet"))]
+        #[cfg(all(feature = "hyperscale", not(feature = "mainnet")))]
         "hyperscale-demo" => cmd_hyperscale_demo(),
-        #[cfg(feature = "mainnet")]
-        "hyperscale-demo" => Err("H-17: `hyperscale-demo` is disabled in mainnet builds".to_string()),
+        #[cfg(not(all(feature = "hyperscale", not(feature = "mainnet"))))]
+        "hyperscale-demo" => Err("H-17: `hyperscale-demo` is disabled in mainnet builds (requires feature `hyperscale` without `mainnet`)".to_string()),
         "help" | "-h" | "--help" => {
             print_help();
             Ok(())
@@ -7589,6 +8102,60 @@ mod cli_tests {
             "MED-5: concurrent resolve_prepare_tx_min_uss_slot while lock is held must fail"
         );
         persist_prepare_tx_uss_floor(uss_lock, uss1).unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_v62_sha256_genesis_verify_and_public_miner_grind() {
+        // 1. FIPS 180-4 SHA-256 reference vectors ("abc" and empty input).
+        assert_eq!(
+            hex_encode_bytes(&sha256_bytes(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            hex_encode_bytes(&sha256_bytes(b"")),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+
+        // 2. `genesis verify` validates canonical genesis JSON and rejects bad parameters.
+        let dir = env::temp_dir().join(format!(
+            "vernam_v62_genesis_verify_{}_{}",
+            process::id(),
+            random_field_elem() as u64
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let valid_path = dir.join("genesis.json");
+        let valid_json = format!(
+            "{{\n  \"chain_id\": 1,\n  \"address_hrp\": \"vrnm\",\n  \"prime_p\": \"170141183460469231731687303715884105727\",\n  \"max_supply_vern\": {},\n  \"tail_emission_vern\": {},\n  \"fee_burn_bps\": 2000,\n  \"min_validators\": 4\n}}\n",
+            MAX_SUPPLY, TAIL_EMISSION_FLOOR
+        );
+        fs::write(&valid_path, valid_json.as_bytes()).unwrap();
+        let (cid, digest_hex) = verify_genesis_file(&valid_path).expect("valid genesis must pass");
+        assert_eq!(cid, 1);
+        assert_eq!(digest_hex, hex_encode_bytes(&sha256_bytes(valid_json.as_bytes())));
+
+        // Bad min_validators (< 4) and bad prime_p must fail closed!
+        let bad_path = dir.join("genesis_bad.json");
+        fs::write(
+            &bad_path,
+            valid_json.replace("\"min_validators\": 4", "\"min_validators\": 3"),
+        )
+        .unwrap();
+        assert!(verify_genesis_file(&bad_path).is_err());
+
+        fs::write(&bad_path, valid_json.replace("170141183460469231731687303715884105727", "12345"))
+            .unwrap();
+        assert!(verify_genesis_file(&bad_path).is_err());
+
+        // 3. Multi-core public miner PoW grinder finds a valid SHA3-256 solution.
+        let chal = [0xABu8; 32];
+        let payout = VernamAddress::from_bytes([0x33u8; 32]).to_bech32m(Network::Testnet);
+        let (nonce, hashes, _secs) = grind_public_mine_multithreaded(&chal, &payout, 16, 2);
+        assert!(hashes >= 1);
+        let digest = compute_public_mining_pow_digest(&chal, &payout, nonce);
+        assert!(NetworkDifficultyController::meets_target(&digest, 16));
 
         let _ = fs::remove_dir_all(&dir);
     }

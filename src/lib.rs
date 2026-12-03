@@ -1,4 +1,4 @@
-//! Vernam (VRNM) v6.1: Zero-dependency AVX-512IFMA sharded OTP ledger core,
+//! Vernam (VRNM) v6.2: Zero-dependency AVX-512IFMA sharded OTP ledger core,
 //! dishonest-majority SPDZ IT-MPC, offline OTS/USS session wallet, Glass-Break accountable-safety
 //! DAG, 2D-RS-DAS hyperscale DA, and Adaptive AGI Runtime.
 //!
@@ -17,6 +17,7 @@ pub use vernam_primitives;
 #[cfg(feature = "simd")]
 pub use vernam_simd;
 
+#[cfg(not(feature = "mainnet"))]
 pub mod adaptive_tuner;
 pub mod address;
 pub mod agent_capability;
@@ -32,13 +33,19 @@ pub mod dynamic_quorum;
 pub mod entropy_beacon;
 pub mod entropy_harvester;
 pub mod epoch_ratchet;
+#[cfg(not(feature = "mainnet"))]
 pub mod explorer_ui;
+#[cfg(feature = "mainnet")]
+pub(crate) mod explorer_ui;
 pub mod field;
+#[cfg(not(feature = "mainnet"))]
 pub mod geo_triangulation;
 pub mod glass_break;
 pub mod hw_entropy;
 pub mod hyper_engine;
+#[cfg(feature = "hyperscale")]
 pub mod hyperscale_beacon;
+#[cfg(feature = "hyperscale")]
 pub mod hyperscale_das;
 pub mod it_stream_channel;
 pub mod keccak;
@@ -76,10 +83,11 @@ pub(crate) mod testnet_server;
 /// `/faucet`, or devnet genesis validator keys (`H-13`).
 pub mod wire_json {
     pub use crate::testnet_server::{
-        format_validator_pubkeys_json, is_devnet_genesis_validator_pubkey,
-        load_checkpoints_file, load_validator_pubkeys_file, parse_hex_16, parse_hex_32,
-        parse_hex_u128, parse_json_str, parse_json_u64, parse_json_u64_array,
-        pop_http_commit_sign_bytes, pop_http_submit_sign_bytes,
+        compute_public_mining_challenge, compute_public_mining_pow_digest,
+        format_validator_pubkeys_json, is_devnet_genesis_validator_pubkey, load_checkpoints_file,
+        load_validator_pubkeys_file, parse_hex_16, parse_hex_32, parse_hex_u128, parse_json_str,
+        parse_json_u64, parse_json_u64_array, pop_http_commit_sign_bytes,
+        pop_http_submit_sign_bytes,
     };
 }
 pub mod tokenomics;

@@ -1,23 +1,31 @@
-//! Vernam (`VRNM`) v2.2.0 Authenticated, Self-Contained Dark-Mode Web Explorer & Testnet Dashboard.
+//! Vernam (`VRNM`) v6.2.0 Authenticated, Self-Contained Dark-Mode Web Explorer & Testnet Dashboard.
 //!
 //! Zero external crates and zero external CDN script/stylesheet dependencies so the
 //! explorer renders instantaneously even on offline, LAN, or air-gapped deployments.
 //!
 //! Exports [`VERNAM_EXPLORER_HTML`] for serving at `GET /`.
 
-/// Complete self-contained HTML5 + CSS + vanilla JS dashboard for Vernam (`VRNM`) Testnet v2.2.0.
+/// Minimal static status landing page compiled into lean `--features mainnet` binaries
+/// so the full testnet explorer dashboard HTML is excluded from mainnet nodes.
+#[cfg(feature = "mainnet")]
+pub const VERNAM_EXPLORER_HTML: &str =
+    "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"UTF-8\"><title>Vernam (VRNM) v6.2 Mainnet Node</title></head><body><h1>Vernam (VRNM) v6.2 Mainnet Node</h1><p>API endpoints: /health, /status, /p2p/peers</p></body></html>";
+
+/// Complete self-contained HTML5 + CSS + vanilla JS dashboard for Vernam (`VRNM`) Testnet v6.2.0.
 ///
-/// Consumes the hardened `v2.2.0` HTTP/1.1 JSON endpoints:
-/// - `GET /status` — BFT block height, Express/Shielded txs, PSS epoch, QKD QBER, tokenomics & events
-/// - `GET /p2p/peers` — Decentralized P2P gossip peer mesh (with graceful fallback to local `V0..V3`)
-/// - `POST /account/register` — Registers one-time `(pad_id, r, s)` Carter-Wegman auth keys in session
-/// - `POST /faucet` — Express BFT + Shielded Shamir faucet drip
-/// - `POST /tx/express` — CW-MAC authenticated (`AUTH_DOMAIN_EXPRESS = 1`) 2-Phase OTP + BFT transfer
-/// - `POST /tx/shielded` — CW-MAC authenticated (`AUTH_DOMAIN_SHIELDED = 2`) Blinded IT-MPC transfer
-/// - `GET /balance/<id>` — Public Express balance only (shielded balance & raw Shamir shares REDACTED)
-/// - `POST /balance/private` — CW-MAC authenticated (`AUTH_DOMAIN_BALANCE = 3`) owner shielded balance
-/// - `POST /pop/commit` & `POST /pop/submit` — Interactive challenge-response Proof-of-Pad endpoints
-///   for external `vrnm miner` clients (server-side self-mining `/pop/mine` is disabled in `v2.2.0`)
+/// Consumes the hardened `v6.2.0` HTTP/1.1 JSON endpoints:
+/// - `GET /status` : BFT block height, Express/Shielded txs, PSS epoch, QKD QBER, tokenomics & events
+/// - `GET /mine/work` & `POST /mine/submit` : Permissionless LWMA-1 SHA3-256 CPU mining
+/// - `GET /p2p/peers` : Decentralized P2P gossip peer mesh (with graceful fallback to local `V0..V3`)
+/// - `POST /account/register` : Registers one-time `(pad_id, r, s)` Carter-Wegman auth keys in session
+/// - `POST /faucet` : Express BFT + Shielded Shamir faucet drip
+/// - `POST /tx/express` : CW-MAC authenticated (`AUTH_DOMAIN_EXPRESS = 1`) 2-Phase OTP + BFT transfer
+/// - `POST /tx/shielded` : CW-MAC authenticated (`AUTH_DOMAIN_SHIELDED = 2`) Blinded IT-MPC transfer
+/// - `GET /balance/<id>` : Public Express balance only (shielded balance & raw Shamir shares REDACTED)
+/// - `POST /balance/private` : CW-MAC authenticated (`AUTH_DOMAIN_BALANCE = 3`) owner shielded balance
+/// - `POST /pop/commit` & `POST /pop/submit` : Interactive challenge-response Proof-of-Pad endpoints
+///   for external `vrnm miner` clients (server-side self-mining `/pop/mine` is disabled)
+#[cfg(not(feature = "mainnet"))]
 pub const VERNAM_EXPLORER_HTML: &str = r##"<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -821,10 +829,10 @@ pub const VERNAM_EXPLORER_HTML: &str = r##"<!DOCTYPE html>
       <div class="logo" aria-label="Vernam VRNM"><svg viewBox="0 0 512 512" width="50" height="50" role="img" aria-label="Vernam Coin Seal"><circle cx="256" cy="256" r="248" fill="#000000"/><path d="M 126 136 L 182 136 L 256 318 L 330 136 L 386 136 L 282 392 L 230 392 Z" fill="#FFFFFF"/><rect x="116" y="196" width="280" height="28" fill="#FFFFFF"/><rect x="142" y="254" width="228" height="28" fill="#FFFFFF"/></svg></div>
       <div>
         <div class="brand-title">
-          <h1>Vernam (VRNM) Testnet v2.2</h1>
-          <span class="version-tag">v2.2.0 HARDENED &bull; CW-MAC AUTH &bull; OTP + IT-MPC + QKD</span>
+          <h1>Vernam (VRNM) Testnet v6.2</h1>
+          <span class="version-tag">v6.2.0 HARDENED &bull; LWMA-1 PUBLIC MINING &bull; OTP + IT-MPC + QKD</span>
         </div>
-        <p class="brand-sub">Information-Theoretically Secure Ledger &bull; Carter-Wegman BFT &bull; Sharded Shamir Privacy &bull; Interactive PoP Mesh</p>
+        <p class="brand-sub">Information-Theoretically Secure Ledger &bull; Carter-Wegman BFT &bull; Sharded Shamir Privacy &bull; Permissionless CPU Mining + PoP Mesh</p>
       </div>
     </div>
     <div class="banner-pills">
@@ -835,7 +843,7 @@ pub const VERNAM_EXPLORER_HTML: &str = r##"<!DOCTYPE html>
 
   <!-- Security Posture Bar -->
   <section class="posture-bar" aria-label="Security Posture">
-    <span class="posture-title">v2.2.0 Security Posture</span>
+    <span class="posture-title">v6.2.0 Security Posture</span>
     <span class="posture-pill"><span class="posture-dot"></span>Zero External Crates</span>
     <span class="posture-pill"><span class="posture-dot"></span>Owner CW-MAC Auth</span>
     <span class="posture-pill"><span class="posture-dot"></span>Information-Theoretic Privacy</span>
@@ -847,6 +855,7 @@ pub const VERNAM_EXPLORER_HTML: &str = r##"<!DOCTYPE html>
     <span class="posture-pill"><span class="posture-dot"></span>Finality Lock</span>
     <span class="posture-pill"><span class="posture-dot"></span>99.9% Equivocation Guard</span>
     <span class="posture-pill"><span class="posture-dot"></span>Offline OTS / P=NP USS</span>
+    <span class="posture-pill"><span class="posture-dot"></span>LWMA-1 SHA3-256 Public Mining</span>
   </section>
 
   <!-- Honest Research Testnet Notice -->
@@ -953,45 +962,59 @@ pub const VERNAM_EXPLORER_HTML: &str = r##"<!DOCTYPE html>
     <div class="card">
       <div class="section-head">
         <div>
-          <h2>Proof-of-Pad (PoP) Remote Mining</h2>
-          <p class="desc" style="margin-bottom:0;">Interactive challenge-response entropy &amp; Beaver-triple auditing via <code>POST /pop/commit</code> &rarr; <code>POST /pop/submit</code>.</p>
+          <h2>Public LWMA-1 Mining &amp; Proof-of-Pad (PoP)</h2>
+          <p class="desc" style="margin-bottom:0;">Permissionless SHA3-256 CPU mining via <code>GET /mine/work</code> &rarr; <code>POST /mine/submit</code>, plus validator PoP auditing via <code>POST /pop/commit</code> &rarr; <code>POST /pop/submit</code>.</p>
         </div>
-        <span class="mini-pill emerald" id="pop-status-pill">CHALLENGE-RESPONSE</span>
+        <span class="mini-pill emerald" id="pub-mine-status">MINING ACTIVE</span>
       </div>
 
       <div class="pop-notice">
-        <strong>v2.2.0 Hardening:</strong> Server-side self-mining theater (<code>POST /pop/mine</code>) is <strong>disabled</strong> because a node auditing itself proves nothing. External miners must commit fresh entropy via <code>POST /pop/commit</code>, receive a beacon-derived challenge, and answer via <code>POST /pop/submit</code>.
+        <strong>v6.2.0 Permissionless Mining + Hardened PoP:</strong> Any wallet (<code>vrnm1...</code> / <code>tvrnm1...</code>) can mine supply-conserved VRNM via <code>GET /mine/work</code> &rarr; <code>POST /mine/submit</code> with LWMA-1 SHA3-256 PoW and cross-VPS gossip. Validator entropy mining uses signed <code>POST /pop/commit</code> &rarr; <code>POST /pop/submit</code> (self-mining theater <code>POST /pop/mine</code> remains disabled).
       </div>
 
       <div class="cmd-block" style="margin-bottom:12px;">
         <div class="cmd-head">
-          <span class="cmd-label">Run Authenticated Remote PoP Miner (<code>/pop/commit</code> &rarr; <code>/pop/submit</code>)</span>
+          <span class="cmd-label">Run Permissionless CPU Miner (<code>/mine/work</code> &rarr; <code>/mine/submit</code>)</span>
           <button class="copy-btn" data-copy-target="cmd-pop-miner">Copy</button>
         </div>
-        <pre class="cmd-code" id="cmd-pop-miner">vrnm miner --cores 1 --node "$VRNM_NODE"</pre>
+        <pre class="cmd-code" id="cmd-pop-miner">vrnm miner --cores 4 --payout vrnm1... --node "$VRNM_NODE"</pre>
       </div>
 
       <div class="audit-grid">
         <div class="audit-item">
           <div class="audit-top">
-            <span class="audit-name">Commit Endpoint</span>
-            <span class="status-badge status-ok" id="aud-commit">ACTIVE</span>
+            <span class="audit-name">Public Mining Height</span>
+            <span class="status-badge status-ok" id="aud-pub-mine">LIVE</span>
           </div>
-          <div class="audit-val">POST /pop/commit</div>
+          <div class="audit-val" id="pub-mine-height">#0 (GET /mine/work)</div>
         </div>
         <div class="audit-item">
           <div class="audit-top">
-            <span class="audit-name">Submit Endpoint</span>
-            <span class="status-badge status-ok" id="aud-submit">ACTIVE</span>
+            <span class="audit-name">LWMA-1 Difficulty</span>
+            <span class="status-badge status-ok" id="aud-pub-diff">SHA3-256</span>
           </div>
-          <div class="audit-val">POST /pop/submit</div>
+          <div class="audit-val" id="pub-mine-diff">diff: --</div>
+        </div>
+        <div class="audit-item">
+          <div class="audit-top">
+            <span class="audit-name">Block Reward</span>
+            <span class="status-badge status-ok" id="aud-pub-reward">CAP-SAFE</span>
+          </div>
+          <div class="audit-val" id="pub-mine-reward">-- VRNM (POST /mine/submit)</div>
+        </div>
+        <div class="audit-item">
+          <div class="audit-top">
+            <span class="audit-name">Validator PoP Endpoints</span>
+            <span class="status-badge status-ok" id="aud-commit">ACTIVE</span>
+          </div>
+          <div class="audit-val">POST /pop/commit + POST /pop/submit</div>
         </div>
         <div class="audit-item">
           <div class="audit-top">
             <span class="audit-name">Self-Mine Theater</span>
             <span class="status-badge status-bad" id="aud-self-mine">DISABLED</span>
           </div>
-          <div class="audit-val">POST /pop/mine disabled in v2.2.0</div>
+          <div class="audit-val">POST /pop/mine disabled</div>
         </div>
         <div class="audit-item">
           <div class="audit-top">
@@ -1178,7 +1201,7 @@ pub const VERNAM_EXPLORER_HTML: &str = r##"<!DOCTYPE html>
   </section>
 
   <footer>
-    Vernam (VRNM) v2.2.0 Authenticated Explorer (MIT License &bull; Experimental Research Testnet) &bull; Zero External Dependencies &bull; Pure Information-Theoretic Security (OTP + Carter-Wegman + Shamir IT-MPC + BB84 QKD)
+    Vernam (VRNM) v6.2.0 Authenticated Explorer (MIT License &bull; Experimental Research Testnet) &bull; Zero External Dependencies &bull; Pure Information-Theoretic Security (OTP + Carter-Wegman + Shamir IT-MPC + BB84 QKD)
   </footer>
 </div>
 
@@ -1517,6 +1540,30 @@ async function refreshStatus() {
     document.getElementById('k-burned').textContent = (Number(s.total_burned_vern || 0) / VERN_PER_VRNM).toFixed(4);
     updateSupplyBar(s.circulating_supply_vern, s.total_minted_vern);
 
+    try {
+      const mw = await api('/mine/work');
+      const mEnabled = mw.mining_enabled !== false;
+      const pill = document.getElementById('pub-mine-status');
+      if (pill) {
+        pill.textContent = mEnabled ? 'MINING ACTIVE' : 'SAFETY FROZEN';
+        pill.className = 'mini-pill ' + (mEnabled ? 'emerald' : 'amber');
+      }
+      setAuditBadge('aud-pub-mine', mEnabled, 'LIVE', 'FROZEN');
+      const hEl = document.getElementById('pub-mine-height');
+      if (hEl) hEl.textContent = '#' + (mw.height ?? s.public_mining_height ?? 0) + ' (Epoch ' + (mw.epoch ?? s.tokenomics_epoch ?? 0) + ')';
+      const dEl = document.getElementById('pub-mine-diff');
+      if (dEl) dEl.textContent = 'diff: ' + (mw.network_difficulty ?? s.network_difficulty ?? '--');
+      const rEl = document.getElementById('pub-mine-reward');
+      if (rEl) rEl.textContent = (Number(mw.reward_vern ?? s.public_mining_reward_vern ?? 0) / VERN_PER_VRNM).toFixed(4) + ' VRNM / block';
+    } catch (_) {
+      const hEl = document.getElementById('pub-mine-height');
+      if (hEl) hEl.textContent = '#' + (s.public_mining_height ?? 0) + ' (Epoch ' + (s.tokenomics_epoch ?? 0) + ')';
+      const dEl = document.getElementById('pub-mine-diff');
+      if (dEl) dEl.textContent = 'diff: ' + (s.public_mining_difficulty ?? s.network_difficulty ?? '--');
+      const rEl = document.getElementById('pub-mine-reward');
+      if (rEl) rEl.textContent = (Number(s.public_mining_reward_vern ?? 0) / VERN_PER_VRNM).toFixed(4) + ' VRNM / block';
+    }
+
     const evs = (s.recent_events || []).slice().reverse();
     document.getElementById('ev-count-pill').textContent = evs.length + ' EVENTS';
     const evEl = document.getElementById('event-list');
@@ -1819,7 +1866,7 @@ setInterval(tick, 3000);
 </html>
 "##;
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "mainnet")))]
 mod tests {
     use super::VERNAM_EXPLORER_HTML;
 
@@ -1828,7 +1875,7 @@ mod tests {
         assert!(VERNAM_EXPLORER_HTML.starts_with("<!DOCTYPE html>"));
         assert!(VERNAM_EXPLORER_HTML.contains("</html>"));
         assert!(VERNAM_EXPLORER_HTML.contains("Vernam (VRNM) Live Testnet Explorer"));
-        assert!(VERNAM_EXPLORER_HTML.contains("Vernam (VRNM) Testnet v2.2"));
+        assert!(VERNAM_EXPLORER_HTML.contains("Vernam (VRNM) Testnet v6.2"));
         assert!(VERNAM_EXPLORER_HTML.contains("100% OTP"));
         assert!(VERNAM_EXPLORER_HTML.contains("Immune to Quantum"));
         assert!(VERNAM_EXPLORER_HTML.contains("0.5 VRNM"));
@@ -1839,9 +1886,11 @@ mod tests {
     }
 
     #[test]
-    fn test_explorer_contains_all_v22_authenticated_endpoints() {
+    fn test_explorer_contains_all_v62_authenticated_endpoints() {
         let required_endpoints = [
             "/status",
+            "/mine/work",
+            "/mine/submit",
             "/p2p/peers",
             "/account/register",
             "/faucet",
@@ -1855,9 +1904,13 @@ mod tests {
         for ep in required_endpoints {
             assert!(
                 VERNAM_EXPLORER_HTML.contains(ep),
-                "explorer HTML missing required v2.2.0 endpoint: {ep}"
+                "explorer HTML missing required v6.2.0 endpoint: {ep}"
             );
         }
+        assert!(VERNAM_EXPLORER_HTML.contains("pub-mine-height"));
+        assert!(VERNAM_EXPLORER_HTML.contains("pub-mine-diff"));
+        assert!(VERNAM_EXPLORER_HTML.contains("pub-mine-reward"));
+        assert!(VERNAM_EXPLORER_HTML.contains("pub-mine-status"));
     }
 
     #[test]
