@@ -17,7 +17,9 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 
-use crate::field::{PRIME_P, add_mod, ct_eq_16, mul_mod, random_field_elem, zeroize_u128};
+use crate::field::{
+    PRIME_P, add_mod, ct_eq_16, mul_mod, random_field_elem, random_nonzero_field_elem, zeroize_u128,
+};
 
 /// Base unit subdivision: `1 VRNM = 100_000_000 vern` (8 decimal places).
 pub const VERN_PER_VRNM: u64 = vernam_primitives::supply::VERN_PER_VRNM;
@@ -540,20 +542,28 @@ impl fmt::Debug for OneTimeAuditKey {
 }
 
 impl OneTimeAuditKey {
-    /// Generate a fresh uniform one-time key in F_(2^127 - 1) using OS randomness.
+    /// Generate a fresh uniform one-time key in F_(2^127 - 1) using OS randomness, enforcing
+    /// non-zero multiplier `r in [1, PRIME_P - 1]` so the polynomial MAC never degenerates (L-05).
     pub fn generate() -> Self {
         Self {
-            r: random_field_elem(),
+            r: random_nonzero_field_elem(),
             s: random_field_elem(),
         }
     }
 
-    /// Construct from explicit field elements (reduced modulo `PRIME_P`).
-    pub const fn from_elements(r: u128, s: u128) -> Self {
-        Self {
-            r: r % PRIME_P,
-            s: s % PRIME_P,
+    /// Construct from explicit field elements (reduced modulo `PRIME_P`), rejecting degenerate
+    /// `r % PRIME_P == 0` which would collapse `mac_u64_slice` to constant `s` (L-05).
+    pub const fn from_elements(r: u128, s: u128) -> Result<Self, TokenomicsError> {
+        let r_red = r % PRIME_P;
+        if r_red == 0 {
+            return Err(TokenomicsError::InvalidConfig(
+                "OneTimeAuditKey multiplier r must be non-zero mod PRIME_P",
+            ));
         }
+        Ok(Self {
+            r: r_red,
+            s: s % PRIME_P,
+        })
     }
 
     /// Create a paired one-time verifier copy (analogous to `PadPage::duplicate_for_peer`)
@@ -3462,5 +3472,38 @@ mod tests {
         );
         assert_eq!(eng_l10.vault(1).unwrap().reward_balance, 0);
         eng_l10.check_invariants().unwrap();
+    }
+
+    #[test]
+    fn test_r11_l05_one_time_audit_key_rejects_zero_multiplier() {
+        assert!(matches!(
+            OneTimeAuditKey::from_elements(0, 42),
+            Err(TokenomicsError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            OneTimeAuditKey::from_elements(PRIME_P, 42),
+            Err(TokenomicsError::InvalidConfig(_))
+        ));
+        let k1 = OneTimeAuditKey::from_elements(7, 99).expect("non-zero r must succeed");
+        let k2 = k1.duplicate_for_verifier();
+        let rcpt_a = SlashingReceipt {
+            validator_id: 1,
+            offense: SlashingOffense::Equivocation,
+            epoch: 1,
+            slashed_amount: 100,
+            remaining_bond: 0,
+            new_status: ValidatorStatus::Ejected,
+            epoch_rewards_forfeited: true,
+        };
+        let mut rcpt_b = rcpt_a.clone();
+        rcpt_b.slashed_amount = 101;
+        let tag_a = k1.tag_slashing(&rcpt_a);
+        assert!(k2.verify_slashing(&rcpt_a, &tag_a));
+        let k3 = OneTimeAuditKey::from_elements(7, 99).unwrap();
+        assert!(!k3.verify_slashing(&rcpt_b, &tag_a));
+        for _ in 0..32 {
+            let g = OneTimeAuditKey::generate();
+            assert_ne!(g.r % PRIME_P, 0);
+        }
     }
 }

@@ -1168,19 +1168,19 @@ impl MysticetiDagEngine {
                 let mut all_present = true;
                 let mut rounds_ok = true;
                 for p in &header.parents {
-                    match self.vertices_by_digest.get(p) {
-                        Some(ph) if ph.round == prev_round => {
-                            if !parent_authors.insert(ph.author) {
-                                rounds_ok = false;
-                                break;
-                            }
-                        }
-                        Some(_) => {
+                    if let Some(ph) = self.vertices_by_digest.get(p) {
+                        if ph.round != prev_round || !parent_authors.insert(ph.author) {
                             rounds_ok = false;
                             break;
                         }
-                        None => {
-                            all_present = false;
+                    } else {
+                        all_present = false;
+                        // H-01: Enforce round & DuplicateAuthorParent against buffered pending_headers too!
+                        if let Some(ph) = self.pending_headers.get(p)
+                            && (ph.round != prev_round || !parent_authors.insert(ph.author))
+                        {
+                            rounds_ok = false;
+                            break;
                         }
                     }
                 }
@@ -1242,6 +1242,22 @@ impl MysticetiDagEngine {
                         }
                     } else {
                         missing_any = true;
+                        // H-01: Also enforce round & DuplicateAuthorParent across pending_headers
+                        // so a colluding validator cannot cite multiple equivocating pending
+                        // headers of the same author in one parent list!
+                        if let Some(parent_hdr) = self.pending_headers.get(p_digest) {
+                            if parent_hdr.round != prev_round {
+                                return Err(DagError::InvalidEncoding(
+                                    "DAG pending parent vertex is not from round - 1",
+                                ));
+                            }
+                            if !parent_authors.insert(parent_hdr.author) {
+                                return Err(DagError::DuplicateAuthorParent {
+                                    author: parent_hdr.author,
+                                    round: prev_round,
+                                });
+                            }
+                        }
                     }
                 }
                 if missing_any {
@@ -1329,9 +1345,11 @@ impl MysticetiDagEngine {
         Ok(fraud_cert)
     }
 
-    /// Return `true` if `digest` at `(author, round)` is directly or transitively required as a
-    /// parent by at least one buffered pending header from a distinct sponsoring author (`!= author`)
-    /// recorded in `pending_by_author_round` (C-06).
+    /// Return `true` if `digest` at `(author, round)` is directly required as a parent by at
+    /// least one canonical buffered pending header at `round + 1` from a distinct sponsoring
+    /// author (`!= author`), enforcing a strict per-sponsor cap of at most `1` sibling of
+    /// `(author, round)` per distinct sponsoring author without transitive sponsorship through
+    /// equivocating chains (C-06, H-01).
     fn is_needed_by_pending_child(
         &self,
         digest: Digest32,
@@ -1341,49 +1359,53 @@ impl MysticetiDagEngine {
         let Some(child_round) = round.checked_add(1) else {
             return false;
         };
-        let mut direct_pending_children: Vec<Digest32> = Vec::new();
+        let is_admitted_candidate = self.vertices_by_digest.contains_key(&digest);
         for (&child_digest, child_hdr) in &self.pending_headers {
-            if child_hdr.round == child_round && child_hdr.parents.contains(&digest) {
-                if child_hdr.author != author
-                    && self
-                        .pending_by_author_round
-                        .get(&(child_hdr.author, child_round))
-                        == Some(&child_digest)
-                {
-                    return true;
-                }
-                direct_pending_children.push(child_digest);
+            if child_hdr.round != child_round || child_hdr.author == author {
+                continue;
             }
-        }
-        if direct_pending_children.is_empty() {
-            return false;
-        }
-        // Transitive path: `digest` is cited by a pending vertex at `round + 1` that is itself
-        // causally required by a distinct non-`author` canonical pending vertex at a higher round.
-        let mut frontier: BTreeSet<Digest32> = direct_pending_children.into_iter().collect();
-        let mut seen = frontier.clone();
-        while !frontier.is_empty() {
-            let mut next_frontier = BTreeSet::new();
-            for (&pd, ph) in &self.pending_headers {
-                if ph.round > child_round && ph.parents.iter().any(|p| frontier.contains(p)) {
-                    if ph.author != author
-                        && self.pending_by_author_round.get(&(ph.author, ph.round)) == Some(&pd)
-                    {
-                        return true;
-                    }
-                    if seen.insert(pd) {
-                        next_frontier.insert(pd);
-                    }
-                }
+            if self
+                .pending_by_author_round
+                .get(&(child_hdr.author, child_round))
+                != Some(&child_digest)
+            {
+                continue;
             }
-            frontier = next_frontier;
+            let Some(pos) = child_hdr.parents.iter().position(|&p| p == digest) else {
+                continue;
+            };
+            // H-01: Each distinct sponsoring author `(child_hdr.author, round)` may sponsor AT MOST
+            // ONE vertex of `(author, round)`. If `child_hdr.parents` already cites an admitted
+            // sibling of `(author, round)` (earlier in `parents` when checking eviction, or ANY
+            // other admitted vertex of `(author, round)` when checking admission), this sponsor
+            // has a DuplicateAuthorParent conflict and cannot sponsor additional siblings!
+            let sponsor_already_used = child_hdr.parents.iter().enumerate().any(|(i, p)| {
+                if *p == digest {
+                    return false;
+                }
+                let is_same_author_round = self
+                    .vertices_by_digest
+                    .get(p)
+                    .is_some_and(|h| h.author == author && h.round == round);
+                if !is_same_author_round {
+                    return false;
+                }
+                if is_admitted_candidate {
+                    i < pos
+                } else {
+                    true
+                }
+            });
+            if !sponsor_already_used {
+                return true;
+            }
         }
         false
     }
 
     /// Evict one unreferenced equivocating sibling of `(author, round)` while preserving the
-    /// canonical `author_round_digest`, any committed vertex, any vertex cited by an admitted
-    /// `round + 1` vertex, and any vertex needed by distinct-author pending children (C-06).
+    /// canonical `author_round_digest`, any committed vertex, any vertex cited by a DISTINCT-author
+    /// admitted `round + 1` vertex, and any vertex needed by distinct-author pending children (C-06, H-01).
     fn evict_unreferenced_equiv_sibling(
         &mut self,
         author: ValidatorId,
@@ -1395,12 +1417,17 @@ impl MysticetiDagEngine {
             return false;
         };
         let next_round = round.checked_add(1);
+        // H-01: Only protect admitted siblings cited by a DISTINCT author (`ch.author != author`)
+        // so an equivocating author can NEVER permanently pin its own spam siblings via its own
+        // `round + 1` vertices!
         let mut admitted_cited: BTreeSet<Digest32> = BTreeSet::new();
         if let Some(nr) = next_round
             && let Some(children) = self.by_round.get(&nr)
         {
             for &cd in children {
-                if let Some(ch) = self.vertices_by_digest.get(&cd) {
+                if let Some(ch) = self.vertices_by_digest.get(&cd)
+                    && ch.author != author
+                {
                     for &p in &ch.parents {
                         admitted_cited.insert(p);
                     }
@@ -2207,6 +2234,10 @@ pub struct ShardTeleportVerifier {
     target_shard: u16,
     spent_nullifiers: BTreeSet<Digest32>,
     total_teleported_in: u64,
+    total_teleported_out: u64,
+    /// Net shard inflow (`teleported_in - teleported_out`) bounded by `<= MAX_SUPPLY` so
+    /// round-trip cross-shard traffic never permanently saturates inbound teleports (M-03).
+    net_teleported_in: i128,
 }
 
 impl ShardTeleportVerifier {
@@ -2220,11 +2251,34 @@ impl ShardTeleportVerifier {
             target_shard,
             spent_nullifiers: BTreeSet::new(),
             total_teleported_in: 0,
+            total_teleported_out: 0,
+            net_teleported_in: 0,
         }
     }
 
     pub fn total_teleported_in(&self) -> u64 {
         self.total_teleported_in
+    }
+
+    pub fn total_teleported_out(&self) -> u64 {
+        self.total_teleported_out
+    }
+
+    pub fn net_teleported_in(&self) -> i128 {
+        self.net_teleported_in
+    }
+
+    /// Record a verified outbound teleport burn leaving this shard so `net_teleported_in`
+    /// decrements and round-trip cross-shard volume never permanently bricks inbound teleports (M-03).
+    pub fn record_outbound_burn(&mut self, amount: u64) -> Result<(), DagError> {
+        if amount == 0 || amount > crate::tokenomics::MAX_SUPPLY {
+            return Err(DagError::InvalidEncoding(
+                "ShardTeleportVerifier outbound burn amount out of range",
+            ));
+        }
+        self.total_teleported_out = self.total_teleported_out.saturating_add(amount);
+        self.net_teleported_in = self.net_teleported_in.saturating_sub(amount as i128);
+        Ok(())
     }
 
     pub fn verify_and_absorb(
@@ -2242,8 +2296,11 @@ impl ShardTeleportVerifier {
                 got: receipt.target_shard,
             });
         }
-        if receipt.source_shard == receipt.target_shard || receipt.amount == 0 {
-            return Err(DagError::InvalidEncoding("invalid self-shard or zero teleport"));
+        if receipt.source_shard == receipt.target_shard
+            || receipt.amount == 0
+            || receipt.amount > crate::tokenomics::MAX_SUPPLY
+        {
+            return Err(DagError::InvalidEncoding("invalid self-shard, zero, or oversized teleport"));
         }
         if source_committee.len() < 4 {
             return Err(DagError::InvalidConfig(
@@ -2253,18 +2310,18 @@ impl ShardTeleportVerifier {
         if self.spent_nullifiers.contains(&receipt.teleport_nullifier) {
             return Err(DagError::TeleportReplay(receipt.teleport_nullifier));
         }
-        // LOW-02: Bound signature slice to committee size (prevents CPU DoS) and enforce MAX_SUPPLY!
+        // LOW-02 & M-03: Bound signature slice to committee size and cap NET shard inflow at MAX_SUPPLY!
         if receipt.source_signatures.len() > source_committee.len() {
             return Err(DagError::InvalidAuth(
                 "ShardTeleportReceipt source_signatures exceeds source committee size",
             ));
         }
-        let next_total = self
-            .total_teleported_in
-            .checked_add(receipt.amount)
-            .filter(|&v| v <= crate::tokenomics::MAX_SUPPLY)
+        let next_net = self
+            .net_teleported_in
+            .checked_add(receipt.amount as i128)
+            .filter(|&v| v <= crate::tokenomics::MAX_SUPPLY as i128)
             .ok_or(DagError::InvalidEncoding(
-                "ShardTeleportVerifier total_teleported_in exceeds MAX_SUPPLY",
+                "ShardTeleportVerifier net_teleported_in exceeds MAX_SUPPLY",
             ))?;
         let quorum = crate::safety_finality::bft_quorum_size(source_committee.len());
         let msg = receipt.sign_bytes();
@@ -2289,7 +2346,8 @@ impl ShardTeleportVerifier {
             ));
         }
         self.spent_nullifiers.insert(receipt.teleport_nullifier);
-        self.total_teleported_in = next_total;
+        self.total_teleported_in = self.total_teleported_in.saturating_add(receipt.amount);
+        self.net_teleported_in = next_net;
         Ok(receipt.amount)
     }
 }
@@ -4118,6 +4176,230 @@ mod tests {
         assert!(
             !committed.is_empty(),
             "C-06: DAG wave commit MUST succeed despite f=1 equivocation sibling flood"
+        );
+    }
+
+    #[test]
+    fn test_r11_h01_m03_colluding_f2_equiv_flood_blocked_and_net_teleport_accounting() {
+        // H-01: N = 7, f = 2 (honest V0..V4, colluding Byzantine B1 = 5, B2 = 6).
+        let mut auth = ValidatorAuthRegistry::new();
+        let mut keys = Vec::with_capacity(7);
+        for i in 0..7u64 {
+            let mut seed = [0u8; 32];
+            seed[0..8].copy_from_slice(&i.to_le_bytes());
+            seed[8] = 0x9B;
+            let k = HashOtsValidatorKey::from_seed_with_height(i, seed, 6);
+            auth.register_public_key(k.public_key());
+            keys.push(k);
+        }
+        let mut node_v0 = MysticetiDagEngine::new(0, 1, (0..7u64).collect()).unwrap();
+
+        // Admit round-0 canonical vertices for all 7 validators.
+        let mut r0_canonical = BTreeMap::new();
+        for vid in 0..7u64 {
+            let h = DagBatchHeader::new_signed(
+                0,
+                vid,
+                0,
+                1,
+                [vid as u8 + 1; 32],
+                1,
+                Vec::new(),
+                &keys[vid as usize],
+            );
+            r0_canonical.insert(vid, h.vertex_digest());
+            node_v0.ingest_header(h, &auth).unwrap();
+        }
+
+        // B1 (vid = 5) submits 4 spam equivocating siblings s1..s4 at round 0 AND tries to self-pin
+        // them using B1's own round-1 vertices!
+        let mut spam_s = Vec::new();
+        for k in 0..20u8 {
+            let s = DagBatchHeader::new_signed(
+                0,
+                5,
+                0,
+                1,
+                [0xB0 + k; 32],
+                1,
+                Vec::new(),
+                &keys[5],
+            );
+            spam_s.push(s);
+        }
+        for k in 0..4 {
+            let _ = node_v0.ingest_header(spam_s[k].clone(), &auth);
+            // B1 cites its own s_k in a round-1 vertex to try pinning it in admitted_cited.
+            let mut ps: Vec<Digest32> = (0..4u64).map(|v| r0_canonical[&v]).collect();
+            ps.push(spam_s[k].vertex_digest());
+            let self_child = DagBatchHeader::new_signed(
+                0,
+                5,
+                1,
+                1,
+                [0xC0 + k as u8; 32],
+                1,
+                ps,
+                &keys[5],
+            );
+            let _ = node_v0.ingest_header(self_child, &auth);
+        }
+
+        // B1 submits 14 pending round-1 bridge headers citing (s_k, fake_missing) and colluder B2
+        // tries to submit 1 round-2 header citing all 14 pending bridges -> MUST fail DuplicateAuthorParent!
+        let fake_missing = [0xEEu8; 32];
+        let mut bridge_digests = Vec::new();
+        for k in 4..18usize {
+            let mut ps: Vec<Digest32> = (0..3u64).map(|v| r0_canonical[&v]).collect();
+            ps.push(spam_s[k].vertex_digest());
+            ps.push(fake_missing);
+            let br = DagBatchHeader::new_signed(
+                0,
+                5,
+                1,
+                1,
+                [0xD0 + k as u8; 32],
+                1,
+                ps,
+                &keys[5],
+            );
+            bridge_digests.push(br.vertex_digest());
+            let _ = node_v0.ingest_header(br, &auth);
+        }
+        let b2_r2 = DagBatchHeader::new_signed(
+            0,
+            6,
+            2,
+            1,
+            [0xFE; 32],
+            1,
+            bridge_digests,
+            &keys[6],
+        );
+        assert!(
+            matches!(
+                node_v0.ingest_header(b2_r2, &auth),
+                Err(DagError::DuplicateAuthorParent { author: 5, round: 1 })
+            ),
+            "H-01: colluder B2 citing multiple pending bridges of B1 MUST fail DuplicateAuthorParent"
+        );
+
+        // Even if B2 pre-submits a pending round-1 header citing unknown s4..s17 BEFORE they arrive,
+        // per-sponsor cap allows B2 to sponsor AT MOST 1 sibling!
+        let mut b2_parents: Vec<Digest32> = (0..4u64).map(|v| r0_canonical[&v]).collect();
+        for k in 4..18usize {
+            b2_parents.push(spam_s[k].vertex_digest());
+        }
+        let b2_r1_spam = DagBatchHeader::new_signed(
+            0,
+            6,
+            1,
+            1,
+            [0xFD; 32],
+            1,
+            b2_parents,
+            &keys[6],
+        );
+        let _ = node_v0.ingest_header(b2_r1_spam, &auth);
+        for k in 4..18usize {
+            let _ = node_v0.ingest_header(spam_s[k].clone(), &auth);
+        }
+
+        // Now B1 sends a fresh 19th sibling s_honest to honest {1, 2, 3, 4}, who cite it at round 1!
+        let s_honest = spam_s[19].clone();
+        let s_honest_d = s_honest.vertex_digest();
+        for vid in 0..5u64 {
+            let mut ps: Vec<Digest32> = (0..4u64).map(|v| r0_canonical[&v]).collect();
+            ps.push(s_honest_d);
+            let h1 = DagBatchHeader::new_signed(
+                0,
+                vid,
+                1,
+                1,
+                [0x10 + vid as u8; 32],
+                1,
+                ps,
+                &keys[vid as usize],
+            );
+            node_v0.ingest_header(h1, &auth).unwrap();
+        }
+        // When s_honest arrives at victim node_v0, it MUST evict spam/self-pinned siblings,
+        // admit s_honest, and unblock ALL 5 honest round-1 vertices!
+        let err = node_v0.ingest_header(s_honest, &auth).unwrap_err();
+        assert!(matches!(err, DagError::EquivocationDetected { .. }));
+        assert!(
+            node_v0.vertices_by_digest.contains_key(&s_honest_d),
+            "H-01: honest-cited sibling s_honest MUST be admitted despite f=2 flood"
+        );
+        for vid in 0..5u64 {
+            assert!(
+                node_v0.author_round_digest.contains_key(&(vid, 1)),
+                "H-01: honest validator {vid} round-1 vertex MUST unblock and be admitted"
+            );
+        }
+
+        // M-03: ShardTeleportVerifier tracks net inflow via record_outbound_burn so round-trip
+        // volume > MAX_SUPPLY never bricks cross-shard teleports, while net inflow > MAX_SUPPLY fails!
+        let src_comm: BTreeSet<u64> = [0, 1, 2, 3].into_iter().collect();
+        let mut tv = ShardTeleportVerifier::new(2);
+        let half_cap = crate::tokenomics::MAX_SUPPLY / 2;
+        for round in 0..5u8 {
+            let mut rcpt = ShardTeleportReceipt {
+                chain_id: 1,
+                source_shard: 1,
+                target_shard: 2,
+                epoch: round as u64,
+                sender_id: 10,
+                recipient_id: 20,
+                amount: half_cap,
+                teleport_nullifier: [round + 1; 32],
+                source_signatures: Vec::new(),
+            };
+            let msg = rcpt.sign_bytes();
+            for vid in 0..3usize {
+                rcpt.source_signatures.push(keys[vid].sign_message(&msg));
+            }
+            tv.verify_and_absorb(&rcpt, &src_comm, &auth)
+                .expect("M-03: round-trip teleport after outbound burn MUST NOT brick at MAX_SUPPLY");
+            tv.record_outbound_burn(half_cap).unwrap();
+            assert_eq!(tv.net_teleported_in(), 0);
+        }
+        assert!(tv.total_teleported_in() > crate::tokenomics::MAX_SUPPLY);
+        // Attempting net inflow > MAX_SUPPLY without outbound burn MUST still fail closed!
+        let mut r1 = ShardTeleportReceipt {
+            chain_id: 1,
+            source_shard: 1,
+            target_shard: 2,
+            epoch: 10,
+            sender_id: 10,
+            recipient_id: 20,
+            amount: half_cap + 1,
+            teleport_nullifier: [0xA1; 32],
+            source_signatures: Vec::new(),
+        };
+        let m1 = r1.sign_bytes();
+        for vid in 0..3usize {
+            r1.source_signatures.push(keys[vid].sign_message(&m1));
+        }
+        tv.verify_and_absorb(&r1, &src_comm, &auth).unwrap();
+        let mut r2 = ShardTeleportReceipt {
+            chain_id: 1,
+            source_shard: 1,
+            target_shard: 2,
+            epoch: 11,
+            sender_id: 10,
+            recipient_id: 20,
+            amount: half_cap + 1,
+            teleport_nullifier: [0xA2; 32],
+            source_signatures: Vec::new(),
+        };
+        let m2 = r2.sign_bytes();
+        for vid in 0..3usize {
+            r2.source_signatures.push(keys[vid].sign_message(&m2));
+        }
+        assert!(
+            tv.verify_and_absorb(&r2, &src_comm, &auth).is_err(),
+            "M-03: net inflow exceeding MAX_SUPPLY MUST still be rejected"
         );
     }
 }

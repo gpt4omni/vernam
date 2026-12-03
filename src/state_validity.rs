@@ -620,6 +620,376 @@ pub fn is_rightmost_merkle_witness<H: StateHash256>(witness: &MerkleWitness) -> 
     idx == 0
 }
 
+/// Maximum transactions permitted in a single validated block so EVERY 1-of-N fraud proof
+/// (including `InsufficientBalance`, `ShieldedPoolOverdraw`, `SupplyInflation` Case C, and
+/// `InvalidStateRoot` SMT multiproofs) ALWAYS fits strictly inside `COMPACT_FRAUD_MAX_BYTES`
+/// (`15,360 B`), while any oversized block (`txs.len() > MAX_BLOCK_TXS`) is proven invalid in
+/// a single `O(log N)` Merkle witness for `tx[MAX_BLOCK_TXS]` (H-06).
+pub const MAX_BLOCK_TXS: usize = 16;
+
+const SMT_MULTIPROOF_ACCT_MAGIC: u64 = 0x534D_5441_0000_0000;
+const SMT_MULTIPROOF_NULL_MAGIC: u64 = 0x534D_544E_0000_0000;
+const SMT_MULTIPROOF_MAGIC_MASK: u64 = 0xFFFF_FFFF_0000_0000;
+const MAX_PRUNED_SMT_NODES: usize = 4_096;
+
+#[inline]
+fn smt_empty_hash<H: StateHash256>() -> [u8; 32] {
+    H::hash(b"VRNM-EMPTY-TREE", &[])
+}
+
+#[inline]
+fn smt_leaf_hash<H: StateHash256>(key: &[u8; 32], val_hash: &[u8; 32]) -> [u8; 32] {
+    let mut buf = [0u8; 64];
+    buf[0..32].copy_from_slice(key);
+    buf[32..64].copy_from_slice(val_hash);
+    H::hash(b"VRNM-SMT-LEAF", &buf)
+}
+
+#[inline]
+fn smt_branch_hash<H: StateHash256>(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+    let mut buf = [0u8; 64];
+    buf[0..32].copy_from_slice(left);
+    buf[32..64].copy_from_slice(right);
+    H::hash(b"VRNM-SMT-NODE", &buf)
+}
+
+#[inline]
+fn smt_acct_key<H: StateHash256>(addr: &[u8; 32]) -> [u8; 32] {
+    H::hash(b"VRNM-SMT-ACCT-KEY", addr)
+}
+
+#[inline]
+fn smt_null_key<H: StateHash256>(key: &NullifierKey) -> [u8; 32] {
+    let mut buf = [0u8; 40];
+    buf[0..32].copy_from_slice(&key.0);
+    buf[32..40].copy_from_slice(&key.1.to_le_bytes());
+    H::hash(b"VRNM-SMT-NULL-KEY", &buf)
+}
+
+#[inline]
+fn smt_key_bit(key: &[u8; 32], depth: usize) -> bool {
+    ((key[depth >> 3] >> (7 - (depth & 7))) & 1) != 0
+}
+
+#[inline]
+fn smt_set_bit(prefix: &mut [u8; 32], depth: usize, bit: bool) {
+    let mask = 1u8 << (7 - (depth & 7));
+    if bit {
+        prefix[depth >> 3] |= mask;
+    } else {
+        prefix[depth >> 3] &= !mask;
+    }
+}
+
+#[inline]
+fn smt_keys_match_prefix(key: &[u8; 32], prefix: &[u8; 32], depth: usize) -> bool {
+    let full_bytes = depth >> 3;
+    if key[..full_bytes] != prefix[..full_bytes] {
+        return false;
+    }
+    let rem_bits = depth & 7;
+    if rem_bits > 0 {
+        let mask = !((1u8 << (8 - rem_bits)) - 1);
+        if (key[full_bytes] & mask) != (prefix[full_bytes] & mask) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Compressed Radix-2 Sparse Merkle Tree node used for both root calculation and `O(K log N)`
+/// pruned multiproofs supporting updates AND brand-new insertions for accounts and nullifiers (H-06).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PrunedSmtNode {
+    Empty,
+    Hash([u8; 32]),
+    Leaf([u8; 32], [u8; 32]),
+    Branch(Box<PrunedSmtNode>, Box<PrunedSmtNode>),
+}
+
+impl PrunedSmtNode {
+    fn compute_root_from_sorted<H: StateHash256>(
+        entries: &[([u8; 32], [u8; 32])],
+        depth: usize,
+    ) -> [u8; 32] {
+        if entries.is_empty() {
+            return smt_empty_hash::<H>();
+        }
+        if entries.len() == 1 || depth >= 256 {
+            return smt_leaf_hash::<H>(&entries[0].0, &entries[0].1);
+        }
+        let split = entries.partition_point(|(k, _)| !smt_key_bit(k, depth));
+        let lh = Self::compute_root_from_sorted::<H>(&entries[..split], depth + 1);
+        let rh = Self::compute_root_from_sorted::<H>(&entries[split..], depth + 1);
+        smt_branch_hash::<H>(&lh, &rh)
+    }
+
+    fn build_pruned_from_sorted<H: StateHash256>(
+        entries: &[([u8; 32], [u8; 32])],
+        targets: &[[u8; 32]],
+        depth: usize,
+    ) -> Self {
+        if targets.is_empty() {
+            return Self::Hash(Self::compute_root_from_sorted::<H>(entries, depth));
+        }
+        if entries.is_empty() {
+            return Self::Empty;
+        }
+        if entries.len() == 1 || depth >= 256 {
+            return Self::Leaf(entries[0].0, entries[0].1);
+        }
+        let e_split = entries.partition_point(|(k, _)| !smt_key_bit(k, depth));
+        let t_split = targets.partition_point(|k| !smt_key_bit(k, depth));
+        let left = Self::build_pruned_from_sorted::<H>(&entries[..e_split], &targets[..t_split], depth + 1);
+        let right = Self::build_pruned_from_sorted::<H>(&entries[e_split..], &targets[t_split..], depth + 1);
+        Self::Branch(Box::new(left), Box::new(right))
+    }
+
+    fn encode(&self, out: &mut Vec<u8>) {
+        match self {
+            Self::Empty => out.push(0u8),
+            Self::Hash(h) => {
+                out.push(1u8);
+                out.extend_from_slice(h);
+            }
+            Self::Leaf(k, v) => {
+                out.push(2u8);
+                out.extend_from_slice(k);
+                out.extend_from_slice(v);
+            }
+            Self::Branch(l, r) => {
+                out.push(3u8);
+                l.encode(out);
+                r.encode(out);
+            }
+        }
+    }
+
+    fn decode(bytes: &[u8], off: &mut usize, depth: usize, count: &mut usize) -> Option<Self> {
+        if depth > 256 || *count >= MAX_PRUNED_SMT_NODES || *off >= bytes.len() {
+            return None;
+        }
+        *count += 1;
+        let tag = bytes[*off];
+        *off += 1;
+        match tag {
+            0 => Some(Self::Empty),
+            1 => {
+                if *off + 32 > bytes.len() {
+                    return None;
+                }
+                let h: [u8; 32] = bytes[*off..*off + 32].try_into().ok()?;
+                *off += 32;
+                Some(Self::Hash(h))
+            }
+            2 => {
+                if *off + 64 > bytes.len() {
+                    return None;
+                }
+                let k: [u8; 32] = bytes[*off..*off + 32].try_into().ok()?;
+                let v: [u8; 32] = bytes[*off + 32..*off + 64].try_into().ok()?;
+                *off += 64;
+                Some(Self::Leaf(k, v))
+            }
+            3 => {
+                if depth >= 256 {
+                    return None;
+                }
+                let l = Self::decode(bytes, off, depth + 1, count)?;
+                let r = Self::decode(bytes, off, depth + 1, count)?;
+                Some(Self::Branch(Box::new(l), Box::new(r)))
+            }
+            _ => None,
+        }
+    }
+
+    fn validate_and_hash<H: StateHash256>(
+        &self,
+        depth: usize,
+        prefix: &mut [u8; 32],
+    ) -> Result<[u8; 32], FraudProofVerifyError> {
+        if depth > 256 {
+            return Err(FraudProofVerifyError::InvalidMerkleWitness);
+        }
+        match self {
+            Self::Empty => Ok(smt_empty_hash::<H>()),
+            Self::Hash(h) => Ok(*h),
+            Self::Leaf(k, v) => {
+                if !smt_keys_match_prefix(k, prefix, depth) {
+                    return Err(FraudProofVerifyError::InvalidMerkleWitness);
+                }
+                Ok(smt_leaf_hash::<H>(k, v))
+            }
+            Self::Branch(l, r) => {
+                if depth >= 256 {
+                    return Err(FraudProofVerifyError::InvalidMerkleWitness);
+                }
+                if matches!(
+                    (l.as_ref(), r.as_ref()),
+                    (Self::Empty, Self::Empty)
+                        | (Self::Empty, Self::Leaf(..))
+                        | (Self::Leaf(..), Self::Empty)
+                ) {
+                    return Err(FraudProofVerifyError::InvalidMerkleWitness);
+                }
+                smt_set_bit(prefix, depth, false);
+                let lh = l.validate_and_hash::<H>(depth + 1, prefix)?;
+                smt_set_bit(prefix, depth, true);
+                let rh = r.validate_and_hash::<H>(depth + 1, prefix)?;
+                smt_set_bit(prefix, depth, false);
+                Ok(smt_branch_hash::<H>(&lh, &rh))
+            }
+        }
+    }
+
+    fn root_hash<H: StateHash256>(&self) -> [u8; 32] {
+        match self {
+            Self::Empty => smt_empty_hash::<H>(),
+            Self::Hash(h) => *h,
+            Self::Leaf(k, v) => smt_leaf_hash::<H>(k, v),
+            Self::Branch(l, r) => smt_branch_hash::<H>(&l.root_hash::<H>(), &r.root_hash::<H>()),
+        }
+    }
+
+    fn lookup(&self, key: &[u8; 32], depth: usize) -> Result<Option<[u8; 32]>, FraudProofVerifyError> {
+        match self {
+            Self::Empty => Ok(None),
+            Self::Hash(_) => Err(FraudProofVerifyError::InvalidMerkleWitness),
+            Self::Leaf(lk, lv) => {
+                if lk == key {
+                    Ok(Some(*lv))
+                } else {
+                    Ok(None)
+                }
+            }
+            Self::Branch(l, r) => {
+                if depth >= 256 {
+                    return Err(FraudProofVerifyError::InvalidMerkleWitness);
+                }
+                if !smt_key_bit(key, depth) {
+                    l.lookup(key, depth + 1)
+                } else {
+                    r.lookup(key, depth + 1)
+                }
+            }
+        }
+    }
+
+    fn upsert(
+        &mut self,
+        key: [u8; 32],
+        val_hash: [u8; 32],
+        depth: usize,
+    ) -> Result<(), FraudProofVerifyError> {
+        match self {
+            Self::Empty => {
+                *self = Self::Leaf(key, val_hash);
+                Ok(())
+            }
+            Self::Hash(_) => Err(FraudProofVerifyError::InvalidMerkleWitness),
+            Self::Leaf(lk, lv) => {
+                if *lk == key {
+                    *lv = val_hash;
+                    return Ok(());
+                }
+                if depth >= 256 {
+                    return Err(FraudProofVerifyError::InvalidMerkleWitness);
+                }
+                let existing_k = *lk;
+                let existing_v = *lv;
+                let mut split_d = depth;
+                while split_d < 256 && smt_key_bit(&existing_k, split_d) == smt_key_bit(&key, split_d) {
+                    split_d += 1;
+                }
+                if split_d >= 256 {
+                    return Err(FraudProofVerifyError::InvalidMerkleWitness);
+                }
+                let mut subtree = if !smt_key_bit(&key, split_d) {
+                    Self::Branch(
+                        Box::new(Self::Leaf(key, val_hash)),
+                        Box::new(Self::Leaf(existing_k, existing_v)),
+                    )
+                } else {
+                    Self::Branch(
+                        Box::new(Self::Leaf(existing_k, existing_v)),
+                        Box::new(Self::Leaf(key, val_hash)),
+                    )
+                };
+                for d in (depth..split_d).rev() {
+                    subtree = if !smt_key_bit(&key, d) {
+                        Self::Branch(Box::new(subtree), Box::new(Self::Empty))
+                    } else {
+                        Self::Branch(Box::new(Self::Empty), Box::new(subtree))
+                    };
+                }
+                *self = subtree;
+                Ok(())
+            }
+            Self::Branch(l, r) => {
+                if depth >= 256 {
+                    return Err(FraudProofVerifyError::InvalidMerkleWitness);
+                }
+                if !smt_key_bit(&key, depth) {
+                    l.upsert(key, val_hash, depth + 1)
+                } else {
+                    r.upsert(key, val_hash, depth + 1)
+                }
+            }
+        }
+    }
+}
+
+fn pack_smt_multiproof<H: StateHash256>(node: &PrunedSmtNode, magic: u64) -> MerkleWitness {
+    let mut raw = Vec::new();
+    node.encode(&mut raw);
+    let byte_len = raw.len();
+    let checksum = H::hash(b"VRNM-SMT-MP-CHK", &raw);
+    let mut siblings = Vec::with_capacity(byte_len.div_ceil(32));
+    for chunk in raw.chunks(32) {
+        let mut word = [0u8; 32];
+        word[..chunk.len()].copy_from_slice(chunk);
+        siblings.push(word);
+    }
+    MerkleWitness {
+        leaf_index: magic | (byte_len as u64),
+        leaf_hash: checksum,
+        siblings,
+    }
+}
+
+fn unpack_smt_multiproof<H: StateHash256>(
+    witness: &MerkleWitness,
+    expected_magic: u64,
+) -> Option<PrunedSmtNode> {
+    if (witness.leaf_index & SMT_MULTIPROOF_MAGIC_MASK) != expected_magic {
+        return None;
+    }
+    let byte_len = (witness.leaf_index & 0xFFFF_FFFF) as usize;
+    let total_bytes = witness.siblings.len().checked_mul(32)?;
+    if byte_len > total_bytes || total_bytes - byte_len >= 32 || byte_len > COMPACT_FRAUD_MAX_BYTES {
+        return None;
+    }
+    let mut raw = Vec::with_capacity(byte_len);
+    for (i, word) in witness.siblings.iter().enumerate() {
+        let start = i * 32;
+        let take = (byte_len - start).min(32);
+        raw.extend_from_slice(&word[..take]);
+        if take < 32 && word[take..].iter().any(|&b| b != 0) {
+            return None;
+        }
+    }
+    if H::hash(b"VRNM-SMT-MP-CHK", &raw) != witness.leaf_hash {
+        return None;
+    }
+    let mut off = 0usize;
+    let mut count = 0usize;
+    let node = PrunedSmtNode::decode(&raw, &mut off, 0, &mut count)?;
+    if off != raw.len() {
+        return None;
+    }
+    Some(node)
+}
+
 // ============================================================================
 // Succinct Fraud Proofs & 1-Honest-Node State Validity Engine
 // ============================================================================
@@ -717,7 +1087,7 @@ impl StateFraudProof {
     fn encode_witness(w: &MerkleWitness, out: &mut Vec<u8>) {
         out.extend_from_slice(&w.leaf_index.to_le_bytes());
         out.extend_from_slice(&w.leaf_hash);
-        let cnt = w.siblings.len().min(32) as u16;
+        let cnt = w.siblings.len().min(512) as u16;
         out.extend_from_slice(&cnt.to_le_bytes());
         for sib in w.siblings.iter().take(cnt as usize) {
             out.extend_from_slice(sib);
@@ -732,7 +1102,7 @@ impl StateFraudProof {
         let leaf_hash: [u8; 32] = bytes[*off + 8..*off + 40].try_into().ok()?;
         let cnt = u16::from_le_bytes(bytes[*off + 40..*off + 42].try_into().ok()?) as usize;
         *off += 42;
-        if cnt > 32 || *off + cnt * 32 > bytes.len() {
+        if cnt > 512 || *off + cnt * 32 > bytes.len() {
             return None;
         }
         let mut siblings = Vec::with_capacity(cnt);
@@ -1245,6 +1615,19 @@ pub struct DeterministicStateEngine<H: StateHash256> {
     _hash: PhantomData<H>,
 }
 
+impl<H: StateHash256> Clone for DeterministicStateEngine<H> {
+    fn clone(&self) -> Self {
+        Self {
+            balances: self.balances.clone(),
+            spent_nullifiers: self.spent_nullifiers.clone(),
+            supply: self.supply,
+            tip_header: self.tip_header.clone(),
+            minted_in_current_epoch: self.minted_in_current_epoch,
+            _hash: PhantomData,
+        }
+    }
+}
+
 impl<H: StateHash256> DeterministicStateEngine<H> {
     /// Initialize a clean genesis state engine.
     pub fn genesis() -> Self {
@@ -1298,7 +1681,8 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
         self.spent_nullifiers.contains(key)
     }
 
-    /// Compute pure-IT 256-bit Carter-Wegman state digest over sorted balances (`P = NP`-proof).
+    /// Compute pure-IT 256-bit Carter-Wegman state digest over epoch, parent hash, supply,
+    /// length-prefixed sorted balances, and length-prefixed sorted spent nullifiers (`P = NP`-proof, L-02).
     pub fn compute_it_cw_state_digest(
         &self,
         r1: u128,
@@ -1306,43 +1690,88 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
         r2: u128,
         s2: u128,
     ) -> CwStateDigest {
-        let mut raw = Vec::with_capacity(self.balances.len() * 40 + 56);
+        let mut raw = Vec::with_capacity(
+            8 + 32 + 64 + 8 + self.balances.len() * 40 + 8 + self.spent_nullifiers.len() * 40,
+        );
+        raw.extend_from_slice(&self.tip_header.epoch.to_le_bytes());
+        raw.extend_from_slice(&self.tip_header.prev_block_hash);
         raw.extend_from_slice(&self.supply.to_bytes());
+        raw.extend_from_slice(&(self.balances.len() as u64).to_le_bytes());
         for (addr, &bal) in &self.balances {
             raw.extend_from_slice(addr);
             raw.extend_from_slice(&bal.to_le_bytes());
         }
+        raw.extend_from_slice(&(self.spent_nullifiers.len() as u64).to_le_bytes());
+        for (addr, leaf_idx) in &self.spent_nullifiers {
+            raw.extend_from_slice(addr);
+            raw.extend_from_slice(&leaf_idx.to_le_bytes());
+        }
         CwStateDigest::compute(r1, s1, r2, s2, self.tip_header.height as u128, &raw)
     }
 
-    fn account_leaves(balances: &BTreeMap<[u8; 32], u64>) -> Vec<[u8; 32]> {
-        balances
+    fn account_smt_entries(balances: &BTreeMap<[u8; 32], u64>) -> Vec<([u8; 32], [u8; 32])> {
+        let mut entries: Vec<([u8; 32], [u8; 32])> = balances
             .iter()
-            .map(|(addr, &bal)| hash_account_leaf::<H>(addr, bal))
-            .collect()
+            .map(|(addr, &bal)| (smt_acct_key::<H>(addr), hash_account_leaf::<H>(addr, bal)))
+            .collect();
+        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        entries
     }
 
     fn compute_state_root_from(balances: &BTreeMap<[u8; 32], u64>) -> [u8; 32] {
-        let leaves = Self::account_leaves(balances);
-        compute_merkle_root::<H>(&leaves)
+        let entries = Self::account_smt_entries(balances);
+        PrunedSmtNode::compute_root_from_sorted::<H>(&entries, 0)
     }
 
-    fn nullifier_leaves(nullifiers: &BTreeSet<NullifierKey>) -> Vec<[u8; 32]> {
-        nullifiers.iter().map(hash_nullifier_leaf::<H>).collect()
+    fn build_account_smt_multiproof(
+        balances: &BTreeMap<[u8; 32], u64>,
+        addrs: &[[u8; 32]],
+    ) -> MerkleWitness {
+        let entries = Self::account_smt_entries(balances);
+        let mut targets: Vec<[u8; 32]> = addrs.iter().map(|a| smt_acct_key::<H>(a)).collect();
+        targets.sort_unstable();
+        targets.dedup();
+        let pruned = PrunedSmtNode::build_pruned_from_sorted::<H>(&entries, &targets, 0);
+        pack_smt_multiproof::<H>(&pruned, SMT_MULTIPROOF_ACCT_MAGIC)
+    }
+
+    fn nullifier_smt_entries(nullifiers: &BTreeSet<NullifierKey>) -> Vec<([u8; 32], [u8; 32])> {
+        let mut entries: Vec<([u8; 32], [u8; 32])> = nullifiers
+            .iter()
+            .map(|nk| (smt_null_key::<H>(nk), hash_nullifier_leaf::<H>(nk)))
+            .collect();
+        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        entries
     }
 
     fn compute_nullifier_root_from(nullifiers: &BTreeSet<NullifierKey>) -> [u8; 32] {
-        let leaves = Self::nullifier_leaves(nullifiers);
-        compute_merkle_root::<H>(&leaves)
+        let entries = Self::nullifier_smt_entries(nullifiers);
+        PrunedSmtNode::compute_root_from_sorted::<H>(&entries, 0)
     }
 
-    /// Execute a valid block atomically at an explicit protocol `epoch` and advance `tip_header` (C-21, M-21).
+    fn build_nullifier_smt_multiproof(
+        nullifiers: &BTreeSet<NullifierKey>,
+        keys: &[NullifierKey],
+    ) -> MerkleWitness {
+        let entries = Self::nullifier_smt_entries(nullifiers);
+        let mut targets: Vec<[u8; 32]> = keys.iter().map(|nk| smt_null_key::<H>(nk)).collect();
+        targets.sort_unstable();
+        targets.dedup();
+        let pruned = PrunedSmtNode::build_pruned_from_sorted::<H>(&entries, &targets, 0);
+        pack_smt_multiproof::<H>(&pruned, SMT_MULTIPROOF_NULL_MAGIC)
+    }
+
+    /// Execute a valid block atomically at an explicit protocol `epoch` and advance `tip_header` (C-21, M-21, H-06).
     pub fn apply_block_verified_at_epoch<V: TxAuthVerifier>(
         &mut self,
         epoch: u64,
         txs: &[ValidatedTx],
         verifier: &V,
     ) -> Result<BlockValidityHeader, FraudProofKind> {
+        // H-06: Enforce MAX_BLOCK_TXS so every 1-of-N fraud proof fits strictly inside COMPACT_FRAUD_MAX_BYTES.
+        if txs.len() > MAX_BLOCK_TXS {
+            return Err(FraudProofKind::InvalidStateRoot);
+        }
         // M-21: Enforce monotonic epoch progression (`prev.epoch <= epoch <= prev.epoch + 1`).
         if epoch < self.tip_header.epoch || epoch > self.tip_header.epoch.saturating_add(1) {
             return Err(FraudProofKind::SupplyInflation);
@@ -1811,6 +2240,33 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
             });
         }
 
+        // 1b. H-06: Oversized block (`txs.len() > MAX_BLOCK_TXS`) is proven in a single O(log N)
+        // Merkle witness for `tx[MAX_BLOCK_TXS]` (~1 KB << 15,360 B), preventing block-padding DoS!
+        if txs.len() > MAX_BLOCK_TXS {
+            let over_idx = MAX_BLOCK_TXS;
+            return Err(StateFraudProof {
+                offending_height: bad_header.height,
+                offending_block_hash: bad_hash,
+                prev_header,
+                bad_header: bad_header.clone(),
+                kind: FraudProofKind::InvalidStateRoot,
+                tx_index: over_idx as u32,
+                tx: None,
+                tx_witness: None,
+                pre_state_balance: None,
+                pre_state_witness: None,
+                nullifier_witness: None,
+                pre_state_accounts: None,
+                pre_nullifiers: None,
+                block_txs: None,
+                blame_cert: None,
+                compact_block_txs: None,
+                earlier_tx_summary: Some(txs[over_idx].to_compact_summary::<H>()),
+                earlier_tx_witness: build_merkle_witness::<H>(&tx_leaves, over_idx),
+                state_update_witnesses: None,
+            });
+        }
+
         // 2. Deterministic READ-ONLY block execution check (C-03: NEVER burns one-time USS shares!)
         match Self::simulate_block_inner(
             &self.balances,
@@ -1858,9 +2314,9 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
                     || bad_header.nullifier_root != expected_null_root
                     || bad_header.tx_root != expected_tx_root
                 {
-                    // H-15: Build O(K * log N) incremental Merkle state_update_witnesses whenever
-                    // `bad_header.state_root != expected_state_root` and all touched accounts exist
-                    // in pre-state (fits inside 15,360 B even with 100,000+ accounts!).
+                    // H-06 & H-15: Build O(K * log N) Compressed Radix-2 SMT multiproof whenever
+                    // `bad_header.state_root != expected_state_root` (supports BOTH pre-existing
+                    // accounts AND brand-new account insertions under 15,360 B!).
                     if bad_header.state_root != expected_state_root && !txs.is_empty() {
                         let mut touched: BTreeSet<[u8; 32]> = BTreeSet::new();
                         for tx in txs {
@@ -1877,60 +2333,96 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
                                 }
                             }
                         }
-                        if !touched.is_empty()
-                            && touched.iter().all(|a| self.balances.contains_key(a))
-                        {
-                            let mut working_leaves = Self::account_leaves(&self.balances);
-                            let mut updates = Vec::with_capacity(touched.len());
-                            let mut all_ok = true;
-                            for addr in &touched {
-                                let pos = self
-                                    .balances
-                                    .keys()
-                                    .position(|k| k == addr)
-                                    .expect("checked contains_key");
-                                let old_balance = self.balances[addr];
-                                let new_balance = next_bal[addr];
-                                if let Some(pre_witness) =
-                                    build_merkle_witness::<H>(&working_leaves, pos)
-                                {
-                                    working_leaves[pos] =
-                                        hash_account_leaf::<H>(addr, new_balance);
-                                    updates.push(MerkleAccountUpdate {
-                                        addr: *addr,
-                                        old_balance,
-                                        new_balance,
-                                        pre_witness,
-                                    });
+                        if !touched.is_empty() {
+                            let touched_vec: Vec<[u8; 32]> = touched.iter().copied().collect();
+                            let mp_witness =
+                                Self::build_account_smt_multiproof(&self.balances, &touched_vec);
+                            let mut updates = Vec::with_capacity(touched_vec.len());
+                            for (i, addr) in touched_vec.iter().enumerate() {
+                                let old_balance = self.balances.get(addr).copied().unwrap_or(0);
+                                let new_balance = next_bal.get(addr).copied().unwrap_or(0);
+                                let pre_witness = if i == 0 {
+                                    mp_witness.clone()
                                 } else {
-                                    all_ok = false;
-                                    break;
-                                }
-                            }
-                            if all_ok {
-                                return Err(StateFraudProof {
-                                    offending_height: bad_header.height,
-                                    offending_block_hash: bad_hash,
-                                    prev_header,
-                                    bad_header: bad_header.clone(),
-                                    kind: FraudProofKind::InvalidStateRoot,
-                                    tx_index: 0,
-                                    tx: None,
-                                    tx_witness: None,
-                                    pre_state_balance: None,
-                                    pre_state_witness: None,
-                                    nullifier_witness: None,
-                                    pre_state_accounts: None,
-                                    pre_nullifiers: None,
-                                    block_txs: None,
-                                    blame_cert: None,
-                                    compact_block_txs: Some(compact_summaries),
-                                    earlier_tx_summary: None,
-                                    earlier_tx_witness: None,
-                                    state_update_witnesses: Some(updates),
+                                    MerkleWitness {
+                                        leaf_index: 0,
+                                        leaf_hash: [0u8; 32],
+                                        siblings: Vec::new(),
+                                    }
+                                };
+                                updates.push(MerkleAccountUpdate {
+                                    addr: *addr,
+                                    old_balance,
+                                    new_balance,
+                                    pre_witness,
                                 });
                             }
+                            return Err(StateFraudProof {
+                                offending_height: bad_header.height,
+                                offending_block_hash: bad_hash,
+                                prev_header,
+                                bad_header: bad_header.clone(),
+                                kind: FraudProofKind::InvalidStateRoot,
+                                tx_index: 0,
+                                tx: None,
+                                tx_witness: None,
+                                pre_state_balance: None,
+                                pre_state_witness: None,
+                                nullifier_witness: None,
+                                pre_state_accounts: None,
+                                pre_nullifiers: None,
+                                block_txs: None,
+                                blame_cert: None,
+                                compact_block_txs: Some(compact_summaries),
+                                earlier_tx_summary: None,
+                                earlier_tx_witness: None,
+                                state_update_witnesses: Some(updates),
+                            });
                         }
+                    }
+
+                    // H-06: Build O(K * log N) Compressed Radix-2 SMT nullifier multiproof when
+                    // `bad_header.nullifier_root != expected_null_root` (even if `state_root` and
+                    // `supply` are exact and 100,000+ spent nullifiers exist!).
+                    if bad_header.nullifier_root != expected_null_root && !txs.is_empty() {
+                        let mut touched_nulls: BTreeSet<NullifierKey> = BTreeSet::new();
+                        for tx in txs {
+                            if tx.kind != TxKind::MintSubsidy {
+                                touched_nulls.insert((tx.sender_addr, tx.ots_leaf_index));
+                            }
+                        }
+                        let null_vec: Vec<NullifierKey> = touched_nulls.into_iter().collect();
+                        let mp_null = Self::build_nullifier_smt_multiproof(
+                            &self.spent_nullifiers,
+                            &null_vec,
+                        );
+                        let updates = vec![MerkleAccountUpdate {
+                            addr: [0u8; 32],
+                            old_balance: 0,
+                            new_balance: 0,
+                            pre_witness: mp_null,
+                        }];
+                        return Err(StateFraudProof {
+                            offending_height: bad_header.height,
+                            offending_block_hash: bad_hash,
+                            prev_header,
+                            bad_header: bad_header.clone(),
+                            kind: FraudProofKind::InvalidStateRoot,
+                            tx_index: 0,
+                            tx: None,
+                            tx_witness: None,
+                            pre_state_balance: None,
+                            pre_state_witness: None,
+                            nullifier_witness: None,
+                            pre_state_accounts: None,
+                            pre_nullifiers: None,
+                            block_txs: None,
+                            blame_cert: None,
+                            compact_block_txs: Some(compact_summaries),
+                            earlier_tx_summary: None,
+                            earlier_tx_witness: None,
+                            state_update_witnesses: Some(updates),
+                        });
                     }
 
                     // MED-02: When `txs.is_empty()`, state_root and nullifier_root MUST remain
@@ -1974,7 +2466,7 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
                 let mut pre_state_balance = None;
                 let mut pre_state_witness = None;
                 let mut nullifier_witness = None;
-                let mut pre_state_accounts = None;
+                let pre_state_accounts = None;
                 let pre_nullifiers = None;
                 let mut earlier_tx_summary = None;
                 let mut earlier_tx_witness = None;
@@ -1985,51 +2477,21 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
                     );
 
                 if kind == FraudProofKind::InsufficientBalance {
-                    let acct_leaves = Self::account_leaves(&self.balances);
-                    if let Some((pos, (_, &bal))) = self
-                        .balances
-                        .iter()
-                        .enumerate()
-                        .find(|(_, (a, _))| **a == tx.sender_addr)
-                    {
-                        pre_state_balance = Some(bal);
-                        pre_state_witness = build_merkle_witness::<H>(&acct_leaves, pos);
-                    } else {
-                        // MED-02: O(log N) Merkle adjacency non-inclusion proof proving absent
-                        // sender has balance == 0 without serializing the entire account table!
-                        pre_state_balance = Some(0);
-                        let sorted_accts: Vec<([u8; 32], u64)> =
-                            self.balances.iter().map(|(&a, &b)| (a, b)).collect();
-                        if sorted_accts.is_empty() {
-                            pre_state_accounts = Some(Vec::new());
-                        } else {
-                            let ins = sorted_accts.partition_point(|&(a, _)| a < tx.sender_addr);
-                            if ins == 0 {
-                                pre_state_accounts = Some(vec![sorted_accts[0]]);
-                                pre_state_witness = build_merkle_witness::<H>(&acct_leaves, 0);
-                            } else if ins == sorted_accts.len() {
-                                let last = sorted_accts.len() - 1;
-                                pre_state_accounts = Some(vec![sorted_accts[last]]);
-                                pre_state_witness = build_merkle_witness::<H>(&acct_leaves, last);
-                            } else {
-                                pre_state_accounts =
-                                    Some(vec![sorted_accts[ins - 1], sorted_accts[ins]]);
-                                pre_state_witness =
-                                    build_merkle_witness::<H>(&acct_leaves, ins - 1);
-                                nullifier_witness = build_merkle_witness::<H>(&acct_leaves, ins);
-                            }
-                        }
-                    }
+                    // H-06: Single O(log N) SMT inclusion/non-inclusion proof works identically for
+                    // BOTH existing senders AND unfunded/absent senders!
+                    let bal = self.balances.get(&tx.sender_addr).copied().unwrap_or(0);
+                    pre_state_balance = Some(bal);
+                    pre_state_witness = Some(Self::build_account_smt_multiproof(
+                        &self.balances,
+                        &[tx.sender_addr],
+                    ));
                 } else if kind == FraudProofKind::SpentNullifierReplay {
                     let key = (tx.sender_addr, tx.ots_leaf_index);
-                    let null_leaves = Self::nullifier_leaves(&self.spent_nullifiers);
-                    if let Some((pos, _)) = self
-                        .spent_nullifiers
-                        .iter()
-                        .enumerate()
-                        .find(|(_, k)| **k == key)
-                    {
-                        nullifier_witness = build_merkle_witness::<H>(&null_leaves, pos);
+                    if self.spent_nullifiers.contains(&key) {
+                        nullifier_witness = Some(Self::build_nullifier_smt_multiproof(
+                            &self.spent_nullifiers,
+                            &[key],
+                        ));
                     } else if let Some(earlier_idx) = txs[..idx].iter().position(|prior| {
                         prior.kind != TxKind::MintSubsidy
                             && prior.sender_addr == tx.sender_addr
@@ -2114,6 +2576,34 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
 /// Anchored pre-opening BDOZ pairwise key commitment registry:
 /// `(session_id, victim_vid, culprit_vid) -> SHA3-256 commitment` (C-03).
 pub type BdozKeyCommitmentMap = BTreeMap<(u64, u64, u64), [u8; 32]>;
+
+/// Compute the domain-scoped blinded pre-opening commitment anchoring a BDOZ pairwise MAC key
+/// `(k, s)` for `(chain_id, shard_id, epoch, session_id, victim_vid, culprit_vid)` (M-05).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_bdoz_key_commitment_scoped(
+    chain_id: u64,
+    shard_id: u16,
+    epoch: u64,
+    session_id: u64,
+    victim_vid: u64,
+    culprit_vid: u64,
+    k: u128,
+    s: u128,
+    rho: &[u8; 16],
+) -> [u8; 32] {
+    let mut preimage = [0u8; 22 + 8 + 2 + 8 + 8 + 8 + 8 + 16 + 16 + 16];
+    preimage[0..22].copy_from_slice(b"VRNM_BDOZ_KEY_COMMIT_2");
+    preimage[22..30].copy_from_slice(&chain_id.to_le_bytes());
+    preimage[30..32].copy_from_slice(&shard_id.to_le_bytes());
+    preimage[32..40].copy_from_slice(&epoch.to_le_bytes());
+    preimage[40..48].copy_from_slice(&session_id.to_le_bytes());
+    preimage[48..56].copy_from_slice(&victim_vid.to_le_bytes());
+    preimage[56..64].copy_from_slice(&culprit_vid.to_le_bytes());
+    preimage[64..80].copy_from_slice(&k.to_le_bytes());
+    preimage[80..96].copy_from_slice(&s.to_le_bytes());
+    preimage[96..112].copy_from_slice(rho);
+    crate::keccak::sha3_256(&preimage)
+}
 
 /// Compute the blinded pre-opening commitment anchoring a BDOZ pairwise MAC key `(k, s)` for
 /// `(session_id, victim_vid, culprit_vid)` prior to SPDZ opening (C-03).
@@ -2236,6 +2726,174 @@ pub fn verify_spdz_blame_transcript(
         } else {
             Err(FraudProofVerifyError::ProofDoesNotDemonstrateFraud)
         }
+    } else {
+        Err(FraudProofVerifyError::ProofDoesNotDemonstrateFraud)
+    }
+}
+
+/// Domain-scoped SPDZ blame transcript verification binding `(chain_id, shard_id, epoch)` into
+/// BDOZ key commitments (M-05).
+pub fn verify_spdz_blame_transcript_scoped(
+    cert: &BlameCertificate,
+    expected_bad_header_hash: Option<&[u8; 32]>,
+    culprit_vid: u64,
+    bdoz_key_commitments: Option<&BdozKeyCommitmentMap>,
+    chain_id: u64,
+    shard_id: u16,
+    epoch: u64,
+) -> Result<(), FraudProofVerifyError> {
+    if cert.culprit_party.is_none() {
+        return Err(FraudProofVerifyError::ProofDoesNotDemonstrateFraud);
+    }
+    let tb = &cert.transcript_bytes;
+    if tb.len() == 124 && &tb[0..4] == b"SBD2" {
+        if let Some(exp) = expected_bad_header_hash {
+            if !crate::keccak::ct_eq_32(exp, tb[4..36].try_into().unwrap()) {
+                return Err(FraudProofVerifyError::ProofDoesNotDemonstrateFraud);
+            }
+        }
+        let victim_vid = u64::from_le_bytes(tb[36..44].try_into().unwrap());
+        let rho: [u8; 16] = tb[44..60].try_into().unwrap();
+        let k = u128::from_le_bytes(tb[60..76].try_into().unwrap());
+        let s = u128::from_le_bytes(tb[76..92].try_into().unwrap());
+        let x_i = u128::from_le_bytes(tb[92..108].try_into().unwrap());
+        let bad_tag = u128::from_le_bytes(tb[108..124].try_into().unwrap());
+        if k == 0
+            || k >= crate::field::PRIME_P
+            || s >= crate::field::PRIME_P
+            || x_i >= crate::field::PRIME_P
+            || bad_tag >= crate::field::PRIME_P
+        {
+            return Err(FraudProofVerifyError::ProofDoesNotDemonstrateFraud);
+        }
+        let commitments = bdoz_key_commitments.ok_or(FraudProofVerifyError::MissingWitness)?;
+        let anchored = commitments
+            .get(&(cert.session_id, victim_vid, culprit_vid))
+            .ok_or(FraudProofVerifyError::MissingWitness)?;
+        let computed = compute_bdoz_key_commitment_scoped(
+            chain_id,
+            shard_id,
+            epoch,
+            cert.session_id,
+            victim_vid,
+            culprit_vid,
+            k,
+            s,
+            &rho,
+        );
+        if !crate::keccak::ct_eq_32(anchored, &computed) {
+            return Err(FraudProofVerifyError::ProofDoesNotDemonstrateFraud);
+        }
+        let expected_tag = crate::field::add_mod(crate::field::mul_mod(k, x_i), s);
+        if crate::field::ct_eq_u128(expected_tag, bad_tag) {
+            return Err(FraudProofVerifyError::ProofDoesNotDemonstrateFraud);
+        }
+        Ok(())
+    } else if tb.len() == 52 && &tb[0..4] == b"SNOC" {
+        if let Some(exp) = expected_bad_header_hash {
+            if !crate::keccak::ct_eq_32(exp, tb[4..36].try_into().unwrap()) {
+                return Err(FraudProofVerifyError::ProofDoesNotDemonstrateFraud);
+            }
+        }
+        let raw_elem = u128::from_le_bytes(tb[36..52].try_into().unwrap());
+        if raw_elem >= crate::field::PRIME_P {
+            Ok(())
+        } else {
+            Err(FraudProofVerifyError::ProofDoesNotDemonstrateFraud)
+        }
+    } else {
+        Err(FraudProofVerifyError::ProofDoesNotDemonstrateFraud)
+    }
+}
+
+/// Domain-scoped pre-opening SPDZ broadcast signing preimage for a BDOZ share opening binding
+/// `(chain_id, shard_id, epoch)` to prevent cross-shard/cross-chain replay (M-05).
+#[allow(clippy::too_many_arguments)]
+pub fn spdz_pre_opening_bdoz_sign_bytes_scoped(
+    chain_id: u64,
+    shard_id: u16,
+    epoch: u64,
+    context_hash: &[u8; 32],
+    session_id: u64,
+    sender_vid: u64,
+    victim_vid: u64,
+    x_i: u128,
+    tag: u128,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(130);
+    out.extend_from_slice(b"VRNM_SPDZ_OPEN_BDOZ_V5");
+    out.extend_from_slice(&chain_id.to_le_bytes());
+    out.extend_from_slice(&shard_id.to_le_bytes());
+    out.extend_from_slice(&epoch.to_le_bytes());
+    out.extend_from_slice(context_hash);
+    out.extend_from_slice(&session_id.to_le_bytes());
+    out.extend_from_slice(&sender_vid.to_le_bytes());
+    out.extend_from_slice(&victim_vid.to_le_bytes());
+    out.extend_from_slice(&x_i.to_le_bytes());
+    out.extend_from_slice(&tag.to_le_bytes());
+    out
+}
+
+/// Domain-scoped pre-opening SPDZ broadcast signing preimage for a non-canonical field element
+/// binding `(chain_id, shard_id, epoch)` to prevent cross-shard/cross-chain replay (M-05).
+pub fn spdz_pre_opening_noncanon_sign_bytes_scoped(
+    chain_id: u64,
+    shard_id: u16,
+    epoch: u64,
+    context_hash: &[u8; 32],
+    session_id: u64,
+    sender_vid: u64,
+    raw_elem: u128,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(106);
+    out.extend_from_slice(b"VRNM_SPDZ_OPEN_SNOC_V5");
+    out.extend_from_slice(&chain_id.to_le_bytes());
+    out.extend_from_slice(&shard_id.to_le_bytes());
+    out.extend_from_slice(&epoch.to_le_bytes());
+    out.extend_from_slice(context_hash);
+    out.extend_from_slice(&session_id.to_le_bytes());
+    out.extend_from_slice(&sender_vid.to_le_bytes());
+    out.extend_from_slice(&raw_elem.to_le_bytes());
+    out
+}
+
+/// Derive the domain-scoped culprit pre-opening SPDZ signing bytes from a structured `SBD2`/`SNOC`
+/// transcript binding `(chain_id, shard_id, epoch)` (M-05).
+pub fn spdz_blame_culprit_sign_bytes_scoped(
+    chain_id: u64,
+    shard_id: u16,
+    epoch: u64,
+    bad_header_hash: &[u8; 32],
+    session_id: u64,
+    culprit_vid: u64,
+    transcript_bytes: &[u8],
+) -> Result<Vec<u8>, FraudProofVerifyError> {
+    if transcript_bytes.len() == 124 && &transcript_bytes[0..4] == b"SBD2" {
+        let victim_vid = u64::from_le_bytes(transcript_bytes[36..44].try_into().unwrap());
+        let x_i = u128::from_le_bytes(transcript_bytes[92..108].try_into().unwrap());
+        let bad_tag = u128::from_le_bytes(transcript_bytes[108..124].try_into().unwrap());
+        Ok(spdz_pre_opening_bdoz_sign_bytes_scoped(
+            chain_id,
+            shard_id,
+            epoch,
+            bad_header_hash,
+            session_id,
+            culprit_vid,
+            victim_vid,
+            x_i,
+            bad_tag,
+        ))
+    } else if transcript_bytes.len() == 52 && &transcript_bytes[0..4] == b"SNOC" {
+        let raw_elem = u128::from_le_bytes(transcript_bytes[36..52].try_into().unwrap());
+        Ok(spdz_pre_opening_noncanon_sign_bytes_scoped(
+            chain_id,
+            shard_id,
+            epoch,
+            bad_header_hash,
+            session_id,
+            culprit_vid,
+            raw_elem,
+        ))
     } else {
         Err(FraudProofVerifyError::ProofDoesNotDemonstrateFraud)
     }
@@ -2567,8 +3225,21 @@ pub fn verify_state_fraud_proof_with_epoch_minted<H: StateHash256, V: TxAuthVeri
                 return Err(FraudProofVerifyError::InvalidMerkleWitness);
             }
             if let Some(null_w) = proof.nullifier_witness.as_ref() {
-                let expected_null_leaf =
-                    hash_nullifier_leaf::<H>(&(tx.sender_addr, tx.ots_leaf_index));
+                let nk = (tx.sender_addr, tx.ots_leaf_index);
+                let expected_null_leaf = hash_nullifier_leaf::<H>(&nk);
+                if let Some(pruned) = unpack_smt_multiproof::<H>(null_w, SMT_MULTIPROOF_NULL_MAGIC)
+                {
+                    let mut prefix = [0u8; 32];
+                    let root = pruned.validate_and_hash::<H>(0, &mut prefix)?;
+                    if root != proof.prev_header.nullifier_root {
+                        return Err(FraudProofVerifyError::InvalidMerkleWitness);
+                    }
+                    let smt_k = smt_null_key::<H>(&nk);
+                    match pruned.lookup(&smt_k, 0)? {
+                        Some(vh) if vh == expected_null_leaf => return Ok(()),
+                        _ => return Err(FraudProofVerifyError::InvalidMerkleWitness),
+                    }
+                }
                 if null_w.leaf_hash != expected_null_leaf
                     || !verify_merkle_witness::<H>(null_w, &proof.prev_header.nullifier_root)
                 {
@@ -2658,7 +3329,26 @@ pub fn verify_state_fraud_proof_with_epoch_minted<H: StateHash256, V: TxAuthVeri
                 return Err(FraudProofVerifyError::InvalidMerkleWitness);
             }
             if let Some(pre_w) = proof.pre_state_witness.as_ref() {
-                if pre_w.leaf_hash == hash_account_leaf::<H>(&tx.sender_addr, pre_bal) {
+                if let Some(pruned) = unpack_smt_multiproof::<H>(pre_w, SMT_MULTIPROOF_ACCT_MAGIC) {
+                    let mut prefix = [0u8; 32];
+                    let root = pruned.validate_and_hash::<H>(0, &mut prefix)?;
+                    if root != proof.prev_header.state_root {
+                        return Err(FraudProofVerifyError::InvalidMerkleWitness);
+                    }
+                    let smt_k = smt_acct_key::<H>(&tx.sender_addr);
+                    match pruned.lookup(&smt_k, 0)? {
+                        Some(vh) => {
+                            if vh != hash_account_leaf::<H>(&tx.sender_addr, pre_bal) {
+                                return Err(FraudProofVerifyError::InvalidMerkleWitness);
+                            }
+                        }
+                        None => {
+                            if pre_bal != 0 {
+                                return Err(FraudProofVerifyError::InvalidMerkleWitness);
+                            }
+                        }
+                    }
+                } else if pre_w.leaf_hash == hash_account_leaf::<H>(&tx.sender_addr, pre_bal) {
                     // Direct inclusion witness for existing sender account.
                     if !verify_merkle_witness::<H>(pre_w, &proof.prev_header.state_root) {
                         return Err(FraudProofVerifyError::InvalidMerkleWitness);
@@ -2865,15 +3555,189 @@ pub fn verify_state_fraud_proof_with_epoch_minted<H: StateHash256, V: TxAuthVeri
             }
         }
         FraudProofKind::InvalidStateRoot => {
-            // H-15: Compact `O(K * log N)` incremental Merkle state-update verification!
+            // H-06: Single O(log N) Merkle witness proving block exceeded MAX_BLOCK_TXS!
+            if let (Some(over_s), Some(over_w)) =
+                (&proof.earlier_tx_summary, &proof.earlier_tx_witness)
+            {
+                if over_w.leaf_index >= MAX_BLOCK_TXS as u64
+                    && over_w.leaf_hash == over_s.leaf_hash::<H>()
+                    && verify_merkle_witness::<H>(over_w, &proof.bad_header.tx_root)
+                {
+                    return Ok(());
+                } else {
+                    return Err(FraudProofVerifyError::InvalidMerkleWitness);
+                }
+            }
+
+            // H-06 & H-15: Compact `O(K * log N)` SMT multiproof verification for BOTH account
+            // `state_root` (including brand-new account insertions!) AND `nullifier_root` erasure!
             if let (Some(summaries), Some(updates)) =
                 (&proof.compact_block_txs, &proof.state_update_witnesses)
             {
+                if summaries.len() > MAX_BLOCK_TXS || updates.is_empty() {
+                    return Err(FraudProofVerifyError::InvalidMerkleWitness);
+                }
                 let tx_leaves: Vec<[u8; 32]> =
                     summaries.iter().map(CompactTxSummary::leaf_hash::<H>).collect();
                 if compute_merkle_root::<H>(&tx_leaves) != proof.bad_header.tx_root {
                     return Err(FraudProofVerifyError::InvalidMerkleWitness);
                 }
+
+                // Path A: SMT nullifier-root multiproof (`SMTN`).
+                if let Some(mut pruned_null) =
+                    unpack_smt_multiproof::<H>(&updates[0].pre_witness, SMT_MULTIPROOF_NULL_MAGIC)
+                {
+                    let mut prefix = [0u8; 32];
+                    let pre_null_root = pruned_null.validate_and_hash::<H>(0, &mut prefix)?;
+                    if pre_null_root != proof.prev_header.nullifier_root {
+                        return Err(FraudProofVerifyError::InvalidMerkleWitness);
+                    }
+                    let mut touched_nulls: BTreeSet<NullifierKey> = BTreeSet::new();
+                    for tx in summaries {
+                        if tx.kind != TxKind::MintSubsidy {
+                            touched_nulls.insert((tx.sender_addr, tx.ots_leaf_index));
+                        }
+                    }
+                    for nk in touched_nulls {
+                        let smt_k = smt_null_key::<H>(&nk);
+                        let leaf_val = hash_nullifier_leaf::<H>(&nk);
+                        pruned_null.upsert(smt_k, leaf_val, 0)?;
+                    }
+                    let expected_post_null_root = pruned_null.root_hash::<H>();
+                    return if expected_post_null_root != proof.bad_header.nullifier_root {
+                        Ok(())
+                    } else {
+                        Err(FraudProofVerifyError::ProofDoesNotDemonstrateFraud)
+                    };
+                }
+
+                // Path B: SMT account-state-root multiproof (`SMTA`, supports new & existing accounts).
+                if let Some(mut pruned_acct) =
+                    unpack_smt_multiproof::<H>(&updates[0].pre_witness, SMT_MULTIPROOF_ACCT_MAGIC)
+                {
+                    let mut prefix = [0u8; 32];
+                    let pre_state_root = pruned_acct.validate_and_hash::<H>(0, &mut prefix)?;
+                    if pre_state_root != proof.prev_header.state_root {
+                        return Err(FraudProofVerifyError::InvalidMerkleWitness);
+                    }
+                    let mut touched: BTreeSet<[u8; 32]> = BTreeSet::new();
+                    for tx in summaries {
+                        match tx.kind {
+                            TxKind::ExpressTransfer => {
+                                touched.insert(tx.sender_addr);
+                                touched.insert(tx.recipient_addr);
+                            }
+                            TxKind::ShieldDeposit => {
+                                touched.insert(tx.sender_addr);
+                            }
+                            TxKind::ShieldWithdraw | TxKind::MintSubsidy => {
+                                touched.insert(tx.recipient_addr);
+                            }
+                        }
+                    }
+                    if touched.is_empty() || updates.len() != touched.len() {
+                        return Err(FraudProofVerifyError::InvalidMerkleWitness);
+                    }
+                    let mut bal_map: BTreeMap<[u8; 32], u64> = BTreeMap::new();
+                    for (u, &expected_addr) in updates.iter().zip(touched.iter()) {
+                        if u.addr != expected_addr {
+                            return Err(FraudProofVerifyError::InvalidMerkleWitness);
+                        }
+                        let smt_k = smt_acct_key::<H>(&u.addr);
+                        match pruned_acct.lookup(&smt_k, 0)? {
+                            Some(vh) => {
+                                if vh != hash_account_leaf::<H>(&u.addr, u.old_balance) {
+                                    return Err(FraudProofVerifyError::InvalidMerkleWitness);
+                                }
+                            }
+                            None => {
+                                if u.old_balance != 0 {
+                                    return Err(FraudProofVerifyError::InvalidMerkleWitness);
+                                }
+                            }
+                        }
+                        bal_map.insert(u.addr, u.old_balance);
+                    }
+                    // Replay every tx sequentially against the verified touched accounts!
+                    for tx in summaries {
+                        match tx.kind {
+                            TxKind::MintSubsidy => {
+                                let e = bal_map
+                                    .get_mut(&tx.recipient_addr)
+                                    .ok_or(FraudProofVerifyError::InvalidMerkleWitness)?;
+                                *e = e
+                                    .checked_add(tx.amount)
+                                    .ok_or(FraudProofVerifyError::ProofDoesNotDemonstrateFraud)?;
+                            }
+                            TxKind::ExpressTransfer => {
+                                let debit = tx
+                                    .amount
+                                    .checked_add(tx.fee_burn)
+                                    .ok_or(FraudProofVerifyError::ProofDoesNotDemonstrateFraud)?;
+                                if tx.amount == 0 || tx.sender_addr == tx.recipient_addr {
+                                    return Err(FraudProofVerifyError::ProofDoesNotDemonstrateFraud);
+                                }
+                                let sb = bal_map
+                                    .get_mut(&tx.sender_addr)
+                                    .ok_or(FraudProofVerifyError::InvalidMerkleWitness)?;
+                                if *sb < debit {
+                                    return Err(FraudProofVerifyError::ProofDoesNotDemonstrateFraud);
+                                }
+                                *sb -= debit;
+                                let rb = bal_map
+                                    .get_mut(&tx.recipient_addr)
+                                    .ok_or(FraudProofVerifyError::InvalidMerkleWitness)?;
+                                *rb = rb
+                                    .checked_add(tx.amount)
+                                    .ok_or(FraudProofVerifyError::ProofDoesNotDemonstrateFraud)?;
+                            }
+                            TxKind::ShieldDeposit => {
+                                let debit = tx
+                                    .amount
+                                    .checked_add(tx.fee_burn)
+                                    .ok_or(FraudProofVerifyError::ProofDoesNotDemonstrateFraud)?;
+                                if tx.amount == 0 {
+                                    return Err(FraudProofVerifyError::ProofDoesNotDemonstrateFraud);
+                                }
+                                let sb = bal_map
+                                    .get_mut(&tx.sender_addr)
+                                    .ok_or(FraudProofVerifyError::InvalidMerkleWitness)?;
+                                if *sb < debit {
+                                    return Err(FraudProofVerifyError::ProofDoesNotDemonstrateFraud);
+                                }
+                                *sb -= debit;
+                            }
+                            TxKind::ShieldWithdraw => {
+                                if tx.amount == 0 {
+                                    return Err(FraudProofVerifyError::ProofDoesNotDemonstrateFraud);
+                                }
+                                let rb = bal_map
+                                    .get_mut(&tx.recipient_addr)
+                                    .ok_or(FraudProofVerifyError::InvalidMerkleWitness)?;
+                                *rb = rb
+                                    .checked_add(tx.amount)
+                                    .ok_or(FraudProofVerifyError::ProofDoesNotDemonstrateFraud)?;
+                            }
+                        }
+                    }
+                    for u in updates {
+                        let expected_new = bal_map[&u.addr];
+                        if u.new_balance != expected_new {
+                            return Err(FraudProofVerifyError::InvalidMerkleWitness);
+                        }
+                        let smt_k = smt_acct_key::<H>(&u.addr);
+                        let new_leaf = hash_account_leaf::<H>(&u.addr, expected_new);
+                        pruned_acct.upsert(smt_k, new_leaf, 0)?;
+                    }
+                    let expected_post_root = pruned_acct.root_hash::<H>();
+                    return if expected_post_root != proof.bad_header.state_root {
+                        Ok(())
+                    } else {
+                        Err(FraudProofVerifyError::ProofDoesNotDemonstrateFraud)
+                    };
+                }
+
+                // Legacy dense-Merkle incremental update path.
                 let mut touched: BTreeSet<[u8; 32]> = BTreeSet::new();
                 for tx in summaries {
                     match tx.kind {
@@ -3828,9 +4692,12 @@ mod tests {
             acct[0..4].copy_from_slice(&(i + 100).to_le_bytes());
             init_txs.push(signed_tx(TxKind::ExpressTransfer, alice, acct, 10_000, 0, i as u64));
         }
-        let hdr_setup = engine
-            .apply_block_verified_at_epoch(2, &init_txs, &verifier)
-            .unwrap();
+        let mut hdr_setup = engine.tip_header().clone();
+        for chunk in init_txs.chunks(MAX_BLOCK_TXS) {
+            hdr_setup = engine
+                .apply_block_verified_at_epoch(2, chunk, &verifier)
+                .unwrap();
+        }
         let mut big_txs = Vec::new();
         for i in 0..12u64 {
             let mut tx = signed_tx(TxKind::ExpressTransfer, alice, bob, 100, 10, 1000 + i);
@@ -4043,9 +4910,9 @@ mod tests {
             .audit_proposed_block(&forged_state_hdr, &[it_tx.clone()], &full_v)
             .unwrap_err();
         assert_eq!(fp_c10.kind, FraudProofKind::InvalidStateRoot);
-        assert!(fp_c10.pre_state_accounts.is_some());
+        assert!(fp_c10.state_update_witnesses.is_some() && fp_c10.pre_state_accounts.is_none());
         verify_state_fraud_proof::<DefaultFieldSpongeHash256, _>(&fp_c10, &stateless_v)
-            .expect("C-10: stateless verifier MUST accept full-table InvalidStateRoot with ItUss tx");
+            .expect("C-10/H-06: stateless verifier MUST accept compact SMT InvalidStateRoot with ItUss tx");
 
         // Soundness check: honest post-state & post-nullifier roots MUST still be rejected!
         let h2_honest = engine
@@ -4060,6 +4927,153 @@ mod tests {
             verify_state_fraud_proof::<DefaultFieldSpongeHash256, _>(&fake_fp, &stateless_v)
                 .is_err(),
             "C-10: honest block with ItUss tx MUST NEVER be falsely slashed"
+        );
+    }
+
+    #[test]
+    fn test_r11_h06_l02_smt_new_account_nullifier_erasure_oversized_block_and_cw_digest() {
+        let verifier = MockOtsVerifier;
+        let mut engine = DeterministicStateEngine::<DefaultFieldSpongeHash256>::genesis();
+        let alice = [0xA1u8; 32];
+        let mint0 = ValidatedTx {
+            kind: TxKind::MintSubsidy,
+            sender_addr: [0u8; 32],
+            recipient_addr: alice,
+            amount: epoch_reward(0),
+            fee_burn: 0,
+            ots_leaf_index: 0,
+            auth_payload: Vec::new(),
+        };
+        engine
+            .apply_block_verified_at_epoch(0, &[mint0], &verifier)
+            .unwrap();
+
+        // Populate 400 accounts and 400 spent nullifiers (well above the legacy 372-entry 15,360 B ceiling!).
+        let mut setup_txs = Vec::with_capacity(400);
+        for i in 0..400u32 {
+            let mut acct = [0u8; 32];
+            acct[0..4].copy_from_slice(&(i + 1).to_le_bytes());
+            acct[4] = 0x55;
+            setup_txs.push(signed_tx(
+                TxKind::ExpressTransfer,
+                alice,
+                acct,
+                1_000,
+                0,
+                i as u64,
+            ));
+        }
+        let mut tip = engine.tip_header().clone();
+        for chunk in setup_txs.chunks(MAX_BLOCK_TXS) {
+            tip = engine
+                .apply_block_verified_at_epoch(1, chunk, &verifier)
+                .unwrap();
+        }
+        assert!(engine.balances.len() >= 400);
+        assert!(engine.spent_nullifiers.len() >= 400);
+
+        // H-06 Attack 1: Forge state_root while creating a BRAND-NEW account on a 400+ account tree.
+        let brand_new = [0xFAu8; 32];
+        let new_acct_tx = signed_tx(TxKind::ExpressTransfer, alice, brand_new, 1, 0, 9_001);
+        let new_leaves = vec![new_acct_tx.leaf_hash::<DefaultFieldSpongeHash256>()];
+        let mut eng_clone = engine.clone();
+        let honest_new_hdr = eng_clone
+            .apply_block_verified_at_epoch(2, &[new_acct_tx.clone()], &verifier)
+            .unwrap();
+        let mut forged_new_hdr = honest_new_hdr.clone();
+        forged_new_hdr.state_root[0] ^= 0xFF;
+        let fp_new = engine
+            .audit_proposed_block(&forged_new_hdr, &[new_acct_tx.clone()], &verifier)
+            .unwrap_err();
+        assert_eq!(fp_new.kind, FraudProofKind::InvalidStateRoot);
+        let wire_new = fp_new
+            .try_to_compact_fraud_bytes()
+            .expect("H-06: new-account InvalidStateRoot MUST fit under 15,360 B");
+        assert!(wire_new.len() <= COMPACT_FRAUD_MAX_BYTES);
+        let dec_new = StateFraudProof::from_compact_fraud_bytes(&wire_new).unwrap();
+        verify_state_fraud_proof::<DefaultFieldSpongeHash256, _>(&dec_new, &verifier)
+            .expect("H-06: compact SMT new-account InvalidStateRoot MUST verify statelessly");
+
+        // Soundness: honest header must NOT verify as fraud.
+        let mut fake_ok = dec_new;
+        fake_ok.bad_header = honest_new_hdr.clone();
+        fake_ok.offending_block_hash = honest_new_hdr.header_hash::<DefaultFieldSpongeHash256>();
+        assert!(verify_state_fraud_proof::<DefaultFieldSpongeHash256, _>(&fake_ok, &verifier).is_err());
+
+        // H-06 Attack 2: Keep state_root and supply EXACT, wipe ONLY nullifier_root on 400+ nullifiers.
+        let mut wiped_null_hdr = honest_new_hdr.clone();
+        wiped_null_hdr.nullifier_root = [0x00u8; 32];
+        let fp_null = engine
+            .audit_proposed_block(&wiped_null_hdr, &[new_acct_tx], &verifier)
+            .unwrap_err();
+        assert_eq!(fp_null.kind, FraudProofKind::InvalidStateRoot);
+        let wire_null = fp_null
+            .try_to_compact_fraud_bytes()
+            .expect("H-06: nullifier_root-only erasure MUST fit under 15,360 B");
+        assert!(wire_null.len() <= COMPACT_FRAUD_MAX_BYTES);
+        let dec_null = StateFraudProof::from_compact_fraud_bytes(&wire_null).unwrap();
+        verify_state_fraud_proof::<DefaultFieldSpongeHash256, _>(&dec_null, &verifier)
+            .expect("H-06: compact SMT nullifier_root erasure MUST verify statelessly");
+
+        // H-06 Attack 3: Pad a block with 129 valid dummy txs + 1 overdraft tx (>= 124 txs).
+        let mut padded_txs = Vec::with_capacity(130);
+        for i in 0..129u64 {
+            padded_txs.push(signed_tx(TxKind::ExpressTransfer, alice, brand_new, 1, 0, 20_000 + i));
+        }
+        padded_txs.push(signed_tx(
+            TxKind::ExpressTransfer,
+            brand_new,
+            alice,
+            u64::MAX / 4,
+            0,
+            20_500,
+        ));
+        assert_eq!(
+            engine.apply_block_verified_at_epoch(2, &padded_txs, &verifier),
+            Err(FraudProofKind::InvalidStateRoot)
+        );
+        let padded_leaves: Vec<[u8; 32]> = padded_txs
+            .iter()
+            .map(ValidatedTx::leaf_hash::<DefaultFieldSpongeHash256>)
+            .collect();
+        let mut zero_e2_sup = tip.supply;
+        zero_e2_sup.minted_in_current_epoch = 0;
+        let bad_padded_hdr = BlockValidityHeader {
+            height: tip.height + 1,
+            epoch: 2,
+            prev_block_hash: tip.header_hash::<DefaultFieldSpongeHash256>(),
+            state_root: tip.state_root,
+            tx_root: compute_merkle_root::<DefaultFieldSpongeHash256>(&padded_leaves),
+            nullifier_root: tip.nullifier_root,
+            supply: zero_e2_sup,
+        };
+        let fp_pad = engine
+            .audit_proposed_block(&bad_padded_hdr, &padded_txs, &verifier)
+            .unwrap_err();
+        let wire_pad = fp_pad
+            .try_to_compact_fraud_bytes()
+            .expect("H-06: 130-tx padded block fraud proof MUST fit under 15,360 B");
+        assert!(wire_pad.len() <= 2_048);
+        let dec_pad = StateFraudProof::from_compact_fraud_bytes(&wire_pad).unwrap();
+        verify_state_fraud_proof::<DefaultFieldSpongeHash256, _>(&dec_pad, &verifier)
+            .expect("H-06: oversized padded block proof MUST verify statelessly");
+        let _ = new_leaves;
+
+        // L-02: compute_it_cw_state_digest MUST bind spent_nullifiers and tip_header.epoch.
+        let d_base = engine.compute_it_cw_state_digest(11, 22, 33, 44);
+        let mut eng_diff_null = engine.clone();
+        eng_diff_null.spent_nullifiers.insert(([0x99; 32], 777));
+        assert_ne!(
+            d_base,
+            eng_diff_null.compute_it_cw_state_digest(11, 22, 33, 44),
+            "L-02: CW state digest MUST commit to spent_nullifiers"
+        );
+        let mut eng_diff_ep = engine.clone();
+        eng_diff_ep.tip_header.epoch += 1;
+        assert_ne!(
+            d_base,
+            eng_diff_ep.compute_it_cw_state_digest(11, 22, 33, 44),
+            "L-02: CW state digest MUST commit to tip_header.epoch"
         );
     }
 }
