@@ -150,10 +150,14 @@ use vernam_rs::storage::{
 #[cfg(all(feature = "testnet-http", not(feature = "mainnet")))]
 use vernam_rs::testnet_server::{TestnetConfig, TestnetServer};
 #[cfg(not(feature = "mainnet"))]
-use vernam_rs::testnet_server::{parse_hex_32, parse_json_u64_array};
-use vernam_rs::testnet_server::{
-    devnet_genesis_validator_pubkeys, format_validator_pubkeys_json, load_checkpoints_file,
-    load_validator_pubkeys_file, parse_hex_u128, parse_json_str, parse_json_u64,
+use vernam_rs::testnet_server::devnet_genesis_validator_pubkeys;
+#[cfg(not(feature = "mainnet"))]
+use vernam_rs::wire_json::{
+    parse_hex_32, parse_hex_u128, parse_json_str, parse_json_u64_array,
+};
+use vernam_rs::wire_json::{
+    format_validator_pubkeys_json, is_devnet_genesis_validator_pubkey, load_checkpoints_file,
+    load_validator_pubkeys_file, parse_json_u64,
 };
 #[cfg(not(feature = "mainnet"))]
 use vernam_rs::tokenomics::{
@@ -181,10 +185,9 @@ use vernam_rs::validator_daemon::{
 use vernam_rs::vault_recovery::{
     compute_blinded_helper_share, prepare_recovery_blinding, recover_single_share_at_x,
 };
-use vernam_rs::wallet::{
-    DEFAULT_NODE_URL, VernamWallet, WalletConfig, WalletMetadata, WalletRpcClient,
-    validate_wallet_name,
-};
+#[cfg(not(feature = "mainnet"))]
+use vernam_rs::wallet::{VernamWallet, WalletConfig, WalletMetadata};
+use vernam_rs::wallet::{DEFAULT_NODE_URL, WalletRpcClient, validate_wallet_name};
 
 #[cfg(not(feature = "mainnet"))]
 fn fmt_vrnm(verns: u64) -> String {
@@ -482,9 +485,13 @@ fn resolve_passphrase(args: &[String]) -> Result<Option<ZeroizePassphrase>, Stri
     }
     if let Ok(env_pw) = env::var("VRNM_WALLET_PASSPHRASE") {
         let buf = ZeroizePassphrase(env_pw.into_bytes());
-        if !buf.0.is_empty() {
-            return Ok(Some(buf));
+        if buf.0.is_empty() {
+            return Err(
+                "L-25: VRNM_WALLET_PASSPHRASE is set but empty; refusing silent downgrade to unencrypted mode"
+                    .to_string(),
+            );
         }
+        return Ok(Some(buf));
     }
     if let Some(cli_pw) = get_flag(args, "--passphrase") {
         let buf = ZeroizePassphrase(cli_pw.into_bytes());
@@ -510,12 +517,162 @@ fn resolve_passphrase(args: &[String]) -> Result<Option<ZeroizePassphrase>, Stri
     Ok(None)
 }
 
+/// H-19: Maximum bytes allowed for small CLI sequence/HWM control files (`tx_nonce.seq`,
+/// `watch_min_leaf.seq`, `watch_min_uss.seq`, `<wal>.hwm`).
+const MAX_CLI_SMALL_FILE_BYTES: u64 = 4_096;
+
+/// H-19: Create directory hierarchy with `0700` permissions on Unix without `0755 -> 0700` race.
+fn create_dir_all_0700(dir: &Path) -> Result<(), String> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(dir)
+        .map_err(|e| format!("create_dir_all_0700 '{}': {e}", dir.display()))
+}
+
+/// H-19: Bounded regular-file reader using `O_NOFOLLOW`, `fstat` regular-file verification,
+/// optional `0600` (`mode & 0o077 == 0`) check, and hard byte cap (`max_bytes`).
+fn read_bounded_regular_file(
+    path: &Path,
+    max_bytes: u64,
+    require_0600: bool,
+) -> Result<Option<Vec<u8>>, String> {
+    use std::io::Read;
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        if UNIX_O_NOFOLLOW != 0 {
+            opts.custom_flags(UNIX_O_NOFOLLOW);
+        }
+    }
+    let file = match opts.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(format!(
+                "H-19: failed to open '{}' (O_NOFOLLOW): {e}",
+                path.display()
+            ));
+        }
+    };
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("H-19: stat '{}': {e}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "H-19: '{}' must be a regular file (refusing symlink/FIFO/directory)",
+            path.display()
+        ));
+    }
+    #[cfg(unix)]
+    if require_0600 {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode() & 0o777;
+        if (mode & 0o077) != 0 {
+            return Err(format!(
+                "H-19: '{}' has overly permissive mode {:04o}; expected 0600",
+                path.display(),
+                mode
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = require_0600;
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "H-19: '{}' size {} exceeds maximum {} bytes",
+            path.display(),
+            meta.len(),
+            max_bytes
+        ));
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("H-19: read '{}': {e}", path.display()))?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(format!(
+            "H-19: '{}' exceeded maximum {} bytes during read",
+            path.display(),
+            max_bytes
+        ));
+    }
+    Ok(Some(buf))
+}
+
+/// H-19: Acquire an exclusive `O_NOFOLLOW` regular-file advisory lock (`<path>.lock`) to
+/// serialize concurrent CLI updates to `.seq` counter files.
+fn acquire_seq_file_lock(seq_path: &Path) -> Result<fs::File, String> {
+    let parent = seq_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    create_dir_all_0700(parent)?;
+    let mut lock_os = seq_path.as_os_str().to_os_string();
+    lock_os.push(".lock");
+    let lock_path = PathBuf::from(lock_os);
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+        if UNIX_O_NOFOLLOW != 0 {
+            opts.custom_flags(UNIX_O_NOFOLLOW);
+        }
+    }
+    let file = opts
+        .open(&lock_path)
+        .map_err(|e| format!("H-19: open seq lock '{}' (O_NOFOLLOW): {e}", lock_path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("H-19: stat seq lock '{}': {e}", lock_path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "H-19: seq lock '{}' is not a regular file",
+            lock_path.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("H-19: chmod seq lock '{}': {e}", lock_path.display()))?;
+    }
+    file.try_lock().map_err(|_| {
+        format!(
+            "H-19: sequence file '{}' is exclusively locked by another concurrent CLI invocation",
+            seq_path.display()
+        )
+    })?;
+    Ok(file)
+}
+
+fn read_seq_u64(seq_path: &Path) -> Result<u64, String> {
+    match read_bounded_regular_file(seq_path, MAX_CLI_SMALL_FILE_BYTES, false)? {
+        None => Ok(0),
+        Some(raw) => {
+            let s = std::str::from_utf8(&raw)
+                .map_err(|_| format!("H-19: non-UTF-8 sequence file '{}'", seq_path.display()))?;
+            s.trim()
+                .parse::<u64>()
+                .map_err(|_| format!("H-19: corrupt integer in '{}'", seq_path.display()))
+        }
+    }
+}
+
 /// Live Wallet Repeat-Send Nonce UX Fix:
 /// Compute a strictly monotonically increasing unique `nonce` so back-to-back sends of the
 /// same amount to the same recipient NEVER produce an identical `tx_hash` or trigger WAL
 /// crash-retry leaf-0 replay! Persists `next_nonce` atomically (`0600` + `sync_all` + atomic
-/// rename + parent-dir `fsync`, M-30) to `<wallet_dir>/tx_nonce.seq` (or
-/// `~/.vernam/nonce_<addr16>.seq`).
+/// rename + parent-dir `fsync`, M-30, H-19 locked + O_NOFOLLOW + bounded read).
 fn resolve_auto_nonce(
     wallet_dir_opt: Option<&Path>,
     addr: &VernamAddress,
@@ -526,10 +683,8 @@ fn resolve_auto_nonce(
         Some(d) => d.join("tx_nonce.seq"),
         None => wallet_base_dir().join(format!("nonce_{}.seq", &addr.to_hex()[..16])),
     };
-    let local_next: u64 = fs::read_to_string(&seq_path)
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .unwrap_or(0);
+    let _lock = acquire_seq_file_lock(&seq_path)?;
+    let local_next: u64 = read_seq_u64(&seq_path)?;
     let chosen = match explicit_nonce {
         Some(n) => n,
         None => onchain_next_nonce.unwrap_or(0).max(local_next),
@@ -592,13 +747,46 @@ fn resolve_prepare_tx_min_leaf(
         Some(d) => d.join("watch_min_leaf.seq"),
         None => wallet_base_dir().join(format!("watch_leaf_{}.seq", &addr.to_hex()[..16])),
     };
-    let local_next_leaf: u32 = fs::read_to_string(&seq_path)
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .unwrap_or(0);
+    let _lock = acquire_seq_file_lock(&seq_path)?;
+    let local_next_u64 = read_seq_u64(&seq_path)?;
+    let local_next_leaf = u32::try_from(local_next_u64)
+        .map_err(|_| format!("H-19: watch_min_leaf.seq overflow in '{}'", seq_path.display()))?;
     let resolved = resolve_safe_min_leaf(args, local_next_leaf, acct_json)?
         .unwrap_or(local_next_leaf);
     Ok((resolved, seq_path))
+}
+
+/// M-25: Track a separate local watch-only USS slot floor in `<watch_dir>/watch_min_uss.seq`
+/// (or `~/.vernam/wallets/watch_uss_<addr16>.seq`) independently from `watch_min_leaf.seq` so
+/// untrusted RPC fast-forwards cannot compound across leaf + USS floors or misalign hybrid wallets.
+fn resolve_prepare_tx_min_uss_slot(
+    args: &[String],
+    watch_dir_opt: Option<&Path>,
+    addr: &VernamAddress,
+    acct_json: Option<&str>,
+) -> Result<(u64, PathBuf), String> {
+    let seq_path = match watch_dir_opt {
+        Some(d) => d.join("watch_min_uss.seq"),
+        None => wallet_base_dir().join(format!("watch_uss_{}.seq", &addr.to_hex()[..16])),
+    };
+    let _lock = acquire_seq_file_lock(&seq_path)?;
+    let local_next_uss = read_seq_u64(&seq_path)?;
+    let resolved = resolve_safe_min_uss_slot(args, local_next_uss, acct_json)?
+        .unwrap_or(local_next_uss);
+    Ok((resolved, seq_path))
+}
+
+/// Durably persist the watch-only USS slot floor with exclusive lock + `0600` atomic write (`M-25`, `H-19`).
+fn persist_prepare_tx_uss_floor(seq_path: &Path, used_or_min_uss: u64) -> Result<(), String> {
+    let _lock = acquire_seq_file_lock(seq_path)?;
+    let cur = read_seq_u64(seq_path)?;
+    let next = used_or_min_uss.max(cur).saturating_add(1);
+    write_file_atomic_0600(seq_path, format!("{next}\n").as_bytes()).map_err(|e| {
+        format!(
+            "M-25: failed to durably persist prepare-tx USS floor '{}': {e}",
+            seq_path.display()
+        )
+    })
 }
 
 /// H-13: Resolve safe `min_unused_uss_slot` for `HybridDual` backup-restore fast-forward,
@@ -645,13 +833,12 @@ fn require_uss_book_for_hybrid(wallet_dir: &Path) -> Result<PathBuf, String> {
     Ok(uss_path)
 }
 
-/// Durably persist the watch-only leaf floor with `0600` atomic write + `fsync`, propagating
-/// I/O errors fail-closed (M-30).
+/// Durably persist the watch-only leaf floor with exclusive lock + `0600` atomic write + `fsync`,
+/// propagating I/O errors fail-closed (`M-30`, `H-19`).
 fn persist_prepare_tx_leaf_floor(seq_path: &Path, used_or_min_leaf: u32) -> Result<(), String> {
-    let cur: u32 = fs::read_to_string(seq_path)
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .unwrap_or(0);
+    let _lock = acquire_seq_file_lock(seq_path)?;
+    let cur = u32::try_from(read_seq_u64(seq_path)?)
+        .map_err(|_| format!("H-19: watch_min_leaf.seq overflow in '{}'", seq_path.display()))?;
     let next = used_or_min_leaf.max(cur).saturating_add(1);
     write_file_atomic_0600(seq_path, format!("{next}\n").as_bytes()).map_err(|e| {
         format!(
@@ -685,9 +872,9 @@ fn resolve_server_validator_keys(
 
     let (keys, is_explicit) = if let Some(path_str) = explicit_path {
         let loaded = load_validator_pubkeys_file(Path::new(&path_str))?;
-        if hardened {
+        if hardened || cfg!(feature = "mainnet") {
             for pk in &loaded {
-                if vernam_rs::testnet_server::is_devnet_genesis_validator_pubkey(pk) {
+                if is_devnet_genesis_validator_pubkey(pk) {
                     return Err(format!(
                         "H-31: {server_name} --hardened rejects publicly derivable devnet genesis validator key for validator_id {} in '{}'",
                         pk.validator_id, path_str
@@ -696,13 +883,23 @@ fn resolve_server_validator_keys(
             }
         }
         (loaded, true)
-    } else if hardened {
+    } else if hardened || cfg!(feature = "mainnet") {
         return Err(format!(
-            "C-13: {server_name} --hardened requires explicit validator public keys via --validator-keys <path> (or --validator-pubkeys / VRNM_VALIDATOR_KEYS_FILE); refusing to boot with empty or devnet-default ValidatorAuthRegistry"
+            "C-13: {server_name} --hardened/mainnet requires explicit validator public keys via --validator-keys <path> (or --validator-pubkeys / VRNM_VALIDATOR_KEYS_FILE); refusing to boot with empty or devnet-default ValidatorAuthRegistry"
         ));
     } else {
-        let n = committee_size.max(1);
-        (devnet_genesis_validator_pubkeys(n), false)
+        #[cfg(feature = "mainnet")]
+        {
+            let _ = committee_size;
+            return Err(format!(
+                "M-24: {server_name} cannot derive devnet genesis validator keys in mainnet builds"
+            ));
+        }
+        #[cfg(not(feature = "mainnet"))]
+        {
+            let n = committee_size.max(1);
+            (devnet_genesis_validator_pubkeys(n), false)
+        }
     };
 
     if let Some(export_path) = get_flag(args, "--validator-keys-export") {
@@ -787,6 +984,7 @@ fn validate_etsi_peer_id(peer_id: &str) -> Result<(), String> {
 }
 
 /// Check if a host literal (without port) is syntactically a loopback IP or `localhost`.
+#[cfg(any(not(feature = "mainnet"), test))]
 fn is_literal_loopback_or_localhost(host: &str) -> bool {
     let bare = host.trim_matches(|c| c == '[' || c == ']');
     if bare.eq_ignore_ascii_case("localhost") {
@@ -797,6 +995,7 @@ fn is_literal_loopback_or_localhost(host: &str) -> bool {
 }
 
 /// Extract host portion from `host:port` or `[ipv6]:port`.
+#[cfg(any(not(feature = "mainnet"), test))]
 fn extract_host_from_host_port(host_port: &str) -> &str {
     if let Some(rest) = host_port.strip_prefix('[')
         && let Some((v6, _)) = rest.split_once(']')
@@ -812,6 +1011,7 @@ fn extract_host_from_host_port(host_port: &str) -> &str {
 /// - Pre-DNS rejects external hosts and verifies ALL resolved socket addresses are loopback when
 ///   `require_loopback` is true.
 /// - Enforces an overall wall-clock response deadline and 16 MiB size cap.
+#[cfg(any(not(feature = "mainnet"), test))]
 fn http_post_json_checked(
     base_url: &str,
     path: &str,
@@ -965,6 +1165,7 @@ fn resolve_wallet_dir(args: &[String], name_flag: &str) -> Result<PathBuf, Strin
     Ok(wallet_base_dir().join(valid))
 }
 
+#[cfg(not(feature = "mainnet"))]
 fn next_free_account_id(base: &Path) -> u32 {
     let mut used = std::collections::BTreeSet::new();
     if let Ok(entries) = fs::read_dir(base) {
@@ -983,7 +1184,7 @@ fn next_free_account_id(base: &Path) -> u32 {
     1
 }
 
-fn resolve_node_url(args: &[String], wallet: Option<&VernamWallet>) -> String {
+fn resolve_node_url(args: &[String], fallback_url: Option<&str>) -> String {
     if let Some(url) = get_flag(args, "--node") {
         return url;
     }
@@ -992,12 +1193,13 @@ fn resolve_node_url(args: &[String], wallet: Option<&VernamWallet>) -> String {
     {
         return url;
     }
-    if let Some(w) = wallet {
-        return w.metadata().node_url.clone();
+    if let Some(url) = fallback_url {
+        return url.to_string();
     }
     DEFAULT_NODE_URL.to_string()
 }
 
+#[cfg(not(feature = "mainnet"))]
 fn resolve_recipient(to_arg: &str) -> Result<(u32, usize, usize), String> {
     if let Ok(id) = to_arg.parse::<u32>() {
         let bucket = (id as usize) / 16;
@@ -1035,9 +1237,15 @@ fn cmd_gateway(args: &[String]) -> Result<(), String> {
     }
     if upstreams.is_empty() {
         let default_node = resolve_node_url(args, None);
+        // M-24: NEVER silently strip `https://` to plaintext HTTP!
+        if default_node.trim().starts_with("https://") {
+            return Err(format!(
+                "M-24: refusing to silently downgrade https:// upstream '{default_node}' to plaintext HTTP in vrnm gateway; configure a local TLS tunnel or explicit http:// loopback upstream"
+            ));
+        }
         let stripped = default_node
+            .trim()
             .trim_start_matches("http://")
-            .trim_start_matches("https://")
             .trim_end_matches('/')
             .to_string();
         upstreams.push(stripped);
@@ -1046,7 +1254,9 @@ fn cmd_gateway(args: &[String]) -> Result<(), String> {
         Some(s) => s.parse().map_err(|_| "invalid --committee <usize>")?,
         None => 4,
     };
-    let hardened = has_flag(args, "--hardened");
+    // M-24: Default `hardened = true` in mainnet builds so `vrnm gateway --validator-keys-export`
+    // can NEVER derive or export deterministic devnet genesis keys in mainnet builds!
+    let hardened = cfg!(feature = "mainnet") || has_flag(args, "--hardened");
     let (validator_keys, explicit_keys) =
         resolve_server_validator_keys(args, hardened, committee_size, "vrnm gateway")?;
     let checkpoints = match get_flag(args, "--checkpoint") {
@@ -2028,25 +2238,75 @@ fn cmd_node(args: &[String]) -> Result<(), String> {
     let (validator_keys, explicit_keys) =
         resolve_server_validator_keys(args, hardened, 4, "vrnm node")?;
 
-    let cfg = P2pNodeConfig {
-        node_id,
-        bind_addr: bind_addr.clone(),
-        advertise_addr: advertise_addr.clone(),
-        seeds: seeds.clone(),
-        gossip_interval_ms,
-        cluster_seal_key,
+    // C-03: Resolve explicit network/chain_id (mainnet builds strictly pin Network::Mainnet
+    // chain_id = 1 and reject --network testnet; hardened non-mainnet nodes default to --network
+    // flag or Mainnet when requested!).
+    let node_network = if get_flag(args, "--network").is_some() {
+        let parsed = parse_network_flag(args)?;
+        #[cfg(feature = "mainnet")]
+        if parsed != Network::Mainnet {
+            return Err(
+                "C-03: --network testnet is forbidden in mainnet builds; vrnm node pins Network::Mainnet (chain_id=1)"
+                    .to_string(),
+            );
+        }
+        parsed
+    } else if cfg!(feature = "mainnet") {
+        Network::Mainnet
+    } else {
+        Network::Testnet
     };
+    let target_chain_id = node_network.chain_id();
+
+    if hardened {
+        let distinct: std::collections::BTreeSet<u64> =
+            validator_keys.iter().map(|k| k.validator_id).collect();
+        if distinct.len() < 4 {
+            return Err(format!(
+                "C-03 / H-06: hardened vrnm node requires >= 4 distinct validator public keys (got {})",
+                distinct.len()
+            ));
+        }
+    }
+
+    let mut cfg = P2pNodeConfig::default();
+    cfg.node_id = node_id;
+    cfg.bind_addr = bind_addr.clone();
+    cfg.advertise_addr = advertise_addr.clone();
+    cfg.seeds = seeds.clone();
+    cfg.gossip_interval_ms = gossip_interval_ms;
+    cfg.cluster_seal_key = cluster_seal_key;
+
     let node = if hardened {
         P2pNode::bind_hardened_with_validator_keys(cfg, validator_keys.clone())
             .map_err(|e| format!("failed to bind P2P node: {e}"))?
     } else {
-        let n = P2pNode::bind(cfg).map_err(|e| format!("failed to bind P2P node: {e}"))?;
-        if explicit_keys {
-            n.set_validator_pubkeys(validator_keys.clone())
-                .map_err(|e| format!("failed to install validator keys: {e}"))?;
+        #[cfg(feature = "mainnet")]
+        {
+            return Err(
+                "C-03: non-hardened devnet P2pNode::bind is disabled in mainnet builds".to_string(),
+            );
         }
-        n
+        #[cfg(not(feature = "mainnet"))]
+        {
+            let n = P2pNode::bind(cfg).map_err(|e| format!("failed to bind P2P node: {e}"))?;
+            if explicit_keys {
+                n.set_validator_pubkeys(validator_keys.clone())
+                    .map_err(|e| format!("failed to install validator keys: {e}"))?;
+            }
+            n
+        }
     };
+    // C-03: Apply target `chain_id` to P2pNodeState and re-pin FinalityGuard BEFORE persistence!
+    {
+        let state_arc = node.state();
+        let mut st = state_arc.lock().unwrap_or_else(|e| e.into_inner());
+        st.chain_id = target_chain_id;
+    }
+    if hardened || explicit_keys {
+        node.set_validator_pubkeys(validator_keys.clone())
+            .map_err(|e| format!("failed to pin validator keys for chain_id={target_chain_id}: {e}"))?;
+    }
     if let Some(dir) = data_dir {
         node.enable_persistence(dir)
             .map_err(|e| format!("failed to enable P2P persistence: {e}"))?;
@@ -2307,6 +2567,7 @@ fn hex_encode_bytes(bytes: &[u8]) -> String {
     out
 }
 
+#[cfg(not(feature = "mainnet"))]
 fn parse_registered_auth_keys(body: &str) -> Result<Vec<(u64, u128, u128)>, String> {
     let Some(start) = body.find("\"keys\":[") else {
         return Err(format!("register response missing 'keys' array: {body}"));
@@ -2564,8 +2825,8 @@ fn write_file_atomic_0600(path: &Path, content: &[u8]) -> Result<(), String> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)
-        .map_err(|e| format!("create_dir_all '{}': {e}", parent.display()))?;
+    // H-19: Create parent directories with owner-only `0o700` mode (no `0755 -> 0700` race).
+    create_dir_all_0700(parent)?;
 
     let mut rand_bytes = [0u8; 8];
     vernam_rs::field::fill_os_random(&mut rand_bytes);
@@ -2574,21 +2835,22 @@ fn write_file_atomic_0600(path: &Path, content: &[u8]) -> Result<(), String> {
     tmp_os.push(format!(".tmp.{}.{:016x}", process::id(), rand_suffix));
     let tmp_path = PathBuf::from(tmp_os);
 
-    // M-30: create_new(true) (O_EXCL | O_CREAT) refuses to follow pre-created symlinks or reuse
-    // pre-existing files with loose permissions!
+    // M-30 / H-19: create_new(true) + O_NOFOLLOW + FD-based set_permissions(0o600)!
     #[cfg(unix)]
     let mut f = {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let file = fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
+        let mut opts = fs::OpenOptions::new();
+        opts.create_new(true).write(true).mode(0o600);
+        if UNIX_O_NOFOLLOW != 0 {
+            opts.custom_flags(UNIX_O_NOFOLLOW);
+        }
+        let file = opts
             .open(&tmp_path)
             .map_err(|e| format!("open temp '{}': {e}", tmp_path.display()))?;
-        if let Err(e) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)) {
+        if let Err(e) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
             drop(file);
             let _ = fs::remove_file(&tmp_path);
-            return Err(format!("chmod 0600 '{}': {e}", tmp_path.display()));
+            return Err(format!("fchmod 0600 '{}': {e}", tmp_path.display()));
         }
         file
     };
@@ -2805,10 +3067,11 @@ impl MinerValidatorSigner {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("create WAL dir '{}': {e}", parent.display()))?;
+        // H-19: Create parent dir with 0700 permissions on Unix.
+        create_dir_all_0700(parent)?;
 
-        // 1. Acquire kernel-managed exclusive advisory lock (`flock`) before reading/modifying WAL.
+        // 1. Acquire kernel-managed exclusive advisory lock (`flock`) with O_NOFOLLOW + regular-file
+        //    + 0600 checks before reading/modifying WAL (H-19).
         let lock_path = miner_wal_lock_path(wal_path);
         let lock_file = {
             let mut opts = fs::OpenOptions::new();
@@ -2817,9 +3080,32 @@ impl MinerValidatorSigner {
             {
                 use std::os::unix::fs::OpenOptionsExt;
                 opts.mode(0o600);
+                if UNIX_O_NOFOLLOW != 0 {
+                    opts.custom_flags(UNIX_O_NOFOLLOW);
+                }
             }
-            opts.open(&lock_path)
-                .map_err(|e| format!("open validator WAL lock '{}': {e}", lock_path.display()))?
+            let f = opts.open(&lock_path).map_err(|e| {
+                format!(
+                    "H-19: open validator WAL lock '{}' (O_NOFOLLOW): {e}",
+                    lock_path.display()
+                )
+            })?;
+            let meta = f
+                .metadata()
+                .map_err(|e| format!("H-19: stat validator WAL lock '{}': {e}", lock_path.display()))?;
+            if !meta.file_type().is_file() {
+                return Err(format!(
+                    "H-19: validator WAL lock '{}' is not a regular file",
+                    lock_path.display()
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                f.set_permissions(fs::Permissions::from_mode(0o600))
+                    .map_err(|e| format!("H-19: fchmod validator WAL lock: {e}"))?;
+            }
+            f
         };
         lock_file.try_lock().map_err(|_| {
             format!(
@@ -2829,11 +3115,9 @@ impl MinerValidatorSigner {
         })?;
 
         let hwm_path = miner_wal_hwm_path(wal_path);
-        let wal_exists = wal_path.exists();
-        let hwm_exists = hwm_path.exists();
 
         if init_new {
-            if wal_exists || hwm_exists {
+            if wal_path.exists() || hwm_path.exists() {
                 return Err(format!(
                     "CRIT-05: --init-validator-leaf-wal refused because '{}' or '{}' already exists (refusing to reset WOTS+ leaf to 0)",
                     wal_path.display(),
@@ -2847,9 +3131,20 @@ impl MinerValidatorSigner {
                 {
                     use std::os::unix::fs::OpenOptionsExt;
                     opts.mode(0o600);
+                    if UNIX_O_NOFOLLOW != 0 {
+                        opts.custom_flags(UNIX_O_NOFOLLOW);
+                    }
                 }
-                opts.open(wal_path)
-                    .map_err(|e| format!("create validator leaf WAL '{}': {e}", wal_path.display()))?
+                let f = opts
+                    .open(wal_path)
+                    .map_err(|e| format!("create validator leaf WAL '{}': {e}", wal_path.display()))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    f.set_permissions(fs::Permissions::from_mode(0o600))
+                        .map_err(|e| format!("H-19: fchmod validator leaf WAL: {e}"))?;
+                }
+                f
             };
             wal_file
                 .write_all(MINER_WAL_MAGIC)
@@ -2870,40 +3165,75 @@ impl MinerValidatorSigner {
             });
         }
 
-        // Fail closed if EITHER WAL or HWM anchor is missing (NEVER silently reset to leaf 0!).
-        if !wal_exists {
-            return Err(format!(
-                "CRIT-05: refusing to reset WOTS+ leaf to 0; validator leaf WAL '{}' is missing (pass --init-validator-leaf-wal ONLY once for a brand-new never-used key)",
-                wal_path.display()
-            ));
-        }
-        if !hwm_exists {
-            return Err(format!(
-                "CRIT-05: refusing to reset WOTS+ leaf to 0; companion HWM anchor '{}' is missing (possible WAL truncation/rollback)",
-                hwm_path.display()
-            ));
-        }
-
-        let hwm_raw = fs::read(&hwm_path)
-            .map_err(|e| format!("CRIT-05: failed to read '{}': {e}", hwm_path.display()))?;
+        // H-19: Read companion HWM anchor directly with O_NOFOLLOW, regular-file, 0600, and strict size cap!
+        let hwm_raw = read_bounded_regular_file(&hwm_path, MAX_CLI_SMALL_FILE_BYTES, true)?
+            .ok_or_else(|| {
+                format!(
+                    "CRIT-05: refusing to reset WOTS+ leaf to 0; companion HWM anchor '{}' is missing (possible WAL truncation/rollback)",
+                    hwm_path.display()
+                )
+            })?;
         let (anchor_next_leaf, anchor_next_seq) =
             parse_and_verify_miner_hwm(&hwm_raw, validator_id, &pubkey_root, &wal_mac_key)?;
 
+        // H-19: Open existing WAL with O_NOFOLLOW, regular-file fstat, 0600 check, and strict size bound!
         let mut wal_file = {
             let mut opts = fs::OpenOptions::new();
             opts.read(true).write(true);
             #[cfg(unix)]
             {
                 use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
+                if UNIX_O_NOFOLLOW != 0 {
+                    opts.custom_flags(UNIX_O_NOFOLLOW);
+                }
             }
-            opts.open(wal_path)
-                .map_err(|e| format!("CRIT-05: failed to open '{}': {e}", wal_path.display()))?
+            match opts.open(wal_path) {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(format!(
+                        "CRIT-05: refusing to reset WOTS+ leaf to 0; validator leaf WAL '{}' is missing (pass --init-validator-leaf-wal ONLY once for a brand-new never-used key)",
+                        wal_path.display()
+                    ));
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "H-19: failed to open '{}' (O_NOFOLLOW): {e}",
+                        wal_path.display()
+                    ));
+                }
+            }
         };
-        let wal_len = wal_file
+        let wal_meta = wal_file
             .metadata()
-            .map_err(|e| format!("stat validator WAL: {e}"))?
-            .len();
+            .map_err(|e| format!("stat validator WAL: {e}"))?;
+        if !wal_meta.file_type().is_file() {
+            return Err(format!(
+                "H-19: validator WAL '{}' is not a regular file",
+                wal_path.display()
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = wal_meta.permissions().mode() & 0o777;
+            if (mode & 0o077) != 0 {
+                return Err(format!(
+                    "H-19: validator WAL '{}' has overly permissive mode {:04o} (expected 0600)",
+                    wal_path.display(),
+                    mode
+                ));
+            }
+        }
+        let wal_len = wal_meta.len();
+        let max_leaves = 1u32 << 10;
+        let max_wal_len =
+            MINER_WAL_MAGIC.len() as u64 + ((max_leaves as u64) + 1) * (MINER_WAL_REC_LEN as u64);
+        if wal_len > max_wal_len {
+            return Err(format!(
+                "H-19: validator WAL '{}' size {wal_len} exceeds maximum {max_wal_len} bytes for H=10 tree",
+                wal_path.display()
+            ));
+        }
         if wal_len < MINER_WAL_MAGIC.len() as u64 {
             return Err(format!(
                 "CRIT-05: refusing to reset WOTS+ leaf to 0; corrupted/legacy leaf WAL '{}' shorter than header",
@@ -2927,7 +3257,6 @@ impl MinerValidatorSigner {
         let mut next_leaf = 0u32;
         let mut next_seq = 0u32;
         let mut rec = [0u8; MINER_WAL_REC_LEN];
-        let max_leaves = 1u32 << 10;
         for i in 0..num_recs {
             wal_file
                 .read_exact(&mut rec)
@@ -3154,9 +3483,8 @@ fn load_miner_validator_key(
         }
         Some(out)
     } else {
-        env::var("VRNM_VALIDATOR_KEY_SEED")
-            .ok()
-            .map(|s| {
+        match env::var("VRNM_VALIDATOR_KEY_SEED") {
+            Ok(s) => {
                 let mut raw = s.into_bytes();
                 let mut start = 0usize;
                 while start < raw.len() && raw[start].is_ascii_whitespace() {
@@ -3168,9 +3496,20 @@ fn load_miner_validator_key(
                 }
                 let out = raw[start..end].to_vec();
                 vernam_rs::field::zeroize_slice(&mut raw);
-                out
-            })
-            .filter(|b| !b.is_empty())
+                // L-25: Fail closed if VRNM_VALIDATOR_KEY_SEED is set but empty/whitespace!
+                if out.is_empty() {
+                    return Err(
+                        "L-25: VRNM_VALIDATOR_KEY_SEED is set but empty; refusing silent downgrade to unsigned mode"
+                            .to_string(),
+                    );
+                }
+                Some(out)
+            }
+            Err(env::VarError::NotPresent) => None,
+            Err(e) => {
+                return Err(format!("L-25: invalid VRNM_VALIDATOR_KEY_SEED: {e}"));
+            }
+        }
     };
     let Some(mut seed_hex_bytes) = seed_hex_opt else {
         return Ok(None);
@@ -3290,7 +3629,7 @@ fn submit_remote_pop_round(
     _rpc: &WalletRpcClient,
     _cosign_url: &str,
     _validator_id: u64,
-    pages: usize,
+    _pages: usize,
     _triples: usize,
     _cores: usize,
     _payout_address: Option<&str>,
@@ -3300,15 +3639,10 @@ fn submit_remote_pop_round(
     match transport {
         PopMinerTransport::EtsiQkd014 { kme_url, peer_id } => {
             validate_etsi_peer_id(peer_id)?;
-            let path = format!("/api/v1/keys/{peer_id}/enc_keys");
-            let req_body = format!("{{\"number\":{},\"size\":{}}}", pages, FRAME_BYTES * 8);
-            let _kme_resp = http_post_json_checked(kme_url, &path, &req_body, true).map_err(|e| {
-                format!(
-                    "HIGH-17: ETSI GS QKD 014 KME request to '{kme_url}{path}' failed (refusing fallback to software BB84): {e}"
-                )
-            })?;
+            // L-24: Do NOT call /api/v1/keys/{peer_id}/enc_keys and discard live hardware KME keys
+            // before failing! Return immediately without depleting the hardware KME key pool.
             Err(format!(
-                "HIGH-17: ETSI GS QKD 014 KME '{kme_url}' responded without verified hardware key attestation; configure a verified hardware KME adapter before submitting Tier1EtsiQkd proofs"
+                "L-24: ETSI GS QKD 014 hardware key-attestation adapter is not yet enabled for KME '{kme_url}' (peer={peer_id}); refusing to request and discard live hardware KME keys"
             ))
         }
         PopMinerTransport::DevSimulatedBb84 => Err(
@@ -3334,21 +3668,9 @@ fn submit_remote_pop_round(
     let (mut batch, provenance) = match transport {
         PopMinerTransport::EtsiQkd014 { kme_url, peer_id } => {
             validate_etsi_peer_id(peer_id)?;
-            // Query configured ETSI GS QKD 014 KME sidecar endpoint; fail closed if unreachable
-            // or malformed (NEVER silently fall back to local software BB84!).
-            let path = format!("/api/v1/keys/{peer_id}/enc_keys");
-            let req_body = format!(
-                "{{\"number\":{},\"size\":{}}}",
-                pages,
-                FRAME_BYTES * 8
-            );
-            let _kme_resp = http_post_json_checked(kme_url, &path, &req_body, true).map_err(|e| {
-                format!(
-                    "HIGH-17: ETSI GS QKD 014 KME request to '{kme_url}{path}' failed (refusing fallback to software BB84): {e}"
-                )
-            })?;
+            // L-24: Do NOT call /api/v1/keys/{peer_id}/enc_keys and discard live hardware KME keys!
             return Err(format!(
-                "HIGH-17: ETSI GS QKD 014 KME '{kme_url}' responded without verified hardware key attestation; configure a verified hardware KME adapter before submitting Tier1EtsiQkd proofs"
+                "L-24: ETSI GS QKD 014 hardware key-attestation adapter is not yet enabled for KME '{kme_url}' (peer={peer_id}); refusing to request and discard live hardware KME keys"
             ));
         }
         PopMinerTransport::DevSimulatedBb84 => {
@@ -3373,7 +3695,7 @@ fn submit_remote_pop_round(
     let commit = PopMiner::commit_batch_for_epoch(&batch, active_epoch);
 
     let commit_sig_hex: Option<String> = if let Some(signer) = validator_signer.as_deref_mut() {
-        let commit_msg = vernam_rs::testnet_server::pop_http_commit_sign_bytes(
+        let commit_msg = vernam_rs::wire_json::pop_http_commit_sign_bytes(
             validator_id,
             active_epoch,
             commit.pad_pages_mined,
@@ -3518,7 +3840,7 @@ fn submit_remote_pop_round(
             .iter()
             .map(|(_, s)| s.clone())
             .collect();
-        let submit_msg = vernam_rs::testnet_server::pop_http_submit_sign_bytes(
+        let submit_msg = vernam_rs::wire_json::pop_http_submit_sign_bytes(
             proof.validator_id,
             proof.epoch,
             proof.pad_pages_mined,
@@ -3607,14 +3929,29 @@ fn cmd_miner(args: &[String]) -> Result<(), String> {
     let payout_address: Option<String> = match get_flag(args, "--payout") {
         Some(raw) => {
             let trimmed = raw.trim().to_string();
-            VernamAddress::from_bech32m(&trimmed).map_err(|e| {
+            let (payout_net, _) = VernamAddress::from_bech32m(&trimmed).map_err(|e| {
                 format!("invalid --payout Bech32m address '{trimmed}' (expected vrnm1... or tvrnm1...): {e}")
             })?;
+            // L-25: Enforce Bech32m network HRP on mainnet builds (reject tvrnm1...!).
+            #[cfg(feature = "mainnet")]
+            if payout_net != Network::Mainnet {
+                return Err(format!(
+                    "L-25: --payout '{trimmed}' uses testnet HRP ({payout_net}); mainnet requires vrnm1..."
+                ));
+            }
+            let _ = payout_net;
             Some(trimmed)
         }
         None => None,
     };
     let transport = resolve_pop_miner_transport(args)?;
+    // L-24: Fail fast before entering infinite `--rounds 0` loop when ETSI QKD 014 hardware
+    // attestation adapter is not enabled (never loop forever or deplete hardware KME pools!).
+    if let PopMinerTransport::EtsiQkd014 { ref kme_url, ref peer_id } = transport {
+        return Err(format!(
+            "L-24: ETSI GS QKD 014 hardware key-attestation adapter is not yet enabled for KME '{kme_url}' (peer={peer_id}); aborting before entering miner loop"
+        ));
+    }
     let node_url = resolve_node_url(args, None);
     let cosign_url = get_flag(args, "--counterparty-url").unwrap_or_else(|| node_url.clone());
     let mut validator_signer = load_miner_validator_key(args, validator_id)?;
@@ -4241,9 +4578,10 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
                 None => 0,
             };
             let node_url = get_flag(rest, "--node").unwrap_or_else(|| watch.node_url.clone());
-            let account_json = WalletRpcClient::new(&node_url)
-                .ok()
-                .and_then(|rpc| rpc.get_account_state(&watch.address, watch.network).ok());
+            // L-25: Propagate malformed --node URL errors fail-closed instead of swallowing with .ok()!
+            let rpc = WalletRpcClient::new(&node_url)
+                .map_err(|e| format!("L-25: invalid --node URL '{node_url}': {e}"))?;
+            let account_json = rpc.get_account_state(&watch.address, watch.network).ok();
             // H-06: Enforce MAX_AUTO_RPC_LEAF_FAST_FORWARD (<= 16) unless --min-leaf is explicitly passed!
             let (min_unused_leaf, leaf_seq_path) = resolve_prepare_tx_min_leaf(
                 rest,
@@ -4251,12 +4589,20 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
                 &watch.address,
                 account_json.as_deref(),
             )?;
-            // H-13: Carry on-chain `min_unused_uss_slot` for HybridDual backup-restore safety!
-            let min_unused_uss_slot = resolve_safe_min_uss_slot(
-                rest,
-                min_unused_leaf as u64,
-                account_json.as_deref(),
-            )?;
+            // H-08 / M-25: Track a separate local `watch_min_uss.seq` floor for HybridDual wallets
+            // (never reusing the already-RPC-fast-forwarded `min_unused_leaf` as `local_next_uss`!).
+            let (min_unused_uss_slot, uss_seq_path_opt) =
+                if watch.auth_tier == vernam_rs::ots_sig::AuthTier::HybridDual {
+                    let (min_uss, uss_path) = resolve_prepare_tx_min_uss_slot(
+                        rest,
+                        watch_dir.as_deref(),
+                        &watch.address,
+                        account_json.as_deref(),
+                    )?;
+                    (Some(min_uss), Some(uss_path))
+                } else {
+                    (None, None)
+                };
             let onchain_next_nonce = account_json.as_deref().and_then(|json| {
                 parse_json_u64(json, "next_nonce")
                     .or_else(|| parse_json_u64(json, "spent_leaves"))
@@ -4284,6 +4630,9 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
             )
             .map_err(|e| format!("prepare-tx failed: {e}"))?;
             persist_prepare_tx_leaf_floor(&leaf_seq_path, min_unused_leaf)?;
+            if let (Some(uss_path), Some(min_uss)) = (uss_seq_path_opt, min_unused_uss_slot) {
+                persist_prepare_tx_uss_floor(&uss_path, min_uss)?;
+            }
             println!("{}", env.human_summary());
             println!("Saved unsigned transaction envelope to {out_path} (nonce={nonce})");
             Ok(())
@@ -4413,6 +4762,12 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
             println!("  OTS Leaf Index : {:?}", ots_leaf);
             Ok(())
         }
+        #[cfg(feature = "mainnet")]
+        "create" => Err(
+            "M-23: legacy CW-MAC `wallet create` is disabled in mainnet builds; use offline-first `vrnm wallet keygen`"
+                .to_string(),
+        ),
+        #[cfg(not(feature = "mainnet"))]
         "create" => {
             let name = get_flag(rest, "--name").ok_or("missing --name <wallet_name>")?;
             let valid_name = validate_wallet_name(&name).map_err(|e| format!("{e}"))?;
@@ -4469,6 +4824,12 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
             println!("{}", w.status_report());
             Ok(())
         }
+        #[cfg(feature = "mainnet")]
+        "register" => Err(
+            "M-23: legacy CW-MAC `wallet register` is disabled in mainnet builds; use offline-first `vrnm wallet keygen`"
+                .to_string(),
+        ),
+        #[cfg(not(feature = "mainnet"))]
         "register" => {
             let dir = resolve_wallet_dir(rest, "--name")?;
             let pass_owned = resolve_passphrase(rest)?;
@@ -4479,7 +4840,7 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
                 Some(s) => s.parse::<usize>().map_err(|_| "invalid --count <usize>")?,
                 None => 16,
             };
-            let node_url = resolve_node_url(rest, Some(&w));
+            let node_url = resolve_node_url(rest, Some(w.metadata().node_url.as_str()));
             let rpc = WalletRpcClient::new(&node_url).map_err(|e| format!("rpc: {e}"))?;
             let resp = rpc
                 .register_account_auth(w.metadata().account_id, count)
@@ -4497,16 +4858,24 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
         }
         "status" => {
             if get_flag(rest, "--name").is_some() || get_flag(rest, "--dir").is_some() {
-                let dir = resolve_wallet_dir(rest, "--name")?;
-                let pass_owned = resolve_passphrase(rest)?;
-                let pass_bytes = pass_owned.as_ref().map(ZeroizePassphrase::as_bytes);
-                let w = VernamWallet::open_with_passphrase(&dir, WalletConfig::default(), pass_bytes)
-                    .map_err(|e| format!("open wallet: {e}"))?;
-                println!("{}", w.status_report());
-                let node_url = resolve_node_url(rest, Some(&w));
-                let rpc = WalletRpcClient::new(&node_url).map_err(|e| format!("rpc: {e}"))?;
-                if let Ok(net_json) = rpc.status() {
-                    println!("\nNode Status ({node_url}):\n{net_json}");
+                #[cfg(feature = "mainnet")]
+                return Err(
+                    "M-23: legacy CW-MAC `wallet status --name/--dir` is disabled in mainnet builds; run `vrnm wallet status --node <url>` or query `/account/<vrnm1...>`"
+                        .to_string(),
+                );
+                #[cfg(not(feature = "mainnet"))]
+                {
+                    let dir = resolve_wallet_dir(rest, "--name")?;
+                    let pass_owned = resolve_passphrase(rest)?;
+                    let pass_bytes = pass_owned.as_ref().map(ZeroizePassphrase::as_bytes);
+                    let w = VernamWallet::open_with_passphrase(&dir, WalletConfig::default(), pass_bytes)
+                        .map_err(|e| format!("open wallet: {e}"))?;
+                    println!("{}", w.status_report());
+                    let node_url = resolve_node_url(rest, Some(w.metadata().node_url.as_str()));
+                    let rpc = WalletRpcClient::new(&node_url).map_err(|e| format!("rpc: {e}"))?;
+                    if let Ok(net_json) = rpc.status() {
+                        println!("\nNode Status ({node_url}):\n{net_json}");
+                    }
                 }
             } else {
                 let node_url = resolve_node_url(rest, None);
@@ -4537,7 +4906,7 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
                 Some(s) => s.parse::<u64>().map_err(|_| "invalid --shielded")?,
                 None => 500,
             };
-            let node_url = resolve_node_url(rest, Some(&w));
+            let node_url = resolve_node_url(rest, Some(w.metadata().node_url.as_str()));
             let rpc = WalletRpcClient::new(&node_url).map_err(|e| format!("rpc: {e}"))?;
             let resp = rpc
                 .faucet(w.metadata().account_id, express, shielded)
@@ -4551,13 +4920,19 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
             println!("{resp}");
             Ok(())
         }
+        #[cfg(feature = "mainnet")]
+        "balance" => Err(
+            "M-23: legacy CW-MAC `wallet balance` is disabled in mainnet builds; query `/account/<vrnm1...>` via a watch-only wallet or gateway"
+                .to_string(),
+        ),
+        #[cfg(not(feature = "mainnet"))]
         "balance" => {
             let dir = resolve_wallet_dir(rest, "--name")?;
             let pass_owned = resolve_passphrase(rest)?;
             let pass_bytes = pass_owned.as_ref().map(ZeroizePassphrase::as_bytes);
             let mut w = VernamWallet::open_with_passphrase(&dir, WalletConfig::default(), pass_bytes)
                 .map_err(|e| format!("open wallet: {e}"))?;
-            let node_url = resolve_node_url(rest, Some(&w));
+            let node_url = resolve_node_url(rest, Some(w.metadata().node_url.as_str()));
             let rpc = WalletRpcClient::new(&node_url).map_err(|e| format!("rpc: {e}"))?;
             let bal_json = if w.remaining_auth_keys() > 0 {
                 let (auth_pad_id, auth_tag) = w
@@ -4684,6 +5059,16 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
                 return Ok(());
             }
 
+            #[cfg(feature = "mainnet")]
+            {
+                let _ = (to_arg, amount);
+                return Err(
+                    "M-23: legacy CW-MAC `wallet send` (without ots_keystore.bin) is disabled in mainnet builds; use an OTS/HybridDual wallet (`vrnm wallet keygen`)"
+                        .to_string(),
+                );
+            }
+            #[cfg(not(feature = "mainnet"))]
+            {
             let pass_owned = resolve_passphrase(rest)?;
             let pass_bytes = pass_owned.as_ref().map(ZeroizePassphrase::as_bytes);
             let mut w = VernamWallet::open_with_passphrase(&dir, WalletConfig::default(), pass_bytes)
@@ -4760,7 +5145,7 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
             }
             let frames_digest = frame_hasher.finalize();
             let frames_digest_hex = hex_encode_bytes(&frames_digest);
-            let node_url = resolve_node_url(rest, Some(&w));
+            let node_url = resolve_node_url(rest, Some(w.metadata().node_url.as_str()));
             let rpc = WalletRpcClient::new(&node_url).map_err(|e| format!("rpc: {e}"))?;
             let resp = rpc
                 .send_express_bound_with_frames(&bundle, &frames_digest_hex, auth_pad_id, &auth_tag)
@@ -4774,7 +5159,14 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
             );
             println!("{resp}");
             Ok(())
+            }
         }
+        #[cfg(feature = "mainnet")]
+        "send-private" => Err(
+            "M-23: legacy devnet `wallet send-private` (plaintext HTTP shielded route with unbound CW-MAC) is disabled in mainnet builds"
+                .to_string(),
+        ),
+        #[cfg(not(feature = "mainnet"))]
         "send-private" => {
             let dir = resolve_wallet_dir(rest, "--from")?;
             let to_arg = get_flag(rest, "--to").ok_or("missing --to <vrnm1...|name|account_id>")?;
@@ -4799,8 +5191,11 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
                 .map_err(|e| format!("open wallet: {e}"))?;
             let (to_id, bucket, slot) = resolve_recipient(&to_arg)?;
 
-            let node_url = resolve_node_url(rest, Some(&w));
+            let node_url = resolve_node_url(rest, Some(w.metadata().node_url.as_str()));
             let rpc = WalletRpcClient::new(&node_url).map_err(|e| format!("rpc: {e}"))?;
+            eprintln!(
+                "WARNING (M-23): devnet legacy `wallet send-private` transmits plaintext amount/bucket/slot to POST /tx/shielded over loopback; disabled in mainnet builds."
+            );
             // Sync private balance if at least 2 auth keys are available (1 for balance sync, 1 for tx).
             if w.remaining_auth_keys() >= 2
                 && let Ok((bal_pad, bal_tag)) = w.sign_balance_auth()
@@ -4854,13 +5249,18 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
                 )
                 .map_err(|e| format!("send shielded RPC failed: {e}"))?;
             println!(
-                "Sent {amount} VRNM (Shielded IT-MPC Lane, {} range-bit shares commit={}, auth pad #{auth_pad_id} burned) -> account #{to_id} (bucket {bucket}, slot {slot}):",
+                "Sent {amount} VRNM (Devnet Shielded Lane, {} range-bit shares commit={}, auth pad #{auth_pad_id} burned) -> account #{to_id} (bucket {bucket}, slot {slot}):",
                 local_req.v_bits.len(),
                 hex_encode_bytes(&req_commitment[..8]),
             );
             println!("{resp}");
             Ok(())
         }
+        #[cfg(feature = "mainnet")]
+        "refill" => Err(
+            "M-23: legacy CW-MAC `wallet refill` is disabled in mainnet builds".to_string(),
+        ),
+        #[cfg(not(feature = "mainnet"))]
         "refill" => {
             let dir = resolve_wallet_dir(rest, "--name")?;
             let pass_owned = resolve_passphrase(rest)?;
@@ -4918,8 +5318,16 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
             let payout_address: Option<String> = match get_flag(rest, "--payout") {
                 Some(raw) => {
                     let trimmed = raw.trim().to_string();
-                    VernamAddress::from_bech32m(&trimmed)
+                    let (payout_net, _) = VernamAddress::from_bech32m(&trimmed)
                         .map_err(|e| format!("invalid --payout Bech32m address '{trimmed}': {e}"))?;
+                    // L-25: Reject testnet tvrnm1... payout address in mainnet builds!
+                    #[cfg(feature = "mainnet")]
+                    if payout_net != Network::Mainnet {
+                        return Err(format!(
+                            "L-25: --payout '{trimmed}' uses testnet HRP ({payout_net}); mainnet requires vrnm1..."
+                        ));
+                    }
+                    let _ = payout_net;
                     Some(trimmed)
                 }
                 None => None,
@@ -6501,6 +6909,129 @@ mod cli_tests {
         assert!(validate_etsi_peer_id("SAE\r\nX-Inject: 1").is_err());
         assert!(http_post_json_checked("http://127.0.0.1:8080", "/api/../secret", "{}", true).is_err());
         assert!(http_post_json_checked("http://127.0.0.1:8080", "/api/foo bar", "{}", true).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_r11_h19_m24_m25_l24_l25_cli_regressions() {
+        let dir = std::env::temp_dir().join(format!(
+            "vernam_r11_cli_reg_{}_{}",
+            std::process::id(),
+            vernam_rs::field::random_field_elem() as u64
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        create_dir_all_0700(&dir).unwrap();
+
+        // H-19: Symlink at validator WAL `.lock`, `.wal`, or `.hwm`, world-readable WAL, and
+        // oversized WAL MUST all fail closed!
+        let seed = [0x42u8; 32];
+        let wal_path = dir.join("miner_h19.wal");
+        let signer = MinerValidatorSigner::open_or_init(&wal_path, 0, &seed, true)
+            .expect("init fresh miner WAL");
+        drop(signer);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            // World-readable existing WAL MUST fail closed!
+            fs::set_permissions(&wal_path, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(
+                MinerValidatorSigner::open_or_init(&wal_path, 0, &seed, false)
+                    .unwrap_err()
+                    .contains("H-19"),
+                "H-19: world-readable existing WAL must fail closed"
+            );
+            fs::set_permissions(&wal_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+            // Symlink at `.lock` MUST fail closed!
+            let lock_path = miner_wal_lock_path(&wal_path);
+            let victim = dir.join("victim.txt");
+            fs::write(&victim, b"DO_NOT_TOUCH").unwrap();
+            let _ = fs::remove_file(&lock_path);
+            symlink(&victim, &lock_path).unwrap();
+            assert!(
+                MinerValidatorSigner::open_or_init(&wal_path, 0, &seed, false).is_err(),
+                "H-19: symlink .lock must be rejected via O_NOFOLLOW"
+            );
+            let _ = fs::remove_file(&lock_path);
+
+            // Symlink at `tx_nonce.seq` MUST fail closed!
+            let seq_dir = dir.join("seq_test");
+            create_dir_all_0700(&seq_dir).unwrap();
+            symlink(&victim, seq_dir.join("tx_nonce.seq")).unwrap();
+            let addr = VernamAddress::from_bytes([0x11u8; 32]);
+            assert!(
+                resolve_auto_nonce(Some(&seq_dir), &addr, None, None).is_err(),
+                "H-19: symlink tx_nonce.seq must be rejected via O_NOFOLLOW"
+            );
+        }
+
+        // H-19: Oversized WAL exceeding H=10 cap MUST fail closed BEFORE looping!
+        {
+            let big_wal = dir.join("big.wal");
+            let big_hwm = miner_wal_hwm_path(&big_wal);
+            let key = vernam_rs::safety_finality::HashOtsValidatorKey::from_seed_with_height(
+                0, seed, 10,
+            );
+            let pk_root = key.public_key().key_root();
+            let mac_k = derive_miner_wal_mac_key(0, &pk_root, &seed);
+            write_file_atomic_0600(&big_hwm, &encode_miner_hwm(0, &pk_root, 0, 0, &mac_k)).unwrap();
+            let oversized = vec![0u8; 8 + 1050 * MINER_WAL_REC_LEN];
+            write_file_atomic_0600(&big_wal, &oversized).unwrap();
+            assert!(
+                MinerValidatorSigner::open_or_init(&big_wal, 0, &seed, false)
+                    .unwrap_err()
+                    .contains("H-19"),
+                "H-19: oversized validator WAL must fail closed"
+            );
+        }
+
+        // M-24: cmd_gateway MUST refuse silently downgrading https:// --node to plaintext HTTP!
+        let gw_args: Vec<String> = vec![
+            "--node".to_string(),
+            "https://mainnet.vernam.example:8443".to_string(),
+        ];
+        assert!(
+            cmd_gateway(&gw_args).unwrap_err().contains("M-24"),
+            "M-24: cmd_gateway must refuse https:// downgrade to plaintext HTTP"
+        );
+
+        // M-25: Separate `watch_min_uss.seq` tracks USS slot floor independently from `watch_min_leaf.seq`!
+        let watch_dir = dir.join("watch_m25");
+        create_dir_all_0700(&watch_dir).unwrap();
+        let addr = VernamAddress::from_bytes([0x22u8; 32]);
+        let empty_args: Vec<String> = Vec::new();
+        // Malicious RPC returning min_unused_leaf=16 AND min_unused_uss_slot=25 MUST fail M-25
+        // because local_next_uss is 0 (0 + 16 < 25), NOT 16 (which would have allowed 16 + 16 = 32)!
+        let hostile_rpc = "{\"min_unused_leaf\":16,\"min_unused_uss_slot\":25}";
+        let (resolved_leaf, _) =
+            resolve_prepare_tx_min_leaf(&empty_args, Some(&watch_dir), &addr, Some(hostile_rpc))
+                .expect("leaf jump 0 -> 16 is within cap");
+        assert_eq!(resolved_leaf, 16);
+        assert!(
+            resolve_prepare_tx_min_uss_slot(
+                &empty_args,
+                Some(&watch_dir),
+                &addr,
+                Some(hostile_rpc),
+            )
+            .is_err(),
+            "M-25: USS jump 0 -> 25 must fail against independent watch_min_uss.seq=0 (never double window to 32)"
+        );
+
+        // L-24: submit_remote_pop_round with EtsiQkd014 MUST fail immediately without contacting KME!
+        let rpc = WalletRpcClient::new("http://127.0.0.1:1").unwrap();
+        let t_etsi = PopMinerTransport::EtsiQkd014 {
+            kme_url: "http://127.0.0.1:1".to_string(),
+            peer_id: "SAE-01".to_string(),
+        };
+        let l24_err = submit_remote_pop_round(&rpc, "http://127.0.0.1:1", 0, 8, 8, 1, None, None, &t_etsi)
+            .unwrap_err();
+        assert!(
+            l24_err.contains("L-24"),
+            "L-24: EtsiQkd014 must fail immediately without calling KME /enc_keys, got: {l24_err}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -1628,7 +1628,7 @@ impl SignedTx {
                 // so post-exhaustion `HybridDual -> OtsHash` downgrade is permanently blocked (H-02).
                 if let Some(reg) = leaf_registry {
                     reg.mark_spent(self.tx.sender, ots_sig.leaf_index, self.tx.tx_hash())?;
-                    reg.set_required_auth_tier(self.tx.sender, AuthTier::HybridDual);
+                    reg.set_required_auth_tier(self.tx.sender, AuthTier::HybridDual)?;
                 }
                 Ok(())
             }
@@ -1640,6 +1640,13 @@ impl SignedTx {
         expected_chain_id: u64,
         current_height: u64,
     ) -> Result<(), OtsError> {
+        // L-16: Reject invalid/unsupported format version on in-memory SignedTx structs too.
+        if self.tx.version != OTS_FORMAT_VERSION {
+            return Err(OtsError::InvalidEncoding(format!(
+                "L-16: unsupported SignedTx version {} (expected {OTS_FORMAT_VERSION})",
+                self.tx.version
+            )));
+        }
         if self.tx.chain_id != expected_chain_id {
             return Err(OtsError::ChainIdMismatch {
                 expected: expected_chain_id,
@@ -1796,9 +1803,26 @@ pub struct SpentLeafRegistry {
 }
 
 impl SpentLeafRegistry {
-    /// Pin a mandatory [`AuthTier`] policy for `sender` (forbids downgrading `HybridDual` -> `OtsHash`).
-    pub fn set_required_auth_tier(&mut self, sender: VernamAddress, tier: AuthTier) {
+    /// Pin a mandatory [`AuthTier`] policy for `sender` with strict monotonic non-downgrade
+    /// (`L-14`: once pinned to `HybridDual`, refuses downgrade to `OtsHash` or `ItUss`; once
+    /// pinned to `ItUss`, refuses downgrade to `OtsHash`; once pinned to `OtsHash`, allows
+    /// upgrading to `HybridDual` only).
+    pub fn set_required_auth_tier(
+        &mut self,
+        sender: VernamAddress,
+        tier: AuthTier,
+    ) -> Result<(), OtsError> {
+        if let Some(&existing) = self.required_tiers.get(&sender) {
+            let allowed = existing == tier || tier == AuthTier::HybridDual;
+            if !allowed {
+                return Err(OtsError::AuthTierDowngrade {
+                    required: existing,
+                    provided: tier,
+                });
+            }
+        }
         self.required_tiers.insert(sender, tier);
+        Ok(())
     }
 
     /// Query the pinned [`AuthTier`] policy for `sender`, if any.
@@ -1884,19 +1908,22 @@ impl SpentLeafRegistry {
         out
     }
 
-    /// Restore from bytes produced by [`Self::to_bytes`] (supports v2 with `required_tiers`
-    /// and legacy v1 format).
+    /// Restore from bytes produced by [`Self::to_bytes`] (strict v2 format with `required_tiers`;
+    /// rejects legacy v1 `VRNMSL01` blobs without tier pins, `L-15`).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, OtsError> {
         if bytes.len() < 12 {
             return Err(OtsError::InvalidEncoding("invalid SpentLeafRegistry header".into()));
         }
-        let is_v2 = if &bytes[0..8] == SPENT_REGISTRY_MAGIC_V2 {
-            true
-        } else if &bytes[0..8] == SPENT_REGISTRY_MAGIC {
-            false
-        } else {
+        if &bytes[0..8] == SPENT_REGISTRY_MAGIC {
+            return Err(OtsError::InvalidEncoding(
+                "L-15: legacy VRNMSL01 SpentLeafRegistry format without required_tiers is rejected"
+                    .into(),
+            ));
+        }
+        if &bytes[0..8] != SPENT_REGISTRY_MAGIC_V2 {
             return Err(OtsError::InvalidEncoding("invalid SpentLeafRegistry header".into()));
-        };
+        }
+        let is_v2 = true;
         let acct_count = u32::from_be_bytes(bytes[8..12].try_into().unwrap()) as usize;
         let mut cursor = 12usize;
         let mut accounts = BTreeMap::new();
@@ -1963,6 +1990,13 @@ impl SpentLeafRegistry {
                     return Err(OtsError::InvalidEncoding(
                         "duplicate leaf index in SpentLeafRegistry tx_hashes".into(),
                     ));
+                }
+                // L-15: Cross-verify that every leaf index in `tx_hashes` is set in `chunks` bitmap.
+                let chunk_bits = chunks.get(&(l_idx / 64)).copied().unwrap_or(0);
+                if (chunk_bits & (1u64 << (l_idx % 64))) == 0 {
+                    return Err(OtsError::InvalidEncoding(format!(
+                        "L-15: SpentLeafRegistry tx_hashes leaf {l_idx} is not marked spent in chunks bitmap"
+                    )));
                 }
                 let needed = l_idx.saturating_add(1);
                 if needed > max_spent_plus_one {
@@ -2128,7 +2162,7 @@ pub fn verify_and_record_uss_share_enrollment(
     let sender = owner_pubkey.address();
     let enroll_digest = sha3_256(&msg);
     leaf_registry.mark_spent(sender, owner_sig.leaf_index, enroll_digest)?;
-    leaf_registry.set_required_auth_tier(sender, AuthTier::HybridDual);
+    leaf_registry.set_required_auth_tier(sender, AuthTier::HybridDual)?;
     Ok(sender)
 }
 
@@ -2617,7 +2651,7 @@ mod tests {
         let recipient = crate::address::VernamAddress([0x99u8; 32]);
 
         let mut reg = SpentLeafRegistry::default();
-        reg.set_required_auth_tier(sender, AuthTier::HybridDual);
+        reg.set_required_auth_tier(sender, AuthTier::HybridDual).unwrap();
         let bytes = reg.to_bytes();
         let mut reloaded = SpentLeafRegistry::from_bytes(&bytes).expect("v2 registry decode");
         assert_eq!(reloaded.required_auth_tier(&sender), Some(AuthTier::HybridDual));
@@ -2730,5 +2764,86 @@ mod tests {
                 provided: AuthTier::ItUss,
             })
         ));
+    }
+
+    #[test]
+    fn test_r11_l14_l15_l16_ots_sig_regressions() {
+        let sender = VernamAddress::from_bytes([0x11u8; 32]);
+        let recipient = VernamAddress::from_bytes([0x22u8; 32]);
+
+        // L-14: set_required_auth_tier enforces monotonic non-downgrade.
+        let mut reg = SpentLeafRegistry::default();
+        reg.set_required_auth_tier(sender, AuthTier::ItUss).unwrap();
+        assert!(matches!(
+            reg.set_required_auth_tier(sender, AuthTier::OtsHash),
+            Err(OtsError::AuthTierDowngrade { .. })
+        ));
+        reg.set_required_auth_tier(sender, AuthTier::HybridDual).unwrap();
+        assert!(matches!(
+            reg.set_required_auth_tier(sender, AuthTier::OtsHash),
+            Err(OtsError::AuthTierDowngrade { .. })
+        ));
+        assert!(matches!(
+            reg.set_required_auth_tier(sender, AuthTier::ItUss),
+            Err(OtsError::AuthTierDowngrade { .. })
+        ));
+        assert_eq!(reg.required_auth_tier(&sender), Some(AuthTier::HybridDual));
+
+        // L-15a: Legacy VRNMSL01 blobs without required_tiers MUST be rejected.
+        let mut v1_blob = Vec::new();
+        v1_blob.extend_from_slice(SPENT_REGISTRY_MAGIC);
+        v1_blob.extend_from_slice(&0u32.to_be_bytes());
+        assert!(
+            SpentLeafRegistry::from_bytes(&v1_blob).is_err(),
+            "L-15: legacy VRNMSL01 blob must be rejected"
+        );
+
+        // L-15b: tx_hashes leaf index absent from chunks bitmap MUST be rejected.
+        let mut bad_v2 = Vec::new();
+        bad_v2.extend_from_slice(SPENT_REGISTRY_MAGIC_V2);
+        bad_v2.extend_from_slice(&1u32.to_be_bytes()); // 1 account
+        bad_v2.extend_from_slice(sender.as_bytes());
+        bad_v2.extend_from_slice(&5u32.to_be_bytes()); // hwm = 5
+        bad_v2.extend_from_slice(&0u32.to_be_bytes()); // 0 chunks!
+        bad_v2.extend_from_slice(&1u32.to_be_bytes()); // 1 tx_hash entry for leaf 4
+        bad_v2.extend_from_slice(&4u32.to_be_bytes());
+        bad_v2.extend_from_slice(&[0xAAu8; 32]);
+        bad_v2.extend_from_slice(&0u32.to_be_bytes()); // 0 required_tiers
+        assert!(
+            SpentLeafRegistry::from_bytes(&bad_v2).is_err(),
+            "L-15: tx_hashes leaf missing from chunks bitmap must fail closed"
+        );
+
+        // L-16: In-memory SignedTx with invalid version MUST fail check_envelope_bounds.
+        let seed = OtsSecretSeed::generate_offline();
+        let tree = OtsMerkleTree::from_seed(&seed, [0x42u8; 32], 4).unwrap();
+        let mut bad_tx = UnsignedTx::express(
+            Network::Mainnet,
+            tree.address(),
+            recipient,
+            100,
+            10,
+            0,
+            0,
+        );
+        bad_tx.version = 99;
+        let msg = bad_tx.canonical_signing_bytes_for_tier(AuthTier::OtsHash);
+        let sig = tree
+            .sign_leaf_raw(&seed, 0, bad_tx.domain, bad_tx.chain_id, &msg)
+            .unwrap();
+        let bad_signed = SignedTx {
+            tx: bad_tx,
+            auth: TxAuthProof::OtsHash {
+                sender_pubkey: tree.public_key(),
+                sig,
+            },
+        };
+        assert!(
+            matches!(
+                bad_signed.verify_full(Network::Mainnet.chain_id(), 1, None, None),
+                Err(OtsError::InvalidEncoding(_))
+            ),
+            "L-16: invalid SignedTx.tx.version must fail closed"
+        );
     }
 }

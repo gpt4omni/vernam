@@ -197,7 +197,8 @@ pub struct NettedEpochPackage {
 pub struct HomomorphicDeltaNetter;
 
 /// Internal/leaf node of the canonical ordered Merkle Sum Tree committing to `AccountNetDelta`s
-/// (C-28: enables O(log N) `< 2 KB` fraud proofs for ANY `net_delta_count`, including `>= 759`!).
+/// (C-28 / H-12: commits subtree `height` and canonical left-complete balance so skewed depth->32
+/// caterpillar trees are provably slashable at depth `<= 32`!).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeltaSumNode {
     pub hash: [u8; 32],
@@ -205,10 +206,21 @@ pub struct DeltaSumNode {
     pub min_acct: u32,
     pub max_acct: u32,
     pub count: u32,
+    /// Canonical subtree height (`0` for leaves, `ceil(log2(count))` for canonical internal nodes).
+    pub height: u8,
+}
+
+#[inline]
+fn canonical_delta_tree_height(count: u32) -> u8 {
+    if count <= 1 {
+        0
+    } else {
+        (64 - ((count as u64) - 1).leading_zeros()) as u8
+    }
 }
 
 impl DeltaSumNode {
-    pub const WIRE_LEN: usize = 60;
+    pub const WIRE_LEN: usize = 61;
 
     pub fn to_bytes(&self) -> [u8; Self::WIRE_LEN] {
         let mut out = [0u8; Self::WIRE_LEN];
@@ -217,6 +229,7 @@ impl DeltaSumNode {
         out[48..52].copy_from_slice(&self.min_acct.to_le_bytes());
         out[52..56].copy_from_slice(&self.max_acct.to_le_bytes());
         out[56..60].copy_from_slice(&self.count.to_le_bytes());
+        out[60] = self.height;
         out
     }
 
@@ -234,6 +247,7 @@ impl DeltaSumNode {
             min_acct: u32::from_le_bytes(b[48..52].try_into().unwrap()),
             max_acct: u32::from_le_bytes(b[52..56].try_into().unwrap()),
             count: u32::from_le_bytes(b[56..60].try_into().unwrap()),
+            height: b[60],
         })
     }
 }
@@ -264,6 +278,7 @@ fn combine_delta_sum_nodes(left: &DeltaSumNode, right: &DeltaSumNode) -> DeltaSu
         min_acct: left.min_acct,
         max_acct: right.max_acct,
         count: left.count.saturating_add(right.count),
+        height: left.height.max(right.height).saturating_add(1),
     }
 }
 
@@ -281,6 +296,7 @@ fn build_delta_sum_tree_levels(deltas: &[AccountNetDelta]) -> Vec<Vec<DeltaSumNo
             min_acct: d.account_id,
             max_acct: d.account_id,
             count: 1,
+            height: 0,
         })
         .collect();
     levels.push(leaves);
@@ -1817,7 +1833,13 @@ impl ShardDeltaFraudProof {
                             "SDFM RootViolation does not match bad_header.delta_cw_digest",
                         ));
                     }
-                    if root.sum == 0 && root.count == self.bad_header.net_delta_count {
+                    let expected_root_height = canonical_delta_tree_height(root.count);
+                    if root.sum == 0
+                        && root.count == self.bad_header.net_delta_count
+                        && root.count > 0
+                        && root.height == expected_root_height
+                        && root.height <= 32
+                    {
                         return Err(FractalMeshError::InvalidCheckpointHeader(
                             "SDFM RootViolation demonstrates no fraud",
                         ));
@@ -1851,7 +1873,8 @@ impl ShardDeltaFraudProof {
                     let bad_metadata = claimed_leaf.sum != leaf.net_delta
                         || claimed_leaf.min_acct != leaf.account_id
                         || claimed_leaf.max_acct != leaf.account_id
-                        || claimed_leaf.count != 1;
+                        || claimed_leaf.count != 1
+                        || claimed_leaf.height != 0;
                     if !bad_leaf && !bad_metadata {
                         return Err(FractalMeshError::InvalidCheckpointHeader(
                             "SDFM LeafViolation leaf and metadata are valid; no fraud proven",
@@ -1909,7 +1932,23 @@ impl ShardDeltaFraudProof {
                     let count_bad =
                         left.count.checked_add(right.count) != Some(claimed_parent.count);
                     let order_bad = left.max_acct >= right.min_acct;
-                    if !sum_bad && !range_bad && !count_bad && !order_bad {
+                    // H-12: Enforce canonical left-complete balance & exact height commitment so
+                    // skewed depth->32 caterpillar trees are always provably slashable at depth <= 32!
+                    let balance_bad = left.count == 0
+                        || !left.count.is_power_of_two()
+                        || right.count == 0
+                        || right.count > left.count;
+                    let height_bad = if !balance_bad {
+                        let expected_left_h = left.count.trailing_zeros() as u8;
+                        let expected_right_h = canonical_delta_tree_height(right.count);
+                        left.height != expected_left_h
+                            || right.height != expected_right_h
+                            || claimed_parent.height != expected_left_h.saturating_add(1)
+                            || claimed_parent.height > 32
+                    } else {
+                        true
+                    };
+                    if !sum_bad && !range_bad && !count_bad && !order_bad && !balance_bad && !height_bad {
                         return Err(FractalMeshError::InvalidCheckpointHeader(
                             "SDFM InternalNodeViolation metadata is honest; no fraud proven",
                         ));
@@ -2765,8 +2804,10 @@ impl FractalShardMesh {
                 "num_shards must be in 1..=65535",
             ));
         }
-        if da_k == 0 || da_n <= da_k {
-            return Err(FractalMeshError::InvalidParameters("require 1 <= da_k < da_n"));
+        if da_k == 0 || da_n <= da_k || da_n > 256 {
+            return Err(FractalMeshError::InvalidParameters(
+                "require 1 <= da_k < da_n <= 256",
+            ));
         }
         Ok(Self {
             num_shards,
@@ -3782,6 +3823,7 @@ mod tests {
             min_acct: 1,
             max_acct: 1,
             count: 1,
+            height: 0,
         };
         let l1 = DeltaSumNode {
             hash: hash_delta_sum_leaf(1, 2, 0),
@@ -3789,6 +3831,7 @@ mod tests {
             min_acct: 2,
             max_acct: 2,
             count: 1,
+            height: 0,
         };
         let bad_root = DeltaSumNode {
             hash: hash_delta_sum_internal(&l0, &l1),
@@ -3796,6 +3839,7 @@ mod tests {
             min_acct: 999, // lied min_acct!
             max_acct: 2,
             count: 2,
+            height: 1,
         };
         let hdr1 = make_hdr(hash_delta_sum_root(&bad_root), 2);
         let gamma1 = derive_shard_rlc_gamma(&hdr1);
@@ -3844,5 +3888,100 @@ mod tests {
         let raw3 = fp3.try_to_compact_fraud_bytes().unwrap();
         let dec3 = ShardDeltaFraudProof::from_compact_fraud_bytes(&raw3).unwrap();
         assert!(dec3.verify_fraud(gamma3).is_ok(), "C-06: empty tree with net_delta_count > 0 MUST be provable");
+    }
+
+    #[test]
+    fn test_r11_h12_caterpillar_tree_fraud_and_l28_da_n_bounds() {
+        // L-28: da_n > 256 MUST fail closed instead of panicking in next_power_of_two()!
+        assert!(FractalShardMesh::new(4, 1, 257).is_err());
+        assert!(FractalShardMesh::new(4, 1, usize::MAX).is_err());
+        assert!(FractalShardMesh::new(4, 4, 256).is_ok());
+
+        // H-12: Build a depth-33 skewed caterpillar Merkle Sum Tree over 34 accounts where the
+        // depth-33 leaf hides +1_000_000_000 supply inflation (claiming sum=0), while all 33
+        // internal nodes satisfy exact sum=0, count, min/max, and ordering invariants!
+        let make_hdr = |digest: [u8; 32], count: u32| ShardCheckpointHeader {
+            shard_id: 7,
+            epoch: 9,
+            tx_count: 100,
+            net_delta_count: count,
+            da_k: 4,
+            da_n: 6,
+            flags: 0,
+            prev_root: [0x11; 32],
+            new_root: [0x22; 32],
+            delta_cw_digest: digest,
+            rlc_proof_tag: [0x33; 16],
+            da_root: [0x44; 32],
+            supply_zero_tag: [0u8; 8],
+        };
+
+        // Construct the skewed caterpillar bottom-up: leaf 0 (inflation) paired with leaf 1,
+        // then paired one-by-one with leaves 2..=33 (33 levels deep!).
+        let mut cur = DeltaSumNode {
+            hash: hash_delta_sum_leaf(0, 1, 1_000_000_000),
+            sum: 0, // forged leaf sum!
+            min_acct: 1,
+            max_acct: 1,
+            count: 1,
+            height: 0,
+        };
+        let mut last_left = cur;
+        let mut last_right = cur;
+        for idx in 1..=33u32 {
+            let sib = DeltaSumNode {
+                hash: hash_delta_sum_leaf(idx, idx + 1, 1),
+                sum: if idx == 1 { 0 } else { 0 },
+                min_acct: idx + 1,
+                max_acct: idx + 1,
+                count: 1,
+                height: 0,
+            };
+            last_left = cur;
+            last_right = sib;
+            cur = combine_delta_sum_nodes(&cur, &sib);
+        }
+        // The caterpillar root has height = 33 (> 32) AND left.count = 33 (not a power of 2)!
+        assert_eq!(cur.count, 34);
+        assert_eq!(cur.height, 33);
+
+        // Case 1: Proven directly at depth 0 via RootViolation (height 33 != canonical ceil(log2(34)) = 6)!
+        let hdr_cat = make_hdr(hash_delta_sum_root(&cur), 34);
+        let gamma_cat = derive_shard_rlc_gamma(&hdr_cat);
+        let fp_root = ShardDeltaFraudProof {
+            bad_header: hdr_cat,
+            claimed_supply_sum_mod_p: 0,
+            sample_deltas: Vec::new(),
+            merkle_sum_proof: Some(DeltaSumMerkleFraud::RootViolation { root: cur }),
+        };
+        let wire_root = fp_root.try_to_compact_fraud_bytes().unwrap();
+        let dec_root = ShardDeltaFraudProof::from_compact_fraud_bytes(&wire_root).unwrap();
+        dec_root
+            .verify_fraud(gamma_cat)
+            .expect("H-12: caterpillar root with height=33 must be slashed by RootViolation");
+
+        // Case 2: Even if attacker lies and claims root.height = 6 to dodge RootViolation,
+        // depth-0 InternalNodeViolation IMMEDIATELY catches balance_bad (left.count=33 not pow2)
+        // and height_bad in a compact wire proof (path len = 0 <= 32)!
+        let mut lied_root = cur;
+        lied_root.height = canonical_delta_tree_height(34);
+        let hdr_lied = make_hdr(hash_delta_sum_root(&lied_root), 34);
+        let gamma_lied = derive_shard_rlc_gamma(&hdr_lied);
+        let fp_int = ShardDeltaFraudProof {
+            bad_header: hdr_lied,
+            claimed_supply_sum_mod_p: 0,
+            sample_deltas: Vec::new(),
+            merkle_sum_proof: Some(DeltaSumMerkleFraud::InternalNodeViolation {
+                claimed_parent: lied_root,
+                left: last_left,
+                right: last_right,
+                path: Vec::new(),
+            }),
+        };
+        let wire_int = fp_int.try_to_compact_fraud_bytes().unwrap();
+        let dec_int = ShardDeltaFraudProof::from_compact_fraud_bytes(&wire_int).unwrap();
+        dec_int
+            .verify_fraud(gamma_lied)
+            .expect("H-12: skewed caterpillar with forged height=6 must be slashed by InternalNodeViolation at depth 0");
     }
 }
