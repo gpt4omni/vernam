@@ -1,8 +1,8 @@
 [package]
 name = "vernam-subnet-kit"
-version = "6.1.0"
+version = "6.2.0"
 edition = "2024"
-description = "Vernam (VRNM) v6.1 Optional Sovereign Asset, 6-Axis Subnet, Custom Micro-VM, x402/MCP Gateway, Stream Mesh, and Confidential DeFi Kit (zero external crates)"
+description = "Vernam (VRNM) v6.2 Optional Sovereign Asset, 6-Axis Subnet, Custom Micro-VM, x402/MCP Gateway, Stream Mesh, and Confidential DeFi Kit (zero external crates)"
 
 [[bin]]
 name = "vernam-kit"

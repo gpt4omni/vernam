@@ -108,6 +108,9 @@ const VM_RECEIPTS_DOMAIN: &[u8] = b"VRNM-VM-RCPT-V1";
 /// Domain tag for deterministic `VmSubnetEngine` adapter hash.
 const VM_ENGINE_HASH_DOMAIN: &[u8] = b"VRNM-VM-ENGINE-V2";
 
+/// Domain tag for deterministic L2->L1 exit nullifier derivation (`H-08`).
+const VM_EXIT_NULLIFIER_DOMAIN: &[u8] = b"VRNM-VM-EXIT-NULLIFIER-V1";
+
 /// Domain tag for root capability grant signing and ID derivation.
 const VM_CAP_ROOT_DOMAIN: &[u8] = b"VRNM-CAP-ROOT-V1";
 
@@ -1833,6 +1836,10 @@ impl VmScratchpad {
             }
             let prev_nonzero = store.get(key).is_some();
             let next_nonzero = value != 0;
+            // L-01: Skip pure no-op zero writes (absent -> 0) so scratchpad never bloats or inflates kv_writes_committed.
+            if !prev_nonzero && !next_nonzero {
+                return Ok(());
+            }
             if prev_nonzero != next_nonzero {
                 let next_delta = *delta_kv_keys + if next_nonzero { 1 } else { -1 };
                 let projected = (base_kv_len as isize) + next_delta;
@@ -1875,6 +1882,10 @@ impl VmScratchpad {
             }
             let prev_nonzero = store.get(key).is_some();
             let next_nonzero = value != 0;
+            // L-01: Skip pure no-op zero writes (absent -> 0) so scratchpad never bloats or inflates kv_writes_committed.
+            if !prev_nonzero && !next_nonzero {
+                return Ok(());
+            }
             if prev_nonzero != next_nonzero {
                 let next_delta = *delta_kv_keys + if next_nonzero { 1 } else { -1 };
                 let projected = (base_kv_len as isize) + next_delta;
@@ -2737,15 +2748,54 @@ pub fn vm_sender_id_from_pubkey(pubkey: &OtsPublicKey) -> u128 {
     vm_account_id_from_address(pubkey.address())
 }
 
+/// Derive the deterministic, sender-bound L2->L1 exit nullifier (`H-08`).
+///
+/// Binding `(subnet_id, sender_addr, sender_nonce)` under domain-separated SHA3-256 makes
+/// cross-user nullifier collisions and 1-vern front-run nullifier burning cryptographically
+/// impossible because each sender's `nonce` is strictly monotonic and `sender_addr` is WOTS+-authenticated.
+pub fn derive_vm_exit_nullifier(
+    subnet_id: SubnetId,
+    sender_addr: VernamAddress,
+    sender_nonce: u64,
+) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(VM_EXIT_NULLIFIER_DOMAIN);
+    h.update(subnet_id.as_bytes());
+    h.update(sender_addr.as_bytes());
+    h.update(&sender_nonce.to_le_bytes());
+    h.finalize()
+}
+
 /// Authenticated L2-to-L1 turnstile withdrawal request bundled inside [`VmBlockPayload`]
-/// (`CRIT-4`). Debits the sender's isolated balance and appends the canonical
+/// (`CRIT-4`, `H-08`). Debits the sender's isolated balance and appends the canonical
 /// `VRNM-L2-WITHDRAWAL-LEAF-V1` commitment into `VmSubnetState::withdrawal_leaves`.
+///
+/// `nullifier` MUST equal [`derive_vm_exit_nullifier(subnet_id, sender_addr, block_payload.nonce)`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VmExitRequest {
     pub asset_id: [u8; 32],
     pub recipient: VernamAddress,
     pub amount: u64,
     pub nullifier: [u8; 32],
+}
+
+impl VmExitRequest {
+    /// Construct a [`VmExitRequest`] with its canonical deterministic nullifier (`H-08`).
+    pub fn new(
+        subnet_id: SubnetId,
+        sender_addr: VernamAddress,
+        sender_nonce: u64,
+        asset_id: [u8; 32],
+        recipient: VernamAddress,
+        amount: u64,
+    ) -> Self {
+        Self {
+            asset_id,
+            recipient,
+            amount,
+            nullifier: derive_vm_exit_nullifier(subnet_id, sender_addr, sender_nonce),
+        }
+    }
 }
 
 /// Canonical WOTS+-authenticated block payload handed to [`VmSubnetEngine`] inside
@@ -3568,7 +3618,7 @@ impl CustomStateMachine for VmSubnetEngine {
             state.balances.insert(recip_key, next_recip);
         }
 
-        // CRIT-4: Process optional authenticated L2->L1 turnstile exit request and commit its
+        // CRIT-4 & H-08: Process optional authenticated L2->L1 turnstile exit request and commit its
         // canonical `VRNM-L2-WITHDRAWAL-LEAF-V1` leaf into `withdrawal_leaves`!
         if let Some(ex) = block_payload.exit_request {
             if ex.amount == 0 {
@@ -3579,6 +3629,16 @@ impl CustomStateMachine for VmSubnetEngine {
             if ex.recipient == VernamAddress::ZERO {
                 return Err(SovereignSubnetError::StfExecutionFailed(
                     "VmExitRequest recipient cannot be zero address".into(),
+                ));
+            }
+            // H-08: Enforce deterministic sender+nonce-bound nullifier derivation so an attacker
+            // can NEVER submit a 1-vern front-run exit carrying another user's nullifier to burn
+            // their L1 turnstile withdrawal slot.
+            let expected_nullifier =
+                derive_vm_exit_nullifier(input.subnet_id, sender_addr, block_payload.nonce);
+            if !ct_eq_32(&ex.nullifier, &expected_nullifier) {
+                return Err(SovereignSubnetError::StfExecutionFailed(
+                    "VmExitRequest nullifier mismatch: must equal derive_vm_exit_nullifier(subnet_id, sender_addr, nonce)".into(),
                 ));
             }
             let amt = u128::from(ex.amount);
@@ -6328,6 +6388,7 @@ mod tests {
         vault.deposit(sid, AssetId::VRNM, 20_000).unwrap();
 
         // Block 1: Alice executes an authenticated VmExitRequest for 4_000 VRNM
+        let alice_nullifier = derive_vm_exit_nullifier(sid, alice, 0);
         let p1 = VmBlockPayload::sign_with_options(
             &alice_tree,
             &alice_seed,
@@ -6340,12 +6401,14 @@ mod tests {
             vec![],
             vec![],
             vec![],
-            Some(VmExitRequest {
-                asset_id: *AssetId::VRNM.as_bytes(),
-                recipient: alice,
-                amount: 4_000,
-                nullifier: [0xA1; 32],
-            }),
+            Some(VmExitRequest::new(
+                sid,
+                alice,
+                0,
+                *AssetId::VRNM.as_bytes(),
+                alice,
+                4_000,
+            )),
         )
         .unwrap()
         .to_canonical_bytes()
@@ -6380,6 +6443,7 @@ mod tests {
         rollup.submit_anchor(a1, 1_000).unwrap();
 
         // Block 2: Bob executes an authenticated VmExitRequest for 6_000 VRNM
+        let bob_nullifier = derive_vm_exit_nullifier(sid, bob, 0);
         let p2 = VmBlockPayload::sign_with_options(
             &bob_tree,
             &bob_seed,
@@ -6392,12 +6456,14 @@ mod tests {
             vec![],
             vec![],
             vec![],
-            Some(VmExitRequest {
-                asset_id: *AssetId::VRNM.as_bytes(),
-                recipient: bob,
-                amount: 6_000,
-                nullifier: [0xB2; 32],
-            }),
+            Some(VmExitRequest::new(
+                sid,
+                bob,
+                0,
+                *AssetId::VRNM.as_bytes(),
+                bob,
+                6_000,
+            )),
         )
         .unwrap()
         .to_canonical_bytes()
@@ -6435,7 +6501,8 @@ mod tests {
         assert_eq!(state2.balance_of(AssetId::VRNM.as_bytes(), alice), 6_000);
         assert_eq!(state2.balance_of(AssetId::VRNM.as_bytes(), bob), 4_000);
 
-        let alice_leaf = compute_exit_withdrawal_leaf(sid, AssetId::VRNM, alice, 4_000, &[0xA1; 32]);
+        let alice_leaf =
+            compute_exit_withdrawal_leaf(sid, AssetId::VRNM, alice, 4_000, &alice_nullifier);
         let (wroot2, alice_proof) = state2.build_withdrawal_proof(alice_leaf).unwrap();
         assert_eq!(wroot2, out2.withdrawals_root);
 
@@ -6450,7 +6517,7 @@ mod tests {
             AssetId::VRNM,
             alice,
             4_000,
-            [0xA1; 32],
+            alice_nullifier,
             wroot2,
             alice_proof,
         )
@@ -6517,7 +6584,8 @@ mod tests {
             .verify_and_slash_fraud_proof(&fp3, &engine, 2_420, Some(&mut vault))
             .unwrap();
 
-        let bob_leaf = compute_exit_withdrawal_leaf(sid, AssetId::VRNM, bob, 6_000, &[0xB2; 32]);
+        let bob_leaf =
+            compute_exit_withdrawal_leaf(sid, AssetId::VRNM, bob, 6_000, &bob_nullifier);
         let (_, bob_proof) = state2.build_withdrawal_proof(bob_leaf).unwrap();
         let bob_escape = vault
             .emergency_withdraw_from_reverted_root(
@@ -6525,7 +6593,7 @@ mod tests {
                 AssetId::VRNM,
                 bob,
                 6_000,
-                [0xB2; 32],
+                bob_nullifier,
                 &bob_proof,
             )
             .expect("VmSubnetEngine honest emergency escape withdrawal must succeed");
@@ -6619,5 +6687,122 @@ mod tests {
             VmKvStore::from_canonical_bytes(&bad_kv_bytes),
             Err(VmError::InvalidEncoding(_))
         ));
+    }
+
+    #[test]
+    fn test_r16_h08_l01_deterministic_exit_nullifier_blocks_frontrun_and_noop_kv_zero() {
+        // H-08: An attacker observing Alice's 100_000-vern exit nullifier CANNOT submit a 1-vern
+        // front-run exit carrying Alice's nullifier on L2 to burn her L1 withdrawal slot!
+        let (alice_seed, alice_tree, alice) = make_keypair(0xE1);
+        let (mallory_seed, mallory_tree, mallory) = make_keypair(0xE2);
+
+        let mut engine = VmSubnetEngine::new_for_chain("h08-test", 1, 50_000).unwrap();
+        let noop_prog = engine.deploy_program_fast("HALT").unwrap();
+        engine.freeze_registry();
+
+        let sid = SubnetId::from_bytes([0xE3; 32]);
+        let mut genesis = VmSubnetState::new();
+        genesis
+            .credit_balance(*AssetId::VRNM.as_bytes(), alice, 100_000)
+            .unwrap();
+        genesis
+            .credit_balance(*AssetId::VRNM.as_bytes(), mallory, 1_000)
+            .unwrap();
+        let genesis_bytes = genesis.to_canonical_bytes();
+
+        let alice_nullifier = derive_vm_exit_nullifier(sid, alice, 0);
+        let mallory_nullifier = derive_vm_exit_nullifier(sid, mallory, 0);
+        assert_ne!(alice_nullifier, mallory_nullifier);
+
+        // Mallory attempts a 1-vern front-run exit carrying Alice's nullifier -> MUST REJECT!
+        let mallory_frontrun = VmBlockPayload::sign_with_options(
+            &mallory_tree,
+            &mallory_seed,
+            0,
+            1,
+            sid,
+            0,
+            noop_prog,
+            10_000,
+            vec![],
+            vec![],
+            vec![],
+            Some(VmExitRequest {
+                asset_id: *AssetId::VRNM.as_bytes(),
+                recipient: mallory,
+                amount: 1,
+                nullifier: alice_nullifier,
+            }),
+        )
+        .unwrap()
+        .to_canonical_bytes()
+        .unwrap();
+
+        let frontrun_err = engine
+            .execute_step(&StfInput {
+                subnet_id: sid,
+                block_height: 1,
+                block_timestamp_secs: 1_000,
+                prev_state_root: compute_stf_state_root(sid, 0, &genesis_bytes),
+                prev_state: genesis_bytes.clone(),
+                payload: mallory_frontrun,
+            })
+            .expect_err("H-08: 1-vern front-run copying victim nullifier MUST be rejected");
+        assert!(frontrun_err.to_string().contains("nullifier mismatch"));
+
+        // Honest Alice succeeds with her deterministic nullifier.
+        let alice_payload = VmBlockPayload::sign_with_options(
+            &alice_tree,
+            &alice_seed,
+            0,
+            1,
+            sid,
+            0,
+            noop_prog,
+            10_000,
+            vec![],
+            vec![],
+            vec![],
+            Some(VmExitRequest::new(
+                sid,
+                alice,
+                0,
+                *AssetId::VRNM.as_bytes(),
+                alice,
+                100_000,
+            )),
+        )
+        .unwrap()
+        .to_canonical_bytes()
+        .unwrap();
+        let out = engine
+            .execute_step(&StfInput {
+                subnet_id: sid,
+                block_height: 1,
+                block_timestamp_secs: 1_000,
+                prev_state_root: compute_stf_state_root(sid, 0, &genesis_bytes),
+                prev_state: genesis_bytes,
+                payload: alice_payload,
+            })
+            .expect("honest deterministic VmExitRequest must succeed");
+        let st = VmSubnetState::from_canonical_bytes(&out.new_state).unwrap();
+        let leaf = compute_exit_withdrawal_leaf(sid, AssetId::VRNM, alice, 100_000, &alice_nullifier);
+        assert!(st.build_withdrawal_proof(leaf).is_ok());
+
+        // L-01: No-op zero KV writes to absent keys must NOT bloat kv_large or inflate kv_writes_committed.
+        let prog = compile_vernam_script("KV_PUT 1, r0\nKV_PUT 2, r0\nKV_PUT 3, r0\nHALT").unwrap();
+        let mut kv = VmKvStore::new();
+        let ctx = VmExecutionContext {
+            sender_id: 1,
+            timestamp_secs: 100,
+            block_height: 1,
+            gas_limit: 10_000,
+            args: vec![],
+            capabilities: vec![],
+        };
+        let mut scratch = VmScratchpad::new();
+        let res = VernamCustomVm::execute_with_scratch(&prog, &ctx, &mut kv, &mut scratch).unwrap();
+        assert_eq!(res.kv_writes_committed, 0);
+        assert!(kv.is_empty());
     }
 }

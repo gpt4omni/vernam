@@ -2156,6 +2156,10 @@ pub struct MultiAssetStreamEscrow {
     pub challenge_window_epochs: u64,
     pub settled: bool,
     pub pending_unilateral: Option<PendingMultiAssetStreamClose>,
+    /// True when a payer-fraud contest checkpoint was verified while the asset (or a backing
+    /// ancestor) was paused; cancels `pending_unilateral` and locks 100% of `deposit + cheater_bond`
+    /// for `payee` to collect via [`SovereignAssetLedger::claim_slashed_stream_escrow`] once unpaused (`H-09`).
+    pub slashed_pending_claim: bool,
 }
 
 /// Payer WOTS+-signed streaming checkpoint bound to `(chain_id, channel_id, asset_id, payer, payee, seq, cumulative_paid)`
@@ -4024,6 +4028,7 @@ impl MultiAssetLedger {
                 challenge_window_epochs: open_auth.challenge_window_epochs,
                 settled: false,
                 pending_unilateral: None,
+                slashed_pending_claim: false,
             },
         );
         Ok(())
@@ -4071,9 +4076,9 @@ impl MultiAssetLedger {
                 ))
             })?
             .clone();
-        if escrow.settled {
+        if escrow.settled || escrow.slashed_pending_claim {
             return Err(SovereignAssetError::StreamEscrowError(format!(
-                "stream channel {channel_id} already settled"
+                "stream channel {channel_id} already settled or slashed"
             )));
         }
 
@@ -4260,9 +4265,9 @@ impl MultiAssetLedger {
                 ))
             })?
             .clone();
-        if escrow.settled {
+        if escrow.settled || escrow.slashed_pending_claim {
             return Err(SovereignAssetError::StreamEscrowError(
-                "stream channel already settled".into(),
+                "stream channel already settled or slashed".into(),
             ));
         }
         if escrow.pending_unilateral.is_some() {
@@ -4284,6 +4289,9 @@ impl MultiAssetLedger {
                 "unilateral close initiator must be channel payer or payee".into(),
             ));
         }
+        // H-09: Enforce asset pause and allowlist controls on the initiator (and any backing chain)
+        // so paused or delisted payers can NEVER start a unilateral close clock to bypass slashing.
+        self.check_backing_chain_controls(escrow.asset_id, &[initiator])?;
         let dep_sum = claim
             .payee_payout
             .checked_add(claim.payer_refund)
@@ -4293,13 +4301,14 @@ impl MultiAssetLedger {
                 "unilateral claim payee_payout + payer_refund != deposit".into(),
             ));
         }
+        let mut backing_ckpt_leaf: Option<(VernamAddress, u32, [u8; 32])> = None;
         if !is_payer && claim.payee_payout > 0 {
             let ckpt = claim.backing_checkpoint.as_ref().ok_or_else(|| {
                 SovereignAssetError::StreamEscrowError(
                     "payee unilateral close with payee_payout > 0 requires payer-signed SignedStreamCheckpoint".into(),
                 )
             })?;
-            let (ckpt_payer, _) = ckpt.verify(self.chain_id)?;
+            let (ckpt_payer, ckpt_digest) = ckpt.verify(self.chain_id)?;
             if !ct_eq_32(ckpt_payer.as_bytes(), escrow.payer.as_bytes())
                 || !ct_eq_32(ckpt.payee.as_bytes(), escrow.payee.as_bytes())
                 || !ckpt.asset_id.ct_eq(&escrow.asset_id)
@@ -4314,6 +4323,19 @@ impl MultiAssetLedger {
                     "backing checkpoint terms do not match unilateral claim".into(),
                 ));
             }
+            // M-04: Enforce SpentLeafRegistry replay protection on SignedStreamCheckpoint leaf.
+            if ct_eq_32(initiator.as_bytes(), ckpt_payer.as_bytes())
+                && claim.initiator_sig.leaf_index == ckpt.payer_sig.leaf_index
+            {
+                return Err(SovereignAssetError::ReplayDetected(
+                    "backing checkpoint must use a distinct WOTS+ leaf from unilateral close auth"
+                        .into(),
+                ));
+            }
+            self.spent_leaves
+                .check_unspent(ckpt_payer, ckpt.payer_sig.leaf_index, ckpt_digest)
+                .map_err(|e| SovereignAssetError::ReplayDetected(e.to_string()))?;
+            backing_ckpt_leaf = Some((ckpt_payer, ckpt.payer_sig.leaf_index, ckpt_digest));
         }
         self.spent_leaves
             .check_unspent(initiator, claim.initiator_sig.leaf_index, claim_digest)
@@ -4329,6 +4351,11 @@ impl MultiAssetLedger {
         self.spent_leaves
             .mark_spent(initiator, claim.initiator_sig.leaf_index, claim_digest)
             .map_err(|e| SovereignAssetError::ReplayDetected(e.to_string()))?;
+        if let Some((ckpt_payer, ckpt_leaf, ckpt_digest)) = backing_ckpt_leaf {
+            self.spent_leaves
+                .mark_spent(ckpt_payer, ckpt_leaf, ckpt_digest)
+                .map_err(|e| SovereignAssetError::ReplayDetected(e.to_string()))?;
+        }
         if let Some(e) = self.stream_escrows.get_mut(&escrow_key) {
             e.pending_unilateral = Some(PendingMultiAssetStreamClose {
                 initiator_is_payer: is_payer,
@@ -4345,7 +4372,15 @@ impl MultiAssetLedger {
 
     /// Contest a cheating payer's stale unilateral close with a strictly higher payer-signed
     /// [`SignedStreamCheckpoint`] during the inclusive challenge window (`current_epoch <= mature_at_epoch`),
-    /// slashing 100% of `deposit + cheater_bond` to the honest payee (`H-01`, `MED-11`).
+    /// slashing 100% of `deposit + cheater_bond` to the honest payee (`H-01`, `MED-11`, `H-09`, `M-04`).
+    ///
+    /// Security invariants (`H-09`):
+    /// - Checks `allowlist_only` strictly on `escrow.payee` (since `payer_credit == 0`), so a
+    ///   delisted payer can NEVER gain slashing immunity.
+    /// - If the asset (or a backing ancestor) is currently paused, still accepts the verified fraud
+    ///   proof inside the challenge window, cancels `pending_unilateral`, and latches
+    ///   `slashed_pending_claim = true` so the payee collects 100% via
+    ///   [`Self::claim_slashed_stream_escrow`] once unpaused.
     pub fn contest_unilateral_stream_close_and_slash(
         &mut self,
         channel_id: u64,
@@ -4371,9 +4406,9 @@ impl MultiAssetLedger {
                 ))
             })?
             .clone();
-        if escrow.settled {
+        if escrow.settled || escrow.slashed_pending_claim {
             return Err(SovereignAssetError::StreamEscrowError(
-                "stream channel already settled".into(),
+                "stream channel already settled or slashed".into(),
             ));
         }
         let pending = escrow.pending_unilateral.as_ref().ok_or_else(|| {
@@ -4391,7 +4426,7 @@ impl MultiAssetLedger {
                 "challenge window has already expired".into(),
             ));
         }
-        let (ckpt_payer, _) = newer_checkpoint.verify(self.chain_id)?;
+        let (ckpt_payer, ckpt_digest) = newer_checkpoint.verify(self.chain_id)?;
         if !ct_eq_32(ckpt_payer.as_bytes(), escrow.payer.as_bytes())
             || !ct_eq_32(newer_checkpoint.payee.as_bytes(), escrow.payee.as_bytes())
             || !newer_checkpoint.asset_id.ct_eq(&escrow.asset_id)
@@ -4408,7 +4443,76 @@ impl MultiAssetLedger {
                 "contest checkpoint must prove strictly higher cumulative_paid <= deposit".into(),
             ));
         }
-        self.check_backing_chain_controls(escrow.asset_id, &[escrow.payer, escrow.payee])?;
+        // M-04: Enforce SpentLeafRegistry replay protection on SignedStreamCheckpoint leaf.
+        self.spent_leaves
+            .check_unspent(ckpt_payer, newer_checkpoint.payer_sig.leaf_index, ckpt_digest)
+            .map_err(|e| SovereignAssetError::ReplayDetected(e.to_string()))?;
+
+        // H-09: Check allowlist ONLY on the payout recipient (`escrow.payee`, since payer receives 0),
+        // and decouple fraud-proof acceptance from token transfer if the asset is paused.
+        match self.check_backing_chain_controls(escrow.asset_id, &[escrow.payee]) {
+            Ok(()) => {
+                let total_locked = escrow
+                    .deposit
+                    .checked_add(escrow.cheater_bond)
+                    .ok_or(SovereignAssetError::ArithmeticOverflow("escrow_total_locked"))?;
+                self.distribute_stream_settlement_checked(&escrow, total_locked, 0, total_locked)?;
+                self.spent_leaves
+                    .mark_spent(ckpt_payer, newer_checkpoint.payer_sig.leaf_index, ckpt_digest)
+                    .map_err(|e| SovereignAssetError::ReplayDetected(e.to_string()))?;
+                if let Some(e) = self.stream_escrows.get_mut(&escrow_key) {
+                    e.settled = true;
+                    e.pending_unilateral = None;
+                    e.slashed_pending_claim = false;
+                }
+            }
+            Err(SovereignAssetError::AssetPaused(_)) => {
+                // Accept fraud proof while paused: cancel stale unilateral close and defer
+                // settlement payout until unpaused (exact conservation preserved as stream_locked).
+                self.spent_leaves
+                    .mark_spent(ckpt_payer, newer_checkpoint.payer_sig.leaf_index, ckpt_digest)
+                    .map_err(|e| SovereignAssetError::ReplayDetected(e.to_string()))?;
+                if let Some(e) = self.stream_escrows.get_mut(&escrow_key) {
+                    e.pending_unilateral = None;
+                    e.slashed_pending_claim = true;
+                }
+            }
+            Err(e) => return Err(e),
+        }
+        self.last_observed_epoch = current_epoch;
+        Ok(())
+    }
+
+    /// Claim a previously accepted slashed stream escrow payout once the asset (and any backing
+    /// chain) has been unpaused (`H-09`).
+    pub fn claim_slashed_stream_escrow(
+        &mut self,
+        channel_id: u64,
+        asset_id: AssetId,
+        payer: VernamAddress,
+        payee: VernamAddress,
+    ) -> Result<(), SovereignAssetError> {
+        let escrow_key = stream_escrow_key(payer, payee, asset_id, channel_id);
+        let escrow = self
+            .stream_escrows
+            .get(&escrow_key)
+            .ok_or_else(|| {
+                SovereignAssetError::StreamEscrowError(format!(
+                    "stream channel {channel_id} not found for (payer, payee, asset_id)"
+                ))
+            })?
+            .clone();
+        if escrow.settled {
+            return Err(SovereignAssetError::StreamEscrowError(
+                "stream channel already settled".into(),
+            ));
+        }
+        if !escrow.slashed_pending_claim {
+            return Err(SovereignAssetError::StreamEscrowError(
+                "stream channel does not have a pending slashed payout to claim".into(),
+            ));
+        }
+        self.check_backing_chain_controls(escrow.asset_id, &[escrow.payee])?;
         let total_locked = escrow
             .deposit
             .checked_add(escrow.cheater_bond)
@@ -4416,9 +4520,8 @@ impl MultiAssetLedger {
         self.distribute_stream_settlement_checked(&escrow, total_locked, 0, total_locked)?;
         if let Some(e) = self.stream_escrows.get_mut(&escrow_key) {
             e.settled = true;
-            e.pending_unilateral = None;
+            e.slashed_pending_claim = false;
         }
-        self.last_observed_epoch = current_epoch;
         Ok(())
     }
 
@@ -4448,9 +4551,9 @@ impl MultiAssetLedger {
                 ))
             })?
             .clone();
-        if escrow.settled {
+        if escrow.settled || escrow.slashed_pending_claim {
             return Err(SovereignAssetError::StreamEscrowError(
-                "stream channel already settled".into(),
+                "stream channel already settled or slashed".into(),
             ));
         }
         let pending = escrow.pending_unilateral.as_ref().ok_or_else(|| {
@@ -6712,6 +6815,309 @@ mod tests {
         ledger
             .check_backing_chain_controls(cur_backing, &[creator])
             .unwrap();
+        ledger.verify_all_conservation().unwrap();
+    }
+
+    #[test]
+    fn test_r16_h09_m04_unilateral_stream_pause_delist_and_checkpoint_replay() {
+        let mut ledger = MultiAssetLedger::new(1);
+        let (issuer_seed, issuer_tree, issuer) = make_keypair(0xA1);
+        let (payer_seed, payer_tree, payer) = make_keypair(0xA2);
+        let (payee_seed, _payee_tree, payee) = make_keypair(0xA3);
+        let _ = payee_seed;
+
+        let controls = AssetControls {
+            can_pause: true,
+            allowlist_only: true,
+            burn_bps: 0,
+            controller: Some(issuer),
+            allow_turnstile_wrapping: false,
+        };
+        let manifest = AssetManifest {
+            version: ASSET_MANIFEST_VERSION,
+            symbol: "H09".to_owned(),
+            name: "H09Guard".to_owned(),
+            decimals: 0,
+            creator: issuer,
+            creator_nonce: 1,
+            supply_policy: AssetSupplyPolicy::FixedCap {
+                initial_supply: 100_000,
+            },
+            privacy_mode: AssetPrivacyMode::ExpressPublic,
+            controls,
+            metadata_hash: [0x09; 32],
+        };
+        let asset_id = manifest.derive_asset_id().unwrap();
+        let create_op = SignedAssetOp::sign(
+            &issuer_tree,
+            &issuer_seed,
+            0,
+            1,
+            0,
+            AssetOpPayload::CreateAsset {
+                manifest,
+                initial_recipient: issuer,
+            },
+        )
+        .unwrap();
+        ledger.apply_signed_op(&create_op, 1).unwrap();
+
+        // Allowlist payer and payee and fund payer.
+        for (idx, acct) in [payer, payee].into_iter().enumerate() {
+            let op = SignedAssetOp::sign(
+                &issuer_tree,
+                &issuer_seed,
+                (idx + 1) as u32,
+                1,
+                (idx + 1) as u64,
+                AssetOpPayload::SetAllowlist {
+                    asset_id,
+                    account: acct,
+                    allowed: true,
+                },
+            )
+            .unwrap();
+            ledger.apply_signed_op(&op, 1).unwrap();
+        }
+        let fund_op = SignedAssetOp::sign(
+            &issuer_tree,
+            &issuer_seed,
+            3,
+            1,
+            3,
+            AssetOpPayload::Transfer {
+                asset_id,
+                to: payer,
+                amount: 50_000,
+                memo_hash: [0u8; 32],
+            },
+        )
+        .unwrap();
+        ledger.apply_signed_op(&fund_op, 1).unwrap();
+
+        // Open two channels: #1 for pause-window attack, #2 for delisted-payer slashing immunity.
+        let open1 = SignedStreamOpenAuth::sign(
+            &payer_tree,
+            &payer_seed,
+            0,
+            1,
+            1,
+            asset_id,
+            payee,
+            10_000,
+            1_000,
+            5,
+        )
+        .unwrap();
+        ledger.open_stream_channel(&open1).unwrap();
+        let open2 = SignedStreamOpenAuth::sign(
+            &payer_tree,
+            &payer_seed,
+            1,
+            1,
+            2,
+            asset_id,
+            payee,
+            10_000,
+            1_000,
+            5,
+        )
+        .unwrap();
+        ledger.open_stream_channel(&open2).unwrap();
+
+        // H-09 vector 1a: Pause asset -> payer CANNOT initiate unilateral close while paused!
+        let pause_op = SignedAssetOp::sign(
+            &issuer_tree,
+            &issuer_seed,
+            4,
+            1,
+            4,
+            AssetOpPayload::SetPaused {
+                asset_id,
+                paused: true,
+            },
+        )
+        .unwrap();
+        ledger.apply_signed_op(&pause_op, 2).unwrap();
+        let paused_claim = SignedStreamUnilateralCloseAuth::sign(
+            &payer_tree,
+            &payer_seed,
+            2,
+            1,
+            1,
+            asset_id,
+            payer,
+            payee,
+            0,
+            0,
+            10_000,
+            5,
+            None,
+        )
+        .unwrap();
+        assert!(matches!(
+            ledger.initiate_unilateral_stream_close(&paused_claim, 10),
+            Err(SovereignAssetError::AssetPaused(id)) if id == asset_id
+        ));
+
+        // H-09 vector 1b: Unpause, payer initiates stale close at epoch 10 (matures 15),
+        // then issuer pauses at epoch 11! Payee STILL submits fraud proof at epoch 12 during pause,
+        // cancelling the stale close and locking 100% slash claimable after unpause!
+        let unpause_op = SignedAssetOp::sign(
+            &issuer_tree,
+            &issuer_seed,
+            5,
+            1,
+            5,
+            AssetOpPayload::SetPaused {
+                asset_id,
+                paused: false,
+            },
+        )
+        .unwrap();
+        ledger.apply_signed_op(&unpause_op, 3).unwrap();
+        ledger
+            .initiate_unilateral_stream_close(&paused_claim, 10)
+            .unwrap();
+        let pause_op2 = SignedAssetOp::sign(
+            &issuer_tree,
+            &issuer_seed,
+            6,
+            1,
+            6,
+            AssetOpPayload::SetPaused {
+                asset_id,
+                paused: true,
+            },
+        )
+        .unwrap();
+        ledger.apply_signed_op(&pause_op2, 11).unwrap();
+        let ckpt1 = SignedStreamCheckpoint::sign(
+            &payer_tree,
+            &payer_seed,
+            3,
+            1,
+            1,
+            asset_id,
+            payee,
+            1,
+            4_000,
+        )
+        .unwrap();
+        ledger
+            .contest_unilateral_stream_close_and_slash(1, asset_id, payer, payee, &ckpt1, 12)
+            .expect("H-09: fraud proof MUST be accepted even while asset is paused");
+        // Conservation holds while payout awaits unpause.
+        ledger.verify_all_conservation().unwrap();
+        assert_eq!(ledger.balance_of(asset_id, payee), 0);
+        // Payer cannot finalize after maturity because stale close was cancelled!
+        assert!(ledger
+            .finalize_unilateral_stream_close(1, asset_id, payer, payee, 20)
+            .is_err());
+        // Unpause -> payee claims 100% of deposit + cheater_bond (11_000)!
+        let unpause_op2 = SignedAssetOp::sign(
+            &issuer_tree,
+            &issuer_seed,
+            7,
+            1,
+            7,
+            AssetOpPayload::SetPaused {
+                asset_id,
+                paused: false,
+            },
+        )
+        .unwrap();
+        ledger.apply_signed_op(&unpause_op2, 13).unwrap();
+        ledger
+            .claim_slashed_stream_escrow(1, asset_id, payer, payee)
+            .unwrap();
+        assert_eq!(ledger.balance_of(asset_id, payee), 11_000);
+
+        // H-09 vector 2: Payer initiates stale close on #2, THEN gets delisted from allowlist ->
+        // allowlisted payee MUST still be able to slash 100% (no delisted-payer immunity)!
+        let stale2 = SignedStreamUnilateralCloseAuth::sign(
+            &payer_tree,
+            &payer_seed,
+            4,
+            1,
+            2,
+            asset_id,
+            payer,
+            payee,
+            0,
+            0,
+            10_000,
+            5,
+            None,
+        )
+        .unwrap();
+        ledger
+            .initiate_unilateral_stream_close(&stale2, 20)
+            .unwrap();
+        let delist_payer = SignedAssetOp::sign(
+            &issuer_tree,
+            &issuer_seed,
+            8,
+            1,
+            8,
+            AssetOpPayload::SetAllowlist {
+                asset_id,
+                account: payer,
+                allowed: false,
+            },
+        )
+        .unwrap();
+        ledger.apply_signed_op(&delist_payer, 20).unwrap();
+
+        // M-04: Reusing already-spent leaf 3 from ckpt1 on channel #2 MUST be rejected!
+        let reused_leaf_ckpt = SignedStreamCheckpoint::sign(
+            &payer_tree,
+            &payer_seed,
+            3,
+            1,
+            2,
+            asset_id,
+            payee,
+            1,
+            5_000,
+        )
+        .unwrap();
+        assert!(matches!(
+            ledger.contest_unilateral_stream_close_and_slash(
+                2,
+                asset_id,
+                payer,
+                payee,
+                &reused_leaf_ckpt,
+                21,
+            ),
+            Err(SovereignAssetError::ReplayDetected(_))
+        ));
+
+        // Fresh leaf 5 slashes delisted payer cleanly to allowlisted payee!
+        let fresh_ckpt2 = SignedStreamCheckpoint::sign(
+            &payer_tree,
+            &payer_seed,
+            5,
+            1,
+            2,
+            asset_id,
+            payee,
+            1,
+            5_000,
+        )
+        .unwrap();
+        ledger
+            .contest_unilateral_stream_close_and_slash(
+                2,
+                asset_id,
+                payer,
+                payee,
+                &fresh_ckpt2,
+                21,
+            )
+            .expect("H-09: delisted payer must NOT have slashing immunity");
+        assert_eq!(ledger.balance_of(asset_id, payee), 22_000);
         ledger.verify_all_conservation().unwrap();
     }
 }
