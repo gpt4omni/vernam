@@ -668,17 +668,20 @@ fn read_seq_u64(seq_path: &Path) -> Result<u64, String> {
     }
 }
 
-/// Live Wallet Repeat-Send Nonce UX Fix:
-/// Compute a strictly monotonically increasing unique `nonce` so back-to-back sends of the
-/// same amount to the same recipient NEVER produce an identical `tx_hash` or trigger WAL
-/// crash-retry leaf-0 replay! Persists `next_nonce` atomically (`0600` + `sync_all` + atomic
-/// rename + parent-dir `fsync`, M-30, H-19 locked + O_NOFOLLOW + bounded read).
-fn resolve_auto_nonce(
+/// Maximum automatic RPC `onchain_next_nonce` jump accepted without explicit `--nonce` (M-15).
+const MAX_AUTO_RPC_NONCE_JUMP: u64 = 16;
+
+/// Live Wallet Repeat-Send Nonce UX Fix (`M-15`, `M-30`, `H-19`):
+/// Compute a strictly monotonically increasing unique `nonce` WITHOUT persisting yet, capping
+/// untrusted RPC `onchain_next_nonce` jumps to `local_next + MAX_AUTO_RPC_NONCE_JUMP` and
+/// rejecting `u64::MAX` unless explicit `--nonce` is supplied. Call [`persist_auto_nonce`]
+/// strictly AFTER signing or transaction preparation succeeds!
+fn compute_auto_nonce(
     wallet_dir_opt: Option<&Path>,
     addr: &VernamAddress,
     onchain_next_nonce: Option<u64>,
     explicit_nonce: Option<u64>,
-) -> Result<u64, String> {
+) -> Result<(u64, PathBuf, u64), String> {
     let seq_path = match wallet_dir_opt {
         Some(d) => d.join("tx_nonce.seq"),
         None => wallet_base_dir().join(format!("nonce_{}.seq", &addr.to_hex()[..16])),
@@ -687,11 +690,60 @@ fn resolve_auto_nonce(
     let local_next: u64 = read_seq_u64(&seq_path)?;
     let chosen = match explicit_nonce {
         Some(n) => n,
-        None => onchain_next_nonce.unwrap_or(0).max(local_next),
+        None => {
+            if local_next == u64::MAX {
+                return Err(
+                    "M-15: local tx_nonce.seq reached u64::MAX; pass explicit --nonce to override"
+                        .to_string(),
+                );
+            }
+            if let Some(rpc_n) = onchain_next_nonce {
+                if rpc_n == u64::MAX {
+                    return Err(
+                        "M-15: untrusted RPC returned u64::MAX next_nonce; refusing to poison tx_nonce.seq (pass explicit --nonce to override)"
+                            .to_string(),
+                    );
+                }
+                let max_allowed = local_next.saturating_add(MAX_AUTO_RPC_NONCE_JUMP);
+                if rpc_n > max_allowed {
+                    return Err(format!(
+                        "M-15: untrusted RPC next_nonce ({rpc_n}) exceeds local tx_nonce.seq ({local_next}) + {MAX_AUTO_RPC_NONCE_JUMP}; refusing to poison local nonce sequence (pass explicit --nonce to override)"
+                    ));
+                }
+                rpc_n.max(local_next)
+            } else {
+                local_next
+            }
+        }
     };
-    let next_to_store = chosen.saturating_add(1).max(local_next);
-    write_file_atomic_0600(&seq_path, format!("{next_to_store}\n").as_bytes())
-        .map_err(|e| format!("M-30: failed to durably persist auto-nonce '{}': {e}", seq_path.display()))?;
+    let next_to_store = if explicit_nonce.is_some() && chosen == u64::MAX {
+        local_next
+    } else {
+        chosen.saturating_add(1).max(local_next)
+    };
+    Ok((chosen, seq_path, next_to_store))
+}
+
+/// Durably persist the monotonic `tx_nonce.seq` high-water mark atomically (`0600` + `sync_all` +
+/// atomic rename + parent-dir `fsync`, M-15 / M-30 / H-19) after signing or preparation succeeds.
+fn persist_auto_nonce(seq_path: &Path, next_to_store: u64) -> Result<(), String> {
+    let _lock = acquire_seq_file_lock(seq_path)?;
+    let cur = read_seq_u64(seq_path)?;
+    let final_next = next_to_store.max(cur);
+    write_file_atomic_0600(seq_path, format!("{final_next}\n").as_bytes())
+        .map_err(|e| format!("M-30: failed to durably persist auto-nonce '{}': {e}", seq_path.display()))
+}
+
+#[cfg(test)]
+fn resolve_auto_nonce(
+    wallet_dir_opt: Option<&Path>,
+    addr: &VernamAddress,
+    onchain_next_nonce: Option<u64>,
+    explicit_nonce: Option<u64>,
+) -> Result<u64, String> {
+    let (chosen, seq_path, next_to_store) =
+        compute_auto_nonce(wallet_dir_opt, addr, onchain_next_nonce, explicit_nonce)?;
+    persist_auto_nonce(&seq_path, next_to_store)?;
     Ok(chosen)
 }
 
@@ -1217,6 +1269,18 @@ fn resolve_recipient(to_arg: &str) -> Result<(u32, usize, usize), String> {
     Ok((m.account_id, m.bucket_id, m.slot_in_bucket))
 }
 
+/// M-14 / M-24: Reject any `https://` URL (case-insensitively) fail-closed before constructing
+/// upstream/seed configs so plaintext HTTP clients can NEVER silently downgrade TLS endpoints.
+fn reject_https_downgrade(url: &str, flag_label: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    if trimmed.to_ascii_lowercase().starts_with("https://") {
+        return Err(format!(
+            "M-14 / M-24: refusing to silently downgrade https:// {flag_label} '{trimmed}' to plaintext HTTP; configure a local TLS tunnel or explicit http:// loopback endpoint"
+        ));
+    }
+    Ok(())
+}
+
 fn cmd_gateway(args: &[String]) -> Result<(), String> {
     let bind_addr = if let Some(b) = get_flag(args, "--bind") {
         b
@@ -1231,23 +1295,23 @@ fn cmd_gateway(args: &[String]) -> Result<(), String> {
         for part in raw.split(',') {
             let trimmed = part.trim();
             if !trimmed.is_empty() {
+                reject_https_downgrade(trimmed, "--upstream")?;
                 upstreams.push(trimmed.to_string());
             }
         }
     }
     if upstreams.is_empty() {
         let default_node = resolve_node_url(args, None);
-        // M-24: NEVER silently strip `https://` to plaintext HTTP!
-        if default_node.trim().starts_with("https://") {
-            return Err(format!(
-                "M-24: refusing to silently downgrade https:// upstream '{default_node}' to plaintext HTTP in vrnm gateway; configure a local TLS tunnel or explicit http:// loopback upstream"
-            ));
+        // M-14 / M-24: NEVER silently strip `https://` to plaintext HTTP!
+        reject_https_downgrade(&default_node, "--node")?;
+        let trimmed = default_node.trim();
+        let stripped = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+            &trimmed[7..]
+        } else {
+            trimmed
         }
-        let stripped = default_node
-            .trim()
-            .trim_start_matches("http://")
-            .trim_end_matches('/')
-            .to_string();
+        .trim_end_matches('/')
+        .to_string();
         upstreams.push(stripped);
     }
     let committee_size: usize = match get_flag(args, "--committee") {
@@ -2210,6 +2274,7 @@ fn cmd_node(args: &[String]) -> Result<(), String> {
         .or_else(|| env::var("VRNM_BIND").ok().filter(|s| !s.is_empty()))
         .unwrap_or_else(|| "127.0.0.1:8080".to_string());
     let advertise_addr = get_flag(args, "--advertise").unwrap_or_else(|| bind_addr.clone());
+    reject_https_downgrade(&advertise_addr, "--advertise")?;
     let hardened = resolve_node_hardened_mode(args, &bind_addr)?;
     let data_dir = get_flag(args, "--data-dir")
         .or_else(|| env::var("VRNM_DATA_DIR").ok().filter(|s| !s.is_empty()))
@@ -2219,6 +2284,7 @@ fn cmd_node(args: &[String]) -> Result<(), String> {
         for part in raw.split(',') {
             let trimmed = part.trim();
             if !trimmed.is_empty() {
+                reject_https_downgrade(trimmed, "--seed")?;
                 seeds.push(trimmed.to_string());
             }
         }
@@ -4605,7 +4671,7 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
                     .or_else(|| parse_json_u64(json, "spent_leaves"))
                     .or_else(|| parse_json_u64(json, "min_unused_leaf"))
             });
-            let nonce = resolve_auto_nonce(
+            let (nonce, nonce_seq_path, next_nonce_to_store) = compute_auto_nonce(
                 watch_dir.as_deref(),
                 &watch.address,
                 onchain_next_nonce,
@@ -4626,6 +4692,8 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
                 &out_path,
             )
             .map_err(|e| format!("prepare-tx failed: {e}"))?;
+            // M-15: Persist local auto-nonce only AFTER transaction preparation succeeds!
+            persist_auto_nonce(&nonce_seq_path, next_nonce_to_store)?;
             persist_prepare_tx_leaf_floor(&leaf_seq_path, min_unused_leaf)?;
             if let (Some(uss_path), Some(min_uss)) = (uss_seq_path_opt, min_unused_uss_slot) {
                 persist_prepare_tx_uss_floor(&uss_path, min_uss)?;
@@ -5003,7 +5071,7 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
                         .or_else(|| parse_json_u64(j, "spent_leaves"))
                         .or_else(|| parse_json_u64(j, "min_unused_leaf"))
                 });
-                let nonce = resolve_auto_nonce(
+                let (nonce, nonce_seq_path, next_nonce_to_store) = compute_auto_nonce(
                     Some(&dir),
                     &ks.address(),
                     onchain_next_nonce,
@@ -5043,6 +5111,8 @@ fn cmd_wallet(args: &[String]) -> Result<(), String> {
                     ks.sign_tx_crash_safe(&unsigned, min_leaf)
                         .map_err(|e| format!("sign OTS tx: {e}"))?
                 };
+                // M-15: Persist local auto-nonce only AFTER signing succeeds!
+                persist_auto_nonce(&nonce_seq_path, next_nonce_to_store)?;
                 let resp = rpc
                     .submit_signed_tx(&signed)
                     .map_err(|e| format!("submit signed express tx failed: {e}"))?;
@@ -7029,6 +7099,86 @@ mod cli_tests {
             l24_err.contains("L-24"),
             "L-24: EtsiQkd014 must fail immediately without calling KME /enc_keys, got: {l24_err}"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_r12_m14_m15_cli_https_and_auto_nonce_regressions() {
+        // M-14: `vrnm gateway --upstream https://...` (and uppercase `HTTPS://...`) AND
+        // `vrnm node --seed https://...` (and uppercase `HTTPS://...`) MUST fail closed!
+        for url in [
+            "https://mainnet.vernam.example:8443",
+            "HTTPS://mainnet.vernam.example:8443",
+            "  HtTpS://node.example:443  ",
+        ] {
+            let gw_err = cmd_gateway(&["--upstream".to_string(), url.to_string()]).unwrap_err();
+            assert!(
+                gw_err.contains("M-14") && gw_err.to_ascii_lowercase().contains("https://"),
+                "M-14: cmd_gateway --upstream must reject '{url}', got: {gw_err}"
+            );
+            let gw_node_err = cmd_gateway(&["--node".to_string(), url.to_string()]).unwrap_err();
+            assert!(
+                gw_node_err.contains("M-14"),
+                "M-14: cmd_gateway --node must reject '{url}', got: {gw_node_err}"
+            );
+            let node_err = cmd_node(&["--seed".to_string(), url.to_string()]).unwrap_err();
+            assert!(
+                node_err.contains("M-14") && node_err.to_ascii_lowercase().contains("https://"),
+                "M-14: cmd_node --seed must reject '{url}', got: {node_err}"
+            );
+        }
+
+        // M-15: Malicious/MITM RPC returning `next_nonce = u64::MAX` or `local_next + 17` MUST
+        // fail closed WITHOUT poisoning `tx_nonce.seq` on disk!
+        let dir = std::env::temp_dir().join(format!(
+            "vernam_r12_m15_nonce_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        create_dir_all_0700(&dir).unwrap();
+        let addr = VernamAddress::from_bytes([0x33u8; 32]);
+
+        // Initial local_next == 0 -> malicious RPC u64::MAX must fail!
+        assert!(
+            resolve_auto_nonce(Some(&dir), &addr, Some(u64::MAX), None).is_err(),
+            "M-15: u64::MAX RPC next_nonce must be rejected without explicit --nonce"
+        );
+        assert_eq!(
+            read_seq_u64(&dir.join("tx_nonce.seq")).unwrap(),
+            0,
+            "M-15: failed u64::MAX RPC nonce must not poison tx_nonce.seq"
+        );
+
+        // Malicious RPC jump of +17 (> MAX_AUTO_RPC_NONCE_JUMP = 16) must fail without modifying disk!
+        assert!(
+            resolve_auto_nonce(Some(&dir), &addr, Some(MAX_AUTO_RPC_NONCE_JUMP + 1), None).is_err(),
+            "M-15: RPC next_nonce jump > 16 must be rejected"
+        );
+        assert_eq!(
+            read_seq_u64(&dir.join("tx_nonce.seq")).unwrap(),
+            0,
+            "M-15: rejected RPC nonce jump must leave tx_nonce.seq untouched"
+        );
+
+        // compute_auto_nonce alone MUST NOT persist to disk until persist_auto_nonce is called!
+        let (chosen, seq_path, next_store) =
+            compute_auto_nonce(Some(&dir), &addr, Some(5), None).unwrap();
+        assert_eq!(chosen, 5);
+        assert_eq!(next_store, 6);
+        assert_eq!(
+            read_seq_u64(&seq_path).unwrap(),
+            0,
+            "M-15: compute_auto_nonce must not persist before signing/preparation succeeds"
+        );
+        persist_auto_nonce(&seq_path, next_store).unwrap();
+        assert_eq!(read_seq_u64(&seq_path).unwrap(), 6);
+
+        // Explicit --nonce override still works even for large jumps (e.g., manual recovery).
+        let (explicit_n, _, explicit_next) =
+            compute_auto_nonce(Some(&dir), &addr, Some(u64::MAX), Some(100)).unwrap();
+        assert_eq!(explicit_n, 100);
+        assert_eq!(explicit_next, 101);
 
         let _ = fs::remove_dir_all(&dir);
     }

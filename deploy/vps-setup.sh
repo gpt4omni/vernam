@@ -167,10 +167,15 @@ resolve_source_dir() {
         return
     fi
 
+    # L-13: Unconditionally reject symlink or non-directory VRNM_SRC_DIR before any mkdir/chown.
+    if [[ -L "${VRNM_SRC_DIR}" ]]; then
+        err "Refusing symlink VRNM_SRC_DIR='${VRNM_SRC_DIR}'."
+    fi
+    if [[ -e "${VRNM_SRC_DIR}" ]] && [[ ! -d "${VRNM_SRC_DIR}" ]]; then
+        err "Refusing non-directory VRNM_SRC_DIR='${VRNM_SRC_DIR}'."
+    fi
+
     if [[ -d "${VRNM_SRC_DIR}/.git" ]]; then
-        if [[ -L "${VRNM_SRC_DIR}" ]]; then
-            err "Refusing symlink VRNM_SRC_DIR='${VRNM_SRC_DIR}'."
-        fi
         log "Updating existing repository in ${VRNM_SRC_DIR}..."
         if [[ "${EUID}" -ne 0 ]]; then
             run_root chown -R --no-dereference "$(id -u):$(id -g)" "${VRNM_SRC_DIR}"
@@ -180,8 +185,11 @@ resolve_source_dir() {
     else
         log "Cloning ${VRNM_REPO_URL} (branch: ${VRNM_BRANCH}) into ${VRNM_SRC_DIR}..."
         run_root mkdir -p "${VRNM_SRC_DIR}"
+        if [[ -L "${VRNM_SRC_DIR}" ]] || [[ ! -d "${VRNM_SRC_DIR}" ]]; then
+            err "Refusing symlink or non-directory VRNM_SRC_DIR='${VRNM_SRC_DIR}'."
+        fi
         if [[ "${EUID}" -ne 0 ]]; then
-            run_root chown "$(id -u):$(id -g)" "${VRNM_SRC_DIR}"
+            run_root chown --no-dereference "$(id -u):$(id -g)" "${VRNM_SRC_DIR}"
         fi
         git clone --depth 1 --branch "${VRNM_BRANCH}" "${VRNM_REPO_URL}" "${VRNM_SRC_DIR}"
     fi
@@ -229,12 +237,25 @@ configure_user_and_dirs() {
     fi
 
     log "Ensuring data directory ${VRNM_DATA_DIR} (mode 0700)..."
+    # L-13: Unconditionally reject symlink or non-directory VRNM_DATA_DIR before mkdir/chown/chmod.
+    if [[ -L "${VRNM_DATA_DIR}" ]]; then
+        err "Refusing symlink VRNM_DATA_DIR='${VRNM_DATA_DIR}'."
+    fi
+    if [[ -e "${VRNM_DATA_DIR}" ]] && [[ ! -d "${VRNM_DATA_DIR}" ]]; then
+        err "Refusing non-directory VRNM_DATA_DIR='${VRNM_DATA_DIR}'."
+    fi
     run_root mkdir -p "${VRNM_DATA_DIR}"
-    run_root chown "${VRNM_USER}:${VRNM_USER}" "${VRNM_DATA_DIR}"
+    if [[ -L "${VRNM_DATA_DIR}" ]] || [[ ! -d "${VRNM_DATA_DIR}" ]]; then
+        err "Refusing symlink or non-directory VRNM_DATA_DIR='${VRNM_DATA_DIR}'."
+    fi
+    run_root chown --no-dereference "${VRNM_USER}:${VRNM_USER}" "${VRNM_DATA_DIR}"
     run_root chmod 0700 "${VRNM_DATA_DIR}"
 
     local keys_dir
     keys_dir="$(dirname "${VRNM_VALIDATOR_KEYS}")"
+    if [[ -L "${keys_dir}" ]]; then
+        err "Refusing symlink validator keys directory '${keys_dir}'."
+    fi
     run_root install -d -m 0755 "${keys_dir}"
 }
 

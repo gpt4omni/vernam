@@ -1,11 +1,20 @@
-# Vernam (VRNM) - 4-Node Decentralized P2P Hardened Mesh
+# Vernam (VRNM) - 4-Node Local Private-Bridge P2P Multi-Node Mesh (L-12)
+#
+# Note (L-12): Hardened `mainnet,simd` builds block RFC1918 private-IP P2P seeds
+# (such as Docker bridge 172.16.0.0/12) as an SSRF defense. Therefore, this local
+# multi-node Docker Compose mesh builds with `CARGO_FEATURES=simd,testnet-http`
+# and passes `--unsafe-devnet` inside the isolated Docker bridge while STILL
+# pinning your operator `validators.json` and binding host ports strictly to
+# loopback `127.0.0.1:8080..8083`.
+# For production multi-host mainnet validators on publicly routable IPs, use the
+# default hardened `mainnet,simd` build in `deploy/Dockerfile` or `deploy/docker-compose.yml`.
 #
 # Prerequisites (M-29): Place your operator `validators.json` (4+ distinct keys)
 # inside `./config/validators.json` (or set VRNM_CONFIG_DIR=/path/to/config_dir).
 # Host ports are bound strictly to loopback `127.0.0.1:8080..8083` (never `0.0.0.0`
 # plaintext HTTP). Front external access with TLS (see deploy/Caddyfile).
 #
-# Launch the full 4-validator decentralized mesh:
+# Launch the full 4-validator decentralized local mesh:
 #   docker compose -f deploy/docker-compose.multi-node.yml up -d --build
 #
 # Verify automatic peer discovery from node-3 (which only knew node-2!):
@@ -18,7 +27,9 @@ x-vrnam-node: &vrnam-node
   build:
     context: ..
     dockerfile: deploy/Dockerfile
-  image: vernam-node:latest
+    args:
+      CARGO_FEATURES: "${VRNM_COMPOSE_FEATURES:-simd,testnet-http}"
+  image: vernam-node:local-mesh
   restart: unless-stopped
   read_only: true
   tmpfs:
@@ -43,6 +54,7 @@ services:
     container_name: vrnm-node-0
     command:
       - "node"
+      - "--unsafe-devnet"
       - "--id"
       - "0"
       - "--validator-keys"
@@ -70,6 +82,7 @@ services:
         condition: service_healthy
     command:
       - "node"
+      - "--unsafe-devnet"
       - "--id"
       - "1"
       - "--validator-keys"
@@ -100,6 +113,7 @@ services:
         condition: service_healthy
     command:
       - "node"
+      - "--unsafe-devnet"
       - "--id"
       - "2"
       - "--validator-keys"
@@ -130,6 +144,7 @@ services:
         condition: service_healthy
     command:
       - "node"
+      - "--unsafe-devnet"
       - "--id"
       - "3"
       - "--validator-keys"

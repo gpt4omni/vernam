@@ -863,11 +863,10 @@ impl WalletMetadata {
             return Err(WalletError::Io(err));
         }
 
+        // L-09: `open_owner_only_write` already enforced FD-level 0600 pre-rename; omit
+        // redundant post-rename path-based `fs::set_permissions` to eliminate symlink races.
         #[cfg(unix)]
-        {
-            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-            sync_parent_dir(path)?;
-        }
+        sync_parent_dir(path)?;
 
         Ok(())
     }
@@ -961,6 +960,56 @@ fn create_owner_dir_all(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     builder.mode(0o700);
     builder.create(dir)?;
+    Ok(())
+}
+
+/// L-09: Validate `dir` is not a symlink/non-directory before creating with `0o700` and
+/// optionally tighten pre-existing directory permissions via `O_NOFOLLOW` FD `set_permissions`.
+fn ensure_owner_dir_no_symlink(dir: &Path, tighten_existing: bool) -> io::Result<()> {
+    if dir.as_os_str().is_empty() {
+        return Ok(());
+    }
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("L-09: refusing symlink wallet directory {}", dir.display()),
+                ));
+            }
+            if !meta.file_type().is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("L-09: wallet path is not a directory {}", dir.display()),
+                ));
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            create_owner_dir_all(dir)?;
+        }
+        Err(e) => return Err(e),
+    }
+    #[cfg(unix)]
+    if tighten_existing {
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        if UNIX_O_NOFOLLOW != 0 {
+            opts.custom_flags(UNIX_O_NOFOLLOW);
+        }
+        let d = opts.open(dir)?;
+        let meta = d.metadata()?;
+        if !meta.file_type().is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("L-09: wallet path is not a directory {}", dir.display()),
+            ));
+        }
+        if (meta.permissions().mode() & 0o077) != 0 {
+            d.set_permissions(fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = tighten_existing;
     Ok(())
 }
 
@@ -1062,7 +1111,7 @@ fn save_auth_keys_atomic(
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        fs::create_dir_all(parent)?;
+        ensure_owner_dir_no_symlink(parent, false)?;
     }
 
     let count = u32::try_from(keys.len())
@@ -1070,8 +1119,9 @@ fn save_auth_keys_atomic(
     let burned_count = u32::try_from(burned_ids.len())
         .map_err(|_| WalletError::InvalidConfig("too many burned auth pad_ids to persist".into()))?;
 
-    let mut plain =
-        Vec::with_capacity(8 + keys.len() * AUTH_KEY_RECORD_BYTES + burned_ids.len() * 8);
+    let mut plain = crate::ct_hardening::ZeroizeBytes::with_capacity(
+        8 + keys.len() * AUTH_KEY_RECORD_BYTES + burned_ids.len() * 8,
+    );
     plain.extend_from_slice(&count.to_le_bytes());
     for k in keys {
         plain.extend_from_slice(&k.pad_id.to_le_bytes());
@@ -1090,25 +1140,28 @@ fn save_auth_keys_atomic(
     } else {
         (0u32, 1u32)
     };
-    let (mut enc_key, mut mac_key) = derive_keystore_keys(passphrase, &salt, kdf_rounds);
+    // L-10: Wrap enc_key, mac_key, and ct in RAII zeroizers so early error paths never leak secrets.
+    let (raw_enc, raw_mac) = derive_keystore_keys(passphrase, &salt, kdf_rounds);
+    let enc_key = crate::ct_hardening::ZeroizeBuf::new(raw_enc);
+    let mac_key = crate::ct_hardening::ZeroizeBuf::new(raw_mac);
     let mut ct = plain;
-    auth_keys_stream_xor(&mut ct, &enc_key, &salt);
-    zeroize_slice(&mut enc_key);
+    auth_keys_stream_xor(ct.as_mut_slice(), enc_key.as_bytes(), &salt);
+    drop(enc_key);
 
     let payload_len = u32::try_from(ct.len())
         .map_err(|_| WalletError::InvalidConfig("auth_keys payload too large".into()))?;
     // Header: magic(8) + version(4) + flags(4) + kdf_rounds(4) + salt(32) + payload_len(4) = 56 B
-    let mut buf = Vec::with_capacity(56 + ct.len() + 32);
+    let mut buf = crate::ct_hardening::ZeroizeBytes::with_capacity(56 + ct.len() + 32);
     buf.extend_from_slice(AUTH_KEYS_MAGIC_V2);
     buf.extend_from_slice(&AUTH_KEYS_VERSION_V2.to_le_bytes());
     buf.extend_from_slice(&flags.to_le_bytes());
     buf.extend_from_slice(&kdf_rounds.to_le_bytes());
     buf.extend_from_slice(&salt);
     buf.extend_from_slice(&payload_len.to_le_bytes());
-    buf.extend_from_slice(&ct);
-    zeroize_slice(&mut ct);
-    let tag = auth_keys_mac(&mac_key, &buf);
-    zeroize_slice(&mut mac_key);
+    buf.extend_from_slice(ct.as_slice());
+    drop(ct);
+    let tag = auth_keys_mac(mac_key.as_bytes(), buf.as_slice());
+    drop(mac_key);
     buf.extend_from_slice(&tag);
 
     let tmp_path = temp_metadata_path(path);
@@ -1136,27 +1189,23 @@ fn save_auth_keys_atomic(
 
     let write_res: io::Result<()> = (|| {
         let mut file = open_owner_only_write(&tmp_path)?;
-        file.write_all(&buf)?;
+        file.write_all(buf.as_slice())?;
         file.sync_all()?;
         drop(file);
         fs::rename(&tmp_path, path)?;
         Ok(())
     })();
-    zeroize_slice(&mut buf);
+    drop(buf);
 
     if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp_path);
         return Err(WalletError::Io(err));
     }
 
-    // L-06: Persist permissions and fsync parent directory STRICTLY BEFORE zero-wiping the
-    // previous inode so power loss can never leave the new rename unpersisted while old blocks
-    // are already zeroed.
+    // L-06 / L-09: `open_owner_only_write` already set FD-level 0600 pre-rename; fsync parent
+    // directory STRICTLY BEFORE zero-wiping the previous inode (without path-based chmod).
     #[cfg(unix)]
-    {
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-        sync_parent_dir(path)?;
-    }
+    sync_parent_dir(path)?;
 
     if let Some((mut old_f, old_len, old_dev_ino)) = old_inode_info
         && old_len > 0
@@ -1450,7 +1499,7 @@ fn derive_wallet_meta_mac_key(master_pad_kek: &[u8; 32]) -> [u8; 32] {
 }
 
 fn acquire_wallet_lock(dir: &Path) -> Result<File, WalletError> {
-    create_owner_dir_all(dir)?;
+    ensure_owner_dir_no_symlink(dir, false)?;
     let lock_path = dir.join(".wallet.lock");
     let mut opts = OpenOptions::new();
     opts.read(true).write(true).create(true);
@@ -1462,6 +1511,15 @@ fn acquire_wallet_lock(dir: &Path) -> Result<File, WalletError> {
         }
     }
     let file = opts.open(&lock_path)?;
+    // L-09: Enforce regular-file check and FD-level 0o600 on `.wallet.lock`!
+    if !file.metadata()?.file_type().is_file() {
+        return Err(WalletError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("L-09: wallet lock {} is not a regular file", lock_path.display()),
+        )));
+    }
+    #[cfg(unix)]
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
     file.try_lock().map_err(|_| {
         WalletError::Io(io::Error::new(
             io::ErrorKind::WouldBlock,
@@ -1600,11 +1658,8 @@ impl VernamWallet {
         };
         validate_single_line("node_url", &resolved_url)?;
 
-        create_owner_dir_all(dir)?;
-        #[cfg(unix)]
-        {
-            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
-        }
+        // L-09: Reject symlink dir and tighten permissions via O_NOFOLLOW FD (never path chmod).
+        ensure_owner_dir_no_symlink(dir, true)?;
         let lock = acquire_wallet_lock(dir)?;
 
         // M-06: Fail closed if wallet.meta, auth_keys.bin, or any pad_v*.bin/.wal/.hwm already exists in dir
@@ -1667,7 +1722,10 @@ impl VernamWallet {
             }
             Ok(())
         })();
-        let meta_mac_key = master_pad_kek.as_ref().map(derive_wallet_meta_mac_key);
+        // L-10: Wrap meta_mac_key in RAII ZeroizeBuf so intermediate errors never leak key bytes!
+        let meta_mac_key_guard = master_pad_kek
+            .as_ref()
+            .map(|mk| crate::ct_hardening::ZeroizeBuf::new(derive_wallet_meta_mac_key(mk)));
         if let Some(ref mut mk) = master_pad_kek {
             zeroize_slice(mk);
         }
@@ -1699,7 +1757,12 @@ impl VernamWallet {
             &burned_auth_pad_ids,
             passphrase,
         )?;
-        metadata.save_atomic_authenticated(&Self::metadata_path(dir), meta_mac_key.as_ref())?;
+        metadata.save_atomic_authenticated(
+            &Self::metadata_path(dir),
+            meta_mac_key_guard.as_ref().map(|g| g.as_bytes()),
+        )?;
+        let meta_mac_key = meta_mac_key_guard.as_ref().map(|g| *g.as_bytes());
+        drop(meta_mac_key_guard);
 
         Ok(Self {
             dir: dir.to_path_buf(),
@@ -1738,6 +1801,14 @@ impl VernamWallet {
         if passphrase.is_none() {
             return Err(WalletError::InvalidConfig(
                 "HIGH-05: mainnet builds require a non-empty passphrase for VernamWallet".into(),
+            ));
+        }
+        // L-10: Reject empty passphrase on open across all builds (matching create_with_passphrase).
+        if let Some(pw) = passphrase
+            && pw.is_empty()
+        {
+            return Err(WalletError::InvalidConfig(
+                "passphrase must not be empty".into(),
             ));
         }
         let lock = acquire_wallet_lock(dir)?;
@@ -3054,13 +3125,13 @@ impl WalletRpcClient {
         Ok(extract_peer_addrs_from_json(&raw))
     }
 
-    /// Query `GET /status` with automatic bounded peer failover across discovered P2P nodes (`H-11`).
+    /// Query `GET /status` with automatic bounded peer failover across discovered P2P nodes (`H-11`, `M-13`).
     pub fn status_with_failover(&self) -> Result<(String, String), WalletError> {
         if let Ok(body) = self.status() {
             return Ok((format!("http://{}:{}", self.host, self.port), body));
         }
-        let seed_is_loopback =
-            is_loopback_host(&self.host) || self.host.eq_ignore_ascii_case("localhost");
+        // M-13: Never trust `"localhost"` pre-DNS resolution; verify post-DNS loopback!
+        let seed_is_loopback = resolve_seed_is_loopback(&self.host, self.port);
         let per_peer_timeout = self.timeout.min(Duration::from_secs(2));
         if let Ok(peers) = self.discover_peers() {
             for peer in peers.into_iter().take(8) {
@@ -3074,19 +3145,12 @@ impl WalletRpcClient {
                 if !peer_base_path.is_empty() {
                     continue;
                 }
-                // H-11: Resolve ONCE and pin the validated SocketAddr (zero DNS-rebinding TOCTOU),
-                // blocking IPv4-mapped IPv6, CGNAT 100.64.0.0/10, 0.0.0.0/8, loopback, link-local,
-                // RFC1918, and ULA targets for remote seeds!
+                // H-11 / M-13: Resolve ONCE and pin the validated SocketAddr (zero DNS-rebinding TOCTOU).
+                // Even for loopback-tunneled seeds, NEVER allow IMDS (169.254.169.254), RFC1918 LAN,
+                // CGNAT, 0.0.0.0/8, link-local, or ULA targets -- only loopback or public IPs!
                 let pinned_addr = if seed_is_loopback {
-                    let addr_str = if peer_host.contains(':') && !peer_host.starts_with('[') {
-                        format!("[{peer_host}]:{peer_port}")
-                    } else {
-                        format!("{peer_host}:{peer_port}")
-                    };
-                    let Ok(mut addrs) = addr_str.to_socket_addrs() else {
-                        continue;
-                    };
-                    let Some(sa) = addrs.next() else {
+                    let Some(sa) = resolve_safe_loopback_seed_failover_target(&peer_host, peer_port)
+                    else {
                         continue;
                     };
                     sa
@@ -3819,6 +3883,61 @@ fn is_safe_remote_failover_ip(ip: std::net::IpAddr) -> bool {
                 && !v6.is_unique_local()
                 && !v6.is_unicast_link_local()
         }
+    }
+}
+
+/// Return `true` iff `ip` is a loopback address (including IPv4-mapped IPv6 `::ffff:127.x.y.z`).
+fn is_loopback_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback(),
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped_v4) = v6.to_ipv4_mapped() {
+                return mapped_v4.is_loopback();
+            }
+            v6.is_loopback()
+        }
+    }
+}
+
+/// M-13: Determine whether a seed host is loopback strictly post-DNS resolution (never trusting
+/// `"localhost"` blindly before verifying every resolved IP is loopback).
+fn resolve_seed_is_loopback(host: &str, port: u16) -> bool {
+    if is_loopback_host(host) {
+        return true;
+    }
+    if host.eq_ignore_ascii_case("localhost") {
+        let addr_str = format!("{host}:{port}");
+        if let Ok(iter) = addr_str.to_socket_addrs() {
+            let resolved: Vec<std::net::SocketAddr> = iter.collect();
+            return !resolved.is_empty() && resolved.iter().all(|sa| is_loopback_ip(sa.ip()));
+        }
+    }
+    false
+}
+
+/// M-13: Resolve a failover candidate for a loopback-tunneled seed ONCE and accept it iff EVERY
+/// resolved IP is either loopback OR a safe public remote IP (strictly blocking IMDS
+/// `169.254.169.254`, RFC1918 LAN, CGNAT, `0.0.0.0/8`, link-local, ULA, and mapped internal IPs).
+fn resolve_safe_loopback_seed_failover_target(
+    host: &str,
+    port: u16,
+) -> Option<std::net::SocketAddr> {
+    let addr_str = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let resolved: Vec<std::net::SocketAddr> = addr_str.to_socket_addrs().ok()?.collect();
+    if resolved.is_empty() {
+        return None;
+    }
+    if resolved
+        .iter()
+        .all(|sa| is_loopback_ip(sa.ip()) || is_safe_remote_failover_ip(sa.ip()))
+    {
+        Some(resolved[0])
+    } else {
+        None
     }
 }
 
@@ -5170,5 +5289,122 @@ mod tests {
             w_m20.find_common_unused_page_id().expect("M-20 must find common page 2"),
             2
         );
+    }
+
+    #[test]
+    fn test_r12_m13_l09_l10_wallet_regressions() {
+        // M-13: Loopback-seed failover target filter MUST allow loopback & public IPs while
+        // strictly blocking cloud IMDS (169.254.169.254), RFC1918 LAN, CGNAT, 0.0.0.0/8,
+        // IPv6 ULA/link-local, and IPv4-mapped internal IPv6!
+        assert!(
+            resolve_safe_loopback_seed_failover_target("127.0.0.1", 8081).is_some(),
+            "M-13: loopback peer must remain allowed for loopback seed"
+        );
+        assert!(
+            resolve_safe_loopback_seed_failover_target("::1", 8081).is_some(),
+            "M-13: IPv6 loopback peer must remain allowed for loopback seed"
+        );
+        assert!(
+            resolve_safe_loopback_seed_failover_target("1.1.1.1", 8080).is_some(),
+            "M-13: public remote peer must remain allowed for loopback seed"
+        );
+        for blocked in [
+            "169.254.169.254",
+            "10.0.0.5",
+            "172.16.0.10",
+            "192.168.1.1",
+            "100.64.0.1",
+            "0.0.0.0",
+            "fc00::1",
+            "fe80::1",
+            "::ffff:169.254.169.254",
+            "::ffff:10.0.0.1",
+        ] {
+            assert!(
+                resolve_safe_loopback_seed_failover_target(blocked, 80).is_none(),
+                "M-13: loopback-seed failover must block SSRF target {blocked}"
+            );
+        }
+
+        // L-10: VernamWallet::open_with_passphrase MUST reject empty passphrase on all builds.
+        let tmp = TempWalletDir::new("r12_l09_l10");
+        let w = VernamWallet::create_with_passphrase(
+            tmp.path(),
+            "r12wallet",
+            1,
+            4,
+            4,
+            "http://127.0.0.1:8080",
+            WalletConfig::default(),
+            Some(b"r12-wallet-pw"),
+        )
+        .unwrap();
+        drop(w);
+        assert!(
+            VernamWallet::open_with_passphrase(
+                tmp.path(),
+                WalletConfig::default(),
+                Some(b""),
+            )
+            .is_err(),
+            "L-10: open_with_passphrase must reject empty passphrase"
+        );
+
+        // L-09: Symlink wallet directory MUST be rejected without modifying target dir permissions,
+        // and `.wallet.lock` must be enforced as a regular file with mode 0o600!
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let lock_mode = fs::metadata(tmp.path().join(".wallet.lock"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(lock_mode, 0o600, "L-09: .wallet.lock must have mode 0o600");
+
+            // Symlink at .wallet.lock -> must fail closed!
+            let lock_path = tmp.path().join(".wallet.lock");
+            let victim = tmp.path().join("victim_lock.txt");
+            fs::write(&victim, b"UNTOUCHED").unwrap();
+            fs::set_permissions(&victim, fs::Permissions::from_mode(0o644)).unwrap();
+            fs::remove_file(&lock_path).unwrap();
+            symlink(&victim, &lock_path).unwrap();
+            assert!(
+                acquire_wallet_lock(tmp.path()).is_err(),
+                "L-09: symlink .wallet.lock must fail closed"
+            );
+            assert_eq!(
+                fs::metadata(&victim).unwrap().permissions().mode() & 0o777,
+                0o644,
+                "L-09: symlink target permissions must not be modified"
+            );
+            fs::remove_file(&lock_path).unwrap();
+
+            // Symlink wallet dir -> must fail closed without chmodding target dir!
+            let target_dir = tmp.path().join("target_dir_755");
+            fs::create_dir_all(&target_dir).unwrap();
+            fs::set_permissions(&target_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            let link_dir = tmp.path().join("symlink_wallet_dir");
+            symlink(&target_dir, &link_dir).unwrap();
+            assert!(
+                VernamWallet::create_with_passphrase(
+                    &link_dir,
+                    "symwallet",
+                    2,
+                    4,
+                    2,
+                    "http://127.0.0.1:8080",
+                    WalletConfig::default(),
+                    Some(b"r12-wallet-pw"),
+                )
+                .is_err(),
+                "L-09: create_with_passphrase must reject symlink wallet dir"
+            );
+            assert_eq!(
+                fs::metadata(&target_dir).unwrap().permissions().mode() & 0o777,
+                0o755,
+                "L-09: symlink wallet dir target permissions must remain unchanged"
+            );
+        }
     }
 }
