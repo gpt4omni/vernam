@@ -45,6 +45,7 @@ Verified by `formal/scripts/verify_axioms.sh` to confirm:
 #print axioms VernamKernel.SupplyTurnstile.drain_only_zero_escape_inflation
 #print axioms VernamKernel.SupplyTurnstile.spdz_sum_audit_soundness
 #print axioms VernamKernel.SupplyTurnstile.next_pool_id_nonzero_preserved
+#print axioms VernamKernel.SupplyTurnstile.bonded_custody_conservation
 
 -- SpdzMac + C-01 RLC + AtomicU8 EpochTaintLatch
 #print axioms VernamKernel.SpdzMac.it_mac_unique_alpha_solution
@@ -63,6 +64,7 @@ Verified by `formal/scripts/verify_axioms.sh` to confirm:
 #print axioms VernamKernel.BftBgw.boot_status_ack_honest_intersection
 #print axioms VernamKernel.BftBgw.boot_ack_cross_shard_rejected
 #print axioms VernamKernel.BftBgw.boot_sync_catchup_liveness
+#print axioms VernamKernel.BftBgw.f1_byzantine_boot_ack_cannot_poison_tip
 #print axioms VernamKernel.BftBgw.pss_refresh_preserves_secret
 #print axioms VernamKernel.BftBgw.bgw_unique_decoding_and_pss
 
@@ -94,3 +96,4 @@ Verified by `formal/scripts/verify_axioms.sh` to confirm:
 #print axioms VernamKernel.CommitGate.boot_encode_decode_roundtrip
 #print axioms VernamKernel.CommitGate.boot_deserialization_soundness
 #print axioms VernamKernel.CommitGate.wiped_turnstile_boot_rejected
+#print axioms VernamKernel.CommitGate.unauthenticated_or_stale_proposal_never_freezes

@@ -34,7 +34,7 @@ const KERNEL_LOCK_FILE: &str = ".nest_kernel.lock";
 
 /// Exact byte length of a serialized `MANIFEST.current` file:
 /// `magic(8) + seq(8) + payload_seq(8) + commit_nonce(16) + header_len(4)
-///  + header(319) + delta_sha3(32) + hwm_sha3(32) + state_sha3(32) + cw_mac(16) = 475` bytes.
+///  + header(351) + delta_sha3(32) + hwm_sha3(32) + state_sha3(32) + cw_mac(16) = 507` bytes.
 pub const MANIFEST_TOTAL_BYTES: usize =
     8 + 8 + 8 + 16 + 4 + KERNEL_HEADER_BYTES + 32 + 32 + 32 + 16;
 
@@ -80,6 +80,12 @@ pub enum PersistError {
     KernelFrozen(SafetyFreezeState),
     BootSyncRequired,
     UnboundPayload,
+    /// Stale historical replay or out-of-order future height (`new_height != height + 1`):
+    /// NEVER freezes L1 (`CRITICAL-01`).
+    StaleOrOutOfOrderHeight,
+    /// Delayed lower-view Finality QC after a higher-view local Prepare lock (`ViewRegression`):
+    /// NEVER freezes L1 (`CRITICAL-01`).
+    StaleView,
     /// Local pre-reserved undo or slot capacity was insufficient: retryable after calling
     /// `try_reserve_for_wave`, NEVER freezes an honest node (`HIGH-04`).
     LocalCapacityExhausted,
@@ -249,6 +255,63 @@ fn has_prior_kernel_files(dir: &Path) -> Result<bool, PersistError> {
     Ok(false)
 }
 
+fn parse_orphan_seq(name: &str) -> Option<u64> {
+    if let Some(rest) = name.strip_prefix("delta_").and_then(|s| s.strip_suffix(".bin")) {
+        return rest.parse::<u64>().ok();
+    }
+    if let Some(rest) = name.strip_prefix("hwm_").and_then(|s| s.strip_suffix(".bin")) {
+        return rest.parse::<u64>().ok();
+    }
+    if let Some(rest) = name.strip_prefix("state_").and_then(|s| s.strip_suffix(".bin")) {
+        return rest.parse::<u64>().ok();
+    }
+    if let Some(rest) = name.strip_prefix("MANIFEST.tmp.") {
+        return rest.parse::<u64>().ok();
+    }
+    if let Some(rest) = name.strip_prefix("MANIFEST.anchor.tmp.") {
+        return rest.parse::<u64>().ok();
+    }
+    None
+}
+
+/// Remove uncommitted orphan files (`delta_k.bin`, `hwm_k.bin`, `state_k.bin`,
+/// `MANIFEST.tmp.k`, `MANIFEST.anchor.tmp.k`) strictly above `committed_seq` on boot (`HIGH-03`).
+///
+/// Committed files with `k <= committed_seq` are NEVER touched.
+fn cleanup_orphan_files_above_seq(dir: &Path, committed_seq: u64) -> Result<(), PersistError> {
+    let mut removed_any = false;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if let Some(name) = entry.file_name().to_str() {
+            if let Some(k) = parse_orphan_seq(name) {
+                if k > committed_seq {
+                    let path = entry.path();
+                    if path.is_file() {
+                        fs::remove_file(&path)?;
+                        removed_any = true;
+                    }
+                }
+            }
+        }
+    }
+    if removed_any {
+        File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
+/// Best-effort cleanup of uncommitted payload/temp files for a single failed pre-rename `seq`
+/// (`HIGH-03`).
+fn cleanup_uncommitted_seq_files(dir: &Path, seq: u64, remove_tmp_manifest: bool) {
+    let _ = fs::remove_file(dir.join(format!("delta_{seq}.bin")));
+    let _ = fs::remove_file(dir.join(format!("hwm_{seq}.bin")));
+    let _ = fs::remove_file(dir.join(format!("state_{seq}.bin")));
+    if remove_tmp_manifest {
+        let _ = fs::remove_file(dir.join(format!("MANIFEST.tmp.{seq}")));
+    }
+    let _ = fs::remove_file(dir.join(format!("MANIFEST.anchor.tmp.{seq}")));
+}
+
 /// Sealed persistence facade privately owning `vernam_kernel::KernelEngine`.
 ///
 /// Outer code (`vernam-node`) can ONLY mutate canonical ledger/consensus state through
@@ -302,7 +365,7 @@ impl DurableKernel {
                 Self::write_payloads_and_fsync(&dir, 0, &delta, &hwm, &state)?;
             let mut mac_started = false;
             let mut renamed = false;
-            Self::write_and_verify_manifest(
+            if let Err(err) = Self::write_and_verify_manifest(
                 &dir,
                 chain_id,
                 &manifest_key,
@@ -315,7 +378,12 @@ impl DurableKernel {
                 state_sha3,
                 &mut mac_started,
                 &mut renamed,
-            )?;
+            ) {
+                if !renamed {
+                    cleanup_uncommitted_seq_files(&dir, 0, true);
+                }
+                return Err(err);
+            }
 
             return Ok(Self {
                 engine,
@@ -392,6 +460,10 @@ impl DurableKernel {
             )?;
         }
 
+        // HIGH-03: Remove any uncommitted orphan payload/temp files with seq > rec.seq left by
+        // a crash or transient I/O error before MANIFEST.current rename, preserving all k <= rec.seq.
+        cleanup_orphan_files_above_seq(&dir, rec.seq)?;
+
         let header =
             KernelStateHeader::from_verified_manifest_bytes(&rec.header_bytes, chain_id, rec.seq)
                 .map_err(|_| PersistError::CorruptManifest)?;
@@ -411,8 +483,13 @@ impl DurableKernel {
 
         let ledger = SealedShardLedger::from_verified_snapshot_bytes(&delta_bytes)
             .map_err(|_| PersistError::CorruptManifest)?;
-        let (turnstiles, pop_replay_nonces, slashed_accounts, spent_shield_nullifiers) =
-            decode_aux_state_bytes(&state_bytes).map_err(|_| PersistError::CorruptManifest)?;
+        let (
+            turnstiles,
+            pop_replay_nonces,
+            slashed_accounts,
+            spent_shield_nullifiers,
+            bonded_balances,
+        ) = decode_aux_state_bytes(&state_bytes).map_err(|_| PersistError::CorruptManifest)?;
         let engine = KernelEngine::from_verified_boot_state(
             header,
             ledger,
@@ -420,6 +497,7 @@ impl DurableKernel {
             pop_replay_nonces,
             slashed_accounts,
             spent_shield_nullifiers,
+            bonded_balances,
             boot_nonce,
         )
         .map_err(|e| PersistError::Kernel(format!("{e:?}")))?;
@@ -440,6 +518,9 @@ impl DurableKernel {
     /// Write immutable `delta_{seq}.bin`, `hwm_{seq}.bin`, `state_{seq}.bin` using
     /// `O_CREAT | O_EXCL` (`open_0600_create_new`) so committed payload files can NEVER be
     /// truncated or clobbered in place (`HIGH-03`).
+    ///
+    /// If any pre-rename write or `sync_all` fails, unlinks ONLY the files newly created by
+    /// this call so transient I/O errors never brick future commits with `AlreadyExists`.
     fn write_payloads_and_fsync(
         dir: &Path,
         seq: u64,
@@ -450,22 +531,44 @@ impl DurableKernel {
         let delta_path = dir.join(format!("delta_{seq}.bin"));
         let hwm_path = dir.join(format!("hwm_{seq}.bin"));
         let state_path = dir.join(format!("state_{seq}.bin"));
-        {
-            let mut df = open_0600_create_new(&delta_path)?;
-            df.write_all(delta)?;
-            df.sync_all()?;
+        let mut created_delta = false;
+        let mut created_hwm = false;
+        let mut created_state = false;
+
+        let res = (|| -> Result<([u8; 32], [u8; 32], [u8; 32]), PersistError> {
+            {
+                let mut df = open_0600_create_new(&delta_path)?;
+                created_delta = true;
+                df.write_all(delta)?;
+                df.sync_all()?;
+            }
+            {
+                let mut hf = open_0600_create_new(&hwm_path)?;
+                created_hwm = true;
+                hf.write_all(hwm)?;
+                hf.sync_all()?;
+            }
+            {
+                let mut sf = open_0600_create_new(&state_path)?;
+                created_state = true;
+                sf.write_all(state)?;
+                sf.sync_all()?;
+            }
+            Ok((sha3_256(delta), sha3_256(hwm), sha3_256(state)))
+        })();
+
+        if res.is_err() {
+            if created_state {
+                let _ = fs::remove_file(&state_path);
+            }
+            if created_hwm {
+                let _ = fs::remove_file(&hwm_path);
+            }
+            if created_delta {
+                let _ = fs::remove_file(&delta_path);
+            }
         }
-        {
-            let mut hf = open_0600_create_new(&hwm_path)?;
-            hf.write_all(hwm)?;
-            hf.sync_all()?;
-        }
-        {
-            let mut sf = open_0600_create_new(&state_path)?;
-            sf.write_all(state)?;
-            sf.sync_all()?;
-        }
-        Ok((sha3_256(delta), sha3_256(hwm), sha3_256(state)))
+        res
     }
 
     fn write_and_verify_anchor(
@@ -766,6 +869,10 @@ impl DurableKernel {
             }
             Err(CommitGateError::BootSyncRequired) => return Err(PersistError::BootSyncRequired),
             Err(CommitGateError::UnboundPayload) => return Err(PersistError::UnboundPayload),
+            Err(CommitGateError::StaleOrOutOfOrderHeight) => {
+                return Err(PersistError::StaleOrOutOfOrderHeight);
+            }
+            Err(CommitGateError::StaleView) => return Err(PersistError::StaleView),
             Err(CommitGateError::LocalCapacityExhausted) => {
                 return Err(PersistError::LocalCapacityExhausted);
             }
@@ -773,13 +880,14 @@ impl DurableKernel {
                 reason_code,
                 freeze_staged,
             }) => {
+                let freeze_seq = freeze_staged.manifest_seq();
                 let mut f_mac = false;
                 let mut f_ren = false;
                 match Self::write_and_verify_manifest(
                     &self.storage_dir,
                     chain_id,
                     &self.manifest_key,
-                    freeze_staged.manifest_seq(),
+                    freeze_seq,
                     self.last_payload_seq,
                     freeze_staged.commit_nonce(),
                     freeze_staged.header_bytes(),
@@ -795,6 +903,15 @@ impl DurableKernel {
                         return Err(PersistError::QuorumSignedInvalidState { reason_code });
                     }
                     Err(io_err) => {
+                        if !f_ren {
+                            let _ = fs::remove_file(
+                                self.storage_dir.join(format!("MANIFEST.tmp.{freeze_seq}")),
+                            );
+                            let _ = fs::remove_file(
+                                self.storage_dir
+                                    .join(format!("MANIFEST.anchor.tmp.{freeze_seq}")),
+                            );
+                        }
                         self.engine
                             .latch_freeze_in_memory_on_io_failure(freeze_staged);
                         if f_mac || f_ren {
@@ -845,6 +962,11 @@ impl DurableKernel {
                 Ok(self.engine.header())
             }
             Err(err) => {
+                if !manifest_renamed {
+                    // HIGH-03: Remove any uncommitted payload/temp files for `seq` so retries or
+                    // reboots NEVER deadlock on `O_CREAT | O_EXCL` (`AlreadyExists`)!
+                    cleanup_uncommitted_seq_files(&self.storage_dir, seq, !mac_started);
+                }
                 if mac_started || manifest_renamed {
                     // HIGH-03: Once seq's one-time CW-MAC key was used or MANIFEST.current
                     // was renamed, NEVER allow retrying another wave at `seq` on this handle!
@@ -857,6 +979,68 @@ impl DurableKernel {
                     self.engine.rollback_staged_infallible(staged);
                 }
                 Err(err)
+            }
+        }
+    }
+
+    /// Persist permanent `SafetyFreezeState::Frozen` upon an explicit cryptographic BFT
+    /// equivocation proof: two verified `PhaseHeaderFinality` QCs from the active committee at
+    /// the same height signing two distinct header digests (`CRITICAL-01`).
+    pub fn freeze_on_equivocation_qcs(
+        &mut self,
+        qc_a: &VerifiedQuorumCert<PhaseHeaderFinality>,
+        qc_b: &VerifiedQuorumCert<PhaseHeaderFinality>,
+    ) -> Result<(), PersistError> {
+        if self.io_halted {
+            return Err(PersistError::IoHaltedRequiresReload);
+        }
+        let chain_id = self.engine.header().chain_id();
+        let freeze_staged = self
+            .engine
+            .stage_equivocation_freeze(qc_a, qc_b)
+            .map_err(|e| match e {
+                CommitGateError::KernelFrozen(s) => PersistError::KernelFrozen(s),
+                CommitGateError::UnboundPayload => PersistError::UnboundPayload,
+                other => PersistError::Kernel(format!("{other:?}")),
+            })?;
+        let freeze_seq = freeze_staged.manifest_seq();
+        let mut f_mac = false;
+        let mut f_ren = false;
+        match Self::write_and_verify_manifest(
+            &self.storage_dir,
+            chain_id,
+            &self.manifest_key,
+            freeze_seq,
+            self.last_payload_seq,
+            freeze_staged.commit_nonce(),
+            freeze_staged.header_bytes(),
+            self.last_delta_sha3,
+            self.last_hwm_sha3,
+            self.last_state_sha3,
+            &mut f_mac,
+            &mut f_ren,
+        ) {
+            Ok(rb_nonce) => {
+                self.engine
+                    .finalize_freeze_infallible(freeze_staged, rb_nonce);
+                Ok(())
+            }
+            Err(io_err) => {
+                if !f_ren {
+                    let _ = fs::remove_file(
+                        self.storage_dir.join(format!("MANIFEST.tmp.{freeze_seq}")),
+                    );
+                    let _ = fs::remove_file(
+                        self.storage_dir
+                            .join(format!("MANIFEST.anchor.tmp.{freeze_seq}")),
+                    );
+                }
+                self.engine
+                    .latch_freeze_in_memory_on_io_failure(freeze_staged);
+                if f_mac || f_ren {
+                    self.io_halted = true;
+                }
+                Err(io_err)
             }
         }
     }
@@ -875,6 +1059,10 @@ impl DurableKernel {
 
     pub fn balance_of(&self, id: AccountId) -> Option<u64> {
         self.engine.ledger().balance_of(id)
+    }
+
+    pub fn bonded_balance_of(&self, id: AccountId) -> u64 {
+        self.engine.bonded_balance_of(id)
     }
 
     pub fn lookup_addr(&self, addr: &[u8; 32]) -> Option<AccountId> {
@@ -972,19 +1160,19 @@ mod tests {
             QuorumVoteInput {
                 validator_id: 0,
                 signature: signers[0]
-                    .sign_qc_vote(leaf, &ctx, height, view, &digest, &comm_root)
+                    .sign_qc_vote(leaf, &ctx, 0, height, view, &digest, &comm_root)
                     .unwrap(),
             },
             QuorumVoteInput {
                 validator_id: 1,
                 signature: signers[1]
-                    .sign_qc_vote(leaf, &ctx, height, view, &digest, &comm_root)
+                    .sign_qc_vote(leaf, &ctx, 1, height, view, &digest, &comm_root)
                     .unwrap(),
             },
             QuorumVoteInput {
                 validator_id: 2,
                 signature: signers[2]
-                    .sign_qc_vote(leaf, &ctx, height, view, &digest, &comm_root)
+                    .sign_qc_vote(leaf, &ctx, 2, height, view, &digest, &comm_root)
                     .unwrap(),
             },
         ];
@@ -1019,19 +1207,16 @@ mod tests {
                 Err(PersistError::LockContention)
             ));
 
-            // Quorum-signed bad header hash triggers durable freeze on disk BEFORE Err!
-            let bad_digest = [0x42u8; 32];
-            let qc = sign_qc(1, 0, 1, 0, bad_digest, comm_root, &signers, &pubkeys, 0);
-            let prop = WaveProposal {
-                proposed_header_hash: bad_digest,
+            // CRITICAL-01: Build canonically-bound header bytes for an invalid proposal (bad PoP)
+            // signed by >= threshold Byzantine validators so durable freeze genuinely triggers!
+            let mut prop = WaveProposal {
+                proposed_header_hash: [0u8; 32],
+                claimed_header_bytes: None,
                 new_height: 1,
                 new_view: 0,
-                slash_bond_amount: 0,
-                slashed_validators: &[],
-                unbond_amount: 0,
-                unbond_recipient: None,
-                bond_amount: 0,
-                bond_sender: None,
+                slash_actions: &[],
+                unbond_txs: &[],
+                bond_txs: &[],
                 mint_epoch: None,
                 express_txs: &[],
                 create_and_fund_txs: &[],
@@ -1041,14 +1226,35 @@ mod tests {
                 shield_withdrawals: &[],
                 spdz_solvency_anomalies: &[],
                 spdz_f1_rotations: &[],
-                pop_submission: None,
+                pop_submission: Some((5, 5, [0x42u8; 32])),
                 circuit_ops: None,
                 commit_checkpoint_mst: true,
                 epoch_barrier: None,
             };
+            let mut raw_claimed = dk.header().to_canonical_bytes();
+            raw_claimed[10..18].copy_from_slice(&1u64.to_le_bytes()); // height = 1
+            raw_claimed[26..34].copy_from_slice(&0u64.to_le_bytes()); // view = 0
+            raw_claimed[34..42].copy_from_slice(&1u64.to_le_bytes()); // manifest_seq = 1
+            raw_claimed[191..223]
+                .copy_from_slice(&vernam_kernel::commit_gate::compute_wave_ops_root(&prop));
+            raw_claimed[319..351].copy_from_slice(&dk.header().compute_header_hash());
+            let bad_digest =
+                vernam_kernel::commit_gate::compute_header_hash_from_bytes(&raw_claimed);
+            prop.proposed_header_hash = bad_digest;
+            let qc = sign_qc(1, 0, 1, 0, bad_digest, comm_root, &signers, &pubkeys, 0);
+
+            // Without claimed_header_bytes, returns non-freezing UnboundPayload!
             assert!(matches!(
                 dk.commit_wave(&prop, &qc),
-                Err(PersistError::QuorumSignedInvalidState { .. })
+                Err(PersistError::UnboundPayload)
+            ));
+            assert_eq!(dk.header().freeze_state(), SafetyFreezeState::Active);
+
+            // With canonically-bound claimed_header_bytes, triggers durable freeze BEFORE Err!
+            prop.claimed_header_bytes = Some(raw_claimed);
+            assert!(matches!(
+                dk.commit_wave(&prop, &qc),
+                Err(PersistError::QuorumSignedInvalidState { reason_code: 103 })
             ));
             assert!(matches!(
                 dk.header().freeze_state(),
@@ -1181,14 +1387,12 @@ mod tests {
             .unwrap();
             let mut p1 = WaveProposal {
                 proposed_header_hash: [0u8; 32],
+                claimed_header_bytes: None,
                 new_height: 1,
                 new_view: 0,
-                slash_bond_amount: 0,
-                slashed_validators: &[],
-                unbond_amount: 0,
-                unbond_recipient: None,
-                bond_amount: 0,
-                bond_sender: None,
+                slash_actions: &[],
+                unbond_txs: &[],
+                bond_txs: &[],
                 mint_epoch: None,
                 express_txs: &[],
                 create_and_fund_txs: &[],

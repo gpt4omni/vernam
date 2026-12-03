@@ -466,19 +466,19 @@ mod tests {
                         QuorumVoteInput {
                             validator_id: 0,
                             signature: signers[0]
-                                .sign_qc_vote(i, &ctx, i, 0, &transcript, &comm_root)
+                                .sign_qc_vote(i, &ctx, 0, i, 0, &transcript, &comm_root)
                                 .unwrap(),
                         },
                         QuorumVoteInput {
                             validator_id: 1,
                             signature: signers[1]
-                                .sign_qc_vote(i, &ctx, i, 0, &transcript, &comm_root)
+                                .sign_qc_vote(i, &ctx, 1, i, 0, &transcript, &comm_root)
                                 .unwrap(),
                         },
                         QuorumVoteInput {
                             validator_id: 2,
                             signature: signers[2]
-                                .sign_qc_vote(i, &ctx, i, 0, &transcript, &comm_root)
+                                .sign_qc_vote(i, &ctx, 2, i, 0, &transcript, &comm_root)
                                 .unwrap(),
                         },
                     ];

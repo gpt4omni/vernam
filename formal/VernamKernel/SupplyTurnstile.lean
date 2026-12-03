@@ -1327,4 +1327,278 @@ theorem next_pool_id_nonzero_preserved (st st' : LedgerState) (act : LedgerActio
   | advanceEpoch =>
     simp only [stepLedger] at hstep; injection hstep with hE; subst hE; exact hge
 
+-- ============================================================================
+-- 8. Authenticated Per-Account Bonded Custody Ledger (`HIGH-02`)
+-- ============================================================================
+
+/-- Association-list lookup returning `0` when absent (models `BTreeMap<AccountId, u64>`). -/
+def assocGet : List (Nat × Nat) → Nat → Nat
+  | [], _ => 0
+  | (k, v) :: rest, acct => if k == acct then v else assocGet rest acct
+
+/-- Total sum across all entries of an association list. -/
+def assocSum : List (Nat × Nat) → Nat
+  | [] => 0
+  | (_, v) :: rest => v + assocSum rest
+
+/-- Functional update preserving key uniqueness (`BTreeMap::insert` model). -/
+def assocSet : List (Nat × Nat) → Nat → Nat → List (Nat × Nat)
+  | [], acct, val => [(acct, val)]
+  | (k, v) :: rest, acct, val =>
+    if k == acct then (k, val) :: rest else (k, v) :: assocSet rest acct val
+
+/-- Strict key uniqueness invariant over an association list. -/
+def uniqueKeys : List (Nat × Nat) → Prop
+  | [] => True
+  | (k, _) :: rest => (∀ p ∈ rest, p.1 ≠ k) ∧ uniqueKeys rest
+
+private theorem assocGet_le_assocSum (m : List (Nat × Nat)) (acct : Nat) :
+    assocGet m acct ≤ assocSum m := by
+  induction m with
+  | nil => simp [assocGet, assocSum]
+  | cons kv rest ih =>
+    rcases kv with ⟨k, v⟩
+    simp only [assocGet, assocSum]
+    split
+    · omega
+    · omega
+
+private theorem assocSet_mem_keys (m : List (Nat × Nat)) (acct val : Nat) (p : Nat × Nat)
+    (hp : p ∈ assocSet m acct val) : p.1 = acct ∨ ∃ q ∈ m, q.1 = p.1 := by
+  induction m with
+  | nil =>
+    simp only [assocSet, List.mem_singleton] at hp
+    subst hp
+    exact Or.inl rfl
+  | cons kv rest ih =>
+    rcases kv with ⟨k, v⟩
+    simp only [assocSet] at hp
+    split at hp
+    · rename_i heq
+      simp only [List.mem_cons] at hp
+      rcases hp with rfl | hrest
+      · exact Or.inl (beq_iff_eq.mp heq)
+      · exact Or.inr ⟨p, List.mem_cons_of_mem _ hrest, rfl⟩
+    · simp only [List.mem_cons] at hp
+      rcases hp with rfl | hrest
+      · exact Or.inr ⟨(k, v), List.mem_cons_self .., rfl⟩
+      · rcases ih hrest with heq | ⟨q, hq, hqeq⟩
+        · exact Or.inl heq
+        · exact Or.inr ⟨q, List.mem_cons_of_mem _ hq, hqeq⟩
+
+private theorem assocSet_preserves_uniqueKeys (m : List (Nat × Nat)) (acct val : Nat)
+    (hu : uniqueKeys m) : uniqueKeys (assocSet m acct val) := by
+  induction m with
+  | nil =>
+    simp [assocSet, uniqueKeys]
+  | cons kv rest ih =>
+    rcases kv with ⟨k, v⟩
+    rcases hu with ⟨hnotk, hurest⟩
+    simp only [assocSet]
+    split
+    · exact ⟨hnotk, hurest⟩
+    · rename_i hne_b
+      have hne : k ≠ acct := fun h => hne_b (beq_iff_eq.mpr h)
+      refine ⟨?_, ih hurest⟩
+      intro p hp
+      rcases assocSet_mem_keys rest acct val p hp with hpa | ⟨q, hq, hqp⟩
+      · omega
+      · have hqk := hnotk q hq
+        omega
+
+private theorem assocGet_assocSet_ne (m : List (Nat × Nat)) (acct other val : Nat)
+    (hne : other ≠ acct) : assocGet (assocSet m acct val) other = assocGet m other := by
+  induction m with
+  | nil =>
+    have hbf : (acct == other) = false := beq_false_of_ne (Ne.symm hne)
+    simp [assocSet, assocGet, hbf]
+  | cons kv rest ih =>
+    rcases kv with ⟨k, v⟩
+    simp only [assocSet]
+    split
+    · rename_i heq
+      have hka : k = acct := beq_iff_eq.mp heq
+      have hbf : (k == other) = false := beq_false_of_ne (by omega)
+      simp [assocGet, hbf]
+    · simp only [assocGet]
+      split
+      · rfl
+      · exact ih
+
+private theorem assocSum_assocSet_exact (m : List (Nat × Nat)) (acct val : Nat)
+    (hu : uniqueKeys m) :
+    assocSum (assocSet m acct val) + assocGet m acct = assocSum m + val := by
+  induction m with
+  | nil =>
+    simp [assocSet, assocSum, assocGet]
+  | cons kv rest ih =>
+    rcases kv with ⟨k, v⟩
+    rcases hu with ⟨hnotk, hurest⟩
+    simp only [assocSet]
+    split
+    · rename_i heq
+      simp only [assocSum, assocGet, heq, ↓reduceIte]
+      omega
+    · rename_i hne_b
+      have hbf : (k == acct) = false := by
+        cases h : (k == acct)
+        · rfl
+        · exact False.elim (hne_b h)
+      simp only [assocSum, assocGet, hbf, Bool.false_eq_true, ↓reduceIte]
+      have hih := ih hurest
+      omega
+
+/-- Per-account Express + Bonded custody ledger modeling `SealedShardLedger` +
+    `KernelEngine::bonded_balances` + `slashed_accounts` (`HIGH-02`). -/
+structure CustodyLedger where
+  expressBalances : List (Nat × Nat)
+  bondedBalances : List (Nat × Nat)
+  slashedAccounts : List Nat
+  expressSum : Nat
+  totalBonded : Nat
+  totalBurned : Nat
+  deriving Repr, DecidableEq
+
+/-- Exact custody invariant (`HIGH-02`):
+    `sum(expressBalances) = expressSum` and `sum(bondedBalances) = totalBonded`. -/
+def CustodyInvariant (c : CustodyLedger) : Prop :=
+  uniqueKeys c.expressBalances ∧
+  uniqueKeys c.bondedBalances ∧
+  assocSum c.expressBalances = c.expressSum ∧
+  assocSum c.bondedBalances = c.totalBonded
+
+/-- Authenticated staking custody operations mirroring `BondTx`, `UnbondTx`, and `slash_actions`
+    (`HIGH-02`). -/
+inductive StakingCustodyAction where
+  | authBond (signer acct amount : Nat)
+  | authUnbond (signer acct amount : Nat)
+  | slashValidator (acct amount : Nat)
+  deriving Repr, DecidableEq
+
+/-- Execute one checked per-account staking custody operation (`HIGH-02`). -/
+def stepCustody (c : CustodyLedger) (act : StakingCustodyAction) : Option CustodyLedger :=
+  match act with
+  | .authBond signer acct amount =>
+    if signer ≠ acct ∨ amount = 0 then none
+    else
+      let eBal := assocGet c.expressBalances acct
+      if amount > eBal then none
+      else
+        let bBal := assocGet c.bondedBalances acct
+        some { c with
+          expressBalances := assocSet c.expressBalances acct (eBal - amount)
+          bondedBalances := assocSet c.bondedBalances acct (bBal + amount)
+          expressSum := c.expressSum - amount
+          totalBonded := c.totalBonded + amount }
+  | .authUnbond signer acct amount =>
+    if signer ≠ acct ∨ amount = 0 ∨ c.slashedAccounts.contains acct then none
+    else
+      let bBal := assocGet c.bondedBalances acct
+      if amount > bBal then none
+      else
+        let eBal := assocGet c.expressBalances acct
+        some { c with
+          expressBalances := assocSet c.expressBalances acct (eBal + amount)
+          bondedBalances := assocSet c.bondedBalances acct (bBal - amount)
+          expressSum := c.expressSum + amount
+          totalBonded := c.totalBonded - amount }
+  | .slashValidator acct amount =>
+    let bBal := assocGet c.bondedBalances acct
+    if amount > bBal then none
+    else
+      some { c with
+        bondedBalances := assocSet c.bondedBalances acct (bBal - amount)
+        slashedAccounts := acct :: c.slashedAccounts
+        totalBonded := c.totalBonded - amount
+        totalBurned := c.totalBurned + amount }
+
+/-- Target account touched by a `StakingCustodyAction`. -/
+def StakingCustodyAction.targetAcct : StakingCustodyAction → Nat
+  | .authBond _ acct _ => acct
+  | .authUnbond _ acct _ => acct
+  | .slashValidator acct _ => acct
+
+/-- Theorem (`bonded_custody_conservation`, `HIGH-02` formal closure):
+    1. Every legal `stepCustody` transition preserves `CustodyInvariant`
+       (`sum(bondedBalances) = totalBonded` and `sum(expressBalances) = expressSum`),
+    2. Preserves exact total value conservation `expressSum + totalBonded + totalBurned`,
+    3. Strictly preserves every OTHER account `other ≠ act.targetAcct`'s Express AND Bonded
+       balances (preventing cross-account drainage and slash-exclusion bypass!),
+    4. Strictly rejects unauthenticated `authBond` / `authUnbond` whenever `signer ≠ acct`! -/
+theorem bonded_custody_conservation :
+    (∀ (c c' : CustodyLedger) (act : StakingCustodyAction),
+      CustodyInvariant c →
+      stepCustody c act = some c' →
+      CustodyInvariant c' ∧
+      c'.expressSum + c'.totalBonded + c'.totalBurned =
+        c.expressSum + c.totalBonded + c.totalBurned ∧
+      (∀ other, other ≠ act.targetAcct →
+        assocGet c'.expressBalances other = assocGet c.expressBalances other ∧
+        assocGet c'.bondedBalances other = assocGet c.bondedBalances other)) ∧
+    (∀ (c : CustodyLedger) (signer acct amount : Nat),
+      signer ≠ acct →
+      stepCustody c (.authBond signer acct amount) = none ∧
+      stepCustody c (.authUnbond signer acct amount) = none) := by
+  constructor
+  · intro c c' act hinv hstep
+    rcases hinv with ⟨huE, huB, hsumE, hsumB⟩
+    cases act with
+    | authBond signer acct amount =>
+      simp only [stepCustody] at hstep
+      split at hstep
+      · cases hstep
+      · split at hstep
+        · cases hstep
+        · rename_i _ hle
+          injection hstep with hE; subst hE
+          have hgetE_le : assocGet c.expressBalances acct ≤ c.expressSum := by
+            rw [← hsumE]; exact assocGet_le_assocSum c.expressBalances acct
+          have hsumE' := assocSum_assocSet_exact c.expressBalances acct
+            (assocGet c.expressBalances acct - amount) huE
+          have hsumB' := assocSum_assocSet_exact c.bondedBalances acct
+            (assocGet c.bondedBalances acct + amount) huB
+          refine ⟨⟨assocSet_preserves_uniqueKeys _ _ _ huE,
+            assocSet_preserves_uniqueKeys _ _ _ huB,
+            by dsimp only; omega, by dsimp only; omega⟩,
+            by dsimp only; omega, ?_⟩
+          intro other hne
+          exact ⟨assocGet_assocSet_ne _ _ _ _ hne, assocGet_assocSet_ne _ _ _ _ hne⟩
+    | authUnbond signer acct amount =>
+      simp only [stepCustody] at hstep
+      split at hstep
+      · cases hstep
+      · split at hstep
+        · cases hstep
+        · rename_i _ hle
+          injection hstep with hE; subst hE
+          have hgetB_le : assocGet c.bondedBalances acct ≤ c.totalBonded := by
+            rw [← hsumB]; exact assocGet_le_assocSum c.bondedBalances acct
+          have hsumE' := assocSum_assocSet_exact c.expressBalances acct
+            (assocGet c.expressBalances acct + amount) huE
+          have hsumB' := assocSum_assocSet_exact c.bondedBalances acct
+            (assocGet c.bondedBalances acct - amount) huB
+          refine ⟨⟨assocSet_preserves_uniqueKeys _ _ _ huE,
+            assocSet_preserves_uniqueKeys _ _ _ huB,
+            by dsimp only; omega, by dsimp only; omega⟩,
+            by dsimp only; omega, ?_⟩
+          intro other hne
+          exact ⟨assocGet_assocSet_ne _ _ _ _ hne, assocGet_assocSet_ne _ _ _ _ hne⟩
+    | slashValidator acct amount =>
+      simp only [stepCustody] at hstep
+      split at hstep
+      · cases hstep
+      · rename_i hle
+        injection hstep with hE; subst hE
+        have hgetB_le : assocGet c.bondedBalances acct ≤ c.totalBonded := by
+          rw [← hsumB]; exact assocGet_le_assocSum c.bondedBalances acct
+        have hsumB' := assocSum_assocSet_exact c.bondedBalances acct
+          (assocGet c.bondedBalances acct - amount) huB
+        refine ⟨⟨huE, assocSet_preserves_uniqueKeys _ _ _ huB,
+          hsumE, by dsimp only; omega⟩,
+          by dsimp only; omega, ?_⟩
+        intro other hne
+        exact ⟨rfl, assocGet_assocSet_ne _ _ _ _ hne⟩
+  · intro c signer acct amount hne
+    constructor <;> simp [stepCustody, hne]
+
 end VernamKernel.SupplyTurnstile

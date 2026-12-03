@@ -331,6 +331,95 @@ theorem boot_status_ack_honest_intersection (p : BftParams) (ackCount byzCount h
   · intro h1; omega
   · intro h2; omega
 
+/-- Boot status ack tip claim modeling `BootStatusAck` + optional QC proof (`HIGH-01`). -/
+structure BootAckClaim where
+  validatorId : Nat
+  peerTipHeight : Nat
+  peerTipQcHash : Nat
+  hasVerifiedTipQc : Bool
+  deriving Repr, DecidableEq
+
+/-- Count how many acks in `acks` attest the exact same `(height, hash)` tip (`HIGH-01`). -/
+def countTipSupporters (acks : List BootAckClaim) (h hash : Nat) : Nat :=
+  (acks.filter (fun a => a.peerTipHeight == h && a.peerTipQcHash == hash)).length
+
+/-- Exact Rust tip-trust predicate mirroring `verify_boot_ack_quorum` (`HIGH-01`):
+    a claimed tip is trusted ONLY if backed by a verified Finality QC (`hasVerifiedTipQc = true`
+    with `peerTipHeight > 0`) OR attested by `>= f + 1` distinct acks in `acks`. -/
+def isTrustedBootTip (acks : List BootAckClaim) (p : BftParams) (a : BootAckClaim) : Bool :=
+  (a.hasVerifiedTipQc && decide (a.peerTipHeight > 0)) ||
+  decide (countTipSupporters acks a.peerTipHeight a.peerTipQcHash ≥ p.maxFaults + 1)
+
+/-- Maximum trusted tip height selected across all trusted acks in `acks` (`HIGH-01`). -/
+def selectTrustedMaxTipHeight (acks : List BootAckClaim) (p : BftParams) : Nat :=
+  (acks.filter (isTrustedBootTip acks p)).foldl (fun acc a => max acc a.peerTipHeight) 0
+
+private theorem foldl_max_le (xs : List BootAckClaim) (init bound : Nat)
+    (hinit : init ≤ bound) (hxs : ∀ a ∈ xs, a.peerTipHeight ≤ bound) :
+    xs.foldl (fun acc a => max acc a.peerTipHeight) init ≤ bound := by
+  induction xs generalizing init with
+  | nil => exact hinit
+  | cons x rest ih =>
+    simp only [List.foldl_cons]
+    have hx : x.peerTipHeight ≤ bound := hxs x (List.mem_cons_self ..)
+    have hnext : max init x.peerTipHeight ≤ bound := by omega
+    exact ih (max init x.peerTipHeight) hnext (fun a ha => hxs a (List.mem_cons_of_mem _ ha))
+
+private theorem filter_empty_of_all_false {α : Type} (xs : List α) (f : α → Bool)
+    (hfalse : ∀ x ∈ xs, f x = false) : xs.filter f = [] := by
+  induction xs with
+  | nil => rfl
+  | cons x rest ih =>
+    have hx := hfalse x (List.mem_cons_self ..)
+    simp only [List.filter_cons, hx]
+    exact ih (fun y hy => hfalse y (List.mem_cons_of_mem _ hy))
+
+private theorem filter_length_le {α : Type} (xs : List α) (f : α → Bool) :
+    (xs.filter f).length ≤ xs.length := by
+  induction xs with
+  | nil => simp
+  | cons x rest ih =>
+    simp only [List.filter_cons]
+    cases f x <;> simp <;> omega
+
+/-- Theorem (`f1_byzantine_boot_ack_cannot_poison_tip`, `HIGH-01` formal closure):
+    Under standard BFT `N = 3f + 1` (`p.maxFaults >= 1`), up to `f` Byzantine validators
+    submitting unproven `BootStatusAck` claims (`hasVerifiedTipQc = false`) with fabricated
+    heights `> honestMaxHeight` (e.g. `u64::MAX` or `honestMaxHeight + 1`) can NEVER satisfy
+    `isTrustedBootTip` and can NEVER poison `selectTrustedMaxTipHeight` above `honestMaxHeight`! -/
+theorem f1_byzantine_boot_ack_cannot_poison_tip
+    (honestAcks byzAcks : List BootAckClaim) (p : BftParams) (honestMaxHeight : Nat)
+    (hvalid : p.isValid = true)
+    (hbyz_len : byzAcks.length ≤ p.maxFaults)
+    (hhonest_bound : ∀ a ∈ honestAcks, a.peerTipHeight ≤ honestMaxHeight)
+    (hbyz_unproven : ∀ b ∈ byzAcks, b.hasVerifiedTipQc = false ∧ b.peerTipHeight > honestMaxHeight) :
+    selectTrustedMaxTipHeight (honestAcks ++ byzAcks) p ≤ honestMaxHeight := by
+  have _ := hvalid
+  unfold selectTrustedMaxTipHeight
+  apply foldl_max_le _ 0 honestMaxHeight (Nat.zero_le _)
+  intro a ha
+  rw [List.mem_filter] at ha
+  rcases ha with ⟨hmem, htrust⟩
+  rcases List.mem_append.mp hmem with hhon | hbyz
+  · exact hhonest_bound a hhon
+  · rcases hbyz_unproven a hbyz with ⟨hnoqc, hgt⟩
+    unfold isTrustedBootTip at htrust
+    rw [hnoqc] at htrust
+    simp only [Bool.false_and, Bool.false_or, decide_eq_true_eq] at htrust
+    unfold countTipSupporters at htrust
+    rw [List.filter_append] at htrust
+    have hhon_empty :
+        honestAcks.filter (fun x => x.peerTipHeight == a.peerTipHeight && x.peerTipQcHash == a.peerTipQcHash) = [] := by
+      apply filter_empty_of_all_false
+      intro x hx
+      have hxle := hhonest_bound x hx
+      have hneq : (x.peerTipHeight == a.peerTipHeight) = false := beq_false_of_ne (by omega)
+      simp [hneq]
+    rw [hhon_empty, List.nil_append] at htrust
+    have hle := filter_length_le byzAcks
+      (fun x => x.peerTipHeight == a.peerTipHeight && x.peerTipQcHash == a.peerTipQcHash)
+    omega
+
 -- ============================================================================
 -- 4. BGW Unique Decoding Bound & PSS Zero-Polynomial Refresh (`shamir.rs`)
 -- ============================================================================

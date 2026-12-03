@@ -634,46 +634,9 @@ impl SealedShardLedger {
         Ok(())
     }
 
-    /// Debit an existing registered account (e.g., bond stake, shielded deposit) while
-    /// recording undo state and updating `express_balances_sum`.
-    pub(crate) fn debit_existing_staged(
-        &mut self,
-        id: AccountId,
-        amount: u64,
-    ) -> Result<(), LedgerError> {
-        let idx = id.0 as usize;
-        if idx >= self.active_accounts {
-            return Err(LedgerError::InvalidAccountId);
-        }
-        if self.undo_journal.len() + 2 > self.undo_journal.capacity() {
-            return Err(LedgerError::CapacityExhausted);
-        }
-        let prev_bal = self.slots[idx].balance;
-        let new_bal = prev_bal
-            .checked_sub(amount)
-            .ok_or(LedgerError::InsufficientBalance)?;
-        let prev_sum = self.express_balances_sum;
-        let new_sum = prev_sum
-            .checked_sub(amount)
-            .ok_or(LedgerError::BalanceOverflow)?;
-
-        self.undo_journal.push(UndoEntry::SlotMut {
-            slot_idx: idx,
-            prev_balance: prev_bal,
-            prev_ots_hwm: self.slots[idx].ots_hwm,
-            prev_ots_window: self.ots_window_64[idx],
-        });
-        self.undo_journal.push(UndoEntry::ExpressSum { prev_sum });
-
-        self.slots[idx].balance = new_bal;
-        self.express_balances_sum = new_sum;
-        self.mark_wave_dirty(idx);
-        self.mark_ckpt_dirty(idx);
-        Ok(())
-    }
-
     /// Atomically burn `ots_leaf` in `id`'s OTS sliding window AND debit `amount` from
-    /// `id` (used for authenticated shielded deposits, preventing deposit replay) (`CRIT-01`).
+    /// `id` (used for authenticated shielded deposits and authenticated staking bonds,
+    /// preventing replay and unauthorized balance drainage) (`CRIT-01`, `HIGH-02`).
     pub(crate) fn debit_existing_with_ots_staged(
         &mut self,
         id: AccountId,
@@ -1126,8 +1089,9 @@ impl SealedShardLedger {
         if bytes.len() < 16 {
             return Err(LedgerError::InvalidAmount);
         }
-        let count = u64::from_le_bytes(bytes[0..8].try_into().map_err(|_| LedgerError::InvalidAmount)?)
-            as usize;
+        let count_u64 =
+            u64::from_le_bytes(bytes[0..8].try_into().map_err(|_| LedgerError::InvalidAmount)?);
+        let count = usize::try_from(count_u64).map_err(|_| LedgerError::CapacityExhausted)?;
         let expected_sum =
             u64::from_le_bytes(bytes[8..16].try_into().map_err(|_| LedgerError::InvalidAmount)?);
         let record_len = 4 + 32 + 8 + 8 + 8; // 60 bytes
@@ -1575,5 +1539,15 @@ mod tests {
         assert_eq!(ledger.active_accounts(), prev_accounts);
         assert_eq!(ledger.express_balances_sum(), prev_sum);
         assert_eq!(ledger.lookup_addr(&[9u8; 32]), None);
+    }
+
+    #[test]
+    fn test_medium01_snapshot_rejects_high_bit_count() {
+        let mut raw = [0u8; 16];
+        raw[0..8].copy_from_slice(&(1u64 << 32).to_le_bytes());
+        assert!(SealedShardLedger::from_verified_snapshot_bytes(&raw).is_err());
+
+        raw[0..8].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(SealedShardLedger::from_verified_snapshot_bytes(&raw).is_err());
     }
 }

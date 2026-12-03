@@ -5,10 +5,10 @@
 //! catch-up boot sync (`HIGH-01`, `HIGH-05`), non-freezing local capacity errors (`HIGH-04`),
 //! wave-gated shielded pool creation (`MED-02`), and infallible Step 4 swap (`LOW-01`).
 
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
-use vernam_primitives::bft_sm::{BftParams, LockState};
+use vernam_primitives::bft_sm::{BftParams, BftSmError, LockState};
 use vernam_primitives::circuit::{KernelCircuitOpKind, validate_circuit_budget};
 use vernam_primitives::domains::DomainTag;
 use vernam_primitives::keccak256::{Sha3_256, ct_eq_32};
@@ -24,12 +24,57 @@ use crate::shard_ledger::{
 };
 use crate::turnstile_registry::TurnstileRegistry;
 
-/// Exact canonical byte length of a serialized [`KernelStateHeader`] (`287 + 32 = 319` bytes,
-/// including `aux_state_root` committing active pools, draining pools, PoP nonces, slashed
-/// validators, and spent shielded withdrawal nullifiers) (`CRIT-02`).
-pub const KERNEL_HEADER_BYTES: usize = 319;
+/// Exact canonical byte length of a serialized [`KernelStateHeader`] (`319 + 32 = 351` bytes,
+/// including `aux_state_root` and `prev_header_hash` binding the cryptographic header chain)
+/// (`CRIT-02`, `CRITICAL-01`).
+pub const KERNEL_HEADER_BYTES: usize = 351;
 
-const KERNEL_AUX_STATE_MAGIC: [u8; 8] = *b"VRNMKST2";
+const KERNEL_AUX_STATE_MAGIC: [u8; 8] = *b"VRNMKST3";
+
+/// Authenticated staking bond payload bound inside [`VerifiedAuth<BondTx>`] (`HIGH-02`).
+///
+/// Binds `sender_id`, `amount`, and an explicit `ots_leaf` burned in `SealedShardLedger`'s
+/// OTS sliding window so even a dishonest `>= 2f+1` validator quorum can NEVER drain arbitrary
+/// user Express balances into the staking pool without a valid asymmetric user signature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BondTx {
+    pub sender_id: AccountId,
+    pub amount: u64,
+    pub ots_leaf: u64,
+}
+
+impl CanonicalAuthPayload for BondTx {
+    fn canonical_payload_digest(&self) -> [u8; 32] {
+        let mut h = Sha3_256::new();
+        h.update(b"VRNM-BOND-TX-V1");
+        h.update(&self.sender_id.0.to_le_bytes());
+        h.update(&self.amount.to_le_bytes());
+        h.update(&self.ots_leaf.to_le_bytes());
+        h.finalize()
+    }
+}
+
+/// Authenticated staking unbond payload bound inside [`VerifiedAuth<UnbondTx>`] (`HIGH-02`).
+///
+/// Binds `account_id`, `amount`, and an explicit `ots_leaf` burned in `SealedShardLedger`'s
+/// OTS sliding window, and strictly debits ONLY `bonded_balances[account_id]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnbondTx {
+    pub account_id: AccountId,
+    pub amount: u64,
+    pub ots_leaf: u64,
+}
+
+impl CanonicalAuthPayload for UnbondTx {
+    fn canonical_payload_digest(&self) -> [u8; 32] {
+        let mut h = Sha3_256::new();
+        h.update(b"VRNM-UNBOND-TX-V1");
+        h.update(&self.account_id.0.to_le_bytes());
+        h.update(&self.amount.to_le_bytes());
+        h.update(&self.ots_leaf.to_le_bytes());
+        h.finalize()
+    }
+}
 
 /// Authenticated shielded pool deposit payload bound inside [`VerifiedAuth<ShieldDepositTx>`].
 ///
@@ -144,45 +189,110 @@ pub struct KernelStateHeader {
     draining_pools_root: [u8; 32],
     aux_state_root: [u8; 32],
     active_committee_root: [u8; 32],
+    prev_header_hash: [u8; 32],
+}
+
+/// Compute the deterministic SHA3-256 commitment digest of a canonical 351-byte serialized
+/// [`KernelStateHeader`] (`CRITICAL-01`).
+pub fn compute_header_hash_from_bytes(bytes: &[u8; KERNEL_HEADER_BYTES]) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(b"VRNM-KERNEL-HEADER-V3");
+    h.update(bytes);
+    h.finalize()
+}
+
+struct ClaimedHeaderBinding {
+    chain_id: u64,
+    shard_id: u16,
+    height: u64,
+    view: u64,
+    tx_root: [u8; 32],
+    active_committee_root: [u8; 32],
+    prev_header_hash: [u8; 32],
+}
+
+fn parse_claimed_header_binding(bytes: &[u8; KERNEL_HEADER_BYTES]) -> ClaimedHeaderBinding {
+    let rd_u64 = |off: usize| -> u64 {
+        u64::from_le_bytes([
+            bytes[off],
+            bytes[off + 1],
+            bytes[off + 2],
+            bytes[off + 3],
+            bytes[off + 4],
+            bytes[off + 5],
+            bytes[off + 6],
+            bytes[off + 7],
+        ])
+    };
+    let rd_32 = |off: usize| -> [u8; 32] {
+        let mut arr = [0u8; 32];
+        arr.copy_from_slice(&bytes[off..off + 32]);
+        arr
+    };
+    let chain_id = rd_u64(0);
+    let shard_id = u16::from_le_bytes([bytes[8], bytes[9]]);
+    let height = rd_u64(10);
+    let view = rd_u64(26);
+    let tx_root = rd_32(191);
+    let active_committee_root = rd_32(287);
+    let prev_header_hash = rd_32(319);
+    ClaimedHeaderBinding {
+        chain_id,
+        shard_id,
+        height,
+        view,
+        tx_root,
+        active_committee_root,
+        prev_header_hash,
+    }
 }
 
 /// Compute the canonical SHA3-256 commitment over serialized kernel auxiliary state bytes
-/// (`TurnstileRegistry`, `pop_replay_nonces`, `slashed_accounts`, `spent_shield_nullifiers`)
-/// (`CRIT-02`).
+/// (`TurnstileRegistry`, `pop_replay_nonces`, `slashed_accounts`, `spent_shield_nullifiers`,
+/// `bonded_balances`) (`CRIT-02`, `HIGH-02`).
 pub fn compute_aux_state_root(aux_bytes: &[u8]) -> [u8; 32] {
     let mut h = Sha3_256::new();
-    h.update(b"VRNM-AUX-STATE-ROOT-V1");
+    h.update(b"VRNM-AUX-STATE-ROOT-V2");
     h.update(aux_bytes);
     h.finalize()
 }
 
+/// Checked sum of per-account bonded balances (`HIGH-02`).
+pub fn sum_bonded_balances(bonded: &BTreeMap<AccountId, u64>) -> Option<u64> {
+    let mut sum = 0u64;
+    for &amt in bonded.values() {
+        sum = sum.checked_add(amt)?;
+    }
+    Some(sum)
+}
+
 /// Compute the complete canonical SHA3-256 commitment over ALL fields of [`WaveProposal`]
-/// (`CRIT-02`), eliminating post-QC payload substitution on both checkpoint and micro-waves.
+/// (`CRIT-02`, `HIGH-02`), eliminating post-QC payload substitution on both checkpoint and
+/// micro-waves.
 pub fn compute_wave_ops_root(proposal: &WaveProposal<'_>) -> [u8; 32] {
     let mut h = Sha3_256::new();
-    h.update(b"VRNM-WAVE-OPS-ROOT-V2");
+    h.update(b"VRNM-WAVE-OPS-ROOT-V3");
     h.update(&proposal.new_height.to_le_bytes());
     h.update(&proposal.new_view.to_le_bytes());
-    h.update(&proposal.slash_bond_amount.to_le_bytes());
-    h.update(&(proposal.slashed_validators.len() as u64).to_le_bytes());
-    for acc in proposal.slashed_validators {
+
+    h.update(&(proposal.slash_actions.len() as u64).to_le_bytes());
+    for &(acc, amt) in proposal.slash_actions {
         h.update(&acc.0.to_le_bytes());
+        h.update(&amt.to_le_bytes());
     }
-    h.update(&proposal.unbond_amount.to_le_bytes());
-    match proposal.unbond_recipient {
-        None => h.update(&[0u8]),
-        Some(acc) => {
-            h.update(&[1u8]);
-            h.update(&acc.0.to_le_bytes());
-        }
+
+    h.update(&(proposal.unbond_txs.len() as u64).to_le_bytes());
+    for auth in proposal.unbond_txs {
+        h.update(&auth.payload_digest());
+        h.update(&auth.signer_addr());
+        h.update(&auth.ots_leaf().to_le_bytes());
     }
-    h.update(&proposal.bond_amount.to_le_bytes());
-    match proposal.bond_sender {
-        None => h.update(&[0u8]),
-        Some(acc) => {
-            h.update(&[1u8]);
-            h.update(&acc.0.to_le_bytes());
-        }
+
+    h.update(&(proposal.bond_txs.len() as u64).to_le_bytes());
+    for auth in proposal.bond_txs {
+        h.update(&auth.payload_digest());
+        h.update(&auth.signer_addr());
+        h.update(&auth.ots_leaf().to_le_bytes());
     }
     match proposal.mint_epoch {
         None => h.update(&[0u8]),
@@ -310,11 +420,13 @@ impl KernelStateHeader {
         let empty_pop = BTreeSet::new();
         let empty_slashed = BTreeSet::new();
         let empty_nulls = BTreeSet::new();
+        let empty_bonded = BTreeMap::new();
         let aux_bytes = encode_aux_state_bytes(
             &empty_turnstiles,
             &empty_pop,
             &empty_slashed,
             &empty_nulls,
+            &empty_bonded,
         );
         let aux_state_root = compute_aux_state_root(&aux_bytes);
         Self {
@@ -334,6 +446,7 @@ impl KernelStateHeader {
             draining_pools_root,
             aux_state_root,
             active_committee_root,
+            prev_header_hash: [0u8; 32],
         }
     }
 
@@ -367,13 +480,10 @@ impl KernelStateHeader {
     /// Deterministic SHA3-256 header commitment digest bound into `VerifiedQuorumCert`.
     pub fn compute_header_hash(&self) -> [u8; 32] {
         let bytes = self.to_canonical_bytes();
-        let mut h = Sha3_256::new();
-        h.update(b"VRNM-KERNEL-HEADER-V2");
-        h.update(&bytes);
-        h.finalize()
+        compute_header_hash_from_bytes(&bytes)
     }
 
-    /// Fixed-width 319-byte canonical little-endian serialization (0 trailing bytes).
+    /// Fixed-width 351-byte canonical little-endian serialization (0 trailing bytes).
     pub fn to_canonical_bytes(&self) -> [u8; KERNEL_HEADER_BYTES] {
         let mut b = [0u8; KERNEL_HEADER_BYTES];
         let mut o = 0usize;
@@ -437,6 +547,7 @@ impl KernelStateHeader {
         put(&self.draining_pools_root);
         put(&self.aux_state_root);
         put(&self.active_committee_root);
+        put(&self.prev_header_hash);
         debug_assert_eq!(o, KERNEL_HEADER_BYTES);
         b
     }
@@ -530,6 +641,7 @@ impl KernelStateHeader {
         let draining_pools_root = rd_32(&mut o);
         let aux_state_root = rd_32(&mut o);
         let active_committee_root = rd_32(&mut o);
+        let prev_header_hash = rd_32(&mut o);
         if o != KERNEL_HEADER_BYTES || chain_id != expected_chain_id || manifest_seq < min_seq {
             return Err(CommitGateError::CorruptManifestHeader);
         }
@@ -557,6 +669,7 @@ impl KernelStateHeader {
             draining_pools_root,
             aux_state_root,
             active_committee_root,
+            prev_header_hash,
         };
         header.verify_invariants()?;
         Ok(header)
@@ -578,6 +691,7 @@ impl KernelStateHeader {
     pub const fn draining_pools_root(&self) -> [u8; 32] { self.draining_pools_root }
     pub const fn aux_state_root(&self) -> [u8; 32] { self.aux_state_root }
     pub const fn active_committee_root(&self) -> [u8; 32] { self.active_committee_root }
+    pub const fn prev_header_hash(&self) -> [u8; 32] { self.prev_header_hash }
 }
 
 /// Errors produced by [`KernelEngine`].
@@ -586,13 +700,20 @@ pub enum CommitGateError {
     KernelFrozen(SafetyFreezeState),
     BootSyncRequired,
     StageAlreadyInFlight,
-    /// `qc.digest() != proposed_header_hash` or context mismatch: NEVER freezes L1.
+    /// `qc.digest() != claimed_header` / `tx_root` / context mismatch: NEVER freezes L1.
     UnboundPayload,
+    /// Stale historical replay or out-of-order future height (`new_height != height + 1`):
+    /// NEVER freezes L1 (`CRITICAL-01`).
+    StaleOrOutOfOrderHeight,
+    /// Delayed lower-view Finality QC after a higher-view local Prepare lock (`ViewRegression`):
+    /// NEVER freezes L1 (`CRITICAL-01`).
+    StaleView,
     /// Local pre-reserved undo or slot capacity was insufficient: retryable after calling
     /// `try_reserve_for_wave`, NEVER freezes an honest node (`HIGH-04`).
     LocalCapacityExhausted,
-    /// Quorum-signed proposal violated a deterministic L1 invariant: `vernam-persist` MUST
-    /// atomically persist `freeze_staged` to `MANIFEST.current` BEFORE returning `Err`.
+    /// Quorum-signed canonically-bound proposal violated a deterministic L1 invariant (or
+    /// explicit BFT equivocation was proven): `vernam-persist` MUST atomically persist
+    /// `freeze_staged` to `MANIFEST.current` BEFORE returning `Err`.
     QuorumSignedInvalidState {
         reason_code: u16,
         freeze_staged: StagedFreezeCommit,
@@ -610,6 +731,7 @@ pub enum CommitGateError {
     CorruptAuxState,
     InvalidAuthContext,
     SlashedValidatorUnbond,
+    InsufficientBondedBalance,
     DuplicateShieldNullifier,
 }
 
@@ -620,13 +742,14 @@ fn header_tag_16(digest: &[u8; 32]) -> [u8; 16] {
 }
 
 /// Canonical encoding of persistent kernel auxiliary state (`TurnstileRegistry`,
-/// `pop_replay_nonces`, `slashed_accounts`, `spent_shield_nullifiers`) for `state_<s>.bin`
-/// (`CRIT-01`, `CRIT-02`).
+/// `pop_replay_nonces`, `slashed_accounts`, `spent_shield_nullifiers`, `bonded_balances`)
+/// for `state_<s>.bin` (`CRIT-01`, `CRIT-02`, `HIGH-02`).
 pub fn encode_aux_state_bytes(
     turnstiles: &TurnstileRegistry,
     pop_replay_nonces: &BTreeSet<[u8; 32]>,
     slashed_accounts: &BTreeSet<AccountId>,
     spent_shield_nullifiers: &BTreeSet<[u8; 32]>,
+    bonded_balances: &BTreeMap<AccountId, u64>,
 ) -> Vec<u8> {
     let t_bytes = turnstiles.encode_canonical_bytes();
     let cap = 8
@@ -637,7 +760,9 @@ pub fn encode_aux_state_bytes(
         + 4
         + slashed_accounts.len() * 4
         + 4
-        + spent_shield_nullifiers.len() * 32;
+        + spent_shield_nullifiers.len() * 32
+        + 4
+        + bonded_balances.len() * 12;
     let mut out = Vec::with_capacity(cap);
     out.extend_from_slice(&KERNEL_AUX_STATE_MAGIC);
     out.extend_from_slice(&(t_bytes.len() as u32).to_le_bytes());
@@ -654,6 +779,11 @@ pub fn encode_aux_state_bytes(
     for nullifier in spent_shield_nullifiers {
         out.extend_from_slice(nullifier);
     }
+    out.extend_from_slice(&(bonded_balances.len() as u32).to_le_bytes());
+    for (&acc, &amt) in bonded_balances {
+        out.extend_from_slice(&acc.0.to_le_bytes());
+        out.extend_from_slice(&amt.to_le_bytes());
+    }
     out
 }
 
@@ -663,13 +793,15 @@ pub type DecodedAuxState = (
     BTreeSet<[u8; 32]>,
     BTreeSet<AccountId>,
     BTreeSet<[u8; 32]>,
+    BTreeMap<AccountId, u64>,
 );
 
 /// Strictly decode and re-verify persisted kernel auxiliary state (`state_<s>.bin`)
-/// (`CRIT-01`, `CRIT-02`).
+/// (`CRIT-01`, `CRIT-02`, `HIGH-02`).
 ///
 /// Rejects wrong magic, truncated buffers, unsorted/duplicate replay nonces, slashed IDs,
-/// or spent shield nullifiers, corrupt turnstile entries, and trailing bytes.
+/// spent shield nullifiers, or bonded balances, zero bonded balance entries, corrupt turnstile
+/// entries, and trailing bytes.
 pub fn decode_aux_state_bytes(bytes: &[u8]) -> Result<DecodedAuxState, CommitGateError> {
     if bytes.len() < 12 || bytes[..8] != KERNEL_AUX_STATE_MAGIC {
         return Err(CommitGateError::CorruptAuxState);
@@ -764,7 +896,7 @@ pub fn decode_aux_state_bytes(bytes: &[u8]) -> Result<DecodedAuxState, CommitGat
     let null_bytes = null_count
         .checked_mul(32)
         .ok_or(CommitGateError::CorruptAuxState)?;
-    if bytes.len() - off != null_bytes {
+    if bytes.len() - off < null_bytes {
         return Err(CommitGateError::CorruptAuxState);
     }
     let mut spent_shield_nullifiers = BTreeSet::new();
@@ -782,11 +914,65 @@ pub fn decode_aux_state_bytes(bytes: &[u8]) -> Result<DecodedAuxState, CommitGat
         spent_shield_nullifiers.insert(nullifier);
     }
 
+    if bytes.len() - off < 4 {
+        return Err(CommitGateError::CorruptAuxState);
+    }
+    let bonded_count = u32::from_le_bytes([
+        bytes[off],
+        bytes[off + 1],
+        bytes[off + 2],
+        bytes[off + 3],
+    ]) as usize;
+    off += 4;
+    let bonded_bytes = bonded_count
+        .checked_mul(12)
+        .ok_or(CommitGateError::CorruptAuxState)?;
+    if bytes.len() - off != bonded_bytes {
+        return Err(CommitGateError::CorruptAuxState);
+    }
+    let mut bonded_balances = BTreeMap::new();
+    let mut prev_bonded_acc: Option<AccountId> = None;
+    let mut bonded_sum = 0u64;
+    for _ in 0..bonded_count {
+        let acc = AccountId(u32::from_le_bytes([
+            bytes[off],
+            bytes[off + 1],
+            bytes[off + 2],
+            bytes[off + 3],
+        ]));
+        let amt = u64::from_le_bytes([
+            bytes[off + 4],
+            bytes[off + 5],
+            bytes[off + 6],
+            bytes[off + 7],
+            bytes[off + 8],
+            bytes[off + 9],
+            bytes[off + 10],
+            bytes[off + 11],
+        ]);
+        off += 12;
+        if amt == 0 {
+            return Err(CommitGateError::CorruptAuxState);
+        }
+        if let Some(prev) = prev_bonded_acc {
+            if acc <= prev {
+                return Err(CommitGateError::CorruptAuxState);
+            }
+        }
+        bonded_sum = bonded_sum
+            .checked_add(amt)
+            .ok_or(CommitGateError::CorruptAuxState)?;
+        prev_bonded_acc = Some(acc);
+        bonded_balances.insert(acc, amt);
+    }
+    let _ = bonded_sum;
+
     Ok((
         turnstiles,
         pop_replay_nonces,
         slashed_accounts,
         spent_shield_nullifiers,
+        bonded_balances,
     ))
 }
 
@@ -805,6 +991,7 @@ pub struct StagedKernelCommit {
     next_pop_nonces: BTreeSet<[u8; 32]>,
     next_slashed_accounts: BTreeSet<AccountId>,
     next_spent_shield_nullifiers: BTreeSet<[u8; 32]>,
+    next_bonded_balances: BTreeMap<AccountId, u64>,
     is_catchup: bool,
 }
 
@@ -836,19 +1023,30 @@ impl StagedFreezeCommit {
 
 /// Input proposal for one atomic kernel wave transition.
 ///
-/// All Express transfers, account creations, shielded pool openings (`MED-02`), shielded
-/// deposits, and shielded withdrawals are atomically committed into `tx_root` and
-/// `aux_state_root` (`CRIT-01`, `CRIT-02`).
+/// All Express transfers, account creations, staking bonds/unbonds (`HIGH-02`), shielded pool
+/// openings (`MED-02`), shielded deposits, and shielded withdrawals are atomically committed into
+/// `tx_root` and `aux_state_root` (`CRIT-01`, `CRIT-02`, `CRITICAL-01`).
 pub struct WaveProposal<'a> {
     pub proposed_header_hash: [u8; 32],
+    /// Optional claimed canonical 351-byte post-state header (`CRITICAL-01`).
+    ///
+    /// Proves that `qc` cryptographically committed to THIS exact `WaveProposal` at `height + 1`
+    /// extending `prev_header_hash` BEFORE any deterministic failure may trip permanent
+    /// `SafetyFreezeState::Frozen`. If `None` (or mismatched), validation failures return
+    /// non-freezing `CommitGateError::UnboundPayload`.
+    pub claimed_header_bytes: Option<[u8; KERNEL_HEADER_BYTES]>,
     pub new_height: u64,
     pub new_view: u64,
-    pub slash_bond_amount: u64,
-    pub slashed_validators: &'a [AccountId],
-    pub unbond_amount: u64,
-    pub unbond_recipient: Option<AccountId>,
-    pub bond_amount: u64,
-    pub bond_sender: Option<AccountId>,
+    /// Per-validator slashing actions `(validator_account_id, slash_burn_amount)` (`HIGH-02`).
+    /// Marks each account in `slashed_accounts` and burns `slash_burn_amount` strictly from that
+    /// exact validator's own `bonded_balances[validator_account_id]`.
+    pub slash_actions: &'a [(AccountId, u64)],
+    /// Authenticated per-account unbonding requests (`HIGH-02`), each burning an OTS leaf and
+    /// debiting strictly from `bonded_balances[account_id]`.
+    pub unbond_txs: &'a [VerifiedAuth<UnbondTx>],
+    /// Authenticated per-account bonding requests (`HIGH-02`), each burning an OTS leaf on
+    /// `sender_id` and crediting strictly `bonded_balances[sender_id]`.
+    pub bond_txs: &'a [VerifiedAuth<BondTx>],
     pub mint_epoch: Option<(u64, AccountId)>,
     pub express_txs: &'a [VerifiedAuth<ExpressTx>],
     pub create_and_fund_txs: &'a [VerifiedAuth<CreateAndFundAccount>],
@@ -877,8 +1075,8 @@ impl WaveProposal<'_> {
             .saturating_add(self.create_and_fund_txs.len())
             .saturating_add(self.shield_deposits.len())
             .saturating_add(self.shield_withdrawals.len())
-            .saturating_add(usize::from(self.unbond_amount > 0))
-            .saturating_add(usize::from(self.bond_amount > 0))
+            .saturating_add(self.unbond_txs.len())
+            .saturating_add(self.bond_txs.len())
             .saturating_add(usize::from(self.mint_epoch.is_some()));
         (extra_accounts, total_ops)
     }
@@ -896,6 +1094,7 @@ pub struct KernelEngine {
     pop_replay_nonces: BTreeSet<[u8; 32]>,
     slashed_accounts: BTreeSet<AccountId>,
     spent_shield_nullifiers: BTreeSet<[u8; 32]>,
+    bonded_balances: BTreeMap<AccountId, u64>,
 }
 
 impl KernelEngine {
@@ -954,19 +1153,22 @@ impl KernelEngine {
             pop_replay_nonces: BTreeSet::new(),
             slashed_accounts: BTreeSet::new(),
             spent_shield_nullifiers: BTreeSet::new(),
+            bonded_balances: BTreeMap::new(),
         })
     }
 
     /// Restore a kernel from verified persisted header, ledger, turnstiles, PoP replay nonces,
-    /// slashed validator set, and spent shield withdrawal nullifiers (`CRIT-01`, `CRIT-02`,
-    /// `CRIT-R2-04`).
+    /// slashed validator set, spent shield withdrawal nullifiers, and per-account bonded balances
+    /// (`CRIT-01`, `CRIT-02`, `CRIT-R2-04`, `HIGH-02`).
     ///
     /// Strictly verifies:
     /// - `header.verify_invariants()`
     /// - `ledger.express_balances_sum() == header.express_balances_sum`
     /// - `turnstiles.total_locked() == header.shielded_total_locked`
     /// - `ct_eq_32(&turnstiles.draining_pools_root(), &header.draining_pools_root)`
+    /// - `sum(bonded_balances) == header.supply.total_bonded` and all bonded accounts exist (`HIGH-02`)
     /// - `ct_eq_32(&compute_aux_state_root(&aux_bytes), &header.aux_state_root)` (`CRIT-02`)
+    #[allow(clippy::too_many_arguments)]
     pub fn from_verified_boot_state(
         header: KernelStateHeader,
         ledger: SealedShardLedger,
@@ -974,6 +1176,7 @@ impl KernelEngine {
         pop_replay_nonces: BTreeSet<[u8; 32]>,
         slashed_accounts: BTreeSet<AccountId>,
         spent_shield_nullifiers: BTreeSet<[u8; 32]>,
+        bonded_balances: BTreeMap<AccountId, u64>,
         boot_nonce: [u8; 32],
     ) -> Result<Self, CommitGateError> {
         header.verify_invariants()?;
@@ -989,11 +1192,23 @@ impl KernelEngine {
         if !ct_eq_32(&turnstiles.draining_pools_root(), &header.draining_pools_root) {
             return Err(CommitGateError::ConservationMismatch);
         }
+        let Some(bonded_sum) = sum_bonded_balances(&bonded_balances) else {
+            return Err(CommitGateError::ConservationMismatch);
+        };
+        if bonded_sum != header.supply.total_bonded {
+            return Err(CommitGateError::ConservationMismatch);
+        }
+        for (&acc, &amt) in &bonded_balances {
+            if amt == 0 || ledger.addr_of(acc).is_none() {
+                return Err(CommitGateError::CorruptAuxState);
+            }
+        }
         let aux_bytes = encode_aux_state_bytes(
             &turnstiles,
             &pop_replay_nonces,
             &slashed_accounts,
             &spent_shield_nullifiers,
+            &bonded_balances,
         );
         let computed_aux_root = compute_aux_state_root(&aux_bytes);
         if !ct_eq_32(&computed_aux_root, &header.aux_state_root) {
@@ -1027,17 +1242,19 @@ impl KernelEngine {
             pop_replay_nonces,
             slashed_accounts,
             spent_shield_nullifiers,
+            bonded_balances,
         })
     }
 
     /// Encode current auxiliary state (`TurnstileRegistry`, `pop_replay_nonces`,
-    /// `slashed_accounts`, `spent_shield_nullifiers`) for durable manifest persistence.
+    /// `slashed_accounts`, `spent_shield_nullifiers`, `bonded_balances`) for durable persistence.
     pub fn encode_aux_state_bytes(&self) -> Vec<u8> {
         encode_aux_state_bytes(
             &self.turnstiles,
             &self.pop_replay_nonces,
             &self.slashed_accounts,
             &self.spent_shield_nullifiers,
+            &self.bonded_balances,
         )
     }
 
@@ -1185,10 +1402,30 @@ impl KernelEngine {
         }
     }
 
+    /// Return `QuorumSignedInvalidState` ONLY when `quorum_bound == true` (proving `>= threshold`
+    /// committee validators cryptographically signed a canonically-bound header for this exact
+    /// proposal at `height + 1` extending `prev_header_hash`); otherwise roll back and return
+    /// non-freezing `CommitGateError::UnboundPayload` (`CRITICAL-01`).
+    fn fail_or_freeze(
+        &mut self,
+        quorum_bound: bool,
+        reason_code: u16,
+        qc_digest: [u8; 32],
+    ) -> CommitGateError {
+        if quorum_bound {
+            self.build_freeze_error(reason_code, qc_digest)
+        } else {
+            self.rollback_ledger_and_mst();
+            CommitGateError::UnboundPayload
+        }
+    }
+
     /// Map a ledger error inside staging: `LedgerError::CapacityExhausted` is ALWAYS a local
-    /// non-freezing error (`HIGH-04`), while consensus-invalid ledger errors trigger freeze.
+    /// non-freezing error (`HIGH-04`), while consensus-invalid ledger errors freeze ONLY if
+    /// `quorum_bound == true` (`CRITICAL-01`).
     fn map_stage_ledger_err(
         &mut self,
+        quorum_bound: bool,
         err: LedgerError,
         reason_code: u16,
         qc_digest: [u8; 32],
@@ -1197,8 +1434,97 @@ impl KernelEngine {
             self.rollback_ledger_and_mst();
             CommitGateError::LocalCapacityExhausted
         } else {
-            self.build_freeze_error(reason_code, qc_digest)
+            self.fail_or_freeze(quorum_bound, reason_code, qc_digest)
         }
+    }
+
+    /// Stage a permanent safety freeze upon an explicit cryptographic BFT equivocation proof:
+    /// two verified `PhaseHeaderFinality` QCs from the active committee at the exact same height
+    /// (matching `chain_id`, `shard_id`, `epoch`, `active_committee_root`) signing two distinct
+    /// header digests (`CRITICAL-01`).
+    pub fn stage_equivocation_freeze(
+        &mut self,
+        qc_a: &VerifiedQuorumCert<PhaseHeaderFinality>,
+        qc_b: &VerifiedQuorumCert<PhaseHeaderFinality>,
+    ) -> Result<StagedFreezeCommit, CommitGateError> {
+        if matches!(self.header.freeze_state, SafetyFreezeState::Frozen { .. }) {
+            return Err(CommitGateError::KernelFrozen(self.header.freeze_state));
+        }
+        if self.staged_nonce.is_some() {
+            return Err(CommitGateError::StageAlreadyInFlight);
+        }
+        let ctx_a = qc_a.context();
+        let ctx_b = qc_b.context();
+        if ctx_a.chain_id != self.header.chain_id
+            || ctx_b.chain_id != self.header.chain_id
+            || ctx_a.shard_id != self.header.shard_id
+            || ctx_b.shard_id != self.header.shard_id
+            || ctx_a.epoch != self.header.epoch
+            || ctx_b.epoch != self.header.epoch
+            || !ct_eq_32(&qc_a.committee_root(), &self.header.active_committee_root)
+            || !ct_eq_32(&qc_b.committee_root(), &self.header.active_committee_root)
+            || qc_a.height() != qc_b.height()
+            || ct_eq_32(&qc_a.digest(), &qc_b.digest())
+        {
+            return Err(CommitGateError::UnboundPayload);
+        }
+        let mut h = Sha3_256::new();
+        h.update(b"VRNM-EQUIVOCATION-EVIDENCE-V1");
+        h.update(&qc_a.height().to_le_bytes());
+        h.update(&qc_a.view().to_le_bytes());
+        h.update(&qc_a.digest());
+        h.update(&qc_b.view().to_le_bytes());
+        h.update(&qc_b.digest());
+        let evidence = h.finalize();
+        match self.build_freeze_error(101, evidence) {
+            CommitGateError::QuorumSignedInvalidState { freeze_staged, .. } => Ok(freeze_staged),
+            other => Err(other),
+        }
+    }
+
+    fn validate_bond_auth(&self, auth: &VerifiedAuth<BondTx>) -> Result<BondTx, CommitGateError> {
+        let ctx = auth.context();
+        let tx = *auth.payload();
+        if ctx.domain != DomainTag::BondStakeAuth
+            || ctx.chain_id != self.header.chain_id
+            || ctx.shard_id != self.header.shard_id
+            || ctx.epoch != self.header.epoch
+            || auth.ots_leaf() != tx.ots_leaf
+            || tx.amount == 0
+        {
+            return Err(CommitGateError::InvalidAuthContext);
+        }
+        let Some(sender_addr) = self.ledger.addr_of(tx.sender_id) else {
+            return Err(CommitGateError::Ledger(LedgerError::InvalidAccountId));
+        };
+        if !ct_eq_32(&sender_addr, &auth.signer_addr()) {
+            return Err(CommitGateError::InvalidAuthContext);
+        }
+        Ok(tx)
+    }
+
+    fn validate_unbond_auth(
+        &self,
+        auth: &VerifiedAuth<UnbondTx>,
+    ) -> Result<UnbondTx, CommitGateError> {
+        let ctx = auth.context();
+        let tx = *auth.payload();
+        if ctx.domain != DomainTag::UnbondStakeAuth
+            || ctx.chain_id != self.header.chain_id
+            || ctx.shard_id != self.header.shard_id
+            || ctx.epoch != self.header.epoch
+            || auth.ots_leaf() != tx.ots_leaf
+            || tx.amount == 0
+        {
+            return Err(CommitGateError::InvalidAuthContext);
+        }
+        let Some(acct_addr) = self.ledger.addr_of(tx.account_id) else {
+            return Err(CommitGateError::Ledger(LedgerError::InvalidAccountId));
+        };
+        if !ct_eq_32(&acct_addr, &auth.signer_addr()) {
+            return Err(CommitGateError::InvalidAuthContext);
+        }
+        Ok(tx)
     }
 
     fn validate_express_auth(
@@ -1374,7 +1700,7 @@ impl KernelEngine {
         if self.staged_nonce.is_some() {
             return Err(CommitGateError::StageAlreadyInFlight);
         }
-        // Step 0: Check qc.digest() == proposed_header_hash, committee_root,
+        // Step 0a: Check qc.digest() == proposed_header_hash, committee_root,
         // chain_id, shard_id, epoch, height, view FIRST! Unbound payloads NEVER freeze L1!
         let qc_ctx = qc.context();
         if !ct_eq_32(&qc.digest(), &proposal.proposed_header_hash)
@@ -1388,43 +1714,90 @@ impl KernelEngine {
             return Err(CommitGateError::UnboundPayload);
         }
 
-        if proposal.new_height != self.header.height.saturating_add(1) {
-            return Err(self.build_freeze_error(101, qc.digest()));
+        // Step 0b (CRITICAL-01): Stale historical replay or out-of-order future height
+        // NEVER freezes L1!
+        let Some(expected_height) = self.header.height.checked_add(1) else {
+            return Err(CommitGateError::StaleOrOutOfOrderHeight);
+        };
+        if proposal.new_height != expected_height {
+            return Err(CommitGateError::StaleOrOutOfOrderHeight);
         }
 
-        // Advance and verify monotonic BFT LockState!
+        // Step 0c (CRITICAL-01): Verify canonical header binding BEFORE ever permitting a freeze.
+        // Only when `claimed_header_bytes` hashes to `qc.digest()` AND commits to THIS exact
+        // `(chain_id, shard_id, expected_height, new_view, prev_header_hash, active_committee_root,
+        // compute_wave_ops_root(proposal))` is `qc` cryptographically proven to bind `proposal`!
+        let expected_tx_root = compute_wave_ops_root(proposal);
+        let prev_header_hash = self.header.compute_header_hash();
+        let quorum_bound_to_proposal = if let Some(ref raw_claimed) = proposal.claimed_header_bytes {
+            if !ct_eq_32(&compute_header_hash_from_bytes(raw_claimed), &qc.digest()) {
+                return Err(CommitGateError::UnboundPayload);
+            }
+            let claimed = parse_claimed_header_binding(raw_claimed);
+            if claimed.chain_id != self.header.chain_id
+                || claimed.shard_id != self.header.shard_id
+                || claimed.height != expected_height
+                || claimed.view != proposal.new_view
+                || !ct_eq_32(&claimed.prev_header_hash, &prev_header_hash)
+                || !ct_eq_32(
+                    &claimed.active_committee_root,
+                    &self.header.active_committee_root,
+                )
+                || !ct_eq_32(&claimed.tx_root, &expected_tx_root)
+            {
+                return Err(CommitGateError::UnboundPayload);
+            }
+            true
+        } else {
+            false
+        };
+
+        // Step 0d (CRITICAL-01): Advance and verify monotonic BFT LockState.
+        // ViewRegression from a delayed lower-view Finality QC returns non-freezing StaleView!
+        // Only ConflictingLockAtSameView (two verified QCs at same (height, view) with distinct
+        // tags, proving >= f + 1 Byzantine equivocation) triggers SafetyFreezeState::Frozen.
         let mut next_lock_state = self.lock_state;
         let qc_tag16 = header_tag_16(&qc.digest());
-        if next_lock_state
-            .try_lock(
-                qc.height(),
-                qc.view(),
-                qc_tag16,
-                qc.signer_count(),
-                qc.bft_params(),
-            )
-            .is_err()
-            || next_lock_state
-                .try_commit(
-                    qc.height(),
-                    qc.view(),
-                    qc_tag16,
-                    qc.signer_count(),
-                    qc.bft_params(),
-                )
-                .is_err()
-        {
-            return Err(self.build_freeze_error(101, qc.digest()));
+        match next_lock_state.try_lock(
+            qc.height(),
+            qc.view(),
+            qc_tag16,
+            qc.signer_count(),
+            qc.bft_params(),
+        ) {
+            Ok(()) => {}
+            Err(BftSmError::ViewRegression) => return Err(CommitGateError::StaleView),
+            Err(BftSmError::InvalidHeightTransition) => {
+                return Err(CommitGateError::StaleOrOutOfOrderHeight);
+            }
+            Err(BftSmError::ConflictingLockAtSameView) => {
+                return Err(self.build_freeze_error(101, qc.digest()));
+            }
+            Err(_) => return Err(CommitGateError::UnboundPayload),
+        }
+        match next_lock_state.try_commit(
+            qc.height(),
+            qc.view(),
+            qc_tag16,
+            qc.signer_count(),
+            qc.bft_params(),
+        ) {
+            Ok(()) => {}
+            Err(BftSmError::ViewRegression) => return Err(CommitGateError::StaleView),
+            Err(BftSmError::InvalidHeightTransition) => {
+                return Err(CommitGateError::StaleOrOutOfOrderHeight);
+            }
+            Err(_) => return Err(CommitGateError::UnboundPayload),
         }
 
         if let Some((ops, regs, inputs)) = proposal.circuit_ops {
             if validate_circuit_budget(ops, regs, inputs).is_err() {
-                return Err(self.build_freeze_error(102, qc.digest()));
+                return Err(self.fail_or_freeze(quorum_bound_to_proposal, 102, qc.digest()));
             }
         }
         if let Some((commit_h, beacon_h, receipt_nonce)) = proposal.pop_submission {
             if commit_h >= beacon_h || self.pop_replay_nonces.contains(&receipt_nonce) {
-                return Err(self.build_freeze_error(103, qc.digest()));
+                return Err(self.fail_or_freeze(quorum_bound_to_proposal, 103, qc.digest()));
             }
         }
 
@@ -1434,64 +1807,108 @@ impl KernelEngine {
         let mut next_turnstiles = self.turnstiles.clone();
         let mut next_slashed = self.slashed_accounts.clone();
         let mut next_spent_nulls = self.spent_shield_nullifiers.clone();
+        let mut next_bonded = self.bonded_balances.clone();
 
-        // 1. Fraud & Slashing STRICTLY BEFORE Unbonding Payouts!
-        for &acc in proposal.slashed_validators {
+        // 1. Fraud & Slashing STRICTLY BEFORE Unbonding Payouts (per-validator custody, HIGH-02)!
+        for &(acc, burn_amt) in proposal.slash_actions {
+            if self.ledger.addr_of(acc).is_none() {
+                return Err(self.fail_or_freeze(quorum_bound_to_proposal, 104, qc.digest()));
+            }
             next_slashed.insert(acc);
-        }
-        if proposal.slash_bond_amount > 0 {
-            if next
-                .supply
-                .slash_and_burn_bond(proposal.slash_bond_amount)
-                .is_err()
-            {
-                return Err(self.build_freeze_error(104, qc.digest()));
+            if burn_amt > 0 {
+                let cur_bond = next_bonded.get(&acc).copied().unwrap_or(0);
+                let Some(rem) = cur_bond.checked_sub(burn_amt) else {
+                    return Err(self.fail_or_freeze(quorum_bound_to_proposal, 104, qc.digest()));
+                };
+                if next.supply.slash_and_burn_bond(burn_amt).is_err() {
+                    return Err(self.fail_or_freeze(quorum_bound_to_proposal, 104, qc.digest()));
+                }
+                if rem == 0 {
+                    next_bonded.remove(&acc);
+                } else {
+                    next_bonded.insert(acc, rem);
+                }
             }
         }
 
-        // 2. Unbonding Payouts (forbidding any slashed validator!) & New Bonding
-        if proposal.unbond_amount > 0 {
-            let Some(recip) = proposal.unbond_recipient else {
-                return Err(self.build_freeze_error(105, qc.digest()));
+        // 2a. Authenticated Per-Account Unbonding Payouts (forbidding any slashed validator,
+        // burning an OTS leaf, and debiting STRICTLY from bonded_balances[account_id], HIGH-02)!
+        for auth_unbond in proposal.unbond_txs {
+            let Ok(tx) = self.validate_unbond_auth(auth_unbond) else {
+                return Err(self.fail_or_freeze(quorum_bound_to_proposal, 105, qc.digest()));
             };
-            if next_slashed.contains(&recip) {
-                return Err(self.build_freeze_error(105, qc.digest()));
+            if next_slashed.contains(&tx.account_id) {
+                return Err(self.fail_or_freeze(quorum_bound_to_proposal, 105, qc.digest()));
             }
-            if next.supply.unbond(proposal.unbond_amount).is_err() {
-                return Err(self.build_freeze_error(105, qc.digest()));
+            let cur_bond = next_bonded.get(&tx.account_id).copied().unwrap_or(0);
+            let Some(rem) = cur_bond.checked_sub(tx.amount) else {
+                return Err(self.fail_or_freeze(quorum_bound_to_proposal, 105, qc.digest()));
+            };
+            if next.supply.unbond(tx.amount).is_err() {
+                return Err(self.fail_or_freeze(quorum_bound_to_proposal, 105, qc.digest()));
             }
-            if let Err(err) = self
-                .ledger
-                .credit_existing_staged(recip, proposal.unbond_amount)
-            {
-                return Err(self.map_stage_ledger_err(err, 105, qc.digest()));
+            if let Err(err) = self.ledger.credit_existing_with_ots_staged(
+                tx.account_id,
+                tx.amount,
+                tx.ots_leaf,
+            ) {
+                return Err(self.map_stage_ledger_err(
+                    quorum_bound_to_proposal,
+                    err,
+                    105,
+                    qc.digest(),
+                ));
+            }
+            if rem == 0 {
+                next_bonded.remove(&tx.account_id);
+            } else {
+                next_bonded.insert(tx.account_id, rem);
             }
         }
-        if proposal.bond_amount > 0 {
-            let Some(sender) = proposal.bond_sender else {
-                return Err(self.build_freeze_error(106, qc.digest()));
+
+        // 2b. Authenticated Per-Account Bonding (requiring VerifiedAuth<BondTx> + OTS leaf burn
+        // and crediting STRICTLY bonded_balances[sender_id], HIGH-02)!
+        for auth_bond in proposal.bond_txs {
+            let Ok(tx) = self.validate_bond_auth(auth_bond) else {
+                return Err(self.fail_or_freeze(quorum_bound_to_proposal, 106, qc.digest()));
             };
-            if next.supply.bond(proposal.bond_amount).is_err() {
-                return Err(self.build_freeze_error(106, qc.digest()));
+            if next.supply.bond(tx.amount).is_err() {
+                return Err(self.fail_or_freeze(quorum_bound_to_proposal, 106, qc.digest()));
             }
-            if let Err(err) = self
-                .ledger
-                .debit_existing_staged(sender, proposal.bond_amount)
-            {
-                return Err(self.map_stage_ledger_err(err, 106, qc.digest()));
+            if let Err(err) = self.ledger.debit_existing_with_ots_staged(
+                tx.sender_id,
+                tx.amount,
+                tx.ots_leaf,
+            ) {
+                return Err(self.map_stage_ledger_err(
+                    quorum_bound_to_proposal,
+                    err,
+                    106,
+                    qc.digest(),
+                ));
             }
+            let cur_bond = next_bonded.get(&tx.sender_id).copied().unwrap_or(0);
+            let Some(new_bond) = cur_bond.checked_add(tx.amount) else {
+                return Err(self.fail_or_freeze(quorum_bound_to_proposal, 106, qc.digest()));
+            };
+            next_bonded.insert(tx.sender_id, new_bond);
         }
 
         // 3a. Epoch Mint
         if let Some((mint_ep, recip)) = proposal.mint_epoch {
             if mint_ep != self.header.epoch {
-                return Err(self.build_freeze_error(107, qc.digest()));
+                return Err(self.fail_or_freeze(quorum_bound_to_proposal, 107, qc.digest()));
             }
             let Ok(subsidy) = next.supply.mint_epoch(mint_ep) else {
-                return Err(self.build_freeze_error(107, qc.digest()));
+                return Err(self.fail_or_freeze(quorum_bound_to_proposal, 107, qc.digest()));
             };
             if let Err(err) = self.ledger.credit_existing_staged(recip, subsidy) {
-                return Err(self.map_stage_ledger_err(err, 107, qc.digest()));
+                return Err(self.map_stage_ledger_err(
+                    quorum_bound_to_proposal,
+                    err,
+                    107,
+                    qc.digest(),
+                ));
             }
         }
 
@@ -1500,7 +1917,9 @@ impl KernelEngine {
         for auth_tx in proposal.express_txs {
             match self.validate_express_auth(auth_tx) {
                 Ok(tx) => verified_express.push(tx),
-                Err(_) => return Err(self.build_freeze_error(108, qc.digest())),
+                Err(_) => {
+                    return Err(self.fail_or_freeze(quorum_bound_to_proposal, 108, qc.digest()));
+                }
             }
         }
         let wave_summary = match self
@@ -1508,7 +1927,14 @@ impl KernelEngine {
             .execute_wave_hot(&verified_express, proposal.fee_recipient)
         {
             Ok(s) => s,
-            Err(err) => return Err(self.map_stage_ledger_err(err, 108, qc.digest())),
+            Err(err) => {
+                return Err(self.map_stage_ledger_err(
+                    quorum_bound_to_proposal,
+                    err,
+                    108,
+                    qc.digest(),
+                ));
+            }
         };
         if wave_summary.total_fees_burned > 0
             && next
@@ -1516,62 +1942,79 @@ impl KernelEngine {
                 .burn_from_liquid(wave_summary.total_fees_burned)
                 .is_err()
         {
-            return Err(self.build_freeze_error(108, qc.digest()));
+            return Err(self.fail_or_freeze(quorum_bound_to_proposal, 108, qc.digest()));
         }
         for auth_c_tx in proposal.create_and_fund_txs {
             let Ok(c_tx) = self.validate_create_auth(auth_c_tx) else {
-                return Err(self.build_freeze_error(109, qc.digest()));
+                return Err(self.fail_or_freeze(quorum_bound_to_proposal, 109, qc.digest()));
             };
             let (_, burned) = match self
                 .ledger
                 .apply_create_and_fund_account(&c_tx, proposal.fee_recipient)
             {
                 Ok(v) => v,
-                Err(err) => return Err(self.map_stage_ledger_err(err, 109, qc.digest())),
+                Err(err) => {
+                    return Err(self.map_stage_ledger_err(
+                        quorum_bound_to_proposal,
+                        err,
+                        109,
+                        qc.digest(),
+                    ));
+                }
             };
             if burned > 0 && next.supply.burn_from_liquid(burned).is_err() {
-                return Err(self.build_freeze_error(109, qc.digest()));
+                return Err(self.fail_or_freeze(quorum_bound_to_proposal, 109, qc.digest()));
             }
         }
 
         // 3c. Wave-Gated Shielded Pool Openings (`MED-02`)
         for &cap in proposal.open_pools {
             if next_turnstiles.open_pool(cap).is_err() {
-                return Err(self.build_freeze_error(118, qc.digest()));
+                return Err(self.fail_or_freeze(quorum_bound_to_proposal, 118, qc.digest()));
             }
         }
 
         // 3d. Authenticated Shielded Deposits & Withdrawals with OTS + Nullifier Anti-Replay (`CRIT-01`)
         for auth_dep in proposal.shield_deposits {
             let Ok(dep) = self.validate_deposit_auth(auth_dep) else {
-                return Err(self.build_freeze_error(110, qc.digest()));
+                return Err(self.fail_or_freeze(quorum_bound_to_proposal, 110, qc.digest()));
             };
             if next_turnstiles.deposit(dep.pool_id, dep.amount).is_err() {
-                return Err(self.build_freeze_error(110, qc.digest()));
+                return Err(self.fail_or_freeze(quorum_bound_to_proposal, 110, qc.digest()));
             }
             if let Err(err) = self
                 .ledger
                 .debit_existing_with_ots_staged(dep.sender_id, dep.amount, dep.ots_leaf)
             {
-                return Err(self.map_stage_ledger_err(err, 110, qc.digest()));
+                return Err(self.map_stage_ledger_err(
+                    quorum_bound_to_proposal,
+                    err,
+                    110,
+                    qc.digest(),
+                ));
             }
         }
         for auth_wd in proposal.shield_withdrawals {
             let Ok(req) = self.validate_withdraw_auth(auth_wd, proposal.new_height) else {
-                return Err(self.build_freeze_error(111, qc.digest()));
+                return Err(self.fail_or_freeze(quorum_bound_to_proposal, 111, qc.digest()));
             };
             if !next_spent_nulls.insert(req.withdraw_nullifier) {
-                return Err(self.build_freeze_error(111, qc.digest()));
+                return Err(self.fail_or_freeze(quorum_bound_to_proposal, 111, qc.digest()));
             }
             if next_turnstiles.withdraw(req.pool_id, req.amount).is_err() {
-                return Err(self.build_freeze_error(111, qc.digest()));
+                return Err(self.fail_or_freeze(quorum_bound_to_proposal, 111, qc.digest()));
             }
             if let Err(err) = self.ledger.credit_existing_with_ots_staged(
                 req.recipient_id,
                 req.amount,
                 req.ots_leaf,
             ) {
-                return Err(self.map_stage_ledger_err(err, 111, qc.digest()));
+                return Err(self.map_stage_ledger_err(
+                    quorum_bound_to_proposal,
+                    err,
+                    111,
+                    qc.digest(),
+                ));
             }
         }
         for &pid in proposal.spdz_f1_rotations {
@@ -1582,7 +2025,7 @@ impl KernelEngine {
             if self.validate_anomaly_context(anomaly).is_err()
                 || next_turnstiles.freeze_pool_on_anomaly(anomaly).is_err()
             {
-                return Err(self.build_freeze_error(112, qc.digest()));
+                return Err(self.fail_or_freeze(quorum_bound_to_proposal, 112, qc.digest()));
             }
         }
 
@@ -1591,7 +2034,7 @@ impl KernelEngine {
             match (next.epoch_phase, action) {
                 (EpochPhase::Active(e), EpochBarrierAction::BeginResharingDrain) => {
                     let Some(next_e) = e.checked_add(1) else {
-                        return Err(self.build_freeze_error(113, qc.digest()));
+                        return Err(self.fail_or_freeze(quorum_bound_to_proposal, 113, qc.digest()));
                     };
                     next.epoch_phase = EpochPhase::ResharingDrain {
                         from_epoch: e,
@@ -1606,20 +2049,26 @@ impl KernelEngine {
                     next.epoch_phase = EpochPhase::Active(to_epoch);
                     next_turnstiles.on_epoch_rollover();
                 }
-                _ => return Err(self.build_freeze_error(113, qc.digest())),
+                _ => {
+                    return Err(self.fail_or_freeze(quorum_bound_to_proposal, 113, qc.digest()));
+                }
             }
         }
 
         // Optional Checkpoint MST fold (O(k log N), asserting mst.root_sum() == express_balances_sum)
         if proposal.commit_checkpoint_mst {
             let Ok((mst_root, mst_sum)) = self.ledger.commit_checkpoint_mst() else {
-                return Err(self.build_freeze_error(114, qc.digest()));
+                return Err(self.fail_or_freeze(quorum_bound_to_proposal, 114, qc.digest()));
             };
             self.staged_mst_checkpointed = true;
             if mst_sum != self.ledger.express_balances_sum() {
-                return Err(self.build_freeze_error(114, qc.digest()));
+                return Err(self.fail_or_freeze(quorum_bound_to_proposal, 114, qc.digest()));
             }
             next.mst_root = mst_root;
+        }
+
+        if sum_bonded_balances(&next_bonded) != Some(next.supply.total_bonded) {
+            return Err(self.fail_or_freeze(quorum_bound_to_proposal, 116, qc.digest()));
         }
 
         let mut next_pop_nonces = self.pop_replay_nonces.clone();
@@ -1632,6 +2081,7 @@ impl KernelEngine {
             &next_pop_nonces,
             &next_slashed,
             &next_spent_nulls,
+            &next_bonded,
         );
 
         next.height = proposal.new_height;
@@ -1640,19 +2090,22 @@ impl KernelEngine {
         next.express_balances_sum = self.ledger.express_balances_sum();
         next.shielded_total_locked = match next_turnstiles.total_locked() {
             Ok(v) => v,
-            Err(_) => return Err(self.build_freeze_error(115, qc.digest())),
+            Err(_) => {
+                return Err(self.fail_or_freeze(quorum_bound_to_proposal, 115, qc.digest()));
+            }
         };
-        next.tx_root = compute_wave_ops_root(proposal);
+        next.tx_root = expected_tx_root;
         next.draining_pools_root = next_turnstiles.draining_pools_root();
         next.aux_state_root = compute_aux_state_root(&state_bytes);
+        next.prev_header_hash = prev_header_hash;
 
         if next.verify_invariants().is_err() {
-            return Err(self.build_freeze_error(116, qc.digest()));
+            return Err(self.fail_or_freeze(quorum_bound_to_proposal, 116, qc.digest()));
         }
 
         let computed_hash = next.compute_header_hash();
         if !ct_eq_32(&computed_hash, &proposal.proposed_header_hash) {
-            return Err(self.build_freeze_error(117, qc.digest()));
+            return Err(self.fail_or_freeze(quorum_bound_to_proposal, 117, qc.digest()));
         }
 
         let commit_nonce = Self::derive_commit_nonce(&computed_hash, next.manifest_seq);
@@ -1674,6 +2127,7 @@ impl KernelEngine {
             next_pop_nonces,
             next_slashed_accounts: next_slashed,
             next_spent_shield_nullifiers: next_spent_nulls,
+            next_bonded_balances: next_bonded,
             is_catchup,
         })
     }
@@ -1696,6 +2150,7 @@ impl KernelEngine {
         self.pop_replay_nonces = staged.next_pop_nonces;
         self.slashed_accounts = staged.next_slashed_accounts;
         self.spent_shield_nullifiers = staged.next_spent_shield_nullifiers;
+        self.bonded_balances = staged.next_bonded_balances;
         self.ledger.finalize_wave_infallible();
         self.staged_nonce = None;
         self.staged_mst_checkpointed = false;
@@ -1754,6 +2209,10 @@ impl KernelEngine {
     pub fn pop_replay_nonces(&self) -> &BTreeSet<[u8; 32]> { &self.pop_replay_nonces }
     pub fn slashed_accounts(&self) -> &BTreeSet<AccountId> { &self.slashed_accounts }
     pub fn spent_shield_nullifiers(&self) -> &BTreeSet<[u8; 32]> { &self.spent_shield_nullifiers }
+    pub fn bonded_balances(&self) -> &BTreeMap<AccountId, u64> { &self.bonded_balances }
+    pub fn bonded_balance_of(&self, id: AccountId) -> u64 {
+        self.bonded_balances.get(&id).copied().unwrap_or(0)
+    }
 
     /// Dry-run a candidate wave proposal to compute its exact deterministic next
     /// [`KernelStateHeader`] (and hash) for QC signing, then infallibly roll back all
@@ -1768,8 +2227,11 @@ impl KernelEngine {
         if matches!(self.boot_mode, BootMode::BootSyncOnly { .. }) {
             return Err(CommitGateError::BootSyncRequired);
         }
-        if proposal.new_height != self.header.height.saturating_add(1) {
-            return Err(CommitGateError::InvalidHeightOrView);
+        let Some(expected_height) = self.header.height.checked_add(1) else {
+            return Err(CommitGateError::StaleOrOutOfOrderHeight);
+        };
+        if proposal.new_height != expected_height {
+            return Err(CommitGateError::StaleOrOutOfOrderHeight);
         }
         if let Some((ops, regs, inputs)) = proposal.circuit_ops {
             validate_circuit_budget(ops, regs, inputs)
@@ -1781,50 +2243,74 @@ impl KernelEngine {
             }
         }
 
+        let prev_header_hash = self.header.compute_header_hash();
         self.ledger.begin_staged_wave();
         let res = (|| -> Result<KernelStateHeader, CommitGateError> {
             let mut next = self.header;
             let mut next_turnstiles = self.turnstiles.clone();
             let mut next_slashed = self.slashed_accounts.clone();
             let mut next_spent_nulls = self.spent_shield_nullifiers.clone();
+            let mut next_bonded = self.bonded_balances.clone();
 
             let map_led = |e: LedgerError| match e {
                 LedgerError::CapacityExhausted => CommitGateError::LocalCapacityExhausted,
                 other => CommitGateError::Ledger(other),
             };
 
-            for &acc in proposal.slashed_validators {
+            for &(acc, burn_amt) in proposal.slash_actions {
+                if self.ledger.addr_of(acc).is_none() {
+                    return Err(CommitGateError::Ledger(LedgerError::InvalidAccountId));
+                }
                 next_slashed.insert(acc);
+                if burn_amt > 0 {
+                    let cur_bond = next_bonded.get(&acc).copied().unwrap_or(0);
+                    let rem = cur_bond
+                        .checked_sub(burn_amt)
+                        .ok_or(CommitGateError::InsufficientBondedBalance)?;
+                    next.supply
+                        .slash_and_burn_bond(burn_amt)
+                        .map_err(CommitGateError::Supply)?;
+                    if rem == 0 {
+                        next_bonded.remove(&acc);
+                    } else {
+                        next_bonded.insert(acc, rem);
+                    }
+                }
             }
-            if proposal.slash_bond_amount > 0 {
-                next.supply
-                    .slash_and_burn_bond(proposal.slash_bond_amount)
-                    .map_err(CommitGateError::Supply)?;
-            }
-            if proposal.unbond_amount > 0 {
-                let recip = proposal
-                    .unbond_recipient
-                    .ok_or(CommitGateError::ConservationMismatch)?;
-                if next_slashed.contains(&recip) {
+            for auth_unbond in proposal.unbond_txs {
+                let tx = self.validate_unbond_auth(auth_unbond)?;
+                if next_slashed.contains(&tx.account_id) {
                     return Err(CommitGateError::SlashedValidatorUnbond);
                 }
+                let cur_bond = next_bonded.get(&tx.account_id).copied().unwrap_or(0);
+                let rem = cur_bond
+                    .checked_sub(tx.amount)
+                    .ok_or(CommitGateError::InsufficientBondedBalance)?;
                 next.supply
-                    .unbond(proposal.unbond_amount)
+                    .unbond(tx.amount)
                     .map_err(CommitGateError::Supply)?;
                 self.ledger
-                    .credit_existing_staged(recip, proposal.unbond_amount)
+                    .credit_existing_with_ots_staged(tx.account_id, tx.amount, tx.ots_leaf)
                     .map_err(map_led)?;
+                if rem == 0 {
+                    next_bonded.remove(&tx.account_id);
+                } else {
+                    next_bonded.insert(tx.account_id, rem);
+                }
             }
-            if proposal.bond_amount > 0 {
-                let sender = proposal
-                    .bond_sender
-                    .ok_or(CommitGateError::ConservationMismatch)?;
+            for auth_bond in proposal.bond_txs {
+                let tx = self.validate_bond_auth(auth_bond)?;
                 next.supply
-                    .bond(proposal.bond_amount)
+                    .bond(tx.amount)
                     .map_err(CommitGateError::Supply)?;
                 self.ledger
-                    .debit_existing_staged(sender, proposal.bond_amount)
+                    .debit_existing_with_ots_staged(tx.sender_id, tx.amount, tx.ots_leaf)
                     .map_err(map_led)?;
+                let cur_bond = next_bonded.get(&tx.sender_id).copied().unwrap_or(0);
+                let new_bond = cur_bond
+                    .checked_add(tx.amount)
+                    .ok_or(CommitGateError::Supply(SupplyError::ArithmeticOverflow))?;
+                next_bonded.insert(tx.sender_id, new_bond);
             }
             if let Some((mint_ep, recip)) = proposal.mint_epoch {
                 if mint_ep != self.header.epoch {
@@ -1925,6 +2411,9 @@ impl KernelEngine {
                 let (mst_root, _) = self.ledger.commit_checkpoint_mst().map_err(map_led)?;
                 next.mst_root = mst_root;
             }
+            if sum_bonded_balances(&next_bonded) != Some(next.supply.total_bonded) {
+                return Err(CommitGateError::ConservationMismatch);
+            }
             let mut next_pop_nonces = self.pop_replay_nonces.clone();
             if let Some((_, _, nonce)) = proposal.pop_submission {
                 next_pop_nonces.insert(nonce);
@@ -1934,6 +2423,7 @@ impl KernelEngine {
                 &next_pop_nonces,
                 &next_slashed,
                 &next_spent_nulls,
+                &next_bonded,
             );
 
             next.height = proposal.new_height;
@@ -1946,6 +2436,7 @@ impl KernelEngine {
             next.tx_root = compute_wave_ops_root(proposal);
             next.draining_pools_root = next_turnstiles.draining_pools_root();
             next.aux_state_root = compute_aux_state_root(&state_bytes);
+            next.prev_header_hash = prev_header_hash;
             next.verify_invariants()?;
             Ok(next)
         })();
@@ -2008,19 +2499,19 @@ mod tests {
             QuorumVoteInput {
                 validator_id: 0,
                 signature: signers[0]
-                    .sign_qc_vote(leaf, &ctx, height, view, &digest, &comm_root)
+                    .sign_qc_vote(leaf, &ctx, 0, height, view, &digest, &comm_root)
                     .unwrap(),
             },
             QuorumVoteInput {
                 validator_id: 1,
                 signature: signers[1]
-                    .sign_qc_vote(leaf, &ctx, height, view, &digest, &comm_root)
+                    .sign_qc_vote(leaf, &ctx, 1, height, view, &digest, &comm_root)
                     .unwrap(),
             },
             QuorumVoteInput {
                 validator_id: 2,
                 signature: signers[2]
-                    .sign_qc_vote(leaf, &ctx, height, view, &digest, &comm_root)
+                    .sign_qc_vote(leaf, &ctx, 2, height, view, &digest, &comm_root)
                     .unwrap(),
             },
         ];
@@ -2030,6 +2521,47 @@ mod tests {
         .unwrap()
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn sign_prepare_qc(
+        chain_id: u64,
+        epoch: u64,
+        height: u64,
+        view: u64,
+        digest: [u8; 32],
+        comm_root: [u8; 32],
+        signers: &[PqSignerKey; 4],
+        pubkeys: &[[u8; 32]; 4],
+        leaf: u64,
+    ) -> VerifiedQuorumCert<PhasePrepare> {
+        let params = compute_bft_params(4).unwrap();
+        let ctx = ReplayContext::new(chain_id, 0, epoch, 0, DomainTag::BftVotePrepare);
+        let votes = [
+            QuorumVoteInput {
+                validator_id: 0,
+                signature: signers[0]
+                    .sign_qc_vote(leaf, &ctx, 0, height, view, &digest, &comm_root)
+                    .unwrap(),
+            },
+            QuorumVoteInput {
+                validator_id: 1,
+                signature: signers[1]
+                    .sign_qc_vote(leaf, &ctx, 1, height, view, &digest, &comm_root)
+                    .unwrap(),
+            },
+            QuorumVoteInput {
+                validator_id: 2,
+                signature: signers[2]
+                    .sign_qc_vote(leaf, &ctx, 2, height, view, &digest, &comm_root)
+                    .unwrap(),
+            },
+        ];
+        VerifiedQuorumCert::verify_and_mint(
+            ctx, height, view, digest, comm_root, params, pubkeys, &votes,
+        )
+        .unwrap()
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn sign_withdraw_qc(
         chain_id: u64,
         epoch: u64,
@@ -2048,19 +2580,19 @@ mod tests {
             QuorumVoteInput {
                 validator_id: 0,
                 signature: signers[0]
-                    .sign_qc_vote(leaf, &ctx, height, view, &digest, &comm_root)
+                    .sign_qc_vote(leaf, &ctx, 0, height, view, &digest, &comm_root)
                     .unwrap(),
             },
             QuorumVoteInput {
                 validator_id: 1,
                 signature: signers[1]
-                    .sign_qc_vote(leaf, &ctx, height, view, &digest, &comm_root)
+                    .sign_qc_vote(leaf, &ctx, 1, height, view, &digest, &comm_root)
                     .unwrap(),
             },
             QuorumVoteInput {
                 validator_id: 2,
                 signature: signers[2]
-                    .sign_qc_vote(leaf, &ctx, height, view, &digest, &comm_root)
+                    .sign_qc_vote(leaf, &ctx, 2, height, view, &digest, &comm_root)
                     .unwrap(),
             },
         ];
@@ -2073,14 +2605,12 @@ mod tests {
     fn empty_proposal(height: u64, view: u64) -> WaveProposal<'static> {
         WaveProposal {
             proposed_header_hash: [0u8; 32],
+            claimed_header_bytes: None,
             new_height: height,
             new_view: view,
-            slash_bond_amount: 0,
-            slashed_validators: &[],
-            unbond_amount: 0,
-            unbond_recipient: None,
-            bond_amount: 0,
-            bond_sender: None,
+            slash_actions: &[],
+            unbond_txs: &[],
+            bond_txs: &[],
             mint_epoch: None,
             express_txs: &[],
             create_and_fund_txs: &[],
@@ -2095,6 +2625,21 @@ mod tests {
             commit_checkpoint_mst: true,
             epoch_barrier: None,
         }
+    }
+
+    /// Build canonically-bound raw header bytes for a proposal (used to simulate a malicious
+    /// `>= 2f+1` Byzantine quorum genuinely signing an invalid proposal at `height + 1`).
+    fn forge_quorum_bound_header_bytes(
+        parent: &KernelStateHeader,
+        proposal: &WaveProposal<'_>,
+    ) -> [u8; KERNEL_HEADER_BYTES] {
+        let mut h = *parent;
+        h.height = proposal.new_height;
+        h.view = proposal.new_view;
+        h.manifest_seq = parent.manifest_seq.saturating_add(1);
+        h.tx_root = compute_wave_ops_root(proposal);
+        h.prev_header_hash = parent.compute_header_hash();
+        h.to_canonical_bytes()
     }
 
     #[test]
@@ -2167,36 +2712,305 @@ mod tests {
             2,
         );
 
-        // CRIT-02: Injecting an unauthorized slashed_validators entry into a finalized QC MUST
-        // change tx_root and aux_state_root and FAIL header hash check (reason_code 117)!
+        // CRITICAL-01: An unprivileged peer (f = 0) injecting an unauthorized slash_actions entry
+        // alongside good_qc MUST return non-freezing UnboundPayload (NEVER freeze L1!), both when
+        // claimed_header_bytes is None AND when good_cand bytes are attached!
         let mut tampered_prop = empty_proposal(1, 0);
         tampered_prop.proposed_header_hash = good_prop.proposed_header_hash;
         tampered_prop.express_txs = &express_slice;
-        tampered_prop.slashed_validators = &[AccountId(1)];
-        let err = engine.stage_wave(&tampered_prop, &good_qc).unwrap_err();
+        tampered_prop.slash_actions = &[(AccountId(1), 0)];
         assert!(matches!(
-            err,
-            CommitGateError::QuorumSignedInvalidState { reason_code: 117, .. }
+            engine.stage_wave(&tampered_prop, &good_qc),
+            Err(CommitGateError::UnboundPayload)
         ));
+        assert_eq!(engine.header().freeze_state(), SafetyFreezeState::Active);
+        tampered_prop.claimed_header_bytes = Some(cand.to_canonical_bytes());
+        assert!(matches!(
+            engine.stage_wave(&tampered_prop, &good_qc),
+            Err(CommitGateError::UnboundPayload)
+        ));
+        assert_eq!(engine.header().freeze_state(), SafetyFreezeState::Active);
         // LOW-01: After rollback on stage error, ledger.mst_root() MUST match committed header!
         assert_eq!(engine.ledger().mst_root(), engine.header().mst_root());
         assert_eq!(
             engine.ledger().mst_root_sum(),
             engine.header().express_balances_sum()
         );
-        // Clear staged freeze nonce so we can test valid commit cleanly on a fresh engine.
-        let mut engine2 = KernelEngine::from_genesis(
+
+        // CRITICAL-01: Out-of-order future height (h = 2 when local is 0) returns non-freezing
+        // StaleOrOutOfOrderHeight and NEVER freezes!
+        let future_qc = sign_qc(1, 0, 2, 0, [0x22u8; 32], comm_root, &signers, &pubkeys, 3);
+        let mut future_prop = empty_proposal(2, 0);
+        future_prop.proposed_header_hash = [0x22u8; 32];
+        assert!(matches!(
+            engine.stage_wave(&future_prop, &future_qc),
+            Err(CommitGateError::StaleOrOutOfOrderHeight)
+        ));
+        assert_eq!(engine.header().freeze_state(), SafetyFreezeState::Active);
+
+        // CRITICAL-01: Delayed lower-view Finality QC (view 0) arriving after a local higher-view
+        // Prepare QC lock (view 1) returns non-freezing StaleView and NEVER freezes!
+        let mut good_v1 = empty_proposal(1, 1);
+        good_v1.express_txs = &express_slice;
+        let cand_v1 = engine.preview_candidate_header(&good_v1).unwrap();
+        good_v1.proposed_header_hash = cand_v1.compute_header_hash();
+        good_v1.claimed_header_bytes = Some(cand_v1.to_canonical_bytes());
+        let higher_prep = sign_prepare_qc(
+            1,
+            0,
+            1,
+            1,
+            good_v1.proposed_header_hash,
+            comm_root,
+            &signers,
+            &pubkeys,
+            4,
+        );
+        engine.record_prepare_qc(&higher_prep).unwrap();
+        assert!(matches!(
+            engine.stage_wave(&good_prop, &good_qc),
+            Err(CommitGateError::StaleView)
+        ));
+        assert_eq!(engine.header().freeze_state(), SafetyFreezeState::Active);
+
+        // Now commit valid wave 1 at view 1 on `engine` (matching lock view 1).
+        let good_qc_v1 = sign_qc(
+            1,
+            0,
+            1,
+            1,
+            good_v1.proposed_header_hash,
+            comm_root,
+            &signers,
+            &pubkeys,
+            5,
+        );
+        let staged = engine.stage_wave(&good_v1, &good_qc_v1).unwrap();
+        let nonce = staged.commit_nonce();
+        engine.finalize_staged_infallible(staged, nonce);
+        assert_eq!(engine.header().height(), 1);
+        assert_eq!(engine.lock_state().committed_height, 1);
+
+        // CRITICAL-01: Replaying historical finalized wave 1 at height 1 MUST return non-freezing
+        // StaleOrOutOfOrderHeight!
+        assert!(matches!(
+            engine.stage_wave(&good_v1, &good_qc_v1),
+            Err(CommitGateError::StaleOrOutOfOrderHeight)
+        ));
+        assert_eq!(engine.header().freeze_state(), SafetyFreezeState::Active);
+
+        // CRITICAL-01: ONLY when >= threshold Byzantine validators genuinely sign a canonically-
+        // bound claimed header (extending prev_header_hash at height + 1 with matching tx_root)
+        // for an invalid transition does the kernel trip QuorumSignedInvalidState!
+        let mut bad_quorum_prop = empty_proposal(2, 0);
+        bad_quorum_prop.pop_submission = Some((5, 5, [0xEEu8; 32])); // invalid commit_h >= beacon_h
+        let forged_hdr = forge_quorum_bound_header_bytes(engine.header(), &bad_quorum_prop);
+        let forged_hash = compute_header_hash_from_bytes(&forged_hdr);
+        bad_quorum_prop.proposed_header_hash = forged_hash;
+        bad_quorum_prop.claimed_header_bytes = Some(forged_hdr);
+        let forged_qc = sign_qc(1, 0, 2, 0, forged_hash, comm_root, &signers, &pubkeys, 6);
+        assert!(matches!(
+            engine.stage_wave(&bad_quorum_prop, &forged_qc),
+            Err(CommitGateError::QuorumSignedInvalidState { reason_code: 103, .. })
+        ));
+    }
+
+    #[test]
+    fn test_high02_authenticated_bond_unbond_and_per_account_custody() {
+        let (signers, pubkeys, comm_root) =
+            make_sorted_committee([[1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32]]);
+        let alice = PqSignerKey::from_seed([0xA1u8; 32], 4).unwrap();
+        let bob = PqSignerKey::from_seed([0xB2u8; 32], 4).unwrap();
+        let mut engine = KernelEngine::from_genesis(
             1,
             comm_root,
-            &[(alice_addr, 10_000), (bob_addr, 5_000)],
+            &[(alice.signer_addr(), 100_000), (bob.signer_addr(), 50_000)],
         )
         .unwrap();
-        engine2.try_reserve_for_wave(0, 8).unwrap();
-        let staged = engine2.stage_wave(&good_prop, &good_qc).unwrap();
-        let nonce = staged.commit_nonce();
-        engine2.finalize_staged_infallible(staged, nonce);
-        assert_eq!(engine2.header().height(), 1);
-        assert_eq!(engine2.lock_state().committed_height, 1);
+        engine.try_reserve_for_wave(0, 16).unwrap();
+
+        // Bob cannot forge a BondTx signed by Bob's key to drain Alice's AccountId(0)!
+        let bond_ctx = ReplayContext::new(1, 0, 0, 0, DomainTag::BondStakeAuth);
+        let steal_bond = BondTx {
+            sender_id: AccountId(0), // Alice's account!
+            amount: 50_000,
+            ots_leaf: 0,
+        };
+        let bob_sig = bob
+            .sign_auth(0, &bond_ctx, &steal_bond.canonical_payload_digest())
+            .unwrap();
+        let forged_auth = VerifiedAuth::verify_and_mint(
+            steal_bond,
+            bond_ctx,
+            DomainTag::BondStakeAuth,
+            bob.signer_addr(),
+            &bob.public_key(),
+            0,
+            &bob_sig,
+        )
+        .unwrap();
+        let forged_slice = [forged_auth];
+        let mut steal_prop = empty_proposal(1, 0);
+        steal_prop.bond_txs = &forged_slice;
+        assert!(matches!(
+            engine.preview_candidate_header(&steal_prop),
+            Err(CommitGateError::InvalidAuthContext)
+        ));
+
+        // Legitimate authenticated bonds: Alice bonds 20,000 (leaf 0), Bob bonds 10,000 (leaf 0).
+        let alice_bond = BondTx {
+            sender_id: AccountId(0),
+            amount: 20_000,
+            ots_leaf: 0,
+        };
+        let alice_bond_sig = alice
+            .sign_auth(0, &bond_ctx, &alice_bond.canonical_payload_digest())
+            .unwrap();
+        let alice_bond_auth = VerifiedAuth::verify_and_mint(
+            alice_bond,
+            bond_ctx,
+            DomainTag::BondStakeAuth,
+            alice.signer_addr(),
+            &alice.public_key(),
+            0,
+            &alice_bond_sig,
+        )
+        .unwrap();
+        let bob_bond = BondTx {
+            sender_id: AccountId(1),
+            amount: 10_000,
+            ots_leaf: 0,
+        };
+        let bob_bond_sig = bob
+            .sign_auth(0, &bond_ctx, &bob_bond.canonical_payload_digest())
+            .unwrap();
+        let bob_bond_auth = VerifiedAuth::verify_and_mint(
+            bob_bond,
+            bond_ctx,
+            DomainTag::BondStakeAuth,
+            bob.signer_addr(),
+            &bob.public_key(),
+            0,
+            &bob_bond_sig,
+        )
+        .unwrap();
+        let bond_slice = [alice_bond_auth.clone(), bob_bond_auth];
+        let mut p1 = empty_proposal(1, 0);
+        p1.bond_txs = &bond_slice;
+        let cand1 = engine.preview_candidate_header(&p1).unwrap();
+        p1.proposed_header_hash = cand1.compute_header_hash();
+        p1.claimed_header_bytes = Some(cand1.to_canonical_bytes());
+        let qc1 = sign_qc(1, 0, 1, 0, p1.proposed_header_hash, comm_root, &signers, &pubkeys, 0);
+        let st1 = engine.stage_wave(&p1, &qc1).unwrap();
+        let n1 = st1.commit_nonce();
+        engine.finalize_staged_infallible(st1, n1);
+        assert_eq!(engine.bonded_balance_of(AccountId(0)), 20_000);
+        assert_eq!(engine.bonded_balance_of(AccountId(1)), 10_000);
+        assert_eq!(engine.header().supply().total_bonded, 30_000);
+
+        // Replaying Alice's BondTx (ots_leaf 0) MUST fail!
+        let replay_bond = [alice_bond_auth];
+        let mut p2_replay = empty_proposal(2, 0);
+        p2_replay.bond_txs = &replay_bond;
+        assert!(engine.preview_candidate_header(&p2_replay).is_err());
+
+        // Bob CANNOT unbond more than Bob's own 10,000 bonded balance (cannot steal Alice's 20,000)!
+        let unbond_ctx = ReplayContext::new(1, 0, 0, 0, DomainTag::UnbondStakeAuth);
+        let over_unbond = UnbondTx {
+            account_id: AccountId(1),
+            amount: 15_000,
+            ots_leaf: 1,
+        };
+        let over_sig = bob
+            .sign_auth(1, &unbond_ctx, &over_unbond.canonical_payload_digest())
+            .unwrap();
+        let over_auth = VerifiedAuth::verify_and_mint(
+            over_unbond,
+            unbond_ctx,
+            DomainTag::UnbondStakeAuth,
+            bob.signer_addr(),
+            &bob.public_key(),
+            1,
+            &over_sig,
+        )
+        .unwrap();
+        let over_slice = [over_auth];
+        let mut p2_over = empty_proposal(2, 0);
+        p2_over.unbond_txs = &over_slice;
+        assert!(matches!(
+            engine.preview_candidate_header(&p2_over),
+            Err(CommitGateError::InsufficientBondedBalance)
+        ));
+
+        // Slashing Bob for 12,000 (exceeding Bob's own 10,000 bond) MUST fail (cannot touch Alice's bond)!
+        let mut p2_over_slash = empty_proposal(2, 0);
+        p2_over_slash.slash_actions = &[(AccountId(1), 12_000)];
+        assert!(matches!(
+            engine.preview_candidate_header(&p2_over_slash),
+            Err(CommitGateError::InsufficientBondedBalance)
+        ));
+
+        // Slashing Bob for 6,000 AND Alice unbonding 8,000 of Alice's own bond succeeds cleanly,
+        // while Bob (now slashed) is blocked from unbonding Bob's remaining 4,000!
+        let alice_unbond = UnbondTx {
+            account_id: AccountId(0),
+            amount: 8_000,
+            ots_leaf: 1,
+        };
+        let alice_unbond_sig = alice
+            .sign_auth(1, &unbond_ctx, &alice_unbond.canonical_payload_digest())
+            .unwrap();
+        let alice_unbond_auth = VerifiedAuth::verify_and_mint(
+            alice_unbond,
+            unbond_ctx,
+            DomainTag::UnbondStakeAuth,
+            alice.signer_addr(),
+            &alice.public_key(),
+            1,
+            &alice_unbond_sig,
+        )
+        .unwrap();
+        let alice_unbond_slice = [alice_unbond_auth];
+        let mut p2 = empty_proposal(2, 0);
+        p2.slash_actions = &[(AccountId(1), 6_000)];
+        p2.unbond_txs = &alice_unbond_slice;
+        let cand2 = engine.preview_candidate_header(&p2).unwrap();
+        p2.proposed_header_hash = cand2.compute_header_hash();
+        p2.claimed_header_bytes = Some(cand2.to_canonical_bytes());
+        let qc2 = sign_qc(1, 0, 2, 0, p2.proposed_header_hash, comm_root, &signers, &pubkeys, 1);
+        let st2 = engine.stage_wave(&p2, &qc2).unwrap();
+        let n2 = st2.commit_nonce();
+        engine.finalize_staged_infallible(st2, n2);
+        assert_eq!(engine.bonded_balance_of(AccountId(0)), 12_000);
+        assert_eq!(engine.bonded_balance_of(AccountId(1)), 4_000);
+        assert_eq!(engine.header().supply().total_bonded, 16_000);
+
+        // Slashed Bob trying to unbond remaining 4,000 MUST fail with SlashedValidatorUnbond!
+        let bob_unbond = UnbondTx {
+            account_id: AccountId(1),
+            amount: 4_000,
+            ots_leaf: 1,
+        };
+        let bob_unbond_sig = bob
+            .sign_auth(1, &unbond_ctx, &bob_unbond.canonical_payload_digest())
+            .unwrap();
+        let bob_unbond_auth = VerifiedAuth::verify_and_mint(
+            bob_unbond,
+            unbond_ctx,
+            DomainTag::UnbondStakeAuth,
+            bob.signer_addr(),
+            &bob.public_key(),
+            1,
+            &bob_unbond_sig,
+        )
+        .unwrap();
+        let bob_unbond_slice = [bob_unbond_auth];
+        let mut p3_slashed = empty_proposal(3, 0);
+        p3_slashed.unbond_txs = &bob_unbond_slice;
+        assert!(matches!(
+            engine.preview_candidate_header(&p3_slashed),
+            Err(CommitGateError::SlashedValidatorUnbond)
+        ));
     }
 
     #[test]

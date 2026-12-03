@@ -663,19 +663,19 @@ mod tests {
                     QuorumVoteInput {
                         validator_id: 0,
                         signature: signers[0]
-                            .sign_qc_vote(0, &ctx, 5, 0, &transcript, &comm_root)
+                            .sign_qc_vote(0, &ctx, 0, 5, 0, &transcript, &comm_root)
                             .unwrap(),
                     },
                     QuorumVoteInput {
                         validator_id: 1,
                         signature: signers[1]
-                            .sign_qc_vote(0, &ctx, 5, 0, &transcript, &comm_root)
+                            .sign_qc_vote(0, &ctx, 1, 5, 0, &transcript, &comm_root)
                             .unwrap(),
                     },
                     QuorumVoteInput {
                         validator_id: 2,
                         signature: signers[2]
-                            .sign_qc_vote(0, &ctx, 5, 0, &transcript, &comm_root)
+                            .sign_qc_vote(0, &ctx, 2, 5, 0, &transcript, &comm_root)
                             .unwrap(),
                     },
                 ];
@@ -722,19 +722,19 @@ mod tests {
                     QuorumVoteInput {
                         validator_id: 0,
                         signature: signers[0]
-                            .sign_qc_vote(1, &ctx, 5, 0, &transcript, &comm_root)
+                            .sign_qc_vote(1, &ctx, 0, 5, 0, &transcript, &comm_root)
                             .unwrap(),
                     },
                     QuorumVoteInput {
                         validator_id: 1,
                         signature: signers[1]
-                            .sign_qc_vote(1, &ctx, 5, 0, &transcript, &comm_root)
+                            .sign_qc_vote(1, &ctx, 1, 5, 0, &transcript, &comm_root)
                             .unwrap(),
                     },
                     QuorumVoteInput {
                         validator_id: 2,
                         signature: signers[2]
-                            .sign_qc_vote(1, &ctx, 5, 0, &transcript, &comm_root)
+                            .sign_qc_vote(1, &ctx, 2, 5, 0, &transcript, &comm_root)
                             .unwrap(),
                     },
                 ];

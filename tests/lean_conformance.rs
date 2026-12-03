@@ -705,19 +705,19 @@ fn verify_supply_and_turnstile_vectors(vectors: &[JsonVal]) -> usize {
                 proof_tokens::QuorumVoteInput {
                     validator_id: 0,
                     signature: signers[0]
-                        .sign_qc_vote(0, &ctx, 42, 0, &transcript, &comm_root)
+                        .sign_qc_vote(0, &ctx, 0, 42, 0, &transcript, &comm_root)
                         .expect("vote 0"),
                 },
                 proof_tokens::QuorumVoteInput {
                     validator_id: 1,
                     signature: signers[1]
-                        .sign_qc_vote(0, &ctx, 42, 0, &transcript, &comm_root)
+                        .sign_qc_vote(0, &ctx, 1, 42, 0, &transcript, &comm_root)
                         .expect("vote 1"),
                 },
                 proof_tokens::QuorumVoteInput {
                     validator_id: 2,
                     signature: signers[2]
-                        .sign_qc_vote(0, &ctx, 42, 0, &transcript, &comm_root)
+                        .sign_qc_vote(0, &ctx, 2, 42, 0, &transcript, &comm_root)
                         .expect("vote 2"),
                 },
             ];
@@ -767,19 +767,19 @@ fn verify_supply_and_turnstile_vectors(vectors: &[JsonVal]) -> usize {
                 proof_tokens::QuorumVoteInput {
                     validator_id: 0,
                     signature: signers[0]
-                        .sign_qc_vote(1, &ctx, 42, 0, &transcript, &comm_root)
+                        .sign_qc_vote(1, &ctx, 0, 42, 0, &transcript, &comm_root)
                         .expect("vote 0"),
                 },
                 proof_tokens::QuorumVoteInput {
                     validator_id: 1,
                     signature: signers[1]
-                        .sign_qc_vote(1, &ctx, 42, 0, &transcript, &comm_root)
+                        .sign_qc_vote(1, &ctx, 1, 42, 0, &transcript, &comm_root)
                         .expect("vote 1"),
                 },
                 proof_tokens::QuorumVoteInput {
                     validator_id: 2,
                     signature: signers[2]
-                        .sign_qc_vote(1, &ctx, 42, 0, &transcript, &comm_root)
+                        .sign_qc_vote(1, &ctx, 2, 42, 0, &transcript, &comm_root)
                         .expect("vote 2"),
                 },
             ];

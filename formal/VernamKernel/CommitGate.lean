@@ -1719,4 +1719,103 @@ theorem wiped_turnstile_boot_rejected (r : DurableBootRecord)
     exact beq_false_of_ne (by omega)
   simp [hneq]
 
+-- ============================================================================
+-- 6. Canonical Claimed-Header Binding & f = 0 Anti-Freeze Gate (`CRITICAL-01`)
+-- ============================================================================
+
+/-- Claimed canonical post-state header fields checked before permitting safety freeze
+    (`CRITICAL-01`, mirroring `parse_claimed_header_binding` in `commit_gate.rs`). -/
+structure ClaimedHeaderCheck where
+  headerHash : Nat
+  chainId : Nat
+  height : Nat
+  view : Nat
+  prevHeaderHash : Nat
+  txRoot : Nat
+  deriving Repr, DecidableEq
+
+/-- Exact outcome of the Ring 2 wave staging freeze gate (`CRITICAL-01`). -/
+inductive StageFreezeDecision where
+  | accepted
+  | rejectUnbound
+  | rejectStaleHeight
+  | rejectStaleView
+  | freezeByzantineQuorum (evidenceDigest : Nat)
+  deriving Repr, DecidableEq
+
+/-- Pre-freeze canonical header binding predicate mirroring `commit_gate.rs::stage_wave_inner`:
+    returns `true` ONLY when `claimed` hashes to `qc.digest` AND commits to `(st.chainId,
+    st.height + 1, proposalView, currentHeaderHash, proposalOpsRoot)`. -/
+def claimedHeaderCanonicallyBound (st : KernelStateHeader) (currentHeaderHash : Nat)
+    (qc : VerifiedQuorumCert) (proposalView proposalOpsRoot : Nat)
+    (claimed : Option ClaimedHeaderCheck) : Bool :=
+  match claimed with
+  | none => false
+  | some ch =>
+    (ch.headerHash == qc.digest) &&
+    (ch.chainId == st.chainId) &&
+    (ch.height == st.height + 1) &&
+    (ch.view == proposalView) &&
+    (ch.prevHeaderHash == currentHeaderHash) &&
+    (ch.txRoot == proposalOpsRoot)
+
+/-- Exact Rust decision model for `stage_wave_inner` (`CRITICAL-01`):
+    1. Context/QC mismatch -> `rejectUnbound` (never freezes).
+    2. `proposalHeight ≠ st.height + 1` -> `rejectStaleHeight` (never freezes).
+    3. `st.lockState.hasLock = true ∧ proposalView < st.lockState.lockedView` ->
+       `rejectStaleView` (never freezes).
+    4. Execution succeeds -> `accepted`.
+    5. Execution fails -> ONLY freezes when `claimedHeaderCanonicallyBound = true`;
+       otherwise returns non-freezing `rejectUnbound`. -/
+def evaluateStageWaveFreezeGate (st : KernelStateHeader) (currentHeaderHash : Nat)
+    (qc : VerifiedQuorumCert) (proposalHeight proposalView proposedHash proposalOpsRoot : Nat)
+    (claimed : Option ClaimedHeaderCheck) (executionValid : Bool) : StageFreezeDecision :=
+  if !qcMatchesHeader st qc proposedHash then
+    .rejectUnbound
+  else if proposalHeight ≠ st.height + 1 then
+    .rejectStaleHeight
+  else if st.lockState.hasLock = true ∧ proposalView < st.lockState.lockedView then
+    .rejectStaleView
+  else if executionValid then
+    .accepted
+  else if claimedHeaderCanonicallyBound st currentHeaderHash qc proposalView proposalOpsRoot claimed then
+    .freezeByzantineQuorum qc.digest
+  else
+    .rejectUnbound
+
+/-- Theorem (`unauthenticated_or_stale_proposal_never_freezes`, `CRITICAL-01` formal closure):
+    An unprivileged peer (`f = 0`) can NEVER trip `StageFreezeDecision.freezeByzantineQuorum`:
+    (1) Stale or out-of-order height (`proposalHeight ≠ st.height + 1`) NEVER freezes.
+    (2) Delayed lower-view Finality QC (`st.lockState.hasLock = true ∧ proposalView < st.lockState.lockedView`)
+        NEVER freezes.
+    (3) Missing claimed header, unbound digest, substituted proposal (`ch.txRoot ≠ proposalOpsRoot`),
+        or mismatched parent hash (`ch.prevHeaderHash ≠ currentHeaderHash`) NEVER freezes. -/
+theorem unauthenticated_or_stale_proposal_never_freezes
+    (st : KernelStateHeader) (currentHeaderHash : Nat) (qc : VerifiedQuorumCert)
+    (proposalHeight proposalView proposedHash proposalOpsRoot : Nat)
+    (claimed : Option ClaimedHeaderCheck) (executionValid : Bool)
+    (hbad :
+      proposalHeight ≠ st.height + 1 ∨
+      (st.lockState.hasLock = true ∧ proposalView < st.lockState.lockedView) ∨
+      claimedHeaderCanonicallyBound st currentHeaderHash qc proposalView proposalOpsRoot claimed = false) :
+    ∀ ev, evaluateStageWaveFreezeGate st currentHeaderHash qc proposalHeight proposalView
+      proposedHash proposalOpsRoot claimed executionValid ≠ .freezeByzantineQuorum ev := by
+  intro ev
+  unfold evaluateStageWaveFreezeGate
+  split
+  · intro h; cases h
+  · split
+    · intro h; cases h
+    · rename_i _ hHeightEq
+      have hh : proposalHeight = st.height + 1 := Classical.byContradiction hHeightEq
+      split
+      · intro h; cases h
+      · rename_i hNotStaleView
+        split
+        · intro h; cases h
+        · rcases hbad with hne | hview | hunbound
+          · exact False.elim (hne hh)
+          · exact False.elim (hNotStaleView hview)
+          · simp [hunbound]
+
 end VernamKernel.CommitGate

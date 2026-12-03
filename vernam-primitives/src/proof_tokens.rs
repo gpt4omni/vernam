@@ -446,17 +446,20 @@ impl PqSignerKey {
         self.sign_digest(leaf_index, &msg)
     }
 
-    /// Sign a BFT quorum vote for [`VerifiedQuorumCert::verify_and_mint`].
+    /// Sign a BFT quorum vote for [`VerifiedQuorumCert::verify_and_mint`], binding
+    /// `validator_id` directly into the vote digest (`MEDIUM-01`).
+    #[allow(clippy::too_many_arguments)]
     pub fn sign_qc_vote(
         &self,
         leaf_index: u64,
         ctx: &ReplayContext,
+        validator_id: u64,
         height: u64,
         view: u64,
         digest: &[u8; 32],
         committee_root: &[u8; 32],
     ) -> Result<PqSignature, ProofTokenError> {
-        let msg = compute_qc_vote_digest(ctx, height, view, digest, committee_root);
+        let msg = compute_qc_vote_digest(ctx, validator_id, height, view, digest, committee_root);
         self.sign_digest(leaf_index, &msg)
     }
 
@@ -710,7 +713,7 @@ pub fn build_committee_merkle_proof(
 ) -> Result<CommitteeMerkleProof, ProofTokenError> {
     validate_canonical_committee(committee_pubkeys)?;
     let n = committee_pubkeys.len();
-    let vid = validator_id as usize;
+    let vid = usize::try_from(validator_id).map_err(|_| ProofTokenError::InvalidValidatorId)?;
     if n > MAX_COMMITTEE_MERKLE || vid >= n {
         return Err(ProofTokenError::InvalidValidatorId);
     }
@@ -764,7 +767,7 @@ pub fn verify_committee_merkle_proof(
     if committee_size == 0 || committee_size > MAX_COMMITTEE_MERKLE {
         return Err(ProofTokenError::CommitteeNotCanonical);
     }
-    let vid = validator_id as usize;
+    let vid = usize::try_from(validator_id).map_err(|_| ProofTokenError::InvalidValidatorId)?;
     if vid >= committee_size || proof.depth > MAX_COMMITTEE_MERKLE_DEPTH {
         return Err(ProofTokenError::InvalidValidatorId);
     }
@@ -835,18 +838,20 @@ pub fn compute_auth_batch_digest(
     h.finalize()
 }
 
-/// Compute the canonical SHA3-256 BFT vote message digest signed by each committee validator
-/// (`CRIT-04`).
+/// Compute the canonical SHA3-256 BFT vote message digest signed by each committee validator,
+/// binding `validator_id` explicitly into the digest (`CRIT-04`, `MEDIUM-01`).
 pub fn compute_qc_vote_digest(
     ctx: &ReplayContext,
+    validator_id: u64,
     height: u64,
     view: u64,
     digest: &[u8; 32],
     committee_root: &[u8; 32],
 ) -> [u8; 32] {
     let mut h = Sha3_256::new();
-    h.update(b"VRNM-PQ-QC-VOTE-MSG-V1");
+    h.update(b"VRNM-PQ-QC-VOTE-MSG-V2");
     h.update(&ctx.to_canonical_bytes());
+    h.update(&validator_id.to_le_bytes());
     h.update(&height.to_le_bytes());
     h.update(&view.to_le_bytes());
     h.update(digest);
@@ -1089,10 +1094,10 @@ impl<P: QcPhase> VerifiedQuorumCert<P> {
             return Err(ProofTokenError::QuorumNotMet);
         }
 
-        let vote_msg = compute_qc_vote_digest(&context, height, view, &digest, &committee_root);
         let mut i = 0usize;
         while i < votes.len() {
-            let vid = votes[i].validator_id as usize;
+            let vid = usize::try_from(votes[i].validator_id)
+                .map_err(|_| ProofTokenError::InvalidValidatorId)?;
             if vid >= committee_pubkeys.len() {
                 return Err(ProofTokenError::InvalidValidatorId);
             }
@@ -1103,6 +1108,14 @@ impl<P: QcPhase> VerifiedQuorumCert<P> {
                 }
                 j += 1;
             }
+            let vote_msg = compute_qc_vote_digest(
+                &context,
+                votes[i].validator_id,
+                height,
+                view,
+                &digest,
+                &committee_root,
+            );
             verify_pq_signature(&committee_pubkeys[vid], &vote_msg, &votes[i].signature)?;
             i += 1;
         }
@@ -1156,7 +1169,11 @@ impl<P: QcPhase> VerifiedQuorumCert<P> {
 }
 
 /// Sealed fresh-nonce `BootStatusAck` asymmetrically signed by an active committee validator
-/// (`CRIT-R2-04`, `CRIT-04`, `HIGH-05`).
+/// (`CRIT-R2-04`, `CRIT-04`, `HIGH-05`, `HIGH-01`).
+///
+/// May optionally carry a verified [`VerifiedQuorumCert<PhaseHeaderFinality>`] cryptographically
+/// proving that `peer_tip_height > 0` with `peer_tip_qc_hash` was genuinely finalized by the
+/// active committee (`HIGH-01`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BootStatusAck {
     validator_id: u64,
@@ -1165,9 +1182,30 @@ pub struct BootStatusAck {
     peer_tip_height: u64,
     peer_tip_qc_hash: [u8; 32],
     committee_root: [u8; 32],
+    tip_qc: Option<VerifiedQuorumCert<PhaseHeaderFinality>>,
 }
 
 impl BootStatusAck {
+    fn validate_tip_qc(
+        context: &ReplayContext,
+        peer_tip_height: u64,
+        peer_tip_qc_hash: &[u8; 32],
+        committee_root: &[u8; 32],
+        tip_qc: &VerifiedQuorumCert<PhaseHeaderFinality>,
+    ) -> Result<(), ProofTokenError> {
+        let qc_ctx = tip_qc.context();
+        if peer_tip_height == 0
+            || tip_qc.height() != peer_tip_height
+            || !ct_eq_32(&tip_qc.digest(), peer_tip_qc_hash)
+            || qc_ctx.chain_id != context.chain_id
+            || qc_ctx.shard_id != context.shard_id
+            || !ct_eq_32(&tip_qc.committee_root(), committee_root)
+        {
+            return Err(ProofTokenError::BootAckMismatch);
+        }
+        Ok(())
+    }
+
     /// Verify an active-committee validator's fresh-nonce `BootStatusAck` against canonical
     /// sorted `committee_pubkeys` and its asymmetric [`PqSignature`] (`CRIT-04`).
     #[allow(clippy::too_many_arguments)]
@@ -1185,7 +1223,7 @@ impl BootStatusAck {
             return Err(ProofTokenError::InvalidDomain);
         }
         validate_canonical_committee(committee_pubkeys)?;
-        let vid = validator_id as usize;
+        let vid = usize::try_from(validator_id).map_err(|_| ProofTokenError::InvalidValidatorId)?;
         if vid >= committee_pubkeys.len() {
             return Err(ProofTokenError::InvalidValidatorId);
         }
@@ -1209,7 +1247,53 @@ impl BootStatusAck {
             peer_tip_height,
             peer_tip_qc_hash,
             committee_root,
+            tip_qc: None,
         })
+    }
+
+    /// Verify an active-committee validator's fresh-nonce `BootStatusAck` AND attach a
+    /// [`VerifiedQuorumCert<PhaseHeaderFinality>`] proving `(peer_tip_height, peer_tip_qc_hash)`
+    /// (`HIGH-01`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_and_mint_with_tip_qc(
+        validator_id: u64,
+        context: ReplayContext,
+        boot_nonce: [u8; 32],
+        peer_tip_height: u64,
+        peer_tip_qc_hash: [u8; 32],
+        committee_root: [u8; 32],
+        committee_pubkeys: &[[u8; 32]],
+        signature: &PqSignature,
+        tip_qc: VerifiedQuorumCert<PhaseHeaderFinality>,
+    ) -> Result<Self, ProofTokenError> {
+        let ack = Self::verify_and_mint(
+            validator_id,
+            context,
+            boot_nonce,
+            peer_tip_height,
+            peer_tip_qc_hash,
+            committee_root,
+            committee_pubkeys,
+            signature,
+        )?;
+        ack.with_verified_tip_qc(tip_qc)
+    }
+
+    /// Attach a [`VerifiedQuorumCert<PhaseHeaderFinality>`] proving this ack's claimed
+    /// `(peer_tip_height, peer_tip_qc_hash)` (`HIGH-01`).
+    pub fn with_verified_tip_qc(
+        mut self,
+        tip_qc: VerifiedQuorumCert<PhaseHeaderFinality>,
+    ) -> Result<Self, ProofTokenError> {
+        Self::validate_tip_qc(
+            &self.context,
+            self.peer_tip_height,
+            &self.peer_tip_qc_hash,
+            &self.committee_root,
+            &tip_qc,
+        )?;
+        self.tip_qc = Some(tip_qc);
+        Ok(self)
     }
 
     /// Verify an active-committee validator's fresh-nonce `BootStatusAck` using a compact
@@ -1254,6 +1338,7 @@ impl BootStatusAck {
             peer_tip_height,
             peer_tip_qc_hash,
             committee_root,
+            tip_qc: None,
         })
     }
 
@@ -1286,6 +1371,11 @@ impl BootStatusAck {
     pub const fn committee_root(&self) -> [u8; 32] {
         self.committee_root
     }
+
+    #[inline(always)]
+    pub const fn tip_qc(&self) -> Option<VerifiedQuorumCert<PhaseHeaderFinality>> {
+        self.tip_qc
+    }
 }
 
 /// Boot catch-up quorum requirement (`CRIT-R2-04`).
@@ -1300,7 +1390,7 @@ pub enum BootQuorumMode {
 }
 
 /// Verified peer tip `(peer_tip_height, peer_tip_qc_hash)` returned by [`verify_boot_ack_quorum`]
-/// (`HIGH-05`).
+/// (`HIGH-05`, `HIGH-01`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VerifiedBootTip {
     pub peer_tip_height: u64,
@@ -1309,7 +1399,17 @@ pub struct VerifiedBootTip {
 
 /// Verify a set of sealed [`BootStatusAck`] tokens against `(params, expected_chain_id,
 /// expected_shard_id, expected_boot_nonce, expected_committee_root)`, enforcing strict
-/// cross-shard isolation and consistent `peer_tip_qc_hash` at equal heights (`HIGH-05`).
+/// cross-shard isolation, 32-bit safe `validator_id` bounds (`MEDIUM-01`), and `f`-Byzantine
+/// tip-poisoning immunity (`HIGH-01`):
+///
+/// A claimed `(peer_tip_height, peer_tip_qc_hash)` is trusted ONLY if EITHER:
+/// 1. `peer_tip_height > 0` and backed by a verified [`VerifiedQuorumCert<PhaseHeaderFinality>`]
+///    matching `(params, expected_chain_id, expected_shard_id, expected_committee_root)`, OR
+/// 2. At least `f + 1` distinct valid committee validators in `acks` attest the exact same
+///    `(peer_tip_height, peer_tip_qc_hash)` (guaranteeing >= 1 honest validator).
+///
+/// Consequently, up to `f` Byzantine validators can NEVER poison `peer_tip_height` (e.g. via
+/// unproven `u64::MAX`) and can NEVER DoS an honest quorum with a fabricated equal-height hash.
 pub fn verify_boot_ack_quorum(
     acks: &[BootStatusAck],
     params: BftParams,
@@ -1332,13 +1432,13 @@ pub fn verify_boot_ack_quorum(
         return Err(ProofTokenError::QuorumNotMet);
     }
 
-    let mut max_tip = 0u64;
-    let mut max_tip_qc_hash = [0u8; 32];
-    let mut have_tip = false;
+    // Pass 1: Strict context, committee range (32-bit safe), and signer distinctness checks.
     let mut i = 0usize;
     while i < acks.len() {
         let ack = &acks[i];
-        if (ack.validator_id as usize) >= params.committee_size {
+        let vid =
+            usize::try_from(ack.validator_id).map_err(|_| ProofTokenError::InvalidValidatorId)?;
+        if vid >= params.committee_size {
             return Err(ProofTokenError::InvalidValidatorId);
         }
         if ack.context.chain_id != expected_chain_id
@@ -1354,21 +1454,69 @@ pub fn verify_boot_ack_quorum(
             if acks[j].validator_id == ack.validator_id {
                 return Err(ProofTokenError::DuplicateSigner);
             }
-            // Enforce consistent peer_tip_qc_hash across all acks reporting the same height.
-            if acks[j].peer_tip_height == ack.peer_tip_height
-                && !ct_eq_32(&acks[j].peer_tip_qc_hash, &ack.peer_tip_qc_hash)
-            {
-                return Err(ProofTokenError::BootAckMismatch);
-            }
             j += 1;
-        }
-        if !have_tip || ack.peer_tip_height > max_tip {
-            max_tip = ack.peer_tip_height;
-            max_tip_qc_hash = ack.peer_tip_qc_hash;
-            have_tip = true;
         }
         i += 1;
     }
+
+    // Pass 2: Evaluate ONLY trusted tips (QC-verified OR >= f + 1 agreeing distinct validators).
+    let honest_quorum = params.max_faults + 1;
+    let mut max_tip = 0u64;
+    let mut max_tip_qc_hash = [0u8; 32];
+    let mut have_trusted_tip = false;
+
+    let mut i = 0usize;
+    while i < acks.len() {
+        let ack = &acks[i];
+        let qc_verified = match ack.tip_qc {
+            Some(qc) => {
+                let qc_ctx = qc.context();
+                ack.peer_tip_height > 0
+                    && qc.bft_params() == params
+                    && qc_ctx.chain_id == expected_chain_id
+                    && qc_ctx.shard_id == expected_shard_id
+                    && ct_eq_32(&qc.committee_root(), expected_committee_root)
+                    && qc.height() == ack.peer_tip_height
+                    && ct_eq_32(&qc.digest(), &ack.peer_tip_qc_hash)
+            }
+            None => false,
+        };
+
+        let is_trusted = if qc_verified {
+            true
+        } else {
+            let mut supporters = 0usize;
+            let mut k = 0usize;
+            while k < acks.len() {
+                if acks[k].peer_tip_height == ack.peer_tip_height
+                    && ct_eq_32(&acks[k].peer_tip_qc_hash, &ack.peer_tip_qc_hash)
+                {
+                    supporters += 1;
+                }
+                k += 1;
+            }
+            supporters >= honest_quorum
+        };
+
+        if is_trusted {
+            if !have_trusted_tip || ack.peer_tip_height > max_tip {
+                max_tip = ack.peer_tip_height;
+                max_tip_qc_hash = ack.peer_tip_qc_hash;
+                have_trusted_tip = true;
+            } else if ack.peer_tip_height == max_tip
+                && !ct_eq_32(&ack.peer_tip_qc_hash, &max_tip_qc_hash)
+            {
+                // Two distinct trusted tips at the exact same height prove >= f + 1 equivocation!
+                return Err(ProofTokenError::BootAckMismatch);
+            }
+        }
+        i += 1;
+    }
+
+    if !have_trusted_tip {
+        return Err(ProofTokenError::BootAckMismatch);
+    }
+
     Ok(VerifiedBootTip {
         peer_tip_height: max_tip,
         peer_tip_qc_hash: max_tip_qc_hash,
@@ -1417,19 +1565,19 @@ mod tests {
             QuorumVoteInput {
                 validator_id: 0,
                 signature: signers[0]
-                    .sign_qc_vote(0, &ctx, 1, 0, &digest, &comm_root)
+                    .sign_qc_vote(0, &ctx, 0, 1, 0, &digest, &comm_root)
                     .unwrap(),
             },
             QuorumVoteInput {
                 validator_id: 1,
                 signature: signers[1]
-                    .sign_qc_vote(0, &ctx, 1, 0, &digest, &comm_root)
+                    .sign_qc_vote(0, &ctx, 1, 1, 0, &digest, &comm_root)
                     .unwrap(),
             },
             QuorumVoteInput {
                 validator_id: 2,
                 signature: signers[2]
-                    .sign_qc_vote(0, &ctx, 1, 0, &digest, &comm_root)
+                    .sign_qc_vote(0, &ctx, 2, 1, 0, &digest, &comm_root)
                     .unwrap(),
             },
         ];
@@ -1488,19 +1636,19 @@ mod tests {
             QuorumVoteInput {
                 validator_id: 0,
                 signature: att_signers[0]
-                    .sign_qc_vote(0, &ctx, 1, 0, &digest, &comm_root)
+                    .sign_qc_vote(0, &ctx, 0, 1, 0, &digest, &comm_root)
                     .unwrap(),
             },
             QuorumVoteInput {
                 validator_id: 1,
                 signature: att_signers[1]
-                    .sign_qc_vote(0, &ctx, 1, 0, &digest, &comm_root)
+                    .sign_qc_vote(0, &ctx, 1, 1, 0, &digest, &comm_root)
                     .unwrap(),
             },
             QuorumVoteInput {
                 validator_id: 2,
                 signature: att_signers[2]
-                    .sign_qc_vote(0, &ctx, 1, 0, &digest, &comm_root)
+                    .sign_qc_vote(0, &ctx, 2, 1, 0, &digest, &comm_root)
                     .unwrap(),
             },
         ];
@@ -1527,18 +1675,48 @@ mod tests {
             Err(ProofTokenError::DuplicateSigner)
         );
 
-        // BootStatusAck >= f+1 (2 of 4) & >= 2f+1 (3 of 4) + HIGH-05 shard & tip_qc_hash binding!
+        // BootStatusAck >= f+1 (2 of 4) & >= 2f+1 (3 of 4) + HIGH-05 shard & tip_qc_hash binding
+        // + HIGH-01 QC-backed / >= f+1 tip verification!
         let boot_ctx = ReplayContext::new(1, 0, 0, 0, DomainTag::BootStatusAck);
         let nonce = [0x77u8; 32];
         let hash_10 = [0x10u8; 32];
         let hash_12 = [0x12u8; 32];
         let hash_12_conflict = [0x99u8; 32];
 
+        let mk_tip_qc = |leaf: u64, h: u64, dig: [u8; 32]| {
+            let v = [
+                QuorumVoteInput {
+                    validator_id: 0,
+                    signature: signers[0]
+                        .sign_qc_vote(leaf, &ctx, 0, h, 0, &dig, &comm_root)
+                        .unwrap(),
+                },
+                QuorumVoteInput {
+                    validator_id: 1,
+                    signature: signers[1]
+                        .sign_qc_vote(leaf, &ctx, 1, h, 0, &dig, &comm_root)
+                        .unwrap(),
+                },
+                QuorumVoteInput {
+                    validator_id: 2,
+                    signature: signers[2]
+                        .sign_qc_vote(leaf, &ctx, 2, h, 0, &dig, &comm_root)
+                        .unwrap(),
+                },
+            ];
+            VerifiedQuorumCert::<PhaseHeaderFinality>::verify_and_mint(
+                ctx, h, 0, dig, comm_root, params, &pubkeys, &v,
+            )
+            .unwrap()
+        };
+        let qc_10 = mk_tip_qc(3, 10, hash_10);
+        let qc_12 = mk_tip_qc(4, 12, hash_12);
+
         let sig_a0 = signers[0]
             .sign_boot_ack(1, &boot_ctx, 0, &nonce, 10, &hash_10, &comm_root)
             .unwrap();
-        let a0 = BootStatusAck::verify_and_mint(
-            0, boot_ctx, nonce, 10, hash_10, comm_root, &pubkeys, &sig_a0,
+        let a0 = BootStatusAck::verify_and_mint_with_tip_qc(
+            0, boot_ctx, nonce, 10, hash_10, comm_root, &pubkeys, &sig_a0, qc_10,
         )
         .unwrap();
 
@@ -1558,6 +1736,8 @@ mod tests {
             &proof1,
             &sig_a1,
         )
+        .unwrap()
+        .with_verified_tip_qc(qc_12)
         .unwrap();
 
         let sig_a2 = signers[2]
@@ -1568,6 +1748,7 @@ mod tests {
         )
         .unwrap();
 
+        // QC-backed tip (12, hash_12) wins cleanly over lower QC-backed tip (10, hash_10).
         assert_eq!(
             verify_boot_ack_quorum(
                 &[a0, a1],
@@ -1596,7 +1777,11 @@ mod tests {
             ),
             Err(ProofTokenError::BootAckMismatch)
         );
-        // HIGH-05: Conflicting peer_tip_qc_hash at equal height 12 MUST fail BootAckMismatch!
+        // HIGH-01: Unproven conflicting acks without a QC or >= f+1 agreement MUST fail!
+        let a1_unproven = BootStatusAck::verify_and_mint(
+            1, boot_ctx, nonce, 12, hash_12, comm_root, &pubkeys, &sig_a1,
+        )
+        .unwrap();
         let sig_a2_conflict = signers[2]
             .sign_boot_ack(2, &boot_ctx, 2, &nonce, 12, &hash_12_conflict, &comm_root)
             .unwrap();
@@ -1613,7 +1798,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             verify_boot_ack_quorum(
-                &[a1, a2_conflict],
+                &[a1_unproven, a2_conflict],
                 params,
                 BootQuorumMode::ActiveCommitteeCatchUp,
                 1,
@@ -1622,6 +1807,70 @@ mod tests {
                 &comm_root
             ),
             Err(ProofTokenError::BootAckMismatch)
+        );
+        // HIGH-01: A single (f = 1) Byzantine ack claiming a conflicting hash at height 12
+        // CANNOT DoS a QC-backed honest ack a1!
+        assert_eq!(
+            verify_boot_ack_quorum(
+                &[a1, a2_conflict],
+                params,
+                BootQuorumMode::ActiveCommitteeCatchUp,
+                1,
+                0,
+                &nonce,
+                &comm_root
+            ),
+            Ok(VerifiedBootTip {
+                peer_tip_height: 12,
+                peer_tip_qc_hash: hash_12,
+            })
+        );
+        // HIGH-01: A single (f = 1) Byzantine ack claiming unproven peer_tip_height = u64::MAX
+        // CANNOT poison the verified tip!
+        let sig_byz_max = signers[3]
+            .sign_boot_ack(1, &boot_ctx, 3, &nonce, u64::MAX, &[0xFFu8; 32], &comm_root)
+            .unwrap();
+        let a3_byz_max = BootStatusAck::verify_and_mint(
+            3,
+            boot_ctx,
+            nonce,
+            u64::MAX,
+            [0xFFu8; 32],
+            comm_root,
+            &pubkeys,
+            &sig_byz_max,
+        )
+        .unwrap();
+        assert_eq!(
+            verify_boot_ack_quorum(
+                &[a0, a3_byz_max],
+                params,
+                BootQuorumMode::ActiveCommitteeCatchUp,
+                1,
+                0,
+                &nonce,
+                &comm_root
+            ),
+            Ok(VerifiedBootTip {
+                peer_tip_height: 10,
+                peer_tip_qc_hash: hash_10,
+            })
+        );
+        // Also when >= f+1 honest validators agree on (12, hash_12) without QC + 1 Byzantine u64::MAX:
+        assert_eq!(
+            verify_boot_ack_quorum(
+                &[a1_unproven, a2, a3_byz_max],
+                params,
+                BootQuorumMode::CoordinatedTotalRestart,
+                1,
+                0,
+                &nonce,
+                &comm_root
+            ),
+            Ok(VerifiedBootTip {
+                peer_tip_height: 12,
+                peer_tip_qc_hash: hash_12,
+            })
         );
 
         assert_eq!(
@@ -1651,6 +1900,85 @@ mod tests {
                 peer_tip_qc_hash: hash_12,
             })
         );
+    }
+
+    #[test]
+    fn test_medium01_validator_id_bounds_and_digest_binding() {
+        let params = compute_bft_params(4).unwrap();
+        let (signers, pubkeys, comm_root) =
+            make_sorted_committee([[1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32]]);
+        let ctx = ReplayContext::new(1, 0, 0, 0, DomainTag::BftHeaderFinality);
+        let digest = [0xABu8; 32];
+
+        // Digest MUST bind validator_id directly!
+        let d0 = compute_qc_vote_digest(&ctx, 0, 1, 0, &digest, &comm_root);
+        let d_hi = compute_qc_vote_digest(&ctx, 1u64 << 32, 1, 0, &digest, &comm_root);
+        let d1 = compute_qc_vote_digest(&ctx, 1, 1, 0, &digest, &comm_root);
+        assert_ne!(d0, d_hi);
+        assert_ne!(d0, d1);
+
+        // Forgery attempt with validator_id = 1u64 << 32 (and 2u64 << 32) using validator 0's sig
+        // MUST be strictly rejected with InvalidValidatorId!
+        let sig0 = signers[0]
+            .sign_qc_vote(0, &ctx, 0, 1, 0, &digest, &comm_root)
+            .unwrap();
+        let forged_votes = [
+            QuorumVoteInput {
+                validator_id: 0,
+                signature: sig0.clone(),
+            },
+            QuorumVoteInput {
+                validator_id: 1u64 << 32,
+                signature: sig0.clone(),
+            },
+            QuorumVoteInput {
+                validator_id: 2u64 << 32,
+                signature: sig0.clone(),
+            },
+        ];
+        assert_eq!(
+            VerifiedQuorumCert::<PhaseHeaderFinality>::verify_and_mint(
+                ctx,
+                1,
+                0,
+                digest,
+                comm_root,
+                params,
+                &pubkeys,
+                &forged_votes,
+            ),
+            Err(ProofTokenError::InvalidValidatorId)
+        );
+        // Out-of-bounds validator_id == committee_len and u64::MAX rejected across all helpers:
+        for bad_id in [pubkeys.len() as u64, 1u64 << 32, u64::MAX] {
+            assert_eq!(
+                build_committee_merkle_proof(&pubkeys, bad_id),
+                Err(ProofTokenError::InvalidValidatorId)
+            );
+            let proof0 = build_committee_merkle_proof(&pubkeys, 0).unwrap();
+            assert_eq!(
+                verify_committee_merkle_proof(bad_id, &pubkeys[0], pubkeys.len(), &proof0, &comm_root),
+                Err(ProofTokenError::InvalidValidatorId)
+            );
+            let boot_ctx = ReplayContext::new(1, 0, 0, 0, DomainTag::BootStatusAck);
+            let nonce = [0x33u8; 32];
+            let sig_bad = signers[0]
+                .sign_boot_ack(1, &boot_ctx, bad_id, &nonce, 0, &[0u8; 32], &comm_root)
+                .unwrap();
+            assert_eq!(
+                BootStatusAck::verify_and_mint(
+                    bad_id,
+                    boot_ctx,
+                    nonce,
+                    0,
+                    [0u8; 32],
+                    comm_root,
+                    &pubkeys,
+                    &sig_bad,
+                ),
+                Err(ProofTokenError::InvalidValidatorId)
+            );
+        }
     }
 
     #[test]

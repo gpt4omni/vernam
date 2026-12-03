@@ -10,9 +10,10 @@ use std::fs;
 use std::path::PathBuf;
 
 use vernam_persist::{
-    AccountId, AuthenticatedShieldWithdraw, CreateAndFundAccount, DurableKernel,
-    EpochBarrierAction, EpochPhase, ExpressTx, NEST_OTS_WAL_FILE, OtsWalStore, PersistError,
-    SafetyFreezeState, ShieldDepositTx, ShieldWithdrawTx, WaveProposal,
+    AccountId, AuthenticatedShieldWithdraw, BondTx, CreateAndFundAccount, DurableKernel,
+    EpochBarrierAction, EpochPhase, ExpressTx, KERNEL_HEADER_BYTES, NEST_OTS_WAL_FILE,
+    OtsWalStore, PersistError, SafetyFreezeState, ShieldDepositTx, ShieldWithdrawTx, UnbondTx,
+    WaveProposal, compute_header_hash_from_bytes, compute_wave_ops_root,
 };
 use vernam_primitives::bft_sm::compute_bft_params;
 use vernam_primitives::domains::{DomainTag, ReplayContext};
@@ -77,19 +78,19 @@ fn sign_header_qc(
         QuorumVoteInput {
             validator_id: 0,
             signature: signers[0]
-                .sign_qc_vote(leaf, &ctx, height, view, &digest, &comm_root)
+                .sign_qc_vote(leaf, &ctx, 0, height, view, &digest, &comm_root)
                 .unwrap(),
         },
         QuorumVoteInput {
             validator_id: 1,
             signature: signers[1]
-                .sign_qc_vote(leaf, &ctx, height, view, &digest, &comm_root)
+                .sign_qc_vote(leaf, &ctx, 1, height, view, &digest, &comm_root)
                 .unwrap(),
         },
         QuorumVoteInput {
             validator_id: 2,
             signature: signers[2]
-                .sign_qc_vote(leaf, &ctx, height, view, &digest, &comm_root)
+                .sign_qc_vote(leaf, &ctx, 2, height, view, &digest, &comm_root)
                 .unwrap(),
         },
     ];
@@ -118,19 +119,19 @@ fn sign_withdraw_qc(
         QuorumVoteInput {
             validator_id: 0,
             signature: signers[0]
-                .sign_qc_vote(leaf, &ctx, height, view, &payload_digest, &comm_root)
+                .sign_qc_vote(leaf, &ctx, 0, height, view, &payload_digest, &comm_root)
                 .unwrap(),
         },
         QuorumVoteInput {
             validator_id: 1,
             signature: signers[1]
-                .sign_qc_vote(leaf, &ctx, height, view, &payload_digest, &comm_root)
+                .sign_qc_vote(leaf, &ctx, 1, height, view, &payload_digest, &comm_root)
                 .unwrap(),
         },
         QuorumVoteInput {
             validator_id: 2,
             signature: signers[2]
-                .sign_qc_vote(leaf, &ctx, height, view, &payload_digest, &comm_root)
+                .sign_qc_vote(leaf, &ctx, 2, height, view, &payload_digest, &comm_root)
                 .unwrap(),
         },
     ];
@@ -239,17 +240,39 @@ fn test_durable_kernel_full_lifecycle_reboot_shielded_withdraw_and_pop_replay_pr
         )];
         let open_caps = [1_000 * VERN_PER_VRNM];
         let f1_rotations = [pid];
+        let bonds = [
+            sign_auth(
+                BondTx {
+                    sender_id: AccountId(0),
+                    amount: 10 * VERN_PER_VRNM,
+                    ots_leaf: 2,
+                },
+                ReplayContext::new(1, 0, 0, 0, DomainTag::BondStakeAuth),
+                DomainTag::BondStakeAuth,
+                &alice,
+                2,
+            ),
+            sign_auth(
+                BondTx {
+                    sender_id: AccountId(1),
+                    amount: 4 * VERN_PER_VRNM,
+                    ots_leaf: 1,
+                },
+                ReplayContext::new(1, 0, 0, 0, DomainTag::BondStakeAuth),
+                DomainTag::BondStakeAuth,
+                &bob,
+                1,
+            ),
+        ];
 
         let mut p1 = WaveProposal {
             proposed_header_hash: [0u8; 32],
+            claimed_header_bytes: None,
             new_height: 1,
             new_view: 0,
-            slash_bond_amount: 0,
-            slashed_validators: &[],
-            unbond_amount: 0,
-            unbond_recipient: None,
-            bond_amount: 10 * VERN_PER_VRNM,
-            bond_sender: Some(AccountId(0)),
+            slash_actions: &[],
+            unbond_txs: &[],
+            bond_txs: &bonds,
             mint_epoch: Some((0, AccountId(0))),
             express_txs: &express,
             create_and_fund_txs: &create_charlie,
@@ -266,6 +289,7 @@ fn test_durable_kernel_full_lifecycle_reboot_shielded_withdraw_and_pop_replay_pr
         };
         let cand1 = dk.preview_candidate_header(&p1).unwrap();
         p1.proposed_header_hash = cand1.compute_header_hash();
+        p1.claimed_header_bytes = Some(cand1.to_canonical_bytes());
 
         // Record PrepareQC first to verify live LockState integration!
         let prep_ctx = ReplayContext::new(1, 0, 0, 0, DomainTag::BftVotePrepare);
@@ -274,19 +298,19 @@ fn test_durable_kernel_full_lifecycle_reboot_shielded_withdraw_and_pop_replay_pr
             QuorumVoteInput {
                 validator_id: 0,
                 signature: signers[0]
-                    .sign_qc_vote(0, &prep_ctx, 1, 0, &p1.proposed_header_hash, &comm_root)
+                    .sign_qc_vote(0, &prep_ctx, 0, 1, 0, &p1.proposed_header_hash, &comm_root)
                     .unwrap(),
             },
             QuorumVoteInput {
                 validator_id: 1,
                 signature: signers[1]
-                    .sign_qc_vote(0, &prep_ctx, 1, 0, &p1.proposed_header_hash, &comm_root)
+                    .sign_qc_vote(0, &prep_ctx, 1, 1, 0, &p1.proposed_header_hash, &comm_root)
                     .unwrap(),
             },
             QuorumVoteInput {
                 validator_id: 2,
                 signature: signers[2]
-                    .sign_qc_vote(0, &prep_ctx, 1, 0, &p1.proposed_header_hash, &comm_root)
+                    .sign_qc_vote(0, &prep_ctx, 2, 1, 0, &p1.proposed_header_hash, &comm_root)
                     .unwrap(),
             },
         ];
@@ -361,19 +385,19 @@ fn test_durable_kernel_full_lifecycle_reboot_shielded_withdraw_and_pop_replay_pr
                     QuorumVoteInput {
                         validator_id: 0,
                         signature: signers[0]
-                            .sign_qc_vote(2, &actx, 2, 1, &transcript, &comm_root)
+                            .sign_qc_vote(2, &actx, 0, 2, 1, &transcript, &comm_root)
                             .unwrap(),
                     },
                     QuorumVoteInput {
                         validator_id: 1,
                         signature: signers[1]
-                            .sign_qc_vote(2, &actx, 2, 1, &transcript, &comm_root)
+                            .sign_qc_vote(2, &actx, 1, 2, 1, &transcript, &comm_root)
                             .unwrap(),
                     },
                     QuorumVoteInput {
                         validator_id: 2,
                         signature: signers[2]
-                            .sign_qc_vote(2, &actx, 2, 1, &transcript, &comm_root)
+                            .sign_qc_vote(2, &actx, 2, 2, 1, &transcript, &comm_root)
                             .unwrap(),
                     },
                 ];
@@ -389,17 +413,28 @@ fn test_durable_kernel_full_lifecycle_reboot_shielded_withdraw_and_pop_replay_pr
             })
             .unwrap();
         let anomalies = [anomaly];
+        let alice_unbonds = [sign_auth(
+            UnbondTx {
+                account_id: AccountId(0),
+                amount: 6 * VERN_PER_VRNM,
+                ots_leaf: 3,
+            },
+            ReplayContext::new(1, 0, 0, 0, DomainTag::UnbondStakeAuth),
+            DomainTag::UnbondStakeAuth,
+            &alice,
+            3,
+        )];
 
+        // Slash Bob's 4 VRNM bond strictly from Bob's own bonded_balances[1] and unbond 6 VRNM
+        // strictly from Alice's own bonded_balances[0] (leaving Alice with 4 VRNM bonded across reboot).
         let mut p2 = WaveProposal {
             proposed_header_hash: [0u8; 32],
+            claimed_header_bytes: None,
             new_height: 2,
             new_view: 1,
-            slash_bond_amount: 4 * VERN_PER_VRNM,
-            slashed_validators: &[AccountId(2)],
-            unbond_amount: 6 * VERN_PER_VRNM,
-            unbond_recipient: Some(AccountId(0)),
-            bond_amount: 0,
-            bond_sender: None,
+            slash_actions: &[(AccountId(1), 4 * VERN_PER_VRNM)],
+            unbond_txs: &alice_unbonds,
+            bond_txs: &[],
             mint_epoch: None,
             express_txs: &[],
             create_and_fund_txs: &[],
@@ -416,6 +451,7 @@ fn test_durable_kernel_full_lifecycle_reboot_shielded_withdraw_and_pop_replay_pr
         };
         let cand2 = dk.preview_candidate_header(&p2).unwrap();
         p2.proposed_header_hash = cand2.compute_header_hash();
+        p2.claimed_header_bytes = Some(cand2.to_canonical_bytes());
         let qc2 = sign_header_qc(
             1,
             0,
@@ -431,7 +467,9 @@ fn test_durable_kernel_full_lifecycle_reboot_shielded_withdraw_and_pop_replay_pr
         assert_eq!(h2.height(), 2);
         assert_eq!(h2.epoch(), 1);
         assert_eq!(h2.epoch_phase(), EpochPhase::Active(1));
-        assert_eq!(h2.supply().total_bonded, 0);
+        assert_eq!(h2.supply().total_bonded, 4 * VERN_PER_VRNM);
+        assert_eq!(dk.bonded_balance_of(AccountId(0)), 4 * VERN_PER_VRNM);
+        assert_eq!(dk.bonded_balance_of(AccountId(1)), 0);
         assert_eq!(h2.shielded_total_locked(), 20 * VERN_PER_VRNM);
         assert_eq!(dk.draining_pool_count(), 1);
         assert_eq!(dk.lock_state().committed_height, 2);
@@ -464,6 +502,8 @@ fn test_durable_kernel_full_lifecycle_reboot_shielded_withdraw_and_pop_replay_pr
             committed_h2_draining_root
         );
         assert_eq!(dk_reboot.draining_pool_count(), 1);
+        assert_eq!(dk_reboot.bonded_balance_of(AccountId(0)), 4 * VERN_PER_VRNM);
+        assert_eq!(dk_reboot.bonded_balance_of(AccountId(1)), 0);
         assert!(dk_reboot.has_pop_nonce(&pop_nonce_wave1));
         assert!(!dk_reboot.boot_sync_gate().is_active());
 
@@ -529,14 +569,14 @@ fn test_durable_kernel_full_lifecycle_reboot_shielded_withdraw_and_pop_replay_pr
             .unwrap();
         assert!(dk_reboot.boot_sync_gate().is_active());
 
-        // Wave 3: Withdraw 12 VRNM from restored draining pool to Bob using ots_leaf = 1
-        // (Bob already spent ots_leaf = 0 on Wave 1 deposit!) + unique withdraw_nullifier.
+        // Wave 3: Withdraw 12 VRNM from restored draining pool to Bob using ots_leaf = 2
+        // (Bob spent ots_leaf = 0 on Wave 1 deposit and ots_leaf = 1 on Wave 1 bond!) + unique nullifier.
         let bob_before = dk_reboot.balance_of(AccountId(1)).unwrap();
         let wd_req = ShieldWithdrawTx {
             pool_id: pid,
             recipient_id: AccountId(1),
             amount: 12 * VERN_PER_VRNM,
-            ots_leaf: 1,
+            ots_leaf: 2,
             withdraw_nullifier: wd_nullifier,
         };
         let wd_auth = sign_auth(
@@ -544,7 +584,7 @@ fn test_durable_kernel_full_lifecycle_reboot_shielded_withdraw_and_pop_replay_pr
             ReplayContext::new(1, 0, 1, pid.0, DomainTag::ShieldWithdrawAuth),
             DomainTag::ShieldWithdrawAuth,
             &bob,
-            1,
+            2,
         );
         let wd_qc = sign_withdraw_qc(
             1,
@@ -564,14 +604,12 @@ fn test_durable_kernel_full_lifecycle_reboot_shielded_withdraw_and_pop_replay_pr
         }];
         let mut p3 = WaveProposal {
             proposed_header_hash: [0u8; 32],
+            claimed_header_bytes: None,
             new_height: 3,
             new_view: 0,
-            slash_bond_amount: 0,
-            slashed_validators: &[],
-            unbond_amount: 0,
-            unbond_recipient: None,
-            bond_amount: 0,
-            bond_sender: None,
+            slash_actions: &[],
+            unbond_txs: &[],
+            bond_txs: &[],
             mint_epoch: None,
             express_txs: &[],
             create_and_fund_txs: &[],
@@ -588,6 +626,7 @@ fn test_durable_kernel_full_lifecycle_reboot_shielded_withdraw_and_pop_replay_pr
         };
         let cand3 = dk_reboot.preview_candidate_header(&p3).unwrap();
         p3.proposed_header_hash = cand3.compute_header_hash();
+        p3.claimed_header_bytes = Some(cand3.to_canonical_bytes());
         let qc3 = sign_header_qc(
             1,
             1,
@@ -610,16 +649,14 @@ fn test_durable_kernel_full_lifecycle_reboot_shielded_withdraw_and_pop_replay_pr
         );
 
         // Replaying pop_nonce_wave1 across reboot MUST fail!
-        let p4_replay = WaveProposal {
-            proposed_header_hash: [0xDDu8; 32],
+        let mut p4_replay = WaveProposal {
+            proposed_header_hash: [0u8; 32],
+            claimed_header_bytes: None,
             new_height: 4,
             new_view: 0,
-            slash_bond_amount: 0,
-            slashed_validators: &[],
-            unbond_amount: 0,
-            unbond_recipient: None,
-            bond_amount: 0,
-            bond_sender: None,
+            slash_actions: &[],
+            unbond_txs: &[],
+            bond_txs: &[],
             mint_epoch: None,
             express_txs: &[],
             create_and_fund_txs: &[],
@@ -635,12 +672,21 @@ fn test_durable_kernel_full_lifecycle_reboot_shielded_withdraw_and_pop_replay_pr
             epoch_barrier: None,
         };
         assert!(dk_reboot.preview_candidate_header(&p4_replay).is_err());
+        let mut raw_claimed4: [u8; KERNEL_HEADER_BYTES] = dk_reboot.header().to_canonical_bytes();
+        raw_claimed4[10..18].copy_from_slice(&4u64.to_le_bytes());
+        raw_claimed4[26..34].copy_from_slice(&0u64.to_le_bytes());
+        raw_claimed4[34..42].copy_from_slice(&4u64.to_le_bytes());
+        raw_claimed4[191..223].copy_from_slice(&compute_wave_ops_root(&p4_replay));
+        raw_claimed4[319..351].copy_from_slice(&dk_reboot.header().compute_header_hash());
+        let bad_hash4 = compute_header_hash_from_bytes(&raw_claimed4);
+        p4_replay.proposed_header_hash = bad_hash4;
+        p4_replay.claimed_header_bytes = Some(raw_claimed4);
         let qc4_replay = sign_header_qc(
             1,
             1,
             4,
             0,
-            [0xDDu8; 32],
+            bad_hash4,
             comm_root,
             &signers,
             &pubkeys,
@@ -703,14 +749,12 @@ fn test_high01_lagging_rebooted_node_catches_up_via_commit_catchup_wave_without_
     let tx1 = [mk_tx(0, 100)];
     let mut p1 = WaveProposal {
         proposed_header_hash: [0u8; 32],
+        claimed_header_bytes: None,
         new_height: 1,
         new_view: 0,
-        slash_bond_amount: 0,
-        slashed_validators: &[],
-        unbond_amount: 0,
-        unbond_recipient: None,
-        bond_amount: 0,
-        bond_sender: None,
+        slash_actions: &[],
+        unbond_txs: &[],
+        bond_txs: &[],
         mint_epoch: None,
         express_txs: &tx1,
         create_and_fund_txs: &[],
@@ -739,14 +783,12 @@ fn test_high01_lagging_rebooted_node_catches_up_via_commit_catchup_wave_without_
     let tx2 = [mk_tx(1, 200)];
     let mut p2 = WaveProposal {
         proposed_header_hash: [0u8; 32],
+        claimed_header_bytes: None,
         new_height: 2,
         new_view: 0,
-        slash_bond_amount: 0,
-        slashed_validators: &[],
-        unbond_amount: 0,
-        unbond_recipient: None,
-        bond_amount: 0,
-        bond_sender: None,
+        slash_actions: &[],
+        unbond_txs: &[],
+        bond_txs: &[],
         mint_epoch: None,
         express_txs: &tx2,
         create_and_fund_txs: &[],
@@ -771,14 +813,12 @@ fn test_high01_lagging_rebooted_node_catches_up_via_commit_catchup_wave_without_
     let tx3 = [mk_tx(2, 300)];
     let mut p3 = WaveProposal {
         proposed_header_hash: [0u8; 32],
+        claimed_header_bytes: None,
         new_height: 3,
         new_view: 0,
-        slash_bond_amount: 0,
-        slashed_validators: &[],
-        unbond_amount: 0,
-        unbond_recipient: None,
-        bond_amount: 0,
-        bond_sender: None,
+        slash_actions: &[],
+        unbond_txs: &[],
+        bond_txs: &[],
         mint_epoch: None,
         express_txs: &tx3,
         create_and_fund_txs: &[],
@@ -806,23 +846,37 @@ fn test_high01_lagging_rebooted_node_catches_up_via_commit_catchup_wave_without_
     assert_eq!(rejoined.header().height(), 1);
     assert!(!rejoined.boot_sync_gate().is_active());
 
-    // Peers report tip height 3 with h3_hash -> complete_boot_sync returns BootSyncRequired
-    // AND anchors observed_peer_tip = Some((3, h3_hash))!
+    // HIGH-01: Even with a single (f = 1) Byzantine validator claiming unproven tip u64::MAX,
+    // honest QC-backed ack anchors the true tip (3, h3_hash) and NEVER poisons BootSyncOnly!
     let params = compute_bft_params(4).unwrap();
     let boot_ctx = ReplayContext::new(1, 0, 0, 0, DomainTag::BootStatusAck);
-    let acks: Vec<BootStatusAck> = (0..2u64)
-        .map(|vid| {
-            let sig = signers[vid as usize]
-                .sign_boot_ack(3, &boot_ctx, vid, &boot_nonce, 3, &h3_hash, &comm_root)
-                .unwrap();
-            BootStatusAck::verify_and_mint(
-                vid, boot_ctx, boot_nonce, 3, h3_hash, comm_root, &pubkeys, &sig,
-            )
-            .unwrap()
-        })
-        .collect();
+    let sig_honest = signers[0]
+        .sign_boot_ack(3, &boot_ctx, 0, &boot_nonce, 3, &h3_hash, &comm_root)
+        .unwrap();
+    let ack_honest = BootStatusAck::verify_and_mint_with_tip_qc(
+        0, boot_ctx, boot_nonce, 3, h3_hash, comm_root, &pubkeys, &sig_honest, qc3,
+    )
+    .unwrap();
+    let sig_byz = signers[1]
+        .sign_boot_ack(3, &boot_ctx, 1, &boot_nonce, u64::MAX, &[0xFFu8; 32], &comm_root)
+        .unwrap();
+    let ack_byz_poison = BootStatusAck::verify_and_mint(
+        1,
+        boot_ctx,
+        boot_nonce,
+        u64::MAX,
+        [0xFFu8; 32],
+        comm_root,
+        &pubkeys,
+        &sig_byz,
+    )
+    .unwrap();
     assert!(matches!(
-        rejoined.complete_boot_sync(&acks, params, BootQuorumMode::ActiveCommitteeCatchUp),
+        rejoined.complete_boot_sync(
+            &[ack_honest, ack_byz_poison],
+            params,
+            BootQuorumMode::ActiveCommitteeCatchUp
+        ),
         Err(PersistError::BootSyncRequired)
     ));
     assert_eq!(rejoined.boot_sync_gate().observed_peer_tip(), Some((3, h3_hash)));
@@ -913,18 +967,14 @@ fn test_freeze_io_failure_latches_frozen_in_memory_instead_of_stuck_staged_nonce
     let orig_perms = fs::metadata(&dir).unwrap().permissions();
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
 
-    let bad_digest = [0x42u8; 32];
-    let qc = sign_header_qc(1, 0, 1, 0, bad_digest, comm_root, &signers, &pubkeys, 0);
-    let prop = WaveProposal {
-        proposed_header_hash: bad_digest,
+    let mut prop = WaveProposal {
+        proposed_header_hash: [0u8; 32],
+        claimed_header_bytes: None,
         new_height: 1,
         new_view: 0,
-        slash_bond_amount: 0,
-        slashed_validators: &[],
-        unbond_amount: 0,
-        unbond_recipient: None,
-        bond_amount: 0,
-        bond_sender: None,
+        slash_actions: &[],
+        unbond_txs: &[],
+        bond_txs: &[],
         mint_epoch: None,
         express_txs: &[],
         create_and_fund_txs: &[],
@@ -934,11 +984,21 @@ fn test_freeze_io_failure_latches_frozen_in_memory_instead_of_stuck_staged_nonce
         shield_withdrawals: &[],
         spdz_solvency_anomalies: &[],
         spdz_f1_rotations: &[],
-        pop_submission: None,
+        pop_submission: Some((7, 7, [0x42u8; 32])),
         circuit_ops: None,
         commit_checkpoint_mst: true,
         epoch_barrier: None,
     };
+    let mut raw_claimed: [u8; KERNEL_HEADER_BYTES] = dk.header().to_canonical_bytes();
+    raw_claimed[10..18].copy_from_slice(&1u64.to_le_bytes());
+    raw_claimed[26..34].copy_from_slice(&0u64.to_le_bytes());
+    raw_claimed[34..42].copy_from_slice(&1u64.to_le_bytes());
+    raw_claimed[191..223].copy_from_slice(&compute_wave_ops_root(&prop));
+    raw_claimed[319..351].copy_from_slice(&dk.header().compute_header_hash());
+    let bad_digest = compute_header_hash_from_bytes(&raw_claimed);
+    prop.proposed_header_hash = bad_digest;
+    prop.claimed_header_bytes = Some(raw_claimed);
+    let qc = sign_header_qc(1, 0, 1, 0, bad_digest, comm_root, &signers, &pubkeys, 0);
     assert!(matches!(dk.commit_wave(&prop, &qc), Err(PersistError::Io(_))));
 
     fs::set_permissions(&dir, orig_perms).unwrap();
@@ -953,5 +1013,183 @@ fn test_freeze_io_failure_latches_frozen_in_memory_instead_of_stuck_staged_nonce
     ));
 
     drop(dk);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_high03_orphan_payload_cleanup_on_pre_rename_error_and_reboot() {
+    let dir = temp_dir("high03_orphan_cleanup");
+    let (signers, pubkeys, comm_root) =
+        make_sorted_committee([[0x10u8; 32], [0x20u8; 32], [0x30u8; 32], [0x40u8; 32]]);
+    let seed = [0x99u8; 32];
+    let alice = PqSignerKey::from_seed([0xA1u8; 32], 4).unwrap();
+    let bob = PqSignerKey::from_seed([0xB2u8; 32], 4).unwrap();
+
+    let h1_hash: [u8; 32];
+    {
+        let mut dk = DurableKernel::open_or_genesis(
+            &dir,
+            1,
+            comm_root,
+            seed,
+            [0u8; 32],
+            &[(alice.signer_addr(), 100_000), (bob.signer_addr(), 50_000)],
+        )
+        .unwrap();
+
+        // 1. Transient pre-rename I/O error mid-`write_payloads_and_fsync`:
+        // Block `hwm_1.bin` with a directory so `delta_1.bin` is created and then `hwm_1.bin` fails!
+        let tx1 = [sign_auth(
+            ExpressTx {
+                sender_id: AccountId(0),
+                recipient_id: AccountId(1),
+                amount: 1_000,
+                fee: 10,
+                ots_leaf: 0,
+            },
+            ReplayContext::new(1, 0, 0, 0, DomainTag::ExpressTxAuth),
+            DomainTag::ExpressTxAuth,
+            &alice,
+            0,
+        )];
+        let mut p1 = WaveProposal {
+            proposed_header_hash: [0u8; 32],
+            claimed_header_bytes: None,
+            new_height: 1,
+            new_view: 0,
+            slash_actions: &[],
+            unbond_txs: &[],
+            bond_txs: &[],
+            mint_epoch: None,
+            express_txs: &tx1,
+            create_and_fund_txs: &[],
+            fee_recipient: AccountId(1),
+            open_pools: &[],
+            shield_deposits: &[],
+            shield_withdrawals: &[],
+            spdz_solvency_anomalies: &[],
+            spdz_f1_rotations: &[],
+            pop_submission: None,
+            circuit_ops: None,
+            commit_checkpoint_mst: true,
+            epoch_barrier: None,
+        };
+        let cand1 = dk.preview_candidate_header(&p1).unwrap();
+        p1.proposed_header_hash = cand1.compute_header_hash();
+        p1.claimed_header_bytes = Some(cand1.to_canonical_bytes());
+        let qc1 = sign_header_qc(1, 0, 1, 0, p1.proposed_header_hash, comm_root, &signers, &pubkeys, 0);
+
+        let hwm_blocker = dir.join("hwm_1.bin");
+        fs::create_dir(&hwm_blocker).unwrap();
+        assert!(matches!(dk.commit_wave(&p1, &qc1), Err(PersistError::Io(_))));
+        // Pre-rename cleanup MUST have unlinked `delta_1.bin` and kept handle non-halted!
+        assert!(!dir.join("delta_1.bin").exists());
+        assert!(!dk.is_io_halted());
+        assert_eq!(dk.header().height(), 0);
+
+        // Removing the transient blocker allows retrying Wave 1 cleanly without rebooting!
+        fs::remove_dir(&hwm_blocker).unwrap();
+        h1_hash = dk.commit_wave(&p1, &qc1).unwrap().compute_header_hash();
+        assert_eq!(dk.header().height(), 1);
+        assert!(dir.join("delta_1.bin").exists());
+        assert!(dir.join("hwm_1.bin").exists());
+        assert!(dir.join("state_1.bin").exists());
+    }
+
+    // 2. Simulate SIGKILL crash after write_payloads_and_fsync(seq = 2) and before MANIFEST rename:
+    // Leave orphan seq=2 (and seq=3) files on disk while MANIFEST.current is still at seq=1!
+    fs::write(dir.join("delta_2.bin"), b"orphan_delta_2").unwrap();
+    fs::write(dir.join("hwm_2.bin"), b"orphan_hwm_2").unwrap();
+    fs::write(dir.join("state_2.bin"), b"orphan_state_2").unwrap();
+    fs::write(dir.join("MANIFEST.tmp.2"), b"orphan_manifest_tmp_2").unwrap();
+    fs::write(dir.join("MANIFEST.anchor.tmp.2"), b"orphan_anchor_tmp_2").unwrap();
+    fs::write(dir.join("delta_3.bin"), b"orphan_delta_3").unwrap();
+
+    // Reboot: `open_existing` MUST unlink all k > 1 orphans while preserving committed k <= 1 files!
+    let boot_nonce = [0xD1u8; 32];
+    {
+        let mut dk2 = DurableKernel::open_existing(&dir, 1, seed, boot_nonce).unwrap();
+        assert_eq!(dk2.header().height(), 1);
+        assert_eq!(dk2.header().manifest_seq(), 1);
+        assert!(dir.join("delta_0.bin").exists());
+        assert!(dir.join("delta_1.bin").exists());
+        assert!(dir.join("hwm_1.bin").exists());
+        assert!(dir.join("state_1.bin").exists());
+        assert!(!dir.join("delta_2.bin").exists());
+        assert!(!dir.join("hwm_2.bin").exists());
+        assert!(!dir.join("state_2.bin").exists());
+        assert!(!dir.join("MANIFEST.tmp.2").exists());
+        assert!(!dir.join("MANIFEST.anchor.tmp.2").exists());
+        assert!(!dir.join("delta_3.bin").exists());
+
+        // Complete boot sync at height 1 and commit Wave 2 (seq = 2) cleanly!
+        let params = compute_bft_params(4).unwrap();
+        let boot_ctx = ReplayContext::new(1, 0, 0, 0, DomainTag::BootStatusAck);
+        let acks: Vec<BootStatusAck> = (0..2u64)
+            .map(|vid| {
+                let sig = signers[vid as usize]
+                    .sign_boot_ack(1, &boot_ctx, vid, &boot_nonce, 1, &h1_hash, &comm_root)
+                    .unwrap();
+                BootStatusAck::verify_and_mint(
+                    vid, boot_ctx, boot_nonce, 1, h1_hash, comm_root, &pubkeys, &sig,
+                )
+                .unwrap()
+            })
+            .collect();
+        dk2.complete_boot_sync(&acks, params, BootQuorumMode::ActiveCommitteeCatchUp)
+            .unwrap();
+        assert!(dk2.boot_sync_gate().is_active());
+
+        let tx2 = [sign_auth(
+            ExpressTx {
+                sender_id: AccountId(0),
+                recipient_id: AccountId(1),
+                amount: 2_000,
+                fee: 20,
+                ots_leaf: 1,
+            },
+            ReplayContext::new(1, 0, 0, 0, DomainTag::ExpressTxAuth),
+            DomainTag::ExpressTxAuth,
+            &alice,
+            1,
+        )];
+        let mut p2 = WaveProposal {
+            proposed_header_hash: [0u8; 32],
+            claimed_header_bytes: None,
+            new_height: 2,
+            new_view: 0,
+            slash_actions: &[],
+            unbond_txs: &[],
+            bond_txs: &[],
+            mint_epoch: None,
+            express_txs: &tx2,
+            create_and_fund_txs: &[],
+            fee_recipient: AccountId(1),
+            open_pools: &[],
+            shield_deposits: &[],
+            shield_withdrawals: &[],
+            spdz_solvency_anomalies: &[],
+            spdz_f1_rotations: &[],
+            pop_submission: None,
+            circuit_ops: None,
+            commit_checkpoint_mst: true,
+            epoch_barrier: None,
+        };
+        let cand2 = dk2.preview_candidate_header(&p2).unwrap();
+        p2.proposed_header_hash = cand2.compute_header_hash();
+        p2.claimed_header_bytes = Some(cand2.to_canonical_bytes());
+        let qc2 = sign_header_qc(1, 0, 2, 0, p2.proposed_header_hash, comm_root, &signers, &pubkeys, 2);
+        let h2 = dk2.commit_wave(&p2, &qc2).unwrap();
+        assert_eq!(h2.height(), 2);
+        assert_eq!(h2.manifest_seq(), 2);
+    }
+
+    // Second reboot confirms Wave 2 persisted cleanly after orphan recovery!
+    let dk3 = DurableKernel::open_existing(&dir, 1, seed, [0xD2u8; 32]).unwrap();
+    assert_eq!(dk3.header().height(), 2);
+    assert_eq!(dk3.header().manifest_seq(), 2);
+    assert_eq!(dk3.balance_of(AccountId(0)), Some(100_000 - 1_010 - 2_020));
+    drop(dk3);
+
     let _ = fs::remove_dir_all(&dir);
 }

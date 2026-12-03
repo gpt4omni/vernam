@@ -44,6 +44,8 @@ pub enum DomainTag {
     PopSubmissionAuth = 19,
     StreamChannelTick = 20,
     OtpChannelFrame = 21,
+    BondStakeAuth = 22,
+    UnbondStakeAuth = 23,
 }
 
 impl DomainTag {
@@ -71,6 +73,8 @@ impl DomainTag {
             19 => Ok(Self::PopSubmissionAuth),
             20 => Ok(Self::StreamChannelTick),
             21 => Ok(Self::OtpChannelFrame),
+            22 => Ok(Self::BondStakeAuth),
+            23 => Ok(Self::UnbondStakeAuth),
             other => Err(DomainError::UnknownDomainTag(other)),
         }
     }

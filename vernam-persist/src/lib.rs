@@ -20,7 +20,8 @@ pub use ots_wal::{NEST_OTS_HWM_FILE, NEST_OTS_WAL_FILE, OneTimeOtsLeaf, OtsWalSt
 
 // Safe read-only / input DTO re-exports ONLY (NEVER KernelEngine or StagedKernelCommit!).
 pub use vernam_kernel::commit_gate::{
-    AuthenticatedShieldWithdraw, BootMode, EpochBarrierAction, EpochPhase, KernelStateHeader,
-    SafetyFreezeState, ShieldDepositTx, ShieldWithdrawTx, WaveProposal,
+    AuthenticatedShieldWithdraw, BondTx, BootMode, EpochBarrierAction, EpochPhase,
+    KERNEL_HEADER_BYTES, KernelStateHeader, SafetyFreezeState, ShieldDepositTx, ShieldWithdrawTx,
+    UnbondTx, WaveProposal, compute_header_hash_from_bytes, compute_wave_ops_root,
 };
 pub use vernam_kernel::shard_ledger::{AccountId, CreateAndFundAccount, ExpressTx};
