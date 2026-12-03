@@ -1004,19 +1004,37 @@ impl MysticetiDagEngine {
     /// Return strictly at most one canonical vertex digest per author at `round` (used as parents
     /// for `round + 1`), preventing honest nodes from citing conflicting equivocating siblings (C-04)
     /// or stale uncommitted chains whose ancestry crosses below `min_accepted_round` (C-11).
+    ///
+    /// C-06: Excludes known equivocators at `round` whenever `>= quorum` non-equivocating digests
+    /// exist so honest nodes avoid unnecessary dependence on Byzantine equivocating siblings.
     pub fn round_digests(&self, round: u64) -> Vec<Digest32> {
         let Some(digests) = self.by_round.get(&round) else {
             return Vec::new();
         };
-        digests
+        let canonical: Vec<(ValidatorId, Digest32)> = digests
             .iter()
             .copied()
-            .filter(|d| {
-                self.vertices_by_digest.get(d).is_some_and(|h| {
-                    self.author_round_digest.get(&(h.author, round)) == Some(d)
-                }) && !self.has_uncommitted_below_gc(*d)
+            .filter_map(|d| {
+                let h = self.vertices_by_digest.get(&d)?;
+                if self.author_round_digest.get(&(h.author, round)) == Some(&d)
+                    && !self.has_uncommitted_below_gc(d)
+                {
+                    Some((h.author, d))
+                } else {
+                    None
+                }
             })
-            .collect()
+            .collect();
+        let non_equiv: Vec<Digest32> = canonical
+            .iter()
+            .filter(|&&(author, _)| !self.equivocated_author_rounds.contains(&(author, round)))
+            .map(|&(_, d)| d)
+            .collect();
+        if non_equiv.len() >= self.quorum() {
+            non_equiv
+        } else {
+            canonical.into_iter().map(|(_, d)| d).collect()
+        }
     }
 
     /// Ingest a [`DagBatchHeader`], checking:
@@ -1311,9 +1329,139 @@ impl MysticetiDagEngine {
         Ok(fraud_cert)
     }
 
+    /// Return `true` if `digest` at `(author, round)` is directly or transitively required as a
+    /// parent by at least one buffered pending header from a distinct sponsoring author (`!= author`)
+    /// recorded in `pending_by_author_round` (C-06).
+    fn is_needed_by_pending_child(
+        &self,
+        digest: Digest32,
+        author: ValidatorId,
+        round: u64,
+    ) -> bool {
+        let Some(child_round) = round.checked_add(1) else {
+            return false;
+        };
+        let mut direct_pending_children: Vec<Digest32> = Vec::new();
+        for (&child_digest, child_hdr) in &self.pending_headers {
+            if child_hdr.round == child_round && child_hdr.parents.contains(&digest) {
+                if child_hdr.author != author
+                    && self
+                        .pending_by_author_round
+                        .get(&(child_hdr.author, child_round))
+                        == Some(&child_digest)
+                {
+                    return true;
+                }
+                direct_pending_children.push(child_digest);
+            }
+        }
+        if direct_pending_children.is_empty() {
+            return false;
+        }
+        // Transitive path: `digest` is cited by a pending vertex at `round + 1` that is itself
+        // causally required by a distinct non-`author` canonical pending vertex at a higher round.
+        let mut frontier: BTreeSet<Digest32> = direct_pending_children.into_iter().collect();
+        let mut seen = frontier.clone();
+        while !frontier.is_empty() {
+            let mut next_frontier = BTreeSet::new();
+            for (&pd, ph) in &self.pending_headers {
+                if ph.round > child_round && ph.parents.iter().any(|p| frontier.contains(p)) {
+                    if ph.author != author
+                        && self.pending_by_author_round.get(&(ph.author, ph.round)) == Some(&pd)
+                    {
+                        return true;
+                    }
+                    if seen.insert(pd) {
+                        next_frontier.insert(pd);
+                    }
+                }
+            }
+            frontier = next_frontier;
+        }
+        false
+    }
+
+    /// Evict one unreferenced equivocating sibling of `(author, round)` while preserving the
+    /// canonical `author_round_digest`, any committed vertex, any vertex cited by an admitted
+    /// `round + 1` vertex, and any vertex needed by distinct-author pending children (C-06).
+    fn evict_unreferenced_equiv_sibling(
+        &mut self,
+        author: ValidatorId,
+        round: u64,
+        allow_same_author_pending_evict: bool,
+    ) -> bool {
+        let canonical = self.author_round_digest.get(&(author, round)).copied();
+        let Some(round_list) = self.by_round.get(&round) else {
+            return false;
+        };
+        let next_round = round.checked_add(1);
+        let mut admitted_cited: BTreeSet<Digest32> = BTreeSet::new();
+        if let Some(nr) = next_round
+            && let Some(children) = self.by_round.get(&nr)
+        {
+            for &cd in children {
+                if let Some(ch) = self.vertices_by_digest.get(&cd) {
+                    for &p in &ch.parents {
+                        admitted_cited.insert(p);
+                    }
+                }
+            }
+        }
+        let mut any_pending_cited: BTreeSet<Digest32> = BTreeSet::new();
+        if !allow_same_author_pending_evict
+            && let Some(nr) = next_round
+        {
+            for ph in self.pending_headers.values() {
+                if ph.round == nr {
+                    for &p in &ph.parents {
+                        any_pending_cited.insert(p);
+                    }
+                }
+            }
+        }
+
+        let candidates: Vec<Digest32> = round_list
+            .iter()
+            .copied()
+            .filter(|&d| {
+                canonical != Some(d)
+                    && !self.committed_digests.contains(&d)
+                    && !admitted_cited.contains(&d)
+                    && self
+                        .vertices_by_digest
+                        .get(&d)
+                        .is_some_and(|h| h.author == author && h.round == round)
+            })
+            .collect();
+
+        let victim = candidates.into_iter().find(|&d| {
+            if allow_same_author_pending_evict {
+                !self.is_needed_by_pending_child(d, author, round)
+            } else {
+                !any_pending_cited.contains(&d)
+            }
+        });
+
+        let Some(victim_digest) = victim else {
+            return false;
+        };
+        if let Some(list) = self.by_round.get_mut(&round) {
+            list.retain(|&d| d != victim_digest);
+        }
+        self.vertices_by_digest.remove(&victim_digest);
+        if let Some(cnt) = self.equiv_sibling_counts.get_mut(&(author, round)) {
+            *cnt = cnt.saturating_sub(1);
+        }
+        true
+    }
+
     /// Insert a quarantined equivocating sibling vertex into `vertices_by_digest` and `by_round`
-    /// without overwriting `author_round_digest` so honest children citing it remain resolvable (C-20),
-    /// strictly capped at `MAX_EQUIV_SIBLINGS_PER_AUTHOR_ROUND` per `(author, round)` (M-17).
+    /// without overwriting `author_round_digest` so honest children citing it remain resolvable (C-20).
+    ///
+    /// C-06 & M-17: Speculative unreferenced siblings remain capped at
+    /// `MAX_EQUIV_SIBLINGS_PER_AUTHOR_ROUND`, while any validly-signed sibling referenced by
+    /// distinct-author `pending_headers` is ALWAYS admitted (evicting unreferenced siblings first
+    /// and bounded to `O(N)` per `(author, round)`) so `f = 1` cap flooding can NEVER halt liveness.
     fn insert_equivocating_vertex(
         &mut self,
         digest: Digest32,
@@ -1321,13 +1469,25 @@ impl MysticetiDagEngine {
         committed_waves: &mut Vec<CommittedDagWave>,
     ) {
         let round = header.round;
-        let key = (header.author, round);
+        let author = header.author;
+        let key = (author, round);
         self.equivocated_author_rounds.insert(key);
-        let count = self.equiv_sibling_counts.entry(key).or_insert(0);
-        if *count >= MAX_EQUIV_SIBLINGS_PER_AUTHOR_ROUND {
-            return;
+        let cur_count = self.equiv_sibling_counts.get(&key).copied().unwrap_or(0);
+        if cur_count >= MAX_EQUIV_SIBLINGS_PER_AUTHOR_ROUND {
+            if !self.is_needed_by_pending_child(digest, author, round) {
+                return;
+            }
+            let evicted = self.evict_unreferenced_equiv_sibling(author, round, false)
+                || self.evict_unreferenced_equiv_sibling(author, round, true);
+            if !evicted {
+                let hard_cap = MAX_EQUIV_SIBLINGS_PER_AUTHOR_ROUND
+                    .saturating_add(self.committee.len().saturating_mul(2));
+                if cur_count >= hard_cap {
+                    return;
+                }
+            }
         }
-        *count += 1;
+        *self.equiv_sibling_counts.entry(key).or_insert(0) += 1;
         self.by_round.entry(round).or_default().push(digest);
         self.vertices_by_digest.insert(digest, header);
         if round > self.max_round_seen {
@@ -3364,9 +3524,12 @@ mod tests {
             node_y.ingest_header(h.clone(), &auth).unwrap();
         }
 
-        // C-04(1): round_digests(0) MUST return strictly at most 1 canonical digest per author (len == 4, never 5)!
-        assert_eq!(node_x.round_digests(0).len(), 4);
-        assert_eq!(node_y.round_digests(0).len(), 4);
+        // C-04(1) & C-06: round_digests(0) MUST return strictly at most 1 canonical digest per
+        // author and exclude known equivocator V0 when >= quorum (3) non-equivocating digests exist!
+        assert_eq!(node_x.round_digests(0).len(), 3);
+        assert_eq!(node_y.round_digests(0).len(), 3);
+        assert!(!node_x.round_digests(0).contains(&r0_a.vertex_digest()));
+        assert!(!node_y.round_digests(0).contains(&r0_b.vertex_digest()));
 
         // C-04(2): Any round-1 header citing BOTH conflicting parents A and B from V0 MUST be rejected!
         let dual_parent_r1 = DagBatchHeader::new_signed(
@@ -3828,6 +3991,133 @@ mod tests {
         assert!(
             fast.verify_and_commit_cert(&oversized_cert, &auth).is_err(),
             "M-18: oversized signature list in OwnedFastCert must be rejected"
+        );
+    }
+
+    #[test]
+    fn test_c06_equivocation_sibling_cap_exhaustion_cannot_halt_dag_liveness() {
+        // C-06 regression: N = 4, f = 1 (honest V0, V1, V2; Byzantine V3).
+        // V3 signs 7 distinct round-0 siblings E0..E6: delivers E4 to V0, E5 to V1, E6 to V2
+        // so honest round-1 vertices H0, H1, H2 cite E4, E5, E6 respectively. Before cross-gossip,
+        // V3 floods E0..E3 (4 unreferenced siblings == MAX_EQUIV_SIBLINGS_PER_AUTHOR_ROUND) into V0.
+        // When H1, H2 and E5, E6 arrive at V0, V0 MUST evict unreferenced siblings and admit E5/E6
+        // so H1 and H2 unblock from pending_headers and wave commits proceed without liveness halt!
+        let mut auth = ValidatorAuthRegistry::new();
+        let mut keys = Vec::new();
+        for i in 0..4u64 {
+            let k = HashOtsValidatorKey::from_seed_with_height(i, [i as u8 + 70; 32], 6);
+            auth.register_public_key(k.public_key());
+            keys.push(k);
+        }
+        let mut node_v0 = MysticetiDagEngine::new(0, 1, vec![0, 1, 2, 3]).unwrap();
+
+        let h0_r0 = DagBatchHeader::new_signed(0, 0, 0, 1, [0x10; 32], 1, Vec::new(), &keys[0]);
+        let h1_r0 = DagBatchHeader::new_signed(0, 1, 0, 1, [0x11; 32], 1, Vec::new(), &keys[1]);
+        let h2_r0 = DagBatchHeader::new_signed(0, 2, 0, 1, [0x12; 32], 1, Vec::new(), &keys[2]);
+        for h in [&h0_r0, &h1_r0, &h2_r0] {
+            node_v0.ingest_header(h.clone(), &auth).unwrap();
+        }
+
+        let byz_siblings: Vec<DagBatchHeader> = (0..7u8)
+            .map(|i| {
+                DagBatchHeader::new_signed(
+                    0,
+                    3,
+                    0,
+                    1,
+                    [0xE0 + i; 32],
+                    1,
+                    Vec::new(),
+                    &keys[3],
+                )
+            })
+            .collect();
+
+        // V0 receives E4 first (canonical), then V3 floods unreferenced E0..E3 to fill cap == 4!
+        node_v0.ingest_header(byz_siblings[4].clone(), &auth).unwrap();
+        for i in 0..4usize {
+            assert!(matches!(
+                node_v0.ingest_header(byz_siblings[i].clone(), &auth),
+                Err(DagError::EquivocationDetected { author: 3, round: 0, .. })
+            ));
+        }
+
+        // Honest round-1 headers H0 (citing E4), H1 (citing E5), H2 (citing E6).
+        let h0_r1 = DagBatchHeader::new_signed(
+            0,
+            0,
+            1,
+            1,
+            [0x20; 32],
+            1,
+            vec![h0_r0.vertex_digest(), h1_r0.vertex_digest(), byz_siblings[4].vertex_digest()],
+            &keys[0],
+        );
+        let h1_r1 = DagBatchHeader::new_signed(
+            0,
+            1,
+            1,
+            1,
+            [0x21; 32],
+            1,
+            vec![h0_r0.vertex_digest(), h1_r0.vertex_digest(), byz_siblings[5].vertex_digest()],
+            &keys[1],
+        );
+        let h2_r1 = DagBatchHeader::new_signed(
+            0,
+            2,
+            1,
+            1,
+            [0x22; 32],
+            1,
+            vec![h0_r0.vertex_digest(), h2_r0.vertex_digest(), byz_siblings[6].vertex_digest()],
+            &keys[2],
+        );
+
+        node_v0.ingest_header(h0_r1.clone(), &auth).unwrap();
+        node_v0.ingest_header(h1_r1.clone(), &auth).unwrap();
+        node_v0.ingest_header(h2_r1.clone(), &auth).unwrap();
+        assert_eq!(node_v0.pending_count(), 2, "H1 and H2 wait on missing E5 and E6");
+
+        // Now E5 and E6 arrive at V0 after the speculative cap of 4 was already saturated!
+        assert!(matches!(
+            node_v0.ingest_header(byz_siblings[5].clone(), &auth),
+            Err(DagError::EquivocationDetected { author: 3, round: 0, .. })
+        ));
+        assert!(matches!(
+            node_v0.ingest_header(byz_siblings[6].clone(), &auth),
+            Err(DagError::EquivocationDetected { author: 3, round: 0, .. })
+        ));
+        assert_eq!(
+            node_v0.pending_count(),
+            0,
+            "C-06: child-referenced E5 and E6 MUST be admitted and unblock H1 and H2!"
+        );
+        assert_eq!(
+            node_v0.round_digests(1).len(),
+            3,
+            "C-06: all 3 honest round-1 vertices must be admitted to sustain DAG liveness"
+        );
+
+        // Round-2 honest vertices referencing round-1 quorum commit anchor round 0 cleanly!
+        let r1_parents = node_v0.round_digests(1);
+        let mut committed = Vec::new();
+        for vid in 0..3u64 {
+            let h = DagBatchHeader::new_signed(
+                0,
+                vid,
+                2,
+                1,
+                [0x30 + vid as u8; 32],
+                1,
+                r1_parents.clone(),
+                &keys[vid as usize],
+            );
+            committed.extend(node_v0.ingest_header(h, &auth).unwrap());
+        }
+        assert!(
+            !committed.is_empty(),
+            "C-06: DAG wave commit MUST succeed despite f=1 equivocation sibling flood"
         );
     }
 }

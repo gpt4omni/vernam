@@ -252,6 +252,30 @@ impl UnbondValidatorTx {
     }
 }
 
+/// Signed permissionless transaction for a `Jailed` validator to top up its bond and re-enter
+/// `OuterPoolProbation` (H-14).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnjailValidatorTx {
+    pub chain_id: String,
+    pub validator_id: ValidatorId,
+    pub top_up_amount: u64,
+    pub epoch: u64,
+    pub sig: ValidatorVoteSig,
+}
+
+impl UnjailValidatorTx {
+    pub fn sign_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(56 + self.chain_id.len());
+        out.extend_from_slice(b"VRNM_UNJAIL_VAL_V1");
+        out.extend_from_slice(&(self.chain_id.len() as u32).to_le_bytes());
+        out.extend_from_slice(self.chain_id.as_bytes());
+        out.extend_from_slice(&self.validator_id.to_le_bytes());
+        out.extend_from_slice(&self.top_up_amount.to_le_bytes());
+        out.extend_from_slice(&self.epoch.to_le_bytes());
+        out
+    }
+}
+
 /// Receipt describing a deterministic epoch committee rotation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitteeRotationReceipt {
@@ -269,6 +293,10 @@ pub struct ValidatorRegistry {
     chain_id: String,
     shard_id: u16,
     genesis_hash: Digest32,
+    /// Canonical empty-genesis state+supply root anchored at height 0 (C-12).
+    genesis_state_root: Digest32,
+    /// Canonical genesis `ActiveCore` validator_set_root anchored at height 0 (C-12).
+    genesis_validator_set_root: Digest32,
     current_epoch: u64,
     /// Verified epoch beacon output `gamma` anchored into Glass-Break recovery seeds (H-20).
     last_epoch_beacon_gamma: u128,
@@ -357,10 +385,19 @@ impl ValidatorRegistry {
             );
         }
 
-        Ok(Self {
+        let empty_genesis_merkle = crate::state_validity::compute_merkle_root::<
+            crate::protocol_bridge::Sha3StateHash256,
+        >(&[]);
+        let genesis_state_root = crate::state_validity::bind_state_and_supply_root(
+            &empty_genesis_merkle,
+            &crate::state_validity::SupplySnapshot::default(),
+        );
+        let mut reg = Self {
             chain_id: cfg.chain_id,
             shard_id: 0,
             genesis_hash,
+            genesis_state_root,
+            genesis_validator_set_root: [0u8; 32],
             current_epoch: 0,
             last_epoch_beacon_gamma: 0,
             epoch_core_committee,
@@ -372,7 +409,9 @@ impl ValidatorRegistry {
             records,
             recent_rotations: Vec::new(),
             recent_exits: Vec::new(),
-        })
+        };
+        reg.genesis_validator_set_root = reg.validator_set_root();
+        Ok(reg)
     }
 
     pub fn chain_id(&self) -> &str {
@@ -406,6 +445,16 @@ impl ValidatorRegistry {
 
     pub fn genesis_hash(&self) -> Digest32 {
         self.genesis_hash
+    }
+
+    /// Canonical empty-genesis state+supply root anchored at height 0 (C-12).
+    pub fn genesis_state_root(&self) -> Digest32 {
+        self.genesis_state_root
+    }
+
+    /// Canonical genesis `ActiveCore` validator set root anchored at height 0 (C-12).
+    pub fn genesis_validator_set_root(&self) -> Digest32 {
+        self.genesis_validator_set_root
     }
 
     pub fn current_epoch(&self) -> u64 {
@@ -740,44 +789,73 @@ impl ValidatorRegistry {
         Ok(released)
     }
 
-    /// Top up a `Jailed` validator's bond in `TokenomicsEngine` and restore its lifecycle
-    /// (`ActiveCore` if already promoted in tokenomics, else `OuterPoolProbation`, M-24).
+    /// Authenticate a signed [`UnjailValidatorTx`], top up a `Jailed` validator's bond in
+    /// `TokenomicsEngine`, and strictly demote it to `OuterPoolProbation` (and `Probation` in
+    /// `TokenomicsEngine`) so re-entry into `ActiveCore` ALWAYS enforces `max_core_seats`, 4D
+    /// diversity, slow-churn caps, and `epoch_core_committee` via epoch rotation (H-14, M-24).
     pub fn unjail_validator(
         &mut self,
-        validator_id: ValidatorId,
-        top_up_amount: u64,
+        tx: &UnjailValidatorTx,
+        verifier: &dyn ConsensusAuthVerifier,
         tokenomics: &mut TokenomicsEngine,
     ) -> Result<(), RegistryError> {
+        if tx.chain_id != self.chain_id {
+            return Err(RegistryError::InvalidSignature(
+                "UnjailValidatorTx chain_id mismatch".into(),
+            ));
+        }
+        if tx.epoch != self.current_epoch {
+            return Err(RegistryError::InvalidLifecycleTransition(format!(
+                "UnjailValidatorTx epoch {} does not match current_epoch {}",
+                tx.epoch, self.current_epoch
+            )));
+        }
+        if tx.sig.validator_id != tx.validator_id {
+            return Err(RegistryError::InvalidSignature(
+                "UnjailValidatorTx signature validator_id mismatch".into(),
+            ));
+        }
+        if !verifier.verify_validator_vote_non_repudiable(
+            tx.validator_id,
+            &tx.sign_bytes(),
+            &tx.sig,
+        ) {
+            return Err(RegistryError::InvalidSignature(format!(
+                "UnjailValidatorTx cryptographic signature verification failed for validator {}",
+                tx.validator_id
+            )));
+        }
         let rec = self
             .records
-            .get_mut(&validator_id)
-            .ok_or(RegistryError::ValidatorNotFound(validator_id))?;
+            .get_mut(&tx.validator_id)
+            .ok_or(RegistryError::ValidatorNotFound(tx.validator_id))?;
         if !matches!(rec.lifecycle, ValidatorLifecycle::Jailed { .. }) {
             return Err(RegistryError::InvalidLifecycleTransition(
                 "validator is not in Jailed state".into(),
             ));
         }
-        tokenomics
-            .top_up_bond_and_reactivate(validator_id, top_up_amount)
+        let mut staged_tok = tokenomics.clone();
+        staged_tok
+            .top_up_bond_and_reactivate(tx.validator_id, tx.top_up_amount)
             .map_err(|e| RegistryError::TokenomicsError(e.to_string()))?;
-        let vault = tokenomics
-            .vault(validator_id)
-            .ok_or(RegistryError::ValidatorNotFound(validator_id))?;
-        rec.bond_locked = vault.bond;
-        rec.lifecycle = match vault.status {
-            crate::tokenomics::ValidatorStatus::Active => ValidatorLifecycle::ActiveCore {
-                admitted_epoch: self.current_epoch,
-            },
-            crate::tokenomics::ValidatorStatus::Probation => {
-                ValidatorLifecycle::OuterPoolProbation {
-                    joined_epoch: self.current_epoch,
-                }
-            }
-            _ => {
-                return Err(RegistryError::InvalidLifecycleTransition(
-                    "validator did not reactivate in TokenomicsEngine".into(),
-                ));
-            }
+        // H-14: ALWAYS demote back to Probation in TokenomicsEngine so a previously promoted
+        // jailed validator NEVER jumps straight back into ActiveCore bypassing diversity/caps!
+        staged_tok
+            .demote_validator_to_probation(tx.validator_id)
+            .map_err(|e| RegistryError::TokenomicsError(e.to_string()))?;
+        let vault = staged_tok
+            .vault(tx.validator_id)
+            .ok_or(RegistryError::ValidatorNotFound(tx.validator_id))?;
+        if vault.status != crate::tokenomics::ValidatorStatus::Probation {
+            return Err(RegistryError::InvalidLifecycleTransition(
+                "validator did not transition to Probation in TokenomicsEngine".into(),
+            ));
+        }
+        let new_bond = vault.bond;
+        *tokenomics = staged_tok;
+        rec.bond_locked = new_bond;
+        rec.lifecycle = ValidatorLifecycle::OuterPoolProbation {
+            joined_epoch: self.current_epoch,
         };
         Ok(())
     }
@@ -922,6 +1000,10 @@ impl ValidatorRegistry {
                                     crate::tokenomics::ValidatorStatus::Probation
                                         | crate::tokenomics::ValidatorStatus::Active
                                 )
+                                // M-08: Verify `probation_end_epoch` matches `TokenomicsEngine` so
+                                // misaligned epoch clocks can NEVER stall committee rotation!
+                                && (v.promoted_to_core
+                                    || epoch.max(tok.current_epoch()) >= v.probation_end_epoch)
                         }),
                         None => true,
                     };
@@ -1076,16 +1158,22 @@ impl ValidatorRegistry {
         locked_prev_header_hash: Digest32,
         tokenomics: &mut TokenomicsEngine,
     ) -> Result<CommitteeRotationReceipt, RegistryError> {
-        // H-27 & M-18: Stage rotation on a clone first, filtering/evicting slashed probation
-        // candidates against `tokenomics` BEFORE committing mutations!
+        // H-27, M-18 & M-08: Stage BOTH `ValidatorRegistry` and `TokenomicsEngine` mutations on
+        // clones BEFORE committing so any error leaves BOTH engines 100% unchanged (zero partial
+        // TokenomicsEngine desynchronization)!
         let mut staged = self.clone();
-        let receipt =
-            staged.rotate_epoch_committee_internal(beacon, locked_prev_header_hash, Some(tokenomics))?;
+        let mut staged_tok = tokenomics.clone();
+        let receipt = staged.rotate_epoch_committee_internal(
+            beacon,
+            locked_prev_header_hash,
+            Some(&staged_tok),
+        )?;
         for &vid in &receipt.promoted_to_core {
-            tokenomics
+            staged_tok
                 .promote_validator_from_probation_at_epoch(vid, receipt.epoch)
                 .map_err(|e| RegistryError::TokenomicsError(e.to_string()))?;
         }
+        *tokenomics = staged_tok;
         *self = staged;
         Ok(receipt)
     }
@@ -1154,26 +1242,24 @@ impl ValidatorRegistry {
                 "Glass-Break reconstitution requires verified UniversalFraudCerts".into(),
             ));
         }
-        // H-20: Strictly anchor `plan.last_safe_checkpoint` against locally recorded safe
-        // checkpoints, verified `fraud_ctx.known_parent_headers`, or `self.genesis_hash` (height 0)
-        // to eliminate offline recovery-seed grinding!
+        // C-12 & H-20: Strictly anchor `plan.last_safe_checkpoint` against ONLY locally recorded
+        // safe checkpoints (NEVER caller-supplied `fraud_ctx.known_parent_headers`!):
+        // - Once any checkpoint is anchored, strictly require `cp == latest` (`last_key_value()`),
+        //   forbidding historical checkpoint rollback or height-0 resets.
+        // - Only when `anchored_checkpoints` is empty, permit height-0 genesis strictly binding
+        //   `header_hash`, `state_root`, AND `validator_set_root` to canonical genesis roots!
         let cp = &plan.last_safe_checkpoint;
-        let checkpoint_anchored = if let Some(pinned_cp) = self.anchored_checkpoints.get(&cp.height) {
-            pinned_cp == cp
-        } else if let Some(parent_hdr) = fraud_ctx
-            .known_parent_headers
-            .and_then(|m| m.get(&cp.header_hash))
-        {
-            parent_hdr.shard_id == plan.shard_id
-                && parent_hdr.height == cp.height
-                && crate::keccak::ct_eq_32(&parent_hdr.state_root, &cp.state_root)
-                && crate::keccak::ct_eq_32(&parent_hdr.validator_set_root, &cp.validator_set_root)
+        let checkpoint_anchored = if let Some((_, latest_cp)) = self.anchored_checkpoints.last_key_value() {
+            latest_cp == cp
         } else {
-            cp.height == 0 && crate::keccak::ct_eq_32(&cp.header_hash, &self.genesis_hash)
+            cp.height == 0
+                && crate::keccak::ct_eq_32(&cp.header_hash, &self.genesis_hash)
+                && crate::keccak::ct_eq_32(&cp.state_root, &self.genesis_state_root)
+                && crate::keccak::ct_eq_32(&cp.validator_set_root, &self.genesis_validator_set_root)
         };
         if !checkpoint_anchored {
             return Err(RegistryError::InvalidSignature(
-                "H-20: plan.last_safe_checkpoint is not anchored to a verified checkpoint or genesis"
+                "C-12/H-20: plan.last_safe_checkpoint is not anchored to latest verified checkpoint or canonical genesis"
                     .into(),
             ));
         }
@@ -1242,8 +1328,9 @@ impl ValidatorRegistry {
             ));
         }
 
-        // CRIT-09 & H-20: Verify deterministic, ungrindable `VRNM_GLASS_BREAK_V3` recovery_seed
-        // anchored to verified epoch beacon + anchored checkpoint + sorted offenders + sorted fraud cert IDs!
+        // CRIT-09, H-13, H-20 & C-12: Verify deterministic, ungrindable `VRNM_GLASS_BREAK_V3`
+        // recovery_seed anchored strictly to immutable pre-freeze state + epoch beacon + sorted
+        // unique offenders (omitting attacker-malleable `expected_fbr`!).
         let sorted_offenders: Vec<ValidatorId> = proven_offenders.iter().copied().collect();
         let mut off_raw = Vec::with_capacity(sorted_offenders.len() * 8);
         for &vid in &sorted_offenders {
@@ -1259,7 +1346,6 @@ impl ValidatorRegistry {
                 &plan.last_safe_checkpoint.header_hash[..],
                 &plan.last_safe_checkpoint.state_root[..],
                 &off_raw[..],
-                &expected_fbr[..],
             ],
         );
         if !crate::keccak::ct_eq_32(&expected_recovery_seed, &plan.recovery_seed) {
@@ -1427,80 +1513,139 @@ impl ValidatorRegistry {
                 ka.cmp(&kb)
             })
         });
-        let max_os = self
-            .diversity_policy
-            .max_per_os_family
-            .unwrap_or(target_bft.max_faults)
-            .min(target_bft.max_faults)
-            .max(1);
-        let max_isa = self
-            .diversity_policy
-            .max_per_cpu_isa
-            .unwrap_or(target_bft.max_faults)
-            .min(target_bft.max_faults)
-            .max(1);
-        let max_comp = self
-            .diversity_policy
-            .max_per_compiler_lineage
-            .unwrap_or(target_bft.max_faults)
-            .min(target_bft.max_faults)
-            .max(1);
-        let max_asn = self.diversity_policy.max_per_asn.max(1);
-        let max_geo = self.diversity_policy.max_per_geo_cell;
+        // C-12 & CRIT-09: Enforce canonical MAXIMAL valid diverse committee sizing matching
+        // `GlassBreakCoordinator::propose_reconstitution` (trying `try_size` from
+        // `max_core_seats.min(eligible.len())` down to `4`), so an adversary can NEVER shrink
+        // `reconstituted_committee` down to `4` to drop honest candidates!
+        let select_for_size = |size: usize| -> Option<BTreeSet<ValidatorId>> {
+            let bft = compute_bft_params(size).ok()?;
+            let max_os = self
+                .diversity_policy
+                .max_per_os_family
+                .unwrap_or(bft.max_faults)
+                .min(bft.max_faults)
+                .max(1);
+            let max_isa = self
+                .diversity_policy
+                .max_per_cpu_isa
+                .unwrap_or(bft.max_faults)
+                .min(bft.max_faults)
+                .max(1);
+            let max_comp = self
+                .diversity_policy
+                .max_per_compiler_lineage
+                .unwrap_or(bft.max_faults)
+                .min(bft.max_faults)
+                .max(1);
+            let max_asn = self.diversity_policy.max_per_asn.max(1);
+            let max_geo = self.diversity_policy.max_per_geo_cell;
 
-        let mut canonical_set = BTreeSet::new();
-        let mut canonical_profiles: Vec<QuorumDiversityProfile> =
-            Vec::with_capacity(target_set.len());
-        for (vid, _is_core, d) in &eligible {
-            if canonical_set.len() >= target_set.len() {
-                break;
-            }
-            let os_cnt = canonical_profiles
-                .iter()
-                .filter(|p| p.os_family == d.os_family)
-                .count();
-            let isa_cnt = canonical_profiles
-                .iter()
-                .filter(|p| p.cpu_isa == d.cpu_isa)
-                .count();
-            let comp_cnt = canonical_profiles
-                .iter()
-                .filter(|p| p.compiler_lineage == d.compiler_lineage)
-                .count();
-            let asn_cnt = canonical_profiles
-                .iter()
-                .filter(|p| p.asn == d.asn)
-                .count();
-            if os_cnt >= max_os
-                || isa_cnt >= max_isa
-                || comp_cnt >= max_comp
-                || asn_cnt >= max_asn
-            {
-                continue;
-            }
-            if let Some(mg) = max_geo {
-                let geo_cnt = canonical_profiles
+            let mut chosen = BTreeSet::new();
+            let mut chosen_profiles: Vec<QuorumDiversityProfile> = Vec::with_capacity(size);
+            for (vid, _is_core, d) in &eligible {
+                if chosen.len() >= size {
+                    break;
+                }
+                let os_cnt = chosen_profiles
                     .iter()
-                    .filter(|p| p.geo_cell_id == d.geo_cell_id)
+                    .filter(|p| p.os_family == d.os_family)
                     .count();
-                if geo_cnt >= mg {
+                let isa_cnt = chosen_profiles
+                    .iter()
+                    .filter(|p| p.cpu_isa == d.cpu_isa)
+                    .count();
+                let comp_cnt = chosen_profiles
+                    .iter()
+                    .filter(|p| p.compiler_lineage == d.compiler_lineage)
+                    .count();
+                let asn_cnt = chosen_profiles.iter().filter(|p| p.asn == d.asn).count();
+                if os_cnt >= max_os
+                    || isa_cnt >= max_isa
+                    || comp_cnt >= max_comp
+                    || asn_cnt >= max_asn
+                {
                     continue;
                 }
+                if let Some(mg) = max_geo {
+                    let geo_cnt = chosen_profiles
+                        .iter()
+                        .filter(|p| p.geo_cell_id == d.geo_cell_id)
+                        .count();
+                    if geo_cnt >= mg {
+                        continue;
+                    }
+                }
+                chosen_profiles.push(*d);
+                chosen.insert(*vid);
             }
-            canonical_profiles.push(*d);
-            canonical_set.insert(*vid);
+            if chosen.len() != size {
+                return None;
+            }
+            if self.diversity_policy.validate(&chosen_profiles, bft).is_err() {
+                return None;
+            }
+            Some(chosen)
+        };
+
+        let max_possible = self.max_core_seats.min(eligible.len());
+        let mut canonical_set: Option<BTreeSet<ValidatorId>> = None;
+        if max_possible >= 4 {
+            for try_size in (4..=max_possible).rev() {
+                if let Some(res) = select_for_size(try_size) {
+                    canonical_set = Some(res);
+                    break;
+                }
+            }
         }
+        let Some(canonical_set) = canonical_set else {
+            return Err(RegistryError::InvalidLifecycleTransition(
+                "C-12: insufficient diverse eligible candidates for Glass-Break reconstitution"
+                    .into(),
+            ));
+        };
         if canonical_set != target_set {
             return Err(RegistryError::InvalidLifecycleTransition(format!(
-                "CRIT-09: reconstituted_committee {:?} does not match canonical deterministic VRNM_GB_RANK_V1 committee {:?}",
+                "C-12/CRIT-09: reconstituted_committee {:?} does not match canonical maximal deterministic VRNM_GB_RANK_V1 committee {:?}",
                 target_set, canonical_set
             )));
         }
 
-        // All pre-checks passed; apply reconstitution atomically (surviving honest ActiveCore
-        // members are NEVER demoted; only slashed offenders are ejected).
+        // All pre-checks passed; stage `tokenomics` mutations atomically before committing!
+        let mut staged_tok = tokenomics.clone();
         for &offender in &plan.slashed_offenders {
-            let _ = tokenomics.slash_validator(offender, SlashingOffense::Equivocation);
+            let _ = staged_tok.slash_validator(offender, SlashingOffense::Equivocation);
+        }
+        for &vid in &plan.reconstituted_committee {
+            let eff_epoch = recovery_epoch.max(
+                staged_tok
+                    .vault(vid)
+                    .map(|v| v.probation_end_epoch)
+                    .unwrap_or(0),
+            );
+            staged_tok
+                .promote_validator_from_probation_at_epoch(vid, eff_epoch)
+                .map_err(|e| RegistryError::TokenomicsError(e.to_string()))?;
+        }
+
+        // H-15: Transition ANY prior `ActiveCore` validator NOT in `target_set` and NOT in
+        // `offender_set` (e.g., jailed or offline mid-epoch in `TokenomicsEngine`) OUT of
+        // `ActiveCore` so post-recovery `active_core_set()` ALWAYS equals `target_set`!
+        let stale_non_target_core: Vec<ValidatorId> = active_core
+            .iter()
+            .copied()
+            .filter(|vid| !target_set.contains(vid) && !offender_set.contains(vid))
+            .collect();
+        for &vid in &stale_non_target_core {
+            if let Some(v) = staged_tok.vault(vid)
+                && v.status == crate::tokenomics::ValidatorStatus::Active
+            {
+                let _ = staged_tok.demote_validator_to_probation(vid);
+            }
+        }
+
+        *tokenomics = staged_tok;
+
+        for &offender in &plan.slashed_offenders {
             if let Some(rec) = self.records.get_mut(&offender) {
                 rec.bond_locked = 0;
                 rec.slashing_count = rec.slashing_count.saturating_add(1);
@@ -1509,26 +1654,72 @@ impl ValidatorRegistry {
                 };
             }
         }
+        for &vid in &stale_non_target_core {
+            if let Some(rec) = self.records.get_mut(&vid) {
+                match tokenomics.vault(vid) {
+                    Some(v) => {
+                        rec.bond_locked = v.bond;
+                        rec.lifecycle = match v.status {
+                            crate::tokenomics::ValidatorStatus::Jailed => {
+                                ValidatorLifecycle::Jailed {
+                                    slashed_epoch: recovery_epoch,
+                                }
+                            }
+                            crate::tokenomics::ValidatorStatus::Ejected => {
+                                ValidatorLifecycle::Ejected {
+                                    slashed_epoch: recovery_epoch,
+                                }
+                            }
+                            crate::tokenomics::ValidatorStatus::Offline => {
+                                if let Some(unlock_epoch) = v.unbonding_unlock_epoch {
+                                    ValidatorLifecycle::Unbonding {
+                                        exit_epoch: recovery_epoch,
+                                        unlock_epoch,
+                                    }
+                                } else {
+                                    ValidatorLifecycle::Jailed {
+                                        slashed_epoch: recovery_epoch,
+                                    }
+                                }
+                            }
+                            crate::tokenomics::ValidatorStatus::Probation
+                            | crate::tokenomics::ValidatorStatus::Active => {
+                                if v.bond < v.required_bond {
+                                    ValidatorLifecycle::Jailed {
+                                        slashed_epoch: recovery_epoch,
+                                    }
+                                } else {
+                                    ValidatorLifecycle::OuterPoolProbation {
+                                        joined_epoch: recovery_epoch,
+                                    }
+                                }
+                            }
+                        };
+                    }
+                    None => {
+                        rec.bond_locked = 0;
+                        rec.lifecycle = ValidatorLifecycle::Ejected {
+                            slashed_epoch: recovery_epoch,
+                        };
+                    }
+                }
+            }
+        }
         let mut activated = Vec::with_capacity(plan.reconstituted_committee.len());
         for &vid in &plan.reconstituted_committee {
-            let eff_epoch = recovery_epoch.max(
-                tokenomics
-                    .vault(vid)
-                    .map(|v| v.probation_end_epoch)
-                    .unwrap_or(0),
-            );
-            tokenomics
-                .promote_validator_from_probation_at_epoch(vid, eff_epoch)
-                .map_err(|e| RegistryError::TokenomicsError(e.to_string()))?;
             if let Some(rec) = self.records.get_mut(&vid) {
+                if let Some(v) = tokenomics.vault(vid) {
+                    rec.bond_locked = v.bond;
+                }
                 rec.lifecycle = ValidatorLifecycle::ActiveCore {
                     admitted_epoch: recovery_epoch,
                 };
             }
             activated.push(vid);
         }
+        debug_assert_eq!(self.active_core_set(), target_set);
         self.current_epoch = recovery_epoch;
-        self.epoch_core_committee = self.active_core_set();
+        self.epoch_core_committee = target_set;
         Ok(activated)
     }
 }
@@ -2045,7 +2236,6 @@ mod tests {
                 &last_safe_checkpoint.header_hash[..],
                 &last_safe_checkpoint.state_root[..],
                 &off_raw[..],
-                &verified_fbr[..],
             ],
         );
         let valid_plan = crate::glass_break::RecoveryCommitteePlan {
@@ -2498,10 +2688,23 @@ mod tests {
                 .unwrap();
         }
 
-        // M-24: Jailed probation validator (V8) can unjail OR initiate unbonding (not permanently stuck!).
+        // M-24 & H-14: Jailed probation validator (V8) can unjail via signed UnjailValidatorTx
+        // (strictly into OuterPoolProbation) OR initiate unbonding (not permanently stuck!).
         let slash_rcpt = tok.slash_validator(8, SlashingOffense::ExtendedDowntime).unwrap();
         reg.records.get_mut(&8).unwrap().lifecycle = ValidatorLifecycle::Jailed { slashed_epoch: 0 };
-        reg.unjail_validator(8, slash_rcpt.slashed_amount, &mut tok).unwrap();
+        let mut unjail_tx8 = UnjailValidatorTx {
+            chain_id: "vernam-r9".into(),
+            validator_id: 8,
+            top_up_amount: slash_rcpt.slashed_amount,
+            epoch: 0,
+            sig: ValidatorVoteSig {
+                validator_id: 8,
+                ots_sig_bytes: Vec::new(),
+                uss_tag: None,
+            },
+        };
+        unjail_tx8.sig = keys[7].sign_message(&unjail_tx8.sign_bytes());
+        reg.unjail_validator(&unjail_tx8, &auth, &mut tok).unwrap();
         assert!(matches!(
             reg.record(8).unwrap().lifecycle,
             ValidatorLifecycle::OuterPoolProbation { .. }
@@ -2582,7 +2785,8 @@ mod tests {
             }
         }
         let fbr = crate::glass_break::compute_fraud_bundle_root(&fbr_keys);
-        let new_comm = vec![3u64, 4, 5, 6];
+        // C-12: Canonical maximal diverse committee from surviving {3, 4} + outer {5, 6, 7} is size 5.
+        let new_comm = vec![3u64, 4, 5, 6, 7];
         let mut off_raw = Vec::new();
         for vid in [1u64, 2u64] {
             off_raw.extend_from_slice(&vid.to_le_bytes());
@@ -2597,7 +2801,6 @@ mod tests {
                 &cp.header_hash,
                 &cp.state_root,
                 &off_raw,
-                &fbr,
             ],
         );
         let mut plan = crate::glass_break::RecoveryCommitteePlan {
@@ -2671,5 +2874,390 @@ mod tests {
             .expect("H-19: reconstitution MUST succeed even after equivocators were already slashed");
         assert_eq!(rec, new_comm);
         assert_eq!(reg.active_core_ids(), new_comm);
+    }
+
+    #[test]
+    fn test_c12_h14_h15_m08_validator_registry_adversarial_regressions() {
+        let mut tok = TokenomicsEngine::with_defaults();
+        tok.mint_genesis_supply(500_000 * crate::tokenomics::VERN_PER_VRNM)
+            .unwrap();
+        let mut auth = ValidatorAuthRegistry::new();
+        let mut keys = Vec::new();
+        let mut genesis_vals = Vec::new();
+        for id in 1..=4u64 {
+            let k = HashOtsValidatorKey::from_seed(id, [id as u8 + 30; 32]);
+            auth.register_public_key(k.public_key());
+            genesis_vals.push(make_identity(id, &k));
+            keys.push(k);
+        }
+        let mut bond_policy = CoreBondPolicy::default();
+        bond_policy.outer_pool_probation_epochs = 1;
+        bond_policy.unbonding_epochs = 2;
+        bond_policy.rotation_window_epochs = 10;
+        bond_policy.max_bond_per_seat = Some(DEFAULT_REQUIRED_BOND);
+        let mut reg = ValidatorRegistry::from_genesis(
+            GenesisConfig {
+                chain_id: "vernam-r10".into(),
+                genesis_timestamp_secs: 1_700_000_000,
+                genesis_validators: genesis_vals,
+                bond_policy,
+                diversity_policy: QuorumDiversityPolicy::default(),
+                allow_simulated_pop: false,
+                max_core_seats: 7,
+            },
+            &mut tok,
+        )
+        .unwrap();
+
+        // Enroll 6 OuterPoolProbation candidates V5..=V10 with diverse profiles.
+        for id in 5..=10u64 {
+            let k = HashOtsValidatorKey::from_seed(id, [id as u8 + 80; 32]);
+            auth.register_public_key(k.public_key());
+            let ident = make_identity(id, &k);
+            let mut btx = BondValidatorTx {
+                chain_id: "vernam-r10".into(),
+                identity: ident,
+                bond_amount: DEFAULT_REQUIRED_BOND,
+                epoch: 0,
+                sig: ValidatorVoteSig {
+                    validator_id: id,
+                    ots_sig_bytes: Vec::new(),
+                    uss_tag: None,
+                },
+            };
+            btx.sig = k.sign_message(&btx.sign_bytes());
+            reg.submit_bond_tx(&btx, &auth, &mut tok).unwrap();
+            reg.record_verified_pop(id, 0, PopTransportProvenance::Tier1EtsiQkd)
+                .unwrap();
+            keys.push(k);
+        }
+
+        // 1. H-14: Unjail requires valid signature AND strictly demotes a jailed ActiveCore
+        // validator into OuterPoolProbation (and Probation in TokenomicsEngine), NEVER directly
+        // jumping back into ActiveCore!
+        let mut reg_h14 = reg.clone();
+        let mut tok_h14 = tok.clone();
+        let slash_v1 = tok_h14
+            .slash_validator(1, SlashingOffense::InconsistentMpcShare)
+            .unwrap();
+        reg_h14.records.get_mut(&1).unwrap().lifecycle =
+            ValidatorLifecycle::Jailed { slashed_epoch: 0 };
+        // Forged signature (signed by V2 instead of V1) MUST be rejected!
+        let mut bad_unjail = UnjailValidatorTx {
+            chain_id: "vernam-r10".into(),
+            validator_id: 1,
+            top_up_amount: slash_v1.slashed_amount,
+            epoch: 0,
+            sig: ValidatorVoteSig {
+                validator_id: 1,
+                ots_sig_bytes: Vec::new(),
+                uss_tag: None,
+            },
+        };
+        bad_unjail.sig = keys[1].sign_message(&bad_unjail.sign_bytes());
+        assert!(
+            reg_h14.unjail_validator(&bad_unjail, &auth, &mut tok_h14).is_err(),
+            "H-14: forged UnjailValidatorTx MUST be rejected"
+        );
+        // Valid V1-signed UnjailValidatorTx demotes V1 to OuterPoolProbation (NOT ActiveCore)!
+        let mut ok_unjail = bad_unjail;
+        ok_unjail.sig = keys[0].sign_message(&ok_unjail.sign_bytes());
+        reg_h14
+            .unjail_validator(&ok_unjail, &auth, &mut tok_h14)
+            .expect("H-14: valid signed UnjailValidatorTx must succeed");
+        assert!(
+            matches!(
+                reg_h14.record(1).unwrap().lifecycle,
+                ValidatorLifecycle::OuterPoolProbation { .. }
+            ),
+            "H-14: unjailed ActiveCore validator MUST re-enter OuterPoolProbation, NOT ActiveCore"
+        );
+        assert_eq!(
+            tok_h14.vault(1).unwrap().status,
+            crate::tokenomics::ValidatorStatus::Probation
+        );
+
+        // 2. M-08: Misaligned tokenomics epoch (`probation_end_epoch > epoch`) MUST NOT stall
+        // `rotate_epoch_committee_with_tokenomics` or partially mutate `TokenomicsEngine`!
+        let mut reg_m08 = reg.clone();
+        let mut tok_m08 = tok.clone();
+        // Advance tok_m08 to epoch 1 while reg_m08 is still at epoch 0, then bond V11.
+        let _ = tok_m08.settle_epoch();
+        let k11 = HashOtsValidatorKey::from_seed(11, [0xB1; 32]);
+        auth.register_public_key(k11.public_key());
+        let mut btx11 = BondValidatorTx {
+            chain_id: "vernam-r10".into(),
+            identity: make_identity(11, &k11),
+            bond_amount: DEFAULT_REQUIRED_BOND,
+            epoch: 0,
+            sig: ValidatorVoteSig {
+                validator_id: 11,
+                ots_sig_bytes: Vec::new(),
+                uss_tag: None,
+            },
+        };
+        btx11.sig = k11.sign_message(&btx11.sign_bytes());
+        reg_m08.submit_bond_tx(&btx11, &auth, &mut tok_m08).unwrap();
+        reg_m08
+            .record_verified_pop(11, 0, PopTransportProvenance::Tier1EtsiQkd)
+            .unwrap();
+        let beacon_e1 = EpochBeaconOutput {
+            epoch: 1,
+            gamma: 42u128,
+            qualified_validators: vec![1, 2, 3, 4],
+            reconstructed_validators: Vec::new(),
+            disqualified_validators: Vec::new(),
+        };
+        // Rotation to epoch 1 must succeed cleanly without stalling on V11's probation_end_epoch!
+        let rot = reg_m08
+            .rotate_epoch_committee_with_tokenomics(&beacon_e1, [0x22; 32], &mut tok_m08)
+            .expect("M-08: misaligned probation_end_epoch must not stall epoch rotation");
+        assert!(
+            !rot.promoted_to_core.contains(&11),
+            "M-08: V11 whose tokenomics probation has not elapsed must be skipped cleanly"
+        );
+
+        // 3. C-12 + H-15:
+        //    (a) Forged height-0 `state_root` MUST be rejected (eliminates recovery-seed grinding).
+        //    (b) Once checkpoint H=10 is anchored, rolling back to H=0 or H=5 MUST be rejected.
+        //    (c) Shrinking reconstituted_committee to 4 when canonical maximal diverse size is 7
+        //        MUST be rejected.
+        //    (d) H-15: Jailed non-offender ActiveCore V1 MUST be transitioned out of ActiveCore
+        //        during Glass-Break so `active_core_ids()` matches `reconstituted_committee`!
+        let mut reg_gb = reg.clone();
+        let mut tok_gb = tok.clone();
+
+        // Build verified equivocation certs for V3, V4 (> f = 1 of 4).
+        let eq_a = BlockHeader {
+            shard_id: 0,
+            height: 11,
+            epoch: 0,
+            view: 0,
+            proposer_id: 3,
+            prev_header_hash: GENESIS_HEADER_HASH,
+            tx_root: [0x11; 32],
+            state_root: [0xA1; 32],
+            validator_set_root: [0x33; 32],
+            nullifier_root: [0x44; 32],
+            total_minted: 0,
+            total_burned: 0,
+            circulating_supply: 0,
+            timestamp_secs: 11,
+        };
+        let mut eq_b = eq_a.clone();
+        eq_b.state_root = [0xB2; 32];
+        let mut certs = Vec::new();
+        let mut fbr_keys = BTreeSet::new();
+        for vid in [3u64, 4u64] {
+            let eq = EquivocationProof {
+                validator_id: vid,
+                height: 11,
+                view_a: 0,
+                view_b: 0,
+                phase: VotePhase::Commit,
+                phase_b: None,
+                sig_a: keys[(vid - 1) as usize]
+                    .sign_message(&eq_a.vote_sign_bytes(VotePhase::Commit)),
+                header_a: eq_a.clone(),
+                sig_b: keys[(vid - 1) as usize]
+                    .sign_message(&eq_b.vote_sign_bytes(VotePhase::Commit)),
+                header_b: eq_b.clone(),
+            };
+            let c =
+                crate::glass_break::UniversalFraudCert::from_verified_equivocation(0, &eq, &auth)
+                    .unwrap();
+            for k in c.canonical_offender_offense_keys() {
+                fbr_keys.insert(k);
+            }
+            certs.push(c);
+        }
+        let fbr = crate::glass_break::compute_fraud_bundle_root(&fbr_keys);
+        let fraud_ctx = crate::glass_break::UniversalFraudVerifyContext::default();
+
+        // (a) C-12: Unanchored height-0 with grinded state_root MUST be rejected!
+        let forged_cp0 = crate::safety_finality::SubjectiveCheckpoint {
+            height: 0,
+            header_hash: reg_gb.genesis_hash(),
+            state_root: [0xDE; 32], // Forged / grinded state_root != genesis_state_root!
+            validator_set_root: reg_gb.genesis_validator_set_root(),
+        };
+        let mut off_raw = Vec::new();
+        for vid in [3u64, 4u64] {
+            off_raw.extend_from_slice(&vid.to_le_bytes());
+        }
+        let make_seed = |cp: &crate::safety_finality::SubjectiveCheckpoint| {
+            crate::safety_finality::domain_digest_256(
+                b"VRNM_GLASS_BREAK_V3",
+                &[
+                    &0u16.to_le_bytes(),
+                    &0u64.to_le_bytes(),
+                    &0u128.to_le_bytes(),
+                    &cp.height.to_le_bytes(),
+                    &cp.header_hash,
+                    &cp.state_root,
+                    &off_raw,
+                ],
+            )
+        };
+        let bad_cp0_plan = crate::glass_break::RecoveryCommitteePlan {
+            shard_id: 0,
+            compromised_epoch: 0,
+            recovery_epoch: 1,
+            last_safe_checkpoint: forged_cp0.clone(),
+            slashed_offenders: vec![3, 4],
+            reconstituted_committee: vec![1, 2, 5, 6],
+            recovery_seed: make_seed(&forged_cp0),
+            fraud_bundle_root: fbr,
+        };
+        let mut bad_cp0_hdr = bad_cp0_plan.build_genesis_header();
+        let m0 = bad_cp0_hdr.sign_bytes();
+        for &vid in &bad_cp0_plan.reconstituted_committee {
+            bad_cp0_hdr
+                .signatures
+                .push(keys[(vid - 1) as usize].sign_message(&m0));
+        }
+        assert!(
+            reg_gb
+                .reconstitute_after_glass_break(
+                    &bad_cp0_plan,
+                    &bad_cp0_hdr,
+                    &certs,
+                    &fraud_ctx,
+                    &auth,
+                    &mut tok_gb,
+                )
+                .is_err(),
+            "C-12: forged height-0 state_root MUST be rejected"
+        );
+
+        // (b) C-12: Anchor checkpoints at H=5 and H=10; rolling back to H=5 MUST be rejected!
+        let cp5 = crate::safety_finality::SubjectiveCheckpoint {
+            height: 5,
+            header_hash: [0x55; 32],
+            state_root: [0x56; 32],
+            validator_set_root: [0x57; 32],
+        };
+        let cp10 = crate::safety_finality::SubjectiveCheckpoint {
+            height: 10,
+            header_hash: [0xAA; 32],
+            state_root: [0xAB; 32],
+            validator_set_root: [0xAC; 32],
+        };
+        reg_gb.record_safe_checkpoint(cp5.clone());
+        reg_gb.record_safe_checkpoint(cp10.clone());
+
+        let rollback_plan = crate::glass_break::RecoveryCommitteePlan {
+            shard_id: 0,
+            compromised_epoch: 0,
+            recovery_epoch: 1,
+            last_safe_checkpoint: cp5.clone(),
+            slashed_offenders: vec![3, 4],
+            reconstituted_committee: vec![1, 2, 5, 6],
+            recovery_seed: make_seed(&cp5),
+            fraud_bundle_root: fbr,
+        };
+        let mut rb_hdr = rollback_plan.build_genesis_header();
+        let m_rb = rb_hdr.sign_bytes();
+        for &vid in &rollback_plan.reconstituted_committee {
+            rb_hdr
+                .signatures
+                .push(keys[(vid - 1) as usize].sign_message(&m_rb));
+        }
+        assert!(
+            reg_gb
+                .reconstitute_after_glass_break(
+                    &rollback_plan,
+                    &rb_hdr,
+                    &certs,
+                    &fraud_ctx,
+                    &auth,
+                    &mut tok_gb,
+                )
+                .is_err(),
+            "C-12: historical checkpoint rollback to H=5 when latest is H=10 MUST be rejected"
+        );
+
+        // (c) & (d): Jail ActiveCore V1 mid-epoch in TokenomicsEngine (H-15) while V1's registry
+        // record is still ActiveCore! Eligible pool is now {2 (core), 5, 6, 7, 8, 9, 10} = 7
+        // diverse candidates -> canonical maximal committee size is 7 (all of {2, 5, 6, 7, 8, 9, 10})!
+        let _ = tok_gb
+            .slash_validator(1, SlashingOffense::InconsistentMpcShare)
+            .unwrap();
+        let seed10 = make_seed(&cp10);
+
+        // C-12: Trying to shrink committee to size 4 when canonical maximal size is 7 MUST fail!
+        let shrunk_plan = crate::glass_break::RecoveryCommitteePlan {
+            shard_id: 0,
+            compromised_epoch: 0,
+            recovery_epoch: 1,
+            last_safe_checkpoint: cp10.clone(),
+            slashed_offenders: vec![3, 4],
+            reconstituted_committee: vec![2, 5, 6, 7],
+            recovery_seed: seed10,
+            fraud_bundle_root: fbr,
+        };
+        let mut sh_hdr = shrunk_plan.build_genesis_header();
+        let m_sh = sh_hdr.sign_bytes();
+        for &vid in &shrunk_plan.reconstituted_committee {
+            sh_hdr
+                .signatures
+                .push(keys[(vid - 1) as usize].sign_message(&m_sh));
+        }
+        assert!(
+            reg_gb
+                .reconstitute_after_glass_break(
+                    &shrunk_plan,
+                    &sh_hdr,
+                    &certs,
+                    &fraud_ctx,
+                    &auth,
+                    &mut tok_gb,
+                )
+                .is_err(),
+            "C-12: shrinking committee size below canonical maximal diverse size MUST be rejected"
+        );
+
+        // Canonical maximal diverse committee of size 7: {2, 5, 6, 7, 8, 9, 10} (all 7 eligible!).
+        let canonical_7 = vec![2u64, 5, 6, 7, 8, 9, 10];
+        let full_plan = crate::glass_break::RecoveryCommitteePlan {
+            shard_id: 0,
+            compromised_epoch: 0,
+            recovery_epoch: 1,
+            last_safe_checkpoint: cp10,
+            slashed_offenders: vec![3, 4],
+            reconstituted_committee: canonical_7.clone(),
+            recovery_seed: seed10,
+            fraud_bundle_root: fbr,
+        };
+        let mut full_hdr = full_plan.build_genesis_header();
+        let m_full = full_hdr.sign_bytes();
+        for &vid in &canonical_7 {
+            full_hdr
+                .signatures
+                .push(keys[(vid - 1) as usize].sign_message(&m_full));
+        }
+        let activated = reg_gb
+            .reconstitute_after_glass_break(
+                &full_plan,
+                &full_hdr,
+                &certs,
+                &fraud_ctx,
+                &auth,
+                &mut tok_gb,
+            )
+            .expect("C-12 & H-15: canonical maximal reconstitution must succeed");
+        assert_eq!(activated, canonical_7);
+        assert_eq!(
+            reg_gb.active_core_ids(),
+            canonical_7,
+            "H-15: jailed non-offender V1 MUST be transitioned out of ActiveCore (no committee split!)"
+        );
+        assert!(
+            matches!(
+                reg_gb.record(1).unwrap().lifecycle,
+                ValidatorLifecycle::Jailed { .. }
+            ),
+            "H-15: jailed V1 lifecycle must be synced to Jailed"
+        );
     }
 }

@@ -1366,7 +1366,7 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
             next_height,
             epoch,
             txs,
-            verifier,
+            Some(verifier),
             false,
         )
         .map_err(|(kind, _)| kind)?;
@@ -1546,7 +1546,7 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
         height: u64,
         epoch: u64,
         txs: &[ValidatedTx],
-        verifier: &V,
+        verifier: Option<&V>,
         readonly: bool,
     ) -> Result<(BTreeMap<[u8; 32], u64>, BTreeSet<NullifierKey>, SupplySnapshot), (FraudProofKind, usize)>
     {
@@ -1557,10 +1557,16 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
         let mut minted_this_block = false;
 
         let verify_tx = |tx: &ValidatedTx, idx: usize| -> Result<NullifierKey, (FraudProofKind, usize)> {
+            let Some(v) = verifier else {
+                // C-10: Deterministic signature-free replay for full-table InvalidStateRoot
+                // fraud proofs so AuthTier::ItUss transactions can NEVER immunize forged
+                // state_root or nullifier_root commitments against stateless light clients.
+                return Ok((tx.sender_addr, tx.ots_leaf_index));
+            };
             let res = if readonly {
-                verifier.verify_tx_auth_readonly(tx, height)
+                v.verify_tx_auth_readonly(tx, height)
             } else {
-                verifier.verify_tx_auth_at_height(tx, height)
+                v.verify_tx_auth_at_height(tx, height)
             };
             res.map_err(|_| (FraudProofKind::InvalidSignature, idx))
         };
@@ -1698,10 +1704,12 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
                     }
                     let nkey = verify_tx(tx, idx)?;
                     // C-10: Require cryptographic committee quorum / shielded-note withdrawal
-                    // authorization bound to `shielded_pool_locked` before any pool debit!
-                    verifier
-                        .verify_shield_withdraw_auth(tx, height)
-                        .map_err(|_| (FraudProofKind::InvalidSignature, idx))?;
+                    // authorization bound to `shielded_pool_locked` before any pool debit (skipped
+                    // only in signature-free InvalidStateRoot replay where `verifier` is `None`).
+                    if let Some(v) = verifier {
+                        v.verify_shield_withdraw_auth(tx, height)
+                            .map_err(|_| (FraudProofKind::InvalidSignature, idx))?;
+                    }
                     if nullifiers.contains(&nkey) {
                         return Err((FraudProofKind::SpentNullifierReplay, idx));
                     }
@@ -1812,7 +1820,7 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
             bad_header.height,
             bad_header.epoch,
             txs,
-            verifier,
+            Some(verifier),
             true,
         ) {
             Ok((next_bal, next_nulls, next_supply)) => {
@@ -2511,20 +2519,27 @@ pub fn verify_state_fraud_proof_with_epoch_minted<H: StateHash256, V: TxAuthVeri
             if tx.kind == TxKind::MintSubsidy {
                 return Err(FraudProofVerifyError::ProofDoesNotDemonstrateFraud);
             }
+            // C-09: For ShieldWithdraw, ALWAYS verify the publicly-verifiable VSW2 committee
+            // withdrawal certificate BEFORE checking `verify_tx_auth_for_fraud_proof` so an
+            // `AuthTier::ItUss` wrapper can NEVER short-circuit and immunize a missing/forged
+            // committee withdrawal quorum against stateless 1-of-N fraud proofs!
+            let shield_withdraw_local_missing = if tx.kind == TxKind::ShieldWithdraw {
+                match verifier.verify_shield_withdraw_auth(tx, proof.bad_header.height) {
+                    Ok(()) => false,
+                    Err(e) if e.is_non_slashable_local_state() => true,
+                    Err(_) => return Ok(()),
+                }
+            } else {
+                false
+            };
             // C-03 & C-07: Use non-mutating `verify_tx_auth_for_fraud_proof` strictly at
             // `proof.bad_header.height` (NEVER live `current_height`!), and NEVER slash honest
             // validators for non-public/local USS state errors (`UnverifiableStatelessly`,
             // `LocalUssSlotBurned`, `LocalUssSlotNotFound`, `LocalAuthTierPolicyMismatch`)!
             match verifier.verify_tx_auth_for_fraud_proof(tx, proof.bad_header.height) {
                 Ok(_) => {
-                    if tx.kind == TxKind::ShieldWithdraw {
-                        match verifier.verify_shield_withdraw_auth(tx, proof.bad_header.height) {
-                            Ok(()) => Err(FraudProofVerifyError::ProofDoesNotDemonstrateFraud),
-                            Err(e) if e.is_non_slashable_local_state() => {
-                                Err(FraudProofVerifyError::MissingWitness)
-                            }
-                            Err(_) => Ok(()),
-                        }
+                    if shield_withdraw_local_missing {
+                        Err(FraudProofVerifyError::MissingWitness)
                     } else {
                         Err(FraudProofVerifyError::ProofDoesNotDemonstrateFraud)
                     }
@@ -3046,6 +3061,10 @@ pub fn verify_state_fraud_proof_with_epoch_minted<H: StateHash256, V: TxAuthVeri
             } else {
                 0
             };
+            // C-10: Replay deterministic balance, nullifier, and supply transitions directly
+            // without invoking stateful `TxAuthVerifier`, so `AuthTier::ItUss` transactions can
+            // NEVER immunize forged new-account `state_root` or erased `nullifier_root` headers
+            // on stateless light clients or `FinalityGuard`!
             let (post_bal, post_nulls, post_supply) =
                 DeterministicStateEngine::<H>::simulate_block_inner(
                     &bal_map,
@@ -3055,7 +3074,7 @@ pub fn verify_state_fraud_proof_with_epoch_minted<H: StateHash256, V: TxAuthVeri
                     proof.bad_header.height,
                     proof.bad_header.epoch,
                     txs,
-                    verifier,
+                    None::<&V>,
                     true,
                 )
                 .map_err(|_| FraudProofVerifyError::ProofDoesNotDemonstrateFraud)?;
@@ -3889,5 +3908,158 @@ mod tests {
         assert!(wire_dup.len() <= COMPACT_FRAUD_MAX_BYTES);
         let dec_dup = StateFraudProof::from_compact_fraud_bytes(&wire_dup).unwrap();
         verify_state_fraud_proof::<DefaultFieldSpongeHash256, _>(&dec_dup, &verifier).unwrap();
+    }
+
+    #[test]
+    fn test_c09_c10_it_uss_never_immunizes_shield_withdraw_or_forged_roots() {
+        /// Stateless verifier simulating `BorrowedPublicTxAuthVerifier`:
+        /// - Returns `UnverifiableStatelessly` for `AuthTier::ItUss` user tx auth,
+        /// - Publicly rejects `ShieldWithdraw` transactions lacking a `VSW2` committee cert.
+        struct StatelessItUssVerifier;
+        impl TxAuthVerifier for StatelessItUssVerifier {
+            fn verify_tx_auth(&self, tx: &ValidatedTx) -> Result<NullifierKey, TxAuthError> {
+                if tx.auth_payload.starts_with(b"ITUSS") {
+                    return Err(TxAuthError::UnverifiableStatelessly);
+                }
+                Ok((tx.sender_addr, tx.ots_leaf_index))
+            }
+
+            fn verify_shield_withdraw_auth(
+                &self,
+                tx: &ValidatedTx,
+                _block_height: u64,
+            ) -> Result<(), TxAuthError> {
+                if tx.auth_payload.starts_with(b"VSW2") {
+                    Ok(())
+                } else {
+                    Err(TxAuthError::InvalidSignature)
+                }
+            }
+        }
+
+        /// Stateful full-node verifier that accepts `ITUSS` user auth (local USS share present)
+        /// while still requiring `VSW2` for `ShieldWithdraw`.
+        struct FullNodeItUssVerifier;
+        impl TxAuthVerifier for FullNodeItUssVerifier {
+            fn verify_tx_auth(&self, tx: &ValidatedTx) -> Result<NullifierKey, TxAuthError> {
+                if tx.auth_payload.starts_with(b"ITUSS") || tx.auth_payload.starts_with(b"VSW2") {
+                    Ok((tx.sender_addr, tx.ots_leaf_index))
+                } else {
+                    Err(TxAuthError::InvalidSignature)
+                }
+            }
+
+            fn verify_shield_withdraw_auth(
+                &self,
+                tx: &ValidatedTx,
+                _block_height: u64,
+            ) -> Result<(), TxAuthError> {
+                if tx.auth_payload.starts_with(b"VSW2") {
+                    Ok(())
+                } else {
+                    Err(TxAuthError::InvalidSignature)
+                }
+            }
+        }
+
+        let full_v = FullNodeItUssVerifier;
+        let stateless_v = StatelessItUssVerifier;
+        let alice = [0xA1u8; 32];
+        let fresh_bob = [0xB2u8; 32]; // Brand-new account not in pre-state (forces full-table path!)
+
+        let mut engine = DeterministicStateEngine::<DefaultFieldSpongeHash256>::genesis();
+        let mint_tx = ValidatedTx {
+            kind: TxKind::MintSubsidy,
+            sender_addr: [0u8; 32],
+            recipient_addr: alice,
+            amount: 1_000,
+            fee_burn: 0,
+            ots_leaf_index: 0,
+            auth_payload: Vec::new(),
+        };
+        let dep_tx = ValidatedTx {
+            kind: TxKind::ShieldDeposit,
+            sender_addr: alice,
+            recipient_addr: [0u8; 32],
+            amount: 500,
+            fee_burn: 0,
+            ots_leaf_index: 1,
+            auth_payload: b"ITUSS_DEPOSIT".to_vec(),
+        };
+        let h1 = engine
+            .apply_block_verified_at_epoch(0, &[mint_tx, dep_tx], &full_v)
+            .unwrap();
+
+        // C-09: Malicious quorum crafts ShieldWithdraw wrapping an `ITUSS` payload with ZERO VSW2 cert!
+        let bad_withdraw = ValidatedTx {
+            kind: TxKind::ShieldWithdraw,
+            sender_addr: alice,
+            recipient_addr: alice,
+            amount: 500,
+            fee_burn: 0,
+            ots_leaf_index: 2,
+            auth_payload: b"ITUSS_NO_VSW2".to_vec(),
+        };
+        let wd_leaves = vec![bad_withdraw.leaf_hash::<DefaultFieldSpongeHash256>()];
+        let bad_wd_hdr = BlockValidityHeader {
+            height: 2,
+            epoch: 0,
+            prev_block_hash: h1.header_hash::<DefaultFieldSpongeHash256>(),
+            state_root: h1.state_root,
+            tx_root: compute_merkle_root::<DefaultFieldSpongeHash256>(&wd_leaves),
+            nullifier_root: h1.nullifier_root,
+            supply: h1.supply,
+        };
+        let fp_c09 = engine
+            .audit_proposed_block(&bad_wd_hdr, &[bad_withdraw], &full_v)
+            .unwrap_err();
+        assert_eq!(fp_c09.kind, FraudProofKind::InvalidSignature);
+        verify_state_fraud_proof::<DefaultFieldSpongeHash256, _>(&fp_c09, &stateless_v)
+            .expect("C-09: stateless verifier MUST accept ShieldWithdraw fraud proof even when wrapped in ItUss");
+
+        // C-10: Block containing a valid `ITUSS` transfer to a brand-new account `fresh_bob`
+        // (triggering full-table InvalidStateRoot) with a forged `state_root` AND a forged
+        // `nullifier_root` MUST verify cleanly on the stateless verifier (ZERO ItUss immunity)!
+        let it_tx = ValidatedTx {
+            kind: TxKind::ExpressTransfer,
+            sender_addr: alice,
+            recipient_addr: fresh_bob,
+            amount: 100,
+            fee_burn: 0,
+            ots_leaf_index: 3,
+            auth_payload: b"ITUSS_VALID_TRANSFER".to_vec(),
+        };
+        let it_leaves = vec![it_tx.leaf_hash::<DefaultFieldSpongeHash256>()];
+        let mut forged_state_hdr = BlockValidityHeader {
+            height: 2,
+            epoch: 0,
+            prev_block_hash: h1.header_hash::<DefaultFieldSpongeHash256>(),
+            state_root: [0xEE; 32], // Forged state_root!
+            tx_root: compute_merkle_root::<DefaultFieldSpongeHash256>(&it_leaves),
+            nullifier_root: h1.nullifier_root, // Erased nullifier_root too!
+            supply: h1.supply,
+        };
+        let fp_c10 = engine
+            .audit_proposed_block(&forged_state_hdr, &[it_tx.clone()], &full_v)
+            .unwrap_err();
+        assert_eq!(fp_c10.kind, FraudProofKind::InvalidStateRoot);
+        assert!(fp_c10.pre_state_accounts.is_some());
+        verify_state_fraud_proof::<DefaultFieldSpongeHash256, _>(&fp_c10, &stateless_v)
+            .expect("C-10: stateless verifier MUST accept full-table InvalidStateRoot with ItUss tx");
+
+        // Soundness check: honest post-state & post-nullifier roots MUST still be rejected!
+        let h2_honest = engine
+            .apply_block_verified_at_epoch(0, &[it_tx], &full_v)
+            .unwrap();
+        forged_state_hdr.state_root = h2_honest.state_root;
+        forged_state_hdr.nullifier_root = h2_honest.nullifier_root;
+        forged_state_hdr.supply = h2_honest.supply;
+        let mut fake_fp = fp_c10;
+        fake_fp.bad_header = forged_state_hdr;
+        assert!(
+            verify_state_fraud_proof::<DefaultFieldSpongeHash256, _>(&fake_fp, &stateless_v)
+                .is_err(),
+            "C-10: honest block with ItUss tx MUST NEVER be falsely slashed"
+        );
     }
 }

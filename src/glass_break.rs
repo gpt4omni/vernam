@@ -145,17 +145,11 @@ pub fn spdz_blame_sign_bytes(
     .to_vec()
 }
 
-/// Canonical signing payload binding offending shard proposers/validators to a `ShardCheckpointHeader` (C-06).
-pub fn shard_delta_sign_bytes(shard_id: u16, epoch: u64, bad_header_bytes: &[u8]) -> Vec<u8> {
-    domain_digest_256(
-        b"VRNM_SHARD_DELTA_ATTEST_V2",
-        &[
-            &shard_id.to_le_bytes(),
-            &epoch.to_le_bytes(),
-            bad_header_bytes,
-        ],
-    )
-    .to_vec()
+/// Canonical signing payload binding offending shard proposers/validators to a `ShardCheckpointHeader`
+/// under the exact production `VRNM_SHARD_CHECKPOINT_V4` domain used by
+/// `ShardCheckpointHeader::signing_bytes()` (C-06, C-11).
+pub fn shard_delta_sign_bytes(_shard_id: u16, _epoch: u64, bad_header_bytes: &[u8]) -> Vec<u8> {
+    crate::keccak::sha3_256_domain(b"VRNM_SHARD_CHECKPOINT_V4", bad_header_bytes).to_vec()
 }
 
 /// Canonical signing payload binding an authenticated signer to a `DelegationCapBreach` proof (C-06).
@@ -297,6 +291,45 @@ pub fn decode_dcbq_evidence(bytes: &[u8]) -> Result<&[u8], GlassBreakError> {
     if bytes.len() != 6 + inner_len {
         return Err(GlassBreakError::InvalidProof(
             "DCBQ evidence length mismatch".into(),
+        ));
+    }
+    Ok(&bytes[6..])
+}
+
+/// Encode self-authenticating `CHDQ` channel-dispute evidence (`b"CHDQ" | inner_len(2) | inner`, M-07).
+///
+/// Relies strictly on the payer's embedded `VRNM_STR_UCLOSE_V4` close-claim WOTS+ signature and
+/// newer-checkpoint WOTS+ signature verified by `ChannelDisputeProof::verify_dispute` against the
+/// on-chain `payer_hash_anchor`, without requiring an unobtainable validator consensus signature.
+pub fn encode_chdq_evidence(inner: &[u8]) -> Result<Vec<u8>, GlassBreakError> {
+    let inner_len = u16::try_from(inner.len()).map_err(|_| GlassBreakError::CertTooLarge {
+        actual: inner.len(),
+        max: MAX_COMPACT_EVIDENCE_BYTES,
+    })?;
+    let mut out = Vec::with_capacity(6 + inner.len());
+    out.extend_from_slice(b"CHDQ");
+    out.extend_from_slice(&inner_len.to_le_bytes());
+    out.extend_from_slice(inner);
+    if out.len() > MAX_COMPACT_EVIDENCE_BYTES {
+        return Err(GlassBreakError::CertTooLarge {
+            actual: out.len(),
+            max: MAX_COMPACT_EVIDENCE_BYTES,
+        });
+    }
+    Ok(out)
+}
+
+/// Decode self-authenticating `CHDQ` channel-dispute evidence (`b"CHDQ" | inner_len(2) | inner`, M-07).
+pub fn decode_chdq_evidence(bytes: &[u8]) -> Result<&[u8], GlassBreakError> {
+    if bytes.len() < 6 || &bytes[0..4] != b"CHDQ" {
+        return Err(GlassBreakError::InvalidProof(
+            "malformed CHDQ evidence envelope".into(),
+        ));
+    }
+    let inner_len = u16::from_le_bytes(bytes[4..6].try_into().unwrap()) as usize;
+    if bytes.len() != 6 + inner_len {
+        return Err(GlassBreakError::InvalidProof(
+            "CHDQ evidence length mismatch".into(),
         ));
     }
     Ok(&bytes[6..])
@@ -1112,7 +1145,9 @@ impl UniversalFraudCert {
                         "ShardDeltaFraud header metadata mismatch".into(),
                     ));
                 }
-                let sign_msg = shard_delta_sign_bytes(self.shard_id, self.epoch, &hdr_bytes);
+                // C-11: Verify offender signatures against `ShardCheckpointHeader::signing_bytes()`
+                // (`VRNM_SHARD_CHECKPOINT_V4`), matching real production shard committee signatures!
+                let sign_msg = sdfp.bad_header.signing_bytes();
                 verify_exact_offender_sigs(&sign_msg, &sigs)?;
                 sdfp.verify_fraud(derived_gamma)
                     .map_err(|e| GlassBreakError::InvalidProof(e.to_string()))?;
@@ -1231,12 +1266,12 @@ impl UniversalFraudCert {
                 Ok(())
             }
             UniversalFraudKind::ChannelDispute => {
-                // H-25 & C-11: Verify the cheating payer's ORIGINAL unilateral close claim
-                // signature (never a voluntary post-hoc offender signature over the dispute!)
-                // AND allow disputing whenever `newer_cumulative > stale_cumulative` OR
-                // `(newer_seq > stale_seq && newer_cumulative >= stale_cumulative)`.
-                let (_prefix, inner, sigs) =
-                    decode_authenticated_evidence(&self.evidence_bytes, b"CHDQ", 0)?;
+                // H-25, C-11 & M-07: Rely directly on `ChannelDisputeProof::verify_dispute`
+                // (which verifies BOTH the payer's `VRNM_STR_UCLOSE_V4` close-claim WOTS+
+                // signature on leaf `STREAM_CLOSE_RESERVED_LEAF` AND the newer-checkpoint WOTS+
+                // signature against the on-chain `payer_hash_anchor`), without requiring an
+                // unobtainable validator consensus signature over `VRNM_CHAN_UNILATERAL_CLOSE_V3`!
+                let inner = decode_chdq_evidence(&self.evidence_bytes)?;
                 let disp =
                     crate::it_stream_channel::ChannelDisputeProof::from_compact_fraud_bytes(inner)
                         .ok_or_else(|| {
@@ -1279,13 +1314,6 @@ impl UniversalFraudCert {
                         "ChannelDisputeProof failed anchored cryptographic verification".into(),
                     ));
                 }
-                let claim_msg = unilateral_close_claim_sign_bytes(
-                    self.shard_id,
-                    disp.channel_id,
-                    disp.stale_seq,
-                    disp.stale_cumulative,
-                );
-                verify_exact_offender_sigs(&claim_msg, &sigs)?;
                 Ok(())
             }
         }
@@ -1933,6 +1961,34 @@ impl GlassBreakCoordinator {
             return Ok((0, self.is_frozen()));
         }
 
+        // H-13: Pre-compute whether this cert will prove a new active offender, slash any bond, or
+        // add distinct offense keys for an already-proven active offender, and check storage
+        // capacity BEFORE mutating `proven_offenders` or `tokenomics`!
+        let will_prove_new_active = cert
+            .offenders
+            .iter()
+            .any(|vid| self.active_committee.contains(vid) && !self.proven_offenders.contains(vid));
+        let will_slash_bond = cert.offenders.iter().any(|&vid| {
+            tokenomics.vault(vid).is_some_and(|v| {
+                v.bond > 0 && v.status != crate::tokenomics::ValidatorStatus::Ejected
+            })
+        });
+        let touches_active_committee = cert
+            .offenders
+            .iter()
+            .any(|vid| self.active_committee.contains(vid));
+        let will_store_primary = will_prove_new_active || will_slash_bond;
+        if will_store_primary && self.fraud_certs.len() >= MAX_STORED_FRAUD_CERTS {
+            return Err(GlassBreakError::InvalidProof(
+                "fraud_certs storage capacity reached".into(),
+            ));
+        }
+        // Order-independent cross-gossip convergence (H-13): even if an active offender was already
+        // proven/ejected by an earlier cert, still record distinct `per_offender_keys` while below
+        // half capacity (reserving the upper half exclusively for primary slashing/freeze certs!).
+        let will_store_secondary =
+            !will_store_primary && touches_active_committee && self.fraud_certs.len() < MAX_STORED_FRAUD_CERTS / 2;
+
         // C-11: Only count offenders who are CURRENT members of `self.active_committee` and NOT
         // already proven/ejected toward triggering a new safety freeze! Non-committee outsiders
         // or already-ejected 0-bond validators can NEVER freeze any shard.
@@ -1948,19 +2004,15 @@ impl GlassBreakCoordinator {
             }
         }
 
-        // C-07 & H-16: Record per-`(offender_vid, offense)` keys so split/merged offender subsets
-        // always yield the exact same `fraud_bundle_root`, and never consume `fraud_certs`
-        // capacity for redundant certs that neither prove any new active offender nor slash bond.
-        if newly_proven_active_offenders > 0 || total_slashed > 0 {
-            if self.fraud_certs.len() >= MAX_STORED_FRAUD_CERTS {
-                return Err(GlassBreakError::InvalidProof(
-                    "fraud_certs storage capacity reached".into(),
-                ));
-            }
+        // C-07, H-16 & H-13: Record per-`(offender_vid, offense)` keys order-independently so
+        // cross-gossiped cert order NEVER splits `proven_offense_keys` or `fraud_bundle_root`!
+        if newly_proven_active_offenders > 0 || total_slashed > 0 || will_store_secondary {
             for k in per_offender_keys {
                 self.proven_offense_keys.insert(k);
             }
-            self.fraud_certs.insert(offense_key, cert);
+            if self.fraud_certs.len() < MAX_STORED_FRAUD_CERTS {
+                self.fraud_certs.insert(offense_key, cert);
+            }
         }
 
         let active_offenders = self
@@ -2030,7 +2082,8 @@ impl GlassBreakCoordinator {
 
         // Compute deterministic subset-invariant fraud bundle root (H-16) & UNGRINDABLE recovery
         // seed anchored strictly to immutable pre-freeze chain entropy + verified epoch beacon +
-        // sorted unique offender IDs + canonical fraud_bundle_root (H-20, H-26, C-07).
+        // sorted unique offender IDs (H-13, C-12: omitting `fraud_bundle_root` eliminates both
+        // cross-partition cert-set divergence AND offline fraud-bundle grinding!).
         let fraud_bundle_root = compute_fraud_bundle_root(&self.proven_offense_keys);
         let mut off_raw = Vec::with_capacity(slashed_offenders.len() * 8);
         for &vid in &slashed_offenders {
@@ -2046,7 +2099,6 @@ impl GlassBreakCoordinator {
                 &safe_cp.header_hash,
                 &safe_cp.state_root,
                 &off_raw,
-                &fraud_bundle_root,
             ],
         );
 
@@ -2197,6 +2249,9 @@ impl GlassBreakCoordinator {
             }
         };
 
+        // H-13: Align cross-partition recovery strictly on `slashed_offenders_root` and
+        // `new_validator_set_root` (requiring non-zero `fraud_bundle_root`), so partitions that
+        // proved the exact same `slashed_offenders` via different cert subsets never deadlock!
         let expected_genesis = plan.build_genesis_header();
         if header.shard_id != self.shard_id
             || header.recovery_epoch != plan.recovery_epoch
@@ -2205,7 +2260,7 @@ impl GlassBreakCoordinator {
             || header.parent_state_root != plan.last_safe_checkpoint.state_root
             || header.slashed_offenders_root != expected_genesis.slashed_offenders_root
             || header.new_validator_set_root != plan.new_validator_set_root()
-            || header.fraud_bundle_root != plan.fraud_bundle_root
+            || header.fraud_bundle_root == [0u8; 32]
         {
             return Err(GlassBreakError::CheckpointMismatch);
         }
@@ -3186,5 +3241,240 @@ mod tests {
         coord_c.set_epoch_beacon_gamma(0xDEAD_BEEF);
         let plan_c = coord_c.propose_reconstitution(&cands, 4).unwrap();
         assert_ne!(plan_a.recovery_seed, plan_c.recovery_seed);
+    }
+
+    #[test]
+    fn test_h13_cross_partition_cert_order_and_subset_converge_to_identical_recovery() {
+        // H-13 regression: Colluding offenders {0, 1} commit TWO offenses:
+        //   - Equiv(0)
+        //   - StateFraud([0, 1]) (and StateFraud([1]))
+        // Partition A ingests StateFraud([0, 1]) first, then Equiv(0).
+        // Partition B ingests Equiv(0) first, then StateFraud([1]).
+        // Even WITHOUT seeing identical cert sets, BOTH partitions MUST derive the exact same
+        // `recovery_seed`, `reconstituted_committee`, and accept each other's `RecoveryGenesisHeader`!
+        let mut auth = ValidatorAuthRegistry::new();
+        let mut keys = Vec::new();
+        for id in 0..8u64 {
+            let k = HashOtsValidatorKey::from_seed_with_height(id, [id as u8 + 50; 32], 5);
+            auth.register_public_key(k.public_key());
+            keys.push(k);
+        }
+        let mut tok_a = TokenomicsEngine::with_defaults();
+        tok_a.mint_genesis_supply(500_000 * crate::tokenomics::VERN_PER_VRNM).unwrap();
+        let mut tok_b = TokenomicsEngine::with_defaults();
+        tok_b.mint_genesis_supply(500_000 * crate::tokenomics::VERN_PER_VRNM).unwrap();
+        for id in 0..8u64 {
+            tok_a.register_genesis_validator(id).unwrap();
+            tok_b.register_genesis_validator(id).unwrap();
+        }
+        let cp = SubjectiveCheckpoint {
+            height: 1,
+            header_hash: [0x11; 32],
+            state_root: [0x22; 32],
+            validator_set_root: [0x33; 32],
+        };
+        let mut coord_a = GlassBreakCoordinator::new(
+            0,
+            1,
+            vec![0, 1, 2, 3],
+            cp.clone(),
+            QuorumDiversityPolicy::default(),
+        )
+        .unwrap();
+        let mut coord_b = GlassBreakCoordinator::new(
+            0,
+            1,
+            vec![0, 1, 2, 3],
+            cp.clone(),
+            QuorumDiversityPolicy::default(),
+        )
+        .unwrap();
+        coord_a.set_epoch_beacon_gamma(0xCAFE_BABE_1234_5678);
+        coord_b.set_epoch_beacon_gamma(0xCAFE_BABE_1234_5678);
+
+        // Build Equiv(0).
+        let eq_a = BlockHeader {
+            shard_id: 0,
+            height: 2,
+            epoch: 1,
+            view: 0,
+            proposer_id: 0,
+            prev_header_hash: cp.header_hash,
+            tx_root: [0x01; 32],
+            state_root: [0xA1; 32],
+            validator_set_root: cp.validator_set_root,
+            nullifier_root: [0x02; 32],
+            total_minted: 0,
+            total_burned: 0,
+            circulating_supply: 0,
+            timestamp_secs: 2,
+        };
+        let mut eq_b = eq_a.clone();
+        eq_b.state_root = [0xB2; 32];
+        let eq_proof_0 = EquivocationProof {
+            validator_id: 0,
+            height: 2,
+            view_a: 0,
+            view_b: 0,
+            phase: VotePhase::Commit,
+            phase_b: None,
+            sig_a: keys[0].sign_message(&eq_a.vote_sign_bytes(VotePhase::Commit)),
+            header_a: eq_a,
+            sig_b: keys[0].sign_message(&eq_b.vote_sign_bytes(VotePhase::Commit)),
+            header_b: eq_b,
+        };
+        let equiv_0 = UniversalFraudCert::from_verified_equivocation(0, &eq_proof_0, &auth).unwrap();
+
+        // Build StateFraud([0, 1]) and StateFraud([1]).
+        let empty_root = crate::state_validity::compute_merkle_root::<
+            crate::protocol_bridge::Sha3StateHash256,
+        >(&[]);
+        let prev_sup = crate::state_validity::SupplySnapshot::default();
+        let prev_val = crate::state_validity::BlockValidityHeader {
+            height: 0,
+            epoch: 0,
+            prev_block_hash: [0u8; 32],
+            state_root: empty_root,
+            tx_root: empty_root,
+            nullifier_root: empty_root,
+            supply: prev_sup,
+        };
+        let mut bad_sup = prev_sup;
+        bad_sup.total_minted = crate::tokenomics::MAX_SUPPLY + 1;
+        bad_sup.circulating_supply = bad_sup.total_minted;
+        bad_sup.liquid_supply = bad_sup.total_minted;
+        bad_sup.express_balances_sum = bad_sup.total_minted;
+        let bad_val = crate::state_validity::BlockValidityHeader {
+            height: 1,
+            epoch: 1,
+            prev_block_hash: prev_val.header_hash::<crate::protocol_bridge::Sha3StateHash256>(),
+            state_root: empty_root,
+            tx_root: empty_root,
+            nullifier_root: empty_root,
+            supply: bad_sup,
+        };
+        let state_fp = crate::state_validity::StateFraudProof {
+            offending_height: 1,
+            offending_block_hash: bad_val.header_hash::<crate::protocol_bridge::Sha3StateHash256>(),
+            prev_header: prev_val,
+            bad_header: bad_val,
+            kind: crate::state_validity::FraudProofKind::SupplyInflation,
+            tx_index: 0,
+            tx: None,
+            tx_witness: None,
+            pre_state_balance: None,
+            pre_state_witness: None,
+            nullifier_witness: None,
+            pre_state_accounts: None,
+            pre_nullifiers: None,
+            block_txs: None,
+            blame_cert: None,
+            compact_block_txs: None,
+            earlier_tx_summary: None,
+            earlier_tx_witness: None,
+            state_update_witnesses: None,
+        };
+        let parent_hdr = BlockHeader {
+            shard_id: 0,
+            height: 0,
+            epoch: 0,
+            view: 0,
+            proposer_id: 0,
+            prev_header_hash: crate::safety_finality::GENESIS_HEADER_HASH,
+            tx_root: empty_root,
+            state_root: crate::state_validity::bind_state_and_supply_root(&empty_root, &prev_sup),
+            validator_set_root: [0u8; 32],
+            nullifier_root: empty_root,
+            total_minted: 0,
+            total_burned: 0,
+            circulating_supply: 0,
+            timestamp_secs: 0,
+        };
+        let bad_hdr = BlockHeader {
+            shard_id: 0,
+            height: 1,
+            epoch: 1,
+            view: 0,
+            proposer_id: 0,
+            prev_header_hash: parent_hdr.header_hash(),
+            tx_root: empty_root,
+            state_root: crate::state_validity::bind_state_and_supply_root(&empty_root, &bad_sup),
+            validator_set_root: [0u8; 32],
+            nullifier_root: empty_root,
+            total_minted: bad_sup.total_minted,
+            total_burned: 0,
+            circulating_supply: bad_sup.circulating_supply,
+            timestamp_secs: 1,
+        };
+        let msg = bad_hdr.vote_sign_bytes(VotePhase::Commit);
+        let comm_set: BTreeSet<ValidatorId> = [0, 1, 2, 3].into_iter().collect();
+        let sf_01 = crate::protocol_bridge::bridge_state_fraud_to_universal_cert(
+            &state_fp,
+            Some(&parent_hdr),
+            &bad_hdr,
+            VotePhase::Commit,
+            1,
+            &[keys[0].sign_message(&msg), keys[1].sign_message(&msg)],
+            &auth,
+            Some(&comm_set),
+        )
+        .unwrap();
+        let sf_1 = crate::protocol_bridge::bridge_state_fraud_to_universal_cert(
+            &state_fp,
+            Some(&parent_hdr),
+            &bad_hdr,
+            VotePhase::Commit,
+            1,
+            &[keys[1].sign_message(&msg)],
+            &auth,
+            Some(&comm_set),
+        )
+        .unwrap();
+
+        // Partition A: StateFraud([0, 1]) only. Partition B: Equiv(0) then StateFraud([1]).
+        coord_a.record_known_parent_header(parent_hdr.clone()).unwrap();
+        coord_b.record_known_parent_header(parent_hdr).unwrap();
+        coord_a.ingest_fraud_cert(sf_01.clone(), &auth, &mut tok_a).unwrap();
+        coord_b.ingest_fraud_cert(equiv_0.clone(), &auth, &mut tok_b).unwrap();
+        coord_b.ingest_fraud_cert(sf_1, &auth, &mut tok_b).unwrap();
+        assert!(coord_a.is_frozen() && coord_b.is_frozen());
+
+        // Cross-gossip order independence check: cloning A+equiv_0 vs B+sf_01 yields identical fraud_bundle_root!
+        let mut cross_a = coord_a.clone();
+        let mut cross_tok_a = tok_a.clone();
+        cross_a.ingest_fraud_cert(equiv_0, &auth, &mut cross_tok_a).unwrap();
+        let mut cross_b = coord_b.clone();
+        let mut cross_tok_b = tok_b.clone();
+        cross_b.ingest_fraud_cert(sf_01, &auth, &mut cross_tok_b).unwrap();
+
+        let cands = vec![
+            RecoveryCandidate { validator_id: 2, was_honest_core_survivor: true, verified_pop_epochs: 5, diversity: diverse_profile(0) },
+            RecoveryCandidate { validator_id: 3, was_honest_core_survivor: true, verified_pop_epochs: 5, diversity: diverse_profile(1) },
+            RecoveryCandidate { validator_id: 4, was_honest_core_survivor: false, verified_pop_epochs: 2, diversity: diverse_profile(2) },
+            RecoveryCandidate { validator_id: 5, was_honest_core_survivor: false, verified_pop_epochs: 2, diversity: diverse_profile(3) },
+        ];
+        let plan_cross_a = cross_a.propose_reconstitution(&cands, 4).unwrap();
+        let plan_cross_b = cross_b.propose_reconstitution(&cands, 4).unwrap();
+        assert_eq!(
+            plan_cross_a.fraud_bundle_root, plan_cross_b.fraud_bundle_root,
+            "H-13: cross-gossiped certs in opposite orders MUST converge to identical fraud_bundle_root"
+        );
+
+        // Even BEFORE cross-gossip (strictly different cert sets proving the same offenders [0, 1]),
+        // Partition A and Partition B MUST produce identical recovery_seed & committee and accept
+        // each other's RecoveryGenesisHeader!
+        let plan_a = coord_a.propose_reconstitution(&cands, 4).unwrap();
+        let plan_b = coord_b.propose_reconstitution(&cands, 4).unwrap();
+        assert_eq!(plan_a.recovery_seed, plan_b.recovery_seed);
+        assert_eq!(plan_a.reconstituted_committee, plan_b.reconstituted_committee);
+
+        let mut hdr_a = plan_a.build_genesis_header();
+        let rmsg = hdr_a.sign_bytes();
+        for &vid in &plan_a.reconstituted_committee {
+            hdr_a.signatures.push(keys[vid as usize].sign_message(&rmsg));
+        }
+        coord_b
+            .activate_recovery(hdr_a, &auth)
+            .expect("H-13: Partition B MUST accept Partition A's RecoveryGenesisHeader");
     }
 }

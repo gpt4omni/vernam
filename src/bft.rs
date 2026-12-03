@@ -1291,8 +1291,13 @@ type ViewChangeLock = (u64, [u8; 16], Option<[u8; 32]>);
 /// Maximum future view lookahead accepted in `on_view_change_frame` / `on_certified_view_change_lock` (M-16).
 pub const MAX_VIEW_CHANGE_LOOKAHEAD: u64 = 64;
 
-/// Maximum distinct certified Prepare QC locks cached per `target_view` (M-16).
-const MAX_CERTIFIED_LOCKS_PER_VIEW: usize = 8;
+/// Default WOTS+ Merkle tree height for `BftCluster` transferable Prepare QC keys (`2^9 = 512`
+/// single-use leaves before seamless rotation at finalized height checkpoints, M-05).
+const BFT_CONSENSUS_WOTS_HEIGHT: u8 = 9;
+
+/// Minimum remaining WOTS+ signatures before `ensure_epoch_keys_provisioned` rotates a validator's
+/// transferable Prepare QC consensus key at a finalized height checkpoint (M-05).
+const MIN_CONSENSUS_OTS_REMAINING: u32 = 16;
 
 /// Transient state held by a validator during a single `(height, view)` BFT round.
 #[derive(Default)]
@@ -1309,8 +1314,14 @@ struct RoundState {
     commit_votes: BTreeMap<[u8; 16], BTreeSet<u32>>,
     commit_voter_tag: BTreeMap<u32, [u8; 16]>,
     prepared_tag: Option<[u8; 16]>,
+    /// Highest `target_view` for which this validator has already broadcast a `ViewChange` vote at
+    /// the current height; freezes `leader_propose`, `on_pre_prepare_inner`, and `try_enter_commit`
+    /// in any view `< highest_vc_sent_view` so unlocked `ViewChange` votes can never be
+    /// contradicted by later locking/committing in the abandoned view (M-03).
+    highest_vc_sent_view: Option<u64>,
     view_change_votes: BTreeMap<u64, BTreeMap<u32, Option<ViewChangeLock>>>,
-    /// Deduplicated, cryptographically verified Prepare QC locks keyed by `(target_view, hdr_hash)` (M-16, H-25).
+    /// Single highest-view cryptographically verified Prepare QC lock retained per `target_view`
+    /// (keyed by authenticated `hdr_hash` with `len() <= 1`, eliminating cache saturation DoS, H-10).
     certified_view_change_locks: BTreeMap<
         u64,
         BTreeMap<
@@ -1460,6 +1471,15 @@ impl BftValidator {
                 got_height: u64::MAX,
             })?;
         let view = self.current_view;
+        // M-03: Once a ViewChange vote has been broadcast for a strictly higher view, freeze the
+        // abandoned view so this validator can never propose after claiming an older lock state.
+        if self
+            .round
+            .highest_vc_sent_view
+            .is_some_and(|vc_view| vc_view > view)
+        {
+            return Err(BftError::ConflictingPrePrepare { height, view });
+        }
         let expected_leader = self.config.leader_for(height, view);
         if self.id != expected_leader {
             return Err(BftError::WrongLeader {
@@ -1644,6 +1664,15 @@ impl BftValidator {
                 got_height: block.height,
             })?;
         let view = self.current_view;
+        // M-03: Once a ViewChange vote has been broadcast for a strictly higher view, freeze the
+        // abandoned view so this validator can never propose after claiming an older lock state.
+        if self
+            .round
+            .highest_vc_sent_view
+            .is_some_and(|vc_view| vc_view > view)
+        {
+            return Err(BftError::ConflictingPrePrepare { height, view });
+        }
         let expected_leader = self.config.leader_for(height, view);
 
         let vote = self.recv_vote_frame(expected_leader, frame)?;
@@ -1902,6 +1931,17 @@ impl BftValidator {
         if !self.online {
             return Err(BftError::ValidatorOffline(self.id));
         }
+        // M-03: Reject locking/entering Commit in an old view already abandoned via ViewChange.
+        if self
+            .round
+            .highest_vc_sent_view
+            .is_some_and(|vc_view| vc_view > self.current_view)
+        {
+            return Err(BftError::ConflictingPrePrepare {
+                height: self.next_height(),
+                view: self.current_view,
+            });
+        }
         let Some(block) = &self.round.proposed_block else {
             return Err(BftError::QuorumNotReached {
                 phase: "Prepare",
@@ -2114,6 +2154,7 @@ impl BftValidator {
         self.locked_block_tag = None;
         self.locked_content_digest = None;
         self.locked_prepare_qc = None;
+        self.round.highest_vc_sent_view = None;
         self.round.clear();
 
         Ok(cert)
@@ -2157,6 +2198,13 @@ impl BftValidator {
             (Some(lv), Some(lt)) => Some((lv, lt, self.locked_content_digest)),
             _ => None,
         };
+        // M-03: Freeze the abandoned `self.current_view` as soon as we emit a ViewChange for
+        // `target_view`, preventing any subsequent proposal, prepare, or commit in old views.
+        self.round.highest_vc_sent_view = Some(
+            self.round
+                .highest_vc_sent_view
+                .map_or(target_view, |cur| cur.max(target_view)),
+        );
         self.round
             .view_change_votes
             .entry(target_view)
@@ -2267,6 +2315,19 @@ impl BftValidator {
                 "certified ViewChange block_tag does not match prepared_header digest",
             ));
         }
+        // H-10: Retain strictly the single highest-view verified Prepare QC per `target_view`.
+        // Fast-ignore any duplicate or lower/equal-view QC BEFORE WOTS+ verification so stale
+        // historical Prepare QCs can NEVER saturate a cache or block a strictly higher-view lock!
+        if let Some(view_locks) = self.round.certified_view_change_locks.get(&target_view) {
+            if view_locks.contains_key(&hdr_hash) {
+                return Ok(());
+            }
+            if let Some(((existing_view, _, _), _, _)) = view_locks.values().next()
+                && prepared_header.view <= *existing_view
+            {
+                return Ok(());
+            }
+        }
         let committee: BTreeSet<u64> = (0..self.config.num_validators as u64).collect();
         prepare_qc
             .verify(
@@ -2277,20 +2338,12 @@ impl BftValidator {
                 verifier,
             )
             .map_err(|_| BftError::InvalidEncoding("ViewChange Prepare QC failed verification"))?;
-        // M-16: Deduplicate by authenticated `hdr_hash` and cap distinct certified locks per target_view.
         let view_locks = self
             .round
             .certified_view_change_locks
             .entry(target_view)
             .or_default();
-        if view_locks.contains_key(&hdr_hash) {
-            return Ok(());
-        }
-        if view_locks.len() >= MAX_CERTIFIED_LOCKS_PER_VIEW {
-            return Err(BftError::InvalidEncoding(
-                "too many distinct certified Prepare QC locks for target_view",
-            ));
-        }
+        view_locks.clear();
         view_locks.insert(
             hdr_hash,
             (
@@ -2322,17 +2375,28 @@ impl BftValidator {
                 quorum: self.config.quorum(),
             });
         }
-        // C-18: Evaluate genuine >= f + 1 pairwise OTP+CW ViewChange locks FIRST so a certified
-        // Prepare QC at the same view can never suppress or override an honest f + 1 lock.
+        // C-18 & M-04: Evaluate genuine >= f + 1 pairwise OTP+CW ViewChange locks FIRST so a
+        // certified Prepare QC at the same view can never suppress or override an honest f + 1
+        // lock. Key content-bound locks strictly by canonical `(locked_view, content_digest)` so
+        // direct lockers (`block.block_tag`) and QC-inherited lockers (`header_hash[..16]`) ALWAYS
+        // coalesce into the same tally bucket!
         let min_honest_attestations = self.config.max_faults() + 1;
         if let Some(map) = votes {
-            let mut lock_counts: BTreeMap<ViewChangeLock, usize> = BTreeMap::new();
+            let mut lock_counts: BTreeMap<
+                (u64, Option<[u8; 32]>, Option<[u8; 16]>),
+                (usize, [u8; 16]),
+            > = BTreeMap::new();
             for lock in map.values().flatten() {
                 if lock.0 < target_view {
-                    *lock_counts.entry(*lock).or_insert(0) += 1;
+                    let key = match lock.2 {
+                        Some(digest) => (lock.0, Some(digest), None),
+                        None => (lock.0, None, Some(lock.1)),
+                    };
+                    let entry = lock_counts.entry(key).or_insert((0, lock.1));
+                    entry.0 += 1;
                 }
             }
-            for ((lv, tag, digest_opt), cnt) in lock_counts {
+            for ((lv, digest_opt, _), (cnt, tag)) in lock_counts {
                 if cnt >= min_honest_attestations && self.locked_view.is_none_or(|cur| lv > cur) {
                     self.locked_view = Some(lv);
                     self.locked_block_tag = Some(tag);
@@ -2367,6 +2431,13 @@ impl BftValidator {
             }
         }
         self.current_view = target_view;
+        if self
+            .round
+            .highest_vc_sent_view
+            .is_some_and(|vc_view| vc_view <= target_view)
+        {
+            self.round.highest_vc_sent_view = None;
+        }
         self.round.clear();
         Ok(())
     }
@@ -2576,6 +2647,7 @@ pub fn sync_validator_from_quorum(
         validators[idx].locked_block_tag = None;
         validators[idx].locked_content_digest = None;
         validators[idx].locked_prepare_qc = None;
+        validators[idx].round.highest_vc_sent_view = None;
         validators[idx].round.clear();
         validators[idx].verified_seals.retain(|&(sh, _), _| sh > h);
         // H-21: Synchronize quorum-attested account_pubkeys (>= f + 1 attesting peers agree)
@@ -2655,7 +2727,9 @@ impl BftCluster {
             let mut seed = [0u8; 32];
             fill_os_random(&mut seed);
             let k = crate::safety_finality::HashOtsValidatorKey::from_seed_with_height(
-                i as u64, seed, 8,
+                i as u64,
+                seed,
+                BFT_CONSENSUS_WOTS_HEIGHT,
             );
             zeroize_slice(&mut seed);
             consensus_auth.register_public_key(k.public_key());
@@ -2843,6 +2917,30 @@ impl BftCluster {
                             .expect("pairwise inbound deck exists");
                         OtpLinkDeck::ensure_min_slots(out_deck, in_deck, 16, 64);
                     }
+                }
+            }
+        }
+
+        // M-05: Seamlessly rotate transferable Prepare QC WOTS+ consensus keys at finalized height
+        // checkpoints (when no online validator holds an active `locked_prepare_qc`) whenever any
+        // validator approaches leaf exhaustion so Prepare QC recovery NEVER silently dies!
+        let safe_to_rotate_consensus_keys = self
+            .validators
+            .iter()
+            .all(|v| !v.online || v.locked_prepare_qc.is_none());
+        if safe_to_rotate_consensus_keys {
+            for (i, key) in self.consensus_keys.iter_mut().enumerate() {
+                if key.remaining_signatures() < MIN_CONSENSUS_OTS_REMAINING {
+                    let mut seed = [0u8; 32];
+                    fill_os_random(&mut seed);
+                    let fresh = crate::safety_finality::HashOtsValidatorKey::from_seed_with_height(
+                        i as u64,
+                        seed,
+                        BFT_CONSENSUS_WOTS_HEIGHT,
+                    );
+                    zeroize_slice(&mut seed);
+                    self.consensus_auth.register_public_key(fresh.public_key());
+                    *key = fresh;
                 }
             }
         }
@@ -5420,5 +5518,198 @@ mod tests {
             Some(1),
             "M-16: duplicate Prepare QC replays must deduplicate by header_hash"
         );
+    }
+
+    #[test]
+    fn test_h10_m03_m04_m05_bft_view_change_and_key_rotation_hardening() {
+        // 1. H-10: Flooding 10 stale historical Prepare QCs (views 0..9) into target_view = 11
+        // MUST NOT saturate the cache or reject the strictly higher-view QC_10!
+        let make_cluster = |max_h: u64, max_v: u64| {
+            let mut init = BTreeMap::new();
+            for i in 0..4u32 {
+                init.insert(i, 10_000u64);
+            }
+            BftCluster::new(BftConfig::new(4, 64).unwrap(), init, 128, max_h, max_v)
+        };
+        let mut cluster = make_cluster(16, 16);
+        cluster.ensure_epoch_keys_provisioned(1, 0);
+        cluster.ensure_epoch_keys_provisioned(1, 4);
+        cluster.ensure_epoch_keys_provisioned(1, 8);
+        let target_view = 11u64;
+        for v in 0..=10u64 {
+            let leader = cluster.config.leader_for(1, v);
+            let dummy_block = TxBatchBlock {
+                height: 1,
+                view: v,
+                leader_id: leader,
+                prev_tag: GENESIS_TAG,
+                txs: Vec::new(),
+                block_tag: [v as u8 + 1; 16],
+            };
+            let (hdr, qc) = cluster
+                .build_transferable_prepare_qc(&dummy_block, &[0, 1, 2])
+                .expect("build Prepare QC");
+            let mut derived_tag = [0u8; 16];
+            derived_tag.copy_from_slice(&hdr.header_hash()[..16]);
+            cluster.validators[2]
+                .on_certified_view_change_lock(
+                    target_view,
+                    derived_tag,
+                    Some(hdr.tx_root),
+                    &hdr,
+                    &qc,
+                    &cluster.consensus_auth,
+                )
+                .expect("H-10: higher-view Prepare QC must NEVER be rejected by stale QC flood");
+        }
+        // Cache retains strictly 1 entry (the highest-view QC_10)!
+        let retained = cluster.validators[2]
+            .round
+            .certified_view_change_locks
+            .get(&target_view)
+            .expect("retained QC");
+        assert_eq!(retained.len(), 1);
+        assert_eq!(retained.values().next().unwrap().1.view, 10);
+
+        // Replaying stale QC_0 after QC_10 is ignored without overwriting QC_10.
+        let stale_block = TxBatchBlock {
+            height: 1,
+            view: 0,
+            leader_id: cluster.config.leader_for(1, 0),
+            prev_tag: GENESIS_TAG,
+            txs: Vec::new(),
+            block_tag: [0x01; 16],
+        };
+        let (stale_hdr, stale_qc) = cluster
+            .build_transferable_prepare_qc(&stale_block, &[0, 1, 2])
+            .unwrap();
+        let mut stale_tag = [0u8; 16];
+        stale_tag.copy_from_slice(&stale_hdr.header_hash()[..16]);
+        cluster.validators[2]
+            .on_certified_view_change_lock(
+                target_view,
+                stale_tag,
+                Some(stale_hdr.tx_root),
+                &stale_hdr,
+                &stale_qc,
+                &cluster.consensus_auth,
+            )
+            .unwrap();
+        assert_eq!(
+            cluster.validators[2]
+                .round
+                .certified_view_change_locks
+                .get(&target_view)
+                .unwrap()
+                .values()
+                .next()
+                .unwrap()
+                .1
+                .view,
+            10
+        );
+
+        // 2. M-03: Once `start_view_change(1)` is called in view 0, `leader_propose`,
+        // `on_pre_prepare`, and `try_enter_commit` in frozen view 0 MUST be rejected!
+        let mut c_m03 = make_cluster(8, 8);
+        let online = vec![0u32, 1, 2, 3];
+        let leader0 = c_m03.config.leader_for(1, 0);
+        let _ = c_m03.validators[leader0 as usize]
+            .start_view_change(1, &online)
+            .unwrap();
+        assert!(
+            c_m03.validators[leader0 as usize]
+                .leader_propose(Vec::new(), &online)
+                .is_err(),
+            "M-03: leader_propose MUST fail in old view after start_view_change"
+        );
+        // After completing ViewChange to view 1, the new view is active again.
+        let mut c_m03_b = make_cluster(8, 8);
+        let leader_b = c_m03_b.config.leader_for(1, 0);
+        let follower_b = (leader_b + 1) % 4;
+        let (blk0, pp_frames, prep_frames) = c_m03_b.validators[leader_b as usize]
+            .leader_propose(Vec::new(), &online)
+            .unwrap();
+        let pp_for_f = pp_frames.iter().find(|f| f.to == follower_b).unwrap();
+        let _ = c_m03_b.validators[follower_b as usize]
+            .start_view_change(1, &online)
+            .unwrap();
+        assert!(
+            c_m03_b.validators[follower_b as usize]
+                .on_pre_prepare(pp_for_f, blk0.clone(), &online)
+                .is_err(),
+            "M-03: on_pre_prepare MUST fail in old view after start_view_change"
+        );
+        // Also verify try_enter_commit fails if Prepare quorum existed before start_view_change.
+        for f in &prep_frames {
+            if f.to == leader_b {
+                let _ = c_m03_b.validators[leader_b as usize].on_prepare_frame(f);
+            }
+        }
+        let _ = c_m03_b.validators[leader_b as usize]
+            .start_view_change(1, &online)
+            .unwrap();
+        assert!(
+            c_m03_b.validators[leader_b as usize]
+                .try_enter_commit(&online)
+                .is_err(),
+            "M-03: try_enter_commit MUST fail in old view after start_view_change"
+        );
+
+        // 3. M-04: Direct locker (locked_block_tag = CW block_tag) + QC-inherited locker
+        // (locked_block_tag = header_hash[..16]) sharing the same (locked_view, content_digest)
+        // MUST coalesce into a single >= f + 1 (2) pairwise ViewChange tally!
+        let mut c_m04 = make_cluster(8, 8);
+        let shared_digest = [0x42u8; 32];
+        c_m04.validators[0].locked_view = Some(0);
+        c_m04.validators[0].locked_block_tag = Some([0xAAu8; 16]); // direct CW seal tag
+        c_m04.validators[0].locked_content_digest = Some(shared_digest);
+        c_m04.validators[1].locked_view = Some(0);
+        c_m04.validators[1].locked_block_tag = Some([0xBBu8; 16]); // QC header_hash[..16]
+        c_m04.validators[1].locked_content_digest = Some(shared_digest);
+        c_m04.validators[2].locked_view = None;
+        c_m04.validators[2].locked_block_tag = None;
+        c_m04.validators[2].locked_content_digest = None;
+        c_m04.execute_view_change(1).unwrap();
+        assert_eq!(c_m04.validators[2].locked_view, Some(0));
+        assert_eq!(
+            c_m04.validators[2].locked_content_digest,
+            Some(shared_digest),
+            "M-04: direct locker and QC-inherited locker MUST tally together by (view, content_digest)"
+        );
+
+        // 4. M-05: Rotating consensus_keys before exhaustion keeps build_transferable_prepare_qc
+        // alive indefinitely across > 256 blocks!
+        let mut c_m05 = make_cluster(8, 8);
+        let old_root_0 = c_m05.consensus_keys[0].public_key().merkle_root;
+        // Fast-forward leaf index to within 5 signatures of exhaustion (well below MIN_CONSENSUS_OTS_REMAINING).
+        let near_end = (1u32 << BFT_CONSENSUS_WOTS_HEIGHT) - 5;
+        for k in &mut c_m05.consensus_keys {
+            k.advance_next_leaf_to(near_end);
+        }
+        c_m05.ensure_epoch_keys_provisioned(1, 0);
+        assert_ne!(
+            c_m05.consensus_keys[0].public_key().merkle_root, old_root_0,
+            "M-05: ensure_epoch_keys_provisioned MUST rotate near-exhausted consensus_keys"
+        );
+        assert!(
+            c_m05.consensus_keys[0].remaining_signatures() >= (1u32 << BFT_CONSENSUS_WOTS_HEIGHT),
+            "M-05: rotated consensus key must have full fresh leaf budget"
+        );
+        // Verify rotated keys produce valid transferable Prepare QCs against updated consensus_auth!
+        let blk = TxBatchBlock {
+            height: 1,
+            view: 0,
+            leader_id: c_m05.config.leader_for(1, 0),
+            prev_tag: GENESIS_TAG,
+            txs: Vec::new(),
+            block_tag: [0x55; 16],
+        };
+        let (hdr, qc) = c_m05
+            .build_transferable_prepare_qc(&blk, &[0, 1, 2])
+            .expect("M-05: rotated consensus_keys must mint transferable Prepare QC");
+        let comm: BTreeSet<u64> = (0..4u64).collect();
+        qc.verify(&hdr, 3, Some(&comm), &BTreeSet::new(), c_m05.consensus_auth())
+            .expect("M-05: Prepare QC from rotated keys must verify against consensus_auth");
     }
 }
