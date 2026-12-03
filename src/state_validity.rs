@@ -263,9 +263,10 @@ pub struct ValidatedTx {
     pub auth_payload: Vec<u8>,
 }
 
-/// Fixed 121-byte compact transaction summary committing to `auth_payload_hash` so `tx.leaf_hash`
-/// can be verified inside compact fraud proofs (`<= 15,360 B`) without embedding multi-kilobyte
-/// WOTS+ signatures for every unrelated transaction in a block (H-15).
+/// Fixed 125-byte compact transaction summary committing to `auth_payload_hash` and
+/// `auth_payload_len` so `tx.leaf_hash` can be verified inside compact fraud proofs
+/// (`<= 15,360 B`) without embedding multi-kilobyte WOTS+ signatures for unrelated transactions,
+/// and oversized `auth_payload` violations can be proven in `O(log N)` (~700 B) (H-15, C-04).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CompactTxSummary {
     pub kind: TxKind,
@@ -275,10 +276,12 @@ pub struct CompactTxSummary {
     pub fee_burn: u64,
     pub ots_leaf_index: u64,
     pub auth_payload_hash: [u8; 32],
+    /// Exact byte length of `ValidatedTx::auth_payload` committed in the transaction leaf (C-04).
+    pub auth_payload_len: u32,
 }
 
 impl CompactTxSummary {
-    pub const BYTE_LEN: usize = 1 + 32 + 32 + 8 + 8 + 8 + 32;
+    pub const BYTE_LEN: usize = 1 + 32 + 32 + 8 + 8 + 8 + 32 + 4;
 
     pub fn to_bytes(&self) -> [u8; Self::BYTE_LEN] {
         let mut out = [0u8; Self::BYTE_LEN];
@@ -289,6 +292,7 @@ impl CompactTxSummary {
         out[73..81].copy_from_slice(&self.fee_burn.to_le_bytes());
         out[81..89].copy_from_slice(&self.ots_leaf_index.to_le_bytes());
         out[89..121].copy_from_slice(&self.auth_payload_hash);
+        out[121..125].copy_from_slice(&self.auth_payload_len.to_le_bytes());
         out
     }
 
@@ -311,11 +315,12 @@ impl CompactTxSummary {
             fee_burn: u64::from_le_bytes(bytes[73..81].try_into().ok()?),
             ots_leaf_index: u64::from_le_bytes(bytes[81..89].try_into().ok()?),
             auth_payload_hash: bytes[89..121].try_into().ok()?,
+            auth_payload_len: u32::from_le_bytes(bytes[121..125].try_into().ok()?),
         })
     }
 
     pub fn leaf_hash<H: StateHash256>(&self) -> [u8; 32] {
-        H::hash(b"VRNM-TX-LEAF-V2", &self.to_bytes())
+        H::hash(b"VRNM-TX-LEAF-V3", &self.to_bytes())
     }
 }
 
@@ -349,7 +354,7 @@ impl ValidatedTx {
         H::hash(b"VRNM-TX-AUTH", &self.auth_payload)
     }
 
-    /// Convert to fixed 121-byte [`CompactTxSummary`] sharing the exact same `leaf_hash` (H-15).
+    /// Convert to fixed 125-byte [`CompactTxSummary`] sharing the exact same `leaf_hash` (H-15, C-04).
     pub fn to_compact_summary<H: StateHash256>(&self) -> CompactTxSummary {
         CompactTxSummary {
             kind: self.kind,
@@ -359,6 +364,7 @@ impl ValidatedTx {
             fee_burn: self.fee_burn,
             ots_leaf_index: self.ots_leaf_index,
             auth_payload_hash: self.auth_payload_hash::<H>(),
+            auth_payload_len: u32::try_from(self.auth_payload.len()).unwrap_or(u32::MAX),
         }
     }
 
@@ -632,6 +638,19 @@ pub const MAX_BLOCK_TXS: usize = 12;
 /// state trees and adversarial prefix grinding; blocks touching `> MAX_BLOCK_TOUCHED_ACCOUNTS`
 /// accounts are proven invalid statelessly from `compact_block_txs` alone (~2 KB, HIGH-14).
 pub const MAX_BLOCK_TOUCHED_ACCOUNTS: usize = 10;
+
+/// Strict consensus upper bound on `ValidatedTx::auth_payload.len()` (`10,240 B`, C-04).
+///
+/// Guarantees that EVERY valid transaction's `InvalidSignature` fraud proof (including full
+/// `VSW2` committee-certified `ShieldWithdraw` payloads and outer `UniversalFraudCert` `SFAQ`
+/// offender vote signatures) fits strictly inside `COMPACT_FRAUD_MAX_BYTES` (`15,360 B`) and
+/// `MAX_UNIVERSAL_FRAUD_CERT_BYTES` (`16,384 B`). Any transaction exceeding this cap is proven
+/// invalid in `O(log N)` (~700 B) via its committed `CompactTxSummary::auth_payload_len` without
+/// embedding raw payload bytes!
+pub const MAX_VALIDATED_TX_AUTH_PAYLOAD_BYTES: usize = 10_240;
+
+/// Alias for [`MAX_VALIDATED_TX_AUTH_PAYLOAD_BYTES`] (C-04).
+pub const MAX_TX_AUTH_PAYLOAD_BYTES: usize = MAX_VALIDATED_TX_AUTH_PAYLOAD_BYTES;
 
 const SMT_MULTIPROOF_ACCT_MAGIC: u64 = 0x534D_5441_0000_0000;
 const SMT_MULTIPROOF_NULL_MAGIC: u64 = 0x534D_544E_0000_0000;
@@ -2274,10 +2293,14 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
         txs: &[ValidatedTx],
         verifier: &V,
     ) -> Result<BlockValidityHeader, FraudProofKind> {
-        // H-06 & HIGH-14: Enforce MAX_BLOCK_TXS and MAX_BLOCK_TOUCHED_ACCOUNTS so every 1-of-N
-        // fraud proof fits strictly inside COMPACT_FRAUD_MAX_BYTES even at trillion-account scale.
+        // H-06, HIGH-14 & C-04: Enforce MAX_BLOCK_TXS, MAX_BLOCK_TOUCHED_ACCOUNTS, and
+        // MAX_VALIDATED_TX_AUTH_PAYLOAD_BYTES so every 1-of-N fraud proof fits strictly inside
+        // COMPACT_FRAUD_MAX_BYTES and MAX_UNIVERSAL_FRAUD_CERT_BYTES even at trillion-account scale.
         if txs.len() > MAX_BLOCK_TXS
             || collect_touched_accounts_from_txs(txs).len() > MAX_BLOCK_TOUCHED_ACCOUNTS
+            || txs
+                .iter()
+                .any(|tx| tx.auth_payload.len() > MAX_VALIDATED_TX_AUTH_PAYLOAD_BYTES)
         {
             return Err(FraudProofKind::InvalidStateRoot);
         }
@@ -2804,6 +2827,37 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
             });
         }
 
+        // 1d. C-04: Oversized `tx.auth_payload.len() > MAX_VALIDATED_TX_AUTH_PAYLOAD_BYTES` is
+        // proven in a single O(log N) Merkle witness carrying only the 125-byte `CompactTxSummary`
+        // (~700 B total << 15,360 B, ZERO raw payload bytes needed!).
+        if let Some((over_idx, over_tx)) = txs
+            .iter()
+            .enumerate()
+            .find(|(_, tx)| tx.auth_payload.len() > MAX_VALIDATED_TX_AUTH_PAYLOAD_BYTES)
+        {
+            return Err(StateFraudProof {
+                offending_height: bad_header.height,
+                offending_block_hash: bad_hash,
+                prev_header,
+                bad_header: bad_header.clone(),
+                kind: FraudProofKind::InvalidStateRoot,
+                tx_index: over_idx as u32,
+                tx: None,
+                tx_witness: None,
+                pre_state_balance: None,
+                pre_state_witness: None,
+                nullifier_witness: None,
+                pre_state_accounts: None,
+                pre_nullifiers: None,
+                block_txs: None,
+                blame_cert: None,
+                compact_block_txs: None,
+                earlier_tx_summary: Some(over_tx.to_compact_summary::<H>()),
+                earlier_tx_witness: build_merkle_witness::<H>(&tx_leaves, over_idx),
+                state_update_witnesses: None,
+            });
+        }
+
         // 2. Deterministic READ-ONLY block execution check (C-03: NEVER burns one-time USS shares!)
         match Self::simulate_block_inner(
             &self.balances,
@@ -3046,7 +3100,12 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
                     need_compact_block_txs = true;
                 }
 
-                let compact_block_txs = if need_compact_block_txs {
+                // C-04: Only `InvalidSignature` requires raw `tx.auth_payload` bytes.
+                // `SpentNullifierReplay`, `InsufficientBalance`, `ShieldedPoolOverdraw`, and
+                // `SupplyInflation` omit multi-KB raw `auth_payload` bytes and verify strictly
+                // over compact 125 B `CompactTxSummary` entries!
+                let include_raw_tx = kind == FraudProofKind::InvalidSignature;
+                let compact_block_txs = if !include_raw_tx || need_compact_block_txs {
                     Some(
                         txs.iter()
                             .map(ValidatedTx::to_compact_summary::<H>)
@@ -3063,7 +3122,7 @@ impl<H: StateHash256> DeterministicStateEngine<H> {
                     bad_header: bad_header.clone(),
                     kind,
                     tx_index: idx as u32,
-                    tx: Some(tx),
+                    tx: if include_raw_tx { Some(tx) } else { None },
                     tx_witness,
                     pre_state_balance,
                     pre_state_witness,
@@ -3748,7 +3807,16 @@ pub fn verify_state_fraud_proof_with_epoch_minted<H: StateHash256, V: TxAuthVeri
             }
         }
         FraudProofKind::SpentNullifierReplay => {
-            let tx = proof.tx.as_ref().ok_or(FraudProofVerifyError::MissingWitness)?;
+            // C-04: Accept either raw `proof.tx` or compact 125 B `compact_block_txs[tx_index]`.
+            let tx = if let Some(raw_tx) = proof.tx.as_ref() {
+                raw_tx.to_compact_summary::<H>()
+            } else if let Some(summaries) = proof.compact_block_txs.as_ref() {
+                *summaries
+                    .get(proof.tx_index as usize)
+                    .ok_or(FraudProofVerifyError::MissingWitness)?
+            } else {
+                return Err(FraudProofVerifyError::MissingWitness);
+            };
             // H-17: MintSubsidy transactions do not consume sender OTS nullifiers.
             if tx.kind == TxKind::MintSubsidy {
                 return Err(FraudProofVerifyError::ProofDoesNotDemonstrateFraud);
@@ -3833,7 +3901,7 @@ pub fn verify_state_fraud_proof_with_epoch_minted<H: StateHash256, V: TxAuthVeri
             let tx_leaves: Vec<[u8; 32]> = txs.iter().map(ValidatedTx::leaf_hash::<H>).collect();
             if compute_merkle_root::<H>(&tx_leaves) != proof.bad_header.tx_root
                 || (proof.tx_index as usize) >= txs.len()
-                || txs[proof.tx_index as usize] != *tx
+                || txs[proof.tx_index as usize].leaf_hash::<H>() != tx.leaf_hash::<H>()
             {
                 return Err(FraudProofVerifyError::InvalidMerkleWitness);
             }
@@ -3849,7 +3917,16 @@ pub fn verify_state_fraud_proof_with_epoch_minted<H: StateHash256, V: TxAuthVeri
             }
         }
         FraudProofKind::InsufficientBalance => {
-            let tx = proof.tx.as_ref().ok_or(FraudProofVerifyError::MissingWitness)?;
+            // C-04: Accept either raw `proof.tx` or compact 125 B `compact_block_txs[tx_index]`.
+            let tx = if let Some(raw_tx) = proof.tx.as_ref() {
+                raw_tx.to_compact_summary::<H>()
+            } else if let Some(summaries) = proof.compact_block_txs.as_ref() {
+                *summaries
+                    .get(proof.tx_index as usize)
+                    .ok_or(FraudProofVerifyError::MissingWitness)?
+            } else {
+                return Err(FraudProofVerifyError::MissingWitness);
+            };
             // Only ExpressTransfer and ShieldDeposit debit tx.sender_addr (C-23).
             if !matches!(tx.kind, TxKind::ExpressTransfer | TxKind::ShieldDeposit) {
                 return Err(FraudProofVerifyError::ProofDoesNotDemonstrateFraud);
@@ -4026,7 +4103,16 @@ pub fn verify_state_fraud_proof_with_epoch_minted<H: StateHash256, V: TxAuthVeri
             }
         }
         FraudProofKind::ShieldedPoolOverdraw => {
-            let tx = proof.tx.as_ref().ok_or(FraudProofVerifyError::MissingWitness)?;
+            // C-04: Accept either raw `proof.tx` or compact 125 B `compact_block_txs[tx_index]`.
+            let tx = if let Some(raw_tx) = proof.tx.as_ref() {
+                raw_tx.to_compact_summary::<H>()
+            } else if let Some(summaries) = proof.compact_block_txs.as_ref() {
+                *summaries
+                    .get(proof.tx_index as usize)
+                    .ok_or(FraudProofVerifyError::MissingWitness)?
+            } else {
+                return Err(FraudProofVerifyError::MissingWitness);
+            };
             let tx_w = proof
                 .tx_witness
                 .as_ref()
@@ -4094,11 +4180,16 @@ pub fn verify_state_fraud_proof_with_epoch_minted<H: StateHash256, V: TxAuthVeri
             }
         }
         FraudProofKind::InvalidStateRoot => {
-            // H-06: Single O(log N) Merkle witness proving block exceeded MAX_BLOCK_TXS!
+            // H-06 & C-04: Single O(log N) Merkle witness proving either:
+            // (a) block exceeded `MAX_BLOCK_TXS`, OR
+            // (b) a committed tx exceeded `MAX_VALIDATED_TX_AUTH_PAYLOAD_BYTES`!
             if let (Some(over_s), Some(over_w)) =
                 (&proof.earlier_tx_summary, &proof.earlier_tx_witness)
             {
-                if over_w.leaf_index >= MAX_BLOCK_TXS as u64
+                let violates_tx_cap = over_w.leaf_index >= MAX_BLOCK_TXS as u64;
+                let violates_auth_cap =
+                    (over_s.auth_payload_len as usize) > MAX_VALIDATED_TX_AUTH_PAYLOAD_BYTES;
+                if (violates_tx_cap || violates_auth_cap)
                     && over_w.leaf_hash == over_s.leaf_hash::<H>()
                     && verify_merkle_witness::<H>(over_w, &proof.bad_header.tx_root)
                 {
@@ -5838,5 +5929,242 @@ mod tests {
         let dec_wide = StateFraudProof::from_compact_fraud_bytes(&wire_wide).unwrap();
         verify_state_fraud_proof::<DefaultFieldSpongeHash256, _>(&dec_wide, &verifier)
             .expect("HIGH-14: touched-account-cap violation proof MUST verify statelessly");
+    }
+
+    #[test]
+    fn test_r14_c04_auth_payload_cap_oversized_fraud_proof_and_compact_summary_tx_proofs() {
+        struct LocalPrefixVerifier;
+        impl TxAuthVerifier for LocalPrefixVerifier {
+            fn verify_tx_auth(&self, tx: &ValidatedTx) -> Result<NullifierKey, TxAuthError> {
+                if tx.auth_payload.starts_with(b"VALID_SIG:") {
+                    Ok((tx.sender_addr, tx.ots_leaf_index))
+                } else {
+                    Err(TxAuthError::InvalidSignature)
+                }
+            }
+
+            fn verify_shield_withdraw_auth(
+                &self,
+                tx: &ValidatedTx,
+                _block_height: u64,
+            ) -> Result<(), TxAuthError> {
+                if tx.auth_payload.starts_with(b"VALID_SIG:") {
+                    Ok(())
+                } else {
+                    Err(TxAuthError::InvalidSignature)
+                }
+            }
+        }
+
+        let mut engine = DeterministicStateEngine::<DefaultFieldSpongeHash256>::genesis();
+        let verifier = LocalPrefixVerifier;
+        let alice = [0xA1u8; 32];
+        let bob = [0xB2u8; 32];
+        let mint = ValidatedTx {
+            kind: TxKind::MintSubsidy,
+            sender_addr: [0u8; 32],
+            recipient_addr: alice,
+            amount: 100_000,
+            fee_burn: 0,
+            ots_leaf_index: 0,
+            auth_payload: Vec::new(),
+        };
+        engine.apply_block_verified_at_epoch(0, &[mint], &verifier).unwrap();
+        let dep = ValidatedTx {
+            kind: TxKind::ShieldDeposit,
+            sender_addr: alice,
+            recipient_addr: [0u8; 32],
+            amount: 10_000,
+            fee_burn: 0,
+            ots_leaf_index: 1,
+            auth_payload: b"VALID_SIG:dep".to_vec(),
+        };
+        engine.apply_block_verified_at_epoch(0, &[dep], &verifier).unwrap();
+
+        // 1. Oversized auth_payload (> MAX_VALIDATED_TX_AUTH_PAYLOAD_BYTES, e.g. 20 KB padding)
+        //    MUST be rejected by apply_block_verified_at_epoch and proven invalid in ~700 B O(log N)!
+        let mut padded_auth = b"VALID_SIG:".to_vec();
+        padded_auth.resize(MAX_VALIDATED_TX_AUTH_PAYLOAD_BYTES + 10_000, 0xCC);
+        let padded_tx = ValidatedTx {
+            kind: TxKind::ExpressTransfer,
+            sender_addr: alice,
+            recipient_addr: bob,
+            amount: 500,
+            fee_burn: 0,
+            ots_leaf_index: 2,
+            auth_payload: padded_auth,
+        };
+        assert_eq!(
+            engine.apply_block_verified_at_epoch(0, &[padded_tx.clone()], &verifier),
+            Err(FraudProofKind::InvalidStateRoot),
+            "C-04: oversized auth_payload MUST be rejected by consensus"
+        );
+        let padded_leaves = vec![padded_tx.leaf_hash::<DefaultFieldSpongeHash256>()];
+        let padded_hdr = BlockValidityHeader {
+            height: engine.tip_header.height + 1,
+            epoch: 0,
+            prev_block_hash: engine.tip_header.header_hash::<DefaultFieldSpongeHash256>(),
+            state_root: engine.tip_header.state_root,
+            tx_root: compute_merkle_root::<DefaultFieldSpongeHash256>(&padded_leaves),
+            nullifier_root: engine.tip_header.nullifier_root,
+            supply: engine.supply,
+        };
+        let fp_over = engine
+            .audit_proposed_block(&padded_hdr, &[padded_tx], &verifier)
+            .unwrap_err();
+        assert_eq!(fp_over.kind, FraudProofKind::InvalidStateRoot);
+        assert!(fp_over.tx.is_none());
+        let wire_over = fp_over
+            .try_to_compact_fraud_bytes()
+            .expect("C-04: oversized auth_payload fraud proof MUST fit inside COMPACT_FRAUD_MAX_BYTES");
+        assert!(
+            wire_over.len() < 1_500,
+            "C-04: oversized auth_payload O(log N) proof should be compact (~700 B), got {} B",
+            wire_over.len()
+        );
+        let dec_over = StateFraudProof::from_compact_fraud_bytes(&wire_over).unwrap();
+        verify_state_fraud_proof::<DefaultFieldSpongeHash256, _>(&dec_over, &verifier)
+            .expect("C-04: decoded oversized auth_payload proof MUST verify statelessly");
+
+        // 2. Max-sized valid auth_payload (10,240 B) for InsufficientBalance, SpentNullifierReplay,
+        //    and ShieldedPoolOverdraw MUST omit raw auth_payload (tx == None) and fit in < 2.5 KB!
+        let mut max_valid_auth = b"VALID_SIG:".to_vec();
+        max_valid_auth.resize(MAX_VALIDATED_TX_AUTH_PAYLOAD_BYTES, 0x55);
+
+        let overdraw_bal = ValidatedTx {
+            kind: TxKind::ExpressTransfer,
+            sender_addr: alice,
+            recipient_addr: bob,
+            amount: 999_999,
+            fee_burn: 0,
+            ots_leaf_index: 3,
+            auth_payload: max_valid_auth.clone(),
+        };
+        let bal_hdr = BlockValidityHeader {
+            height: engine.tip_header.height + 1,
+            epoch: 0,
+            prev_block_hash: engine.tip_header.header_hash::<DefaultFieldSpongeHash256>(),
+            state_root: engine.tip_header.state_root,
+            tx_root: compute_merkle_root::<DefaultFieldSpongeHash256>(&[
+                overdraw_bal.leaf_hash::<DefaultFieldSpongeHash256>(),
+            ]),
+            nullifier_root: engine.tip_header.nullifier_root,
+            supply: engine.supply,
+        };
+        let fp_bal = engine
+            .audit_proposed_block(&bal_hdr, &[overdraw_bal], &verifier)
+            .unwrap_err();
+        assert_eq!(fp_bal.kind, FraudProofKind::InsufficientBalance);
+        assert!(fp_bal.tx.is_none(), "C-04: InsufficientBalance MUST omit raw auth_payload");
+        let wire_bal = fp_bal.try_to_compact_fraud_bytes().unwrap();
+        assert!(wire_bal.len() < 2_500, "got {} B", wire_bal.len());
+        verify_state_fraud_proof::<DefaultFieldSpongeHash256, _>(
+            &StateFraudProof::from_compact_fraud_bytes(&wire_bal).unwrap(),
+            &verifier,
+        )
+        .unwrap();
+
+        let replay_tx = ValidatedTx {
+            kind: TxKind::ExpressTransfer,
+            sender_addr: alice,
+            recipient_addr: bob,
+            amount: 100,
+            fee_burn: 0,
+            ots_leaf_index: 1, // Already spent in ShieldDeposit above!
+            auth_payload: max_valid_auth.clone(),
+        };
+        let rep_hdr = BlockValidityHeader {
+            height: engine.tip_header.height + 1,
+            epoch: 0,
+            prev_block_hash: engine.tip_header.header_hash::<DefaultFieldSpongeHash256>(),
+            state_root: engine.tip_header.state_root,
+            tx_root: compute_merkle_root::<DefaultFieldSpongeHash256>(&[
+                replay_tx.leaf_hash::<DefaultFieldSpongeHash256>(),
+            ]),
+            nullifier_root: engine.tip_header.nullifier_root,
+            supply: engine.supply,
+        };
+        let fp_rep = engine
+            .audit_proposed_block(&rep_hdr, &[replay_tx], &verifier)
+            .unwrap_err();
+        assert_eq!(fp_rep.kind, FraudProofKind::SpentNullifierReplay);
+        assert!(fp_rep.tx.is_none(), "C-04: SpentNullifierReplay MUST omit raw auth_payload");
+        let wire_rep = fp_rep.try_to_compact_fraud_bytes().unwrap();
+        assert!(wire_rep.len() < 2_500, "got {} B", wire_rep.len());
+        verify_state_fraud_proof::<DefaultFieldSpongeHash256, _>(
+            &StateFraudProof::from_compact_fraud_bytes(&wire_rep).unwrap(),
+            &verifier,
+        )
+        .unwrap();
+
+        let pool_overdraw = ValidatedTx {
+            kind: TxKind::ShieldWithdraw,
+            sender_addr: alice,
+            recipient_addr: bob,
+            amount: 50_000, // Pool only holds 10,000!
+            fee_burn: 0,
+            ots_leaf_index: 4,
+            auth_payload: max_valid_auth.clone(),
+        };
+        let pool_hdr = BlockValidityHeader {
+            height: engine.tip_header.height + 1,
+            epoch: 0,
+            prev_block_hash: engine.tip_header.header_hash::<DefaultFieldSpongeHash256>(),
+            state_root: engine.tip_header.state_root,
+            tx_root: compute_merkle_root::<DefaultFieldSpongeHash256>(&[
+                pool_overdraw.leaf_hash::<DefaultFieldSpongeHash256>(),
+            ]),
+            nullifier_root: engine.tip_header.nullifier_root,
+            supply: engine.supply,
+        };
+        let fp_pool = engine
+            .audit_proposed_block(&pool_hdr, &[pool_overdraw], &verifier)
+            .unwrap_err();
+        assert_eq!(fp_pool.kind, FraudProofKind::ShieldedPoolOverdraw);
+        assert!(fp_pool.tx.is_none(), "C-04: ShieldedPoolOverdraw MUST omit raw auth_payload");
+        let wire_pool = fp_pool.try_to_compact_fraud_bytes().unwrap();
+        assert!(wire_pool.len() < 2_500, "got {} B", wire_pool.len());
+        verify_state_fraud_proof::<DefaultFieldSpongeHash256, _>(
+            &StateFraudProof::from_compact_fraud_bytes(&wire_pool).unwrap(),
+            &verifier,
+        )
+        .unwrap();
+
+        // 3. Max-sized InvalidSignature (10,240 B raw payload) MUST still fit inside COMPACT_FRAUD_MAX_BYTES!
+        let mut bad_max_auth = b"BAD_SIG:".to_vec();
+        bad_max_auth.resize(MAX_VALIDATED_TX_AUTH_PAYLOAD_BYTES, 0xEE);
+        let bad_sig_tx = ValidatedTx {
+            kind: TxKind::ExpressTransfer,
+            sender_addr: alice,
+            recipient_addr: bob,
+            amount: 100,
+            fee_burn: 0,
+            ots_leaf_index: 5,
+            auth_payload: bad_max_auth,
+        };
+        let bad_sig_hdr = BlockValidityHeader {
+            height: engine.tip_header.height + 1,
+            epoch: 0,
+            prev_block_hash: engine.tip_header.header_hash::<DefaultFieldSpongeHash256>(),
+            state_root: engine.tip_header.state_root,
+            tx_root: compute_merkle_root::<DefaultFieldSpongeHash256>(&[
+                bad_sig_tx.leaf_hash::<DefaultFieldSpongeHash256>(),
+            ]),
+            nullifier_root: engine.tip_header.nullifier_root,
+            supply: engine.supply,
+        };
+        let fp_sig = engine
+            .audit_proposed_block(&bad_sig_hdr, &[bad_sig_tx], &verifier)
+            .unwrap_err();
+        assert_eq!(fp_sig.kind, FraudProofKind::InvalidSignature);
+        let wire_sig = fp_sig
+            .try_to_compact_fraud_bytes()
+            .expect("C-04: max-sized InvalidSignature MUST fit inside COMPACT_FRAUD_MAX_BYTES");
+        assert!(wire_sig.len() <= COMPACT_FRAUD_MAX_BYTES);
+        verify_state_fraud_proof::<DefaultFieldSpongeHash256, _>(
+            &StateFraudProof::from_compact_fraud_bytes(&wire_sig).unwrap(),
+            &verifier,
+        )
+        .unwrap();
     }
 }

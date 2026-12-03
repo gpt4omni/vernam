@@ -2177,7 +2177,9 @@ impl OwnedFastPathEngine {
                     "OwnedFastCert contains duplicate validator signature",
                 ));
             }
-            if verifier.verify_validator_vote(sig.validator_id, &msg, sig) {
+            // H-10: Broadcast OwnedFastCert verification must use non-repudiable public OTS
+            // verification so Hybrid-Dual mode does not fail without pairwise IT shares.
+            if verifier.verify_validator_vote_non_repudiable(sig.validator_id, &msg, sig) {
                 signers.insert(sig.validator_id);
             }
         }
@@ -2338,7 +2340,9 @@ impl ShardTeleportVerifier {
                     "ShardTeleportReceipt contains duplicate source validator signature",
                 ));
             }
-            if verifier.verify_validator_vote(sig.validator_id, &msg, sig) {
+            // H-10: Cross-shard ShardTeleportReceipt verification must use non-repudiable public
+            // OTS verification since target-shard validators never hold source pairwise IT shares.
+            if verifier.verify_validator_vote_non_repudiable(sig.validator_id, &msg, sig) {
                 valid_signers.insert(sig.validator_id);
             }
         }
@@ -4566,6 +4570,76 @@ mod tests {
         assert_eq!(
             committed_a, committed_b,
             "CRIT-17: Node A and Node B MUST commit bit-for-bit identical ordered sub-DAGs (no split-brain)"
+        );
+    }
+
+    #[test]
+    fn test_r14_h10_hybrid_dual_owned_fast_cert_and_shard_teleport() {
+        // H-10: Under Hybrid-Dual mode (`require_hybrid_dual = true`) with ZERO pairwise IT shares,
+        // both `OwnedFastPathEngine::verify_and_commit_cert` and `ShardTeleportVerifier::verify_and_absorb`
+        // MUST verify non-repudiable WOTS+ committee signatures without failing!
+        let mut auth = ValidatorAuthRegistry::new();
+        let mut keys = Vec::new();
+        for vid in 0..4u64 {
+            let k = HashOtsValidatorKey::from_seed_with_height(vid, [(vid + 40) as u8; 32], 4);
+            auth.register_public_key(k.public_key());
+            keys.push(k);
+        }
+        let owner_key = HashOtsValidatorKey::from_seed_with_height(10, [0xAA; 32], 4);
+        auth.register_public_key(owner_key.public_key());
+        auth.require_hybrid_dual = true;
+        let committee: BTreeSet<ValidatorId> = (0..4).collect();
+
+        let mut fast = OwnedFastPathEngine::new(0, (0..4).collect()).unwrap();
+        fast.register_object(777, 10).unwrap();
+        let mut tx = OwnedFastTx {
+            chain_id: 1,
+            shard_id: 0,
+            object_id: 777,
+            owner_id: 10,
+            expected_version: 0,
+            tx_digest: [0x22; 32],
+            owner_sig: ValidatorVoteSig {
+                validator_id: 10,
+                ots_sig_bytes: Vec::new(),
+                uss_tag: None,
+            },
+        };
+        tx.owner_sig = owner_key.sign_message(&tx.owner_sign_bytes());
+        let msg = tx.sign_bytes();
+        let sigs: Vec<ValidatorVoteSig> = (0..3)
+            .map(|i| keys[i].sign_message(&msg))
+            .collect();
+        let cert = OwnedFastCert {
+            tx,
+            new_version: 1,
+            signatures: sigs,
+        };
+        assert_eq!(
+            fast.verify_and_commit_cert(&cert, &auth)
+                .expect("H-10: OwnedFastCert MUST verify in Hybrid-Dual mode without pairwise IT shares"),
+            1
+        );
+
+        let mut tp_verifier = ShardTeleportVerifier::new(2);
+        let mut receipt = ShardTeleportReceipt {
+            chain_id: 1,
+            source_shard: 1,
+            target_shard: 2,
+            epoch: 5,
+            sender_id: 10,
+            recipient_id: 20,
+            amount: 50_000,
+            teleport_nullifier: [0x99; 32],
+            source_signatures: Vec::new(),
+        };
+        let tp_msg = receipt.sign_bytes();
+        receipt.source_signatures = (0..3).map(|i| keys[i].sign_message(&tp_msg)).collect();
+        assert_eq!(
+            tp_verifier
+                .verify_and_absorb(&receipt, &committee, &auth)
+                .expect("H-10: ShardTeleportReceipt MUST verify in Hybrid-Dual mode without pairwise IT shares"),
+            50_000
         );
     }
 }

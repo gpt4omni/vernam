@@ -163,10 +163,16 @@ pub fn encode_shield_withdraw_auth_payload(
 }
 
 /// Decode a `VSW2` authenticated `ShieldWithdraw` payload into `(SignedTx, Vec<ValidatorVoteSig>)`.
+///
+/// Strictly enforces `payload.len() <= MAX_VALIDATED_TX_AUTH_PAYLOAD_BYTES` (C-04) so no valid
+/// `VSW2` payload can ever overflow `COMPACT_FRAUD_MAX_BYTES` or `MAX_UNIVERSAL_FRAUD_CERT_BYTES`.
 pub fn decode_shield_withdraw_auth_payload(
     payload: &[u8],
 ) -> Option<(SignedTx, Vec<crate::safety_finality::ValidatorVoteSig>)> {
-    if payload.len() < 12 || &payload[0..4] != SHIELD_WITHDRAW_AUTH_MAGIC {
+    if payload.len() < 12
+        || payload.len() > crate::state_validity::MAX_VALIDATED_TX_AUTH_PAYLOAD_BYTES
+        || &payload[0..4] != SHIELD_WITHDRAW_AUTH_MAGIC
+    {
         return None;
     }
     let stx_len = u32::from_le_bytes(payload[4..8].try_into().ok()?) as usize;
@@ -176,7 +182,7 @@ pub fn decode_shield_withdraw_auth_payload(
     }
     let signed = SignedTx::from_bytes(&payload[8..stx_end]).ok()?;
     let sig_count = u32::from_le_bytes(payload[stx_end..stx_end + 4].try_into().ok()?) as usize;
-    if sig_count == 0 || sig_count > 1_024 {
+    if sig_count == 0 || sig_count > 256 {
         return None;
     }
     let mut off = stx_end + 4;
@@ -188,7 +194,10 @@ pub fn decode_shield_withdraw_auth_payload(
         let validator_id = u64::from_le_bytes(payload[off..off + 8].try_into().ok()?);
         let sig_len = u32::from_le_bytes(payload[off + 8..off + 12].try_into().ok()?) as usize;
         off += 12;
-        if sig_len == 0 || sig_len > 16_384 || off + sig_len > payload.len() {
+        if sig_len == 0
+            || sig_len > crate::state_validity::MAX_VALIDATED_TX_AUTH_PAYLOAD_BYTES
+            || off + sig_len > payload.len()
+        {
             return None;
         }
         let ots_sig_bytes = payload[off..off + sig_len].to_vec();
@@ -410,6 +419,11 @@ impl StateTxAuthVerifier for UnifiedTxAuthVerifier {
         if committee.len() < 4 {
             return Err(TxAuthError::UnverifiableStatelessly);
         }
+        // M-03: Bound signature count to committee size and reject duplicate signers BEFORE
+        // invoking WOTS+ verification to eliminate 1,024x asymmetric CPU DoS.
+        if sigs.len() > committee.len() {
+            return Err(TxAuthError::InvalidSignature);
+        }
         let quorum = crate::safety_finality::bft_quorum_size(committee.len());
         let msg = crate::state_validity::shield_withdraw_auth_sign_bytes(
             self.chain_id,
@@ -420,8 +434,12 @@ impl StateTxAuthVerifier for UnifiedTxAuthVerifier {
             tx.fee_burn,
             tx.ots_leaf_index,
         );
+        let mut seen_signers = BTreeSet::new();
         let mut valid_signers = BTreeSet::new();
         for s in &sigs {
+            if !seen_signers.insert(s.validator_id) {
+                return Err(TxAuthError::InvalidSignature);
+            }
             if committee.contains(&s.validator_id)
                 && verifier.verify_validator_vote_non_repudiable(s.validator_id, &msg, s)
             {
@@ -523,6 +541,11 @@ impl StateTxAuthVerifier for BorrowedPublicTxAuthVerifier<'_> {
         if committee.len() < 4 {
             return Err(TxAuthError::UnverifiableStatelessly);
         }
+        // M-03: Bound signature count to committee size and reject duplicate signers BEFORE
+        // invoking WOTS+ verification to eliminate 1,024x asymmetric CPU DoS.
+        if sigs.len() > committee.len() {
+            return Err(TxAuthError::InvalidSignature);
+        }
         let quorum = crate::safety_finality::bft_quorum_size(committee.len());
         let msg = crate::state_validity::shield_withdraw_auth_sign_bytes(
             self.chain_id,
@@ -533,8 +556,12 @@ impl StateTxAuthVerifier for BorrowedPublicTxAuthVerifier<'_> {
             tx.fee_burn,
             tx.ots_leaf_index,
         );
+        let mut seen_signers = BTreeSet::new();
         let mut valid_signers = BTreeSet::new();
         for s in &sigs {
+            if !seen_signers.insert(s.validator_id) {
+                return Err(TxAuthError::InvalidSignature);
+            }
             if committee.contains(&s.validator_id)
                 && verifier.verify_validator_vote_non_repudiable(s.validator_id, &msg, s)
             {
@@ -712,6 +739,10 @@ impl WotsConsensusAuthVerifier {
 }
 
 impl ConsensusAuthVerifier for WotsConsensusAuthVerifier {
+    fn validator_key_root(&self, validator_id: ValidatorId) -> Option<Digest32> {
+        self.validator_pubkeys.get(&validator_id).map(|pk| pk.root)
+    }
+
     fn verify_validator_vote_non_repudiable(
         &self,
         validator_id: ValidatorId,
@@ -3190,5 +3221,137 @@ mod tests {
         }
         drop(fifo_auth);
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_r14_c04_m03_m04_vsw2_bounds_duplicate_signer_dos_and_wots_key_root() {
+        use crate::ots_sig::{OtsSecretSeed, UnsignedTx};
+        use crate::safety_finality::{HashOtsValidatorKey, ValidatorAuthRegistry};
+        use crate::state_validity::{
+            MAX_VALIDATED_TX_AUTH_PAYLOAD_BYTES, TxAuthVerifier as StateTxVerifier,
+            shield_withdraw_auth_sign_bytes,
+        };
+
+        let chain_id = Network::Mainnet.chain_id();
+        let height = 5u64;
+        let tmp = temp_dir("r14_c04_m03");
+        let mut ks = OtsKeystoreWal::create_from_seed_with_kdf(
+            &tmp,
+            OtsSecretSeed::from_master_seed(&[0x44; 32]),
+            Network::Mainnet,
+            4,
+            None,
+            0,
+        )
+        .unwrap();
+        let sender = ks.address();
+        let recipient = VernamAddress::from_bytes([0x77; 32]);
+        let mut unsigned = UnsignedTx::shielded(
+            Network::Mainnet,
+            sender,
+            *recipient.as_bytes(),
+            10,
+            0,
+            500,
+        );
+        unsigned.recipient = recipient;
+        unsigned.amount = 500;
+        let signed = ks.sign_tx_crash_safe(&unsigned, None).unwrap();
+        let user_pk = ks.public_key().clone();
+        let _ = fs::remove_dir_all(&tmp);
+
+        let mut auth = ValidatorAuthRegistry::new();
+        let mut vkeys = Vec::new();
+        let mut committee = BTreeSet::new();
+        for vid in 0..4u64 {
+            let k = HashOtsValidatorKey::from_seed_with_height(vid, [(vid + 90) as u8; 32], 4);
+            auth.register_public_key(k.public_key());
+            vkeys.push(k);
+            committee.insert(vid);
+        }
+        let msg = shield_withdraw_auth_sign_bytes(
+            chain_id,
+            height,
+            sender.as_bytes(),
+            recipient.as_bytes(),
+            500,
+            10,
+            0,
+        );
+        let sig0 = vkeys[0].sign_message(&msg);
+        let sig1 = vkeys[1].sign_message(&msg);
+        let sig2 = vkeys[2].sign_message(&msg);
+
+        // M-03: Duplicate validator_id in VSW2 MUST be rejected by BOTH UnifiedTxAuthVerifier and
+        // BorrowedPublicTxAuthVerifier even when quorum distinct signers are also present!
+        let dup_payload = encode_shield_withdraw_auth_payload(
+            &signed,
+            &[sig0.clone(), sig0.clone(), sig1.clone(), sig2.clone()],
+        );
+        let mut vtx_dup = signed_tx_to_validated_tx(&signed).unwrap();
+        vtx_dup.auth_payload = dup_payload;
+        let auth_arc: std::sync::Arc<dyn ConsensusAuthVerifier> = std::sync::Arc::new(auth);
+        let unified = UnifiedTxAuthVerifier::public_ots(chain_id, height)
+            .with_shield_withdraw_committee(committee.clone(), auth_arc.clone());
+        let borrowed = BorrowedPublicTxAuthVerifier::new(
+            chain_id,
+            height,
+            Some((&committee, auth_arc.as_ref())),
+        );
+        assert!(
+            unified.verify_shield_withdraw_auth(&vtx_dup, height).is_err(),
+            "M-03: UnifiedTxAuthVerifier MUST reject duplicate VSW2 signers"
+        );
+        assert!(
+            borrowed.verify_shield_withdraw_auth(&vtx_dup, height).is_err(),
+            "M-03: BorrowedPublicTxAuthVerifier MUST reject duplicate VSW2 signers"
+        );
+
+        // M-03: sigs.len() > committee.len() MUST be rejected upfront!
+        let sig3 = vkeys[3].sign_message(&msg);
+        let mut extra_sig = sig0.clone();
+        extra_sig.validator_id = 999;
+        let over_payload = encode_shield_withdraw_auth_payload(
+            &signed,
+            &[sig0.clone(), sig1.clone(), sig2.clone(), sig3, extra_sig],
+        );
+        let mut vtx_over = signed_tx_to_validated_tx(&signed).unwrap();
+        vtx_over.auth_payload = over_payload;
+        assert!(
+            unified.verify_shield_withdraw_auth(&vtx_over, height).is_err(),
+            "M-03: UnifiedTxAuthVerifier MUST reject sigs.len() > committee.len()"
+        );
+        assert!(
+            borrowed.verify_shield_withdraw_auth(&vtx_over, height).is_err(),
+            "M-03: BorrowedPublicTxAuthVerifier MUST reject sigs.len() > committee.len()"
+        );
+
+        // Clean 3-of-4 VSW2 payload fits well under MAX_VALIDATED_TX_AUTH_PAYLOAD_BYTES and succeeds!
+        let ok_payload = encode_shield_withdraw_auth_payload(&signed, &[sig0.clone(), sig1, sig2]);
+        assert!(ok_payload.len() <= MAX_VALIDATED_TX_AUTH_PAYLOAD_BYTES);
+        let mut vtx_ok = signed_tx_to_validated_tx(&signed).unwrap();
+        vtx_ok.auth_payload = ok_payload;
+        unified.verify_shield_withdraw_auth(&vtx_ok, height).unwrap();
+        borrowed.verify_shield_withdraw_auth(&vtx_ok, height).unwrap();
+
+        // C-04: Oversized VSW2 payload (> MAX_VALIDATED_TX_AUTH_PAYLOAD_BYTES) MUST fail decode!
+        let mut many_sigs = Vec::new();
+        for i in 0..20u64 {
+            let mut s = sig0.clone();
+            s.validator_id = i;
+            many_sigs.push(s);
+        }
+        let giant_vsw2 = encode_shield_withdraw_auth_payload(&signed, &many_sigs);
+        assert!(giant_vsw2.len() > MAX_VALIDATED_TX_AUTH_PAYLOAD_BYTES);
+        assert!(
+            decode_shield_withdraw_auth_payload(&giant_vsw2).is_none(),
+            "C-04: decode_shield_withdraw_auth_payload MUST reject payloads > MAX_VALIDATED_TX_AUTH_PAYLOAD_BYTES"
+        );
+
+        // M-04: WotsConsensusAuthVerifier::validator_key_root returns exact registered OTS root!
+        let mut wots_v = WotsConsensusAuthVerifier::new(chain_id);
+        wots_v.register_validator(7, user_pk.clone());
+        assert_eq!(wots_v.validator_key_root(7), Some(user_pk.root));
+        assert_eq!(wots_v.validator_key_root(8), None);
     }
 }
