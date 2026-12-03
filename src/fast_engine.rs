@@ -3723,6 +3723,25 @@ impl FastShieldedCluster {
         Ok(())
     }
 
+    /// Verify `(3, 4)` Shamir degree-2 polynomial consistency across all 48 input share arrays
+    /// (`v_bits`, `r_bits`, `selector_shares`) BEFORE burning any sender nonce or consuming any
+    /// Beaver triples (`MED-12`: prevents a single compromised validator `f = 1` forging its
+    /// symmetric `sender_auth_tags[vid]` from burning honest nonces, draining 68 Beaver triples,
+    /// or aborting a bucket batch).
+    #[inline]
+    fn verify_request_degree2(req: &FastTransferRequest) -> Result<(), FastEngineError> {
+        for bit in &req.v_bits {
+            Lagrange3Of4::verify_degree2(bit)?;
+        }
+        for bit in &req.r_bits {
+            Lagrange3Of4::verify_degree2(bit)?;
+        }
+        for sel in &req.selector_shares {
+            Lagrange3Of4::verify_degree2(sel)?;
+        }
+        Ok(())
+    }
+
     /// Number of anonymity buckets.
     #[inline]
     pub fn num_buckets(&self) -> usize {
@@ -3805,14 +3824,15 @@ impl FastShieldedCluster {
     }
 
     /// Execute a single confidential transfer atomically (rolls back automatically on any error).
-    /// Enforces per-sender split-verifier auth AND monotonic nonce replay check BEFORE consuming
-    /// any Beaver triples (C-26: prevents unauthorized theft & 0-amount replay Beaver-triple DoS).
+    /// Enforces per-sender split-verifier auth, `(3, 4)` degree-2 share consistency (`MED-12`),
+    /// and monotonic nonce replay check BEFORE burning any nonce or consuming any Beaver triples.
     pub fn execute_single_transfer(
         &mut self,
         req: &FastTransferRequest,
         pool: &mut FastBeaverPool,
     ) -> Result<(), FastEngineError> {
         self.verify_request_auth(req)?;
+        Self::verify_request_degree2(req)?;
         if req.nonce == 0 || req.nonce <= self.last_seen_nonce[req.bucket_id][req.sender_slot] {
             return Err(FastEngineError::InvalidTx {
                 index: 0,
@@ -3880,10 +3900,12 @@ impl FastShieldedCluster {
         }
         let num_buckets = self.buckets.len();
 
-        // 1. Validate bucket/slot indices, per-sender auth, and strictly monotonic nonces BEFORE
-        //    consuming any Beaver triples (C-26).
+        // 1. Validate bucket/slot indices, per-sender auth, `(3, 4)` degree-2 share consistency
+        //    (`MED-12`), and strictly monotonic nonces BEFORE burning nonces or consuming triples.
         let mut staged_nonces = self.last_seen_nonce.clone();
         let mut per_bucket: Vec<Vec<&FastTransferRequest>> = vec![Vec::new(); num_buckets];
+        let mut pre_rejected: Vec<(usize, FastEngineError)> = Vec::new();
+        let mut valid_request_count = 0usize;
         for (idx, req) in requests.iter().enumerate() {
             if req.bucket_id >= num_buckets {
                 return Err(FastEngineError::InvalidBucket {
@@ -3899,6 +3921,13 @@ impl FastShieldedCluster {
                 index: idx,
                 reason: "invalid shielded sender authorization",
             })?;
+            // MED-12: Reject any single-validator share corruption BEFORE burning the sender's
+            // nonce, BEFORE consuming 68 Beaver triples, and WITHOUT aborting honest sibling txs
+            // in the same bucket!
+            if let Err(deg_err) = Self::verify_request_degree2(req) {
+                pre_rejected.push((req.bucket_id, deg_err));
+                continue;
+            }
             if req.nonce == 0 || req.nonce <= staged_nonces[req.bucket_id][req.sender_slot] {
                 return Err(FastEngineError::InvalidTx {
                     index: idx,
@@ -3907,11 +3936,23 @@ impl FastShieldedCluster {
             }
             staged_nonces[req.bucket_id][req.sender_slot] = req.nonce;
             per_bucket[req.bucket_id].push(req);
+            valid_request_count += 1;
+        }
+
+        if valid_request_count == 0 {
+            let rejected_buckets = pre_rejected
+                .into_iter()
+                .map(|(bid, err)| (bid, 0usize, err))
+                .collect();
+            return Ok(ParallelBatchReport {
+                committed_txs: 0,
+                committed_buckets: Vec::new(),
+                rejected_buckets,
+            });
         }
 
         // 2. Verify aggregate Beaver triple availability before spawning threads.
-        let total_triples = requests
-            .len()
+        let total_triples = valid_request_count
             .checked_mul(TRIPLES_PER_SHIELDED_TX)
             .ok_or(FastEngineError::InvalidParameters(
                 "shielded batch request count overflow",
@@ -4067,6 +4108,14 @@ impl FastShieldedCluster {
                 }
             }
             pool.triples.truncate(write_pos);
+            for (bid, err) in pre_rejected {
+                let committed_in_b = committed_buckets
+                    .iter()
+                    .find(|&&(b, _)| b == bid)
+                    .map(|&(_, c)| c)
+                    .unwrap_or(0);
+                rejected_buckets.push((bid, committed_in_b, err));
+            }
             return Ok(ParallelBatchReport {
                 committed_txs,
                 committed_buckets,
@@ -4082,6 +4131,14 @@ impl FastShieldedCluster {
             zeroize_share4_slice(&mut staged);
         }
         pool.triples.truncate(new_pool_len);
+        for (bid, err) in pre_rejected {
+            let committed_in_b = committed_buckets
+                .iter()
+                .find(|&&(b, _)| b == bid)
+                .map(|&(_, c)| c)
+                .unwrap_or(0);
+            rejected_buckets.push((bid, committed_in_b, err));
+        }
 
         Ok(ParallelBatchReport {
             committed_txs,
@@ -5003,9 +5060,9 @@ mod tests {
         // tx 0 in bucket 0: honest user 0 -> 1 for 200 (VALID)
         let mut honest_pre = FastTransferRequest::new(0, 0, 5_000, 1, 200).unwrap();
         sc.sign_request(&mut honest_pre, 1).unwrap();
-        // tx 1 in bucket 0: malicious user 2 -> 3 with corrupted share (INVALID)
-        let mut evil_mid = FastTransferRequest::new(0, 2, 5_000, 3, 50).unwrap();
-        evil_mid.v_bits[0][3] = add_mod(evil_mid.v_bits[0][3], 1);
+        // tx 1 in bucket 0: malicious user 2 -> 3 with degree-2 consistent wrong balance witness
+        // (claims balance 4_000 instead of 5_000 -> passes degree-2 check, fails MPC RLC!)
+        let mut evil_mid = FastTransferRequest::new(0, 2, 4_000, 3, 50).unwrap();
         sc.sign_request(&mut evil_mid, 1).unwrap();
         // tx 2 in bucket 0: honest user 4 -> 5 (post-break UNEXECUTED)
         let mut honest_post = FastTransferRequest::new(0, 4, 5_000, 5, 100).unwrap();
@@ -5169,5 +5226,99 @@ mod tests {
         ledger.height = u64::MAX;
         assert!(ledger.stage_batch(u64::MAX, &[0xAA; 32], &[]).is_err());
         assert!(ledger.commit_staged(u64::MAX, [0xCC; 32]).is_err());
+    }
+
+    /// MED-12 adversarial regression test:
+    /// A single compromised validator (`vid = 3`, `f = 1`) corrupts its share in an honest user's
+    /// in-flight `FastTransferRequest` and forges a valid symmetric `sender_auth_tags[3]`.
+    /// Proves that BOTH `execute_single_transfer` and `execute_parallel_batch_with_report`:
+    /// 1. Reject the tampered request via `Lagrange3Of4::verify_degree2` BEFORE burning the
+    ///    honest user's nonce,
+    /// 2. Consume 0 Beaver triples for the tampered request, AND
+    /// 3. In `execute_parallel_batch_with_report`, do NOT abort honest sibling transfers in the
+    ///    same bucket, allowing the honest sender's original request with the same nonce to succeed!
+    #[test]
+    fn test_med12_single_validator_auth_forgery_cannot_burn_nonce_drain_triples_or_abort_bucket() {
+        let mut sc = FastShieldedCluster::new(1).unwrap();
+        sc.mint_balance(0, 0, 5_000).unwrap();
+        sc.mint_balance(0, 2, 5_000).unwrap();
+        sc.mint_balance(0, 4, 5_000).unwrap();
+        let mut pool = FastBeaverPool::new(10 * TRIPLES_PER_SHIELDED_TX);
+
+        // Honest user 2 signs a valid transfer with nonce 1.
+        let mut honest_u2 = FastTransferRequest::new(0, 2, 5_000, 3, 150).unwrap();
+        sc.sign_request(&mut honest_u2, 1).unwrap();
+
+        // Single Byzantine validator (vid = 3) corrupts share 3 and recomputes a valid
+        // `sender_auth_tags[3]` using its own symmetric verifier key!
+        let mut forged_u2 = FastTransferRequest {
+            bucket_id: honest_u2.bucket_id,
+            sender_slot: honest_u2.sender_slot,
+            nonce: honest_u2.nonce,
+            sender_auth_tags: honest_u2.sender_auth_tags,
+            v_bits: honest_u2.v_bits,
+            r_bits: honest_u2.r_bits,
+            selector_shares: honest_u2.selector_shares,
+        };
+        forged_u2.v_bits[0][3] = add_mod(forged_u2.v_bits[0][3], 1);
+        forged_u2.sender_auth_tags[3] = compute_shielded_request_validator_auth(
+            3,
+            &sc.sender_keys[0][3][2],
+            forged_u2.bucket_id,
+            forged_u2.sender_slot,
+            forged_u2.nonce,
+            &forged_u2.v_bits,
+            &forged_u2.r_bits,
+            &forged_u2.selector_shares,
+        )
+        .unwrap();
+
+        // 1. `execute_single_transfer`: rejects with InconsistentShares, 0 triples drained, nonce 1 untouched!
+        let triples_before = pool.len();
+        assert_eq!(
+            sc.execute_single_transfer(&forged_u2, &mut pool),
+            Err(FastEngineError::InconsistentShares)
+        );
+        assert_eq!(
+            pool.len(),
+            triples_before,
+            "MED-12: execute_single_transfer must consume 0 Beaver triples on degree-2 tamper"
+        );
+        assert_eq!(
+            sc.last_seen_nonce[0][2], 0,
+            "MED-12: execute_single_transfer must not burn honest sender's nonce"
+        );
+
+        // 2. `execute_parallel_batch_with_report`: sibling honest txs in SAME bucket commit,
+        //    0 triples drained for `forged_u2`, and honest user 2's nonce 1 remains unburned!
+        let mut honest_pre = FastTransferRequest::new(0, 0, 5_000, 1, 200).unwrap();
+        sc.sign_request(&mut honest_pre, 1).unwrap();
+        let mut honest_post = FastTransferRequest::new(0, 4, 5_000, 5, 100).unwrap();
+        sc.sign_request(&mut honest_post, 1).unwrap();
+
+        let triples_before_batch = pool.len();
+        let report = sc
+            .execute_parallel_batch_with_report(
+                &[honest_pre, forged_u2, honest_post],
+                &mut pool,
+            )
+            .unwrap();
+        assert_eq!(
+            report.committed_txs, 2,
+            "MED-12: both honest_pre and honest_post in same bucket must commit without abort"
+        );
+        assert_eq!(report.rejected_buckets.len(), 1);
+        assert_eq!(report.rejected_buckets[0].2, FastEngineError::InconsistentShares);
+        assert_eq!(
+            pool.len(),
+            triples_before_batch - 2 * TRIPLES_PER_SHIELDED_TX,
+            "MED-12: 0 Beaver triples consumed for forged_u2"
+        );
+        assert_eq!(sc.last_seen_nonce[0][2], 0);
+
+        // Honest user 2's original untampered request with nonce 1 STILL succeeds!
+        sc.execute_single_transfer(&honest_u2, &mut pool).unwrap();
+        assert_eq!(sc.reconstruct_balance(0, 2).unwrap(), 4_850);
+        assert_eq!(sc.reconstruct_balance(0, 3).unwrap(), 150);
     }
 }

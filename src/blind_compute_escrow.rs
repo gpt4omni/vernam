@@ -165,8 +165,9 @@ pub struct BlindComputeEscrow {
 
 impl BlindComputeEscrow {
     /// Compute the canonical domain-separated digest of a provider model commitment bound to
-    /// `(escrow_id, provider_addr, spdz_epoch_fingerprint)` (`H-13`).
+    /// `(chain_id, escrow_id, provider_addr, spdz_epoch_fingerprint)` (`H-13` / `LOW-04`).
     pub fn compute_model_commitment_digest(
+        chain_id: u64,
         escrow_id: u64,
         provider_addr: &[u8; 32],
         spdz_epoch_fingerprint: &[u8; 32],
@@ -174,7 +175,8 @@ impl BlindComputeEscrow {
         committed_bias: &AuthValue,
     ) -> [u8; 32] {
         let mut h = crate::keccak::Sha3_256::new();
-        h.update(b"VRNM_BCE_MODEL_COMMIT_V1");
+        h.update(b"VRNM_BCE_MODEL_COMMIT_V2");
+        h.update(&chain_id.to_le_bytes());
         h.update(&escrow_id.to_le_bytes());
         h.update(provider_addr);
         h.update(spdz_epoch_fingerprint);
@@ -197,7 +199,7 @@ impl BlindComputeEscrow {
     }
 
     /// Sign a provider model commitment `(committed_weights, committed_bias)` bound to
-    /// `(escrow_id, spdz_epoch_fingerprint)` using the provider's WOTS+ Merkle tree (`H-13`).
+    /// `(chain_id, escrow_id, spdz_epoch_fingerprint)` using the provider's WOTS+ Merkle tree (`H-13` / `LOW-04`).
     #[allow(clippy::too_many_arguments)]
     pub fn sign_model_commitment(
         provider_tree: &OtsMerkleTree,
@@ -212,6 +214,7 @@ impl BlindComputeEscrow {
         let provider_pubkey = provider_tree.public_key();
         let fp = Self::compute_spdz_epoch_fingerprint(engine);
         let digest = Self::compute_model_commitment_digest(
+            chain_id,
             escrow_id,
             &provider_pubkey.root,
             &fp,
@@ -230,8 +233,10 @@ impl BlindComputeEscrow {
         })
     }
 
-    /// Verify a provider's non-repudiable WOTS+ model-commitment signature (`H-13`).
+    /// Verify a provider's non-repudiable WOTS+ model-commitment signature strictly bound to
+    /// `expected_chain_id` (`H-13` / `LOW-04`).
     pub fn verify_provider_model_commitment_auth(
+        expected_chain_id: u64,
         escrow_id: u64,
         provider_addr: &[u8; 32],
         spdz_epoch_fingerprint: &[u8; 32],
@@ -239,10 +244,13 @@ impl BlindComputeEscrow {
         committed_bias: &AuthValue,
         auth: &ProviderModelCommitmentAuth,
     ) -> Result<(), BlindEscrowError> {
-        if !crate::keccak::ct_eq_32(&auth.provider_pubkey.root, provider_addr) {
+        if auth.chain_id != expected_chain_id
+            || !crate::keccak::ct_eq_32(&auth.provider_pubkey.root, provider_addr)
+        {
             return Err(BlindEscrowError::UnauthorizedCaller);
         }
         let digest = Self::compute_model_commitment_digest(
+            expected_chain_id,
             escrow_id,
             provider_addr,
             spdz_epoch_fingerprint,
@@ -252,7 +260,7 @@ impl BlindComputeEscrow {
         verify_ots_signature(
             &auth.provider_pubkey,
             TxDomain::Shielded,
-            auth.chain_id,
+            expected_chain_id,
             &digest,
             &auth.signature,
         )
@@ -464,11 +472,13 @@ impl BlindComputeEscrow {
         Ok(esc)
     }
 
-    /// Phase 1 of provider-authenticated bonded blind-compute escrow (`H-13`, `H-21`): verifies a
-    /// non-repudiable `provider_addr` WOTS+ signature binding `(escrow_id, spdz_epoch_fingerprint,
-    /// committed_weights, committed_bias)` BEFORE locking funds or touching the shared SPDZ engine.
+    /// Phase 1 of provider-authenticated bonded blind-compute escrow (`H-13`, `H-21`, `LOW-04`):
+    /// verifies a non-repudiable `provider_addr` WOTS+ signature binding `(expected_chain_id,
+    /// escrow_id, spdz_epoch_fingerprint, committed_weights, committed_bias)` BEFORE locking funds
+    /// or touching the shared SPDZ engine.
     #[allow(clippy::too_many_arguments)]
     pub fn lock_bonded_authenticated(
+        expected_chain_id: u64,
         escrow_id: u64,
         buyer_addr: [u8; 32],
         provider_addr: [u8; 32],
@@ -494,6 +504,7 @@ impl BlindComputeEscrow {
         )?;
         let fp = Self::compute_spdz_epoch_fingerprint(engine);
         Self::verify_provider_model_commitment_auth(
+            expected_chain_id,
             escrow_id,
             &provider_addr,
             &fp,
@@ -516,10 +527,12 @@ impl BlindComputeEscrow {
         Ok(esc)
     }
 
-    /// Lock escrow bond on-chain with a verified provider WOTS+ model commitment signature (`H-13`)
-    /// AND execute zero-leak blinded SPDZ MAC verification on all locked inputs and commitments.
+    /// Lock escrow bond on-chain with a verified provider WOTS+ model commitment signature
+    /// (`H-13`, `LOW-04`) AND execute zero-leak blinded SPDZ MAC verification on all locked inputs
+    /// and commitments.
     #[allow(clippy::too_many_arguments)]
     pub fn lock_verified_authenticated<C: SpdzCommitmentScheme>(
+        expected_chain_id: u64,
         escrow_id: u64,
         session_id: u64,
         buyer_addr: [u8; 32],
@@ -534,6 +547,7 @@ impl BlindComputeEscrow {
         commit_scheme: &C,
     ) -> Result<Self, BlindEscrowError> {
         let mut esc = Self::lock_bonded_authenticated(
+            expected_chain_id,
             escrow_id,
             buyer_addr,
             provider_addr,
@@ -1893,6 +1907,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             BlindComputeEscrow::lock_verified_authenticated(
+                1,
                 30,
                 10_100,
                 buyer,
@@ -1978,6 +1993,7 @@ mod tests {
         )
         .unwrap();
         let mut esc = BlindComputeEscrow::lock_bonded_authenticated(
+            1,
             31,
             buyer,
             prov_addr,
@@ -2218,6 +2234,7 @@ mod tests {
         .unwrap();
 
         let mut esc_h11 = BlindComputeEscrow::lock_bonded_authenticated(
+            1,
             201,
             buyer,
             prov_addr_h11,
@@ -2433,6 +2450,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             BlindComputeEscrow::lock_bonded_authenticated(
+                1,
                 903,
                 buyer,
                 provider,
@@ -2442,6 +2460,36 @@ mod tests {
                 w3.clone(),
                 b3.clone(),
                 &auth_wrong_id,
+                &engine3,
+            )
+            .err(),
+            Some(BlindEscrowError::UnauthorizedCaller)
+        );
+        // LOW-04: Cross-chain replay (signature signed for chain_id = 1 presented on
+        // expected_chain_id = 2) MUST be rejected with UnauthorizedCaller!
+        let auth_chain1 = BlindComputeEscrow::sign_model_commitment(
+            &prov_tree,
+            &prov_seed,
+            1,
+            1,
+            903,
+            &engine3,
+            &w3,
+            &b3,
+        )
+        .unwrap();
+        assert_eq!(
+            BlindComputeEscrow::lock_bonded_authenticated(
+                2, // expected_chain_id = 2 != auth_chain1.chain_id = 1
+                903,
+                buyer,
+                provider,
+                10_000,
+                100,
+                x3.clone(),
+                w3.clone(),
+                b3.clone(),
+                &auth_chain1,
                 &engine3,
             )
             .err(),

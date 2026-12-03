@@ -49,16 +49,17 @@
 //! with distributed DKG + OT/MASCOT/LowGear (or QKD-backed) offline preprocessing before holding
 //! real value.
 
+use std::collections::HashMap;
 use std::fmt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use vernam_mem::{
     ct_eq_bytes_barrier, volatile_zero_bytes, volatile_zero_u128, volatile_zero_u128_slice,
 };
-use vernam_primitives::field::{PRIME_P, add_mod, ct_eq_u128, mul_mod, sub_mod};
+use vernam_primitives::field::{PRIME_P, SecretField, add_mod, ct_eq_u128, mul_mod, sub_mod};
 use vernam_primitives::keccak256::Sha3_256;
-use vernam_primitives::spdz::EpochTaintLatch;
+use vernam_primitives::spdz::{EpochTaintLatch, SpdzOpeningError, verify_mac_residuals_with_token};
 
 use crate::ct_hardening::ct_nonzero_or_one;
 use crate::field::{random_field_elem, random_nonzero_field_elem};
@@ -561,8 +562,11 @@ pub fn derive_sub_session_id(
 /// [`SpdzProtocolEngine::sacrifice_verify_triple`]. Unsacrificed, cross-engine, or
 /// post-sacrifice-tampered triples are rejected by `mul_auth` and `execute_verified_*transfer`.
 pub struct AuthBeaverTriple {
-    pub a: AuthValue,
-    pub b: AuthValue,
+    pub(crate) a: AuthValue,
+    pub(crate) b: AuthValue,
+    #[cfg(feature = "mainnet")]
+    pub(crate) c: AuthValue,
+    #[cfg(not(feature = "mainnet"))]
     pub c: AuthValue,
     sacrifice_seal: Option<[u8; 32]>,
 }
@@ -639,8 +643,8 @@ impl fmt::Debug for SacrificedBeaverTriple {
 /// [`SpdzProtocolEngine::sacrifice_verify_square`]. Unsacrificed, cross-engine, or
 /// post-sacrifice-tampered squares are rejected by `bool_check_auth` and `execute_verified_*transfer`.
 pub struct AuthBeaverSquare {
-    pub a: AuthValue,
-    pub a_sq: AuthValue,
+    pub(crate) a: AuthValue,
+    pub(crate) a_sq: AuthValue,
     sacrifice_seal: Option<[u8; 32]>,
 }
 
@@ -1145,16 +1149,86 @@ pub fn split_additive_raw(secret: u128, n: usize) -> Result<Vec<u128>, SpdzError
 
 /// Core dishonest-majority `(N - 1)`-of-`N` SPDZ engine over `F_(2^127 - 1)`.
 ///
-/// Enforces fail-closed epoch poisoning (C-01): ANY MAC-check abort immediately latches
-/// `tainted = true` and rejects all subsequent openings, dealings, and transfers on this
-/// MAC key epoch until a fresh key-generation/rotation session establishes an independent `alpha`.
+/// Enforces fail-closed epoch poisoning (C-01 / HIGH-16): ANY MAC-check abort immediately latches
+/// the shared Ring 0 `Arc<EpochTaintLatch>` (and companion `Arc<AtomicBool>`) and rejects all
+/// subsequent openings, dealings, and transfers across every engine sharing this `alpha` epoch.
+/// All openings serialize strictly through `opening_gate` + `EpochTaintLatch::with_exclusive_opening`.
 pub struct SpdzProtocolEngine {
     config: SpdzCommitteeConfig,
     party_keys: Vec<SpdzPartyKey>,
     tainted: Arc<AtomicBool>,
-    latch: EpochTaintLatch,
+    latch: Arc<EpochTaintLatch>,
+    opening_gate: Arc<Mutex<()>>,
     seal_key: [u8; 32],
     internal_seq: AtomicU64,
+}
+
+type SharedTaintLatchEntry = (Weak<AtomicBool>, Weak<EpochTaintLatch>, Weak<Mutex<()>>);
+type SharedLatchGateEntry = (Weak<EpochTaintLatch>, Weak<Mutex<()>>, Weak<AtomicBool>);
+
+/// HIGH-16: Bind all `SpdzProtocolEngine` instances sharing the same `Arc<AtomicBool>` taint flag
+/// to the EXACT SAME `Arc<EpochTaintLatch>` and `Arc<Mutex<()>>` opening serialization gate!
+fn shared_latch_for_taint(tainted: &Arc<AtomicBool>) -> (Arc<EpochTaintLatch>, Arc<Mutex<()>>) {
+    static REGISTRY: OnceLock<Mutex<HashMap<usize, SharedTaintLatchEntry>>> = OnceLock::new();
+    let map_mu = REGISTRY.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = map_mu.lock().unwrap_or_else(|e| e.into_inner());
+    let key = Arc::as_ptr(tainted) as usize;
+    if let Some((w_flag, w_latch, w_gate)) = map.get(&key)
+        && let (Some(live_flag), Some(latch), Some(gate)) =
+            (w_flag.upgrade(), w_latch.upgrade(), w_gate.upgrade())
+        && Arc::ptr_eq(&live_flag, tainted)
+    {
+        if tainted.load(Ordering::Acquire) {
+            latch.taint();
+        }
+        return (latch, gate);
+    }
+    if map.len() >= 256 {
+        map.retain(|_, (wf, wl, wg)| {
+            wf.strong_count() > 0 && wl.strong_count() > 0 && wg.strong_count() > 0
+        });
+    }
+    let latch = Arc::new(EpochTaintLatch::new(0, 0));
+    if tainted.load(Ordering::Acquire) {
+        latch.taint();
+    }
+    let gate = Arc::new(Mutex::new(()));
+    map.insert(
+        key,
+        (Arc::downgrade(tainted), Arc::downgrade(&latch), Arc::downgrade(&gate)),
+    );
+    (latch, gate)
+}
+
+/// HIGH-16: Bind all `SpdzProtocolEngine` instances sharing an explicit `Arc<EpochTaintLatch>`
+/// to the EXACT SAME `Arc<Mutex<()>>` opening serialization gate and companion `Arc<AtomicBool>`.
+fn shared_gate_for_latch(latch: &Arc<EpochTaintLatch>) -> (Arc<Mutex<()>>, Arc<AtomicBool>) {
+    static LATCH_REG: OnceLock<Mutex<HashMap<usize, SharedLatchGateEntry>>> = OnceLock::new();
+    let map_mu = LATCH_REG.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = map_mu.lock().unwrap_or_else(|e| e.into_inner());
+    let key = Arc::as_ptr(latch) as usize;
+    if let Some((w_latch, w_gate, w_flag)) = map.get(&key)
+        && let (Some(live_latch), Some(gate), Some(flag)) =
+            (w_latch.upgrade(), w_gate.upgrade(), w_flag.upgrade())
+        && Arc::ptr_eq(&live_latch, latch)
+    {
+        if latch.is_tainted() {
+            flag.store(true, Ordering::Release);
+        }
+        return (gate, flag);
+    }
+    if map.len() >= 256 {
+        map.retain(|_, (wl, wg, wf)| {
+            wl.strong_count() > 0 && wg.strong_count() > 0 && wf.strong_count() > 0
+        });
+    }
+    let gate = Arc::new(Mutex::new(()));
+    let flag = Arc::new(AtomicBool::new(latch.is_tainted()));
+    map.insert(
+        key,
+        (Arc::downgrade(latch), Arc::downgrade(&gate), Arc::downgrade(&flag)),
+    );
+    (gate, flag)
 }
 
 impl fmt::Debug for SpdzProtocolEngine {
@@ -1193,11 +1267,14 @@ impl SpdzProtocolEngine {
             party_keys.push(SpdzPartyKey::new(i as u16, ai)?);
         }
         volatile_zero_u128_slice(&mut alpha_shares);
+        let tainted = Arc::new(AtomicBool::new(false));
+        let (latch, opening_gate) = shared_latch_for_taint(&tainted);
         Ok(Self {
             config,
             party_keys,
-            tainted: Arc::new(AtomicBool::new(false)),
-            latch: EpochTaintLatch::new(0, 0),
+            tainted,
+            latch,
+            opening_gate,
             seal_key: Self::fresh_seal_key(),
             internal_seq: AtomicU64::new(1),
         })
@@ -1212,7 +1289,9 @@ impl SpdzProtocolEngine {
     }
 
     /// Construct from pre-existing distributed party MAC key shares `0..N` bound to a shared
-    /// committee-wide epoch taint latch (`C-04`).
+    /// committee-wide epoch taint latch (`C-04` / `HIGH-16`). Engines sharing the same
+    /// `Arc<AtomicBool>` automatically share the same Ring 0 `Arc<EpochTaintLatch>` and
+    /// exclusive opening serialization gate.
     pub fn from_party_keys_with_taint(
         config: SpdzCommitteeConfig,
         party_keys: Vec<SpdzPartyKey>,
@@ -1233,18 +1312,56 @@ impl SpdzProtocolEngine {
             return Err(SpdzError::InvalidParameters("global SPDZ MAC key alpha cannot be 0"));
         }
         volatile_zero_u128(&mut alpha_sum);
-        let latch = EpochTaintLatch::new(0, 0);
-        if tainted.load(Ordering::Acquire) {
-            latch.taint();
-        }
+        let (latch, opening_gate) = shared_latch_for_taint(&tainted);
         Ok(Self {
             config,
             party_keys,
             tainted,
             latch,
+            opening_gate,
             seal_key: Self::fresh_seal_key(),
             internal_seq: AtomicU64::new(1),
         })
+    }
+
+    /// Construct from pre-existing distributed party MAC key shares `0..N` bound directly to a
+    /// shared Ring 0 `Arc<EpochTaintLatch>` (`HIGH-16`).
+    pub fn from_party_keys_with_latch(
+        config: SpdzCommitteeConfig,
+        party_keys: Vec<SpdzPartyKey>,
+        latch: Arc<EpochTaintLatch>,
+    ) -> Result<Self, SpdzError> {
+        if party_keys.len() != config.num_parties {
+            return Err(SpdzError::PartyMismatch);
+        }
+        let mut alpha_sum = 0u128;
+        for (i, k) in party_keys.iter().enumerate() {
+            if k.party_id as usize != i {
+                volatile_zero_u128(&mut alpha_sum);
+                return Err(SpdzError::PartyMismatch);
+            }
+            alpha_sum = add_mod(alpha_sum, k.alpha_i);
+        }
+        if alpha_sum == 0 {
+            return Err(SpdzError::InvalidParameters("global SPDZ MAC key alpha cannot be 0"));
+        }
+        volatile_zero_u128(&mut alpha_sum);
+        let (opening_gate, tainted) = shared_gate_for_latch(&latch);
+        Ok(Self {
+            config,
+            party_keys,
+            tainted,
+            latch,
+            opening_gate,
+            seal_key: Self::fresh_seal_key(),
+            internal_seq: AtomicU64::new(1),
+        })
+    }
+
+    /// Share the underlying Ring 0 `Arc<EpochTaintLatch>` across engines sharing `alpha` (`HIGH-16`).
+    #[inline]
+    pub fn shared_latch(&self) -> Arc<EpochTaintLatch> {
+        Arc::clone(&self.latch)
     }
 
     /// Returns `true` if this MAC key epoch has been permanently invalidated by a MAC check abort
@@ -1528,16 +1645,22 @@ impl SpdzProtocolEngine {
         Ok(crate::ct_hardening::ct_nonzero_or_one(joint))
     }
 
-    /// Open `val` and execute the 2-phase commit-then-reveal SPDZ global MAC check.
+    /// Open `val` and execute the 2-phase commit-then-reveal SPDZ global MAC check, strictly
+    /// serialized via Ring 0 `EpochTaintLatch::with_exclusive_opening` (`HIGH-16`).
     ///
     /// Even if `N - 1` of `N` parties collude and actively tamper with their opened shares or
-    /// MAC residuals, the check aborts with soundness `<= 1 / (2^127 - 1)`.
+    /// MAC residuals, the check aborts with soundness `<= 1 / (2^127 - 1)` and atomically taints
+    /// the shared latch before releasing the opening window.
     pub fn open_and_mac_check<C: SpdzCommitmentScheme>(
         &self,
         session_id: u64,
         val: &AuthValue,
         commit_scheme: &C,
     ) -> Result<u128, BlameCertificate> {
+        let _gate = self.opening_gate.lock().unwrap_or_else(|e| e.into_inner());
+        if self.tainted.load(Ordering::Acquire) {
+            self.latch.taint();
+        }
         self.ensure_not_tainted_blame(session_id)?;
         let n = self.config.num_parties;
         if val.len() != n {
@@ -1550,7 +1673,7 @@ impl SpdzProtocolEngine {
             ));
         }
 
-        // 1. Validate party_id ordering and canonical bounds (immediate culprit identification).
+        // 1. Validate party_id ordering and canonical bounds (pre-reveal, zero leakage).
         let mut opened = 0u128;
         for (i, s) in val.shares().iter().enumerate() {
             if s.party_id as usize != i {
@@ -1574,76 +1697,102 @@ impl SpdzProtocolEngine {
             opened = add_mod(opened, s.value);
         }
 
-        // 2. Phase 1 (Commit): each party computes `sigma_i = m_i - alpha_i * opened (mod P)`
-        // via `vernam_primitives::spdz::spdz_mac_residual` (H-01 runtime wiring).
-        let mut commits = Vec::with_capacity(n);
-        let mut openings = Vec::with_capacity(n);
-        for i in 0..n {
-            let sigma_i = vernam_primitives::spdz::spdz_mac_residual(
-                val.shares()[i].mac,
-                self.party_keys[i].alpha_i,
-                opened,
-            )
-            .map_err(|_| {
-                BlameCertificate::new(
-                    session_id,
-                    Some(i as u16),
-                    None,
-                    CheaterReason::NonCanonicalElement,
-                    Vec::new(),
+        // 2 & 3. Run commit-then-reveal MAC residual verification strictly inside Ring 0
+        // `EpochTaintLatch::with_exclusive_opening` so any abort atomically taints `self.latch`
+        // via its stack-local DropBomb before any sibling thread or companion engine can open.
+        let res = self.latch.with_exclusive_opening(|tok| {
+            let mut commits = Vec::with_capacity(n);
+            let mut openings = Vec::with_capacity(n);
+            for i in 0..n {
+                let sigma_i = vernam_primitives::spdz::spdz_mac_residual(
+                    val.shares()[i].mac,
+                    self.party_keys[i].alpha_i,
+                    opened,
                 )
-            })?;
-            let (c, o) = commit_scheme.commit(session_id, i as u16, sigma_i);
-            commits.push(c);
-            openings.push(o);
-        }
+                .map_err(|_| {
+                    BlameCertificate::new(
+                        session_id,
+                        Some(i as u16),
+                        None,
+                        CheaterReason::NonCanonicalElement,
+                        Vec::new(),
+                    )
+                })?;
+                let (c, o) = commit_scheme.commit(session_id, i as u16, sigma_i);
+                commits.push(c);
+                openings.push(o);
+            }
 
-        // 3. Phase 2 (Reveal & Verify): verify every commitment opening and sum `sigma_i == 0`
-        // via `vernam_primitives::spdz::verify_mac_residuals_sum_zero` (H-01 runtime wiring).
-        // H-04: ANY Phase-2 opening failure AFTER honest parties have revealed `sigma_0` MUST
-        // permanently taint this SPDZ MAC key epoch BEFORE returning `Err(cert)`.
-        let mut revealed_sigmas = crate::ct_hardening::ZeroizeU128Vec::with_capacity(n);
-        let mut residual_sum = 0u128;
-        for i in 0..n {
-            let sigma_i = match commit_scheme.verify_opening(
-                session_id,
-                i as u16,
-                &commits[i],
-                &openings[i],
-            ) {
-                Ok(v) => v,
-                Err(cert) => {
-                    self.mark_tainted();
+            let mut secret_sigmas: Vec<SecretField> = Vec::with_capacity(n);
+            let mut residual_sum = 0u128;
+            for i in 0..n {
+                let sigma_i = match commit_scheme.verify_opening(
+                    session_id,
+                    i as u16,
+                    &commits[i],
+                    &openings[i],
+                ) {
+                    Ok(v) => v,
+                    Err(cert) => {
+                        volatile_zero_u128(&mut residual_sum);
+                        return Err(cert);
+                    }
+                };
+                secret_sigmas.push(SecretField::new(sigma_i).map_err(|_| {
                     volatile_zero_u128(&mut residual_sum);
-                    return Err(cert);
+                    BlameCertificate::new(
+                        session_id,
+                        Some(i as u16),
+                        None,
+                        CheaterReason::NonCanonicalElement,
+                        Vec::new(),
+                    )
+                })?);
+                residual_sum = add_mod(residual_sum, sigma_i);
+            }
+
+            let receipt = match verify_mac_residuals_with_token(tok, &secret_sigmas) {
+                Ok(r) => r,
+                Err(_) => {
+                    let mut h = Sha3_256::new();
+                    h.update(b"VRNM_SPDZ_ABORT_DIGEST_V1");
+                    h.update(&session_id.to_le_bytes());
+                    h.update(&opened.to_le_bytes());
+                    h.update(&residual_sum.to_le_bytes());
+                    let abort_digest = h.finalize();
+                    volatile_zero_u128(&mut residual_sum);
+                    return Err(BlameCertificate::new(
+                        session_id,
+                        None,
+                        None,
+                        CheaterReason::GlobalMacCheckAbort,
+                        abort_digest.to_vec(),
+                    ));
                 }
             };
-            revealed_sigmas.push(sigma_i);
-            residual_sum = add_mod(residual_sum, sigma_i);
-        }
-
-        if vernam_primitives::spdz::verify_mac_residuals_sum_zero(revealed_sigmas.as_slice()).is_err() {
-            // C-01: Permanently poison this MAC key epoch on ANY MAC check abort and NEVER place
-            // raw `residual_sum` (which equals `-alpha * e mod p`) in `BlameCertificate`.
-            self.mark_tainted();
-            let mut h = Sha3_256::new();
-            h.update(b"VRNM_SPDZ_ABORT_DIGEST_V1");
-            h.update(&session_id.to_le_bytes());
-            h.update(&opened.to_le_bytes());
-            h.update(&residual_sum.to_le_bytes());
-            let abort_digest = h.finalize();
             volatile_zero_u128(&mut residual_sum);
-            return Err(BlameCertificate::new(
-                session_id,
-                None,
-                None,
-                CheaterReason::GlobalMacCheckAbort,
-                abort_digest.to_vec(),
-            ));
-        }
-        volatile_zero_u128(&mut residual_sum);
+            Ok((opened, receipt))
+        });
 
-        Ok(opened)
+        match res {
+            Ok(v) => Ok(v),
+            Err(SpdzOpeningError::Inner(cert)) => {
+                self.tainted.store(true, Ordering::Release);
+                Err(cert)
+            }
+            Err(SpdzOpeningError::EpochTainted { .. })
+            | Err(SpdzOpeningError::ReceiptMismatch)
+            | Err(SpdzOpeningError::OpeningBusy) => {
+                self.tainted.store(true, Ordering::Release);
+                Err(BlameCertificate::new(
+                    session_id,
+                    None,
+                    None,
+                    CheaterReason::GlobalMacCheckAbort,
+                    b"SPDZ_MAC_KEY_EPOCH_TAINTED".to_vec(),
+                ))
+            }
+        }
     }
 
     /// Open `val` with **explicit BDOZ pairwise IT-MAC verification** AND global SPDZ MAC check.
@@ -1651,6 +1800,9 @@ impl SpdzProtocolEngine {
     /// Whenever any corrupt party `i` tampers with its share `val.shares()[i].value`, the honest
     /// verifier checking `BdozPairwiseMac` immediately identifies `culprit_party = Some(i)` in
     /// the returned [`BlameCertificate`] with zero computational assumptions (`P = NP`-proof).
+    ///
+    /// `LOW-03`: Checks taint before consuming `verifier_keys` and enforces full party coverage
+    /// (rejecting empty or partial tag slices that would silently skip BDOZ blame attribution).
     pub fn open_with_bdoz_blame<C: SpdzCommitmentScheme>(
         &self,
         session_id: u64,
@@ -1659,7 +1811,12 @@ impl SpdzProtocolEngine {
         verifier_keys: Vec<BdozPairwiseKey>,
         commit_scheme: &C,
     ) -> Result<u128, BlameCertificate> {
-        if pairwise_tags.len() != verifier_keys.len() {
+        self.ensure_not_tainted_blame(session_id)?;
+        let n = self.config.num_parties;
+        if val.len() != n
+            || pairwise_tags.is_empty()
+            || pairwise_tags.len() != verifier_keys.len()
+        {
             return Err(BlameCertificate::new(
                 session_id,
                 None,
@@ -1668,6 +1825,49 @@ impl SpdzProtocolEngine {
                 Vec::new(),
             ));
         }
+
+        // LOW-03: Validate full party coverage BEFORE consuming single-use verifier keys.
+        let mut covered_senders = vec![false; n];
+        let mut seen_verifiers = vec![false; n];
+        for (tag, key) in pairwise_tags.iter().zip(verifier_keys.iter()) {
+            let sender = key.sender_id as usize;
+            let verifier = key.verifier_id as usize;
+            if sender >= n
+                || verifier >= n
+                || sender == verifier
+                || tag.sender_id != key.sender_id
+                || tag.verifier_id != key.verifier_id
+            {
+                return Err(BlameCertificate::new(
+                    session_id,
+                    Some(key.sender_id),
+                    Some(key.verifier_id),
+                    CheaterReason::MissingPartyShare,
+                    Vec::new(),
+                ));
+            }
+            covered_senders[sender] = true;
+            seen_verifiers[verifier] = true;
+        }
+        let covered_count = covered_senders.iter().filter(|&&b| b).count();
+        let verifier_count = seen_verifiers.iter().filter(|&&b| b).count();
+        let full_coverage = covered_count == n
+            || (covered_count == n - 1
+                && verifier_count == 1
+                && seen_verifiers
+                    .iter()
+                    .position(|&b| b)
+                    .is_some_and(|v| !covered_senders[v]));
+        if !full_coverage {
+            return Err(BlameCertificate::new(
+                session_id,
+                None,
+                None,
+                CheaterReason::MissingPartyShare,
+                Vec::new(),
+            ));
+        }
+
         for (tag, key) in pairwise_tags.iter().zip(verifier_keys.into_iter()) {
             let sender = key.sender_id as usize;
             let Some(share) = val.party_share(sender) else {
@@ -1685,14 +1885,8 @@ impl SpdzProtocolEngine {
     }
 
     /// Batch-open `items` and verify all `k` openings in ONE commit-then-reveal SPDZ MAC check
-    /// using Schwartz-Zippel RLC challenge `effective_gamma in F_p^*` (soundness `<= k / (2^127 - 1)`).
-    ///
-    /// C-01 ordering invariant:
-    /// 1. Phase 1: Validate and commit-then-reveal ALL opened value shares FIRST to fix `opened_vals`.
-    /// 2. Phase 2: Sample post-opening `effective_gamma` via `joint_coin_flip` STRICTLY AFTER all
-    ///    value openings are fixed (preventing 1-of-N canceling offsets `e_1 = -e_0 * gamma^-1`).
-    /// 3. Phase 3: Fold the fixed `opened_vals` and `s.mac` by `effective_gamma^1..k` and run the
-    ///    2-phase commit-then-reveal SPDZ MAC residual check via `vernam_primitives::spdz`.
+    /// using Schwartz-Zippel RLC challenge `effective_gamma in F_p^*` (soundness `<= k / (2^127 - 1)`),
+    /// strictly serialized via Ring 0 `EpochTaintLatch::with_exclusive_opening` (`HIGH-16`).
     pub fn open_batch_and_mac_check<C: SpdzCommitmentScheme>(
         &self,
         session_id: u64,
@@ -1700,6 +1894,10 @@ impl SpdzProtocolEngine {
         gamma: u128,
         commit_scheme: &C,
     ) -> Result<Vec<u128>, BlameCertificate> {
+        let _gate = self.opening_gate.lock().unwrap_or_else(|e| e.into_inner());
+        if self.tainted.load(Ordering::Acquire) {
+            self.latch.taint();
+        }
         self.ensure_not_tainted_blame(session_id)?;
         if items.is_empty() || gamma == 0 || gamma >= PRIME_P {
             return Err(BlameCertificate::new(
@@ -1712,10 +1910,8 @@ impl SpdzProtocolEngine {
         }
         let n = self.config.num_parties;
 
-        // C-01 Phase 1: Validate all shares AND fix all opened value shares via commit-then-reveal
-        // BEFORE sampling the RLC challenge `effective_gamma`!
-        let mut opened_vals = Vec::with_capacity(items.len());
-        for (item_idx, item) in items.iter().enumerate() {
+        // Pre-reveal shape and canonical range validation (zero leakage, does not taint on bad caller args).
+        for item in items {
             if item.len() != n {
                 return Err(BlameCertificate::new(
                     session_id,
@@ -1725,9 +1921,6 @@ impl SpdzProtocolEngine {
                     Vec::new(),
                 ));
             }
-            let item_sid = derive_sub_session_id(session_id, b"OPENBATV", 0, item_idx as u32);
-            let mut val_commits = Vec::with_capacity(n);
-            let mut val_openings = Vec::with_capacity(n);
             for (i, s) in item.shares().iter().enumerate() {
                 if s.party_id as usize != i {
                     return Err(BlameCertificate::new(
@@ -1747,110 +1940,150 @@ impl SpdzProtocolEngine {
                         s.value.to_le_bytes().to_vec(),
                     ));
                 }
-                let (c, o) = commit_scheme.commit(item_sid, i as u16, s.value);
-                val_commits.push(c);
-                val_openings.push(o);
             }
-            let mut sum_v = 0u128;
+        }
+
+        let res = self.latch.with_exclusive_opening(|tok| {
+            // C-01 Phase 1: Fix all opened value shares via commit-then-reveal BEFORE sampling
+            // the RLC challenge `effective_gamma`!
+            let mut opened_vals = Vec::with_capacity(items.len());
+            for (item_idx, item) in items.iter().enumerate() {
+                let item_sid = derive_sub_session_id(session_id, b"OPENBATV", 0, item_idx as u32);
+                let mut val_commits = Vec::with_capacity(n);
+                let mut val_openings = Vec::with_capacity(n);
+                for (i, s) in item.shares().iter().enumerate() {
+                    let (c, o) = commit_scheme.commit(item_sid, i as u16, s.value);
+                    val_commits.push(c);
+                    val_openings.push(o);
+                }
+                let mut sum_v = 0u128;
+                for i in 0..n {
+                    let v_i = commit_scheme.verify_opening(
+                        item_sid,
+                        i as u16,
+                        &val_commits[i],
+                        &val_openings[i],
+                    )?;
+                    sum_v = add_mod(sum_v, v_i);
+                }
+                opened_vals.push(sum_v);
+            }
+
+            // C-01 Phase 2: Sample post-opening commit-then-reveal joint coin flip AFTER
+            // `opened_vals` is completely fixed so no 1-of-N adversary can craft canceling offsets!
+            let mut rands: Vec<u128> = (0..n).map(|_| random_field_elem()).collect();
+            let coin_sid = derive_sub_session_id(session_id, b"OPENBATC", 1, 0);
+            let coin_res = self.joint_coin_flip(coin_sid, &rands, commit_scheme);
+            volatile_zero_u128_slice(&mut rands);
+            let coin = coin_res?;
+            let effective_gamma = ct_nonzero_or_one(mul_mod(gamma, coin));
+
+            // C-01 Phase 3: Fold the fixed `opened_vals` and MAC shares by `effective_gamma^1..k`.
+            let mut combined_opened = 0u128;
+            let mut combined_macs = crate::ct_hardening::ZeroizeU128Vec::zeroed(n);
+            let mut weight = effective_gamma;
+            for (item, &sum_v) in items.iter().zip(opened_vals.iter()) {
+                for (i, s) in item.shares().iter().enumerate() {
+                    combined_macs[i] = add_mod(combined_macs[i], mul_mod(s.mac, weight));
+                }
+                combined_opened = add_mod(combined_opened, mul_mod(sum_v, weight));
+                weight = mul_mod(weight, effective_gamma);
+            }
+
+            let mac_sid = derive_sub_session_id(session_id, b"OPENBATM", 2, 0);
+            let mut commits = Vec::with_capacity(n);
+            let mut openings = Vec::with_capacity(n);
             for i in 0..n {
-                let v_i = commit_scheme.verify_opening(
-                    item_sid,
-                    i as u16,
-                    &val_commits[i],
-                    &val_openings[i],
-                )?;
-                sum_v = add_mod(sum_v, v_i);
-            }
-            opened_vals.push(sum_v);
-        }
-
-        // C-01 Phase 2: Sample post-opening commit-then-reveal joint coin flip AFTER `opened_vals`
-        // is completely fixed so no 1-of-N adversary can craft canceling value offsets!
-        let mut rands: Vec<u128> = (0..n).map(|_| random_field_elem()).collect();
-        let coin_sid = derive_sub_session_id(session_id, b"OPENBATC", 1, 0);
-        let coin_res = self.joint_coin_flip(coin_sid, &rands, commit_scheme);
-        volatile_zero_u128_slice(&mut rands);
-        let coin = coin_res?;
-        let effective_gamma = ct_nonzero_or_one(mul_mod(gamma, coin));
-
-        // C-01 Phase 3: Fold the fixed `opened_vals` and MAC shares by `effective_gamma^1..k`.
-        let mut combined_opened = 0u128;
-        let mut combined_macs = crate::ct_hardening::ZeroizeU128Vec::zeroed(n);
-        let mut weight = effective_gamma;
-        for (item, &sum_v) in items.iter().zip(opened_vals.iter()) {
-            for (i, s) in item.shares().iter().enumerate() {
-                combined_macs[i] = add_mod(combined_macs[i], mul_mod(s.mac, weight));
-            }
-            combined_opened = add_mod(combined_opened, mul_mod(sum_v, weight));
-            weight = mul_mod(weight, effective_gamma);
-        }
-
-        let mac_sid = derive_sub_session_id(session_id, b"OPENBATM", 2, 0);
-        let mut commits = Vec::with_capacity(n);
-        let mut openings = Vec::with_capacity(n);
-        for i in 0..n {
-            let sigma_i = vernam_primitives::spdz::spdz_mac_residual(
-                combined_macs[i],
-                self.party_keys[i].alpha_i,
-                combined_opened,
-            )
-            .map_err(|_| {
-                BlameCertificate::new(
-                    session_id,
-                    Some(i as u16),
-                    None,
-                    CheaterReason::NonCanonicalElement,
-                    Vec::new(),
+                let sigma_i = vernam_primitives::spdz::spdz_mac_residual(
+                    combined_macs[i],
+                    self.party_keys[i].alpha_i,
+                    combined_opened,
                 )
-            })?;
-            let (c, o) = commit_scheme.commit(mac_sid, i as u16, sigma_i);
-            commits.push(c);
-            openings.push(o);
-        }
+                .map_err(|_| {
+                    BlameCertificate::new(
+                        session_id,
+                        Some(i as u16),
+                        None,
+                        CheaterReason::NonCanonicalElement,
+                        Vec::new(),
+                    )
+                })?;
+                let (c, o) = commit_scheme.commit(mac_sid, i as u16, sigma_i);
+                commits.push(c);
+                openings.push(o);
+            }
 
-        let mut revealed_sigmas = crate::ct_hardening::ZeroizeU128Vec::with_capacity(n);
-        let mut residual_sum = 0u128;
-        for i in 0..n {
-            // H-04: Taint epoch immediately on any Phase-2 opening mismatch after reveal begins.
-            let sigma_i = match commit_scheme.verify_opening(
-                mac_sid,
-                i as u16,
-                &commits[i],
-                &openings[i],
-            ) {
-                Ok(v) => v,
-                Err(cert) => {
-                    self.mark_tainted();
+            let mut secret_sigmas: Vec<SecretField> = Vec::with_capacity(n);
+            let mut residual_sum = 0u128;
+            for i in 0..n {
+                let sigma_i = match commit_scheme.verify_opening(
+                    mac_sid,
+                    i as u16,
+                    &commits[i],
+                    &openings[i],
+                ) {
+                    Ok(v) => v,
+                    Err(cert) => {
+                        volatile_zero_u128(&mut residual_sum);
+                        return Err(cert);
+                    }
+                };
+                secret_sigmas.push(SecretField::new(sigma_i).map_err(|_| {
                     volatile_zero_u128(&mut residual_sum);
-                    return Err(cert);
+                    BlameCertificate::new(
+                        session_id,
+                        Some(i as u16),
+                        None,
+                        CheaterReason::NonCanonicalElement,
+                        Vec::new(),
+                    )
+                })?);
+                residual_sum = add_mod(residual_sum, sigma_i);
+            }
+            drop(combined_macs);
+
+            let receipt = match verify_mac_residuals_with_token(tok, &secret_sigmas) {
+                Ok(r) => r,
+                Err(_) => {
+                    let mut h = Sha3_256::new();
+                    h.update(b"VRNM_SPDZ_BATCH_ABORT_DIGEST_V1");
+                    h.update(&session_id.to_le_bytes());
+                    h.update(&combined_opened.to_le_bytes());
+                    h.update(&residual_sum.to_le_bytes());
+                    let abort_digest = h.finalize();
+                    volatile_zero_u128(&mut residual_sum);
+                    return Err(BlameCertificate::new(
+                        session_id,
+                        None,
+                        None,
+                        CheaterReason::GlobalMacCheckAbort,
+                        abort_digest.to_vec(),
+                    ));
                 }
             };
-            revealed_sigmas.push(sigma_i);
-            residual_sum = add_mod(residual_sum, sigma_i);
-        }
-        drop(combined_macs);
-
-        if vernam_primitives::spdz::verify_mac_residuals_sum_zero(revealed_sigmas.as_slice()).is_err() {
-            // C-01: Poison MAC key epoch immediately and commit-hash residual instead of leaking it.
-            self.mark_tainted();
-            let mut h = Sha3_256::new();
-            h.update(b"VRNM_SPDZ_BATCH_ABORT_DIGEST_V1");
-            h.update(&session_id.to_le_bytes());
-            h.update(&combined_opened.to_le_bytes());
-            h.update(&residual_sum.to_le_bytes());
-            let abort_digest = h.finalize();
             volatile_zero_u128(&mut residual_sum);
-            return Err(BlameCertificate::new(
-                session_id,
-                None,
-                None,
-                CheaterReason::GlobalMacCheckAbort,
-                abort_digest.to_vec(),
-            ));
-        }
-        volatile_zero_u128(&mut residual_sum);
+            Ok((opened_vals, receipt))
+        });
 
-        Ok(opened_vals)
+        match res {
+            Ok(vals) => Ok(vals),
+            Err(SpdzOpeningError::Inner(cert)) => {
+                self.tainted.store(true, Ordering::Release);
+                Err(cert)
+            }
+            Err(SpdzOpeningError::EpochTainted { .. })
+            | Err(SpdzOpeningError::ReceiptMismatch)
+            | Err(SpdzOpeningError::OpeningBusy) => {
+                self.tainted.store(true, Ordering::Release);
+                Err(BlameCertificate::new(
+                    session_id,
+                    None,
+                    None,
+                    CheaterReason::GlobalMacCheckAbort,
+                    b"SPDZ_MAC_KEY_EPOCH_TAINTED".to_vec(),
+                ))
+            }
+        }
     }
 
     /// Authenticated Beaver multiplication `[x * y]` consuming a single-use, sacrifice-verified
@@ -2567,17 +2800,19 @@ mod tests {
         // Corrupt party 9 flips 1 bit in its opened value share!
         auth.shares_mut()[9].value ^= 1;
 
-        // Global SPDZ MAC check aborts.
-        let global_err = engine.open_and_mac_check(2, &auth, &commit).unwrap_err();
-        assert_eq!(global_err.reason, CheaterReason::GlobalMacCheckAbort);
-
-        // BDOZ pairwise check identifies culprit_party == Some(9) with detector == Some(15)!
+        // BDOZ pairwise check identifies culprit_party == Some(9) with detector == Some(15)
+        // before global MAC abort taints the engine!
         let bdoz_err = engine
             .open_with_bdoz_blame(3, &auth, &tags, vkeys, &commit)
             .unwrap_err();
         assert_eq!(bdoz_err.reason, CheaterReason::PairwiseItMacMismatch);
         assert_eq!(bdoz_err.culprit_party, Some(9));
         assert_eq!(bdoz_err.detector_party, Some(15));
+
+        // Global SPDZ MAC check aborts and taints the epoch.
+        let global_err = engine.open_and_mac_check(2, &auth, &commit).unwrap_err();
+        assert_eq!(global_err.reason, CheaterReason::GlobalMacCheckAbort);
+        assert!(engine.is_tainted());
     }
 
     /// Corrupt Beaver triple (`c != a * b`) is caught by `sacrifice_verify_triple`.
@@ -3093,5 +3328,98 @@ mod tests {
         assert!(dbg_key.contains("<redacted>"));
         let dbg_auth = format!("{:?}", auth);
         assert!(dbg_auth.contains("<redacted>"));
+    }
+
+    /// HIGH-16 + LOW-03 adversarial regression test:
+    /// 1. Two `SpdzProtocolEngine` instances sharing `alpha` via `from_party_keys_with_taint`
+    ///    (or `from_party_keys_with_latch`) share the exact same Ring 0 `Arc<EpochTaintLatch>`
+    ///    and opening serialization gate so aborting on engine A atomically taints engine B.
+    /// 2. Concurrent openings on `open_and_mac_check` / `open_batch_and_mac_check` serialize
+    ///    strictly through `EpochTaintLatch::with_exclusive_opening`.
+    /// 3. `open_with_bdoz_blame` rejects empty or partial BDOZ tag coverage and checks taint
+    ///    before consuming verifier keys (`LOW-03`).
+    #[test]
+    fn test_high16_low03_shared_latch_exclusive_openings_and_bdoz_coverage() {
+        let cfg = SpdzCommitteeConfig::new(4, 16).unwrap();
+        let base = SpdzProtocolEngine::new(cfg).unwrap();
+        let keys = base.party_keys().to_vec();
+        let shared_flag = Arc::new(AtomicBool::new(false));
+        let commit = Sha3CommitmentScheme::new_random();
+
+        let eng_a =
+            SpdzProtocolEngine::from_party_keys_with_taint(cfg, keys.clone(), Arc::clone(&shared_flag))
+                .unwrap();
+        let eng_b =
+            SpdzProtocolEngine::from_party_keys_with_taint(cfg, keys.clone(), Arc::clone(&shared_flag))
+                .unwrap();
+        assert!(
+            Arc::ptr_eq(&eng_a.shared_latch(), &eng_b.shared_latch()),
+            "HIGH-16: engines sharing taint flag must share the exact same Arc<EpochTaintLatch>"
+        );
+
+        let good = eng_a.deal_secret(42).unwrap();
+        // LOW-03: Empty and partial BDOZ tag slices MUST be rejected.
+        let empty_err = eng_a
+            .open_with_bdoz_blame(10, &good, &[], Vec::new(), &commit)
+            .unwrap_err();
+        assert_eq!(empty_err.reason, CheaterReason::MissingPartyShare);
+        let (one_auth, one_vk) =
+            BdozPairwiseKey::preprocess_authenticated_share(0, 3, good.shares()[0].value).unwrap();
+        let partial_err = eng_a
+            .open_with_bdoz_blame(11, &good, &[one_auth.mac], vec![one_vk], &commit)
+            .unwrap_err();
+        assert_eq!(partial_err.reason, CheaterReason::MissingPartyShare);
+
+        // Concurrent honest openings across both engines serialize cleanly without spurious errors.
+        let good_b = eng_b.deal_secret(99).unwrap();
+        std::thread::scope(|sc| {
+            let ea = &eng_a;
+            let eb = &eng_b;
+            let ga = &good;
+            let gb = &good_b;
+            let cm = &commit;
+            let h1 = sc.spawn(move || {
+                for sid in 100..116u64 {
+                    assert_eq!(ea.open_and_mac_check(sid, ga, cm).unwrap(), 42);
+                }
+            });
+            let h2 = sc.spawn(move || {
+                for sid in 200..216u64 {
+                    assert_eq!(eb.open_batch_and_mac_check(sid, &[ga, gb], 7, cm).unwrap(), vec![42, 99]);
+                }
+            });
+            h1.join().unwrap();
+            h2.join().unwrap();
+        });
+
+        // Tamper with a share on `eng_a` -> aborts and taints the shared latch -> `eng_b`
+        // immediately rejects both `open_and_mac_check` and `open_batch_and_mac_check`!
+        let mut tampered = eng_a.deal_secret(123).unwrap();
+        tampered.shares_mut()[1].value = add_mod(tampered.shares()[1].value, 1);
+        let err_a = eng_a.open_and_mac_check(300, &tampered, &commit).unwrap_err();
+        assert_eq!(err_a.reason, CheaterReason::GlobalMacCheckAbort);
+        assert!(eng_a.is_tainted());
+        assert!(eng_b.is_tainted());
+        assert!(eng_b.shared_latch().is_tainted());
+        assert_eq!(
+            eng_b.open_and_mac_check(301, &good, &commit).unwrap_err().reason,
+            CheaterReason::GlobalMacCheckAbort
+        );
+        assert_eq!(
+            eng_b.open_batch_and_mac_check(302, &[&good], 7, &commit).unwrap_err().reason,
+            CheaterReason::GlobalMacCheckAbort
+        );
+
+        // Explicit `from_party_keys_with_latch` also shares latch & taint across engines.
+        let latch2 = Arc::new(EpochTaintLatch::new(1, 2));
+        let eng_c =
+            SpdzProtocolEngine::from_party_keys_with_latch(cfg, keys.clone(), Arc::clone(&latch2))
+                .unwrap();
+        let eng_d =
+            SpdzProtocolEngine::from_party_keys_with_latch(cfg, keys, Arc::clone(&latch2)).unwrap();
+        let mut bad_c = eng_c.deal_secret(7).unwrap();
+        bad_c.shares_mut()[0].value = add_mod(bad_c.shares()[0].value, 1);
+        assert!(eng_c.open_batch_and_mac_check(400, &[&bad_c], 5, &commit).is_err());
+        assert!(eng_d.is_tainted());
     }
 }

@@ -921,9 +921,14 @@ impl MpcVmEngine {
             self.cache.verify_shares(inp)?;
         }
 
-        if beaver_pool.len() < contract.cost.beaver_triples {
+        let needed_raw_triples = contract
+            .cost
+            .beaver_triples
+            .checked_mul(2)
+            .ok_or(MpcVmError::ArithmeticOverflow)?;
+        if beaver_pool.len() < needed_raw_triples {
             return Err(MpcVmError::Mpc(MpcError::BeaverPoolExhausted {
-                needed: contract.cost.beaver_triples,
+                needed: needed_raw_triples,
                 available: beaver_pool.len(),
             }));
         }
@@ -1008,7 +1013,7 @@ impl MpcVmEngine {
                     let sb = regs.0[*b as usize].as_deref().ok_or(
                         MpcVmError::UninitializedRegister { reg: *b, op_index },
                     )?;
-                    let triple = beaver_pool.pop()?;
+                    let triple = beaver_pool.pop_sacrificed(&self.cache)?;
                     triples_consumed += 1;
                     let prod = mpc_mul(sa, sb, triple, &self.cache)?;
                     set_reg(&mut regs, *dst, prod);
@@ -1017,7 +1022,7 @@ impl MpcVmEngine {
                     let sa = regs.0[*a as usize].as_deref().ok_or(
                         MpcVmError::UninitializedRegister { reg: *a, op_index },
                     )?;
-                    let triple = beaver_pool.pop()?;
+                    let triple = beaver_pool.pop_sacrificed(&self.cache)?;
                     triples_consumed += 1;
                     let sq = mpc_mul(sa, sa, triple, &self.cache)?;
                     set_reg(&mut regs, *dst, sq);
@@ -1049,7 +1054,7 @@ impl MpcVmEngine {
 
                     // 1. Fold `cond * (cond - 1) == 0` into the final blinded RLC.
                     let cond_m1 = ZeroizeShareVec(mpc_sub_const(cond, 1)?);
-                    let bool_triple = beaver_pool.pop()?;
+                    let bool_triple = beaver_pool.pop_sacrificed(&self.cache)?;
                     triples_consumed += 1;
                     let cond_check = mpc_mul(cond, &cond_m1.0, bool_triple, &self.cache)?;
                     drop(cond_m1);
@@ -1057,7 +1062,7 @@ impl MpcVmEngine {
 
                     // 2. Oblivious branchless select: `if_false + cond * (if_true - if_false)`.
                     let diff = ZeroizeShareVec(mpc_sub(t_val, f_val)?);
-                    let sel_triple = beaver_pool.pop()?;
+                    let sel_triple = beaver_pool.pop_sacrificed(&self.cache)?;
                     triples_consumed += 1;
                     let selected_delta =
                         ZeroizeShareVec(mpc_mul(cond, &diff.0, sel_triple, &self.cache)?);
@@ -1083,7 +1088,7 @@ impl MpcVmEngine {
                         },
                     )?;
                     let s_m1 = ZeroizeShareVec(mpc_sub_const(s, 1)?);
-                    let triple = beaver_pool.pop()?;
+                    let triple = beaver_pool.pop_sacrificed(&self.cache)?;
                     triples_consumed += 1;
                     let check = mpc_mul(s, &s_m1.0, triple, &self.cache)?;
                     drop(s_m1);
@@ -1105,7 +1110,7 @@ impl MpcVmEngine {
                             },
                         )?;
                         let b_m1 = ZeroizeShareVec(mpc_sub_const(b_shares, 1)?);
-                        let triple = beaver_pool.pop()?;
+                        let triple = beaver_pool.pop_sacrificed(&self.cache)?;
                         triples_consumed += 1;
                         let bit_check = mpc_mul(b_shares, &b_m1.0, triple, &self.cache)?;
                         drop(b_m1);
@@ -1132,10 +1137,12 @@ impl MpcVmEngine {
             }
         }
 
-        // Single final blinded `[rho] * [Z]` Schwartz–Zippel RLC across ALL assertions.
+        // Single final blinded `[rho] * [Z]` Schwartz-Zippel RLC across ALL assertions using
+        // commit-then-reveal joint coin-flip challenge `gamma`, sacrificed blinding triple,
+        // and commit-then-reveal opening (MED-11).
         let assertions_checked = residuals.0.len();
         if assertions_checked > 0 {
-            let mut gamma = random_nonzero_field_elem();
+            let mut gamma = commit_then_reveal_nonzero_challenge(n, b"VRNM_MPCVM_RLC_CHAL_V1")?;
             let mut power = 1u128;
             let mut z_shares = ZeroizeShareVec(vec![0u128; n]);
             for res_shares in &residuals.0 {
@@ -1152,7 +1159,7 @@ impl MpcVmEngine {
             zeroize_u128(&mut rho);
             let rho_shares = ZeroizeShareVec(rho_res?);
 
-            let blind_triple = beaver_pool.pop()?;
+            let blind_triple = beaver_pool.pop_sacrificed(&self.cache)?;
             triples_consumed += 1;
             let z_blind = ZeroizeShareVec(mpc_mul(
                 &rho_shares.0,
@@ -1163,7 +1170,9 @@ impl MpcVmEngine {
             drop(rho_shares);
             drop(z_shares);
 
-            let mut opened = self.cache.reconstruct_and_verify(&z_blind.0)?;
+            let mut opened = self
+                .cache
+                .commit_then_reveal_reconstruct(b"VRNM_MPCVM_RLC_OPEN_V1", &z_blind.0)?;
             drop(z_blind);
             let passed = ct_eq_u128(opened, 0);
             zeroize_u128(&mut opened);
@@ -1175,10 +1184,16 @@ impl MpcVmEngine {
             }
         }
 
-        // Reconstruct explicitly revealed outputs ONLY after all assertions passed.
+        // Reconstruct explicitly revealed outputs via commit-then-reveal ONLY after all assertions pass.
         let mut revealed_outputs = Vec::with_capacity(staged_reveals.0.len());
-        for reveal_shares in &staged_reveals.0 {
-            revealed_outputs.push(self.cache.reconstruct_and_verify(reveal_shares)?);
+        for (idx, reveal_shares) in staged_reveals.0.iter().enumerate() {
+            let mut dom = [0u8; 28];
+            dom[..20].copy_from_slice(b"VRNM_MPCVM_REVEAL_V1");
+            dom[20..28].copy_from_slice(&(idx as u64).to_le_bytes());
+            revealed_outputs.push(
+                self.cache
+                    .commit_then_reveal_reconstruct(&dom, reveal_shares)?,
+            );
         }
 
         let fee_vern = contract.cost.fee_vern;
@@ -1262,8 +1277,52 @@ impl MpcVmEngine {
             .state
             .get(&key)
             .ok_or(MpcVmError::StateKeyNotFound { contract_id, key })?;
-        Ok(self.cache.reconstruct_and_verify(shares)?)
+        Ok(self
+            .cache
+            .commit_then_reveal_reconstruct(b"VRNM_MPCVM_STATE_V1", shares)?)
     }
+}
+
+/// Two-phase commit-then-reveal joint coin flip yielding a non-zero RLC challenge in `F_p^*`
+/// (`MED-11`: eliminates rushing-adversary challenge bias).
+fn commit_then_reveal_nonzero_challenge(
+    num_validators: usize,
+    domain: &[u8],
+) -> Result<u128, MpcError> {
+    let mut rands = vec![0u128; num_validators];
+    let mut nonces = vec![0u128; num_validators];
+    for i in 0..num_validators {
+        rands[i] = random_nonzero_field_elem();
+        nonces[i] = random_nonzero_field_elem();
+    }
+    let mut commits = Vec::with_capacity(num_validators);
+    for i in 0..num_validators {
+        let mut h = crate::keccak::Sha3_256::new();
+        h.update(b"VRNM_MPCVM_COIN_V1");
+        h.update(domain);
+        h.update(&(i as u32).to_le_bytes());
+        h.update(&rands[i].to_le_bytes());
+        h.update(&nonces[i].to_le_bytes());
+        commits.push(h.finalize());
+    }
+    let mut sum = 0u128;
+    for i in 0..num_validators {
+        let mut h = crate::keccak::Sha3_256::new();
+        h.update(b"VRNM_MPCVM_COIN_V1");
+        h.update(domain);
+        h.update(&(i as u32).to_le_bytes());
+        h.update(&rands[i].to_le_bytes());
+        h.update(&nonces[i].to_le_bytes());
+        if !crate::keccak::ct_eq_32(&commits[i], &h.finalize()) {
+            zeroize_u128_slice(&mut rands);
+            zeroize_u128_slice(&mut nonces);
+            return Err(MpcError::InconsistentShares);
+        }
+        sum = add_mod(sum, rands[i]);
+    }
+    zeroize_u128_slice(&mut rands);
+    zeroize_u128_slice(&mut nonces);
+    Ok(crate::ct_hardening::ct_nonzero_or_one(sum))
 }
 
 // ============================================================================
@@ -1465,7 +1524,7 @@ mod tests {
         let mut vm = MpcVmEngine::new_3_of_4();
         let program = build_private_escrow_circuit();
         let cost = validate_circuit(&program).unwrap();
-        let mut pool = BeaverPool::new_3_of_4(cost.beaver_triples * 4);
+        let mut pool = BeaverPool::new_3_of_4(cost.beaver_triples * 8);
 
         // Scenario A: release_flag = 1 -> seller receives escrowed amount, buyer unchanged.
         let mut init_release = BTreeMap::new();
@@ -1569,7 +1628,7 @@ mod tests {
         init_state.insert(TOKEN_KEY_RECIPIENT_BAL, share(250));
         let cid = vm.deploy_contract(program, init_state).unwrap();
 
-        let mut pool = BeaverPool::new_3_of_4(cost.beaver_triples * 4);
+        let mut pool = BeaverPool::new_3_of_4(cost.beaver_triples * 8);
 
         // 1. Valid confidential transfer of 375.
         let inputs = token_transfer_inputs(1_000, 250, 375, bit_width);
@@ -1678,7 +1737,7 @@ mod tests {
         init_state.insert(MULTISIG_KEY_APPROVED_COUNT, share(0));
         let cid = vm.deploy_contract(program, init_state).unwrap();
 
-        let mut pool = BeaverPool::new_3_of_4(cost.beaver_triples * 6);
+        let mut pool = BeaverPool::new_3_of_4(cost.beaver_triples * 12);
 
         let build_votes = |votes: &[u128], claimed_excess: u128| -> Vec<Vec<u128>> {
             let mut inputs: Vec<Vec<u128>> = votes.iter().map(|&v| share(v)).collect();
@@ -1747,7 +1806,7 @@ mod tests {
         let mut init_state = BTreeMap::new();
         init_state.insert(0, share(999));
         let cid = vm.deploy_contract(mux_prog, init_state).unwrap();
-        let mut pool = BeaverPool::new_3_of_4(cost.beaver_triples * 3);
+        let mut pool = BeaverPool::new_3_of_4(cost.beaver_triples * 6);
 
         // Forged cond = 2 and cond = PRIME_P - 1 both rejected with atomic rollback.
         assert_eq!(
@@ -1921,7 +1980,7 @@ mod tests {
 
         // Executing contracts AFTER PSS refresh must continue to work seamlessly.
         let escrow_cost = vm.contract(escrow_id).unwrap().cost();
-        let mut pool = BeaverPool::new_3_of_4(escrow_cost.beaver_triples);
+        let mut pool = BeaverPool::new_3_of_4(escrow_cost.beaver_triples * 2);
         vm.execute_contract(escrow_id, &[share(1)], &mut pool)
             .unwrap();
         assert_eq!(

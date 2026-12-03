@@ -2375,7 +2375,12 @@ impl VernamBeacon {
             encoded,
             fresh_key,
         )?;
-        self.outbound_pairwise_auth.insert(recipient_id, auth);
+        // HIGH-20: Preserve the initial `outbound_pairwise_auth[recipient_id]` across
+        // retransmissions so a delayed original envelope arriving first at `recipient_id`
+        // never permanently desynchronizes pairwise authentication keys.
+        self.outbound_pairwise_auth
+            .entry(recipient_id)
+            .or_insert(auth);
         Ok(env)
     }
 
@@ -4029,32 +4034,37 @@ impl VernamBeacon {
             }
             sig_verified = true;
         }
-        if let Some(&(cw_r, cw_mask)) = self.inbound_pairwise_auth.get(&reveal.dealer_id) {
-            if reveal.peer_auth_tags.len() != self.config.num_validators {
-                return Ok(false);
+        // HIGH-20: When a non-repudiable WOTS+ `ValidatorVoteSig` has already verified
+        // (`sig_verified == true`), treat it as sufficient without failing on legacy pairwise
+        // channel tags (which can legitimately differ after Commit-envelope retransmissions).
+        if !sig_verified {
+            if let Some(&(cw_r, cw_mask)) = self.inbound_pairwise_auth.get(&reveal.dealer_id) {
+                if reveal.peer_auth_tags.len() != self.config.num_validators {
+                    return Ok(false);
+                }
+                let expected_tag = compute_secret_reveal_auth_tag(
+                    cw_r,
+                    cw_mask,
+                    reveal.epoch,
+                    reveal.dealer_id,
+                    self.validator_id,
+                    &reveal.univariate_poly,
+                );
+                if !ct_eq_16(
+                    &reveal.peer_auth_tags[self.validator_id as usize],
+                    &expected_tag,
+                ) {
+                    return Ok(false);
+                }
+            } else {
+                // H-07: Fail closed when neither a verified non-repudiable `ValidatorVoteSig` nor an
+                // established `inbound_pairwise_auth` channel exists (e.g., share obtained via public
+                // `DealerResolution`). Prevents unauthenticated `pending_reveals` squatting!
+                return Err(BeaconError::MacVerificationFailed {
+                    dealer: reveal.dealer_id,
+                    recipient: self.validator_id,
+                });
             }
-            let expected_tag = compute_secret_reveal_auth_tag(
-                cw_r,
-                cw_mask,
-                reveal.epoch,
-                reveal.dealer_id,
-                self.validator_id,
-                &reveal.univariate_poly,
-            );
-            if !ct_eq_16(
-                &reveal.peer_auth_tags[self.validator_id as usize],
-                &expected_tag,
-            ) {
-                return Ok(false);
-            }
-        } else if !sig_verified {
-            // H-07: Fail closed when neither a verified non-repudiable `ValidatorVoteSig` nor an
-            // established `inbound_pairwise_auth` channel exists (e.g., share obtained via public
-            // `DealerResolution`). Prevents unauthenticated `pending_reveals` squatting!
-            return Err(BeaconError::MacVerificationFailed {
-                dealer: reveal.dealer_id,
-                recipient: self.validator_id,
-            });
         }
 
         // C-05: Forbid overwriting an already-verified reveal with a conflicting secret!
@@ -4316,31 +4326,35 @@ impl VernamBeacon {
         let is_publicly_resolved_holder = self
             .public_resolved_shares
             .contains_key(&(recovery.dealer_id, recovery.holder_id));
-        if let Some(&(cw_r, cw_mask)) = self.inbound_pairwise_auth.get(&recovery.holder_id) {
-            if recovery.peer_auth_tags.len() != self.config.num_validators {
+        // HIGH-20: Treat a verified non-repudiable WOTS+ `ValidatorVoteSig` (`sig_verified == true`)
+        // as sufficient without failing on legacy pairwise channel tags.
+        if !sig_verified {
+            if let Some(&(cw_r, cw_mask)) = self.inbound_pairwise_auth.get(&recovery.holder_id) {
+                if recovery.peer_auth_tags.len() != self.config.num_validators {
+                    return Ok(false);
+                }
+                let expected_tag = compute_recovery_share_auth_tag(
+                    cw_r,
+                    cw_mask,
+                    recovery.epoch,
+                    recovery.dealer_id,
+                    recovery.holder_id,
+                    self.validator_id,
+                    recovery.share_y,
+                    &recovery.row_poly,
+                    &recovery.ic_tags,
+                );
+                if !ct_eq_16(
+                    &recovery.peer_auth_tags[self.validator_id as usize],
+                    &expected_tag,
+                ) {
+                    return Ok(false);
+                }
+            } else if !is_publicly_resolved_holder {
+                // Neither a verified ValidatorVoteSig, nor a pairwise holder channel, nor a consensus
+                // public resolution exists -> reject unauthenticated RecoveryShare fail-closed!
                 return Ok(false);
             }
-            let expected_tag = compute_recovery_share_auth_tag(
-                cw_r,
-                cw_mask,
-                recovery.epoch,
-                recovery.dealer_id,
-                recovery.holder_id,
-                self.validator_id,
-                recovery.share_y,
-                &recovery.row_poly,
-                &recovery.ic_tags,
-            );
-            if !ct_eq_16(
-                &recovery.peer_auth_tags[self.validator_id as usize],
-                &expected_tag,
-            ) {
-                return Ok(false);
-            }
-        } else if !sig_verified && !is_publicly_resolved_holder {
-            // Neither a verified ValidatorVoteSig, nor a pairwise holder channel, nor a consensus
-            // public resolution exists -> reject unauthenticated RecoveryShare fail-closed!
-            return Ok(false);
         }
 
         // C-05: Forbid overwriting an already-verified recovery share with a conflicting value!
@@ -4877,35 +4891,63 @@ impl AutonomousEpochClock {
         self.current_beacon_output.as_ref()
     }
 
-    /// Advance the deterministic clock upon block finalization at `height`.
+    /// Fallible epoch-clock advance enforcing strict pipeline completion and contiguous epoch
+    /// progression (`MED-14`).
     ///
-    /// Ignores stale or duplicate heights (`height <= last_finalized_height`).
-    /// Returns `Some(EpochTransitionEvent)` whenever an epoch boundary is crossed,
-    /// automatically scheduling the `Beacon -> PoP -> PSS` pipeline.
-    pub fn on_block_finalized(&mut self, height: u64) -> Option<EpochTransitionEvent> {
+    /// Fails closed WITHOUT mutating clock state if crossing an epoch boundary while
+    /// `self.stage != EpochPipelineStage::Idle` (preventing silent abandonment of mandatory PoP
+    /// Audit or PSS Refresh stages) or if `new_epoch > self.current_epoch + 1` (preventing
+    /// skipped epochs).
+    pub fn try_on_block_finalized(
+        &mut self,
+        height: u64,
+    ) -> Result<Option<EpochTransitionEvent>, BeaconError> {
         if let Some(prev) = self.last_finalized_height {
             if height <= prev {
-                return None;
+                return Ok(None);
             }
         }
-        self.last_finalized_height = Some(height);
-
         let new_epoch = height / self.blocks_per_epoch;
-        self.blocks_in_epoch = height % self.blocks_per_epoch;
-
         if new_epoch > self.current_epoch {
+            if self.stage != EpochPipelineStage::Idle {
+                return Err(BeaconError::InvalidPipelineTransition {
+                    expected: EpochPipelineStage::Idle,
+                    got: self.stage,
+                });
+            }
+            let expected_next = self.current_epoch.saturating_add(1);
+            if new_epoch > expected_next {
+                return Err(BeaconError::WrongEpoch {
+                    expected: expected_next,
+                    got: new_epoch,
+                });
+            }
             let previous_epoch = self.current_epoch;
+            self.last_finalized_height = Some(height);
+            self.blocks_in_epoch = height % self.blocks_per_epoch;
             self.current_epoch = new_epoch;
             self.stage = EpochPipelineStage::AwaitingBeacon;
             self.current_beacon_output = None;
-            Some(EpochTransitionEvent {
+            Ok(Some(EpochTransitionEvent {
                 previous_epoch,
                 new_epoch,
                 trigger_height: height,
-            })
+            }))
         } else {
-            None
+            self.last_finalized_height = Some(height);
+            self.blocks_in_epoch = height % self.blocks_per_epoch;
+            Ok(None)
         }
+    }
+
+    /// Advance the deterministic clock upon block finalization at `height`.
+    ///
+    /// Ignores stale or duplicate heights (`height <= last_finalized_height`) and fails closed
+    /// (`None`, preserving current epoch and pending pipeline stage) if an epoch boundary is
+    /// crossed while `stage != EpochPipelineStage::Idle` or epochs would be skipped (`MED-14`).
+    /// Prefer [`Self::try_on_block_finalized`] for explicit `BeaconError` diagnostics.
+    pub fn on_block_finalized(&mut self, height: u64) -> Option<EpochTransitionEvent> {
+        self.try_on_block_finalized(height).ok().flatten()
     }
 
     /// Record completion of the distributed `VernamBeacon` round for `current_epoch`,
@@ -8042,5 +8084,162 @@ mod tests {
             assert_eq!(q, vec![0, 1, 2, 3]);
             assert!(nodes3[h].public_resolved_shares.is_empty());
         }
+    }
+
+    /// HIGH-20 + MED-14 adversarial regression test:
+    /// 1. HIGH-20: Honest dealer `V0` calls `retransmit_commit_envelope` for `V1` under a fresh
+    ///    key, while the delayed original envelope arrives FIRST at `V1` (pinning the initial
+    ///    `inbound_pairwise_auth` and rejecting retransmission as `DuplicateSubmission`).
+    ///    - `V0` preserves its initial `outbound_pairwise_auth[1]`, so Commit-phase pairwise auth
+    ///      stays synchronized!
+    ///    - Furthermore, even if pairwise tags on a WOTS+-signed `SecretReveal` or `RecoveryShare`
+    ///      are mismatched/corrupted, a verified non-repudiable `ValidatorVoteSig` is sufficient,
+    ///      so `V1` accepts `V0`'s reveal/recovery shares and `finalize_epoch` succeeds under
+    ///      `f = 1` withholding!
+    /// 2. MED-14: `AutonomousEpochClock::try_on_block_finalized` (and `on_block_finalized`) MUST
+    ///    fail closed without mutating epoch/stage when crossing an epoch boundary while
+    ///    `stage != EpochPipelineStage::Idle` or when skipping an epoch (`new_epoch > current + 1`).
+    #[test]
+    fn test_high20_med14_retransmit_auth_preservation_wots_phase2_and_epoch_clock_fail_closed() {
+        // --- Part 1: HIGH-20 ---
+        let config = BeaconConfig::bft(4).unwrap();
+        let epoch = 2020u64;
+        let (bkeys, bauth) = make_beacon_auth(4, 220);
+        let (sk, rk) = make_pairwise_otp_matrix(&config);
+        let secrets = [111u128, 222, 333, 444];
+        let mut nodes: Vec<VernamBeacon> = (0..4u32)
+            .map(|id| VernamBeacon::new(config, epoch, id).unwrap())
+            .collect();
+
+        let mut saved_env_0_to_1 = None;
+        for d in 0..4usize {
+            let refs: Vec<(u32, &OtpChannelKey)> =
+                (0..4).map(|r| (r as u32, &sk[d][r])).collect();
+            let envs = nodes[d]
+                .generate_commit_envelopes_with_secret(secrets[d], &refs)
+                .unwrap();
+            for (r, env) in envs.into_iter().enumerate() {
+                if d == 0 && r == 1 {
+                    // Delay V0 -> V1's original envelope until after V0 retransmits!
+                    saved_env_0_to_1 = Some(env);
+                    continue;
+                }
+                nodes[r].receive_commit_envelope(&env, &rk[r][d]).unwrap();
+            }
+        }
+
+        // V0 retransmits under a fresh key BEFORE delayed original arrives at V1.
+        let initial_out_auth = nodes[0].outbound_pairwise_auth[&1];
+        let (fresh_sk, fresh_rk) = OtpChannelKey::generate_pair_for_config(&config);
+        let retrans_env = nodes[0].retransmit_commit_envelope(1, &fresh_sk).unwrap();
+        assert_eq!(
+            nodes[0].outbound_pairwise_auth[&1], initial_out_auth,
+            "HIGH-20: retransmit_commit_envelope must preserve initial outbound_pairwise_auth"
+        );
+
+        // Delayed original arrives FIRST at V1, pinning initial inbound_pairwise_auth, then
+        // retransmission arrives and is rejected as DuplicateSubmission.
+        nodes[1]
+            .receive_commit_envelope(&saved_env_0_to_1.unwrap(), &rk[1][0])
+            .unwrap();
+        assert!(matches!(
+            nodes[1].receive_commit_envelope(&retrans_env, &fresh_rk),
+            Err(BeaconError::DuplicateSubmission { validator_id: 0 })
+        ));
+
+        // Commit-phase PairwiseCheck from V0 to V1 still authenticates cleanly!
+        let checks0 = nodes[0].generate_pairwise_checks();
+        let chk_to_1 = checks0
+            .iter()
+            .find(|c| c.dealer_id == 0 && c.to_id == 1)
+            .expect("V0 generates pairwise check for V1");
+        assert!(
+            nodes[1].verify_pairwise_check(chk_to_1).unwrap(),
+            "HIGH-20: pairwise check must authenticate after retransmit + delayed original"
+        );
+
+        for h in 0..3 {
+            assert_eq!(nodes[h].lock_commit_phase().unwrap(), vec![0, 1, 2, 3]);
+        }
+
+        // Phase 2: V0, V1, V2 emit WOTS+-signed reveals AND recovery shares while Byzantine V3
+        // withholds! Corrupt V0's pairwise tag for V1 (simulating key desync) on BOTH SecretReveal
+        // AND RecoveryShares: V1 MUST still buffer/accept V0's validly WOTS+-signed messages and
+        // finalize the exact same epoch beacon gamma!
+        let mut reveals: Vec<SecretReveal> = (0..3)
+            .map(|h| nodes[h].generate_reveal_signed(&bkeys[h]).unwrap())
+            .collect();
+        reveals[0].peer_auth_tags[1][0] ^= 0xFF;
+
+        for h in 0..3 {
+            for rev in &reveals {
+                // Returns Ok(false) until >= 2f+1 recovery points promote pending_reveals,
+                // and MUST NOT reject on stale pairwise tag!
+                let _ = nodes[h].receive_reveal_verified(rev, &bauth).unwrap();
+            }
+        }
+        assert!(
+            nodes[1].pending_reveals.contains_key(&0),
+            "HIGH-20: V1 must buffer V0's validly WOTS+-signed SecretReveal despite stale pairwise tag"
+        );
+
+        // Broadcast signed RecoveryShares from honest V0, V1, V2 for all 4 dealers (including
+        // withholding Byzantine V3), corrupting V0's pairwise tag for V1 on every RecoveryShare!
+        for dealer in 0..4u32 {
+            let mut recs: Vec<RecoveryShare> = (0..3)
+                .map(|h| {
+                    nodes[h]
+                        .generate_recovery_share_signed(dealer, &bkeys[h])
+                        .unwrap()
+                })
+                .collect();
+            recs[0].peer_auth_tags[1][0] ^= 0xFF;
+            for h in 0..3 {
+                for rec in &recs {
+                    assert!(
+                        nodes[h].receive_recovery_share_verified(rec, &bauth).unwrap(),
+                        "HIGH-20: verified WOTS+ RecoveryShare (dealer={dealer}) must succeed despite stale pairwise tag"
+                    );
+                }
+            }
+        }
+        let out0 = nodes[0].finalize_epoch().unwrap();
+        let out1 = nodes[1].finalize_epoch().unwrap();
+        let out2 = nodes[2].finalize_epoch().unwrap();
+        assert_eq!(out0.gamma, out1.gamma);
+        assert_eq!(out1.gamma, out2.gamma);
+
+        // --- Part 2: MED-14 ---
+        let mut clock = AutonomousEpochClock::new(10).unwrap();
+        // Skipping directly to epoch 2 (height 20 > epoch 1) MUST fail closed!
+        assert!(matches!(
+            clock.try_on_block_finalized(20),
+            Err(BeaconError::WrongEpoch {
+                expected: 1,
+                got: 2
+            })
+        ));
+        assert_eq!(clock.current_epoch(), 0);
+        assert_eq!(clock.stage, EpochPipelineStage::Idle);
+        assert!(clock.on_block_finalized(20).is_none());
+        assert_eq!(clock.current_epoch(), 0);
+
+        // Legitimate epoch 0 -> 1 transition at height 10 moves stage to AwaitingBeacon.
+        let ev1 = clock.try_on_block_finalized(10).unwrap().unwrap();
+        assert_eq!(ev1.new_epoch, 1);
+        assert_eq!(clock.stage, EpochPipelineStage::AwaitingBeacon);
+
+        // Attempting to cross into epoch 2 at height 20 while still in AwaitingBeacon
+        // (or AwaitingPopAudit / AwaitingPssRefresh) MUST fail closed without skipping stages!
+        assert!(matches!(
+            clock.try_on_block_finalized(20),
+            Err(BeaconError::InvalidPipelineTransition {
+                expected: EpochPipelineStage::Idle,
+                got: EpochPipelineStage::AwaitingBeacon,
+            })
+        ));
+        assert!(clock.on_block_finalized(20).is_none());
+        assert_eq!(clock.current_epoch(), 1);
+        assert_eq!(clock.stage, EpochPipelineStage::AwaitingBeacon);
     }
 }

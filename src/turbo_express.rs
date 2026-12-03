@@ -2661,8 +2661,10 @@ impl PersistentValidator {
         }
 
         let mut commit_out = [None; TURBO_NUM_VALIDATORS];
+        let mut opened_prepare = false;
 
         if local_err.is_none() && staged {
+            opened_prepare = true;
             let mut prepare_votes = 1usize; // self vote
             for sender in 0..TURBO_NUM_VALIDATORS {
                 if sender == me {
@@ -2803,36 +2805,62 @@ impl PersistentValidator {
             Some(TurboExpressError::InvalidTx {
                 reason: "invalid per-sender authorization",
                 ..
-            })
+            }) | Some(TurboExpressError::InvalidBlockSeal { .. })
+                | Some(TurboExpressError::MissingBlockSealKey { .. })
+                | Some(TurboExpressError::QuorumNotReached {
+                    phase: "Prepare",
+                    ..
+                })
         ) && !staged
         {
-            // H-20: Split-verifier partial-tag tx recovery!
-            // If this 4th honest validator verified the block seal (`proposed_tag`) and failed
-            // ONLY its non-transferable per-validator `auth_tags[me]`, check whether ALL 3 OTHER
-            // peers (`>= TURBO_QUORUM = 2f + 1`) sent authenticated Commit votes certifying
-            // `(height, view, proposed_tag)`. If so, apply the quorum-certified batch atomically
-            // so `f = 1` fault tolerance is strictly preserved without forking this validator!
+            // H-20 / HIGH-18: Generalized 4th-validator quorum catch-up!
+            // Covers split-verifier per-sender auth failures, Byzantine directed block-seal faults
+            // (`InvalidBlockSeal`), missing per-view seal keys (`MissingBlockSealKey`), and
+            // Prepare-phase drops (`QuorumNotReached { phase: "Prepare" }`).
+            // Independently compute `expected_public_tag` from `(prev_tag, height, view, leader_id,
+            // batch)` and verify `>= TURBO_QUORUM` (all 3 other peers = `2f + 1`) sent
+            // authenticated Commit votes certifying `(height, view, expected_public_tag)`.
+            // Opening each peer's Commit vote (or draining its unconsumed Prepare vote if no Commit
+            // vote was sent) also drains and volatile-zeroizes skipped inbound `TurboLinkDeck`
+            // OTP/CW slots so no inbound vote-deck keys ever leak.
+            let expected_public_tag = compute_turbo_public_block_tag(
+                &prev_tag,
+                height,
+                view,
+                job.leader_id as u32,
+                batch,
+            );
             let mut peer_commit_votes = 0usize;
             for sender in 0..TURBO_NUM_VALIDATORS {
                 if sender == me {
                     continue;
                 }
                 // SAFETY: `sender` released `commit_ready[sender] == gen_id` after writing its row.
-                let frame_opt = unsafe { (*shared.commit_mailboxes[sender].0.get())[me] };
-                if let Some(frame) = frame_opt
-                    && let Some(deck) = self.inbound[sender].as_mut()
-                    && let Ok(pt) = deck.open_vote(&frame, sender as u32, self.id)
-                    && decode_and_check_vote(
-                        &pt,
-                        TurboVoteKind::Commit,
-                        sender as u32,
-                        height,
-                        view,
-                        &proposed_tag,
-                    )
-                {
-                    voters[sender] = true;
-                    peer_commit_votes += 1;
+                let commit_frame_opt = unsafe { (*shared.commit_mailboxes[sender].0.get())[me] };
+                if let Some(frame) = commit_frame_opt {
+                    if let Some(deck) = self.inbound[sender].as_mut()
+                        && let Ok(pt) = deck.open_vote(&frame, sender as u32, self.id)
+                        && decode_and_check_vote(
+                            &pt,
+                            TurboVoteKind::Commit,
+                            sender as u32,
+                            height,
+                            view,
+                            &expected_public_tag,
+                        )
+                    {
+                        voters[sender] = true;
+                        peer_commit_votes += 1;
+                    }
+                } else if !opened_prepare {
+                    // Drain any unconsumed Prepare frame from this sender so its inbound OTP/CW
+                    // slot is immediately zeroized rather than leaked across failed rounds.
+                    let prep_frame_opt = unsafe { (*shared.prepare_mailboxes[sender].0.get())[me] };
+                    if let Some(pframe) = prep_frame_opt
+                        && let Some(deck) = self.inbound[sender].as_mut()
+                    {
+                        let _ = deck.open_vote(&pframe, sender as u32, self.id);
+                    }
                 }
             }
             if peer_commit_votes >= TURBO_QUORUM {
@@ -2845,7 +2873,9 @@ impl PersistentValidator {
                     .stage_batch_quorum_override(proof, height, &prev_tag, batch)
                 {
                     Ok(()) => {
-                        if let Err(commit_err) = self.ledger.commit_staged(height, proposed_tag) {
+                        if let Err(commit_err) =
+                            self.ledger.commit_staged(height, expected_public_tag)
+                        {
                             self.ledger.abort_staged();
                             voters = [false; TURBO_NUM_VALIDATORS];
                             local_err = Some(commit_err);
@@ -4248,5 +4278,120 @@ mod tests {
         ledger.height = u64::MAX;
         assert!(ledger.stage_batch(u64::MAX, &[0xAA; 32], &[]).is_err());
         assert!(ledger.commit_staged(u64::MAX, [0xCC; 32]).is_err());
+    }
+
+    /// HIGH-18 adversarial regression test:
+    /// Proves that when the 4th honest validator (`V3`) suffers EITHER:
+    /// 1. A Byzantine directed CW block seal mismatch (`InvalidBlockSeal`), OR
+    /// 2. A missing block seal key (`MissingBlockSealKey`)
+    /// while the other 3 validators (`V0, V1, V2`) reach Commit quorum on `expected_public_tag`,
+    /// `V3` catches up atomically via Phase 3 quorum override, drains skipped inbound vote-deck
+    /// slots, stays synchronized at identical `(height, tip_tag, balances)`, and continues
+    /// participating in subsequent rounds (preserving `f = 1` fault tolerance!).
+    #[test]
+    fn test_high18_fourth_validator_recovers_from_directed_seal_fault_and_missing_key() {
+        let mut cluster = TurboExpressCluster::new(vec![1_000, 1_000, 1_000, 1_000], 64);
+
+        // 1. Corrupt ONLY V3's inbound block seal key for (height=1, view=0) to simulate a
+        //    Byzantine leader sending a bad directed CW seal to V3 (`InvalidBlockSeal`).
+        let bad_deliveries: [Mutex<Option<ValidatorKeyDelivery>>; TURBO_NUM_VALIDATORS] = [
+            Mutex::new(None),
+            Mutex::new(None),
+            Mutex::new(None),
+            Mutex::new(Some(ValidatorKeyDelivery {
+                round_key: Some((1, 0)),
+                out_seal: None,
+                in_seal: Some(TurboCwKey::generate()),
+                extra_outbound: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+                extra_inbound: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+            })),
+        ];
+        cluster
+            .dispatch_and_wait(ClusterCommand::ProvisionKeys(bad_deliveries))
+            .unwrap();
+
+        let mut tx1 = TurboTx::new(0, 1, 100, 1);
+        cluster.sign_tx(&mut tx1).unwrap();
+        let cert1 = cluster.commit_batch(Arc::from(vec![tx1])).unwrap();
+        assert_eq!(cert1.height, 1);
+
+        // ALL 4 validators (including V3!) MUST be at height 1 with identical tip_tag & balances!
+        let snaps1 = cluster.all_validator_snapshots();
+        for snap in &snaps1 {
+            assert_eq!(
+                snap.height, 1,
+                "HIGH-18: V{} must catch up on InvalidBlockSeal instead of forking at height 0",
+                snap.validator_id
+            );
+            assert_eq!(snap.tip_tag, cert1.block_tag);
+            assert_eq!(snap.balances, vec![900, 1_100, 1_000, 1_000]);
+        }
+
+        // 2. Now commit height 2 normally: V3 MUST stay synchronized (not ChainLinkMismatch!)
+        let mut tx2 = TurboTx::new(1, 2, 200, 1);
+        cluster.sign_tx(&mut tx2).unwrap();
+        let cert2 = cluster.commit_batch(Arc::from(vec![tx2])).unwrap();
+        assert_eq!(cert2.height, 2);
+        let snaps2 = cluster.all_validator_snapshots();
+        for snap in &snaps2 {
+            assert_eq!(snap.height, 2);
+            assert_eq!(snap.tip_tag, cert2.block_tag);
+            assert_eq!(snap.balances, vec![900, 900, 1_200, 1_000]);
+        }
+
+        // 3. Simulate `MissingBlockSealKey` on V3 alone at height 1, view 99 (unprovisioned in
+        //    initial horizon) by provisioning ONLY leader (0) and followers V1, V2!
+        let mut c2 = TurboExpressCluster::new(vec![500, 500], 32);
+        let leader = 0usize;
+        let (k1_out, k1_in) = TurboCwKey::generate_directed_pair();
+        let (k2_out, k2_in) = TurboCwKey::generate_directed_pair();
+        let out_keys: [Option<TurboCwKey>; TURBO_NUM_VALIDATORS] =
+            [None, Some(k1_out), Some(k2_out), None];
+        let deliv: [Mutex<Option<ValidatorKeyDelivery>>; TURBO_NUM_VALIDATORS] = [
+            Mutex::new(Some(ValidatorKeyDelivery {
+                round_key: Some((1, 99)),
+                out_seal: Some(out_keys),
+                in_seal: None,
+                extra_outbound: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+                extra_inbound: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+            })),
+            Mutex::new(Some(ValidatorKeyDelivery {
+                round_key: Some((1, 99)),
+                out_seal: None,
+                in_seal: Some(k1_in),
+                extra_outbound: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+                extra_inbound: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+            })),
+            Mutex::new(Some(ValidatorKeyDelivery {
+                round_key: Some((1, 99)),
+                out_seal: None,
+                in_seal: Some(k2_in),
+                extra_outbound: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+                extra_inbound: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+            })),
+            Mutex::new(None),
+        ];
+        c2.dispatch_and_wait(ClusterCommand::ProvisionKeys(deliv))
+            .unwrap();
+        let mut tx_m = TurboTx::new(0, 1, 50, 1);
+        c2.sign_tx(&mut tx_m).unwrap();
+        c2.dispatch_and_wait(ClusterCommand::Round(RoundJob {
+            height: 1,
+            view: 99,
+            leader_id: leader,
+            prev_tag: TURBO_GENESIS_TAG,
+            batch: Arc::from(vec![tx_m]),
+            forced_block_tag: None,
+        }))
+        .unwrap();
+        let snaps_m = c2.all_validator_snapshots();
+        for snap in &snaps_m {
+            assert_eq!(
+                snap.height, 1,
+                "HIGH-18: V{} must catch up on MissingBlockSealKey via 3-peer Commit quorum",
+                snap.validator_id
+            );
+            assert_eq!(snap.balances, vec![450, 550]);
+        }
     }
 }
