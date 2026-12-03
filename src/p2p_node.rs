@@ -13,11 +13,11 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -36,7 +36,7 @@ use crate::ots_sig::{
 use crate::p2p_mesh::{
     AntiEclipsePeerTable, BanReason, DEFAULT_BAN_DURATION_SECS, DEFAULT_BAN_THRESHOLD,
     HandshakeChallenge, HandshakeResponse, MeshPeer, PeerBanManager, SubnetDiversityPolicy,
-    cached_or_literal_peer_ip, derive_node_id, resolve_peer_ip,
+    cached_or_literal_peer_ip, canonicalize_ip, derive_node_id, resolve_peer_ips_all,
 };
 use crate::protocol_bridge::{compute_tx_nullifier, signed_tx_slot_index};
 use crate::qkd::{Bb84Channel, Bb84Config, OsEntropySource};
@@ -282,14 +282,21 @@ impl BlockSealKey {
             }
         }
 
-        if path.exists() {
-            let mut raw = fs::read(path)
-                .map_err(|e| format!("failed to read P2P seal keyfile {}: {e}", path.display()))?;
-            let res = std::str::from_utf8(&raw)
-                .map_err(|_| format!("P2P seal keyfile {} is not valid UTF-8", path.display()))
-                .and_then(Self::from_env_str);
-            zeroize_slice(&mut raw);
-            return res;
+        match read_seal_keyfile_strict_0600(path) {
+            Ok(mut raw) => {
+                let res = std::str::from_utf8(&raw)
+                    .map_err(|_| format!("P2P seal keyfile {} is not valid UTF-8", path.display()))
+                    .and_then(Self::from_env_str);
+                zeroize_slice(&mut raw);
+                return res;
+            }
+            Err(ref e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "failed to read P2P seal keyfile {}: {e}",
+                    path.display()
+                ));
+            }
         }
 
         let key = Self::generate();
@@ -422,15 +429,182 @@ fn parse_field_hex(raw: &str, label: &str) -> Result<u128, String> {
         .map_err(|_| format!("invalid hex field element '{label}'"))
 }
 
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    )
+))]
+const P2P_UNIX_O_NOFOLLOW: i32 = 0o100000;
+
+#[cfg(all(
+    target_os = "linux",
+    not(any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    ))
+))]
+const P2P_UNIX_O_NOFOLLOW: i32 = 0o400000;
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const P2P_UNIX_O_NOFOLLOW: i32 = 0x0100;
+
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))
+))]
+const P2P_UNIX_O_NOFOLLOW: i32 = 0;
+
+/// L-01: Single-FD `O_NOFOLLOW` bounded read for secret `BlockSealKey` keyfiles verifying regular
+/// file type and owner-only `0600` permissions on Unix.
+fn read_seal_keyfile_strict_0600(path: &Path) -> io::Result<Vec<u8>> {
+    const MAX_SEAL_KEYFILE_BYTES: usize = 4096;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    if P2P_UNIX_O_NOFOLLOW != 0 {
+        opts.custom_flags(P2P_UNIX_O_NOFOLLOW);
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("L-01: {} is not a regular file", path.display()),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "L-01: insecure permissions {:04o} on {} (must be owner-only 0600)",
+                    mode,
+                    path.display()
+                ),
+            ));
+        }
+    }
+    if meta.len() > MAX_SEAL_KEYFILE_BYTES as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("L-01: {} exceeds {MAX_SEAL_KEYFILE_BYTES} bytes", path.display()),
+        ));
+    }
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    file.take((MAX_SEAL_KEYFILE_BYTES as u64) + 1)
+        .read_to_end(&mut buf)?;
+    if buf.len() > MAX_SEAL_KEYFILE_BYTES {
+        zeroize_slice(&mut buf);
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("L-01: {} grew past {MAX_SEAL_KEYFILE_BYTES} bytes", path.display()),
+        ));
+    }
+    Ok(buf)
+}
+
+/// L-01: Reject symlinked / non-directory paths and ensure owner-only `0700` permissions via
+/// `DirBuilder::mode(0o700)` and `O_NOFOLLOW` FD-level `set_permissions`.
+fn ensure_p2p_data_dir_0700(dir: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(dir) {
+        Ok(lmeta) => {
+            if lmeta.file_type().is_symlink() || !lmeta.file_type().is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("L-01: data_dir {} is a symlink or not a directory", dir.display()),
+                ));
+            }
+        }
+        Err(ref e) if e.kind() == io::ErrorKind::NotFound => {
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            builder.mode(0o700);
+            match builder.create(dir) {
+                Ok(()) => {}
+                Err(ref ce) if ce.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(ce) => return Err(ce),
+            }
+        }
+        Err(e) => return Err(e),
+    }
+    #[cfg(unix)]
+    {
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        if P2P_UNIX_O_NOFOLLOW != 0 {
+            opts.custom_flags(P2P_UNIX_O_NOFOLLOW);
+        }
+        let f = opts.open(dir)?;
+        let meta = f.metadata()?;
+        if !meta.file_type().is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("L-01: {} is not a directory", dir.display()),
+            ));
+        }
+        if (meta.permissions().mode() & 0o077) != 0 {
+            f.set_permissions(fs::Permissions::from_mode(0o700))?;
+            if (f.metadata()?.permissions().mode() & 0o077) != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("L-01: failed to enforce 0700 permissions on {}", dir.display()),
+                ));
+            }
+        }
+        let _ = f.sync_all();
+    }
+    Ok(())
+}
+
 fn write_seal_keyfile_atomic(path: &Path, key: &BlockSealKey) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|e| {
-                format!(
-                    "failed to create directory {}: {e}",
-                    parent.display()
-                )
-            })?;
+            match fs::symlink_metadata(parent) {
+                Ok(lmeta) => {
+                    if lmeta.file_type().is_symlink() || !lmeta.file_type().is_dir() {
+                        return Err(format!(
+                            "L-01: parent directory {} is a symlink or not a directory",
+                            parent.display()
+                        ));
+                    }
+                }
+                Err(ref e) if e.kind() == io::ErrorKind::NotFound => {
+                    ensure_p2p_data_dir_0700(parent).map_err(|e| {
+                        format!(
+                            "failed to prepare directory {}: {e}",
+                            parent.display()
+                        )
+                    })?;
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "failed to stat parent directory {}: {e}",
+                        parent.display()
+                    ));
+                }
+            }
         }
     }
 
@@ -443,10 +617,15 @@ fn write_seal_keyfile_atomic(path: &Path, key: &BlockSealKey) -> Result<(), Stri
     let mut payload = format!("{}\n", key.to_env_string()).into_bytes();
     let write_res: io::Result<()> = (|| {
         let mut opts = OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
+        // L-01: Enforce O_EXCL (`create_new`) and `O_NOFOLLOW` on temp file creation; never call
+        // path-based `fs::set_permissions(path, 0o600)` after rename!
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
             opts.mode(0o600);
+            if P2P_UNIX_O_NOFOLLOW != 0 {
+                opts.custom_flags(P2P_UNIX_O_NOFOLLOW);
+            }
         }
         let mut f = opts.open(&tmp_path)?;
         #[cfg(unix)]
@@ -459,14 +638,18 @@ fn write_seal_keyfile_atomic(path: &Path, key: &BlockSealKey) -> Result<(), Stri
         fs::rename(&tmp_path, path)?;
         #[cfg(unix)]
         {
-            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
             if let Some(parent) = path.parent() {
                 let dir = if parent.as_os_str().is_empty() {
                     Path::new(".")
                 } else {
                     parent
                 };
-                if let Ok(d) = File::open(dir) {
+                let mut dopts = OpenOptions::new();
+                dopts.read(true);
+                if P2P_UNIX_O_NOFOLLOW != 0 {
+                    dopts.custom_flags(P2P_UNIX_O_NOFOLLOW);
+                }
+                if let Ok(d) = dopts.open(dir) {
                     let _ = d.sync_all();
                 }
             }
@@ -1388,6 +1571,8 @@ pub struct P2pNodeState {
     kernel_committee_pubkeys: Option<Vec<[u8; 32]>>,
     /// Normalized peer addresses that passed a cryptographic `/p2p/handshake` verification (`H-1`).
     verified_handshake_peers: HashSet<String>,
+    /// H-08: Consecutive outbound failure counts per normalized peer address for unreachable pruning.
+    peer_consecutive_failures: BTreeMap<String, u32>,
     /// Optional peer address blocklist for deterministic live-TCP partition/heal testing.
     partition_blocked_peers: BTreeSet<String>,
     /// Deduplicated verified fraud / equivocation proof compact metadata entries.
@@ -1643,6 +1828,7 @@ impl P2pNodeState {
             durable_kernel: None,
             kernel_committee_pubkeys: None,
             verified_handshake_peers: HashSet::new(),
+            peer_consecutive_failures: BTreeMap::new(),
             partition_blocked_peers: BTreeSet::new(),
             fraud_proof_log: Vec::new(),
             uss_shares: BTreeMap::new(),
@@ -1724,7 +1910,16 @@ impl P2pNodeState {
                 .map_err(|e| format!("failed to resize FinalityGuard committee: {e}"))?;
             new_guard.set_chain_id(self.chain_id);
             new_guard.set_active_committee(committee_ids);
+            // M-03: Replay verified `qc_headers` in ascending height order BEFORE restoring freeze
+            // state so `locked_headers`, `locked_qcs`, and `shard_id` are preserved across committee
+            // reloads (enforcing intra-epoch mint ceilings and automatic equivocation detection).
+            for (hdr, qc) in self.qc_headers.values() {
+                let _ = new_guard.check_and_lock_header(hdr, qc, &reg);
+            }
             for cp in old_checkpoints {
+                if new_guard.locked_header(cp.height).is_some() {
+                    continue;
+                }
                 let supply_anchor = self
                     .checkpoint_supply_anchors
                     .get(&cp.height)
@@ -2059,41 +2254,39 @@ impl P2pNodeState {
     /// embedded `VP2PMAC1` keyed MAC, and parent-dir fsync, `CRIT-01`, `H-19`, `L-20`, `M-19`).
     /// NEVER truncates or overwrites a corrupt/tampered file on startup!
     pub fn enable_persistence(&mut self, dir: PathBuf) -> io::Result<()> {
-        let existed = dir.exists();
-        fs::create_dir_all(&dir)?;
-        #[cfg(unix)]
-        if !existed {
-            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
-        }
+        // L-01: Reject symlinked / non-directory data_dir and enforce owner-only 0700 perms.
+        ensure_p2p_data_dir_0700(&dir)?;
         self.data_dir = Some(dir.clone());
 
-        // MED-04: When no explicit `cluster_seal_key` / `VRNM_P2P_SEAL_KEY` was configured,
-        // auto-load or atomically create a persistent `0600` `<dir>/seal.key` so restarts always
-        // use the same key for `VP2PMAC1` verification instead of generating a fresh ephemeral key.
+        // MED-04 & L-01: Auto-load via O_NOFOLLOW + 0600 check, or atomically create a persistent
+        // `0600` `<dir>/seal.key` so restarts always verify `VP2PMAC1` envelopes cleanly.
         if !self.seal_key_explicit {
             let seal_path = dir.join("seal.key");
-            if seal_path.exists() {
-                let mut raw = fs::read(&seal_path)?;
-                if raw.len() != 32 {
+            match read_seal_keyfile_strict_0600(&seal_path) {
+                Ok(mut raw) => {
+                    if raw.len() != 32 {
+                        zeroize_slice(&mut raw);
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("MED-04: invalid seal.key length {} (expected 32)", raw.len()),
+                        ));
+                    }
+                    let r = u128::from_le_bytes(raw[0..16].try_into().unwrap());
+                    let s = u128::from_le_bytes(raw[16..32].try_into().unwrap());
                     zeroize_slice(&mut raw);
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("MED-04: invalid seal.key length {} (expected 32)", raw.len()),
-                    ));
+                    self.seal_key = BlockSealKey::from_raw(r, s).map_err(|e| {
+                        io::Error::new(io::ErrorKind::InvalidData, format!("invalid seal.key: {e}"))
+                    })?;
                 }
-                let r = u128::from_le_bytes(raw[0..16].try_into().unwrap());
-                let s = u128::from_le_bytes(raw[16..32].try_into().unwrap());
-                zeroize_slice(&mut raw);
-                self.seal_key = BlockSealKey::from_raw(r, s).map_err(|e| {
-                    io::Error::new(io::ErrorKind::InvalidData, format!("invalid seal.key: {e}"))
-                })?;
-            } else {
-                let mut raw = [0u8; 32];
-                raw[0..16].copy_from_slice(&self.seal_key.r().to_le_bytes());
-                raw[16..32].copy_from_slice(&self.seal_key.s().to_le_bytes());
-                let write_res = Self::write_atomic_0600_fsync(&dir, "seal.key", &raw);
-                zeroize_slice(&mut raw);
-                write_res?;
+                Err(ref e) if e.kind() == io::ErrorKind::NotFound => {
+                    let mut raw = [0u8; 32];
+                    raw[0..16].copy_from_slice(&self.seal_key.r().to_le_bytes());
+                    raw[16..32].copy_from_slice(&self.seal_key.s().to_le_bytes());
+                    let write_res = Self::write_atomic_0600_fsync(&dir, "seal.key", &raw);
+                    zeroize_slice(&mut raw);
+                    write_res?;
+                }
+                Err(e) => return Err(e),
             }
         }
 
@@ -2175,6 +2368,11 @@ impl P2pNodeState {
                 )
             })?;
             for p in peers {
+                // H-08: Never reload unverified `healthy: false` peers into `self.peers` or
+                // `self.config.seeds` (blocks persistent tarpit/reflection across restarts).
+                if !p.healthy {
+                    continue;
+                }
                 let addr = p.addr.clone();
                 if self.upsert_peer(p).is_ok()
                     && !self.config.seeds.contains(&addr)
@@ -2995,15 +3193,27 @@ impl P2pNodeState {
             self.uss_enrolled_accounts = new_uss_enrolled;
             self.uss_active_slots_count = new_uss_active_slots;
         }
+        if is_v5 {
+            self.checkpoint_supply_anchors.extend(restored_supply_anchors.clone());
+            self.qc_headers.extend(restored_qc_headers);
+        }
         if is_v3 || is_v4 || is_v5 {
-            if restored_frozen || !restored_slashed.is_empty() {
-                self.finality_guard.restore_safety_freeze(
-                    restored_slashed,
-                    restored_freeze_reason,
-                    restored_frozen,
-                );
+            // M-03: Replay persisted `qc_headers` into `self.finality_guard` BEFORE restoring
+            // Emergency Safety Freeze so `locked_headers`, `locked_qcs`, and `shard_id` survive
+            // restarts (preserving intra-epoch mint ceilings, shard pinning, and equivocation proofs).
+            if is_v5 && !self.qc_headers.is_empty() {
+                for (hdr, qc) in self.qc_headers.values() {
+                    let _ = self.finality_guard.check_and_lock_header(
+                        hdr,
+                        qc,
+                        &self.validator_auth_registry,
+                    );
+                }
             }
             for cp in restored_checkpoints {
+                if self.finality_guard.locked_header(cp.height).is_some() {
+                    continue;
+                }
                 // H-04: Restore checkpoint WITH `(epoch, total_minted)` supply anchor so restart
                 // boundary enforces exact epoch monotonicity and smooth_epoch_reward ceilings!
                 if let Some(&(ep, minted)) = restored_supply_anchors.get(&cp.height) {
@@ -3018,6 +3228,13 @@ impl P2pNodeState {
                     self.finality_guard.restore_locked_checkpoint(cp);
                 }
             }
+            if restored_frozen || !restored_slashed.is_empty() {
+                self.finality_guard.restore_safety_freeze(
+                    restored_slashed,
+                    restored_freeze_reason,
+                    restored_frozen,
+                );
+            }
             self.seen_fraud_proof_ids = restored_seen_fraud;
             self.fraud_proof_log = restored_fraud_log;
         }
@@ -3029,10 +3246,6 @@ impl P2pNodeState {
                 }
             }
         }
-        if is_v5 {
-            self.checkpoint_supply_anchors.extend(restored_supply_anchors);
-            self.qc_headers.extend(restored_qc_headers);
-        }
         Ok(saved_height)
     }
 
@@ -3042,12 +3255,19 @@ impl P2pNodeState {
         let _ = self.try_persist_peers_json();
     }
 
-    /// Fallible version of [`Self::persist_peers_json`] propagating I/O errors (`MED-06`).
+    /// Fallible version of [`Self::persist_peers_json`] propagating I/O errors (`MED-06`, `H-08`).
+    /// Only persists `healthy == true` verified peers so unverified/unreachable tarpit peers are
+    /// NEVER persisted to disk or reloaded into `seeds` across restarts.
     pub fn try_persist_peers_json(&self) -> io::Result<()> {
         let Some(ref dir) = self.data_dir else {
             return Ok(());
         };
-        let peers: Vec<PeerInfo> = self.peers.values().cloned().collect();
+        let peers: Vec<PeerInfo> = self
+            .peers
+            .values()
+            .filter(|p| p.healthy)
+            .cloned()
+            .collect();
         let json = peers_to_json(&peers);
         let env = self.encode_mac_envelope(b"VRNM_P2P_PEERS_V2", json.as_bytes());
         Self::write_atomic_0600_fsync(dir, "peers.json", &env)
@@ -3185,6 +3405,12 @@ impl P2pNodeState {
         // `block.block_tag_hex` / `block.prev_tag_hex` malleability can NEVER poison `self.tip_tag`
         // or halt/fork hardened nodes!
         let canonical_tag_hex = hex_encode(&header.header_hash()[0..16]);
+        // M-04: Short-circuit duplicate QC block replays IMMEDIATELY BEFORE cloning
+        // `finality_guard`, verifying WOTS+ QC signatures, or calling `persist_address_state`
+        // (eliminating unauthenticated synchronous `fsync` + mutex CPU DoS on POST /p2p/block_qc!).
+        if self.seen_block_tags.contains(&canonical_tag_hex) {
+            return Ok(false);
+        }
         let canonical_prev_hex = hex_encode(&header.prev_header_hash[0..16]);
         block.block_tag_hex = canonical_tag_hex;
         block.prev_tag_hex = canonical_prev_hex;
@@ -3220,8 +3446,9 @@ impl P2pNodeState {
             self.checkpoint_supply_anchors
                 .insert(header.height, (header.epoch, header.total_minted));
             self.qc_headers.insert(header.height, (header, qc));
+            // M-04: Persist address state ONLY when a new block was actually accepted!
+            self.persist_address_state();
         }
-        self.persist_address_state();
         Ok(accepted)
     }
 
@@ -3546,20 +3773,107 @@ impl P2pNodeState {
         self.upsert_peer(info)
     }
 
-    /// Record a misbehavior offense against `addr`, evicting it from the active peer table
-    /// immediately once the ban threshold (`>= 100`) is reached.
-    pub fn record_peer_offense(&mut self, addr: &str, reason: BanReason) -> bool {
+    /// H-08 & H-09: Admit an unsolicited `POST /p2p/announce` candidate STRICTLY into
+    /// `AntiEclipsePeerTable::new_table` (NEVER into active `self.peers` or `peers.json`) until
+    /// outbound handshake dial-back succeeds! Checks ALL resolved IPs against SSRF and ban policies.
+    pub fn register_unverified_announce_candidate(
+        &mut self,
+        info: PeerInfo,
+        all_resolved_ips: &[IpAddr],
+    ) -> Result<bool, String> {
+        let norm_addr = normalize_addr(&info.addr)?;
+        let (host, _) = parse_host_port(&norm_addr)?;
+        let hardened = !self.allow_dev_faucet;
+        reject_ssrf_literal_host_with_policy(&host, hardened)?;
+        if self.is_self(Some(info.node_id), &norm_addr) {
+            return Ok(false);
+        }
+        // H-33: Never allow unauthenticated /p2p/announce to overwrite an already-active peer.
+        if self.peers.contains_key(&norm_addr) {
+            return Ok(false);
+        }
+        let now = now_secs();
+        let candidate_ips: Vec<IpAddr> = if !all_resolved_ips.is_empty() {
+            all_resolved_ips.iter().copied().map(canonicalize_ip).collect()
+        } else if let Some(ip) = self
+            .peer_resolved_ips
+            .get(&norm_addr)
+            .copied()
+            .or_else(|| cached_or_literal_peer_ip(&norm_addr))
+        {
+            vec![canonicalize_ip(ip)]
+        } else {
+            Vec::new()
+        };
+        if hardened && host.parse::<IpAddr>().is_err() && candidate_ips.is_empty() {
+            return Err(format!(
+                "hardened mode requires pre-resolved IP for DNS peer '{norm_addr}'"
+            ));
+        }
+        // H-09: Reject if ANY resolved IP violates SSRF or active IP/subnet ban policies!
+        for &ip in &candidate_ips {
+            if is_ssrf_blocked_ip_with_policy(ip, hardened) {
+                return Err(format!(
+                    "SSRF protection: resolved IP {ip} for '{norm_addr}' is forbidden"
+                ));
+            }
+            if self.ban_manager.is_banned_with_ip(&norm_addr, Some(ip), now) {
+                return Err(format!("peer {norm_addr} ({ip}) is banned due to prior misbehavior"));
+            }
+        }
+        let pinned_ip = candidate_ips.first().copied();
+        if self.ban_manager.is_banned_with_ip(&norm_addr, pinned_ip, now) {
+            return Err(format!("peer {norm_addr} is banned due to prior misbehavior"));
+        }
+        // H-33: Do not overwrite an already-queued candidate in new_table either.
+        if self.mesh_peers.contains_new(&norm_addr) {
+            return Ok(false);
+        }
+        let peer_nid = derive_node_id(b"vernam-p2p-node", info.node_id);
+        let inserted = self.mesh_peers.insert_unverified(
+            MeshPeer {
+                node_id: peer_nid,
+                addr: norm_addr.clone(),
+                resolved_ip: pinned_ip,
+                validator_id: Some(info.node_id),
+                verified_height: info.height,
+                verified_tip_hash: [0u8; 32],
+                last_seen_secs: now,
+                dialback_verified: false,
+                is_anchor: false,
+            },
+            &self.ban_manager,
+            now,
+        )?;
+        if inserted && let Some(ip) = pinned_ip {
+            self.peer_resolved_ips.insert(norm_addr, ip);
+        }
+        Ok(inserted)
+    }
+
+    /// Record a misbehavior offense against `addr`, attributing strikes/bans to the actual
+    /// connected IP (`connected_ip`) when supplied (defeating multi-A-record honest-validator
+    /// framing, `H-09`), and evicting the peer once the ban threshold (`>= 100`) is reached.
+    pub fn record_peer_offense_with_connected_ip(
+        &mut self,
+        addr: &str,
+        connected_ip: Option<IpAddr>,
+        reason: BanReason,
+    ) -> bool {
         let Ok(norm) = normalize_addr(addr) else {
             return false;
         };
         let now = now_secs();
-        let resolved_ip = self.peer_resolved_ips.get(&norm).copied();
+        let effective_ip = connected_ip
+            .map(canonicalize_ip)
+            .or_else(|| self.peer_resolved_ips.get(&norm).copied());
         let banned = self
             .ban_manager
-            .record_offense_with_ip(&norm, resolved_ip, reason, now);
+            .record_offense_with_ip(&norm, effective_ip, reason, now);
         if banned {
             self.peers.remove(&norm);
             self.peer_resolved_ips.remove(&norm);
+            self.peer_consecutive_failures.remove(&norm);
             self.verified_peer_validators.remove(&norm);
             self.verified_handshake_peers.remove(&norm);
             // M-03: Only evict same-`/24` or `/48` neighbors when `SUBNET_BAN_STRIKE_THRESHOLD`
@@ -3572,6 +3886,47 @@ impl P2pNodeState {
         // H-28: Durably persist updated ban scores / active peer & subnet bans across restarts.
         self.persist_address_state();
         banned
+    }
+
+    /// Record a misbehavior offense against `addr`, evicting it from the active peer table
+    /// immediately once the ban threshold (`>= 100`) is reached.
+    pub fn record_peer_offense(&mut self, addr: &str, reason: BanReason) -> bool {
+        self.record_peer_offense_with_connected_ip(addr, None, reason)
+    }
+
+    /// H-08: Record an outbound failure against `addr`; immediately discard unverified `new_table`
+    /// candidates and prune persistently unreachable non-seed, non-anchor peers after 3 failures.
+    fn record_peer_unreachable(&mut self, addr: &str) {
+        let Ok(norm) = normalize_addr(addr) else {
+            return;
+        };
+        let is_seed = self
+            .config
+            .seeds
+            .iter()
+            .any(|s| normalize_addr(s).ok().as_deref() == Some(norm.as_str()));
+        let is_anchor = self.mesh_peers.is_tried_anchor(&norm);
+        if self.mesh_peers.contains_new(&norm) && !self.peers.contains_key(&norm) {
+            self.mesh_peers.remove_unverified_addr(&norm);
+            self.peer_resolved_ips.remove(&norm);
+            return;
+        }
+        if let Some(p) = self.peers.get_mut(&norm) {
+            p.healthy = false;
+        }
+        let fails = self
+            .peer_consecutive_failures
+            .entry(norm.clone())
+            .or_insert(0);
+        *fails = fails.saturating_add(1);
+        if *fails >= 3 && !is_seed && !is_anchor {
+            self.peers.remove(&norm);
+            self.peer_resolved_ips.remove(&norm);
+            self.peer_consecutive_failures.remove(&norm);
+            self.verified_peer_validators.remove(&norm);
+            self.verified_handshake_peers.remove(&norm);
+            self.mesh_peers.remove_unverified_addr(&norm);
+        }
     }
 
     /// Mark an existing peer healthy or unhealthy after an outbound network attempt.
@@ -3625,6 +3980,7 @@ impl P2pNodeState {
                     p.healthy = true;
                     p.last_seen_secs = now;
                 }
+                self.peer_consecutive_failures.remove(&norm_copy);
                 let _ = self.mesh_peers.connect_outbound(&norm_copy);
             } else if let Some(p) = self.peers.get_mut(&norm_copy) {
                 // HIGH-11: AntiEclipsePeerTable rejected promotion (e.g. /16 cap exceeded).
@@ -4529,8 +4885,13 @@ enum DialbackWork {
 /// 3. Unsolicited inbound literal/cached dial-back (`dialback_jobs`), and
 /// 4. Strictly rate-limited, bounded-timeout unsolicited DNS announce resolution (`dns_jobs`, `H-05`).
 struct GossipQueue {
+    /// Dedicated block-gossip queue (`BroadcastBlock` ONLY; isolated from `CatchUpSync`, `H-08`).
     jobs: Mutex<VecDeque<GossipJob>>,
     cv: Condvar,
+    /// H-08: Dedicated isolated `CatchUpSync` worker trigger so slow peer sync passes can NEVER
+    /// stall `BroadcastBlock` gossip!
+    sync_pending: Mutex<bool>,
+    sync_cv: Condvar,
     /// H-05: Dedicated priority queue for `--seed` and direct-outbound peer handshakes,
     /// completely immune to unsolicited `POST /p2p/announce` DNS tarpit flooding!
     priority_dialback_jobs: Mutex<(VecDeque<String>, BTreeSet<String>, BTreeMap<String, u64>)>,
@@ -4548,6 +4909,8 @@ impl GossipQueue {
         Self {
             jobs: Mutex::new(VecDeque::new()),
             cv: Condvar::new(),
+            sync_pending: Mutex::new(false),
+            sync_cv: Condvar::new(),
             priority_dialback_jobs: Mutex::new((VecDeque::new(), BTreeSet::new(), BTreeMap::new())),
             priority_dialback_cv: Condvar::new(),
             dialback_jobs: Mutex::new((VecDeque::new(), BTreeSet::new(), BTreeMap::new())),
@@ -4564,14 +4927,17 @@ impl GossipQueue {
                 self.push_dialback(addr, None);
                 return;
             }
+            GossipJob::CatchUpSync => {
+                let mut pending = self.sync_pending.lock().unwrap_or_else(|e| e.into_inner());
+                if !*pending {
+                    *pending = true;
+                    self.sync_cv.notify_one();
+                }
+                return;
+            }
             _ => {}
         }
         let mut q = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        if matches!(job, GossipJob::CatchUpSync)
-            && q.iter().any(|existing| matches!(existing, GossipJob::CatchUpSync))
-        {
-            return;
-        }
         if q.len() >= MAX_GOSSIP_QUEUE {
             return;
         }
@@ -4664,25 +5030,29 @@ impl GossipQueue {
 
     fn wake_all(&self) {
         self.cv.notify_all();
+        self.sync_cv.notify_all();
         self.priority_dialback_cv.notify_all();
         self.dialback_cv.notify_all();
         self.dns_cv.notify_all();
     }
 }
 
-/// H-05: Perform bounded-timeout DNS resolution in an isolated helper thread capped at
-/// `MAX_CONCURRENT_DNS_RESOLVERS` so tarpitted DNS zones can never stall dial-back workers!
-fn resolve_peer_ip_bounded(
+/// H-05 & H-09: Perform bounded-timeout DNS resolution in an isolated helper thread capped at
+/// `MAX_CONCURRENT_DNS_RESOLVERS` returning ALL resolved canonical IPs so admission can check
+/// every A/AAAA record against SSRF and ban policies (defeating multi-A-record TOCTOU!).
+fn resolve_peer_ips_bounded(
     addr: &str,
     active_resolvers: &Arc<std::sync::atomic::AtomicUsize>,
-) -> Option<IpAddr> {
-    if let Some(cached) = cached_or_literal_peer_ip(addr) {
-        return Some(cached);
+) -> Vec<IpAddr> {
+    if let Ok((host, _)) = parse_host_port(addr)
+        && let Ok(ip) = host.parse::<IpAddr>()
+    {
+        return vec![canonicalize_ip(ip)];
     }
     let prev = active_resolvers.fetch_add(1, Ordering::AcqRel);
     if prev >= MAX_CONCURRENT_DNS_RESOLVERS {
         active_resolvers.fetch_sub(1, Ordering::AcqRel);
-        return None;
+        return Vec::new();
     }
     let (tx, rx) = std::sync::mpsc::channel();
     let addr_owned = addr.to_string();
@@ -4690,17 +5060,16 @@ fn resolve_peer_ip_bounded(
     let spawned = thread::Builder::new()
         .name("vrnm-dns-resolve".into())
         .spawn(move || {
-            let resolved = resolve_peer_ip(&addr_owned);
+            let resolved = resolve_peer_ips_all(&addr_owned);
             let _ = tx.send(resolved);
             counter.fetch_sub(1, Ordering::AcqRel);
         });
     if spawned.is_err() {
         active_resolvers.fetch_sub(1, Ordering::AcqRel);
-        return None;
+        return Vec::new();
     }
     rx.recv_timeout(Duration::from_millis(DNS_RESOLVE_TIMEOUT_MS))
-        .ok()
-        .flatten()
+        .unwrap_or_default()
 }
 
 /// Decentralized Multi-VPS Vernam (`VRNM`) P2P Validator Node.
@@ -4966,11 +5335,36 @@ impl P2pNode {
                     } => {
                         gossip_block_to_peers(&state, &shutdown, &block, exclude_proposer_id);
                     }
-                    GossipJob::CatchUpSync => {
-                        let _ = run_announce_and_sync(&state, &queue, &shutdown);
-                    }
-                    GossipJob::VerifyPeerDialback { .. } => {}
+                    GossipJob::CatchUpSync | GossipJob::VerifyPeerDialback { .. } => {}
                 }
+            }
+        });
+
+        // H-08: Dedicated isolated `CatchUpSync` worker thread so slow peer sync passes can NEVER
+        // stall `GossipJob::BroadcastBlock`!
+        let state_sync = Arc::clone(&self.state);
+        let queue_sync = Arc::clone(&self.gossip_queue);
+        let shutdown_sync = Arc::clone(&self.shutdown);
+        let sync_worker_handle = thread::spawn(move || {
+            loop {
+                {
+                    let mut pending = queue_sync
+                        .sync_pending
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    while !*pending && !shutdown_sync.load(Ordering::Acquire) {
+                        let (g, _) = queue_sync
+                            .sync_cv
+                            .wait_timeout(pending, Duration::from_millis(25))
+                            .unwrap_or_else(|e| e.into_inner());
+                        pending = g;
+                    }
+                    if shutdown_sync.load(Ordering::Acquire) {
+                        break;
+                    }
+                    *pending = false;
+                }
+                let _ = run_announce_and_sync(&state_sync, &queue_sync, &shutdown_sync);
             }
         });
 
@@ -5049,19 +5443,18 @@ impl P2pNode {
                         let Ok(norm) = normalize_addr(&peer.addr) else {
                             continue;
                         };
-                        if resolve_peer_ip_bounded(&norm, &queue_db.active_dns_resolvers).is_none()
-                        {
+                        let resolved_ips =
+                            resolve_peer_ips_bounded(&norm, &queue_db.active_dns_resolvers);
+                        if resolved_ips.is_empty() {
                             continue;
                         }
                         peer.addr = norm.clone();
                         peer.healthy = false;
                         let admitted = {
                             let mut guard = lock_or_recover(state_db.as_ref());
-                            if guard.peers.len() >= MAX_PEERS || guard.peers.contains_key(&norm) {
-                                false
-                            } else {
-                                guard.upsert_peer(peer).is_ok()
-                            }
+                            guard
+                                .register_unverified_announce_candidate(peer, &resolved_ips)
+                                .unwrap_or(false)
                         };
                         if !admitted {
                             continue;
@@ -5103,19 +5496,19 @@ impl P2pNode {
                 let Ok(norm) = normalize_addr(&peer.addr) else {
                     continue;
                 };
-                // H-05: Bounded-timeout off-thread DNS resolution (never stalls priority dialback).
-                if resolve_peer_ip_bounded(&norm, &queue_dns.active_dns_resolvers).is_none() {
+                // H-05 & H-09: Bounded-timeout off-thread DNS resolution checking ALL resolved IPs!
+                let resolved_ips =
+                    resolve_peer_ips_bounded(&norm, &queue_dns.active_dns_resolvers);
+                if resolved_ips.is_empty() {
                     continue;
                 }
                 peer.addr = norm.clone();
                 peer.healthy = false;
                 let admitted = {
                     let mut guard = lock_or_recover(state_dns.as_ref());
-                    if guard.peers.len() >= MAX_PEERS || guard.peers.contains_key(&norm) {
-                        false
-                    } else {
-                        guard.upsert_peer(peer).is_ok()
-                    }
+                    guard
+                        .register_unverified_announce_candidate(peer, &resolved_ips)
+                        .unwrap_or(false)
                 };
                 if admitted {
                     queue_dns.push_dialback(norm, None);
@@ -5125,6 +5518,7 @@ impl P2pNode {
 
         let mut threads = self.threads.lock().unwrap_or_else(|e| e.into_inner());
         threads.push(handle);
+        threads.push(sync_worker_handle);
         threads.push(priority_dialback_handle);
         threads.push(dialback_handle);
         threads.push(dns_handle);
@@ -5665,15 +6059,25 @@ fn route_p2p_request(
                 let peers = guard.advertised_peers();
                 return HttpResponse::ok_json(peers_to_json(&peers));
             }
-            // H-22: Unsolicited inbound announcements default to `healthy = false` until
-            // outbound dial-back succeeds.
+            // H-08 & H-22: Keep unsolicited inbound announcements strictly in
+            // `AntiEclipsePeerTable::new_table` (NEVER in active `guard.peers` or `peers.json`)
+            // until outbound handshake dial-back succeeds!
             peer.healthy = false;
-            if let Err(e) = guard.upsert_peer(peer) {
-                return HttpResponse::err_json(400, "Bad Request", &e);
-            }
+            let resolved_ips: Vec<IpAddr> = host
+                .parse::<IpAddr>()
+                .ok()
+                .or_else(|| cached_or_literal_peer_ip(&norm_addr))
+                .into_iter()
+                .collect();
+            let inserted = match guard.register_unverified_announce_candidate(peer, &resolved_ips) {
+                Ok(v) => v,
+                Err(e) => return HttpResponse::err_json(400, "Bad Request", &e),
+            };
             let peers = guard.advertised_peers();
             drop(guard);
-            queue.push(GossipJob::VerifyPeerDialback { addr: norm_addr });
+            if inserted {
+                queue.push(GossipJob::VerifyPeerDialback { addr: norm_addr });
+            }
             HttpResponse::ok_json(peers_to_json(&peers))
         }
 
@@ -6993,14 +7397,25 @@ fn route_p2p_request(
                         "global Pure-IT USS slot capacity reached",
                     );
                 }
-                if !guard.uss_verifier_store.has_enrolled_account(acct_bytes)
-                    && guard.uss_enrolled_accounts.len() >= MAX_USS_ENROLLED_ACCOUNTS
-                {
-                    return HttpResponse::err_json(
-                        429,
-                        "Too Many Requests",
-                        "global Pure-IT USS enrolled account capacity reached",
-                    );
+                if !guard.uss_verifier_store.has_enrolled_account(acct_bytes) {
+                    // H-10: Require a non-zero on-chain VRNM balance before admitting a brand-new
+                    // account into the globally capped Pure-IT USS enrollment table (4,096 accts),
+                    // preventing zero-cost permanent Sybil exhaustion by offline throwaway keys!
+                    let acct_balance = guard.address_balances.get(&acct).copied().unwrap_or(0);
+                    if acct_balance == 0 {
+                        return HttpResponse::err_json(
+                            402,
+                            "Payment Required",
+                            "H-10: new Pure-IT USS account enrollment requires a non-zero on-chain VRNM balance",
+                        );
+                    }
+                    if guard.uss_enrolled_accounts.len() >= MAX_USS_ENROLLED_ACCOUNTS {
+                        return HttpResponse::err_json(
+                            429,
+                            "Too Many Requests",
+                            "global Pure-IT USS enrolled account capacity reached",
+                        );
+                    }
                 }
                 if let Err(e) = verify_ots_signature(
                     &owner_pk,
@@ -7178,17 +7593,24 @@ fn run_announce_and_sync(
 ) -> SyncReport {
     let mut report = SyncReport::default();
 
-    // Snapshot seeds, known peer addresses, and our announce payload without holding the lock across I/O.
+    // Snapshot seeds, healthy active peer addresses, and our announce payload without holding the lock across I/O.
+    // H-08: Only dial configured seeds and verified `healthy` peers in Pass 1 (NEVER dial
+    // unverified `healthy == false` announce tarpits in the sync loop!).
     let (seeds, known_addrs, announce_body) = {
         let guard = lock_or_recover(state.as_ref());
         let self_info = guard.self_peer_info();
         let body = peer_info_to_json(&self_info);
         let seeds = guard.config.seeds.clone();
-        let peers: Vec<String> = guard.peers.keys().cloned().collect();
+        let peers: Vec<String> = guard
+            .peers
+            .iter()
+            .filter(|(_, p)| p.healthy)
+            .map(|(k, _)| k.clone())
+            .collect();
         (seeds, peers, body)
     };
 
-    // Expand DNS / IP seeds via ToSocketAddrs and combine with known peers.
+    // Expand DNS / IP seeds via ToSocketAddrs and combine with healthy known peers.
     let mut targets: Vec<(String, bool)> = Vec::new();
     let mut seen_targets: HashSet<String> = HashSet::new();
 
@@ -7216,26 +7638,48 @@ fn run_announce_and_sync(
     let mut newly_discovered: Vec<String> = Vec::new();
 
     let hardened = !lock_or_recover(state.as_ref()).allow_dev_faucet;
-    // Pass 1: announce to all seeds and currently known peers.
+    // H-08: Strictly bound Pass 1 wall-clock time so unresponsive peers can NEVER starve Pass 3
+    // catch-up block sync!
+    const PASS1_MAX_WALL_CLOCK: Duration = Duration::from_secs(12);
+    let pass1_start = Instant::now();
+    // Pass 1: announce to all seeds and currently healthy peers.
     for (target, is_seed) in targets {
-        if shutdown.load(Ordering::Acquire) {
-            return report;
+        if shutdown.load(Ordering::Acquire) || pass1_start.elapsed() >= PASS1_MAX_WALL_CLOCK {
+            break;
         }
-        let is_self_or_blocked = {
+        let (is_self_or_blocked, pinned_ip) = {
             let guard = lock_or_recover(state.as_ref());
-            guard.is_self(None, &target) || guard.is_partition_blocked(&target)
+            let norm = normalize_addr(&target).ok();
+            let pinned = norm
+                .as_deref()
+                .and_then(|n| guard.peer_resolved_ips.get(n).copied());
+            (
+                guard.is_self(None, &target) || guard.is_partition_blocked(&target),
+                pinned,
+            )
         };
         if is_self_or_blocked {
             continue;
         }
 
-        match announce_single_peer_with_policy(
+        match announce_single_peer_pinned_with_policy(
             &target,
+            pinned_ip,
             &announce_body,
             DEFAULT_PEER_TIMEOUT,
             hardened,
         ) {
-            Ok(returned_peers) => {
+            Ok((returned_peers, connected_ip)) => {
+                // H-09: Verify actual connected IP is not banned before accepting response.
+                {
+                    let guard = lock_or_recover(state.as_ref());
+                    if guard
+                        .ban_manager
+                        .is_banned_with_ip(&target, Some(connected_ip), now_secs())
+                    {
+                        continue;
+                    }
+                }
                 if is_seed {
                     report.seeds_contacted += 1;
                 } else {
@@ -7243,6 +7687,10 @@ fn run_announce_and_sync(
                 }
                 let norm_target = normalize_addr(&target).ok();
                 let mut guard = lock_or_recover(state.as_ref());
+                if let Some(ref nt) = norm_target {
+                    guard.peer_resolved_ips.entry(nt.clone()).or_insert(connected_ip);
+                    guard.peer_consecutive_failures.remove(nt);
+                }
                 for mut peer in returned_peers {
                     // H-36: Remote peers learned via gossip MUST start with `healthy = false`
                     // until a direct outbound request to that peer succeeds!
@@ -7282,7 +7730,7 @@ fn run_announce_and_sync(
             }
             Err(_) => {
                 let mut guard = lock_or_recover(state.as_ref());
-                guard.set_peer_health(&target, false);
+                guard.record_peer_unreachable(&target);
             }
         }
     }
@@ -7451,15 +7899,23 @@ fn run_announce_and_sync(
             if peer_height <= local_h {
                 break;
             }
+            let pinned_ip = {
+                let guard = lock_or_recover(state.as_ref());
+                normalize_addr(&peer_addr)
+                    .ok()
+                    .and_then(|n| guard.peer_resolved_ips.get(&n).copied())
+            };
             if requires_qc {
-                // HIGH-13: Hardened / BFT-committee nodes MUST sync QC-certified blocks via
-                // `GET /p2p/blocks_qc` and verify them through `certify_and_accept_qc_block`.
+                // HIGH-13 & H-09: Hardened / BFT-committee nodes MUST sync QC-certified blocks via
+                // `GET /p2p/blocks_qc` using the pinned IP and attribute strikes strictly to the
+                // actual connected IP!
                 let target_path = format!(
                     "/p2p/blocks_qc?from={}&limit={MAX_BLOCKS_PER_PAGE}",
                     local_h + 1
                 );
-                let Ok((status, body)) = http_request_with_headers_and_policy(
+                let Ok((status, body, connected_ip)) = http_request_pinned_ip_with_policy(
                     &peer_addr,
+                    pinned_ip,
                     "GET",
                     &target_path,
                     None,
@@ -7486,6 +7942,12 @@ fn run_announce_and_sync(
                 let mut applied_in_page = 0usize;
                 {
                     let mut guard = lock_or_recover(state.as_ref());
+                    if guard
+                        .ban_manager
+                        .is_banned_with_ip(&peer_addr, Some(connected_ip), now_secs())
+                    {
+                        break;
+                    }
                     for item in &items {
                         let Some(blk_val) = item.get("block") else {
                             break;
@@ -7517,8 +7979,9 @@ fn run_announce_and_sync(
                                 if e.contains("QC finality verification failed")
                                     || e.contains("tx_root does not match")
                                 {
-                                    guard.record_peer_offense(
+                                    guard.record_peer_offense_with_connected_ip(
                                         &peer_addr,
+                                        Some(connected_ip),
                                         BanReason::InvalidBlockHeader,
                                     );
                                 }
@@ -7537,8 +8000,9 @@ fn run_announce_and_sync(
                 "/p2p/blocks?from={}&limit={MAX_BLOCKS_PER_PAGE}",
                 local_h + 1
             );
-            let Ok((status, body)) = http_request_with_headers_and_policy(
+            let Ok((status, body, connected_ip)) = http_request_pinned_ip_with_policy(
                 &peer_addr,
+                pinned_ip,
                 "GET",
                 &target_path,
                 None,
@@ -7564,6 +8028,12 @@ fn run_announce_and_sync(
             let mut applied_in_page = 0usize;
             {
                 let mut guard = lock_or_recover(state.as_ref());
+                if guard
+                    .ban_manager
+                    .is_banned_with_ip(&peer_addr, Some(connected_ip), now_secs())
+                {
+                    break;
+                }
                 for blk in blocks {
                     match guard.apply_remote_block_with_peer_auth(blk, None, None) {
                         Ok(ApplyBlockOutcome::Accepted) => {
@@ -7577,8 +8047,13 @@ fn run_announce_and_sync(
                             break;
                         }
                         Err(_) => {
-                            // Peer served an invalid or conflicting block during sync -> record strike.
-                            guard.record_peer_offense(&peer_addr, BanReason::InvalidBlockHeader);
+                            // Peer served an invalid or conflicting block during sync -> record strike
+                            // strictly against the actual connected IP (H-09).
+                            guard.record_peer_offense_with_connected_ip(
+                                &peer_addr,
+                                Some(connected_ip),
+                                BanReason::InvalidBlockHeader,
+                            );
                             break;
                         }
                     }
@@ -7593,18 +8068,22 @@ fn run_announce_and_sync(
     report
 }
 
-/// M-25, HIGH-12 & M-01: Perform authenticated challenge-response dial-back (`POST /p2p/handshake`)
-/// against `addr`. Strictly populates `verified_peer_validators` ONLY when `sig_verified == true`
-/// (cryptographic validator signature verified against `validator_auth_registry`), NEVER trusting
-/// an unsigned self-reported `resp.validator_id` from a pairwise-only handshake (`M-01`).
+/// M-25, HIGH-12, M-01, H-08 & H-09: Perform authenticated challenge-response dial-back
+/// (`POST /p2p/handshake`) against `addr` using its pinned IP, promoting verified `new_table`
+/// candidates into active `self.peers` ONLY on success and pruning unreachable unverified peers!
 fn perform_peer_handshake_dialback(state: &Arc<Mutex<P2pNodeState>>, addr: &str) {
-    let (blocked, hardened, self_node_id, self_adv_addr) = {
+    let (blocked, hardened, self_node_id, self_adv_addr, pinned_ip) = {
         let guard = lock_or_recover(state.as_ref());
+        let norm = normalize_addr(addr).ok();
+        let pinned = norm
+            .as_deref()
+            .and_then(|n| guard.peer_resolved_ips.get(n).copied());
         (
             guard.is_self(None, addr) || guard.is_partition_blocked(addr),
             !guard.allow_dev_faucet,
             derive_node_id(b"vernam-p2p-node", guard.config.node_id),
             guard.config.advertise_addr.clone(),
+            pinned,
         )
     };
     if blocked {
@@ -7624,8 +8103,9 @@ fn perform_peer_handshake_dialback(state: &Arc<Mutex<P2pNodeState>>, addr: &str)
         challenge.timestamp_secs
     );
     let hs_headers = [("X-VRNM-Peer-Addr", self_adv_addr.as_str())];
-    let hs_result = http_request_with_headers_and_policy(
+    let hs_result = http_request_pinned_ip_with_policy(
         addr,
+        pinned_ip,
         "POST",
         "/p2p/handshake",
         Some(hs_body.as_bytes()),
@@ -7634,7 +8114,8 @@ fn perform_peer_handshake_dialback(state: &Arc<Mutex<P2pNodeState>>, addr: &str)
         DIALBACK_TIMEOUT,
         hardened,
     );
-    if let Ok((200, resp_body)) = hs_result
+    let mut verified_success = false;
+    if let Ok((200, resp_body, connected_ip)) = hs_result
         && let Ok((resp, resp_mac_opt)) = parse_handshake_response_json_with_mac(&resp_body)
     {
         let addr_bound = normalize_addr(&resp.advertise_addr)
@@ -7659,6 +8140,13 @@ fn perform_peer_handshake_dialback(state: &Arc<Mutex<P2pNodeState>>, addr: &str)
             };
         if fresh_and_digest_ok {
             let mut guard = lock_or_recover(state.as_ref());
+            if guard
+                .ban_manager
+                .is_banned_with_ip(addr, Some(connected_ip), now_secs())
+            {
+                guard.record_peer_unreachable(addr);
+                return;
+            }
             let sig_verified = resp
                 .verify_with_freshness(
                     &challenge,
@@ -7685,23 +8173,51 @@ fn perform_peer_handshake_dialback(state: &Arc<Mutex<P2pNodeState>>, addr: &str)
                 } else {
                     false
                 };
+            let ensure_peer_promoted = |g: &mut P2pNodeState, a: &str, vid_opt: Option<u64>| {
+                if let Ok(norm) = normalize_addr(a) {
+                    g.peer_resolved_ips.insert(norm.clone(), connected_ip);
+                    if !g.peers.contains_key(&norm) {
+                        let (cand_nid, cand_h) = g
+                            .mesh_peers
+                            .get_new(&norm)
+                            .map(|mp| (mp.validator_id.unwrap_or(0), mp.verified_height))
+                            .unwrap_or((vid_opt.unwrap_or(0), 0));
+                        let _ = g.upsert_peer(PeerInfo {
+                            node_id: vid_opt.unwrap_or(cand_nid),
+                            addr: norm,
+                            height: cand_h,
+                            pop_score: 0,
+                            qber: 0.0,
+                            last_seen_secs: now_secs(),
+                            healthy: false,
+                        });
+                    }
+                }
+            };
             if sig_verified {
                 let verified_vid = resp
                     .validator_id
                     .filter(|&vid| guard.validator_auth_registry.has_validator(vid));
+                ensure_peer_promoted(&mut guard, addr, verified_vid);
                 guard.record_verified_peer_handshake(addr, verified_vid);
+                verified_success = true;
             } else if pairwise_verified {
                 // M-01: Pairwise-only handshake (`vote_sig = None`) proves pairwise key ownership
                 // for the dialed address, NOT validator ID ownership! Never trust unsigned
                 // self-reported `resp.validator_id` to overwrite `verified_peer_validators` or `p.node_id`.
+                ensure_peer_promoted(&mut guard, addr, None);
                 guard.record_verified_peer_handshake(addr, None);
+                verified_success = true;
             } else if !hardened {
+                ensure_peer_promoted(&mut guard, addr, None);
                 guard.set_peer_health(addr, true);
+                verified_success = true;
             }
         }
     } else if !hardened {
-        let ok = http_request_with_headers_and_policy(
+        if let Ok((200, _, connected_ip)) = http_request_pinned_ip_with_policy(
             addr,
+            pinned_ip,
             "GET",
             "/health",
             None,
@@ -7709,22 +8225,51 @@ fn perform_peer_handshake_dialback(state: &Arc<Mutex<P2pNodeState>>, addr: &str)
             &[],
             DIALBACK_TIMEOUT,
             hardened,
-        )
-        .is_ok_and(|(st, _)| st == 200);
-        if ok {
-            lock_or_recover(state.as_ref()).set_peer_health(addr, true);
+        ) {
+            let mut guard = lock_or_recover(state.as_ref());
+            if !guard
+                .ban_manager
+                .is_banned_with_ip(addr, Some(connected_ip), now_secs())
+            {
+                if let Ok(norm) = normalize_addr(addr) {
+                    guard.peer_resolved_ips.insert(norm.clone(), connected_ip);
+                    if !guard.peers.contains_key(&norm) {
+                        let (cand_nid, cand_h) = guard
+                            .mesh_peers
+                            .get_new(&norm)
+                            .map(|mp| (mp.validator_id.unwrap_or(0), mp.verified_height))
+                            .unwrap_or((0, 0));
+                        let _ = guard.upsert_peer(PeerInfo {
+                            node_id: cand_nid,
+                            addr: norm,
+                            height: cand_h,
+                            pop_score: 0,
+                            qber: 0.0,
+                            last_seen_secs: now_secs(),
+                            healthy: false,
+                        });
+                    }
+                }
+                guard.set_peer_health(addr, true);
+                verified_success = true;
+            }
         }
+    }
+    if !verified_success {
+        lock_or_recover(state.as_ref()).record_peer_unreachable(addr);
     }
 }
 
-fn announce_single_peer_with_policy(
+fn announce_single_peer_pinned_with_policy(
     addr: &str,
+    pinned_ip: Option<IpAddr>,
     announce_body: &str,
     timeout: Duration,
     block_private_and_loopback: bool,
-) -> Result<Vec<PeerInfo>, String> {
-    let (status, resp_body) = http_request_with_headers_and_policy(
+) -> Result<(Vec<PeerInfo>, IpAddr), String> {
+    let (status, resp_body, connected_ip) = http_request_pinned_ip_with_policy(
         addr,
+        pinned_ip,
         "POST",
         "/p2p/announce",
         Some(announce_body.as_bytes()),
@@ -7736,7 +8281,23 @@ fn announce_single_peer_with_policy(
     if status != 200 {
         return Err(format!("peer {addr} rejected announce with HTTP {status}"));
     }
-    parse_peers_json(&resp_body)
+    Ok((parse_peers_json(&resp_body)?, connected_ip))
+}
+
+fn announce_single_peer_with_policy(
+    addr: &str,
+    announce_body: &str,
+    timeout: Duration,
+    block_private_and_loopback: bool,
+) -> Result<Vec<PeerInfo>, String> {
+    announce_single_peer_pinned_with_policy(
+        addr,
+        None,
+        announce_body,
+        timeout,
+        block_private_and_loopback,
+    )
+    .map(|(peers, _)| peers)
 }
 
 /// Asynchronously gossip a finalized block to anti-eclipse-verified outbound peers (HIGH-11,
@@ -7905,9 +8466,14 @@ fn http_request_with_headers(
     )
 }
 
+/// H-09: Perform an outbound HTTP/1.1 request dialing ONLY the exact pinned `SocketAddr` (when
+/// `pinned_ip` is supplied) or the FIRST validated `SocketAddr` (never silently failing over from
+/// a decoy A-record #1 to an unvetted/banned attacker A-record #2), returning `(status, body,
+/// connected_ip)` verified against `stream.peer_addr()`.
 #[allow(clippy::too_many_arguments)]
-fn http_request_with_headers_and_policy(
+fn http_request_pinned_ip_with_policy(
     addr: &str,
+    pinned_ip: Option<IpAddr>,
     method: &str,
     target: &str,
     body: Option<&[u8]>,
@@ -7915,24 +8481,37 @@ fn http_request_with_headers_and_policy(
     extra_headers: &[(&str, &str)],
     timeout: Duration,
     block_private_and_loopback: bool,
-) -> Result<(u16, String), String> {
+) -> Result<(u16, String, IpAddr), String> {
     let host_header = normalize_addr(addr)?;
-    let resolved = resolve_seed_addrs_with_policy(&host_header, block_private_and_loopback)?;
-
-    let mut last_err = String::from("no resolved socket addresses");
-    let mut stream_opt = None;
-    for sa in resolved {
-        match TcpStream::connect_timeout(&sa, timeout) {
-            Ok(s) => {
-                stream_opt = Some(s);
-                break;
-            }
-            Err(e) => {
-                last_err = format!("connect to {sa} failed: {e}");
-            }
+    let (_, port) = parse_host_port(&host_header)?;
+    let target_sa = if let Some(ip) = pinned_ip {
+        let canon = canonicalize_ip(ip);
+        if is_ssrf_blocked_ip_with_policy(canon, block_private_and_loopback) {
+            return Err(format!(
+                "H-09 SSRF protection: pinned IP {canon} for '{host_header}' is forbidden"
+            ));
         }
+        SocketAddr::new(canon, port)
+    } else {
+        let resolved = resolve_seed_addrs_with_policy(&host_header, block_private_and_loopback)?;
+        *resolved
+            .first()
+            .ok_or_else(|| "no resolved socket addresses".to_string())?
+    };
+
+    let mut stream = TcpStream::connect_timeout(&target_sa, timeout)
+        .map_err(|e| format!("connect to {target_sa} failed: {e}"))?;
+    let connected_ip = stream
+        .peer_addr()
+        .map(|sa| canonicalize_ip(sa.ip()))
+        .map_err(|e| format!("failed to read connected peer_addr: {e}"))?;
+    if connected_ip != canonicalize_ip(target_sa.ip())
+        || is_ssrf_blocked_ip_with_policy(connected_ip, block_private_and_loopback)
+    {
+        return Err(format!(
+            "H-09: connected IP {connected_ip} violated pinned target {target_sa} or SSRF policy"
+        ));
     }
-    let mut stream = stream_opt.ok_or(last_err)?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
 
@@ -8080,7 +8659,32 @@ fn http_request_with_headers_and_policy(
     let resp_body = String::from_utf8(body_bytes.to_vec())
         .map_err(|_| "HTTP response body is not valid UTF-8".to_string())?;
 
-    Ok((status_code, resp_body))
+    Ok((status_code, resp_body, connected_ip))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn http_request_with_headers_and_policy(
+    addr: &str,
+    method: &str,
+    target: &str,
+    body: Option<&[u8]>,
+    content_type: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    timeout: Duration,
+    block_private_and_loopback: bool,
+) -> Result<(u16, String), String> {
+    http_request_pinned_ip_with_policy(
+        addr,
+        None,
+        method,
+        target,
+        body,
+        content_type,
+        extra_headers,
+        timeout,
+        block_private_and_loopback,
+    )
+    .map(|(status, body, _)| (status, body))
 }
 
 // ============================================================================
@@ -9537,11 +10141,13 @@ mod tests {
         assert_eq!(st.blocks_from_paginated(1, 500).len(), MAX_BLOCKS_PER_PAGE);
         assert_eq!(st.blocks_from_paginated(101, 50).len(), 10);
 
-        // GossipQueue caps at MAX_GOSSIP_QUEUE and deduplicates CatchUpSync.
+        // H-08: GossipQueue isolates CatchUpSync onto its dedicated `sync_pending` signal
+        // (deduplicated) without occupying `jobs` (`BroadcastBlock` queue)!
         let q = GossipQueue::new();
         q.push(GossipJob::CatchUpSync);
         q.push(GossipJob::CatchUpSync);
-        assert_eq!(q.jobs.lock().unwrap().len(), 1);
+        assert_eq!(q.jobs.lock().unwrap().len(), 0);
+        assert!(*q.sync_pending.lock().unwrap());
     }
 
     fn send_raw_p2p_bytes(addr: SocketAddr, payload: &[u8]) -> (u16, String) {
@@ -10441,13 +11047,22 @@ mod tests {
             "H-33: authenticated /p2p/register refill must succeed: {body_refill}"
         );
 
-        let (st_ann1, _) = http_post_json(
-            &addr_b,
-            "/p2p/announce",
-            r#"{"addr":"198.51.100.77:9001","node_id":77,"height":5}"#,
-        )
-        .unwrap();
-        assert_eq!(st_ann1, 200);
+        // Pre-insert an active peer and confirm unauthenticated /p2p/announce cannot overwrite it,
+        // and that new unverified announces stay strictly out of `peers` (`H-08`, `H-33`).
+        {
+            let st_b = node_b.state();
+            let mut g = st_b.lock().unwrap();
+            g.upsert_peer(PeerInfo {
+                node_id: 77,
+                addr: "198.51.100.77:9001".to_string(),
+                height: 5,
+                pop_score: 0,
+                qber: 0.0,
+                last_seen_secs: now_secs(),
+                healthy: false,
+            })
+            .unwrap();
+        }
         let (st_ann2, _) = http_post_json(
             &addr_b,
             "/p2p/announce",
@@ -10827,6 +11442,13 @@ mod tests {
             let tree_b = OtsMerkleTree::from_seed(&seed_b, seed_b.derive_pub_seed(), 4).unwrap();
             let acct_a = tree_a.address();
             let acct_b = tree_b.address();
+            // H-10: Fund accounts on-chain before enrolling Pure-IT USS shares.
+            {
+                let g = node.state();
+                let mut guard = g.lock().unwrap();
+                guard.address_balances.insert(acct_a, 1_000);
+                guard.address_balances.insert(acct_b, 1_000);
+            }
             let params = UssParams::full_dishonest_majority((verifier_x as usize).max(4)).unwrap();
             for (seed, tree, slot_count) in [
                 (&seed_a, &tree_a, 2u64),
@@ -12235,5 +12857,297 @@ mod tests {
             1,
             "H-05: priority seed/outbound dialback queue must remain completely isolated from DNS flood"
         );
+    }
+
+    #[test]
+    fn test_r12_p2p_node_h08_h09_h10_m03_m04_l01_regressions() {
+        use crate::ots_sig::{OtsMerkleTree, OtsSecretSeed};
+        use crate::safety_finality::{BlockHeader, HashOtsValidatorKey, QuorumCertificate, VotePhase};
+        use crate::uss_it::{UssParams, UssSigningSlot};
+
+        // 1. H-08: Unauthenticated POST /p2p/announce NEVER inserts unreachable tarpit peers into
+        //    active `state.peers` or `peers.json`, and `CatchUpSync` is isolated from `BroadcastBlock`.
+        let dir_r12 = std::env::temp_dir().join(format!(
+            "vrnm_r12_p2p_node_{}_{}",
+            std::process::id(),
+            random_field_elem() as u64
+        ));
+        let _ = fs::remove_dir_all(&dir_r12);
+        let vkeys: Vec<HashOtsValidatorKey> = (0..4u64)
+            .map(|id| HashOtsValidatorKey::from_seed_with_height(id, [0x70 + id as u8; 32], 5))
+            .collect();
+        let pks: Vec<HashOtsPublicKey> = vkeys.iter().map(|k| k.public_key()).collect();
+        let seal_key = BlockSealKey::generate();
+        let node = P2pNode::bind_hardened(
+            P2pNodeConfig {
+                node_id: 10,
+                bind_addr: "127.0.0.1:0".into(),
+                advertise_addr: String::new(),
+                seeds: Vec::new(),
+                gossip_interval_ms: 5_000,
+                cluster_seal_key: Some(seal_key.clone()),
+            },
+            pks.clone(),
+        )
+        .unwrap();
+        node.enable_persistence(dir_r12.clone()).unwrap();
+        node.start_server().unwrap();
+        let addr = node.local_addr().to_string();
+
+        let (st_ann, _) = http_post_json(
+            &addr,
+            "/p2p/announce",
+            r#"{"node_id":55,"addr":"198.51.100.55:9999","healthy":true}"#,
+        )
+        .unwrap();
+        assert_eq!(st_ann, 200);
+        {
+            let g = node.state();
+            let guard = g.lock().unwrap();
+            assert!(
+                !guard.peers.contains_key("198.51.100.55:9999"),
+                "H-08: unverified POST /p2p/announce must NOT enter active self.peers"
+            );
+            guard.try_persist_peers_json().unwrap();
+            let peers_raw = fs::read(dir_r12.join("peers.json")).unwrap();
+            let dec = guard
+                .decode_mac_envelope(b"VRNM_P2P_PEERS_V2", &peers_raw, "peers.json")
+                .unwrap();
+            assert!(
+                !dec.contains("198.51.100.55:9999"),
+                "H-08: unverified peer must NEVER be persisted to peers.json"
+            );
+        }
+
+        // 2. H-09: Multi-IP admission rejects when ANY resolved IP is banned, and
+        //    `record_peer_offense_with_connected_ip` attributes strikes to actual connected IP,
+        //    NOT decoy pinned IP!
+        {
+            let g = node.state();
+            let mut guard = g.lock().unwrap();
+            let decoy_ip: IpAddr = "198.51.100.10".parse().unwrap();
+            let attacker_ip: IpAddr = "203.0.113.66".parse().unwrap();
+            guard
+                .peer_resolved_ips
+                .insert("evil.example:8080".to_string(), decoy_ip);
+            guard.record_peer_offense_with_connected_ip(
+                "evil.example:8080",
+                Some(attacker_ip),
+                BanReason::Equivocation,
+            );
+            assert!(
+                guard
+                    .ban_manager
+                    .is_banned_with_ip("other.example:8080", Some(attacker_ip), now_secs()),
+                "H-09: actual connected attacker IP must be banned"
+            );
+            assert!(
+                !guard
+                    .ban_manager
+                    .is_banned_with_ip("honest.example:8080", Some(decoy_ip), now_secs()),
+                "H-09: innocent decoy record #1 IP must NOT be framed/banned"
+            );
+            // Multi-IP admission containing a banned secondary IP MUST be rejected!
+            let multi_res = guard.register_unverified_announce_candidate(
+                PeerInfo {
+                    node_id: 99,
+                    addr: "multi.example:8080".to_string(),
+                    height: 0,
+                    pop_score: 0,
+                    qber: 0.0,
+                    last_seen_secs: now_secs(),
+                    healthy: false,
+                },
+                &[decoy_ip, attacker_ip],
+            );
+            assert!(
+                multi_res.is_err(),
+                "H-09: DNS peer resolving to any banned IP must be rejected at admission"
+            );
+        }
+
+        // 3. H-10: Zero-balance throwaway account MUST be rejected with HTTP 402 on POST /uss/share!
+        {
+            let verifier_x = node.state().lock().unwrap().uss_verifier_store.verifier_x();
+            let verifier_idx = (verifier_x - 1) as usize;
+            let chain_id = node.state().lock().unwrap().chain_id;
+            let seed = OtsSecretSeed::from_master_seed(&[0xEE; 32]);
+            let tree = OtsMerkleTree::from_seed(&seed, seed.derive_pub_seed(), 4).unwrap();
+            let acct = tree.address();
+            let pk = tree.public_key();
+            let params = UssParams::full_dishonest_majority((verifier_x as usize).max(4)).unwrap();
+            let slot = UssSigningSlot::generate(0, params).unwrap();
+            let share_bytes = slot.derive_verifier_share(verifier_idx).unwrap().to_bytes();
+            let enroll_msg = uss_share_enrollment_message(verifier_x, &share_bytes);
+            let sig = tree
+                .sign_leaf_raw(
+                    &seed,
+                    0,
+                    crate::ots_sig::TxDomain::KeyRotate,
+                    chain_id,
+                    &enroll_msg,
+                )
+                .unwrap();
+            let body = format!(
+                "{{\"account_hex\":\"{}\",\"share_hex\":\"{}\",\"owner_pubkey_hex\":\"{}\",\"owner_sig_hex\":\"{}\"}}",
+                acct.to_hex(),
+                hex_encode(&share_bytes),
+                hex_encode(&pk.to_bytes()),
+                hex_encode(&sig.to_bytes()),
+            );
+            let (st_unfunded, _) = http_post_json(&addr, "/uss/share", &body).unwrap();
+            assert_eq!(
+                st_unfunded, 402,
+                "H-10: zero-balance throwaway account must be rejected from POST /uss/share"
+            );
+            assert_eq!(
+                node.state().lock().unwrap().uss_enrolled_accounts.len(),
+                0,
+                "H-10: unfunded account must not consume global USS enrollment capacity"
+            );
+        }
+
+        // 4. M-03 & M-04: Accept QC block height 1, verify duplicate replay short-circuits
+        //    without mutating disk (M-04), and verify committee reload + restart restore
+        //    `finality_guard.locked_header(1)` (M-03)!
+        let blk1 = {
+            let g = node.state();
+            let mut guard = g.lock().unwrap();
+            let chain_id = guard.chain_id;
+            let net = if chain_id == Network::Mainnet.chain_id() {
+                Network::Mainnet
+            } else {
+                Network::Testnet
+            };
+            let seed_m = OtsSecretSeed::from_master_seed(&[0x5A; 32]);
+            let tree_m = OtsMerkleTree::from_seed(&seed_m, seed_m.derive_pub_seed(), 4).unwrap();
+            let sender_m = tree_m.address();
+            let recip_m = VernamAddress::from_bytes([0x6B; 32]);
+            guard.address_balances.insert(sender_m, 100_000);
+            let fee = crate::tokenomics::DEFAULT_EXPRESS_FEE;
+            let utx = crate::ots_sig::UnsignedTx::express(net, sender_m, recip_m, 1_000, fee, 0, 100);
+            let sig = tree_m
+                .sign_leaf_raw(
+                    &seed_m,
+                    0,
+                    utx.domain,
+                    utx.chain_id,
+                    &utx.canonical_signing_bytes(),
+                )
+                .unwrap();
+            let signed = SignedTx {
+                tx: utx,
+                auth: crate::ots_sig::TxAuthProof::OtsHash {
+                    sender_pubkey: tree_m.public_key(),
+                    sig,
+                },
+            };
+            P2pBlock::seal_with_signed_txs(
+                1,
+                0,
+                &[0u8; 16],
+                1_700_000_001,
+                Vec::new(),
+                vec![hex_encode(&signed.to_bytes())],
+                &seal_key,
+            )
+        };
+        let hdr1 = BlockHeader {
+            shard_id: 0,
+            height: 1,
+            epoch: 0,
+            view: 1,
+            proposer_id: 0,
+            prev_header_hash: [0u8; 32],
+            tx_root: blk1.compute_tx_root(),
+            state_root: [0x11u8; 32],
+            validator_set_root: [0x22u8; 32],
+            nullifier_root: [0u8; 32],
+            total_minted: 100,
+            total_burned: 0,
+            circulating_supply: 100,
+            timestamp_secs: 1_700_000_001,
+        };
+        let msg1 = hdr1.vote_sign_bytes(VotePhase::Commit);
+        let qc1 = QuorumCertificate {
+            height: 1,
+            view: 1,
+            phase: VotePhase::Commit,
+            header_hash: hdr1.header_hash(),
+            signatures: (0..3).map(|i| vkeys[i].sign_message(&msg1)).collect(),
+        };
+        {
+            let g = node.state();
+            let mut guard = g.lock().unwrap();
+            assert!(
+                guard
+                    .certify_and_accept_qc_block(blk1.clone(), hdr1.clone(), qc1.clone())
+                    .unwrap()
+            );
+            // M-04: Duplicate replay returns Ok(false) immediately!
+            assert!(
+                !guard
+                    .certify_and_accept_qc_block(blk1, hdr1.clone(), qc1)
+                    .unwrap()
+            );
+            // M-03: Reloading validator pubkeys MUST preserve locked_header(1)!
+            guard.set_validator_pubkeys(pks.clone()).unwrap();
+            assert!(
+                guard.finality_guard.locked_header(1).is_some(),
+                "M-03: set_validator_pubkeys must restore locked_headers from qc_headers"
+            );
+        }
+        node.stop();
+        drop(node);
+
+        // M-03: Reopen from disk and confirm `locked_header(1)` is restored after restart!
+        {
+            let node2 = P2pNode::bind_hardened(
+                P2pNodeConfig {
+                    node_id: 10,
+                    bind_addr: "127.0.0.1:0".into(),
+                    advertise_addr: String::new(),
+                    seeds: Vec::new(),
+                    gossip_interval_ms: 5_000,
+                    cluster_seal_key: Some(seal_key),
+                },
+                pks,
+            )
+            .unwrap();
+            node2.enable_persistence(dir_r12.clone()).unwrap();
+            assert!(
+                node2
+                    .state()
+                    .lock()
+                    .unwrap()
+                    .finality_guard
+                    .locked_header(1)
+                    .is_some(),
+                "M-03: post-restart load_address_state_bytes must restore locked_headers"
+            );
+            node2.stop();
+        }
+
+        // 5. L-01: Reject world-readable 0644 and symlinked BlockSealKey keyfiles on Unix!
+        #[cfg(unix)]
+        {
+            let kpath = dir_r12.join("test_seal_l01.key");
+            let k = BlockSealKey::generate();
+            write_seal_keyfile_atomic(&kpath, &k).unwrap();
+            fs::set_permissions(&kpath, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(
+                read_seal_keyfile_strict_0600(&kpath).is_err(),
+                "L-01: world-readable 0644 seal.key must be rejected"
+            );
+            fs::set_permissions(&kpath, fs::Permissions::from_mode(0o600)).unwrap();
+            let sym_kpath = dir_r12.join("sym_seal_l01.key");
+            std::os::unix::fs::symlink(&kpath, &sym_kpath).unwrap();
+            assert!(
+                read_seal_keyfile_strict_0600(&sym_kpath).is_err(),
+                "L-01: symlinked seal.key must be rejected via O_NOFOLLOW"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir_r12);
     }
 }

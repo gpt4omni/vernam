@@ -529,18 +529,32 @@ pub fn parse_validator_pubkeys_str(raw: &str) -> Result<Vec<HashOtsPublicKey>, S
     Ok(keys)
 }
 
-/// Load and strictly parse a validator public-key registry file (`<= 1 MiB`, C-13).
+/// Load and strictly parse a validator public-key registry file (`<= 1 MiB`, C-13, L-04).
 pub fn load_validator_pubkeys_file(path: &Path) -> Result<Vec<HashOtsPublicKey>, String> {
-    let meta = std::fs::metadata(path)
+    use std::io::Read as _;
+    let file = std::fs::File::open(path)
+        .map_err(|e| format!("failed to open validator keys file '{}': {e}", path.display()))?;
+    let meta = file
+        .metadata()
         .map_err(|e| format!("failed to stat validator keys file '{}': {e}", path.display()))?;
-    if meta.len() as usize > MAX_OPERATOR_KEY_FILE_BYTES {
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "L-04: validator keys path '{}' must be a regular file",
+            path.display()
+        ));
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_OPERATOR_KEY_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("failed to read validator keys file '{}': {e}", path.display()))?;
+    if buf.len() > MAX_OPERATOR_KEY_FILE_BYTES {
         return Err(format!(
             "validator keys file '{}' exceeds {MAX_OPERATOR_KEY_FILE_BYTES} bytes",
             path.display()
         ));
     }
-    let raw = std::fs::read_to_string(path)
-        .map_err(|e| format!("failed to read validator keys file '{}': {e}", path.display()))?;
+    let raw = String::from_utf8(buf)
+        .map_err(|e| format!("validator keys file '{}' is not valid UTF-8: {e}", path.display()))?;
     parse_validator_pubkeys_str(&raw)
 }
 
@@ -675,18 +689,32 @@ pub fn parse_checkpoints_str(raw: &str) -> Result<Vec<SubjectiveCheckpoint>, Str
     Ok(cps)
 }
 
-/// Load and strictly parse operator-pinned [`SubjectiveCheckpoint`]s from disk (C-13).
+/// Load and strictly parse operator-pinned [`SubjectiveCheckpoint`]s from disk (C-13, L-04).
 pub fn load_checkpoints_file(path: &Path) -> Result<Vec<SubjectiveCheckpoint>, String> {
-    let meta = std::fs::metadata(path)
+    use std::io::Read as _;
+    let file = std::fs::File::open(path)
+        .map_err(|e| format!("failed to open checkpoint file '{}': {e}", path.display()))?;
+    let meta = file
+        .metadata()
         .map_err(|e| format!("failed to stat checkpoint file '{}': {e}", path.display()))?;
-    if meta.len() as usize > MAX_OPERATOR_KEY_FILE_BYTES {
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "L-04: checkpoint path '{}' must be a regular file",
+            path.display()
+        ));
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_OPERATOR_KEY_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("failed to read checkpoint file '{}': {e}", path.display()))?;
+    if buf.len() > MAX_OPERATOR_KEY_FILE_BYTES {
         return Err(format!(
             "checkpoint file '{}' exceeds {MAX_OPERATOR_KEY_FILE_BYTES} bytes",
             path.display()
         ));
     }
-    let raw = std::fs::read_to_string(path)
-        .map_err(|e| format!("failed to read checkpoint file '{}': {e}", path.display()))?;
+    let raw = String::from_utf8(buf)
+        .map_err(|e| format!("checkpoint file '{}' is not valid UTF-8: {e}", path.display()))?;
     parse_checkpoints_str(&raw)
 }
 
@@ -1382,7 +1410,7 @@ impl crate::safety_finality::TxAuthVerifier for KeyedBftSettlementAuth {
     }
 }
 
-/// Pre-mutation rollback checkpoint captured when on-disk persistence is active (`H-15`).
+/// Pre-mutation rollback checkpoint captured when on-disk persistence is active (`H-15`, `M-17`, `H-13`).
 #[cfg(not(feature = "mainnet"))]
 struct TestnetRollbackCheckpoint {
     snapshot: PersistedChainSnapshot,
@@ -1393,6 +1421,7 @@ struct TestnetRollbackCheckpoint {
         BTreeMap<u64, (u64, u128, u128, u64, PopCommitment, PopChallenge, PeerReceiptKey)>,
     epoch_pop_verified_validators: BTreeSet<u64>,
     epoch_pop_payout_targets: BTreeMap<u64, (String, VernamAddress)>,
+    cosigned_pop_sessions: BTreeSet<(u64, u64)>,
     bft_spent_nullifiers: BTreeSet<Digest32>,
     bft_heights: Vec<u64>,
 }
@@ -1434,11 +1463,13 @@ pub struct TestnetState {
     /// Verified validator IDs that have submitted valid bilateral PoP proofs in the active epoch (`H-16`).
     /// Epoch settlement fires strictly once quorum (`(2 * eligible) / 3 + 1`) is reached.
     epoch_pop_verified_validators: BTreeSet<u64>,
-    /// Deferred Bech32m payout destinations recorded for verified PoP validators awaiting epoch quorum (`H-16`).
+    /// Deferred Bech32m payout destinations recorded for verified PoP validators awaiting epoch quorum (`H-16`, `M-17`).
     epoch_pop_payout_targets: BTreeMap<u64, (String, VernamAddress)>,
-    /// Pre-provisioned pairwise counterparty `PeerReceiptKey`s keyed by `(provider_id, counterparty_id)` (`L-05`).
-    /// Required in hardened mode so `/pop/commit` never generates an unshared ephemeral key.
-    registered_peer_receipt_keys: BTreeMap<(u64, u64), PeerReceiptKey>,
+    /// Sessions `(validator_id, epoch)` that have already invoked devnet `/pop/cosign` once (`H-13`).
+    cosigned_pop_sessions: BTreeSet<(u64, u64)>,
+    /// Pre-provisioned single-use pairwise counterparty `PeerReceiptKey` queues keyed by
+    /// `(provider_id, counterparty_id)` (`L-05`, `H-13`). Each key is popped and burned on first use.
+    registered_peer_receipt_keys: BTreeMap<(u64, u64), VecDeque<PeerReceiptKey>>,
     /// Monotonic counter of settled Express transactions.
     pub express_txs: u64,
     /// Monotonic counter of settled Shielded IT-MPC transactions.
@@ -1786,6 +1817,10 @@ impl TestnetState {
         let mut restored_used_submit_digests: BTreeSet<[u8; 32]> = BTreeSet::new();
         let mut restored_seen_fraud_proof_ids: BTreeSet<Digest32> = BTreeSet::new();
         let mut restored_legacy_path_b_nullifiers: BTreeMap<Digest32, u64> = BTreeMap::new();
+        let mut restored_current_epoch_beacon: Option<(u64, u128)> = None;
+        let mut restored_epoch_pop_verified: BTreeSet<u64> = BTreeSet::new();
+        let mut restored_epoch_pop_payouts: BTreeMap<u64, (String, VernamAddress)> = BTreeMap::new();
+        let mut restored_cosigned_pop_sessions: BTreeSet<(u64, u64)> = BTreeSet::new();
         let mut spent_leaf_registry = SpentLeafRegistry::default();
         let mut uss_verifier_store =
             UssVerifierKeyStore::new(1).expect("valid verifier_x = 1 for TestnetState");
@@ -1840,6 +1875,10 @@ impl TestnetState {
             restored_used_submit_digests = aux.used_pop_submit_digests;
             restored_seen_fraud_proof_ids = aux.seen_fraud_proof_ids;
             restored_legacy_path_b_nullifiers = aux.spent_legacy_path_b_nullifiers;
+            restored_current_epoch_beacon = aux.current_epoch_beacon;
+            restored_epoch_pop_verified = aux.epoch_pop_verified_validators;
+            restored_epoch_pop_payouts = aux.epoch_pop_payout_targets;
+            restored_cosigned_pop_sessions = aux.cosigned_pop_sessions;
         }
 
         // H-21 & M-19: Complete WAL delta replay after the latest snapshot (balances, nonces,
@@ -2037,9 +2076,10 @@ impl TestnetState {
             auth_keys: restored_auth_keys,
             pending_pop_commits: BTreeMap::new(),
             faucet_treasury_remaining_vern,
-            current_epoch_beacon: None,
-            epoch_pop_verified_validators: BTreeSet::new(),
-            epoch_pop_payout_targets: BTreeMap::new(),
+            current_epoch_beacon: restored_current_epoch_beacon,
+            epoch_pop_verified_validators: restored_epoch_pop_verified,
+            epoch_pop_payout_targets: restored_epoch_pop_payouts,
+            cosigned_pop_sessions: restored_cosigned_pop_sessions,
             registered_peer_receipt_keys: BTreeMap::new(),
             express_txs,
             shielded_txs,
@@ -2112,12 +2152,18 @@ impl TestnetState {
                 });
             }
         }
-        if let Some(&treasury_nonce) = self.sender_nonces.get(&TREASURY_ACCOUNT_ID)
-            && treasury_nonce > 0
-        {
+        // M-16: Always include TREASURY_ACCOUNT_ID whenever its balance OR nonce is non-zero
+        // so restore_rollback_checkpoint never wipes Treasury to 0 before the first faucet drip.
+        let treasury_bal = self.bft.validators[0].ledger.balance_of(TREASURY_ACCOUNT_ID);
+        let treasury_nonce = self
+            .sender_nonces
+            .get(&TREASURY_ACCOUNT_ID)
+            .copied()
+            .unwrap_or(0);
+        if treasury_bal > 0 || treasury_nonce > 0 {
             express_accounts.push(PersistedExpressAccount {
                 account_id: TREASURY_ACCOUNT_ID,
-                balance: self.bft.validators[0].ledger.balance_of(TREASURY_ACCOUNT_ID),
+                balance: treasury_bal,
                 nonce: treasury_nonce,
             });
         }
@@ -2137,9 +2183,14 @@ impl TestnetState {
             }
         }
 
-        let mut validators = Vec::with_capacity(self.bft.validators.len());
-        for v in &self.bft.validators {
-            if let Some(vault) = self.tokenomics.vault(v.id as u64) {
+        let mut vault_ids: BTreeSet<u64> =
+            self.bft.validators.iter().map(|v| v.id as u64).collect();
+        for vid in self.active_committee_validator_ids() {
+            vault_ids.insert(vid);
+        }
+        let mut validators = Vec::with_capacity(vault_ids.len());
+        for vid in vault_ids {
+            if let Some(vault) = self.tokenomics.vault(vid) {
                 let status_code = match vault.status {
                     ValidatorStatus::Active => 0,
                     ValidatorStatus::Offline => 1,
@@ -2148,7 +2199,7 @@ impl TestnetState {
                     ValidatorStatus::Probation => 4,
                 };
                 validators.push(PersistedValidatorVault {
-                    validator_id: v.id as u64,
+                    validator_id: vid,
                     bond: vault.bond,
                     reward_balance: vault.reward_balance,
                     status_code,
@@ -2199,7 +2250,17 @@ impl TestnetState {
         }
     }
 
-    /// Replace the validator public-key registry with explicit operator-provided keys (`C-13`, `H-30`, `H-31`, `L-06`).
+    /// Return the sorted active committee validator IDs (`M-18`): uses explicit operator keys
+    /// installed via `set_validator_pubkeys` when present, otherwise the local BFT validators.
+    pub fn active_committee_validator_ids(&self) -> Vec<u64> {
+        if self.validator_keys_explicit && !self.validator_auth_registry.ots_keys.is_empty() {
+            self.validator_auth_registry.ots_keys.keys().copied().collect()
+        } else {
+            self.bft.validators.iter().map(|v| v.id as u64).collect()
+        }
+    }
+
+    /// Replace the validator public-key registry with explicit operator-provided keys (`C-13`, `H-30`, `H-31`, `L-06`, `M-18`).
     pub fn set_validator_pubkeys(&mut self, keys: Vec<HashOtsPublicKey>) -> Result<(), String> {
         if keys.is_empty() {
             return Err("validator public key registry must not be empty".to_string());
@@ -2225,6 +2286,24 @@ impl TestnetState {
                 committee_ids.len()
             ));
         }
+        // M-18: Synchronize tokenomics validator vaults for every explicit committee member so
+        // /pop/commit, /pop/submit, /tx/signed, and /fraud/submit never see missing vaults for
+        // committees with N > 4 or non-0..4 validator IDs!
+        let mut newly_registered = Vec::new();
+        for &vid in &committee_ids {
+            if self.tokenomics.vault(vid).is_none() {
+                if let Err(e) = self.tokenomics.register_genesis_validator(vid) {
+                    let req_bond = self.tokenomics.config().required_bond;
+                    if self.tokenomics.register_validator(vid, req_bond).is_err() {
+                        return Err(format!(
+                            "M-18: failed to synchronize tokenomics vault for validator_id {vid}: {e}"
+                        ));
+                    }
+                }
+                newly_registered.push(vid);
+            }
+        }
+        let _ = newly_registered;
         // H-30: Resize FinalityGuard to the actual committee size whenever N >= 4 so BFT quorum
         // (2f + 1) and safety-freeze threshold (>f) match the configured validator set!
         if committee_ids.len() >= 4 {
@@ -2254,9 +2333,9 @@ impl TestnetState {
         Ok(())
     }
 
-    /// Pre-provision a pairwise counterparty `PeerReceiptKey` for `(provider_id, counterparty_id)`
-    /// used in hardened `/pop/commit` sessions so receipts are verified against an operator/peer
-    /// shared key instead of an unshared ephemeral key (`L-05`).
+    /// Pre-provision a single-use pairwise counterparty `PeerReceiptKey` for
+    /// `(provider_id, counterparty_id)` (`L-05`, `H-13`). Each key is popped and burned on first
+    /// `/pop/commit` use so Carter-Wegman `(r, s)` is never reused across epochs.
     pub fn register_pop_peer_receipt_key(
         &mut self,
         provider_id: u64,
@@ -2264,7 +2343,26 @@ impl TestnetState {
         key: PeerReceiptKey,
     ) {
         self.registered_peer_receipt_keys
-            .insert((provider_id, counterparty_id), key);
+            .entry((provider_id, counterparty_id))
+            .or_default()
+            .push_back(key);
+    }
+
+    /// Pre-provision a batch of single-use pairwise `PeerReceiptKey`s for
+    /// `(provider_id, counterparty_id)` (`H-13`).
+    pub fn register_pop_peer_receipt_keys(
+        &mut self,
+        provider_id: u64,
+        counterparty_id: u64,
+        keys: impl IntoIterator<Item = PeerReceiptKey>,
+    ) {
+        let q = self
+            .registered_peer_receipt_keys
+            .entry((provider_id, counterparty_id))
+            .or_default();
+        for k in keys {
+            q.push_back(k);
+        }
     }
 
     /// Enable hardened production decentralization mode on this node state (`H-31`, `L-06`):
@@ -2334,6 +2432,7 @@ impl TestnetState {
             pending_pop_commits: self.pending_pop_commits.clone(),
             epoch_pop_verified_validators: self.epoch_pop_verified_validators.clone(),
             epoch_pop_payout_targets: self.epoch_pop_payout_targets.clone(),
+            cosigned_pop_sessions: self.cosigned_pop_sessions.clone(),
             bft_spent_nullifiers: self.bft_spent_nullifiers.clone(),
             bft_heights,
         })
@@ -2446,25 +2545,29 @@ impl TestnetState {
         self.pending_pop_commits = cp.pending_pop_commits;
         self.epoch_pop_verified_validators = cp.epoch_pop_verified_validators;
         self.epoch_pop_payout_targets = cp.epoch_pop_payout_targets;
+        self.cosigned_pop_sessions = cp.cosigned_pop_sessions;
         self.bft_spent_nullifiers = cp.bft_spent_nullifiers;
     }
 
     /// Persist the current node state crash-atomically across `chain.snap`, `aux_state.bin`,
-    /// and Ring 2 `DurableKernel` (`H-21`, `M-19`, `H-27`, `CRIT-01`, `H-15`):
-    /// 1. Preflight `DurableKernel` supply/freeze/epoch invariants BEFORE writing anything to disk.
+    /// and Ring 2 `DurableKernel` (`H-21`, `M-19`, `H-27`, `CRIT-01`, `H-15`, `H-12`):
+    /// 1. Preflight ALL `DurableKernel` invariants (supply, freeze, boot-sync, epoch, bridge leaf
+    ///    capacity) BEFORE writing anything to disk.
     /// 2. Stage MAC-authenticated `aux_state.staged` bound to `next_epoch` + `chain.snap` hash.
-    /// 3. Atomically write + rename + HWM-commit `chain.snap` and promote `aux_state.bin`.
-    /// 4. Commit Ring 2 `DurableKernel` wave LAST so a storage failure NEVER advances Ring 0
-    ///    ahead of `chain.snap` (`H-15`).
+    /// 3. Commit Ring 2 `DurableKernel` wave BEFORE overwriting live `chain.snap` / `aux_state.bin`
+    ///    so a `DurableKernel` failure NEVER leaves `chain.snap` / `aux_state.bin` diverged from
+    ///    rolled-back RAM (`H-12`).
+    /// 4. Atomically write + rename + HWM-commit `chain.snap` and promote `aux_state.bin`.
     pub fn try_persist_snapshot(&mut self) -> Result<(), String> {
         if self.store.is_none() {
             return Ok(());
         }
         let circulating_supply = self.tokenomics.liquid_supply();
         let current_epoch = self.tokenomics.current_epoch();
-        // H-15: Preflight Ring 2 DurableKernel invariants BEFORE touching snapshot/aux files!
+        // H-12 & H-15: Preflight Ring 2 DurableKernel invariants (including signer capacity)
+        // BEFORE touching snapshot/aux files!
         if let Some(ref dk) = self.durable_kernel
-            && let Err(e) = dk.check_supply_and_freeze_at_epoch(circulating_supply, current_epoch)
+            && let Err(e) = dk.preflight_block_checkpoint_at_epoch(circulating_supply, current_epoch)
         {
             let msg = format!("DurableKernel preflight failed: {e}");
             self.last_persist_error = Some(msg.clone());
@@ -2493,6 +2596,16 @@ impl TestnetState {
             self.last_persist_error = Some(msg.clone());
             return Err(msg);
         }
+        // H-12: Commit Ring 2 DurableKernel BEFORE overwriting live `chain.snap` / `aux_state.bin`.
+        // If DurableKernel fails for any reason, live `chain.snap` and `aux_state.bin` remain
+        // completely untouched so caller RAM rollback stays 100% consistent with disk!
+        if let Some(ref mut dk) = self.durable_kernel
+            && let Err(e) = dk.commit_block_checkpoint_at_epoch(0, current_epoch, circulating_supply)
+        {
+            let msg = format!("DurableKernel commit_wave failed: {e}");
+            self.last_persist_error = Some(msg.clone());
+            return Err(msg);
+        }
         let save_snap_res = self
             .store
             .as_mut()
@@ -2507,14 +2620,6 @@ impl TestnetState {
             && let Err(e) = store.save_aux_blob("aux_state.bin", &aux_bytes)
         {
             let msg = format!("save_aux_blob failed: {e}");
-            self.last_persist_error = Some(msg.clone());
-            return Err(msg);
-        }
-        // H-15: Commit DurableKernel LAST after chain.snap + aux_state.bin are safely durable.
-        if let Some(ref mut dk) = self.durable_kernel
-            && let Err(e) = dk.commit_block_checkpoint_at_epoch(0, current_epoch, circulating_supply)
-        {
-            let msg = format!("DurableKernel commit_wave failed: {e}");
             self.last_persist_error = Some(msg.clone());
             return Err(msg);
         }
@@ -2559,7 +2664,7 @@ impl TestnetState {
                     + self.seen_fraud_proof_ids.len())
                     * 32,
         );
-        out.extend_from_slice(b"VTNAUX07");
+        out.extend_from_slice(b"VTNAUX08");
         out.extend_from_slice(&bound_snapshot_epoch.to_le_bytes());
         out.extend_from_slice(&bound_blocks_finalized.to_le_bytes());
         out.extend_from_slice(&bound_snapshot_commitment);
@@ -2621,12 +2726,39 @@ impl TestnetState {
         out.extend_from_slice(&spent_leaf_reg_bytes);
         out.extend_from_slice(&(uss_store_bytes.len() as u32).to_le_bytes());
         out.extend_from_slice(&uss_store_bytes);
-        // L-06: Persist disjoint legacy Path B nullifiers inside VTNAUX07 so replays cannot
+        // L-06: Persist disjoint legacy Path B nullifiers inside VTNAUX07+ so replays cannot
         // succeed across restarts!
         out.extend_from_slice(&(self.spent_legacy_path_b_nullifiers.len() as u32).to_le_bytes());
         for (nullifier, &height) in &self.spent_legacy_path_b_nullifiers {
             out.extend_from_slice(nullifier);
             out.extend_from_slice(&height.to_le_bytes());
+        }
+        // M-17 & H-13: Persist active in-epoch PoP beacon, verified validators, deferred
+        // Bech32m payout targets, and one-time /pop/cosign session marks in VTNAUX08!
+        match self.current_epoch_beacon {
+            Some((ep, gamma)) => {
+                out.push(1);
+                out.extend_from_slice(&ep.to_le_bytes());
+                out.extend_from_slice(&gamma.to_le_bytes());
+            }
+            None => out.push(0),
+        }
+        out.extend_from_slice(&(self.epoch_pop_verified_validators.len() as u32).to_le_bytes());
+        for &vid in &self.epoch_pop_verified_validators {
+            out.extend_from_slice(&vid.to_le_bytes());
+        }
+        out.extend_from_slice(&(self.epoch_pop_payout_targets.len() as u32).to_le_bytes());
+        for (&vid, (addr_str, addr)) in &self.epoch_pop_payout_targets {
+            let s_bytes = addr_str.as_bytes();
+            out.extend_from_slice(&vid.to_le_bytes());
+            out.extend_from_slice(&(s_bytes.len() as u32).to_le_bytes());
+            out.extend_from_slice(s_bytes);
+            out.extend_from_slice(addr.as_bytes());
+        }
+        out.extend_from_slice(&(self.cosigned_pop_sessions.len() as u32).to_le_bytes());
+        for &(vid, ep) in &self.cosigned_pop_sessions {
+            out.extend_from_slice(&vid.to_le_bytes());
+            out.extend_from_slice(&ep.to_le_bytes());
         }
         out
     }
@@ -2839,6 +2971,27 @@ impl TestnetState {
         auth_pad_id: u64,
         auth_tag: &[u8; 16],
     ) -> Result<ExpressTxReceipt, AuthenticatedOpError> {
+        self.express_transfer_authenticated_with_path_b_nullifier(
+            sender,
+            recipient,
+            amount,
+            auth_pad_id,
+            auth_tag,
+            None,
+        )
+    }
+
+    /// Authenticate `sender` via CW-MAC and atomically settle + persist both the Express transfer
+    /// and an optional Path B replay nullifier in a SINGLE `try_persist_snapshot` call (`H-12`).
+    fn express_transfer_authenticated_with_path_b_nullifier(
+        &mut self,
+        sender: u32,
+        recipient: u32,
+        amount: u64,
+        auth_pad_id: u64,
+        auth_tag: &[u8; 16],
+        path_b_nullifier: Option<Digest32>,
+    ) -> Result<ExpressTxReceipt, AuthenticatedOpError> {
         self.auth_keys
             .verify_and_consume(
                 AUTH_DOMAIN_EXPRESS,
@@ -2850,7 +3003,7 @@ impl TestnetState {
                 auth_tag,
             )
             .map_err(AuthenticatedOpError::Unauthorized)?;
-        match self.express_transfer(sender, recipient, amount) {
+        match self.express_transfer_inner(sender, recipient, amount, path_b_nullifier) {
             Ok(rcpt) => Ok(rcpt),
             Err(e) => {
                 // MED-01: Durably persist the burned `auth_pad_id` even when transfer fails so a
@@ -2949,6 +3102,16 @@ impl TestnetState {
         recipient: u32,
         amount: u64,
     ) -> Result<ExpressTxReceipt, String> {
+        self.express_transfer_inner(sender, recipient, amount, None)
+    }
+
+    fn express_transfer_inner(
+        &mut self,
+        sender: u32,
+        recipient: u32,
+        amount: u64,
+        path_b_nullifier: Option<Digest32>,
+    ) -> Result<ExpressTxReceipt, String> {
         if self.is_safety_or_kernel_frozen() {
             return Err("EMERGENCY SAFETY FREEZE active: refusing Express transfer".to_string());
         }
@@ -3045,6 +3208,10 @@ impl TestnetState {
         let new_recip_bal = self.bft.validators[0].ledger.balance_of(recipient);
         let block_tag_hex = hex_encode(&cert.block_tag);
 
+        if let Some(nullifier) = path_b_nullifier {
+            self.spent_legacy_path_b_nullifiers
+                .insert(nullifier, self.blocks_finalized);
+        }
         self.push_event(format!(
             "EXPRESS BFT Block #{}: #{sender} -> #{recipient} ({amount} VRNM) | burned {} vern",
             self.blocks_finalized, fee.burn_share
@@ -3338,6 +3505,15 @@ impl TestnetState {
             pss_refreshes_completed: 1,
         });
         let settlement = self.tokenomics.settle_epoch();
+        // H-14: Clear stale in-epoch PoP beacon/quorum/payout/cosign state on epoch settlement
+        // so prior-epoch PoP votes never leak into the next epoch!
+        self.current_epoch_beacon = None;
+        self.epoch_pop_verified_validators.clear();
+        self.epoch_pop_payout_targets.clear();
+        self.pending_pop_commits
+            .retain(|_, (ep, _, _, _, _, _, _)| *ep > settlement.epoch);
+        self.cosigned_pop_sessions
+            .retain(|&(_, ep)| ep > settlement.epoch);
 
         self.push_event(format!(
             "EPOCH REFRESH: PSS -> Epoch #{new_pss_epoch} | PoP Epoch #{} settled (subsidy {} vern) | BB84 QBER={:.4}%",
@@ -4500,6 +4676,10 @@ struct DecodedTestnetAuxState {
     spent_leaf_registry_bytes: Option<Vec<u8>>,
     uss_verifier_store_bytes: Option<Vec<u8>>,
     spent_legacy_path_b_nullifiers: BTreeMap<Digest32, u64>,
+    current_epoch_beacon: Option<(u64, u128)>,
+    epoch_pop_verified_validators: BTreeSet<u64>,
+    epoch_pop_payout_targets: BTreeMap<u64, (String, VernamAddress)>,
+    cosigned_pop_sessions: BTreeSet<(u64, u64)>,
 }
 
 #[cfg(not(feature = "mainnet"))]
@@ -4507,19 +4687,21 @@ fn decode_testnet_aux_state(bytes: &[u8]) -> Result<DecodedTestnetAuxState, Stri
     if bytes.len() < 8 + 8 + 8 + 32 {
         return Err("invalid aux_state.bin length".to_string());
     }
-    // M-19, M-23, CRIT-03, L-06: Strict fail-closed sequence-bound VTNAUX07/06/05/04 format only.
-    let (has_seen_fraud_ids, has_v2_auth_stores, has_path_b_nullifiers) = match &bytes[0..8] {
-        b"VTNAUX07" => (true, true, true),
-        b"VTNAUX06" => (true, true, false),
-        b"VTNAUX05" => (true, false, false),
-        b"VTNAUX04" => (false, false, false),
-        _ => {
-            return Err(
-                "invalid aux_state.bin magic (expected sequence-bound VTNAUX07/VTNAUX06/VTNAUX05)"
-                    .to_string(),
-            );
-        }
-    };
+    // M-19, M-23, CRIT-03, L-06, M-17: Strict fail-closed sequence-bound VTNAUX08..04 format only.
+    let (has_seen_fraud_ids, has_v2_auth_stores, has_path_b_nullifiers, has_epoch_pop_state) =
+        match &bytes[0..8] {
+            b"VTNAUX08" => (true, true, true, true),
+            b"VTNAUX07" => (true, true, true, false),
+            b"VTNAUX06" => (true, true, false, false),
+            b"VTNAUX05" => (true, false, false, false),
+            b"VTNAUX04" => (false, false, false, false),
+            _ => {
+                return Err(
+                    "invalid aux_state.bin magic (expected sequence-bound VTNAUX08/VTNAUX07/VTNAUX06/VTNAUX05)"
+                        .to_string(),
+                );
+            }
+        };
     let mut off = 8usize;
     let read_u32 = |o: &mut usize| -> Result<u32, String> {
         if *o + 4 > bytes.len() {
@@ -4684,6 +4866,55 @@ fn decode_testnet_aux_state(bytes: &[u8]) -> Result<DecodedTestnetAuxState, Stri
         }
     }
 
+    let mut current_epoch_beacon = None;
+    let mut epoch_pop_verified_validators = BTreeSet::new();
+    let mut epoch_pop_payout_targets = BTreeMap::new();
+    let mut cosigned_pop_sessions = BTreeSet::new();
+    if has_epoch_pop_state {
+        let has_beacon = read_slice(&mut off, 1)?[0];
+        if has_beacon == 1 {
+            let b_ep = read_u64(&mut off)?;
+            let mut gamma_bytes = [0u8; 16];
+            gamma_bytes.copy_from_slice(read_slice(&mut off, 16)?);
+            current_epoch_beacon = Some((b_ep, u128::from_le_bytes(gamma_bytes)));
+        } else if has_beacon != 0 {
+            return Err("invalid current_epoch_beacon tag in aux_state.bin".to_string());
+        }
+        let ver_cnt = read_u32(&mut off)? as usize;
+        if ver_cnt > 16_384 {
+            return Err("aux_state.bin epoch_pop_verified_validators exceeds cap".to_string());
+        }
+        for _ in 0..ver_cnt {
+            epoch_pop_verified_validators.insert(read_u64(&mut off)?);
+        }
+        let pay_cnt = read_u32(&mut off)? as usize;
+        if pay_cnt > 16_384 {
+            return Err("aux_state.bin epoch_pop_payout_targets exceeds cap".to_string());
+        }
+        for _ in 0..pay_cnt {
+            let vid = read_u64(&mut off)?;
+            let s_len = read_u32(&mut off)? as usize;
+            if s_len > 256 {
+                return Err("aux_state.bin payout address string exceeds cap".to_string());
+            }
+            let s_raw = read_slice(&mut off, s_len)?;
+            let addr_str = String::from_utf8(s_raw.to_vec())
+                .map_err(|_| "invalid UTF-8 payout address in aux_state.bin".to_string())?;
+            let mut ab = [0u8; 32];
+            ab.copy_from_slice(read_slice(&mut off, 32)?);
+            epoch_pop_payout_targets.insert(vid, (addr_str, VernamAddress::from_bytes(ab)));
+        }
+        let cosign_cnt = read_u32(&mut off)? as usize;
+        if cosign_cnt > 16_384 {
+            return Err("aux_state.bin cosigned_pop_sessions exceeds cap".to_string());
+        }
+        for _ in 0..cosign_cnt {
+            let vid = read_u64(&mut off)?;
+            let ep = read_u64(&mut off)?;
+            cosigned_pop_sessions.insert((vid, ep));
+        }
+    }
+
     if off != bytes.len() {
         return Err("trailing bytes in aux_state.bin".to_string());
     }
@@ -4708,6 +4939,10 @@ fn decode_testnet_aux_state(bytes: &[u8]) -> Result<DecodedTestnetAuxState, Stri
         spent_leaf_registry_bytes,
         uss_verifier_store_bytes,
         spent_legacy_path_b_nullifiers,
+        current_epoch_beacon,
+        epoch_pop_verified_validators,
+        epoch_pop_payout_targets,
+        cosigned_pop_sessions,
     })
 }
 
@@ -6191,6 +6426,14 @@ impl TestnetServer {
                             "chain halted under Emergency Safety Freeze; /pop/commit suspended",
                         );
                     }
+                    let vals = guard.active_committee_validator_ids();
+                    if !vals.contains(&validator_id) {
+                        return HttpResponse::err_json(
+                            400,
+                            "Bad Request",
+                            "M-18: validator_id is not in active committee",
+                        );
+                    }
                     let Some(vault) = guard.tokenomics.vault(validator_id) else {
                         return HttpResponse::err_json(
                             400,
@@ -6198,11 +6441,12 @@ impl TestnetServer {
                             "unknown validator_id",
                         );
                     };
-                    if vault.status == ValidatorStatus::Ejected {
+                    // H-14: Require full consensus eligibility (reject Jailed, Offline, Probation, Ejected).
+                    if !vault.is_eligible_for_consensus() {
                         return HttpResponse::err_json(
-                            400,
-                            "Bad Request",
-                            "validator is permanently ejected",
+                            403,
+                            "Forbidden",
+                            "H-14: validator is not eligible for consensus (jailed, offline, probation, or ejected)",
                         );
                     }
                     let ep = guard.tokenomics.current_epoch();
@@ -6265,7 +6509,6 @@ impl TestnetServer {
                     let cached = guard
                         .current_epoch_beacon
                         .and_then(|(b_ep, g)| if b_ep == ep { Some(g) } else { None });
-                    let vals: Vec<u64> = guard.bft.validators.iter().map(|v| v.id as u64).collect();
                     (ep, cached, vals, commit_msg)
                 };
 
@@ -6347,42 +6590,50 @@ impl TestnetServer {
                     );
                 };
 
-                // L-05: In hardened mode, require a pre-provisioned pairwise `PeerReceiptKey`
-                // for `(validator_id, expected_counterparty)` BEFORE burning `commit_msg`, rather
-                // than silently generating an unshared random key that no peer could ever sign!
-                let peer_key = if guard.hardened_mode {
-                    let Some(k) = guard
+                // L-05 & H-13: In hardened mode, require an UNUSED one-time pairwise
+                // `PeerReceiptKey` from the queue for `(validator_id, expected_counterparty)`
+                // BEFORE burning `commit_msg`. Never reuse Carter-Wegman (r, s) across epochs!
+                if guard.hardened_mode {
+                    let has_unused = guard
                         .registered_peer_receipt_keys
                         .get(&(validator_id, expected_counterparty))
-                        .cloned()
-                    else {
+                        .is_some_and(|q| !q.is_empty());
+                    if !has_unused {
                         return HttpResponse::err_json(
                             503,
                             "Service Unavailable",
                             &format!(
-                                "L-05: no pre-provisioned PeerReceiptKey registered for pair ({validator_id}, {expected_counterparty}) in hardened mode"
+                                "H-13: no unused one-time PeerReceiptKey available for pair ({validator_id}, {expected_counterparty}) in hardened mode"
                             ),
                         );
-                    };
-                    k
-                } else {
-                    guard
-                        .registered_peer_receipt_keys
-                        .get(&(validator_id, expected_counterparty))
-                        .cloned()
-                        .unwrap_or_else(PeerReceiptKey::generate)
-                };
+                    }
+                }
 
                 let rollback_cp = guard.capture_rollback_checkpoint();
                 guard.used_pop_commit_digests.insert(commit_msg);
-                // MED-01, HIGH-09 & H-15: Durably persist used_pop_commit_digests BEFORE returning,
-                // rolling back on persistence failure!
+                // MED-01, HIGH-09 & H-15: Durably persist used_pop_commit_digests & beacon
+                // BEFORE returning, rolling back on persistence failure!
                 if let Err(e) = guard.try_persist_snapshot() {
                     if let Some(cp) = rollback_cp {
                         guard.restore_rollback_checkpoint(cp);
                     }
                     return HttpResponse::err_json(500, "Internal Server Error", &e);
                 }
+
+                // H-13: Consume (pop & burn) the single-use key AFTER durable persistence succeeds!
+                let peer_key = if guard.hardened_mode {
+                    guard
+                        .registered_peer_receipt_keys
+                        .get_mut(&(validator_id, expected_counterparty))
+                        .and_then(|q| q.pop_front())
+                        .expect("verified non-empty above under mutex")
+                } else {
+                    guard
+                        .registered_peer_receipt_keys
+                        .get_mut(&(validator_id, expected_counterparty))
+                        .and_then(|q| q.pop_front())
+                        .unwrap_or_else(PeerReceiptKey::generate)
+                };
 
                 let commitment = PopCommitment {
                     validator_id,
@@ -6565,7 +6816,7 @@ impl TestnetServer {
                     delivered_triples.push(BeaverTriple { a, b, c });
                 }
 
-                let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
                 if guard.hardened_mode {
                     return HttpResponse::err_json(
                         403,
@@ -6578,6 +6829,15 @@ impl TestnetServer {
                         503,
                         "Service Unavailable",
                         "L-05: chain halted under Emergency Safety Freeze; /pop/cosign suspended",
+                    );
+                }
+                // H-13: Enforce strict at-most-once /pop/cosign per (validator_id, epoch) so a
+                // caller can NEVER query the one-time Carter-Wegman key twice to recover (r, s)!
+                if guard.cosigned_pop_sessions.contains(&(validator_id, epoch)) {
+                    return HttpResponse::err_json(
+                        409,
+                        "Conflict",
+                        "H-13: /pop/cosign already consumed for (validator_id, epoch); one-time PeerReceiptKey cannot be reused",
                     );
                 }
                 let Some((
@@ -6596,7 +6856,9 @@ impl TestnetServer {
                         "no pending PoP commitment session for validator_id",
                     );
                 };
-                if *session_epoch != epoch {
+                let session_epoch = *session_epoch;
+                let expected_counterparty = *expected_counterparty;
+                if session_epoch != epoch {
                     return HttpResponse::err_json(400, "Bad Request", "epoch mismatch");
                 }
                 if delivered_pages.len() != commitment.pad_pages_mined {
@@ -6644,17 +6906,31 @@ impl TestnetServer {
                     decoy_yield_ratio: f64::from_bits(decoy_ratio_bits),
                     single_photon_yield_lower_bound: f64::from_bits(y1_bits),
                 };
-                // M-6: Always use `issue_from_peer_batch_with_policy` so every Beaver triple's
-                // algebraic relation (a * b == c mod P), uniqueness, caps, and QKD telemetry are verified!
-                let rcpt = match BilateralDeliveryReceipt::issue_from_peer_batch_with_policy(
+                // C-02 & M-6: Reject mirror-back of counterparty's own pending commitment digests
+                // AND verify every Beaver triple's algebraic relation, uniqueness, caps, and QKD!
+                let (own_page_digests, own_triple_digests): (BTreeSet<[u8; 32]>, BTreeSet<[u8; 32]>) =
+                    guard
+                        .pending_pop_commits
+                        .get(&expected_counterparty)
+                        .filter(|(cp_ep, _, _, _, _, _, _)| *cp_ep == epoch)
+                        .map(|(_, _, _, _, cp_c, _, _)| {
+                            (
+                                cp_c.page_digests.iter().copied().collect(),
+                                cp_c.beaver_triple_digests.iter().copied().collect(),
+                            )
+                        })
+                        .unwrap_or_default();
+                let rcpt = match BilateralDeliveryReceipt::issue_from_peer_batch_with_policy_excluding_own(
                     validator_id,
-                    *expected_counterparty,
+                    expected_counterparty,
                     epoch,
                     &delivered_pages,
                     &delivered_triples,
                     observed_qkd,
                     peer_key,
                     &PopAuditPolicy::default(),
+                    Some(&own_page_digests),
+                    Some(&own_triple_digests),
                 ) {
                     Ok(r) => r,
                     Err(e) => {
@@ -6665,6 +6941,14 @@ impl TestnetServer {
                         );
                     }
                 };
+                let rollback_cp = guard.capture_rollback_checkpoint();
+                guard.cosigned_pop_sessions.insert((validator_id, epoch));
+                if let Err(e) = guard.try_persist_snapshot() {
+                    if let Some(cp) = rollback_cp {
+                        guard.restore_rollback_checkpoint(cp);
+                    }
+                    return HttpResponse::err_json(500, "Internal Server Error", &e);
+                }
                 HttpResponse::ok_json(format!(
                     "{{\"status\":\"cosigned\",\"validator_id\":{},\"counterparty_id\":{},\"epoch\":{},\"pages_commitment_root\":\"{}\",\"beaver_commitment_root\":\"{}\",\"counterparty_mac\":\"{}\"}}",
                     validator_id,
@@ -6992,8 +7276,29 @@ impl TestnetServer {
                     );
                 }
 
-                let active_validators: Vec<u64> =
-                    guard.bft.validators.iter().map(|v| v.id as u64).collect();
+                // H-14 & M-18: Re-verify active committee membership and consensus eligibility
+                // right before evaluating or recording PoP submission (a validator may have been
+                // jailed/ejected after /pop/commit!).
+                let active_validators = guard.active_committee_validator_ids();
+                if !active_validators.contains(&validator_id) {
+                    return HttpResponse::err_json(
+                        400,
+                        "Bad Request",
+                        "M-18: validator_id is not in active committee",
+                    );
+                }
+                if !guard
+                    .tokenomics
+                    .vault(validator_id)
+                    .is_some_and(|v| v.is_eligible_for_consensus())
+                {
+                    return HttpResponse::err_json(
+                        403,
+                        "Forbidden",
+                        "H-14: validator is not eligible for consensus; /pop/submit rejected",
+                    );
+                }
+
                 let schedule = match BeaconPairingSchedule::derive(
                     session_epoch,
                     &active_validators,
@@ -7184,26 +7489,31 @@ impl TestnetServer {
                                 .insert(receipt.validator_id, (payout_str, payout_addr));
                         }
 
-                        // H-16: Require BFT validator quorum (`(2 * eligible) / 3 + 1` for
-                        // `eligible >= 4`, else `eligible.max(1)`) BEFORE settling the epoch,
-                        // minting subsidies, advancing the epoch clock, or wiping pending peers!
-                        let eligible_validators = guard
-                            .bft
-                            .validators
+                        // H-14, H-16 & M-18: Require BFT validator quorum over the ACTIVE committee's
+                        // consensus-eligible validators, and filter `verified_count` strictly to
+                        // active currently-eligible validators so jailed/offline/probation validators
+                        // can NEVER force epoch settlement!
+                        let eligible_set: BTreeSet<u64> = active_validators
                             .iter()
-                            .filter(|v| {
+                            .copied()
+                            .filter(|&vid| {
                                 guard
                                     .tokenomics
-                                    .vault(v.id as u64)
+                                    .vault(vid)
                                     .is_some_and(|vlt| vlt.is_eligible_for_consensus())
                             })
-                            .count();
+                            .collect();
+                        let eligible_validators = eligible_set.len();
                         let required_quorum = if eligible_validators >= 4 {
                             (2 * eligible_validators) / 3 + 1
                         } else {
                             eligible_validators.max(1)
                         };
-                        let verified_count = guard.epoch_pop_verified_validators.len();
+                        let verified_count = guard
+                            .epoch_pop_verified_validators
+                            .iter()
+                            .filter(|vid| eligible_set.contains(vid))
+                            .count();
 
                         if verified_count < required_quorum {
                             let tracked_pads = guard.pop_replay_registry.tracked_pad_fingerprints();
@@ -7262,6 +7572,9 @@ impl TestnetServer {
                         guard
                             .pending_pop_commits
                             .retain(|_, (ep, _, _, _, _, _, _)| *ep > settlement.epoch);
+                        guard
+                            .cosigned_pop_sessions
+                            .retain(|&(_, ep)| ep > settlement.epoch);
 
                         // Update LWMA-1 network difficulty on every settled PoP epoch (H-28).
                         let now_ts = now_unix_secs();
@@ -8021,17 +8334,17 @@ impl TestnetServer {
                                     "slashed validator signature rejected in bft_qc_hex",
                                 );
                             }
-                            // M-13: Also reject any validator jailed/ejected/ineligible in TokenomicsEngine!
-                            if guard
+                            // M-13 & M-18: Fail closed if validator has no vault OR is jailed/ejected/ineligible!
+                            if !guard
                                 .tokenomics
                                 .vault(sig.validator_id)
-                                .is_some_and(|v| !v.is_eligible_for_consensus())
+                                .is_some_and(|v| v.is_eligible_for_consensus())
                             {
                                 return HttpResponse::err_json(
                                     403,
                                     "Forbidden",
                                     &format!(
-                                        "M-13: jailed or consensus-ineligible validator {} signature rejected in bft_qc_hex",
+                                        "M-13/M-18: missing vault or consensus-ineligible validator {} signature rejected in bft_qc_hex",
                                         sig.validator_id
                                     ),
                                 );
@@ -8397,34 +8710,26 @@ impl TestnetServer {
                         "replay detected: transaction nullifier already spent",
                     );
                 }
-                let rollback_cp = guard.capture_rollback_checkpoint();
-                match guard.express_transfer_authenticated(
+                // H-12: Record `path_b_nullifier` and persist in ONE atomic `try_persist_snapshot`
+                // inside `express_transfer_authenticated_with_path_b_nullifier` so a second persist
+                // failure can never leave a committed transfer on disk without its replay nullifier!
+                match guard.express_transfer_authenticated_with_path_b_nullifier(
                     sender,
                     recipient,
                     amount,
                     auth_pad_id,
                     &auth_tag,
+                    Some(path_b_nullifier),
                 ) {
-                    Ok(rcpt) => {
-                        guard
-                            .spent_legacy_path_b_nullifiers
-                            .insert(path_b_nullifier, rcpt.block_height);
-                        if let Err(e) = guard.try_persist_snapshot() {
-                            if let Some(cp) = rollback_cp {
-                                guard.restore_rollback_checkpoint(cp);
-                            }
-                            return HttpResponse::err_json(500, "Internal Server Error", &e);
-                        }
-                        HttpResponse::ok_json(format!(
-                            "{{\"status\":\"finalized\",\"mode\":\"signed_self_verifying\",\"block_height\":{},\"sender\":{},\"recipient\":{},\"amount\":{},\"sender_balance\":{},\"recipient_balance\":{}}}",
-                            rcpt.block_height,
-                            rcpt.sender,
-                            rcpt.recipient,
-                            rcpt.amount,
-                            rcpt.sender_balance,
-                            rcpt.recipient_balance,
-                        ))
-                    }
+                    Ok(rcpt) => HttpResponse::ok_json(format!(
+                        "{{\"status\":\"finalized\",\"mode\":\"signed_self_verifying\",\"block_height\":{},\"sender\":{},\"recipient\":{},\"amount\":{},\"sender_balance\":{},\"recipient_balance\":{}}}",
+                        rcpt.block_height,
+                        rcpt.sender,
+                        rcpt.recipient,
+                        rcpt.amount,
+                        rcpt.sender_balance,
+                        rcpt.recipient_balance,
+                    )),
                     Err(AuthenticatedOpError::Unauthorized(e)) => {
                         HttpResponse::err_json(401, "Unauthorized", &e)
                     }
@@ -13310,6 +13615,296 @@ mod tests {
                 "L-06: VTNAUX07 must persist spent_legacy_path_b_nullifiers across restart"
             );
             let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn test_r12_testnet_server_c01_h12_h13_h14_m16_m17_m18_l04_regressions() {
+        // 1. L-04: Single-FD loader rejects directories and oversized (> 1 MiB) files.
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "vernam_r12_l04_{}_{}",
+                std::process::id(),
+                random_field_elem() as u64
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            assert!(
+                load_validator_pubkeys_file(&dir).is_err(),
+                "L-04: directory must be rejected by load_validator_pubkeys_file"
+            );
+            assert!(
+                load_checkpoints_file(&dir).is_err(),
+                "L-04: directory must be rejected by load_checkpoints_file"
+            );
+            let big = dir.join("oversized.txt");
+            std::fs::write(&big, vec![b'a'; MAX_OPERATOR_KEY_FILE_BYTES + 8]).unwrap();
+            assert!(
+                load_validator_pubkeys_file(&big).is_err(),
+                "L-04: oversized validator keys file must be rejected"
+            );
+            assert!(
+                load_checkpoints_file(&big).is_err(),
+                "L-04: oversized checkpoints file must be rejected"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // 2. M-16: Rollback BEFORE first Express faucet drip MUST preserve TREASURY_ACCOUNT_ID!
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "vernam_r12_m16_{}_{}",
+                std::process::id(),
+                random_field_elem() as u64
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let cfg = TestnetConfig {
+                bind_addr: "127.0.0.1:0".to_string(),
+                num_buckets: 2,
+                max_accounts: 32,
+                data_dir: Some(dir.clone()),
+            };
+            let mut st = TestnetState::new(cfg).unwrap();
+            assert!(st.bft.validators[0].ledger.balance_of(TREASURY_ACCOUNT_ID) > 0);
+            let cp = st.capture_rollback_checkpoint().expect("disk checkpoint");
+            st.restore_rollback_checkpoint(cp);
+            assert_eq!(
+                st.bft.validators[0].ledger.balance_of(TREASURY_ACCOUNT_ID),
+                TREASURY_INITIAL_BALANCE,
+                "M-16: rollback before first faucet drip must preserve TREASURY_ACCOUNT_ID balance"
+            );
+            assert!(
+                st.faucet(1, 500, 0).is_ok(),
+                "M-16: faucet after pre-drip rollback must succeed"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // 3. C-01 & H-12: >34 persisted mutations succeed cleanly across bridge generation rotation,
+        //    AND frozen DurableKernel leaves chain.snap/aux_state.bin untouched on failed persist.
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "vernam_r12_c01_h12_{}_{}",
+                std::process::id(),
+                random_field_elem() as u64
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let cfg = TestnetConfig {
+                bind_addr: "127.0.0.1:0".to_string(),
+                num_buckets: 2,
+                max_accounts: 32,
+                data_dir: Some(dir.clone()),
+            };
+            let bal_after_35;
+            {
+                let mut st = TestnetState::new(cfg.clone()).unwrap();
+                for _ in 0..35 {
+                    st.faucet(1, 100, 0)
+                        .expect("C-01: persisted mutation past height 32 must rotate bridge cleanly");
+                }
+                assert!(
+                    st.durable_kernel().unwrap().bridge_generation() >= 1,
+                    "C-01: 35 persisted mutations must trigger bridge generation rotation"
+                );
+                bal_after_35 = st.bft.validators[0].ledger.balance_of(1);
+
+                // H-12: Freeze DurableKernel and attempt a mutation: MUST fail closed without
+                // advancing chain.snap/aux_state.bin ahead of rolled-back RAM!
+                st.durable_kernel
+                    .as_mut()
+                    .unwrap()
+                    .latch_safety_freeze("H-12 disk atomicity check")
+                    .unwrap();
+                assert!(st.apply_epoch_refresh_with_qkd(0.01, 1000, 0.5).is_err());
+                assert_eq!(st.tokenomics.current_epoch(), 0);
+            }
+            let reopened = TestnetState::new(cfg).unwrap();
+            assert_eq!(reopened.bft.validators[0].ledger.balance_of(1), bal_after_35);
+            assert_eq!(
+                reopened.tokenomics.current_epoch(),
+                0,
+                "H-12: disk epoch must match rolled-back RAM after failed DurableKernel commit"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // 4. H-13 & M-17: One-time PeerReceiptKey consumption in hardened mode, at-most-once
+        //    devnet /pop/cosign (409 on repeat), and VTNAUX08 persistence of in-epoch PoP state.
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "vernam_r12_h13_m17_{}_{}",
+                std::process::id(),
+                random_field_elem() as u64
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let cfg = TestnetConfig {
+                bind_addr: "127.0.0.1:0".to_string(),
+                num_buckets: 2,
+                max_accounts: 32,
+                data_dir: Some(dir.clone()),
+            };
+            let payout_addr = VernamAddress::from_bytes([0x99u8; 32]);
+            let payout_str = payout_addr.to_bech32m(Network::Testnet);
+            {
+                let st = TestnetState::new(cfg.clone()).unwrap();
+                let vkeys: Vec<HashOtsValidatorKey> =
+                    (0..4u64).map(devnet_genesis_validator_key).collect();
+                let state = Arc::new(Mutex::new(st));
+                let batch0 = PopMiner::mine_pad_batch(0, 6, 6).unwrap();
+                let commit0 = PopMiner::commit_batch(&batch0);
+                let r_commit = TestnetServer::route_request(
+                    &state,
+                    &HttpRequest::post_json("/pop/commit", sign_pop_commit_body(&commit0, &vkeys[0])),
+                );
+                assert_eq!(r_commit.status_code, 200, "devnet commit failed: {}", r_commit.body);
+
+                let pages_json: Vec<String> = batch0
+                    .pad_pages
+                    .iter()
+                    .map(|p| format!("\"{}\"", hex_encode(p)))
+                    .collect();
+                let triples_json: Vec<String> = batch0
+                    .beaver_triples
+                    .iter()
+                    .map(|t| {
+                        let mut b = [0u8; 48];
+                        b[0..16].copy_from_slice(&t.a.to_le_bytes());
+                        b[16..32].copy_from_slice(&t.b.to_le_bytes());
+                        b[32..48].copy_from_slice(&t.c.to_le_bytes());
+                        format!("\"{}\"", hex_encode(&b))
+                    })
+                    .collect();
+                let cosign_body_1 = format!(
+                    "{{\"validator_id\":0,\"epoch\":0,\"pad_pages_hex\":[{}],\"beaver_triples_hex\":[{}],\"qber_bits\":{},\"sifted_bits\":{},\"decoy_ratio_bits\":{},\"y1_bits\":{}}}",
+                    pages_json.join(","),
+                    triples_json.join(","),
+                    0.01f64.to_bits(),
+                    2048u64,
+                    0.85f64.to_bits(),
+                    0.30f64.to_bits(),
+                );
+                let r_cosign_1 = TestnetServer::route_request(
+                    &state,
+                    &HttpRequest::post_json("/pop/cosign", cosign_body_1),
+                );
+                assert_eq!(r_cosign_1.status_code, 200, "first /pop/cosign failed: {}", r_cosign_1.body);
+
+                // H-13: Second /pop/cosign with different y1_bits MUST be rejected with 409!
+                let cosign_body_2 = format!(
+                    "{{\"validator_id\":0,\"epoch\":0,\"pad_pages_hex\":[{}],\"beaver_triples_hex\":[{}],\"qber_bits\":{},\"sifted_bits\":{},\"decoy_ratio_bits\":{},\"y1_bits\":{}}}",
+                    pages_json.join(","),
+                    triples_json.join(","),
+                    0.01f64.to_bits(),
+                    2048u64,
+                    0.85f64.to_bits(),
+                    0.31f64.to_bits(),
+                );
+                let r_cosign_2 = TestnetServer::route_request(
+                    &state,
+                    &HttpRequest::post_json("/pop/cosign", cosign_body_2),
+                );
+                assert_eq!(
+                    r_cosign_2.status_code, 409,
+                    "H-13: second /pop/cosign must be rejected with 409 Conflict: {}",
+                    r_cosign_2.body
+                );
+
+                // M-17: Record mid-epoch verified validator + payout target and persist.
+                let mut g = state.lock().unwrap();
+                g.epoch_pop_verified_validators.insert(0);
+                g.epoch_pop_payout_targets
+                    .insert(0, (payout_str.clone(), payout_addr));
+                g.try_persist_snapshot().unwrap();
+            }
+
+            // Reopen and verify VTNAUX08 preserved beacon, verified validator, payout target, and cosign lock!
+            let mut reopened = TestnetState::new(cfg).unwrap();
+            assert!(reopened.current_epoch_beacon.is_some(), "M-17: beacon must survive restart");
+            assert!(
+                reopened.epoch_pop_verified_validators.contains(&0),
+                "M-17: verified PoP validator must survive restart"
+            );
+            assert_eq!(
+                reopened.epoch_pop_payout_targets.get(&0).map(|(_, a)| *a),
+                Some(payout_addr),
+                "M-17: payout target must survive restart"
+            );
+            assert!(
+                reopened.cosigned_pop_sessions.contains(&(0, 0)),
+                "H-13: cosign consumption must survive restart"
+            );
+
+            // H-14: apply_epoch_refresh_with_qkd MUST clear in-epoch PoP state!
+            reopened.apply_epoch_refresh_with_qkd(0.01, 2048, 0.5).unwrap();
+            assert!(reopened.current_epoch_beacon.is_none());
+            assert!(reopened.epoch_pop_verified_validators.is_empty());
+            assert!(reopened.epoch_pop_payout_targets.is_empty());
+            assert!(reopened.cosigned_pop_sessions.is_empty());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // 5. H-13 (hardened one-time queue), H-14 (jailed rejected on /pop/commit), and M-18 (5-validator non-0..4 committee).
+        {
+            let mut st = TestnetState::new(TestnetConfig::default()).unwrap();
+            let vkeys: Vec<HashOtsValidatorKey> = (10..15u64)
+                .map(|id| {
+                    let mut seed = [0xC0u8; 32];
+                    seed[0] = id as u8;
+                    HashOtsValidatorKey::from_seed_with_height(id, seed, 5)
+                })
+                .collect();
+            let pks: Vec<HashOtsPublicKey> = vkeys.iter().map(|k| k.public_key()).collect();
+            st.set_validator_pubkeys(pks).unwrap();
+            st.enable_hardened_mode().unwrap();
+            assert_eq!(st.active_committee_validator_ids(), vec![10, 11, 12, 13, 14]);
+            for id in 10..15u64 {
+                assert!(
+                    st.tokenomics.vault(id).is_some_and(|v| v.is_eligible_for_consensus()),
+                    "M-18: set_validator_pubkeys must synchronize tokenomics vault for V{id}"
+                );
+            }
+            // Pre-register exactly ONE one-time PeerReceiptKey for V10 against every peer.
+            for peer in 11..15u64 {
+                st.register_pop_peer_receipt_key(10, peer, PeerReceiptKey::generate());
+            }
+            // Jail V11 so H-14 rejects its /pop/commit with 403!
+            st.tokenomics
+                .slash_validator(11, SlashingOffense::InconsistentMpcShare)
+                .unwrap();
+
+            let state = Arc::new(Mutex::new(st));
+            let batch11 = PopMiner::mine_pad_batch(11, 6, 6).unwrap();
+            let commit11 = PopMiner::commit_batch(&batch11);
+            let r_jailed = TestnetServer::route_request(
+                &state,
+                &HttpRequest::post_json("/pop/commit", sign_pop_commit_body(&commit11, &vkeys[1])),
+            );
+            assert_eq!(
+                r_jailed.status_code, 403,
+                "H-14: jailed validator /pop/commit must be rejected with 403: {}",
+                r_jailed.body
+            );
+
+            // V10 consumes its single one-time key on epoch 0.
+            let batch10_e0 = PopMiner::mine_pad_batch(10, 6, 6).unwrap();
+            let commit10_e0 = PopMiner::commit_batch(&batch10_e0);
+            let r_ok = TestnetServer::route_request(
+                &state,
+                &HttpRequest::post_json("/pop/commit", sign_pop_commit_body(&commit10_e0, &vkeys[0])),
+            );
+            assert_eq!(r_ok.status_code, 200, "M-18/H-13: V10 commit failed: {}", r_ok.body);
+            let expected_cp = parse_json_u64(&r_ok.body, "expected_counterparty").unwrap();
+            {
+                let g = state.lock().unwrap();
+                let rem = g
+                    .registered_peer_receipt_keys
+                    .get(&(10, expected_cp))
+                    .map_or(0, |q| q.len());
+                assert_eq!(
+                    rem, 0,
+                    "H-13: one-time PeerReceiptKey must be popped and burned on first /pop/commit"
+                );
+            }
         }
     }
 }

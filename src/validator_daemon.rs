@@ -311,18 +311,44 @@ fn http_monitor_loop(
     metrics: Arc<Mutex<ValidatorDaemonMetrics>>,
     shutdown: Arc<AtomicBool>,
 ) {
-    // LOW-03: Bounded concurrent worker dispatch so a single slow client can NEVER stall
-    // `/health` or `/metrics` probes for other monitors.
+    // LOW-03 & L-03: Bounded global concurrency (8) AND per-IP concurrency cap (<= 2) so a single
+    // remote IP can NEVER hold all 8 monitor slots and return `503 monitor_busy` to other monitors!
+    const MAX_HTTP_MONITOR_PER_IP: usize = 2;
     let active_workers = Arc::new(AtomicUsize::new(0));
+    let per_ip_active: Arc<Mutex<std::collections::HashMap<std::net::IpAddr, usize>>> =
+        Arc::new(Mutex::new(std::collections::HashMap::new()));
     while !shutdown.load(Ordering::Acquire) {
         match listener.accept() {
-            Ok((mut stream, _)) => {
+            Ok((mut stream, peer_addr)) => {
                 if shutdown.load(Ordering::Acquire) {
                     let _ = stream.shutdown(Shutdown::Both);
                     break;
                 }
                 let _ = stream.set_read_timeout(Some(HTTP_IO_TIMEOUT));
                 let _ = stream.set_write_timeout(Some(HTTP_IO_TIMEOUT));
+
+                let peer_ip = peer_addr.ip();
+                let ip_allowed = {
+                    let mut map = per_ip_active.lock().unwrap_or_else(|e| e.into_inner());
+                    let cnt = map.entry(peer_ip).or_insert(0);
+                    if *cnt >= MAX_HTTP_MONITOR_PER_IP {
+                        false
+                    } else {
+                        *cnt += 1;
+                        true
+                    }
+                };
+                if !ip_allowed {
+                    let body = "{\"error\":\"too_many_requests_per_ip\"}";
+                    let resp = format!(
+                        "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                    let _ = stream.shutdown(Shutdown::Write);
+                    continue;
+                }
 
                 // Atomically reserve a worker slot up to MAX_HTTP_MONITOR_CONCURRENCY.
                 let mut reserved = false;
@@ -342,6 +368,13 @@ fn http_monitor_loop(
                     }
                 }
                 if !reserved {
+                    let mut map = per_ip_active.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(c) = map.get_mut(&peer_ip) {
+                        *c = c.saturating_sub(1);
+                        if *c == 0 {
+                            map.remove(&peer_ip);
+                        }
+                    }
                     let body = "{\"error\":\"monitor_busy\"}";
                     let resp = format!(
                         "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -353,22 +386,45 @@ fn http_monitor_loop(
                 }
 
                 let workers_ref = Arc::clone(&active_workers);
+                let per_ip_ref = Arc::clone(&per_ip_active);
                 let metrics_ref = Arc::clone(&metrics);
                 let spawn_res = thread::Builder::new()
                     .name(format!("vernam-val-{validator_id}-http-req"))
                     .spawn(move || {
-                        struct SlotGuard(Arc<AtomicUsize>);
+                        struct SlotGuard {
+                            workers: Arc<AtomicUsize>,
+                            per_ip: Arc<Mutex<std::collections::HashMap<std::net::IpAddr, usize>>>,
+                            ip: std::net::IpAddr,
+                        }
                         impl Drop for SlotGuard {
                             fn drop(&mut self) {
-                                self.0.fetch_sub(1, Ordering::AcqRel);
+                                self.workers.fetch_sub(1, Ordering::AcqRel);
+                                let mut map = self.per_ip.lock().unwrap_or_else(|e| e.into_inner());
+                                if let Some(c) = map.get_mut(&self.ip) {
+                                    *c = c.saturating_sub(1);
+                                    if *c == 0 {
+                                        map.remove(&self.ip);
+                                    }
+                                }
                             }
                         }
-                        let _slot = SlotGuard(workers_ref);
+                        let _slot = SlotGuard {
+                            workers: workers_ref,
+                            per_ip: per_ip_ref,
+                            ip: peer_ip,
+                        };
                         handle_http_monitor_request(&mut stream, validator_id, &metrics_ref);
                         let _ = stream.shutdown(Shutdown::Both);
                     });
                 if spawn_res.is_err() {
                     active_workers.fetch_sub(1, Ordering::AcqRel);
+                    let mut map = per_ip_active.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(c) = map.get_mut(&peer_ip) {
+                        *c = c.saturating_sub(1);
+                        if *c == 0 {
+                            map.remove(&peer_ip);
+                        }
+                    }
                 }
             }
             Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -415,40 +471,57 @@ fn handle_http_monitor_request(
     }
     let req = String::from_utf8_lossy(&buf[..filled]);
     let first_line = req.lines().next().unwrap_or("");
-    let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let path = parts.next().unwrap_or("/");
 
-    let (status, body) = match path {
-        "/health" => (
-            "200 OK",
-            format!(
-                "{{\"status\":\"ok\",\"validator_id\":{validator_id},\"mode\":\"single-share-it-mpc\"}}"
+    // L-03: Restrict monitor HTTP server strictly to read-only GET / HEAD methods.
+    let (status, body) = if method != "GET" && method != "HEAD" {
+        (
+            "405 Method Not Allowed",
+            "{\"error\":\"method_not_allowed\"}".to_string(),
+        )
+    } else {
+        match path {
+            "/health" => (
+                "200 OK",
+                format!(
+                    "{{\"status\":\"ok\",\"validator_id\":{validator_id},\"mode\":\"single-share-it-mpc\"}}"
+                ),
             ),
-        ),
-        "/" | "/metrics" | "/status" => {
-            let snap = metrics
-                .lock()
-                .map(|m| m.clone())
-                .unwrap_or(ValidatorDaemonMetrics {
-                    validator_id,
-                    mpc_addr: String::new(),
-                    current_epoch: 0,
-                    pss_epoch: 1,
-                    blocks_finalized: 0,
-                    shielded_txs_processed: 0,
-                    last_beacon_gamma: None,
-                    last_assigned_counterparty: None,
-                    bilateral_pop_passes: 0,
-                    anti_replay_tracked_pads: 0,
-                });
-            ("200 OK", snap.to_json())
+            "/" | "/metrics" | "/status" => {
+                let snap = metrics
+                    .lock()
+                    .map(|m| m.clone())
+                    .unwrap_or(ValidatorDaemonMetrics {
+                        validator_id,
+                        mpc_addr: String::new(),
+                        current_epoch: 0,
+                        pss_epoch: 1,
+                        blocks_finalized: 0,
+                        shielded_txs_processed: 0,
+                        last_beacon_gamma: None,
+                        last_assigned_counterparty: None,
+                        bilateral_pop_passes: 0,
+                        anti_replay_tracked_pads: 0,
+                    });
+                ("200 OK", snap.to_json())
+            }
+            _ => ("404 Not Found", "{\"error\":\"not_found\"}".to_string()),
         }
-        _ => ("404 Not Found", "{\"error\":\"not_found\"}".to_string()),
     };
 
-    let response = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
+    let response = if method == "HEAD" {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+    } else {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    };
     let _ = stream.write_all(response.as_bytes());
     let _ = stream.flush();
 }
@@ -611,6 +684,13 @@ impl Drop for SingleShareExtendedState {
 enum MpcBackend {
     /// Standalone single-share TCP server directly owning an `MpcValidatorDaemon`.
     Owned(MpcValidatorDaemon),
+    /// H-11: Deferred TCP MPC listener held unbound while Ring 2 `DurableKernel` Boot Catch-Up
+    /// Barrier is active (`dk.is_boot_sync_pending()`), spawning ONLY once `complete_kernel_boot_sync`
+    /// verifies the network is not frozen!
+    DeferredBootSync {
+        bind_addr: SocketAddr,
+        pending_config: Option<Box<MpcDaemonConfig>>,
+    },
     /// Cluster-attached single-share server whose `MpcValidatorDaemon` lives in the
     /// orchestrator's `DistributedMpcCluster` so `DistributedWalletClient` communicates over TCP.
     /// Holds a `Weak` stop handle so `halt_live_mpc_backend()` immediately shuts down the live
@@ -893,7 +973,7 @@ impl ValidatorDaemon {
             let (client_in, client_remote_out_tape) = OtpPadTape::generate_pair(64 * 1024, 512);
             let (client_out, client_remote_in_tape) = OtpPadTape::generate_pair(64 * 1024, 512);
 
-            let mpc = MpcValidatorDaemon::spawn(MpcDaemonConfig {
+            let mpc_cfg = MpcDaemonConfig {
                 validator_id: my_id,
                 bind_addr,
                 num_buckets: config.num_buckets,
@@ -903,16 +983,31 @@ impl ValidatorDaemon {
                 client_in_tapes: vec![client_in],
                 client_out_tapes: vec![client_out],
                 io_timeout: MPC_IO_TIMEOUT,
-            })
-            .map_err(|e| format!("failed to spawn single-share MpcValidatorDaemon: {e}"))?;
-            let addr = mpc.listen_addr();
+            };
             let bundle = CounterpartyTapeBundle {
                 peer_remote_out_tapes,
                 peer_remote_in_tapes,
                 client_remote_out_tape,
                 client_remote_in_tape,
             };
-            (MpcBackend::Owned(mpc), addr, Some(bundle))
+            // H-11: Do NOT bind the live TCP `MpcValidatorDaemon` socket while Ring 2's Boot
+            // Catch-Up Barrier is active (`dk.is_boot_sync_pending()`). Defer binding until
+            // `complete_kernel_boot_sync` verifies peer acks and confirms no Emergency Safety Freeze!
+            if dk.is_boot_sync_pending() {
+                (
+                    MpcBackend::DeferredBootSync {
+                        bind_addr,
+                        pending_config: Some(Box::new(mpc_cfg)),
+                    },
+                    bind_addr,
+                    Some(bundle),
+                )
+            } else {
+                let mpc = MpcValidatorDaemon::spawn(mpc_cfg)
+                    .map_err(|e| format!("failed to spawn single-share MpcValidatorDaemon: {e}"))?;
+                let addr = mpc.listen_addr();
+                (MpcBackend::Owned(mpc), addr, Some(bundle))
+            }
         };
 
         let metrics = Arc::new(Mutex::new(ValidatorDaemonMetrics {
@@ -1065,7 +1160,7 @@ impl ValidatorDaemon {
                 config.validator_id
             ));
         }
-        let mpc = MpcValidatorDaemon::spawn(MpcDaemonConfig {
+        let mpc_cfg = MpcDaemonConfig {
             validator_id: config.validator_id as usize,
             bind_addr,
             num_buckets: config.num_buckets,
@@ -1075,9 +1170,23 @@ impl ValidatorDaemon {
             client_in_tapes,
             client_out_tapes,
             io_timeout: MPC_IO_TIMEOUT,
-        })
-        .map_err(|e| format!("failed to spawn single-share MpcValidatorDaemon: {e}"))?;
-        let actual_mpc_addr = mpc.listen_addr();
+        };
+        // H-11: Defer binding the live TCP `MpcValidatorDaemon` socket while Ring 2's Boot
+        // Catch-Up Barrier is active (`dk.is_boot_sync_pending()`).
+        let (backend, actual_mpc_addr) = if dk.is_boot_sync_pending() {
+            (
+                MpcBackend::DeferredBootSync {
+                    bind_addr,
+                    pending_config: Some(Box::new(mpc_cfg)),
+                },
+                bind_addr,
+            )
+        } else {
+            let mpc = MpcValidatorDaemon::spawn(mpc_cfg)
+                .map_err(|e| format!("failed to spawn single-share MpcValidatorDaemon: {e}"))?;
+            let addr = mpc.listen_addr();
+            (MpcBackend::Owned(mpc), addr)
+        };
         let metrics = Arc::new(Mutex::new(ValidatorDaemonMetrics {
             validator_id: config.validator_id,
             mpc_addr: actual_mpc_addr.to_string(),
@@ -1109,7 +1218,7 @@ impl ValidatorDaemon {
             epoch_clock,
             replay_registry: PopReplayRegistry::default(),
             metrics,
-            backend: MpcBackend::Owned(mpc),
+            backend,
             counterparty_tapes: None,
             http_server,
             durable_kernel: Some(dk),
@@ -1190,14 +1299,22 @@ impl ValidatorDaemon {
         self.config.validator_id
     }
 
-    /// Bound TCP address of this validator's IT-MPC listener.
+    /// Bound TCP address of this validator's IT-MPC listener (or configured bind address while
+    /// deferred behind Ring 2's Boot Catch-Up Barrier, `H-11`).
     pub fn mpc_addr(&self) -> SocketAddr {
         match &self.backend {
             MpcBackend::Owned(mpc) => mpc.listen_addr(),
+            MpcBackend::DeferredBootSync { bind_addr, .. } => *bind_addr,
             MpcBackend::ClusterAttached { listen_addr, .. } => *listen_addr,
             #[cfg(test)]
             MpcBackend::Extended(ext) => ext.listen_addr,
         }
+    }
+
+    /// Returns `true` when the live TCP MPC socket has been bound and is accepting connections
+    /// (`false` while deferred behind Ring 2's Boot Catch-Up Barrier, `H-11`).
+    pub fn is_mpc_listener_bound(&self) -> bool {
+        !matches!(self.backend, MpcBackend::DeferredBootSync { .. })
     }
 
     /// Bound HTTP monitoring address, if enabled.
@@ -1239,7 +1356,7 @@ impl ValidatorDaemon {
     pub fn pss_epoch(&self) -> u64 {
         match &self.backend {
             MpcBackend::Owned(mpc) => mpc.epoch(),
-            MpcBackend::ClusterAttached { .. } => self
+            MpcBackend::DeferredBootSync { .. } | MpcBackend::ClusterAttached { .. } => self
                 .metrics
                 .lock()
                 .map(|m| m.pss_epoch)
@@ -1255,6 +1372,10 @@ impl ValidatorDaemon {
             MpcBackend::Owned(mpc) => mpc
                 .local_balance_share(bucket_id, slot)
                 .map_err(|e| format!("failed to read local balance share: {e}")),
+            MpcBackend::DeferredBootSync { .. } => Err(
+                "H-11: MPC TCP backend deferred until DurableKernel Boot Catch-Up Barrier completes"
+                    .to_string(),
+            ),
             #[cfg(test)]
             MpcBackend::Extended(ext) => ext.local_share(bucket_id, slot),
             MpcBackend::ClusterAttached { .. } => Err(
@@ -1279,6 +1400,10 @@ impl ValidatorDaemon {
             MpcBackend::Owned(mpc) => mpc
                 .connect_peers(peer_addrs)
                 .map_err(|e| format!("connect_peers failed: {e}")),
+            MpcBackend::DeferredBootSync { .. } => Err(
+                "H-11: MPC TCP listener deferred until DurableKernel Boot Catch-Up Barrier completes"
+                    .to_string(),
+            ),
             _ => Ok(()),
         }
     }
@@ -1289,6 +1414,10 @@ impl ValidatorDaemon {
             MpcBackend::Owned(mpc) => mpc
                 .wait_for_peers_ready(timeout)
                 .map_err(|e| format!("wait_for_peers_ready failed: {e}")),
+            MpcBackend::DeferredBootSync { .. } => Err(
+                "H-11: MPC TCP listener deferred until DurableKernel Boot Catch-Up Barrier completes"
+                    .to_string(),
+            ),
             _ => Ok(()),
         }
     }
@@ -1310,13 +1439,13 @@ impl ValidatorDaemon {
             MpcBackend::Extended(ext) => {
                 snap.pss_epoch = ext.pss_epoch();
             }
-            MpcBackend::ClusterAttached { .. } => {}
+            MpcBackend::DeferredBootSync { .. } | MpcBackend::ClusterAttached { .. } => {}
         }
         snap
     }
 
     /// Attach or re-open this validator daemon's Ring 2 sealed [`vernam_persist::DurableKernel`]
-    /// at an explicit persistent `data_dir` (`CRIT-01`, `C-4`).
+    /// at an explicit persistent `data_dir` (`CRIT-01`, `C-4`, `M-05`, `H-11`).
     ///
     /// Under `--features mainnet`, refuses `LocalSingleNodeTestnet` unless `VRNM_COMMITTEE_PUBKEYS`
     /// is configured (prefer [`Self::enable_hardened_durable_kernel`] directly).
@@ -1325,14 +1454,21 @@ impl ValidatorDaemon {
         data_dir: impl AsRef<Path>,
         chain_id: u64,
     ) -> Result<(), String> {
-        let (dk, _) = init_validator_durable_kernel(
+        let (mut dk, _) = init_validator_durable_kernel(
             self.config.validator_id,
             Some(data_dir.as_ref()),
             chain_id,
             None,
         )?;
+        // M-05: Propagate existing in-memory safety freeze onto the newly attached DurableKernel!
+        if self.safety_frozen && !dk.is_frozen() {
+            dk.latch_safety_freeze("ValidatorDaemon Emergency Safety Freeze")?;
+        }
         if dk.is_frozen() {
             self.safety_frozen = true;
+            self.halt_live_mpc_backend();
+        } else if dk.is_boot_sync_pending() {
+            // H-11: Halt any live TCP MPC listener if attached kernel requires boot sync.
             self.halt_live_mpc_backend();
         }
         self.durable_kernel = Some(dk);
@@ -1344,21 +1480,28 @@ impl ValidatorDaemon {
 
     /// Attach or re-open this validator daemon's Ring 2 sealed [`vernam_persist::DurableKernel`]
     /// in strict [`crate::storage::LiveKernelConsensusMode::HardenedCommittee`] mode with explicit
-    /// canonical `PqSignerKey` committee public keys (`C-4`).
+    /// canonical `PqSignerKey` committee public keys (`C-4`, `M-05`, `H-11`).
     pub fn enable_hardened_durable_kernel(
         &mut self,
         data_dir: impl AsRef<Path>,
         chain_id: u64,
         committee_pubkeys: Vec<[u8; 32]>,
     ) -> Result<(), String> {
-        let (dk, _) = init_validator_durable_kernel(
+        let (mut dk, _) = init_validator_durable_kernel(
             self.config.validator_id,
             Some(data_dir.as_ref()),
             chain_id,
             Some(committee_pubkeys),
         )?;
+        // M-05: Propagate existing in-memory safety freeze onto the newly attached DurableKernel!
+        if self.safety_frozen && !dk.is_frozen() {
+            dk.latch_safety_freeze("ValidatorDaemon Emergency Safety Freeze")?;
+        }
         if dk.is_frozen() {
             self.safety_frozen = true;
+            self.halt_live_mpc_backend();
+        } else if dk.is_boot_sync_pending() {
+            // H-11: Halt any live TCP MPC listener if attached kernel requires boot sync.
             self.halt_live_mpc_backend();
         }
         self.durable_kernel = Some(dk);
@@ -1369,7 +1512,8 @@ impl ValidatorDaemon {
     }
 
     /// Satisfy the Ring 2 `HardenedCommittee` Boot Catch-Up Barrier on restart using real peer
-    /// `BootStatusAck`s (`C-4`).
+    /// `BootStatusAck`s (`C-4`, `H-11`), and bind any deferred TCP `MpcValidatorDaemon` socket
+    /// once boot sync succeeds and the kernel is confirmed unfrozen!
     pub fn complete_kernel_boot_sync(
         &mut self,
         peer_acks: &[vernam_primitives::proof_tokens::BootStatusAck],
@@ -1378,7 +1522,27 @@ impl ValidatorDaemon {
             .durable_kernel
             .as_mut()
             .ok_or_else(|| "no DurableKernel attached to ValidatorDaemon".to_string())?;
-        dk.complete_boot_sync_with_peer_acks(peer_acks)
+        dk.complete_boot_sync_with_peer_acks(peer_acks)?;
+        if dk.is_frozen() || self.safety_frozen {
+            self.safety_frozen = true;
+            self.halt_live_mpc_backend();
+            return Err(
+                "H-11: DurableKernel is frozen after boot sync; refusing to bind TCP MPC listener"
+                    .to_string(),
+            );
+        }
+        if let MpcBackend::DeferredBootSync { pending_config, .. } = &mut self.backend
+            && let Some(cfg) = pending_config.take()
+        {
+            let mpc = MpcValidatorDaemon::spawn(*cfg)
+                .map_err(|e| format!("failed to bind deferred MpcValidatorDaemon: {e}"))?;
+            let bound = mpc.listen_addr();
+            self.backend = MpcBackend::Owned(mpc);
+            self.update_metrics(|m| {
+                m.mpc_addr = bound.to_string();
+            });
+        }
+        Ok(())
     }
 
     /// Borrow the authoritative Ring 2 [`vernam_persist::DurableKernel`] guard, if active.
@@ -1394,10 +1558,13 @@ impl ValidatorDaemon {
     }
 
     /// Immediately halt the live TCP `MpcValidatorDaemon` backend so direct TCP clients can NEVER
-    /// mutate shielded state or run PSS refreshes while frozen (`H-8`, `H-07`).
+    /// mutate shielded state or run PSS refreshes while frozen (`H-8`, `H-07`, `H-11`).
     fn halt_live_mpc_backend(&mut self) {
         match &mut self.backend {
             MpcBackend::Owned(mpc) => mpc.stop(),
+            MpcBackend::DeferredBootSync { pending_config, .. } => {
+                *pending_config = None;
+            }
             #[cfg(test)]
             MpcBackend::Extended(ext) => ext.stop(),
             MpcBackend::ClusterAttached { cluster, .. } => {
@@ -1408,15 +1575,16 @@ impl ValidatorDaemon {
         }
     }
 
-    /// Latch Emergency Safety Freeze in memory, durably persist it into Ring 2 `DurableKernel`
-    /// (`safety_freeze.latch`) so restarts remain frozen, and immediately halt the live TCP
-    /// `MpcValidatorDaemon` backend (`HIGH-09`, `H-8`).
-    pub fn latch_safety_freeze(&mut self) {
+    /// Latch Emergency Safety Freeze in memory, halt the live TCP `MpcValidatorDaemon` backend,
+    /// and durably persist it into Ring 2 `DurableKernel` (`safety_freeze.latch` +
+    /// `kernel_guard_anchor.bin`), propagating any persistence error (`HIGH-09`, `H-8`, `M-05`).
+    pub fn latch_safety_freeze(&mut self) -> Result<(), String> {
         self.safety_frozen = true;
-        if let Some(ref mut dk) = self.durable_kernel {
-            let _ = dk.latch_safety_freeze("ValidatorDaemon Emergency Safety Freeze");
-        }
         self.halt_live_mpc_backend();
+        if let Some(ref mut dk) = self.durable_kernel {
+            dk.latch_safety_freeze("ValidatorDaemon Emergency Safety Freeze")?;
+        }
+        Ok(())
     }
 
     /// Commit a finalized block checkpoint into this daemon's Ring 2 `DurableKernel` using real
@@ -1486,6 +1654,9 @@ impl ValidatorDaemon {
         }
         match &mut self.backend {
             MpcBackend::Owned(mpc) => mpc.stop(),
+            MpcBackend::DeferredBootSync { pending_config, .. } => {
+                *pending_config = None;
+            }
             #[cfg(test)]
             MpcBackend::Extended(ext) => ext.stop(),
             MpcBackend::ClusterAttached { .. } => {}
@@ -2217,11 +2388,19 @@ impl ValidatorClusterOrchestrator {
         if matches!(action, FraudAction::SlashAndSafetyFreeze { .. })
             || self.finality_guard.is_safety_frozen()
         {
-            for d in &mut self.daemons {
-                d.latch_safety_freeze();
-            }
             if let Some(ref cluster) = self.mpc_cluster {
                 cluster.stop_all();
+            }
+            let mut first_err: Option<String> = None;
+            for d in &mut self.daemons {
+                if let Err(e) = d.latch_safety_freeze()
+                    && first_err.is_none()
+                {
+                    first_err = Some(e);
+                }
+            }
+            if let Some(err) = first_err {
+                return Err(format!("M-05: failed to durably persist safety freeze latch: {err}"));
             }
         }
         Ok(action)
@@ -2241,6 +2420,24 @@ impl ValidatorClusterOrchestrator {
                     .unwrap_or_else(|| "equivocation/fraud threshold exceeded".to_string())
             ));
         }
+        // M-06: Preflight EVERY daemon's Ring 2 DurableKernel (mode, mainnet gate, boot-sync
+        // barrier, freeze state, IO-halted state, supply invariant) STRICTLY BEFORE mutating
+        // `self.bft_cluster` or advancing `self.chain_height` so failures can NEVER desynchronize
+        // cluster BFT/height/epoch state across daemons!
+        let circulating_check = self.tokenomics.total_minted();
+        for d in &self.daemons {
+            if let Some(ref dk) = d.durable_kernel {
+                let ep = dk.last_verified_epoch().max(dk.header().epoch());
+                dk.preflight_block_checkpoint_at_epoch(circulating_check, ep)
+                    .map_err(|e| {
+                        format!(
+                            "M-06: daemon {} DurableKernel preflight failed before BFT commit: {e}",
+                            d.validator_id()
+                        )
+                    })?;
+            }
+        }
+
         let cert = if let Some(ref mut bft) = self.bft_cluster {
             let c = bft
                 .propose_and_finalize_batch(txs)
@@ -2253,11 +2450,14 @@ impl ValidatorClusterOrchestrator {
         };
 
         let height = self.chain_height;
-        let circulating_check = self.tokenomics.total_minted();
+        // Commit all daemons' Ring 2 DurableKernels BEFORE advancing any daemon's epoch_clock /
+        // metrics so an unexpected mid-loop I/O error never advances only a subset of epoch clocks.
         for d in &mut self.daemons {
             // CRIT-01: Commit every finalized block through Ring 2 DurableKernel enforcing
             // supply/conservation/freeze invariants & atomic MANIFEST.current durability!
             d.commit_block_to_kernel(0, circulating_check)?;
+        }
+        for d in &mut self.daemons {
             let _ = d.epoch_clock.on_block_finalized(height);
             let cur_ep = d.epoch_clock.current_epoch();
             d.update_metrics(|m| {
@@ -4048,7 +4248,7 @@ mod tests {
             assert_eq!(committed_h, 1);
 
             // H-8: latch_safety_freeze persists safety_freeze.latch into DurableKernel!
-            d.latch_safety_freeze();
+            d.latch_safety_freeze().unwrap();
             assert!(d.is_safety_or_kernel_frozen());
             assert!(d.durable_kernel().unwrap().is_frozen());
             d.shutdown();
@@ -4095,7 +4295,7 @@ mod tests {
                 .expect("initial mint over live TCP MPC");
 
             // Freeze ONLY via daemon 0's `latch_safety_freeze()` (not orchestrator's ingest_fraud_proof).
-            cluster.daemons[0].latch_safety_freeze();
+            cluster.daemons[0].latch_safety_freeze().unwrap();
             assert!(cluster.daemons[0].is_safety_or_kernel_frozen());
             assert!(cluster.is_safety_or_kernel_frozen());
 
@@ -4130,7 +4330,7 @@ mod tests {
                 epoch_block_interval: 5,
             })
             .expect("start standalone daemon");
-            d.latch_safety_freeze();
+            d.latch_safety_freeze().unwrap();
             let err = wire_standalone_daemon_peers(&d)
                 .expect_err("M-05: frozen daemon must refuse wire_standalone_daemon_peers");
             assert!(err.contains("Emergency Safety Freeze"));
@@ -4185,6 +4385,292 @@ mod tests {
                 t0.elapsed() < Duration::from_secs(2),
                 "L-02: IPv6 [::] HttpMonitorServer::stop must wake [::1] cleanly without hanging"
             );
+        }
+    }
+
+    #[test]
+    fn test_r12_validator_daemon_h11_m05_m06_l03_regressions() {
+        use vernam_primitives::domains::{DomainTag, ReplayContext};
+        use vernam_primitives::proof_tokens::{BootStatusAck, PqSignerKey};
+
+        // 1. M-05: Attaching a fresh DurableKernel to an ALREADY-FROZEN ValidatorDaemon MUST
+        //    propagate `self.safety_frozen == true` onto the newly attached `DurableKernel`!
+        let dir_m05 = std::env::temp_dir().join(format!(
+            "vrnm_r12_vd_m05_{}_{}",
+            std::process::id(),
+            crate::field::random_field_elem() as u64
+        ));
+        let _ = std::fs::remove_dir_all(&dir_m05);
+        {
+            let mut d = ValidatorDaemon::start(ValidatorDaemonConfig {
+                validator_id: 0,
+                committee_size: 4,
+                mpc_bind_addr: "127.0.0.1:0".into(),
+                http_bind_addr: None,
+                peer_mpc_addrs: vec![
+                    (0, "127.0.0.1:9200".into()),
+                    (1, "127.0.0.1:9201".into()),
+                    (2, "127.0.0.1:9202".into()),
+                    (3, "127.0.0.1:9203".into()),
+                ],
+                num_buckets: 1,
+                epoch_block_interval: 5,
+            })
+            .unwrap();
+            d.latch_safety_freeze().unwrap();
+            d.enable_durable_kernel(&dir_m05, 2).unwrap();
+            assert!(
+                d.durable_kernel().unwrap().is_frozen(),
+                "M-05: enable_durable_kernel must propagate in-memory safety_frozen onto attached DurableKernel"
+            );
+            d.shutdown();
+        }
+        // Reopen kernel dir directly to confirm the propagated freeze was durably persisted!
+        {
+            let dk_check =
+                crate::storage::LiveDurableKernelGuard::open_or_genesis_local_devnet(&dir_m05, 2, &[])
+                    .unwrap();
+            assert!(
+                dk_check.is_frozen(),
+                "M-05: propagated freeze must survive daemon restart"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir_m05);
+
+        // 2. M-06: finalize_express_bft_block preflights ALL daemons' DurableKernels BEFORE
+        //    mutating `bft_cluster` or `chain_height` (if daemon 1 is in HardenedCommittee mode,
+        //    chain_height stays at 0 with zero partial cluster divergence!).
+        let dir_m06 = std::env::temp_dir().join(format!(
+            "vrnm_r12_vd_m06_{}_{}",
+            std::process::id(),
+            crate::field::random_field_elem() as u64
+        ));
+        let _ = std::fs::remove_dir_all(&dir_m06);
+        {
+            let mut cluster =
+                ValidatorClusterOrchestrator::spawn_local_tcp_cluster_with_options(4, 1, 5, false)
+                    .unwrap();
+            let signers: Vec<PqSignerKey> = (0..4u8)
+                .map(|i| PqSignerKey::from_seed([0xA0 + i; 32], 4).unwrap())
+                .collect();
+            let pks: Vec<[u8; 32]> = signers.iter().map(PqSignerKey::public_key).collect();
+            cluster.daemons[1]
+                .enable_hardened_durable_kernel(&dir_m06, 2, pks)
+                .unwrap();
+            let err = cluster
+                .finalize_express_bft_block(Vec::new())
+                .expect_err("M-06: HardenedCommittee daemon 1 must fail preflight before BFT commit");
+            assert!(err.contains("M-06"), "unexpected error: {err}");
+            assert_eq!(
+                cluster.chain_height,
+                0,
+                "M-06: chain_height must NOT advance when daemon 1 fails preflight"
+            );
+            assert_eq!(
+                cluster.daemons[0].durable_kernel().unwrap().height(),
+                0,
+                "M-06: daemon 0 must NOT advance ahead of daemon 1"
+            );
+            cluster.shutdown();
+        }
+        let _ = std::fs::remove_dir_all(&dir_m06);
+
+        // 3. H-11: Deferred TCP MPC listener stays unbound while `DurableKernel` Boot Catch-Up
+        //    Barrier is active and binds ONLY after `complete_kernel_boot_sync` clears!
+        let dir_h11 = std::env::temp_dir().join(format!(
+            "vrnm_r12_vd_h11_{}_{}",
+            std::process::id(),
+            crate::field::random_field_elem() as u64
+        ));
+        let _ = std::fs::remove_dir_all(&dir_h11);
+        {
+            let mut signers: Vec<PqSignerKey> = (0..4u8)
+                .map(|i| PqSignerKey::from_seed([0xB0 + i; 32], 4).unwrap())
+                .collect();
+            signers.sort_by_key(PqSignerKey::public_key);
+            let pks: Vec<[u8; 32]> = signers.iter().map(PqSignerKey::public_key).collect();
+            // Create genesis HardenedCommittee DurableKernel on disk first.
+            let seed = crate::storage::load_or_create_node_kernel_seed(&dir_h11).unwrap();
+            {
+                let mut dk0 = crate::storage::LiveDurableKernelGuard::open_or_genesis_hardened(
+                    &dir_h11,
+                    2,
+                    seed,
+                    pks.clone(),
+                    &[],
+                )
+                .unwrap();
+                assert!(!dk0.is_boot_sync_pending());
+                // Commit height 1 so MANIFEST.current is written and reopen activates Boot Catch-Up Barrier!
+                let (h1_hash, h1) = dk0.preview_wave_header_hash(&[], &[], None, 1).unwrap();
+                let qc_ctx = ReplayContext::new(2, 0, 0, 0, DomainTag::BftHeaderFinality);
+                let croot0 = dk0.committee_root();
+                let votes: Vec<vernam_primitives::proof_tokens::QuorumVoteInput> = (0..3u64)
+                    .map(|vid| vernam_primitives::proof_tokens::QuorumVoteInput {
+                        validator_id: vid,
+                        signature: signers[vid as usize]
+                            .sign_qc_vote(0, &qc_ctx, vid, h1, 1, &h1_hash, &croot0)
+                            .unwrap(),
+                    })
+                    .collect();
+                dk0.commit_verified_wave_with_votes(&[], &[], None, 1, 0, 0, &votes)
+                    .unwrap();
+            }
+            // Reopen -> boot sync is now pending!
+            let dk_reopen = crate::storage::LiveDurableKernelGuard::open_or_genesis_hardened(
+                &dir_h11,
+                2,
+                seed,
+                pks.clone(),
+                &[],
+            )
+            .unwrap();
+            assert!(dk_reopen.is_boot_sync_pending());
+
+            // Construct a daemon with `MpcBackend::DeferredBootSync` mirroring `start()`'s
+            // boot-sync-pending path and verify listener is unbound until `complete_kernel_boot_sync`!
+            let [my_bank, _, _, _] = LocalBeaverBank::generate_split_banks(64);
+            let mut peer_in: [Option<OtpPadTape>; DIST_NUM_VALIDATORS] = [None, None, None, None];
+            let mut peer_out: [Option<OtpPadTape>; DIST_NUM_VALIDATORS] = [None, None, None, None];
+            for pid in 1..DIST_NUM_VALIDATORS {
+                let (i_t, _) = OtpPadTape::generate_pair(4096, 64);
+                let (o_t, _) = OtpPadTape::generate_pair(4096, 64);
+                peer_in[pid] = Some(i_t);
+                peer_out[pid] = Some(o_t);
+            }
+            let (c_in, _) = OtpPadTape::generate_pair(4096, 64);
+            let (c_out, _) = OtpPadTape::generate_pair(4096, 64);
+            let bind_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+            let cfg = MpcDaemonConfig {
+                validator_id: 0,
+                bind_addr,
+                num_buckets: 1,
+                beaver_bank: my_bank,
+                peer_in_tapes: peer_in,
+                peer_out_tapes: peer_out,
+                client_in_tapes: vec![c_in],
+                client_out_tapes: vec![c_out],
+                io_timeout: MPC_IO_TIMEOUT,
+            };
+            let mut d = ValidatorDaemon {
+                config: ValidatorDaemonConfig {
+                    validator_id: 0,
+                    committee_size: 4,
+                    mpc_bind_addr: "127.0.0.1:0".into(),
+                    http_bind_addr: None,
+                    peer_mpc_addrs: Vec::new(),
+                    num_buckets: 1,
+                    epoch_block_interval: 5,
+                },
+                beacon_config: BeaconConfig::bft(4).unwrap(),
+                epoch_clock: AutonomousEpochClock::new(5).unwrap(),
+                replay_registry: PopReplayRegistry::default(),
+                metrics: Arc::new(Mutex::new(ValidatorDaemonMetrics {
+                    validator_id: 0,
+                    mpc_addr: bind_addr.to_string(),
+                    current_epoch: 0,
+                    pss_epoch: 1,
+                    blocks_finalized: 0,
+                    shielded_txs_processed: 0,
+                    last_beacon_gamma: None,
+                    last_assigned_counterparty: None,
+                    bilateral_pop_passes: 0,
+                    anti_replay_tracked_pads: 0,
+                })),
+                backend: MpcBackend::DeferredBootSync {
+                    bind_addr,
+                    pending_config: Some(Box::new(cfg)),
+                },
+                counterparty_tapes: None,
+                http_server: None,
+                durable_kernel: Some(dk_reopen),
+                ephemeral_kernel_dir: None,
+                safety_frozen: false,
+                stopped: false,
+            };
+            assert!(
+                !d.is_mpc_listener_bound(),
+                "H-11: live TCP MPC listener must NOT bind while Boot Catch-Up Barrier is active"
+            );
+            assert!(d.local_balance_share(0, 0).is_err());
+
+            // Mint 3-of-4 valid peer BootStatusAcks -> clears barrier and binds live TCP MPC socket!
+            let boot_nonce = d.durable_kernel().unwrap().boot_nonce();
+            let tip_h = d.durable_kernel().unwrap().header().height();
+            let tip_hash = d.durable_kernel().unwrap().header().compute_header_hash();
+            let croot = d.durable_kernel().unwrap().committee_root();
+            let boot_ctx = ReplayContext::new(2, 0, 0, 0, DomainTag::BootStatusAck);
+            let acks: Vec<BootStatusAck> = (0..3u64)
+                .map(|vid| {
+                    let sig = signers[vid as usize]
+                        .sign_boot_ack(1, &boot_ctx, vid, &boot_nonce, tip_h, &tip_hash, &croot)
+                        .unwrap();
+                    BootStatusAck::verify_and_mint(
+                        vid, boot_ctx, boot_nonce, tip_h, tip_hash, croot, &pks, &sig,
+                    )
+                    .unwrap()
+                })
+                .collect();
+            d.complete_kernel_boot_sync(&acks).unwrap();
+            assert!(
+                d.is_mpc_listener_bound(),
+                "H-11: TCP MPC listener must bind cleanly once Boot Catch-Up Barrier clears"
+            );
+            assert_ne!(d.mpc_addr().port(), 0);
+            d.shutdown();
+        }
+        let _ = std::fs::remove_dir_all(&dir_h11);
+
+        // 4. L-03: HttpMonitorServer rejects >2 concurrent sockets from same IP (429) AND
+        //    rejects non-GET/HEAD methods (405)!
+        {
+            let mut mon = HttpMonitorServer::spawn(
+                0,
+                "127.0.0.1:0".parse().unwrap(),
+                Arc::new(Mutex::new(ValidatorDaemonMetrics {
+                    validator_id: 0,
+                    mpc_addr: "127.0.0.1:0".to_string(),
+                    current_epoch: 0,
+                    pss_epoch: 1,
+                    blocks_finalized: 0,
+                    shielded_txs_processed: 0,
+                    last_beacon_gamma: None,
+                    last_assigned_counterparty: None,
+                    bilateral_pop_passes: 0,
+                    anti_replay_tracked_pads: 0,
+                })),
+            )
+            .unwrap();
+            let maddr = mon.listen_addr();
+            // POST must return 405 Method Not Allowed.
+            {
+                let mut s = TcpStream::connect(maddr).unwrap();
+                s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                s.write_all(b"POST /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    .unwrap();
+                let mut resp = String::new();
+                let _ = s.read_to_string(&mut resp);
+                assert!(
+                    resp.starts_with("HTTP/1.1 405"),
+                    "L-03: monitor must reject POST with 405, got: {resp}"
+                );
+            }
+            // Hold 2 idle connections from 127.0.0.1 -> 3rd connection from same IP gets 429!
+            // Connect all 3 back-to-back without sleeping so the 500ms read timeout on hold1/hold2
+            // never expires before accept() processes s3 under parallel test load.
+            let _hold1 = TcpStream::connect(maddr).unwrap();
+            let _hold2 = TcpStream::connect(maddr).unwrap();
+            let mut s3 = TcpStream::connect(maddr).unwrap();
+            s3.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut resp3 = String::new();
+            let _ = s3.read_to_string(&mut resp3);
+            assert!(
+                resp3.starts_with("HTTP/1.1 429"),
+                "L-03: 3rd concurrent connection from same IP must get 429, got: {resp3}"
+            );
+            drop(_hold1);
+            drop(_hold2);
+            mon.stop();
         }
     }
 }
